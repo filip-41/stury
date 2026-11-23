@@ -1,0 +1,174 @@
+package hook
+
+import "base:intrinsics"
+import "base:runtime"
+import "stury:lib/core/tape"
+
+// The walk's and the hook's state that a read of a text in pieces carries from one piece to the next. A format keeps
+// what its grammar needs past it in a block whose first field is this.
+Piece_State :: struct {
+	started:   bool,
+	place:     u8, // the format's place in its grammar past the last token, 0 at the text's start
+	nest:      Nest,
+	rested:    bool,
+	tolerated: bool,
+	regs:      Regs,
+	last:      u64, // one past the last token the walk gave, or past the run of comments `run` held back before it
+	nest_open: u64, // with `nest`, the containers open inside the one the hook passed
+	steps:     u64, // with `Budget.steps`, one more than the containers the walk may still open
+	// The open containers, the root's first, and per container a format's level.
+	opened:    [dynamic]Open_Level,
+	levels:    [dynamic]u32,
+	names:     [dynamic]u8, // the open path's names
+	steps_buf: [dynamic]tape.Step,
+	memo:      []u8, // what the format's walk keeps across pieces
+	hook:      rawptr, // the read's hook, in its own block
+	hook_free: proc(hook: rawptr, allocator: runtime.Allocator),
+	answer:    [2]u64, // with `find`, the span `text` holds
+	// The comments of a run of white space and comments the window ended inside, which wait for the token past the run
+	// to decide their roles, and are given to the hook in the window the run ends in, which may no longer hold their
+	// bytes: a hook that reads a comment's bytes holds them itself.
+	comments:  [dynamic]tape.Token,
+	// With `Budget.memory`, the count of the lists above and `Pieces.text` (`lists`) and of the read's own blocks
+	// (`blocks`), one count from the first window to the last.
+	lists:     Memory_Budget,
+	blocks:    Memory_Budget,
+}
+
+// How the walk treats the tokens of a container its hook answered `Skip`, `Keep`, `Keep_Stubs` or `Rest` for, and
+// with `Pass` those of the value of a member whose key it answered `Skip` for.
+Nest :: enum u8 {
+	None,
+	Skip,
+	Keep,
+	Keep_Stubs,
+	Rest,
+	Pass,
+}
+
+// An open container of a text in pieces, and the member or element being read in it.
+Open_Level :: struct {
+	key:      tape.Token, // in an object, the key of the member being read, `n` 0 and `kind` `.End` for none
+	count:    u64, // the values it has given
+	object:   bool,
+	name:     i32, // where `key`'s text is in the open path's names once copied out of its window, -1 before
+	name_n:   u32,
+}
+
+piece_src :: tape.piece_src
+
+// The state of `p`, a block of the format's type `P` whose first field is a `Piece_State`, which its first read makes.
+// Every read of `p` names the same `P`.
+piece_state :: proc(p: ^tape.Pieces, $P: typeid) -> (s: ^P, err: runtime.Allocator_Error) {
+	#assert(intrinsics.type_is_subtype_of(P, Piece_State))
+	if p.state == nil {
+		if p.allocator.procedure == nil {
+			p.allocator = context.allocator
+		}
+		p.state = new(P, p.allocator) or_return
+		p.release = piece_release
+	}
+	return (^P)(p.state), nil
+}
+
+// Frees the state of `p` that `piece_state` made. A format whose block holds lists of its own sets `Pieces.release` to
+// a procedure that frees them, then calls this.
+piece_release :: proc(p: ^tape.Pieces) {
+	s := (^Piece_State)(p.state)
+	if s.hook != nil {
+		s.hook_free(s.hook, p.allocator)
+	}
+	delete(s.opened)
+	delete(s.levels)
+	delete(s.names)
+	delete(s.steps_buf)
+	delete(s.comments)
+	delete(s.memo, p.allocator)
+	free(s, p.allocator)
+}
+
+// The allocator for the lists of `p.state` and `p.text`, which holds them within `Budget.memory` once `piece_blocks`
+// set it.
+piece_lists :: proc "contextless" (p: ^tape.Pieces) -> runtime.Allocator {
+	s := (^Piece_State)(p.state)
+	if s.lists.limit == 0 {
+		return p.allocator
+	}
+	return memory_budget(&s.lists)
+}
+
+// The allocator for the blocks a read of a window takes from `allocator`. With `memory` not 0 they count with the lists
+// of `p` against it, held from window to window.
+piece_blocks :: proc "contextless" (p: ^tape.Pieces, memory: u64, allocator: runtime.Allocator) -> runtime.Allocator {
+	if memory == 0 {
+		return allocator
+	}
+	s := (^Piece_State)(p.state)
+	if s.lists.limit == 0 {
+		s.lists = {backing = p.allocator, limit = memory, peer = &s.blocks}
+		s.blocks = {limit = memory, peer = &s.lists}
+	}
+	s.blocks.backing = allocator
+	return memory_budget(&s.blocks)
+}
+
+// Sets `p.open` from the open containers of `p`, whose window is `src` of a text of format `f`. A key's text is copied
+// out of the window the first time a read ends past it, as a later window may not hold it.
+piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Allocator_Error {
+	s := (^Piece_State)(p.state)
+	names := make([dynamic]u8, 0, len(s.names), s.names.allocator) or_return
+	// Where each open level's key name lies in `names`, which the levels take once the whole path is built.
+	places, perr := make([][2]int, len(s.opened), s.names.allocator)
+	if perr != nil {
+		delete(names)
+		return perr
+	}
+	placed := false
+	defer {
+		delete(places, s.names.allocator)
+		if !placed {
+			delete(names)
+		}
+	}
+	clear(&s.steps_buf)
+	for lv, i in s.opened {
+		if !lv.object || lv.key.kind == .End {
+			continue
+		}
+		at := len(names)
+		if lv.name >= 0 {
+			append(&names, ..s.names[lv.name:][:lv.name_n]) or_return
+		} else {
+			room := max(tape.text_room(f, src, lv.key), int(lv.key.n))
+			resize(&names, at + room) or_return
+			text, ok := tape.node_text_of(f, src, lv.key, names[at:])
+			if !ok {
+				text = ""
+			}
+			if raw_data(text) != raw_data(names[at:]) {
+				copy(names[at:], text)
+			}
+			resize(&names, at + len(text)) or_return
+		}
+		places[i] = {at, len(names) - at}
+	}
+	for lv, i in s.opened {
+		if !lv.object {
+			if i + 1 < len(s.opened) {
+				append(&s.steps_buf, tape.Step(tape.Index(lv.count - 1))) or_return
+			}
+		} else if lv.key.kind != .End {
+			append(&s.steps_buf, tape.Step(tape.Name(string(names[places[i][0]:][:places[i][1]])))) or_return
+		}
+	}
+	for &lv, i in s.opened {
+		if lv.object && lv.key.kind != .End {
+			lv.name, lv.name_n = i32(places[i][0]), u32(places[i][1])
+		}
+	}
+	delete(s.names)
+	s.names, placed = names, true
+	p.open = s.steps_buf[:]
+	return nil
+}
+
