@@ -157,6 +157,87 @@ classes_of_every_byte :: proc(t: ^testing.T) {
 	}
 }
 
+// Checks `classes` and `has` on deterministic boundaries: zero `Nibble_Table{}`, shared-bit high-nibble rows (including
+// sign-bit class `0x80` and bytes >= 0x80), `has(c, 0)`, `has(c, 0x80)`, `has(c, 0xff)`, and `any_lane(has(c, bits))`
+// in every lane.
+@(test, enable_target_feature = FEATURES)
+classes_and_has_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Shared-bit high-nibble table:
+	// - bit 0x01: 0x00 and 0xF0 (high nibbles 0x0 and 0xF share low nibble 0x0)
+	// - bit 0x02: 0x8F and 0xFF (high nibbles 0x8 and 0xF share low nibble 0xF, bytes >= 0x80)
+	// - bit 0x40: 'A'..'F' (0x41..0x46) and 'a'..'f' (0x61..0x66) share one bit across high nibbles 0x4 and 0x6
+	// - bit 0x80: 'D' (0x44) and 'd' (0x64) share sign-bit class 0x80 (and also carry bit 0x40)
+	table := k.Nibble_Table {
+		lo = {0x01, 0x40, 0x40, 0x40, 0xc0, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02},
+		hi = {0x01, 0x00, 0x00, 0x00, 0xc0, 0x00, 0xc0, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03},
+	}
+	zero: k.Nibble_Table
+	buf: [64]u8
+	for block in 0 ..< 4 {
+		for &b, i in buf {
+			b = u8(64 * block + i)
+		}
+		bv := k.load(raw_data(buf[:]))
+		cz := k.classes(T, bv, zero)
+		for bits in ([?]u8{0, 0x01, 0x80, 0xff}) {
+			mz := k.has(cz, bits)
+			testing.expect_value(t, k.pack(mz), 0)
+			testing.expect(t, !k.any_lane(mz))
+		}
+		c := k.classes(T, bv, table)
+		cases := [?]struct {
+			bits: u8,
+			want: u64,
+		}{
+			{0x00, 0},
+			{0x01, reference_set(buf[:], "\x00\xf0")},
+			{0x02, reference_set(buf[:], "\x8f\xff")},
+			{0x40, reference_set(buf[:], "ABCDEFabcdef")},
+			{0x80, reference_set(buf[:], "Dd")},
+			{0xff, reference_set(buf[:], "\x00\xf0\x8f\xffABCDEFabcdef")},
+		}
+		for tc in cases {
+			m := k.has(c, tc.bits)
+			testing.expectf(t, k.pack(m) == tc.want, "block %d, bits 0x%02x: %x, want %x", block, tc.bits, k.pack(m), tc.want)
+			testing.expectf(t, k.any_lane(m) == (tc.want != 0), "block %d, bits 0x%02x: any_lane mismatch", block, tc.bits)
+		}
+	}
+	// Single-lane sweep across all 64 lanes for `any_lane(has(...))` with sign-bit `0x80` and high byte `0xFF`.
+	for &b in buf {
+		b = 'z'
+	}
+	c_none := k.classes(T, k.load(raw_data(buf[:])), table)
+	for bits in ([?]u8{0x00, 0x01, 0x02, 0x40, 0x80, 0xff}) {
+		testing.expect(t, !k.any_lane(k.has(c_none, bits)))
+	}
+	for lane in 0 ..< 64 {
+		bit := u64(1) << u64(lane)
+		buf[lane] = 'D'
+		cd := k.classes(T, k.load(raw_data(buf[:])), table)
+		testing.expect_value(t, k.pack(k.has(cd, 0x00)), 0)
+		testing.expect(t, !k.any_lane(k.has(cd, 0x00)))
+		testing.expect_value(t, k.pack(k.has(cd, 0x01)), 0)
+		testing.expect(t, !k.any_lane(k.has(cd, 0x01)))
+		testing.expect_value(t, k.pack(k.has(cd, 0x40)), bit)
+		testing.expect(t, k.any_lane(k.has(cd, 0x40)))
+		testing.expect_value(t, k.pack(k.has(cd, 0x80)), bit)
+		testing.expect(t, k.any_lane(k.has(cd, 0x80)))
+		testing.expect_value(t, k.pack(k.has(cd, 0xff)), bit)
+		testing.expect(t, k.any_lane(k.has(cd, 0xff)))
+
+		buf[lane] = 0xff
+		cf := k.classes(T, k.load(raw_data(buf[:])), table)
+		testing.expect_value(t, k.pack(k.has(cf, 0x02)), bit)
+		testing.expect(t, k.any_lane(k.has(cf, 0x02)))
+		testing.expect_value(t, k.pack(k.has(cf, 0x80)), 0)
+		testing.expect(t, !k.any_lane(k.has(cf, 0x80)))
+		testing.expect_value(t, k.pack(k.has(cf, 0xff)), bit)
+		testing.expect(t, k.any_lane(k.has(cf, 0xff)))
+		buf[lane] = 'z'
+	}
+}
+
 // Sets bit `i % 64` of `quotes[i / 64]` for each quote in `src` that no backslash escapes. A backslash escapes the
 // next byte unless it is escaped itself.
 reference_escaped :: proc(src: []u8, quotes: []u64) {
@@ -259,6 +340,57 @@ first_lane16_every_lane :: proc(t: ^testing.T) {
 	}
 }
 
+// Checks `last_lane16` on each lane alone and under random lanes below it.
+@(test, enable_target_feature = FEATURES)
+last_lane16_every_lane :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 14)
+	for lane in 0 ..< 16 {
+		for round in 0 ..< testkit.rounds(64) {
+			m: [16]u8
+			m[lane] = 0xff
+			for below in 0 ..< lane {
+				if round > 0 && rand.int_max(2) == 0 {
+					m[below] = 0xff
+				}
+			}
+			got := k.last_lane16(transmute(#simd[16]u8)m)
+			testing.expectf(t, got == u64(lane), "% x: %d, want %d", m, got, lane)
+		}
+	}
+}
+
+// Checks `is_ascii` across all 64 lanes (0x7f vs 0x80) and `all_zero` across 16-lane and 64-lane vectors.
+@(test, enable_target_feature = FEATURES)
+is_ascii_and_all_zero_every_lane :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [64]u8
+	testing.expect(t, k.is_ascii(k.load(raw_data(buf[:]))))
+	testing.expect(t, k.all_zero(#simd[16]u8{}))
+	testing.expect(t, k.all_zero(#simd[64]u8{}))
+	for lane in 0 ..< 64 {
+		buf[lane] = 0x7f
+		testing.expectf(t, k.is_ascii(k.load(raw_data(buf[:]))), "0x7f at lane %d", lane)
+		for v in ([3]u8{0x01, 0x80, 0xff}) {
+			buf[lane] = v
+			testing.expectf(t, !k.all_zero(transmute(#simd[64]u8)buf), "all_zero64 0x%02x at lane %d", v, lane)
+			if v >= 0x80 {
+				testing.expectf(t, !k.is_ascii(k.load(raw_data(buf[:]))), "0x%02x at lane %d", v, lane)
+			}
+		}
+		buf[lane] = 0
+	}
+	v16: [16]u8
+	for lane in 0 ..< 16 {
+		for v in ([3]u8{0x01, 0x80, 0xff}) {
+			v16[lane] = v
+			testing.expectf(t, !k.all_zero(transmute(#simd[16]u8)v16), "all_zero16 0x%02x at lane %d", v, lane)
+		}
+		v16[lane] = 0
+	}
+}
+
 // Checks `compress` against a loop on random and structured keep masks: it stores the kept lanes in order, returns
 // their count, and stores nothing past 64 bytes from its start.
 @(test, enable_target_feature = FEATURES)
@@ -272,7 +404,10 @@ compress_keeps_lanes_in_order :: proc(t: ^testing.T) {
 	}
 	masks: [dynamic]u64
 	defer delete(masks)
-	append(&masks, 0, ~u64(0), 0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555, 1, 1 << 63, 0xFF, 0xFF00_0000_0000_0000)
+	append(&masks, 0, ~u64(0), 0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555, 1, 1 << 63, 0xFF, 0xFF00_0000_0000_0000, 0x00FF_FFFF_FFFF_FFFF, 0x01FF_FFFF_FFFF_FFFF)
+	for lane in 0 ..< 64 {
+		append(&masks, u64(1) << uint(lane))
+	}
 	for _ in 0 ..< testkit.rounds(4096) {
 		append(&masks, rand.uint64())
 	}
@@ -433,6 +568,51 @@ index_set_every_cut :: proc(t: ^testing.T) {
 	}
 }
 
+// Checks `byte_set` and `index_set` on boundary sets: empty (constructed and zero-value), full 256-byte, and the exact
+// 8-vs-9 distinct non-empty row threshold (with empty rows present).
+@(test)
+byte_set_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	all: [256]u8
+	for i in 0 ..< 256 {
+		all[i] = u8(i)
+	}
+	empty := k.byte_set({})
+	zero: k.Byte_Set
+	testing.expect(t, empty.buckets)
+	testing.expect(t, !zero.buckets)
+	testing.expect_value(t, k.index_set(nil, empty), -1)
+	testing.expect_value(t, k.index_set(nil, zero), -1)
+	for cut in ([?]int{0, 1, 15, 16, 63, 64, 65, 130, 256}) {
+		testing.expect_value(t, k.index_set(all[:cut], empty), -1)
+		testing.expect_value(t, k.index_set(all[:cut], zero), -1)
+	}
+
+	full := k.byte_set({max(u64), max(u64), max(u64), max(u64)})
+	testing.expect(t, full.buckets)
+	testing.expect_value(t, k.index_set(nil, full), -1)
+	testing.expect_value(t, k.index_set(all[:0], full), -1)
+	for i in 0 ..< 256 {
+		testing.expect_value(t, k.index_set(all[i:], full), 0)
+		testing.expect_value(t, k.index_set(all[i:i + 1], full), 0)
+	}
+
+	// 8 distinct non-empty rows plus 8 empty rows still fits in the bucket form; a 9th distinct non-empty row drops to
+	// the general form.
+	eight_bytes := [?]u8{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}
+	nine_bytes := [?]u8{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	eight := k.byte_set(member_bits(eight_bytes[:]))
+	nine := k.byte_set(member_bits(nine_bytes[:]))
+	testing.expect(t, eight.buckets)
+	testing.expect(t, !nine.buckets)
+	for b in 0 ..< 256 {
+		want8 := 0 if b < 0x80 && (b >> 4) == (b & 0x0f) else -1
+		want9 := 0 if b < 0x90 && (b >> 4) == (b & 0x0f) else -1
+		testing.expect_value(t, k.index_set(all[b:b + 1], eight), want8)
+		testing.expect_value(t, k.index_set(all[b:b + 1], nine), want9)
+	}
+}
+
 // Checks `quote_run` and `quote_cut` against a scan a byte at a time, on every stretch of random texts of quotes,
 // escapes, brackets and separators, from both starts and both escape carries.
 @(test)
@@ -449,12 +629,12 @@ quote_scan_every_stretch :: proc(t: ^testing.T) {
 		for lo := 0; lo < len(buf); lo += 1 + rand.int_max(9) {
 			for hi := lo; hi <= len(buf); hi += 1 + rand.int_max(9) {
 				text := buf[lo:hi]
-				for odd in u64(0) ..= 1 {
+				for odd in ([2]bool{false, true}) {
 					s := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, odd = odd}
 					k.quote_run(text, &s)
 					for g in 0 ..< 2 {
 						quoted, want := g == 1, rand.int_max(3)
-						esc, depth, low, cut := odd == 1, 0, 0, -1
+						esc, depth, low, cut := odd, 0, 0, -1
 						// An escape hides only a quote.
 						for c, i in text {
 							was := esc
@@ -470,11 +650,11 @@ quote_scan_every_stretch :: proc(t: ^testing.T) {
 							case c == ',' && cut == -1 && depth == 0: cut = i
 							}
 						}
-						testing.expectf(t, s.depth[g] == depth && s.low[g] == low && s.quoted == (quoted != (g == 1)) && s.odd == u64(esc), "%q from %d: %v", text, g, s)
+						testing.expectf(t, s.depth[g] == depth && s.low[g] == low && s.quoted == (quoted != (g == 1)) && s.odd == esc, "%q from %d: %v", text, g, s)
 						from := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, odd = odd, quoted = g == 1, want = want}
 						from.depth[0] = want
 						testing.expectf(t, k.quote_cut(text, from) == max(cut, -1), "%q from %d: cut %d, want %d", text, g, k.quote_cut(text, from), cut)
-						from.depth[0] = min(int) / 2
+						from.depth[0] = min(int)
 						testing.expectf(t, k.quote_cut(text, from) == -1, "%q from %d below `want`: cut %d", text, g, k.quote_cut(text, from))
 					}
 				}
@@ -581,9 +761,9 @@ quote_cut_flat_matches_bytewise :: proc(t: ^testing.T) {
 		for lo := 0; lo < len(buf); lo += 1 + rand.int_max(7) {
 			for hi := lo; hi <= len(buf); hi += 1 + rand.int_max(11) {
 				text := buf[lo:hi]
-				for odd in u64(0) ..= 1 {
+				for odd in ([2]bool{false, true}) {
 					for g in 0 ..< 2 {
-						quoted, esc, cut := g == 1, odd == 1, -1
+						quoted, esc, cut := g == 1, odd, -1
 						for c, i in text {
 							was := esc
 							esc = !esc && c == '\\'
@@ -715,6 +895,9 @@ scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 		testing.expectf(t, k.count_chars(edge) == k.count_chars(mid), "count_chars %d", n)
 		set := k.byte_set(member_bits({',', 0, 0xC3}))
 		testing.expectf(t, k.index_set(edge, set) == k.index_set(mid, set), "index_set %d", n)
+		general := k.byte_set(member_bits({',', 0, 0xC3, 0x11, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}))
+		testing.expect(t, !general.buckets)
+		testing.expectf(t, k.index_set(edge, general) == k.index_set(mid, general), "index_set general %d", n)
 		testing.expectf(t, k.utf8_valid(edge) == k.utf8_valid(mid), "utf8_valid %d", n)
 		for nest in ([2]bool{false, true}) {
 			cut := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = nest}
@@ -746,16 +929,42 @@ reads_past_the_end_stay_in_the_page :: proc(t: ^testing.T) {
 	for &b, i in region {
 		b = u8(i % 251 + 1)
 	}
-	sanitized := ODIN_SANITIZER_FLAGS & {.Address, .Thread} != {}
+	sanitized := ODIN_SANITIZER_FLAGS != {}
 	// A load of 16 bytes at `at` may read past the text where it ends in the page.
 	for at in ([]int{0, 1, 2, PAGE - 17, PAGE - 16, PAGE - 15, PAGE - 1, PAGE, PAGE + 1}) {
-		_, _, ok := k.head16(raw_data(region)[at:], 5)
+		v, live, ok := k.head16(raw_data(region)[at:], 5)
 		want := !sanitized && at % PAGE <= PAGE - 16
 		testing.expectf(t, ok == want, "head16 at page offset %d: %v, want %v", at % PAGE, ok, want)
+		if ok {
+			got_v := transmute([16]u8)v
+			got_live := transmute([16]u8)live
+			for i in 0 ..< 16 {
+				if i < 5 {
+					testing.expectf(t, got_v[i] == region[at + i], "head16 v[%d] at %d", i, at)
+				}
+				testing.expectf(t, got_live[i] == (0xFF if i < 5 else 0), "head16 live[%d] at %d", i, at)
+			}
+		}
+	}
+	// Check every live length `n` in `1..15` returns exact prefix bytes and mask.
+	for n in 1 ..< 16 {
+		at := 37
+		v, live, ok := k.head16(raw_data(region)[at:], n)
+		testing.expect_value(t, ok, !sanitized)
+		if ok {
+			got_v := transmute([16]u8)v
+			got_live := transmute([16]u8)live
+			for i in 0 ..< 16 {
+				if i < n {
+					testing.expectf(t, got_v[i] == region[at + i], "head16 n=%d v[%d]", n, i)
+				}
+				testing.expectf(t, got_live[i] == (0xFF if i < n else 0), "head16 n=%d live[%d]", n, i)
+			}
+		}
 	}
 	_, _, ok := k.head16(nil, 5)
 	testing.expect(t, !ok, "head16 of nil")
-	// The block is the text's bytes then zeros, wherever the text lies against the page.
+	// The block is the text's bytes then zeros, wherever the text lies against the page, for `lo == 0` and `lo > 0`.
 	for at in ([]int{0, 1, PAGE - 64, PAGE - 63, PAGE - 40, PAGE, PAGE + 1}) {
 		for n in 1 ..< 64 {
 			text := region[at:at + n]
@@ -768,6 +977,305 @@ reads_past_the_end_stay_in_the_page :: proc(t: ^testing.T) {
 					break
 				}
 			}
+		}
+	}
+	// `load_padded` with `lo > 0` and `load_block` across `1..=65` remaining bytes, including page-crossing starts.
+	for lo in ([]int{0, 1, 7, 17, 64, PAGE - 64, PAGE - 63, PAGE - 31, PAGE}) {
+		for rem in 1 ..= 65 {
+			src := region[:lo + rem]
+			if rem < 64 {
+				got_pad := transmute([64]u8)k.load_padded(src, lo)
+				for i in 0 ..< 64 {
+					want := src[lo + i] if i < rem else 0
+					if got_pad[i] != want {
+						testing.expectf(t, false, "load_padded lo=%d rem=%d byte %d: %d, want %d", lo, rem, i, got_pad[i], want)
+						break
+					}
+				}
+			}
+			got_blk := transmute([64]u8)k.load_block(src, lo)
+			for i in 0 ..< 64 {
+				want := src[lo + i] if i < rem else 0
+				if got_blk[i] != want {
+					testing.expectf(t, false, "load_block lo=%d rem=%d byte %d: %d, want %d", lo, rem, i, got_blk[i], want)
+					break
+				}
+			}
+		}
+	}
+}
+
+@(test, enable_target_feature = FEATURES)
+control_or_high16_every_byte_and_lane :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Every byte value in every lane, surrounded by printable ASCII, for both `del = false` and `del = true`.
+	for byte_val in 0 ..< 256 {
+		c := u8(byte_val)
+		want_no_del: u8 = 0xFF if (c < 0x20 || c >= 0x80) else 0
+		want_del: u8 = 0xFF if (c < 0x20 || c == 0x7f || c >= 0x80) else 0
+		for lane in 0 ..< 16 {
+			in_bytes: [16]u8 = 'a'
+			in_bytes[lane] = c
+			v := transmute(#simd[16]u8)in_bytes
+			got_no_del := transmute([16]u8)k.control_or_high16(v, false)
+			got_del := transmute([16]u8)k.control_or_high16(v, true)
+			for i in 0 ..< 16 {
+				w0 := want_no_del if i == lane else 0
+				w1 := want_del if i == lane else 0
+				if got_no_del[i] != w0 {
+					testing.expectf(t, false, "control_or_high16(0x%02x, false) lane %d at %d: 0x%02x, want 0x%02x", c, lane, i, got_no_del[i], w0)
+					return
+				}
+				if got_del[i] != w1 {
+					testing.expectf(t, false, "control_or_high16(0x%02x, true) lane %d at %d: 0x%02x, want 0x%02x", c, lane, i, got_del[i], w1)
+					return
+				}
+			}
+		}
+	}
+	// Full 16-lane sweep across all 256 bytes in consecutive chunks of 16.
+	for base := 0; base < 256; base += 16 {
+		in_bytes: [16]u8
+		for i in 0 ..< 16 {
+			in_bytes[i] = u8(base + i)
+		}
+		v := transmute(#simd[16]u8)in_bytes
+		got_no_del := transmute([16]u8)k.control_or_high16(v, false)
+		got_del := transmute([16]u8)k.control_or_high16(v, true)
+		for i in 0 ..< 16 {
+			c := in_bytes[i]
+			testing.expect_value(t, got_no_del[i], u8(0xFF if (c < 0x20 || c >= 0x80) else 0))
+			testing.expect_value(t, got_del[i], u8(0xFF if (c < 0x20 || c == 0x7f || c >= 0x80) else 0))
+		}
+	}
+}
+
+@(test)
+live16_every_length :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for n in 0 ..= 16 {
+		got := transmute([16]u8)k.live16(n)
+		for i in 0 ..< 16 {
+			want: u8 = 0xFF if i < n else 0
+			testing.expectf(t, got[i] == want, "live16(%d)[%d]: 0x%02x, want 0x%02x", n, i, got[i], want)
+		}
+	}
+}
+
+@(test)
+load8_and_store16_unaligned :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src: [32]u8
+	for &b, i in src {
+		b = u8(0x11 + i * 7)
+	}
+	for off in 0 ..< 8 {
+		got := k.load8(raw_data(src[off:]))
+		want: u64
+		for j in 0 ..< 8 {
+			want |= u64(src[off + j]) << uint(j * 8)
+		}
+		testing.expectf(t, got == want, "load8 off=%d: 0x%016x, want 0x%016x", off, got, want)
+	}
+	payload: [16]u8
+	for &b, i in payload {
+		b = u8(0xA0 + i)
+	}
+	vec := transmute(#simd[16]u8)payload
+	for off in 0 ..< 16 {
+		dst: [48]u8 = 0x55
+		k.store16(raw_data(dst[off:]), vec)
+		for i in 0 ..< len(dst) {
+			want: u8 = payload[i - off] if (i >= off && i < off + 16) else 0x55
+			testing.expectf(t, dst[i] == want, "store16 off=%d byte %d: 0x%02x, want 0x%02x", off, i, dst[i], want)
+		}
+	}
+}
+
+// Checks `prefix_xor` directly across 0, all ones, every single bit, alternating patterns, and random masks.
+@(test, enable_target_feature = FEATURES)
+prefix_xor_masks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 21)
+	ref :: proc(x: u64) -> (out: u64) {
+		parity: u64
+		for i in 0 ..< 64 {
+			parity ~= (x >> uint(i)) & 1
+			out |= parity << uint(i)
+		}
+		return
+	}
+	fixed := [?]u64{
+		0,
+		~u64(0),
+		0x5555_5555_5555_5555,
+		0xAAAA_AAAA_AAAA_AAAA,
+		0x0000_0000_FFFF_FFFF,
+		0xFFFF_FFFF_0000_0000,
+		0x8000_0000_0000_0001,
+	}
+	for x in fixed {
+		testing.expectf(t, k.prefix_xor(T, x) == ref(x), "prefix_xor(0x%016x): 0x%016x, want 0x%016x", x, k.prefix_xor(T, x), ref(x))
+	}
+	for bit in 0 ..< 64 {
+		x := u64(1) << uint(bit)
+		testing.expectf(t, k.prefix_xor(T, x) == ref(x), "prefix_xor(bit %d)", bit)
+	}
+	for _ in 0 ..< testkit.rounds(2048) {
+		x := rand.uint64()
+		testing.expectf(t, k.prefix_xor(T, x) == ref(x), "prefix_xor(0x%016x)", x)
+	}
+}
+
+// Checks `depth_low` directly against a bit-by-bit oracle, including `min(int)` and `max(int)` boundary inputs.
+@(test)
+depth_low_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 22)
+	ref :: proc(low, depth: int, open, close: u64) -> int {
+		l, d := low, depth
+		for i in 0 ..< 64 {
+			bit := u64(1) << uint(i)
+			if open & bit != 0 {
+				d += 1
+			} else if close & bit != 0 {
+				d -= 1
+				l = min(l, d)
+			}
+		}
+		return l
+	}
+	// Extreme boundaries where `depth - count_ones(close)` or `depth - low` would wrap signed `int`.
+	testing.expect_value(t, k.depth_low(min(int), min(int), 0, 0), min(int))
+	testing.expect_value(t, k.depth_low(min(int), min(int), 0b01, 0b10), min(int))
+	testing.expect_value(t, k.depth_low(min(int) + 1, min(int) + 1, 0b01, 0b110), min(int))
+	testing.expect_value(t, k.depth_low(min(int), min(int) + 1, 0, 0b1), min(int))
+	testing.expect_value(t, k.depth_low(min(int), max(int), 0, ~u64(0)), min(int))
+	testing.expect_value(t, k.depth_low(max(int) - 10, max(int) - 5, 0, 0b11111111), max(int) - 13)
+	testing.expect_value(t, k.depth_low(0, 5, ~u64(0), 0), 0)
+	testing.expect_value(t, k.depth_low(10, 0, 0, 0), 10)
+	testing.expect_value(t, k.depth_low(10, 0, 0, 1), -1)
+
+	for _ in 0 ..< testkit.rounds(2048) {
+		open := rand.uint64()
+		close := rand.uint64() &~ open
+		depth := rand.int_max(128) - 64
+		low := depth - rand.int_max(70)
+		testing.expect_value(t, k.depth_low(low, depth, open, close), ref(low, depth, open, close))
+	}
+}
+
+// Checks `is_ws` and `is_markup_ws` exhaustively across all 256 byte values.
+@(test)
+ws_predicates_every_byte :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for v in 0 ..< 256 {
+		c := u8(v)
+		want_ws := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+		want_markup := want_ws || c == '\f'
+		testing.expectf(t, k.is_ws(c) == want_ws, "is_ws(0x%02x)", c)
+		testing.expectf(t, k.is_markup_ws(c) == want_markup, "is_markup_ws(0x%02x)", c)
+	}
+}
+
+// Checks `quote_cut` and `quote_run` edge cases: starting below `want`, `min(int)`/`max(int)` levels, stale
+// `s.quoted == true`, `quote == 0`, and `escape == 0`.
+@(test)
+quote_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Starting below `want` returns -1 even when opening brackets would climb back to `want`.
+	below := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, want = 1, depth = {0, 0}}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[,"), below), -1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[[,"), below), -1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(""), below), -1)
+
+	// `min(int)` and `max(int)` levels without signed subtraction wraparound.
+	at_min := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, want = min(int), depth = {min(int), 0}}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(","), at_min), 0)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[,"), at_min), -1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[],"), at_min), 2)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("],"), at_min), -1)
+
+	near_min := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, want = min(int), depth = {min(int) + 1, 0}}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("],"), near_min), 1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("]],"), near_min), -1)
+
+	at_max := k.Quotes{quote = '"', escape = '\\', sep = ',', nest = true, want = max(int), depth = {max(int), 0}}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[,"), at_max), -1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("[],"), at_max), 2)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string("],"), at_max), -1)
+
+	// `quote == 0` takes the direct `.Forward` scan path for the first `sep`.
+	no_quote := k.Quotes{quote = 0, escape = '\\', sep = ',', nest = true, want = 5}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(`","`), no_quote), 1)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(`[[,`), no_quote), 2)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(`abc`), no_quote), -1)
+
+	// `escape == 0` treats backslashes as ordinary bytes and leaves `odd` untouched.
+	no_esc_cut := k.Quotes{quote = '"', escape = 0, sep = ',', odd = true}
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(`\"a",`), no_esc_cut), 4)
+	testing.expect_value(t, k.quote_cut(transmute([]u8)string(`",\"`), no_esc_cut), -1)
+
+	no_esc_run := k.Quotes{quote = '"', escape = 0, nest = true, odd = true}
+	k.quote_run(transmute([]u8)string(`\"["\`), &no_esc_run)
+	testing.expect_value(t, no_esc_run.odd, true)
+	testing.expect_value(t, no_esc_run.quoted, false)
+	testing.expect_value(t, no_esc_run.depth, [2]int{0, 1})
+
+	// `quote_run` ignores any stale `s.quoted == true` on entry.
+	sample := transmute([]u8)string(`[,"["]`)
+	stale := k.Quotes{quote = '"', escape = '\\', nest = true, quoted = true}
+	fresh := k.Quotes{quote = '"', escape = '\\', nest = true, quoted = false}
+	k.quote_run(sample, &stale)
+	k.quote_run(sample, &fresh)
+	testing.expect_value(t, stale, fresh)
+
+	empty_stale := k.Quotes{quote = '"', escape = '\\', nest = true, quoted = true}
+	k.quote_run(nil, &empty_stale)
+	testing.expect_value(t, empty_stale.quoted, false)
+}
+
+// Checks `count_byte`, `count_chars`, and `skip_ws` across short (< 16 B) and block-boundary lengths.
+@(test)
+scan_short_and_boundary_lengths :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [140]u8
+	for &b, i in buf {
+		switch i % 6 {
+		case 0: b = ' '
+		case 1: b = '\t'
+		case 2: b = '\n'
+		case 3: b = 0xC3
+		case 4: b = 0xA9
+		case: b = 'x'
+		}
+	}
+	lengths := [?]int{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129}
+	for n in lengths {
+		s := buf[:n]
+		want_nl, want_chars := 0, 0
+		for b in s {
+			want_nl += int(b == '\n')
+			want_chars += int(b & 0xC0 != 0x80)
+		}
+		testing.expectf(t, k.count_byte(s, '\n') == want_nl, "count_byte len %d", n)
+		testing.expectf(t, k.count_chars(s) == want_chars, "count_chars len %d", n)
+	}
+	ws_buf: [140]u8
+	ws := [4]u8{' ', '\t', '\n', '\r'}
+	for &b, i in ws_buf {
+		b = ws[i & 3]
+	}
+	for n in lengths {
+		p := raw_data(ws_buf[:])
+		testing.expectf(t, intrinsics.ptr_sub(k.skip_ws(p, p[n:]), p) == n, "skip_ws all-ws len %d", n)
+		if n > 0 {
+			saved := ws_buf[n - 1]
+			ws_buf[n - 1] = 'z'
+			testing.expectf(t, intrinsics.ptr_sub(k.skip_ws(p, p[n:]), p) == n - 1, "skip_ws stop-last len %d", n)
+			ws_buf[n - 1] = saved
 		}
 	}
 }

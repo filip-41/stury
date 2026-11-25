@@ -36,7 +36,7 @@ number_long :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64) -> s
 // Decodes the text of string node `t` of the JSON text `src`, which holds an escape or a tolerated byte, into `buf`.
 // False when `buf` is shorter than `decode_room` gives.
 @(private)
-text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
+text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
 	// An escape decodes to no more bytes than it spells, so a buffer as long as the span holds the text.
 	if int(t.n) > len(buf) {
 		return "", false
@@ -56,7 +56,7 @@ text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: 
 // Decodes the text of a `SPELLING_LAX` string node, reading each maximal subpart of an ill-formed sequence as U+FFFD.
 @(private, cold)
 text_lax :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: string, ok: bool) {
-	if decode_room(src, t) > len(buf) {
+	if decode_room(src, t, nil) > len(buf) {
 		return "", false
 	}
 	lo, hi := t.lo, t.lo + u64(t.n)
@@ -229,7 +229,7 @@ decode_surrogate_into :: #force_no_inline proc "contextless" (base: [^]u8, p, en
 		}
 	}
 	// A walk passes a lone surrogate half only under `.Lone_Surrogate`, which marks the string `SPELLING_LAX`.
-	out[w], out[w + 1], out[w + 2] = 0xEF, 0xBF, 0xBD
+	out[w], out[w + 1], out[w + 2] = spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]
 	return w + 3, p + 6
 }
 
@@ -323,7 +323,10 @@ decode5_escape :: proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: i
 	case e == 0xE2 && p + 3 < end && base[p + 2] == 0x80 && base[p + 3] | 1 == 0xA9:
 		return w, p + 4
 	}
-	// The escaped character itself. The other bytes of a UTF-8 character follow as plain bytes.
+	// The escaped character itself. A character past ASCII is read from its lead on, as a lax read judges it whole.
+	if e >= 0x80 {
+		return w, p + 1
+	}
 	out[w] = e
 	return w + 1, p + 2
 }
@@ -346,11 +349,18 @@ same_text :: proc
 }
 
 // `tape.text_hash` of the text that string `t` of `src` reads as, decoding an escape at a time.
+// Invariant for `#no_bounds_check`: the walk gives a key token's span inside the text, `t.lo + u64(t.n) <= len(src)`.
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
 		return tape.text_hash(src[t.lo:][:t.n])
 	}
+	return key_hash_decoded(src, t)
+}
+
+// `key_hash` of a key that decodes an escape, out of line so a plain key's hash takes no frame.
+@(private = "file", cold)
+key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	x := tape.text_hasher()
 	k := key_reader(src, t)
 	for {

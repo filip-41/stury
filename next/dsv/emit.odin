@@ -3,20 +3,14 @@ package dsv
 import "base:intrinsics"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // The tokens a hooked pass gives besides a record's cells: the text's and each record's opening and `End`, and the
 // comment lines. Every token reaches the hook through `emit`.
 
-// The spelling of a comment line's token, which holds the length of its markers as JSONC's does: 1 byte opens it and
-// none closes it. It is not a decode flag.
-@(private)
-COMMENT_SPELLING :: u16(1)
-
 // Gives the hook the token of `n` bytes from `lo`, through its `Keeps` inside a record or text it keeps, and otherwise
 // after growing the hook's room when it has no place for the node. A walk with `LAX` counts a step of `Budget.steps`
-// per container and stops, with no token, at the first container past it. `builder_hook_rows` stores no key, so a key
-// needs no room for it, and every other hook gets room for its keys.
+// per container and stops, with no token, at the first container past it. A hook with `.Unkeyed` stores no key, so a
+// key needs no room for it, and every other hook gets room for its keys.
 @(private)
 emit :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, lo: u64, n: u32, kind: tape.Kind, role: tape.Role, spelling: u16, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Action {
 	t := tape.Token{lo, n, kind, role, spelling}
@@ -34,7 +28,7 @@ emit :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: ^hook.
 		}
 	}
 	when .Rooms in C {
-		if kind != .End && role <= .Key && !(role == .Key && rawptr(on) == rawptr(build.builder_hook_rows)) && uintptr(hs.a) == w.rooms {
+		if kind != .End && role <= .Key && (role != .Key || .Unkeyed not_in C) && uintptr(hs.a) == w.rooms {
 			// The growth takes a copy of the registers, so their address reaches no call.
 			grown := hs^
 			ok := hook.rooms_grow(w.h, &grown, lo)
@@ -93,7 +87,7 @@ open_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: 
 		return 0, false
 	}
 	if opts.comment != 0 && !opts.no_header {
-		if r, done = give_head_comments(w, src, opts.comment, hs, on); done {
+		if r, done = give_head_comments(as_lax(w), src, opts.comment, hs, on); done {
 			return
 		}
 	}
@@ -144,6 +138,12 @@ level_room :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), hs: 
 	return true
 }
 
+// Out-of-line `open_text` for `pass_with`, keeping comment/options setup out of every `pass_with` body.
+@(private)
+open_text_with :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, opts: Pass_Options, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
+	return open_text(w, src, lo, opts, hs, on)
+}
+
 // Gives the text's `End` at `n`, after the comment lines past its last record, which are the text's foot. For a text
 // the hook keeps, the `End` goes through its `Keeps` first.
 @(private)
@@ -157,8 +157,8 @@ close_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src:
 		}
 		return 0, false
 	}
-	if w.held != 0 {
-		if r, done = give_comments(w, src, comment, n, .Comment_Foot, hs, on); done {
+	if comment != 0 && w.held != 0 {
+		if r, done = give_comments(as_lax(w), src, comment, n, .Comment_Foot, hs, on); done {
 			return
 		}
 	}
@@ -172,6 +172,12 @@ close_text :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src:
 		return stopped(u64(n), 0), true
 	}
 	return 0, false
+}
+
+// Out-of-line `close_text` for `pass_with`, keeping foot-comment teardown out of every `pass_with` body.
+@(private)
+close_text_with :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, comment: u8, n: int, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
+	return close_text(w, src, comment, n, hs, on)
 }
 
 // Gives each comment line from the first one held up to `upto` as a token of `role`, and holds none after. A record
@@ -191,7 +197,7 @@ give_comments :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)
 			if end < upto && hi > lo && src[hi - 1] == '\r' {
 				hi -= 1
 			}
-			if emit(w, hs, u64(lo), u32(hi - lo), .Plain, role, COMMENT_SPELLING, on) == .Stop {
+			if emit(w, hs, u64(lo), u32(hi - lo), .Plain, role, tape.HASH_COMMENT, on) == .Stop {
 				return stopped(u64(lo), u32(hi - lo)), true
 			}
 		} else {
@@ -238,9 +244,10 @@ open_record :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src
 			w.leveled = true
 		}
 	}
-	if w.held != 0 {
+	// Comment lines are held only in a text with a comment byte.
+	if opts.comment != 0 && w.held != 0 {
 		given := hs^
-		rr, stop := give_comments(w, src, opts.comment, rec_lo, .Comment, &given, on)
+		rr, stop := give_comments(as_lax(w), src, opts.comment, rec_lo, .Comment, &given, on)
 		hs^ = given
 		if stop {
 			return rr, true

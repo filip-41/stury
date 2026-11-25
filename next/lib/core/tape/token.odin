@@ -33,7 +33,8 @@ Role :: enum u8 {
 	Tag,
 	Anchor,
 	Alias,
-	Instruction,
+	Instruction, // before the value that follows it
+	Instruction_Foot, // after the last value or in an empty container, on that container
 	Doctype,
 	Directive,
 	Attribute,
@@ -55,6 +56,11 @@ Token :: struct {
 }
 
 Node :: Token
+
+// The second word of the token of a key `n` bytes long whose spelling is 0.
+key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
+	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
+}
 
 // An index into `Document.nodes`. A build refuses a text that makes `NO_NODE` nodes.
 Node_Index :: distinct u32
@@ -138,9 +144,12 @@ Tolerance :: enum u8 {
 	Ragged,
 	// A quote inside a cell that no quote opens, in a format that quotes whole cells. It reads as the byte it is.
 	Bare_Quote,
+	// A markup reference to an entity whose text was not read: an external entity, or an undeclared one in a text whose
+	// declarations were not read whole. It reads as its own text, `&name;`.
+	Unread_Entity,
 }
 
-Tolerances :: bit_set[Tolerance; u8]
+Tolerances :: bit_set[Tolerance; u16]
 
 NUMBER_KIND :: u16(0xF) // in a number's spelling, the format's number kind, 0 for its plain decimal
 NUMBER_EXP :: u16(1 << 14) // in a number's spelling, the number has an exponent
@@ -222,6 +231,30 @@ number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	return u16(spelling)
 }
 
+// The token of the text of `n` bytes at `lo` of `base`, which needs no decode, as a format's option to infer its kind
+// reads an untyped text, a delimited cell or a markup element's text: `true` and `false` are those kinds, an RFC 8259
+// number is a `Number` with its digit counts as JSON's walk spells them, and any other text is a `String`. The first
+// byte selects the check, so a text needs one load.
+infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token {
+	t := Token{lo, n, .String, .Value, 0}
+	switch base[lo] {
+	case 't':
+		if n == 4 && string(base[lo:][:4]) == "true" {
+			t.kind = .True
+		}
+	case 'f':
+		if n == 5 && string(base[lo:][:5]) == "false" {
+			t.kind = .False
+		}
+	case '-', '0' ..= '9':
+		end := base[lo + u64(n):]
+		if q, spelling, kind := number_scan(base[lo:], end, true, false); kind == .None && q == end {
+			t.kind, t.spelling = .Number, u16(spelling)
+		}
+	}
+	return t
+}
+
 // The fault of a number whose fraction or exponent has no digit at `q`: `Truncated` at `end` when the text ends there.
 number_fault :: #force_inline proc "contextless" (q, end: [^]u8) -> ([^]u8, Fault_Kind) {
 	if q >= end {
@@ -239,3 +272,18 @@ digit_spelling :: #force_inline proc "contextless" (int_digits, frac_digits: u64
 		return 0
 	}
 }
+
+// The tokens a caller writes a value as, one at a time, and a typed write gives a writer: a container opens, holds
+// its members' keys with a value after each or its elements, and closes.
+Token_Kind :: enum u8 {
+	Object, // opens an object
+	Array, // opens an array
+	Key, // a member's key, whose value is the next token
+	String, // text, as UTF-8
+	Number, // the decimal text of a number
+	True,
+	False,
+	Null,
+	Close, // closes the innermost container
+}
+

@@ -56,7 +56,8 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 		}
 		blk = new(Build_Piece, p.allocator) or_return
 		allocator := hook.piece_blocks(p, opts.budget.memory, caller)
-		builder_start(&blk.b, src, format, max(len(src) / BUILD_BYTES_PER_NODE, SCAN_NODES), node_most(max(u64), opts), nil, allocator)
+		budget := &s.blocks if opts.budget.memory != 0 else nil
+		builder_start(&blk.b, src, format, max(len(src) / BUILD_BYTES_PER_NODE, SCAN_NODES), node_most(max(u64), opts), nil, allocator, budget = budget)
 		if blk.b.err != nil {
 			e := hook.memory_budget_error(&s.blocks, blk.b.err)
 			free(blk, p.allocator)
@@ -108,8 +109,9 @@ find_piece_free :: proc(held: rawptr, allocator: runtime.Allocator) {
 // Returns the answer of a find over a text in pieces. Its bytes are copied out of the window it closes in into
 // `Pieces.text`. Until then the read keeps from its first byte, and from the first byte of each span its rings hold.
 read_find_pieces :: proc(src: []u8, path: []tape.Step, format: ^tape.Format, read: tape.Read_Options, opts: tape.Options, caller: runtime.Allocator, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, $P: typeid, $walk: proc(src: []u8, opts: tape.Options, h: ^Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> (answer: tape.Span_Answer, err: tape.Error) {
-	if e := tape.options_refused(format, opts); e != nil {
-		return {}, e
+	steps, refused := find_path(format, opts, path)
+	if refused != nil {
+		return {}, refused
 	}
 	p := opts.pieces
 	s := hook.piece_state(p, P) or_return
@@ -120,7 +122,7 @@ read_find_pieces :: proc(src: []u8, path: []tape.Step, format: ^tape.Format, rea
 		}
 		blk = new(Find_Piece, p.allocator) or_return
 		allocator := hook.piece_blocks(p, opts.budget.memory, caller)
-		if e := finder_start(&blk.f, src, format, path, opts.dups, read, respell, nil, &blk.room, allocator); e != nil {
+		if e := finder_start(&blk.f, src, format, steps, opts.dups, read, respell, nil, &blk.room, allocator); e != nil {
 			free(blk, p.allocator)
 			return {}, hook.memory_budget_error(&s.blocks, e)
 		}
@@ -143,18 +145,11 @@ read_find_pieces :: proc(src: []u8, path: []tape.Step, format: ^tape.Format, rea
 		find_piece_free(blk, p.allocator)
 		s.hook = nil
 	}
-	if werr != nil {
-		return {}, hook.memory_budget_error(&s.blocks, werr)
-	}
-	if blk.f.refused {
-		return {}, hook.memory_budget_error(&s.blocks, runtime.Allocator_Error.Out_Of_Memory)
-	}
 	if a := blk.f.answer; a.outcome != .Not_Loaded && a.hi > a.lo {
 		blk.f.src = hook.piece_src(p.text, a.lo)
 	}
-	answer = finder_answer(&blk.f)
-	answer.tolerated = tolerated
-	return answer, nil
+	answer, err = finder_result(&blk.f, werr, tolerated)
+	return answer, hook.memory_budget_error(&s.blocks, err)
 }
 
 // Copies the bytes of the finder's answer out of the window `text` once the answer is complete and not yet copied.
@@ -190,7 +185,7 @@ scan_piece_free :: proc(held: rawptr, allocator: runtime.Allocator) {
 // ends, so the read keeps only what the walk needs, and the document is `.Held`. A walk that holds comments back past a
 // window's end keeps their bytes for a scan of facts, which copies them out in the window that gives them.
 read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, read: tape.Read_Options, opts: tape.Options, caller: runtime.Allocator, $P: typeid, $walk: proc(src: []u8, opts: tape.Options, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> (doc: tape.Document, err: tape.Error) {
-	if e := tape.options_refused(format, opts); e != nil {
+	if e := scan_refused(format, opts, demand); e != nil {
 		return {}, e
 	}
 	p := opts.pieces
@@ -202,7 +197,8 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 		}
 		blk = new(Scan_Piece, p.allocator) or_return
 		allocator := hook.piece_blocks(p, opts.budget.memory, caller)
-		if e := scanner_start(&blk.h, src, format, demand, opts.dups, read, nil, SCAN_NODES, node_most(max(u64), opts), nil, &blk.room, allocator); e != nil {
+		budget := &s.blocks if opts.budget.memory != 0 else nil
+		if e := scanner_start(&blk.h, src, format, demand, opts.dups, read, nil, SCAN_NODES, node_most(max(u64), opts), nil, &blk.room, allocator, budget = budget); e != nil {
 			free(blk, p.allocator)
 			return {}, hook.memory_budget_error(&s.blocks, e)
 		}

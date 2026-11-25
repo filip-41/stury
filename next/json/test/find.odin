@@ -120,6 +120,56 @@ find_matches_decoded_keys :: proc(t: ^testing.T) {
 	expect_find(t, {"{'\\x41\\q':1}", {tape.Name("Aq")}, .Default, .Found, "1"}, .Json5)
 }
 
+// A key whose escapes leave its last byte out of it is ruled out by that byte, without a decode, and a key whose
+// escapes reach its last byte is still decoded and compared. Covers `\uXXXX`, a surrogate pair, `\\`, `\n`, `\"` and a
+// multi-byte text, at the end of a key and before other bytes.
+@(test)
+find_rules_out_escaped_keys_by_their_tail :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// `\u0061` ends the key: the last byte of the text is the escape's, so the key is decoded.
+	expect_find(t, {`{"a\u0061":1}`, {tape.Name("aa")}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\u0061":1}`, {tape.Name("ab")}, .Default, .Missing, ""})
+	// The escape ends before the last byte, which is the key's own: `b` rules `aax` out with no decode.
+	expect_find(t, {`{"a\u0061b":1}`, {tape.Name("aab")}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\u0061b":1}`, {tape.Name("aax")}, .Default, .Missing, ""})
+	// A surrogate pair's second half ends the key, and one followed by a byte leaves that byte the key's.
+	expect_find(t, {`{"\ud83d\ude00x":1}`, {tape.Name("\U0001F600x")}, .Default, .Found, "1"})
+	expect_find(t, {`{"\ud83d\ude00x":1}`, {tape.Name("\U0001F600y")}, .Default, .Missing, ""})
+	expect_find(t, {`{"\ud83d\ude00":1}`, {tape.Name("\U0001F600a")}, .Default, .Missing, ""})
+	// `\\`, `\n` and `\"` end the key, and each decodes to a byte that no raw byte of the key gives.
+	expect_find(t, {`{"a\\":1}`, {tape.Name(`a\`)}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\\":1}`, {tape.Name("ab")}, .Default, .Missing, ""})
+	expect_find(t, {`{"a\n":1}`, {tape.Name("a\n")}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\n":1}`, {tape.Name("an")}, .Default, .Missing, ""})
+	expect_find(t, {`{"a\"":1}`, {tape.Name(`a"`)}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\"":1}`, {tape.Name("a?")}, .Default, .Missing, ""})
+	// A `\uXXXX` that decodes to two bytes, at the end and before the key's last byte.
+	expect_find(t, {`{"a\u00e9":1}`, {tape.Name("a\u00e9")}, .Default, .Found, "1"})
+	expect_find(t, {`{"a\u00e9x":1}`, {tape.Name("a\u00e9y")}, .Default, .Missing, ""})
+	// The escapes the tail check reads past: a `\u` six bytes before a last byte that is not `u`, and a `\` two
+	// bytes before a last byte that is not escaped.
+	expect_find(t, {`{"\u0061\u0062c":1}`, {tape.Name("abc")}, .Default, .Found, "1"})
+	expect_find(t, {`{"\u0061\u0062c":1}`, {tape.Name("abd")}, .Default, .Missing, ""})
+	// A repeated key still answers by policy, decoded or not.
+	expect_find(t, {`{"k\u0061100000":1,"ka199999":2}`, {tape.Name("ka199999")}, .Default, .Found, "2"})
+	expect_find(t, {`{"k\u0061100000":1,"ka199999":2}`, {tape.Name("ka199999")}, .Last, .Found, "2"})
+	expect_find(t, {`{"ka199999":2,"k\u0061100000":1}`, {tape.Name("ka199999")}, .First, .Found, "2"})
+}
+
+// A key longer than the two words a compare loads is read whole, so the bytes between the words still keep a key
+// that is not the step's from being taken.
+@(test)
+find_reads_long_keys_whole :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Twenty bytes: the first and last eight match the step's, the four between do not.
+	expect_find(t, {`{"0123456789abcdefghij":1}`, {tape.Name("01234567XXabcdefghij")}, .Default, .Missing, ""})
+	expect_find(t, {`{"01234567XXabcdefghij":1}`, {tape.Name("01234567XXabcdefghij")}, .Default, .Found, "1"})
+	expect_find(t, {`{"0123456789abcdefghij":1}`, {tape.Name("0123456789abcdefghij")}, .Default, .Found, "1"})
+	// An escaped key longer than the words is decoded as it is compared, at any length.
+	expect_find(t, {`{"\u00610123456789abcdefghij":1}`, {tape.Name("a0123456789abcdefghij")}, .Default, .Found, "1"})
+	expect_find(t, {`{"\u00610123456789abcdefghij":1}`, {tape.Name("a0123456789abcdefghik")}, .Default, .Missing, ""})
+}
+
 // A path holds any number of steps, and a negative index reaches any distance from the end.
 @(test)
 find_takes_any_path :: proc(t: ^testing.T) {
@@ -372,6 +422,11 @@ path_reads_refuse_a_build_only_dups_policy :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"dups"})) {
 			return
 		}
+		doc, _ := json.build(src, allocator = context.temp_allocator)
+		_, qerr := json.query({doc = &doc}, &demand, {dups = dups})
+		if !testing.expect_value(t, qerr, tape.Error(tape.Bad_Option{"dups"})) {
+			return
+		}
 	}
 }
 
@@ -391,7 +446,7 @@ validate_refuses_a_dups_policy_it_cannot_honour :: proc(t: ^testing.T) {
 			testing.expectf(t, n == 0 && r.err == tape.Error(tape.Bad_Option{"dups"}), "%v records: %d %v", dups, n, r.err)
 		} else {
 			testing.expectf(t, err == nil, "%v: %v", dups, err)
-			testing.expectf(t, n == 1 && out[0].err == nil, "%v records: %d %v", dups, n, out[0])
+			testing.expectf(t, n == 0 && r.err == nil && r.index == 1, "%v records: %d %v %v", dups, n, out[0], r.err)
 		}
 	}
 }
@@ -415,6 +470,7 @@ reads_refuse_options_of_another_format :: proc(t: ^testing.T) {
 	out: [1]tape.Record
 	n := json.records_validate(&r, out[:])
 	testing.expectf(t, n == 0 && r.err == want, "records: %d %v", n, r.err)
+	testing.expect_value(t, json.validate(src, .Json, {format = tape.Dsv_Options{}}), want)
 }
 
 // The walk, a text in pieces and a build on a runner's threads refuse them too.
@@ -433,4 +489,26 @@ walks_refuse_options_of_another_format :: proc(t: ^testing.T) {
 	runner: tape.Runner
 	_, berr := json.build(src, .Json, {format = other, runner = &runner})
 	testing.expect_value(t, berr, want)
+}
+
+// A key that matches the path's name at its first and last words but not between them is not the member the path takes,
+// at every key length where the words do not cover the key, and a key that matches is taken under each policy of
+// repeated keys.
+@(test)
+find_takes_a_key_by_every_byte :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	for width in ([]int{1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 40}) {
+		name := strings.repeat("k", width, context.temp_allocator)
+		near := make([]u8, width, context.temp_allocator)
+		copy(near, name)
+		near[width / 2] = 'j'
+		for dups in ([]tape.Duplicates{.First, .Last, .Group}) {
+			src := strings.concatenate({`{"`, string(near), `":1,"`, name, `":2,"`, string(near), `":3,"`, name, `":4}`}, context.temp_allocator)
+			text := "4" if dups == .Last else "2"
+			expect_find(t, {src, {tape.Name(name)}, dups, .Found, text})
+			nested := strings.concatenate({`{"`, name, `":{"`, string(near), `":5,"`, name, `":6}}`}, context.temp_allocator)
+			expect_find(t, {nested, {tape.Name(name), tape.Name(name)}, dups, .Found, "6"})
+		}
+	}
 }

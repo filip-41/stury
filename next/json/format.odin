@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 // The reads of `spec`, for a caller that picks the format at run time, to use with the handle `as` returns. Nil for a
 // `spec` out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, 1, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, tape.FORMAT_ID_JSON, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
 }
 
 // The offset just past the close of container node `at` of `doc`, counting the closes of the containers its last
@@ -89,6 +89,6 @@ line_comment_end :: proc "contextless" (src: []u8, p: u64, json5: bool) -> u64 #
 // The size in bytes of a buffer that holds the decoded text of node `t`: its span, since an escape decodes to no more
 // bytes than it spells, or three times the span for a `SPELLING_LAX` node, since a tolerated byte reads as U+FFFD.
 @(private)
-decode_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
+decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	return int(t.n) * (3 if t.spelling & tape.SPELLING_LAX != 0 else 1)
 }

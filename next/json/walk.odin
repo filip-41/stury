@@ -29,12 +29,6 @@ MAX_LEVELS :: u64(max(int) / size_of(u32))
 // calls. A thread with less faults on its guard page, as a read first reads this much of it a page at a time.
 READ_STACK :: 48 * 1024
 
-// The distance between the stack probe's reads, a guard page at the least: a page of 16 KiB on arm64 macOS, else 4 KiB.
-@(private)
-STACK_PAGE :: 16 * 1024 when ODIN_OS == .Darwin && ODIN_ARCH == .arm64 else 4 * 1024
-
-#assert(READ_STACK % STACK_PAGE == 0)
-
 // A walk's state outside its registers, for hook type `H` of capabilities `C`, its protocol's. A walk with `LAX` counts
 // its containers within `Budget.steps` and reads a text in pieces, and one without counts nothing and reads a whole
 // text, with neither in its code. Every walk takes the rules of `tolerate`, which it tests only at a byte it would
@@ -47,13 +41,14 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	rooms:     uintptr,
 	hooks:     ^H,
 	stack:     [^]u32, // per open level, its parent's close bracket in the low byte and gap slot above, restored at its close
+	ind:       u64, // the predicted indent (whitespace.odin)
+	depth:     u64, // levels `stack` and the hook hold
+	gap_lo:    u64, // where the gap being read started
 	regs:      ^hook.Regs, // the hook's registers where the walk ended
 	resume:    [^]u8, // where a string's first escape is, from the state that found it
 	allocator: runtime.Allocator, // what `stack` grows in past the frame's levels
-	depth:     u64, // levels `stack` and the hook hold
 	limit:     u64, // `Budget.depth`
 	room:      u64, // levels `stack` holds
-	gap_lo:    u64, // where the gap being read started
 	grow:      u64, // where the token that found the hook's room full starts
 	gaps:      Gaps,
 	owned:     bool, // `stack` is the allocator's
@@ -62,14 +57,42 @@ Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	tolerated: bool, // the walk took a rule of `tolerate`
 	rested:    bool, // with `.Skips`, the hook answered `Rest`, so the root's foot comments are not its
 	refused:   u8, // with JSON5, strings the block reader refused, less those it read, see `BLOCK_RETIRE`
-	// Leaves no gap, as Odin zeroes a struct with one that is declared `---`. The fields before `depth` are eight
-	// pointers.
+	// Leaves no gap, as Odin zeroes a struct with one that is declared `---`. Pointer runs before `u64` fields are
+	// multiples of four pointers, so alignment stays gap-free on both 64-bit and `wasm32`.
 	_:         [2]u8,
 	// With `LAX`, one more than the containers the walk may still open, 0 once it opened one past `Budget.steps`.
 	steps:     [int(LAX)]u64,
 	ctx:       ^runtime.Context, // the caller's, for the calls of `allocator`, nil only when the frame's levels suffice
 	// With `LAX`, the text in pieces the walk reads a window of, nil for a whole text.
 	piece:     [int(LAX)]^Piece_Walk,
+}
+
+// On AMD64, `ind` lives in `Walk.ind` so `preserve/none` states take 8 register arguments instead of 9, avoiding
+// register exhaustion and red-zone spills. On ARM64 and WASM32, registers/locals are plentiful so `ind` stays a live
+// state argument with zero memory traffic.
+@(private)
+IND_IN_WALK :: ODIN_ARCH == .amd64
+
+@(private)
+Indent_Arg :: [0]u64 when IND_IN_WALK else u64
+
+@(private, require_results)
+indent_ptr :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), ind: ^Indent_Arg) -> ^u64 {
+	when IND_IN_WALK {
+		return &w.ind
+	} else {
+		return ind
+	}
+}
+
+@(private, require_results)
+indent_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) -> Indent_Arg {
+	when IND_IN_WALK {
+		w.ind = INDENT_START
+		return {}
+	} else {
+		return INDENT_START
+	}
 }
 
 // The kernel tier the states are built for. The floor, as the walk's 16-byte reads gain nothing from a wider tier.
@@ -90,7 +113,7 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 	// Left unzeroed, as `gap_new_row` zeroes each row's `child` it makes and `gap_row_live` its slots.
 	w: Walk(S, H, LAX, C) = ---
 	walk_init(&w, src, raw_data(stack[:]), h, regs, allocator, ctx, limit, tolerate, steps)
-	w.depth = held_depth(h, regs, min(w.limit, WALK_LEVELS))
+	w.depth = hook.held_depth(h, regs, min(w.limit, WALK_LEVELS))
 	when .Walk in C {
 		h.walk = &w
 	}
@@ -103,10 +126,10 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 		if pw != nil {
 			r = piece_walk(&w, pw, p, end, on)
 		} else {
-			r = enter(p, end, INDENT_START, &w, regs^, m, on)
+			r = enter(p, end, indent_start(&w), &w, regs^, m, on)
 		}
 	} else {
-		r = enter(p, end, INDENT_START, &w, regs^, m, on)
+		r = enter(p, end, indent_start(&w), &w, regs^, m, on)
 	}
 	when LAX {
 		// A foot read on from a run of comments was judged to the text's end, whose bytes before the window are gone.
@@ -128,7 +151,7 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 		}
 	}
 	if w.owned {
-		levels_free(&w)
+		hook.levels_free(&w)
 	}
 	return r, w.tolerated
 }
@@ -147,7 +170,7 @@ walk_init :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: 
 @(private)
 walk_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, stack: [^]u32, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, limit: u64, tolerate: tape.Tolerances, steps: u64) {
 	w.base, w.hooks, w.stack, w.regs, w.allocator, w.ctx = raw_data(src), h, stack, regs, allocator, ctx
-	w.limit, w.room, w.owned = min(limit, MAX_LEVELS), WALK_LEVELS, false
+	w.ind, w.limit, w.room, w.owned = INDENT_START, min(limit, MAX_LEVELS), WALK_LEVELS, false
 	when S == .Json5 {
 		w.refused = 0
 	}
@@ -234,38 +257,14 @@ root_tail :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	#assert(.Rooms not_in C)
 	levels: [REWALK_LEVELS]u32 = ---
-	stack, wregs, resume, depth, limit, room, gap_lo, grow, owned := w.stack, w.regs, w.resume, w.depth, w.limit, w.room, w.gap_lo, w.grow, w.owned
-	w.stack, w.regs, w.limit, w.room, w.owned = raw_data(levels[:]), regs, MAX_LEVELS, REWALK_LEVELS, false
-	w.depth = held_depth(w.hooks, regs, REWALK_LEVELS)
-	r := enter(raw_data(src)[lo:], raw_data(src)[len(src):], INDENT_START, w, regs^, GAP_OFF, on)
-	if w.owned {
-		levels_free(w)
-	}
-	w.stack, w.regs, w.resume, w.depth, w.limit, w.room, w.gap_lo, w.grow, w.owned = stack, wregs, resume, depth, limit, room, gap_lo, grow, owned
+	saved := hook.levels_scope(w, 0)
+	wregs, resume, ind, gap_lo, grow := w.regs, w.resume, w.ind, w.gap_lo, w.grow
+	w.stack, w.regs, w.limit, w.room = raw_data(levels[:]), regs, MAX_LEVELS, REWALK_LEVELS
+	w.depth = hook.held_depth(w.hooks, regs, REWALK_LEVELS)
+	r := enter(raw_data(src)[lo:], raw_data(src)[len(src):], indent_start(w), w, regs^, GAP_OFF, on)
+	hook.levels_leave(w, saved)
+	w.regs, w.resume, w.ind, w.gap_lo, w.grow = wregs, resume, ind, gap_lo, grow
 	return r
-}
-
-// Reads the `READ_STACK` bytes below the stack pointer a page at a time from the top, so that on a thread with less
-// stack the read faults on its guard page before its frames are written past it. WebAssembly's shadow stack has no
-// guard page and traps at its base, which the frame alone reaches, so the probe reads nothing there.
-@(private, no_sanitize_address)
-probe_stack :: #force_no_inline proc "contextless" () {
-	when ODIN_ARCH != .wasm32 && ODIN_ARCH != .wasm64p32 {
-		sp := uintptr(intrinsics.stack_pointer())
-		for k := uintptr(STACK_PAGE); k <= READ_STACK; k += STACK_PAGE {
-			_ = intrinsics.volatile_load((^u8)(sp - k))
-		}
-	}
-}
-
-// The open levels the hook has room for, at most `room`.
-@(private)
-held_depth :: #force_inline proc "contextless" (h: ^$H, regs: ^hook.Regs, room: u64) -> u64 {
-	when .Levels in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0) {
-		return min(room, u64(hook.levels_held(h)) - regs.c)
-	} else {
-		return room
-	}
 }
 
 // Enters the walk at the value at `p`, at the indent and gap slot of the level it starts in. A call from a frame with a
@@ -274,12 +273,12 @@ held_depth :: #force_inline proc "contextless" (h: ^$H, regs: ^hook.Regs, room: 
 // this is a call of its own, whose frame has none.
 when .Address in ODIN_SANITIZER_FLAGS {
 	@(private)
-	enter :: #force_no_inline proc "contextless" (p, end: [^]u8, ind: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	enter :: #force_no_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 		return st_value(p, end, 0, ind, w, hs.a, hs.b, hs.c, m, on)
 	}
 } else {
 	@(private)
-	enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 		return st_value(p, end, 0, ind, w, hs.a, hs.b, hs.c, m, on)
 	}
 }
@@ -287,12 +286,12 @@ when .Address in ODIN_SANITIZER_FLAGS {
 // `enter` past a comma in the container `d` names, as a walk of a seam starts.
 when .Address in ODIN_SANITIZER_FLAGS {
 	@(private)
-	enter_member :: #force_no_inline proc "contextless" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	enter_member :: #force_no_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 		return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
 	}
 } else {
 	@(private)
-	enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 		return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
 	}
 }
@@ -303,19 +302,20 @@ when .Address in ODIN_SANITIZER_FLAGS {
 // it. It is a call because `#must_tail` cannot jump between walks. `given` says the hook was given the value's token,
 // a container's whose step the walk took.
 @(private, cold)
-pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d, ind: u64, hs: hook.Regs, m: u64, given: bool) -> hook.Walk_Result {
+pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d: u64, ind: Indent_Arg, hs: hook.Regs, m: u64, given: bool) -> hook.Walk_Result {
 	#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)))
 	when LAX {
 		w.steps[0] += u64(given) // the container's step, taken again as its bracket is read again
 	}
-	slot := d >> 1
-	stack, depth, limit, room, owned := w.stack, w.depth, w.limit, w.room, w.owned
-	w.stack, w.depth, w.limit, w.room, w.owned = stack[slot:], depth - slot, limit - slot, room - slot, false
-	r := enter(p, end, ind, (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w), hs, m, hook.no_hook)
-	if w.owned {
-		levels_free(w)
+	when IND_IN_WALK {
+		saved_ind := w.ind
 	}
-	w.stack, w.depth, w.limit, w.room, w.owned = stack, depth, limit, room, owned
+	saved := hook.levels_scope(w, d >> 1)
+	r := enter(p, end, ind, (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w), hs, m, hook.no_hook)
+	hook.levels_leave(w, saved)
+	when IND_IN_WALK {
+		w.ind = saved_ind
+	}
 	return r
 }
 
@@ -323,7 +323,7 @@ pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 // `Whole`, in the same walk read as one of the inner hook, as `pass_over` judges one. `hs` are the hook's registers,
 // which leave it past the container.
 @(private)
-keep_over :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d, ind: u64, hs: ^hook.Regs, m: u64, $STUBS: bool) -> hook.Walk_Result {
+keep_over :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d: u64, ind: Indent_Arg, hs: ^hook.Regs, m: u64, $STUBS: bool) -> hook.Walk_Result {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 	when STUBS {
@@ -336,7 +336,7 @@ keep_over :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, en
 // The inner walk reads the inner hook's room when it starts, and the walk the hook's room when it ends, as a hook with
 // `.Rooms` is given a node only while its room has place for it, in every walk.
 @(private)
-keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "contextless" (h: rawptr) -> rawptr, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d, ind: u64, hs: ^hook.Regs, m: u64) -> hook.Walk_Result {
+keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "contextless" (h: rawptr) -> rawptr, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d: u64, ind: Indent_Arg, hs: ^hook.Regs, m: u64) -> hook.Walk_Result {
 	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
 	#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, Inner, LAX, IC)))
 	on :: #force_inline proc "contextless" (h: ^Inner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
@@ -344,9 +344,10 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	}
 	inner := (^Walk(S, Inner, LAX, IC))(w)
 	hooks := w.hooks
-	slot := d >> 1
-	stack, depth, limit, room, owned := w.stack, w.depth, w.limit, w.room, w.owned
-	w.stack, w.depth, w.limit, w.room, w.owned = stack[slot:], depth - slot, limit - slot, room - slot, false
+	when IND_IN_WALK {
+		saved_ind := w.ind
+	}
+	saved := hook.levels_scope(w, d >> 1)
 	inner.hooks = (^Inner)(of(hooks))
 	when LAX {
 		w.steps[0] += 1 // the container's step, taken again as its bracket is read again
@@ -356,14 +357,14 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	}
 	r := enter(p, end, ind, inner, hs^, m, on)
 	hs^ = w.regs^
-	if w.owned {
-		levels_free(w)
+	hook.levels_leave(w, saved)
+	when IND_IN_WALK {
+		w.ind = saved_ind
 	}
 	w.hooks = hooks
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(hooks)
 	}
-	w.stack, w.depth, w.limit, w.room, w.owned = stack, depth, limit, room, owned
 	return r
 }
 
@@ -443,62 +444,12 @@ at :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p: [^]u8) ->
 	return u64(intrinsics.ptr_sub(p, w.base))
 }
 
-// Doubles the levels the walk and its hook hold, up to `limit`, at the walk's deepest level with `open` levels open
-// in its hook, with registers `hs` and the text at `p`. The walk's own levels move to its allocator only past the `room`
-// of its frame. Returns 0, or the outcome when the limit is reached or memory is refused.
-@(private, cold)
-deepen :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, p: [^]u8, open: u64) -> u8 {
-	if w.depth >= w.limit {
-		return hook.WALK_TOO_DEEP
-	}
-	want := min(w.limit, 2 * w.depth + 1)
-	// Each level the walk adds opens one more in the hook at most.
-	when .Levels in C {
-		if want_held := int(open + want - w.depth); hook.levels_held(w.hooks) < want_held && !hook.levels_grow(w.hooks, want_held, hs, at(w, p)) {
-			return hook.WALK_NO_MEMORY
-		}
-	}
-	if want > w.room && !levels_room(w, want) {
-		return hook.WALK_NO_MEMORY
-	}
-	when .Rooms in C {
-		// Growing the hook's levels may have grown its room.
-		w.rooms = hook.rooms_end(w.hooks)
-	}
-	w.depth = want
-	return 0
-}
-
-// Moves the walk's levels to a block of its allocator that holds `want` of them, or returns false.
-@(private, cold)
-levels_room :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), want: u64) -> bool {
-	{
-		context = w.ctx^
-		size := int(want) * size_of(u32)
-		stack: []u8
-		err: runtime.Allocator_Error
-		if w.owned {
-			stack, err = runtime.non_zero_mem_resize(w.stack, int(w.room) * size_of(u32), size, align_of(u32), w.allocator)
-		} else {
-			stack, err = runtime.mem_alloc_non_zeroed(size, align_of(u32), w.allocator)
-		}
-		// A nil allocator gives no memory and no error.
-		if err != nil || stack == nil {
-			return false
-		}
-		if !w.owned {
-			intrinsics.mem_copy_non_overlapping(raw_data(stack), w.stack, int(w.depth) * size_of(u32))
-		}
-		w.stack, w.owned, w.room = ([^]u32)(raw_data(stack)), true, want
-	}
-	return true
-}
-
-// Gives the walk's levels back to its allocator.
-@(private, cold)
-levels_free :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
-	context = w.ctx^
-	runtime.mem_free_with_size(w.stack, int(w.room) * size_of(u32), w.allocator)
+// Doubles the levels the walk and its hook hold, at the walk's deepest level with `open` levels open in its hook, with
+// registers `hs` and the text at `p`. Each level the walk adds opens one more in the hook at most. Returns 0, or the
+// outcome when the limit is reached or memory is refused.
+@(private)
+deepen :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, p: [^]u8, open: u64) -> u8 {
+	return hook.deepen(w, hs, int(open) - int(w.depth), at(w, p))
 }
 
 @(private)

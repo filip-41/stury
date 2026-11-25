@@ -2,9 +2,10 @@ package json
 
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // The names a JSON user calls beside the reads, so that a program reading JSON imports this package alone. The rest of
-// `lib/core/tape` serves walks and hooks. The C header mirrors this list.
+// `lib/core/tape` serves walks and hooks.
 
 // A document and the place of a node in it.
 Document :: tape.Document
@@ -39,6 +40,7 @@ Name :: tape.Name
 Index :: tape.Index
 All :: tape.All
 Slice :: tape.Slice
+Descend :: tape.Descend
 Grain :: tape.Grain
 Demand :: tape.Demand
 demand_of :: tape.demand_of
@@ -54,6 +56,7 @@ Span_Answer :: tape.Span_Answer
 Presence :: tape.Presence
 Framing :: tape.Framing
 Record :: tape.Record
+Bad_Record :: tape.Bad_Record
 error_message :: tape.error_message
 
 // The readers over a document, or over the text a `find` answer or a record's key was read in.
@@ -62,6 +65,7 @@ Doc_Index :: tape.Doc_Index
 Children :: tape.Children
 root :: tape.root
 answer :: tape.answer
+query :: build.query
 member :: tape.member
 element :: tape.element
 length :: tape.length
@@ -81,3 +85,6 @@ number_form :: tape.number_form
 number_exact :: tape.number_exact
 text_is_ascii :: tape.text_is_ascii
 destroy :: tape.destroy
+clone_document :: tape.clone_document
+records_window :: tape.records_window
+records_skip :: tape.records_skip

@@ -11,6 +11,7 @@ Demand :: struct {
 	paths:     []Demand_Path, // one per path, in the order `demand_of` was given them
 	reach:     u64, // the greatest `Demand_Path.repeats`, past which no path settles
 	limited:   bool, // some path has a `limit`
+	deep:      bool, // some path has a `Descend` step
 	facts:     bool, // the read keeps the facts of the nodes it keeps, as a build does
 	allocator: runtime.Allocator,
 }
@@ -23,7 +24,10 @@ Demand_Node :: struct {
 	last:           u32, // its last descendant, so the nodes under it are those up to `last`
 	lengths:        u64, // a bit per length its `Name` steps have, past 63 counted from 0
 	heads:          u64, // a bit per first byte its `Name` steps have, by the byte's low six bits
+	tails:          u64, // a bit per last byte its `Name` steps have, by the byte's low six bits
 	neg:            u64, // the furthest back a negative `Index` or `Slice` end of it reaches, else 0
+	fills:          u64, // the fewest elements an array has for each of its `Index` steps to take one
+	places:         u64, // a bit per element below 64 one of its `Index` steps takes
 	names, indexes: u32, // how many `Name` steps it has, and how many `Index` steps
 	// The elements from `takes_from` up to `takes_to` are those all its `Slice` steps from the start and `All` steps with
 	// a limit take, every element for none.
@@ -34,6 +38,12 @@ Demand_Node :: struct {
 	whole:          bool, // it ends a path whose grain is `.Whole`
 	keys:           bool, // it ends a path whose grain is `.Keys`, and none whose grain is `.Whole`
 	slices:         bool, // it has a `Slice` step with an end from the end
+	sliced:         bool, // it has a `Slice` step
+	// It is reached through a `Descend` step, so it takes every child of a container it is live in through an `All`
+	// edge to itself, takes the members of a `Name` step as written, and a value its steps cannot follow gives no
+	// answer.
+	deep:           bool,
+	descend:        u32, // the node its `Descend` step leads to, which takes each value it takes, 0 for none
 }
 
 // A step from a node to the node of the longer prefix.
@@ -53,8 +63,9 @@ Demand_Path :: struct {
 	length:   u32, // its steps
 	limit:    u32, // the most answers it keeps, the first in document order, 0 for every one
 	// The index of its first step from the end, a negative `Index` or a `Slice` with an end from the end, which takes
-	// back the answers of elements it passes, else its length.
+	// back the answers of elements it passes, or of a `Descend`, else its length.
 	takes_back: u32,
+	grain:      Grain, // what it keeps of each value it ends at
 }
 
 // Whether every step of `d` from the root is an `All` with no limit, so the root's children are all reached by the same
@@ -112,6 +123,14 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		append(&grown[at].ends, u32(p)) or_return
 		n_ends += 1
 	}
+	// Each node a `Descend` leads to has an `All` edge to itself beside its own.
+	for g in grown {
+		for e in g.edges {
+			if _, descends := e.step.(Descend); descends {
+				n_edges += 1
+			}
+		}
+	}
 	// Preorder numbers, so the nodes under a node follow it.
 	order := make([dynamic]u32, 0, len(grown), allocator) or_return
 	defer delete(order)
@@ -160,9 +179,21 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	ne, nd := 0, 0
 	for old, i in order {
 		g := grown[old]
-		d.nodes[i] = {edges = u32(ne), n_edges = u32(len(g.edges)), ends = u32(nd), n_ends = u32(len(g.ends)), last = u32(i), takes_to = max(u64)}
+		// A node's parent, which comes first, marks it deep, and a `Descend` it leads to with a `descend` of `max(u32)`.
+		deep, target := d.nodes[i].deep, d.nodes[i].descend == max(u32)
+		d.nodes[i] = {edges = u32(ne), n_edges = u32(len(g.edges)) + u32(target), ends = u32(nd), n_ends = u32(len(g.ends)), last = u32(i), takes_to = max(u64), deep = deep}
 		for e in g.edges {
-			d.edges[ne] = {e.step, renumber[e.to]}
+			to := renumber[e.to]
+			d.edges[ne] = {e.step, to}
+			ne += 1
+			_, descends := e.step.(Descend)
+			d.nodes[to].deep = deep || descends
+			if descends {
+				d.nodes[i].descend, d.nodes[to].descend = to, max(u32)
+			}
+		}
+		if target {
+			d.edges[ne] = {All{}, u32(i)}
 			ne += 1
 		}
 		copy(d.ends[nd:], g.ends[:])
@@ -181,6 +212,10 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 			case Index:
 				n.indexes += 1
 				n.others ||= step >= 0
+				n.fills = max(n.fills, u64(step) + 1 if step >= 0 else u64(-step))
+				if step >= 0 && step < 64 {
+					n.places |= 1 << uint(step)
+				}
 				n.neg = max(n.neg, step_reach(step))
 			case All:
 				n.others, n.alls = true, true
@@ -190,6 +225,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 			case Slice:
 				// A slice from the end takes only elements a ring holds, as a negative `Index` does.
 				n.others ||= step.lo >= 0
+				n.sliced = true
 				n.neg = max(n.neg, step_reach(step))
 				if step_reach(step) > 0 {
 					n.slices = true
@@ -202,6 +238,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 				n.lengths |= 1 << (uint(len(step)) & 63)
 				if len(step) > 0 {
 					n.heads |= 1 << (string(step)[0] & 63)
+					n.tails |= 1 << (string(step)[len(step) - 1] & 63)
 				}
 			}
 		}
@@ -213,22 +250,24 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	}
 	for path, p in paths {
 		x := Demand_Path{alls_end = 0, repeats = u32(len(path)), named = u32(len(path)), length = u32(len(path)), takes_back = u32(len(path))}
+		x.grain = grains[p] if p < len(grains) else .Whole
 
 		for step, i in path {
-			switch s in step {
+			// `repeats` and `takes_back` read a `Name` as `.First` does, which takes one member and none back.
+			// `path_settles` and `path_final` add the policy's own reading.
+			if !step_takes_one(step, .First) {
+				x.repeats = min(x.repeats, u32(i))
+			}
+			_, descends := step.(Descend)
+			// An answer under a `Descend` is final once the walk leaves the value the `Descend` starts at, as a value
+			// inside it may come after the answers a limit holds.
+			if step_replaces(step, .First) || descends {
+				x.takes_back = min(x.takes_back, u32(i))
+			}
+			d.deep ||= descends
+			#partial switch _ in step {
 			case All:
 				x.alls_end = u32(i + 1)
-				x.repeats = min(x.repeats, u32(i))
-			case Index:
-				if s < 0 {
-					x.repeats = min(x.repeats, u32(i))
-					x.takes_back = min(x.takes_back, u32(i))
-				}
-			case Slice:
-				x.repeats = min(x.repeats, u32(i))
-				if step_reach(s) > 0 {
-					x.takes_back = min(x.takes_back, u32(i))
-				}
 			case Name:
 				x.named = min(x.named, u32(i))
 			}

@@ -27,11 +27,10 @@ Finder :: struct {
 	entered:   int,
 	replacers: int, // entered containers whose answer a later member or element can replace
 	dups:      tape.Duplicates, // the read's policy, resolved
-	first:     bool, // under `.First` the first member of a repeated key answers
-	group:     bool, // under `.Group` each member of a repeated key answers in turn, the first that gives one taken
 	rewalks:   bool, // the format has `.Rewalk`
 	stop:      bool, // `stop_early`
 	want:      bool, // the next value token is the one the path takes
+	keyed:     bool, // with `want`, the next token is the value of a key `finder_hook` took itself, of a `Name` step
 	skip_end:  bool, // the next token is the `End` of a container this hook skipped
 	pending:   bool, // that `End` closes the answer, or with `ringing` an element whose span the ring keeps
 	ringing:   bool,
@@ -86,6 +85,30 @@ Find_Level :: struct {
 	object:  bool,
 }
 
+// The steps a find of `format` under `opts` follows of `path`, or why the find is refused, as `path_read_refused` judges
+// it. A `Descend` at its end answers first the value the steps before it reach, so it is left out. A `Descend` with
+// steps after it is refused, as its answers lie at any depth, which takes a scan's set of steps live in each container
+// where a find holds a level per step.
+@(private)
+find_path :: proc "contextless" (format: ^tape.Format, opts: tape.Options, path: []tape.Step) -> ([]tape.Step, tape.Error) {
+	if e := path_read_refused(format, opts); e != nil {
+		return nil, e
+	}
+	n := len(path)
+	for n > 0 {
+		if _, descends := path[n - 1].(tape.Descend); !descends {
+			break
+		}
+		n -= 1
+	}
+	for s in path[:n] {
+		if _, descends := s.(tape.Descend); descends {
+			return nil, tape.Bad_Option{"path"}
+		}
+	}
+	return path[:n], nil
+}
+
 // The answer while the value taken last has given none, which `[]` of an empty array leaves. A path that ends with it
 // answers `.Missing`.
 @(private)
@@ -101,11 +124,10 @@ finder_start :: proc(f: ^Finder, src: []u8, format: ^tape.Format, steps: []tape.
 	MAX_ANSWERS :: int(min(u64(max(u32)), u64(max(int) / (2 * size_of(tape.Span_Answer)))))
 	answers := 0
 	rewalks := .Rewalk in format.caps && rewalk != nil
-	text := len(src) if rewalk != nil else max(int)
 	for step, i in steps {
 		#partial switch v in step {
 		case tape.Index, tape.Slice:
-			if size := finder_ring_size(steps, i, text, rewalks); size > 0 {
+			if size := finder_ring_size(steps, i, src, rewalk != nil, rewalks); size > 0 {
 				if size > MAX_ANSWERS - answers {
 					return .Out_Of_Memory
 				}
@@ -128,7 +150,7 @@ finder_start :: proc(f: ^Finder, src: []u8, format: ^tape.Format, steps: []tape.
 	f.src, f.key_text, f.steps, f.format, f.respell, f.rewalk, f.answer, f.allocator = src, src, steps, format, respell, rewalk, FIND_NONE, allocator
 	f.bounds, f.rewalks, f.ctx = format.bounds, rewalks, context
 	f.dups = tape.read_dups(format, dups)
-	f.first, f.group, f.stop, f.want = f.dups == .First, f.dups == .Group, read.stop_early, true
+	f.stop, f.want = read.stop_early, true
 	return nil
 }
 
@@ -163,7 +185,7 @@ finder_reset :: proc(f: ^Finder, room: ^Find_Room) {
 		runtime.mem_free_with_size(raw_data(f.ring_block), len(f.ring_block), f.allocator)
 		f.ring_block, f.answers, f.answers_cap = nil, raw_data(room.answers[:]), FIND_ROOM
 	}
-	f.answer, f.want = FIND_NONE, true
+	f.answer, f.want, f.keyed = FIND_NONE, true, false
 	f.entered, f.replacers, f.ring_top = 0, 0, 0
 	f.pending, f.ringing, f.skip_end, f.replay, f.replaying, f.settled, f.refused = false, false, false, false, false, false, false
 	f.keys, f.named, f.quiet, f.count_at = false, false, false, nil
@@ -179,9 +201,20 @@ finder_end :: proc(f: ^Finder) {
 	}
 }
 
-// Passes a key the open container cannot take, or a scalar no step looks at, with a compare or two and no call. Any
-// other token goes to `finder_token`.
-finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
+// Passes a fact, a key the open container cannot take, or a scalar no step looks at, with a compare or two and no
+// call. Any other token goes to `finder_token`.
+finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	return finder_hook_as(h, s, t, false)
+}
+
+// `finder_hook`, which with `NAMES` also takes a raw key of at most sixteen bytes that the open container's `Name` step
+// names, and the value after it, as `finder_keyed` and the close of a `Name` level do, with no call.
+@(private)
+finder_hook_as :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: tape.Token, $NAMES: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
+	// A fact moves no step.
+	if t.role > .Key {
+		return s, .Next
+	}
 	if t.role == .Key {
 		if !h.keys {
 			return s, .Next
@@ -192,9 +225,10 @@ finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: ta
 					return s, .Next
 				}
 				// Reject a raw key whose bytes differ here, so a key shorter than a word needs no call into `finder_key`.
-				// These are the word loads `tape.key_names` would do. A key that matches still falls through, where
-				// `finder_key` checks its kind and takes it. Escaped keys keep that path.
+				// These are the word loads `tape.key_names` would do. A key that matches, and is longer than the two words,
+				// still falls through, where `finder_key` checks it whole. Escaped keys keep that path.
 				n := int(t.n)
+				exact := false
 				if n >= 8 {
 					at := raw_data(h.key_text)[t.lo:]
 					head := intrinsics.unaligned_load((^u64)(at))
@@ -202,6 +236,7 @@ finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: ta
 					if head != h.key_head || tail != h.key_tail {
 						return s, .Next
 					}
+					exact = n <= 2 * size_of(u64) // the two words cover every byte of such a key
 				} else {
 					a, b := raw_data(h.key_text[t.lo:]), raw_data(h.key)
 					same := false
@@ -214,6 +249,15 @@ finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: ta
 						same = n == 0 || a[0] == b[0]
 					}
 					if !same {
+						return s, .Next
+					}
+					exact = true
+				}
+				when NAMES {
+					if exact {
+						// The member is taken here, as `finder_key` would take it, and the value after it is `finder_keyed`'s.
+						h.levels[h.entered - 1].chosen, h.want, h.answer, h.keyed = true, true, FIND_NONE, true
+						h.keys, h.named, h.quiet, h.count_at = false, false, false, nil
 						return s, .Next
 					}
 				}
@@ -242,7 +286,20 @@ finder_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: ta
 		h.skip_end = true
 		return s, .Skip
 	}
-	return s, finder_token(h, t)
+	return s, finder_token(h, t, NAMES)
+}
+
+// `finder_hook` for a walk that passes the value of a member at its key when the hook answers `Skip` there, so a member
+// the path does not take gives neither its tokens nor its `End`. A level that counts its members, as the elements of an
+// `All` or the members of an object under an `All`, still has them given, for the count.
+finder_key_skip_hook :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	if t.role != .Key {
+		return finder_hook_as(h, s, t, true)
+	}
+	// A level the finder takes no key at, or whose step is a `Name`, counts none of its members.
+	passes := !h.keys || h.named
+	r, a := finder_hook_as(h, s, t, true)
+	return r, .Skip if a == .Next && passes && !h.want else a
 }
 
 // Sets the fields `finder_hook` reads, for the tokens up to the next one the finder must look at. A container the
@@ -285,38 +342,71 @@ finder_focus :: #force_inline proc "contextless" (h: ^Finder) #no_bounds_check {
 		} else if h.quiet = !none || lv.count >= tape.slice_cut(step); !h.quiet && step.lo > 0 && lv.count < u64(step.lo) {
 			h.count_at, h.count_to = &lv.count, u64(step.lo)
 		}
+	case tape.Descend:
 	}
 }
 
-// Whether the `Name` of level `lv` may take a member. `none` is true while the value taken last has given no answer.
-// Under `.Last` it takes every member of the key, under `.First` the first, and under `.Group` each until one gives
-// an answer.
+// Whether the `Name` of level `lv` may take a member, as `tape.name_take` judges it. `none` is true while the value
+// taken last has given no answer: under `.Group` the members of the key are taken until one gives an answer.
 @(private)
 finder_names :: #force_inline proc "contextless" (h: ^Finder, lv: ^Find_Level, none: bool) -> bool {
-	return none if h.group else !lv.chosen || !h.first
+	return none if h.dups == .Group else tape.name_take(h.dups, lv.chosen) != .Pass
 }
 
 @(private)
-finder_token :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action {
-	a := finder_step(h, t)
+finder_token :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token, $NAMES: bool) -> hook.Action {
+	a: hook.Action
+	when NAMES {
+		a = finder_keyed(h, t) if h.keyed else finder_step(h, t, true)
+	} else {
+		a = finder_step(h, t, false)
+	}
 	finder_focus(h)
 	return a
 }
 
-// The answer of a walk the finder read to its end or stop.
-finder_answer :: #force_inline proc "contextless" (f: ^Finder) -> tape.Span_Answer {
+// The value of a key `finder_hook` took by a `Name` step. One that opens the object the next `Name` step goes through, or
+// reaches the end of the path, is passed here with no call, and any other goes to `finder_value`.
+@(private)
+finder_keyed :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action #no_bounds_check {
+	h.keyed = false
+	at := h.entered
+	if at == len(h.steps) {
+		h.want = false
+		return finder_reach(h, t, .Found)
+	} else if _, name := h.steps[at].(tape.Name); name && t.kind == .Object {
+		h.want = false
+		h.opens[at] = t.lo
+		h.levels[at] = {ring = h.ring_top, object = true}
+		h.replacers += int(h.dups == .Last)
+		h.entered += 1
+		return .Next
+	}
+	return finder_step(h, t, true)
+}
+
+// The answer of a walk the finder read to its end or stop, which ended with `err` and broke a rule its tolerances let it
+// break when `tolerated`, or the error: the walk's, or a refused growth of a walk read again.
+finder_result :: #force_inline proc "contextless" (f: ^Finder, err: tape.Error, tolerated: bool) -> (tape.Span_Answer, tape.Error) {
+	if err != nil {
+		return {}, err
+	}
+	if f.refused {
+		return {}, runtime.Allocator_Error.Out_Of_Memory
+	}
 	if f.answer.outcome == .Not_Loaded {
-		return {outcome = .Missing}
+		return {outcome = .Missing, tolerated = tolerated}, nil
 	}
 	// A spelled number counts at least one digit, so a spelling of 0 is one the walk left out.
 	if f.answer.kind == .Number && f.answer.spelling == 0 {
 		f.answer.spelling = f.respell(f.src, f.answer.lo, f.answer.hi)
 	}
-	return f.answer
+	f.answer.tolerated = tolerated
+	return f.answer, nil
 }
 
 @(private)
-finder_step :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action {
+finder_step :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token, $NAMES: bool) -> hook.Action #no_bounds_check {
 	if t.role > .Key {
 		return .Next
 	}
@@ -335,9 +425,23 @@ finder_step :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token) -> h
 		return .Next
 	}
 	if h.settled {
-		return .Rest if t.kind == .Array || t.kind == .Object else .Next
+		return read_rest(t)
 	}
 	if t.kind == .End {
+		when NAMES {
+			// The close of an object a `Name` step went through, one of whose members was taken, as `finder_close` sets it.
+			if lv := &h.levels[h.entered - 1]; lv.chosen {
+				if _, name := h.steps[h.entered - 1].(tape.Name); name {
+					h.entered -= 1
+					h.ring_top = lv.ring
+					h.replacers -= int(h.dups == .Last)
+					if h.answer.outcome == .Not_Loaded && finder_spent(h) {
+						h.answer = {outcome = .Missing}
+					}
+					return finder_settle(h)
+				}
+			}
+		}
 		return finder_close(h, t)
 	}
 	if t.role == .Key {
@@ -429,7 +533,7 @@ finder_value :: proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action #n
 		return finder_reach(h, t, .Found)
 	}
 	if step := h.steps[at]; tape.step_enters(step, t.kind) {
-		ring := u32(finder_ring_size(h.steps, at, len(h.src) if h.rewalk != nil else max(int), h.rewalks))
+		ring := u32(finder_ring_size(h.steps, at, h.src, h.rewalk != nil, h.rewalks))
 		return finder_enter(h, tape.step_replaces(step, h.dups), t, ring, tape.step_replays(h.steps, at, h.rewalks))
 	}
 	if t.kind == .Null && tape.path_refused(u64(at), u64(h.alls_end)) == .Missing {
@@ -488,12 +592,52 @@ finder_enter :: #force_inline proc "contextless" (h: ^Finder, replaces: bool, t:
 	return .Next
 }
 
+// Whether the key `t` of `h.key_text` reads as `name`, as `tape.key_names` judges it, with the escaped keys ruled out
+// first by the two checks below. In line in `finder_key`, which is out of line, so the states that emit a key keep the
+// small compares of `finder_hook` alone.
+// `#no_bounds_check` invariant, which `tape.key_names` and `same_text` hold too: `t.lo + u64(t.n) <= u64(len(h.key_text))`.
+@(private, require_results)
+finder_names_key :: #force_inline proc "contextless" (h: ^Finder, t: tape.Token, name: string) -> bool #no_bounds_check {
+	if t.spelling & tape.SPELLING_CREDIT_EXACT != 0 {
+		// An escaped key's source span is longer than its text. One subtract turns it into the decoded length, so a
+		// key of a different length needs no decode.
+		if int(t.n) - int(tape.spelling_credit(t.spelling)) != len(name) {
+			return false
+		}
+		// A key whose last byte is its own and differs there is no key the step names, so it needs no decode:
+		// `same_text` would decode it to find that its last byte differs.
+		if n := int(t.n); n > 0 && len(name) > 0 {
+			raw := raw_data(h.key_text)[t.lo:][:n]
+			if raw[n - 1] != name[len(name) - 1] && finder_tail_own(raw) {
+				return false
+			}
+		}
+	}
+	return tape.key_names(h.format, h.key_text, t, name)
+}
+
+// Whether the last byte of the escaped key text `raw` is a byte of the key's text and not part of an escape. Every
+// escape of a key the walk credits is one `spell.string_escape` reads, and so begins with `\`: the `\` and the character
+// it escapes, which are two bytes, or `\uXXXX`, which are six, or a surrogate pair's two, which are twelve. A walk of
+// JSON is the only one that credits a key (`st_key_string_escaped` reads the credit with `json.key_escaped_head`), so a
+// key that carries an exact credit holds only these escapes. An escape that reaches the last byte is then either the
+// two-byte one, which puts its `\` at `raw[n - 2]`, or a `\u` one, whose `\u` at `raw[n - 6..n - 5]` is the second
+// half's when a pair reaches there. Every other last byte is the key's own.
+@(private, require_results)
+finder_tail_own :: #force_inline proc "contextless" (raw: []u8) -> bool #no_bounds_check {
+	n := len(raw)
+	if n >= 2 && raw[n - 2] == '\\' {
+		return false
+	}
+	return !(n >= 6 && raw[n - 6] == '\\' && raw[n - 5] == 'u')
+}
+
 @(private)
 finder_key :: proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action #no_bounds_check {
 	lv := &h.levels[h.entered - 1]
 	#partial switch step in h.steps[h.entered - 1] {
 	case tape.Name:
-		if finder_names(h, lv, h.answer.outcome == .Not_Loaded) && tape.key_names(h.format, h.key_text, t, string(step)) {
+		if finder_names(h, lv, h.answer.outcome == .Not_Loaded) && finder_names_key(h, t, string(step)) {
 			finder_take(h, lv)
 		}
 	case tape.All:
@@ -564,7 +708,7 @@ finder_close :: proc "contextless" (h: ^Finder, t: tape.Token) -> hook.Action #n
 		} else if lv.size > 0 && !lv.cut {
 			finder_slice_close(h, lv, step)
 		}
-	case tape.All:
+	case tape.All, tape.Descend:
 	case tape.Index:
 		if step >= 0 {
 			if !lv.chosen {
@@ -748,14 +892,14 @@ finder_answers_reserve :: #force_no_inline proc "contextless" (h: ^Finder, entri
 	return true
 }
 
-// Returns the ring entries the negative `Index` or `Slice` end of step `at` needs over a text of `n` bytes: one per
-// element it reaches back to, but none for an `Index` of `-1` when it keeps answers, since the last element's is in
-// hand at the close. An element takes at least one byte, so a ring of more than `n` entries holds nothing more.
+// Returns the ring entries the negative `Index` or `Slice` end of step `at` needs over `src`, read with a `rewalk` when
+// `rewalk` is set: one per element it reaches back to, as `ring_entries` bounds them, but none for an `Index` of `-1`
+// when it keeps answers, since the last element's is in hand at the close.
 @(private)
-finder_ring_size :: #force_inline proc "contextless" (steps: []tape.Step, at: int, n: int, rewalks: bool) -> int {
+finder_ring_size :: #force_inline proc "contextless" (steps: []tape.Step, at: int, src: []u8, rewalk, rewalks: bool) -> int {
 	reach := tape.step_reach(steps[at])
 	if _, index := steps[at].(tape.Index); index && reach == 1 && !tape.step_replays(steps, at, rewalks) {
 		return 0
 	}
-	return int(min(reach, u64(n)))
+	return int(min(ring_entries(reach, src, rewalk), u64(max(int))))
 }

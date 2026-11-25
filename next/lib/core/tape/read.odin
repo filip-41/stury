@@ -5,31 +5,101 @@ import "stury:lib/base/spell"
 
 // The readers a user calls on a scalar node, over the text the node's spans point into.
 
-// The text of the string or plain scalar token `t` of `src`, a text of format `f`, as a `find` answer's node or a
-// record's key: its bytes in the text when it holds no escape, else decoded into `buf`. False for a token of another
-// kind, or a `buf` shorter than `text_room` gives.
+// The text of scalar token `t` of `src`, a text of format `f`: its bytes in the text when it holds no escape, else
+// decoded into `buf`. A string, plain, number or byte string token has a text, a byte string's being its payload, and
+// so does a key of any kind, which a `Name` takes by its text, as a `find` answer's node or a record's key. A null or
+// boolean value has none. A number's text is its exact value: as written, or in a `.Binary` format its value in
+// decimal. False for a token with no text, a `buf` shorter than `text_room` gives, a number of a `.Binary` format
+// whose value is past what its readers spell, and a text whose decode needs the document it was read into, as an XML
+// text that refers to its DTD's entities does, which `node_text_read` reads. A read takes no memory.
 @(require_results)
-node_text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
-	if t.kind != .String && t.kind != .Plain {
+node_text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf: []u8) -> (s: string, ok: bool) {
+	return text_of(f, src, t, buf, nil)
+}
+
+// `node_text_of` for token `t` of `src` read with the format data `ext` of the document holding it, nil for none.
+@(private, require_results)
+text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf: []u8, ext: ^Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
+	if t.kind > .Plain || t.kind < .Number && t.role != .Key {
 		return "", false
 	}
-	if t.spelling & SPELLING_DECODE == 0 {
+	if !text_decoded(f, t) {
 		return string(src[t.lo:][:t.n]), true
 	}
-	return f.decode(src, t, buf)
+	return f.decode(src, t, buf, ext)
+}
+
+// Whether the text of scalar token `t` of a text of format `f` is a decode of its bytes rather than the bytes.
+@(private)
+text_decoded :: #force_inline proc "contextless" (f: ^Format, t: Token) -> bool {
+	return text_decodes(t) || t.kind == .Number && .Binary in f.caps
 }
 
 // `node_text_of` for node `at` of `doc`, false for `NO_NODE`.
 @(require_results)
-node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) -> (s: string, ok: bool) {
-	src, t := node_src_at(doc, at) or_return
-	return node_text_of(doc.format, src, t, buf)
+node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
+	if at == NO_NODE {
+		return "", false
+	}
+	return node_text_token(doc, doc.nodes[at], buf)
+}
+
+// `node_text_of` for token `t` of the text of `doc`, a node of it or a token read from it, as an attribute's value a
+// markup format reads from a fact. A string or plain text with no escape in a document that holds its text reads as
+// its bytes there, and any other through its format.
+@(require_results)
+node_text_token :: #force_inline proc "contextless" (doc: ^Document, t: Token, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
+	if u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0 && .Held not_in doc.flags {
+		return string(doc.src[t.lo:][:t.n]), true
+	}
+	return token_text_read(doc, t, buf)
+}
+
+// `node_text_token` for a token that needs its format to read it.
+@(private, cold)
+token_text_read :: #force_no_inline proc "contextless" (doc: ^Document, t: Token, buf: []u8) -> (s: string, ok: bool) {
+	src, at := node_src(doc, t)
+	return text_of(doc.format, src, at, buf, format_ext(doc))
+}
+
+// The format data of `doc`, nil for none.
+@(private)
+format_ext :: #force_inline proc "contextless" (doc: ^Document) -> ^Format_Ext {
+	return &doc.ext.format if doc.ext != nil else nil
 }
 
 // The text of a string or plain node, of a document or of a format and the text the node was read in.
 node_text :: proc {
 	node_text_of,
 	node_text_in,
+	node_text_token,
+}
+
+// The text of scalar token `t` of `src`, a text of format `f`, in a block of `allocator` that `delete` frees, as
+// `node_text_of` reads it, and also when its decode needs the document it was read into, as a `find` answer's XML text
+// that refers to its DTD's entities: what the decode needs is read from the text, once, in `allocator`. False for a
+// token with no text and when memory is refused.
+@(require_results)
+node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allocator) -> (s: string, ok: bool) {
+	if t.kind > .Plain || t.kind < .Number && t.role != .Key {
+		return "", false
+	}
+	ext: ^Doc_Ext
+	if f.text_ext != nil && text_decoded(f, t) {
+		ext = f.text_ext(src, allocator) or_return
+	}
+	defer free(ext, allocator)
+	format := &ext.format if ext != nil else nil
+	buf, err := make([]u8, max(room_of(f, src, t, format), int(t.n)), allocator)
+	if err != nil {
+		return "", false
+	}
+	text, read := text_of(f, src, t, buf, format)
+	if !read {
+		delete(buf, allocator)
+		return "", false
+	}
+	return string(buf[:copy(buf, text)]), true
 }
 
 // The bytes a format's readers read node `at` of `doc` in, and the node placed in them, false for `NO_NODE`.
@@ -111,23 +181,58 @@ node_number :: proc {
 // `f`, 0 for a scalar that reads as its bytes in the text.
 @(require_results)
 text_room_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node) -> int {
-	if t.kind > .Plain || !text_decodes(t) {
+	return room_of(f, src, t, nil)
+}
+
+// `text_room_of` for token `t` of `src` read with the format data `ext` of the document holding it, nil for none.
+@(private, require_results)
+room_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, ext: ^Format_Ext) -> int {
+	if t.kind > .Plain || !text_decoded(f, t) {
 		return 0
 	}
-	return f.room(src, t)
+	return f.room(src, t, ext)
 }
 
 // `text_room_of` for node `at` of `doc`, 0 for `NO_NODE`.
 @(require_results)
 text_room_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> int {
 	src, t, ok := node_src_at(doc, at)
-	return text_room_of(doc.format, src, t) if ok else 0
+	return room_of(doc.format, src, t, format_ext(doc)) if ok else 0
+}
+
+// `text_room_of` for token `t` of the text of `doc` that is no node of it, as `node_text_token` reads it.
+@(require_results)
+text_room_token :: proc "contextless" (doc: ^Document, t: Token) -> int {
+	src, at := node_src(doc, t)
+	return room_of(doc.format, src, at, format_ext(doc))
+}
+
+// The name of the fact of kind `kind` that node `at` of `doc` holds in its spelling rather than as a span, as its
+// format names it: a `.Style`, how the node is written, as a string's quotes or a number's base, or a `.Tag`, a type
+// the format gives a scalar. False for a node that holds none, for a format that names none and for `NO_NODE`.
+@(require_results)
+fact_name :: proc "contextless" (doc: ^Document, at: Node_Index, kind: Fact_Kind) -> (name: string, ok: bool) {
+	if at == NO_NODE || doc.format == nil || doc.format.fact_name == nil {
+		return "", false
+	}
+	return doc.format.fact_name(doc, at, kind)
+}
+
+// The number of tag `fact` of `doc`, a fact of kind `.Tag`, whose span is the tag's head. False for another fact.
+@(require_results)
+fact_number :: proc "contextless" (doc: ^Document, fact: Fact) -> (spell.Number, bool) {
+	if fact.kind != .Tag {
+		return {}, false
+	}
+	src, t := node_src(doc, {lo = fact.lo, n = fact.n, kind = .Number, role = .Tag})
+	return node_number_of(doc.format, src, t)
 }
 
 // The bytes a buffer needs for `node_text`, of a document or of a format and the text the node was read in.
 text_room :: proc {
 	text_room_of,
 	text_room_in,
+	text_room_token,
 }
 
 // The bytes of scalar token `t` as written in `src`, and whether they hold an escape, so that its text is a decode of

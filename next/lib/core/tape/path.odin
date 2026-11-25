@@ -25,11 +25,18 @@ Slice :: struct {
 
 #assert(size_of(Slice) == 16)
 
+// The value and every value under it, in document order, as jq's and JSONPath's `..` read. An object's members are
+// visited as written, as `All` takes them, and a `Name` past it takes every member of its key, as `.Group` reads. A
+// value the steps past it cannot follow gives no answer. A scan refuses a step from the end past it, which `query`
+// answers, and `find` a step of any kind past it.
+Descend :: struct {}
+
 Step :: union #no_nil {
 	Name,
 	Index,
 	All,
 	Slice,
+	Descend,
 }
 
 // How much of the value at a path's end a read keeps. A scalar is kept whole under every grain.
@@ -75,4 +82,39 @@ Span_Answer :: struct {
 // The node of a scalar answer, which the format's readers take with the text it is in.
 answer_node :: proc "contextless" (a: Span_Answer) -> Node {
 	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - u64(a.head) - u64(a.tail)), kind = a.kind, role = .Value, spelling = a.spelling}
+}
+
+// Whether two path steps are identical.
+step_equal :: proc "contextless" (a, b: Step) -> bool {
+	switch x in a {
+	case Name:
+		y, ok := b.(Name)
+		return ok && x == y
+	case Index:
+		y, ok := b.(Index)
+		return ok && x == y
+	case All:
+		y, ok := b.(All)
+		return ok && x == y
+	case Slice:
+		y, ok := b.(Slice)
+		return ok && x == y
+	case Descend:
+		_, ok := b.(Descend)
+		return ok
+	}
+	return false
+}
+
+// Whether two paths hold identical steps.
+steps_equal :: proc "contextless" (a, b: []Step) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for s, i in a {
+		if !step_equal(s, b[i]) {
+			return false
+		}
+	}
+	return true
 }

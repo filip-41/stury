@@ -70,9 +70,29 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	when .Walk in C {
 		h.walk = &w
 	}
-	r := steps_ended(&w, run(&w, src, 0, p, regs, on))
+	when .Columns in C {
+		// A record of another width than the header's is a fault, unless `.Ragged` reads it. A record the hook replays
+		// has at most `hook.COLUMN_BITS` columns, as `column_bit` gives each its own bit only below that.
+		cells: [hook.COLUMN_BITS]tape.Token = ---
+		h.replay.fixed, h.replay.cells = .Ragged not_in p.tolerate, cells[:]
+	}
+	r: hook.Walk_Result
+	when .Columns in C && S == .Csv && !LAX {
+		if h.alike && len(w.keys) >= MASKED_WIDTH {
+			// The same walk state read by the instance that takes the learnt columns by mask.
+			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(&w)
+			r = steps_ended(m, run(m, src, 0, p, regs, on))
+		} else {
+			r = steps_ended(&w, run(&w, src, 0, p, regs, on))
+		}
+	} else {
+		r = steps_ended(&w, run(&w, src, 0, p, regs, on))
+	}
 	when .Walk in C {
 		h.walk = nil
+	}
+	when .Columns in C {
+		h.replay.cells = nil
 	}
 	if owned != nil {
 		context = ctx^
@@ -93,37 +113,65 @@ walk_record_again :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, 
 	v: Pass(S, H, LAX, C)
 	v.n, v.h, v.delim, v.tolerate, v.start, v.line, v.width, v.keys, v.p = len(src), w.h, w.delim, w.tolerate, 1, 1, w.width, w.keys, w.p
 	v.opened, v.unclosed, v.again = true, true, true
-	when LAX {
-		v.steps[0] = max(u64)
-	}
+	v.steps[0] = max(u64)
 	p := w.p
 	p.limit = max(u64)
 	return run_pass(&v, src, lo, p, regs, on, true)
 }
 
 // Runs the pass instance for `p` over `src` from `lo`: the instance that folds in the defaults when `p` is the default
-// options, else the one with the comment code or the one without. A validate whose walk counts no steps and whose text
+// options, else the one with the comment code, which a pass with no comment byte runs too. A validate whose walk counts no steps and whose text
 // fits `Token.n` runs the instance with no tokens, then places its width fault.
 @(private)
 run :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	when H == hook.No_Hooks && !LAX {
-		if u64(len(src)) - lo <= u64(max(u32)) && p.limit >= RECORD_DEPTH {
+	when H == Record_Run {
+		when LAX {
+			if w.piece[0] != nil {
+				r := run_pass(w, src, lo, p, regs, on, false)
+				return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
+			}
+		}
+		width := w.width
+		r := run_pass(w, src, lo, p, regs, on, false)
+		return field_count_fault(src, record_run_from(w.h, src, lo, r), S, p, r, width)
+	} else when H == hook.No_Hooks {
+		if u64(len(src)) - lo <= u64(max(u32)) && p.limit >= RECORD_DEPTH && counts_cells(w) {
+			when LAX {
+				if w.piece[0] != nil {
+					// A window holds the open record's first byte but not the text before it, so a width fault is
+					// placed from there, against the width the pass has by now.
+					r := run_pass(w, src, lo, p, regs, on, false)
+					return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
+				}
+			}
 			width := w.width
-			return field_count_fault(src, lo, S, p, run_pass(w, src, lo, p, regs, on, false), width)
+			r := run_pass(w, src, lo, p, regs, on, false)
+			return field_count_fault(src, lo, S, p, r, width)
 		}
 	}
 	return run_pass(w, src, lo, p, regs, on, true)
 }
 
+// Whether a validate's walk counts the cells of its records instead of giving tokens: every walk of a whole text, and a
+// walk of a window of a text in pieces once the header, whose keys it gives, has ended or been read.
+@(private)
+counts_cells :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> bool {
+	when LAX {
+		return w.piece[0] == nil || !w.in_header || w.piece[0].keyed
+	} else {
+		return true
+	}
+}
+
 @(private)
 run_pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
-	if is_default(S, p) {
-		return pass_default(w, src, lo, regs, on, EMIT)
+	when !LAX {
+		if is_default(S, p) {
+			return pass_default(w, src, lo, regs, on, EMIT)
+		}
 	}
-	if p.comment != 0 {
-		return pass_with(w, src, lo, p, regs, on, EMIT, true)
-	}
-	return pass_with(w, src, lo, p, regs, on, EMIT, false)
+	// Non-default options, pieces and step-budgeted walks share one `pass_with` instance per `(S, H, C - MASK_COLUMNS)`.
+	return pass_with(as_lax(w), src, lo, p, regs, on, EMIT)
 }
 
 // The floor tier of the pass. On x86-64 the pass is also built for the CPU's `.V3` where it has one, whose 32-byte
@@ -147,13 +195,13 @@ pass_default :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), sr
 }
 
 @(private)
-pass_with :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT, $COMMENTS: bool) -> hook.Walk_Result {
+pass_with :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
-			return pass_with_v3(w, src, lo, p, regs, on, EMIT, COMMENTS)
+			return pass_with_v3(w, src, lo, p, regs, on, EMIT)
 		}
 	}
-	return pass_with_floor(w, src, lo, p, regs, on, EMIT, COMMENTS)
+	return pass_with_floor(w, src, lo, p, regs, on, EMIT)
 }
 
 @(private, enable_target_feature = PASS_FLOOR_FEATURES)
@@ -164,22 +212,23 @@ pass_default_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX
 }
 
 @(private, enable_target_feature = PASS_FLOOR_FEATURES)
-pass_with_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT, $COMMENTS: bool) -> hook.Walk_Result {
+pass_with_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
 	hs := regs^
 	defer regs^ = hs
-	return pass(w, src, lo, p, &hs, on, EMIT, COMMENTS, PASS_FLOOR)
+	return pass(w, src, lo, p, &hs, on, EMIT, true, PASS_FLOOR)
 }
 
 // Returns the verdict on the text from `lo`, run without tokens, for a hooked walk whose hook passed over the text or
 // the rest of it. `lo` is the first byte of a record or of the text. `width` above 0 is the width the records are
-// checked against, and 0 has the first record set it. The tolerances this run took count as the walk's.
+// checked against, and 0 has the first record set it. The tolerances this run took count as the walk's. It reads under
+// the walk's own tolerances, which `p` of an instance that folds the defaults leaves out.
 @(private, cold)
 judge_from :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, width: int) -> hook.Walk_Result {
-	v: Pass(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
-	pass_start(&v, len(src), nil, p, 0)
-	v.width, v.in_header = width, !p.no_header && width == 0
+	v: Pass(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS + C & ONE_RECORD)
 	q := p
-	q.limit = max(u64)
+	q.tolerate, q.limit = w.tolerate, max(u64)
+	pass_start(&v, len(src), nil, q, 0)
+	v.width, v.in_header = width, !p.no_header && width == 0
 	regs: hook.Regs
 	r := run(&v, src, lo, q, &regs, hook.no_hook)
 	w.tolerated ||= v.tolerated

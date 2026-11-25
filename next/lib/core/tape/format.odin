@@ -15,12 +15,23 @@ Cap :: enum u8 {
 	// The names a value is read by are known before the walk reaches the values, a table's header, so every read
 	// judges `.Refuse` on them, not a build alone.
 	Names_Ahead,
+	// A format whose texts are bytes, not lines of text: a number node's text is its value in decimal, as `decode` gives
+	// it, and `error_message` places a fault by its byte offset.
+	Binary,
 }
 
 Caps :: bit_set[Cap; u32]
 
 // The stable id of one spec of a format, stored in saved documents. Unique across the linked formats.
 Format_Id :: distinct u16
+
+// Central base `Format_Id` assignments for built-in format families. Each format claims `len(Spec)` consecutive IDs
+// from its base so specs cannot silently collide across packages.
+FORMAT_ID_JSON :: Format_Id(1)  // 1..3: Json, Jsonc, Json5
+FORMAT_ID_DSV  :: Format_Id(4)  // 4..6: Csv, Tsv, Plain
+FORMAT_ID_CBOR :: Format_Id(7)  // 7..10: Cbor, Preferred, Deterministic, Length_First
+FORMAT_ID_TOML :: Format_Id(11) // 11..12: Toml_1_0, Toml_1_1
+FORMAT_ID_XML  :: Format_Id(13) // 13: Xml
 
 // Options of a read of any format.
 Options :: struct {
@@ -44,26 +55,40 @@ Options :: struct {
 	// The options only one format family has, which every other family's reads refuse as `Bad_Option{"format"}`. Nil
 	// takes the family's defaults.
 	format:   Format_Options,
+	// Where short-lived scratch memory freed before a read returns comes from (as a TOML read's table tree). Zero
+	// takes the runtime's default heap, so a read into an arena keeps only its result, or the read's allocator on a
+	// build with no heap (a freestanding target). Pass the read's allocator here to keep every block in it. Counted
+	// against `Budget.memory` with the read's own blocks.
+	scratch:  runtime.Allocator,
 }
 
-// The options of a read that one format family alone has, an arm per family.
+// The options of a read that one format family alone has, an arm per family. The union is closed and frozen before the C
+// API, so a family with no options has no arm, and an arm is added with its first option.
 Format_Options :: union {
 	Dsv_Options,
+	Xml_Options,
 }
 
 // The family of `Format_Options` a format's reads take, `.None` for a format with no options of its own.
 Options_Family :: enum u8 {
 	None,
 	Dsv,
+	Xml,
 }
 
-// `Bad_Option{"format"}` when `opts.format` holds the options of a family other than `f`'s, else nil. Every read of a
-// format passes it, so a format cannot take another family's options.
+// `Bad_Option{"format"}` when `opts.format` holds the options of a family other than `f`'s, and
+// `Bad_Option{"tolerate"}` for a rule `f` refuses, else nil. Every read of a format passes it, so a format cannot take
+// another family's options.
 options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) -> Error {
 	family := Options_Family.None
+	if opts.tolerate & f.refuses != {} {
+		return Bad_Option{"tolerate"}
+	}
 	switch _ in opts.format {
 	case Dsv_Options:
 		family = .Dsv
+	case Xml_Options:
+		family = .Xml
 	case nil:
 		return nil
 	}
@@ -77,6 +102,14 @@ Dsv_Options :: struct {
 	no_header: bool, // the first record is data, and each record an array of cells
 	// An unquoted cell that is `true`, `false` or a JSON number reads as that value, not as a string.
 	infer:     bool,
+	crlf:      bool, // a write ends each line with CR LF, where a read takes either line end
+}
+
+// The options of an XML text. They change what the reads give, so a document records none of them.
+Xml_Options :: struct {
+	// An element's text that is `true`, `false` or a JSON number, with no reference or markup in it, reads as that
+	// value, where any other text is a string.
+	infer: bool,
 }
 
 // A spec of a format (e.g. JSON, JSONC and JSON5 are three), in rodata, holding what a document of it needs to be
@@ -88,24 +121,45 @@ Format :: struct {
 	caps:   Caps,
 	options: Options_Family, // the options of `Options.format` its reads take
 	dups:   Duplicates, // its own policy for repeated keys, which `.Default` takes, never `.Default`
+	// The rules of `Options.tolerate` its texts may break and its reads do not read past, which every read refuses as
+	// `Bad_Option{"tolerate"}`. A rule its grammar has no place for changes nothing, and is taken.
+	refuses: Tolerances,
 	// The bytes of a scalar token's authored span before and after the token's own, as a string's quotes.
 	bounds: proc "contextless" (src: []u8, t: Token) -> (head, tail: u8),
-	// The text of a scalar node whose spelling has `SPELLING_DECODE`, decoded into `buf`, false only when `buf` is
-	// shorter than `room` gives. A scalar with no `SPELLING_DECODE` reads as its bytes in the text.
-	decode: proc "contextless" (src: []u8, t: Node, buf: []u8) -> (s: string, ok: bool),
-	// The bytes that always hold the decode of scalar `t`, which may pass its span (a CBOR integer key's digits, an
-	// entity, a tolerated byte read as U+FFFD).
-	room: proc "contextless" (src: []u8, t: Node) -> int,
+	// The text of a scalar node whose spelling has `SPELLING_DECODE`, decoded into `buf` with no memory of its own, read
+	// with the format data `ext` of the document holding it, nil for a node of no document. False when `buf` is
+	// shorter than `room` gives, or when the decode needs what only the document holds, as an XML entity's DTD. A
+	// scalar with no `SPELLING_DECODE` reads as its bytes in the text.
+	decode: proc "contextless" (src: []u8, t: Node, buf: []u8, ext: ^Format_Ext) -> (s: string, ok: bool),
+	// The bytes that always hold the decode of scalar `t`, read with `ext` as `decode` is, which may pass its span (a
+	// CBOR integer key's digits, an entity, a tolerated byte read as U+FFFD).
+	room: proc "contextless" (src: []u8, t: Node, ext: ^Format_Ext) -> int,
+	// The format data that `decode` and `room` read a node of no document of the text `src` with, read from the text in
+	// `allocator`, which `free` frees, nil for a text that needs none. False when memory is refused. Nil for a format
+	// whose decodes need no document.
+	text_ext: proc(src: []u8, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, ok: bool),
 	// The value of a number node.
 	number: proc "contextless" (src: []u8, t: Node) -> spell.Number,
-	// Whether scalar `t` of `src` and scalar `o` of `other` read as the same text, whatever their kinds.
+	// Whether key `t` of `src` and key `o` of `other` read as the same text, whatever their kinds. It needs no memory.
 	same_text: proc "contextless" (src: []u8, t: Token, other: []u8, o: Token) -> bool,
-	// A hash of the text scalar `t` of `src` reads as, `text_hash` of that text, so two scalars `same_text` holds for
-	// hash alike. A scalar with no `SPELLING_DECODE` hashes as its bytes in the text.
+	// A hash of the text key `t` of `src` reads as, `text_hash` of that text, so two keys `same_text` holds for hash
+	// alike. A key with no `SPELLING_DECODE` hashes as its bytes in the text. It needs no memory.
 	key_hash: proc "contextless" (src: []u8, t: Token) -> u32,
 	// The byte just past the close of the container node `at` of `doc`, which a document stores no node for. False for
 	// one other than the root of a `.Held` document, which holds no byte between its nodes.
 	close_end: proc "contextless" (doc: ^Document, at: Node_Index) -> (end: u64, ok: bool),
+	// The name of the fact of kind `kind` that node `at` of `doc` holds in its spelling, nil for a format whose nodes
+	// spell none. False for a node that holds none.
+	fact_name: proc "contextless" (doc: ^Document, at: Node_Index, kind: Fact_Kind) -> (name: string, ok: bool),
+	// Whether key node `key` of `doc` is the expanded name `name`, written `{uri}local`: `.Found`, `.Missing`, or
+	// `.Not_Loaded` when `doc` did not keep the declarations that decide it. Nil for a format whose names have no
+	// namespace, which reads such a name as written.
+	expanded: proc "contextless" (doc: ^Document, key: Node_Index, name: string) -> Presence,
+	// The name and value tokens of attribute fact `f` of `doc`, nil for a format with no attributes.
+	attribute: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token),
+	// The namespace URI of the element at `at` of `doc`, `.Missing` for none, `.Not_Loaded` when `doc` lacks its
+	// declarations. Nil for a format with no namespaces.
+	namespace: proc "contextless" (doc: ^Document, at: Node_Index) -> (uri: string, p: Presence),
 }
 
 // The reads of one spec of a format, for a caller that picks the format at run time. They are not on `Format`: the
@@ -115,13 +169,15 @@ Reads :: struct {
 	build: proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
 	find: proc(f: ^Format, src: []u8, path: []Step, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error),
 	scan: proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
-	// Makes the records of `src` framed as `framing`, in `allocator`, which `destroy_records` frees.
-	records: proc(f: ^Format, src: []u8, framing: Framing, opts: Options, allocator: runtime.Allocator) -> (^Records, runtime.Allocator_Error),
+	// Makes the records of `src` framed as `framing`, in the container `path` reaches, in `allocator`, which
+	// `destroy_records` frees.
+	records: proc(f: ^Format, src: []u8, framing: Framing, opts: Options, path: []Step, allocator: runtime.Allocator) -> (^Records, runtime.Allocator_Error),
 }
 
 // The `Reads` of a format whose entry procs take its `Spec`, the spec of a handle being its id less `first`. `R` is the
-// format's records, which hold `Records` as their first field `records`, and every spec shares the one table.
-format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> Error, $build: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $find: proc(src: []u8, path: []Step, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error), $scan: proc(src: []u8, demand: ^Demand, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $R: typeid, $records_open: proc(src: []u8, framing: Framing, spec: Spec, opts: Options) -> R, $records_validate: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int, $records_find: proc(r: ^R, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int, $records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int) -> ^Reads {
+// format's records, which hold `Records` as their first field `records`, and every spec shares the one table. Records
+// that keep memory past a batch have a field `close: proc(r: ^R)` too, which frees it when the records are destroyed.
+format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> Error, $build: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $find: proc(src: []u8, path: []Step, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error), $scan: proc(src: []u8, demand: ^Demand, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error), $R: typeid, $records_open: proc(src: []u8, framing: Framing, spec: Spec, opts: Options, path: []Step) -> R, $records_validate: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int, $records_find: proc(r: ^R, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int, $records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int) -> ^Reads {
 	#assert(offset_of(R, records) == 0)
 	spec_of :: #force_inline proc "contextless" (f: ^Format) -> Spec {
 		return Spec(f.id - first)
@@ -139,14 +195,11 @@ format_reads :: proc "contextless" ($Spec: typeid, $first: Format_Id, $validate:
 		scan = proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
 			return scan(src, demand, spec_of(f), read, opts, allocator)
 		},
-		records = proc(f: ^Format, src: []u8, framing: Framing, opts: Options, allocator: runtime.Allocator) -> (records: ^Records, err: runtime.Allocator_Error) {
+		records = proc(f: ^Format, src: []u8, framing: Framing, opts: Options, path: []Step, allocator: runtime.Allocator) -> (records: ^Records, err: runtime.Allocator_Error) {
 			r := new(R, allocator) or_return
 			context.allocator = allocator
-			r^ = records_open(src, framing, spec_of(f), opts)
+			r^ = records_open(src, framing, spec_of(f), opts, path)
 			r.reads, r.allocator = records_reads(R, records_validate, records_find, records_scan), allocator
-			r.release = proc(r: ^Records) {
-				free((^R)(r), r.allocator)
-			}
 			return r, nil
 		},
 	}

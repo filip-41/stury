@@ -32,33 +32,15 @@ cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo,
 	if role == .Value && hi == field_lo {
 		kind = .Null
 	} else if role == .Value && infer && spelling == 0 {
-		return infer_token(base, u64(lo), u32(n))
+		return infer_cell(base, u64(lo), u32(n))
 	}
 	return {u64(lo), u32(n), kind, role, spelling}
 }
 
-// The token of an unquoted value cell that needs no decode, as `infer` reads it: `true` and `false` are those kinds,
-// and an RFC 8259 number is a `Number` with its digit counts as JSON's walk spells them. The first byte selects the
-// check, so a text cell needs one load.
+// Out-of-line wrapper around `tape.infer_token` so `pass_with` does not inline it into every `put_value` copy.
 @(private)
-infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> tape.Token {
-	t := tape.Token{lo, n, .String, .Value, 0}
-	switch base[lo] {
-	case 't':
-		if n == 4 && string(base[lo:][:4]) == "true" {
-			t.kind = .True
-		}
-	case 'f':
-		if n == 5 && string(base[lo:][:5]) == "false" {
-			t.kind = .False
-		}
-	case '-', '0' ..= '9':
-		end := base[lo + u64(n):]
-		if q, spelling, kind := tape.number_scan(base[lo:], end, true, false); kind == .None && q == end {
-			t.kind, t.spelling = .Number, u16(spelling)
-		}
-	}
-	return t
+infer_cell :: #force_no_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> tape.Token {
+	return tape.infer_token(base, lo, n)
 }
 
 // Gives the hook the `Key` token of the column `cells`, and returns the hook's action with the span of the record's
@@ -101,7 +83,10 @@ put_header_key :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), 
 @(private)
 put_cell :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, base: [^]u8, cells: int, field_lo, hi: int, esc, lax: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (a: hook.Action, lo: u64, n: u32) {
 	if !opts.no_header {
-		if column_passes(w, cells) {
+		if passes, value := column_passes(w, base, cells, field_lo, hi, esc, lax, w.quoted); passes {
+			if value {
+				return put_value(w, opts, hs, base, field_lo, hi, esc, lax, w.quoted, on)
+			}
 			return .Skip, 0, 0
 		}
 		if k, klo, kn := put_key(true, w, hs, cells, field_lo, hi, on); k == .Stop || k == .Skip {

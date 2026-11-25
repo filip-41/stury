@@ -45,7 +45,8 @@ segment_start :: proc(src: []u8, format: ^tape.Format, room: []tape.Node, first,
 	s.depth, s.first, s.scratch, s.seam, s.allocator = len(kinds), first, scratch, seam, allocator
 	b := &s.b
 	b.doc = {src = src, format = format, nodes = room, facts = facts[:0], allocator = {refuse_blocks, nil}}
-	b.stack, b.facts, b.borrowed, b.closed, b.ctx, b.most = frames, facts, true, tape.NO_NODE, context, max(int)
+	b.stack, b.facts, b.flags, b.closed, b.ctx, b.most = frames, facts, {.Borrowed}, tape.NO_NODE, context, max(int)
+	b.first = tape.Node_Index(first)
 	b.end = u64(uintptr(raw_data(room))) + u64((first + nodes) * size_of(tape.Node))
 	// At most `nodes / MAX_CHILDREN` containers have `MAX_CHILDREN` children in the segment, and each gets one entry.
 	b.counts.allocator = allocator
@@ -105,9 +106,8 @@ Open_Across :: struct {
 // moves down to follow the one before it. A pass over the containers open at each seam then gives those that cross it
 // their sizes and counts, and the threads of `runner` give each fact its node. `joined` is false when a segment does
 // not start inside the containers the one before it leaves open, which a read of the text in one walk would have
-// found. When joined the document holds the rooms, and its block of nodes holds `tail` nodes more past them, else the
-// rooms and the segments are left to the caller.
-segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, root_close: u64, tail: int, runner: ^tape.Runner, allocator: runtime.Allocator) -> (doc: tape.Document, joined: bool, err: runtime.Allocator_Error) {
+// found. When joined the document holds the rooms, else the rooms and the segments are left to the caller.
+segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, root_close: u64, runner: ^tape.Runner, allocator: runtime.Allocator) -> (doc: tape.Document, joined: bool, err: runtime.Allocator_Error) {
 	at, fact := 0, 0
 	for &s in segs {
 		own := segment_nodes(&s)
@@ -217,11 +217,11 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 		delete(counts)
 	}
 	// The document keeps the room whole, since `destroy` frees it as one block from its start, unless the unused part
-	// past `tail` exceeds a quarter of what it keeps. Then the room is resized to `total + tail` nodes, which moves them
-	// to an exact block when the allocator cannot shrink in place. A failed resize leaves the room whole.
+	// exceeds a quarter of what it keeps. Then the room is resized to `total` nodes, which moves them to an exact block
+	// when the allocator cannot shrink in place. A failed resize leaves the room whole.
 	doc.nodes = room[:total]
-	if keep := total + tail; len(room) - keep > keep / 4 {
-		if raw, rerr := runtime.non_zero_mem_resize(raw_data(room), len(room) * size_of(tape.Node), keep * size_of(tape.Node), align_of(tape.Node), allocator); rerr == nil {
+	if len(room) - total > total / 4 {
+		if raw, rerr := runtime.non_zero_mem_resize(raw_data(room), len(room) * size_of(tape.Node), total * size_of(tape.Node), align_of(tape.Node), allocator); rerr == nil {
 			doc.nodes = ([^]tape.Node)(raw_data(raw))[:total]
 		}
 	}
@@ -274,5 +274,5 @@ segment_facts :: proc(arg: rawptr, k: int) {
 		}
 	}
 	present += builder_place_comments(c.doc, facts, len(c.doc.nodes))
-	intrinsics.atomic_or((^u16)(&c.present[k % len(c.present)]), transmute(u16)present)
+	intrinsics.atomic_or((^u32)(&c.present[k % len(c.present)]), transmute(u32)present)
 }

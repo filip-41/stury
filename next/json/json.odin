@@ -18,9 +18,9 @@ Spec :: enum u8 {
 }
 
 // Options of a JSON read. `budget` sets `depth`, `nodes`, `memory` and `steps` (a step is one container). JSON has no
-// options of its own, so its reads refuse any `format`. `runner` is for `build` alone, which builds a long whole text in
-// parts on its threads: every other read ignores it, as does a build of a text in `pieces`. Under `Budget.memory` a build
-// with no runner is made on one thread, and one with a runner counts the blocks of its parts.
+// options of its own, so its reads refuse any `format`. With `runner`, long whole texts run in parallel for `validate`,
+// `build`, `unmarshal`, and independent-record framings; reads in `pieces` run on the calling thread. Under
+// `Budget.memory` a build with no runner is made on one thread, and one with a runner counts the blocks of its parts.
 Options :: tape.Options
 
 // Whether a read may walk a value again from its first byte. A test build turns it off to read as a format without
@@ -33,9 +33,9 @@ CAPS :: tape.Caps{.Rewalk} when REWALK else tape.Caps{}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Json  = {name = "json", id = 1, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Jsonc = {name = "jsonc", id = 2, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Json5 = {name = "json5", id = 3, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Json  = {name = "json", id = tape.FORMAT_ID_JSON, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Jsonc = {name = "jsonc", id = tape.FORMAT_ID_JSON + 1, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Json5 = {name = "json5", id = tape.FORMAT_ID_JSON + 2, facts = tape.COMMENTS, caps = CAPS, dups = .Last, bounds = quotes, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
 }
 
 // The format handle of `spec`, to read nodes of a text of `spec` with `tape.node_text` and `tape.node_number`, and to
@@ -56,7 +56,10 @@ quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 // build with a constant `spec` links only that spec's walk.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	probe_stack()
+	hook.probe_stack(READ_STACK)
+	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && len(src) >= build.PARALLEL_FROM {
+		return validate_on_threads(src, spec, opts, allocator)
+	}
 	lax := build.read_lax(opts)
 	switch spec {
 	case .Json:
@@ -86,7 +89,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, 
 // thread is refused, and a block it is refused has the text built on one thread.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	probe_stack()
+	hook.probe_stack(READ_STACK)
 	// A text with foreign options takes the whole-text build, which refuses them.
 	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && len(src) >= build.PARALLEL_FROM {
 		return build_on_threads(src, spec, opts, allocator)
@@ -119,7 +122,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, all
 // An optimized build with a constant `spec` links only that spec's walk.
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	probe_stack()
+	hook.probe_stack(READ_STACK)
 	lax := build.read_lax(opts)
 	switch spec {
 	case .Json:
@@ -148,7 +151,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read
 // Needs `READ_STACK` bytes of stack and faults on a thread with less.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	probe_stack()
+	hook.probe_stack(READ_STACK)
 	lax := build.read_lax(opts)
 	switch spec {
 	case .Json:
@@ -179,7 +182,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
 		return 0, e, false
 	}
-	probe_stack()
+	hook.probe_stack(READ_STACK)
 	ctx := context
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)

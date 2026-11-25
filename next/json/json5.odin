@@ -73,7 +73,7 @@ SPELLING_JSON5 :: u16(1 << 11)
 // The state at a JSON5 number that JSON's grammar refused, or that starts with `+`, `.`, `I` or `N`. In JSON and JSONC,
 // a walk that tolerates `.Non_Finite` reads JSON5's non-finite numbers here.
 @(private, enable_target_feature = STATE_FEATURES)
-st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	when S == .Json5 {
 		q, spelling, kind := number5(p, end)
@@ -266,10 +266,10 @@ escape5 :: #force_inline proc "contextless" (e, end: [^]u8, tol: tape.Tolerances
 
 // The state at a single-quoted JSON5 string value.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, _, stop := string_short(p, end, '\'')
-	if q == nil {
+	q, stop, ok, _ := string_short(p, end, '\'')
+	if !ok {
 		w.resume = stop
 		return #must_tail st_string5_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
 	}
@@ -286,25 +286,26 @@ st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64,
 // The state at a single-quoted JSON5 string that `string_short` refused, at the first byte it stopped at, `w.resume`,
 // nil for none within 32 bytes.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
+	ok: bool
 	stop := w.resume
 	if stop == nil {
-		q, stop = string_lean(p, end, '\'')
+		q, stop, ok, _ = string_lean(p, end, '\'')
 	}
 	spelling := tape.SPELLING_ASCII
 	// The block readers take only JSON's escapes, so a first escape of JSON5's alone goes to `string_exact`.
 	escaped := stop != nil && stop[0] == '\\'
 	json_escape := !escaped || intrinsics.ptr_sub(end, stop) > 1 && (spell.ESCAPED[stop[1]] != 0 || stop[1] == 'u')
-	if q == nil && escaped && json_escape {
-		q = string_escaped(stop, end, '\'')
+	if !ok && escaped && json_escape {
+		q, ok = string_escaped(stop, end, '\'')
 		spelling = tape.SPELLING_DECODE
 	}
-	if q == nil && json_escape {
-		q, spelling = string_block(w, p, end, '\'')
+	if !ok && json_escape {
+		q, spelling, ok = string_block(w, p, end, '\'')
 	}
-	if q == nil {
+	if !ok {
 		kind: tape.Fault_Kind
 		if q, spelling, kind = string_exact_in(w, p, end); kind != .None {
 			return fault(w, hs, q, kind)
@@ -327,7 +328,7 @@ st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind:
 // passes any other key to `st_spec_key`. No gap is learned around an unquoted key, so a walk with gaps counts its
 // member as a miss.
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q := ident_ascii(p, end)
 	if q == nil {
@@ -390,7 +391,7 @@ ident_ascii :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 #no_bou
 // The state at a JSON5 key that JSON refused, a single-quoted string or an ECMAScript 5.1 IdentifierName, which reads on
 // through the colon to the value. A byte that starts no key faults `Bad_Char`.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d, ind: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	quoted := p[0] == '\''
 	q: [^]u8

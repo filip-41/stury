@@ -16,6 +16,10 @@ float_bits :: proc(f: f64) -> u64 {
 	return transmute(u64)f
 }
 
+int_bits :: proc(v: i64) -> u64 {
+	return u64(v)
+}
+
 // `1` followed by `zeros` zeros, or `0.` followed by `zeros` zeros and a `1`.
 big_one :: proc(zeros: int) -> string {
 	return strings.concatenate({"1", strings.repeat("0", zeros, context.temp_allocator)}, context.temp_allocator)
@@ -33,8 +37,9 @@ expect_cases :: proc(t: ^testing.T, cases: []Case) {
 	}
 }
 
-// Only a value past binary64's largest is `Wide`. Its spelling's length is no verdict: underflow reads as a signed zero,
-// and long spellings of values that fit read as those values.
+// A value past binary64's largest is `Wide`, as is a span past `MAX_NUMBER_DIGITS` (4096) whose order does not settle
+// overflow or underflow. Underflow reads as a signed zero whatever its length, and spellings within the cap read as
+// their rounded binary64 values.
 @(test)
 wide_is_only_overflow :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -162,4 +167,430 @@ twenty_digit_integers :: proc(t: ^testing.T) {
 		{"184467440737095516150", .Float, float_bits(1.8446744073709552e20)},
 	}
 	expect_cases(t, cases)
+}
+
+// The short readers read every span they take as `number_strict` does, and `integer_short` takes every integer of at
+// most 16 digits that has 8 bytes past its first digit: each span of each text, with bytes past it or none.
+@(test)
+short_readers_agree_with_the_strict_one :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	texts := []string {
+		"0", "-0", "7", "-7", "10", "007", "-01", "1234567", "12345678", "-12345678", "123456789", "9999999999999999",
+		"-9999999999999999", "10000000000000000", "1790000002", "1.5", "-67.54717", "68789.78", "0.25", "00.5", "1.", ".5",
+		"1e5", "+1", "--1", "1-", "12a4", "1 2", "", "-", "1.2.3", "123456789012345.6", "1234567890123456.7",
+		"12345678.12345678", "1234567.12345678", "-0.5", "0.30000000000000004", "9007199.254740993", "147.19909",
+	}
+	for text in ([]string{"147.19909", "-67.54717", "0.25", "-0", "12345678", "1234567.12345678", "1.5"}) {
+		src := transmute([]u8)strings.concatenate({text, strings.repeat(",", 17, context.temp_allocator)}, context.temp_allocator)
+		_, ok := spell.float_short(src, 0, u64(len(text)))
+		testing.expectf(t, ok, "float %q refused", text)
+	}
+	for text in texts {
+		for pad in ([]int{0, 16}) {
+			src := transmute([]u8)strings.concatenate({text, strings.repeat(",", pad, context.temp_allocator)}, context.temp_allocator)
+			for lo in 0 ..< len(text) {
+				for hi in lo ..= len(text) {
+					want, valid := spell.number_strict(src, u64(lo), u64(hi))
+					digits := hi - lo - int(text[lo] == '-')
+					if v, ok := spell.integer_short(src, u64(lo), u64(hi)); ok {
+						testing.expectf(t, valid && want.kind == .Int && i64(want.bits) == v, "integer %q: %d, want %v %v", text[lo:hi], v, want, valid)
+					} else if pad > 0 && valid && want.kind == .Int && digits <= 16 && !strings.contains_any(text[lo:hi], ".eE") {
+						testing.expectf(t, false, "integer %q refused", text[lo:hi])
+					}
+					if n, ok := spell.number_short(src, u64(lo), u64(hi)); ok {
+						testing.expectf(t, valid && n == want, "short %q: %v, want %v %v", text[lo:hi], n, want, valid)
+					}
+					if f, ok := spell.float_short(src, u64(lo), u64(hi)); ok {
+						// `-0` is the integer 0 to the strict reader, and a float keeps its sign.
+						as_float := transmute(f64)want.bits if want.kind == .Float else f64(i64(want.bits))
+						minus := text[lo] == '-'
+						testing.expectf(t, valid && want.kind <= .Float && f == as_float && (f < 0 || f == 0 && minus) == minus, "float %q: %v, want %v %v", text[lo:hi], f, want, valid)
+					}
+				}
+			}
+		}
+	}
+}
+
+// `number_int` agrees with `number_strict` below, at, and above `FOLD_WORDS_FROM` (24), including `i64` extremes and
+// 19-digit unsigned values, and rejects out-of-range digit counts or values below `min(i64)`.
+@(test)
+number_int_across_fold_words_boundary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := []Case {
+		{"0", .Int, 0},
+		{"-0", .Int, 0},
+		{"7", .Int, 7},
+		{"-7", .Int, int_bits(-7)},
+		{"12345678", .Int, 12_345_678},
+		{"-12345678", .Int, int_bits(-12_345_678)},
+		{"123456789", .Int, 123_456_789},
+		{"1234567890123456", .Int, 1_234_567_890_123_456},
+		{"-1234567890123456", .Int, int_bits(-1_234_567_890_123_456)},
+		{"12345678901234567", .Int, 12_345_678_901_234_567},
+		{"9223372036854775807", .Int, u64(max(i64))},
+		{"-9223372036854775808", .Int, u64(1) << 63},
+		{"9223372036854775808", .Uint, u64(1) << 63},
+		{"9999999999999999999", .Uint, 9_999_999_999_999_999_999},
+	}
+	// Sweep prefix lengths so `hi` crosses `FOLD_WORDS_FROM` (24) with arbitrary non-ASCII prefix bytes before `lo`.
+	for prefix_len in ([]int{0, 1, 5, 8, 15, 16, 22, 23, 24, 25, 32}) {
+		for c in cases {
+			buf := make([]u8, prefix_len + len(c.text) + 4, context.temp_allocator)
+			for i in 0 ..< prefix_len {
+				buf[i] = 0xFF if i & 1 == 0 else 'x'
+			}
+			copy(buf[prefix_len:], c.text)
+			for i in prefix_len + len(c.text) ..< len(buf) {
+				buf[i] = ','
+			}
+			lo := u64(prefix_len)
+			hi := u64(prefix_len + len(c.text))
+			digits := len(c.text) - int(c.text[0] == '-')
+			num, ok := spell.number_int(buf, lo, hi, digits)
+			testing.expectf(t, ok && num.kind == c.kind && num.bits == c.bits, "prefix=%d %s: %v %x (ok=%v), want %v %x", prefix_len, c.text, num.kind, num.bits, ok, c.kind, c.bits)
+		}
+	}
+	// Values below `min(i64)` and invalid digit counts are rejected by `number_int`.
+	rejects := []struct {
+		text:   string,
+		digits: int,
+	} {
+		{"-9223372036854775809", 19},
+		{"-9999999999999999999", 19},
+		{"12345678901234567890", 20},
+		{"123", 0},
+		{"123", 2},
+		{"123", 4},
+	}
+	for prefix_len in ([]int{0, 24}) {
+		for r in rejects {
+			buf := make([]u8, prefix_len + len(r.text), context.temp_allocator)
+			for i in 0 ..< prefix_len {
+				buf[i] = ' '
+			}
+			copy(buf[prefix_len:], r.text)
+			_, ok := spell.number_int(buf, u64(prefix_len), u64(len(buf)), r.digits)
+			testing.expectf(t, !ok, "prefix=%d %s (digits=%d): expected reject", prefix_len, r.text, r.digits)
+		}
+	}
+}
+
+// `number_fraction` agrees with `number_strict` across the `FOLD_WORDS_FROM + 19` (43) threshold, covering the
+// merged-word (`<= 7`), Clinger (`8..15`), fast-float (`16..19`), and long-decimal (`> 19`) paths.
+@(test)
+number_fraction_across_fold_words_boundary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := []struct {
+		text:                string,
+		int_digits, frac_dig: int,
+	} {
+		{"0.0", 1, 1},
+		{"-0.0", 1, 1},
+		{"1.5", 1, 1},
+		{"-67.54717", 2, 5},
+		{"123456.7", 6, 1},
+		{"1.234567", 1, 6},
+		{"12345678.1", 8, 1},
+		{"-12345.67890123", 5, 8},
+		{"12345678.1234567", 8, 7},
+		{"123456789.1234567", 9, 7},
+		{"-123456789.123456789", 9, 9},
+		{"1234567890.123456789", 10, 9},
+		{"9999999999.999999999", 10, 9},
+		{"-0.123456789012345678", 1, 18},
+		{"123456789012345678.9", 18, 1},
+		{"1234567890.12345678901234567890", 10, 20},
+		{"12345678901234567890.12345678901234567890", 20, 20},
+	}
+	// Sweep `prefix_len` and `tail_len` so `hi` sits below, at, and above `43` and `start + 8` crosses `len(src)`.
+	for prefix_len in ([]int{0, 10, 24, 35, 40, 42, 43, 44, 50}) {
+		for tail_len in ([]int{0, 8}) {
+			for c in cases {
+				buf := make([]u8, prefix_len + len(c.text) + tail_len, context.temp_allocator)
+				for i in 0 ..< prefix_len {
+					buf[i] = 0xFF if i & 1 == 0 else ','
+				}
+				copy(buf[prefix_len:], c.text)
+				for i in prefix_len + len(c.text) ..< len(buf) {
+					buf[i] = ','
+				}
+				lo := u64(prefix_len)
+				hi := u64(prefix_len + len(c.text))
+				want, valid := spell.number_strict(buf, lo, hi)
+				got := spell.number_fraction(buf, lo, hi, c.int_digits, c.frac_dig)
+				testing.expectf(t, valid && got == want, "prefix=%d tail=%d %s: %v %x, want %v %x", prefix_len, tail_len, c.text, got.kind, got.bits, want.kind, want.bits)
+			}
+		}
+	}
+}
+
+// `number_exponent` agrees with `number_strict` across `FOLD_WORDS_FROM` (24), both <= 19 and > 19 digits, and falls
+// back cleanly when the supplied digit counts do not match.
+@(test)
+number_exponent_across_fold_words_boundary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := []struct {
+		text:                 string,
+		int_digits, frac_dig: int,
+	} {
+		{"0e0", 1, 0},
+		{"-0e0", 1, 0},
+		{"1e5", 1, 0},
+		{"1.5e23", 1, 1},
+		{"-67.54717e-2", 2, 5},
+		{"12345678e10", 8, 0},
+		{"123456789e-10", 9, 0},
+		{"-12345678.901234567E+12", 8, 9},
+		{"1234567890123456789e-18", 19, 0},
+		{"1.7976931348623157e308", 1, 16},
+		{"1.7976931348623159e308", 1, 16},
+		{"1e-5000", 1, 0},
+		{"12345678901234567890.12345e-5", 20, 5},
+		// Mismatched counts still fall back to `number_decimal`.
+		{"12.34e5", 1, 2},
+		{"1234e5", 4, 1},
+	}
+	for prefix_len in ([]int{0, 8, 16, 22, 23, 24, 25, 32}) {
+		for c in cases {
+			buf := make([]u8, prefix_len + len(c.text) + 4, context.temp_allocator)
+			for i in 0 ..< prefix_len {
+				buf[i] = 0xFF if i & 1 == 0 else ' '
+			}
+			copy(buf[prefix_len:], c.text)
+			for i in prefix_len + len(c.text) ..< len(buf) {
+				buf[i] = ','
+			}
+			lo := u64(prefix_len)
+			hi := u64(prefix_len + len(c.text))
+			want, valid := spell.number_strict(buf, lo, hi)
+			got := spell.number_exponent(buf, lo, hi, c.int_digits, c.frac_dig)
+			testing.expectf(t, valid && got == want, "prefix=%d %s: %v %x, want %v %x", prefix_len, c.text, got.kind, got.bits, want.kind, want.bits)
+		}
+	}
+}
+
+// `number_strict` handles `i64` extremes (`min(i64)`, `max(i64)`, `min(i64) - 1`) and never mistakes high-bit
+// non-ASCII bytes (`0x80`, `0xB0`, `0xBA`, `0xFF`) for ASCII digits in either `number_short` or `digit_fold`.
+@(test)
+i64_extremes_and_high_bit_terminators :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	expect_cases(t, []Case {
+		{"9223372036854775807", .Int, u64(max(i64))},
+		{"9223372036854775808", .Uint, u64(1) << 63},
+		{"-9223372036854775808", .Int, u64(1) << 63},
+		{"-9223372036854775809", .Float, float_bits(-9223372036854775809.0)},
+	})
+	high_bytes := []u8{0x80, 0xAF, 0xB0, 0xB9, 0xBA, 0xFF}
+	prefixes := []string{"1", "1234567", "12345678", "123456789", "1234567890123456", "12345678901234567", "9223372036854775807"}
+	for b in high_bytes {
+		for pad in ([]int{0, 16}) {
+			for p in prefixes {
+				// High-bit byte inside the span must be rejected.
+				bad := make([]u8, len(p) + 1 + pad, context.temp_allocator)
+				copy(bad, p)
+				bad[len(p)] = b
+				for i in len(p) + 1 ..< len(bad) {
+					bad[i] = '0'
+				}
+				_, bad_ok := spell.number_strict(bad, 0, u64(len(p) + 1))
+				testing.expectf(t, !bad_ok, "prefix=%q byte=0x%02x pad=%d: high-bit byte inside span accepted", p, b, pad)
+
+				// High-bit byte immediately past `hi` must not corrupt the valid span before it.
+				good_want, want_ok := spell.number_strict(transmute([]u8)p, 0, u64(len(p)))
+				good_got, got_ok := spell.number_strict(bad, 0, u64(len(p)))
+				testing.expectf(t, want_ok && got_ok && good_got == good_want, "prefix=%q trailing=0x%02x pad=%d: %v %x, want %v %x", p, b, pad, good_got.kind, good_got.bits, good_want.kind, good_want.bits)
+			}
+		}
+	}
+}
+
+// IEEE-754 halfway midpoints (exact `2^-1075`, subnormal/normal, `max(f64)` halfway, Eisel-Lemire 19-digit edges)
+// and the `MAX_NUMBER_DIGITS` (4096 vs 4097) slow-path cutoff.
+@(test)
+ieee754_midpoints_and_max_number_digits :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	// Exact 2^-1075 (752 significant digits): midpoint between 0 and min subnormal 2^-1074.
+	HALF_SUB_DIGITS :: "2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125"
+	// Exact (2^53 - 0.5) * 2^971: midpoint between max(f64) and +Inf.
+	MAX_HALF :: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792"
+	MAX_BELOW :: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791"
+
+	cases := []Case {
+		{HALF_SUB_DIGITS + "e-324", .Float, 0},
+		{HALF_SUB_DIGITS + "1e-324", .Float, 1},
+		{"-" + HALF_SUB_DIGITS + "e-324", .Float, 1 << 63},
+		{"-" + HALF_SUB_DIGITS + "1e-324", .Float, (1 << 63) | 1},
+		{"2.2250738585072011e-308", .Float, 0x000F_FFFF_FFFF_FFFF},
+		{"2.2250738585072012e-308", .Float, 0x0010_0000_0000_0000},
+		{MAX_BELOW, .Float, 0x7FEF_FFFF_FFFF_FFFF},
+		{MAX_HALF, .Wide, 0},
+		{"-" + MAX_BELOW, .Float, 0xFFEF_FFFF_FFFF_FFFF},
+		{"-" + MAX_HALF, .Wide, 0},
+		// 19-digit Eisel-Lemire boundaries.
+		{"2470328229206232720e-342", .Float, 0},
+		{"2470328229206232721e-342", .Float, 1},
+		{"1797693134862315807e290", .Float, 0x7FEF_FFFF_FFFF_FFFF},
+		{"1797693134862315808e290", .Wide, 0},
+		// `MAX_NUMBER_DIGITS` (4096 vs 4097 total digits).
+		{strings.concatenate({"1.", strings.repeat("0", 4095, context.temp_allocator)}, context.temp_allocator), .Float, float_bits(1.0)},
+		{strings.concatenate({"1.", strings.repeat("0", 4096, context.temp_allocator)}, context.temp_allocator), .Wide, 0},
+		{strings.concatenate({"0.", strings.repeat("0", 4096, context.temp_allocator)}, context.temp_allocator), .Float, 0},
+		{strings.concatenate({"-0.", strings.repeat("0", 4096, context.temp_allocator)}, context.temp_allocator), .Float, 1 << 63},
+		{strings.concatenate({"1.", strings.repeat("0", 4096, context.temp_allocator), "e-500"}, context.temp_allocator), .Float, 0},
+	}
+	expect_cases(t, cases)
+}
+
+// `number_loose` follows JSON5's decimal grammar: allows leading `+` and one-sided decimal points, and rejects
+// multi-digit leading zeros (preventing int/float misclassification past 19-20 digits) and digitless spans.
+@(test)
+loose_leading_zeros_and_json5_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	valid := []Case {
+		{"0", .Int, 0},
+		{"-0", .Int, 0},
+		{"+0", .Int, 0},
+		{"+123", .Int, 123},
+		{"0.", .Float, 0},
+		{"-0.", .Float, 1 << 63},
+		{"+0.", .Float, 0},
+		{".0", .Float, 0},
+		{"-.0", .Float, 1 << 63},
+		{"+.0", .Float, 0},
+		{"5.", .Float, float_bits(5.0)},
+		{"5.e2", .Float, float_bits(500.0)},
+		{"0e0", .Float, 0},
+		{"-0e0", .Float, 1 << 63},
+		{"0.000000000000000000001", .Float, float_bits(1e-21)},
+	}
+	for c in valid {
+		src := transmute([]u8)c.text
+		num, ok := spell.number_loose(src, 0, u64(len(src)))
+		testing.expectf(t, ok && num.kind == c.kind && num.bits == c.bits, "%q: %v %x (ok=%v), want %v %x", c.text, num.kind, num.bits, ok, c.kind, c.bits)
+	}
+	rejects := []string {
+		"00", "01", "-00", "+01", "00.5", "01e5",
+		"000000000000000000001", "-00000000000000000001", "-00000000000000000000", "+000000000000000000001",
+		"", "+", "-", ".", "+.", "-.", "e1", ".e1",
+	}
+	for text in rejects {
+		src := transmute([]u8)text
+		_, ok := spell.number_loose(src, 0, u64(len(src)))
+		testing.expectf(t, !ok, "number_loose(%q): expected reject", text)
+	}
+}
+
+// `number_hex` returns exact integers while they fit `i64`/`u64`, rounds larger values to nearest-even binary64 with
+// sticky tie-breaking across trailing digits, and returns `Wide` past binary64's range.
+@(test)
+number_hex_rounding_and_overflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	Hex_Case :: struct {
+		digits: string,
+		neg:    bool,
+		kind:   spell.Number_Kind,
+		bits:   u64,
+	}
+	cases := []Hex_Case {
+		{"0", false, .Int, 0},
+		{"0", true, .Int, 0},
+		{"00000000000000000000", false, .Int, 0},
+		{"000000000000000000ff", false, .Int, 0xFF},
+		{"deadBEEF", true, .Int, int_bits(-0xDEADBEEF)},
+		{"7fffffffffffffff", false, .Int, u64(max(i64))},
+		{"8000000000000000", false, .Uint, u64(1) << 63},
+		{"8000000000000000", true, .Int, u64(1) << 63},
+		{"ffffffffffffffff", false, .Uint, max(u64)},
+		{"ffffffffffffffff", true, .Float, 0xC3F0_0000_0000_0000},
+		// 16-digit negative round-to-even + sticky boundaries.
+		{"8000000000000001", true, .Float, 0xC3E0_0000_0000_0000},
+		{"8000000000000400", true, .Float, 0xC3E0_0000_0000_0000},
+		{"8000000000000401", true, .Float, 0xC3E0_0000_0000_0001},
+		{"8000000000000c00", true, .Float, 0xC3E0_0000_0000_0002},
+		// 17-digit and 18-digit round-to-even + sticky tie-breaking.
+		{"10000000000000800", false, .Float, 0x43F0_0000_0000_0000},
+		{"10000000000000801", false, .Float, 0x43F0_0000_0000_0001},
+		{"10000000000001800", false, .Float, 0x43F0_0000_0000_0002},
+		{"100000000000008000", false, .Float, 0x4430_0000_0000_0000},
+		{"100000000000008001", false, .Float, 0x4430_0000_0000_0001},
+		{"100000000000018000", false, .Float, 0x4430_0000_0000_0002},
+		// 256-digit max finite vs midpoint overflow, and 257-digit overflow (with and without leading zeros).
+		{strings.concatenate({"fffffffffffffb", strings.repeat("f", 242, context.temp_allocator)}, context.temp_allocator), false, .Float, 0x7FEF_FFFF_FFFF_FFFF},
+		{strings.concatenate({"FFFFFFFFFFFFFC", strings.repeat("0", 242, context.temp_allocator)}, context.temp_allocator), false, .Wide, 0},
+		{strings.concatenate({"1", strings.repeat("0", 255, context.temp_allocator)}, context.temp_allocator), false, .Float, 0x7FB0_0000_0000_0000},
+		{strings.concatenate({"00001", strings.repeat("0", 255, context.temp_allocator)}, context.temp_allocator), false, .Float, 0x7FB0_0000_0000_0000},
+		{strings.concatenate({"1", strings.repeat("0", 256, context.temp_allocator)}, context.temp_allocator), false, .Wide, 0},
+		{strings.concatenate({"1", strings.repeat("0", 256, context.temp_allocator)}, context.temp_allocator), true, .Wide, 0},
+	}
+	for c in cases {
+		got := spell.number_hex(transmute([]u8)c.digits, c.neg)
+		testing.expectf(t, got.kind == c.kind && got.bits == c.bits, "hex(neg=%v, len=%d): %v %x, want %v %x", c.neg, len(c.digits), got.kind, got.bits, c.kind, c.bits)
+	}
+}
+
+// All span readers reject empty/nil slices and out-of-bounds `(lo, hi)` safely without reading past `len(src)`,
+// `number_fraction` rejects `frac_digits == 0` on its fast path, and `float_short` accepts exact `p + 16 == len(src)`.
+@(test)
+oob_spans_and_slack_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Empty/nil slice checks.
+	empty: []u8 = nil
+	for span in ([][2]u64{{0, 0}, {0, 1}, {1, 2}, {0, max(u64)}}) {
+		lo, hi := span[0], span[1]
+		_, ok_strict := spell.number_strict(empty, lo, hi)
+		_, ok_loose := spell.number_loose(empty, lo, hi)
+		_, ok_short := spell.number_short(empty, lo, hi)
+		_, ok_ishort := spell.integer_short(empty, lo, hi)
+		_, ok_fshort := spell.float_short(empty, lo, hi)
+		_, ok_nint := spell.number_int(empty, lo, hi, 1)
+		_ = spell.number_fraction(empty, lo, hi, 1, 1)
+		_ = spell.number_exponent(empty, lo, hi, 1, 1)
+		testing.expectf(t, !ok_strict && !ok_loose && !ok_short && !ok_ishort && !ok_fshort && !ok_nint, "empty (%d, %d): expected reject", lo, hi)
+	}
+
+	// Sub-slice with valid digits immediately past `len(src)` must never be read.
+	backing := transmute([]u8)string("1234567890123456")
+	sub := backing[:10]
+	for span in ([][2]u64{{0, 12}, {10, 11}, {12, 15}, {5, 5}, {6, 4}, {0, max(u64)}}) {
+		lo, hi := span[0], span[1]
+		_, ok_strict := spell.number_strict(sub, lo, hi)
+		_, ok_loose := spell.number_loose(sub, lo, hi)
+		_, ok_short := spell.number_short(sub, lo, hi)
+		_, ok_ishort := spell.integer_short(sub, lo, hi)
+		_, ok_fshort := spell.float_short(sub, lo, hi)
+		_, ok_nint := spell.number_int(sub, lo, hi, 12)
+		_ = spell.number_fraction(sub, lo, hi, 5, 5)
+		_ = spell.number_exponent(sub, lo, hi, 5, 5)
+		testing.expectf(t, !ok_strict && !ok_loose && !ok_short && !ok_ishort && !ok_fshort && !ok_nint, "sub (%d, %d): expected reject", lo, hi)
+	}
+
+	// `number_fraction` with `frac_digits == 0` must not take the fast path and fabricate a `.Float`.
+	trailing_dot := transmute([]u8)string("000000000000000000000000000000000000000000001234567890123456789.")
+	nf := spell.number_fraction(trailing_dot, 44, u64(len(trailing_dot)), 19, 0)
+	testing.expectf(t, nf.kind != .Float, "number_fraction trailing dot: got %v %x, expected non-Float fallback", nf.kind, nf.bits)
+
+	// `float_short` accepts exact `p + 16 == len(src)` and rejects `p + 15 == len(src)`.
+	exact_pos := transmute([]u8)string("1234567.12345678")
+	v_pos, ok_pos := spell.float_short(exact_pos, 0, 16)
+	testing.expectf(t, ok_pos && v_pos == 1234567.12345678, "float_short exact 16: %v %v", v_pos, ok_pos)
+
+	exact_neg := transmute([]u8)string("-1234567.12345678")
+	v_neg, ok_neg := spell.float_short(exact_neg, 0, 17)
+	testing.expectf(t, ok_neg && v_neg == -1234567.12345678, "float_short exact -16: %v %v", v_neg, ok_neg)
+
+	exact_pad := transmute([]u8)string("1.5,,,,,,,,,,,,,")
+	v_pad, ok_pad := spell.float_short(exact_pad, 0, 3)
+	testing.expectf(t, ok_pad && v_pad == 1.5, "float_short padded 16: %v %v", v_pad, ok_pad)
+
+	short_pad := transmute([]u8)string("1.5,,,,,,,,,,,,")
+	_, ok_short_pad := spell.float_short(short_pad, 0, 3)
+	testing.expectf(t, !ok_short_pad, "float_short padded 15: expected reject")
 }

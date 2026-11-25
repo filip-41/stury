@@ -165,6 +165,41 @@ all_takes_by_limit_object_and_policy :: proc(t: ^testing.T) {
 	}
 }
 
+// A child is taken by its place as its step's own rule takes it, an element only in an array, and by no `Name`.
+@(test)
+children_take_by_their_step_rule :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for count in u64(0) ..= 4 {
+		for e in u64(0) ..< count {
+			for object in ([]bool{false, true}) {
+				for i in i64(-3) ..= 3 {
+					at, in_array := tape.index_in(i, count)
+					testing.expectf(t, tape.child_takes(tape.Index(i), e, count, object, .Last) == (!object && in_array && at == e), "[%d] %d of %d object %v", i, e, count, object)
+				}
+				for s in slices() {
+					testing.expectf(t, tape.child_takes(s, e, count, object, .Last) == (!object && tape.slice_takes(s, e, count)), "%v %d of %d object %v", s, e, count, object)
+				}
+				for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
+					testing.expect_value(t, tape.child_takes(tape.All{2}, e, count, object, dups), tape.all_takes(2, e, object, dups))
+				}
+				testing.expect(t, !tape.child_takes(tape.Name("a"), e, count, object, .Last))
+			}
+		}
+	}
+}
+
+// The first member of a key is taken under every policy, and a later one passed under `.First`, taken in place of the
+// one before under `.Last` and beside it under any other.
+@(test)
+names_take_repeated_keys_by_policy :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
+		testing.expect_value(t, tape.name_take(dups, false), tape.Name_Take.Take)
+		want := tape.Name_Take.Pass if dups == .First else .Replace if dups == .Last else .Take
+		testing.expect_value(t, tape.name_take(dups, true), want)
+	}
+}
+
 // Steps that take back, take one, replace and replay, each over the policies.
 @(test)
 steps_take_one_replace_and_replay :: proc(t: ^testing.T) {
@@ -303,24 +338,53 @@ number_key_same :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b:
 }
 
 @(private = "file")
-number_key_room :: proc "contextless" (src: []u8, t: tape.Token) -> int {
+number_key_room :: proc "contextless" (src: []u8, t: tape.Token, _: ^tape.Format_Ext) -> int {
 	return 5
 }
 
+@(private = "file")
+number_key_text :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+	return string(buf[:copy(buf, "seven")]), true
+}
+
 // A number key's number kind shares a bit with `SPELLING_DECODE`, and no kind changes how the key reads: each goes to
-// the format's `same_text` and `room`.
+// the format's `same_text`, `room` and `decode`.
 @(test)
 number_keys_read_the_same_for_every_number_kind :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	f := tape.Format{name = "numbers", same_text = number_key_same, room = number_key_room}
+	f := tape.Format{name = "numbers", same_text = number_key_same, room = number_key_room, decode = number_key_text}
 	src := []u8{0x01}
 	for kind in 0 ..< u16(16) {
 		key := tape.Token{lo = 0, n = 1, kind = .Number, role = .Key, spelling = tape.number_spelling(kind, 0, 0)}
 		testing.expectf(t, tape.key_names(&f, src, key, "1"), "key_names, number kind %d", kind)
 		testing.expectf(t, tape.same_keys(&f, src, key, src, key), "same_keys, number kind %d", kind)
 		testing.expectf(t, tape.text_room(&f, src, key) == 5, "text_room, number kind %d", kind)
+		buf: [5]u8
+		text, ok := tape.node_text(&f, src, key, buf[:])
+		testing.expectf(t, ok && text == "seven", "node_text, number kind %d: %q", kind, text)
+		// A number value reads as its bytes, or in a `.Binary` format as the format's decode of them.
 		value := key
 		value.role = .Value
 		testing.expectf(t, tape.text_room(&f, src, value) == 0, "text_room of a number value, kind %d", kind)
+		written, value_ok := tape.node_text(&f, src, value, buf[:])
+		testing.expectf(t, value_ok && written == "\x01", "node_text of a number value, kind %d: %q", kind, written)
+		binary := f
+		binary.caps = {.Binary}
+		testing.expectf(t, tape.text_room(&binary, src, value) == 5, "text_room of a binary number value, kind %d", kind)
+		decoded, decoded_ok := tape.node_text(&binary, src, value, buf[:])
+		testing.expectf(t, decoded_ok && decoded == "seven", "node_text of a binary number value, kind %d: %q", kind, decoded)
 	}
+}
+
+// A byte string value reads as its payload, its bytes in the text or the format's decode of them.
+@(test)
+byte_strings_read_as_their_payload :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	f := tape.Format{name = "bytes", decode = number_key_text}
+	src := []u8{0xde, 0xad}
+	buf: [5]u8
+	text, ok := tape.node_text(&f, src, tape.Token{lo = 0, n = 2, kind = .Bytes}, buf[:])
+	testing.expect(t, ok && text == "\xde\xad")
+	text, ok = tape.node_text(&f, src, tape.Token{lo = 0, n = 2, kind = .Bytes, spelling = tape.SPELLING_DECODE}, buf[:])
+	testing.expect(t, ok && text == "seven")
 }

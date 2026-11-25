@@ -12,7 +12,10 @@ import "stury:lib/core/tape"
 // Copies out of window `text` (indexed by the text's offsets) the authored span of each key and scalar node, each fact
 // and the coming key that the walk produced since the last hold. `regs` are the hook's registers at the window's end.
 scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Allocator_Error {
-	h.holds = true
+	h.flags += {.Holds}
+	if h.scattered {
+		return hold_whole(h, text)
+	}
 	nodes := h.b.doc.nodes[:builder_cursor(&h.b, regs)]
 	facts := h.b.doc.facts
 	k, j := len(nodes), len(facts)
@@ -31,13 +34,32 @@ scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Alloca
 			// The head's bytes are where the keys are read from, which may lie before the window.
 			from := h.key_text if t.kind == .End && t.lo == h.head[0] && u64(t.n) == h.head[1] - h.head[0] else text
 			head, tail := hold_bounds(h, from, t)
+			// A span of no bytes past its offset, as an empty string's of a binary format, shares its offset with the
+			// token after it, and is held once.
+			empty := u64(t.n) + u64(tail) == 0
+			if empty && len(h.held) > 0 && h.held[len(h.held) - 1].lo == t.lo - u64(head) {
+				continue
+			}
 			append(&h.held, tape.Held_Span{t.lo - head, u64(len(h.bytes))}) or_return
 			append(&h.bytes, ..from[t.lo - head:t.lo + u64(t.n) + tail]) or_return
-			h.hold_from = t.lo + 1
+			h.hold_from = t.lo if empty else t.lo + 1
 		}
 	}
 	if len(h.bytes) > 2 * h.held_live + HOLD_SLACK {
 		return hold_drop(h, nodes, facts)
+	}
+	return nil
+}
+
+// Holds the text of a scan whose tokens are out of text order: its bytes from `h.hold_from`, where its first token is,
+// up to the end of `text`, which one span names, each window adding the bytes past those held.
+@(private)
+hold_whole :: proc(h: ^Scanner, text: []u8) -> runtime.Allocator_Error {
+	if len(h.held) == 0 {
+		append(&h.held, tape.Held_Span{h.hold_from, 0}) or_return
+	}
+	if held := h.held[0].lo + u64(len(h.bytes)); u64(len(text)) > held {
+		append(&h.bytes, ..text[held:]) or_return
 	}
 	return nil
 }
@@ -149,16 +171,16 @@ scanner_so_far :: proc(h: ^Scanner, regs: hook.Regs, cut: u64, allocator: runtim
 	b := regs.b
 	for c := regs.c; c > 0; c -= 1 {
 		// A level past `h.frames` is inside a container the scan keeps whole, and its count is the builder's.
-		read[c - 1] = h.frames[c - 1].count if int(c) <= len(h.frames) else u64(u32(b))
+		read[c - 1] = h.frames.data[c - 1].count if int(c) <= int(h.frames.len) else u64(u32(b))
 		b = h.b.stack[c - 1]
 	}
 	doc = builder_so_far(&h.b, regs, cut, allocator, read) or_return
 	defer if err != nil {
 		tape.destroy(&doc)
 	}
-	answers := slice.clone(h.answers[:], allocator) or_return
+	answers := slice.clone(list_slice(h.answers), allocator) or_return
 	defer delete(answers, allocator)
-	missing := slice.clone(h.missing[:], allocator) or_return
+	missing := slice.clone(list_slice(h.missing), allocator) or_return
 	defer delete(missing, allocator)
 	made := slice.clone(h.made, allocator) or_return
 	defer delete(made, allocator)
@@ -169,15 +191,13 @@ scanner_so_far :: proc(h: ^Scanner, regs: hook.Regs, cut: u64, allocator: runtim
 	return doc, nil
 }
 
-// Gives `doc` the spans the scan held, in a block of its own, and flags it `.Held`.
+// Gives `doc` the spans the scan held, in a block of its own with the format data the walk gave it, and flags it
+// `.Held`.
 @(private)
 hold_spans :: proc(h: ^Scanner, doc: ^tape.Document) -> runtime.Allocator_Error {
-	size := size_of(tape.Doc_Ext) + len(h.held) * size_of(tape.Held_Span)
-	block, err := runtime.mem_alloc_non_zeroed(size, align_of(tape.Doc_Ext), doc.allocator)
-	took(err, raw_data(block), size) or_return
-	ext := (^tape.Doc_Ext)(raw_data(block))
-	ext^ = {held = ([^]tape.Held_Span)(raw_data(block[size_of(tape.Doc_Ext):]))[:len(h.held)]}
-	copy(ext.held, h.held[:])
+	format := doc.ext.format if doc.ext != nil else nil
+	ext := tape.ext_make(h.held[:], format, doc.allocator) or_return
+	free(doc.ext, doc.allocator)
 	doc.ext = ext
 	doc.flags += {.Held}
 	return nil
