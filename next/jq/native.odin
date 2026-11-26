@@ -57,6 +57,13 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 			v, _ := query.member(h, t, query.text_of(n.value))
 			return v if v.kind != .Absent else query.NULL, .Value
 		}
+		if t.kind == .Node && (^query.Doc_Block)(t.p).doc.nodes[t.n].kind == .Object {
+			v, ms := query.member(h, t, query.text_of(n.value))
+			if ms != .Ok {
+				return query.NULL, .Failed
+			}
+			return v if v.kind != .Absent else query.NULL, .Value
+		}
 		return step_got(apply_step(m, n, t, query.ABSENT, query.ABSENT, query.ABSENT))
 	case .Index:
 		key, kg := native(m, n.b, query.retain(input), env)
@@ -132,6 +139,27 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 		if l.kind == .Int && r.kind == .Int {
 			if v, ok := int_binary(n.op, l.i, r.i); ok {
 				return v, .Value
+			}
+		} else if (l.kind == .Int || l.kind == .Node) && (r.kind == .Int || r.kind == .Node) {
+			li, ri: i64
+			lok, rok: bool
+			if n.op >= .Eq && n.op <= .Ge {
+				li, lok = query.as_i64(l)
+				if lok {
+					ri, rok = query.as_i64(r)
+				}
+			} else {
+				li, lok = query.as_exact_i64(l)
+				if lok {
+					ri, rok = query.as_exact_i64(r)
+				}
+			}
+			if lok && rok {
+				if v, ok := int_binary(n.op, li, ri); ok {
+					query.release(h, l)
+					query.release(h, r)
+					return v, .Value
+				}
 			}
 		}
 		v, s := binary_owned(h, n.op, l, r)
@@ -347,6 +375,35 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 // Fast native path for simple non-optional updates (`. op= rhs`, `.k op= rhs`, `.[expr] op= rhs`, `.a.b = rhs`).
 @(private)
 native_update :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) {
+	h := m.h
+	if n.op == .Assign && n.a.a != nil && n.a.a.kind == .Identity && (n.a.kind == .Field || (n.a.kind == .Index && n.a.b != nil)) {
+		step := n.a
+		rhs, rg := native(m, n.b, query.retain(input), env)
+		if rg != .Value {
+			query.release(h, input)
+			return rhs, rg
+		}
+		if step.kind == .Field {
+			v, s := query.set_one(h, input, step.value, rhs)
+			return v, got_of(s)
+		}
+		k, kg := native(m, step.b, query.retain(input), env)
+		if kg != .Value {
+			query.release(h, rhs)
+			if kg == .None {
+				return input, .Value
+			}
+			query.release(h, input)
+			return k, kg
+		}
+		v, s := query.set_one_key_owned(h, input, k, rhs)
+		return v, got_of(s)
+	}
+	return native_update_general(m, n, input, env)
+}
+
+@(private = "file")
+native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: query.Value, got: Got) {
 	h := m.h
 	rhs := query.ABSENT
 	if n.op != .Modify {
@@ -789,8 +846,8 @@ native_call :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (re
 	// avoiding per-element 1-element wrapper array allocations.
 	unwrapped_keys := false
 	if b.fn == v_by && len(n.args) == 1 && query.type_of(input) == .Array {
-		if key_expr, ok := unwrap_by_key(n.args[0]); ok {
-			keys, kg, fell_back := eval_by_keys(m, input, key_expr, env)
+		if key_expr, key_env, ok := unwrap_by_key_env(n.args[0], env); ok {
+			keys, kg, fell_back := eval_by_keys(m, input, key_expr, key_env)
 			if !fell_back {
 				if kg != .Value {
 					query.release(h, input)
@@ -820,23 +877,24 @@ native_call :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (re
 	return v, got_of(s)
 }
 
-// Checks whether `arg` has the shape `[.[] | [f]]` (from `map([f])` in `group_by`/`sort_by`/...) with native `f`.
+// Checks whether `arg` has the shape `[.[] | [f]]` (from `map([f])` in `group_by`/`sort_by`/...) with native resolved `f`.
 @(private)
-unwrap_by_key :: proc(arg: ^Node) -> (key_expr: ^Node, ok: bool) {
+unwrap_by_key_env :: proc(arg: ^Node, env: ^Env) -> (key_expr: ^Node, key_env: ^Env, ok: bool) {
 	if arg == nil || arg.kind != .Array || arg.a == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	t, f, is_map := map_parts(arg.a)
 	if !is_map || t.kind != .Identity || f == nil || f.kind != .Array || f.a == nil {
-		return nil, false
+		return nil, nil, false
 	}
-	if .Native not_in f.a.flags {
-		return nil, false
+	resolved, renv := closure_target(f.a, env)
+	if .Native not_in resolved.flags {
+		return nil, nil, false
 	}
-	if _, _, inner_map := map_parts(f.a); inner_map {
-		return nil, false
+	if _, _, inner_map := map_parts(resolved); inner_map {
+		return nil, nil, false
 	}
-	return f.a, true
+	return resolved, renv, true
 }
 
 // Evaluates `key_expr` once per element of array `input` directly into a flat keys array.

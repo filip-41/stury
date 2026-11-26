@@ -2,7 +2,6 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // A build of a text in parts on the threads of a `tape.Runner`. A format reads its text for seams, positions where a
@@ -146,12 +145,15 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	}
 	j := Parts_Job{src = src, parts = parts, segs = segs, opts = opts, walk = walk, data = data, counting = opts.budget.steps != 0}
 	j.opts.budget.steps = 0
-	hook.fan_each(opts.runner, len(parts), task, &j)
+	tape.fan_each(opts.runner, len(parts), task, &j)
 	// The first part in text order whose walk does not reach its end gives the build's error, unless a container past
 	// `Budget.steps` comes first.
 	containers := 0
 	for p, k in parts {
 		s := &segs[k]
+		if s.b.err != nil || p.astray {
+			return {}, nil, false
+		}
 		if opts.budget.steps != 0 && u64(containers + s.containers) > opts.budget.steps {
 			for n in segment_nodes(s) {
 				containers += int(n.kind == .Array || n.kind == .Object)
@@ -159,9 +161,6 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 					return {}, tape.Exceeded{at = n.lo + opened, kind = .Steps}, true
 				}
 			}
-		}
-		if s.b.err != nil || p.astray {
-			return {}, nil, false
 		}
 		if p.err == nil {
 			containers += s.containers
@@ -186,7 +185,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			doc.flags += {.Tolerated}
 		}
 	}
-	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups(&doc, segs, opts.dups, rules, opts.runner)
+	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups_fast(&doc, segs, opts.dups, rules, opts.runner)
 	if e != nil {
 		if _, refused := e.(runtime.Allocator_Error); refused {
 			return {}, nil, false

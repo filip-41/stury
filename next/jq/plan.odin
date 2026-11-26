@@ -15,18 +15,20 @@ import "stury:lib/query"
 // constructs degrade only the affected part to `.Whole`.
 
 Analyze_Options :: struct {
-	null_input: bool, // -n: `.` is null, inputs come through `input`/`inputs`
-	slurp:      bool, // -s: `.` is an array of all input records
-	raw_input:  bool, // -R: inputs are raw strings
-	stream:     bool, // --stream: always demands whole
+	null_input:       bool, // -n: `.` is null, inputs come through `input`/`inputs`
+	slurp:            bool, // -s: `.` is an array of all input records
+	raw_input:        bool, // -R: inputs are raw strings
+	stream:           bool, // --stream: always demands whole
+	materialize_each: bool, // keep synthesized split `each_body` AST nodes in `owned_nodes` (caller MUST use `jq.destroy_plan`)
 }
 
-// A jq program's query plan: the shared `query.Plan` contract plus borrowed AST roots for the hints.
+// A jq program's query plan: the shared `query.Plan` contract plus borrowed/owned AST roots for the hints.
 Plan :: struct {
 	using contract: query.Plan,
-	each_body:      ^Node, // borrowed from `Program`; set when `hints.split.has_each`
+	each_body:      ^Node, // borrowed from `Program` or `owned_nodes`; set when `hints.split.has_each`
 	tail_body:      ^Node, // borrowed from `Program`; set when `hints.split.has_tail`
 	pred_body:      ^Node, // borrowed from `Program`; set when `hints.conditional.active`
+	owned_nodes:    [dynamic]^Node, // synthesized hint AST nodes freed by `jq.destroy_plan` (populated only when `materialize_each`)
 }
 
 @(private = "file")
@@ -73,18 +75,65 @@ Memo_Entry :: struct {
 
 @(private = "file")
 Analyzer :: struct {
-	prog:        ^Program,
-	arena:       mem.Dynamic_Arena,
-	scratch:     runtime.Allocator,
-	serial:      query.Serial_Flags,
-	inputs_need: Need,
-	active_fns:  [dynamic]^Func,
-	memo:        [dynamic]Memo_Entry,
-	call_depth:  int,
+	prog:              ^Program,
+	arena:             mem.Dynamic_Arena,
+	scratch:           runtime.Allocator,
+	serial:            query.Serial_Flags,
+	inputs_need:       Need,
+	ext_names:         []string,
+	global_to_ext:     []int,
+	ext_needs:         []Need,
+	ext_reachable:     []bool,
+	has_reachable_ext: bool,
+	active_fns:        [dynamic]^Func,
+	memo:              [dynamic]Memo_Entry,
+	call_depth:        int,
 }
 
 // Analyzes `prog` under `opts`, allocating the returned `Plan` in `allocator`. Free with `destroy_plan`.
 analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.allocator) -> Plan {
+	plan, _ := analyze_plan_with_vars(prog, nil, opts, allocator)
+	return plan
+}
+
+// Reports whether `prog` is the bare identity filter `.`.
+is_identity :: proc "contextless" (prog: ^Program) -> bool {
+	return prog != nil && prog.body != nil && prog.body.kind == .Identity
+}
+
+// Analyzes `prog` with named external `$var` bindings `ext_vars`, returning the shared `query.Plan` contract.
+// Each variable in `ext_vars` is recorded in `plan.aux` with its pruned `Source_Demand`.
+// Free the returned plan with `query.destroy_plan`.
+analyze_with_vars :: proc(
+	prog: ^Program,
+	ext_vars: []string,
+	allocator := context.allocator,
+	opts := Analyze_Options{},
+) -> (
+	plan: query.Plan,
+	ok: bool,
+) {
+	jq_plan, valid := analyze_plan_with_vars(prog, ext_vars, opts, allocator)
+	if !valid {
+		return {}, false
+	}
+	destroy_jq_extras(&jq_plan)
+	return jq_plan.contract, true
+}
+
+// Analyzes `prog` with named external `$var` bindings `ext_vars`, returning the full `jq.Plan` (with hints + `aux`).
+analyze_plan_with_vars :: proc(
+	prog: ^Program,
+	ext_vars: []string,
+	opts := Analyze_Options{},
+	allocator := context.allocator,
+) -> (
+	plan: Plan,
+	ok: bool,
+) {
+	if prog == nil {
+		return {}, false
+	}
 	a: Analyzer
 	mem.dynamic_arena_init(&a.arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&a.arena)
@@ -93,15 +142,27 @@ analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.
 	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)
 	a.memo = make([dynamic]Memo_Entry, 0, 32, a.scratch)
 
+	init_ext_vars(&a, ext_vars)
+
 	// Always collect serial flags across the entire reachable program (even dead branches).
 	a.serial = collect_serial(prog, a.scratch)
+	if len(a.ext_names) > 0 {
+		collect_ext_reachable(&a)
+	}
 
-	plan := Plan{contract = {allocator = allocator}}
+	plan = Plan{contract = {allocator = allocator}}
 	plan.serial = a.serial
 
 	if opts.stream {
-		plan.sources[.Main] = query.whole_demand(needs_facts(prog, a.scratch), .Stream_Mode)
-		return plan
+		stream_facts := needs_facts(prog, a.scratch)
+		plan.sources[.Main] = query.whole_demand(stream_facts, .Stream_Mode)
+		for ext_i in 0 ..< len(a.ext_names) {
+			if a.ext_reachable[ext_i] {
+				a.ext_needs[ext_i] = whole_need(.Stream_Mode, stream_facts)
+			}
+		}
+		finalize_ext_aux(&a, &plan.contract, allocator)
+		return plan, true
 	}
 
 	root_need := demand_node(&a, prog.body, whole_need(.Identity), nil)
@@ -123,14 +184,90 @@ analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.
 		plan.sources[.Inputs] = finalize_need(&a, a.inputs_need, allocator)
 	}
 
+	finalize_ext_aux(&a, &plan.contract, allocator)
+
 	// Extract optional execution hints (only for standard non-slurp, non-null-input, non-raw runs).
 	if !opts.null_input && !opts.slurp && !opts.raw_input {
-		extract_hints(&a, prog.body, &plan, allocator)
+		extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
 	}
-	return plan
+	return plan, true
+}
+
+@(private = "file")
+init_ext_vars :: proc(a: ^Analyzer, ext_vars: []string) {
+	if len(ext_vars) == 0 {
+		return
+	}
+	names := make([dynamic]string, 0, len(ext_vars), a.scratch)
+	for name in ext_vars {
+		if name == "" {
+			continue
+		}
+		dup := false
+		for prev in names {
+			if prev == name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			append(&names, name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	a.ext_names = names[:]
+	a.ext_needs = make([]Need, len(names), a.scratch)
+	a.ext_reachable = make([]bool, len(names), a.scratch)
+	a.global_to_ext = make([]int, len(a.prog.globals), a.scratch)
+	for &m in a.global_to_ext {
+		m = -1
+	}
+	for g, gi in a.prog.globals {
+		for name, ei in names {
+			if g == name {
+				a.global_to_ext[gi] = ei
+				break
+			}
+		}
+	}
+}
+
+@(private = "file")
+finalize_ext_aux :: proc(a: ^Analyzer, contract: ^query.Plan, allocator: runtime.Allocator) {
+	if len(a.ext_names) == 0 {
+		return
+	}
+	entries := make([]query.Named_Demand, len(a.ext_names), a.scratch)
+	for name, i in a.ext_names {
+		entries[i] = {
+			name   = name,
+			demand = finalize_need(a, a.ext_needs[i], allocator),
+		}
+	}
+	if query.set_aux_demands(contract, entries) != nil {
+		for &e in entries {
+			query.destroy_source_demand(&e.demand)
+		}
+	}
+}
+
+@(private = "file")
+destroy_jq_extras :: proc(p: ^Plan) {
+	if p == nil {
+		return
+	}
+	a := p.allocator
+	for n in p.owned_nodes {
+		free(n, a)
+	}
+	delete(p.owned_nodes)
+	p.owned_nodes = nil
 }
 
 destroy_plan :: proc(p: ^Plan) {
+	destroy_jq_extras(p)
 	query.destroy_plan(&p.contract)
 	p^ = {}
 }
@@ -327,6 +464,11 @@ taint_outer_env :: proc(a: ^Analyzer, env: ^Var_Frame, reason: query.Whole_Reaso
 	if .Inputs in a.serial {
 		a.inputs_need = whole_need(reason, a.inputs_need.facts || facts)
 	}
+	for &en, i in a.ext_needs {
+		if a.ext_reachable[i] {
+			en = whole_need(reason, en.facts || facts)
+		}
+	}
 }
 
 // Applies a path-level `limit` to every path in `n` (used for `first(f)` and `limit(k; f)`).
@@ -472,6 +614,11 @@ demand_node :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need 
 			if f != nil && int(n.ref.slot) < len(f.slots) {
 				f.slots[n.ref.slot] = need_join(a, f.slots[n.ref.slot], out)
 			}
+		} else if n.ref.kind == .Global && int(n.ref.slot) < len(a.global_to_ext) {
+			ext_i := a.global_to_ext[n.ref.slot]
+			if ext_i >= 0 {
+				a.ext_needs[ext_i] = need_join(a, a.ext_needs[ext_i], out)
+			}
 		}
 		return empty_need()
 	case .Field:
@@ -616,8 +763,32 @@ demand_index :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need
 		return need_join(a, dk, da)
 	}
 	dk := demand_node(a, b, whole_need(.Whole_Op), env)
-	da := demand_node(a, n.a, whole_need(.Dynamic_Step, out.facts), env)
+	elem_need: Need
+	if !out.whole && len(out.paths) > 0 && all_paths_start_with_name(out) && b.kind != .Array && b.kind != .Object {
+		// Dynamic lookup `$src[expr].field` only accesses `.field` (and siblings in `out`) on matched entries,
+		// so keep `[].field` rather than upgrading the entire indexed source to `.Whole`.
+		elem_need = need_prepend(a, tape.All{}, out)
+	} else {
+		elem_need = whole_need(.Dynamic_Step, out.facts)
+	}
+	da := demand_node(a, n.a, elem_need, env)
 	return need_join(a, dk, da)
+}
+
+@(private = "file")
+all_paths_start_with_name :: proc "contextless" (n: Need) -> bool {
+	if n.whole || len(n.paths) == 0 {
+		return false
+	}
+	for p in n.paths {
+		if len(p.steps) == 0 {
+			return false
+		}
+		if _, ok := p.steps[0].(tape.Name); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -801,9 +972,9 @@ demand_call :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need 
 			taint_outer_env(a, env, .Dynamic_Call, out.facts || arg_need.facts)
 			return whole_need(.Dynamic_Call, out.facts || arg_need.facts)
 		}
-		// Memoize zero-arg functions by `(fn, out)`.
+		// Memoize zero-arg functions by `(fn, out)` unless tracked external `$var`s may accumulate per-callsite demands.
 		memo_key: Memo_Key
-		can_memo := len(fn.params) == 0 && len(n.args) == 0 && env == nil
+		can_memo := len(fn.params) == 0 && len(n.args) == 0 && env == nil && !a.has_reachable_ext
 		if can_memo {
 			memo_key = {fn, need_hash(out)}
 			for e in a.memo {
@@ -1050,57 +1221,151 @@ is_non_filtering :: proc(n: ^Node) -> bool {
 @(private = "file")
 collect_serial :: proc(prog: ^Program, alloc: runtime.Allocator) -> query.Serial_Flags {
 	why: query.Serial_Flags
+	if prog == nil || prog.body == nil {
+		return why
+	}
+	Frame :: struct {
+		n:       ^Node,
+		exit_fn: ^Func,
+	}
 	on := make([dynamic]^Func, 0, 16, alloc)
 	done := make([dynamic]^Func, 0, 16, alloc)
-	walk :: proc(n: ^Node, on, done: ^[dynamic]^Func, why: ^query.Serial_Flags) {
+	stack := make([dynamic]Frame, 0, 64, alloc)
+	append(&stack, Frame{n = prog.body})
+	for len(stack) > 0 {
+		fr := pop(&stack)
+		if fr.exit_fn != nil {
+			pop(&on)
+			append(&done, fr.exit_fn)
+			continue
+		}
+		n := fr.n
 		if n == nil {
-			return
+			continue
+		}
+		for i := child_count(n) - 1; i >= 0; i -= 1 {
+			if c := child(n, i); c != nil {
+				append(&stack, Frame{n = c})
+			}
 		}
 		if n.kind == .Call {
 			if n.builtin != nil {
 				#partial switch n.builtin.op {
 				case .Input, .Inputs:
-					why^ += {.Inputs}
+					why += {.Inputs}
 				case .Debug, .Stderr:
-					why^ += {.Messages}
+					why += {.Messages}
 				case .Halt, .Halt_Error:
-					why^ += {.Halts}
+					why += {.Halts}
 				case .None:
 					if n.builtin.name == "input_filename" || n.builtin.name == "input_line_number" {
-						why^ += {.Position}
+						why += {.Position}
 					}
 				}
 			}
 			if n.ref.kind == .Def && n.callee != nil {
 				f := n.callee
 				if f.prelude && f.name == "recurse" && len(n.args) > 0 {
-					why^ += {.Recurses}
+					why += {.Recurses}
 				}
 				if slice.contains(on[:], f) {
-					why^ += {.Recurses}
+					why += {.Recurses}
 				} else if !slice.contains(done[:], f) {
-					append(on, f)
-					walk(f.body, on, done, why)
-					pop(on)
-					append(done, f)
+					append(&on, f)
+					append(&stack, Frame{exit_fn = f})
+					if f.body != nil {
+						append(&stack, Frame{n = f.body})
+					}
 				}
 			}
 		}
-		for i in 0 ..< child_count(n) {
-			walk(child(n, i), on, done, why)
+	}
+	return why
+}
+
+// Returns a `[]bool` mask indexed by `prog.globals` indicating which global variables are reachable
+// from `prog.body`. Caller owns and frees the returned slice with `delete(..., allocator)`.
+used_globals_of :: proc(prog: ^Program, allocator := context.allocator) -> []bool {
+	if prog == nil {
+		return nil
+	}
+	n_globals := len(prog.globals)
+	if n_globals == 0 {
+		return nil
+	}
+	used := make([]bool, n_globals, allocator)
+	if prog.body == nil {
+		return used
+	}
+	seen := make([dynamic]^Func, 0, 16, allocator)
+	defer delete(seen)
+	stack := make([dynamic]^Node, 0, 64, allocator)
+	defer delete(stack)
+	append(&stack, prog.body)
+	for len(stack) > 0 {
+		n := pop(&stack)
+		if n.kind == .Var && n.ref.kind == .Global && int(n.ref.slot) < len(used) {
+			used[n.ref.slot] = true
+		} else if n.kind == .Call && n.ref.kind == .Def && n.callee != nil {
+			f := n.callee
+			if !slice.contains(seen[:], f) {
+				append(&seen, f)
+				if f.body != nil {
+					append(&stack, f.body)
+				}
+			}
+		}
+		for i := 0; i < child_count(n); i += 1 {
+			if c := child(n, i); c != nil {
+				append(&stack, c)
+			}
 		}
 	}
-	walk(prog.body, &on, &done, &why)
-	return why
+	return used
+}
+
+@(private = "file")
+collect_ext_reachable :: proc(a: ^Analyzer) {
+	if a.prog == nil || a.prog.body == nil {
+		return
+	}
+	seen := make([dynamic]^Func, 0, 16, a.scratch)
+	stack := make([dynamic]^Node, 0, 64, a.scratch)
+	append(&stack, a.prog.body)
+	for len(stack) > 0 {
+		node := pop(&stack)
+		if node.kind == .Var && node.ref.kind == .Global && int(node.ref.slot) < len(a.global_to_ext) {
+			if ext_i := a.global_to_ext[node.ref.slot]; ext_i >= 0 {
+				a.ext_reachable[ext_i] = true
+				a.has_reachable_ext = true
+			}
+		} else if node.kind == .Call && node.ref.kind == .Def && node.callee != nil {
+			fn := node.callee
+			if !slice.contains(seen[:], fn) {
+				append(&seen, fn)
+				if fn.body != nil {
+					append(&stack, fn.body)
+				}
+			}
+		}
+		for i := 0; i < child_count(node); i += 1 {
+			if c := child(node, i); c != nil {
+				append(&stack, c)
+			}
+		}
+	}
 }
 
 @(private = "file")
 needs_facts :: proc(prog: ^Program, alloc: runtime.Allocator) -> bool {
+	if prog == nil || prog.body == nil {
+		return false
+	}
 	seen := make([dynamic]^Func, 0, 16, alloc)
-	walk :: proc(prog: ^Program, n: ^Node, seen: ^[dynamic]^Func) -> bool {
-		if n == nil {
-			return false
-		}
+	stack := make([dynamic]^Node, 0, 64, alloc)
+	append(&stack, prog.body)
+	for len(stack) > 0 {
+		n := pop(&stack)
 		if n.kind == .Index && n.b.kind == .Literal {
 			if _, _, is_fact := query.fact_step_literal(n.b.value); is_fact {
 				return true
@@ -1111,31 +1376,30 @@ needs_facts :: proc(prog: ^Program, alloc: runtime.Allocator) -> bool {
 				return true
 			}
 			if n.ref.kind == .Def && n.callee != nil && !slice.contains(seen[:], n.callee) {
-				append(seen, n.callee)
-				if walk(prog, n.callee.body, seen) {
-					return true
+				append(&seen, n.callee)
+				if n.callee.body != nil {
+					append(&stack, n.callee.body)
 				}
 			}
 		}
-		for i in 0 ..< child_count(n) {
-			if walk(prog, child(n, i), seen) {
-				return true
+		for i := 0; i < child_count(n); i += 1 {
+			if c := child(n, i); c != nil {
+				append(&stack, c)
 			}
 		}
-		return false
 	}
-	return walk(prog, prog.body, &seen)
+	return false
 }
 
 // ---- Plan Hints extraction
 
 @(private = "file")
-extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool, allocator: runtime.Allocator) {
 	root := unwrap_defs(body)
 	if root == nil {
 		return
 	}
-	extract_split(a, root, plan, allocator)
+	extract_split(a, root, plan, materialize, allocator)
 	extract_projection(a, root, plan, allocator)
 	extract_conditional(a, root, plan, allocator)
 }
@@ -1152,7 +1416,7 @@ unwrap_defs :: proc "contextless" (n: ^Node) -> ^Node {
 // Hint 1: Per_Element_Split — `.prefix[] | each`, `[.prefix[] | each] | tail`, `.prefix | map(each) | tail`,
 // `.prefix | length`, `[.prefix[] | each] | length`, or `reduce .prefix[] as $x (init; update)`.
 @(private = "file")
-extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool, allocator: runtime.Allocator) {
 	steps := make([dynamic]tape.Step, 0, 4, a.scratch)
 
 	// 1. `.prefix | length` or `length` or `[.prefix[] | each] | length`.
@@ -1167,7 +1431,7 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime
 		}
 		clear(&steps)
 		if body.a.kind == .Array && body.a.a != nil {
-			if each, borrowed, ok := split_iterate_prefix(a, body.a.a, &steps); ok {
+			if each, borrowed, ok := split_iterate_prefix(a, body.a.a, &steps, &plan.owned_nodes if materialize else nil, allocator); ok {
 				each_d: query.Source_Demand
 				if each != nil {
 					each_d = finalize_need(a, demand_node(a, each, empty_need(), nil), allocator)
@@ -1198,7 +1462,7 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime
 
 	// 3. `[.prefix[] | each] | tail` or `.prefix | map(each) | tail`.
 	clear(&steps)
-	if each, tail, borrowed, ok := split_collect(a, body, &steps); ok {
+	if each, tail, borrowed, ok := split_collect(a, body, &steps, &plan.owned_nodes if materialize else nil, allocator); ok {
 		tail_elem := array_element_need(a, demand_node(a, tail, whole_need(.Identity), nil)) if tail != nil else whole_need(.Identity)
 		each_need := demand_node(a, each, tail_elem, nil) if each != nil else tail_elem
 		plan.hints.split = {
@@ -1213,9 +1477,9 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime
 		return
 	}
 
-	// 4. `.prefix[] | each` (stream, including multi-stage left-associated pipes `.prefix[] | f | g`).
+	// 4. `.prefix[] | each` (stream, including postfix chains `.prefix[].field` and multi-stage pipes `.prefix[] | f | g`).
 	clear(&steps)
-	if each, borrowed, ok := split_iterate_prefix(a, body, &steps); ok {
+	if each, borrowed, ok := split_iterate_prefix(a, body, &steps, &plan.owned_nodes if materialize else nil, allocator); ok {
 		each_d := finalize_need(a, demand_node(a, each, whole_need(.Identity), nil), allocator) if each != nil else query.whole_demand(false, .Identity)
 		plan.hints.split = {
 			kind        = .Stream,
@@ -1248,11 +1512,118 @@ static_name_steps :: proc(n: ^Node, steps: ^[dynamic]tape.Step) -> bool {
 	return true
 }
 
-// Matches `.NAME...[]` followed by zero or more left-associated `| stage` pipes.
-// Re-associates multi-stage tails (`.items[] | f | g`) in `a.scratch` for `each_demand` analysis;
-// `borrowed` is true when `each` points directly into `Program`'s AST (safe to keep past `analyze`).
+// Matches `.NAME` and non-negative constant `.[IDX]` chains starting at `.`.
 @(private = "file")
-split_iterate_prefix :: proc(a: ^Analyzer, n: ^Node, steps: ^[dynamic]tape.Step) -> (each: ^Node, borrowed, ok: bool) {
+static_prefix_steps :: proc(n: ^Node, steps: ^[dynamic]tape.Step) -> bool {
+	at := len(steps)
+	cur := n
+	for cur != nil {
+		if .Opt in cur.flags {
+			resize(steps, at)
+			return false
+		}
+		#partial switch cur.kind {
+		case .Identity:
+			return true
+		case .Field:
+			inject_at(steps, at, tape.Name(cur.name))
+			cur = cur.a
+		case .Index:
+			if idx, ok := literal_nonneg_int(cur.b); ok {
+				inject_at(steps, at, tape.Index(idx))
+				cur = cur.a
+				continue
+			}
+			resize(steps, at)
+			return false
+		case:
+			resize(steps, at)
+			return false
+		}
+	}
+	resize(steps, at)
+	return false
+}
+
+@(private = "file")
+is_const_literal_expr :: proc "contextless" (n: ^Node) -> bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == .Literal {
+		return true
+	}
+	if n.kind == .Neg && n.a != nil && n.a.kind == .Literal {
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+mk_plan_node :: proc(a: ^Analyzer, owned: ^[dynamic]^Node, val: Node, allocator: runtime.Allocator) -> ^Node {
+	if owned == nil {
+		return new_clone(val, a.scratch)
+	}
+	if owned.allocator.procedure == nil {
+		owned.allocator = allocator
+	}
+	x := new_clone(val, allocator)
+	append(owned, x)
+	return x
+}
+
+@(private = "file")
+recompute_plan_marks :: proc(n: ^Node) {
+	if n == nil {
+		return
+	}
+	a, b, c := n.a, n.b, n.c
+	single := is_single(a) && is_single(b) && is_single(c)
+	nat := false
+	h := 0
+	if a != nil {
+		h = max(h, int(a.height))
+	}
+	if b != nil {
+		h = max(h, int(b.height))
+	}
+	if c != nil {
+		h = max(h, int(c.height))
+	}
+	n.height = u8(min(h + 1, 255))
+	#partial switch n.kind {
+	case .Identity, .Literal, .Var:
+		single = true
+		nat = true
+	case .Field, .Index, .Slice, .Pipe:
+		nat = single && (a == nil || .Native in a.flags) && (b == nil || .Native in b.flags) && (c == nil || .Native in c.flags) && int(n.height) <= NATIVE_HEIGHT
+	case .Iterate:
+		single = false
+		nat = false
+	}
+	if single {
+		n.flags += {.Single}
+	} else {
+		n.flags -= {.Single}
+	}
+	if nat {
+		n.flags += {.Native}
+	} else {
+		n.flags -= {.Native}
+	}
+}
+
+// Matches `.prefix[]` (plus optional postfix field/index/slice/iterate steps like `.logs[].msg` or `.logs[][]`)
+// followed by zero or more left-associated `| stage` pipes.
+// Re-associates synthesized AST nodes in `owned` when non-nil so `each` outlives `analyze`; otherwise keeps `borrowed = false`.
+@(private = "file")
+split_iterate_prefix :: proc(
+	a: ^Analyzer,
+	n: ^Node,
+	steps: ^[dynamic]tape.Step,
+	owned: ^[dynamic]^Node,
+	allocator: runtime.Allocator,
+) -> (each: ^Node, borrowed, ok: bool) {
 	at := len(steps)
 	stages := make([dynamic]^Node, 0, 4, a.scratch)
 	cur := n
@@ -1262,33 +1633,97 @@ split_iterate_prefix :: proc(a: ^Analyzer, n: ^Node, steps: ^[dynamic]tape.Step)
 	}
 	append(&stages, cur)
 	i := len(stages) - 1
-	for i > 0 && static_name_steps(stages[i], steps) {
+	for i > 0 && static_prefix_steps(stages[i], steps) {
 		i -= 1
 	}
+
 	head := stages[i]
-	if head == nil || head.kind != .Iterate || (.Opt in head.flags) || !static_name_steps(head.a, steps) {
+	wraps := make([dynamic]^Node, 0, 4, a.scratch)
+	for head != nil {
+		if head.kind == .Iterate && (.Opt not_in head.flags) && static_prefix_steps(head.a, steps) {
+			break
+		}
+		#partial switch head.kind {
+		case .Field:
+			append(&wraps, head)
+			head = head.a
+		case .Iterate:
+			append(&wraps, head)
+			head = head.a
+		case .Index:
+			if !is_const_literal_expr(head.b) {
+				resize(steps, at)
+				return nil, false, false
+			}
+			append(&wraps, head)
+			head = head.a
+		case .Slice:
+			if (head.b != nil && !is_const_literal_expr(head.b)) || (head.c != nil && !is_const_literal_expr(head.c)) {
+				resize(steps, at)
+				return nil, false, false
+			}
+			append(&wraps, head)
+			head = head.a
+		case:
+			resize(steps, at)
+			return nil, false, false
+		}
+	}
+	if head == nil || head.kind != .Iterate || (.Opt in head.flags) {
 		resize(steps, at)
 		return nil, false, false
 	}
+
+	each_head: ^Node
+	if len(wraps) > 0 {
+		cur_e := mk_plan_node(a, owned, Node{kind = .Identity}, allocator)
+		recompute_plan_marks(cur_e)
+		#reverse for w in wraps {
+			clone := w^
+			clone.a = cur_e
+			node_p := mk_plan_node(a, owned, clone, allocator)
+			recompute_plan_marks(node_p)
+			cur_e = node_p
+		}
+		each_head = cur_e
+	}
+
 	if i == 0 {
-		return nil, true, true
+		return each_head, each_head == nil || owned != nil, true
 	}
-	if i == 1 {
-		return stages[0], true, true
+	if each_head == nil {
+		if i == 1 {
+			return stages[0], true, true
+		}
+		tail := stages[i - 1]
+		for j := i - 2; j >= 0; j -= 1 {
+			pipe_n := mk_plan_node(a, owned, Node{kind = .Pipe, a = tail, b = stages[j]}, allocator)
+			recompute_plan_marks(pipe_n)
+			tail = pipe_n
+		}
+		return tail, owned != nil, true
 	}
-	tail := stages[i - 1]
-	for j := i - 2; j >= 0; j -= 1 {
-		tail = new_clone(Node{kind = .Pipe, a = tail, b = stages[j]}, a.scratch)
+	tail := each_head
+	for j := i - 1; j >= 0; j -= 1 {
+		pipe_n := mk_plan_node(a, owned, Node{kind = .Pipe, a = tail, b = stages[j]}, allocator)
+		recompute_plan_marks(pipe_n)
+		tail = pipe_n
 	}
-	return tail, false, true
+	return tail, owned != nil, true
 }
 
-// Matches `[.NAME...[] | each] | tail` or `.NAME... | map(each) | tail` (with optional `| tail`).
+// Matches `[.prefix[] | each] | tail` or `.prefix | map(each) | tail` (with optional `| tail`).
 @(private = "file")
-split_collect :: proc(a: ^Analyzer, n: ^Node, steps: ^[dynamic]tape.Step) -> (each, tail: ^Node, borrowed, ok: bool) {
+split_collect :: proc(
+	a: ^Analyzer,
+	n: ^Node,
+	steps: ^[dynamic]tape.Step,
+	owned: ^[dynamic]^Node,
+	allocator: runtime.Allocator,
+) -> (each, tail: ^Node, borrowed, ok: bool) {
 	at := len(steps)
 	c := n
-	for c != nil && c.kind == .Pipe && static_name_steps(c.a, steps) {
+	for c != nil && c.kind == .Pipe && static_prefix_steps(c.a, steps) {
 		c = c.b
 	}
 	if c != nil && c.kind == .Pipe {
@@ -1302,8 +1737,8 @@ split_collect :: proc(a: ^Analyzer, n: ^Node, steps: ^[dynamic]tape.Step) -> (ea
 		return c.args[0], tail, true, true
 	}
 	if c.kind == .Array && c.a != nil {
-		if e, b, matched := split_iterate_prefix(a, c.a, steps); matched {
-			return e, tail, b, true
+		if e, e_borrowed, matched := split_iterate_prefix(a, c.a, steps, owned, allocator); matched {
+			return e, tail, e_borrowed, true
 		}
 	}
 	resize(steps, at)
