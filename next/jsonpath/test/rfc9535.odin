@@ -1,10 +1,12 @@
 package jsonpath_tests
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:json"
 import "stury:jsonpath"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
@@ -51,18 +53,18 @@ eval_json :: proc(
 	opts := jsonpath.Eval_Options{},
 	stop_at := 0,
 	loc := #caller_location,
-) -> (vals: [dynamic]string, paths: [dynamic]string, end: jsonpath.Run_End) {
+) -> (col: Collected, end: jsonpath.Run_End) {
 	prog, cerr := jsonpath.compile(qsrc)
 	testing.expectf(t, cerr.kind == .None, "compile %q failed at %d: %s", qsrc, cerr.offset, cerr.message, loc = loc)
 	if cerr.kind != .None {
-		return nil, nil, .Failed
+		return {}, .Failed
 	}
 	defer jsonpath.destroy_program(prog)
 
 	doc, jerr := json.build(transmute([]u8)jsrc, .Json)
 	testing.expectf(t, jerr == nil, "json.build failed: %v", jerr, loc = loc)
 	if jerr != nil {
-		return nil, nil, .Failed
+		return {}, .Failed
 	}
 
 	h: query.Heap
@@ -75,7 +77,7 @@ eval_json :: proc(
 	testing.expect_value(t, st, query.Status.Ok, loc = loc)
 	defer query.release(&h, root)
 
-	col := Collected{
+	col = Collected{
 		h       = &h,
 		vals    = make([dynamic]string, context.allocator),
 		paths   = make([dynamic]string, context.allocator),
@@ -83,50 +85,27 @@ eval_json :: proc(
 		stop_at = stop_at,
 	}
 	end = jsonpath.eval(prog, &h, root, collect_cb, &col, opts)
-	return col.vals, col.paths, end
+	col.h = nil
+	return col, end
+}
+
+@(private)
+expect_vals_and_paths :: proc(t: ^testing.T, qsrc, jsrc: string, want_vals: []string, want_paths: []string = nil, loc := #caller_location) {
+	col, end := eval_json(t, qsrc, jsrc, {want_paths = len(want_paths) > 0}, 0, loc)
+	defer destroy_collected(&col)
+	testing.expect_value(t, end, jsonpath.Run_End.Done, loc = loc)
+	testing.expectf(t, len(col.vals) == len(want_vals), "%q: got %d values %v, want %d %v", qsrc, len(col.vals), col.vals[:], len(want_vals), want_vals, loc = loc)
+	for i in 0 ..< min(len(col.vals), len(want_vals)) {
+		testing.expectf(t, col.vals[i] == want_vals[i], "%q val[%d]: got %s, want %s", qsrc, i, col.vals[i], want_vals[i], loc = loc)
+	}
+	for i in 0 ..< min(len(col.paths), len(want_paths)) {
+		testing.expectf(t, col.paths[i] == want_paths[i], "%q path[%d]: got %q, want %q", qsrc, i, col.paths[i], want_paths[i], loc = loc)
+	}
 }
 
 @(private)
 expect_vals :: proc(t: ^testing.T, qsrc, jsrc: string, want: []string, loc := #caller_location) {
-	vals, paths, end := eval_json(t, qsrc, jsrc, {}, 0, loc)
-	defer {
-		for s in vals {
-			delete(s)
-		}
-		delete(vals)
-		for p in paths {
-			delete(p)
-		}
-		delete(paths)
-	}
-	testing.expect_value(t, end, jsonpath.Run_End.Done, loc = loc)
-	testing.expectf(t, len(vals) == len(want), "%q: got %d values %v, want %d %v", qsrc, len(vals), vals[:], len(want), want, loc = loc)
-	for i in 0 ..< min(len(vals), len(want)) {
-		testing.expectf(t, vals[i] == want[i], "%q[%d]: got %s, want %s", qsrc, i, vals[i], want[i], loc = loc)
-	}
-}
-
-@(private)
-expect_vals_and_paths :: proc(t: ^testing.T, qsrc, jsrc: string, want_vals, want_paths: []string, loc := #caller_location) {
-	vals, paths, end := eval_json(t, qsrc, jsrc, {want_paths = true}, 0, loc)
-	defer {
-		for s in vals {
-			delete(s)
-		}
-		delete(vals)
-		for p in paths {
-			delete(p)
-		}
-		delete(paths)
-	}
-	testing.expect_value(t, end, jsonpath.Run_End.Done, loc = loc)
-	testing.expectf(t, len(vals) == len(want_vals), "%q: got %d values %v, want %d %v", qsrc, len(vals), vals[:], len(want_vals), want_vals, loc = loc)
-	for i in 0 ..< min(len(vals), len(want_vals)) {
-		testing.expectf(t, vals[i] == want_vals[i], "%q val[%d]: got %s, want %s", qsrc, i, vals[i], want_vals[i], loc = loc)
-	}
-	for i in 0 ..< min(len(paths), len(want_paths)) {
-		testing.expectf(t, paths[i] == want_paths[i], "%q path[%d]: got %q, want %q", qsrc, i, paths[i], want_paths[i], loc = loc)
-	}
+	expect_vals_and_paths(t, qsrc, jsrc, want, nil, loc)
 }
 
 @(private)
@@ -411,36 +390,18 @@ budgets_and_early_stop :: proc(t: ^testing.T) {
 
 	// Early stop after 3 values.
 	{
-		vals, paths, end := eval_json(t, `$[*]`, arr, {want_paths = true}, stop_at = 3)
-		defer {
-			for s in vals {
-				delete(s)
-			}
-			delete(vals)
-			for p in paths {
-				delete(p)
-			}
-			delete(paths)
-		}
+		col, end := eval_json(t, `$[*]`, arr, {want_paths = true}, stop_at = 3)
+		defer destroy_collected(&col)
 		testing.expect_value(t, end, jsonpath.Run_End.Stopped)
-		testing.expect_value(t, len(vals), 3)
-		testing.expect_value(t, vals[2], "3")
-		testing.expect_value(t, paths[2], `$[2]`)
+		testing.expect_value(t, len(col.vals), 3)
+		testing.expect_value(t, col.vals[2], "3")
+		testing.expect_value(t, col.paths[2], `$[2]`)
 	}
 
 	// Step budget exhaustion.
 	{
-		vals, paths, end := eval_json(t, `$[*]`, arr, {budget = {steps = 5}})
-		defer {
-			for s in vals {
-				delete(s)
-			}
-			delete(vals)
-			for p in paths {
-				delete(p)
-			}
-			delete(paths)
-		}
+		col, end := eval_json(t, `$[*]`, arr, {budget = {steps = 5}})
+		defer destroy_collected(&col)
 		testing.expect_value(t, end, jsonpath.Run_End.Exceeded)
 	}
 
@@ -456,18 +417,81 @@ budgets_and_early_stop :: proc(t: ^testing.T) {
 	// Small explicit runtime `budget.depth` is enforced (not floored to 256).
 	{
 		deep_obj := `{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"v":1}}}}}}}}}}}`
-		vals, paths, end := eval_json(t, `$..v`, deep_obj, {budget = {depth = 2}})
-		defer {
-			for s in vals {
-				delete(s)
-			}
-			delete(vals)
-			for p in paths {
-				delete(p)
-			}
-			delete(paths)
-		}
+		col, end := eval_json(t, `$..v`, deep_obj, {budget = {depth = 2}})
+		defer destroy_collected(&col)
 		testing.expect_value(t, end, jsonpath.Run_End.Exceeded)
+	}
+
+	// External cancellation (`cancel: ^u32`): pre-set flag aborts immediately, mid-run flag aborts within a chunk,
+	// and unset flag preserves full evaluation and explicit `budget.steps`.
+	{
+		flag_set: u32 = 1
+		col1, end1 := eval_json(t, `$..*`, `{"a":{"b":{"c":[1,2,3]}}}`, {cancel = &flag_set})
+		defer destroy_collected(&col1)
+		testing.expect_value(t, end1, jsonpath.Run_End.Exceeded)
+		testing.expect_value(t, len(col1.vals), 0)
+
+		// Build a 600-element array to exercise multiple 256-step safepoint chunks.
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_byte(&sb, '[')
+		for i in 0 ..< 600 {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			strings.write_byte(&sb, '1')
+		}
+		strings.write_byte(&sb, ']')
+		big_arr := strings.to_string(sb)
+
+		// Unset flag completes normally across multiple chunks.
+		flag_zero: u32 = 0
+		col2, end2 := eval_json(t, `$[*]`, big_arr, {cancel = &flag_zero})
+		defer destroy_collected(&col2)
+		testing.expect_value(t, end2, jsonpath.Run_End.Done)
+		testing.expect_value(t, len(col2.vals), 600)
+
+		// Unset flag still respects explicit `budget.steps` across chunks.
+		col3, end3 := eval_json(t, `$[*]`, big_arr, {budget = {steps = 300}, cancel = &flag_zero})
+		defer destroy_collected(&col3)
+		testing.expect_value(t, end3, jsonpath.Run_End.Exceeded)
+
+		// Mid-run cancel triggered during emit aborts cleanly with zero leaks.
+		prog, perr := jsonpath.compile(`$[*]`)
+		testing.expect_value(t, perr.kind, jsonpath.Error_Kind.None)
+		defer jsonpath.destroy_program(prog)
+
+		doc, derr := json.build(transmute([]u8)big_arr, .Json)
+		testing.expect(t, derr == nil)
+		defer tape.destroy(&doc)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		root, rst := query.document_value(&h, doc, false)
+		testing.expect_value(t, rst, query.Status.Ok)
+		defer query.release(&h, root)
+
+		Mid_Cancel :: struct {
+			h:     ^query.Heap,
+			flag:  ^u32,
+			count: int,
+		}
+		emit_cb :: proc(data: rawptr, v: query.Value, _: string) -> bool {
+			c := (^Mid_Cancel)(data)
+			query.release(c.h, v)
+			c.count += 1
+			if c.count == 2 {
+				intrinsics.atomic_store_explicit(c.flag, 1, .Relaxed)
+			}
+			return true
+		}
+
+		mid_flag: u32 = 0
+		mc := Mid_Cancel{h = &h, flag = &mid_flag}
+		end4 := jsonpath.eval(prog, &h, root, emit_cb, &mc, {cancel = &mid_flag})
+		testing.expect_value(t, end4, jsonpath.Run_End.Exceeded)
+		testing.expect(t, mc.count >= 2 && mc.count < 600)
 	}
 }
 

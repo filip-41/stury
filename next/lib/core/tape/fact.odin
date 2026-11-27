@@ -9,8 +9,8 @@ Fact :: struct {
 	lo:       u64,
 	node:     Node_Index,
 	n:        u32,
-	kind:     Fact_Kind,
 	spelling: u16, // a comment's: opening marker length in the low byte, closing in the high byte
+	kind:     Fact_Kind,
 }
 
 // The kinds of fact, which describe a value and mean nothing on their own. The kinds with a span come first, in the
@@ -51,11 +51,22 @@ fact_tail :: #force_inline proc "contextless" (spelling: u16) -> u64 {
 	return u64(spelling >> 8)
 }
 
+// The longest lead an attribute fact's spelling holds. A fact whose value starts further in has this lead, and its
+// format finds the value from the name.
+ATTRIBUTE_LEAD_MAX :: 255
+
+// The spelling of an attribute fact whose value starts `lead` bytes past its name's first byte, saturated at
+// `ATTRIBUTE_LEAD_MAX`, with the closing quote as the tail when the value is `quoted`. Bits 9 to 15 are the format's.
+@(require_results)
+attribute_spelling :: #force_inline proc "contextless" (lead: int, quoted: bool) -> u16 {
+	return fact_spelling(u8(min(lead, ATTRIBUTE_LEAD_MAX)), 1 if quoted else 0)
+}
+
 // The facts of node `at` of `doc`, in source order.
 facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bounds_check {
 	lo, hi := 0, len(doc.facts)
 	for lo < hi {
-		mid := (lo + hi) / 2
+		mid := lo + (hi - lo) >> 1
 		if doc.facts[mid].node < at {
 			lo = mid + 1
 		} else {

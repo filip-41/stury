@@ -319,15 +319,12 @@ scanner_start :: proc(h: ^Scanner, src: []u8, format: ^tape.Format, demand: ^tap
 		h.demand = nil
 		return h.b.err
 	}
-	h.key_text = src
 	h.demand = demand
-	h.rewalk, h.walk = rewalk, nil
+	h.rewalk = rewalk
 	h.dups = tape.read_dups(format, dups)
 	h.facts = demand.facts
 	h.key_skips = !demand.facts
 	h.alike = tape.demand_children_alike(demand)
-	h.scattered = false
-	h.end_of = .None
 	flags: Scan_Flags
 	if .Rewalk in format.caps && rewalk != nil {
 		flags += {.Rewalks}
@@ -339,24 +336,14 @@ scanner_start :: proc(h: ^Scanner, src: []u8, format: ^tape.Format, demand: ^tap
 		flags += {.Settles}
 	}
 	h.flags = flags
-	h.has_key = false
-	if demand.facts {
-		h.b.flags += {.Keep_Facts}
-	}
 	h.key = {}
-	h.opens = 0
-	h.pending = len(demand.paths)
-	h.passed, h.wait_at = tape.NO_NODE, tape.NO_NODE
-	h.wait_from, h.forced_at, h.dropped = 0, 0, 0
-	h.replay, h.record = {}, {}
+	h.forced_at = 0
 	h.held, h.bytes = nil, nil
-	h.held.allocator, h.bytes.allocator = allocator, allocator
-	h.hold_from, h.held_live, h.head = 0, 0, {}
 	h.room = room
 	h.scratch = scratch_alloc
-	h.scratch_used = false
 	h.marks, h.made, h.done = nil, nil, nil
 	h.frames, h.elements, h.live, h.picks, h.answers, h.kept, h.missing, h.ring, h.tokens, h.saved = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+	scan_reset_state(h, src, demand, allocator)
 	defer if err != nil {
 		scanner_free(h)
 		if .Counts_Borrowed not_in h.b.flags && cap(h.b.counts) > 0 {
@@ -415,21 +402,24 @@ scanner_restart :: proc(h: ^Scanner, src: []u8, format: ^tape.Format, demand: ^t
 	if h.b.err != nil {
 		return h.b.err
 	}
+	h.flags &= {.Rewalks, .Stop, .Settles}
+	scan_reset_state(h, src, demand, allocator)
+	scan_lists_reset(h, room)
+	return nil
+}
+
+@(private = "file")
+scan_reset_state :: #force_inline proc "contextless" (h: ^Scanner, src: []u8, demand: ^tape.Demand, allocator: runtime.Allocator) {
 	if h.facts {
 		h.b.flags += {.Keep_Facts}
 	}
 	h.key_text = src
-	h.scattered = false
-	h.has_key = false
-	h.scratch_used = false
-	h.flags &= {.Rewalks, .Stop, .Settles}
+	h.scattered, h.has_key, h.scratch_used = false, false, false
 	h.walk, h.dropped = nil, 0
 	h.end_of, h.opens, h.pending, h.passed, h.wait_at = .None, 0, len(demand.paths), tape.NO_NODE, tape.NO_NODE
 	h.wait_from, h.hold_from, h.held_live, h.head = 0, 0, 0, {}
 	h.held.allocator, h.bytes.allocator = allocator, allocator
 	h.replay, h.record = {}, {}
-	scan_lists_reset(h, room)
-	return nil
 }
 
 // Points the scan's lists at `room`, empty, and clears its marks, answers made and settled paths. No frame has
@@ -535,17 +525,7 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 			e := f.u.obj.named - 1
 			edge := &h.demand.edges[e]
 			if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
-				if u32(h.marks[e] >> 32) != f.gen {
-					f.unmet -= 1
-					h.key = t
-					h.key.spelling = tape.without_credit(h.key.spelling)
-					h.has_key = true
-					h.marks[e] = u64(f.gen) << 32 | u64(h.answers.len)
-					h.picks.data[0] = edge.to
-					h.picks.len = 1
-				} else {
-					scan_key_dup(h, f, t, e, edge.to, true)
-				}
+				scan_key_hit(h, f, t, e, edge.to, true)
 			}
 		} else if .Names in f.flags && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
 			dm := h.demand
@@ -553,17 +533,7 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 			for e in node.edges ..< node.edges + node.n_edges {
 				edge := &dm.edges[e]
 				if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
-					if u32(h.marks[e] >> 32) != f.gen {
-						f.unmet -= 1
-						h.key = t
-						h.key.spelling = tape.without_credit(h.key.spelling)
-						h.has_key = true
-						h.marks[e] = u64(f.gen) << 32 | u64(h.answers.len)
-						h.picks.data[0] = edge.to
-						h.picks.len = 1
-					} else {
-						scan_key_dup(h, f, t, e, edge.to, false)
-					}
+					scan_key_hit(h, f, t, e, edge.to, false)
 					break
 				}
 			}
@@ -639,6 +609,21 @@ scan_key_short_eq :: #force_inline proc "contextless" (src: []u8, t: tape.Token,
 		return intrinsics.unaligned_load((^u16)(a)) == intrinsics.unaligned_load((^u16)(b)) && a[n - 1] == b[n - 1]
 	}
 	return n == 0 || a[0] == b[0]
+}
+
+@(private = "file")
+scan_key_hit :: #force_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, t: tape.Token, e, to: u32, tail_pop: bool) #no_bounds_check {
+	if u32(h.marks[e] >> 32) != f.gen {
+		f.unmet -= 1
+		h.key = t
+		h.key.spelling = tape.without_credit(h.key.spelling)
+		h.has_key = true
+		h.marks[e] = u64(f.gen) << 32 | u64(h.answers.len)
+		h.picks.data[0] = to
+		h.picks.len = 1
+	} else {
+		scan_key_dup(h, f, t, e, to, tail_pop)
+	}
 }
 
 // Out-of-line duplicate key handling for fast `.Passes` frames.
@@ -762,7 +747,7 @@ scanner_key :: #force_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, t:
 			#partial switch step in edge.step {
 			case tape.Name:
 				if NAMED && (t.n <= 16 && !tape.text_decodes(t) ? scan_key_short_eq(h.key_text, t, string(step)) : tape.key_names(h.b.doc.format, h.key_text, t, string(step))) {
-					scan_name_meets(h, f, e, edge.to, node.deep)
+					scan_name_meets(h, f, e, edge.to, .Deep in node.flags)
 				}
 			case tape.All:
 				if tape.all_takes(step.limit, f.count, true, h.dups) {
@@ -854,8 +839,8 @@ scanner_value :: proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token, $
 		for p in dm.ends[node.ends:][:node.n_ends] {
 			scan_answer(h, at, p, .Found, 2 * u64(at), n)
 		}
-		ends ||= node.whole
-		stubs ||= node.keys
+		ends ||= .Whole in node.flags
+		stubs ||= .Keys in node.flags
 		when scalar {
 			// No step enters a scalar.
 			for edge in dm.edges[node.edges:][:node.n_edges] {
@@ -871,7 +856,7 @@ scanner_value :: proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token, $
 				}
 			}
 			// An array a `.Keys` grain keeps has a frame that counts its elements.
-			if enters || node.keys && t.kind == .Array {
+			if enters || .Keys in node.flags && t.kind == .Array {
 				scan_push(h, &h.live, n)
 			}
 		}
@@ -1242,40 +1227,38 @@ scan_open :: proc "contextless" (h: ^Scanner, t: tape.Token, live: u32, whole: b
 	}
 	f := Scan_Frame{live = live, n_live = h.live.len - live, gen = h.opens, flags = flags, element = .End}
 	k := u64(0)
-	takes_from, takes_to := u64(0), max(u64)
-	others := false
+	seen: type_of(dm.nodes[0].flags)
 	for n in h.live.data[live:h.live.len] {
 		node := &dm.nodes[n]
-		k = max(k, node.neg)
-		takes_from = max(takes_from, node.takes_from)
-		takes_to = min(takes_to, node.takes_to)
 		f.unmet += node.names if is_obj else node.indexes
 		if is_obj {
 			f.u.obj.lengths |= node.lengths
 			f.u.obj.heads |= node.heads
 			f.u.obj.tails |= node.tails
 		} else {
+			k = max(k, node.neg)
 			f.u.arr.fills = max(f.u.arr.fills, node.fills)
 			f.u.arr.places |= node.places
-			if node.sliced {
-				f.flags -= {.Indexed}
-			}
 		}
-		others ||= node.others
-		if node.alls {
-			f.flags += {.Alls}
-		}
-		if node.keys {
-			f.flags += {.Keys}
-		}
-		if node.slices {
-			f.flags += {.Slices}
-		}
-		if node.deep {
-			f.flags += {.Deep}
-		}
+		seen |= node.flags
 	}
-	if takes_from == 0 && takes_to == max(u64) {
+	others := .Others in seen
+	if !is_obj && .Sliced in seen {
+		f.flags -= {.Indexed}
+	}
+	if .Alls in seen {
+		f.flags += {.Alls}
+	}
+	if .Keys in seen {
+		f.flags += {.Keys}
+	}
+	if .Slices in seen {
+		f.flags += {.Slices}
+	}
+	if .Deep in seen {
+		f.flags += {.Deep}
+	}
+	if .Bounded not_in seen {
 		f.flags += {.Uniform}
 	}
 	// An array's count is kept by every frame.
@@ -1308,7 +1291,7 @@ scan_open :: proc "contextless" (h: ^Scanner, t: tape.Token, live: u32, whole: b
 		}
 	}
 	if f.n_live == 1 && f.flags & {.Indexed, .Passes} != {} {
-		if node := &dm.nodes[h.live.data[live]]; !node.deep {
+		if node := &dm.nodes[h.live.data[live]]; .Deep not_in node.flags {
 			if node.n_edges == 1 && (.Indexed in f.flags || node.names == 1) {
 				if .Passes in f.flags {
 					f.u.obj.named = node.edges + 1
@@ -1357,7 +1340,7 @@ scan_descend :: #force_no_inline proc "contextless" (h: ^Scanner, to: u32) #no_b
 scan_save_marks :: #force_no_inline proc "contextless" (h: ^Scanner, live: u32) #no_bounds_check {
 	dm := h.demand
 	for n in h.live.data[live:h.live.len] {
-		if node := dm.nodes[n]; node.deep {
+		if node := dm.nodes[n]; .Deep in node.flags {
 			for e in node.edges ..< node.edges + node.n_edges {
 				if _, named := dm.edges[e].step.(tape.Name); named {
 					scan_push(h, &h.saved, h.marks[e])
@@ -1372,7 +1355,7 @@ scan_save_marks :: #force_no_inline proc "contextless" (h: ^Scanner, live: u32) 
 scan_restore_marks :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame) #no_bounds_check {
 	dm := h.demand
 	#reverse for n in h.live.data[f.live:][:f.n_live] {
-		if node := dm.nodes[n]; node.deep {
+		if node := dm.nodes[n]; .Deep in node.flags {
 			#reverse for edge, i in dm.edges[node.edges:][:node.n_edges] {
 				if _, named := edge.step.(tape.Name); named && h.saved.len > 0 {
 					h.marks[node.edges + u32(i)] = h.saved.data[h.saved.len - 1]

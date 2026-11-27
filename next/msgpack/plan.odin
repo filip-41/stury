@@ -1,6 +1,5 @@
 package msgpack
 
-import "base:intrinsics"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -11,26 +10,10 @@ import "stury:lib/ops/build"
 SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
-Seam :: struct {
-	d, top: u64,
-	at:     int,
-}
+Part_Plan :: build.Binary_Plan(Level)
 
 @(private)
-Part_Plan :: struct {
-	want:   int,
-	parts:  [dynamic]build.Part,
-	seams:  [dynamic]Seam,
-	levels: [dynamic]Level,
-	kinds:  [dynamic]tape.Kind,
-}
-
-@(private)
-Pass_End :: enum u8 {
-	Stopped,
-	Ended,
-	Failed,
-}
+Pass_End :: build.Binary_Pass_End
 
 @(private)
 Pass :: struct($RELATIVE: bool) {
@@ -47,13 +30,6 @@ Pass :: struct($RELATIVE: bool) {
 VIRTUAL :: u64(1) << 55
 
 @(private)
-WARM_BYTES :: 256
-@(private)
-WARM_TRIES :: 8
-@(private)
-GUESS_BYTES :: 4096
-
-@(private)
 pass_start :: proc "contextless" (st: ^Pass($RELATIVE), i: u64) {
 	st.i, st.d, st.c = i, 0, 0
 	when RELATIVE {
@@ -63,11 +39,6 @@ pass_start :: proc "contextless" (st: ^Pass($RELATIVE), i: u64) {
 	} else {
 		st.top = 0
 	}
-}
-
-@(private)
-seam_cut :: #force_inline proc "contextless" (plan: ^Part_Plan, n: u64) -> u64 {
-	return max(u64) if len(plan.parts) == plan.want else n / u64(plan.want) * u64(len(plan.parts))
 }
 
 @(private)
@@ -81,17 +52,17 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 		part = &st.counts[0]
 	} else {
 		part = &plan.parts[len(plan.parts) - 1]
-		cut := seam_cut(plan, n)
+		cut := build.binary_seam_cut(plan, n)
 	}
 	for i < stop {
 		when !RELATIVE {
 			if i >= cut && d > 0 && top & (FLAG_OBJECT | 1) != FLAG_OBJECT | 1 {
 				part.to = int(i)
-				if !plan_seam(plan, i, top, c, stack[:d]) {
+				if !build.binary_plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, 0) {
 					return .Failed
 				}
 				part = &plan.parts[len(plan.parts) - 1]
-				cut = seam_cut(plan, n)
+				cut = build.binary_seam_cut(plan, n)
 			}
 		}
 		b := src[i]
@@ -206,189 +177,26 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 }
 
 @(private)
-complete :: proc "contextless" (st: ^Pass(false), m: u64) -> bool {
-	rem := m
-	for rem > 0 {
-		if st.d == 0 {
-			return true
-		}
-		waits := st.top & COUNT_MASK
-		if rem < waits {
-			st.top -= rem
-			return false
-		}
-		rem -= waits
-		st.c -= 1
-		st.d -= 1
-		st.top = st.stack[st.d].frame
-		rem += 1
-	}
-	return false
-}
-
-@(private)
 plan_carry :: proc(plan: ^Part_Plan, st: ^Pass(false), sm: ^Pass(true)) -> (ok, ended: bool) {
-	part := &plan.parts[len(plan.parts) - 1]
-	part.nodes += sm.counts[0].nodes
-	part.comments += sm.counts[0].comments
-	part.levels = max(part.levels, st.c + sm.counts[0].levels)
-	if complete(st, sm.closed[0]) {
+	build.binary_plan_add_counts(plan, st.c, sm.counts[0])
+	if build.binary_pass_complete(st, sm.closed[0], COUNT_MASK, 0).closed {
 		return true, true
 	}
-	for j in 0 ..< sm.d {
-		if st.d == SEAM_LEVELS {
-			return false, false
-		}
-		frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
-		st.stack[st.d] = {frame = st.top}
-		st.d += 1
-		st.top = frame
-		st.c += 1
-	}
-	st.i = sm.i
-	return true, false
-}
-
-@(private)
-guess_start :: proc(src: []u8, sm: ^Pass(true), cut, stop: u64) -> u64 {
-	end := min(cut + GUESS_BYTES, stop)
-	tries := 0
-	for at in cut ..< end {
-		b := src[at]
-		if (b >= 0x80 && b <= 0x9f) || (b >= 0xdc && b <= 0xdf) {
-			pass_start(sm, at)
-			if plan_run(src, true, sm, min(at + WARM_BYTES, u64(len(src))), nil) == .Stopped {
-				return sm.i
-			}
-			tries += 1
-			if tries == WARM_TRIES {
-				break
-			}
-		}
-	}
-	tries_left := min(u64(WARM_TRIES), stop - cut) if stop > cut else u64(0)
-	for t in 0 ..< tries_left {
-		pass_start(sm, cut + t)
-		if plan_run(src, true, sm, min(cut + t + WARM_BYTES, u64(len(src))), nil) == .Stopped {
-			return sm.i
-		}
-	}
-	return 0
-}
-
-@(private)
-plan_chunks :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
-	Job :: struct {
-		src:    []u8,
-		want:   int,
-		sums:   []Pass(true),
-		starts: []u64,
-		ends:   []Pass_End,
-	}
-	n := len(src)
-	allocator := plan.parts.allocator
-	sums, serr := make([]Pass(true), want, allocator)
-	starts, terr := make([]u64, want, allocator)
-	ends, eerr := make([]Pass_End, want, allocator)
-	defer {
-		delete(sums, allocator)
-		delete(starts, allocator)
-		delete(ends, allocator)
-	}
-	if serr != nil || terr != nil || eerr != nil {
-		return false
-	}
-	job := Job{src = src, want = want, sums = sums, starts = starts, ends = ends}
-	read_chunk :: proc(arg: rawptr, k: int) {
-		j := (^Job)(arg)
-		cut := u64(len(j.src) / j.want * k)
-		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
-		sm := &j.sums[k]
-		if k > 0 {
-			j.starts[k] = guess_start(j.src, sm, cut, stop)
-			if j.starts[k] == 0 {
-				return
-			}
-		}
-		pass_start(sm, j.starts[k])
-		j.ends[k] = plan_run(j.src, true, sm, stop, nil)
-	}
-	tape.fan_each(runner, want, read_chunk, &job)
-	st: Pass(false) = ---
-	pass_start(&st, 0)
-	chunks: for k := 0; k < want; k += 1 {
-		if k == 0 || starts[k] != 0 {
-			if st.i < starts[k] {
-				switch plan_run(src, false, &st, starts[k], plan) {
-				case .Failed:
-					return false
-				case .Ended:
-					break chunks
-				case .Stopped:
-				}
-			}
-			if st.i == starts[k] {
-				if ends[k] == .Failed {
-					return false
-				}
-				ok, ended := plan_carry(plan, &st, &sums[k])
-				if !ok {
-					return false
-				}
-				if ended || ends[k] == .Ended {
-					break chunks
-				}
-				continue
-			}
-		}
-		stop := u64(n / want * (k + 1)) if k + 1 < want else u64(n)
-		if st.i < stop {
-			switch plan_run(src, false, &st, stop, plan) {
-			case .Failed:
-				return false
-			case .Ended:
-				break chunks
-			case .Stopped:
-			}
-		}
-	}
-	return true
+	return build.binary_plan_carry_open(st, sm, SEAM_LEVELS, 0), false
 }
 
 @(private)
 plan_parts :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
-	plan.want = want
-	if _, e := append(&plan.parts, build.Part{}); e != nil {
-		return false
-	}
-	if _, e := append(&plan.seams, Seam{}); e != nil {
-		return false
-	}
-	if !plan_chunks(src, want, plan, runner) {
-		return false
-	}
-	plan.parts[len(plan.parts) - 1].to = len(src)
-	build.parts_opens(plan.parts[:], plan.kinds[:])
-	return true
-}
-
-@(private)
-plan_seam :: proc(plan: ^Part_Plan, i, top: u64, c: int, stack: []Level) -> bool {
-	at := len(plan.levels)
-	if resize(&plan.levels, at + len(stack)) != nil {
-		return false
-	}
-	intrinsics.mem_copy_non_overlapping(&plan.levels[at], raw_data(stack), len(stack) * size_of(Level))
-	kinds := len(plan.kinds)
-	for m in 1 ..= len(stack) {
-		frame := stack[m].frame if m < len(stack) else top
-		if _, e := append(&plan.kinds, tape.Kind.Object if frame & FLAG_OBJECT != 0 else .Array); e != nil {
-			return false
+	chunks :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+		start_rel :: proc "contextless" (st: ^Pass(true), i: u64) { pass_start(st, i) }
+		start_abs :: proc "contextless" (st: ^Pass(false), i: u64) { pass_start(st, i) }
+		run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> Pass_End { return plan_run(src, true, st, stop, nil) }
+		run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, false, st, stop, plan) }
+		is_container :: proc "contextless" (b: u8) -> bool { return (b >= 0x80 && b <= 0x9f) || (b >= 0xdc && b <= 0xdf) }
+		guess :: proc(src: []u8, st: ^Pass(true), cut, stop: u64) -> u64 {
+			return build.binary_guess_start(src, st, cut, stop, is_container, start_rel, run_rel)
 		}
+		return build.binary_plan_chunks(src, want, plan, runner, Pass(true), Pass(false), start_rel, start_abs, guess, run_rel, run_abs, plan_carry)
 	}
-	if _, e := append(&plan.seams, Seam{d = u64(len(stack)), top = top, at = at}); e != nil {
-		return false
-	}
-	_, e := append(&plan.parts, build.Part{from = int(i), opens_at = kinds, opens_n = len(plan.kinds) - kinds, levels = c})
-	return e == nil
+	return build.binary_plan_parts(src, want, plan, runner, chunks)
 }

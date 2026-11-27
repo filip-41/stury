@@ -29,7 +29,7 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 		}
 		return nil, tape.NO_NODE, false
 	}
-	if v.kind == .String && v.held {
+	if (v.kind == .String || v.kind == .Bytes) && v.held {
 		sb := (^Str_Block)(block_of(v))
 		if sb != nil && sb.flags & BLOCK_HAS_DOC != 0 {
 			d = str_doc_slot(sb)^
@@ -56,6 +56,6 @@ value_place :: proc(h: ^Heap, v: Value) -> (place: tape.Place, ok: bool) {
 	if !from_doc {
 		return {}, false
 	}
-	place = tape.node_place(&d.doc, &d.index, at, heap_allocator(h))
+	place = tape.node_place(&d.doc, &d.index, at)
 	return place, place.ok
 }

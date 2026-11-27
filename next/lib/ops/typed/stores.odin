@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
 import "core:time"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -34,7 +35,7 @@ free_owned :: #force_inline proc "contextless" (h: ^Reader, owned: []u8) {
 token_text :: proc "contextless" (h: ^Reader, t: tape.Token, buf: []u8) -> (s: string, held: []u8, ok: bool) {
 	context = h.ctx
 	src := h.base[:h.len]
-	if s, ok = tape.node_text_of(h.format, src, t, buf); ok {
+	if s, ok = tape.node_text(h.format, src, t, buf); ok {
 		return
 	}
 	room := h.format.room(src, t, nil)
@@ -42,7 +43,7 @@ token_text :: proc "contextless" (h: ^Reader, t: tape.Token, buf: []u8) -> (s: s
 	if held, err = runtime.mem_alloc_non_zeroed(room, 1, h.scratch); err != nil || len(held) < room {
 		return "", nil, false
 	}
-	s, ok = tape.node_text_of(h.format, src, t, held)
+	s, ok = tape.node_text(h.format, src, t, held)
 	return s, held, ok
 }
 
@@ -86,57 +87,19 @@ copy_span :: #force_no_inline proc "contextless" (h: ^Reader, dest: uintptr, lo:
 	if err != nil || len(buf) < int(n) {
 		return false
 	}
-	copy_short(raw_data(buf), h.base[lo:], int(n))
+	kernel.copy_short(raw_data(buf), h.base[lo:], int(n))
 	text^ = {raw_data(buf), int(n)}
 	return true
-}
-
-// Copies `n` bytes from `src` to `dst`, a short run in overlapping loads of its first and last bytes.
-@(private)
-copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) {
-	switch {
-	case n > 32:
-		intrinsics.mem_copy_non_overlapping(dst, src, n)
-	case n >= 16:
-		a := intrinsics.unaligned_load((^[16]u8)(src))
-		b := intrinsics.unaligned_load((^[16]u8)(src[n - 16:]))
-		intrinsics.unaligned_store((^[16]u8)(dst), a)
-		intrinsics.unaligned_store((^[16]u8)(dst[n - 16:]), b)
-	case n >= 8:
-		a := intrinsics.unaligned_load((^u64)(src))
-		b := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-		intrinsics.unaligned_store((^u64)(dst), a)
-		intrinsics.unaligned_store((^u64)(dst[n - 8:]), b)
-	case n >= 4:
-		a := intrinsics.unaligned_load((^u32)(src))
-		b := intrinsics.unaligned_load((^u32)(src[n - 4:]))
-		intrinsics.unaligned_store((^u32)(dst), a)
-		intrinsics.unaligned_store((^u32)(dst[n - 4:]), b)
-	case:
-		for i in 0 ..< n {
-			dst[i] = src[i]
-		}
-	}
 }
 
 // Stores a copy of the text of token `t` at `dest`, false when memory is refused. An empty text allocates nothing.
 @(private)
 store_string :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, dest: uintptr) -> bool {
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return copy_span(h, dest, t.lo, t.n)
+	}
 	context = h.ctx
 	src := h.base[:h.len]
-	if t.spelling & tape.SPELLING_DECODE == 0 {
-		if t.n == 0 {
-			(^runtime.Raw_String)(dest)^ = {}
-			return true
-		}
-		buf, err := runtime.mem_alloc_non_zeroed(int(t.n), 1, h.allocator)
-		if err != nil || len(buf) < int(t.n) {
-			return false
-		}
-		copy_short(raw_data(buf), h.base[t.lo:], int(t.n))
-		(^runtime.Raw_String)(dest)^ = {raw_data(buf), int(t.n)}
-		return true
-	}
 	room := h.format.room(src, t, nil)
 	buf, err := runtime.mem_alloc_non_zeroed(room, 1, h.allocator)
 	if err != nil || len(buf) < room {

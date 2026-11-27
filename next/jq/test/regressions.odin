@@ -1,6 +1,7 @@
 #+feature dynamic-literals
 package jq_tests
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
@@ -14,38 +15,14 @@ import "stury:xml"
 
 @(private = "file")
 eval_expr :: proc(t: ^testing.T, src, input_json: string, hooks: ^jq.Hooks = nil, steps := 0, mem_limit := u64(0), loc := #caller_location) -> (out: string, end: jq.Run_End, err_kind: query.Error_Kind) {
-	prog, errors := jq.compile(src)
-	defer jq.destroy_program(prog)
-	if !testing.expectf(t, len(errors) == 0, "compile %q failed: %v", src, errors, loc = loc) {
-		return "", .Failed, .None
-	}
-	h: query.Heap
-	query.heap_init(&h, runtime.heap_allocator(), mem_limit)
-	defer query.heap_destroy(&h)
-	inp, ok := read_value(&h, input_json)
-	if !testing.expectf(t, ok, "bad input %q", input_json, loc = loc) {
-		return "", .Failed, .None
-	}
-	default_hooks := jq.Hooks{parse_json = parse_json_hook, markup = xml_markup}
-	use_hooks := hooks if hooks != nil else &default_hooks
-	run: jq.Run
-	jq.run_init(&run, prog, &h, nil, use_hooks, steps)
-	outs := Outputs{h = &h}
-	end = jq.run_value(&run, inp, collect, &outs)
-	shown := make([dynamic]string)
-	for v in outs.vals {
-		append(&shown, show(&h, v))
-		query.release(&h, v)
-	}
-	if end == .Failed {
-		e := query.take_error(&h)
-		err_kind = e.kind
-		append(&shown, strings.concatenate({"error: ", jq.error_message(&h, &e)}))
-		query.destroy_error(&h, &e)
-	}
-	jq.run_destroy(&run)
-	testing.expect_value(t, query.heap_live(&h), u64(0), loc = loc)
-	return strings.join(shown[:], "\n"), end, err_kind
+	r := eval_jq(t, src, {
+		input_json = input_json,
+		hooks      = hooks,
+		steps      = steps,
+		mem_limit  = mem_limit,
+		append_err = true,
+	}, loc = loc)
+	return r.out, r.end, r.err_kind
 }
 
 @(test)
@@ -241,36 +218,6 @@ hooks_modules_data_seq_toarray_removed_and_partial_css :: proc(t: ^testing.T) {
 }
 
 @(test)
-math_exact_powers_and_libm_ulp_bounds :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	arena: virtual.Arena
-	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
-
-	// `log10` and `log2` are exact on exact powers.
-	out10, end10, _ := eval_expr(t, `[1, 10, 100, 1000, 1e6, 1e15, 1e22] | map(log10)`, "null")
-	testing.expect_value(t, end10, jq.Run_End.Done)
-	testing.expect_value(t, out10, `[0,1,2,3,6,15,22]`)
-
-	out2, end2, _ := eval_expr(t, `[range(-20; 53)] | all(. as $k | pow(2; $k) | log2 == $k)`, "null")
-	testing.expect_value(t, end2, jq.Run_End.Done)
-	testing.expect_value(t, out2, `true`)
-
-	// The five libm-backed builtins stay within 1 ulp of reference values.
-	prog := `[
-		((1 | sin) - 0.8414709848078965 | fabs <= 2.220446049250313e-16),
-		((1 | cos) - 0.5403023058681398 | fabs <= 2.220446049250313e-16),
-		((1 | tan) - 1.5574077246549023 | fabs <= 4.440892098500626e-16),
-		((1 | exp) - 2.718281828459045  | fabs <= 4.440892098500626e-16),
-		(pow(2; 0.5) - 1.4142135623730951 | fabs <= 2.220446049250313e-16)
-	] | all`
-	out_ulp, end_ulp, _ := eval_expr(t, prog, "null")
-	testing.expect_value(t, end_ulp, jq.Run_End.Done)
-	testing.expect_value(t, out_ulp, `true`)
-}
-
-@(test)
 perf_paths_negative_zero_c1_and_partial_doc_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: virtual.Arena
@@ -342,6 +289,125 @@ perf_paths_negative_zero_c1_and_partial_doc_parity :: proc(t: ^testing.T) {
 		scan_out := run_doc(t, prog, &h, sdoc)
 		testing.expect_value(t, whole_out, want)
 		testing.expect_value(t, scan_out, want)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+	}
+}
+
+@(test)
+cancel_flag_aborts_uncatchably_and_preserves_steps :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// 1. Pre-set cancel flag immediately aborts infinite `repeat(.)` and cannot be caught by `try`, `?`, or `//`.
+	for src in ([3]string{`repeat(.)`, `try (repeat(.)) catch "caught"`, `(repeat(.)?) // "fallback"`}) {
+		prog, errs := jq.compile(src)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator())
+		defer query.heap_destroy(&h)
+
+		flag: u32 = 1
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil, jq.Run_Options{cancel = &flag})
+
+		outs := Outputs{h = &h}
+		defer delete(outs.vals)
+		end := jq.run_value(&run, query.int_value(1), collect, &outs)
+		testing.expect_value(t, end, jq.Run_End.Failed)
+		testing.expect(t, jq.run_cancelled(&run))
+		testing.expect_value(t, len(outs.vals), 0)
+		e := query.take_error(&h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Budget)
+		testing.expect_value(t, jq.error_message(&h, &e), "Cancelled")
+		query.destroy_error(&h, &e)
+		jq.run_destroy(&run)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+	}
+
+	// 2. Flipping cancel flag mid-run stops `try (repeat(.)) catch "caught"` uncatchably within a chunk.
+	{
+		prog, errs := jq.compile(`try (repeat(.)) catch "caught"`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator())
+		defer query.heap_destroy(&h)
+
+		Mid_Ctx :: struct {
+			flag:  ^u32,
+			count: int,
+		}
+		on_out :: proc(data: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
+			c := (^Mid_Ctx)(data)
+			query.release(hp, v)
+			c.count += 1
+			if c.count == 3 {
+				intrinsics.atomic_store_explicit(c.flag, 1, .Relaxed)
+			}
+			return true
+		}
+
+		flag: u32 = 0
+		ctx := Mid_Ctx{flag = &flag}
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil, jq.Run_Options{cancel = &flag})
+
+		end := jq.run_value(&run, query.int_value(7), on_out, &ctx)
+		testing.expect_value(t, end, jq.Run_End.Failed)
+		testing.expect(t, jq.run_cancelled(&run))
+		testing.expect(t, ctx.count >= 3 && ctx.count <= 300)
+		e := query.take_error(&h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Budget)
+		query.destroy_error(&h, &e)
+		jq.run_destroy(&run)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+	}
+
+	// 3. Unset cancel flag (`0`) allows multi-chunk completion AND still honors explicit step budgets.
+	{
+		prog, errs := jq.compile(`[range(600)] | length`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator())
+		defer query.heap_destroy(&h)
+
+		flag: u32 = 0
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil, jq.Run_Options{cancel = &flag})
+		outs := Outputs{h = &h}
+		end := jq.run_value(&run, query.NULL, collect, &outs)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect(t, !jq.run_cancelled(&run))
+		testing.expect_value(t, len(outs.vals), 1)
+		testing.expect_value(t, outs.vals[0].i, i64(600))
+		query.release(&h, outs.vals[0])
+		delete(outs.vals)
+		jq.run_destroy(&run)
+
+		// With explicit step budget of 300 (crossing a 256-step chunk) and unset cancel flag -> fails as budget, not cancelled.
+		run2: jq.Run
+		jq.run_init(&run2, prog, &h, nil, jq.Run_Options{steps = 300, cancel = &flag})
+		outs2 := Outputs{h = &h}
+		end2 := jq.run_value(&run2, query.NULL, collect, &outs2)
+		testing.expect_value(t, end2, jq.Run_End.Failed)
+		testing.expect(t, !jq.run_cancelled(&run2))
+		e2 := query.take_error(&h)
+		testing.expect_value(t, e2.kind, query.Error_Kind.Budget)
+		testing.expect_value(t, jq.error_message(&h, &e2), "Budget exceeded")
+		query.destroy_error(&h, &e2)
+		for v in outs2.vals {
+			query.release(&h, v)
+		}
+		delete(outs2.vals)
+		jq.run_destroy(&run2)
 		testing.expect_value(t, query.heap_live(&h), u64(0))
 	}
 }

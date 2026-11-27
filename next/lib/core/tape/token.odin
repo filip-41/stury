@@ -62,6 +62,29 @@ key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
 }
 
+// Encodes `name` into `(word, head, tail)` for fast unescaped key matching during a walk. Returns `ok = false`
+// when `name` contains a byte a JSON string must escape (`"`, `\`, or control `< 0x20`).
+expected_key :: proc "contextless" (name: string) -> (word, head, tail: u64, ok: bool) {
+	n := len(name)
+	for c in transmute([]u8)name {
+		if c == '"' || c == '\\' || c < 0x20 {
+			return 0, 0, 0, false
+		}
+	}
+	word = key_word(u64(n))
+	for i in 0 ..< min(n, 8) {
+		head |= u64(name[i]) << (8 * uint(i))
+	}
+	if n <= 8 {
+		tail = ~u64(0) >> (64 - 8 * uint(n)) if n > 0 else 0
+		return word, head, tail, true
+	}
+	for i in 0 ..< 8 {
+		tail |= u64(name[n - 8 + i]) << (8 * uint(i))
+	}
+	return word, head, tail, true
+}
+
 // An index into `Document.nodes`. A build refuses a text that makes `NO_NODE` nodes.
 Node_Index :: distinct u32
 
@@ -103,7 +126,25 @@ SPELLING_ASCII :: u16(16)
 // account, has neither credit bit, which proves nothing about its length. A number uses the same bits for its digit
 // counts, kind and form, so a reader checks the token's kind first.
 SPELLING_CREDIT_EXACT :: u16(1 << 5)
+SPELLING_SHARED :: u16(0x07FF) // bits 0..10 reserved across formats; bits 11..15 are a format's own
+@(private = "file")
 SPELLING_CREDIT :: u16(0x1F << 6) // a credit of at most 31
+#assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII | SPELLING_CREDIT_EXACT | SPELLING_CREDIT) == SPELLING_SHARED)
+
+// The name of the member that holds the text between a markup element's children. No element of a markup format can
+// have it, since `#` starts no name.
+TEXT_KEY :: "#text"
+
+// In a key's spelling, beside `SPELLING_DECODE`, the key is a `#text` member's, which spans no byte of the text. Bit
+// 11 is the first a format owns, and every markup format gives it this meaning.
+SPELLING_TEXT_KEY :: u16(1 << 11)
+#assert(SPELLING_TEXT_KEY & SPELLING_SHARED == 0)
+
+// Whether key `t` is a `#text` member's.
+@(require_results)
+is_text_key :: #force_inline proc "contextless" (t: Token) -> bool {
+	return t.role == .Key && t.spelling & SPELLING_TEXT_KEY != 0
+}
 
 // Whether the text of scalar `t` is not its bytes in the text, so that `Format.decode` or `Format.same_text` reads it.
 // A number's spelling holds its number kind in the bit a text's holds this in, so a number reads as its bytes, except
@@ -169,7 +210,8 @@ number_digits :: #force_inline proc "contextless" (spelling: u16) -> (int_digits
 // The end and spelling of the RFC 8259 number at `p`, where `p < end` and `p[0]` is `-` or a digit, or the fault and
 // the byte it is at. A number ends at the first byte that cannot continue it, which the caller judges. The spelling is
 // 0 unless `SPELLED`. With `HEX_REFUSED` an `x` after a leading zero is a fault, for a grammar whose hex numbers
-// another reader takes.
+// another reader takes. `spelling` stays `u64` (not `u16`) so the 3-tuple return exceeds 16 B and Odin does not pack
+// `(spelling, kind)` into one word, which otherwise forces `lsr+cbz` on every number in the JSON states.
 number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_REFUSED: bool) -> (q: [^]u8, spelling: u64, kind: Fault_Kind) #no_bounds_check {
 	q = p
 	if q[0] == '-' {
@@ -227,14 +269,17 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 
 // The spelling of the number `src[lo:hi]`, which a walk read as an RFC 8259 number.
 number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
+	if lo >= hi || hi > u64(len(src)) {
+		return 0
+	}
 	_, spelling, _ := number_scan(raw_data(src)[lo:], raw_data(src)[hi:], true, false)
 	return u16(spelling)
 }
 
-// The token of the text of `n` bytes at `lo` of `base`, which needs no decode, as a format's option to infer its kind
-// reads an untyped text, a delimited cell or a markup element's text: `true` and `false` are those kinds, an RFC 8259
-// number is a `Number` with its digit counts as JSON's walk spells them, and any other text is a `String`. The first
-// byte selects the check, so a text needs one load.
+// The token of the text of `n` bytes (`n > 0`) at `lo` of `base`, which needs no decode, as a format's option to infer
+// its kind reads an untyped text, a delimited cell or a markup element's text: `true` and `false` are those kinds, an
+// RFC 8259 number is a `Number` with its digit counts as JSON's walk spells them, and any other text is a `String`.
+// Caller guarantees `n > 0` and `base[lo : lo + u64(n)]` readable; the first byte selects the check (one load).
 infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token {
 	t := Token{lo, n, .String, .Value, 0}
 	switch base[lo] {
@@ -264,7 +309,7 @@ number_fault :: #force_inline proc "contextless" (q, end: [^]u8) -> ([^]u8, Faul
 }
 
 // A plain decimal's spelling, 0 unless `SPELLED`.
-@(private)
+@(private = "file")
 digit_spelling :: #force_inline proc "contextless" (int_digits, frac_digits: u64, $SPELLED: bool) -> u16 {
 	when SPELLED {
 		return number_spelling(0, int_digits, frac_digits)

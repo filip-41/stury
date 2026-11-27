@@ -3,6 +3,7 @@ package diff_test
 import "base:runtime"
 import "core:fmt"
 import "core:math/rand"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:cbor"
@@ -132,7 +133,6 @@ diff_array_modes :: proc(t: ^testing.T) {
 	expect_diff(t, `[1,2,3]`, `[1,9,3]`, `~[1] 2 > 9`)
 	expect_diff(t, `[3,1,2]`, `[1,2,3]`, `-[0] 3;+[2] > 3`)
 	expect_diff(t, `[3,1,2]`, `[1,2,3]`, ``, {arrays = .Set})
-	expect_diff(t, `[3,1,2]`, `[1,2,3]`, ``, {ignore_order = true})
 	expect_diff(t, `[1,1,2]`, `[1,2,2]`, `+[2] > 2;-[1] 1`, {arrays = .Set})
 	expect_diff(t, `[1,2,3]`, `[2,3]`, `~[0] 1 > 2;~[1] 2 > 3;-[2] 3`, {arrays = .Position})
 }
@@ -369,51 +369,74 @@ pointer_rfc6901_encoding_and_decoding :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
 
-	// Root.
-	root_s, e0 := diff.encode_pointer(nil, alloc)
-	testing.expect(t, e0 == nil && root_s == "")
+	// Root encoding (via `diff_to_patch`) and decoding.
+	{
+		a, _ := build_json(t, `1`)
+		b, _ := build_json(t, `2`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		p, e0 := diff.diff_to_patch(&a, &b, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, e0 == nil && len(p.ops) == 1 && p.ops[0].path == "")
+	}
 	root_toks, de0 := diff.decode_pointer("", alloc)
 	testing.expect(t, de0 == .None && len(root_toks) == 0)
 
-	// Escaping `~` -> `~0`, `/` -> `~1`, and empty key.
-	steps := []tape.Step{tape.Name("a/b"), tape.Name("m~n"), tape.Index(0), tape.Name("~1/0"), tape.Name("")}
-	enc, e1 := diff.encode_pointer(steps, alloc)
-	defer delete(enc, alloc)
-	testing.expect(t, e1 == nil)
-	testing.expect_value(t, enc, "/a~1b/m~0n/0/~01~10/")
+	// Escaping `~` -> `~0`, `/` -> `~1`, and empty key verified end-to-end through `diff_to_patch`.
+	{
+		a, _ := build_json(t, `{"a/b":{"m~n":[{"~1/0":{"":1}}]}}`)
+		b, _ := build_json(t, `{"a/b":{"m~n":[{"~1/0":{"":2}}]}}`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		p, e1 := diff.diff_to_patch(&a, &b, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, e1 == nil && len(p.ops) == 1)
+		enc := p.ops[0].path
+		testing.expect_value(t, enc, "/a~1b/m~0n/0/~01~10/")
 
-	toks, de1 := diff.decode_pointer(enc, alloc)
-	defer diff.destroy_pointer_tokens(toks, alloc)
-	testing.expect(t, de1 == .None && len(toks) == 5)
-	testing.expect_value(t, toks[0], "a/b")
-	testing.expect_value(t, toks[1], "m~n")
-	testing.expect_value(t, toks[2], "0")
-	testing.expect_value(t, toks[3], "~1/0")
-	testing.expect_value(t, toks[4], "")
+		toks, de1 := diff.decode_pointer(enc, alloc)
+		defer diff.destroy_pointer_tokens(toks, alloc)
+		testing.expect(t, de1 == .None && len(toks) == 5)
+		testing.expect_value(t, toks[0], "a/b")
+		testing.expect_value(t, toks[1], "m~n")
+		testing.expect_value(t, toks[2], "0")
+		testing.expect_value(t, toks[3], "~1/0")
+		testing.expect_value(t, toks[4], "")
+	}
+
+	// Additional RFC 6901 decode edge cases.
+	{
+		t1, e1 := diff.decode_pointer("/", alloc)
+		defer diff.destroy_pointer_tokens(t1, alloc)
+		testing.expect(t, e1 == .None && len(t1) == 1 && t1[0] == "")
+
+		t2, e2 := diff.decode_pointer("//", alloc)
+		defer diff.destroy_pointer_tokens(t2, alloc)
+		testing.expect(t, e2 == .None && len(t2) == 2 && t2[0] == "" && t2[1] == "")
+
+		t3, e3 := diff.decode_pointer("/~01", alloc)
+		defer diff.destroy_pointer_tokens(t3, alloc)
+		testing.expect(t, e3 == .None && len(t3) == 1 && t3[0] == "~1")
+	}
 
 	// Error cases.
-	_, err_slash := diff.decode_pointer("no-leading-slash", alloc)
-	testing.expect_value(t, err_slash, diff.Pointer_Error.Missing_Slash)
-	_, err_bad := diff.decode_pointer("/a~2b", alloc)
-	testing.expect_value(t, err_bad, diff.Pointer_Error.Bad_Escape)
-	_, err_trail := diff.decode_pointer("/a~", alloc)
-	testing.expect_value(t, err_trail, diff.Pointer_Error.Bad_Escape)
+	for tc in ([?]struct { ptr: string, err: diff.Pointer_Error }{
+		{"no-leading-slash", .Missing_Slash}, {"/a~2b", .Bad_Escape}, {"/a~", .Bad_Escape},
+		{"/~/", .Bad_Escape}, {"/a~~0", .Bad_Escape},
+	}) {
+		_, perr := diff.decode_pointer(tc.ptr, alloc)
+		testing.expect_value(t, perr, tc.err)
+	}
 
 	// Strict RFC 6901 array index parsing.
-	idx, dash, ok := diff.parse_array_index("-")
-	testing.expect(t, ok && dash && idx == 0)
-	idx, dash, ok = diff.parse_array_index("0")
-	testing.expect(t, ok && !dash && idx == 0)
-	idx, dash, ok = diff.parse_array_index("42")
-	testing.expect(t, ok && !dash && idx == 42)
-	_, _, ok = diff.parse_array_index("01")
-	testing.expect(t, !ok)
-	_, _, ok = diff.parse_array_index("00")
-	testing.expect(t, !ok)
-	_, _, ok = diff.parse_array_index("-1")
-	testing.expect(t, !ok)
-	_, _, ok = diff.parse_array_index("")
-	testing.expect(t, !ok)
+	for tc in ([?]struct { tok: string, idx: int, dash, ok: bool }{
+		{"-", 0, true, true}, {"0", 0, false, true}, {"42", 42, false, true},
+		{"01", 0, false, false}, {"00", 0, false, false}, {"-1", 0, false, false},
+		{"+1", 0, false, false}, {"1a", 0, false, false}, {"9223372036854775808", 0, false, false}, {"", 0, false, false},
+	}) {
+		idx, dash, ok := diff.parse_array_index(tc.tok)
+		testing.expectf(t, ok == tc.ok && (!ok || (idx == tc.idx && dash == tc.dash)), "parse_array_index(%q)", tc.tok)
+	}
 }
 
 @(test)
@@ -524,10 +547,15 @@ diff_cbor_wide_numbers :: proc(t: ^testing.T) {
 		return out[:]
 	}
 
-	// 1. 2^2000 vs 2^2000 + 1 (251-byte bignums): MUST compare unequal, identical MUST compare equal!
-	{
-		b1 := make_cbor_bignum(251, 0x00, alloc)
-		b2 := make_cbor_bignum(251, 0x01, alloc)
+	expect_doc_changes :: proc(t: ^testing.T, a, b: ^tape.Document, want: int, alloc: runtime.Allocator, loc := #caller_location) {
+		r, err := diff.diff_documents(a, b, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expectf(t, err == nil && len(r.changes) == want, "got %d changes (%v), want %d", len(r.changes), err, want, loc = loc)
+	}
+
+	// 1. 2^2000 vs 2^2000 + 1 (251-byte) and >BIGNUM_BYTES_MAX (8200-byte) raw-bytes fallback.
+	for sz in ([?]int{251, 8200}) {
+		b1, b2 := make_cbor_bignum(sz, 0x00, alloc), make_cbor_bignum(sz, 0x01, alloc)
 		defer delete(b1, alloc)
 		defer delete(b2, alloc)
 		d1, e1 := cbor.build(b1, .Cbor, {}, alloc)
@@ -535,91 +563,28 @@ diff_cbor_wide_numbers :: proc(t: ^testing.T) {
 		defer tape.destroy_document(&d1)
 		defer tape.destroy_document(&d2)
 		testing.expect(t, e1 == nil && e2 == nil)
-
-		r_eq, _ := diff.diff_documents(&d1, &d1, {}, alloc)
-		defer diff.destroy_result(&r_eq)
-		testing.expect_value(t, len(r_eq.changes), 0)
-
-		r_ne, _ := diff.diff_documents(&d1, &d2, {}, alloc)
-		defer diff.destroy_result(&r_ne)
-		testing.expect_value(t, len(r_ne.changes), 1)
+		expect_doc_changes(t, &d1, &d1, 0, alloc)
+		expect_doc_changes(t, &d1, &d2, 1, alloc)
 	}
 
-	// 2. CBOR 10^20 + 1 vs JSON 100000000000000000001: cross-format exact equality!
-	{
-		// 10^20 + 1 = 0x05_6BC7_5E2D_6310_0001 (9 bytes).
-		cbytes := []u8{0xC2, 0x49, 0x05, 0x6B, 0xC7, 0x5E, 0x2D, 0x63, 0x10, 0x00, 0x01}
-		cdoc, ce := cbor.build(cbytes, .Cbor, {}, alloc)
-		jdoc, je := json.build(transmute([]u8)string(`100000000000000000001`), .Json, {}, alloc)
-		jdoc2, je2 := json.build(transmute([]u8)string(`100000000000000000002`), .Json, {}, alloc)
-		defer tape.destroy_document(&cdoc)
-		defer tape.destroy_document(&jdoc)
-		defer tape.destroy_document(&jdoc2)
-		testing.expect(t, ce == nil && je == nil && je2 == nil)
-
-		r_eq, _ := diff.diff_documents(&cdoc, &jdoc, {}, alloc)
-		defer diff.destroy_result(&r_eq)
-		testing.expect_value(t, len(r_eq.changes), 0)
-
-		r_ne, _ := diff.diff_documents(&cdoc, &jdoc2, {}, alloc)
-		defer diff.destroy_result(&r_ne)
-		testing.expect_value(t, len(r_ne.changes), 1)
-	}
-
-	// 3. CBOR Decimal(-30, 1) (tag 4, [-30, 1]) vs JSON 1e-30 (equal) and 2e-30 (unequal).
-	{
-		// Tag 4 (0xC4), array(2) (0x82), negative int -30 = -1 - 29 (0x38, 0x1D), uint 1 (0x01).
-		dbytes := []u8{0xC4, 0x82, 0x38, 0x1D, 0x01}
-		cdoc, ce := cbor.build(dbytes, .Cbor, {}, alloc)
-		j1, je1 := json.build(transmute([]u8)string(`1e-30`), .Json, {}, alloc)
-		j2, je2 := json.build(transmute([]u8)string(`2e-30`), .Json, {}, alloc)
+	// 2. CBOR 10^20+1 vs JSON, 3. CBOR Decimal(-30,1) vs JSON, 4. CBOR -2^64 vs JSON.
+	for tc in ([?]struct { cbor_bytes: []u8, eq_json, ne_json: string }{
+		{{0xC2, 0x49, 0x05, 0x6B, 0xC7, 0x5E, 0x2D, 0x63, 0x10, 0x00, 0x01}, `100000000000000000001`, `100000000000000000002`},
+		{{0xC4, 0x82, 0x38, 0x1D, 0x01}, `1e-30`, `2e-30`},
+		{{0x3B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, `-18446744073709551616`, ""},
+	}) {
+		cdoc, ce := cbor.build(tc.cbor_bytes, .Cbor, {}, alloc)
+		j1, je1 := json.build(transmute([]u8)tc.eq_json, .Json, {}, alloc)
 		defer tape.destroy_document(&cdoc)
 		defer tape.destroy_document(&j1)
-		defer tape.destroy_document(&j2)
-		testing.expect(t, ce == nil && je1 == nil && je2 == nil)
-
-		r_eq, _ := diff.diff_documents(&cdoc, &j1, {}, alloc)
-		defer diff.destroy_result(&r_eq)
-		testing.expect_value(t, len(r_eq.changes), 0)
-
-		r_ne, _ := diff.diff_documents(&cdoc, &j2, {}, alloc)
-		defer diff.destroy_result(&r_ne)
-		testing.expect_value(t, len(r_ne.changes), 1)
-	}
-
-	// 4. CBOR -2^64 (major 1, arg = max(u64), `.Float` with `form.kind == 0`) vs JSON -18446744073709551616.
-	{
-		cneg := []u8{0x3B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
-		cdoc, ce := cbor.build(cneg, .Cbor, {}, alloc)
-		jdoc, je := json.build(transmute([]u8)string(`-18446744073709551616`), .Json, {}, alloc)
-		defer tape.destroy_document(&cdoc)
-		defer tape.destroy_document(&jdoc)
-		testing.expect(t, ce == nil && je == nil)
-
-		r, _ := diff.diff_documents(&cdoc, &jdoc, {}, alloc)
-		defer diff.destroy_result(&r)
-		testing.expect_value(t, len(r.changes), 0)
-	}
-
-	// 5. Huge CBOR bignums past `BIGNUM_BYTES_MAX` (8200 bytes): raw-bytes fallback keeps distinct bignums unequal.
-	{
-		h1 := make_cbor_bignum(8200, 0x00, alloc)
-		h2 := make_cbor_bignum(8200, 0x01, alloc)
-		defer delete(h1, alloc)
-		defer delete(h2, alloc)
-		d1, e1 := cbor.build(h1, .Cbor, {}, alloc)
-		d2, e2 := cbor.build(h2, .Cbor, {}, alloc)
-		defer tape.destroy_document(&d1)
-		defer tape.destroy_document(&d2)
-		testing.expect(t, e1 == nil && e2 == nil)
-
-		r_eq, _ := diff.diff_documents(&d1, &d1, {}, alloc)
-		defer diff.destroy_result(&r_eq)
-		testing.expect_value(t, len(r_eq.changes), 0)
-
-		r_ne, _ := diff.diff_documents(&d1, &d2, {}, alloc)
-		defer diff.destroy_result(&r_ne)
-		testing.expect_value(t, len(r_ne.changes), 1)
+		testing.expect(t, ce == nil && je1 == nil)
+		expect_doc_changes(t, &cdoc, &j1, 0, alloc)
+		if tc.ne_json != "" {
+			j2, je2 := json.build(transmute([]u8)tc.ne_json, .Json, {}, alloc)
+			defer tape.destroy_document(&j2)
+			testing.expect_value(t, je2, nil)
+			expect_doc_changes(t, &cdoc, &j2, 1, alloc)
+		}
 	}
 }
 
@@ -671,5 +636,248 @@ diff_patch_limits_and_empty_containers_at_max_depth :: proc(t: ^testing.T) {
 		p, err := diff.diff_to_patch(&a, &b, {max_depth = 1}, alloc)
 		testing.expect(t, err == nil && p.too_deep && len(p.ops) == 0)
 		diff.destroy_patch(&p)
+	}
+}
+
+@(test)
+diff_long_escaped_object_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+
+	// >256-byte escaped JSON key must not segfault in `diff_documents` or drop diffs in `diff_to_patch`.
+	long_key := strings.concatenate({strings.repeat("a", 260, context.temp_allocator), `\n`, "tail"}, context.temp_allocator)
+	sa := fmt.tprintf(`{{"%s":1,"keep":true}}`, long_key)
+	sb := fmt.tprintf(`{{"%s":2,"keep":true}}`, long_key)
+	a, a_ok := build_json(t, sa)
+	b, b_ok := build_json(t, sb)
+	defer tape.destroy_document(&a)
+	defer tape.destroy_document(&b)
+	if !a_ok || !b_ok {
+		return
+	}
+
+	r, err := diff.diff_documents(&a, &b, {}, alloc)
+	defer diff.destroy_result(&r)
+	testing.expect(t, err == nil && len(r.changes) == 1 && r.changes[0].op == .Changed)
+
+	r_eq, err_eq := diff.diff_documents(&a, &a, {}, alloc)
+	defer diff.destroy_result(&r_eq)
+	testing.expect(t, err_eq == nil && len(r_eq.changes) == 0 && r_eq.arena == nil)
+
+	p, perr := diff.diff_to_patch(&a, &b, {}, alloc)
+	defer diff.destroy_patch(&p)
+	testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].op == .Replace)
+
+	p_eq, perr_eq := diff.diff_to_patch(&a, &a, {}, alloc)
+	defer diff.destroy_patch(&p_eq)
+	testing.expect(t, perr_eq == nil && len(p_eq.ops) == 0 && p_eq.arena == nil)
+}
+
+@(test)
+diff_cbor_tag5_bigfloat_and_underflow_zero :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+
+	// CBOR Tag-5 bigfloat [1, tag2(5)] = 5 * 2^1 = 10 wrapped in an array vs JSON [10]:
+	// exercises both `hash_number` and `numbers_equal` parity.
+	cbytes := []u8{0x81, 0xC5, 0x82, 0x01, 0xC2, 0x41, 0x05}
+	cdoc, ce := cbor.build(cbytes, .Cbor, {}, alloc)
+	jdoc, je := json.build(transmute([]u8)string(`[10]`), .Json, {}, alloc)
+	defer tape.destroy_document(&cdoc)
+	defer tape.destroy_document(&jdoc)
+	testing.expect(t, ce == nil && je == nil)
+
+	r, err := diff.diff_documents(&cdoc, &jdoc, {}, alloc)
+	defer diff.destroy_result(&r)
+	testing.expect(t, err == nil && len(r.changes) == 0)
+
+	// Underflowing wide negative decimal normalizes to `.Int(0)` via `float_num`.
+	under := strings.concatenate({"[-0.", strings.repeat("0", 4100, context.temp_allocator), "1]"}, context.temp_allocator)
+	ua, _ := build_json(t, under)
+	ub, _ := build_json(t, `[0]`)
+	defer tape.destroy_document(&ua)
+	defer tape.destroy_document(&ub)
+	ru, erru := diff.diff_documents(&ua, &ub, {}, alloc)
+	defer diff.destroy_result(&ru)
+	testing.expect(t, erru == nil && len(ru.changes) == 0)
+}
+
+@(test)
+diff_stacked_cbor_tags_and_group_attributes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Stacked CBOR tags: tag(1004, tag(1, 0)) vs tag(1004, tag(100, 0)) and vs tag(1004, 0).
+	c1 := []u8{0xD9, 0x03, 0xEC, 0xC1, 0x00}
+	c2 := []u8{0xD9, 0x03, 0xEC, 0xD8, 0x64, 0x00}
+	c3 := []u8{0xD9, 0x03, 0xEC, 0x00}
+	d1, e1 := cbor.build(c1, .Cbor, {}, alloc)
+	d2, e2 := cbor.build(c2, .Cbor, {}, alloc)
+	d3, e3 := cbor.build(c3, .Cbor, {}, alloc)
+	defer tape.destroy_document(&d1)
+	defer tape.destroy_document(&d2)
+	defer tape.destroy_document(&d3)
+	testing.expect(t, e1 == nil && e2 == nil && e3 == nil)
+
+	r12, _ := diff.diff_documents(&d1, &d2, {facts = true}, alloc)
+	defer diff.destroy_result(&r12)
+	testing.expect(t, len(r12.changes) == 1 && r12.changes[0].op == .Fact && r12.changes[0].fact_kind == .Tag)
+	testing.expect_value(t, r12.changes[0].old_text, "1004\n1")
+	testing.expect_value(t, r12.changes[0].new_text, "1004\n100")
+
+	r13, _ := diff.diff_documents(&d1, &d3, {facts = true}, alloc)
+	defer diff.destroy_result(&r13)
+	testing.expect(t, len(r13.changes) == 1 && r13.changes[0].old_text == "1004\n1" && r13.changes[0].new_text == "1004")
+
+	// XML `.Group` repeated elements with differing attributes must not be skipped as quiet.
+	xa, xe1 := xml.build(transmute([]u8)string(`<r><a k="1">x</a><a k="2">y</a></r>`), .Xml, {}, alloc)
+	xb, xe2 := xml.build(transmute([]u8)string(`<r><a k="1">x</a><a k="9">y</a></r>`), .Xml, {}, alloc)
+	defer tape.destroy_document(&xa)
+	defer tape.destroy_document(&xb)
+	testing.expect(t, xe1 == nil && xe2 == nil)
+	xr, _ := diff.diff_documents(&xa, &xb, {facts = true}, alloc)
+	defer diff.destroy_result(&xr)
+	testing.expect(t, len(xr.changes) == 1 && xr.changes[0].op == .Fact && xr.changes[0].fact_kind == .Attribute)
+}
+
+@(test)
+diff_key_rules_and_exact_max_changes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Identical docs with nested `--key`, moved element with nested `--key`, and genuinely missing key path.
+	for tc in ([?]struct { a, b: string, rule: diff.Key_Rule, want_unused: int }{
+		{`{"rows":[{"id":1,"v":"a"},{"id":2,"v":"b"}]}`, `{"rows":[{"id":1,"v":"a"},{"id":2,"v":"b"}]}`, {at = {tape.Name("rows")}, member = "id"}, 0},
+		{`[{"rows":[{"id":1}]},{"x":2}]`, `[{"x":2},{"rows":[{"id":1}]}]`, {at = {tape.All{}, tape.Name("rows")}, member = "id"}, 0},
+		{`{"other":[1,2]}`, `{"other":[1,2]}`, {at = {tape.Name("rows")}, member = "id"}, 1},
+	}) {
+		a, _ := build_json(t, tc.a)
+		b, _ := build_json(t, tc.b)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		rules := [1]diff.Key_Rule{tc.rule}
+		r, err := diff.diff_documents(&a, &b, {keys = rules[:]}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.unused_keys) == tc.want_unused && (tc.want_unused == 0 || r.unused_keys[0] == 0))
+	}
+
+	// Exact `max_changes = 1` with trailing equal siblings must NOT set `truncated = true`.
+	{
+		a, _ := build_json(t, `{"a":1,"b":2,"c":3}`)
+		b, _ := build_json(t, `{"a":9,"b":2,"c":3}`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		r, err := diff.diff_documents(&a, &b, {max_changes = 1}, alloc)
+		p, perr := diff.diff_to_patch(&a, &b, {max_changes = 1}, alloc)
+		defer diff.destroy_result(&r)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && !r.truncated && len(r.changes) == 1 && perr == nil && !p.truncated && len(p.ops) == 1)
+	}
+
+	// `diff_to_patch` continues sibling diffs after a `max_edits` array fallback when `max_changes == 0`.
+	{
+		a, _ := build_json(t, `{"arr":[1,2,3,4],"x":1}`)
+		b, _ := build_json(t, `{"arr":[5,6,7,8],"x":2}`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		p, err := diff.diff_to_patch(&a, &b, {max_edits = 2}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && p.truncated && len(p.ops) == 2)
+	}
+}
+
+@(test)
+diff_sequence_boundaries_and_too_deep_matched :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Exact `max_edits` boundaries (even delta, odd delta, and `max(int)` overflow guard).
+	for tc in ([?]struct { a, b: string, max_edits: int, want_trunc: bool, want_changes: int }{
+		{`[1,2]`, `[3,4]`, 4, false, 2},
+		{`[1,2]`, `[3,4]`, 3, true, 1},
+		{`[1,2]`, `[3,4,5]`, 5, false, -1},
+		{`[1,2]`, `[3,4,5]`, 4, true, -1},
+		{`[1,2,3]`, `[1,4,3]`, max(int), false, 1},
+	}) {
+		a, _ := build_json(t, tc.a)
+		b, _ := build_json(t, tc.b)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		r, err := diff.diff_documents(&a, &b, {max_edits = tc.max_edits}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && r.truncated == tc.want_trunc && (tc.want_changes < 0 || len(r.changes) == tc.want_changes))
+	}
+
+	// `too_deep` in keyed and set arrays exits cleanly with `too_deep = true`.
+	{
+		a, _ := build_json(t, `[{"id":{"k":[1]}},{"id":{"k":[2]}}]`)
+		b, _ := build_json(t, `[{"id":{"k":[2]}},{"id":{"k":[1]}}]`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		rules := []diff.Key_Rule{{member = "id"}}
+		r1, e1 := diff.diff_documents(&a, &b, {keys = rules, max_depth = 2}, alloc)
+		r2, e2 := diff.diff_documents(&a, &b, {arrays = .Set, max_depth = 2}, alloc)
+		defer diff.destroy_result(&r1)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, e1 == nil && r1.too_deep && e2 == nil && r2.too_deep)
+	}
+}
+
+@(test)
+diff_oom_and_nil_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+
+	long_str := strings.concatenate({strings.repeat("x", 270, context.temp_allocator), `\n`}, context.temp_allocator)
+	sa := fmt.tprintf(`{{"a":[1,2,3],"b":"%s","c":{{"d":1}}}}`, long_str)
+	sb := fmt.tprintf(`{{"a":[1,9,3,4],"b":"%sy","c":{{"d":2}},"e":5}}`, long_str)
+	a, a_ok := build_json(t, sa)
+	b, b_ok := build_json(t, sb)
+	defer tape.destroy_document(&a)
+	defer tape.destroy_document(&b)
+	if !a_ok || !b_ok {
+		return
+	}
+
+	// `mem.nil_allocator()` and zero `runtime.Allocator{}` must return `.Out_Of_Memory` without crashing.
+	for bad in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
+		r, err := diff.diff_documents(&a, &b, {}, bad)
+		testing.expect(t, err == .Out_Of_Memory && r.arena == nil)
+		diff.destroy_result(&r)
+
+		p, perr := diff.diff_to_patch(&a, &b, {}, bad)
+		testing.expect(t, perr == .Out_Of_Memory && p.arena == nil)
+		diff.destroy_patch(&p)
+	}
+
+	// OOM budget sweep 0..63: every failure returns `.Out_Of_Memory`, `arena == nil`, and leaks 0 bytes.
+	for budget in 0 ..< 64 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, alloc)
+		defer mem.tracking_allocator_destroy(&track)
+
+		fa := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = budget, sticky = true}
+		falloc := testkit.failing_allocator(&fa)
+
+		r, err := diff.diff_documents(&a, &b, {}, falloc)
+		if err != nil {
+			testing.expect(t, err == .Out_Of_Memory && r.arena == nil)
+		}
+		diff.destroy_result(&r)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+
+		fa.count = 0
+		fa.failed = false
+		p, perr := diff.diff_to_patch(&a, &b, {}, falloc)
+		if perr != nil {
+			testing.expect(t, perr == .Out_Of_Memory && p.arena == nil)
+		}
+		diff.destroy_patch(&p)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
 }

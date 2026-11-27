@@ -218,9 +218,25 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 	}
 	// The document keeps the room whole, since `destroy` frees it as one block from its start, unless the unused part
 	// exceeds a quarter of what it keeps. Then the room is resized to `total` nodes, which moves them to an exact block
-	// when the allocator cannot shrink in place. A failed resize leaves the room whole.
+	// when the allocator cannot shrink in place. A failed resize leaves the room whole. Large unbudgeted builds on the
+	// default allocator move into a mapped node buffer to match single-threaded builds and release pages back to the OS.
 	doc.nodes = room[:total]
-	if len(room) - total > total / 4 {
+	mapped_ok := false
+	if total >= OS_RESERVE_MIN_NODES && allocator.procedure == runtime.default_allocator().procedure {
+		if mapped, reserved, ok := tape.nodes_reserve(total); ok {
+			committed := 0
+			if tape.nodes_commit(mapped, &committed, total) {
+				copy(mapped, room[:total])
+				delete(room, allocator)
+				doc.nodes = tape.nodes_trim_tail(mapped, total, reserved, committed)
+				doc.flags += {.Mapped_Nodes}
+				mapped_ok = true
+			} else {
+				_ = tape.nodes_trim_tail(mapped, 0, reserved, committed)
+			}
+		}
+	}
+	if !mapped_ok && len(room) - total > total / 4 {
 		if raw, rerr := runtime.non_zero_mem_resize(raw_data(room), len(room) * size_of(tape.Node), total * size_of(tape.Node), align_of(tape.Node), allocator); rerr == nil {
 			doc.nodes = ([^]tape.Node)(raw_data(raw))[:total]
 		}
@@ -280,14 +296,15 @@ segment_facts :: proc(arg: rawptr, k: int) {
 @(private)
 DUP_BUCKETS :: 128
 
-// Hash-bucketed parallel duplicate-key check for `parts_build`: whole inner objects are checked in each segment with a
+// Hash-bucketed parallel duplicate-key check for `segments_join`: whole inner objects are checked in each segment with a
 // stack scratch buffer (no heap allocs for <= 32 keys), while crossing keys scatter into `DUP_BUCKETS` node-ordered
 // buckets and probe L2-resident open-addressed hash tables in parallel with no sorting.
-@(private, require_results)
-segments_dups_fast :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicates, rules: ^tape.Rules, runner: ^tape.Runner) -> tape.Error {
+@(require_results)
+segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicates, rules: ^tape.Rules, runner: ^tape.Runner) -> tape.Error {
 	if !dups_apply(doc, dups) {
 		return nil
 	}
+	mapped_before := len(doc.nodes) if .Mapped_Nodes in doc.flags else 0
 	allocator := doc.allocator
 	locked := Locked_Allocator{backing = allocator}
 	worker_alloc := locked_allocator(&locked)
@@ -344,11 +361,11 @@ segments_dups_fast :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Dupl
 				at += p.crossing
 			}
 			err = repeats_in(doc, small[:crossing], dups, &r)
-			return dups_end(doc, &r, err, rules)
+			return dups_end_mapped(doc, &r, err, rules, mapped_before)
 		}
 		j.keys, err = non_zero_make([]Hashed_Key, crossing, allocator)
 		if err != nil {
-			return dups_end(doc, &r, err, rules)
+			return dups_end_mapped(doc, &r, err, rules, mapped_before)
 		}
 		defer delete(j.keys, allocator)
 		cur := u32(0)
@@ -381,7 +398,19 @@ segments_dups_fast :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Dupl
 			}
 		}
 	}
-	return dups_end(doc, &r, err, rules)
+	return dups_end_mapped(doc, &r, err, rules, mapped_before)
+}
+
+@(private = "file")
+dups_end_mapped :: proc(doc: ^tape.Document, r: ^Repeats, refused: runtime.Allocator_Error, rules: ^tape.Rules, mapped_before: int) -> tape.Error {
+	e := dups_end(doc, r, refused, rules)
+	if e == nil && mapped_before > 0 && .Mapped_Nodes in doc.flags && len(doc.nodes) < mapped_before {
+		doc.nodes = tape.nodes_trim_tail(doc.nodes, len(doc.nodes), tape.nodes_mapped_bytes(mapped_before))
+		if len(doc.nodes) == 0 {
+			doc.flags -= {.Mapped_Nodes}
+		}
+	}
+	return e
 }
 
 @(private)
@@ -448,24 +477,20 @@ dup_scan_part :: proc(arg: rawptr, k: int) #no_bounds_check {
 			overflow := false
 			for m := tape.Node_Index(i) + 1; int(m) < i + int(node.n); m = tape.node_after(doc, tape.node_after(doc, m)) {
 				hk := Hashed_Key{doc.format.key_hash(doc.src, doc.nodes[m]), 0, m}
+				if !overflow && inline_n < len(inline_scratch) {
+					inline_scratch[inline_n] = hk
+					inline_n += 1
+					continue
+				}
 				if !overflow {
-					if inline_n < len(inline_scratch) {
-						inline_scratch[inline_n] = hk
-						inline_n += 1
-					} else {
-						clear(&p.scratch)
-						if _, p.err = append(&p.scratch, ..inline_scratch[:]); p.err != nil {
-							return
-						}
-						if _, p.err = append(&p.scratch, hk); p.err != nil {
-							return
-						}
-						overflow = true
-					}
-				} else {
-					if _, p.err = append(&p.scratch, hk); p.err != nil {
+					clear(&p.scratch)
+					if _, p.err = append(&p.scratch, ..inline_scratch[:]); p.err != nil {
 						return
 					}
+					overflow = true
+				}
+				if _, p.err = append(&p.scratch, hk); p.err != nil {
+					return
 				}
 			}
 			obj_keys := p.scratch[:] if overflow else inline_scratch[:inline_n]

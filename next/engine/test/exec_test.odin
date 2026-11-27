@@ -15,7 +15,7 @@ import "stury:lib/query"
 import "stury:testkit"
 import "stury:xml"
 
-@(private = "file")
+@(private)
 Jq_Eval_State :: struct {
 	prog:       ^jq.Program,
 	h:          query.Heap,
@@ -27,7 +27,7 @@ Jq_Eval_State :: struct {
 	alloc:      runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 Eval_Hook_Data :: struct {
 	meta: engine.Record_Meta,
 }
@@ -44,7 +44,7 @@ hook_input_line_number :: proc(data: rawptr) -> i64 {
 	return i64(hd.meta.record_index) + 1
 }
 
-@(private = "file")
+@(private)
 eval_state_init :: proc(st: ^Jq_Eval_State, prog: ^jq.Program, keep_orig: bool, alloc := context.allocator) {
 	st^ = {
 		prog      = prog,
@@ -61,14 +61,14 @@ eval_state_init :: proc(st: ^Jq_Eval_State, prog: ^jq.Program, keep_orig: bool, 
 	jq.run_init(&st.run, prog, &st.h, nil, &st.hooks)
 }
 
-@(private = "file")
+@(private)
 eval_state_destroy :: proc(st: ^Jq_Eval_State) {
 	jq.run_destroy(&st.run)
 	query.heap_destroy(&st.h)
 	st^ = {}
 }
 
-@(private = "file")
+@(private)
 worker_eval_init :: proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.Allocator) -> rawptr {
 	_ = worker_idx
 	parent := (^Jq_Eval_State)(parent_ctx)
@@ -77,7 +77,7 @@ worker_eval_init :: proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.All
 	return ws
 }
 
-@(private = "file")
+@(private)
 worker_eval_fini :: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr) {
 	_ = parent_ctx
 	_ = worker_idx
@@ -89,36 +89,24 @@ worker_eval_fini :: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr
 	}
 }
 
-@(private = "file")
-jq_doc_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	st := (^Jq_Eval_State)(ctx)
-	st.eval_count += 1
-	st.hook_data.meta = meta
-	st.h.keep_origins = st.keep_orig
-	st.h.tainted = false
-	query.clear_error(&st.h)
-
-	inp, status := query.document_value(&st.h, doc^, owned = false)
-	if status != .Ok {
-		return .Failed
-	}
-
+@(private)
+jq_run_emit :: proc(run: ^jq.Run, h: ^query.Heap, inp: query.Value, emit: engine.Emitter, alloc: runtime.Allocator) -> engine.Exec_Error {
 	Out_Bridge :: struct {
-		h:       ^query.Heap,
-		emit:    engine.Emitter,
-		buf:     [dynamic]u8,
-		err:     engine.Exec_Error,
-		alloc:   runtime.Allocator,
+		h:     ^query.Heap,
+		emit:  engine.Emitter,
+		buf:   [dynamic]u8,
+		err:   engine.Exec_Error,
+		alloc: runtime.Allocator,
 	}
-	on_val :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+	on_val :: proc(data: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
 		b := (^Out_Bridge)(data)
-		defer query.release(h, v)
+		defer query.release(hp, v)
 		clear(&b.buf)
-		if query.write_json(h, &b.buf, v) != .Ok {
-			if h.tainted {
+		if query.write_json(hp, &b.buf, v) != .Ok {
+			if hp.tainted {
 				b.err = .Tainted
 			} else {
-				query.clear_error(h)
+				query.clear_error(hp)
 				b.err = .Write_Error
 			}
 			return false
@@ -131,18 +119,18 @@ jq_doc_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	}
 
 	br := Out_Bridge{
-		h     = &st.h,
+		h     = h,
 		emit  = emit,
-		buf   = make([dynamic]u8, 0, 128, st.alloc),
-		alloc = st.alloc,
+		buf   = make([dynamic]u8, 0, 128, alloc),
+		alloc = alloc,
 	}
 	defer delete(br.buf)
 
-	end := jq.run_value(&st.run, inp, on_val, &br)
+	end := jq.run_value(run, inp, on_val, rawptr(&br))
 	if br.err != .None {
 		return br.err
 	}
-	if st.h.tainted || end == .Tainted {
+	if h.tainted || end == .Tainted {
 		return .Tainted
 	}
 	switch end {
@@ -155,7 +143,23 @@ jq_doc_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	return .None
 }
 
-@(private = "file")
+@(private)
+jq_doc_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	st := (^Jq_Eval_State)(ctx)
+	st.eval_count += 1
+	st.hook_data.meta = meta
+	st.h.keep_origins = st.keep_orig
+	st.h.tainted = false
+	query.clear_error(&st.h)
+
+	inp, status := query.document_value(&st.h, doc^, owned = false)
+	if status != .Ok {
+		return .Failed
+	}
+	return jq_run_emit(&st.run, &st.h, inp, emit, st.alloc)
+}
+
+@(private)
 jq_doc_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
 	st := (^Jq_Eval_State)(ctx)
 	st.hook_data.meta = meta
@@ -181,7 +185,7 @@ jq_doc_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) 
 	}
 
 	pc: Pred_Cap
-	end := jq.run_value(&st.run, inp, on_pred, &pc)
+	end := jq.run_value(&st.run, inp, on_pred, rawptr(&pc))
 	if st.h.tainted || end == .Tainted {
 		return false, .Tainted
 	}
@@ -194,20 +198,20 @@ jq_doc_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) 
 	return false, .None
 }
 
-@(private = "file")
+@(private)
 Lines_Buf :: struct {
 	lines: [dynamic]string,
 	alloc: runtime.Allocator,
 }
 
-@(private = "file")
+@(private)
 lines_emit :: proc(data: rawptr, bytes: []u8) -> bool {
 	lb := (^Lines_Buf)(data)
 	append(&lb.lines, strings.clone(string(bytes), lb.alloc))
 	return true
 }
 
-@(private = "file")
+@(private)
 destroy_lines :: proc(lb: ^Lines_Buf) {
 	for s in lb.lines {
 		delete(s, lb.alloc)
@@ -859,6 +863,214 @@ exec_spine_parallel_hint1_parity :: proc(t: ^testing.T) {
 		defer destroy_lines(&l_wh)
 		testing.expect_value(t, r_sp.err, r_wh.err)
 		testing.expect_value(t, r_sp.err, engine.Exec_Error.Failed)
+	}
+}
+
+@(test)
+exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	reduce_items_with_jq :: proc(reduce_expr: string, item_outputs: [][]u8, emit: engine.Emitter) -> engine.Exec_Error {
+		ab := strings.builder_make()
+		defer strings.builder_destroy(&ab)
+		strings.write_byte(&ab, '[')
+		for item, idx in item_outputs {
+			if idx > 0 {
+				strings.write_byte(&ab, ',')
+			}
+			strings.write_bytes(&ab, item)
+		}
+		strings.write_byte(&ab, ']')
+
+		adoc, berr := json.build(transmute([]u8)strings.to_string(ab), .Json)
+		if berr != nil {
+			return .Read_Error
+		}
+		defer tape.destroy(&adoc)
+
+		p_red, errs := jq.compile(reduce_expr)
+		if len(errs) != 0 {
+			return .Failed
+		}
+		defer jq.destroy_program(p_red)
+		st: Jq_Eval_State
+		eval_state_init(&st, p_red, false)
+		defer eval_state_destroy(&st)
+		return jq_doc_eval(&st, &adoc, {}, emit)
+	}
+
+	reduce_sum_cb :: proc(_: rawptr, _: ^tape.Document, item_outputs: [][]u8, emit: engine.Emitter) -> engine.Exec_Error {
+		return reduce_items_with_jq(`reduce .[] as $x (0; . + $x)`, item_outputs, emit)
+	}
+	reduce_ordered_cb :: proc(_: rawptr, _: ^tape.Document, item_outputs: [][]u8, emit: engine.Emitter) -> engine.Exec_Error {
+		return reduce_items_with_jq(`reduce .[] as $x (0; (. * 7 + $x) % 1000003)`, item_outputs, emit)
+	}
+
+	// Build both a small JSON document (batch path) and a large JSON document (>= 4 KiB coarse 3-wave SIMD path).
+	sb_small := strings.builder_make()
+	defer strings.builder_destroy(&sb_small)
+	strings.write_string(&sb_small, `{"items":[`)
+	for i in 0 ..< 40 {
+		if i > 0 {
+			strings.write_byte(&sb_small, ',')
+		}
+		fmt.sbprintf(&sb_small, "{{\"id\":%d,\"pad\":\"x\"}}", i)
+	}
+	strings.write_string(&sb_small, `]}`)
+	small_bytes := transmute([]u8)strings.to_string(sb_small)
+
+	min_big := max(int(engine.SPINE_PARALLEL_FROM), 32 * 1024)
+	sb_big := strings.builder_make()
+	defer strings.builder_destroy(&sb_big)
+	strings.write_string(&sb_big, `{"items":[`)
+	for i := 0; strings.builder_len(sb_big) < min_big || i < 400; i += 1 {
+		if i > 0 {
+			strings.write_byte(&sb_big, ',')
+		}
+		fmt.sbprintf(&sb_big, "{{\"id\":%d,\"payload\":\"row_%d_padding_0123456789abcdef\"}}", i, i)
+	}
+	strings.write_string(&sb_big, `]}`)
+	big_bytes := transmute([]u8)strings.to_string(sb_big)
+
+	prog_sum, e1 := jq.compile(`reduce .items[] as $x (0; . + $x.id)`)
+	testing.expect_value(t, len(e1), 0)
+	defer jq.destroy_program(prog_sum)
+	plan_sum := jq.analyze(prog_sum)
+	defer jq.destroy_plan(&plan_sum)
+	testing.expect_value(t, plan_sum.hints.split.kind, query.Split_Kind.Reduce)
+
+	prog_each, e2 := jq.compile(`.id`)
+	testing.expect_value(t, len(e2), 0)
+	defer jq.destroy_program(prog_each)
+
+	each_st, full_st: Jq_Eval_State
+	eval_state_init(&each_st, prog_each, false)
+	defer eval_state_destroy(&each_st)
+	eval_state_init(&full_st, prog_sum, false)
+	defer eval_state_destroy(&full_st)
+
+	// 1. Small & large JSON (`reduce .items[] as $x (0; . + $x.id)`) route through `.Spine_Parallel` and match `.Whole`.
+	for input in ([?][]u8{small_bytes, big_bytes}) {
+		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(input)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
+		testing.expect_value(t, dec.active_hint, engine.Active_Hint.Spine_Split)
+
+		lb_sp := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_sp)
+		res_sp := engine.execute(&plan_sum.contract, &dec, input, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &full_st,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &each_st,
+			spine_reduce  = reduce_sum_cb,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			emit          = {fn = lines_emit, data = &lb_sp},
+		})
+		testing.expect_value(t, res_sp.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_sp.lines), 1)
+
+		_, _, lb_w := run_jq_engine(t, `reduce .items[] as $x (0; . + $x.id)`, json.Spec.Json, .Single, input, {force_whole = true})
+		defer destroy_lines(&lb_w)
+		testing.expect_value(t, len(lb_w.lines), 1)
+		testing.expect_value(t, lb_sp.lines[0], lb_w.lines[0])
+	}
+
+	// 2. Order-sensitive non-associative reduce on large JSON preserves exact single-thread determinism.
+	{
+		q_ord := `reduce .items[] as $x (0; (. * 7 + $x.id) % 1000003)`
+		prog_ord, eo := jq.compile(q_ord)
+		testing.expect_value(t, len(eo), 0)
+		defer jq.destroy_program(prog_ord)
+		plan_ord := jq.analyze(prog_ord)
+		defer jq.destroy_plan(&plan_ord)
+		testing.expect_value(t, plan_ord.hints.split.kind, query.Split_Kind.Reduce)
+
+		ord_full_st: Jq_Eval_State
+		eval_state_init(&ord_full_st, prog_ord, false)
+		defer eval_state_destroy(&ord_full_st)
+
+		dec := engine.decide(&plan_ord.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(big_bytes)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
+
+		lb_sp := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_sp)
+		res_sp := engine.execute(&plan_ord.contract, &dec, big_bytes, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &ord_full_st,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &each_st,
+			spine_reduce  = reduce_ordered_cb,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			emit          = {fn = lines_emit, data = &lb_sp},
+		})
+		testing.expect_value(t, res_sp.err, engine.Exec_Error.None)
+
+		_, _, lb_w := run_jq_engine(t, q_ord, json.Spec.Json, .Single, big_bytes, {force_whole = true})
+		defer destroy_lines(&lb_w)
+		testing.expect_value(t, len(lb_sp.lines), 1)
+		testing.expect_value(t, lb_sp.lines[0], lb_w.lines[0])
+	}
+
+	// 3. Empty array returns init (`0`), non-array matches `.Whole` error, and nil `spine_reduce` falls back cleanly.
+	{
+		empty_arr := transmute([]u8)string(`{"items":[]}`)
+		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(empty_arr)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
+
+		lb_empty := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_empty)
+		r_empty := engine.execute(&plan_sum.contract, &dec, empty_arr, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &full_st,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &each_st,
+			spine_reduce  = reduce_sum_cb,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			emit          = {fn = lines_emit, data = &lb_empty},
+		})
+		testing.expect_value(t, r_empty.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_empty.lines), 1)
+		testing.expect_value(t, lb_empty.lines[0], "0")
+
+		bad_arr := transmute([]u8)string(`{"items":123}`)
+		dec_bad := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(bad_arr)})
+		lb_bad := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_bad)
+		r_bad := engine.execute(&plan_sum.contract, &dec_bad, bad_arr, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &full_st,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &each_st,
+			spine_reduce  = reduce_sum_cb,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			emit          = {fn = lines_emit, data = &lb_bad},
+		})
+		testing.expect_value(t, r_bad.err, engine.Exec_Error.Failed)
+
+		// Without `spine_reduce`/`spine_collect`, engine falls back cleanly to `opts.eval` and matches `780`.
+		dec_fb := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(small_bytes)})
+		lb_fb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_fb)
+		r_fb := engine.execute(&plan_sum.contract, &dec_fb, small_bytes, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &full_st,
+			eval_each     = jq_doc_eval,
+			eval_each_ctx = &each_st,
+			runner        = runner,
+			emit          = {fn = lines_emit, data = &lb_fb},
+		})
+		testing.expect_value(t, r_fb.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_fb.lines), 1)
+		testing.expect_value(t, lb_fb.lines[0], "780")
 	}
 }
 

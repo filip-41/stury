@@ -19,7 +19,38 @@ is_text :: #force_inline proc "contextless" (v: Value) -> bool {
 
 @(private)
 node_is_text :: #force_inline proc "contextless" (t: tape.Node) -> bool {
-	return t.kind == .String || t.kind == .Plain || t.kind == .Bytes
+	return t.kind == .String || t.kind == .Plain
+}
+
+is_bytes :: #force_inline proc "contextless" (v: Value) -> bool {
+	if v.kind == .Bytes {
+		return true
+	}
+	if v.kind == .Node {
+		return node_token(v).kind == .Bytes
+	}
+	return v.kind == .Overlay && overlay_type(v) == .Bytes
+}
+
+// The raw bytes of byte string `v`, which live as long as `v`.
+bytes_of :: #force_inline proc "contextless" (v: Value) -> []u8 {
+	if v.kind == .Bytes {
+		return v.s[:v.n]
+	}
+	if v.kind == .Overlay {
+		u := overlay_unwrap_scalar(v)
+		if u.kind == .Bytes {
+			return u.s[:u.n]
+		}
+		if u.kind == .Node {
+			return node_bytes(u)
+		}
+		return nil
+	}
+	if v.kind != .Node || v.p == nil {
+		return nil
+	}
+	return node_bytes(v)
 }
 
 // The bytes of string `v`, which live as long as `v`.
@@ -41,6 +72,20 @@ text_of :: #force_inline proc "contextless" (v: Value) -> string {
 		return ""
 	}
 	return string(node_bytes(v))
+}
+
+// The raw UTF-8 bytes of `v` when it is a plain, undecoded string value (not an object key or escaped node).
+plain_text_of :: #force_inline proc "contextless" (v: Value) -> (string, bool) #no_bounds_check {
+	if v.kind == .String {
+		return string(v.s[:v.n]), true
+	}
+	if v.kind == .Node && v.p != nil {
+		t := node_token(v)
+		if (t.kind == .String || t.kind == .Plain) && t.role != .Key && (t.spelling & tape.SPELLING_DECODE) == 0 {
+			return string(node_bytes(v)), true
+		}
+	}
+	return "", false
 }
 
 // The token of node value `v`. Read where the node is in hand: the reader that gave it reached it.
@@ -101,6 +146,49 @@ text_value :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 		return NULL, st
 	}
 	runtime.mem_copy_non_overlapping(p, raw_data(s), len(s))
+	return v, .Ok
+}
+
+// A byte string of `n` bytes the caller fills at the pointer returned, in a block of at least `room` bytes.
+@(require_results)
+make_bytes :: proc(h: ^Heap, n: int, room := 0) -> (Value, [^]u8, Status) {
+	v, p, st := make_text(h, n, room)
+	if st != .Ok {
+		return NULL, nil, st
+	}
+	v.kind = .Bytes
+	return v, p, .Ok
+}
+
+// A copy of byte slice `b` the run owns.
+@(require_results)
+bytes_value :: proc(h: ^Heap, b: []u8) -> (res: Value, status: Status) {
+	v, p, st := make_bytes(h, len(b))
+	if st != .Ok {
+		return NULL, st
+	}
+	if len(b) > 0 {
+		runtime.mem_copy_non_overlapping(p, raw_data(b), len(b))
+	}
+	return v, .Ok
+}
+
+// `a` followed by `b`, both byte strings.
+@(require_results)
+bytes_concat :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
+	x, y := bytes_of(a), bytes_of(b)
+	if len(y) == 0 {
+		return retain(a), .Ok
+	}
+	if len(x) == 0 {
+		return retain(b), .Ok
+	}
+	v, p, st := make_bytes(h, len(x) + len(y))
+	if st != .Ok {
+		return NULL, st
+	}
+	runtime.mem_copy_non_overlapping(p, raw_data(x), len(x))
+	runtime.mem_copy_non_overlapping(p[len(x):], raw_data(y), len(y))
 	return v, .Ok
 }
 
@@ -186,6 +274,127 @@ codepoint_offset :: proc "contextless" (s: string, k: int) -> int {
 	return i
 }
 
+// Whether every byte of `s` is printable ASCII (0x20..0x7E), where every byte is one grapheme cluster.
+@(private = "file")
+is_plain_ascii :: #force_inline proc "contextless" (s: string) -> bool {
+	for b in transmute([]u8)s {
+		if b < 0x20 || b >= 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+// The extended grapheme clusters of `s` per UAX #29.
+grapheme_count :: proc(s: string) -> int {
+	if len(s) == 0 {
+		return 0
+	}
+	if is_plain_ascii(s) {
+		return len(s)
+	}
+	it := utf8.decode_grapheme_iterator_make(s)
+	n := 0
+	for _, _ in utf8.decode_grapheme_iterate(&it) {
+		n += 1
+	}
+	return n
+}
+
+// The substring of `s` from extended grapheme cluster `lo` up to before `hi`.
+// Negative indices count back from the grapheme count; out-of-range bounds clamp to `[0, count]`,
+// and `lo >= hi` yields `""`.
+grapheme_slice :: proc(s: string, lo, hi: int) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	if is_plain_ascii(s) {
+		n := len(s)
+		a := (0 if lo <= -n else lo + n) if lo < 0 else min(lo, n)
+		b := (0 if hi <= -n else hi + n) if hi < 0 else min(hi, n)
+		return s[a:b] if a < b else ""
+	}
+	a, b := lo, hi
+	if a < 0 || b < 0 {
+		n := grapheme_count(s)
+		if a < 0 {
+			a = 0 if a <= -n else a + n
+		}
+		if b < 0 {
+			b = 0 if b <= -n else b + n
+		}
+	}
+	if b <= a {
+		return ""
+	}
+	it := utf8.decode_grapheme_iterator_make(s)
+	idx := 0
+	start_byte := -1
+	end_byte := len(s)
+	for _, g in utf8.decode_grapheme_iterate(&it) {
+		if idx == a {
+			start_byte = g.byte_index
+		}
+		if idx == b {
+			end_byte = g.byte_index
+			break
+		}
+		idx += 1
+	}
+	if start_byte < 0 {
+		return ""
+	}
+	return s[start_byte:end_byte]
+}
+
+// The extended grapheme clusters of `s` per UAX #29 as an array of strings.
+// Returns `(NULL, false)` on allocation failure (recording `.Memory` on `h`).
+@(require_results)
+grapheme_split :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool) {
+	if len(s) == 0 {
+		a, st := make_array(h, 0)
+		if st != .Ok {
+			return NULL, false
+		}
+		return a, true
+	}
+	if is_plain_ascii(s) {
+		a, st := make_array(h, len(s))
+		if st != .Ok {
+			return NULL, false
+		}
+		for i in 0 ..< len(s) {
+			part, pst := text_value(h, s[i:i + 1])
+			if pst != .Ok {
+				release(h, a)
+				return NULL, false
+			}
+			if ast := append_owned(h, &a, part); ast != .Ok {
+				release(h, a)
+				return NULL, false
+			}
+		}
+		return a, true
+	}
+	a, st := make_array(h, 0)
+	if st != .Ok {
+		return NULL, false
+	}
+	it := utf8.decode_grapheme_iterator_make(s)
+	for cluster, _ in utf8.decode_grapheme_iterate(&it) {
+		part, pst := text_value(h, cluster)
+		if pst != .Ok {
+			release(h, a)
+			return NULL, false
+		}
+		if ast := append_owned(h, &a, part); ast != .Ok {
+			release(h, a)
+			return NULL, false
+		}
+	}
+	return a, true
+}
+
 // The code points of `s`, ill-formed bytes read as U+FFFD, as an array of integers.
 @(require_results)
 explode :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
@@ -221,17 +430,6 @@ implode :: proc(h: ^Heap, cps: []i64) -> (v: Value, bad: int, s: Status) {
 		at += w
 	}
 	return v, -1, .Ok
-}
-
-// Whether every byte of `s` is below 0x80.
-@(private)
-is_ascii :: proc "contextless" (s: string) -> bool {
-	for c in transmute([]u8)s {
-		if c >= 0x80 {
-			return false
-		}
-	}
-	return true
 }
 
 // `s` with ASCII letters made lower case, or upper with `upper`, other bytes as they are.
@@ -292,20 +490,6 @@ text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) 
 		runtime.mem_copy_non_overlapping(p[i * len(s):], raw_data(s), len(s))
 	}
 	return w, .Ok
-}
-
-// The byte offsets where `sep`, not empty, starts in `s`, overlapping ones included.
-@(private)
-text_find_all :: proc(s, sep: string, into: ^[dynamic]int) -> runtime.Allocator_Error {
-	if len(sep) == 0 || len(sep) > len(s) {
-		return nil
-	}
-	for i := 0; i + len(sep) <= len(s); i += 1 {
-		if s[i] == sep[0] && s[i:i + len(sep)] == sep {
-			append(into, i) or_return
-		}
-	}
-	return nil
 }
 
 // The parts of string `v` between the occurrences of `sep`, as an array of strings, an empty `sep` splitting it into
@@ -392,6 +576,16 @@ text_trim :: proc(h: ^Heap, v: Value, left, right: bool) -> (res: Value, status:
 hash_text :: proc "contextless" (s: string) -> u64 {
 	x := u64(0xCBF29CE484222325)
 	for c in transmute([]u8)s {
+		x = (x ~ u64(c)) * 0x100000001B3
+	}
+	return mix64(x)
+}
+
+// A deterministic hash of raw byte string `b`, domain-separated from `hash_text`.
+@(private)
+hash_bytes :: proc "contextless" (b: []u8) -> u64 {
+	x := u64(0xCBF29CE484222325) ~ 0x9E3779B97F4A7C15
+	for c in b {
 		x = (x ~ u64(c)) * 0x100000001B3
 	}
 	return mix64(x)
