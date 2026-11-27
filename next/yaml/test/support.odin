@@ -11,7 +11,7 @@ import "stury:testkit"
 import "stury:yaml"
 
 @(private)
-SUITE_DIR :: #directory + "../../../yaml/test/suite"
+SUITE_DIR :: #directory + "suite"
 
 @(private)
 Suite_Case :: struct {

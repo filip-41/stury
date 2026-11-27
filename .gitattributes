@@ -3,14 +3,11 @@
 # `make lint test` and `make build-cli` run.
 /.github/ export-ignore
 # Conformance cases and test vectors are compared byte for byte, so a checkout keeps their line ends as committed.
-/json/test/conformance/** -text
-/toml/test/conformance/** -text
-/xml/test/conformance/cases.tsv -text
-/yaml/test/suite/** -text
-/cbor/test/vectors/** -text
-/html/test/conformance/html5lib/** -text
-/html/test/conformance/wpt/** -text
-# The entity and encoding tables, and the sources whose digests are checked, are read as bytes, so a checkout keeps
-# them as committed.
-/core/spell/entities/* -text
-/html/encodings/encodings.json -text
+/next/json/test/conformance/** -text
+/next/toml/test/conformance/** -text
+/next/xml/test/conformance/cases.tsv -text
+/next/yaml/test/suite/** -text
+/next/cbor/test/vectors/** -text
+/next/html/test/conformance/html5lib/** -text
+/next/html/test/conformance/wpt/** -text
+/next/lib/base/spell/entities/* -text

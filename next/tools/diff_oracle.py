@@ -244,23 +244,36 @@ def locate_or_build_v1(odin: str, v1_arg: str | None, tmpdir: pathlib.Path) -> p
         if not p.is_file():
             raise FileNotFoundError(f"v1 binary not found: {p}")
         return p
-    candidates = [REPO_DIR / "build" / f"stury{exe}", REPO_DIR / "build" / f"stury-minimal{exe}"]
+    candidates = [
+        REPO_DIR / "build" / f"stury{exe}",
+        REPO_DIR / "build" / f"stury-minimal{exe}",
+        REPO_DIR / "lab" / "v1" / "build" / f"stury{exe}",
+        REPO_DIR / "lab" / "v1" / "build" / f"stury-minimal{exe}",
+    ]
     try:
         common = subprocess.check_output(
             ["git", "rev-parse", "--git-common-dir"], cwd=REPO_DIR, text=True
         ).strip()
         common_root = (REPO_DIR / common).resolve().parent
-        candidates.extend([common_root / "build" / f"stury{exe}", common_root / "build" / f"stury-minimal{exe}"])
+        candidates.extend([
+            common_root / "build" / f"stury{exe}",
+            common_root / "build" / f"stury-minimal{exe}",
+            common_root / "lab" / "v1" / "build" / f"stury{exe}",
+            common_root / "lab" / "v1" / "build" / f"stury-minimal{exe}",
+        ])
     except Exception:
         pass
     for cand in candidates:
         if cand.is_file():
             return cand
+    v1_cmd = REPO_DIR / "cmd" / "stury"
+    if not v1_cmd.is_dir():
+        v1_cmd = REPO_DIR / "lab" / "v1" / "cmd" / "stury"
     out_bin = tmpdir / f"stury-v1{exe}"
     cmd = [
         odin,
         "build",
-        str(REPO_DIR / "cmd" / "stury"),
+        str(v1_cmd),
         "-o:minimal",
         "-define:STURY_VERSION=\"oracle\"",
         f"-out:{out_bin}",
