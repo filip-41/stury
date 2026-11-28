@@ -9,7 +9,7 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/base/spell"
 
-@(private = "file")
+@(private)
 MAX_RETRIES :: 10_000_000 // ONIG_DEFAULT_RETRY_LIMIT_IN_MATCH
 @(private = "file")
 KEEP_BYTES :: 1 << 20 // scratch grown past this is freed after the search rather than kept
@@ -141,7 +141,7 @@ search_slow :: #force_no_inline proc(
 	steps: int,
 ) -> (found: bool, err: Error) {
 	limited := steps > 0
-	jq_automaton, from, ok := automaton_start(re, s, start, steps if limited else MAX_RETRIES)
+	jq_automaton, from, ok := automaton_start(re, s, start, steps if limited else MAX_RETRIES, len(caps) > 0, limited)
 	if !ok {
 		return false, {}
 	}
@@ -203,8 +203,12 @@ search_in :: proc(
 	h := &scratch.held
 	defer shrink(&h.stack)
 	defer shrink(&h.rows)
-	resize(&h.slots, re.slots)
-	resize(&h.counts, len(re.callouts))
+	if len(h.slots) != re.slots {
+		resize(&h.slots, re.slots)
+	}
+	if len(h.counts) != len(re.callouts) {
+		resize(&h.counts, len(re.callouts))
+	}
 	if h.gate.failed {
 		return false, {}
 	}
@@ -226,7 +230,9 @@ search_in :: proc(
 		allowed     = left,
 		retry_cap   = left if limited else MAX_RETRIES,
 	}
-	slice.zero(m.counts)
+	if len(m.counts) > 0 {
+		slice.zero(m.counts)
+	}
 	// The visited set is bounded by the text, so the memory cap replaces the retry limit and the jq stack cap. The set
 	// persists across starts, so a search where a pair's outcome depends on the start (`longest`, `not_empty`) runs
 	// without it, and so does a jq program whose set would pass the cap.
@@ -341,17 +347,25 @@ automaton_start :: #force_inline proc(
 	s: string,
 	start: int,
 	retries: int,
+	has_caps: bool,
+	limited: bool,
 ) -> (
 	jq_automaton: bool,
 	from: int,
 	ok: bool,
 ) {
-	jq_automaton = !re.ecma && re.dfa != nil && !re.longest && !re.not_empty && !re.calls_or_limits
+	jq_automaton =
+		!re.ecma && re.dfa != nil && (!has_caps || re.dfa.first != nil) && !re.longest && !re.not_empty && !re.calls_or_limits
 	if jq_automaton {
 		if re.linear {
 			jq_automaton = visited_room(re, total_rows(re, re.visited.rows), len(s) + 1) >= 0
 		} else {
-			jq_automaton = retries_bounded(re.dfa, len(s) - min(start, len(s)), retries)
+			left := len(s) - min(start, len(s))
+			if !limited && left <= int(max(i32)) {
+				jq_automaton = left <= int(re.dfa.safe_left)
+			} else {
+				jq_automaton = retries_bounded(re.dfa, left, retries)
+			}
 		}
 	}
 	from = start

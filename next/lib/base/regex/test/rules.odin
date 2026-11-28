@@ -407,4 +407,77 @@ test_review_regression_cases :: proc(t: ^testing.T) {
 	testing.expect(t, search(`(a)(?(1)(?i)(?:x|y))`, "ay", true, {}).lo == 0)
 	// ECMA max(i32) repeat must not overflow or falsely match empty.
 	testing.expect(t, search(`a{2147483647,}`, "aaa", true, {ecma = true}).lo < 0)
+	// Wide case-folded look-behind class ranges must binary-search FOLDS (not iterate every code point).
+	testing.expect_value(t, compile_message(`(?i)(?<=[\x{110000}-\x{7FFFFFFF}]*b)`, {}), "invalid pattern in look-behind")
+	testing.expect_value(t, compile_message(`(?i)(?<=σ*s)`, {}), "")
+	testing.expect_value(t, compile_message(`(?i)(?<=k*[st])`, {}), "")
+	testing.expect(t, compile_message(`(?i)(?<=σ*[tu])`, {}) != "")
+	testing.expect(t, compile_message(`(?i)(?<=x*s)`, {}) != "")
+	testing.expect(t, compile_message(`(?i)(?<=[a-j]*[tu])`, {}) != "")
+	testing.expect_value(t, compile_message(`(?i)(?<=[a-l]*[st])`, {}), "")
+}
+
+// RFC 9485 I-Regexp syntax (unanchored and anchored) and public `in_property` lookup.
+@(test)
+test_iregexp_and_in_property :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	alloc := growing(&arena)
+	scratch := scratch_of(context.allocator)
+	defer regex.scratch_destroy(&scratch)
+
+	// Unanchored vs anchored, `.` excluding \r and \n, `^`/`$` as literals, Unicode general categories.
+	re_search, err := regex.compile(`a.b`, .I_Regexp, {}, alloc, alloc)
+	testing.expect_value(t, err, regex.Error{})
+	ok, serr := regex.search(&re_search, "xxaxbyy", 0, nil, &scratch)
+	testing.expect(t, ok && serr == {})
+	ok, serr = regex.search(&re_search, "a\rb", 0, nil, &scratch)
+	testing.expect(t, !ok && serr == {})
+	ok, serr = regex.search(&re_search, "a\nb", 0, nil, &scratch)
+	testing.expect(t, !ok && serr == {})
+
+	re_match, merr := regex.compile(`a.b`, .I_Regexp_Anchored, {}, alloc, alloc)
+	testing.expect_value(t, merr, regex.Error{})
+	ok, serr = regex.search(&re_match, "axb", 0, nil, &scratch)
+	testing.expect(t, ok && serr == {})
+	ok, serr = regex.search(&re_match, "xxaxbyy", 0, nil, &scratch)
+	testing.expect(t, !ok && serr == {})
+
+	re_lit, lerr := regex.compile(`^\p{Lu}[\-\p{Nd}]+$`, .I_Regexp_Anchored, {}, alloc, alloc)
+	testing.expect_value(t, lerr, regex.Error{})
+	ok, serr = regex.search(&re_lit, "^A-42$", 0, nil, &scratch)
+	testing.expect(t, ok && serr == {})
+	ok, serr = regex.search(&re_lit, "A-42", 0, nil, &scratch)
+	testing.expect(t, !ok && serr == {})
+
+	// Flags are refused under I-Regexp, as are non-RFC-9485 constructs (backrefs, \d, non-category \p, empty [], invalid ranges).
+	testing.expect_value(t, regex.refusal(`a`, .I_Regexp, {fold = true}, alloc, alloc).kind, regex.Error_Kind.Syntax)
+	for bad in ([?]string{`\d`, `(?:a)`, `[]`, `[z-a]`, `\p{Greek}`, `a{2,1}`, `a{100001}`, `*a`, `a**`, `(a`, `[---]`, `[--a]`, `[--`, "\xff", "\xed\xa0\x80"}) {
+		testing.expectf(t, regex.refusal(bad, .I_Regexp, {}, alloc, alloc).kind == .Syntax, "expected syntax error for %q", bad)
+	}
+	// RFC 9485 edge cases: [--], [^-], [^--], empty pattern, anchored trailing newline.
+	for good in ([?]string{"", `[-]`, `[--]`, `[^-]`, `[^--]`, `()*`, `[&]`}) {
+		testing.expectf(t, regex.refusal(good, .I_Regexp, {}, alloc, alloc).kind == .None, "expected valid I-Regexp for %q", good)
+	}
+	re_dash, derr := regex.compile(`[--]`, .I_Regexp_Anchored, {}, alloc, alloc)
+	testing.expect_value(t, derr, regex.Error{})
+	ok, serr = regex.search(&re_dash, "-", 0, nil, &scratch)
+	testing.expect(t, ok && serr == {})
+	re_nl, nlerr := regex.compile(`a`, .I_Regexp_Anchored, {}, alloc, alloc)
+	testing.expect_value(t, nlerr, regex.Error{})
+	ok, serr = regex.search(&re_nl, "a\n", 0, nil, &scratch)
+	testing.expect(t, !ok && serr == {})
+
+	// `in_property` matches Oniguruma names (case/space/underscore/hyphen insensitive) and rejects unknown names.
+	testing.expect(t, regex.in_property("Greek", 'α'))
+	testing.expect(t, regex.in_property("greek", 'Ω'))
+	testing.expect(t, !regex.in_property("Greek", 'a'))
+	testing.expect(t, regex.in_property("Hebrew", 'א'))
+	testing.expect(t, regex.in_property("Hiragana", 'あ'))
+	testing.expect(t, regex.in_property("Katakana", 'ア'))
+	testing.expect(t, regex.in_property("Han", '東'))
+	testing.expect(t, regex.in_property("Mark", '\u0301'))
+	testing.expect(t, !regex.in_property("Mark", 'a'))
+	testing.expect(t, regex.in_property("General_Category", 'a') == false)
+	testing.expect(t, !regex.in_property("NoSuchProperty", 'a'))
 }

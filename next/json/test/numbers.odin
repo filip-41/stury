@@ -136,3 +136,30 @@ short_escaped_key_utf8_widths :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 	}
 }
+
+// `st_number_blocks` exits safely whenever a 64-byte block closes past the array depth floor (including mid-block
+// dips whose net depth returns above the floor, and closing back through an enclosing object).
+@(test)
+number_blocks_depth_floor_transitions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	pad := strings.repeat("[1,2,3,4],", 8, context.temp_allocator)
+	deep_open := strings.repeat("[", 11, context.temp_allocator)
+	deep_close := strings.repeat("]", 11, context.temp_allocator)
+	// Dip below the 8-level floor mid-block and immediately reopen deeper inside the same 64-byte block.
+	cases := []struct {
+		src: string,
+		ok:  bool,
+	} {
+		{strings.concatenate({`{"a":[[1,2],`, pad, `[3,4]]}`}, context.temp_allocator), true},
+		{strings.concatenate({`{"a":[[1,2],`, pad, `[3,4]],`, `"b":1}`}, context.temp_allocator), true},
+		{strings.concatenate({`{"a":[[1,2],`, pad, `[3,4]]],"b":1}`}, context.temp_allocator), false},
+		{strings.concatenate({deep_open, `1,2],[3,4],`, pad, `[5,6]]]]]]]]]],[[[[[[[[[[7,8`, deep_close}, context.temp_allocator), true},
+		{strings.concatenate({deep_open, `1,2],[3,4],`, pad, `[5,6]]]]]]]]]]],[[[[[[[[[[7,8`, deep_close}, context.temp_allocator), false},
+	}
+	for c, i in cases {
+		doc, err := build(t, c.src)
+		testing.expectf(t, (err == nil) == c.ok, "case %d: err=%v, want ok=%v", i, err, c.ok)
+		tape.destroy(&doc)
+	}
+}

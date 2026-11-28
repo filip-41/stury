@@ -1,4 +1,4 @@
-// `simd` is unused on scalar WebAssembly (`SCALAR_WASM`), where string scans take byte loops.
+// `simd` is unused on `kernel.NO_SIMD` targets, where string scans take byte loops.
 #+vet !unused-imports
 package json
 
@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 V :: #simd[16]u8
 
 @(private)
-SCALAR_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("simd128")
+NO_SIMD :: kernel.NO_SIMD
 
 // Whether the token from `p` to `q` is longer than `Token.n` holds.
 @(private, require_results)
@@ -20,7 +20,7 @@ too_wide :: #force_inline proc "contextless" (p, q: [^]u8) -> bool {
 	return u64(intrinsics.ptr_sub(q, p)) > u64(max(u32))
 }
 
-when !SCALAR_WASM {
+when !NO_SIMD {
 	// The lanes of `v` holding the closing quote `quote`, `\`, a control byte or a byte past 0x7F.
 	@(private = "file", require_results)
 	string_stops :: #force_inline proc "contextless" (v: V, $quote: u8) -> V {
@@ -51,7 +51,7 @@ string_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> 
 	if intrinsics.ptr_sub(end, p) <= 32 {
 		return nil, nil, false, false
 	}
-	when SCALAR_WASM {
+	when NO_SIMD {
 		for k in 1 ..= 32 {
 			c := p[k]
 			when quote == '"' {
@@ -93,7 +93,7 @@ string_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> 
 // `16 <= k < 32`, `w1` holds zeros from `k - 16` on.
 @(private, require_results)
 string_utf8 :: #force_inline proc "contextless" (p: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		return nil, false
 	} else {
 		stops :: #force_inline proc "contextless" (v: V) -> V {
@@ -194,7 +194,7 @@ key_escaped_head :: #force_inline proc "contextless" (bs, end: [^]u8) -> (q, at:
 @(private, require_results)
 string_lean :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (q, escape: [^]u8, ok, escaped: bool) #no_bounds_check {
 	bs := p[1:]
-	when SCALAR_WASM {
+	when NO_SIMD {
 		for bs < end {
 			c := bs[0]
 			when quote == '"' {
@@ -255,7 +255,7 @@ string_escaped :: #force_inline proc "contextless" (bs, end: [^]u8, $quote: u8) 
 // without rescanning from the opening quote).
 @(private, require_results)
 string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote: u8, first_slash: bool) -> (q: [^]u8, ok, utf8_tail: bool) #no_bounds_check {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		return nil, false, false
 	} else {
 		start := bs
@@ -320,7 +320,7 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 	}
 }
 
-when !SCALAR_WASM {
+when !NO_SIMD {
 	// Validates the single-block UTF-8 escaped tail from `bs` (where `end - bs >= 64`, every byte before `bs` is
 	// printable ASCII, and `string_escaped` already proved every escape before the closing quote is valid and every
 	// `\u` has 4 hex digits, so `quotes &~ escaped` finds the exact same closing quote index `k`).
@@ -342,7 +342,7 @@ when !SCALAR_WASM {
 	}
 }
 
-when !SCALAR_WASM {
+when !NO_SIMD {
 	// Bits of `ESCAPE_CLASSES`, the byte classes `string_escaped` tells escapes apart by.
 	@(private = "file")
 	ESC_LETTER :: 0x0f
@@ -364,7 +364,7 @@ when !SCALAR_WASM {
 // and `string_exact` settles what it refuses. A string the block reader accepts is a JSON5 string of the same span.
 @(private, require_results)
 string_long :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		return string_exact_in(w, p, end)
 	} else {
 		when S == .Json5 {
@@ -416,7 +416,7 @@ string_exact_in :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C),
 // The `string_span` of the CPU's tier, for a string closed by `quote`.
 @(private, require_results)
 string_block :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, $quote: u8) -> ([^]u8, u16, bool) {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		return nil, 0, false
 	} else when ODIN_ARCH == .amd64 {
 		switch w.tier {
@@ -431,7 +431,7 @@ string_block :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 	}
 }
 
-when !SCALAR_WASM {
+when !NO_SIMD {
 	// `string_span` has a copy per tier, each out of line with its tier's target features, since the states are built
 	// for the floor tier.
 	when ODIN_ARCH == .amd64 {

@@ -2,20 +2,17 @@ package kernel
 
 import "core:simd"
 
-// UTF-8 validation between blocks. `prev` is the last block read, zeros after an ASCII block, and every error is in
-// the first register of `err`. The fields are a block wide, not a register: with a register-wide `prev` LLVM does
-// not fold `before`'s select at 32 lanes into the rotation of the previous block. A state is zero or updated by
-// `utf8_next`: `lead` must match `prev`, and a state made from `prev` alone misreads the next block. A state after
-// `utf8_stop` is not read again.
+// Streaming UTF-8 validation state carried across 64-byte blocks.
+// Zero-initialize before use, update only via `utf8_next`, and discard after `utf8_stop`.
+// Fields are 64 bytes wide (not register-wide) so 32-byte shifts in `before` fold without `vpblendvb`.
 Utf8_State :: struct {
-	prev: W,
-	err:  W,
-	lead: W, // `leads` of `prev`'s last register, the only one read
+	prev: W, // last non-ASCII block (or zero after ASCII); only the final tier register is read
+	err:  W, // accumulated error lanes; only the first tier register is written
+	lead: W, // `leads` of `prev`'s final tier register
 }
 #assert(size_of(Utf8_State) == 192)
 
-// Stores `r` as register `i` of the state field `f`, leaving the field's other registers as they were. Only `prev`'s and
-// `lead`'s last register and `err`'s first are read, and `err`'s others stay zero, so a state is not stored whole.
+// Replaces lane-group `I` of `f` in place. Only the active end registers of `Utf8_State` are read.
 @(private = "file")
 put_register :: #force_inline proc "contextless" (f: ^W, $I: int, r: #simd[$N]u8) {
 	a := transmute([64 / N]#simd[N]u8)f^
@@ -23,8 +20,7 @@ put_register :: #force_inline proc "contextless" (f: ^W, $I: int, r: #simd[$N]u8
 	f^ = transmute(W)a
 }
 
-// Adds the errors of `b`'s bytes up to byte `last`, read after `s.prev`. The register holding `last` counts only its
-// lanes up to it.
+// Accumulates UTF-8 errors for bytes `0..=last` of `b` following `s.prev`.
 @(private = "file")
 utf8_head :: #force_inline proc "contextless" ($T: Tier, b: Block, s: ^Utf8_State, last: u64) {
 	N :: VECTOR_BYTES[T]
@@ -50,7 +46,7 @@ utf8_head :: #force_inline proc "contextless" ($T: Tier, b: Block, s: ^Utf8_Stat
 	put_register(&s.lead, 64 / N - 1, l[64 / N - 1])
 }
 
-// An all-ASCII block can only fail a sequence the block before left open.
+// Checks for a truncated sequence left open by the prior block and clears carry state.
 @(private = "file")
 utf8_ascii_block :: #force_inline proc "contextless" ($T: Tier, s: ^Utf8_State) {
 	N :: VECTOR_BYTES[T]
@@ -60,9 +56,8 @@ utf8_ascii_block :: #force_inline proc "contextless" ($T: Tier, s: ^Utf8_State) 
 	put_register(&s.lead, 64 / N - 1, U(0))
 }
 
-// Adds the errors of `b`, which `is_ascii` reports as `ascii`. `high` says the block before had a byte past 0x7F, and
-// is updated for `b`. Returns whether `s.err` may have grown: an ASCII block after an ASCII block adds nothing.
-// On amd64, callers must carry `@(enable_target_feature = FEATURES[T])` so `lookup` inlines as `pshufb`/`vpshufb`.
+// Validates block `b` (with precomputed `ascii = is_ascii(b)`), updating `s` and `high`.
+// Returns false on the ASCII-after-ASCII fast skip. Requires `FEATURES[T]` on amd64.
 utf8_next :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, s: ^Utf8_State, high: ^bool) -> bool {
 	if !ascii {
 		utf8_head(T, b, s, 63)
@@ -77,11 +72,9 @@ utf8_next :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, 
 	return true
 }
 
-// Adds the errors of `b`'s bytes up to `last` (for `0 <= last < 64`), masking out bytes past `last` in the same
-// register, and returns `utf8_clean`. Because it does not check for a sequence left open at `last`, the caller must
-// stop at an ASCII delimiter (`b[last] < 0x80`) to catch a sequence truncated right before `last`. `s` is not read
-// again after this call. On amd64, callers must carry `@(enable_target_feature = FEATURES[T])` so `lookup` inlines as
-// `pshufb`/`vpshufb`.
+// Validates bytes `0..=last` of `b` (0 <= last < 64) and returns `utf8_clean`.
+// Caller must stop at an ASCII byte (`b[last] < 0x80`) so a truncated sequence right before `last` is caught,
+// and `s` must not be reused afterward. Requires `FEATURES[T]` on amd64.
 @(require_results)
 utf8_stop :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, s: ^Utf8_State, high: bool, last: u64) -> bool {
 	if !ascii {
@@ -92,16 +85,15 @@ utf8_stop :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, 
 	return utf8_clean(T, s^)
 }
 
-// Whether the blocks so far hold no error, ignoring a sequence the last one leaves open. A lead byte that ends the
-// last block is judged only beside the byte after it, so even one no byte completes is not an error yet.
-// On amd64, callers must carry `@(enable_target_feature = FEATURES[T])` so `all_zero` uses the tier's test.
+// Returns true if no UTF-8 error has been recorded yet, ignoring any sequence open at the end of the last block.
+// Requires `FEATURES[T]` on amd64.
 @(require_results)
 utf8_clean :: #force_inline proc "contextless" ($T: Tier, s: Utf8_State) -> bool {
 	N :: VECTOR_BYTES[T]
 	return all_zero((transmute([64 / N]#simd[N]u8)s.err)[0])
 }
 
-// Whether every block was UTF-8 and the last leaves no sequence open. Called once, at the end of the input.
+// Returns true if all blocks fed to `s` are valid UTF-8 and no sequence is left open at EOF.
 @(require_results)
 utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	when ODIN_ARCH == .amd64 {
@@ -118,14 +110,14 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	return all_zero(bad)
 }
 
-// Whether `text` is valid UTF-8.
+// Returns true if `text` is valid UTF-8.
 @(require_results)
 utf8_valid :: #force_inline proc "contextless" (text: []u8) -> bool {
 	return scan(text, 0, .Utf8) != 0
 }
 
-// Byte-at-a-time RFC 3629 UTF-8 validator for scalar WebAssembly, where emulating 16-lane shuffles explodes code size.
-// `#no_bounds_check` relies on `n - i >= 8`, `i < n`, and `n - i < 2/3/4` checks dominating every load.
+// Scalar RFC 3629 UTF-8 validator for targets without hardware SIMD (avoids 16-lane shuffle code blowup).
+// `#no_bounds_check` relies on `n - i >= 8`, `i < n`, and `n - i < 2/3/4` guarding every load.
 @(private = "file")
 utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool #no_bounds_check {
 	p := raw_data(text)
@@ -180,11 +172,11 @@ utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool #no_bounds_check {
 	return true
 }
 
-// Whole-text UTF-8 validation for `scan`. `#no_bounds_check` relies on `whole <= len(text)` and `j >= 64` inside the
-// `N == 16` loop keeping `p[j:]`, `p[j + i * N - 3:]`, `p[j - 64:]`, and `p[j - N - 1:]` in bounds.
+// Whole-slice UTF-8 validator dispatched by `scan(.Utf8)`.
+// `#no_bounds_check` relies on `whole <= len(text)` and `j >= 64` keeping `p[j:]`, `p[j + i*N - 3:]`, `p[j - N:]`, and `p[j - N - 1:]` in bounds.
 @(private)
 utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #no_bounds_check {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		return utf8_valid_scalar(text)
 	} else {
 		N :: VECTOR_BYTES[T]
@@ -194,13 +186,11 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #
 		p := raw_data(text)
 		whole := len(text) &~ 63
 		j := 0
-		// The overlapping loads read faster than the shifts on arm64 and at V2. At V3 LLVM rebuilds them through general
-		// registers, so V3 keeps the shifts.
+		// Overlapping unaligned loads beat shifts on 16-byte tiers, but on V3 (32B) LLVM splits them, so V3 uses shifts.
 		when N == 16 {
 			if whole > 0 {
 				b := load(p)
 				utf8_next(T, b, is_ascii(b), &u, &high)
-				// Past the first block the bytes one to three back of each register are loads at those offsets, not shifts.
 				err := (transmute([64 / N]U)u.err)[0]
 				for j = 64; j < whole; j += 64 {
 					b = load(p[j:])
@@ -218,15 +208,11 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #
 					}
 					high = true
 				}
-				// The state the last block reads after this loop.
-				e, l: [64 / N]U
-				e[0] = err
-				u.err = transmute(W)e
+				put_register(&u.err, 0, err)
 				u.prev, u.lead = {}, {}
 				if high {
-					u.prev = transmute(W)load(p[j - 64:])
-					l[64 / N - 1] = leads(load16(p[j - N:]), load16(p[j - N - 1:]))
-					u.lead = transmute(W)l
+					put_register(&u.prev, 64 / N - 1, load16(p[j - N:]))
+					put_register(&u.lead, 64 / N - 1, leads(load16(p[j - N:]), load16(p[j - N - 1:])))
 				}
 			}
 		} else {
@@ -243,10 +229,8 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool #
 	}
 }
 
-// A non-zero lane where the 16 bytes `v`, read after `prev` (zeros before the first), are not UTF-8. Uses the floor
-// tier's lookups, so any tier's procedure may call it. A sequence the last vector leaves open shows once an ASCII
-// vector follows. On amd64, callers must carry `@(enable_target_feature = FEATURES[.V2])` (or `.V3`) so `lookup`
-// inlines as `pshufb`/`vpshufb`.
+// Validates 16 bytes `v` following `prev` (zero for the first window), returning non-zero lanes on error.
+// Follow the final window with an ASCII vector to catch trailing incomplete sequences. Requires `FEATURES[.V2]` on amd64.
 @(require_results)
 utf8_window :: #force_inline proc "contextless" (prev, v: V) -> V {
 	return errors(Tier(0), before(prev, v, 1), v, leads(before(prev, v, 2), before(prev, v, 3)))
@@ -259,10 +243,8 @@ BEFORE_LOW := V{231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203,
 @(private = "file", rodata)
 OWN_HIGH := V{1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1}
 
-// A non-zero lane where `v`, with the byte before each of its bytes in `p1`, is not UTF-8, after Keiser and Lemire,
-// "Validating UTF-8 in less than one instruction per byte". Three nibble tables flag the errors a pair of bytes shows.
-// Bit 7 of `must`, the `leads` of the bytes two back, says a byte must be a continuation. The tables leave 0x80 on a
-// continuation after a lead and `must`'s 0x80 cancels it, so either flag alone is an error.
+// Keiser-Lemire 3-table UTF-8 pair check (`p1` = byte before `v`, `must` bit 7 = continuation required).
+// Valid continuations after a 3/4-byte lead cancel `0x80` via XOR, and any remaining non-zero bit is an error.
 @(private = "file")
 errors :: #force_inline proc "contextless" ($T: Tier, p1, v, must: #simd[$N]u8) -> #simd[N]u8 {
 	U :: #simd[N]u8
@@ -273,17 +255,14 @@ errors :: #force_inline proc "contextless" ($T: Tier, p1, v, must: #simd[$N]u8) 
 	return simd.bit_xor(simd.bit_and(must, U(0x80)), pairs)
 }
 
-// Bit 7 of lane i set where byte i of `v` leads a sequence of 3 or 4 bytes, or the byte before it, in `p1`, leads one
-// of 4. Shifted on by 2 lanes it marks the bytes that must be continuations: one shift for the bytes two and three
-// back.
+// Sets bit 7 where `v` starts a 3/4-byte sequence or `p1` starts a 4-byte sequence.
 @(private = "file")
 leads :: #force_inline proc "contextless" (v, p1: #simd[$N]u8) -> #simd[N]u8 {
 	U :: #simd[N]u8
 	return simd.bit_or(simd.saturating_sub(v, U(0xe0 - 0x80)), simd.saturating_sub(p1, U(0xf0 - 0x80)))
 }
 
-// Lane i is the byte `K` before byte i of `v`, taken from the end of `prev` for the first `K` lanes. One `ext` at 16
-// lanes, a select of two rotations at 32.
+// Shifts `prev:v` right by `K` bytes (`ext` at 16 lanes, rotated select at 32).
 @(private = "file")
 before :: #force_inline proc "contextless" (prev, v: #simd[$N]u8, $K: int) -> #simd[N]u8 where 0 < K, K < N {
 	when N == 16 {
@@ -297,8 +276,7 @@ before :: #force_inline proc "contextless" (prev, v: #simd[$N]u8, $K: int) -> #s
 	}
 }
 
-// A non-zero lane where one of `prev`'s last bytes starts a sequence longer than the bytes left: a 4-byte lead in the
-// last 3, a 3-byte lead in the last 2, a 2-byte lead in the last 1.
+// Flags incomplete UTF-8 leads at the end of `prev` (4-byte in last 3, 3-byte in last 2, 2-byte in last 1).
 @(private = "file")
 open_sequence :: #force_inline proc "contextless" (prev: #simd[$N]u8) -> #simd[N]u8 {
 	U :: #simd[N]u8

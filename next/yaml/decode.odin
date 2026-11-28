@@ -1,8 +1,6 @@
 package yaml
 
-import "base:runtime"
 import "core:math"
-import "core:strconv"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -147,18 +145,9 @@ canonical_number_to :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -
 		if math.is_nan(f) { return copy_literal(".nan", buf) }
 		if math.is_inf(f, 1) { return copy_literal(".inf", buf) }
 		if math.is_inf(f, -1) { return copy_literal("-.inf", buf) }
-		context = runtime.default_context()
 		tmp: [40]u8 = ---
-		s := strconv.write_float(tmp[:len(tmp) - 2], f, 'g', -1, 64, {})
-		has_frac := false
-		for b in transmute([]u8)s {
-			if b == '.' || b == 'e' || b == 'E' { has_frac = true; break }
-		}
-		if !has_frac {
-			tmp[len(s)], tmp[len(s) + 1] = '.', '0'
-			s = string(tmp[:len(s) + 2])
-		}
-		return copy_literal(s, buf)
+		w, _ := spell.put_f64(&tmp[0], f)
+		return copy_literal(string(tmp[:w]), buf)
 	case .Wide:
 		stack: [512]u8 = ---
 		text, dok := num_text_in(src, t, stack[:])

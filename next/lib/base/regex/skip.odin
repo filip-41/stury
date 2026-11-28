@@ -28,7 +28,7 @@ End_Anchor :: enum u8 {
 
 // The string or byte set the search skips by, and the anchors, as Oniguruma's regex_t keeps them.
 Search_Opt :: struct {
-	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in for a head that is a set
+	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in when kind == .Map
 	set:                [4]u64,
 	exact:              string,
 	dist_min, dist_max: int, // least and greatest distance from the match start to the string or set, or INFINITE_LEN
@@ -162,9 +162,6 @@ next_window :: #force_no_inline proc(o: ^Search_Opt, s: string, at, limit: int, 
 		if p < 0 {
 			return -1
 		}
-	}
-	if p >= limit {
-		return -1
 	}
 	if o.dist_max == INFINITE_LEN {
 		return at

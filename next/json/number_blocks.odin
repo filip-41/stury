@@ -80,7 +80,7 @@ st_number_blocks :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64
 			break
 		}
 		opens, closes := u64(intrinsics.count_ones(open)), u64(intrinsics.count_ones(close))
-		if dep + opens > w.depth || kernel.depth_low(int(floor), int(dep), open, close) < int(floor) {
+		if dep + opens > w.depth || depth_low(int(floor), int(dep), open, close) < int(floor) {
 			break
 		}
 		for zeroed < dep + opens {
@@ -283,4 +283,21 @@ after :: #force_inline proc "contextless" (x, prev: u64) -> u64 {
 digits :: #force_inline proc "contextless" (b: kernel.Block) -> kernel.Block {
 	W :: #simd[64]u8
 	return kernel.below(transmute(kernel.Block)(transmute(W)b - W('0')), 10)
+}
+
+// The lower of `low` and the lowest level a block's closes bring `depth` to, counting the opens before each close.
+// Precondition: `open & close == 0`.
+@(private = "file", require_results)
+depth_low :: #force_inline proc "contextless" (low, depth: int, open, close: u64) -> int {
+	low := low
+	if depth >= low && uint(depth) - uint(low) >= uint(intrinsics.count_ones(close)) {
+		return low
+	}
+	// The closes come in order, so the k-th one has brought the level down by k.
+	level := depth
+	for m := close; m != 0; m &= m - 1 {
+		level -= 1
+		low = min(low, level + int(intrinsics.count_ones(open & (m ~ (m - 1)))))
+	}
+	return low
 }

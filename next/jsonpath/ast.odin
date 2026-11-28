@@ -9,7 +9,6 @@ import "stury:lib/query"
 // Package jsonpath implements RFC 9535 JSONPath over `stury:lib/query`:
 // - `ast.odin`: immutable compiled `Program`, AST nodes, error types, and arena ownership.
 // - `parse.odin`: strict RFC 9535 lexer, explicit-stack parser, and §2.4 well-typedness checker.
-// - `iregexp.odin`: strict RFC 9485 I-Regexp validator and translator over `stury:lib/base/regex`.
 // - `plan.odin`: `query.Plan` demand analysis and Hint 1/2/3 extraction.
 // - `norm_path.odin`: RFC 9535 §2.7 normalized path formatting.
 // - `eval.odin`: zero-recursion explicit-stack evaluator with uncatchable taint guard and step/depth budgets.

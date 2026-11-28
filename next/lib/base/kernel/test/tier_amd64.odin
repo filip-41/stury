@@ -30,10 +30,7 @@ tier_matches_the_cpu :: proc(t: ^testing.T) {
 	testing.expect_value(t, k.tier(), got)
 }
 
-// Concurrent calls to `tier()` race safely on the relaxed-atomic cache and agree across threads.
-@(test)
-tier_concurrent_calls :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+expect_concurrent_calls :: proc(t: ^testing.T, probe: proc "contextless" () -> $T) {
 	WORKERS :: 8
 	CALLS :: 1024
 	State :: struct {
@@ -42,7 +39,8 @@ tier_concurrent_calls :: proc(t: ^testing.T) {
 	}
 	Worker :: struct {
 		state: ^State,
-		got:   k.Tier,
+		probe: proc "contextless" () -> T,
+		got:   T,
 		same:  bool,
 	}
 	run :: proc(w: ^Worker) {
@@ -50,10 +48,10 @@ tier_concurrent_calls :: proc(t: ^testing.T) {
 		for !sync.atomic_load(&w.state.go) {
 			intrinsics.cpu_relax()
 		}
-		first := k.tier()
+		first := w.probe()
 		same := true
 		for _ in 1 ..< CALLS {
-			if k.tier() != first {
+			if w.probe() != first {
 				same = false
 			}
 		}
@@ -65,6 +63,7 @@ tier_concurrent_calls :: proc(t: ^testing.T) {
 	threads: [WORKERS]^thread.Thread
 	for &w, i in workers {
 		w.state = &state
+		w.probe = probe
 		threads[i] = thread.create_and_start_with_poly_data(&w, run)
 	}
 	for sync.atomic_load(&state.ready) < WORKERS {
@@ -75,11 +74,18 @@ tier_concurrent_calls :: proc(t: ^testing.T) {
 		thread.join(th)
 		thread.destroy(th)
 	}
-	want := k.tier()
+	want := probe()
 	for w in workers {
 		testing.expect(t, w.same)
 		testing.expect_value(t, w.got, want)
 	}
+}
+
+// Concurrent calls to `tier()` race safely on the relaxed-atomic cache and agree across threads.
+@(test)
+tier_concurrent_calls :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	expect_concurrent_calls(t, proc "contextless" () -> k.Tier { return k.tier() })
 }
 
 // `caps()` reports individual non-monotonic capabilities, respects `-define:TIER`, agrees with `tier()`, and
@@ -110,6 +116,13 @@ caps_matches_cpu_and_tier :: proc(t: ^testing.T) {
 		testing.expect_value(t, .Avx2 in got, .avx2 in f)
 		testing.expect_value(t, .Bmi1 in got, .bmi1 in f)
 		testing.expect_value(t, .Bmi2 in got, .bmi2 in f)
+		// The kernel takes AVX-512 subsets only with AVX and AVX-512F, which `core:sys/info` does not require.
+		// `core:sys/info` has no VPCLMULQDQ flag to check `.Vpclmul` against.
+		zmm := .avx in f && .avx512f in f
+		testing.expect_value(t, .Avx512f in got, zmm)
+		testing.expect_value(t, .Avx512bw in got, zmm && .avx512bw in f)
+		testing.expect_value(t, .Avx512vl in got, zmm && .avx512vl in f)
+		testing.expect_value(t, .Avx512_Vbmi2 in got, zmm && .avx512vbmi2 in f)
 	} else {
 		_ = info.cpu_features
 	}
@@ -121,50 +134,5 @@ caps_matches_cpu_and_tier :: proc(t: ^testing.T) {
 @(test)
 caps_concurrent_calls :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	WORKERS :: 8
-	CALLS :: 1024
-	State :: struct {
-		ready: int,
-		go:    bool,
-	}
-	Worker :: struct {
-		state: ^State,
-		got:   k.Caps,
-		same:  bool,
-	}
-	run :: proc(w: ^Worker) {
-		sync.atomic_add(&w.state.ready, 1)
-		for !sync.atomic_load(&w.state.go) {
-			intrinsics.cpu_relax()
-		}
-		first := k.caps()
-		same := true
-		for _ in 1 ..< CALLS {
-			if k.caps() != first {
-				same = false
-			}
-		}
-		w.got = first
-		w.same = same
-	}
-	state: State
-	workers: [WORKERS]Worker
-	threads: [WORKERS]^thread.Thread
-	for &w, i in workers {
-		w.state = &state
-		threads[i] = thread.create_and_start_with_poly_data(&w, run)
-	}
-	for sync.atomic_load(&state.ready) < WORKERS {
-		intrinsics.cpu_relax()
-	}
-	sync.atomic_store(&state.go, true)
-	for th in threads {
-		thread.join(th)
-		thread.destroy(th)
-	}
-	want := k.caps()
-	for w in workers {
-		testing.expect(t, w.same)
-		testing.expect_value(t, w.got, want)
-	}
+	expect_concurrent_calls(t, proc "contextless" () -> k.Caps { return k.caps() })
 }

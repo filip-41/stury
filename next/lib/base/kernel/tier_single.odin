@@ -1,11 +1,11 @@
 #+build !amd64
-// `simd` is used only in a generic procedure, which the unused-import check does not read.
+// `simd` is used only inside generic `lookup`, which `-vet-unused-imports` does not trace.
 #+vet !unused-imports
 package kernel
 
 import "core:simd"
 
-// The only tier of a target with no x86 tiers: NEON on arm64, LLVM's lowering elsewhere.
+// Single execution tier for non-x86 targets (NEON on arm64, SIMD128 on Wasm, scalar elsewhere).
 Tier :: enum u8 {
 	Base,
 }
@@ -22,37 +22,17 @@ VECTOR_BYTES :: [Tier]int {
 	.Base = 16,
 }
 
-// Individual target SIMD capabilities on non-x86 targets, matching the `caps()` surface of `tier_amd64.odin`.
-Cap :: enum u8 {
-	Neon,
-	Pmull,
-	Simd128,
-}
-
-Caps :: bit_set[Cap; u32]
-#assert(size_of(Caps) == 4)
-
 @(require_results)
 tier :: #force_inline proc "contextless" () -> Tier {
 	return .Base
 }
 
-@(require_results)
-caps :: #force_inline proc "contextless" () -> Caps {
-	when ODIN_ARCH == .arm64 {
-		return {.Neon, .Pmull} when PMULL else {.Neon}
-	} else when IS_WASM && !SCALAR_WASM {
-		return {.Simd128}
-	} else {
-		return {}
-	}
-}
-
-// Lane j is `t[i[j]]`, for indices below 16. WebAssembly without `simd128` has no variable shuffle to lower
-// `runtime_swizzle` to, so its lanes are read one at a time.
+// Shuffles `t` by `i`, for indices below 16 (arm64 `tbl` and Wasm `i8x16.swizzle` give 0 past 15).
+// `NO_SIMD` targets (all but amd64, arm64 and Wasm simd128) index lanes directly rather than
+// expanding LLVM's scalarized swizzle.
 @(private, require_results)
 lookup :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		table := transmute([16]u8)t
 		index := transmute([16]u8)i
 		r: [16]u8
@@ -70,7 +50,8 @@ scan :: #force_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) -> int
 	return scan_op(.Base, src, c, OP)
 }
 
-@(private, require_results)
-find_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
+// Returns the index of the first byte in `src` belonging to `t`, or -1.
+@(require_results)
+index_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.Base, src, t)
 }

@@ -263,6 +263,22 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 	{
 		_, err := regex.compile(`(?:ab)*`, .Oniguruma, {}, mem.nil_allocator(), mem.nil_allocator())
 		testing.expect_value(t, err.kind, regex.Error_Kind.Memory)
+		_, ierr := regex.compile(`[a-z]+(\p{Nd}{1,4})`, .I_Regexp_Anchored, {}, mem.nil_allocator(), mem.nil_allocator())
+		testing.expect_value(t, ierr.kind, regex.Error_Kind.Memory)
+		// Growing the translated I-Regexp buffer past an OOM must free the replaced block on non-arena scratch allocators.
+		dots := strings.repeat(".", 100, context.temp_allocator)
+		for at in 0 ..< 6 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = at, sticky = true}
+			a: virtual.Arena
+			_, rerr := regex.compile(dots, .I_Regexp_Anchored, {}, growing(&a), testkit.failing_allocator(&fail))
+			virtual.arena_destroy(&a)
+			testing.expectf(t, rerr.kind == .None || rerr.kind == .Memory, "iregexp resize OOM at=%d: %v", at, rerr)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+		}
 		state := u64(7)
 		_, serr := regex.sample(`[a-z]+`, &state, 3, 4, mem.nil_allocator(), mem.nil_allocator())
 		testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
@@ -278,6 +294,9 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 		{strings.concatenate({"[", strings.repeat("a", 2000, context.temp_allocator), "]*"}, context.temp_allocator), {}},
 		{strings.repeat("|", 100, context.temp_allocator), {}},
 		{strings.concatenate({"a", strings.repeat("*", 100, context.temp_allocator)}, context.temp_allocator), {}},
+		{`(?i)[\x{0}-\x{ffff}]`, {}},
+		{strings.concatenate({"(?i)", strings.repeat("\u00df", 60, context.temp_allocator)}, context.temp_allocator), {}},
+		{strings.concatenate({"(?i)", strings.repeat("ss", 60, context.temp_allocator)}, context.temp_allocator), {}},
 	}
 	for p in patterns {
 		syntax, flags := split(p.mode)

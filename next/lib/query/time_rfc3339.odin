@@ -2,6 +2,7 @@ package query
 
 import "core:math"
 import "core:strconv"
+import "stury:lib/base/spell"
 
 // RFC 3339 date-times: `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm|-hh:mm)` and seconds since the Unix epoch.
 
@@ -24,67 +25,17 @@ rfc3339_seconds :: proc(h: ^Heap, text: Value) -> (res: Value, status: Status) {
 
 @(private = "file")
 read_rfc3339 :: proc(s: string) -> (secs: i64, fraction: f64, ok: bool) {
-	digits :: proc(s: string, at, n: int) -> (v: i64, ok: bool) {
-		if at + n > len(s) {
-			return 0, false
-		}
-		for b in transmute([]u8)s[at:at + n] {
-			if b < '0' || b > '9' {
-				return 0, false
-			}
-			v = v * 10 + i64(b - '0')
-		}
-		return v, true
-	}
-	if len(s) < 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' && s[10] != 't' || s[13] != ':' || s[16] != ':' {
+	if len(s) < 20 || s[10] == ' ' {
 		return
 	}
-	year := digits(s, 0, 4) or_return
-	month := digits(s, 5, 2) or_return
-	day := digits(s, 8, 2) or_return
-	hour := digits(s, 11, 2) or_return
-	minute := digits(s, 14, 2) or_return
-	second := digits(s, 17, 2) or_return
-	at := 19
-	if s[at] == '.' {
-		end := at + 1
-		for end < len(s) && '0' <= s[end] && s[end] <= '9' {
-			end += 1
-		}
-		if end == at + 1 {
-			return
-		}
-		fraction, _ = strconv.parse_f64(s[at:end])
-		at = end
-	}
-	offset: i64
-	switch {
-	case at + 1 == len(s) && (s[at] == 'Z' || s[at] == 'z'):
-	case at + 6 == len(s) && (s[at] == '+' || s[at] == '-') && s[at + 3] == ':':
-		oh := digits(s, at + 1, 2) or_return
-		om := digits(s, at + 4, 2) or_return
-		if oh > 23 || om > 59 {
-			return
-		}
-		offset = oh * 60 + om
-		if s[at] == '-' {
-			offset = -offset
-		}
-	case:
+	secs, _, ok = spell.date_time_utc(s)
+	if !ok {
 		return
 	}
-	days_in_month := [12]i64{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
-	if month < 1 || month > 12 || day < 1 || day > days_in_month[month - 1] + i64(month == 2 && is_leap_year(year)) {
-		return
+	if s[19] == '.' {
+		end := len(s) - (1 if s[len(s) - 1] == 'Z' || s[len(s) - 1] == 'z' else 6)
+		fraction, _ = strconv.parse_f64(s[19:end])
 	}
-	if hour > 23 || minute > 59 || second > 60 {
-		return
-	}
-	// A leap second is the last of a UTC day.
-	if second == 60 && math.floor_mod(hour * 60 + minute - offset, 1440) != 1439 {
-		return
-	}
-	secs = days_from_civil(year, month, day) * DAY + hour * 3600 + minute * 60 + second - offset * 60
 	return secs, fraction, true
 }
 

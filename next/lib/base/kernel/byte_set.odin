@@ -1,36 +1,25 @@
-// `intrinsics` and `simd` are used only in SIMD helpers skipped on scalar WebAssembly (`SCALAR_WASM`).
+// `intrinsics` and `simd` are used only in SIMD helpers skipped when `NO_SIMD` is true.
 #+vet !unused-imports
 package kernel
 
 import "base:intrinsics"
 import "core:simd"
 
-// A set of bytes, tested a register at a time. A byte is in the set when its low nibble's bit is set in the row of its
-// high nibble: `low[h]` holds the bits of low nibbles 0 to 7 of the members whose high nibble is `h`, and `high[h]`
-// those of 8 to 15. Any set of bytes has that form, at three table lookups a register. A set whose 16 rows hold at most
-// 8 distinct non-empty sets of low nibbles has the bucket form too, at two lookups: each distinct row is a bucket,
-// `hi_tbl[h]` holds the bit of the bucket of the row of high nibble `h`, and `lo_tbl[l]` the bits of the buckets that
-// hold low nibble `l`. It is the `Nibble_Table` of the classes, exact only within that limit, so any other set keeps
-// the general form. The two forms share one pair of vectors, with `buckets` selecting which pair is live.
+// A set of the 256 byte values, laid out for SIMD scans. A row is the low nibbles present under one high nibble.
+// - `buckets == true` (at most 8 distinct non-empty rows): 2 lookups per register (`low[l] & high[h]`).
+// - `buckets == false` (any set): 3 lookups per register (`low[h]` holds low nibbles 0..7, `high[h]` 8..15).
 Byte_Set :: struct {
-	using _: struct #raw_union {
-		using _: struct {
-			low, high: V,
-		},
-		using _: struct {
-			lo_tbl, hi_tbl: V, // the bucket form, when `buckets`
-		},
-	},
-	buckets: bool,
+	low, high: V,
+	buckets:   bool,
 }
 #assert(size_of(Byte_Set) == 48)
 
-// The set of the bytes whose bit is set in `members`: bit `b % 64` of word `b / 64` stands for byte `b`.
+// Builds a `Byte_Set` from a 256-bit bitmap where bit `b % 64` of `members[b / 64]` represents byte `b`.
 @(require_results)
 byte_set :: proc "contextless" (members: [4]u64) -> (t: Byte_Set) {
 	rows: [8]u16
 	n := 0
-	lo, hi: [16]u8
+	hi: [16]u8
 	for h in 0 ..< 16 {
 		row := u16(members[h / 4] >> uint(h % 4 * 16))
 		if row == 0 {
@@ -55,6 +44,7 @@ byte_set :: proc "contextless" (members: [4]u64) -> (t: Byte_Set) {
 		}
 		hi[h] = 1 << uint(k)
 	}
+	lo: [16]u8
 	for k in 0 ..< n {
 		for l in 0 ..< 16 {
 			if rows[k] >> uint(l) & 1 != 0 {
@@ -62,21 +52,14 @@ byte_set :: proc "contextless" (members: [4]u64) -> (t: Byte_Set) {
 			}
 		}
 	}
-	t.lo_tbl, t.hi_tbl, t.buckets = transmute(V)lo, transmute(V)hi, true
+	t.low, t.high, t.buckets = transmute(V)lo, transmute(V)hi, true
 	return
 }
 
-// The index of the first byte of `src` that is in `t`, or -1.
-@(require_results)
-index_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
-	return find_set(src, t)
-}
-
-// The first index of `src` whose byte is in `t`, or -1. The bucket form is chosen once, outside the loop.
+// Scans `src` for the first byte in `t`, hoisting the bucket-vs-general branch outside the loop.
 @(private)
 set_loop :: #force_inline proc "contextless" ($T: Tier, src: []u8, t: Byte_Set) -> int {
-	when SCALAR_WASM {
-		// Both `#raw_union` forms occupy the same two 16-byte tables (`low`/`lo_tbl` and `high`/`hi_tbl`).
+	when NO_SIMD {
 		lo := transmute([16]u8)t.low
 		hi := transmute([16]u8)t.high
 		if t.buckets {
@@ -103,12 +86,12 @@ set_loop :: #force_inline proc "contextless" ($T: Tier, src: []u8, t: Byte_Set) 
 	}
 }
 
-when !SCALAR_WASM {
-	// Bit k of lane j is set for k = j mod 8: the bit a low nibble stands for within its half row.
+when !NO_SIMD {
+	// Lane j holds `1 << (j % 8)`, mapping a low nibble to its bit inside a half-row.
 	@(private = "file", rodata)
 	NIBBLE_BITS := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
 
-	// Nonzero in each lane of `w` that is in `t`.
+	// Returns non-zero in each lane of `w` that belongs to `t`.
 	@(private = "file")
 	in_set_reg :: #force_inline proc "contextless" (
 		$T: Tier,
@@ -118,7 +101,7 @@ when !SCALAR_WASM {
 	) -> #simd[VECTOR_BYTES[T]]u8 {
 		U :: #simd[VECTOR_BYTES[T]]u8
 		when BUCKETS {
-			return simd.bit_and(lookup(T, t.lo_tbl, simd.bit_and(w, U(0x0f))), lookup(T, t.hi_tbl, simd.shr(w, U(4))))
+			return simd.bit_and(lookup(T, t.low, simd.bit_and(w, U(0x0f))), lookup(T, t.high, simd.shr(w, U(4))))
 		} else {
 			low := simd.bit_and(w, U(0x0f))
 			high := simd.shr(w, U(4))
@@ -129,7 +112,6 @@ when !SCALAR_WASM {
 		}
 	}
 
-	// Nonzero in each lane of `b` that is in `t`, looked up one register of the tier at a time.
 	@(private = "file")
 	in_set :: #force_inline proc "contextless" (
 		$T: Tier,
@@ -146,7 +128,6 @@ when !SCALAR_WASM {
 		return m
 	}
 
-	// Whole blocks of 64 bytes, then a short tail in one register or a padded block whose zero bytes are not counted.
 	@(private = "file")
 	set_blocks :: #force_inline proc "contextless" ($T: Tier, src: []u8, t: Byte_Set, $BUCKETS: bool) -> int {
 		N :: VECTOR_BYTES[T]
@@ -154,8 +135,8 @@ when !SCALAR_WASM {
 		full := len(src) &~ 63
 		for lo := 0; lo < full; lo += 64 {
 			m := in_set(T, load(raw_data(src)[lo:]), t, BUCKETS)
-			acc: U
-			#unroll for i in 0 ..< 64 / N {
+			acc := m[0]
+			#unroll for i in 1 ..< 64 / N {
 				acc = simd.bit_or(acc, m[i])
 			}
 			if !all_zero(acc) {
@@ -164,18 +145,14 @@ when !SCALAR_WASM {
 		}
 		left := len(src) & 63
 		if 0 < left && left < 16 {
-			// A short tail is one register, not a block of four.
 			if v, live, ok := head16(raw_data(src)[full:], left); ok {
 				hit := simd.bit_and(simd.lanes_ne(in_set_reg(Tier(0), v, t, BUCKETS), V(0)), live)
-				if any_lane16(hit) {
-					return full + int(first_lane16(hit))
-				}
-				return -1
+				return full + int(first_lane16(hit)) if any_lane16(hit) else -1
 			}
 		}
 		if left > 0 {
 			m := in_set(T, load_padded(src, full), t, BUCKETS)
-			bits := member_bits(T, m) & (u64(1) << uint(left) - 1) // a padded block's zero bytes may be members
+			bits := member_bits(T, m) & (u64(1) << uint(left) - 1) // mask off zero-padding in case 0x00 is in `t`
 			if bits != 0 {
 				return full + int(intrinsics.count_trailing_zeros(bits))
 			}
@@ -183,7 +160,6 @@ when !SCALAR_WASM {
 		return -1
 	}
 
-	// A bit for each byte of a block that `in_set` found in the set.
 	@(private = "file")
 	member_bits :: #force_inline proc "contextless" (
 		$T: Tier,

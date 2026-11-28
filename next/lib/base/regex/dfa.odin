@@ -42,6 +42,9 @@ Dfa :: struct {
 	starts:    [CLASSES]u32, // the row a search starts in, by the class of the character before its start
 	final:     u8, // the class of a newline that ends the text
 	anchored:  bool, // a start row is read only where a search starts, so a skip tests that byte and does not scan on
+	// For a program with no loop except Reps: its `splits` two-way choices (packed in the 2-byte pad before `head`)
+	// and `reps` bound a backtracker's retries at one start by the text left. -1 for a program with a loop or >= 64 splits.
+	splits:    i16,
 	head:      ^Search_Opt,
 	ascii:     [128]u8, // each ASCII character's symbol
 	bounds:    []rune, // the first of each run of non-ASCII characters that share a symbol, from 0x80
@@ -57,10 +60,9 @@ Dfa :: struct {
 	// character it reads. `last_starts` is indexed by the class of the character after the end. Nil when `first` is.
 	last:        []u32,
 	last_starts: [CLASSES]u32,
-	// For a program with no loop except Reps: its `splits` two-way choices and its Reps' counts bound a backtracker's
-	// retries at one start by the text left. -1 for a program with a loop.
-	splits: i32,
-	reps:   []i32, // each Rep's maximum count, -1 for unbounded
+	// Largest `left <= max(i32)` for which `retries_bounded(d, left, MAX_RETRIES)` holds, or -1 if none.
+	safe_left:   i32,
+	reps:        []i32, // each Rep's maximum count, -1 for unbounded
 }
 
 #assert(size_of(int) != 8 || size_of(Dfa) == 328)

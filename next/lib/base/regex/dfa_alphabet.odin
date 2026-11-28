@@ -353,7 +353,7 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 			}
 		}
 	}
-	slice.sort(edges[:])
+	sort_runs(edges[:])
 	runs := make([dynamic]rune)
 	run_syms := make([dynamic]u8)
 	slice.zero(accepting)

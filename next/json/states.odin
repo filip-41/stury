@@ -316,7 +316,7 @@ st_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 		q, ok, utf8_tail = string_escaped_scan(w.resume, end, '"', true)
 	}
 	if !ok {
-		when !SCALAR_WASM {
+		when !NO_SIMD {
 			if utf8_tail {
 				return #must_tail st_string_escaped_utf8(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
 			}
@@ -341,7 +341,7 @@ st_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 @(private = "file", enable_target_feature = STATE_FEATURES)
 st_string_escaped_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	when !SCALAR_WASM {
+	when !NO_SIMD {
 		q, ok := string_escaped_utf8(w.resume)
 		if !ok {
 			return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
@@ -810,7 +810,7 @@ st_skip_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, 
 		q, ok, utf8_tail = string_escaped_scan(w.resume, end, '"', true)
 	}
 	if !ok {
-		when !SCALAR_WASM {
+		when !NO_SIMD {
 			if utf8_tail {
 				return #must_tail st_skip_string_escaped_utf8(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
 			}
@@ -827,7 +827,7 @@ st_skip_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, 
 @(private = "file", enable_target_feature = STATE_FEATURES)
 st_skip_string_escaped_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	when !SCALAR_WASM {
+	when !NO_SIMD {
 		q, ok := string_escaped_utf8(w.resume)
 		if !ok {
 			return #must_tail st_skip_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)

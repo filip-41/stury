@@ -340,6 +340,95 @@ folds_out_of_ascii :: proc(cls: ^Class) -> bool {
 	return false
 }
 
+// Sorts `keys` in place. Uses insertion sort for short slices and linear bottom-up run merging when the input
+// consists of a small number of already-ascending runs (such as concatenated Unicode property ranges), falling back
+// to `slice.sort` on general inputs or if scratch allocation fails.
+sort_runs :: proc(keys: []$T) {
+	n := len(keys)
+	if n <= 1 {
+		return
+	}
+	if n <= 32 {
+		for i in 1 ..< n {
+			x, j := keys[i], i
+			for j > 0 && keys[j - 1] > x {
+				keys[j] = keys[j - 1]
+				j -= 1
+			}
+			keys[j] = x
+		}
+		return
+	}
+	MAX_RUNS :: 64
+	bounds: [MAX_RUNS + 1]int
+	runs := 0
+	bounds[0] = 0
+	for i := 1; i < n; i += 1 {
+		if keys[i] < keys[i - 1] {
+			runs += 1
+			if runs == MAX_RUNS {
+				slice.sort(keys)
+				return
+			}
+			bounds[runs] = i
+		}
+	}
+	if runs == 0 {
+		return
+	}
+	runs += 1
+	bounds[runs] = n
+	tmp, alloc_err := make([]T, n)
+	if alloc_err != nil || len(tmp) != n {
+		slice.sort(keys)
+		return
+	}
+	defer delete(tmp)
+	src, dst := keys, tmp
+	for runs > 1 {
+		next := 0
+		for r := 0; r < runs; r += 2 {
+			lo := bounds[r]
+			if r + 1 == runs {
+				copy(dst[lo:n], src[lo:n])
+				bounds[next] = lo
+				next += 1
+				break
+			}
+			mid, hi := bounds[r + 1], bounds[r + 2]
+			i, j, out := lo, mid, lo
+			for i < mid && j < hi {
+				if src[i] <= src[j] {
+					dst[out] = src[i]
+					i += 1
+				} else {
+					dst[out] = src[j]
+					j += 1
+				}
+				out += 1
+			}
+			for i < mid {
+				dst[out] = src[i]
+				i += 1
+				out += 1
+			}
+			for j < hi {
+				dst[out] = src[j]
+				j += 1
+				out += 1
+			}
+			bounds[next] = lo
+			next += 1
+		}
+		bounds[next] = n
+		runs = next
+		src, dst = dst, src
+	}
+	if raw_data(src) != raw_data(keys) {
+		copy(keys, src)
+	}
+}
+
 // Sorts `runs` and joins the runs that overlap or touch, in place. Returns the shortened slice.
 merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 	keys := make([]u64, len(runs))
@@ -349,7 +438,7 @@ merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 	for g, i in runs {
 		keys[i] = u64(g[0]) << 32 | u64(g[1])
 	}
-	slice.sort(keys)
+	sort_runs(keys)
 	for k, i in keys {
 		runs[i] = {rune(k >> 32), rune(u32(k))}
 	}

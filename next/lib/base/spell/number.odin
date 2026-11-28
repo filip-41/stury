@@ -48,7 +48,6 @@ POW10_F64 := [23]f64{
 	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 }
 
-// A lexed decimal.
 @(private = "file")
 Number_Lex :: struct {
 	int_at, int_digits:   u64,
@@ -462,11 +461,8 @@ wide_double :: #force_no_inline proc "contextless" (text: []u8) -> f64 {
 		}
 		buf[w] = 'e'
 		w += 1
-		ebuf: [24]u8 = ---
+		w += put_i64(&buf[w], order - i64(sig))
 		context = runtime.default_context()
-		exp_s := strconv.write_int(ebuf[:], order - i64(sig), 10)
-		copy(buf[w:], exp_s)
-		w += len(exp_s)
 		v, ok := strconv.parse_f64(string(buf[:w]))
 		if ok || transmute(u64)v & F64_INF_BITS == F64_INF_BITS {
 			return v
@@ -490,12 +486,15 @@ wide_double :: #force_no_inline proc "contextless" (text: []u8) -> f64 {
 }
 
 // The shortest decimal text of finite `f` that reads back as `f` as binary64, in jq's layout: plain for a decimal
-// point of 0.0001 to 10^15 past the digits and an exponent of two digits at least otherwise, with `.0` on whole
-// numbers. NaN and infinities have empty text. Caller guarantees `buf` holds at least 32 bytes.
-@(cold)
+// point of 0.0001 to 10^15 past the digits and an exponent of at least two digits otherwise, with `.0` on whole
+// numbers. NaN and infinities have empty text. Returns `("", false)` when `len(buf) < 35`.
+@(cold, require_results)
 float64_text :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) #no_bounds_check {
 	if f - f != 0 {
 		return "", true
+	}
+	if len(buf) < 35 {
+		return "", false
 	}
 	bits := transmute(u64)f
 	tmp: [24]u8 = ---

@@ -21,7 +21,7 @@ digit_fold :: #force_inline proc "contextless" (p, end: [^]u8, mant: ^u64, room:
 			if nd != 0 {
 				tz := intrinsics.count_trailing_zeros(nd)
 				k := tz >> 3
-				// `tz = 8*k + 7` (`k` in `0..7`), so `~tz & 0x38 = (7 - k) * 8` in `0..56`; splitting `+ 8` keeps both shifts `< 64`.
+				// `tz = 8*k + 7` (`k` in `0..7`), so `~tz & 0x38 = (7 - k) * 8` in `0..56`. Splitting `+ 8` keeps both shifts `< 64`.
 				m = m * POW10_U64[k] + digits8_value((w << (~tz & 0x38)) << 8)
 				q = q[k:]
 				break run
@@ -56,7 +56,7 @@ non_digit_bytes :: #force_inline proc "contextless" (w: u64) -> u64 {
 FOLD_WORDS_FROM :: 24
 
 // The value of the `k` digits ending at `end`, read one at a time below `FOLD_WORDS_FROM`.
-// Caller guarantees `k <= end <= u64(len(src))`, `k <= 24` (exact in `u64` for `k <= 19`; 20..24 wrap mod `2^64`),
+// Caller guarantees `k <= end <= u64(len(src))`, `k <= 24` (exact in `u64` for `k <= 19`, 20..24 wrap mod `2^64`),
 // and `src[end - k : end]` are ASCII digits `'0'..'9'`.
 @(private, require_results)
 fold_digits_end :: #force_inline proc "contextless" (src: []u8, end, k: u64) -> u64 #no_bounds_check {
@@ -72,7 +72,7 @@ fold_digits_end :: #force_inline proc "contextless" (src: []u8, end, k: u64) -> 
 }
 
 // The value of the `k` digits ending at `end`, from 8-byte loads ending there masked to the run.
-// Caller guarantees `end >= FOLD_WORDS_FROM`, `k <= 24` (exact in `u64` for `k <= 19`; 20..24 wrap mod `2^64`),
+// Caller guarantees `end >= FOLD_WORDS_FROM`, `k <= 24` (exact in `u64` for `k <= 19`, 20..24 wrap mod `2^64`),
 // `base[end - 24 : end]` is readable, and `base[end - k : end]` are ASCII digits `'0'..'9'`.
 @(private, require_results)
 fold_digits_end_words :: #force_inline proc "contextless" (base: [^]u8, end, k: u64) -> u64 #no_bounds_check {

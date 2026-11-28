@@ -1,18 +1,23 @@
-// Package regex is the engine behind jq's `test`, `match`, `sub` and the like, in Oniguruma's syntax, and behind a
-// schema's `pattern`, in ECMA-262's (`Flags.ecma`). A pattern passes through these files in order:
-// - parse.odin (`parse`): source to a tree of Nodes (tree.odin), with Oniguruma's error messages. It uses escape.odin,
-//   class.odin, callout.odin and refs.odin.
-// - call.odin (`check_calls`): checks \g<...> calls for endless recursion.
-// - look_behind.odin: makes a look-behind a fixed length.
-// - compile.odin (`compile`): the tree to a Regex holding a program of Insts (program.odin).
-// - optimize.odin: Oniguruma's search optimizer and the literals a search can skip by.
-// - dfa.odin, dfa_build.odin and dfa_alphabet.odin: automata that answer in one pass whether and where a program
-//   matches.
-// - match.odin (`search`): the backtracking matcher over the program, with visited.odin for the linear search. It
-//   reads \X clusters through grapheme.odin. counting.odin answers whether an ECMA program with counted repeats
-//   matches, where the automata do not.
-// sample.odin draws a text a pattern matches. unicode.odin and fold.odin supply character classes and case folds,
-// from the generated unicode_tables.odin.
+// Package regex is stury's freestanding regular expression engine. It supports Oniguruma syntax for jq, ECMA-262
+// (`u` flag) for JSON Schema (`Syntax.Ecma`), and RFC 9485 I-Regexp for JSONPath (`Syntax.I_Regexp` and
+// `Syntax.I_Regexp_Anchored`), plus direct Unicode property queries via `in_property`.
+//
+// A pattern passes through these stages in order:
+// - iregexp.odin (`translate_iregexp`): validates RFC 9485 I-Regexp and rewrites it to Oniguruma syntax.
+// - parse.odin (`parse`): parses source into a tree of Nodes (tree.odin) using escape.odin, class.odin, group.odin,
+//   callout.odin, and refs.odin, reproducing Oniguruma's error messages.
+// - call.odin (`check_calls`): checks `\g<...>` subroutine calls for endless recursion.
+// - look_behind.odin: tunes look-behinds to fixed character lengths.
+// - compile.odin (`compile`) and emit.odin: lowers the tree to bytecode (program.odin), catching OOM via gate.odin.
+// - optimize.odin and skip.odin: finds literal/byte-set start hints and runs SIMD prefiltering.
+// - dfa.odin, dfa_alphabet.odin, dfa_nfa.odin, and dfa_build.odin: builds and runs one-pass automata for matching
+//   and span extraction.
+// - search.odin (`search`), match.odin, and match_ops.odin: dispatches searches across the DFAs, the ECMA counting
+//   automaton (counting.odin), the linear visited-set matcher (visited.odin), and the full backtracking VM (with
+//   `\X` clusters in grapheme.odin).
+//
+// sample.odin generates matching strings for ECMA patterns. unicode.odin and fold.odin supply character properties
+// and case folds backed by the generated tables in unicode_tables.odin.
 //
 // The package reaches no OS and keeps no state of its own: every allocation comes from an allocator the caller passes
 // (`compile`, `refusal`, `sample`, `scratch_make`), and a failed allocation comes back as an `Error` of kind `.Memory`.
@@ -30,15 +35,18 @@ MAX_BYTES :: 1 << 28 when size_of(int) == 8 else 1 << 26
 @(private)
 MEMORY_ERROR :: "fail to memory allocation"
 
-// The grammar of a pattern: Oniguruma's, as jq reads it, or ECMA-262's with the `u` flag, as a JSON Schema `pattern`.
+// The grammar of a pattern: Oniguruma's (as jq reads it), ECMA-262's with the `u` flag (as a JSON Schema `pattern`),
+// or RFC 9485 I-Regexp (unanchored for JSONPath `search`, or anchored to the whole string for JSONPath `match`).
 Syntax :: enum u8 {
 	Oniguruma,
 	Ecma,
+	I_Regexp,
+	I_Regexp_Anchored,
 }
 
 // The pattern's options under Oniguruma's syntax: jq's `i`, `x` and `s` flags. `longest` and `not_empty` change only
 // the search: ONIG_OPTION_FIND_LONGEST takes the longest match of all, not the first, and ONIG_OPTION_FIND_NOT_EMPTY
-// takes no empty match. ECMA-262's syntax takes none, and `compile` refuses them with it.
+// takes no empty match. ECMA-262 and I-Regexp take no flags, and `compile` refuses them.
 Flags :: struct {
 	fold, extend, dotall, multiline, longest, not_empty: bool,
 }

@@ -165,7 +165,7 @@ cbor_pad_live :: #force_inline proc "contextless" (live, v: CBOR_V) -> CBOR_V {
 
 @(private)
 cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
-	when (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("simd128") {
+	when kernel.NO_SIMD {
 		if len(s) == 0 {
 			p[0] = 0x60
 			return 1

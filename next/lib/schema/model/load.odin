@@ -167,7 +167,7 @@ emit_leaf_fails :: proc(leaf: ^rules.Leaf, fails: bit_set[rules.Error_Kind; u64]
 @(private)
 fmt_bound :: proc "contextless" (buf: []u8, pfx: string, v: i64, noun: string, unsigned: bool) -> string #no_bounds_check {
 	pos := len(pfx); copy(buf, pfx)
-	pos += dump_put_u64(raw_data(buf[pos:]), u64(v)) if unsigned else dump_put_i64(raw_data(buf[pos:]), v)
+	pos += spell.put_u64(raw_data(buf[pos:]), u64(v)) if unsigned else spell.put_i64(raw_data(buf[pos:]), v)
 	if len(noun) > 0 { copy(buf[pos:], noun); pos += len(noun); if v != 1 { buf[pos] = 's'; pos += 1 } }
 	return string(buf[:pos])
 }

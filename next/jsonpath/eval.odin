@@ -909,6 +909,20 @@ run_dynamic_regex :: proc(m: ^Machine, str_val, pat_val: query.Value, anchored: 
 	return run_regex(m, re, str_val)
 }
 
+@(private)
+compile_iregexp :: proc(pat: string, anchored: bool, allocator, scratch: mem.Allocator) -> (re: ^regex.Regex, state: Compiled_Pattern_State, oom: bool) {
+	syntax: regex.Syntax = .I_Regexp_Anchored if anchored else .I_Regexp
+	compiled, err := regex.compile(pat, syntax, {}, allocator, scratch, automaton = true, spans = false)
+	if err.kind != .None {
+		return nil, .Invalid, err.kind == .Memory
+	}
+	ptr, alloc_err := new_clone(compiled, allocator)
+	if alloc_err != nil {
+		return nil, .Invalid, true
+	}
+	return ptr, .Valid, false
+}
+
 @(private = "file")
 dyn_regex_destroy :: proc(c: ^Dyn_Regex_Cache) {
 	if c.ready {

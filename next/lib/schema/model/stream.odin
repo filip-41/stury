@@ -675,15 +675,12 @@ stream_store_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, kin
 }
 
 @(private)
-stream_copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check { kernel.copy_short(dst, src, n) }
-
-@(private)
 stream_alloc_str :: #force_inline proc "contextless" (h: ^Stream_Loader, dest: uintptr, src: [^]u8, n: int) -> bool #no_bounds_check {
 	if h.allocator.procedure == mem.arena_allocator_proc {
 		ar := (^mem.Arena)(h.allocator.data); off := ar.offset
 		if off <= len(ar.data) && n <= len(ar.data) - off {
 			p := raw_data(ar.data)[off:]; ar.offset = off + n; if ar.offset > ar.peak_used { ar.peak_used = ar.offset }
-			stream_copy_short(p, src, n); (^runtime.Raw_String)(dest)^ = {p, n}; h.wrote_alloc = true; return true
+			kernel.copy_short(p, src, n); (^runtime.Raw_String)(dest)^ = {p, n}; h.wrote_alloc = true; return true
 		}
 	}
 	return stream_alloc_str_slow(h, dest, src, n)
@@ -694,7 +691,7 @@ stream_alloc_str_slow :: #force_no_inline proc "contextless" (h: ^Stream_Loader,
 	context = h.ctx
 	raw, err := h.allocator.procedure(h.allocator.data, .Alloc_Non_Zeroed, n, 1, nil, 0)
 	if err != nil || len(raw) < n || raw_data(raw) == nil { h.oom = true; return false }
-	stream_copy_short(raw_data(raw), src, n); (^runtime.Raw_String)(dest)^ = {raw_data(raw), n}; h.wrote_alloc = true; return true
+	kernel.copy_short(raw_data(raw), src, n); (^runtime.Raw_String)(dest)^ = {raw_data(raw), n}; h.wrote_alloc = true; return true
 }
 
 @(private, cold)

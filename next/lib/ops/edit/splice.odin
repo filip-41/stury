@@ -476,11 +476,6 @@ format_float_str :: proc(f: f64, buf: []u8) -> string {
 	return strconv.write_float(buf, f, 'g', -1, 64, {})
 }
 
-@(private)
-has_utf8_bom :: #force_inline proc "contextless" (b: []u8) -> bool {
-	return len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF
-}
-
 @(private = "file")
 is_simple_ascii_quoted :: proc "contextless" (frag: []u8, hi_excl: u8) -> bool {
 	if len(frag) < 2 || frag[len(frag) - 1] != '"' {
@@ -552,7 +547,7 @@ is_simple_xml_text :: proc "contextless" (frag: []u8) -> bool {
 
 @(private)
 is_simple_dsv_cell :: proc "contextless" (frag: []u8, delim, comment: u8, at_start: bool) -> bool {
-	if (at_start && has_utf8_bom(frag)) || (comment != 0 && len(frag) > 0 && frag[0] == comment) {
+	if (at_start && spell.bom_length(frag) != 0) || (comment != 0 && len(frag) > 0 && frag[0] == comment) {
 		return false
 	}
 	for b in frag {

@@ -240,9 +240,6 @@ JSON_MID_MAX :: write.ROOM_MAX - 18
 @(private)
 JSON_SEGMENT :: 512
 
-@(private)
-JSON_SCALAR_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("simd128")
-
 // Whether any lane in `v` needs escaping (`< 0x20`, `"`, `\`) or is non-ASCII (`>= 0x80`).
 @(private)
 json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
@@ -252,7 +249,7 @@ json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
 // Writes `s` directly at `p` (caller guarantees >= 64 B free) when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
 @(private)
 fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
-	when JSON_SCALAR_WASM {
+	when NO_SIMD {
 		return 0
 	} else {
 		n := len(s)
@@ -296,7 +293,7 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 @(private)
 put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII: bool) -> bool #no_bounds_check {
 	i := 0
-	when !JSON_SCALAR_WASM {
+	when !NO_SIMD {
 		n := len(s)
 		src := raw_data(s)
 		if n >= 16 && n <= JSON_MID_MAX && src[0] < 0x80 {
@@ -321,14 +318,14 @@ put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII
 			}
 		}
 	}
-	when !ASCII && !JSON_SCALAR_WASM && ODIN_ENDIAN == .Little {
+	when !ASCII && !NO_SIMD && ODIN_ENDIAN == .Little {
 		return put_string_mixed(out, s, i)
 	} else {
 		return put_string_slow(out, s, i, ASCII)
 	}
 }
 
-when !JSON_SCALAR_WASM && ODIN_ENDIAN == .Little {
+when !NO_SIMD && ODIN_ENDIAN == .Little {
 	// Writes escaped and/or non-ASCII strings in 16-byte SIMD blocks using `MODEL_ESC_SEQ`, validating UTF-8 inline
 	// via `kernel.utf8_window` on already-loaded vectors with no second scan pass.
 	@(private, enable_target_feature = STATE_FEATURES)

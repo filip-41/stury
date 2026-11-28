@@ -133,7 +133,7 @@ parse_callout :: proc(p: ^Parser) -> ^Node {
 			return fail(p, "invalid callout arg")
 		}
 		if nargs == at + 1 {
-			c.type, _ = utf8.decode_rune(transmute([]byte)args[at])
+			c.type, _ = utf8.decode_rune_in_string(args[at])
 		}
 	case "CMP":
 		c.kind = .Cmp

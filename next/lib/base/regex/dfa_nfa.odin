@@ -12,11 +12,13 @@ DFA_MAX_LOOKS :: 8 // leading look-aheads, each a component of the product's sta
 // The atom of an item that is the program's Match, which no character test accepts.
 MATCH_ITEM :: -1
 
+@(private = "file")
 Item :: struct {
 	pc, k, atom: i32, // instruction, Rep count or Str char index, and atom id or MATCH_ITEM
 }
 
 // A look-ahead the program begins with. The product runs an automaton of its body from the text's start.
+@(private = "file")
 Leading_Look :: struct {
 	body:     i32, // the body's first instruction
 	negative: bool,
@@ -275,16 +277,12 @@ closure_of :: proc(b: ^Builder, pc, before, after: int) -> ([]u32, bool) {
 			// An empty iteration that Check ends or fails is a path the loop's exit already takes.
 			append(&b.todo, at + 1)
 		case .Rep:
-			if ins.b != 0 {
-				take(b, &set, b.base[at])
-			}
+			take(b, &set, b.base[at])
 			if ins.a == 0 {
 				append(&b.todo, at + 2)
 			}
 		case .Rep_Lazy:
-			if ins.b != 0 {
-				append(&b.todo, len(insts) + at)
-			}
+			append(&b.todo, len(insts) + at)
 			if ins.a == 0 {
 				append(&b.todo, at + 2)
 			}

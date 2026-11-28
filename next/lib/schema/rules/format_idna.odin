@@ -1,5 +1,7 @@
 package rules
 
+import "stury:lib/base/regex"
+
 @(private) Derived  :: enum u8 { Disallowed, Pvalid, Context_J, Context_O }
 @(private) Joining  :: enum u8 { U, L, R, D, T, C }
 @(private) Bidi     :: enum u8 { L, R, AL, AN, EN, ES, CS, ET, ON, BN, NSM }
@@ -50,7 +52,9 @@ map_code_point :: proc "contextless" (r: rune, out: ^[MAX_MAPPED]rune) -> (n: in
 @(private)
 has_cjk_script :: proc "contextless" (cps: []rune) -> bool {
 	for r in cps {
-		if in_idna_prop(.Hiragana, r) || in_idna_prop(.Katakana, r) || in_idna_prop(.Han, r) { return true }
+		if r >= 0x80 && (regex.in_property("Hiragana", r) || regex.in_property("Katakana", r) || regex.in_property("Han", r)) {
+			return true
+		}
 	}
 	return false
 }
@@ -71,8 +75,8 @@ in_context :: proc "contextless" (cps: []rune, i: int) -> bool {
 	after := cps[i + 1] if i + 1 < len(cps) else rune(0)
 	switch cps[i] {
 	case 0xB7:           return before == 'l' && after == 'l'
-	case 0x375:          return in_idna_prop(.Greek, after)
-	case 0x5F3, 0x5F4:   return in_idna_prop(.Hebrew, before)
+	case 0x375:          return after >= 0x80 && regex.in_property("Greek", after)
+	case 0x5F3, 0x5F4:   return before >= 0x80 && regex.in_property("Hebrew", before)
 	case 0x30FB:         return has_cjk_script(cps)
 	case 0x200D:         return properties_of(before).virama
 	case 0x200C:         return properties_of(before).virama || joins_across(cps, i)
@@ -91,7 +95,7 @@ any_between :: proc "contextless" (cps: []rune, lo, hi: rune) -> bool {
 @(private)
 ulabel_valid :: proc "contextless" (cps: []rune, bidi: bool) -> (rtl, ok: bool) {
 	n := len(cps)
-	if n == 0 || cps[0] == '-' || cps[n - 1] == '-' || in_idna_prop(.Mark, cps[0]) { return }
+	if n == 0 || cps[0] == '-' || cps[n - 1] == '-' || (cps[0] >= 0x80 && regex.in_property("Mark", cps[0])) { return }
 	for r, i in cps {
 		p := properties_of(r)
 		switch p.derived {

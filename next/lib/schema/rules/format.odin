@@ -59,18 +59,9 @@ format_valid :: proc(f: String_Format, s: string, scratch := context.allocator) 
 	case .Uuid:                  return uuid_valid(s)
 	case .Json_Pointer:          return pointer_valid(s)
 	case .Relative_Json_Pointer: return relative_pointer_valid(s)
-	case .Regex:                 return regex_format_valid(s, scratch)
+	case .Regex:                 return regex.refusal(s, .Ecma, {}, mem.nil_allocator(), scratch).kind == .None
 	}
 	return true
-}
-
-@(private = "file")
-regex_format_valid :: proc(s: string, scratch: mem.Allocator) -> bool {
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, scratch, scratch, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&arena)
-	_, err := regex.compile(s, .Ecma, {}, mem.dynamic_arena_allocator(&arena), scratch, automaton = false)
-	return err.kind == .None
 }
 
 @(private)

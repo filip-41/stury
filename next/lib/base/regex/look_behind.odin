@@ -51,7 +51,11 @@ tune_behind :: proc(body: ^Node, negative: bool) -> (^Node, string) {
 	// Oniguruma tunes the body before checking it, so a look-behind inside the body is measured here too, and one of no
 	// fixed length fails.
 	if least, sure := min_length(out); least == 0 && sure && !keeps {
-		return new_node(.Empty), ""
+		empty := new_node(.Empty)
+		if empty == nil {
+			return body, MEMORY_ERROR
+		}
+		return empty, ""
 	}
 	return out, ""
 }
@@ -123,6 +127,9 @@ reduce_branch :: proc(n: ^Node) -> (^Node, bool) {
 		return n, false
 	}
 	cat := new(Node)
+	if cat == nil {
+		return n, true
+	}
 	cat^ = n^
 	cat.kids = make([dynamic]^Node, 0, len(n.kids) - i + 1)
 	if lead != nil {
@@ -241,7 +248,15 @@ folded_string :: proc(n: ^Node) -> bool {
 		return false
 	}
 	for x in n.class.ranges {
-		for r in x[0] ..= x[1] {
+		if x[1] < 0 {
+			continue
+		}
+		idx, _ := slice.binary_search_by(FOLDS, u64(u32(max(x[0], 0))), fold_order)
+		for ; idx < len(FOLDS); idx += 1 {
+			r := rune(FOLDS[idx] >> (2 * FOLD_BITS))
+			if r > x[1] {
+				break
+			}
 			if folds_outside(r) {
 				return true
 			}
@@ -256,6 +271,9 @@ least_count :: proc(n: ^Node) -> ^Node {
 		return new_node(.Empty)
 	}
 	cut := new(Node)
+	if cut == nil {
+		return n
+	}
 	cut^ = n^
 	cut.max = cut.min
 	return cut

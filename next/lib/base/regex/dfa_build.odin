@@ -132,20 +132,25 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 	}
 	if !re.ecma && !re.linear {
 		reps := make([dynamic]i32, mem.dynamic_arena_allocator(&arena))
+		splits := 0
 		loops: for ins, pc in re.insts {
 			#partial switch ins.op {
 			case .Split:
 				if int(ins.a) <= pc || int(ins.b) <= pc {
-					d.splits = -1
+					splits = -1
 					break loops
 				}
-				d.splits += 1
+				splits += 1
+				if splits >= 64 {
+					splits = -1
+					break loops
+				}
 			case .Split_Head:
-				d.splits = -1
+				splits = -1
 				break loops
 			case .Jmp:
 				if int(ins.a) <= pc {
-					d.splits = -1
+					splits = -1
 					break loops
 				}
 			case .Rep, .Rep_Lazy:
@@ -154,11 +159,34 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 				}
 			}
 		}
-		if d.splits >= 0 && len(reps) > 0 {
+		d.splits = i16(splits)
+		if splits >= 0 && len(reps) > 0 {
 			d.reps = slice.clone(reps[:])
 		}
+		d.safe_left = compute_safe_left(d)
 	}
 	return d
+}
+
+// Largest `left <= max(i32)` for which `retries_bounded(d, left, MAX_RETRIES)` holds, or -1 if none.
+@(private = "file")
+compute_safe_left :: proc(d: ^Dfa) -> i32 {
+	if d.splits < 0 || !retries_bounded(d, 0, MAX_RETRIES) {
+		return -1
+	}
+	if retries_bounded(d, int(max(i32)), MAX_RETRIES) {
+		return max(i32)
+	}
+	lo, hi := 0, min(MAX_RETRIES, int(max(i32)))
+	for lo < hi {
+		mid := lo + (hi - lo + 1) / 2
+		if retries_bounded(d, mid, MAX_RETRIES) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return i32(lo)
 }
 
 // Initializes a state table with row 0 as DEAD and, with `with_matched`, row 1 as MATCHED.
@@ -249,7 +277,7 @@ build_rows :: proc(
 			}
 			// With `$first` the threads keep the backtracker's order. Without it they are a set and are sorted.
 			if !first {
-				sort_items(bucket[:])
+				sort_runs(bucket[:])
 			}
 			target := first_row(b, &st, bucket[:], c, now_ended) or_return
 			st.table[at + col] = target | (FIRST_ENDS if matched[c] else 0)
@@ -479,21 +507,4 @@ last_row :: proc(b: ^Builder, st: ^States, items: []u32, after: int) -> (row: u3
 	append(&b.row_key, ..items)
 	append(&b.row_key, u32(after))
 	return intern_row(b, st, b.row_key[:])
-}
-
-// Sorts the items of a thread set. Most hold a few items, which an insertion sort orders faster than `_smoothsort`.
-@(private = "file")
-sort_items :: proc(items: []u32) {
-	if len(items) > 32 {
-		slice.sort(items)
-		return
-	}
-	for i in 1 ..< len(items) {
-		x, j := items[i], i
-		for j > 0 && items[j - 1] > x {
-			items[j] = items[j - 1]
-			j -= 1
-		}
-		items[j] = x
-	}
 }

@@ -9,7 +9,6 @@ import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
 
-@(private = "file")
 MAX_REPEAT :: 100000 // ONIG_MAX_REPEAT_NUM
 MAX_BACKREF :: 1000 // ONIG_MAX_BACKREF_NUM
 MAX_CAPTURES :: 32767 // ONIG_MAX_CAPTURE_NUM

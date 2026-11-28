@@ -60,8 +60,30 @@ compile :: proc(
 	spare, spare_scratch: [SPARE_BYTES]byte = ---, ---
 	out := Gate{inner = allocator, spare = spare[:]}
 	tmp := Gate{inner = scratch, spare = spare_scratch[:]}
+	src, compile_syntax := pattern, syntax
+	translated: strings.Builder
+	if syntax == .I_Regexp || syntax == .I_Regexp_Anchored {
+		if flags != {} {
+			return {}, {.Syntax, "i-regexp takes no other flag"}
+		}
+		strings.builder_init_len_cap(&translated, 0, len(pattern) + 16, gate_allocator(&tmp))
+		if tmp.failed {
+			strings.builder_destroy(&translated)
+			return {}, MEMORY_OUT
+		}
+		if !translate_iregexp(pattern, syntax == .I_Regexp_Anchored, &translated) {
+			strings.builder_destroy(&translated)
+			if tmp.failed {
+				return {}, MEMORY_OUT
+			}
+			return {}, {.Syntax, "invalid i-regexp"}
+		}
+		src, compile_syntax = strings.to_string(translated), .Oniguruma
+	}
 	message: string
-	if re, message = program(pattern, syntax, flags, gate_allocator(&out)); message == "" && automaton {
+	re, message = program(src, compile_syntax, flags, gate_allocator(&out))
+	strings.builder_destroy(&translated)
+	if message == "" && automaton {
 		re.dfa = build_dfa(&re, spans, &out, &tmp)
 	}
 	switch {
@@ -106,6 +128,9 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 	}
 	names := pat.names
 	root := expand_folds(pat.root)
+	if gate_failed(context.allocator) {
+		return {}, MEMORY_ERROR
+	}
 	c := Compiler{
 		slots = 2 * len(names),
 		groups = pat.groups,
@@ -196,7 +221,7 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 		o.kind, o.threshold = .None, 0
 	}
 	if h.kind == .Map {
-		// Upper 128 bytes stay set so SIMD head skipping stops at UTF-8 lead bytes (optimize.odin).
+		// Upper 128 bytes stay set so SIMD head skipping stops at UTF-8 lead bytes (skip.odin).
 		h.lead = kernel.byte_set([4]u64{h.set[0], h.set[1], max(u64), max(u64)})
 	}
 	if o.kind == .Map {

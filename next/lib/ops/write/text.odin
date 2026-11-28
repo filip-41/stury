@@ -2,10 +2,9 @@ package write
 
 import "base:intrinsics"
 import "core:encoding/base64"
-import "core:math"
 import "core:simd"
-import "core:strconv"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // The texts a writer spells from a document's nodes, whatever format the document was read in: a scalar's or key's
@@ -221,22 +220,15 @@ number_text :: proc(w: ^Tree, at: tape.Node_Index, buf: ^[NUMBER_ROOM]u8) -> (re
 	n, _ := tape.node_number(doc, at)
 	switch n.kind {
 	case .Int:
-		return strconv.write_int(buf[:], i64(n.bits), 10), true
+		return string(buf[:spell.put_i64(&buf[0], i64(n.bits))]), true
 	case .Uint:
-		return strconv.write_uint(buf[:], n.bits, 10), true
+		return string(buf[:spell.put_u64(&buf[0], n.bits)]), true
 	case .Float:
-		f := transmute(f64)n.bits
-		if math.is_inf(f) || math.is_nan(f) {
+		n_len, fok := spell.put_f64(&buf[0], transmute(f64)n.bits)
+		if !fok {
 			return "", false
 		}
-		s := strconv.write_float(buf[:len(buf) - 2], f, 'g', -1, 64, {})
-		for c in transmute([]u8)s {
-			if c == '.' || c == 'e' {
-				return s, true
-			}
-		}
-		buf[len(s)], buf[len(s) + 1] = '.', '0'
-		return string(buf[:len(s) + 2]), true
+		return string(buf[:n_len]), true
 	case .Wide:
 	}
 	return "", false
@@ -329,7 +321,7 @@ hex_text :: proc(b: []u8, at: int, buf: ^[NUMBER_ROOM]u8) -> string #no_bounds_c
 		d := c | 0x20
 		v = v << 4 | i64(d - '0' if d <= '9' else d - 'a' + 10)
 	}
-	return strconv.write_int(buf[:], -v if b[0] == '-' else v, 10)
+	return string(buf[:spell.put_i64(&buf[0], -v if b[0] == '-' else v)])
 }
 
 // Writes hex integer `b` (`0x1F`, `-0xff`), of at most `MAX_HEX_DIGITS` digits from `at`, at `dst` in decimal, through

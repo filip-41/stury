@@ -72,6 +72,9 @@ folds_outside :: proc(r: rune) -> bool {
 // matches, after its one character, the strings its characters fold to. In a look-behind's body only the classes have
 // them, as Oniguruma's parser gives them.
 expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
+	if gate_failed(context.allocator) {
+		return n
+	}
 	#partial switch n.kind {
 	case .Look:
 		if n.look == .Behind || n.look == .Not_Behind {
@@ -80,7 +83,12 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 		}
 	case .Char:
 		if runes, ok := multi_fold(n.r); ok && n.fold && !behind {
-			return new_node(.Alt, n, fold_string(runes))
+			fs := fold_string(runes)
+			if fs == nil {
+				return n
+			}
+			alt := new_node(.Alt, n, fs)
+			return alt if alt != nil else n
 		}
 		return n
 	case .Class:
@@ -90,6 +98,9 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 		alt: ^Node
 		seen: [dynamic][]u32
 		next: for &f in MULTI_FOLDS {
+			if gate_failed(context.allocator) {
+				return alt if alt != nil else n
+			}
 			if !class_match_slow(n.class, rune(f[0])) {
 				continue
 			}
@@ -102,8 +113,13 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 			append(&seen, s)
 			if alt == nil {
 				alt = new_node(.Alt, n)
+				if alt == nil {
+					return n
+				}
 			}
-			append(&alt.kids, fold_string(s))
+			if fs := fold_string(s); fs != nil {
+				append(&alt.kids, fs)
+			}
 		}
 		return alt if alt != nil else n
 	case .Cat:
@@ -112,6 +128,9 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 		}
 		w := 0
 		for i := 0; i < len(n.kids); {
+			if gate_failed(context.allocator) {
+				return n
+			}
 			run := 0
 			for i + run < len(n.kids) && run < 3 && n.kids[i + run].kind == .Char && n.kids[i + run].fold {
 				run += 1
@@ -124,8 +143,16 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 				}
 				if r, ok := unfold(runes[:k]); ok {
 					one := new_node(.Char)
+					if one == nil {
+						return n
+					}
 					one.r, one.fold = r, true
-					n.kids[w] = new_node(.Alt, new_node(.Cat, ..n.kids[i:i + k]), one)
+					cat := new_node(.Cat, ..n.kids[i:i + k])
+					alt := new_node(.Alt, cat, one) if cat != nil else nil
+					if alt == nil {
+						return n
+					}
+					n.kids[w] = alt
 					width = k
 				}
 			}
@@ -146,9 +173,15 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 @(private = "file")
 fold_string :: proc(runes: []u32) -> ^Node {
 	n := new_node(.Cat)
+	if n == nil {
+		return nil
+	}
 	for r in runes {
-		k := new(Node)
-		k.kind, k.r, k.fold = .Char, rune(r), true
+		k := new_node(.Char)
+		if k == nil {
+			return n
+		}
+		k.r, k.fold = rune(r), true
 		append(&n.kids, k)
 	}
 	return n

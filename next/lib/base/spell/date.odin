@@ -1,6 +1,6 @@
 package spell
 
-// RFC 3339 dates and times, as a format reads a value it holds as a date-time text, such as CBOR's tag 0.
+// RFC 3339 date and time parsing and validation.
 
 @(private = "file")
 SECOND_NS :: i64(1_000_000_000)
@@ -65,10 +65,8 @@ date_time_utc :: proc "contextless" (text: string, optional_seconds := false) ->
 	return days * 86400 + i64(dt.hour * 3600 + dt.minute * 60 + dt.second - dt.offset * 60), u32(dt.frac), true
 }
 
-// The nanoseconds since the Unix epoch in UTC of the RFC 3339 date-time `text`, a space also accepted for its `T`, and
-// `:SS` optional when `optional_seconds` is true (with no fraction allowed when seconds are omitted). Fractional
-// seconds beyond 9 digits are truncated to nanoseconds, and a leap second maps to the next second. `spelled` is false
-// for invalid syntax or calendar dates, and `in_range` is false when the UTC instant falls outside `[min(i64), max(i64)]`.
+// Same parsing rules as `date_time_utc`, returning UTC nanoseconds since the Unix epoch.
+// `spelled` is false for invalid syntax or calendar dates, and `in_range` is false outside `[min(i64), max(i64)]`.
 @(require_results)
 date_time_nsec :: proc "contextless" (text: string, optional_seconds := false) -> (nsec: i64, spelled, in_range: bool) {
 	utc_sec, frac_u32, ok := date_time_utc(text, optional_seconds)
@@ -176,8 +174,8 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 		return 0, 0, 0, 0, 0, false
 	}
 	if sec == 60 {
-		// `h*60 + mi` is in `[0, 1439]` and `offset` in `[-1439, 1439]`, so `utc` is in `[-1439, 2878]`;
-		// the only values congruent to `1439 (mod 1440)` in that interval are `1439` and `-1`.
+		// `h*60 + mi` is in `[0, 1439]` and `offset` in `[-1439, 1439]`, so `utc` is in `[-1439, 2878]`.
+		// The only values congruent to `1439 (mod 1440)` in that interval are `1439` and `-1`.
 		utc := h * 60 + mi - offset
 		if utc != 1439 && utc != -1 {
 			return 0, 0, 0, 0, 0, false

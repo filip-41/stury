@@ -985,45 +985,6 @@ prefix_xor_masks :: proc(t: ^testing.T) {
 	}
 }
 
-// Checks `depth_low` directly against a bit-by-bit oracle, including `min(int)` and `max(int)` boundary inputs.
-@(test)
-depth_low_boundaries :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	state: rand.Default_Random_State
-	context.random_generator = testkit.seeded(t, &state, 22)
-	ref :: proc(low, depth: int, open, close: u64) -> int {
-		l, d := low, depth
-		for i in 0 ..< 64 {
-			bit := u64(1) << uint(i)
-			if open & bit != 0 {
-				d += 1
-			} else if close & bit != 0 {
-				d -= 1
-				l = min(l, d)
-			}
-		}
-		return l
-	}
-	// Extreme boundaries where `depth - count_ones(close)` or `depth - low` would wrap signed `int`.
-	testing.expect_value(t, k.depth_low(min(int), min(int), 0, 0), min(int))
-	testing.expect_value(t, k.depth_low(min(int), min(int), 0b01, 0b10), min(int))
-	testing.expect_value(t, k.depth_low(min(int) + 1, min(int) + 1, 0b01, 0b110), min(int))
-	testing.expect_value(t, k.depth_low(min(int), min(int) + 1, 0, 0b1), min(int))
-	testing.expect_value(t, k.depth_low(min(int), max(int), 0, ~u64(0)), min(int))
-	testing.expect_value(t, k.depth_low(max(int) - 10, max(int) - 5, 0, 0b11111111), max(int) - 13)
-	testing.expect_value(t, k.depth_low(0, 5, ~u64(0), 0), 0)
-	testing.expect_value(t, k.depth_low(10, 0, 0, 0), 10)
-	testing.expect_value(t, k.depth_low(10, 0, 0, 1), -1)
-
-	for _ in 0 ..< testkit.rounds(2048) {
-		open := rand.uint64()
-		close := rand.uint64() &~ open
-		depth := rand.int_max(128) - 64
-		low := depth - rand.int_max(70)
-		testing.expect_value(t, k.depth_low(low, depth, open, close), ref(low, depth, open, close))
-	}
-}
-
 // Checks `is_ws` and `is_markup_ws` exhaustively across all 256 byte values.
 @(test)
 ws_predicates_every_byte :: proc(t: ^testing.T) {
@@ -1076,6 +1037,40 @@ scan_short_and_boundary_lengths :: proc(t: ^testing.T) {
 			ws_buf[n - 1] = 'z'
 			testing.expectf(t, intrinsics.ptr_sub(k.skip_ws(p, p[n:]), p) == n - 1, "skip_ws stop-last len %d", n)
 			ws_buf[n - 1] = saved
+		}
+	}
+}
+
+// Checks `copy_short` across lengths 0..64, unaligned source/destination offsets, guard canaries, and `n == 0` with nil pointers.
+@(test)
+copy_short_lengths_and_alignment :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	k.copy_short(nil, nil, 0)
+	src_buf: [96]u8
+	for &b, i in src_buf {
+		b = u8(i * 37 + 13)
+	}
+	CANARY :: u8(0xAA)
+	dst_buf: [96]u8
+	for src_off in ([]int{0, 1, 3, 7}) {
+		for dst_off in ([]int{0, 1, 3, 7}) {
+			for n in 0 ..= 64 {
+				for &b in dst_buf {
+					b = CANARY
+				}
+				k.copy_short(raw_data(dst_buf[8 + dst_off:]), raw_data(src_buf[src_off:]), n)
+				for i in 0 ..< 8 + dst_off {
+					testing.expectf(t, dst_buf[i] == CANARY, "pre-canary clobbered at %d (n=%d, src_off=%d, dst_off=%d)", i, n, src_off, dst_off)
+				}
+				for i in 0 ..< n {
+					got := dst_buf[8 + dst_off + i]
+					want := src_buf[src_off + i]
+					testing.expectf(t, got == want, "byte %d mismatch (n=%d, src_off=%d, dst_off=%d): %02x != %02x", i, n, src_off, dst_off, got, want)
+				}
+				for i in 8 + dst_off + n ..< len(dst_buf) {
+					testing.expectf(t, dst_buf[i] == CANARY, "post-canary clobbered at %d (n=%d, src_off=%d, dst_off=%d)", i, n, src_off, dst_off)
+				}
+			}
 		}
 	}
 }

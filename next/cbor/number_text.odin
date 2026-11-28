@@ -226,7 +226,7 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 	span := src[t.lo:t.lo + u64(t.n)]
 	switch t.spelling & tape.NUMBER_KIND {
 	case NUMBER_FLOAT:
-		// The longest text of a binary64, `-0.000123456789012345678` or `-12345678901234567000000.0`, and `.0`.
+		// The longest text of a binary64 in jq's layout is 35 bytes (`-12345678901234567000000000000000.0`).
 		return 40
 	case NUMBER_BIG, NUMBER_BIG_NEGATIVE:
 		bytes := payload_size(span)

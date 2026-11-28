@@ -211,7 +211,10 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				// A \K in a look-ahead may keep past the end, where Oniguruma starts the match at its end.
 				if !re.longest {
 					if len(m.caps) > 0 {
-						copy(m.caps, slots[:len(m.caps)])
+						src := slots[:len(m.caps)]
+						for &dst, i in m.caps {
+							dst = src[i]
+						}
 						m.caps[0], m.caps[1] = min(m.caps[0], pos), pos
 					}
 					return true
@@ -228,7 +231,10 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				if pos - at > m.best_len {
 					m.best_len = pos - at
 					if len(m.caps) > 0 {
-						copy(m.caps, slots[:len(m.caps)])
+						src := slots[:len(m.caps)]
+						for &dst, i in m.caps {
+							dst = src[i]
+						}
 						m.caps[0], m.caps[1] = min(m.keep, pos), pos
 					}
 				}

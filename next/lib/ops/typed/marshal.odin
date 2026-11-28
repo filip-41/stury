@@ -568,6 +568,11 @@ float_text :: proc(buf: ^[SCALAR_ROOM]u8, f: f64, bits: int) -> string #no_bound
 	if math.is_inf(f, 0) {
 		return "-Inf" if f < 0 else "Inf"
 	}
-	n := spell.put_f32_finite(&buf[0], f32(f)) if bits == 32 else spell.put_f64_finite(&buf[0], f)
+	n: int
+	if bits == 32 {
+		n, _ = spell.put_f32(&buf[0], f32(f))
+	} else {
+		n, _ = spell.put_f64(&buf[0], f)
+	}
 	return string(buf[:n])
 }

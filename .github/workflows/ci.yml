@@ -1,5 +1,5 @@
 name: ci
-# v2 only: this branch builds and tests `next/`, and v1's suites stay on main's copy of this file.
+
 on:
   push:
     branches: [main]
@@ -20,36 +20,38 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - run: make -C next lint
+      - run: PYTHONPATH=test python3 -m runner.cli lint --layers --vet --tiers --force
+      - run: PYTHONPATH=bench python3 -m runner.cli check
+      - run: PYTHONPATH=tools python3 -m generators.cli gen --check
 
   test:
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      # The x86-64 tier tests run under Rosetta.
       - if: runner.os == 'macOS'
         run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-      - run: make -C next test
+      - name: Host tests
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          PYTHONPATH=test "$PY" -m runner.cli test --target host --force
+      - name: x86-64 tier tests
+        if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'X64')
+        shell: bash
+        run: |
+          PYTHONPATH=test python3 -m runner.cli test --target x86 --opt minimal --force
+          PYTHONPATH=test python3 -m runner.cli test --target x86 --opt speed --force
 
-  # The test packages `make -C next test` runs, found the same way, without make.
-  windows:
-    timeout-minutes: 60
-    runs-on: windows-2025
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - shell: bash
-        working-directory: next
-        run: |
-          set -e
-          mkdir -p build
-          for p in $(find . -type d -name test -not -path './build/*' | sed 's|^\./||' | sort); do
-            echo "== $p"
-            odin test $p -o:minimal -collection:stury=. -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:BUILD_PARALLEL_FROM=0 -define:TEST_TIMEOUT_SECONDS=120 -out:build/test.exe
-          done
+      - run: PYTHONPATH=test python3 -m runner.cli test --target wasm --force

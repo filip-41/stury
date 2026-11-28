@@ -8,6 +8,7 @@ import "core:math"
 import "core:mem"
 import "core:reflect"
 import "core:time"
+import "stury:lib/base/kernel"
 
 Make_Default :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runtime.Allocator_Error
 
@@ -82,7 +83,7 @@ copied_string :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runti
 	if n == 0 { (^string)(dest)^ = ""; return nil }
 	raw, err := allocator.procedure(allocator.data, .Alloc_Non_Zeroed, n, 1, nil, 0)
 	if err != nil || len(raw) < n || raw_data(raw) == nil { return err if err != nil else .Out_Of_Memory }
-	stream_copy_short(raw_data(raw), raw_data(s), n)
+	kernel.copy_short(raw_data(raw), raw_data(s), n)
 	(^runtime.Raw_String)(dest)^ = {raw_data(raw), n}
 	return nil
 }

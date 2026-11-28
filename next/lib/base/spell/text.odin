@@ -68,9 +68,8 @@ utf8_subpart :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 REPLACEMENT :: [3]u8{0xEF, 0xBF, 0xBD}
 
 // Copies the UTF-8 character whose lead `p[0]` is past ASCII to `out`, or writes U+FFFD there for the maximal subpart
-// of an ill-formed sequence, and returns the bytes written, at most 4, and one past the bytes read. Caller guarantees
-// `p < end` and `out` has room for at least `max(3, char_len)` writable bytes (4 bytes, or 3 bytes per remaining input
-// byte).
+// of an ill-formed sequence, and returns the bytes written (at most 4) and one past the bytes read.
+// Caller guarantees `p < end` and `out` has room for 4 bytes.
 @(require_results)
 utf8_lax :: #force_inline proc "contextless" (p, end, out: [^]u8) -> (n: int, q: [^]u8) {
 	kind: Fault_Kind
@@ -178,10 +177,12 @@ skip_continuations :: #force_inline proc "contextless" (s: string, i: int) -> in
 }
 
 // Longest string scanned by `ascii_16` via unaligned 16-byte loads before deferring to the kernel's block validator.
+@(private = "file")
 ASCII_RUN_MAX :: 128
 
 // Whether the `n` bytes at `src[q:]` are ASCII using 16-byte loads: one masked load for `n <= 16` (requiring 16
-// readable bytes from `q`), else overlapping loads up to `ASCII_RUN_MAX`. False is no fault: caller runs `text_scan`.
+// readable bytes from `q`), else overlapping loads up to `ASCII_RUN_MAX` (caller guarantees `q + n <= u64(len(src))`).
+// False is not a fault: caller falls through to `text_scan`.
 @(require_results)
 ascii_16 :: #force_inline proc "contextless" (src: []u8, q, n: u64) -> bool #no_bounds_check {
 	if n > 16 {
@@ -202,8 +203,8 @@ ascii_16 :: #force_inline proc "contextless" (src: []u8, q, n: u64) -> bool #no_
 	return kernel.is_ascii16(v & kernel.live16(int(n)))
 }
 
-// Judges the `n` bytes of text at `src[q:]` as UTF-8, returning the offset of the first ill-formed byte or -1, and
-// whether a tolerated ill-formed sequence was crossed.
+// Judges the `n` bytes of text at `src[q:]` as UTF-8, returning the offset from `q` of the first ill-formed byte or -1,
+// and whether a tolerated ill-formed sequence was crossed. Caller guarantees `q + n <= u64(len(src))`.
 @(require_results)
 text_scan :: #force_no_inline proc "contextless" (src: []u8, q, n: u64, tolerate: bool) -> (bad: int, lax: bool) #no_bounds_check {
 	text := src[q:q + n]
@@ -218,13 +219,12 @@ text_scan :: #force_no_inline proc "contextless" (src: []u8, q, n: u64, tolerate
 			j += 1
 			continue
 		}
-		r, kind := utf8_char(p[j:], end)
+		r, kind := utf8_scan_one(p[j:], end)
 		if kind != .None {
 			if !tolerate {
 				return j, false
 			}
 			lax = true
-			r = utf8_subpart(p[j:], end)
 		}
 		j = int(intrinsics.ptr_sub(r, p))
 	}

@@ -53,7 +53,14 @@ gate_proc :: proc(
 		}
 		g.failed = true
 	}
-	return take_spare(g, size, alignment, old_ptr, old_size)
+	block, spare_err := take_spare(g, size, alignment, old_ptr, old_size)
+	if spare_err == nil && (mode == .Resize || mode == .Resize_Non_Zeroed) && old_ptr != nil {
+		base := uintptr(raw_data(g.spare))
+		if uintptr(old_ptr) < base || uintptr(old_ptr) >= base + uintptr(len(g.spare)) {
+			g.inner.procedure(g.inner.data, .Free, 0, 0, old_ptr, old_size, loc)
+		}
+	}
+	return block, spare_err
 }
 
 @(private = "file")

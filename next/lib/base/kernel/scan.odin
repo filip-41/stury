@@ -1,16 +1,15 @@
-// `simd` is unused on scalar WebAssembly (`SCALAR_WASM`), where scans run byte loops.
+// `intrinsics` and `simd` are unused when `NO_SIMD` is true, where scans run byte loops.
 #+vet !unused-imports
 package kernel
 
 import "base:intrinsics"
 import "core:simd"
 
-// The bytes after an odd run of `escape` bytes. Subtracting each unescaped escape from its own bit moved up one, with
-// every odd bit set, borrows through each run, so past a run the result differs from the odd pattern exactly at the
-// escapes that open an escape and the bytes they escape. `odd^` must be 0 or 1 and carries an odd run across blocks:
-// when 1, bit 0 is escaped unless it is an escape, which then continues the run.
+// Returns a bitmask of non-escape bytes immediately following an odd run of `escape` bits.
+// `odd^` must be 0 or 1 and carries an open odd run across 64-byte blocks.
 @(require_results)
 escaped :: #force_inline proc "contextless" (escape: u64, odd: ^u64) -> u64 {
+	// Borrowing across each run flips the ODD pattern on every opening escape and the byte it escapes.
 	ODD :: u64(0xAAAA_AAAA_AAAA_AAAA)
 	candidates := escape &~ odd^
 	opens := ((candidates << 1 | ODD) - candidates) ~ ODD
@@ -19,10 +18,8 @@ escaped :: #force_inline proc "contextless" (escape: u64, odd: ^u64) -> u64 {
 	return after &~ escape
 }
 
-// Bit i is set when an odd number of bits of `x` at or below i are. From a block's quote bits, it marks each quoted
-// run, opening quote included and closing quote excluded. It is one carry-less multiply on x86 tiers above the floor,
-// and on a target with `PMULL`. Otherwise it shifts, as x86-64-v2 has no carry-less multiply. Callers must carry
-// `@(enable_target_feature = FEATURES[T])` so `clmul_prefix_xor` / `pmull_prefix_xor` inline.
+// Returns a mask where bit `i` is the XOR of bits `0..=i` of `x` (marks quoted spans from quote bits).
+// Uses carry-less multiply on `.V3` and `PMULL` targets, otherwise shift-XOR. Requires `FEATURES[T]`.
 @(require_results)
 prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	when T != Tier(0) {
@@ -41,35 +38,34 @@ prefix_xor :: #force_inline proc "contextless" ($T: Tier, x: u64) -> u64 {
 	}
 }
 
-// The index of the first byte `c` in `src`, or -1.
+// Returns the index of the first byte equal to `c` in `src`, or -1.
 @(require_results)
 index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Forward)
 }
 
-// The index of the last byte `c` in `src`, or -1.
+// Returns the index of the last byte equal to `c` in `src`, or -1.
 @(require_results)
 last_index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Back)
 }
 
-// The number of bytes in `src` equal to `c`.
+// Returns the number of bytes equal to `c` in `src`.
 @(require_results)
 count_byte :: proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Count)
 }
 
-// The bytes of `src` that are not continuation bytes (10xxxxxx): its code point count when it is UTF-8.
+// Returns the number of non-continuation bytes (`10xxxxxx`) in `src` (the UTF-8 code point count for valid UTF-8).
 @(require_results)
 count_chars :: proc "contextless" (src: []u8) -> int {
 	return len(src) - scan(src, 0, .Continuations)
 }
 
-// The bytes of `src` equal to `c`, or with `CONT` the continuation bytes, counted into byte lanes. A lane overflows
-// after 255 blocks, so the lanes are summed every 255.
+// Counts bytes equal to `c` (or UTF-8 continuations when `CONT` is true), flushing byte lanes every 255 blocks.
 @(private = "file")
 count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: bool, c: u8) -> (n: int) {
-	when SCALAR_WASM {
+	when NO_SIMD {
 		for b in src {
 			when CONT {
 				n += int(b & 0xC0 == 0x80)
@@ -92,7 +88,7 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 				}
 			}
 			when ODIN_ARCH == .amd64 {
-				// Keep per-vector reductions on x86 so LLVM lowers each `u8 -> u16` sum to `psadbw`/`vpsadbw`.
+				// Separate per-vector reductions let LLVM emit psadbw/vpsadbw on x86.
 				#unroll for v in acc {
 					n += int(simd.reduce_add_ordered(cast(#simd[N]u16)v))
 				}
@@ -104,8 +100,6 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 				n += int(simd.reduce_add_ordered(sum))
 			}
 		}
-		// Fewer than 64 bytes are left: 16 at a time into one counter, then the last ones in one load where it stays
-		// in the page.
 		acc: V
 		for ; at + 16 <= len(src); at += 16 {
 			acc -= hits(load16(p[at:]), CONT, c)
@@ -113,15 +107,14 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 		if at < len(src) {
 			if v, live, ok := head16(p[at:], len(src) - at); ok {
 				acc -= simd.bit_and(hits(v, CONT, c), live)
-				return n + int(simd.reduce_add_ordered(cast(#simd[16]u16)acc))
-			}
-			// Fewer than 16 bytes remain; masking with 15 proves the bound to LLVM so it does not auto-vectorize this
-			// cold tail.
-			for k in 0 ..< ((len(src) - at) & 15) {
-				when CONT {
-					n += int(p[at + k] & 0xC0 == 0x80)
-				} else {
-					n += int(p[at + k] == c)
+			} else {
+				// Masking with 15 proves trip count < 16 so LLVM does not auto-vectorize this cold tail.
+				for k in 0 ..< ((len(src) - at) & 15) {
+					when CONT {
+						n += int(p[at + k] & 0xC0 == 0x80)
+					} else {
+						n += int(p[at + k] == c)
+					}
 				}
 			}
 		}
@@ -129,14 +122,14 @@ count_lanes :: #force_inline proc "contextless" ($T: Tier, src: []u8, $CONT: boo
 	}
 }
 
-when !SCALAR_WASM {
-	// 0xFF in each lane of `v` equal to `c`, or with `CONT` holding a continuation byte.
+when !NO_SIMD {
+	// Returns 0xFF in lanes matching `c` (or UTF-8 continuations when `CONT` is true).
 	@(private = "file")
 	hits :: #force_inline proc "contextless" (v: #simd[$N]u8, $CONT: bool, c: u8) -> #simd[N]u8 {
 		U :: #simd[N]u8
 		I :: #simd[N]i8
 		when CONT {
-			// -64 == 0xC0, so signed < -64 selects 0x80..0xBF (10xxxxxx).
+			// Signed < -64 (0xC0) selects 0x80..0xBF (10xxxxxx).
 			return simd.lanes_lt(transmute(I)v, I(-64))
 		} else {
 			return simd.lanes_eq(v, U(c))
@@ -149,19 +142,18 @@ is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c == ' ' || c == '\n' || c == '\r' || c == '\t'
 }
 
-// White space to every markup format: `is_ws` and form feed.
+// Returns true for markup whitespace (`is_ws` plus '\f').
 @(require_results)
 is_markup_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return is_ws(c) || c == '\f'
 }
 
-// The first byte at or past `p` that is not `is_ws`, or `end`. Up to four bytes one at a time, then 64-byte blocks,
-// then the rest. Inlined, since a call would make the walk's states save registers. On amd64, callers must carry
-// `@(enable_target_feature = FEATURES[Tier(0)])` (or build at the x86-64-v2 floor) so `lookup` inlines as `pshufb`.
+// Advances `p` past ASCII whitespace up to `end`.
+// Kept inline so walk states avoid register spills. Requires `FEATURES[Tier(0)]` (or x86-64-v2 floor) on amd64.
 @(require_results)
 skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 	q := p
-	when SCALAR_WASM {
+	when NO_SIMD {
 		for q < end && is_ws(q[0]) {
 			q = q[1:]
 		}
@@ -177,7 +169,7 @@ skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 			other := ws_other(load(q))
 			if !all_zero(transmute(W)other) {
 				when IS_WASM {
-					// Per register on WebAssembly so `i8x16.ne` folds straight into `pack`'s `i8x16.bitmask`.
+					// Per-register so Wasm folds i8x16.ne into i8x16.bitmask.
 					z := V(0)
 					nz := Block{
 						simd.lanes_ne(other[0], z),
@@ -199,17 +191,16 @@ skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 	}
 }
 
-when !SCALAR_WASM {
+when !NO_SIMD {
 	@(private = "file", rodata)
 	WS_BY_LOW := V{0 = ' ', 9 = '\t', 10 = '\n', 13 = '\r'}
 
-	// Zero in each lane of `b` that is `is_ws`, by the white space byte of its low nibble, which no two share.
+	// Returns 0 in ASCII whitespace lanes, as each whitespace byte has a unique low nibble.
 	@(private = "file")
 	ws_other :: #force_inline proc "contextless" (b: Block) -> Block {
 		r: Block
 		#unroll for i in 0 ..< 4 {
-			// amd64 omits the mask `lookup` needs, since `pshufb` reads only the low nibble, and gives 0 for a byte
-			// past 0x7F, which no white space byte matches.
+			// On amd64 `pshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
 			index := b[i] if ODIN_ARCH == .amd64 else simd.bit_and(b[i], V(0x0f))
 			r[i] = simd.bit_xor(lookup(Tier(0), WS_BY_LOW, index), b[i])
 		}
@@ -217,24 +208,6 @@ when !SCALAR_WASM {
 	}
 }
 
-// The lower of `low` and the lowest level a block's closes bring `depth` to, counting the opens before each close.
-// Precondition: `open & close == 0`.
-@(require_results)
-depth_low :: #force_inline proc "contextless" (low, depth: int, open, close: u64) -> int {
-	low := low
-	if depth >= low && uint(depth) - uint(low) >= uint(intrinsics.count_ones(close)) {
-		return low
-	}
-	// The closes come in order, so the k-th one has brought the level down by k.
-	level := depth
-	for m := close; m != 0; m &= m - 1 {
-		level -= 1
-		low = min(low, level + int(intrinsics.count_ones(open & (m ~ (m - 1)))))
-	}
-	return low
-}
-
-// The loops `scan` builds once per tier.
 @(private)
 Scan_Op :: enum u8 {
 	Forward,
@@ -261,7 +234,7 @@ scan_op :: #force_inline proc "contextless" ($T: Tier, src: []u8, c: u8, $OP: Sc
 scan_loop :: #force_inline proc "contextless" (src: []u8, c: u8, $BACK: bool) -> int {
 	p := raw_data(src)
 	i := len(src)
-	when SCALAR_WASM {
+	when NO_SIMD {
 		when BACK {
 			for i > 0 {
 				i -= 1

@@ -9,7 +9,7 @@ when ODIN_ENDIAN != .Little {
 	#panic("kernel arm64 block ops require little-endian")
 }
 
-// Loads 64 unaligned bytes from `p`. The caller guarantees 64 readable bytes at `p`.
+// Loads 64 unaligned bytes from `p` (caller guarantees 64 readable bytes).
 load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 	return {
 		load16(p),
@@ -19,15 +19,13 @@ load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 	}
 }
 
-// One bit per lane of `m` (each lane 0x00 or 0xFF). NEON has no lane-bit gather, so each lane is weighted 1 to 128
-// within its byte and three rounds of pairwise adds fold 64 lanes into 8 bytes. The bits do not overlap, so the adds
-// act as ORs.
+// Packs 64 lane masks (0x00 or 0xFF) into a u64 bitmask via three rounds of NEON pairwise adds.
 pack :: #force_inline proc "contextless" (m: Block) -> u64 {
 	s := fold(m)
 	return (transmute([2]u64)addp(s, s))[0]
 }
 
-// `pack` of 2 to 4 lane masks (each lane 0x00 or 0xFF), sharing the last round of adds between pairs.
+// Packs 2..4 lane-mask blocks, sharing the final pairwise add across pairs.
 pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2 <= N, N <= 4 {
 	ab := transmute([2]u64)addp(fold(m[0]), fold(m[1]))
 	r[0], r[1] = ab[0], ab[1]
@@ -40,8 +38,8 @@ pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2
 	return
 }
 
-// The first two rounds of `pack`. `min` weights a 0x00/0xFF lane as `and` would, but keeps LLVM from merging the
-// weighting into the compare, which turns `has` into and, cmeq and bic instead of cmtst.
+// First two rounds of `pack`. `min` applies the bit weights without letting LLVM merge them into `has`
+// (which with `and` breaks `cmtst` into `and` + `cmeq` + `bic`).
 @(private = "file")
 fold :: #force_inline proc "contextless" (m: Block) -> V {
 	w := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
@@ -59,39 +57,36 @@ is_ascii16 :: #force_inline proc "contextless" (v: V) -> bool {
 	return simd.reduce_max(v) < 0x80
 }
 
-// Four bits per lane of `m` (each lane 0x00 or 0xFF) in a scalar register. A narrowing shift keeps bits 4..7 of even
-// lanes and bits 0..3 of odd lanes, so top-bit-only masks (0x80) are not valid inputs here.
+// Narrows 16 lane masks (0x00 or 0xFF) to 4 bits per lane in a u64. Top-bit-only 0x80 masks are invalid.
 @(private = "file")
 narrow16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return transmute(u64)cast(#simd[8]u8)simd.shr(transmute(#simd[8]u16)m, 4)
 }
 
-// The first set lane of `m` (each lane 0x00 or 0xFF), or 16 for none.
+// Returns the index of the first set lane in `m` (0x00 or 0xFF), or 16 if none.
 first_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return u64(intrinsics.count_trailing_zeros(narrow16(m))) >> 2
 }
 
-// The last set lane of `m` (each lane 0x00 or 0xFF), which has one.
+// Returns the index of the last set lane in `m` (0x00 or 0xFF), which needs at least one set lane.
 @(private)
 last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return (63 - u64(intrinsics.count_leading_zeros(narrow16(m)))) >> 2
 }
 
-// NEON's pairwise add, opaque to LLVM. Through `simd.pairwise_add`, LLVM sees that `pack` uses only the low half of the
-// last round and rewrites that `addp` as xtn, uzp2 and add, which slows `index_byte`.
+// Opaque NEON pairwise add: `simd.pairwise_add` lets LLVM rewrite `pack`'s last round into xtn/uzp2/add,
+// slowing `index_byte`.
 @(private = "file", default_calling_convention = "none")
 foreign _ {
 	@(link_name = "llvm.aarch64.neon.addp.v16i8")
 	addp :: proc(a, b: V) -> V ---
 }
 
-// Whether the floor tier's procedures take the carry-less multiply, which every Apple silicon CPU has and another arm64
-// target has only when its build names `aes`.
+// True when carry-less multiply (`pmull`) is available on the floor tier (always on Apple Silicon, or with `+aes`).
 @(private)
 PMULL :: ODIN_OS == .Darwin || intrinsics.has_target_feature("aes")
 
-// `prefix_xor` as a carry-less multiply by all ones, inlined by LLVM into callers built with `FEATURES`. Safe only
-// where `PMULL` holds.
+// Carry-less multiply by ~0 for `prefix_xor`, only valid when `PMULL` is true.
 @(private, enable_target_feature = PMULL_FEATURES)
 pmull_prefix_xor :: proc "contextless" (x: u64) -> u64 {
 	return u64(arm.vmull_p64(x, ~u64(0)))

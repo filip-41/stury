@@ -1,0 +1,169 @@
+"""Declarative compile targets, toolchain lookup, and standard Odin flags."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import platform
+import shutil
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+BUILD_DIR = REPO_ROOT / "build"
+CACHE_DIR = BUILD_DIR / "cache"
+
+# Tracked top-level Odin trees outside the root `stury:` library/test collection.
+# Ignored/local directories (`build/`, `lab/`, `tmp/`, `.venv/`, etc.) are skipped via `git ls-files --exclude-standard`.
+SEPARATE_TREES = frozenset({"next", "bench", "examples"})
+
+VET_FLAGS: tuple[str, ...] = (
+    "-vet-unused-variables",
+    "-vet-shadowing",
+    "-vet-using-stmt",
+    "-vet-cast",
+    "-vet-semicolon",
+    "-vet-tabs",
+    "-vet-unused-imports",
+    "-strict-style",
+)
+
+LINT_FLAGS: tuple[str, ...] = (
+    f"-collection:stury={REPO_ROOT}",
+    *VET_FLAGS,
+    "-warnings-as-errors",
+    "-terse-errors",
+    "-max-error-count:500",
+)
+
+CROSS_TARGETS: tuple[str, ...] = (
+    "linux_amd64",
+    "linux_arm64",
+    "windows_amd64",
+    "linux_riscv64",
+)
+
+# Targets checked for Layer 0 freestanding packages (`lib/base/*`).
+FREESTANDING_TARGETS: tuple[str, ...] = (
+    "freestanding_amd64_sysv",
+    "freestanding_wasm32",
+    "wasi_wasm32",
+)
+
+# Packages whose x86-64 builds undergo static `tier_check` and multi-tier execution.
+@dataclasses.dataclass(frozen=True)
+class TierSpec:
+    pkg: str
+    require: str = "kernel::scan_v3:"
+    separate_speed: bool = False
+    inlined_skips: tuple[str, ...] = ()
+    run_x86_tests: bool = True
+    x86_test_names: tuple[str, ...] = ()
+
+
+TIER_SPECS: dict[str, TierSpec] = {
+    "lib/base/kernel/test": TierSpec("lib/base/kernel/test"),
+    "lib/base/regex/test": TierSpec("lib/base/regex/test", require="::set_v3"),
+    "dsv/test": TierSpec(
+        "dsv/test",
+        require="dsv::pass_default_v3:",
+        separate_speed=True,
+        inlined_skips=(
+            'dsv::line_end_v3:proc"contextless"(src:[]u8,start:int,S:$$1,',
+            'dsv::line_end_v3:proc"contextless"(src:[]u8,start:int,S:$$2,',
+        ),
+    ),
+    "cbor/test": TierSpec("cbor/test"),
+    "xml/test": TierSpec("xml/test", require="xml::span_v3:"),
+    "json/test": TierSpec("json/test", require="json::string_span_v3:", run_x86_tests=False),
+}
+
+HOST_OS = platform.system().lower()
+_MACHINE = platform.machine().lower()
+HOST_ARCH = (
+    "amd64" if _MACHINE in ("x86_64", "amd64")
+    else "arm64" if _MACHINE in ("aarch64", "arm64")
+    else "riscv64" if _MACHINE == "riscv64"
+    else _MACHINE
+)
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def find_odin(override: str | None = None) -> str:
+    cand = override or os.environ.get("ODIN") or "odin"
+    resolved = shutil.which(cand)
+    if resolved:
+        return resolved
+    if Path(cand).is_file():
+        return str(Path(cand).resolve())
+    raise SystemExit(f"odin compiler not found: {cand!r} (set ODIN=/path/to/odin)")
+
+
+def find_llvm_tool(name: str, env_var: str) -> str | None:
+    if val := os.environ.get(env_var):
+        return val
+    if resolved := shutil.which(name):
+        return resolved
+    for prefix in (
+        "/opt/homebrew/opt/llvm@22/bin",
+        "/opt/homebrew/opt/lld@22/bin",
+        "/usr/local/opt/llvm@22/bin",
+        "/usr/local/opt/lld@22/bin",
+        "/usr/lib/llvm-22/bin",
+    ):
+        cand = Path(prefix) / name
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def find_node() -> str | None:
+    return os.environ.get("NODE") or shutil.which("node")
+
+
+def has_rosetta() -> bool:
+    if HOST_OS != "darwin" or HOST_ARCH != "arm64":
+        return False
+    r = subprocess.run(["arch", "-x86_64", "/usr/bin/true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def sanitizer_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["ASAN_OPTIONS"] = "detect_leaks=0"
+    env["TSAN_OPTIONS"] = "atexit_sleep_ms=0"
+    if HOST_OS == "darwin":
+        san_llvm = os.environ.get("SAN_LLVM", "/opt/homebrew/opt/llvm@22/bin")
+        if Path(san_llvm).is_dir():
+            env["PATH"] = f"{san_llvm}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def test_defines(
+    *,
+    timeout_seconds: int = 120,
+    parallel_from_zero: bool = False,
+    rounds: int | None = None,
+    seed: int | None = None,
+    tier: int | None = None,
+    threads: int | None = None,
+    names: str | None = None,
+) -> list[str]:
+    flags = [
+        f"-collection:stury={REPO_ROOT}",
+        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+        f"-define:TEST_TIMEOUT_SECONDS={timeout_seconds}",
+    ]
+    if parallel_from_zero:
+        flags.append("-define:BUILD_PARALLEL_FROM=0")
+    if rounds is not None:
+        flags.append(f"-define:ROUNDS={rounds}")
+    if seed is not None:
+        flags.append(f"-define:SEED={seed}")
+    if tier is not None:
+        flags.append(f"-define:TIER={tier}")
+    if threads is not None:
+        flags.append(f"-define:ODIN_TEST_THREADS={threads}")
+    if names:
+        flags.append(f"-define:ODIN_TEST_NAMES={names}")
+    return flags

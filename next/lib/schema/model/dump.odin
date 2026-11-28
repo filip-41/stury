@@ -12,6 +12,7 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -410,11 +411,11 @@ dump_json_core :: proc(
 				ei := &plan.enums[tn.enum_idx]
 				for ev, k in ei.values {
 					if ev == val {
-						if ei.by_name { if !put_string(w, p, ei.names[k]) { return write.Error(write.Refused{0, .No_Spelling}) } } else { cursor^ += dump_put_u64(p, u64(val)) if ei.is_unsigned else dump_put_i64(p, val) }
+						if ei.by_name { if !put_string(w, p, ei.names[k]) { return write.Error(write.Refused{0, .No_Spelling}) } } else { cursor^ += spell.put_u64(p, u64(val)) if ei.is_unsigned else spell.put_i64(p, val) }
 						break
 					}
 				}
-			} else { cursor^ += dump_put_i64(p, val) }
+			} else { cursor^ += spell.put_i64(p, val) }
 			continue next
 		} else {
 			if cur.left == 0 { return nil }
@@ -430,7 +431,7 @@ dump_json_core :: proc(
 				continue next
 			}
 			#partial switch vkind {
-			case .I64:  cursor^ += dump_put_i64(p, (^i64)(va)^)
+			case .I64:  cursor^ += spell.put_i64(p, (^i64)(va)^)
 			case .F64:
 				n, ok := dump_put_f64(p, (^f64)(va)^)
 				if !ok { return dump_json_fail(frames, top, &cur, sink, allocator, .Non_Finite) }
@@ -565,8 +566,8 @@ dump_grow_frames :: #force_no_inline proc(frames: ^[^]Dump_Frame, cap_frames: ^i
 @(private, cold)
 dump_put_scalar_into :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr, p: [^]u8, scratch: runtime.Allocator) -> (written: int, str_val, raw_val: string, err: Error) #no_bounds_check {
 	#partial switch tn.kind {
-	case .I8 ..= .I64: written = dump_put_i64(p, read_signed_int(ptr, tn.kind))
-	case .U8 ..= .U64: written = dump_put_u64(p, read_unsigned_int(ptr, tn.kind))
+	case .I8 ..= .I64: written = spell.put_i64(p, read_signed_int(ptr, tn.kind))
+	case .U8 ..= .U64: written = spell.put_u64(p, read_unsigned_int(ptr, tn.kind))
 	case .F32:
 		x := (^f32)(ptr)^; if math.is_nan(x) || math.is_inf(x, 0) { return 0, "", "", Model_Error{kind = .Non_Finite} }
 		written = len(strconv.write_float(p[:JSON_LEAF_ROOM - 2], f64(x), 'g', -1, 32, {}))
@@ -589,7 +590,7 @@ dump_put_scalar_into :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr, p: [
 		ei, ev := &plan.enums[tn.enum_idx], read_enum_value(ptr, tn.size, plan.enums[tn.enum_idx].ti)
 		for val, i in ei.values {
 			if val == ev {
-				if ei.by_name { if ei.names[i] == "" { p[0], p[1] = '"', '"'; written = 2 } else { str_val = ei.names[i] } } else { written = dump_put_u64(p, u64(ev)) if ei.is_unsigned else dump_put_i64(p, ev) }
+				if ei.by_name { if ei.names[i] == "" { p[0], p[1] = '"', '"'; written = 2 } else { str_val = ei.names[i] } } else { written = spell.put_u64(p, u64(ev)) if ei.is_unsigned else spell.put_i64(p, ev) }
 				return
 			}
 		}
@@ -656,8 +657,8 @@ dump_put_rules_value :: proc(
 		have_v = false
 		switch x in cur_v {
 		case bool:              if x { intrinsics.unaligned_store((^u32le)(p), JSON_TRUE_U32); cursor^ += 4 } else { intrinsics.unaligned_store((^u64le)(p), JSON_FALSE_U64); cursor^ += 5 }
-		case i64:               cursor^ += dump_put_i64(p, x)
-		case u64:               cursor^ += dump_put_u64(p, x)
+		case i64:               cursor^ += spell.put_i64(p, x)
+		case u64:               cursor^ += spell.put_u64(p, x)
 		case f64:               n, ok := dump_put_f64(p, x); if !ok { return dump_json_fail(frames, top, cur, sink, allocator, .Non_Finite) }; cursor^ += n
 		case rules.Number_Text: dump_put_raw(w, cursor, x.text, room)
 		case string:            if !put_string(w, p, x) { return write.Error(write.Refused{0, .No_Spelling}) }
@@ -670,45 +671,6 @@ dump_put_rules_value :: proc(
 }
 
 @(private)
-DUMP_ZEROS8 :: u64(0x3030_3030_3030_3030)
-
-@(private)
-dump_bcd8 :: #force_inline proc "contextless" (x: u64) -> u64 {
-	abcd_efgh := x + (1 << 32 - 10000) * ((x * ((1 << 40) / 10000 + 1)) >> 40)
-	ab_cd_ef_gh := abcd_efgh + (1 << 16 - 100) * ((abcd_efgh * ((1 << 19) / 100 + 1)) >> 19 & 0x7f_0000_007f)
-	return intrinsics.byte_swap(ab_cd_ef_gh + (1 << 8 - 10) * ((ab_cd_ef_gh * ((1 << 10) / 10 + 1)) >> 10 & 0xf_000f_000f_000f))
-}
-
-@(private)
-dump_lead8 :: #force_inline proc "contextless" (dst: [^]u8, x: u64) -> int #no_bounds_check {
-	digits := dump_bcd8(x)
-	skip := int(intrinsics.count_trailing_zeros(digits | 1 << 56)) >> 3
-	intrinsics.unaligned_store((^u64le)(dst), u64le((digits + DUMP_ZEROS8) >> (8 * uint(skip))))
-	return 8 - skip
-}
-
-@(private)
-dump_put_u64 :: #force_inline proc "contextless" (dst: [^]u8, u: u64) -> int #no_bounds_check {
-	if u < 100_000_000 { return dump_lead8(dst, u) }
-	if u < 10_000_000_000_000_000 {
-		high := u / 100_000_000; n := dump_lead8(dst, high)
-		intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(dump_bcd8(u - high * 100_000_000) | DUMP_ZEROS8))
-		return n + 8
-	}
-	top := u / 10_000_000_000_000_000; low16 := u - top * 10_000_000_000_000_000; mid := low16 / 100_000_000
-	n := dump_lead8(dst, top)
-	intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(dump_bcd8(mid) | DUMP_ZEROS8))
-	intrinsics.unaligned_store((^u64le)(dst[n + 8:]), u64le(dump_bcd8(low16 - mid * 100_000_000) | DUMP_ZEROS8))
-	return n + 16
-}
-
-@(private)
-dump_put_i64 :: #force_inline proc "contextless" (dst: [^]u8, v: i64) -> int #no_bounds_check {
-	neg := int(v < 0); dst[0] = '-'; u := u64(v)
-	return neg + dump_put_u64(dst[neg:], 0 - u if neg != 0 else u)
-}
-
-@(private)
 dump_put_f64 :: #force_inline proc(dst: [^]u8, f: f64) -> (int, bool) #no_bounds_check {
 	if f - f != 0 { return 0, false }
 	bits := transmute(u64)f; neg := int(bits >> 63); abs_f := transmute(f64)(bits & 0x7FFF_FFFF_FFFF_FFFF)
@@ -716,7 +678,7 @@ dump_put_f64 :: #force_inline proc(dst: [^]u8, f: f64) -> (int, bool) #no_bounds
 		scaled := abs_f * 1000.0; k := u64(scaled + 0.5); diff := scaled - f64(k)
 		if diff > -1e-7 && diff < 1e-7 && k < 1_000_000_000 && f64(k) / 1000.0 == abs_f {
 			dst[0] = '-'; whole := k / 1000; frac := k - whole * 1000
-			n := neg + dump_lead8(dst[neg:], whole)
+			n := neg + spell.put_u64(dst[neg:], whole)
 			if frac == 0 { return n, true }
 			dst[n] = '.'; d1 := frac / 100; rem := frac - d1 * 100; d2 := rem / 10; d3 := rem - d2 * 10
 			dst[n + 1] = '0' + u8(d1)

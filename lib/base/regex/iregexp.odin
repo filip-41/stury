@@ -1,20 +1,31 @@
-package jsonpath
+#+private
+package regex
 
-import "base:runtime"
+// Strict RFC 9485 I-Regexp validator and translator to Oniguruma syntax.
+// I-Regexp is a portable subset of regular expressions (used by RFC 9535 JSONPath `search` and `match`):
+// `.` excludes both `\n` and `\r`, `^`/`$` are literal characters, groups are non-capturing, and only
+// single-character escapes and Unicode general-category escapes (`\p{...}` / `\P{...}`) are permitted.
+
 import "core:strings"
 import "core:unicode/utf8"
-import "stury:lib/base/regex"
 
-// Strict RFC 9485 I-Regexp validator and translator to `stury:lib/base/regex` (Oniguruma syntax).
+// Cap group nesting so the translated pattern stays safely under `MAX_PARSE_DEPTH` (1024).
+@(private = "file")
+MAX_IREGEXP_DEPTH :: 500
 
-@(private)
-translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder, max_depth := 500) -> bool {
+// Validates `pat` against RFC 9485 and writes the equivalent Oniguruma pattern into `out`.
+// With `anchored`, wraps the output in `\A(?:...)\z` for whole-string matching (RFC 9535 `match`).
+@(require_results)
+translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder) -> bool {
 	if anchored {
 		strings.write_string(out, `\A(?:`)
 	}
 	i, n, paren_depth := 0, len(pat), 0
 	can_quantify := false
 	for i < n {
+		if gate_failed(out.buf.allocator) {
+			return false
+		}
 		c := pat[i]
 		switch c {
 		case '|':
@@ -23,7 +34,7 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder, ma
 			can_quantify = false
 		case '(':
 			paren_depth += 1
-			if paren_depth > max_depth {
+			if paren_depth > MAX_IREGEXP_DEPTH {
 				return false
 			}
 			strings.write_string(out, "(?:")
@@ -75,8 +86,8 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder, ma
 				strings.write_byte(out, c)
 				i += 1
 			} else {
-				r, w := decode_strict_utf8(pat[i:])
-				if w == 0 || !is_scalar_value(r) {
+				r, w := utf8.decode_rune_in_string(pat[i:])
+				if r == utf8.RUNE_ERROR && w == 1 {
 					return false
 				}
 				strings.write_string(out, pat[i:i + w])
@@ -91,31 +102,15 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder, ma
 	if anchored {
 		strings.write_string(out, `)\z`)
 	}
-	return true
+	return !gate_failed(out.buf.allocator)
 }
 
-@(private = "file")
-scan_quant_uint :: proc "contextless" (pat: string, i: ^int) -> (val: u64, ok: bool) {
-	start := i^
-	overflow := false
-	for i^ < len(pat) && pat[i^] >= '0' && pat[i^] <= '9' {
-		d := u64(pat[i^] - '0')
-		if val > (max(u64) - d) / 10 {
-			overflow = true
-		} else {
-			val = val * 10 + d
-		}
-		i^ += 1
-	}
-	return val, i^ > start && !overflow && val <= 100_000
-}
-
-// Parses `{n}`, `{n,}`, or `{n,m}` where `n <= m <= 100_000`.
-@(private = "file")
+// Parses `{n}`, `{n,}`, or `{n,m}` where `n <= m <= MAX_REPEAT`.
+@(private = "file", require_results)
 parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	i, n := idx^ + 1, len(pat)
-	min_val, min_ok := scan_quant_uint(pat, &i)
-	if !min_ok || i >= n {
+	min_val, min_digits := number(pat, &i, MAX_REPEAT + 1)
+	if min_digits == 0 || min_val > MAX_REPEAT || i >= n {
 		return false
 	}
 	if pat[i] == ',' {
@@ -124,8 +119,8 @@ parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) 
 			return false
 		}
 		if pat[i] != '}' {
-			max_val, max_ok := scan_quant_uint(pat, &i)
-			if !max_ok || max_val < min_val || i >= n {
+			max_val, max_digits := number(pat, &i, MAX_REPEAT + 1)
+			if max_digits == 0 || max_val > MAX_REPEAT || max_val < min_val || i >= n {
 				return false
 			}
 		}
@@ -139,7 +134,7 @@ parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) 
 }
 
 // Parses RFC 9485 `charClassExpr = "[" [ "^" ] ( "-" / CCE1 ) *CCE1 [ "-" ] "]"`.
-@(private = "file")
+@(private = "file", require_results)
 parse_iregexp_class :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	i, n := idx^ + 1, len(pat)
 	strings.write_byte(out, '[')
@@ -153,16 +148,11 @@ parse_iregexp_class :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bo
 	if pat[i] == '-' {
 		strings.write_string(out, `\-`)
 		i += 1
-		if i < n && pat[i] == ']' {
-			strings.write_byte(out, ']')
-			idx^ = i + 1
-			return true
-		}
-		if i < n && pat[i] == '-' {
-			return false
-		}
 	}
 	for i < n && pat[i] != ']' {
+		if gate_failed(out.buf.allocator) {
+			return false
+		}
 		if pat[i] == '-' {
 			if i + 1 < n && pat[i + 1] == ']' {
 				strings.write_string(out, `\-`)
@@ -188,9 +178,6 @@ parse_iregexp_class :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bo
 				break
 			}
 			i += 1
-			if i >= n || (pat[i] == '\\' && i + 1 < n && (pat[i + 1] == 'p' || pat[i + 1] == 'P')) {
-				return false
-			}
 			strings.write_byte(out, '-')
 			r2, ok2 := parse_iregexp_ccchar(pat, &i, out)
 			if !ok2 || r1 > r2 {
@@ -206,7 +193,7 @@ parse_iregexp_class :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bo
 	return true
 }
 
-@(private = "file")
+@(private = "file", require_results)
 parse_iregexp_ccchar :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (rune, bool) {
 	i := idx^
 	if i >= len(pat) {
@@ -220,16 +207,12 @@ parse_iregexp_ccchar :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (
 		return parse_iregexp_single_char_esc(pat, idx, out)
 	}
 	if c < 0x80 {
-		if c == '&' {
-			strings.write_string(out, `\&`)
-		} else {
-			strings.write_byte(out, c)
-		}
+		strings.write_byte(out, c)
 		idx^ = i + 1
 		return rune(c), true
 	}
-	r, w := decode_strict_utf8(pat[i:])
-	if w == 0 || !is_scalar_value(r) {
+	r, w := utf8.decode_rune_in_string(pat[i:])
+	if r == utf8.RUNE_ERROR && w == 1 {
 		return 0, false
 	}
 	strings.write_string(out, pat[i:i + w])
@@ -237,7 +220,7 @@ parse_iregexp_ccchar :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (
 	return r, true
 }
 
-@(private = "file")
+@(private = "file", require_results)
 parse_iregexp_escape :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	if idx^ + 1 >= len(pat) {
 		return false
@@ -249,7 +232,7 @@ parse_iregexp_escape :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> b
 	return ok
 }
 
-@(private = "file")
+@(private = "file", require_results)
 parse_iregexp_single_char_esc :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> (r: rune, ok: bool) {
 	i := idx^
 	if i + 1 >= len(pat) {
@@ -257,11 +240,16 @@ parse_iregexp_single_char_esc :: proc(pat: string, idx: ^int, out: ^strings.Buil
 	}
 	c := pat[i + 1]
 	switch c {
-	case '(', ')', '*', '+', '-', '.', '?', '[', '\\', ']', '^', '{', '|', '}': r = rune(c)
-	case 'n': r = '\n'
-	case 'r': r = '\r'
-	case 't': r = '\t'
-	case: return 0, false
+	case '(', ')', '*', '+', '-', '.', '?', '[', '\\', ']', '^', '{', '|', '}':
+		r = rune(c)
+	case 'n':
+		r = '\n'
+	case 'r':
+		r = '\r'
+	case 't':
+		r = '\t'
+	case:
+		return 0, false
 	}
 	strings.write_byte(out, '\\')
 	strings.write_byte(out, c)
@@ -269,7 +257,7 @@ parse_iregexp_single_char_esc :: proc(pat: string, idx: ^int, out: ^strings.Buil
 	return r, true
 }
 
-@(private = "file")
+@(private = "file", require_results)
 parse_iregexp_prop :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	i := idx^
 	if i + 3 >= len(pat) || pat[i + 2] != '{' {
@@ -285,56 +273,17 @@ parse_iregexp_prop :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> boo
 	return true
 }
 
-@(private = "file")
+@(private = "file", require_results)
 is_iregexp_category :: proc "contextless" (name: string) -> bool {
 	switch name {
 	case "L", "Lu", "Ll", "Lt", "Lm", "Lo",
-	     "M", "Mn", "Mc", "Me",
-	     "N", "Nd", "Nl", "No",
-	     "P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-	     "S", "Sm", "Sc", "Sk", "So",
-	     "Z", "Zs", "Zl", "Zp",
-	     "C", "Cc", "Cf", "Co", "Cn":
+		"M", "Mn", "Mc", "Me",
+		"N", "Nd", "Nl", "No",
+		"P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+		"S", "Sm", "Sc", "Sk", "So",
+		"Z", "Zs", "Zl", "Zp",
+		"C", "Cc", "Cf", "Co", "Cn":
 		return true
 	}
 	return false
-}
-
-@(private)
-decode_strict_utf8 :: proc "contextless" (s: string) -> (r: rune, w: int) {
-	if len(s) == 0 {
-		return 0, 0
-	}
-	if s[0] < 0x80 {
-		return rune(s[0]), 1
-	}
-	r, w = utf8.decode_rune_in_string(s)
-	if (r == utf8.RUNE_ERROR && w == 1) || !is_scalar_value(r) {
-		return 0, 0
-	}
-	return r, w
-}
-
-@(private)
-is_scalar_value :: #force_inline proc "contextless" (r: rune) -> bool {
-	return r >= 0 && r <= 0x10FFFF && !(r >= 0xD800 && r <= 0xDFFF)
-}
-
-@(private)
-compile_iregexp :: proc(pat: string, anchored: bool, allocator, scratch: runtime.Allocator) -> (re: ^regex.Regex, state: Compiled_Pattern_State, oom: bool) {
-	b: strings.Builder
-	strings.builder_init_len_cap(&b, 0, len(pat) + 16, scratch)
-	defer strings.builder_destroy(&b)
-	if !translate_iregexp(pat, anchored, &b) {
-		return nil, .Invalid, false
-	}
-	compiled, err := regex.compile(strings.to_string(b), .Oniguruma, {}, allocator, scratch, automaton = true, spans = false)
-	if err.kind != .None {
-		return nil, .Invalid, err.kind == .Memory
-	}
-	ptr, alloc_err := new_clone(compiled, allocator)
-	if alloc_err != nil {
-		return nil, .Invalid, true
-	}
-	return ptr, .Valid, false
 }

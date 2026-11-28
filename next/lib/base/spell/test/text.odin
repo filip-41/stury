@@ -351,3 +351,72 @@ test_utf8_walks_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, spell.skip_continuations(only_conts, -1), 3)
 	testing.expect_value(t, spell.skip_continuations(only_conts, 0), 3)
 }
+
+// `ascii_16`, `text_scan`, and `text_fault` agree across short masked loads, overlapping loads, >128B runs,
+// non-ASCII trailing bytes, and strict vs tolerant ill-formed UTF-8.
+@(test)
+ascii_16_text_scan_and_text_fault :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Short masked path (`n <= 16`) with `q + 16 <= len(src)` vs tail shortfall (`q + 16 > len(src)`).
+	short_buf := make([]u8, 32)
+	defer delete(short_buf)
+	for i in 0 ..< len(short_buf) {
+		short_buf[i] = 'a'
+	}
+	for n in u64(0) ..= 16 {
+		// Non-ASCII right after `q + n` must not taint `ascii_16` when `n <= 16`.
+		short_buf[n] = 0xFF
+		testing.expect(t, spell.ascii_16(short_buf, 0, n))
+		bad, lax := spell.text_fault(short_buf, 0, n, false)
+		testing.expect(t, bad == -1 && !lax)
+		short_buf[n] = 'a'
+	}
+	// When `q + 16 > len(src)`, `ascii_16` declines (returns false) and `text_fault` falls through to `text_scan`.
+	testing.expect(t, !spell.ascii_16(short_buf, 17, 15))
+	bad_tail, lax_tail := spell.text_fault(short_buf, 17, 15, false)
+	testing.expect(t, bad_tail == -1 && !lax_tail)
+
+	// Overlapping loads (`n` in `17..=128`) and `n = 129 > ASCII_RUN_MAX`.
+	long_buf := make([]u8, 256)
+	defer delete(long_buf)
+	for i in 0 ..< len(long_buf) {
+		long_buf[i] = 'z'
+	}
+	for n in ([]u64{17, 31, 32, 33, 64, 127, 128}) {
+		testing.expect(t, spell.ascii_16(long_buf, 0, n))
+		long_buf[n - 1] = 0x80
+		testing.expect(t, !spell.ascii_16(long_buf, 0, n))
+		long_buf[n - 1] = 'z'
+	}
+	testing.expect(t, !spell.ascii_16(long_buf, 0, 129))
+	bad_long, lax_long := spell.text_fault(long_buf, 0, 129, false)
+	testing.expect(t, bad_long == -1 && !lax_long)
+
+	// Valid multi-byte UTF-8 via `text_scan` and `text_fault`.
+	utf8_ok := transmute([]u8)string("hello € 😀 world")
+	b1, l1 := spell.text_scan(utf8_ok, 0, u64(len(utf8_ok)), false)
+	testing.expect(t, b1 == -1 && !l1)
+	b2, l2 := spell.text_fault(utf8_ok, 0, u64(len(utf8_ok)), true)
+	testing.expect(t, b2 == -1 && !l2)
+
+	// Ill-formed UTF-8: strict returns exact first bad byte offset; tolerant accepts with `lax == true`.
+	cases := []struct {
+		raw:      string,
+		want_bad: int,
+	}{
+		{"abc\x80def", 3},
+		{"€\xED\xA0\x80x", 3},
+		{"ok\xE2\x82", 2},
+		{"\xF0\x9F\x98\x80\xFF\xFE\xC0\xAF", 4},
+	}
+	for c in cases {
+		raw := transmute([]u8)c.raw
+		sb, sl := spell.text_scan(raw, 0, u64(len(raw)), false)
+		testing.expectf(t, sb == c.want_bad && !sl, "strict text_scan(%x): got (%d, %v), want (%d, false)", raw, sb, sl, c.want_bad)
+		tb, tl := spell.text_scan(raw, 0, u64(len(raw)), true)
+		testing.expectf(t, tb == -1 && tl, "tolerant text_scan(%x): got (%d, %v), want (-1, true)", raw, tb, tl)
+		fb, fl := spell.text_fault(raw, 0, u64(len(raw)), false)
+		testing.expectf(t, fb == c.want_bad && !fl, "strict text_fault(%x): got (%d, %v)", raw, fb, fl)
+	}
+}

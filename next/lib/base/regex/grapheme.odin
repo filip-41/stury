@@ -101,6 +101,6 @@ hangul_joins :: proc(prev, r: rune) -> bool {
 	if unicode.is_hangul_syllable_lv(prev) || vowel(prev) {
 		return vowel(r) || unicode.is_hangul_syllable_trailing(r)
 	}
-	trailing := unicode.is_hangul_syllable_trailing
-	return (unicode.is_hangul_syllable_lvt(prev) || trailing(prev)) && trailing(r)
+	return (unicode.is_hangul_syllable_lvt(prev) || unicode.is_hangul_syllable_trailing(prev)) &&
+		unicode.is_hangul_syllable_trailing(r)
 }

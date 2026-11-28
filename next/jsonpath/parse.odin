@@ -1012,3 +1012,23 @@ parse_index_or_slice :: proc(p: ^Parser) -> (sel: Selector, ok: bool) {
 	}
 	return sel, true
 }
+
+@(private = "file")
+decode_strict_utf8 :: proc "contextless" (s: string) -> (r: rune, w: int) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	if s[0] < 0x80 {
+		return rune(s[0]), 1
+	}
+	r, w = utf8.decode_rune_in_string(s)
+	if (r == utf8.RUNE_ERROR && w == 1) || !is_scalar_value(r) {
+		return 0, 0
+	}
+	return r, w
+}
+
+@(private = "file")
+is_scalar_value :: #force_inline proc "contextless" (r: rune) -> bool {
+	return r >= 0 && r <= 0x10FFFF && !(r >= 0xD800 && r <= 0xDFFF)
+}

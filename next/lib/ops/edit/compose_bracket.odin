@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:container/handle_map"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Bracket-family composer (JSON, JSONC, JSON5).
@@ -93,7 +94,7 @@ bracket_frag_check :: proc(user: rawptr, out: []u8, recs: []Splice_Record, scrat
 		if !rec.subtree_only || rec.full_rewalk { return true, nil }
 		frag := out[rec.dst_lo:rec.dst_hi]
 		if is_simple_json_scalar(frag) { continue }
-		if has_utf8_bom(frag) || bytes.index_byte(frag, '[') >= 0 || bytes.index_byte(frag, '{') >= 0 ||
+		if spell.bom_length(frag) != 0 || bytes.index_byte(frag, '[') >= 0 || bytes.index_byte(frag, '{') >= 0 ||
 			(cx.spec.allows_comments && bytes.index(frag, transmute([]u8)string("//")) >= 0) {
 			return true, nil
 		}

@@ -25,7 +25,7 @@ HEX_NIBBLE: [256]u8 = {
 	'a' = 10, 'b' = 11, 'c' = 12, 'd' = 13, 'e' = 14, 'f' = 15,
 }
 
-// The four hex digits at `h` as a 16-bit value, and whether all four are hex digits. Four bytes must be readable;
+// The four hex digits at `h` as a 16-bit value, and whether all four are hex digits. Four bytes must be readable.
 // `unit` is unspecified when `ok` is false.
 @(require_results)
 hex4 :: #force_inline proc "contextless" (h: [^]u8) -> (unit: u32, ok: bool) #no_bounds_check {

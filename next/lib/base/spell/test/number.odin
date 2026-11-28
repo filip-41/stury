@@ -316,7 +316,7 @@ expect_fold_sweep :: proc(
 }
 
 // `number_fraction` agrees with `number_strict` across the `FOLD_WORDS_FROM + 19` (43) threshold, covering the
-// merged-word (`<= 7`), Clinger (`8..15`), fast-float (`16..19`), and long-decimal (`> 19`) paths.
+// Clinger (`<= 15`), fast-float (`16..19`), and long-decimal (`> 19`) paths.
 @(test)
 number_fraction_across_fold_words_boundary :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -671,13 +671,25 @@ zmij_and_integer_formatting :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && string(buf[:n]) == c.want, "put_f32(%v): got %q, want %q", c.v, string(buf[:n]), c.want)
 	}
 
-	// `float64_text` jq layout agreement (plain up to 1e15, `.0` on whole, empty on non-finite).
+	// `float64_text` jq layout agreement (plain up to 1e15 past digits, `.0` on whole, empty on non-finite).
 	jq_cases := []struct {v: f64, want: string}{
 		{0.0, "0.0"}, {transmute(f64)(u64(1) << 63), "-0.0"}, {1e6, "1000000.0"}, {1e15, "1000000000000000.0"},
 		{1e16, "1e+16"}, {1e-4, "0.0001"}, {1e-5, "1e-05"}, {math.nan_f64(), ""}, {math.inf_f64(-1), ""},
+		{-1.2345678901234567e+31, "-12345678901234567000000000000000.0"},
 	}
 	for c in jq_cases {
-		s, ok := spell.float64_text(c.v, buf[:32])
+		for &b in buf {
+			b = 0xAA
+		}
+		s, ok := spell.float64_text(c.v, buf[:35])
 		testing.expectf(t, ok && s == c.want, "float64_text(%v): got %q, want %q", c.v, s, c.want)
+		testing.expect_value(t, buf[35], u8(0xAA))
 	}
+	// Rejects finite floats when `len(buf) < 35` without writing past `buf`.
+	for &b in buf {
+		b = 0x55
+	}
+	short_s, short_ok := spell.float64_text(-1.2345678901234567e+31, buf[:34])
+	testing.expect(t, !short_ok && short_s == "")
+	testing.expect_value(t, buf[34], u8(0x55))
 }
