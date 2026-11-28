@@ -1,34 +1,34 @@
 package tape
 
-// A path is a chain of steps from a value to the values it reaches, and a read follows it through a text or a document.
+// A path is a sequence of steps from a root value to target values, followed during a streaming read or document query.
 
-// A member by its decoded key.
+// Selects an object member by its decoded key name.
 Name :: distinct string
 
-// An element by position, negative from the end.
+// Selects an array element by position; negative indices count from the end.
 Index :: distinct int
 
-// Every member or element, or with a `limit` the first `limit` of them in text order. Under `.Last` a member is final
-// only at its object's close, so a limit cuts the members of an object under `.First` only. A limit on a whole path's
-// answers, as jq's `first(f)` reads, is the path's in `demand_of`.
+// Selects every member of an object or element of an array, or the first `limit` children in source order.
+// Under `.Last`, an object member is not final until the object closes, so `limit` only truncates objects under `.First`.
+// Whole-path answer limits (like jq's `first(f)`) are configured on `demand_of` instead.
 All :: struct {
-	limit: i32, // 0 for no limit
+	limit: i32, // 0 means no limit
 }
 
-// The elements from `lo` up to `hi`, either negative from the end, `hi` nil for every one past `lo`, and with a
-// `limit` the first `limit` of them. Its numbers are 32 bits, as a kept child's index is, which keeps a step small.
+// Selects array elements in `[lo, hi)` (either end may be negative to count from the end; `hi == nil` runs to the end),
+// capped at the first `limit` elements. Indices are 32-bit to match kept-child indices and keep `Step` compact.
 Slice :: struct {
 	lo:    i32,
 	hi:    Maybe(i32),
-	limit: i32, // 0 for no limit
+	limit: i32, // 0 means no limit
 }
 
 #assert(size_of(Slice) == 16)
 
-// The value and every value under it, in document order, as jq's and JSONPath's `..` read. An object's members are
-// visited as written, as `All` takes them, and a `Name` past it takes every member of its key, as `.Group` reads. A
-// value the steps past it cannot follow gives no answer. A scan refuses a step from the end past it, which `query`
-// answers, and `find` a step of any kind past it.
+// Recursive descent (`..` in jq and JSONPath): visits the value and every descendant in document order.
+// Object members are visited as written (like `All`), and a following `Name` matches every occurrence (like `.Group`).
+// Values that subsequent steps cannot enter produce no answer. `scan` refuses from-end steps after `Descend`
+// (handled by `query`), and `find` refuses any step after `Descend`.
 Descend :: struct {}
 
 Step :: union #no_nil {
@@ -39,19 +39,21 @@ Step :: union #no_nil {
 	Descend,
 }
 
-// How much of the value at a path's end a read keeps. A scalar is kept whole under every grain.
+// How much of a matched value a partial read retains. Scalars are always kept whole.
 Grain :: enum u8 {
 	Whole,
-	Keys, // an object's members, each container value an unread node, or an array's length
-	Exists, // whether the value exists, and its type, which tells its truthiness
+	Keys,   // keeps object keys (with container values left unread) or an array's length
+	Exists, // keeps only existence and value kind (enough for truthiness checks)
 }
 
-// How a read takes the members of one object that share a key. `.Default` is the format's own, `Format.dups`, which is
-// `.Last` for JSON. A path read takes one member under `.Last` and `.First`, and every one in document order under
-// `.Group`, as a repeated markup name reads. A build keeps every member under `.All` and `.Group`, one under `.Last`
-// and `.First`, and fails at the second key under `.Refuse`. A path read takes `.All` and `.Refuse` as `.Last`. A
-// table's row, whose keys are its header's names, is such an object: under `.First` and `.Last` the cells of a name the
-// build dropped are stored and no read reaches them, and the name lists at its last place under `.Last`.
+// Policy for duplicate keys within one object:
+// - `.Default`: use the format's own policy (`Format.dups`, e.g. `.Last` for JSON).
+// - `.First` / `.Last`: builds keep one member per key; path reads select the first or last occurrence.
+// - `.All`: builds keep every member; path reads treat `.All` as `.Last`.
+// - `.Refuse`: builds fail on the second occurrence; path reads treat `.Refuse` as `.Last`.
+// - `.Group`: builds keep every member; path reads yield every occurrence in document order (e.g. repeated XML elements).
+// Tabular rows follow the same rules via their header names: dropped cells stay stored in the row but are skipped by readers,
+// and under `.Last` the header name resolves to its final column.
 Duplicates :: enum u8 {
 	Default,
 	Last,
@@ -61,30 +63,30 @@ Duplicates :: enum u8 {
 	Group,
 }
 
-// The options of a path read beyond `Options`.
+// Extra options specific to path reads (`find` and `scan`).
 Read_Options :: struct {
-	stop_early: bool, // once the answer is known the walk ends, and the text past it is not validated
+	stop_early: bool, // stop walking once the answer is settled, without validating remaining bytes
 }
 
-// The value a path reached in a text with no document, or why none was reached.
+// Result of a document-free `find` query: the matched value's source span, or why no value was reached.
 Span_Answer :: struct {
-	lo, hi:    u64, // the value's authored span, zero for a `.Missing`
+	lo, hi:    u64, // authored source span; zero when `.Missing`
 	kind:      Kind,
-	outcome:   Presence, // `.Found`, `.Wrong_Kind` for the value a step could not enter, or `.Missing`
+	outcome:   Presence, // `.Found`, `.Wrong_Kind` (step could not enter), or `.Missing`
 	spelling:  u16,
-	head:      u8, // the bytes of the authored span before the value's own, as a string's opening quote
-	tail:      u8, // the bytes of the authored span after the value's own
-	tolerated: bool, // the text the read judged broke a rule its tolerances let it break
+	head:      u8, // leading syntax bytes before the value payload (e.g. opening quote)
+	tail:      u8, // trailing syntax bytes after the value payload
+	tolerated: bool, // true if input broke a tolerated rule within the bytes inspected
 }
 
 #assert(size_of(Span_Answer) == 24)
 
-// The node of a scalar answer, which the format's readers take with the text it is in.
+// Builds a scalar `Node` from a `Span_Answer` so format readers (`node_text`, `node_number`) can decode it directly.
 answer_node :: proc "contextless" (a: Span_Answer) -> Node {
 	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - u64(a.head) - u64(a.tail)), kind = a.kind, role = .Value, spelling = a.spelling}
 }
 
-// Whether two paths hold identical steps.
+// Reports whether two paths contain identical steps.
 @(require_results)
 steps_equal :: proc "contextless" (a, b: []Step) -> bool {
 	if len(a) != len(b) {

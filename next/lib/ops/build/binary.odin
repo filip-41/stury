@@ -42,8 +42,13 @@ Binary_Receipt :: struct {
 	child:  bool,
 }
 
+// Where a binary walk of a text in pieces resumes: at byte `i`, `d` levels deep with innermost frame `top`,
+// and `passing` true when skipping the value of a skipped key.
 @(private = "file")
-Binary_Cut :: hook.Piece_Cut
+Binary_Cut :: struct {
+	i, d, top: u64,
+	passing:   bool,
+}
 
 // Shared streaming piece state embedded by CBOR and MessagePack `Piece`.
 Binary_Piece :: struct {
@@ -559,10 +564,67 @@ binary_piece_free :: proc(p: ^tape.Pieces, $P: typeid) {
 	hook.piece_release(p)
 }
 
+// Copies `d` levels of `stack` into `frames` using `frames.allocator` (never falling back to the global heap).
+// Returns false on byte-size overflow, nil allocator when growth is needed, or allocation failure.
+@(private = "file")
+binary_piece_levels :: proc "contextless" (frames: ^[dynamic]u8, stack: [^]$L, d: u64) -> bool {
+	when size_of(L) > 0 {
+		if d > u64(max(int) / size_of(L)) {
+			return false
+		}
+	}
+	size := int(d) * size_of(L)
+	raw := (^runtime.Raw_Dynamic_Array)(frames)
+	if size > raw.cap {
+		alloc := frames.allocator
+		if alloc.procedure == nil {
+			return false
+		}
+		if !binary_piece_levels_grow(raw, size, alloc) {
+			return false
+		}
+	}
+	raw.len = size
+	if size > 0 {
+		intrinsics.mem_copy_non_overlapping(raw.data, stack, size)
+	}
+	return true
+}
+
+@(private = "file", cold)
+binary_piece_levels_grow :: #force_no_inline proc "contextless" (raw: ^runtime.Raw_Dynamic_Array, size: int, alloc: runtime.Allocator) -> bool {
+	context = runtime.Context{allocator = alloc}
+	block: []u8
+	err: runtime.Allocator_Error
+	if raw.data == nil || raw.cap == 0 {
+		block, err = runtime.mem_alloc_non_zeroed(size, align_of(u8), alloc)
+	} else {
+		block, err = runtime.non_zero_mem_resize(raw.data, raw.cap, size, align_of(u8), alloc)
+	}
+	if err != nil || len(block) < size || raw_data(block) == nil {
+		return false
+	}
+	raw.data = raw_data(block)
+	raw.cap = size
+	return true
+}
+
+// Drops claims whose required byte offset has been reached by `to`.
+@(private = "file")
+binary_piece_claims_prune :: proc(claims: ^[dynamic][2]u64, to: u64) {
+	for k := 0; k < len(claims); {
+		if claims[k][1] <= to {
+			ordered_remove(claims, k)
+		} else {
+			k += 1
+		}
+	}
+}
+
 // Saves open walk frames into `s` before ending a piece window at `i`.
 binary_piece_cut :: proc "contextless" (s: ^Binary_Piece, stack: [^]$Level, i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	s.cut = {i, d, top, passing}
-	if !hook.piece_levels(&s.frames, stack, d) {
+	if !binary_piece_levels(&s.frames, stack, d) {
 		return hook.walk_result(i, hook.WALK_NO_MEMORY)
 	}
 	return hook.walk_result(i, hook.WALK_MORE)
@@ -575,7 +637,7 @@ binary_piece_nest :: proc "contextless" (s: ^Binary_Piece, stack: [^]$Level, r: 
 		return r
 	}
 	s.outer = {start, d, top, false}
-	if !hook.piece_levels(&s.outer_frames, stack, d) {
+	if !binary_piece_levels(&s.outer_frames, stack, d) {
 		return hook.walk_result(start, hook.WALK_NO_MEMORY)
 	}
 	return r
@@ -671,7 +733,7 @@ binary_piece_read :: proc(
 	if s.refused {
 		r = hook.walk_result(to, hook.WALK_NO_MEMORY)
 	}
-	hook.piece_claims_prune(&s.claims, to)
+	binary_piece_claims_prune(&s.claims, to)
 	if len(s.claims) > 0 {
 		if !s.more {
 			r = hook.walk_result(s.claims[0][0], u8(tape.Fault_Kind.Truncated), count_too_large_detail)

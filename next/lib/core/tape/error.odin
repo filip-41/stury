@@ -4,21 +4,21 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
-// Resource limits for one read, check or query run. 0 means no limit, except for `depth` and `expansion`, which then
-// take their defaults.
+// Resource limits for a single read, schema check, or query. Zero means unlimited,
+// except `depth` and `expansion` which fall back to `DEFAULT_DEPTH` and `default_expansion`.
 Budget :: struct {
-	depth:     u32, // deepest nesting, 0 for `DEFAULT_DEPTH`
-	nodes:     u32, // most nodes a build keeps
-	// Bytes, counted per allocator block. A build with `Options.runner` counts the blocks of its parts, which may fit a
-	// budget a build on one thread is refused.
+	depth:     u32, // maximum nesting depth (0 = `DEFAULT_DEPTH`)
+	nodes:     u32, // maximum nodes a build may retain
+	// Memory cap counted per allocator block. Parallel builds (`Options.runner`) account for each worker's
+	// allocations separately, so a parallel build may fit under a cap that a single-threaded build exceeds.
 	memory:    u64,
-	steps:     u64, // containers a walk opens, regex backtracks, schema branches, evaluator calls and loop turns
-	// Bytes a text's references may expand to, an XML entity's replacement text or a YAML alias's value, each counted
-	// with the references it holds. 0 for `default_expansion` of the text's length.
+	steps:     u64, // work counter (containers opened, regex backtracks, schema branches, evaluator steps)
+	// Maximum expanded bytes from references (XML entities, YAML aliases), including nested expansions
+	// (0 = `default_expansion(len(src))`).
 	expansion: u64,
 }
 
-// Which `Budget` limit an `Exceeded` ran out of.
+// Identifies which `Budget` limit an `Exceeded` error hit.
 Budget_Kind :: enum u8 {
 	None,
 	Depth,
@@ -28,52 +28,51 @@ Budget_Kind :: enum u8 {
 	Expansion,
 }
 
-// The nesting depth a read allows when `Budget.depth` is 0.
+// Default maximum nesting depth when `Budget.depth` is 0.
 DEFAULT_DEPTH :: 10_000
 
-// The expansion a text of `n` bytes may reach when `Budget.expansion` is 0: 8 MiB, or a hundred times the text when
-// that is more.
+// Default reference-expansion cap for an `n`-byte input: `max(8 MiB, 100 * n)` (saturating).
 @(require_results)
 default_expansion :: proc "contextless" (n: u64) -> u64 {
 	return max(8 << 20, n * 100 if n <= max(u64) / 100 else max(u64))
 }
 
-// The `at` of an error that names no byte of the text.
+// Sentinel byte offset for errors not tied to a specific input position.
 NO_BYTE :: max(u64)
 
-// A `Budget` limit that ran out.
+// Error returned when a `Budget` limit is exceeded.
 Exceeded :: struct {
-	at:   u64, // the byte the read was at, or `NO_BYTE` when no single byte applies (e.g. memory)
+	at:   u64, // offending byte offset, or `NO_BYTE` when no single offset applies (e.g. memory)
 	kind: Budget_Kind,
 }
 
 Fault_Kind :: spell.Fault_Kind
 
-// Why and where a text failed to parse.
+// Syntax or semantic parse error with its source byte offset and format-specific rule detail.
 Fault :: struct {
 	at:     u64,
 	rules:  ^Rules,
 	kind:   Fault_Kind,
-	detail: u8, // index into `rules.details`, 0 for none
+	detail: u8, // index into `rules.details` (0 = use generic `Fault_Kind` rule)
 }
 
-// A format's fault rules, in rodata. `details[d]` holds the code and message of detail `d`, and `details[0]` is unused.
+// Static table of fault rules for one format. `details[0]` is unused; `details[d]` describes detail code `d`.
 Rules :: struct {
 	format:  string,
 	details: []Rule,
 }
 
 Rule :: struct {
-	code:    string, // stable, for callers to match on
-	message: string, // may change
+	code:    string, // stable identifier for programmatic matching
+	message: string, // human-readable description (subject to wording changes)
 }
 
-// An option the read does not take, which it names.
+// Error returned when a caller passes an unsupported option name.
 Bad_Option :: struct {
 	option: string,
 }
 
-// The error of a library call, one arm per cause.
+// Top-level library error union.
 Error :: union {
 	Fault,
 	runtime.Allocator_Error,
@@ -105,7 +104,7 @@ BUDGET_MESSAGES := [Budget_Kind]string {
 	.Expansion = "Exceeds the expansion limit",
 }
 
-// The rule of fault `f`: its format's detail, or else its kind's.
+// Returns the format-specific rule for fault `f`, falling back to its generic `Fault_Kind` rule.
 @(require_results)
 fault_rule :: proc "contextless" (f: Fault) -> Rule {
 	if f.detail != 0 && f.rules != nil && int(f.detail) < len(f.rules.details) {
@@ -114,10 +113,9 @@ fault_rule :: proc "contextless" (f: Fault) -> Rule {
 	return KIND_RULES[f.kind if f.kind <= max(Fault_Kind) else .None]
 }
 
-// Writes the message of `err`, an error of a read of `src`, a text of `format`, into `buf` and returns it, cut to
-// `len(buf)` bytes. An error that names a byte starts with its line and column, both from 1, where a line ends at LF
-// and a column counts bytes, or in a `.Binary` format with `byte` and its offset, from 0, as a binary text has no
-// lines. Nil gives an empty message.
+// Formats `err` into `buf` (truncated to `len(buf)`) for an input `src` of `format`.
+// Positioned errors are prefixed with 1-based `line:col: ` (byte column after LF), or 0-based `byte N: ` for `.Binary`
+// formats. Returns `""` when `err == nil`.
 @(require_results)
 error_message :: proc "contextless" (buf: []u8, err: Error, src: []u8, format: ^Format = nil) -> string {
 	m := Message{buf = buf}
@@ -173,16 +171,9 @@ message_text :: proc "contextless" (m: ^Message, s: string) {
 
 @(private = "file")
 message_number :: proc "contextless" (m: ^Message, v: u64) {
-	digits: [20]u8
-	i := len(digits)
-	for v := v; ; v /= 10 {
-		i -= 1
-		digits[i] = '0' + u8(v % 10)
-		if v < 10 {
-			break
-		}
-	}
-	message_text(m, string(digits[i:]))
+	digits: [24]u8 = ---
+	n := spell.put_u64(&digits[0], v)
+	message_text(m, string(digits[:n]))
 }
 
 // Writes `line:col: ` of byte `at` of `src`, clamped to its length, or of a `binary` text `byte at: `.

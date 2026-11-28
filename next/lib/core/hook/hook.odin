@@ -4,78 +4,71 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/tape"
 
-// The protocol between a format's walk and its hooks, imported by formats, the hooks of `lib/ops` and the C ABI. A hook
-// consumes a walk's tokens, as a document's builder does, and a validate has none. A hook is a compile-time parameter
-// of the walk, which is compiled once per hook with the hook inlined.
+// Compile-time protocol connecting format walks to consumers (document builders, typed decoders, schema checkers,
+// and the C ABI). Each walk is parameterized on its hook type so hook callbacks inline directly and unused
+// capabilities compile away; pure validation uses `No_Hooks`.
 
-// A hook's answer to a token.
+// Control signal returned by a hook for each token.
 Action :: enum u8 {
 	Next,
-	// On an `Array` or `Object`, pass what it holds with no tokens up to its `End`, while the walk still validates its
-	// bytes. On a `Key`, pass the member's value with no token: a scalar is judged, a container is judged whole, and no
-	// `End` follows, as no opening token was given. The facts between the key and its value are still given. `Next` on
-	// any other token. Only a hook with `.Skips` gives it, and every walk honours it.
+	// On `.Array` or `.Object`: validate the container up to its matching `.End` without emitting inner tokens.
+	// On `.Key`: validate the member's value without emitting value or `.End` tokens (facts between key and value
+	// are still delivered). Treated as `.Next` on all other tokens. Requires `.Skips`.
 	Skip,
-	// On an `Array` or `Object`, validate it and the rest of the text with no more tokens. Only a hook with `.Skips`
-	// gives it.
+	// On `.Array` or `.Object`: validate this container and the remainder of the input without further tokens.
+	// Requires `.Skips`.
 	Rest,
-	// On an `Array` or `Object`, store it whole through the inner hook of the hook's `Keeps`, which then gets its `End`.
-	// Only a hook with `.Keeps` gives it.
+	// On `.Array` or `.Object`: record the full subtree through the hook's `Keeps` inner hook, then deliver the
+	// container's `.End` to the outer hook. Requires `.Keeps`.
 	Keep,
-	// On an `Object`, store its members through the hook's `Keeps` as `Keep` does, each container value as one node,
-	// which then gets its `End`. Only a hook with `.Keeps` gives it.
+	// On `.Object`: record members through `Keeps` like `.Keep`, storing each nested container value as a single
+	// stub node, then deliver `.End` to the outer hook. Requires `.Keeps`.
 	Keep_Stubs,
-	Stop, // end the walk after this token, and the text past it is not read
-	// Answer of a hook with `.Rooms` whose room has no place for the token's node. The walk grows the room and gives
-	// the token again.
+	Stop, // end the walk immediately without reading further input
+	// Returned by a `.Rooms` hook when its node buffer is full. The walk grows the buffer and retries the token.
 	Grow,
 }
 
-// Behaviors of a hook beyond taking tokens. The walk compiles in a capability's code only for a hook that names it.
+// Optional hook capabilities. Walks gate capability-specific code behind `when` checks so unused paths compile out.
 Capability :: enum u8 {
-	Skips, // answers `Skip` and `Rest`
-	Unspelled, // reads no number's spelling, so the walk gives a plain decimal `Number` a spelling of 0
-	Levels, // keeps a level per open container, through the protocol's `Levels`
-	Rooms, // stores each token's node in a room the walk checks, through the protocol's `Rooms`
-	Keeps, // answers `Keep` and `Keep_Stubs`, through the protocol's `Keeps`
-	Number_Blocks, // receives the arrays of numbers a walk reads in blocks
-	Walk, // reads values again inside its calls, in the walk set in its field `walk: rawptr`
-	Credits, // reads a key's escape credit, which the walk gives a key it reads whole and no other
-	// Answers `Skip` on a member's key the same way for the member at the same place in each object of an array, so a
-	// walk whose members are placed by position, as a delimited text's cells are, may pass such a member with no token
-	// once the hook skipped it in an earlier object. The walk adds the members it passed so to the hook's field
-	// `dropped: u64` before it gives the object's `End`, and learns the columns the hook takes from the first object
-	// only when its field `alike: bool` says the hook answers the same in every object. The objects after the first may
-	// be replayed through the hook's field `replay: Replay`.
+	Skips, // may return `.Skip` and `.Rest`
+	Unspelled, // ignores number spelling flags, allowing walks to leave plain decimal `.Number` spelling at 0
+	Levels, // maintains a per-open-container stack grown by the walk via `Protocol`'s `Levels`
+	Rooms, // writes each token's node into a buffer checked and grown by the walk via `Protocol`'s `Rooms`
+	Keeps, // may return `.Keep` and `.Keep_Stubs`, delegating inner tokens via `Protocol`'s `Keeps`
+	Number_Blocks, // accepts batched numeric arrays from walks that parse numbers in bulk
+	Walk, // re-enters the walk during callbacks via its `walk: rawptr` field
+	Credits, // inspects escape credits on keys scanned in full
+	// Skips object keys consistently by column position across rows of an array (e.g., CSV/TSV), allowing a
+	// positional walk to drop skipped columns without emitting key tokens once learned from the first row. The walk
+	// adds skipped cell counts to `dropped: u64` before `.End`, learns columns only while `alike: bool` is true, and
+	// replays subsequent rows through `replay: Replay`.
 	Columns,
-	// Reads a text in windows, so the walk keeps the state of the window in its field `piece`. A walk with it also
-	// counts steps.
+	// Supports streaming input in windows, storing cross-window state in the walk's `piece` field and counting steps.
 	Windows,
-	// Stores no node for a key token, as a table's rows name their cells by place through a header stored apart, so the
-	// walk makes no room for one. It stores the room's other tokens, so a hook with `.Unkeyed` has `.Rooms`.
+	// Omits key nodes from its `.Rooms` buffer (e.g., tabular rows sharing an external header). Requires `.Rooms`.
 	Unkeyed,
-	// Takes a replayed object's members as their value tokens, each in its turn and with no key, in place of the
-	// `cells` of its `Replay`, and answers each with `Next`. A hook with `.Cell_Values` has `.Columns`.
+	// Receives replayed `.Columns` rows as value tokens in column order with no keys (instead of `Replay.cells`),
+	// answering `.Next` to each. Requires `.Columns`.
 	Cell_Values,
-	// In an object, `b` points at the `Expected_Key` of the key it takes next, which it takes by moving `b` past
-	// `EXPECTED_STRIDE` bytes and changing nothing else, so a walk may match that key itself and give no token for it.
-	// The walk may keep the keys it matched in the `Expected_Memo` the hook's field `expected` points at.
+	// Uses `Regs.b` as a pointer to the next `Expected_Key` in an object and advances `b` by `EXPECTED_STRIDE` on
+	// match without side effects, allowing walks to match expected keys inline and skip emitting key tokens. Walks
+	// may cache matched keys in the `Expected_Memo` referenced by `expected`.
 	Expects,
 }
 
 Capabilities :: bit_set[Capability; u32]
 
-// The columns a walk of `.Columns` gives a bit each in its `u64` of the columns a hook takes, the last bit standing for
-// every column from there on, and so the most cells a record the hook replays holds.
+// Number of leading columns tracked individually in a `.Columns` bitmask; bit 63 covers column 63 and beyond,
+// capping the number of columns a replayed record can carry.
 COLUMN_BITS :: 63
 
 #assert(COLUMN_BITS + 1 == 8 * size_of(u64))
 
-// How a walk of `.Columns` replays the objects after the first. Before its first token the walk sets `fixed` to say that
-// each object after the first gives the keys of the columns the hook took in the first, at the same places, or the walk
-// ends at a fault. A hook that makes in such an object what it made in the first sets `replays` at the object's opening
-// token and clears it at its `End`. In between the walk gives the cells of the columns it learnt with no token: each is
-// the value token it would give, stored in the next entry of `cells` and counted in `given`.
+// State for replaying rows after the first in a `.Columns` walk. Before the first token, the walk sets `fixed` if
+// every subsequent row emits the same columns in the same positions (or fails). A hook that reuses the first row's
+// structure sets `replays` at row open and clears it at `.End`; between those, the walk writes each kept cell's
+// value token into `cells` and tallies them in `given`.
 Replay :: struct {
 	fixed:   bool,
 	replays: bool,
@@ -83,31 +76,104 @@ Replay :: struct {
 	given:   int,
 }
 
-// The key a hook with `.Expects` takes next: `word` the second word of its token with no spelling, `head` its first eight
-// bytes and `tail` its last eight, or for a key of at most eight bytes the mask of its bytes. `word` is `max(u64)` where
-// the hook expects no key. A key of more than sixteen bytes is the hook's to match.
+// Sentinel `Expected_Key.word` indicating no key is expected or the key cannot be matched unescaped.
+NO_EXPECTED_KEY :: max(u64)
+
+// Pre-encoded key for `.Expects` fast-path matching: `word` is the unescaped key token's second word (or
+// `NO_EXPECTED_KEY`), `head` holds the first up to 8 bytes (little-endian), and `tail` holds the last 8 bytes (or
+// the active byte mask when `len <= 8`). Keys longer than 16 bytes still fall back to the hook after prefix/suffix checks.
 Expected_Key :: struct {
 	word, head, tail: u64,
 }
 
-// The bytes from one `Expected_Key` of a hook to the next.
+// Returns true if any byte in little-endian word `w` requires a JSON escape (`< 0x20`, `'"'`, or `'\\'`).
+@(private = "file")
+has_escape8 :: #force_inline proc "contextless" (w: u64) -> bool {
+	LO :: u64(0x0101010101010101)
+	HI :: u64(0x8080808080808080)
+	ctrl := (w - LO * 0x20) &~ w
+	q := w ~ (LO * '"')
+	s := w ~ (LO * '\\')
+	return (ctrl | ((q - LO) &~ q) | ((s - LO) &~ s)) & HI != 0
+}
+
+// Packs `name` into an `Expected_Key` for fast unescaped key matching during a walk.
+// Returns `{word = NO_EXPECTED_KEY}` when `name` exceeds `u32` length or contains a byte that must be escaped
+// in JSON (`"`, `\`, or control byte `< 0x20`).
+expected_key :: proc "contextless" (name: string) -> Expected_Key {
+	n := len(name)
+	if u64(n) > u64(max(u32)) {
+		return {word = NO_EXPECTED_KEY}
+	}
+	p := raw_data(name)
+	if n <= 8 {
+		if n == 0 {
+			return {word = tape.key_word(0)}
+		}
+		head: u64
+		if n == 8 {
+			head = u64(intrinsics.unaligned_load((^u64le)(p)))
+		} else {
+			off := 0
+			if n >= 4 {
+				head = u64(intrinsics.unaligned_load((^u32le)(p)))
+				off = 4
+			}
+			if (n & 2) != 0 {
+				head |= u64(intrinsics.unaligned_load((^u16le)(p[off:]))) << (8 * uint(off))
+				off += 2
+			}
+			if (n & 1) != 0 {
+				head |= u64(p[off]) << (8 * uint(off))
+			}
+		}
+		mask := ~u64(0) >> (64 - 8 * uint(n))
+		// Unused high bytes are filled with 0xFF (`~mask`), which never triggers `has_escape8`.
+		if has_escape8(head | ~mask) {
+			return {word = NO_EXPECTED_KEY}
+		}
+		return {word = tape.key_word(u64(n)), head = head, tail = mask}
+	}
+	head := u64(intrinsics.unaligned_load((^u64le)(p)))
+	tail := u64(intrinsics.unaligned_load((^u64le)(p[n - 8:])))
+	if has_escape8(head) || has_escape8(tail) {
+		return {word = NO_EXPECTED_KEY}
+	}
+	end := n - 8
+	i := 8
+	for i + 8 <= end {
+		if has_escape8(u64(intrinsics.unaligned_load((^u64le)(p[i:])))) {
+			return {word = NO_EXPECTED_KEY}
+		}
+		i += 8
+	}
+	if i < end {
+		// Safe because `i < end` implies `end >= 9`, so `[end - 8 : end]` is in bounds and overlaps only verified bytes.
+		if has_escape8(u64(intrinsics.unaligned_load((^u64le)(p[end - 8:])))) {
+			return {word = NO_EXPECTED_KEY}
+		}
+	}
+	return {word = tape.key_word(u64(n)), head = head, tail = tail}
+}
+
+// Byte stride between consecutive `Expected_Key` entries in a `.Expects` hook's table.
 EXPECTED_STRIDE :: 48
 
-// The keys a walk matched for a hook with `.Expects`, by places of the walk's own, each entry a place and the `b` the
-// walk matched that place's key at, so that a key the walk knows repeats the bytes of the last key at its place is
-// taken at the same `b` with no compare. A walk reads only entries it wrote, so a memo needs no zeroing.
+// Walk-managed memo table for `.Expects` hooks: each slot stores `(place, b)` so a key known to repeat the bytes
+// seen at `place` can be accepted at the same `b` without re-comparing. Walks only read slots they wrote, so the
+// table does not need zeroing before use.
 Expected_Memo :: distinct [256][2]u64
 
-// The type of the field `protocol` every hook has: its capabilities `C`, and for `.Levels`, `.Rooms` and `.Keeps` a
-// `Levels`, `Rooms` and `Keeps` type naming its procs, `Unused` for one it lacks. `check` says what is wrong.
+// Type of every hook's `protocol` field: capability set `C`, plus `Levels`, `Rooms`, and `Keeps` descriptors (or
+// `Unused` for capabilities not declared). Verified at compile time by `check`.
 Protocol :: struct($C: Capabilities, $L, $R, $K: typeid) {}
 
-// The type of a protocol's `Levels`, `Rooms` or `Keeps` for a hook without that capability.
+// Placeholder type in `Protocol` for an unused `.Levels`, `.Rooms`, or `.Keeps` slot.
 Unused :: struct {}
 
 PROTOCOL_FIELD :: "protocol"
 
-// Fails to compile, naming the gap, unless hook type `H` keeps the protocol.
+// Compile-time check verifying that hook type `H` satisfies every invariant of its declared `Protocol`.
 check :: #force_inline proc "contextless" ($H: typeid) {
 	#assert(intrinsics.type_has_field(H, PROTOCOL_FIELD), "a hook has a field `protocol: hook.Protocol(...)`")
 	P :: intrinsics.type_field_type(H, PROTOCOL_FIELD)
@@ -144,27 +210,26 @@ check :: #force_inline proc "contextless" ($H: typeid) {
 	}
 }
 
-// The `Levels` of a protocol: a hook that keeps a stack with a level per container open in it, which the walk sizes to
-// its own depth and grows before it nests past it. `Held` is the levels the stack holds and `Grow` makes it hold `want`
-// or returns false when memory is refused. It is given the hook's registers and the offset of the text the walk is at,
-// so that a hook whose room the new levels would sit after can grow that room first. Both read the hook through a `rawptr`, as a proc type cannot name a type
-// that holds it.
+// Descriptor for `.Levels`: `Held` reports current open-container stack capacity, and `Grow` expands it to at
+// least `want` entries (receiving registers `s` and current offset `at` so hooks sharing a slab can grow their node
+// buffer first), returning false on allocation failure. Callbacks take `rawptr` because a struct cannot name itself
+// in its own protocol field.
 Levels :: struct($Held: proc "contextless" (h: rawptr) -> int, $Grow: proc "contextless" (h: rawptr, want: int, s: ^Regs, at: u64) -> bool) {}
 
-// The levels the stack of `h`, a hook with `.Levels`, holds.
+// Returns the open-container stack capacity of a `.Levels` hook `h`.
 levels_held :: #force_inline proc "contextless" (h: ^$H) -> int {
 	L :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 1)
 	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(L, 0), h)
 }
 
-// Makes the stack of `h`, a hook with `.Levels`, hold `want` levels, or returns false.
+// Grows the open-container stack of a `.Levels` hook `h` to hold at least `want` levels, returning false on OOM.
 levels_grow :: #force_inline proc "contextless" (h: ^$H, want: int, s: ^Regs, at: u64) -> bool {
 	L :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 1)
 	return levels_grow_by(intrinsics.type_polymorphic_record_parameter_value(L, 1), h, want, s, at)
 }
 
-// Trampoline for a polymorphic record proc parameter; calling `type_polymorphic_record_parameter_value` directly
-// crashes Odin's LLVM backend.
+// Trampoline for invoking a polymorphic record proc parameter; calling `type_polymorphic_record_parameter_value`
+// directly crashes Odin's LLVM backend.
 @(private = "file")
 call_ptr :: #force_inline proc "contextless" ($F: proc "contextless" (h: rawptr) -> $R, h: rawptr) -> R {
 	return F(h)
@@ -175,19 +240,18 @@ levels_grow_by :: #force_inline proc "contextless" ($Grow: proc "contextless" (h
 	return Grow(h, want, s, at)
 }
 
-// The `Rooms` of a protocol: a hook that stores each token's node at the address in its register `a`, in a room that
-// ends at the address `End` gives and that the walk checks before each node, a keep's inner walk included. `Grow`
-// makes place for at least one more node, for the token at offset `at`, or returns false when memory or the budget
-// refuses it. Both read the hook through a `rawptr`, as `Levels` does.
+// Descriptor for `.Rooms`: hooks write each token's node to `Regs.a` inside a buffer ending at `End`. Walks check
+// `Regs.a < End` before emitting a node (including inside `.Keeps` inner walks) and call `Grow` to reserve at least
+// one more node at byte offset `at`, returning false on allocation or budget failure.
 Rooms :: struct($End: proc "contextless" (h: rawptr) -> uintptr, $Grow: proc "contextless" (h: rawptr, s: ^Regs, at: u64) -> bool) {}
 
-// The address one past the room of `h`, a hook with `.Rooms`.
+// Returns the one-past-the-end address of a `.Rooms` hook's node buffer.
 rooms_end :: #force_inline proc "contextless" (h: ^$H) -> uintptr {
 	R :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 2)
 	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(R, 0), h)
 }
 
-// Grows the room of `h`, a hook with `.Rooms`, for the token at `at`, or returns false.
+// Grows a `.Rooms` hook's node buffer for the token at offset `at`, returning false on failure.
 rooms_grow :: #force_inline proc "contextless" (h: ^$H, s: ^Regs, at: u64) -> bool {
 	R :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 2)
 	return rooms_grow_by(intrinsics.type_polymorphic_record_parameter_value(R, 1), h, s, at)
@@ -198,21 +262,18 @@ rooms_grow_by :: #force_inline proc "contextless" ($Grow: proc "contextless" (h:
 	return Grow(h, s, at)
 }
 
-// The `Keeps` of a protocol: a hook whose `Keep` and `Keep_Stubs` the walk answers by reading the container in the
-// same walk as one of hook type `Inner`, at the address `Of` gives for the hook, with `Whole` for `Keep` and `Stubs`
-// for `Keep_Stubs`. Both take fact tokens too, and read the inner hook through a `rawptr`, as `Levels` does. The walk
-// gives the outer hook the container's `End` after.
+// Descriptor for `.Keeps`: when a hook returns `.Keep` or `.Keep_Stubs`, the walk switches to inner hook `Inner`
+// (obtained via `Of`) using `Whole` or `Stubs` respectively, then delivers the closing `.End` back to the outer hook.
 Keeps :: struct($Inner: typeid, $Of: proc "contextless" (h: rawptr) -> rawptr, $Whole, $Stubs: proc "contextless" (h: rawptr, s: Regs, t: tape.Token) -> (Regs, Action)) {}
 
-// Gives token `t` to the inner hook of `h`, a hook with `.Keeps`, as the walk does inside a container `h` answered
-// `Keep_Stubs` for with `STUBS` and else `Keep`.
+// Delivers token `t` to a `.Keeps` hook's inner hook, dispatching to `Stubs` when `STUBS` is true and `Whole` otherwise.
 keeps_give :: #force_inline proc "contextless" (h: ^$H, s: Regs, t: tape.Token, $STUBS: bool) -> (Regs, Action) {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 3)
 	IDX :: 3 when STUBS else 2
 	return keeps_give_by(intrinsics.type_polymorphic_record_parameter_value(K, IDX), keeps_inner(h), s, t)
 }
 
-// The inner hook of `h`, a hook with `.Keeps`, which the protocol's `Keeps` names the type of.
+// Returns the inner hook pointer for a `.Keeps` hook `h`.
 keeps_inner :: #force_inline proc "contextless" (h: ^$H) -> rawptr {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 3)
 	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(K, 1), h)
@@ -223,13 +284,12 @@ keeps_give_by :: #force_inline proc "contextless" ($Give: proc "contextless" (h:
 	return Give(inner, s, t)
 }
 
-// Three words of a hook's state, passed in the walk's argument registers from token to token. They suit what changes
-// with every token, such as a cursor or a count.
+// Three registers threaded by value across token callbacks for per-token hot state (cursors, pointers, counts).
 Regs :: struct {
 	a, b, c: u64,
 }
 
-// The hook of a walk that keeps nothing, which compiles to no code.
+// No-op hook for pure validation; every callback compiles away.
 No_Hooks :: struct {
 	protocol: Protocol(NO_HOOKS_CAPS, Unused, Unused, Unused),
 }
@@ -240,17 +300,17 @@ no_hook :: #force_inline proc "contextless" (h: ^No_Hooks, s: Regs, t: tape.Toke
 	return s, .Next
 }
 
-// A walk's outcome in one word. Bits 16 and up hold the offset where it ended or failed, bits 8 to 15 a detail and bits
-// 0 to 7 the outcome, a `Fault_Kind` or a `WALK_` outcome.
+// Packed walk outcome: bits 16..63 hold the byte offset, bits 8..15 hold fault detail, and bits 0..7 hold either
+// 0 (complete), a `tape.Fault_Kind`, or a `WALK_*` code.
 Walk_Result :: distinct u64
 
-// Walk outcomes past the `Fault_Kind` values.
-WALK_EXPANSION :: u8(0xFA) // the text's references expanded past `Budget.expansion`
-WALK_MORE :: u8(0xFB) // the walk read the window of a text in pieces to its end, and the text continues
-WALK_STEPS :: u8(0xFC) // the walk opened a container past `Budget.steps`
-WALK_NO_MEMORY :: u8(0xFD) // a stack could not grow
-WALK_STOPPED :: u8(0xFE) // a hook returned `.Stop`
-WALK_TOO_DEEP :: u8(0xFF) // the nesting passed `Budget.depth`
+// Non-fault walk outcome codes above all `tape.Fault_Kind` values.
+WALK_EXPANSION :: u8(0xFA) // reference expansion exceeded `Budget.expansion`
+WALK_MORE :: u8(0xFB) // reached end of current streaming window; more input expected
+WALK_STEPS :: u8(0xFC) // container count exceeded `Budget.steps`
+WALK_NO_MEMORY :: u8(0xFD) // allocator refused growth
+WALK_STOPPED :: u8(0xFE) // hook returned `.Stop`
+WALK_TOO_DEEP :: u8(0xFF) // nesting exceeded `Budget.depth`
 
 #assert(len(tape.Fault_Kind) < int(WALK_EXPANSION))
 
@@ -258,8 +318,7 @@ walk_result :: #force_inline proc "contextless" (at: u64, outcome: u8, detail: u
 	return Walk_Result(at << 16 | u64(detail) << 8 | u64(outcome))
 }
 
-// The result `r` of a walk with `steps` of `Budget.steps` left: past the budget the walk stops its hook, so a stop with
-// none left is `WALK_STEPS`.
+// Converts a `WALK_STOPPED` result to `WALK_STEPS` when `steps` (the remaining `Budget.steps` allowance) reached 0.
 steps_result :: #force_inline proc "contextless" (r: Walk_Result, steps: u64) -> Walk_Result {
 	if u8(r) == WALK_STOPPED && steps == 0 {
 		return walk_result(u64(r) >> 16, WALK_STEPS)
@@ -267,7 +326,7 @@ steps_result :: #force_inline proc "contextless" (r: Walk_Result, steps: u64) ->
 	return r
 }
 
-// Where the walk ended or failed, and its error, nil for a walk that read its text or its window, or was stopped.
+// Unpacks `r` into its byte offset, error (nil on completion, `WALK_MORE`, or hook `.Stop`), and `stopped` flag.
 walk_error :: proc "contextless" (r: Walk_Result, rules: ^tape.Rules) -> (at: u64, err: tape.Error, stopped: bool) {
 	at = u64(r) >> 16
 	switch u8(r) {

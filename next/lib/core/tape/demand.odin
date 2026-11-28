@@ -2,17 +2,18 @@ package tape
 
 import "base:runtime"
 
-// The paths a read keeps, as a trie of their steps: a node per prefix the paths share, the root first and each node's
-// descendants right after it. Its names borrow the paths' strings.
+// Compiled path-prefix trie telling `scan` and `query` which nodes to retain and which subtrees to skip.
+// Nodes are stored in preorder so every node's subtree is a contiguous index range `[i ..= nodes[i].last]`.
+// Key names borrow the caller's `Step` slices.
 Demand :: struct {
 	nodes:     []Demand_Node,
 	edges:     []Demand_Edge,
-	ends:      []u32, // the paths each node ends, ascending within a node
-	paths:     []Demand_Path, // one per path, in the order `demand_of` was given them
-	reach:     u64, // the greatest depth a path can settle at (`repeats`, or `length` when limited)
-	limited:   bool, // some path has a `limit`
-	deep:      bool, // some path has a `Descend` step
-	facts:     bool, // the read keeps the facts of the nodes it keeps, as a build does
+	ends:      []u32, // path indices terminating at each node, ascending within a node
+	paths:     []Demand_Path, // per-path metadata, in the order passed to `demand_of`
+	reach:     u64, // greatest depth at which any path can settle (`repeats`, or `length` when limited)
+	limited:   bool, // true if any path has a positive answer limit
+	deep:      bool, // true if any path contains a `Descend` step
+	facts:     bool, // true if kept nodes should retain their metadata facts
 	allocator: runtime.Allocator,
 }
 
@@ -66,8 +67,7 @@ Demand_Path :: struct {
 	grain:      Grain, // what it keeps of each value it ends at
 }
 
-// Whether every step of `d` from the root is an `All` with no limit, so the root's children are all reached by the same
-// steps. False for a demand with no path.
+// Reports whether every root edge of `d` is an unbounded `All`, meaning every root child follows the same demand.
 @(require_results)
 demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 	if len(d.nodes) == 0 || d.nodes[0].n_edges == 0 {
@@ -82,73 +82,190 @@ demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 	return true
 }
 
-// The demand of `paths`, whose answers are path `i`'s for `paths[i]`, keeping `grains[i]` of its values, every
-// value whole past the end of `grains`, and the first `limits[i]` of its answers in document order, every one for <= 0
-// or past the end of `limits`, as jq's `first(f)` and `limit(n; f)` read. With `facts` a read keeps the facts of the
-// nodes it keeps. Two paths with a common prefix share its nodes, and the same path twice ends at one node twice.
+// Compiles `paths` into a prefix trie `Demand`.
+// `grains[i]` controls retention depth for `paths[i]` (defaults to `.Whole` past `len(grains)`).
+// `limits[i]` caps answers per path in document order (`<= 0` or past `len(limits)` means unlimited).
+// With `facts = true`, kept nodes retain metadata facts. Shared prefixes merge into one trie node; duplicate paths end
+// on the same node twice. Free with `destroy_demand`.
 @(require_results)
-demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, facts := false, allocator := context.allocator) -> (d: Demand, err: runtime.Allocator_Error) {
-	Grown :: struct {
-		edges: [dynamic]Demand_Edge,
-		ends:  [dynamic]u32,
+demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, facts := false, allocator := context.allocator) -> (d: Demand, err: runtime.Allocator_Error) #no_bounds_check {
+	Trie_Node :: struct {
+		head_edge, tail_edge, n_edges: u32,
+		head_end, tail_end, n_ends:    u32,
 	}
-	push :: proc(s: ^[dynamic]$T, v: T) -> runtime.Allocator_Error {
-		n, perr := append(s, v)
-		return perr if perr != nil else nil if n > 0 else .Out_Of_Memory
+	// Packs `next` into `Demand_Edge`'s 4 tail padding bytes so trie edge scans touch one memory stream.
+	Trie_Edge :: struct {
+		step: Step,
+		to:   u32,
+		next: u32,
 	}
-	grown := make([dynamic]Grown, allocator)
-	defer {
-		for &g in grown {
-			delete(g.edges)
-			delete(g.ends)
+	total_steps := 0
+	for path in paths {
+		if len(path) > max(int) - total_steps {
+			return {}, .Out_Of_Memory
 		}
-		delete(grown)
+		total_steps += len(path)
 	}
-	push(&grown, Grown{make([dynamic]Demand_Edge, allocator), make([dynamic]u32, allocator)}) or_return
-	n_edges := 0
+	if u64(total_steps) * 2 >= u64(max(u32)) || u64(len(paths)) >= u64(max(u32)) {
+		return {}, .Out_Of_Memory
+	}
+	max_nodes := total_steps + 1
+	if total_steps > max(int) / size_of(Trie_Edge) || max_nodes > max(int) / size_of(Trie_Node) ||
+		u64(3) * u64(max_nodes) + u64(len(paths)) > u64(max(int) / size_of(u32)) {
+		return {}, .Out_Of_Memory
+	}
+	ev_bytes := total_steps * size_of(Trie_Edge)
+	tn_bytes := max_nodes * size_of(Trie_Node)
+	u32_bytes := (3 * max_nodes + len(paths)) * size_of(u32)
+	if ev_bytes > max(int) - tn_bytes || ev_bytes + tn_bytes > max(int) - u32_bytes {
+		return {}, .Out_Of_Memory
+	}
+	scratch_need := ev_bytes + tn_bytes + u32_bytes
+
+	// 3.5 KiB stack scratch stays under one 4 KiB page (no stack probe) and covers tries up to ~50 steps with zero heap scratch.
+	stack_words: [448]u64 = ---
+	scratch_heap: []u8
+	defer if scratch_heap != nil {
+		runtime.mem_free_bytes(scratch_heap, allocator)
+	}
+	scratch_base: [^]u8
+	if scratch_need <= size_of(stack_words) {
+		scratch_base = ([^]u8)(&stack_words[0])
+	} else {
+		scratch_heap, err = runtime.mem_alloc_non_zeroed(scratch_need, align_of(Trie_Edge), allocator)
+		if err != nil || len(scratch_heap) < scratch_need || raw_data(scratch_heap) == nil {
+			runtime.mem_free_bytes(scratch_heap, allocator)
+			scratch_heap = nil
+			return {}, err if err != nil else .Out_Of_Memory
+		}
+		scratch_base = raw_data(scratch_heap)
+	}
+
+	trie_edges := ([^]Trie_Edge)(scratch_base)[:total_steps]
+	trie := ([^]Trie_Node)(scratch_base[ev_bytes:])[:max_nodes]
+	u32s := ([^]u32)(scratch_base[ev_bytes + tn_bytes:])
+	end_next := u32s[:len(paths)]
+	order := u32s[len(paths):][:max_nodes]
+	renumber := u32s[len(paths) + max_nodes:][:max_nodes]
+	stack := u32s[len(paths) + 2 * max_nodes:][:max_nodes]
+
+	trie[0] = {}
+	n_nodes, n_trie_edges, n_edges := 1, 0, 0
 	for path, p in paths {
 		at := 0
 		next: for step in path {
-			for e in grown[at].edges {
-				if e.step == step {
-					at = int(e.to)
-					continue next
+			if head := trie[at].head_edge; head != 0 {
+				switch s in step {
+				case Name:
+					n := len(s)
+					sp := raw_data(s)
+					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+						if y, ok := trie_edges[ei - 1].step.(Name); ok && len(y) == n && name_eq(raw_data(y), sp, n) {
+							at = int(trie_edges[ei - 1].to)
+							continue next
+						}
+					}
+				case Index:
+					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+						if y, ok := trie_edges[ei - 1].step.(Index); ok && y == s {
+							at = int(trie_edges[ei - 1].to)
+							continue next
+						}
+					}
+				case All:
+					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+						if y, ok := trie_edges[ei - 1].step.(All); ok && y == s {
+							at = int(trie_edges[ei - 1].to)
+							continue next
+						}
+					}
+				case Slice:
+					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+						if y, ok := trie_edges[ei - 1].step.(Slice); ok && y.lo == s.lo && y.limit == s.limit && y.hi == s.hi {
+							at = int(trie_edges[ei - 1].to)
+							continue next
+						}
+					}
+				case Descend:
+					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+						if _, ok := trie_edges[ei - 1].step.(Descend); ok {
+							at = int(trie_edges[ei - 1].to)
+							continue next
+						}
+					}
 				}
 			}
-			push(&grown, Grown{make([dynamic]Demand_Edge, allocator), make([dynamic]u32, allocator)}) or_return
-			push(&grown[at].edges, Demand_Edge{step, u32(len(grown) - 1)}) or_return
+			to := u32(n_nodes)
+			n_nodes += 1
+			trie[to] = {}
+			ei := u32(n_trie_edges)
+			n_trie_edges += 1
+			trie_edges[ei] = {step, to, 0}
+			if trie[at].tail_edge == 0 {
+				trie[at].head_edge = ei + 1
+			} else {
+				trie_edges[trie[at].tail_edge - 1].next = ei + 1
+			}
+			trie[at].tail_edge = ei + 1
+			trie[at].n_edges += 1
 			// Each node a `Descend` leads to also gets an `All` edge to itself.
 			_, descends := step.(Descend)
 			n_edges += 1 + int(descends)
-			at = len(grown) - 1
+			at = int(to)
 		}
-		push(&grown[at].ends, u32(p)) or_return
+		end_next[p] = 0
+		if trie[at].tail_end == 0 {
+			trie[at].head_end = u32(p) + 1
+		} else {
+			end_next[trie[at].tail_end - 1] = u32(p) + 1
+		}
+		trie[at].tail_end = u32(p) + 1
+		trie[at].n_ends += 1
 	}
-	// Preorder numbers, so the nodes under a node follow it.
-	n_nodes := len(grown)
-	scratch, serr := make([]u32, 3 * n_nodes, allocator)
-	if serr != nil || len(scratch) < 3 * n_nodes || raw_data(scratch) == nil {
-		delete(scratch, allocator)
-		return {}, serr if serr != nil else .Out_Of_Memory
-	}
-	defer delete(scratch, allocator)
-	order, renumber, stack := scratch[:n_nodes], scratch[n_nodes:2 * n_nodes], scratch[2 * n_nodes:]
+
+	// Preorder numbers, so the nodes under a node follow it. Each child's dead `tail_end` records its parent's
+	// preorder index so `last` can be propagated without revisiting `d.edges`.
 	top, ord := 1, 0
 	stack[0] = 0
 	for top > 0 {
 		top -= 1
 		n := stack[top]
-		renumber[n], order[ord] = u32(ord), n
+		parent_ord := u32(ord)
+		renumber[n], order[ord] = parent_ord, n
 		ord += 1
-		#reverse for e in grown[n].edges {
-			stack[top] = e.to
-			top += 1
+		k := int(trie[n].n_edges)
+		pos := top + k
+		for ei := trie[n].head_edge; ei != 0; ei = trie_edges[ei - 1].next {
+			child := trie_edges[ei - 1].to
+			trie[child].tail_end = parent_ord
+			pos -= 1
+			stack[pos] = child
+		}
+		top += k
+	}
+	// Reuse dead `stack[:n_nodes]` for each preorder node's last descendant.
+	last := stack[:n_nodes]
+	for i in 0 ..< n_nodes {
+		last[i] = u32(i)
+	}
+	for i := n_nodes - 1; i > 0; i -= 1 {
+		p := trie[order[i]].tail_end
+		if last[i] > last[p] {
+			last[p] = last[i]
 		}
 	}
+
 	// One block holds nodes, edges, paths and ends in descending alignment order (8, 8, 4, 4), freed whole by `destroy_demand`.
+	if n_nodes > max(int) / size_of(Demand_Node) || n_edges > max(int) / size_of(Demand_Edge) || len(paths) > max(int) / (size_of(Demand_Path) + size_of(u32)) {
+		return {}, .Out_Of_Memory
+	}
 	nb, eb, pb := n_nodes * size_of(Demand_Node), n_edges * size_of(Demand_Edge), len(paths) * size_of(Demand_Path)
-	total := nb + eb + pb + len(paths) * size_of(u32)
-	raw, rerr := runtime.mem_alloc(total, align_of(Demand_Node), allocator)
+	end_b := len(paths) * size_of(u32)
+	if nb > max(int) - eb || nb + eb > max(int) - pb || nb + eb + pb > max(int) - end_b {
+		return {}, .Out_Of_Memory
+	}
+	total := nb + eb + pb + end_b
+	raw, rerr := runtime.mem_alloc_non_zeroed(total, align_of(Demand_Node), allocator)
 	if rerr != nil || len(raw) < total || raw_data(raw) == nil {
 		runtime.mem_free_bytes(raw, allocator)
 		return {}, rerr if rerr != nil else .Out_Of_Memory
@@ -159,113 +276,183 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		paths = ([^]Demand_Path)(base[nb + eb:])[:len(paths)], ends = ([^]u32)(base[nb + eb + pb:])[:len(paths)],
 		facts = facts, allocator = allocator,
 	}
+	// Reuse dead `tail_edge` to carry `.Deep` (bit 0) and `Descend`-target (bit 1) from parent to child in preorder.
+	trie[0].tail_edge = 0
 	ne, nd := 0, 0
-	for old, i in order {
-		g := grown[old]
-		// A node's parent, which comes first, marks it `.Deep`, and a `Descend` it leads to with a `descend` of `max(u32)`.
-		deep, target := .Deep in d.nodes[i].flags, d.nodes[i].descend == max(u32)
-		n := &d.nodes[i]
-		n^ = {edges = u32(ne), n_edges = u32(len(g.edges)) + u32(target), ends = u32(nd), n_ends = u32(len(g.ends)), last = u32(i), flags = {.Deep} if deep else {}}
-		for e in g.edges {
+	for old, i in order[:n_nodes] {
+		g := trie[old]
+		bits := g.tail_edge
+		deep, target := bits & 1 != 0, bits & 2 != 0
+		node := Demand_Node{
+			edges   = u32(ne),
+			n_edges = g.n_edges + u32(target),
+			ends    = u32(nd),
+			n_ends  = g.n_ends,
+			last    = last[i],
+			flags   = {.Deep} if deep else {},
+		}
+		for ei := g.head_edge; ei != 0; ei = trie_edges[ei - 1].next {
+			e := trie_edges[ei - 1]
 			to := renumber[e.to]
 			d.edges[ne] = {e.step, to}
 			ne += 1
-			_, descends := e.step.(Descend)
-			d.nodes[to].flags += {.Deep} if deep || descends else {}
-			if descends {
-				n.descend, d.nodes[to].descend = to, max(u32)
+			child_bits := u32(1) if deep else 0
+			switch step in e.step {
+			case Name:
+				node.names += 1
+				node.lengths |= 1 << (uint(len(step)) & 63)
+				if len(step) > 0 {
+					node.heads |= 1 << (string(step)[0] & 63)
+					node.tails |= 1 << (string(step)[len(step) - 1] & 63)
+				}
+			case Index:
+				node.indexes += 1
+				if step >= 0 {
+					node.flags += {.Others}
+					node.fills = max(node.fills, u64(step) + 1)
+					if step < 64 {
+						node.places |= 1 << uint(step)
+					}
+				} else {
+					reach := u64(-i64(step))
+					node.fills = max(node.fills, reach)
+					node.neg = max(node.neg, reach)
+				}
+			case All:
+				node.flags += {.Others, .Alls} + ({.Bounded} if step.limit > 0 else {})
+			case Slice:
+				// A slice from the end takes only elements a ring holds, as a negative `Index` does.
+				reach := u64(0) if step.lo >= 0 else u64(-i64(step.lo))
+				if hi, bounded := step.hi.?; bounded && hi < 0 {
+					reach = max(reach, u64(-i64(hi)))
+				}
+				node.neg = max(node.neg, reach)
+				node.flags += {.Sliced} + ({.Others} if step.lo >= 0 else {}) + ({.Slices} if reach > 0 else {.Bounded} if step.lo > 0 || slice_cut(step) < max(u64) else {})
+			case Descend:
+				node.descend = to
+				child_bits = 3
 			}
+			trie[e.to].tail_edge = child_bits
 		}
 		if target {
 			d.edges[ne] = {All{}, u32(i)}
 			ne += 1
+			node.flags += {.Others, .Alls}
 		}
-		copy(d.ends[nd:], g.ends[:])
-		nd += len(g.ends)
-		for p in g.ends {
+		for ei := g.head_end; ei != 0; ei = end_next[ei - 1] {
+			p := ei - 1
+			d.ends[nd] = p
+			nd += 1
 			grain := grains[p] if int(p) < len(grains) else .Whole
-			n.flags += {.Whole} if grain == .Whole else {.Keys} if grain == .Keys else {}
+			node.flags += {.Whole} if grain == .Whole else {.Keys} if grain == .Keys else {}
 		}
-		n.flags -= {.Keys} if .Whole in n.flags else {}
-		fill_node_masks(n, d.edges[n.edges:][:n.n_edges])
-	}
-	#reverse for &n in d.nodes {
-		for e in d.edges[n.edges:][:n.n_edges] {
-			n.last = max(n.last, d.nodes[e.to].last)
+		if .Whole in node.flags {
+			node.flags -= {.Keys}
 		}
+		d.nodes[i] = node
 	}
 	fill_path_meta(&d, paths, grains, limits)
 	return
 }
 
-@(private = "file")
-fill_node_masks :: proc "contextless" (n: ^Demand_Node, edges: []Demand_Edge) {
-	for e in edges {
-		#partial switch step in e.step {
-		case Index:
-			n.indexes += 1
-			reach := step_reach(step)
-			n.flags += {.Others} if step >= 0 else {}
-			n.fills = max(n.fills, u64(step) + 1 if step >= 0 else reach)
-			if step >= 0 && step < 64 {
-				n.places |= 1 << uint(step)
-			}
-			n.neg = max(n.neg, reach)
-		case All:
-			n.flags += {.Others, .Alls} + ({.Bounded} if step.limit > 0 else {})
-		case Slice:
-			// A slice from the end takes only elements a ring holds, as a negative `Index` does.
-			reach := step_reach(step)
-			n.neg = max(n.neg, reach)
-			n.flags += {.Sliced} + ({.Others} if step.lo >= 0 else {}) + ({.Slices} if reach > 0 else {.Bounded} if step.lo > 0 || slice_cut(step) < max(u64) else {})
-		case Name:
-			n.names += 1
-			n.lengths |= 1 << (uint(len(step)) & 63)
-			if len(step) > 0 {
-				n.heads |= 1 << (string(step)[0] & 63)
-				n.tails |= 1 << (string(step)[len(step) - 1] & 63)
-			}
-		}
+@(private = "file", require_results)
+name_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	if n <= 16 {
+		return raw_key_eq_short(a, b, n)
 	}
+	return name_eq_long(a, b, n)
+}
+
+@(private = "file", cold, require_results)
+name_eq_long :: #force_no_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	return string(a[:n]) == string(b[:n])
 }
 
 @(private = "file")
-fill_path_meta :: proc "contextless" (d: ^Demand, paths: [][]Step, grains: []Grain, limits: []int) {
+fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step, grains: []Grain, limits: []int) #no_bounds_check {
+	reach := u64(0)
+	limited := false
+	deep := false
 	for path, p in paths {
-		x := Demand_Path{repeats = u32(len(path)), named = u32(len(path)), length = u32(len(path)), takes_back = u32(len(path)), grain = grains[p] if p < len(grains) else .Whole}
+		plen := u32(len(path))
+		x := Demand_Path{
+			repeats    = plen,
+			named      = plen,
+			length     = plen,
+			takes_back = plen,
+			grain      = grains[p] if p < len(grains) else .Whole,
+		}
 		for step, i in path {
+			ui := u32(i)
 			// `repeats` and `takes_back` read a `Name` as `.First` does, which takes one member and none back.
 			// `path_settles` and `path_final` add the policy's own reading.
-			if !step_takes_one(step, .First) {
-				x.repeats = min(x.repeats, u32(i))
-			}
-			_, descends := step.(Descend)
-			// An answer under a `Descend` is final once the walk leaves the value the `Descend` starts at, as a value
-			// inside it may come after the answers a limit holds.
-			if step_replaces(step, .First) || descends {
-				x.takes_back = min(x.takes_back, u32(i))
-			}
-			d.deep ||= descends
-			#partial switch _ in step {
-			case All:
-				x.alls_end = u32(i + 1)
+			switch s in step {
 			case Name:
-				x.named = min(x.named, u32(i))
+				if ui < x.named {
+					x.named = ui
+				}
+			case Index:
+				if s < 0 {
+					if ui < x.repeats {
+						x.repeats = ui
+					}
+					if ui < x.takes_back {
+						x.takes_back = ui
+					}
+				}
+			case All:
+				x.alls_end = ui + 1
+				if ui < x.repeats {
+					x.repeats = ui
+				}
+			case Slice:
+				if ui < x.repeats {
+					x.repeats = ui
+				}
+				hi, bounded := s.hi.?
+				if s.lo < 0 || bounded && hi < 0 {
+					if ui < x.takes_back {
+						x.takes_back = ui
+					}
+				}
+			case Descend:
+				// An answer under a `Descend` is final once the walk leaves the value the `Descend` starts at, as a value
+				// inside it may come after the answers a limit holds.
+				deep = true
+				if ui < x.repeats {
+					x.repeats = ui
+				}
+				if ui < x.takes_back {
+					x.takes_back = ui
+				}
 			}
 		}
-		d.reach = max(d.reach, u64(x.repeats))
+		if u64(x.repeats) > reach {
+			reach = u64(x.repeats)
+		}
 		if p < len(limits) && limits[p] > 0 {
 			// A path's limit settles it at any depth its answers are final at.
 			x.limit = u32(min(u64(limits[p]), u64(max(u32))))
-			d.limited = true
-			d.reach = max(d.reach, u64(len(path)))
+			limited = true
+			if u64(plen) > reach {
+				reach = u64(plen)
+			}
 		}
 		d.paths[p] = x
 	}
+	d.reach = reach
+	d.limited = limited
+	d.deep = deep
 }
 
 // Frees what `demand_of` allocated and leaves `d` zero.
 destroy_demand :: proc(d: ^Demand) {
-	free(raw_data(d.nodes), d.allocator)
+	if d == nil {
+		return
+	}
+	if p := raw_data(d.nodes); p != nil {
+		total := len(d.nodes) * size_of(Demand_Node) + len(d.edges) * size_of(Demand_Edge) + len(d.paths) * size_of(Demand_Path) + len(d.ends) * size_of(u32)
+		runtime.mem_free_with_size(p, total, d.allocator)
+	}
 	d^ = {}
 }

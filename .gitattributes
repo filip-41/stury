@@ -2,7 +2,16 @@
 # examples, the test suites, the tools, the benchmark harness, the docs, the Makefile and the licences. From it
 # `make lint test` and `make build-cli` run.
 /.github/ export-ignore
+# Generated lookup tables are raw binary blobs (`#load`); never convert line endings on checkout.
+*.bin binary
 # Conformance cases and test vectors are compared byte for byte, so a checkout keeps their line ends as committed.
+/json/test/conformance/** -text
+/toml/test/conformance/** -text
+/xml/test/conformance/cases.tsv -text
+/yaml/test/suite/** -text
+/cbor/test/vectors/** -text
+/html/test/conformance/html5lib/** -text
+/html/test/conformance/wpt/** -text
 /next/json/test/conformance/** -text
 /next/toml/test/conformance/** -text
 /next/xml/test/conformance/cases.tsv -text

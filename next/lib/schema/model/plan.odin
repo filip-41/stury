@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private)
-NO_KEY :: max(u64)
+NO_KEY :: hook.NO_EXPECTED_KEY
 @(private)
 KEY_MASK :: u64(0xFFFF_FFFF) | u64(0xFFFF) << 32 | u64(tape.SPELLING_DECODE) << 48
 
@@ -428,12 +428,6 @@ is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
 }
 
 @(private)
-set_expected_key :: proc "contextless" (e: ^hook.Expected_Key, name: string) {
-	word, head, tail, ok := tape.expected_key(name)
-	e^ = {word, head, tail} if ok else {word = NO_KEY}
-}
-
-@(private)
 finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime.Allocator_Error {
 	p.can_stream = true
 	keys_buf := make([dynamic]u8, 0, 256, arena) or_return
@@ -464,7 +458,7 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime
 			sf := Stream_Field{expected = {word = NO_KEY}, node = f.node, rule_idx = f.rule_idx if f.rule_idx > 0 else ftn.rule_idx, offset = u32(f.offset), struct_idx = ftn.struct_idx, field_idx = u16(fi), flags = f.flags, kind = ftn.kind}
 			if .Nonzero_Default in f.flags { if fi < 64 { si.def_mask0 |= u64(1) << uint(fi) } else { si.has_def_hi = true } }
 			if .Required in f.flags { if fi < 64 { si.req_mask0 |= u64(1) << uint(fi) } else { si.has_req_hi = true } }
-			if .Read_Only not_in f.flags { set_expected_key(&sf.expected, f.name) }
+			if .Read_Only not_in f.flags { sf.expected = hook.expected_key(f.name) }
 			if len(f.name) + 3 <= int(max(u8)) && len(keys_buf) <= int(max(u16)) && is_clean_ascii_key(f.name) {
 				sf.key_off, sf.key_size = u16(len(keys_buf)), u8(len(f.name) + 3)
 				append(&keys_buf, '"') or_return; append(&keys_buf, ..transmute([]u8)f.name) or_return; append(&keys_buf, '"', ':') or_return

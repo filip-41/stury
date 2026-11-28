@@ -11,7 +11,9 @@ BASE64_ALPHABET := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 
 // Encodes `k` bytes (`1 <= k <= 3`) from `group` into 4 base64 bytes in `dst` and returns `dst[:4]`.
 base64_encode_group :: #force_inline proc "contextless" (group: [3]u8, k: int, dst: []u8) -> []u8 #no_bounds_check {
-	g := u32(group[0]) << 16 | u32(group[1]) << 8 | u32(group[2])
+	b1 := u32(group[1]) if k > 1 else 0
+	b2 := u32(group[2]) if k > 2 else 0
+	g := u32(group[0]) << 16 | b1 << 8 | b2
 	dst[0], dst[1] = BASE64_ALPHABET[g >> 18], BASE64_ALPHABET[g >> 12 & 63]
 	dst[2] = BASE64_ALPHABET[g >> 6 & 63] if k > 1 else '='
 	dst[3] = BASE64_ALPHABET[g & 63] if k > 2 else '='
@@ -49,7 +51,7 @@ lax_utf8_piece :: #force_inline proc "contextless" (src: []u8, pos: ^u64, end: u
 stream_text_decoded :: #force_inline proc "contextless" (r: ^$R, buf: []u8, $next: proc "contextless" (r: ^R) -> ([]u8, bool)) -> (string, bool) {
 	w := 0
 	for piece in next(r) {
-		if w + len(piece) > len(buf) {
+		if len(piece) > len(buf) - w {
 			return "", false
 		}
 		w += copy(buf[w:], piece)
@@ -71,17 +73,23 @@ stream_same_text :: #force_inline proc "contextless" (
 	}
 	a, b := init(src, t), init(other, o)
 	x, x_ok := next(&a)
+	for x_ok && len(x) == 0 {
+		x, x_ok = next(&a)
+	}
 	y, y_ok := next(&b)
+	for y_ok && len(y) == 0 {
+		y, y_ok = next(&b)
+	}
 	for x_ok && y_ok {
 		k := min(len(x), len(y))
 		if string(x[:k]) != string(y[:k]) {
 			return false
 		}
 		x, y = x[k:], y[k:]
-		if len(x) == 0 {
+		for x_ok && len(x) == 0 {
 			x, x_ok = next(&a)
 		}
-		if len(y) == 0 {
+		for y_ok && len(y) == 0 {
 			y, y_ok = next(&b)
 		}
 	}

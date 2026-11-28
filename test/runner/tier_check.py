@@ -107,7 +107,7 @@ def analyze(
     inlined_skips: tuple[str, ...] | list[str] = (),
 ) -> tuple[int, list[str]]:
     skips = list(inlined_skips)
-    sym_out = subprocess.run([objdump, "-t", *objs], check=True, capture_output=True, text=True).stdout
+    sym_out = subprocess.run([objdump, "-t", *objs], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     local_syms: dict[str, set[str]] = {}
     defined_funcs: set[Node] = set()
     defined_in: dict[Node, str] = {}
@@ -140,7 +140,7 @@ def analyze(
     callers: dict[Node, set[Node]] = {}
     callees: dict[Node, set[Node]] = {}
 
-    rel_out = subprocess.run([objdump, "-r", *objs], check=True, capture_output=True, text=True).stdout
+    rel_out = subprocess.run([objdump, "-r", *objs], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     cur_obj = objs[0]
     cur_rel_sec = ""
     for line in rel_out.splitlines():
@@ -170,7 +170,7 @@ def analyze(
             callers.setdefault(target, set()).add(("<data>", cur_rel_sec))
 
     dis_out = subprocess.run(
-        [objdump, "-dr", "--no-show-raw-insn", *objs], check=True, capture_output=True, text=True
+        [objdump, "-dr", "--no-show-raw-insn", *objs], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
     ).stdout
     beyond: dict[Node, set[str]] = {}
     cur_obj = objs[0]

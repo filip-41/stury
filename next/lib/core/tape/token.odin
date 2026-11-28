@@ -3,10 +3,10 @@ package tape
 import "base:intrinsics"
 import "stury:lib/base/spell"
 
-// A token is one piece of a text as a format's walk reads it: a value, a key, a fact or the end of a container. Walks
-// hand tokens to hooks in text order, and a document stores them as its nodes.
+// A token represents one event emitted by a format walk (a value, key, metadata fact, or container end).
+// Walks stream tokens to hooks in source order, and `Document` stores them flat in preorder as its nodes.
 
-// The type of a token.
+// Value or structural kind of a token.
 Kind :: enum u8 {
 	Null,
 	False,
@@ -17,75 +17,52 @@ Kind :: enum u8 {
 	Plain,
 	Array,
 	Object,
-	End, // closes the innermost container, never stored in a document
+	End, // closes the innermost open container; never stored in a `Document`
 }
 
-// Scalars come before containers, and containers before `End`, so a hook tells them apart with one compare.
+// Ordering invariant: scalars < containers < `End`, so hooks distinguish them with a single comparison.
 #assert(Kind.Plain < Kind.Array && Kind.Array < Kind.Object && Kind.Object < Kind.End)
 
-// A token's place in its container. Group facts with other roles.
+// Semantic role of a token inside its parent container. All metadata roles follow `Key`.
 Role :: enum u8 {
 	Value,
 	Key,
-	Comment, // before the value that follows it
-	Comment_Inline, // on the line where the value before it ends
-	Comment_Foot, // after the last value or in an empty container, on that container
+	Comment,          // precedes the next value
+	Comment_Inline,   // on the same line after the preceding value
+	Comment_Foot,     // after the last child (or inside an empty container), attached to the container
 	Tag,
 	Anchor,
 	Alias,
-	Instruction, // before the value that follows it
-	Instruction_Foot, // after the last value or in an empty container, on that container
+	Instruction,      // precedes the next value
+	Instruction_Foot, // after the last child (or inside an empty container), attached to the container
 	Doctype,
 	Directive,
 	Attribute,
 }
 
-// Facts come after `Key`, so a hook tells a fact from a value or key with one compare.
+// Ordering invariant: metadata facts follow `Key`, so hooks tell values/keys apart from facts in one comparison.
 #assert(Role.Value < Role.Key && Role.Key < Role.Comment)
 
-// A token from a walk, also stored as a document node.
+// A 16-byte walk event, stored directly as a node in `Document.nodes`.
 Token :: struct {
 	lo:       u64,
-	// Byte length. In a document a container's is its subtree's node count instead, so its next sibling is `i + n`.
+	// Byte length for scalars; for containers in a `Document`, total node count of the subtree (so next sibling is `i + n`).
 	n:        u32,
 	kind:     Kind,
 	role:     Role,
-	// The format's detail. In a document a container's is its child count instead, saturated at `MAX_CHILDREN`, with
-	// its `CONTAINER_STYLE` and `CONTAINER_PARTIAL`.
+	// Format-specific flags for scalars; for containers in a `Document`, direct child count saturated at
+	// `MAX_CHILDREN`, combined with `CONTAINER_STYLE` and `CONTAINER_PARTIAL`.
 	spelling: u16,
 }
 
 Node :: Token
 
-// The second word of the token of a key `n` bytes long whose spelling is 0.
+// Packs the upper 64-bit word (`n`, `.String`, `.Key`, `spelling = 0`) of an unescaped key token.
 key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
 }
 
-// Encodes `name` into `(word, head, tail)` for fast unescaped key matching during a walk. Returns `ok = false`
-// when `name` contains a byte a JSON string must escape (`"`, `\`, or control `< 0x20`).
-expected_key :: proc "contextless" (name: string) -> (word, head, tail: u64, ok: bool) {
-	n := len(name)
-	for c in transmute([]u8)name {
-		if c == '"' || c == '\\' || c < 0x20 {
-			return 0, 0, 0, false
-		}
-	}
-	word = key_word(u64(n))
-	for i in 0 ..< min(n, 8) {
-		head |= u64(name[i]) << (8 * uint(i))
-	}
-	if n <= 8 {
-		tail = ~u64(0) >> (64 - 8 * uint(n)) if n > 0 else 0
-		return word, head, tail, true
-	}
-	for i in 0 ..< 8 {
-		tail |= u64(name[n - 8 + i]) << (8 * uint(i))
-	}
-	return word, head, tail, true
-}
-
-// An index into `Document.nodes`. A build refuses a text that makes `NO_NODE` nodes.
+// Index into `Document.nodes`. Builds refuse inputs that would reach `NO_NODE` nodes.
 Node_Index :: distinct u32
 
 ROOT :: Node_Index(0)
@@ -93,125 +70,112 @@ NO_NODE :: Node_Index(max(u32))
 
 MAX_CHILDREN :: u16(0x1FFF)
 
-// In a container's spelling, how the format wrote it, as CBOR's definite or indefinite length, YAML's flow or block
-// and TOML's inline table, in bits a walk sets on the token that opens it and on the `End` that closes it, which a
-// document keeps beside the count. A build takes them from the `End`, which is in hand, rather than read the node back.
+// Container syntax style bits (e.g. CBOR definite/indefinite, YAML flow/block, TOML inline table).
+// Walks set these on both the opening container token and its closing `End` token so builders can copy them from `End`
+// without re-reading the opening node.
 CONTAINER_STYLE :: u16(0x6000)
 
-// In a container's spelling in a document, a container a path read kept only part of. Its `n` covers the children kept,
-// and its count is every child it has. With its count saturated and no entry in `Document.counts` its count is not
-// known, as for one passed unread, which keeps none, and one a stop left open.
+// Marks a container in a partial document that retained only a subset of its children.
+// Its `n` spans only kept nodes, while its child count reflects the full container; if the count is saturated with no
+// entry in `Document.counts`, the true count is unknown (e.g. skipped unread or cut short by early stop).
 CONTAINER_PARTIAL :: u16(0x8000)
 
-// A container's true child count, where `spelling` saturated.
+// Exact child count for a container whose 13-bit inline count in `spelling` saturated at `MAX_CHILDREN`.
 Child_Count :: struct {
 	node:  Node_Index,
 	count: u32,
 }
 
-// Bits 0 to 10 of a text's spelling mean the same in every format, and bits 11 to 15 are a format's own.
+// Shared text spelling flags in bits 0..10 (identical across all formats); bits 11..15 are format-defined.
 SPELLING_DECODE :: u16(1)
 SPELLING_QUOTED :: u16(2)
-// In a key's spelling, beside `SPELLING_DECODE`, the key holds no bytes of the text: `n` is 0 and `lo` is its place,
-// which the format's decode writes out, as a delimited row's cell past its header is named by its position.
+// Combined with `SPELLING_DECODE` on synthetic positional keys: `n == 0` and `lo` is the 1-based column/index
+// formatted on decode (e.g. ragged DSV cells beyond the header).
 SPELLING_PLACED :: u16(8)
-// In a text's spelling, beside `SPELLING_DECODE`, the text holds bytes a tolerance took, so its decode may be longer
-// than its span, as `text_room` says.
+// Combined with `SPELLING_DECODE` when a tolerated rule was triggered (e.g. ill-formed UTF-8 replaced by U+FFFD),
+// so decoded text may be longer than the raw source span (`text_room` returns the true bound).
 SPELLING_LAX :: u16(4)
-// In a quoted text's spelling, its bytes are all below 0x80 and hold no escape. A walk sets it on every such text it
-// reads, but a text made otherwise may lack it, so its absence proves nothing.
+// Set on quoted strings known to be pure unescaped ASCII (< 0x80). Advisory: its absence does not prove non-ASCII.
 SPELLING_ASCII :: u16(16)
-// A text's decoded length is its `n` less its escape credit, the source bytes its escapes save. Only a hook with
-// `.Credits` is given a credit, and a document stores none. A text whose credit does not fit, or that the walk did not
-// account, has neither credit bit, which proves nothing about its length. A number uses the same bits for its digit
-// counts, kind and form, so a reader checks the token's kind first.
+// Escape-length credit: decoded byte length equals `n - credit`. Emitted only for hooks with `.Credits` and stripped
+// before storing in a `Document`. Numbers reuse these bits for digit counts and kind, so callers check `kind` first.
 SPELLING_CREDIT_EXACT :: u16(1 << 5)
-SPELLING_SHARED :: u16(0x07FF) // bits 0..10 reserved across formats; bits 11..15 are a format's own
+SPELLING_SHARED :: u16(0x07FF) // bits 0..10 reserved across formats; bits 11..15 are format-defined
 @(private = "file")
-SPELLING_CREDIT :: u16(0x1F << 6) // a credit of at most 31
+SPELLING_CREDIT :: u16(0x1F << 6) // 5-bit escape credit (up to 31 saved bytes)
 #assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII | SPELLING_CREDIT_EXACT | SPELLING_CREDIT) == SPELLING_SHARED)
 
-// The name of the member that holds the text between a markup element's children. No element of a markup format can
-// have it, since `#` starts no name.
+// Synthetic member key for character data between child elements in markup formats (`#` cannot start a markup name).
 TEXT_KEY :: "#text"
 
-// In a key's spelling, beside `SPELLING_DECODE`, the key is a `#text` member's, which spans no byte of the text. Bit
-// 11 is the first a format owns, and every markup format gives it this meaning.
+// Combined with `SPELLING_DECODE` on synthetic `#text` keys (zero-byte source span). Bit 11 is the first format bit,
+// reserved for this meaning by all markup formats.
 SPELLING_TEXT_KEY :: u16(1 << 11)
 #assert(SPELLING_TEXT_KEY & SPELLING_SHARED == 0)
 
-// Whether key `t` is a `#text` member's.
+// Reports whether `t` is a synthetic markup `#text` key.
 @(require_results)
 is_text_key :: #force_inline proc "contextless" (t: Token) -> bool {
 	return t.role == .Key && t.spelling & SPELLING_TEXT_KEY != 0
 }
 
-// Whether the text of scalar `t` is not its bytes in the text, so that `Format.decode` or `Format.same_text` reads it.
-// A number's spelling holds its number kind in the bit a text's holds this in, so a number reads as its bytes, except
-// a key, which a format spells through `same_text` whatever its number kind.
+// Reports whether scalar `t` must be decoded via `Format.decode` / `Format.same_text` rather than read as raw bytes.
+// Numbers reuse bit 0 for `NUMBER_KIND`, so number values read as raw bytes while number keys always go through the format.
 text_decodes :: #force_inline proc "contextless" (t: Token) -> bool {
 	return t.spelling & SPELLING_DECODE != 0 if t.kind != .Number else t.role == .Key
 }
 
-// The spelling of a text whose escapes save `credit` bytes. It is 0 for no credit and `SPELLING_DECODE` alone for one
-// that does not fit.
+// Encodes an escape-length credit into text spelling bits (0 when `credit == 0`; `SPELLING_DECODE` alone if > 31).
 credit_spelling :: #force_inline proc "contextless" (credit: u32) -> u16 {
-	if credit == 0 do return 0
-	if credit > u32(SPELLING_CREDIT >> 6) do return SPELLING_DECODE
-	return SPELLING_DECODE | SPELLING_CREDIT_EXACT | u16(credit << 6)
+	return 0 if credit == 0 else SPELLING_DECODE if credit > u32(SPELLING_CREDIT >> 6) else SPELLING_DECODE | SPELLING_CREDIT_EXACT | u16(credit << 6)
 }
 
-// The spelling of a text with its credit left out, for a hook that stores a token a walk gave it a credit with.
+// Clears escape-credit bits from a text spelling before storing a token in a `Document`.
 without_credit :: #force_inline proc "contextless" (spelling: u16) -> u16 {
 	return spelling &~ (SPELLING_CREDIT_EXACT | SPELLING_CREDIT)
 }
 
-// The escape credit in a text's spelling. A reader checks `SPELLING_CREDIT_EXACT` first.
+// Extracts the escape-length credit from a text spelling. Callers must check `SPELLING_CREDIT_EXACT` first.
 spelling_credit :: #force_inline proc "contextless" (spelling: u16) -> u32 {
 	return u32((spelling & SPELLING_CREDIT) >> 6)
 }
 
-// A rule of a format a read may let a text break, each with one fixed reading. A rule a format has no instance of is
-// never broken there, so the same set applies to every format.
+// Grammar relaxations a read may allow, each with one deterministic meaning across formats.
 Tolerance :: enum u8 {
-	// Ill-formed UTF-8 in a string or key. Each maximal subpart of an ill-formed sequence reads as U+FFFD.
+	// Replace each maximal ill-formed UTF-8 subpart in strings and keys with U+FFFD.
 	Invalid_Utf8,
-	// `NaN`, `Infinity` and either with a sign, in a format whose numbers have no such words, read as those IEEE values.
+	// Accept `NaN`, `Infinity`, and signed variants as IEEE floats in formats that normally forbid them.
 	Non_Finite,
-	// A `\u` escape of a surrogate half that no other half pairs with. It reads as U+FFFD.
+	// Replace unpaired `\u` UTF-16 surrogate escapes with U+FFFD.
 	Lone_Surrogate,
-	// A record of a table with more or fewer cells than the first. Its cells past the header's are named by their
-	// 1-based column, and the cells it lacks are absent.
+	// Allow DSV rows with more or fewer cells than the header (extra cells get 1-based column keys; missing cells are absent).
 	Ragged,
-	// A quote inside a cell that no quote opens, in a format that quotes whole cells. It reads as the byte it is.
+	// Treat unescaped quotes inside unquoted DSV cells as literal bytes.
 	Bare_Quote,
-	// A markup reference to an entity whose text was not read: an external entity, or an undeclared one in a text whose
-	// declarations were not read whole. It reads as its own text, `&name;`.
+	// Keep unread XML external or undeclared entity references verbatim as `&name;`.
 	Unread_Entity,
 }
 
 Tolerances :: bit_set[Tolerance; u16]
 
-NUMBER_KIND :: u16(0xF) // in a number's spelling, the format's number kind, 0 for its plain decimal
-NUMBER_EXP :: u16(1 << 14) // in a number's spelling, the number has an exponent
-NUMBER_POINT :: u16(1 << 15) // in a number's spelling, a point with no digit after it (`5.`), which makes a float
+NUMBER_KIND :: u16(0xF) // format-specific number kind (0 = plain decimal)
+NUMBER_EXP :: u16(1 << 14) // number contains an exponent
+NUMBER_POINT :: u16(1 << 15) // trailing decimal point with no fraction digits (e.g. `5.`), marking it as a float
 
-// The spelling of a number token. Bits 0 to 3 hold the format's number kind (0 for its plain decimal), bits 4 to 8 the
-// integer digits and bits 9 to 13 the fraction digits, each count saturated at 31.
+// Packs a number's format kind (bits 0..3) and integer/fraction digit counts (bits 4..8 and 9..13, saturated at 31).
 number_spelling :: #force_inline proc "contextless" (kind: u16, int_digits, frac_digits: u64) -> u16 {
 	return kind | u16(min(int_digits, 31)) << 4 | u16(min(frac_digits, 31)) << 9
 }
 
-// The integer and fraction digit counts in a number token's spelling, each saturated at 31.
+// Unpacks the integer and fraction digit counts (each saturated at 31) from a number token's spelling.
 number_digits :: #force_inline proc "contextless" (spelling: u16) -> (int_digits, frac_digits: int) {
 	return int(spelling >> 4 & 31), int(spelling >> 9 & 31)
 }
 
-// The end and spelling of the RFC 8259 number at `p`, where `p < end` and `p[0]` is `-` or a digit, or the fault and
-// the byte it is at. A number ends at the first byte that cannot continue it, which the caller judges. The spelling is
-// 0 unless `SPELLED`. With `HEX_REFUSED` an `x` after a leading zero is a fault, for a grammar whose hex numbers
-// another reader takes. `spelling` stays `u64` (not `u16`) so the 3-tuple return exceeds 16 B and Odin does not pack
-// `(spelling, kind)` into one word, which otherwise forces `lsr+cbz` on every number in the JSON states.
+// Scans an RFC 8259 number starting at `p` (`p < end`, `p[0]` is `-` or `'0'..'9'`). Returns the first byte past the
+// number, its spelling (0 unless `SPELLED`), and any fault. With `HEX_REFUSED`, rejects `0x`/`0X` so callers can hand
+// hex numbers to a dedicated parser. `spelling` is `u64` (not `u16`) so the 3-value return exceeds 16 bytes and avoids
+// word-packing `(spelling, kind)` on arm64/amd64 hot paths.
 number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_REFUSED: bool) -> (q: [^]u8, spelling: u64, kind: Fault_Kind) #no_bounds_check {
 	q = p
 	if q[0] == '-' {
@@ -267,7 +231,7 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 	return q, u64(digit_spelling(int_digits, frac_digits, SPELLED)), .None
 }
 
-// The spelling of the number `src[lo:hi]`, which a walk read as an RFC 8259 number.
+// Recomputes the spelling of an already-validated RFC 8259 number slice `src[lo:hi]`.
 number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	if lo >= hi || hi > u64(len(src)) {
 		return 0
@@ -276,10 +240,8 @@ number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 	return u16(spelling)
 }
 
-// The token of the text of `n` bytes (`n > 0`) at `lo` of `base`, which needs no decode, as a format's option to infer
-// its kind reads an untyped text, a delimited cell or a markup element's text: `true` and `false` are those kinds, an
-// RFC 8259 number is a `Number` with its digit counts as JSON's walk spells them, and any other text is a `String`.
-// Caller guarantees `n > 0` and `base[lo : lo + u64(n)]` readable; the first byte selects the check (one load).
+// Infers a scalar token kind for an unescaped text span (`base[lo:][:n]`, `n > 0`): `true`/`false` become booleans,
+// strict RFC 8259 numbers become `.Number` with digit spellings, and everything else stays `.String`.
 infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -> Token {
 	t := Token{lo, n, .String, .Value, 0}
 	switch base[lo] {
@@ -300,7 +262,7 @@ infer_token :: #force_inline proc "contextless" (base: [^]u8, lo: u64, n: u32) -
 	return t
 }
 
-// The fault of a number whose fraction or exponent has no digit at `q`: `Truncated` at `end` when the text ends there.
+// Classifies a missing digit after `.` or `e` as `.Truncated` at `end` or `.Bad_Number` at `q`.
 number_fault :: #force_inline proc "contextless" (q, end: [^]u8) -> ([^]u8, Fault_Kind) {
 	if q >= end {
 		return end, .Truncated
@@ -308,7 +270,7 @@ number_fault :: #force_inline proc "contextless" (q, end: [^]u8) -> ([^]u8, Faul
 	return q, .Bad_Number
 }
 
-// A plain decimal's spelling, 0 unless `SPELLED`.
+// Packs a plain decimal spelling when `SPELLED` is true, or 0 otherwise.
 @(private = "file")
 digit_spelling :: #force_inline proc "contextless" (int_digits, frac_digits: u64, $SPELLED: bool) -> u16 {
 	when SPELLED {
@@ -318,17 +280,16 @@ digit_spelling :: #force_inline proc "contextless" (int_digits, frac_digits: u64
 	}
 }
 
-// The tokens a caller writes a value as, one at a time, and a typed write gives a writer: a container opens, holds
-// its members' keys with a value after each or its elements, and closes.
+// Streaming writer token kinds used by callers and typed marshalers to emit values incrementally.
 Token_Kind :: enum u8 {
 	Object, // opens an object
-	Array, // opens an array
-	Key, // a member's key, whose value is the next token
-	String, // text, as UTF-8
-	Number, // the decimal text of a number
+	Array,  // opens an array
+	Key,    // object key; the next token is its value
+	String, // UTF-8 string payload
+	Number, // decimal number text
 	True,
 	False,
 	Null,
-	Close, // closes the innermost container
+	Close,  // closes the innermost container
 }
 

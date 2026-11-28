@@ -60,10 +60,10 @@ def run_wasm_probe(
             "-extra-linker-flags:--export=run",
             f"-out:{tmp_wasm}",
         ]
-        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, env=env)
+        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         if r.returncode != 0:
             tmp_wasm.unlink(missing_ok=True)
-            return False, (r.stdout + r.stderr).strip()
+            return False, ((r.stdout or "") + (r.stderr or "")).strip()
         try:
             os.replace(tmp_wasm, out_wasm)
         except OSError:
@@ -72,9 +72,16 @@ def run_wasm_probe(
                 raise
 
     try:
-        run_res = subprocess.run([node, "-e", NODE_RUNNER_JS, str(out_wasm)], capture_output=True, text=True, timeout=60)
+        run_res = subprocess.run(
+            [node, "-e", NODE_RUNNER_JS, str(out_wasm)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
     except subprocess.TimeoutExpired:
         return False, f"wasm probe timed out after 60s: {out_wasm.name}"
     if run_res.returncode != 0:
-        return False, (run_res.stdout + run_res.stderr).strip()
+        return False, ((run_res.stdout or "") + (run_res.stderr or "")).strip()
     return True, ""

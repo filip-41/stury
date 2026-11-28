@@ -67,7 +67,7 @@ Record :: struct {
 
 // The `word` of a record that no key matches.
 @(private)
-NO_KEY :: max(u64)
+NO_KEY :: hook.NO_EXPECTED_KEY
 
 // The bits of a token's second word a key match compares: its length, kind, role and `SPELLING_DECODE`.
 @(private)
@@ -946,12 +946,8 @@ is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
 // an expected key by its bytes never takes an escape for it.
 @(private)
 key_of :: proc "contextless" (r: ^Record, name: string) {
-	word, head, tail, ok := tape.expected_key(name)
-	if !ok {
-		r.word = NO_KEY
-		return
-	}
-	r.word, r.head, r.tail = word, head, tail
+	k := hook.expected_key(name)
+	r.word, r.head, r.tail = k.word, k.head, k.tail
 }
 
 // The integer bounds of the integer kinds, by kind.

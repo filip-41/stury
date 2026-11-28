@@ -2,23 +2,23 @@ package tape
 
 import "base:runtime"
 
-// Documents are stury's parsed form of a text. Queries, writes, edits and format conversions read them, and a path
-// query returns a partial one holding only the nodes it reached.
+// A `Document` is stury's parsed representation of an input text. Queries, writers, editors, and format
+// converters all read from it; path scans produce a partial document holding only the nodes they reached.
 
-// Nodes and facts over the source bytes of parsed text. Immutable, so threads share it without locks.
+// Flat preorder tape of nodes and metadata facts over source bytes. Immutable after build, so threads can share it lock-free.
 Document :: struct {
-	src:        []u8, // borrowed unless `.Owns_Src`
-	// The root value's preorder: its subtree starts at 0 and has `nodes[0].n` nodes, and no node lies past it, so a loop
-	// over `nodes` walks the root. What a format keeps beside the root value, as a table's header keys, is in `ext`.
+	src:        []u8, // borrowed unless `.Owns_Src` is set
+	// Preorder node tape for the root value (`nodes[0].n == len(nodes)`), so iterating `nodes` walks the whole root.
+	// Side tables outside the value tree (e.g. tabular headers, XML DTDs) live in `ext`.
 	nodes:      []Node,
 	format:     ^Format,
-	partial:    ^Partial, // what a path read kept and knows it lacks, nil for a document of every value
-	ext:        ^Doc_Ext, // nil for a document that holds nothing beside its lists
-	present:    Facts, // fact kinds in `facts`
+	partial:    ^Partial, // path-scan metadata (answers, kept indices, missing names); nil for full builds
+	ext:        ^Doc_Ext, // optional per-format side tables, held spans, and origin; nil when unused
+	present:    Facts, // bitset of fact kinds present in `facts`
 	flags:      Doc_Flags,
 	facts:      []Fact, // sorted by node, then source order
-	counts:     []Child_Count, // sorted by node, only containers whose `spelling` saturated
-	root_close: u64, // end of the root value, so writing the root needs no scan
+	counts:     []Child_Count, // sorted by node; only for containers whose inline `spelling` count saturated
+	root_close: u64, // byte offset past the root value's closing delimiter, avoiding a scan on write
 	allocator:  runtime.Allocator,
 }
 
@@ -32,8 +32,8 @@ destroy :: proc {
 	destroy_records,
 }
 
-// Frees what `doc` holds and leaves it zero. The source is freed only under `.Owns_Src`, and under `.Borrowed` only the
-// answers are.
+// Frees all memory owned by `doc` and resets it to zero.
+// Frees `src` only when `.Owns_Src` is set, and under `.Borrowed` frees only `partial`.
 destroy_document :: proc(doc: ^Document) {
 	if doc == nil {
 		return
@@ -71,9 +71,8 @@ destroy_document :: proc(doc: ^Document) {
 	doc^ = {}
 }
 
-// A copy of `doc` in `allocator` that holds its own nodes, facts, counts, extension and answers, as a document a read
-// gives does, and the source too under `.Owns_Src`. A copy of a `query`'s document borrows the nodes it read still. A
-// refused allocation is the error, with nothing left allocated.
+// Deep-copies `doc` into `allocator` (including `src` when `.Owns_Src` is set). A `.Borrowed` query document
+// continues borrowing its backing nodes and clones only its `partial` answers. Leaves nothing allocated on error.
 clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Document, err: runtime.Allocator_Error) {
 	c = doc^
 	c.allocator, c.partial = allocator, nil
@@ -116,9 +115,8 @@ clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Do
 	return
 }
 
-// A `Partial` under `dups` in one block with its lists, which `destroy` frees whole: room for `answers` answers, the
-// starts of `paths` paths, zero, `kept` kept children, `missing` missing names and `names` bytes of their names, each
-// list of its length and unset. A refused allocation is the error.
+// Allocates a `Partial` and all of its backing slices in one contiguous block (freed whole by `destroy_document`).
+// Zeroes `starts`; leaves the other slices uninitialized for the caller to fill.
 partial_block :: proc(paths, answers, kept, missing, names: int, dups: Duplicates, allocator: runtime.Allocator) -> (x: ^Partial, err: runtime.Allocator_Error) {
 	if paths < 0 || answers < 0 || kept < 0 || missing < 0 || names < 0 {
 		return nil, .Invalid_Argument
@@ -134,6 +132,7 @@ partial_block :: proc(paths, answers, kept, missing, names: int, dups: Duplicate
 	block := runtime.mem_alloc_non_zeroed(int(total), align_of(Partial), allocator) or_return
 	// An empty allocator gives no block and no error, or a shorter one, either read as a refusal.
 	if len(block) < int(total) || raw_data(block) == nil {
+		runtime.mem_free_bytes(block, allocator)
 		return nil, .Out_Of_Memory
 	}
 	x = (^Partial)(raw_data(block))
@@ -160,6 +159,7 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 	need := len(list) * size_of(T)
 	data := runtime.mem_alloc_non_zeroed(need, align_of(T), allocator) or_return
 	if len(data) < need || raw_data(data) == nil {
+		runtime.mem_free_bytes(data, allocator)
 		return nil, .Out_Of_Memory
 	}
 	out = ([^]T)(raw_data(data))[:len(list)]
@@ -167,8 +167,7 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 	return
 }
 
-// A `Doc_Ext` of `held`, `format` and `origin` in one block of `allocator`, with copies of the lists they name, which
-// `destroy` frees whole.
+// Allocates a `Doc_Ext` and copies all referenced slices into one contiguous block (freed whole by `destroy_document`).
 ext_make :: proc(held: []Held_Span, format: Format_Ext, allocator: runtime.Allocator, origin := Origin{}) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
 	f := format
 	size := ext_lists(nil, held, &f)
@@ -178,6 +177,7 @@ ext_make :: proc(held: []Held_Span, format: Format_Ext, allocator: runtime.Alloc
 	raw := runtime.mem_alloc_non_zeroed(size, align_of(Doc_Ext), allocator) or_return
 	// An empty allocator gives no block and no error, or a shorter one, either read as a refusal.
 	if len(raw) < size || raw_data(raw) == nil {
+		runtime.mem_free_bytes(raw, allocator)
 		return nil, .Out_Of_Memory
 	}
 	ext = (^Doc_Ext)(raw_data(raw))
@@ -228,34 +228,30 @@ ext_list :: proc "contextless" (size: ^int, base: [^]u8, list: []$T) -> []T {
 	return placed
 }
 
-// How a document was built.
+// Build and ownership flags describing how a `Document` was produced.
 Doc_Flag :: enum u8 {
 	Owns_Src,
-	Stopped, // the read stopped early, and the text past the stop was not validated
-	Tolerated, // the text broke a rule the read's tolerances let it break
-	// The text ended inside its root value, and the containers `Pieces.open` names were closed at the cut. A scalar
-	// cut short is left out, and so is a key whose value had not started.
+	Stopped,   // stopped early; bytes past the stop point were not validated
+	Tolerated, // input broke a rule allowed by `Options.tolerate`
+	// Streaming input ended inside the root value; open containers listed in `Pieces.open` were closed at the cut,
+	// dropping any truncated scalar or key without a value.
 	Cut,
-	// The read copied the bytes of each key, scalar and fact out of the text as it went, so the text may be gone. Their
-	// offsets stay the text's, and `src` holds their bytes where `Doc_Ext.held` places them. No byte between them is
-	// held.
+	// Token spans were copied into `Document.src` as reading progressed (so original input may be freed).
+	// Offsets remain original-input offsets mapped through `Doc_Ext.held`; inter-token bytes are not retained.
 	Held,
-	Dropped, // the duplicate key policy left members of the text out of the nodes
-	// The document of a `query`: its source, nodes, facts, counts and extension are those of the document the query
-	// read, which outlives it, and it holds only its answers.
+	Dropped, // duplicate-key policy dropped at least one object member during build
+	// Query result borrowing its backing `src`, `nodes`, `facts`, `counts`, and `ext` from a longer-lived document;
+	// owns only `partial`.
 	Borrowed,
-	// `nodes` was reserved directly from the OS virtual memory manager (`nodes_reserve`) and is released via
-	// `nodes_unmap` rather than `allocator`.
+	// `nodes` was reserved directly from OS virtual memory (`nodes_reserve`) and is freed via `nodes_unmap`.
 	Mapped_Nodes,
 }
 
 Doc_Flags :: bit_set[Doc_Flag; u16]
 
-// What a document holds beside its nodes, facts and counts, in one block with the lists it names, which `destroy` frees
-// whole.
+// Optional side data attached to a `Document`, allocated in one block with all nested slices and freed whole by `destroy`.
 Doc_Ext :: struct {
-	// Under `.Held`, where the bytes of each token are in `Document.src`, sorted by offset: a token's span starts at the
-	// last `lo` at or before its own.
+	// Under `.Held`, maps original input offsets to packed offsets in `Document.src`, sorted by `lo`.
 	held:   []Held_Span,
 	origin: Origin,
 	format: Format_Ext,
@@ -414,64 +410,60 @@ Markup_Uri :: struct {
 	lo:      u64,
 }
 
-// The tables of a document and their key lookup slots, which any format whose text is rows of cells under a header
-// fills: CSV and TSV now. A table is an array of rows whose cells carry no keys, and the table's keys, kept here and in
-// no node, name the cells by place. The readers in `navigate` give a row the members of an object with no call into
-// the format.
+// Tables and key-lookup slots for header-named tabular formats (CSV, TSV).
+// Rows store scalar cells without per-row key nodes; header keys live here and `navigate`/`tabular` expose each row
+// as an object without calling back into the format.
 Tabular_Ext :: struct {
 	tables:  []Table, // sorted by node
-	keys:    []Node, // the keys of every table's header, a table's at `Table.keys_lo`
+	keys:    []Node, // concatenated header keys across all tables, indexed by `Table.keys_lo`
 	slots:   []u32,
-	// The policy the build took a header's repeated keys by, which says which cells of a repeated name a row keeps.
+	// Build-time duplicate-header policy governing which columns of a repeated header name remain visible.
 	dups:    Duplicates,
-	// The options the text was read with, its delimiter the spec's own byte when the build left it 0.
+	// Effective DSV options used to parse the document (with `delimiter` resolved to the concrete byte).
 	options: Dsv_Options,
 }
 
-// An array whose elements are rows, each an object of scalar cells and no keys, which the table's keys name by
-// place: cell `j` of a row is the member whose key is key `j`, and a row of fewer cells lacks the members past them. A
-// table with no keys, `keys_n` 0, has rows no readers name: they read as arrays. Tables are sorted by node, and an
-// object inside a table's node is one of its rows.
+// A tabular array whose child objects are rows of scalar cells named positionally by `Tabular_Ext.keys`.
+// Cell `j` corresponds to header key `j`; shorter rows omit trailing keys. Headerless tables (`keys_n == 0`) read
+// as arrays of arrays. Tables are sorted by `node` and never nest.
 Table :: struct {
 	node:        Node_Index,
-	keys_lo:     u32, // the keys are `Tabular_Ext.keys[keys_lo:][:keys_n]`
+	keys_lo:     u32, // header slice is `Tabular_Ext.keys[keys_lo:][:keys_n]`
 	keys_n:      u32,
-	first_row:   Node_Index, // row `k` is at `first_row + k * (width + 1)`
-	width:       u32, // 0 for ragged rows
-	// This table's key slots, `Tabular_Ext.slots[slots_lo:][:slots_len]`, a power of two of them or none: a key's
-	// column plus one, by `Format.key_hash` of its text, 0 for an empty slot.
+	first_row:   Node_Index, // row `k` sits at `first_row + k * (width + 1)` when `width != 0`
+	width:       u32, // fixed column count, or 0 for ragged rows
+	// Open-addressing hash table in `Tabular_Ext.slots[slots_lo:][:slots_len]` (power-of-two length or 0):
+	// stores 1-based column indices (0 = empty) hashed by `Format.key_hash`.
 	slots_lo:    u32,
 	slots_len:   u32,
-	unique_keys: b32, // no two keys decode equal, so a lookup stops at the first match
+	unique_keys: b32, // true when all header keys decode distinctly, allowing O(1) first-match lookups
 }
 
-// The data a path read kept beyond the document's nodes, in one block with its lists and the missing names' bytes. A
-// scan's document holds only the nodes its paths reached, with no facts.
+// Side metadata attached to a partial (path-scanned) document, allocated in one block with its slices.
 Partial :: struct {
-	answers: []Answer, // by path, each path's in document order, the order of their nodes
-	starts:  []u32, // path `i`'s answers are `answers[starts[i]:starts[i + 1]]`
+	answers: []Answer, // grouped by path, each path's answers in document order
+	starts:  []u32, // path `i` spans `answers[starts[i]:starts[i + 1]]`
 	kept:    []Kept_Child, // sorted by node
 	missing: []Missing_Name, // sorted by node
-	names:   []u8, // the missing names' bytes
-	dups:    Duplicates, // the policy the read took repeated keys by, never `.Default`
-	facts:   bool, // whether the partial read kept facts (`Demand.facts`)
+	names:   []u8, // backing bytes for `missing`
+	dups:    Duplicates, // resolved duplicate-key policy used during the scan (never `.Default`)
+	facts:   bool, // whether facts were retained (`Demand.facts`)
 }
 
-// The bytes of one token's authored span, from offset `lo` of the text, at `at` in `Document.src`.
+// Maps a held token's original input offset `lo` to its copied offset `at` inside `Document.src`.
 Held_Span :: struct {
 	lo, at: u64,
 }
 
-// Whether a path read found a value.
+// Outcome of navigating a step or resolving a path answer.
 Presence :: enum u8 {
 	Found,
 	Missing,
-	Wrong_Kind, // a step cannot enter this value
-	Not_Loaded, // a partial read did not keep it, so it may or may not exist
+	Wrong_Kind, // step cannot enter a value of this kind
+	Not_Loaded, // partial document did not retain enough data to decide
 }
 
-// One value a path reached, or the node a path stopped at: the deepest container reached for `.Missing`, or the value
-// a step could not enter for `.Wrong_Kind`.
+// Single path result: the matched node, the deepest container reached (`.Missing`), or the incompatible value (`.Wrong_Kind`).
 @(private)
 Answer :: struct {
 	node:    Node_Index,
@@ -491,4 +483,24 @@ Missing_Name :: struct {
 	node: Node_Index,
 	lo:   u32, // the name is `Partial.names[lo:][:n]`
 	n:    u32,
+}
+
+// Rounds non-negative `n` up to a multiple of power-of-two `page`, returning false on negative input or overflow.
+@(private)
+align_up :: #force_inline proc "contextless" (n, page: int) -> (aligned: int, ok: bool) {
+	mask := page - 1
+	if n < 0 || n > max(int) - mask {
+		return 0, false
+	}
+	return (n + mask) &~ mask, true
+}
+
+// Page-aligned byte length backing `n` nodes, or 0 on targets without OS reservation or for invalid/overflowing counts.
+nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
+	page := nodes_page_size()
+	if page <= 0 || n <= 0 || n > max(int) / size_of(Node) {
+		return 0
+	}
+	aligned, ok := align_up(n * size_of(Node), page)
+	return aligned if ok else 0
 }

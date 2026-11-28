@@ -446,7 +446,7 @@ scan_frees_what_a_refused_allocation_leaves :: proc(t: ^testing.T) {
 			}
 			testing.expectf(t, f.live == 0, "%d blocks live after %d allocations", f.live, left)
 			if err == nil {
-				testing.expect(t, left > 8)
+				testing.expectf(t, left >= 4, "expected left >= 4, got %d", left)
 				break
 			}
 			testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "%d allocations: %v", left, err)

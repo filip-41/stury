@@ -25,13 +25,18 @@ class SourceTree:
 
 
 def materialize_tree(spec: str) -> SourceTree:
-    """Resolves `spec` to either the live repo (`worktree` / `wt` / `.`) or a cached `git archive` extract."""
+    """Resolves `spec` to the live repo (`worktree` / `wt` / `.`), a local directory path, or a cached `git archive` extract."""
     if spec in ("worktree", "wt", ".", "dirty"):
         r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True)
         short = r.stdout.strip() if r.returncode == 0 else "wt"
         st = subprocess.run(["git", "status", "--porcelain"], cwd=REPO_ROOT, capture_output=True, text=True)
         dirty = "+" if st.returncode == 0 and st.stdout.strip() else ""
         return SourceTree(spec=spec, label=f"worktree({short}{dirty})", path=REPO_ROOT, is_worktree=True)
+
+    cand = Path(spec)
+    if cand.is_dir():
+        resolved = cand.resolve()
+        return SourceTree(spec=spec, label=resolved.name, path=resolved, is_worktree=False)
 
     r = subprocess.run(
         ["git", "rev-parse", "--verify", f"{spec}^{{commit}}"],

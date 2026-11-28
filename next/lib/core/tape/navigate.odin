@@ -2,20 +2,19 @@ package tape
 
 import "base:intrinsics"
 
-// The readers that step from a node of a document to the values in it, on a whole document and on a path read's
-// partial one alike. A partial container answers `.Not_Loaded` for what it cannot settle, so no reader takes a value
-// the read left out for one the text lacks. A step follows the rules of step.odin: null has no member and no element,
-// so a step into it is `.Missing`, and it has no children to iterate. `.Default` duplicates are the document format's
-// policy, and a key of any scalar kind is named by its text.
+// Tree navigation over full and partial documents (`root`, `answer`, `member`, `element`).
+// Partial containers return `.Not_Loaded` whenever omitted data prevents a definitive answer.
+// All steps follow `step.odin` rules: stepping into null returns `.Missing`, other scalars return `.Wrong_Kind`,
+// `.Default` resolves via `Format.dups`, and `Name` matches keys of any scalar kind by decoded text.
 
-// A document and an index of its whole containers, nil for none, which the readers work over. Without an index they
-// walk the containers. An index fills as the readers read, so a reader is not shared between threads while it has one.
+// Document paired with an optional lazy `Doc_Index` (nil = unindexed linear scans).
+// Because lookups populate `index` on demand, a `Reader` with a non-nil index is not thread-safe.
 Reader :: struct {
 	doc:   ^Document,
 	index: ^Doc_Index,
 }
 
-// The root value, `.Not_Loaded` for a partial document that kept none.
+// Returns the root node index, or `.Not_Loaded` / `.Missing` for an empty document.
 @(require_results)
 root :: proc "contextless" (r: Reader) -> (Node_Index, Presence) {
 	if len(r.doc.nodes) == 0 {
@@ -24,9 +23,8 @@ root :: proc "contextless" (r: Reader) -> (Node_Index, Presence) {
 	return ROOT, .Found
 }
 
-// Answer `k` of path `path` of a path read, in document order: the value found, the deepest container reached for
-// `.Missing`, or the value a step could not enter for `.Wrong_Kind`. False past the path's last answer, and for a
-// document no path read made.
+// Returns the `k`-th answer recorded for `path` during a `scan` or `query` (in document order).
+// Returns `ok = false` out of range or on non-partial documents.
 @(require_results)
 answer :: proc "contextless" (r: Reader, path, k: int) -> (node: Node_Index, p: Presence, ok: bool) #no_bounds_check {
 	x := r.doc.partial
@@ -41,9 +39,8 @@ answer :: proc "contextless" (r: Reader, path, k: int) -> (node: Node_Index, p: 
 	return a.node, a.outcome, true
 }
 
-// The value of the member `name` of the object at `at` under `dups`, `.Missing` when the object or null has none and
-// `.Wrong_Kind` for any other value. Every reader takes `NO_NODE`, which a miss gives, as a miss and answers
-// `.Missing`.
+// Looks up object member `name` at node `at` under `dups`.
+// Returns `.Missing` for `NO_NODE`, null, or absent keys, and `.Wrong_Kind` for other non-objects.
 @(require_results)
 member :: proc(r: Reader, at: Node_Index, name: string, dups := Duplicates.Default) -> (Node_Index, Presence) #no_bounds_check {
 	if at == NO_NODE {
@@ -83,94 +80,169 @@ member_plain :: #force_inline proc(r: Reader, at: Node_Index, node: Node, name: 
 	}
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
-	end := at + Node_Index(node.n)
 	name_len := len(name)
 	name_p := raw_data(name)
-	found := NO_NODE
-	for k := at + 1; k < end; {
-		kp := &nodes[k]
-		key_n: u32
-		when ODIN_ENDIAN == .Little {
-			// Single 64-bit load of `n` (bits 0..31), `kind` (32..39), `role` (40..47), `spelling` (48..63).
-			hdr := (^u64)(uintptr(kp) + 8)^
-			kind_dec := hdr & 0x0001_00FF_0000_0000
-			if intrinsics.expect(kind_dec != (u64(Kind.String) << 32), false) {
-				if kind_dec != (u64(Kind.Plain) << 32) {
-					return member_scan_slow(doc, at, k, found, name, first)
+	child_n := u32(node.spelling & MAX_CHILDREN)
+	// A whole object with `node.n == 1 + 2 * child_n` has only unit-sized values (scalars or empty containers), so
+	// every key lies at fixed stride 2 (`at + 1 + 2*j`) with no value loads needed. `.First`/unique scans forward
+	// (+2) and `.Last` scans backward (-2), both returning on the first match.
+	if intrinsics.expect(!partial && child_n < u32(MAX_CHILDREN) && node.n == 1 + 2 * child_n, true) {
+		if child_n == 0 {
+			return NO_NODE, .Missing
+		}
+		kp := nodes[at + 1:] if first else nodes[at + Node_Index(node.n) - 2:]
+		step := 2 if first else -2
+		for rem := child_n; rem > 0; rem -= 1 {
+			key_n: u32
+			when ODIN_ENDIAN == .Little {
+				#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
+				hdr := (^u64)(uintptr(kp) + 8)^
+				hi := u32(hdr >> 32)
+				if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
+					return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
 				}
-			}
-			key_n = u32(hdr)
-		} else {
-			t := kp^
-			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-				key_n = t.n
+				key_n = u32(hdr)
 			} else {
-				return member_scan_slow(doc, at, k, found, name, first)
-			}
-		}
-		if int(key_n) == name_len {
-			a := src[kp.lo:]
-			if name_len <= 16 {
-				if raw_key_eq_short(a, name_p, name_len) {
-					if first {
-						return k + 1, .Found
-					}
-					found = k
+				t := kp[0]
+				if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
+					key_n = t.n
+				} else {
+					return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
 				}
-			} else if intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(name_p)) &&
-				intrinsics.unaligned_load((^u64)(a[name_len - 8:])) == intrinsics.unaligned_load((^u64)(name_p[name_len - 8:])) {
-				return member_scan_slow(doc, at, k, found, name, first)
 			}
-		}
-		when ODIN_ENDIAN == .Little {
-			vhdr := (^u64)(uintptr(kp) + 24)^
-			k += 1 + (Node_Index(u32(vhdr)) if u8(vhdr >> 32) > u8(Kind.Plain) else 1)
-		} else {
-			v := nodes[k + 1]
-			k = k + 1 + (Node_Index(v.n) if v.kind > .Plain else 1)
-		}
-	}
-	if !partial {
-		if found != NO_NODE {
-			return found + 1, .Found
+			if int(key_n) == name_len {
+				a := src[kp[0].lo:]
+				if name_len <= 16 {
+					if raw_key_eq_short(a, name_p, name_len) {
+						return Node_Index((uintptr(kp) - uintptr(nodes)) >> 4) + 1, .Found
+					}
+				} else if intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(name_p)) &&
+					intrinsics.unaligned_load((^u64)(a[name_len - 8:])) == intrinsics.unaligned_load((^u64)(name_p[name_len - 8:])) {
+					return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
+				}
+			}
+			kp = intrinsics.ptr_offset(kp, step)
 		}
 		return NO_NODE, .Missing
 	}
-	return member_partial_finish(doc, at, found, name, first)
+	return member_scan_nested(doc, at, name, first)
 }
 
-// Inline equality check for two raw byte spans of equal length `n <= 16`.
+// Fast unescaped-key scan for objects containing nested containers or partial containers (`node.n != 1 + 2 * count`).
 @(private = "file", require_results)
-raw_key_eq_short :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
-	switch {
-	case n >= 8:
-		return intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(b)) &&
-			intrinsics.unaligned_load((^u64)(a[n - 8:])) == intrinsics.unaligned_load((^u64)(b[n - 8:]))
-	case n >= 4:
-		return intrinsics.unaligned_load((^u32)(a)) == intrinsics.unaligned_load((^u32)(b)) &&
-			intrinsics.unaligned_load((^u32)(a[n - 4:])) == intrinsics.unaligned_load((^u32)(b[n - 4:]))
-	case n >= 2:
-		return intrinsics.unaligned_load((^u16)(a)) == intrinsics.unaligned_load((^u16)(b)) && a[n - 1] == b[n - 1]
+member_scan_nested :: #force_no_inline proc "contextless" (doc: ^Document, at: Node_Index, name: string, first: bool) -> (Node_Index, Presence) #no_bounds_check {
+	nodes := raw_data(doc.nodes)
+	src := raw_data(doc.src)
+	node := nodes[at]
+	partial := node.spelling & CONTAINER_PARTIAL != 0
+	end_p := nodes[at + Node_Index(node.n):]
+	name_len := len(name)
+	name_p := raw_data(name)
+	found: [^]Node = nil
+	for kp := nodes[at + 1:]; kp < end_p; {
+		key_n: u32
+		when ODIN_ENDIAN == .Little {
+			#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
+			hdr := (^u64)(uintptr(kp) + 8)^
+			hi := u32(hdr >> 32)
+			if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
+				found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
+				return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
+			}
+			key_n = u32(hdr)
+		} else {
+			t := kp[0]
+			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
+				key_n = t.n
+			} else {
+				found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
+				return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
+			}
+		}
+		if int(key_n) == name_len {
+			a := src[kp[0].lo:]
+			if name_len <= 16 {
+				if raw_key_eq_short(a, name_p, name_len) {
+					if first {
+						return Node_Index((uintptr(kp) - uintptr(nodes)) >> 4) + 1, .Found
+					}
+					found = kp
+				}
+			} else if intrinsics.unaligned_load((^u64)(a)) == intrinsics.unaligned_load((^u64)(name_p)) &&
+				intrinsics.unaligned_load((^u64)(a[name_len - 8:])) == intrinsics.unaligned_load((^u64)(name_p[name_len - 8:])) {
+				found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
+				return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
+			}
+		}
+		if intrinsics.expect(kp[1].kind > .Plain, false) {
+			kp = kp[1 + kp[1].n:]
+		} else {
+			kp = kp[2:]
+		}
 	}
-	return n == 0 || a[0] == b[0]
+	if !partial {
+		if found != nil {
+			return Node_Index((uintptr(found) - uintptr(nodes)) >> 4) + 1, .Found
+		}
+		return NO_NODE, .Missing
+	}
+	found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
+	return member_partial_finish(doc, at, found_idx, name, first)
+}
+
+@(private = "file", require_results)
+member_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
+	doc := r.doc
+	if ext, tabular := &doc.ext.format.(Tabular_Ext); tabular {
+		if intrinsics.expect(len(ext.tables) == 1, true) {
+			t := &ext.tables[0]
+			if at >= t.node && at < t.node + Node_Index(doc.nodes[t.node].n) {
+				return row_member_ext(doc, ext, t, at, name, dups)
+			}
+			return member_ext_plain(r, at, name, dups)
+		}
+		return member_with_ext_multi(r, at, name, dups)
+	}
+	return member_ext_plain(r, at, name, dups)
 }
 
 @(private = "file", cold, require_results)
-member_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
+member_with_ext_multi :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	if t, row := row_of(r.doc, at); row {
 		return row_member(r.doc, t, at, name, row_policy(r.doc, dups))
 	}
-	return member_plain(r, at, r.doc.nodes[at], name, dups)
+	return member_ext_plain(r, at, name, dups)
 }
 
 @(private = "file", cold, require_results)
+member_ext_plain :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
+	return member_plain(r, at, r.doc.nodes[at], name, dups)
+}
+
+@(private = "file", require_results)
 member_indexed :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
+	if e, ok := index_entry(r.index, at); ok {
+		if intrinsics.expect(!e.clash, true) {
+			return index_member(r.doc, e, name, dups)
+		}
+		return member_indexed_clash(r, at, name, dups)
+	}
+	return member_indexed_build(r, at, name, dups)
+}
+
+@(private = "file", cold, require_results)
+member_indexed_build :: #force_no_inline proc(r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	node := r.doc.nodes[at]
-	policy := read_dups(r.doc.format, dups)
 	// An object whose keys of two kinds may read as one name takes its member by comparing keys, as the finder does.
 	if e, ok := object_entry(r, at, child_count(r.doc, at, node)); ok && !e.clash {
-		return index_member(r, e, name, policy)
+		return index_member(r.doc, e, name, dups)
 	}
+	return member_indexed_clash(r, at, name, dups)
+}
+
+@(private = "file", cold, require_results)
+member_indexed_clash :: #force_no_inline proc "contextless" (r: Reader, at: Node_Index, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
+	policy := read_dups(r.doc.format, dups)
 	first := policy != .Last || keys_known_once(r, at)
 	return member_scan_slow(r.doc, at, at + 1, NO_NODE, name, first)
 }
@@ -247,7 +319,8 @@ member_partial_finish :: #force_no_inline proc "contextless" (doc: ^Document, at
 }
 
 // The element `index` of the array at `at`, negative from the end, `.Missing` past either end of an array and for
-// null, and `.Wrong_Kind` for any other value.
+// null, and `.Wrong_Kind` for any other value. Every cold branch tail-calls so the common indexed/unindexed whole-array
+// path stays a zero-frame leaf procedure.
 @(require_results)
 element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence) #no_bounds_check {
 	if at == NO_NODE {
@@ -258,7 +331,35 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 	if node.kind != .Array {
 		return NO_NODE, step_refused(node.kind)
 	}
-	count := child_count(doc, at, node)
+	raw_count := node.spelling & MAX_CHILDREN
+	if intrinsics.expect(raw_count == MAX_CHILDREN, false) {
+		return element_saturated(r, at, node, index)
+	}
+	count := int(raw_count)
+	place, in_array := index_in(i64(index), u64(count))
+	if !in_array {
+		return NO_NODE, .Missing
+	}
+	i := int(place)
+	if intrinsics.expect(node.spelling & CONTAINER_PARTIAL != 0, false) {
+		return element_partial(r, at, node, i)
+	}
+	if intrinsics.expect(doc.ext != nil, false) {
+		return element_with_ext(r, at, count, i)
+	}
+	if r.index != nil && i >= INDEX_ELEMENTS {
+		if e, ok := index_entry(r.index, at); ok {
+			return e.elements[i], .Found
+		}
+		return element_array_build(r, at, at + 1, count, i)
+	}
+	return nth_child(doc, at + 1, i), .Found
+}
+
+@(private = "file", cold, require_results)
+element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, node: Node, index: int) -> (Node_Index, Presence) #no_bounds_check {
+	doc := r.doc
+	count := saturated_count(doc, at)
 	if index < 0 && count < 0 {
 		return NO_NODE, .Not_Loaded
 	}
@@ -267,24 +368,44 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 		return NO_NODE, .Missing
 	}
 	i := int(place)
-	if node.spelling & CONTAINER_PARTIAL == 0 {
-		first := at + 1
-		if intrinsics.expect(doc.ext != nil, false) {
-			if t, table := table_of(doc, at); table {
-				if t.width != 0 {
-					return t.first_row + Node_Index(i) * Node_Index(t.width + 1), .Found
-				}
-				first = t.first_row
-			}
-		}
-		if r.index != nil && i >= INDEX_ELEMENTS {
-			if e, ok := array_entry(r, at, first, count); ok {
-				return e.elements[i], .Found
-			}
-		}
-		return nth_child(doc, first, i), .Found
+	if node.spelling & CONTAINER_PARTIAL != 0 {
+		return element_partial(r, at, node, i)
 	}
-	return element_partial(r, at, node, i)
+	if doc.ext != nil {
+		return element_with_ext(r, at, count, i)
+	}
+	if r.index != nil && i >= INDEX_ELEMENTS {
+		if e, ok := array_entry(r, at, at + 1, count); ok {
+			return e.elements[i], .Found
+		}
+	}
+	return nth_child(doc, at + 1, i), .Found
+}
+
+@(private = "file", cold, require_results)
+element_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, count, i: int) -> (Node_Index, Presence) #no_bounds_check {
+	doc := r.doc
+	first := at + 1
+	if t, table := table_of(doc, at); table {
+		if t.width != 0 {
+			return t.first_row + Node_Index(i) * Node_Index(t.width + 1), .Found
+		}
+		first = t.first_row
+	}
+	if r.index != nil && i >= INDEX_ELEMENTS {
+		if e, ok := array_entry(r, at, first, count); ok {
+			return e.elements[i], .Found
+		}
+	}
+	return nth_child(doc, first, i), .Found
+}
+
+@(private = "file", cold, require_results)
+element_array_build :: #force_no_inline proc(r: Reader, at, first: Node_Index, count, i: int) -> (Node_Index, Presence) #no_bounds_check {
+	if e, ok := array_entry(r, at, first, count); ok {
+		return e.elements[i], .Found
+	}
+	return nth_child(r.doc, first, i), .Found
 }
 
 @(private = "file", cold, require_results)

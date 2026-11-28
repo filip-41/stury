@@ -1,20 +1,19 @@
 package tape
 
-// Facts are the parts of a text that describe values without being values: comments, tags, anchors, styles,
-// element names, attributes and declarations. Any document can hold any fact kind, and `Format.facts` says which a
-// format holds.
+// Facts store source metadata attached to values without being values themselves:
+// comments, tags, anchors, styles, element names, attributes, and declarations.
+// Any document can store any fact kind; `Format.facts` lists the kinds a format produces.
 
-// A comment, property or attribute of a node.
+// A comment, property, or attribute attached to a document node.
 Fact :: struct {
 	lo:       u64,
 	node:     Node_Index,
 	n:        u32,
-	spelling: u16, // a comment's: opening marker length in the low byte, closing in the high byte
+	spelling: u16, // for comments: opening marker length in low byte, closing marker length in high byte
 	kind:     Fact_Kind,
 }
 
-// The kinds of fact, which describe a value and mean nothing on their own. The kinds with a span come first, in the
-// order of their `Role`s.
+// Metadata kinds that describe a value. Span-bearing kinds come first in the same order as `Role`.
 Fact_Kind :: enum u8 {
 	Comment,
 	Comment_Inline,
@@ -27,42 +26,41 @@ Fact_Kind :: enum u8 {
 	Doctype,
 	Directive,
 	Attribute,
-	Style, // no span: a container's `CONTAINER_STYLE`, a scalar's in its format's own spelling bits
-	Name, // no span: the element's shape
-	Namespace, // no span: the element's shape
-	Content, // no span: the element's shape
-	// On no document: a write's report that a key some records of a table lack was written as an empty cell in them.
+	Style,     // no span: stored in a container's `CONTAINER_STYLE` or a scalar's format-specific spelling bits
+	Name,      // no span: describes an element's shape
+	Namespace, // no span: describes an element's shape
+	Content,   // no span: describes an element's shape
+	// Never stored on a document: used by writers to report missing tabular keys written as empty cells.
 	Absent,
 }
 
-// The `spelling` of a fact whose span starts with `lead` bytes of markup before its body and ends with `tail` bytes
-// after it, as a comment's `<!--` and `-->`.
+// Packs the opening (`lead`) and closing (`tail`) delimiter byte lengths of a fact span (e.g. `<!--` and `-->`).
 fact_spelling :: #force_inline proc "contextless" (lead, tail: u8) -> u16 {
 	return u16(lead) | u16(tail) << 8
 }
 
-// The bytes a fact's span starts with before its body, as `fact_spelling` holds them.
+// Returns the opening delimiter byte length packed by `fact_spelling`.
 fact_lead :: #force_inline proc "contextless" (spelling: u16) -> u64 {
 	return u64(spelling & 0xFF)
 }
 
-// The bytes a fact's span ends with after its body, as `fact_spelling` holds them.
+// Returns the closing delimiter byte length packed by `fact_spelling`.
 fact_tail :: #force_inline proc "contextless" (spelling: u16) -> u64 {
 	return u64(spelling >> 8)
 }
 
-// The longest lead an attribute fact's spelling holds. A fact whose value starts further in has this lead, and its
-// format finds the value from the name.
+// Maximum opening lead an attribute fact's spelling can store directly. Longer leads saturate here
+// and let the format locate the attribute value from its name.
 ATTRIBUTE_LEAD_MAX :: 255
 
-// The spelling of an attribute fact whose value starts `lead` bytes past its name's first byte, saturated at
-// `ATTRIBUTE_LEAD_MAX`, with the closing quote as the tail when the value is `quoted`. Bits 9 to 15 are the format's.
+// Packs an attribute fact's spelling: `lead` bytes from name start to value start (saturated at
+// `ATTRIBUTE_LEAD_MAX`) and a 1-byte closing quote tail when `quoted` is true. Bits 9..15 are format-defined.
 @(require_results)
 attribute_spelling :: #force_inline proc "contextless" (lead: int, quoted: bool) -> u16 {
-	return fact_spelling(u8(min(lead, ATTRIBUTE_LEAD_MAX)), 1 if quoted else 0)
+	return fact_spelling(u8(clamp(lead, 0, ATTRIBUTE_LEAD_MAX)), 1 if quoted else 0)
 }
 
-// The facts of node `at` of `doc`, in source order.
+// Returns all facts attached to node `at` in source order.
 facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bounds_check {
 	lo, hi := 0, len(doc.facts)
 	for lo < hi {
@@ -80,7 +78,7 @@ facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bo
 	return doc.facts[lo:hi]
 }
 
-// The fact kind of a token whose role is a fact's.
+// Converts a fact-bearing token `Role` to its matching `Fact_Kind`.
 fact_kind :: #force_inline proc "contextless" (role: Role) -> Fact_Kind {
 	return Fact_Kind(u8(role) - u8(Role.Comment))
 }
@@ -92,8 +90,8 @@ fact_kind :: #force_inline proc "contextless" (role: Role) -> Fact_Kind {
 
 Facts :: bit_set[Fact_Kind; u32]
 
-// The comment facts, for a format that holds comments.
+// Convenience set of all comment fact kinds.
 COMMENTS :: Facts{.Comment, .Comment_Inline, .Comment_Foot}
 
-// The spelling of a comment fact that one `#` opens and its line end closes.
+// Fact spelling for a line comment opened by a single `#` and closed by end-of-line.
 HASH_COMMENT :: u16(1)

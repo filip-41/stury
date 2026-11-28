@@ -1,44 +1,42 @@
+// `intrinsics` is unused when `kernel.NO_SIMD` is true, where small zeroing takes the slow path.
+#+vet !unused-imports
 package tape
 
+import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 
-// A text that holds a list of records, which a format's records read hands on one at a time, each as it closes.
+// Framed record streams (`Records`), streaming window state (`Pieces`), and reusable batch bump allocators (`Bump_Block`, `Record_Block`).
 
-// How a text holds its records.
+// How records are framed inside an input stream.
 Framing :: enum u8 {
-	// One value per line (NDJSON). A line of white space alone holds no record. A record whose line holds more than one
-	// value, or a value that runs on past its line, is refused, and the records go on at the next line.
+	// One value per line (NDJSON). Blank/whitespace lines are skipped. Multiple values on one line or a value
+	// spanning multiple lines fails that record and resumes at the next line.
 	Lines,
-	// RFC 7464 JSON text sequences: each record is led by ASCII RS (0x1E). Empty or white-space-only RS spans hold no
-	// record. Bytes before the first RS are refused as unframed, and a top-level number with no white space after it is
-	// refused as potentially truncated. A fault in one record leaves the records going on at the next RS.
+	// RFC 7464 JSON text sequences led by ASCII RS (0x1E). Empty/whitespace RS spans are skipped; bytes before the
+	// first RS or unseparated top-level numbers fail. A fault in one record resumes at the next RS.
 	Seq,
-	// The elements of the root array, or of the array `Records.path` reaches. A fault ends the records, as the text
-	// holds no list past it, and a value of another kind ends them with `Bad_Option{"framing"}`.
+	// Elements of the root array (or the array selected by `Records.path`). Stops on the first fault, or with
+	// `Bad_Option{"framing"}` if the target container is not an array.
 	Elements,
-	// The members of the root object, or of the object `Records.path` reaches. Each member's value is a record, with its
-	// key in `Record.key`. Every member is a record, repeated keys too. A fault ends the records, and a value of another
-	// kind ends them with `Bad_Option{"framing"}`, as under `.Elements`.
+	// Members of the root object (or the object selected by `Records.path`), yielding every member (including duplicate
+	// keys) with its key in `Record.key`. Stops on the first fault, or with `Bad_Option{"framing"}` if not an object.
 	Members,
-	// Values one after another with nothing between them, as a CBOR sequence (RFC 8742) or concatenated JSON texts. A
-	// fault ends the records, as the text holds no place where the next value starts, unless `records_skip` skips past
-	// it where the framing allows.
+	// Back-to-back top-level values with no delimiter (e.g. RFC 8742 CBOR sequences or concatenated JSON). Stops on
+	// fault unless `records_skip` / `skip_bad` recovers to the next boundary.
 	Concatenated,
 }
 
-// One record: its bytes in the text, and why it does not read, nil when it does. Its bytes run from its first byte
-// that is no white space to its line's end less a CR under `.Lines`, to the next 0x1E or text end under `.Seq`, and to
-// its value's end under the other framings. Every offset, those of `err` included, counts from the text's first byte.
-// Under `.Members` `key` is the member's key, a token of role `.Key` that `key_raw` reads, and under the other framings
-// it is the zero token, whose role is `.Value`.
+// Span and status of one record in a stream (offsets are always relative to the whole input).
+// Under `.Members`, `key` holds the member's `.Key` token (readable via `key_raw`); otherwise `key` is zero.
 Record :: struct {
 	lo, hi: u64,
 	err:    Error,
 	key:    Token,
 }
 
-// A record that did not read, returned by `records_skip` or collected into `Records.quarantine`. `text` is its bytes
-// in the current window (`r.src[lo:hi]`), and `lo`, `hi` are its whole-text offsets.
+// Faulting record returned by `records_skip` or appended to `Records.quarantine`.
+// `text` slices the current window (`r.src[lo:hi]`), while `lo`/`hi` are whole-stream byte offsets.
 Bad_Record :: struct {
 	lo, hi: u64,
 	err:    Error,
@@ -225,10 +223,7 @@ record_block_batch :: proc(b: ^Record_Block, caller: runtime.Allocator) -> runti
 		b.outgrown.allocator = caller
 	}
 	if len(b.outgrown) > 0 {
-		want := b.spent + b.used
-		if want < 0 {
-			want = max(int)
-		}
+		want := max(int) if b.used > max(int) - b.spent else b.spent + b.used
 		for c in b.outgrown {
 			runtime.mem_free_with_size(raw_data(c), len(c), b.backing)
 		}
@@ -245,88 +240,170 @@ record_block_batch :: proc(b: ^Record_Block, caller: runtime.Allocator) -> runti
 @(private = "file")
 RECORD_CHUNK :: 64 * 1024
 
+when !kernel.NO_SIMD {
+	// Loop-free overlapping head/tail zeroing for 1..256 byte bump allocations.
+	@(private = "file")
+	bump_zero_small :: #force_inline proc "contextless" (p: [^]u8, n: int) #no_bounds_check {
+		z: #simd[16]u8
+		switch {
+		case n >= 128:
+			#unroll for k in 0 ..< 8 {
+				intrinsics.unaligned_store((^#simd[16]u8)(p[k * 16:]), z)
+			}
+			t := p[n - 128:]
+			#unroll for k in 0 ..< 8 {
+				intrinsics.unaligned_store((^#simd[16]u8)(t[k * 16:]), z)
+			}
+		case n >= 64:
+			#unroll for k in 0 ..< 4 {
+				intrinsics.unaligned_store((^#simd[16]u8)(p[k * 16:]), z)
+			}
+			t := p[n - 64:]
+			#unroll for k in 0 ..< 4 {
+				intrinsics.unaligned_store((^#simd[16]u8)(t[k * 16:]), z)
+			}
+		case n >= 32:
+			intrinsics.unaligned_store((^#simd[16]u8)(p), z)
+			intrinsics.unaligned_store((^#simd[16]u8)(p[16:]), z)
+			intrinsics.unaligned_store((^#simd[16]u8)(p[n - 32:]), z)
+			intrinsics.unaligned_store((^#simd[16]u8)(p[n - 16:]), z)
+		case n >= 16:
+			intrinsics.unaligned_store((^#simd[16]u8)(p), z)
+			intrinsics.unaligned_store((^#simd[16]u8)(p[n - 16:]), z)
+		case n >= 8:
+			intrinsics.unaligned_store((^u64)(p), 0)
+			intrinsics.unaligned_store((^u64)(p[n - 8:]), 0)
+		case n >= 4:
+			intrinsics.unaligned_store((^u32)(p), 0)
+			intrinsics.unaligned_store((^u32)(p[n - 4:]), 0)
+		case n >= 2:
+			intrinsics.unaligned_store((^u16)(p), 0)
+			p[n - 1] = 0
+		case:
+			p[0] = 0
+		}
+	}
+}
+
+// Fast in-chunk bump allocation for positive `size`; returns the aligned pointer and true when the chunk has room.
+@(private = "file")
+bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int) -> (ptr: uintptr, ok: bool) #no_bounds_check {
+	if b.chunk == nil {
+		return 0, false
+	}
+	base := uintptr(raw_data(b.chunk))
+	u_at: uintptr
+	if alignment <= 1 {
+		u_at = uintptr(b.used)
+		ptr = base + u_at
+	} else {
+		mask := uintptr(alignment - 1)
+		ptr = (base + uintptr(b.used) + mask) &~ mask
+		u_at = ptr - base
+	}
+	u_len := uintptr(len(b.chunk))
+	if u_at <= u_len && uintptr(size) <= u_len - u_at {
+		at := int(u_at)
+		b.last, b.used = at, at + size
+		return ptr, true
+	}
+	return 0, false
+}
+
 // Returns a bump `runtime.Allocator` for `b` (embedding `Bump_Block`), refilling via cold `$grow`.
 bump_allocator :: proc "contextless" (b: ^$B, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> runtime.Allocator {
-	p :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+	p :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
 		b := (^B)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			out, err := bump_take(b, size, alignment, grow)
-			if err == nil && mode == .Alloc && size > 0 {
-				runtime.mem_zero(raw_data(out), size)
-			}
-			return out, err
-		case .Resize, .Resize_Non_Zeroed:
-			if old_memory == nil {
-				out, err := bump_take(b, size, alignment, grow)
-				if err == nil && mode == .Resize && size > 0 {
-					runtime.mem_zero(raw_data(out), size)
-				}
-				return out, err
-			}
-			if size <= 0 {
-				return nil, nil
-			}
-			align := max(alignment, 1)
-			old_p, buf_p := uintptr(old_memory), uintptr(raw_data(b.chunk))
-			if b.chunk != nil && old_p >= buf_p && old_p - buf_p <= uintptr(len(b.chunk)) {
-				at := int(old_p - buf_p)
-				if at == b.last && (old_p & uintptr(align - 1)) == 0 && size <= len(b.chunk) - at {
-					// The last allocation grows or shrinks where it is.
-					b.used = at + size
-					#no_bounds_check if mode == .Resize && size > old_size {
-						z := max(old_size, 0)
-						runtime.mem_zero(&b.chunk[at + z], size - z)
+		if mode == .Alloc {
+			when !kernel.NO_SIMD {
+				if uint(size - 1) < 256 {
+					if ptr, ok := bump_take_fast(b, size, alignment); ok {
+						out := ([^]u8)(ptr)
+						bump_zero_small(out, size)
+						return out[:size], nil
 					}
-					#no_bounds_check return b.chunk[at:at + size], nil
 				}
 			}
-			if size <= old_size && (old_p & uintptr(align - 1)) == 0 {
-				#no_bounds_check return ([^]u8)(old_memory)[:size], nil
+		} else if mode == .Alloc_Non_Zeroed && size > 0 {
+			if ptr, ok := bump_take_fast(b, size, alignment); ok {
+				return ([^]u8)(ptr)[:size], nil
 			}
-			out, err := bump_take(b, size, alignment, grow)
-			if err != nil {
-				return nil, err
-			}
-			n := min(max(old_size, 0), size)
-			if n > 0 {
-				runtime.mem_copy_non_overlapping(raw_data(out), old_memory, n)
-			}
-			#no_bounds_check if mode == .Resize && size > n {
-				runtime.mem_zero(&out[n], size - n)
-			}
-			return out, nil
-		case .Free, .Free_All:
-			return nil, nil
-		case .Query_Features:
-			if set := (^runtime.Allocator_Mode_Set)(old_memory); set != nil {
-				set^ = {.Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free, .Free_All, .Query_Features}
-			}
-			return nil, nil
 		}
-		return nil, .Mode_Not_Implemented
+		return bump_slow(b, mode, size, alignment, old_memory, old_size, grow)
 	}
 	return {p, b}
 }
 
+@(private = "file", cold)
+bump_slow :: #force_no_inline proc(b: ^$B, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		out, err := bump_take(b, size, alignment, grow)
+		if err == nil && mode == .Alloc && size > 0 {
+			runtime.mem_zero(raw_data(out), size)
+		}
+		return out, err
+	case .Resize, .Resize_Non_Zeroed:
+		if old_memory == nil {
+			out, err := bump_take(b, size, alignment, grow)
+			if err == nil && mode == .Resize && size > 0 {
+				runtime.mem_zero(raw_data(out), size)
+			}
+			return out, err
+		}
+		if size <= 0 {
+			return nil, nil
+		}
+		align := max(alignment, 1)
+		old_p, buf_p := uintptr(old_memory), uintptr(raw_data(b.chunk))
+		if b.chunk != nil && old_p >= buf_p && old_p - buf_p <= uintptr(len(b.chunk)) {
+			at := int(old_p - buf_p)
+			if at == b.last && (old_p & uintptr(align - 1)) == 0 && size <= len(b.chunk) - at {
+				// The last allocation grows or shrinks where it is.
+				b.used = at + size
+				#no_bounds_check if mode == .Resize && size > old_size {
+					z := max(old_size, 0)
+					runtime.mem_zero(&b.chunk[at + z], size - z)
+				}
+				#no_bounds_check return b.chunk[at:at + size], nil
+			}
+		}
+		if size <= old_size && (old_p & uintptr(align - 1)) == 0 {
+			#no_bounds_check return ([^]u8)(old_memory)[:size], nil
+		}
+		out, err := bump_take(b, size, alignment, grow)
+		if err != nil {
+			return nil, err
+		}
+		n := min(max(old_size, 0), size)
+		if n > 0 {
+			runtime.mem_copy_non_overlapping(raw_data(out), old_memory, n)
+		}
+		#no_bounds_check if mode == .Resize && size > n {
+			runtime.mem_zero(&out[n], size - n)
+		}
+		return out, nil
+	case .Free, .Free_All:
+		return nil, nil
+	case .Query_Features:
+		if set := (^runtime.Allocator_Mode_Set)(old_memory); set != nil {
+			set^ = {.Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free, .Free_All, .Query_Features}
+		}
+		return nil, nil
+	}
+	return nil, .Mode_Not_Implemented
+}
+
 // Takes `size` bytes aligned to power-of-two `alignment` from `b`, refilling via `$grow` when full.
-bump_take :: #force_inline proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) {
+@(private = "file")
+bump_take :: #force_inline proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
 	if size <= 0 {
 		return nil, nil
 	}
-	align := max(alignment, 1)
-	if b.chunk != nil {
-		base := uintptr(raw_data(b.chunk))
-		u_at := ((base + uintptr(b.used) + uintptr(align - 1)) &~ uintptr(align - 1)) - base
-		u_len := uintptr(len(b.chunk))
-		if u_at <= u_len && uintptr(size) <= u_len - u_at {
-			at := int(u_at)
-			b.last, b.used = at, at + size
-			// Guarded by `size > 0`, `u_at <= len(b.chunk)`, and `size <= len(b.chunk) - at`.
-			#no_bounds_check return b.chunk[at:at + size], nil
-		}
+	if ptr, ok := bump_take_fast(b, size, alignment); ok {
+		return ([^]u8)(ptr)[:size], nil
 	}
-	return grow(b, size, align)
+	return grow(b, size, max(alignment, 1))
 }
 
 // Takes `size` bytes aligned to power-of-two `alignment` from the chunk of `b`, starting a larger chunk when it has no room.
@@ -351,65 +428,53 @@ record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.
 			runtime.mem_free_with_size(raw_data(data), len(data), b.backing)
 			return nil, err
 		}
-		b.spent += b.used
+		b.spent = max(int) if b.used > max(int) - b.spent else b.spent + b.used
 	}
 	b.chunk, b.last, b.used, b.want = data, 0, size, 0
 	// Guarded by `0 < size <= len(data)` checked above.
 	#no_bounds_check return b.chunk[:size], nil
 }
 
-// A text that arrives in pieces is read one piece at a time through `Options.pieces`: each read takes a window of the
-// text, stops at the end of the bytes it has and leaves in its `Pieces` what the next read continues from. Offsets stay
-// those of the whole text.
-
-// The state of a read of a text in pieces, which the caller holds from the first piece to the last and frees with
-// `destroy`. The caller sets `from` and `last` before each read, and the read sets the rest. It holds no pointer into a
-// piece of text.
+// Streaming state shared across piece-by-piece reads via `Options.pieces`.
+// Callers set `from` and `last` before each window read, feed the next window covering `[keep, at]`, and free with
+// `destroy` once finished. Holds no pointers into caller buffers.
 Pieces :: struct {
-	// The offset in the whole text of the window's first byte, at most `keep`. The window reaches at least `at`.
-	from:      u64,
-	last:      bool, // the window ends the text
-	// With `build` and `scan`, each read that stops at the end of its window gives the document of the value or the
-	// answers so far, its open containers closed at the cut. Without it such a read gives an empty document.
+	from:      u64,  // whole-stream byte offset of the current window's first byte (must be <= `keep`)
+	last:      bool, // true when this window reaches end-of-stream
+	// When true on `build`/`scan`, a cut at window end returns a `.Cut` document closing open containers; otherwise empty.
 	so_far:    bool,
-	// Set by the read: the text ended inside its root value, or before the read could judge that it had ended, so the
-	// next piece continues from here. False once a read of the last piece, or a stop, ended the read.
-	more:      bool,
-	at:        u64, // one past the bytes read, where the next window's new bytes start
-	keep:      u64, // the lowest offset the next read needs, before which the caller may drop the text
-	// The path from the root to the value the text ended inside: the key or index of each open container, then the
-	// key whose value was being read. Its names are the read's, valid until its next read.
+	more:      bool, // set by the reader when another window is needed to finish the root value
+	at:        u64,  // one past the last byte consumed (where new bytes start in the next window)
+	keep:      u64,  // earliest byte offset the next window must retain; bytes before `keep` may be discarded
+	// Path from root to the open value at a window cut (owned by the reader, valid until the next read).
 	open:      []Step,
-	// With `find`, the bytes of the answer, copied out of the window it closed in, as the answer gives offsets only.
+	// Copy of a `find` answer that closed within a window (since `Span_Answer` carries offsets only).
 	text:      []u8,
-	allocator: runtime.Allocator, // what the read holds between pieces is in, the context's when unset
-	// The state the read carries from one piece to the next, which only the format's reads touch, in a block of its
-	// own from the first read to `destroy`, which frees it through `release`.
-	state:     rawptr,
+	allocator: runtime.Allocator, // backing allocator for cross-window state (defaults to `context.allocator`)
+	state:     rawptr,            // format-private streaming state, freed by `release` during `destroy`
 	release:   proc(p: ^Pieces),
 }
 
-// Frees what a read of a text in pieces holds and leaves it zero.
+// Frees all state owned by `p` and resets it to zero.
 @(private)
 destroy_pieces :: proc(p: ^Pieces) {
 	if p == nil {
 		return
 	}
-	if p.state != nil {
+	if p.state != nil && p.release != nil {
 		p.release(p)
 	}
 	delete(p.text, p.allocator)
 	p^ = {}
 }
 
-// The error of a read whose window does not hold the bytes the read needs: it starts past `keep`, or ends before `at`.
+// Error returned when a streaming window does not cover the required `[keep, at]` byte range.
 Piece_Gap :: struct {
-	keep, at: u64, // what the window had to hold
-	from, to: u64, // what it held
+	keep, at: u64, // required byte range
+	from, to: u64, // actual window range provided
 }
 
-// The offset past the window `src` of the text in pieces `p`, or `Piece_Gap` when the window starts past what the last
-// read keeps, or ends before where it read to.
+// Validates that window `src` at `p.from` covers `[p.keep, p.at]` and returns its end offset `to`.
 piece_window :: #force_inline proc "contextless" (p: ^Pieces, src: []u8) -> (to: u64, err: Error) {
 	if p.from > u64(max(int)) || u64(len(src)) > u64(max(int)) - p.from {
 		return 0, Exceeded{at = p.from, kind = .Memory}
@@ -421,10 +486,8 @@ piece_window :: #force_inline proc "contextless" (p: ^Pieces, src: []u8) -> (to:
 	return to, nil
 }
 
-// The bytes of the window of `src` taken at offset `from`, as a slice that its tokens' offsets in the whole text index.
-// Its bytes before `from` are not to be read: a read starts at or past `keep`, which no window starts past, and a
-// hook reads only tokens of that read or bytes its `keep` holds. Its base, the window's address less `from`, is
-// computed in integers and only added to, with no bounds, so it may wrap below zero with no effect on an index past it.
+// Rebases window `src` (starting at whole-stream offset `from`) into a virtual slice indexed by whole-stream offsets.
+// Only bytes at `>= from` may be dereferenced; computing the virtual base via uintptr arithmetic avoids UB on wrap.
 @(require_results)
 piece_src :: #force_inline proc "contextless" (src: []u8, from: u64) -> []u8 {
 	return ([^]u8)(uintptr(raw_data(src)) - uintptr(from))[:from + u64(len(src))]

@@ -254,3 +254,53 @@ scratch_enforces_tighter_nested_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok_err, nil)
 	testing.expect_value(t, runtime.mem_free_with_size(raw_data(ok_block), 140, tight), nil)
 }
+
+// Negative `size` or `old_size` passed to a budgeted allocator must clamp to 0 instead of wrapping `u64` and
+// corrupting `m.held`.
+@(test)
+memory_budget_clamps_negative_sizes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	noop_proc :: proc(
+		data: rawptr,
+		mode: runtime.Allocator_Mode,
+		size, alignment: int,
+		old_memory: rawptr,
+		old_size: int,
+		loc := #caller_location,
+	) -> ([]byte, runtime.Allocator_Error) {
+		_ = data
+		_ = mode
+		_ = size
+		_ = alignment
+		_ = old_memory
+		_ = old_size
+		_ = loc
+		return nil, nil
+	}
+	m := hook.Memory_Budget{
+		backing = {noop_proc, nil},
+		limit   = 100,
+	}
+	a := hook.memory_budget(&m)
+
+	// Hold 60 bytes first, then pass negative sizes to alloc, free, and resize.
+	_, err := a.procedure(a.data, .Alloc, 60, 8, nil, 0)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(60))
+
+	_, err = a.procedure(a.data, .Alloc, -16, 8, nil, 0)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(60))
+
+	_, err = a.procedure(a.data, .Free, 0, 8, nil, -16)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(60))
+
+	_, err = a.procedure(a.data, .Resize, -8, 8, nil, 20)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(40))
+
+	_, err = a.procedure(a.data, .Resize, 10, 8, nil, -32)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, m.held, u64(50))
+}

@@ -95,7 +95,7 @@ Tree :: struct {
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Tree) == 2120)
+	#assert(size_of(Tree) == 2104)
 }
 
 // Validates that `node` is a writable root of `doc` (using `u64` bounds so `tape.NO_NODE` never wraps on `wasm32`).

@@ -4,15 +4,12 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/spell"
 
-// The readers a user calls on a scalar node, over the text the node's spans point into.
+// Scalar readers over parsed nodes and source spans (zero-copy when unescaped, caller-buffered on decode).
 
-// The text of scalar token `t` of `src`, a text of format `f`: its bytes in the text when it holds no escape, else
-// decoded into `buf`. A string, plain, number or byte string token has a text, a byte string's being its payload, and
-// so does a key of any kind, which a `Name` takes by its text, as a `find` answer's node or a record's key. A null or
-// boolean value has none. A number's text is its exact value: as written, or in a `.Binary` format its value in
-// decimal. False for a token with no text, a `buf` shorter than `text_room` gives, a number of a `.Binary` format
-// whose value is past what its readers spell, and a text whose decode needs the document it was read into, as an XML
-// text that refers to its DTD's entities does, which `node_text_read` reads. A read takes no memory.
+// Returns the text of scalar token `t` in `src` (zero-copy when unescaped, decoded into `buf` otherwise).
+// Supported on string, plain, number, byte-string, and key tokens; null and boolean values return `ok = false`.
+// Also returns `ok = false` if `buf` is smaller than `text_room`, a binary number overflows spelling, or decoding
+// needs document state such as an XML DTD (use `node_text_read` in that case). Never allocates.
 @(private = "file", require_results)
 node_text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf: []u8) -> (s: string, ok: bool) {
 	return text_of(f, src, t, buf, nil)
@@ -44,7 +41,16 @@ node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index
 	if at == NO_NODE {
 		return "", false
 	}
-	return node_text_token(doc, doc.nodes[at], buf)
+	when ODIN_ENDIAN == .Little {
+		p := &raw_data(doc.nodes)[at]
+		w := (^u32)(uintptr(p) + 12)^
+		if u32(w & 0x0001_00FF) - u32(Kind.String) <= 1 && .Held not_in doc.flags {
+			return string(doc.src[p.lo:][:p.n]), true
+		}
+		return token_text_read(doc, p^, buf)
+	} else {
+		return node_text_token(doc, doc.nodes[at], buf)
+	}
 }
 
 #assert(u8(Kind.Plain) - u8(Kind.String) == 1)
@@ -81,10 +87,8 @@ node_text :: proc {
 	node_text_token,
 }
 
-// The text of scalar token `t` of `src`, a text of format `f`, in a block of `allocator` that `delete` frees, as
-// `node_text_of` reads it, and also when its decode needs the document it was read into, as a `find` answer's XML text
-// that refers to its DTD's entities: what the decode needs is read from the text, once, in `allocator`. False for a
-// token with no text and when memory is refused.
+// Allocates and returns the decoded text of scalar token `t` in `src` (freed via `delete`).
+// Unlike `node_text`, this also loads standalone format state when needed (e.g. an XML DTD for entity references).
 @(require_results)
 node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allocator) -> (s: string, ok: bool) {
 	if t.kind > .Plain || t.kind < .Number && t.role != .Key {
@@ -98,12 +102,16 @@ node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allo
 	format := &ext.format if ext != nil else nil
 	stack: [256]u8 = ---
 	need := room_of(f, src, t, format)
+	if need < 0 {
+		return "", false
+	}
 	buf := stack[:need] if need <= len(stack) else nil
 	heap: []u8
 	if need > len(stack) {
 		err: runtime.Allocator_Error
 		heap, err = runtime.mem_alloc_non_zeroed(need, 1, allocator)
-		if err != nil || len(heap) < need {
+		if err != nil || len(heap) < need || raw_data(heap) == nil {
+			runtime.mem_free_bytes(heap, allocator)
 			return "", false
 		}
 		buf = heap
@@ -125,16 +133,16 @@ node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allo
 		return string(heap[:len(text)]), true
 	}
 	out, err := runtime.mem_alloc_non_zeroed(len(text), 1, allocator)
-	if err != nil || len(out) < len(text) {
+	if err != nil || len(out) < len(text) || raw_data(out) == nil {
+		runtime.mem_free_bytes(out, allocator)
 		return "", false
 	}
 	copy(out, text)
 	return string(out), true
 }
 
-// The bytes a format's readers read token `t` of `doc` in, and `t` placed in them: `doc.src` and `t`, or under `.Held`
-// the bytes the read copied `t`'s span to. The flag is the document's rather than each node's, so no node gives up a
-// spelling bit for it.
+// Returns the backing byte slice and adjusted token for `t`: `(doc.src, t)` normally, or remapped through
+// `doc.ext.held` on `.Held` documents.
 @(private, require_results)
 node_src :: #force_inline proc "contextless" (doc: ^Document, t: Token) -> ([]u8, Token) {
 	if intrinsics.expect(.Held in doc.flags, false) {
@@ -196,11 +204,32 @@ node_number_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: No
 // Invariant: `at` is `NO_NODE` or a valid index in `doc.nodes`.
 @(private = "file", require_results)
 node_number_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (n: spell.Number, ok: bool) #no_bounds_check {
-	if at == NO_NODE || doc.nodes[at].kind != .Number {
+	if at == NO_NODE {
 		return {}, false
 	}
-	src, t := node_src(doc, doc.nodes[at])
-	return doc.format.number(src, t), true
+	t: Token
+	when ODIN_ENDIAN == .Little {
+		raw := (^([2]u64))(&raw_data(doc.nodes)[at])^
+		if intrinsics.expect(u8(raw[1] >> 32) != u8(Kind.Number), false) {
+			return {}, false
+		}
+		t = transmute(Token)raw
+	} else {
+		t = doc.nodes[at]
+		if intrinsics.expect(t.kind != .Number, false) {
+			return {}, false
+		}
+	}
+	if intrinsics.expect(.Held in doc.flags, false) {
+		return node_number_held(doc, t), true
+	}
+	return doc.format.number(doc.src, t), true
+}
+
+@(private = "file", cold)
+node_number_held :: #force_no_inline proc "contextless" (doc: ^Document, t: Token) -> spell.Number {
+	src, at := held_src(doc, t)
+	return doc.format.number(src, at)
 }
 
 // The value of a number node, of a document or of a format and the text the node was read in.
@@ -343,7 +372,7 @@ text_is_ascii :: proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) 
 	s := node_text_token(doc, t, buf) or_return
 	p, n := raw_data(s), len(s)
 	i := 0
-	for ; i + 8 <= n; i += 8 {
+	for ; n - i >= 8; i += 8 {
 		if intrinsics.unaligned_load((^u64)(p[i:])) & 0x8080808080808080 != 0 {
 			return false, true
 		}
@@ -402,6 +431,7 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 	}
 	buf, err := runtime.mem_alloc_non_zeroed(int(size), 1, allocator)
 	if err != nil || len(buf) < int(size) || raw_data(buf) == nil {
+		runtime.mem_free_bytes(buf, allocator)
 		return "", false
 	}
 	w := 0

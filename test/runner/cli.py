@@ -44,9 +44,9 @@ from .wasm import run_wasm_probe
 
 
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[bool, str]:
-    r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, env=env)
+    r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if r.returncode != 0:
-        return False, (r.stdout + r.stderr).strip()
+        return False, ((r.stdout or "") + (r.stderr or "")).strip()
     return True, ""
 
 

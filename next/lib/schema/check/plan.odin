@@ -59,7 +59,7 @@ Record :: struct {
 #assert(size_of(Record) == hook.EXPECTED_STRIDE)
 
 @(private)
-NO_KEY :: max(u64)
+NO_KEY :: hook.NO_EXPECTED_KEY
 
 Meta :: struct {
 	name:          string,
@@ -1023,12 +1023,8 @@ record_accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int
 
 @(private)
 key_of :: proc "contextless" (r: ^Record, name: string) {
-	word, head, tail, ok := tape.expected_key(name)
-	if !ok {
-		r.word = NO_KEY
-		return
-	}
-	r.word, r.head, r.tail = word, head, tail
+	k := hook.expected_key(name)
+	r.word, r.head, r.tail = k.word, k.head, k.tail
 }
 
 @(private)

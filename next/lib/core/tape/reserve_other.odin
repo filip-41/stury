@@ -9,8 +9,8 @@ package tape
 // Fallback for targets without OS virtual memory reservation (WebAssembly, freestanding): zero OS imports,
 // `nodes_reserve` reports unavailable so callers fall back cleanly to `runtime.Allocator`.
 
-nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
-	_ = n
+@(private)
+nodes_page_size :: proc "contextless" () -> int {
 	return 0
 }
 

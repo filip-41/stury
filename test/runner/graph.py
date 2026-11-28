@@ -165,7 +165,7 @@ def runner_identity() -> str:
 
 
 def compiler_identity(odin_bin: str) -> str:
-    r = subprocess.run([odin_bin, "version"], capture_output=True, text=True, check=True)
+    r = subprocess.run([odin_bin, "version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     st = os.stat(odin_bin)
     return f"{odin_bin}|{st.st_mtime_ns}|{r.stdout.strip()}|runner={runner_identity()}"
 
@@ -272,6 +272,8 @@ class StampStore:
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if r.returncode == 0 and r.stdout.strip():
             git_dir = Path(r.stdout.strip())

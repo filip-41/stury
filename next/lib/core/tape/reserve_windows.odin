@@ -16,7 +16,7 @@ COMMIT_STEP :: 2 << 20
 @(private = "file")
 cached_page_size: int
 
-@(private = "file")
+@(private)
 nodes_page_size :: proc "contextless" () -> int {
 	if p := intrinsics.atomic_load_explicit(&cached_page_size, .Relaxed); p > 0 {
 		return p
@@ -29,24 +29,6 @@ nodes_page_size :: proc "contextless" () -> int {
 	}
 	intrinsics.atomic_store_explicit(&cached_page_size, p, .Relaxed)
 	return p
-}
-
-@(private = "file")
-align_up :: #force_inline proc "contextless" (n, page: int) -> (aligned: int, ok: bool) {
-	mask := page - 1
-	if n < 0 || n > max(int) - mask {
-		return 0, false
-	}
-	return (n + mask) &~ mask, true
-}
-
-// Page-aligned byte length backing `n` nodes, or 0 for non-positive / overflowing counts.
-nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
-	if n <= 0 || n > max(int) / size_of(Node) {
-		return 0
-	}
-	aligned, ok := align_up(n * size_of(Node), nodes_page_size())
-	return aligned if ok else 0
 }
 
 // Reserves virtual address space for up to `max_nodes` nodes via `VirtualAlloc(..., MEM_RESERVE, PAGE_NOACCESS)`.
@@ -120,7 +102,7 @@ nodes_trim_tail :: proc "contextless" (buf: []Node, used_nodes, reserved_bytes: 
 	}
 	used := min(used_nodes, len(buf))
 	aligned_used := nodes_mapped_bytes(used)
-	decommit_end := committed_bytes if committed_bytes > 0 else reserved_bytes
+	decommit_end := min(committed_bytes, reserved_bytes) if committed_bytes > 0 else reserved_bytes
 	if aligned_used > 0 && aligned_used < decommit_end {
 		base := ([^]u8)(p)
 		_ = win32.VirtualFree(base[aligned_used:], uint(decommit_end - aligned_used), win32.MEM_DECOMMIT)

@@ -3,31 +3,30 @@ package hook
 import "base:intrinsics"
 import "base:runtime"
 
-// The open levels of a walk and its hook, for the walks that keep them in a frame and move them to memory of their own
-// allocator once an item nests past it. A walk `W` has the fields `stack` (a pointer to its levels), `depth`, `limit`,
-// `room`, `owned`, `allocator`, `ctx`, `hooks` and `rooms`, and reads the capabilities of its hook's protocol.
+// Open-container stack management for walks that begin on a stack-allocated frame and spill to `w.allocator` when
+// nesting exceeds it. Walk type `W` must provide fields `stack` (level pointer), `depth`, `limit`, `room`, `owned`,
+// `allocator`, `ctx`, `hooks`, and `rooms`.
 
-// The open levels the hook has room for, at most `room`.
+// Returns how many additional open levels the hook can accept right now, capped at `room`.
 held_depth :: #force_inline proc "contextless" (h: ^$H, regs: ^Regs, room: u64) -> u64 {
 	when .Levels in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0) {
-		return min(room, u64(levels_held(h)) - regs.c)
+		avail := u64(max(levels_held(h), 0))
+		return min(room, avail - min(avail, regs.c))
 	} else {
 		return room
 	}
 }
 
-// Doubles the levels the walk `w` and its hook hold, up to `w.limit`, at the walk's deepest level, with the hook's
-// registers `hs` and the text at offset `at`. The hook is made to hold `held` more levels than the walk's new depth. A
-// walk with a level in the hook for each of its own passes the levels open in the hook less its depth, and a walk with
-// levels the hook has none for, as CBOR's tags, passes the levels open, which asks for at most its depth more than the
-// hook needs. The walk's own levels move to its allocator only past the `room` of its frame. Returns 0, or the outcome
-// when the limit is reached or memory is refused.
+// Doubles the level capacity of walk `w` and its hook (capped at `w.limit`), passing registers `hs` and byte offset
+// `at`. Ensures the hook holds at least `held + new_depth` levels: walks with a 1:1 level mapping pass `open - depth`,
+// while walks with extra non-hook levels (such as CBOR tags) pass `open`. Moves `w.stack` to `w.allocator` only once
+// `want` exceeds `w.room`. Returns 0 on success, `WALK_TOO_DEEP` at `w.limit`, or `WALK_NO_MEMORY` on OOM.
 @(cold)
 deepen :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, held: int, at: u64) -> u8 {
 	if w.depth >= w.limit {
 		return WALK_TOO_DEEP
 	}
-	want := min(w.limit, 2 * w.depth + 1)
+	want := w.limit if w.depth >= w.limit / 2 else 2 * w.depth + 1
 	if want > u64(max(int) - max(held, 0)) || !levels_need(w, held + int(want), hs, at) || want > w.room && !levels_room(w, want) {
 		return WALK_NO_MEMORY
 	}
@@ -35,8 +34,8 @@ deepen :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, held: int, at:
 	return 0
 }
 
-// Makes the hook of walk `w` hold `want` levels for the container at `at`, with its registers `hs`, and moves the
-// walk's `rooms` to the end of the hook's room, which growing the levels may move. False when memory is refused.
+// Ensures `w.hooks` can hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
+// level stack relocated a shared node buffer. Returns false on allocation failure.
 levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, at: u64) -> bool {
 	H :: intrinsics.type_elem_type(intrinsics.type_field_type(W, "hooks"))
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
@@ -51,7 +50,7 @@ levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, a
 	return true
 }
 
-// The levels of a walk `W` as `levels_scope` found them.
+// Snapshot of walk `W`'s level stack state saved across `levels_scope` / `levels_leave`.
 @(private = "file")
 Levels_Saved :: struct($Stack: typeid) {
 	stack:              Stack,
@@ -59,15 +58,15 @@ Levels_Saved :: struct($Stack: typeid) {
 	owned:              bool,
 }
 
-// Makes walk `w` read in its own levels from level `skip` on, which an inner walk of one item of it takes, and returns
-// what `levels_leave` needs to give `w` its levels back.
+// Re-bases `w` onto the slice of its own stack starting at `skip` for an inner walk, returning the saved outer state
+// for `levels_leave`.
 levels_scope :: #force_inline proc "contextless" (w: ^$W, skip: u64) -> Levels_Saved(intrinsics.type_field_type(W, "stack")) {
 	saved := Levels_Saved(intrinsics.type_field_type(W, "stack")){w.stack, w.depth, w.limit, w.room, w.owned}
 	w.stack, w.depth, w.limit, w.room, w.owned = w.stack[skip:], w.depth - skip, w.limit - skip, w.room - skip, false
 	return saved
 }
 
-// Gives `w` the levels `saved` holds, and the memory of the levels it grew since to its allocator.
+// Restores `w` to `saved` after an inner walk, freeing any heap stack grown since `levels_scope`.
 levels_leave :: #force_inline proc "contextless" (w: ^$W, saved: Levels_Saved($Stack)) {
 	if w.owned {
 		levels_free(w)
@@ -75,7 +74,7 @@ levels_leave :: #force_inline proc "contextless" (w: ^$W, saved: Levels_Saved($S
 	w.stack, w.depth, w.limit, w.room, w.owned = saved.stack, saved.depth, saved.limit, saved.room, saved.owned
 }
 
-// Moves the levels of walk `w` to a block of its allocator that holds `want` of them, or returns false.
+// Allocates or resizes `w.stack` on `w.allocator` to hold `want` levels, returning false on overflow or OOM.
 @(cold)
 levels_room :: #force_no_inline proc "contextless" (w: ^$W, want: u64) -> bool {
 	Level :: type_of(w.stack[0])
@@ -90,16 +89,15 @@ levels_room :: #force_no_inline proc "contextless" (w: ^$W, want: u64) -> bool {
 	return true
 }
 
-// Gives the levels of walk `w` back to its allocator.
+// Frees `w`'s heap-allocated level stack back to `w.allocator`.
 @(cold)
 levels_free :: #force_no_inline proc "contextless" (w: ^$W) {
 	levels_release(w.stack, int(w.room) * size_of(type_of(w.stack[0])), w.allocator, w.ctx)
 }
 
-// Non-generic cold helpers so allocator resize/copy/free code is emitted once across walk specializations.
-// The block of `size` bytes in `allocator` that takes the levels of a walk: `old`, a block of `old_size` bytes from the
-// allocator, resized when the walk `owned` it, else the `copy` bytes of its frame's levels copied in. Nil when memory
-// is refused, and for a nil allocator, which gives no memory and no error.
+// Non-generic allocator helpers kept inlineable into cold `#force_no_inline` `levels_room`/`levels_free` to avoid
+// 8-argument call overhead. Resizes `old` when `owned`, otherwise allocates `size` bytes and copies `min(copy, size)`
+// bytes from the stack frame. Returns nil on error or nil allocator.
 @(private = "file")
 levels_block :: proc "contextless" (old: rawptr, owned: bool, old_size, size, align, copy: int, allocator: runtime.Allocator, ctx: ^runtime.Context) -> rawptr {
 	context = ctx^
@@ -114,7 +112,7 @@ levels_block :: proc "contextless" (old: rawptr, owned: bool, old_size, size, al
 		return nil
 	}
 	if !owned {
-		intrinsics.mem_copy_non_overlapping(raw_data(block), old, copy)
+		intrinsics.mem_copy_non_overlapping(raw_data(block), old, min(copy, size))
 	}
 	return raw_data(block)
 }
@@ -125,13 +123,12 @@ levels_release :: proc "contextless" (stack: rawptr, size: int, allocator: runti
 	runtime.mem_free_with_size(stack, size, allocator)
 }
 
-// The distance between the stack probe's reads, a guard page at the least: a page of 16 KiB on arm64 macOS, else 4 KiB.
+// Stack guard page step: 16 KiB on macOS arm64, 4 KiB elsewhere.
 @(private = "file")
 STACK_PAGE :: 16 * 1024 when ODIN_OS == .Darwin && ODIN_ARCH == .arm64 else 4 * 1024
 
-// Reads the `BYTES` below the stack pointer a page at a time from the top, so that on a thread with less stack a read
-// faults on its guard page before its frames are written past it. WebAssembly's shadow stack has no guard page and
-// traps at its base, which the frame alone reaches, so the probe reads nothing there.
+// Touches stack pages top-down for `BYTES` below the stack pointer so small-stack threads hit the guard page cleanly
+// instead of jumping over it. No-op on WebAssembly, whose shadow stack traps directly at its base.
 @(no_sanitize_address)
 probe_stack :: #force_no_inline proc "contextless" ($BYTES: uintptr) {
 	#assert(BYTES % STACK_PAGE == 0)

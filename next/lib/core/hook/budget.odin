@@ -3,31 +3,30 @@ package hook
 import "base:runtime"
 import "stury:lib/core/tape"
 
-// The blocks a read holds against `Budget.memory`, taken from `backing` through `memory_budget`, which refuses a
-// block past `limit`. A block freed with no size is counted as still held.
+// Tracks bytes held by a read against `Budget.memory`. Allocations taken from `backing` through `memory_budget`
+// fail with `.Out_Of_Memory` once they would exceed `limit`. Unsized frees remain counted as held.
 Memory_Budget :: struct {
 	backing: runtime.Allocator,
 	limit:   u64,
 	held:    u64,
-	refused: bool, // the last block refused was refused for the budget, not by `backing`; kept across `.Free` so unwinding preserves it
-	peer:    ^Memory_Budget, // a budget whose blocks count against the same `limit`, as one count over two backings
+	peer:    ^Memory_Budget, // paired budget sharing the same `limit` over a second backing; adjacent to `held` for pair loads
+	refused: bool, // true when the last allocation failed due to this budget rather than `backing`; kept across `.Free` during unwind
 }
 
-// An allocator over `m.backing` that holds the bytes of its blocks within `m.limit`.
+// Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes.
 memory_budget :: proc "contextless" (m: ^Memory_Budget) -> runtime.Allocator {
 	return {memory_budget_proc, m}
 }
 
-// The pair of budgets a read with `Budget.memory` owns on its stack: `main` for blocks the read keeps or gives back,
-// and `scratch` for short-lived blocks freed before it returns, sharing one limit. Neither writes into any caller's
-// `Memory_Budget`.
+// Stack-owned pair of budgets for a read under `Budget.memory`: `main` accounts for retained output blocks and
+// `scratch` accounts for short-lived working buffers, both sharing one limit without mutating any caller budget.
 Read_Budget :: struct {
 	main:    Memory_Budget,
 	scratch: Memory_Budget,
 }
 
-// Starts `b` for a read under `opts` backed by `caller`, returning the allocator for the read's own blocks. When
-// `opts.budget.memory` is 0, returns `caller` untouched. Otherwise the read's blocks and its scratch share the limit.
+// Initializes `b` for a read under `opts` backed by `caller`, returning the allocator for the read's own blocks.
+// Returns `caller` unchanged when `opts.budget.memory == 0`.
 read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Options, caller: runtime.Allocator) -> runtime.Allocator {
 	if opts.budget.memory == 0 {
 		return caller
@@ -41,10 +40,10 @@ read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Opt
 	return memory_budget(&b.main)
 }
 
-// The allocator for memory a read holds only while it runs and frees before returning, see `scratch_backing`, else
-// `allocator`. Under `opts.budget.memory`, scratch blocks share the read's limit: when `allocator` is a `Read_Budget`
-// whose peer backs the scratch, returns that peer; otherwise counts against `opts.budget.memory` in `local`, reading
-// `allocator`'s budget if any without writing `peer` or `refused` into any caller's `Memory_Budget`.
+// Returns the allocator for working buffers freed before a read returns (see `scratch_backing`), falling back to
+// `allocator` on freestanding targets with no default heap. Under `opts.budget.memory`, scratch shares the read's
+// cap: reuses `allocator`'s peer when it already backs scratch with a limit <= `opts.budget.memory`, otherwise
+// wraps `local` pointing at `allocator`'s budget without mutating any caller-owned `Memory_Budget`.
 scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator, local: ^Memory_Budget) -> runtime.Allocator {
 	backing, ok := scratch_backing(opts)
 	if !ok {
@@ -61,8 +60,9 @@ scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator,
 	return memory_budget(local)
 }
 
-// Where a read's scratch comes from: `opts.scratch` when set, else the runtime's default heap. False on a build whose
-// default allocator is the nil or panic one (a freestanding target), where scratch stays in the read's allocator.
+// Resolves the backing allocator for scratch memory: `opts.scratch` if provided, otherwise the runtime's default
+// heap. Returns false when the default allocator is nil or panic (freestanding builds), keeping scratch on the
+// read's own allocator.
 @(private = "file")
 scratch_backing :: #force_inline proc "contextless" (opts: tape.Options) -> (runtime.Allocator, bool) {
 	if opts.scratch.procedure != nil {
@@ -75,13 +75,13 @@ scratch_backing :: #force_inline proc "contextless" (opts: tape.Options) -> (run
 	}
 }
 
-// The bytes `m` still lets its blocks grow by, counting a peer's.
+// Returns the remaining byte headroom in `m`, counting live bytes across its peer chain.
 memory_budget_left :: proc "contextless" (m: ^Memory_Budget) -> u64 {
 	held := budget_held(m)
 	return m.limit - min(held, m.limit)
 }
 
-// The bytes held by `m` and its peer chain (up to two hops, avoiding a symmetric cycle).
+// Sums bytes held by `m` and up to two peer hops without cycling on a symmetric pair.
 @(private = "file")
 budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
 	held := m.held
@@ -94,8 +94,8 @@ budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
 	return held
 }
 
-// The error a read that ended with `err` gives under `m`: `Exceeded` for a refusal the budget or its peer chain (up to
-// two hops, matching `budget_held`) made.
+// Translates `.Out_Of_Memory` to `tape.Exceeded{kind = .Memory}` when `m` or its 2-hop peer chain made the
+// refusal (matching `budget_held`); passes all other errors through unchanged.
 memory_budget_error :: proc "contextless" (m: ^Memory_Budget, err: tape.Error) -> tape.Error {
 	if ae, ok := err.(runtime.Allocator_Error); ok && ae == .Out_Of_Memory {
 		p := m.peer
@@ -112,14 +112,18 @@ memory_budget_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, ali
 	if m.backing.procedure == nil {
 		return nil, nil
 	}
-	grows := 0
+	size_u := u64(max(size, 0))
+	old_u := u64(max(old_size, 0))
+	grows: u64
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
-		grows = size
+		grows = size_u
 	case .Resize, .Resize_Non_Zeroed:
-		grows = size - old_size
+		if size_u > old_u {
+			grows = size_u - old_u
+		}
 	}
-	if grows > 0 && u64(grows) > memory_budget_left(m) {
+	if grows > 0 && grows > memory_budget_left(m) {
 		m.refused = true
 		return nil, .Out_Of_Memory
 	}
@@ -130,11 +134,11 @@ memory_budget_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, ali
 	}
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
-		m.held += u64(size)
+		m.held += size_u
 	case .Resize, .Resize_Non_Zeroed:
-		m.held = m.held - min(m.held, u64(old_size)) + u64(size)
+		m.held = m.held - min(m.held, old_u) + size_u
 	case .Free:
-		m.held -= min(m.held, u64(old_size))
+		m.held -= min(m.held, old_u)
 	case .Free_All:
 		m.held = 0
 	}

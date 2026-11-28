@@ -18,7 +18,7 @@ LINUX_MAP_NORESERVE :: c.int(0x4000)
 @(private = "file")
 cached_page_size: int
 
-@(private = "file")
+@(private)
 nodes_page_size :: proc "contextless" () -> int {
 	if p := intrinsics.atomic_load_explicit(&cached_page_size, .Relaxed); p > 0 {
 		return p
@@ -29,24 +29,6 @@ nodes_page_size :: proc "contextless" () -> int {
 	}
 	intrinsics.atomic_store_explicit(&cached_page_size, p, .Relaxed)
 	return p
-}
-
-@(private = "file")
-align_up :: #force_inline proc "contextless" (n, page: int) -> (aligned: int, ok: bool) {
-	mask := page - 1
-	if n < 0 || n > max(int) - mask {
-		return 0, false
-	}
-	return (n + mask) &~ mask, true
-}
-
-// Page-aligned byte length backing `n` nodes, or 0 for non-positive / overflowing counts.
-nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
-	if n <= 0 || n > max(int) / size_of(Node) {
-		return 0
-	}
-	aligned, ok := align_up(n * size_of(Node), nodes_page_size())
-	return aligned if ok else 0
 }
 
 // Reserves virtual address space for up to `max_nodes` nodes via anonymous `mmap`.
