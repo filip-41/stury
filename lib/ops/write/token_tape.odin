@@ -1,5 +1,6 @@
 package write
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "core:slice"
@@ -113,6 +114,12 @@ TOKEN_KIND := [Token_Kind]tape.Kind {
 	.Close  = .End,
 }
 
+// Doubles `buf` to hold `extra` more elements; the hot append path stays inline and calls this only when full.
+@(private = "file", cold, require_results)
+grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allocator_Error {
+	return reserve(buf, max(len(buf) + extra, 2 * cap(buf), 64))
+}
+
 @(private = "file", require_results)
 token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: string, spelling: u16, counts_child: bool) -> Error {
 	if kind == .Close {
@@ -146,13 +153,21 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 			return .Out_Of_Memory
 		}
 		node.n = u32(len(text))
-		append(&t.texts, text) or_return
+		if cap(t.texts) - texts_len < len(text) {
+			grow_for(&t.texts, len(text)) or_return
+		}
+		intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
 	}
 	nodes_len := len(t.nodes)
-	if _, err := append(&t.nodes, node); err != nil {
-		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
-		return err
+	if nodes_len == cap(t.nodes) {
+		if err := grow_for(&t.nodes, 1); err != nil {
+			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+			return err
+		}
 	}
+	raw_data(t.nodes)[nodes_len] = node
+	(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len + 1
 	opens := kind == .Object || kind == .Array
 	if opens {
 		if t.open_depth == t.open_held {

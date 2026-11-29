@@ -768,7 +768,6 @@ scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 		ma, mok := k.utf8_valid_fast(mid)
 		testing.expectf(t, ea == ma && eok == mok, "utf8_valid_fast %d", n)
 		testing.expectf(t, k.ascii_prefix(edge) == k.ascii_prefix(mid), "ascii_prefix %d", n)
-		testing.expectf(t, k.is_ascii_slice(edge) == k.is_ascii_slice(mid), "is_ascii_slice %d", n)
 		needle2 := [?]u8{'a', 'b'}
 		testing.expectf(t, k.index_bytes(edge, needle2[:]) == k.index_bytes(mid, needle2[:]), "index_bytes 2B %d", n)
 		needle5 := [?]u8{'[', ']', '{', '}', ','}

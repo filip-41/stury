@@ -3,6 +3,7 @@ package edit_test
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -587,6 +588,96 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		rh, _ := edit.ensure_root(&ov)
 		_, oom := edit.materialize_subtree(&ov, rh, tape.ROOT, {}, runtime.nil_allocator())
 		testing.expect(t, oom == .Out_Of_Memory)
+	}
+}
+
+// A subtree much wider than the first allocations materializes whole, whether the root is a base container, a base
+// scalar or a node with no base.
+@(test)
+materialize_subtree_sizes_by_base_subtree :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	WIDE :: 300
+	sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `{"pad":[1,2],"wide":[`)
+	for i in 0 ..< WIDE {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, "%d", i)
+	}
+	strings.write_string(&sb, `],"s":7}`)
+	doc, err := mj_build(sb.buf[:], alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+	r := tape.Reader{doc = &doc}
+
+	expect_element :: proc(t: ^testing.T, mat: ^tape.Document, arr: tape.Node_Index, i: int, want: string, loc := #caller_location) {
+		n, p := tape.element(tape.Reader{doc = mat}, arr, i)
+		testing.expectf(t, p == .Found && string(tape.span_bytes(mat, mat.nodes[n].lo, mat.nodes[n].n)) == want, "element %d: want %q", i, want, loc = loc)
+	}
+
+	// 1. The wide base array with one element replaced.
+	{
+		wide, pw := tape.member(r, tape.ROOT, "wide")
+		testing.expect(t, pw == .Found)
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		wh, _ := edit.handle_for_base(&ov, wide)
+		_, serr := edit.set_element(&ov, wh, 5, edit.val_int(555))
+		testing.expect(t, serr == nil)
+		mat, merr := edit.materialize_subtree(&ov, wh, wide, {}, alloc)
+		testing.expect(t, merr == nil)
+		defer tape.destroy_document(&mat)
+		n, p, lerr := tape.length(tape.Reader{doc = &mat}, tape.ROOT, context.temp_allocator)
+		testing.expect(t, lerr == nil && p == .Found)
+		testing.expect_value(t, n, WIDE)
+		expect_element(t, &mat, tape.ROOT, 4, "4")
+		expect_element(t, &mat, tape.ROOT, 5, "555")
+		expect_element(t, &mat, tape.ROOT, WIDE - 1, "299")
+	}
+
+	// 2. The unedited root keeps the wide member.
+	{
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {}, alloc)
+		testing.expect(t, merr == nil)
+		defer tape.destroy_document(&mat)
+		wide, pw := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "wide")
+		testing.expect(t, pw == .Found)
+		expect_element(t, &mat, wide, WIDE - 1, "299")
+		s, ps := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "s")
+		testing.expect(t, ps == .Found && string(tape.span_bytes(&mat, mat.nodes[s].lo, mat.nodes[s].n)) == "7")
+	}
+
+	// 3. A base scalar and a node with no base.
+	{
+		s, ps := tape.member(r, tape.ROOT, "s")
+		testing.expect(t, ps == .Found)
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		sh, _ := edit.handle_for_base(&ov, s)
+		mat, merr := edit.materialize_subtree(&ov, sh, s, {}, alloc)
+		testing.expect(t, merr == nil)
+		defer tape.destroy_document(&mat)
+		testing.expect_value(t, len(mat.nodes), 1)
+		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[0].lo, mat.nodes[0].n)), "7")
+
+		e0, _ := edit.new_node(&ov, edit.val_int(1))
+		e1, _ := edit.new_node(&ov, edit.val_int(2))
+		elems := [2]edit.Handle{e0, e1}
+		ah, _ := edit.new_node(&ov, edit.val_array(elems[:]))
+		fresh, ferr := edit.materialize_subtree(&ov, ah, tape.NO_NODE, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		expect_element(t, &fresh, tape.ROOT, 1, "2")
 	}
 }
 

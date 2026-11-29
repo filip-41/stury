@@ -106,6 +106,10 @@ Mat_Cx :: struct {
 	allocator: runtime.Allocator,
 }
 
+// The text bytes a materialized node takes on average, which sizes the output's first allocation.
+@(private = "file")
+MAT_BYTES_PER_NODE :: 8
+
 // Materializes the overlay subtree rooted at `(root_h, base_node)` into a standalone `tape.Document`.
 // Precondition: `opts.target_format`, if non-nil, must be a text/decimal-number format (never a `.Binary`
 // format whose `Format.number` expects wire bytes rather than ASCII decimal).
@@ -141,8 +145,12 @@ materialize_subtree :: proc(
 		delete(cx.facts)
 		delete(cx.counts)
 	}
-	cx.src = make([dynamic]u8, 0, 256, allocator) or_return
-	cx.nodes = make([dynamic]tape.Node, 0, 32, allocator) or_return
+	nodes_hint := 32
+	if base_node != tape.NO_NODE && uint(base_node) < uint(len(ov.base.nodes)) && ov.base.nodes[base_node].kind >= .Array {
+		nodes_hint = max(nodes_hint, int(ov.base.nodes[base_node].n))
+	}
+	cx.src = make([dynamic]u8, 0, max(256, nodes_hint * MAT_BYTES_PER_NODE), allocator) or_return
+	cx.nodes = make([dynamic]tape.Node, 0, nodes_hint, allocator) or_return
 	cx.facts = make([dynamic]tape.Fact, 0, 8, allocator) or_return
 	cx.counts = make([dynamic]tape.Child_Count, 0, 4, allocator) or_return
 	cx.stack = make([dynamic]Mat_Frame, 0, 16, allocator) or_return

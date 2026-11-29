@@ -444,7 +444,7 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 @(private = "file", cold, require_results)
 grow_frames :: #force_no_inline proc(w: ^Tree) -> bool {
 	if w.held == 0 {
-		raw, err := alloc_bytes(FRAME_ROOM * size_of(Frame), align_of(Frame), w.allocator)
+		raw, err := tape.alloc_exact(FRAME_ROOM * size_of(Frame), align_of(Frame), w.allocator)
 		if err != nil {
 			w.err = err
 			return false
@@ -460,6 +460,29 @@ grow_frames :: #force_no_inline proc(w: ^Tree) -> bool {
 }
 
 // Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
+// Bytewise `a < b` eight bytes at a time, inline where `runtime.string_cmp` is a call per compare.
+@(private = "file", require_results)
+name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	n := min(len(a), len(b))
+	i := 0
+	for ; i + 8 <= n; i += 8 {
+		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
+		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
+		if x != y {
+			return x < y
+		}
+	}
+	for ; i < n; i += 1 {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+@(private = "file")
+SORT_INSERTION_MAX :: 200
+
 @(private = "file", cold)
 sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 	Sort_Entry :: struct {
@@ -559,10 +582,28 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			}
 		}
 	}
-	if w.length_first {
-		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return len(a.name) < len(b.name) || len(a.name) == len(b.name) && a.name < b.name })
+	if n <= SORT_INSERTION_MAX {
+		// The comparator is inlined here, `slice.stable_sort_by` calls it through a pointer per compare.
+		for i in 1 ..< n {
+			e := entries[i]
+			j := i
+			for ; j > 0; j -= 1 {
+				p := &entries[j - 1]
+				if w.length_first {
+					if !(len(e.name) < len(p.name) || len(e.name) == len(p.name) && name_less(e.name, p.name)) {
+						break
+					}
+				} else if !name_less(e.name, p.name) {
+					break
+				}
+				entries[j] = p^
+			}
+			entries[j] = e
+		}
+	} else if w.length_first {
+		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return len(a.name) < len(b.name) || len(a.name) == len(b.name) && name_less(a.name, b.name) })
 	} else {
-		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return a.name < b.name })
+		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return name_less(a.name, b.name) })
 	}
 	if w.no_dups {
 		prev := -1

@@ -88,6 +88,8 @@ pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
 // slowing `index_byte`.
 @(private = "file", default_calling_convention = "none")
 foreign _ {
+	@(link_name = "llvm.aarch64.neon.tbl2.v16i8")
+	tbl2 :: proc(a, b: #simd[16]i8, index: V) -> #simd[16]i8 ---
 	@(link_name = "llvm.aarch64.neon.addp.v16i8")
 	addp :: proc(a, b: V) -> V ---
 }
@@ -100,4 +102,10 @@ PMULL :: ODIN_OS == .Darwin || intrinsics.has_target_feature("aes")
 @(private, enable_target_feature = PMULL_FEATURES)
 pmull_prefix_xor :: proc "contextless" (x: u64) -> u64 {
 	return u64(arm.vmull_p64(x, ~u64(0)))
+}
+
+// Shuffles the 32-byte table `lo:hi` by `index`, giving 0 past 31.
+@(private, require_results)
+lookup32 :: #force_inline proc "contextless" (lo, hi, index: V) -> V {
+	return transmute(V)tbl2(transmute(#simd[16]i8)lo, transmute(#simd[16]i8)hi, index)
 }

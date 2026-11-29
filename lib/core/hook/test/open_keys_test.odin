@@ -139,7 +139,8 @@ open_keys_small_nested_and_earliest_repeat :: proc(t: ^testing.T) {
 	// Arrays between objects do not disrupt outer keys.
 	//                01234567890123456789
 	src2 := transmute([]u8)string(`{"a":[{"b":1}],"c":2}`)
-	hook.open_keys_reset(&ok, src2, &TEST_FMT)
+	hook.open_keys_destroy(&ok)
+	hook.open_keys_init(&ok, room[:], src2, &TEST_FMT, mem.nil_allocator(), &ctx)
 	hook.open_keys_token(&ok, obj_tok(0))
 	hook.open_keys_token(&ok, key_tok(2, 1))
 	hook.open_keys_token(&ok, arr_tok(5))
@@ -153,7 +154,8 @@ open_keys_small_nested_and_earliest_repeat :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok.refused, nil)
 
 	// Unclosed objects are judged by `open_keys_finish` (e.g. walk fault after duplicate).
-	hook.open_keys_reset(&ok, src, &TEST_FMT)
+	hook.open_keys_destroy(&ok)
+	hook.open_keys_init(&ok, room[:], src, &TEST_FMT, mem.nil_allocator(), &ctx)
 	hook.open_keys_token(&ok, obj_tok(0))
 	hook.open_keys_token(&ok, key_tok(2, 1))
 	hook.open_keys_token(&ok, key_tok(8, 1))
@@ -185,7 +187,8 @@ open_keys_decoded_and_typed_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok.repeat, hook.NO_REPEAT)
 
 	// `"ab"` vs `"a\b"` (decoded) -> duplicate at quote 18.
-	hook.open_keys_reset(&ok, src, &TEST_FMT)
+	hook.open_keys_destroy(&ok)
+	hook.open_keys_init(&ok, room[:], src, &TEST_FMT, context.allocator, &ctx)
 	hook.open_keys_open(&ok)
 	hook.open_keys_key(&ok, key_tok(2, 2, .String))
 	hook.open_keys_key(&ok, key_tok(19, 3, .String, tape.SPELLING_DECODE))
@@ -193,7 +196,8 @@ open_keys_decoded_and_typed_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok.repeat, u64(18))
 
 	// `0x10` vs `16` (both `.Number`) -> duplicate at offset 33.
-	hook.open_keys_reset(&ok, src, &TEST_FMT)
+	hook.open_keys_destroy(&ok)
+	hook.open_keys_init(&ok, room[:], src, &TEST_FMT, context.allocator, &ctx)
 	hook.open_keys_open(&ok)
 	hook.open_keys_key(&ok, key_tok(26, 4, .Number))
 	hook.open_keys_key(&ok, key_tok(33, 2, .Number))
@@ -246,8 +250,9 @@ open_keys_large_object_spills_and_frees_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok.repeat, hook.NO_REPEAT)
 	testing.expect(t, ok.held > ok.inline) // proved room spilled to heap
 
-	// 2. Reuse via `open_keys_reset` with duplicate at end -> catches exact quote offset.
-	hook.open_keys_reset(&ok, src, &TEST_FMT)
+	// 2. Reuse after `open_keys_destroy` and `open_keys_init` with duplicate at end -> catches exact quote offset.
+	hook.open_keys_destroy(&ok)
+	hook.open_keys_init(&ok, room[:], src, &TEST_FMT, a, &ctx)
 	hook.open_keys_open(&ok)
 	for tk in toks {
 		hook.open_keys_key(&ok, tk)

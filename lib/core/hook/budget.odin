@@ -161,17 +161,12 @@ scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator,
 	}
 	m := (^Memory_Budget)(allocator.data) if allocator.procedure == memory_budget_proc else nil
 	if m != nil && m.peer != nil {
-		if m.peer.peer == m && m.peer.backing == backing && m.peer.limit <= opts.budget.memory {
+		reuse_peer := m.peer.peer == m && m.peer.backing == backing && m.peer.limit <= opts.budget.memory
+		if reuse_peer || (m.backing == backing && m.limit <= opts.budget.memory) {
 			if local != nil && local != m && local != m.peer {
 				local^ = {peer = m}
 			}
-			return memory_budget(m.peer)
-		}
-		if m.backing == backing && m.limit <= opts.budget.memory {
-			if local != nil && local != m && local != m.peer {
-				local^ = {peer = m}
-			}
-			return allocator
+			return memory_budget(m.peer) if reuse_peer else allocator
 		}
 	}
 	local^ = {backing = backing, limit = opts.budget.memory, peer = m}

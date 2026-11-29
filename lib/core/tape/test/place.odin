@@ -297,6 +297,16 @@ error_snippet_eof_windowing_and_binary_guards :: proc(t: ^testing.T) {
 		_, ok_u8 := tape.error_snippet(buf[:], bad_utf8, 1)
 		testing.expect(t, !ok_u8)
 
+		for lead in ([]u8{0xC0, 0xF5}) {
+			cut_lead: [120]u8
+			for &c in cut_lead {
+				c = 'a'
+			}
+			cut_lead[95] = lead
+			_, ok_lead := tape.error_snippet(buf[:], cut_lead[:], 0, 16)
+			testing.expect(t, !ok_lead)
+		}
+
 		ctrl_soup := []u8{0x01, 0x02, 0x03, 0x04}
 		_, ok_ctrl := tape.error_snippet(buf[:], ctrl_soup, 1)
 		testing.expect(t, !ok_ctrl)

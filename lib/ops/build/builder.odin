@@ -314,7 +314,7 @@ budget_grow_cap :: proc "contextless" (budget: ^hook.Memory_Budget, want, need, 
 
 // Allocates a slice of `n` elements (zeroed by default), rejecting nil-allocator, short-block, and overflow results.
 @(private, require_results)
-try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> ([]T, runtime.Allocator_Error) {
+try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> (out: []T, err: runtime.Allocator_Error) {
 	if n == 0 {
 		return nil, nil
 	}
@@ -326,18 +326,7 @@ try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true)
 			return nil, .Out_Of_Memory
 		}
 	}
-	need := n * size_of(T)
-	raw: []u8
-	err: runtime.Allocator_Error
-	if zero {
-		raw, err = runtime.mem_alloc(need, align_of(T), allocator)
-	} else {
-		raw, err = runtime.mem_alloc_non_zeroed(need, align_of(T), allocator)
-	}
-	if e := hook.took(err, raw_data(raw), need); e != nil || len(raw) < need {
-		runtime.mem_free_bytes(raw, allocator)
-		return nil, e if e != nil else .Out_Of_Memory
-	}
+	raw := tape.alloc_exact(n * size_of(T), align_of(T), allocator, zero) or_return
 	return ([^]T)(raw_data(raw))[:n], nil
 }
 

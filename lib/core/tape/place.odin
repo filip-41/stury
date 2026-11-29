@@ -231,29 +231,11 @@ when !kernel.NO_SIMD {
 // it (or across all of `span` when none), and when `COUNT_NL` is set the total `\n` count in `span`.
 @(private = "file")
 scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (nl: u64, last_nl: int, tail_conts: u64) #no_bounds_check {
-	when kernel.NO_SIMD {
-		p := raw_data(span)
-		i := len(span)
-		for i > 0 {
-			i -= 1
-			b := p[i]
-			if b == '\n' {
-				when COUNT_NL {
-					nl = 1
-					for j := 0; j < i; j += 1 {
-						nl += u64(p[j] == '\n')
-					}
-				}
-				return nl, i, tail_conts
-			}
-			tail_conts += u64(b & 0xC0 == 0x80)
-		}
-		return 0, -1, tail_conts
-	} else {
+	p := raw_data(span)
+	i := len(span)
+	when !kernel.NO_SIMD {
 		V :: #simd[16]u8
 		I :: #simd[16]i8
-		p := raw_data(span)
-		i := len(span)
 		for i >= 64 {
 			i -= 64
 			blk := kernel.load(p[i:])
@@ -313,22 +295,22 @@ scan_tail :: #force_inline proc "contextless" (span: []u8, $COUNT_NL: bool) -> (
 			}
 			return 0, -1, tail_conts + u64(simd.reduce_add_ordered(cast(#simd[16]u16)(V(0) - cont)))
 		}
-		for i > 0 {
-			i -= 1
-			b := p[i]
-			if b == '\n' {
-				when COUNT_NL {
-					nl = 1
-					for j := 0; j < i; j += 1 {
-						nl += u64(p[j] == '\n')
-					}
-				}
-				return nl, i, tail_conts
-			}
-			tail_conts += u64(b & 0xC0 == 0x80)
-		}
-		return 0, -1, tail_conts
 	}
+	for i > 0 {
+		i -= 1
+		b := p[i]
+		if b == '\n' {
+			when COUNT_NL {
+				nl = 1
+				for j := 0; j < i; j += 1 {
+					nl += u64(p[j] == '\n')
+				}
+			}
+			return nl, i, tail_conts
+		}
+		tail_conts += u64(b & 0xC0 == 0x80)
+	}
+	return 0, -1, tail_conts
 }
 
 @(private = "file", cold, require_results)

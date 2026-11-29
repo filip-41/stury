@@ -324,6 +324,10 @@ element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence)
 		}
 		return element_array_build(r, at, at + 1, count, i)
 	}
+	// An array of `count` elements spanning `1 + count` nodes holds only unit-sized values, so element `i` is the node `at + 1 + i`.
+	if node.n == 1 + u32(count) {
+		return at + 1 + Node_Index(i), .Found
+	}
 	return nth_child(doc, at + 1, i), .Found
 }
 

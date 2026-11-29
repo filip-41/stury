@@ -40,23 +40,8 @@ record_block_take :: #force_inline proc(b: ^tape.Record_Block, block: runtime.Al
 	if size <= 0 {
 		return nil, nil
 	}
-	if b.chunk != nil {
-		base := uintptr(raw_data(b.chunk))
-		ptr, u_at: uintptr
-		if alignment <= 1 {
-			u_at = uintptr(b.used)
-			ptr = base + u_at
-		} else {
-			mask := uintptr(alignment - 1)
-			ptr = (base + uintptr(b.used) + mask) &~ mask
-			u_at = ptr - base
-		}
-		u_len := uintptr(len(b.chunk))
-		if u_at <= u_len && uintptr(size) <= u_len - u_at {
-			at := int(u_at)
-			b.last, b.used = at, at + size
-			return ([^]u8)(ptr)[:size], nil
-		}
+	if out := tape.bump_take_fast(b, size, alignment); out != nil {
+		return out[:size], nil
 	}
 	return runtime.mem_alloc_non_zeroed(size, alignment, block)
 }

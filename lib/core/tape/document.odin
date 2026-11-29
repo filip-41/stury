@@ -22,6 +22,9 @@ Document :: struct {
 	allocator:  runtime.Allocator,
 }
 
+// 120 B on 64-bit targets, with `partial` and `counts` held inline, by decision.
+#assert(size_of(rawptr) != 8 || size_of(Document) == 120)
+
 destroy :: proc {
 	destroy_document,
 	destroy_demand,

@@ -1,5 +1,6 @@
 package kernel
 
+import "base:intrinsics"
 import "core:simd"
 
 // Streaming UTF-8 validation state carried across 64-byte blocks.
@@ -137,12 +138,6 @@ ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_che
 	return n
 }
 
-// Returns true if every byte in `b` is ASCII (< 0x80).
-@(require_results)
-is_ascii_slice :: #force_inline proc "contextless" (b: []u8) -> bool {
-	return ascii_prefix(b) == len(b)
-}
-
 // Validates `b` as UTF-8 on an inline ASCII fast path, calling out of line only from the first non-ASCII byte.
 // Returns `ascii = true, ok = true` when all bytes are ASCII; otherwise `ascii = false` and `ok = utf8_valid(b)`.
 // `#no_bounds_check` relies on `ascii_prefix(b)` returning an index in `0..=len(b)`.
@@ -167,12 +162,46 @@ utf8_valid :: #force_inline proc "contextless" (text: []u8) -> bool {
 	return ok
 }
 
+// How `utf8_step` read the bytes at its start.
+Utf8_Step :: enum u8 {
+	Ok, // a well-formed character
+	Truncated, // the text ends inside a valid prefix
+	Ill, // a byte that cannot start or continue a well-formed character
+}
+
+// Scans one UTF-8 character or maximal ill-formed subpart starting at `p`, where `p < end` and `p[0] >= 0x80`.
+// Returns one past the character with `.Ok`, `end` with `.Truncated` when the text ends inside a valid prefix, or one
+// past the maximal subpart with `.Ill`.
+@(require_results)
+utf8_step :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, step: Utf8_Step) {
+	c := p[0]
+	if c < 0xc2 || c > 0xf4 {
+		return p[1:], .Ill
+	}
+	need := 2 if c < 0xe0 else 3 if c < 0xf0 else 4
+	for i in 1 ..< need {
+		if p[i:] >= end {
+			return end, .Truncated
+		}
+		b := p[i]
+		bad := b & 0xc0 != 0x80
+		if i == 1 {
+			bad ||= c == 0xe0 && b < 0xa0 || c == 0xed && b > 0x9f || c == 0xf0 && b < 0x90 || c == 0xf4 && b > 0x8f
+		}
+		if bad {
+			return p[i:], .Ill
+		}
+	}
+	return p[need:], .Ok
+}
+
 // Scalar RFC 3629 UTF-8 validator for targets without hardware SIMD (avoids 16-lane shuffle code blowup).
-// `#no_bounds_check` relies on `n - i >= 8`, `i < n`, and `n - i < 2/3/4` guarding every load.
+// `#no_bounds_check` relies on `n - i >= 8` and `i < n` guarding every load.
 @(private = "file")
 utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool #no_bounds_check {
 	p := raw_data(text)
 	n := len(text)
+	end := p[n:]
 	i := 0
 	for i < n {
 		for n - i >= 8 && load8(p[i:]) & 0x8080_8080_8080_8080 == 0 {
@@ -181,44 +210,15 @@ utf8_valid_scalar :: proc "contextless" (text: []u8) -> bool #no_bounds_check {
 		if i >= n {
 			return true
 		}
-		c := p[i]
-		if c < 0x80 {
+		if p[i] < 0x80 {
 			i += 1
 			continue
 		}
-		if c < 0xc2 || c > 0xf4 {
+		q, step := utf8_step(p[i:], end)
+		if step != .Ok {
 			return false
 		}
-		if c < 0xe0 {
-			if n - i < 2 || p[i + 1] & 0xc0 != 0x80 {
-				return false
-			}
-			i += 2
-		} else if c < 0xf0 {
-			if n - i < 3 {
-				return false
-			}
-			b1, b2 := p[i + 1], p[i + 2]
-			if b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 {
-				return false
-			}
-			if c == 0xe0 && b1 < 0xa0 || c == 0xed && b1 > 0x9f {
-				return false
-			}
-			i += 3
-		} else {
-			if n - i < 4 {
-				return false
-			}
-			b1, b2, b3 := p[i + 1], p[i + 2], p[i + 3]
-			if b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 || b3 & 0xc0 != 0x80 {
-				return false
-			}
-			if c == 0xf0 && b1 < 0x90 || c == 0xf4 && b1 > 0x8f {
-				return false
-			}
-			i += 4
-		}
+		i = intrinsics.ptr_sub(q, p)
 	}
 	return true
 }

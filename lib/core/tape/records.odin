@@ -288,7 +288,6 @@ when !kernel.NO_SIMD {
 }
 
 // Fast in-chunk bump allocation for positive `size`; returns the aligned pointer when the chunk has room, else nil.
-@(private = "file")
 bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int) -> [^]u8 #no_bounds_check {
 	if b.chunk == nil {
 		return nil

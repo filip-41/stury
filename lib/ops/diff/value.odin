@@ -1,6 +1,8 @@
 package diff
 
+import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Semantic value classification, exact equality, and canonical hashing over `tape.Document` nodes (including virtual
@@ -82,11 +84,25 @@ mix64 :: #force_inline proc "contextless" (x: u64) -> u64 {
 	return x ~ (x >> 31)
 }
 
+// Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
+// shorter `s` as up to three overlapping loads.
 @(private)
-hash_bytes :: proc "contextless" (s: string) -> u64 {
-	h := u64(0xcbf29ce484222325)
-	for b in transmute([]u8)s {
-		h = (h ~ u64(b)) * 0x100000001b3
+hash_bytes :: proc "contextless" (s: string) -> u64 #no_bounds_check {
+	n := len(s)
+	p := raw_data(s)
+	h := u64(0xcbf29ce484222325) ~ u64(n)
+	if n >= 8 {
+		for i := 0; i + 8 < n; i += 8 {
+			h = (h ~ kernel.load8(p[i:])) * 0x9E3779B97F4A7C15
+			h ~= h >> 32
+		}
+		h = (h ~ kernel.load8(p[n - 8:])) * 0x9E3779B97F4A7C15
+	} else if n >= 4 {
+		w := u64(intrinsics.unaligned_load((^u32le)(p))) | u64(intrinsics.unaligned_load((^u32le)(p[n - 4:]))) << 32
+		h = (h ~ w) * 0x9E3779B97F4A7C15
+	} else if n > 0 {
+		w := u64(p[0]) | u64(p[n >> 1]) << 8 | u64(p[n - 1]) << 16
+		h = (h ~ w) * 0x9E3779B97F4A7C15
 	}
 	return mix64(h)
 }

@@ -20,21 +20,12 @@ Token_Text_Status :: enum u8 {
 	Unspellable,
 }
 
-// Frees a scratch block `token_text` allocated.
+// Frees a block `token_text` or `store_text` allocated from `allocator`, which is `h.scratch` or `h.allocator`.
 @(private)
-free_held :: #force_inline proc "contextless" (h: ^Reader, held: []u8) {
+free_block :: #force_inline proc "contextless" (h: ^Reader, block: []u8, allocator: runtime.Allocator) {
 	context = h.ctx
-	if held != nil {
-		runtime.mem_free_with_size(raw_data(held), len(held), h.scratch)
-	}
-}
-
-// Frees a persistent block `store_text` allocated (from `h.allocator`).
-@(private)
-free_owned :: #force_inline proc "contextless" (h: ^Reader, owned: []u8) {
-	context = h.ctx
-	if owned != nil {
-		runtime.mem_free_with_size(raw_data(owned), len(owned), h.allocator)
+	if block != nil {
+		runtime.mem_free_with_size(raw_data(block), len(block), allocator)
 	}
 }
 
@@ -52,11 +43,8 @@ token_text :: proc "contextless" (h: ^Reader, t: tape.Token, buf: []u8) -> (s: s
 		return "", nil, .Unspellable
 	}
 	err: runtime.Allocator_Error
-	held, err = runtime.mem_alloc_non_zeroed(room, 1, h.scratch)
-	if hook.took(err, raw_data(held), room) != nil || len(held) < room {
-		if raw_data(held) != nil {
-			runtime.mem_free_with_size(raw_data(held), len(held), h.scratch)
-		}
+	held, err = tape.alloc_exact(room, 1, h.scratch)
+	if err != nil {
 		return "", nil, .OOM
 	}
 	if text, ok := tape.node_text(h.format, src, t, held); ok {
@@ -139,22 +127,16 @@ store_string :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, 
 			(^runtime.Raw_String)(dest)^ = {}
 			return true
 		}
-		out, err := runtime.mem_alloc_non_zeroed(len(text), 1, h.allocator)
-		if hook.took(err, raw_data(out), len(text)) != nil || len(out) < len(text) {
-			if raw_data(out) != nil {
-				runtime.mem_free_with_size(raw_data(out), len(out), h.allocator)
-			}
+		out, err := tape.alloc_exact(len(text), 1, h.allocator)
+		if err != nil {
 			return false
 		}
 		kernel.copy_short(raw_data(out), raw_data(text), len(text))
 		(^runtime.Raw_String)(dest)^ = {raw_data(out), len(text)}
 		return true
 	}
-	buf, err := runtime.mem_alloc_non_zeroed(room, 1, h.allocator)
-	if hook.took(err, raw_data(buf), room) != nil || len(buf) < room {
-		if raw_data(buf) != nil {
-			runtime.mem_free_with_size(raw_data(buf), len(buf), h.allocator)
-		}
+	buf, err := tape.alloc_exact(room, 1, h.allocator)
+	if err != nil {
 		return false
 	}
 	text, ok := h.format.decode(src, t, buf, nil)
@@ -193,7 +175,7 @@ store_bytes :: proc "contextless" (h: ^Reader, t: tape.Token, rec: ^Record, dest
 	if status != .Ok {
 		return false
 	}
-	defer free_held(h, held)
+	defer free_block(h, held, h.scratch)
 	data: rawptr
 	if len(text) > 0 {
 		// A dynamic array frees its block with its allocator, so it never borrows.
@@ -202,11 +184,8 @@ store_bytes :: proc "contextless" (h: ^Reader, t: tape.Token, rec: ^Record, dest
 		if h.borrow && inside && rec.kind == .Slice {
 			data = p
 		} else {
-			block, err := runtime.mem_alloc_non_zeroed(len(text), 1, h.allocator)
-			if hook.took(err, raw_data(block), len(text)) != nil || len(block) < len(text) {
-				if raw_data(block) != nil {
-					runtime.mem_free_with_size(raw_data(block), len(block), h.allocator)
-				}
+			block, err := tape.alloc_exact(len(text), 1, h.allocator)
+			if err != nil {
 				return false
 			}
 			copy(block, text)
@@ -236,11 +215,8 @@ store_raw :: proc "contextless" (h: ^Reader, lo, hi: u64, dest: uintptr) -> bool
 		return false
 	}
 	context = h.ctx
-	buf, err := runtime.mem_alloc_non_zeroed(int(n), 1, h.allocator)
-	if hook.took(err, raw_data(buf), int(n)) != nil || len(buf) < int(n) {
-		if raw_data(buf) != nil {
-			runtime.mem_free_with_size(raw_data(buf), len(buf), h.allocator)
-		}
+	buf, err := tape.alloc_exact(int(n), 1, h.allocator)
+	if err != nil {
 		return false
 	}
 	intrinsics.mem_copy_non_overlapping(raw_data(buf), h.base[lo:], int(n))
@@ -270,7 +246,7 @@ number_cold :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t:
 		} else {
 			detail = store_float(h, n, text, rec.kind == .F32, dest)
 		}
-		free_held(h, held)
+		free_block(h, held, h.scratch)
 	}
 	if detail != .None {
 		return refuse_value(h, s, t, detail)
@@ -472,7 +448,7 @@ enum_value :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, $number: 
 	if status == .Unspellable {
 		return 0, .Not_A_Member, false
 	}
-	defer free_held(h, held)
+	defer free_block(h, held, h.scratch)
 	if v, ok := enum_lookup_by_name(m.enum_info, text); ok {
 		return v, .None, false
 	}
@@ -530,7 +506,7 @@ store_bit :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uint
 				return .Below_Minimum if minus else .Above_Maximum, false
 			}
 			detail := store_integer(n, true, text, .I64, uintptr(&v))
-			free_held(h, held)
+			free_block(h, held, h.scratch)
 			if detail != .None {
 				return detail, false
 			}
@@ -601,7 +577,7 @@ text_time :: proc "contextless" (h: ^Reader, t: tape.Token) -> (time.Time, Typed
 	if status == .Unspellable {
 		return {}, .Bad_Date_Time, false
 	}
-	defer free_held(h, held)
+	defer free_block(h, held, h.scratch)
 	nsec, spelled, in_range := spell.date_time_nsec(text, h.optional_seconds)
 	if !spelled {
 		return {}, .Bad_Date_Time, false

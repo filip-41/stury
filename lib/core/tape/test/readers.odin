@@ -91,6 +91,29 @@ readers_take_a_decode_past_its_span :: proc(t: ^testing.T) {
 	testing.expect(t, fits && text == "aabb")
 }
 
+// An array of unit-sized values takes its elements by place, and one with a container among them steps over it.
+@(test)
+readers_take_array_elements_by_place :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("1234567")
+	flat := []tape.Node{container(0, 5, 4, .Array), scalar(0, 1, .Number), scalar(1, 1, .Number), container(2, 1, 0, .Array), scalar(3, 1, .Number)}
+	mixed := []tape.Node{container(0, 6, 3, .Array), scalar(0, 1, .Number), container(1, 3, 1, .Array), scalar(1, 1, .Number), scalar(2, 1, .Number), scalar(3, 1, .Number)}
+	for nodes in ([][]tape.Node{flat, mixed}) {
+		doc := tape.Document{src = src, nodes = nodes, format = &TWICE}
+		r := tape.Reader{&doc, nil}
+		count := int(nodes[0].spelling)
+		want := [4]tape.Node_Index{1, 2, 3, 4} if len(nodes) == 5 else [4]tape.Node_Index{1, 2, 5, 0}
+		for i in 0 ..< count {
+			got, p := tape.element(r, tape.ROOT, i)
+			testing.expect(t, got == want[i] && p == .Found)
+			got, p = tape.element(r, tape.ROOT, i - count)
+			testing.expect(t, got == want[i] && p == .Found)
+		}
+		_, p := tape.element(r, tape.ROOT, count)
+		testing.expect_value(t, p, tape.Presence.Missing)
+	}
+}
+
 // A table's rows read their cells by the table's keys, and the table its rows by place, the keys no node.
 @(test)
 readers_read_tables :: proc(t: ^testing.T) {

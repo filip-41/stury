@@ -17,6 +17,8 @@ Two structural rules apply across all three packages:
 
 ## 1. Value Tape, `Document`, `Format`, and `Tabular_Ext`
 
+`Document` is 120 B on 64-bit targets. `partial` (path-scan results) and `counts` stay fields of it rather than moving to a separate result or side table, which keeps one document type for full builds and path scans.
+
 ### The 16-Byte `Token` / `Node` Layout
 
 Walks stream `Token` events to hooks in source order, and `Document` stores them flat in preorder as `Node` (`Node :: Token`):

@@ -2,7 +2,6 @@ package typed
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Format-agnostic direct marshaler specialized at compile time on format emitter callbacks.
@@ -157,25 +156,6 @@ when size_of(uintptr) == 8 {
 	#assert(size_of(Direct_Frame) == 24)
 }
 
-// Invariant: `top^ <= cap_frames^`, and `grow_stack` expands `frames^` whenever `top^ == cap_frames^`.
-@(private = "file", require_results)
-push_direct_frame :: #force_inline proc(frames: ^[^]Direct_Frame, top, cap_frames: ^int, frame: Direct_Frame, allocator: runtime.Allocator, err: ^tape.Error) -> bool #no_bounds_check {
-	if top^ == cap_frames^ {
-		if aerr := hook.grow_stack(frames, cap_frames, INLINE_FRAMES, allocator); aerr != nil {
-			err^ = aerr
-			return false
-		}
-	}
-	frames^[top^] = frame
-	top^ += 1
-	return true
-}
-
-@(private = "file")
-free_direct_frames :: #force_inline proc(frames: [^]Direct_Frame, cap_frames: int, allocator: runtime.Allocator) {
-	hook.free_stack(frames, cap_frames, INLINE_FRAMES, allocator)
-}
-
 @(private = "file")
 Direct_Sort_Entry :: struct($K: typeid) {
 	key: K,
@@ -281,7 +261,7 @@ marshal_direct :: proc(
 	inline_frames: [INLINE_FRAMES]Direct_Frame = ---
 	frames := raw_data(inline_frames[:])
 	top, cap_frames := 0, INLINE_FRAMES
-	defer free_direct_frames(frames, cap_frames, allocator)
+	defer free_frames(frames, cap_frames, allocator)
 	when SORT_KEYS {
 		Sort_Entry :: Direct_Sort_Map_Entry(K) when HAS_STRUCT_PREP else Direct_Sort_Entry(K)
 		sorted_entries: [dynamic]Sort_Entry
@@ -561,7 +541,7 @@ marshal_direct :: proc(
 					if !opened {
 						p, _ = open_container(p, true, 0, true)
 					} else {
-						if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 							sync_cursor(w, buf, p)
 							return .None, err
 						}
@@ -580,7 +560,7 @@ marshal_direct :: proc(
 							continue next
 						}
 					}
-					if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+					if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 						sync_cursor(w, buf, p)
 						return .None, err
 					}
@@ -613,7 +593,7 @@ marshal_direct :: proc(
 							return lref, nil
 						}
 					} else {
-						if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 							sync_cursor(w, buf, p)
 							return .None, err
 						}
@@ -633,7 +613,7 @@ marshal_direct :: proc(
 							sync_cursor(w, buf, p)
 							return mref, merr
 						}
-						if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 							sync_cursor(w, buf, p)
 							return .None, err
 						}
@@ -656,7 +636,7 @@ marshal_direct :: proc(
 								return .None, nil
 							}
 						} else {
-							if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+							if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 								sync_cursor(w, buf, p)
 								return .None, err
 							}
@@ -684,7 +664,7 @@ marshal_direct :: proc(
 						continue next
 					}
 				}
-				if !push_direct_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+				if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
 					sync_cursor(w, buf, p)
 					return .None, err
 				}

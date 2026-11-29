@@ -223,7 +223,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 	}
 	left_cut := scan_lo > 0 && src[scan_lo - 1] != '\n'
 	if left_cut {
-		for scan_lo < pos && (src[scan_lo] & 0xC0) == 0x80 {
+		for scan_lo < pos && spell.is_continuation(src[scan_lo]) {
 			scan_lo += 1
 		}
 	}
@@ -243,7 +243,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 		pos = scan_hi
 	}
 	// Snap `pos` onto a UTF-8 codepoint boundary when it falls inside a multi-byte sequence.
-	for pos > scan_lo && pos < scan_hi && (src[pos] & 0xC0) == 0x80 {
+	for pos > scan_lo && pos < scan_hi && spell.is_continuation(src[pos]) {
 		pos -= 1
 	}
 
@@ -267,7 +267,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 				ctrl_cnt += 1
 			}
 		} else {
-			step = max(1, utf8_char_len(b))
+			step = spell.lead_width(b)
 		}
 		if i < rel_pos {
 			pre_cols += w
@@ -316,7 +316,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 
 	col := 0
 	for i := 0; i < len(line); {
-		step := max(1, utf8_char_len(line[i]))
+		step := spell.lead_width(line[i])
 		if line[i] == '\t' {
 			lo_k := max(win_lo - col, 0)
 			hi_k := min(win_hi - col, SNIPPET_TAB_WIDTH)
@@ -366,21 +366,6 @@ buf_put :: #force_inline proc "contextless" (buf: []u8, n: ^int, s: string) -> b
 }
 
 @(private = "file")
-utf8_char_len :: #force_inline proc "contextless" (b: u8) -> int {
-	switch b {
-	case 0x00 ..= 0x7F:
-		return 1
-	case 0xC2 ..= 0xDF:
-		return 2
-	case 0xE0 ..= 0xEF:
-		return 3
-	case 0xF0 ..= 0xF4:
-		return 4
-	}
-	return 0
-}
-
-@(private = "file")
 trim_trailing_partial_utf8 :: proc "contextless" (src: []u8, lo, hi, min_hi: int) -> int #no_bounds_check {
 	// Walk back at most 3 bytes from `hi` to find any multi-byte leader cut short by the scan cap.
 	k := hi
@@ -389,8 +374,9 @@ trim_trailing_partial_utf8 :: proc "contextless" (src: []u8, lo, hi, min_hi: int
 		k -= 1
 		back += 1
 		b := src[k]
-		if (b & 0xC0) != 0x80 {
-			need := utf8_char_len(b)
+		if !spell.is_continuation(b) {
+			// A lead byte no character starts with is left in, so the snippet is refused.
+			need := spell.lead_width(b) if b >= 0xC2 && b <= 0xF4 else 0
 			if need > 0 && k + need > hi && k >= min_hi {
 				return k
 			}

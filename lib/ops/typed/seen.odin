@@ -161,11 +161,8 @@ seen_start :: #force_inline proc "contextless" (h: ^Reader, f: ^Frame, m: ^Meta)
 seen_start_wide :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, m: ^Meta) -> bool {
 	context = h.ctx
 	need := int(wide_words(m)) * size_of(u64)
-	words, err := runtime.mem_alloc(need, align_of(u64), h.scratch)
-	if hook.took(err, raw_data(words), need) != nil || len(words) < need {
-		if raw_data(words) != nil {
-			runtime.mem_free_with_size(raw_data(words), len(words), h.scratch)
-		}
+	words, err := tape.alloc_exact(need, align_of(u64), h.scratch, true)
+	if err != nil {
 		return false
 	}
 	f.data = raw_data(words)
@@ -274,12 +271,9 @@ first_met :: proc(h: ^Reader, f: ^Frame, key_kind: Read_Kind, k: [2]u64) -> (met
 		stored := s
 		cloned: rawptr
 		if len(s) > 0 && uintptr(raw_data(s)) - uintptr(h.base) >= uintptr(h.len) {
-			buf, aerr := runtime.mem_alloc_non_zeroed(len(s), 1, h.scratch)
-			if hook.took(aerr, raw_data(buf), len(s)) != nil || len(buf) < len(s) {
-				if raw_data(buf) != nil {
-					runtime.mem_free_with_size(raw_data(buf), len(buf), h.scratch)
-				}
-				return false, aerr if aerr != nil else .Out_Of_Memory
+			buf, aerr := tape.alloc_exact(len(s), 1, h.scratch)
+			if aerr != nil {
+				return false, aerr
 			}
 			intrinsics.mem_copy_non_overlapping(raw_data(buf), raw_data(s), len(s))
 			stored = string(buf[:len(s)])

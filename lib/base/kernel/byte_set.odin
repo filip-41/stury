@@ -102,6 +102,10 @@ when !NO_SIMD {
 		U :: #simd[VECTOR_BYTES[T]]u8
 		when BUCKETS {
 			return simd.bit_and(lookup(T, t.low, simd.bit_and(w, U(0x0f))), lookup(T, t.high, simd.shr(w, U(4))))
+		} else when ODIN_ARCH == .arm64 {
+			// `low` and `high` form one 32-byte table: row `h` of the set sits at `h`, its upper half at `16 + h`.
+			index := simd.bit_or(simd.shr(w, U(4)), simd.bit_and(simd.shl(w, U(1)), U(0x10)))
+			return simd.bit_and(lookup32(t.low, t.high, index), simd.shl_masked(U(1), simd.bit_and(w, U(7))))
 		} else {
 			low := simd.bit_and(w, U(0x0f))
 			high := simd.shr(w, U(4))

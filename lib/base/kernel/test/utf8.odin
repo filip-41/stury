@@ -380,16 +380,14 @@ utf8_stop_after_a_quote :: proc(t: ^testing.T) {
 	}
 }
 
-// Checks `ascii_prefix` and `is_ascii_slice` across empty/nil slices, all lengths 1..35 and >64B,
+// Checks `ascii_prefix` across empty/nil slices, all lengths 1..35 and >64B,
 // full ASCII range (0x00..0x7F), single non-ASCII bytes at every offset, and multiple non-ASCII bytes.
 @(test)
-ascii_prefix_and_is_ascii_slice :: proc(t: ^testing.T) {
+ascii_prefix :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testing.expect_value(t, k.ascii_prefix(nil), 0)
-	testing.expect(t, k.is_ascii_slice(nil))
 	empty: []u8
 	testing.expect_value(t, k.ascii_prefix(empty), 0)
-	testing.expect(t, k.is_ascii_slice(empty))
 
 	lengths := [?]int{
 		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -403,14 +401,12 @@ ascii_prefix_and_is_ascii_slice :: proc(t: ^testing.T) {
 		}
 		s := buf[:n]
 		testing.expectf(t, k.ascii_prefix(s) == n, "all-ascii len=%d: got %d", n, k.ascii_prefix(s))
-		testing.expectf(t, k.is_ascii_slice(s), "all-ascii len=%d: is_ascii_slice false", n)
 
 		for pos in 0 ..< n {
 			saved := s[pos]
 			for bad in ([?]u8{0x80, 0xC3, 0xFF}) {
 				s[pos] = bad
 				testing.expectf(t, k.ascii_prefix(s) == pos, "len=%d pos=%d bad=0x%02x: got %d", n, pos, bad, k.ascii_prefix(s))
-				testing.expectf(t, !k.is_ascii_slice(s), "len=%d pos=%d bad=0x%02x: is_ascii_slice true", n, pos, bad)
 			}
 			// Second non-ASCII byte later must still return the first offset.
 			if pos + 5 < n {

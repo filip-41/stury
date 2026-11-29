@@ -65,16 +65,6 @@ open_keys_init :: #force_inline proc "contextless" (k: ^Open_Keys, room: []Open_
 	}
 }
 
-// Clears active state on `k` for reuse over a new `src`/`format`, keeping any already-grown buffer.
-open_keys_reset :: #force_inline proc "contextless" (k: ^Open_Keys, src: []u8, format: ^tape.Format) {
-	k.n = 0
-	k.depth = 0
-	k.repeat = NO_REPEAT
-	k.refused = nil
-	k.src = src
-	k.format = format
-}
-
 // Frees any heap buffer grown past `room`. Safe on zero-initialized `Open_Keys{}` and idempotent.
 open_keys_destroy :: #force_inline proc "contextless" (k: ^Open_Keys) {
 	if k.held > k.inline {

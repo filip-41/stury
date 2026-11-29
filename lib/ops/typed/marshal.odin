@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:time"
 import "stury:lib/base/spell"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // A typed write gives a value of the plan's type to a writer as tokens (or direct format bytes via `marshal_direct`),
@@ -69,25 +68,6 @@ resolve_marshal_plan :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^P
 	return plan, nil
 }
 
-// Invariant: `top^ <= cap_frames^`, and `grow_stack` expands `frames^` whenever `top^ == cap_frames^`.
-@(private = "file", require_results)
-push_write_frame :: #force_inline proc(frames: ^[^]Write_Frame, top, cap_frames: ^int, frame: Write_Frame, allocator: runtime.Allocator, err: ^tape.Error) -> bool #no_bounds_check {
-	if top^ == cap_frames^ {
-		if aerr := hook.grow_stack(frames, cap_frames, INLINE_FRAMES, allocator); aerr != nil {
-			err^ = aerr
-			return false
-		}
-	}
-	frames^[top^] = frame
-	top^ += 1
-	return true
-}
-
-@(private = "file")
-free_write_frames :: #force_inline proc(frames: [^]Write_Frame, cap_frames: int, allocator: runtime.Allocator) {
-	hook.free_stack(frames, cap_frames, INLINE_FRAMES, allocator)
-}
-
 // Writes the value `value` points at, of type `T`, by `plan` (or a plan made for `T` under `tag_key` and freed on
 // return when `plan` is nil), to `w` by `token`, one call each. Returns `werr` for the first error `token` or `tag`
 // returns (leaving the writer at a prefix), or `err` for a bad plan/value, a `Raw` member, a depth overflow
@@ -106,7 +86,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 	inline_frames: [INLINE_FRAMES]Write_Frame = ---
 	frames := raw_data(inline_frames[:])
 	sp, cap_frames := 0, INLINE_FRAMES
-	defer free_write_frames(frames, cap_frames, allocator)
+	defer free_frames(frames, cap_frames, allocator)
 	buf: [SCALAR_ROOM]u8 = ---
 	rec, at := intrinsics.ptr_offset(plan.root, -1), uintptr(value)
 	for {
@@ -128,7 +108,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Object, ""); werr != nil {
 				return
 			}
-			if !push_write_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Struct}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Struct}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Slice || rec.kind == .Dynamic || rec.kind == .Array:
@@ -139,7 +119,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Array, ""); werr != nil {
 				return
 			}
-			if !push_write_frame(&frames, &sp, &cap_frames, Write_Frame{rec, data, 0, n, .List}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, data, 0, n, .List}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Map:
@@ -149,7 +129,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Object, ""); werr != nil {
 				return
 			}
-			if !push_write_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, runtime.map_cap((^runtime.Raw_Map)(at)^), .Map}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, runtime.map_cap((^runtime.Raw_Map)(at)^), .Map}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Bit_Set:
@@ -159,7 +139,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Array, ""); werr != nil {
 				return
 			}
-			if !push_write_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Bits}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, int(m.count), .Bits}, allocator, &err) {
 				return
 			}
 		case:

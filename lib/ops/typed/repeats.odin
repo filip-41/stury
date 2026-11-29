@@ -3,6 +3,7 @@ package typed
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 
 // Target rollback and value release: frees read-owned allocations and restores pre-read target bytes on `.Last` key
 // repeats and on parallel-read aborts (`undo_target` and `.Direct` worker cleanup).
@@ -62,11 +63,8 @@ hold_pointee :: proc "contextless" (h: ^Reader, p: uintptr, size: int) -> bool {
 	if held_of(h, p, false) != nil {
 		return true
 	}
-	bytes, err := runtime.mem_alloc_non_zeroed(size, 1, h.scratch)
-	if hook.took(err, raw_data(bytes), size) != nil || len(bytes) < size {
-		if raw_data(bytes) != nil {
-			runtime.mem_free_with_size(raw_data(bytes), len(bytes), h.scratch)
-		}
+	bytes, err := tape.alloc_exact(size, 1, h.scratch)
+	if err != nil {
 		return false
 	}
 	if size > 0 {

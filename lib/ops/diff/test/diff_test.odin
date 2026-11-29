@@ -345,6 +345,85 @@ diff_bytes_vs_string_and_number_edges :: proc(t: ^testing.T) {
 	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "+Inf", 0, false)
 	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_a", MOCK_NUM_FAIL, true)
 	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_b", MOCK_NUM_FAIL, false)
+
+	// Same bytes compare equal without decoding, while spellings of one value still compare by value.
+	expect_num_eq(t, "1", 0, "1", 0, true)
+	expect_num_eq(t, "12", 0, "13", 0, false)
+	expect_num_eq(t, "1.0", 0, "1.0", 0, true)
+	expect_num_eq(t, "1e0", 0, "1e0", 0, true)
+	expect_num_eq(t, "1", 0, "1.0", 0, true)
+	expect_num_eq(t, "1", 0, "1e0", 0, true)
+	expect_num_eq(t, "1.0", 0, "1e0", 0, true)
+	expect_num_eq(t, "1.5", 0, "1e5", 0, false)
+	expect_num_eq(t, "100000000000000000001", 0, "100000000000000000001", 0, true)
+	expect_num_eq(t, "100000000000000000001", 0, "100000000000000000002", 0, false)
+	expect_num_eq(t, "1e999", 0, "1e999", 0, true)
+	expect_num_eq(t, "-1", 0, "-1", 0, true)
+	expect_num_eq(t, "Inf", 0, "Inf", 0, true)
+}
+
+// Equal scalar texts of every length around the eight-byte hash steps match as set members, and a change to any one
+// byte of a text is reported.
+@(test)
+diff_set_hashes_text_of_every_length :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	text_of :: proc(n: int, change_at: int) -> string {
+		buf := make([]u8, n, context.temp_allocator)
+		for i in 0 ..< n {
+			buf[i] = u8('a' + (i + n) % 26)
+		}
+		if change_at >= 0 && change_at < n {
+			buf[change_at] = '#'
+		}
+		return string(buf)
+	}
+	// `fail` spells the text as an undecodable number, which is hashed as its raw bytes.
+	array_doc :: proc(ds: ^Doc_Store, lengths: []int, reversed, fail: bool, change_len, change_at: int) {
+		r := doc_open(ds, .Array)
+		for k in 0 ..< len(lengths) {
+			n := lengths[len(lengths) - 1 - k] if reversed else lengths[k]
+			text := text_of(n, change_at if n == change_len else -1)
+			if fail {
+				doc_num(ds, text, MOCK_NUM_FAIL)
+			} else {
+				doc_str(ds, .Value, text)
+			}
+		}
+		doc_close(ds, r, len(lengths), .Array)
+		doc_finalize(ds)
+	}
+
+	lengths: [18]int
+	for i in 0 ..< len(lengths) {
+		lengths[i] = i
+	}
+	// Numbers cannot be empty.
+	for fail in ([2]bool{false, true}) {
+		set := lengths[1:] if fail else lengths[:]
+		a, b: Doc_Store
+		array_doc(&a, set, false, fail, -1, -1)
+		array_doc(&b, set, true, fail, -1, -1)
+		same, err := diff.diff_documents(&a.doc, &b.doc, {arrays = .Set}, alloc)
+		testing.expectf(t, err == nil && len(same.changes) == 0, "fail=%v: %d changes between equal sets", fail, len(same.changes))
+		diff.destroy_result(&same)
+		doc_store_destroy(&a)
+		doc_store_destroy(&b)
+
+		for n in set {
+			for at in 0 ..< n {
+				x, y: Doc_Store
+				array_doc(&x, set, false, fail, -1, -1)
+				array_doc(&y, set, true, fail, n, at)
+				r, e := diff.diff_documents(&x.doc, &y.doc, {arrays = .Set}, alloc)
+				testing.expectf(t, e == nil && len(r.changes) == 2, "fail=%v len %d byte %d: %d changes", fail, n, at, len(r.changes))
+				diff.destroy_result(&r)
+				doc_store_destroy(&x)
+				doc_store_destroy(&y)
+			}
+		}
+	}
 }
 
 @(test)

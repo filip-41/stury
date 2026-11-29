@@ -369,7 +369,7 @@ text_is_ascii :: proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) 
 		return true, true
 	}
 	s := node_text_token(doc, t, buf) or_return
-	return kernel.is_ascii_slice(transmute([]u8)s), true
+	return kernel.ascii_prefix(transmute([]u8)s) == len(s), true
 }
 
 // The string value of the markup element whose value is node `at` of `doc`: the text of each of the scalars in its

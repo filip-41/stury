@@ -60,7 +60,7 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 				n, number_ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
 				detail = store_integer(n, number_ok, text, m.key_kind, uintptr(&k))
 			}
-			free_held(h, held)
+			free_block(h, held, h.scratch)
 		}
 		if detail != .None {
 			return refuse_at(h, s, t, detail, token_start(h, t), h.sp, nil, key_span(h, t), true)
@@ -70,11 +70,11 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 	if f.seen != 0 {
 		err: runtime.Allocator_Error
 		if met, err = first_met(h, f, m.key_kind, k); err != nil {
-			free_owned(h, owned)
+			free_block(h, owned, h.allocator)
 			return refuse_memory(h, s, t)
 		}
 		if met && .First in h.flags {
-			free_owned(h, owned)
+			free_block(h, owned, h.allocator)
 			return s, .Skip
 		}
 	}
@@ -84,12 +84,9 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 			runtime.mem_free_with_size(raw_data(h.zero), len(h.zero), h.scratch)
 			h.zero = nil
 		}
-		zero, err := runtime.mem_alloc(need_zero, 16, h.scratch)
-		if hook.took(err, raw_data(zero), need_zero) != nil || len(zero) < need_zero {
-			if raw_data(zero) != nil {
-				runtime.mem_free_with_size(raw_data(zero), len(zero), h.scratch)
-			}
-			free_owned(h, owned)
+		zero, err := tape.alloc_exact(need_zero, 16, h.scratch, true)
+		if err != nil {
+			free_block(h, owned, h.allocator)
 			return refuse_memory(h, s, t)
 		}
 		h.zero = zero
@@ -103,11 +100,11 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 	_, slot, inserted, err := runtime.__dynamic_map_entry(raw, m.map_info, &k, raw_data(h.zero))
 	raw.allocator = held
 	if err != nil || slot == nil {
-		free_owned(h, owned)
+		free_block(h, owned, h.allocator)
 		return refuse_memory(h, s, t)
 	}
 	if !inserted {
-		free_owned(h, owned)
+		free_block(h, owned, h.allocator)
 		if .First in h.flags && f.seen == 0 {
 			return s, .Skip
 		}
@@ -188,6 +185,25 @@ grow_list :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: t
 	f.data = raw_data(bytes)
 	data = u64(uintptr(f.data))
 	return {data + wide * stride, s.b, data + n * stride}, .Next, true
+}
+
+// Invariant: `top^ <= cap_frames^`, and `grow_stack` expands `frames^` whenever `top^ == cap_frames^`.
+@(private, require_results)
+push_frame :: #force_inline proc(frames: ^[^]$F, top, cap_frames: ^int, frame: F, allocator: runtime.Allocator, err: ^tape.Error) -> bool #no_bounds_check {
+	if top^ == cap_frames^ {
+		if aerr := hook.grow_stack(frames, cap_frames, INLINE_FRAMES, allocator); aerr != nil {
+			err^ = aerr
+			return false
+		}
+	}
+	frames^[top^] = frame
+	top^ += 1
+	return true
+}
+
+@(private)
+free_frames :: #force_inline proc(frames: [^]$F, cap_frames: int, allocator: runtime.Allocator) {
+	hook.free_stack(frames, cap_frames, INLINE_FRAMES, allocator)
 }
 
 // Doubles the frames the read holds through the read's scratch allocator, false when memory is refused.
@@ -621,11 +637,8 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 		}
 		if (^rawptr)(dest)^ == nil {
 			need := max(int(m.size), 1)
-			block, err := runtime.mem_alloc(need, int(m.align), h.allocator)
-			if hook.took(err, raw_data(block), need) != nil || len(block) < need {
-				if raw_data(block) != nil {
-					runtime.mem_free_with_size(raw_data(block), len(block), h.allocator)
-				}
+			block, err := tape.alloc_exact(need, int(m.align), h.allocator, true)
+			if err != nil {
 				return refuse_memory(h, s, t)
 			}
 			(^rawptr)(dest)^ = raw_data(block)

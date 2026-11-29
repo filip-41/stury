@@ -168,22 +168,9 @@ run_out :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, op
 out_start :: proc(out: ^Out, allocator: runtime.Allocator, sink: io.Writer, hint: int) -> runtime.Allocator_Error {
 	out^ = {sink = sink, allocator = allocator}
 	size := SINK_BYTES if sink.procedure != nil else max(hint, ROOM_MAX)
-	raw := alloc_bytes(size, 1, allocator) or_return
+	raw := tape.alloc_exact(size, 1, allocator) or_return
 	out.buf, out.size = raw_data(raw), size
 	return nil
-}
-
-// Allocates `size` unzeroed bytes, returning `.Out_Of_Memory` on short or nil return.
-@(private, require_results)
-alloc_bytes :: proc(size, align: int, allocator: runtime.Allocator) -> ([]u8, runtime.Allocator_Error) {
-	raw, err := runtime.mem_alloc_non_zeroed(size, align, allocator)
-	if err == nil && (raw_data(raw) == nil || len(raw) < size) {
-		if raw_data(raw) != nil {
-			runtime.mem_free_with_size(raw_data(raw), len(raw), allocator)
-		}
-		return nil, .Out_Of_Memory
-	}
-	return raw, err
 }
 
 // Reserves at least `n` bytes (`n <= ROOM_MAX`) at the cursor. Invariant: `out.buf != nil && out.size >= ROOM_MAX`.

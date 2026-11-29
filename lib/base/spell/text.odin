@@ -16,30 +16,20 @@ Fault_Kind :: enum u8 {
 	Refused, // a value a typed read's type does not take, which its detail names
 }
 
-// Scans one UTF-8 character or maximal ill-formed subpart starting at `p`, where `p < end` and `p[0] >= 0x80`.
-// Returns one past the character with `.None`, `end` with `.Truncated` when the text ends inside a valid prefix, or
-// one past the maximal subpart with `.Bad_Char`.
+// `kernel.utf8_step` with its outcome as a `Fault_Kind`: `.None`, `.Truncated` or `.Bad_Char`.
 @(private = "file", require_results)
 utf8_scan_one :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: Fault_Kind) {
-	c := p[0]
-	if c < 0xc2 || c > 0xf4 {
-		return p[1:], .Bad_Char
+	step: kernel.Utf8_Step
+	q, step = kernel.utf8_step(p, end)
+	switch step {
+	case .Ok:
+		return q, .None
+	case .Truncated:
+		return q, .Truncated
+	case .Ill:
+		return q, .Bad_Char
 	}
-	need := 2 if c < 0xe0 else 3 if c < 0xf0 else 4
-	for i in 1 ..< need {
-		if p[i:] >= end {
-			return end, .Truncated
-		}
-		b := p[i]
-		bad := b & 0xc0 != 0x80
-		if i == 1 {
-			bad ||= c == 0xe0 && b < 0xa0 || c == 0xed && b > 0x9f || c == 0xf0 && b < 0x90 || c == 0xf4 && b > 0x8f
-		}
-		if bad {
-			return p[i:], .Bad_Char
-		}
-	}
-	return p[need:], .None
+	return
 }
 
 // One past the UTF-8 character whose lead is at `p`, where `p < end` and `p[0] >= 0x80`, or `p` with `.Bad_Char` for a

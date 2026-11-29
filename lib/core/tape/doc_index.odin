@@ -715,10 +715,16 @@ table_size :: #force_inline proc "contextless" (count: int) -> int {
 	return int(size)
 }
 
-// Allocates at least `size` non-zeroed bytes aligned to `align`, treating a nil or short block as `.Out_Of_Memory`.
-@(private, require_results)
-alloc_exact :: proc(size, align: int, allocator: runtime.Allocator) -> ([]u8, runtime.Allocator_Error) {
-	raw, err := runtime.mem_alloc_non_zeroed(size, align, allocator)
+// Allocates at least `size` bytes aligned to `align`, zeroed when `zero`, treating a nil or short block as `.Out_Of_Memory`.
+@(require_results)
+alloc_exact :: #force_inline proc(size, align: int, allocator: runtime.Allocator, zero := false) -> ([]u8, runtime.Allocator_Error) {
+	raw: []u8
+	err: runtime.Allocator_Error
+	if zero {
+		raw, err = runtime.mem_alloc(size, align, allocator)
+	} else {
+		raw, err = runtime.mem_alloc_non_zeroed(size, align, allocator)
+	}
 	if err != nil || len(raw) < size || size > 0 && raw_data(raw) == nil {
 		runtime.mem_free_bytes(raw, allocator)
 		return nil, err if err != nil else .Out_Of_Memory

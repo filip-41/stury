@@ -225,8 +225,25 @@ decimal_equal :: proc "contextless" (a, b: string) -> bool {
 	return an == bn && ad == bd
 }
 
+// Whether number nodes `a` and `b` spell one digit-led value in the same bytes of one text format, so they are equal
+// with no decoding. A leading digit rules out `nan`, whose spelling alone does not make two NaNs equal.
+// Invariant: `a` and `b` are valid indices in `d.docs[0].nodes` and `d.docs[1].nodes`.
+@(private = "file", require_results)
+same_digit_text :: #force_inline proc "contextless" (d: ^Differ, a, b: tape.Node_Index) -> bool #no_bounds_check {
+	da, db := d.docs[0], d.docs[1]
+	ta, tb := da.nodes[a], db.nodes[b]
+	if da.format == nil || da.format != db.format || ta.n != tb.n || ta.spelling != tb.spelling || ta.n == 0 || .Binary in da.format.caps {
+		return false
+	}
+	xa, xb := tape.span_bytes(da, ta.lo, ta.n), tape.span_bytes(db, tb.lo, tb.n)
+	return len(xa) == len(xb) && len(xa) > 0 && xa[0] - '0' < 10 && string(xa) == string(xb)
+}
+
 @(private, require_results)
 numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
+	if same_digit_text(d, a, b) {
+		return true
+	}
 	va := node_num(d.docs[0], a, d.scratch)
 	vb := node_num(d.docs[1], b, d.scratch)
 	if va.kind == .Float && math.is_nan(va.f) || vb.kind == .Float && math.is_nan(vb.f) {

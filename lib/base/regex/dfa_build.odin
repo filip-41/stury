@@ -18,6 +18,10 @@ DFA_MAX_STATES :: 1024
 @(private = "file")
 DFA_MAX_TABLE :: 1 << 18 // entries of the table, its rows times their stride
 
+// Set on an entry of a `first` or `last` table while it is built, as an offset. The automaton keeps it as FIRST_ENDS.
+@(private = "file")
+BUILD_FIRST_ENDS :: u32(1) << 31
+
 // The states found so far. `ids` maps each state's key, its threads followed by the class before them, to its row.
 // `sets` holds the keys and `table` the transitions.
 @(private = "file")
@@ -117,21 +121,21 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 		return nil
 	}
 	d^ = {
-		table     = slice.clone(st.table[:]),
+		table     = absolute_table(st.table[:]),
 		stride    = stride,
-		starts    = starts,
 		ascii     = alphabet.ascii,
 		bounds    = slice.clone(alphabet.bounds),
 		symbols   = slice.clone(alphabet.symbols),
 		classes   = slice.clone(alphabet.classes),
 		final     = alphabet.final,
-		start_end = start_end,
 		head      = re.head,
 		anchored  = b.restart_dies,
 	}
+	d.starts, d.start_end = absolute_rows(d.table, starts), absolute_row(d.table, start_end)
 	if has_first {
-		d.first, d.first_starts, d.first_end = slice.clone(first.table[:]), first_starts, first_end
-		d.last, d.last_starts = slice.clone(last.table[:]), last_starts
+		d.first, d.last = absolute_table(first.table[:]), absolute_table(last.table[:])
+		d.first_starts, d.first_end = absolute_rows(d.first, first_starts), absolute_row(d.first, first_end)
+		d.last_starts = absolute_rows(d.last, last_starts)
 	}
 	// When `head` gives no first byte there is nothing to skip to, so no row is a start row and the search does not
 	// check for a skip at each byte.
@@ -174,6 +178,35 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 		d.safe_left = compute_safe_left(d)
 	}
 	return d
+}
+
+// Returns `rows`' entries as the addresses of the rows they name, in a table of its own. An entry with FIRST_ENDS
+// keeps it as the address's low bit.
+@(private = "file")
+absolute_table :: proc(rows: []u32) -> []uintptr {
+	table, err := make([]uintptr, len(rows))
+	if err != nil {
+		return nil
+	}
+	base := uintptr(raw_data(table))
+	for e, i in rows {
+		table[i] = base + uintptr(e &~ BUILD_FIRST_ENDS) * size_of(uintptr) | uintptr(e >> 31)
+	}
+	return table
+}
+
+// Returns the address in `table` of the row at offset `row`, 0 for the offset 0 of a boundary that is not known.
+@(private = "file")
+absolute_row :: proc(table: []uintptr, row: u32) -> uintptr {
+	return uintptr(raw_data(table)) + uintptr(row) * size_of(uintptr) if row > 0 else 0
+}
+
+@(private = "file")
+absolute_rows :: proc(table: []uintptr, rows: [CLASSES]u32) -> (abs: [CLASSES]uintptr) {
+	for row, c in rows {
+		abs[c] = uintptr(raw_data(table)) + uintptr(row) * size_of(uintptr)
+	}
+	return abs
 }
 
 // Largest `left <= max(i32)` for which `retries_bounded(d, left, MAX_RETRIES)` holds, or -1 if none.
@@ -258,7 +291,7 @@ build_rows :: proc(
 		starts[c] = first_row(b, &st, {start}, c, false) or_return
 	}
 	start_end = u32(len(st.table))
-	matched_row := FIRST_ENDS if first else MATCHED * stride
+	matched_row := BUILD_FIRST_ENDS if first else MATCHED * stride
 	bucket := make([dynamic]u32)
 	reached: [CLASSES][dynamic]u32
 	for k := 0; k < len(st.sets); k += 1 {
@@ -288,7 +321,7 @@ build_rows :: proc(
 				sort_runs(bucket[:])
 			}
 			target := first_row(b, &st, bucket[:], c, now_ended) or_return
-			st.table[at + col] = target | (FIRST_ENDS if matched[c] else 0)
+			st.table[at + col] = target | (BUILD_FIRST_ENDS if matched[c] else 0)
 		}
 		st.table[at + a.syms + 1] = matched_row if matched[EDGE] else DEAD
 	}
@@ -497,9 +530,9 @@ build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u
 				}
 			}
 			target := last_row(b, &st, bucket[:], c) or_return
-			st.table[at + col] = target | (FIRST_ENDS if starts_here[c] else 0)
+			st.table[at + col] = target | (BUILD_FIRST_ENDS if starts_here[c] else 0)
 		}
-		st.table[at + a.syms + 1] = FIRST_ENDS if starts_here[EDGE] else DEAD
+		st.table[at + a.syms + 1] = BUILD_FIRST_ENDS if starts_here[EDGE] else DEAD
 	}
 	return st, starts, true
 }

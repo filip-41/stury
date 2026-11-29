@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:slice"
 import "stury:lib/core/tape"
 
 // Binary-family composer (CBOR, MessagePack, and compatible binary wire formats).
@@ -539,49 +540,20 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 	return nil
 }
 
-// In-place O(N log N) heapsort over encoded map `(key, value)` byte ranges.
+// Orders encoded map `(key, value)` byte ranges by their keys, shortest first when `length_first`.
 @(private = "file")
-sort_encoded_pairs :: proc "contextless" (entries: []Sorted_Pair, buf: []u8, length_first: bool) {
-	less :: proc "contextless" (a, b: Sorted_Pair, buf: []u8, length_first: bool) -> bool {
-		ka := buf[a.lo:a.mid]
-		kb := buf[b.lo:b.mid]
-		if length_first && len(ka) != len(kb) {
+sort_encoded_pairs :: proc(entries: []Sorted_Pair, buf: []u8, length_first: bool) {
+	Keys :: struct {
+		buf:          []u8,
+		length_first: bool,
+	}
+	keys := Keys{buf, length_first}
+	slice.sort_by_with_data(entries, proc(a, b: Sorted_Pair, user_data: rawptr) -> bool {
+		keys := (^Keys)(user_data)
+		ka, kb := keys.buf[a.lo:a.mid], keys.buf[b.lo:b.mid]
+		if keys.length_first && len(ka) != len(kb) {
 			return len(ka) < len(kb)
 		}
-		m := min(len(ka), len(kb))
-		for i in 0 ..< m {
-			if ka[i] != kb[i] {
-				return ka[i] < kb[i]
-			}
-		}
-		return len(ka) < len(kb)
-	}
-	sift_down :: proc "contextless" (entries: []Sorted_Pair, start, end: int, buf: []u8, length_first: bool) {
-		root := start
-		for {
-			child := root * 2 + 1
-			if child >= end {
-				break
-			}
-			if child + 1 < end && less(entries[child], entries[child + 1], buf, length_first) {
-				child += 1
-			}
-			if !less(entries[root], entries[child], buf, length_first) {
-				break
-			}
-			entries[root], entries[child] = entries[child], entries[root]
-			root = child
-		}
-	}
-	n := len(entries)
-	if n < 2 {
-		return
-	}
-	for start := n / 2 - 1; start >= 0; start -= 1 {
-		sift_down(entries, start, n, buf, length_first)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		entries[0], entries[end] = entries[end], entries[0]
-		sift_down(entries, 0, end, buf, length_first)
-	}
+		return string(ka) < string(kb)
+	}, &keys)
 }

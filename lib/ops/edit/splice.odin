@@ -626,11 +626,7 @@ alloc_exact_uninit :: proc($T: typeid, count: int, allocator: runtime.Allocator)
 			return nil, .Out_Of_Memory
 		}
 	}
-	need := count * size_of(T)
-	raw := runtime.mem_alloc_non_zeroed(need, align_of(T), allocator) or_return
-	if len(raw) < need || (need > 0 && raw_data(raw) == nil) {
-		return nil, .Out_Of_Memory
-	}
+	raw := tape.alloc_exact(count * size_of(T), align_of(T), allocator) or_return
 	return ([^]T)(raw_data(raw))[:count], nil
 }
 

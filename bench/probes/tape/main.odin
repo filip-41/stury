@@ -10,6 +10,7 @@ SMALL_OBJ_COUNT :: 256
 SMALL_KEYS :: 8
 WIDE_KEYS :: 64
 ARRAY_LEN :: 512
+FLAT_LEN :: 2048
 TABULAR_ROWS :: 256
 TABULAR_COLS :: 16
 PLACE_OFFS :: 512
@@ -72,6 +73,11 @@ Probe_Data :: struct {
 	arr_nodes:    [dynamic]tape.Node,
 	arr_doc:      tape.Document,
 	arr_idx:      tape.Doc_Index,
+
+	// Root array of 2048 scalar numbers, unindexed.
+	flat_src:     [dynamic]u8,
+	flat_nodes:   [dynamic]tape.Node,
+	flat_doc:     tape.Document,
 
 	// Tabular (CSV-style) document: 256 rows x 16 columns with slotted header index.
 	tab_src:      [dynamic]u8,
@@ -156,6 +162,16 @@ bench_element_array_indexed :: proc(d: ^Probe_Data) -> u64 {
 	for i in 0 ..< ARRAY_LEN {
 		idx := (i * 37) % ARRAY_LEN
 		node, p := tape.element(r, tape.ROOT, idx)
+		sum = sum * 31 + u64(node) + u64(p)
+	}
+	return sum
+}
+
+bench_element_flat_array :: proc(d: ^Probe_Data) -> u64 {
+	r := tape.Reader{&d.flat_doc, nil}
+	sum: u64
+	for i in 0 ..< 256 {
+		node, p := tape.element(r, tape.ROOT, (i * 977) & (FLAT_LEN - 1))
 		sum = sum * 31 + u64(node) + u64(p)
 	}
 	return sum
@@ -325,6 +341,8 @@ main :: proc() {
 		delete(d.wide_nodes)
 		delete(d.arr_src)
 		delete(d.arr_nodes)
+		delete(d.flat_src)
+		delete(d.flat_nodes)
 		delete(d.tab_src)
 		delete(d.tab_nodes)
 		delete(d.build_src)
@@ -342,6 +360,14 @@ main :: proc() {
 		free(d)
 		free_all(context.temp_allocator)
 	}
+
+	append(&d.flat_nodes, tape.Node{kind = .Array, spelling = u16(FLAT_LEN)})
+	for _ in 0 ..< FLAT_LEN {
+		lo, n := append_bytes(&d.flat_src, "12345")
+		append(&d.flat_nodes, tape.Node{lo = lo, n = n, kind = .Number, role = .Value})
+	}
+	d.flat_nodes[0].n = u32(len(d.flat_nodes))
+	d.flat_doc = tape.Document{src = d.flat_src[:], nodes = d.flat_nodes[:], format = &MOCK_FMT}
 
 	// 1. Small objects document: root array of 256 objects, each with 8 keys (mix of string and number values).
 	d.small_keys = {"id", "name", "role", "status", "count", "score", "region", "timestamp"}
@@ -532,6 +558,7 @@ main :: proc() {
 	bench.run_with("member_wide_indexed", len(d.wide_src) * 8, d, bench_member_wide_indexed)
 	bench.run_with("member_tabular_row", len(d.tab_src), d, bench_member_tabular_row)
 	bench.run_with("element_array_indexed", len(d.arr_src), d, bench_element_array_indexed)
+	bench.run_with("element_flat_array", len(d.flat_src), d, bench_element_flat_array)
 	bench.run_with("children_array_iter", len(d.arr_src), d, bench_children_array_iter)
 	bench.run_with("children_object_iter", len(d.small_src), d, bench_children_object_iter)
 	bench.run_with("children_object_idx", len(d.small_src), d, bench_children_object_idx)

@@ -1,6 +1,8 @@
 package edit_test
 
 import "base:runtime"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -313,6 +315,56 @@ overlay_container_deltas_renames_reorders_and_base_ref :: proc(t: ^testing.T) {
 		_, _, exists := edit.lookup_member(&ov, rh, "ghost")
 		testing.expect(t, !exists)
 		testing.expect(t, edit.del_path(&ov, {}) != nil)
+	}
+}
+
+// Deltas of up to eight, exactly eight and nine or more deleted and renamed keys give one answer.
+@(test)
+overlay_effective_members_wide_delta_lookup :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	MEMBERS :: 24
+	sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< MEMBERS {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, "\"k%d\":%d", i, i)
+	}
+	strings.write_byte(&sb, '}')
+	doc, err := mj_build(sb.buf[:], alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	// `deleted` keys from the front are deleted, then `renamed` keys after them are renamed to `r<i>`.
+	for counts in ([?][2]int{{7, 0}, {0, 7}, {8, 0}, {0, 8}, {4, 4}, {9, 0}, {0, 9}, {5, 4}, {4, 5}, {MEMBERS, 0}, {12, 12}}) {
+		deleted, renamed := counts[0], counts[1]
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		for i in 0 ..< deleted {
+			testing.expect(t, edit.del_member(&ov, rh, fmt.tprintf("k%d", i)) == nil)
+		}
+		for i in deleted ..< deleted + renamed {
+			testing.expect(t, edit.rename_member(&ov, rh, fmt.tprintf("k%d", i), fmt.tprintf("r%d", i)) == nil)
+		}
+
+		ms, oks, merr := edit.effective_members(&ov, rh, alloc)
+		testing.expect(t, merr == nil)
+		defer edit.destroy_effective_members(ms, oks, alloc)
+		testing.expectf(t, len(ms) == MEMBERS - deleted, "deleted %d renamed %d: %d members", deleted, renamed, len(ms))
+		for m, k in ms {
+			i := deleted + k
+			if i >= MEMBERS {
+				break
+			}
+			want := fmt.tprintf("r%d", i) if i < deleted + renamed else fmt.tprintf("k%d", i)
+			testing.expectf(t, m.key == want && m.renamed == (i < deleted + renamed), "deleted %d renamed %d: member %d is %q", deleted, renamed, k, m.key)
+		}
 	}
 }
 

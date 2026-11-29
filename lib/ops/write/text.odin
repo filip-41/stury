@@ -110,7 +110,7 @@ bytes_base64 :: proc(w: ^Tree, at: tape.Node_Index) -> (s: string, ok: bool) {
 scratch_grow :: #force_no_inline proc(w: ^Tree, room: int) -> bool {
 	doubled := 2 * len(w.scratch) if len(w.scratch) <= max(int) / 2 else max(int)
 	size := max(room, doubled, 256)
-	raw, err := alloc_bytes(size, 1, w.allocator)
+	raw, err := tape.alloc_exact(size, 1, w.allocator)
 	if err != nil {
 		w.err = err
 		return false

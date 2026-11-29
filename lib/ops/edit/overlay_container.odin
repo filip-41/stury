@@ -1019,6 +1019,32 @@ effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocat
 	return out, nil
 }
 
+// A delta of more than this many deleted and renamed keys is looked up by a map, not by a scan per base member.
+@(private = "file")
+DELTA_SCAN_MAX :: 8
+
+@(private = "file")
+DELTA_NONE :: -1
+@(private = "file")
+DELTA_DELETED :: -2
+
+// Maps each key `d` deletes to `DELTA_DELETED` and each key it renames to the index of its first rename, as
+// `base_delta_status` answers for an object, or nil for a delta small enough to scan.
+@(private = "file", require_results)
+delta_key_index :: proc(d: ^Container_Delta, allocator: runtime.Allocator) -> (index: map[string]int, err: runtime.Allocator_Error) {
+	if d == nil || len(d.deleted_keys) + len(d.renamed_members) <= DELTA_SCAN_MAX {
+		return nil, nil
+	}
+	index = make(map[string]int, len(d.deleted_keys) + len(d.renamed_members), allocator) or_return
+	#reverse for r, i in d.renamed_members {
+		index[r.old_key] = i
+	}
+	for key in d.deleted_keys {
+		index[key] = DELTA_DELETED
+	}
+	return
+}
+
 @(require_results)
 effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: []string, err: runtime.Allocator_Error) {
 	n, ok := get_node(ov, obj)
@@ -1047,6 +1073,8 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 		delete(dec_keys)
 	}
 	d := n.delta
+	delta_keys := delta_key_index(d, allocator) or_return
+	defer delete(delta_keys)
 	c, p, cerr := tape.children(tape.Reader{doc = ov.base}, node_base_container(n), allocator)
 	if cerr != nil {
 		return nil, nil, cerr
@@ -1072,8 +1100,17 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 					return nil, nil, aerr
 				}
 			}
-			is_del, ren_to, is_ren := base_delta_status(d, tk.text, 0, true)
-			append(&base_list, Base_Entry{ren_to if is_ren else tk.text, kn, vn, is_del, is_ren}) or_return
+			is_del, is_ren: bool
+			ren_key: string
+			if delta_keys != nil {
+				code := delta_keys[tk.text] or_else DELTA_NONE
+				is_del = code == DELTA_DELETED
+				is_ren = code >= 0
+				ren_key = d.renamed_members[code].new_key if is_ren else ""
+			} else {
+				is_del, ren_key, is_ren = base_delta_status(d, tk.text, 0, true)
+			}
+			append(&base_list, Base_Entry{ren_key if is_ren else tk.text, kn, vn, is_del, is_ren}) or_return
 		}
 	}
 	deleted := make_deleted_flags(base_list[:], allocator) or_return
