@@ -4,9 +4,9 @@ export ODIN
 endif
 
 UV ?= uv
-RUNNER := $(UV) run --project test stury-test
-BENCH := $(UV) run --project bench stury-bench
-TOOLS := $(UV) run --project tools stury-tools
+RUNNER := $(UV) run --frozen --project test stury-test
+BENCH := $(UV) run --frozen --project bench stury-bench
+TOOLS := $(UV) run --frozen --project tools stury-tools
 GEN_CHECK := $(TOOLS) gen --check
 
 P ?=

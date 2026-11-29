@@ -52,7 +52,7 @@ uri_resolve :: proc(base, ref: string, allocator := context.allocator) -> string
 	return strings.concatenate({
 		scheme_low, ":" if t.has_scheme else "", "//" if t.has_authority else "",
 		authority[:host_idx], host_low, clean_path,
-		"?" if t.has_query else "", norm_query, "#" if t.fragment != "" else "", norm_frag,
+		"?" if t.has_query else "", norm_query, "#" if t.has_fragment else "", norm_frag,
 	}, allocator)
 }
 

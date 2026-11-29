@@ -5,21 +5,14 @@ import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
 
+// JSON Schema string formats validated by `format_valid`.
 String_Format :: enum u8 {
 	None, Date_Time, Date, Time, Duration, Email, Idn_Email, Hostname, Idn_Hostname,
 	Ipv4, Ipv6, Uri, Uri_Reference, Iri, Iri_Reference, Uri_Template, Uuid,
 	Json_Pointer, Relative_Json_Pointer, Regex,
 }
 
-@(rodata)
-FORMAT_NAMES := [String_Format]string {
-	.None = "", .Date_Time = "date-time", .Date = "date", .Time = "time", .Duration = "duration",
-	.Email = "email", .Idn_Email = "idn-email", .Hostname = "hostname", .Idn_Hostname = "idn-hostname",
-	.Ipv4 = "ipv4", .Ipv6 = "ipv6", .Uri = "uri", .Uri_Reference = "uri-reference",
-	.Iri = "iri", .Iri_Reference = "iri-reference", .Uri_Template = "uri-template", .Uuid = "uuid",
-	.Json_Pointer = "json-pointer", .Relative_Json_Pointer = "relative-json-pointer", .Regex = "regex",
-}
-
+// ECMA-262 regular expressions for the 7 regex-expressible formats, used when writing schemas.
 @(rodata)
 FORMAT_PATTERNS := #partial [String_Format]string {
 	.Date                  = `^(?:\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8]))|(?:\d\d(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)$`,
@@ -31,48 +24,105 @@ FORMAT_PATTERNS := #partial [String_Format]string {
 	.Relative_Json_Pointer = `^(?:0|[1-9]\d*)(?:[+-](?:0|[1-9]\d*))?(?:#|(?:/(?:[^~/]|~[01])*)*)$`,
 }
 
+// Maps a JSON Schema `format` keyword string to its `String_Format`, or `.None` if unknown.
+@(require_results)
 format_of :: proc "contextless" (name: string) -> String_Format {
-	for f in String_Format.Date_Time ..= String_Format.Regex {
-		if FORMAT_NAMES[f] == name { return f }
+	switch name {
+	case "date-time":             return .Date_Time
+	case "date":                  return .Date
+	case "time":                  return .Time
+	case "duration":              return .Duration
+	case "email":                 return .Email
+	case "idn-email":             return .Idn_Email
+	case "hostname":              return .Hostname
+	case "idn-hostname":          return .Idn_Hostname
+	case "ipv4":                  return .Ipv4
+	case "ipv6":                  return .Ipv6
+	case "uri":                   return .Uri
+	case "uri-reference":         return .Uri_Reference
+	case "iri":                   return .Iri
+	case "iri-reference":         return .Iri_Reference
+	case "uri-template":          return .Uri_Template
+	case "uuid":                  return .Uuid
+	case "json-pointer":          return .Json_Pointer
+	case "relative-json-pointer": return .Relative_Json_Pointer
+	case "regex":                 return .Regex
 	}
 	return .None
 }
 
-format_valid :: proc(f: String_Format, s: string, scratch := context.allocator) -> bool {
-	switch f {
-	case .None:                  return true
-	case .Date_Time:             return spell.is_date_time(s)
-	case .Date:                  return spell.is_full_date(s)
-	case .Time:                  return spell.is_full_time(s)
-	case .Duration:              return duration_valid(s)
-	case .Email:                 return mailbox_valid(s, false)
-	case .Idn_Email:             return mailbox_valid(s, true)
-	case .Hostname:              return domain_valid(s, false)
-	case .Idn_Hostname:          return domain_valid(s, true)
-	case .Ipv4:                  return ipv4_valid(s)
-	case .Ipv6:                  return ipv6_valid(s)
-	case .Uri:                   return uri_valid(s, false, false)
-	case .Uri_Reference:         return uri_valid(s, false, true)
-	case .Iri:                   return uri_valid(s, true, false)
-	case .Iri_Reference:         return uri_valid(s, true, true)
-	case .Uri_Template:          return template_valid(s)
-	case .Uuid:                  return uuid_valid(s)
-	case .Json_Pointer:          return pointer_valid(s)
-	case .Relative_Json_Pointer: return relative_pointer_valid(s)
-	case .Regex:                 return regex.refusal(s, .Ecma, {}, mem.nil_allocator(), scratch).kind == .None
-	}
-	return true
+// Validates `s` against `fmt`. `scratch` is used only for `.Regex`; all other formats allocate nothing.
+@(require_results)
+format_valid :: proc(fmt: String_Format, s: string, scratch := context.allocator) -> bool {
+	ok, _ := format_valid_ex(fmt, s, scratch)
+	return ok
 }
 
-@(private)
+// Validates `s` against `fmt`, distinguishing allocator failure (`oom`) on `.Regex` from invalid syntax.
+@(private, require_results)
+format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.allocator) -> (ok, oom: bool) {
+	switch fmt {
+	case .None:                  return true, false
+	case .Date_Time:             return spell.is_date_time(s), false
+	case .Date:                  return spell.is_full_date(s), false
+	case .Time:                  return spell.is_full_time(s), false
+	case .Duration:              return duration_valid(s), false
+	case .Email:                 return mailbox_valid(s, false), false
+	case .Idn_Email:             return mailbox_valid(s, true), false
+	case .Hostname:              return domain_valid(s, false), false
+	case .Idn_Hostname:          return domain_valid(s, true), false
+	case .Ipv4:                  return ipv4_valid(s), false
+	case .Ipv6:                  return ipv6_valid(s), false
+	case .Uri:                   return uri_valid(s, false, false), false
+	case .Uri_Reference:         return uri_valid(s, false, true), false
+	case .Iri:                   return uri_valid(s, true, false), false
+	case .Iri_Reference:         return uri_valid(s, true, true), false
+	case .Uri_Template:          return template_valid(s), false
+	case .Uuid:                  return uuid_valid(s), false
+	case .Json_Pointer:          return pointer_valid(s), false
+	case .Relative_Json_Pointer: return relative_pointer_valid(s), false
+	case .Regex:
+		// `regex.refusal` clones `err.message` from its first allocator, except on OOM where it
+		// may return the static literal `MEMORY_OUT.message`. Track allocations so we never leak
+		// on partial OOM and never free the static literal.
+		Msg_Alloc :: struct {
+			inner: mem.Allocator,
+			ptr:   rawptr,
+		}
+		msg_proc :: proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, align: int,
+			old: rawptr,
+			old_size: int,
+			loc := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			m := (^Msg_Alloc)(data)
+			if m.inner.procedure == nil { return nil, .Out_Of_Memory }
+			res, aerr := m.inner.procedure(m.inner.data, mode, size, align, old, old_size, loc)
+			if aerr == nil && len(res) > 0 { m.ptr = raw_data(res) }
+			return res, aerr
+		}
+		msg := Msg_Alloc{inner = scratch}
+		err := regex.refusal(s, .Ecma, {}, mem.Allocator{msg_proc, &msg}, scratch)
+		if msg.ptr != nil && raw_data(err.message) == msg.ptr { delete(err.message, scratch) }
+		return err.kind == .None, err.kind == .Memory
+	}
+	return false, false
+}
+
+@(private, require_results)
 digits :: proc "contextless" (s: string) -> int {
 	n := 0
 	for n < len(s) && s[n] >= '0' && s[n] <= '9' { n += 1 }
 	return n
 }
 
-@(private)
-decimal_u64 :: proc "contextless" (s: string) -> (int, bool) {
+@(private, require_results)
+decimal_u64 :: proc "contextless" (s: string) -> (u64, bool) {
 	if len(s) == 0 { return 0, false }
 	n: u64
 	for c in transmute([]u8)s {
@@ -80,16 +130,17 @@ decimal_u64 :: proc "contextless" (s: string) -> (int, bool) {
 		n = n * 10 + u64(c - '0')
 		if n > 1 << 40 { return 0, false }
 	}
-	return int(n), true
+	return n, true
 }
 
-@(private)
+@(private, require_results)
 all_hex :: proc "contextless" (s: string) -> bool {
 	for c in transmute([]u8)s { if spell.HEX_NIBBLE[c] > 15 { return false } }
 	return s != ""
 }
 
-@(private)
+// RFC 3339 Appendix A duration: contiguous units only (no skipped units, fractional values, or signs).
+@(private = "file", require_results)
 duration_valid :: proc "contextless" (s: string) -> bool {
 	if len(s) < 3 || s[0] != 'P' { return false }
 	r := s[1:]
@@ -102,7 +153,7 @@ duration_valid :: proc "contextless" (s: string) -> bool {
 	return r == "" && (date || time)
 }
 
-@(private)
+@(private = "file", require_results)
 duration_units :: proc "contextless" (r: ^string, order: string) -> bool {
 	take :: proc "contextless" (r: ^string, unit: u8) -> bool {
 		t := r^
@@ -120,18 +171,32 @@ duration_units :: proc "contextless" (r: ^string, order: string) -> bool {
 	return false
 }
 
-@(private)
-ipv4_valid :: proc(s: string) -> bool {
-	rest, parts := s, 0
-	for part in strings.split_iterator(&rest, ".") {
-		if n, ok := decimal_u64(part); !ok || n > 255 || len(part) > 3 || len(part) > 1 && part[0] == '0' { return false }
-		parts += 1
+// RFC 2673 §3.2 dotted-quad IPv4 address (`7..=15` bytes, no leading zeros).
+@(private, require_results)
+ipv4_valid :: proc "contextless" (s: string) -> bool {
+	if len(s) < 7 || len(s) > 15 { return false }
+	i := 0
+	for part in 0 ..< 4 {
+		if part > 0 {
+			if i >= len(s) || s[i] != '.' { return false }
+			i += 1
+		}
+		start := i
+		val := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			val = val * 10 + int(s[i] - '0')
+			i += 1
+			if i - start > 3 || val > 255 { return false }
+		}
+		if i == start || (i - start > 1 && s[start] == '0') { return false }
 	}
-	return parts == 4 && strings.count(s, ".") == 3
+	return i == len(s)
 }
 
-@(private)
+// RFC 4291 §2.2 IPv6 address (`2..=45` bytes, no zone IDs).
+@(private, require_results)
 ipv6_valid :: proc(s: string) -> bool {
+	if len(s) < 2 || len(s) > 45 { return false }
 	groups :: proc(part: string, last: bool) -> (n: int, ok: bool) {
 		for rest := part; rest != ""; {
 			item := rest
@@ -142,7 +207,7 @@ ipv6_valid :: proc(s: string) -> bool {
 				rest = ""
 			}
 			switch {
-			case last && rest == "" && strings.contains_rune(item, '.'):
+			case last && rest == "" && strings.index_byte(item, '.') >= 0:
 				ipv4_valid(item) or_return
 				n += 2
 			case len(item) > 4 || !all_hex(item):
@@ -162,7 +227,8 @@ ipv6_valid :: proc(s: string) -> bool {
 	return head_ok && rest_ok && head + rest <= 7
 }
 
-@(private)
+// RFC 4122 / 9562 syntax-only UUID (`8-4-4-4-12` ASCII hex).
+@(private = "file", require_results)
 uuid_valid :: proc "contextless" (s: string) -> bool {
 	if len(s) != 36 { return false }
 	for c, i in transmute([]u8)s {
@@ -174,7 +240,8 @@ uuid_valid :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-@(private)
+// RFC 6901 JSON Pointer (`""` or leading `'/'`, only `~0` and `~1` escapes).
+@(private = "file", require_results)
 pointer_valid :: proc "contextless" (s: string) -> bool {
 	if s != "" && s[0] != '/' { return false }
 	for i in 0 ..< len(s) {
@@ -183,7 +250,8 @@ pointer_valid :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-@(private)
+// `draft-bhutton-relative-json-pointer-00` with optional `[+-]<non-negative-integer>` index manipulation.
+@(private = "file", require_results)
 relative_pointer_valid :: proc "contextless" (s: string) -> bool {
 	number :: proc "contextless" (s: string) -> (n: int, ok: bool) {
 		n = digits(s)

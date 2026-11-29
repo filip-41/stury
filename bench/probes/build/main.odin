@@ -2,10 +2,17 @@ package build_probe
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import bench "bench:harness"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+
+@(private = "file", cold)
+probe_fail :: proc(msg: string, args: ..any) -> ! {
+	fmt.eprintfln(msg, ..args)
+	os.exit(1)
+}
 
 BUILD_OBJ_COUNT :: 512
 FIND_OBJ_COUNT :: 1024
@@ -35,13 +42,47 @@ MOCK_FMT := tape.Format{
 
 mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) { return 0, 0 }
 mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int { return int(t.n) }
-mock_decode :: proc "contextless" (src: []u8, t: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) { return string(src[t.lo:][:t.n]), true }
-mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 { return tape.text_hash(src[t.lo:][:t.n]) }
 mock_bound :: proc "contextless" (src: []u8, _: u64) -> u64 { return u64(len(src)) * 2 + 4 }
 no_finish :: proc(_: ^tape.Document, _: tape.Options, _: ^tape.Rules) -> tape.Error { return nil }
 
+mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+	raw := src[t.lo:][:t.n]
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return string(raw), true
+	}
+	if len(buf) < len(raw) {
+		return "", false
+	}
+	w := 0
+	for i := 0; i < len(raw); i += 1 {
+		if raw[i] == '\\' && i + 1 < len(raw) {
+			i += 1
+		}
+		buf[w] = raw[i]
+		w += 1
+	}
+	return string(buf[:w]), true
+}
+
+mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return tape.text_hash(src[t.lo:][:t.n])
+	}
+	buf: [256]u8 = ---
+	if s, ok := mock_decode(src, t, buf[:], nil); ok {
+		return tape.text_hash(transmute([]u8)s)
+	}
+	return tape.text_hash(src[t.lo:][:t.n])
+}
+
 mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	if (t.spelling | o.spelling) & tape.SPELLING_DECODE == 0 {
+		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	}
+	ba, bb: [256]u8 = ---, ---
+	sa, oka := mock_decode(src, t, ba[:], nil)
+	sb, okb := mock_decode(other, o, bb[:], nil)
+	return oka && okb && sa == sb
 }
 
 // Pre-generated flat token stream with O(1) container skip links so walks spend CPU in `build`, not parsing.
@@ -75,16 +116,16 @@ stream_close :: proc(st: ^Token_Stream, open_idx: u32, ch: u8) {
 	st.skip[open_idx] = end_idx
 }
 
-stream_scalar :: proc(st: ^Token_Stream, kind: tape.Kind, role: tape.Role, text: string) {
+stream_scalar :: proc(st: ^Token_Stream, kind: tape.Kind, role: tape.Role, text: string, spelling: u16 = 0) {
 	lo := u64(len(st.src))
 	append(&st.src, text)
-	append(&st.tokens, tape.Token{lo = lo, n = u32(len(text)), kind = kind, role = role})
+	append(&st.tokens, tape.Token{lo = lo, n = u32(len(text)), kind = kind, role = role, spelling = spelling})
 	append(&st.skip, 0)
 	append(&st.src, ' ')
 }
 
-stream_kv :: proc(st: ^Token_Stream, key: string, kind: tape.Kind, val: string) {
-	stream_scalar(st, .String, .Key, key)
+stream_kv :: proc(st: ^Token_Stream, key: string, kind: tape.Kind, val: string, key_sp: u16 = 0) {
+	stream_scalar(st, .String, .Key, key, key_sp)
 	stream_scalar(st, kind, .Value, val)
 }
 
@@ -382,6 +423,8 @@ Probe_Data :: struct {
 	dom_stream:         Token_Stream,
 	dups_stream:        Token_Stream,
 	dups_doc:           tape.Document,
+	dups_real_stream:   Token_Stream,
+	dups_hit_stream:    Token_Stream,
 	find_late_stream:   Token_Stream,
 	find_late_path:     [2]tape.Step,
 	find_ring_stream:   Token_Stream,
@@ -411,7 +454,7 @@ bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.dom_stream
 	doc, err := build.read_build(d.dom_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
 	if err != nil {
-		return 0
+		probe_fail("build probe: build_dom_objects failed: %v", err)
 	}
 	defer tape.destroy(&doc)
 	n := len(doc.nodes)
@@ -421,16 +464,44 @@ bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
 bench_build_dups_refuse :: proc(d: ^Probe_Data) -> u64 {
 	err := build.builder_dups(&d.dups_doc, .Refuse, &MOCK_RULES)
 	if err != nil {
-		return 0
+		probe_fail("build probe: build_dups_refuse failed: %v", err)
 	}
 	return u64(len(d.dups_doc.nodes)) * 31 + u64(d.dups_doc.nodes[0].n) + 1
+}
+
+bench_build_dups_last :: proc(d: ^Probe_Data) -> u64 {
+	g_stream = &d.dups_real_stream
+	doc, err := build.read_build(d.dups_real_stream.src[:], &MOCK_FMT, &MOCK_RULES, {dups = .Last}, context.allocator, mock_bound, walk_builder, build.builder_finish_dups)
+	if err != nil {
+		probe_fail("build probe: build_dups_last failed: %v", err)
+	}
+	defer tape.destroy(&doc)
+	n := len(doc.nodes)
+	if n != len(d.dups_doc.nodes) {
+		probe_fail("build probe: build_dups_last expected %d compacted nodes, got %d", len(d.dups_doc.nodes), n)
+	}
+	return u64(n) * 31 + u64(doc.nodes[0].n) + doc.nodes[n - 1].lo
+}
+
+bench_build_dups_refuse_hit :: proc(d: ^Probe_Data) -> u64 {
+	g_stream = &d.dups_hit_stream
+	doc, err := build.read_build(d.dups_hit_stream.src[:], &MOCK_FMT, &MOCK_RULES, {dups = .Refuse}, context.allocator, mock_bound, walk_builder, build.builder_finish_dups)
+	if err == nil {
+		tape.destroy(&doc)
+		probe_fail("build probe: build_dups_refuse_hit unexpectedly accepted duplicate key")
+	}
+	fault, is_fault := err.(tape.Fault)
+	if !is_fault || fault.kind != .Duplicate_Key {
+		probe_fail("build probe: build_dups_refuse_hit expected Duplicate_Key, got %v", err)
+	}
+	return fault.at * 31 + u64(fault.kind) + 1
 }
 
 bench_find_key_late :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.find_late_stream
 	ans, err := build.read_find(d.find_late_stream.src[:], d.find_late_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
 	if err != nil || ans.outcome != .Found {
-		return 0
+		probe_fail("build probe: find_key_late failed: err=%v outcome=%v", err, ans.outcome)
 	}
 	return ans.lo * 31 + ans.hi + u64(ans.kind) + u64(ans.outcome)
 }
@@ -440,7 +511,7 @@ bench_find_ring_neg :: proc(d: ^Probe_Data) -> u64 {
 	a1, e1 := build.read_find(d.find_ring_stream.src[:], d.find_neg_idx_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
 	a2, e2 := build.read_find(d.find_ring_stream.src[:], d.find_neg_slc_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
 	if e1 != nil || e2 != nil || a1.outcome != .Found || a2.outcome != .Found {
-		return 0
+		probe_fail("build probe: find_ring_neg failed: e1=%v o1=%v e2=%v o2=%v", e1, a1.outcome, e2, a2.outcome)
 	}
 	h1 := a1.lo * 31 + a1.hi + u64(a1.kind)
 	h2 := a2.lo * 31 + a2.hi + u64(a2.kind)
@@ -451,7 +522,7 @@ bench_scan_single_path :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.scan_single_stream
 	doc, err := build.read_scan(d.scan_single_stream.src[:], &d.scan_single_demand, &MOCK_FMT, {}, {}, context.allocator, nil, mock_bound, walk_scanner)
 	if err != nil {
-		return 0
+		probe_fail("build probe: scan_single_path failed: %v", err)
 	}
 	defer tape.destroy(&doc)
 	r := tape.Reader{&doc, nil}
@@ -465,7 +536,7 @@ bench_scan_multi_path :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.scan_multi_stream
 	doc, err := build.read_scan(d.scan_multi_stream.src[:], &d.scan_multi_demand, &MOCK_FMT, {}, {}, context.allocator, nil, mock_bound, walk_scanner)
 	if err != nil {
-		return 0
+		probe_fail("build probe: scan_multi_path failed: %v", err)
 	}
 	defer tape.destroy(&doc)
 	r := tape.Reader{&doc, nil}
@@ -486,7 +557,7 @@ bench_scan_columns_replay :: proc(d: ^Probe_Data) -> u64 {
 	g_tabular = &d.tabular
 	doc, err := build.read_scan(d.tabular.src[:], &d.tab_demand, &MOCK_FMT, {}, {}, context.allocator, nil, mock_bound, walk_columns)
 	if err != nil {
-		return 0
+		probe_fail("build probe: scan_columns_replay failed: %v", err)
 	}
 	defer tape.destroy(&doc)
 	r := tape.Reader{&doc, nil}
@@ -503,7 +574,7 @@ bench_scan_columns_replay :: proc(d: ^Probe_Data) -> u64 {
 bench_query_multi_descend :: proc(d: ^Probe_Data) -> u64 {
 	res, err := build.query(tape.Reader{&d.query_doc, nil}, &d.query_demand, {}, context.allocator)
 	if err != nil {
-		return 0
+		probe_fail("build probe: query_multi_descend failed: %v", err)
 	}
 	defer tape.destroy(&res)
 	r := tape.Reader{&res, nil}
@@ -542,6 +613,9 @@ bench_records_scan_mixed :: proc(d: ^Probe_Data) -> u64 {
 				sum = sum * 17 + u64(nf) + u64(pf)
 			}
 		}
+	}
+	if mr.records.err != nil {
+		probe_fail("build probe: records_scan_mixed failed: %v", mr.records.err)
 	}
 	return sum + mr.records.index
 }
@@ -582,20 +656,28 @@ build_dom_stream :: proc(st: ^Token_Stream) {
 	stream_close(st, root, ']')
 }
 
-build_dups_stream :: proc(st: ^Token_Stream) {
+build_dups_stream :: proc(st: ^Token_Stream, with_dups := false, late_dup_only := false) {
 	kbuf: [32]u8
 	root := stream_open(st, .Object)
 	// 64 distinct wide keys on root (spills inline_scratch[32] and sorts).
 	for i in 0 ..< 64 {
 		stream_kv(st, fmt.bprintf(kbuf[:], "wide_key_%02d", i), .Number, "1")
 	}
+	if with_dups {
+		// Real + escaped-equivalent duplicates on the wide root object.
+		stream_kv(st, "wide_key_00", .Number, "2")
+		stream_kv(st, `wide\_key\_07`, .Number, "3", tape.SPELLING_DECODE)
+	}
 	// 128 medium 16-key nested objects (stays in `inline_scratch[32]` at the `FEW_KEYS` threshold).
 	stream_scalar(st, .String, .Key, "medium")
 	med_arr := stream_open(st, .Array)
-	for _ in 0 ..< 128 {
+	for m in 0 ..< 128 {
 		obj := stream_open(st, .Object)
 		for k in 0 ..< 16 {
 			stream_kv(st, fmt.bprintf(kbuf[:], "med_%02d_field", k), .String, "val")
+		}
+		if with_dups && (m & 3) == 0 {
+			stream_kv(st, `med\_03_field`, .String, "val2", tape.SPELLING_DECODE)
 		}
 		stream_close(st, obj, '}')
 	}
@@ -603,10 +685,16 @@ build_dups_stream :: proc(st: ^Token_Stream) {
 	// 128 small 6-key nested objects (hits <= FEW_KEYS fast path).
 	stream_scalar(st, .String, .Key, "small")
 	sm_arr := stream_open(st, .Array)
-	for _ in 0 ..< 128 {
+	for s in 0 ..< 128 {
 		obj := stream_open(st, .Object)
 		for k in 0 ..< 6 {
 			stream_kv(st, fmt.bprintf(kbuf[:], "sm_%02d", k), .Number, "7")
+		}
+		if with_dups && (s & 3) == 0 {
+			stream_kv(st, "sm_02", .Number, "9")
+		} else if late_dup_only && s == 127 {
+			// Escaped-equivalent duplicate at the very end so `.Refuse` scans the full tree before refusing.
+			stream_kv(st, `sm\_05`, .Number, "9", tape.SPELLING_DECODE)
 		}
 		stream_close(st, obj, '}')
 	}
@@ -815,6 +903,8 @@ main :: proc() {
 		tape.destroy_records(&d.rec_holder.records)
 		stream_destroy(&d.dom_stream)
 		stream_destroy(&d.dups_stream)
+		stream_destroy(&d.dups_real_stream)
+		stream_destroy(&d.dups_hit_stream)
 		stream_destroy(&d.find_late_stream)
 		stream_destroy(&d.find_ring_stream)
 		stream_destroy(&d.scan_single_stream)
@@ -828,13 +918,15 @@ main :: proc() {
 	// 1. ~16K-node nested array-of-objects stream.
 	build_dom_stream(&d.dom_stream)
 
-	// 2. Wide + nested 0-dup document built once for `builder_dups`.
+	// 2. Wide + nested 0-dup document for `builder_dups`, plus real-duplicate streams (`.Last` and `.Refuse` hit).
 	build_dups_stream(&d.dups_stream)
+	build_dups_stream(&d.dups_real_stream, with_dups = true)
+	build_dups_stream(&d.dups_hit_stream, late_dup_only = true)
 	g_stream = &d.dups_stream
 	dups_err: tape.Error
 	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
 	if dups_err != nil {
-		return
+		probe_fail("build probe: dups setup failed: %v", dups_err)
 	}
 
 	// 3. ~1K-object late-key stream.
@@ -853,7 +945,7 @@ main :: proc() {
 	dem_err: runtime.Allocator_Error
 	d.scan_single_demand, dem_err = tape.demand_of(single_paths[:], allocator = context.allocator)
 	if dem_err != nil {
-		return
+		probe_fail("build probe: scan_single_demand setup failed: %v", dem_err)
 	}
 
 	// 6. Multi-path scan stream (4 paths incl. Slice{0, 8} and missing key).
@@ -867,7 +959,7 @@ main :: proc() {
 	}
 	d.scan_multi_demand, dem_err = tape.demand_of(multi_paths[:], allocator = context.allocator)
 	if dem_err != nil {
-		return
+		probe_fail("build probe: scan_multi_demand setup failed: %v", dem_err)
 	}
 
 	// 7. 4-column tabular stream selecting 2 columns via `.Columns` replay.
@@ -879,7 +971,7 @@ main :: proc() {
 	}
 	d.tab_demand, dem_err = tape.demand_of(tab_paths[:], allocator = context.allocator)
 	if dem_err != nil {
-		return
+		probe_fail("build probe: tab_demand setup failed: %v", dem_err)
 	}
 
 	// 8. Nested built document for `query` with Descend + multi-path lookup.
@@ -888,7 +980,7 @@ main :: proc() {
 	q_err: tape.Error
 	d.query_doc, q_err = build.read_build(d.query_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
 	if q_err != nil {
-		return
+		probe_fail("build probe: query_doc setup failed: %v", q_err)
 	}
 	qa := 0
 	query_paths := [4][]tape.Step{
@@ -899,7 +991,7 @@ main :: proc() {
 	}
 	d.query_demand, dem_err = tape.demand_of(query_paths[:], allocator = context.allocator)
 	if dem_err != nil {
-		return
+		probe_fail("build probe: query_demand setup failed: %v", dem_err)
 	}
 
 	// 9. Mixed 0-match, 1-match, and large records for `records_scan`.
@@ -908,11 +1000,13 @@ main :: proc() {
 	rec_paths := [1][]tape.Step{d.rec_steps[:]}
 	d.rec_demand, dem_err = tape.demand_of(rec_paths[:], allocator = context.allocator)
 	if dem_err != nil {
-		return
+		probe_fail("build probe: rec_demand setup failed: %v", dem_err)
 	}
 
 	bench.run_with("build_dom_objects", len(d.dom_stream.src), d, bench_build_dom_objects)
 	bench.run_with("build_dups_refuse", len(d.dups_stream.src), d, bench_build_dups_refuse)
+	bench.run_with("build_dups_last", len(d.dups_real_stream.src), d, bench_build_dups_last)
+	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit)
 	bench.run_with("find_key_late", len(d.find_late_stream.src), d, bench_find_key_late)
 	bench.run_with("find_ring_neg", len(d.find_ring_stream.src) * 2, d, bench_find_ring_neg)
 	bench.run_with("scan_single_path", len(d.scan_single_stream.src), d, bench_scan_single_path)

@@ -1,6 +1,8 @@
 package diff
 
+import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Semantic value classification, exact equality, and canonical hashing over `tape.Document` nodes (including virtual
@@ -82,11 +84,25 @@ mix64 :: #force_inline proc "contextless" (x: u64) -> u64 {
 	return x ~ (x >> 31)
 }
 
+// Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
+// shorter `s` as up to three overlapping loads.
 @(private)
-hash_bytes :: proc "contextless" (s: string) -> u64 {
-	h := u64(0xcbf29ce484222325)
-	for b in transmute([]u8)s {
-		h = (h ~ u64(b)) * 0x100000001b3
+hash_bytes :: proc "contextless" (s: string) -> u64 #no_bounds_check {
+	n := len(s)
+	p := raw_data(s)
+	h := u64(0xcbf29ce484222325) ~ u64(n)
+	if n >= 8 {
+		for i := 0; i + 8 < n; i += 8 {
+			h = (h ~ kernel.load8(p[i:])) * 0x9E3779B97F4A7C15
+			h ~= h >> 32
+		}
+		h = (h ~ kernel.load8(p[n - 8:])) * 0x9E3779B97F4A7C15
+	} else if n >= 4 {
+		w := u64(intrinsics.unaligned_load((^u32le)(p))) | u64(intrinsics.unaligned_load((^u32le)(p[n - 4:]))) << 32
+		h = (h ~ w) * 0x9E3779B97F4A7C15
+	} else if n > 0 {
+		w := u64(p[0]) | u64(p[n >> 1]) << 8 | u64(p[n - 1]) << 16
+		h = (h ~ w) * 0x9E3779B97F4A7C15
 	}
 	return mix64(h)
 }
@@ -126,36 +142,91 @@ read_token_text_alloc :: #force_no_inline proc(doc: ^tape.Document, t: tape.Toke
 	return s, tmp, true
 }
 
-// Looks up member `name` of object `obj` on `side`. Under `tape.Duplicates.Group` (XML/HTML), a single occurrence
-// returns `Val{node = child}`, and 2+ occurrences return `Val{node = tape.NO_NODE, group = items}` in `d.scratch`.
+// Looks up member `name` of object `obj` on `side` (optionally requiring semantic key class `kind`). Under
+// `tape.Duplicates.Group` (XML/HTML), a single occurrence returns `Val{node = child}`, and 2+ occurrences return
+// `Val{node = tape.NO_NODE, group = items}` in `d.scratch`.
 @(private, require_results)
-member_val :: proc(d: ^Differ, side: int, obj: tape.Node_Index, name: string) -> (v: Val, found: bool, err: Error) {
-	if !is_grouped(d.docs[side]) {
+member_val :: proc(d: ^Differ, side: int, obj: tape.Node_Index, name: string, match_kind := false, kind := Class.String) -> (v: Val, found: bool, err: Error) #no_bounds_check {
+	doc := d.docs[side]
+	if !is_grouped(doc) {
 		at, p := tape.member(d.readers[side], obj, name)
-		return {node = at}, p == .Found, nil
+		if p != .Found {
+			return {}, false, nil
+		}
+		if !match_kind || intrinsics.expect(kind == .String && at > 0 && u8(doc.nodes[at - 1].kind) - u8(tape.Kind.String) <= 1, true) {
+			return {node = at}, true, nil
+		}
+		found_kind := class_of(doc, at - 1) if (at > 0 && doc.nodes[at - 1].role == .Key) else Class.String
+		if found_kind == kind {
+			return {node = at}, true, nil
+		}
+		mv, ok := member_val_by_kind(d, side, obj, name, kind)
+		return mv, ok, nil
 	}
 	c, p := tape.named(d.readers[side], obj, name)
 	if p != .Found {
 		return {}, false, nil
 	}
-	_, first, p1 := tape.next_child(d.readers[side], &c, .Group)
-	if p1 != .Found {
+	next_matching :: #force_inline proc "contextless" (r: tape.Reader, doc: ^tape.Document, c: ^tape.Children, match_kind: bool, kind: Class) -> (tape.Node_Index, bool) #no_bounds_check {
+		for {
+			kn, vn, pn := tape.next_child(r, c, .Group)
+			if pn != .Found {
+				return tape.NO_NODE, false
+			}
+			if match_kind {
+				kk := class_of(doc, kn) if kn != tape.NO_NODE else Class.String
+				if kk != kind {
+					continue
+				}
+			}
+			return vn, true
+		}
+	}
+	first, ok1 := next_matching(d.readers[side], doc, &c, match_kind, kind)
+	if !ok1 {
 		return {}, false, nil
 	}
-	_, second, p2 := tape.next_child(d.readers[side], &c, .Group)
-	if p2 != .Found {
+	second, ok2 := next_matching(d.readers[side], doc, &c, match_kind, kind)
+	if !ok2 {
 		return {node = first}, true, nil
 	}
 	items := make([dynamic]tape.Node_Index, 0, 4, d.scratch) or_return
 	append(&items, first, second) or_return
 	for {
-		_, vn, pn := tape.next_child(d.readers[side], &c, .Group)
-		if pn != .Found {
+		vn, okn := next_matching(d.readers[side], doc, &c, match_kind, kind)
+		if !okn {
 			break
 		}
 		append(&items, vn) or_return
 	}
 	return {node = tape.NO_NODE, group = items[:]}, true, nil
+}
+
+// Cold fallback for non-grouped objects when `tape.member` matched a different key class (e.g. YAML `{1: a, "1": b}`).
+@(private = "file", cold, require_results)
+member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int, obj: tape.Node_Index, name: string, kind: Class) -> (Val, bool) #no_bounds_check {
+	doc := d.docs[side]
+	c, p := tape.named(d.readers[side], obj, name)
+	if p != .Found {
+		return {}, false
+	}
+	first := tape.read_dups(doc.format, .Default) != .Last
+	best := tape.NO_NODE
+	for {
+		kn, vn, pn := tape.next_child(d.readers[side], &c, .Group)
+		if pn != .Found {
+			break
+		}
+		kk := class_of(doc, kn) if kn != tape.NO_NODE else Class.String
+		if kk != kind {
+			continue
+		}
+		best = vn
+		if first {
+			break
+		}
+	}
+	return {node = best}, best != tape.NO_NODE
 }
 
 // ---- Scalar exact equality
@@ -364,14 +435,14 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 
 		kh := u64(1)
 		if f.is_obj {
-			ks, _, ok := read_member_key(d, side, f.c, k_node, buf[:])
+			ks, _, kk, ok := read_member_key(d, side, f.c, k_node, buf[:])
 			mv: Val
 			found := true
 			merr: Error
 			if ok {
-				kh = hash_bytes(ks)
+				kh = hash_member_key(kk, ks)
 				if grouped && !f.c.once {
-					mv, found, merr = member_val(d, side, f.node, ks)
+					mv, found, merr = member_val(d, side, f.node, ks, true, kk)
 				}
 			}
 			if ok && grouped && !f.c.once {
@@ -433,12 +504,32 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 	return mix64(1)
 }
 
-@(private, require_results)
-read_member_key :: #force_inline proc(d: ^Differ, side: int, c: tape.Children, k_node: tape.Node_Index, buf: []u8) -> (string, []u8, bool) {
-	if k_node != tape.NO_NODE {
-		return read_node_text(d.docs[side], k_node, buf, d.scratch)
+@(private = "file")
+key_class :: #force_inline proc "contextless" (doc: ^tape.Document, k: tape.Node_Index) -> Class #no_bounds_check {
+	tk := doc.nodes[k].kind
+	if intrinsics.expect(u8(tk) - u8(tape.Kind.String) <= 1, true) {
+		return .String
 	}
-	return read_token_text(d.docs[side], tape.cell_key(d.readers[side], c), buf, d.scratch)
+	return class_of(doc, k)
+}
+
+@(private = "file")
+hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string) -> u64 {
+	h := hash_bytes(ks)
+	if intrinsics.expect(kind == .String, true) {
+		return h
+	}
+	return mix64(h ~ (u64(kind) * 0x9E3779B97F4A7C15 + 0x517CC1B727220A95))
+}
+
+@(private, require_results)
+read_member_key :: #force_inline proc(d: ^Differ, side: int, c: tape.Children, k_node: tape.Node_Index, buf: []u8) -> (string, []u8, Class, bool) {
+	if k_node != tape.NO_NODE {
+		s, owned, ok := read_node_text(d.docs[side], k_node, buf, d.scratch)
+		return s, owned, key_class(d.docs[side], k_node), ok
+	}
+	s, owned, ok := read_token_text(d.docs[side], tape.cell_key(d.readers[side], c), buf, d.scratch)
+	return s, owned, .String, ok
 }
 
 // ---- Iterative deep equality (zero native recursion)
@@ -597,18 +688,18 @@ vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bou
 				pop(stack)
 				continue
 			}
-			ks, _, ok := read_member_key(d, 0, f.ca, kn, buf[:])
+			ks, _, kk, ok := read_member_key(d, 0, f.ca, kn, buf[:])
 			matched := ok
 			if matched {
 				if grouped0 && !f.ca.once {
-					mva, found_a, erra := member_val(d, 0, f.a, ks)
+					mva, found_a, erra := member_val(d, 0, f.a, ks, true, kk)
 					va, matched = mva, erra == nil && found_a
 				} else {
 					va = val_node(x)
 				}
 			}
 			if matched {
-				mvb, found_b, errb := member_val(d, 1, f.b, ks)
+				mvb, found_b, errb := member_val(d, 1, f.b, ks, true, kk)
 				vb, matched = mvb, errb == nil && found_b
 			}
 			if !matched {

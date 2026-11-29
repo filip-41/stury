@@ -1,5 +1,6 @@
 package diff
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:slice"
@@ -71,10 +72,12 @@ when size_of(int) == 8 {
 }
 
 // The result of `diff_documents`. All steps and strings live in `arena`; free with `destroy_result`.
+// `partial` is true when either document holds only part of its values (`.Cut` or partial path read) and could not be diffed.
 Result :: struct {
 	changes:     []Change,
 	truncated:   bool,
 	too_deep:    bool,
+	partial:     bool,
 	unused_keys: []int,
 	arena:       ^mem.Dynamic_Arena,
 }
@@ -171,6 +174,27 @@ Object_Member :: struct {
 	name: string,
 	vals: [2]Val,
 	has:  [2]bool,
+	kind: Class,
+}
+
+// Reports whether `doc` is cut or holds only a partial subset of its values (matching `lib/ops/css`).
+@(private, require_results)
+is_partial_doc :: proc "contextless" (doc: ^tape.Document) -> bool #no_bounds_check {
+	if .Cut in doc.flags {
+		return true
+	}
+	if doc.partial == nil {
+		return false
+	}
+	if .Borrowed not_in doc.flags || len(doc.nodes) == 0 {
+		return true
+	}
+	for t in doc.nodes {
+		if t.kind > .Plain && t.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -258,6 +282,9 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := context.allocator) -> (r: Result, err: Error) {
 	if a == nil || b == nil {
 		return {}, nil
+	}
+	if is_partial_doc(a) || is_partial_doc(b) {
+		return {partial = true}, nil
 	}
 	d: Differ
 	out_arena := open_differ(&d, a, b, opts, allocator) or_return
@@ -444,14 +471,28 @@ clone_steps :: proc(steps: []tape.Step, alloc: runtime.Allocator) -> (out: []tap
 	return out, nil
 }
 
-// Collects distinct members of objects `a` then `b` in text order into `d.scratch` in one pass, avoiding `2*K`
-// `member_val` re-lookups on non-grouped objects and cloning only keys decoded into the stack buffer.
+@(private = "file", cold)
+ensure_typed_seen :: #force_no_inline proc(d: ^Differ, typed_seen: ^^[Class]map[string]int, cls: Class) -> (res: ^map[string]int, err: Error) {
+	if typed_seen^ == nil {
+		t := new([Class]map[string]int, d.scratch) or_return
+		for c in Class {
+			t[c].allocator = d.scratch
+		}
+		typed_seen^ = t
+	}
+	return &typed_seen^[cls], nil
+}
+
+// Collects distinct members of objects `a` then `b` in text order into `d.scratch` in one pass, keying by semantic
+// `(Class, decoded text)` so e.g. YAML `1` and `"1"` stay distinct while `.Plain` and `.String` match cross-format.
+// Clones only keys decoded into the stack buffer.
 @(private, require_results)
 collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Object_Member, err: Error) {
 	nodes := [2]tape.Node_Index{a, b}
 	est := max(int(d.docs[0].nodes[a].spelling & tape.MAX_CHILDREN), int(d.docs[1].nodes[b].spelling & tape.MAX_CHILDREN))
 	members := make([dynamic]Object_Member, 0, est, d.scratch) or_return
 	seen := make(map[string]int, est, d.scratch) or_return
+	typed_seen: ^[Class]map[string]int
 	buf: [256]u8 = ---
 	buf_lo := uintptr(&buf[0])
 	buf_hi := buf_lo + uintptr(len(buf))
@@ -463,12 +504,13 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 		defer tape.destroy_children(&c)
 		grouped := is_grouped(d.docs[side])
 		dups := tape.Duplicates.First if grouped else tape.Duplicates.Default
+		keep_last := tape.read_dups(d.docs[side].format, .Default) == .Last
 		for {
 			kn, vn, np := tape.next_child(d.readers[side], &c, dups)
 			if np != .Found {
 				break
 			}
-			ks, owned, ok := read_member_key(d, side, c, kn, buf[:])
+			ks, owned, kk, ok := read_member_key(d, side, c, kn, buf[:])
 			if d.scratch_gate.failed {
 				return nil, .Out_Of_Memory
 			}
@@ -477,7 +519,7 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 			}
 			val: Val
 			if grouped && !c.once {
-				mv, found := member_val(d, side, nodes[side], ks) or_return
+				mv, found := member_val(d, side, nodes[side], ks, true, kk) or_return
 				if !found {
 					continue
 				}
@@ -485,9 +527,15 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 			} else {
 				val = val_node(vn)
 			}
-			if idx, exists := seen[ks]; exists {
-				members[idx].vals[side] = val
-				members[idx].has[side] = true
+			tbl := &seen
+			if intrinsics.expect(kk != .String, false) {
+				tbl = ensure_typed_seen(d, &typed_seen, kk) or_return
+			}
+			if idx, exists := tbl^[ks]; exists {
+				if !members[idx].has[side] || keep_last {
+					members[idx].vals[side] = val
+					members[idx].has[side] = true
+				}
 			} else {
 				// `ks` already slices `owned` (`d.scratch`) or `doc.src`; clone only when decoded into stack `buf`.
 				kept := ks
@@ -498,11 +546,11 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 					}
 				}
 				idx = len(members)
-				m := Object_Member{name = kept}
+				m := Object_Member{name = kept, kind = kk}
 				m.vals[side] = val
 				m.has[side] = true
 				append(&members, m) or_return
-				seen[kept] = idx
+				tbl^[kept] = idx
 				if d.scratch_gate.failed {
 					return nil, .Out_Of_Memory
 				}

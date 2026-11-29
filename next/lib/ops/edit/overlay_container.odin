@@ -449,7 +449,7 @@ set_element :: proc(ov: ^Overlay, arr: Handle, index: int, val: Edit_Value) -> (
 		return pad_and_append_elem(ov, arr, len(n.elems), idx, val)
 	}
 	base_arr := node_base_container(n)
-	if n.state == .Ancestor && n.base != tape.NO_NODE {
+	if n.state == .Ancestor && is_live_base_node(n) {
 		if elem_base, p := tape.element(tape.Reader{doc = ov.base}, base_arr, index); p == .Found {
 			return set_base_child(ov, arr, elem_base, val)
 		}
@@ -791,7 +791,7 @@ lookup_element :: proc(ov: ^Overlay, arr: Handle, index: int) -> (Handle, tape.N
 		return NO_HANDLE, tape.NO_NODE, false
 	}
 	if n.state == .Ancestor {
-		return lookup_base_element(ov, n.base, index, true)
+		return lookup_base_element(ov, node_base_container(n), index, is_live_base_node(n))
 	}
 	eff, err := effective_elements(ov, arr, ov.allocator)
 	if err != nil {
@@ -824,7 +824,7 @@ container_len :: proc(ov: ^Overlay, h: Handle) -> int {
 		return 0
 	}
 	if n.state == .Ancestor {
-		c, _, _ := tape.length(tape.Reader{doc = ov.base}, n.base, ov.allocator)
+		c, _, _ := tape.length(tape.Reader{doc = ov.base}, node_base_container(n), ov.allocator)
 		return c
 	}
 	k := node_kind(ov, h)

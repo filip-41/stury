@@ -273,7 +273,7 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
 		if !ok || !n.has_edits {
 			continue
 		}
-		if n.state == .Replaced {
+		if n.state == .Replaced || (n.base != tape.NO_NODE && n.base_ref != tape.NO_NODE) {
 			emit_markup_replace(cx, h, n) or_return
 			continue
 		}
@@ -325,25 +325,41 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node) -> Error {
 	}
 	v := n.base
 	if v == tape.ROOT {
-		if n.val.kind != .Object || (!cx.spec.multi_root && (len(n.members) != 1 || node_kind(cx.ov, n.members[0].value) == .Array)) {
+		if node_kind(cx.ov, h) != .Object {
 			return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
+		}
+		ms, oks := effective_members(cx.ov, h, cx.allocator) or_return
+		defer destroy_effective_members(ms, oks, cx.allocator)
+		if !cx.spec.multi_root {
+			if len(ms) != 1 {
+				return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
+			}
+			first_k := node_kind(cx.ov, ms[0].handle) if ms[0].handle != NO_HANDLE else (cx.doc.nodes[ms[0].base_val].kind if ms[0].base_val != tape.NO_NODE else .Null)
+			if first_k == .Array {
+				return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
+			}
 		}
 		el := cx.spec.element(cx.doc, v)
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-		for m in n.members {
+		for m in ms {
 			if m.key == tape.TEXT_KEY {
 				if !cx.spec.multi_root {
 					return refuse(.Bad_Name, "invalid markup root element name", v)
 				}
-				if node_kind(cx.ov, m.value) == .Array || node_kind(cx.ov, m.value) == .Object {
+				mk := node_kind(cx.ov, m.handle) if m.handle != NO_HANDLE else (cx.doc.nodes[m.base_val].kind if m.base_val != tape.NO_NODE else .Null)
+				if mk == .Array || mk == .Object {
 					return refuse(.Text_Markup, "cannot insert element or array as #text", v)
 				}
-				cx.spec.spell_content(cx.spec.data, cx.ov, m.value, tape.NO_NODE, &buf) or_return
+				cx.spec.spell_content(cx.spec.data, cx.ov, m.handle, m.base_val, &buf) or_return
 			} else {
 				if !cx.spec.is_name(transmute([]u8)m.key) {
 					return refuse(.Bad_Name, "invalid markup root element name", v)
 				}
-				spell_markup_element(cx, m.key, m.value, &buf) or_return
+				if m.handle != NO_HANDLE {
+					spell_markup_element(cx, m.key, m.handle, &buf) or_return
+				} else {
+					spell_markup_element_one(cx, m.key, NO_HANDLE, m.base_val, &buf) or_return
+				}
 			}
 		}
 		push_splice(cx.splices, el.lo, el.hi, buf[:], v, full_rewalk = true) or_return
@@ -353,7 +369,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node) -> Error {
 		return nil
 	}
 	if is_text_run(cx.doc, v) {
-		if n.val.kind == .Array || n.val.kind == .Object {
+		if k := node_kind(cx.ov, h); k == .Array || k == .Object {
 			return refuse(.Text_Markup, "cannot replace #text run with element or array", v)
 		}
 		node := cx.doc.nodes[v]
@@ -369,7 +385,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node) -> Error {
 	}
 	tag_name := string(cx.src[el.lo + 1:el.name])
 	expanded := false
-	if n.val.kind == .Array {
+	if n.state == .Replaced && n.val.kind == .Array {
 		if len(n.elems) == 0 {
 			return refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array", v)
 		}
@@ -756,8 +772,11 @@ spell_markup_slot_inserts :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^C
 @(private = "file")
 emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, stack: ^[dynamic]Handle) -> Error {
 	d := n.delta
-	if d == nil {
+	if d == nil || n.base == tape.NO_NODE {
 		return nil
+	}
+	if n.base_ref != tape.NO_NODE {
+		return emit_markup_replace(cx, h, n)
 	}
 	base_c := n.base
 	items := make([dynamic]Child_Item, 0, 8, cx.allocator) or_return

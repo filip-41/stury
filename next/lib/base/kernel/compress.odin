@@ -88,6 +88,11 @@ when !NO_SIMD {
 // non-nil with at least 64 writable bytes. Requires `FEATURES[.V2]` (or `.V3`) on amd64.
 @(require_results)
 compress :: #force_inline proc "contextless" (b: Block, keep: u64, out: [^]u8) -> int #no_bounds_check {
+	when ODIN_DEBUG {
+		if out == nil {
+			intrinsics.trap()
+		}
+	}
 	when NO_SIMD {
 		bytes := transmute([64]u8)b
 		n := 0

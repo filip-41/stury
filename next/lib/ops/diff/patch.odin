@@ -220,10 +220,12 @@ when size_of(int) == 8 {
 
 // A generated RFC 6902 JSON Patch. Paths live in `arena`; free with `destroy_patch`.
 // `ops` borrow `b`'s nodes via `(op.doc, op.node / op.nodes)`, so `b` must outlive `Patch` while ops are read.
+// `partial` is true when either document holds only part of its values (`.Cut` or partial path read) and could not be patched.
 Patch :: struct {
 	ops:       []Patch_Op,
 	truncated: bool,
 	too_deep:  bool,
+	partial:   bool,
 	arena:     ^mem.Dynamic_Arena,
 }
 
@@ -283,6 +285,9 @@ emit_patch_op :: proc(d: ^Differ, ops: ^[dynamic]Patch_Op, op: Patch_Op_Kind, v:
 diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := context.allocator) -> (p: Patch, err: Error) {
 	if a == nil || b == nil {
 		return {}, nil
+	}
+	if is_partial_doc(a) || is_partial_doc(b) {
+		return {partial = true}, nil
 	}
 	d: Differ
 	popts := Options{max_edits = opts.max_edits, max_changes = opts.max_changes, max_depth = opts.max_depth}

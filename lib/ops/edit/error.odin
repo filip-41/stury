@@ -105,8 +105,8 @@ Options :: struct {
 	reflow:  bool,
 	// Use tabs instead of spaces when no neighbour shows indentation.
 	tab:     bool,
-	// When true, `commit_document` marks the returned document `.Owns_Src` and takes ownership of `Commit_Result.bytes`
-	// so `tape.destroy_document` frees it (and `Commit_Result.bytes` borrows `doc.src`).
+	// When true, `commit_document` / `splice_document` marks the returned document `.Owns_Src`, takes ownership of
+	// `Commit_Result.bytes`, and clears `Commit_Result.bytes = nil` so `tape.destroy_document` frees it once.
 	own_src: bool,
 }
 

@@ -1,5 +1,6 @@
 package diff
 
+import "base:intrinsics"
 import "stury:lib/core/tape"
 
 // Iterative Myers longest-common-subsequence algorithm in linear space: finds the middle snake of the edit graph and
@@ -28,7 +29,7 @@ Sequence :: struct {
 @(private, require_results)
 sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (removed, added: []bool, ok: bool, err: Error) {
 	edit_cap := d.opts.max_edits
-	if d.work < 0 || abs(len(xs) - len(ys)) > edit_cap {
+	if d.work <= 0 || abs(len(xs) - len(ys)) > edit_cap {
 		return nil, nil, false, nil
 	}
 	if len(xs) == 0 {
@@ -88,6 +89,9 @@ sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (re
 		if d.scratch_gate.failed {
 			return nil, nil, false, .Out_Of_Memory
 		}
+		if d.work <= 0 {
+			return nil, nil, false, nil
+		}
 		switch {
 		case x0 == x1:
 			for j in y0 ..< y1 {
@@ -136,7 +140,11 @@ sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (re
 // Invariant: `0 <= i < len(s.xs) == len(s.hx)` and `0 <= j < len(s.ys) == len(s.hy)`.
 @(private = "file")
 seq_same :: #force_inline proc(s: ^Sequence, i, j: int) -> bool #no_bounds_check {
-	s.d.work -= 1
+	w := s.d.work
+	if intrinsics.expect(w <= 0, false) {
+		return false
+	}
+	s.d.work = w - 1
 	return s.hx[i] == s.hy[j] && vals_equal_exact(s.d, val_node(s.xs[i]), val_node(s.ys[j]), s.depth)
 }
 
@@ -156,7 +164,7 @@ seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #
 	f, b, at := s.forward, s.backward, s.from
 	f[at + 1], b[at + 1] = 0, 0
 	for d in 0 ..= most {
-		if s.d.work < 0 || s.d.scratch_gate.failed {
+		if s.d.work <= 0 || s.d.scratch_gate.failed {
 			return 0, 0, false
 		}
 		for k := -d; k <= d; k += 2 {
@@ -165,6 +173,9 @@ seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #
 			start_u, start_v := u, v
 			for u < n && v < m && seq_same(s, x0 + u, y0 + v) {
 				u, v = u + 1, v + 1
+			}
+			if s.d.work <= 0 {
+				return 0, 0, false
 			}
 			f[at + k] = u
 			if odd && k >= delta - (d - 1) && k <= delta + (d - 1) && u + b[at + delta - k] >= n {
@@ -176,6 +187,9 @@ seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #
 			v := u - k
 			for u < n && v < m && seq_same(s, x1 - 1 - u, y1 - 1 - v) {
 				u, v = u + 1, v + 1
+			}
+			if s.d.work <= 0 {
+				return 0, 0, false
 			}
 			b[at + k] = u
 			if !odd && k >= delta - d && k <= delta + d && u + f[at + delta - k] >= n {

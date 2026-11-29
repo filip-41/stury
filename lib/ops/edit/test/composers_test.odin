@@ -447,3 +447,94 @@ composers_oom_sweep :: proc(t: ^testing.T) {
 	testing.expectf(t, sw_b.bad == 0, "binary OOM sweep leaked/bad-freed %d runs (first_bad=%d)", sw_b.bad, sw_b.first_bad)
 	testing.expect(t, sw_b.refused > 0)
 }
+
+@(test)
+compose_markup_base_ref_container_delta :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	spec := mm_spec(false)
+
+	// 1. Insert a `.Base_Ref` container and mutate inside it (`n.base == NO_NODE, n.base_ref != NO_NODE, .Container_Delta`).
+	{
+		xsrc := transmute([]u8)string(`<r><a><x>1</x><y>2</y></a></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, r_b, _ := edit.lookup_member(&ov, rh, "r")
+		r_h, _ := edit.handle_for_base(&ov, r_b, rh)
+		_, a_b, _ := edit.lookup_member(&ov, r_h, "a")
+
+		copy_h, cerr := edit.insert_member(&ov, r_h, -1, "copy", edit.val_base_ref(a_b))
+		testing.expect(t, cerr == nil)
+		_, serr := edit.set_member(&ov, copy_h, "x", edit.val_string("9"))
+		testing.expect(t, serr == nil)
+		testing.expect(t, edit.del_member(&ov, copy_h, "y") == nil)
+		_, ierr := edit.insert_member(&ov, copy_h, -1, "z", edit.val_string("3"))
+		testing.expect(t, ierr == nil)
+
+		res, cmerr := edit.commit_markup(&ov, &spec, {}, alloc)
+		testing.expectf(t, cmerr == nil, "inserted base_ref delta commit failed: %v", cmerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><a><x>1</x><y>2</y></a><copy><x>9</x><z>3</z></copy></r>`)
+	}
+
+	// 2. Replace an existing base element with `val_base_ref(other)` and mutate into `.Container_Delta`
+	//    (`n.base == a_b, n.base_ref == b_b`): `<a>` receives mutated `<b>` content while `<b>` stays untouched!
+	{
+		xsrc := transmute([]u8)string(`<r><a><old>0</old></a><b><k>1</k><m>2</m></b><e/></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, r_b, _ := edit.lookup_member(&ov, rh, "r")
+		r_h, _ := edit.handle_for_base(&ov, r_b, rh)
+		_, a_b, _ := edit.lookup_member(&ov, r_h, "a")
+		a_h, _ := edit.handle_for_base(&ov, a_b, r_h)
+		_, b_b, _ := edit.lookup_member(&ov, r_h, "b")
+		_, e_b, _ := edit.lookup_member(&ov, r_h, "e")
+		e_h, _ := edit.handle_for_base(&ov, e_b, r_h)
+
+		testing.expect(t, edit.set(&ov, a_h, edit.val_base_ref(b_b)) == nil)
+		testing.expect(t, edit.del_member(&ov, a_h, "m") == nil)
+		_, _ = edit.insert_member(&ov, a_h, -1, "n", edit.val_string("3"))
+		testing.expect(t, edit.set_fact(&ov, a_h, .Attribute, {"yes"}, "copied") == nil)
+
+		// Also replace self-closing `<e/>` with mutated `val_base_ref(b_b)` -> expands `<e>...</e>`.
+		testing.expect(t, edit.set(&ov, e_h, edit.val_base_ref(b_b)) == nil)
+		testing.expect(t, edit.del_member(&ov, e_h, "k") == nil)
+
+		res, cmerr := edit.commit_markup(&ov, &spec, {}, alloc)
+		testing.expectf(t, cmerr == nil, "replaced base_ref delta commit failed: %v", cmerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><a copied="yes"><k>1</k><n>3</n></a><b><k>1</k><m>2</m></b><e><m>2</m></e></r>`)
+	}
+
+	// 3. Replace ROOT with `val_base_ref(tape.ROOT)` and rename its root element -> commits cleanly!
+	{
+		xsrc := transmute([]u8)string(`<r><a>1</a></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set(&ov, rh, edit.val_base_ref(tape.ROOT)) == nil)
+		testing.expect(t, edit.rename_member(&ov, rh, "r", "root2") == nil)
+
+		res, cmerr := edit.commit_markup(&ov, &spec, {}, alloc)
+		testing.expectf(t, cmerr == nil, "root base_ref delta commit failed: %v", cmerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<root2><a>1</a></root2>`)
+	}
+}

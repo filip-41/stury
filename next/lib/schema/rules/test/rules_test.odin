@@ -4,13 +4,16 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:cbor"
 import "stury:json"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
+import "stury:msgpack"
 import "stury:testkit"
 import "stury:toml"
 import "stury:xml"
+import "stury:yaml"
 
 @(test)
 formats_date_time_and_duration :: proc(t: ^testing.T) {
@@ -222,7 +225,8 @@ values_equal_and_hash :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	leaf, refused := rules.rules_leaf({pattern = `^(a+)+$`, min_length = 2}, {.String}, mem.dynamic_arena_allocator(&arena))
+	leaf_node := rules.Node{kinds = {.String}, rules = {pattern = `^(a+)+$`, min_length = 2}, array = -1, object = -1}
+	leaf, refused := rules.leaf_of(&leaf_node, {}, mem.dynamic_arena_allocator(&arena))
 	testing.expect_value(t, refused, "")
 	scratch, serr := regex.scratch_make(context.allocator)
 	testing.expect_value(t, serr.kind, regex.Error_Kind.None)
@@ -245,7 +249,8 @@ review_regressions_rules :: proc(t: ^testing.T) {
 		min_s := strings.clone("0.5")
 		max_s := strings.clone("10.25")
 		mul_s := strings.clone("0.25")
-		leaf, refused := rules.rules_leaf({minimum = min_s, maximum = max_s, multiple_of = mul_s}, {.Number}, mem.dynamic_arena_allocator(&arena))
+		bound_node := rules.Node{kinds = {.Number}, rules = {minimum = min_s, maximum = max_s, multiple_of = mul_s}, array = -1, object = -1}
+		leaf, refused := rules.leaf_of(&bound_node, {}, mem.dynamic_arena_allocator(&arena))
 		delete(min_s)
 		delete(max_s)
 		delete(mul_s)
@@ -280,10 +285,26 @@ review_regressions_rules :: proc(t: ^testing.T) {
 		xdoc2, xerr2 := xml.build(transmute([]u8)string(`<root><x>1</x><x>3</x></root>`))
 		testing.expect(t, xerr2 == nil)
 		defer tape.destroy(&xdoc2)
+		xdoc3, xerr3 := xml.build(transmute([]u8)string(`<root><x>9</x><x>2</x></root>`))
+		testing.expect(t, xerr3 == nil)
+		defer tape.destroy(&xdoc3)
 		eq_diff, e1 := rules.value_equal(rules.Node_Ref{&xdoc, tape.ROOT}, rules.Node_Ref{&xdoc2, tape.ROOT})
 		testing.expect(t, e1 == nil && !eq_diff, "XML .Group repeated elements with different second child must not compare equal")
+		eq_first_diff, e1b := rules.value_equal(rules.Node_Ref{&xdoc, tape.ROOT}, rules.Node_Ref{&xdoc3, tape.ROOT})
+		testing.expect(t, e1b == nil && !eq_first_diff, "XML .Group repeated elements with different first child must not compare equal")
 		eq_same, e2 := rules.value_equal(rules.Node_Ref{&xdoc, tape.ROOT}, rules.Node_Ref{&xdoc, tape.ROOT})
 		testing.expect(t, e2 == nil && eq_same)
+
+		// Cross-compare XML `.Group` document against programmatic `[]Member_Value` with virtual array
+		x_items := [2]rules.Value{"1", "2"}
+		inner_mems := [1]rules.Member_Value{{key = "x", value = x_items[:]}}
+		root_mems := [1]rules.Member_Value{{key = "root", value = inner_mems[:]}}
+		prog_xml: rules.Value = root_mems[:]
+		eq_prog, e3 := rules.value_equal(rules.Node_Ref{&xdoc, tape.ROOT}, prog_xml)
+		testing.expect(t, e3 == nil && eq_prog)
+		hx, hxe := rules.value_hash(rules.Node_Ref{&xdoc, tape.ROOT})
+		hp, hpe := rules.value_hash(prog_xml)
+		testing.expect(t, hxe == nil && hpe == nil && hx == hp)
 	}
 
 	// A-H1: NaN != NaN, +Inf == +Inf, -Inf == -Inf, TOML underscored float exact decimal equality
@@ -361,4 +382,270 @@ review_regressions_rules :: proc(t: ^testing.T) {
 		testing.expect(t, rules.enum_has(&l3, .Number, "1"))
 		testing.expect(t, !rules.enum_has(&l3, .Number, "2"))
 	}
+}
+
+@(test)
+description_ir_and_branches :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	d: rules.Description
+	d.allocator = context.allocator
+	d.nodes = make([dynamic]rules.Node, context.allocator)
+	d.arrays = make([dynamic]rules.Array, context.allocator)
+	d.objects = make([dynamic]rules.Object, context.allocator)
+	d.anchors = make([dynamic]rules.Anchor, context.allocator)
+	defer rules.description_destroy(&d)
+
+	// Node 0: ref -> 1; Node 1: ref -> 2; Node 2: String; Node 3 <-> 4 ref cycle
+	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, ref = 1, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, ref = 2, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, ref = 4, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, ref = 3, array = -1, object = -1})
+
+	end, hops := rules.ref_end(&d, 0)
+	testing.expect_value(t, end, rules.Node_Index(2))
+	testing.expect_value(t, hops, 2)
+
+	cyc, chops := rules.ref_end(&d, 3)
+	testing.expect_value(t, cyc, rules.NONE)
+	testing.expect_value(t, chops, 0)
+
+	// Out-of-bounds / negative indices do not trap
+	bad_neg, _ := rules.ref_end(&d, rules.Node_Index(-5))
+	testing.expect_value(t, bad_neg, rules.Node_Index(-5))
+	bad_hi, _ := rules.ref_end(&d, rules.Node_Index(99))
+	testing.expect_value(t, bad_hi, rules.Node_Index(99))
+
+	// node_children skips NONE sentinels
+	append(&d.arrays, rules.Array{items = rules.NONE})
+	append(&d.objects, rules.Object{additional = rules.NONE, keys = rules.NONE})
+	append(&d.nodes, rules.Node{kinds = {.Array, .Object}, array = 0, object = 0})
+	ch := make([dynamic]rules.Node_Index, context.allocator)
+	defer delete(ch)
+	testing.expect_value(t, rules.node_children(&d, &d.nodes[5], &ch, false), nil)
+	testing.expect_value(t, len(ch), 0)
+
+	// .Dynamic_Static: followed statically when choices == false, never fanned out when choices == true
+	// Node 6: static target (.Integer); Node 7: unrelated anchor with same name (.Bool)
+	// Node 8: ref = 2, dynamic_ref = 6 with .Dynamic_Static
+	append(&d.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = {.Bool}, array = -1, object = -1})
+	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, ref = 2, dynamic_ref = 6, spelled = {.Dynamic_Static}, array = -1, object = -1})
+	append(&d.anchors, rules.Anchor{name = "a", resource = 0, node = 6})
+	append(&d.anchors, rules.Anchor{name = "a", resource = 1, node = 7})
+
+	b_static, ok_static := rules.branches(&d, {8}, false, 16)
+	testing.expect(t, ok_static && len(b_static) == 1)
+	if ok_static {
+		has6 := false
+		for id in b_static[0] { if id == 6 { has6 = true } }
+		testing.expect(t, has6, "choices=false must follow .Dynamic_Static dynamic_ref")
+		for x in b_static { delete(x) }
+		delete(b_static)
+	}
+
+	b_choices, ok_choices := rules.branches(&d, {8}, true, 16)
+	testing.expect(t, ok_choices && len(b_choices) == 1)
+	if ok_choices {
+		has7 := false
+		for id in b_choices[0] { if id == 7 { has7 = true } }
+		testing.expect(t, !has7, "choices=true must not fan out .Dynamic_Static to same-named anchors")
+		for x in b_choices { delete(x) }
+		delete(b_choices)
+	}
+
+	// Limit and OOM safety (zero leaks, no panic)
+	b_lim, ok_lim := rules.branches(&d, {8}, true, 0)
+	testing.expect(t, !ok_lim && b_lim == nil)
+	b_oom, ok_oom := rules.branches(&d, {8}, true, 16, context.allocator, mem.nil_allocator())
+	testing.expect(t, !ok_oom && b_oom == nil)
+
+	testing.expect_value(t, rules.kinds_of(&d, {2}), rules.Kinds{.String})
+}
+
+@(test)
+decimals_edges_and_multiple_of :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [64]u8
+
+	// Lone dots & invalid underscores rejected
+	for bad in ([?]string{"", ".", "-.", "+.", "._", "1__0", "_1", "1_", "1._5", "1_.5", "1e_2", "1.2.", ".5."}) {
+		_, _, ok := rules.normalize_decimal_text(bad, buf[:], context.allocator)
+		testing.expectf(t, !ok, "normalize_decimal_text(%q) should fail", bad)
+	}
+
+	// Valid normalizations (stack buffer and heap allocation path)
+	cases := [?][2]string{
+		{"1_000.25", "1000.25"},
+		{".5", "0.5"},
+		{"-.5", "-0.5"},
+		{"+.5", "0.5"},
+		{"5.", "5"},
+		{"+1_000_000", "1000000"},
+	}
+	for c in cases {
+		s, own, ok := rules.normalize_decimal_text(c[0], buf[:], context.allocator)
+		testing.expectf(t, ok && !own && s == c[1], "stack normalize(%q) = %q, ok=%v", c[0], s, ok)
+		sh, ownh, okh := rules.normalize_decimal_text(c[0], nil, context.allocator)
+		testing.expectf(t, okh && ownh && sh == c[1], "heap normalize(%q) = %q, ok=%v", c[0], sh, okh)
+		if ownh { delete(sh) }
+	}
+
+	// decimal_i64 boundaries
+	v_min, ok_min := rules.decimal_i64(rules.decimal_of("-9223372036854775808"))
+	testing.expect(t, ok_min && v_min == min(i64))
+	v_max, ok_max := rules.decimal_i64(rules.decimal_of("9223372036854775807"))
+	testing.expect(t, ok_max && v_max == max(i64))
+	_, ok_hi := rules.decimal_i64(rules.decimal_of("9223372036854775808"))
+	testing.expect(t, !ok_hi)
+	_, ok_lo := rules.decimal_i64(rules.decimal_of("-9223372036854775809"))
+	testing.expect(t, !ok_lo)
+	v_e18, ok_e18 := rules.decimal_i64(rules.decimal_of("1e18"))
+	testing.expect(t, ok_e18 && v_e18 == 1_000_000_000_000_000_000)
+	_, ok_frac := rules.decimal_i64(rules.decimal_of("1.5"))
+	testing.expect(t, !ok_frac)
+
+	// multipleOf: u64 fast path, u128 (>9 digits), long_multiple_of (>19 digits), >200 digits undecided, huge gap
+	m, ex := rules.decimal_multiple_of(rules.decimal_of("1000000000000000000000"), rules.decimal_of("5"))
+	testing.expect(t, m && ex)
+	m, ex = rules.decimal_multiple_of(rules.decimal_of("2469135780246913578"), rules.decimal_of("1234567890123456789"))
+	testing.expect(t, m && ex)
+	m, ex = rules.decimal_multiple_of(rules.decimal_of("2469135780246913579"), rules.decimal_of("1234567890123456789"))
+	testing.expect(t, !m && ex)
+	m, ex = rules.decimal_multiple_of(rules.decimal_of("24691357802469135780246913578"), rules.decimal_of("12345678901234567890123456789"))
+	testing.expect(t, m && ex)
+	m, ex = rules.decimal_multiple_of(rules.decimal_of("1e1000000"), rules.decimal_of("1e-1000000"))
+	testing.expect(t, m && ex)
+
+	big_div := strings.repeat("1", 205)
+	defer delete(big_div)
+	_, ex_big := rules.decimal_multiple_of(rules.decimal_of("1"), rules.decimal_of(big_div))
+	testing.expect(t, !ex_big)
+}
+
+@(test)
+value_edge_cases_and_wide_hash :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Wide decimal canonical hash matches value_equal across 30/31, 36/37, 37/38, and 50-digit carry boundaries
+	wide_pairs := [?][2]string{
+		{"10e10000000000000000000000000000000", "1e10000000000000000000000000000001"},
+		{"0.1e1000000000000000000000000000000", "1e999999999999999999999999999999"},
+		{"0.1e1000000000000000000000000000000000000", "1e999999999999999999999999999999999999"},
+		{"0.1e10000000000000000000000000000000000000", "1e9999999999999999999999999999999999999"},
+		{"10e99999999999999999999999999999999999999999999999999", "1e100000000000000000000000000000000000000000000000000"},
+	}
+	for p in wide_pairs {
+		va: rules.Value = rules.Number_Text{p[0]}
+		vb: rules.Value = rules.Number_Text{p[1]}
+		eq, eerr := rules.value_equal(va, vb)
+		testing.expectf(t, eerr == nil && eq, "wide equal %q == %q", p[0], p[1])
+		ha, hae := rules.value_hash(va)
+		hb, hbe := rules.value_hash(vb)
+		testing.expectf(t, hae == nil && hbe == nil && ha == hb, "wide hash mismatch for %q vs %q", p[0], p[1])
+	}
+
+	// MessagePack & CBOR integer map keys (interior pointer in stack buf must not UAF or overwrite)
+	// MsgPack map {1: "a", 2: "b"} -> 0x82, 0x01, 0xa1, 'a', 0x02, 0xa1, 'b'
+	mp_bytes := [?]u8{0x82, 0x01, 0xa1, 'a', 0x02, 0xa1, 'b'}
+	mp_doc, mperr := msgpack.build(mp_bytes[:])
+	testing.expect(t, mperr == nil)
+	defer tape.destroy(&mp_doc)
+	cbor_bytes := [?]u8{0xa2, 0x01, 0x61, 'a', 0x02, 0x61, 'b'}
+	cbor_doc, cberr := cbor.build(cbor_bytes[:])
+	testing.expect(t, cberr == nil)
+	defer tape.destroy(&cbor_doc)
+	prog_mems := [2]rules.Member_Value{{key = "1", value = "a"}, {key = "2", value = "b"}}
+	eq_mp, e1 := rules.value_equal(rules.Node_Ref{&mp_doc, tape.ROOT}, rules.Value(prog_mems[:]))
+	testing.expect(t, e1 == nil && eq_mp)
+	eq_cb, e2 := rules.value_equal(rules.Node_Ref{&cbor_doc, tape.ROOT}, rules.Value(prog_mems[:]))
+	testing.expect(t, e2 == nil && eq_cb)
+	h_mp, h1 := rules.value_hash(rules.Node_Ref{&mp_doc, tape.ROOT})
+	h_cb, h2 := rules.value_hash(rules.Node_Ref{&cbor_doc, tape.ROOT})
+	h_pr, h3 := rules.value_hash(rules.Value(prog_mems[:]))
+	testing.expect(t, h1 == nil && h2 == nil && h3 == nil && h_mp == h_pr && h_cb == h_pr)
+
+	// Kind guards, NO_NODE bounds guard, small-buf formatting, YAML quoted number decode
+	jdoc, jerr := json.build(transmute([]u8)string(`{"n": 42, "s": "42"}`))
+	testing.expect(t, jerr == nil)
+	defer tape.destroy(&jdoc)
+	small_buf: [2]u8
+	_, _, bad_str := rules.value_string(rules.Node_Ref{&jdoc, 2}, small_buf[:])
+	testing.expect(t, !bad_str)
+	_, _, bad_num := rules.value_number_text(rules.Node_Ref{&jdoc, 4}, small_buf[:])
+	testing.expect(t, !bad_num)
+	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&jdoc, tape.NO_NODE}), rules.Value_Kind.Null)
+
+	ns, nown, nok := rules.value_number_text(i64(123456), small_buf[:], context.allocator)
+	testing.expect(t, nok && nown && ns == "123456")
+	if nown { delete(ns) }
+
+	// YAML quoted number (`!!float "1.5"`) decodes cleanly without failing on quotes
+	ydoc, yerr := yaml.build(transmute([]u8)string("!!float \"1.5\"\n"))
+	testing.expect(t, yerr == nil)
+	defer tape.destroy(&ydoc)
+	eq_y, ey := rules.value_equal(rules.Node_Ref{&ydoc, tape.ROOT}, f64(1.5))
+	testing.expect(t, ey == nil && eq_y)
+
+	// Zero-alloc scalar fast path succeeds even with nil_allocator
+	hs, hse := rules.value_hash(i64(42), .Default, mem.nil_allocator())
+	testing.expect(t, hse == nil && hs != 0)
+	eqs, eqse := rules.value_equal(i64(42), f64(42.0), .Default, mem.nil_allocator())
+	testing.expect(t, eqse == nil && eqs)
+}
+
+@(test)
+leaf_safety_and_enum_fast_path :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// const: NaN / +Inf and enum: [NaN] refuse cleanly instead of matching 0
+	n_nan := rules.Node{kinds = rules.EVERY_KIND, const_of = math.nan_f64(), array = -1, object = -1}
+	_, r_nan := rules.leaf_of(&n_nan, {})
+	testing.expect_value(t, r_nan, "const")
+
+	n_inf := rules.Node{kinds = rules.EVERY_KIND, const_of = math.inf_f64(1), array = -1, object = -1}
+	_, r_inf := rules.leaf_of(&n_inf, {})
+	testing.expect_value(t, r_inf, "const")
+
+	enum_nan := [2]rules.Value{i64(1), math.nan_f64()}
+	n_enan := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = enum_nan[:], array = -1, object = -1}
+	_, r_enan := rules.leaf_of(&n_enan, {})
+	testing.expect_value(t, r_enan, "enum")
+
+	// merged refuses invalid minimum/maximum on either side
+	n_min := rules.Node{kinds = {.Number}, rules = {minimum = "1000"}, array = -1, object = -1}
+	_, r_min := rules.merged(&n_min, {minimum = "bad"})
+	testing.expect_value(t, r_min, "minimum")
+
+	n_max := rules.Node{kinds = {.Number}, rules = {maximum = "bad"}, array = -1, object = -1}
+	_, r_max := rules.merged(&n_max, {maximum = "10"})
+	testing.expect_value(t, r_max, "maximum")
+
+	// kept_leaf refuses multipleOf <= 0 without leaking
+	n_m0 := rules.Node{kinds = {.Number}, rules = {multiple_of = "0"}, array = -1, object = -1}
+	_, r_m0 := rules.leaf_of(&n_m0, {})
+	testing.expect_value(t, r_m0, "multipleOf")
+	n_mneg := rules.Node{kinds = {.Number}, rules = {multiple_of = "-5"}, array = -1, object = -1}
+	_, r_mneg := rules.leaf_of(&n_mneg, {})
+	testing.expect_value(t, r_mneg, "multipleOf")
+
+	// Zero-copy enum_find on long string (>64 B), bool, null, and rejection of non-scalar tape.Kind
+	long_s := strings.repeat("a", 100)
+	defer delete(long_s)
+	vals := [4]rules.Value{long_s, true, false, rules.Null{}}
+	n_e := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = vals[:], array = -1, object = -1}
+	le, re := rules.leaf_of(&n_e, {})
+	testing.expect_value(t, re, "")
+	defer {
+		for k in le.enum_keys { delete(k) }
+		delete(le.enum_keys)
+	}
+	// Works with nil_allocator (proves zero heap allocation for string/bool/null)
+	testing.expect(t, rules.enum_has(&le, .String, long_s, mem.nil_allocator()))
+	testing.expect(t, !rules.enum_has(&le, .String, "other", mem.nil_allocator()))
+	testing.expect(t, rules.enum_has(&le, .True, "", mem.nil_allocator()))
+	testing.expect(t, rules.enum_has(&le, .False, "", mem.nil_allocator()))
+	testing.expect(t, rules.enum_has(&le, .Null, "", mem.nil_allocator()))
+	testing.expect(t, !rules.enum_has(&le, .Plain, "", mem.nil_allocator()))
+	testing.expect(t, !rules.enum_has(&le, .Bytes, "", mem.nil_allocator()))
 }

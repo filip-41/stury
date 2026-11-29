@@ -635,3 +635,76 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 	testing.expect_value(t, u8(res_huge), u8(tape.Fault_Kind.Truncated))
 	testing.expect_value(t, u8(u64(res_huge) >> 8), DETAIL)
 }
+
+// `query` stops early once every limited path reaches its `limit`, avoiding visiting/storing remaining matches.
+@(test)
+query_limit_early_stop :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ITEMS :: 500
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< ITEMS {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, `{{"id":%d,"sub":{{"v":%d}}}}`, i, i)
+	}
+	strings.write_byte(&sb, ']')
+
+	doc, err := mock_build_doc(strings.to_string(sb))
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+
+	p_sub_v := []tape.Step{tape.All{}, tape.Name("sub"), tape.Name("v")}
+	dm1, derr1 := tape.demand_of([][]tape.Step{p_sub_v}, limits = {1})
+	testing.expect_value(t, derr1, nil)
+	defer tape.destroy(&dm1)
+
+	// Tight step budget (`steps = 5`) proves early stop (walking all 500 elements would open 1,001 containers!).
+	q_tight, qerr1 := build.query({&doc, nil}, &dm1, {budget = {steps = 5}})
+	testing.expect_value(t, qerr1, nil)
+	defer tape.destroy(&q_tight)
+
+	q_full, qerr2 := build.query({&doc, nil}, &dm1)
+	testing.expect_value(t, qerr2, nil)
+	defer tape.destroy(&q_full)
+
+	a0, pr0, ok0 := tape.answer({&q_tight, nil}, 0, 0)
+	_, _, extra0 := tape.answer({&q_tight, nil}, 0, 1)
+	f0, fpr0, fok0 := tape.answer({&q_full, nil}, 0, 0)
+	testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&q_tight, a0) == "0" && !extra0)
+	testing.expect(t, fok0 && fpr0 == .Found && a0 == f0)
+
+	// Multi-path all-limited with an early `.Missing` (triggering `q.unsorted`) still stops early and stays exact.
+	p_miss := []tape.Step{tape.Name("missing")}
+	dm2, derr2 := tape.demand_of([][]tape.Step{p_miss, p_sub_v}, limits = {1, 1})
+	testing.expect_value(t, derr2, nil)
+	defer tape.destroy(&dm2)
+
+	q2, qerr3 := build.query({&doc, nil}, &dm2, {budget = {steps = 5}})
+	testing.expect_value(t, qerr3, nil)
+	defer tape.destroy(&q2)
+	_, m_pr, m_ok := tape.answer({&q2, nil}, 0, 0)
+	v2, v2_pr, v2_ok := tape.answer({&q2, nil}, 1, 0)
+	_, _, v2_extra := tape.answer({&q2, nil}, 1, 1)
+	testing.expect(t, m_ok && m_pr == .Wrong_Kind)
+	testing.expect(t, v2_ok && v2_pr == .Found && node_text_raw(&q2, v2) == "0" && !v2_extra)
+
+	// Mixed limited + unlimited paths: limited path caps at 1 while unlimited path visits all 500 elements.
+	p_id := []tape.Step{tape.All{}, tape.Name("id")}
+	dm3, derr3 := tape.demand_of([][]tape.Step{p_sub_v, p_id}, limits = {1, 0})
+	testing.expect_value(t, derr3, nil)
+	defer tape.destroy(&dm3)
+
+	q3, qerr4 := build.query({&doc, nil}, &dm3)
+	testing.expect_value(t, qerr4, nil)
+	defer tape.destroy(&q3)
+	v3, v3_pr, v3_ok := tape.answer({&q3, nil}, 0, 0)
+	_, _, v3_extra := tape.answer({&q3, nil}, 0, 1)
+	last_id, last_pr, last_ok := tape.answer({&q3, nil}, 1, ITEMS - 1)
+	_, _, past_id := tape.answer({&q3, nil}, 1, ITEMS)
+	testing.expect(t, v3_ok && v3_pr == .Found && node_text_raw(&q3, v3) == "0" && !v3_extra)
+	testing.expect(t, last_ok && last_pr == .Found && node_text_raw(&q3, last_id) == "499" && !past_id)
+}

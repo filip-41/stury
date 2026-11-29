@@ -513,7 +513,7 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 		if n.state == .Replaced && n.val.kind == .Base_Ref {
 			eff_bn, eff_h = n.val.base_ref, NO_HANDLE
 		} else if n.state == .Ancestor && !n.has_edits {
-			eff_bn, eff_h = n.base, NO_HANDLE
+			eff_bn, eff_h = node_base_container(n), NO_HANDLE
 		} else if n.state == .Container_Delta {
 			if bc := node_base_container(n); bc != tape.NO_NODE {
 				eff_bn = bc

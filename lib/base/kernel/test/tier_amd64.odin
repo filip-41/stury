@@ -9,6 +9,15 @@ import "core:thread"
 import k "stury:lib/base/kernel"
 import testkit "stury:test/util"
 
+// Concurrent calls to `tier()` race safely on the relaxed-atomic cache and agree across threads.
+// Run standalone (`make test-one P=lib/base/kernel T=tier_concurrent_calls`) to exercise cold `cached_tier == 0`
+// initialization; in full-package runs earlier kernel tests warm `cached_tier` and this exercises steady-state loads.
+@(test)
+tier_concurrent_calls :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	expect_concurrent_calls(t, proc "contextless" () -> k.Tier { return k.tier() })
+}
+
 // The tier a build without `-define:TIER` picks is the one the CPU supports, cross-checked independently against
 // `core:sys/info` on OSes where `core:sys/info` probes `xgetbv` and leaf 7.
 @(test)
@@ -79,11 +88,4 @@ expect_concurrent_calls :: proc(t: ^testing.T, probe: proc "contextless" () -> $
 		testing.expect(t, w.same)
 		testing.expect_value(t, w.got, want)
 	}
-}
-
-// Concurrent calls to `tier()` race safely on the relaxed-atomic cache and agree across threads.
-@(test)
-tier_concurrent_calls :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	expect_concurrent_calls(t, proc "contextless" () -> k.Tier { return k.tier() })
 }

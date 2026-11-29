@@ -1,6 +1,6 @@
-# `git archive` ships the library (core/, json/, dsv/, host/), the command line (cmd/stury) with its test assets, the
-# examples, the test suites, the tools, the benchmark harness, the docs, the Makefile and the licences. From it
-# `make lint test` and `make build-cli` run.
+# `git archive` ships the library (`lib/`), the test runner and suites (`test/`), the benchmark harness (`bench/`),
+# the generators (`tools/`), the docs (`docs/`), the `Makefile` and the licences. From it `make lint` and `make test`
+# run.
 /.github/ export-ignore
 # Generated lookup tables are raw binary blobs (`#load`); never convert line endings on checkout.
 *.bin binary

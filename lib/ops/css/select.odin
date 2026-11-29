@@ -114,8 +114,8 @@ Matcher :: struct {
 	levels:      [dynamic]Level,
 	runs:        [dynamic]Group_Run, // by depth
 	scratch:     [dynamic]u8,
-	steps:       u64,
-	max_steps:   u64,
+	steps_rem:   u64,
+	steps_left:  u64,
 	match_depth: int,
 	err:         tape.Error,
 }
@@ -130,15 +130,17 @@ Matcher :: struct {
 @(require_results)
 select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts: Options, allocator := context.allocator) -> (found: Found, err: tape.Error) {
 	max_steps := opts.budget.steps if opts.budget.steps != 0 else DEFAULT_MAX_STEPS
+	first_chunk := min(max_steps, u64(1024)) if opts.cancel != nil else max_steps
 	m := Matcher {
-		doc       = doc,
-		sel       = sel,
-		opts      = opts,
-		frames    = make([dynamic]Frame, allocator),
-		levels    = make([dynamic]Level, allocator),
-		runs      = make([dynamic]Group_Run, allocator),
-		scratch   = make([dynamic]u8, allocator),
-		max_steps = max_steps,
+		doc        = doc,
+		sel        = sel,
+		opts       = opts,
+		frames     = make([dynamic]Frame, allocator),
+		levels     = make([dynamic]Level, allocator),
+		runs       = make([dynamic]Group_Run, allocator),
+		scratch    = make([dynamic]u8, allocator),
+		steps_rem  = first_chunk,
+		steps_left = max_steps - first_chunk,
 	}
 	defer delete(m.frames)
 	defer delete(m.levels)
@@ -156,6 +158,10 @@ select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts:
 		if _, tabular := doc.ext.format.(tape.Tabular_Ext); tabular {
 			return found, nil
 		}
+	}
+	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		destroy_found(&found)
+		return {}, tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
 	}
 	if len(doc.nodes) > 0 && from < tape.Node_Index(len(doc.nodes)) {
 		base := start(&m, from)
@@ -271,6 +277,9 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 		index := run.index
 		it := children_from(m.doc, parent, run.value)
 		for elem in next_element(m.doc, &it) {
+			if !take_step(m) {
+				return -1
+			}
 			if elem.value == at.value {
 				break
 			}
@@ -290,6 +299,9 @@ group_index :: proc(m: ^Matcher, g: i32) -> i32 {
 	index, count := i32(0), i32(0)
 	it := children_at(m.doc, parent)
 	for elem in next_element(m.doc, &it) {
+		if !take_step(m) {
+			return -1
+		}
 		if !same_type(m, elem.key, at.key) {
 			if m.err != nil {
 				return -1
@@ -447,17 +459,26 @@ push_frame :: #force_inline proc(m: ^Matcher, f: Frame) -> bool {
 
 @(private = "file")
 take_step :: #force_inline proc "contextless" (m: ^Matcher) -> bool {
-	m.steps += 1
-	if intrinsics.expect(m.steps > m.max_steps, false) {
+	if intrinsics.expect(m.steps_rem == 0, false) {
+		return step_refill(m)
+	}
+	m.steps_rem -= 1
+	return true
+}
+
+@(private = "file", cold)
+step_refill :: #force_no_inline proc "contextless" (m: ^Matcher) -> bool {
+	if m.opts.cancel != nil && intrinsics.atomic_load_explicit(m.opts.cancel, .Relaxed) != 0 {
 		m.err = tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
 		return false
 	}
-	if intrinsics.expect(m.opts.cancel != nil && m.steps & 1023 == 0, false) {
-		if intrinsics.atomic_load_explicit(m.opts.cancel, .Relaxed) != 0 {
-			m.err = tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
-			return false
-		}
+	if m.steps_left == 0 {
+		m.err = tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
+		return false
 	}
+	chunk := min(m.steps_left, u64(1024)) if m.opts.cancel != nil else m.steps_left
+	m.steps_left -= chunk
+	m.steps_rem = chunk - 1
 	return true
 }
 
@@ -576,6 +597,9 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 			before := Frame{prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, parent = at.parent, depth = at.depth}
 			prev_k, prev_v := tape.NO_NODE, tape.NO_NODE
 			for g in next_element(m.doc, &it) {
+				if !take_step(m) {
+					return false
+				}
 				if before.index + 1 == at.index {
 					break
 				}
@@ -592,6 +616,9 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 			before := Frame{prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, parent = at.parent, depth = at.depth}
 			prev_k, prev_v := tape.NO_NODE, tape.NO_NODE
 			for g in next_element(m.doc, &it) {
+				if !take_step(m) {
+					return false
+				}
 				if before.index + 1 == at.index {
 					break
 				}
@@ -838,6 +865,9 @@ position :: proc(m: ^Matcher, t: Test, f: i32) -> i64 {
 		index := at.index
 		prev_k, prev_v := at.key, at.value
 		for g in next_element(m.doc, &it) {
+			if !take_step(m) {
+				return 0
+			}
 			index += 1
 			sib := Frame{key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}
 			prev_k, prev_v = g.key, g.value
@@ -864,6 +894,9 @@ position :: proc(m: ^Matcher, t: Test, f: i32) -> i64 {
 	index := u32(0)
 	prev_k, prev_v := tape.NO_NODE, tape.NO_NODE
 	for g in next_element(m.doc, &it) {
+		if !take_step(m) {
+			return 0
+		}
 		index += 1
 		if index == at.index {
 			break
@@ -916,6 +949,9 @@ has :: proc(m: ^Matcher, list: Run, f: i32) -> bool {
 				index := u32(0)
 				prev_k, prev_v := tape.NO_NODE, tape.NO_NODE
 				for g in next_element(m.doc, &it) {
+					if !take_step(m) {
+						return false
+					}
 					index += 1
 					n := len(m.frames)
 					push_frame(m, {key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = f, index = index, depth = at.depth + 1}) or_return
@@ -952,6 +988,9 @@ has :: proc(m: ^Matcher, list: Run, f: i32) -> bool {
 			index := at.index
 			prev_k, prev_v := at.key, at.value
 			for g in next_element(m.doc, &it) {
+				if !take_step(m) {
+					return false
+				}
 				index += 1
 				n := len(m.frames)
 				push_frame(m, {key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}) or_return

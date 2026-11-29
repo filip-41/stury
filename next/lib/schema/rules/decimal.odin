@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 
+@(require_results)
 valid_decimal_text :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 { return false }
 	i := 0
@@ -29,54 +30,106 @@ valid_decimal_text :: proc "contextless" (s: string) -> bool {
 	return i == len(s)
 }
 
+@(private)
+Normalize_Status :: enum u8 { Ok, Invalid, Out_Of_Memory }
+
+@(private = "file", require_results)
+is_ascii_digit :: #force_inline proc "contextless" (c: u8) -> bool {
+	return c >= '0' && c <= '9'
+}
+
+@(require_results)
 normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocator) -> (out: string, owned, ok: bool) {
-	if len(s) == 0 { return "", false, false }
-	need, dst, heap := len(s) + 2, buf, false
+	st: Normalize_Status
+	out, owned, st = normalize_decimal_text_ex(s, buf, allocator)
+	return out, owned, st == .Ok
+}
+
+// Normalizes non-JSON decimal spellings (leading `+`, leading/trailing `.`, digit-separator `_`).
+// Underscores are accepted only strictly between two ASCII digits, and leading `.` requires a following digit.
+@(private, require_results)
+normalize_decimal_text_ex :: proc(s: string, buf: []u8, allocator: runtime.Allocator) -> (out: string, owned: bool, status: Normalize_Status) {
+	if len(s) == 0 { return "", false, .Invalid }
+	start := 0
+	keep_sign := false
+	if s[0] == '+' {
+		start = 1
+	} else if s[0] == '-' {
+		keep_sign = true
+		start = 1
+	}
+	if start >= len(s) { return "", false, .Invalid }
+	prepend_zero := s[start] == '.'
+	if prepend_zero && (start + 1 >= len(s) || !is_ascii_digit(s[start + 1])) {
+		return "", false, .Invalid
+	}
+	need := int(keep_sign) + int(prepend_zero)
+	dots := 0
+	for i in start ..< len(s) {
+		c := s[i]
+		if c == '_' {
+			if i == start || i + 1 >= len(s) || !is_ascii_digit(s[i - 1]) || !is_ascii_digit(s[i + 1]) {
+				return "", false, .Invalid
+			}
+			continue
+		}
+		if c == '.' { dots += 1 }
+		need += 1
+	}
+	end := len(s)
+	if s[end - 1] == '.' && dots == 1 {
+		end -= 1
+		need -= 1
+	}
+	if need <= 0 { return "", false, .Invalid }
+	dst, heap := buf, false
 	if need > len(buf) {
 		raw, err := make([]u8, need, allocator)
-		if err != nil { return "", false, false }
+		if err != nil || len(raw) < need { return "", false, .Out_Of_Memory }
 		dst, heap = raw, true
 	}
-	n, i := 0, 0
-	if s[i] == '+' {
-		i += 1
-	} else if s[i] == '-' {
-		dst[n] = '-'; n += 1; i += 1
-	}
-	if i < len(s) && s[i] == '.' { dst[n] = '0'; n += 1 }
-	for ; i < len(s); i += 1 {
+	n := 0
+	if keep_sign { dst[n] = '-'; n += 1 }
+	if prepend_zero { dst[n] = '0'; n += 1 }
+	for i in start ..< end {
 		if c := s[i]; c != '_' { dst[n] = c; n += 1 }
 	}
-	if n > 0 && dst[n - 1] == '.' { n -= 1 }
 	res := string(dst[:n])
 	if !valid_decimal_text(res) {
 		if heap { delete(dst, allocator) }
-		return "", false, false
+		return "", false, .Invalid
 	}
-	if !heap { return res, false, true }
-	if n == len(dst) { return res, true, true }
-	cp, cerr := strings.clone(res, allocator)
-	delete(dst, allocator)
-	if cerr != nil { return "", false, false }
-	return cp, true, true
+	return res, heap, .Ok
 }
 
+// Non-zero value: (-1)^neg * 0.<head><tail> * 10^(point + ±wide), with `head`/`tail` stripped of leading/trailing zeros.
+// Zero is canonically `head == ""`, `tail == ""`, `neg == false`, `wide == ""`.
 Decimal :: struct {
-	neg:        bool,
-	head, tail: string,
-	point:      i128,
-	wide:       string,
-	wide_neg:   bool,
+	point:            i128,
+	head, tail, wide: string,
+	neg, wide_neg:    bool,
 }
 
+when size_of(int) == 8 {
+	#assert(size_of(Decimal) == 80)
+}
+
+// `EXPONENT_DIGITS`/`LOW_DIGITS`/`LOW_SCALE`: keeps `|low_a - low_b - k ± LOW_SCALE| <= 2e36 + 2e30 << max(i128)` in `sum_order`.
 @(private = "file") EXPONENT_DIGITS     :: 30
-@(private = "file") LOW_DIGITS          :: 36
-@(private = "file") LOW_SCALE           :: i128(1e36)
+@(private)          LOW_DIGITS          :: 36
+@(private)          LOW_SCALE           :: i128(1e36)
 @(private = "file") PLAIN_ZEROS         :: 20
 @(private = "file") LONG_DIVISOR_DIGITS :: 200
+// `MULTIPLE_DIGITS_U64`: `(10^9 - 1)^2 < 10^18 < max(u64)`; `MULTIPLE_DIGITS`: `(10^19 - 1)^2 < 10^38 < max(u128)`.
+@(private = "file") MULTIPLE_DIGITS_U64 :: 9
 @(private = "file") MULTIPLE_DIGITS     :: 19
+// For any divisor Y < 10^200 with trailing zeros stripped, v_2(Y) <= 664 < 700 and v_5(Y) <= 286 < 700,
+// so Y | X * 10^S iff Y | X * 10^700 for every S >= 700.
 @(private = "file") MULTIPLE_SHIFT      :: 700
 
+// Parses exact decimal text into `Decimal` (zero-allocation slices into `text`).
+// Precondition: `text` is empty or satisfies `valid_decimal_text(text)`.
+@(require_results)
 decimal_of :: proc "contextless" (text: string) -> (d: Decimal) {
 	number := text
 	if len(number) > 0 && (number[0] == '-' || number[0] == '+') {
@@ -149,12 +202,13 @@ exponent_of :: proc "contextless" (text: string) -> (neg: bool, digits: string) 
 	return neg, trim_left_zero(text[start:end])
 }
 
-@(private = "file")
+@(private)
 digits_value :: proc "contextless" (digits: string) -> (n: i128) {
 	for c in transmute([]u8)digits { n = n * 10 + i128(c - '0') }
 	return
 }
 
+@(require_results)
 decimal_compare :: proc "contextless" (x, y: Decimal) -> int {
 	if x.neg != y.neg { return -1 if x.neg else 1 }
 	order := int(x.head != "") - int(y.head != "")
@@ -165,20 +219,22 @@ decimal_compare :: proc "contextless" (x, y: Decimal) -> int {
 	return -order if x.neg else order
 }
 
+@(require_results)
 decimal_i64 :: proc "contextless" (d: Decimal) -> (v: i64, ok: bool) {
 	if d.head == "" { return 0, true }
 	digits := len(d.head) + len(d.tail)
 	if d.wide != "" || d.point < i128(digits) || d.point > 19 { return 0, false }
-	m := u128(0)
+	m := u64(0)
 	for s in ([2]string{d.head, d.tail}) {
-		for c in transmute([]u8)s { m = m * 10 + u128(c - '0') }
+		for c in transmute([]u8)s { m = m * 10 + u64(c - '0') }
 	}
 	for _ in digits ..< int(d.point) { m *= 10 }
-	if m > u128(max(i64)) + (1 if d.neg else 0) { return 0, false }
-	if d.neg { return min(i64) if m == u128(max(i64)) + 1 else -i64(m), true }
+	if m > u64(max(i64)) + (1 if d.neg else 0) { return 0, false }
+	if d.neg { return min(i64) if m == u64(max(i64)) + 1 else -i64(m), true }
 	return i64(m), true
 }
 
+@(require_results)
 integral :: proc "contextless" (d: Decimal) -> bool {
 	if d.wide != "" { return !d.wide_neg }
 	return d.head == "" || d.point >= i128(len(d.head) + len(d.tail))
@@ -200,11 +256,17 @@ digit_at :: proc "contextless" (d: Decimal, i: int) -> u8 {
 
 @(private = "file")
 point_order :: proc "contextless" (x, y: Decimal, k: i128 = 0) -> int {
-	switch {
-	case x.wide == "" && y.wide == "":          return sign_of(x.point + k - y.point)
-	case x.wide == "":                          return -point_order(y, x, -k)
-	case y.wide != "" && x.wide_neg != y.wide_neg: return -1 if x.wide_neg else 1
+	if x.wide == "" && y.wide == "" { return sign_of(x.point + k - y.point) }
+	return point_order_wide(x, y, k)
+}
+
+@(private = "file")
+point_order_wide :: #force_no_inline proc "contextless" (x, y: Decimal, k: i128) -> int {
+	if x.wide == "" {
+		t := y.point - k - x.point
+		return sum_order(y.wide, -t, "", 0) if y.wide_neg else -sum_order(y.wide, t, "", 0)
 	}
+	if y.wide != "" && x.wide_neg != y.wide_neg { return -1 if x.wide_neg else 1 }
 	t := x.point + k - y.point
 	return -sum_order(x.wide, -t, y.wide, 0) if x.wide_neg else sum_order(x.wide, t, y.wide, 0)
 }
@@ -221,7 +283,7 @@ sum_order :: proc "contextless" (a: string, ta: i128, b: string, tb: i128) -> in
 	}
 }
 
-@(private = "file")
+@(private)
 split_low :: proc "contextless" (digits: string) -> (high: string, low: i128) {
 	cut := max(len(digits) - LOW_DIGITS, 0)
 	return digits[:cut], digits_value(digits[cut:])
@@ -277,9 +339,10 @@ write_decimal :: proc(b: ^strings.Builder, d: Decimal) {
 	write_point(b, d, -1)
 }
 
+@(private)
 write_point :: proc(b: ^strings.Builder, d: Decimal, offset: i128 = 0) {
 	if d.wide == "" {
-		buf: [41]u8
+		buf: [41]u8 = ---
 		strings.write_string(b, strconv.write_bits_128(buf[:], u128(d.point + offset), 10, true, 128, strconv.digits, {}))
 		return
 	}
@@ -303,9 +366,12 @@ write_point :: proc(b: ^strings.Builder, d: Decimal, offset: i128 = 0) {
 		digits[i] = u8('0' + digit)
 	}
 	if add && carry != 0 { inject_at(&b.buf, start, u8('1')) }
-	for start < len(b.buf) && b.buf[start] == '0' { ordered_remove(&b.buf, start) }
+	for start + 1 < len(b.buf) && b.buf[start] == '0' { ordered_remove(&b.buf, start) }
 }
 
+// Tests whether `y` divides `x` exactly. Uses the mathematical convention `0 | x iff x == 0`
+// (JSON Schema callers reject `multipleOf <= 0` separately).
+@(require_results)
 decimal_multiple_of :: proc "contextless" (x, y: Decimal) -> (multiple, exact: bool) {
 	nx, ny := len(x.head) + len(x.tail), len(y.head) + len(y.tail)
 	switch {
@@ -317,13 +383,38 @@ decimal_multiple_of :: proc "contextless" (x, y: Decimal) -> (multiple, exact: b
 	if point_order(x, y, gap) < 0 { return false, true }
 	shift := MULTIPLE_SHIFT
 	if point_order(x, y, gap - MULTIPLE_SHIFT) < 0 {
+		if len(x.wide) > LOW_DIGITS { return false, false }
 		e := digits_value(x.wide)
-		shift = int(x.point + gap - y.point + (-e if x.wide_neg else e))
+		diff := x.point + gap - y.point + (-e if x.wide_neg else e)
+		if diff < 0 { return false, true }
+		shift = int(min(diff, i128(MULTIPLE_SHIFT)))
+	}
+	if ny <= MULTIPLE_DIGITS_U64 {
+		divisor := u64(0)
+		for i in 0 ..< ny { divisor = divisor * 10 + u64(digit_at(y, i) - '0') }
+		remainder := u64(0)
+		if nx <= 19 {
+			val := u64(0)
+			for i in 0 ..< nx { val = val * 10 + u64(digit_at(x, i) - '0') }
+			remainder = val % divisor
+		} else {
+			for i in 0 ..< nx { remainder = (remainder * 10 + u64(digit_at(x, i) - '0')) % divisor }
+		}
+		if remainder == 0 { return true, true }
+		if shift == 0 { return false, true }
+		power, square := u64(1) % divisor, u64(10) % divisor
+		for k := shift; k > 0; k >>= 1 {
+			if k & 1 != 0 { power = power * square % divisor }
+			square = square * square % divisor
+		}
+		return remainder * power % divisor == 0, true
 	}
 	if ny > MULTIPLE_DIGITS { return long_multiple_of(x, y, shift) }
 	divisor, remainder := u128(0), u128(0)
 	for i in 0 ..< ny { divisor = divisor * 10 + u128(digit_at(y, i) - '0') }
 	for i in 0 ..< nx { remainder = (remainder * 10 + u128(digit_at(x, i) - '0')) % divisor }
+	if remainder == 0 { return true, true }
+	if shift == 0 { return false, true }
 	power, square := u128(1) % divisor, u128(10) % divisor
 	for k := shift; k > 0; k >>= 1 {
 		if k & 1 != 0 { power = power * square % divisor }
@@ -332,14 +423,18 @@ decimal_multiple_of :: proc "contextless" (x, y: Decimal) -> (multiple, exact: b
 	return remainder * power % divisor == 0, true
 }
 
+@(private, require_results)
 divisor_judged :: proc "contextless" (y: Decimal) -> bool {
 	return y.wide == "" && len(y.head) + len(y.tail) <= LONG_DIVISOR_DIGITS
 }
 
 @(private = "file")
-long_multiple_of :: proc "contextless" (x, y: Decimal, shift: int) -> (multiple, exact: bool) {
+long_multiple_of :: #force_no_inline proc "contextless" (x, y: Decimal, shift: int) -> (multiple, exact: bool) {
 	width := len(y.head) + len(y.tail) + 1
-	divisor, remainder: [LONG_DIVISOR_DIGITS + 1]u8
+	divisor: [LONG_DIVISOR_DIGITS + 1]u8 = ---
+	divisor[0] = 0
+	remainder: [LONG_DIVISOR_DIGITS + 1]u8 = ---
+	for i in 0 ..< width { remainder[i] = 0 }
 	for i in 1 ..< width { divisor[i] = digit_at(y, i - 1) - '0' }
 	for i in 0 ..< len(x.head) + len(x.tail) { long_step(remainder[:width], divisor[:width], digit_at(x, i) - '0') }
 	for _ in 0 ..< shift { long_step(remainder[:width], divisor[:width], 0) }

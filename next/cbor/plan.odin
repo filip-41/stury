@@ -53,11 +53,11 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 	i, d, top, c := st.i, st.d, st.top, st.c
 	defer st.i, st.d, st.top, st.c = i, d, top, c
 	stack := &st.stack
-	scratch_part: build.Part
 	part: ^build.Part
 	when RELATIVE {
 		part = &st.counts[0]
 	} else {
+		scratch_part: build.Part
 		part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
 		cut := build.binary_seam_cut(plan, n)
 	}

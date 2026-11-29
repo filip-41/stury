@@ -3,7 +3,6 @@ package cbor
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -473,7 +472,7 @@ cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -
 		src := raw_data(s)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
-			v = simd.bit_and(v, live) if ok else cbor_short_block(src, n)
+			v = (v & live) if ok else cbor_short_block(src, n)
 			if kernel.is_ascii16(v) {
 				p[0] = 0x60 | u8(n)
 				kernel.store16(p[1:], v)

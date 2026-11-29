@@ -4,12 +4,19 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:time"
 import bench "bench:harness"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+
+@(private = "file", cold)
+probe_fail :: proc(msg: string, args: ..any) -> ! {
+	fmt.eprintfln(msg, ..args)
+	os.exit(1)
+}
 
 LOG_COUNT :: 512
 REFUSE_COUNT :: 256
@@ -38,17 +45,45 @@ MOCK_FMT := tape.Format{
 
 mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) { return 0, 0 }
 mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int { return int(t.n) }
-mock_decode :: proc "contextless" (src: []u8, t: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	return string(src[t.lo:][:t.n]), true
+mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+	raw := src[t.lo:][:t.n]
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return string(raw), true
+	}
+	if len(buf) < len(raw) {
+		return "", false
+	}
+	w := 0
+	for i := 0; i < len(raw); i += 1 {
+		if raw[i] == '\\' && i + 1 < len(raw) {
+			i += 1
+		}
+		buf[w] = raw[i]
+		w += 1
+	}
+	return string(buf[:w]), true
 }
 mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
 	return n if ok else {}
 }
 mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	if (t.spelling | o.spelling) & tape.SPELLING_DECODE == 0 {
+		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	}
+	ba, bb: [256]u8 = ---, ---
+	sa, oka := mock_decode(src, t, ba[:], nil)
+	sb, okb := mock_decode(other, o, bb[:], nil)
+	return oka && okb && sa == sb
 }
 mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return tape.text_hash(src[t.lo:][:t.n])
+	}
+	buf: [256]u8 = ---
+	if s, ok := mock_decode(src, t, buf[:], nil); ok {
+		return tape.text_hash(transmute([]u8)s)
+	}
 	return tape.text_hash(src[t.lo:][:t.n])
 }
 
@@ -134,16 +169,16 @@ stream_close :: proc(st: ^Token_Stream, open_idx: u32, ch: u8) {
 	st.skip[open_idx] = end_idx
 }
 
-stream_scalar :: proc(st: ^Token_Stream, kind: tape.Kind, role: tape.Role, text: string) {
+stream_scalar :: proc(st: ^Token_Stream, kind: tape.Kind, role: tape.Role, text: string, spelling: u16 = 0) {
 	lo := u64(len(st.src))
 	append(&st.src, text)
-	append(&st.tokens, tape.Token{lo = lo, n = u32(len(text)), kind = kind, role = role})
+	append(&st.tokens, tape.Token{lo = lo, n = u32(len(text)), kind = kind, role = role, spelling = spelling})
 	append(&st.skip, 0)
 	append(&st.src, ' ')
 }
 
-stream_kv :: proc(st: ^Token_Stream, key: string, kind: tape.Kind, val: string) {
-	stream_scalar(st, .String, .Key, key)
+stream_kv :: proc(st: ^Token_Stream, key: string, kind: tape.Kind, val: string, key_sp: u16 = 0) {
+	stream_scalar(st, .String, .Key, key, key_sp)
 	stream_scalar(st, kind, .Value, val)
 }
 
@@ -555,9 +590,11 @@ Probe_Data :: struct {
 	arena_buf:      []u8,
 	arena:          mem.Arena,
 
-	text_stream:    Token_Stream,
-	refuse_stream:  Token_Stream,
-	tabular:        Tabular_Stream,
+	text_stream:       Token_Stream,
+	refuse_stream:     Token_Stream,
+	dups_first_stream: Token_Stream,
+	refuse_hit_stream: Token_Stream,
+	tabular:           Tabular_Stream,
 
 	log_plan:       typed.Plan,
 	tab_plan:       typed.Plan,
@@ -574,7 +611,7 @@ bench_plan_make_struct :: proc(d: ^Probe_Data) -> u64 {
 	for _ in 0 ..< PLAN_REPS {
 		plan, err := typed.plan_make(Plan_Envelope, "json", {}, context.allocator)
 		if err != nil {
-			return 0
+			probe_fail("typed probe: plan_make_struct failed: %v", err)
 		}
 		sum = sum * 31 + u64(len(plan.records)) * 17 + u64(len(plan.meta)) * 7 + u64(len(plan.strings))
 		typed.plan_destroy(&plan)
@@ -589,7 +626,7 @@ bench_read_text_struct_slice :: proc(d: ^Probe_Data) -> u64 {
 	out: []Log_Entry
 	err := typed.read(d.text_stream.src[:], &out, []Log_Entry, &MOCK_FMT, "json", {}, {plan = &d.log_plan, borrow_strings = true}, a, typed.Text_Reader, walk_text)
 	if err != nil || len(out) != LOG_COUNT {
-		return 0
+		probe_fail("typed probe: read_text_struct_slice failed: err=%v len=%d", err, len(out))
 	}
 	last := out[len(out) - 1]
 	return u64(len(out)) * 31 + u64(last.id) * 17 + u64(last.status) + u64(len(last.tags)) + u64(last.endpoint.port)
@@ -602,10 +639,36 @@ bench_read_refuse_dups :: proc(d: ^Probe_Data) -> u64 {
 	out: []Log_Entry
 	err := typed.read(d.refuse_stream.src[:], &out, []Log_Entry, &MOCK_FMT, "json", {dups = .Refuse}, {plan = &d.log_plan, borrow_strings = true}, a, typed.Refusing_Reader, walk_refusing)
 	if err != nil || len(out) != REFUSE_COUNT {
-		return 0
+		probe_fail("typed probe: read_refuse_dups failed: err=%v len=%d", err, len(out))
 	}
 	last := out[len(out) - 1]
 	return u64(len(out)) * 31 + u64(last.id) * 17 + u64(last.endpoint.port)
+}
+
+bench_read_dups_first :: proc(d: ^Probe_Data) -> u64 {
+	mem.arena_free_all(&d.arena)
+	a := mem.arena_allocator(&d.arena)
+	g_stream = &d.dups_first_stream
+	out: []Log_Entry
+	err := typed.read(d.dups_first_stream.src[:], &out, []Log_Entry, &MOCK_FMT, "json", {dups = .First}, {plan = &d.log_plan, borrow_strings = true}, a, typed.Text_Reader, walk_text)
+	if err != nil || len(out) != REFUSE_COUNT {
+		probe_fail("typed probe: read_dups_first failed: err=%v len=%d", err, len(out))
+	}
+	last := out[len(out) - 1]
+	return u64(len(out)) * 31 + u64(last.id) * 17 + u64(len(last.service)) + u64(last.status)
+}
+
+bench_read_refuse_dups_hit :: proc(d: ^Probe_Data) -> u64 {
+	mem.arena_free_all(&d.arena)
+	a := mem.arena_allocator(&d.arena)
+	g_stream = &d.refuse_hit_stream
+	out: []Log_Entry
+	err := typed.read(d.refuse_hit_stream.src[:], &out, []Log_Entry, &MOCK_FMT, "json", {dups = .Refuse}, {plan = &d.log_plan, borrow_strings = true}, a, typed.Refusing_Reader, walk_refusing)
+	fault, is_fault := err.(tape.Fault)
+	if !is_fault || fault.kind != .Duplicate_Key {
+		probe_fail("typed probe: read_refuse_dups_hit expected Duplicate_Key, got %v", err)
+	}
+	return fault.at * 31 + u64(fault.kind) + 1
 }
 
 bench_read_cells_tabular :: proc(d: ^Probe_Data) -> u64 {
@@ -615,7 +678,7 @@ bench_read_cells_tabular :: proc(d: ^Probe_Data) -> u64 {
 	out: []Tabular_Row
 	err := typed.read(d.tabular.src[:], &out, []Tabular_Row, &MOCK_FMT, "csv", {}, {plan = &d.tab_plan, borrow_strings = true}, a, typed.Cells_Reader, walk_cells)
 	if err != nil || len(out) != TAB_ROWS {
-		return 0
+		probe_fail("typed probe: read_cells_tabular failed: err=%v len=%d", err, len(out))
 	}
 	last := out[len(out) - 1]
 	return u64(len(out)) * 31 + u64(last.ts) + u64(last.status) * 7 + u64(len(last.host))
@@ -625,7 +688,7 @@ bench_marshal_tokens :: proc(d: ^Probe_Data) -> u64 {
 	c: Token_Counter
 	werr, err := typed.marshal(&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &c, count_token, context.allocator)
 	if werr != nil || err != nil {
-		return 0
+		probe_fail("typed probe: marshal_tokens failed: werr=%v err=%v", werr, err)
 	}
 	return c.count * 31 + c.bytes * 17 + c.hash
 }
@@ -646,7 +709,7 @@ bench_marshal_direct_compact :: proc(d: ^Probe_Data) -> u64 {
 	)
 	d.out_buf = w.data
 	if ref != .None || err != nil || w.oom || w.cursor == 0 {
-		return 0
+		probe_fail("typed probe: marshal_direct_compact failed: ref=%v err=%v oom=%v cursor=%d", ref, err, w.oom, w.cursor)
 	}
 	return u64(w.cursor) * 31 + u64(w.data[0]) * 17 + u64(w.data[w.cursor / 2]) * 7 + u64(w.data[w.cursor - 1])
 }
@@ -668,12 +731,12 @@ bench_marshal_direct_sorted :: proc(d: ^Probe_Data) -> u64 {
 	)
 	d.out_buf = w.data
 	if ref != .None || err != nil || w.oom || w.cursor == 0 {
-		return 0
+		probe_fail("typed probe: marshal_direct_sorted failed: ref=%v err=%v oom=%v cursor=%d", ref, err, w.oom, w.cursor)
 	}
 	return u64(w.cursor) * 31 + u64(w.data[0]) * 17 + u64(w.data[w.cursor / 2]) * 7 + u64(w.data[w.cursor - 1])
 }
 
-build_log_stream :: proc(st: ^Token_Stream, count: int) {
+build_log_stream :: proc(st: ^Token_Stream, count: int, with_dups := false, late_dup_only := false) {
 	services := [4]string{"edge-router", "telemetry-v2", "billing-api", "search-coord"}
 	regions := [4]string{"eu-west-1", "us-east-1", "ap-south-1", "us-west-2"}
 	levels := [4]string{"Debug", "Info", "Warn", "Error"}
@@ -708,6 +771,14 @@ build_log_stream :: proc(st: ^Token_Stream, count: int) {
 			stream_kv(st, "retry", .Number, fmt.bprintf(nbuf[:], "%d", i & 7))
 		} else {
 			stream_kv(st, "retry", .Null, "null")
+		}
+		if with_dups && (i & 3) == 0 {
+			// Real + escaped-equivalent duplicates so `.First` exercises duplicate-key skipping and decoding.
+			stream_kv(st, `serv\ice`, .String, "dup-ignored", tape.SPELLING_DECODE)
+			stream_kv(st, "status", .Number, "999")
+		} else if late_dup_only && i == count - 1 {
+			// Escaped-equivalent duplicate on the final record so `.Refuse` tracks the full stream before refusing.
+			stream_kv(st, `serv\ice`, .String, "dup-refused", tape.SPELLING_DECODE)
 		}
 		stream_close(st, obj, '}')
 	}
@@ -771,6 +842,8 @@ main :: proc() {
 		delete(d.arena_buf)
 		stream_destroy(&d.text_stream)
 		stream_destroy(&d.refuse_stream)
+		stream_destroy(&d.dups_first_stream)
+		stream_destroy(&d.refuse_hit_stream)
 		tabular_destroy(&d.tabular)
 		typed.plan_destroy(&d.log_plan)
 		typed.plan_destroy(&d.tab_plan)
@@ -791,6 +864,8 @@ main :: proc() {
 
 	build_log_stream(&d.text_stream, LOG_COUNT)
 	build_log_stream(&d.refuse_stream, REFUSE_COUNT)
+	build_log_stream(&d.dups_first_stream, REFUSE_COUNT, with_dups = true)
+	build_log_stream(&d.refuse_hit_stream, REFUSE_COUNT, late_dup_only = true)
 	build_tabular_stream(&d.tabular)
 	build_marshal_entries(d)
 
@@ -812,9 +887,11 @@ main :: proc() {
 	assert(ref == .None && merr == nil && w_probe.cursor > 0)
 	d.marshal_bytes = w_probe.cursor
 
-	bench.run_with("plan_make_struct", size_of(Plan_Envelope) * PLAN_REPS, d, bench_plan_make_struct)
+	bench.run_with("plan_make_struct", 0, d, bench_plan_make_struct)
 	bench.run_with("read_text_struct_slice", len(d.text_stream.src), d, bench_read_text_struct_slice)
 	bench.run_with("read_refuse_dups", len(d.refuse_stream.src), d, bench_read_refuse_dups)
+	bench.run_with("read_dups_first", len(d.dups_first_stream.src), d, bench_read_dups_first)
+	bench.run_with("read_refuse_dups_hit", len(d.refuse_hit_stream.src), d, bench_read_refuse_dups_hit)
 	bench.run_with("read_cells_tabular", len(d.tabular.src), d, bench_read_cells_tabular)
 	bench.run_with("marshal_tokens", d.marshal_bytes, d, bench_marshal_tokens)
 	bench.run_with("marshal_direct_compact", d.marshal_bytes, d, bench_marshal_direct_compact)

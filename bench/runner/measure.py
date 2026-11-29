@@ -28,6 +28,7 @@ class CaseSample:
     ns_total: int
     bytes_per_iter: int
     checksum: str
+    unit: str = "B"
 
     @property
     def ns_per_iter(self) -> float:
@@ -60,6 +61,7 @@ class CaseSummary:
     ns_a: list[float]
     ns_b: list[float]
     ratios: list[float]  # B_speed / A_speed (>1 means B faster)
+    unit: str = "B"
 
 
 def rss_cap_bytes() -> int:
@@ -85,18 +87,20 @@ def parse_bench_lines(stdout: str) -> list[CaseSample]:
         if not line.startswith("BENCH\t"):
             continue
         parts = line.split("\t")
-        if len(parts) != 6:
+        if len(parts) not in (6, 7):
             continue
         name = parts[1]
         if name in seen:
             raise RuntimeError(f"probe emitted duplicate case name: {name!r}")
         seen.add(name)
+        unit = parts[6].strip() if len(parts) == 7 else "B"
         out.append(CaseSample(
             name=name,
             iters=int(parts[2]),
             ns_total=int(parts[3]),
             bytes_per_iter=int(parts[4]),
             checksum=parts[5],
+            unit=unit,
         ))
     return out
 
@@ -110,20 +114,49 @@ def _clean_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _poll_rss_bytes(pid: int) -> int:
+def _linux_proc_rss_bytes(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+            txt = f.read()
+        if m := re.search(r"^VmRSS:\s*(\d+)\s+kB", txt, re.MULTILINE):
+            return int(m.group(1)) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _poll_rss_bytes(pgid: int) -> int:
+    """Returns summed RSS bytes across the spawned process group so wrappers (`/usr/bin/time`, `perf`) cannot evade the cap."""
     if HOST_OS == "linux":
+        total = 0
         try:
-            txt = open(f"/proc/{pid}/status", encoding="utf-8").read()
-            if m := re.search(r"^VmRSS:\s*(\d+)\s+kB", txt, re.MULTILINE):
-                return int(m.group(1)) * 1024
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", encoding="utf-8") as f:
+                        stat = f.read()
+                    rparen = stat.rfind(")")
+                    if rparen < 0:
+                        continue
+                    fields = stat[rparen + 2 :].split()
+                    if len(fields) >= 3 and int(fields[2]) == pgid:
+                        total += _linux_proc_rss_bytes(int(entry))
+                except (OSError, ValueError):
+                    continue
         except OSError:
-            return 0
+            return _linux_proc_rss_bytes(pgid)
+        return total
     elif HOST_OS == "darwin":
-        r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+        r = subprocess.run(["ps", "-axo", "pgid=,rss="], capture_output=True, text=True)
         if r.returncode == 0:
-            s = r.stdout.strip()
-            if s.isdigit():
-                return int(s) * 1024
+            want = str(pgid)
+            total_kb = 0
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == want and parts[1].isdigit():
+                    total_kb += int(parts[1])
+            return total_kb * 1024
     return 0
 
 
@@ -285,6 +318,7 @@ def run_ab_wall(
             ns_a=ns_a,
             ns_b=ns_b,
             ratios=ratios,
+            unit=sa[0].unit,
         ))
     return summaries, iters_map, structured
 
@@ -349,9 +383,9 @@ def _aggregate_counters(samples: list[CounterSample]) -> CounterSample:
     return CounterSample(
         wall_s=statistics.median(s.wall_s for s in samples),
         peak_rss_bytes=max(s.peak_rss_bytes for s in samples),
-        instructions=min(insns) if insns else None,
+        instructions=int(statistics.median(insns)) if insns else None,
         cycles=int(statistics.median(cycs)) if cycs else None,
-        branches=min(br) if br else None,
+        branches=int(statistics.median(br)) if br else None,
         branch_misses=int(statistics.median(bm)) if bm else None,
         cache_misses=int(statistics.median(cm)) if cm else None,
     )

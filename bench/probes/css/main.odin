@@ -1,9 +1,16 @@
 package css_probe
 
 import "core:fmt"
+import "core:os"
 import bench "bench:harness"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
+
+@(private = "file", cold)
+probe_fail :: proc(msg: string, args: ..any) -> ! {
+	fmt.eprintfln(msg, ..args)
+	os.exit(1)
+}
 
 // Format-free CSS selector compile and select benchmark probe (zero format imports, zero leaks).
 
@@ -274,7 +281,7 @@ bench_compile_selectors :: proc(_: ^Probe_Data) -> u64 {
 		for s in COMPILE_SELECTORS {
 			sel, err := css.compile(s, context.allocator)
 			if err != nil {
-				return 0
+				probe_fail("css probe: compile_selectors failed on %q: %v", s, err)
 			}
 			sum = sum * 31 + u64(len(sel.compounds)) + u64(len(sel.tests)) * 7 + u64(len(sel.text))
 			css.destroy(&sel)
@@ -285,8 +292,8 @@ bench_compile_selectors :: proc(_: ^Probe_Data) -> u64 {
 
 run_select :: proc(doc: ^tape.Document, sel: ^css.Selector) -> u64 {
 	found, err := css.select(doc, tape.ROOT, sel, {attribute = mock_attribute}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || found.partial {
+		probe_fail("css probe: select failed: err=%v partial=%v", err, found.partial)
 	}
 	defer css.destroy_found(&found)
 	sum := u64(len(found.matches)) * 31 + u64(len(found.steps)) * 17

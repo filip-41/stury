@@ -76,10 +76,17 @@ def _render_report(
         lo = (min(s.ratios) - 1.0) * 100.0
         hi = (max(s.ratios) - 1.0) * 100.0
         extra = ""
-        if s.bytes_per_iter > 0:
+        if s.bytes_per_iter > 0 and s.unit == "B":
             gb_a = s.bytes_per_iter / max(med_a, 1e-9)
             gb_b = s.bytes_per_iter / max(med_b, 1e-9)
-            extra = f"  ({gb_a:.2f} -> {gb_b:.2f} GB/s)"
+            if max(gb_a, gb_b) >= 0.1:
+                extra = f"  ({gb_a:.2f} -> {gb_b:.2f} GB/s)"
+            else:
+                extra = f"  ({gb_a * 1e3:.2f} -> {gb_b * 1e3:.2f} MB/s)"
+        elif s.bytes_per_iter > 0 and s.unit:
+            rate_a = (s.bytes_per_iter / max(med_a, 1e-9)) * 1e3
+            rate_b = (s.bytes_per_iter / max(med_b, 1e-9)) * 1e3
+            extra = f"  ({rate_a:.2f} -> {rate_b:.2f} M {s.unit}/s)"
         lines.append(
             f"{s.name[:28]:28} {_fmt_ns(med_a):>10} {_fmt_ns(med_b):>10} "
             f"{med_delta * 100:+7.2f}% {lo:+7.1f}..{hi:+6.1f}% {word:>8} {s.parity:>8}{extra}"

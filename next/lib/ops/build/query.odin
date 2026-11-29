@@ -21,12 +21,13 @@ query :: proc(r: tape.Reader, demand: ^tape.Demand, opts := tape.Options{}, allo
 	scratch := hook.scratch(opts, a, &scratch_local)
 	room: Query_Room = ---
 	dups := tape.read_dups(format, opts.dups) if format != nil else (opts.dups if opts.dups != .Default else .Last)
-	q := Query{r = r, demand = demand, allocator = a, scratch = scratch, ctx = context, room = &room, most = tape.read_depth(opts), steps = opts.budget.steps, dups = dups}
+	q := Query{r = r, demand = demand, allocator = a, scratch = scratch, ctx = context, room = &room, most = tape.read_depth(opts), steps = opts.budget.steps, pending = -1, dups = dups}
 	room_list(&q.answers, room.answers[:], scratch)
 	room_list(&q.frames, room.frames[:], scratch)
 	room_list(&q.live, room.live[:], scratch)
 	room_list(&q.picks, room.picks[:], scratch)
 	room_list(&q.pairs, room.pairs[:], scratch)
+	room_list(&q.made, room.made[:], scratch)
 	defer query_free(&q)
 	e := query_walk(&q)
 	if e == nil {
@@ -48,6 +49,7 @@ Query :: struct {
 	live:      [dynamic]u32,
 	picks:     [dynamic]u32,
 	pairs:     [dynamic]Query_Pair,
+	made:      [dynamic]u32,
 	allocator: runtime.Allocator,
 	scratch:   runtime.Allocator,
 	ctx:       runtime.Context,
@@ -55,6 +57,7 @@ Query :: struct {
 	most:      u64,
 	steps:     u64,
 	opened:    u64,
+	pending:   int, // limited paths still below `limit` when every path is limited, else -1
 	over:      tape.Error,
 	dups:      tape.Duplicates,
 	unsorted:  bool,
@@ -68,9 +71,10 @@ Query_Room :: struct #align (16) {
 	live:    [32 * size_of(u32)]u8,
 	picks:   [32 * size_of(u32)]u8,
 	pairs:   [32 * size_of(Query_Pair)]u8,
+	made:    [32 * size_of(u32)]u8,
 }
 
-#assert(offset_of(Query_Room, frames) % align_of(Query_Frame) == 0 && offset_of(Query_Room, live) % align_of(u32) == 0 && offset_of(Query_Room, picks) % align_of(u32) == 0 && offset_of(Query_Room, pairs) % align_of(Query_Pair) == 0)
+#assert(offset_of(Query_Room, frames) % align_of(Query_Frame) == 0 && offset_of(Query_Room, live) % align_of(u32) == 0 && offset_of(Query_Room, picks) % align_of(u32) == 0 && offset_of(Query_Room, pairs) % align_of(Query_Pair) == 0 && offset_of(Query_Room, made) % align_of(u32) == 0)
 
 @(private = "file")
 room_list :: proc "contextless" (list: ^[dynamic]$T, room: []u8, allocator: runtime.Allocator) {
@@ -177,6 +181,9 @@ query_walk :: proc(q: ^Query) -> runtime.Allocator_Error {
 	if len(dm.paths) == 0 {
 		return nil
 	}
+	if dm.limited {
+		query_init_limits(q) or_return
+	}
 	at, p := tape.root(q.r)
 	if p != .Found {
 		for x in 0 ..< len(dm.paths) {
@@ -186,9 +193,28 @@ query_walk :: proc(q: ^Query) -> runtime.Allocator_Error {
 	}
 	query_push(q, &q.picks, 0) or_return
 	query_visit(q, at, tape.NO_NODE) or_return
-	for len(q.frames) > 0 {
+	for len(q.frames) > 0 && q.pending != 0 {
 		query_step(q) or_return
 	}
+	return nil
+}
+
+@(private = "file", cold, require_results)
+query_init_limits :: #force_no_inline proc "contextless" (q: ^Query) -> runtime.Allocator_Error {
+	paths := len(q.demand.paths)
+	if paths > cap(q.made) {
+		query_grow(q, (^runtime.Raw_Dynamic_Array)(&q.made), size_of(u32), align_of(u32), paths) or_return
+	}
+	query_cut(&q.made, u32(paths))
+	runtime.mem_zero(raw_data(q.made), paths * size_of(u32))
+	all_limited := true
+	for p in q.demand.paths {
+		if p.limit == 0 {
+			all_limited = false
+			break
+		}
+	}
+	q.pending = paths if all_limited else -1
 	return nil
 }
 
@@ -239,7 +265,7 @@ query_visit :: #force_inline proc(q: ^Query, at, owner: tape.Node_Index) -> runt
 			}
 		}
 	}
-	if enters {
+	if enters && q.pending != 0 {
 		return query_open(q, at)
 	}
 	return nil
@@ -504,8 +530,21 @@ query_close :: proc(q: ^Query) {
 }
 
 // `pos` encodes document order: `2 * node` at a node, `2 * end - 1` just before `end` (`before = true`).
+// Each individual path emits answers in monotonically non-decreasing `pos` order, so once a limited path reaches
+// its `limit`, surplus answers are dropped immediately and `q.pending` triggers early stop when all paths settle.
 @(private = "file", require_results)
-query_answer :: #force_inline proc "contextless" (q: ^Query, node: tape.Node_Index, path: u32, outcome: tape.Presence, pos: u64, _: u32) -> runtime.Allocator_Error {
+query_answer :: #force_inline proc "contextless" (q: ^Query, node: tape.Node_Index, path: u32, outcome: tape.Presence, pos: u64, _: u32) -> runtime.Allocator_Error #no_bounds_check {
+	if len(q.made) > 0 {
+		if limit := q.demand.paths[path].limit; limit > 0 {
+			if q.made[path] >= limit {
+				return nil
+			}
+			q.made[path] += 1
+			if q.made[path] == limit && q.pending > 0 {
+				q.pending -= 1
+			}
+		}
+	}
 	a := Query_Answer{node, path, tape.Node_Index((pos + 1) / 2), outcome, pos & 1 != 0}
 	if n := len(q.answers); n > 0 && query_answer_before(a, q.answers[n - 1]) {
 		q.unsorted = true
@@ -606,4 +645,5 @@ query_free :: proc(q: ^Query) {
 	free_list(q, &q.live)
 	free_list(q, &q.picks)
 	free_list(q, &q.pairs)
+	free_list(q, &q.made)
 }

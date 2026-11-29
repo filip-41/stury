@@ -2,10 +2,17 @@ package edit_probe
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import bench "bench:harness"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+
+@(private = "file", cold)
+probe_fail :: proc(msg: string, args: ..any) -> ! {
+	fmt.eprintfln(msg, ..args)
+	os.exit(1)
+}
 
 MUTATE_OBJS :: 128
 MUTATE_EDITS :: 64
@@ -238,8 +245,8 @@ Probe_Data :: struct {
 
 bench_overlay_mutate_fields :: proc(d: ^Probe_Data) -> u64 {
 	ov: edit.Overlay
-	if edit.init(&ov, &d.mutate_store.doc, context.allocator) != nil {
-		return 0
+	if err := edit.init(&ov, &d.mutate_store.doc, context.allocator); err != nil {
+		probe_fail("edit probe: overlay_mutate_fields init failed: %v", err)
 	}
 	defer edit.destroy(&ov)
 
@@ -247,7 +254,7 @@ bench_overlay_mutate_fields :: proc(d: ^Probe_Data) -> u64 {
 	for target, i in d.mutate_targets {
 		h, herr := edit.handle_for_base(&ov, target)
 		if herr != nil {
-			return 0
+			probe_fail("edit probe: overlay_mutate_fields handle_for_base failed: %v", herr)
 		}
 		err: edit.Error
 		switch i & 3 {
@@ -261,12 +268,12 @@ bench_overlay_mutate_fields :: proc(d: ^Probe_Data) -> u64 {
 			}
 		}
 		if err != nil {
-			return 0
+			probe_fail("edit probe: overlay_mutate_fields set failed: %v", err)
 		}
 		sum = sum * 31 + u64(h.idx) + u64(h.gen)
 	}
-	if edit.ensure_linked(&ov) != nil {
-		return 0
+	if err := edit.ensure_linked(&ov); err != nil {
+		probe_fail("edit probe: overlay_mutate_fields ensure_linked failed: %v", err)
 	}
 	return sum + u64(edit.overlay_node_count(&ov))
 }
@@ -277,7 +284,7 @@ bench_effective_members_wide :: proc(d: ^Probe_Data) -> u64 {
 		ms, oks, err := edit.effective_members(&d.wide_ov, d.wide_ov.root, context.allocator)
 		if err != nil || len(ms) == 0 {
 			edit.destroy_effective_members(ms, oks, context.allocator)
-			return 0
+			probe_fail("edit probe: effective_members_wide failed: err=%v len=%d", err, len(ms))
 		}
 		first, last := ms[0], ms[len(ms) - 1]
 		sum = sum * 31 + u64(len(ms)) * 17 + u64(len(first.key)) + u64(len(last.key)) + u64(last.base_idx + 2)
@@ -293,7 +300,7 @@ bench_apply_flat_splices :: proc(d: ^Probe_Data) -> u64 {
 		delete(out)
 		delete(recs)
 		delete(rew)
-		return 0
+		probe_fail("edit probe: apply_flat_splices failed: err=%v len=%d", err, len(out))
 	}
 	defer {
 		delete(out)
@@ -310,7 +317,7 @@ bench_apply_move_splices :: proc(d: ^Probe_Data) -> u64 {
 		delete(out)
 		delete(recs)
 		delete(rew)
-		return 0
+		probe_fail("edit probe: apply_move_splices failed: err=%v len=%d", err, len(out))
 	}
 	defer {
 		delete(out)
@@ -324,7 +331,7 @@ bench_materialize_subtree :: proc(d: ^Probe_Data) -> u64 {
 	mat, err := edit.materialize_subtree(&d.mat_ov, d.mat_ov.root, tape.ROOT, {flags = {.Dedup_Keys, .Include_Root_Comments}}, context.allocator)
 	if err != nil || len(mat.nodes) == 0 {
 		tape.destroy_document(&mat)
-		return 0
+		probe_fail("edit probe: materialize_subtree failed: err=%v nodes=%d", err, len(mat.nodes))
 	}
 	defer tape.destroy_document(&mat)
 	last := mat.nodes[len(mat.nodes) - 1]
@@ -335,7 +342,7 @@ bench_splice_document_inc :: proc(d: ^Probe_Data) -> u64 {
 	spliced, err := edit.splice_document(&d.splice_store.doc, &d.splice_res, {}, probe_walk_fragment, nil, nil, nil, context.allocator)
 	if err != nil || len(spliced.nodes) == 0 {
 		tape.destroy_document(&spliced)
-		return 0
+		probe_fail("edit probe: splice_document_inc failed: err=%v nodes=%d", err, len(spliced.nodes))
 	}
 	defer tape.destroy_document(&spliced)
 	last := spliced.nodes[len(spliced.nodes) - 1]
@@ -525,8 +532,8 @@ main :: proc() {
 	build_mat_fixture(d)
 	build_splice_doc_fixture(d)
 
-	bench.run_with("overlay_mutate_fields", len(d.mutate_store.src), d, bench_overlay_mutate_fields)
-	bench.run_with("effective_members_wide", len(d.wide_store.src) * WIDE_REPS, d, bench_effective_members_wide)
+	bench.run_with("overlay_mutate_fields", 0, d, bench_overlay_mutate_fields)
+	bench.run_with("effective_members_wide", 0, d, bench_effective_members_wide)
 	bench.run_with("apply_flat_splices", len(d.flat_src), d, bench_apply_flat_splices)
 	bench.run_with("apply_move_splices", len(d.move_src), d, bench_apply_move_splices)
 	bench.run_with("materialize_subtree", len(d.mat_store.src), d, bench_materialize_subtree)

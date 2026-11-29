@@ -6,7 +6,6 @@ import "core:math"
 import "core:strings"
 import "core:time"
 import "stury:lib/base/spell"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 

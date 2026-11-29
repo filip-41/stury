@@ -1,10 +1,17 @@
 package diff_probe
 
 import "core:fmt"
+import "core:os"
 import bench "bench:harness"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
+
+@(private = "file", cold)
+probe_fail :: proc(msg: string, args: ..any) -> ! {
+	fmt.eprintfln(msg, ..args)
+	os.exit(1)
+}
 
 TREE_OBJS      :: 256
 SPARSE_OBJS    :: 512
@@ -286,8 +293,8 @@ Probe_Data :: struct {
 
 bench_diff_equal_tree :: proc(d: ^Probe_Data) -> u64 {
 	r, err := diff.diff_documents(&d.tree_a.doc, &d.tree_b.doc, {}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || r.partial || r.too_deep {
+		probe_fail("diff probe: diff_equal_tree failed: err=%v partial=%v too_deep=%v", err, r.partial, r.too_deep)
 	}
 	defer diff.destroy_result(&r)
 	return u64(len(r.changes)) + 1
@@ -295,8 +302,8 @@ bench_diff_equal_tree :: proc(d: ^Probe_Data) -> u64 {
 
 bench_diff_objects_sparse :: proc(d: ^Probe_Data) -> u64 {
 	r, err := diff.diff_documents(&d.sparse_a.doc, &d.sparse_b.doc, {}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || r.partial || r.too_deep {
+		probe_fail("diff probe: diff_objects_sparse failed: err=%v partial=%v too_deep=%v", err, r.partial, r.too_deep)
 	}
 	defer diff.destroy_result(&r)
 	sum := u64(len(r.changes))
@@ -308,8 +315,8 @@ bench_diff_objects_sparse :: proc(d: ^Probe_Data) -> u64 {
 
 bench_diff_arrays_position :: proc(d: ^Probe_Data) -> u64 {
 	r, err := diff.diff_documents(&d.pos_a.doc, &d.pos_b.doc, {arrays = .Position}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || r.partial || r.too_deep {
+		probe_fail("diff probe: diff_arrays_position failed: err=%v partial=%v too_deep=%v", err, r.partial, r.too_deep)
 	}
 	defer diff.destroy_result(&r)
 	return u64(len(r.changes)) * 17 + (u64(r.changes[0].new_node) if len(r.changes) > 0 else 0)
@@ -317,8 +324,8 @@ bench_diff_arrays_position :: proc(d: ^Probe_Data) -> u64 {
 
 bench_diff_arrays_sequence :: proc(d: ^Probe_Data) -> u64 {
 	r, err := diff.diff_documents(&d.seq_a.doc, &d.seq_b.doc, {arrays = .Sequence}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || r.partial || r.too_deep {
+		probe_fail("diff probe: diff_arrays_sequence failed: err=%v partial=%v too_deep=%v", err, r.partial, r.too_deep)
 	}
 	defer diff.destroy_result(&r)
 	sum := u64(len(r.changes))
@@ -330,8 +337,8 @@ bench_diff_arrays_sequence :: proc(d: ^Probe_Data) -> u64 {
 
 bench_diff_arrays_keyed :: proc(d: ^Probe_Data) -> u64 {
 	r, err := diff.diff_documents(&d.keyed_a.doc, &d.keyed_b.doc, {keys = d.key_rules[:]}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || r.partial || r.too_deep {
+		probe_fail("diff probe: diff_arrays_keyed failed: err=%v partial=%v too_deep=%v", err, r.partial, r.too_deep)
 	}
 	defer diff.destroy_result(&r)
 	sum := u64(len(r.changes))
@@ -343,8 +350,8 @@ bench_diff_arrays_keyed :: proc(d: ^Probe_Data) -> u64 {
 
 bench_diff_to_patch :: proc(d: ^Probe_Data) -> u64 {
 	p, err := diff.diff_to_patch(&d.patch_a.doc, &d.patch_b.doc, {}, context.allocator)
-	if err != nil {
-		return 0
+	if err != nil || p.partial || p.too_deep {
+		probe_fail("diff probe: diff_to_patch failed: err=%v partial=%v too_deep=%v", err, p.partial, p.too_deep)
 	}
 	defer diff.destroy_patch(&p)
 	sum := u64(len(p.ops))

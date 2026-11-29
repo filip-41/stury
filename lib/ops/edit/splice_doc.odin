@@ -93,22 +93,22 @@ shift_fragment_tape :: proc(
 		}
 	}
 	// Preserve spelling-encoded non-span fact kinds present on kept nodes without leaking stripped wrapper facts.
-	if d.present & {.Style, .Tag} != {} && d.format != nil && d.format.fact_name != nil {
-		for _, i in sub {
-			at := tape.Node_Index(strip_nodes + i)
-			if .Style in d.present && .Style not_in present {
-				if _, ok := d.format.fact_name(d, at, .Style); ok {
-					present += {.Style}
+	if d.format != nil && d.format.fact_name != nil {
+		if extra := (d.present & {.Style, .Tag, .Name, .Namespace, .Content}) - present; extra != {} {
+			for _, i in sub {
+				at := tape.Node_Index(strip_nodes + i)
+				for kind in extra {
+					if _, ok := d.format.fact_name(d, at, kind); ok {
+						present += {kind}
+						extra -= {kind}
+					}
 				}
-			}
-			if .Tag in d.present && .Tag not_in present {
-				if _, ok := d.format.fact_name(d, at, .Tag); ok {
-					present += {.Tag}
+				if extra == {} {
+					break
 				}
 			}
 		}
 	}
-	present += d.present & {.Name, .Namespace, .Content}
 
 	out_counts := make([dynamic]tape.Child_Count, 0, len(d.counts), allocator) or_return
 	defer delete(out_counts)
@@ -143,8 +143,8 @@ check_depth_budget :: proc(nodes: []tape.Node, max_depth: u32, at: u64, allocato
 
 // Produces a `tape.Document` matching `res.bytes` by incrementally re-walking each `res.splices`
 // region via `walker`, or falling back to `full_build` when structural/root edits require it.
-// When `opts.own_src` is true, `res.allocator` must match `allocator` and ownership of `res.bytes`
-// transfers to the returned `Document`.
+// When `opts.own_src` is true, `res.allocator` must match `allocator`; on success, ownership of
+// `res.bytes` transfers to the returned `Document` and `res.bytes` is cleared to `nil`.
 @(require_results)
 splice_document :: proc(
 	base: ^tape.Document,
@@ -163,6 +163,9 @@ splice_document :: proc(
 		return {}, refuse(.Partial_Document, "cannot splice a partial document")
 	}
 	new_src := res.bytes
+	defer if err == nil && opts.own_src && .Owns_Src in doc.flags {
+		res.bytes = nil
+	}
 
 	if len(res.splices) == 0 {
 		if opts.target != nil && opts.target != base.format {
@@ -450,13 +453,11 @@ assemble_spliced_document :: proc(
 		}
 	}
 
-	// Preserve spelling-encoded non-span fact bits from `base.present` while keeping span-fact bits from `present`.
-	present += base.present & {.Style, .Name, .Namespace, .Content}
 	flags := base.flags - {.Owns_Src, .Mapped_Nodes, .Borrowed}
 	if opts.own_src {
 		flags += {.Owns_Src}
 	}
-	return tape.Document{
+	out_doc := tape.Document{
 		src        = new_src,
 		nodes      = new_nodes,
 		facts      = new_facts,
@@ -467,7 +468,22 @@ assemble_spliced_document :: proc(
 		present    = present,
 		flags      = flags,
 		allocator  = allocator,
-	}, false, nil
+	}
+	// Recompute spelling-encoded non-span fact bits from surviving nodes so removing the last carrier clears the bit.
+	if out_doc.format != nil && out_doc.format.fact_name != nil {
+		if extra := (base.present & {.Style, .Tag, .Name, .Namespace, .Content}) - present; extra != {} {
+			for i := 0; i < len(new_nodes) && extra != {}; i += 1 {
+				at := tape.Node_Index(i)
+				for kind in extra {
+					if _, ok := out_doc.format.fact_name(&out_doc, at, kind); ok {
+						out_doc.present += {kind}
+						extra -= {kind}
+					}
+				}
+			}
+		}
+	}
+	return out_doc, false, nil
 }
 
 // Caller invariant: `prev_metas` is sorted ascending by `src_hi`.
@@ -574,7 +590,10 @@ assemble_spliced_facts :: proc(
 		est += len(ft.facts)
 	}
 	if est == 0 {
-		return nil, {}, false, nil
+		for ft in frags {
+			present += ft.present
+		}
+		return nil, present, false, nil
 	}
 	buf := make([dynamic]tape.Fact, 0, est, allocator) or_return
 	defer delete(buf)

@@ -730,3 +730,297 @@ test_same_document_aliasing :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_nan.changes[0].op, diff.Op.Changed)
 	}
 }
+
+@(test)
+diff_object_key_kinds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	doc_key :: proc(ds: ^Doc_Store, kind: tape.Kind, text: string) -> tape.Node_Index {
+		lo := u64(len(ds.src))
+		append(&ds.src, text)
+		idx := tape.Node_Index(len(ds.nodes))
+		append(&ds.nodes, tape.Node{lo = lo, n = u32(len(text)), kind = kind, role = .Key})
+		return idx
+	}
+
+	// (a) YAML `1: "x"` (.Number key) vs `"1": "x"` (.String key) -> Removed + Added.
+	{
+		da, db: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		ra := doc_open(&da, .Object)
+		doc_key(&da, .Number, "1")
+		doc_str(&da, .Value, "x")
+		doc_close(&da, ra, 1, .Object)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Object)
+		doc_key(&db, .String, "1")
+		doc_str(&db, .Value, "x")
+		doc_close(&db, rb, 1, .Object)
+		doc_finalize(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.partial)
+		testing.expect_value(t, len(r.changes), 2)
+		if len(r.changes) == 2 {
+			testing.expect_value(t, r.changes[0].op, diff.Op.Removed)
+			testing.expect_value(t, r.changes[1].op, diff.Op.Added)
+		}
+	}
+
+	// Bool/Null/Bytes keys stay distinct from String keys with identical spelling.
+	for tc in ([?]struct { kind: tape.Kind, text: string }{
+		{.True, "true"},
+		{.False, "false"},
+		{.Null, "null"},
+		{.Bytes, "raw"},
+	}) {
+		da, db: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		ra := doc_open(&da, .Object)
+		doc_key(&da, tc.kind, tc.text)
+		doc_num(&da, "1")
+		doc_close(&da, ra, 1, .Object)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Object)
+		doc_key(&db, .String, tc.text)
+		doc_num(&db, "1")
+		doc_close(&db, rb, 1, .Object)
+		doc_finalize(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expectf(t, err == nil && len(r.changes) == 2, "key kind %v vs .String (%q): got %d changes", tc.kind, tc.text, len(r.changes))
+	}
+
+	// (b) `{1: "a", "1": "b"}` vs `{1: "a2", "1": "b2"}` -> TWO changes; reordered equal -> ZERO changes.
+	{
+		da, db, dc: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+		defer doc_store_destroy(&dc)
+
+		ra := doc_open(&da, .Object)
+		doc_key(&da, .Number, "1"); doc_str(&da, .Value, "a")
+		doc_key(&da, .String, "1"); doc_str(&da, .Value, "b")
+		doc_close(&da, ra, 2, .Object)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Object)
+		doc_key(&db, .Number, "1"); doc_str(&db, .Value, "a2")
+		doc_key(&db, .String, "1"); doc_str(&db, .Value, "b2")
+		doc_close(&db, rb, 2, .Object)
+		doc_finalize(&db)
+
+		// Same members as `da`, reversed order: must compare equal via `hash_node` and `vals_equal_exact`.
+		rc := doc_open(&dc, .Object)
+		doc_key(&dc, .String, "1"); doc_str(&dc, .Value, "b")
+		doc_key(&dc, .Number, "1"); doc_str(&dc, .Value, "a")
+		doc_close(&dc, rc, 2, .Object)
+		doc_finalize(&dc)
+
+		r_chg, e1 := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r_chg)
+		testing.expect(t, e1 == nil)
+		testing.expect_value(t, len(r_chg.changes), 2)
+		if len(r_chg.changes) == 2 {
+			testing.expect_value(t, r_chg.changes[0].op, diff.Op.Changed)
+			testing.expect_value(t, r_chg.changes[1].op, diff.Op.Changed)
+		}
+
+		r_eq, e2 := diff.diff_documents(&da.doc, &dc.doc, {}, alloc)
+		defer diff.destroy_result(&r_eq)
+		testing.expect(t, e2 == nil && len(r_eq.changes) == 0)
+
+		// Wide (>32-key) object exercising `Doc_Index` with kind-clashing keys (`1` and `"1"`).
+		wa, wb: Doc_Store
+		defer doc_store_destroy(&wa)
+		defer doc_store_destroy(&wb)
+		kbuf: [16]u8 = ---
+		wra := doc_open(&wa, .Object)
+		doc_key(&wa, .Number, "1"); doc_str(&wa, .Value, "a")
+		doc_key(&wa, .String, "1"); doc_str(&wa, .Value, "b")
+		for i in 0 ..< 40 {
+			doc_key(&wa, .String, fmt.bprintf(kbuf[:], "k%02d", i))
+			doc_num(&wa, "0")
+		}
+		doc_close(&wa, wra, 42, .Object)
+		doc_finalize(&wa)
+
+		wrb := doc_open(&wb, .Object)
+		doc_key(&wb, .String, "1"); doc_str(&wb, .Value, "b")
+		doc_key(&wb, .Number, "1"); doc_str(&wb, .Value, "a")
+		for i in 0 ..< 40 {
+			doc_key(&wb, .String, fmt.bprintf(kbuf[:], "k%02d", i))
+			doc_num(&wb, "0")
+		}
+		doc_close(&wb, wrb, 42, .Object)
+		doc_finalize(&wb)
+
+		rw, ew := diff.diff_documents(&wa.doc, &wb.doc, {}, alloc)
+		defer diff.destroy_result(&rw)
+		testing.expect(t, ew == nil && len(rw.changes) == 0)
+	}
+
+	// (c) `.Plain` key `a` vs `.String` key `"a"` -> equal (cross-format JSON/YAML).
+	{
+		da, db: Doc_Store
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		ra := doc_open(&da, .Object)
+		doc_key(&da, .Plain, "a")
+		doc_num(&da, "42")
+		doc_close(&da, ra, 1, .Object)
+		doc_finalize(&da)
+
+		rb := doc_open(&db, .Object)
+		doc_key(&db, .String, "a")
+		doc_num(&db, "42")
+		doc_close(&db, rb, 1, .Object)
+		doc_finalize(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 0)
+	}
+}
+
+@(test)
+diff_and_patch_refuse_partial_and_cut_docs :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	full, ok := parse_mock_json(`{"a":1,"b":[2,3]}`)
+	defer doc_store_destroy(&full)
+	testing.expect(t, ok)
+
+	// 1. `.Cut` flag on either side sets `partial = true` with zero arena allocation.
+	{
+		cut_doc := full.doc
+		cut_doc.flags += {.Cut}
+
+		r1, e1 := diff.diff_documents(&cut_doc, &full.doc, {}, alloc)
+		defer diff.destroy_result(&r1)
+		testing.expect(t, e1 == nil && r1.partial && len(r1.changes) == 0 && r1.arena == nil)
+
+		r2, e2 := diff.diff_documents(&full.doc, &cut_doc, {}, alloc)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, e2 == nil && r2.partial && len(r2.changes) == 0 && r2.arena == nil)
+
+		p1, pe1 := diff.diff_to_patch(&cut_doc, &full.doc, {}, alloc)
+		defer diff.destroy_patch(&p1)
+		testing.expect(t, pe1 == nil && p1.partial && len(p1.ops) == 0 && p1.arena == nil)
+
+		p2, pe2 := diff.diff_to_patch(&full.doc, &cut_doc, {}, alloc)
+		defer diff.destroy_patch(&p2)
+		testing.expect(t, pe2 == nil && p2.partial && len(p2.ops) == 0 && p2.arena == nil)
+	}
+
+	// 2. Non-`.Borrowed` `partial != nil` (e.g. `scan` doc) sets `partial = true`.
+	{
+		part: tape.Partial
+		scan_doc := full.doc
+		scan_doc.partial = &part
+
+		r, err := diff.diff_documents(&scan_doc, &full.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && r.partial && r.arena == nil)
+
+		p, perr := diff.diff_to_patch(&full.doc, &scan_doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && p.partial && p.arena == nil)
+	}
+
+	// 3. `.Borrowed` with `partial != nil`: allowed when all containers are whole, refused when any has `CONTAINER_PARTIAL`.
+	{
+		part: tape.Partial
+		borrowed_whole := full.doc
+		borrowed_whole.flags += {.Borrowed}
+		borrowed_whole.partial = &part
+
+		r_ok, e_ok := diff.diff_documents(&borrowed_whole, &full.doc, {}, alloc)
+		defer diff.destroy_result(&r_ok)
+		testing.expect(t, e_ok == nil && !r_ok.partial && len(r_ok.changes) == 0)
+
+		partial_store, ok2 := parse_mock_json(`{"a":1,"b":[2,3]}`)
+		defer doc_store_destroy(&partial_store)
+		testing.expect(t, ok2)
+		partial_store.nodes[0].spelling |= tape.CONTAINER_PARTIAL
+		partial_store.doc.flags += {.Borrowed}
+		partial_store.doc.partial = &part
+
+		r_bad, e_bad := diff.diff_documents(&partial_store.doc, &full.doc, {}, alloc)
+		defer diff.destroy_result(&r_bad)
+		testing.expect(t, e_bad == nil && r_bad.partial && r_bad.arena == nil)
+
+		p_bad, pe_bad := diff.diff_to_patch(&partial_store.doc, &full.doc, {}, alloc)
+		defer diff.destroy_patch(&p_bad)
+		testing.expect(t, pe_bad == nil && p_bad.partial && p_bad.arena == nil)
+	}
+}
+
+@(test)
+diff_sequence_work_bounds_common_end_trimming :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Exhaust almost all of `MAX_WORK` (67,108,864) on `"burn"` (8191 * 8192 = 67,100,672 checks, leaving ~8,190),
+	// then diff `"trim"` (8,200 shared prefix elements + 1 appended element, edit distance = 1).
+	// Without the `d.work > 0` guard in common-end trimming, `"trim"` trims all 8,200 elements and succeeds without
+	// setting `truncated`; with the guard, `"trim"` stops at `d.work <= 0` and emits a truncated whole-array change.
+	BURN_N :: 8200
+	TRIM_N :: 8200
+	build_doc :: proc(variant: bool) -> Doc_Store {
+		ds: Doc_Store
+		nbuf: [24]u8 = ---
+		root := doc_open(&ds, .Object)
+
+		doc_str(&ds, .Key, "burn")
+		b_arr := doc_open(&ds, .Array)
+		base := 100_000 if variant else 0
+		for i in 0 ..< BURN_N {
+			doc_num(&ds, fmt.bprintf(nbuf[:], "%d", base + i))
+		}
+		doc_close(&ds, b_arr, BURN_N, .Array)
+
+		doc_str(&ds, .Key, "trim")
+		t_arr := doc_open(&ds, .Array)
+		for i in 0 ..< TRIM_N {
+			doc_num(&ds, fmt.bprintf(nbuf[:], "%d", i))
+		}
+		if variant {
+			doc_num(&ds, "999999")
+		}
+		doc_close(&ds, t_arr, TRIM_N + (1 if variant else 0), .Array)
+
+		doc_close(&ds, root, 2, .Object)
+		doc_finalize(&ds)
+		return ds
+	}
+
+	da := build_doc(false)
+	db := build_doc(true)
+	defer doc_store_destroy(&da)
+	defer doc_store_destroy(&db)
+
+	r, err := diff.diff_documents(&da.doc, &db.doc, {max_edits = 16380}, alloc)
+	defer diff.destroy_result(&r)
+	defer free_all(context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect(t, r.truncated)
+	// Both `"burn"` (hit `max_edits` at 16380 < 16400) and `"trim"` (hit `d.work <= 0` during common-end trimming)
+	// must emit whole-array `.Changed` entries rather than trimming past the work cap.
+	testing.expect_value(t, len(r.changes), 2)
+	if len(r.changes) == 2 {
+		testing.expect(t, r.changes[0].op == .Changed && format_path(r.changes[0].path) == ".burn")
+		testing.expect(t, r.changes[1].op == .Changed && format_path(r.changes[1].path) == ".trim")
+	}
+}

@@ -386,11 +386,141 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 		copy(owned_bytes, src)
 		res := edit.Commit_Result{bytes = owned_bytes, allocator = alloc}
 		cloned, serr := edit.splice_document(&doc, &res, {own_src = true}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
-		testing.expect(t, serr == nil && .Owns_Src in cloned.flags)
-		res.bytes = nil
+		testing.expect(t, serr == nil && .Owns_Src in cloned.flags && res.bytes == nil)
 		edit.destroy_commit_result(&res)
 		defer tape.destroy_document(&cloned)
 		docs_semantically_equal(t, &cloned, &doc, "clean splice clone")
+	}
+}
+
+@(test)
+splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. `own_src = true` clears `res.bytes = nil` across empty splices, incremental splice, fallback full build,
+	//    and `full_doc` walker returns; error paths leave `res.bytes` intact for `destroy_commit_result`.
+	{
+		src := transmute([]u8)string(`{"a": 1, "b": 2}`)
+		doc, derr := mj_build(src, alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		// 1a. Zero splices (`own_src = true`).
+		{
+			buf := make([]u8, len(src), alloc)
+			copy(buf, src)
+			res := edit.Commit_Result{bytes = buf, allocator = alloc}
+			out_doc, serr := edit.splice_document(&doc, &res, {own_src = true}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+			testing.expect(t, serr == nil && .Owns_Src in out_doc.flags && res.bytes == nil)
+			edit.destroy_commit_result(&res)
+			defer tape.destroy_document(&out_doc)
+			docs_semantically_equal(t, &out_doc, &doc, "own_src zero splice")
+		}
+
+		a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
+		splices := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("42"), base_node = a_n, flags = {.Subtree_Only}}}
+
+		// 1b. Incremental splice (`own_src = true`).
+		{
+			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+			testing.expect(t, aerr == nil)
+			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+			spliced, serr := edit.splice_document(&doc, &res, {own_src = true}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+			testing.expect(t, serr == nil && .Owns_Src in spliced.flags && res.bytes == nil)
+			edit.destroy_commit_result(&res)
+			defer tape.destroy_document(&spliced)
+			an, _ := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "a")
+			testing.expect_value(t, string(tape.span_bytes(&spliced, spliced.nodes[an].lo, spliced.nodes[an].n)), "42")
+		}
+
+		// 1c. `fallback_full_build` (`walker = nil`, `own_src = true`).
+		{
+			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+			testing.expect(t, aerr == nil)
+			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+			built, serr := edit.splice_document(&doc, &res, {own_src = true}, nil, nil, mj_full_build, nil, alloc)
+			testing.expect(t, serr == nil && .Owns_Src in built.flags && res.bytes == nil)
+			edit.destroy_commit_result(&res)
+			defer tape.destroy_document(&built)
+			an, _ := tape.member(tape.Reader{doc = &built}, tape.ROOT, "a")
+			testing.expect_value(t, string(tape.span_bytes(&built, built.nodes[an].lo, built.nodes[an].n)), "42")
+		}
+
+		// 1d. `ft.full_doc` path (`own_src = true`).
+		{
+			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+			testing.expect(t, aerr == nil)
+			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+			full_walker :: proc(_: rawptr, s: []u8, _: edit.Byte_Range, _: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+				d := mj_build(s, a) or_return
+				return edit.Fragment_Tape{full_doc = d}, nil
+			}
+			full_doc, serr := edit.splice_document(&doc, &res, {own_src = true}, full_walker, nil, nil, nil, alloc)
+			testing.expect(t, serr == nil && .Owns_Src in full_doc.flags && res.bytes == nil)
+			edit.destroy_commit_result(&res)
+			defer tape.destroy_document(&full_doc)
+			an, _ := tape.member(tape.Reader{doc = &full_doc}, tape.ROOT, "a")
+			testing.expect_value(t, string(tape.span_bytes(&full_doc, full_doc.nodes[an].lo, full_doc.nodes[an].n)), "42")
+		}
+
+		// 1e. Error path (`own_src = true` with tight node budget) keeps `res.bytes != nil` so caller frees it cleanly.
+		{
+			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+			testing.expect(t, aerr == nil)
+			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+			_, serr := edit.splice_document(&doc, &res, {own_src = true, budget = {nodes = 2}}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+			testing.expect(t, serr != nil && res.bytes != nil)
+			edit.destroy_commit_result(&res)
+		}
+	}
+
+	// 2. Removing the only spelling-encoded `.Style` / `.Tag` node clears those bits in `spliced.present`,
+	//    while surviving siblings carrying `.Style` / `.Tag` preserve them accurately.
+	{
+		src := transmute([]u8)string(`{"a": "2026-11-29", "b": "keep"}`)
+		doc, derr := mj_build(src, alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		b_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		doc.nodes[a_n].spelling |= MOCK_STYLE_SINGLE | MOCK_TAG_DATE
+		doc.present += {.Style, .Tag}
+
+		// Replace `"a"` (the sole `.Style` and `.Tag` carrier) with plain `99` -> both `.Style` and `.Tag` clear!
+		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
+		sp_a := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("99"), base_node = a_n, flags = {.Subtree_Only}}}
+		out1, recs1, rew1, aerr1 := edit.apply_splices(src, sp_a[:], alloc)
+		testing.expect(t, aerr1 == nil)
+		res1 := edit.Commit_Result{bytes = out1, splices = recs1, rewritten = rew1, allocator = alloc}
+		defer edit.destroy_commit_result(&res1)
+
+		spliced1, serr1 := edit.splice_document(&doc, &res1, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect(t, serr1 == nil)
+		defer tape.destroy_document(&spliced1)
+		testing.expect(t, .Style not_in spliced1.present && .Tag not_in spliced1.present)
+
+		// Now mark `"b"` with `MOCK_STYLE_SINGLE` only: replacing `"a"` keeps `.Style` and clears `.Tag`!
+		doc.nodes[b_n].spelling |= MOCK_STYLE_SINGLE
+		spliced2, serr2 := edit.splice_document(&doc, &res1, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect(t, serr2 == nil)
+		defer tape.destroy_document(&spliced2)
+		testing.expect(t, .Style in spliced2.present && .Tag not_in spliced2.present)
+
+		// Replacing `"b"` while `"a"` is untouched keeps both `.Style` and `.Tag` (even with `len(doc.facts) == 0`)!
+		blo, bhi, _ := edit.node_byte_span(&doc, b_n)
+		sp_b := [1]edit.Splice{{lo = blo, hi = bhi, text = transmute([]u8)string("7"), base_node = b_n, flags = {.Subtree_Only}}}
+		out3, recs3, rew3, aerr3 := edit.apply_splices(src, sp_b[:], alloc)
+		testing.expect(t, aerr3 == nil)
+		res3 := edit.Commit_Result{bytes = out3, splices = recs3, rewritten = rew3, allocator = alloc}
+		defer edit.destroy_commit_result(&res3)
+
+		spliced3, serr3 := edit.splice_document(&doc, &res3, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect(t, serr3 == nil)
+		defer tape.destroy_document(&spliced3)
+		testing.expect(t, .Style in spliced3.present && .Tag in spliced3.present)
 	}
 }
 

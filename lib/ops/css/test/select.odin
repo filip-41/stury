@@ -570,3 +570,107 @@ no_paths_skips_steps :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(css.steps_of(&no_paths, no_paths.matches[i])), 0)
 	}
 }
+
+@(test)
+nth_large_coefficients_exact_reduction :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	md := mock_parse(BOOK)
+	defer mock_doc_destroy(&md)
+
+	// Cancelling large `An+B` coefficients (`|A|, |B| > 10^15`) reduce exactly without saturation.
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000001n-1000000000000000000000000000000)", tape.ROOT), "book#a")
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000000n+1000000000000000000000000000001)", tape.ROOT), "book#a")
+	// `3n - 10^30`: `10^30 mod 3 = 1` -> matches `3k + 2` (2nd and 5th children).
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(3n-1000000000000000000000000000000)", tape.ROOT), "mag#b mag#e")
+	// `-3n + 10^30`: `10^30 mod 3 = 1` -> matches `3k + 1` (1st and 4th children).
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-3n+1000000000000000000000000000000)", tape.ROOT), "book#a book#d")
+	// Multi-quotient Knuth D: `5*(10^30+1) - (5*10^30+3) = 2` and `(5*10^30+7) - 5*(10^30+1) = 2`.
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000001n-5000000000000000000000000000003)", tape.ROOT), "mag#b")
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000001n+5000000000000000000000000000007)", tape.ROOT), "mag#b")
+	// Exact multiple (`rem == 0`): `(10^30)n - 5*10^30` hits `0` then `10^30`, matching nothing.
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000000n-5000000000000000000000000000000)", tape.ROOT), "")
+	// Same signs: `(10^30)n + 2` matches only `n = 0` (2nd child); `0n + 10^30` and `(-10^30)n - 10^30` match nothing.
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000000n+2)", tape.ROOT), "mag#b")
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(0n+1000000000000000000000000000000)", tape.ROOT), "")
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000000n-1000000000000000000000000000000)", tape.ROOT), "")
+	// Leading zeros stripped before fast/cold threshold.
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(00000000000000000002n+00000000000000000001)", tape.ROOT), "book#a book#c mag#e")
+
+	// Heap-allocated > 400-digit cancelling formula exercises dynamic limb buffer and OOM safety.
+	zeros := strings.repeat("0", 420, context.temp_allocator)
+	huge_sel := strings.concatenate({"lib > :nth-child(1", zeros, "3n-3", zeros, "6)"}, context.temp_allocator)
+	// `3*(10^421 + 3) - (3*10^421 + 6) = 3` -> 3rd child (`book#c`).
+	testing.expect_value(t, described(t, &md.doc, huge_sel, tape.ROOT), "book#c")
+	job := Select_Job{&md.doc, huge_sel}
+	sweep := util.sweep_failures(select_with, &job)
+	testing.expectf(t, sweep.bad == 0 && sweep.refused > 0, "huge nth OOM sweep: %v", sweep)
+}
+
+@(test)
+sibling_scans_enforce_step_budget :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 500 `<a>` siblings: `a:nth-last-child(1)` checks the following sibling on every element (~1,000 steps > 700),
+	// and `a:nth-last-child(2n+1)` / `a:nth-last-child(1 of b)` scan O(N^2) ~ 125,000 sibling steps.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<r>")
+	for _ in 0 ..< 500 {
+		strings.write_string(&b, "<a/>")
+	}
+	strings.write_string(&b, "</r>")
+	md := mock_parse(strings.to_string(b))
+	defer mock_doc_destroy(&md)
+
+	sel_last1, err1 := css.compile("a:nth-last-child(1)")
+	testing.expect_value(t, err1, nil)
+	defer css.destroy(&sel_last1)
+
+	tight_opts := MOCK_OPTIONS
+	tight_opts.budget.steps = 700
+	found1, e1 := css.select(&md.doc, tape.ROOT, &sel_last1, tight_opts)
+	defer css.destroy_found(&found1)
+	exc1, is_exc1 := e1.(tape.Exceeded)
+	testing.expect(t, is_exc1 && exc1.kind == .Steps)
+
+	sel_last_odd, err1b := css.compile("a:nth-last-child(2n+1)")
+	testing.expect_value(t, err1b, nil)
+	defer css.destroy(&sel_last_odd)
+
+	opts := MOCK_OPTIONS
+	opts.budget.steps = 2_000
+	found1b, e1b := css.select(&md.doc, tape.ROOT, &sel_last_odd, opts)
+	defer css.destroy_found(&found1b)
+	exc1b, is_exc1b := e1b.(tape.Exceeded)
+	testing.expect(t, is_exc1b && exc1b.kind == .Steps)
+
+	// `a:nth-of-type(500)` scans O(N^2) preceding siblings -> also trips tight budget.
+	sel_type, err2 := css.compile("a:nth-of-type(500)")
+	testing.expect_value(t, err2, nil)
+	defer css.destroy(&sel_type)
+
+	found2, e2 := css.select(&md.doc, tape.ROOT, &sel_type, opts)
+	defer css.destroy_found(&found2)
+	exc2, is_exc2 := e2.(tape.Exceeded)
+	testing.expect(t, is_exc2 && exc2.kind == .Steps)
+
+	// Wide `group_index` rescan: 500 alternating `<a/><b/>` siblings matched by `*` with paths enabled.
+	b2 := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b2, "<r>")
+	for _ in 0 ..< 500 {
+		strings.write_string(&b2, "<a/><b/>")
+	}
+	strings.write_string(&b2, "</r>")
+	md2 := mock_parse(strings.to_string(b2))
+	defer mock_doc_destroy(&md2)
+
+	sel_all, err3 := css.compile("r > *")
+	testing.expect_value(t, err3, nil)
+	defer css.destroy(&sel_all)
+
+	found3, e3 := css.select(&md2.doc, tape.ROOT, &sel_all, opts)
+	defer css.destroy_found(&found3)
+	exc3, is_exc3 := e3.(tape.Exceeded)
+	testing.expect(t, is_exc3 && exc3.kind == .Steps)
+}
