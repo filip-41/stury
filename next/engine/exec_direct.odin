@@ -5,8 +5,8 @@ import "core:encoding/base64"
 import "core:strconv"
 import "stury:json"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import ops_build "stury:lib/ops/build"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
@@ -212,8 +212,8 @@ exec_direct_coarse_parallel :: proc(
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
-	chunks: [ops_build.MAX_RECORD_CHUNKS]ops_build.Record_Chunk = ---
-	nc := ops_build.cut_delim_chunks(src, u64(spell.bom_length(src)), delim, ro.runner, chunks[:])
+	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
+	nc := tape.cut_delim_chunks(src, u64(spell.bom_length(src)), delim, ro.runner, chunks[:])
 	if nc < 2 {
 		return {}, false
 	}
@@ -237,33 +237,30 @@ exec_direct_coarse_parallel :: proc(
 		pr:           ^query.Projection_Template,
 		dem:          ^tape.Demand,
 		opts:         ^Exec_Options,
-		chunks:       []ops_build.Record_Chunk,
-		slots:        []Direct_Chunk_Slot,
-		alloc_wrap:   Locked_Allocator,
-		scratch_wrap: Locked_Allocator,
-		lock_scratch: bool,
+		chunks:         []tape.Record_Chunk,
+		slots:          []Direct_Chunk_Slot,
+		alloc_wrap:     hook.Locked_Allocator,
+		scratch_wrap:   hook.Locked_Allocator,
+		locked_scratch: runtime.Allocator,
 	}
 
 	job := Direct_Job{
-		src          = src,
-		tf           = tf,
-		jspec        = jspec,
-		ro           = ro,
-		pr           = pr,
-		dem          = dem,
-		opts         = opts,
-		chunks       = chunks[:nc],
-		slots        = slots,
-		lock_scratch = has_custom_scratch(ro.scratch),
+		src    = src,
+		tf     = tf,
+		jspec  = jspec,
+		ro     = ro,
+		pr     = pr,
+		dem    = dem,
+		opts   = opts,
+		chunks = chunks[:nc],
+		slots  = slots,
 	}
-	locked_alloc_init(&job.alloc_wrap, opts.allocator)
-	if job.lock_scratch {
-		locked_alloc_init(&job.scratch_wrap, ro.scratch, force_lock = true)
-	}
+	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
+	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
 
 	run_chunk :: proc(arg: rawptr, k: int) {
 		j := (^Direct_Job)(arg)
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		slot := &j.slots[k]
 		c := j.chunks[k]
 		slot.buf = make([dynamic]u8, 0, max(int(c.hi - c.lo) / 2, 256), lalloc)
@@ -271,8 +268,8 @@ exec_direct_coarse_parallel :: proc(
 
 		chunk_ro := j.ro
 		chunk_ro.runner = nil
-		if j.lock_scratch {
-			chunk_ro.scratch = locked_allocator(&j.scratch_wrap)
+		if j.locked_scratch.procedure != nil {
+			chunk_ro.scratch = j.locked_scratch
 		}
 		lr, base_off, oerr_k, oerr_v := open_json_chunk_records(j.src, c, k, j.tf, j.jspec, chunk_ro, j.opts)
 		if oerr_k != .None {

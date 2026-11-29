@@ -79,6 +79,10 @@ Replay :: struct {
 // Sentinel `Expected_Key.word` indicating no key is expected or the key cannot be matched unescaped.
 NO_EXPECTED_KEY :: max(u64)
 
+// Mask over a `tape.Token`'s second word selecting the bits compared by `.Expects` key matching:
+// length (`n`), `kind`, `role`, and `SPELLING_DECODE`.
+KEY_MASK :: u64(0xFFFF_FFFF) | u64(0xFFFF) << 32 | u64(tape.SPELLING_DECODE) << 48
+
 // Pre-encoded key for `.Expects` fast-path matching: `word` is the unescaped key token's second word (or
 // `NO_EXPECTED_KEY`), `head` holds the first up to 8 bytes (little-endian), and `tail` holds the last 8 bytes (or
 // the active byte mask when `len <= 8`). Keys longer than 16 bytes still fall back to the hook after prefix/suffix checks.
@@ -219,25 +223,15 @@ Levels :: struct($Held: proc "contextless" (h: rawptr) -> int, $Grow: proc "cont
 // Returns the open-container stack capacity of a `.Levels` hook `h`.
 levels_held :: #force_inline proc "contextless" (h: ^$H) -> int {
 	L :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 1)
-	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(L, 0), h)
+	f := intrinsics.type_polymorphic_record_parameter_value(L, 0)
+	return f(h)
 }
 
 // Grows the open-container stack of a `.Levels` hook `h` to hold at least `want` levels, returning false on OOM.
 levels_grow :: #force_inline proc "contextless" (h: ^$H, want: int, s: ^Regs, at: u64) -> bool {
 	L :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 1)
-	return levels_grow_by(intrinsics.type_polymorphic_record_parameter_value(L, 1), h, want, s, at)
-}
-
-// Trampoline for invoking a polymorphic record proc parameter; calling `type_polymorphic_record_parameter_value`
-// directly crashes Odin's LLVM backend.
-@(private = "file")
-call_ptr :: #force_inline proc "contextless" ($F: proc "contextless" (h: rawptr) -> $R, h: rawptr) -> R {
-	return F(h)
-}
-
-@(private = "file")
-levels_grow_by :: #force_inline proc "contextless" ($Grow: proc "contextless" (h: rawptr, want: int, s: ^Regs, at: u64) -> bool, h: rawptr, want: int, s: ^Regs, at: u64) -> bool {
-	return Grow(h, want, s, at)
+	f := intrinsics.type_polymorphic_record_parameter_value(L, 1)
+	return f(h, want, s, at)
 }
 
 // Descriptor for `.Rooms`: hooks write each token's node to `Regs.a` inside a buffer ending at `End`. Walks check
@@ -248,18 +242,15 @@ Rooms :: struct($End: proc "contextless" (h: rawptr) -> uintptr, $Grow: proc "co
 // Returns the one-past-the-end address of a `.Rooms` hook's node buffer.
 rooms_end :: #force_inline proc "contextless" (h: ^$H) -> uintptr {
 	R :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 2)
-	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(R, 0), h)
+	f := intrinsics.type_polymorphic_record_parameter_value(R, 0)
+	return f(h)
 }
 
 // Grows a `.Rooms` hook's node buffer for the token at offset `at`, returning false on failure.
 rooms_grow :: #force_inline proc "contextless" (h: ^$H, s: ^Regs, at: u64) -> bool {
 	R :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 2)
-	return rooms_grow_by(intrinsics.type_polymorphic_record_parameter_value(R, 1), h, s, at)
-}
-
-@(private = "file")
-rooms_grow_by :: #force_inline proc "contextless" ($Grow: proc "contextless" (h: rawptr, s: ^Regs, at: u64) -> bool, h: rawptr, s: ^Regs, at: u64) -> bool {
-	return Grow(h, s, at)
+	f := intrinsics.type_polymorphic_record_parameter_value(R, 1)
+	return f(h, s, at)
 }
 
 // Descriptor for `.Keeps`: when a hook returns `.Keep` or `.Keep_Stubs`, the walk switches to inner hook `Inner`
@@ -270,18 +261,15 @@ Keeps :: struct($Inner: typeid, $Of: proc "contextless" (h: rawptr) -> rawptr, $
 keeps_give :: #force_inline proc "contextless" (h: ^$H, s: Regs, t: tape.Token, $STUBS: bool) -> (Regs, Action) {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 3)
 	IDX :: 3 when STUBS else 2
-	return keeps_give_by(intrinsics.type_polymorphic_record_parameter_value(K, IDX), keeps_inner(h), s, t)
+	f := intrinsics.type_polymorphic_record_parameter_value(K, IDX)
+	return f(keeps_inner(h), s, t)
 }
 
 // Returns the inner hook pointer for a `.Keeps` hook `h`.
 keeps_inner :: #force_inline proc "contextless" (h: ^$H) -> rawptr {
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 3)
-	return call_ptr(intrinsics.type_polymorphic_record_parameter_value(K, 1), h)
-}
-
-@(private = "file")
-keeps_give_by :: #force_inline proc "contextless" ($Give: proc "contextless" (h: rawptr, s: Regs, t: tape.Token) -> (Regs, Action), inner: rawptr, s: Regs, t: tape.Token) -> (Regs, Action) {
-	return Give(inner, s, t)
+	f := intrinsics.type_polymorphic_record_parameter_value(K, 1)
+	return f(h)
 }
 
 // Three registers threaded by value across token callbacks for per-token hot state (cursors, pointers, counts).

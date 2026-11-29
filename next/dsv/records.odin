@@ -60,7 +60,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv,
 		err = tape.Bad_Option{"framing"}
 	}
 	if err == nil {
-		err = build.records_path_refused(&FORMATS[spec], framing, path, opts)
+		err = tape.records_path_refused(&FORMATS[spec], framing, path, opts)
 	}
 	if err != nil {
 		r.err, r.at = err, .Done
@@ -219,10 +219,10 @@ walk_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) ->
 records_hold :: proc(r: ^Records, $S: Spec, allocator: runtime.Allocator, path_read := false) -> bool {
 	fail :: proc(r: ^Records, err: tape.Error) -> bool {
 		r.err, r.at = err, .Done
-		build.records_window_end(r)
+		tape.records_window_end(r)
 		return false
 	}
-	if path_read && !build.path_dups(nil, r.opts) {
+	if path_read && !tape.path_dups(nil, r.opts) {
 		return fail(r, tape.Bad_Option{"dups"})
 	}
 	if r.err != nil {
@@ -300,19 +300,29 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 can_parallel_records :: #force_inline proc "contextless" (r: ^Records, cap, min_cap: int, check_steps := false) -> bool {
 	return r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil &&
 		(!check_steps || r.opts.budget.steps == 0) && !r.open && r.at != .Done &&
-		cap >= min_cap && len(r.src) - int(r.pos) >= build.parallel_records_from()
+		cap >= min_cap && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
 }
 
 @(private)
 Dsv_Batch_Head :: struct {
-	r:    ^Records,
-	out:  []tape.Record,
-	read: tape.Read_Options,
+	r:      ^Records,
+	out:    []tape.Record,
+	read:   tape.Read_Options,
+	caller: runtime.Allocator,
 }
 
 @(private)
-dsv_count_chunk_for :: proc($S: Spec) -> proc(data: rawptr, chunk: ^build.Record_Chunk, k: int) {
-	return proc(data: rawptr, chunk: ^build.Record_Chunk, k: int) {
+dsv_cut_window_for :: proc($S: Spec) -> proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
+	return proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
+		d := (^Dsv_Batch_Head)(data)
+		r := d.r
+		return plan_dsv_records_chunks(r.src[:win_end], r.pos, S, r.p, r.opts.runner, chunks, d.caller, cap, win_end < u64(len(r.src)))
+	}
+}
+
+@(private)
+dsv_count_chunk_for :: proc($S: Spec) -> proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
+	return proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
 		r := (^Dsv_Batch_Head)(data).r
 		chunk.count = count_dsv_records(r.src, chunk.lo, chunk.hi, S, r.p)
 	}
@@ -332,7 +342,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 	defer records_release(r, caller)
 	// The run's walk counts cells, which it does only in a text that fits `Token.n`.
 	// In pieces the run starts once a window has held the header.
-	if r.at == .Start && r.opts.pieces != nil || u64(len(r.src)) > u64(max(u32)) || !build.validate_dups(nil, r.opts) || r.max_bytes != 0 || r.quarantine != nil {
+	if r.at == .Start && r.opts.pieces != nil || u64(len(r.src)) > u64(max(u32)) || !tape.validate_dups(nil, r.opts) || r.max_bytes != 0 || r.quarantine != nil {
 		return build.records_validate(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 	}
 	n: int
@@ -340,12 +350,11 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 		if r.width == 0 {
 			n += build.records_validate(r, out[n:n + 1], &FORMATS[S], &RULES, caller, frame, walk, true)
 		}
-		if n < len(out) && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= build.parallel_records_from() {
-			chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk
+		if n < len(out) && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM {
+			chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk
 			if nc := plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller); nc >= 2 {
-				run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, max_bad: int, bad_out: ^[dynamic]build.Bad_Entry, alloc, scratch: runtime.Allocator) {
+				run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, max_bad: int, bad_out: ^[dynamic]build.Bad_Entry, alloc, scratch: runtime.Allocator) {
 					lr := chunk_records((^Records)(data), S, chunk, scratch)
-					bad_out.allocator = alloc
 					for len(bad_out) < max_bad && lr.at != .Done {
 						if records_run(&lr, S) || lr.at == .Done {
 							break
@@ -402,7 +411,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 
 // Builds a worker-local `Records` cursor for parallel chunk `chunk`, with locked `scratch` and serial runner.
 @(private)
-chunk_records :: #force_inline proc "contextless" (parent: ^Records, $S: Spec, chunk: ^build.Record_Chunk, scratch: runtime.Allocator) -> Records {
+chunk_records :: #force_inline proc "contextless" (parent: ^Records, $S: Spec, chunk: ^tape.Record_Chunk, scratch: runtime.Allocator) -> Records {
 	lr := Records {
 		records = {src = parent.src[:chunk.hi], opts = parent.opts, framing = parent.framing, pos = chunk.lo, at = .Open, max_bytes = parent.max_bytes},
 		spec    = S,
@@ -578,11 +587,11 @@ records_ran :: proc(r: ^Records, w: ^Pass($S, $H, $LAX, $C), h: ^Record_Run, res
 }
 
 // Sets the pieces of the records `r` of a text in pieces for the next window once a batch ends, as
-// `build.records_window_end` does, keeping from the record the window's end cut and the bytes before the block the
+// `tape.records_window_end` does, keeping from the record the window's end cut and the bytes before the block the
 // run's pass reads next, where a UTF-8 sequence that runs into it may begin.
 @(private)
 records_run_window_end :: proc "contextless" (r: ^Records) {
-	build.records_window_end(r)
+	tape.records_window_end(r)
 	if p := r.opts.pieces; p != nil && r.carried {
 		pos := (^Piece)(p.state).pos
 		p.keep = min(p.keep, pos - min(pos, 3))
@@ -607,36 +616,33 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 		if r.width == 0 {
 			n += build.records_find(r, path, out[:1], answers[:1], &FORMATS[S], &RULES, read, caller, tape.number_respell, nil, frame, walk)
 		}
-		if cap - n >= 64 && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= build.parallel_records_from() {
-			chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk
-			if nc := plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller); nc >= 2 {
-				Find_Data :: struct {
-					using head: Dsv_Batch_Head,
-					path:       []tape.Step,
-					answers:    []tape.Span_Answer,
+		if cap - n >= 64 && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM {
+			Find_Data :: struct {
+				using head: Dsv_Batch_Head,
+				path:       []tape.Step,
+				answers:    []tape.Span_Answer,
+			}
+			run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, alloc, scratch: runtime.Allocator) {
+				d := (^Find_Data)(data)
+				if chunk.limit == 0 {
+					chunk.end_pos = chunk.lo
+					return
 				}
-				run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, alloc, scratch: runtime.Allocator) {
-					d := (^Find_Data)(data)
-					if chunk.limit == 0 {
-						chunk.end_pos = chunk.lo
+				lr := chunk_records(d.r, S, chunk, scratch)
+				got := build.records_find(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, alloc, tape.number_respell, nil, frame, walk)
+				when S == .Csv {
+					if has_quote_fault(d.out[chunk.offset:][:got]) {
+						chunk.astray = true
 						return
 					}
-					lr := chunk_records(d.r, S, chunk, scratch)
-					got := build.records_find(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, alloc, tape.number_respell, nil, frame, walk)
-					when S == .Csv {
-						if has_quote_fault(d.out[chunk.offset:][:got]) {
-							chunk.astray = true
-							return
-						}
-					}
-					chunk.done, chunk.end_pos, chunk.fatal = got, lr.pos, lr.err
 				}
-				fd := Find_Data{head = {r = r, out = out[n:], read = read}, path = path, answers = answers[n:]}
-				got, done := build.records_find_chunks(r, &FORMATS[S], path, chunks[:nc], cap - n, caller, &fd, dsv_count_chunk_for(S), run_chunk)
-				n += got
-				if done {
-					return n
-				}
+				chunk.done, chunk.end_pos, chunk.fatal = got, lr.pos, lr.err
+			}
+			fd := Find_Data{head = {r = r, out = out[n:], read = read, caller = caller}, path = path, answers = answers[n:]}
+			got, done := build.records_find_chunks(r, &FORMATS[S], path, '\n', cap - n, caller, &fd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_chunk)
+			n += got
+			if done {
+				return n
 			}
 		}
 	}
@@ -649,7 +655,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 		return record_frame(container_of(r, Records, "records"), S)
 	}
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walked_by(container_of(r, Records, "records"), S, lo, cut, alone, h, regs, a, ctx, build.scanner_key_skip_hook)
+		return record_walked_by(container_of(r, Records, "records"), S, lo, cut, alone, h, regs, a, ctx, build.scanner_columns_hook)
 	}
 	if !records_hold(r, S, caller, true) {
 		return 0
@@ -664,69 +670,44 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			}
 		}
 		if r.width > 0 {
-			chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk
-			if nc := plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller); nc >= 2 {
-				Scan_Data :: struct {
-					using head:  Dsv_Batch_Head,
-					demand:      ^tape.Demand,
-					docs:        []tape.Document,
-					saved_width: int,
+			Scan_Data :: struct {
+				using head:  Dsv_Batch_Head,
+				demand:      ^tape.Demand,
+				docs:        []tape.Document,
+				saved_width: int,
+			}
+			run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, block: ^tape.Record_Block, batch_alloc, scratch: runtime.Allocator) {
+				d := (^Scan_Data)(data)
+				if chunk.limit == 0 {
+					chunk.end_pos = chunk.lo
+					return
 				}
-				run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, block: ^tape.Record_Block, batch_alloc, scratch: runtime.Allocator) {
-					d := (^Scan_Data)(data)
-					if chunk.limit == 0 {
-						chunk.end_pos = chunk.lo
-						return
-					}
-					lr := chunk_records(d.r, S, chunk, scratch)
-					got := build.records_scan(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, block.backing, nil, node_bound, frame, walk)
-					for i in 0 ..< got {
-						if d.docs[chunk.offset + i].allocator.procedure != nil {
-							d.docs[chunk.offset + i].allocator = batch_alloc
-						}
-					}
-					block^ = lr.block
-					if k == 0 && d.saved_width == 0 && got > 0 && d.out[chunk.offset].err != nil {
+				lr := chunk_records(d.r, S, chunk, scratch)
+				lr.block = block^
+				got := build.records_scan(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, block.backing, nil, node_bound, frame, walk, batch_alloc)
+				block^ = lr.block
+				if k == 0 && d.saved_width == 0 && got > 0 && d.out[chunk.offset].err != nil {
+					chunk.astray = true
+					return
+				}
+				when S == .Csv {
+					if has_quote_fault(d.out[chunk.offset:][:got]) {
 						chunk.astray = true
 						return
 					}
-					when S == .Csv {
-						if has_quote_fault(d.out[chunk.offset:][:got]) {
-							chunk.astray = true
-							return
-						}
-					}
-					chunk.done, chunk.end_pos, chunk.fatal = got, lr.pos, lr.err
 				}
-				sd := Scan_Data{head = {r = r, out = out, read = read}, demand = demand, docs = docs, saved_width = saved_width}
-				saved_pos, saved_index, saved_at := r.pos, r.index, r.at
-				if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, chunks[:nc], cap, caller, &sd, dsv_count_chunk_for(S), run_chunk); done {
-					return n
-				}
-				r.pos, r.index, r.at = saved_pos, saved_index, saved_at
+				chunk.done, chunk.end_pos, chunk.fatal = got, lr.pos, lr.err
 			}
+			sd := Scan_Data{head = {r = r, out = out, read = read, caller = caller}, demand = demand, docs = docs, saved_width = saved_width}
+			saved_pos, saved_index, saved_at := r.pos, r.index, r.at
+			if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_chunk); done {
+				return n
+			}
+			r.pos, r.index, r.at = saved_pos, saved_index, saved_at
 		}
 		r.width = saved_width
 	}
 	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
-}
-
-// Counts records in `src[lo:hi]` for parallel DSV find/scan slot planning.
-@(private)
-count_dsv_records :: proc "contextless" (src: []u8, lo, hi: u64, $S: Spec, p: Pass_Options) -> (count: u64) {
-	pos := int(lo)
-	end := int(hi)
-	sub := src[:end]
-	for pos < end {
-		at := record_start(sub, pos, p.comment)
-		if at >= end {
-			break
-		}
-		count += 1
-		line_end, _ := frame_line(sub, at, S, p.delim)
-		pos = min(line_end + 1, end)
-	}
-	return
 }
 
 // The next record's first byte and its end, its line end less a CR, past which the walk does not read. False once the

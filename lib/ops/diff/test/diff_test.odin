@@ -1,0 +1,653 @@
+package diff_test
+
+import "base:runtime"
+import "core:fmt"
+import "core:math/rand"
+import "core:mem"
+import "core:strings"
+import "core:testing"
+import "stury:lib/core/tape"
+import "stury:lib/ops/diff"
+import "stury:test/util"
+
+// Format-free unit tests for `stury:lib/ops/diff` (zero format-package imports).
+
+@(test)
+diff_objects_escapes_and_empty_docs :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Nil and empty documents.
+	{
+		r0, e0 := diff.diff_documents(nil, nil, {}, alloc)
+		testing.expect(t, e0 == nil && len(r0.changes) == 0 && r0.arena == nil)
+		diff.destroy_result(&r0)
+		diff.destroy_result(nil)
+		diff.destroy_patch(nil)
+
+		empty: tape.Document
+		one, ok := parse_mock_json(`{"a":1}`)
+		defer doc_store_destroy(&one)
+		testing.expect(t, ok)
+
+		r_add, e_add := diff.diff_documents(&empty, &one.doc, {}, alloc)
+		defer diff.destroy_result(&r_add)
+		testing.expect(t, e_add == nil && len(r_add.changes) == 1 && r_add.changes[0].op == .Added)
+
+		r_rem, e_rem := diff.diff_documents(&one.doc, &empty, {}, alloc)
+		defer diff.destroy_result(&r_rem)
+		testing.expect(t, e_rem == nil && len(r_rem.changes) == 1 && r_rem.changes[0].op == .Removed)
+	}
+
+	// Object changes, additions, removals, nested identical subtrees.
+	{
+		a, oka := parse_mock_json(`{"a":1,"b":2,"c":3,"nested":{"x":[1,2]}}`)
+		b, okb := parse_mock_json(`{"b":2,"a":5,"d":4,"nested":{"x":[1,2]}}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		testing.expect(t, oka && okb)
+
+		r, err := diff.diff_documents(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		defer free_all(context.temp_allocator)
+		testing.expect(t, err == nil && len(r.changes) == 3)
+		testing.expect(t, r.changes[0].op == .Changed && format_path(r.changes[0].path) == ".a")
+		testing.expect(t, r.changes[1].op == .Removed && format_path(r.changes[1].path) == ".c")
+		testing.expect(t, r.changes[2].op == .Added && format_path(r.changes[2].path) == ".d")
+
+		// Identical documents allocate no output arena.
+		r_eq, err_eq := diff.diff_documents(&a.doc, &a.doc, {}, alloc)
+		defer diff.destroy_result(&r_eq)
+		testing.expect(t, err_eq == nil && len(r_eq.changes) == 0 && r_eq.arena == nil)
+	}
+
+	// >256-byte escaped object key and escaped string values.
+	{
+		defer free_all(context.temp_allocator)
+		long_key := strings.concatenate({strings.repeat("k", 264, context.temp_allocator), `\n`, "end"}, context.temp_allocator)
+		sa := fmt.tprintf(`{{"%s":"hi\nthere","keep":true}}`, long_key)
+		sb := fmt.tprintf(`{{"%s":"hi\tthere","keep":true}}`, long_key)
+		a, oka := parse_mock_json(sa)
+		b, okb := parse_mock_json(sb)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		testing.expect(t, oka && okb)
+
+		r, err := diff.diff_documents(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && r.changes[0].op == .Changed)
+
+		p, perr := diff.diff_to_patch(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].op == .Replace)
+	}
+}
+
+@(test)
+diff_sequence_myers_position_set_and_bounds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// .Sequence, .Set, .Position modes.
+	{
+		a, _ := parse_mock_json(`[3,1,2]`)
+		b, _ := parse_mock_json(`[1,2,3]`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		r_seq, _ := diff.diff_documents(&a.doc, &b.doc, {arrays = .Sequence}, alloc)
+		defer diff.destroy_result(&r_seq)
+		testing.expect_value(t, len(r_seq.changes), 2)
+
+		r_set, _ := diff.diff_documents(&a.doc, &b.doc, {arrays = .Set}, alloc)
+		defer diff.destroy_result(&r_set)
+		testing.expect_value(t, len(r_set.changes), 0)
+
+		r_pos, _ := diff.diff_documents(&a.doc, &b.doc, {arrays = .Position}, alloc)
+		defer diff.destroy_result(&r_pos)
+		testing.expect_value(t, len(r_pos.changes), 3)
+	}
+
+	// Empty-vs-non-empty fast path at exact `max_edits` and `max_edits + 1`, plus `edit_cap == 1` replacement.
+	{
+		e0, _ := parse_mock_json(`[]`)
+		e3, _ := parse_mock_json(`[1,2,3]`)
+		e3b, _ := parse_mock_json(`[1,9,3]`)
+		defer doc_store_destroy(&e0)
+		defer doc_store_destroy(&e3)
+		defer doc_store_destroy(&e3b)
+
+		r1, err1 := diff.diff_documents(&e0.doc, &e3.doc, {max_edits = 3}, alloc)
+		defer diff.destroy_result(&r1)
+		testing.expect(t, err1 == nil && !r1.truncated && len(r1.changes) == 3)
+
+		r2, err2 := diff.diff_documents(&e3.doc, &e0.doc, {max_edits = 3}, alloc)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, err2 == nil && !r2.truncated && len(r2.changes) == 3)
+
+		r3, err3 := diff.diff_documents(&e0.doc, &e3.doc, {max_edits = 2}, alloc)
+		defer diff.destroy_result(&r3)
+		testing.expect(t, err3 == nil && r3.truncated && len(r3.changes) == 1)
+
+		r4, err4 := diff.diff_documents(&e3.doc, &e3b.doc, {max_edits = 1}, alloc)
+		defer diff.destroy_result(&r4)
+		testing.expect(t, err4 == nil && r4.truncated && len(r4.changes) == 1)
+	}
+
+	// Multi-hunk `s.found` boundary (6 total edits: 3 replacements) at `max_edits = 5` vs `6`.
+	{
+		a, _ := parse_mock_json(`[1,2,3,4,5,6]`)
+		b, _ := parse_mock_json(`[9,2,3,8,5,7]`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		r5, _ := diff.diff_documents(&a.doc, &b.doc, {max_edits = 5}, alloc)
+		defer diff.destroy_result(&r5)
+		testing.expect(t, r5.truncated && len(r5.changes) == 1)
+
+		r6, _ := diff.diff_documents(&a.doc, &b.doc, {max_edits = 6}, alloc)
+		defer diff.destroy_result(&r6)
+		testing.expect(t, !r6.truncated && len(r6.changes) == 3)
+	}
+
+	// Randomized Myers LCS minimality check against O(NM) DP oracle.
+	lcs_len :: proc(xs, ys: []int) -> int {
+		row := make([]int, len(ys) + 1, context.temp_allocator)
+		for x in xs {
+			diag := 0
+			for y, j in ys {
+				above := row[j + 1]
+				row[j + 1] = diag + 1 if x == y else max(row[j + 1], row[j])
+				diag = above
+			}
+		}
+		return row[len(ys)]
+	}
+
+	state: rand.Default_Random_State
+	rng := util.seeded(t, &state, 0x5d1ff)
+	for _ in 0 ..< util.rounds(120) {
+		defer free_all(context.temp_allocator)
+		xs := make([]int, rand.int_max(20, rng), context.temp_allocator)
+		ys := make([]int, rand.int_max(20, rng), context.temp_allocator)
+		alpha := 2 + rand.int_max(5, rng)
+		for &x in xs {
+			x = rand.int_max(alpha, rng)
+		}
+		for &y in ys {
+			y = rand.int_max(alpha, rng)
+		}
+
+		var_doc :: proc(vs: []int) -> Doc_Store {
+			ds: Doc_Store
+			root := doc_open(&ds, .Array)
+			buf: [24]u8 = ---
+			for v in vs {
+				doc_num(&ds, fmt.bprintf(buf[:], "%d", v))
+			}
+			doc_close(&ds, root, len(vs), .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+		a := var_doc(xs)
+		b := var_doc(ys)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		res, err := diff.diff_documents(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_result(&res)
+		testing.expect(t, err == nil)
+		rem, add := 0, 0
+		for c in res.changes {
+			switch c.op {
+			case .Removed: rem += 1
+			case .Added:   add += 1
+			case .Changed: rem, add = rem + 1, add + 1
+			case .Fact:
+			}
+		}
+		keep := lcs_len(xs, ys)
+		testing.expectf(t, rem == len(xs) - keep && add == len(ys) - keep, "rem=%d add=%d want %d %d", rem, add, len(xs) - keep, len(ys) - keep)
+	}
+}
+
+@(test)
+diff_keyed_matching_old_path_and_unused_keys :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	defer free_all(context.temp_allocator)
+
+	// Moved keyed element sets `path` to new index and `old_path` to old index.
+	{
+		a, _ := parse_mock_json(`[{"id":1,"v":"a"},{"id":2,"v":"b"},{"id":3,"v":"c"}]`)
+		b, _ := parse_mock_json(`[{"id":3,"v":"c"},{"id":2,"v":"B"},{"id":4,"v":"d"}]`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		rules := []diff.Key_Rule{{member = "id"}}
+		r, err := diff.diff_documents(&a.doc, &b.doc, {keys = rules}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 3 && len(r.unused_keys) == 0)
+		testing.expect_value(t, format_path(r.changes[0].path), "[1].v")
+		testing.expect_value(t, format_path(r.changes[0].old_path), "[1].v")
+
+		// Swap indices 0 and 1 so `old_path != path`.
+		a2, _ := parse_mock_json(`[{"id":1,"v":"a"},{"id":2,"v":"b"}]`)
+		b2, _ := parse_mock_json(`[{"id":2,"v":"B"},{"id":1,"v":"a"}]`)
+		defer doc_store_destroy(&a2)
+		defer doc_store_destroy(&b2)
+		r2, err2 := diff.diff_documents(&a2.doc, &b2.doc, {keys = rules}, alloc)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, err2 == nil && len(r2.changes) == 1)
+		testing.expect_value(t, format_path(r2.changes[0].path), "[0].v")
+		testing.expect_value(t, format_path(r2.changes[0].old_path), "[1].v")
+	}
+
+	// `probe_key_side` handles `tape.Name`, `tape.Index` (`tape.element`), and `tape.All` on identical docs.
+	{
+		doc, _ := parse_mock_json(`{"groups":[{"rows":[{"id":1}]},{"rows":[{"id":2}]}]}`)
+		defer doc_store_destroy(&doc)
+		r_idx := []diff.Key_Rule{{at = {tape.Name("groups"), tape.Index(1), tape.Name("rows")}, member = "id"}}
+		res1, err1 := diff.diff_documents(&doc.doc, &doc.doc, {keys = r_idx}, alloc)
+		defer diff.destroy_result(&res1)
+		testing.expect(t, err1 == nil && len(res1.unused_keys) == 0)
+
+		r_all := []diff.Key_Rule{{at = {tape.Name("groups"), tape.All{}, tape.Name("rows")}, member = "id"}}
+		res2, err2 := diff.diff_documents(&doc.doc, &doc.doc, {keys = r_all}, alloc)
+		defer diff.destroy_result(&res2)
+		testing.expect(t, err2 == nil && len(res2.unused_keys) == 0)
+
+		r_miss := []diff.Key_Rule{{at = {tape.Name("missing")}, member = "id"}}
+		res3, err3 := diff.diff_documents(&doc.doc, &doc.doc, {keys = r_miss}, alloc)
+		defer diff.destroy_result(&res3)
+		testing.expect(t, err3 == nil && len(res3.unused_keys) == 1 && res3.unused_keys[0] == 0)
+	}
+
+	// Early truncation (`max_changes`) or `too_deep` MUST NOT emit false-positive `unused_keys`.
+	{
+		a, _ := parse_mock_json(`{"a":1,"b":2,"rows":[{"id":1}]}`)
+		b, _ := parse_mock_json(`{"a":9,"b":9,"rows":[{"id":1}]}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		rules := []diff.Key_Rule{{at = {tape.Name("rows")}, member = "id"}}
+
+		rt, et := diff.diff_documents(&a.doc, &b.doc, {keys = rules, max_changes = 1}, alloc)
+		defer diff.destroy_result(&rt)
+		testing.expect(t, et == nil && rt.truncated && len(rt.unused_keys) == 0)
+
+		rd, ed := diff.diff_documents(&a.doc, &b.doc, {keys = rules, max_depth = 1}, alloc)
+		defer diff.destroy_result(&rd)
+		testing.expect(t, ed == nil && rd.too_deep && len(rd.unused_keys) == 0)
+	}
+}
+
+@(test)
+diff_bytes_vs_string_and_number_edges :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// `Class.Bytes` vs `Class.String` with identical raw bytes must differ with `kind_changed = true`.
+	{
+		db1, db2, ds: Doc_Store
+		defer doc_store_destroy(&db1)
+		defer doc_store_destroy(&db2)
+		defer doc_store_destroy(&ds)
+
+		r1 := doc_open(&db1, .Array); doc_bytes(&db1, transmute([]u8)string("abc")); doc_close(&db1, r1, 1, .Array); doc_finalize(&db1)
+		r2 := doc_open(&db2, .Array); doc_bytes(&db2, transmute([]u8)string("abc")); doc_close(&db2, r2, 1, .Array); doc_finalize(&db2)
+		r3 := doc_open(&ds, .Array);  doc_str(&ds, .Value, "abc");                  doc_close(&ds, r3, 1, .Array);  doc_finalize(&ds)
+
+		eq, e1 := diff.diff_documents(&db1.doc, &db2.doc, {}, alloc)
+		defer diff.destroy_result(&eq)
+		testing.expect(t, e1 == nil && len(eq.changes) == 0)
+
+		ne, e2 := diff.diff_documents(&db1.doc, &ds.doc, {}, alloc)
+		defer diff.destroy_result(&ne)
+		testing.expect(t, e2 == nil && len(ne.changes) == 1 && ne.changes[0].kind_changed)
+
+		p, pe := diff.diff_to_patch(&db1.doc, &ds.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, pe == nil && len(p.ops) == 1 && p.ops[0].op == .Replace)
+	}
+
+	// Number edge cases: `-0.0 == 0`, `NaN != NaN`, `±Inf`, `min(i64)-1`, `max(u64)`, `2^64`, `F64_MAX`, `+10^20+1`,
+	// decoded `.Wide` `-1e400` -> `-Inf`, and undecodable `.Raw_Bytes` fallback.
+	num_doc :: proc(txt: string, sp: u16 = 0) -> Doc_Store {
+		ds: Doc_Store
+		r := doc_open(&ds, .Array)
+		doc_num(&ds, txt, sp)
+		doc_close(&ds, r, 1, .Array)
+		doc_finalize(&ds)
+		return ds
+	}
+	expect_num_eq :: proc(t: ^testing.T, a_txt: string, a_sp: u16, b_txt: string, b_sp: u16, want_eq: bool, loc := #caller_location) {
+		da := num_doc(a_txt, a_sp)
+		db := num_doc(b_txt, b_sp)
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, context.allocator)
+		defer diff.destroy_result(&r)
+		testing.expectf(t, err == nil && (len(r.changes) == 0) == want_eq, "%q vs %q: got %d changes, want_eq=%v", a_txt, b_txt, len(r.changes), want_eq, loc = loc)
+	}
+
+	expect_num_eq(t, "-0.0", 0, "0", 0, true)
+	expect_num_eq(t, "1.0", 0, "1", 0, true)
+	expect_num_eq(t, "1e2", 0, "100", 0, true)
+	expect_num_eq(t, "NaN", 0, "NaN", 0, false)
+	expect_num_eq(t, "+Inf", 0, "Inf", 0, true)
+	expect_num_eq(t, "-Inf", 0, "-Inf", 0, true)
+	expect_num_eq(t, "+Inf", 0, "-Inf", 0, false)
+	expect_num_eq(t, "-9223372036854775808", 0, "-9223372036854775809", 0, false)
+	expect_num_eq(t, "18446744073709551615", 0, "18446744073709551616", 0, false)
+	expect_num_eq(t, "100000000000000000000", 0, "1e20", 0, true)
+	expect_num_eq(t, "+100000000000000000001", MOCK_NUM_DECODED, "100000000000000000001", 0, true)
+	expect_num_eq(t, "+100000000000000000001", MOCK_NUM_DECODED, "+100000000000000000002", MOCK_NUM_DECODED, false)
+	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "-Inf", 0, true)
+	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "+Inf", 0, false)
+	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_a", MOCK_NUM_FAIL, true)
+	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_b", MOCK_NUM_FAIL, false)
+}
+
+@(test)
+diff_deep_nesting_empty_containers_and_group :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 10,000 levels of nesting with zero native recursion.
+	{
+		build_deep :: proc(levels: int, leaf: string) -> Doc_Store {
+			ds: Doc_Store
+			opens := make([]tape.Node_Index, levels)
+			defer delete(opens)
+			for i in 0 ..< levels {
+				opens[i] = doc_open(&ds, .Array)
+			}
+			doc_num(&ds, leaf)
+			for i := levels - 1; i >= 0; i -= 1 {
+				doc_close(&ds, opens[i], 1, .Array)
+			}
+			doc_finalize(&ds)
+			return ds
+		}
+		LEVELS :: 10_000
+		a := build_deep(LEVELS, "0")
+		b := build_deep(LEVELS, "1")
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		r, err := diff.diff_documents(&a.doc, &b.doc, {max_depth = LEVELS + 16}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.too_deep && len(r.changes) == 1 && len(r.changes[0].path) == LEVELS)
+
+		r_deep, err_deep := diff.diff_documents(&a.doc, &b.doc, {max_depth = 128}, alloc)
+		defer diff.destroy_result(&r_deep)
+		testing.expect(t, err_deep == nil && r_deep.too_deep)
+	}
+
+	// Empty `{}` / `[]` at exact `max_depth` do not trip `too_deep`.
+	for txt in ([?]string{`[[{}]]`, `[[[]]]`}) {
+		a, _ := parse_mock_json(txt)
+		defer doc_store_destroy(&a)
+		r, err := diff.diff_documents(&a.doc, &a.doc, {max_depth = 2}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.too_deep && len(r.changes) == 0)
+	}
+
+	// Markup `.Group` virtual repeated sibling arrays (diff, equality, and grouped `Patch_Op.nodes`).
+	{
+		ga, _ := parse_mock_json(`{"a":1,"b":2,"a":3}`, &MOCK_GROUP_FMT)
+		gb, _ := parse_mock_json(`{"a":1,"a":9,"b":2}`, &MOCK_GROUP_FMT)
+		gc, _ := parse_mock_json(`{"a":1,"b":2}`, &MOCK_GROUP_FMT)
+		defer doc_store_destroy(&ga)
+		defer doc_store_destroy(&gb)
+		defer doc_store_destroy(&gc)
+
+		r1, e1 := diff.diff_documents(&ga.doc, &gb.doc, {}, alloc)
+		defer diff.destroy_result(&r1)
+		defer free_all(context.temp_allocator)
+		testing.expect(t, e1 == nil && len(r1.changes) == 1 && format_path(r1.changes[0].path) == ".a[1]")
+
+		p, pe := diff.diff_to_patch(&gc.doc, &ga.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, pe == nil && len(p.ops) == 1 && p.ops[0].op == .Replace && p.ops[0].path == "/a" && len(p.ops[0].nodes) == 2)
+	}
+}
+
+@(test)
+diff_tabular_ext_and_facts :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	defer free_all(context.temp_allocator)
+
+	// `Tabular_Ext` rows: unique headers, duplicate headers, ragged rows (`SPELLING_PLACED`).
+	{
+		da := build_tabular_doc({"id", "name"}, {{"1", "alice"}, {"2", "bob"}})
+		db := build_tabular_doc({"id", "name"}, {{"1", "alice"}, {"2", "carol"}})
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && format_path(r.changes[0].path) == "[1].name")
+
+		p, perr := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].path == "/1/name")
+
+		// Duplicate headers + ragged row with extra unnamed column.
+		dr1 := build_tabular_doc({"k", "k"}, {{"a", "1", "extra1"}}, unique_keys = false)
+		dr2 := build_tabular_doc({"k", "k"}, {{"a", "1", "extra2"}}, unique_keys = false)
+		defer doc_store_destroy(&dr1)
+		defer doc_store_destroy(&dr2)
+		rr, rerr := diff.diff_documents(&dr1.doc, &dr2.doc, {}, alloc)
+		defer diff.destroy_result(&rr)
+		testing.expect(t, rerr == nil && len(rr.changes) == 1)
+	}
+
+	// Facts: comments (space-normalized), spelled `.Tag`, `.Anchor`, `.Attribute` (including >8 facts spilling `[8]string`).
+	{
+		fa, fb: Doc_Store
+		defer doc_store_destroy(&fa)
+		defer doc_store_destroy(&fb)
+
+		ra := doc_open(&fa, .Object)
+		doc_str(&fa, .Key, "d")
+		va := doc_str(&fa, .Value, "2024-01-02", MOCK_TAG_DATE)
+		fa.present += {.Tag}
+		doc_fact(&fa, va, .Comment, "/* hello */", lead = 2, tail = 2)
+		doc_fact(&fa, va, .Anchor, "&a1", lead = 1)
+		// 10 attributes (> 8 stack buffer) to test spill to `d.scratch` + sorting.
+		for k in 0 ..< 10 {
+			buf: [24]u8 = ---
+			doc_fact(&fa, va, .Attribute, fmt.bprintf(buf[:], "k%d=v%d", 9 - k, k))
+		}
+		doc_close(&fa, ra, 1, .Object)
+		doc_finalize(&fa)
+
+		rb := doc_open(&fb, .Object)
+		doc_str(&fb, .Key, "d")
+		vb := doc_str(&fb, .Value, "2024-01-02")
+		doc_fact(&fb, vb, .Comment, "# hello", lead = 1) // normalizes identically to `/* hello */`!
+		doc_fact(&fb, vb, .Anchor, "&a2", lead = 1)
+		for k in 0 ..< 10 {
+			buf: [24]u8 = ---
+			doc_fact(&fb, vb, .Attribute, fmt.bprintf(buf[:], "k%d=v%d", k, 9 - k if k != 0 else 99))
+		}
+		doc_close(&fb, rb, 1, .Object)
+		doc_finalize(&fb)
+
+		r, err := diff.diff_documents(&fa.doc, &fb.doc, {facts = true}, alloc)
+		defer diff.destroy_result(&r)
+		// Comment normalized equal ("hello" == "hello"); Tag ("date-local" vs ""), Anchor ("a1" vs "a2"), Attribute differ.
+		testing.expect(t, err == nil && len(r.changes) == 3)
+		testing.expect(t, r.changes[0].op == .Fact && r.changes[0].fact_kind == .Tag && r.changes[0].old_text == "date-local" && r.changes[0].new_text == "")
+		testing.expect(t, r.changes[1].op == .Fact && r.changes[1].fact_kind == .Anchor && r.changes[1].old_text == "a1" && r.changes[1].new_text == "a2")
+		testing.expect(t, r.changes[2].op == .Fact && r.changes[2].fact_kind == .Attribute)
+
+		// Strict format without facts suppresses fact diffs.
+		fs, _ := parse_mock_json(`{"d":"2024-01-02"}`, &MOCK_STRICT_FMT)
+		defer doc_store_destroy(&fs)
+		rs, es := diff.diff_documents(&fa.doc, &fs.doc, {facts = true}, alloc)
+		defer diff.destroy_result(&rs)
+		testing.expect(t, es == nil && len(rs.changes) == 0)
+	}
+}
+
+@(test)
+diff_patch_pointer_and_oom_sweeps :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// RFC 6901 pointer encoding/decoding, edge cases, errors, and nil/zero/short allocator guards.
+	{
+		a, _ := parse_mock_json(`{"a/b":{"m~n":[1,2,3,4]},"rm":true}`)
+		b, _ := parse_mock_json(`{"a/b":{"m~n":[1,3,4,5]},"add":7}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		p, err := diff.diff_to_patch(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && len(p.ops) == 4)
+		testing.expect(t, p.ops[0].op == .Remove && p.ops[0].path == "/a~1b/m~0n/1")
+		testing.expect(t, p.ops[1].op == .Add && p.ops[1].path == "/a~1b/m~0n/3")
+		testing.expect(t, p.ops[2].op == .Remove && p.ops[2].path == "/rm")
+		testing.expect(t, p.ops[3].op == .Add && p.ops[3].path == "/add")
+
+		toks, derr := diff.decode_pointer("/a~1b/m~0n/0/~01/", alloc)
+		defer diff.destroy_pointer_tokens(toks, alloc)
+		testing.expect(t, derr == .None && len(toks) == 5 && toks[0] == "a/b" && toks[1] == "m~n" && toks[3] == "~1" && toks[4] == "")
+
+		empty_toks, ederr := diff.decode_pointer("", alloc)
+		testing.expect(t, ederr == .None && len(empty_toks) == 0)
+
+		for bad in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
+			bt, berr := diff.decode_pointer("/a/b~1c", bad)
+			testing.expect(t, berr == .Out_Of_Memory && bt == nil)
+		}
+		// Short-return allocator (`(nil, nil)`) on slice, unescaped clone, and escaped buffer.
+		for fail_at in 0 ..< 3 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, alloc)
+			defer mem.tracking_allocator_destroy(&track)
+			sa := Short_Alloc{backing = mem.tracking_allocator(&track), short_at = fail_at}
+			bt, berr := diff.decode_pointer("/plain/es~1c", short_allocator(&sa))
+			testing.expect(t, berr == .Out_Of_Memory && bt == nil)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+		}
+
+		for tc in ([?]struct { tok: string, idx: int, dash, ok: bool }{
+			{"-", 0, true, true}, {"0", 0, false, true}, {"17", 17, false, true},
+			{"00", 0, false, false}, {"01", 0, false, false}, {"-1", 0, false, false}, {"", 0, false, false},
+		}) {
+			idx, dash, ok := diff.parse_array_index(tc.tok)
+			testing.expectf(t, ok == tc.ok && (!ok || (idx == tc.idx && dash == tc.dash)), "%q", tc.tok)
+		}
+	}
+
+	// OOM sweeps across default diff, keyed diff, `.Set` diff, `facts = true`, `diff_to_patch`, and `decode_pointer`.
+	{
+		defer free_all(context.temp_allocator)
+		long_s := strings.concatenate({strings.repeat("x", 270, context.temp_allocator), `\n`}, context.temp_allocator)
+		sa := fmt.tprintf(`{{"rows":[{{"id":1,"v":"%s"}},{{"id":2,"v":"b"}}],"arr":[1,2,3]}}`, long_s)
+		sb := fmt.tprintf(`{{"rows":[{{"id":2,"v":"B"}},{{"id":3,"v":"c"}}],"arr":[1,9,3,4]}}`)
+		a, oka := parse_mock_json(sa)
+		b, okb := parse_mock_json(sb)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		testing.expect(t, oka && okb)
+		doc_fact(&a, 0, .Comment, "/* c1 */", lead = 2, tail = 2)
+		doc_fact(&b, 0, .Comment, "/* c2 */", lead = 2, tail = 2)
+		doc_finalize(&a)
+		doc_finalize(&b)
+
+		rules := []diff.Key_Rule{{at = {tape.Name("rows")}, member = "id"}}
+		configs := [4]diff.Options{
+			{},
+			{keys = rules},
+			{arrays = .Set},
+			{facts = true},
+		}
+		for cfg in configs {
+			for budget in 0 ..< 48 {
+				track: mem.Tracking_Allocator
+				mem.tracking_allocator_init(&track, alloc)
+				defer mem.tracking_allocator_destroy(&track)
+
+				fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget, sticky = true}
+				r, err := diff.diff_documents(&a.doc, &b.doc, cfg, util.failing_allocator(&fa))
+				if err != nil {
+					testing.expect(t, err == .Out_Of_Memory && r.arena == nil)
+				}
+				diff.destroy_result(&r)
+				testing.expect_value(t, len(track.allocation_map), 0)
+				testing.expect_value(t, len(track.bad_free_array), 0)
+				if !fa.failed {
+					break
+				}
+			}
+		}
+
+		for budget in 0 ..< 48 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, alloc)
+			defer mem.tracking_allocator_destroy(&track)
+
+			fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget, sticky = true}
+			p, err := diff.diff_to_patch(&a.doc, &b.doc, {}, util.failing_allocator(&fa))
+			if err != nil {
+				testing.expect(t, err == .Out_Of_Memory && p.arena == nil)
+			}
+			diff.destroy_patch(&p)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			if !fa.failed {
+				break
+			}
+		}
+	}
+}
+
+@(test)
+test_same_document_aliasing :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Equal same-pointer document with facts and key rules: zero changes, unused key detected, max_depth honored.
+	a, ok := parse_mock_json(`{"rows":[{"id":1,"v":"x"},{"id":2,"v":"y"}],"nested":{"a":{"b":3}}}`)
+	defer doc_store_destroy(&a)
+	testing.expect(t, ok)
+	doc_fact(&a, 0, .Comment, "/* top */", lead = 2, tail = 2)
+	doc_finalize(&a)
+
+	rules := []diff.Key_Rule{
+		{at = {tape.Name("rows")}, member = "id"},
+		{at = {tape.Name("missing")}, member = "id"},
+	}
+	r, err := diff.diff_documents(&a.doc, &a.doc, {keys = rules, facts = true})
+	defer diff.destroy_result(&r)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, len(r.changes), 0)
+	testing.expect(t, !r.too_deep)
+	testing.expect_value(t, len(r.unused_keys), 1)
+	testing.expect_value(t, r.unused_keys[0], 1)
+
+	r_deep, err_deep := diff.diff_documents(&a.doc, &a.doc, {max_depth = 2})
+	defer diff.destroy_result(&r_deep)
+	testing.expect(t, err_deep == nil)
+	testing.expect(t, r_deep.too_deep)
+
+	// Same-pointer document containing NaN still reports NaN != NaN as `.Changed`.
+	b: Doc_Store
+	defer doc_store_destroy(&b)
+	root := doc_open(&b, .Object)
+	doc_str(&b, .Key, "x")
+	doc_num(&b, "NaN")
+	doc_close(&b, root, 1, .Object)
+	doc_finalize(&b)
+
+	r_nan, err_nan := diff.diff_documents(&b.doc, &b.doc, {})
+	defer diff.destroy_result(&r_nan)
+	testing.expect(t, err_nan == nil)
+	testing.expect_value(t, len(r_nan.changes), 1)
+	if len(r_nan.changes) == 1 {
+		testing.expect_value(t, r_nan.changes[0].op, diff.Op.Changed)
+	}
+}

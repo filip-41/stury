@@ -9,9 +9,9 @@ package regex
 import "core:strings"
 import "core:unicode/utf8"
 
-// Cap group nesting so the translated pattern stays safely under `MAX_PARSE_DEPTH` (1024).
+// Cap group nesting so the translated pattern stays safely under `MAX_PARSE_DEPTH`.
 @(private = "file")
-MAX_IREGEXP_DEPTH :: 500
+MAX_IREGEXP_DEPTH :: MAX_PARSE_DEPTH / 2 - 12
 
 // Validates `pat` against RFC 9485 and writes the equivalent Oniguruma pattern into `out`.
 // With `anchored`, wraps the output in `\A(?:...)\z` for whole-string matching (RFC 9535 `match`).

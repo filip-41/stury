@@ -1,27 +1,13 @@
 package build
 
-import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // A build of a text in parts on the threads of a `tape.Runner`. A format reads its text for seams, positions where a
 // walk can start inside the containers that the text before them leaves open, and plans a part from each seam to the
 // next. Each part is walked into a `Segment` of its own, and the segments are joined into the document a single walk
-// would build. Only the calling thread calls the allocator.
-
-// The shortest text built on a runner's threads. A shorter text is built sooner on one thread. A chunk is at least a
-// sixteenth of this length.
-PARALLEL_FROM :: #config(BUILD_PARALLEL_FROM, 1 << 19)
-
-// The chunks cut per thread, so that a thread that starts late or a slow chunk leaves no thread idle long.
-@(private)
-CHUNKS_PER_THREAD :: 4
-
-// The chunks a text of `n` bytes is cut into for the threads of `runner`, fewer than two for a text built on one
-// thread.
-chunk_count :: proc "contextless" (runner: ^tape.Runner, n: int) -> int {
-	return min((runner.threads + 1) * CHUNKS_PER_THREAD, n / max(PARALLEL_FROM / 16, 1))
-}
+// would build. Each part's walk allocates nothing; the calling thread allocates the shared rooms and joins the segments.
 
 // The text a part's walk reads, from a seam, or the text's start, to the next seam, or the text's end, and what its
 // walk gave.
@@ -62,79 +48,141 @@ part_cut_short :: proc "contextless" (p: ^Part) {
 
 // The walk of part `k` of `parts` over `src`, into the segment `s` its builder fills, which sets the part's `close`,
 // `err`, `astray` and `tolerated`. It runs on any thread and allocates nothing. `data` is the format's own.
+@(private = "file")
 Part_Walk :: proc(src: []u8, parts: []Part, k: int, s: ^Segment, opts: tape.Options, data: rawptr)
+
+@(private = "file")
+Part_Validate_Walk :: proc(src: []u8, parts: []Part, k: int, opts: tape.Options, data: rawptr)
+
+@(private = "file")
+Part_Job :: struct($Fn: typeid) {
+	src:      []u8,
+	parts:    []Part,
+	segs:     []Segment,
+	opts:     tape.Options,
+	data:     rawptr,
+	walk:     Fn,
+	counting: bool,
+}
+
+// Validates `src` in `parts` on `opts.runner`'s threads via `walk`. Returns `done` false when `parts` is empty or any
+// part went astray or hit an allocator error so the caller falls back to one thread.
+@(require_results)
+parts_validate :: proc(src: []u8, parts: []Part, opts: tape.Options, data: rawptr, walk: Part_Validate_Walk) -> (err: tape.Error, done: bool) {
+	if len(parts) == 0 {
+		return nil, false
+	}
+	vj := Part_Job(Part_Validate_Walk){src = src, parts = parts, opts = opts, data = data, walk = walk}
+	fan_job(opts.runner, len(parts), &vj, proc(j: ^Part_Job(Part_Validate_Walk), k: int) {
+		j.walk(j.src, j.parts, k, j.opts, j.data)
+	})
+	for p in parts {
+		if p.astray {
+			return nil, false
+		}
+		if p.err != nil {
+			if _, is_oom := p.err.(runtime.Allocator_Error); is_oom {
+				return nil, false
+			}
+			return p.err, true
+		}
+	}
+	return nil, true
+}
 
 // Builds `src`, a text of `format`, in `parts`, each walked by `walk` on the threads of `opts.runner`, and returns its
 // document and error, or `built` false for a text built on one thread. `finish` settles the joined document from the
-// segments, destroying it on an error, and an `Allocator_Error` from it has the text built on one thread. A nil
+// segments, and on any error the document is destroyed; an `Allocator_Error` from it falls back to one thread. A nil
 // `finish` settles the repeated keys by `segments_dups`, under `rules`. Under `Budget.steps` the error is at the first
-// container past the budget, `opened` bytes past its node's `lo`, unless a part's error comes before it. Every block comes from
-// `allocator`, and the document is left with `caller`, the allocator the read was called with.
+// container past the budget, `opened` bytes past its node's `lo`, unless a part's error comes before it. Document
+// buffers come from `allocator` (and `doc.allocator` is left as `caller`); transient build buffers use `Options.scratch`.
+@(require_results)
 parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: []Part, opts: tape.Options, opened: u64, allocator, caller: runtime.Allocator, walk: Part_Walk, finish: proc(doc: ^tape.Document, segs: []Segment, opts: tape.Options, data: rawptr) -> tape.Error, data: rawptr) -> (doc: tape.Document, err: tape.Error, built: bool) {
-	segs, serr := make([]Segment, len(parts), allocator)
-	if serr != nil || raw_data(segs) == nil {
+	if len(parts) == 0 {
+		return {}, nil, false
+	}
+	// Each part's walk stores its nodes where a single walk would, after the nodes the parts before it plan. The nodes
+	// for the containers open at its seam go after the nodes of all parts.
+	max_nodes := min(u64(tape.NO_NODE) - 1, u64(max(int) / size_of(tape.Node)))
+	max_seams := u64(max(int) / size_of(tape.Node_Index))
+	node_limit := u64(tape.node_most(max(u64), opts))
+	levels_u, total_u, scratch_u, comments_u: u64
+	for p, k in parts {
+		if p.levels < 0 || p.comments < 0 {
+			return {}, nil, false
+		}
+		levels_u += u64(p.levels) + 1
+		if p.nodes > 0 {
+			total_u += u64(p.nodes)
+		}
+		if k > 0 {
+			scratch_u += u64(len(p.opens)) + 1
+		}
+		comments_u += u64(p.comments)
+		if total_u > node_limit || scratch_u > max_seams || scratch_u > max_nodes || levels_u > u64(MAX_STACK) || comments_u > u64(MAX_FACTS) {
+			return {}, nil, false
+		}
+	}
+	if total_u + 1 + scratch_u > max_nodes {
+		return {}, nil, false
+	}
+	levels, total, scratch_n, comments := int(levels_u), int(total_u), int(scratch_u), int(comments_u)
+	scratch_local: hook.Memory_Budget
+	scratch := hook.scratch(opts, allocator, &scratch_local)
+	segs, serr := try_make(Segment, len(parts), scratch)
+	if serr != nil {
 		return {}, nil, false
 	}
 	defer {
 		for &s in segs {
 			segment_free(&s)
 		}
-		delete(segs, allocator)
+		delete(segs, scratch)
 	}
-	// Each part's walk stores its nodes where a single walk would, after the nodes the parts before it plan. The nodes
-	// for the containers open at its seam go after the nodes of all parts.
-	levels, total, scratch, comments := 0, 0, 0, 0
-	for p, k in parts {
-		levels += p.levels + 1
-		total += max(p.nodes, 0)
-		scratch += len(p.opens) + 1 if k > 0 else 0
-		comments += p.comments
-	}
-	if total > node_most(max(u64), opts) {
+	frames, ferr := try_make(u64, levels, scratch)
+	if ferr != nil {
 		return {}, nil, false
 	}
-	frames, ferr := make([]u64, levels, allocator)
-	if ferr != nil || levels > 0 && raw_data(frames) == nil {
-		return {}, nil, false
-	}
-	defer delete(frames, allocator)
-	room, rerr := non_zero_make([]tape.Node, total + 1 + scratch, allocator)
-	if rerr != nil || raw_data(room) == nil {
+	defer delete(frames, scratch)
+	room_len := total + 1 + scratch_n
+	room, rerr := try_make(tape.Node, room_len, allocator, zero = false)
+	if rerr != nil {
 		return {}, nil, false
 	}
 	joined: bool
 	defer if !joined {
 		delete(room, allocator)
 	}
-	facts, ferr2 := non_zero_make([]tape.Fact, comments, allocator)
-	if ferr2 != nil || comments > 0 && raw_data(facts) == nil {
+	facts, ferr2 := try_make(tape.Fact, comments, allocator, zero = false)
+	if ferr2 != nil {
 		return {}, nil, false
 	}
 	defer if !joined {
 		delete(facts, allocator)
 	}
-	seams, serr2 := non_zero_make([]tape.Node_Index, scratch, allocator)
-	if serr2 != nil || scratch > 0 && raw_data(seams) == nil {
+	seams, serr2 := try_make(tape.Node_Index, scratch_n, scratch, zero = false)
+	if serr2 != nil {
 		return {}, nil, false
 	}
-	defer delete(seams, allocator)
+	defer delete(seams, scratch)
 	levels = 0
 	first, fact, seam := 0, 0, 0
-	scratch = total + 1
+	scratch_at := total + 1
 	for p, k in parts {
 		nodes := max(p.nodes, 0)
-		segs[k] = segment_start(src, format, room, first, nodes, scratch, p.opens, facts[fact:][:p.comments], frames[levels:][:p.levels + 1], seams[seam:][:len(p.opens)], allocator)
+		segs[k] = segment_start(src, format, room, first, nodes, scratch_at, p.opens, facts[fact:][:p.comments], frames[levels:][:p.levels + 1], seams[seam:][:len(p.opens)], scratch)
 		levels += p.levels + 1
 		first += nodes
 		fact += p.comments
 		seam += len(p.opens)
-		scratch += len(p.opens) + 1 if k > 0 else 0
+		scratch_at += len(p.opens) + 1 if k > 0 else 0
 		if segs[k].b.err != nil {
 			return {}, nil, false
 		}
 	}
-	task :: proc(arg: rawptr, k: int) {
-		j := (^Parts_Job)(arg)
+	j := Part_Job(Part_Walk){src = src, parts = parts, segs = segs, opts = opts, walk = walk, data = data, counting = opts.budget.steps != 0}
+	j.opts.budget.steps = 0
+	fan_job(opts.runner, len(parts), &j, proc(j: ^Part_Job(Part_Walk), k: int) {
 		s := &j.segs[k]
 		j.walk(j.src, j.parts, k, s, j.opts, j.data)
 		if j.counting {
@@ -142,10 +190,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 				s.containers += int(n.kind == .Array || n.kind == .Object)
 			}
 		}
-	}
-	j := Parts_Job{src = src, parts = parts, segs = segs, opts = opts, walk = walk, data = data, counting = opts.budget.steps != 0}
-	j.opts.budget.steps = 0
-	tape.fan_each(opts.runner, len(parts), task, &j)
+	})
 	// The first part in text order whose walk does not reach its end gives the build's error, unless a container past
 	// `Budget.steps` comes first.
 	containers := 0
@@ -176,7 +221,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 		return {}, p.err, true
 	}
 	jerr: runtime.Allocator_Error
-	doc, joined, jerr = segments_join(segs, room, facts, parts[len(parts) - 1].close, opts.runner, allocator)
+	doc, joined, jerr = segments_join(segs, room, facts, parts[len(parts) - 1].close, opts.runner, allocator, scratch)
 	if jerr != nil || !joined {
 		return {}, nil, false
 	}
@@ -187,6 +232,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	}
 	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups(&doc, segs, opts.dups, rules, opts.runner)
 	if e != nil {
+		tape.destroy(&doc)
 		if _, refused := e.(runtime.Allocator_Error); refused {
 			return {}, nil, false
 		}
@@ -194,15 +240,4 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	}
 	doc.allocator = caller
 	return doc, nil, true
-}
-
-@(private)
-Parts_Job :: struct {
-	src:      []u8,
-	parts:    []Part,
-	segs:     []Segment,
-	opts:     tape.Options,
-	walk:     Part_Walk,
-	data:     rawptr,
-	counting: bool,
 }

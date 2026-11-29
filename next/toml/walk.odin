@@ -114,7 +114,7 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	p: Parser
 	defer parser_destroy(&p)
-	if !parser_init(&p, src, v11, build.read_depth(opts), tree_allocator) {
+	if !parser_init(&p, src, v11, tape.read_depth(opts), tree_allocator) {
 		return hook.walk_result(0, hook.WALK_NO_MEMORY)
 	}
 	p.pos = text_start(src, 0)
@@ -136,7 +136,7 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 		frames = &frames,
 	}
 	when LAX {
-		w.steps[0] = build.read_steps(opts)
+		w.steps[0] = tape.read_steps(opts)
 	}
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(h)

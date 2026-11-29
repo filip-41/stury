@@ -75,7 +75,7 @@ parallel_object_shapes_and_pool_sizes :: proc(t: ^testing.T) {
 	}
 
 	// Large (> max(BUILD_PARALLEL_FROM, 640 KiB)) top-level and nested bulk objects across 1/4/8 threads.
-	target_size := max(build.PARALLEL_FROM, 64 << 10) + 64 << 10
+	target_size := max(tape.PARALLEL_FROM, 64 << 10) + 64 << 10
 	for spec in json.Spec {
 		flat := build_large_flat_object(target_size, spec, context.temp_allocator)
 
@@ -267,7 +267,7 @@ parallel_object_deep_opens_and_budgets :: proc(t: ^testing.T) {
 	defer host.pool_destroy(&pool)
 
 	// 1. > SEAM_OPENS (75 net opens in chunk 0 before any comma) with > 700 KiB payload so parallel fan-out runs!
-	deep_pad := max(build.PARALLEL_FROM, 64 << 10) + 64 << 10
+	deep_pad := max(tape.PARALLEL_FROM, 64 << 10) + 64 << 10
 	db := strings.builder_make(0, deep_pad + 4096, context.temp_allocator)
 	DEEP_75 :: 75
 	for i in 0 ..< DEEP_75 {
@@ -396,7 +396,7 @@ parallel_object_comments_jsonc_json5_and_block_edges :: proc(t: ^testing.T) {
 	// Use 2 chunks on a runner with threads=1? chunk_count checks min((threads+1)*4, ...); with 25 KB and serial_runner(1),
 	// 8 chunks -> each chunk ~3 KB, wait: use 12 KB so CUT_LINE=4096 checks hi+4096. To avoid line cut, put > 4500 spaces after cut,
 	// and place the comment at exact offsets around chunk 1's blocks [62..65], [126..129], etc.
-	size := max(build.PARALLEL_FROM, 64 << 10)
+	size := max(tape.PARALLEL_FROM, 64 << 10)
 	b := strings.builder_make(0, size + 16384, context.temp_allocator)
 	strings.write_string(&b, `{"k0":1`)
 	// Fill to ~30 KiB without any `\n` near chunk boundaries, then place `// \n` and `/* */` right across

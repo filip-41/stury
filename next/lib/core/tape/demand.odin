@@ -10,15 +10,17 @@ Demand :: struct {
 	edges:     []Demand_Edge,
 	ends:      []u32, // path indices terminating at each node, ascending within a node
 	paths:     []Demand_Path, // per-path metadata, in the order passed to `demand_of`
-	reach:     u64, // greatest depth at which any path can settle (`repeats`, or `length` when limited)
+	reach:     u64, // greatest depth at which any path can settle (`repeats`, or `takes_back` when limited)
 	limited:   bool, // true if any path has a positive answer limit
 	deep:      bool, // true if any path contains a `Descend` step
 	facts:     bool, // true if kept nodes should retain their metadata facts
+	cuts:      bool, // true if every path can settle and at least one path's first repeating step is a limited `All` or forward-bounded `Slice`
+	deep_back: bool, // true if any path has a from-end step after `Descend`
 	allocator: runtime.Allocator,
 }
 
 @(private = "file")
-Demand_Node_Flag :: enum u8 { Alls, Others, Whole, Keys, Slices, Sliced, Deep, Bounded }
+Demand_Node_Flag :: enum u8 { Alls, Others, Whole, Keys, Sliced, Deep, Bounded }
 
 @(private = "file")
 Demand_Node_Flags :: bit_set[Demand_Node_Flag; u8]
@@ -26,7 +28,7 @@ Demand_Node_Flags :: bit_set[Demand_Node_Flag; u8]
 // A prefix of some paths: the steps that go on from it and the paths it ends. Common and object fields fit in the first
 // 64-byte cache line; array-only fields (`neg`, `fills`, `places`) sit in the second.
 // `flags`: `.Alls` has `All`; `.Others` has `All`, non-negative `Index`, or from-start `Slice`; `.Whole`/`.Keys` grain
-// of ended paths (`.Whole` wins); `.Slices`/`.Sliced` has from-end/any `Slice`; `.Deep` reached via `Descend`;
+// of ended paths (`.Whole` wins); `.Sliced` has any `Slice`; `.Deep` reached via `Descend`;
 // `.Bounded` has limited `All` or non-universal from-start `Slice`.
 @(private = "file")
 Demand_Node :: struct {
@@ -70,7 +72,7 @@ Demand_Path :: struct {
 // Reports whether every root edge of `d` is an unbounded `All`, meaning every root child follows the same demand.
 @(require_results)
 demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
-	if len(d.nodes) == 0 || d.nodes[0].n_edges == 0 {
+	if d == nil || len(d.nodes) == 0 || d.nodes[0].n_edges == 0 {
 		return false
 	}
 	root := d.nodes[0]
@@ -87,13 +89,15 @@ demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 // `limits[i]` caps answers per path in document order (`<= 0` or past `len(limits)` means unlimited).
 // With `facts = true`, kept nodes retain metadata facts. Shared prefixes merge into one trie node; duplicate paths end
 // on the same node twice. Free with `destroy_demand`.
+// `#no_bounds_check` invariants: `trie_edges` has `total_steps`, `trie`/`order`/`renumber`/`stack` have `max_nodes = total_steps + 1`,
+// 1-based linked-list indices are checked `!= 0`, the tree property bounds DFS `top + k <= n_nodes`, and CSR output lengths match `n_nodes`/`n_edges`/`len(paths)`.
 @(require_results)
 demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, facts := false, allocator := context.allocator) -> (d: Demand, err: runtime.Allocator_Error) #no_bounds_check {
 	Trie_Node :: struct {
 		head_edge, tail_edge, n_edges: u32,
 		head_end, tail_end, n_ends:    u32,
 	}
-	// Packs `next` into `Demand_Edge`'s 4 tail padding bytes so trie edge scans touch one memory stream.
+	// On 64-bit, packs `next` into `Demand_Edge`'s 4 tail padding bytes so trie edge scans touch one memory stream.
 	Trie_Edge :: struct {
 		step: Step,
 		to:   u32,
@@ -132,12 +136,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	if scratch_need <= size_of(stack_words) {
 		scratch_base = ([^]u8)(&stack_words[0])
 	} else {
-		scratch_heap, err = runtime.mem_alloc_non_zeroed(scratch_need, align_of(Trie_Edge), allocator)
-		if err != nil || len(scratch_heap) < scratch_need || raw_data(scratch_heap) == nil {
-			runtime.mem_free_bytes(scratch_heap, allocator)
-			scratch_heap = nil
-			return {}, err if err != nil else .Out_Of_Memory
-		}
+		scratch_heap = alloc_exact(scratch_need, align_of(Trie_Edge), allocator) or_return
 		scratch_base = raw_data(scratch_heap)
 	}
 
@@ -265,11 +264,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		return {}, .Out_Of_Memory
 	}
 	total := nb + eb + pb + end_b
-	raw, rerr := runtime.mem_alloc_non_zeroed(total, align_of(Demand_Node), allocator)
-	if rerr != nil || len(raw) < total || raw_data(raw) == nil {
-		runtime.mem_free_bytes(raw, allocator)
-		return {}, rerr if rerr != nil else .Out_Of_Memory
-	}
+	raw := alloc_exact(total, align_of(Demand_Node), allocator) or_return
 	base := raw_data(raw)
 	d = {
 		nodes = ([^]Demand_Node)(base)[:n_nodes], edges = ([^]Demand_Edge)(base[nb:])[:n_edges],
@@ -327,7 +322,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 					reach = max(reach, u64(-i64(hi)))
 				}
 				node.neg = max(node.neg, reach)
-				node.flags += {.Sliced} + ({.Others} if step.lo >= 0 else {}) + ({.Slices} if reach > 0 else {.Bounded} if step.lo > 0 || slice_cut(step) < max(u64) else {})
+				node.flags += {.Sliced} + ({.Others} if step.lo >= 0 else {}) + ({.Bounded} if reach == 0 && (step.lo > 0 || slice_cut(step) < max(u64)) else {})
 			case Descend:
 				node.descend = to
 				child_bits = 3
@@ -349,6 +344,9 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		if .Whole in node.flags {
 			node.flags -= {.Keys}
 		}
+		if deep && node.neg > 0 {
+			d.deep_back = true
+		}
 		d.nodes[i] = node
 	}
 	fill_path_meta(&d, paths, grains, limits)
@@ -368,13 +366,17 @@ name_eq_long :: #force_no_inline proc "contextless" (a, b: [^]u8, n: int) -> boo
 	return string(a[:n]) == string(b[:n])
 }
 
+// `#no_bounds_check` invariants: `len(d.paths) == len(paths)`, and `grains[p]` / `limits[p]` are guarded by length checks.
 @(private = "file")
 fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step, grains: []Grain, limits: []int) #no_bounds_check {
 	reach := u64(0)
 	limited := false
 	deep := false
+	any_cuts := false
+	all_settle := len(paths) > 0
 	for path, p in paths {
 		plen := u32(len(path))
+		path_cuts := false
 		x := Demand_Path{
 			repeats    = plen,
 			named      = plen,
@@ -404,10 +406,16 @@ fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step,
 				x.alls_end = ui + 1
 				if ui < x.repeats {
 					x.repeats = ui
+					if s.limit > 0 {
+						path_cuts = true
+					}
 				}
 			case Slice:
 				if ui < x.repeats {
 					x.repeats = ui
+					if slice_cut(s) < max(u64) {
+						path_cuts = true
+					}
 				}
 				hi, bounded := s.hi.?
 				if s.lo < 0 || bounded && hi < 0 {
@@ -434,15 +442,22 @@ fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step,
 			// A path's limit settles it at any depth its answers are final at.
 			x.limit = u32(min(u64(limits[p]), u64(max(u32))))
 			limited = true
-			if u64(plen) > reach {
-				reach = u64(plen)
+			if u64(x.takes_back) > reach {
+				reach = u64(x.takes_back)
 			}
+		}
+		if path_cuts {
+			any_cuts = true
+		}
+		if x.limit == 0 && x.repeats < plen && !path_cuts {
+			all_settle = false
 		}
 		d.paths[p] = x
 	}
 	d.reach = reach
 	d.limited = limited
 	d.deep = deep
+	d.cuts = any_cuts && all_settle
 }
 
 // Frees what `demand_of` allocated and leaves `d` zero.

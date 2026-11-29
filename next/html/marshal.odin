@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:io"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
 
 Plan :: typed.Plan
 plan_destroy :: typed.plan_destroy
@@ -50,12 +51,5 @@ marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocato
 	if werr != nil {
 		return werr
 	}
-	if err != nil {
-		if memory, ok := err.(runtime.Allocator_Error); ok {
-			return memory
-		}
-		bad, _ := err.(tape.Bad_Option)
-		return bad
-	}
-	return nil
+	return write.typed_error(err)
 }

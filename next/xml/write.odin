@@ -1,10 +1,14 @@
+// `simd` is unused when `kernel.NO_SIMD` is true, where clean-prefix scans run 8-byte SWAR loops.
+#+vet !unused-imports
 package xml
 
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
+import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -53,20 +57,27 @@ Open_Frame :: struct {
 @(private)
 HELD_XML :: tape.COMMENTS + {.Attribute, .Instruction, .Instruction_Foot, .Doctype, .Directive}
 
+// Open-container stack levels kept inline before spilling to the write's allocator.
+@(private = "file")
+OPEN_INLINE :: 64
+#assert(OPEN_INLINE > 0)
+
 // The state of a write.
 @(private)
 Writing :: struct {
-	out:    ^write.Out,
-	w:      ^write.Tree,
-	doc:    ^tape.Document,
-	stack:  [dynamic]Open_Frame,
-	width:   int, // bytes of indent a level
-	fill:    u64, // eight bytes of indent
-	xml:     bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
-	raw_xml: bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
-	open:    bool, // a start tag is written but for its `>`
-	wrote:  bool,
-	pretty: bool, // the text is indented
+	out:        ^write.Out,
+	w:          ^write.Tree,
+	doc:        ^tape.Document,
+	stack:      [^]Open_Frame,
+	stack_n:    int,
+	stack_held: int,
+	width:      int, // bytes of indent a level
+	fill:       u64, // eight bytes of indent
+	xml:        bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
+	raw_xml:    bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
+	open:       bool, // a start tag is written but for its `>`
+	wrote:      bool,
+	pretty:     bool, // the text is indented
 }
 
 @(private)
@@ -75,8 +86,9 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		return {}, e
 	}
 	w: write.Tree
+	frames: write.Tree_Frames = ---
 	x := doc.format == &FORMATS[.Xml]
-	if e := write.tree_start(&w, doc, opts, HELD_XML if x else tape.COMMENTS, allocator); e != nil {
+	if e := write.tree_start(&w, doc, opts, HELD_XML if x else tape.COMMENTS, allocator, frames[:]); e != nil {
 		return {}, e
 	}
 	if doc.nodes[opts.node].kind != .Object || tape.child_count(doc, opts.node, doc.nodes[opts.node]) != 1 {
@@ -86,22 +98,49 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		if opts.tab {
 			width, fill = 1, 0x0909090909090909
 		}
-		s := Writing{out = out, w = &w, doc = doc, width = width, fill = fill, xml = x, raw_xml = x && doc.flags & {.Held, .Tolerated} == {}, pretty = !write.compact(opts)}
-		s.stack.allocator = allocator
-		facts, tables := write.tree_facts(&w), write.tree_tables(&w)
-		switch {
-		case facts && tables: write_steps(&s, true, true)
-		case facts: write_steps(&s, true, false)
-		case tables: write_steps(&s, false, true)
-		case: write_steps(&s, false, false)
+		inline_stack: [OPEN_INLINE]Open_Frame = ---
+		s := Writing{
+			out = out, w = &w, doc = doc,
+			stack = &inline_stack[0], stack_held = OPEN_INLINE,
+			width = width, fill = fill,
+			xml = x, raw_xml = x && doc.flags & {.Held, .Tolerated} == {}, pretty = !write.compact(opts),
 		}
-		delete(s.stack)
+		defer hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
+		facts, tables := write.tree_facts(&w), write.tree_tables(&w)
+		if s.pretty {
+			write_steps_for(&s, facts, tables, true)
+		} else {
+			write_steps_for(&s, facts, tables, false)
+		}
 	}
 	dropped := write.tree_end(&w)
 	if w.err == nil {
 		w.err = out.err
 	}
 	return dropped, w.err
+}
+
+@(private = "file")
+write_steps_for :: proc(s: ^Writing, facts, tables: bool, $PRETTY: bool) {
+	switch {
+	case facts && tables: write_steps(s, true, true, PRETTY)
+	case facts:           write_steps(s, true, false, PRETTY)
+	case tables:          write_steps(s, false, true, PRETTY)
+	case:                 write_steps(s, false, false, PRETTY)
+	}
+}
+
+@(private = "file")
+push_open :: #force_inline proc(s: ^Writing, frame: Open_Frame) -> bool #no_bounds_check {
+	if s.stack_n == s.stack_held {
+		if err := hook.grow_stack(&s.stack, &s.stack_held, OPEN_INLINE, s.w.allocator); err != nil {
+			s.w.err = err
+			return false
+		}
+	}
+	s.stack[s.stack_n] = frame
+	s.stack_n += 1
+	return true
 }
 
 // Refuses a `spec` XML does not have and the options XML writes no text under.
@@ -126,13 +165,15 @@ fail :: proc(w: ^write.Tree, at: tape.Node_Index) {
 
 // Closes a start tag still open and, in indented text, starts a line at `level`.
 @(private)
-begin :: #force_inline proc(s: ^Writing, level: int, pretty: bool) {
+begin :: #force_inline proc(s: ^Writing, level: int, pretty: bool, $MAY_PRETTY: bool) {
 	if s.open {
 		write.put_byte(s.out, '>')
 		s.open = false
 	}
-	if pretty && s.wrote {
-		write.line_indent(s.out, s.width, s.fill, level)
+	when MAY_PRETTY {
+		if pretty && s.wrote {
+			write.line_indent(s.out, s.width, s.fill, level)
+		}
 	}
 	s.wrote = true
 }
@@ -151,10 +192,25 @@ emit_misc :: #force_inline proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Fac
 	}
 }
 
+// Writes `</name>` in a single `room` reservation when `len(name) + 3 <= write.ROOM_MAX`.
 @(private)
-put_close_tag :: proc(out: ^write.Out, w: ^write.Tree, name_node: tape.Node_Index) {
+put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: tape.Node_Index, cell := false) #no_bounds_check {
+	name: string
+	if cell {
+		name, _ = write.text_of_token(w, w.cell)
+	} else {
+		name, _ = write.text_of(w, name_node)
+	}
+	n := len(name)
+	if n + 3 <= write.ROOM_MAX {
+		p := write.room(out, n + 3)
+		p[0], p[1] = '<', '/'
+		intrinsics.mem_copy_non_overlapping(p[2:], raw_data(name), n)
+		p[2 + n] = '>'
+		out.cursor += n + 3
+		return
+	}
 	put_str(out, "</")
-	name, _ := write.text_of(w, name_node)
 	put_str(out, name)
 	write.put_byte(out, '>')
 }
@@ -180,7 +236,7 @@ put_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: int,
 				continue
 			}
 		}
-		begin(s, level, pretty)
+		begin(s, level, pretty, true)
 		if lead && !pretty {
 			write.put_byte(s.out, '\n')
 		}
@@ -233,20 +289,23 @@ has_foot :: proc "contextless" (facts: []tape.Fact) -> bool {
 }
 
 @(private)
-write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
+write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY: bool) {
 	w, out, doc := s.w, s.out, s.doc
 	for w.err == nil {
 		step := write.tree_next(w, FACTS, TABLES)
 		if step.kind == .Done {
-			if s.pretty && s.wrote && w.err == nil {
-				write.put_byte(out, '\n')
+			when PRETTY {
+				if s.wrote && w.err == nil {
+					write.put_byte(out, '\n')
+				}
 			}
 			return
 		}
 		if step.kind == .Close {
-			top := pop(&s.stack)
+			s.stack_n -= 1
+			top := s.stack[s.stack_n]
 			if top.root {
-				emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, s.pretty, true, FACTS)
+				emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, PRETTY, true, FACTS)
 				continue
 			}
 			if top.array {
@@ -258,20 +317,18 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				s.open = false
 			} else {
 				emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, top.pretty, false, FACTS)
-				begin(s, top.level, top.pretty)
+				begin(s, top.level, top.pretty, PRETTY)
 				put_close_tag(out, w, top.name)
 			}
 			emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
 			continue
 		}
-		parent := s.stack[len(s.stack) - 1] if len(s.stack) > 0 else Open_Frame{}
+		parent := s.stack[s.stack_n - 1] if s.stack_n > 0 else Open_Frame{}
 		name_node := step.key if step.key != tape.NO_NODE else parent.name
 		is_array := step.kind == .Open && w.nodes[step.node].kind == .Array
-		if len(s.stack) == 0 {
-			emit_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, s.pretty, false, FACTS)
-			if _, e := append(&s.stack, Open_Frame{root = true, pretty = s.pretty, level = -1}); e != nil {
-				w.err = e
-			}
+		if s.stack_n == 0 {
+			emit_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, PRETTY, false, FACTS)
+			_ = push_open(s, Open_Frame{root = true, pretty = PRETTY, level = -1})
 			continue
 		}
 		if is_array {
@@ -279,23 +336,29 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				fail(w, step.node)
 				return
 			}
-			if _, e := append(&s.stack, Open_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level}); e != nil {
-				w.err = e
-			}
+			_ = push_open(s, Open_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level})
 			continue
 		}
-		name, ok := write.text_of(w, name_node)
+		is_cell := step.cell when TABLES else false
+		name: string
+		ok: bool
+		if is_cell {
+			name, ok = write.step_key_text(w, step, parent.name)
+		} else {
+			name, ok = write.text_of(w, name_node)
+		}
 		if !ok {
 			return
 		}
+		fail_node := step.node if is_cell else name_node
 		level := parent.level + 1
 		emit_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty, !step.first && !parent.text, FACTS)
 		if name == TEXT_KEY {
 			if parent.root {
-				fail(w, name_node)
+				fail(w, fail_node)
 				return
 			}
-			begin(s, 0, false)
+			begin(s, 0, false, false)
 			if step.kind == .Open || !put_text(s, step.node) {
 				fail(w, step.node)
 				return
@@ -303,11 +366,11 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			continue
 		}
 		if !s.xml && !is_name(name) {
-			fail(w, name_node)
+			fail(w, fail_node)
 			return
 		}
-		begin(s, level, parent.pretty)
-		if step.kind == .Scalar && len(step.facts) == 0 && put_leaf(s, name, step.node) {
+		begin(s, level, parent.pretty, PRETTY)
+		if step.kind == .Scalar && len(step.facts) == 0 && !write.in_scratch(w, name) && put_leaf(s, name, step.node) {
 			continue
 		}
 		write.put_byte(out, '<')
@@ -318,9 +381,16 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			}
 		}
 		if step.kind == .Open {
-			text := write.holds_text(w, step.node, s.xml, TEXT_KEY)
-			if _, e := append(&s.stack, Open_Frame{name = name_node, level = level, pretty = parent.pretty && !text, text = text}); e != nil {
-				w.err = e
+			text := false
+			when PRETTY || FACTS {
+				if parent.pretty || FACTS {
+					text = write.holds_text(w, step.node, s.xml)
+					if w.err != nil {
+						return
+					}
+				}
+			}
+			if !push_open(s, Open_Frame{name = name_node, level = level, pretty = parent.pretty && !text, text = text}) {
 				return
 			}
 			s.open = true
@@ -337,7 +407,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				return
 			}
 			emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false, FACTS)
-			put_close_tag(out, w, name_node)
+			put_close_tag(out, w, name_node, is_cell)
 		}
 		emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
 	}
@@ -388,8 +458,9 @@ is_raw_xml_text :: #force_inline proc "contextless" (s: ^Writing, node: tape.Nod
 
 // Writes the element `<name>text</name>` whole when the scalar at `at` has a text with nothing to escape that fits one
 // room of the output, with one copy per part. Returns false, having written nothing, for any other.
+// Invariant: `total + 16 <= write.ROOM_MAX` guarantees `p` has room for `total` bytes.
 @(private)
-put_leaf :: proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool {
+put_leaf :: #force_inline proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool #no_bounds_check {
 	buf: [write.NUMBER_ROOM]u8 = ---
 	text, ok := scalar_text(s.w, at, &buf)
 	n := len(name)
@@ -404,7 +475,7 @@ put_leaf :: proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool {
 	p[1 + n] = '>'
 	if raw {
 		intrinsics.mem_copy_non_overlapping(p[2 + n:], raw_data(text), len(text))
-	} else if !write.copy_clean(p[2 + n:], transmute([]u8)text, .Xml_Text) {
+	} else if !xml_copy_clean(p[2 + n:], transmute([]u8)text) {
 		return false
 	}
 	q := p[2 + n + len(text):]
@@ -429,7 +500,6 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 		if !ok {
 			return false
 		}
-		defer delete(encoded, w.allocator)
 		write.put(out, transmute([]u8)encoded)
 		return true
 	}
@@ -443,7 +513,7 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 	}
 	b := transmute([]u8)text
 	for len(b) > 0 {
-		clean := write.clean_prefix(b, .Xml_Text)
+		clean := xml_clean_prefix(b)
 		write.put(out, b[:clean])
 		if clean == len(b) {
 			break
@@ -470,6 +540,146 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 		b = b[clean + 1:]
 	}
 	return true
+}
+
+// XML text escape table: `&`, `<`, `>`, `0xEF` (U+FFFE/U+FFFF lead), and control bytes other than `\t` and `\n`.
+@(private = "file", rodata)
+XML_ESCAPED := [256]bool{0 ..< 9 = true, 11 ..< 32 = true, '&' = true, '<' = true, '>' = true, 0xEF = true}
+
+// Conservative 8-byte SWAR check for XML-escaped bytes (also flags `\t`/`\n`, refined by scalar tail).
+@(private = "file")
+xml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
+	ONES :: u64(0x0101010101010101)
+	HIGH :: u64(0x8080808080808080)
+	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
+		return (x - ONES) & ~x & HIGH
+	}
+	small := (x - 0x20 * ONES) & ~x & HIGH
+	return small | has_zero(x ~ '&' * ONES) | has_zero(x ~ '<' * ONES) | has_zero(x ~ '>' * ONES) | has_zero(x ~ 0xEF * ONES) != 0
+}
+
+when !kernel.NO_SIMD {
+	@(private = "file")
+	Xml_Lanes16 :: #simd[16]u8
+
+	@(private = "file")
+	xml_hits :: #force_inline proc "contextless" (v: Xml_Lanes16) -> bool {
+		control := simd.lanes_lt(v, Xml_Lanes16(0x20))
+		plain := simd.lanes_eq(v, Xml_Lanes16('\t')) | simd.lanes_eq(v, Xml_Lanes16('\n'))
+		return kernel.any_lane16(simd.bit_and_not(control, plain) | simd.lanes_eq(v, Xml_Lanes16('&')) | simd.lanes_eq(v, Xml_Lanes16('<')) | simd.lanes_eq(v, Xml_Lanes16('>')) | simd.lanes_eq(v, Xml_Lanes16(0xEF)))
+	}
+}
+
+// Longest prefix of `b` with no byte in `XML_ESCAPED`. Invariant: all loads stay within `b[0 ..< len(b)]`.
+@(private = "file", require_results)
+xml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
+	p := raw_data(b)
+	i := 0
+	when !kernel.NO_SIMD {
+		for ; i + 16 <= len(b); i += 16 {
+			if xml_hits(kernel.load16(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) {
+			if len(b) >= 16 {
+				if i + 16 > len(b) && !xml_hits(kernel.load16(p[len(b) - 16:])) {
+					return len(b)
+				}
+			} else if len(b) >= 8 {
+				if !xml_word_hits(kernel.load8(p)) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
+					return len(b)
+				}
+			}
+		}
+	} else {
+		for ; i + 8 <= len(b); i += 8 {
+			if xml_word_hits(kernel.load8(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
+			return len(b)
+		}
+	}
+	for ; i < len(b); i += 1 {
+		if XML_ESCAPED[p[i]] {
+			break
+		}
+	}
+	return i
+}
+
+// Copies `b` into `dst[0 ..< len(b)]` and returns whether it holds no byte in `XML_ESCAPED`. Invariant: `dst` fits `len(b)`.
+@(private = "file", require_results)
+xml_copy_clean :: proc "contextless" (dst: [^]u8, b: []u8) -> bool #no_bounds_check {
+	p := raw_data(b)
+	n := len(b)
+	when !kernel.NO_SIMD {
+		if n >= 16 {
+			i := 0
+			for ; i + 16 <= n; i += 16 {
+				v := kernel.load16(p[i:])
+				kernel.store16(dst[i:], v)
+				if xml_hits(v) {
+					return false
+				}
+			}
+			if i < n {
+				v := kernel.load16(p[n - 16:])
+				kernel.store16(dst[n - 16:], v)
+				if xml_hits(v) {
+					return false
+				}
+			}
+			return true
+		}
+		if n >= 8 {
+			a, z := kernel.load8(p), kernel.load8(p[n - 8:])
+			intrinsics.unaligned_store((^u64le)(dst), u64le(a))
+			intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(z))
+			if !xml_word_hits(a) && !xml_word_hits(z) {
+				return true
+			}
+		}
+		for i in 0 ..< n {
+			if XML_ESCAPED[p[i]] {
+				return false
+			}
+			dst[i] = p[i]
+		}
+		return true
+	} else {
+		i := 0
+		if n >= 8 {
+			hit := false
+			for ; i + 8 <= n; i += 8 {
+				w := kernel.load8(p[i:])
+				intrinsics.unaligned_store((^u64le)(dst[i:]), u64le(w))
+				if xml_word_hits(w) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				if i == n {
+					return true
+				}
+				w := kernel.load8(p[n - 8:])
+				intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(w))
+				if !xml_word_hits(w) {
+					return true
+				}
+			}
+		}
+		for ; i < n; i += 1 {
+			if XML_ESCAPED[p[i]] {
+				return false
+			}
+			dst[i] = p[i]
+		}
+		return true
+	}
 }
 
 // Whether `s` is an XML NCName that a non-XML key can spell (valid XML 1.0 Name with no colons/unbound prefixes).

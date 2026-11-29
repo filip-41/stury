@@ -2,18 +2,20 @@ package typed
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/core/hook"
 
-// A repeated key: what its first value held is released, and the target's own bytes set back.
+// Target rollback and value release: frees read-owned allocations and restores pre-read target bytes on `.Last` key
+// repeats and on parallel-read aborts (`undo_target` and `.Direct` worker cleanup).
 
-// Resets record `rec`'s value at `dest` before a repeat reads it again: what the read put in it is freed, and it is set
-// back to the bytes the target held, or zeroed when the read made it, so its later occurrence reads as if alone. `held`
-// says the bytes at `dest` may be the target's or a block's it held. False when memory to free a deep value is refused,
-// which leaves it allocated.
-@(private)
-reset :: proc "contextless" (h: ^Reader, rec: ^Record, dest: uintptr, held: bool) -> bool {
+// Resets record `rec`'s value at `dest` before a repeat reads it again or when rolling back an aborted parallel read:
+// frees what this read put in it and restores the target's pre-read bytes (or zeroes when made by this read). `held`
+// says the bytes at `dest` may be the target's or a block it held. False when scratch memory for a deep worklist is
+// refused.
+@(private, cold)
+reset :: #force_no_inline proc "contextless" (h: ^Reader, rec: ^Record, dest: uintptr, held: bool) -> bool {
 	ok := true
 	was := held_bytes(h, dest) if held else 0
-	if h.plan.meta[rec.meta].frees {
+	if .Frees in h.plan.meta[rec.meta].flags {
 		ok = release(h, rec, dest, was) == nil
 	}
 	size := type_info_of(h.plan.meta[rec.meta].type).size
@@ -27,7 +29,7 @@ reset :: proc "contextless" (h: ^Reader, rec: ^Record, dest: uintptr, held: bool
 
 // Where the bytes at `at` were as the target held them: in `before` for the target's own, in a `Held` for a pointee it
 // held, 0 when the read made them.
-@(private)
+@(private = "file")
 held_bytes :: proc "contextless" (h: ^Reader, at: uintptr) -> uintptr {
 	if k := at - h.target; k < uintptr(len(h.before)) {
 		return uintptr(raw_data(h.before)) + k
@@ -40,8 +42,9 @@ held_bytes :: proc "contextless" (h: ^Reader, at: uintptr) -> uintptr {
 	return 0
 }
 
-// The `Held` of the pointee or map at `at`, nil when the read keeps none.
-@(private)
+// Finds the `Held` entry at `at` matching `is_map`. A `^map[K]V` can hold both a pointee (`info == nil`) and a map
+// (`info != nil`) entry at the same `at` address, so `is_map` disambiguates them.
+@(private = "file")
 held_of :: proc "contextless" (h: ^Reader, at: uintptr, is_map: bool) -> ^Held {
 	for &b in h.held {
 		if b.at == at && (b.info != nil) == is_map {
@@ -53,19 +56,21 @@ held_of :: proc "contextless" (h: ^Reader, at: uintptr, is_map: bool) -> ^Held {
 
 // Keeps the `size` bytes of the pointee at `p` the target held, once, before the read goes into it. False when memory is
 // refused.
-@(private)
+@(private, cold)
 hold_pointee :: proc "contextless" (h: ^Reader, p: uintptr, size: int) -> bool {
 	context = h.ctx
 	if held_of(h, p, false) != nil {
 		return true
 	}
 	bytes, err := runtime.mem_alloc_non_zeroed(size, 1, h.scratch)
-	if err != nil {
+	if hook.took(err, raw_data(bytes), size) != nil || len(bytes) < size {
+		if raw_data(bytes) != nil {
+			runtime.mem_free_with_size(raw_data(bytes), len(bytes), h.scratch)
+		}
 		return false
 	}
-	intrinsics.mem_copy_non_overlapping(raw_data(bytes), rawptr(p), size)
-	if h.held == nil {
-		h.held.allocator = h.scratch
+	if size > 0 {
+		intrinsics.mem_copy_non_overlapping(raw_data(bytes), rawptr(p), size)
 	}
 	if _, err = append(&h.held, Held{at = p, bytes = bytes}); err != nil {
 		runtime.mem_free_with_size(raw_data(bytes), size, h.scratch)
@@ -76,56 +81,57 @@ hold_pointee :: proc "contextless" (h: ^Reader, p: uintptr, size: int) -> bool {
 
 // Keeps a copy of the entries of the map at `at` the target held, once, before the read goes into it, so a repeat tells
 // the target's entries from the read's. False when memory is refused.
-@(private)
+@(private, cold)
 hold_map :: proc "contextless" (h: ^Reader, at: uintptr, info: ^runtime.Map_Info) -> bool {
 	context = h.ctx
 	if held_of(h, at, true) != nil {
 		return true
 	}
 	raw := (^runtime.Raw_Map)(at)^
-	entries, err := runtime.map_alloc_dynamic(info, runtime.map_log2_cap(raw), h.scratch)
-	if err != nil {
-		return false
+	entries: runtime.Raw_Map
+	if raw.len > 0 {
+		err: runtime.Allocator_Error
+		entries, err = runtime.map_alloc_dynamic(info, runtime.map_log2_cap(raw), h.scratch)
+		if err != nil {
+			return false
+		}
+		runtime.map_rehash_dynamic(raw, &entries, info)
+		entries.len = raw.len
 	}
-	runtime.map_rehash_dynamic(raw, &entries, info)
-	entries.len = raw.len
-	if h.held == nil {
-		h.held.allocator = h.scratch
-	}
-	if _, err = append(&h.held, Held{at = at, entries = entries, info = info}); err != nil {
-		_ = runtime.map_free_dynamic(entries, info)
+	if _, err := append(&h.held, Held{at = at, entries = entries, info = info}); err != nil {
+		if runtime.map_data(entries) != 0 {
+			_ = runtime.map_free_dynamic(entries, info)
+		}
 		return false
 	}
 	return true
 }
 
-// Frees the copies `Reader.held` keeps.
-@(private)
+@(private, cold)
 held_free :: proc "contextless" (h: ^Reader) {
 	context = h.ctx
 	for b in h.held {
 		if b.info == nil {
 			runtime.mem_free_with_size(raw_data(b.bytes), len(b.bytes), h.scratch)
-		} else {
+		} else if runtime.map_data(b.entries) != 0 {
 			_ = runtime.map_free_dynamic(b.entries, b.info)
 		}
 	}
 	delete(h.held)
 }
 
-// Takes out of the map `rec` at `at`, which the target held, what the read put in it: an entry it added is erased with
-// what it holds, and an entry the target held is set back to its value, whose copy `entries` keeps.
-@(private)
-held_map_reset :: proc(h: ^Reader, rec: ^Record, at: uintptr, entries: ^runtime.Raw_Map) -> runtime.Allocator_Error {
+// Takes out of the target-held map `rec` at `at` what this read put in it: added entries are erased in place before
+// releasing their values, and pre-existing entries are always restored from `entries` even if `release_into` hits OOM.
+@(private = "file", cold)
+held_map_reset :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at: uintptr, entries: ^runtime.Raw_Map) -> runtime.Allocator_Error {
 	m := &h.plan.meta[rec.meta]
 	info := m.map_info
 	raw := (^runtime.Raw_Map)(at)
-	value := &([^]Record)(rec.first)[-1]
-	frees := h.plan.meta[value.meta].frees
-	added := make([dynamic][2]u64, h.scratch)
-	defer delete(added)
+	value := element_of(rec)
+	frees := .Frees in h.plan.meta[value.meta].flags
 	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw^, info)
 	seed := runtime.map_seed(entries^)
+	first_err: runtime.Allocator_Error
 	for i in 0 ..< uintptr(runtime.map_cap(raw^)) {
 		if !runtime.map_hash_is_valid(hs[i]) {
 			continue
@@ -133,28 +139,30 @@ held_map_reset :: proc(h: ^Reader, rec: ^Record, at: uintptr, entries: ^runtime.
 		k, v := runtime.map_cell_index_dynamic(ks, info.ks, i), runtime.map_cell_index_dynamic(vs, info.vs, i)
 		if was := runtime.__dynamic_map_get(entries, info, info.key_hasher(rawptr(k), seed), rawptr(k)); was != nil {
 			if frees {
-				release(h, value, v, uintptr(was)) or_return
+				if rerr := release_into(h, st, value, v, uintptr(was)); rerr != nil && first_err == nil {
+					first_err = rerr
+				}
 			}
 			intrinsics.mem_copy_non_overlapping(rawptr(v), was, int(info.vs.size_of_type))
 			continue
 		}
-		if frees {
-			release(h, value, v, 0) or_return
-		}
-		key: [2]u64
-		intrinsics.mem_copy_non_overlapping(&key, rawptr(k), int(info.ks.size_of_type))
-		append(&added, key) or_return
-	}
-	for &key in added {
-		if k, _, ok := runtime.map_erase_dynamic(raw, info, uintptr(&key)); ok && m.key_kind == .String {
+		// Erase before releasing so an OOM mid-release never leaves freed pointers live in `raw`.
+		// `map_erase_dynamic` only updates `hs[i]` and `raw.len`; `k` and `v` stay valid in place.
+		_, _, erased := runtime.map_erase_dynamic(raw, info, k)
+		if erased && m.key_kind == .String {
 			release_text(h, k)
 		}
+		if frees {
+			if rerr := release_into(h, st, value, v, 0); rerr != nil && first_err == nil {
+				first_err = rerr
+			}
+		}
 	}
-	return nil
+	return first_err
 }
 
 // A step of `release`: a value to free what it holds, a block or a map's cells to free, or a pointee to set back.
-@(private)
+@(private = "file")
 Release :: struct {
 	rec:  ^Record,
 	at:   uintptr,
@@ -163,7 +171,7 @@ Release :: struct {
 	step: Release_Step,
 }
 
-@(private)
+@(private = "file")
 Release_Step :: enum u8 {
 	Value,
 	Block,
@@ -171,18 +179,53 @@ Release_Step :: enum u8 {
 	Back, // copies the bytes at `was` to `at`
 }
 
+@(private = "file")
+RELEASE_INLINE :: 16
+
+@(private = "file")
+Release_Stack :: struct {
+	inline: [RELEASE_INLINE]Release,
+	data:   [^]Release,
+	len:    int,
+	cap:    int,
+}
+
+@(private = "file")
+release_push :: #force_inline proc(st: ^Release_Stack, r: Release, alloc: runtime.Allocator) -> runtime.Allocator_Error #no_bounds_check {
+	if st.len == st.cap {
+		hook.grow_stack(&st.data, &st.cap, RELEASE_INLINE, alloc) or_return
+	}
+	st.data[st.len] = r
+	st.len += 1
+	return nil
+}
+
 // Frees what the read allocated in value `rec` at `at`, which held the bytes at `was` before the read, or which the read
 // made when `was` is 0: in a value the target held only what differs from its bytes, as a string or list the read
-// stored, is the read's.
-// Fails when memory for the steps is refused.
-@(private)
+// stored, is the read's. Fails when scratch memory for a deep worklist is refused.
+@(private, cold)
 release :: proc "contextless" (h: ^Reader, rec: ^Record, at, was: uintptr) -> runtime.Allocator_Error {
+	if rec.kind == .String || rec.kind == .Raw {
+		if text := (^runtime.Raw_String)(at)^; text.len != 0 && (was == 0 || runtime.memory_compare(rawptr(at), rawptr(was), size_of(string)) != 0) {
+			free_block(h, text.data, text.len)
+		}
+		return nil
+	}
 	context = h.ctx
-	steps := make([dynamic]Release, 0, 16, h.scratch)
-	defer delete(steps)
-	append(&steps, Release{rec = rec, at = at, was = was}) or_return
-	for len(steps) > 0 {
-		r := pop(&steps)
+	st: Release_Stack
+	st.data = raw_data(st.inline[:])
+	st.cap = RELEASE_INLINE
+	defer hook.free_stack(st.data, st.cap, RELEASE_INLINE, h.scratch)
+	return release_into(h, &st, rec, at, was)
+}
+
+@(private = "file", cold)
+release_into :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at, was: uintptr) -> runtime.Allocator_Error {
+	base := st.len
+	release_push(st, Release{rec = rec, at = at, was = was}, h.scratch) or_return
+	for st.len > base {
+		st.len -= 1
+		r := st.data[st.len]
 		switch r.step {
 		case .Block:
 			free_block(h, rawptr(r.at), r.size)
@@ -193,15 +236,26 @@ release :: proc "contextless" (h: ^Reader, rec: ^Record, at, was: uintptr) -> ru
 		case .Back:
 			intrinsics.mem_copy_non_overlapping(rawptr(r.at), rawptr(r.was), r.size)
 		case .Value:
-			release_value(h, &steps, r) or_return
+			if err := release_value(h, st, r); err != nil {
+				// Drain queued `.Back` steps (zero allocations) so caller-held pointees never keep dangling pointers.
+				for st.len > base {
+					st.len -= 1
+					rem := st.data[st.len]
+					if rem.step == .Back {
+						intrinsics.mem_copy_non_overlapping(rawptr(rem.at), rawptr(rem.was), rem.size)
+					}
+				}
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-// Adds the steps that free what value `r` holds.
-@(private)
-release_value :: proc(h: ^Reader, steps: ^[dynamic]Release, r: Release) -> runtime.Allocator_Error {
+// LIFO push invariant: `.Block`, `.Cells`, and `.Back` steps must be pushed before any child `.Value` steps so
+// children release before their backing buffer is freed or overwritten.
+@(private = "file")
+release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.Allocator_Error {
 	rec, at, was := r.rec, r.at, r.was
 	m := &h.plan.meta[rec.meta]
 	same :: proc "contextless" (at, was: uintptr, n: int) -> bool {
@@ -213,16 +267,18 @@ release_value :: proc(h: ^Reader, steps: ^[dynamic]Release, r: Release) -> runti
 			free_block(h, text.data, text.len)
 		}
 	case .Slice, .Dynamic:
-		list := (^runtime.Raw_Dynamic_Array)(at)
+		list := (^runtime.Raw_Slice)(at)
 		if list.data == nil || same(at, was, size_of(rawptr)) {
 			return nil
 		}
-		room := list.cap if rec.kind == .Dynamic else 0
-		append(steps, Release{at = uintptr(list.data), size = room * int(m.size), step = .Block}) or_return
-		elem := ([^]Record)(rec.first)[-1:]
-		if h.plan.meta[elem[0].meta].frees {
+		// `Raw_Slice` does not store `grow_list`'s doubled capacity, so `.Slice` passes `size = 0` to `mem_free_with_size`
+		// (leaving `Memory_Budget.held` uncredited for replaced slices rather than mismatching a size-checking allocator).
+		room := (^runtime.Raw_Dynamic_Array)(at).cap if rec.kind == .Dynamic else 0
+		release_push(st, Release{at = uintptr(list.data), size = room * int(m.size), step = .Block}, h.scratch) or_return
+		elem := element_of(rec)
+		if .Frees in h.plan.meta[elem.meta].flags {
 			for i in 0 ..< list.len {
-				append(steps, Release{rec = &elem[0], at = uintptr(list.data) + uintptr(i * int(m.size))}) or_return
+				release_push(st, Release{rec = elem, at = uintptr(list.data) + uintptr(i * int(m.size))}, h.scratch) or_return
 			}
 		}
 	case .Map:
@@ -233,28 +289,31 @@ release_value :: proc(h: ^Reader, steps: ^[dynamic]Release, r: Release) -> runti
 		if b := held_of(h, at, true); b != nil {
 			// A map the target held keeps its blocks and the target's entries, and the header it has now, as an insert
 			// may have moved its cells.
-			held_map_reset(h, rec, at, &b.entries) or_return
+			err := held_map_reset(h, st, rec, at, &b.entries)
 			if was != 0 {
 				(^runtime.Raw_Map)(was)^ = (^runtime.Raw_Map)(at)^
 			}
-			return nil
+			return err
 		}
 		if was != 0 && runtime.map_data((^runtime.Raw_Map)(was)^) == runtime.map_data(raw) {
 			return nil
 		}
-		append(steps, Release{rec = rec, at = at, step = .Cells}) or_return
-		value := ([^]Record)(rec.first)[-1:]
+		release_push(st, Release{rec = rec, at = at, step = .Cells}, h.scratch) or_return
+		value := element_of(rec)
 		ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, m.map_info)
-		for i in 0 ..< uintptr(runtime.map_cap(raw)) {
-			if !runtime.map_hash_is_valid(hs[i]) {
-				continue
+		// Push child `.Value` steps before freeing string keys so an OOM mid-push never leaves freed keys in the map.
+		if .Frees in h.plan.meta[value.meta].flags {
+			for i in 0 ..< uintptr(runtime.map_cap(raw)) {
+				if runtime.map_hash_is_valid(hs[i]) {
+					release_push(st, Release{rec = value, at = runtime.map_cell_index_dynamic(vs, m.map_info.vs, i)}, h.scratch) or_return
+				}
 			}
-			if m.key_kind == .String {
-				key := (^runtime.Raw_String)(runtime.map_cell_index_dynamic(ks, m.map_info.ks, i))^
-				free_block(h, key.data, key.len)
-			}
-			if h.plan.meta[value[0].meta].frees {
-				append(steps, Release{rec = &value[0], at = runtime.map_cell_index_dynamic(vs, m.map_info.vs, i)}) or_return
+		}
+		if m.key_kind == .String {
+			for i in 0 ..< uintptr(runtime.map_cap(raw)) {
+				if runtime.map_hash_is_valid(hs[i]) {
+					release_text(h, runtime.map_cell_index_dynamic(ks, m.map_info.ks, i))
+				}
 			}
 		}
 	case .Ptr:
@@ -262,42 +321,53 @@ release_value :: proc(h: ^Reader, steps: ^[dynamic]Release, r: Release) -> runti
 		if p == nil {
 			return nil
 		}
+		elem := element_of(rec)
+		elem_frees := .Frees in h.plan.meta[elem.meta].flags
 		if was != 0 && (^rawptr)(was)^ == p {
 			// A pointee the target held is set back once what the read put in it is freed.
 			if b := held_of(h, uintptr(p), false); b != nil {
-				append(steps, Release{at = uintptr(p), was = uintptr(raw_data(b.bytes)), size = len(b.bytes), step = .Back}) or_return
-				append(steps, Release{rec = &([^]Record)(rec.first)[-1], at = uintptr(p), was = uintptr(raw_data(b.bytes))}) or_return
+				release_push(st, Release{at = uintptr(p), was = uintptr(raw_data(b.bytes)), size = len(b.bytes), step = .Back}, h.scratch) or_return
+				if elem_frees {
+					release_push(st, Release{rec = elem, at = uintptr(p), was = uintptr(raw_data(b.bytes))}, h.scratch) or_return
+				}
 			}
 			return nil
 		}
-		append(steps, Release{at = uintptr(p), size = max(int(m.size), 1), step = .Block}) or_return
-		append(steps, Release{rec = &([^]Record)(rec.first)[-1], at = uintptr(p)}) or_return
+		release_push(st, Release{at = uintptr(p), size = max(int(m.size), 1), step = .Block}, h.scratch) or_return
+		if elem_frees {
+			release_push(st, Release{rec = elem, at = uintptr(p)}, h.scratch) or_return
+		}
 	case .Struct, .Required:
 		members := ([^]Record)(rec.first)[:m.count]
 		for &member in members {
-			if h.plan.meta[member.meta].frees {
-				append(steps, Release{rec = &member, at = at + uintptr(member.offset), was = was + uintptr(member.offset) if was != 0 else 0}) or_return
+			if .Frees in h.plan.meta[member.meta].flags {
+				release_push(st, Release{rec = &member, at = at + uintptr(member.offset), was = was + uintptr(member.offset) if was != 0 else 0}, h.scratch) or_return
 			}
 		}
 	case .Array:
-		elem := &([^]Record)(rec.first)[-1]
-		for i in 0 ..< uintptr(m.count) {
-			k := i * uintptr(m.size)
-			append(steps, Release{rec = elem, at = at + k, was = was + k if was != 0 else 0}) or_return
+		elem := element_of(rec)
+		if .Frees in h.plan.meta[elem.meta].flags {
+			for i in 0 ..< uintptr(m.count) {
+				k := i * uintptr(m.size)
+				release_push(st, Release{rec = elem, at = at + k, was = was + k if was != 0 else 0}, h.scratch) or_return
+			}
 		}
 	case .Maybe:
 		if !maybe_is_nil(m, at) {
-			// An element the target did not hold was zeroed when the read gave it its tag.
-			held := was != 0 && !maybe_is_nil(m, was)
-			append(steps, Release{rec = &([^]Record)(rec.first)[-1], at = at, was = was if held else 0}) or_return
+			elem := element_of(rec)
+			if .Frees in h.plan.meta[elem.meta].flags {
+				// An element the target did not hold was zeroed when the read gave it its tag.
+				held := was != 0 && !maybe_is_nil(m, was)
+				release_push(st, Release{rec = elem, at = at, was = was if held else 0}, h.scratch) or_return
+			}
 		}
 	case .Union:
-		tag := read_size(at + uintptr(m.tag), int(m.tag_size))
-		for arm in h.plan.arms[m.arms:][:m.count] {
-			if u64(arm.tag) == tag {
+		if arm := union_active_arm(h.plan, m, at); arm != nil {
+			arm_rec := &h.plan.records[arm.first - 1]
+			if .Frees in h.plan.meta[arm_rec.meta].flags {
 				// An arm the target did not hold was zeroed when the read picked it.
-				held := was != 0 && read_size(was + uintptr(m.tag), int(m.tag_size)) == tag
-				append(steps, Release{rec = &h.plan.records[arm.first - 1], at = at, was = was if held else 0}) or_return
+				held := was != 0 && read_size(was + uintptr(m.tag), int(m.tag_size)) == u64(arm.tag)
+				release_push(st, Release{rec = arm_rec, at = at, was = was if held else 0}, h.scratch) or_return
 			}
 		}
 	}
@@ -305,7 +375,7 @@ release_value :: proc(h: ^Reader, steps: ^[dynamic]Release, r: Release) -> runti
 }
 
 // Frees block `p` of `n` bytes, which the read allocated unless it lies in the text, as a borrowed span does.
-@(private)
+@(private = "file")
 free_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
 	context = h.ctx
 	if p != nil && uintptr(p) - uintptr(h.base) >= uintptr(h.len) {
@@ -313,7 +383,7 @@ free_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
 	}
 }
 
-// Frees the text at `dest` when this read copied it, not when it is a span of the text.
+// Frees a non-borrowed string at `dest` and zeroes `dest^`.
 @(private)
 release_text :: proc "contextless" (h: ^Reader, dest: uintptr) {
 	text := (^runtime.Raw_String)(dest)^
@@ -321,33 +391,4 @@ release_text :: proc "contextless" (h: ^Reader, dest: uintptr) {
 		free_block(h, text.data, text.len)
 	}
 	(^runtime.Raw_String)(dest)^ = {}
-}
-
-// Whether a map's frame met key `key` before in this object, adding it when not. A map that held entries at its open
-// keeps the keys it met in a set of its own, as an entry it holds may be the destination's.
-@(private)
-first_met :: proc(h: ^Reader, f: ^Frame, key: string) -> (met: bool, err: runtime.Allocator_Error) {
-	if f.run == 0 {
-		set := new(map[string]struct {}, h.scratch) or_return
-		set.allocator = h.scratch
-		f.run = u64(uintptr(set))
-	}
-	set := (^map[string]struct {})(uintptr(f.run))
-	if key in set {
-		return true, nil
-	}
-	_, err = map_insert(set, key, struct {}{})
-	return false, err
-}
-
-// Frees the set of keys a map's frame met.
-@(private)
-first_end :: proc "contextless" (h: ^Reader, f: ^Frame) {
-	if f.run != 0 {
-		context = h.ctx
-		set := (^map[string]struct {})(uintptr(f.run))
-		delete(set^)
-		free(set, h.scratch)
-		f.run = 0
-	}
 }

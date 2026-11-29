@@ -3,6 +3,7 @@ package diff
 import "base:runtime"
 import "core:math"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -15,14 +16,15 @@ TWO_64 :: f64(1 << 64)
 @(private = "file")
 HASH_MOD :: u64((1 << 61) - 1)
 
-@(private = "file")
+// Reduces `v` mod `2^61 - 1` via two Mersenne folds. Invariant: `v < 2^122 - 2^61`.
+@(private = "file", require_results)
 mod_hash_p :: #force_inline proc "contextless" (v: u128) -> u64 {
 	r := (v & u128(HASH_MOD)) + (v >> 61)
 	r = (r & u128(HASH_MOD)) + (r >> 61)
 	return 0 if u64(r) == HASH_MOD else u64(r)
 }
 
-@(private = "file")
+@(private = "file", require_results)
 hash_wide_int :: #force_inline proc "contextless" (neg: bool, rem: u64) -> u64 {
 	return mix64(rem ~ (0x5555555555555555 if neg else 0xAAAAAAAAAAAAAAAA))
 }
@@ -38,14 +40,22 @@ Num_Kind :: enum u8 {
 
 @(private = "file")
 Num_Val :: struct {
+	using _: struct #raw_union {
+		i:   i64,
+		u:   u64,
+		f:   f64,
+		dec: string,
+	},
 	kind: Num_Kind,
-	i:    i64,
-	u:    u64,
-	f:    f64,
-	dec:  string,
 }
 
-@(private = "file")
+when size_of(int) == 8 {
+	#assert(size_of(Num_Val) == 24)
+} else when size_of(int) == 4 {
+	#assert(size_of(Num_Val) == 16)
+}
+
+@(private = "file", require_results)
 float_num :: #force_inline proc "contextless" (f: f64) -> Num_Val {
 	if f == math.trunc(f) && !math.is_inf(f) {
 		if f >= -TWO_63 && f < TWO_63 {
@@ -58,84 +68,157 @@ float_num :: #force_inline proc "contextless" (f: f64) -> Num_Val {
 	return {kind = .Float, f = f}
 }
 
-// Extracts canonical mathematical representation of a number node. When decoding a binary `.Wide` number requires heap
-// space beyond `buf`, `owned` holds the temporary buffer for the caller to free in `alloc`.
-// Invariant: `at` is a valid index in `doc.nodes`.
-@(private = "file")
-node_num :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (val: Num_Val, owned: []u8) #no_bounds_check {
-	n, _ := tape.node_number(doc, at)
-	is_binary := doc.format != nil && .Binary in doc.format.caps
-	switch n.kind {
-	case .Int:
-		return {kind = .Int, i = i64(n.bits)}, nil
-	case .Uint:
-		if n.bits <= u64(max(i64)) {
-			return {kind = .Int, i = i64(n.bits)}, nil
-		}
-		return {kind = .Uint, u = n.bits}, nil
-	case .Float:
-		if !is_binary {
-			form, _ := tape.number_form(doc, at)
-			if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
-				t := doc.nodes[at]
-				return {kind = .Wide_Int, dec = string(tape.span_bytes(doc, t.lo, t.n))}, nil
-			}
-		}
-		return float_num(transmute(f64)n.bits), nil
-	case .Wide:
-		t := doc.nodes[at]
-		if is_binary {
-			s, tmp, decoded := read_node_text(doc, at, buf, alloc)
-			if !decoded {
-				return {kind = .Raw_Bytes, dec = string(tape.span_bytes(doc, t.lo, t.n))}, nil
-			}
-			sn, valid := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
-			if valid {
-				switch sn.kind {
-				case .Int:
-					if tmp != nil {
-						delete(tmp, alloc)
-					}
-					return {kind = .Int, i = i64(sn.bits)}, nil
-				case .Uint:
-					if tmp != nil {
-						delete(tmp, alloc)
-					}
-					if sn.bits <= u64(max(i64)) {
-						return {kind = .Int, i = i64(sn.bits)}, nil
-					}
-					return {kind = .Uint, u = sn.bits}, nil
-				case .Float:
-					if spell.is_plain_int_dec(s) {
-						return {kind = .Wide_Int, dec = s}, tmp
-					}
-					if tmp != nil {
-						delete(tmp, alloc)
-					}
-					return float_num(transmute(f64)sn.bits), nil
-				case .Wide:
-					if spell.is_plain_int_dec(s) {
-						return {kind = .Wide_Int, dec = s}, tmp
-					}
-				}
-			}
-			f := spell.wide_double(transmute([]u8)s)
-			if tmp != nil {
-				delete(tmp, alloc)
-			}
-			return float_num(f), nil
-		}
-		form, _ := tape.number_form(doc, at)
-		raw := tape.span_bytes(doc, t.lo, t.n)
-		if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
-			return {kind = .Wide_Int, dec = string(raw)}, nil
-		}
-		return float_num(spell.wide_double(raw)), nil
-	}
-	return {kind = .Int, i = 0}, nil
+@(private = "file", require_results)
+strip_plus :: #force_inline proc "contextless" (s: string) -> string {
+	return s[1:] if len(s) > 0 && s[0] == '+' else s
 }
 
-@(private = "file")
+// Clones `s` into `alloc` only when `s` aliases the caller's stack `buf` (`owned == nil` and pointer inside `buf`).
+@(private = "file", require_results)
+persist_dec :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> Num_Val {
+	if owned == nil && len(s) > 0 {
+		ptr := uintptr(raw_data(s))
+		lo := uintptr(raw_data(buf))
+		if ptr >= lo && ptr < lo + uintptr(len(buf)) {
+			cloned, err := strings.clone(s, alloc)
+			if err != nil {
+				return {kind = .Raw_Bytes}
+			}
+			return {kind = .Wide_Int, dec = cloned}
+		}
+	}
+	return {kind = .Wide_Int, dec = s}
+}
+
+// Decodes a `.Number` node through the format's canonical number decoder (forcing `role = .Key` so `tape.node_text`
+// invokes `doc.format.decode` uniformly across text and binary formats without gating on `.Binary in caps`).
+// Invariant: `at` is a valid index in `doc.nodes`.
+@(private = "file", require_results)
+decode_number_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, alloc: runtime.Allocator) -> (string, []u8, bool) #no_bounds_check {
+	if doc.format == nil || doc.format.decode == nil {
+		return "", nil, false
+	}
+	tk := doc.nodes[at]
+	tk.role = .Key
+	return read_token_text(doc, tk, buf, alloc)
+}
+
+// Classifies a `.Float` node with `abs(f) >= TWO_63` (where non-plain integers like JSON/JSON5/YAML `+10^20+1` or
+// `min(i64) - 1` round to `f64` and must keep exact decimal precision).
+// Invariant: `at` is a valid index in `doc.nodes`.
+@(private = "file", cold, require_results)
+node_num_float_large :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, f: f64, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+	form, _ := tape.number_form(doc, at)
+	if form.kind == 0 {
+		if form.frac_digits == 0 && !form.exponent && !form.point {
+			t := doc.nodes[at]
+			return {kind = .Wide_Int, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+		}
+		return float_num(f)
+	}
+	buf: [256]u8 = ---
+	if s, owned, ok := decode_number_text(doc, at, buf[:], alloc); ok {
+		norm := strip_plus(s)
+		if spell.is_plain_int_dec(norm) {
+			return persist_dec(norm, owned, buf[:], alloc)
+		}
+	}
+	return float_num(f)
+}
+
+// Decodes a `.Wide` number node uniformly through the format's canonical number decoder into `alloc` (`d.scratch`).
+// Invariant: `at` is a valid index in `doc.nodes`.
+@(private = "file", cold, require_results)
+node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+	t := doc.nodes[at]
+	form, _ := tape.number_form(doc, at)
+	if form.kind == 0 && form.frac_digits == 0 && !form.exponent && !form.point {
+		return {kind = .Wide_Int, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+	}
+	buf: [256]u8 = ---
+	s, owned, decoded := decode_number_text(doc, at, buf[:], alloc)
+	if !decoded {
+		return {kind = .Raw_Bytes, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+	}
+	norm := strip_plus(s)
+	sn, valid := spell.number_strict(transmute([]u8)norm, 0, u64(len(norm)))
+	if valid {
+		switch sn.kind {
+		case .Int:
+			return {kind = .Int, i = i64(sn.bits)}
+		case .Uint:
+			if sn.bits <= u64(max(i64)) {
+				return {kind = .Int, i = i64(sn.bits)}
+			}
+			return {kind = .Uint, u = sn.bits}
+		case .Float:
+			if spell.is_plain_int_dec(norm) {
+				return persist_dec(norm, owned, buf[:], alloc)
+			}
+			return float_num(transmute(f64)sn.bits)
+		case .Wide:
+			if spell.is_plain_int_dec(norm) {
+				return persist_dec(norm, owned, buf[:], alloc)
+			}
+		}
+	} else if spell.is_plain_int_dec(norm) {
+		// Leading-zero wide ints (e.g. YAML `!!int "001000..."`) rejected by `number_strict`.
+		neg, digits := spell.decimal_parts(norm)
+		if digits == "0" {
+			return {kind = .Int, i = 0}
+		}
+		if len(digits) <= 20 {
+			tmp: [24]u8 = ---
+			w := 0
+			if neg {
+				tmp[0] = '-'
+				w = 1
+			}
+			w += copy(tmp[w:], digits)
+			if cn, cok := spell.number_strict(tmp[:w], 0, u64(w)); cok {
+				switch cn.kind {
+				case .Int:
+					return {kind = .Int, i = i64(cn.bits)}
+				case .Uint:
+					if cn.bits <= u64(max(i64)) {
+						return {kind = .Int, i = i64(cn.bits)}
+					}
+					return {kind = .Uint, u = cn.bits}
+				case .Float, .Wide:
+				}
+			}
+		}
+		return persist_dec(norm, owned, buf[:], alloc)
+	}
+	return float_num(spell.wide_double(transmute([]u8)s))
+}
+
+// Extracts canonical mathematical representation of a number node. Any heap-decoded text lives in `alloc` (`d.scratch`).
+// Invariant: `at` is a valid index in `doc.nodes`.
+@(private = "file", require_results)
+node_num :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+	n, _ := tape.node_number(doc, at)
+	switch n.kind {
+	case .Int:
+		return {kind = .Int, i = i64(n.bits)}
+	case .Uint:
+		if n.bits <= u64(max(i64)) {
+			return {kind = .Int, i = i64(n.bits)}
+		}
+		return {kind = .Uint, u = n.bits}
+	case .Float:
+		f := transmute(f64)n.bits
+		if abs(f) >= TWO_63 && !math.is_inf(f) {
+			return node_num_float_large(doc, at, f, alloc)
+		}
+		return float_num(f)
+	case .Wide:
+		return node_num_wide(doc, at, alloc)
+	}
+	return {kind = .Int, i = 0}
+}
+
+@(private = "file", require_results)
 decimal_equal :: proc "contextless" (a, b: string) -> bool {
 	an, ad := spell.decimal_parts(a)
 	bn, bd := spell.decimal_parts(b)
@@ -144,15 +227,8 @@ decimal_equal :: proc "contextless" (a, b: string) -> bool {
 
 @(private, require_results)
 numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
-	ba, bb: [256]u8 = ---, ---
-	va, oa := node_num(d.docs[0], a, ba[:], d.scratch)
-	defer if oa != nil {
-		delete(oa, d.scratch)
-	}
-	vb, ob := node_num(d.docs[1], b, bb[:], d.scratch)
-	defer if ob != nil {
-		delete(ob, d.scratch)
-	}
+	va := node_num(d.docs[0], a, d.scratch)
+	vb := node_num(d.docs[1], b, d.scratch)
 	if va.kind == .Float && math.is_nan(va.f) || vb.kind == .Float && math.is_nan(vb.f) {
 		return false
 	}
@@ -180,7 +256,7 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", require_results)
 wide_int_equals_float :: proc(dec: string, f: f64) -> bool {
 	if math.is_nan(f) || math.is_inf(f) || f != math.trunc(f) {
 		return false
@@ -198,11 +274,7 @@ wide_int_equals_float :: proc(dec: string, f: f64) -> bool {
 // and integral `.Float`) hash via `hash_wide_int(neg, |n| mod (2^61 - 1))`.
 @(private, require_results)
 hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
-	buf: [256]u8 = ---
-	v, owned := node_num(doc, at, buf[:], d.scratch)
-	defer if owned != nil {
-		delete(owned, d.scratch)
-	}
+	v := node_num(doc, at, d.scratch)
 	switch v.kind {
 	case .Int:
 		return mix64(u64(v.i))
@@ -219,9 +291,15 @@ hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64
 		return hash_bytes(v.dec)
 	case .Float:
 		f := v.f
+		if math.is_nan(f) {
+			d.has_nan = true
+			return mix64(0x7FF8000000000000)
+		}
 		if f == math.trunc(f) && !math.is_inf(f) {
 			bits := transmute(u64)abs(f)
 			m := (u64(1) << 52) | (bits & ((u64(1) << 52) - 1))
+			// `float_num` already mapped every integer in `[-2^63, 2^64)` to `.Int`/`.Uint`, so `|f| >= 2^63 + 2048`
+			// and `exp >= 11 > 0` here.
 			exp := int((bits >> 52) & 0x7FF) - 1023 - 52
 			rem := mod_hash_p(u128(m))
 			if exp > 0 {

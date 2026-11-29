@@ -51,7 +51,7 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 // `allocator`, which it frees before it returns.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Toml_1_0, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Toml_1_0: return validate_as(src, .Toml_1_0, true, opts, allocator) if lax else validate_as(src, .Toml_1_0, false, opts, allocator)
 	case .Toml_1_1: return validate_as(src, .Toml_1_1, true, opts, allocator) if lax else validate_as(src, .Toml_1_1, false, opts, allocator)
@@ -64,7 +64,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Toml_1_0, opts := Options
 // is never repeated, as a repeat is a fault, so `opts.dups` changes nothing.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Toml_1_0, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Toml_1_0: if lax { return build_as(src, .Toml_1_0, true, opts, allocator) }; return build_as(src, .Toml_1_0, false, opts, allocator)
 	case .Toml_1_1: if lax { return build_as(src, .Toml_1_1, true, opts, allocator) }; return build_as(src, .Toml_1_1, false, opts, allocator)
@@ -78,7 +78,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Toml_1_0, opts := Options{},
 // header defines, and at the next key part's first byte for one a header's path or a dotted key passes through.
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Toml_1_0, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Toml_1_0: if lax { return find_as(src, path, .Toml_1_0, true, read, opts, allocator) }; return find_as(src, path, .Toml_1_0, false, read, opts, allocator)
 	case .Toml_1_1: if lax { return find_as(src, path, .Toml_1_1, true, read, opts, allocator) }; return find_as(src, path, .Toml_1_1, false, read, opts, allocator)
@@ -90,7 +90,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Toml_1_0, 
 // comments of its nodes.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Toml_1_0, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Toml_1_0: if lax { return scan_as(src, demand, .Toml_1_0, true, read, opts, allocator) }; return scan_as(src, demand, .Toml_1_0, false, read, opts, allocator)
 	case .Toml_1_1: if lax { return scan_as(src, demand, .Toml_1_1, true, read, opts, allocator) }; return scan_as(src, demand, .Toml_1_1, false, read, opts, allocator)

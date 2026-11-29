@@ -140,9 +140,17 @@ start_css :: proc(m: ^Machine, r: ^Regs, sel_val: query.Value) {
 		finish(m, r, .Fail)
 		return
 	}
+	if m.cancel != nil {
+		opts.cancel = m.cancel
+	}
+	opts.no_paths = !r.track
 	found, err := css.select(&d.doc, start_node, sel, opts, query.heap_allocator(h))
 	if err != nil {
-		_ = query.fail(h, .Memory, .None)
+		if _, is_exc := err.(tape.Exceeded); is_exc {
+			_ = query.fail(h, .Budget, .None)
+		} else {
+			_ = query.fail(h, .Memory, .None)
+		}
 		finish(m, r, .Fail)
 		return
 	}

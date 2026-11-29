@@ -15,6 +15,16 @@ key_span :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token) -> stri
 	return string(h.base[t.lo:][:t.n])
 }
 
+// Writes a slice or dynamic array header at `dest`.
+@(private)
+write_list :: #force_inline proc "contextless" (dest: uintptr, kind: Read_Kind, data: rawptr, n, cap: int, caller: runtime.Allocator) {
+	if kind == .Slice {
+		(^runtime.Raw_Slice)(dest)^ = {data, n}
+	} else {
+		(^runtime.Raw_Dynamic_Array)(dest)^ = {data, n, cap, caller}
+	}
+}
+
 // Moves a map's value cursor to the entry of key `t`, made zero when it is new. Under `.Last` a key the map holds is
 // read again from zero, and under `.First` a key this read met in the object before is passed.
 @(private)
@@ -36,26 +46,30 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 		}
 	} else {
 		buf: [64]u8 = ---
-		text, held, ok := token_text(h, t, buf[:])
-		if !ok {
+		text, held, status := token_text(h, t, buf[:])
+		if status == .OOM {
 			return refuse_memory(h, s, t)
 		}
 		detail: Typed_Refusal
-		if m.key_kind == .Enum {
-			detail = store_enum_name(h, m.enum_info, text, uintptr(&k), int(m.map_info.ks.size_of_type))
+		if status == .Unspellable {
+			detail = .Not_A_Member if m.key_kind == .Enum else .Expected_Integer
 		} else {
-			n, number_ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-			detail = store_integer(n, number_ok, text, m.key_kind, uintptr(&k))
+			if m.key_kind == .Enum {
+				detail = store_enum_name(h, m, text, uintptr(&k), int(m.map_info.ks.size_of_type))
+			} else {
+				n, number_ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
+				detail = store_integer(n, number_ok, text, m.key_kind, uintptr(&k))
+			}
+			free_held(h, held)
 		}
-		free_held(h, held)
 		if detail != .None {
-			return refuse_at(h, s, t, detail, t.lo, h.sp, nil, key_span(h, t))
+			return refuse_at(h, s, t, detail, token_start(h, t), h.sp, nil, key_span(h, t), true)
 		}
 	}
 	met := false
 	if f.seen != 0 {
 		err: runtime.Allocator_Error
-		if met, err = first_met(h, f, key_span(h, t)); err != nil {
+		if met, err = first_met(h, f, m.key_kind, k); err != nil {
 			free_owned(h, owned)
 			return refuse_memory(h, s, t)
 		}
@@ -64,13 +78,17 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 			return s, .Skip
 		}
 	}
+	need_zero := max(int(m.map_info.vs.size_of_type), 16)
 	if h.zero == nil || len(h.zero) < int(m.map_info.vs.size_of_type) {
 		if h.zero != nil {
 			runtime.mem_free_with_size(raw_data(h.zero), len(h.zero), h.scratch)
 			h.zero = nil
 		}
-		zero, err := runtime.mem_alloc(max(int(m.map_info.vs.size_of_type), 16), 16, h.scratch)
-		if err != nil {
+		zero, err := runtime.mem_alloc(need_zero, 16, h.scratch)
+		if hook.took(err, raw_data(zero), need_zero) != nil || len(zero) < need_zero {
+			if raw_data(zero) != nil {
+				runtime.mem_free_with_size(raw_data(zero), len(zero), h.scratch)
+			}
 			free_owned(h, owned)
 			return refuse_memory(h, s, t)
 		}
@@ -97,7 +115,7 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 		// the earlier one allocated, and an entry the target held is replaced whole.
 		if f.seen != 0 && !met {
 			intrinsics.mem_zero(slot, int(m.map_info.vs.size_of_type))
-		} else if !reset(h, (^Record)(uintptr(owner.first) - size_of(Record)), uintptr(slot), false) {
+		} else if !reset(h, element_of(owner), uintptr(slot), false) {
 			return refuse_memory(h, s, t)
 		}
 	}
@@ -111,16 +129,19 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 	return s, .Next
 }
 
-// Records the last key `t` of the open map at frame `idx` when `h.path != nil`. A refusal to grow leaves the slot
-// unrecorded, matching `fill_path`.
+// Records the last key `t` of the open map at frame `idx` when `h.path != nil`. Allocated from `h.scratch` and zeroed
+// on growth so a swallowed OOM leaves earlier slots cleanly identifiable as empty (`role != .Key`) in `fill_path`.
 @(private = "file", cold)
 note_map_key :: #force_no_inline proc "contextless" (h: ^Reader, idx: int, t: tape.Token) {
 	if idx >= len(h.map_keys) {
 		context = h.ctx
-		alloc := h.path.allocator if h.path.allocator.procedure != nil else h.caller
 		wide := max(16, max(len(h.map_keys) * 2, idx + 1))
-		block, err := runtime.non_zero_mem_resize(raw_data(h.map_keys), len(h.map_keys) * size_of(tape.Token), wide * size_of(tape.Token), align_of(tape.Token), alloc)
-		if err != nil || len(block) < wide * size_of(tape.Token) {
+		if wide > max(int) / size_of(tape.Token) {
+			return
+		}
+		need := wide * size_of(tape.Token)
+		block, err := runtime.mem_resize(raw_data(h.map_keys), len(h.map_keys) * size_of(tape.Token), need, align_of(tape.Token), h.scratch)
+		if err != nil || len(block) < need {
 			return
 		}
 		h.map_keys = ([^]tape.Token)(raw_data(block))[:wide]
@@ -150,13 +171,18 @@ grow_list :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: t
 		n, room = (s.c - data) / stride, (s.a - data) / stride
 	}
 	wide := max(8, room * 2)
-	list_alloc := h.scratch if .Worker_List in h.flags && h.sp == 2 else h.allocator
-	bytes, err := runtime.non_zero_mem_resize(f.data, int(room * stride), int(wide * stride), int(m.align), list_alloc)
-	if err != nil {
+	if wide > u64(max(int)) / stride {
 		r, a := refuse_memory(h, s, t)
 		return r, a, false
 	}
-	if m.zeroed {
+	need := int(wide * stride)
+	list_alloc := h.scratch if .Worker_List in h.flags && h.sp == 2 else h.allocator
+	bytes, err := runtime.non_zero_mem_resize(f.data, int(room * stride), need, int(m.align), list_alloc)
+	if hook.took(err, raw_data(bytes), need) != nil || len(bytes) < need {
+		r, a := refuse_memory(h, s, t)
+		return r, a, false
+	}
+	if .Zeroed in m.flags {
 		intrinsics.mem_zero(raw_data(bytes)[room * stride:], int((wide - room) * stride))
 	}
 	f.data = raw_data(bytes)
@@ -172,15 +198,19 @@ frames_grow :: #force_no_inline proc "contextless" (h: ^Reader) -> bool {
 	}
 	context = h.ctx
 	wide := h.room * 2
+	need := wide * size_of(Frame)
 	grown := h.frames != h.home
 	block: []u8
 	err: runtime.Allocator_Error
 	if grown {
-		block, err = runtime.non_zero_mem_resize(h.frames, h.room * size_of(Frame), wide * size_of(Frame), align_of(Frame), h.scratch)
+		block, err = runtime.non_zero_mem_resize(h.frames, h.room * size_of(Frame), need, align_of(Frame), h.scratch)
 	} else {
-		block, err = runtime.mem_alloc_non_zeroed(wide * size_of(Frame), align_of(Frame), h.scratch)
+		block, err = runtime.mem_alloc_non_zeroed(need, align_of(Frame), h.scratch)
 	}
-	if err != nil || len(block) < wide * size_of(Frame) {
+	if hook.took(err, raw_data(block), need) != nil || len(block) < need {
+		if !grown && raw_data(block) != nil {
+			runtime.mem_free_with_size(raw_data(block), len(block), h.scratch)
+		}
 		return false
 	}
 	if !grown {
@@ -190,7 +220,7 @@ frames_grow :: #force_no_inline proc "contextless" (h: ^Reader) -> bool {
 	return true
 }
 
-// Pushes the frame of a container that record `rec` reads at `dest` from registers `s`, false when memory is refused.
+// Pushes a container frame initialized with saved outer registers `s` and base pointer `data`. False on OOM.
 @(private)
 push :: proc "contextless" (h: ^Reader, s: hook.Regs, data: rawptr) -> (^Frame, bool) {
 	if h.sp == h.room && !frames_grow(h) {
@@ -202,8 +232,8 @@ push :: proc "contextless" (h: ^Reader, s: hook.Regs, data: rawptr) -> (^Frame, 
 	return f, true
 }
 
-// The close of a container the hook's hot case does not take: a struct whose members were tracked or that has a
-// `required` member the cursor did not pass, a list, a fixed array, a raw value or a wrapper's element.
+// The close of a container the hook's hot case does not take: a tracked or `required` struct, a list, a fixed array,
+// a map, a raw value, a wrapper's element, or a `.Dead` refused read.
 @(private)
 close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	if .Dead in h.flags {
@@ -215,13 +245,14 @@ close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s
 	back := hook.Regs{f.a, f.b, f.c + u64(own.stride)}
 	#partial switch owner.kind {
 	case .Struct, .Required:
+		m := &h.plan.meta[owner.meta]
 		missing := -1
 		if f.seen & SEEN_ON != 0 {
-			mark_run(h, f, owner, s.b)
+			mark_run(f, owner, u64(m.count), s.b)
 			if owner.kind == .Required {
 				missing = missing_member(h, f, owner, 0)
 			}
-			seen_end(h, f, owner)
+			seen_end(h, f, m)
 		} else if owner.kind == .Required {
 			missing = missing_member(h, nil, owner, index_in((^Record)(uintptr(s.b)), owner.first))
 		}
@@ -236,33 +267,43 @@ close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s
 			return refuse_at(h, back, t, .Too_Few, t.lo, h.sp + 1, nil)
 		}
 	case .Map:
-		first_end(h, f)
+		first_end(h, f, h.plan.meta[owner.meta].key_kind == .String)
 	case .Raw:
-		if !store_raw(h, u64(uintptr(f.data)), t.lo + u64(t.n), list_dest(f, owner)) {
-			return refuse_memory(h, back, t)
+		if !store_raw(h, f.run, t.lo + u64(t.n), list_dest(f, owner)) {
+			// Pass unadvanced `{f.a, f.b, f.c}` so an enclosing `[]Raw` does not publish this unwritten element.
+			return refuse_memory(h, {f.a, f.b, f.c}, t)
 		}
 	}
 	return back, .Next
 }
 
 // Takes back the new entry the last key made in the map of frame `f`, for an empty cell.
-@(private)
+@(private = "file")
 map_absent :: proc "contextless" (h: ^Reader, f: ^Frame) {
 	m := &h.plan.meta[frame_owner(f).meta]
 	key := h.key
-	if k, _, ok := runtime.map_erase_dynamic((^runtime.Raw_Map)(f.data), m.map_info, uintptr(&key)); ok && m.key_kind == .String {
-		release_text(h, k)
+	if k, _, ok := runtime.map_erase_dynamic((^runtime.Raw_Map)(f.data), m.map_info, uintptr(&key)); ok {
+		first_remove(h, f, m.key_kind, key)
+		if m.key_kind == .String {
+			release_text(h, k)
+		}
 	}
+}
+
+// The index of record `r` in its block, the block's first record being `first`.
+@(private = "file")
+index_in :: #force_inline proc "contextless" (r, first: ^Record) -> int {
+	return int((uintptr(r) - uintptr(first)) / size_of(Record))
 }
 
 // The first `required` member of the struct `owner` from `from` on that was not read, -1 for none. With no frame the
 // members before `from` were read and none after.
-@(private)
+@(private = "file")
 missing_member :: proc "contextless" (h: ^Reader, f: ^Frame, owner: ^Record, from: int) -> int {
 	m := &h.plan.meta[owner.meta]
 	members := ([^]Record)(owner.first)
 	for i in from ..< int(m.required) {
-		if h.plan.meta[members[i].meta].must && (f == nil || !seen_has(f, i)) {
+		if .Must in h.plan.meta[members[i].meta].flags && (f == nil || !seen_has(f, uint(i))) {
 			return i
 		}
 	}
@@ -270,7 +311,7 @@ missing_member :: proc "contextless" (h: ^Reader, f: ^Frame, owner: ^Record, fro
 }
 
 // Writes the list frame `f` holds to its destination, counting the element at `c` when `open` says it is being read.
-@(private)
+@(private = "file")
 publish_list :: proc "contextless" (h: ^Reader, f: ^Frame, owner: ^Record, a, c: u64, open: bool) {
 	dest := list_dest(f, owner)
 	stride := u64(h.plan.meta[owner.meta].size)
@@ -279,11 +320,7 @@ publish_list :: proc "contextless" (h: ^Reader, f: ^Frame, owner: ^Record, a, c:
 	if f.data != nil {
 		n, room = int((c - data) / stride) + int(open), int((a - data) / stride)
 	}
-	if owner.kind == .Slice {
-		(^runtime.Raw_Slice)(dest)^ = {f.data, n}
-	} else {
-		(^runtime.Raw_Dynamic_Array)(dest)^ = {f.data, n, room, h.caller}
-	}
+	write_list(dest, owner.kind, f.data, n, room, h.caller)
 }
 
 // Where the container of frame `f` goes. A wrapper's frame holds the address, as its registers are the wrapper's.
@@ -308,12 +345,34 @@ settle_open :: proc "contextless" (h: ^Reader, s: hook.Regs, n: int) {
 		case .Slice, .Dynamic:
 			publish_list(h, f, owner, top.a, top.c, child)
 		case .Struct, .Required:
-			seen_end(h, f, owner)
+			seen_end(h, f, &h.plan.meta[owner.meta])
 		case .Map:
-			first_end(h, f)
+			first_end(h, f, h.plan.meta[owner.meta].key_kind == .String)
 		}
 		top, child = {f.a, f.b, f.c}, true
 	}
+}
+
+// Converts an undecoded delimited-text string cell to `.True`, `.False`, or `.Number` when it spells one, keeping
+// `t.spelling` (such as `SPELLING_QUOTED`) intact so refusals point at the opening delimiter.
+@(private = "file")
+cell_value :: proc "contextless" (h: ^Reader, t: tape.Token) -> (tape.Token, bool) {
+	if t.spelling & tape.SPELLING_DECODE != 0 {
+		return t, false
+	}
+	cell := t
+	switch string(h.base[t.lo:][:t.n]) {
+	case "true":
+		cell.kind = .True
+	case "false":
+		cell.kind = .False
+	case:
+		if _, ok := spell.number_strict(h.base[:h.len], t.lo, t.lo + u64(t.n)); !ok {
+			return t, false
+		}
+		cell.kind = .Number
+	}
+	return cell, true
 }
 
 // A value the hook's hot cases do not take: a kind read through its own path, a wrapper's element, a delimited text's
@@ -343,7 +402,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		if t.kind == .Null {
 			// An empty cell is absent: it leaves a list's element zero, a map no entry, and a `required` member missing.
 			f := &h.frames[h.sp - 1]
-			if m.must {
+			if .Must in m.flags {
 				return refuse_at(h, s, t, .Missing_Field, t.lo, h.sp, nil, member_name(h, m))
 			} else if rec.stride != 0 {
 				intrinsics.mem_zero(rawptr(dest), int(rec.stride))
@@ -353,12 +412,12 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 			s.c += u64(rec.stride)
 			return s, .Next
 		}
-		if t.kind == .String && rec.kind != .String && rec.kind != .Raw && rec.kind != .Time && !wrapper(rec.kind) {
+		enum_by_name := h.plan.options.enums == .Name && (rec.kind == .Enum || rec.kind == .Bit_Elem && m.enum_info != nil)
+		if t.kind == .String && rec.kind != .String && rec.kind != .Raw && rec.kind != .Time && !enum_by_name && !wrapper(rec.kind) {
 			if cell, ok := cell_value(h, t); ok {
 				return reader_hook(h, s, cell, number, CELLS)
 			}
 		} else if (t.kind == .Number || t.kind == .True || t.kind == .False) && rec.kind == .String {
-			// A cell read as a number or a boolean is text for a string.
 			if _, ok := store_text(h, t, dest, false); !ok {
 				return refuse_memory(h, s, t)
 			}
@@ -367,15 +426,20 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		}
 	}
 	detail := Typed_Refusal.None
+	oom := false
 	#partial switch rec.kind {
 	case .Maybe, .Ptr, .Union:
 		return wrapped(h, s, t, rec, m, dest, number, CELLS)
 	case .Raw:
 		lo := t.lo
 		if container {
-			if _, ok := push(h, s, rawptr(uintptr(lo))); !ok {
+			// Zero `dest` upfront so an enclosing `[]Raw` or `[]^Raw` never exposes uninitialized bytes if truncated.
+			(^runtime.Raw_String)(dest)^ = {}
+			f, ok := push(h, s, nil)
+			if !ok {
 				return refuse_memory(h, s, t)
 			}
+			f.run = lo
 			return s, .Skip
 		}
 		head, tail := h.format.bounds(h.base[:h.len], t)
@@ -395,6 +459,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		}
 		f.seen = held
 		if !seen_start(h, f, m) {
+			h.sp -= 1
 			return refuse_memory(h, s, t)
 		}
 		return {NO_LIMIT, u64(uintptr(&POSITION_BLOCK[1])), u64(dest)}, .Next
@@ -407,7 +472,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		if rec.kind == .Array {
 			limit = u64(dest) + u64(m.count) * u64(m.size)
 		} else {
-			intrinsics.mem_zero(rawptr(dest), type_info_of(m.type).size)
+			intrinsics.mem_zero(rawptr(dest), int(m.size))
 		}
 		f, ok := push(h, s, rawptr(dest))
 		if !ok {
@@ -420,33 +485,38 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 			detail = .Expected_Object
 			break
 		}
+		// Hold pre-existing target map before `push` so OOM leaves `h.sp` matching `h.outer` for `refuse_memory`.
+		if len(h.before) > 0 && runtime.map_data((^runtime.Raw_Map)(dest)^) != 0 && !hold_map(h, dest, m.map_info) {
+			return refuse_memory(h, s, t)
+		}
 		f, ok := push(h, s, rawptr(dest))
 		if !ok {
 			return refuse_memory(h, s, t)
 		}
-		// A map that holds entries at its open tracks the keys `.First` met in a set of its own. One with a block is the
-		// target's, as the read makes a map empty. Hold when `h.before` snapshots the target (serial `.Last`/`.Refuse` or
-		// parallel prefix under any duplicate policy) so `undo_target` restores caller entries cleanly.
+		// A map that holds entries at its open tracks keys met by this object in `first_met` (used under both `.First`
+		// to skip repeats and `.Last` to distinguish caller-held entries from this read's repeats).
 		f.seen = u64((^runtime.Raw_Map)(dest).len != 0)
-		if len(h.before) > 0 && runtime.map_data((^runtime.Raw_Map)(dest)^) != 0 && !hold_map(h, dest, m.map_info) {
-			return refuse_memory(h, s, t)
-		}
 		return {NO_LIMIT, u64(uintptr(rec.first)), 0}, .Next
 	case .Enum:
-		detail = store_enum(h, t, m, dest, number)
+		detail, oom = store_enum(h, t, m, dest, number)
 	case .Bit_Elem:
-		detail = store_bit(h, t, m, dest, number)
+		detail, oom = store_bit(h, t, m, dest, number)
+		if !oom && detail == .None {
+			h.frames[h.sp - 1].run += 1
+		}
 	case .Bool_Wide:
 		if t.kind != .True && t.kind != .False {
 			detail = .Expected_Bool
 			break
 		}
-		intrinsics.mem_zero(rawptr(dest), int(m.size))
-		(^u8)(dest)^ = u8(t.kind == .True)
+		write_size(dest, u64(t.kind == .True), int(m.size))
 	case .Time:
-		detail = store_time(h, t, dest, number)
+		detail, oom = store_time(h, t, dest, number)
 	case:
 		detail = expected(rec.kind)
+	}
+	if oom {
+		return refuse_memory(h, s, t)
 	}
 	if detail != .None {
 		return refuse_value(h, s, t, detail)
@@ -458,7 +528,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 // Reads element `t` of an array a struct reads by position into the struct's next member, and passes an element past
 // its last member. The frame's `run` counts the elements, and a container a member opens returns to the `Position`
 // record, its frame naming its owner and destination.
-@(private)
+@(private = "file")
 positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number, $CELLS: bool) -> (hook.Regs, hook.Action) {
 	s := s
 	f := &h.frames[h.sp - 1]
@@ -476,7 +546,7 @@ positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $numb
 		passed.owner = &POSITION_BLOCK[0]
 		return s, .Skip
 	}
-	seen_set(f, i)
+	seen_set(f, uint(i))
 	member := &([^]Record)(owner.first)[i]
 	sp, outer := h.sp, h.outer
 	if outer == nil {
@@ -498,17 +568,15 @@ positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $numb
 	return s, action
 }
 
-// The detail of a value of the wrong kind for a record of `kind`.
-@(private)
+// The detail of a value of the wrong kind for a hot record kind that fell through to `indirect`.
+@(private = "file")
 expected :: proc "contextless" (kind: Read_Kind) -> Typed_Refusal {
 	#partial switch kind {
 	case .String:
 		return .Expected_String
-	case .Bool, .Bool_Wide:
+	case .Bool:
 		return .Expected_Bool
-	case .Struct, .Required, .Map:
-		return .Expected_Object
-	case .Slice, .Dynamic, .Array, .Bit_Set:
+	case .Slice, .Dynamic:
 		return .Expected_Array
 	case .I8 ..= .U64:
 		return .Expected_Integer
@@ -519,7 +587,7 @@ expected :: proc "contextless" (kind: Read_Kind) -> Typed_Refusal {
 }
 
 // Reads the element of wrapper `rec` at `dest`, and sets the frame the element opens, if any, to return to this record.
-@(private)
+@(private = "file")
 wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Record, m: ^Meta, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number, $CELLS: bool) -> (hook.Regs, hook.Action) {
 	context = h.ctx
 	s := s
@@ -527,9 +595,10 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 	target := dest
 	// The element is one the read made, a pointer's new block or a zeroed one, so it holds nothing of the target's.
 	made, zeroed := false, false
-	// The tag a `Maybe` or a union takes for a scalar, written once the scalar is read, so a refused one leaves the
-	// wrapper as it was. A container's is written at its open.
+	// The tag a `Maybe` or a union takes for a scalar, written once the scalar is read, so a refused one leaves a plain
+	// scalar wrapper as it was. A container's tag is written at its open.
 	tag := max(u64)
+	want_tag := max(u64)
 	scalar := t.kind != .Object && t.kind != .Array
 	#partial switch rec.kind {
 	case .Maybe:
@@ -542,13 +611,7 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 			return s, .Next
 		}
 		if m.tag_size != 0 && read_size(dest + uintptr(m.tag), int(m.tag_size)) == 0 {
-			if scalar {
-				tag = 1
-			} else {
-				intrinsics.mem_zero(rawptr(dest), int(m.size))
-				write_size(dest + uintptr(m.tag), 1, int(m.tag_size))
-				zeroed = true
-			}
+			want_tag = 1
 		}
 	case .Ptr:
 		if t.kind == .Null {
@@ -557,8 +620,12 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 			return s, .Next
 		}
 		if (^rawptr)(dest)^ == nil {
-			block, err := runtime.mem_alloc(max(int(m.size), 1), int(m.align), h.allocator)
-			if err != nil {
+			need := max(int(m.size), 1)
+			block, err := runtime.mem_alloc(need, int(m.align), h.allocator)
+			if hook.took(err, raw_data(block), need) != nil || len(block) < need {
+				if raw_data(block) != nil {
+					runtime.mem_free_with_size(raw_data(block), len(block), h.allocator)
+				}
 				return refuse_memory(h, s, t)
 			}
 			(^rawptr)(dest)^ = raw_data(block)
@@ -578,19 +645,28 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 			s.c += u64(rec.stride)
 			return s, .Next
 		}
-		arm := pick_arm(h, t, arms)
+		arm := pick_arm(t, arms)
 		if arm == nil {
 			return refuse_value(h, s, t, .No_Arm)
 		}
 		first = &h.plan.records[arm.first]
 		if read_size(dest + uintptr(m.tag), int(m.tag_size)) != u64(arm.tag) {
-			if scalar {
-				tag = u64(arm.tag)
-			} else {
+			want_tag = u64(arm.tag)
+		}
+	}
+	if want_tag != max(u64) {
+		if !scalar {
+			intrinsics.mem_zero(rawptr(dest), int(m.size))
+			write_size(dest + uintptr(m.tag), want_tag, int(m.tag_size))
+			zeroed = true
+		} else {
+			// When switching into a nested wrapper (`^T`, `Maybe(T)`, `Union`) on a scalar token, zero `dest` before
+			// entering so the inner wrapper never reads previous-arm bytes as a live pointer or tag.
+			if wrapper((^Record)(uintptr(first) - size_of(Record)).kind) {
 				intrinsics.mem_zero(rawptr(dest), int(m.size))
-				write_size(dest + uintptr(m.tag), u64(arm.tag), int(m.tag_size))
 				zeroed = true
 			}
+			tag = want_tag
 		}
 	}
 	sp, outer := h.sp, h.outer
@@ -609,9 +685,12 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 	}
 	if h.sp == sp {
 		if tag != max(u64) {
-			// The bytes past the scalar may hold another arm's.
-			size := type_info_of(h.plan.meta[([^]Record)(first)[-1].meta].type).size
-			intrinsics.mem_zero(rawptr(dest + uintptr(size)), int(m.size) - size)
+			if !zeroed {
+				// The bytes past the scalar may hold another arm's. `type_info_of` is required because a `.Slice` or
+				// `.Dynamic` arm hit by scalar CBOR `.Bytes` stores the element size (`1`) in `meta.size`, not `size_of([]u8)`.
+				size := type_info_of(h.plan.meta[([^]Record)(first)[-1].meta].type).size
+				intrinsics.mem_zero(rawptr(dest + uintptr(size)), int(m.size) - size)
+			}
 			write_size(dest + uintptr(m.tag), tag, int(m.tag_size))
 		}
 		s.c += u64(rec.stride)
@@ -621,14 +700,14 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 	f := &h.frames[sp]
 	if elem := (^Record)(uintptr(f.b) - size_of(Record)); !wrapper(elem.kind) {
 		f.owner, f.target = elem, uintptr(f.c) + uintptr(elem.offset)
-		// A struct or fixed array in place takes the frame below's `SEEN_TARGET`, and one the target's pointer holds is
-		// the target's.
-		if elem.kind == .Struct || elem.kind == .Required || elem.kind == .Array {
-			if made || zeroed {
-				f.seen &~= SEEN_TARGET
-			} else if rec.kind == .Ptr {
-				f.seen |= SEEN_TARGET
-			}
+	}
+	// A struct or fixed array in place takes the frame below's `SEEN_TARGET`, and one held through a target pointer
+	// (including nested wrappers such as `^Maybe(S)`) is the target's.
+	if f.owner.kind == .Struct || f.owner.kind == .Required || f.owner.kind == .Array {
+		if made || zeroed {
+			f.seen &~= SEEN_TARGET
+		} else if rec.kind == .Ptr {
+			f.seen |= SEEN_TARGET
 		}
 	}
 	f.a, f.b, f.c = s.a, s.b, s.c
@@ -637,8 +716,8 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 
 // The arm of a union that takes a value of token `t`'s class, nil for none. A delimited text's cell is a string, and a
 // byte string goes to a list of `u8`.
-@(private)
-pick_arm :: proc "contextless" (h: ^Reader, t: tape.Token, arms: []Arm) -> ^Arm {
+@(private = "file")
+pick_arm :: proc "contextless" (t: tape.Token, arms: []Arm) -> ^Arm {
 	class: Class
 	#partial switch t.kind {
 	case .True, .False:
@@ -662,27 +741,4 @@ pick_arm :: proc "contextless" (h: ^Reader, t: tape.Token, arms: []Arm) -> ^Arm 
 		}
 	}
 	return nil
-}
-
-// Reads the `size` bytes at `at` as an unsigned integer.
-@(private)
-read_size :: proc "contextless" (at: uintptr, size: int) -> u64 {
-	switch size {
-	case 1: return u64((^u8)(at)^)
-	case 2: return u64((^u16)(at)^)
-	case 4: return u64((^u32)(at)^)
-	case 8: return (^u64)(at)^
-	}
-	return 0
-}
-
-// Writes the low `size` bytes of `v` at `at`.
-@(private)
-write_size :: proc "contextless" (at: uintptr, v: u64, size: int) {
-	switch size {
-	case 1: (^u8)(at)^ = u8(v)
-	case 2: (^u16)(at)^ = u16(v)
-	case 4: (^u32)(at)^ = u32(v)
-	case 8: (^u64)(at)^ = v
-	}
 }

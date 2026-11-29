@@ -5,6 +5,7 @@ import "core:mem"
 import "core:testing"
 import "stury:cbor"
 import "stury:dsv"
+import "stury:html"
 import "stury:jq"
 import "stury:json"
 import "stury:lib/core/tape"
@@ -790,5 +791,284 @@ review_fixes_regressions :: proc(t: ^testing.T) {
 		edit.destroy_commit_result(&xres)
 		xex, is_xex := xerr.(tape.Exceeded)
 		testing.expectf(t, is_xex && xex.kind == .Depth, "XML splice_document depth exceed expected, got %v", xerr)
+	}
+}
+
+@(test)
+wave_e1a_regression_suite :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Nil destructor guards and `full_doc`-only `Fragment_Tape` cleanup with zero allocator.
+	{
+		edit.destroy_commit_result(nil)
+		edit.destroy_fragment_tape(nil)
+		edit.destroy(nil)
+		doc, err := json.build(transmute([]u8)string(`[1,2]`), .Json, {}, alloc)
+		testing.expect(t, err == nil)
+		ft := edit.Fragment_Tape{full_doc = doc}
+		edit.destroy_fragment_tape(&ft)
+		testing.expect(t, ft.full_doc == nil)
+	}
+
+	// 2. Overlay fixes: `reorder` on `.Replaced` array/object, `effective_elements` non-array guard,
+	//    `.Base_Ref` `set_element` after delete, rename to `""`, DSV `cell_key`, `set_path` upfront check.
+	{
+		doc, err := json.build(transmute([]u8)string(`{"a": [10, 20, 30], "k": 1}`), .Json, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+
+		// `reorder` on newly built `.Replaced` array & object.
+		e0, _ := edit.new_node(&ov, edit.val_int(1))
+		e1, _ := edit.new_node(&ov, edit.val_int(2))
+		e2, _ := edit.new_node(&ov, edit.val_int(3))
+		arr_elems := [3]edit.Handle{e0, e1, e2}
+		arr_h, _ := edit.new_node(&ov, edit.val_array(arr_elems[:]))
+		testing.expect(t, edit.reorder(&ov, arr_h, {2, 0, 1}) == nil)
+		eff, eerr := edit.effective_elements(&ov, arr_h, alloc)
+		testing.expect(t, eerr == nil && len(eff) == 3)
+		testing.expect_value(t, eff[0].handle, e2)
+		testing.expect_value(t, eff[1].handle, e0)
+		testing.expect_value(t, eff[2].handle, e1)
+		delete(eff, alloc)
+
+		// `effective_elements` on a scalar `.Replaced` handle returns nil cleanly (no OOB).
+		scalar_eff, serr := edit.effective_elements(&ov, e0, alloc)
+		testing.expect(t, serr == nil && scalar_eff == nil)
+
+		// `.Base_Ref` `set_element` after `del_element(0)`: `[10, 20, 30]` -> `[20, 99]`.
+		a_node, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		bref_h, _ := edit.new_node(&ov, edit.val_base_ref(a_node))
+		testing.expect(t, edit.del_element(&ov, bref_h, 0) == nil)
+		_, se_err := edit.set_element(&ov, bref_h, 1, edit.val_int(99))
+		testing.expect(t, se_err == nil)
+		bref_eff, berr := edit.effective_elements(&ov, bref_h, alloc)
+		testing.expect(t, berr == nil && len(bref_eff) == 2)
+		testing.expect_value(t, bref_eff[0].base_idx, 1)
+		testing.expect(t, bref_eff[1].is_inserted)
+		delete(bref_eff, alloc)
+
+		// Rename member to empty string `""` is preserved.
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.rename_member(&ov, root_h, "k", "") == nil)
+		ms, oks, merr := edit.effective_members(&ov, root_h, alloc)
+		testing.expect(t, merr == nil)
+		defer edit.destroy_effective_members(ms, oks, alloc)
+		found_empty := false
+		for m in ms {
+			if m.key == "" && m.renamed {
+				found_empty = true
+			}
+		}
+		testing.expect(t, found_empty)
+
+		// `set_path` with invalid later step fails upfront without mutating intermediate containers.
+		_, perr := edit.set_path(&ov, {tape.Name("should_not_exist"), tape.All{}}, edit.val_int(1))
+		testing.expect(t, perr != nil)
+		_, _, exists := edit.lookup_member(&ov, root_h, "should_not_exist")
+		testing.expect(t, !exists)
+	}
+
+	// 3. `splice.odin`: reverse-order move boundary insertion (no duplicate), post-block `s.hi` insertion,
+	//    `rewritten` on move block, `validate_order` with `max(u32)`, `nil_allocator` OOM safety.
+	{
+		src := transmute([]u8)string("AAAAAAAAAA" + "BBBBBBBBBB")
+		moves := [2]edit.Move{{lo = 10, hi = 20}, {lo = 0, hi = 10}}
+		splices := [3]edit.Splice{
+			{lo = 0, hi = 20, seq = 0, moves = moves[:], flags = {.Rewritten}},
+			{lo = 10, hi = 10, text = transmute([]u8)string("X"), seq = 1},
+			{lo = 20, hi = 20, text = transmute([]u8)string("Z"), seq = 2},
+		}
+		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+		testing.expect(t, aerr == nil)
+		defer delete(out, alloc)
+		defer delete(recs, alloc)
+		defer delete(rew, alloc)
+		testing.expect_value(t, string(out), "XBBBBBBBBBBAAAAAAAAAAZ")
+		testing.expect(t, len(rew) == 1 && rew[0].lo == 0 && rew[0].hi == 21)
+
+		del := [2]bool{false, false}
+		bad_ord := [2]u32{max(u32), 0}
+		testing.expect(t, edit.validate_order(bad_ord[:], del[:], 0, alloc) != nil)
+
+		flat := [1]edit.Splice{{lo = 0, hi = 1, text = transmute([]u8)string("Y")}}
+		_, _, _, oom_err := edit.apply_splices(src, flat[:], runtime.nil_allocator())
+		testing.expect(t, oom_err == .Out_Of_Memory)
+	}
+
+	// 4. `splice_doc.odin`: root `.Comment_Foot` shifted after child edit + TOML canceled byte_delta.
+	{
+		j_src := transmute([]u8)string("{\n  \"a\": 1\n  // foot\n}\n")
+		j_doc, j_err := json.build(j_src, .Jsonc, {}, alloc)
+		testing.expect(t, j_err == nil)
+		defer tape.destroy_document(&j_doc)
+		j_ov: json.Overlay
+		testing.expect(t, json.edit_init(&j_ov, &j_doc, alloc) == nil)
+		defer json.edit_destroy(&j_ov)
+		_, _ = edit.set_path(&j_ov, {tape.Name("a")}, edit.val_int(100000))
+		spliced, res, cerr := json.commit_document(&j_ov, .Jsonc, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		fresh, ferr := json.build(res.bytes, .Jsonc, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "jsonc root foot comment")
+	}
+	{
+		// Canceling byte deltas (`+3` then `-3`) on TOML reopened tables `[a]` / `[b]` / `[a.sub]`.
+		t_src := transmute([]u8)string("[a]\nx = 1\n[b]\ny = 2\n[a.sub]\nz = 1000\n")
+		t_doc, t_err := toml.build(t_src, .Toml_1_0, {}, alloc)
+		testing.expect(t, t_err == nil)
+		defer tape.destroy_document(&t_doc)
+		t_ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&t_ov, &t_doc, alloc) == nil)
+		defer toml.edit_destroy(&t_ov)
+		_, _ = edit.set_path(&t_ov, {tape.Name("a"), tape.Name("x")}, edit.val_int(1000))
+		_, _ = edit.set_path(&t_ov, {tape.Name("a"), tape.Name("sub"), tape.Name("z")}, edit.val_int(1))
+		spliced, res, cerr := toml.commit_document(&t_ov, .Toml_1_0, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		fresh, ferr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "toml canceled byte deltas")
+	}
+
+	// 5. `materialize.odin`: `Tabular_Ext` CSV row materialization & whole float `1.0` preservation.
+	{
+		csv_src := transmute([]u8)string("name,age,city\nalice,30,nyc\n")
+		cdoc, cerr := dsv.build(csv_src, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&cdoc)
+		cov: edit.Overlay
+		testing.expect(t, edit.init(&cov, &cdoc, alloc) == nil)
+		defer edit.destroy(&cov)
+		rh, _ := edit.ensure_root(&cov)
+		mat, merr := edit.materialize_subtree(&cov, rh, tape.ROOT, {}, alloc)
+		testing.expect(t, merr == nil)
+		defer tape.destroy_document(&mat)
+		row0, p0 := tape.element(tape.Reader{doc = &mat}, tape.ROOT, 0)
+		testing.expect(t, p0 == .Found)
+		city_n, pc := tape.member(tape.Reader{doc = &mat}, row0, "city")
+		testing.expect(t, pc == .Found)
+		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[city_n].lo, mat.nodes[city_n].n)), "nyc")
+	}
+	{
+		tdoc, terr := toml.build(transmute([]u8)string("f = 2.5\nd = 2024-01-02\n"), .Toml_1_0, {}, alloc)
+		testing.expect(t, terr == nil)
+		defer tape.destroy_document(&tdoc)
+		tov: toml.Overlay
+		testing.expect(t, toml.edit_init(&tov, &tdoc, alloc) == nil)
+		defer toml.edit_destroy(&tov)
+		_, _ = edit.set_path(&tov, {tape.Name("f")}, edit.val_float(1.0))
+		res, cerr := toml.commit(&tov, .Toml_1_0, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "f = 1.0\nd = 2024-01-02\n")
+	}
+
+	// 6. `compose_binary.odin` + `cbor/edit.odin`: shrunk non-minimal CBOR map head & `.Preferred` int key.
+	{
+		// Non-minimal 2-byte map head `0xb8 0x02` for `{"a": 1, "b": 2}`.
+		src := []u8{0xb8, 0x02, 0x61, 'a', 0x01, 0x61, 'b', 0x02}
+		cdoc, cerr := cbor.build(src, .Cbor, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&cdoc)
+		cov: cbor.Overlay
+		testing.expect(t, cbor.edit_init(&cov, &cdoc, alloc) == nil)
+		defer cbor.edit_destroy(&cov)
+		_, _ = edit.set_path(&cov, {tape.Name("a")}, edit.val_int(9))
+		spliced, res, serr := cbor.commit_document(&cov, .Cbor, {}, alloc)
+		testing.expect(t, serr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		fresh, ferr := cbor.build(res.bytes, .Cbor, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "cbor shrunk map head")
+	}
+	{
+		// `{1: "old", 2: "keep"}` upgraded `.Cbor -> .Preferred` keeps integer keys as integers.
+		src := []u8{0xa2, 0x01, 0x63, 'o', 'l', 'd', 0x02, 0x64, 'k', 'e', 'e', 'p'}
+		cdoc, cerr := cbor.build(src, .Cbor, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&cdoc)
+		cov: cbor.Overlay
+		testing.expect(t, cbor.edit_init(&cov, &cdoc, alloc) == nil)
+		defer cbor.edit_destroy(&cov)
+		// Edit root map by inserting key "z": 3 under `.Preferred`.
+		rh, _ := edit.ensure_root(&cov)
+		_, _ = edit.insert_member(&cov, rh, -1, "z", edit.val_int(3))
+		res, serr := cbor.commit(&cov, .Preferred, {}, alloc)
+		testing.expect(t, serr == nil)
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := cbor.build(res.bytes, .Preferred, {}, alloc)
+		testing.expect(t, rerr == nil)
+		defer tape.destroy_document(&rebuilt)
+		// First key node (`rebuilt.nodes[1]`) must remain `.Number`, not `.String`!
+		testing.expect_value(t, rebuilt.nodes[1].kind, tape.Kind.Number)
+	}
+
+	// 7. `compose_markup.odin` + `html/edit.odin` + `xml/edit.odin`:
+	//    HTML5 boolean/unquoted attrs, `<br/>` attr insert, `--` comments, mixed-case dups,
+	//    XML non-contiguous comment PI preservation, `<a/>` expansion + `.Comment_Foot`.
+	{
+		hsrc := transmute([]u8)string(`<input disabled><div class=foo>hi</div><br/><P>1</P><p>2</p>`)
+		hdoc, herr := html.build(hsrc, .Fragment, {}, alloc)
+		testing.expect(t, herr == nil)
+		defer html.destroy(&hdoc)
+		hov: html.Overlay
+		testing.expect(t, html.edit_init(&hov, &hdoc, alloc) == nil)
+		defer html.edit_destroy(&hov)
+
+		rh, _ := edit.ensure_root(&hov)
+		_, in_b, _ := edit.lookup_member(&hov, rh, "input")
+		in_h, _ := edit.handle_for_base(&hov, in_b, rh)
+		testing.expect(t, edit.set_fact(&hov, in_h, .Attribute, {"yes"}, "disabled") == nil)
+
+		_, div_b, _ := edit.lookup_member(&hov, rh, "div")
+		div_h, _ := edit.handle_for_base(&hov, div_b, rh)
+		testing.expect(t, edit.set_fact(&hov, div_h, .Attribute, {"a b"}, "class") == nil)
+		testing.expect(t, edit.set_fact(&hov, div_h, .Comment, {"a -- b"}) == nil)
+
+		_, br_b, _ := edit.lookup_member(&hov, rh, "br")
+		br_h, _ := edit.handle_for_base(&hov, br_b, rh)
+		testing.expect(t, edit.set_fact(&hov, br_h, .Attribute, {"1"}, "id") == nil)
+
+		testing.expect(t, edit.del_member(&hov, rh, "p") == nil)
+
+		res, cerr := html.commit(&hov, {}, alloc)
+		testing.expectf(t, cerr == nil, "HTML commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<input disabled="yes"><!-- a -- b --><div class="a b">hi</div><br id="1"/>`)
+	}
+	{
+		xsrc := transmute([]u8)string(`<r><!-- c1 --><?pi keep?><!-- c2 --><a/></r>`)
+		xdoc, xerr := xml.build(xsrc, .Xml, {}, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+		xov: xml.Overlay
+		testing.expect(t, xml.edit_init(&xov, &xdoc, alloc) == nil)
+		defer xml.edit_destroy(&xov)
+
+		rh, _ := edit.ensure_root(&xov)
+		_, r_b, _ := edit.lookup_member(&xov, rh, "r")
+		r_h, _ := edit.handle_for_base(&xov, r_b, rh)
+		_, a_b, _ := edit.lookup_member(&xov, r_h, "a")
+		a_h, _ := edit.handle_for_base(&xov, a_b, r_h)
+		testing.expect(t, edit.set(&xov, a_h, edit.val_string("hi")) == nil)
+		testing.expect(t, edit.set_fact(&xov, a_h, .Comment, {"new"}) == nil)
+		testing.expect(t, edit.set_fact(&xov, a_h, .Comment_Foot, {"end"}) == nil)
+
+		res, cerr := xml.commit(&xov, {}, alloc)
+		testing.expectf(t, cerr == nil, "XML commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><!-- new --><?pi keep?><a>hi<!-- end --></a></r>`)
 	}
 }

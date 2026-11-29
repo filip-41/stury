@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
+import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -21,9 +22,9 @@ Format_Tag :: struct { name: string, has_name, skip, omit_empty, omit_unset, req
 
 @(private)
 parse_format_tag :: proc(raw_tag, tag_key: string) -> (ft: Format_Tag) {
-	val, found := tag_lookup(raw_tag, tag_key)
+	val, found := typed.tag_lookup(raw_tag, tag_key)
 	from_stury := tag_key == "stury"
-	if !found && !from_stury { val, found = tag_lookup(raw_tag, "stury"); from_stury = found }
+	if !found && !from_stury { val, found = typed.tag_lookup(raw_tag, "stury"); from_stury = found }
 	if found && len(val) > 0 {
 		if val == "-" { ft.skip = true; return }
 		for rest, first := val, true; len(rest) > 0; first = false {
@@ -44,7 +45,7 @@ parse_format_tag :: proc(raw_tag, tag_key: string) -> (ft: Format_Tag) {
 		}
 	}
 	if !from_stury && !ft.secret {
-		if sval, sfound := tag_lookup(raw_tag, "stury"); sfound {
+		if sval, sfound := typed.tag_lookup(raw_tag, "stury"); sfound {
 			for rest := sval; len(rest) > 0; {
 				comma := strings.index_byte(rest, ',')
 				part := rest[:comma] if comma >= 0 else rest
@@ -54,21 +55,6 @@ parse_format_tag :: proc(raw_tag, tag_key: string) -> (ft: Format_Tag) {
 		}
 	}
 	return
-}
-
-@(private)
-tag_lookup :: proc(tag, key: string) -> (string, bool) {
-	for t := tag; len(t) > 0; {
-		t = strings.trim_left(t, " ")
-		k := 0; for k < len(t) && t[k] > ' ' && t[k] != ':' && t[k] != '"' { k += 1 }
-		if k == 0 || k + 1 >= len(t) || t[k] != ':' || t[k + 1] != '"' { return "", false }
-		name := t[:k]; t = t[k + 2:]
-		e := 0; for e < len(t) && t[e] != '"' { if t[e] == '\\' { e += 1 }; e += 1 }
-		if e >= len(t) { return "", false }
-		if name == key { return t[:e], true }
-		t = t[e + 1:]
-	}
-	return "", false
 }
 
 @(private)

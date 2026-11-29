@@ -6,18 +6,6 @@ import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Returns `err`, or `.Out_Of_Memory` when `p` is nil for a request of `n > 0`, which a nil or an empty allocator
-// returns without an error.
-took :: #force_inline proc "contextless" (err: runtime.Allocator_Error, p: rawptr, n: int) -> runtime.Allocator_Error {
-	if err != nil {
-		return err
-	}
-	if n > 0 && p == nil {
-		return .Out_Of_Memory
-	}
-	return nil
-}
-
 @(private)
 Builder_Flag :: enum u8 {
 	Borrowed,        // `stack` is the caller's, which `builder_end` does not free
@@ -28,6 +16,7 @@ Builder_Flag :: enum u8 {
 }
 
 // Minimum node bound (`most`) at which OS virtual reservation activates on the default allocator (1 MiB of nodes).
+@(private)
 OS_RESERVE_MIN_NODES :: 65_536
 
 @(private)
@@ -35,10 +24,12 @@ Builder_Flags :: bit_set[Builder_Flag; u8]
 
 @(private)
 MAX_FACTS :: max(int) / size_of(tape.Fact)
-@(private)
+@(private = "file")
 MAX_COUNTS :: max(int) / size_of(tape.Child_Count)
 @(private)
 MAX_STACK :: max(int) / size_of(u64)
+@(private = "file")
+MAX_NODES :: int(min(u64(tape.NO_NODE) - 1, u64(max(int) / size_of(tape.Node))))
 
 // The hook that stores a walk's tokens as a document's nodes and, through `builder_hook_facts`, its fact tokens as the
 // document's facts. Registers: `a` is the address of the next node, `b` holds the open container's node index in its
@@ -60,12 +51,11 @@ Builder :: struct {
 	// room grows, or before the nodes when `builder_start` is given the nodes to reserve for.
 	counts:   [dynamic]tape.Child_Count,
 	facts:    []tape.Fact, // the facts' buffer, of which `doc.facts` is the part in use
-	most:     int, // the most nodes the room may grow to
 	full:     u64, // one past the offset of the token a room of `most` nodes had no place for, else 0
 	// For `builder_hook_stubs`: `stubs` is the open-container count `c` at which a child container is stored as an
 	// unread node, and `unstored` counts the container stored so and the containers open inside it.
-	stubs:    u64,
-	unstored: u64,
+	stubs:    u32,
+	unstored: u32,
 	// The budget the builder's allocator counts against, or nil. Under it the room for nodes is never sized past what
 	// the budget leaves, so a refusal comes from the nodes the text needs and not from a room sized ahead of them.
 	budget:   ^hook.Memory_Budget,
@@ -74,9 +64,9 @@ Builder :: struct {
 	ctx:             runtime.Context, // the caller's, for the allocations the contextless hook makes
 	reserved_bytes:  int, // total bytes reserved via `tape.nodes_reserve` when `.Mapped in flags`
 	committed_bytes: int, // bytes committed so far via `tape.nodes_commit` when `.Mapped in flags`
+	most:            u32, // the most nodes the room may grow to
 	// The first node the walk stores: 0, or in a segment its first past the nodes of the segments before it.
 	first:           tape.Node_Index,
-	_pad2:           [4]u8,
 	protocol:        hook.Protocol(BUILDER_CAPS, Builder_Levels, Builder_Rooms, hook.Unused),
 }
 
@@ -90,13 +80,13 @@ when size_of(rawptr) == 8 {
 	#assert(offset_of(Builder, flags) == 29)
 	#assert(offset_of(Builder, doc) == 32)
 	#assert(offset_of(Builder, doc) + offset_of(tape.Document, nodes) + size_of(tape.Document{}.nodes) == 64)
-	#assert(size_of(Builder) == 400)
+	#assert(size_of(Builder) == 384)
 }
 
 BUILDER_CAPS :: hook.Capabilities{.Levels, .Rooms, .Number_Blocks}
-@(private)
+@(private = "file")
 Builder_Levels :: hook.Levels(builder_levels_held, builder_levels_grow)
-@(private)
+@(private = "file")
 Builder_Rooms :: hook.Rooms(builder_rooms_end, builder_rooms_grow)
 
 // The builder of a table's rows, read through `builder_hook_rows`. It is a `Builder` that a walk knows stores no key,
@@ -116,23 +106,23 @@ rows_of :: #force_inline proc "contextless" (b: ^Builder) -> ^Rows_Builder {
 #assert(size_of(tape.Node) == 16)
 
 // The open stack of a builder, as `hook.Levels` reads it.
-@(private)
+@(private = "file")
 builder_levels_held :: #force_inline proc "contextless" (h: rawptr) -> int {
 	return len((^Builder)(h).stack)
 }
 
-@(private)
+@(private = "file")
 builder_levels_grow :: #force_inline proc "contextless" (h: rawptr, want: int, s: ^hook.Regs, at: u64) -> bool {
 	return builder_deepen((^Builder)(h), want, s, at)
 }
 
 // The room of a builder, as `hook.Rooms` reads it.
-@(private)
+@(private = "file")
 builder_rooms_end :: #force_inline proc "contextless" (h: rawptr) -> uintptr {
 	return uintptr((^Builder)(h).end)
 }
 
-@(private)
+@(private = "file")
 builder_rooms_grow :: #force_inline proc "contextless" (h: rawptr, s: ^hook.Regs, at: u64) -> bool {
 	ok: bool
 	s^, ok = builder_grow((^Builder)(h), s^, at)
@@ -146,7 +136,7 @@ builder_cursor :: #force_inline proc "contextless" (b: ^Builder, s: hook.Regs) -
 }
 
 // The index of the node at write pointer `a`.
-@(private)
+@(private = "file")
 builder_cursor_addr :: #force_inline proc "contextless" (b: ^Builder, a: u64) -> tape.Node_Index {
 	return tape.Node_Index((uintptr(a) - uintptr(raw_data(b.doc.nodes))) / size_of(tape.Node))
 }
@@ -157,37 +147,6 @@ builder_scratch :: #force_inline proc "contextless" (h: ^Builder) -> runtime.All
 	return h.scratch if h.scratch.procedure != nil else h.doc.allocator
 }
 
-// Whether `a` and `c` (typically `doc.allocator` and `counts.allocator`) draw from the same underlying allocator,
-// including when wrapped in paired `Memory_Budget` peers.
-@(private)
-same_backing :: proc "contextless" (b: ^Builder, a, c: runtime.Allocator) -> bool {
-	if a == c {
-		return true
-	}
-	if b.budget != nil && b.budget.peer != nil {
-		main := hook.memory_budget(b.budget)
-		peer := hook.memory_budget(b.budget.peer)
-		if a == main && c == peer || a == peer && c == main {
-			return b.budget.backing == b.budget.peer.backing
-		}
-	}
-	return false
-}
-
-// Whether `a` supports freeing individual blocks, so allocations after `doc.nodes` do not prevent it from growing.
-@(private)
-allocator_has_free :: proc(a: runtime.Allocator) -> bool {
-	if a.procedure == runtime.default_allocator_proc {
-		return true
-	}
-	if a.procedure == nil {
-		return false
-	}
-	set: runtime.Allocator_Mode_Set
-	_, err := a.procedure(a.data, .Query_Features, 0, 0, &set, 0)
-	return err == nil && .Free in set
-}
-
 // Initial hook registers for a walk filling `h`.
 builder_regs :: #force_inline proc "contextless" (h: ^Builder) -> hook.Regs {
 	return {a = u64(uintptr(raw_data(h.doc.nodes))), b = u64(tape.NO_NODE) << 32, c = 0}
@@ -196,9 +155,9 @@ builder_regs :: #force_inline proc "contextless" (h: ^Builder) -> hook.Regs {
 // Makes `b` a builder over `src` with room for `nodes` nodes, growing up to `most`, and `frames` for its open stack. A
 // refused allocation leaves `err` set. `budget` is the one `allocator` counts against, if any. A `lent` room, from
 // `allocator`, is built in instead of a room of `nodes`, and it grows as such a room does. The child counts are
-// reserved for the first room, or with `counts` set for that many nodes ahead of the room on a non-freeing unbudgeted
-// allocator so it can grow the room in place. `counts_buf`, when given, backs `counts` until it overflows or
-// `builder_end` copies non-empty counts out. `scratch`, when set, backs `stack` growth past `frames`.
+// reserved for the first room, or ahead of the room on a non-freeing allocator (capped by `budget` when set) so it can
+// grow the room in place. `counts_buf`, when given, backs `counts` until it overflows or `builder_end` copies
+// non-empty counts out. `scratch`, when set, backs `stack` growth past `frames`.
 builder_start :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most: int, frames: []u64, allocator: runtime.Allocator, budget: ^hook.Memory_Budget = nil, lent: []tape.Node = nil, counts := 0, counts_buf: []tape.Child_Count = nil, scratch: runtime.Allocator = {}, reserve := false) {
 	b.ctx = context
 	b.doc.allocator = allocator
@@ -207,14 +166,35 @@ builder_start :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 	builder_again(b, src, format, nodes, most, frames, budget, lent, counts, counts_buf, reserve)
 }
 
+// Reserves virtual space for `most` nodes and commits `initial` nodes in place when `allocator` is the OS heap and
+// `most >= OS_RESERVE_MIN_NODES`.
+@(private = "file")
+nodes_reserve_split :: proc "contextless" (most, initial: int, allocator: runtime.Allocator) -> (room: []tape.Node, reserved, committed: int, ok: bool) {
+	when size_of(uintptr) >= 8 && !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+		if most >= OS_RESERVE_MIN_NODES && hook.is_thread_safe_heap(allocator) {
+			if buf, res, rok := tape.nodes_reserve(most); rok {
+				comm := 0
+				if tape.nodes_commit(buf, &comm, initial) {
+					return buf[:initial], res, comm, true
+				}
+				_ = tape.nodes_trim_tail(buf, 0, res, comm)
+			}
+		}
+	} else {
+		_, _, _ = most, initial, allocator
+	}
+	return nil, 0, 0, false
+}
+
 // Starts `b`, which `builder_start` started and `builder_end` ended, reusing `b.doc.allocator`, `b.scratch`, `b.ctx`,
 // and `b.first` (which it does not reset). Resets all other fields, including `b.end` (set to 0 on early failure).
 @(private)
 builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most: int, frames: []u64, budget: ^hook.Memory_Budget = nil, lent: []tape.Node = nil, counts := 0, counts_buf: []tape.Child_Count = nil, reserve := false) {
+	most_cap := clamp(most, 0, MAX_NODES)
 	b.doc = {src = src, format = format, allocator = b.doc.allocator}
 	b.stack, b.end, b.closed, b.err = frames, 0, tape.NO_NODE, nil
 	b.flags = {.Borrowed} | ({.Lent} if len(lent) > 0 else {})
-	b.facts, b.most, b.full, b.stubs, b.unstored, b.budget = nil, most, 0, 0, 0, budget
+	b.facts, b.most, b.full, b.stubs, b.unstored, b.budget = nil, u32(most_cap), 0, 0, 0, budget
 	b.reserved_bytes, b.committed_bytes = 0, 0
 	b.counts = {}
 	b.counts.allocator = builder_scratch(b)
@@ -225,57 +205,67 @@ builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 		b.flags += {.Counts_Borrowed}
 	}
 	if .Lent in b.flags {
-		b.doc.nodes = lent[:min(len(lent), most)]
-		b.end = u64(uintptr(raw_data(b.doc.nodes))) + u64(len(b.doc.nodes) * size_of(tape.Node))
-		b.err = builder_reserve_counts(b, max(counts, len(b.doc.nodes)))
+		b.doc.nodes = lent
+		room := min(len(lent), most_cap)
+		b.end = u64(uintptr(raw_data(b.doc.nodes))) + u64(room * size_of(tape.Node))
+		b.err = builder_reserve_counts(b, max(counts, room))
 		return
 	}
 	if b.doc.allocator.procedure == nil {
 		b.err = .Out_Of_Memory
 		return
 	}
-	// When `counts` shares a non-freeing allocator (such as a bump arena) with `doc.nodes`, pre-reserve the worst-case
-	// counts ahead of `doc.nodes` so `doc.nodes` remains the last block and can grow in place. Under a budget, cap by
-	// the most nodes that fit in the budget so tiny budgets on huge single-node texts reserve nothing extra.
-	if same_backing(b, b.counts.allocator, b.doc.allocator) && !allocator_has_free(b.doc.allocator) {
-		counts_cap := counts
-		if counts_cap == 0 && (budget != nil || most <= len(src) + 2) {
-			counts_cap = most
-		}
-		if budget != nil {
-			counts_cap = min(counts_cap, builder_fit(b, 0))
-		}
-		if wide_room(counts_cap) > cap(b.counts) {
-			if b.err = builder_reserve_counts(b, counts_cap); b.err != nil {
-				return
-			}
-		}
-	}
-	room := clamp(nodes, 1, most)
+	room := clamp(nodes, 1, most_cap)
+	fit := builder_fit(b, 0) if budget != nil else 0
 	if budget != nil {
 		// The first room takes at most half of what the budget leaves, so the read's other blocks fit beside it, and it
 		// grows within the budget as the nodes need.
-		room = min(room, max(builder_fit(b, 0) / 2, 1))
+		room = min(room, max(fit / 2, 1))
 	}
-	if b.err = builder_reserve_counts(b, room); b.err != nil {
+	darwin_heap := false
+	when HEAP_KEEPS_PAGES {
+		if reserve && budget == nil && hook.is_thread_safe_heap(b.doc.allocator) {
+			// Darwin's libmalloc backs large blocks with demand-paged vm_allocate and caches freed blocks across
+			// calls at constant size; fall back to OS reservation past 256 MiB of nodes.
+			DARWIN_HEAP_MAX_NODES :: 16 << 20
+			want_room := min(most_cap, max(room, len(src) / 2 + 1024)) if nodes > 0 else most_cap
+			if want_room <= DARWIN_HEAP_MAX_NODES {
+				if nodes > 0 {
+					room = want_room
+				}
+				darwin_heap = true
+			}
+		}
+	}
+	counts_need := room
+	// When `counts` shares a non-freeing allocator (such as a bump arena) with `doc.nodes`, pre-reserve the worst-case
+	// counts ahead of `doc.nodes` so `doc.nodes` remains the last block and can grow in place. Under a budget, cap by
+	// the most nodes that fit in the budget so tiny budgets on huge single-node texts reserve nothing extra.
+	if hook.same_backing(b.budget, b.counts.allocator, b.doc.allocator) && !hook.allocator_has_free(b.doc.allocator) {
+		counts_cap := counts
+		if counts_cap == 0 && (budget != nil || most_cap <= len(src) + 2) {
+			counts_cap = most_cap
+		}
+		if budget != nil {
+			counts_cap = min(counts_cap, fit)
+		}
+		counts_need = max(counts_need, counts_cap)
+	}
+	if b.err = builder_reserve_counts(b, counts_need); b.err != nil {
 		return
 	}
-	if reserve && budget == nil && most >= OS_RESERVE_MIN_NODES && b.doc.allocator.procedure == runtime.default_allocator().procedure {
-		if buf, reserved_bytes, ok := tape.nodes_reserve(most); ok {
-			committed := 0
-			if tape.nodes_commit(buf, &committed, room) {
-				b.doc.nodes = buf[:room]
-				b.end = u64(uintptr(raw_data(buf))) + u64(room * size_of(tape.Node))
-				b.reserved_bytes = reserved_bytes
-				b.committed_bytes = committed
-				b.flags += {.Mapped}
-				return
-			}
-			_ = tape.nodes_trim_tail(buf, 0, reserved_bytes, committed)
+	if reserve && budget == nil && !darwin_heap {
+		if mapped, reserved_bytes, committed, ok := nodes_reserve_split(most_cap, room, b.doc.allocator); ok {
+			b.doc.nodes = mapped
+			b.end = u64(uintptr(raw_data(mapped))) + u64(room * size_of(tape.Node))
+			b.reserved_bytes = reserved_bytes
+			b.committed_bytes = committed
+			b.flags += {.Mapped}
+			return
 		}
 	}
 	raw, err := runtime.mem_alloc_non_zeroed(room * size_of(tape.Node), align_of(tape.Node), b.doc.allocator)
-	if b.err = took(err, raw_data(raw), room); b.err != nil {
+	if b.err = hook.took(err, raw_data(raw), room); b.err != nil {
 		if .Counts_Borrowed not_in b.flags && cap(b.counts) > 0 {
 			delete(b.counts)
 			b.counts = {}
@@ -287,10 +277,91 @@ builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 }
 
 // Reserves the entries of `counts` the containers closed in a room of `room` nodes may need.
-@(private)
+@(private = "file")
 builder_reserve_counts :: proc(b: ^Builder, room: int) -> runtime.Allocator_Error {
 	wide := len(b.counts) + wide_room(room)
 	return nil if wide <= cap(b.counts) else builder_counts_grow(b, wide, wide)
+}
+
+// Allocates (`old == nil`) or resizes (`old != nil`) an uninitialized buffer of `elem_size`-byte entries from
+// `old_len` to `want`, backing off on `.Out_Of_Memory` (first to `mid` when `mid > need && want > mid`, then halving)
+// down to `need`.
+@(private, cold)
+alloc_backoff :: proc(old: rawptr, old_len, want, need, elem_size, align: int, allocator: runtime.Allocator, mid := 0) -> (raw: []u8, got: int, err: runtime.Allocator_Error) {
+	want := want
+	for {
+		if old != nil {
+			raw, err = runtime.non_zero_mem_resize(old, old_len * elem_size, want * elem_size, align, allocator)
+		} else {
+			raw, err = runtime.mem_alloc_non_zeroed(want * elem_size, align, allocator)
+		}
+		if err != .Out_Of_Memory || want <= need {
+			return raw, want, hook.took(err, raw_data(raw), want)
+		}
+		want = mid if mid > need && want > mid else need + (want - need) / 2
+	}
+}
+
+// Clamps a geometric growth target `want` (at least `need`) to half of what `budget` leaves past `held_cap`.
+@(private, cold)
+budget_grow_cap :: proc "contextless" (budget: ^hook.Memory_Budget, want, need, held_cap, max_items, elem_size: int) -> int {
+	if budget == nil {
+		return want
+	}
+	left := int(min(hook.memory_budget_left(budget) / u64(elem_size), u64(max_items - held_cap)))
+	return min(want, max(held_cap + max(left / 2, 1), need))
+}
+
+// Allocates a slice of `n` elements (zeroed by default), rejecting nil-allocator, short-block, and overflow results.
+@(private, require_results)
+try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> ([]T, runtime.Allocator_Error) {
+	if n == 0 {
+		return nil, nil
+	}
+	if n < 0 {
+		return nil, .Out_Of_Memory
+	}
+	when size_of(T) > 1 {
+		if n > max(int) / size_of(T) {
+			return nil, .Out_Of_Memory
+		}
+	}
+	need := n * size_of(T)
+	raw: []u8
+	err: runtime.Allocator_Error
+	if zero {
+		raw, err = runtime.mem_alloc(need, align_of(T), allocator)
+	} else {
+		raw, err = runtime.mem_alloc_non_zeroed(need, align_of(T), allocator)
+	}
+	if e := hook.took(err, raw_data(raw), need); e != nil || len(raw) < need {
+		runtime.mem_free_bytes(raw, allocator)
+		return nil, e if e != nil else .Out_Of_Memory
+	}
+	return ([^]T)(raw_data(raw))[:n], nil
+}
+
+// Appends `elem` to `arr`, returning `.Out_Of_Memory` when a nil/failing allocator leaves `arr` unchanged.
+@(private, require_results)
+try_append :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Error {
+	n, err := append(arr, elem)
+	return err if err != nil else (.Out_Of_Memory if n == 0 else nil)
+}
+
+// Reserves capacity `need` on `arr` (non-zeroed by default), returning `.Out_Of_Memory` when capacity stays short.
+@(private, require_results)
+try_reserve :: #force_inline proc(arr: ^[dynamic]$T, need: int, zero := false) -> runtime.Allocator_Error {
+	err := reserve(arr, need) if zero else non_zero_reserve(arr, need)
+	return err if err != nil else (.Out_Of_Memory if cap(arr) < need else nil)
+}
+
+// Fans `count` indexed iterations of typed `task` over `runner`, passing `job` without per-site rawptr wrappers.
+@(private)
+fan_job :: #force_inline proc(runner: ^tape.Runner, count: int, job: ^$J, $task: proc(j: ^J, k: int)) {
+	run :: proc(arg: rawptr, k: int) {
+		task((^J)(arg), k)
+	}
+	tape.fan_each(runner, count, run, job)
 }
 
 // Grows `b.counts` to `want` (backing off down to `need` on OOM), migrating out of a borrowed stack buffer if needed.
@@ -299,54 +370,45 @@ builder_counts_grow :: proc(b: ^Builder, want, need: int) -> runtime.Allocator_E
 	if need > MAX_COUNTS || b.counts.allocator.procedure == nil {
 		return .Out_Of_Memory
 	}
-	want := want
-	if .Counts_Borrowed in b.flags {
-		raw, err := runtime.mem_alloc_non_zeroed(want * size_of(tape.Child_Count), align_of(tape.Child_Count), b.counts.allocator)
-		for err == .Out_Of_Memory && want > need {
-			want = need + (want - need) / 2
-			raw, err = runtime.mem_alloc_non_zeroed(want * size_of(tape.Child_Count), align_of(tape.Child_Count), b.counts.allocator)
-		}
-		took(err, raw_data(raw), want) or_return
-		if len(b.counts) > 0 {
-			copy(([^]tape.Child_Count)(raw_data(raw))[:want], b.counts[:])
-		}
-		rc := (^runtime.Raw_Dynamic_Array)(&b.counts)
-		rc.data, rc.cap = raw_data(raw), want
-		b.flags -= {.Counts_Borrowed}
-		return nil
+	borrowed := .Counts_Borrowed in b.flags
+	rc := (^runtime.Raw_Dynamic_Array)(&b.counts)
+	old := nil if borrowed else rc.data
+	raw, got, err := alloc_backoff(old, rc.cap, want, need, size_of(tape.Child_Count), align_of(tape.Child_Count), b.counts.allocator)
+	if err != nil {
+		return err
 	}
-	err := non_zero_reserve(&b.counts, want)
-	for err == .Out_Of_Memory && want > need {
-		want = need + (want - need) / 2
-		err = non_zero_reserve(&b.counts, want)
+	if borrowed && rc.len > 0 {
+		copy(([^]tape.Child_Count)(raw_data(raw))[:got], b.counts[:])
 	}
-	return .Out_Of_Memory if err == nil && cap(b.counts) < need else err
+	rc.data, rc.cap = raw_data(raw), got
+	b.flags -= {.Counts_Borrowed}
+	return nil
 }
 
 // The entries of `counts` a room of `room` nodes may need, one per `MAX_CHILDREN` nodes, rounded up so that a room
 // that doubles needs at most twice as many. A room of fewer nodes than `MAX_CHILDREN` needs none.
-@(private)
+@(private = "file")
 wide_room :: #force_inline proc "contextless" (room: int) -> int {
 	return (room + int(tape.MAX_CHILDREN) - 1) / int(tape.MAX_CHILDREN) if room >= int(tape.MAX_CHILDREN) else 0
 }
 
 // Whether the budget of `b` lets a room of `have` nodes grow to `room` nodes, counting the entries of `counts` they
 // need. True when `b` has no budget.
-@(private)
+@(private = "file")
 builder_affords :: proc "contextless" (b: ^Builder, have, room: int) -> bool {
 	if b.budget == nil {
 		return true
 	}
-	held_cap := 0 if .Counts_Borrowed in b.flags else cap(b.counts)
-	counts := max(len(b.counts) + wide_room(room) - held_cap, 0)
-	return u64((room - have) * size_of(tape.Node) + counts * size_of(tape.Child_Count)) <= hook.memory_budget_left(b.budget)
+	wide := len(b.counts) + wide_room(room)
+	counts := (wide if wide > cap(b.counts) else 0) if .Counts_Borrowed in b.flags else max(wide - cap(b.counts), 0)
+	return u64(room - have) * size_of(tape.Node) + u64(counts) * size_of(tape.Child_Count) <= hook.memory_budget_left(b.budget)
 }
 
 // The largest room, at most `most`, that a room of `have` nodes may grow to within the budget of `b`, and at least one
 // node more than `have`, which the budget refuses when it has no place for it.
-@(private)
+@(private = "file")
 builder_fit :: proc "contextless" (b: ^Builder, have: int) -> int {
-	lo, hi := have, b.most
+	lo, hi := have, int(b.most)
 	for lo < hi {
 		mid := lo + (hi - lo + 1) / 2
 		if builder_affords(b, have, mid) {
@@ -414,7 +476,7 @@ builder_hook_stubs :: #force_inline proc "contextless" (h: ^Builder, s: hook.Reg
 		}
 		return s, .Next
 	}
-	if t.kind > .Plain && t.kind != .End && s.c == h.stubs {
+	if t.kind > .Plain && t.kind != .End && s.c == u64(h.stubs) {
 		h.unstored = 1
 		kept, ok := builder_unread(h, s, t, false)
 		return kept, .Next if ok else .Stop
@@ -424,7 +486,7 @@ builder_hook_stubs :: #force_inline proc "contextless" (h: ^Builder, s: hook.Reg
 
 // With `GROWS`, a node that finds the room full grows it first, and a refused growth stops the walk. Without it the
 // walk grows the room before a node finds it full, because growing from the inlined hook would cost each of the walk's
-// states a stack frame.
+// states a stack frame. Container open tokens are always `.Value` (every walk refuses container keys).
 //
 // `#no_bounds_check` invariants guaranteed by the walk's `Levels`/`Rooms` protocol and `builder_reserve_counts`:
 // - `s.a < h.end` whenever writing a node (or grown first when `GROWS`);
@@ -435,10 +497,12 @@ builder_hook_stubs :: #force_inline proc "contextless" (h: ^Builder, s: hook.Reg
 builder_step :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs, t: tape.Token, $FACTS, $GROWS: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
 	s := s
 	if t.kind <= .Plain {
-		if GROWS && s.a == h.end {
-			ok: bool
-			if s, ok = builder_grow(h, s, t.lo); !ok {
-				return s, .Stop
+		when GROWS {
+			if s.a == h.end {
+				ok: bool
+				if s, ok = builder_grow(h, s, t.lo); !ok {
+					return s, .Stop
+				}
 			}
 		}
 		room_check(h, s)
@@ -450,10 +514,12 @@ builder_step :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs, t: 
 		s.b += u64(t.role == .Value)
 		return s, .Next
 	}
-	if GROWS && t.kind != .End && s.a == h.end {
-		ok: bool
-		if s, ok = builder_grow(h, s, t.lo); !ok {
-			return s, .Stop
+	when GROWS {
+		if t.kind != .End && s.a == h.end {
+			ok: bool
+			if s, ok = builder_grow(h, s, t.lo); !ok {
+				return s, .Stop
+			}
 		}
 	}
 	a := int((uintptr(s.a) - uintptr(raw_data(h.doc.nodes))) / size_of(tape.Node))
@@ -487,7 +553,7 @@ builder_step :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs, t: 
 
 // Panics in a debug or sanitizer build when the node `s` writes next lies past the room. Every walk prevents that
 // through its room checks or through a hook that grows the room itself.
-@(private)
+@(private = "file")
 room_check :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs) {
 	when ODIN_DEBUG || ODIN_SANITIZER_FLAGS != {} {
 		if s.a >= h.end {
@@ -504,16 +570,12 @@ builder_partial_count :: #force_no_inline proc "contextless" (h: ^Builder, node:
 	if h.err != nil {
 		return
 	}
-	need := len(h.counts) + 1 + wide_room(len(h.doc.nodes))
+	need := len(h.counts) + 1 + wide_room(min(len(h.doc.nodes), int(h.most)))
 	if need > cap(h.counts) {
 		context = h.ctx
 		have := cap(h.counts)
 		want := max(MAX_COUNTS if have > MAX_COUNTS / 2 else max(2 * have, 8), need)
-		if h.budget != nil {
-			held_cap := 0 if .Counts_Borrowed in h.flags else have
-			fit := held_cap + int(min(hook.memory_budget_left(h.budget) / size_of(tape.Child_Count), u64(MAX_COUNTS - held_cap)))
-			want = min(want, max(held_cap + max((fit - held_cap) / 2, 1), need))
-		}
+		want = budget_grow_cap(h.budget, want, need, 0 if .Counts_Borrowed in h.flags else have, MAX_COUNTS, size_of(tape.Child_Count))
 		if err := builder_counts_grow(h, want, need); err != nil {
 			h.err = err
 			return
@@ -560,21 +622,21 @@ builder_unread :: proc "contextless" (h: ^Builder, s: hook.Regs, t: tape.Token, 
 // False, with `err` set, once a growth of one node is refused or the room holds `most`. No later growth clears `err`.
 @(private = "file", cold)
 builder_grow :: #force_no_inline proc "contextless" (h: ^Builder, s: hook.Regs, at: u64) -> (hook.Regs, bool) {
-	s := s
 	have := len(h.doc.nodes)
 	if h.err != nil {
 		return s, false
 	}
-	if have >= h.most {
+	most := int(h.most)
+	if have >= most {
 		h.err, h.full = .Out_Of_Memory, at + 1
 		return s, false
 	}
 	context = h.ctx
-	double := h.most if have > h.most / 2 else min(max(2 * have, 1), h.most)
+	double := most if have > most / 2 else min(max(2 * have, 1), most)
 	want := double
 	if at > 0 && at < u64(len(h.doc.src)) {
 		rest := f64(u64(len(h.doc.src)) - at)
-		want = max(want, int(min(f64(h.most), f64(have) * (1 + 1.25 * rest / f64(at)))))
+		want = max(want, int(min(f64(most), f64(have) * (1 + 1.25 * rest / f64(at)))))
 	}
 	if h.budget != nil {
 		// Under a budget a growth takes at most half of what the budget leaves, as the first room does, so that the
@@ -582,41 +644,7 @@ builder_grow :: #force_no_inline proc "contextless" (h: ^Builder, s: hook.Regs, 
 		fit := builder_fit(h, have)
 		want = min(want, have + max((fit - have) / 2, 1))
 	}
-	if .Mapped in h.flags {
-		full_buf := ([^]tape.Node)(raw_data(h.doc.nodes))[:h.most]
-		ok := tape.nodes_commit(full_buf, &h.committed_bytes, want)
-		for !ok && want > have + 1 {
-			want = double if want > double else have + (want - have) / 2
-			ok = tape.nodes_commit(full_buf, &h.committed_bytes, want)
-		}
-		if !ok {
-			h.err = .Out_Of_Memory
-			return s, false
-		}
-		h.doc.nodes = full_buf[:want]
-		h.end = u64(uintptr(raw_data(full_buf))) + u64(want * size_of(tape.Node))
-		if h.err = builder_reserve_counts(h, want); h.err != nil {
-			return s, false
-		}
-		return s, true
-	}
-	old := u64(uintptr(raw_data(h.doc.nodes)))
-	raw, err := runtime.non_zero_mem_resize(raw_data(h.doc.nodes), have * size_of(tape.Node), want * size_of(tape.Node), align_of(tape.Node), h.doc.allocator)
-	for err == .Out_Of_Memory && want > have + 1 {
-		want = double if want > double else have + (want - have) / 2
-		raw, err = runtime.non_zero_mem_resize(raw_data(h.doc.nodes), have * size_of(tape.Node), want * size_of(tape.Node), align_of(tape.Node), h.doc.allocator)
-	}
-	if h.err = took(err, raw_data(raw), want); h.err != nil {
-		return s, false
-	}
-	base := u64(uintptr(raw_data(raw)))
-	h.doc.nodes = ([^]tape.Node)(raw_data(raw))[:want]
-	h.end = base + u64(want * size_of(tape.Node))
-	s.a = base + (s.a - old)
-	if h.err = builder_reserve_counts(h, want); h.err != nil {
-		return s, false
-	}
-	return s, true
+	return builder_resize_nodes(h, s, want, double, true)
 }
 
 // Sizes the room of `h` for `nodes` nodes, at most `most`, for a walk that knows how many nodes it gives before it
@@ -624,51 +652,67 @@ builder_grow :: #force_no_inline proc "contextless" (h: ^Builder, s: hook.Regs, 
 // memory is refused, and the walk grows it as it fills.
 builder_room :: proc "contextless" (h: ^Builder, s: hook.Regs, nodes: int) -> hook.Regs {
 	have := len(h.doc.nodes)
-	want := min(nodes, h.most)
+	want := min(nodes, int(h.most))
 	if want <= have || h.err != nil || !builder_affords(h, have, want) {
 		return s
 	}
 	context = h.ctx
+	grown, _ := builder_resize_nodes(h, s, want, 0, false)
+	return grown
+}
+
+// Commits (`.Mapped`) or resizes `h.doc.nodes` to `want` (backing off via `double` down to `have + 1` when `fatal`),
+// rebases `s.a`, reserves `counts`, and updates `h.end`. On a `counts` failure after resizing, keeps `h.doc.nodes` at
+// `want` so teardown frees the right size and pins `h.end = s.a` so the walk stops before writing past `counts`.
+@(private = "file", cold)
+builder_resize_nodes :: proc(h: ^Builder, s: hook.Regs, want, double: int, fatal: bool) -> (hook.Regs, bool) {
+	s := s
+	have := len(h.doc.nodes)
+	want := want
 	if .Mapped in h.flags {
-		full_buf := ([^]tape.Node)(raw_data(h.doc.nodes))[:h.most]
-		if !tape.nodes_commit(full_buf, &h.committed_bytes, want) {
-			return s
+		full_buf := ([^]tape.Node)(raw_data(h.doc.nodes))[:int(h.most)]
+		ok := tape.nodes_commit(full_buf, &h.committed_bytes, want)
+		for fatal && !ok && want > have + 1 {
+			want = double if want > double else have + (want - have) / 2
+			ok = tape.nodes_commit(full_buf, &h.committed_bytes, want)
+		}
+		if !ok {
+			if fatal {
+				h.err = .Out_Of_Memory
+			}
+			return s, false
 		}
 		h.doc.nodes = full_buf[:want]
-		if cerr := builder_reserve_counts(h, want); cerr != nil {
-			h.err = cerr
-			h.end = s.a
-			return s
+	} else {
+		old := u64(uintptr(raw_data(h.doc.nodes)))
+		need := have + 1 if fatal else want
+		raw, got, err := alloc_backoff(raw_data(h.doc.nodes), have, want, need, size_of(tape.Node), align_of(tape.Node), h.doc.allocator, double)
+		if err != nil {
+			if fatal {
+				h.err = err
+			}
+			return s, false
 		}
-		h.end = u64(uintptr(raw_data(full_buf))) + u64(want * size_of(tape.Node))
-		return s
+		want = got
+		base := u64(uintptr(raw_data(raw)))
+		h.doc.nodes = ([^]tape.Node)(raw_data(raw))[:want]
+		s.a = base + (s.a - old)
 	}
-	// Resize `nodes` before reserving `counts` so a bump arena can grow the node room in place.
-	old := u64(uintptr(raw_data(h.doc.nodes)))
-	raw, err := runtime.non_zero_mem_resize(raw_data(h.doc.nodes), have * size_of(tape.Node), want * size_of(tape.Node), align_of(tape.Node), h.doc.allocator)
-	if took(err, raw_data(raw), want) != nil {
-		return s
-	}
-	base := u64(uintptr(raw_data(raw)))
-	h.doc.nodes = ([^]tape.Node)(raw_data(raw))[:want]
-	s := s
-	s.a = base + (s.a - old)
 	if cerr := builder_reserve_counts(h, want); cerr != nil {
-		// Keep `h.doc.nodes` at the allocated `want` length so teardown frees the right size, and stop the walk at the
-		// next room check via `h.err` / `h.end = s.a` so no saturated container writes past `counts`.
 		h.err = cerr
 		h.end = s.a
-		return s
+		return s, false
 	}
-	h.end = base + u64(want * size_of(tape.Node))
-	return s
+	h.end = u64(uintptr(raw_data(h.doc.nodes))) + u64(want * size_of(tape.Node))
+	return s, true
 }
 
 // Stores fact token `t` as a fact of the node it describes. A comment, an instruction or a document type before a value
 // is placed on the node it marks when `builder_end` runs `builder_place_facts`, a tag or an attribute is the next
 // node's, and a directive the root's. An inline comment belongs to the last value completed, and a foot to the
 // innermost open container, or to the root past the last one, except a foot right after a key, which a markup element
-// with no child element holds, and which is its value's. An instruction's foot is placed as a comment's. `.Stop` when memory for the facts is refused.
+// with no child element holds, and which is its value's. An instruction's foot is placed as a comment's. `.Stop` when
+// memory for the facts is refused.
 //
 // `#no_bounds_check` invariants: `h.closed` is `NO_NODE` or a valid node index in `h.doc.nodes` (including a segment's
 // scratch `before` node); `a` is `<= len(h.doc.nodes)` and `a > h.first` guarantees `a - 1 < len(h.doc.nodes)`;
@@ -719,7 +763,7 @@ builder_fact :: #force_no_inline proc "contextless" (h: ^Builder, a_addr, b: u64
 
 // Doubles the room for facts (clamped by `h.budget` and `MAX_FACTS`, with OOM backoff down to +1 fact), or sets `err`
 // when memory is refused.
-@(private, cold)
+@(private = "file", cold)
 builder_grow_facts :: proc "contextless" (h: ^Builder) -> bool {
 	have := len(h.facts)
 	if h.err != nil {
@@ -731,19 +775,12 @@ builder_grow_facts :: proc "contextless" (h: ^Builder) -> bool {
 	}
 	context = h.ctx
 	want := MAX_FACTS if have > MAX_FACTS / 2 else max(2 * have, min(16, MAX_FACTS))
-	if h.budget != nil {
-		fit := have + int(min(hook.memory_budget_left(h.budget) / size_of(tape.Fact), u64(MAX_FACTS - have)))
-		want = min(want, have + max((fit - have) / 2, 1))
-	}
-	raw, err := runtime.non_zero_mem_resize(raw_data(h.facts), have * size_of(tape.Fact), want * size_of(tape.Fact), align_of(tape.Fact), h.doc.allocator)
-	for err == .Out_Of_Memory && want > have + 1 {
-		want = have + (want - have) / 2
-		raw, err = runtime.non_zero_mem_resize(raw_data(h.facts), have * size_of(tape.Fact), want * size_of(tape.Fact), align_of(tape.Fact), h.doc.allocator)
-	}
-	if h.err = took(err, raw_data(raw), want); h.err != nil {
+	want = budget_grow_cap(h.budget, want, have + 1, have, MAX_FACTS, size_of(tape.Fact))
+	raw, got, err := alloc_backoff(raw_data(h.facts), have, want, have + 1, size_of(tape.Fact), align_of(tape.Fact), h.doc.allocator)
+	if h.err = err; h.err != nil {
 		return false
 	}
-	h.facts = ([^]tape.Fact)(raw_data(raw))[:want]
+	h.facts = ([^]tape.Fact)(raw_data(raw))[:got]
 	h.doc.facts = h.facts[:len(h.doc.facts)]
 	return true
 }
@@ -805,35 +842,34 @@ builder_sort_facts :: proc(facts: []tape.Fact) {
 // and `at` give, which a walk with no room passes nil for) so the stack does not block in-place room growth.
 @(private, cold)
 builder_deepen :: #force_no_inline proc "contextless" (h: ^Builder, want: int, s: ^hook.Regs, at: u64) -> bool {
+	if h.err != nil {
+		return false
+	}
+	if want <= len(h.stack) {
+		return true
+	}
 	if want > MAX_STACK {
-		if h.err == nil {
-			h.err = .Out_Of_Memory
-		}
+		h.err = .Out_Of_Memory
 		return false
 	}
 	context = h.ctx
 	scratch := builder_scratch(h)
-	if .Borrowed in h.flags && len(h.stack) > 0 && s != nil && h.budget == nil && scratch == h.doc.allocator && !allocator_has_free(h.doc.allocator) && len(h.doc.nodes) < h.most {
+	if .Borrowed in h.flags && len(h.stack) > 0 && s != nil && h.budget == nil && scratch == h.doc.allocator && !hook.allocator_has_free(h.doc.allocator) && len(h.doc.nodes) < int(h.most) {
 		ok: bool
 		if s^, ok = builder_grow(h, s^, at); !ok {
 			return false
 		}
 	}
-	raw: []u8
-	err: runtime.Allocator_Error
-	if .Borrowed not_in h.flags {
-		raw, err = runtime.non_zero_mem_resize(raw_data(h.stack), len(h.stack) * size_of(u64), want * size_of(u64), align_of(u64), scratch)
-	} else {
-		raw, err = runtime.mem_alloc_non_zeroed(want * size_of(u64), align_of(u64), scratch)
-	}
-	if e := took(err, raw_data(raw), want); e != nil {
+	borrowed := .Borrowed in h.flags
+	raw, _, err := alloc_backoff(nil if borrowed else raw_data(h.stack), len(h.stack), want, want, size_of(u64), align_of(u64), scratch)
+	if err != nil {
 		if h.err == nil {
-			h.err = e
+			h.err = err
 		}
 		return false
 	}
 	stack := ([^]u64)(raw_data(raw))[:want]
-	if .Borrowed in h.flags && len(h.stack) > 0 {
+	if borrowed && len(h.stack) > 0 {
 		copy(stack, h.stack)
 	}
 	h.stack = stack
@@ -867,26 +903,31 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 	count := int(builder_cursor(h, regs))
 	if intrinsics.expect(len(h.doc.facts) > 0, false) {
 		// A comment past the root value's last node is the root's foot.
-		builder_place_facts(&h.doc, int(tape.node_after(&h.doc, tape.ROOT)) if count > 0 else 0)
+		root_end := int(min(u64(tape.node_after(&h.doc, tape.ROOT)), u64(count))) if count > 0 else 0
+		builder_place_facts(&h.doc, root_end)
 	}
 	// A lent room is the caller's, kept whole. Trim nodes before copying borrowed counts so a tight budget reclaims
 	// excess node room first.
-	if .Lent in h.flags {
-		h.doc.nodes = h.doc.nodes[:count]
-	} else if intrinsics.expect(.Mapped in h.flags, false) {
-		h.doc.nodes = tape.nodes_trim_tail(h.doc.nodes, count, h.reserved_bytes, h.committed_bytes)
-		h.reserved_bytes, h.committed_bytes = 0, 0
-		h.flags -= {.Mapped}
-		if len(h.doc.nodes) > 0 {
-			h.doc.flags += {.Mapped_Nodes}
+	if .Lent not_in h.flags {
+		if intrinsics.expect(.Mapped in h.flags, false) {
+			h.doc.nodes = tape.nodes_trim_tail(h.doc.nodes, count, h.reserved_bytes, h.committed_bytes)
+			h.reserved_bytes, h.committed_bytes = 0, 0
+			h.flags -= {.Mapped}
+			if len(h.doc.nodes) > 0 {
+				h.doc.flags += {.Mapped_Nodes}
+			} else {
+				h.doc.flags -= {.Mapped_Nodes}
+			}
 		} else {
-			h.doc.flags -= {.Mapped_Nodes}
+			h.doc.nodes = builder_trim(h, h.doc.nodes, count)
 		}
-	} else {
-		h.doc.nodes = builder_trim(h, h.doc.nodes, count)
 	}
-	if intrinsics.expect(len(h.doc.facts) > 0 && raw_data(h.doc.facts) == raw_data(h.facts), false) {
-		h.doc.facts = builder_trim(h, h.facts, len(h.doc.facts))
+	if intrinsics.expect(len(h.facts) > 0, false) {
+		if len(h.doc.facts) == 0 {
+			builder_free_facts(h)
+		} else {
+			h.doc.facts = builder_trim(h, h.facts, len(h.doc.facts))
+		}
 	}
 	if intrinsics.expect(len(h.counts) > 0, false) {
 		cerr: runtime.Allocator_Error
@@ -898,7 +939,11 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 		builder_free_counts(h)
 	}
 	h.doc.root_close = root_close
-	return h.doc, nil
+	doc = h.doc
+	if .Lent in h.flags {
+		doc.nodes = h.doc.nodes[:count]
+	}
+	return doc, nil
 }
 
 @(private = "file", cold)
@@ -909,6 +954,13 @@ builder_free_stack :: #force_no_inline proc(h: ^Builder) {
 @(private = "file", cold)
 builder_free_counts :: #force_no_inline proc(h: ^Builder) {
 	delete(h.counts)
+}
+
+@(private = "file", cold)
+builder_free_facts :: #force_no_inline proc(h: ^Builder) {
+	delete(h.facts, h.doc.allocator)
+	h.facts = nil
+	h.doc.facts = nil
 }
 
 // Cold error teardown for `builder_end`, keeping the 40-byte `Error` union and `partial_repeat`/`tape.destroy` out of
@@ -958,7 +1010,7 @@ builder_end_fail :: #force_no_inline proc(h: ^Builder, e: tape.Error) -> tape.Er
 builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Child_Count, rerr: runtime.Allocator_Error) {
 	// Counts are in closing order, an inner container before the one holding it, so they need sorting by node.
 	slice.sort_by(h.counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
-	if .Counts_Borrowed in h.flags || !same_backing(h, h.counts.allocator, h.doc.allocator) {
+	if .Counts_Borrowed in h.flags || !hook.same_backing(h.budget, h.counts.allocator, h.doc.allocator) {
 		n := len(h.counts)
 		tmp: [64]tape.Child_Count = ---
 		src := h.counts[:]
@@ -977,9 +1029,7 @@ builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Chil
 			delete(h.counts)
 			h.counts = {}
 		}
-		raw, err := runtime.mem_alloc_non_zeroed(n * size_of(tape.Child_Count), align_of(tape.Child_Count), h.doc.allocator)
-		took(err, raw_data(raw), n) or_return
-		out := ([^]tape.Child_Count)(raw_data(raw))[:n]
+		out := try_make(tape.Child_Count, n, h.doc.allocator, zero = false) or_return
 		copy(out, src)
 		return out, nil
 	}
@@ -999,178 +1049,29 @@ builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Chil
 // `ROOM_SLACK` bytes are unused, unless it is on a default heap that keeps a freed block's pages (`HEAP_KEEPS_PAGES`),
 // where a resize frees none. A room kept whole lets the allocator give its block to the next read of its size. A
 // failed resize keeps the whole room. `destroy` frees the room as one block from its start.
-@(private)
+@(private = "file")
 builder_trim :: #force_inline proc(h: ^Builder, room: []$T, count: int) -> []T {
 	unused := len(room) - count
 	keeps_pages := HEAP_KEEPS_PAGES && h.doc.allocator.procedure == runtime.default_allocator_proc
 	if intrinsics.expect(h.budget != nil && unused > 0 || !keeps_pages && unused > count && unused * size_of(T) > ROOM_SLACK, false) {
-		return builder_trim_resize(h, room, count)
+		return trim_resize(room, count, h.doc.allocator)
 	}
 	return room[:count]
 }
 
-@(private = "file", cold)
-builder_trim_resize :: #force_no_inline proc(h: ^Builder, room: []$T, count: int) -> []T {
-	if raw, err := runtime.non_zero_mem_resize(raw_data(room), len(room) * size_of(T), count * size_of(T), align_of(T), h.doc.allocator); took(err, raw_data(raw), count) == nil {
+@(private, cold)
+trim_resize :: #force_no_inline proc(room: []$T, count: int, allocator: runtime.Allocator) -> []T {
+	if raw, err := runtime.non_zero_mem_resize(raw_data(room), len(room) * size_of(T), count * size_of(T), align_of(T), allocator); hook.took(err, raw_data(raw), count) == nil {
 		return ([^]T)(raw_data(raw))[:count]
 	}
 	return room[:count]
 }
 
 // The unused bytes up to which a document keeps its room whole rather than move its nodes to an exact block.
-@(private)
+@(private = "file")
 ROOM_SLACK :: 1024
 
 // Whether the default heap keeps a freed or shrunk large block's pages resident and gives the block to the next
 // allocation of its size, as macOS's does.
-@(private)
+@(private = "file")
 HEAP_KEEPS_PAGES :: ODIN_OS == .Darwin
-
-// Returns a copy of the document the walk has built so far, for a text that ended inside its root value. The
-// containers still open are closed at the cut, and a key (scalar or container, complete or still open) whose value had
-// not started is left out, so that the copy is a document of the values given. `regs` are the hook's registers at the
-// cut and `cut` is the offset where more bytes are needed. `read`, when given, holds the children read so far of each
-// open container by level, and a container that stored fewer is `CONTAINER_PARTIAL`. The builder is unchanged and goes
-// on.
-@(private, require_results)
-builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtime.Allocator, read: []u64 = nil) -> (doc: tape.Document, err: tape.Error) {
-	if e := builder_error(h); e != nil {
-		return {}, e
-	}
-	count := int(builder_cursor(h, regs))
-	open_c := regs.c
-	top_b := regs.b
-	// If any open container on the stack is itself a key (container key whose value has not started), unwind past it.
-	if open_c > 0 {
-		b_scan := top_b
-		key_c := u64(0)
-		key_open := 0
-		for c := open_c; c > 0; c -= 1 {
-			open := int(b_scan >> 32)
-			if h.doc.nodes[open].role == .Key {
-				key_c, key_open = c, open
-			}
-			b_scan = h.stack[c - 1]
-		}
-		if key_c > 0 {
-			count = key_open
-			open_c = key_c - 1
-			top_b = h.stack[key_c - 1]
-			if u32(top_b) > 0 {
-				top_b -= 1
-			}
-		}
-	}
-	// Drop a completed trailing scalar or container key in the innermost open container whose value has not started.
-	inner := int(top_b >> 32) if open_c > 0 else -1
-	if count > 0 && count - 1 > inner {
-		if h.doc.nodes[count - 1].role == .Key {
-			count -= 1
-		} else if h.closed != tape.NO_NODE && int(h.closed) > inner && int(h.closed) + int(h.doc.nodes[h.closed].n) == count && h.doc.nodes[h.closed].role == .Key {
-			count = int(h.closed)
-			if u32(top_b) > 0 {
-				top_b -= 1
-			}
-		}
-	}
-	nodes, nerr := make([]tape.Node, count, allocator)
-	if e := took(nerr, raw_data(nodes), count); e != nil {
-		return {}, e
-	}
-	defer if err != nil {
-		delete(nodes, allocator)
-	}
-	copy(nodes, h.doc.nodes[:count])
-
-	// Count exact `Child_Count` entries needed (closed containers kept before `count` + open containers whose count
-	// saturates and fits in `u32`). This avoids dynamic-array growth fallback to `context.allocator` or silent drops
-	// under `nil_allocator()`.
-	total_counts := 0
-	for cc in h.counts {
-		if uint(cc.node) < uint(count) {
-			total_counts += 1
-		}
-	}
-	b := top_b
-	for c := open_c; c > 0; c -= 1 {
-		children := u64(u32(b))
-		if read != nil && read[c - 1] != children {
-			children = read[c - 1]
-		}
-		if children >= u64(tape.MAX_CHILDREN) && children <= u64(max(u32)) {
-			total_counts += 1
-		}
-		b = h.stack[c - 1]
-	}
-	counts, cerr := make([]tape.Child_Count, total_counts, allocator)
-	if e := took(cerr, raw_data(counts), total_counts); e != nil {
-		return {}, e
-	}
-	defer if err != nil {
-		delete(counts, allocator)
-	}
-	ci := 0
-	for cc in h.counts {
-		if uint(cc.node) < uint(count) {
-			counts[ci] = cc
-			ci += 1
-		}
-	}
-	b = top_b
-	for c := open_c; c > 0; c -= 1 {
-		open, children := int(b >> 32), u64(u32(b))
-		partial := read != nil && read[c - 1] != children
-		if partial {
-			children = read[c - 1]
-		}
-		nodes[open].n = u32(count - open)
-		nodes[open].spelling = nodes[open].spelling & tape.CONTAINER_STYLE | u16(min(children, u64(tape.MAX_CHILDREN))) | (tape.CONTAINER_PARTIAL if partial else 0)
-		// If `children > max(u32)` on a partial streaming scan, omit the `counts` entry rather than truncating to u32:
-		// a saturated `CONTAINER_PARTIAL` node with no `counts` entry represents an unknown child count.
-		if children >= u64(tape.MAX_CHILDREN) && children <= u64(max(u32)) {
-			counts[ci] = {tape.Node_Index(open), u32(children)}
-			ci += 1
-		}
-		b = h.stack[c - 1]
-	}
-	if len(counts) > 1 {
-		slice.sort_by(counts, proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
-	}
-
-	// Copy only facts belonging to kept nodes, plus leading comments/instructions/doctypes directly at `count`
-	// (which `builder_place_facts` turns into root feet). Non-comment facts on a dropped key or at `count` are dropped.
-	keep_fact :: #force_inline proc "contextless" (f: tape.Fact, count: int) -> bool {
-		return uint(f.node) < uint(count) || uint(f.node) == uint(count) && (f.kind == .Comment || f.kind == .Instruction || f.kind == .Doctype)
-	}
-	kept_facts := 0
-	for f in h.doc.facts {
-		kept_facts += int(keep_fact(f, count))
-	}
-	facts, ferr := make([]tape.Fact, kept_facts, allocator)
-	if e := took(ferr, raw_data(facts), kept_facts); e != nil {
-		return {}, e
-	}
-	present: tape.Facts
-	fi := 0
-	for f in h.doc.facts {
-		if keep_fact(f, count) {
-			facts[fi] = f
-			fi += 1
-			if f.kind != .Comment {
-				present += {f.kind}
-			}
-		}
-	}
-	doc = h.doc
-	// The copy owns nothing the builder keeps. Its format extension and the scan's partial block stay the builder's,
-	// since otherwise both would free them.
-	doc.ext, doc.partial = nil, nil
-	doc.nodes, doc.facts, doc.counts, doc.allocator, doc.root_close = nodes, facts, counts, allocator, cut
-	doc.present = present
-	doc.flags -= {.Mapped_Nodes}
-	doc.flags += {.Cut}
-	if len(doc.facts) > 0 {
-		builder_place_facts(&doc, count)
-	}
-	return doc, nil
-}

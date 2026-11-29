@@ -30,7 +30,10 @@ TABLE_GCB_EXTEND :: 0xFFFF
 // Reports whether `r` belongs to generated property table `table` (or one of the derived `TABLE_*` constants).
 // `table` must be a valid index into `PROPERTY_TABLES`.
 @(private, require_results)
-in_table :: proc "contextless" (table: int, r: rune) -> bool {
+in_table :: #force_inline proc "contextless" (table: int, r: rune) -> bool {
+	if u32(r) > 0x10FFFF {
+		return false
+	}
 	t := table
 	switch t {
 	case TABLE_CLASS_WORD:
@@ -50,17 +53,17 @@ in_table :: proc "contextless" (table: int, r: rune) -> bool {
 		return false
 	}
 	// The last range starting at or below r, found without a branch per step. `base + n <= len(ranges)` holds as an
-	// invariant, and the key is wide enough for any rune to shift into.
+	// invariant, and `0x10FFFF << 11 | 0x7FF` fits in u32.
 	SPAN :: 1 << RANGE_SPAN_BITS - 1
-	key := u64(u32(r)) << RANGE_SPAN_BITS | SPAN
+	key := u32(r) << RANGE_SPAN_BITS | SPAN
 	base := 0
 	#no_bounds_check for n := len(ranges); n > 1; {
 		half := n >> 1
-		base = base + half if u64(ranges[base + half]) <= key else base
+		base = base + half if ranges[base + half] <= key else base
 		n -= half
 	}
-	e := u64(ranges[base])
-	return e <= key && u64(u32(r)) - (e >> RANGE_SPAN_BITS) <= e & SPAN
+	#no_bounds_check e := ranges[base]
+	return e <= key && u32(r) - (e >> RANGE_SPAN_BITS) <= e & SPAN
 }
 
 // \w, which \b reads too.

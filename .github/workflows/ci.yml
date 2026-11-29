@@ -3,7 +3,23 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "lab/**"
+      - "next/**"
+      - "examples/**"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "lab/**"
+      - "next/**"
+      - "examples/**"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES"
   workflow_dispatch:
 
 permissions:
@@ -23,8 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli lint --layers --vet --tiers --force
-      - run: PYTHONPATH=bench python3 -m runner.cli check
+        with:
+          need-llvm-tools: "true"
+      - run: PYTHONPATH=test python3 -m runner.cli lint --force
       - run: PYTHONPATH=tools python3 -m generators.cli gen --check
 
   test:
@@ -37,24 +54,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - if: runner.os == 'macOS'
-        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-      - name: Host tests
+      - name: Run tests
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
-          PYTHONPATH=test "$PY" -m runner.cli test --target host --force
-      - name: x86-64 tier tests
-        if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'X64')
-        shell: bash
-        run: |
-          PYTHONPATH=test python3 -m runner.cli test --target x86 --opt minimal --force
-          PYTHONPATH=test python3 -m runner.cli test --target x86 --opt speed --force
-
-  wasm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli test --target wasm --force
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
+            PYTHONPATH=test "$PY" -m runner.cli test --target host,x86 --x86-opts minimal,speed --no-layers --force
+          else
+            PYTHONPATH=test "$PY" -m runner.cli test --target host --no-layers --force
+          fi

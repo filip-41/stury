@@ -74,7 +74,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	}
 	one := opts
 	one.runner = nil
-	if build.read_lax(one) {
+	if tape.read_lax(one) {
 		return build_as(src, S, true, one, caller)
 	}
 	return build_as(src, S, false, one, caller)
@@ -86,15 +86,15 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	if opts.budget.steps != 0 {
 		return {}, nil, false
 	}
-	want := build.chunk_count(opts.runner, len(src))
+	want := tape.chunk_count(opts.runner, len(src))
 	if want < 2 || prolog_doctype(src) {
 		return {}, nil, false
 	}
-	m: hook.Memory_Budget
-	allocator := build.read_allocator(&m, opts, caller)
+	m: hook.Read_Budget
+	allocator := hook.read_budget(&m, opts, caller)
 	plan := Part_Plan {
 		src   = src,
-		limit = build.read_depth(opts),
+		limit = tape.read_depth(opts),
 		opens = make([dynamic]Part_Open, allocator),
 		kinds = make([dynamic]tape.Kind, allocator),
 	}

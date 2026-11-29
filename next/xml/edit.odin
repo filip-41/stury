@@ -39,6 +39,7 @@ commit :: proc(
 		element        = xml_element_of,
 		is_name        = xml_is_name_bytes,
 		is_void        = nil,
+		comment_valid  = xml_comment_valid_cb,
 		spell_content  = xml_spell_content,
 		spell_attr_val = xml_spell_attr_val,
 		validate       = xml_edit_validate,
@@ -243,27 +244,42 @@ xml_valid_chars :: proc "contextless" (b: []u8) -> bool {
 	return true
 }
 
+@(private = "file")
+xml_comment_valid_cb :: proc(body: string, _: bool) -> bool {
+	if len(body) > 0 && body[len(body) - 1] == '-' {
+		return false
+	}
+	for i := 0; i + 1 < len(body); i += 1 {
+		if body[i] == '-' && body[i + 1] == '-' {
+			return false
+		}
+	}
+	return xml_valid_chars(transmute([]u8)body)
+}
+
 // Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags) —
 // automatically handles `\r -> &#13;`, nonchar validation, iterative child elements, attributes, `#text`, and arrays!
 @(private = "file")
-xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, out: ^[dynamic]u8) -> edit.Error {
+xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	_ = data
-	if h == edit.NO_HANDLE {
+	if h == edit.NO_HANDLE && base_node == tape.NO_NODE {
 		return nil
 	}
-	if n, ok := edit.get_node(ov, h); ok && n.state == .Replaced && n.val.kind == .Raw {
-		append(out, n.val.text)
+	if h != edit.NO_HANDLE {
+		if n, ok := edit.get_node(ov, h); ok && n.state == .Replaced && n.val.kind == .Raw {
+			append(out, n.val.text)
+			return nil
+		}
+		if edit.node_kind(ov, h) == .Null {
+			return nil
+		}
+	} else if u64(base_node) < u64(len(ov.base.nodes)) && ov.base.nodes[base_node].kind == .Null {
 		return nil
 	}
-	// Quick null check: empty content!
-	if edit.node_kind(ov, h) == .Null {
-		return nil
-	}
-	tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {
-		wrap_key        = "_",
-		xml_attrs       = true,
-		skip_root_attrs = true,
-		target_format   = as(.Xml),
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, {
+		wrap_key      = "_",
+		flags         = {.Attributes, .Skip_Root_Attributes},
+		target_format = as(.Xml),
 	}, ov.allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
 

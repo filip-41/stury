@@ -39,8 +39,7 @@ def run_jobs(
 
     if list_only:
         for j in due:
-            est = stamps.expected_seconds(j.name)
-            est_s = f"{est:.1f}s" if est < 1e5 else "new"
+            est_s = f"{stamps.expected_seconds(j.name):.1f}s" if stamps.has_timing(j.name) else "new"
             print(f"  due   {j.name:48} ({est_s})")
         print(f"{len(due)} due, {skipped} cached")
         return 0

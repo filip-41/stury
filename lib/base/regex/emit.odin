@@ -478,6 +478,10 @@ emit_look :: proc(c: ^Compiler, n: ^Node) {
 		_, hi := group_range(body)
 		c.tuned = max(c.tuned, hi) // tune_look_behind tunes its body before it measures it
 		back, ok = fixed_length(c, body)
+		if gate_failed(context.allocator) {
+			c.err = MEMORY_ERROR
+			return
+		}
 		if !ok {
 			c.err = "invalid pattern in look-behind"
 			return

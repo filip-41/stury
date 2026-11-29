@@ -7,12 +7,16 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:cbor"
+import "stury:dsv"
+import "stury:html"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
+import "stury:msgpack"
 import "stury:testkit"
 import "stury:toml"
 import "stury:xml"
+import "stury:yaml"
 
 @(private = "file")
 build_json :: proc(t: ^testing.T, text: string, spec := json.Spec.Json, max_depth := u32(0)) -> (doc: tape.Document, ok: bool) {
@@ -879,5 +883,272 @@ diff_oom_and_nil_allocator :: proc(t: ^testing.T) {
 		diff.destroy_patch(&p)
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+}
+
+@(test)
+diff_bytes_vs_string_across_formats :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// CBOR h'616263' (`.Bytes`) vs CBOR "abc" (`.String`) must differ with `kind_changed = true`.
+	c_bytes, e1 := cbor.build([]u8{0x43, 'a', 'b', 'c'}, .Cbor, {}, alloc)
+	c_str, e2 := cbor.build([]u8{0x63, 'a', 'b', 'c'}, .Cbor, {}, alloc)
+	j_str, e3 := json.build(transmute([]u8)string(`"abc"`), .Json, {}, alloc)
+	y_bin, e4 := yaml.build(transmute([]u8)string("!!binary YWJj\n"), .Yaml_1_2, {}, alloc)
+	y_str, e5 := yaml.build(transmute([]u8)string("\"abc\"\n"), .Yaml_1_2, {}, alloc)
+	m_bin, e6 := msgpack.build([]u8{0xC4, 0x03, 'a', 'b', 'c'}, .Compact, {}, alloc)
+	m_str, e7 := msgpack.build([]u8{0xA3, 'a', 'b', 'c'}, .Compact, {}, alloc)
+	defer {
+		tape.destroy_document(&c_bytes)
+		tape.destroy_document(&c_str)
+		tape.destroy_document(&j_str)
+		tape.destroy_document(&y_bin)
+		tape.destroy_document(&y_str)
+		tape.destroy_document(&m_bin)
+		tape.destroy_document(&m_str)
+	}
+	testing.expect(t, e1 == nil && e2 == nil && e3 == nil && e4 == nil && e5 == nil && e6 == nil && e7 == nil)
+
+	// Same binary payload across CBOR, YAML !!binary, and MessagePack bin compare equal.
+	for pair in ([?][2]^tape.Document{{&c_bytes, &y_bin}, {&c_bytes, &m_bin}, {&y_bin, &m_bin}}) {
+		r, err := diff.diff_documents(pair[0], pair[1], {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 0)
+	}
+
+	// Binary `.Bytes` vs text `.String` with identical bytes must differ with `kind_changed = true` and emit a patch op.
+	for pair in ([?][2]^tape.Document{{&c_bytes, &c_str}, {&c_bytes, &j_str}, {&y_bin, &y_str}, {&m_bin, &m_str}}) {
+		r, err := diff.diff_documents(pair[0], pair[1], {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && r.changes[0].op == .Changed && r.changes[0].kind_changed)
+
+		p, perr := diff.diff_to_patch(pair[0], pair[1], {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].op == .Replace)
+	}
+
+	// Array-wrapped `.Bytes` vs `.String` exercises `hash_scalar` domain separation.
+	c_arr_b, eb1 := cbor.build([]u8{0x81, 0x43, 'a', 'b', 'c'}, .Cbor, {}, alloc)
+	c_arr_s, eb2 := cbor.build([]u8{0x81, 0x63, 'a', 'b', 'c'}, .Cbor, {}, alloc)
+	defer tape.destroy_document(&c_arr_b)
+	defer tape.destroy_document(&c_arr_s)
+	testing.expect(t, eb1 == nil && eb2 == nil)
+	ra, erra := diff.diff_documents(&c_arr_b, &c_arr_s, {}, alloc)
+	defer diff.destroy_result(&ra)
+	testing.expect(t, erra == nil && len(ra.changes) == 1 && ra.changes[0].kind_changed)
+}
+
+@(test)
+diff_yaml_and_json5_wide_numbers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+
+	// 1. YAML block/quoted `-1e400` must decode as `-Inf`, NOT `+Inf`!
+	y_block_neg_inf, e1 := yaml.build(transmute([]u8)string("!!float |-\n  -1e400\n"), .Yaml_1_2, {}, alloc)
+	y_quoted_neg_inf, e2 := yaml.build(transmute([]u8)string("!!float \"\\x2d1e400\"\n"), .Yaml_1_2, {}, alloc)
+	y_neg_inf, e3 := yaml.build(transmute([]u8)string("-.inf\n"), .Yaml_1_2, {}, alloc)
+	y_pos_inf, e4 := yaml.build(transmute([]u8)string("+.inf\n"), .Yaml_1_2, {}, alloc)
+	y_nan1, e5 := yaml.build(transmute([]u8)string(".nan\n"), .Yaml_1_2, {}, alloc)
+	y_nan2, e6 := yaml.build(transmute([]u8)string(".nan\n"), .Yaml_1_2, {}, alloc)
+	defer {
+		tape.destroy_document(&y_block_neg_inf)
+		tape.destroy_document(&y_quoted_neg_inf)
+		tape.destroy_document(&y_neg_inf)
+		tape.destroy_document(&y_pos_inf)
+		tape.destroy_document(&y_nan1)
+		tape.destroy_document(&y_nan2)
+	}
+	testing.expectf(t, e1 == nil && e2 == nil && e3 == nil && e4 == nil && e5 == nil && e6 == nil, "errs: %v %v %v %v %v %v", e1, e2, e3, e4, e5, e6)
+
+	for doc in ([2]^tape.Document{&y_block_neg_inf, &y_quoted_neg_inf}) {
+		r_eq, err_eq := diff.diff_documents(doc, &y_neg_inf, {}, alloc)
+		defer diff.destroy_result(&r_eq)
+		testing.expect(t, err_eq == nil && len(r_eq.changes) == 0)
+
+		r_ne, err_ne := diff.diff_documents(doc, &y_pos_inf, {}, alloc)
+		defer diff.destroy_result(&r_ne)
+		testing.expect(t, err_ne == nil && len(r_ne.changes) == 1)
+	}
+	// NaN != NaN.
+	r_nan, err_nan := diff.diff_documents(&y_nan1, &y_nan2, {}, alloc)
+	defer diff.destroy_result(&r_nan)
+	testing.expect(t, err_nan == nil && len(r_nan.changes) == 1)
+
+	// 2. JSON5 & YAML `+10^20+1` keep exact integer precision (equal to JSON `10^20+1`, unequal to `+10^20+2`).
+	j5_p1, je1 := json.build(transmute([]u8)string(`[+100000000000000000001]`), .Json5, {}, alloc)
+	j5_p2, je2 := json.build(transmute([]u8)string(`[+100000000000000000002]`), .Json5, {}, alloc)
+	j_1, je3 := json.build(transmute([]u8)string(`[100000000000000000001]`), .Json, {}, alloc)
+	y_p1, ye1 := yaml.build(transmute([]u8)string("[+100000000000000000001]\n"), .Yaml_1_2, {}, alloc)
+	y_z1, ye2 := yaml.build(transmute([]u8)string("[00100000000000000000001]\n"), .Yaml_1_2, {}, alloc)
+	y_q1, ye3 := yaml.build(transmute([]u8)string("[!!int \"100000000000000000001\"]\n"), .Yaml_1_2, {}, alloc)
+	defer {
+		tape.destroy_document(&j5_p1)
+		tape.destroy_document(&j5_p2)
+		tape.destroy_document(&j_1)
+		tape.destroy_document(&y_p1)
+		tape.destroy_document(&y_z1)
+		tape.destroy_document(&y_q1)
+	}
+	testing.expect(t, je1 == nil && je2 == nil && je3 == nil && ye1 == nil && ye2 == nil && ye3 == nil)
+
+	for doc in ([4]^tape.Document{&j5_p1, &y_p1, &y_z1, &y_q1}) {
+		r_eq, _ := diff.diff_documents(doc, &j_1, {}, alloc)
+		defer diff.destroy_result(&r_eq)
+		testing.expect_value(t, len(r_eq.changes), 0)
+
+		r_ne, _ := diff.diff_documents(doc, &j5_p2, {}, alloc)
+		defer diff.destroy_result(&r_ne)
+		testing.expect_value(t, len(r_ne.changes), 1)
+	}
+
+	// 3. Huge >309-digit YAML quoted int stays distinct from +Inf and from +1.
+	zeros := strings.repeat("0", 310, context.temp_allocator)
+	huge1 := strings.concatenate({"!!int \"1", zeros, "1\"\n"}, context.temp_allocator)
+	huge2 := strings.concatenate({"!!int \"1", zeros, "2\"\n"}, context.temp_allocator)
+	yh1, yh1e := yaml.build(transmute([]u8)huge1, .Yaml_1_2, {}, alloc)
+	yh2, yh2e := yaml.build(transmute([]u8)huge2, .Yaml_1_2, {}, alloc)
+	defer tape.destroy_document(&yh1)
+	defer tape.destroy_document(&yh2)
+	testing.expect(t, yh1e == nil && yh2e == nil)
+	rh_ne, _ := diff.diff_documents(&yh1, &yh2, {}, alloc)
+	defer diff.destroy_result(&rh_ne)
+	testing.expect_value(t, len(rh_ne.changes), 1)
+	rh_inf, _ := diff.diff_documents(&yh1, &y_pos_inf, {}, alloc)
+	defer diff.destroy_result(&rh_inf)
+	testing.expect_value(t, len(rh_inf.changes), 1)
+}
+
+@(test)
+diff_facts_toml_tags_msgpack_and_html :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// TOML spelled `.Tag` difference (`2024-01-02` vs `"2024-01-02"`).
+	{
+		ta, e1 := toml.build(transmute([]u8)string("d = 2024-01-02\n"), .Toml_1_0, {}, alloc)
+		tb, e2 := toml.build(transmute([]u8)string("d = \"2024-01-02\"\n"), .Toml_1_0, {}, alloc)
+		defer tape.destroy_document(&ta)
+		defer tape.destroy_document(&tb)
+		testing.expect(t, e1 == nil && e2 == nil && .Tag in ta.present && .Tag not_in tb.present)
+		r, err := diff.diff_documents(&ta, &tb, {facts = true}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && r.changes[0].op == .Fact && r.changes[0].fact_kind == .Tag)
+		testing.expect_value(t, r.changes[0].old_text, "date-local")
+		testing.expect_value(t, r.changes[0].new_text, "")
+	}
+
+	// MessagePack signed negative `ext` tag (`i8`) and `STR_TIMESTAMP` (`ext -1`).
+	{
+		// fixext 1 with type -5 (0xFB) and type 7 (0x07), same 1-byte payload 0x41.
+		m1, e1 := msgpack.build([]u8{0xD4, 0xFB, 0x41}, .Compact, {}, alloc)
+		m2, e2 := msgpack.build([]u8{0xD4, 0x07, 0x41}, .Compact, {}, alloc)
+		defer tape.destroy_document(&m1)
+		defer tape.destroy_document(&m2)
+		testing.expect(t, e1 == nil && e2 == nil && .Tag in m1.present && .Tag in m2.present)
+		r, err := diff.diff_documents(&m1, &m2, {facts = true}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && r.changes[0].op == .Fact && r.changes[0].fact_kind == .Tag)
+		testing.expect_value(t, r.changes[0].old_text, "-5")
+		testing.expect_value(t, r.changes[0].new_text, "7")
+
+		// MessagePack Timestamp `ext -1` (`1970-01-01T00:00:00Z`) vs plain string `"1970-01-01T00:00:00Z"`.
+		ts, et1 := msgpack.build([]u8{0xD6, 0xFF, 0x00, 0x00, 0x00, 0x00}, .Compact, {}, alloc)
+		plain, et2 := msgpack.build(transmute([]u8)string("\xb41970-01-01T00:00:00Z"), .Compact, {}, alloc)
+		defer tape.destroy_document(&ts)
+		defer tape.destroy_document(&plain)
+		testing.expect(t, et1 == nil && et2 == nil && .Tag in ts.present && .Tag not_in plain.present)
+		rt, ert := diff.diff_documents(&ts, &plain, {facts = true}, alloc)
+		defer diff.destroy_result(&rt)
+		testing.expect(t, ert == nil && len(rt.changes) == 1 && rt.changes[0].op == .Fact && rt.changes[0].fact_kind == .Tag)
+	}
+
+	// HTML boolean attributes and `.Group` repeated elements.
+	{
+		ha, e1 := html.build(transmute([]u8)string(`<input disabled><p>1</p><p>2</p>`), .Html, {}, alloc)
+		hb, e2 := html.build(transmute([]u8)string(`<input><p>1</p><p>3</p>`), .Html, {}, alloc)
+		defer tape.destroy_document(&ha)
+		defer tape.destroy_document(&hb)
+		testing.expect(t, e1 == nil && e2 == nil)
+		r, err := diff.diff_documents(&ha, &hb, {facts = true}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) >= 2)
+	}
+}
+
+@(test)
+diff_unused_keys_truncation_old_path_dsv_and_pointer_nil :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Truncated diff must NOT report false-positive `unused_keys`.
+	{
+		a, _ := build_json(t, `{"a":1,"b":2,"rows":[{"id":1}]}`)
+		b, _ := build_json(t, `{"a":9,"b":9,"rows":[{"id":1}]}`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		rules := []diff.Key_Rule{{at = {tape.Name("rows")}, member = "id"}}
+		r, err := diff.diff_documents(&a, &b, {keys = rules, max_changes = 1}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && r.truncated && len(r.unused_keys) == 0)
+	}
+
+	// 2. `Change.old_path` tracks moved index on keyed array elements.
+	{
+		a, _ := build_json(t, `[{"id":1,"v":"a"},{"id":2,"v":"b"}]`)
+		b, _ := build_json(t, `[{"id":2,"v":"B"},{"id":1,"v":"a"}]`)
+		defer tape.destroy_document(&a)
+		defer tape.destroy_document(&b)
+		rules := []diff.Key_Rule{{member = "id"}}
+		r, err := diff.diff_documents(&a, &b, {keys = rules}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1)
+		testing.expect(t, tape.steps_equal(r.changes[0].path, {tape.Index(0), tape.Name("v")}))
+		testing.expect(t, tape.steps_equal(r.changes[0].old_path, {tape.Index(1), tape.Name("v")}))
+	}
+
+	// 3. DSV `Tabular_Ext` diff & patch.
+	{
+		da, e1 := dsv.build(transmute([]u8)string("id,name\n1,alice\n2,bob\n"), .Csv, {}, alloc)
+		db, e2 := dsv.build(transmute([]u8)string("id,name\n1,alice\n2,carol\n"), .Csv, {}, alloc)
+		defer tape.destroy_document(&da)
+		defer tape.destroy_document(&db)
+		testing.expect(t, e1 == nil && e2 == nil)
+		r, err := diff.diff_documents(&da, &db, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && len(r.changes) == 1 && tape.steps_equal(r.changes[0].path, {tape.Index(1), tape.Name("name")}))
+		p, perr := diff.diff_to_patch(&da, &db, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].path == "/1/name")
+	}
+
+	// 4. `decode_pointer` on `mem.nil_allocator()` and zero `runtime.Allocator{}` must return `.Out_Of_Memory`.
+	for bad in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
+		toks, perr := diff.decode_pointer("/a/b~1c", bad)
+		testing.expect(t, perr == .Out_Of_Memory && toks == nil)
+	}
+
+	// 5. Empty-vs-non-empty Myers fast path and `edit_cap == 1` replacement truncation.
+	{
+		e_empty, _ := build_json(t, `[]`)
+		e_three, _ := build_json(t, `[1,2,3]`)
+		defer tape.destroy_document(&e_empty)
+		defer tape.destroy_document(&e_three)
+		r1, err1 := diff.diff_documents(&e_empty, &e_three, {max_edits = 3}, alloc)
+		defer diff.destroy_result(&r1)
+		testing.expect(t, err1 == nil && !r1.truncated && len(r1.changes) == 3)
+
+		r2, err2 := diff.diff_documents(&e_three, &e_empty, {max_edits = 2}, alloc)
+		defer diff.destroy_result(&r2)
+		testing.expect(t, err2 == nil && r2.truncated && len(r2.changes) == 1)
+
+		a1, _ := build_json(t, `[1,2,3]`)
+		b1, _ := build_json(t, `[1,9,3]`)
+		defer tape.destroy_document(&a1)
+		defer tape.destroy_document(&b1)
+		r3, err3 := diff.diff_documents(&a1, &b1, {max_edits = 1}, alloc)
+		defer diff.destroy_result(&r3)
+		testing.expect(t, err3 == nil && r3.truncated && len(r3.changes) == 1)
 	}
 }

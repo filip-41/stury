@@ -1,13 +1,13 @@
 package cbor
 
 import "base:runtime"
-import "core:encoding/endian"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 
-// Byte-preserving CBOR editing over `edit.Overlay`, reusing `cbor.write` for all modified/upgraded
-// subtrees (binary16 subnormals, bignums, canonical heads, sorted maps, child tags) and `walk_fragment` splicing.
+// Byte-preserving CBOR editing over `edit.Overlay`, reusing `cbor.write` for modified/upgraded
+// leaves and untouched base subtrees (binary16 subnormals, bignums, canonical heads, sorted maps,
+// child tags) and `walk_fragment` incremental splicing.
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
@@ -34,21 +34,39 @@ commit :: proc(
 	err: Edit_Error,
 ) {
 	resolved := resolve_edit_spec(ov, spec, opts)
-	ctx := Cbor_Edit_Ctx{spec = resolved}
-	same_family := ov != nil && ov.base != nil && ov.base.format != nil && ov.base.format.id >= ID && ov.base.format.id <= ID + 3
-	bspec := edit.Binary_Spec {
-		target           = as(resolved),
-		same_family      = same_family,
-		strict           = resolved != .Cbor,
-		sorted_maps      = resolved == .Deterministic || resolved == .Length_First,
-		length_first     = resolved == .Length_First,
-		has_indefinite   = true,
-		spell_containers = true,
-		put_head         = cbor_put_head_dyn,
-		put_key          = cbor_put_key_dyn,
-		spell_value      = cbor_spell_value,
-		validate         = cbor_edit_validate,
-		data             = &ctx,
+	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
+	ctx := Cbor_Edit_Ctx{
+		spec        = resolved,
+		verbatim_ok = same_family && (resolved == .Cbor || ov.base.format == as(resolved)),
+		allocator   = allocator,
+	}
+	flags: edit.Binary_Flags
+	if same_family {
+		flags += {.Same_Family}
+	}
+	if resolved != .Cbor {
+		flags += {.Strict}
+	}
+	if resolved == .Deterministic || resolved == .Length_First {
+		flags += {.Sorted_Maps}
+	}
+	if resolved == .Length_First {
+		flags += {.Length_First}
+	}
+	bspec := edit.Binary_Spec{
+		target         = as(resolved),
+		flags          = flags,
+		head_len       = cbor_head_len,
+		is_indefinite  = cbor_is_indefinite,
+		put_indefinite = cbor_put_indefinite,
+		put_break      = cbor_put_break,
+		put_head       = cbor_put_container_head,
+		put_key        = cbor_put_key_dyn,
+		put_base_key   = cbor_put_base_key,
+		emit_tags      = cbor_emit_tags,
+		spell_value    = cbor_spell_value,
+		validate       = cbor_edit_validate,
+		data           = &ctx,
 	}
 	return edit.commit_binary(ov, &bspec, opts, allocator)
 }
@@ -65,7 +83,7 @@ commit_document :: proc(
 ) {
 	resolved := resolve_edit_spec(ov, spec, opts)
 	r := commit(ov, resolved, opts, allocator) or_return
-	ctx := Cbor_Edit_Ctx{spec = resolved}
+	ctx := Cbor_Edit_Ctx{spec = resolved, allocator = allocator}
 	eff_opts := opts
 	eff_opts.target = as(resolved)
 	d, serr := edit.splice_document(ov.base, &r, eff_opts, cbor_walk_fragment_cb, &ctx, cbor_full_build_cb, &ctx, allocator)
@@ -102,7 +120,9 @@ walk_fragment :: proc(
 
 @(private = "file")
 Cbor_Edit_Ctx :: struct {
-	spec: Spec,
+	spec:        Spec,
+	verbatim_ok: bool,
+	allocator:   runtime.Allocator,
 }
 
 @(private = "file")
@@ -150,89 +170,285 @@ cbor_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 }
 
 @(private = "file")
-cbor_put_head_dyn :: proc(data: rawptr, major: u8, arg: u64, out: ^[dynamic]u8) -> edit.Error {
-	_ = data
-	m := major << 5
-	switch {
-	case arg < 24:
-		append(out, m | u8(arg)) or_return
-	case arg <= 0xFF:
-		append(out, m | 24, u8(arg)) or_return
-	case arg <= 0xFFFF:
-		b := [3]u8{m | 25, u8(arg >> 8), u8(arg)}
-		append(out, ..b[:]) or_return
-	case arg <= 0xFFFF_FFFF:
-		b := [5]u8{m | 26, u8(arg >> 24), u8(arg >> 16), u8(arg >> 8), u8(arg)}
-		append(out, ..b[:]) or_return
-	case:
-		b: [9]u8
-		b[0] = m | 27
-		endian.unchecked_put_u64be(b[1:], arg)
-		append(out, ..b[:]) or_return
+cbor_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
+	if at >= u64(len(src)) {
+		return 0
 	}
+	switch src[at] & 31 {
+	case 24: return 2
+	case 25: return 3
+	case 26: return 5
+	case 27: return 9
+	}
+	return 1
+}
+
+@(private = "file")
+cbor_is_indefinite :: proc "contextless" (src: []u8, at: u64) -> bool {
+	return at < u64(len(src)) && (src[at] & 31) == 31
+}
+
+@(private = "file")
+cbor_put_indefinite :: proc(_: rawptr, is_obj: bool, out: ^[dynamic]u8) -> edit.Error {
+	major := u8(5) if is_obj else u8(4)
+	append(out, (major << 5) | 31) or_return
 	return nil
 }
 
 @(private = "file")
-cbor_put_key_dyn :: proc(data: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+cbor_put_break :: proc(_: rawptr, out: ^[dynamic]u8) -> edit.Error {
+	append(out, 0xFF) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_head_raw :: proc(major: u8, arg: u64, out: ^[dynamic]u8) -> edit.Error {
+	b: [9]u8 = ---
+	n := cbor_put_head(&b[0], major, arg)
+	append(out, ..b[:n]) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_container_head :: proc(_: rawptr, is_obj: bool, count: u64, out: ^[dynamic]u8) -> edit.Error {
+	return cbor_put_head_raw(5 if is_obj else 4, count, out)
+}
+
+@(private = "file")
+cbor_put_key_dyn :: proc(_: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	_ = node
-	cbor_put_head_dyn(data, 3, u64(len(key)), out) or_return
+	cbor_put_head_raw(3, u64(len(key)), out) or_return
 	append(out, key) or_return
 	return nil
 }
 
-// Reuses `cbor.write` via `edit.materialize_subtree` — zero duplicate CBOR serializer!
 @(private = "file")
-cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+cbor_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
 	cc := (^Cbor_Edit_Ctx)(data)
-	// Support `.Raw` directly if explicitly provided.
-	if h != edit.NO_HANDLE {
-		if n, ok := edit.get_node(ov, h); ok {
-			if n.state == .Replaced && n.val.kind == .Raw {
-				append(out, n.val.text) or_return
-				return nil
-			}
-			// Emit outer numeric CBOR tag override (or base tag(s)) before delegating to `cbor.write`!
-			has_tag_override := false
-			tag_fo: edit.Fact_Override
-			for f in n.facts {
-				if f.kind == .Tag {
-					has_tag_override = true
-					tag_fo = f
-				}
-			}
-			if has_tag_override {
-				if !tag_fo.deleted {
-					tag_num, tok := edit.cbor_parse_tag_override(tag_fo)
-					if !tok {
-						return edit.refuse(.Fact_No_Place, "CBOR tag must be an unsigned 64-bit integer", n.base)
-					}
-					cbor_put_head_dyn(data, 6, tag_num, out) or_return
-				}
-			} else if n.base != tape.NO_NODE {
-				tlo, ilo, _ := edit.binary_item_span(ov.base, n.base)
-				if tlo < ilo {
-					append(out, ..ov.base.src[tlo:ilo]) or_return
-				}
+	bnode := doc.nodes[base_key]
+	is_cbor := doc.format != nil && read_as_cbor(doc)
+	if is_cbor {
+		for f in tape.facts_of(doc, base_key) {
+			if f.kind == .Tag && f.n > 0 {
+				span := tape.span_bytes(doc, f.lo, f.n)
+				_, arg, _ := head_of(span)
+				cbor_put_head_raw(6, arg, out) or_return
+			} else {
+				dropped^ += {f.kind}
 			}
 		}
-	} else if base_node != tape.NO_NODE {
-		tlo, ilo, _ := edit.binary_item_span(ov.base, base_node)
-		if tlo < ilo {
-			append(out, ..ov.base.src[tlo:ilo]) or_return
+	} else {
+		for f in tape.facts_of(doc, base_key) {
+			dropped^ += {f.kind}
 		}
 	}
-	tmp_doc := edit.materialize_subtree(ov, h, base_node, {skip_root_tags = true}, ov.allocator) or_return
-	defer tape.destroy_document(&tmp_doc)
+	#partial switch bnode.kind {
+	case .Null:
+		append(out, 0xF6) or_return
+		return nil
+	case .False:
+		append(out, 0xF4) or_return
+		return nil
+	case .True:
+		append(out, 0xF5) or_return
+		return nil
+	case .Bytes:
+		span := tape.span_bytes(doc, bnode.lo, bnode.n)
+		cbor_put_head_raw(2, u64(len(span)), out) or_return
+		append(out, ..span) or_return
+		return nil
+	case .String, .Plain:
+		tk := edit.decode_node_text_tmp(doc, base_key, cc.allocator) or_return
+		defer edit.free_tmp_text(tk, cc.allocator)
+		cbor_put_head_raw(3, u64(len(tk.text)), out) or_return
+		append(out, tk.text) or_return
+		return nil
+	case .Number:
+		if num, ok := tape.node_number(doc, base_key); ok {
+			switch num.kind {
+			case .Int:
+				if i64(num.bits) < 0 {
+					return cbor_put_head_raw(1, ~num.bits, out)
+				}
+				return cbor_put_head_raw(0, num.bits, out)
+			case .Uint:
+				return cbor_put_head_raw(0, num.bits, out)
+			case .Float:
+				b: [9]u8 = ---
+				n := cbor_put_f64(&b[0], transmute(f64)num.bits)
+				append(out, ..b[:n]) or_return
+				return nil
+			case .Wide:
+			}
+		}
+	}
+	return edit.refuse(.Unspellable_Value, "unsupported CBOR map key kind", base_key)
+}
 
-	encoded, wdrop, werr := write(&tmp_doc, cc.spec, {}, ov.allocator)
+@(private = "file")
+@(require_results)
+cbor_parse_tag_override :: proc "contextless" (f: edit.Fact_Override) -> (tag: u64, ok: bool) {
+	if n, has := f.num_tag.?; has {
+		return n, true
+	}
+	if len(f.values) != 1 || len(f.values[0]) == 0 || len(f.values[0]) > 20 {
+		return 0, false
+	}
+	val: u64
+	for c in transmute([]u8)f.values[0] {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := u64(c - '0')
+		if val > (max(u64) - d) / 10 {
+			return 0, false
+		}
+		val = val * 10 + d
+	}
+	return val, true
+}
+
+@(private = "file")
+cbor_emit_base_tags :: proc(doc: ^tape.Document, base_node: tape.Node_Index, strict: bool, out: ^[dynamic]u8) -> edit.Error {
+	if doc == nil || base_node == tape.NO_NODE || doc.format == nil || !read_as_cbor(doc) {
+		return nil
+	}
+	if !strict && .Held not_in doc.flags {
+		tlo, ilo, _ := edit.binary_item_span(doc, base_node)
+		if tlo < ilo {
+			append(out, ..doc.src[tlo:ilo]) or_return
+		}
+		return nil
+	}
+	for f in tape.facts_of(doc, base_node) {
+		if f.kind == .Tag && f.n > 0 {
+			span := tape.span_bytes(doc, f.lo, f.n)
+			_, arg, _ := head_of(span)
+			cbor_put_head_raw(6, arg, out) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+cbor_emit_tags :: proc(
+	data: rawptr,
+	doc: ^tape.Document,
+	n: ^edit.Edit_Node,
+	base_c: tape.Node_Index,
+	tags_lo, item_lo: u64,
+	dropped: ^tape.Facts,
+	out: ^[dynamic]u8,
+) -> edit.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	has_tag_override := false
+	tag_fo: edit.Fact_Override
+	for f in n.facts {
+		if f.kind == .Tag {
+			has_tag_override = true
+			tag_fo = f
+		} else if !f.deleted {
+			dropped^ += {f.kind}
+		}
+	}
+	if !has_tag_override {
+		if base_c != tape.NO_NODE {
+			return cbor_emit_base_tags(doc, base_c, cc.spec != .Cbor, out)
+		}
+		if doc != nil && .Held not_in doc.flags && tags_lo != tape.NO_BYTE && tags_lo < item_lo {
+			if cc.spec == .Cbor {
+				append(out, ..doc.src[tags_lo:item_lo]) or_return
+			} else if n.base != tape.NO_NODE {
+				return cbor_emit_base_tags(doc, n.base, true, out)
+			}
+		}
+		return nil
+	}
+	if tag_fo.deleted {
+		return nil
+	}
+	tag_num, tok := cbor_parse_tag_override(tag_fo)
+	if !tok {
+		err_at := tags_lo if n.base != tape.NO_NODE else tape.NO_BYTE
+		return edit.refuse(.Fact_No_Place, "CBOR tag must be an unsigned 64-bit integer", n.base, err_at)
+	}
+	return cbor_put_head_raw(6, tag_num, out)
+}
+
+@(private = "file")
+write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, out: ^[dynamic]u8) -> edit.Error {
+	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
 	if werr != nil {
 		return cbor_write_err(werr)
 	}
-	defer delete(encoded, ov.allocator)
+	defer delete(encoded, allocator)
 	dropped^ += wdrop
 	append(out, ..encoded) or_return
 	return nil
+}
+
+// Reuses `cbor.write` directly for untouched base subtrees (preserving descendant tags, non-string keys,
+// and folded bignums) and via `edit.materialize_subtree` for edited scalar leaves.
+@(private = "file")
+cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	doc := ov.base
+	if h == edit.NO_HANDLE {
+		return write_base_subtree(doc, cc.spec, base_node, dropped, cc.allocator, out)
+	}
+	n, ok := edit.get_node(ov, h)
+	if !ok {
+		return edit.refuse(.Bad_Handle, "invalid overlay handle")
+	}
+	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
+		return write_base_subtree(doc, cc.spec, n.base, dropped, cc.allocator, out)
+	}
+	if n.state == .Replaced && n.val.kind == .Raw {
+		append(out, n.val.text) or_return
+		return nil
+	}
+	if n.state == .Replaced && n.val.kind == .Base_Ref {
+		ref_bn := n.val.base_ref
+		has_tag_override := false
+		for f in n.facts {
+			if f.kind == .Tag {
+				has_tag_override = true
+			}
+		}
+		if !has_tag_override {
+			for f in n.facts {
+				if !f.deleted {
+					dropped^ += {f.kind}
+				}
+			}
+			if cc.verbatim_ok && .Held not_in doc.flags {
+				tlo, _, ihi := edit.binary_item_span(doc, ref_bn)
+				append(out, ..doc.src[tlo:ihi]) or_return
+				return nil
+			}
+			return write_base_subtree(doc, cc.spec, ref_bn, dropped, cc.allocator, out)
+		}
+		tlo, ilo, ihi := edit.binary_item_span(doc, ref_bn)
+		cbor_emit_tags(data, doc, n, ref_bn, tlo, ilo, dropped, out) or_return
+		if cc.verbatim_ok && .Held not_in doc.flags {
+			append(out, ..doc.src[ilo:ihi]) or_return
+			return nil
+		}
+		tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
+		defer tape.destroy_document(&tmp_doc)
+		return write_base_subtree(&tmp_doc, cc.spec, tape.ROOT, dropped, cc.allocator, out)
+	}
+
+	tag_base := base_node if base_node != tape.NO_NODE else n.base
+	tlo, ilo: u64 = tape.NO_BYTE, tape.NO_BYTE
+	if tag_base != tape.NO_NODE {
+		tlo, ilo, _ = edit.binary_item_span(doc, tag_base)
+	}
+	cbor_emit_tags(data, doc, n, tag_base, tlo, ilo, dropped, out) or_return
+
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
+	defer tape.destroy_document(&tmp_doc)
+	return write_base_subtree(&tmp_doc, cc.spec, tape.ROOT, dropped, cc.allocator, out)
 }
 
 @(private = "file")

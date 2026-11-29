@@ -13,6 +13,8 @@ import "stury:lib/core/tape"
 
 // What a record reads a value as. The kinds up to `F64` are the ones the hook's hot compares take, and every other kind
 // fails them and reaches the cold paths, so a type that holds none of them pays nothing for them.
+// The numeric kinds (`.I8..=.I64`, `.U8..=.U64`, `.F32`, `.F64`) must remain contiguous in this exact order; range
+// checks in `read.odin`, `stores.odin`, and `cold.odin` rely on it.
 @(private)
 Read_Kind :: enum u8 {
 	End, // the end of a block: no key matches it and no value is read by it
@@ -47,31 +49,48 @@ Read_Kind :: enum u8 {
 	Position, // the record the elements of an array a struct reads by position go through, to its members in turn
 }
 
-// A record. `word` is a member's key as a token's second word holds it, `head` its first eight bytes and `tail` its last
-// eight, or for a key of at most eight bytes the mask of its bytes. `first` is the `b` a container's value starts its
-// block with, `stride` what a value moves `c` by (the element size in a list, 0 elsewhere), and `meta` the record's
-// index in `Plan.meta`.
+#assert(int(Read_Kind.I64) - int(Read_Kind.I8) == 3)
+#assert(int(Read_Kind.U8) == int(Read_Kind.I64) + 1)
+#assert(int(Read_Kind.U64) - int(Read_Kind.U8) == 3)
+#assert(int(Read_Kind.F32) == int(Read_Kind.U64) + 1)
+#assert(int(Read_Kind.F64) == int(Read_Kind.F32) + 1)
+
+// One plan record. `expected` sits at offset 0 so `.Expects` walks cast `b` directly to `^hook.Expected_Key`.
+// `first` is the `b` a container's value starts its block with, `offset` the member's byte offset in its struct,
+// `stride` what a value moves `c` by (the element size in a list, 0 elsewhere), `meta` the index in `Plan.meta`,
+// `kind` how the value is read, and `key_size`/`key_off` locate the pre-encoded JSON `"name":` in `Plan.strings`.
 @(private)
 Record :: struct {
 	using expected: hook.Expected_Key,
-	first:    ^Record,
-	offset:   u32,
-	stride:   u32,
-	meta:     u32,
-	kind:     Read_Kind,
-	key_size: u8,  // length of pre-encoded JSON `"name":` in `Plan.strings[key_off:]` when clean ASCII & non-omittable; 0 = slow path
-	key_off:  u16, // byte offset in `Plan.strings` where `"name":` starts
+	first:          ^Record,
+	offset:         u32,
+	stride:         u32,
+	meta:           u32,
+	kind:           Read_Kind,
+	key_size:       u8,  // length of pre-encoded JSON `"name":` in `Plan.strings[key_off:]` when clean ASCII & non-omittable; 0 = slow path
+	key_off:        u16, // byte offset in `Plan.strings` where `"name":` starts
 }
 
+#assert(offset_of(Record, expected) == 0)
 #assert(size_of(Record) == hook.EXPECTED_STRIDE)
 
-// The `word` of a record that no key matches.
 @(private)
 NO_KEY :: hook.NO_EXPECTED_KEY
 
-// The bits of a token's second word a key match compares: its length, kind, role and `SPELLING_DECODE`.
 @(private)
-KEY_MASK :: u64(0xFFFF_FFFF) | u64(0xFFFF) << 32 | u64(tape.SPELLING_DECODE) << 48
+Meta_Flag :: enum u8 {
+	Zeroed,     // a list whose new elements start zeroed, as their readers may leave bytes unwritten
+	Frees,      // a value of the record may hold a block: a string, a list, a map or a pointer, or one in place
+	Must,       // a `required` member
+	Omit_Empty, // a member a write leaves out when its value is empty (`omitempty`)
+	Omit_Unset, // a member a write leaves out when it is a nil pointer, `Maybe` or union (`omitunset`)
+	Signed,     // a signed `.Enum`, enum-keyed `.Map`, or integer/enum/rune `.Bit_Set`
+	Unspelled,  // for a struct's meta: whether any member key requires decoding (`word == NO_KEY`)
+	Has_Omit,   // for a struct's `End` and record meta: whether any member has `omitempty` or `omitunset`
+}
+
+@(private)
+Meta_Flags :: bit_set[Meta_Flag; u8]
 
 // What only the cold paths read of a record, indexed by `Record.meta`.
 @(private)
@@ -81,6 +100,8 @@ Meta :: struct {
 	type:      typeid,
 	enum_info: ^runtime.Type_Info_Enum, // an `Enum`'s, a `Bit_Set`'s of enum elements, a `Map`'s enum key's
 	map_info:  ^runtime.Map_Info,
+	lower:     i64, // a `Bit_Set`'s lowest element
+	len_mask:  u64, // for a struct's `End` and record meta: bit `min(len(name), 63)` set per member key length
 	size:      u32, // the value's size, a list's element size
 	align:     u32,
 	count:     u32, // a fixed array's length, a struct's members, a `Bit_Set`'s bits, a union's arms
@@ -90,17 +111,13 @@ Meta :: struct {
 	arms:      u32, // a union's first arm in `Plan.arms`
 	required:  u32, // a struct's: one past its last `required` member
 	solo:      u32, // a member's solo pair in `Plan.records`, its copy and an `End`, by the pair's `End`
-	lower:     i64, // a `Bit_Set`'s lowest element
-	len_mask:  u64, // for a struct's `End` and record meta: bit `min(len(name), 63)` set per member key length
-	tag_size:  u8, // a `Union`'s tag bytes
+	tag_size:  u8,  // a `Union`'s or `Maybe`'s tag bytes
 	key_kind:  Read_Kind, // a `Map`'s key: `String`, an integer kind or `Enum`
-	zeroed:    bool, // a list whose new elements start zeroed, as their readers may leave bytes unwritten
-	frees:     bool, // a value of the record may hold a block: a string, a list, a map or a pointer, or one in place
-	must:      bool, // a `required` member
-	omit_empty: bool, // a member a write leaves out when its value is empty (`omitempty`)
-	omit_unset: bool, // a member a write leaves out when it is a nil pointer, `Maybe` or union (`omitunset`)
-	signed:    bool, // a `Bit_Set` of integers
-	unspelled: bool, // for a struct's meta: whether any member key requires decoding (`word == NO_KEY`)
+	flags:     Meta_Flags,
+}
+
+when size_of(uintptr) == 8 {
+	#assert(size_of(Meta) == 112)
 }
 
 // A union's arm: the classes of value it takes and its tag value, its block's `b`.
@@ -129,24 +146,21 @@ Classes :: bit_set[Class; u8]
 Raw :: distinct string
 
 // How a plan spells an enum: by a member's name, or by its value.
-@(private)
 Enum_Spelling :: enum u8 {
 	Name,
 	Int,
 }
 
 // How a member with no name of its own in its tag is spelled from its Odin name.
-@(private)
 Rename :: enum u8 {
 	None,
-	Camel, // `lastName`
-	Pascal, // `LastName`
-	Kebab, // `last-name`
+	Camel,     // `lastName`
+	Pascal,    // `LastName`
+	Kebab,     // `last-name`
 	Screaming, // `LAST_NAME`
-	Snake, // `last_name`
+	Snake,     // `last_name`
 }
 
-// What a plan is built with.
 Plan_Options :: struct {
 	enums:  Enum_Spelling,
 	rename: Rename,
@@ -165,22 +179,25 @@ Plan :: struct {
 	size:      int, // the bytes of a value of `type`
 	tag:       string, // the struct tag key the members' names were read under
 	options:   Plan_Options,
-	strings:   []u8, // the names the plan spells itself, renamed or unescaped
+	strings:   []u8, // plan-owned key bytes: renamed/unescaped names, plus pre-encoded JSON `"name":` keys and 16-byte pad for `"json"` plans
 	allocator: runtime.Allocator,
 }
 
 // The tag key every format reads where a member has no tag under the format's own.
-@(private)
+@(private = "file")
 SHARED_TAG :: "stury"
 
 // Frees what `plan` holds and leaves it zero.
 plan_destroy :: proc(plan: ^Plan) {
-	context.allocator = plan.allocator
-	delete(plan.records)
-	delete(plan.meta)
-	delete(plan.slots)
-	delete(plan.arms)
-	delete(plan.strings)
+	if plan == nil {
+		return
+	}
+	a := plan.allocator
+	delete(plan.records, a)
+	delete(plan.meta, a)
+	delete(plan.slots, a)
+	delete(plan.arms, a)
+	delete(plan.strings, a)
 	plan^ = {}
 }
 
@@ -188,14 +205,23 @@ plan_destroy :: proc(plan: ^Plan) {
 // cannot take is `Bad_Option` naming the member, or the type, that it cannot take, with nothing allocated.
 @(require_results)
 plan_make :: proc(T: typeid, tag: string, opts := Plan_Options{}, allocator := context.allocator) -> (p: Plan, err: tape.Error) {
-	context.allocator = allocator
-	b := Builder{tag = tag, options = opts}
-	b.blocks.allocator, b.ends.allocator = allocator, allocator
-	defer delete(b.blocks)
-	defer delete(b.ends)
-	defer delete(b.spelled)
+	ti := type_info_of(T)
+	if ti == nil {
+		return {}, tape.Bad_Option{"type"}
+	}
+	b := Builder{tag = tag, options = opts, allocator = allocator}
+	b.records.allocator, b.meta.allocator, b.slots.allocator = allocator, allocator, allocator
+	b.arms.allocator, b.strings.allocator, b.blocks.allocator = allocator, allocator, allocator
+	b.ends.allocator, b.unions.allocator, b.spelled.allocator, b.visiting.allocator = allocator, allocator, allocator, allocator
+	defer {
+		delete(b.blocks)
+		delete(b.ends)
+		delete(b.unions)
+		delete(b.spelled)
+		delete(b.visiting)
+	}
 	root := plan_block(&b, 1, nil)
-	fill(&b, root, type_info_of(T), "")
+	fill(&b, root, ti, "")
 	if b.err == nil {
 		b.err = plan_finish(&b, &p)
 	}
@@ -207,65 +233,98 @@ plan_make :: proc(T: typeid, tag: string, opts := Plan_Options{}, allocator := c
 		delete(b.strings)
 		return {}, b.err
 	}
-	p.type, p.size, p.tag, p.options, p.allocator = T, type_info_of(T).size, tag, opts, allocator
+	p.type, p.size, p.tag, p.options, p.allocator = T, ti.size, tag, opts, allocator
 	p.root = &p.records[root + 1]
 	return p, nil
 }
 
 // The state of a plan build. Records refer to each other by index until `plan_finish` makes the indexes addresses.
-@(private)
+// Uses dynamic arrays (not `map`) for temporary lookup tables so `plan_make` works on LIFO allocators like `mem.Stack`
+// (where `runtime.map_reserve_dynamic` fails with `.Invalid_Pointer` on growth) and reports duplicate keys deterministically.
+@(private = "file")
 Builder :: struct {
-	tag:     string,
-	options: Plan_Options,
-	records: [dynamic]Record,
-	meta:    [dynamic]Meta,
-	slots:   [dynamic]u32,
-	arms:    [dynamic]Arm,
-	strings: [dynamic]u8,
-	// The block of each type whose block was made, so a type that holds itself reads its own block.
-	blocks:  map[typeid]int,
-	// The `End` record of each struct block, by the block's first record, whose meta holds the struct's own data.
-	ends:    map[int]int,
-	err:     tape.Error,
+	tag:       string,
+	options:   Plan_Options,
+	allocator: runtime.Allocator,
+	records:   [dynamic]Record,
+	meta:      [dynamic]Meta,
+	slots:     [dynamic]u32,
+	arms:      [dynamic]Arm,
+	strings:   [dynamic]u8,
+	blocks:    [dynamic]Type_Block, // compiled block per typeid for recursive reuse
+	ends:      [dynamic]Struct_End, // `(block, end)` pair per compiled struct block
+	unions:    [dynamic]Union_Arms, // starting arm index per compiled union typeid
+	err:       tape.Error,
 	// The names of `strings`, as spans until `plan_finish` gives them their place.
-	spelled: [dynamic]Spelled,
+	spelled:   [dynamic]Spelled,
+	// Active wrapper/union `typeid`s during `classes_of` to break recursive pointer-union cycles.
+	visiting:  [dynamic]typeid,
 }
 
-// A name the plan spells itself, at `strings[lo:][:n]`, for meta `at`.
-@(private)
-Spelled :: struct {
-	at, lo, n: int,
+@(private = "file")
+Type_Block :: struct { type: typeid, at: int }
+@(private = "file")
+Struct_End :: struct { block, end: int }
+@(private = "file")
+Union_Arms :: struct { type: typeid, arms: u32 }
+@(private = "file")
+Spelled :: struct { at, lo, n: int }
+
+@(private = "file")
+b_push :: #force_inline proc(b: ^Builder, list: ^[dynamic]$T, x: T) -> bool {
+	if added, err := append(list, x); err != nil || added == 0 {
+		b.err = err if err != nil else .Out_Of_Memory
+		return false
+	}
+	return true
 }
 
-// Appends a block of `n` records and its `End`, each with a meta of its own, and returns its first record. `type`
-// records the block for its next use when it is not nil.
-@(private)
+@(private = "file")
+find_block :: proc(b: ^Builder, type: typeid) -> (int, bool) {
+	for e in b.blocks { if e.type == type { return e.at, true } }
+	return 0, false
+}
+
+@(private = "file")
+find_union :: proc(b: ^Builder, type: typeid) -> (u32, bool) {
+	for e in b.unions { if e.type == type { return e.arms, true } }
+	return 0, false
+}
+
+@(private = "file")
+find_end :: proc(b: ^Builder, block: int) -> int {
+	for e in b.ends { if e.block == block { return e.end } }
+	return 0
+}
+
+// Appends a block of `n` records and its `End`, each with a meta of its own, and returns its first record.
+// `root` occupies `[0, 1]`, so every container or wrapper block starts at `at >= 2` (never 0); `plan_finish` relies on
+// `r.first != nil` to distinguish block indices from leaf records. `type` records the block for reuse when non-nil.
+@(private = "file")
 plan_block :: proc(b: ^Builder, n: int, type: typeid) -> int {
 	at := len(b.records)
 	for _ in 0 ..= n {
-		if _, err := append(&b.records, Record{word = NO_KEY, meta = u32(len(b.meta))}); err != nil {
-			b.err = err
-			return at
-		}
-		if _, err := append(&b.meta, Meta{}); err != nil {
-			b.err = err
+		if !b_push(b, &b.records, Record{word = NO_KEY, meta = u32(len(b.meta))}) || !b_push(b, &b.meta, Meta{}) {
 			return at
 		}
 	}
 	if type != nil {
-		b.blocks[type] = at
+		b_push(b, &b.blocks, Type_Block{type, at})
 	}
 	return at
 }
 
 // Fills record `at` to read a value of type `ti`, named `name` as a struct's member.
-@(private)
+@(private = "file")
 fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 	if b.err != nil {
 		return
 	}
 	m := &b.meta[b.records[at].meta]
-	m.type, m.size, m.align, m.frees = ti.id, u32(ti.size), u32(ti.align), holds_block(ti)
+	m.type, m.size, m.align = ti.id, u32(ti.size), u32(ti.align)
+	if holds_block(ti) {
+		m.flags += {.Frees}
+	}
 	kind := Read_Kind.End
 	if ti.id == time.Time || ti.id == Raw {
 		b.records[at].kind = .Time if ti.id == time.Time else .Raw
@@ -276,7 +335,7 @@ fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 	case ^runtime.Type_Info_Integer:
 		kind = int_kind(base)
 	case ^runtime.Type_Info_Float:
-		if v.endianness == .Platform {
+		if v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big) {
 			kind = .F32 if base.size == 4 else .F64 if base.size == 8 else .End
 		}
 	case ^runtime.Type_Info_Boolean:
@@ -308,8 +367,11 @@ fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 		fill_map(b, at, ti, v)
 		return
 	case ^runtime.Type_Info_Enum:
-		if int_kind(v.base) != .End {
+		if k := int_kind(v.base); k != .End {
 			m.enum_info = v
+			if k <= .I64 {
+				m.flags += {.Signed}
+			}
 			kind = .Enum
 		}
 	case ^runtime.Type_Info_Bit_Set:
@@ -332,7 +394,7 @@ fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 }
 
 // Whether a value of `ti` may hold a block a read allocates, in it or in what it holds in place, which is no cycle.
-@(private)
+@(private = "file")
 holds_block :: proc(ti: ^runtime.Type_Info) -> bool {
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_String, ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Map, ^runtime.Type_Info_Pointer:
@@ -358,7 +420,7 @@ holds_block :: proc(ti: ^runtime.Type_Info) -> bool {
 }
 
 // The integer kind of `ti`, `End` for a type that is none the read takes.
-@(private)
+@(private = "file")
 int_kind :: proc(ti: ^runtime.Type_Info) -> Read_Kind {
 	base := runtime.type_info_base(ti)
 	if v, ok := base.variant.(^runtime.Type_Info_Integer); ok && (v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)) {
@@ -373,7 +435,7 @@ int_kind :: proc(ti: ^runtime.Type_Info) -> Read_Kind {
 }
 
 // Refuses the plan for a type no read takes, naming the member `name` that holds it, or the type.
-@(private)
+@(private = "file")
 refuse_type :: proc(b: ^Builder, name: string) {
 	if b.err == nil {
 		b.err = tape.Bad_Option{name if name != "" else "type"}
@@ -381,7 +443,7 @@ refuse_type :: proc(b: ^Builder, name: string) {
 }
 
 // Fills record `at` as a list `kind` of `count` elements of `elem`: its block holds the element's record.
-@(private)
+@(private = "file")
 fill_list :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info, count: int) {
 	if elem.size == 0 {
 		refuse_type(b, "")
@@ -390,20 +452,32 @@ fill_list :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind,
 	b.records[at].kind = kind
 	m := &b.meta[b.records[at].meta]
 	m.size, m.align, m.count = u32(elem.size), u32(elem.align), u32(count)
-	m.zeroed = !written_whole(elem)
-	block, made := b.blocks[ti.id]
+	if !written_whole(elem) {
+		m.flags += {.Zeroed}
+	}
+	block, made := find_block(b, ti.id)
 	if !made {
 		block = plan_block(b, 1, ti.id)
+		if b.err != nil {
+			return
+		}
 		b.records[block].stride = u32(elem.size)
 		fill(b, block, elem, "")
+		if b.err != nil {
+			return
+		}
 	}
 	b.records[at].first = (^Record)(uintptr(block + 1))
 }
 
 // Whether a read of a value of `ti` writes each of its bytes, so a list of them needs no zeroing.
-@(private)
+// `Raw` is excluded because container-valued `Raw` writes on close and may abort mid-container.
+@(private = "file")
 written_whole :: proc(ti: ^runtime.Type_Info) -> bool {
-	#partial switch v in runtime.type_info_base(ti).variant {
+	if ti.id == Raw {
+		return false
+	}
+	#partial switch _ in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_Integer, ^runtime.Type_Info_Float, ^runtime.Type_Info_Boolean, ^runtime.Type_Info_String, ^runtime.Type_Info_Enum, ^runtime.Type_Info_Slice:
 		return true
 	}
@@ -411,20 +485,26 @@ written_whole :: proc(ti: ^runtime.Type_Info) -> bool {
 }
 
 // Fills record `at` as a wrapper `kind` of `elem`: a pointer, or a `Maybe` whose tag follows its element.
-@(private)
+@(private = "file")
 fill_wrapper :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info) {
 	b.records[at].kind = kind
 	m := &b.meta[b.records[at].meta]
 	m.size, m.align = u32(elem.size), u32(elem.align)
-	block, made := b.blocks[ti.id]
+	block, made := find_block(b, ti.id)
 	if !made {
 		block = plan_block(b, 1, ti.id)
+		if b.err != nil {
+			return
+		}
 		fill(b, block, elem, "")
+		if b.err != nil {
+			return
+		}
 	}
 	b.records[at].first = (^Record)(uintptr(block + 1))
 }
 
-@(private)
+@(private = "file")
 fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Union) {
 	m := &b.meta[b.records[at].meta]
 	if len(v.variants) == 1 && !v.no_nil {
@@ -441,18 +521,35 @@ fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Typ
 	}
 	b.records[at].kind = .Union
 	m.tag, m.tag_size, m.count = u32(v.tag_offset), u8(v.tag_type.size), u32(len(v.variants))
-	// The arms are placed before the variants are filled, as a variant may hold a union whose arms come first.
+	if cached, ok := find_union(b, ti.id); ok {
+		m.arms = cached
+		return
+	}
+	// The arms are placed and cached before variants are filled, as a variant may reference this or another union.
 	first := len(b.arms)
 	m.arms = u32(first)
-	if err := resize(&b.arms, first + len(v.variants)); err != nil {
-		b.err = err
+	if err := resize(&b.arms, first + len(v.variants)); err != nil || len(b.arms) < first + len(v.variants) {
+		b.err = err if err != nil else .Out_Of_Memory
+		return
+	}
+	if !b_push(b, &b.unions, Union_Arms{ti.id, u32(first)}) {
 		return
 	}
 	taken: Classes
 	for variant, i in v.variants {
 		block := plan_block(b, 1, nil)
+		if b.err != nil {
+			return
+		}
 		fill(b, block, variant, "")
+		if b.err != nil {
+			return
+		}
+		clear(&b.visiting)
 		classes := classes_of(b, variant)
+		if b.err != nil {
+			return
+		}
 		if classes & taken != {} || classes == {} {
 			refuse_type(b, "")
 			return
@@ -464,8 +561,8 @@ fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Typ
 	}
 }
 
-// The classes of value a read of `ti` takes.
-@(private)
+// The classes of value a read of `ti` takes, tracking active wrapper/union ancestors in `b.visiting` to break cycles.
+@(private = "file")
 classes_of :: proc(b: ^Builder, ti: ^runtime.Type_Info) -> Classes {
 	if ti.id == time.Time {
 		return {.String}
@@ -491,18 +588,28 @@ classes_of :: proc(b: ^Builder, ti: ^runtime.Type_Info) -> Classes {
 	case ^runtime.Type_Info_Array, ^runtime.Type_Info_Enumerated_Array, ^runtime.Type_Info_Bit_Set:
 		return {.Array}
 	case ^runtime.Type_Info_Pointer:
-		return classes_of(b, v.elem) if v.elem != nil else {}
+		if v.elem == nil {
+			return {}
+		}
+		for seen in b.visiting { if seen == ti.id { return {} } }
+		if !b_push(b, &b.visiting, ti.id) { return {} }
+		defer pop(&b.visiting)
+		return classes_of(b, v.elem)
 	case ^runtime.Type_Info_Union:
+		for seen in b.visiting { if seen == ti.id { return {} } }
+		if !b_push(b, &b.visiting, ti.id) { return {} }
+		defer pop(&b.visiting)
 		c: Classes
 		for variant in v.variants {
 			c += classes_of(b, variant)
+			if b.err != nil { return {} }
 		}
 		return c
 	}
 	return {}
 }
 
-@(private)
+@(private = "file")
 fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Map) {
 	m := &b.meta[b.records[at].meta]
 	m.map_info = v.map_info
@@ -515,8 +622,11 @@ fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_
 	case ^runtime.Type_Info_Integer:
 		m.key_kind = int_kind(key)
 	case ^runtime.Type_Info_Enum:
-		if int_kind(k.base) != .End {
+		if ik := int_kind(k.base); ik != .End {
 			m.key_kind, m.enum_info = .Enum, k
+			if ik <= .I64 {
+				m.flags += {.Signed}
+			}
 		}
 	}
 	if m.key_kind == .End {
@@ -525,38 +635,58 @@ fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_
 	}
 	b.records[at].kind = .Map
 	m.size, m.align = u32(v.value.size), u32(v.value.align)
-	block, made := b.blocks[ti.id]
+	block, made := find_block(b, ti.id)
 	if !made {
 		block = plan_block(b, 1, ti.id)
+		if b.err != nil {
+			return
+		}
 		fill(b, block, v.value, "")
+		if b.err != nil {
+			return
+		}
 	}
 	b.records[at].first = (^Record)(uintptr(block + 1))
 }
 
-@(private)
+@(private = "file")
 fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Bit_Set) {
 	m := &b.meta[b.records[at].meta]
 	elem := runtime.type_info_base(v.elem)
 	#partial switch e in elem.variant {
 	case ^runtime.Type_Info_Enum:
 		m.enum_info = e
-		if b_int, ok := runtime.type_info_base(e.base).variant.(^runtime.Type_Info_Integer); ok {
-			m.signed = b_int.signed
+		if b_int, ok := runtime.type_info_base(e.base).variant.(^runtime.Type_Info_Integer); ok && b_int.signed {
+			m.flags += {.Signed}
 		}
 	case ^runtime.Type_Info_Integer:
-		m.signed = e.signed
+		if e.signed {
+			m.flags += {.Signed}
+		}
 	case ^runtime.Type_Info_Rune:
-		m.signed = true
+		m.flags += {.Signed}
 	case:
 		refuse_type(b, "")
 		return
 	}
 	b.records[at].kind = .Bit_Set
 	m.lower, m.count = v.lower, u32(v.upper - v.lower + 1)
-	elem_meta := m^
-	block, made := b.blocks[ti.id]
+	// Copy only bit-set metadata into the shared `Bit_Elem` record so struct-member flags (`Must`, `name`, `omit_*`) never leak.
+	elem_meta := Meta{
+		type      = m.type,
+		size      = m.size,
+		align     = m.align,
+		enum_info = m.enum_info,
+		lower     = m.lower,
+		count     = m.count,
+		flags     = m.flags & {.Signed},
+	}
+	block, made := find_block(b, ti.id)
 	if !made {
 		block = plan_block(b, 1, ti.id)
+		if b.err != nil {
+			return
+		}
 		b.records[block].kind = .Bit_Elem
 		b.meta[b.records[block].meta] = elem_meta
 	}
@@ -564,29 +694,34 @@ fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.T
 }
 
 // A member of a struct as its block reads it: its key, its Odin name, its type and its offset in the outermost struct.
-@(private)
+@(private = "file")
 Member :: struct {
-	name:     string,
-	field:    string,
-	type:     ^runtime.Type_Info,
-	offset:   uintptr,
-	required: bool,
-	omit_empty, omit_unset: bool,
-	spelled:  bool, // `name` is a span of `Builder.strings`, which `plan_finish` places
-	lo:       int,
+	name:       string,
+	field:      string,
+	type:       ^runtime.Type_Info,
+	offset:     uintptr,
+	lo:         int,
+	required:   bool,
+	omit_empty: bool,
+	omit_unset: bool,
+	spelled:    bool, // `name` is a span of `Builder.strings`, which `plan_finish` places
 }
 
 // Fills record `at` to read a struct. Each struct type has one block, whose `End` record's meta holds what a read of
 // the struct needs: its member count, its last `required` member and its member table. A record of a struct still
 // being filled, as a struct that holds itself through a pointer or a list, takes its kind in `plan_finish`.
-@(private)
+@(private = "file")
 fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Struct) {
 	b.records[at].kind = .Struct
-	if block, made := b.blocks[ti.id]; made {
+	if block, made := find_block(b, ti.id); made {
 		b.records[at].first = (^Record)(uintptr(block))
 		return
 	}
-	members: [dynamic]Member
+	members, merr := make([dynamic]Member, 0, int(v.field_count), b.allocator)
+	if merr != nil {
+		b.err = merr
+		return
+	}
 	defer delete(members)
 	gather_members(b, v, 0, &members)
 	if b.err != nil {
@@ -597,29 +732,36 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 		return
 	}
 	b.records[at].first = (^Record)(uintptr(block))
-	b.ends[block] = block + len(members)
+	if !b_push(b, &b.ends, Struct_End{block, block + len(members)}) {
+		return
+	}
 	end := &b.meta[b.records[block + len(members)].meta]
 	n := 4
 	for n < 2 * len(members) {
 		n *= 2
 	}
 	end.type, end.count, end.slots, end.slots_n = ti.id, u32(len(members)), u32(len(b.slots)), u32(n)
-	if err := resize(&b.slots, len(b.slots) + n); err != nil {
-		b.err = err
+	if err := resize(&b.slots, len(b.slots) + n); err != nil || len(b.slots) < int(end.slots) + n {
+		b.err = err if err != nil else .Out_Of_Memory
 		return
 	}
 	for &member, i in members {
 		r := block + i
 		m := &b.meta[b.records[r].meta]
-		m.must, m.field = member.required, member.field
-		m.omit_empty, m.omit_unset = member.omit_empty, member.omit_unset
+		m.field = member.field
 		if member.required {
+			m.flags += {.Must}
 			b.meta[b.records[block + len(members)].meta].required = u32(i + 1)
+		}
+		if member.omit_empty {
+			m.flags += {.Omit_Empty}
+		}
+		if member.omit_unset {
+			m.flags += {.Omit_Unset}
 		}
 		b.records[r].offset = u32(member.offset)
 		if member.spelled {
-			if _, err := append(&b.spelled, Spelled{int(b.records[r].meta), member.lo, len(member.name)}); err != nil {
-				b.err = err
+			if !b_push(b, &b.spelled, Spelled{int(b.records[r].meta), member.lo, len(member.name)}) {
 				return
 			}
 		} else {
@@ -632,15 +774,20 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 	}
 }
 
-
-// Appends the members of struct `v` at `base` to `out`, those of a `using` member in its place.
-@(private)
+// Appends the members of struct `v` at `base` to `out`, flattening plain `using` structs unless skipped with `"-"`.
+@(private = "file")
 gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr, out: ^[dynamic]Member) {
 	for i in 0 ..< int(v.field_count) {
 		name, tag, type, offset := v.names[i], v.tags[i], v.types[i], base + v.offsets[i]
 		if v.usings[i] {
-			if inner, ok := runtime.type_info_base(type).variant.(^runtime.Type_Info_Struct); ok {
+			if inner, ok := runtime.type_info_base(type).variant.(^runtime.Type_Info_Struct); ok && inner.soa_kind == .None && .raw_union not_in inner.flags && type.id != time.Time {
+				if is_skip_tag(b.tag, tag) {
+					continue
+				}
 				gather_members(b, inner, offset, out)
+				if b.err != nil {
+					return
+				}
 				continue
 			}
 		}
@@ -657,33 +804,41 @@ gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr,
 		if t.skip {
 			continue
 		}
-		member := Member{name = t.name, field = name, type = type, offset = offset, required = t.required, omit_empty = t.omit_empty, omit_unset = t.omit_unset, spelled = t.spelled, lo = t.lo}
-		if _, err := append(out, member); err != nil {
-			b.err = err
+		member := Member{name = t.name, field = name, type = type, offset = offset, lo = t.lo, required = t.required, omit_empty = t.omit_empty, omit_unset = t.omit_unset, spelled = t.spelled}
+		if !b_push(b, out, member) {
 			return
 		}
 	}
 }
 
-// A member's tag as a plan reads it.
-@(private)
+@(private = "file")
+is_skip_tag :: proc "contextless" (tag_key, tag: string) -> bool {
+	value, found := tag_lookup(tag, tag_key)
+	if !found && tag_key != SHARED_TAG {
+		value, found = tag_lookup(tag, SHARED_TAG)
+	}
+	return found && value == "-"
+}
+
+@(private = "file")
 Member_Tag :: struct {
-	name:     string,
-	spelled:  bool, // `name` is `Builder.strings[lo:][:len(name)]`
-	lo:       int,
-	skip:     bool,
-	required: bool,
-	omit_empty, omit_unset: bool,
+	name:       string,
+	lo:         int,
+	spelled:    bool, // `name` is `Builder.strings[lo:][:len(name)]`
+	skip:       bool,
+	required:   bool,
+	omit_empty: bool,
+	omit_unset: bool,
 }
 
 // Reads the tag of member `name`: the value under the plan's tag key, or else under `stury`, is `name,flag,flag`, or `-`
 // to leave the member out. An empty name keeps the member's own, renamed by `Plan_Options.rename`. In the name a
 // backslash makes the byte after it literal. The flags are `required`, and `omitempty` and `omitunset`, which only a
-// write reads. False for any other flag.
-@(private)
+// write reads. False for any other flag (or OOM, with `b.err` set).
+@(private = "file")
 member_tag :: proc(b: ^Builder, name, tag: string) -> (t: Member_Tag, ok: bool) {
 	value, found := tag_lookup(tag, b.tag)
-	if !found {
+	if !found && b.tag != SHARED_TAG {
 		value, found = tag_lookup(tag, SHARED_TAG)
 	}
 	if found && value == "-" {
@@ -706,13 +861,18 @@ member_tag :: proc(b: ^Builder, name, tag: string) -> (t: Member_Tag, ok: bool) 
 				if value[k] == '\\' && k + 1 < i {
 					k += 1
 				}
-				append(&b.strings, value[k])
+				if !b_push(b, &b.strings, value[k]) {
+					return {}, false
+				}
 			}
 			t.name = string(b.strings[t.lo:])
 		}
 	} else if b.options.rename != .None {
 		t.lo, t.spelled = len(b.strings), true
-		renamed(b, name)
+		if err := rename_member(&b.strings, name, b.options.rename); err != nil {
+			b.err = err
+			return {}, false
+		}
 		t.name = string(b.strings[t.lo:])
 	} else {
 		t.name = name
@@ -744,7 +904,7 @@ tag_lookup :: proc "contextless" (tag, key: string) -> (string, bool) {
 	t := tag
 	for len(t) > 0 {
 		i := 0
-		for i < len(t) && t[i] == ' ' {
+		for i < len(t) && t[i] <= ' ' {
 			i += 1
 		}
 		t = t[i:]
@@ -775,19 +935,22 @@ tag_lookup :: proc "contextless" (tag, key: string) -> (string, bool) {
 	return "", false
 }
 
-// Appends `name` to `Builder.strings` as `Plan_Options.rename` spells it. A name splits into words at each `_` and before
-// each upper case letter that follows a lower case one.
-@(private)
-renamed :: proc(b: ^Builder, name: string) {
+// Appends `name` to `out` spelled according to `style`. A name splits into words at each `_` and before each uppercase
+// letter that follows a lowercase one.
+rename_member :: proc(out: ^[dynamic]u8, name: string, style: Rename) -> runtime.Allocator_Error {
+	if style == .None {
+		_, err := append(out, ..transmute([]u8)name)
+		return err
+	}
 	first := true
 	upper_next := false
 	for i := 0; i < len(name); i += 1 {
 		c := name[i]
 		if c == '_' {
 			upper_next = !first
-			if b.options.rename == .Kebab || b.options.rename == .Snake || b.options.rename == .Screaming {
+			if style == .Kebab || style == .Snake || style == .Screaming {
 				if !first {
-					append(&b.strings, '-' if b.options.rename == .Kebab else '_')
+					append(out, u8('-') if style == .Kebab else u8('_')) or_return
 				}
 				upper_next = false
 			}
@@ -795,16 +958,19 @@ renamed :: proc(b: ^Builder, name: string) {
 		}
 		word_start := i > 0 && is_upper(c) && is_lower(name[i - 1])
 		if word_start {
-			switch b.options.rename {
-			case .Kebab: append(&b.strings, '-')
-			case .Snake, .Screaming: append(&b.strings, '_')
-			case .Camel, .Pascal: upper_next = true
+			switch style {
+			case .Kebab:
+				append(out, u8('-')) or_return
+			case .Snake, .Screaming:
+				append(out, u8('_')) or_return
+			case .Camel, .Pascal:
+				upper_next = true
 			case .None:
 			}
 		}
-		switch b.options.rename {
+		switch style {
 		case .Camel:
-			c = to_upper(c) if upper_next else to_lower(c) if first || !word_start && !upper_next else c
+			c = to_upper(c) if upper_next else to_lower(c)
 		case .Pascal:
 			c = to_upper(c) if upper_next || first else to_lower(c)
 		case .Kebab, .Snake:
@@ -813,114 +979,97 @@ renamed :: proc(b: ^Builder, name: string) {
 			c = to_upper(c)
 		case .None:
 		}
-		append(&b.strings, c)
+		append(out, c) or_return
 		first, upper_next = false, false
 	}
+	return nil
 }
 
-@(private)
+@(private = "file")
 is_upper :: #force_inline proc "contextless" (c: u8) -> bool {return c >= 'A' && c <= 'Z'}
-@(private)
+@(private = "file")
 is_lower :: #force_inline proc "contextless" (c: u8) -> bool {return c >= 'a' && c <= 'z'}
-@(private)
+@(private = "file")
 to_upper :: #force_inline proc "contextless" (c: u8) -> u8 {return c - 32 if is_lower(c) else c}
-@(private)
+@(private = "file")
 to_lower :: #force_inline proc "contextless" (c: u8) -> u8 {return c + 32 if is_upper(c) else c}
 
-// Moves the builder's lists into `p`, places the names the plan spells, gives each member record its key and solo pair,
-// each struct record its struct's data and each struct its member table, and turns the records' block indexes into
-// addresses. A member's solo pair is the `b` of a read whose keys all take the member table, as under `.First` once
-// keys come out of order.
-@(private)
+// Validates member uniqueness, builds struct hash tables and expected keys, pre-encodes JSON `"name":` keys when
+// `b.tag == "json"`, appends solo pairs for out-of-order key matching, shrinks buffers into `p`, and resolves block
+// indices into record pointers.
+@(private = "file")
 plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
-	for block, end in b.ends {
-		for k in 0 ..< int(b.meta[b.records[end].meta].count) {
-			b.meta[b.records[block + k].meta].solo = u32(len(b.records) + 1)
-			if _, err := append(&b.records, b.records[block + k], Record{word = NO_KEY, meta = b.records[end].meta}); err != nil {
-				return err
-			}
-		}
-	}
-	// Pre-encode clean ASCII, non-omittable struct member keys as `"name":` into `b.strings` for fast JSON marshaling.
-	// Reserve upfront so `b.strings` does not move while `b.spelled` spans are read from it.
-	extra := 0
-	for block, end in b.ends {
-		count := int(b.meta[b.records[end].meta].count)
-		for k in 0 ..< count {
-			m := &b.meta[b.records[block + k].meta]
-			if !m.omit_empty && !m.omit_unset {
-				extra += len(m.name) + 3
-			}
-		}
-	}
 	for s in b.spelled {
-		extra += s.n
+		b.meta[s.at].name = string(b.strings[s.lo:][:s.n])
 	}
-	if extra > 0 {
-		if err := reserve(&b.strings, len(b.strings) + extra + 16); err != nil {
-			return err
-		}
-		for s in b.spelled {
-			b.meta[s.at].name = string(b.strings[s.lo:][:s.n])
-		}
-		any_key := false
-		for block, end in b.ends {
-			count := int(b.meta[b.records[end].meta].count)
-			for k in 0 ..< count {
-				member := &b.records[block + k]
-				m := &b.meta[member.meta]
-				name := m.name
-				if !m.omit_empty && !m.omit_unset && len(name) + 3 <= int(max(u8)) && len(b.strings) <= int(max(u16)) && is_clean_ascii_key(name) {
-					off := len(b.strings)
-					append(&b.strings, '"')
-					append(&b.strings, ..transmute([]u8)name)
-					append(&b.strings, '"', ':')
-					member.key_size = u8(len(name) + 3)
-					member.key_off = u16(off)
-					any_key = true
-				}
-			}
-		}
-		if any_key {
-			pad: [16]u8
-			append(&b.strings, ..pad[:])
-		}
-	}
-	shrink(&b.records)
-	shrink(&b.meta)
-	shrink(&b.strings)
-	p.records, p.meta, p.slots, p.arms, p.strings = b.records[:], b.meta[:], b.slots[:], b.arms[:], b.strings[:]
-	for s in b.spelled {
-		p.meta[s.at].name = string(p.strings[s.lo:][:s.n])
-	}
-	for block, end in b.ends {
-		m := &p.meta[p.records[end].meta]
-		table := p.slots[m.slots:][:m.slots_n]
+	for se in b.ends {
+		block, end := se.block, se.end
+		m := &b.meta[b.records[end].meta]
+		table := b.slots[m.slots:][:m.slots_n]
 		len_mask := u64(0)
 		unspelled := false
+		has_omit := false
 		for k in 0 ..< int(m.count) {
-			member := &p.records[block + k]
-			name := p.meta[member.meta].name
-			key_of(member, name)
+			member := &b.records[block + k]
+			mm := &b.meta[member.meta]
+			name := mm.name
+			member.expected = hook.expected_key(name)
 			len_mask |= u64(1) << min(u64(len(name)), 63)
 			unspelled = unspelled || member.word == NO_KEY
+			if mm.flags & {.Omit_Empty, .Omit_Unset} != {} {
+				has_omit = true
+			}
 			at := tape.text_hash(transmute([]u8)name) & (m.slots_n - 1)
 			for table[at] != 0 {
-				if p.meta[p.records[block + int(table[at]) - 1].meta].name == name {
-					return tape.Bad_Option{p.meta[member.meta].field}
+				if b.meta[b.records[block + int(table[at]) - 1].meta].name == name {
+					return tape.Bad_Option{mm.field}
 				}
 				at = (at + 1) & (m.slots_n - 1)
 			}
 			table[at] = u32(k + 1)
 		}
 		m.len_mask = len_mask
-		m.unspelled = unspelled
+		if unspelled {
+			m.flags += {.Unspelled}
+		}
+		if has_omit {
+			m.flags += {.Has_Omit}
+		}
+	}
+	if b.tag == "json" {
+		if err := preencode_json_keys(b); err != nil {
+			return err
+		}
+	}
+	for se in b.ends {
+		block, end := se.block, se.end
+		for k in 0 ..< int(b.meta[b.records[end].meta].count) {
+			b.meta[b.records[block + k].meta].solo = u32(len(b.records) + 1)
+			if added, err := append(&b.records, b.records[block + k], Record{word = NO_KEY, meta = b.records[end].meta}); err != nil || added < 2 {
+				return err if err != nil else .Out_Of_Memory
+			}
+		}
+	}
+	shrink(&b.records)
+	shrink(&b.meta)
+	shrink(&b.slots)
+	shrink(&b.arms)
+	shrink(&b.strings)
+	p.records, p.meta, p.slots, p.arms, p.strings = b.records[:], b.meta[:], b.slots[:], b.arms[:], b.strings[:]
+	for s in b.spelled {
+		p.meta[s.at].name = string(p.strings[s.lo:][:s.n])
 	}
 	for &r in p.records {
 		if r.kind == .Struct {
-			end := p.meta[p.records[b.ends[int(uintptr(r.first))]].meta]
+			end := p.meta[p.records[find_end(b, int(uintptr(r.first)))].meta]
 			m := &p.meta[r.meta]
-			m.count, m.required, m.slots, m.slots_n, m.len_mask, m.unspelled = end.count, end.required, end.slots, end.slots_n, end.len_mask, end.unspelled
+			m.count, m.required, m.slots, m.slots_n, m.len_mask = end.count, end.required, end.slots, end.slots_n, end.len_mask
+			if .Unspelled in end.flags {
+				m.flags += {.Unspelled}
+			}
+			if .Has_Omit in end.flags {
+				m.flags += {.Has_Omit}
+			}
 			r.kind = .Required if end.required > 0 else .Struct
 		}
 		if r.first != nil {
@@ -930,8 +1079,58 @@ plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
 	return nil
 }
 
+// Pre-encodes clean ASCII, non-omittable struct member keys as `"name":` into `b.strings` for fast JSON marshaling,
+// reserving upfront so `b.strings` does not move while `b.spelled` spans are read from it.
+@(private = "file")
+preencode_json_keys :: proc(b: ^Builder) -> runtime.Allocator_Error {
+	extra := 0
+	for se in b.ends {
+		block, end := se.block, se.end
+		count := int(b.meta[b.records[end].meta].count)
+		for k in 0 ..< count {
+			m := &b.meta[b.records[block + k].meta]
+			if m.flags & {.Omit_Empty, .Omit_Unset} == {} {
+				extra += len(m.name) + 3
+			}
+		}
+	}
+	if extra == 0 {
+		return nil
+	}
+	want := len(b.strings) + extra + 16
+	if err := reserve(&b.strings, want); err != nil || cap(b.strings) < want {
+		return err if err != nil else .Out_Of_Memory
+	}
+	for s in b.spelled {
+		b.meta[s.at].name = string(b.strings[s.lo:][:s.n])
+	}
+	any_key := false
+	for se in b.ends {
+		block, end := se.block, se.end
+		count := int(b.meta[b.records[end].meta].count)
+		for k in 0 ..< count {
+			member := &b.records[block + k]
+			m := &b.meta[member.meta]
+			name := m.name
+			if m.flags & {.Omit_Empty, .Omit_Unset} == {} && len(name) + 3 <= int(max(u8)) && len(b.strings) <= int(max(u16)) && is_clean_ascii_key(name) {
+				off := len(b.strings)
+				append(&b.strings, u8('"')) or_return
+				append(&b.strings, ..transmute([]u8)name) or_return
+				append(&b.strings, u8('"'), u8(':')) or_return
+				member.key_size = u8(len(name) + 3)
+				member.key_off = u16(off)
+				any_key = true
+			}
+		}
+	}
+	if any_key {
+		pad: [16]u8
+		append(&b.strings, ..pad[:]) or_return
+	}
+	return nil
+}
+
 // Whether every byte of `name` is printable ASCII that needs no JSON escape (identical in UTF-8 and `\u`-escaped ASCII modes).
-@(private)
 is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
 	for c in transmute([]u8)name {
 		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
@@ -941,16 +1140,32 @@ is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
 	return true
 }
 
-// Sets the key fields of member record `r` named `name`. A name with a byte a JSON string escapes is no key a token
-// spells with nothing to decode, so it has `NO_KEY` and its member is found by its name alone, and a walk that matches
-// an expected key by its bytes never takes an escape for it.
+// Reads the `size` bytes at `at` as an unsigned integer.
 @(private)
-key_of :: proc "contextless" (r: ^Record, name: string) {
-	k := hook.expected_key(name)
-	r.word, r.head, r.tail = k.word, k.head, k.tail
+read_size :: #force_inline proc "contextless" (at: uintptr, size: int) -> u64 {
+	switch size {
+	case 1: return u64((^u8)(at)^)
+	case 2: return u64((^u16)(at)^)
+	case 4: return u64((^u32)(at)^)
+	case 8: return (^u64)(at)^
+	}
+	return 0
 }
 
-// The integer bounds of the integer kinds, by kind.
+// Writes the low `size` bytes of `v` at `at`.
+@(private)
+write_size :: #force_inline proc "contextless" (at: uintptr, v: u64, size: int) {
+	switch size {
+	case 1: (^u8)(at)^ = u8(v)
+	case 2: (^u16)(at)^ = u16(v)
+	case 4: (^u32)(at)^ = u32(v)
+	case 8: (^u64)(at)^ = v
+	}
+}
+
+// The integer bounds of the integer kinds, indexed by `Read_Kind`.
+// `INT_HI[.U64]` is `max(i64)` rather than `max(u64)` because `INT_HI` is only indexed on signed `n.kind == .Int`;
+// values in `max(i64)+1 ..= max(u64)` arrive as `n.kind == .Uint` and route through `number_cold` -> `store_integer`.
 @(private, rodata)
 INT_LO := #partial [Read_Kind]i64 {
 	.I8 = i64(min(i8)), .I16 = i64(min(i16)), .I32 = i64(min(i32)), .I64 = min(i64),

@@ -34,18 +34,7 @@ commit :: proc(
 	err: Edit_Error,
 ) {
 	resolved := resolve_edit_spec(ov, spec, opts)
-	ctx := Json_Edit_Ctx{spec = resolved}
-	bspec := edit.Bracket_Spec {
-		target          = as(resolved),
-		allows_comments = resolved != .Json,
-		trailing_comma  = resolved == .Json5,
-		comment         = {line = "//", open = "/*", close = "*/"},
-		spell_value     = json_spell_value,
-		spell_key       = json_spell_key,
-		validate        = json_edit_validate,
-		data            = &ctx,
-	}
-	return edit.commit_bracket(ov, &bspec, opts, allocator)
+	return commit_json(ov, resolved, opts, allocator)
 }
 
 commit_as :: proc(
@@ -74,10 +63,9 @@ commit_document :: proc(
 ) {
 	resolved := resolve_edit_spec(ov, spec, opts)
 	r := commit(ov, resolved, opts, allocator) or_return
-	ctx := Json_Edit_Ctx{spec = resolved}
 	eff_opts := opts
 	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, json_walk_fragment_cb, &ctx, json_full_build_cb, &ctx, allocator)
+	d, serr := edit.splice_document(ov.base, &r, eff_opts, json_walk_fragment_cb, &resolved, json_full_build_cb, &resolved, allocator)
 	if serr != nil {
 		edit.destroy_commit_result(&r)
 		return {}, {}, serr
@@ -125,11 +113,6 @@ walk_fragment :: proc(
 }
 
 @(private = "file")
-Json_Edit_Ctx :: struct {
-	spec: Spec,
-}
-
-@(private = "file")
 resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> Spec {
 	json_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
 		if f != nil && f.id >= tape.FORMAT_ID_JSON && f.id <= tape.FORMAT_ID_JSON + 2 {
@@ -157,31 +140,27 @@ json_walk_fragment_cb :: proc(
 	ctx: edit.Fragment_Context,
 	allocator: runtime.Allocator,
 ) -> (edit.Fragment_Tape, tape.Error) {
-	jc := (^Json_Edit_Ctx)(data)
-	return walk_fragment(src, range, ctx, jc.spec, allocator)
+	return walk_fragment(src, range, ctx, (^Spec)(data)^, allocator)
 }
 
 @(private = "file")
 json_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	jc := (^Json_Edit_Ctx)(data)
-	return build(src, jc.spec, {}, allocator)
+	return build(src, (^Spec)(data)^, {}, allocator)
 }
 
-@(private = "file")
+@(private)
 json_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	jc := (^Json_Edit_Ctx)(data)
-	return validate(src, jc.spec, {}, allocator)
+	return validate(src, (^Spec)(data)^, {}, allocator)
 }
 
-@(private = "file")
-json_spell_key :: proc(data: rawptr, key: string, out: ^[dynamic]u8, quote: u8) -> edit.Error {
-	jc := (^Json_Edit_Ctx)(data)
-	if jc.spec == .Json5 && quote == 0 && json5_ident(key) {
-		append(out, key)
+@(private)
+json_spell_key :: proc(spec: Spec, key: string, out: ^[dynamic]u8, quote: u8) -> edit.Error {
+	if spec == .Json5 && quote == 0 && json5_ident(key) {
+		append(out, key) or_return
 		return nil
 	}
-	q := u8('\'') if (jc.spec == .Json5 && quote == '\'') else u8('"')
-	edit.append_quoted_escaped(out, key, q)
+	q := u8('\'') if (spec == .Json5 && quote == '\'') else u8('"')
+	edit.append_quoted_escaped(out, key, q) or_return
 	return nil
 }
 
@@ -199,10 +178,10 @@ json5_ident :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-// Reuses `json.write` via `edit.materialize_subtree` — zero duplicate JSON tree/scalar/base64 serializer!
-@(private = "file")
+// Reuses `json.write` via `edit.materialize_subtree` — zero duplicate JSON tree/scalar/base64 serializer.
+@(private)
 json_spell_value :: proc(
-	data: rawptr,
+	spec: Spec,
 	ov: ^Overlay,
 	h: Handle,
 	out: ^[dynamic]u8,
@@ -211,42 +190,40 @@ json_spell_value :: proc(
 	eol: string,
 	style: string,
 ) -> edit.Error {
-	jc := (^Json_Edit_Ctx)(data)
 	if n, ok := edit.get_node(ov, h); ok {
 		if n.state == .Replaced && n.val.kind == .Raw {
-			append(out, n.val.text)
+			append(out, n.val.text) or_return
 			return nil
 		}
 		if n.state == .Replaced && n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && len(n.facts) == 0 {
 			bf := ov.base.format
-			same_compat := bf != nil && (bf.id == tape.FORMAT_ID_JSON || bf == as(jc.spec))
+			same_compat := bf != nil && (bf.id == tape.FORMAT_ID_JSON || bf == as(spec))
 			if same_compat {
 				if blo, bhi, bok := edit.node_byte_span(ov.base, n.val.base_ref); bok && bhi <= u64(len(ov.base.src)) {
 					if raw := ov.base.src[blo:bhi]; kernel.index_byte(raw, '\n') < 0 {
-						append(out, ..raw)
+						append(out, ..raw) or_return
 						return nil
 					}
 				}
 			}
 		}
 		// JSON5 single-quoted string override on a replaced or base string scalar.
-		if jc.spec == .Json5 && style == "single" {
+		if spec == .Json5 && style == "single" {
 			if n.state == .Replaced && n.val.kind == .String {
-				edit.append_quoted_escaped(out, n.val.text, '\'')
+				edit.append_quoted_escaped(out, n.val.text, '\'') or_return
 				return nil
 			}
 			if n.base != tape.NO_NODE && (ov.base.nodes[n.base].kind == .String || ov.base.nodes[n.base].kind == .Plain) {
-				tk := edit.decode_node_text_tmp(ov.base, n.base, ov.allocator)
+				tk := edit.decode_node_text_tmp(ov.base, n.base, ov.allocator) or_return
 				defer edit.free_tmp_text(tk, ov.allocator)
-				edit.append_quoted_escaped(out, tk.text, '\'')
+				edit.append_quoted_escaped(out, tk.text, '\'') or_return
 				return nil
 			}
 		}
 	}
 
 	tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {
-		dedup_keys        = true,
-		include_root_foot = jc.spec != .Json,
+		flags = {.Dedup_Keys, .Include_Root_Foot} if spec != .Json else {.Dedup_Keys},
 	}, ov.allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
 
@@ -258,7 +235,7 @@ json_spell_value :: proc(
 			wopts.indent = u8(min(len(unit), 255))
 		}
 	}
-	encoded, _, werr := write(&tmp_doc, jc.spec, wopts, ov.allocator)
+	encoded, _, werr := write(&tmp_doc, spec, wopts, ov.allocator)
 	if werr != nil {
 		#partial switch e in werr {
 		case runtime.Allocator_Error:
@@ -272,18 +249,18 @@ json_spell_value :: proc(
 
 	// Re-indent continuation lines by `indent` and normalize line endings to `eol` when multiline.
 	if len(indent) == 0 && eol == "\n" {
-		append(out, ..encoded)
+		append(out, ..encoded) or_return
 		return nil
 	}
 	start := 0
 	for i := 0; i < len(encoded); i += 1 {
 		if encoded[i] == '\n' {
-			append(out, ..encoded[start:i])
-			append(out, eol)
-			append(out, indent)
+			append(out, ..encoded[start:i]) or_return
+			append(out, eol) or_return
+			append(out, indent) or_return
 			start = i + 1
 		}
 	}
-	append(out, ..encoded[start:])
+	append(out, ..encoded[start:]) or_return
 	return nil
 }

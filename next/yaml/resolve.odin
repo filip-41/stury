@@ -1,5 +1,6 @@
 package yaml
 
+import "base:intrinsics"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -18,13 +19,16 @@ Class :: enum u8 {
 	Nan,
 }
 
+// Lead-byte class for Core Schema plain scalar resolution:
+// 0 = always string, 1 = keyword lead (null/true/false), 2 = '~' (null if len 1), 3 = number/.inf/.nan.
 @(private, rodata)
-RESOLVABLE_LEAD := [256]bool {
-	'0' ..= '9' = true,
-	'+' = true, '-' = true, '.' = true, '~' = true,
-	'n' = true, 'N' = true,
-	't' = true, 'T' = true,
-	'f' = true, 'F' = true,
+RESOLVABLE_LEAD := [256]u8 {
+	'n' = 1, 'N' = 1,
+	't' = 1, 'T' = 1,
+	'f' = 1, 'F' = 1,
+	'~' = 2,
+	'0' ..= '9' = 3,
+	'+' = 3, '-' = 3, '.' = 3,
 }
 
 @(private)
@@ -33,17 +37,80 @@ classify :: proc "contextless" (text: []u8) -> Class {
 	return class
 }
 
-@(private = "file")
-word_class :: #force_inline proc "contextless" (text: []u8) -> Class {
-	if len(text) < 3 || len(text) > 5 { return .Text }
-	switch string(text) {
-	case "null", "Null", "NULL":                                         return .Null
-	case "true", "True", "TRUE":                                         return .True
-	case "false", "False", "FALSE":                                      return .False
-	case ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF": return .Inf
-	case ".nan", ".NaN", ".NAN":                                         return .Nan
+@(private)
+word_class_alpha :: #force_inline proc "contextless" (text: []u8) -> Class #no_bounds_check {
+	n := len(text)
+	if n == 4 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		switch w {
+		case 0x6c6c756e, 0x6c6c754e, 0x4c4c554e: return .Null // "null", "Null", "NULL"
+		case 0x65757274, 0x65757254, 0x45555254: return .True // "true", "True", "TRUE"
+		}
+		return .Text
+	}
+	if n == 5 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		last := text[4]
+		if (w == 0x736c6166 || w == 0x736c6146) && last == 'e' || w == 0x534c4146 && last == 'E' {
+			return .False // "false", "False", "FALSE"
+		}
 	}
 	return .Text
+}
+
+@(private = "file")
+word_class_sign :: #force_inline proc "contextless" (text: []u8) -> Class #no_bounds_check {
+	n := len(text)
+	if n == 4 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		switch w {
+		case 0x666e692e, 0x666e492e, 0x464e492e: return .Inf // ".inf", ".Inf", ".INF"
+		case 0x6e616e2e, 0x4e614e2e, 0x4e414e2e: return .Nan // ".nan", ".NaN", ".NAN"
+		}
+		return .Text
+	}
+	if n == 5 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		last := text[4]
+		switch w {
+		case 0x6e692e2b, 0x6e492e2b, 0x6e692e2d, 0x6e492e2d:
+			if last == 'f' { return .Inf } // "+.inf", "+.Inf", "-.inf", "-.Inf"
+		case 0x4e492e2b, 0x4e492e2d:
+			if last == 'F' { return .Inf } // "+.INF", "-.INF"
+		}
+	}
+	return .Text
+}
+
+@(private)
+resolve_plain_number :: #force_no_inline proc "contextless" (text: []u8, orig_spelling: u16) -> (tape.Kind, u16) #no_bounds_check {
+	n := len(text)
+	b0 := text[0]
+	if b0 >= '0' && b0 <= '9' {
+		if n > 2 && b0 == '0' {
+			if text[1] == 'x' {
+				if all_digits(text[2:], 16) { return .Number, u16(Number_Spelling.Hex) }
+				return .String, orig_spelling
+			}
+			if text[1] == 'o' {
+				if all_digits(text[2:], 8) { return .Number, u16(Number_Spelling.Octal) }
+				return .String, orig_spelling
+			}
+		}
+	} else {
+		if w := word_class_sign(text); w != .Text {
+			return .Number, u16(Number_Spelling.Inf if w == .Inf else Number_Spelling.Nan)
+		}
+	}
+	d := scan_decimal(text)
+	if !d.ok { return .String, orig_spelling }
+	has_point := d.has_dot && d.frac_digits == 0
+	strict := !d.has_plus && d.int_digits > 0 && !(d.int_digits > 1 && text[d.int_start] == '0') && !has_point
+	nk := Number_Spelling.Plain if strict else .Decimal
+	sp := tape.number_spelling(u16(nk), u64(d.int_digits), u64(d.frac_digits))
+	if d.has_e { sp |= tape.NUMBER_EXP }
+	if has_point { sp |= tape.NUMBER_POINT }
+	return .Number, sp
 }
 
 @(private = "file")
@@ -96,9 +163,9 @@ classify_number_lexical :: proc "contextless" (text: []u8) -> (class: Class, int
 			if text[1] == 'o' { return .Octal if all_digits(text[2:], 8) else .Text, false, false, 0, 0, false, false }
 		}
 	case '~':                         return .Null if n == 1 else .Text, false, false, 0, 0, false, false
-	case 'n', 'N', 't', 'T', 'f', 'F': return word_class(text), false, false, 0, 0, false, false
+	case 'n', 'N', 't', 'T', 'f', 'F': return word_class_alpha(text), false, false, 0, 0, false, false
 	case '+', '-', '.':
-		if w := word_class(text); w != .Text { return w, false, false, 0, 0, false, false }
+		if w := word_class_sign(text); w != .Text { return w, false, false, 0, 0, false, false }
 	case:
 		return .Text, false, false, 0, 0, false, false
 	}
@@ -108,6 +175,33 @@ classify_number_lexical :: proc "contextless" (text: []u8) -> (class: Class, int
 	has_point = d.has_dot && d.frac_digits == 0
 	strict = !d.has_plus && d.int_digits > 0 && !(d.int_digits > 1 && text[d.int_start] == '0') && !has_point
 	return .Decimal, integer, strict, u64(d.int_digits), u64(d.frac_digits), d.has_e, has_point
+}
+
+@(private)
+resolve_plain_json :: #force_no_inline proc "contextless" (text: []u8, orig_spelling: u16) -> (tape.Kind, u16) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return .String, orig_spelling }
+	switch text[0] {
+	case 'n':
+		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x6c6c756e { return .Null, orig_spelling }
+		return .String, orig_spelling
+	case 't':
+		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x65757274 { return .True, orig_spelling }
+		return .String, orig_spelling
+	case 'f':
+		if n == 5 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x736c6166 && text[4] == 'e' { return .False, orig_spelling }
+		return .String, orig_spelling
+	case '-', '0' ..= '9':
+	case:
+		return .String, orig_spelling
+	}
+	d := scan_decimal(text)
+	if !d.ok || d.has_plus || d.int_digits == 0 || (d.int_digits > 1 && text[d.int_start] == '0') || (d.has_dot && d.frac_digits == 0) {
+		return .String, orig_spelling
+	}
+	sp := tape.number_spelling(u16(Number_Spelling.Plain), u64(d.int_digits), u64(d.frac_digits))
+	if d.has_e { sp |= tape.NUMBER_EXP }
+	return .Number, sp
 }
 
 @(private)
@@ -235,28 +329,6 @@ holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool
 	case .Binary:     return false
 	}
 	return false
-}
-
-@(private)
-base64_valid :: proc "contextless" (text: []u8) -> (decoded_len: int, ok: bool) #no_bounds_check {
-	quad, pad := 0, 0
-	for b in text {
-		switch b {
-		case ' ', '\t', '\n', '\r':
-			continue
-		case '=':
-			if pad >= 2 || quad < 2 { return 0, false }
-			pad += 1; quad += 1
-			if quad == 4 { decoded_len += 3 - pad; quad = 0 }
-		case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '+', '/':
-			if pad != 0 { return 0, false }
-			quad += 1
-			if quad == 4 { decoded_len += 3; quad = 0 }
-		case:
-			return 0, false
-		}
-	}
-	return decoded_len, quad == 0
 }
 
 @(private)

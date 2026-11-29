@@ -16,11 +16,6 @@ Piece :: struct {
 }
 
 @(private)
-piece_free :: proc(p: ^tape.Pieces) {
-	build.binary_piece_free(p, Piece)
-}
-
-@(private)
 short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), at, d, top: u64, passing: bool) -> hook.Walk_Result {
 	when .Windows in C {
 		if w.piece[0] != nil && w.piece[0].more {
@@ -90,7 +85,7 @@ piece_track :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), s: 
 		}
 		return hook.piece_track_container(w.ctx, &s.state, &s.refused, t)
 	}
-	return build.binary_piece_track_scalar(&s.state, t)
+	return hook.piece_track_scalar(&s.state, t)
 }
 
 @(private)
@@ -102,7 +97,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	keep_fn :: proc "contextless" (s: ^Piece, to: u64) -> u64 {
 		return to if s.holding || s.ended else s.cut.i
 	}
-	return build.binary_piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), Piece, piece_free, walk_fn, keep_fn)
+	return build.binary_piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), Piece, walk_fn, keep_fn)
 }
 
 @(private)
@@ -111,7 +106,7 @@ piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, re
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	stack: [WALK_LEVELS]Level = ---
 	w: Walk(S, H, true, C | WINDOWS)
-	walk_init(&w, src, h, raw_data(stack[:]), min(build.read_depth(opts), MAX_LEVELS), WALK_LEVELS, opts)
+	walk_init(&w, src, h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), WALK_LEVELS, opts)
 	w.allocator, w.ctx, w.steps, w.piece = allocator, ctx, {s.steps}, {s}
 	inner, ok := build.binary_piece_load_frames(&w, &s.base)
 	if !ok {
@@ -131,7 +126,7 @@ piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, re
 		none: hook.Regs
 		r = run((^Walk(S, hook.No_Hooks, true, hook.NO_HOOKS_CAPS | WINDOWS))(&w), cut.i, cut.d, cut.top, &none, hook.no_hook)
 	case .Skip, .Pass:
-		r = judge_item(&w, cut.i, outer.d, cut.d, cut.top, regs^)
+		r = judge_item(&w, cut.i, outer.d, cut.d, cut.top)
 	case .Keep, .Keep_Stubs:
 		when .Keeps in C {
 			if s.nest == .Keep {

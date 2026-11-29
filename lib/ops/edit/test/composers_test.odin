@@ -1,0 +1,449 @@
+package edit_test
+
+import "base:runtime"
+import "core:testing"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
+import "stury:test/util"
+
+@(test)
+compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. Verbatim untouched subtree copy + scalar replacement + `splice_document` parity.
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP, 2)
+		_ = mb_put_str(&src, "a")
+		_ = mb_put_i64(&src, 1)
+		_ = mb_put_str(&src, "b")
+		_ = mb_put_i64(&src, 2)
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(1000))
+		testing.expect(t, serr == nil)
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+
+		fresh, ferr := mb_build(res.bytes, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "binary scalar splice")
+	}
+
+	// 2. Non-minimal wide 3-byte map head shrunk to 2-byte head -> `head_changed` forces `full_rewalk`,
+	//    keeping `splice_document` parity exact!
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP_WIDE, 2, 0) // 3-byte non-minimal head for count=2
+		_ = mb_put_str(&src, "a")
+		_ = mb_put_i64(&src, 1)
+		_ = mb_put_str(&src, "b")
+		_ = mb_put_i64(&src, 2)
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(9))
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, len(res.splices) > 0 && res.splices[0].full_rewalk)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+
+		fresh, ferr := mb_build(res.bytes, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "binary shrunk map head")
+	}
+
+	// 3. Deleted `.Tag` fact leaves no ghost tag in spliced `doc.facts`, and non-tag facts are recorded in `dropped`.
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP, 1)
+		_ = mb_put_str(&src, "a")
+		append(&src, MB_TAG, 24)
+		_ = mb_put_bytes(&src, []u8{0x05})
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ah, _ := edit.handle_for_base(&ov, an)
+		testing.expect(t, edit.del_fact(&ov, ah, .Tag) == nil)
+		testing.expect(t, edit.set_fact(&ov, ah, .Comment, {"ignored"}) == nil)
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil && .Comment in res.dropped)
+		defer edit.destroy_commit_result(&res)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+		testing.expect(t, len(spliced.facts) == 0 && .Tag not_in spliced.present)
+	}
+
+	// 4. `.Strict` + `.Sorted_Maps` + `.Length_First`: upgrades indefinite map to definite, sorts keys by encoded
+	//    length then lexicographic, and preserves integer base keys via `put_base_key`.
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP_INDEF)
+		_ = mb_put_str(&src, "zz")
+		_ = mb_put_i64(&src, 1)
+		_ = mb_put_i64(&src, 7) // integer key (9 encoded bytes)
+		_ = mb_put_str(&src, "seven")
+		_ = mb_put_str(&src, "a")
+		_ = mb_put_i64(&src, 2)
+		append(&src, MB_BREAK)
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, _ = edit.insert_member(&ov, rh, -1, "b", edit.val_int(3))
+
+		spec := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family, .Strict, .Sorted_Maps, .Length_First})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+
+		// Upgraded from indefinite (`0x4F`) to definite (`0x40, 0x04`).
+		testing.expect(t, len(res.bytes) >= 2 && res.bytes[0] == MB_MAP && res.bytes[1] == 4)
+		rebuilt, rerr := mb_build(res.bytes, alloc, &MOCK_BIN_STRICT_FMT)
+		testing.expect(t, rerr == nil)
+		defer tape.destroy_document(&rebuilt)
+
+		// Order by length-first encoded key: "a" (3B), "b" (3B), "zz" (4B), int 7 (9B, still `.Number`!).
+		testing.expect_value(t, string(rebuilt.src[rebuilt.nodes[1].lo:][:rebuilt.nodes[1].n]), "a")
+		testing.expect_value(t, string(rebuilt.src[rebuilt.nodes[3].lo:][:rebuilt.nodes[3].n]), "b")
+		testing.expect_value(t, string(rebuilt.src[rebuilt.nodes[5].lo:][:rebuilt.nodes[5].n]), "zz")
+		testing.expect_value(t, rebuilt.nodes[7].kind, tape.Kind.Number)
+	}
+
+	// 5. Indefinite container preserved when `.Strict` is off; invalid reorder rejected; `nil_allocator` OOM safe.
+	{
+		src := make([dynamic]u8, 0, 32, alloc)
+		defer delete(src)
+		append(&src, MB_ARR_INDEF)
+		_ = mb_put_i64(&src, 10)
+		_ = mb_put_i64(&src, 20)
+		append(&src, MB_BREAK)
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, _ = edit.insert_element(&ov, rh, -1, edit.val_int(30))
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil && res.bytes[0] == MB_ARR_INDEF && res.bytes[len(res.bytes) - 1] == MB_BREAK)
+		edit.destroy_commit_result(&res)
+
+		// Bad reorder -> `.Bad_Order`.
+		testing.expect(t, edit.reorder(&ov, rh, {0, 0, 1}) == nil)
+		res_bad, bad_err := edit.commit_binary(&ov, &spec, {}, alloc)
+		edit.destroy_commit_result(&res_bad)
+		ref, is_ref := bad_err.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Order)
+
+		// `nil_allocator` -> `.Out_Of_Memory`.
+		testing.expect(t, edit.reorder(&ov, rh, {2, 1, 0}) == nil)
+		_, oom := edit.commit_binary(&ov, &spec, {}, runtime.nil_allocator())
+		testing.expect(t, oom == .Out_Of_Memory)
+	}
+}
+
+@(test)
+compose_markup_xml_html_attrs_comments_and_reflow :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. HTML5 boolean/unquoted/quoted attrs, `<br/>` attr insert, `--` comments allowed by custom `comment_valid`,
+	//    and `case_fold` deleting mixed-case duplicates (`<P>` + `<p>`).
+	{
+		hsrc := transmute([]u8)string(`<input disabled><div class=foo>hi</div><br/><P>1</P><p>2</p>`)
+		hdoc, herr := mm_build(hsrc, true, alloc)
+		testing.expect(t, herr == nil)
+		defer tape.destroy_document(&hdoc)
+
+		hov: edit.Overlay
+		testing.expect(t, edit.init(&hov, &hdoc, alloc) == nil)
+		defer edit.destroy(&hov)
+
+		rh, _ := edit.ensure_root(&hov)
+		_, in_b, _ := edit.lookup_member(&hov, rh, "input")
+		in_h, _ := edit.handle_for_base(&hov, in_b, rh)
+		testing.expect(t, edit.set_fact(&hov, in_h, .Attribute, {"yes"}, "disabled") == nil)
+
+		_, div_b, _ := edit.lookup_member(&hov, rh, "div")
+		div_h, _ := edit.handle_for_base(&hov, div_b, rh)
+		testing.expect(t, edit.set_fact(&hov, div_h, .Attribute, {"a b"}, "class") == nil)
+		testing.expect(t, edit.set_fact(&hov, div_h, .Comment, {"a -- b"}) == nil)
+
+		_, br_b, _ := edit.lookup_member(&hov, rh, "br")
+		br_h, _ := edit.handle_for_base(&hov, br_b, rh)
+		testing.expect(t, edit.set_fact(&hov, br_h, .Attribute, {"1"}, "id") == nil)
+
+		testing.expect(t, edit.del_member(&hov, rh, "p") == nil)
+
+		spec := mm_spec(true)
+		res, cerr := edit.commit_markup(&hov, &spec, {}, alloc)
+		testing.expectf(t, cerr == nil, "HTML commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<input disabled="yes"><!-- a -- b --><div class="a b">hi</div><br id="1"/>`)
+	}
+
+	// 2. XML default `comment_valid` rejects `--` even when `reflow = true` (Group 1 `.Format_Impossible`).
+	{
+		xsrc := transmute([]u8)string(`<r><a/></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		xov: edit.Overlay
+		testing.expect(t, edit.init(&xov, &xdoc, alloc) == nil)
+		defer edit.destroy(&xov)
+		rh, _ := edit.ensure_root(&xov)
+		_, r_b, _ := edit.lookup_member(&xov, rh, "r")
+		r_h, _ := edit.handle_for_base(&xov, r_b, rh)
+		_, a_b, _ := edit.lookup_member(&xov, r_h, "a")
+		a_h, _ := edit.handle_for_base(&xov, a_b, r_h)
+		testing.expect(t, edit.set_fact(&xov, a_h, .Comment, {"bad -- comment"}) == nil)
+
+		spec := mm_spec(false)
+		res, cerr := edit.commit_markup(&xov, &spec, {reflow = true}, alloc)
+		edit.destroy_commit_result(&res)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Xml_Comment && ref.group == .Format_Impossible)
+	}
+
+	// 3. XML non-contiguous comments preserve intervening `<?pi keep?>`, `<a/>` expands with `.Comment_Foot`.
+	{
+		xsrc := transmute([]u8)string(`<r><!-- c1 --><?pi keep?><!-- c2 --><a/></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		xov: edit.Overlay
+		testing.expect(t, edit.init(&xov, &xdoc, alloc) == nil)
+		defer edit.destroy(&xov)
+		rh, _ := edit.ensure_root(&xov)
+		_, r_b, _ := edit.lookup_member(&xov, rh, "r")
+		r_h, _ := edit.handle_for_base(&xov, r_b, rh)
+		_, a_b, _ := edit.lookup_member(&xov, r_h, "a")
+		a_h, _ := edit.handle_for_base(&xov, a_b, r_h)
+		testing.expect(t, edit.set(&xov, a_h, edit.val_string("hi")) == nil)
+		testing.expect(t, edit.set_fact(&xov, a_h, .Comment, {"new"}) == nil)
+		testing.expect(t, edit.set_fact(&xov, a_h, .Comment_Foot, {"end"}) == nil)
+
+		spec := mm_spec(false)
+		res, cerr := edit.commit_markup(&xov, &spec, {}, alloc)
+		testing.expectf(t, cerr == nil, "XML commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><!-- new --><?pi keep?><a>hi<!-- end --></a></r>`)
+	}
+
+	// 4. XML element replacement + `splice_document` parity (`mm_walk_fragment_xml`), rename, reorder with `#text` reflow.
+	{
+		xsrc := transmute([]u8)string(`<root><a id="1">old</a><b>keep</b></root>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		xov: edit.Overlay
+		testing.expect(t, edit.init(&xov, &xdoc, alloc) == nil)
+		defer edit.destroy(&xov)
+		_, _ = edit.set_path(&xov, {tape.Name("root"), tape.Name("a")}, edit.val_string("ONE_UPDATED"))
+
+		spec := mm_spec(false)
+		res, cerr := edit.commit_markup(&xov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+
+		spliced, sperr := edit.splice_document(&xdoc, &res, {}, mm_walk_fragment_xml, nil, mm_full_build_xml, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+
+		fresh, ferr := mm_build(res.bytes, false, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "xml text splice")
+	}
+
+	// 5. Reordering a markup element containing `#text` refuses without `reflow` and rewrites with `reflow = true`.
+	{
+		xsrc := transmute([]u8)string(`<r>hello<a>1</a><b>2</b></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		xov: edit.Overlay
+		testing.expect(t, edit.init(&xov, &xdoc, alloc) == nil)
+		defer edit.destroy(&xov)
+		rh, _ := edit.ensure_root(&xov)
+		_, r_b, _ := edit.lookup_member(&xov, rh, "r")
+		r_h, _ := edit.handle_for_base(&xov, r_b, rh)
+		testing.expect(t, edit.reorder(&xov, r_h, {2, 1, 0}) == nil)
+
+		spec := mm_spec(false)
+		r0, e0 := edit.commit_markup(&xov, &spec, {reflow = false}, alloc)
+		edit.destroy_commit_result(&r0)
+		ref, is_ref := e0.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Layout_Reflow_Needed && ref.group == .Layout_Conflict)
+
+		r1, e1 := edit.commit_markup(&xov, &spec, {reflow = true}, alloc)
+		testing.expect(t, e1 == nil)
+		defer edit.destroy_commit_result(&r1)
+		testing.expect(t, len(r1.rewritten) == 1)
+		testing.expect_value(t, string(r1.bytes), `<r><b>2</b><a>1</a>hello</r>`)
+	}
+
+	// 6. Void element content refusal, empty/nested markup array refusals, rename element tags, `nil_allocator` OOM.
+	{
+		hsrc := transmute([]u8)string(`<br><p>one</p>`)
+		hdoc, herr := mm_build(hsrc, true, alloc)
+		testing.expect(t, herr == nil)
+		defer tape.destroy_document(&hdoc)
+
+		spec := mm_spec(true)
+		// Void content refusal.
+		{
+			hov: edit.Overlay
+			testing.expect(t, edit.init(&hov, &hdoc, alloc) == nil)
+			defer edit.destroy(&hov)
+			_, _ = edit.set_path(&hov, {tape.Name("br")}, edit.val_string("bad"))
+			r, e := edit.commit_markup(&hov, &spec, {}, alloc)
+			edit.destroy_commit_result(&r)
+			ref, is_ref := e.(edit.Refusal)
+			testing.expect(t, is_ref && ref.kind == .Void_Content)
+		}
+		// Empty array refusal.
+		{
+			hov: edit.Overlay
+			testing.expect(t, edit.init(&hov, &hdoc, alloc) == nil)
+			defer edit.destroy(&hov)
+			_, _ = edit.set_path(&hov, {tape.Name("p")}, edit.val_array())
+			r, e := edit.commit_markup(&hov, &spec, {}, alloc)
+			edit.destroy_commit_result(&r)
+			ref, is_ref := e.(edit.Refusal)
+			testing.expect(t, is_ref && ref.kind == .Empty_Markup_Array)
+		}
+		// Rename `<p>` -> `<div>` updates both start and end tag, and `nil_allocator` returns `.Out_Of_Memory`.
+		{
+			hov: edit.Overlay
+			testing.expect(t, edit.init(&hov, &hdoc, alloc) == nil)
+			defer edit.destroy(&hov)
+			rh, _ := edit.ensure_root(&hov)
+			testing.expect(t, edit.rename_member(&hov, rh, "p", "div") == nil)
+			r, e := edit.commit_markup(&hov, &spec, {}, alloc)
+			testing.expect(t, e == nil && string(r.bytes) == `<br><div>one</div>`)
+			edit.destroy_commit_result(&r)
+
+			_, oom := edit.commit_markup(&hov, &spec, {}, runtime.nil_allocator())
+			testing.expect(t, oom == .Out_Of_Memory)
+		}
+	}
+}
+
+@(test)
+composers_oom_sweep :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Markup OOM sweep.
+	xdoc, xerr := mm_build(transmute([]u8)string(`<r><a id="1">old</a><b>2</b></r>`), false, alloc)
+	testing.expect(t, xerr == nil)
+	defer tape.destroy_document(&xdoc)
+
+	sw_m := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		d := (^tape.Document)(data)
+		ov: edit.Overlay
+		if edit.init(&ov, d, a) != nil { return }
+		defer edit.destroy(&ov)
+		if rh, e := edit.ensure_root(&ov); e == nil {
+			if _, rb, ok := edit.lookup_member(&ov, rh, "r"); ok {
+				if r_h, re := edit.handle_for_base(&ov, rb, rh); re == nil {
+					_ = edit.rename_member(&ov, r_h, "b", "c")
+					_, _ = edit.insert_member(&ov, r_h, -1, "d", edit.val_string("4"))
+				}
+			}
+		}
+		spec := mm_spec(false)
+		res, cerr := edit.commit_markup(&ov, &spec, {}, a)
+		if cerr == nil {
+			edit.destroy_commit_result(&res)
+		}
+	}, &xdoc, limit = 600)
+	testing.expectf(t, sw_m.bad == 0, "markup OOM sweep leaked/bad-freed %d runs (first_bad=%d)", sw_m.bad, sw_m.first_bad)
+	testing.expect(t, sw_m.refused > 0)
+
+	// Binary OOM sweep.
+	bsrc := make([dynamic]u8, 0, 32, alloc)
+	defer delete(bsrc)
+	append(&bsrc, MB_MAP, 2)
+	_ = mb_put_str(&bsrc, "b")
+	_ = mb_put_i64(&bsrc, 1)
+	_ = mb_put_str(&bsrc, "a")
+	_ = mb_put_i64(&bsrc, 2)
+	bdoc, berr := mb_build(bsrc[:], alloc)
+	testing.expect(t, berr == nil)
+	defer tape.destroy_document(&bdoc)
+
+	sw_b := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		d := (^tape.Document)(data)
+		ov: edit.Overlay
+		if edit.init(&ov, d, a) != nil { return }
+		defer edit.destroy(&ov)
+		if rh, e := edit.ensure_root(&ov); e == nil {
+			_, _ = edit.insert_member(&ov, rh, -1, "c", edit.val_int(3))
+		}
+		spec := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family, .Strict, .Sorted_Maps, .Length_First})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, a)
+		if cerr == nil {
+			edit.destroy_commit_result(&res)
+		}
+	}, &bdoc, limit = 600)
+	testing.expectf(t, sw_b.bad == 0, "binary OOM sweep leaked/bad-freed %d runs (first_bad=%d)", sw_b.bad, sw_b.first_bad)
+	testing.expect(t, sw_b.refused > 0)
+}

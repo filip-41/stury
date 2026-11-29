@@ -6,7 +6,6 @@ package regex
 
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "stury:lib/base/spell"
 
 @(private)
@@ -39,8 +38,11 @@ Scratch :: struct {
 
 // A scratch that allocates from `allocator`. `err` is `.Memory` when it cannot.
 scratch_make :: proc(allocator: mem.Allocator) -> (scratch: Scratch, err: Error) {
+	if allocator.procedure == nil {
+		return {}, MEMORY_OUT
+	}
 	gate, allocated := new(Gate, allocator)
-	if allocated != nil {
+	if allocated != nil || gate == nil {
 		return {}, MEMORY_OUT
 	}
 	gate.inner = allocator
@@ -417,7 +419,7 @@ shrink :: proc(a: ^[dynamic]$T) {
 @(private)
 skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int) -> int {
 	if h.kind == .Exact {
-		k := strings.index(s[at:], h.exact)
+		k := skip_exact(s[at:], h.exact)
 		return at + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, at) if h.kind == .Map else at

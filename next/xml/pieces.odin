@@ -83,7 +83,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	}
 	base := raw_data(text)
 	if !s.started {
-		walk_init(w, opts, build.read_depth(opts), build.read_steps(opts), raw_data(s.frames[:]))
+		walk_init(w, opts, tape.read_depth(opts), tape.read_steps(opts), raw_data(s.frames[:]))
 		walk_bind(w, base, h, regs, ctx)
 		w.opened = regs.c
 		// The hook holds the document's level before the walk opens an element.

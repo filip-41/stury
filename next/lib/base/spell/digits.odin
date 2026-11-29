@@ -45,10 +45,18 @@ digit_fold :: #force_inline proc "contextless" (p, end: [^]u8, mant: ^u64, room:
 	return q
 }
 
+// Broadcast ASCII `'0'` and SWAR digit-range check masks shared by `digits.odin`, `number_short.odin`, and `zmij.odin`.
+@(private)
+ZEROS8 :: u64(0x3030_3030_3030_3030)
+@(private)
+SIXES8 :: u64(0x0606_0606_0606_0606)
+@(private)
+HIGH_NIBBLES8 :: u64(0xF0F0_F0F0_F0F0_F0F0)
+
 // The high bits set for bytes of `w` that are no ASCII digit. The lowest one is exact, those above it may carry.
 @(private, require_results)
 non_digit_bytes :: #force_inline proc "contextless" (w: u64) -> u64 {
-	return ((w - 0x3030_3030_3030_3030) | (w + 0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080
+	return ((w - ZEROS8) | (w + 0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080
 }
 
 // The least end `fold_digits_end_words` reads at, as its loads start up to 24 bytes before it.

@@ -76,18 +76,20 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 }
 
 write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, sort_keys, compact, no_header: bool, node: tape.Node_Index, alloc: runtime.Allocator) -> engine.Write_Error {
+	opts := engine.Render_Options{node = node, sort_keys = sort_keys, compact = compact, no_header = no_header}
 	switch kind {
-	case .Table:    return engine.write_table_to(sink_w, doc, {node = node, style = .Compact if compact else .Plain, sort_keys = sort_keys, no_header = no_header}, alloc)
-	case .Markdown: return engine.write_markdown_to(sink_w, doc, {node = node, sort_keys = sort_keys, compact = compact}, alloc)
+	case .Table:    return engine.write_table_to(sink_w, doc, opts, alloc)
+	case .Markdown: return engine.write_markdown_to(sink_w, doc, opts, alloc)
 	case .None:
 	}
 	return tape.Bad_Option{"to"}
 }
 
 write_doc_render :: proc(doc: ^tape.Document, kind: Output_Render, sort_keys, compact, no_header: bool, node: tape.Node_Index, alloc: runtime.Allocator) -> ([]u8, engine.Write_Error) {
+	opts := engine.Render_Options{node = node, sort_keys = sort_keys, compact = compact, no_header = no_header}
 	switch kind {
-	case .Table:    return engine.write_table(doc, {node = node, style = .Compact if compact else .Plain, sort_keys = sort_keys, no_header = no_header}, alloc)
-	case .Markdown: return engine.write_markdown(doc, {node = node, sort_keys = sort_keys, compact = compact}, alloc)
+	case .Table:    return engine.write_table(doc, opts, alloc)
+	case .Markdown: return engine.write_markdown(doc, opts, alloc)
 	case .None:
 	}
 	return nil, tape.Bad_Option{"to"}
@@ -471,12 +473,23 @@ value_emit_tokens :: proc(
 }
 
 @(private = "file")
-table_writer_sink :: proc(sink: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
-	return engine.table_writer_token((^engine.Write_Table_Writer)(sink), kind, text)
+Tab_Sink :: struct {
+	tw:  ^engine.Dsv_Writer,
+	err: engine.Write_Error,
 }
 
-write_table_row :: proc(h: ^query.Heap, v: query.Value, tw: ^engine.Write_Table_Writer) -> bool {
-	return value_emit_tokens(h, v, tw, table_writer_sink)
+@(private = "file")
+table_writer_sink :: proc(sink: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
+	s := (^Tab_Sink)(sink)
+	err := engine.dsv_writer_token(s.tw, kind, text)
+	if err != nil { s.err = err }
+	return err
+}
+
+write_table_row :: proc(h: ^query.Heap, v: query.Value, tw: ^engine.Dsv_Writer) -> (bool, engine.Write_Error) {
+	s := Tab_Sink{tw = tw}
+	ok := value_emit_tokens(h, v, &s, table_writer_sink)
+	return ok, s.err
 }
 
 // Unified streaming collector for `--to table` and `--to markdown`.

@@ -2,14 +2,18 @@ package edit
 
 import "base:runtime"
 import "core:container/handle_map"
-import "core:slice"
-import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Markup-family composer (XML 1.0 + Namespaces).
+// Markup-family composer (XML 1.0 + Namespaces, HTML5).
 // Preserves untargeted tags, attributes, CDATA, PIs, DOCTYPE, and comments verbatim.
 
+// Byte offsets of a markup element in `doc.src`:
+// - `lo`: `<` of the start tag; `name`: byte just past the start tag name; `hi`: byte just past
+//   the element's end tag (or `/>`, or content end when `end_tag == false`).
+// - When `empty == false`, `open` is the byte past `>` of the start tag and `close` is `<` of the
+//   end tag (or content end when `end_tag == false`).
+// - When `empty == true`, `open` points at `/` of `/>` (so `src[open:hi]` is `"/>"`).
 Markup_Element :: struct {
 	lo, name, open, close, hi: u64,
 	empty, end_tag:            bool,
@@ -18,11 +22,21 @@ Markup_Element :: struct {
 Markup_Spec :: struct {
 	target:         ^tape.Format,
 	self_closing:   bool,
+	// When true, ASCII element and attribute names match case-insensitively (HTML5).
+	case_fold:      bool,
+	// When true, root replacements may emit multiple elements or `#text` runs (HTML5 fragments).
+	multi_root:     bool,
+	// Returns the `Markup_Element` offsets of node `v` (`tape.ROOT` returns the root element or fragment range).
 	element:        proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> Markup_Element,
 	is_name:        proc "contextless" (name: []u8) -> bool,
+	// Optional: reports void elements that cannot hold content or foot comments (nil in XML).
 	is_void:        proc "contextless" (name: string) -> bool,
-	spell_content:  proc(data: rawptr, ov: ^Overlay, h: Handle, out: ^[dynamic]u8) -> Error,
+	// Optional: validates a comment body (nil defaults to XML 1.0 `--` / trailing-`-` / control-char rules).
+	comment_valid:  proc(body: string, padded: bool) -> bool,
+	// Spells element content for overlay handle `h`, or untouched `base_node` when `h == NO_HANDLE`.
+	spell_content:  proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> Error,
 	spell_attr_val: proc(data: rawptr, val: string, quote: u8, out: ^[dynamic]u8) -> Error,
+	// Optional: validates the committed output bytes.
 	validate:       proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
 	data:           rawptr,
 }
@@ -40,11 +54,38 @@ Markup_Cx :: struct {
 	allocator: runtime.Allocator,
 }
 
+@(private = "file")
+Child_Item :: struct {
+	kn, vn:                           tape.Node_Index,
+	name:                             string,
+	ren_to:                           string,
+	lead, lo, hi, head_lo, inline_hi: u64,
+	deleted, renamed, is_text:        bool,
+}
+
+@(require_results)
 commit_markup :: proc(ov: ^Overlay, spec: ^Markup_Spec, opts := Options{}, allocator := context.allocator) -> (Commit_Result, Error) {
-	cx := Markup_Cx{ov = ov, doc = ov.base if ov != nil else nil, src = ov.base.src if ov != nil && ov.base != nil else nil, spec = spec, opts = opts}
-	tc := Text_Composer {
-		target = spec.target, extra_clean = true, req_root = .Object, root_msg = "XML document root must be an object with one root element",
-		validate = spec.validate, validate_data = spec.data, fast_emit = markup_fast_emit, struct_emit = markup_struct_emit, frag_check = markup_frag_check, user = &cx,
+	if spec == nil {
+		return {}, refuse(.Bad_Handle, "commit_markup requires a spec")
+	}
+	cx := Markup_Cx{
+		ov   = ov,
+		doc  = ov.base if ov != nil else nil,
+		src  = ov.base.src if ov != nil && ov.base != nil else nil,
+		spec = spec,
+		opts = opts,
+	}
+	tc := Text_Composer{
+		target        = spec.target,
+		extra_clean   = true,
+		req_root      = .Object,
+		root_msg      = "markup document root must be an object",
+		validate      = spec.validate,
+		validate_data = spec.data,
+		fast_emit     = markup_fast_emit,
+		struct_emit   = markup_struct_emit,
+		frag_check    = markup_frag_check,
+		user          = &cx,
 	}
 	return run_text_commit(ov, &tc, opts, allocator)
 }
@@ -72,9 +113,22 @@ markup_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol:
 	_ = doc
 	cx := (^Markup_Cx)(user)
 	cx.allocator, cx.splices, cx.eol = scratch, splices, eol
-	if ov.root != NO_HANDLE { compose_markup_walk(cx, ov.root) or_return }
+	if ov.root != NO_HANDLE {
+		compose_markup_walk(cx, ov.root) or_return
+	}
 	dropped^ = cx.dropped
 	return nil
+}
+
+@(private = "file")
+@(require_results)
+is_simple_markup_text :: proc "contextless" (frag: []u8) -> bool {
+	for b in frag {
+		if b >= 0x80 || b == '<' || b == '&' || b == ']' || b == '>' || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -82,95 +136,179 @@ markup_frag_check :: proc(user: rawptr, out: []u8, recs: []Splice_Record, scratc
 	_ = user
 	_ = scratch
 	for rec in recs {
-		if !rec.subtree_only || rec.full_rewalk || !is_simple_xml_text(out[rec.dst_lo:rec.dst_hi]) { return true, nil }
+		if !rec.subtree_only || rec.full_rewalk || !is_simple_markup_text(out[rec.dst_lo:rec.dst_hi]) {
+			return true, nil
+		}
 	}
 	return false, nil
 }
 
 @(private = "file")
-xml_comment_valid :: proc "contextless" (body: string) -> bool {
-	if len(body) > 0 && body[len(body) - 1] == '-' { return false }
-	for i := 0; i + 1 < len(body); i += 1 {
-		if body[i] == '-' && body[i + 1] == '-' { return false }
+@(require_results)
+default_markup_comment_valid :: proc "contextless" (body: string) -> bool {
+	if len(body) > 0 && body[len(body) - 1] == '-' {
+		return false
+	}
+	b := transmute([]u8)body
+	for i := 0; i < len(b); i += 1 {
+		c := b[i]
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			return false
+		}
+		if c == '-' && i + 1 < len(b) && b[i + 1] == '-' {
+			return false
+		}
 	}
 	return true
 }
 
 @(private = "file")
-is_text_run :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> bool {
-	return v != tape.ROOT && v > 0 && tape.is_text_key(doc.nodes[v - 1])
+@(require_results)
+markup_name_eq :: proc "contextless" (a, b: string, case_fold: bool) -> bool {
+	if !case_fold {
+		return a == b
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	ab, bb := transmute([]u8)a, transmute([]u8)b
+	for i in 0 ..< len(ab) {
+		ca, cb := ab[i], bb[i]
+		if ca >= 'A' && ca <= 'Z' { ca |= 0x20 }
+		if cb >= 'A' && cb <= 'Z' { cb |= 0x20 }
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file")
+@(require_results)
+markup_contains_name :: proc "contextless" (names: []string, want: string, case_fold: bool) -> bool {
+	for s in names {
+		if markup_name_eq(s, want, case_fold) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+@(require_results)
+markup_delta_status :: proc "contextless" (d: ^Container_Delta, name: string, case_fold: bool) -> (deleted: bool, renamed_to: string, renamed: bool) {
+	if d == nil {
+		return false, "", false
+	}
+	if !case_fold {
+		return base_delta_status(d, name, 0, true)
+	}
+	for dk in d.deleted_keys {
+		if markup_name_eq(dk, name, true) {
+			return true, "", false
+		}
+	}
+	for r in d.renamed_members {
+		if markup_name_eq(r.old_key, name, true) {
+			return false, r.new_key, true
+		}
+	}
+	return false, "", false
+}
+
+@(private = "file")
+@(require_results)
+is_text_run :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> bool {
+	return v > 0 && u64(v) < u64(len(doc.nodes)) && tape.is_text_key(doc.nodes[v - 1])
+}
+
+@(private = "file")
+@(require_results)
 markup_extent :: proc(cx: ^Markup_Cx, v: tape.Node_Index) -> (lead, lo, hi: u64) {
 	if is_text_run(cx.doc, v) {
 		n := cx.doc.nodes[v]
 		return n.lo, n.lo, n.lo + u64(n.n)
 	}
 	el := cx.spec.element(cx.doc, v)
+	// Backtrack inter-tag whitespace only when preceded by `>` so `#text` trailing spaces are not swallowed.
 	lead = el.lo
-	for lead > 0 && kernel.is_markup_ws(cx.src[lead - 1]) { lead -= 1 }
-	if lead == 0 || cx.src[lead - 1] != '>' { lead = el.lo }
+	for lead > 0 && kernel.is_markup_ws(cx.src[lead - 1]) {
+		lead -= 1
+	}
+	if lead == 0 || cx.src[lead - 1] != '>' {
+		lead = el.lo
+	}
 	return lead, el.lo, el.hi
 }
 
 @(private = "file")
-append_xml_close_tag :: proc(out: ^[dynamic]u8, name: string) {
-	append(out, "</")
-	append(out, name)
-	append(out, '>')
+append_markup_close_tag :: proc(out: ^[dynamic]u8, name: string) -> runtime.Allocator_Error {
+	append(out, "</") or_return
+	append(out, name) or_return
+	append(out, '>') or_return
+	return nil
 }
 
 @(private = "file")
-append_xml_attr :: proc(cx: ^Markup_Cx, name, val: string, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
+append_markup_attr :: proc(cx: ^Markup_Cx, name, val: string, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
 	if len(name) == 0 || !cx.spec.is_name(transmute([]u8)name) {
-		return refuse(.Bad_Name, "invalid XML attribute name", v, at)
+		return refuse(.Bad_Name, "invalid markup attribute name", v, at)
 	}
-	append(out, ' ')
-	append(out, name)
-	append(out, `="`)
+	append(out, ' ') or_return
+	append(out, name) or_return
+	append(out, `="`) or_return
 	cx.spec.spell_attr_val(cx.spec.data, val, '"', out) or_return
-	append(out, '"')
+	append(out, '"') or_return
 	return nil
 }
 
 @(private = "file")
 compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
-	stack := make([dynamic]Handle, 0, 32, cx.allocator)
+	stack := make([dynamic]Handle, 0, 32, cx.allocator) or_return
 	defer delete(stack)
 	append(&stack, root) or_return
 	for len(stack) > 0 {
 		h := pop(&stack)
 		n, ok := get_node(cx.ov, h)
-		if !ok || !n.has_edits { continue }
+		if !ok || !n.has_edits {
+			continue
+		}
 		if n.state == .Replaced {
 			emit_markup_replace(cx, h, n) or_return
 			continue
 		}
-		if len(n.facts) > 0 { emit_markup_facts(cx, n) or_return }
+		if len(n.facts) > 0 {
+			emit_markup_facts(cx, n) or_return
+		}
 		if n.state == .Container_Delta {
 			emit_markup_container_delta(cx, h, n, &stack) or_return
 			continue
 		}
 		if n.base != tape.NO_NODE && cx.doc.nodes[n.base].kind == .Object {
 			c, p, cerr := tape.children(tape.Reader{doc = cx.doc}, n.base, cx.allocator)
-			if cerr != nil { return cerr }
+			if cerr != nil {
+				return cerr
+			}
 			defer tape.destroy_children(&c)
 			if p == .Found {
-				array_replaced := make([dynamic]string, 0, 2, cx.allocator)
+				array_replaced := make([dynamic]string, 0, 2, cx.allocator) or_return
 				defer delete(array_replaced)
 				for {
 					kn, vn, np := tape.next_child(tape.Reader{doc = cx.doc}, &c, .Group)
-					if np != .Found { break }
+					if np != .Found {
+						break
+					}
 					is_txt := is_text_run(cx.doc, vn)
 					ename := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
-					if !is_txt && slice.contains(array_replaced[:], ename) {
+					if !is_txt && markup_contains_name(array_replaced[:], ename, cx.spec.case_fold) {
 						lead, _, hi := markup_extent(cx, vn)
 						push_splice(cx.splices, lead, hi, base_node = n.base, full_rewalk = true) or_return
 						continue
 					}
 					if ch, cn, ed := find_edited_child(cx.ov, vn); ed {
-						if cn.state == .Replaced && cn.val.kind == .Array && !is_txt { append(&array_replaced, ename) }
+						if cn.state == .Replaced && cn.val.kind == .Array && !is_txt {
+							append(&array_replaced, ename) or_return
+						}
 						append(&stack, ch) or_return
 					}
 				}
@@ -182,230 +320,415 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
 
 @(private = "file")
 emit_markup_replace :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node) -> Error {
-	if n.base == tape.NO_NODE { return nil }
+	if n.base == tape.NO_NODE {
+		return nil
+	}
 	v := n.base
 	if v == tape.ROOT {
-		if n.val.kind != .Object || len(n.members) != 1 || node_kind(cx.ov, n.members[0].value) == .Array {
-			return refuse(.Root_Shape, "XML document root must have exactly one root element", v)
+		if n.val.kind != .Object || (!cx.spec.multi_root && (len(n.members) != 1 || node_kind(cx.ov, n.members[0].value) == .Array)) {
+			return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
 		}
-		m := n.members[0]
-		if !cx.spec.is_name(transmute([]u8)m.key) { return refuse(.Bad_Name, "invalid XML root element name", v) }
 		el := cx.spec.element(cx.doc, v)
-		buf := make([dynamic]u8, 0, 64, cx.allocator)
-		spell_xml_element(cx, m.key, m.value, &buf) or_return
+		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+		for m in n.members {
+			if m.key == tape.TEXT_KEY {
+				if !cx.spec.multi_root {
+					return refuse(.Bad_Name, "invalid markup root element name", v)
+				}
+				if node_kind(cx.ov, m.value) == .Array || node_kind(cx.ov, m.value) == .Object {
+					return refuse(.Text_Markup, "cannot insert element or array as #text", v)
+				}
+				cx.spec.spell_content(cx.spec.data, cx.ov, m.value, tape.NO_NODE, &buf) or_return
+			} else {
+				if !cx.spec.is_name(transmute([]u8)m.key) {
+					return refuse(.Bad_Name, "invalid markup root element name", v)
+				}
+				spell_markup_element(cx, m.key, m.value, &buf) or_return
+			}
+		}
 		push_splice(cx.splices, el.lo, el.hi, buf[:], v, full_rewalk = true) or_return
+		if len(n.facts) > 0 {
+			emit_markup_facts(cx, n) or_return
+		}
 		return nil
 	}
 	if is_text_run(cx.doc, v) {
-		if n.val.kind == .Array || n.val.kind == .Object { return refuse(.Text_Markup, "cannot replace #text run with element or array", v) }
+		if n.val.kind == .Array || n.val.kind == .Object {
+			return refuse(.Text_Markup, "cannot replace #text run with element or array", v)
+		}
 		node := cx.doc.nodes[v]
-		buf := make([dynamic]u8, 0, 32, cx.allocator)
-		cx.spec.spell_content(cx.spec.data, cx.ov, h, &buf) or_return
+		buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
+		cx.spec.spell_content(cx.spec.data, cx.ov, h, tape.NO_NODE, &buf) or_return
 		push_splice(cx.splices, node.lo, node.lo + u64(node.n), buf[:], v, subtree_only = true) or_return
 		return nil
 	}
 
 	el := cx.spec.element(cx.doc, v)
+	if el.name <= el.lo + 1 || el.name > u64(len(cx.src)) {
+		return refuse(.Bad_Handle, "cannot locate markup element tag name", v, el.lo)
+	}
 	tag_name := string(cx.src[el.lo + 1:el.name])
+	expanded := false
 	if n.val.kind == .Array {
-		if len(n.elems) == 0 { return refuse(.Empty_Markup_Array, "XML element cannot be replaced by an empty array", v) }
-		for eh in n.elems {
-			if node_kind(cx.ov, eh) == .Array { return refuse(.Nested_Markup_Array, "XML does not support nested arrays", v) }
+		if len(n.elems) == 0 {
+			return refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array", v)
 		}
-		emit_element_content_splice(cx, v, el, tag_name, n.elems[0]) or_return
+		for eh in n.elems {
+			if node_kind(cx.ov, eh) == .Array {
+				return refuse(.Nested_Markup_Array, "markup does not support nested arrays", v)
+			}
+		}
+		e0_node, _ := get_node(cx.ov, n.elems[0])
+		foot_owner := e0_node if (e0_node != nil && has_fact_override_kind(e0_node, .Comment_Foot)) else n
+		expanded = emit_element_content_splice(cx, v, el, tag_name, n.elems[0], foot_owner) or_return
+		if e0_node != nil && len(e0_node.facts) > 0 {
+			emit_markup_facts_for(cx, v, el, e0_node, skip_foot = expanded) or_return
+		}
 		if len(n.elems) > 1 {
 			lead, lo, hi := markup_extent(cx, v)
 			sep := string(cx.src[lead:lo])
-			more := make([dynamic]u8, 0, 64, cx.allocator)
+			more := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			for eh in n.elems[1:] {
-				append(&more, sep)
-				spell_xml_element(cx, tag_name, eh, &more) or_return
+				append(&more, sep) or_return
+				spell_markup_element(cx, tag_name, eh, &more) or_return
 			}
 			push_splice(cx.splices, hi, hi, more[:], v, full_rewalk = true) or_return
 		}
 	} else {
-		emit_element_content_splice(cx, v, el, tag_name, h) or_return
+		expanded = emit_element_content_splice(cx, v, el, tag_name, h, n) or_return
 	}
-	if len(n.facts) > 0 { emit_markup_facts(cx, n) or_return }
+	if len(n.facts) > 0 {
+		emit_markup_facts_for(cx, v, el, n, skip_foot = expanded) or_return
+	}
 	return nil
 }
 
 @(private = "file")
-emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, tag_name: string, val_h: Handle) -> Error {
-	buf := make([dynamic]u8, 0, 64, cx.allocator)
-	cx.spec.spell_content(cx.spec.data, cx.ov, val_h, &buf) or_return
+has_fact_override_kind :: proc "contextless" (n: ^Edit_Node, kind: tape.Fact_Kind) -> bool {
+	if n == nil {
+		return false
+	}
+	for f in n.facts {
+		if !f.deleted && f.kind == kind && len(f.values) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, tag_name: string, val_h: Handle, foot_owner: ^Edit_Node) -> (expanded: bool, err: Error) {
+	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+	cx.spec.spell_content(cx.spec.data, cx.ov, val_h, tape.NO_NODE, &buf) or_return
 	if len(buf) > 0 && cx.spec.is_void != nil && cx.spec.is_void(tag_name) {
-		return refuse(.Void_Content, "void element cannot hold content", v, el.lo)
+		return false, refuse(.Void_Content, "void element cannot hold content", v, el.lo)
 	}
 	if !el.empty {
 		push_splice(cx.splices, el.open, el.close, buf[:], v, subtree_only = true) or_return
-	} else if len(buf) > 0 {
-		expanded := make([dynamic]u8, 0, len(buf) + len(tag_name) + 5, cx.allocator)
-		append(&expanded, '>')
-		append(&expanded, ..buf[:])
-		append_xml_close_tag(&expanded, tag_name)
-		push_splice(cx.splices, el.open, el.hi, expanded[:], v, subtree_only = true) or_return
+		return false, nil
 	}
-	return nil
-}
-
-@(private = "file")
-spell_xml_comment_runs :: proc(cx: ^Markup_Cx, f: Fact_Override, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
-	for body, i in f.values {
-		if !xml_comment_valid(body) { return refuse(.Bad_Xml_Comment, "XML comment cannot contain '--' or end with '-'", v, at) }
-		if i > 0 { append(out, cx.eol) }
-		append(out, "<!--")
-		if f.padded { append(out, ' ') }
-		append(out, body)
-		if f.padded { append(out, ' ') }
-		append(out, "-->")
-	}
-	return nil
-}
-
-@(private = "file")
-spell_node_xml_comments :: proc(cx: ^Markup_Cx, vn: ^Edit_Node, kind: tape.Fact_Kind, out: ^[dynamic]u8) -> Error {
-	if vn == nil { return nil }
-	for f in vn.facts {
-		if !f.deleted && f.kind == kind && len(f.values) > 0 { spell_xml_comment_runs(cx, f, out) or_return }
-	}
-	return nil
-}
-
-@(private = "file")
-spell_xml_element :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, out: ^[dynamic]u8) -> Error {
-	if !cx.spec.is_name(transmute([]u8)name) { return refuse(.Bad_Name, "invalid XML element name") }
-	if node_kind(cx.ov, val_h) == .Array {
-		elems := effective_elements(cx.ov, val_h, cx.allocator) or_return
-		defer delete(elems, cx.allocator)
-		if len(elems) == 0 { return refuse(.Empty_Markup_Array, "XML element cannot be replaced by an empty array") }
-		for e in elems {
-			eh := e.handle
-			if eh == NO_HANDLE && e.base != tape.NO_NODE { eh = handle_for_base(cx.ov, e.base, val_h) or_return }
-			if node_kind(cx.ov, eh) == .Array { return refuse(.Nested_Markup_Array, "XML does not support nested arrays") }
-			spell_xml_element(cx, name, eh, out) or_return
+	if len(buf) > 0 {
+		exp := make([dynamic]u8, 0, len(buf) + len(tag_name) + 5, cx.allocator) or_return
+		append(&exp, '>') or_return
+		append(&exp, ..buf[:]) or_return
+		if foot_owner != nil {
+			spell_node_markup_comments(cx, foot_owner, .Comment_Foot, &exp) or_return
 		}
+		append_markup_close_tag(&exp, tag_name) or_return
+		// Expanding `<a/>` into `>content</a>` crosses the element tag boundary and requires a full rebuild.
+		push_splice(cx.splices, el.open, el.hi, exp[:], v, subtree_only = false, full_rewalk = true) or_return
+		return true, nil
+	}
+	return false, nil
+}
+
+@(private = "file")
+spell_markup_comment_runs :: proc(cx: ^Markup_Cx, f: Fact_Override, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
+	for body, i in f.values {
+		valid := cx.spec.comment_valid(body, f.padded) if cx.spec.comment_valid != nil else default_markup_comment_valid(body)
+		if !valid {
+			return refuse(.Bad_Xml_Comment, "invalid markup comment body", v, at)
+		}
+		if i > 0 {
+			append(out, cx.eol) or_return
+		}
+		append(out, "<!--") or_return
+		if f.padded {
+			append(out, ' ') or_return
+		}
+		append(out, body) or_return
+		if f.padded {
+			append(out, ' ') or_return
+		}
+		append(out, "-->") or_return
+	}
+	return nil
+}
+
+@(private = "file")
+spell_node_markup_comments :: proc(cx: ^Markup_Cx, vn: ^Edit_Node, kind: tape.Fact_Kind, out: ^[dynamic]u8) -> Error {
+	if vn == nil {
 		return nil
 	}
-	content := make([dynamic]u8, 0, 64, cx.allocator)
+	for f in vn.facts {
+		if !f.deleted && f.kind == kind && len(f.values) > 0 {
+			spell_markup_comment_runs(cx, f, out) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+spell_markup_element_one :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> Error {
+	content := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	defer delete(content)
-	cx.spec.spell_content(cx.spec.data, cx.ov, val_h, &content) or_return
+	cx.spec.spell_content(cx.spec.data, cx.ov, val_h, base_node, &content) or_return
 	void_el := cx.spec.is_void != nil && cx.spec.is_void(name)
-	if len(content) > 0 && void_el { return refuse(.Void_Content, "void element cannot hold content") }
+	if len(content) > 0 && void_el {
+		return refuse(.Void_Content, "void element cannot hold content")
+	}
 	vn, _ := get_node(cx.ov, val_h)
 	has_foot := false
 	if vn != nil {
 		for f in vn.facts {
 			if !f.deleted && f.kind == .Comment_Foot && len(f.values) > 0 {
-				if void_el { return refuse(.Fact_No_Place, "void element cannot hold a foot comment") }
+				if void_el {
+					return refuse(.Fact_No_Place, "void element cannot hold a foot comment")
+				}
 				has_foot = true
 			}
 		}
 	}
-	spell_node_xml_comments(cx, vn, .Comment, out) or_return
-	append(out, '<')
-	append(out, name)
+	spell_node_markup_comments(cx, vn, .Comment, out) or_return
+	append(out, '<') or_return
+	append(out, name) or_return
 	if vn != nil {
+		bv := node_base_container(vn)
 		for f in vn.facts {
-			if f.kind == .Attribute && !f.deleted && len(f.values) > 0 { append_xml_attr(cx, f.attr, f.values[0], out) or_return }
+			if f.kind == .Attribute && !f.deleted && len(f.values) > 0 {
+				attr_name := f.attr
+				if cx.spec.case_fold && bv != tape.NO_NODE && cx.doc.format != nil && cx.doc.format.attribute != nil {
+					for bf in tape.facts_of(cx.doc, bv) {
+						if bf.kind != .Attribute {
+							continue
+						}
+						kt, _ := cx.doc.format.attribute(cx.doc, bf)
+						raw_attr := string(tape.span_bytes(cx.doc, kt.lo, kt.n))
+						if markup_name_eq(raw_attr, f.attr, true) {
+							attr_name = raw_attr
+							break
+						}
+					}
+				}
+				append_markup_attr(cx, attr_name, f.values[0], out) or_return
+			}
 		}
 	}
 	if len(content) == 0 && !has_foot && (void_el || cx.spec.self_closing) {
-		append(out, "/>" if cx.spec.self_closing else ">")
+		append(out, "/>" if cx.spec.self_closing else ">") or_return
 	} else {
-		append(out, '>')
-		append(out, ..content[:])
-		if has_foot { spell_node_xml_comments(cx, vn, .Comment_Foot, out) or_return }
-		append_xml_close_tag(out, name)
+		append(out, '>') or_return
+		append(out, ..content[:]) or_return
+		if has_foot {
+			spell_node_markup_comments(cx, vn, .Comment_Foot, out) or_return
+		}
+		append_markup_close_tag(out, name) or_return
 	}
-	return spell_node_xml_comments(cx, vn, .Comment_Inline, out)
+	return spell_node_markup_comments(cx, vn, .Comment_Inline, out)
+}
+
+@(private = "file")
+spell_markup_element :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, out: ^[dynamic]u8) -> Error {
+	if !cx.spec.is_name(transmute([]u8)name) {
+		return refuse(.Bad_Name, "invalid markup element name")
+	}
+	if node_kind(cx.ov, val_h) == .Array {
+		elems := effective_elements(cx.ov, val_h, cx.allocator) or_return
+		defer delete(elems, cx.allocator)
+		if len(elems) == 0 {
+			return refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array")
+		}
+		for e in elems {
+			k := node_kind(cx.ov, e.handle) if e.handle != NO_HANDLE else (cx.doc.nodes[e.base].kind if e.base != tape.NO_NODE && u64(e.base) < u64(len(cx.doc.nodes)) else .Null)
+			if k == .Array {
+				return refuse(.Nested_Markup_Array, "markup does not support nested arrays")
+			}
+			spell_markup_element_one(cx, name, e.handle, e.base, out) or_return
+		}
+		return nil
+	}
+	return spell_markup_element_one(cx, name, val_h, tape.NO_NODE, out)
 }
 
 @(private = "file")
 emit_markup_facts :: proc(cx: ^Markup_Cx, n: ^Edit_Node) -> Error {
-	if n.base == tape.NO_NODE { return nil }
+	if n.base == tape.NO_NODE {
+		return nil
+	}
 	v := n.base
 	if is_text_run(cx.doc, v) {
-		for f in n.facts { if !f.deleted { return refuse(.Fact_No_Place, "cannot attach fact to #text run", v) } }
+		for f in n.facts {
+			if !f.deleted {
+				return refuse(.Fact_No_Place, "cannot attach fact to #text run", v)
+			}
+		}
 		return nil
 	}
 	el := cx.spec.element(cx.doc, v)
+	return emit_markup_facts_for(cx, v, el, n, skip_foot = false)
+}
+
+@(private = "file")
+emit_markup_facts_for :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, n: ^Edit_Node, skip_foot: bool) -> Error {
 	for f in n.facts {
 		#partial switch f.kind {
 		case .Attribute:
-			if v == tape.ROOT { return refuse(.Fact_No_Place, "document root has no attributes (target the root element instead)", v) }
-			emit_xml_attribute_fact(cx, v, el, f) or_return
-		case .Comment, .Comment_Inline, .Comment_Foot:
-			emit_xml_comment_fact(cx, v, el, f) or_return
+			if v == tape.ROOT {
+				return refuse(.Fact_No_Place, "document root has no attributes (target the root element instead)", v)
+			}
+			emit_markup_attribute_fact(cx, v, el, f) or_return
+		case .Comment, .Comment_Inline:
+			emit_markup_comment_fact(cx, v, el, f) or_return
+		case .Comment_Foot:
+			if !skip_foot {
+				emit_markup_comment_fact(cx, v, el, f) or_return
+			}
 		case:
-			if !f.deleted { cx.dropped += {f.kind} }
+			if !f.deleted {
+				cx.dropped += {f.kind}
+			}
 		}
 	}
 	return nil
 }
 
 @(private = "file")
-emit_xml_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, f: Fact_Override) -> Error {
-	if len(f.attr) == 0 || !cx.spec.is_name(transmute([]u8)f.attr) {
-		return refuse(.Bad_Name, "invalid XML attribute name", v, el.lo)
+unquoted_attr_needs_quotes :: proc "contextless" (val: string) -> bool {
+	if len(val) == 0 {
+		return true
 	}
-	touches_xmlns := f.attr == "xmlns" || strings.has_prefix(f.attr, "xmlns:")
+	for c in transmute([]u8)val {
+		switch c {
+		case ' ', '\t', '\n', '\r', '\f', '"', '\'', '=', '<', '>', '`':
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, f: Fact_Override) -> Error {
+	if len(f.attr) == 0 || !cx.spec.is_name(transmute([]u8)f.attr) {
+		return refuse(.Bad_Name, "invalid markup attribute name", v, el.lo)
+	}
 	found_fact: tape.Fact
 	has_existing := false
 	for bf in tape.facts_of(cx.doc, v) {
-		if bf.kind != .Attribute || bf.lo < el.lo || bf.lo >= el.open { continue }
+		if bf.kind != .Attribute || bf.lo < el.lo || bf.lo >= el.open {
+			continue
+		}
 		kt, _ := cx.doc.format.attribute(cx.doc, bf)
-		if string(tape.span_bytes(cx.doc, kt.lo, kt.n)) == f.attr {
+		if markup_name_eq(string(tape.span_bytes(cx.doc, kt.lo, kt.n)), f.attr, cx.spec.case_fold) {
 			found_fact, has_existing = bf, true
 			break
 		}
 	}
 	if f.deleted || len(f.values) == 0 {
-		if !has_existing { return nil }
+		if !has_existing {
+			return nil
+		}
 		lo := found_fact.lo
-		for lo > el.name && kernel.is_markup_ws(cx.src[lo - 1]) { lo -= 1 }
-		push_splice(cx.splices, lo, found_fact.lo + u64(found_fact.n), base_node = v, full_rewalk = touches_xmlns) or_return
+		for lo > el.name && kernel.is_markup_ws(cx.src[lo - 1]) {
+			lo -= 1
+		}
+		push_splice(cx.splices, lo, found_fact.lo + u64(found_fact.n), base_node = v, full_rewalk = true) or_return
 		return nil
 	}
 	if has_existing {
 		_, vt := cx.doc.format.attribute(cx.doc, found_fact)
-		quote := cx.src[vt.lo - 1] if (vt.lo > 0 && (cx.src[vt.lo - 1] == '"' || cx.src[vt.lo - 1] == '\'')) else u8('"')
-		buf := make([dynamic]u8, 0, len(f.values[0]) + 4, cx.allocator)
-		cx.spec.spell_attr_val(cx.spec.data, f.values[0], quote, &buf) or_return
-		push_splice(cx.splices, vt.lo, vt.lo + u64(vt.n), buf[:], v, full_rewalk = touches_xmlns) or_return
+		fact_end := found_fact.lo + u64(found_fact.n)
+		has_quotes := vt.lo > found_fact.lo &&
+			vt.lo + u64(vt.n) < fact_end &&
+			(cx.src[vt.lo - 1] == '"' || cx.src[vt.lo - 1] == '\'') &&
+			cx.src[vt.lo + u64(vt.n)] == cx.src[vt.lo - 1]
+		buf := make([dynamic]u8, 0, len(f.values[0]) + 6, cx.allocator) or_return
+		if has_quotes {
+			quote := cx.src[vt.lo - 1]
+			cx.spec.spell_attr_val(cx.spec.data, f.values[0], quote, &buf) or_return
+			push_splice(cx.splices, vt.lo, vt.lo + u64(vt.n), buf[:], v, full_rewalk = true) or_return
+			return nil
+		}
+		has_eq := vt.lo > found_fact.lo && kernel.index_byte(cx.src[found_fact.lo:vt.lo], '=') >= 0
+		if !has_eq {
+			if len(f.values[0]) == 0 {
+				return nil
+			}
+			append(&buf, `="`) or_return
+			cx.spec.spell_attr_val(cx.spec.data, f.values[0], '"', &buf) or_return
+			append(&buf, '"') or_return
+			push_splice(cx.splices, vt.lo, vt.lo, buf[:], v, full_rewalk = true) or_return
+			return nil
+		}
+		if unquoted_attr_needs_quotes(f.values[0]) {
+			append(&buf, '"') or_return
+			cx.spec.spell_attr_val(cx.spec.data, f.values[0], '"', &buf) or_return
+			append(&buf, '"') or_return
+		} else {
+			cx.spec.spell_attr_val(cx.spec.data, f.values[0], '"', &buf) or_return
+		}
+		push_splice(cx.splices, vt.lo, vt.lo + u64(vt.n), buf[:], v, full_rewalk = true) or_return
 		return nil
 	}
-	ins_at := el.open if el.empty else el.open - 1
-	buf := make([dynamic]u8, 0, len(f.attr) + len(f.values[0]) + 6, cx.allocator)
-	append_xml_attr(cx, f.attr, f.values[0], &buf, v, el.lo) or_return
-	push_splice(cx.splices, ins_at, ins_at, buf[:], v, full_rewalk = touches_xmlns) or_return
+	ins_at: u64
+	if el.empty {
+		ins_at = el.open
+	} else if el.open > 0 {
+		ins_at = el.open - 1
+		if ins_at > el.name && cx.src[ins_at - 1] == '/' {
+			ins_at -= 1
+		}
+	} else {
+		return refuse(.Bad_Handle, "cannot insert attribute on degenerate markup element", v, el.lo)
+	}
+	buf := make([dynamic]u8, 0, len(f.attr) + len(f.values[0]) + 6, cx.allocator) or_return
+	append_markup_attr(cx, f.attr, f.values[0], &buf, v, el.lo) or_return
+	push_splice(cx.splices, ins_at, ins_at, buf[:], v, full_rewalk = true) or_return
 	return nil
 }
 
 @(private = "file")
-emit_xml_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, f: Fact_Override) -> Error {
-	existing := collect_base_facts(cx.doc, v, f.kind, cx.allocator)
+emit_markup_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, f: Fact_Override) -> Error {
+	existing := collect_base_facts(cx.doc, v, f.kind, cx.allocator) or_return
 	defer delete(existing)
 	if f.deleted || len(f.values) == 0 {
-		for bf in existing { push_splice(cx.splices, bf.lo, bf.lo + u64(bf.n), base_node = v, full_rewalk = true) or_return }
+		for bf in existing {
+			push_splice(cx.splices, bf.lo, bf.lo + u64(bf.n), base_node = v, full_rewalk = true) or_return
+		}
 		return nil
 	}
-	buf := make([dynamic]u8, 0, 64, cx.allocator)
-	spell_xml_comment_runs(cx, f, &buf, v, el.lo) or_return
+	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+	spell_markup_comment_runs(cx, f, &buf, v, el.lo) or_return
 	if len(existing) > 0 {
-		last := existing[len(existing) - 1]
-		push_splice(cx.splices, existing[0].lo, last.lo + u64(last.n), buf[:], v, full_rewalk = true) or_return
+		// Replace the first comment and delete the remaining ones individually so intervening PIs/DOCTYPE stay intact.
+		push_splice(cx.splices, existing[0].lo, existing[0].lo + u64(existing[0].n), buf[:], v, full_rewalk = true) or_return
+		for bf in existing[1:] {
+			push_splice(cx.splices, bf.lo, bf.lo + u64(bf.n), base_node = v, full_rewalk = true) or_return
+		}
 		return nil
 	}
 	ins_at: u64
 	#partial switch f.kind {
-	case .Comment: ins_at = el.lo
-	case .Comment_Inline: ins_at = el.hi
+	case .Comment:
+		ins_at = el.lo
+	case .Comment_Inline:
+		ins_at = el.hi
 	case .Comment_Foot:
 		if v == tape.ROOT {
 			ins_at = el.hi
 		} else {
-			if el.empty { return refuse(.Fact_No_Place, "self-closing XML element cannot hold a foot comment", v, el.lo) }
+			if el.empty {
+				return refuse(.Fact_No_Place, "self-closing markup element cannot hold a foot comment", v, el.lo)
+			}
 			ins_at = el.close
 		}
 	}
@@ -415,13 +738,17 @@ emit_xml_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Ele
 
 @(private = "file")
 spell_markup_slot_inserts :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^Container_Delta, slot_ins: []int, sep: string, sep_before: bool) -> (out: []u8, err: Error) {
-	b := make([dynamic]u8, 0, 64, cx.allocator)
+	b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	for ins_i in slot_ins {
 		ins := d.inserted_members[ins_i]
 		use_sep := ins.key != tape.TEXT_KEY && len(sep) > 0
-		if use_sep && sep_before { append(&b, sep) }
+		if use_sep && sep_before {
+			append(&b, sep) or_return
+		}
 		spell_markup_insert(cx, base_c, ins, &b) or_return
-		if use_sep && !sep_before { append(&b, sep) }
+		if use_sep && !sep_before {
+			append(&b, sep) or_return
+		}
 	}
 	return b[:], nil
 }
@@ -429,111 +756,150 @@ spell_markup_slot_inserts :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^C
 @(private = "file")
 emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, stack: ^[dynamic]Handle) -> Error {
 	d := n.delta
-	if d == nil { return nil }
-	base_c := n.base
-	Child_Item :: struct {
-		kn, vn:                           tape.Node_Index,
-		name:                             string,
-		lead, lo, hi, head_lo, inline_hi: u64,
-		deleted, is_text:                 bool,
+	if d == nil {
+		return nil
 	}
-	items := make([dynamic]Child_Item, 0, 8, cx.allocator)
+	base_c := n.base
+	items := make([dynamic]Child_Item, 0, 8, cx.allocator) or_return
 	c, p, cerr := tape.children(tape.Reader{doc = cx.doc}, base_c, cx.allocator)
-	if cerr != nil { return cerr }
+	if cerr != nil {
+		return cerr
+	}
 	defer tape.destroy_children(&c)
 	has_text := false
 	if p == .Found {
 		for {
 			kn, vn, np := tape.next_child(tape.Reader{doc = cx.doc}, &c, .Group)
-			if np != .Found { break }
+			if np != .Found {
+				break
+			}
 			is_txt := is_text_run(cx.doc, vn)
-			if is_txt { has_text = true }
+			if is_txt {
+				has_text = true
+			}
 			name := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
 			lead, lo, hi := markup_extent(cx, vn)
 			head_lo, inline_hi := base_item_comment_bounds(cx.doc, vn, lo, hi)
-			is_del, ren_to := base_delta_status(d, name, 0, true)
-			if !is_del && len(ren_to) > 0 {
-				if is_txt || !cx.spec.is_name(transmute([]u8)ren_to) { return refuse(.Bad_Name, "cannot rename #text or use invalid XML name", kn) }
-				el := cx.spec.element(cx.doc, vn)
-				push_splice(cx.splices, el.lo + 1, el.name, slice.clone(transmute([]u8)ren_to, cx.allocator), base_c, full_rewalk = true) or_return
-				if el.end_tag {
-					push_splice(cx.splices, el.close + 2, el.close + 1 + el.name - el.lo, slice.clone(transmute([]u8)ren_to, cx.allocator), base_c, full_rewalk = true) or_return
-				}
+			is_del, ren_to, is_ren := markup_delta_status(d, name, cx.spec.case_fold)
+			append(&items, Child_Item{
+				kn        = kn,
+				vn        = vn,
+				name      = name,
+				ren_to    = ren_to,
+				lead      = lead,
+				lo        = lo,
+				hi        = hi,
+				head_lo   = head_lo,
+				inline_hi = inline_hi,
+				deleted   = is_del,
+				renamed   = is_ren,
+				is_text   = is_txt,
+			}) or_return
+		}
+	}
+
+	// Mark duplicate elements collapsed by array replacement before validating reorders or emitting renames.
+	array_replaced := make([dynamic]string, 0, 2, cx.allocator) or_return
+	pending_children := make([dynamic]Handle, 0, 4, cx.allocator) or_return
+	for &it in items {
+		if it.deleted {
+			continue
+		}
+		if !it.is_text && markup_contains_name(array_replaced[:], it.name, cx.spec.case_fold) {
+			it.deleted = true
+			continue
+		}
+		if ch, cn, ed := find_edited_child(cx.ov, it.vn); ed {
+			if cn.state == .Replaced && cn.val.kind == .Array && !it.is_text {
+				append(&array_replaced, it.name) or_return
 			}
-			append(&items, Child_Item{kn, vn, name, lead, lo, hi, head_lo, inline_hi, is_del, is_txt})
+			append(&pending_children, ch) or_return
 		}
 	}
 
 	if len(d.order) > 0 {
 		deleted_flags := make_deleted_flags(items[:], cx.allocator) or_return
 		defer delete(deleted_flags, cx.allocator)
-		validate_order(d.order, deleted_flags, len(d.inserted_members), cx.allocator) or_return
+		validate_order(d.order[:], deleted_flags, len(d.inserted_members), cx.allocator) or_return
 		if has_text {
 			if !cx.opts.reflow {
-				return refuse(.Layout_Reflow_Needed, "cannot reorder XML element containing #text runs", base_c, cx.spec.element(cx.doc, base_c).lo)
+				return refuse(.Layout_Reflow_Needed, "cannot reorder markup element containing #text runs", base_c, cx.spec.element(cx.doc, base_c).lo)
 			}
-			return emit_markup_reflow(cx, h, base_c)
+			return emit_markup_reflow(cx, h, n, base_c)
 		}
 	}
 
-	array_replaced := make([dynamic]string, 0, 2, cx.allocator)
 	for &it in items {
-		if it.deleted { continue }
-		if !it.is_text && slice.contains(array_replaced[:], it.name) {
-			it.deleted = true
-			continue
+		if !it.deleted && it.renamed {
+			if it.is_text || !cx.spec.is_name(transmute([]u8)it.ren_to) {
+				return refuse(.Bad_Name, "cannot rename #text or use invalid markup name", it.kn)
+			}
+			el := cx.spec.element(cx.doc, it.vn)
+			ren_bytes := transmute([]u8)it.ren_to
+			push_splice(cx.splices, el.lo + 1, el.name, ren_bytes, base_c, full_rewalk = true) or_return
+			if el.end_tag {
+				push_splice(cx.splices, el.close + 2, el.close + 1 + el.name - el.lo, ren_bytes, base_c, full_rewalk = true) or_return
+			}
 		}
-		if ch, cn, ed := find_edited_child(cx.ov, it.vn); ed {
-			if cn.state == .Replaced && cn.val.kind == .Array && !it.is_text { append(&array_replaced, it.name) }
-			append(stack, ch)
-		}
+	}
+	for ch in pending_children {
+		append(stack, ch) or_return
 	}
 
 	if len(d.order) > 0 {
-		places := make([dynamic]int, 0, len(items), cx.allocator)
-		for it, i in items { if !it.deleted { append(&places, i) } }
-		if len(places) > 0 {
-			last := items[places[len(places) - 1]]
-			sep := string(cx.src[last.lead:last.lo])
-			moves := make([dynamic]Move, 0, len(d.order) * 2, cx.allocator)
-			for raw, pos in d.order {
-				k := int(raw)
-				if pos > 0 {
-					if pos < len(places) {
-						append(&moves, Move{lo = items[places[pos - 1]].inline_hi, hi = items[places[pos]].head_lo})
-					} else if len(sep) > 0 {
-						push_move_str(&moves, sep, cx.allocator) or_return
-					}
-				}
-				if k < len(items) {
-					append(&moves, Move{lo = items[k].head_lo, hi = items[k].inline_hi})
-				} else {
-					ins := d.inserted_members[k - len(items)]
-					b := make([dynamic]u8, 0, 64, cx.allocator)
-					spell_xml_element(cx, ins.key, ins.value, &b) or_return
-					append(&moves, Move{text = b[:], written = true})
-				}
-			}
-			push_splice(cx.splices, items[places[0]].head_lo, last.inline_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
+		if emitted := emit_markup_reorder(cx, base_c, d, items[:]) or_return; emitted {
 			return nil
 		}
 	}
+	return emit_markup_slot_edits(cx, base_c, d, items[:])
+}
 
-	parent_el := cx.spec.element(cx.doc, base_c)
-	if len(items) == 0 && len(d.inserted_members) > 0 && parent_el.empty {
-		b := make([dynamic]u8, 0, 64, cx.allocator)
-		append(&b, '>')
-		for ins in d.inserted_members { spell_markup_insert(cx, base_c, ins, &b) or_return }
-		append_xml_close_tag(&b, string(cx.src[parent_el.lo + 1:parent_el.name]))
-		push_splice(cx.splices, parent_el.open, parent_el.hi, b[:], base_c, full_rewalk = true) or_return
-		return nil
+@(private = "file")
+emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^Container_Delta, items: []Child_Item) -> (emitted: bool, err: Error) {
+	places := make([dynamic]int, 0, len(items), cx.allocator) or_return
+	for it, i in items {
+		if !it.deleted {
+			append(&places, i) or_return
+		}
 	}
+	if len(places) == 0 {
+		return false, nil
+	}
+	last := items[places[len(places) - 1]]
+	sep := string(cx.src[last.lead:last.lo])
+	moves := make([dynamic]Move, 0, len(d.order) * 2, cx.allocator) or_return
+	for raw, pos in d.order {
+		k := int(raw)
+		if pos > 0 {
+			if pos < len(places) {
+				append(&moves, Move{lo = items[places[pos - 1]].inline_hi, hi = items[places[pos]].head_lo}) or_return
+			} else if len(sep) > 0 {
+				push_move_str(&moves, sep, cx.allocator) or_return
+			}
+		}
+		if k < len(items) {
+			append(&moves, Move{lo = items[k].head_lo, hi = items[k].inline_hi}) or_return
+		} else {
+			ins := d.inserted_members[k - len(items)]
+			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
+			spell_markup_element(cx, ins.key, ins.value, &b) or_return
+			append(&moves, Move{text = b[:], written = true}) or_return
+		}
+	}
+	push_splice(cx.splices, items[places[0]].head_lo, last.inline_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
+	return true, nil
+}
 
-	slots := make([][dynamic]int, len(items) + 1, cx.allocator)
+@(private = "file")
+emit_markup_slot_edits :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^Container_Delta, items: []Child_Item) -> Error {
+	parent_el := cx.spec.element(cx.doc, base_c)
+	slots := make([][dynamic]int, len(items) + 1, cx.allocator) or_return
 	for ins, i in d.inserted_members {
 		slot := ins.at if (ins.at >= 0 && ins.at < len(items)) else len(items)
-		if slots[slot].allocator.procedure == nil { slots[slot] = make([dynamic]int, 0, 2, cx.allocator) }
-		append(&slots[slot], i)
+		if slots[slot].allocator.procedure == nil {
+			slots[slot] = make([dynamic]int, 0, 2, cx.allocator) or_return
+		}
+		append(&slots[slot], i) or_return
 	}
 
 	sep := string(cx.src[items[len(items) - 1].lead:items[len(items) - 1].lo]) if len(items) > 0 else ""
@@ -542,7 +908,9 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 		slot_ins := slots[k]
 		if it.deleted {
 			txt: []u8
-			if len(slot_ins) > 0 { txt = spell_markup_slot_inserts(cx, base_c, d, slot_ins[:], string(cx.src[it.lead:it.lo]), true) or_return }
+			if len(slot_ins) > 0 {
+				txt = spell_markup_slot_inserts(cx, base_c, d, slot_ins[:], string(cx.src[it.lead:it.lo]), true) or_return
+			}
 			push_splice(cx.splices, it.lead, it.hi, txt, base_c, full_rewalk = true) or_return
 		} else {
 			surviving += 1
@@ -563,7 +931,9 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 					break
 				}
 			}
-			if all_ws { push_splice(cx.splices, last_hi, parent_el.close, base_node = base_c, full_rewalk = true) or_return }
+			if all_ws {
+				push_splice(cx.splices, last_hi, parent_el.close, base_node = base_c, full_rewalk = true) or_return
+			}
 		}
 	}
 
@@ -581,17 +951,35 @@ spell_markup_insert :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, ins: Member
 		if node_kind(cx.ov, ins.value) == .Array || node_kind(cx.ov, ins.value) == .Object {
 			return refuse(.Text_Markup, "cannot insert element or array as #text", base_c)
 		}
-		return cx.spec.spell_content(cx.spec.data, cx.ov, ins.value, out)
+		return cx.spec.spell_content(cx.spec.data, cx.ov, ins.value, tape.NO_NODE, out)
 	}
-	return spell_xml_element(cx, ins.key, ins.value, out)
+	return spell_markup_element(cx, ins.key, ins.value, out)
 }
 
 @(private = "file")
-emit_markup_reflow :: proc(cx: ^Markup_Cx, h: Handle, base_c: tape.Node_Index) -> Error {
+emit_markup_reflow :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, base_c: tape.Node_Index) -> Error {
 	el := cx.spec.element(cx.doc, base_c)
-	drop_splices_in_range(cx.splices, el.open, el.close, cx.allocator, keep_at_hi_node = base_c)
-	buf := make([dynamic]u8, 0, 64, cx.allocator)
-	cx.spec.spell_content(cx.spec.data, cx.ov, h, &buf) or_return
+	drop_splices_in_range(cx.splices, el.open, el.close)
+	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+	cx.spec.spell_content(cx.spec.data, cx.ov, h, tape.NO_NODE, &buf) or_return
+	if has_fact_override_kind(n, .Comment_Foot) {
+		spell_node_markup_comments(cx, n, .Comment_Foot, &buf) or_return
+	} else {
+		has_foot_del := false
+		for f in n.facts {
+			if f.kind == .Comment_Foot && f.deleted {
+				has_foot_del = true
+				break
+			}
+		}
+		if !has_foot_del {
+			for bf in tape.facts_of(cx.doc, base_c) {
+				if bf.kind == .Comment_Foot {
+					append(&buf, ..tape.span_bytes(cx.doc, bf.lo, bf.n)) or_return
+				}
+			}
+		}
+	}
 	push_splice(cx.splices, el.open, el.close, buf[:], base_c, full_rewalk = true, rewritten = true) or_return
 	return nil
 }

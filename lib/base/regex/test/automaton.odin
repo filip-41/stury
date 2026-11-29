@@ -594,3 +594,73 @@ test_invalid_utf8_give_back_and_folded_backref :: proc(t: ^testing.T) {
 	diff := search(`(?i)(.)\1`, "\x80\uFFFD", false, {})
 	testing.expectf(t, diff.err == "" && diff.lo < 0, "folded backref diff: %v", diff)
 }
+
+// Literal-prefix skipping across SIMD block boundaries (1-byte near/far, multi-byte DFA/VM head/window,
+// anchored, trailing newline, and invalid UTF-8) agrees across automaton whether, automaton spans, and backtracker.
+@(test)
+test_exact_prefix_skip_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		pat, tail: string,
+		lo, hi:    int, // relative to prefix length, or -1 for no match
+	}
+	cases := [?]Case {
+		{`authorization: [a-z]+`, "authorization: bearer", 0, 21},
+		{`authorization: [a-z]+`, "auth audit action", -1, -1},
+		{`ERROR [0-9]{3}`, "E_warn ERROR 503 ok", 7, 16},
+		{`Z[0-9]{4}`, "Z9988", 0, 5},
+		{`Z[0-9]{4}`, "Zabc", -1, -1},
+		{`ab\n`, "axab\n", 2, 5},
+		{`(?m)^ERROR`, "ERROR\n", 0, 5},
+		{`\AERROR`, "ERROR", -1, -1},
+		{`authorization: ([a-z]+)-\1`, "authorization: tok-tok", 0, 22},
+		{`[a-z]{1,4} authorization: ([a-z]+)-\1`, "hdr authorization: tok-tok", 0, 26},
+	}
+	// Offsets cover near (< 8), 16-byte, 64-byte, and multi-block SIMD boundaries.
+	pads := [?]int{1, 7, 8, 15, 16, 63, 64, 130}
+	for pad in pads {
+		prefix := strings.repeat("a", pad - 1, context.temp_allocator)
+		prefix = strings.concatenate({prefix, "\n"}, context.temp_allocator)
+		for c in cases {
+			text := strings.concatenate({prefix, c.tail}, context.temp_allocator)
+			want_lo := pad + c.lo if c.lo >= 0 else -1
+			want_hi := pad + c.hi if c.hi >= 0 else -1
+			for mode in ([?]Mode{{}, {ecma = true}}) {
+				if mode.ecma && (strings.contains(c.pat, `\1`) || strings.contains(c.pat, `(?m)`) || strings.contains(c.pat, `\A`)) {
+					continue
+				}
+				bt := search(c.pat, text, false, mode)
+				dfa_w := search(c.pat, text, true, mode, true)
+				dfa_s := search(c.pat, text, true, mode)
+				testing.expectf(
+					t,
+					bt.err == "" && bt.lo == want_lo && bt.hi == want_hi,
+					"bt pat=%q pad=%d mode=%v: got %d..%d want %d..%d",
+					c.pat, pad, mode, bt.lo, bt.hi, want_lo, want_hi,
+				)
+				testing.expectf(
+					t,
+					dfa_w.err == "" && (dfa_w.lo >= 0) == (want_lo >= 0),
+					"dfa_w pat=%q pad=%d mode=%v: got %v want %v",
+					c.pat, pad, mode, dfa_w.lo >= 0, want_lo >= 0,
+				)
+				testing.expectf(
+					t,
+					dfa_s.err == "" && dfa_s.lo == want_lo && dfa_s.hi == want_hi,
+					"dfa_s pat=%q pad=%d mode=%v: got %d..%d want %d..%d",
+					c.pat, pad, mode, dfa_s.lo, dfa_s.hi, want_lo, want_hi,
+				)
+			}
+		}
+	}
+	// Invalid UTF-8 between a false first-byte hit and the real multi-byte literal match.
+	for text in ([?]string{"a\xFFxab", "a\xFFab", "a\xFF", "\xFFa\xFFab"}) {
+		for mode in ([?]Mode{{}, {ecma = true}}) {
+			bt := search(`ab`, text, false, mode)
+			dfa_w := search(`ab`, text, true, mode, true)
+			dfa_s := search(`ab`, text, true, mode)
+			testing.expectf(t, dfa_w.err == "" && (dfa_w.lo >= 0) == (bt.lo >= 0), "invalid utf8 %q: dfa_w vs bt", text)
+			testing.expectf(t, dfa_s.err == "" && dfa_s.lo == bt.lo && dfa_s.hi == bt.hi, "invalid utf8 %q: dfa_s vs bt", text)
+		}
+	}
+}

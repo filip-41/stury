@@ -5,35 +5,16 @@ inputs:
     default: 31ce7c0a5e2ca6662405bbdabdfff2251afeda98
   llvm:
     default: "22"
+  need-llvm-tools:
+    description: Install llvm-objdump and wasm-ld (lld) even on Odin cache hit
+    default: "false"
+  need-sanitizers:
+    description: Install compiler-rt sanitizer runtimes (ASan/TSan) on Linux
+    default: "false"
 runs:
   using: composite
   steps:
-    - name: LLVM (Linux)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        want=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-        curl -fsSL -o "$RUNNER_TEMP/llvm.asc" https://apt.llvm.org/llvm-snapshot.gpg.key
-        got=$(gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }')
-        [ "$got" = "$want" ] || { echo "apt.llvm.org key fingerprint is '$got', expected $want"; exit 1; }
-        sudo install -d -m 0755 /etc/apt/keyrings
-        gpg --dearmor < "$RUNNER_TEMP/llvm.asc" | sudo tee /etc/apt/keyrings/apt.llvm.org.gpg > /dev/null
-        . /etc/os-release
-        echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-${{ inputs.llvm }} main" |
-          sudo tee /etc/apt/sources.list.d/apt.llvm.org.list > /dev/null
-        sudo apt-get update
-        # llvm-N-dev holds the headers and libLLVM that building Odin needs.
-        sudo apt-get install -y "clang-${{ inputs.llvm }}" "lld-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}-dev"
-        echo "/usr/lib/llvm-${{ inputs.llvm }}/bin" >> "$GITHUB_PATH"
-
-    - name: LLVM (macOS)
-      if: runner.os == 'macOS'
-      shell: bash
-      run: |
-        brew install "llvm@${{ inputs.llvm }}" "lld@${{ inputs.llvm }}"
-        echo "$(brew --prefix "llvm@${{ inputs.llvm }}")/bin" >> "$GITHUB_PATH"
-
-    - name: Odin source
+    - name: Odin cache key
       id: source
       shell: bash
       run: |
@@ -50,7 +31,7 @@ runs:
           macOS) release=macos$(sw_vers -productVersion | cut -d. -f1) ;;
           *) release=any ;;
         esac
-        echo "key=odin-$os-$release-${{ inputs.commit }}-llvm${{ inputs.llvm }}" >> "$GITHUB_OUTPUT"
+        echo "key=odin-$os-$release-${{ inputs.commit }}-llvm${{ inputs.llvm }}-slim" >> "$GITHUB_OUTPUT"
 
     - name: Cache Odin
       id: cache
@@ -58,6 +39,48 @@ runs:
       with:
         path: ~/odin
         key: ${{ steps.source.outputs.key }}
+
+    - name: LLVM (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        want=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+        curl -fsSL -o "$RUNNER_TEMP/llvm.asc" https://apt.llvm.org/llvm-snapshot.gpg.key
+        got=$(gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }')
+        [ "$got" = "$want" ] || { echo "apt.llvm.org key fingerprint is '$got', expected $want"; exit 1; }
+        sudo install -d -m 0755 /etc/apt/keyrings
+        gpg --dearmor < "$RUNNER_TEMP/llvm.asc" | sudo tee /etc/apt/keyrings/apt.llvm.org.gpg > /dev/null
+        . /etc/os-release
+        echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-${{ inputs.llvm }} main" |
+          sudo tee /etc/apt/sources.list.d/apt.llvm.org.list > /dev/null
+        sudo apt-get update -qq
+        # On cache hit only runtime/link libs are needed; llvm-N-dev is only required when building Odin.
+        pkgs=("clang-${{ inputs.llvm }}" "libllvm${{ inputs.llvm }}")
+        if [ "${{ inputs.need-sanitizers }}" = "true" ]; then
+          pkgs+=("libclang-rt-${{ inputs.llvm }}-dev")
+        fi
+        if [ "${{ steps.cache.outputs.cache-hit }}" != "true" ]; then
+          pkgs+=("lld-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}-dev")
+        elif [ "${{ inputs.need-llvm-tools }}" = "true" ]; then
+          pkgs+=("lld-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}")
+        fi
+        sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        echo "/usr/lib/llvm-${{ inputs.llvm }}/bin" >> "$GITHUB_PATH"
+
+    - name: LLVM (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        pkgs=("llvm@${{ inputs.llvm }}")
+        if [ "${{ steps.cache.outputs.cache-hit }}" != "true" ] || [ "${{ inputs.need-llvm-tools }}" = "true" ]; then
+          pkgs+=("lld@${{ inputs.llvm }}")
+        fi
+        brew install "${pkgs[@]}"
+        echo "$(brew --prefix "llvm@${{ inputs.llvm }}")/bin" >> "$GITHUB_PATH"
 
     - name: Build Odin
       if: steps.cache.outputs.cache-hit != 'true'
@@ -73,11 +96,13 @@ runs:
           # build.bat finds MSVC through vswhere and links bin/llvm/windows.
           Windows) cmd //c "build.bat release" ;;
         esac
+        # Strip git history, compiler C++ sources, and build intermediates before caching ~/odin.
+        rm -rf .git src tests examples proposals *.o *.obj *.pdb
 
     - name: Put Odin on PATH
       shell: bash
       run: |
-        bin=$(find ~/odin -type f \( -name odin -o -name odin.exe \) -perm -u+x | head -n 1)
+        bin=$(find ~/odin -maxdepth 2 -type f \( -name odin -o -name odin.exe \) | head -n 1)
         [ -n "$bin" ] || { echo "no odin executable in ~/odin"; exit 1; }
         dir=$(dirname "$bin")
         if command -v cygpath >/dev/null; then dir=$(cygpath -w "$dir"); fi

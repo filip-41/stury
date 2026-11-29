@@ -168,7 +168,7 @@ parts_join_with_no_build_on_one_thread :: proc(t: ^testing.T) {
 			// A text shorter than `PARALLEL_FROM` is built on one thread, so this text is made long enough to join.
 			rows := 400
 			src := seam_text(spec, rows, 4, comments, false)
-			for len(src) < build.PARALLEL_FROM {
+			for len(src) < tape.PARALLEL_FROM {
 				rows *= 2
 				src = seam_text(spec, rows, 4, comments, false)
 			}

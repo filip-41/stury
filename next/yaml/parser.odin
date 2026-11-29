@@ -1,6 +1,7 @@
 package yaml
 
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -103,6 +104,8 @@ Parser_State :: struct {
 	replaying:          bool,
 	needs_log:          bool,
 	resolve_scalars:    bool,
+	skip_mode:          u8, // 0 normal, 1 skip next value scalar, 2 muted inside skipped container / .Rest
+	emit_slow:          bool, // true when merge_keys || replaying || tag.n != 0 || pend_anch >= 0 || len(open) > 0
 	dialect:            tape.Yaml_Dialect,
 	merge_keys:         bool,
 	allow_complex_keys: bool,
@@ -139,6 +142,7 @@ parser_init :: proc(
 	p.max_depth = depth if depth != 0 else tape.DEFAULT_DEPTH
 	p.limit = expansion if expansion != 0 else tape.default_expansion(u64(len(src)))
 	p.merge_keys = merge_keys
+	p.emit_slow = merge_keys
 	p.allow_complex_keys = allow_complex_keys
 	p.needs_log = needs_log
 	p.resolve_scalars = resolve_scalars
@@ -385,7 +389,80 @@ scalar_tail :: #force_inline proc "contextless" (t: tape.Token) -> u64 {
 }
 
 @(private)
+sync_emit_slow :: #force_inline proc "contextless" (p: ^Parser) {
+	p.emit_slow = p.merge_keys || p.replaying || p.tag.n != 0 || p.pend_anch >= 0 || len(p.open) > 0
+}
+
+@(private)
 emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	if tok_in.role <= .Key && tok_in.kind <= .Plain && !p.emit_slow {
+		end := tok_in.lo + u64(tok_in.n) + u64((tok_in.spelling & tape.SPELLING_QUOTED) >> 1)
+		p.last_end = end
+		if p.open_roots == 0 {
+			p.saw_node = true
+			p.root_close = end
+		}
+		if p.sink == nil {
+			return true
+		}
+		if p.skip_mode != 0 {
+			if p.skip_mode == 1 {
+				p.skip_mode = 0
+			}
+			return true
+		}
+		return emit_raw_deliver(p, tok_in)
+	}
+	return emit_raw_slow(p, tok_in)
+}
+
+@(private = "file")
+emit_raw_deliver :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	t := tok_in
+	if p.resolve_scalars && t.kind == .Plain {
+		if t.spelling & tape.SPELLING_DECODE != 0 {
+			return emit_raw_slow(p, tok_in)
+		}
+		if p.dialect == .Core {
+			if t.n == 0 {
+				t.kind = .Null
+				if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+			} else {
+				lead := RESOLVABLE_LEAD[p.src[t.lo]]
+				if lead == 0 {
+					t.kind = .String
+				} else if lead == 1 {
+					c := word_class_alpha(p.src[t.lo:][:t.n])
+					if c == .Text {
+						t.kind = .String
+					} else {
+						t.kind = .Null if c == .Null else (.True if c == .True else .False)
+						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+					}
+				} else if lead == 2 {
+					if t.n == 1 {
+						t.kind = .Null
+						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+					} else {
+						t.kind = .String
+					}
+				} else {
+					t.kind, t.spelling = resolve_plain_number(p.src[t.lo:][:t.n], t.spelling)
+				}
+			}
+		} else if p.dialect == .Json {
+			t.kind, t.spelling = resolve_plain_json(p.src[t.lo:][:t.n], t.spelling)
+			if t.role == .Key && t.kind <= .True { t.spelling |= tape.SPELLING_DECODE }
+		} else {
+			t.kind = .String
+		}
+	}
+	return sink_give(p, t)
+}
+
+@(private = "file")
+emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	defer sync_emit_slow(p)
 	t := tok_in
 	#partial switch t.role {
 	case .Comment, .Comment_Inline, .Comment_Foot, .Directive:
@@ -413,7 +490,7 @@ emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
 			if p.tag.n == 0 && t.spelling & tape.SPELLING_DECODE == 0 {
 				if t.kind == .Plain {
 					if p.dialect == .Core {
-						if t.n == 0 || RESOLVABLE_LEAD[p.src[t.lo]] {
+						if t.n == 0 || RESOLVABLE_LEAD[p.src[t.lo]] != 0 {
 							t = resolve_plain_fast(p, t)
 						} else {
 							t.kind = .String
@@ -655,8 +732,7 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 	}
 
 	if ct == .Binary {
-		_, bok := base64_valid(text)
-		if !bok {
+		if !spell.base64_valid(text) {
 			return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
 		}
 		t.kind = .Bytes

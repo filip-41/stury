@@ -33,10 +33,11 @@ NO_LIMIT :: max(u64)
 
 // An open container, with the registers its close gives back. `seen` holds which members of a struct were read, kept
 // from the first key that arrives out of order, as until then the cursor says, with `SEEN_ON` set then, and `run` is
-// the cursor the members marked last reached. A struct's or a fixed array's `seen` has `SEEN_TARGET` when its bytes may
-// hold the target's own values, and a map's is 1 when the map held entries at its open. `data` is a list's first
-// element, a map, a fixed array or bit set's base, or a raw value's first byte. `owner` reads the container and
-// `target` is where it goes when the record before `b` is a wrapper's.
+// the cursor the members marked last reached (or for a `.Raw` container, its opening byte offset; for a `.Bit_Set`,
+// its next element index; for a pre-populated `.Map`, pointer to its `first_met` set). A struct's or a fixed array's
+// `seen` has `SEEN_TARGET` when its bytes may hold the target's own values, and a map's is 1 when the map held entries
+// at its open. `data` is a list's first element, a map, a fixed array or bit set's base, or a wide struct's bitset.
+// `owner` reads the container and `target` is where it goes when the record before `b` is a wrapper's.
 @(private)
 Frame :: struct {
 	a, b, c: u64,
@@ -63,11 +64,11 @@ SEEN_TARGET :: u64(1) << 61
 SEEN_BITS :: 61
 
 // The open levels a read keeps in its own frame. A deeper text moves them to the read's scratch allocator.
-@(private = "file")
+@(private)
 FRAME_ROOM :: 64
 
 // The target bytes a read keeps in its own frame. A larger target's are kept in the read's scratch allocator.
-@(private = "file")
+@(private)
 BEFORE_ROOM :: 128
 
 // Cold state flags of `Reader`, packed into one byte inside Cache Line 0.
@@ -96,7 +97,6 @@ Reader :: struct {
 	room:             int, // the frames `frames` holds
 	borrow:           bool,
 	flags:            Reader_Flags,
-	optional_seconds: bool, // a date-time may omit `:SS`, as TOML 1.1 allows
 	plan:             ^Plan,
 	expected:         ^hook.Expected_Memo, // used by `Text_Reader` walks with `.Expects`
 	// Cold fields past Cache Line 0.
@@ -119,6 +119,7 @@ Reader :: struct {
 	// One past the head of the last tag 1 the walk gave, so a number that starts there is a count of seconds since the
 	// epoch, as a `time.Time` takes it, which the format notes. 0 for none, as a value after a tag starts past the tag's first byte.
 	epoch:            u64,
+	optional_seconds: bool, // a date-time may omit `:SS`, as TOML 1.1 allows
 	allocator:        runtime.Allocator, // the caller's, counted under `Budget.memory` (persistent result data)
 	caller:           runtime.Allocator, // the one a dynamic array or map read keeps for its owner
 	scratch:          runtime.Allocator, // short-lived read scratch (frames, before, held, seen, first_met, refusing tables)
@@ -141,9 +142,23 @@ Text_Reader :: struct {
 	protocol:     hook.Protocol({.Skips, .Expects}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-// The hook of a read of a delimited text, whose records hold cells by the header's places. Once a record's keys mapped
-// its columns to members, every later record of a text of fixed width is replayed: the walk gives its cells with no
-// key, each read by that map, with `b` at its column.
+// The hook of a read under `.Refuse`: a `Reader` given every token of the text, which judges the keys of each object as
+// it closes via `hook.Open_Keys`, so a key repeated in any object — including skipped subtrees or past a refusal —
+// ends the read with `.Duplicate_Key` at its first byte. The walk skips nothing, so the hook tracks skipped values.
+Refusing_Reader :: struct {
+	using reader: Reader,
+	passing:      int,  // containers open in a value the read passes
+	ends:         bool, // the `End` that closes the value passed goes to the read, which took its opening
+	value:        bool, // the next value is one the read passes, as it passed its key
+	done:         bool, // the read takes no more tokens
+	keys:         hook.Open_Keys,
+	keys_room:    [hook.OPEN_KEYS_INLINE]hook.Open_Key,
+	protocol:     hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
+}
+
+// The hook of a read of a delimited text, whose records hold cells by the header's places. Once row 0's keys map
+// its columns to members, every later fixed-width record is replayed as each cell arrives with no key, with `b` at its
+// column.
 Cells_Reader :: struct {
 	using reader: Reader,
 	replay:       hook.Replay,
@@ -151,6 +166,7 @@ Cells_Reader :: struct {
 	taken:        int,
 	alike:        bool,
 	learn:        Learn,
+	cols:         u8, // saturating count of keys seen in row 0 (caps replay at `hook.COLUMN_BITS`)
 	columns:      [hook.COLUMN_BITS]Column, // each column the first record took, in its order
 	row:          [2]Record, // the records of a target that is one row, which `one_row` reads its records by
 	protocol:     hook.Protocol({.Skips, .Columns, .Cell_Values}, hook.Unused, hook.Unused, hook.Unused),
@@ -158,7 +174,7 @@ Cells_Reader :: struct {
 
 // A column of a replayed record: the record that reads its cell, the member's place, and how a cell with nothing to
 // decode is read with no call.
-@(private)
+@(private = "file")
 Column :: struct {
 	rec:    ^Record,
 	offset: u32,
@@ -174,7 +190,7 @@ when size_of(uintptr) == 8 {
 }
 
 // How a replayed record reads a cell with nothing to decode.
-@(private)
+@(private = "file")
 Cell_Read :: enum u8 {
 	Hook, // through the hook, as a kind the replay has no read of its own for
 	String,
@@ -185,7 +201,7 @@ Cell_Read :: enum u8 {
 }
 
 // Where a `Cells_Reader` stands in learning its columns.
-@(private)
+@(private = "file")
 Learn :: enum u8 {
 	Before, // no record opened yet
 	Learning, // in the first record
@@ -194,7 +210,7 @@ Learn :: enum u8 {
 }
 
 // The open frames while a delimited text's record is open: the read's own, the root list's and the record's.
-@(private)
+@(private = "file")
 RECORD_SP :: 3
 
 // The text reader's hook, `reader_hook` with `number` the format's reader of a number token.
@@ -202,10 +218,73 @@ text_hook :: #force_inline proc "contextless" (h: ^Text_Reader, s: hook.Regs, t:
 	return reader_hook(&h.reader, s, t, number, false)
 }
 
+// The refusing reader's hook: records every key and container boundary in `h.keys`, then forwards `t` to `reader_hook`
+// unless the read is passing it. Always returns `.Next` because `Refusing_Reader.protocol` declares `{}`.
+refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
+	hook.open_keys_token(&h.keys, t)
+	if h.done || .Dead in h.flags {
+		return s, .Next
+	}
+	if h.passing > 0 {
+		if t.role == .Value && t.kind >= .Array {
+			h.passing += -1 if t.kind == .End else 1
+			if h.passing == 0 && h.ends {
+				h.ends = false
+				r, _ := reader_hook(&h.reader, s, t, number, false)
+				return r, .Next
+			}
+		}
+		return s, .Next
+	}
+	if h.value && t.role == .Value {
+		h.value = false
+		if t.kind == .Array || t.kind == .Object {
+			h.passing, h.ends = 1, false
+		}
+		return s, .Next
+	}
+	r, action := reader_hook(&h.reader, s, t, number, false)
+	#partial switch action {
+	case .Skip:
+		if t.role == .Key {
+			h.value = true
+		} else if t.kind == .Array || t.kind == .Object {
+			h.passing, h.ends = 1, true
+		}
+	case .Rest:
+		h.done = true
+	}
+	return r, .Next
+}
+
+// Frees any heap buffer grown by `h.keys`. Safe to invoke repeatedly.
+@(private)
+refusing_free :: #force_inline proc "contextless" (h: ^Refusing_Reader) {
+	hook.open_keys_destroy(&h.keys)
+}
+
+// The error of a refusing read whose walk ended with `err`: judges objects still open, frees `h.keys`, and returns
+// `.Duplicate_Key` at the earliest repeated key unless a walk fault precedes it or duplicate-key memory failed
+// (`refused != nil` takes precedence over `repeat` because an earlier duplicate in an outer object may have been missed).
+@(require_results)
+refusing_end :: proc "contextless" (h: ^Refusing_Reader, err: tape.Error, rules: ^tape.Rules) -> tape.Error {
+	hook.open_keys_finish(&h.keys)
+	refused, repeat := h.keys.refused, h.keys.repeat
+	hook.open_keys_destroy(&h.keys)
+	if refused != nil {
+		return err if err != nil else refused
+	}
+	if repeat != hook.NO_REPEAT {
+		if f, is_fault := err.(tape.Fault); err == nil || is_fault && f.at > repeat {
+			return tape.Fault{at = repeat, rules = rules, kind = .Duplicate_Key}
+		}
+	}
+	return err
+}
+
 // The delimited reader's hook: `reader_hook` for cells, which learns the columns in the first record and replays the
-// records after it.
+// records after it as each cell arrives.
 cells_hook :: #force_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
-	// A record is replayed only once its columns are learnt.
 	if h.replay.replays {
 		return replay_cell(h, s, t, number)
 	}
@@ -222,13 +301,161 @@ cells_hook :: #force_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, 
 	return learn_columns(h, s, t, number)
 }
 
+// `cells_hook` before columns are mapped: intercepts single-row targets (`one_row`), maps row 0's columns for struct
+// targets, and disables replay on non-object rows, non-struct targets, taken columns at index >= `hook.COLUMN_BITS`,
+// repeated struct columns, or refusals.
+@(private = "file")
+learn_columns :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
+	#partial switch h.learn {
+	case .Before:
+		if t.kind == .Array && h.sp == 1 {
+			#partial switch (^Record)(uintptr(s.b) - size_of(Record)).kind {
+			case .Struct, .Required, .Map:
+				return one_row(h, s, t)
+			}
+		}
+		if t.role == .Value && h.sp == RECORD_SP - 1 {
+			if t.kind == .Object {
+				kind := (^Record)(uintptr(s.b) - size_of(Record)).kind
+				h.learn = .Learning if kind == .Struct || kind == .Required else .Off
+				h.cols = 0
+			} else if t.kind == .Array {
+				h.learn = .Off
+			}
+		}
+	case .Learning:
+		r, a := reader_hook(&h.reader, s, t, number, true)
+		if .Dead in h.flags {
+			h.learn = .Off
+		} else if t.role == .Key {
+			col := h.cols
+			if h.cols < hook.COLUMN_BITS {
+				h.cols += 1
+			}
+			if a == .Next {
+				column := (^Record)(uintptr(r.b) - size_of(Record))
+				// Disable replay if a taken column lies at/past `COLUMN_BITS` (bit 63 collapses all trailing columns)
+				// or repeats a member under `.Last` (compare `meta`, catching solo record copies on `a,b,a`).
+				repeated := col >= hook.COLUMN_BITS || h.taken == hook.COLUMN_BITS
+				for taken in h.columns[:h.taken] {
+					repeated ||= taken.rec.meta == column.meta
+				}
+				if repeated {
+					h.learn = .Off
+				} else {
+					read := Cell_Read.Hook
+					#partial switch column.kind {
+					case .String: read = .String
+					case .I64: read = .I64
+					case .F64: read = .F64
+					case .I8 ..= .I32, .U8 ..= .F32: read = .Number
+					case .Bool: read = .Bool
+					}
+					h.columns[h.taken] = {column, column.offset, column.kind, read}
+					h.taken += 1
+				}
+			}
+		} else if t.kind == .End && h.sp == RECORD_SP - 1 {
+			h.learn = .Ready
+		}
+		return r, a
+	}
+	return reader_hook(&h.reader, s, t, number, true)
+}
+
+// Opens the text `t` for a single-row target (a struct or map): copies the target's record into `h.row[0]` with
+// `stride = 1` and limit `a = s.c + 1` so row 0 advances `c` to `a`, and any second row hits `grow_list` -> `.Too_Many`
+// via `POSITION_BLOCK`.
+@(private = "file")
+one_row :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	h.row[0] = (^Record)(uintptr(s.b) - size_of(Record))^
+	h.row[1] = {word = NO_KEY, kind = .End}
+	h.row[0].stride = 1
+	f, ok := push(&h.reader, s, nil)
+	if !ok {
+		return refuse_memory(&h.reader, s, t)
+	}
+	f.b, f.owner, f.seen = u64(uintptr(&POSITION_BLOCK[1])), &POSITION_BLOCK[0], h.frames[0].seen & SEEN_TARGET
+	return {s.c + 1, u64(uintptr(&h.row[1])), s.c}, .Next
+}
+
+// Reads one token of a replayed fixed-width record: each cell by the column at `b`, and `.End` closing the record.
+// Invariants for `#no_bounds_check`: `h.replay.replays` is true only while a fixed-width record is open
+// (`h.sp == RECORD_SP >= 1`), no `.Key` or fact tokens arrive inside a replayed record, `s.b` points within
+// `h.columns[:h.taken]`, and for plain string cells `t.lo + u64(t.n) <= h.len`.
+@(private = "file")
+replay_cell :: #force_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) #no_bounds_check {
+	if t.kind == .End {
+		h.replay.replays = false
+		h.sp -= 1
+		f := &h.frames[h.sp]
+		return {f.a, f.b, f.c + u64((^Record)(uintptr(f.b) - size_of(Record)).stride)}, .Next
+	}
+	column := (^Column)(uintptr(s.b))
+	next := hook.Regs{s.a, s.b + size_of(Column), s.c}
+	if t.kind == .String && t.spelling & tape.SPELLING_DECODE == 0 {
+		dest := uintptr(s.c) + uintptr(column.offset)
+		src := h.base[:h.len]
+		switch column.read {
+		case .Hook:
+		case .String:
+			if h.borrow {
+				(^string)(dest)^ = string(src[t.lo:][:t.n])
+			} else if !copy_span(h, dest, t.lo, t.n) {
+				return replay_refuse_memory(h, column.rec, s.c, t)
+			}
+			return next, .Next
+		case .I64:
+			if v, ok := spell.integer_short(src, t.lo, t.lo + u64(t.n)); ok {
+				(^i64)(dest)^ = v
+				return next, .Next
+			}
+		case .F64:
+			if v, ok := spell.float_short(src, t.lo, t.lo + u64(t.n)); ok {
+				(^f64)(dest)^ = v
+				return next, .Next
+			}
+		case .Number:
+			if v, ok := spell.number_short(src, t.lo, t.lo + u64(t.n)); ok && store_number(column.kind, v, dest, t.n) {
+				return next, .Next
+			}
+		case .Bool:
+			if bval, bok := match_bool_word(raw_data(src), t.lo, u64(len(src)), t.n); bok {
+				(^bool)(dest)^ = bval
+				return next, .Next
+			}
+		}
+	}
+	return replay_cold(h, s, t, number)
+}
+
+// Ends replay and refuses on allocation failure inside a replayed string cell without perturbing `replay_cell`'s CFG.
+@(private = "file")
+replay_refuse_memory :: #force_no_inline proc "contextless" (h: ^Cells_Reader, rec: ^Record, c: u64, t: tape.Token) -> (hook.Regs, hook.Action) {
+	h.replay.replays = false
+	return refuse_memory(h, {NO_LIMIT, u64(uintptr(rec)) + size_of(Record), c}, t)
+}
+
+// A replayed record's cell its column does not read in place, read through the hook by the column's record. A refusal
+// ends the replay, so the record's other tokens reach the refused read's state.
+@(private = "file")
+replay_cold :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
+	column := (^Column)(uintptr(s.b))
+	r, a := reader_hook(&h.reader, {NO_LIMIT, u64(uintptr(column.rec)) + size_of(Record), s.c}, t, number, true)
+	if .Dead in h.flags {
+		h.replay.replays = false
+		return r, a
+	}
+	return {s.a, s.b + size_of(Column), s.c}, a
+}
+
 // The records a refused read reads every token by: a `Dead` record, which takes every value to a cold path, and an
 // `End` record, which every key misses.
 @(private, rodata)
 DEAD_BLOCK := [2]Record{{word = NO_KEY, kind = .Dead}, {word = NO_KEY, kind = .End}}
 
-// The records of a struct read by position: a `Position` record, which takes every element to a cold path, and an
-// `End` record.
+// The records of a struct read by position (and of frame 1's sentinel in parallel list workers): a `Position` record
+// taking every element to a cold path, and an `End` record.
 @(private, rodata)
 POSITION_BLOCK := [2]Record{{word = NO_KEY, kind = .Position}, {word = NO_KEY, kind = .End}}
 
@@ -290,23 +517,20 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 	#assert(size_of(m_buf) == size_of(hook.Read_Budget))
 	#assert(align_of(hook.Read_Budget) <= align_of(u64))
 	m := (^hook.Read_Budget)(rawptr(&m_buf[0]))
-	scratch_buf: [size_of(hook.Memory_Budget) / size_of(u64)]u64 = ---
-	#assert(size_of(scratch_buf) == size_of(hook.Memory_Budget))
-	#assert(align_of(hook.Memory_Budget) <= align_of(u64))
 	allocator := caller
 	scratch: runtime.Allocator
 	if opts.budget.memory == 0 {
-		scratch = parallel_scratch_backing(opts, allocator)
+		scratch = hook.scratch_backing(opts, allocator)
 	} else {
 		allocator = hook.read_budget(m, opts, caller)
-		scratch = hook.scratch(opts, allocator, (^hook.Memory_Budget)(rawptr(&scratch_buf[0])))
+		scratch = hook.scratch(opts, allocator, nil)
 	}
 	frames: [FRAME_ROOM]Frame = ---
 	flags := reader_flags(dups, uopts, made)
 	ctx := context
 	ctx.allocator = allocator
-	// Unzeroed backing for `H` so `Cells_Reader.columns`/`row` (1,104 B) are not zeroed on every call, while every live
-	// field of `Reader` and `H` is initialized once below.
+	// Unzeroed backing for `H` so `Cells_Reader.columns`/`row` and `Refusing_Reader.keys_room` are not zeroed on every
+	// call, while every live field of `Reader` and `H` is initialized once below.
 	hk_buf: [size_of(H) / size_of(u64)]u64 = ---
 	#assert(size_of(hk_buf) == size_of(H))
 	#assert(align_of(H) <= align_of(u64))
@@ -329,9 +553,7 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 		}
 	}
 	regs := hook.Regs{NO_LIMIT, u64(uintptr(plan.root)), u64(uintptr(target))}
-	// TOML derives its own `hook.scratch` from `allocator` so its tree stays inside `m`'s shared budget.
-	walk_alloc := allocator if format.id >= tape.FORMAT_ID_TOML && format.id < tape.FORMAT_ID_XML else scratch
-	_, err, _ := walk(src, opts, hk, &regs, walk_alloc, &h.ctx)
+	_, err, _ := walk(src, opts, hk, &regs, scratch, &h.ctx)
 	if err == nil {
 		err = h.err
 	} else if .Dead not_in h.flags {
@@ -356,6 +578,119 @@ make_temp_plan :: #force_no_inline proc(T: typeid, tag: string, caller: runtime.
 @(private, cold)
 destroy_temp_plan :: #force_no_inline proc(plan: ^Plan) {
 	plan_destroy(plan)
+}
+
+@(private)
+plan_matches :: #force_inline proc "contextless" (plan: ^Plan, T: typeid, tag: string) -> bool {
+	return plan.type == T && len(plan.tag) == len(tag) && (raw_data(plan.tag) == raw_data(tag) || plan.tag == tag)
+}
+
+@(private)
+reader_flags :: proc "contextless" (dups: tape.Duplicates, uopts: Unmarshal_Options, made: bool) -> (flags: Reader_Flags) {
+	if dups == .First {
+		flags += {.First}
+	}
+	if uopts.refuse_unknown {
+		flags += {.Unknown}
+	}
+	if made {
+		flags += {.Made}
+	}
+	return
+}
+
+// Initializes `hk` and its embedded `Reader` over `src` with inline `frames`. For `Text_Reader`, callers with
+// `.Expects` walks must assign a stack-local `^hook.Expected_Memo` to `hk.expected` after calling `init_reader`.
+@(private)
+init_reader :: #force_inline proc(
+	hk: ^$H,
+	src: []u8,
+	format: ^tape.Format,
+	plan: ^Plan,
+	flags: Reader_Flags,
+	borrow: bool,
+	path: ^[dynamic]tape.Step,
+	target: rawptr,
+	allocator, caller, scratch: runtime.Allocator,
+	ctx: ^runtime.Context,
+	frames: []Frame,
+) {
+	h := &hk.reader
+	h^ = {
+		base      = raw_data(src),
+		len       = u64(len(src)),
+		frames    = raw_data(frames),
+		sp        = 1,
+		room      = len(frames),
+		borrow    = borrow,
+		flags     = flags,
+		plan      = plan,
+		home      = raw_data(frames),
+		format    = format,
+		path      = path,
+		target    = uintptr(target),
+		allocator = allocator,
+		caller    = caller,
+		scratch   = scratch,
+		ctx       = ctx^,
+	}
+	h.held.allocator = scratch
+	when H == Cells_Reader {
+		hk.replay = {}
+		hk.dropped = 0
+		hk.taken = 0
+		hk.alike = true
+		hk.learn = .Before
+		hk.cols = 0
+	} else when H == Refusing_Reader {
+		hk.passing = 0
+		hk.ends = false
+		hk.value = false
+		hk.done = false
+		hook.open_keys_init(&hk.keys, hk.keys_room[:], src, format, scratch, &h.ctx)
+	} else {
+		hk.expected = nil
+	}
+}
+
+@(private)
+snapshot_before :: #force_inline proc(h: ^Reader, target: rawptr, before_buf: []u8) -> bool {
+	size := uint(h.plan.size)
+	if size <= uint(len(before_buf)) {
+		#no_bounds_check h.before = before_buf[:size]
+	} else {
+		block, berr := runtime.mem_alloc_non_zeroed(int(size), 1, h.scratch)
+		if berr != nil || len(block) < int(size) {
+			if raw_data(block) != nil {
+				runtime.mem_free_with_size(raw_data(block), len(block), h.scratch)
+			}
+			return false
+		}
+		#no_bounds_check h.before = block[:size]
+	}
+	if size > 0 {
+		intrinsics.mem_copy_non_overlapping(raw_data(h.before), target, int(size))
+	}
+	return true
+}
+
+@(private, cold)
+cleanup_reader :: #force_no_inline proc(h: ^Reader, before_room: int) {
+	if h.frames != h.home {
+		runtime.mem_free_with_size(h.frames, h.room * size_of(Frame), h.scratch)
+	}
+	if h.map_keys != nil {
+		runtime.mem_free_with_size(raw_data(h.map_keys), len(h.map_keys) * size_of(tape.Token), h.scratch)
+	}
+	if h.zero != nil {
+		runtime.mem_free_with_size(raw_data(h.zero), len(h.zero), h.scratch)
+	}
+	if len(h.before) > before_room {
+		runtime.mem_free_with_size(raw_data(h.before), len(h.before), h.scratch)
+	}
+	if h.held != nil {
+		held_free(h)
+	}
 }
 
 // The hook. A value's open takes no call on the hot kinds, and a key takes none when it is the one the struct expects
@@ -417,13 +752,7 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 			}
 			return indirect(h, {s.a, s.b, s.c}, t, number, CELLS)
 		}
-		if t.spelling & tape.SPELLING_DECODE == 0 {
-			if h.borrow {
-				(^runtime.Raw_String)(dest)^ = {h.base[t.lo:], int(t.n)}
-			} else if !copy_span(h, dest, t.lo, t.n) {
-				return refuse_memory(h, {s.a, s.b, s.c}, t)
-			}
-		} else if !store_string(h, t, dest) {
+		if _, ok := store_text(h, t, dest, false); !ok {
 			return refuse_memory(h, {s.a, s.b, s.c}, t)
 		}
 	case .Number:
@@ -473,41 +802,34 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 // Whether key token `t` is the key of record `k`: a plain string key of its length, with its bytes. A key of at most
 // eight bytes is one load masked by `tail`, which needs eight bytes of the text from the key on, and a longer one its
 // first and last eight bytes, and past sixteen the rest compared out of line.
-// Invariant for `#no_bounds_check`: when `KEY_MASK` matches `k.word`, `t` has `SPELLING_DECODE == 0` so the walk
-// guarantees `t.lo + u64(t.n) <= h.len`; for `n <= 8` the `t.lo + 8 <= h.len` guard precedes `load8`, and for `n > 8`
-// both `p[:8]` and `p[n - 8:n]` lie inside `h.base[:h.len]`.
+// Invariant for `#no_bounds_check`: when `hook.KEY_MASK` matches `k.word`, `t` has `SPELLING_DECODE == 0` so the walk
+// guarantees `t.lo + u64(t.n) <= h.len`; for `n <= 8` the `t.lo + 8 <= h.len` guard precedes `kernel.load8`, and for
+// `n > 8` both `p[:8]` and `p[n - 8:n]` lie inside `h.base[:h.len]`.
 @(private)
 key_hit :: #force_inline proc "contextless" (h: ^Reader, k: ^Record, t: tape.Token) -> bool #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
 		#panic("key_hit assumes little-endian Token layout")
 	}
-	if (transmute([2]u64)t)[1] & KEY_MASK != k.word {
+	if (transmute([2]u64)t)[1] & hook.KEY_MASK != k.word {
 		return false
 	}
 	p := h.base[t.lo:]
 	n := u64(t.n)
 	if n <= 8 {
-		return t.lo + 8 <= h.len && (load8(p) ~ k.head) & k.tail == 0
+		return t.lo + 8 <= h.len && (kernel.load8(p) ~ k.head) & k.tail == 0
 	}
-	if load8(p) != k.head || load8(p[n - 8:]) != k.tail {
+	if kernel.load8(p) != k.head || kernel.load8(p[n - 8:]) != k.tail {
 		return false
 	}
 	return n <= 16 || key_rest(h, k, p, n)
 }
 
-// `kernel.load8` for the polymorphic procs of other files, whose bodies a check of the package with no instance does
-// not see using an import.
-@(private)
-load8 :: #force_inline proc "contextless" (p: [^]u8) -> u64 {
-	return kernel.load8(p)
-}
-
 // Whether the middle bytes past the first eight and before the last eight of the `n`-byte key at `p` are those of
 // record `k`'s name.
-// Invariant for `#no_bounds_check`: called from `key_hit` only after proving `n > 16`, `k.word` matched (so
+// Invariant for `#no_bounds_check`: called only after proving `n > 16`, `k.word` matched (so
 // `len(h.plan.meta[k.meta].name) == n` and `k.meta < len(h.plan.meta)`), `t.lo + n <= h.len`, and both `p[:8]` and
 // `p[n - 8:n]` already match `name`.
-@(private = "file", cold)
+@(private, cold)
 key_rest :: #force_no_inline proc "contextless" (h: ^Reader, k: ^Record, p: [^]u8, n: u64) -> bool #no_bounds_check {
 	return string(p[8:n - 8]) == h.plan.meta[k.meta].name[8:n - 8]
 }
@@ -570,20 +892,11 @@ write_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, kind: Read
 	}
 }
 
-@(private = "file")
+@(private)
 F32_NORMAL_BITS :: u64(0x3810_0000_0000_0000) // binary64 bit pattern of 2^-126 (smallest normal f32)
 
 @(private = "file")
 F32_MAX_BITS :: u64(0x47EF_FFFF_E000_0000) // binary64 bit pattern of max(f32)
-
-// Whether the binary64 `v` of a decimal may narrow to a different `f32` than the decimal rounds to: its low 29 bits are
-// a normal `f32`'s midpoint, or it is below the normal range, where an `f32` keeps fewer bits. Otherwise a cast rounds
-// once.
-@(private)
-f32_double_rounds :: #force_inline proc "contextless" (v: f64) -> bool {
-	u := transmute(u64)v & 0x7FFF_FFFF_FFFF_FFFF
-	return u & (1 << 29 - 1) == 1 << 28 || u - 1 < F32_NORMAL_BITS - 1
-}
 
 // The record that reads the container a frame holds.
 @(private)
@@ -600,19 +913,15 @@ wrapper :: #force_inline proc "contextless" (kind: Read_Kind) -> bool {
 }
 
 // `true` and `false` read in one 8-byte load when at least 8 bytes remain in `src`.
-@(private)
+// Precondition for `#no_bounds_check`: `base` holds at least `hi_len` bytes, so `lo + 8 <= hi_len` guarantees
+// `kernel.load8(base[lo:])` is in bounds.
+@(private = "file")
 match_bool_word :: #force_inline proc "contextless" (base: [^]u8, lo, hi_len: u64, n: u32) -> (val, ok: bool) #no_bounds_check {
 	if lo + 8 <= hi_len {
-		w := load8(base[lo:])
+		w := kernel.load8(base[lo:])
 		if n == 4 && u32(w) == 0x6575_7274 || n == 5 && w & 0xFF_FFFF_FFFF == 0x65_736C_6166 {
 			return n == 4, true
 		}
 	}
 	return false, false
-}
-
-// The index of record `r` in its block, the block's first record being `first`.
-@(private)
-index_in :: #force_inline proc "contextless" (r, first: ^Record) -> int {
-	return int((uintptr(r) - uintptr(first)) / size_of(Record))
 }

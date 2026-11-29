@@ -25,6 +25,21 @@ WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
 """.strip()
 
 
+def _prune_wasm_cache(prefix: str, keep: Path, max_keep: int = 2) -> None:
+    try:
+        matches = [
+            p for p in CACHE_DIR.glob(f"{prefix}*.wasm")
+            if p != keep and not p.name.startswith(".") and p.is_file()
+        ]
+    except OSError:
+        return
+    if len(matches) < max_keep:
+        return
+    matches.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for old in matches[max_keep - 1 :]:
+        old.unlink(missing_ok=True)
+
+
 def run_wasm_probe(
     odin: str,
     probe_pkg: str,
@@ -39,7 +54,8 @@ def run_wasm_probe(
         return False, "node is required to execute Wasm probes (install Node.js or set NODE=...)"
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    slug = f"{probe_pkg.replace('/', '-')}-{features.replace(',', '_')}-{opt}-{key[:12]}.wasm"
+    cache_prefix = f"{probe_pkg.replace('/', '-')}-{features.replace(',', '_')}-{opt}-"
+    slug = f"{cache_prefix}{key[:12]}.wasm"
     out_wasm = CACHE_DIR / slug
 
     if not out_wasm.is_file():
@@ -70,6 +86,7 @@ def run_wasm_probe(
             tmp_wasm.unlink(missing_ok=True)
             if not out_wasm.is_file():
                 raise
+        _prune_wasm_cache(cache_prefix, out_wasm)
 
     try:
         run_res = subprocess.run(

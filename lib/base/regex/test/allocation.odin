@@ -357,3 +357,41 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Passing a zero `mem.Allocator{}` (nil procedure) to `compile`, `refusal`, `sample`, or `scratch_make` returns
+// `.Memory` cleanly without crashing.
+@(test)
+test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	valid := growing(&arena)
+	defer virtual.arena_destroy(&arena)
+	zero: mem.Allocator
+
+	for syntax in ([?]regex.Syntax{.Oniguruma, .Ecma, .I_Regexp, .I_Regexp_Anchored}) {
+		_, err := regex.compile(`[a-z]+`, syntax, {}, zero, zero)
+		testing.expectf(t, err.kind == .Memory, "compile(%v, zero, zero): %v", syntax, err)
+		_, err = regex.compile(`[a-z]+`, syntax, {}, zero, valid)
+		testing.expectf(t, err.kind == .Memory, "compile(%v, zero, valid): %v", syntax, err)
+		_, err = regex.compile(`[a-z]+`, syntax, {}, valid, zero)
+		testing.expectf(t, err.kind == .Memory, "compile(%v, valid, zero): %v", syntax, err)
+	}
+
+	testing.expect_value(t, regex.refusal(`[a-z]+`, .Oniguruma, {}, zero, zero).kind, regex.Error_Kind.Memory)
+	testing.expect_value(t, regex.refusal(`[a-z]+`, .Oniguruma, {}, valid, zero).kind, regex.Error_Kind.Memory)
+	testing.expect_value(t, regex.refusal(`(`, .Oniguruma, {}, zero, valid).kind, regex.Error_Kind.Memory)
+	testing.expect_value(t, regex.refusal(`(`, .Oniguruma, {}, mem.nil_allocator(), valid).kind, regex.Error_Kind.Memory)
+
+	state := u64(11)
+	_, serr := regex.sample(`[a-z]+`, &state, 2, 4, zero, zero)
+	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
+	_, serr = regex.sample(`[a-z]+`, &state, 2, 4, valid, zero)
+	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
+	_, serr = regex.sample(`[a-z]+`, &state, 2, 4, zero, valid)
+	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
+
+	_, merr := regex.scratch_make(zero)
+	testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
+	_, merr = regex.scratch_make(mem.nil_allocator())
+	testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
+}

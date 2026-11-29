@@ -7,6 +7,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -42,17 +43,23 @@ Write_Frame :: struct {
 	ending:     Ending,
 }
 
+@(private = "file")
+OPEN_INLINE :: 64
+#assert(OPEN_INLINE > 0)
+
 @(private)
 Writing :: struct {
-	out:       ^ops_write.Out,
-	w:         ^ops_write.Tree,
-	doc:       ^tape.Document,
-	stack:     [dynamic]Write_Frame,
-	attr_buf:  [dynamic]u8,
-	width:     int,
-	fill:      u64,
+	out:        ^ops_write.Out,
+	w:          ^ops_write.Tree,
+	doc:        ^tape.Document,
+	stack:      [^]Write_Frame,
+	stack_n:    int,
+	stack_held: int,
+	attr_buf:   [dynamic]u8,
+	width:      int,
+	fill:       u64,
 	html, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
-	allocator: runtime.Allocator,
+	allocator:  runtime.Allocator,
 }
 
 @(private)
@@ -99,18 +106,21 @@ write_unverified :: proc(doc: ^tape.Document, opts: Write_Options, allocator: ru
 @(private)
 serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, Write_Error) {
 	w: ops_write.Tree
+	frames: ops_write.Tree_Frames = ---
 	is_own := doc.format == &FORMATS[.Html] || doc.format == &FORMATS[.Fragment]
-	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML if is_own else (tape.COMMENTS + {.Attribute}), allocator); e != nil { return {}, e }
+	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML if is_own else (tape.COMMENTS + {.Attribute}), allocator, frames[:]); e != nil { return {}, e }
+	inline_stack: [OPEN_INLINE]Write_Frame = ---
 	s := Writing {
 		out = out, w = &w, doc = doc,
+		stack = &inline_stack[0], stack_held = OPEN_INLINE,
 		width = 1 if opts.tab else int(opts.indent),
 		fill = u64(0x0909090909090909) if opts.tab else u64(0x2020202020202020),
 		html = is_own, pretty = !ops_write.compact(opts), ascii = opts.ascii, allocator = allocator,
 	}
-	s.stack.allocator, s.attr_buf.allocator = allocator, allocator
+	s.attr_buf.allocator = allocator
 	defer {
-		for &fr in s.stack { if fr.name_owned { delete(fr.name_str, allocator) } }
-		delete(s.stack)
+		for &fr in s.stack[:s.stack_n] { if fr.name_owned { delete(fr.name_str, allocator) } }
+		hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
 		delete(s.attr_buf)
 	}
 	facts, tables := ops_write.tree_facts(&w), ops_write.tree_tables(&w)
@@ -296,6 +306,19 @@ apply_end_text :: proc "contextless" (s: ^Writing, text: string) -> string {
 	return text
 }
 
+@(private = "file")
+push_write_frame :: #force_inline proc(s: ^Writing, frame: Write_Frame) -> bool #no_bounds_check {
+	if s.stack_n == s.stack_held {
+		if err := hook.grow_stack(&s.stack, &s.stack_held, OPEN_INLINE, s.allocator); err != nil {
+			s.w.err = err
+			return false
+		}
+	}
+	s.stack[s.stack_n] = frame
+	s.stack_n += 1
+	return true
+}
+
 @(private)
 write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 	w, out, doc := s.w, s.out, s.doc
@@ -308,7 +331,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			return
 		}
 		if step.kind == .Close {
-			top := pop(&s.stack)
+			s.stack_n -= 1
+			top := s.stack[s.stack_n]
 			defer if top.name_owned { delete(top.name_str, s.allocator) }
 			if top.root {
 				if s.line_end { ops_write.put_byte(out, '\n'); s.line_end = false }
@@ -319,7 +343,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			if top.array {
 				when FACTS {
 					if len(step.facts) != 0 {
-						p_frame := s.stack[len(s.stack) - 1]
+						p_frame := s.stack[s.stack_n - 1]
 						s.foot_line = !p_frame.pretty && !p_frame.keeps && !step.first && s.tail_elem
 						_ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1 if p_frame.closing else 0, p_frame.closing, s.foot_line)
 						s.foot_line = false
@@ -346,7 +370,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			continue
 		}
 
-		if len(s.stack) == 0 {
+		if s.stack_n == 0 {
 			when FACTS {
 				if len(step.facts) != 0 {
 					for f in step.facts { if f.kind == .Attribute { w.dropped += {.Attribute} } }
@@ -355,10 +379,10 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 					}
 				}
 			}
-			if _, err := append(&s.stack, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.pretty && is_document_root(doc, step.node) else .None}); err != nil { w.err = err }
+			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.pretty && is_document_root(doc, step.node) else .None})
 			continue
 		}
-		parent := s.stack[len(s.stack) - 1]
+		parent := s.stack[s.stack_n - 1]
 		is_cell := false
 		when TABLES { is_cell = step.cell }
 		name_node := parent.name if step.key == tape.NO_NODE && !is_cell else step.key
@@ -376,13 +400,13 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 					_ = write_misc(s, step.facts, {.Comment, .Instruction}, parent.level + 1, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
 				}
 			}
-			if _, err := append(&s.stack, Write_Frame{name = name_node, name_str = arr_name, name_owned = true, array = true, pretty = parent.pretty, level = parent.level, in_foreign = parent.in_foreign}); err != nil {
-				delete(arr_name, s.allocator); w.err = err
+			if !push_write_frame(s, Write_Frame{name = name_node, name_str = arr_name, name_owned = true, array = true, pretty = parent.pretty, level = parent.level, in_foreign = parent.in_foreign}) {
+				delete(arr_name, s.allocator)
 			}
 			continue
 		}
 
-		is_last := !w.in_row && !parent.array && ((step.kind == .Scalar && w.depth > 0 && w.i == w.frames[w.depth - 1].end) || (step.kind == .Open && w.depth >= 2 && w.frames[w.depth - 1].end == w.frames[w.depth - 2].end))
+		is_last := !parent.array && ops_write.tree_is_last(w, step)
 		name_raw: string
 		ok: bool
 		if is_cell { name_raw, ok = ops_write.text_of_token(w, w.cell) } else if step.key == tape.NO_NODE && parent.name_str != "" { name_raw, ok = parent.name_str, true } else { name_raw, ok = ops_write.text_of(w, name_node) }
@@ -400,14 +424,18 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		}
 
 		name: string
+		open_name: string
 		name_owned := false
 		if step.kind != .Open && len(name_raw) <= len(name_scratch) {
 			copy(name_scratch[:len(name_raw)], name_raw)
 			name = string(name_scratch[:len(name_raw)])
 		} else {
-			name, name_owned = strings.clone(name_raw, s.allocator), true
+			aerr: runtime.Allocator_Error
+			open_name, aerr = strings.clone(name_raw, s.allocator)
+			if aerr != nil { w.err = aerr; return }
+			name, name_owned = open_name, true
 		}
-		defer if name_owned { delete(name, s.allocator) }
+		defer if name_owned { delete(open_name, s.allocator) }
 
 		if !s.html && !is_html_name(name) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
 		when FACTS {
@@ -426,20 +454,24 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		void := !parent.in_foreign && is_void_name(name)
 		if step.kind == .Open {
 			if void { fail_node(w, step.node); return }
-			has_txt := ops_write.holds_text(w, step.node, s.html, TEXT_KEY)
+			has_txt := false
+			if parent.pretty || FACTS {
+				has_txt = ops_write.holds_text(w, step.node, s.html)
+				if w.err != nil { return }
+			}
 			keeps := parent.keeps || keeps_space_name(name)
 			child_ending := Ending.None
 			if parent.ending == .Chain && is_last {
 				if name == "html" { child_ending = .Chain } else if name == "body" { child_ending = .Text }
 			}
-			open_name := strings.clone(name_raw, s.allocator)
 			frame := Write_Frame{
 				name = name_node, name_str = open_name, name_owned = true, level = level,
 				pretty = parent.pretty && !has_txt && !keeps, text = has_txt,
 				in_foreign = parent.in_foreign || is_foreign_root(name), keeps = keeps,
 				raw = !parent.in_foreign && is_raw_name(name), closing = parent.pretty && !has_txt && !keeps, ending = child_ending,
 			}
-			if _, err := append(&s.stack, frame); err != nil { delete(open_name, s.allocator); w.err = err; return }
+			if !push_write_frame(s, frame) { return }
+			name_owned = false
 			continue
 		}
 

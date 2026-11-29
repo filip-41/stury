@@ -25,47 +25,13 @@ VECTOR_BYTES :: [Tier]int {
 	.V3 = 32,
 }
 
-// Individual x86-64 ISA capabilities queried via `caps()`.
-Cap :: enum u8 {
-	Ssse3,
-	Sse41,
-	Sse42,
-	Popcnt,
-	Pclmul,
-	Avx,
-	Avx2,
-	Bmi1,
-	Bmi2,
-	Avx512f,
-	Avx512bw,
-	Avx512vl,
-	Avx512_Vbmi2,
-	Vpclmul,
-}
-
-Caps :: bit_set[Cap; u32]
-#assert(size_of(Caps) == 4)
-#assert(len(Cap) <= 30)
-
-@(private = "file")
-TIER_CAPS :: [Tier]Caps {
-	.V2 = {.Ssse3, .Sse41, .Sse42, .Popcnt},
-	.V3 = {.Ssse3, .Sse41, .Sse42, .Popcnt, .Pclmul, .Avx, .Avx2, .Bmi1, .Bmi2},
-}
-
-// Bit 31 marks an initialized cache (0 = unset), and bit 30 caches `tier() == .V3`.
-@(private = "file")
-CAPS_CACHED :: u32(1 << 31)
-@(private = "file")
-CAPS_V3 :: u32(1 << 30)
-
 @(private = "file")
 FORCED :: #config(TIER, -1)
 #assert(FORCED >= -1 && FORCED < len(Tier), "-define:TIER names no tier")
 
-// Atomic cache: 0 until probed, then `CAPS_CACHED | CAPS_V3 (if V3) | Caps bits`.
+// Atomic cache: 0 until probed, then `u8(tier) + 1` (1 = `.V2`, 2 = `.V3`).
 @(private = "file")
-cached_caps: u32
+cached_tier: u8
 
 // Returns the highest supported tier, or `Tier(TIER)` when `-define:TIER` is set.
 // Cached atomically after the first CPUID/`xgetbv(0)` probe.
@@ -74,64 +40,36 @@ tier :: #force_inline proc "contextless" () -> Tier {
 	when FORCED >= 0 {
 		return Tier(FORCED)
 	}
-	raw := intrinsics.atomic_load_explicit(&cached_caps, .Relaxed)
+	raw := intrinsics.atomic_load_explicit(&cached_tier, .Relaxed)
 	if intrinsics.unlikely(raw == 0) {
-		raw = detect_caps()
+		raw = detect_tier()
 	}
-	return .V3 if raw & CAPS_V3 != 0 else .V2
+	return Tier(raw - 1)
 }
 
-// Returns supported CPU and OS capabilities, or `TIER_CAPS[TIER]` when `-define:TIER` is set.
-// Cached atomically after the first CPUID/`xgetbv(0)` probe.
-@(require_results)
-caps :: #force_inline proc "contextless" () -> Caps {
-	when FORCED >= 0 {
-		return TIER_CAPS[Tier(FORCED)]
-	}
-	raw := intrinsics.atomic_load_explicit(&cached_caps, .Relaxed)
-	if intrinsics.unlikely(raw == 0) {
-		raw = detect_caps()
-	}
-	return transmute(Caps)(raw &~ (CAPS_CACHED | CAPS_V3))
-}
-
+// Probes CPUID and `xgetbv(0)` once for `.V3` support, caches `u8(tier) + 1` in `cached_tier`, and returns it.
 @(private = "file", require_results)
-cap_if :: #force_inline proc "contextless" (reg: u32, $BIT: uint, c: Cap) -> Caps {
-	return {c} if reg & (1 << BIT) != 0 else {}
-}
-
-// Probes CPUID and `xgetbv(0)` once, stores the result in `cached_caps`, and returns it.
-@(private = "file", require_results)
-detect_caps :: #force_no_inline proc "contextless" () -> u32 {
-	detected: Caps
+detect_tier :: #force_no_inline proc "contextless" () -> u8 {
+	// Leaf 1 ECX: PCLMUL (1), SSSE3 (9), SSE4.1 (19), SSE4.2 (20), POPCNT (23), XSAVE (26), OSXSAVE (27), AVX (28).
+	// Requiring both XSAVE and OSXSAVE before `xgetbv(0)` avoids trapping on partial hypervisors.
+	ECX1_V3 :: u32(1 << 1 | 1 << 9 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 26 | 1 << 27 | 1 << 28)
+	// Leaf 7 EBX: BMI1 (3), AVX2 (5), BMI2 (8).
+	EBX7_V3 :: u32(1 << 3 | 1 << 5 | 1 << 8)
+	raw := u8(Tier.V2) + 1
 	max_id, _, _, _ := intrinsics.x86_cpuid(0, 0)
-	if max_id >= 1 {
+	if max_id >= 7 {
 		_, _, ecx1, _ := intrinsics.x86_cpuid(1, 0)
-		detected += cap_if(ecx1, 1, .Pclmul) + cap_if(ecx1, 9, .Ssse3) + cap_if(ecx1, 19, .Sse41) + cap_if(ecx1, 20, .Sse42) + cap_if(ecx1, 23, .Popcnt)
-		// Require both XSAVE (26) and OSXSAVE (27) before `xgetbv(0)` to avoid trapping on partial hypervisors.
-		XSAVE_OSXSAVE :: u32(1 << 26 | 1 << 27)
-		ymm_os, zmm_os := false, false
-		if ecx1 & XSAVE_OSXSAVE == XSAVE_OSXSAVE {
+		if ecx1 & ECX1_V3 == ECX1_V3 {
 			xcr0, _ := intrinsics.x86_xgetbv(0)
-			ymm_os = (xcr0 & 0x6) == 0x6
-			zmm_os = (xcr0 & 0xE6) == 0xE6
-		}
-		if ymm_os {
-			detected += cap_if(ecx1, 28, .Avx)
-		}
-		if max_id >= 7 {
-			_, ebx7, ecx7, _ := intrinsics.x86_cpuid(7, 0)
-			detected += cap_if(ebx7, 3, .Bmi1) + cap_if(ebx7, 8, .Bmi2)
-			if .Avx in detected {
-				detected += cap_if(ebx7, 5, .Avx2) + cap_if(ecx7, 10, .Vpclmul)
-				if zmm_os && ebx7 & (1 << 16) != 0 {
-					detected += {.Avx512f} + cap_if(ebx7, 30, .Avx512bw) + cap_if(ebx7, 31, .Avx512vl) + cap_if(ecx7, 6, .Avx512_Vbmi2)
+			if xcr0 & 0x6 == 0x6 {
+				_, ebx7, _, _ := intrinsics.x86_cpuid(7, 0)
+				if ebx7 & EBX7_V3 == EBX7_V3 {
+					raw = u8(Tier.V3) + 1
 				}
 			}
 		}
 	}
-	raw := transmute(u32)detected | CAPS_CACHED | (CAPS_V3 if TIER_CAPS[.V3] <= detected else 0)
-	intrinsics.atomic_store_explicit(&cached_caps, raw, .Relaxed)
+	intrinsics.atomic_store_explicit(&cached_tier, raw, .Relaxed)
 	return raw
 }
 
@@ -210,4 +148,26 @@ set_v2 :: #force_no_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 @(private = "file", enable_target_feature = FEATURES[.V3])
 set_v3 :: #force_no_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.V3, src, t)
+}
+
+// Dispatches `index_bytes_loop` to the active tier. Short spans (< 64 probe positions) stay inline on the x86-64-v2 floor.
+@(private, require_results)
+scan_bytes :: #force_inline proc "contextless" (haystack, needle: []u8) -> int {
+	if len(haystack) - (len(needle) - 1) < 64 {
+		return index_bytes_loop(haystack, needle, false)
+	}
+	if tier() == .V3 {
+		return index_bytes_v3(haystack, needle)
+	}
+	return index_bytes_v2(haystack, needle)
+}
+
+@(private = "file", enable_target_feature = FEATURES[.V2])
+index_bytes_v2 :: #force_no_inline proc "contextless" (haystack, needle: []u8) -> int {
+	return index_bytes_loop(haystack, needle, true)
+}
+
+@(private = "file", enable_target_feature = FEATURES[.V3])
+index_bytes_v3 :: #force_no_inline proc "contextless" (haystack, needle: []u8) -> int {
+	return index_bytes_loop(haystack, needle, true)
 }

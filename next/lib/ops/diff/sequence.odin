@@ -22,11 +22,28 @@ Sequence :: struct {
 	depth:             int,
 }
 
+// Computes minimal element removals/additions between `xs` and `ys`.
+// Preconditions: `open_differ` normalized `d.opts.max_edits > 0`; callers typically pre-populate `d.hashes` via
+// `vals_equal` and check `d.too_deep` before entering.
 @(private, require_results)
 sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (removed, added: []bool, ok: bool, err: Error) {
 	edit_cap := d.opts.max_edits
 	if d.work < 0 || abs(len(xs) - len(ys)) > edit_cap {
 		return nil, nil, false, nil
+	}
+	if len(xs) == 0 {
+		add := make([]bool, len(ys), d.scratch) or_return
+		for j in 0 ..< len(ys) {
+			add[j] = true
+		}
+		return nil, add, true, nil
+	}
+	if len(ys) == 0 {
+		rem := make([]bool, len(xs), d.scratch) or_return
+		for i in 0 ..< len(xs) {
+			rem[i] = true
+		}
+		return rem, nil, true, nil
 	}
 	hx := make([]u64, len(xs), d.scratch) or_return
 	hy := make([]u64, len(ys), d.scratch) or_return
@@ -40,6 +57,9 @@ sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (re
 	}
 	if d.scratch_gate.failed {
 		return nil, nil, false, .Out_Of_Memory
+	}
+	if d.too_deep {
+		return nil, nil, false, nil
 	}
 	s := Sequence {
 		d        = d,
@@ -86,6 +106,9 @@ sequence_edits :: proc(d: ^Differ, xs, ys: []tape.Node_Index, depth: int) -> (re
 				return nil, nil, false, nil
 			}
 		case:
+			if s.edit_cap - s.found < 2 {
+				return nil, nil, false, nil
+			}
 			if s.forward == nil {
 				room := (min((x1 - x0) + (y1 - y0), edit_cap) + 1) / 2 + 1
 				stride := 2 * room + 1
@@ -117,7 +140,8 @@ seq_same :: #force_inline proc(s: ^Sequence, i, j: int) -> bool #no_bounds_check
 	return s.hx[i] == s.hy[j] && vals_equal_exact(s.d, val_node(s.xs[i]), val_node(s.ys[j]), s.depth)
 }
 
-// Invariant: `0 <= x0 < x1 <= len(s.xs)`, `0 <= y0 < y1 <= len(s.ys)`, `s.from >= most + 1`, and
+// Invariant: `0 <= x0 < x1 <= len(s.xs)`, `0 <= y0 < y1 <= len(s.ys)`, trimmed ends (`xs[x0] != ys[y0]` and
+// `xs[x1 - 1] != ys[y1 - 1]` so `d == 0` never returns a degenerate split), `s.from >= most + 1`, and
 // `len(s.forward) == len(s.backward) >= 2 * s.from + 1`.
 @(private = "file", require_results)
 seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #no_bounds_check {

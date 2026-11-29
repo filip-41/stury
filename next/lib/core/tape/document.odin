@@ -129,12 +129,7 @@ partial_block :: proc(paths, answers, kept, missing, names: int, dups: Duplicate
 	if answers > max(int) / size_of(Answer) || paths >= max(int) / size_of(u32) || kept > max(int) / size_of(Kept_Child) || missing > max(int) / size_of(Missing_Name) || total > u64(max(int)) || total < names_at || names_at < missing_at || missing_at < kept_at || kept_at < starts_at {
 		return nil, .Out_Of_Memory
 	}
-	block := runtime.mem_alloc_non_zeroed(int(total), align_of(Partial), allocator) or_return
-	// An empty allocator gives no block and no error, or a shorter one, either read as a refusal.
-	if len(block) < int(total) || raw_data(block) == nil {
-		runtime.mem_free_bytes(block, allocator)
-		return nil, .Out_Of_Memory
-	}
+	block := alloc_exact(int(total), align_of(Partial), allocator) or_return
 	x = (^Partial)(raw_data(block))
 	x^ = {
 		answers = ([^]Answer)(raw_data(block[size_of(Partial):]))[:answers],
@@ -157,11 +152,7 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 		return nil, .Out_Of_Memory
 	}
 	need := len(list) * size_of(T)
-	data := runtime.mem_alloc_non_zeroed(need, align_of(T), allocator) or_return
-	if len(data) < need || raw_data(data) == nil {
-		runtime.mem_free_bytes(data, allocator)
-		return nil, .Out_Of_Memory
-	}
+	data := alloc_exact(need, align_of(T), allocator) or_return
 	out = ([^]T)(raw_data(data))[:len(list)]
 	copy(out, list)
 	return
@@ -174,12 +165,7 @@ ext_make :: proc(held: []Held_Span, format: Format_Ext, allocator: runtime.Alloc
 	if size < 0 {
 		return nil, .Out_Of_Memory
 	}
-	raw := runtime.mem_alloc_non_zeroed(size, align_of(Doc_Ext), allocator) or_return
-	// An empty allocator gives no block and no error, or a shorter one, either read as a refusal.
-	if len(raw) < size || raw_data(raw) == nil {
-		runtime.mem_free_bytes(raw, allocator)
-		return nil, .Out_Of_Memory
-	}
+	raw := alloc_exact(size, align_of(Doc_Ext), allocator) or_return
 	ext = (^Doc_Ext)(raw_data(raw))
 	ext.origin, ext.format = origin, f
 	ext_lists(raw_data(raw), held, &ext.format)

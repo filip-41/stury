@@ -1,12 +1,11 @@
 package engine
 
 import "base:runtime"
-import "core:sync"
 import "stury:dsv"
 import "stury:json"
 import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import ops_build "stury:lib/ops/build"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
@@ -200,34 +199,6 @@ execute_files :: proc(
 	return total
 }
 
-// Shared mutex-backed allocator wrapper used by all parallel execution jobs.
-@(private)
-Locked_Allocator :: struct {
-	inner:    runtime.Allocator,
-	lock:     sync.Mutex,
-	use_lock: bool,
-}
-
-@(private)
-locked_alloc_init :: proc(la: ^Locked_Allocator, inner: runtime.Allocator, force_lock := false) {
-	la^ = {
-		inner    = inner,
-		use_lock = force_lock || !is_thread_safe_heap(inner),
-	}
-}
-
-@(private = "file")
-locked_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	la := (^Locked_Allocator)(data)
-	sync.mutex_guard(&la.lock)
-	return la.inner.procedure(la.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-}
-
-@(private)
-locked_allocator :: proc(la: ^Locked_Allocator) -> runtime.Allocator {
-	return runtime.Allocator{procedure = locked_alloc_proc, data = la} if la.use_lock else la.inner
-}
-
 @(private)
 can_parallel_eval :: proc "contextless" (has_worker_hooks: bool, ctx: rawptr, has_eval, eval_ctx_thread_safe: bool) -> bool {
 	return !has_eval || has_worker_hooks || ctx == nil || eval_ctx_thread_safe
@@ -317,7 +288,7 @@ adjust_rec_offset :: proc "contextless" (r: tape.Record, base_off: u64) -> tape.
 @(private)
 open_json_chunk_records :: proc(
 	src: []u8,
-	c: ops_build.Record_Chunk,
+	c: tape.Record_Chunk,
 	k: int,
 	tf: tape.Framing,
 	jspec: json.Spec,
@@ -471,14 +442,18 @@ Fast_Json_Frame :: struct {
 	expect_val: bool,
 }
 
+// Wraps `scratch` in `scratch_wrap` when it is a custom non-heap allocator, reusing `alloc_wrap` when both
+// share the same backing so workers never guard one allocator with two mutexes. Returns `{}` when no lock is needed.
 @(private)
-is_thread_safe_heap :: proc(a: runtime.Allocator) -> bool {
-	return a.procedure == runtime.heap_allocator().procedure
-}
-
-@(private)
-has_custom_scratch :: proc(s: runtime.Allocator) -> bool {
-	return s.procedure != nil && s.procedure != runtime.heap_allocator().procedure
+locked_scratch_init :: proc "contextless" (alloc_wrap, scratch_wrap: ^hook.Locked_Allocator, scratch: runtime.Allocator) -> runtime.Allocator {
+	if scratch.procedure == nil || hook.is_thread_safe_heap(scratch) {
+		return {}
+	}
+	if hook.same_backing(nil, scratch, alloc_wrap.backing) {
+		return hook.locked_allocator(alloc_wrap)
+	}
+	hook.locked_allocator_init(scratch_wrap, scratch)
+	return hook.locked_allocator(scratch_wrap)
 }
 
 // Rejects raw JSON bytes containing `\/`, `\uXXXX`, or literal DEL (0x7F) where canonical jq

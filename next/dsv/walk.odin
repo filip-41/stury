@@ -33,7 +33,7 @@ header_keys :: proc "contextless" (count: int, room: []tape.Token, allocator: ru
 	}
 	context = ctx^
 	keys, err := make([]tape.Token, count, allocator)
-	if e := build.took(err, raw_data(keys), count); e != nil {
+	if e := hook.took(err, raw_data(keys), count); e != nil {
 		return nil, e
 	}
 	return keys, nil

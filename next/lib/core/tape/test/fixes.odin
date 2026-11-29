@@ -388,18 +388,8 @@ text_is_ascii_fast_path_and_options_seams :: proc(t: ^testing.T) {
 	ascii, ok = tape.text_is_ascii(&doc, tape.NO_NODE, nil)
 	testing.expect(t, !ok && !ascii)
 
-	// Reserved v2 seams on `Options` default to nil and `is_canceled` reads relaxed atomics cleanly.
 	def_opts := tape.Options{}
-	testing.expect(t, def_opts.cancel == nil && def_opts.shape_hint == nil)
-	testing.expect(t, !tape.is_canceled(nil))
-	flag: u32 = 0
-	testing.expect(t, !tape.is_canceled(&flag))
-	flag = 1
-	testing.expect(t, tape.is_canceled(&flag))
-	hint := tape.Shape_Hint{schema = 0x1234, nodes = 64, flags = {.Flat, .Ascii_Text}, depth = 2, keys = 4}
-	opts := tape.Options{cancel = &flag, shape_hint = &hint}
-	testing.expect(t, tape.is_canceled(opts.cancel))
-	testing.expect_value(t, opts.shape_hint.nodes, u32(64))
+	testing.expect(t, def_opts.cancel == nil)
 }
 
 // Layout sizes, which change only on purpose.
@@ -408,7 +398,6 @@ layout_sizes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testing.expect_value(t, size_of(tape.Budget), 32)
 	testing.expect_value(t, size_of(tape.Caps), 4)
-	testing.expect_value(t, size_of(tape.Shape_Hint), 16)
 	testing.expect_value(t, size_of(tape.Token), 16)
 	testing.expect_value(t, size_of(tape.Fact), 24)
 	testing.expect_value(t, size_of(tape.Table), 32)
@@ -498,8 +487,10 @@ mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 	mapped, merr := json.build(src, .Json, {}, runtime.default_allocator())
 	testing.expect_value(t, merr, nil)
 	defer tape.destroy(&mapped)
-	when size_of(uintptr) == 8 && (ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD || ODIN_OS == .Windows) {
+	when size_of(uintptr) == 8 && (ODIN_OS == .Linux || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD || ODIN_OS == .Windows) {
 		testing.expect(t, .Mapped_Nodes in mapped.flags)
+	} else when ODIN_OS == .Darwin {
+		testing.expect(t, .Mapped_Nodes not_in mapped.flags)
 	}
 	testing.expect_value(t, len(mapped.nodes), len(tracked.nodes))
 	testing.expect_value(t, mapped.nodes[0], tracked.nodes[0])

@@ -2,8 +2,8 @@ package yaml
 
 import "base:runtime"
 import "core:io"
-import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
 
 // Typed writes: an Odin value written as YAML by the plan `plan_make` makes, matching `unmarshal` tags (`yaml`, else `stury`).
 
@@ -21,7 +21,7 @@ marshal :: proc(value: ^$T, spec := Spec.Yaml_1_2, opts := Write_Options{}, plan
 
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Yaml_1_2, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
+		return Bad_Option{"sink"}
 	}
 	w: Writer
 	if err := writer_start(&w, spec, opts, sink, allocator); err != nil {
@@ -41,12 +41,5 @@ marshal_into_writer :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, a
 	if werr != nil {
 		return werr
 	}
-	if err != nil {
-		if memory, ok := err.(runtime.Allocator_Error); ok {
-			return memory
-		}
-		bad, _ := err.(tape.Bad_Option)
-		return bad
-	}
-	return nil
+	return write.typed_error(err)
 }

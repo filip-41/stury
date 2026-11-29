@@ -10,7 +10,7 @@ import "stury:lib/ops/build"
 SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
-Part_Plan :: build.Binary_Plan(Level)
+Part_Plan :: build.Binary_Plan
 
 @(private)
 Pass_End :: build.Binary_Pass_End
@@ -47,11 +47,12 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 	i, d, top, c := st.i, st.d, st.top, st.c
 	defer st.i, st.d, st.top, st.c = i, d, top, c
 	stack := &st.stack
+	scratch_part: build.Part
 	part: ^build.Part
 	when RELATIVE {
 		part = &st.counts[0]
 	} else {
-		part = &plan.parts[len(plan.parts) - 1]
+		part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
 		cut := build.binary_seam_cut(plan, n)
 	}
 	for i < stop {
@@ -177,26 +178,16 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 }
 
 @(private)
-plan_carry :: proc(plan: ^Part_Plan, st: ^Pass(false), sm: ^Pass(true)) -> (ok, ended: bool) {
-	build.binary_plan_add_counts(plan, st.c, sm.counts[0])
-	if build.binary_pass_complete(st, sm.closed[0], COUNT_MASK, 0).closed {
-		return true, true
-	}
-	return build.binary_plan_carry_open(st, sm, SEAM_LEVELS, 0), false
+plan_carry :: proc(st: ^Pass(false), sm: ^Pass(true)) -> bool {
+	return build.binary_pass_complete(st, sm.closed[0], COUNT_MASK, 0).closed
 }
 
 @(private)
 plan_parts :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
-	chunks :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
-		start_rel :: proc "contextless" (st: ^Pass(true), i: u64) { pass_start(st, i) }
-		start_abs :: proc "contextless" (st: ^Pass(false), i: u64) { pass_start(st, i) }
-		run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> Pass_End { return plan_run(src, true, st, stop, nil) }
-		run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, false, st, stop, plan) }
-		is_container :: proc "contextless" (b: u8) -> bool { return (b >= 0x80 && b <= 0x9f) || (b >= 0xdc && b <= 0xdf) }
-		guess :: proc(src: []u8, st: ^Pass(true), cut, stop: u64) -> u64 {
-			return build.binary_guess_start(src, st, cut, stop, is_container, start_rel, run_rel)
-		}
-		return build.binary_plan_chunks(src, want, plan, runner, Pass(true), Pass(false), start_rel, start_abs, guess, run_rel, run_abs, plan_carry)
-	}
-	return build.binary_plan_parts(src, want, plan, runner, chunks)
+	start_rel :: proc "contextless" (st: ^Pass(true), i: u64) { pass_start(st, i) }
+	start_abs :: proc "contextless" (st: ^Pass(false), i: u64) { pass_start(st, i) }
+	run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> Pass_End { return plan_run(src, true, st, stop, nil) }
+	run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, false, st, stop, plan) }
+	is_container :: proc "contextless" (b: u8) -> bool { return (b >= 0x80 && b <= 0x9f) || (b >= 0xdc && b <= 0xdf) }
+	return build.binary_plan_chunks(src, want, plan, runner, Pass(true), Pass(false), SEAM_LEVELS, 0, is_container, start_rel, start_abs, run_rel, run_abs, plan_carry)
 }

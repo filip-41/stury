@@ -110,10 +110,61 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	return all_zero(bad)
 }
 
+// Returns the index of the first non-ASCII byte (>= 0x80) in `b`, or `len(b)` if all bytes are ASCII.
+// `#no_bounds_check` relies on `n - i >= 16`, `n - i >= 8`, and `i < n` guarding every load.
+@(require_results)
+ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_check {
+	p := raw_data(b)
+	n := len(b)
+	i := 0
+	when !NO_SIMD {
+		for ; n - i >= 16; i += 16 {
+			if !is_ascii16(load16(p[i:])) {
+				break
+			}
+		}
+	}
+	for ; n - i >= 8; i += 8 {
+		if load8(p[i:]) & 0x8080_8080_8080_8080 != 0 {
+			break
+		}
+	}
+	for ; i < n; i += 1 {
+		if p[i] >= 0x80 {
+			return i
+		}
+	}
+	return n
+}
+
+// Returns true if every byte in `b` is ASCII (< 0x80).
+@(require_results)
+is_ascii_slice :: #force_inline proc "contextless" (b: []u8) -> bool {
+	return ascii_prefix(b) == len(b)
+}
+
+// Validates `b` as UTF-8 on an inline ASCII fast path, calling out of line only from the first non-ASCII byte.
+// Returns `ascii = true, ok = true` when all bytes are ASCII; otherwise `ascii = false` and `ok = utf8_valid(b)`.
+// `#no_bounds_check` relies on `ascii_prefix(b)` returning an index in `0..=len(b)`.
+@(require_results)
+utf8_valid_fast :: #force_inline proc "contextless" (b: []u8) -> (ascii, ok: bool) #no_bounds_check {
+	i := ascii_prefix(b)
+	if i == len(b) {
+		return true, true
+	}
+	return false, utf8_valid_cold(b[i:])
+}
+
+@(private = "file", cold, require_results)
+utf8_valid_cold :: #force_no_inline proc "contextless" (b: []u8) -> bool {
+	return scan(b, 0, .Utf8) != 0
+}
+
 // Returns true if `text` is valid UTF-8.
 @(require_results)
 utf8_valid :: #force_inline proc "contextless" (text: []u8) -> bool {
-	return scan(text, 0, .Utf8) != 0
+	_, ok := utf8_valid_fast(text)
+	return ok
 }
 
 // Scalar RFC 3629 UTF-8 validator for targets without hardware SIMD (avoids 16-lane shuffle code blowup).

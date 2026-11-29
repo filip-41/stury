@@ -147,7 +147,8 @@ jq_markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (ops_css.Options, bool
 	if doc == nil || doc.format == nil || doc.format.attribute == nil {
 		return {}, false
 	}
-	return {attribute = doc.format.attribute}, true
+	fold := doc.format.id == tape.FORMAT_ID_HTML || doc.format.id == tape.FORMAT_ID_HTML + 1
+	return {attribute = doc.format.attribute, fold = fold}, true
 }
 
 @(private = "file")

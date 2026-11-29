@@ -1,14 +1,15 @@
+// `simd` is unused on `NO_SIMD` and big-endian targets where `sixteen_digits` is not compiled.
+#+vet !unused-imports
 package spell
 
 import "base:intrinsics"
 import "core:simd"
+import "stury:lib/base/kernel"
 
 // Shortest round-trip float formatting (ported from `zmij`, MIT license) and fast decimal integer formatting.
 // Matches `strconv.write_float(..., 'g', -1, 64/32, {})` with `.0` on whole floats so `-0.0` keeps its sign bit and
 // floats remain distinct from integers.
 
-@(private = "file")
-ZEROS8 :: u64(0x3030_3030_3030_3030)
 @(private = "file")
 DOUBLE_MANTISSA_BITS :: 52
 @(private = "file")
@@ -50,40 +51,42 @@ lead8_text :: #force_inline proc "contextless" (dst: [^]u8, x: u64) -> int #no_b
 	return 8 - skip
 }
 
-// Converts `high` then `low` (each below 10^8) into sixteen raw decimal digits (0..9) in little-endian byte order.
-@(private = "file", require_results)
-sixteen_digits :: #force_inline proc "contextless" (high, low: u64) -> #simd[16]u8 {
-	QUOTIENT :: (1 << 40) / 10000 + 1
-	high_fours := high + (1 << 32 - 10000) * ((high * QUOTIENT) >> 40)
-	low_fours := low + (1 << 32 - 10000) * ((low * QUOTIENT) >> 40)
-	fours := transmute(#simd[4]u32)(#simd[2]u64{high_fours, low_fours})
-	fours = simd.shuffle(fours, fours, 1, 0, 3, 2)
-	both := hundreds(fours)
-	tens := simd.shr(both * ((1 << 10) / 10 + 1), 10)
-	ones := both - tens * 10
-	return transmute(#simd[16]u8)(tens | simd.shl(ones, 8))
-}
-
-// Splits four values below 10^4 into pairs of 2-digit values (hundreds and remainder).
-// Uses SSE2 16-bit `pmulhuw` on x86-64 because 16-bit vector multiplies have half the latency of 32-bit ones.
-@(private = "file", require_results)
-hundreds :: #force_inline proc "contextless" (fours: #simd[4]u32) -> #simd[8]u16 {
-	when ODIN_ARCH == .amd64 {
-		H :: #simd[8]u16
-		v := transmute(H)fours
-		h := simd.shr(pmulhuw(v, H((1 << 22) / 100 + 1)), 6)
-		return transmute(H)(transmute(#simd[4]u32)h | simd.shl(transmute(#simd[4]u32)(v - h * 100), 16))
-	} else {
-		pairs := simd.shr(fours * ((1 << 19) / 100 + 1), 19)
-		return transmute(#simd[8]u16)(pairs | simd.shl(fours - pairs * 100, 16))
+when ODIN_ENDIAN == .Little && !kernel.NO_SIMD {
+	// Converts `high` then `low` (each below 10^8) into sixteen raw decimal digits (0..9) in little-endian byte order.
+	@(private = "file", require_results)
+	sixteen_digits :: #force_inline proc "contextless" (high, low: u64) -> #simd[16]u8 {
+		QUOTIENT :: (1 << 40) / 10000 + 1
+		high_fours := high + (1 << 32 - 10000) * ((high * QUOTIENT) >> 40)
+		low_fours := low + (1 << 32 - 10000) * ((low * QUOTIENT) >> 40)
+		fours := transmute(#simd[4]u32)(#simd[2]u64{high_fours, low_fours})
+		fours = simd.shuffle(fours, fours, 1, 0, 3, 2)
+		both := hundreds(fours)
+		tens := simd.shr(both * ((1 << 10) / 10 + 1), 10)
+		ones := both - tens * 10
+		return transmute(#simd[16]u8)(tens | simd.shl(ones, 8))
 	}
-}
 
-when ODIN_ARCH == .amd64 {
-	@(private = "file", default_calling_convention = "none")
-	foreign _ {
-		@(link_name = "llvm.x86.sse2.pmulhu.w")
-		pmulhuw :: proc(a, b: #simd[8]u16) -> #simd[8]u16 ---
+	// Splits four values below 10^4 into pairs of 2-digit values (hundreds and remainder).
+	// Uses SSE2 16-bit `pmulhuw` on x86-64 because 16-bit vector multiplies have half the latency of 32-bit ones.
+	@(private = "file", require_results)
+	hundreds :: #force_inline proc "contextless" (fours: #simd[4]u32) -> #simd[8]u16 {
+		when ODIN_ARCH == .amd64 {
+			H :: #simd[8]u16
+			v := transmute(H)fours
+			h := simd.shr(pmulhuw(v, H((1 << 22) / 100 + 1)), 6)
+			return transmute(H)(transmute(#simd[4]u32)h | simd.shl(transmute(#simd[4]u32)(v - h * 100), 16))
+		} else {
+			pairs := simd.shr(fours * ((1 << 19) / 100 + 1), 19)
+			return transmute(#simd[8]u16)(pairs | simd.shl(fours - pairs * 100, 16))
+		}
+	}
+
+	when ODIN_ARCH == .amd64 {
+		@(private = "file", default_calling_convention = "none")
+		foreign _ {
+			@(link_name = "llvm.x86.sse2.pmulhu.w")
+			pmulhuw :: proc(a, b: #simd[8]u16) -> #simd[8]u16 ---
+		}
 	}
 }
 
@@ -103,7 +106,7 @@ put_u64 :: #force_inline proc "contextless" (dst: [^]u8, u: u64) -> int #no_boun
 	low16 := u - top * 10_000_000_000_000_000
 	mid := low16 / 100_000_000
 	n := lead8_text(dst, top)
-	when ODIN_ENDIAN == .Little {
+	when ODIN_ENDIAN == .Little && !kernel.NO_SIMD {
 		intrinsics.unaligned_store((^#simd[16]u8)(dst[n:]), sixteen_digits(mid, low16 - mid * 100_000_000) | 0x30)
 	} else {
 		intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(bcd8(mid) | ZEROS8))
@@ -244,7 +247,7 @@ f64_digits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> (k, n: i
 	extra := int(high >= 10_000_000)
 	low := sig - high * 100_000_000
 	btail: u64
-	when ODIN_ENDIAN == .Little {
+	when ODIN_ENDIAN == .Little && !kernel.NO_SIMD {
 		digits := sixteen_digits(high, low)
 		intrinsics.unaligned_store((^#simd[16]u8)(p[extra:]), digits | 0x30)
 		halves := transmute(#simd[2]u64)digits

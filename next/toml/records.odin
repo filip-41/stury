@@ -29,7 +29,7 @@ Records :: struct {
 // Opens the records of `src`, a text of `spec` framed as `framing`, each read under `opts`. Under `.Members` and
 // `.Elements` the records are those of the container `path` reaches, the root table for none, as `tape.Records` says,
 // a text with no value there holds no records and ends them with the verdict `validate` gives for it, and a value of
-// another kind ends them with `build.records_kind_refusal`. The budget's limits hold for each record, but
+// another kind ends them with `tape.Bad_Option{"framing"}`. The budget's limits hold for each record, but
 // `Budget.steps` under `.Members` and `.Elements`, which counts the containers of the whole text. Another format's options, `.Lines`, `.Elements` with no path, a `path` the framing does
 // not take and a text in pieces under `.Members` or `.Elements` end the records with `tape.Bad_Option` before any is
 // read. Under `.Concatenated` a text in pieces holds one record, the whole text, so no batch gives it before the last
@@ -46,7 +46,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		r.err, r.at = err, .Done
 	} else if framing == .Lines || framing == .Seq || framing == .Elements && len(path) == 0 {
 		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if err = build.records_path_refused(&FORMATS[spec], framing, path, opts); err != nil {
+	} else if err = tape.records_path_refused(&FORMATS[spec], framing, path, opts); err != nil {
 		r.err, r.at = err, .Done
 	} else if opts.pieces != nil && framing != .Concatenated {
 		r.err, r.at = tape.Bad_Option{"pieces"}, .Done
@@ -177,14 +177,14 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 	r.tree_allocator = tree_allocator
 	context.allocator = tree_allocator
 	r.at = .Open
-	r.steps = build.read_steps(r.opts)
+	r.steps = tape.read_steps(r.opts)
 	p, err := new(Parser, tree_allocator)
 	if err != nil {
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, err), .Done
 		return false
 	}
 	r.held = p
-	if !parser_init(p, r.src, S == .Toml_1_1, build.read_depth(r.opts), tree_allocator) {
+	if !parser_init(p, r.src, S == .Toml_1_1, tape.read_depth(r.opts), tree_allocator) {
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, runtime.Allocator_Error.Out_Of_Memory), .Done
 		return false
 	}
@@ -208,7 +208,7 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 	at := path_node(&p.tree, r.path)
 	if at == NIL || p.tree.nodes[at].kind != (.Table if r.framing == .Members else .Array) {
 		if at != NIL {
-			r.err = build.records_kind_refusal()
+			r.err = tape.Bad_Option{"framing"}
 		}
 		r.at = .Done
 		return false

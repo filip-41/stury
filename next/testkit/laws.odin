@@ -85,13 +85,13 @@ reference_from :: proc(doc: ^tape.Document, at: tape.Node_Index, steps: []tape.S
 		}
 		return
 	}
-	if !tape.step_enters(step, node.kind) {
+	if !ref_step_enters(step, node.kind) {
 		if !deep {
-			append(out, Ref_Answer{at, tape.path_refused(taken, alls_end) if node.kind == .Null else .Wrong_Kind})
+			append(out, Ref_Answer{at, ref_path_refused(taken, alls_end) if node.kind == .Null else .Wrong_Kind})
 		}
 		return
 	}
-	missing := Ref_Answer{at, tape.path_refused(taken + 1, alls_end)}
+	missing := Ref_Answer{at, ref_path_refused(taken + 1, alls_end)}
 	switch s in step {
 	case tape.Descend:
 	case tape.Name:
@@ -132,7 +132,7 @@ reference_from :: proc(doc: ^tape.Document, at: tape.Node_Index, steps: []tape.S
 		c, _, _ := tape.children(r, at, context.temp_allocator)
 		for i := u64(0); ; i += 1 {
 			_, value, p := tape.next_child(r, &c, .Group)
-			if p != .Found || !tape.all_takes(s.limit, i, node.kind == .Object, dups) {
+			if p != .Found || !ref_all_takes(s.limit, i, node.kind == .Object, dups) {
 				return
 			}
 			reference_from(doc, value, steps, taken + 1, alls_end, dups, deep, out)
@@ -140,7 +140,7 @@ reference_from :: proc(doc: ^tape.Document, at: tape.Node_Index, steps: []tape.S
 	case tape.Slice:
 		count, _, _ := tape.length(r, at, context.temp_allocator)
 		for e in 0 ..< u64(count) {
-			if tape.slice_takes(s, e, u64(count)) {
+			if ref_slice_takes(s, e, u64(count)) {
 				value, _ := tape.element(r, at, int(e))
 				reference_from(doc, value, steps, taken + 1, alls_end, dups, deep, out)
 			}
@@ -1095,7 +1095,7 @@ validate_keeps_faults :: proc(t: ^testing.T, run: Piece_Run, framing: tape.Frami
 // child. A `Name` step takes the first member of its key under `.First`, every one in document order under `.Group`,
 // and under `.Last` each in turn, until one is met once a record was given, which ends the records with
 // `.Duplicate_Key` at its key. A value the path reaches last of another kind ends the records with
-// `build.records_kind_refusal`, under `.Last` once no later member may take its place, and a path the text has no
+// `tape.Bad_Option{"framing"}`, under `.Last` once no later member may take its place, and a path the text has no
 // value for holds no records. The records end with the verdict `validate` gives for the text, or a refusal before it.
 // Returns the containers whose records it read.
 records_at_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, name: string) -> (read: int) {
@@ -1144,13 +1144,13 @@ records_at_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src
 	}
 	refusal :: proc(e: tape.Error) -> bool {
 		x, fault := e.(tape.Fault)
-		return e == build.records_kind_refusal() || fault && x.kind == .Duplicate_Key
+		return e == tape.Error(tape.Bad_Option{"framing"}) || fault && x.kind == .Duplicate_Key
 	}
 	for dups in ([]tape.Duplicates{.Default, .First, .Last, .Group, .All}) {
 		o := opts
 		o.dups = dups
 		verdict := reads.validate(f, src, o, context.allocator)
-		if !build.path_dups(f, o) {
+		if !tape.path_dups(f, o) {
 			for path in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}}) {
 				got, end := records_of(reads, f, src, o, .Elements, path, &whole)
 				free_got(got)
@@ -1236,7 +1236,7 @@ records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 				if dups == .Last {
 					w.pending = true
 				} else {
-					w.end, w.done = build.records_kind_refusal(), true
+					w.end, w.done = tape.Bad_Option{"framing"}, true
 				}
 				return
 			}
@@ -1302,7 +1302,7 @@ records_at_policy :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 			want := Want{children = make([dynamic][2]tape.Node_Index, context.temp_allocator)}
 			visit(r, f, src, tape.ROOT, path, framing, dups, &want)
 			if !want.done && want.pending {
-				want.end = build.records_kind_refusal()
+				want.end = tape.Bad_Option{"framing"}
 			}
 			ok := len(got) == len(want.children) && same_refusal(end, want.end)
 			if !testing.expectf(t, ok, "%s %v: records at %v %v under %v: %d records ending %v, want %d ending %v", name, f.name, path, framing, dups, len(got), end, len(want.children), want.end) {
@@ -1774,12 +1774,64 @@ step_limited :: proc(set: [][]tape.Step) -> bool {
 	return false
 }
 
+@(private = "file")
+ref_step_enters :: proc "contextless" (step: tape.Step, kind: tape.Kind) -> bool {
+	switch _ in step {
+	case tape.Name:
+		return kind == .Object
+	case tape.Index, tape.Slice:
+		return kind == .Array
+	case tape.All, tape.Descend:
+		return kind == .Array || kind == .Object
+	}
+	return false
+}
+
+@(private = "file")
+ref_path_refused :: proc "contextless" (taken, alls_end: u64) -> tape.Presence {
+	return .Missing if taken >= alls_end else .Wrong_Kind
+}
+
+@(private = "file")
+ref_all_takes :: proc "contextless" (limit: i32, index: u64, object: bool, dups: tape.Duplicates) -> bool {
+	return limit <= 0 || index < u64(limit) || object && dups != .First
+}
+
+@(private = "file")
+ref_slice_takes :: proc "contextless" (s: tape.Slice, e, count: u64) -> bool {
+	n := i64(count)
+	from := max(i64(s.lo) + n if s.lo < 0 else i64(s.lo), 0)
+	to := n
+	if hi, bounded := s.hi.?; bounded {
+		to = i64(hi) + n if hi < 0 else min(i64(hi), n)
+	}
+	if s.limit > 0 && to - from > i64(s.limit) {
+		to = from + i64(s.limit)
+	}
+	return i64(e) >= from && i64(e) < to
+}
+
+@(private = "file")
+ref_step_reach :: proc "contextless" (step: tape.Step) -> u64 {
+	#partial switch s in step {
+	case tape.Index:
+		return u64(-i64(s)) if s < 0 else 0
+	case tape.Slice:
+		reach := u64(0) if s.lo >= 0 else u64(-i64(s.lo))
+		if hi, bounded := s.hi.?; bounded && hi < 0 {
+			reach = max(reach, u64(-i64(hi)))
+		}
+		return reach
+	}
+	return 0
+}
+
 // Whether `path` has a step from the end past a `Descend`, which a scan refuses.
 @(private)
 deep_back :: proc(path: []tape.Step) -> bool {
 	descends := false
 	for step in path {
-		if tape.step_reach(step) > 0 && descends {
+		if ref_step_reach(step) > 0 && descends {
 			return true
 		}
 		_, d := step.(tape.Descend)

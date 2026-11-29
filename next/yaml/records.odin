@@ -40,7 +40,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		r.err, r.at = e, .Done
 	} else if framing == .Lines || framing == .Seq {
 		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if e = build.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
+	} else if e = tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
 		r.err, r.at = e, .Done
 	}
 	return
@@ -55,7 +55,7 @@ yaml_records_release :: proc(base_r: ^tape.Records) {
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
-	lax := build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_validate_as(r, out, .Yaml_1_2, true, allocator) if lax else records_validate_as(r, out, .Yaml_1_2, false, allocator)
 	case .Yaml_Merge: return records_validate_as(r, out, .Yaml_Merge, true, allocator) if lax else records_validate_as(r, out, .Yaml_Merge, false, allocator)
@@ -65,7 +65,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 
 @(require_results)
 records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	lax := build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_find_as(r, path, out, answers, .Yaml_1_2, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Yaml_1_2, false, read, allocator)
 	case .Yaml_Merge: return records_find_as(r, path, out, answers, .Yaml_Merge, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Yaml_Merge, false, read, allocator)
@@ -75,7 +75,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	lax := build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_scan_as(r, demand, out, docs, .Yaml_1_2, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Yaml_1_2, false, read, allocator)
 	case .Yaml_Merge: return records_scan_as(r, demand, out, docs, .Yaml_Merge, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Yaml_Merge, false, read, allocator)
@@ -112,7 +112,12 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	}
 	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, _: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		rec := container_of(br, Records, "records")
-		if rec.opts.pieces != nil || rec.framing != .Concatenated { h.scattered = true }
+		if rec.opts.pieces != nil || rec.framing != .Concatenated {
+			h.scattered = true
+			if rec.opts.pieces != nil && rec.framing == .Concatenated {
+				h.hold_from = lo
+			}
+		}
 		return yaml_record_walk(rec, S, LAX, lo, cut, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
@@ -213,7 +218,7 @@ record_refusal :: proc "contextless" (err: tape.Error) -> hook.Walk_Result {
 members_open :: proc(r: ^Records, $S: Spec) -> bool {
 	if r.opts.pieces != nil && !r.opts.pieces.last { return false }
 	r.tree_allocator = hook.scratch(r.opts, r.allocator, &r.tree_budget)
-	r.at, r.steps = .Open, build.read_steps(r.opts)
+	r.at, r.steps = .Open, tape.read_steps(r.opts)
 	build_opts := Options {
 		dups    = .Refuse if r.opts.dups == .Refuse else .All,
 		budget  = {depth = r.opts.budget.depth, nodes = r.opts.budget.nodes, expansion = r.opts.budget.expansion, memory = r.opts.budget.memory},
@@ -263,7 +268,7 @@ collect_records :: proc(r: ^Records, $S: Spec) #no_bounds_check {
 		if f.step_idx == len(r.path) {
 			if nodes[f.node].kind != want_kind {
 				if dups == .Last { pending = true; pop(&stack); continue }
-				r.end_err = build.records_kind_refusal()
+				r.end_err = tape.Bad_Option{"framing"}
 				break
 			}
 			pending = false
@@ -321,7 +326,7 @@ collect_records :: proc(r: ^Records, $S: Spec) #no_bounds_check {
 			if !descended && r.end_err == nil { pop(&stack) }
 		}
 	}
-	if r.end_err == nil && pending { r.end_err = build.records_kind_refusal() }
+	if r.end_err == nil && pending { r.end_err = tape.Bad_Option{"framing"} }
 }
 
 @(private)

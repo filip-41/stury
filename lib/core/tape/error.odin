@@ -267,7 +267,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 				ctrl_cnt += 1
 			}
 		} else {
-			step = utf8_char_len(b)
+			step = max(1, utf8_char_len(b))
 		}
 		if i < rel_pos {
 			pre_cols += w
@@ -316,7 +316,7 @@ error_snippet :: proc "contextless" (buf: []u8, src: []u8, at: u64, max_cols := 
 
 	col := 0
 	for i := 0; i < len(line); {
-		step := utf8_char_len(line[i])
+		step := max(1, utf8_char_len(line[i]))
 		if line[i] == '\t' {
 			lo_k := max(win_lo - col, 0)
 			hi_k := min(win_hi - col, SNIPPET_TAB_WIDTH)

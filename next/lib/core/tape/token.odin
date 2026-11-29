@@ -62,6 +62,36 @@ key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
 }
 
+// Reads key token `kp` in one 64-bit header load on little-endian targets, returning its byte length, raw kind, and
+// `ok = true` when it is an unescaped `.String` or `.Plain` key (otherwise `ok = false`).
+@(private, require_results)
+plain_key_hdr :: #force_inline proc "contextless" (kp: ^Token) -> (key_n: u32, key_kind: u8, ok: bool) {
+	#assert(size_of(Token) == 16 && offset_of(Token, n) == 8)
+	#assert(offset_of(Token, kind) == 12 && offset_of(Token, role) == 13 && offset_of(Token, spelling) == 14)
+	#assert(u8(Kind.Plain) - u8(Kind.String) == 1 && SPELLING_DECODE == 1)
+	when ODIN_ENDIAN == .Little {
+		hdr := (^u64)(uintptr(kp) + 8)^
+		hi := u32(hdr >> 32)
+		if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
+			return 0, 0, false
+		}
+		return u32(hdr), u8(hi), true
+	} else {
+		t := kp^
+		if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
+			return t.n, u8(t.kind), true
+		}
+		return 0, 0, false
+	}
+}
+
+// Convenience wrapper around `plain_key_hdr` for callers that only need the unescaped key's byte length.
+@(private, require_results)
+plain_key_len :: #force_inline proc "contextless" (kp: ^Token) -> (key_n: u32, ok: bool) {
+	n, _, plain := plain_key_hdr(kp)
+	return n, plain
+}
+
 // Index into `Document.nodes`. Builds refuse inputs that would reach `NO_NODE` nodes.
 Node_Index :: distinct u32
 

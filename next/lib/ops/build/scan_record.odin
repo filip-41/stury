@@ -6,14 +6,14 @@ import "stury:lib/core/tape"
 // `.Columns` fixed-record replay for `Scanner`: learns the first record of a `fixed` walk and replays later records
 // without frames or per-cell tokens.
 
-@(private)
+@(private = "file")
 Scan_Record_Flag :: enum u8 {
 	Ready, // the later records are replayed
 	Tried, // the first record closed
 	On,    // the open record replays it, with its cells in `Scanner.replay.cells` while `replays`, else as tokens
 }
 
-@(private)
+@(private = "file")
 Scan_Record_Flags :: bit_set[Scan_Record_Flag; u8]
 
 // The first record of the root array of a `fixed` walk, closed, when each later record makes what it made: a node for
@@ -40,10 +40,12 @@ Scan_Record :: struct {
 // none of them grows it, so its cells come with no token and its nodes are stored at its `End`. Otherwise its node is
 // stored now and its cells come as tokens, so the room grows at the token whose node finds it full, as it does for a
 // record read whole.
+// `#no_bounds_check` invariant: `.Ready` guarantees `h.frames.len >= 1` (`scan_learn_record` required
+// `h.frames.len == 2`, and `scanner_take` enters here at `s.c == 1`).
 @(private)
 scan_record_open :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	h.frames.data[0].count += 1
 	h.record.flags += {.On}
+	h.frames.data[0].count += 1
 	if s.a + u64(h.record.size) * size_of(tape.Node) <= h.b.end {
 		h.replay.replays, h.replay.given, h.record.lo = true, 0, t.lo
 		return s, .Next
@@ -53,8 +55,7 @@ scan_record_open :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs,
 
 @(private = "file", cold)
 scan_record_grows :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	opened, action := builder_step(&h.b, s, t, false, true)
-	return opened, .Stop if action == .Stop else .Next
+	return builder_step(&h.b, s, t, false, true)
 }
 
 // Takes key or value `t` of a replayed record whose cells come as tokens: a value stores its key's node and its own.
@@ -66,41 +67,44 @@ scan_record_token :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.R
 		h.has_key = true
 		return s, .Next
 	}
-	s := s
-	s, _ = builder_step(&h.b, s, h.key, false, true)
+	kept, action := builder_step(&h.b, s, h.key, false, true)
 	h.has_key = false
-	s, _ = builder_step(&h.b, s, t, false, true)
-	return s, .Stop if h.b.err != nil else .Next
+	if action == .Stop {
+		return kept, .Stop
+	}
+	return builder_step(&h.b, kept, t, false, true)
 }
 
 // Closes a replayed record as the first record's close made it: the record's node closed, after the key's and the
 // value's node of each column, which are stored here when the walk gave the cells in `Scanner.replay.cells`.
+// `#no_bounds_check` invariants: under `replays`, `scan_record_open` proved room for `r.size` nodes at `s.a` and
+// `scan_learn_record` proved `r.open + r.size <= len(h.b.doc.nodes)` and `r.size / 2 <= len(h.replay.cells)`;
+// otherwise `scan_record_grows` pushed the open record onto `h.b.stack` at `s.c - 1` with `open < len(h.b.doc.nodes)`.
 @(private)
 scan_record_close :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs) -> (hook.Regs, hook.Action) #no_bounds_check {
 	s := s
 	r := &h.record
-	h.dropped = 0
 	r.flags -= {.On}
 	r.replayed += 1
 	if h.replay.replays {
 		h.replay.replays = false
-		h.b.closed = builder_cursor(&h.b, s)
-		nodes := ([^]tape.Node)(uintptr(s.a))
-		nodes[0] = {r.lo, r.size, .Object, .Value, r.spelling}
-		first := h.b.doc.nodes[r.open:]
-		for c in 0 ..< r.size / 2 {
-			nodes[1 + 2 * c] = first[1 + 2 * c]
-			nodes[2 + 2 * c] = h.replay.cells[c]
+		size, cells := r.size, ([^][2]u64)(raw_data(h.replay.cells))
+		first := ([^][2]u64)(raw_data(h.b.doc.nodes)[r.open:])
+		dst := ([^][2]u64)(uintptr(s.a))
+		dst[0] = transmute([2]u64)tape.Node{r.lo, size, .Object, .Value, r.spelling}
+		for c in 0 ..< size / 2 {
+			dst[1 + 2 * c] = first[1 + 2 * c]
+			dst[2 + 2 * c] = cells[c]
 		}
-		s.a += u64(r.size) * size_of(tape.Node)
+		s.a += u64(size) * size_of(tape.Node)
 		s.b += 1
 		return s, .Next
 	}
+	h.dropped = 0
 	open := tape.Node_Index(s.b >> 32)
 	node := &h.b.doc.nodes[open]
 	node.n = r.size
 	node.spelling = r.spelling
-	h.b.closed = open
 	s.c -= 1
 	s.b = h.b.stack[s.c]
 	return s, .Next
@@ -109,12 +113,14 @@ scan_record_close :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.R
 // Keeps the first record of the root array, frame `f`, closed at node `open` with its nodes up to `end`, for the later
 // records to replay, when each makes what it made: the walk is `fixed`, the root opens their frames again, and no
 // answer depends on a cell's kind or on what the records before it settled.
+// `#no_bounds_check` invariants: caller guarantees `open < end <= len(h.b.doc.nodes)` and `f` is a valid open frame
+// whose `live..live+n_live` range and demand indices are in bounds; `h.frames.len != 2` dominates `h.frames.data[0]`.
 @(private, cold)
 scan_learn_record :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, open, end: tape.Node_Index) #no_bounds_check {
 	h.record.flags += {.Tried}
 	// Without limits a path settles by its depth only, so a record that settled none leaves the later ones none to
 	// settle.
-	if !h.replay.fixed || h.facts || h.made != nil || h.pending != len(h.demand.paths) || .Stopped in h.flags || h.end_of != .None || h.b.err != nil {
+	if !h.replay.fixed || !h.alike || !h.key_skips || h.facts || h.made != nil || h.pending != len(h.demand.paths) || .Stopped in h.flags || h.end_of != .None || h.b.err != nil {
 		return
 	}
 	// The columns from `hook.COLUMN_BITS` on share a bit, so a record wider than that may be given the keys of columns
@@ -124,13 +130,13 @@ scan_learn_record :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_
 	}
 	// The root opens every later record's frame again, and its close makes no answer, so the later records' answers
 	// follow the first's in the scan's lists.
-	root := h.frames.data[0]
+	root := &h.frames.data[0]
 	if .Object in root.flags || root.element != .Object || .Uniform not_in root.flags || root.unmet != 0 {
 		return
 	}
 	dm := h.demand
 	for n in h.live.data[f.live:][:f.n_live] {
-		node := dm.nodes[n]
+		node := &dm.nodes[n]
 		for edge in dm.edges[node.edges:][:node.n_edges] {
 			#partial switch _ in edge.step {
 			case tape.Name, tape.All:
@@ -155,7 +161,8 @@ scan_learn_record :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_
 		}
 	}
 	// Its nodes are the key and value of each column it took.
-	if (end - open) % 2 != 1 || int(end - open) / 2 > len(h.replay.cells) {
+	size := u32(end - open)
+	if size % 2 != 1 || uint(size / 2) > uint(len(h.replay.cells)) {
 		return
 	}
 	for k := open + 1; k < end; k += 2 {
@@ -165,7 +172,7 @@ scan_learn_record :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_
 	}
 	h.record = {
 		open = open,
-		size = u32(end - open),
+		size = size,
 		spelling = h.b.doc.nodes[open].spelling,
 		answers = h.answers.len,
 		missing = h.missing.len,

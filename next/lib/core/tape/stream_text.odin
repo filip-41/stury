@@ -6,17 +6,10 @@ import "stury:lib/base/spell"
 // Shared streaming piece-by-piece text helpers for binary formats (CBOR, MessagePack):
 // base64 encoding of byte-string keys, tolerated UTF-8 replacement, buffer decode, comparison, and hashing.
 
-@(private = "file", rodata)
-BASE64_ALPHABET := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
 // Encodes `k` bytes (`1 <= k <= 3`) from `group` into 4 base64 bytes in `dst` and returns `dst[:4]`.
 base64_encode_group :: #force_inline proc "contextless" (group: [3]u8, k: int, dst: []u8) -> []u8 #no_bounds_check {
-	b1 := u32(group[1]) if k > 1 else 0
-	b2 := u32(group[2]) if k > 2 else 0
-	g := u32(group[0]) << 16 | b1 << 8 | b2
-	dst[0], dst[1] = BASE64_ALPHABET[g >> 18], BASE64_ALPHABET[g >> 12 & 63]
-	dst[2] = BASE64_ALPHABET[g >> 6 & 63] if k > 1 else '='
-	dst[3] = BASE64_ALPHABET[g & 63] if k > 2 else '='
+	g := group
+	spell.base64_encode_tail(raw_data(dst), &g[0], k)
 	return dst[:4]
 }
 

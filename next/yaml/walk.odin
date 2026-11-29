@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Streaming YAML 1.2 walk driving v2 `hook.Protocol` hooks (`Rooms`, `Levels`, `Skips`, `Keeps`, `Budget.{depth, steps,
 // expansion, memory}`) cleanly in a single pass with explicit heap parser stacks.
@@ -51,7 +50,7 @@ reset_document :: proc(p: ^Parser) {
 	p.indexed, p.holding, p.hold_open_n, p.hold_anch_lo, p.hold_log_lo = 0, false, 0, 0, 0
 	p.next, p.staging, p.pend_anch, p.expanded = .After, false, -1, 0
 	p.depth, p.tdepth, p.open_roots, p.root_close = 0, 0, 0, 0
-	p.saw_node, p.has_yaml, p.directives, p.tag.n = false, false, false, 0
+	p.saw_node, p.has_yaml, p.directives, p.tag.n, p.skip_mode, p.emit_slow = false, false, false, 0, 0, p.merge_keys
 }
 
 // Reads the next YAML document from `p.pos`, returning `found = false` when only comments/blanks/`...` remain.
@@ -116,7 +115,7 @@ end_document :: proc(p: ^Parser) -> bool {
 // Validates the entire YAML stream (`0` or more documents).
 @(private)
 validate_stream :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	return validate_stream_from(src, u64(spell_bom(src)), build.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
+	return validate_stream_from(src, u64(spell_bom(src)), tape.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
 }
 
 // Validates all remaining YAML documents starting at byte offset `lo` with carried step budget `steps`.
@@ -239,7 +238,7 @@ walk_text :: proc "contextless" (
 	local: hook.Memory_Budget
 	scratch := hook.scratch(opts, allocator, &local)
 	w: Walk(H, LAX, C)
-	walk_hook_init(&w.wh, h, regs, build.read_steps(opts))
+	walk_hook_init(&w.wh, h, regs, tape.read_steps(opts))
 	sink: Token_Sink = walk_sink(H, LAX, C, on) if H != hook.No_Hooks else (walk_sink(H, LAX, C, on) when LAX else nil)
 	sink_data: rawptr = &w if sink != nil else nil
 	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data)
@@ -298,7 +297,15 @@ spell_bom :: #force_inline proc "contextless" (src: []u8) -> int #no_bounds_chec
 walk_sink :: proc "contextless" ($H: typeid, $LAX: bool, $C: hook.Capabilities, $ON: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> Token_Sink {
 	return proc "contextless" (data: rawptr, t: tape.Token) -> bool {
 		w := (^Walk(H, LAX, C))(data)
-		if walk_hook_deliver(&w.wh, t, ON) { return true }
+		when .Skips in C {
+			if w.p.skip_mode == 0 { w.wh.skip_value = false }
+		}
+		if walk_hook_deliver(&w.wh, t, ON) {
+			when .Skips in C {
+				w.p.skip_mode = 2 if w.wh.mute != 0 else (1 if w.wh.skip_value else 0)
+			}
+			return true
+		}
 		when LAX {
 			if w.wh.out_steps { w.p.fail = hook.walk_result(t.lo, hook.WALK_STEPS) }
 		}
@@ -322,18 +329,18 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 	wh.last_at = t.lo
 	container := t.kind > .Plain && t.kind != .End
 	if container { wh.open_depth += 1 }
+	unmuted := false
 	when .Skips in C {
 		if wh.mute != 0 {
 			step_budget(wh, container) or_return
 			if t.kind == .End {
 				wh.open_depth -= 1
 				if wh.mute != max(u64) && wh.open_depth + 1 == wh.mute {
-					send_end := !wh.mute_end
+					unmuted = !wh.mute_end
 					wh.mute, wh.mute_end = 0, false
-					if send_end { return walk_hook_outer(wh, t, false, ON) }
 				}
 			}
-			return true
+			if !unmuted { return true }
 		} else if wh.skip_value && t.role <= .Key {
 			wh.skip_value = false
 			if container {
@@ -343,20 +350,22 @@ walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.T
 			return true
 		}
 	}
-	if t.kind == .End {
-		wh.open_depth -= 1
-		when .Keeps in C {
-			if wh.keep_depth != 0 && wh.open_depth + 1 == wh.keep_depth {
-				walk_hook_inner(wh, t) or_return
-				wh.keep_depth = 0
-				when .Rooms in C { wh.rooms = hook.rooms_end(wh.hooks) }
+	if !unmuted {
+		if t.kind == .End {
+			wh.open_depth -= 1
+			when .Keeps in C {
+				if wh.keep_depth != 0 && wh.open_depth + 1 == wh.keep_depth {
+					walk_hook_inner(wh, t) or_return
+					wh.keep_depth = 0
+					when .Rooms in C { wh.rooms = hook.rooms_end(wh.hooks) }
+				}
 			}
 		}
-	}
-	when .Keeps in C {
-		if wh.keep_depth != 0 {
-			step_budget(wh, container) or_return
-			return walk_hook_inner(wh, t)
+		when .Keeps in C {
+			if wh.keep_depth != 0 {
+				step_budget(wh, container) or_return
+				return walk_hook_inner(wh, t)
+			}
 		}
 	}
 	return walk_hook_outer(wh, t, container, ON)

@@ -90,5 +90,8 @@ line_comment_end :: proc "contextless" (src: []u8, p: u64, json5: bool) -> u64 #
 // bytes than it spells, or three times the span for a `SPELLING_LAX` node, since a tolerated byte reads as U+FFFD.
 @(private)
 decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
+	if t.kind == .Number {
+		return number5_room(src, t)
+	}
 	return int(t.n) * (3 if t.spelling & tape.SPELLING_LAX != 0 else 1)
 }

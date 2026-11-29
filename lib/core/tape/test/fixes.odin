@@ -396,16 +396,7 @@ text_is_ascii_fast_path_and_options_seams :: proc(t: ^testing.T) {
 	testing.expect(t, !ok && !ascii)
 
 	def_opts := tape.Options{}
-	testing.expect(t, def_opts.cancel == nil && def_opts.shape_hint == nil)
-	testing.expect(t, !tape.is_canceled(nil))
-	flag: u32 = 0
-	testing.expect(t, !tape.is_canceled(&flag))
-	flag = 1
-	testing.expect(t, tape.is_canceled(&flag))
-	hint := tape.Shape_Hint{schema = 0x1234, nodes = 64, flags = {.Flat, .Ascii_Text}, depth = 2, keys = 4}
-	opts := tape.Options{cancel = &flag, shape_hint = &hint}
-	testing.expect(t, tape.is_canceled(opts.cancel))
-	testing.expect_value(t, opts.shape_hint.nodes, u32(64))
+	testing.expect(t, def_opts.cancel == nil)
 }
 
 @(test)
@@ -413,7 +404,6 @@ layout_sizes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testing.expect_value(t, size_of(tape.Budget), 32)
 	testing.expect_value(t, size_of(tape.Caps), 4)
-	testing.expect_value(t, size_of(tape.Shape_Hint), 16)
 	testing.expect_value(t, size_of(tape.Token), 16)
 	testing.expect_value(t, size_of(tape.Fact), 24)
 	testing.expect_value(t, size_of(tape.Table), 32)

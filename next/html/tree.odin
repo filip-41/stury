@@ -3,7 +3,6 @@ package html
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // HTML5 tree construction (WHATWG section 13.2.6): stack of open elements, active formatting elements,
 // adoption agency, foster parenting, and explicit chunked arena (`Node_Chunks`) backed by the caller's allocator.
@@ -231,7 +230,7 @@ tree_init :: proc(
 	t.src = src
 	t.ctx = context
 	t.error_mode = error_mode
-	depth := build.read_depth(opts)
+	depth := tape.read_depth(opts)
 	t.max_depth = int(min(depth, u64(max(int))))
 	t.scripting = fopts.scripting
 	t.frameset_ok = true

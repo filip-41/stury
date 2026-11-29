@@ -5,11 +5,12 @@ import "base:runtime"
 import "core:reflect"
 import "core:slice"
 import "core:strings"
+import "stury:lib/ops/typed"
 
 // How a model spells enum values: by member name or by underlying integer.
-Enum_Spelling :: enum u8 { Name, Int }
+Enum_Spelling :: typed.Enum_Spelling
 // How a struct or enum member with no explicit alias is renamed from its Odin identifier.
-Rename :: enum u8 { None, Camel, Pascal, Kebab, Screaming, Snake }
+Rename :: typed.Rename
 // How a model spells the members of enum `type`.
 Enum_Rule :: struct { type: typeid, by_number: bool, renames: []Enum_Rename }
 Enum_Rename :: struct { member, name: string }
@@ -79,33 +80,11 @@ union_rule_of :: proc(reg: ^Registry, type: typeid) -> (mode: Union_Mode, tag: s
 @(private)
 rename_text :: proc(name: string, style: Rename, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	if style == .None || len(name) == 0 { return strings.clone(name, allocator) }
-	b, err := strings.builder_make(0, len(name) + 8, allocator); if err != nil { return "", err }
-	first, upper_next := true, false
-	for i := 0; i < len(name); i += 1 {
-		c := name[i]
-		if c == '_' {
-			upper_next = !first
-			if style == .Kebab || style == .Snake || style == .Screaming { if !first { strings.write_byte(&b, '-' if style == .Kebab else '_') }; upper_next = false }
-			continue
-		}
-		word_start := i > 0 && (c >= 'A' && c <= 'Z') && (name[i - 1] >= 'a' && name[i - 1] <= 'z')
-		if word_start {
-			switch style {
-			case .Kebab:            strings.write_byte(&b, '-')
-			case .Snake, .Screaming: strings.write_byte(&b, '_')
-			case .Camel, .Pascal:   upper_next = true
-			case .None:
-			}
-		}
-		up, lo := (c - 32 if c >= 'a' && c <= 'z' else c), (c + 32 if c >= 'A' && c <= 'Z' else c)
-		switch style {
-		case .Camel:     c = up if upper_next else (lo if first || (!word_start && !upper_next) else c)
-		case .Pascal:    c = up if upper_next || first else lo
-		case .Kebab, .Snake: c = lo
-		case .Screaming: c = up
-		case .None:
-		}
-		strings.write_byte(&b, c); first, upper_next = false, false
+	buf, err := make([dynamic]u8, 0, len(name) + 8, allocator)
+	if err != nil { return "", err }
+	if rerr := typed.rename_member(&buf, name, style); rerr != nil {
+		delete(buf)
+		return "", rerr
 	}
-	return strings.to_string(b), nil
+	return string(buf[:]), nil
 }

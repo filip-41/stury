@@ -445,3 +445,84 @@ cut_doc_is_partial_and_borrowed_query_doc_is_complete :: proc(t: ^testing.T) {
 		testing.expect_value(t, steps[len(steps) - 1].index, i32(i))
 	}
 }
+
+@(test)
+nth_of_s_and_has_multi_sibling_and_escapes_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	doc, ok := document(t, BOOK)
+	if !ok {
+		return
+	}
+	// `:nth-child(... of S)` must reject non-matching elements when `p == 0`.
+	testing.expect_value(t, described(t, &doc, "lib > :nth-child(even of [lang])", tape.ROOT), "book#c")
+	testing.expect_value(t, described(t, &doc, "lib > :nth-child(-n+2 of [lang])", tape.ROOT), "book#a book#c")
+	testing.expect_value(t, described(t, &doc, "lib > :nth-child(0 of [lang])", tape.ROOT), "")
+	testing.expect_value(t, described(t, &doc, "lib > :nth-last-child(even of book)", tape.ROOT), "book#c")
+
+	// Multi-sibling relative `:has(+ ...)`.
+	sibs := `<r><a id="1"/><b id="2"/><c id="3"><d id="4"/></c><a id="5"/><x id="6"/><b id="7"/><c id="8"/></r>`
+	testing.expect_value(t, matched(t, sibs, "a:has(+ b + c)"), "a#1")
+	testing.expect_value(t, matched(t, sibs, "a:has(+ b ~ c)"), "a#1")
+	testing.expect_value(t, matched(t, sibs, "a:has(+ b + c > d)"), "a#1")
+	testing.expect_value(t, matched(t, sibs, "b:has(+ c > d)"), "b#2")
+
+	// Escaped pseudo-classes, lexical boundaries, namespace offsets, and nested `:has`.
+	testing.expect_value(t, described(t, &doc, `:\72 oot`, tape.ROOT), "lib")
+	testing.expect_value(t, described(t, &doc, `book:n\6f t(#a, #d)`, tape.ROOT), "book#c")
+	refused(t, `:nth-child(2n+1 of\61)`, .Syntax, 16)
+	refused(t, `[lang="en" i\61]`, .Syntax, 11)
+	refused(t, `[  svg|href]`, .Namespace, 3)
+	refused(t, `[|=a]`, .Syntax, 1)
+	refused(t, `[*=a]`, .Syntax, 1)
+	refused(t, `a:has(:has(b))`, .Syntax, 6)
+
+	// Cumulative compound depth cap across nested lists.
+	half := strings.repeat("a ", 130, context.temp_allocator)
+	nested_over := strings.concatenate({half, ":is(", half, "b)"}, context.temp_allocator)
+	sel_over, err_over := css.compile(nested_over)
+	css.destroy(&sel_over)
+	fo, f_ok := err_over.(tape.Fault)
+	testing.expect(t, f_ok && css.Detail(fo.detail) == .Nesting)
+
+	// Step budget stops exponential backtracking cleanly.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<c>")
+	for _ in 0 ..< 40 {
+		strings.write_string(&b, "<a>")
+	}
+	strings.write_string(&b, "<b/>")
+	for _ in 0 ..< 40 {
+		strings.write_string(&b, "</a>")
+	}
+	strings.write_string(&b, "</c>")
+	bdoc, bok := document(t, strings.to_string(b))
+	if !bok {
+		return
+	}
+	bsel, berr := css.compile(strings.concatenate({"d ", strings.repeat("a ", 20, context.temp_allocator), "b"}, context.temp_allocator))
+	testing.expect_value(t, berr, nil)
+	defer css.destroy(&bsel)
+	opts := OPTIONS
+	opts.budget.steps = 5_000
+	bfound, bserr := css.select(&bdoc, tape.ROOT, &bsel, opts)
+	defer css.destroy_found(&bfound)
+	exc, is_exc := bserr.(tape.Exceeded)
+	testing.expect(t, is_exc && exc.kind == .Steps)
+
+	// Non-object `.Array` / `NO_NODE` container safety.
+	arr_nodes := [?]tape.Node{
+		{lo = 0, n = 3, kind = .Array, role = .Value, spelling = 2},
+		{lo = 1, n = 1, kind = .Number, role = .Value},
+		{lo = 3, n = 1, kind = .Number, role = .Value},
+	}
+	arr_doc := tape.Document{src = transmute([]u8)string("[1,2]"), nodes = arr_nodes[:]}
+	star, _ := css.compile("*")
+	defer css.destroy(&star)
+	for from in ([]tape.Node_Index{0, 1, tape.NO_NODE}) {
+		af, aerr := css.select(&arr_doc, from, &star, OPTIONS)
+		testing.expect_value(t, aerr, nil)
+		testing.expect_value(t, len(af.matches), 0)
+		css.destroy_found(&af)
+	}
+}

@@ -53,7 +53,8 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		}
 	}
 	w: write.Tree
-	if e := write.tree_start(&w, doc, opts, {.Tag}, allocator); e != nil {
+	frames: write.Tree_Frames = ---
+	if e := write.tree_start(&w, doc, opts, {.Tag}, allocator, frames[:]); e != nil {
 		return {}, e
 	}
 	is_msgpack := read_as_msgpack(doc)
@@ -131,34 +132,10 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, is_msgpack: bool, l
 				}
 			}
 			node := w.nodes[s.node]
-			count := tape.child_count(w.doc, s.node, node)
+			count := write.tree_open_count(w, s.node, node)
 			if count < 0 {
 				w.err = write.Refused{s.node, .Partial}
 				return
-			}
-			if node.kind == .Object {
-				f := &w.frames[w.depth - 1]
-				if f.sorted {
-					count = len(w.pairs) - int(f.pairs_lo)
-				} else {
-					when TABLES {
-						if w.in_row {
-							if w.row.once {
-								count = min(count, int(w.row.keys_n))
-							} else {
-								rc := w.row
-								count = 0
-								for {
-									_, _, p := tape.next_child(w.reader, &rc, .Group)
-									if p != .Found {
-										break
-									}
-									count += 1
-								}
-							}
-						}
-					}
-				}
 			}
 			if u64(count) > u64(max(u32)) {
 				w.err = write.Refused{s.node, .No_Spelling}
@@ -302,7 +279,7 @@ put_cell_key :: proc(out: ^write.Out, w: ^write.Tree) -> bool {
 		return false
 	}
 	if u64(len(s)) > u64(max(u32)) {
-		at := w.frames[w.depth - 1].node if w.depth > 0 else tape.ROOT
+		at := write.tree_parent(w)
 		w.err = write.Refused{at, .No_Spelling}
 		return false
 	}

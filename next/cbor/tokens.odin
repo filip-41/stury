@@ -1,7 +1,7 @@
 package cbor
 
 import "core:io"
-import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -88,7 +88,7 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 	is_bignum := false
 	switch kind {
 	case .Key, .String:
-		if !utf8.valid_string(text) {
+		if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
 			return write.Refused{index, .No_Spelling}
 		}
 	case .Number:

@@ -314,9 +314,15 @@ bench_piece_track_and_path :: proc(d: ^Probe_Data) -> u64 {
 main :: proc() {
 	d := new(Probe_Data)
 	defer {
+		for i in 0 ..< KEY_COUNT {
+			if i != 0 && (i & 7) != 7 {
+				delete(d.keys[i])
+			}
+		}
 		tape.destroy(&d.pieces)
 		delete(d.piece_src)
 		free(d)
+		free_all(context.temp_allocator)
 	}
 
 	// 1. 64 keys covering empty, <=8B, 9..16B, 17..48B, and escaped names.
@@ -364,9 +370,10 @@ main :: proc() {
 	s.opened.allocator = d.pieces.allocator
 	s.names.allocator = d.pieces.allocator
 	s.steps_buf.allocator = d.pieces.allocator
+	name_buf: [32]u8
 	for i in 0 ..< PIECE_DEPTH {
 		lo := u64(len(d.piece_src))
-		name := fmt.tprintf("level_%02d_member", i)
+		name := fmt.bprintf(name_buf[:], "level_%02d_member", i)
 		append(&d.piece_src, name)
 		d.piece_keys[i] = tape.Token{lo = lo, n = u32(len(name)), kind = .String, role = .Key}
 	}

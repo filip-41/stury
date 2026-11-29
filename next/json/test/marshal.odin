@@ -2,7 +2,9 @@ package json_tests
 
 import "base:runtime"
 import "core:bytes"
+import "core:io"
 import "core:math"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -588,5 +590,116 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 		ss := Sort_Sweep{&sd, opts}
 		sw := testkit.sweep_failures(sweep_sorted, &ss)
 		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "sort_keys sweep %v: %v", opts, sw)
+	}
+}
+
+@(test)
+json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap_alloc := context.allocator
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	// 1. Cyclic wrapper union (`U :: union { ^U }`) refuses cleanly as `.Malformed` across compact/pretty/sorted.
+	Cyclic_Union :: union {
+		^Cyclic_Union,
+	}
+	cyc: Cyclic_Union
+	cyc = &cyc
+	for opts in ([?]json.Write_Options{{}, {indent = 2}, {sort_keys = true}}) {
+		_, cerr := json.marshal(&cyc, opts)
+		r, rok := cerr.(write.Refused)
+		testing.expectf(t, rok && r.why == .Malformed, "cyclic %v: %v", opts, cerr)
+	}
+
+	// 2. `is_empty` ignores dirty struct padding bytes, empty non-nil views, cleared containers, and `-` fields.
+	Padded :: struct {
+		a: u8,
+		b: u64,
+	}
+	Skip_Only :: struct {
+		secret: i64 `json:"-"`,
+		zero:   i64,
+	}
+	Views :: struct {
+		s:   string,
+		xs:  []i64,
+		dyn: [dynamic]i64,
+		m:   map[string]i64,
+	}
+	Box :: struct {
+		p:   Padded `json:",omitempty"`,
+		sk:  Skip_Only `json:",omitempty"`,
+		v:   Views `json:",omitempty"`,
+		arr: [2]string `json:",omitempty"`,
+		nz:  f64 `json:",omitempty"`,
+	}
+	bx: Box
+	mem.set(&bx.p, 0xFF, size_of(Padded))
+	bx.p.a, bx.p.b = 0, 0
+	bx.sk = {secret = 777, zero = 0}
+	buf := [4]u8{'a', 'b', 'c', 'd'}
+	es := string(buf[0:0])
+	nums := [2]i64{1, 2}
+	bx.v.s = es
+	bx.v.xs = nums[0:0]
+	append(&bx.v.dyn, 1)
+	clear(&bx.v.dyn)
+	bx.v.m["k"] = 1
+	clear(&bx.v.m)
+	bx.arr = {es, es}
+	bx.nz = math.copy_sign_f64(0.0, -1.0)
+	text, ok := marshal_text(t, &bx)
+	testing.expectf(t, ok && text == `{"nz":-0.0}`, "got: %s", text)
+
+	// 3. `map[Long_Enum]string` into a failing sink exercises `put_string_sync` + sticky `out.err` without OOB.
+	Long_Enum :: enum i64 {
+		A                                              = 1,
+		Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_ = 2,
+	}
+	em := make(map[Long_Enum]string)
+	em[.A] = strings.repeat("x", write.SINK_BYTES + 256)
+	em[.Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_] = "tail"
+	fail_sink := io.Writer{
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+	serr := json.marshal_to(fail_sink, &em)
+	io_err, is_io := serr.(io.Error)
+	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", serr)
+
+	// 4. `PRETTY` deeper than `JSON_LINE_MAX` (1024) containing a `[]i64` tight list, both succeeding and with failing sink.
+	Deep_List :: struct {
+		next: ^Deep_List `json:",omitempty"`,
+		nums: []i64 `json:",omitempty"`,
+	}
+	head: Deep_List
+	cur := &head
+	for _ in 0 ..< 160 {
+		cur.next = new(Deep_List)
+		cur = cur.next
+	}
+	cur.nums = make([]i64, 512)
+	for i in 0 ..< len(cur.nums) {
+		cur.nums[i] = i64(i)
+	}
+	deep_bytes, derr := json.marshal(&head, {indent = 8})
+	testing.expectf(t, derr == nil && len(deep_bytes) > 100_000, "deep pretty: %v", derr)
+	back_deep: Deep_List
+	testing.expect(t, json.unmarshal(deep_bytes, &back_deep) == nil)
+	dserr := json.marshal_to(fail_sink, &head, {indent = 8})
+	dio, is_dio := dserr.(io.Error)
+	testing.expectf(t, is_dio && dio == .EOF, "deep pretty failing sink: %v", dserr)
+
+	// 5. `mem.nil_allocator()` and zero `runtime.Allocator{}` return `.Out_Of_Memory` cleanly under `sort_keys`.
+	pplan, pperr := json.plan_make(Inner, {}, heap_alloc)
+	testing.expect(t, pperr == nil)
+	defer json.plan_destroy(&pplan)
+	in_v := Inner{a = 1, b = "x"}
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		_, aerr := json.marshal(&in_v, {sort_keys = true}, &pplan, bad_alloc)
+		ae, is_ae := aerr.(runtime.Allocator_Error)
+		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc: %v", aerr)
 	}
 }

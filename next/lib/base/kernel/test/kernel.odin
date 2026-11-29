@@ -764,6 +764,15 @@ scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 		testing.expect(t, !general.buckets)
 		testing.expectf(t, k.index_set(edge, general) == k.index_set(mid, general), "index_set general %d", n)
 		testing.expectf(t, k.utf8_valid(edge) == k.utf8_valid(mid), "utf8_valid %d", n)
+		ea, eok := k.utf8_valid_fast(edge)
+		ma, mok := k.utf8_valid_fast(mid)
+		testing.expectf(t, ea == ma && eok == mok, "utf8_valid_fast %d", n)
+		testing.expectf(t, k.ascii_prefix(edge) == k.ascii_prefix(mid), "ascii_prefix %d", n)
+		testing.expectf(t, k.is_ascii_slice(edge) == k.is_ascii_slice(mid), "is_ascii_slice %d", n)
+		needle2 := [?]u8{'a', 'b'}
+		testing.expectf(t, k.index_bytes(edge, needle2[:]) == k.index_bytes(mid, needle2[:]), "index_bytes 2B %d", n)
+		needle5 := [?]u8{'[', ']', '{', '}', ','}
+		testing.expectf(t, k.index_bytes(edge, needle5[:]) == k.index_bytes(mid, needle5[:]), "index_bytes 5B %d", n)
 		p, q := raw_data(edge), raw_data(mid)
 		testing.expectf(t, intrinsics.ptr_sub(k.skip_ws(p, p[n:]), p) == intrinsics.ptr_sub(k.skip_ws(q, q[n:]), q), "skip_ws %d", n)
 	}
@@ -1072,5 +1081,144 @@ copy_short_lengths_and_alignment :: proc(t: ^testing.T) {
 				}
 			}
 		}
+	}
+}
+
+ref_index_bytes :: proc(haystack, needle: []u8) -> int {
+	if len(needle) == 0 {
+		return 0
+	}
+	if len(needle) > len(haystack) {
+		return -1
+	}
+	for i in 0 ..= len(haystack) - len(needle) {
+		match := true
+		for j in 0 ..< len(needle) {
+			if haystack[i + j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+// Checks `index_bytes` across empty/1B/2..128B needles, match at 0/mid/exact end, near-misses matching first & last
+// bytes, repeated overlapping patterns, misses, and randomized small-alphabet sweeps.
+@(test)
+index_bytes_matches_reference :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Empty needle and empty/nil haystack cases.
+	testing.expect_value(t, k.index_bytes(nil, nil), 0)
+	testing.expect_value(t, k.index_bytes(transmute([]u8)string("abc"), nil), 0)
+	testing.expect_value(t, k.index_bytes(transmute([]u8)string("abc"), {}), 0)
+	testing.expect_value(t, k.index_bytes(nil, transmute([]u8)string("a")), -1)
+	testing.expect_value(t, k.index_bytes(transmute([]u8)string("ab"), transmute([]u8)string("abc")), -1)
+
+	// Overlapping repeated prefix / periodic patterns and near-misses.
+	fixed := [?]struct {
+		h, n: string,
+	}{
+		{"a", "a"},
+		{"a", "b"},
+		{"ab", "ab"},
+		{"ab", "ba"},
+		{"aaaaab", "aaab"},
+		{"abababac", "ababac"},
+		{"abcabcabd", "abcabd"},
+		{"axxxxbayyyyb", "ayyyyb"},
+		{"\x00\x80\xff\x00\x80\xff\xfe", "\x00\x80\xff\xfe"},
+	}
+	for tc in fixed {
+		hb := transmute([]u8)tc.h
+		nb := transmute([]u8)tc.n
+		testing.expectf(t, k.index_bytes(hb, nb) == ref_index_bytes(hb, nb), "fixed h=%q n=%q", tc.h, tc.n)
+	}
+
+	// Deterministic sweep: needle lengths 1..128 placed at 0, mid, and exact end, plus near-misses and pure misses.
+	needle_lens := [?]int{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 80, 127, 128}
+	hbuf: [320]u8
+	nbuf: [128]u8
+	for nlen in needle_lens {
+		for j in 0 ..< nlen {
+			nbuf[j] = u8('A' + (j % 23))
+		}
+		nbuf[0] = '['
+		nbuf[nlen - 1] = ']'
+		needle := nbuf[:nlen]
+
+		for extra in ([?]int{0, 1, 2, 7, 15, 16, 17, 31, 32, 63, 64, 65, 130, 190}) {
+			hlen := nlen + extra
+			if hlen > len(hbuf) {
+				continue
+			}
+			hay := hbuf[:hlen]
+			for &b in hay {
+				b = '.'
+			}
+			// Pure miss (all dots).
+			testing.expectf(t, k.index_bytes(hay, needle) == -1, "pure miss hlen=%d nlen=%d", hlen, nlen)
+
+			// Near-misses: same first and last byte at several offsets (including same 16B & 64B blocks), middle differs.
+			if nlen >= 3 {
+				for nm in ([?]int{0, 1, 7, 15, 16, 63, 64, extra}) {
+					if nm <= extra {
+						hay[nm] = needle[0]
+						hay[nm + nlen - 1] = needle[nlen - 1]
+						hay[nm + nlen / 2] = '?'
+					}
+				}
+				testing.expectf(t, k.index_bytes(hay, needle) == ref_index_bytes(hay, needle), "near-miss only hlen=%d nlen=%d", hlen, nlen)
+			}
+
+			// Place exact match at 0, alignment offsets, mid, and exact end (overwriting near-miss background).
+			positions := [?]int{0, 1, 7, 15, 16, 31, 32, 63, 64, extra / 2, extra}
+			for pos in positions {
+				if pos > extra {
+					continue
+				}
+				for &b in hay {
+					b = '.'
+				}
+				// Plant a near-miss immediately before `pos` when room permits (same first & last byte, wrong middle).
+				if nlen >= 3 && pos >= 1 {
+					hay[pos - 1] = needle[0]
+					hay[pos - 1 + nlen - 1] = needle[nlen - 1]
+				}
+				copy(hay[pos:], needle)
+				got := k.index_bytes(hay, needle)
+				want := ref_index_bytes(hay, needle)
+				testing.expectf(t, got == want, "match hlen=%d nlen=%d pos=%d: got %d, want %d", hlen, nlen, pos, got, want)
+			}
+		}
+	}
+
+	// Randomized small-alphabet sweep to stress overlapping prefixes and dense first+last false positives.
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 31)
+	alphabets := [?][]u8{{'a', 'b'}, {'a', 'b', 'c'}, {0x00, 0x7F, 0x80, 0xFF}}
+	for _ in 0 ..< testkit.rounds(2000) {
+		alpha := rand.choice(alphabets[:])
+		hlen := rand.int_max(len(hbuf) + 1)
+		nlen := rand.int_max(min(len(nbuf), hlen + 4) + 1)
+		hay := hbuf[:hlen]
+		needle := nbuf[:nlen]
+		for &b in hay {
+			b = rand.choice(alpha)
+		}
+		for &b in needle {
+			b = rand.choice(alpha)
+		}
+		// Force an embedded match half the time so matches occur at arbitrary positions including tail.
+		if nlen > 0 && nlen <= hlen && rand.int_max(2) == 0 {
+			pos := rand.int_max(hlen - nlen + 1)
+			copy(hay[pos:], needle)
+		}
+		got := k.index_bytes(hay, needle)
+		want := ref_index_bytes(hay, needle)
+		testing.expectf(t, got == want, "rand hlen=%d nlen=%d: got %d, want %d", hlen, nlen, got, want)
 	}
 }

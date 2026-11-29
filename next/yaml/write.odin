@@ -7,6 +7,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -77,43 +78,50 @@ Put_Open :: struct {
 	elem_scalar: bool,
 }
 
+@(private = "file")
+OPEN_INLINE :: 64
+#assert(OPEN_INLINE > 0)
+
 @(private)
 Layout :: struct {
-	w:            write.Tree,
-	out:          ^write.Out,
-	opts:         Write_Options,
-	dialect:      tape.Yaml_Dialect,
+	w:         write.Tree,
+	out:       ^write.Out,
+	opts:      Write_Options,
+	dialect:   tape.Yaml_Dialect,
 	pretty, own, whole, commented, styled, tagged, sort: bool,
-	step:         int,
-	skipped:      tape.Facts,
-	members:      [dynamic]Member,
-	defined:      map[string]struct{},
-	inline_opens: [64]Put_Open,
-	open_n:       int,
-	extra_opens:  [dynamic]Put_Open,
+	step:      int,
+	skipped:   tape.Facts,
+	members:   [dynamic]Member,
+	defined:   map[string]struct{},
+	opens:     [^]Put_Open,
+	open_n:    int,
+	open_held: int,
 }
 
 @(private)
 write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	if e := write_check(spec, opts); e != nil { return {}, e }
+	inline_opens: [OPEN_INLINE]Put_Open = ---
 	l := Layout {
-		out     = out,
-		opts    = opts,
-		dialect = write_dialect(opts),
-		pretty  = !write.compact(opts),
-		step    = int(opts.indent) if opts.indent > 0 else 2,
-		sort    = opts.sort_keys,
-		whole   = .Held not_in doc.flags,
-		own     = doc.format == &FORMATS[.Yaml_1_2] || doc.format == &FORMATS[.Yaml_Merge],
+		out       = out,
+		opts      = opts,
+		dialect   = write_dialect(opts),
+		pretty    = !write.compact(opts),
+		step      = int(opts.indent) if opts.indent > 0 else 2,
+		sort      = opts.sort_keys,
+		whole     = .Held not_in doc.flags,
+		own       = doc.format == &FORMATS[.Yaml_1_2] || doc.format == &FORMATS[.Yaml_Merge],
+		opens     = &inline_opens[0],
+		open_held = OPEN_INLINE,
 	}
 	if e := write.tree_start(&l.w, doc, opts, HELD, allocator); e != nil { return {}, e }
-	l.members.allocator, l.defined.allocator, l.extra_opens.allocator = allocator, allocator, allocator
+	l.members.allocator, l.defined.allocator = allocator, allocator
 	defer {
 		release_members(&l, 0)
 		delete(l.members)
 		delete(l.defined)
 		for l.open_n > 0 { o := pop_open(&l); close_open(&o) }
-		delete(l.extra_opens)
+		hook.free_stack(l.opens, l.open_held, OPEN_INLINE, allocator)
 	}
 	l.commented = doc.present != {}
 	l.styled = .Style in doc.present
@@ -266,25 +274,48 @@ put_props :: proc(l: ^Layout, space: ^bool, pr: Properties) -> bool {
 
 @(private)
 open_top :: #force_inline proc "contextless" (l: ^Layout) -> ^Put_Open #no_bounds_check {
-	return &l.inline_opens[l.open_n - 1] if l.open_n <= len(l.inline_opens) else &l.extra_opens[l.open_n - len(l.inline_opens) - 1]
+	return &l.opens[l.open_n - 1]
 }
 
 @(private)
-pop_open :: #force_inline proc(l: ^Layout) -> Put_Open #no_bounds_check {
+pop_open :: #force_inline proc "contextless" (l: ^Layout) -> Put_Open #no_bounds_check {
 	l.open_n -= 1
-	return l.inline_opens[l.open_n] if l.open_n < len(l.inline_opens) else pop(&l.extra_opens)
+	return l.opens[l.open_n]
 }
 
 @(private)
 push_open_ptr :: #force_inline proc(l: ^Layout) -> (^Put_Open, bool) #no_bounds_check {
-	if l.open_n < len(l.inline_opens) {
-		o := &l.inline_opens[l.open_n]
-		l.open_n += 1
-		return o, true
+	if l.open_n == l.open_held {
+		if err := hook.grow_stack(&l.opens, &l.open_held, OPEN_INLINE, l.w.allocator); err != nil {
+			l.w.err = err
+			return nil, false
+		}
 	}
-	if _, err := append(&l.extra_opens, Put_Open{}); err != nil { l.w.err = err; return nil, false }
+	o := &l.opens[l.open_n]
 	l.open_n += 1
-	return &l.extra_opens[l.open_n - len(l.inline_opens) - 1], true
+	return o, true
+}
+
+@(private = "file")
+yaml_children :: proc(l: ^Layout, node: tape.Node_Index) -> (c: tape.Children, ok: bool) {
+	if l.w.nodes[node].kind >= .Array && l.w.nodes[node].spelling & tape.CONTAINER_PARTIAL != 0 {
+		return {}, refuse(l, node, .Partial)
+	}
+	p: tape.Presence
+	aerr: runtime.Allocator_Error
+	c, p, aerr = tape.children(l.w.reader, node, l.w.allocator, .Group)
+	if aerr != nil {
+		l.w.err = aerr
+		return {}, false
+	}
+	if p != .Found {
+		tape.destroy_children(&c)
+		if p == .Not_Loaded {
+			return {}, refuse(l, node, .Partial)
+		}
+		return {}, false
+	}
+	return c, true
 }
 
 @(private)
@@ -299,11 +330,11 @@ open_container :: proc(l: ^Layout, node: tape.Node_Index, flow: bool, ind: int, 
 		o.members = m
 	} else {
 		if flow { write.put_byte(l.out, '[') }
-		if write.plain_members(&l.w, node) {
+		if !write.tree_tables(&l.w) && l.w.nodes[node].spelling & tape.CONTAINER_PARTIAL == 0 {
 			o.elem_scalar = true
 			o.elements = {container = node, next = node + 1}
 		} else {
-			elems, ok := write.children_as_written(&l.w, node)
+			elems, ok := yaml_children(l, node)
 			if !ok { o.elem_scalar = true; l.open_n -= 1; return false }
 			o.elements = elems
 		}
@@ -425,7 +456,7 @@ put_block_close :: proc(l: ^Layout) -> bool {
 first_headed :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	if !l.commented { return false }
 	if l.w.nodes[node].kind == .Object {
-		c, ok := write.children_as_written(&l.w, node)
+		c, ok := yaml_children(l, node)
 		if !ok { return false }
 		defer tape.destroy_children(&c)
 		_, first, p := tape.next_child(l.w.reader, &c, .Group)
@@ -450,7 +481,7 @@ plain_direct_body :: #force_inline proc(l: ^Layout, node: tape.Node_Index, flow:
 	if l.opts.ascii && !ascii { return nil, false }
 	s := tape.span_bytes(l.w.doc, n.lo, n.n)
 	if s[0] == ' ' || s[len(s) - 1] == ' ' { return nil, false }
-	if l.dialect != .Failsafe && RESOLVABLE_LEAD[s[0]] && classify(s) != .Text { return nil, false }
+	if l.dialect != .Failsafe && RESOLVABLE_LEAD[s[0]] != 0 && classify(s) != .Text { return nil, false }
 	if len(s) >= 3 && (string(s[:3]) == "---" || string(s[:3]) == "...") { return nil, false }
 	for b, i in s {
 		if b == '\t' || b == '#' || (flow && is_flow_indicator(b)) { return nil, false }
@@ -495,9 +526,8 @@ put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: 
 		}
 		encoded: string
 		bok: bool
-		if l.own { encoded, bok = write.text_of(&l.w, key) } else { encoded, bok = write.bytes_base64(&l.w, key) }
+		if l.own || n.role == .Key { encoded, bok = write.text_of(&l.w, key) } else { encoded, bok = write.bytes_base64(&l.w, key) }
 		if !bok { return false, false }
-		defer if !l.own { delete(encoded, l.w.allocator) }
 		explicit = len(tag_str) + 1 + max(len(encoded), 2) > KEY_MAX
 		if explicit { put_str(l.out, "? ") }
 		put_str(l.out, tag_str)
@@ -613,7 +643,6 @@ put_leaf :: proc(l: ^Layout, node: tape.Node_Index, k: tape.Kind, flow, key: boo
 	case .Bytes:
 		encoded, bok := write.bytes_base64(&l.w, node)
 		if !bok { return false, false }
-		defer delete(encoded, l.w.allocator)
 		if !tagged { put_str(l.out, "!!binary ") }
 		put_scalar(l.out, encoded, .Plain if len(encoded) > 0 else .Double, false)
 	case:
@@ -759,13 +788,13 @@ put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 @(private)
 members_of :: proc(l: ^Layout, node: tape.Node_Index) -> (m: Members, ok: bool) {
 	if !l.sort {
-		if write.plain_members(&l.w, node) {
+		if !write.tree_tables(&l.w) && l.w.nodes[node].spelling & tape.CONTAINER_PARTIAL == 0 {
 			return Members{direct = true, Direct = {c = {container = node, next = node + 1}, scalar = true}}, true
 		}
-		c := write.children_as_written(&l.w, node) or_return
+		c := yaml_children(l, node) or_return
 		return Members{direct = true, Direct = {c = c}}, true
 	}
-	c := write.children_as_written(&l.w, node) or_return
+	c := yaml_children(l, node) or_return
 	defer tape.destroy_children(&c)
 	lo := len(l.members)
 	for {

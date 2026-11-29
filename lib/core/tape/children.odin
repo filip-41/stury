@@ -102,9 +102,10 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 
 // Opens a cursor over the children of container `at`, stepped by `next_child` and released by `destroy_children`.
 // Returns `.Wrong_Kind` for scalars (including null) and `.Not_Loaded` for partial objects.
-// For unindexed objects with duplicate keys, allocates a distinct-key table in `allocator` held until `destroy_children`.
+// For unindexed objects with duplicate keys, allocates a distinct-key table in `allocator` held until `destroy_children`;
+// passing `dups = .Group` walks every member in source order without duplicate-key checks or table allocation.
 @(require_results)
-children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
+children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator, dups := Duplicates.Default) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
 	if intrinsics.expect(at != NO_NODE, true) {
 		doc := r.doc
 		node := doc.nodes[at]
@@ -117,7 +118,7 @@ children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.All
 				return c, .Found, nil
 			}
 			if node.kind == .Object {
-				if keys_known_once(r, at) || (r.index == nil && int(node.spelling & MAX_CHILDREN) <= 1) {
+				if dups == .Group || keys_known_once(r, at) || (r.index == nil && int(node.spelling & MAX_CHILDREN) <= 1) {
 					c.container = at
 					c.next = at + 1
 					c.end = at + Node_Index(node.n)
@@ -139,11 +140,11 @@ children :: #force_inline proc(r: Reader, at: Node_Index, allocator: runtime.All
 			}
 		}
 	}
-	return children_slow(r, at, allocator)
+	return children_slow(r, at, allocator, dups)
 }
 
 @(private = "file", cold, require_results)
-children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
+children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: runtime.Allocator, dups: Duplicates) -> (c: Children, p: Presence, err: runtime.Allocator_Error) #no_bounds_check {
 	if at == NO_NODE {
 		return {}, .Missing, nil
 	}
@@ -172,6 +173,11 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 	}
 	if t, row := row_of(doc, at); row {
 		c.keys_lo, c.keys_n, c.once = t.keys_lo, t.keys_n, bool(t.unique_keys)
+		return c, .Found, nil
+	}
+	if dups == .Group {
+		c.once = true
+		c.fast = object_fast(node)
 		return c, .Found, nil
 	}
 	count := child_count(doc, at, node)
@@ -388,9 +394,16 @@ named :: proc "contextless" (r: Reader, at: Node_Index, name: string) -> (c: Chi
 	}
 	c = Children{container = at, next = at + 1, name = name, named = true, expanded = names_expanded(doc, name)}
 	if t, row := row_of(doc, at); row {
-		c.keys_lo, c.keys_n = t.keys_lo, t.keys_n
-		_, p = row_member(doc, t, at, name, .First)
-		return c, p
+		c.keys_lo, c.keys_n, c.once = t.keys_lo, t.keys_n, bool(t.unique_keys)
+		found: Node_Index
+		found, p = row_member(doc, t, at, name, .First)
+		if p != .Found {
+			return {}, p
+		}
+		if c.once {
+			c.next = found
+		}
+		return c, .Found
 	}
 	unknown := false
 	hit := false

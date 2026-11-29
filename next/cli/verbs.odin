@@ -710,10 +710,11 @@ fmt_one_file :: proc(
 			if it.tail_err != nil { return EXIT_RUNTIME, false, false }
 			wtxt: []u8
 			werr: engine.Write_Error
+			ropts := engine.Render_Options{sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}
 			if o.to_render == .Table {
-				wtxt, werr = engine.write_table_docs(docs[:], {style = .Compact if o.compact else .Plain, sort_keys = o.sort_keys, no_header = o.dsv_out.no_header}, alloc)
+				wtxt, werr = engine.write_table_docs(docs[:], ropts, alloc)
 			} else {
-				wtxt, werr = engine.write_markdown_docs(docs[:], {sort_keys = o.sort_keys, compact = o.compact}, alloc)
+				wtxt, werr = engine.write_markdown_docs(docs[:], ropts, alloc)
 			}
 			if werr != nil {
 				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc)

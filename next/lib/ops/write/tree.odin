@@ -1,110 +1,106 @@
 package write
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
-import "core:strings"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// The walk over a document's values that a tree format's writer spells: `tree_next` gives each value, container open
-// and container close in text order, with its key, its depth and the facts on it, and the writer lays them out. It is
-// compiled per document shape, `FACTS` for one whose facts the target holds, `TABLES` for one with tables, whose rows
-// name their cells by the header's keys, so a plain document's walk tests neither.
+// Preorder document walker (`Tree`) specialized on `$FACTS` and `$TABLES` so plain documents skip fact and table checks.
 
-// What a step of the walk is.
-@(private)
 Step_Kind :: enum u8 {
 	Scalar,
 	Open,
 	Close,
-	Done, // the value is written, or `Tree.err` says why the walk stopped
+	Done, // walk finished or stopped with `Tree.err`
 }
 
-// One step of the walk.
 Step :: struct {
-	facts: []tape.Fact, // with `FACTS`, the facts on the node, for a close those of the container
-	node:  tape.Node_Index, // the value, or the container that opens or closes
-	key:   tape.Node_Index, // the member's key, `NO_NODE` for an element and the root
-	depth: int, // the containers around the value: 0 for the written value itself
+	facts: []tape.Fact,     // facts on `node` (container facts on `.Close`) when `FACTS` is true
+	node:  tape.Node_Index,
+	key:   tape.Node_Index, // `NO_NODE` for array elements, root, or table cells
+	depth: int,             // open containers around this step (0 at written root)
 	kind:  Step_Kind,
-	// For a value, the first child of its container. For a close, the container had no child.
-	first: bool,
-	// The value is a cell of a table's row, which has no key node: its key is `Tree.cell`.
-	cell:  bool,
+	first: bool,            // first child of container, or empty container on `.Close`
+	cell:  bool,            // table row cell whose key is stored in `Tree.cell`
 }
 
-// The levels a walk keeps in itself. Past them its stack comes from the write's allocator.
-@(private = "file")
 FRAME_ROOM :: 64
 #assert(FRAME_ROOM > 0, "the stack doubles as it grows")
 
-// A container the walk is inside.
-@(private = "file")
 Frame :: struct {
 	node:     tape.Node_Index,
-	end:      tape.Node_Index, // one past its subtree
-	children: u32, // the children written
-	facts_lo: u32, // its facts, `Tree.facts[facts_lo:][:facts_n]`
+	end:      tape.Node_Index, // one past subtree
+	children: u32,
+	facts_lo: u32,
 	facts_n:  u32,
 	object:   bool,
-	// Under `sort_keys` its members are `Tree.pairs[pairs_lo:]`, in the order they are written.
-	sorted:   bool,
+	sorted:   bool, // members reside in `Tree.pairs[pairs_lo:]`
 	pairs_lo: u32,
 }
 
 #assert(size_of(Frame) == 28)
 
-// A member of an object written under `sort_keys`, by its key's text, which `owned` says the walk cloned.
+// Caller-owned inline frame storage passed to `tree_start` to avoid heap allocation up to `FRAME_ROOM` levels.
+Tree_Frames :: [FRAME_ROOM]Frame
+
 @(private = "file")
 Pair :: struct {
-	name:  string,
-	key:   tape.Node_Index, // `NO_NODE` for a table row's cell, whose key is `cell`
-	cell:  tape.Token,
+	cell:  tape.Token, // table cell key when `key == NO_NODE`
+	key:   tape.Node_Index,
 	value: tape.Node_Index,
-	owned: bool,
 }
 
-// The state of a walk, which `tree_start` sets and `tree_end` frees. It is not copied once started, as its stack starts
-// in `room`.
+#assert(size_of(Pair) == 24)
+
+// Walk state; hot fields read on every `tree_next` step are packed into the first 64-byte cache line.
 Tree :: struct {
-	doc:          ^tape.Document,
-	nodes:        [^]tape.Node,
-	i:            tape.Node_Index, // the next node
-	end:          tape.Node_Index, // one past the written value's subtree
-	depth:        int,
-	frames:       [^]Frame,
-	held:         int, // the frames `frames` holds
-	facts:        []tape.Fact,
-	fact:         int, // the first fact not yet given or dropped
-	first:        int, // the first fact of the written value
-	holds:        tape.Facts, // the kinds the target writes
-	dropped:      tape.Facts,
-	// Under `sort_keys`, the members of the open objects, each object's above its parent's. The members leave text
-	// order, so a node's facts are found by its index.
-	sort_keys:    bool,
-	length_first: bool, // with `sort_keys`, a shorter key first, as CBOR orders text keys
-	no_dups:      bool, // with `sort_keys`, a repeated key in an object is `Refused{.No_Spelling}`
-	in_row:       bool, // inside an open table row whose cells live in `row`
-	allocator:    runtime.Allocator,
-	scratch:      []u8, // decoded texts, from `allocator`
-	err:          Error,
-	pairs:        [dynamic]Pair,
-	reader:       tape.Reader,
-	cell:         tape.Token, // the key of the cell of the last step that has `cell`
-	row:          tape.Children, // the cells of the open row of a table, while `in_row`
-	room:         [FRAME_ROOM]Frame,
+	nodes:         [^]tape.Node,
+	frames:        [^]Frame,
+	i:             tape.Node_Index,
+	end:           tape.Node_Index,
+	depth:         int,
+	held:          int,
+	doc:           ^tape.Document,
+	sort_keys:     bool,
+	length_first:  bool, // with `sort_keys`, order shorter keys first (CBOR)
+	no_dups:       bool, // with `sort_keys`, refuse duplicate keys with `.No_Spelling`
+	in_row:        bool, // inside an open table row whose cells stream from `row`
+	frames_inline: u32,  // caller inline capacity (0 if none passed)
+	holds:         tape.Facts,
+	dropped:       tape.Facts,
+	facts:         []tape.Fact,
+	fact:          int,
+	first:         int,
+	allocator:     runtime.Allocator,
+	scratch:       []u8,
+	err:           Error,
+	pairs:         [dynamic]Pair,
+	key_buf:       [dynamic]u8, // reusable buffer for scratch-decoded keys during `sort_members`
+	reader:        tape.Reader,
+	cell:          tape.Token,
+	row:           tape.Children,
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Tree) == 2104)
+	#assert(offset_of(Tree, facts) == 64)
+	#assert(size_of(Tree) <= 360)
 }
 
-// Validates that `node` is a writable root of `doc` (using `u64` bounds so `tape.NO_NODE` never wraps on `wasm32`).
-@(private, require_results)
+// Whether `s` points inside `w.scratch` (including tail subslices past byte 0).
+@(require_results)
+in_scratch :: #force_inline proc "contextless" (w: ^Tree, s: string) -> bool {
+	return len(s) > 0 && len(w.scratch) > 0 && uintptr(raw_data(s)) - uintptr(raw_data(w.scratch)) < uintptr(len(w.scratch))
+}
+
+// Validates that `node` is a writable root of `doc` (using `u64` bounds so `NO_NODE` never wraps on `wasm32`).
+@(require_results)
 tree_check_root :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, allow_key := false) -> Error {
-	// A text cut inside its root left out a scalar it cut and closed its open containers, which hold their subtrees to
-	// the root's end: a value that ends there may be one, and would be written as less than the text holds.
-	if .Cut in doc.flags && (len(doc.nodes) == 0 || u64(node) < u64(len(doc.nodes)) && doc.nodes[node].kind > .Plain && tape.node_after(doc, node) == tape.node_after(doc, tape.ROOT)) {
-		return Refused{node, .Partial}
+	if len(doc.nodes) == 0 {
+		if .Cut in doc.flags && node == tape.ROOT {
+			return Refused{node, .Partial}
+		}
+		return tape.Bad_Option{"node"}
 	}
 	if u64(node) >= u64(len(doc.nodes)) {
 		return tape.Bad_Option{"node"}
@@ -113,23 +109,24 @@ tree_check_root :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Inde
 	if role != .Value && (!allow_key || role != .Key) {
 		return tape.Bad_Option{"node"}
 	}
+	// A cut text closes every container open at the cut to the root's end; refuse any container reaching that end.
+	if .Cut in doc.flags && doc.nodes[node].kind > .Plain && tape.node_after(doc, node) == tape.node_after(doc, tape.ROOT) {
+		return Refused{node, .Partial}
+	}
 	return nil
 }
 
-// Starts a walk over the value `opts.node` of `doc` for a target that writes facts of the kinds `holds`. The facts of
-// other kinds the document holds are dropped from the start.
+// Initializes `w` over `opts.node` of `doc` for a target supporting `holds`. Pass `Tree_Frames[:]` when driving `tree_next`.
 @(require_results)
-tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Facts, allocator: runtime.Allocator) -> Error {
-	return tree_start_node(w, doc, opts, holds, allocator, false)
-}
-
-// Starts a walk at `opts.node`, optionally allowing `.Key` roots for container-key serialization.
-@(private, require_results)
-tree_start_node :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Facts, allocator: runtime.Allocator, allow_key: bool) -> Error {
+tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Facts, allocator: runtime.Allocator, frames: []Frame = nil, allow_key := false) -> Error {
 	tree_check_root(doc, opts.node, allow_key) or_return
 	w.doc, w.nodes, w.allocator = doc, raw_data(doc.nodes), allocator
 	w.i, w.end, w.depth = opts.node, tape.node_after(doc, opts.node), 0
-	w.frames, w.held = &w.room[0], FRAME_ROOM
+	if len(frames) > 0 {
+		w.frames, w.held, w.frames_inline = raw_data(frames), len(frames), u32(len(frames))
+	} else {
+		w.frames, w.held, w.frames_inline = nil, 0, 0
+	}
 	w.facts, w.fact, w.holds = doc.facts, 0, holds
 	w.dropped = doc.present - holds
 	w.reader = {doc, nil}
@@ -137,12 +134,26 @@ tree_start_node :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tap
 	w.sort_keys, w.length_first, w.no_dups = opts.sort_keys, false, false
 	w.pairs = {}
 	w.pairs.allocator = allocator
+	w.key_buf = {}
+	w.key_buf.allocator = allocator
 	if opts.node != tape.ROOT {
 		w.fact = facts_from(doc.facts, opts.node, 0)
-		// A subtree drops only the kinds its own facts hold.
+		// A subtree drops only fact kinds present within its own node range.
 		seen: tape.Facts
 		for k := w.fact; k < len(doc.facts) && doc.facts[k].node < w.end; k += 1 {
 			seen += {doc.facts[k].kind}
+		}
+		if doc.format != nil && doc.format.fact_name != nil {
+			if extra := (doc.present - holds) - seen; extra != {} {
+				for at := opts.node; at < w.end && extra != {}; at += 1 {
+					for kind in extra {
+						if _, ok := doc.format.fact_name(doc, at, kind); ok {
+							seen += {kind}
+							extra -= {kind}
+						}
+					}
+				}
+			}
 		}
 		w.dropped = seen - holds
 	}
@@ -150,13 +161,11 @@ tree_start_node :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tap
 	return nil
 }
 
-// Whether the walk takes the `FACTS` variant: the target writes a kind of fact the document holds.
 @(require_results)
 tree_facts :: #force_inline proc "contextless" (w: ^Tree) -> bool {
 	return w.doc.present & w.holds != {}
 }
 
-// Whether the walk takes the `TABLES` variant: the document holds tables, whose rows hold no keys.
 @(require_results)
 tree_tables :: #force_inline proc "contextless" (w: ^Tree) -> bool {
 	if w.doc.ext == nil {
@@ -166,42 +175,159 @@ tree_tables :: #force_inline proc "contextless" (w: ^Tree) -> bool {
 	return tabular
 }
 
-// Frees what the walk holds and returns the fact kinds it dropped: those the target does not write, and those it does
-// on a node the walk gave no step, as on a key, or that its writer dropped.
+// Child count the just-opened container `node` at `at` will emit (or < 0 if partial), accounting for sorted/tabular rows.
+// Invariant: `w.depth > 0` guarantees `w.frames[w.depth - 1]` is in bounds.
+@(require_results)
+tree_open_count :: #force_inline proc(w: ^Tree, at: tape.Node_Index, node: tape.Node) -> int #no_bounds_check {
+	count := tape.child_count(w.doc, at, node)
+	if count < 0 || node.kind != .Object || w.depth == 0 {
+		return count
+	}
+	f := &w.frames[w.depth - 1]
+	if intrinsics.expect(f.sorted, false) {
+		return len(w.pairs) - int(f.pairs_lo)
+	}
+	if intrinsics.expect(w.in_row, false) {
+		return row_child_count(w, count)
+	}
+	return count
+}
+
+@(private = "file", cold)
+row_child_count :: #force_no_inline proc(w: ^Tree, count: int) -> int {
+	if w.row.once {
+		return min(count, int(w.row.keys_n))
+	}
+	rc := w.row
+	n := 0
+	for {
+		_, _, p := tape.next_child(w.reader, &rc, .Group)
+		if p != .Found {
+			break
+		}
+		n += 1
+	}
+	return n
+}
+
+// Open container at top of `w`'s stack, or `tape.ROOT` at top level. Invariant: `w.depth > 0` guards `w.frames[w.depth - 1]`.
+@(require_results)
+tree_parent :: #force_inline proc "contextless" (w: ^Tree) -> tape.Node_Index #no_bounds_check {
+	return w.frames[w.depth - 1].node if w.depth > 0 else tape.ROOT
+}
+
+// Whether `.Scalar`/`.Open` `step` is the last child of its parent container (false at root or inside a streaming table row).
+// Invariant: `w.depth > 0` (`.Scalar`) and `w.depth >= 2` (`.Open`) guard `w.frames` indexing.
+@(require_results)
+tree_is_last :: #force_inline proc "contextless" (w: ^Tree, step: Step) -> bool #no_bounds_check {
+	if w.in_row {
+		return false
+	}
+	if step.kind == .Scalar {
+		if w.depth == 0 {
+			return false
+		}
+		f := &w.frames[w.depth - 1]
+		if f.sorted {
+			return int(f.children) == len(w.pairs) - int(f.pairs_lo)
+		}
+		return w.i == f.end
+	}
+	if step.kind == .Open {
+		if w.depth < 2 {
+			return false
+		}
+		cf := &w.frames[w.depth - 1]
+		pf := &w.frames[w.depth - 2]
+		if pf.sorted {
+			pairs_end := int(cf.pairs_lo) if cf.sorted else len(w.pairs)
+			return int(pf.children) == pairs_end - int(pf.pairs_lo)
+		}
+		return cf.end == pf.end
+	}
+	return false
+}
+
+// Whether object `at` contains a `#text` key (preventing pretty-print whitespace insertion); sets `w.err` on decode OOM.
+@(require_results)
+holds_text :: proc(w: ^Tree, at: tape.Node_Index, markup: bool) -> bool {
+	if keys, is_row := tape.row_table_keys(w.doc, at); is_row {
+		cells := min(int(w.nodes[at].n) - 1, len(keys))
+		for k in keys[:cells] {
+			if k.spelling & tape.SPELLING_DECODE == 0 && int(k.n) != len(tape.TEXT_KEY) {
+				continue
+			}
+			name, ok := text_of_token(w, k)
+			if !ok {
+				if w.err != nil {
+					return false
+				}
+			} else if name == tape.TEXT_KEY {
+				return true
+			}
+		}
+		return false
+	}
+	end := tape.node_after(w.doc, at)
+	for k := at + 1; k < end; {
+		val := tape.node_after(w.doc, k)
+		t := w.nodes[k]
+		if markup {
+			if tape.is_text_key(t) {
+				return true
+			}
+		} else if t.kind <= .Plain {
+			if t.spelling & tape.SPELLING_DECODE != 0 || int(t.n) == len(tape.TEXT_KEY) {
+				name, ok := text_of(w, k)
+				if !ok {
+					if w.err != nil {
+						return false
+					}
+				} else if name == tape.TEXT_KEY {
+					return true
+				}
+			}
+		}
+		k = tape.node_after(w.doc, val)
+	}
+	return false
+}
+
+// Frees walk state and returns all dropped fact kinds (unsupported kinds plus unvisited/key facts).
 tree_end :: proc(w: ^Tree) -> tape.Facts {
-	free_stack(w.frames, w.held, FRAME_ROOM, w.allocator)
+	hook.free_stack(w.frames, w.held, int(w.frames_inline), w.allocator)
 	if w.scratch != nil {
 		delete(w.scratch, w.allocator)
 	}
 	if w.in_row {
 		tape.destroy_children(&w.row)
 	}
-	if len(w.pairs) > 0 {
-		pairs_drop(w, 0)
-	}
 	if cap(w.pairs) > 0 {
 		delete(w.pairs)
 	}
-	if w.sort_keys {
-		// Every node but a key is a step's, so the facts no step gave are the keys'.
+	if cap(w.key_buf) > 0 {
+		delete(w.key_buf)
+	}
+	if tree_facts(w) && w.fact < len(w.facts) {
 		seen: tape.Facts
-		for k := w.first; k < len(w.facts) && w.facts[k].node < w.end; k += 1 {
-			if w.nodes[w.facts[k].node].role == .Key {
-				seen += {w.facts[k].kind}
+		if w.sort_keys {
+			// Under `sort_keys` every non-key node is visited, so remaining held facts are on keys.
+			for k := w.first; k < len(w.facts) && w.facts[k].node < w.end; k += 1 {
+				if w.nodes[w.facts[k].node].role == .Key {
+					seen += {w.facts[k].kind}
+				}
+			}
+		} else {
+			for ; w.fact < len(w.facts) && w.facts[w.fact].node < w.end; w.fact += 1 {
+				seen += {w.facts[w.fact].kind}
 			}
 		}
 		w.dropped += seen & w.holds
-		return w.dropped
 	}
-	seen: tape.Facts
-	for ; w.fact < len(w.facts) && w.facts[w.fact].node < w.end; w.fact += 1 {
-		seen += {w.facts[w.fact].kind}
-	}
-	w.dropped += seen & w.holds
 	return w.dropped
 }
 
-// The next step of the walk. After `Done` every call is `Done`.
+// Returns the next walk step (`.Done` repeatedly once complete).
 // Invariant: `w.i <= w.end <= len(w.doc.nodes)`, `0 <= w.depth <= w.held`, `f.facts_lo + f.facts_n <= len(w.facts)`,
 // and for sorted frames `f.pairs_lo + f.children <= len(w.pairs)`.
 @(require_results)
@@ -223,36 +349,47 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 				w.i = f.end
 			}
 		}
-		if (int(f.children) == len(w.pairs) - int(f.pairs_lo)) if f.sorted else (w.i == f.end) {
-			if f.sorted {
-				pairs_drop(w, int(f.pairs_lo))
+		if intrinsics.expect(f.sorted, false) {
+			if int(f.children) == len(w.pairs) - int(f.pairs_lo) {
+				resize(&w.pairs, int(f.pairs_lo))
 				w.i = f.end
+				w.depth -= 1
+				s = {node = f.node, depth = w.depth, kind = .Close, first = f.children == 0}
+				when FACTS {
+					s.facts = w.facts[f.facts_lo:][:f.facts_n]
+				}
+				return
 			}
-			w.depth -= 1
-			s = {node = f.node, depth = w.depth, kind = .Close, first = f.children == 0}
-			when FACTS {
-				s.facts = w.facts[f.facts_lo:][:f.facts_n]
-			}
-			return
-		}
-		s.first = f.children == 0
-		s.key = tape.NO_NODE
-		if f.sorted {
+			s.first = f.children == 0
 			p := w.pairs[int(f.pairs_lo) + int(f.children)]
 			s.key, at = p.key, p.value
-			w.i = at
 			when TABLES {
 				if p.key == tape.NO_NODE {
 					w.cell, s.cell = p.cell, true
 				}
 			}
-		} else if f.object {
-			s.key = w.i
-			k := w.nodes[w.i]
-			at = w.i + (1 if k.kind <= .Plain else tape.Node_Index(k.n))
-			w.i = at
 		} else {
-			at = w.i
+			if w.i == f.end {
+				w.depth -= 1
+				s = {node = f.node, depth = w.depth, kind = .Close, first = f.children == 0}
+				when FACTS {
+					s.facts = w.facts[f.facts_lo:][:f.facts_n]
+				}
+				return
+			}
+			s.first = f.children == 0
+			if f.object {
+				key_at := w.i
+				s.key = key_at
+				k := w.nodes[key_at]
+				at = key_at + 1
+				if intrinsics.expect(k.kind > .Plain, false) {
+					at = key_at + tape.Node_Index(k.n)
+				}
+			} else {
+				s.key = tape.NO_NODE
+				at = w.i
+			}
 		}
 		f.children += 1
 	} else {
@@ -273,12 +410,12 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 		facts_lo := node_facts(w, at)
 		s.facts = w.facts[facts_lo:w.fact]
 	}
-	if t.spelling & tape.CONTAINER_PARTIAL != 0 {
+	if intrinsics.expect(t.spelling & tape.CONTAINER_PARTIAL != 0, false) {
 		w.err = Refused{at, .Partial}
 		w.i, w.depth = w.end, 0
 		return {kind = .Done, node = tape.NO_NODE, key = tape.NO_NODE}
 	}
-	if d == w.held && !grow_stack(&w.frames, &w.held, FRAME_ROOM, w.allocator, &w.err) {
+	if intrinsics.expect(d == w.held, false) && !grow_frames(w) {
 		w.i, w.depth = w.end, 0
 		return {kind = .Done, node = tape.NO_NODE, key = tape.NO_NODE}
 	}
@@ -290,7 +427,7 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 	}
 	w.depth = d + 1
 	w.i = at + 1
-	if is_object && w.sort_keys {
+	if intrinsics.expect(is_object && w.sort_keys, false) {
 		if !sort_members(w, f) {
 			return {kind = .Done, node = tape.NO_NODE, key = tape.NO_NODE}
 		}
@@ -304,17 +441,43 @@ tree_next :: #force_inline proc(w: ^Tree, $FACTS, $TABLES: bool) -> (s: Step) #n
 	return
 }
 
-// Lists the members of the object of frame `f` in the order of their keys' texts, a table row's by the header's.
-// False with `w.err` set and walk halted on error.
+@(private = "file", cold, require_results)
+grow_frames :: #force_no_inline proc(w: ^Tree) -> bool {
+	if w.held == 0 {
+		raw, err := alloc_bytes(FRAME_ROOM * size_of(Frame), align_of(Frame), w.allocator)
+		if err != nil {
+			w.err = err
+			return false
+		}
+		w.frames, w.held = ([^]Frame)(raw_data(raw)), FRAME_ROOM
+		return true
+	}
+	if aerr := hook.grow_stack(&w.frames, &w.held, int(w.frames_inline), w.allocator); aerr != nil {
+		w.err = aerr
+		return false
+	}
+	return true
+}
+
+// Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
 @(private = "file", cold)
 sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
+	Sort_Entry :: struct {
+		pair:   Pair,
+		name:   string,
+		buf_lo: int, // >= 0: slice in `w.key_buf[buf_lo:][:buf_n]`; < 0: `name` points to stable storage
+		buf_n:  int,
+	}
 	f.sorted, f.pairs_lo = true, u32(len(w.pairs))
 	err: runtime.Allocator_Error
+	if count := tape.child_count(w.doc, f.node, w.nodes[f.node]); count > 0 {
+		err = reserve(&w.pairs, int(f.pairs_lo) + count)
+	}
 	listed := false
-	if tree_tables(w) {
+	if err == nil && tree_tables(w) {
 		c: tape.Children
 		p: tape.Presence
-		c, p, err = tape.children(w.reader, f.node, w.allocator)
+		c, p, err = tape.children(w.reader, f.node, w.allocator, .Group)
 		defer tape.destroy_children(&c)
 		if err == nil && p == .Found && c.keys_n != 0 {
 			listed = true
@@ -323,7 +486,7 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 				if q != .Found {
 					break
 				}
-				_, err = append(&w.pairs, Pair{key = key, cell = tape.cell_key(w.reader, c), value = value})
+				_, err = append(&w.pairs, Pair{cell = tape.cell_key(w.reader, c), key = key, value = value})
 			}
 		}
 	}
@@ -334,16 +497,37 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			k = tape.node_after(w.doc, value)
 		}
 	}
+	if err != nil {
+		w.err = err
+		w.i, w.depth = w.end, 0
+		return false
+	}
 	members := w.pairs[f.pairs_lo:]
-	for &m in members {
-		if err != nil {
-			break
+	n := len(members)
+	if n == 0 {
+		return true
+	}
+	inline_entries: [64]Sort_Entry = ---
+	entries := inline_entries[:n] if n <= len(inline_entries) else nil
+	if entries == nil {
+		if entries, err = make([]Sort_Entry, n, w.allocator); err != nil {
+			w.err = err
+			w.i, w.depth = w.end, 0
+			return false
 		}
+	}
+	defer if n > len(inline_entries) {
+		delete(entries, w.allocator)
+	}
+	clear(&w.key_buf)
+	has_buffered := false
+	for m, idx in members {
 		s: string
 		ok: bool
 		if m.key == tape.NO_NODE {
 			s, ok = text_of_token(w, m.cell)
 		} else if w.nodes[m.key].kind > .Plain {
+			entries[idx] = {pair = m, buf_lo = -1}
 			continue
 		} else {
 			s, ok = text_of(w, m.key)
@@ -355,50 +539,50 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			w.i, w.depth = w.end, 0
 			return false
 		}
-		if len(s) > 0 && raw_data(s) == raw_data(w.scratch) {
-			m.name, err = strings.clone(s, w.allocator)
-			m.owned = err == nil
+		if in_scratch(w, s) {
+			lo := len(w.key_buf)
+			if _, err = append(&w.key_buf, s); err != nil {
+				w.err = err
+				w.i, w.depth = w.end, 0
+				return false
+			}
+			entries[idx] = {pair = m, buf_lo = lo, buf_n = len(s)}
+			has_buffered = true
 		} else {
-			m.name, m.owned = s, false
+			entries[idx] = {pair = m, name = s, buf_lo = -1}
 		}
 	}
-	if err != nil {
-		w.err = err
-		w.i, w.depth = w.end, 0
-		return false
+	if has_buffered {
+		for &e in entries {
+			if e.buf_lo >= 0 {
+				e.name = string(w.key_buf[e.buf_lo:][:e.buf_n])
+			}
+		}
 	}
 	if w.length_first {
-		slice.stable_sort_by(members, proc(a, b: Pair) -> bool { return len(a.name) < len(b.name) || len(a.name) == len(b.name) && a.name < b.name })
+		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return len(a.name) < len(b.name) || len(a.name) == len(b.name) && a.name < b.name })
 	} else {
-		slice.stable_sort_by(members, proc(a, b: Pair) -> bool { return a.name < b.name })
+		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return a.name < b.name })
 	}
 	if w.no_dups {
 		prev := -1
-		for i in 0 ..< len(members) {
-			if members[i].key != tape.NO_NODE && w.nodes[members[i].key].kind > .Plain {
+		for e, idx in entries {
+			if e.pair.key != tape.NO_NODE && w.nodes[e.pair.key].kind > .Plain {
 				continue
 			}
-			if prev >= 0 && members[i].name == members[prev].name {
-				k := members[i].key
+			if prev >= 0 && e.name == entries[prev].name {
+				k := e.pair.key
 				w.err = Refused{k if k != tape.NO_NODE else f.node, .No_Spelling}
 				w.i, w.depth = w.end, 0
 				return false
 			}
-			prev = i
+			prev = idx
 		}
+	}
+	for e, idx in entries {
+		members[idx] = e.pair
 	}
 	return true
-}
-
-// Frees the names of `pairs[lo:]` the walk cloned and drops those members.
-@(private = "file")
-pairs_drop :: proc(w: ^Tree, lo: int) {
-	for m in w.pairs[lo:] {
-		if m.owned {
-			delete(m.name, w.allocator)
-		}
-	}
-	resize(&w.pairs, lo)
 }
 
 @(private = "file")
@@ -412,17 +596,16 @@ scalar_step :: #force_inline proc(w: ^Tree, s: Step, at: tape.Node_Index, $FACTS
 	return s
 }
 
-// Moves the fact cursor past the facts of node `at`, dropping the facts of the kinds the target writes on the nodes
-// before it, which no step gave, and returns where the facts of `at` start.
+// Advances `w.fact` past `at`'s facts, marking skipped held facts dropped, and returns the start of `at`'s facts.
 // Invariant: `0 <= w.fact <= len(w.facts)`.
-@(private)
 node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -> int #no_bounds_check {
 	if w.sort_keys {
 		w.fact = facts_from(w.facts, at, w.fact)
-	}
-	for w.fact < len(w.facts) && w.facts[w.fact].node < at {
-		w.dropped += {w.facts[w.fact].kind} & w.holds
-		w.fact += 1
+	} else {
+		for w.fact < len(w.facts) && w.facts[w.fact].node < at {
+			w.dropped += {w.facts[w.fact].kind} & w.holds
+			w.fact += 1
+		}
 	}
 	lo := w.fact
 	for w.fact < len(w.facts) && w.facts[w.fact].node == at {
@@ -431,39 +614,7 @@ node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -
 	return lo
 }
 
-// The step of value `at`, as `tree_next` gives it, for a writer that walks the nodes itself and calls it for each value
-// it writes with facts. `first` is whether the value is the first of its container, `key` its member's key or `NO_NODE`.
-// Invariant: `at` is a valid index in `w.doc.nodes`.
-@(require_results)
-value_step :: proc "contextless" (w: ^Tree, at, key: tape.Node_Index, depth: int, first: bool) -> Step #no_bounds_check {
-	lo := node_facts(w, at)
-	return {facts = w.facts[lo:w.fact], node = at, key = key, depth = depth, kind = .Scalar if w.nodes[at].kind < .Array else .Open, first = first}
-}
-
-// The first row from `i` of a walk by rows whose value holds facts, a member's row being its key's, else the largest
-// index. Facts on a key are no step's, and are dropped as the facts before a value are.
-// Invariant: `0 <= w.fact <= len(w.facts)`, every fact node `< w.end` is in `w.doc.nodes`, and object keys occupy 1 node.
-@(require_results)
-fact_row :: proc "contextless" (w: ^Tree, i: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
-	for w.fact < len(w.facts) {
-		at := w.facts[w.fact].node
-		if at >= w.end {
-			break
-		}
-		if w.nodes[at].role != .Key {
-			row := at - 1 if at > i && w.nodes[at - 1].role == .Key else at
-			if row >= i {
-				return row
-			}
-		}
-		w.dropped += {w.facts[w.fact].kind} & w.holds
-		w.fact += 1
-	}
-	return max(tape.Node_Index)
-}
-
-// The first fact on node `at` or past it, searched outward from the fact `near`, which a sorted object's members stay
-// close to. Invariant: `facts` is sorted ascending by `node` and `near >= 0`.
+// Exponential search from `near` for the first fact with `node >= at`. Invariant: `facts` sorted by `node` and `near >= 0`.
 @(private = "file", require_results)
 facts_from :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near: int) -> int #no_bounds_check {
 	f := min(near, len(facts))
@@ -504,11 +655,9 @@ facts_from :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near:
 	return lo
 }
 
-// Opens the object at `at` as a row when it is one of a table, whose cells the readers name by the header.
-// False with `w.err` set and walk halted on OOM.
 @(private = "file", cold)
 open_row :: #force_no_inline proc(w: ^Tree, at: tape.Node_Index) -> bool {
-	c, p, err := tape.children(w.reader, at, w.allocator)
+	c, p, err := tape.children(w.reader, at, w.allocator, .Group)
 	if err != nil {
 		w.err = err
 		w.i, w.depth = w.end, 0
@@ -520,41 +669,4 @@ open_row :: #force_no_inline proc(w: ^Tree, at: tape.Node_Index) -> bool {
 	}
 	tape.destroy_children(&c)
 	return true
-}
-
-// Whether the members of the container at `at` are its nodes in order, key and value for an object, with no table's rows
-// and no member a partial document left out. Invariant: `at` is a valid index in `w.doc.nodes`.
-@(require_results)
-plain_members :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -> bool #no_bounds_check {
-	t := w.nodes[at]
-	return !tree_tables(w) && t.kind >= .Array && t.spelling & tape.CONTAINER_PARTIAL == 0
-}
-
-// `tape.children` of the container at `at` for a walk that takes every member as written (`.Group`), which skips the
-// check of an object's keys for a repeat that `.Group` does not use. A partial container sets `w.err = Refused{at, .Partial}`.
-// Invariant: `at` is a valid index in `w.doc.nodes`.
-@(require_results)
-children_as_written :: proc(w: ^Tree, at: tape.Node_Index) -> (c: tape.Children, ok: bool) #no_bounds_check {
-	if plain_members(w, at) {
-		return tape.Children{container = at, next = at + 1}, true
-	}
-	if w.nodes[at].kind >= .Array && w.nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
-		w.err = Refused{at, .Partial}
-		return {}, false
-	}
-	p: tape.Presence
-	aerr: runtime.Allocator_Error
-	c, p, aerr = tape.children(w.reader, at, w.allocator)
-	if aerr != nil {
-		w.err = aerr
-		return {}, false
-	}
-	if p != .Found {
-		tape.destroy_children(&c)
-		if p == .Not_Loaded {
-			w.err = Refused{at, .Partial}
-		}
-		return {}, false
-	}
-	return c, true
 }

@@ -2,7 +2,6 @@ package html
 
 import "base:runtime"
 import "core:container/handle_map"
-import "core:container/xar"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -35,7 +34,7 @@ edit_build_opts :: proc "contextless" (base: ^tape.Document, ov: ^Overlay = nil,
 		if doc_inferred(base) { opts.format = Xml_Options{infer = true} }
 		need += u64(len(base.nodes))
 	}
-	if ov != nil { need += u64(xar.len(ov.nodes.items)) }
+	if ov != nil { need += u64(edit.overlay_node_count(ov)) }
 	if need > tape.DEFAULT_DEPTH { opts.budget.depth = u32(min(need, u64(max(u32)))) }
 	return opts
 }
@@ -57,20 +56,24 @@ commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.alloca
 	}
 
 	mspec := edit.Markup_Spec {
-		target = as(spec), self_closing = false, element = html_element_of, is_name = html_is_markup_name_bytes,
-		is_void = is_void_ci, spell_content = html_spell_content, spell_attr_val = html_spell_attr_val,
-		validate = html_edit_validate_doc, data = &eb,
+		target         = as(spec),
+		self_closing   = false,
+		case_fold      = true,
+		multi_root     = spec == .Fragment,
+		element        = html_element_of,
+		is_name        = html_is_markup_name_bytes,
+		is_void        = is_void_ci,
+		comment_valid  = html_comment_valid_cb,
+		spell_content  = html_spell_content,
+		spell_attr_val = html_spell_attr_val,
+		data           = &eb,
 	}
 
 	read_ons := collect_read_ons(ov, ov.allocator) or_return
 	defer destroy_read_ons(&read_ons, ov.allocator)
 
-	saved_cases := apply_delta_key_cases(ov, ov.allocator)
-	defer restore_delta_key_cases(ov, &saved_cases)
-
 	if len(read_ons) == 0 {
 		res = edit.commit_markup(ov, &mspec, eff_opts, allocator) or_return
-		restore_delta_key_cases(ov, &saved_cases)
 		if rerr := reread_verify(ov, spec, eb.opts, res.bytes, allocator, false); rerr != nil {
 			edit.destroy_commit_result(&res)
 			return {}, rerr
@@ -89,10 +92,9 @@ commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.alloca
 				return {}, cerr
 			}
 		}
-		restore_delta_key_cases(ov, &saved_cases)
 		if rerr := reread_verify(ov, spec, eb.opts, res.bytes, allocator, true); rerr != nil {
 			edit.destroy_commit_result(&res)
-			if keep { saved_cases = apply_delta_key_cases(ov, ov.allocator); continue }
+			if keep { continue }
 			return {}, rerr
 		}
 		return res, nil
@@ -154,14 +156,6 @@ html_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 }
 
 @(private = "file")
-html_edit_validate_doc :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	eb := (^Edit_Build_Ctx)(data)
-	d, err := build(src, eb.spec, eb.opts, allocator)
-	if err == nil { tape.destroy(&d) }
-	return err
-}
-
-@(private = "file")
 commit_raw_root :: proc(ov: ^Overlay, rn: ^edit.Edit_Node, spec: Spec, build_opts: Options, allocator: runtime.Allocator) -> (Commit_Result, Edit_Error) {
 	el := html_element_of(ov.base, tape.ROOT)
 	out_len := len(ov.base.src) - int(el.hi - el.lo) + len(rn.val.text)
@@ -185,7 +179,7 @@ pre_check_overlay :: proc(ov: ^Overlay) -> Edit_Error {
 	doc := ov.base
 	if ov.has_structural && ov.unlinked_parents { edit.ensure_linked(ov) or_return }
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in html_iter_next(&it) {
+	for n in edit.dynamic_iter_next(&it) {
 		if !n.has_edits { continue }
 		v, bv := n.base, edit.node_base_container(n)
 		if v != tape.NO_NODE && (n.state == .Replaced || len(n.facts) > 0) {
@@ -373,25 +367,35 @@ spell_scalar_text_into :: proc(txt, ename: string, enclosing_raw, enclosing_keep
 }
 
 @(private = "file")
-html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, out: ^[dynamic]u8) -> edit.Error {
+html_comment_valid_cb :: proc(body: string, _: bool) -> bool {
+	return holds_comment(body)
+}
+
+@(private = "file")
+html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	eb := (^Edit_Build_Ctx)(data)
 	build_opts := eb.opts if eb != nil else Options{}
-	if h == edit.NO_HANDLE { return nil }
+	if h == edit.NO_HANDLE && base_node == tape.NO_NODE { return nil }
 	n, has_n := edit.get_node(ov, h)
-	if !has_n || edit.node_kind(ov, h) == .Null { return nil }
+	if h != edit.NO_HANDLE {
+		if !has_n || edit.node_kind(ov, h) == .Null { return nil }
+	} else if u64(base_node) >= u64(len(ov.base.nodes)) || ov.base.nodes[base_node].kind == .Null {
+		return nil
+	}
 
 	ename, ename_owned, enclosing_ns := "", false, Namespace.Html
 	enclosing_raw, enclosing_keeps := false, false
 	ebuf: [128]u8 = ---
-	if n.base != tape.NO_NODE && n.base != tape.ROOT && int(n.base) < len(ov.base.nodes) {
-		ename, ename_owned = key_name_temp(ov.base, n.base - 1, ebuf[:], ov.allocator)
-		enclosing_ns = key_namespace(ov.base.nodes[n.base - 1])
+	bn_for_ctx := n.base if has_n else base_node
+	if bn_for_ctx != tape.NO_NODE && bn_for_ctx != tape.ROOT && int(bn_for_ctx) < len(ov.base.nodes) {
+		ename, ename_owned = key_name_temp(ov.base, bn_for_ctx - 1, ebuf[:], ov.allocator)
+		enclosing_ns = key_namespace(ov.base.nodes[bn_for_ctx - 1])
 		enclosing_raw = enclosing_ns == .Html && (is_raw_name(ename) || ename == "title" || ename == "textarea")
 		enclosing_keeps = enclosing_ns == .Html && keeps_space_name(ename)
 	}
 	defer if ename_owned { delete(ename, ov.allocator) }
 
-	if n.state == .Replaced {
+	if has_n && n.state == .Replaced {
 		if n.val.kind == .Raw {
 			if enclosing_raw && strings.contains_any(n.val.text, "<&" if is_raw_name(ename) else "<") {
 				return edit.refuse(.Text_Markup, "rawtext element cannot contain markup", n.base)
@@ -411,9 +415,13 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, out: ^[dynamic
 				return spell_scalar_text_into(scalar_string(ov.base, bn, &sc), ename, enclosing_raw, enclosing_keeps, out)
 			}
 		}
+	} else if !has_n && base_node != tape.NO_NODE && ov.base.nodes[base_node].kind < .Array {
+		sc := make([dynamic]u8, 0, 64, ov.allocator)
+		defer delete(sc)
+		return spell_scalar_text_into(scalar_string(ov.base, base_node, &sc), ename, enclosing_raw, enclosing_keeps, out)
 	}
 
-	tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {wrap_key = "_", xml_attrs = true, skip_root_attrs = true, target_format = as(.Html)}, ov.allocator) or_return
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, {wrap_key = "_", flags = {.Attributes, .Skip_Root_Attributes}, target_format = as(.Html)}, ov.allocator) or_return
 	defer tape.destroy(&tmp_doc)
 	for nd, ni in tmp_doc.nodes {
 		if ni <= 1 || nd.role != .Key { continue }
@@ -615,7 +623,7 @@ collect_read_ons :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> ([dynami
 	doc := ov.base
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	ebuf: [128]u8 = ---
-	for n in html_iter_next(&it) {
+	for n in edit.dynamic_iter_next(&it) {
 		if !n.has_edits || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT || tape.is_text_key(doc.nodes[n.base - 1]) { continue }
 		el := html_element_of(doc, n.base)
 		ename, ename_owned := key_name_temp(doc, n.base - 1, ebuf[:], allocator)
@@ -807,11 +815,11 @@ is_safe_ascii_scalar :: proc "contextless" (txt: string, no_markup: bool) -> boo
 
 @(private = "file")
 reread_verify :: proc(ov: ^Overlay, spec: Spec, build_opts: Options, out: []u8, allocator: runtime.Allocator, force_full: bool) -> Edit_Error {
-	if !force_full && !ov.has_structural {
+	if !force_full && !ov.has_structural && ov.base.format == as(spec) {
 		simple := true
 		it := handle_map.dynamic_iterator_make(&ov.nodes)
 		ebuf: [128]u8 = ---
-		for n in html_iter_next(&it) {
+		for n in edit.dynamic_iter_next(&it) {
 			if !n.has_edits || (n.state == .Ancestor && len(n.facts) == 0) { continue }
 			if len(n.facts) > 0 || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT { simple = false; break }
 			bn := ov.base.nodes[n.base]
@@ -830,22 +838,23 @@ reread_verify :: proc(ov: ^Overlay, spec: Spec, build_opts: Options, out: []u8, 
 		if simple { return nil }
 	}
 
-	arena, ar_err := new(runtime.Arena, allocator)
-	if ar_err != nil { return ar_err }
-	defer free(arena, allocator)
-	if ierr := runtime.arena_init(arena, 64 * 1024, allocator); ierr != nil { return ierr }
-	defer runtime.arena_destroy(arena)
-	scratch := runtime.arena_allocator(arena)
-
-	built, berr := build(out, spec, build_opts, scratch)
+	built, berr := build(out, spec, build_opts, allocator)
 	if berr != nil {
 		if aerr, is_a := berr.(runtime.Allocator_Error); is_a { return aerr }
 		return edit.refuse(.Invalid_Result, "edited output failed HTML parse")
 	}
+	defer tape.destroy(&built)
 	if len(ov.base.nodes) == 0 || len(built.nodes) == 0 { return edit.refuse(.Invalid_Result, "edited output produced empty HTML tree") }
 	if spec == .Html && (count_elem_children(&built, tape.ROOT) != 1 || count_elem_children(&built, tape.ROOT) != count_elem_children(ov.base, tape.ROOT)) {
 		return edit.refuse(.Invalid_Result, "edited document root does not hold single html element")
 	}
+
+	arena, ar_err := new(runtime.Arena, allocator)
+	if ar_err != nil { return ar_err }
+	defer free(arena, allocator)
+	if ierr := runtime.arena_init(arena, 4096, allocator); ierr != nil { return ierr }
+	defer runtime.arena_destroy(arena)
+	scratch := runtime.arena_allocator(arena)
 	if !verify_subtree_counts(ov, &built, tape.ROOT, tape.ROOT, build_opts, scratch) {
 		return edit.refuse(.Invalid_Result, "edited HTML reads back as a different tree structure")
 	}
@@ -901,7 +910,43 @@ ensure_html_parents :: proc(ov: ^Overlay) -> runtime.Allocator_Error {
 Verify_Pair :: struct { a, b: tape.Node_Index, follow_ov: bool }
 
 @(private = "file")
+edit_node_dirty :: #force_inline proc "contextless" (cn: ^edit.Edit_Node) -> bool {
+	return cn.has_edits || cn.state != .Ancestor || len(cn.facts) > 0
+}
+
+@(private = "file")
+has_edited_base_node :: #force_inline proc "contextless" (ov: ^Overlay, node: tape.Node_Index) -> bool {
+	if ch, has := ov.by_base[node]; has {
+		if cn, ok := edit.get_node(ov, ch); ok && edit_node_dirty(cn) { return true }
+	}
+	return false
+}
+
+@(private = "file")
+collect_unlinked_dirty :: proc(ov: ^Overlay, sc: runtime.Allocator) -> []tape.Node_Index {
+	if !ov.unlinked_parents || len(ov.by_base) == 0 { return nil }
+	out := make([dynamic]tape.Node_Index, 0, len(ov.by_base), sc)
+	for bn, h in ov.by_base {
+		if cn, ok := edit.get_node(ov, h); ok && edit_node_dirty(cn) { append(&out, bn) }
+	}
+	if len(out) > 1 { slice.sort(out[:]) }
+	return out[:]
+}
+
+@(private = "file")
+has_dirty_in_range :: proc "contextless" (dirty: []tape.Node_Index, lo_node, hi_node: tape.Node_Index) -> bool #no_bounds_check {
+	if len(dirty) == 0 { return false }
+	lo, hi := 0, len(dirty)
+	for lo < hi {
+		mid := lo + (hi - lo) >> 1
+		if dirty[mid] < lo_node { lo = mid + 1 } else { hi = mid }
+	}
+	return lo < len(dirty) && dirty[lo] < hi_node
+}
+
+@(private = "file")
 verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, build_opts: Options, sc: runtime.Allocator) -> bool {
+	unlinked_dirty := collect_unlinked_dirty(ov, sc)
 	stack := make([dynamic]Verify_Pair, 0, 16, sc)
 	append(&stack, Verify_Pair{a, b, true})
 	for len(stack) > 0 {
@@ -911,6 +956,12 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 		has_cn := false
 		if pair.follow_ov {
 			if ch, has := ov.by_base[pair.a]; has { cn, has_cn = edit.get_node(ov, ch) }
+		}
+		if !(has_cn && edit_node_dirty(cn)) {
+			if !pair.follow_ov || !has_dirty_in_range(unlinked_dirty, pair.a, tape.node_after(ov.base, pair.a)) {
+				if !same_untouched_subtree(ov.base, pair.a, built, pair.b, sc) { return false }
+				continue
+			}
 		}
 		if has_cn && cn.has_edits && has_attr_fact(cn) {
 			if !verify_edited_attributes(ov.base, pair.a, cn, built, pair.b, sc) { return false }
@@ -929,41 +980,54 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 			if !(has_cn && len(cn.facts) > 0 && base_n.kind <= .Plain && base_n.kind != .Null && built_n.kind <= .Plain && built_n.kind != .Null) { return false }
 		}
 		if base_n.kind != .Object {
-			if scalar_sc(ov.base, pair.a, sc) != scalar_sc(built, pair.b, sc) { return false }
+			if !same_scalar(ov.base, pair.a, built, pair.b, sc) { return false }
 			continue
 		}
-		ca, cb := collect_children_pairs(ov.base, pair.a, sc), collect_children_pairs(built, pair.b, sc)
-		expected := make([dynamic]Verify_Item, 0, len(ca), sc)
-		array_rep := make([dynamic]string, 0, 2, sc)
-		for cp in ca {
-			kn := scalar_sc(ov.base, cp.k, sc)
-			is_txt := tape.is_text_key(ov.base.nodes[cp.k])
-			if !is_txt && slice.contains(array_rep[:], kn) { continue }
-			if pair.follow_ov {
-				if ch, h_ok := ov.by_base[cp.v]; h_ok {
-					if chn, cok := edit.get_node(ov, ch); cok && chn.has_edits && chn.state == .Replaced && chn.val.kind == .Array && !is_txt {
-						append(&array_rep, kn)
-						append(&expected, Verify_Item{base_k = cp.k, base_v = cp.v, is_arr_rep = true, arr_elems = chn.elems[:]})
-						continue
-					}
+		array_rep: [dynamic]string
+		ka, end_a := pair.a + 1, tape.node_after(ov.base, pair.a)
+		kb, end_b := pair.b + 1, tape.node_after(built, pair.b)
+		for ka < end_a {
+			va := tape.node_after(ov.base, ka)
+			next_ka := tape.node_after(ov.base, va)
+			is_txt := tape.is_text_key(ov.base.nodes[ka])
+			if !is_txt && len(array_rep) > 0 {
+				kbuf: [256]u8 = ---
+				kn, _ := key_name_temp(ov.base, ka, kbuf[:], sc)
+				if slice.contains(array_rep[:], kn) {
+					ka = next_ka
+					continue
 				}
 			}
-			append(&expected, Verify_Item{base_k = cp.k, base_v = cp.v})
-		}
-		bi := 0
-		for item in expected {
-			if item.is_arr_rep {
-				for eh in item.arr_elems {
-					if bi >= len(cb) || !same_key(ov.base, item.base_k, built, cb[bi].k, sc) || !verify_edit_handle(ov, eh, built, cb[bi].v, build_opts, sc) { return false }
-					bi += 1
+			child_cn: ^edit.Edit_Node
+			child_has := false
+			if pair.follow_ov {
+				if ch, h_ok := ov.by_base[va]; h_ok { child_cn, child_has = edit.get_node(ov, ch) }
+			}
+			if child_has && child_cn.has_edits && child_cn.state == .Replaced && child_cn.val.kind == .Array && !is_txt {
+				if array_rep.allocator.procedure == nil { array_rep = make([dynamic]string, 0, 2, sc) }
+				append(&array_rep, scalar_sc(ov.base, ka, sc))
+				for eh in child_cn.elems {
+					if kb >= end_b { return false }
+					vb := tape.node_after(built, kb)
+					if !same_key(ov.base, ka, built, kb, sc) || !verify_edit_handle(ov, eh, built, vb, build_opts, sc) { return false }
+					kb = tape.node_after(built, vb)
 				}
+				ka = next_ka
 				continue
 			}
-			if bi >= len(cb) || !same_key(ov.base, item.base_k, built, cb[bi].k, sc) { return false }
-			append(&stack, Verify_Pair{item.base_v, cb[bi].v, pair.follow_ov})
-			bi += 1
+			if kb >= end_b { return false }
+			vb := tape.node_after(built, kb)
+			if !same_key(ov.base, ka, built, kb, sc) { return false }
+			child_dirty := (child_has && edit_node_dirty(child_cn)) || (pair.follow_ov && has_dirty_in_range(unlinked_dirty, va, next_ka))
+			if !child_dirty {
+				if !same_untouched_subtree(ov.base, va, built, vb, sc) { return false }
+			} else {
+				append(&stack, Verify_Pair{va, vb, pair.follow_ov})
+			}
+			ka = next_ka
+			kb = tape.node_after(built, vb)
 		}
-		if bi != len(cb) { return false }
+		if kb != end_b { return false }
 	}
 	return true
 }
@@ -975,11 +1039,12 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 	base_items := make([dynamic]Verify_Item, 0, len(ca), sc)
 	array_rep := make([dynamic]string, 0, 2, sc)
 
+	kbuf: [256]u8 = ---
 	for cp, idx in ca {
 		is_txt := tape.is_text_key(ov.base.nodes[cp.k])
-		kname := scalar_sc(ov.base, cp.k, sc)
+		kname, _ := key_name_temp(ov.base, cp.k, kbuf[:], sc)
 		del := slice.contains(d.deleted_keys[:], kname) || (!is_txt && slice.contains(array_rep[:], kname))
-		eff_name, renamed := kname, false
+		eff_name, renamed := "", false
 		if !del {
 			for r in d.renamed_members { if r.old_key == kname { eff_name, renamed = r.new_key, true; break } }
 		}
@@ -987,7 +1052,9 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 		if !del && follow_by_base {
 			if ch, has := ov.by_base[cp.v]; has {
 				if chn, cok := edit.get_node(ov, ch); cok && chn.has_edits && chn.state == .Replaced && chn.val.kind == .Array && !is_txt {
-					append(&array_rep, kname)
+					kn_saved := strings.clone(kname, sc) if len(kname) > 0 && raw_data(kname) == &kbuf[0] else kname
+					append(&array_rep, kn_saved)
+					it.key_name = eff_name if renamed else kn_saved
 					it.is_arr_rep, it.arr_elems = true, chn.elems[:]
 				}
 			}
@@ -1039,7 +1106,11 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 		} else if !same_key(ov.base, it.base_k, built, cb[bi].k, sc) {
 			return false
 		}
-		append(stack, Verify_Pair{it.base_v, cb[bi].v, follow_by_base})
+		if follow_by_base && !ov.unlinked_parents && !has_edited_base_node(ov, it.base_v) {
+			if !same_untouched_subtree(ov.base, it.base_v, built, cb[bi].v, sc) { return false }
+		} else {
+			append(stack, Verify_Pair{it.base_v, cb[bi].v, follow_by_base})
+		}
 		bi += 1
 	}
 	return bi == len(cb)
@@ -1149,22 +1220,36 @@ verify_replaced_content :: proc(built: ^tape.Document, b: tape.Node_Index, build
 	if b == tape.ROOT {
 		if built.format != as(.Html) { return true }
 		el := html_element_of(built, b)
-		alone, err := build(built.src[el.lo:el.hi], .Html, build_opts, sc)
-		return err == nil && same_subtree(built, b, &alone, tape.ROOT, true, false, sc)
+		alone, err := build(built.src[el.lo:el.hi], .Html, build_opts, built.allocator)
+		if err != nil { return false }
+		defer tape.destroy(&alone)
+		return same_subtree(built, b, &alone, tape.ROOT, true, false, sc)
 	}
 	el := html_element_of(built, b)
-	name, ns := scalar_name_of(built, b - 1, sc), key_namespace(built.nodes[b - 1])
 	if el.close < el.open || el.close > u64(len(built.src)) { return true }
+	nbuf: [128]u8 = ---
+	name, _ := key_name_temp(built, b - 1, nbuf[:], sc)
+	ns := key_namespace(built.nodes[b - 1])
 	base_content := built.src[el.open:el.close]
 	if ns == .Html && keeps_space_name(name) {
 		if strings.has_prefix(string(base_content), "\r\n") { base_content = base_content[2:] } else if len(base_content) > 0 && (base_content[0] == '\n' || base_content[0] == '\r') { base_content = base_content[1:] }
 	}
 	tail := read_on_bytes(built, b, el.close, sc)
+	bn := built.nodes[b]
+	if len(tail) == 0 && bn.kind != .Object && bn.kind != .Null && el.end_tag && ns == .Html && !is_void_ci(name) && is_safe_ascii_scalar(string(base_content), true) {
+		t := tag_of(transmute([]u8)name, Span{n = u32(len(name))})
+		#partial switch t {
+		case .Tr, .Tbody, .Thead, .Tfoot, .Colgroup, .Table, .Frameset, .Html, .Template:
+		case:
+			return string(base_content) == scalar_sc(built, b, sc)
+		}
+	}
 	content := slice.concatenate([][]u8{base_content, tail}, sc) if len(tail) > 0 else base_content
-	frag, err := build_fragment(content, {context_name = name, context_namespace = ns}, build_opts, sc)
+	frag, err := build_fragment(content, {context_name = name, context_namespace = ns}, build_opts, built.allocator)
 	if err != nil { return false }
-	if built.nodes[b].kind == .Object { return same_subtree(built, b, &frag, tape.ROOT, true, false, sc) }
-	if built.nodes[b].kind == .Null { return count_elem_children(&frag, tape.ROOT) == 0 && len(frag.nodes) <= 1 }
+	defer tape.destroy(&frag)
+	if bn.kind == .Object { return same_subtree(built, b, &frag, tape.ROOT, true, false, sc) }
+	if bn.kind == .Null { return count_elem_children(&frag, tape.ROOT) == 0 && len(frag.nodes) <= 1 }
 	frag_txt := ""
 	if len(frag.nodes) == 3 && tape.is_text_key(frag.nodes[1]) { frag_txt = scalar_sc(&frag, 2, sc) } else if len(frag.nodes) > 1 { return false }
 	got := scalar_sc(built, b, sc)
@@ -1173,13 +1258,19 @@ verify_replaced_content :: proc(built: ^tape.Document, b: tape.Node_Index, build
 
 @(private = "file")
 read_on_bytes :: proc(y: ^tape.Document, b: tape.Node_Index, close: u64, sc: runtime.Allocator) -> []u8 {
-	out := make([dynamic]u8, 0, 16, sc)
+	if y.ext == nil { return nil }
+	bn := y.nodes[b]
+	if bn.kind != .Object && (bn.kind != .Plain || bn.spelling & TEXT_PIECES == 0) { return nil }
+	out: [dynamic]u8
 	for k in b ..< tape.node_after(y, b) {
-		if y.nodes[k].kind != .Plain || y.nodes[k].spelling & TEXT_PIECES == 0 || y.ext == nil { continue }
+		if y.nodes[k].kind != .Plain || y.nodes[k].spelling & TEXT_PIECES == 0 { continue }
 		if he, entry, ok := find_text_entry(&y.ext.format, y.nodes[k].lo); ok {
 			for i in 0 ..< entry.count {
 				p := he.pieces[entry.first + i]
-				if p.lo >= close && p.lo + u64(p.n) <= u64(len(y.src)) { append(&out, ..y.src[p.lo:][:p.n]) }
+				if p.lo >= close && p.lo + u64(p.n) <= u64(len(y.src)) {
+					if out.allocator.procedure == nil { out = make([dynamic]u8, 0, 16, sc) }
+					append(&out, ..y.src[p.lo:][:p.n])
+				}
 			}
 		}
 	}
@@ -1190,6 +1281,12 @@ read_on_bytes :: proc(y: ^tape.Document, b: tape.Node_Index, close: u64, sc: run
 same_key :: proc(x: ^tape.Document, ka: tape.Node_Index, y: ^tape.Document, kb: tape.Node_Index, sc: runtime.Allocator) -> bool {
 	sa, sb := x.nodes[ka], y.nodes[kb]
 	if (sa.n == 0) != (sb.n == 0) || key_namespace(sa) != key_namespace(sb) { return false }
+	if .Held not_in x.flags && .Held not_in y.flags {
+		if sa.spelling == sb.spelling && sa.n == sb.n {
+			if sa.n == 0 || string(x.src[sa.lo:][:sa.n]) == string(y.src[sb.lo:][:sb.n]) { return true }
+		}
+		return same_text(x.src, sa, y.src, sb)
+	}
 	buf_a, buf_b: [256]u8 = ---, ---
 	a_str, _ := key_name_temp(x, ka, buf_a[:], sc)
 	b_str, _ := key_name_temp(y, kb, buf_b[:], sc)
@@ -1197,16 +1294,115 @@ same_key :: proc(x: ^tape.Document, ka: tape.Node_Index, y: ^tape.Document, kb: 
 }
 
 @(private = "file")
-same_attributes :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index) -> bool {
-	fa, fb := tape.facts_of(x, a), tape.facts_of(y, b)
-	i, j := 0, 0
+scalar_temp :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, buf: []u8) -> (string, bool) {
+	n := doc.nodes[at]
+	if n.kind == .True { return "true", true }
+	if n.kind == .False { return "false", true }
+	if n.kind == .Null { return "", true }
+	if n.kind == .Number && .Binary not_in doc.format.caps { return string(tape.span_bytes(doc, n.lo, n.n)), true }
+	if (n.kind == .String || n.kind == .Plain) && !tape.text_decodes(n) && .Held not_in doc.flags {
+		if n.role == .Key { if fx := table_key_text(doc.src, n); len(fx) > 0 { return fx, true } }
+		return string(doc.src[n.lo:][:n.n]), true
+	}
+	return tape.node_text(doc, at, buf)
+}
+
+@(private = "file")
+same_scalar :: proc(x: ^tape.Document, ia: tape.Node_Index, y: ^tape.Document, ib: tape.Node_Index, sc: runtime.Allocator) -> bool {
+	na, nb := x.nodes[ia], y.nodes[ib]
+	if na.kind == nb.kind {
+		if na.kind == .Null || na.kind == .True || na.kind == .False { return true }
+		if .Held not_in x.flags && .Held not_in y.flags {
+			if (na.kind == .Number && .Binary not_in x.format.caps && .Binary not_in y.format.caps) ||
+				((na.kind == .String || na.kind == .Plain) && !tape.text_decodes(na) && !tape.text_decodes(nb)) {
+				return na.n == nb.n && string(x.src[na.lo:][:na.n]) == string(y.src[nb.lo:][:nb.n])
+			}
+		}
+	}
+	buf_a, buf_b: [256]u8 = ---, ---
+	sa, ok_a := scalar_temp(x, ia, buf_a[:])
+	sb, ok_b := scalar_temp(y, ib, buf_b[:])
+	if ok_a && ok_b { return sa == sb }
+	if !ok_a { sa = scalar_sc(x, ia, sc) }
+	if !ok_b { sb = scalar_sc(y, ib, sc) }
+	return sa == sb
+}
+
+@(private = "file")
+facts_lower_bound :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index) -> int #no_bounds_check {
+	lo, hi := 0, len(facts)
+	for lo < hi {
+		mid := lo + (hi - lo) >> 1
+		if facts[mid].node < at { lo = mid + 1 } else { hi = mid }
+	}
+	return lo
+}
+
+@(private = "file")
+same_attributes_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, count: tape.Node_Index) -> bool #no_bounds_check {
+	if .Attribute not_in x.present && .Attribute not_in y.present { return true }
+	end_a, end_b := a + count, b + count
+	fa, fb := x.facts, y.facts
+	fa_has := len(fa) > 0 && fa[0].node < end_a && fa[len(fa) - 1].node >= a
+	fb_has := len(fb) > 0 && fb[0].node < end_b && fb[len(fb) - 1].node >= b
+	if !fa_has && !fb_has { return true }
+	i := facts_lower_bound(fa, a) if fa_has else len(fa)
+	j := facts_lower_bound(fb, b) if fb_has else len(fb)
 	for {
-		for i < len(fa) && fa[i].kind != .Attribute { i += 1 }
-		for j < len(fb) && fb[j].kind != .Attribute { j += 1 }
-		if i == len(fa) || j == len(fb) { return i == len(fa) && j == len(fb) }
-		if string(x.src[fa[i].lo:][:fa[i].n]) != string(y.src[fb[j].lo:][:fb[j].n]) { return false }
+		for i < len(fa) && fa[i].node < end_a && fa[i].kind != .Attribute { i += 1 }
+		for j < len(fb) && fb[j].node < end_b && fb[j].kind != .Attribute { j += 1 }
+		in_a := i < len(fa) && fa[i].node < end_a
+		in_b := j < len(fb) && fb[j].node < end_b
+		if !in_a || !in_b { return in_a == in_b }
+		fx, fy := fa[i], fb[j]
+		if fx.node - a != fy.node - b || fx.n != fy.n { return false }
+		if string(x.src[fx.lo:][:fx.n]) != string(y.src[fy.lo:][:fy.n]) { return false }
 		i, j = i + 1, j + 1
 	}
+}
+
+@(private = "file")
+same_attributes :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index) -> bool {
+	return same_attributes_range(x, a, y, b, 1)
+}
+
+@(private = "file")
+same_untouched_subtree :: proc(x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, sc: runtime.Allocator) -> bool {
+	na0, nb0 := x.nodes[a], y.nodes[b]
+	if na0.kind != nb0.kind || na0.role != nb0.role { return false }
+	count := tape.Node_Index(1)
+	if na0.kind >= .Array {
+		if na0.n != nb0.n { return false }
+		count = tape.Node_Index(na0.n)
+	}
+	if int(a) + int(count) > len(x.nodes) || int(b) + int(count) > len(y.nodes) { return false }
+	if !same_attributes_range(x, a, y, b, count) { return false }
+	if count == 1 {
+		return true if na0.kind >= .Array else same_scalar(x, a, y, b, sc)
+	}
+	no_held := .Held not_in x.flags && .Held not_in y.flags
+	x_nodes, y_nodes := x.nodes, y.nodes
+	x_src, y_src := x.src, y.src
+	#no_bounds_check for k := tape.Node_Index(1); k < count; k += 1 {
+		ia, ib := a + k, b + k
+		na, nb := x_nodes[ia], y_nodes[ib]
+		if na.role != nb.role || na.kind != nb.kind { return false }
+		if na.role == .Key {
+			if no_held && na.spelling == nb.spelling && na.n == nb.n {
+				if na.n == 0 || string(x_src[na.lo:][:na.n]) == string(y_src[nb.lo:][:nb.n]) { continue }
+			}
+			if !same_key(x, ia, y, ib, sc) { return false }
+		} else if na.kind >= .Array {
+			if na.n != nb.n { return false }
+		} else {
+			if no_held && (na.kind == .Plain || na.kind == .String) && !tape.text_decodes(na) && !tape.text_decodes(nb) {
+				if na.n != nb.n || string(x_src[na.lo:][:na.n]) != string(y_src[nb.lo:][:nb.n]) { return false }
+				continue
+			}
+			if !same_scalar(x, ia, y, ib, sc) { return false }
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -1250,8 +1446,18 @@ verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^
 
 @(private = "file")
 scalar_sc :: proc(doc: ^tape.Document, at: tape.Node_Index, sc: runtime.Allocator) -> string {
-	buf := make([dynamic]u8, 0, 64, sc)
-	return scalar_string(doc, at, &buf)
+	n := doc.nodes[at]
+	if n.kind == .True { return "true" }
+	if n.kind == .False { return "false" }
+	if n.kind == .Null { return "" }
+	if n.kind == .Number && .Binary not_in doc.format.caps { return string(tape.span_bytes(doc, n.lo, n.n)) }
+	if (n.kind == .String || n.kind == .Plain) && !tape.text_decodes(n) && .Held not_in doc.flags {
+		if n.role == .Key { if fx := table_key_text(doc.src, n); len(fx) > 0 { return fx } }
+		return string(doc.src[n.lo:][:n.n])
+	}
+	buf := make([]u8, max(tape.text_room(doc, at), int(n.n), 64), sc)
+	s, ok := tape.node_text(doc, at, buf)
+	return s if ok else ""
 }
 
 @(private = "file")
@@ -1291,86 +1497,6 @@ key_name_temp :: proc(doc: ^tape.Document, k: tape.Node_Index, buf: []u8, a: run
 	if !tape.text_decodes(t) && .Held not_in doc.flags { return string(doc.src[t.lo:][:t.n]), false }
 	if res, ok := tape.node_text(doc, k, buf); ok { return res, false }
 	return scalar_name_of(doc, k, a), true
-}
-
-@(private = "file")
-html_iter_next :: proc "contextless" (it: ^handle_map.Dynamic_Handle_Map_Iterator(handle_map.Dynamic_Handle_Map(edit.Edit_Node, Handle))) -> (^edit.Edit_Node, bool) {
-	for it.index < xar.len(it.m.items) {
-		p := xar.get_ptr_unsafe(&it.m.items, it.index)
-		it.index += 1
-		if p.handle.idx != 0 { return p, true }
-	}
-	return nil, false
-}
-
-@(private = "file")
-Saved_Key_Case :: struct { slot: ^string, orig, raw: string }
-
-@(private = "file")
-apply_delta_key_cases :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> [dynamic]Saved_Key_Case {
-	saved := make([dynamic]Saved_Key_Case, 0, 4, allocator)
-	swap_case :: proc(saved: ^[dynamic]Saved_Key_Case, slot: ^string, raw: string, a: runtime.Allocator) {
-		if raw != slot^ && strings.equal_fold(raw, slot^) {
-			cloned := strings.clone(raw, a)
-			append(saved, Saved_Key_Case{slot, slot^, cloned})
-			slot^ = cloned
-		}
-	}
-	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	kbuf: [256]u8 = ---
-	for n in html_iter_next(&it) {
-		bv := edit.node_base_container(n)
-		if !n.has_edits || bv == tape.NO_NODE || int(bv) >= len(ov.base.nodes) { continue }
-		if n.delta != nil && ov.base.nodes[bv].kind == .Object {
-			ca := collect_children_pairs(ov.base, bv, allocator)
-			defer delete(ca, allocator)
-			for &r in n.delta.renamed_members {
-				kn := ca[r.base_idx].k if r.base_idx >= 0 && r.base_idx < len(ca) else tape.NO_NODE
-				if kn == tape.NO_NODE {
-					for cp in ca {
-						ks, own := key_name_temp(ov.base, cp.k, kbuf[:], allocator)
-						m := ks == r.old_key
-						if own { delete(ks, allocator) }
-						if m { kn = cp.k; break }
-					}
-				}
-				if kn != tape.NO_NODE && !tape.is_text_key(ov.base.nodes[kn]) {
-					swap_case(&saved, &r.old_key, string(tape.span_bytes(ov.base, ov.base.nodes[kn].lo, ov.base.nodes[kn].n)), allocator)
-				}
-			}
-			for &dk in n.delta.deleted_keys {
-				for cp in ca {
-					if tape.is_text_key(ov.base.nodes[cp.k]) { continue }
-					ks, own := key_name_temp(ov.base, cp.k, kbuf[:], allocator)
-					m := ks == dk
-					if own { delete(ks, allocator) }
-					if m {
-						swap_case(&saved, &dk, string(tape.span_bytes(ov.base, ov.base.nodes[cp.k].lo, ov.base.nodes[cp.k].n)), allocator)
-						break
-					}
-				}
-			}
-		}
-		if len(n.facts) > 0 && bv != tape.ROOT && ov.base.nodes[bv - 1].role == .Key && key_namespace(ov.base.nodes[bv - 1]) == .Html {
-			for &f in n.facts {
-				if f.kind != .Attribute { continue }
-				for bf in tape.facts_of(ov.base, bv) {
-					if bf.kind != .Attribute { continue }
-					kt, _ := attribute(ov.base, bf)
-					raw_attr := string(tape.span_bytes(ov.base, kt.lo, kt.n))
-					if strings.equal_fold(raw_attr, f.attr) { swap_case(&saved, &f.attr, raw_attr, allocator); break }
-				}
-			}
-		}
-	}
-	return saved
-}
-
-@(private = "file")
-restore_delta_key_cases :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Key_Case) {
-	for s in saved { s.slot^ = s.orig; delete(s.raw, ov.allocator) }
-	delete(saved^)
-	saved^ = {}
 }
 
 @(private = "file")

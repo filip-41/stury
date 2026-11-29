@@ -1,15 +1,14 @@
 package engine
 
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 import "stury:lib/query"
 
 // Query contract router: combines frontend `query.Plan` (source demand, serial flags, hints 1/2/3),
 // format capabilities from the engine registry, input framing, and runtime options to choose
 // the deterministic execution route and record exact reasons for `--explain`.
 
-SPINE_PARALLEL_FROM :: build.PARALLEL_FROM
-RECORDS_PARALLEL_FROM :: min(build.PARALLEL_FROM, 1 << 17)
+SPINE_PARALLEL_FROM :: tape.PARALLEL_FROM
+RECORDS_PARALLEL_FROM :: tape.PARALLEL_RECORDS_FROM
 
 Route_Kind :: enum u8 {
 	Whole,
@@ -95,13 +94,7 @@ Decision :: struct {
 // Reports whether `dups` requires full container builds instead of partial scan / path reads.
 @(private)
 dups_needs_build :: proc "contextless" (entry: Format_Entry, dups: tape.Duplicates) -> bool {
-	if dups == .All {
-		return true
-	}
-	if dups == .Refuse {
-		return entry.format == nil || .Names_Ahead not_in entry.format.caps
-	}
-	return false
+	return !tape.path_dups(entry.format, {dups = dups})
 }
 
 // Selects the optimal execution `Route_Kind` and records structured reasons for `--explain`.

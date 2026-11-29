@@ -1,6 +1,7 @@
 package regex_tests
 
 import "core:mem/virtual"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
@@ -480,4 +481,124 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	testing.expect(t, !regex.in_property("Mark", 'a'))
 	testing.expect(t, regex.in_property("General_Category", 'a') == false)
 	testing.expect(t, !regex.in_property("NoSuchProperty", 'a'))
+}
+
+// Flat patterns with thousands of chained `.Call` and look-behind `.Backref`/`.Call` hops use iterative work stacks
+// and compile, match, or reject cleanly without stack overflow or leaks.
+@(test)
+test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	CHAIN :: 2500
+	buf: [16]byte
+
+	// 1. Valid 2,500-hop `.Call` chain: `(a)((?1))((?2))...((?2500))`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)")
+		for i in 1 ..= CHAIN {
+			strings.write_string(&b, "((?")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
+			strings.write_string(&b, "))")
+		}
+		pat := strings.to_string(b)
+		text := strings.repeat("a", CHAIN + 1, context.temp_allocator)
+		arena: virtual.Arena
+		alloc := growing(&arena)
+		defer virtual.arena_destroy(&arena)
+		re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
+		testing.expect_value(t, err, regex.Error{})
+		scratch := scratch_of(context.allocator)
+		defer regex.scratch_destroy(&scratch)
+		// Runtime call nesting exceeds Oniguruma's MAX_CALL_NEST (20), so search fails cleanly without error.
+		ok, serr := regex.search(&re, text, 0, nil, &scratch)
+		testing.expect(t, !ok && serr == {})
+	}
+
+	// 2. 2,500-hop cyclic `.Call` chain must report endless recursion cleanly.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		for i in 1 ..= CHAIN {
+			strings.write_string(&b, "((?")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i + 1), 10))
+			strings.write_string(&b, "))")
+		}
+		strings.write_string(&b, "((?1))")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "never ending recursion")
+	}
+
+	// 3. 2,500-hop nullable `.Call` chain preceding a recursive call exercises iterative `can_be_empty`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a?)")
+		for i in 1 ..= CHAIN {
+			strings.write_string(&b, "((?")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
+			strings.write_string(&b, "))")
+		}
+		strings.write_string(&b, "(?<r>(?")
+		strings.write_string(&b, strconv.write_int(buf[:], i64(CHAIN + 1), 10))
+		strings.write_string(&b, ")\\g<r>|b)")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "never ending recursion")
+	}
+
+	// 4. 2,500-hop `.Call` chain inside look-behind (`fixed_length`): fixed-length accepted, variable-length rejected.
+	for fixed in ([?]bool{true, false}) {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)" if fixed else "(a?)")
+		for i in 1 ..= CHAIN {
+			strings.write_string(&b, "((?")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
+			strings.write_string(&b, "))")
+		}
+		strings.write_string(&b, "(?<=(?")
+		strings.write_string(&b, strconv.write_int(buf[:], i64(CHAIN + 1), 10))
+		strings.write_string(&b, "))b")
+		pat := strings.to_string(b)
+		if fixed {
+			arena: virtual.Arena
+			alloc := growing(&arena)
+			defer virtual.arena_destroy(&arena)
+			re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
+			testing.expect_value(t, err, regex.Error{})
+			text := strings.concatenate({strings.repeat("a", CHAIN + 1, context.temp_allocator), "b"}, context.temp_allocator)
+			scratch := scratch_of(context.allocator)
+			defer regex.scratch_destroy(&scratch)
+			ok, serr := regex.search(&re, text, 0, nil, &scratch)
+			testing.expect(t, !ok && serr == {})
+		} else {
+			testing.expect_value(t, compile_message(pat, {}), "invalid pattern in look-behind")
+		}
+	}
+
+	// 5. 2,000-hop named `.Backref` chain inside look-behind (`fixed_length`): fixed-length accepted, variable rejected.
+	BACKREF_CHAIN :: 2000
+	for fixed in ([?]bool{true, false}) {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(?<g0>a)" if fixed else "(?<g0>a?)")
+		for i in 1 ..= BACKREF_CHAIN {
+			strings.write_string(&b, "(?<g")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
+			strings.write_string(&b, ">\\k<g")
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i - 1), 10))
+			strings.write_string(&b, ">)")
+		}
+		strings.write_string(&b, "(?<=\\k<g")
+		strings.write_string(&b, strconv.write_int(buf[:], i64(BACKREF_CHAIN), 10))
+		strings.write_string(&b, ">)b")
+		pat := strings.to_string(b)
+		if fixed {
+			arena: virtual.Arena
+			alloc := growing(&arena)
+			defer virtual.arena_destroy(&arena)
+			re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
+			testing.expect_value(t, err, regex.Error{})
+			text := strings.concatenate({strings.repeat("a", BACKREF_CHAIN + 1, context.temp_allocator), "b"}, context.temp_allocator)
+			scratch := scratch_of(context.allocator)
+			defer regex.scratch_destroy(&scratch)
+			ok, serr := regex.search(&re, text, 0, nil, &scratch)
+			testing.expect(t, ok && serr == {})
+		} else {
+			testing.expect_value(t, compile_message(pat, {}), "invalid pattern in look-behind")
+		}
+	}
 }

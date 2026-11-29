@@ -1,12 +1,11 @@
 #+private
 package regex
 
-// Runtime search-start prefiltering, Oniguruma's forward_search and anchor start bounds (regexec.c), and compile-time
-// head extraction (`first_bytes`, `literal_prefix`). The search tries only the starts these leave, so a hopeless search
-// fails at once where Oniguruma's does, and a start that Oniguruma tries runs into the retry limit as it does.
+// Runtime search-start prefiltering, Oniguruma's forward_search and anchor start bounds (regexec.c). Compile-time head
+// extraction (`first_bytes`, `literal_prefix`) and search optimization live in optimize.odin. The search tries only the
+// starts these leave, so a hopeless search fails at once where Oniguruma's does, and a start that Oniguruma tries runs
+// into the retry limit as it does.
 
-import "core:strings"
-import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
@@ -96,6 +95,27 @@ scan_to_head_byte :: #force_no_inline proc(h: ^Search_Opt, s: string, from: int)
 	return at
 }
 
+// Returns the index of the first occurrence of `needle` in `haystack`, or -1.
+// For a 1-byte needle, tests the first `NEAR` bytes before invoking the 64-byte SIMD scan,
+// matching `next_head_byte` so dense single-byte prefixes avoid SIMD setup overhead.
+skip_exact :: #force_no_inline proc "contextless" (haystack, needle: string) -> int {
+	if len(needle) == 1 {
+		c := needle[0]
+		near := min(NEAR, len(haystack))
+		for j := 0; j < near; j += 1 {
+			if haystack[j] == c {
+				return j
+			}
+		}
+		if near == len(haystack) {
+			return -1
+		}
+		k := kernel.index_byte(transmute([]u8)haystack[near:], c)
+		return near + k if k >= 0 else -1
+	}
+	return kernel.index_bytes(transmute([]u8)haystack, transmute([]u8)needle)
+}
+
 // Computes the starts onig_search tries from `start`: `first` to `last`. `limit` is how far a string or map that the
 // optimizer finds may reach. `high` is the last start of the first window, or -1 when the windows are found one at a
 // time with `next_window`. Returns ok false when no start can match. Kept out of line so that the matcher inlined into
@@ -151,8 +171,11 @@ next_window :: #force_no_inline proc(o: ^Search_Opt, s: string, at, limit: int, 
 		return -1
 	}
 	if o.kind == .Exact {
+		if len(o.exact) == 0 {
+			return at
+		}
 		end := limit + min(len(s) - limit, len(o.exact) - 1)
-		k := strings.index(s[p:end], o.exact)
+		k := skip_exact(s[p:end], o.exact)
 		if k < 0 {
 			return -1
 		}
@@ -202,127 +225,3 @@ end_bounds :: proc(o: ^Search_Opt, s: string, start: int) -> (first, last: int) 
 	}
 	return
 }
-
-// Adds to `set` every byte a match of `n` can start with. `ok` is false when that is not known, and `empty` is true
-// when `n` can match without a byte, so what follows it starts the match too.
-first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
-	add_rune :: proc(set: ^[4]u64, r: rune) {
-		if !utf8.valid_rune(r) {
-			return
-		}
-		buf, _ := utf8.encode_rune(r)
-		add_bit(set[:], int(buf[0]))
-		if r >= 0x80 && r < 0xC0 { // a search that starts inside a character reads the byte r itself
-			add_bit(set[:], int(r))
-		}
-	}
-	switch n.kind {
-	case .Empty, .Assert, .Keep:
-		return true, true
-	case .Char:
-		add_rune(set, n.r)
-		if n.fold {
-			for x := fold_next(n.r); x != n.r; x = fold_next(x) {
-				add_rune(set, x)
-			}
-		}
-		return false, true
-	case .Str:
-		add_rune(set, n.r)
-		return false, true
-	case .Any:
-		if n.dotall {
-			return false, false
-		}
-		set[0] |= ~u64(1 << '\n')
-		set[1], set[2], set[3] = max(u64), max(u64), max(u64)
-		return false, true
-	case .Class:
-		set[0] |= n.class.ascii[0] // filled when the class was emitted
-		set[1] |= n.class.ascii[1]
-		if !ascii_only(n.class) || folds_out_of_ascii(n.class) {
-			set[2], set[3] = max(u64), max(u64)
-		}
-		return false, true
-	case .Linebreak:
-		for b in ([]byte{'\n', '\v', '\f', '\r', 0xC2, 0xE2}) {
-			add_bit(set[:], int(b))
-		}
-		return false, true
-	case .Cat:
-		for k in n.kids {
-			empty, ok = first_bytes(k, set)
-			if !ok || !empty {
-				return
-			}
-		}
-		return true, true
-	case .Alt:
-		for k in n.kids {
-			e, o := first_bytes(k, set)
-			if !o {
-				return false, false
-			}
-			empty ||= e
-		}
-		return empty, true
-	case .Group:
-		return first_bytes(n.kids[0], set)
-	case .Repeat:
-		if n.max == 0 {
-			return true, true
-		}
-		empty, ok = first_bytes(n.kids[0], set)
-		return empty || n.min == 0, ok
-	case .Look:
-		if n.look == .Atomic {
-			return first_bytes(n.kids[0], set)
-		}
-		if n.look == .Ahead {
-			if e, o := first_bytes(n.kids[0], set); o && !e {
-				return false, true // the match starts where the look-ahead's does
-			}
-		}
-		return true, true // consumes no bytes, so what follows starts the match
-	case .Backref, .Cond, .Grapheme, .Call, .Absent:
-	}
-	return false, false
-}
-
-// Appends to `out` the literal every match of `n` starts with. Returns whether `n` is wholly that literal.
-literal_prefix :: proc(n: ^Node, out: ^[dynamic]byte) -> bool {
-	#partial switch n.kind {
-	case .Char, .Str:
-		if !literal(n) {
-			return false
-		}
-		buf: [4]byte
-		append(out, literal_text(n, &buf))
-		return true
-	case .Cat:
-		for k in n.kids {
-			if !literal_prefix(k, out) {
-				return false
-			}
-		}
-		return true
-	case .Group:
-		return literal_prefix(n.kids[0], out)
-	case .Repeat:
-		// A counted literal is searched as the text it spells, so that a long run does not retry at each start.
-		one: [dynamic]byte
-		defer delete(one)
-		if n.min == 0 || !literal_prefix(n.kids[0], &one) || len(one) == 0 || len(one) > PREFIX_MAXLEN / n.min {
-			return false
-		}
-		for _ in 0 ..< n.min {
-			append(out, ..one[:])
-		}
-		return n.max == n.min
-	}
-	return false
-}
-
-// The most bytes of a literal prefix built from a counted repeat.
-@(private = "file")
-PREFIX_MAXLEN :: 1 << 16

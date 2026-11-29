@@ -124,18 +124,9 @@ decode_epoch_time :: proc "contextless" (n: spell.Number) -> (t: time.Time, kind
 
 @(private)
 format_rfc3339_utc :: proc(t: time.Time, buf: ^[40]u8) -> (s: string, ok: bool) {
-	y, mo, d := time.date(t); if y < 0 || y > 9999 { return "", false }
-	h, mi, sec := time.clock_from_time(t)
-	ns := t._nsec % 1_000_000_000; if ns < 0 { ns += 1_000_000_000 }
-	put :: proc "contextless" (dst: []u8, pos: ^int, val, width: int, sep := u8(0)) {
-		v := val; for k := width - 1; k >= 0; k -= 1 { dst[pos^ + k] = '0' + u8(v % 10); v /= 10 }
-		pos^ += width; if sep != 0 { dst[pos^] = sep; pos^ += 1 }
-	}
-	n := 0
-	put(buf[:], &n, y, 4, '-'); put(buf[:], &n, int(mo), 2, '-'); put(buf[:], &n, d, 2, 'T')
-	put(buf[:], &n, h, 2, ':'); put(buf[:], &n, mi, 2, ':'); put(buf[:], &n, sec, 2)
-	if ns > 0 { buf[n] = '.'; n += 1; fs := n; put(buf[:], &n, int(ns), 9); for n > fs && buf[n - 1] == '0' { n -= 1 } }
-	buf[n] = 'Z'; return string(buf[:n + 1]), true
+	n, fok := spell.put_rfc3339_utc(buf[:], t._nsec)
+	if !fok { return "", false }
+	return string(buf[:n]), true
 }
 
 @(private)

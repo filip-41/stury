@@ -5,7 +5,6 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // The walk of a CBOR data item (RFC 8949). One loop reads the item and every item inside it, judges each byte it reads
 // and gives tokens to the hook. A tag is a fact before its content, and tags 2 to 5 are folded into the one number they
@@ -300,7 +299,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 		when .Skips in C {
 			if passing && CLASS[b] != .Tag {
 				passing = false
-				r := judge_item(w, i, d, 0, 0, hs)
+				r := judge_item(w, i, d, 0, 0)
 				if u8(r) != 0 {
 					return nested(w, r, .Pass, i, d, top)
 				}
@@ -637,7 +636,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	if len(src) == 0 {
 		return 0, tape.Fault{rules = &RULES, kind = .Truncated, detail = u8(Detail.No_Item)}, false
 	}
-	r, took, _ := walk_item(src, 0, S, LAX, opts, build.read_depth(opts), steps_of(opts), h, regs, allocator, ctx, on)
+	r, took, _ := walk_item(src, 0, S, LAX, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, on)
 	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
 		r = fault(u64(r) >> 16, .Bad_Char, .Trailing)
 	}
@@ -645,14 +644,8 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	return at, e, took
 }
 
-// The walk's count of `Budget.steps`, one more than the containers it may open.
-@(private)
-steps_of :: #force_inline proc "contextless" (opts: Options) -> u64 {
-	return opts.budget.steps + 1 if opts.budget.steps != 0 && opts.budget.steps < max(u64) else max(u64)
-}
-
 // The result of walking the item at `lo` of `src` within `limit` levels and, with `LAX`, the count `steps` of
-// `steps_of`, with the walk's levels in `allocator` past its frame, called in context `ctx`, whether it took a rule of
+// `tape.read_steps`, with the walk's levels in `allocator` past its frame, called in context `ctx`, whether it took a rule of
 // `opts.tolerate`, and the steps it leaves. A hook with `.Walk` is given the walk, which its replays borrow. Its offset
 // is where the item ends, unless the walk stopped or faulted.
 @(private)

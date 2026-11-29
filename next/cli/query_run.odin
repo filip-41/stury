@@ -189,7 +189,8 @@ Query_Worker :: struct {
 	globals:      []query.Value,
 	scratch:      [dynamic]u8,
 	where_sb:     strings.Builder,
-	tw:           ^engine.Write_Table_Writer,
+	tw:           ^engine.Dsv_Writer,
+	tw_alloc:     runtime.Allocator,
 	rtw:          ^Render_Table_Writer,
 	file_name:    string,
 	err_msg:      string,
@@ -755,8 +756,8 @@ free_query_worker :: proc(w: ^Query_Worker) {
 	if w.err_msg != "" { delete(w.err_msg, a) }
 	if w.halt_msg != "" { delete(w.halt_msg, a) }
 	if w.tw != nil {
-		ta := w.tw.allocator if w.tw.allocator.procedure != nil else a
-		engine.table_writer_drop(w.tw)
+		ta := w.tw_alloc if w.tw_alloc.procedure != nil else a
+		engine.dsv_writer_drop(w.tw)
 		free(w.tw, ta)
 	}
 	if w.rtw != nil {
@@ -791,7 +792,7 @@ acquire_worker :: proc(sh: ^Shared_Query_State) -> (^Query_Worker, bool) {
 release_worker :: proc(sh: ^Shared_Query_State, w: ^Query_Worker) {
 	if w == nil { return }
 	reset_worker_errs(w)
-	w.file_name, w.hook_ctx.file_path, w.tw, w.rtw = "", "", nil, nil
+	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.rtw = "", "", nil, {}, nil
 	sync.mutex_guard(&sh.pool_lock)
 	append(&sh.free_workers, w)
 }
@@ -885,8 +886,8 @@ emit_rendered_value :: proc(
 				return .Write_Error
 			}
 		}
-		if !write_table_row(&w.h, v, w.tw) {
-			err := w.tw.err if w.tw.err != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
+		if ok, werr := write_table_row(&w.h, v, w.tw); !ok {
+			err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
 			if ioe, is_io := err.(io.Error); is_io {
 				sh.osink.failed, sh.osink.io_err = true, ioe
 				return .Stopped
@@ -928,8 +929,8 @@ emit_rendered_value :: proc(
 		ew := Emit_Writer{emit = emit}
 		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.scratch, emit_writer_io(&ew), int(sh.budget.depth), w.alloc)
 		if !ok {
-			if w.h.tainted { return .Tainted }
-			if ew.stopped { return .Stopped }
+			if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
+			if ew.stopped { delete(emsg, w.alloc); return .Stopped }
 			w.err_msg = emsg
 			return .Write_Error
 		}
@@ -1034,8 +1035,8 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 @(private = "file")
 finish_direct_tab_if_active :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, was_unwritten: bool, ee: ^engine.Exec_Error) {
 	if sh.direct_tab_active && cur_w == sh.serial_worker && cur_w.tw != nil {
-		tcode := finish_tab_writer(cur_w.tw, sh.osink, sh.stderr_w, cur_w.alloc)
-		cur_w.tw = nil
+		tcode := finish_tab_writer(cur_w.tw, cur_w.tw_alloc, sh.osink, sh.stderr_w, cur_w.alloc)
+		cur_w.tw, cur_w.tw_alloc = nil, {}
 		if tcode != EXIT_OK && (ee^ == .None || ee^ == .Stopped) {
 			ee^ = .Stopped if sh.osink.failed else .Write_Error
 		} else if was_unwritten && sh.osink.total_written > sh.direct_tab_bytes && !sh.o.dsv_out.no_header {
@@ -1232,11 +1233,11 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 
 	w, ok := acquire_worker(sh)
 	if !ok { return .No_Memory }
-	defer { w.tw, w.rtw = nil, nil; release_worker(sh, w) }
+	defer { w.tw, w.tw_alloc, w.rtw = nil, {}, nil; release_worker(sh, w) }
 	w.file_name, w.hook_ctx.file_path = pw.file_name, pw.file_name
 	w.h.keep_origins, w.h.tainted = sh.where_mode, false
 	query.clear_error(&w.h)
-	w.tw, w.rtw = pw.tw, pw.rtw
+	w.tw, w.tw_alloc, w.rtw = pw.tw, pw.tw_alloc, pw.rtw
 
 	tail_run: jq.Run
 	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, steps = int(sh.budget.steps))
@@ -1633,18 +1634,14 @@ direct_tab_nl_emit :: proc(d: rawptr, b: []u8) -> bool {
 @(private = "file")
 ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator, force_no_header := false) -> bool {
 	if !cfg.to_tabular || w.tw != nil { return true }
-	e, ok := engine.entry_of_spec(o.to_spec)
-	if !ok || !e.tabular { return false }
 	dopts := o.dsv_out
 	if force_no_header { dopts.no_header = true }
-	if dopts.delimiter == 0 { dopts.delimiter = '\t' if e.id == .Tsv else ',' }
-	tw := new(engine.Write_Table_Writer, alloc)
-	cells := engine.Write_Cells.Quoted if e.id == .Csv else (.Escaped if e.id == .Tsv else .Bare)
-	if engine.table_writer_start(tw, e.format, cells, dopts, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header}, out_stream_writer(osink), alloc) != nil {
+	tw := new(engine.Dsv_Writer, alloc)
+	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, format = dopts}, out_stream_writer(osink), alloc) != nil {
 		free(tw, alloc)
 		return false
 	}
-	w.tw = tw
+	w.tw, w.tw_alloc = tw, alloc
 	return true
 }
 
@@ -1674,10 +1671,10 @@ report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stder
 }
 
 @(private = "file")
-finish_tab_writer :: proc(tw: ^engine.Write_Table_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+finish_tab_writer :: proc(tw: ^engine.Dsv_Writer, tw_alloc: runtime.Allocator, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	if tw == nil { return EXIT_OK }
-	ta := tw.allocator if tw.allocator.procedure != nil else alloc
-	_, err := engine.table_writer_end(tw)
+	ta := tw_alloc if tw_alloc.procedure != nil else alloc
+	_, err := engine.dsv_writer_end(tw)
 	free(tw, ta)
 	return report_writer_end_err(err, osink, stderr_w, alloc)
 }
@@ -1686,8 +1683,8 @@ finish_tab_writer :: proc(tw: ^engine.Write_Table_Writer, osink: ^Out_Stream, st
 finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, flush_render := true) -> int {
 	code := EXIT_OK
 	if w.tw != nil {
-		code = finish_tab_writer(w.tw, osink, stderr_w, alloc)
-		w.tw = nil
+		code = finish_tab_writer(w.tw, w.tw_alloc, osink, stderr_w, alloc)
+		w.tw, w.tw_alloc = nil, {}
 	}
 	if w.rtw != nil {
 		ra := w.rtw.allocator if w.rtw.allocator.procedure != nil else alloc
@@ -1827,13 +1824,13 @@ exec_query_on_bytes :: proc(
 		worker.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
 	}
 	dec, eff_fr := decide_file_route(o, cfg, plan, sp, fr, len(b), runner, 1, sh.each_prog != nil, sh.pred_prog != nil, stderr_w, alloc, total_files = total_files)
-	if dec.kind == .Projection_Direct && cfg.to_tabular && worker.tw != nil && worker.tw.stream.headed {
+	if dec.kind == .Projection_Direct && cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw) {
 		fallback_non_direct_route(&dec, o, cfg, plan, runner, len(b))
 	}
 
 	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, worker: ^Query_Worker) -> engine.Decision {
 		d := engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, sp, runner, 1, nbytes))
-		if d.kind == .Projection_Direct && (projection_direct_blocked(o, cfg, total_files) || (cfg.to_tabular && worker.tw != nil && worker.tw.stream.headed)) {
+		if d.kind == .Projection_Direct && (projection_direct_blocked(o, cfg, total_files) || (cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw))) {
 			fallback_non_direct_route(&d, o, cfg, plan, runner, nbytes)
 		}
 		return d
@@ -1854,9 +1851,9 @@ exec_query_on_bytes :: proc(
 	}
 
 	use_direct := dec.kind == .Projection_Direct
-	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !worker.tw.stream.headed {
-		_ = finish_tab_writer(worker.tw, osink, stderr_w, alloc)
-		worker.tw = nil
+	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !engine.dsv_writer_headed(worker.tw) {
+		_ = finish_tab_writer(worker.tw, worker.tw_alloc, osink, stderr_w, alloc)
+		worker.tw, worker.tw_alloc = nil, {}
 	}
 	if !use_direct && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return {err = .Write_Error}, EXIT_OK

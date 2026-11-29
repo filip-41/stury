@@ -14,7 +14,7 @@ READ_STACK :: 48 * 1024
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Yaml_1_2:   return validate_as(src, .Yaml_1_2, true, opts, allocator) if lax else validate_as(src, .Yaml_1_2, false, opts, allocator)
 	case .Yaml_Merge: return validate_as(src, .Yaml_Merge, true, opts, allocator) if lax else validate_as(src, .Yaml_Merge, false, opts, allocator)
@@ -25,7 +25,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Yaml_1_2:
 		if lax { return build_as(src, .Yaml_1_2, true, opts, allocator) }
@@ -40,7 +40,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{},
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Yaml_1_2:
 		if lax { return find_as(src, path, .Yaml_1_2, true, read, opts, allocator) }
@@ -55,7 +55,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Yaml_1_2, 
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Yaml_1_2:
 		if lax { return scan_as(src, demand, .Yaml_1_2, true, read, opts, allocator) }
@@ -119,7 +119,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 
 @(private)
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
-	when LAX { if opts.pieces != nil && build.path_dups(&FORMATS[S], opts) { return scan_pieces(src, demand, S, read, opts, caller) } }
+	when LAX { if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) { return scan_pieces(src, demand, S, read, opts, caller) } }
 	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
@@ -128,7 +128,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 
 @(private)
 find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX { if opts.pieces != nil && build.path_dups(&FORMATS[S], opts) { return find_pieces(src, path, S, read, opts, caller) } }
+	when LAX { if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) { return find_pieces(src, path, S, read, opts, caller) } }
 	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_key_skip_hook)
 	}

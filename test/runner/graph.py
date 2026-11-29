@@ -21,6 +21,20 @@ COMMENT_RE = re.compile(
     re.DOTALL,
 )
 ARCHES = frozenset({"amd64", "arm64", "riscv64", "i386", "arm32", "wasm32", "wasm64p32"})
+OSES = frozenset({"linux", "darwin", "windows", "freebsd", "openbsd", "netbsd", "freestanding", "wasi", "js"})
+
+_COLD_ESTIMATES: tuple[tuple[str, float], ...] = (
+    ("test:address:", 120.0),
+    ("test:thread:", 120.0),
+    ("x86:", 60.0),
+    ("test:", 40.0),
+    ("deep:", 30.0),
+    ("tiers:", 25.0),
+    ("wasm:", 5.0),
+    ("check:bench/", 2.0),
+    ("layers+deadlines", 1.0),
+    ("check:", 0.5),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,8 +130,8 @@ def strip_comments(text: str) -> str:
     return "\n".join(line.rstrip() for line in kept.splitlines() if line.strip())
 
 
-def builds_for(text: str, arch: str) -> bool:
-    """Reports whether a file's header `#+build` directives include `arch`."""
+def builds_for(text: str, arch: str, os_name: str | None = None) -> bool:
+    """Reports whether a file's header `#+build` directives include `arch` (and `os_name`, if given)."""
     header = text.split("\npackage ", 1)[0]
     for line in BUILD_TAG_RE.findall(header):
         admitted = False
@@ -127,6 +141,8 @@ def builds_for(text: str, arch: str) -> bool:
                 negated = tag.startswith("!")
                 name = tag.lstrip("!")
                 if name in ARCHES and (name == arch) == negated:
+                    holds = False
+                elif os_name is not None and name in OSES and (name == os_name) == negated:
                     holds = False
             admitted = admitted or holds
         if not admitted:
@@ -142,14 +158,30 @@ def target_arch(target: str) -> str:
     return "amd64"
 
 
+def target_os(target: str) -> str:
+    """Extracts the Odin OS name from a target triple like `linux_amd64` or `freestanding_wasm32`."""
+    for o in ("freestanding", "windows", "darwin", "linux", "freebsd", "openbsd", "netbsd", "wasi", "js"):
+        if target == o or target.startswith(o + "_"):
+            return o
+    return "linux"
+
+
 @functools.lru_cache(maxsize=None)
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
 @functools.lru_cache(maxsize=None)
-def _stripped_text(path: Path) -> str:
+def _read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+@functools.lru_cache(maxsize=None)
+def stripped_text(path: Path) -> str:
     return strip_comments(_read_text(path))
+
+
+_stripped_text = stripped_text
 
 
 def runner_identity() -> str:
@@ -206,44 +238,54 @@ def hash_packages(
     arches: tuple[str, ...],
     extra: str,
     *,
+    oses: tuple[str, ...] = (),
     all_files: bool = False,
     root: Path = REPO_ROOT,
 ) -> str:
-    """Hashes transitive `stury:` imports, `#load` files, and `extra` config for `roots` under `arches`."""
+    """Hashes transitive `stury:`/`bench:` imports, `#load` files, and `extra` config for `roots`."""
     seen_pkgs: set[str] = set()
     queue = list(roots)
     files: dict[str, bytes] = {}
     arch_set = set(arches)
+    os_list: tuple[str | None, ...] = oses if oses else (None,)
 
     while queue:
         pkg = queue.pop()
         if pkg in seen_pkgs:
             continue
         seen_pkgs.add(pkg)
-        pkg_dir = root / pkg
-        if not pkg_dir.is_dir():
+        pkg_path = root / pkg
+        if pkg_path.is_file():
+            odin_files = [pkg_path]
+        elif pkg_path.is_dir():
+            odin_files = sorted(pkg_path.glob("*.odin"))
+        else:
             continue
-        for odin_file in sorted(pkg_dir.glob("*.odin")):
+        for odin_file in odin_files:
             raw = _read_text(odin_file)
-            if not all_files and not any(builds_for(raw, a) for a in arch_set):
+            if not all_files and not any(builds_for(raw, a, o) for a in arch_set for o in os_list):
                 continue
             rel = odin_file.relative_to(root).as_posix()
-            stripped = _stripped_text(odin_file)
+            stripped = stripped_text(odin_file)
             files[rel] = stripped.encode("utf-8")
             for m in IMPORT_RE.finditer(stripped):
                 imp = m.group(1)
                 if imp.startswith("stury:"):
                     dst = imp[len("stury:"):]
-                    if dst not in seen_pkgs:
-                        queue.append(dst)
+                elif imp.startswith("bench:"):
+                    dst = "bench/" + imp[len("bench:"):]
+                else:
+                    continue
+                if dst not in seen_pkgs:
+                    queue.append(dst)
             for m in LOAD_RE.finditer(stripped):
                 loaded = (odin_file.parent / m.group(1)).resolve()
                 if loaded.is_file():
-                    files[_rel_load_key(loaded, root)] = loaded.read_bytes()
+                    files[_rel_load_key(loaded, root)] = _read_bytes(loaded)
                 elif loaded.is_dir():
                     for f in sorted(loaded.rglob("*")):
                         if f.is_file():
-                            files[_rel_load_key(f, root)] = f.read_bytes()
+                            files[_rel_load_key(f, root)] = _read_bytes(f)
 
     h = hashlib.sha256()
     h.update(extra.encode("utf-8"))
@@ -328,8 +370,16 @@ class StampStore:
             pass
         self.timings[name] = round(seconds, 3)
 
+    def has_timing(self, name: str) -> bool:
+        return name in self.timings
+
     def expected_seconds(self, name: str) -> float:
-        return self.timings.get(name, 1e6)
+        if name in self.timings:
+            return self.timings[name]
+        for prefix, estimate in _COLD_ESTIMATES:
+            if name.startswith(prefix):
+                return estimate
+        return 10.0
 
     def clear(self) -> None:
         for p in self.dir.glob("*.stamp"):

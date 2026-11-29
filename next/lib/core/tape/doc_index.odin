@@ -196,23 +196,9 @@ small_repeats_flat_body :: #force_inline proc "contextless" (doc: ^Document, at:
 	for i in 0 ..< count {
 		kp := &base[2 * i]
 		key_lo := kp.lo
-		key_n: u32
-		when ODIN_ENDIAN == .Little {
-			hdr := (^u64)(uintptr(kp) + 8)^
-			kind_dec := hdr & 0x0001_00FF_0000_0000
-			if intrinsics.expect(kind_dec != (u64(Kind.String) << 32), false) {
-				if kind_dec != (u64(Kind.Plain) << 32) {
-					return small_repeats_slow(doc, at)
-				}
-			}
-			key_n = u32(hdr)
-		} else {
-			t := kp^
-			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-				key_n = t.n
-			} else {
-				return small_repeats_slow(doc, at)
-			}
+		key_n, plain := plain_key_len(kp)
+		if intrinsics.expect(!plain, false) {
+			return small_repeats_slow(doc, at)
 		}
 		if intrinsics.expect(key_n == 0, false) {
 			return small_repeats_flat_check(doc, at, i, mask)
@@ -236,23 +222,9 @@ small_repeats_flat_check :: #force_no_inline proc "contextless" (doc: ^Document,
 	mask := init_mask
 	for i := start_i; i < count; i += 1 {
 		kp := &base[2 * i]
-		key_n: u32
-		when ODIN_ENDIAN == .Little {
-			hdr := (^u64)(uintptr(kp) + 8)^
-			kind_dec := hdr & 0x0001_00FF_0000_0000
-			if intrinsics.expect(kind_dec != (u64(Kind.String) << 32), false) {
-				if kind_dec != (u64(Kind.Plain) << 32) {
-					return small_repeats_slow(doc, at)
-				}
-			}
-			key_n = u32(hdr)
-		} else {
-			t := kp^
-			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-				key_n = t.n
-			} else {
-				return small_repeats_slow(doc, at)
-			}
+		key_n, plain := plain_key_len(kp)
+		if intrinsics.expect(!plain, false) {
+			return small_repeats_slow(doc, at)
 		}
 		key_lo := kp.lo
 		fb := u32(src[key_lo]) if key_n > 0 else 0
@@ -285,23 +257,9 @@ small_repeats_nested :: #force_no_inline proc "contextless" (doc: ^Document, at:
 	end := at + Node_Index(nodes[at].n)
 	for k := at + 1; k < end; {
 		kp := &nodes[k]
-		key_n: u32
-		when ODIN_ENDIAN == .Little {
-			hdr := (^u64)(uintptr(kp) + 8)^
-			kind_dec := hdr & 0x0001_00FF_0000_0000
-			if intrinsics.expect(kind_dec != (u64(Kind.String) << 32), false) {
-				if kind_dec != (u64(Kind.Plain) << 32) {
-					return small_repeats_slow(doc, at)
-				}
-			}
-			key_n = u32(hdr)
-		} else {
-			t := kp^
-			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-				key_n = t.n
-			} else {
-				return small_repeats_slow(doc, at)
-			}
+		key_n, plain := plain_key_len(kp)
+		if intrinsics.expect(!plain, false) {
+			return small_repeats_slow(doc, at)
 		}
 		key_lo := kp.lo
 		fb := u32(src[key_lo]) if key_n > 0 else 0
@@ -440,9 +398,8 @@ object_entry :: proc(r: Reader, at: Node_Index, count: int) -> (e: ^Index_Entry,
 		return nil, false
 	}
 	total := slots_bytes + count * size_of(Distinct_Member)
-	raw, err := runtime.mem_alloc_non_zeroed(total, align_of(Key_Slot), x.allocator)
-	if err != nil || len(raw) < total || raw_data(raw) == nil {
-		runtime.mem_free_bytes(raw, x.allocator)
+	raw, err := alloc_exact(total, align_of(Key_Slot), x.allocator)
+	if err != nil {
 		return nil, false
 	}
 	base := raw_data(raw)
@@ -483,30 +440,15 @@ index_member :: #force_inline proc "contextless" (doc: ^Document, e: ^Index_Entr
 		if s.hash == h {
 			m := members[s.entry - 1]
 			kp := &nodes[m.key]
-			when ODIN_ENDIAN == .Little {
-				#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
-				hdr := (^u64)(uintptr(kp) + 8)^
-				if intrinsics.expect(((u32(hdr >> 32) - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
-					return index_member_slow(doc, e, name, dups)
+			key_n, plain := plain_key_len(kp)
+			if intrinsics.expect(!plain, false) {
+				return index_member_slow(doc, e, name, dups)
+			}
+			if int(key_n) == name_len && raw_key_eq_short(src[kp.lo:], name_p, name_len) {
+				if intrinsics.expect(m.first == m.last, true) {
+					return m.first, .Found
 				}
-				if int(u32(hdr)) == name_len && raw_key_eq_short(src[kp.lo:], name_p, name_len) {
-					if intrinsics.expect(m.first == m.last, true) {
-						return m.first, .Found
-					}
-					return m.first if read_dups(doc.format, dups) != .Last else m.last, .Found
-				}
-			} else {
-				t := kp^
-				if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-					if int(t.n) == name_len && raw_key_eq_short(src[t.lo:], name_p, name_len) {
-						if intrinsics.expect(m.first == m.last, true) {
-							return m.first, .Found
-						}
-						return m.first if read_dups(doc.format, dups) != .Last else m.last, .Found
-					}
-				} else {
-					return index_member_slow(doc, e, name, dups)
-				}
+				return m.first if read_dups(doc.format, dups) != .Last else m.last, .Found
 			}
 		}
 	}
@@ -553,21 +495,7 @@ distinct_keys :: proc "contextless" (doc: ^Document, at: Node_Index, members: []
 		value := k + 1
 		kp := &nodes[k]
 		h: u32
-		plain: bool
-		key_n: u32
-		key_kind: u8
-		when ODIN_ENDIAN == .Little {
-			#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
-			hdr := (^u64)(uintptr(kp) + 8)^
-			plain = ((u32(hdr >> 32) - u32(Kind.String)) & 0x0001_00FE) == 0
-			key_n = u32(hdr)
-			key_kind = u8(hdr >> 32)
-		} else {
-			t := kp^
-			plain = u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0
-			key_n = t.n
-			key_kind = u8(t.kind)
-		}
+		key_n, key_kind, plain := plain_key_hdr(kp)
 		if intrinsics.expect(plain, true) {
 			h = text_hash(src[kp.lo:][:key_n])
 		} else {
@@ -592,20 +520,7 @@ distinct_keys :: proc "contextless" (doc: ^Document, at: Node_Index, members: []
 				ep := &nodes[key]
 				same := false
 				if intrinsics.expect(plain && key_n <= 16, true) {
-					eplain: bool
-					ekey_n: u32
-					ekey_kind: u8
-					when ODIN_ENDIAN == .Little {
-						ehdr := (^u64)(uintptr(ep) + 8)^
-						eplain = ((u32(ehdr >> 32) - u32(Kind.String)) & 0x0001_00FE) == 0
-						ekey_n = u32(ehdr)
-						ekey_kind = u8(ehdr >> 32)
-					} else {
-						et := ep^
-						eplain = u8(et.kind) - u8(Kind.String) <= 1 && et.spelling & SPELLING_DECODE == 0
-						ekey_n = et.n
-						ekey_kind = u8(et.kind)
-					}
+					ekey_n, ekey_kind, eplain := plain_key_hdr(ep)
 					if intrinsics.expect(eplain, true) {
 						if ekey_n == key_n && raw_key_eq_short(src[ep.lo:], src[kp.lo:], int(key_n)) {
 							if ekey_kind == key_kind {
@@ -800,13 +715,24 @@ table_size :: #force_inline proc "contextless" (count: int) -> int {
 	return int(size)
 }
 
+// Allocates at least `size` non-zeroed bytes aligned to `align`, treating a nil or short block as `.Out_Of_Memory`.
+@(private, require_results)
+alloc_exact :: proc(size, align: int, allocator: runtime.Allocator) -> ([]u8, runtime.Allocator_Error) {
+	raw, err := runtime.mem_alloc_non_zeroed(size, align, allocator)
+	if err != nil || len(raw) < size || size > 0 && raw_data(raw) == nil {
+		runtime.mem_free_bytes(raw, allocator)
+		return nil, err if err != nil else .Out_Of_Memory
+	}
+	return raw, nil
+}
+
 // Allocates a zeroed slice of `n` elements of `T` in `allocator`, treating a nil or short allocation as `.Out_Of_Memory`.
-@(private = "file")
+@(private, require_results)
 alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
 	s, err := make([]T, n, allocator)
-	if err == nil && (len(s) < n || n > 0 && raw_data(s) == nil) {
+	if err != nil || len(s) < n || n > 0 && raw_data(s) == nil {
 		delete(s, allocator)
-		return nil, .Out_Of_Memory
+		return nil, err if err != nil else .Out_Of_Memory
 	}
-	return s, err
+	return s, nil
 }

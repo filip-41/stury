@@ -328,3 +328,103 @@ rows_written_in_pieces_are_the_same_text :: proc(t: ^testing.T) {
 		testing.expectf(t, werr == nil && string(c.taken[:]) == string(want), "pieces of %d: %v", limit, werr)
 	}
 }
+
+@(test)
+bare_quote_csv_writes_valid_quoted_csv :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "a,b\nfoo\"bar,2\n"
+	doc, err := dsv.build(transmute([]u8)src, .Csv, {tolerate = {.Bare_Quote}})
+	defer dsv.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	out, _, werr := dsv.write(&doc, .Csv)
+	defer delete(out)
+	testing.expectf(t, werr == nil && string(out) == "a,b\n\"foo\"\"bar\",2\n", "%v %q", werr, out)
+	testing.expect_value(t, dsv.validate(out, .Csv), nil)
+	back, berr := dsv.build(out, .Csv)
+	defer dsv.destroy(&back)
+	testing.expect_value(t, berr, nil)
+	testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {}, "bare_quote")
+}
+
+@(test)
+sorted_typed_first_cell_matching_comment_is_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "b,a\n2,10\n"
+	d := dsv.Dsv_Options{infer = true, comment = '1'}
+	doc, err := dsv.build(transmute([]u8)src, .Csv, {format = d})
+	defer dsv.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	out, _, werr := dsv.write(&doc, .Csv, {sort_keys = true})
+	defer delete(out)
+	r, refused := werr.(write.Refused)
+	testing.expectf(t, refused && r.why == .No_Spelling, "expected No_Spelling refusal, got %v (%q)", werr, out)
+}
+
+@(test)
+grow_header_lines_refusal_node_matches_streaming :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	run :: proc(grow: bool) -> write.Error {
+		w: dsv.Writer
+		if err := dsv.writer_start(&w, .Csv, {framing = .Lines, grow_header = grow}); err != nil {
+			return err
+		}
+		for src in ([?]string{`{"a":1}`, `{"a":[2]}`}) {
+			doc, _ := json.build(transmute([]u8)src)
+			defer json.destroy(&doc)
+			if err := dsv.put(&w, &doc); err != nil {
+				dsv.writer_drop(&w)
+				return err
+			}
+		}
+		out, err := dsv.writer_end(&w)
+		delete(out)
+		return err
+	}
+	stream_err := run(false)
+	grow_err := run(true)
+	r_stream, ok_s := stream_err.(write.Refused)
+	r_grow, ok_g := grow_err.(write.Refused)
+	testing.expectf(t, ok_s && ok_g && r_stream == r_grow, "stream=%v grow=%v", stream_err, grow_err)
+}
+
+@(test)
+stream_batch_boundary_scalars_to_cells_refuses_not_a_table :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sink := strings.builder_make()
+	defer strings.builder_destroy(&sink)
+	w: dsv.Writer
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines}, strings.to_writer(&sink)), nil)
+	// Exceed BATCH_NODES (8192) with scalar rows so batch 1 flushes with shape `.Scalars`.
+	for _ in 0 ..< 8200 {
+		testing.expect_value(t, dsv.token(&w, .Number, "1"), nil)
+	}
+	testing.expect_value(t, dsv.token(&w, .Array), nil)
+	testing.expect_value(t, dsv.token(&w, .Number, "1"), nil)
+	testing.expect_value(t, dsv.token(&w, .Number, "2"), nil)
+	testing.expect_value(t, dsv.token(&w, .Close), nil)
+	_, err := dsv.writer_end(&w)
+	r, refused := err.(write.Refused)
+	testing.expectf(t, refused && r.why == .Not_A_Table, "expected Refused{.Not_A_Table}, got %v", err)
+}
+
+@(test)
+invalid_utf8_explicit_header_is_bad_option :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	w: dsv.Writer
+	raw := [2]u8{'a', 0xFF}
+	bad := string(raw[:])
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {header = {"ok", bad}}), dsv.Write_Error(tape.Bad_Option{"header"}))
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {header = {"ok", bad}, sort_keys = true}), dsv.Write_Error(tape.Bad_Option{"header"}))
+}
+
+@(test)
+sort_keys_reports_dropped_comment_on_last_row_value :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "[{\"b\": 1, \"a\":\n// val\n2}]"
+	doc, err := json.build(transmute([]u8)src, .Jsonc)
+	defer json.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	out, dropped, werr := dsv.write(&doc, .Csv, {sort_keys = true, format = dsv.Dsv_Options{comment = '#'}})
+	defer delete(out)
+	testing.expectf(t, werr == nil && string(out) == "a,b\n2,1\n" && dropped == {.Comment}, "out=%q dropped=%v err=%v", out, dropped, werr)
+}

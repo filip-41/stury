@@ -2,6 +2,7 @@ package cbor_tests
 
 import "base:runtime"
 import "core:bytes"
+import "core:io"
 import "core:math"
 import "core:mem"
 import "core:strings"
@@ -9,6 +10,7 @@ import "core:testing"
 import "core:time"
 import "stury:cbor"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:testkit"
 
 // Direct CBOR typed marshal tests across `.Cbor`, `.Preferred`, `.Deterministic`, `.Length_First`, and `sort_keys`.
@@ -265,4 +267,119 @@ cbor_marshal_order_edges_errors_and_oom :: proc(t: ^testing.T) {
 		sw := testkit.sweep_failures(sweep_cbor, &cs)
 		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "cbor sweep %v: %v", spec, sw)
 	}
+}
+
+@(test)
+cbor_marshal_wave2b_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap_alloc := context.allocator
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	// 1. Cyclic wrapper union refuses cleanly as `.Malformed` across all CBOR specs.
+	Cyclic_Union :: union {
+		^Cyclic_Union,
+	}
+	cyc: Cyclic_Union
+	cyc = &cyc
+	for spec in cbor.Spec {
+		_, cerr := cbor.marshal(&cyc, spec)
+		r, rok := cerr.(cbor.Refused)
+		testing.expectf(t, rok && r.why == .Malformed, "cyclic %v: %v", spec, cerr)
+	}
+
+	// 2. `> 246`-byte struct keys (valid UTF-8 and invalid UTF-8) under `.Deterministic`, `.Length_First`, and `sort_keys`.
+	Huge_Valid_Key :: struct {
+		z: i64,
+		a: i64 `cbor:"k_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef"`,
+	}
+	hvk := Huge_Valid_Key{z = 1, a = 2}
+	for spec in cbor.Spec {
+		for sort_k in ([?]bool{false, true}) {
+			out, err := cbor.marshal(&hvk, spec, {sort_keys = sort_k})
+			testing.expectf(t, err == nil && cbor.validate(out, spec) == nil, "huge valid key %v sort=%v: %v", spec, sort_k, err)
+			back: Huge_Valid_Key
+			testing.expectf(t, cbor.unmarshal(out, &back, spec) == nil && back == hvk, "huge valid roundtrip %v sort=%v", spec, sort_k)
+		}
+	}
+
+	Huge_Invalid_Key :: struct {
+		ok:  i64,
+		bad: i64 "cbor:\"bad_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_\x80\"",
+	}
+	hik := Huge_Invalid_Key{ok = 1, bad = 2}
+	for spec in cbor.Spec {
+		for sort_k in ([?]bool{false, true}) {
+			_, berr := cbor.marshal(&hik, spec, {sort_keys = sort_k})
+			r, rok := berr.(cbor.Refused)
+			testing.expectf(t, rok && r.why == .No_Spelling, "huge invalid key %v sort=%v: %v", spec, sort_k, berr)
+		}
+	}
+
+	// 3. `map[Mixed_Enum]string` with both named enum values and unlisted signed integer values.
+	Mixed_Enum :: enum i64 {
+		Alpha = 1,
+		Beta  = 200,
+	}
+	em := make(map[Mixed_Enum]string)
+	em[.Alpha] = "named_a"
+	em[.Beta] = "named_b"
+	em[Mixed_Enum(0)] = "zero"
+	em[Mixed_Enum(-1)] = "neg1"
+	em[Mixed_Enum(-1000)] = "neg1000"
+	em[Mixed_Enum(999)] = "pos999"
+	for spec in cbor.Spec {
+		for sort_k in ([?]bool{false, true}) {
+			out, err := cbor.marshal(&em, spec, {sort_keys = sort_k})
+			testing.expectf(t, err == nil && cbor.validate(out, spec) == nil, "mixed enum map %v sort=%v: %v", spec, sort_k, err)
+			doc, berr := cbor.build(out, spec)
+			testing.expectf(t, berr == nil, "mixed enum build %v sort=%v: %v", spec, sort_k, berr)
+			if berr == nil {
+				n, pres, lerr := cbor.length({doc = &doc}, cbor.ROOT, context.allocator)
+				testing.expect(t, lerr == nil && pres == .Found && n == len(em))
+				cbor.destroy(&doc)
+			}
+		}
+	}
+
+	// 4. `mem.nil_allocator()` and zero `runtime.Allocator{}` on `Many_Fields` (> 128 meta) and > 2048 B keys must return `.Out_Of_Memory`, not crash.
+	mplan, mperr := cbor.plan_make(Many_Fields, {}, heap_alloc)
+	testing.expect(t, mperr == nil)
+	defer cbor.plan_destroy(&mplan)
+	mf := Many_Fields{f00 = 1, f69 = "hello"}
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		for spec in ([?]cbor.Spec{.Deterministic, .Length_First}) {
+			_, aerr := cbor.marshal(&mf, spec, {}, &mplan, bad_alloc)
+			ae, is_ae := aerr.(runtime.Allocator_Error)
+			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc Many_Fields %v: %v", spec, aerr)
+		}
+	}
+	// Also test `marshal_to` with `nil_allocator` / zero allocator directly.
+	nop_sink := io.Writer{
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return i64(len(p)), .None
+		},
+	}
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		err := cbor.marshal_to(nop_sink, &mf, .Deterministic, {}, &mplan, bad_alloc)
+		ae, is_ae := err.(runtime.Allocator_Error)
+		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc marshal_to: %v", err)
+	}
+
+	// 5. `map[Long_Enum]string` + failing sink (`out.err != nil`) exercises `put_string_sync` without heap OOB.
+	Long_Enum :: enum i64 {
+		Short                                          = 1,
+		Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_ = 2,
+	}
+	lem := make(map[Long_Enum]string)
+	lem[.Short] = strings.repeat("x", write.SINK_BYTES + 256)
+	lem[.Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_] = "tail"
+	fail_sink := io.Writer{
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+	fserr := cbor.marshal_to(fail_sink, &lem, .Preferred)
+	io_err, is_io := fserr.(io.Error)
+	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", fserr)
 }

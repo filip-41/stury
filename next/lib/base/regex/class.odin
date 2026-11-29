@@ -116,6 +116,9 @@ parse_class :: proc(p: ^Parser) -> ^Node {
 		c := peek(p)
 		if c == ']' && !leading {
 			p.i += 1
+			if len(cls.ranges) > 1 {
+				resize(&cls.ranges, len(merge_runs(cls.ranges[:])))
+			}
 			return n
 		}
 		leading = false
@@ -247,10 +250,20 @@ class_word :: proc(it: Prop_Item) -> Prop_Item {
 }
 
 // Tests `r`, then each character of its case fold orbit when the class folds.
+// `cls.ranges` is sorted and non-overlapping (normalized by `parse_class` or fixed tables).
+// Every entry in `FOLDS` belongs to a finite cycle of length <= 4, so the `fold_next` loop always terminates.
 class_match_slow :: proc(cls: ^Class, r: rune) -> bool {
+	ranges := cls.ranges[:]
 	x := r
 	for {
-		for g in cls.ranges {
+		if n := len(ranges); n > 0 {
+			base := 0
+			#no_bounds_check for n > 1 {
+				half := n >> 1
+				base = base + half if ranges[base + half][0] <= x else base
+				n -= half
+			}
+			#no_bounds_check g := ranges[base]
 			if x >= g[0] && x <= g[1] {
 				return !cls.negated
 			}
@@ -301,11 +314,9 @@ add_bit :: #force_inline proc(words: []u64, i: int) {
 	words[i >> 6] |= 1 << (u64(i) & 63)
 }
 
-class_match :: #force_inline proc(cls: ^Class, r: rune) -> bool {
-	if r >= 0 && r < 0x80 {
-		return has_bit(cls.ascii[:], int(r))
-	}
-	return class_match_slow(cls, r)
+// Clears bit `i` of a set of bits held in 64-bit words.
+clear_bit :: #force_inline proc(words: []u64, i: int) {
+	words[i >> 6] &= ~(u64(1) << (u64(i) & 63))
 }
 
 word_type :: proc(cls: ^Class) -> bool {
@@ -340,14 +351,11 @@ folds_out_of_ascii :: proc(cls: ^Class) -> bool {
 	return false
 }
 
-// Sorts `keys` in place. Uses insertion sort for short slices and linear bottom-up run merging when the input
-// consists of a small number of already-ascending runs (such as concatenated Unicode property ranges), falling back
-// to `slice.sort` on general inputs or if scratch allocation fails.
+// Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices and linear bottom-up
+// run merging when the input consists of a few already-ascending runs (such as concatenated Unicode property ranges),
+// falling back to `slice.sort` on general inputs or if scratch allocation fails.
 sort_runs :: proc(keys: []$T) {
 	n := len(keys)
-	if n <= 1 {
-		return
-	}
 	if n <= 32 {
 		for i in 1 ..< n {
 			x, j := keys[i], i
@@ -362,7 +370,6 @@ sort_runs :: proc(keys: []$T) {
 	MAX_RUNS :: 64
 	bounds: [MAX_RUNS + 1]int
 	runs := 0
-	bounds[0] = 0
 	for i := 1; i < n; i += 1 {
 		if keys[i] < keys[i - 1] {
 			runs += 1
@@ -389,36 +396,24 @@ sort_runs :: proc(keys: []$T) {
 		next := 0
 		for r := 0; r < runs; r += 2 {
 			lo := bounds[r]
+			bounds[next] = lo
+			next += 1
 			if r + 1 == runs {
 				copy(dst[lo:n], src[lo:n])
-				bounds[next] = lo
-				next += 1
 				break
 			}
 			mid, hi := bounds[r + 1], bounds[r + 2]
 			i, j, out := lo, mid, lo
 			for i < mid && j < hi {
 				if src[i] <= src[j] {
-					dst[out] = src[i]
-					i += 1
+					dst[out], i = src[i], i + 1
 				} else {
-					dst[out] = src[j]
-					j += 1
+					dst[out], j = src[j], j + 1
 				}
 				out += 1
 			}
-			for i < mid {
-				dst[out] = src[i]
-				i += 1
-				out += 1
-			}
-			for j < hi {
-				dst[out] = src[j]
-				j += 1
-				out += 1
-			}
-			bounds[next] = lo
-			next += 1
+			out += copy(dst[out:], src[i:mid])
+			copy(dst[out:], src[j:hi])
 		}
 		bounds[next] = n
 		runs = next
@@ -431,9 +426,16 @@ sort_runs :: proc(keys: []$T) {
 
 // Sorts `runs` and joins the runs that overlap or touch, in place. Returns the shortened slice.
 merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
-	keys := make([]u64, len(runs))
-	if len(keys) != len(runs) {
-		return nil
+	inline_keys: [32]u64 = ---
+	heap_keys: []u64
+	defer delete(heap_keys)
+	keys := inline_keys[:len(runs)] if len(runs) <= len(inline_keys) else nil
+	if keys == nil {
+		heap_keys = make([]u64, len(runs))
+		if len(heap_keys) != len(runs) {
+			return nil
+		}
+		keys = heap_keys
 	}
 	for g, i in runs {
 		keys[i] = u64(g[0]) << 32 | u64(g[1])

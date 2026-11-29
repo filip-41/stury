@@ -46,8 +46,7 @@ unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, fopts: 
 	doc: tape.Document
 	err: tape.Error
 	if spec == .Fragment && (fopts.context_name != "" || fopts.scripting || fopts.context_namespace != .Html) {
-		m: hook.Read_Budget
-		doc, err = build_as_inner(src, spec, opts, fopts, scratch, &m)
+		doc, err = build_as_inner(src, spec, opts, fopts, scratch)
 	} else {
 		doc, err = build(src, spec, opts, scratch)
 	}

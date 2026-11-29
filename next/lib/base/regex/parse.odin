@@ -13,9 +13,9 @@ MAX_REPEAT :: 100000 // ONIG_MAX_REPEAT_NUM
 MAX_BACKREF :: 1000 // ONIG_MAX_BACKREF_NUM
 MAX_CAPTURES :: 32767 // ONIG_MAX_CAPTURE_NUM
 // The deepest nesting jq's Oniguruma accepts. The whole pattern and each group count two, each quantifier on an atom
-// one. It bounds the tree's depth, which compiling and analysing recurse over.
-@(private = "file")
-MAX_PARSE_DEPTH :: 1024
+// one. It bounds the tree's depth, which compiling and analysing recurse over. Clamped on Wasm32 targets whose native
+// call stacks are smaller.
+MAX_PARSE_DEPTH :: 128 when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 else 1024
 
 Parser :: struct {
 	src:      string,
@@ -39,7 +39,7 @@ parse :: proc(src: string, flags: Options) -> (pat: Pattern, err: string) {
 	append(&p.names, "")
 	append(&p.groups, nil)
 	root := parse_alt(&p)
-	if gate_failed(context.allocator) {
+	if !gate_ok() {
 		return {}, MEMORY_ERROR
 	}
 	if p.err == "" && p.i < len(src) {
@@ -48,8 +48,8 @@ parse :: proc(src: string, flags: Options) -> (pat: Pattern, err: string) {
 	if p.err != "" {
 		return {}, p.err
 	}
-	referenced := make([]bool, len(p.names))
-	if gate_failed(context.allocator) {
+	referenced, ok := gate_make([]bool, len(p.names))
+	if !ok {
 		return {}, MEMORY_ERROR
 	}
 	if resolve_refs(&p, referenced); p.err == "" {

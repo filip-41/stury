@@ -226,7 +226,8 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 	}
 	patched := false
 	p.replaying = true
-	defer p.replaying = false
+	p.emit_slow = true
+	defer { p.replaying = false; sync_emit_slow(p) }
 	for k in a.log_lo ..< a.log_hi {
 		t := p.log[k]
 		if !patched && t.role <= .Key {

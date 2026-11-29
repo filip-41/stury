@@ -1,6 +1,6 @@
 package spell
 
-// RFC 3339 date and time parsing and validation.
+// RFC 3339 date and time parsing, validation, and UTC formatting.
 
 @(private = "file")
 SECOND_NS :: i64(1_000_000_000)
@@ -12,6 +12,12 @@ MIN_UTC_FRAC :: i64(145_224_192) // min(i64) - MIN_UTC_SEC * 1e9
 MAX_UTC_SEC :: i64(9_223_372_036) // floor(max(i64) / 1e9), 2262-04-11T23:47:16Z
 @(private = "file")
 MAX_UTC_FRAC :: i64(854_775_807) // max(i64) - MAX_UTC_SEC * 1e9
+@(private = "file")
+MIN_YEAR0_SEC :: i64(-62_167_219_200) // 0000-01-01T00:00:00Z
+@(private = "file")
+MAX_YEAR9999_SEC :: i64(253_402_300_799) // 9999-12-31T23:59:59Z
+@(private = "file")
+RFC3339_UTC_MAX :: 30 // `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`
 
 @(private = "file", rodata)
 MONTH_DAYS := [12]u8{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
@@ -87,6 +93,75 @@ date_time_nsec :: proc "contextless" (text: string, optional_seconds := false) -
 		return 0, true, false
 	}
 	return utc_sec * SECOND_NS + frac, true, true
+}
+
+// Formats UTC seconds since the Unix epoch (`sec`) and sub-second nanoseconds (`frac` in `0..=999_999_999`) as an
+// RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into `dst`, omitting `.frac` when `frac == 0` and trimming
+// trailing fractional zeros otherwise. Returns `(0, false)` if `len(dst) < 30`, `frac >= 1_000_000_000`, or the UTC
+// year falls outside `0000..=9999`.
+@(require_results)
+put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -> (n: int, ok: bool) #no_bounds_check {
+	if len(dst) < RFC3339_UTC_MAX || sec < MIN_YEAR0_SEC || sec > MAX_YEAR9999_SEC || frac >= u32(SECOND_NS) {
+		return 0, false
+	}
+	shifted := u64(sec - MIN_YEAR0_SEC)
+	days0 := u32(shifted / 86400)
+	sod := u32(shifted % 86400)
+	year, month, day := civil_from_days0(days0)
+	hour := sod / 3600
+	rem := sod % 3600
+	minute := rem / 60
+	second := rem % 60
+	dst[0] = '0' + u8(year / 1000)
+	dst[1] = '0' + u8(year / 100 % 10)
+	dst[2] = '0' + u8(year / 10 % 10)
+	dst[3] = '0' + u8(year % 10)
+	dst[4] = '-'
+	dst[5] = '0' + u8(month / 10)
+	dst[6] = '0' + u8(month % 10)
+	dst[7] = '-'
+	dst[8] = '0' + u8(day / 10)
+	dst[9] = '0' + u8(day % 10)
+	dst[10] = 'T'
+	dst[11] = '0' + u8(hour / 10)
+	dst[12] = '0' + u8(hour % 10)
+	dst[13] = ':'
+	dst[14] = '0' + u8(minute / 10)
+	dst[15] = '0' + u8(minute % 10)
+	dst[16] = ':'
+	dst[17] = '0' + u8(second / 10)
+	dst[18] = '0' + u8(second % 10)
+	o := 19
+	if frac != 0 {
+		dst[19] = '.'
+		f := frac
+		digits := 9
+		for f % 10 == 0 {
+			f /= 10
+			digits -= 1
+		}
+		for k := digits - 1; k >= 0; k -= 1 {
+			dst[20 + k] = '0' + u8(f % 10)
+			f /= 10
+		}
+		o = 20 + digits
+	}
+	dst[o] = 'Z'
+	return o + 1, true
+}
+
+// Formats UTC nanoseconds since the Unix epoch (`nsec`, matching `time.Time._nsec`) as an RFC 3339 UTC timestamp into
+// `dst`, omitting fractional seconds when zero and trimming trailing fractional zeros otherwise. Returns `(0, false)`
+// if `len(dst) < 30`.
+@(require_results)
+put_rfc3339_utc :: proc "contextless" (dst: []u8, nsec: i64) -> (n: int, ok: bool) {
+	sec := nsec / SECOND_NS
+	rem := nsec % SECOND_NS
+	if rem < 0 {
+		sec -= 1
+		rem += SECOND_NS
+	}
+	return put_rfc3339_utc_sec(dst, sec, u32(rem))
 }
 
 // Parses an RFC 3339 `full-date` from `s[:10]`. Caller proves `len(s) >= 10`.
@@ -248,4 +323,20 @@ days_from_civil :: #force_inline proc "contextless" (year, month, day: int) -> i
 	doy := (153 * mp + 2) / 5 + u32(day) - 1
 	doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
 	return i64(era * 146097 + doe) - 865565
+}
+
+// Proleptic Gregorian `(year, month, day)` from `days0` days since `0000-01-01` (Howard Hinnant's `civil_from_days`,
+// shifted by +400 years so `year` in `0..=9999` stays strictly positive for unsigned division).
+@(private = "file", require_results)
+civil_from_days0 :: #force_inline proc "contextless" (days0: u32) -> (year, month, day: u32) {
+	z := days0 + 146037
+	era := z / 146097
+	doe := z - era * 146097
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	y := yoe + era * 400
+	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	mp := (5 * doy + 2) / 153
+	d := doy - (153 * mp + 2) / 5 + 1
+	m := mp + 3 if mp < 10 else mp - 9
+	return y - (399 if m <= 2 else 400), m, d
 }

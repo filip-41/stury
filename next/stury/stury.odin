@@ -311,7 +311,8 @@ css :: proc(
 		return {}, false
 	}
 	defer ops_css.destroy(&sel)
-	found, serr := ops_css.select(doc, from, &sel, {attribute = doc.format.attribute}, allocator)
+	fold := doc.format.id == tape.FORMAT_ID_HTML || doc.format.id == tape.FORMAT_ID_HTML + 1
+	found, serr := ops_css.select(doc, from, &sel, {attribute = doc.format.attribute, fold = fold}, allocator)
 	if serr != nil {
 		return {}, false
 	}

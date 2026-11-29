@@ -379,3 +379,121 @@ utf8_stop_after_a_quote :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Checks `ascii_prefix` and `is_ascii_slice` across empty/nil slices, all lengths 1..35 and >64B,
+// full ASCII range (0x00..0x7F), single non-ASCII bytes at every offset, and multiple non-ASCII bytes.
+@(test)
+ascii_prefix_and_is_ascii_slice :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testing.expect_value(t, k.ascii_prefix(nil), 0)
+	testing.expect(t, k.is_ascii_slice(nil))
+	empty: []u8
+	testing.expect_value(t, k.ascii_prefix(empty), 0)
+	testing.expect(t, k.is_ascii_slice(empty))
+
+	lengths := [?]int{
+		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+		16, 17, 18, 23, 24, 25, 30, 31, 32, 33, 35,
+		63, 64, 65, 79, 80, 127, 128, 129, 200,
+	}
+	buf: [200]u8
+	for n in lengths {
+		for i in 0 ..< n {
+			buf[i] = u8(i & 0x7F)
+		}
+		s := buf[:n]
+		testing.expectf(t, k.ascii_prefix(s) == n, "all-ascii len=%d: got %d", n, k.ascii_prefix(s))
+		testing.expectf(t, k.is_ascii_slice(s), "all-ascii len=%d: is_ascii_slice false", n)
+
+		for pos in 0 ..< n {
+			saved := s[pos]
+			for bad in ([?]u8{0x80, 0xC3, 0xFF}) {
+				s[pos] = bad
+				testing.expectf(t, k.ascii_prefix(s) == pos, "len=%d pos=%d bad=0x%02x: got %d", n, pos, bad, k.ascii_prefix(s))
+				testing.expectf(t, !k.is_ascii_slice(s), "len=%d pos=%d bad=0x%02x: is_ascii_slice true", n, pos, bad)
+			}
+			// Second non-ASCII byte later must still return the first offset.
+			if pos + 5 < n {
+				saved2 := s[pos + 5]
+				s[pos] = 0x80
+				s[pos + 5] = 0xFF
+				testing.expectf(t, k.ascii_prefix(s) == pos, "two-bad len=%d pos=%d: got %d", n, pos, k.ascii_prefix(s))
+				s[pos + 5] = saved2
+			}
+			s[pos] = saved
+		}
+	}
+}
+
+// Checks `utf8_valid_fast` across empty/nil, short 1..35B, >64B, all-ASCII, and valid/invalid UTF-8 at every offset.
+@(test)
+utf8_valid_fast_every_length_and_offset :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a0, ok0 := k.utf8_valid_fast(nil)
+	testing.expect(t, a0 && ok0)
+	empty: []u8
+	a1, ok1 := k.utf8_valid_fast(empty)
+	testing.expect(t, a1 && ok1)
+
+	lengths := [?]int{
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+		16, 17, 18, 23, 24, 25, 30, 31, 32, 33, 35,
+		63, 64, 65, 80, 127, 128, 129, 200,
+	}
+	valid_seqs := [?][]u8{
+		{0xC3, 0xA9},             // U+00E9
+		{0xE2, 0x82, 0xAC},       // U+20AC
+		{0xF0, 0x9F, 0x9A, 0x80}, // U+1F680
+	}
+	invalid_seqs := [?][]u8{
+		{0x80},                   // stray continuation
+		{0xFF},                   // invalid lead
+		{0xC3},                   // truncated 2-byte
+		{0xC3, 'a'},              // broken 2-byte
+		{0xE2, 0x82},             // truncated 3-byte
+		{0xED, 0xA0, 0x80},       // UTF-16 surrogate
+		{0xF0, 0x9F, 0x9A},       // truncated 4-byte
+		{0xF4, 0x90, 0x80, 0x80}, // > U+10FFFF
+	}
+
+	buf: [200]u8
+	for n in lengths {
+		for i in 0 ..< n {
+			buf[i] = u8('a' + (i % 26))
+		}
+		s := buf[:n]
+		ascii, ok := k.utf8_valid_fast(s)
+		testing.expectf(t, ascii && ok, "all-ascii len=%d: got (%v, %v)", n, ascii, ok)
+		testing.expectf(t, k.utf8_valid(s), "all-ascii len=%d: utf8_valid false", n)
+
+		for seq in valid_seqs {
+			if len(seq) > n {
+				continue
+			}
+			for pos in 0 ..= n - len(seq) {
+				copy(s[pos:], seq)
+				a, v := k.utf8_valid_fast(s)
+				testing.expectf(t, !a && v, "valid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, a, v)
+				testing.expectf(t, k.utf8_valid(s), "valid seq % x len=%d pos=%d: utf8_valid false", seq, n, pos)
+				for j in 0 ..< len(seq) {
+					s[pos + j] = u8('a' + ((pos + j) % 26))
+				}
+			}
+		}
+
+		for seq in invalid_seqs {
+			if len(seq) > n {
+				continue
+			}
+			for pos in 0 ..= n - len(seq) {
+				copy(s[pos:], seq)
+				a, v := k.utf8_valid_fast(s)
+				testing.expectf(t, !a && !v, "invalid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, a, v)
+				testing.expectf(t, !k.utf8_valid(s), "invalid seq % x len=%d pos=%d: utf8_valid true", seq, n, pos)
+				for j in 0 ..< len(seq) {
+					s[pos + j] = u8('a' + ((pos + j) % 26))
+				}
+			}
+		}
+	}
+}

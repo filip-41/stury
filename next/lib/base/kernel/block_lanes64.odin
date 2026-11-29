@@ -76,3 +76,9 @@ first_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return 31 - u64(intrinsics.count_leading_zeros(u32(transmute(u16)simd.extract_msbs(m))))
 }
+
+// Packs 16 lane masks (0x00 or 0xFF) into a u16 bitmask.
+@(private)
+pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
+	return transmute(u16)simd.extract_msbs(m)
+}

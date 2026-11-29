@@ -13,7 +13,6 @@ package regex
 // a path without that iteration reproduces at the same position.
 
 import "base:intrinsics"
-import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
 
@@ -37,7 +36,7 @@ Dfa :: struct {
 	table:   []u32,
 	stride:  u32,
 	// The rows before `start_end` are the start rows, those of the thread at the program's start alone. There a search
-	// may skip to the next place a match can start, the next first byte of `head`. 0 when `head` is not known.
+	// may skip to the next place a match can start, the next exact prefix or first byte of `head`. 0 when `head` is not known.
 	start_end: u32,
 	starts:    [CLASSES]u32, // the row a search starts in, by the class of the character before its start
 	final:     u8, // the class of a newline that ends the text
@@ -260,7 +259,7 @@ skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int) -> int {
 		return i if lead else -1
 	}
 	if h.kind == .Exact {
-		k := strings.index_byte(s[i:], h.exact[0])
+		k := skip_exact(s[i:], h.exact)
 		return i + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, i)

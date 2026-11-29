@@ -1,0 +1,637 @@
+package build_test
+
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:testing"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/build"
+import testkit "stury:test/util"
+
+// `query` over built and partial documents, including limits, grains, `.Not_Loaded`, budgets, and `Options.scratch`.
+@(test)
+query_built_and_partial_documents :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, err := mock_build_doc(`{"a":{"x":1,"y":2},"b":[10,20,30],"n":null}`)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+
+	p0 := []tape.Step{tape.Name("a"), tape.Name("x")}
+	p1 := []tape.Step{tape.Name("b"), tape.Slice{lo = -2, hi = nil}}
+	p2 := []tape.Step{tape.Name("n"), tape.Name("z")}
+	p3 := []tape.Step{tape.Name("b"), tape.Name("z")}
+	dm, derr := tape.demand_of([][]tape.Step{p0, p1, p2, p3}, limits = {0, 1, 0, 0})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+
+	// Query over built document with explicit `Options.scratch`.
+	qdoc, qerr := build.query({&doc, nil}, &dm, {scratch = context.allocator})
+	testing.expect_value(t, qerr, nil)
+	defer tape.destroy(&qdoc)
+	testing.expect(t, .Borrowed in qdoc.flags)
+
+	qr := tape.Reader{&qdoc, nil}
+	a0, pr0, ok0 := tape.answer(qr, 0, 0)
+	testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&qdoc, a0) == "1")
+	// Path 1 limited to 1 answer -> "20" (first of last two `[20, 30]`).
+	a1, pr1, ok1 := tape.answer(qr, 1, 0)
+	_, _, more1 := tape.answer(qr, 1, 1)
+	testing.expect(t, ok1 && pr1 == .Found && node_text_raw(&qdoc, a1) == "20" && !more1)
+	// Stepping into `null` -> `.Missing`.
+	_, pr2, ok2 := tape.answer(qr, 2, 0)
+	testing.expect(t, ok2 && pr2 == .Missing)
+	// Stepping `Name` into array -> `.Wrong_Kind`.
+	_, pr3, ok3 := tape.answer(qr, 3, 0)
+	testing.expect(t, ok3 && pr3 == .Wrong_Kind)
+
+	// `Budget.depth` and `Budget.steps` enforcement in `query`.
+	_, err_depth := build.query({&doc, nil}, &dm, {budget = {depth = 1}})
+	ex_d, is_ex_d := err_depth.(tape.Exceeded)
+	testing.expect(t, is_ex_d && ex_d.kind == .Depth)
+
+	_, err_steps := build.query({&doc, nil}, &dm, {budget = {steps = 1}})
+	ex_s, is_ex_s := err_steps.(tape.Exceeded)
+	testing.expect(t, is_ex_s && ex_s.kind == .Steps)
+
+	// Query over a partial document (scanned only `.a.x`): asking `.a` with `.Whole` grain yields `.Not_Loaded`,
+	// while `.Exists` grain yields `.Found`.
+	scan_p := []tape.Step{tape.Name("a"), tape.Name("x")}
+	dm_scan, sderr := tape.demand_of([][]tape.Step{scan_p})
+	testing.expect_value(t, sderr, nil)
+	defer tape.destroy(&dm_scan)
+
+	pdoc, perr := build.read_scan(doc.src, &dm_scan, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy(&pdoc)
+
+	qa := []tape.Step{tape.Name("a")}
+	dm_part, pderr := tape.demand_of([][]tape.Step{qa, qa}, grains = {.Whole, .Exists})
+	testing.expect_value(t, pderr, nil)
+	defer tape.destroy(&dm_part)
+
+	qp, qperr := build.query({&pdoc, nil}, &dm_part)
+	testing.expect_value(t, qperr, nil)
+	defer tape.destroy(&qp)
+	_, w_pr, w_ok := tape.answer({&qp, nil}, 0, 0)
+	_, e_pr, e_ok := tape.answer({&qp, nil}, 1, 0)
+	testing.expect(t, w_ok && w_pr == .Not_Loaded)
+	testing.expect(t, e_ok && e_pr == .Found)
+}
+
+// `query` with `Descend` (`.. | .a`) over a wide/deep tree spills `Query_Room` cleanly, reuses bounded scratch
+// across frames, and produces all matches in exact document order with zero leaks.
+@(test)
+query_descend_bounded_scratch_reuse :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Build a tree with 45 nested/sibling `{"a": i, "sub": {"a": i+100}}` entries (90 total `.a` answers).
+	ITEMS :: 45
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< ITEMS {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, `{{"a":%d,"sub":{{"a":%d}}}}`, i, i + 100)
+	}
+	strings.write_byte(&sb, ']')
+
+	doc, err := mock_build_doc(strings.to_string(sb))
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+
+	path := []tape.Step{tape.Descend{}, tape.Name("a")}
+	dm, derr := tape.demand_of([][]tape.Step{path})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+
+	// Fixed-size arena as `Options.scratch` verifies bounded scratch reuse (live/pairs/picks unwind per frame).
+	arena_buf: [16384]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, arena_buf[:])
+
+	qdoc, qerr := build.query({&doc, nil}, &dm, {scratch = mem.arena_allocator(&arena)})
+	testing.expect_value(t, qerr, nil)
+	defer tape.destroy(&qdoc)
+
+	r := tape.Reader{&qdoc, nil}
+	num_buf: [16]u8
+	for i in 0 ..< ITEMS {
+		n0, p0, ok0 := tape.answer(r, 0, 2 * i)
+		n1, p1, ok1 := tape.answer(r, 0, 2 * i + 1)
+		want0 := fmt.bprintf(num_buf[:], "%d", i)
+		testing.expect(t, ok0 && p0 == .Found && node_text_raw(&qdoc, n0) == want0)
+		want1 := fmt.bprintf(num_buf[:], "%d", i + 100)
+		testing.expect(t, ok1 && p1 == .Found && node_text_raw(&qdoc, n1) == want1)
+	}
+	_, _, extra := tape.answer(r, 0, 2 * ITEMS)
+	testing.expect(t, !extra)
+}
+
+// Querying a partial object with both `Slice` and `All` returns `.Wrong_Kind` once for `Slice`
+// without emitting a duplicate `.Not_Loaded` when `query_open` sees `tape.children` return `.Not_Loaded`.
+@(test)
+query_partial_object_slice_no_dup_not_loaded :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`{"a":1,"b":2}`)
+	sp := []tape.Step{tape.Name("a")}
+	dm_scan, sderr := tape.demand_of([][]tape.Step{sp})
+	testing.expect_value(t, sderr, nil)
+	defer tape.destroy(&dm_scan)
+
+	pdoc, perr := build.read_scan(src, &dm_scan, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy(&pdoc)
+	testing.expect(t, pdoc.nodes[0].spelling & tape.CONTAINER_PARTIAL != 0)
+
+	p_slice := []tape.Step{tape.Slice{lo = 0, hi = 1}}
+	p_all := []tape.Step{tape.All{}}
+	dm_q, qderr := tape.demand_of([][]tape.Step{p_slice, p_all})
+	testing.expect_value(t, qderr, nil)
+	defer tape.destroy(&dm_q)
+
+	qdoc, qerr := build.query({&pdoc, nil}, &dm_q)
+	testing.expect_value(t, qerr, nil)
+	defer tape.destroy(&qdoc)
+
+	r := tape.Reader{&qdoc, nil}
+	// Path 0 (`Slice` on partial object): exactly ONE `.Wrong_Kind` answer, NO duplicate `.Not_Loaded`.
+	_, s_p0, s_ok0 := tape.answer(r, 0, 0)
+	_, _, s_ok1 := tape.answer(r, 0, 1)
+	testing.expect(t, s_ok0 && s_p0 == .Wrong_Kind)
+	testing.expect(t, !s_ok1)
+
+	// Path 1 (`All` on partial object): `.Not_Loaded`.
+	_, a_p0, a_ok0 := tape.answer(r, 1, 0)
+	testing.expect(t, a_ok0 && a_p0 == .Not_Loaded)
+}
+
+// `query` on a document with `format == nil` respects `opts.dups = .First` and defaults to `.Last`.
+@(test)
+query_nil_format_respects_dups_first :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Hand-built object document with `format == nil`: `{"a":1,"b":2}`.
+	// Under `All{limit: 1}`, `.First` truncates an object to its first member ("1"),
+	// while `.Default` (which resolves to `.Last` when `format == nil`) keeps every member ("1", "2").
+	src := transmute([]u8)string(`{"a":1,"b":2}`)
+	nodes := [?]tape.Node {
+		{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 5, n = 1, kind = .Number, role = .Value},
+		{lo = 8, n = 1, kind = .String, role = .Key},
+		{lo = 11, n = 1, kind = .Number, role = .Value},
+	}
+	doc := tape.Document{src = src, nodes = nodes[:], format = nil}
+
+	p_all := []tape.Step{tape.All{limit = 1}}
+	dm, derr := tape.demand_of([][]tape.Step{p_all})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+
+	// `opts.dups = .First` limits the object `All{limit = 1}` to 1 member ("1") and records `.First`.
+	qf, ef := build.query({&doc, nil}, &dm, {dups = .First})
+	testing.expect_value(t, ef, nil)
+	defer tape.destroy(&qf)
+	testing.expect(t, qf.partial != nil && qf.partial.dups == .First)
+	nf0, pf0, okf0 := tape.answer({&qf, nil}, 0, 0)
+	_, _, okf1 := tape.answer({&qf, nil}, 0, 1)
+	testing.expect(t, okf0 && pf0 == .Found && node_text_raw(&qf, nf0) == "1")
+	testing.expect(t, !okf1)
+
+	// `opts.dups = .Default` falls back to `.Last`, so `All{limit = 1}` keeps both object members ("1", "2").
+	ql, el := build.query({&doc, nil}, &dm, {})
+	testing.expect_value(t, el, nil)
+	defer tape.destroy(&ql)
+	testing.expect(t, ql.partial != nil && ql.partial.dups == .Last)
+	nl0, pl0, okl0 := tape.answer({&ql, nil}, 0, 0)
+	nl1, pl1, okl1 := tape.answer({&ql, nil}, 0, 1)
+	_, _, okl2 := tape.answer({&ql, nil}, 0, 2)
+	testing.expect(t, okl0 && pl0 == .Found && node_text_raw(&ql, nl0) == "1")
+	testing.expect(t, okl1 && pl1 == .Found && node_text_raw(&ql, nl1) == "2")
+	testing.expect(t, !okl2)
+}
+
+// `parts_validate` and `parts_build` reject `len(parts) == 0`, handle `parts_opens` and `part_cut_short`,
+// join a 2-part seam build with `segments_dups`, fall back on `astray`, and enforce `Budget.steps`.
+@(test)
+parts_validate_and_build :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`[1,2,3,4]`)
+
+	dummy_val_walk :: proc(s: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
+		_, _, _, _, _ = s, parts, k, opts, data
+	}
+	dummy_build_walk :: proc(s: []u8, parts: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
+		_, _, _, _, _, _ = s, parts, k, seg, opts, data
+	}
+
+	// Empty `parts` returns `done = false` / `built = false` immediately without error.
+	verr0, vdone0 := build.parts_validate(src, nil, {}, nil, dummy_val_walk)
+	testing.expect(t, verr0 == nil && !vdone0)
+	bdoc0, berr0, bdone0 := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, nil, {}, 0, context.allocator, context.allocator, dummy_build_walk, nil, nil)
+	defer tape.destroy(&bdoc0)
+	testing.expect(t, berr0 == nil && !bdone0)
+
+	// `part_cut_short` clears `.Truncated` at `p.to` and marks `astray` when `p.err == nil`.
+	p_trunc := build.Part{to = 4, err = tape.Fault{at = 4, kind = .Truncated}}
+	build.part_cut_short(&p_trunc)
+	testing.expect(t, p_trunc.err == nil && !p_trunc.astray)
+
+	p_clean := build.Part{to = 4, err = nil}
+	build.part_cut_short(&p_clean)
+	testing.expect(t, p_clean.astray)
+
+	// 2-part seam build over `[1,2,3,4]`: part 0 writes `[`, `1`, `2`; part 1 starts inside `.Array` and writes `3`, `4`, `]`.
+	kinds := [?]tape.Kind{.Array}
+	parts := [2]build.Part {
+		{from = 0, to = 4, opens_at = 0, opens_n = 0, levels = 2, nodes = 3},
+		{from = 4, to = 9, opens_at = 0, opens_n = 1, levels = 2, nodes = 2},
+	}
+	build.parts_opens(parts[:], kinds[:])
+	testing.expect_value(t, len(parts[0].opens), 0)
+	testing.expect_value(t, len(parts[1].opens), 1)
+	testing.expect_value(t, parts[1].opens[0], tape.Kind.Array)
+
+	two_part_walk :: proc(s: []u8, ps: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
+		_, _, _ = s, opts, data
+		if k == 0 {
+			toks := [3]tape.Token {
+				{lo = 0, n = 1, kind = .Array, role = .Value},
+				{lo = 1, n = 1, kind = .Number, role = .Value},
+				{lo = 3, n = 1, kind = .Number, role = .Value},
+			}
+			for tok in toks {
+				seg.regs, _ = build.builder_hook(&seg.b, seg.regs, tok)
+			}
+			ps[0].err = tape.Fault{at = u64(ps[0].to), kind = .Truncated}
+			build.part_cut_short(&ps[0])
+		} else {
+			toks := [3]tape.Token {
+				{lo = 5, n = 1, kind = .Number, role = .Value},
+				{lo = 7, n = 1, kind = .Number, role = .Value},
+				{lo = 8, n = 1, kind = .End, role = .Value},
+			}
+			for tok in toks {
+				seg.regs, _ = build.builder_hook(&seg.b, seg.regs, tok)
+			}
+			ps[1].close = 9
+		}
+	}
+
+	doc, err, built := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, parts[:], {}, 0, context.allocator, context.allocator, two_part_walk, nil, nil)
+	testing.expect(t, built && err == nil)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, len(doc.nodes), 5)
+	testing.expect_value(t, doc.nodes[0].n, u32(5))
+	testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), 4)
+	testing.expect_value(t, node_text_raw(&doc, 1), "1")
+	testing.expect_value(t, node_text_raw(&doc, 4), "4")
+
+	// `parts_validate` propagates non-OOM errors and falls back on `astray`.
+	astray_walk :: proc(s: []u8, ps: []build.Part, k: int, opts: tape.Options, data: rawptr) {
+		_, _, _ = s, opts, data
+		if k == 1 {
+			ps[k].astray = true
+		}
+	}
+	verr_a, vdone_a := build.parts_validate(src, parts[:], {}, nil, astray_walk)
+	testing.expect(t, verr_a == nil && !vdone_a)
+}
+
+// `frame_init` handles short (<8) inline paths, deep (>8) heap paths with `frame_level`/`frame_free`,
+// and `mem.nil_allocator()` OOM without crashing.
+@(test)
+frame_init_short_deep_and_nil_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Short path (<8): uses inline `room`, zero heap allocation (`f.more == nil`).
+	short_path := [3]tape.Step{tape.Name("a"), tape.Index(0), tape.Name("b")}
+	f_short: build.Frame(build.Frame_Level)
+	testing.expect_value(t, build.frame_init(&f_short, short_path[:], mem.nil_allocator()), nil)
+	defer build.frame_free(&f_short)
+	testing.expect(t, f_short.more == nil)
+	lv3 := build.frame_level(&f_short, len(short_path))
+	lv3.passed = 7
+	testing.expect_value(t, build.frame_level(&f_short, 3).passed, u64(7))
+
+	// Deep path (>=8): allocates `f.more` cleanly and frees via `frame_free`.
+	deep_path: [12]tape.Step
+	for i in 0 ..< len(deep_path) {
+		deep_path[i] = tape.Name("x")
+	}
+	f_deep: build.Frame(build.Frame_Level)
+	testing.expect_value(t, build.frame_init(&f_deep, deep_path[:], context.allocator), nil)
+	defer build.frame_free(&f_deep)
+	testing.expect(t, f_deep.more != nil && len(f_deep.more) >= len(deep_path) + 1)
+	lv12 := build.frame_level(&f_deep, len(deep_path))
+	lv12.object = true
+	testing.expect(t, build.frame_level(&f_deep, 12).object)
+
+	// Deep path with `mem.nil_allocator()` returns `.Out_Of_Memory` without crashing.
+	f_oom: build.Frame(build.Frame_Level)
+	testing.expect_value(t, build.frame_init(&f_oom, deep_path[:], mem.nil_allocator()), runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, f_oom.more == nil)
+}
+
+// `records_validate`, `records_find`, and `records_scan` exercise `skip_bad`, `quarantine`, `max_bytes`,
+// `w.again` rewalk, and `lent_keep` with mixed small/large records.
+@(test)
+records_validate_find_scan_features :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Line-delimited framing helper shared by validate/find/scan tests below.
+	// A line starting with '!' triggers a framing fault to exercise `records_gap` + `skip_bad`!
+	test_frame :: proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
+		_ = allocator
+		n := u64(len(r.src))
+		for r.pos < n && (r.src[r.pos] == '\n' || r.src[r.pos] == '\r') {
+			r.pos += 1
+		}
+		if r.pos >= n {
+			r.at = .Done
+			return 0, 0, false
+		}
+		lo = r.pos
+		cut = lo
+		for cut < n && r.src[cut] != '\n' {
+			cut += 1
+		}
+		if r.src[lo] == '!' {
+			// Signal a framing error at `lo`; `r.skip` will recover past `cut`.
+			r.err = tape.Fault{at = lo, rules = &MOCK_RULES, kind = .Bad_Char}
+			r.at = .Done
+			return 0, 0, false
+		}
+		r.pos = cut + 1 if cut < n else n
+		return lo, cut, true
+	}
+
+	test_skip :: proc(r: ^tape.Records) -> (tape.Bad_Record, bool) {
+		if r.err == nil {
+			return {}, false
+		}
+		lo := r.pos
+		n := u64(len(r.src))
+		hi := lo
+		for hi < n && r.src[hi] != '\n' {
+			hi += 1
+		}
+		bad := tape.Bad_Record{lo = lo, hi = hi, err = r.err, text = r.src[lo:hi]}
+		r.pos = hi + 1 if hi < n else n
+		r.err = nil
+		r.at = .Open if r.pos < n else .Done
+		return bad, true
+	}
+
+	val_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		_, _, _ = alone, allocator, ctx
+		p := Mock_Parser(hook.No_Hooks) {
+			src        = r.src,
+			pos        = lo,
+			end        = cut,
+			h          = h,
+			regs       = regs,
+			max_depth  = tape.read_depth(r.opts),
+			steps_left = max(u64),
+		}
+		if !mock_parse_value(&p, hook.no_hook) {
+			return {res = p.res, hi = cut, ok = true}
+		}
+		return {res = hook.walk_result(p.pos, 0), hi = cut, ok = true}
+	}
+
+	find_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		_, _ = allocator, ctx
+		p := Mock_Parser(build.Finder) {
+			src        = r.src,
+			pos        = lo,
+			end        = cut,
+			h          = h,
+			regs       = regs,
+			max_depth  = tape.read_depth(r.opts),
+			steps_left = max(u64),
+		}
+		if !mock_parse_value(&p, build.finder_hook) {
+			return {res = p.res, hi = cut, ok = true}
+		}
+		// Force an `again = true` pass on the first pass when the record contains `"r"`.
+		needs_again := !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
+		return {res = hook.walk_result(p.pos, 0), hi = cut, again = needs_again, ok = true}
+	}
+
+	scan_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		_, _ = allocator, ctx
+		p := Mock_Parser(build.Scanner) {
+			src        = r.src,
+			pos        = lo,
+			end        = cut,
+			h          = h,
+			regs       = regs,
+			max_depth  = tape.read_depth(r.opts),
+			steps_left = max(u64),
+		}
+		if !mock_parse_value(&p, build.scanner_hook) {
+			return {res = p.res, hi = cut, ok = true}
+		}
+		needs_again := !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
+		return {res = hook.walk_result(p.pos, 0), hi = cut, again = needs_again, ok = true}
+	}
+
+	// 1. `records_validate` with `skip_bad` + `quarantine`: records 0 & 3 valid, record 1 framing fault (`!bad`), record 2 walk fault (`{bad`).
+	stream1 := transmute([]u8)string("{\"a\":1}\n!framing_bad\n{bad\n{\"a\":2}\n")
+	q1: [dynamic]tape.Bad_Record
+	defer delete(q1)
+	r1 := tape.Records{src = stream1, framing = .Lines, skip_bad = true, quarantine = &q1, skip = test_skip}
+	defer tape.destroy(&r1)
+	out1: [4]tape.Record
+	n1 := build.records_validate(&r1, out1[:], &MOCK_FMT, &MOCK_RULES, context.allocator, test_frame, val_walk)
+	testing.expect_value(t, n1, 2)
+	testing.expect_value(t, r1.index, u64(4))
+	testing.expect_value(t, r1.err, nil)
+	testing.expect_value(t, len(q1), 2)
+	testing.expect_value(t, string(q1[0].text), "!framing_bad")
+	testing.expect_value(t, string(q1[1].text), "{bad")
+
+	// 2. `records_find` with `quarantine` + `skip_bad` + `again = true`: bad records go to quarantine, only valid emitted!
+	stream2 := transmute([]u8)string("{\"k\":10}\n!skip_me\n{\"r\":1,\"k\":20}\n{broken\n{\"k\":30}\n")
+	q2: [dynamic]tape.Bad_Record
+	defer delete(q2)
+	r2 := tape.Records{src = stream2, framing = .Lines, skip_bad = true, quarantine = &q2, skip = test_skip}
+	defer tape.destroy(&r2)
+	out2: [5]tape.Record
+	ans2: [5]tape.Span_Answer
+	n2 := build.records_find(&r2, []tape.Step{tape.Name("k")}, out2[:], ans2[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_respell, mock_find_rewalk, test_frame, find_walk)
+	testing.expect_value(t, n2, 3)
+	testing.expect_value(t, r2.index, u64(5))
+	testing.expect_value(t, len(q2), 2)
+	testing.expect_value(t, span_text_raw(stream2, ans2[0]), "10")
+	testing.expect_value(t, span_text_raw(stream2, ans2[1]), "20")
+	testing.expect_value(t, span_text_raw(stream2, ans2[2]), "30")
+
+	// 3. `max_bytes` enforcement produces `record_too_long` (`Too_Wide`, `records.too_long`).
+	r_wide := tape.Records{src = transmute([]u8)string("{\"k\":1}\n{\"k\":1234567890}\n"), framing = .Lines, max_bytes = 10}
+	defer tape.destroy(&r_wide)
+	out_w: [4]tape.Record
+	ans_w: [4]tape.Span_Answer
+	nw := build.records_find(&r_wide, []tape.Step{tape.Name("k")}, out_w[:], ans_w[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_respell, mock_find_rewalk, test_frame, find_walk)
+	testing.expect_value(t, nw, 1)
+	wflt, w_is_flt := r_wide.err.(tape.Fault)
+	testing.expect(t, w_is_flt && wflt.kind == .Too_Wide)
+	testing.expect_value(t, tape.fault_rule(wflt).code, "too_long")
+
+	// 4. `records_scan` with `quarantine`, `skip_bad`, `again = true`, and mixed small/large records (`lent_keep`).
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `{"k":1}`)
+	strings.write_byte(&sb, '\n')
+	strings.write_string(&sb, "!bad_frame\n")
+	// Large record (>64 nodes) triggers `lent` growth in `records_scan` + `lent_keep`.
+	strings.write_string(&sb, `{"r":0,"k":[`)
+	for i in 0 ..< 85 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, "%d", i)
+	}
+	strings.write_string(&sb, "]}\n")
+	strings.write_string(&sb, "{bad_walk\n")
+	strings.write_string(&sb, `{"k":99}`)
+	strings.write_byte(&sb, '\n')
+	stream4 := transmute([]u8)strings.to_string(sb)
+
+	pk := []tape.Step{tape.Name("k")}
+	dm, derr := tape.demand_of([][]tape.Step{pk})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+
+	q4: [dynamic]tape.Bad_Record
+	defer delete(q4)
+	r4 := tape.Records{src = stream4, framing = .Lines, skip_bad = true, quarantine = &q4, skip = test_skip}
+	defer tape.destroy(&r4)
+	out4: [5]tape.Record
+	docs4: [5]tape.Document
+	n4 := build.records_scan(&r4, &dm, out4[:], docs4[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_scan_rewalk, mock_bound, test_frame, scan_walk)
+	testing.expect_value(t, n4, 3)
+	testing.expect_value(t, r4.err, nil)
+	testing.expect_value(t, len(q4), 2)
+	a40, p40, ok40 := tape.answer({&docs4[0], nil}, 0, 0)
+	a41, p41, ok41 := tape.answer({&docs4[1], nil}, 0, 0)
+	a42, p42, ok42 := tape.answer({&docs4[2], nil}, 0, 0)
+	testing.expect(t, ok40 && p40 == .Found && node_text_raw(&docs4[0], a40) == "1")
+	testing.expect(t, ok41 && p41 == .Found && tape.child_count(&docs4[1], a41, docs4[1].nodes[a41]) == 85)
+	testing.expect(t, ok42 && p42 == .Found && node_text_raw(&docs4[2], a42) == "99")
+}
+
+// `binary_records_init` framing/path/window validation and `binary_count_short` `u64` overflow guard.
+@(test)
+binary_records_init_and_count_short :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Bin_Level :: struct {
+		base: build.Frame_Level,
+		head: u64,
+		need: u64,
+	}
+
+	src := []u8{0x01, 0x02, 0x03, 0x04}
+
+	// Valid binary framings: `.Concatenated`, `.Elements`, `.Members`.
+	for framing in ([3]tape.Framing{.Concatenated, .Elements, .Members}) {
+		r: tape.Records
+		f: build.Frame(Bin_Level)
+		build.binary_records_init(&r, &f, src, framing, &MOCK_FMT, {}, nil, nil)
+		defer build.frame_free(&f)
+		testing.expect_value(t, r.err, nil)
+		testing.expect(t, r.at != .Done)
+	}
+
+	// Unsupported framings `.Lines` and `.Seq` fail with `Bad_Option{"framing"}`.
+	for bad_framing in ([2]tape.Framing{.Lines, .Seq}) {
+		r: tape.Records
+		f: build.Frame(Bin_Level)
+		build.binary_records_init(&r, &f, src, bad_framing, &MOCK_FMT, {}, nil, nil)
+		defer build.frame_free(&f)
+		testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"framing"}))
+		testing.expect_value(t, r.at, tape.Records_At.Done)
+	}
+
+	// Non-empty path on `.Concatenated` fails with `Bad_Option{"path"}`.
+	{
+		r: tape.Records
+		f: build.Frame(Bin_Level)
+		p := []tape.Step{tape.Name("a")}
+		build.binary_records_init(&r, &f, src, .Concatenated, &MOCK_FMT, {}, p, nil)
+		defer build.frame_free(&f)
+		testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"path"}))
+		testing.expect_value(t, r.at, tape.Records_At.Done)
+	}
+
+	// Bad `Pieces` window fails with `Piece_Gap`.
+	{
+		r: tape.Records
+		f: build.Frame(Bin_Level)
+		pieces := tape.Pieces{from = 10, keep = 4, at = 8}
+		build.binary_records_init(&r, &f, src, .Concatenated, &MOCK_FMT, {pieces = &pieces}, nil, nil)
+		defer build.frame_free(&f)
+		_, is_gap := r.err.(tape.Piece_Gap)
+		testing.expect(t, is_gap && r.at == .Done)
+	}
+
+	// Deep path (>8) allocates `f.more` via `frame_init` and cleans up via `frame_free`.
+	{
+		deep: [10]tape.Step
+		for i in 0 ..< len(deep) {
+			deep[i] = tape.Name("k")
+		}
+		r: tape.Records
+		f: build.Frame(Bin_Level)
+		build.binary_records_init(&r, &f, src, .Elements, &MOCK_FMT, {}, deep[:], nil)
+		defer build.frame_free(&f)
+		testing.expect_value(t, r.err, nil)
+		testing.expect(t, f.more != nil)
+	}
+
+	// `binary_count_short`: streaming mode (`s.more = true`) clamps overflowing `i + hl + (arg << pair)` to `max(u64)`.
+	DETAIL :: u8(7)
+	bp := build.Binary_Piece{more = true}
+	bp.claims.allocator = context.allocator
+	defer delete(bp.claims)
+
+	// Overflow case 1: `arg = max(u64)`, `pair = 0`.
+	res_ov1 := build.binary_count_short(&bp, 0, 10, 9, max(u64), 0, DETAIL)
+	testing.expect_value(t, res_ov1, hook.Walk_Result(0))
+	testing.expect_value(t, len(bp.claims), 1)
+	testing.expect_value(t, bp.claims[0], [2]u64{10, max(u64)})
+
+	// Overflow case 2: `arg = (max(u64) - 10 - 9) >> 1 + 1`, `pair = 1` (map pairs: `arg << 1` would wrap!).
+	huge_pairs := ((max(u64) - 19) >> 1) + 1
+	res_ov2 := build.binary_count_short(&bp, 0, 10, 9, huge_pairs, 1, DETAIL)
+	testing.expect_value(t, res_ov2, hook.Walk_Result(0))
+	testing.expect_value(t, len(bp.claims), 2)
+	testing.expect_value(t, bp.claims[1], [2]u64{10, max(u64)})
+
+	// Non-overflowing claim records exact `i + hl + (arg << pair)`.
+	res_ok := build.binary_count_short(&bp, 0, 10, 2, 5, 1, DETAIL)
+	testing.expect_value(t, res_ok, hook.Walk_Result(0))
+	testing.expect_value(t, len(bp.claims), 3)
+	testing.expect_value(t, bp.claims[2], [2]u64{10, 22})
+
+	// OOM on `s.claims` returns `WALK_NO_MEMORY`.
+	bp_oom := build.Binary_Piece{more = true}
+	bp_oom.claims.allocator = mem.nil_allocator()
+	res_oom := build.binary_count_short(&bp_oom, 0, 4, 1, 10, 0, DETAIL)
+	testing.expect_value(t, u8(res_oom), hook.WALK_NO_MEMORY)
+
+	// Non-streaming (`s == nil` or `!s.more`): fits within `whole` -> 0; exceeds `whole` -> `.Truncated` with detail.
+	testing.expect_value(t, build.binary_count_short(nil, 100, 10, 2, 44, 1, DETAIL), hook.Walk_Result(0))
+	res_short := build.binary_count_short(nil, 100, 10, 2, 45, 1, DETAIL)
+	testing.expect_value(t, u8(res_short), u8(tape.Fault_Kind.Truncated))
+	testing.expect_value(t, u8(u64(res_short) >> 8), DETAIL)
+	testing.expect_value(t, u64(res_short) >> 16, u64(10))
+
+	// Non-streaming with `arg = max(u64)` does not overflow and reports `.Truncated`.
+	res_huge := build.binary_count_short(nil, 100, 10, 2, max(u64), 1, DETAIL)
+	testing.expect_value(t, u8(res_huge), u8(tape.Fault_Kind.Truncated))
+	testing.expect_value(t, u8(u64(res_huge) >> 8), DETAIL)
+}

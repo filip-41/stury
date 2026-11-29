@@ -1,7 +1,110 @@
 package hook
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:sync"
 import "stury:lib/core/tape"
+
+@(private = "file")
+SINGLE_THREADED_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("atomics")
+
+// Returns `err`, or `.Out_Of_Memory` when `n < 0`, or when `p` is nil for a non-empty request `n > 0` (such as from
+// a zero `runtime.Allocator{}` or a `Memory_Budget` with nil backing).
+@(require_results)
+took :: #force_inline proc "contextless" (err: runtime.Allocator_Error, p: rawptr, n: int) -> runtime.Allocator_Error {
+	if err != nil {
+		return err
+	}
+	if n < 0 || (n > 0 && p == nil) {
+		return .Out_Of_Memory
+	}
+	return nil
+}
+
+// Reports whether `a` is the runtime's thread-safe heap allocator (always false on freestanding/Wasm).
+@(require_results)
+is_thread_safe_heap :: proc "contextless" (a: runtime.Allocator) -> bool {
+	when ODIN_OS == .Freestanding || ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
+		return false
+	} else {
+		return a.procedure == runtime.heap_allocator_proc
+	}
+}
+
+// Reports whether `a` supports freeing individual blocks so sibling allocations do not pin a growing buffer.
+@(require_results)
+allocator_has_free :: proc(a: runtime.Allocator) -> bool {
+	when !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+		if a.procedure == runtime.default_allocator_proc {
+			return true
+		}
+	}
+	if a.procedure == nil {
+		return false
+	}
+	set: runtime.Allocator_Mode_Set
+	_, err := a.procedure(a.data, .Query_Features, 0, 0, &set, 0)
+	return err == nil && .Free in set
+}
+
+// Reports whether `a` and `c` are identical or the direct symmetric `Memory_Budget` pair `(budget, budget.peer)`
+// over the same backing (for `doc.counts` ownership transfer; does not unwrap arbitrary wrapper chains).
+@(require_results)
+same_backing :: proc "contextless" (budget: ^Memory_Budget, a, c: runtime.Allocator) -> bool {
+	if a == c {
+		return true
+	}
+	if budget != nil && budget.peer != nil {
+		main := memory_budget(budget)
+		peer := memory_budget(budget.peer)
+		if a == main && c == peer || a == peer && c == main {
+			return budget.backing == budget.peer.backing
+		}
+	}
+	return false
+}
+
+// Mutex-guarded wrapper around a caller allocator for parallel workers; skips locking on nil, already-locked, or
+// thread-safe heap allocators, and compiles out locking on single-threaded Wasm. `l` must stay pinned at its address
+// while any returned allocator is live; callers sharing one backing (or peered `Memory_Budget`s) across roles must
+// share a single `Locked_Allocator`.
+Locked_Allocator :: struct {
+	backing:  runtime.Allocator,
+	lock:     sync.Mutex,
+	use_lock: bool,
+}
+
+// Initializes `l` over `backing`, enabling mutex guarding only when `backing` is non-nil and not already thread-safe.
+locked_allocator_init :: proc "contextless" (l: ^Locked_Allocator, backing: runtime.Allocator) {
+	when SINGLE_THREADED_WASM {
+		l^ = {backing = backing}
+	} else {
+		l^ = {
+			backing  = backing,
+			use_lock = backing.procedure != nil && backing.procedure != locked_alloc_proc && !is_thread_safe_heap(backing),
+		}
+	}
+}
+
+// Returns the thread-safe allocator view of `l` (either `l.backing` directly or a mutex-guarded wrapper referencing `l`).
+@(require_results)
+locked_allocator :: proc "contextless" (l: ^Locked_Allocator) -> runtime.Allocator {
+	when SINGLE_THREADED_WASM {
+		return l.backing
+	} else {
+		return {locked_alloc_proc, l} if l.use_lock else l.backing
+	}
+}
+
+@(private = "file")
+locked_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+	l := (^Locked_Allocator)(data)
+	if l.backing.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
+	sync.mutex_guard(&l.lock)
+	return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
 
 // Tracks bytes held by a read against `Budget.memory`. Allocations taken from `backing` through `memory_budget`
 // fail with `.Out_Of_Memory` once they would exceed `limit`. Unsized frees remain counted as held.
@@ -14,6 +117,7 @@ Memory_Budget :: struct {
 }
 
 // Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes.
+@(require_results)
 memory_budget :: proc "contextless" (m: ^Memory_Budget) -> runtime.Allocator {
 	return {memory_budget_proc, m}
 }
@@ -27,11 +131,12 @@ Read_Budget :: struct {
 
 // Initializes `b` for a read under `opts` backed by `caller`, returning the allocator for the read's own blocks.
 // Returns `caller` unchanged when `opts.budget.memory == 0`.
+@(require_results)
 read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Options, caller: runtime.Allocator) -> runtime.Allocator {
 	if opts.budget.memory == 0 {
 		return caller
 	}
-	if backing, ok := scratch_backing(opts); ok {
+	if backing, ok := resolve_scratch_backing(opts); ok {
 		b.main = {backing = caller, limit = opts.budget.memory, peer = &b.scratch}
 		b.scratch = {backing = backing, limit = opts.budget.memory, peer = &b.main}
 	} else {
@@ -42,10 +147,12 @@ read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Opt
 
 // Returns the allocator for working buffers freed before a read returns (see `scratch_backing`), falling back to
 // `allocator` on freestanding targets with no default heap. Under `opts.budget.memory`, scratch shares the read's
-// cap: reuses `allocator`'s peer when it already backs scratch with a limit <= `opts.budget.memory`, otherwise
-// wraps `local` pointing at `allocator`'s budget without mutating any caller-owned `Memory_Budget`.
+// cap: reuses a symmetric peer or already-peered scratch budget with matching backing and limit <= `opts.budget.memory`
+// (avoiding disconnected 3rd budgets on nested walks), otherwise wraps `local` pointing at `allocator`'s budget without
+// mutating any caller-owned `Memory_Budget`.
+@(require_results)
 scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator, local: ^Memory_Budget) -> runtime.Allocator {
-	backing, ok := scratch_backing(opts)
+	backing, ok := resolve_scratch_backing(opts)
 	if !ok {
 		return allocator
 	}
@@ -53,18 +160,37 @@ scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator,
 		return backing
 	}
 	m := (^Memory_Budget)(allocator.data) if allocator.procedure == memory_budget_proc else nil
-	if m != nil && m.peer != nil && m.peer.backing == backing && m.peer.limit <= opts.budget.memory {
-		return memory_budget(m.peer)
+	if m != nil && m.peer != nil {
+		if m.peer.peer == m && m.peer.backing == backing && m.peer.limit <= opts.budget.memory {
+			if local != nil && local != m && local != m.peer {
+				local^ = {peer = m}
+			}
+			return memory_budget(m.peer)
+		}
+		if m.backing == backing && m.limit <= opts.budget.memory {
+			if local != nil && local != m && local != m.peer {
+				local^ = {peer = m}
+			}
+			return allocator
+		}
 	}
 	local^ = {backing = backing, limit = opts.budget.memory, peer = m}
 	return memory_budget(local)
 }
 
 // Resolves the backing allocator for scratch memory: `opts.scratch` if provided, otherwise the runtime's default
+// heap, or `fallback` on freestanding targets where the default allocator is nil or panic.
+@(require_results)
+scratch_backing :: #force_inline proc "contextless" (opts: tape.Options, fallback: runtime.Allocator) -> runtime.Allocator {
+	backing, ok := resolve_scratch_backing(opts)
+	return backing if ok else fallback
+}
+
+// Resolves the backing allocator for scratch memory: `opts.scratch` if provided, otherwise the runtime's default
 // heap. Returns false when the default allocator is nil or panic (freestanding builds), keeping scratch on the
 // read's own allocator.
 @(private = "file")
-scratch_backing :: #force_inline proc "contextless" (opts: tape.Options) -> (runtime.Allocator, bool) {
+resolve_scratch_backing :: #force_inline proc "contextless" (opts: tape.Options) -> (runtime.Allocator, bool) {
 	if opts.scratch.procedure != nil {
 		return opts.scratch, true
 	}
@@ -76,6 +202,7 @@ scratch_backing :: #force_inline proc "contextless" (opts: tape.Options) -> (run
 }
 
 // Returns the remaining byte headroom in `m`, counting live bytes across its peer chain.
+@(require_results)
 memory_budget_left :: proc "contextless" (m: ^Memory_Budget) -> u64 {
 	held := budget_held(m)
 	return m.limit - min(held, m.limit)
@@ -96,6 +223,7 @@ budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
 
 // Translates `.Out_Of_Memory` to `tape.Exceeded{kind = .Memory}` when `m` or its 2-hop peer chain made the
 // refusal (matching `budget_held`); passes all other errors through unchanged.
+@(require_results)
 memory_budget_error :: proc "contextless" (m: ^Memory_Budget, err: tape.Error) -> tape.Error {
 	if ae, ok := err.(runtime.Allocator_Error); ok && ae == .Out_Of_Memory {
 		p := m.peer
@@ -129,7 +257,9 @@ memory_budget_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, ali
 	}
 	block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
 	if err != nil {
-		m.refused = false
+		if err == .Out_Of_Memory {
+			m.refused = false
+		}
 		return block, err
 	}
 	#partial switch mode {

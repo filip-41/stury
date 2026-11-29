@@ -5,7 +5,7 @@ import "core:io"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// The writes of a document as a delimited text, which `lib/ops/write` spells by the cell rules of `spec`.
+// Document writers for delimited text, spelling cells by the rules of `spec`.
 
 Write_Options :: write.Options
 Write_Error :: write.Error
@@ -47,13 +47,13 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, wanted: u8, opts: Write_
 	if err != nil {
 		return {}, err
 	}
-	return write.table(out, doc, &FORMATS[spec], cells, d, verbatim, opts, allocator)
+	return table(out, doc, &FORMATS[spec], cells, d, verbatim, opts, allocator)
 }
 
 // Validates `opts.format` for `spec`, inheriting options from `doc` when it is a delimited document, and resolves its
 // delimiter and cell rules.
 @(private)
-resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document, allocator: runtime.Allocator) -> (cells: write.Cells, d: tape.Dsv_Options, verbatim: bool, err: Write_Error) {
+resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document, allocator: runtime.Allocator) -> (cells: Cells, d: tape.Dsv_Options, verbatim: bool, err: Write_Error) {
 	given: bool
 	d, given = opts.format.(tape.Dsv_Options)
 	if !given && opts.format != nil {
@@ -90,6 +90,6 @@ resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document, al
 		r.delimiter, r.crlf = spec_delimiter(spec, r.delimiter), d.crlf
 		verbatim = r == d
 	}
-	table_cells := [Spec]write.Cells{.Csv = .Quoted, .Tsv = .Escaped, .Plain = .Bare}
+	table_cells := [Spec]Cells{.Csv = .Quoted, .Tsv = .Escaped, .Plain = .Bare}
 	return table_cells[spec], d, verbatim, nil
 }

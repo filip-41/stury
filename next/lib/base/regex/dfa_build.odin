@@ -11,7 +11,6 @@ package regex
 // its time and working memory are bounded by the budget whatever the pattern. The working memory is freed before the
 // build returns and only the automaton is kept.
 
-import "core:mem"
 import "core:slice"
 
 @(private = "file")
@@ -34,13 +33,19 @@ States :: struct {
 // memory comes from `tmp` and is freed before it returns. The build gives up when an allocation of either gate has
 // failed, and the caller reads that.
 build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
-	allocator, scratch := gate_allocator(out), gate_allocator(tmp)
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, scratch, scratch, block_size = 8192, out_band_size = 2048)
-	defer mem.dynamic_arena_destroy(&arena)
-	context.allocator = mem.dynamic_arena_allocator(&arena)
+	allocator := gate_allocator(out)
+	if tmp.failed || tmp.inner.procedure == nil {
+		tmp.failed = true
+		return nil
+	}
+	arena: Scratch_Arena
+	scratch_arena_init(&arena, tmp.inner, block_size = 8192)
+	defer scratch_arena_destroy(&arena)
+	dfa_tmp := Gate{inner = scratch_arena_allocator(&arena), spare = tmp.spare[tmp.used:]}
+	defer tmp.failed ||= dfa_tmp.failed
+	context.allocator = gate_allocator(&dfa_tmp)
 
-	b := Builder{atoms_ctx = {re = re, gates = {out, tmp}}}
+	b := Builder{atoms_ctx = {re = re, gates = {out, &dfa_tmp}}}
 	if !leading_looks(&b) || !enumerate_items(&b) {
 		return nil
 	}
@@ -108,6 +113,9 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 
 	context.allocator = allocator
 	d := new(Dfa)
+	if d == nil {
+		return nil
+	}
 	d^ = {
 		table     = slice.clone(st.table[:]),
 		stride    = stride,
@@ -131,7 +139,7 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 		d.start_end, d.first_end = 0, 0
 	}
 	if !re.ecma && !re.linear {
-		reps := make([dynamic]i32, mem.dynamic_arena_allocator(&arena))
+		reps := make([dynamic]i32, gate_allocator(&dfa_tmp))
 		splits := 0
 		loops: for ins, pc in re.insts {
 			#partial switch ins.op {

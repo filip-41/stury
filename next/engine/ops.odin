@@ -14,6 +14,7 @@ import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
 import "stury:msgpack"
+import "stury:render"
 import "stury:toml"
 import "stury:xml"
 import "stury:yaml"
@@ -38,28 +39,36 @@ Write_Refusal :: ops_write.Refusal
 Write_Record_Framing :: ops_write.Record_Framing
 Write_Token_Tape :: ops_write.Token_Tape
 Write_Token_Kind :: ops_write.Token_Kind
-Write_Table_Writer :: ops_write.Table_Writer
-Write_Cells :: ops_write.Cells
-Table_Render_Options :: ops_write.Table_Render_Options
-Markdown_Options :: ops_write.Markdown_Options
+Dsv_Writer :: dsv.Writer
+Render_Options :: render.Options
 WRITE_SINK_BYTES :: ops_write.SINK_BYTES
 
-write_table :: ops_write.write_table
-write_table_to :: ops_write.write_table_to
-write_table_docs :: ops_write.write_table_docs
-write_markdown :: ops_write.write_markdown
-write_markdown_to :: ops_write.write_markdown_to
-write_markdown_docs :: ops_write.write_markdown_docs
+write_table :: render.write_table
+write_table_to :: render.write_table_to
+write_table_docs :: render.write_table_docs
+write_markdown :: render.write_markdown
+write_markdown_to :: render.write_markdown_to
+write_markdown_docs :: render.write_markdown_docs
 token_tape_start :: ops_write.token_tape_start
 token_tape_take :: ops_write.token_tape_take
 token_tape_done :: ops_write.token_tape_done
 token_tape_document :: ops_write.token_tape_document
 token_tape_drop :: ops_write.token_tape_drop
 tokens_of :: ops_write.tokens_of
-table_writer_start :: ops_write.table_writer_start
-table_writer_token :: ops_write.table_writer_token
-table_writer_end :: ops_write.table_writer_end
-table_writer_drop :: ops_write.table_writer_drop
+
+@(require_results)
+dsv_writer_start :: proc(w: ^Dsv_Writer, to: Spec, opts := ops_write.Options{}, sink := io.Writer{}, allocator := context.allocator) -> ops_write.Error {
+	spec, ok := to.(dsv.Spec)
+	if !ok {
+		return tape.Bad_Option{"to"}
+	}
+	return dsv.writer_start(w, spec, opts, sink, allocator)
+}
+
+dsv_writer_token :: dsv.token
+dsv_writer_end :: dsv.writer_end
+dsv_writer_drop :: dsv.writer_drop
+dsv_writer_headed :: dsv.writer_headed
 
 Diff_Arrays :: diff.Arrays
 Diff_Key_Rule :: diff.Key_Rule
@@ -88,7 +97,8 @@ check_result_destroy :: schema_check.result_destroy
 // CSS markup attribute hook for jq/query runtimes.
 markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 	if doc != nil && doc.format != nil && doc.format.attribute != nil {
-		return {attribute = doc.format.attribute}, true
+		fold := doc.format.id == tape.FORMAT_ID_HTML || doc.format.id == tape.FORMAT_ID_HTML + 1
+		return {attribute = doc.format.attribute, fold = fold}, true
 	}
 	return {}, false
 }

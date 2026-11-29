@@ -1,0 +1,569 @@
+package typed_tests
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:io"
+import "core:math"
+import "core:mem"
+import "core:testing"
+import "core:time"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
+import testkit "stury:test/util"
+
+@(private = "file")
+Cyclic_Union :: union {
+	^Cyclic_Union,
+}
+
+@(private = "file")
+Padded_Inner :: struct {
+	flag: u8,
+	val:  u64,
+}
+
+@(private = "file")
+Skip_Only :: struct {
+	hidden: i64 `stury:"-"`,
+	live:   i64,
+}
+
+@(private = "file")
+Empty_Views :: struct {
+	s:   string,
+	xs:  []i64,
+	dyn: [dynamic]i64,
+	m:   map[string]i64,
+}
+
+@(private = "file")
+Omit_Holder :: struct {
+	padded:     Padded_Inner `stury:",omitempty"`,
+	skip_only:  Skip_Only `stury:",omitempty"`,
+	views:      Empty_Views `stury:",omitempty"`,
+	arr_str:    [2]string `stury:",omitempty"`,
+	arr_padded: [2]Padded_Inner `stury:",omitempty"`,
+	neg_zero:   f64 `stury:",omitempty"`,
+	pos_zero:   f64 `stury:",omitempty"`,
+	maybe_zero: Maybe(i64) `stury:",omitempty"`,
+	maybe_nil:  Maybe(i64) `stury:",omitempty"`,
+	keep:       i64,
+}
+
+@(private = "file")
+Long_Enum :: enum i64 {
+	Short                                          = 1,
+	Very_Long_Enum_Member_Name_Exceeding_ThirtyTwo = 2,
+}
+
+@(private = "file")
+Wide_Bits :: bit_set[0 ..= 100; u128]
+
+@(private = "file")
+Token_Rec :: struct {
+	kind: tape.Token_Kind,
+	text: string,
+	tag:  bool,
+}
+
+@(private = "file")
+Token_Sink :: struct {
+	items: [dynamic]Token_Rec,
+}
+
+@(private = "file")
+record_token :: proc(w: ^Token_Sink, kind: tape.Token_Kind, text: string) -> runtime.Allocator_Error {
+	cloned := ""
+	if len(text) > 0 {
+		buf := make([]u8, len(text), w.items.allocator) or_return
+		copy(buf, text)
+		cloned = string(buf)
+	}
+	append(&w.items, Token_Rec{kind = kind, text = cloned}) or_return
+	return nil
+}
+
+@(private = "file")
+record_tag :: proc(w: ^Token_Sink, name: string) -> runtime.Allocator_Error {
+	buf := make([]u8, len(name), w.items.allocator) or_return
+	copy(buf, name)
+	append(&w.items, Token_Rec{text = string(buf), tag = true}) or_return
+	return nil
+}
+
+@(private = "file")
+destroy_sink :: proc(s: ^Token_Sink) {
+	for it in s.items {
+		if len(it.text) > 0 {
+			delete(it.text, s.items.allocator)
+		}
+	}
+	delete(s.items)
+}
+
+@(test)
+typed_marshal_tokens_and_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Token streaming with tag callback, wide bit_set (> 64 bits), and special floats (NaN, +/-Inf, -0.0).
+	Doc :: struct {
+		at:   time.Time,
+		bits: Wide_Bits,
+		fs:   []f64,
+		e:    Long_Enum,
+	}
+	d := Doc{
+		at   = time.unix(1_700_000_000, 500_000_000),
+		bits = {0, 64, 100},
+		fs   = {math.nan_f64(), math.inf_f64(1), math.inf_f64(-1), -0.0, 2.0},
+		e    = .Short,
+	}
+	sink := Token_Sink{items = make([dynamic]Token_Rec, 0, 32, context.allocator)}
+	defer destroy_sink(&sink)
+	werr, err := typed.marshal(&d, Doc, "stury", nil, &sink, record_token, context.allocator, record_tag)
+	testing.expect(t, werr == nil && err == nil)
+
+	saw_tag, saw_time, saw_nan, saw_inf, saw_ninf, saw_nzero, saw_bit100 := false, false, false, false, false, false, false
+	for it in sink.items {
+		if it.tag && it.text == "datetime" {
+			saw_tag = true
+		}
+		if it.kind == .String && it.text == "2023-11-14T22:13:20.5Z" {
+			saw_time = true
+		}
+		if it.kind == .Number {
+			switch it.text {
+			case "NaN":  saw_nan = true
+			case "Inf":  saw_inf = true
+			case "-Inf": saw_ninf = true
+			case "-0.0": saw_nzero = true
+			case "100":  saw_bit100 = true
+			}
+		}
+	}
+	testing.expect(t, saw_tag && saw_time && saw_nan && saw_inf && saw_ninf && saw_nzero && saw_bit100)
+
+	// 2. Cyclic wrapper-only union (`U :: union { ^U }`) terminates with `tape.Exceeded{.Depth}` instead of hanging.
+	cyc: Cyclic_Union
+	cyc = &cyc
+	cyc_sink := Token_Sink{items = make([dynamic]Token_Rec, 0, 8, context.allocator)}
+	defer destroy_sink(&cyc_sink)
+	_, cyc_err := typed.marshal(&cyc, Cyclic_Union, "stury", nil, &cyc_sink, record_token, context.allocator)
+	ex, is_ex := cyc_err.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Depth, "cyclic union: %v", cyc_err)
+
+	// 3. `is_empty` accuracy: dirty padding bytes, non-nil empty views, cleared dynamic/map, `-`-skipped fields, `-0.0`.
+	h: Omit_Holder
+	mem.set(&h.padded, 0xFF, size_of(Padded_Inner))
+	h.padded.flag = 0
+	h.padded.val = 0
+	mem.set(&h.arr_padded[0], 0xAA, size_of(Padded_Inner))
+	mem.set(&h.arr_padded[1], 0x55, size_of(Padded_Inner))
+	h.arr_padded[0].flag, h.arr_padded[0].val = 0, 0
+	h.arr_padded[1].flag, h.arr_padded[1].val = 0, 0
+
+	backing := [4]u8{'a', 'b', 'c', 'd'}
+	empty_str := string(backing[0:0])
+	nums := [2]i64{1, 2}
+	h.skip_only = Skip_Only{hidden = 999, live = 0}
+	h.views.s = empty_str
+	h.views.xs = nums[0:0]
+	h.views.dyn = make([dynamic]i64, 0, 4, context.allocator)
+	append(&h.views.dyn, 7)
+	clear(&h.views.dyn)
+	defer delete(h.views.dyn)
+	h.views.m = make(map[string]i64, 4, context.allocator)
+	h.views.m["k"] = 1
+	clear(&h.views.m)
+	defer delete(h.views.m)
+	h.arr_str = {empty_str, empty_str}
+	h.neg_zero = math.copy_sign_f64(0.0, -1.0)
+	h.pos_zero = 0.0
+	h.maybe_zero = i64(0)
+	h.maybe_nil = nil
+	h.keep = 42
+
+	omit_sink := Token_Sink{items = make([dynamic]Token_Rec, 0, 32, context.allocator)}
+	defer destroy_sink(&omit_sink)
+	owerr, oerr := typed.marshal(&h, Omit_Holder, "stury", nil, &omit_sink, record_token, context.allocator)
+	testing.expect(t, owerr == nil && oerr == nil)
+
+	keys := make([dynamic]string, 0, 8, context.allocator)
+	defer delete(keys)
+	for it in omit_sink.items {
+		if it.kind == .Key {
+			append(&keys, it.text)
+		}
+	}
+	testing.expectf(t, len(keys) == 3 && keys[0] == "neg_zero" && keys[1] == "maybe_zero" && keys[2] == "keep", "got keys: %v", keys)
+
+	// 4. `typed.Raw` field returns `tape.Bad_Option{"raw"}`.
+	Raw_Wrap :: struct {
+		raw: typed.Raw,
+	}
+	rw := Raw_Wrap{raw = "123"}
+	raw_sink := Token_Sink{items = make([dynamic]Token_Rec, 0, 8, context.allocator)}
+	defer destroy_sink(&raw_sink)
+	_, rerr := typed.marshal(&rw, Raw_Wrap, "stury", nil, &raw_sink, record_token, context.allocator)
+	bo, is_bo := rerr.(tape.Bad_Option)
+	testing.expectf(t, is_bo && bo.option == "raw", "raw err: %v", rerr)
+}
+
+// Minimal format-free mock emitter exercising `typed.marshal_direct` directly inside `typed_tests`.
+@(private = "file")
+Mock_Out :: struct {
+	out: write.Out,
+}
+
+@(private = "file")
+MOCK_SLOP :: 256
+
+@(private = "file")
+Mock_Sort_Key :: struct {
+	text:    string,
+	dec_buf: [24]u8,
+	dec_len: u8,
+	is_text: bool,
+}
+
+@(private = "file")
+mock_buf_state :: #force_inline proc "contextless" (w: ^Mock_Out, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
+	o := &w.out
+	return o.buf, o.buf[o.cursor:], o.buf[max(o.size - slop, 0):]
+}
+
+@(private = "file")
+mock_sync_cursor :: #force_inline proc "contextless" (w: ^Mock_Out, buf, p: [^]u8) {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+}
+
+@(private = "file")
+mock_grow :: #force_no_inline proc(w: ^Mock_Out, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	q := write.room(&w.out, need)
+	o := &w.out
+	return o.buf, q, o.buf[max(o.size - slop, 0):]
+}
+
+@(private = "file")
+mock_has_err :: #force_inline proc "contextless" (w: ^Mock_Out) -> bool {
+	return w.out.err != nil
+}
+
+@(private = "file")
+mock_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+	p[0], p[1], p[2], p[3] = 'n', 'u', 'l', 'l'
+	return p[4:]
+}
+
+@(private = "file")
+mock_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
+	if b {
+		p[0], p[1], p[2], p[3] = 't', 'r', 'u', 'e'
+		return p[4:]
+	}
+	p[0], p[1], p[2], p[3], p[4] = 'f', 'a', 'l', 's', 'e'
+	return p[5:]
+}
+
+@(private = "file")
+mock_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
+	return p[spell.put_i64(p, v):]
+}
+
+@(private = "file")
+mock_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
+	n, ok := spell.put_f64(p, f)
+	return p[n:], ok
+}
+
+@(private = "file")
+mock_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
+	switch s.kind {
+	case .U64:
+		return p[spell.put_u64(p, s.raw):], true
+	case .F32:
+		n, ok := spell.put_f32(p, transmute(f32)u32(s.raw))
+		return p[n:], ok
+	case .Time:
+		p[0] = '"'
+		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(s.text), len(s.text))
+		p[1 + len(s.text)] = '"'
+		return p[len(s.text) + 2:], true
+	case .Key_Int:
+		p[0] = '"'
+		n := spell.put_i64(p[1:], i64(s.raw))
+		p[1 + n] = '"'
+		return p[n + 2:], true
+	case .Key_Uint:
+		p[0] = '"'
+		n := spell.put_u64(p[1:], s.raw)
+		p[1 + n] = '"'
+		return p[n + 2:], true
+	}
+	return p, false
+}
+
+@(private = "file")
+mock_put_str_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int {
+	return 0
+}
+
+@(private = "file")
+mock_put_str_sync :: #force_no_inline proc(w: ^Mock_Out, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.put_byte(&w.out, '"')
+	write.put(&w.out, transmute([]u8)s)
+	write.put_byte(&w.out, '"')
+	o := &w.out
+	if o.size - o.cursor < slop && o.err == nil {
+		_ = write.room(o, slop)
+	}
+	return o.buf, o.buf[o.cursor:], o.buf[max(o.size - slop, 0):], true
+}
+
+@(private = "file")
+mock_open :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
+	_ = count
+	if is_obj {
+		if empty {
+			p[0], p[1] = '{', '}'
+			return p[2:], 0
+		}
+		return p, '{'
+	}
+	if empty {
+		p[0], p[1] = '[', ']'
+		return p[2:], 0
+	}
+	p[0] = '['
+	return p[1:], 0
+}
+
+@(private = "file")
+mock_close :: #force_inline proc(w: ^Mock_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	_ = depth
+	b, q, lim := buf, p, limit
+	if uintptr(q) > uintptr(lim) {
+		b, q, lim = mock_grow(w, b, q, MOCK_SLOP, MOCK_SLOP)
+	}
+	if is_obj {
+		if aux == '{' {
+			q[0], q[1] = '{', '}'
+			return b, q[2:], lim
+		}
+		q[0] = '}'
+		return b, q[1:], lim
+	}
+	q[0] = ']'
+	return b, q[1:], lim
+}
+
+@(private = "file")
+mock_sep :: #force_inline proc(w: ^Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_ = depth
+	p[0] = ','
+	np := p[aux^:]
+	aux^ = 1
+	return buf, np, limit, false
+}
+
+@(private = "file")
+mock_key_lead :: #force_inline proc(w: ^Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_ = depth
+	p[0] = u8(aux^)
+	aux^ = ','
+	return buf, p[1:], limit, false
+}
+
+@(private = "file")
+mock_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+	p[0] = ':'
+	return p[1:]
+}
+
+@(private = "file")
+mock_fast_key :: #force_inline proc(w: ^Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	_ = depth
+	p[0] = u8(aux^)
+	aux^ = ','
+	np := p[1:]
+	return buf, np[typed.put_fast_bytes(np, src, size):], limit
+}
+
+@(private = "file")
+mock_member_key :: #force_inline proc(w: ^Mock_Out, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_ = pv
+	_ = depth
+	_ = member_id
+	b, q, lim, _ := mock_key_lead(w, buf, p, limit, aux, 0)
+	ok: bool
+	b, q, lim, ok = mock_put_str_sync(w, b, q, name, MOCK_SLOP)
+	if !ok {
+		return b, q, lim, false
+	}
+	if uintptr(q) > uintptr(lim) {
+		b, q, lim = mock_grow(w, b, q, MOCK_SLOP, MOCK_SLOP)
+	}
+	return b, mock_key_after(q), lim, true
+}
+
+@(private = "file")
+mock_noop_prep :: #force_inline proc(w: ^Mock_Out, plan: ^typed.Plan, a: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
+	return {}, nil, nil
+}
+
+@(private = "file")
+mock_noop_unprep :: #force_inline proc(w: ^Mock_Out) {}
+
+@(private = "file")
+mock_noop_order :: #force_inline proc "contextless" (pv: struct{}, struct_id: u32) -> u32 {
+	return 0
+}
+
+@(private = "file")
+mock_make_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Mock_Sort_Key, ok: bool) #no_bounds_check {
+	switch dk.kind {
+	case .Text:
+		k.is_text = true
+		k.text = dk.text
+	case .Int:
+		k.dec_len = u8(spell.put_i64(&k.dec_buf[0], i64(dk.raw)))
+	case .Uint:
+		k.dec_len = u8(spell.put_u64(&k.dec_buf[0], dk.raw))
+	}
+	return k, true
+}
+
+@(private = "file")
+mock_sort_key_less :: proc "contextless" (a, b: ^Mock_Sort_Key) -> bool #no_bounds_check {
+	sa := a.text if a.is_text else string(a.dec_buf[:a.dec_len])
+	sb := b.text if b.is_text else string(b.dec_buf[:b.dec_len])
+	return sa < sb
+}
+
+@(private = "file")
+mock_put_sort_key :: #force_inline proc(w: ^Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Mock_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	s := k.text if k.is_text else string(k.dec_buf[:k.dec_len])
+	return mock_member_key(w, {}, buf, p, limit, aux, depth, s, 0)
+}
+
+@(private = "file")
+run_mock_direct :: proc(
+	w: ^Mock_Out, value: rawptr, T: typeid, tag_key: string, plan: ^typed.Plan,
+	$ORDER: typed.Key_Order, $USE_PREENCODED: bool, allocator: runtime.Allocator,
+) -> (typed.Marshal_Refusal, tape.Error) {
+	return typed.marshal_direct(
+		value, T, tag_key, plan, w,
+		MOCK_SLOP, ORDER, false, USE_PREENCODED, false,
+		mock_buf_state, mock_sync_cursor, mock_grow, mock_has_err,
+		mock_put_null, mock_put_bool, mock_put_i64, mock_put_f64, mock_put_rare,
+		mock_put_str_inline, mock_put_str_sync,
+		mock_open, mock_close, mock_sep, mock_key_lead, mock_key_after,
+		mock_fast_key, mock_member_key,
+		mock_noop_prep, mock_noop_unprep, mock_noop_order,
+		mock_make_sort_key, mock_sort_key_less, mock_put_sort_key,
+		allocator,
+	)
+}
+
+// Failing io.Writer that errors on the first flush (used to exercise sticky `out.err` on `map[Enum]V`).
+@(private = "file")
+fail_sink_stream :: proc() -> io.Writer {
+	return {
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+}
+
+@(test)
+typed_direct_marshal_and_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	Pair :: struct {
+		xs: []f64,
+		ys: []i64,
+		zs: [3]f64,
+		nm: string,
+	}
+	v := Pair{
+		xs = {0.0, -0.0, 1.5, 1e6, 1e-4, 9.999999999999999e-5},
+		ys = {-9223372036854775808, 0, 9223372036854775807},
+		zs = {-1.0, 2.25, 3.5},
+		nm = "hi",
+	}
+
+	// 1. Pre-encoded fast keys & unsorted/sorted round-trip.
+	w: Mock_Out
+	testing.expect(t, write.out_start(&w.out, context.allocator, {}, 0) == nil)
+	ref, err := run_mock_direct(&w, &v, Pair, "json", nil, .None, true, context.temp_allocator)
+	testing.expect(t, ref == .None && err == nil)
+	got, ferr := write.out_finish(&w.out)
+	testing.expect(t, ferr == nil && len(got) > 0)
+	defer delete(got)
+	want := `{"xs":[0.0,-0.0,1.5,1e+06,0.0001,9.999999999999999e-05],"ys":[-9223372036854775808,0,9223372036854775807],"zs":[-1.0,2.25,3.5],"nm":"hi"}`
+	testing.expectf(t, string(got) == want, "got:  %s\nwant: %s", got, want)
+
+	// 2. Guard checks (`value == nil`, mismatched plan type, mismatched tag_key).
+	w2: Mock_Out
+	testing.expect(t, write.out_start(&w2.out, context.allocator, {}, 0) == nil)
+	defer write.out_drop(&w2.out)
+	_, err_nil := run_mock_direct(&w2, nil, Pair, "json", nil, .None, true, context.temp_allocator)
+	testing.expect(t, err_nil != nil)
+
+	plan, perr := typed.plan_make(Pair, "json", {}, context.allocator)
+	testing.expect(t, perr == nil)
+	defer typed.plan_destroy(&plan)
+	n := i64(1)
+	_, err_type := run_mock_direct(&w2, &n, i64, "json", &plan, .None, true, context.temp_allocator)
+	testing.expect(t, err_type != nil)
+	_, err_tag := run_mock_direct(&w2, &v, Pair, "cbor", &plan, .Text, false, context.temp_allocator)
+	testing.expect(t, err_tag != nil)
+
+	// 3. NaN refusal inside `[]f64` tight loop.
+	nan_arr := []f64{1.0, math.nan_f64()}
+	w3: Mock_Out
+	testing.expect(t, write.out_start(&w3.out, context.allocator, {}, 0) == nil)
+	defer write.out_drop(&w3.out)
+	nan_ref, nan_err := run_mock_direct(&w3, &nan_arr, []f64, "json", nil, .Text, false, context.temp_allocator)
+	testing.expect(t, nan_ref == .No_Spelling && nan_err == nil)
+
+	// 4. Cyclic wrapper union returns `.Malformed`.
+	cyc: Cyclic_Union
+	cyc = &cyc
+	w4: Mock_Out
+	testing.expect(t, write.out_start(&w4.out, context.allocator, {}, 0) == nil)
+	defer write.out_drop(&w4.out)
+	cref, cerr := run_mock_direct(&w4, &cyc, Cyclic_Union, "json", nil, .None, true, context.temp_allocator)
+	testing.expectf(t, cref == .Malformed && cerr == nil, "cyclic direct: %v %v", cref, cerr)
+
+	// 5. `map[Enum]V` + failing sink (`out.err != nil`) must not OOB-write past `out.buf[out.size]`.
+	enum_map := make(map[Long_Enum]string, 4, context.allocator)
+	defer delete(enum_map)
+	big_val := make([]u8, write.SINK_BYTES + 128, context.allocator)
+	defer delete(big_val)
+	for i in 0 ..< len(big_val) {
+		big_val[i] = 'x'
+	}
+	enum_map[.Short] = string(big_val)
+	enum_map[.Very_Long_Enum_Member_Name_Exceeding_ThirtyTwo] = "after_eof"
+	w5: Mock_Out
+	testing.expect(t, write.out_start(&w5.out, context.allocator, fail_sink_stream(), 0) == nil)
+	defer write.out_drop(&w5.out)
+	mref, merr := run_mock_direct(&w5, &enum_map, map[Long_Enum]string, "json", nil, .None, true, context.temp_allocator)
+	testing.expect(t, mref == .None && merr == nil && w5.out.err == .EOF)
+
+	// 6. `mem.nil_allocator()` and zero `runtime.Allocator{}` under `SORT_KEYS` return `.Out_Of_Memory` cleanly.
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		w6: Mock_Out
+		testing.expect(t, write.out_start(&w6.out, context.allocator, {}, 0) == nil)
+		defer write.out_drop(&w6.out)
+		_, aerr := run_mock_direct(&w6, &v, Pair, "json", &plan, .Text, false, bad_alloc)
+		a, ok := aerr.(runtime.Allocator_Error)
+		testing.expectf(t, ok && a == .Out_Of_Memory, "nil/zero alloc sort: %v", aerr)
+	}
+}

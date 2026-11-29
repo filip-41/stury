@@ -67,7 +67,7 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= build.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && build.validate_dups(&FORMATS[spec], opts) {
+	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
 		switch spec {
 		case .Msgpack:
 			return validate_parallel(src, .Msgpack, opts, allocator)
@@ -75,7 +75,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{
 			return validate_parallel(src, .Compact, opts, allocator)
 		}
 	}
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Msgpack:
 		return validate_as(src, .Msgpack, true, opts, allocator) if lax else validate_as(src, .Msgpack, false, opts, allocator)
@@ -89,7 +89,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= build.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 		switch spec {
 		case .Msgpack:
 			return build_parallel(src, .Msgpack, opts, allocator)
@@ -97,7 +97,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, 
 			return build_parallel(src, .Compact, opts, allocator)
 		}
 	}
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Msgpack:
 		if lax { return build_as(src, .Msgpack, true, opts, allocator) }
@@ -113,7 +113,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, 
 @(require_results)
 find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Msgpack, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Msgpack:
 		if lax { return find_as(src, path, .Msgpack, true, read, opts, allocator) }
@@ -129,7 +129,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Msgpack, r
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Msgpack, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	lax := build.read_lax(opts)
+	lax := tape.read_lax(opts)
 	switch spec {
 	case .Msgpack:
 		if lax { return scan_as(src, demand, .Msgpack, true, read, opts, allocator) }
@@ -187,7 +187,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 @(private)
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	when LAX {
-		if opts.pieces != nil && build.path_dups(&FORMATS[S], opts) {
+		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
 			return scan_pieces(src, demand, S, read, opts, caller)
 		}
 	}
@@ -203,7 +203,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 @(private)
 find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
 	when LAX {
-		if opts.pieces != nil && build.path_dups(&FORMATS[S], opts) {
+		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
 			return find_pieces(src, path, S, read, opts, caller)
 		}
 	}

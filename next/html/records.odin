@@ -13,7 +13,6 @@ Records :: struct {
 	spec:            Spec,
 	held:            tape.Document,
 	has_held:        bool,
-	tree_budget:     hook.Read_Budget,
 	member_key:      tape.Node_Index,
 	member_end:      tape.Node_Index,
 	member_cur:      tape.Node_Index,
@@ -34,7 +33,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		r.err, r.at = err, .Done
 	} else if framing == .Lines || framing == .Seq || framing == .Elements {
 		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if refused := ops_build.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
+	} else if refused := tape.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
 		r.err, r.at = refused, .Done
 	} else if opts.pieces != nil && framing != .Concatenated {
 		r.err, r.at = tape.Bad_Option{"pieces"}, .Done
@@ -49,7 +48,7 @@ records_close :: proc(records: ^tape.Records) {
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
-	lax := ops_build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Html:     return records_validate_as(r, out, .Html, true, allocator) if lax else records_validate_as(r, out, .Html, false, allocator)
 	case .Fragment: return records_validate_as(r, out, .Fragment, true, allocator) if lax else records_validate_as(r, out, .Fragment, false, allocator)
@@ -59,7 +58,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 
 @(require_results)
 records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	lax := ops_build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Html:     return records_find_as(r, path, out, answers, .Html, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Html, false, read, allocator)
 	case .Fragment: return records_find_as(r, path, out, answers, .Fragment, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Fragment, false, read, allocator)
@@ -69,7 +68,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	lax := ops_build.read_lax(r.opts)
+	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Html:     return records_scan_as(r, demand, out, docs, .Html, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Html, false, read, allocator)
 	case .Fragment: return records_scan_as(r, demand, out, docs, .Fragment, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Fragment, false, read, allocator)
@@ -163,7 +162,7 @@ html_record_frame :: proc(r: ^Records, $S: Spec, _: runtime.Allocator) -> (lo, c
 
 @(private)
 open_members :: proc(r: ^Records, $S: Spec) -> bool {
-	doc, err := build_as_inner(r.src, S, r.opts, {}, r.allocator, &r.tree_budget)
+	doc, err := build_as_inner(r.src, S, r.opts, {}, r.allocator)
 	if err != nil { r.err, r.at = err, .Done; return false }
 	r.held, r.has_held = doc, true
 	if len(doc.nodes) == 0 { r.at = .Done; return false }
@@ -178,7 +177,7 @@ open_members :: proc(r: ^Records, $S: Spec) -> bool {
 		case tape.All, tape.Slice, tape.Descend: r.err, r.at = tape.Bad_Option{"path"}, .Done; return false
 		}
 		if p != .Found {
-			if p == .Wrong_Kind { r.err = ops_build.records_kind_refusal() }
+			if p == .Wrong_Kind { r.err = tape.Bad_Option{"framing"} }
 			r.at = .Done
 			return false
 		}

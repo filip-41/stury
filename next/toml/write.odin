@@ -1,12 +1,16 @@
+// `simd` is unused when `kernel.NO_SIMD` is true, where clean-prefix scans run 8-byte SWAR loops.
+#+vet !unused-imports
 package toml
 
 import "base:runtime"
 import "core:io"
 import "core:math"
+import "core:simd"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -258,12 +262,36 @@ write_tables :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime.Allo
 	}
 }
 
+// Opens the children of container `at` as written (`.Group`), refusing partial containers.
+@(private = "file")
+open_children :: proc(t: ^Writing, at: tape.Node_Index) -> (c: tape.Children, ok: bool) {
+	if t.w.nodes[at].kind >= .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL != 0 {
+		t.w.err = write.Refused{at, .Partial}
+		return {}, false
+	}
+	p: tape.Presence
+	aerr: runtime.Allocator_Error
+	c, p, aerr = tape.children(t.reader, at, t.w.allocator, .Group)
+	if aerr != nil {
+		t.w.err = aerr
+		return {}, false
+	}
+	if p != .Found {
+		tape.destroy_children(&c)
+		if p == .Not_Loaded {
+			t.w.err = write.Refused{at, .Partial}
+		}
+		return {}, false
+	}
+	return c, true
+}
+
 // Writes the members of the table at `at` that are written in line, at indent `level`, and lists those that are
 // tables after the pending ones, as a frame on `stack`.
 @(private)
 put_table :: proc(t: ^Writing, at: tape.Node_Index, stack: ^[dynamic]Table_Frame, level: int) -> bool {
 	path_to, first := len(t.path), len(t.pending)
-	if !t.sort && t.toml && write.plain_members(&t.w, at) && t.w.nodes[at].kind == .Object {
+	if !t.sort && t.toml && t.w.nodes[at].kind == .Object && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 {
 		// Native TOML has no duplicate keys, so plain tables stream without copying members.
 		for k, end := at + 1, at + tape.Node_Index(t.w.nodes[at].n); k < end; {
 			key := k
@@ -317,7 +345,7 @@ defer_table :: proc(t: ^Writing, m: Member) -> (deferred, ok: bool) {
 		if !push_slice(t, &t.via, t.dots[:]) {
 			return false, false
 		}
-		elements, ok_c := write.children_as_written(&t.w, m.value)
+		elements, ok_c := open_children(t, m.value)
 		if !ok_c {
 			return false, false
 		}
@@ -423,7 +451,7 @@ put_dotted_member :: proc(t: ^Writing, m: Member, level: int) -> bool {
 // Whether the array at `at` holds objects and nothing else, at least one.
 @(private)
 all_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
-	c, ok_c := write.children_as_written(&t.w, at)
+	c, ok_c := open_children(t, at)
 	if !ok_c {
 		return false
 	}
@@ -468,7 +496,7 @@ only_tables :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 @(private)
 collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int, ok: bool) {
 	lo = len(t.members)
-	c, ok_c := write.children_as_written(&t.w, at)
+	c, ok_c := open_children(t, at)
 	if !ok_c {
 		return lo, lo, false
 	}
@@ -551,7 +579,7 @@ check_no_dups :: proc(t: ^Writing, at: tape.Node_Index, lo, hi: int) -> bool {
 		if !ok {
 			return false
 		}
-		owned := raw_data(s) == raw_data(t.w.scratch)
+		owned := write.in_scratch(&t.w, s)
 		if owned {
 			cloned, aerr := strings.clone(s, t.w.allocator)
 			if aerr != nil {
@@ -773,7 +801,6 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		if !ok {
 			return false
 		}
-		defer delete(encoded, t.w.allocator)
 		spell_basic(t, encoded, false, true)
 	case .String, .Plain:
 		if t.toml {
@@ -983,7 +1010,7 @@ spell_basic :: proc(t: ^Writing, s: string, multi: bool, $DIRECT: bool) -> bool 
 	hex := "0123456789abcdef"
 	run := 0
 	for i := 0; i < len(s); {
-		i += write.clean_prefix(transmute([]u8)s[i:], .Toml_Basic)
+		i += toml_clean_prefix(transmute([]u8)s[i:])
 		if i == len(s) {
 			break
 		}
@@ -1020,6 +1047,71 @@ spell_basic :: proc(t: ^Writing, s: string, multi: bool, $DIRECT: bool) -> bool 
 		}
 	}
 	return emit(t, transmute([]u8)s[run:], DIRECT) && emit(t, transmute([]u8)string("\"\"\"" if multi else "\""), DIRECT)
+}
+
+// TOML basic string escape table: control bytes, `"`, `\`, DEL, and non-ASCII bytes.
+@(private = "file", rodata)
+TOML_ESCAPED := [256]bool{0 ..< 32 = true, '"' = true, '\\' = true, 0x7F ..= 0xFF = true}
+
+@(private = "file")
+toml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
+	ONES :: u64(0x0101010101010101)
+	HIGH :: u64(0x8080808080808080)
+	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
+		return (x - ONES) & ~x & HIGH
+	}
+	small := (x - 0x20 * ONES) & ~x & HIGH
+	return small | has_zero(x ~ '"' * ONES) | has_zero(x ~ '\\' * ONES) | has_zero(x ~ 0x7F * ONES) | x & HIGH != 0
+}
+
+when !kernel.NO_SIMD {
+	@(private = "file")
+	Toml_Lanes16 :: #simd[16]u8
+
+	@(private = "file")
+	toml_hits :: #force_inline proc "contextless" (v: Toml_Lanes16) -> bool {
+		return kernel.any_lane16(kernel.control_or_high16(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\')))
+	}
+}
+
+// Longest prefix of `b` with no byte in `TOML_ESCAPED`. Invariant: all loads stay within `b[0 ..< len(b)]`.
+@(private = "file", require_results)
+toml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
+	p := raw_data(b)
+	i := 0
+	when !kernel.NO_SIMD {
+		for ; i + 16 <= len(b); i += 16 {
+			if toml_hits(kernel.load16(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) {
+			if len(b) >= 16 {
+				if i + 16 > len(b) && !toml_hits(kernel.load16(p[len(b) - 16:])) {
+					return len(b)
+				}
+			} else if len(b) >= 8 {
+				if !toml_word_hits(kernel.load8(p)) && !toml_word_hits(kernel.load8(p[len(b) - 8:])) {
+					return len(b)
+				}
+			}
+		}
+	} else {
+		for ; i + 8 <= len(b); i += 8 {
+			if toml_word_hits(kernel.load8(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !toml_word_hits(kernel.load8(p[len(b) - 8:])) {
+			return len(b)
+		}
+	}
+	for ; i < len(b); i += 1 {
+		if TOML_ESCAPED[p[i]] {
+			break
+		}
+	}
+	return i
 }
 
 // Writes the indent of `level` levels.

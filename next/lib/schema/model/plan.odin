@@ -9,12 +9,13 @@ import "core:reflect"
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 @(private)
 NO_KEY :: hook.NO_EXPECTED_KEY
 @(private)
-KEY_MASK :: u64(0xFFFF_FFFF) | u64(0xFFFF) << 32 | u64(tape.SPELLING_DECODE) << 48
+KEY_MASK :: hook.KEY_MASK
 
 @(private)
 Stream_Field_Flag :: enum u8 {
@@ -377,7 +378,7 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		if !collect_type_rules(b, fti, &mr) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
 		clear(&mr.validators) // Type-level named validators live on Type_Node.
 		if b.reg != nil { for x in b.reg.fields { if (x.type == owner_ti.id || x.type == ti.id) && x.field == fname && !read_tag(x.tag, subject, true, &mr, b.scratch) { bad_tag(b, owner_ti.id, fname, mr.refused); return } } }
-		if model_tag, has_mtag := tag_lookup(ftag, "model"); has_mtag && !read_tag(model_tag, subject, true, &mr, b.scratch, swallows = true) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
+		if model_tag, has_mtag := typed.tag_lookup(ftag, "model"); has_mtag && !read_tag(model_tag, subject, true, &mr, b.scratch, swallows = true) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
 		if fmt_tag.required && mr.access == .Read_Only { bad_tag(b, owner_ti.id, fname, "required"); return }
 
 		has_def := false; var_make: Make_Default; var_data: rawptr
@@ -423,11 +424,6 @@ find_struct_info :: proc "contextless" (plan: ^Type_Plan, S: typeid) -> ^Struct_
 }
 
 @(private)
-is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
-	for c in transmute([]u8)name { if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' { return false } }; return true
-}
-
-@(private)
 finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime.Allocator_Error {
 	p.can_stream = true
 	keys_buf := make([dynamic]u8, 0, 256, arena) or_return
@@ -459,7 +455,7 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime
 			if .Nonzero_Default in f.flags { if fi < 64 { si.def_mask0 |= u64(1) << uint(fi) } else { si.has_def_hi = true } }
 			if .Required in f.flags { if fi < 64 { si.req_mask0 |= u64(1) << uint(fi) } else { si.has_req_hi = true } }
 			if .Read_Only not_in f.flags { sf.expected = hook.expected_key(f.name) }
-			if len(f.name) + 3 <= int(max(u8)) && len(keys_buf) <= int(max(u16)) && is_clean_ascii_key(f.name) {
+			if len(f.name) + 3 <= int(max(u8)) && len(keys_buf) <= int(max(u16)) && typed.is_clean_ascii_key(f.name) {
 				sf.key_off, sf.key_size = u16(len(keys_buf)), u8(len(f.name) + 3)
 				append(&keys_buf, '"') or_return; append(&keys_buf, ..transmute([]u8)f.name) or_return; append(&keys_buf, '"', ':') or_return
 			}

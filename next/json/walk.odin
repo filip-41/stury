@@ -279,14 +279,19 @@ root_tail :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 }
 
 // The result of walking the value at `lo` of `src` again for the hook of walk `w`, from the hook's registers `regs`,
-// inside one of the hook's calls. The first walk judged the value within its depth limit. It reads in `w`, with levels
-// of its own and no gaps, and leaves `w` as it found it. Its hook has no `.Rooms`.
+// inside one of the hook's calls. The first walk judged the value within its depth and step limits. It reads in `w`,
+// with levels of its own and no gaps, and leaves `w` as it found it. Its hook has no `.Rooms`.
 @(private)
 walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	#assert(.Rooms not_in C)
 	levels: [REWALK_LEVELS]u32 = ---
 	saved := hook.levels_scope(w, 0)
 	wregs, resume, ind, gap_lo, grow, skip_len := w.regs, w.resume, w.ind, w.gap_lo, w.grow, w.skip_len
+	when LAX {
+		saved_steps := w.steps[0]
+		w.steps[0] = max(u64)
+		defer w.steps[0] = saved_steps
+	}
 	w.stack, w.regs, w.limit, w.room, w.skip_len = raw_data(levels[:]), regs, MAX_LEVELS, REWALK_LEVELS, 0
 	w.depth = hook.held_depth(w.hooks, regs, REWALK_LEVELS)
 	r := enter(raw_data(src)[lo:], raw_data(src)[len(src):], indent_start(w), w, regs^, GAP_OFF, on)

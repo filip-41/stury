@@ -205,16 +205,20 @@ doc_facts_comments_attributes_and_css :: proc(t: ^testing.T) {
 	defer delete(fs_json)
 	testing.expect(t, strings.contains(string(fs_json), `"36"`))
 
-	hdoc, herr := stury.build(transmute([]u8)string(`<!DOCTYPE html><html><body><div class="card" data-id="7"><p>ada</p></div></body></html>`), html.Spec.Html)
+	hdoc, herr := stury.build(transmute([]u8)string(`<!DOCTYPE html><html><body><div class="card" data-id="7"><svg viewBox="0 0 10 10"><foreignObject/></svg><p>ada</p></div></body></html>`), html.Spec.Html)
 	testing.expect_value(t, herr, stury.Error(nil))
 	defer stury.destroy(&hdoc)
-	hhits, hok := stury.css(&hdoc, "div.card")
+	hhits, hok := stury.css(&hdoc, `DIV.card[DATA-ID="7"]`)
 	testing.expect(t, hok && len(hhits.matches) == 1)
 	defer stury.destroy(&hhits)
 	hattrs, haerr := stury.attributes(&hdoc, hhits.matches[0].value)
 	testing.expect_value(t, haerr, nil)
 	defer stury.destroy(hattrs)
 	testing.expect_value(t, len(hattrs), 2)
+	svghits, svgok := stury.css(&hdoc, "svg[viewbox] > foreignobject")
+	testing.expect(t, svgok && len(svghits.matches) == 1)
+	defer stury.destroy(&svghits)
+	expect_jq(t, `[css("DIV.card > P")]`, transmute([]u8)string(`<!DOCTYPE html><html><body><div class="card"><p>ada</p></div></body></html>`), html.Spec.Html, {`["ada"]`})
 }
 
 @(test)

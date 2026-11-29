@@ -15,7 +15,7 @@ import "stury:lib/ops/write"
 
 // A text being written token by token. It points into itself, so it is not copied once `writer_start` returns.
 Writer :: struct {
-	tw: write.Table_Writer,
+	tw: Table_Writer,
 }
 
 // Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
@@ -32,7 +32,7 @@ writer_start :: proc(w: ^Writer, spec := Spec.Csv, opts := Write_Options{}, sink
 	if err != nil {
 		return err
 	}
-	return write.table_writer_start(&w.tw, &FORMATS[spec], cells, d, opts, sink, allocator)
+	return table_writer_start(&w.tw, &FORMATS[spec], cells, d, opts, sink, allocator)
 }
 
 // Writes `kind` with its `text`, as `json.token` takes them. A token the sequence cannot take here is
@@ -40,7 +40,7 @@ writer_start :: proc(w: ^Writer, spec := Spec.Csv, opts := Write_Options{}, sink
 // writer takes the next token.
 @(require_results)
 token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return write.table_writer_token(&w.tw, kind, text)
+	return table_writer_token(&w.tw, kind, text)
 }
 
 // Writes value `node` of `doc`, a document of any format, as a row, or under no framing the tokens of that value: the
@@ -55,10 +55,16 @@ put :: proc(w: ^Writer, doc: ^tape.Document, node := tape.ROOT) -> Write_Error {
 // row with no delimited spelling is refused as `write` refuses it. `w` is not used again.
 @(require_results)
 writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return write.table_writer_end(&w.tw)
+	return table_writer_end(&w.tw)
 }
 
 // Aborts `w` and frees its buffers without flushing pending rows or returning text. `w` is not used again.
 writer_drop :: proc(w: ^Writer) {
-	write.table_writer_drop(&w.tw)
+	table_writer_drop(&w.tw)
+}
+
+// Reports whether `w` has already emitted its header line (at least one streaming batch has been written).
+@(require_results)
+writer_headed :: proc "contextless" (w: ^Writer) -> bool {
+	return w.tw.stream.headed
 }

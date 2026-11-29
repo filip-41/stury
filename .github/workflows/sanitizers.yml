@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "**/*.odin"
+      - "!next/**"
+      - "!bench/**"
+      - "!examples/**"
       - "test/**"
       - ".github/workflows/sanitizers.yml"
       - ".github/actions/setup-odin/**"
@@ -13,6 +16,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  PYTHONUTF8: "1"
 
 concurrency:
   group: sanitizers-${{ github.ref }}
@@ -29,6 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
       - run: PYTHONPATH=test python3 -m runner.cli test --asan --force
 
   tsan:
@@ -37,4 +45,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
       - run: PYTHONPATH=test python3 -m runner.cli test --tsan --force

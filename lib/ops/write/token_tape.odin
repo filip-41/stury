@@ -1,0 +1,287 @@
+package write
+
+import "base:runtime"
+import "core:io"
+import "core:slice"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+
+// Buffered token tape (`Token_Tape`) and whole-document token writer (`Tape_Writer`) for targets whose layout needs a
+// complete `tape.Document` (TOML, XML, HTML, YAML, grow-header DSV).
+
+@(private = "file")
+OPEN_INLINE :: 16
+#assert(OPEN_INLINE > 0, "the stack doubles as it grows")
+
+@(private = "file")
+Open_Container :: struct {
+	at:       tape.Node_Index,
+	children: u32,
+}
+
+#assert(size_of(Open_Container) == 8)
+
+// Self-referential (`open` and `seq` point into inline buffers), so must not be copied after `token_tape_start`.
+Token_Tape :: struct {
+	seq:         Sequence,
+	nodes:       [dynamic]tape.Node,
+	texts:       [dynamic]u8,
+	counts:      [dynamic]tape.Child_Count,
+	open:        [^]Open_Container,
+	open_depth:  int,
+	open_held:   int,
+	open_inline: [OPEN_INLINE]Open_Container,
+}
+
+// Starts `t`; under `framed`, accepts any number of root values wrapped in a synthetic root array.
+@(require_results)
+token_tape_start :: proc(t: ^Token_Tape, framed: bool, max_depth: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	t^ = {}
+	if allocator.procedure == nil {
+		return .Out_Of_Memory
+	}
+	t.nodes.allocator, t.texts.allocator, t.counts.allocator = allocator, allocator, allocator
+	t.open, t.open_held = &t.open_inline[0], OPEN_INLINE
+	sequence_start(&t.seq, framed, max_depth, allocator)
+	if framed {
+		if _, err := append(&t.nodes, tape.Node{kind = .Array, role = .Value}); err != nil {
+			token_tape_drop(t)
+			return err
+		}
+		t.open[0] = Open_Container{at = 0}
+		t.open_depth = 1
+	}
+	return nil
+}
+
+// Frees `t` and invalidates any `Document` returned by `token_tape_document`.
+token_tape_drop :: proc(t: ^Token_Tape) {
+	a := t.seq.allocator
+	sequence_drop(&t.seq)
+	hook.free_stack(t.open, t.open_held, OPEN_INLINE, a)
+	delete(t.nodes)
+	delete(t.texts)
+	delete(t.counts)
+	t^ = {}
+}
+
+// Validates `text`, advances `seq`, and appends to `t` (unless `skip_root && place.root`), rolling back `seq` on OOM when `ROLLBACK` is true.
+@(require_results)
+token_tape_take_under :: #force_inline proc(t: ^Token_Tape, seq: ^Sequence, kind: Token_Kind, text: string, skip_root: bool, $ROLLBACK: bool) -> (place: Place, err: Error) {
+	spelling, ok := token_text_ok(kind, text)
+	if !ok {
+		return {}, Refused{tape.Node_Index(min(u64(max(seq.taken, 0)), u64(max(u32)))), .No_Spelling}
+	}
+	when ROLLBACK {
+		mark := sequence_mark(seq)
+	}
+	place, err = sequence_take(seq, kind)
+	if err != nil {
+		return {}, err
+	}
+	if skip_root && place.root {
+		return place, nil
+	}
+	if err = token_tape_push(t, kind, text, spelling, !place.value); err != nil {
+		when ROLLBACK {
+			sequence_undo(seq, mark)
+		}
+		return {}, err
+	}
+	return place, nil
+}
+
+// Validates `text`, advances `t.seq`, and appends the token to `t`; leaves `t` unchanged on any error.
+@(require_results)
+token_tape_take :: proc(t: ^Token_Tape, kind: Token_Kind, text: string) -> Error {
+	_, err := token_tape_take_under(t, &t.seq, kind, text, false, true)
+	return err
+}
+
+@(private = "file", rodata)
+TOKEN_KIND := [Token_Kind]tape.Kind {
+	.Object = .Object,
+	.Array  = .Array,
+	.Key    = .String,
+	.String = .String,
+	.Number = .Number,
+	.True   = .True,
+	.False  = .False,
+	.Null   = .Null,
+	.Close  = .End,
+}
+
+@(private = "file", require_results)
+token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: string, spelling: u16, counts_child: bool) -> Error {
+	if kind == .Close {
+		closed := t.open[t.open_depth - 1]
+		count := closed.children
+		if count >= u32(tape.MAX_CHILDREN) {
+			if _, err := append(&t.counts, tape.Child_Count{node = closed.at, count = count}); err != nil {
+				return err
+			}
+		}
+		t.open_depth -= 1
+		node := &t.nodes[closed.at]
+		node.n = u32(len(t.nodes)) - u32(closed.at)
+		node.spelling = u16(min(count, u32(tape.MAX_CHILDREN)))
+		return nil
+	}
+	when size_of(int) > size_of(u32) {
+		if len(t.nodes) >= int(tape.NO_NODE) - 1 {
+			return .Out_Of_Memory
+		}
+	}
+	texts_len := len(t.texts)
+	node := tape.Node{kind = TOKEN_KIND[kind], role = .Key if kind == .Key else .Value, spelling = spelling, lo = u64(texts_len)}
+	if kind == .Key || kind == .String || kind == .Number {
+		when size_of(int) > size_of(u32) {
+			if len(text) > int(max(u32)) {
+				return .Out_Of_Memory
+			}
+		}
+		if len(text) > max(int) - texts_len {
+			return .Out_Of_Memory
+		}
+		node.n = u32(len(text))
+		append(&t.texts, text) or_return
+	}
+	nodes_len := len(t.nodes)
+	if _, err := append(&t.nodes, node); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+		return err
+	}
+	opens := kind == .Object || kind == .Array
+	if opens {
+		if t.open_depth == t.open_held {
+			if aerr := hook.grow_stack(&t.open, &t.open_held, OPEN_INLINE, t.nodes.allocator); aerr != nil {
+				(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len
+				return aerr
+			}
+		}
+		t.open[t.open_depth] = Open_Container{at = tape.Node_Index(nodes_len)}
+		t.open_depth += 1
+	}
+	// A member counts at its key, an element at its value (`!place.value`).
+	parent := t.open_depth - (2 if opens else 1)
+	if parent >= 0 && counts_child {
+		t.open[parent].children += 1
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: string) -> (spelling: u16, ok: bool) {
+	if kind == .Key || kind == .String {
+		ascii, valid := kernel.utf8_valid_fast(transmute([]u8)text)
+		return tape.SPELLING_ASCII if ascii else 0, valid
+	}
+	if kind != .Number {
+		return 0, true
+	}
+	return scan_json_number(transmute([]u8)text, true)
+}
+
+// Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.
+token_tape_reset :: proc(t: ^Token_Tape) {
+	assert(t.seq.framed && t.open_held >= 1 && cap(t.nodes) >= 1)
+	clear(&t.nodes)
+	clear(&t.texts)
+	clear(&t.counts)
+	t.open_depth = 1
+	t.open[0] = Open_Container{at = 0}
+	t.seq.depth, t.seq.has_root, t.seq.taken = 0, false, 0
+	append(&t.nodes, tape.Node{kind = .Array, role = .Value})
+}
+
+@(require_results)
+token_tape_done :: #force_inline proc "contextless" (t: ^Token_Tape) -> bool {
+	return sequence_done(&t.seq)
+}
+
+// Neutral format for `Token_Tape` documents (decoded UTF-8 strings and strict RFC 8259 decimal numbers).
+@(private = "file", rodata)
+TOKEN_FORMAT := tape.Format {
+	name      = "tokens",
+	id        = 0,
+	options   = .None,
+	facts     = {},
+	caps      = {.Json_Numbers},
+	dups      = .Last,
+	number    = proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
+		n, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+		return n
+	},
+	same_text = proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
+		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	},
+	key_hash  = proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+		return tape.text_hash(src[t.lo:][:t.n])
+	},
+}
+
+// Borrows a `tape.Document` over `t`'s buffered tokens (valid until `token_tape_drop`; caller does not destroy it).
+@(require_results)
+token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
+	if t.seq.framed {
+		count := t.open[0].children
+		t.nodes[0].n = u32(len(t.nodes))
+		t.nodes[0].spelling = u16(min(count, u32(tape.MAX_CHILDREN)))
+		if count >= u32(tape.MAX_CHILDREN) {
+			if len(t.counts) > 0 && t.counts[0].node == 0 {
+				t.counts[0].count = count
+			} else if _, err = append(&t.counts, tape.Child_Count{node = 0, count = count}); err != nil {
+				return {}, err
+			}
+		}
+	}
+	if len(t.counts) > 1 {
+		slice.sort_by(t.counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+	}
+	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], format = &TOKEN_FORMAT, allocator = t.nodes.allocator}, nil
+}
+
+// Self-referential (`tokens` points into itself), so must not be copied after `tape_writer_start`.
+Tape_Writer :: struct {
+	tokens:    Token_Tape,
+	write_out: Write_Out,
+	opts:      Options,
+	sink:      io.Writer,
+	allocator: runtime.Allocator,
+	spec:      u8,
+}
+
+// Starts `w` after the target validates `spec` and `opts`; rejects non-root `opts.node` with `Bad_Option{"node"}`.
+@(require_results)
+tape_writer_start :: proc(w: ^Tape_Writer, spec: u8, opts: Options, sink: io.Writer, allocator: runtime.Allocator, write_out: Write_Out) -> Error {
+	if opts.node != tape.ROOT {
+		return tape.Bad_Option{"node"}
+	}
+	w^ = {}
+	token_tape_start(&w.tokens, false, 0, allocator) or_return
+	w.write_out, w.opts, w.sink, w.allocator, w.spec = write_out, opts, sink, allocator, spec
+	return nil
+}
+
+// Writes the buffered token document via `write_out`, frees `w`, and returns caller-owned bytes in buffer mode.
+@(require_results)
+tape_writer_end :: proc(w: ^Tape_Writer) -> (text: []u8, err: Error) {
+	defer tape_writer_drop(w)
+	if !token_tape_done(&w.tokens) {
+		return nil, Refused{tape.Node_Index(w.tokens.seq.taken), .Malformed}
+	}
+	doc := token_tape_document(&w.tokens) or_return
+	if w.sink.procedure != nil {
+		_, err = to_sink(w.sink, &doc, w.spec, w.opts, w.allocator, w.write_out)
+		return nil, err
+	}
+	text, _, err = to_buffer(&doc, w.spec, w.opts, w.allocator, w.write_out)
+	return
+}
+
+tape_writer_drop :: proc(w: ^Tape_Writer) {
+	token_tape_drop(&w.tokens)
+	w^ = {}
+}

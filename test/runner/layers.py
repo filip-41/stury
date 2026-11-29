@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .graph import IMPORT_RE, iter_root_odin_files, strip_comments
+from .graph import IMPORT_RE, iter_root_odin_files, stripped_text
 from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
@@ -70,7 +70,7 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
     for path in iter_root_odin_files(root):
         rel_file = path.relative_to(root).as_posix()
         src = path.parent.relative_to(root).as_posix()
-        stripped = strip_comments(path.read_text(encoding="utf-8"))
+        stripped = stripped_text(path)
         for m in IMPORT_RE.finditer(stripped):
             target = m.group(1)
             if target.startswith(("core:", "base:", "vendor:")):
@@ -89,7 +89,7 @@ def check_test_deadlines(test_pkgs: tuple[str, ...], root: Path = REPO_ROOT) -> 
     bad: list[str] = []
     for pkg in test_pkgs:
         for path in sorted((root / pkg).glob("*.odin")):
-            stripped = strip_comments(path.read_text(encoding="utf-8"))
+            stripped = stripped_text(path)
             lines = stripped.splitlines()
             i = 0
             while i < len(lines):

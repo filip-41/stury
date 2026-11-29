@@ -50,6 +50,108 @@ last_index_byte :: #force_inline proc "contextless" (src: []u8, c: u8) -> int {
 	return scan(src, c, .Back)
 }
 
+// Returns the index of the first occurrence of `needle` in `haystack`, or -1.
+// Returns 0 when `needle` is empty.
+@(require_results)
+index_bytes :: proc "contextless" (haystack, needle: []u8) -> int #no_bounds_check {
+	nlen := len(needle)
+	if nlen == 0 {
+		return 0
+	}
+	if nlen > len(haystack) {
+		return -1
+	}
+	if nlen == 1 {
+		return index_byte(haystack, raw_data(needle)[0])
+	}
+	return scan_bytes(haystack, needle)
+}
+
+// Inner `index_bytes` loop for `2 <= len(needle) <= len(haystack)`.
+// `#no_bounds_check` relies on `nlen >= 2`, `limit = hlen - (nlen - 1) >= 1`, and loop guards keeping
+// `h[i:]` and `h[i + last_off:]` in bounds for every SIMD load and tail check.
+@(private, require_results)
+index_bytes_loop :: #force_inline proc "contextless" (haystack, needle: []u8, $BULK: bool) -> int #no_bounds_check {
+	nlen := len(needle)
+	hlen := len(haystack)
+	nd := raw_data(needle)
+	first := nd[0]
+	h := raw_data(haystack)
+	last_off := nlen - 1
+	last := nd[last_off]
+	mid_len := nlen - 2
+	limit := hlen - last_off
+	i := 0
+	when NO_SIMD {
+		for i < limit {
+			rel := index_byte(haystack[i:limit], first)
+			if rel < 0 {
+				return -1
+			}
+			pos := i + rel
+			if h[pos + last_off] == last && bytes_equal(h[pos + 1:], nd[1:], mid_len) {
+				return pos
+			}
+			i = pos + 1
+		}
+		return -1
+	} else {
+		when BULK {
+			for ; limit - i >= 64; i += 64 {
+				m := transmute(Block)simd.bit_and(
+					transmute(W)eq(load(h[i:]), first),
+					transmute(W)eq(load(h[i + last_off:]), last),
+				)
+				if any_lane(m) {
+					for bits := pack(m); bits != 0; bits &= bits - 1 {
+						pos := i + int(intrinsics.count_trailing_zeros(bits))
+						if bytes_equal(h[pos + 1:], nd[1:], mid_len) {
+							return pos
+						}
+					}
+				}
+			}
+		}
+		first_v := V(first)
+		last_v := V(last)
+		for ; limit - i >= 16; i += 16 {
+			m := simd.bit_and(simd.lanes_eq(load16(h[i:]), first_v), simd.lanes_eq(load16(h[i + last_off:]), last_v))
+			if any_lane16(m) {
+				for bits := pack16(m); bits != 0; bits &= bits - 1 {
+					pos := i + int(intrinsics.count_trailing_zeros(bits))
+					if bytes_equal(h[pos + 1:], nd[1:], mid_len) {
+						return pos
+					}
+				}
+			}
+		}
+		for ; i < limit; i += 1 {
+			if h[i] == first && h[i + last_off] == last && bytes_equal(h[i + 1:], nd[1:], mid_len) {
+				return i
+			}
+		}
+		return -1
+	}
+}
+
+// Returns true if the `n` bytes at `a` and `b` are equal (`n >= 0`).
+// `#no_bounds_check` relies on `n - k >= 8` and `k < n` guarding every load.
+@(private = "file", require_results)
+bytes_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
+	k := 0
+	for ; n - k >= 8; k += 8 {
+		if load8(a[k:]) != load8(b[k:]) {
+			return false
+		}
+	}
+	for ; k < n; k += 1 {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
+}
+
 // Returns the number of bytes equal to `c` in `src`.
 @(require_results)
 count_byte :: proc "contextless" (src: []u8, c: u8) -> int {

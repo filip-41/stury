@@ -970,9 +970,23 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		fa := Fail_On_Slice{backing = mem.tracking_allocator(&track)}
 		f_alloc := runtime.Allocator{fail_proc, &fa}
 
-		demand, _ := tape.demand_of({[]tape.Step{tape.Name("id")}})
+		// Wide records whose kept subtrees exceed the initial pre-carved slab estimate, forcing overflow adoption into `r.block.outgrown`.
+		wb := strings.builder_make()
+		defer strings.builder_destroy(&wb)
+		for i in 0 ..< 600 {
+			fmt.sbprintf(&wb, `{{"id":%d,"vals":[`, i)
+			for j in 0 ..< 32 {
+				if j > 0 {
+					strings.write_byte(&wb, ',')
+				}
+				fmt.sbprintf(&wb, "%d", j)
+			}
+			strings.write_string(&wb, "]}\n")
+		}
+		wide_src := transmute([]u8)strings.to_string(wb)
+		demand, _ := tape.demand_of({[]tape.Step{tape.Name("vals")}})
 		defer tape.destroy_demand(&demand)
-		r := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+		r := json.records_open(wide_src, .Lines, .Json, {runner = &pool.runner})
 		out := make([]tape.Record, 512)
 		docs := make([]tape.Document, 512)
 		defer delete(out)
@@ -992,7 +1006,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 	// H3: `quarantine` OOM mid-batch in `records_validate_chunks` keeps `r.index`/`r.pos` synced with `out[:n]`.
 	{
 		ca := testkit.Failing{backing = context.allocator, fail_at = 1, sticky = true}
-		q := make([dynamic]json.Bad_Record, testkit.failing_allocator(&ca))
+		q := make([dynamic]json.Bad_Record, 0, 2, testkit.failing_allocator(&ca))
 		defer delete(q)
 		r := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
 		r.quarantine = &q
@@ -1007,7 +1021,7 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 }
 
 // Verifies parallel `records_validate` mid-chunk batch splitting (`len(out) = 4`) on an input >= 128 KiB (past the
-// release `parallel_records_from()` threshold) with multiple bad records inside chunk 0, chunk 1, and later chunks,
+// release `PARALLEL_RECORDS_FROM` threshold) with multiple bad records inside chunk 0, chunk 1, and later chunks,
 // checking exact bad-record, `r.index`, `r.pos`, and `quarantine` parity with serial `records_validate`.
 @(test)
 perf4_records_parallel_validate_mid_chunk_split :: proc(t: ^testing.T) {

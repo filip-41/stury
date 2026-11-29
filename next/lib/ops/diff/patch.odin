@@ -27,7 +27,7 @@ encode_pointer :: proc(steps: []tape.Step, allocator := context.allocator) -> (r
 		return "", nil
 	}
 	ibuf: [24]u8 = ---
-	total := 0
+	total := u64(0)
 	for s in steps {
 		total += 1
 		#partial switch step in s {
@@ -36,10 +36,13 @@ encode_pointer :: proc(steps: []tape.Step, allocator := context.allocator) -> (r
 				total += 2 if (b == '~' || b == '/') else 1
 			}
 		case tape.Index:
-			total += len(strconv.write_int(ibuf[:], i64(step), 10))
+			total += u64(len(strconv.write_int(ibuf[:], i64(step), 10)))
+		}
+		if total > u64(max(int)) {
+			return "", .Out_Of_Memory
 		}
 	}
-	buf := make([]u8, total, allocator) or_return
+	buf := make([]u8, int(total), allocator) or_return
 	w := 0
 	for s in steps {
 		buf[w] = '/'
@@ -70,7 +73,7 @@ encode_pointer :: proc(steps: []tape.Step, allocator := context.allocator) -> (r
 
 // Decodes an RFC 6901 JSON Pointer into its unescaped reference tokens (`~1` -> `/`, `~0` -> `~`).
 // `""` decodes to an empty slice. Non-empty pointers must start with `'/'`.
-// Caller frees each token and the returned slice (or allocates into an arena).
+// Caller frees the result with `destroy_pointer_tokens` (or allocates into an arena).
 @(require_results)
 decode_pointer :: proc(ptr: string, allocator := context.allocator) -> (tokens: []string, err: Pointer_Error) {
 	if len(ptr) == 0 {
@@ -79,6 +82,9 @@ decode_pointer :: proc(ptr: string, allocator := context.allocator) -> (tokens: 
 	if ptr[0] != '/' {
 		return nil, .Missing_Slash
 	}
+	if allocator.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
 	count := 0
 	for b in transmute([]u8)ptr {
 		if b == '/' {
@@ -86,7 +92,7 @@ decode_pointer :: proc(ptr: string, allocator := context.allocator) -> (tokens: 
 		}
 	}
 	out, aerr := make([]string, count, allocator)
-	if aerr != nil {
+	if aerr != nil || len(out) < count {
 		return nil, .Out_Of_Memory
 	}
 	filled := 0
@@ -115,13 +121,14 @@ decode_pointer :: proc(ptr: string, allocator := context.allocator) -> (tokens: 
 		raw := ptr[start:i]
 		if escapes == 0 {
 			cloned, cerr := strings.clone(raw, allocator)
-			if cerr != nil {
+			if cerr != nil || len(cloned) < len(raw) {
 				return nil, .Out_Of_Memory
 			}
 			out[t] = cloned
 		} else {
-			buf, berr := make([]u8, len(raw) - escapes, allocator)
-			if berr != nil {
+			need := len(raw) - escapes
+			buf, berr := make([]u8, need, allocator)
+			if berr != nil || len(buf) < need {
 				return nil, .Out_Of_Memory
 			}
 			w := 0
@@ -249,7 +256,7 @@ when size_of(int) == 8 {
 	#assert(size_of(Patch_Task) == 80)
 }
 
-@(private = "file")
+@(private = "file", require_results)
 emit_patch_op :: proc(d: ^Differ, ops: ^[dynamic]Patch_Op, op: Patch_Op_Kind, v: Val) -> Error {
 	if d.opts.max_changes > 0 && len(ops) >= d.opts.max_changes {
 		d.truncated = true
@@ -387,7 +394,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 	return p, nil
 }
 
-@(private = "file")
+@(private = "file", require_results)
 push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.Node_Index, depth: int) -> Error {
 	members := collect_object_members(d, a, b) or_return
 	#reverse for m in members {
@@ -404,7 +411,7 @@ push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.No
 	return nil
 }
 
-@(private = "file")
+@(private = "file", require_results)
 push_patch_array :: proc(
 	d: ^Differ,
 	stack: ^[dynamic]Patch_Task,
@@ -415,6 +422,9 @@ push_patch_array :: proc(
 	xs := val_elements(d, 0, a) or_return
 	ys := val_elements(d, 1, b) or_return
 	removed, added, ok := sequence_edits(d, xs, ys, depth) or_return
+	if d.too_deep {
+		return nil
+	}
 	if !ok {
 		emit_patch_op(d, ops, .Replace, b) or_return
 		d.truncated = true
@@ -423,7 +433,7 @@ push_patch_array :: proc(
 
 	// Walk Myers edits left-to-right maintaining the live index invariant:
 	// before each hunk, `live[0 ..< lo_j] == ys[0 ..< lo_j]` and `live[lo_j ..] == xs[lo_i ..]`.
-	tasks := make([dynamic]Patch_Task, 0, max(len(xs), len(ys)), d.scratch) or_return
+	base := len(stack)
 	i, j := 0, 0
 	for i < len(xs) || j < len(ys) {
 		if i < len(xs) && j < len(ys) && !removed[i] && !added[j] {
@@ -444,20 +454,18 @@ push_patch_array :: proc(
 		add_n := j - lo_j
 		paired := min(rem_n, add_n)
 		for k in 0 ..< paired {
-			append(&tasks, Patch_Task{kind = .Diff, a = val_node(xs[lo_i + k]), b = val_node(ys[lo_j + k]), step = tape.Index(lo_j + k), has_s = true, depth = u32(depth + 1)}) or_return
+			append(stack, Patch_Task{kind = .Diff, a = val_node(xs[lo_i + k]), b = val_node(ys[lo_j + k]), step = tape.Index(lo_j + k), has_s = true, depth = u32(depth + 1)}) or_return
 		}
 		// Excess removals: each removes at `lo_j + paired`, shifting subsequent elements left into place.
 		for _ in paired ..< rem_n {
-			append(&tasks, Patch_Task{kind = .Emit_Op, op = .Remove, step = tape.Index(lo_j + paired), has_s = true}) or_return
+			append(stack, Patch_Task{kind = .Emit_Op, op = .Remove, step = tape.Index(lo_j + paired), has_s = true}) or_return
 		}
 		// Excess additions: insert sequentially at `lo_j + k` (`k = paired ..< add_n`).
 		for k in paired ..< add_n {
-			append(&tasks, Patch_Task{kind = .Emit_Op, op = .Add, b = val_node(ys[lo_j + k]), step = tape.Index(lo_j + k), has_s = true}) or_return
+			append(stack, Patch_Task{kind = .Emit_Op, op = .Add, b = val_node(ys[lo_j + k]), step = tape.Index(lo_j + k), has_s = true}) or_return
 		}
 	}
 
-	#reverse for t in tasks {
-		append(stack, t) or_return
-	}
+	slice.reverse(stack[base:])
 	return nil
 }

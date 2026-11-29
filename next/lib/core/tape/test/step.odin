@@ -35,40 +35,6 @@ slices :: proc() -> (all: [dynamic]tape.Slice) {
 	return
 }
 
-// `slice_takes` over a known count takes the elements the definition gives, and over an unknown one takes each element
-// some array of more elements takes, and no other unless its end counts from the end.
-@(test)
-slice_takes_what_the_definition_gives :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	for s in slices() {
-		for count in 1 ..= 9 {
-			taken := slice_elements(s, count)
-			for e in 0 ..< 10 {
-				want := false
-				for k in taken {
-					want ||= k == e
-				}
-				testing.expectf(t, tape.slice_takes(s, u64(e), u64(count)) == want, "%v of %d elements, element %d: %v", s, count, e, !want)
-			}
-		}
-		for e in 0 ..< 10 {
-			possible := false
-			for count in e + 1 ..= e + 20 {
-				for k in slice_elements(s, count) {
-					possible ||= k == e
-				}
-			}
-			// An end counted from the end may take any element once the array is long enough, which the rule allows
-			// whatever the arrays are, so only a slice with no such end is exact.
-			hi, bounded := s.hi.?
-			takes := tape.slice_takes(s, u64(e), 0)
-			testing.expectf(t, takes || !possible, "%v of an unknown count, element %d: not taken", s, e)
-			testing.expectf(t, takes == possible || bounded && hi < 0, "%v of an unknown count, element %d: %v", s, e, takes)
-		}
-	}
-}
-
 // `slice_cut` is `max(u64)` for a slice counted from the end, and else the index past the last element any array
 // gives, the one past the slice's last element when it takes any.
 @(test)
@@ -83,15 +49,12 @@ slice_cuts_past_its_last_element :: proc(t: ^testing.T) {
 			continue
 		}
 		last := -1
-		for e in 0 ..< 64 {
-			for k in slice_elements(s, 200) {
-				if k == e {
-					last = e
-				}
+		taken := slice_elements(s, 200)
+		for k in taken {
+			if k < 64 {
+				last = max(last, k)
 			}
-		}
-		for e in int(min(cut, 64)) ..< 64 {
-			testing.expectf(t, !tape.slice_takes(s, u64(e), 0), "%v cut at %d takes %d", s, cut, e)
+			testing.expectf(t, u64(k) < cut, "%v cut at %d takes %d", s, cut, k)
 		}
 		if last >= 0 && last < 63 {
 			testing.expectf(t, cut == u64(last + 1), "%v takes up to %d, cut at %d", s, last, cut)
@@ -103,33 +66,10 @@ slice_cuts_past_its_last_element :: proc(t: ^testing.T) {
 }
 
 @(test)
-step_reach_counts_back_from_the_end :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	N :: tape.Name
-	cases := [?]struct {
-		step:  tape.Step,
-		reach: u64,
-	}{{N("a"), 0}, {tape.All{}, 0}, {tape.Index(0), 0}, {tape.Index(5), 0}, {tape.Index(-1), 1}, {tape.Index(-7), 7}, {tape.Slice{0, nil, 0}, 0}, {tape.Slice{2, 5, 0}, 0}, {tape.Slice{-3, nil, 0}, 3}, {tape.Slice{1, -2, 0}, 2}, {tape.Slice{-3, -5, 0}, 5}, {tape.Slice{-5, -3, 0}, 5}, {tape.Slice{-1, 4, 2}, 1}}
-	for c in cases {
-		testing.expectf(t, tape.step_reach(c.step) == c.reach, "%v: %d", c.step, tape.step_reach(c.step))
-	}
-}
-
-@(test)
-steps_enter_the_values_they_read :: proc(t: ^testing.T) {
+step_refused_matches_scalar_kinds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for kind in tape.Kind.Null ..= tape.Kind.Object {
-		array, object := kind == .Array, kind == .Object
-		testing.expect_value(t, tape.step_enters(tape.Name("a"), kind), object)
-		testing.expect_value(t, tape.step_enters(tape.Index(0), kind), array)
-		testing.expect_value(t, tape.step_enters(tape.All{}, kind), array || object)
-		testing.expect_value(t, tape.step_enters(tape.Slice{}, kind), array)
 		testing.expect_value(t, tape.step_refused(kind), tape.Presence.Missing if kind == .Null else .Wrong_Kind)
-	}
-	for taken in u64(0) ..= 4 {
-		for alls_end in u64(0) ..= 4 {
-			testing.expect_value(t, tape.path_refused(taken, alls_end), tape.Presence.Missing if taken >= alls_end else .Wrong_Kind)
-		}
 	}
 }
 
@@ -148,91 +88,10 @@ indexes_count_from_either_end :: proc(t: ^testing.T) {
 	}
 }
 
+// `read_dups`, `path_settles`, and `path_final` across duplicate policies.
 @(test)
-all_takes_by_limit_object_and_policy :: proc(t: ^testing.T) {
+read_dups_and_path_depths :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for limit in i32(-1) ..= 3 {
-		for index in u64(0) ..= 4 {
-			for object in ([]bool{false, true}) {
-				for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
-					want := limit <= 0 || index < u64(limit) || object && dups != .First
-					testing.expectf(t, tape.all_takes(limit, index, object, dups) == want, "limit %d index %d object %v %v", limit, index, object, dups)
-				}
-			}
-		}
-	}
-}
-
-// A child is taken by its place as its step's own rule takes it, an element only in an array, and by no `Name`.
-@(test)
-children_take_by_their_step_rule :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	for count in u64(0) ..= 4 {
-		for e in u64(0) ..< count {
-			for object in ([]bool{false, true}) {
-				for i in i64(-3) ..= 3 {
-					at, in_array := tape.index_in(i, count)
-					testing.expectf(t, tape.child_takes(tape.Index(i), e, count, object, .Last) == (!object && in_array && at == e), "[%d] %d of %d object %v", i, e, count, object)
-				}
-				for s in slices() {
-					testing.expectf(t, tape.child_takes(s, e, count, object, .Last) == (!object && tape.slice_takes(s, e, count)), "%v %d of %d object %v", s, e, count, object)
-				}
-				for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
-					testing.expect_value(t, tape.child_takes(tape.All{2}, e, count, object, dups), tape.all_takes(2, e, object, dups))
-				}
-				testing.expect(t, !tape.child_takes(tape.Name("a"), e, count, object, .Last))
-			}
-		}
-	}
-}
-
-// The first member of a key is taken under every policy, and a later one passed under `.First`, taken in place of the
-// one before under `.Last` and beside it under any other.
-@(test)
-names_take_repeated_keys_by_policy :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
-		testing.expect_value(t, tape.name_take(dups, false), tape.Name_Take.Take)
-		want := tape.Name_Take.Pass if dups == .First else .Replace if dups == .Last else .Take
-		testing.expect_value(t, tape.name_take(dups, true), want)
-	}
-}
-
-// Steps that take back, take one, replace and replay, each over the policies.
-@(test)
-steps_take_one_replace_and_replay :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	N :: tape.Name
-	for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
-		testing.expect_value(t, tape.step_takes_one(N("a"), dups), dups == .First)
-		testing.expect_value(t, tape.step_replaces(N("a"), dups), dups == .Last)
-		for step in ([]tape.Step{tape.All{}, tape.Index(0), tape.Index(-1), tape.Slice{1, nil, 0}, tape.Slice{-1, nil, 0}}) {
-			_, is_index := step.(tape.Index)
-			positive := is_index && step.(tape.Index) >= 0
-			testing.expectf(t, tape.step_takes_one(step, dups) == positive, "%v %v", step, dups)
-			negative := tape.step_reach(step) > 0
-			testing.expectf(t, tape.step_replaces(step, dups) == negative, "%v %v", step, dups)
-		}
-	}
-	// An element from the end is read again only when a name follows it and the format can walk a value alone.
-	for rewalks in ([]bool{false, true}) {
-		steps := [][]tape.Step{
-			{tape.Index(-1), N("a")},
-			{tape.Index(-1)},
-			{tape.Index(0), N("a")},
-			{tape.Index(-1), tape.All{}},
-			{N("a"), tape.Index(-2), N("b")},
-			{tape.Slice{-2, nil, 0}, N("a")},
-			{tape.Slice{1, -1, 0}, N("a")},
-			{tape.Slice{-2, nil, 0}},
-		}
-		wants := [][]bool{{true, false}, {false}, {false, false}, {false, false}, {false, true, false}, {true, false}, {false, false}, {false}}
-		for path, i in steps {
-			for at in 0 ..< len(path) {
-				testing.expectf(t, tape.step_replays(path, at, rewalks) == (wants[i][at] && rewalks), "%v at %d rewalks %v", path, at, rewalks)
-			}
-		}
-	}
 	for dups in tape.Duplicates.Default ..= tape.Duplicates.Group {
 		for own in tape.Duplicates.Last ..= tape.Duplicates.Group {
 			f := tape.Format{dups = own}
@@ -387,26 +246,15 @@ byte_strings_read_as_their_payload :: proc(t: ^testing.T) {
 	testing.expect(t, ok && text == "seven")
 }
 
-// Regression cases for empty-container `child_takes`, statically empty `slice_cut`, out-of-range `step_replays`, and
-// asymmetric `same_keys` decode flags.
+// Regression cases for statically empty `slice_cut` and asymmetric `same_keys` decode flags.
 @(test)
 step_boundary_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// `count == 0` is an empty array in `child_takes`, not `slice_takes`'s unknown-count sentinel.
-	testing.expect(t, !tape.child_takes(tape.Slice{0, 5, 0}, 0, 0, false, .Last))
-	testing.expect(t, !tape.child_takes(tape.Slice{0, nil, 0}, 0, 0, false, .Last))
-	testing.expect(t, !tape.child_takes(tape.Slice{-1, nil, 0}, 0, 0, false, .Last))
 	// Statically empty positive slices cut immediately at 0.
 	testing.expect_value(t, tape.slice_cut(tape.Slice{5, 3, 0}), u64(0))
 	testing.expect_value(t, tape.slice_cut(tape.Slice{5, 5, 0}), u64(0))
 	testing.expect_value(t, tape.slice_cut(tape.Slice{0, 0, 2}), u64(0))
 	testing.expect_value(t, tape.slice_cut(tape.Slice{2_000_000, 1_000_000, 0}), u64(0))
-	// Out-of-bounds `at` in `step_replays` returns false rather than panicking.
-	path := []tape.Step{tape.Index(-1), tape.Name("a")}
-	testing.expect(t, !tape.step_replays(path, -1, true))
-	testing.expect(t, !tape.step_replays(path, len(path), true))
-	testing.expect(t, !tape.step_replays(path, len(path) + 5, true))
-	testing.expect(t, tape.step_replays(path, 0, true))
 	// `same_keys` folds `a.kind == b.kind`: asymmetric `SPELLING_DECODE` and `.Number` key vs value roles still dispatch.
 	f := tape.Format{same_text = number_key_same}
 	src := transmute([]u8)string("1 2")
@@ -422,4 +270,75 @@ step_boundary_regressions :: proc(t: ^testing.T) {
 	num_key_b := tape.Token{lo = 2, n = 1, kind = .Number, role = .Key}
 	testing.expect(t, !tape.same_keys(&f, src, num_val_a, src, num_val_b))
 	testing.expect(t, tape.same_keys(&f, src, num_val_a, src, num_key_b))
+}
+
+@(test)
+raw_key_eq_short_covers_lengths_0_to_16 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testing.expect(t, tape.raw_key_eq_short(nil, nil, 0))
+	a_buf, b_buf: [24]u8
+	for i in 0 ..< len(a_buf) {
+		a_buf[i] = u8('a' + i)
+		b_buf[i] = u8('A' + i)
+	}
+	for n in 0 ..= 16 {
+		// Place spans at offset 3 so unaligned loads are exercised and sentinel bytes surround the span.
+		a := a_buf[3:]
+		b := b_buf[3:]
+		copy(b[:n], a[:n])
+		testing.expectf(t, tape.raw_key_eq_short(raw_data(a), raw_data(b), n), "equal n=%d", n)
+		for pos in 0 ..< n {
+			b[pos] ~= 1
+			testing.expectf(t, !tape.raw_key_eq_short(raw_data(a), raw_data(b), n), "differs n=%d pos=%d", n, pos)
+			b[pos] ~= 1
+		}
+	}
+}
+
+@(test)
+read_budget_and_option_helpers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	p: tape.Pieces
+	testing.expect(t, !tape.read_lax({}))
+	testing.expect(t, tape.read_lax({budget = {steps = 1}}))
+	testing.expect(t, tape.read_lax({pieces = &p}))
+	testing.expect(t, tape.read_lax({budget = {steps = 5}, pieces = &p}))
+
+	testing.expect_value(t, tape.read_depth({}), u64(tape.DEFAULT_DEPTH))
+	testing.expect_value(t, tape.read_depth({budget = {depth = 1}}), u64(1))
+	testing.expect_value(t, tape.read_depth({budget = {depth = max(u32)}}), u64(max(u32)))
+
+	testing.expect_value(t, tape.read_steps({}), max(u64))
+	testing.expect_value(t, tape.read_steps({budget = {steps = 1}}), u64(2))
+	testing.expect_value(t, tape.read_steps({budget = {steps = 99}}), u64(100))
+	testing.expect_value(t, tape.read_steps({budget = {steps = max(u64) - 1}}), max(u64))
+	testing.expect_value(t, tape.read_steps({budget = {steps = max(u64)}}), max(u64))
+
+	cap_nodes := int(min(u64(tape.NO_NODE) - 1, u64(max(int) / size_of(tape.Node))))
+	testing.expect_value(t, tape.node_most(0, {}), 0)
+	testing.expect_value(t, tape.node_most(500, {}), 500)
+	testing.expect_value(t, tape.node_most(500, {budget = {nodes = 120}}), 120)
+	testing.expect_value(t, tape.node_most(80, {budget = {nodes = 120}}), 80)
+	testing.expect_value(t, tape.node_most(max(u64), {}), cap_nodes)
+	testing.expect_value(t, tape.node_most(max(u64), {budget = {nodes = max(u32)}}), cap_nodes)
+}
+
+@(test)
+dups_validation_rules :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	plain := tape.Format{name = "plain", refuses = {.Ragged}, options = .None}
+	ahead := tape.Format{name = "ahead", caps = {.Names_Ahead}, refuses = {.Bare_Quote}, options = .Dsv}
+
+	for d in tape.Duplicates.Default ..= tape.Duplicates.Group {
+		opts := tape.Options{dups = d}
+		testing.expectf(t, tape.validate_dups(nil, opts) == (d != .Refuse), "validate nil %v", d)
+		testing.expectf(t, tape.validate_dups(&plain, opts) == (d != .Refuse), "validate plain %v", d)
+		testing.expectf(t, tape.validate_dups(&ahead, opts), "validate ahead %v", d)
+
+		want_nil := d != .All && d != .Refuse
+		want_ahead := d != .All
+		testing.expectf(t, tape.path_dups(nil, opts) == want_nil, "path nil %v", d)
+		testing.expectf(t, tape.path_dups(&plain, opts) == want_nil, "path plain %v", d)
+		testing.expectf(t, tape.path_dups(&ahead, opts) == want_ahead, "path ahead %v", d)
+	}
 }

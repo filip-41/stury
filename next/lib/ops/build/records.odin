@@ -24,43 +24,127 @@ Record_Walk :: struct {
 // ended, with `err` set by the format when a fault ends them, judging what it passes with memory from `allocator`, the
 // record's. Its `$walk` walks the record from `lo` to `cut` for the read's hook, first in the walk of the whole text,
 // or with `alone` as a text of its bytes alone, which gives only `res` and `tolerated`.
+@(private)
 Record_Frame :: #type proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool)
 
-// Handles a framing or walk failure: resolves budget errors, checks streaming window width, and skips/quarantines bad
-// records when configured. Returns `skipped = true` with `bad` when the caller should continue the batch loop.
-@(private = "file", cold)
-records_gap :: proc(r: ^tape.Records, m: ^hook.Memory_Budget) -> (bad: tape.Record, skipped: bool) {
-	r.err = hook.memory_budget_error(m, r.err)
-	if r.err == nil && window_too_wide(r) {
-		records_stop(r, tape.record_too_long(r.pos if r.at != .Start else 0))
-		return {}, false
+// The `Too_Wide` fault for a record or unread streaming window exceeding `Records.max_bytes`, placed at `at`.
+@(private = "file", require_results)
+record_too_long :: #force_inline proc "contextless" (at: u64) -> tape.Fault {
+	return {at = at, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+}
+
+// Takes `size` bytes aligned to power-of-two `alignment` from the active chunk of `b`, falling back to `block`
+// (`tape.record_block_batch`) to allocate a larger chunk when full.
+@(private = "file", require_results)
+record_block_take :: #force_inline proc(b: ^tape.Record_Block, block: runtime.Allocator, size, alignment: int) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
+	if size <= 0 {
+		return nil, nil
 	}
-	if r.err != nil && (r.skip_bad || r.quarantine != nil) {
-		if skipped_rec, ok := tape.records_skip(r); ok {
-			if !quarantine_add(r, skipped_rec) {
-				return {}, false
-			}
-			r.index += 1
-			return {lo = skipped_rec.lo, hi = skipped_rec.hi, err = skipped_rec.err}, true
+	if b.chunk != nil {
+		base := uintptr(raw_data(b.chunk))
+		ptr, u_at: uintptr
+		if alignment <= 1 {
+			u_at = uintptr(b.used)
+			ptr = base + u_at
+		} else {
+			mask := uintptr(alignment - 1)
+			ptr = (base + uintptr(b.used) + mask) &~ mask
+			u_at = ptr - base
+		}
+		u_len := uintptr(len(b.chunk))
+		if u_at <= u_len && uintptr(size) <= u_len - u_at {
+			at := int(u_at)
+			b.last, b.used = at, at + size
+			return ([^]u8)(ptr)[:size], nil
 		}
 	}
-	return {}, false
+	return runtime.mem_alloc_non_zeroed(size, alignment, block)
+}
+
+// Handles a framing or walk failure: resolves budget errors, checks streaming window width, and skips/quarantines bad
+// records when configured. When `KEEP_Q` is true (`records_validate`), skipped bad records are still emitted to `out`.
+@(private = "file", cold, require_results)
+records_gap :: proc(r: ^tape.Records, m: ^hook.Memory_Budget, out: []tape.Record, vals: []$V, n: int, empty: V, $KEEP_Q: bool) -> (int, bool) {
+	r.err = hook.memory_budget_error(m, r.err)
+	if r.err == nil && r.max_bytes != 0 && r.opts.pieces != nil && r.at != .Done {
+		keep := r.pos if r.at != .Start else 0
+		if u64(len(r.src)) > keep && u64(len(r.src)) - keep > r.max_bytes {
+			records_stop(r, record_too_long(keep))
+			return n, false
+		}
+	}
+	if r.err == nil || (!r.skip_bad && r.quarantine == nil) {
+		return n, false
+	}
+	skipped_rec, ok := tape.records_skip(r)
+	if !ok || reject_wide(r, skipped_rec.lo, skipped_rec.hi) || !quarantine_add(r, skipped_rec) {
+		return n, false
+	}
+	r.index += 1
+	if KEEP_Q || r.quarantine == nil {
+		out[n] = {lo = skipped_rec.lo, hi = skipped_rec.hi, err = skipped_rec.err}
+		when !KEEP_Q {
+			vals[n] = empty
+		}
+		return n + 1, true
+	}
+	return n, true
 }
 
 // Stops `r` with `record_too_long(lo)` and returns true when `[lo, hi)` exceeds `r.max_bytes`.
 @(private = "file")
 reject_wide :: #force_inline proc "contextless" (r: ^tape.Records, lo, hi: u64) -> bool {
-	if record_too_wide(r, lo, hi) {
-		records_stop(r, tape.record_too_long(lo))
+	if r.max_bytes != 0 && hi > lo && hi - lo > r.max_bytes {
+		records_stop(r, record_too_long(lo))
 		return true
 	}
 	return false
 }
 
+// Finalizes a completed record for `records_find`/`records_scan`, quarantining faulting records when configured or
+// writing `(rec, val)` to `(out[n], vals[n])`. Increments `r.index` only after quarantine succeeds; returns false on
+// quarantine OOM.
+@(private = "file", require_results)
+records_emit_value :: #force_inline proc(r: ^tape.Records, lo, hi: u64, err: tape.Error, out: []tape.Record, vals: []$V, n: int, val: V) -> (int, bool) {
+	rec := tape.Record{lo = lo, hi = hi, err = err, key = r.key}
+	if rec.err != nil && r.quarantine != nil {
+		if !quarantine_record(r, rec) {
+			return n, false
+		}
+		r.index += 1
+		return n, true
+	}
+	r.index += 1
+	out[n], vals[n] = rec, val
+	return n + 1, true
+}
+
+// Preserves the full allocated capacity of a lent node room across `builder_again` / `builder_end` length trims,
+// adopting any grown room via `b.end`.
+@(private = "file", require_results)
+lent_keep :: #force_inline proc "contextless" (lent: []tape.Node, b: ^Builder) -> []tape.Node {
+	p := raw_data(b.doc.nodes)
+	if len(lent) == 0 || p == nil {
+		return lent
+	}
+	n := max(len(b.doc.nodes), int((uintptr(b.end) - uintptr(p)) / size_of(tape.Node)) if b.end > u64(uintptr(p)) else 0)
+	return p[:n] if n > len(lent) else lent
+}
+
+// Tears down an abandoned `Scanner` pass without finalizing partial lists and preserves any lent node room.
+@(private = "file", cold, require_results)
+scanner_discard :: proc(h: ^Scanner, regs: hook.Regs, lent: []tape.Node) -> []tape.Node {
+	// Dummy non-nil error forces teardown without finalizing partial lists.
+	_, _ = scanner_end(h, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
+	return lent_keep(lent, &h.b)
+}
+
 // Reads the next records of `r`, judges each, and keeps in `out` those that do not read. With `one` it reads one
 // record.
+@(require_results)
 records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, one := false) -> (n: int) {
-	if !validate_dups(format, r.opts) {
+	defer tape.records_window_end(r)
+	if !tape.validate_dups(format, r.opts) {
 		records_stop(r, tape.Bad_Option{"dups"})
 		return
 	}
@@ -73,28 +157,26 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 		allocator := hook.read_budget(&m, r.opts, caller)
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
-			if bad, skipped := records_gap(r, &m.main); skipped {
-				out[n] = bad
-				n += 1
-				if one {
-					break
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, true); skipped {
+				n = next_n
+				if !one {
+					continue
 				}
-				continue
 			}
 			break
 		}
+		// Pre-walk check applies only when framing already located the delimiter (CSV fold sets `cut == len(r.src)`
+		// and reports the line end in `w.hi`, checked post-walk).
 		if delimited && cut < u64(len(r.src)) && reject_wide(r, lo, cut) {
 			break
 		}
 		w := walk(r, lo, cut, false, &h, &regs, allocator, &ctx)
 		if !w.ok {
-			if bad, skipped := records_gap(r, &m.main); skipped {
-				out[n] = bad
-				n += 1
-				if one {
-					break
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, true); skipped {
+				n = next_n
+				if !one {
+					continue
 				}
-				continue
 			}
 			break
 		}
@@ -102,25 +184,31 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 			break
 		}
 		if w.again {
+			allocator = hook.read_budget(&m, r.opts, caller)
 			w.res = walk(r, lo, cut, true, &h, &regs, allocator, &ctx).res
 		}
 		_, err, _ := hook.walk_error(w.res, rules)
-		if rec := record_end(r, lo, w.hi, hook.memory_budget_error(&m.main, err)); rec.err != nil {
+		rec := tape.Record{lo = lo, hi = w.hi, err = hook.memory_budget_error(&m.main, err), key = r.key}
+		if rec.err != nil {
 			if !quarantine_record(r, rec) {
 				break
 			}
 			out[n] = rec
 			n += 1
 		}
+		r.index += 1
 		if one {
 			break
 		}
 	}
-	records_window_end(r)
 	return
 }
 
+// Reads the next records of `r` into `out` and for each stores the first value `path` reaches in `answers` (or
+// `.Missing` with no span for a faulting record). Returns how many slots it filled.
+@(require_results)
 records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> (n: int) {
+	defer tape.records_window_end(r)
 	steps, refused := find_path(format, r.opts, path)
 	if refused != nil {
 		records_stop(r, refused)
@@ -140,11 +228,8 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 		allocator := hook.read_budget(&m, r.opts, caller)
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
-			if bad, skipped := records_gap(r, &m.main); skipped {
-				if r.quarantine == nil {
-					out[n], answers[n] = bad, {outcome = .Missing}
-					n += 1
-				}
+			if next_n, skipped := records_gap(r, &m.main, out, answers, n, tape.Span_Answer{outcome = .Missing}, false); skipped {
+				n = next_n
 				continue
 			}
 			break
@@ -159,11 +244,8 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 		regs: hook.Regs
 		w := walk(r, lo, cut, false, &f, &regs, allocator, &ctx)
 		if !w.ok {
-			if bad, skipped := records_gap(r, &m.main); skipped {
-				if r.quarantine == nil {
-					out[n], answers[n] = bad, {outcome = .Missing}
-					n += 1
-				}
+			if next_n, skipped := records_gap(r, &m.main, out, answers, n, tape.Span_Answer{outcome = .Missing}, false); skipped {
+				n = next_n
 				continue
 			}
 			break
@@ -172,6 +254,7 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 			break
 		}
 		if w.again {
+			allocator = hook.read_budget(&m, r.opts, caller)
 			if err := find_begin(&f, r.src, format, steps, r.opts.dups, read, respell, rewalk, &room, allocator, true); err != nil {
 				records_stop(r, hook.memory_budget_error(&m.main, err))
 				break
@@ -185,21 +268,22 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 		if err != nil {
 			answer = {outcome = .Missing}
 		}
-		rec := record_end(r, lo, w.hi, hook.memory_budget_error(&m.main, err))
-		if rec.err != nil && r.quarantine != nil {
-			if !quarantine_record(r, rec) {
-				break
-			}
-			continue
+		if next_n, ok := records_emit_value(r, lo, w.hi, hook.memory_budget_error(&m.main, err), out, answers, n, answer); ok {
+			n = next_n
+		} else {
+			break
 		}
-		out[n], answers[n] = rec, answer
-		n += 1
 	}
-	records_window_end(r)
 	return
 }
 
-records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> (n: int) {
+// Reads the next records of `r` into `out` and for each builds its `demand` partial document into `docs` (allocated in
+// `r.block`, valid until the next batch or `tape.destroy_records`). When `doc_alloc` is set (e.g. a parallel batch's
+// shared parent block allocator), completed documents record it as their `Document.allocator`. Returns how many slots
+// it filled.
+@(require_results)
+records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, doc_alloc := runtime.Allocator{}) -> (n: int) {
+	defer tape.records_window_end(r)
 	if refused := scan_refused(format, r.opts, demand); refused != nil {
 		records_stop(r, refused)
 		return
@@ -210,8 +294,8 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	limit := min(len(out), len(docs))
 	// The documents of the batch are in the records' block, which the last batch's documents leave.
 	block := tape.record_block_batch(&r.block, caller)
+	owner := doc_alloc if doc_alloc.procedure != nil else block
 	m: hook.Read_Budget
-	scratch_local: hook.Memory_Budget
 	frames: [FRAME_DEPTH]u64 = ---
 	room: Scan_Room = ---
 	h: Scanner
@@ -219,19 +303,16 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	// budget counts each record's own room instead.
 	lent: []tape.Node
 	has_mem_budget := r.opts.budget.memory != 0
-	max_depth := read_depth(r.opts)
+	max_depth := tape.read_depth(r.opts)
 	pieces := r.opts.pieces != nil
 	for n < limit {
 		allocator := hook.read_budget(&m, r.opts, block)
-		scratch := hook.scratch(r.opts, allocator, &scratch_local)
+		scratch := hook.scratch(r.opts, allocator, &m.scratch)
 		budget := &m.main if has_mem_budget else nil
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
-			if bad, skipped := records_gap(r, &m.main); skipped {
-				if r.quarantine == nil {
-					out[n], docs[n] = bad, {}
-					n += 1
-				}
+			if next_n, skipped := records_gap(r, &m.main, out, docs, n, tape.Document{}, false); skipped {
+				n = next_n
 				continue
 			}
 			break
@@ -239,42 +320,38 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 		if delimited && cut < u64(len(r.src)) && reject_wide(r, lo, cut) {
 			break
 		}
-		depth := min(max_depth, cut - lo)
-		most := node_most(bound(r.src[lo:cut], depth), r.opts)
+		most := tape.node_most(bound(r.src[lo:cut], min(max_depth, cut - lo)), r.opts)
 		if !has_mem_budget && lent == nil {
-			raw, err := tape.record_block_take(&r.block, SCAN_NODES * size_of(tape.Node), align_of(tape.Node))
+			raw, err := record_block_take(&r.block, block, SCAN_NODES * size_of(tape.Node), align_of(tape.Node))
 			if err != nil {
 				records_stop(r, err)
 				break
 			}
 			lent = ([^]tape.Node)(raw_data(raw))[:SCAN_NODES]
 		}
-		if err := scanner_restart(&h, r.src, format, demand, r.opts.dups, read, rewalk, SCAN_NODES, most, frames[:min(depth, FRAME_DEPTH)], &room, allocator, lent, budget, scratch); err != nil {
+		if err := scanner_restart(&h, r.src, format, demand, r.opts.dups, read, rewalk, SCAN_NODES, most, frames[:], &room, allocator, lent, budget, scratch); err != nil {
 			records_stop(r, hook.memory_budget_error(&m.main, err))
 			break
 		}
 		regs := builder_regs(&h.b)
 		w := walk(r, lo, cut, false, &h, &regs, allocator, &h.b.ctx)
-		if !w.ok || w.again {
-			// The walk's tokens are dropped with what the scanner built of them.
-			_, _ = scanner_end(&h, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
-			if lent != nil {
-				lent = h.b.doc.nodes
+		if !w.ok {
+			lent = scanner_discard(&h, regs, lent)
+			if next_n, skipped := records_gap(r, &m.main, out, docs, n, tape.Document{}, false); skipped {
+				n = next_n
+				continue
 			}
-			if !w.ok {
-				if bad, skipped := records_gap(r, &m.main); skipped {
-					if r.quarantine == nil {
-						out[n], docs[n] = bad, {}
-						n += 1
-					}
-					continue
-				}
-				break
-			}
-			if reject_wide(r, lo, w.hi) {
-				break
-			}
-			if err := scanner_restart(&h, r.src, format, demand, r.opts.dups, read, rewalk, SCAN_NODES, most, frames[:min(depth, FRAME_DEPTH)], &room, allocator, lent, budget, scratch); err != nil {
+			break
+		}
+		if reject_wide(r, lo, w.hi) {
+			lent = scanner_discard(&h, regs, lent)
+			break
+		}
+		if w.again {
+			lent = scanner_discard(&h, regs, lent)
+			allocator = hook.read_budget(&m, r.opts, block)
+			scratch = hook.scratch(r.opts, allocator, &m.scratch)
+			if err := scanner_restart(&h, r.src, format, demand, r.opts.dups, read, rewalk, SCAN_NODES, most, frames[:], &room, allocator, lent, budget, scratch); err != nil {
 				records_stop(r, hook.memory_budget_error(&m.main, err))
 				break
 			}
@@ -282,15 +359,8 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 			a := walk(r, lo, cut, true, &h, &regs, allocator, &h.b.ctx)
 			w.res, w.tolerated = a.res, a.tolerated
 		}
-		if reject_wide(r, lo, w.hi) {
-			_, _ = scanner_end(&h, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
-			if lent != nil {
-				lent = h.b.doc.nodes
-			}
-			break
-		}
 		root_close, werr, _ := hook.walk_error(w.res, rules)
-		if werr == nil && pieces {
+		if werr == nil && h.b.err == nil && h.b.full == 0 && pieces {
 			// A window's bytes may go once the batch ends, so the document holds the bytes it reads.
 			if e := scanner_hold(&h, regs, r.src); e != nil {
 				werr = e
@@ -298,62 +368,43 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 		}
 		doc, e := scanner_end(&h, regs, root_close, werr)
 		if lent != nil {
-			lent = h.b.doc.nodes
+			lent = lent_keep(lent, &h.b)
 			if e == nil {
-				e = record_nodes_own(&r.block, &doc)
+				e = record_nodes_own(&r.block, block, &doc)
 			}
 		}
-		e = read_end(&doc, e, &m.main, w.tolerated, block)
-		rec := record_end(r, lo, w.hi, e)
-		if rec.err != nil && r.quarantine != nil {
-			if !quarantine_record(r, rec) {
-				break
-			}
-			continue
+		e = read_end(&doc, e, &m.main, w.tolerated, owner)
+		if next_n, ok := records_emit_value(r, lo, w.hi, e, out, docs, n, doc); ok {
+			n = next_n
+		} else {
+			break
 		}
-		out[n], docs[n] = rec, doc
-		n += 1
 	}
-	records_window_end(r)
 	return
 }
 
-// Whether a record spanning `[lo, hi)` exceeds `Records.max_bytes`.
-@(private)
-record_too_wide :: #force_inline proc "contextless" (r: ^tape.Records, lo, hi: u64) -> bool {
-	return r.max_bytes != 0 && hi > lo && hi - lo > r.max_bytes
-}
-
-// Whether an unfinished streaming window holds more unread bytes than `Records.max_bytes`.
-@(private)
-window_too_wide :: #force_inline proc "contextless" (r: ^tape.Records) -> bool {
-	if r.max_bytes == 0 || r.opts.pieces == nil || r.at == .Done {
-		return false
-	}
-	keep := r.pos if r.at != .Start else 0
-	return u64(len(r.src)) > keep && u64(len(r.src)) - keep > r.max_bytes
-}
-
 // Appends `bad` to `r.quarantine` when set. On OOM stops `r` with the allocator error and returns false.
-@(private, cold)
+@(private = "file", cold)
 quarantine_add :: proc(r: ^tape.Records, bad: tape.Bad_Record) -> bool {
 	if r.quarantine == nil {
 		return true
 	}
-	if _, err := append(r.quarantine, bad); err != nil {
+	if err := try_append(r.quarantine, bad); err != nil {
 		records_stop(r, err)
 		return false
 	}
 	return true
 }
 
+// Appends `rec` (with its authored slice inside the active window) to `r.quarantine` when set.
 @(private, cold)
 quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 	if r.quarantine == nil {
 		return true
 	}
+	min_lo := r.opts.pieces.from if r.opts.pieces != nil else 0
 	text: []u8
-	if rec.lo <= rec.hi && rec.hi <= u64(len(r.src)) {
+	if rec.lo >= min_lo && rec.lo <= rec.hi && rec.hi <= u64(len(r.src)) {
 		text = r.src[rec.lo:rec.hi]
 	}
 	return quarantine_add(r, {lo = rec.lo, hi = rec.hi, err = rec.err, text = text})
@@ -361,7 +412,7 @@ quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 
 // Readies `f` for the next record: started when it is not, or when `fresh` or its levels are allocated, otherwise reset
 // with its room kept.
-@(private)
+@(private = "file", require_results)
 find_begin :: #force_inline proc(f: ^Finder, src: []u8, format: ^tape.Format, path: []tape.Step, dups: tape.Duplicates, read: tape.Read_Options, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, room: ^Find_Room, allocator: runtime.Allocator, fresh := false) -> runtime.Allocator_Error {
 	if f.format == nil || f.block != nil || fresh {
 		finder_end(f)
@@ -378,26 +429,10 @@ records_stop :: proc "contextless" (r: ^tape.Records, err: tape.Error) {
 	r.err, r.at = err, .Done
 }
 
-// Sets the pieces of records of a text in pieces for the next window once a batch ends: the records go on while they
-// have not ended, from `pos`, where the next record is looked for, or from the text's start while they are at their
-// start, whose bytes a format may read once its opening is whole.
-records_window_end :: #force_inline proc "contextless" (r: ^tape.Records) {
-	if p := r.opts.pieces; p != nil {
-		p.more, p.at, p.keep = r.at != .Done, u64(len(r.src)), r.pos if r.at != .Start else 0
-	}
-}
-
-// The record from `lo` to `hi` with error `err`, counted among those read.
-@(private)
-record_end :: #force_inline proc "contextless" (r: ^tape.Records, lo, hi: u64, err: tape.Error) -> tape.Record {
-	r.index += 1
-	return {lo = lo, hi = hi, err = err, key = r.key}
-}
-
 // Moves the nodes of `doc`, built in a lent room, to a block of their own.
-@(private)
-record_nodes_own :: proc(b: ^tape.Record_Block, doc: ^tape.Document) -> tape.Error {
-	raw, err := tape.record_block_take(b, len(doc.nodes) * size_of(tape.Node), align_of(tape.Node))
+@(private = "file", require_results)
+record_nodes_own :: proc(b: ^tape.Record_Block, block: runtime.Allocator, doc: ^tape.Document) -> tape.Error {
+	raw, err := record_block_take(b, block, len(doc.nodes) * size_of(tape.Node), align_of(tape.Node))
 	if err != nil {
 		tape.destroy(doc)
 		return err
@@ -406,38 +441,4 @@ record_nodes_own :: proc(b: ^tape.Record_Block, doc: ^tape.Document) -> tape.Err
 	copy(nodes, doc.nodes)
 	doc.nodes = nodes
 	return nil
-}
-
-// `tape.Bad_Option` for records at `path` that the records of `format` under `framing` and `opts` do not take: a path
-// under a framing but `.Elements` and `.Members`, one with a step other than a `Name` or an `Index` from the start,
-// which a read finds before the records with no document, and under a path a policy `opts.dups` that a path read
-// refuses. Else nil.
-records_path_refused :: proc "contextless" (format: ^tape.Format, framing: tape.Framing, path: []tape.Step, opts: tape.Options) -> tape.Error {
-	if len(path) == 0 {
-		return nil
-	}
-	if framing != .Elements && framing != .Members {
-		return tape.Bad_Option{"path"}
-	}
-	for step in path {
-		#partial switch s in step {
-		case tape.Name:
-		case tape.Index:
-			if s < 0 {
-				return tape.Bad_Option{"path"}
-			}
-		case:
-			return tape.Bad_Option{"path"}
-		}
-	}
-	if !path_dups(format, opts) {
-		return tape.Bad_Option{"dups"}
-	}
-	return nil
-}
-
-// The refusal that ends the records at a path reaching a value of another kind than the framing takes, the same in
-// every format.
-records_kind_refusal :: #force_inline proc "contextless" () -> tape.Error {
-	return tape.Bad_Option{"framing"}
 }

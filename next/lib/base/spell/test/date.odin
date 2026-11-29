@@ -308,3 +308,137 @@ date_time_utc_covers_full_range :: proc(t: ^testing.T) {
 		testing.expectf(t, !bok && s == 0 && ns == 0, "%q: got (%d, %d, %v)", bad, s, ns, bok)
 	}
 }
+
+// `put_rfc3339_utc` formats `i64` Unix nanoseconds (including epoch, pre-1970 sub-second negatives, leap/century
+// boundaries, `min(i64)`/`max(i64)`, and trimmed nanosecond fractions) and rejects buffers shorter than 30 bytes.
+@(test)
+put_rfc3339_utc_formats_nsec_range :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		nsec: i64,
+		want: string,
+	}
+	cases := []Case{
+		{0, "1970-01-01T00:00:00Z"},
+		{1, "1970-01-01T00:00:00.000000001Z"},
+		{10, "1970-01-01T00:00:00.00000001Z"},
+		{100_000_000, "1970-01-01T00:00:00.1Z"},
+		{500_000_000, "1970-01-01T00:00:00.5Z"},
+		{50_000_000, "1970-01-01T00:00:00.05Z"},
+		{100_000_010, "1970-01-01T00:00:00.10000001Z"},
+		{123_456_789, "1970-01-01T00:00:00.123456789Z"},
+		{999_999_999, "1970-01-01T00:00:00.999999999Z"},
+		{-1, "1969-12-31T23:59:59.999999999Z"},
+		{-500_000_000, "1969-12-31T23:59:59.5Z"},
+		{-999_999_999, "1969-12-31T23:59:59.000000001Z"},
+		{-1_000_000_000, "1969-12-31T23:59:59Z"},
+		{-1_000_000_001, "1969-12-31T23:59:58.999999999Z"},
+		{-86_400_000_000_000, "1969-12-31T00:00:00Z"},
+		{min(i64), "1677-09-21T00:12:43.145224192Z"},
+		{min(i64) + 1, "1677-09-21T00:12:43.145224193Z"},
+		{-9_223_372_036_000_000_000, "1677-09-21T00:12:44Z"},
+		{max(i64), "2262-04-11T23:47:16.854775807Z"},
+		{max(i64) - 7, "2262-04-11T23:47:16.8547758Z"},
+	}
+	buf: [32]u8
+	for c in cases {
+		n, ok := spell.put_rfc3339_utc(buf[:], c.nsec)
+		got := string(buf[:n])
+		testing.expectf(t, ok && got == c.want, "nsec=%d: got (%q, %v), want %q", c.nsec, got, ok, c.want)
+		rt, spelled, in_range := spell.date_time_nsec(got)
+		testing.expectf(t, spelled && in_range && rt == c.nsec, "roundtrip %q: got (%d, %v, %v), want %d", got, rt, spelled, in_range, c.nsec)
+	}
+
+	// Leap and non-leap century boundaries cross-checked against `core:time.components_to_time`.
+	dates := []struct {
+		want:                  string,
+		y, mo, d, h, mi, s, ns: int,
+	}{
+		{"1678-01-01T00:00:00Z", 1678, 1, 1, 0, 0, 0, 0},
+		{"1700-02-28T23:59:59Z", 1700, 2, 28, 23, 59, 59, 0},
+		{"1700-03-01T00:00:00Z", 1700, 3, 1, 0, 0, 0, 0},
+		{"1800-02-28T12:34:56.78Z", 1800, 2, 28, 12, 34, 56, 780_000_000},
+		{"1900-02-28T23:59:59.5Z", 1900, 2, 28, 23, 59, 59, 500_000_000},
+		{"1900-03-01T00:00:00Z", 1900, 3, 1, 0, 0, 0, 0},
+		{"2000-02-29T00:00:00Z", 2000, 2, 29, 0, 0, 0, 0},
+		{"2000-02-29T23:59:59.999Z", 2000, 2, 29, 23, 59, 59, 999_000_000},
+		{"2024-02-29T15:30:45.123456Z", 2024, 2, 29, 15, 30, 45, 123_456_000},
+		{"2100-02-28T23:59:59Z", 2100, 2, 28, 23, 59, 59, 0},
+		{"2100-03-01T00:00:00Z", 2100, 3, 1, 0, 0, 0, 0},
+		{"2200-02-28T00:00:00Z", 2200, 2, 28, 0, 0, 0, 0},
+		{"2261-12-31T23:59:59Z", 2261, 12, 31, 23, 59, 59, 0},
+	}
+	for c in dates {
+		ct, ct_ok := time.components_to_time(c.y, c.mo, c.d, c.h, c.mi, c.s, c.ns)
+		testing.expectf(t, ct_ok, "%q", c.want)
+		nsec, spelled, in_range := spell.date_time_nsec(c.want)
+		testing.expectf(t, spelled && in_range && nsec == ct._nsec, "parse %q: got %d, want %d", c.want, nsec, ct._nsec)
+		n, ok := spell.put_rfc3339_utc(buf[:], ct._nsec)
+		testing.expectf(t, ok && string(buf[:n]) == c.want, "%q: got (%q, %v)", c.want, string(buf[:n]), ok)
+	}
+
+	// Short destination buffers (`< 30` bytes) fail without writing; exactly 30 bytes succeeds.
+	for sz in 0 ..< 30 {
+		n, ok := spell.put_rfc3339_utc(buf[:sz], 0)
+		testing.expectf(t, !ok && n == 0, "short buf len=%d: got (%d, %v)", sz, n, ok)
+	}
+	n30, ok30 := spell.put_rfc3339_utc(buf[:30], 123_456_789)
+	testing.expectf(t, ok30 && n30 == 30 && string(buf[:n30]) == "1970-01-01T00:00:00.123456789Z", "exact 30: got (%q, %v)", string(buf[:n30]), ok30)
+}
+
+// `put_rfc3339_utc_sec` covers years `0000..=9999` (including leap days at century boundaries) and rejects out-of-range
+// years (`< 0`, `>= 10000`), invalid sub-second values (`>= 1e9`), and short buffers.
+@(test)
+put_rfc3339_utc_sec_full_year_range_and_bounds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		sec:  i64,
+		frac: u32,
+		want: string,
+	}
+	cases := []Case{
+		{-62_167_219_200, 0, "0000-01-01T00:00:00Z"},
+		{-62_167_219_200, 1, "0000-01-01T00:00:00.000000001Z"},
+		{-62_162_121_600, 0, "0000-02-29T00:00:00Z"},
+		{-62_162_035_200, 0, "0000-03-01T00:00:00Z"},
+		{-62_135_596_800, 0, "0001-01-01T00:00:00Z"},
+		{-2_203_977_600, 0, "1900-02-28T00:00:00Z"},
+		{-2_203_891_200, 0, "1900-03-01T00:00:00Z"},
+		{0, 0, "1970-01-01T00:00:00Z"},
+		{951_782_400, 0, "2000-02-29T00:00:00Z"},
+		{1_709_164_800, 500_000_000, "2024-02-29T00:00:00.5Z"},
+		{4_107_456_000, 0, "2100-02-28T00:00:00Z"},
+		{4_107_542_400, 0, "2100-03-01T00:00:00Z"},
+		{13_574_563_200, 0, "2400-02-29T00:00:00Z"},
+		{253_402_300_799, 0, "9999-12-31T23:59:59Z"},
+		{253_402_300_799, 999_999_999, "9999-12-31T23:59:59.999999999Z"},
+	}
+	buf: [32]u8
+	for c in cases {
+		n, ok := spell.put_rfc3339_utc_sec(buf[:], c.sec, c.frac)
+		got := string(buf[:n])
+		testing.expectf(t, ok && got == c.want, "sec=%d frac=%d: got (%q, %v), want %q", c.sec, c.frac, got, ok, c.want)
+		rt_sec, rt_frac, rt_ok := spell.date_time_utc(got)
+		testing.expectf(t, rt_ok && rt_sec == c.sec && rt_frac == c.frac, "roundtrip %q: got (%d, %d, %v)", got, rt_sec, rt_frac, rt_ok)
+	}
+
+	// Out-of-range years (< 0000 and >= 10000) and invalid fraction (>= 1e9) return (0, false).
+	bad := []struct {
+		sec:  i64,
+		frac: u32,
+	}{
+		{-62_167_219_201, 0},
+		{-62_167_219_201, 999_999_999},
+		{min(i64), 0},
+		{253_402_300_800, 0},
+		{max(i64), 0},
+		{0, 1_000_000_000},
+		{0, max(u32)},
+	}
+	for b in bad {
+		n, ok := spell.put_rfc3339_utc_sec(buf[:], b.sec, b.frac)
+		testing.expectf(t, !ok && n == 0, "bad (%d, %d): got (%d, %v)", b.sec, b.frac, n, ok)
+	}
+	n, ok := spell.put_rfc3339_utc_sec(buf[:29], 0, 0)
+	testing.expectf(t, !ok && n == 0, "short buf: got (%d, %v)", n, ok)
+}

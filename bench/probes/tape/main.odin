@@ -329,7 +329,6 @@ main :: proc() {
 		delete(d.tab_nodes)
 		delete(d.build_src)
 		delete(d.build_nodes)
-		delete(d.place_src)
 		tape.destroy_records(&d.rec_holder)
 		for s in d.wide_keys {
 			delete(s)
@@ -341,6 +340,7 @@ main :: proc() {
 			delete(s)
 		}
 		free(d)
+		free_all(context.temp_allocator)
 	}
 
 	// 1. Small objects document: root array of 256 objects, each with 8 keys (mix of string and number values).
@@ -450,6 +450,7 @@ main :: proc() {
 
 	// 5. 64 KiB UTF-8 multi-line text for `offset_place` benchmarks.
 	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
 	for len(sb.buf) < 64 * 1024 {
 		strings.write_string(&sb, "INFO 2026-11-28 café żółć 東京 request_id=abc123 status=200\n")
 	}
@@ -503,8 +504,9 @@ main :: proc() {
 	// 7. 256-key object for cold Doc_Index build benchmark.
 	BUILD_KEYS :: 256
 	append(&d.build_nodes, tape.Node{n = u32(1 + 2 * BUILD_KEYS), kind = .Object, spelling = u16(BUILD_KEYS)})
+	kbuf: [32]u8
 	for i in 0 ..< BUILD_KEYS {
-		kstr := fmt.tprintf("key_%04d_payload", i)
+		kstr := fmt.bprintf(kbuf[:], "key_%04d_payload", i)
 		klo, kn := append_bytes(&d.build_src, kstr)
 		append(&d.build_src, ':')
 		vlo, vn := append_bytes(&d.build_src, "1")

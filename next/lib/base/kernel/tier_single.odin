@@ -55,3 +55,8 @@ scan :: #force_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) -> int
 index_set :: #force_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.Base, src, t)
 }
+
+@(private, require_results)
+scan_bytes :: #force_inline proc "contextless" (haystack, needle: []u8) -> int {
+	return index_bytes_loop(haystack, needle, true)
+}

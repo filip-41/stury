@@ -5,13 +5,13 @@ import "stury:lib/core/tape"
 
 // Errors, refusal groups, commit options, and splice descriptors for `lib/ops/edit`.
 //
-// Refusals are classified into three explicit groups (matching `analysis.md` §1):
+// Refusals fall into three groups:
 // 1. `Format_Impossible`: impossible in the target format — always refused, even under `Options.reflow = true`.
 // 2. `Layout_Conflict`: layout the local splicer cannot preserve byte-locally — accepted by default wherever the
-//    v2 format-family composers can express it (multi-range members, TOML sections before top-level lines, comments
-//    in multi-item flow lines, neighbour style inheritance); any remaining case is refused unless `Options.reflow`
-//    is enabled, in which case the smallest enclosing container is rewritten and reported in `Commit_Result.rewritten`.
-// 3. `Alias_Unshare`: edits through aliases/merge keys (reserved for YAML in Phase 2C); runs only under `Options.reflow`.
+//    composers can express it (multi-range members, TOML sections before top-level lines, comments in multi-item
+//    flow lines, neighbour style inheritance); any remaining case is refused unless `Options.reflow` is enabled,
+//    in which case the smallest enclosing container is rewritten and reported in `Commit_Result.rewritten`.
+// 3. `Alias_Unshare`: edits through YAML aliases or merge keys; runs only under `Options.reflow = true`.
 
 Refusal_Group :: enum u8 {
 	Format_Impossible,
@@ -45,13 +45,13 @@ Refusal_Kind :: enum u8 {
 	Alias_Edit_Requires_Reflow,
 }
 
-// Structured edit refusal with its group, optional source byte offset, optional base node, and detail message.
+// Structured edit refusal with its detail message, optional source byte offset, optional base node, kind, and group.
 Refusal :: struct {
-	kind:   Refusal_Kind,
-	group:  Refusal_Group,
+	detail: string,
 	at:     u64,
 	node:   tape.Node_Index,
-	detail: string,
+	kind:   Refusal_Kind,
+	group:  Refusal_Group,
 }
 
 // The error of any overlay mutation or commit call.
@@ -63,18 +63,27 @@ Error :: union {
 	runtime.Allocator_Error,
 }
 
-// Returns the refusal group of `kind`.
+@(private = "file")
+@(require_results)
 refusal_group :: proc "contextless" (kind: Refusal_Kind) -> Refusal_Group {
-	#partial switch kind {
-	case .Layout_Reflow_Needed: return .Layout_Conflict
-	case .Alias_Edit_Requires_Reflow: return .Alias_Unshare
+	switch kind {
+	case .None, .No_Document, .Partial_Document, .Bad_Handle, .Bad_Path, .Wrong_Container,
+	     .Bad_Position, .Bad_Order, .Bad_Xml_Comment, .Bad_Name, .Void_Content, .Root_Shape,
+	     .Empty_Markup_Array, .Nested_Markup_Array, .Text_Markup, .Fact_No_Place,
+	     .Unspellable_Value, .Invalid_Result:
+		return .Format_Impossible
+	case .Layout_Reflow_Needed:
+		return .Layout_Conflict
+	case .Alias_Edit_Requires_Reflow:
+		return .Alias_Unshare
 	}
 	return .Format_Impossible
 }
 
 // Constructs a `Refusal` error with its canonical group.
+@(require_results)
 refuse :: proc "contextless" (kind: Refusal_Kind, detail := "", node := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
-	return Refusal{kind = kind, group = refusal_group(kind), at = at, node = node, detail = detail}
+	return Refusal{detail = detail, at = at, node = node, kind = kind, group = refusal_group(kind)}
 }
 
 // A half-open byte range `[lo, hi)` in source or output bytes.
@@ -84,38 +93,38 @@ Byte_Range :: struct {
 
 // Options controlling how an overlay is committed to bytes or a spliced `tape.Document`.
 Options :: struct {
+	// Resource budget applied to spliced fragment parsing and full rebuilds in `commit_document` / `splice_document`.
+	budget:  tape.Budget,
+	// Target format handle when committing to a sibling spec (e.g., JSON -> JSONC or JSON5). Nil uses `base.format`.
+	target:  ^tape.Format,
+	// Default indentation width for reflowed or newly inserted multiline values when no neighbour shows one (1..=8; 0 or > 8 defaults to 2).
+	indent:  u8,
 	// Opt-in flag (`--reflow`): when a layout cannot be expressed byte-locally, rewrite only the smallest enclosing
 	// value in the target format's normal layout while keeping every byte outside byte-exact, and report the rewritten
 	// output ranges in `Commit_Result.rewritten`. Group 1 refusals remain refused even when `reflow` is true.
-	reflow: bool,
-	// Target format handle when committing to a sibling spec (e.g., JSON -> JSONC or JSON5). Nil uses `base.format`.
-	target: ^tape.Format,
-	// Default indentation width for reflowed or newly inserted multiline values when no neighbour shows one (0 => 2).
-	indent: u8,
+	reflow:  bool,
 	// Use tabs instead of spaces when no neighbour shows indentation.
-	tab:    bool,
+	tab:     bool,
 	// When true, `commit_document` marks the returned document `.Owns_Src` and takes ownership of `Commit_Result.bytes`
 	// so `tape.destroy_document` frees it (and `Commit_Result.bytes` borrows `doc.src`).
 	own_src: bool,
-	// Resource budget applied to spliced fragment parsing and full rebuilds in `commit_document` / `splice_document`.
-	budget:  tape.Budget,
 }
 
 // One spliced region produced by a composer, mapping a replaced base node/range to its new byte range in `bytes`.
 // Used by `commit_document` (`walk_fragment` incremental tape splice) to re-walk only the modified bytes.
 Splice_Record :: struct {
-	base_node:     tape.Node_Index, // base node replaced (or container whose child was inserted/deleted)
-	src_lo:        u64,             // start byte in `base.src`
-	src_hi:        u64,             // end byte in `base.src`
-	dst_lo:        u64,             // start byte in `Commit_Result.bytes`
-	dst_hi:        u64,             // end byte in `Commit_Result.bytes`
+	src_lo:       u64,             // start byte in `base.src`
+	src_hi:       u64,             // end byte in `base.src`
+	dst_lo:       u64,             // start byte in `Commit_Result.bytes`
+	dst_hi:       u64,             // end byte in `Commit_Result.bytes`
+	base_node:    tape.Node_Index, // base node replaced (or container whose child was inserted/deleted)
 	// True when the edit replaces the single subtree `base_node` in place with a single value (including same-node
 	// fact edits that stay within its value range). False when structural container edits (insert/delete/reorder)
 	// changed the parent container, in which case `base_node` is that enclosing container to re-walk.
-	subtree_only:  bool,
-	// True when the splice can be re-walked incrementally in context; false forces full rebuild for safety
-	// (e.g., XML DTD/xmlns mutation or TOML cross-section structural move).
-	full_rewalk:   bool,
+	subtree_only: bool,
+	// True forces a full rebuild (e.g., XML DTD/xmlns mutation or TOML cross-section structural move);
+	// false permits incremental re-walk in context.
+	full_rewalk:  bool,
 }
 
 // Output of `commit`: the edited bytes, dropped fact kinds, any reflow-rewritten output ranges, and splice records
@@ -130,9 +139,14 @@ Commit_Result :: struct {
 
 // Frees all buffers owned by `res` and zeroes it.
 destroy_commit_result :: proc(res: ^Commit_Result) {
-	delete(res.bytes, res.allocator)
-	delete(res.rewritten, res.allocator)
-	delete(res.splices, res.allocator)
+	if res == nil {
+		return
+	}
+	if res.allocator.procedure != nil {
+		delete(res.bytes, res.allocator)
+		delete(res.rewritten, res.allocator)
+		delete(res.splices, res.allocator)
+	}
 	res^ = {}
 }
 
@@ -159,9 +173,14 @@ Fragment_Tape :: struct {
 }
 
 destroy_fragment_tape :: proc(ft: ^Fragment_Tape) {
-	delete(ft.nodes, ft.allocator)
-	delete(ft.facts, ft.allocator)
-	delete(ft.counts, ft.allocator)
+	if ft == nil {
+		return
+	}
+	if ft.allocator.procedure != nil {
+		delete(ft.nodes, ft.allocator)
+		delete(ft.facts, ft.allocator)
+		delete(ft.counts, ft.allocator)
+	}
 	if doc, ok := &ft.full_doc.?; ok {
 		tape.destroy_document(doc)
 	}

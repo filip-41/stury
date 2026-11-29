@@ -5,7 +5,6 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Iterative zero-recursion walk of a MessagePack item, checking wire validity, UTF-8, `.Compact` rules,
 // timestamps, and depth/node/step budgets while feeding tokens to the hook.
@@ -263,7 +262,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 		when .Skips in C {
 			if passing {
 				passing = false
-				r := judge_item(w, i, d, 0, 0, hs)
+				r := judge_item(w, i, d, 0, 0)
 				if u8(r) != 0 {
 					return nested(w, r, .Pass, i, d, top)
 				}
@@ -570,17 +569,12 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	if len(src) == 0 {
 		return 0, tape.Fault{rules = &RULES, kind = .Truncated, detail = u8(Detail.No_Item)}, false
 	}
-	r, took, _ := walk_item(src, 0, S, LAX, opts, build.read_depth(opts), steps_of(opts), h, regs, allocator, ctx, on)
+	r, took, _ := walk_item(src, 0, S, LAX, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, on)
 	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
 		r = fault(u64(r) >> 16, .Bad_Char, .Trailing)
 	}
 	at, e, _ := hook.walk_error(r, &RULES)
 	return at, e, took
-}
-
-@(private)
-steps_of :: #force_inline proc "contextless" (opts: Options) -> u64 {
-	return opts.budget.steps + 1 if opts.budget.steps != 0 && opts.budget.steps < max(u64) else max(u64)
 }
 
 @(private)

@@ -56,7 +56,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, a
 		if opts.pieces != nil {
 			return validate_pieces(src, .Xml, opts, allocator)
 		}
-		if build.read_lax(opts) {
+		if tape.read_lax(opts) {
 			return validate_as(src, .Xml, true, opts, allocator)
 		}
 		return validate_as(src, .Xml, false, opts, allocator)
@@ -80,9 +80,9 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 		err: tape.Error
 		if opts.pieces != nil {
 			doc, err = build_pieces(src, .Xml, opts, allocator)
-		} else if opts.runner != nil && opts.runner.threads > 0 && len(src) >= build.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
+		} else if opts.runner != nil && opts.runner.threads > 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 			doc, err = build_parallel(src, .Xml, opts, allocator)
-		} else if build.read_lax(opts) {
+		} else if tape.read_lax(opts) {
 			doc, err = build_as(src, .Xml, true, opts, allocator)
 		} else {
 			doc, err = build_as(src, .Xml, false, opts, allocator)
@@ -118,7 +118,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Xml, read 
 		if opts.pieces != nil {
 			return find_pieces(src, path, .Xml, read, opts, allocator)
 		}
-		if build.read_lax(opts) {
+		if tape.read_lax(opts) {
 			return find_as(src, path, .Xml, true, read, opts, allocator)
 		}
 		return find_as(src, path, .Xml, false, read, opts, allocator)
@@ -142,7 +142,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Xml, re
 		if opts.pieces != nil {
 			return scan_pieces(src, demand, .Xml, read, opts, allocator)
 		}
-		if build.read_lax(opts) {
+		if tape.read_lax(opts) {
 			return scan_as(src, demand, .Xml, true, read, opts, allocator)
 		}
 		return scan_as(src, demand, .Xml, false, read, opts, allocator)
@@ -164,7 +164,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)
 	}
-	if build.read_lax(opts) {
+	if tape.read_lax(opts) {
 		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
 	}
 	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
@@ -184,7 +184,8 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build_finish)
+	xo, _ := opts.format.(tape.Xml_Options)
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build_finish, reserve = xo.arrays == .Auto)
 }
 
 // The `finish` of a build: the repeated names as `opts.dups` says, then the elements that declare a namespace.
@@ -235,7 +236,7 @@ node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
 // to an entity whose text is not read. An empty text holds no root element.
 @(private)
 walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	r, took := walk_document(src, 0, LAX, opts, build.read_depth(opts), build.read_steps(opts), h, regs, allocator, ctx, on)
+	r, took := walk_document(src, 0, LAX, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, on)
 	at, e, _ := hook.walk_error(r, &RULES)
 	return at, e, took
 }

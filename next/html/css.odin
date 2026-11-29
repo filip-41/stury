@@ -1,6 +1,5 @@
 package html
 
-import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
@@ -22,10 +21,12 @@ select :: proc {
 	select_from,
 }
 
-select_doc :: proc(doc: ^tape.Document, sel: ^Selector, from := tape.ROOT, allocator := context.allocator) -> (Found, runtime.Allocator_Error) {
+@(require_results)
+select_doc :: proc(doc: ^tape.Document, sel: ^Selector, from := tape.ROOT, allocator := context.allocator) -> (Found, tape.Error) {
 	return css.select(doc, from, sel, {attribute = attribute, fold = true}, allocator)
 }
 
-select_from :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, allocator := context.allocator) -> (Found, runtime.Allocator_Error) {
+@(require_results)
+select_from :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, allocator := context.allocator) -> (Found, tape.Error) {
 	return css.select(doc, from, sel, {attribute = attribute, fold = true}, allocator)
 }

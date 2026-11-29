@@ -81,7 +81,7 @@ RECORD_AHEAD :: 256
 // context's allocator, which `tape.destroy_records` frees. The budget's limits hold for each
 // record, but `Budget.steps` under `.Elements` and `.Members`, which counts the containers of the whole text. Options
 // of another format family, and a `path` the framing or the policy for repeated keys does not take, end the records
-// with `tape.Bad_Option` before any is read, as `build.records_path_refused` says. A text in pieces opens with its
+// with `tape.Bad_Option` before any is read, as `tape.records_path_refused` says. A text in pieces opens with its
 // first window, as `tape.Records` says.
 records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Json, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
 	if spec > max(Spec) {
@@ -92,14 +92,12 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 		// The byte order mark is judged once the first record is framed, when the window may hold it.
 		r.src, r.pos = tape.piece_src(src, opts.pieces.from), 0
 	}
-	if e := build.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
+	if e := tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
 		r.err, r.at = e, .Done
-	} else if len(path) >= 8 {
-		if e := build.frame_init(&r.frame, path); e != nil {
-			r.err, r.at = e, .Done
-		}
 	} else if framing == .Elements || framing == .Members {
-		r.frame.allocator = context.allocator
+		if fe := build.frame_init(&r.frame, path); fe != nil {
+			r.err, r.at = fe, .Done
+		}
 	}
 	r.release = records_release
 	if framing == .Concatenated {
@@ -108,8 +106,8 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 	if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
 		r.err, r.at = e, .Done
 	}
-	walk_init(&r.walk, src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, build.read_depth(opts), opts.tolerate, opts.budget.steps)
-	lax := build.read_lax(opts)
+	walk_init(&r.walk, src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(opts), opts.tolerate, opts.budget.steps)
+	lax := tape.read_lax(opts)
 	chosen: Records_Reads
 	switch spec {
 	case .Json:  chosen = records_reads_of(.Json, true) if lax else records_reads_of(.Json, false)
@@ -179,13 +177,13 @@ chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Cont
 // Initializes caller-owned unzeroed `lr` (`Records = ---`) for parallel chunk `chunk`, with locked `scratch` and serial
 // runner, avoiding zeroing/copying the 18+ KiB `Walk.gaps` array per worker chunk.
 @(private)
-chunk_records_init :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^build.Record_Chunk, k: int, $S: Spec, $LAX: bool, scratch: runtime.Allocator) {
+chunk_records_init :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, $S: Spec, $LAX: bool, scratch: runtime.Allocator) {
 	lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
 	lr.opts.runner, lr.opts.scratch = nil, scratch
 	lr.spec, lr.frame, lr.window, lr.seen, lr.open = S, {}, 0, 0, false
 	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
 	lr.validate_as, lr.find_as, lr.scan_as = nil, nil, nil
-	walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, build.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
+	walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
 }
 
 @(private)
@@ -196,8 +194,8 @@ sync_seq_rs :: #force_inline proc "contextless" (r: ^Records) {
 }
 
 @(private)
-cut_json_chunks :: proc "contextless" (r: ^Records, chunks: []build.Record_Chunk) -> int {
-	return build.cut_delim_chunks(r.src, r.pos, '\n' if r.framing == .Lines else 0x1e, r.opts.runner, chunks)
+cut_json_chunks :: proc "contextless" (r: ^Records, chunks: []tape.Record_Chunk) -> int {
+	return tape.cut_delim_chunks(r.src, r.pos, '\n' if r.framing == .Lines else 0x1e, r.opts.runner, chunks)
 }
 
 @(private)
@@ -216,17 +214,17 @@ records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []ta
 }
 
 @(private)
-records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}) -> int {
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return record_frame_of(r, S, LAX, build.Scanner, a) }
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walked(container_of(r, Records, "records"), S, LAX, lo, cut, alone, h, regs, a, ctx, build.scanner_hook) }
 	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result { return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook) }
-	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk)
+	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk, doc_alloc)
 }
 
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
-	if (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.at != .Done && len(out) > 0 && len(r.src) - int(r.pos) >= build.parallel_records_from() && build.validate_dups(&FORMATS[S], r.opts) {
+	if (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.at != .Done && len(out) > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM && tape.validate_dups(&FORMATS[S], r.opts) {
 		done: bool
 		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
 			return n
@@ -237,15 +235,14 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 
 @(private)
 records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
-	chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk = ---
+	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
 	nc := cut_json_chunks(r, chunks[:])
 	if nc < 2 {
 		return 0, false
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, max_bad: int, bad_out: ^[dynamic]build.Bad_Entry, alloc, scratch: runtime.Allocator) {
+	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, max_bad: int, bad_out: ^[dynamic]build.Bad_Entry, alloc, scratch: runtime.Allocator) {
 		lr: Records = ---
 		chunk_records_init(&lr, (^Chunk_Context)(data)^, chunk, k, S, LAX, scratch)
-		bad_out.allocator = alloc
 		for len(bad_out) < max_bad && lr.at != .Done {
 			buf: [1]tape.Record = ---
 			if records_validate_one(&lr, buf[:], S, LAX, alloc) == 0 {
@@ -269,31 +266,36 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 
 @(private)
 Delim_Batch_Head :: struct {
-	ctx:    Chunk_Context,
-	out:    []tape.Record,
-	read:   tape.Read_Options,
-	has_c0: bool,
+	ctx:  Chunk_Context,
+	pos:  u64,
+	out:  []tape.Record,
+	read: tape.Read_Options,
 }
 
 @(private)
-delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(rawptr, ^build.Record_Chunk, int) {
-	return proc(data: rawptr, chunk: ^build.Record_Chunk, k: int) {
+delim_cut_window :: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int {
+	d := (^Delim_Batch_Head)(data)
+	delim := u8('\n') if d.ctx.framing == .Lines else 0x1e
+	return tape.cut_delim_chunks(d.ctx.src[:win_end], d.pos, delim, d.ctx.opts.runner, chunks, cap)
+}
+
+@(private)
+delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(rawptr, ^tape.Record_Chunk, int) {
+	return proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) {
 		d := (^Delim_Batch_Head)(data)
-		if !(k == 0 && d.has_c0) {
-			chunk.count = count_delim_records_up_to(d.ctx.src, chunk.lo, chunk.hi, d.ctx.framing, S, max(u64))
-		}
+		chunk.count = count_delim_records(d.ctx.src, chunk.lo, chunk.hi, d.ctx.framing, S)
 	}
 }
 
 @(private)
 can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil && r.at != .Done && cap >= 64 && len(r.src) - int(r.pos) >= build.parallel_records_from()
+	return (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil && r.at != .Done && cap >= 64 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
 }
 
 @(private)
 records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	cap := min(len(out), len(answers))
-	if can_parallel_batch(r, cap) && build.path_dups(&FORMATS[S], r.opts) {
+	if can_parallel_batch(r, cap) && tape.path_dups(&FORMATS[S], r.opts) {
 		if n, done := records_find_parallel(r, path, out, answers, cap, S, LAX, read, caller); done {
 			return n
 		}
@@ -302,34 +304,13 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 }
 
 @(private)
-prepare_delim_chunks :: proc(r: ^Records, cap: int, $S: Spec, chunks: ^[build.MAX_RECORD_CHUNKS]build.Record_Chunk) -> (nc: int, has_c0: bool, ok: bool) {
-	nc = cut_json_chunks(r, chunks[:])
-	if nc < 2 {
-		return 0, false, false
-	}
-	if chunks[0].hi - chunks[0].lo >= u64(cap) * 2 - 1 {
-		c0 := count_delim_records_up_to(r.src, chunks[0].lo, chunks[0].hi, r.framing, S, u64(cap))
-		if c0 >= u64(cap) {
-			return 0, false, false
-		}
-		chunks[0].count, has_c0 = c0, true
-	}
-	return nc, has_c0, true
-}
-
-@(private)
 records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk = ---
-	nc, has_c0, ok := prepare_delim_chunks(r, cap, S, &chunks)
-	if !ok {
-		return 0, false
-	}
 	Find_Data :: struct {
 		using head: Delim_Batch_Head,
 		path:       []tape.Step,
 		answers:    []tape.Span_Answer,
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, alloc, scratch: runtime.Allocator) {
+	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, alloc, scratch: runtime.Allocator) {
 		d := (^Find_Data)(data)
 		if chunk.limit == 0 {
 			chunk.end_pos = chunk.lo
@@ -340,8 +321,9 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 		chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, alloc)
 		chunk.end_pos, chunk.fatal = lr.pos, lr.err
 	}
-	fd := Find_Data{head = {chunk_context_of(r), out, read, has_c0}, path = path, answers = answers}
-	if n, done := build.records_find_chunks(r, &FORMATS[S], path, chunks[:nc], cap, caller, &fd, delim_count_chunk_for(S), run_chunk); done {
+	delim := u8('\n') if r.framing == .Lines else 0x1e
+	fd := Find_Data{head = {chunk_context_of(r), r.pos, out, read}, path = path, answers = answers}
+	if n, done := build.records_find_chunks(r, &FORMATS[S], path, delim, cap, caller, &fd, delim_cut_window, delim_count_chunk_for(S), run_chunk); done {
 		sync_seq_rs(r)
 		return n, true
 	}
@@ -361,17 +343,12 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 
 @(private)
 records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	chunks: [build.MAX_RECORD_CHUNKS]build.Record_Chunk = ---
-	nc, has_c0, ok := prepare_delim_chunks(r, cap, S, &chunks)
-	if !ok {
-		return 0, false
-	}
 	Scan_Data :: struct {
 		using head: Delim_Batch_Head,
 		demand:     ^tape.Demand,
 		docs:       []tape.Document,
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^build.Record_Chunk, k: int, block: ^tape.Record_Block, batch_alloc, scratch: runtime.Allocator) {
+	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, block: ^tape.Record_Block, batch_alloc, scratch: runtime.Allocator) {
 		d := (^Scan_Data)(data)
 		if chunk.limit == 0 {
 			chunk.end_pos = chunk.lo
@@ -379,48 +356,94 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		}
 		lr: Records = ---
 		chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, scratch)
-		chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing)
-		for i in 0 ..< chunk.done {
-			if d.docs[chunk.offset + i].allocator.procedure != nil {
-				d.docs[chunk.offset + i].allocator = batch_alloc
-			}
-		}
+		lr.block = block^
+		chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, batch_alloc)
 		block^ = lr.block
 		chunk.end_pos, chunk.fatal = lr.pos, lr.err
 	}
-	sd := Scan_Data{head = {chunk_context_of(r), out, read, has_c0}, demand = demand, docs = docs}
-	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, chunks[:nc], cap, caller, &sd, delim_count_chunk_for(S), run_chunk); done {
+	delim := u8('\n') if r.framing == .Lines else 0x1e
+	sd := Scan_Data{head = {chunk_context_of(r), r.pos, out, read}, demand = demand, docs = docs}
+	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, delim, cap, caller, &sd, delim_cut_window, delim_count_chunk_for(S), run_chunk); done {
 		sync_seq_rs(r)
 		return n, true
 	}
 	return 0, false
 }
 
-// Counts non-empty records in `src[lo:hi]` under `.Lines` or `.Seq`, matching `record_frame` exactly.
+// Counts non-empty `.Lines` records in `src[lo:hi]` with 64-byte SIMD blocks, matching `record_frame_delim` exactly.
 @(private)
-count_delim_records_up_to :: proc "contextless" (src: []u8, lo, hi: u64, framing: tape.Framing, $S: Spec, limit: u64) -> (count: u64) #no_bounds_check {
-	if limit == 0 {
+count_lines_records :: proc "contextless" (src: []u8, lo, hi: u64) -> (count: u64) #no_bounds_check {
+	if lo >= hi {
 		return 0
 	}
-	seq := framing == .Seq
-	delim := u8(0x1e) if seq else '\n'
+	base := raw_data(src)
+	end := base[hi:]
+	pos := u64(intrinsics.ptr_sub(kernel.skip_ws(base[lo:], end), base))
+	if pos >= hi {
+		return 0
+	}
+	when !kernel.NO_SIMD {
+		block_loop: for pos + 64 <= hi {
+			m := kernel.eq(kernel.load(base[pos:]), '\n')
+			if kernel.any_lane(m) {
+				bits := kernel.pack(m)
+				for bits != 0 {
+					bit := u64(intrinsics.count_trailing_zeros(bits))
+					bits &= bits - 1
+					after := pos + bit + 1
+					count += 1
+					if after >= hi {
+						return count
+					}
+					if base[after] > ' ' {
+						continue
+					}
+					q := kernel.skip_ws(base[after:], end)
+					pos = u64(intrinsics.ptr_sub(q, base))
+					if pos >= hi {
+						return count
+					}
+					continue block_loop
+				}
+			}
+			pos += 64
+		}
+		if pos >= hi {
+			return count + 1
+		}
+	}
+	for pos < hi {
+		count += 1
+		i := kernel.index_byte(src[pos:hi], '\n')
+		if i < 0 {
+			return count
+		}
+		q := kernel.skip_ws(base[pos + u64(i) + 1:], end)
+		pos = u64(intrinsics.ptr_sub(q, base))
+	}
+	return count
+}
+
+// Counts non-empty records in `src[lo:hi]` under `.Lines` or `.Seq`, matching `record_frame` exactly.
+@(private)
+count_delim_records :: proc "contextless" (src: []u8, lo, hi: u64, framing: tape.Framing, $S: Spec) -> (count: u64) #no_bounds_check {
+	if framing == .Lines {
+		return count_lines_records(src, lo, hi)
+	}
 	base := raw_data(src)
 	end := base[hi:]
 	for pos := lo; pos < hi; {
-		w := skip_white_spec(base[pos:], end, S) if seq else kernel.skip_ws(base[pos:], end)
+		w := skip_white_spec(base[pos:], end, S)
 		p := u64(intrinsics.ptr_sub(w, base))
 		if p >= hi {
 			break
 		}
-		if seq && src[p] == 0x1e {
+		if src[p] == 0x1e {
 			pos = p + 1
 			continue
 		}
 		count += 1
-		if count >= limit {
-			return
-		}
-		i := kernel.index_byte(src[p:hi], delim)
+		i := kernel.index_byte(src[p:hi], 0x1e)
 		if i < 0 {
 			break
 		}
@@ -669,7 +692,7 @@ frame_open :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX,
 	base := raw_data(r.src)
 	end := base[len(r.src):]
 	q := element_gap(base[r.pos:], end, S)
-	if q == nil || q == end || q[0] != ('{' if object else '[') || depth + 1 > build.read_depth(r.opts) {
+	if q == nil || q == end || q[0] != ('{' if object else '[') || depth + 1 > tape.read_depth(r.opts) {
 		return .Other
 	}
 	when LAX {
@@ -737,7 +760,7 @@ frame_pass :: proc(r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX, hook.NO_HOOKS_
 		left := w.steps[0]
 	}
 	lo := u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], base[n:]), base))
-	res := record_walk(r, w, lo, base[n:], build.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook)
+	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook)
 	if u8(res) != 0 || window_more(r) && u64(res) >> 16 == n {
 		when LAX {
 			w.steps[0] = left
@@ -797,7 +820,7 @@ frame_refused :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hooks, $L
 	stack: [2]u32
 	none: hook.No_Hooks
 	regs: hook.Regs
-	walk_attach_temp(r, w, stack[:], &none, &regs, build.read_depth(r.opts), true)
+	walk_attach_temp(r, w, stack[:], &none, &regs, tape.read_depth(r.opts), true)
 	w.depth = 2
 	res := enter_place(place, raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], 1 << 1 | u64(object), w, regs, hook.no_hook)
 	walk_detach(w)
@@ -893,13 +916,13 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		if r.framing == .Seq && r.seq_unframed {
 			return hook.walk_result(lo, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Unframed)), cut, false, true
 		}
-		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], build.read_depth(r.opts), h, regs, allocator, ctx, false, on)
+		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on)
 		return res, cut, !line_read(r.src, res, cut, r.framing == .Seq), true
 	}
 	when LAX {
 		left := w.steps[0]
 	}
-	depth := build.read_depth(r.opts) if r.framing == .Concatenated else build.read_depth(r.opts) - 1 - u64(len(r.path))
+	depth := tape.read_depth(r.opts) if r.framing == .Concatenated else tape.read_depth(r.opts) - 1 - u64(len(r.path))
 	res = record_walk(r, w, lo, base[n:], depth, h, regs, allocator, ctx, false, on)
 	end := res
 	if u8(res) == hook.WALK_STOPPED {
@@ -954,7 +977,7 @@ MEMBER_LEVEL :: u64(1 << 1 | 1)
 @(private)
 key_walk :: proc "contextless" (r: ^Records, w: ^Walk($S, Member_Key, $LAX, $C), at: u64, h: ^Member_Key, regs: ^hook.Regs) -> hook.Walk_Result {
 	stack: [2]u32
-	walk_attach_temp(r, w, stack[:], h, regs, build.read_depth(r.opts), true)
+	walk_attach_temp(r, w, stack[:], h, regs, tape.read_depth(r.opts), true)
 	w.depth = min(w.limit, WALK_LEVELS)
 	res := enter_member(raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], MEMBER_LEVEL, indent_start(w), w, regs^, GAP_OFF, member_key_hook)
 	walk_detach(w)
@@ -964,7 +987,7 @@ key_walk :: proc "contextless" (r: ^Records, w: ^Walk($S, Member_Key, $LAX, $C),
 // Walks the record from `lo` to `cut` as a text of those bytes alone, and returns the walk's result.
 @(private, cold)
 record_alone :: #force_no_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, cut: u64, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	return record_walk(r, w, lo, raw_data(r.src)[cut:], build.read_depth(r.opts), h, regs, allocator, ctx, true, on)
+	return record_walk(r, w, lo, raw_data(r.src)[cut:], tape.read_depth(r.opts), h, regs, allocator, ctx, true, on)
 }
 
 // Whether the walk in the whole text with result `res` read the record that ends at `cut` as a walk of its bytes alone
@@ -1117,7 +1140,7 @@ spine_of :: proc(src: []u8, opts: Options, $S: Spec) -> (at: u64, levels: int, o
 	p := raw_data(src)
 	end := p[len(src):]
 	q := element_gap(p[spell.bom_length(src):], end, S)
-	limit := build.read_depth(opts)
+	limit := tape.read_depth(opts)
 	for q != nil && q < end && u64(levels) < limit {
 		if q[0] == '[' {
 			return u64(intrinsics.ptr_sub(q, p)), levels, true
@@ -1164,7 +1187,7 @@ spine_walk :: proc "contextless" (src: []u8, q, end: [^]u8, $S: Spec, opts: Opti
 	none: hook.No_Hooks
 	regs: hook.Regs
 	w: Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS) = ---
-	walk_init(&w, src, raw_data(stack[:]), &none, &regs, {}, nil, build.read_depth(opts), opts.tolerate, 0)
+	walk_init(&w, src, raw_data(stack[:]), &none, &regs, {}, nil, tape.read_depth(opts), opts.tolerate, 0)
 	w.depth = min(w.limit, WALK_LEVELS)
 	res := enter(q, end, indent_start(&w), &w, regs, GAP_OFF, hook.no_hook)
 	hi, err, _ = hook.walk_error(res, &RULES)

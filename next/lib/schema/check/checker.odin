@@ -5,7 +5,6 @@ package check
 import "base:runtime"
 import "core:math"
 import "core:mem"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
@@ -119,36 +118,11 @@ Checker :: struct {
 
 Refusing_Checker :: struct {
 	checker:   Checker,
-	open_keys: Open_Keys,
+	open_keys: hook.Open_Keys,
+	spent:     bool,
+	held:      hook.Regs,
 	protocol:  hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
 }
-
-@(private)
-Open_Key :: struct {
-	key:   tape.Token,
-	depth: u32,
-	_pad:  u32,
-}
-
-@(private)
-Open_Keys :: struct {
-	room:      []Open_Key,
-	heap:      bool,
-	n:         int,
-	depth:     u32,
-	spent:     bool,
-	oom:       bool,
-	repeat:    u64,
-	held:      hook.Regs,
-	src:       []u8,
-	format:    ^tape.Format,
-	xml_ext:   ^tape.Doc_Ext,
-	allocator: runtime.Allocator,
-	ctx:       ^runtime.Context,
-}
-
-@(private)
-NO_REPEAT :: max(u64)
 
 @(private, rodata)
 DEAD_RECORD := Record{word = NO_KEY, kind = .End}
@@ -460,16 +434,16 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	if t.role > .Key { return s, .Next }
 	k := &h.open_keys
-	open_keys_token(k, t)
-	if k.oom { return s, .Stop }
-	if k.spent || k.repeat != NO_REPEAT {
-		if !k.spent { k.spent, k.held = true, s }
+	hook.open_keys_token(k, t)
+	if k.refused != nil { return s, .Stop }
+	if h.spent || k.repeat != hook.NO_REPEAT {
+		if !h.spent { h.spent, h.held = true, s }
 		return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
 	}
 	out, act := checker_step(&h.checker, s, t)
 	if h.checker.fatal != .None { return out, .Stop }
 	if act == .Stop {
-		k.spent, k.held = true, out
+		h.spent, h.held = true, out
 		return {out.a, u64(uintptr(&DEAD_RECORD)), out.c}, .Next
 	}
 	if act == .Skip || act == .Rest {
@@ -2296,9 +2270,9 @@ check_stream :: proc(
 	ctx := context
 	chk := checker_ptr(&h)
 	when H == Refusing_Checker {
-		open_buf: [64]Open_Key = ---
+		open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 		h.open_keys = {}
-		defer open_keys_cleanup(&h.open_keys)
+		defer hook.open_keys_destroy(&h.open_keys)
 	}
 	defer checker_cleanup(chk)
 
@@ -2308,7 +2282,7 @@ check_stream :: proc(
 		if mode != .Factored {
 			sink_restore(sink, {count = from})
 			when H == Refusing_Checker {
-				open_keys_cleanup(&h.open_keys)
+				hook.open_keys_destroy(&h.open_keys)
 			}
 			checker_cleanup(chk)
 		}
@@ -2320,7 +2294,8 @@ check_stream :: proc(
 		}
 		load_xml_ext(chk, src, format, scratch)
 		when H == Refusing_Checker {
-			open_keys_start(&h.open_keys, open_buf[:], src, format, chk.xml_ext, scratch, &ctx)
+			h.spent, h.held = false, {}
+			hook.open_keys_init(&h.open_keys, open_buf[:], src, format, scratch, &ctx)
 		}
 		_, werr, _ := walk(src, t_opts, &h, &regs, scratch, &ctx)
 		when H == Refusing_Checker {
@@ -2414,10 +2389,11 @@ install_subwalk :: #force_inline proc(
 			rc.checker = sub^
 			if !sub.frames_heap { rc.checker.frames = rc.checker.frames_buf[:] }
 			rc.checker.trackers.allocator, rc.checker.ctx = sub.scratch, ctx
-			open_buf: [64]Open_Key = ---
+			open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 			rc.open_keys = {}
-			open_keys_start(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, rc.checker.xml_ext, sub.scratch, ctx)
-			defer open_keys_cleanup(&rc.open_keys)
+			rc.spent, rc.held = false, {}
+			hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx)
+			defer hook.open_keys_destroy(&rc.open_keys)
 			n, werr, tol := walk(sub_src, w_opts, &rc, regs, a, ctx)
 			settle_refusing_keys(&rc, &rc.checker)
 			sub^ = rc.checker
@@ -2509,9 +2485,12 @@ load_xml_ext :: proc(chk: ^Checker, src: []u8, format: ^tape.Format, scratch: ru
 
 @(private = "file")
 settle_refusing_keys :: proc(h: ^Refusing_Checker, chk: ^Checker) {
-	open_keys_end(&h.open_keys)
-	if h.open_keys.oom && chk.fatal == .None { chk.fatal = .No_Memory }
-	if h.open_keys.repeat != NO_REPEAT { chk.dup_hit, chk.dup_at = true, h.open_keys.repeat }
+	hook.open_keys_finish(&h.open_keys)
+	if h.open_keys.refused != nil {
+		if chk.fatal == .None { chk.fatal = .No_Memory }
+	} else if h.open_keys.repeat != hook.NO_REPEAT {
+		chk.dup_hit, chk.dup_at = true, h.open_keys.repeat
+	}
 }
 
 @(private = "file")
@@ -2953,158 +2932,4 @@ copy_first_error :: proc(dst, src: ^Checker) {
 	if dst.first_recorded || !src.first_recorded { return }
 	dst.first_err, dst.first_arena, dst.first_recorded = src.first_err, src.first_arena, true
 	src.first_arena = nil
-}
-
-// ============================================================================
-// `Open_Keys` for `.Refuse` duplicate-key detection
-// ============================================================================
-
-@(private)
-open_keys_start :: proc(k: ^Open_Keys, room: []Open_Key, src: []u8, format: ^tape.Format, xml_ext: ^tape.Doc_Ext, allocator: runtime.Allocator, ctx: ^runtime.Context) {
-	k^ = {room = room, repeat = NO_REPEAT, src = src, format = format, xml_ext = xml_ext, allocator = allocator, ctx = ctx}
-}
-
-@(private)
-open_keys_cleanup :: proc(k: ^Open_Keys) {
-	if k.heap {
-		delete(k.room, k.allocator)
-		k.heap = false
-	}
-}
-
-@(private)
-open_keys_token :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) #no_bounds_check {
-	if t.role == .Key {
-		if k.n == len(k.room) && !open_keys_grow(k) {
-			k.oom = true
-			return
-		}
-		k.room[k.n] = {key = t, depth = k.depth}
-		k.n += 1
-	} else if t.role == .Value {
-		#partial switch t.kind {
-		case .Object, .Array:
-			k.depth += 1
-		case .End:
-			if k.n > 0 && k.room[k.n - 1].depth == k.depth { open_keys_close(k) }
-			k.depth -= 1
-		}
-	}
-}
-
-@(private)
-open_keys_end :: proc "contextless" (k: ^Open_Keys) {
-	for k.n > 0 {
-		k.depth = k.room[k.n - 1].depth
-		open_keys_close(k)
-	}
-}
-
-@(cold, private)
-open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
-	context = k.ctx^
-	wide, err := make([]Open_Key, max(64, 2 * len(k.room)), k.allocator)
-	if err != nil { return false }
-	copy(wide, k.room[:k.n])
-	if k.heap { delete(k.room, k.allocator) }
-	k.room, k.heap = wide, true
-	return true
-}
-
-@(private)
-open_keys_close :: #force_no_inline proc "contextless" (k: ^Open_Keys) #no_bounds_check {
-	from := k.n - 1
-	for from > 0 && k.room[from - 1].depth == k.depth {
-		from -= 1
-	}
-	keys := k.room[from:k.n]
-	k.n = from
-	is_binary := k.format != nil && .Binary in k.format.caps
-	decoded := false
-	for &e in keys {
-		decoded ||= e.key.spelling & tape.SPELLING_DECODE != 0 || (is_binary && e.key.kind == .Number)
-	}
-	if decoded || len(keys) > 12 {
-		open_keys_hashed(k, keys, is_binary)
-		return
-	}
-	src := raw_data(k.src)
-	for i in 1 ..< len(keys) {
-		a := keys[i]
-		for j in 0 ..< i {
-			if (!is_binary || keys[j].key.kind == a.key.kind) && keys[j].key.n == a.key.n && slice.equal(src[keys[j].key.lo:][:a.key.n], src[a.key.lo:][:a.key.n]) {
-				k.repeat = min(k.repeat, a.key.lo)
-				return
-			}
-		}
-	}
-}
-
-@(private)
-open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, is_binary: bool) #no_bounds_check {
-	context = k.ctx^
-	size := 16
-	for size < 2 * len(keys) {
-		size <<= 1
-	}
-	small: [128]u32 = ---
-	slots: []u32
-	slots_heap := false
-	if size <= len(small) {
-		slots = small[:size]
-	} else {
-		fresh, err := make([]u32, size, k.allocator)
-		if err != nil {
-			k.oom = true
-			return
-		}
-		slots, slots_heap = fresh, true
-	}
-	defer if slots_heap {
-		delete(slots, k.allocator)
-	}
-	slice.zero(slots)
-	mask := u32(size - 1)
-	doc := tape.Document{src = k.src, format = k.format, ext = k.xml_ext}
-	for &e, i in keys {
-		s, s_owned, ok := open_key_text(k, &doc, e.key)
-		if !ok {
-			k.oom = true
-			return
-		}
-		h_val := tape.text_hash(transmute([]u8)s)
-		if is_binary { h_val ~= u32(e.key.kind) * 2654435761 }
-		at := h_val & mask
-		dup := false
-		for ; slots[at] != 0; at = (at + 1) & mask {
-			other := keys[slots[at] - 1].key
-			if is_binary && other.kind != e.key.kind { continue }
-			t, t_owned, tok := open_key_text(k, &doc, other)
-			if !tok {
-				if s_owned { delete(s, k.allocator) }
-				k.oom = true
-				return
-			}
-			same := t == s
-			if t_owned { delete(t, k.allocator) }
-			if same {
-				dup = true
-				break
-			}
-		}
-		if s_owned { delete(s, k.allocator) }
-		if dup {
-			k.repeat = min(k.repeat, e.key.lo)
-			return
-		}
-		slots[at] = u32(i + 1)
-	}
-}
-
-@(private = "file")
-open_key_text :: proc(k: ^Open_Keys, doc: ^tape.Document, t: tape.Token) -> (string, bool, bool) {
-	if t.spelling & tape.SPELLING_DECODE == 0 && !(t.kind == .Number && k.format != nil && .Binary in k.format.caps) {
-		return string(k.src[t.lo:][:t.n]), false, true
-	}
-	return doc_token_text(doc, t, k.allocator)
 }

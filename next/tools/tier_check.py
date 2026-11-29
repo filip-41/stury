@@ -43,6 +43,7 @@ TIER_ROOTS = (
     re.compile(r"kernel::scan_v3:"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::lookup_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::set_v3"),
+    re.compile(r"kernel::\[tier_amd64\.odin\]::index_bytes_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::clmul_prefix_xor"),
     re.compile(r"dsv::(pass_default|pass_with|read_chunk|line_end)_v3:"),
     re.compile(r"json::\w+_v3:"),

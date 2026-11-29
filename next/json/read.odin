@@ -37,6 +37,9 @@ number_long :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64) -> s
 // False when `buf` is shorter than `decode_room` gives.
 @(private)
 text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
+	if intrinsics.expect(t.kind == .Number, false) {
+		return number5_text(src, t, buf)
+	}
 	// An escape decodes to no more bytes than it spells, so a buffer as long as the span holds the text.
 	if int(t.n) > len(buf) {
 		return "", false

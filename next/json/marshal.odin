@@ -6,6 +6,7 @@ import "core:io"
 import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
@@ -62,19 +63,80 @@ check_write_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Wr
 	return nil
 }
 
+// Bytes reserved ahead of the cursor for inline leaf values (numbers, short strings, booleans, null, RFC 3339).
+@(private = "file")
+JSON_LEAF_ROOM :: 64
+// Maximum indent bytes written in-line before falling back to `fast_put_line_long`.
+@(private = "file")
+JSON_LINE_MAX :: 1024
+// Room reserved per compact struct member (lead + pre-encoded key <= 255 B + 16 B copy pad + leaf).
+@(private = "file")
+JSON_MEMBER_ROOM :: 1 + 256 + 16 + JSON_LEAF_ROOM
+// Room reserved in pretty mode: covers close indent + `}` + `,` + next-struct indent during list-of-structs frame reuse.
+@(private = "file")
+JSON_PRETTY_CLOSE_ROOM :: 2 * (1 + JSON_LINE_MAX) + 32
+// Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)`.
+@(private = "file")
+JSON_COMPACT_SLOP :: JSON_MEMBER_ROOM
+@(private = "file")
+JSON_PRETTY_SLOP :: JSON_PRETTY_CLOSE_ROOM
+
+#assert(JSON_COMPACT_SLOP <= write.ROOM_MAX)
+#assert(JSON_PRETTY_SLOP <= write.ROOM_MAX)
+
+@(private = "file")
+JSON_NULL_U32 :: u32le('n') | u32le('u') << 8 | u32le('l') << 16 | u32le('l') << 24
+@(private = "file")
+JSON_TRUE_U32 :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
+@(private = "file")
+JSON_FALSE_U64 :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
+
+// Compact 24-byte sorted map key (`dec_len == 0` => `text.s`, `1..=20` => `dec.buf[:dec_len]`).
+@(private = "file")
+Json_Sort_Key :: struct #raw_union {
+	text: struct {
+		s:       string,
+		pad:     [23 - size_of(string)]u8,
+		dec_len: u8,
+	},
+	dec:  struct {
+		buf:     [23]u8,
+		dec_len: u8,
+	},
+}
+#assert(size_of(Json_Sort_Key) == 24)
+
+@(private = "file")
+JSON_INLINE_META :: 128
+
+// Register-friendly read-only view of per-struct sorted member index bases (`meta[struct_id] = base + 1`, 0 = unseen).
+@(private = "file")
+Json_Sort_View :: struct {
+	meta: [^]u32,
+}
+
+// Precomputed sorted member indices for structs when `SORT_KEYS == true`. Inline buffers live as `= ---` locals
+// in `marshal_mode` and are only touched when `typed.plan_has_structs(plan)`.
+@(private = "file")
+Json_Sort_Prep :: struct {
+	inline_meta: []u32,
+	inline_sidx: []u32,
+	meta:        []u32,
+	sidx_slice:  []u32,
+	sidx_len:    int,
+	sidx_dyn:    [dynamic]u32,
+	allocator:   runtime.Allocator,
+	meta_heap:   bool,
+}
+
 @(private)
 Fast_Json :: struct {
 	out:       write.Out,
 	line_fill: JSON_V,
 	fill:      u64,
 	width:     int,
+	prep:      ^Json_Sort_Prep,
 }
-
-#assert(typed.JSON_COMPACT_SLOP <= write.ROOM_MAX)
-#assert(typed.JSON_PRETTY_SLOP <= write.ROOM_MAX)
-#assert(typed.JSON_MEMBER_ROOM <= write.ROOM_MAX)
-#assert(typed.JSON_PRETTY_MEMBER_ROOM <= write.ROOM_MAX)
-#assert(typed.JSON_PRETTY_CLOSE_ROOM <= write.ROOM_MAX)
 
 @(private)
 marshal_out :: proc(fj: ^Fast_Json, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
@@ -97,11 +159,7 @@ marshal_out :: proc(fj: ^Fast_Json, value: rawptr, T: typeid, opts: Write_Option
 		return fj.out.err
 	}
 	if err != nil {
-		if memory, ok := err.(runtime.Allocator_Error); ok {
-			return memory
-		}
-		bad, _ := err.(tape.Bad_Option)
-		return bad
+		return write.typed_error(err)
 	}
 	if refusal != .None {
 		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
@@ -135,21 +193,387 @@ marshal_mode :: #force_no_inline proc(
 	$PRETTY, $ASCII, $SORT_KEYS: bool,
 	allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
-	when ASCII {
-		return typed.marshal_json(
-			value, T, TAG, plan, fj, PRETTY, SORT_KEYS,
-			fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
-			fast_put_string_inline, fast_put_string_ascii_sync, fast_put_line,
-			allocator,
-		)
-	} else {
-		return typed.marshal_json(
-			value, T, TAG, plan, fj, PRETTY, SORT_KEYS,
-			fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
-			fast_put_string_inline, fast_put_string_utf8_sync, fast_put_line,
-			allocator,
-		)
+	SLOP :: JSON_PRETTY_SLOP when PRETTY else JSON_COMPACT_SLOP
+	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
+	Prep_View :: Json_Sort_View when SORT_KEYS else struct{}
+
+	when SORT_KEYS {
+		inline_meta: [JSON_INLINE_META]u32 = ---
+		inline_sidx: [JSON_INLINE_META]u32 = ---
+		prep := Json_Sort_Prep{
+			inline_meta = inline_meta[:],
+			inline_sidx = inline_sidx[:],
+		}
+		fj.prep = &prep
+		defer fj.prep = nil
 	}
+
+	put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		when ASCII {
+			return fast_put_string_ascii_sync(fj, buf, p, s, slop)
+		} else {
+			return fast_put_string_utf8_sync(fj, buf, p, s, slop)
+		}
+	}
+	close_container :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+		buf, p, limit := buf, p, limit
+		if uintptr(p) > uintptr(limit) {
+			buf, p, limit = fast_grow(fj, buf, p, SLOP, SLOP)
+		}
+		if is_obj {
+			if aux == '{' {
+				p[0], p[1] = '{', '}'
+				return buf, p[2:], limit
+			}
+			when PRETTY {
+				buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
+			}
+			p[0] = '}'
+			return buf, p[1:], limit
+		}
+		when PRETTY {
+			if aux != 0 {
+				buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
+			}
+		}
+		p[0] = ']'
+		return buf, p[1:], limit
+	}
+	put_sep :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		p := p
+		p[0] = ','
+		p = p[aux^:]
+		aux^ = 1
+		when PRETTY {
+			return fast_put_line(fj, buf, p, limit, depth, SLOP)
+		} else {
+			return buf, p, limit, false
+		}
+	}
+	put_key_lead :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		p[0] = u8(aux^)
+		aux^ = ','
+		when PRETTY {
+			return fast_put_line(fj, buf, p[1:], limit, depth, SLOP)
+		} else {
+			return buf, p[1:], limit, false
+		}
+	}
+	put_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+		when PRETTY {
+			p[0], p[1] = ':', ' '
+			return p[2:]
+		} else {
+			p[0] = ':'
+			return p[1:]
+		}
+	}
+	put_fast_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+		buf, p, limit := buf, p, limit
+		p[0] = u8(aux^)
+		aux^ = ','
+		p = p[1:]
+		when PRETTY {
+			buf, p, limit, _ = fast_put_line(fj, buf, p, limit, depth, SLOP)
+		}
+		p = p[typed.put_fast_bytes(p, src, size):]
+		when PRETTY {
+			p[0] = ' '
+			return buf, p[1:], limit
+		} else {
+			return buf, p, limit
+		}
+	}
+	put_member_key :: #force_inline proc(fj: ^Fast_Json, pv: Prep_View, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		_ = pv
+		_ = member_id
+		buf, p, limit := buf, p, limit
+		buf, p, limit, _ = put_key_lead(fj, buf, p, limit, aux, depth)
+		if wrote := fast_put_string_inline(p, name); wrote > 0 {
+			return buf, put_key_after(p[wrote:]), limit, true
+		}
+		ok: bool
+		buf, p, limit, ok = put_string_sync(fj, buf, p, name, SLOP)
+		if !ok {
+			return buf, p, limit, false
+		}
+		if uintptr(p) > uintptr(limit) {
+			buf, p, limit = fast_grow(fj, buf, p, SLOP, SLOP)
+		}
+		return buf, put_key_after(p), limit, true
+	}
+	put_sort_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Json_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		kstr := k.text.s if k.text.dec_len == 0 else string(k.dec.buf[:k.dec.dec_len])
+		return put_member_key(fj, {}, buf, p, limit, aux, depth, kstr, 0)
+	}
+	prep_plan :: #force_inline proc(fj: ^Fast_Json, p: ^Plan, alloc: runtime.Allocator) -> (Prep_View, [^]u32, runtime.Allocator_Error) {
+		when SORT_KEYS {
+			return json_prep_init(fj.prep, p, alloc)
+		} else {
+			return {}, nil, nil
+		}
+	}
+	unprep_plan :: #force_inline proc(fj: ^Fast_Json) {
+		when SORT_KEYS {
+			json_prep_destroy(fj.prep)
+		}
+	}
+	struct_order_base :: #force_inline proc "contextless" (pv: Prep_View, struct_id: u32) -> u32 #no_bounds_check {
+		when SORT_KEYS {
+			return pv.meta[struct_id] - 1
+		} else {
+			return 0
+		}
+	}
+
+	return typed.marshal_direct(
+		value, T, TAG, plan, fj,
+		SLOP, ORDER, false, true, SORT_KEYS,
+		fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
+		json_put_null, json_put_bool, json_put_i64, json_put_f64, json_put_rare,
+		fast_put_string_inline, put_string_sync,
+		json_open_container, close_container, put_sep, put_key_lead, put_key_after,
+		put_fast_key, put_member_key,
+		prep_plan, unprep_plan, struct_order_base,
+		json_make_sort_key, json_sort_key_less, put_sort_key,
+		allocator,
+	)
+}
+
+// Invariant: caller guarantees >= 4 writable bytes at `p`.
+@(private = "file")
+json_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+	intrinsics.unaligned_store((^u32le)(p), JSON_NULL_U32)
+	return p[4:]
+}
+
+// Invariant: caller guarantees >= 8 writable bytes at `p` (the `false` branch writes 8 bytes via `u64le` and advances 5).
+@(private = "file")
+json_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
+	if b {
+		intrinsics.unaligned_store((^u32le)(p), JSON_TRUE_U32)
+		return p[4:]
+	}
+	intrinsics.unaligned_store((^u64le)(p), JSON_FALSE_U64)
+	return p[5:]
+}
+
+// Invariant: caller guarantees >= 24 writable bytes at `p`.
+@(private = "file")
+json_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
+	return p[spell.put_i64(p, v):]
+}
+
+// Invariant: caller guarantees >= 32 writable bytes at `p`.
+@(private = "file")
+json_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
+	n, ok := spell.put_f64(p, f)
+	return p[n:], ok
+}
+
+// Invariant: caller guarantees >= JSON_LEAF_ROOM (64) writable bytes at `p`.
+@(private = "file")
+json_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
+	switch s.kind {
+	case .U64:
+		return p[spell.put_u64(p, s.raw):], true
+	case .F32:
+		n, ok := spell.put_f32(p, transmute(f32)u32(s.raw))
+		return p[n:], ok
+	case .Time:
+		p[0] = '"'
+		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(s.text), len(s.text))
+		p[1 + len(s.text)] = '"'
+		return p[len(s.text) + 2:], true
+	case .Key_Int:
+		p[0] = '"'
+		n := spell.put_i64(p[1:], i64(s.raw))
+		p[1 + n] = '"'
+		return p[n + 2:], true
+	case .Key_Uint:
+		p[0] = '"'
+		n := spell.put_u64(p[1:], s.raw)
+		p[1 + n] = '"'
+		return p[n + 2:], true
+	}
+	return p, false
+}
+
+// Invariant: caller guarantees >= 2 writable bytes at `p`. Objects defer `{` in `init_aux` so empty/all-omitted structs close as `{}`.
+@(private = "file")
+json_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
+	_ = count
+	if is_obj {
+		if empty {
+			p[0], p[1] = '{', '}'
+			return p[2:], 0
+		}
+		return p, '{'
+	}
+	if empty {
+		p[0], p[1] = '[', ']'
+		return p[2:], 0
+	}
+	p[0] = '['
+	return p[1:], 0
+}
+
+@(private = "file")
+json_make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (k: Json_Sort_Key, ok: bool) #no_bounds_check {
+	switch dk.kind {
+	case .Text:
+		k.text.s = dk.text
+		k.text.dec_len = 0
+	case .Int:
+		tmp: [24]u8 = ---
+		n := spell.put_i64(&tmp[0], i64(dk.raw))
+		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
+		k.dec.dec_len = u8(n)
+	case .Uint:
+		tmp: [24]u8 = ---
+		n := spell.put_u64(&tmp[0], dk.raw)
+		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
+		k.dec.dec_len = u8(n)
+	}
+	return k, true
+}
+
+@(private = "file", require_results)
+json_str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	na, nb := len(a), len(b)
+	n := min(na, nb)
+	pa, pb := raw_data(a), raw_data(b)
+	if n >= 8 {
+		for i := 0; i + 8 < n; i += 8 {
+			wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
+			wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
+			if wa != wb {
+				return wa < wb
+			}
+		}
+		wa := u64(intrinsics.unaligned_load((^u64be)(pa[n - 8:])))
+		wb := u64(intrinsics.unaligned_load((^u64be)(pb[n - 8:])))
+		if wa != wb {
+			return wa < wb
+		}
+		return na < nb
+	}
+	for i in 0 ..< n {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return na < nb
+}
+
+@(private = "file")
+json_sort_key_less :: #force_inline proc "contextless" (a, b: ^Json_Sort_Key) -> bool #no_bounds_check {
+	if (a.text.dec_len | b.text.dec_len) == 0 {
+		return json_str_less(a.text.s, b.text.s)
+	}
+	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
+	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
+	return json_str_less(sa, sb)
+}
+
+@(private = "file", require_results)
+json_sidx_grow :: proc(inline_buf: []u32, dyn: ^[dynamic]u32, cur_len, need: int) -> ([]u32, runtime.Allocator_Error) #no_bounds_check {
+	using_dyn := cap(dyn^) > 0
+	if !using_dyn && need <= len(inline_buf) {
+		return inline_buf, nil
+	}
+	if dyn.allocator.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
+	if !using_dyn {
+		target := max(need * 2, len(inline_buf) * 2)
+		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
+			return nil, err if err != nil else .Out_Of_Memory
+		}
+		if cur_len > 0 {
+			intrinsics.mem_copy_non_overlapping(raw_data(dyn^), raw_data(inline_buf), cur_len * size_of(u32))
+		}
+	} else if len(dyn^) < need {
+		target := max(need * 2, len(dyn^) * 2)
+		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
+			return nil, err if err != nil else .Out_Of_Memory
+		}
+	}
+	return dyn[:], nil
+}
+
+// Precomputes lexicographically sorted member indices for every struct in `plan`. Skips all work when `plan` has no structs.
+@(private = "file", require_results)
+json_prep_init :: proc(prep: ^Json_Sort_Prep, plan: ^Plan, allocator: runtime.Allocator) -> (Json_Sort_View, [^]u32, runtime.Allocator_Error) #no_bounds_check {
+	if !typed.plan_has_structs(plan) {
+		return {}, nil, nil
+	}
+	prep.allocator = allocator
+	prep.sidx_dyn.allocator = allocator
+	n_meta := typed.plan_meta_count(plan)
+	if n_meta > len(prep.inline_meta) {
+		if allocator.procedure == nil {
+			return {}, nil, .Out_Of_Memory
+		}
+		mem, err := make([]u32, n_meta, allocator)
+		if err != nil || len(mem) < n_meta || raw_data(mem) == nil {
+			return {}, nil, err if err != nil else .Out_Of_Memory
+		}
+		prep.meta, prep.meta_heap = mem, true
+	} else {
+		prep.meta = prep.inline_meta[:n_meta]
+		if n_meta > 0 {
+			intrinsics.mem_zero(raw_data(prep.meta), n_meta * size_of(u32))
+		}
+	}
+	prep.sidx_slice = prep.inline_sidx
+	if err := typed.plan_for_each_struct(plan, prep, json_prep_struct); err != nil {
+		return {}, nil, err
+	}
+	return {meta = raw_data(prep.meta)}, raw_data(prep.sidx_slice), nil
+}
+
+@(private = "file", require_results)
+json_prep_struct :: proc(prep: ^Json_Sort_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int) -> runtime.Allocator_Error #no_bounds_check {
+	if prep.meta[struct_id] != 0 {
+		return nil
+	}
+	lo := prep.sidx_len
+	if scount > 0 {
+		err: runtime.Allocator_Error
+		if prep.sidx_slice, err = json_sidx_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
+			return err
+		}
+		sub := prep.sidx_slice[lo:lo + scount]
+		for fi in 0 ..< scount {
+			sub[fi] = u32(fi)
+		}
+		prep.sidx_len += scount
+		for a in 1 ..< scount {
+			cur_idx := sub[a]
+			_, na := typed.struct_member_info(plan, st, int(cur_idx))
+			j := a - 1
+			for j >= 0 {
+				_, nb := typed.struct_member_info(plan, st, int(sub[j]))
+				if !(na < nb) {
+					break
+				}
+				sub[j + 1] = sub[j]
+				j -= 1
+			}
+			sub[j + 1] = cur_idx
+		}
+	}
+	prep.meta[struct_id] = u32(lo) + 1
+	return nil
+}
+
+@(private = "file")
+json_prep_destroy :: proc(prep: ^Json_Sort_Prep) {
+	if prep.meta_heap {
+		delete(prep.meta, prep.allocator)
+	}
+	delete(prep.sidx_dyn)
 }
 
 @(private)
@@ -176,11 +600,14 @@ fast_has_err :: #force_inline proc "contextless" (fj: ^Fast_Json) -> bool {
 	return fj.out.err != nil
 }
 
+// Writes `'\n'` + `depth * fj.width` indent bytes inline when `<= JSON_LINE_MAX`, else delegates to `fast_put_line_long`.
+// Returns `grew = true` only when `fast_put_line_long` ran.
 @(private)
-fast_put_line :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, depth, after, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+fast_put_line :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, depth, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	n := depth * fj.width
-	if n > typed.JSON_LINE_MAX {
-		return fast_put_line_long(fj, buf, p, n, after, slop)
+	if n > JSON_LINE_MAX {
+		nbuf, np, nlimit := fast_put_line_long(fj, buf, p, n, slop)
+		return nbuf, np, nlimit, true
 	}
 	p[0] = '\n'
 	fill := fj.line_fill
@@ -190,14 +617,14 @@ fast_put_line :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, depth,
 			kernel.store16(p[1 + k:], fill)
 		}
 	}
-	return buf, p[n + 1:], limit
+	return buf, p[n + 1:], limit, false
 }
 
 @(private, cold)
-fast_put_line_long :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, n, after, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+fast_put_line_long :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, n, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.line_indent(&fj.out, 1, fj.fill, n)
-	q := write.room(&fj.out, max(after, slop))
+	q := write.room(&fj.out, slop)
 	out := &fj.out
 	return out.buf, q, out.buf[max(out.size - slop, 0):]
 }
@@ -206,7 +633,8 @@ fast_put_line_long :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, n, af
 fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int, $ASCII: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	if !put_string_long_fast(&fj.out, s, ASCII) {
-		return buf, p, buf, false
+		out := &fj.out
+		return out.buf, out.buf[out.cursor:], out.buf, false
 	}
 	out := &fj.out
 	if out.size - out.cursor < slop && out.err == nil {
@@ -249,7 +677,7 @@ json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
 // Writes `s` directly at `p` (caller guarantees >= 64 B free) when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
 @(private)
 fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
-	when NO_SIMD {
+	when NO_SIMD || ODIN_ENDIAN != .Little {
 		return 0
 	} else {
 		n := len(s)
@@ -384,9 +812,12 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 	}
 }
 
-// Loads `n` (< 16) bytes from `src` strictly within `[0, n)` and pads remaining lanes with `'a'`.
+// Loads `n` (`0 < n < 16`) bytes from `src` strictly within `[0, n)` and pads remaining lanes with `'a'`.
 @(private)
 json_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> JSON_V #no_bounds_check {
+	when ODIN_ENDIAN != .Little {
+		#panic("json_short_block requires little-endian")
+	}
 	low, high := JSON_PAD_WORD, JSON_PAD_WORD
 	switch {
 	case n > 8:

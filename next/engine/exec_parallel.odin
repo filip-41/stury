@@ -5,8 +5,8 @@ import "base:runtime"
 import "stury:json"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import ops_build "stury:lib/ops/build"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
@@ -105,28 +105,25 @@ execute_files_parallel :: proc(
 		files:        []File_Input,
 		route_opts:   Route_Options,
 		opts:         Exec_Options,
-		slots:        []Slot_Buffer,
-		alloc_wrap:   Locked_Allocator,
-		scratch_wrap: Locked_Allocator,
-		lock_scratch: bool,
+		slots:          []Slot_Buffer,
+		alloc_wrap:     hook.Locked_Allocator,
+		scratch_wrap:   hook.Locked_Allocator,
+		locked_scratch: runtime.Allocator,
 	}
 
 	job := File_Job{
-		plan         = plan,
-		files        = files,
-		route_opts   = r_opts,
-		opts         = opts,
-		slots        = slots,
-		lock_scratch = has_custom_scratch(opts.read.scratch),
+		plan       = plan,
+		files      = files,
+		route_opts = r_opts,
+		opts       = opts,
+		slots      = slots,
 	}
-	locked_alloc_init(&job.alloc_wrap, alloc)
-	if job.lock_scratch {
-		locked_alloc_init(&job.scratch_wrap, opts.read.scratch, force_lock = true)
-	}
+	hook.locked_allocator_init(&job.alloc_wrap, alloc)
+	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, opts.read.scratch)
 
 	run_file :: proc(arg: rawptr, k: int) {
 		j := (^File_Job)(arg)
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		sb := &j.slots[k]
 		slot_buffer_init_alloc(sb, lalloc)
 
@@ -143,8 +140,8 @@ execute_files_parallel :: proc(
 		f_opts := j.opts
 		f_opts.runner, f_opts.workers = nil, {}
 		f_opts.eval_ctx, f_opts.file_index, f_opts.file_path, f_opts.allocator = wctx, k, f.path, lalloc
-		if j.lock_scratch {
-			f_opts.read.scratch = locked_allocator(&j.scratch_wrap)
+		if j.locked_scratch.procedure != nil {
+			f_opts.read.scratch = j.locked_scratch
 		}
 		f_opts.emit = Emitter{fn = slot_emit_fn, data = sb}
 
@@ -215,10 +212,10 @@ eval_record_batch_par_impl :: proc(
 		clear_partial: bool,
 		base_rec_idx:  u64,
 		opts:          ^Exec_Options,
-		slots:         []Slot_Buffer,
-		alloc_wrap:    Locked_Allocator,
-		scratch_wrap:  Locked_Allocator,
-		lock_scratch:  bool,
+		slots:          []Slot_Buffer,
+		alloc_wrap:     hook.Locked_Allocator,
+		scratch_wrap:   hook.Locked_Allocator,
+		locked_scratch: runtime.Allocator,
 	}
 
 	build_whole := docs == nil
@@ -232,11 +229,10 @@ eval_record_batch_par_impl :: proc(
 		base_rec_idx  = base_rec_idx,
 		opts          = opts,
 		slots         = slots,
-		lock_scratch  = build_whole && has_custom_scratch(rec_ro.scratch),
 	}
-	locked_alloc_init(&job.alloc_wrap, opts.allocator)
-	if job.lock_scratch {
-		locked_alloc_init(&job.scratch_wrap, rec_ro.scratch, force_lock = true)
+	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
+	if build_whole {
+		job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, rec_ro.scratch)
 	}
 
 	worker_fn :: proc(arg: rawptr, k: int) {
@@ -245,7 +241,7 @@ eval_record_batch_par_impl :: proc(
 		if r_info.err != nil {
 			return
 		}
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		sb := &j.slots[k]
 		slot_buffer_init_alloc(sb, lalloc)
 
@@ -255,8 +251,8 @@ eval_record_batch_par_impl :: proc(
 		if j.docs == nil {
 			w_ro := j.rec_ro
 			w_ro.runner = nil
-			if j.lock_scratch {
-				w_ro.scratch = locked_allocator(&j.scratch_wrap)
+			if j.locked_scratch.procedure != nil {
+				w_ro.scratch = j.locked_scratch
 			}
 			d, berr := build(raw, j.dec.spec, w_ro, lalloc)
 			if berr != nil {
@@ -700,14 +696,14 @@ eval_spine_count_batch :: proc(
 		base_rec_idx:  u64,
 		opts:          ^Exec_Options,
 		slots:         []Count_Slot,
-		alloc_wrap:    Locked_Allocator,
+		alloc_wrap:    hook.Locked_Allocator,
 	}
 	job := Count_Job{src = src, out_recs = out_recs, docs = docs, clear_partial = clear_partial, base_rec_idx = base_rec_idx, opts = each_opts, slots = slots}
-	locked_alloc_init(&job.alloc_wrap, each_opts.allocator)
+	hook.locked_allocator_init(&job.alloc_wrap, each_opts.allocator)
 
 	worker_fn :: proc(arg: rawptr, k: int) {
 		j := (^Count_Job)(arg)
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		wctx := j.opts.workers.init(j.opts.eval_ctx, k, lalloc) if j.opts.workers.init != nil else j.opts.eval_ctx
 		defer if j.opts.workers.fini != nil {
 			j.opts.workers.fini(j.opts.eval_ctx, k, wctx)
@@ -826,8 +822,8 @@ exec_records_coarse_parallel :: proc(
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
-	chunks: [ops_build.MAX_RECORD_CHUNKS]ops_build.Record_Chunk = ---
-	nc := ops_build.cut_delim_chunks(src, u64(spell.bom_length(src)), delim, ro.runner, chunks[:])
+	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
+	nc := tape.cut_delim_chunks(src, u64(spell.bom_length(src)), delim, ro.runner, chunks[:])
 	if nc < 2 {
 		return {}, false
 	}
@@ -845,7 +841,7 @@ exec_records_coarse_parallel :: proc(
 	Count_Rec_Job :: struct {
 		src:    []u8,
 		tf:     tape.Framing,
-		chunks: []ops_build.Record_Chunk,
+		chunks: []tape.Record_Chunk,
 		slots:  []Coarse_Chunk_Slot,
 	}
 	cjob := Count_Rec_Job{src = src, tf = tf, chunks = chunks[:nc], slots = slots}
@@ -869,11 +865,11 @@ exec_records_coarse_parallel :: proc(
 		dem:           ^tape.Demand,
 		clear_partial: bool,
 		opts:          ^Exec_Options,
-		chunks:        []ops_build.Record_Chunk,
-		slots:         []Coarse_Chunk_Slot,
-		alloc_wrap:    Locked_Allocator,
-		scratch_wrap:  Locked_Allocator,
-		lock_scratch:  bool,
+		chunks:         []tape.Record_Chunk,
+		slots:          []Coarse_Chunk_Slot,
+		alloc_wrap:     hook.Locked_Allocator,
+		scratch_wrap:   hook.Locked_Allocator,
+		locked_scratch: runtime.Allocator,
 	}
 
 	job := Coarse_Rec_Job{
@@ -887,12 +883,9 @@ exec_records_coarse_parallel :: proc(
 		opts          = opts,
 		chunks        = chunks[:nc],
 		slots         = slots,
-		lock_scratch  = has_custom_scratch(ro.scratch),
 	}
-	locked_alloc_init(&job.alloc_wrap, opts.allocator)
-	if job.lock_scratch {
-		locked_alloc_init(&job.scratch_wrap, ro.scratch, force_lock = true)
-	}
+	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
+	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
 
 	Rec_Emit_Ctx :: struct {
 		slot:          ^Coarse_Chunk_Slot,
@@ -937,7 +930,7 @@ exec_records_coarse_parallel :: proc(
 
 	run_chunk :: proc(arg: rawptr, k: int) {
 		j := (^Coarse_Rec_Job)(arg)
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		slot := &j.slots[k]
 		c := j.chunks[k]
 		init_cap := max(int(c.hi - c.lo) * (2 if j.opts.fast_json == .Pretty2 else 1), 256)
@@ -946,8 +939,8 @@ exec_records_coarse_parallel :: proc(
 
 		chunk_ro := j.ro
 		chunk_ro.runner = nil
-		if j.lock_scratch {
-			chunk_ro.scratch = locked_allocator(&j.scratch_wrap)
+		if j.locked_scratch.procedure != nil {
+			chunk_ro.scratch = j.locked_scratch
 		}
 		lr, base_off, oerr_k, oerr_v := open_json_chunk_records(j.src, c, k, j.tf, j.jspec, chunk_ro, j.opts)
 		if oerr_k != .None {
@@ -1059,7 +1052,7 @@ exec_records_coarse_parallel :: proc(
 
 	tape.fan_each(ro.runner, nc, run_chunk, &job)
 
-	finish_serial_tail :: proc(dec: ^Decision, src: []u8, c: ops_build.Record_Chunk, start_pos: u64, tf: tape.Framing, ro: tape.Options, dem: ^tape.Demand, clear_partial: bool, opts: ^Exec_Options, res: ^Exec_Result) -> bool {
+	finish_serial_tail :: proc(dec: ^Decision, src: []u8, c: tape.Record_Chunk, start_pos: u64, tf: tape.Framing, ro: tape.Options, dem: ^tape.Demand, clear_partial: bool, opts: ^Exec_Options, res: ^Exec_Result) -> bool {
 		tail_ro := ro
 		tail_ro.runner = nil
 		base_off := u64(0)
@@ -1318,12 +1311,12 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	inner := src[at + 1:]
 	n_inner := len(inner)
 	chunk_min := max(min(SPINE_PARALLEL_FROM / 16, 16384), 2048)
-	want := min((opts.runner.threads + 1) * 4, n_inner / chunk_min, ops_build.MAX_RECORD_CHUNKS)
+	want := min((opts.runner.threads + 1) * 4, n_inner / chunk_min, tape.MAX_RECORD_CHUNKS)
 	if want < 2 {
 		return {}, false
 	}
 
-	qchunks: [ops_build.MAX_RECORD_CHUNKS]Spine_Quote_Chunk
+	qchunks: [tape.MAX_RECORD_CHUNKS]Spine_Quote_Chunk
 	qnc, lo := 0, 0
 	for k in 0 ..< want {
 		hi := n_inner if k == want - 1 else max(lo, n_inner * (k + 1) / want)
@@ -1419,7 +1412,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		c.comma_rel, c.trailing_commas = spine_scan_commas(j.inner[c.lo:hi], c.entry_quoted, c.entry_depth)
 	}, &cjob)
 
-	parts: [ops_build.MAX_RECORD_CHUNKS + 1]Spine_Part
+	parts: [tape.MAX_RECORD_CHUNKS + 1]Spine_Part
 	np, prev := 0, int(at) + 1
 	acc, pending_elem := u64(0), u64(0)
 	for k in 0 ..= close_chunk {
@@ -1475,7 +1468,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		is_length:       bool,
 		is_gather:       bool,
 		collect_compact: bool,
-		alloc_wrap:      Locked_Allocator,
+		alloc_wrap:      hook.Locked_Allocator,
 	}
 
 	job := Spine_Eval_Job{
@@ -1491,7 +1484,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		is_gather       = is_gather,
 		collect_compact = collect_compact,
 	}
-	locked_alloc_init(&job.alloc_wrap, opts.allocator)
+	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
 	Spine_Emit_Ctx :: struct {
 		slot:            ^Coarse_Chunk_Slot,
@@ -1532,7 +1525,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 
 	run_part :: proc(arg: rawptr, k: int) {
 		j := (^Spine_Eval_Job)(arg)
-		lalloc := locked_allocator(&j.alloc_wrap)
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		slot := &j.slots[k]
 		p := j.parts[k]
 		plen := p.hi - p.lo

@@ -2,8 +2,8 @@ package toml
 
 import "base:runtime"
 import "core:io"
-import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
 
 // Typed writes: an Odin value written as a TOML text by the plan a typed read of its type is made by, so the names,
 // enums and `-` of the tags are the ones a read takes and `unmarshal` returns the value. The plan of a call is made and
@@ -21,7 +21,7 @@ marshal :: proc(value: ^$T, spec := Spec.Toml_1_0, opts := Write_Options{}, plan
 // sink may hold a prefix of the text.
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Toml_1_0, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
+		return Bad_Option{"sink"}
 	}
 	_, err := marshal_run(sink, value, T, spec, opts, plan, allocator)
 	return err
@@ -46,12 +46,5 @@ marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocato
 	if werr != nil {
 		return werr
 	}
-	if err != nil {
-		if memory, ok := err.(runtime.Allocator_Error); ok {
-			return memory
-		}
-		bad, _ := err.(tape.Bad_Option)
-		return bad
-	}
-	return nil
+	return write.typed_error(err)
 }

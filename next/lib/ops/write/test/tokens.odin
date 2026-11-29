@@ -281,4 +281,12 @@ sequence_and_token_tape_and_tokens_of_regressions :: proc(t: ^testing.T) {
 	cout, cerr := cbor.writer_end(&cw)
 	defer delete(cout)
 	testing.expectf(t, cerr == nil && len(cout) == 2 && cout[0] == 0xC1 && cout[1] == 0x0A, "tagged cbor put: %x %v", cout, cerr)
+
+	// CBOR integer-key map `{2: "b", 1: "a"}` under `sort_keys = true`: keys decode into tail subslices of `w.scratch`.
+	int_map_doc, imerr := cbor.build([]u8{0xA2, 0x02, 0x61, 'b', 0x01, 0x61, 'a'})
+	defer cbor.destroy(&int_map_doc)
+	testing.expect_value(t, imerr, nil)
+	sorted_json, _, sjerr := json.write(&int_map_doc, .Json, {sort_keys = true})
+	defer delete(sorted_json)
+	testing.expectf(t, sjerr == nil && string(sorted_json) == `{"1":"a","2":"b"}`, "cbor int-key sort_keys: %q (%v)", sorted_json, sjerr)
 }

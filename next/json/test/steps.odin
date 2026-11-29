@@ -1,6 +1,7 @@
 package json_tests
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -128,15 +129,18 @@ token_scan :: proc(src: []u8, format: ^tape.Format, tokens: []tape.Token, d: ^ta
 	no_rewalk :: proc "contextless" (h: ^build.Scanner, s: ^hook.Regs, lo: u64) -> hook.Walk_Result {
 		return hook.walk_result(lo, hook.WALK_NO_MEMORY)
 	}
-	frames: [64]u64
-	room: build.Scan_Room
-	h: build.Scanner
-	if err := build.scanner_start(&h, src, format, d, dups, read, no_rewalk, 16, 1024, frames[:], &room, context.allocator); err != nil {
-		return {}, err
+	bound :: proc "contextless" (src: []u8, depth: u64) -> u64 {
+		return 1024
 	}
-	regs := build.builder_regs(&h.b)
-	token_walk(tokens, &h, &regs, build.scanner_hook)
-	return build.scanner_end(&h, regs, u64(len(src)), nil)
+	walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		context = ctx^
+		toks := (^[]tape.Token)(ctx.user_ptr)^
+		token_walk(toks, h, regs, build.scanner_hook)
+		return u64(len(src)), nil, false
+	}
+	toks := tokens
+	context.user_ptr = &toks
+	return build.read_scan(src, d, format, read, {dups = dups}, context.allocator, no_rewalk, bound, walk)
 }
 
 @(private = "file")
@@ -147,13 +151,15 @@ token_find :: proc(src: []u8, format: ^tape.Format, tokens: []tape.Token, steps:
 	no_rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
 		return hook.walk_result(lo, hook.WALK_NO_MEMORY)
 	}
-	room: build.Find_Room
-	f: build.Finder
-	_ = build.finder_start(&f, src, format, steps, dups, read, respell, no_rewalk, &room, context.allocator)
-	defer build.finder_end(&f)
-	regs: hook.Regs
-	token_walk(tokens, &f, &regs, build.finder_hook)
-	answer, _ := build.finder_result(&f, nil, false)
+	walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		context = ctx^
+		toks := (^[]tape.Token)(ctx.user_ptr)^
+		token_walk(toks, h, regs, build.finder_hook)
+		return u64(len(src)), nil, false
+	}
+	toks := tokens
+	context.user_ptr = &toks
+	answer, _ := build.read_find(src, steps, format, read, {dups = dups}, context.allocator, respell, no_rewalk, walk)
 	return answer
 }
 

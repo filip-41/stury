@@ -44,7 +44,7 @@ token :: proc(w: ^Writer, kind: write.Token_Kind, text := "") -> Write_Error {
 	}
 	switch kind {
 	case .Key, .String:
-		if !kernel.utf8_valid(transmute([]u8)text) {
+		if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
 			return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 		}
 	case .Number:

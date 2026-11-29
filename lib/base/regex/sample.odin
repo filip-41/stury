@@ -43,11 +43,14 @@ sample :: proc(
 	allocator,
 	scratch: mem.Allocator,
 ) -> (text: string, err: Error) {
+	if scratch.procedure == nil {
+		return "", MEMORY_OUT
+	}
 	spare: [SPARE_BYTES]byte = ---
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, scratch, scratch, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&arena)
-	tmp := Gate{inner = mem.dynamic_arena_allocator(&arena), spare = spare[:]}
+	arena: Scratch_Arena
+	scratch_arena_init(&arena, scratch, block_size = 4096)
+	defer scratch_arena_destroy(&arena)
+	tmp := Gate{inner = scratch_arena_allocator(&arena), spare = spare[:]}
 	text, err = sample_in(pattern, state, extra, least, allocator, gate_allocator(&tmp))
 	if tmp.failed {
 		return "", MEMORY_OUT
@@ -83,7 +86,7 @@ sample_in :: proc(
 		off = 0 if anchors(pat.root, last = false) else pad_len
 		pad_len = off
 	}
-	if pad_len > max(int) - len(raw) {
+	if pad_len > max(int) - len(raw) || len(raw) + pad_len > 0 && allocator.procedure == nil {
 		return "", MEMORY_OUT
 	}
 	buf, aerr := make([]u8, len(raw) + pad_len, allocator)

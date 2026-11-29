@@ -25,6 +25,7 @@ import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
 import "stury:msgpack"
+import "stury:render"
 import "stury:stury"
 import "stury:toml"
 import "stury:xml"
@@ -309,7 +310,7 @@ css_select_count :: proc "c" (sel_p: [^]u8, sel_n: int, doc_p: [^]u8, doc_n: int
 		return -1
 	}
 	defer tape.destroy(&doc)
-	found, serr := css.select(&doc, tape.ROOT, &sel, {}, context.allocator)
+	found, serr := css.select(&doc, tape.ROOT, &sel, {no_paths = true}, context.allocator)
 	if serr != nil {
 		return -1
 	}
@@ -784,7 +785,7 @@ msgpack_surface_wasm :: proc "c" (p: [^]u8, n: int) -> int {
 	return len(written) + len(cres.bytes)
 }
 
-// Phase 4: SQL DDL schema frontend (`stury:lib/schema/ddl`) + Table/Markdown writers (`stury:lib/ops/write`).
+// Phase 4: SQL DDL schema frontend (`stury:lib/schema/ddl`) + Table/Markdown renderers (`stury:render`).
 @(export)
 ddl_and_table_markdown_wasm :: proc "c" (sql_p: [^]u8, sql_n: int, doc_p: [^]u8, doc_n: int) -> int {
 	context = runtime.default_context()
@@ -804,13 +805,13 @@ ddl_and_table_markdown_wasm :: proc "c" (sql_p: [^]u8, sql_n: int, doc_p: [^]u8,
 	chk := schema_check.check_document(&doc, &compiled.plan)
 	defer schema_check.result_destroy(&chk)
 
-	tbl, terr := write.write_table(&doc)
+	tbl, terr := render.write_table(&doc)
 	if terr != nil {
 		return -1
 	}
 	defer delete(tbl)
 
-	md, merr := write.write_markdown(&doc)
+	md, merr := render.write_markdown(&doc)
 	if merr != nil {
 		return -1
 	}

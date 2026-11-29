@@ -3,7 +3,7 @@ package msgpack
 import "base:runtime"
 import "core:io"
 import "core:math"
-import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -95,7 +95,7 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 
 	switch kind {
 	case .Key, .String:
-		if !utf8.valid_string(text) {
+		if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
 			return ops_write.Refused{index, .No_Spelling}
 		}
 		if dt && kind == .String {

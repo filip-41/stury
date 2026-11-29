@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:cbor"
+import "stury:dsv"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -438,4 +439,39 @@ a_write_in_pieces_is_the_same_item :: proc(t: ^testing.T) {
 			testing.expectf(t, berr == nil, "%s: %v % x", text, berr, c2.taken)
 		}
 	}
+}
+
+@(test)
+tabular_documents_write_header_keys_to_cbor :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	csv := "b,a\n1,two\n3,four\n"
+	doc, err := dsv.build(transmute([]u8)csv, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	defer dsv.destroy(&doc)
+	testing.expect_value(t, err, nil)
+	for spec in cbor.Spec {
+		item, _, werr := cbor.write(&doc, spec)
+		defer delete(item)
+		testing.expectf(t, werr == nil, "csv -> %v: %v", spec, werr)
+		testing.expectf(t, cbor.validate(item, spec) == nil, "csv -> %v validate: %v", spec, cbor.validate(item, spec))
+		back, berr := cbor.build(item, spec)
+		defer cbor.destroy(&back)
+		testing.expectf(t, berr == nil, "csv -> %v build: %v", spec, berr)
+		as_json, _, jerr := json.write(&back)
+		defer delete(as_json)
+		want := `[{"a":"two","b":1},{"a":"four","b":3}]` if (spec == .Deterministic || spec == .Length_First) else `[{"b":1,"a":"two"},{"b":3,"a":"four"}]`
+		testing.expectf(t, jerr == nil && string(as_json) == want, "csv -> %v: got %s, want %s", spec, as_json, want)
+	}
+	// Duplicate header dropped under `.Last` still produces a valid map count and keys.
+	dup_doc, derr := dsv.build(transmute([]u8)string("a,a,b\n1,2,3\n"), .Csv, {dups = .Last})
+	defer dsv.destroy(&dup_doc)
+	testing.expect_value(t, derr, nil)
+	dup_item, _, dwerr := cbor.write(&dup_doc, .Cbor)
+	defer delete(dup_item)
+	testing.expect_value(t, dwerr, nil)
+	dup_back, dberr := cbor.build(dup_item)
+	defer cbor.destroy(&dup_back)
+	testing.expect_value(t, dberr, nil)
+	dup_json, _, djerr := json.write(&dup_back)
+	defer delete(dup_json)
+	testing.expectf(t, djerr == nil && string(dup_json) == `[{"a":"2","b":"3"}]`, "dup csv -> cbor: %s (%v)", dup_json, djerr)
 }

@@ -111,7 +111,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			}
 		}
 		memo, e := make([]u8, size_of(W), lists)
-		if e = build.took(e, raw_data(memo), size_of(W)); e != nil {
+		if e = hook.took(e, raw_data(memo), size_of(W)); e != nil {
 			return 0, e, false
 		}
 		s.memo = memo
@@ -395,7 +395,7 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 		// A window ends between two blocks, never between a key and its value, so the scan passes a member no step
 		// takes at its key, as it does in a whole text.
 		h.key_skips = !h.facts
-		root_close, err, tolerated := piece_read(src, S, opts, h, regs, ctx, build.scanner_key_skip_hook, nil)
+		root_close, err, tolerated := piece_read(src, S, opts, h, regs, ctx, build.scanner_columns_hook, nil)
 		if s := (^Piece)(p.state); s != nil && len(s.head) > 0 {
 			h.head = {s.head_lo, s.head_lo + u64(len(s.head))}
 		}

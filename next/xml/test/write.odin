@@ -5,6 +5,7 @@ import "core:log"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "stury:dsv"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -352,4 +353,30 @@ suite_documents_write_and_read_back :: proc(t: ^testing.T) {
 	log.infof("%d valid documents read, %d written", read, written)
 	testing.expect(t, read > 100 && written > 100)
 	testing.expectf(t, failures == 0, "%d documents", failures)
+}
+
+@(test)
+tabular_row_writes_header_key_to_xml :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for tc in ([?]struct { src, want: string }{
+		{"item\nhello\n", "<item>hello</item>"},
+		{"\"item\"\n\"a&b<c\"\n", "<item>a&amp;b&lt;c</item>"},
+		{"empty\n\"\"\n", "<empty></empty>"},
+	}) {
+		doc, err := dsv.build(transmute([]u8)tc.src, .Csv)
+		defer dsv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		row0, p := dsv.element({&doc, nil}, dsv.ROOT, 0)
+		testing.expect_value(t, p, tape.Presence.Found)
+		text, _, werr := xml.write(&doc, .Xml, {node = row0})
+		defer delete(text)
+		testing.expectf(t, werr == nil && string(text) == tc.want, "%q -> %q (%v)", tc.src, text, werr)
+	}
+	bad, berr := dsv.build(transmute([]u8)string("bad name\n1\n"), .Csv)
+	defer dsv.destroy(&bad)
+	testing.expect_value(t, berr, nil)
+	row0, _ := dsv.element({&bad, nil}, dsv.ROOT, 0)
+	_, _, werr := xml.write(&bad, .Xml, {node = row0})
+	r, refused := werr.(write.Refused)
+	testing.expectf(t, refused && r.why == .No_Spelling, "invalid tabular header name: %v", werr)
 }

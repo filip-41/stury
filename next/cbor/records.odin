@@ -30,7 +30,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 	if spec > max(Spec) {
 		panic("cbor: spec out of range")
 	}
-	r.spec, r.steps = spec, build.binary_steps_of(opts)
+	r.spec, r.steps = spec, tape.read_steps(opts)
 	build.binary_records_init(&r.records, &r.frame, src, framing, &FORMATS[spec], opts, path, records_release)
 	return
 }
@@ -133,27 +133,18 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 
 @(private)
 record_frame :: #force_inline proc(r: ^Records, $S: Spec, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
-	if r.framing == .Concatenated && r.at != .Done {
-		return build.binary_record_frame_concat(&r.records)
-	}
+	get_rules :: #force_inline proc "contextless" () -> ^tape.Rules { return &RULES }
 	open :: proc(r: ^Records, outer, lv: ^Path_Level, object: bool, depth: u64) -> build.Frame_Step {
 		return frame_open(r, outer, lv, object, depth, S)
 	}
 	child :: #force_inline proc(r: ^Records, lv: ^Path_Level, object: bool) -> (u64, build.Frame_Step) {
 		return frame_child(r, lv, object, S)
 	}
-	pass :: proc(r: ^Records, outer: ^Path_Level, depth: u64, allocator: runtime.Allocator) -> build.Frame_Step {
-		walk_fn :: proc(src: []u8, lo: u64, lax: bool, opts: Options, limit, steps: u64, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool, u64) {
-			if lax { return walk_item(src, lo, S, true, opts, limit, steps, h, regs, a, ctx, hook.no_hook) }
-			return walk_item(src, lo, S, false, opts, limit, steps, h, regs, a, ctx, hook.no_hook)
-		}
-		return build.binary_frame_pass(&r.records, &r.frame, &r.steps, depth, outer.tagged, allocator, &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), walk_fn)
+	walk_fn :: proc(src: []u8, lo: u64, lax: bool, opts: Options, limit, steps: u64, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool, u64) {
+		if lax { return walk_item(src, lo, S, true, opts, limit, steps, h, regs, a, ctx, hook.no_hook) }
+		return walk_item(src, lo, S, false, opts, limit, steps, h, regs, a, ctx, hook.no_hook)
 	}
-	tail :: proc(r: ^Records) -> build.Frame_Step {
-		return build.binary_frame_tail(&r.records, &r.frame, &RULES, u8(Detail.Trailing), u8(Detail.Count_Too_Large))
-	}
-	lo, ok = build.frame_path(r, &r.frame, &FORMATS[S], &RULES, allocator, open, child, pass, tail)
-	return lo, u64(len(r.src)), ok
+	return build.binary_record_frame(r, &FORMATS[S], allocator, get_rules, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), open, child, walk_fn)
 }
 
 @(private)
@@ -172,7 +163,7 @@ frame_open :: proc "contextless" (r: ^Records, outer, lv: ^Path_Level, object: b
 		}
 		at += hl
 	}
-	if at >= n || depth + 1 + outer.tagged + tags > build.read_depth(r.opts) || r.steps <= 1 {
+	if at >= n || depth + 1 + outer.tagged + tags > tape.read_depth(r.opts) || r.steps <= 1 {
 		return .Other
 	}
 	b := r.src[at]
@@ -191,7 +182,7 @@ frame_open :: proc "contextless" (r: ^Records, outer, lv: ^Path_Level, object: b
 			if !lv.passing || !build.binary_window_more(&r.records) {
 				return .Other
 			}
-			lv.head, lv.need = at, max(u64) if arg > max(u64) >> 2 else at + hl + arg << (major - 4)
+			lv.head, lv.need = at, max(u64) if arg > (max(u64) - at - hl) >> (major - 4) else at + hl + (arg << (major - 4))
 		}
 		lv.left, at = arg, at + hl
 	}

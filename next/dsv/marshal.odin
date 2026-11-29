@@ -2,8 +2,8 @@ package dsv
 
 import "base:runtime"
 import "core:io"
-import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
 
 // Typed writes: an Odin value written as a delimited text by the plan a typed read of its type is made by, so the names,
 // enums and `-` of the tags are the ones a read takes and `unmarshal` returns the value. The plan of a call is made and
@@ -21,7 +21,7 @@ marshal :: proc(value: ^$T, spec := Spec.Csv, opts := Write_Options{}, plan: ^Pl
 // sink may hold a prefix of the text.
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Csv, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
+		return Bad_Option{"sink"}
 	}
 	_, err := marshal_run(value, T, spec, opts, plan, sink, allocator)
 	return err
@@ -34,14 +34,7 @@ marshal_run :: proc(value: rawptr, T: typeid, spec: Spec, opts: Write_Options, p
 	werr, perr := typed.marshal(value, T, TAG, plan, &w, token, allocator)
 	if werr != nil || perr != nil {
 		writer_drop(&w)
-		if werr != nil {
-			return nil, werr
-		}
-		if memory, ok := perr.(runtime.Allocator_Error); ok {
-			return nil, memory
-		}
-		bad, _ := perr.(tape.Bad_Option)
-		return nil, bad
+		return nil, werr if werr != nil else write.typed_error(perr)
 	}
 	return writer_end(&w)
 }

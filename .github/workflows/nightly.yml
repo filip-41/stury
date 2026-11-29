@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: false
@@ -19,4 +22,4 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli test --target host --rounds 16 --force
+      - run: PYTHONPATH=test python3 -m runner.cli test --target host --opt minimal,speed --rounds 16 --no-layers --force

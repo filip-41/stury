@@ -74,7 +74,10 @@ ensure_overlay_decoded_scalar :: proc(h: ^Heap, ob: ^Overlay_Block, eh: edit.Han
 	}
 	if _, needed := base_needs_decode(ob.ov.base, n.base); needed {
 		alloc := heap_allocator(h)
-		tk := edit.decode_node_text_tmp(ob.ov.base, n.base, alloc)
+		tk, derr := edit.decode_node_text_tmp(ob.ov.base, n.base, alloc)
+		if derr != nil {
+			return overlay_fail_edit(h, derr)
+		}
 		defer edit.free_tmp_text(tk, alloc)
 		if cerr := edit.cache_ancestor_text(ob.ov, eh, tk.text); cerr != nil {
 			return overlay_fail_edit(h, cerr)
@@ -208,7 +211,7 @@ overlay_css_origin :: proc(h: ^Heap, v: Value) -> (mat: Value, d: ^Doc_Block, at
 	}
 	mat_node := tape.NO_NODE
 	mat_doc, merr := edit.materialize_subtree(ob.ov, root_h, tape.ROOT, {
-		xml_attrs = true, include_root_comments = true, flatten_xml_arrays = true,
+		flags = {.Attributes, .Include_Root_Comments, .Flatten_Arrays},
 		target_format = ob.doc_block.doc.format, track_handle = eh, tracked_node = &mat_node,
 	}, heap_allocator(h))
 	if merr != nil {
@@ -559,7 +562,8 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 				}
 				if bt, needed := base_needs_decode(&ob.doc_block.doc, cn.val.base_ref); needed {
 					alloc := heap_allocator(h)
-					tk := edit.decode_node_text_tmp(ob.ov.base, cn.val.base_ref, alloc)
+					tk, derr := edit.decode_node_text_tmp(ob.ov.base, cn.val.base_ref, alloc)
+					if derr != nil { return NULL, overlay_fail_edit(h, derr) }
 					defer edit.free_tmp_text(tk, alloc)
 					br := cn.val.base_ref
 					val := edit.val_bytes(transmute([]u8)tk.text) if bt.kind == .Bytes else edit.val_string(tk.text)

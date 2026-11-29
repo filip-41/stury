@@ -1,6 +1,5 @@
 package html
 
-import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -211,7 +210,7 @@ piece_read :: proc(
 	}
 	context = ctx^
 	s.tree.src = text
-	r := emit_tree_walk(&s.tree, tree_spec, opts, h, regs, build.read_steps(opts), keep_state, true, on)
+	r := emit_tree_walk(&s.tree, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, true, on)
 	at, walk_err, _ := hook.walk_error(hook.Walk_Result(r), &RULES)
 	return at, piece_budget_err(s, walk_err), false
 }
@@ -219,7 +218,7 @@ piece_read :: proc(
 @(private)
 validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options, allocator: runtime.Allocator) -> tape.Error {
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return e }
-	if !build.validate_dups(&FORMATS[S], opts) { return tape.Bad_Option{"dups"} }
+	if !tape.validate_dups(&FORMATS[S], opts) { return tape.Bad_Option{"dups"} }
 	p := opts.pieces
 	if p == nil { return tape.Bad_Option{"pieces"} }
 	s, text, to, e := hook.piece_begin(p, Piece, piece_free, src)
@@ -235,7 +234,7 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Opti
 		}
 	}
 	if opts.budget.steps != 0 {
-		if at, exceeded := check_tree_steps(&s.tree, tree_spec, build.read_steps(opts)); exceeded {
+		if at, exceeded := check_tree_steps(&s.tree, tree_spec, tape.read_steps(opts)); exceeded {
 			return tape.Exceeded{at = at, kind = .Steps}
 		}
 	}
@@ -243,100 +242,57 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Opti
 }
 
 @(private)
-build_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error) {
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return {}, e }
-	p := opts.pieces
-	if p == nil { return {}, tape.Bad_Option{"pieces"} }
-	s, text, to, e := hook.piece_begin(p, Piece, piece_free, src)
-	if e != nil { return {}, e }
-	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
-	ready, ferr := piece_feed_tree(p, s, text, to, tree_spec, opts, fopts, .None, false, caller)
-	if ferr != nil { return {}, ferr }
-	if !ready { return {}, nil }
-	defer {
-		if s.tree_open {
-			tree_destroy(&s.tree)
-			s.tree_open = false
+build_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	bctx := Build_Ctx{spec = S, fopts = fopts}
+	defer kept_destroy(&bctx.kept)
+	context.user_ptr = &bctx
+	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		bctx := (^Build_Ctx)(ctx.user_ptr)
+		if opts.pieces.last {
+			scratch := hook.piece_lists(opts.pieces)
+			bctx.scratch = scratch
+			xo, _ := opts.format.(tape.Xml_Options)
+			bctx.kept = Kept{infer = xo.infer}
+			bctx.kept.ends.allocator, bctx.kept.texts.allocator, bctx.kept.pieces.allocator, bctx.kept.open.allocator = scratch, scratch, scratch, scratch
 		}
+		return piece_read(src, S, opts, bctx.fopts, h, regs, a, ctx, build.builder_hook_facts, &bctx.kept if opts.pieces.last else nil)
 	}
-	alloc := hook.piece_blocks(p, opts.budget.memory, caller)
-	scratch := hook.piece_lists(p)
-	d, berr := build_from_tree(&s.tree, text, S, opts, alloc, scratch, &s.blocks, caller)
-	return d, piece_budget_err(s, berr)
+	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build_finish)
 }
 
 @(private)
 find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
+	fopts_local := fopts
+	context.user_ptr = &fopts_local
 	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, {}, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	if S == .Fragment && fopts != {} {
-		steps, refused := html_find_path(&FORMATS[S], opts, path)
-		if refused != nil { return {}, refused }
-		p := opts.pieces
-		s, text, to, e := hook.piece_begin(p, Piece, piece_free, src)
-		if e != nil { return {}, e }
-		ready, ferr := piece_feed_tree(p, s, text, to, .Fragment, opts, fopts, .None, false, caller)
-		if ferr != nil { return {}, ferr }
-		if !ready { return {}, nil }
-		defer {
-			if s.tree_open {
-				tree_destroy(&s.tree)
-				s.tree_open = false
-			}
-		}
-		alloc := hook.piece_blocks(p, opts.budget.memory, caller)
-		a, find_err := find_from_tree(&s.tree, text, steps, .Fragment, build.read_lax(opts), read, opts, alloc)
-		if find_err == nil && a.outcome == .Found && a.hi > a.lo {
-			lists := hook.piece_lists(p)
-			if buf, berr := make([]u8, a.hi - a.lo, lists); berr == nil {
-				copy(buf, text[a.lo:a.hi]); delete(p.text, lists); p.text = buf
-			} else { find_err = berr }
-		}
-		return a, piece_budget_err(s, find_err)
+		fo := (^Fragment_Options)(ctx.user_ptr)^
+		return piece_read(src, S, opts, fo, h, regs, a, ctx, build.finder_key_skip_hook)
 	}
 	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk)
 }
 
 @(private)
-scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error) {
-	p := opts.pieces
-	if e := html_scan_refused(&FORMATS[S], opts, demand); e != nil { return {}, e }
-	s, text, to, e := hook.piece_begin(p, Piece, piece_free, src)
-	if e != nil { return {}, e }
-	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
-	ready, ferr := piece_feed_tree(p, s, text, to, tree_spec, opts, fopts, .None, false, caller)
-	if ferr != nil { return {}, ferr }
-	if !ready { return {}, nil }
-	defer {
-		if s.tree_open {
-			tree_destroy(&s.tree)
-			s.tree_open = false
+scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	sctx := Build_Ctx{spec = S, fopts = fopts}
+	defer kept_destroy(&sctx.kept)
+	context.user_ptr = &sctx
+	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		sctx := (^Build_Ctx)(ctx.user_ptr)
+		if opts.pieces.last {
+			scratch := hook.piece_lists(opts.pieces)
+			sctx.scratch = scratch
+			xo, _ := opts.format.(tape.Xml_Options)
+			sctx.kept = Kept{infer = xo.infer}
+			sctx.kept.ends.allocator, sctx.kept.texts.allocator, sctx.kept.pieces.allocator, sctx.kept.open.allocator = scratch, scratch, scratch, scratch
 		}
+		at, err, tol := piece_read(src, S, opts, sctx.fopts, h, regs, a, ctx, build.scanner_hook, &sctx.kept if opts.pieces.last else nil)
+		h.scattered = !opts.pieces.more && err == nil
+		return at, err, tol
 	}
-	alloc := hook.piece_blocks(p, opts.budget.memory, caller)
-	scratch := hook.piece_lists(p)
-	k: Kept
-	k.ends.allocator, k.texts.allocator, k.pieces.allocator, k.open.allocator = scratch, scratch, scratch, scratch
-	defer kept_destroy(&k)
-	d, serr := scan_from_tree(&s.tree, text, demand, S, read, opts, alloc, scratch, &s.blocks, caller, &k)
-	if s.tree_open {
-		tree_destroy(&s.tree)
-		s.tree_open = false
+	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)
+	if err == nil && !opts.pieces.more && !seal_state(&doc, &sctx.kept, doc.allocator) {
+		tape.destroy(&doc)
+		return {}, runtime.Allocator_Error.Out_Of_Memory
 	}
-	if serr == nil && len(text) > 0 && len(d.nodes) > 0 {
-		copied, cerr := runtime.mem_alloc_non_zeroed(len(text), 1, alloc)
-		if cerr != nil { tape.destroy(&d); return {}, piece_budget_err(s, cerr) }
-		intrinsics.mem_copy_non_overlapping(raw_data(copied), raw_data(text), len(text))
-		held := [1]tape.Held_Span{{0, 0}}
-		old_ext := d.ext
-		new_ext, eerr := tape.ext_make(held[:], old_ext.format if old_ext != nil else nil, alloc, old_ext.origin if old_ext != nil else {})
-		if eerr != nil { delete(copied, alloc); tape.destroy(&d); return {}, piece_budget_err(s, eerr) }
-		if old_ext != nil { free(old_ext, d.allocator) }
-		d.ext, d.src = new_ext, copied
-		d.flags += {.Held, .Owns_Src}
-	}
-	if serr == nil && !seal_state(&d, &k, alloc) { tape.destroy(&d); serr = runtime.Allocator_Error.Out_Of_Memory }
-	if serr == nil { d.allocator = caller }
-	return d, piece_budget_err(s, serr)
+	return doc, err
 }

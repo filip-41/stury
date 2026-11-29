@@ -147,10 +147,21 @@ copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) {
 	case n > 32:
 		intrinsics.mem_copy_non_overlapping(dst, src, n)
 	case n >= 16:
-		a := load16(src)
-		b := load16(src[n - 16:])
-		store16(dst, a)
-		store16(dst[n - 16:], b)
+		when !NO_SIMD {
+			a := load16(src)
+			b := load16(src[n - 16:])
+			store16(dst, a)
+			store16(dst[n - 16:], b)
+		} else {
+			a := intrinsics.unaligned_load((^u64)(src))
+			b := intrinsics.unaligned_load((^u64)(src[8:]))
+			c := intrinsics.unaligned_load((^u64)(src[n - 16:]))
+			d := intrinsics.unaligned_load((^u64)(src[n - 8:]))
+			intrinsics.unaligned_store((^u64)(dst), a)
+			intrinsics.unaligned_store((^u64)(dst[8:]), b)
+			intrinsics.unaligned_store((^u64)(dst[n - 16:]), c)
+			intrinsics.unaligned_store((^u64)(dst[n - 8:]), d)
+		}
 	case n >= 8:
 		a := intrinsics.unaligned_load((^u64)(src))
 		b := intrinsics.unaligned_load((^u64)(src[n - 8:]))

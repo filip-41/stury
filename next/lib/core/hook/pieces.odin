@@ -57,11 +57,14 @@ Open_Level :: struct {
 // Every call on a given `p` must pass the same `P`.
 piece_state :: proc(p: ^tape.Pieces, $P: typeid) -> (s: ^P, err: runtime.Allocator_Error) {
 	#assert(intrinsics.type_is_subtype_of(P, Piece_State))
+	#assert(offset_of(P, started) == 0)
 	if p.state == nil {
 		if p.allocator.procedure == nil {
 			p.allocator = context.allocator
 		}
-		p.state = new(P, p.allocator) or_return
+		state, nerr := new(P, p.allocator)
+		took(nerr, state, size_of(P)) or_return
+		p.state = state
 		p.release = piece_release
 	}
 	return (^P)(p.state), nil
@@ -78,8 +81,8 @@ piece_begin :: proc(p: ^tape.Pieces, $P: typeid, release: proc(p: ^tape.Pieces),
 	if release != nil {
 		p.release = release
 	}
-	to, err = tape.piece_window(p, src)
-	return state, tape.piece_src(src, p.from), to, err
+	to = tape.piece_window(p, src) or_return
+	return state, tape.piece_src(src, p.from), to, nil
 }
 
 // Releases `Piece_State` and its owned hook/buffers. Format-specific release callbacks free their extra fields
@@ -191,7 +194,9 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	if n_opened <= len(places_buf) {
 		places = places_buf[:n_opened]
 	} else {
-		places = make([][2]int, n_opened, lists) or_return
+		perr: runtime.Allocator_Error
+		places, perr = make([][2]int, n_opened, lists)
+		took(perr, raw_data(places), n_opened) or_return
 	}
 	defer if n_opened > len(places_buf) {
 		delete(places, lists)
@@ -285,6 +290,10 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 	if len(text) > room {
 		text = text[:room]
 	}
+	if u64(len(text)) > u64(max(u32)) {
+		(^runtime.Raw_Dynamic_Array)(dst).len = at
+		return 0, 0, .Out_Of_Memory
+	}
 	if len(text) > 0 && raw_data(text) != raw_data(dst[at:]) {
 		copy(dst[at:], text)
 	}
@@ -319,23 +328,43 @@ nest_of :: #force_inline proc "contextless" (a: Action) -> Nest {
 	return Nest(a) if a <= .Keep_Stubs else .None
 }
 
+// Records a scalar `.Value` or `.Key` token in the innermost open container of `s.opened` during a streaming piece walk.
+piece_track_scalar :: #force_inline proc "contextless" (s: ^Piece_State, t: tape.Token) -> bool #no_bounds_check {
+	n := len(s.opened)
+	if n == 0 {
+		return true
+	}
+	lv := &s.opened[n - 1]
+	if t.role == .Key {
+		lv.key, lv.name = t, -1
+	} else if t.role == .Value {
+		lv.count += 1
+		lv.key.kind = .End
+	}
+	return true
+}
+
 // Pushes or pops a container token in `s.opened` for `Pieces.open`, setting `refused^` on OOM.
 piece_track_container :: #force_no_inline proc "contextless" (ctx: ^runtime.Context, s: ^Piece_State, refused: ^bool, t: tape.Token) -> bool #no_bounds_check {
-	n := len(s.opened)
+	raw := (^runtime.Raw_Dynamic_Array)(&s.opened)
+	n := raw.len
 	if t.kind == .End {
-		pop_safe(&s.opened)
-		if n > 1 {
-			s.opened[n - 2].key.kind = .End
+		if n > 0 {
+			raw.len = n - 1
+			if n > 1 {
+				([^]Open_Level)(raw.data)[n - 2].key.kind = .End
+			}
 		}
 		return true
 	}
+	// Loaded after the `.End` branch so `raw.len` stays an 8-byte `ldr` (avoiding 16-byte `ldp` store-forwarding stalls).
+	levels := ([^]Open_Level)(raw.data)
 	if n > 0 && t.role == .Value {
-		s.opened[n - 1].count += 1
+		levels[n - 1].count += 1
 	}
 	object := t.kind == .Object
-	if n < cap(s.opened) {
-		raw := (^runtime.Raw_Dynamic_Array)(&s.opened)
-		([^]Open_Level)(raw.data)[n] = {key = {kind = .End}, object = object, name = -1}
+	if n < raw.cap {
+		levels[n] = {key = {kind = .End}, object = object, name = -1}
 		raw.len = n + 1
 		return true
 	}

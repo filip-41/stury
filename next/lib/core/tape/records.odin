@@ -6,7 +6,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
 
-// Framed record streams (`Records`), streaming window state (`Pieces`), and reusable batch bump allocators (`Bump_Block`, `Record_Block`).
+// Framed record streams (`Records`), streaming window state (`Pieces`), reusable batch bump allocators (`Bump_Block`, `Record_Block`), and parallel record chunking/framing helpers.
 
 // How records are framed inside an input stream.
 Framing :: enum u8 {
@@ -49,11 +49,6 @@ RECORDS_RULES := Rules{"records", {
 	{},
 	{"too_long", "Record is longer than the limit"},
 }}
-
-// The `Too_Wide` fault for a record or unread streaming window exceeding `Records.max_bytes`, placed at `at`.
-record_too_long :: #force_inline proc "contextless" (at: u64) -> Fault {
-	return {at = at, rules = &RECORDS_RULES, kind = .Too_Wide, detail = 1}
-}
 
 // Where the records of a text are, in their framing.
 Records_At :: enum u8 {
@@ -123,6 +118,7 @@ Records_Reads :: struct {
 
 // Reads the next records of `r`, which `Reads.records` made, judging each as `Reads.validate` judges its bytes alone,
 // and keeps in `out` those that do not read. Returns how many it filled.
+@(require_results)
 records_validate :: proc(r: ^Records, out: []Record, allocator := context.allocator) -> int {
 	return 0 if r == nil || r.reads == nil else r.reads.validate(r, out, allocator)
 }
@@ -130,6 +126,7 @@ records_validate :: proc(r: ^Records, out: []Record, allocator := context.alloca
 // Reads the next records of `r`, which `Reads.records` made, into `out`, and for each the first value `path` reaches
 // in it into the same place of `answers`, or `.Missing` with no span for a record a fault refuses. Returns how many it
 // filled.
+@(require_results)
 records_find :: proc(r: ^Records, path: []Step, out: []Record, answers: []Span_Answer, read := Read_Options{}, allocator := context.allocator) -> int {
 	return 0 if r == nil || r.reads == nil else r.reads.find(r, path, out, answers, read, allocator)
 }
@@ -138,6 +135,7 @@ records_find :: proc(r: ^Records, path: []Step, out: []Record, answers: []Span_A
 // paths of `demand` reach into the same place of `docs`, an empty document for a record a fault refuses, whose every
 // path answers `.Missing` with no node. Returns how many it filled. The documents are valid until the next call or
 // `destroy_records`, as `Record_Block` says.
+@(require_results)
 records_scan :: proc(r: ^Records, demand: ^Demand, out: []Record, docs: []Document, read := Read_Options{}, allocator := context.allocator) -> int {
 	return 0 if r == nil || r.reads == nil else r.reads.scan(r, demand, out, docs, read, allocator)
 }
@@ -145,6 +143,7 @@ records_scan :: proc(r: ^Records, demand: ^Demand, out: []Record, docs: []Docume
 // Skips past the faulting record that ended `r` so the next batch call resumes at the following record, returning the
 // skipped record and true. Returns false (leaving `r.err` untouched) when `r` did not end on a skippable fault or its
 // format/framing has no recovery boundary (such as `.Elements`/`.Members`, CBOR, TOML, XML, or `Too_Wide`).
+@(require_results)
 records_skip :: proc(r: ^Records) -> (bad: Bad_Record, ok: bool) {
 	if r == nil || r.skip == nil {
 		return
@@ -154,12 +153,13 @@ records_skip :: proc(r: ^Records) -> (bad: Bad_Record, ok: bool) {
 
 // Gives the records `r` of a text in pieces the window `src`, which starts at the pieces' `from`, at or before their
 // `keep`, and ends at or after their `at`, else the window is refused with `Piece_Gap`.
+@(require_results)
 records_window :: proc "contextless" (r: ^Records, src: []u8) -> Error {
 	if r == nil || r.opts.pieces == nil {
 		return Bad_Option{"pieces"}
 	}
 	p := r.opts.pieces
-	piece_window(p, src) or_return
+	_ = piece_window(p, src) or_return
 	r.src = piece_src(src, p.from)
 	return nil
 }
@@ -197,6 +197,7 @@ Record_Block :: struct {
 	want:       int, // deferred single-chunk size for the next batch after outgrowing
 	outgrown:   [dynamic][]u8,
 	backing:    runtime.Allocator,
+	borrowed:   bool, // when true, `chunk` is a sub-slice of a parent slab and must not be freed or pushed to `outgrown`
 }
 
 // Frees the chunks of `b` and leaves it zero.
@@ -209,7 +210,7 @@ record_block_free :: proc(b: ^Record_Block) {
 		runtime.mem_free_with_size(raw_data(c), len(c), b.backing)
 	}
 	delete(b.outgrown)
-	if b.chunk != nil {
+	if b.chunk != nil && !b.borrowed {
 		runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), b.backing)
 	}
 	b^ = {}
@@ -217,6 +218,7 @@ record_block_free :: proc(b: ^Record_Block) {
 
 // The allocator of the documents of the next batch of `b`, whose last batch's documents it frees. `caller` gives the
 // chunks when `b` has none.
+@(require_results)
 record_block_batch :: proc(b: ^Record_Block, caller: runtime.Allocator) -> runtime.Allocator {
 	if b.backing.procedure == nil {
 		b.backing = caller
@@ -285,14 +287,14 @@ when !kernel.NO_SIMD {
 	}
 }
 
-// Fast in-chunk bump allocation for positive `size`; returns the aligned pointer and true when the chunk has room.
+// Fast in-chunk bump allocation for positive `size`; returns the aligned pointer when the chunk has room, else nil.
 @(private = "file")
-bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int) -> (ptr: uintptr, ok: bool) #no_bounds_check {
+bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int) -> [^]u8 #no_bounds_check {
 	if b.chunk == nil {
-		return 0, false
+		return nil
 	}
 	base := uintptr(raw_data(b.chunk))
-	u_at: uintptr
+	ptr, u_at: uintptr
 	if alignment <= 1 {
 		u_at = uintptr(b.used)
 		ptr = base + u_at
@@ -305,28 +307,28 @@ bump_take_fast :: #force_inline proc "contextless" (b: ^$B, size, alignment: int
 	if u_at <= u_len && uintptr(size) <= u_len - u_at {
 		at := int(u_at)
 		b.last, b.used = at, at + size
-		return ptr, true
+		return ([^]u8)(ptr)
 	}
-	return 0, false
+	return nil
 }
 
 // Returns a bump `runtime.Allocator` for `b` (embedding `Bump_Block`), refilling via cold `$grow`.
+@(require_results)
 bump_allocator :: proc "contextless" (b: ^$B, $grow: proc(b: ^B, size, align: int) -> ([]u8, runtime.Allocator_Error)) -> runtime.Allocator {
 	p :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) #no_bounds_check {
 		b := (^B)(data)
 		if mode == .Alloc {
 			when !kernel.NO_SIMD {
 				if uint(size - 1) < 256 {
-					if ptr, ok := bump_take_fast(b, size, alignment); ok {
-						out := ([^]u8)(ptr)
+					if out := bump_take_fast(b, size, alignment); out != nil {
 						bump_zero_small(out, size)
 						return out[:size], nil
 					}
 				}
 			}
 		} else if mode == .Alloc_Non_Zeroed && size > 0 {
-			if ptr, ok := bump_take_fast(b, size, alignment); ok {
-				return ([^]u8)(ptr)[:size], nil
+			if out := bump_take_fast(b, size, alignment); out != nil {
+				return out[:size], nil
 			}
 		}
 		return bump_slow(b, mode, size, alignment, old_memory, old_size, grow)
@@ -400,15 +402,10 @@ bump_take :: #force_inline proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B,
 	if size <= 0 {
 		return nil, nil
 	}
-	if ptr, ok := bump_take_fast(b, size, alignment); ok {
-		return ([^]u8)(ptr)[:size], nil
+	if out := bump_take_fast(b, size, alignment); out != nil {
+		return out[:size], nil
 	}
 	return grow(b, size, max(alignment, 1))
-}
-
-// Takes `size` bytes aligned to power-of-two `alignment` from the chunk of `b`, starting a larger chunk when it has no room.
-record_block_take :: #force_inline proc(b: ^Record_Block, size, alignment: int) -> ([]u8, runtime.Allocator_Error) {
-	return bump_take(b, size, alignment, record_block_grow)
 }
 
 // Allocates a larger chunk for `b`, stashing the previous chunk in `outgrown` until the next batch.
@@ -424,13 +421,15 @@ record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.
 		return nil, err if err != nil else .Out_Of_Memory
 	}
 	if b.chunk != nil {
-		if _, err = append(&b.outgrown, b.chunk); err != nil {
-			runtime.mem_free_with_size(raw_data(data), len(data), b.backing)
-			return nil, err
+		if !b.borrowed {
+			if _, err = append(&b.outgrown, b.chunk); err != nil {
+				runtime.mem_free_with_size(raw_data(data), len(data), b.backing)
+				return nil, err
+			}
 		}
 		b.spent = max(int) if b.used > max(int) - b.spent else b.spent + b.used
 	}
-	b.chunk, b.last, b.used, b.want = data, 0, size, 0
+	b.chunk, b.last, b.used, b.want, b.borrowed = data, 0, size, 0, false
 	// Guarded by `0 < size <= len(data)` checked above.
 	#no_bounds_check return b.chunk[:size], nil
 }
@@ -475,6 +474,7 @@ Piece_Gap :: struct {
 }
 
 // Validates that window `src` at `p.from` covers `[p.keep, p.at]` and returns its end offset `to`.
+@(require_results)
 piece_window :: #force_inline proc "contextless" (p: ^Pieces, src: []u8) -> (to: u64, err: Error) {
 	if p.from > u64(max(int)) || u64(len(src)) > u64(max(int)) - p.from {
 		return 0, Exceeded{at = p.from, kind = .Memory}
@@ -487,8 +487,143 @@ piece_window :: #force_inline proc "contextless" (p: ^Pieces, src: []u8) -> (to:
 }
 
 // Rebases window `src` (starting at whole-stream offset `from`) into a virtual slice indexed by whole-stream offsets.
-// Only bytes at `>= from` may be dereferenced; computing the virtual base via uintptr arithmetic avoids UB on wrap.
+// Precondition: `from + u64(len(src)) <= u64(max(int))` (enforced by `piece_window`). Only bytes at `>= from` may be
+// dereferenced; computing the virtual base via uintptr arithmetic avoids UB on wrap.
 @(require_results)
 piece_src :: #force_inline proc "contextless" (src: []u8, from: u64) -> []u8 {
 	return ([^]u8)(uintptr(raw_data(src)) - uintptr(from))[:from + u64(len(src))]
+}
+
+// Minimum input length in bytes to engage parallel multi-chunk parsing/building.
+PARALLEL_FROM :: max(#config(BUILD_PARALLEL_FROM, 1 << 19), 0)
+
+// Minimum remaining bytes to engage parallel records execution; honors lower `BUILD_PARALLEL_FROM` test overrides.
+PARALLEL_RECORDS_FROM :: min(PARALLEL_FROM, 1 << 17)
+
+// Chunks cut per worker thread to keep threads balanced across uneven chunk work.
+@(private = "file")
+CHUNKS_PER_THREAD :: 4
+// Chunks per worker on small pools (<= 8 workers), keeping a single trailing chunk below `host.Pool`'s 25% wait shrink threshold.
+@(private = "file")
+SMALL_POOL_CHUNKS :: 6
+
+// Maximum byte chunks per parallel record batch call (stack-allocated, zero heap planning).
+MAX_RECORD_CHUNKS :: 128
+
+// Returns how many chunks to split an `n`-byte input into across `runner`'s threads (< 2 stays single-threaded).
+@(require_results)
+chunk_count :: proc "contextless" (runner: ^Runner, n: int) -> int {
+	if runner == nil || runner.threads <= 0 || n <= 0 {
+		return 0
+	}
+	max_chunks := (min(runner.threads, max(int) / CHUNKS_PER_THREAD - 1) + 1) * CHUNKS_PER_THREAD
+	return min(max_chunks, n / max(PARALLEL_FROM / 16, 1))
+}
+
+// One byte range of a parallel records batch and its per-chunk execution results.
+Record_Chunk :: struct {
+	lo, hi:  u64,
+	count:   u64, // records in chunk (or processed by validate)
+	offset:  int, // starting output slot for find/scan
+	limit:   int, // max records this chunk may write for find/scan
+	done:    int, // actual records written for find/scan
+	end_pos: u64, // `Records.pos` after the records this chunk processed
+	fatal:   Error,
+	astray:  bool, // chunk boundary assumption failed (e.g. unclosed CSV quote); caller finishes serially from `lo`
+}
+
+// Returns how many chunks to split an `n`-byte record batch window (for up to `cap` records, 0 for unbounded)
+// across `runner`'s threads (< 2 stays single-threaded).
+@(require_results)
+record_chunk_count :: proc "contextless" (runner: ^Runner, n, cap: int) -> int {
+	if runner == nil || runner.threads <= 0 || n <= 0 {
+		return 0
+	}
+	workers := min(runner.threads, max(int) / SMALL_POOL_CHUNKS - 1) + 1
+	mult := SMALL_POOL_CHUNKS if workers <= 8 else CHUNKS_PER_THREAD
+	max_chunks := workers * mult
+	min_bytes := max(PARALLEL_RECORDS_FROM / 16, 1)
+	want := min(max_chunks, n / min_bytes)
+	if cap > 0 {
+		want = min(want, max(cap / 32, 2))
+	}
+	return want
+}
+
+// Cuts `src[pos:]` into non-empty chunks separated at `delim`. Every chunk `k > 0` starts 1 byte past `delim`, so
+// `src[chunks[k].lo - 1] == delim` (relied upon by `.Seq` framing). Returns `nc` (`nc < 2` falls back to serial).
+@(require_results)
+cut_delim_chunks :: proc "contextless" (src: []u8, pos: u64, delim: u8, runner: ^Runner, chunks: []Record_Chunk, cap := 0) -> (nc: int) {
+	n := u64(len(src))
+	if pos >= n {
+		return 0
+	}
+	rem := n - pos
+	want := min(record_chunk_count(runner, int(rem), cap) if cap > 0 else chunk_count(runner, int(rem)), len(chunks))
+	if want < 2 {
+		return 0
+	}
+	step, extra := rem / u64(want), rem % u64(want)
+	lo := pos
+	for k in 0 ..< want {
+		hi := n
+		if k < want - 1 {
+			target := pos + step * u64(k + 1) + extra * u64(k + 1) / u64(want)
+			if target <= lo {
+				continue
+			}
+			if i := kernel.index_byte(src[target:], delim); i >= 0 {
+				hi = target + u64(i) + 1
+			} else {
+				hi = n
+			}
+		}
+		if hi > lo {
+			chunks[nc] = {lo = lo, hi = hi, end_pos = hi}
+			nc += 1
+			lo = hi
+		}
+		if lo >= n {
+			break
+		}
+	}
+	return nc
+}
+
+// Updates `r.opts.pieces` at the end of a streaming records batch to retain any cut record from `r.pos` (or from 0
+// while still at `.Start`).
+records_window_end :: #force_inline proc "contextless" (r: ^Records) {
+	if r == nil {
+		return
+	}
+	if p := r.opts.pieces; p != nil {
+		p.more, p.at, p.keep = r.at != .Done, u64(len(r.src)), r.pos if r.at != .Start else 0
+	}
+}
+
+// Validates `Records.path` under `format`, `framing`, and `opts`. Paths are accepted only for `.Elements`/`.Members`,
+// with non-negative `Index` or `Name` steps, and a duplicate policy accepted by `path_dups`.
+@(require_results)
+records_path_refused :: proc "contextless" (format: ^Format, framing: Framing, path: []Step, opts: Options) -> Error {
+	if len(path) == 0 {
+		return nil
+	}
+	if framing != .Elements && framing != .Members {
+		return Bad_Option{"path"}
+	}
+	for step in path {
+		#partial switch s in step {
+		case Name:
+		case Index:
+			if s < 0 {
+				return Bad_Option{"path"}
+			}
+		case:
+			return Bad_Option{"path"}
+		}
+	}
+	if !path_dups(format, opts) {
+		return Bad_Option{"dups"}
+	}
+	return nil
 }

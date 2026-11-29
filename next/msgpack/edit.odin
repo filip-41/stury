@@ -44,19 +44,24 @@ commit :: proc(
 		verbatim_ok = same_family && (resolved != .Compact || ov.base.format == as(.Compact)),
 		allocator   = allocator,
 	}
+	bflags := edit.Binary_Flags{.No_Prefix_Tags}
+	if same_family {
+		bflags += {.Same_Family}
+	}
+	if resolved == .Compact {
+		bflags += {.Strict}
+	}
 	bspec := edit.Binary_Spec {
-		target         = as(resolved),
-		same_family    = same_family,
-		strict         = resolved == .Compact,
-		no_prefix_tags = true,
-		head_len       = msgpack_head_len,
-		put_head       = msgpack_put_head,
-		put_key        = msgpack_put_key,
-		put_base_key   = msgpack_put_base_key,
-		emit_tags      = msgpack_check_container_tags,
-		spell_value    = msgpack_spell_value,
-		validate       = edit_validate_cb,
-		data           = &ctx,
+		target       = as(resolved),
+		flags        = bflags,
+		head_len     = msgpack_head_len,
+		put_head     = msgpack_put_head,
+		put_key      = msgpack_put_key,
+		put_base_key = msgpack_put_base_key,
+		emit_tags    = msgpack_check_container_tags,
+		spell_value  = msgpack_spell_value,
+		validate     = edit_validate_cb,
+		data         = &ctx,
 	}
 	return edit.commit_binary(ov, &bspec, opts, allocator)
 }
@@ -173,13 +178,13 @@ msgpack_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
 }
 
 @(private = "file")
-msgpack_put_head :: proc(data: rawptr, major: u8, count: u64, dst: ^[dynamic]u8) -> Edit_Error {
+msgpack_put_head :: proc(data: rawptr, is_obj: bool, count: u64, dst: ^[dynamic]u8) -> Edit_Error {
 	_ = data
 	if count > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "container exceeds MessagePack max count")
 	}
 	buf: [5]u8 = ---
-	k := encode_container_head(&buf[0], major == 5, u32(count))
+	k := encode_container_head(&buf[0], is_obj, u32(count))
 	append(dst, ..buf[:k]) or_return
 	return nil
 }
@@ -257,7 +262,7 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 			append_msgpack_timestamp(dst, sec, nsec) or_return
 			return nil
 		}
-		tk := edit.decode_node_text_tmp(doc, base_key, cc.allocator)
+		tk := edit.decode_node_text_tmp(doc, base_key, cc.allocator) or_return
 		defer edit.free_tmp_text(tk, cc.allocator)
 		return append_msgpack_str(dst, tk.text, base_key)
 	}
@@ -517,7 +522,7 @@ apply_tag_on_base_leaf :: proc(
 			return append_msgpack_bin(dst, tape.span_bytes(doc, bnode.lo, bnode.n), base_idx)
 		}
 		if bnode.kind == .String || bnode.kind == .Plain {
-			tk := edit.decode_node_text_tmp(doc, base_idx, allocator)
+			tk := edit.decode_node_text_tmp(doc, base_idx, allocator) or_return
 			defer edit.free_tmp_text(tk, allocator)
 			return append_msgpack_str(dst, tk.text, base_idx)
 		}
@@ -533,7 +538,7 @@ apply_tag_on_base_leaf :: proc(
 				return nil
 			}
 			if bnode.kind == .String || bnode.kind == .Plain {
-				tk := edit.decode_node_text_tmp(doc, base_idx, allocator)
+				tk := edit.decode_node_text_tmp(doc, base_idx, allocator) or_return
 				defer edit.free_tmp_text(tk, allocator)
 				sec, nsec, ok := spell.date_time_utc(tk.text)
 				if !ok {

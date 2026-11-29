@@ -2,33 +2,16 @@ package tape
 
 import "base:intrinsics"
 
-// Shared path-step semantics used consistently by document readers, `find`, and `scan`.
+// Shared path-step and key-comparison semantics used by document readers, `demand`, and `build`.
 
 // Result when a step cannot enter a scalar of `kind`: `.Missing` for null (matching jq), `.Wrong_Kind` for other scalars.
+@(require_results)
 step_refused :: #force_inline proc "contextless" (kind: Kind) -> Presence {
 	return .Missing if kind == .Null else .Wrong_Kind
 }
 
-// Result when a path stops on null or a missing child after `taken` steps. Past the path's last `All`, jq propagates
-// null so the outcome is `.Missing`; before an `All`, iterating null fails with `.Wrong_Kind`.
-path_refused :: #force_inline proc "contextless" (taken, alls_end: u64) -> Presence {
-	return .Missing if taken >= alls_end else .Wrong_Kind
-}
-
-// Reports whether `step` can descend into a container of `kind`.
-step_enters :: #force_inline proc "contextless" (step: Step, kind: Kind) -> bool {
-	switch _ in step {
-	case Name:
-		return kind == .Object
-	case Index, Slice:
-		return kind == .Array
-	case All, Descend:
-		return kind == .Array || kind == .Object
-	}
-	return false
-}
-
 // Resolves array index `i` (negative from the end) against `count` elements, returning false if out of bounds.
+@(require_results)
 index_in :: #force_inline proc "contextless" (i: i64, count: u64) -> (u64, bool) {
 	if i < 0 {
 		from_end := u64(-i)
@@ -37,70 +20,8 @@ index_in :: #force_inline proc "contextless" (i: i64, count: u64) -> (u64, bool)
 	return u64(i), u64(i) < count
 }
 
-// Reports whether an `All` step with `limit` accepts child `index`. Under `.Last` (or any policy other than `.First`),
-// an object member is not final until the object closes, so `limit` only truncates objects under `.First`.
-all_takes :: #force_inline proc "contextless" (limit: i32, index: u64, object: bool, dups: Duplicates) -> bool {
-	return limit <= 0 || index < u64(limit) || object && dups != .First
-}
-
-// Reports whether positional `step` selects child `e` of a `count`-child container (`object` distinguishes objects from
-// arrays). `Name` and `Descend` are handled by key matching / descent in the caller.
-child_takes :: proc "contextless" (step: Step, e, count: u64, object: bool, dups: Duplicates) -> bool {
-	#partial switch s in step {
-	case Index:
-		at, in_array := index_in(i64(s), count)
-		return !object && in_array && at == e
-	case All:
-		return all_takes(s.limit, e, object, dups)
-	case Slice:
-		return !object && count > 0 && slice_takes(s, e, count)
-	}
-	return false
-}
-
-// Action for a `Name` step encountering a matching key when `met` indicates an earlier match in the same object:
-// first matches are always taken; later matches are skipped (`.First`), replace the prior match (`.Last`), or kept.
-Name_Take :: enum u8 {
-	Take,
-	Pass,
-	Replace,
-}
-
-name_take :: #force_inline proc "contextless" (dups: Duplicates, met: bool) -> Name_Take {
-	if met {
-		#partial switch dups {
-		case .First:
-			return .Pass
-		case .Last:
-			return .Replace
-		}
-	}
-	return .Take
-}
-
-// Reports whether slice `s` selects element `e` of a `count`-element array. When `count == 0` (length not yet known),
-// returns true for any element that a negative bound might still include.
-slice_takes :: proc "contextless" (s: Slice, e, count: u64) -> bool {
-	hi, bounded := s.hi.?
-	if count == 0 {
-		if s.lo >= 0 && (e < u64(s.lo) || s.limit > 0 && e - u64(s.lo) >= u64(s.limit)) {
-			return false
-		}
-		return !bounded || hi < 0 || e < u64(hi)
-	}
-	n := i64(count)
-	from := max(i64(s.lo) + n if s.lo < 0 else i64(s.lo), 0)
-	to := n
-	if bounded {
-		to = i64(hi) + n if hi < 0 else min(i64(hi), n)
-	}
-	if s.limit > 0 && to - from > i64(s.limit) {
-		to = from + i64(s.limit)
-	}
-	return i64(e) >= from && i64(e) < to
-}
-
 // First element index past everything `s` can match without knowing array length, or `max(u64)` if unbounded / from-end.
+@(require_results)
 slice_cut :: proc "contextless" (s: Slice) -> u64 {
 	hi, bounded := s.hi.?
 	if s.lo < 0 || bounded && hi < 0 {
@@ -113,78 +34,28 @@ slice_cut :: proc "contextless" (s: Slice) -> u64 {
 	return cut
 }
 
-// Furthest distance from the end of an array that `step` can reach (0 for from-start steps).
-// Document-free reads buffer a ring of this many trailing elements.
-step_reach :: #force_inline proc "contextless" (step: Step) -> u64 {
-	#partial switch s in step {
-	case Index:
-		return u64(-i64(s)) if s < 0 else 0
-	case Slice:
-		reach := u64(0) if s.lo >= 0 else u64(-i64(s.lo))
-		if hi, bounded := s.hi.?; bounded && hi < 0 {
-			reach = max(reach, u64(-i64(hi)))
-		}
-		return reach
-	}
-	return 0
-}
-
-// Reports whether a later child at `step` can supersede an earlier child's answer (repeated key under `.Last`, or a
-// from-end array step).
-step_replaces :: #force_inline proc "contextless" (step: Step, dups: Duplicates) -> bool {
-	if _, named := step.(Name); named {
-		return name_take(dups, true) == .Replace
-	}
-	return step_reach(step) > 0
-}
-
-// Reports whether `step` matches at most one child (`Name` under `.First`, or non-negative `Index`), so the path can
-// stop searching its container once matched.
-step_takes_one :: #force_inline proc "contextless" (step: Step, dups: Duplicates) -> bool {
-	#partial switch s in step {
-	case Name:
-		return name_take(dups, true) == .Pass
-	case Index:
-		return s >= 0
-	}
-	return false
-}
-
-// Reports whether `find` should skip elements on the first pass and replay the selected trailing elements once array
-// length is known. Worthwhile when `rewalks` is true, `steps[at]` starts from the end, and `steps[at + 1]` is a `Name`
-// (skipping whole elements beats comparing keys inside every element).
-step_replays :: #force_inline proc "contextless" (steps: []Step, at: int, rewalks: bool) -> bool {
-	if !rewalks || at < 0 || at + 1 >= len(steps) {
-		return false
-	}
-	#partial switch s in steps[at] {
-	case Index:
-		if s >= 0 {
-			return false
-		}
-	case Slice:
-		if s.lo >= 0 {
-			return false
-		}
-	case:
-		return false
-	}
-	_, named := steps[at + 1].(Name)
-	return named
-}
-
 // Effective duplicate-key policy for path reads: resolves `.Default` via `f.dups`, and maps build-only `.All`/`.Refuse` to `.Last`.
+@(require_results)
 read_dups :: #force_inline proc "contextless" (f: ^Format, dups: Duplicates) -> Duplicates {
 	d := f.dups if dups == .Default else dups
 	return .Last if d == .All || d == .Refuse || d == .Default else d
 }
 
 // Depth past which unwinding out of a container settles all answers for path `x` (no more can arrive).
+@(require_results)
 path_settles :: #force_inline proc "contextless" (x: Demand_Path, dups: Duplicates) -> u32 {
 	return x.repeats if dups == .First else min(x.repeats, x.named)
 }
 
+// Depth past which unwinding makes all answers emitted so far for path `x` final (though more may still follow).
+@(require_results)
+path_final :: #force_inline proc "contextless" (x: Demand_Path, dups: Duplicates) -> u32 {
+	return x.takes_back if dups != .Last else min(x.takes_back, x.named)
+}
+
 // Reports whether scalar key `t` in `src` decodes to `name`. Matches any scalar kind by text (e.g. YAML `1` and `"1"`).
+// Caller guarantees `t.lo + u64(t.n) <= u64(len(src))` when `!text_decodes(t)`.
+@(require_results)
 key_names :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Token, name: string) -> bool #no_bounds_check {
 	if t.kind > .Plain {
 		return false
@@ -204,7 +75,8 @@ key_names :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Token, 
 
 // Inline equality check for two equal-length raw byte spans of at most 16 bytes, using overlapping word loads.
 // Split out from `raw_key_eq` so leaf lookup loops never emit SIMD `> 16` setup or stack spills.
-@(private, require_results)
+// Caller guarantees `0 <= n <= 16` and that `a[:n]` and `b[:n]` are readable.
+@(require_results)
 raw_key_eq_short :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
 	switch {
 	case n >= 8:
@@ -220,6 +92,7 @@ raw_key_eq_short :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bo
 }
 
 // Inline equality check for two equal-length raw byte spans, using overlapping word loads up to 16 bytes.
+// Caller guarantees `n >= 0` and that `a[:n]` and `b[:n]` are readable.
 @(private, require_results)
 raw_key_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
 	if n <= 16 {
@@ -230,6 +103,8 @@ raw_key_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no
 
 // Reports whether keys `a` and `b` represent the same object key (matching both kind and decoded text,
 // so YAML `1` and `"1"` are distinct keys).
+// Caller guarantees `a.lo + u64(a.n) <= u64(len(src))` and `b.lo + u64(b.n) <= u64(len(other))` when undecoded.
+@(require_results)
 same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, other: []u8, b: Token) -> bool #no_bounds_check {
 	if a.kind != b.kind {
 		return false
@@ -241,13 +116,9 @@ same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, 
 	return f.same_text(src, a, other, b)
 }
 
-// Depth past which unwinding makes all answers emitted so far for path `x` final (though more may still follow).
-path_final :: #force_inline proc "contextless" (x: Demand_Path, dups: Duplicates) -> u32 {
-	return x.takes_back if dups != .Last else min(x.takes_back, x.named)
-}
-
 // Hashes a key's decoded text (excluding kind, since `Name` matches any scalar kind by text and tables disambiguate
 // kinds via `same_keys`). `Format.key_hash` must agree with this function on decoded bytes.
+@(require_results)
 text_hash :: proc "contextless" (text: []u8) -> u32 #no_bounds_check {
 	p, n := raw_data(text), len(text)
 	h := TEXT_SEED
@@ -261,7 +132,7 @@ text_hash :: proc "contextless" (text: []u8) -> u32 #no_bounds_check {
 			}
 		}
 		tail: u64
-		if rem := uint(n - i); rem != 0 {
+		if rem := uint(n) & 7; rem != 0 {
 			tail = u64(intrinsics.unaligned_load((^u64le)(p[n - 8:]))) >> ((8 - rem) << 3)
 		}
 		return text_hash_end(h, tail, n)
@@ -283,6 +154,7 @@ Text_Hasher :: struct {
 	n:       int,
 }
 
+@(require_results)
 text_hasher :: #force_inline proc "contextless" () -> Text_Hasher {
 	return {h = TEXT_SEED}
 }
@@ -295,6 +167,7 @@ text_hash_byte :: #force_inline proc "contextless" (x: ^Text_Hasher, b: u8) {
 	}
 }
 
+@(require_results)
 text_hasher_end :: #force_inline proc "contextless" (x: ^Text_Hasher) -> u32 {
 	return text_hash_end(x.h, x.tail, x.n)
 }
@@ -302,16 +175,58 @@ text_hasher_end :: #force_inline proc "contextless" (x: ^Text_Hasher) -> u32 {
 @(private = "file")
 TEXT_SEED :: u64(0x9E3779B97F4A7C15)
 
-@(private = "file")
+@(private = "file", require_results)
 text_hash_word :: #force_inline proc "contextless" (seed, word: u64) -> u64 {
 	h := (seed ~ word) * TEXT_SEED
 	return h ~ h >> 29
 }
 
-@(private = "file")
+@(private = "file", require_results)
 text_hash_end :: #force_inline proc "contextless" (seed, tail: u64, n: int) -> u32 {
 	h := (seed ~ tail ~ u64(n) << 56) * TEXT_SEED
 	h ~= h >> 32
 	h *= TEXT_SEED
 	return u32(h >> 32)
+}
+
+// Reports whether a read under `opts` needs the walk variant that counts `Budget.steps` or streams in pieces.
+@(require_results)
+read_lax :: #force_inline proc "contextless" (opts: Options) -> bool {
+	return opts.budget.steps != 0 || opts.pieces != nil
+}
+
+// Maximum nesting depth allowed under `opts` (`Budget.depth`, or `DEFAULT_DEPTH`).
+@(require_results)
+read_depth :: #force_inline proc "contextless" (opts: Options) -> u64 {
+	return u64(opts.budget.depth) if opts.budget.depth != 0 else DEFAULT_DEPTH
+}
+
+// One more than the container opens allowed by `Budget.steps` (or `max(u64)` when unlimited).
+@(require_results)
+read_steps :: #force_inline proc "contextless" (opts: Options) -> u64 {
+	return opts.budget.steps + 1 if opts.budget.steps != 0 && opts.budget.steps < max(u64) else max(u64)
+}
+
+// Maximum node count a read may allocate, clamped by `bound`, `Budget.nodes`, 32-bit `Node_Index`, and `int` byte size.
+@(require_results)
+node_most :: #force_inline proc "contextless" (bound: u64, opts: Options) -> int {
+	budget := u64(opts.budget.nodes) if opts.budget.nodes != 0 else max(u64)
+	return int(min(bound, budget, u64(NO_NODE) - 1, u64(max(int) / size_of(Node))))
+}
+
+// Reports whether a path read of `format` accepts `opts.dups` (`.All` is build-only; `.Refuse` requires `.Names_Ahead`).
+@(require_results)
+path_dups :: #force_inline proc "contextless" (format: ^Format, opts: Options) -> bool {
+	return opts.dups != .All && validate_dups(format, opts)
+}
+
+// Reports whether `validate` of `format` accepts `opts.dups` (`.Refuse` requires `.Names_Ahead`).
+@(require_results)
+validate_dups :: #force_inline proc "contextless" (format: ^Format, opts: Options) -> bool {
+	return opts.dups != .Refuse || names_ahead(format)
+}
+
+@(private = "file", require_results)
+names_ahead :: #force_inline proc "contextless" (format: ^Format) -> bool {
+	return format != nil && .Names_Ahead in format.caps
 }

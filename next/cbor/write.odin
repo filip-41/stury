@@ -52,7 +52,8 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		}
 	}
 	w: write.Tree
-	if e := write.tree_start(&w, doc, opts, {.Tag}, allocator); e != nil {
+	frames: write.Tree_Frames = ---
+	if e := write.tree_start(&w, doc, opts, {.Tag}, allocator, frames[:]); e != nil {
 		return {}, e
 	}
 	ordered := Spec(spec) == .Deterministic || Spec(spec) == .Length_First
@@ -99,6 +100,16 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, tagged: bo
 		if s.kind == .Close {
 			continue
 		}
+		when TABLES {
+			if s.cell {
+				k, ok := write.step_key_text(w, s)
+				if !ok {
+					return
+				}
+				put_head(out, 3, u64(len(k)))
+				write.put(out, transmute([]u8)k)
+			}
+		}
 		if s.key != tape.NO_NODE {
 			if ordered && w.nodes[s.key].kind != .String && w.nodes[s.key].kind != .Plain {
 				w.err = write.Refused{s.key, .No_Spelling}
@@ -117,7 +128,7 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, tagged: bo
 		}
 		if s.kind == .Open {
 			node := w.nodes[s.node]
-			count := tape.child_count(w.doc, s.node, node)
+			count := write.tree_open_count(w, s.node, node)
 			if count < 0 {
 				w.err = write.Refused{s.node, .Partial}
 				return
@@ -205,32 +216,8 @@ put_tags :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, facts: []
 
 // Writes the head of major type `major` with argument `arg`, in as few bytes as hold it.
 @(private)
-put_head :: proc(out: ^write.Out, major: u8, arg: u64) #no_bounds_check {
-	p := write.room(out, 9)
-	m := major << 5
-	switch {
-	case arg < 24:
-		p[0] = m | u8(arg)
-		out.cursor += 1
-	case arg <= 0xFF:
-		p[0], p[1] = m | 24, u8(arg)
-		out.cursor += 2
-	case arg <= 0xFFFF:
-		p[0], p[1], p[2] = m | 25, u8(arg >> 8), u8(arg)
-		out.cursor += 3
-	case arg <= 0xFFFF_FFFF:
-		p[0] = m | 26
-		for i in 0 ..< 4 {
-			p[1 + i] = u8(arg >> uint(24 - 8 * i))
-		}
-		out.cursor += 5
-	case:
-		p[0] = m | 27
-		for i in 0 ..< 8 {
-			p[1 + i] = u8(arg >> uint(56 - 8 * i))
-		}
-		out.cursor += 9
-	}
+put_head :: #force_inline proc(out: ^write.Out, major: u8, arg: u64) #no_bounds_check {
+	out.cursor += cbor_put_head(write.room(out, 9), major, arg)
 }
 
 // Writes the scalar at node `at`. False with `w.err` set when it has no spelling or memory is refused.
@@ -437,31 +424,8 @@ put_bignum :: proc(out: ^write.Out, text: string) -> bool {
 
 // Writes `f` as the narrowest float that holds it: binary16, binary32 or binary64, and a NaN as `f97e00`.
 @(private)
-put_float :: proc(out: ^write.Out, f: f64) {
-	p := write.room(out, 9)
-	switch {
-	case f != f:
-		p[0], p[1], p[2] = 0xF9, 0x7E, 0x00
-		out.cursor += 3
-	case f64(f16(f)) == f:
-		h := transmute(u16)f16(f)
-		p[0], p[1], p[2] = 0xF9, u8(h >> 8), u8(h)
-		out.cursor += 3
-	case f64(f32(f)) == f:
-		s := transmute(u32)f32(f)
-		p[0] = 0xFA
-		for i in 0 ..< 4 {
-			p[1 + i] = u8(s >> uint(24 - 8 * i))
-		}
-		out.cursor += 5
-	case:
-		d := transmute(u64)f
-		p[0] = 0xFB
-		for i in 0 ..< 8 {
-			p[1 + i] = u8(d >> uint(56 - 8 * i))
-		}
-		out.cursor += 9
-	}
+put_float :: #force_inline proc(out: ^write.Out, f: f64) #no_bounds_check {
+	out.cursor += cbor_put_f64(write.room(out, 9), f)
 }
 
 // Whether `text` is an optional minus sign and digits alone.

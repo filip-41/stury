@@ -546,3 +546,162 @@ IDENT := [256]u8 {
 
 @(private)
 IDENT_START :: 1
+
+// Maximum hex digits fitting in `u64`, and maximum hex digits respelled to decimal (bounds quadratic limb conversion).
+@(private = "file")
+MAX_HEX_DIGITS_U64 :: 16
+@(private = "file")
+MAX_HEX_DIGITS :: 4096
+
+// Start of significant hex digits in `b` (past optional sign, `0x`, and leading zeros, retaining one digit if all zero), or -1.
+@(private = "file")
+hex5_digits_start :: proc "contextless" (b: []u8) -> int #no_bounds_check {
+	if len(b) == 0 {
+		return -1
+	}
+	prefix := 3 if b[0] == '+' || b[0] == '-' else 2
+	if len(b) <= prefix || b[prefix - 2] != '0' || b[prefix - 1] | 0x20 != 'x' {
+		return -1
+	}
+	at := prefix
+	for at + 1 < len(b) && b[at] == '0' {
+		at += 1
+	}
+	return at
+}
+
+// Buffer bytes required by `number5_text` to respell JSON5 number `t` as RFC 8259 decimal, or 0 if unspellable.
+@(private)
+number5_room :: proc "contextless" (src: []u8, t: tape.Node) -> int #no_bounds_check {
+	#partial switch Number_Spelling(t.spelling & tape.NUMBER_KIND) {
+	case .Json:
+		return int(t.n)
+	case .Decimal:
+		return int(t.n) + 2 if int(t.n) <= max(int) - 2 else 0
+	case .Hex:
+		b := src[t.lo:][:t.n]
+		at := hex5_digits_start(b)
+		if at < 0 {
+			return 0
+		}
+		digits := len(b) - at
+		if digits <= MAX_HEX_DIGITS_U64 {
+			return 24
+		}
+		if digits <= MAX_HEX_DIGITS {
+			return digits * 5 / 4 + 4
+		}
+	}
+	return 0
+}
+
+// Respells JSON5 number `t` (`+1`, `.5`, `5.`, `0x1F`, wide hex) into `buf` as an RFC 8259 number; false if unspellable.
+@(private, cold)
+number5_text :: #force_no_inline proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) #no_bounds_check {
+	b := src[t.lo:][:t.n]
+	#partial switch Number_Spelling(t.spelling & tape.NUMBER_KIND) {
+	case .Json:
+		return string(b), true
+	case .Decimal:
+		if len(b) == 0 || len(b) > max(int) - 2 || len(buf) < len(b) + 2 {
+			return "", false
+		}
+		return string(buf[:respell_decimal5(buf, b)]), true
+	case .Hex:
+		at := hex5_digits_start(b)
+		if at < 0 {
+			return "", false
+		}
+		digits := len(b) - at
+		if digits <= MAX_HEX_DIGITS_U64 {
+			if len(buf) < 24 {
+				return "", false
+			}
+			return hex5_u64_text(buf, b, at), true
+		}
+		if digits <= MAX_HEX_DIGITS && len(buf) >= digits * 5 / 4 + 4 {
+			return string(buf[:decimal_of_hex5(buf, b, at)]), true
+		}
+	}
+	return "", false
+}
+
+// Writes JSON5 decimal `b` (`+1`, `.5`, `5.`, `+.5e3`) as RFC 8259 decimal at `dst`. Invariant: `len(dst) >= len(b) + 2`.
+@(private = "file")
+respell_decimal5 :: proc "contextless" (dst, b: []u8) -> int #no_bounds_check {
+	n, i := 0, 0
+	if b[0] == '+' || b[0] == '-' {
+		if b[0] == '-' {
+			dst[0] = '-'
+			n = 1
+		}
+		i = 1
+	}
+	if i < len(b) && b[i] == '.' {
+		dst[n] = '0'
+		n += 1
+	}
+	for ; i < len(b); i += 1 {
+		dst[n] = b[i]
+		n += 1
+		if b[i] == '.' && (i + 1 == len(b) || b[i + 1] - '0' >= 10) {
+			dst[n] = '0'
+			n += 1
+		}
+	}
+	return n
+}
+
+// Formats hex integer `b[at:]` (<= 16 digits) into `dst`. Invariant: `len(dst) >= 24`, `at < len(b)`.
+@(private = "file")
+hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds_check {
+	v: u64
+	for c in b[at:] {
+		v = v << 4 | u64(spell.HEX_NIBBLE[c])
+	}
+	if b[0] == '-' && v != 0 {
+		dst[0] = '-'
+		return string(dst[:1 + spell.put_u64(&dst[1], v)])
+	}
+	return string(dst[:spell.put_u64(&dst[0], v)])
+}
+
+// Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst`. Invariant: `len(dst) >= (len(b) - at) * 5 / 4 + 4`.
+@(private = "file")
+decimal_of_hex5 :: proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
+	LIMB :: 1_000_000_000
+	limbs: [MAX_HEX_DIGITS / 7 + 2]u32 = ---
+	held := 1
+	limbs[0] = 0
+	for i := at; i < len(b); i += 1 {
+		carry := u64(spell.HEX_NIBBLE[b[i]])
+		for k in 0 ..< held {
+			v := u64(limbs[k]) * 16 + carry
+			limbs[k], carry = u32(v % LIMB), v / LIMB
+		}
+		if carry != 0 {
+			limbs[held] = u32(carry)
+			held += 1
+		}
+	}
+	n := 0
+	if b[0] == '-' && (held > 1 || limbs[0] != 0) {
+		dst[0] = '-'
+		n = 1
+	}
+	for k := held - 1; k >= 0; k -= 1 {
+		digits: [9]u8 = ---
+		v := limbs[k]
+		d := len(digits)
+		for {
+			d -= 1
+			digits[d] = '0' + u8(v % 10)
+			v /= 10
+			if v == 0 && (k == held - 1 || d == 0) {
+				break
+			}
+		}
+		n += copy(dst[n:], digits[d:])
+	}
+	return n
+}

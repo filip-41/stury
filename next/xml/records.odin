@@ -82,7 +82,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		r.err, r.at = tape.Bad_Option{"format"}, .Done
 	} else if framing == .Lines || framing == .Seq || framing == .Elements {
 		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if refused := build.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
+	} else if refused := tape.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
 		r.err, r.at = refused, .Done
 	} else if len(path) > 0 {
 		if !members_path_named(path) {
@@ -245,7 +245,7 @@ record_walk :: proc(r: ^tape.Records, lo: u64, $LAX: bool, h: ^$H, regs: ^hook.R
 			return member_walk((^Records)(r), h, regs, ctx, on)
 		}
 	}
-	walked.res, walked.tolerated = walk_document(r.src, lo, LAX, r.opts, build.read_depth(r.opts), build.read_steps(r.opts), h, regs, allocator, ctx, on)
+	walked.res, walked.tolerated = walk_document(r.src, lo, LAX, r.opts, tape.read_depth(r.opts), tape.read_steps(r.opts), h, regs, allocator, ctx, on)
 	walked.hi, walked.ok = u64(len(r.src)), true
 	r.pos = walked.hi
 	return
@@ -368,7 +368,7 @@ members_walk :: proc(r: ^Records) -> bool {
 			}
 		}
 		r.at = .Open
-		walk_init(&r.walk, r.opts, build.read_depth(r.opts), build.read_steps(r.opts))
+		walk_init(&r.walk, r.opts, tape.read_depth(r.opts), tape.read_steps(r.opts))
 	}
 	r.pause.members, r.pause.floor = u64(len(r.path)) + 1, 0
 	res, _ := members_resume(r, (^Walk(Member_Framer, true))(&r.walk), &h, &regs, &r.ctx, member_framer_hook)
@@ -535,7 +535,7 @@ members_resume :: proc(r: ^Records, w: ^Walk($H, true), h: ^H, regs: ^hook.Regs,
 		w.mute, w.skip_value, w.mute_end = 0, false, false
 	}
 	w.keep = 0
-	w.limit = min(build.read_depth(r.opts) + m, MAX_LEVELS)
+	w.limit = min(tape.read_depth(r.opts) + m, MAX_LEVELS)
 	w.depth = max(hook.held_depth(h, regs, min(w.limit, WALK_LEVELS) - m) + m, r.pause.depth)
 	end := raw_data(r.src)[len(r.src):]
 	if t := w.dtd; t != nil {

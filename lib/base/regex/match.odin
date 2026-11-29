@@ -63,12 +63,15 @@ step :: #force_inline proc(re: ^Regex, ins: Inst, s: string, pos: int) -> int {
 		return pos + w
 	case .Class:
 		cls := re.classes[ins.a]
+		if c := s[pos]; c < 0x80 {
+			return pos + 1 if has_bit(cls.ascii[:], int(c)) else -1
+		}
 		r, w := decode(s, pos)
-		if w == 1 && r >= 0x80 && !word_type(cls) {
+		if w == 1 && !word_type(cls) {
 			// A lone continuation byte, after an empty match: Oniguruma's bracket classes match it only negated.
 			return pos + 1 if cls.negated else -1
 		}
-		return pos + w if class_match(cls, r) else -1
+		return pos + w if class_match_slow(cls, r) else -1
 	case .Char_Fold:
 		r, w := decode(s, pos)
 		return pos + w if fold(r) == rune(ins.a) else -1

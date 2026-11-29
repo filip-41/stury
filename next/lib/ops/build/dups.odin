@@ -6,11 +6,11 @@ import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Applies a build's policy `dups` to the built `doc`, for the members of one object that share a key, kind and text.
-// `.Refuse` fails with `.Duplicate_Key` at the first byte of the first key read that repeats one of its object's,
-// which is a quoted key's opening quote. A key read first lies first in the text, but in a markup entity read at each
-// reference to it. `.First` and `.Last` keep one member of each key and remove the other members with their nodes and
-// facts. Any other policy keeps every member. On an error `doc` is destroyed.
+// Applies a build's policy `dups` to the built (non-`.Held`) `doc`, for the members of one object that share a key,
+// kind and text. `.Refuse` fails with `.Duplicate_Key` at the first byte of the first key read that repeats one of its
+// object's, which is a quoted key's opening quote. A key read first lies first in the text, but in a markup entity read
+// at each reference to it. `.First` and `.Last` keep one member of each key and remove the other members with their
+// nodes and facts. Any other policy keeps every member. On an error `doc` is destroyed.
 @(require_results)
 builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Rules) -> tape.Error {
 	if !dups_apply(doc, dups) {
@@ -25,26 +25,71 @@ builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Ru
 	return dups_end(doc, &r, refused, rules)
 }
 
-// The repeated keys of every object of `doc` under policy `dups`, kept in `r`.
+#assert(u8(tape.Kind.Plain) - u8(tape.Kind.String) == 1)
+
+// Hashes key token `t`, calling `tape.text_hash` directly for plain undecoded string/plain keys to avoid an indirect
+// `Format.key_hash` call per key.
+// `#no_bounds_check` invariant: `doc` is non-`.Held` and every key token satisfies `t.lo + u64(t.n) <= u64(len(doc.src))`.
 @(private)
+dup_key_hash :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Token) -> u32 #no_bounds_check {
+	if u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0 {
+		return tape.text_hash(doc.src[t.lo:][:t.n])
+	}
+	return doc.format.key_hash(doc.src, t)
+}
+
+// Scans one complete object `obj` at index `at` for repeated keys, using caller-owned stack `inline_buf` (which keeps
+// the trailing `repeats_in` call as a sibling tail call) for objects with up to `len(inline_buf)` keys before spilling
+// into `spill`.
+// `#no_bounds_check` invariant: `at + Node_Index(obj.n) <= Node_Index(len(doc.nodes))` and every key at `m` has a value
+// node at `node_after(doc, m) < Node_Index(len(doc.nodes))`.
+@(private)
+dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Node, dups: tape.Duplicates, inline_buf: []Hashed_Key, spill: ^[dynamic]Hashed_Key, r: ^Repeats) -> (refused: runtime.Allocator_Error) #no_bounds_check {
+	inline_n := 0
+	overflow := false
+	end := at + tape.Node_Index(obj.n)
+	for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
+		hk := Hashed_Key{dup_key_hash(doc, doc.nodes[m]), 0, m}
+		if !overflow && inline_n < len(inline_buf) {
+			inline_buf[inline_n] = hk
+			inline_n += 1
+			continue
+		}
+		if !overflow {
+			clear(spill)
+			if n, err := append(spill, ..inline_buf); err != nil || len(inline_buf) > 0 && n == 0 {
+				return err if err != nil else .Out_Of_Memory
+			}
+			overflow = true
+		}
+		try_append(spill, hk) or_return
+	}
+	return repeats_in(doc, spill[:] if overflow else inline_buf[:inline_n], dups, r)
+}
+
+// The repeated keys of every object of `doc` under policy `dups`, kept in `r`.
+@(private = "file")
 dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (refused: runtime.Allocator_Error) {
+	inline_scratch: [32]Hashed_Key = ---
 	keys: [dynamic]Hashed_Key
 	keys.allocator = doc.allocator
 	defer delete(keys)
-	for node, i in doc.nodes {
+	nodes := doc.nodes
+	limit := r.at
+	for node, i in nodes {
 		if node.kind != .Object {
 			continue
 		}
-		clear(&keys)
-		end := tape.Node_Index(i) + tape.Node_Index(node.n)
-		for k := tape.Node_Index(i) + 1; k < end; k = tape.node_after(doc, tape.node_after(doc, k)) {
-			if _, refused = append(&keys, Hashed_Key{doc.format.key_hash(doc.src, doc.nodes[k]), 0, k}); refused != nil {
-				return
-			}
+		if tape.Node_Index(i) >= limit {
+			break
 		}
-		if refused = repeats_in(doc, keys[:], dups, r); refused != nil {
+		if node.n <= 3 {
+			continue
+		}
+		if refused = dups_scan_object(doc, tape.Node_Index(i), node, dups, inline_scratch[:], &keys, r); refused != nil {
 			return
 		}
+		limit = r.at
 	}
 	return
 }
@@ -55,17 +100,28 @@ dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (r
 @(private)
 partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^tape.Rules) -> tape.Error {
 	count := int(builder_cursor(h, regs))
-	if count < 3 {
+	if count < 4 {
 		return fault
 	}
-	// A copy with a node past the stored ones, which is read when a member's value is missing.
-	nodes, merr := make([]tape.Node, count + 1, h.doc.allocator)
-	if merr != nil || len(nodes) < count + 1 || raw_data(nodes) == nil {
-		return fault
+	scratch := builder_scratch(h)
+	// Patch `h.doc.nodes` in place since `builder_end_error` destroys `h.doc` next; copy only when the room is full and
+	// ends in a dangling key whose missing value reads one past `count`.
+	nodes := h.doc.nodes[:count]
+	copied := count == len(h.doc.nodes) && nodes[count - 1].role == .Key
+	if copied {
+		merr: runtime.Allocator_Error
+		if nodes, merr = try_make(tape.Node, count + 1, scratch); merr != nil {
+			return fault
+		}
+		copy(nodes, h.doc.nodes[:count])
+		nodes[count] = {}
+	} else if count < len(h.doc.nodes) {
+		nodes = h.doc.nodes[:count + 1]
+		nodes[count] = {}
 	}
-	defer delete(nodes, h.doc.allocator)
-	copy(nodes, h.doc.nodes[:count])
-	nodes[count] = {}
+	defer if copied {
+		delete(nodes, scratch)
+	}
 	if open := int(regs.b >> 32); regs.c > 0 && open < count {
 		nodes[open].n = u32(count - open)
 	}
@@ -77,6 +133,7 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 	view := h.doc
 	view.nodes = nodes
 	view.facts = nil
+	view.allocator = scratch
 	r := Repeats{at = tape.NO_NODE}
 	if dups_scan(&view, .Refuse, &r) != nil || r.at == tape.NO_NODE {
 		return fault
@@ -98,8 +155,8 @@ dups_apply :: #force_inline proc "contextless" (doc: ^tape.Document, dups: tape.
 // `drops` has a bit per key node of each dropped member, and `dropped` says whether any is set.
 @(private)
 Repeats :: struct {
-	at:      tape.Node_Index,
 	drops:   []u64,
+	at:      tape.Node_Index,
 	dropped: bool,
 }
 
@@ -128,6 +185,7 @@ dups_end :: proc(doc: ^tape.Document, r: ^Repeats, refused: runtime.Allocator_Er
 // Marks the repeated keys among `keys`, which are in node order. Two keys are equal by the format's `key_hash` and
 // `same_keys`, as for the readers, and keys of different `object` are never equal. With more than `FEW_KEYS` keys they
 // are sorted by hash, object and node, and each is compared only within its run of one hash and object.
+// `#no_bounds_check` invariant: every non-`NO_NODE` entry in `keys` satisfies `node < Node_Index(len(doc.nodes))`.
 @(private)
 repeats_in :: proc(doc: ^tape.Document, keys: []Hashed_Key, dups: tape.Duplicates, r: ^Repeats) -> runtime.Allocator_Error #no_bounds_check {
 	sorted := len(keys) > FEW_KEYS
@@ -166,6 +224,9 @@ repeats_in :: proc(doc: ^tape.Document, keys: []Hashed_Key, dups: tape.Duplicate
 				case .Default, .All, .Group:
 				}
 				last, later.node = later.node, tape.NO_NODE
+				if dups == .Refuse {
+					break
+				}
 			}
 		}
 		run = past
@@ -188,10 +249,11 @@ Hashed_Key :: struct {
 
 // Sets the bit of key node `k` in `r.drops`, allocating the bitset on first use. A build in parts allocates it
 // beforehand, as its threads share it.
-@(private)
+@(private = "file")
 drop_mark :: proc(doc: ^tape.Document, r: ^Repeats, k: tape.Node_Index) -> runtime.Allocator_Error {
 	if r.drops == nil {
-		r.drops = make([]u64, (len(doc.nodes) + 63) / 64, doc.allocator) or_return
+		words := int((uint(len(doc.nodes)) + 63) / 64)
+		r.drops = try_make(u64, words, doc.allocator) or_return
 	}
 	intrinsics.atomic_or(&r.drops[k / 64], 1 << uint(k % 64))
 	r.dropped = true
@@ -200,106 +262,126 @@ drop_mark :: proc(doc: ^tape.Document, r: ^Repeats, k: tape.Node_Index) -> runti
 
 // Removes the members whose key nodes `drops` marks, with their values' subtrees and facts, moving the nodes past
 // them down and giving each container its new size and count.
-@(private)
-drop_members :: proc(doc: ^tape.Document, drops: []u64) -> runtime.Allocator_Error #no_bounds_check {
+// `#no_bounds_check` invariant: `drops` holds `(len(doc.nodes) + 63) / 64` words with bits set only on `.Key` nodes
+// inside open `.Object` containers (so `len(open) > 0` on drop), and every `f.node < Node_Index(len(doc.nodes))`.
+@(private = "file")
+drop_members :: proc(doc: ^tape.Document, drops: []u64) -> (err: runtime.Allocator_Error) #no_bounds_check {
 	nodes := doc.nodes
-	moved := make([]tape.Node_Index, len(nodes), doc.allocator) or_return
+	has_facts := len(doc.facts) > 0
+	moved: []tape.Node_Index
+	if has_facts {
+		moved = try_make(tape.Node_Index, len(nodes), doc.allocator, zero = false) or_return
+	}
 	defer delete(moved, doc.allocator)
 	open: [dynamic]Open_Moved
 	open.allocator = doc.allocator
 	defer delete(open)
+	counts: [dynamic]tape.Child_Count
+	counts.allocator = doc.allocator
+	defer if err != nil {
+		delete(counts)
+	}
 	w := 0
 	for i := 0; i < len(nodes); {
-		for len(open) > 0 && open[len(open) - 1].end == i {
-			close_moved(nodes, pop(&open), w)
+		for len(open) > 0 && int(open[len(open) - 1].end) == i {
+			close_moved(nodes, pop(&open), w, &counts) or_return
 		}
 		if drops[i / 64] & (1 << uint(i % 64)) != 0 {
 			past := int(tape.node_after(doc, tape.node_after(doc, tape.Node_Index(i))))
-			for j in i ..< past {
-				moved[j] = tape.NO_NODE
+			if has_facts {
+				for j in i ..< past {
+					moved[j] = tape.NO_NODE
+				}
 			}
 			open[len(open) - 1].dropped += 1
 			i = past
 			continue
 		}
-		moved[i] = tape.Node_Index(w)
+		if has_facts {
+			moved[i] = tape.Node_Index(w)
+		}
 		nodes[w] = nodes[i]
 		if nodes[i].kind > .Plain {
-			append(&open, Open_Moved{w, i + int(nodes[i].n), 0}) or_return
+			try_append(&open, Open_Moved{tape.Node_Index(w), tape.Node_Index(i) + tape.Node_Index(nodes[i].n), 0}) or_return
 		}
 		w += 1
 		i += 1
 	}
 	for len(open) > 0 {
-		close_moved(nodes, pop(&open), w)
+		close_moved(nodes, pop(&open), w, &counts) or_return
 	}
+	if len(counts) > 1 {
+		slice.sort_by(counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+	}
+	if len(counts) > 0 {
+		_, _ = shrink(&counts)
+	}
+	// Commit shrunk nodes and trim `.Mapped_Nodes` only after all fallible allocations succeed so an OOM error leaves
+	// `doc.nodes` at its original mapped length for `tape.destroy`.
+	orig_nodes := len(nodes)
 	doc.nodes = nodes[:w]
-	kept := 0
-	for f in doc.facts {
-		if node := moved[f.node]; node != tape.NO_NODE {
-			doc.facts[kept] = f
-			doc.facts[kept].node = node
-			kept += 1
+	if .Mapped_Nodes in doc.flags && w < orig_nodes {
+		doc.nodes = tape.nodes_trim_tail(doc.nodes, w, tape.nodes_mapped_bytes(orig_nodes))
+		if len(doc.nodes) == 0 {
+			doc.flags -= {.Mapped_Nodes}
 		}
 	}
-	doc.facts = doc.facts[:kept]
+	if has_facts {
+		kept := 0
+		dropped_kinds, kept_kinds: tape.Facts
+		for f in doc.facts {
+			if node := moved[f.node]; node != tape.NO_NODE {
+				doc.facts[kept] = f
+				doc.facts[kept].node = node
+				kept += 1
+				kept_kinds += {f.kind}
+			} else {
+				dropped_kinds += {f.kind}
+			}
+		}
+		doc.facts = doc.facts[:kept]
+		doc.present -= (dropped_kinds - kept_kinds)
+	}
 	delete(doc.counts, doc.allocator)
-	doc.counts = nil
-	counts := builder_counts(doc.nodes, doc.allocator) or_return
 	if len(counts) > 0 {
 		doc.counts = counts[:]
 	} else {
 		delete(counts)
+		doc.counts = nil
 	}
 	return nil
 }
 
 // A container open in `drop_members`.
-@(private)
+@(private = "file")
 Open_Moved :: struct {
-	at:      int, // its new index
-	end:     int, // index one past its old subtree
-	dropped: u16,
+	at:      tape.Node_Index, // its new index
+	end:     tape.Node_Index, // index one past its old subtree
+	dropped: u32,
 }
 
 // Sets the size of container `o`, which closes at the new index `w`, and its child count less the members dropped from
-// it. A count that had saturated is counted again from the nodes.
-@(private)
-close_moved :: proc(nodes: []tape.Node, o: Open_Moved, w: int) {
+// it. A count that had saturated is counted again from the nodes and appended to `counts` if it remains saturated.
+@(private = "file")
+close_moved :: proc(nodes: []tape.Node, o: Open_Moved, w: int, counts: ^[dynamic]tape.Child_Count) -> runtime.Allocator_Error {
 	node := &nodes[o.at]
-	node.n = u32(w - o.at)
+	node.n = u32(w - int(o.at))
 	if node.spelling & tape.MAX_CHILDREN < tape.MAX_CHILDREN {
-		node.spelling -= o.dropped
-	} else {
-		node.spelling = node.spelling &~ tape.MAX_CHILDREN | u16(min(child_count(nodes[o.at + 1:w]), u32(tape.MAX_CHILDREN)))
+		node.spelling -= u16(o.dropped)
+		return nil
 	}
-}
-
-// The full child counts of the containers in `nodes` whose `spelling` saturated at `MAX_CHILDREN`, in node order.
-@(private, cold)
-builder_counts :: proc(nodes: []tape.Node, allocator: runtime.Allocator) -> (counts: [dynamic]tape.Child_Count, err: runtime.Allocator_Error) #no_bounds_check {
-	counts.allocator = allocator
-	for i := 0; i < len(nodes); {
-		node := nodes[i]
-		if node.kind <= .Plain {
-			i += 1
-			continue
-		}
-		// A subtree of fewer nodes than `MAX_CHILDREN` holds no saturated container.
-		if node.n < u32(tape.MAX_CHILDREN) {
-			i += max(int(node.n), 1)
-			continue
-		}
-		if node.spelling & tape.MAX_CHILDREN == tape.MAX_CHILDREN {
-			append(&counts, tape.Child_Count{tape.Node_Index(i), child_count(nodes[i + 1:i + int(node.n)])}) or_return
-		}
-		i += 1
+	c := child_count(nodes[int(o.at) + 1:w])
+	node.spelling = node.spelling &~ tape.MAX_CHILDREN | u16(min(c, u32(tape.MAX_CHILDREN)))
+	if c >= u32(tape.MAX_CHILDREN) {
+		return try_append(counts, tape.Child_Count{o.at, c})
 	}
-	return
+	return nil
 }
 
 // The children among `nodes`, a container's descendants. A key is not a child.
-@(private)
+// `#no_bounds_check` invariant: `nodes` is a complete closed container's descendants slice (`child.n >= 1` and
+// `j + int(child.n) <= len(nodes)` for every child container).
+@(private = "file")
 child_count :: proc(nodes: []tape.Node) -> (count: u32) #no_bounds_check {
 	for j := 0; j < len(nodes); {
 		child := nodes[j]

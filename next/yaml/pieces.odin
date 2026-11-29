@@ -124,7 +124,7 @@ piece_read :: proc(
 			return 0, nil, false
 		}
 		s.started = true
-		s.steps = build.read_steps(opts)
+		s.steps = tape.read_steps(opts)
 		s.pos = 3 if (to >= 3 && text[0] == 0xef && text[1] == 0xbb && text[2] == 0xbf) else 0
 		s.scanned = s.pos
 	}

@@ -25,6 +25,6 @@ line_end_v3 :: #force_no_inline proc "contextless" (src: []u8, start: int, $S: S
 }
 
 @(private, enable_target_feature = kernel.FEATURES[.V3])
-read_chunk_v3 :: #force_no_inline proc "contextless" (src: []u8, c: ^Chunk, $S: Spec, p: Pass_Options, both: bool) {
-	read_chunk_in(src, c, S, p, both, .V3)
+read_chunk_v3 :: #force_no_inline proc "contextless" (src: []u8, c: ^Chunk, $S: Spec, p: Pass_Options, both: bool, $COUNT: bool) {
+	read_chunk_in(src, c, S, p, both, COUNT, .V3)
 }

@@ -2,6 +2,7 @@ package json
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -129,7 +130,7 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 	r.stack = &local[0]
 	r.stack[0].end = max(tape.Node_Index)
 	held := ROW_LEVELS
-	defer write.free_stack(r.stack, held, ROW_LEVELS, w.allocator)
+	defer hook.free_stack(r.stack, held, ROW_LEVELS, w.allocator)
 	width := WIDTH if WIDTH > 0 else l.width
 	r.width = width
 	when PRETTY {
@@ -149,7 +150,7 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 	defer delete(f.frames)
 	i := w.i
 	if facts {
-		f.row = write.fact_row(w, i)
+		f.row = fact_row(w, i)
 	} else {
 		f.row = max(tape.Node_Index)
 	}
@@ -160,7 +161,7 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 	}
 	for r.top > 0 && out.err == nil {
 		if facts {
-			f.row = write.fact_row(w, i)
+			f.row = fact_row(w, i)
 		}
 		if r.stack[r.top].end != i && i < stop && r.top <= line_at && l.pending == nil {
 			when PRETTY {
@@ -382,8 +383,11 @@ before_row :: #force_inline proc "contextless" (c: ^Rows($PRETTY), i: tape.Node_
 @(private, cold)
 rows_rare :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows($PRETTY), held: ^int, i: tape.Node_Index, $SPEC: Spec) -> bool #no_bounds_check {
 	t := w.nodes[i]
-	if t.kind >= .Array && r.top + 1 == held^ && !write.grow_stack(&r.stack, held, ROW_LEVELS, w.allocator, &w.err) {
-		return false
+	if t.kind >= .Array && r.top + 1 == held^ {
+		if aerr := hook.grow_stack(&r.stack, held, ROW_LEVELS, w.allocator); aerr != nil {
+			w.err = aerr
+			return false
+		}
 	}
 	if r.after == 2 {
 		write.put_byte(out, ',')
@@ -478,6 +482,36 @@ has_fact_kind :: proc "contextless" (facts: []tape.Fact, kinds: tape.Facts) -> b
 	return false
 }
 
+// The step of value `at`, as `tree_next` gives it, for the rows route's facts path. `first` is whether the value is
+// the first of its container, `key` its member's key or `NO_NODE`. Invariant: `at` is a valid index in `w.doc.nodes`.
+@(private = "file", require_results)
+value_step :: proc "contextless" (w: ^write.Tree, at, key: tape.Node_Index, depth: int, first: bool) -> write.Step #no_bounds_check {
+	lo := write.node_facts(w, at)
+	return {facts = w.facts[lo:w.fact], node = at, key = key, depth = depth, kind = .Scalar if w.nodes[at].kind < .Array else .Open, first = first}
+}
+
+// The first row from `i` of a walk by rows whose value holds facts, a member's row being its key's, else the largest
+// index. Facts on a key are no step's, and are dropped as the facts before a value are.
+// Invariant: `0 <= w.fact <= len(w.facts)`, every fact node `< w.end` is in `w.doc.nodes`, and object keys occupy 1 node.
+@(private = "file", require_results)
+fact_row :: proc "contextless" (w: ^write.Tree, i: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
+	for w.fact < len(w.facts) {
+		at := w.facts[w.fact].node
+		if at >= w.end {
+			break
+		}
+		if w.nodes[at].role != .Key {
+			row := at - 1 if at > i && w.nodes[at - 1].role == .Key else at
+			if row >= i {
+				return row
+			}
+		}
+		w.dropped += {w.facts[w.fact].kind} & w.holds
+		w.fact += 1
+	}
+	return max(tape.Node_Index)
+}
+
 // Writes row `i`, and a member's value with its key, and returns the row after. A row that holds facts, or that follows
 // a value whose comments are owed, takes the facts path.
 @(private)
@@ -512,11 +546,14 @@ rows_fact_value_as :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, r: ^Rows
 			w.err = write.Refused{at, .Partial}
 			return i, false
 		}
-		if r.top + 1 == held^ && !write.grow_stack(&r.stack, held, ROW_LEVELS, w.allocator, &w.err) {
-			return i, false
+		if r.top + 1 == held^ {
+			if aerr := hook.grow_stack(&r.stack, held, ROW_LEVELS, w.allocator); aerr != nil {
+				w.err = aerr
+				return i, false
+			}
 		}
 	}
-	s := write.value_step(w, at, key, r.top, r.after != 2)
+	s := value_step(w, at, key, r.top, r.after != 2)
 	l.line_value, l.wrote = r.after == 2, r.top > 0 || r.after != 0
 	if !rows_fact_step(out, w, l, s, T, PRETTY) {
 		return i, false

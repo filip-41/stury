@@ -1,6 +1,7 @@
 package dsv
 
 import "base:runtime"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -30,7 +31,7 @@ table_ext :: proc(allocator: runtime.Allocator, keys: []tape.Token, wide: int) -
 	slots_at := table_at + size_of(tape.Table)
 	size := slots_at + slots_len * size_of(u32)
 	raw, aerr := runtime.mem_alloc(size, align_of(tape.Doc_Ext), allocator)
-	if err = build.took(aerr, raw_data(raw), size); err != nil {
+	if err = hook.took(aerr, raw_data(raw), size); err != nil {
 		return
 	}
 	ext = (^tape.Doc_Ext)(raw_data(raw))
@@ -145,7 +146,7 @@ repeat_fault :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime
 header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator) -> (at: u64, found: bool, err: runtime.Allocator_Error) {
 	n := slots_for(len(keys))
 	slots, e := make([]u32, n, allocator)
-	if err = build.took(e, raw_data(slots), n); err != nil {
+	if err = hook.took(e, raw_data(slots), n); err != nil {
 		return
 	}
 	defer delete(slots, allocator)

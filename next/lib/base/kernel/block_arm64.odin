@@ -74,6 +74,16 @@ last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return (63 - u64(intrinsics.count_leading_zeros(narrow16(m)))) >> 2
 }
 
+// Packs 16 lane masks (0x00 or 0xFF) into a u16 bitmask via three rounds of NEON pairwise adds.
+@(private)
+pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
+	w := V{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+	v := simd.min(m, w)
+	a := addp(v, v)
+	b := addp(a, a)
+	return (transmute([8]u16)addp(b, b))[0]
+}
+
 // Opaque NEON pairwise add: `simd.pairwise_add` lets LLVM rewrite `pack`'s last round into xtn/uzp2/add,
 // slowing `index_byte`.
 @(private = "file", default_calling_convention = "none")

@@ -2,6 +2,7 @@ package tape
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 // Scalar readers over parsed nodes and source spans (zero-copy when unescaped, caller-buffered on decode).
@@ -109,9 +110,8 @@ node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allo
 	heap: []u8
 	if need > len(stack) {
 		err: runtime.Allocator_Error
-		heap, err = runtime.mem_alloc_non_zeroed(need, 1, allocator)
-		if err != nil || len(heap) < need || raw_data(heap) == nil {
-			runtime.mem_free_bytes(heap, allocator)
+		heap, err = alloc_exact(need, 1, allocator)
+		if err != nil {
 			return "", false
 		}
 		buf = heap
@@ -132,9 +132,8 @@ node_text_read :: proc(f: ^Format, src: []u8, t: Node, allocator := context.allo
 		}
 		return string(heap[:len(text)]), true
 	}
-	out, err := runtime.mem_alloc_non_zeroed(len(text), 1, allocator)
-	if err != nil || len(out) < len(text) || raw_data(out) == nil {
-		runtime.mem_free_bytes(out, allocator)
+	out, err := alloc_exact(len(text), 1, allocator)
+	if err != nil {
 		return "", false
 	}
 	copy(out, text)
@@ -370,19 +369,7 @@ text_is_ascii :: proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) 
 		return true, true
 	}
 	s := node_text_token(doc, t, buf) or_return
-	p, n := raw_data(s), len(s)
-	i := 0
-	for ; n - i >= 8; i += 8 {
-		if intrinsics.unaligned_load((^u64)(p[i:])) & 0x8080808080808080 != 0 {
-			return false, true
-		}
-	}
-	for ; i < n; i += 1 {
-		if p[i] >= 0x80 {
-			return false, true
-		}
-	}
-	return true, true
+	return kernel.is_ascii_slice(transmute([]u8)s), true
 }
 
 // The string value of the markup element whose value is node `at` of `doc`: the text of each of the scalars in its
@@ -429,9 +416,8 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 	if size == 0 {
 		return "", true
 	}
-	buf, err := runtime.mem_alloc_non_zeroed(int(size), 1, allocator)
-	if err != nil || len(buf) < int(size) || raw_data(buf) == nil {
-		runtime.mem_free_bytes(buf, allocator)
+	buf, err := alloc_exact(int(size), 1, allocator)
+	if err != nil {
 		return "", false
 	}
 	w := 0

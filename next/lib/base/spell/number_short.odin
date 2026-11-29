@@ -82,18 +82,17 @@ integer_short :: #force_inline proc "contextless" (src: []u8, lo, hi: u64) -> (v
 		return
 	}
 	// Each byte less `0` is a digit when it and it plus 6 keep their high nibble clear.
-	ZEROS :: 0x3030_3030_3030_3030
 	mag: u64
 	if m <= 8 {
-		x := (kernel.load8(base[p:]) ~ ZEROS) << (8 * (8 - m))
-		if ((x + 0x0606_0606_0606_0606) | x) & 0xF0F0_F0F0_F0F0_F0F0 != 0 {
+		x := (kernel.load8(base[p:]) ~ ZEROS8) << (8 * (8 - m))
+		if ((x + SIXES8) | x) & HIGH_NIBBLES8 != 0 {
 			return
 		}
 		mag = digits8_nibbles(x)
 	} else {
-		x := (kernel.load8(base[p:]) ~ ZEROS) << (8 * (16 - m))
-		y := kernel.load8(base[p + m - 8:]) ~ ZEROS
-		if ((x + 0x0606_0606_0606_0606) | x | (y + 0x0606_0606_0606_0606) | y) & 0xF0F0_F0F0_F0F0_F0F0 != 0 {
+		x := (kernel.load8(base[p:]) ~ ZEROS8) << (8 * (16 - m))
+		y := kernel.load8(base[p + m - 8:]) ~ ZEROS8
+		if ((x + SIXES8) | x | (y + SIXES8) | y) & HIGH_NIBBLES8 != 0 {
 			return
 		}
 		mag = digits8_nibbles(x) * 100_000_000 + digits8_nibbles(y)
@@ -117,7 +116,6 @@ float_short :: #force_inline proc "contextless" (src: []u8, lo, hi: u64) -> (v: 
 	if m - 1 >= 16 || p + 16 > u64(len(src)) {
 		return
 	}
-	ZEROS :: 0x3030_3030_3030_3030
 	w := kernel.load8(base[p:])
 	dots := w ~ 0x2E2E_2E2E_2E2E_2E2E
 	// The place of the first point in the first word, 8 for none.
@@ -127,9 +125,9 @@ float_short :: #force_inline proc "contextless" (src: []u8, lo, hi: u64) -> (v: 
 	if point == 0 || point == 8 && m > 8 || frac > 8 || point + frac > 15 || point < m && frac == 0 || point > 1 && base[p] == '0' {
 		return
 	}
-	x := (w ~ ZEROS) << (8 * (8 - point))
-	y := (kernel.load8(base[p + point + 1:]) ~ ZEROS) << (8 * (8 - frac)) if frac > 0 else 0
-	if ((x + 0x0606_0606_0606_0606) | x | (y + 0x0606_0606_0606_0606) | y) & 0xF0F0_F0F0_F0F0_F0F0 != 0 {
+	x := (w ~ ZEROS8) << (8 * (8 - point))
+	y := (kernel.load8(base[p + point + 1:]) ~ ZEROS8) << (8 * (8 - frac)) if frac > 0 else 0
+	if ((x + SIXES8) | x | (y + SIXES8) | y) & HIGH_NIBBLES8 != 0 {
 		return
 	}
 	v = f64(digits8_nibbles(x) * POW10_U64[frac] + digits8_nibbles(y)) / POW10_F64[frac]
@@ -169,7 +167,7 @@ short_pad :: #force_inline proc "contextless" (w: u64, k: u64) -> u64 {
 		return w
 	}
 	keep := u64(1) << (8 * k) - 1
-	return w & keep | 0x3030_3030_3030_3030 &~ keep
+	return w & keep | ZEROS8 &~ keep
 }
 
 // The place of the first byte of the 16 in `w0` and `w1` that is no digit, 16 for none. A byte past the first such one

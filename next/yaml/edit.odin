@@ -111,7 +111,7 @@ commit :: proc(
 	if verr == nil && need_full { verr = validate(out, resolved, val_opts, allocator) }
 	if verr != nil {
 		delete(out, allocator); delete(recs, allocator); delete(rew, allocator)
-		return {}, convert_tape_error(verr)
+		return {}, edit.convert_tape_error(verr)
 	}
 	return Commit_Result{bytes = out, dropped = cx.dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
 }
@@ -206,18 +206,6 @@ yaml_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator
 yaml_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
 	yc := (^Yaml_Edit_Ctx)(data)
 	return validate(src, yc.spec, {budget = {depth = yc.depth}, format = yc.yaml_opts}, allocator)
-}
-
-@(private = "file")
-convert_tape_error :: proc "contextless" (err: tape.Error) -> Edit_Error {
-	switch e in err {
-	case tape.Fault:             return e
-	case tape.Exceeded:          return e
-	case tape.Bad_Option:        return e
-	case runtime.Allocator_Error: return e
-	case tape.Piece_Gap:         return edit.refuse(.Invalid_Result, "unexpected piece gap")
-	}
-	return nil
 }
 
 @(private = "file")
@@ -406,8 +394,8 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 		for j := obj + 1; j < end; {
 			k := j
 			v := k + 1
-			tk := edit.decode_node_text_tmp(rdoc, tape.Node_Index(k), cx.a).text
-			cloned := string(slice.clone(transmute([]u8)tk, cx.a) or_return)
+			tk_tmp := edit.decode_node_text_tmp(rdoc, tape.Node_Index(k), cx.a) or_return
+			cloned := string(slice.clone(transmute([]u8)tk_tmp.text, cx.a) or_return)
 			if _, merr := map_insert(skeys, cloned, struct{}{}); merr != nil { return merr }
 			j = v + subtree_len(rdoc, tape.Node_Index(v))
 		}
@@ -720,7 +708,8 @@ mark_frozen :: proc(cx: ^Cx) -> Edit_Error {
 				del_set := make(map[string]struct{}, len(d.deleted_keys), cx.a) or_return
 				for dk in d.deleted_keys { if _, merr := map_insert(&del_set, dk, struct{}{}); merr != nil { return merr } }
 				for it in items {
-					if edit.decode_node_text_tmp(doc, tape.Node_Index(it.key), cx.a).text in del_set { gone[it.value] = true }
+					tk_tmp := edit.decode_node_text_tmp(doc, tape.Node_Index(it.key), cx.a) or_return
+					if tk_tmp.text in del_set { gone[it.value] = true }
 				}
 			} else if nodes[bc].kind == .Array {
 				for di in d.deleted_indices { if int(di) < len(items) { gone[items[di].value] = true } }
@@ -858,7 +847,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				if n.state == .Replaced {
 					before_len := len(cx.splices)
 					apply_replace(cx, h, n) or_return
-					for i in before_len ..< len(cx.splices) { cx.splices[i].rewritten = true }
+					for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 				} else {
 					apply_merge_mapping(cx, h, n, u32(bn), &stack) or_return
 				}
@@ -908,7 +897,8 @@ has_edited_duplicate_key :: proc(cx: ^Cx, n: ^edit.Edit_Node) -> (has_dup: bool,
 		for r in n.delta.renamed_members { if _, merr := map_insert(&edited_keys, r.old_key, struct{}{}); merr != nil { return false, merr } }
 	}
 	for it in items_of(cx, u32(n.base)) or_return {
-		tk := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text
+		tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+		tk := tk_tmp.text
 		is_ed := n.state == .Container_Delta || (tk in edited_keys)
 		if !is_ed {
 			if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
@@ -1288,8 +1278,8 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 	defer tape.destroy_document(&doc)
 	if berr != nil { return t, nil }
 	if root := doc.nodes[tape.ROOT]; root.kind == .String && len(doc.facts) == 0 {
-		tk := edit.decode_node_text_tmp(&doc, tape.ROOT, cx.a).text
-		if spelled, ok := spell_scalar_bytes(tk, Place{flow = true}, cx.a); ok { return spelled, nil }
+		tk_tmp := edit.decode_node_text_tmp(&doc, tape.ROOT, cx.a) or_return
+		if spelled, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = true}, cx.a); ok { return spelled, nil }
 	}
 	text, _, werr := write(&doc, cx.spec, {format = cx.yaml_opts}, cx.a)
 	if werr != nil { return t, nil }
@@ -1493,7 +1483,8 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 		del_keys := make(map[string]struct{}, len(d.deleted_keys), cx.a) or_return
 		for dk in d.deleted_keys { if _, merr := map_insert(&del_keys, dk, struct{}{}); merr != nil { return merr } }
 		for it, idx in items {
-			if edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text in del_keys { removed[idx] = true }
+			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+			if tk_tmp.text in del_keys { removed[idx] = true }
 		}
 	} else if !is_obj {
 		for di in d.deleted_indices { if int(di) < len(items) { removed[di] = true } }
@@ -1514,7 +1505,8 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 			continue
 		}
 		if len(renames) > 0 {
-			if new_k, has_ren := renames[edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text]; has_ren {
+			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+			if new_k, has_ren := renames[tk_tmp.text]; has_ren {
 				set_key(cx, it.key, new_k) or_return
 			}
 		}
@@ -1528,8 +1520,8 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 	if !has_del && ins_count == 0 && !has_order { return nil }
 
 	if has_order {
-		edit.validate_order(d.order, removed, ins_count, cx.a) or_return
-		plan_anchor_reorder(cx, c, items, removed, d.order) or_return
+		edit.validate_order(d.order[:], removed, ins_count, cx.a) or_return
+		plan_anchor_reorder(cx, c, items, removed, d.order[:]) or_return
 	}
 
 	if .Bracket in cx.flags[c] { return regroup_flow(cx, h, n, c, items, removed, d, has_order) }
@@ -1827,8 +1819,8 @@ unshare_anchor :: proc(cx: ^Cx, a: u32) -> Edit_Error {
 			place_merge_alias(cx, ma, t, sh) or_return
 		}
 		for i in before_len ..< len(cx.splices) {
-			cx.splices[i].rewritten = true
-			cx.splices[i].subtree_only = false
+			cx.splices[i].flags += {.Rewritten}
+			cx.splices[i].flags -= {.Subtree_Only}
 		}
 	}
 
@@ -1858,7 +1850,7 @@ strip_anchor_fact :: proc(cx: ^Cx, v: u32, f: tape.Fact) -> Edit_Error {
 		colon := colon_after(src, cx.hi[v - 1])
 		if edit.line_start(src, f.lo) == edit.line_start(src, colon) {
 			add_splice(cx, lead_end(src, f.lo), f.lo + u64(f.n), nil, f.node, false) or_return
-			for i in before_len ..< len(cx.splices) { cx.splices[i].rewritten = true }
+			for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 			return nil
 		}
 	}
@@ -1869,7 +1861,7 @@ strip_anchor_fact :: proc(cx: ^Cx, v: u32, f: tape.Fact) -> Edit_Error {
 	} else {
 		cut_line_or_inline(cx, f.node, f.lo, hi) or_return
 	}
-	for i in before_len ..< len(cx.splices) { cx.splices[i].rewritten = true }
+	for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 	return nil
 }
 
@@ -1939,8 +1931,11 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 			for dk in d.deleted_keys {
 				if dk in mi.source_keys { need_expand = true; break }
 				for it in items {
-					if .Merged_Member in cx.flags[it.value] && edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text == dk {
-						need_expand = true; break
+					if .Merged_Member in cx.flags[it.value] {
+						tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+						if tk_tmp.text == dk {
+							need_expand = true; break
+						}
 					}
 				}
 				if need_expand { break }
@@ -1952,8 +1947,11 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 			for r in d.renamed_members {
 				if r.old_key in mi.source_keys { need_expand = true; break }
 				for it in items {
-					if .Merged_Member in cx.flags[it.value] && edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text == r.old_key {
-						need_expand = true; break
+					if .Merged_Member in cx.flags[it.value] {
+						tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+						if tk_tmp.text == r.old_key {
+							need_expand = true; break
+						}
 					}
 				}
 				if need_expand { break }
@@ -1992,7 +1990,8 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 			if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
 				if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits {
 					mark_dead_subtree(cx, it.value)
-					k_name := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text
+					tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+					k_name := tk_tmp.text
 					vt: []u8
 					if cn.state == .Replaced && cn.val.kind == .Raw {
 						vt = transmute([]u8)cn.val.text
@@ -2019,7 +2018,8 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 			j += 1
 		}
 		if len(renames) > 0 {
-			if new_k, has_ren := renames[edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a).text]; has_ren {
+			tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(it.key), cx.a) or_return
+			if new_k, has_ren := renames[tk_tmp.text]; has_ren {
 				set_key(cx, it.key, new_k) or_return
 			}
 		}
@@ -2072,7 +2072,7 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 		}
 		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false) or_return
 	}
-	for i in before_len ..< len(cx.splices) { cx.splices[i].rewritten = true }
+	for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 	return nil
 }
 
@@ -2531,7 +2531,7 @@ scan_hash_comment :: proc "contextless" (src: []u8, lo, hi: u64) -> i64 #no_boun
 emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit_Error {
 	if _, merr := map_insert(&cx.reflowed, c, struct{}{}); merr != nil { return merr }
 	mark_dead_subtree(cx, c)
-	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, {dedup_keys = true, include_root_comments = (c == u32(tape.ROOT))}, cx.a) or_return
+	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, {flags = {.Dedup_Keys, .Include_Root_Comments} if (c == u32(tape.ROOT)) else {.Dedup_Keys}}, cx.a) or_return
 	defer tape.destroy_document(&tmp_doc)
 
 	step_ind := u8(0) if keep_flow else (u8(cx.opts.indent) if cx.opts.indent > 0 else 2)
@@ -2540,15 +2540,15 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 	cx.dropped += dropped
 
 	if c == u32(tape.ROOT) && cx.parent[c] == NIL {
-		append(&cx.splices, edit.Splice{lo = 0, hi = u64(len(cx.src)), text = encoded, seq = len(cx.splices), base_node = tape.ROOT, rewritten = true, full_rewalk = true}) or_return
+		edit.push_splice(&cx.splices, 0, u64(len(cx.src)), encoded, tape.ROOT, full_rewalk = true, rewritten = true) or_return
 		return nil
 	}
 	t := trim_break(encoded)
 	before_len := len(cx.splices)
 	place(cx, c, t, shape_text(cx, t), false) or_return
 	for i in before_len ..< len(cx.splices) {
-		cx.splices[i].rewritten = true
-		cx.splices[i].subtree_only = false
+		cx.splices[i].flags += {.Rewritten}
+		cx.splices[i].flags -= {.Subtree_Only}
 	}
 	return nil
 }
@@ -2556,14 +2556,14 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 @(private = "file")
 reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
 	if cx.ov.root == edit.NO_HANDLE { return {}, edit.refuse(.Layout_Reflow_Needed, "cannot reflow empty overlay") }
-	tmp_doc := edit.materialize_subtree(cx.ov, cx.ov.root, tape.ROOT, {dedup_keys = true, include_root_comments = true}, cx.a) or_return
+	tmp_doc := edit.materialize_subtree(cx.ov, cx.ov.root, tape.ROOT, {flags = {.Dedup_Keys, .Include_Root_Comments}}, cx.a) or_return
 	defer tape.destroy_document(&tmp_doc)
 	step_ind := u8(cx.opts.indent) if cx.opts.indent > 0 else 2
 	encoded, dropped, werr := write(&tmp_doc, cx.spec, {indent = step_ind, format = cx.yaml_opts}, allocator)
 	if werr != nil { return {}, convert_write_error(werr) }
 	if verr := validate(encoded, cx.spec, {budget = {depth = edit_depth_budget(cx.ov)}, format = cx.yaml_opts}, allocator); verr != nil {
 		delete(encoded, allocator)
-		return {}, convert_tape_error(verr)
+		return {}, edit.convert_tape_error(verr)
 	}
 	rew, rerr := make([]edit.Byte_Range, 1, allocator)
 	if rerr != nil { delete(encoded, allocator); return {}, rerr }
@@ -2591,9 +2591,9 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				return emit_yaml_reflow(cx, h, v)
 			}
 			if cx.doc.nodes[v].kind == .String || cx.doc.nodes[v].kind == .Plain {
-				tk := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a).text
+				tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
 				step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
-				if b := spell_styled_scalar(tk, fo.values[0], step_ind, cx.a) or_return; b != nil {
+				if b := spell_styled_scalar(tk_tmp.text, fo.values[0], step_ind, cx.a) or_return; b != nil {
 					tb := trim_break(b)
 					place(cx, v, tb, shape_text(cx, tb), false) or_return
 				}
@@ -2751,7 +2751,7 @@ cut_line_or_inline :: proc(cx: ^Cx, node: tape.Node_Index, lo, hi: u64) -> Edit_
 
 @(private = "file")
 add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index, subtree_only: bool) -> Edit_Error {
-	append(&cx.splices, edit.Splice{lo = lo, hi = hi, text = text, seq = len(cx.splices), base_node = base_node, subtree_only = subtree_only}) or_return
+	edit.push_splice(&cx.splices, lo, hi, text, base_node, subtree_only = subtree_only) or_return
 	return nil
 }
 

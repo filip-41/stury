@@ -10,9 +10,11 @@ import "stury:lib/core/tape"
 // whole waits, and the next window takes it again from where it started, so a step's bytes are read once a window holds
 // them.
 
-// The containers a framing holds in place. More are held in memory `frame_init` takes from the context's allocator.
+// The containers a framing holds in place. More are held in memory `frame_init` and `frame_pass_cut` take from `Frame.allocator`.
 @(private)
 FRAME_ROOM :: 8
+
+#assert(FRAME_ROOM > 0)
 
 // What the framing holds of each container it is in, the first field of a format's own.
 Frame_Level :: struct {
@@ -23,6 +25,8 @@ Frame_Level :: struct {
 	// again only the child it cuts.
 	passing: bool,
 }
+
+#assert(size_of(Frame_Level) == 16)
 
 // What a step of a format's grammar gives.
 Frame_Step :: enum u8 {
@@ -44,21 +48,25 @@ Frame_Stage :: enum u8 {
 
 // The framing of a format whose containers hold `L`.
 Frame :: struct($L: typeid) {
-	room:      [FRAME_ROOM]L,
 	more:      []L, // the containers past the room
-	allocator: runtime.Allocator, // what `more` is in
 	from:      u64, // where the step of the last record given started
 	depth:     int, // the containers open
 	stage:     Frame_Stage,
 	record:    bool, // the last step gave the record at `from`
 	given:     bool, // a record was given
 	pending:   bool, // under `.Last`, the value the path reached last is no container of the framing's kind
+	room:      [FRAME_ROOM]L,
+	allocator: runtime.Allocator, // what `more` is in
 }
 
-// Readies `f` for the records at `path`, taking memory from the context's allocator for a path past `FRAME_ROOM`
-// steps, and in a text in pieces for the containers of a value a window cuts past the room, which `frame_free` frees.
-frame_init :: proc(f: ^Frame($L), path: []tape.Step) -> runtime.Allocator_Error {
-	f.allocator = context.allocator
+// Readies `f` for the records at `path`, taking memory from `allocator` for a path past `FRAME_ROOM` steps,
+// and in a text in pieces for the containers of a value a window cuts past the room, which `frame_free` frees.
+@(require_results)
+frame_init :: #force_inline proc(f: ^Frame($L), path: []tape.Step, allocator := context.allocator) -> runtime.Allocator_Error {
+	f.allocator = allocator
+	if len(path) < FRAME_ROOM {
+		return nil
+	}
 	return frame_room(f, len(path))
 }
 
@@ -70,20 +78,30 @@ frame_free :: proc(f: ^Frame($L)) {
 }
 
 // The container `k` levels deep, the root's at 0, the records' at `len(path)`.
+// Precondition: `0 <= k < held`, where `held` is `len(f.more)` when non-nil else `FRAME_ROOM`.
+@(require_results)
 frame_level :: #force_inline proc "contextless" (f: ^Frame($L), k: int) -> ^L {
 	return &f.more[k] if f.more != nil else &f.room[k]
 }
 
 // Readies the room of `f` for a container `k` levels deep.
-@(private)
-frame_room :: proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
+@(private, cold, require_results)
+frame_room :: #force_no_inline proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
+	MAX_LEVELS :: max(int) / max(size_of(L), 1)
+	if k < 0 || k >= MAX_LEVELS {
+		return .Out_Of_Memory
+	}
 	held := len(f.more) if f.more != nil else FRAME_ROOM
 	if k < held {
 		return nil
 	}
-	more := make([]L, max(2 * held, k + 1), f.allocator) or_return
+	doubled := held * 2 if held <= MAX_LEVELS / 2 else MAX_LEVELS
+	want := max(doubled, k + 1)
+	more := try_make(L, want, f.allocator) or_return
 	copy(more, f.more if f.more != nil else f.room[:])
-	delete(f.more, f.allocator)
+	if f.more != nil {
+		delete(f.more, f.allocator)
+	}
 	f.more = more
 	return nil
 }
@@ -92,8 +110,8 @@ frame_room :: proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
 // `r.key`. False once the records have ended, with `r.err` saying why, nil at the text's end, or in a text in pieces
 // once the window holds no more. The value the path reaches holds the records when it is a container of the
 // framing's kind, and the path's steps take members under the read's policy as `Records.path` says. A text with no
-// such value holds no records and is judged to its end, and a value of another kind ends the records with the refusal
-// `records_path_refused` names. Every value off the path is judged, as `validate` judges it, each within `Budget`
+// such value holds no records and is judged to its end, and a value of another kind ends the records with
+// `tape.Bad_Option{"framing"}`. Every value off the path is judged, as `validate` judges it, each within `Budget`
 // with memory from `allocator`, and in a text in pieces a container off the path that the window cuts is passed a
 // child at a time, as a container of the path is.
 //
@@ -104,6 +122,7 @@ frame_room :: proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
 // `.Done` at its end. A step that gives `.Done` or `.End` moves `pos` past what it read, but `child`, which leaves it.
 // The child of the records' container that `child` reads stays unread in `lv` until the record's walk moves `pos` past
 // it, as a record the window cuts is read again whole in the next.
+@(require_results)
 frame_path :: #force_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Rules, allocator: runtime.Allocator, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, $child: proc(r: ^R, lv: ^L, object: bool) -> (u64, Frame_Step), $pass: proc(r: ^R, outer: ^L, depth: u64, allocator: runtime.Allocator) -> Frame_Step, $tail: proc(r: ^R) -> Frame_Step) -> (lo: u64, ok: bool) {
 	for r.at != .Done {
 		if f.stage != .Records {
@@ -122,7 +141,9 @@ frame_path :: #force_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, ru
 			return at, true
 		}
 		if s != .End {
-			frame_stepped(r, s)
+			if s != .Wait {
+				r.at = .Done
+			}
 			return
 		}
 		r.pos = at
@@ -134,8 +155,8 @@ frame_path :: #force_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, ru
 
 // The steps of `frame_path` outside the records' container, up to it. False once the records have ended, or in a text
 // in pieces once the window holds no more.
-@(private)
-frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Rules, allocator: runtime.Allocator, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, $child: proc(r: ^R, lv: ^L, object: bool) -> (u64, Frame_Step), $pass: proc(r: ^R, outer: ^L, depth: u64, allocator: runtime.Allocator) -> Frame_Step, $tail: proc(r: ^R) -> Frame_Step) -> bool {
+@(private, cold, require_results)
+frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Rules, allocator: runtime.Allocator, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, $child: proc(r: ^R, lv: ^L, object: bool) -> (u64, Frame_Step), $pass: proc(r: ^R, outer: ^L, depth: u64, allocator: runtime.Allocator) -> Frame_Step, $tail: proc(r: ^R) -> Frame_Step) -> bool {
 	if r.at == .Start {
 		r.at = .Open
 	}
@@ -159,7 +180,7 @@ frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Ru
 				f.stage = .Child
 			case .Other:
 				s := pass(r, outer, u64(k), allocator)
-				if s == .Wait && k > 0 && (k < last || dups == .Last) {
+				if s == .Wait && (k < last || k == 0 || dups == .Last) {
 					// The path does not reach this value, or under `.Last` a later member of its key may take its place.
 					frame_pass_cut(r, f, k, open, !lv.object) or_return
 					f.pending = f.pending || k == last
@@ -168,7 +189,7 @@ frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Ru
 				frame_stepped(r, s) or_return
 				if k == last {
 					if dups != .Last {
-						records_stop(r, records_kind_refusal())
+						records_stop(r, tape.Bad_Option{"framing"})
 						return false
 					}
 					f.pending = true
@@ -183,7 +204,7 @@ frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Ru
 		case .Child:
 			lv := frame_level(f, k - 1)
 			at, s := child(r, lv, lv.object)
-			#partial switch s {
+			switch s {
 			case .Done:
 				lv.passed += 1
 				r.pos = at
@@ -196,8 +217,10 @@ frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Ru
 				r.pos = at
 				f.depth -= 1
 				frame_up(r, f) or_return
-			case:
-				frame_stepped(r, s)
+			case .Wait:
+				return false
+			case .Other, .Fault:
+				r.at = .Done
 				return false
 			}
 		case .Pass:
@@ -221,22 +244,31 @@ frame_steps :: proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, rules: ^tape.Ru
 // Opens the container at `pos`, `k` levels deep, whose value the window cuts, to pass it a child at a time, which
 // the next step goes on with, an object or an array, or only of kind `object` when it is set. False while it is no
 // such container the window holds the head of, which the next window passes again from its start.
-@(private)
-frame_pass_cut :: proc(r: ^$R, f: ^Frame($L), k: int, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, only: Maybe(bool) = nil) -> bool {
-	if err := frame_room(f, k); err != nil {
-		records_stop(r, err)
-		return false
-	}
-	outer, lv := frame_level(f, k - 1), frame_level(f, k)
+@(private = "file", cold, require_results)
+frame_pass_cut :: #force_no_inline proc(r: ^$R, f: ^Frame($L), k: int, $open: proc(r: ^R, outer, lv: ^L, object: bool, depth: u64) -> Frame_Step, only: Maybe(bool) = nil) -> bool {
+	root: L
+	outer := frame_level(f, k - 1) if k > 0 else &root
 	for object in ([2]bool{true, false}) {
 		if kind, one := only.?; one && kind != object {
 			continue
 		}
-		lv^ = {object = object, passing = true}
-		if open(r, outer, lv, object, u64(k)) == .Done {
+		cand: L = {object = object, passing = true}
+		switch open(r, outer, &cand, object, u64(k)) {
+		case .Done:
+			if err := frame_room(f, k); err != nil {
+				records_stop(r, err)
+				return false
+			}
+			frame_level(f, k)^ = cand
 			f.depth += 1
 			f.stage = .Child
 			return true
+		case .Other:
+		case .Wait:
+			return false
+		case .End, .Fault:
+			r.at = .Done
+			return false
 		}
 	}
 	return false
@@ -244,7 +276,7 @@ frame_pass_cut :: proc(r: ^$R, f: ^Frame($L), k: int, $open: proc(r: ^R, outer, 
 
 // Whether the container `k` levels deep is an object: one whose member a `Name` step takes, or under `.Members` the
 // records'.
-@(private)
+@(private = "file", require_results)
 frame_object :: #force_inline proc "contextless" (r: ^tape.Records, k: int) -> bool {
 	if k < len(r.path) {
 		_, named := r.path[k].(tape.Name)
@@ -253,25 +285,28 @@ frame_object :: #force_inline proc "contextless" (r: ^tape.Records, k: int) -> b
 	return r.framing == .Members
 }
 
-// Whether the framing goes on after step result `s`, which ends the records at a fault.
-@(private)
+// Whether the framing goes on after step result `s`, ending the records on any non-`.Wait` refusal.
+@(private = "file", require_results)
 frame_stepped :: #force_inline proc "contextless" (r: ^tape.Records, s: Frame_Step) -> bool {
-	if s == .Fault {
+	if s == .Done {
+		return true
+	}
+	if s != .Wait {
 		r.at = .Done
 	}
-	return s == .Done
+	return false
 }
 
 // Leaves the value the framing passed or closed for the container holding it, or past the root for the text's tail,
 // which a value the path reached last of another kind is refused at under `.Last`.
-@(private)
+@(private, require_results)
 frame_up :: #force_inline proc "contextless" (r: ^tape.Records, f: ^Frame($L)) -> bool {
 	if f.depth > 0 {
 		f.stage = .Child
 		return true
 	}
 	if f.pending {
-		records_stop(r, records_kind_refusal())
+		records_stop(r, tape.Bad_Option{"framing"})
 		return false
 	}
 	f.stage = .Tail
@@ -282,16 +317,19 @@ frame_up :: #force_inline proc "contextless" (r: ^tape.Records, f: ^Frame($L)) -
 // `Index` step, or a member of the key of its `Name` step under policy `dups`. Under `.Last` a member of the key met
 // once a record was given ends the records with `.Duplicate_Key` at its key, as the records before it cannot be taken
 // back.
-@(private)
+@(private = "file", require_results)
 frame_take :: proc "contextless" (r: ^tape.Records, f: ^Frame($L), lv: ^L, k: int, dups: tape.Duplicates, format: ^tape.Format, rules: ^tape.Rules) -> bool {
 	take: bool
 	#partial switch s in r.path[k] {
 	case tape.Name:
 		if tape.key_names(format, r.src, r.key, string(s)) {
-			how := tape.name_take(dups, lv.taken)
+			how := name_take(dups, lv.taken)
 			if how == .Replace && f.given {
+				// Member keys lie inside an already-opened container past their own `head` bytes, so `r.key.lo >= u64(head)`.
 				head, _ := format.bounds(r.src, r.key)
-				records_stop(r, tape.Fault{at = r.key.lo - u64(head), rules = rules, kind = .Duplicate_Key})
+				at := r.key.lo - u64(head)
+				r.key = {}
+				records_stop(r, tape.Fault{at = at, rules = rules, kind = .Duplicate_Key})
 				return false
 			}
 			take = how != .Pass

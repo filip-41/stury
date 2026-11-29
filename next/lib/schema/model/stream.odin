@@ -20,12 +20,6 @@ STREAM_NO_LIMIT :: max(u64)
 @(private)
 STREAM_INLINE_FRAMES :: 16
 @(private)
-OPEN_KEYS_INLINE :: 64
-@(private)
-OPEN_KEYS_PAIRED :: 12
-@(private)
-NO_REPEAT :: max(u64)
-@(private)
 F64_EXACT_INT_MAX :: i64(1) << 53
 
 @(private, rodata)
@@ -124,11 +118,6 @@ Stream_Loader :: struct {
 	protocol:    hook.Protocol({.Skips, .Expects}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-@(private)
-Open_Key :: struct { key: tape.Token, depth, _pad: u32 }
-@(private)
-Open_Keys :: struct { room: []Open_Key, n: int, depth: u32, repeat: u64, heap, oom: bool, base: [^]u8, src_len: u64, format: ^tape.Format, scratch: runtime.Allocator }
-
 @(private, rodata)
 STREAM_SENTINEL := Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}
 
@@ -138,7 +127,7 @@ Refuse_Mode :: enum u8 { Active, Skip_Next, Passing, Done }
 Refusing_Loader :: struct {
 	expected:     ^hook.Expected_Memo,
 	loader:       Stream_Loader,
-	open_keys:    Open_Keys,
+	open_keys:    hook.Open_Keys,
 	saved_b, done_saved_b: u64,
 	passing, done_sp: int,
 	mode:         Refuse_Mode,
@@ -192,9 +181,9 @@ load_stream_raw :: proc(
 	h.ctx = context; h.ctx.allocator = out_alloc; frames[0].kind = .Root
 	memo: hook.Expected_Memo = ---; h.expected = &memo
 	when H == Refusing_Loader {
-		ok_room: [OPEN_KEYS_INLINE]Open_Key = ---
+		ok_room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 		hk.expected = &memo
-		hk.open_keys = {room = ok_room[:], repeat = NO_REPEAT, base = raw_data(src), src_len = u64(len(src)), format = format, scratch = scr_alloc}
+		hook.open_keys_init(&hk.open_keys, ok_room[:], src, format, scr_alloc, &h.ctx)
 		hk.saved_b, hk.done_saved_b, hk.passing, hk.done_sp, hk.mode = 0, 0, 0, 0, .Active
 	}
 
@@ -202,9 +191,9 @@ load_stream_raw :: proc(
 	_, walk_err, _ := walk(src, walk_opts, hk, &regs, scr_alloc, &h.ctx)
 
 	when H == Refusing_Loader {
-		if walk_err != nil { open_keys_finish_open(&hk.open_keys) }
-		dup_at, dup_oom := hk.open_keys.repeat, hk.open_keys.oom
-		if hk.open_keys.heap { delete(hk.open_keys.room, scr_alloc) }
+		if walk_err != nil { hook.open_keys_finish(&hk.open_keys) }
+		dup_at, dup_err := hk.open_keys.repeat, hk.open_keys.refused
+		hook.open_keys_destroy(&hk.open_keys)
 	}
 	if h.sp > 1 || h.frames != h.home || h.rep_ready || (h.re_ready && h.re_spill.spilled) { stream_cleanup(h) }
 
@@ -215,8 +204,8 @@ load_stream_raw :: proc(
 	}
 	if h.fallback { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true); return load_via_build_raw(plan, judging, src, out, out_ti, sink, opts, walk_opts, policy, allocator, build_fallback) }
 	when H == Refusing_Loader {
-		if dup_oom { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true); return stream_oom_error(&rb, &mb, opts.budget.memory) }
-		if dup_at != NO_REPEAT {
+		if dup_err != nil { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true); return stream_oom_error(&rb, &mb, opts.budget.memory) }
+		if dup_at != hook.NO_REPEAT {
 			if f, is_f := walk_err.(tape.Fault); walk_err == nil || (is_f && f.at > dup_at) {
 				rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true)
 				if sink != nil { _ = sink_push(sink, allocator, .Duplicate_Key, dup_at, nil) }
@@ -310,7 +299,7 @@ refusing_loader_hook :: #force_inline proc "contextless" (
 ) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.mode == .Active {
 		if t.role == .Value {
-			if t.kind >= .Array { open_keys_token(&h.open_keys, t) }
+			if t.kind >= .Array { hook.open_keys_token(&h.open_keys, t) }
 			r, act := stream_loader_hook(&h.loader, s, t, number)
 			if act == .Next { return r, .Next }
 			if act == .Skip {
@@ -343,14 +332,14 @@ refusing_loader_hook :: #force_inline proc "contextless" (
 			sent := stream_sentinel_b()
 			if t.kind < .Array { return refusing_done_mark(h, s, sent) if (int(h.open_keys.depth) == h.done_sp && s.b != sent) else s, .Next }
 			if t.kind == .End {
-				open_keys_token(&h.open_keys, t)
+				hook.open_keys_token(&h.open_keys, t)
 				if int(h.open_keys.depth) == h.done_sp { return {s.a, h.done_saved_b, s.c}, .Next }
 				if int(h.open_keys.depth) < h.done_sp { h.done_sp, h.done_saved_b = int(h.open_keys.depth), sent; return {s.a, sent, s.c}, .Next }
 				return s, .Next
 			}
 			r := s
 			if int(h.open_keys.depth) == h.done_sp { if s.b != sent { r = refusing_done_mark(h, s, sent) }; h.done_saved_b, r.b = r.b, sent }
-			open_keys_token(&h.open_keys, t)
+			hook.open_keys_token(&h.open_keys, t)
 			return r, .Next
 		}
 		if t.role == .Key {
@@ -358,20 +347,20 @@ refusing_loader_hook :: #force_inline proc "contextless" (
 				refusing_done_key(h, t); sent := stream_sentinel_b(); h.done_saved_b = sent
 				return {s.a, sent, s.c}, .Next
 			}
-			open_keys_token(&h.open_keys, t)
+			hook.open_keys_token(&h.open_keys, t)
 		}
 		return s, .Next
 	}
 	if h.mode == .Skip_Next {
 		if t.role == .Value {
-			if t.kind >= .Array { open_keys_token(&h.open_keys, t) }
+			if t.kind >= .Array { hook.open_keys_token(&h.open_keys, t) }
 			if t.kind == .Object || t.kind == .Array { h.passing, h.mode = 1, .Passing; return s, .Next }
 			h.mode = .Active; return {s.a, h.saved_b, s.c}, .Next
 		}
 		return s, .Next
 	}
-	if t.role == .Key { open_keys_token(&h.open_keys, t) } else if t.role == .Value && t.kind >= .Array {
-		open_keys_token(&h.open_keys, t)
+	if t.role == .Key { hook.open_keys_token(&h.open_keys, t) } else if t.role == .Value && t.kind >= .Array {
+		hook.open_keys_token(&h.open_keys, t)
 		if t.kind == .End {
 			h.passing -= 1
 			if h.passing == 0 {
@@ -387,19 +376,18 @@ refusing_loader_hook :: #force_inline proc "contextless" (
 @(private, cold)
 refusing_key_slow :: #force_no_inline proc "contextless" (h: ^Refusing_Loader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	f := &h.loader.frames[h.loader.sp - 1]; sent := stream_sentinel_b()
-	if f.kind != .Struct { open_keys_token(&h.open_keys, t) }
+	if f.kind != .Struct { hook.open_keys_token(&h.open_keys, t) }
 	r, act := stream_key_miss(&h.loader, s, t)
 	if f.kind == .Struct && act == .Next {
 		sf := (^Stream_Field)(uintptr(r.b) - size_of(Stream_Field))
 		if fields_set_has(f.seen, int(sf.field_idx)) {
-			head, _ := h.open_keys.format.bounds(h.open_keys.base[:h.open_keys.src_len], t)
-			h.open_keys.repeat = min(h.open_keys.repeat, t.lo - u64(head))
+			hook.open_keys_repeat(&h.open_keys, t)
 			h.saved_b, h.mode = s.b, .Skip_Next
 			return {s.a, sent, s.c}, .Next
 		}
 		return r, .Next
 	}
-	if f.kind == .Struct { open_keys_token(&h.open_keys, t) }
+	if f.kind == .Struct { hook.open_keys_token(&h.open_keys, t) }
 	if act == .Skip { h.saved_b, h.mode = s.b, .Skip_Next; return {s.a, sent, s.c}, .Next }
 	if act == .Stop {
 		if h.loader.fallback || h.loader.oom || h.loader.budget.exceeded.kind != .None { return r, .Stop }
@@ -413,109 +401,16 @@ refusing_key_slow :: #force_no_inline proc "contextless" (h: ^Refusing_Loader, s
 refusing_done_key :: #force_no_inline proc "contextless" (h: ^Refusing_Loader, t: tape.Token) #no_bounds_check {
 	if f := &h.loader.frames[h.open_keys.depth]; f.kind == .Struct {
 		key, owned, ok := "", false, true; buf: [128]u8 = ---
-		if t.spelling & tape.SPELLING_DECODE == 0 { key = string(h.open_keys.base[t.lo:][:t.n]) } else { context = h.loader.ctx; key, owned, ok = stream_decode_token_text(&h.loader, t, buf[:]) }
+		if t.spelling & tape.SPELLING_DECODE == 0 { key = string(h.loader.base[t.lo:][:t.n]) } else { context = h.loader.ctx; key, owned, ok = stream_decode_token_text(&h.loader, t, buf[:]) }
 		defer if owned { context = h.loader.ctx; delete(key, h.loader.scratch) }
 		if ok {
 			if fi := struct_find_field(f.si, key); fi >= 0 && .Read_Only not_in f.si.fields[fi].flags {
-				if !stream_mark_seen_hi(&h.loader, f, fi) { head, _ := h.open_keys.format.bounds(h.open_keys.base[:h.open_keys.src_len], t); h.open_keys.repeat = min(h.open_keys.repeat, t.lo - u64(head)) }
+				if !stream_mark_seen_hi(&h.loader, f, fi) { hook.open_keys_repeat(&h.open_keys, t) }
 				return
 			}
 		}
 	}
-	open_keys_token(&h.open_keys, t)
-}
-
-@(private)
-open_keys_token :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) #no_bounds_check {
-	if t.role == .Key {
-		if k.n == len(k.room) && !open_keys_grow(k) { k.oom = true; return }
-		k.room[k.n] = {key = t, depth = k.depth}; k.n += 1
-	} else if t.kind == .End {
-		if k.n > 0 && k.room[k.n - 1].depth == k.depth { open_keys_close(k) }
-		k.depth -= 1
-	} else { k.depth += 1 }
-}
-
-@(private)
-open_keys_finish_open :: proc "contextless" (k: ^Open_Keys) { for k.n > 0 { k.depth = k.room[k.n - 1].depth; open_keys_close(k) } }
-
-@(private, cold)
-open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
-	context = runtime.default_context()
-	fresh, err := make([]Open_Key, max(256, 2 * len(k.room)), k.scratch); if err != nil { return false }
-	copy(fresh, k.room[:k.n]); if k.heap { delete(k.room, k.scratch) }
-	k.room, k.heap = fresh, true; return true
-}
-
-@(private)
-open_keys_close :: #force_no_inline proc "contextless" (k: ^Open_Keys) #no_bounds_check {
-	from := k.n - 1; for from > 0 && k.room[from - 1].depth == k.depth { from -= 1 }
-	keys := k.room[from:k.n]; k.n = from; if len(keys) < 2 { return }
-	decoded := false; for &e in keys { decoded ||= e.key.spelling & tape.SPELLING_DECODE != 0 }
-	if decoded || len(keys) > OPEN_KEYS_PAIRED { open_keys_hashed(k, keys, decoded); return }
-	base := k.base
-	for i in 1 ..< len(keys) {
-		a := keys[i].key; an, ap := a.n, base[a.lo:]
-		for j in 0 ..< i {
-			if b := keys[j].key; b.n == an && open_bytes_eq(base[b.lo:], ap, int(an)) {
-				head, _ := k.format.bounds(base[:k.src_len], a); k.repeat = min(k.repeat, a.lo - u64(head)); return
-			}
-		}
-	}
-}
-
-@(private)
-open_bytes_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
-	i := 0
-	for ; i + 8 <= n; i += 8 { if intrinsics.unaligned_load((^u64)(a[i:])) != intrinsics.unaligned_load((^u64)(b[i:])) { return false } }
-	for ; i < n; i += 1 { if a[i] != b[i] { return false } }
-	return true
-}
-
-@(private)
-open_key_hash :: #force_inline proc "contextless" (p: [^]u8, n: int) -> u64 #no_bounds_check {
-	MUL :: u64(0x9E37_79B9_7F4A_7C15)
-	h := u64(n) * MUL; i := 0
-	for ; i + 8 <= n; i += 8 { h = (h ~ intrinsics.unaligned_load((^u64)(p[i:]))) * MUL; h ~= h >> 32 }
-	tail: u64; for ; i < n; i += 1 { tail = tail << 8 | u64(p[i]) }
-	h = (h ~ tail) * MUL; return h ~ (h >> 29)
-}
-
-@(private)
-open_keys_hashed :: proc "contextless" (k: ^Open_Keys, keys: []Open_Key, decoded: bool) #no_bounds_check {
-	size := 16; for size < 2 * len(keys) { size <<= 1 }
-	small: [128]u32 = ---; slots: []u32; heap_slots := false
-	if size <= len(small) { slots = small[:size] } else {
-		context = runtime.default_context()
-		fresh, err := make([]u32, size, k.scratch); if err != nil { k.oom = true; return }
-		slots, heap_slots = fresh, true
-	}
-	defer if heap_slots { context = runtime.default_context(); delete(slots, k.scratch) }
-	mem.zero(raw_data(slots), size * size_of(u32))
-	mask, base, src := size - 1, k.base, k.base[:k.src_len]
-	if !decoded {
-		for &e, i in keys {
-			ek := e.key; ep, en := base[ek.lo:], int(ek.n)
-			at := int(open_key_hash(ep, en)) & mask
-			for ; slots[at] != 0; at = (at + 1) & mask {
-				if prev := keys[slots[at] - 1].key; int(prev.n) == en && open_bytes_eq(base[prev.lo:], ep, en) {
-					head, _ := k.format.bounds(src, ek); k.repeat = min(k.repeat, ek.lo - u64(head)); return
-				}
-			}
-			slots[at] = u32(i + 1)
-		}
-		return
-	}
-	context = runtime.default_context()
-	for &e, i in keys {
-		ek := e.key; at := int(k.format.key_hash(src, ek)) & mask
-		for ; slots[at] != 0; at = (at + 1) & mask {
-			if tape.same_keys(k.format, src, keys[slots[at] - 1].key, src, ek) {
-				head, _ := k.format.bounds(src, ek); k.repeat = min(k.repeat, ek.lo - u64(head)); return
-			}
-		}
-		slots[at] = u32(i + 1)
-	}
+	hook.open_keys_token(&h.open_keys, t)
 }
 
 // ============================================================================

@@ -407,9 +407,8 @@ build_line_blocks :: #force_no_inline proc(src: []u8, lines: ^Line_Index, fallba
 		return false
 	}
 	n_blocks := (len(src) - 1) / LINE_BLOCK + 1
-	blocks, err := make([]u64, n_blocks + 1, alloc)
-	if err != nil || len(blocks) < n_blocks + 1 || raw_data(blocks) == nil {
-		delete(blocks, alloc)
+	blocks, err := alloc_slice(u64, n_blocks + 1, alloc)
+	if err != nil {
 		return false
 	}
 	acc: u64

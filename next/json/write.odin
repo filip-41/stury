@@ -121,7 +121,8 @@ write_as :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec
 @(private)
 write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: Spec, opts: Write_Options, holds: tape.Facts, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
 	w: write.Tree
-	if e := write.tree_start(&w, doc, opts, holds, allocator); e != nil {
+	frames: write.Tree_Frames = ---
+	if e := write.tree_start(&w, doc, opts, holds, allocator, frames[:]); e != nil {
 		return {}, e
 	}
 	l := Layout{width = int(opts.indent), fill = 0x2020202020202020}
@@ -318,7 +319,6 @@ put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at
 @(private, cold)
 put_bytes :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index) -> bool {
 	s := write.bytes_base64(w, at) or_return
-	defer delete(s, w.allocator)
 	write.put_byte(out, '"')
 	write.put(out, transmute([]u8)s)
 	write.put_byte(out, '"')

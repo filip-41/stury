@@ -1,0 +1,384 @@
+package typed_tests
+
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import "stury:dsv"
+import "stury:json"
+import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
+import "stury:testkit"
+import "stury:yaml"
+
+// Covers `plan.odin` edge cases: nil type/plan, OOM/nil_allocator, recursive pointer-unions, `using` guards,
+// shared `bit_set` metadata isolation, and tab-separated struct tags.
+@(test)
+plan_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Nil typeid & nil plan_destroy must never dereference nil.
+	typed.plan_destroy(nil)
+	_, nerr := typed.plan_make(nil, "json")
+	testing.expect(t, nerr == tape.Bad_Option{"type"})
+
+	// `nil_allocator` and progressive OOM must return `.Out_Of_Memory` without panicking.
+	Sample :: struct {
+		a:   int `json:"a,required"`,
+		b:   []string `json:"b\,x"`,
+		c:   map[string]int,
+		opt: Maybe(int),
+		bs:  bit_set[0 ..= 7],
+	}
+	_, nil_err := typed.plan_make(Sample, "json", {rename = .Camel}, mem.nil_allocator())
+	testing.expect(t, nil_err == runtime.Allocator_Error.Out_Of_Memory)
+	for fail_at in 0 ..< 40 {
+		f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		p, err := typed.plan_make(Sample, "json", {rename = .Camel}, testkit.failing_allocator(&f))
+		if err == nil {
+			typed.plan_destroy(&p)
+			break
+		}
+		testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "fail_at=%d got %v", fail_at, err)
+	}
+
+	// Recursive pointer-unions must refuse cleanly (no stack overflow); recursive container unions must deduplicate arms.
+	Rec_Ptr :: union { int, ^Rec_Ptr }
+	Rec_Maybe :: union { int, Maybe(^Rec_Maybe) }
+	Mut_A :: union { int, ^Mut_B }
+	Mut_B :: union { string, ^Mut_A }
+	for U in ([]typeid{Rec_Ptr, Rec_Maybe, Mut_A}) {
+		p, err := typed.plan_make(U, "json")
+		if err == nil {
+			typed.plan_destroy(&p)
+		}
+		testing.expectf(t, err != nil, "expected Bad_Option for %v", U)
+	}
+	Val :: union { bool, f64, string, [dynamic]Val, map[string]Val }
+	vp, verr := typed.plan_make(Val, "json")
+	testing.expect(t, verr == nil)
+	testing.expect_value(t, len(vp.arms), 5)
+	typed.plan_destroy(&vp)
+
+	// `using` guards: `#raw_union` refused, `time.Time` kept as `time.Time`, `"-"` skipped.
+	Raw_U :: struct #raw_union { a: i32, b: f32 }
+	Has_Raw_U :: struct { using u: Raw_U }
+	_, ru_err := typed.plan_make(Has_Raw_U, "json")
+	testing.expect(t, ru_err != nil)
+
+	Has_Time :: struct { using ts: time.Time `json:"ts"` }
+	ht: Has_Time
+	testing.expect(t, json.unmarshal(transmute([]u8)string(`{"ts":"2026-11-29T12:00:00Z"}`), &ht) == nil)
+	testing.expect(t, ht.ts._nsec != 0)
+
+	Inner :: struct { x: int `json:"x"` }
+	Skip_Using :: struct {
+		using inner: Inner `json:"-"`,
+		y: int `json:"y"`,
+	}
+	su: Skip_Using
+	testing.expect(t, json.unmarshal(transmute([]u8)string(`{"x":9,"y":4}`), &su) == nil)
+	testing.expect_value(t, su.x, 0)
+	testing.expect_value(t, su.y, 4)
+
+	// Shared `bit_set` type where first field is `required` must not leak `.Must` onto second field's `Bit_Elem`.
+	Flag :: enum u8 { A, B }
+	Flags :: bit_set[Flag]
+	Two_Bits :: struct {
+		first:  Flags `csv:"first,required"`,
+		second: Flags `csv:"second"`,
+	}
+	tb: []Two_Bits
+	defer delete(tb)
+	tb_err := dsv.unmarshal(transmute([]u8)string("first,second\n,\n"), &tb)
+	tb_f, is_f := tb_err.(tape.Fault)
+	testing.expect(t, is_f && typed.Typed_Refusal(tb_f.detail) == .Missing_Field)
+
+	// Tab-separated struct tags.
+	val, ok := typed.tag_lookup("json:\"a\"\tcsv:\"b\"", "csv")
+	testing.expect(t, ok && val == "b")
+}
+
+// Covers `cells` replay fixes (>63 columns OOB, `copy_span` OOM SIGSEGV, `a,b,a` solo repeat leak/Maybe, quoted number offset, `.Name` enum cells).
+@(test)
+dsv_cells_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. 65- and 130-column CSVs with matched columns at index 63, index 64, and only in 0..62.
+	for ncols in ([]int{65, 130}) {
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		for c in 0 ..< ncols {
+			if c > 0 { strings.write_byte(&b, ',') }
+			fmt.sbprintf(&b, "c%d", c)
+		}
+		strings.write_byte(&b, '\n')
+		for r in 0 ..< 4 {
+			for c in 0 ..< ncols {
+				if c > 0 { strings.write_byte(&b, ',') }
+				fmt.sbprintf(&b, "%d", r * 1000 + c)
+			}
+			strings.write_byte(&b, '\n')
+		}
+		src := transmute([]u8)strings.to_string(b)
+
+		Pick63 :: struct { c0: i64 `csv:"c0"`, c63: i64 `csv:"c63"` }
+		r63: []Pick63
+		testing.expect(t, dsv.unmarshal(src, &r63) == nil)
+		defer delete(r63)
+		testing.expect(t, len(r63) == 4 && r63[3].c0 == 3000 && r63[3].c63 == 3063)
+
+		Pick64 :: struct { c0: i64 `csv:"c0"`, c64: i64 `csv:"c64"` }
+		r64: []Pick64
+		testing.expect(t, dsv.unmarshal(src, &r64) == nil)
+		defer delete(r64)
+		testing.expect(t, len(r64) == 4 && r64[3].c0 == 3000 && r64[3].c64 == 3064)
+
+		PickLow :: struct { c0: i64 `csv:"c0"`, c10: i64 `csv:"c10"` }
+		rlo: []PickLow
+		testing.expect(t, dsv.unmarshal(src, &rlo) == nil)
+		defer delete(rlo)
+		testing.expect(t, len(rlo) == 4 && rlo[3].c0 == 3000 && rlo[3].c10 == 3010)
+	}
+
+	// 2. `copy_span` OOM during replayed row must not SIGSEGV / underflow `frames`.
+	Str1 :: struct { a: string `csv:"a"` }
+	Str2 :: struct { a: string `csv:"a"`, b: string `csv:"b"` }
+	p1, _ := dsv.plan_make([]Str1)
+	defer dsv.plan_destroy(&p1)
+	p2, _ := dsv.plan_make([]Str2)
+	defer dsv.plan_destroy(&p2)
+	csv1 := transmute([]u8)string("a\nhello\nworld\nagain\n")
+	csv2 := transmute([]u8)string("a,b\nhello,x\nworld,y\nagain,z\n")
+	for fail_at in 0 ..< 8 {
+		f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		a := testkit.failing_allocator(&f)
+		out1: []Str1
+		err1 := dsv.unmarshal(csv1, &out1, .Csv, {plan = &p1}, {}, a)
+		for row in out1 { delete(row.a, a) }
+		delete(out1, a)
+		if err1 != nil {
+			testing.expect(t, err1 == runtime.Allocator_Error.Out_Of_Memory)
+		}
+		f2 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		a2 := testkit.failing_allocator(&f2)
+		out2: []Str2
+		err2 := dsv.unmarshal(csv2, &out2, .Csv, {plan = &p2}, {}, a2)
+		for row in out2 { delete(row.a, a2); delete(row.b, a2) }
+		delete(out2, a2)
+		if err2 != nil {
+			testing.expect(t, err2 == runtime.Allocator_Error.Out_Of_Memory)
+		}
+	}
+
+	// 3. Repeated column `a,b,a` (solo copy) must free replaced strings and clear `Maybe` on replayed rows.
+	Rep_Str :: struct { a: string `csv:"a"`, b: i64 `csv:"b"` }
+	rs: []Rep_Str
+	testing.expect(t, dsv.unmarshal(transmute([]u8)string("a,b,a\none,1,two\nthree,2,four\n"), &rs) == nil)
+	testing.expect(t, len(rs) == 2 && rs[0].a == "two" && rs[1].a == "four")
+	for row in rs { delete(row.a) }
+	delete(rs)
+
+	Rep_Maybe :: struct { a: Maybe(i64) `csv:"a"`, b: i64 `csv:"b"` }
+	rm: []Rep_Maybe
+	testing.expect(t, dsv.unmarshal(transmute([]u8)string("a,b,a\n1,10,\n2,20,\n"), &rm) == nil)
+	defer delete(rm)
+	testing.expect(t, len(rm) == 2 && rm[0].a == nil && rm[1].a == nil)
+
+	// 4. Quoted numeric refusal keeps opening-quote offset; `.Name`-mode `.Enum` handles `"true"` and refuses `"123"` as `.Not_A_Member`.
+	I8_Row :: struct { a: i8 `csv:"a"` }
+	r8: []I8_Row
+	defer delete(r8)
+	err8 := dsv.unmarshal(transmute([]u8)string("a\n\"128\"\n"), &r8)
+	f8, ok8 := err8.(tape.Fault)
+	testing.expect(t, ok8 && f8.at == 2 && typed.Typed_Refusal(f8.detail) == .Above_Maximum)
+
+	Bool_Named :: enum u8 { true, false }
+	Bn_Row :: struct { e: Bool_Named `csv:"e"` }
+	bn: []Bn_Row
+	testing.expect(t, dsv.unmarshal(transmute([]u8)string("e\ntrue\nfalse\n"), &bn) == nil)
+	defer delete(bn)
+	testing.expect(t, len(bn) == 2 && bn[0].e == .true && bn[1].e == .false)
+
+	bn_bad: []Bn_Row
+	defer delete(bn_bad)
+	err_bn := dsv.unmarshal(transmute([]u8)string("e\n123\n"), &bn_bad)
+	f_bn, ok_bn := err_bn.(tape.Fault)
+	testing.expect(t, ok_bn && typed.Typed_Refusal(f_bn.detail) == .Not_A_Member)
+}
+
+// Covers `cold`, `stores`, `seen`, `repeats`, `refuse`, `refusing`, and YAML budget fixes.
+@(test)
+unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `wrapped`: switching union arm from `string` to `^int` or `Maybe(int)` on scalar token must not deref old bytes.
+	U_Ptr :: union { ^int, string }
+	up: U_Ptr = "hello"
+	testing.expect(t, json.unmarshal(transmute([]u8)string("42"), &up) == nil)
+	ptr_v, is_ptr := up.(^int)
+	testing.expect(t, is_ptr && ptr_v != nil && ptr_v^ == 42)
+	free(ptr_v)
+
+	U_Maybe :: union { Maybe(int), string }
+	um: U_Maybe = "hello"
+	testing.expect(t, json.unmarshal(transmute([]u8)string("42"), &um) == nil)
+	mv, is_mv := um.(Maybe(int))
+	testing.expect(t, is_mv && mv == 42)
+
+	// 2. Pre-populated `map` `first_met` keys on decoded/canonical keys (`.First` & `.Last`, no leak).
+	m_first := make(map[string]string)
+	m_first["keep"] = "orig"
+	defer {
+		for k, v in m_first {
+			if k != "keep" { delete(k); delete(v) }
+		}
+		delete(m_first)
+	}
+	testing.expect(t, json.unmarshal(transmute([]u8)string(`{"a":"v1","\u0061":"v2"}`), &m_first, opts = {dups = .First}) == nil)
+	testing.expect_value(t, m_first["a"], "v1")
+
+	m_last := make(map[string]string)
+	m_last["keep"] = "orig"
+	defer {
+		for k, v in m_last {
+			if k != "keep" { delete(k); delete(v) }
+		}
+		delete(m_last)
+	}
+	testing.expect(t, json.unmarshal(transmute([]u8)string(`{"a":"v1","\u0061":"v2"}`), &m_last, opts = {dups = .Last}) == nil)
+	testing.expect_value(t, m_last["a"], "v2")
+
+	// 3. YAML `.Number` map keys decode canonically into `map[string]string`.
+	ym: map[string]string
+	defer {
+		for k, v in ym { delete(k); delete(v) }
+		delete(ym)
+	}
+	testing.expect(t, yaml.unmarshal(transmute([]u8)string("0x10: hex\n"), &ym) == nil)
+	testing.expect_value(t, ym["16"], "hex")
+
+	// 4. `store_time` refuses untagged offset-0 numbers.
+	ts: time.Time
+	ts_err := json.unmarshal(transmute([]u8)string("12345"), &ts)
+	ts_f, ts_ok := ts_err.(tape.Fault)
+	testing.expect(t, ts_ok && typed.Typed_Refusal(ts_f.detail) == .Expected_Date_Time)
+
+	// 5. `enum u64` high values and `enum i64 { Lo = min(i64) }` sentinel-free lookup.
+	Big_U :: enum u64 { Zero = 0, Max = max(u64) }
+	bu_plan, _ := json.plan_make(Big_U, {enums = .Int})
+	defer json.plan_destroy(&bu_plan)
+	bu: Big_U
+	testing.expect(t, json.unmarshal(transmute([]u8)string("18446744073709551615"), &bu, read = {plan = &bu_plan}) == nil)
+	testing.expect_value(t, bu, Big_U.Max)
+	bu_neg_err := json.unmarshal(transmute([]u8)string("-1"), &bu, read = {plan = &bu_plan})
+	bu_f, bu_ok := bu_neg_err.(tape.Fault)
+	testing.expect(t, bu_ok && typed.Typed_Refusal(bu_f.detail) == .Not_A_Member)
+
+	Min_I :: enum i64 { Lo = min(i64) }
+	mi_plan, _ := json.plan_make(map[Min_I]int, {enums = .Int})
+	defer json.plan_destroy(&mi_plan)
+	mi_map: map[Min_I]int
+	mi_err := json.unmarshal(transmute([]u8)string(`{"hello":1}`), &mi_map, read = {plan = &mi_plan})
+	mi_f, mi_ok := mi_err.(tape.Fault)
+	testing.expect(t, mi_ok && typed.Typed_Refusal(mi_f.detail) == .Not_A_Member)
+
+	// 6. `store_bit` signed subtraction overflow guards.
+	Neg_Set :: bit_set[-10 ..= 10]
+	ns: Neg_Set
+	ns_err := json.unmarshal(transmute([]u8)string("[9223372036854775807]"), &ns)
+	ns_f, ns_ok := ns_err.(tape.Fault)
+	testing.expect(t, ns_ok && typed.Typed_Refusal(ns_f.detail) == .Above_Maximum)
+
+	Pos_Set :: bit_set[10 ..= 20]
+	ps: Pos_Set
+	ps_err := json.unmarshal(transmute([]u8)string("[-9223372036854775808]"), &ps)
+	ps_f, ps_ok := ps_err.(tape.Fault)
+	testing.expect(t, ps_ok && typed.Typed_Refusal(ps_f.detail) == .Below_Minimum)
+
+	// 7. JSON5 uppercase `0X` hex into `u64`.
+	hex_u: u64
+	testing.expect(t, json.unmarshal(transmute([]u8)string("0XFFFFFFFFFFFFFFFF"), &hex_u, .Json5) == nil)
+	testing.expect_value(t, hex_u, max(u64))
+
+	// 8. Truncated `[]Raw` container must not expose uninitialized pointers.
+	raws: []json.Raw
+	raw_err := json.unmarshal(transmute([]u8)string(`[{"a":`), &raws)
+	testing.expect(t, raw_err != nil)
+	for r in raws { delete(string(r)) }
+	delete(raws)
+
+	// 9. `seen_start_wide`, `hold_pointee`, `first_met`, and `Refusing_Reader` with `opts.scratch = mem.nil_allocator()`.
+	Wide65_Edge :: struct {
+		f00, f01, f02, f03, f04, f05, f06, f07, f08, f09: i64,
+		f10, f11, f12, f13, f14, f15, f16, f17, f18, f19: i64,
+		f20, f21, f22, f23, f24, f25, f26, f27, f28, f29: i64,
+		f30, f31, f32, f33, f34, f35, f36, f37, f38, f39: i64,
+		f40, f41, f42, f43, f44, f45, f46, f47, f48, f49: i64,
+		f50, f51, f52, f53, f54, f55, f56, f57, f58, f59: i64,
+		f60, f61, f62, f63, f64:                          string,
+	}
+	w65_plan, _ := json.plan_make(Wide65_Edge)
+	defer json.plan_destroy(&w65_plan)
+	w65: Wide65_Edge
+	w65_err := json.unmarshal(transmute([]u8)string(`{"f64":"x","f00":1}`), &w65, read = {plan = &w65_plan, borrow_strings = true}, opts = {scratch = mem.nil_allocator()})
+	testing.expect(t, w65_err == runtime.Allocator_Error.Out_Of_Memory)
+
+	hp_val := 7
+	hp_ptr := &hp_val
+	hp_plan, _ := json.plan_make(^int)
+	defer json.plan_destroy(&hp_plan)
+	hp_err := json.unmarshal(transmute([]u8)string("9"), &hp_ptr, read = {plan = &hp_plan}, opts = {scratch = mem.nil_allocator()})
+	testing.expect(t, hp_err == runtime.Allocator_Error.Out_Of_Memory)
+
+	// `Refusing_Reader` with `nil_allocator` scratch still detects <=64-key duplicates on stack, and refuses >64-key OOM.
+	dup_small: struct { a: int `json:"a"` }
+	dup_err := json.unmarshal(transmute([]u8)string(`{"a":1,"a":2}`), &dup_small, opts = {dups = .Refuse, scratch = mem.nil_allocator()})
+	dup_f, dup_ok := dup_err.(tape.Fault)
+	testing.expect(t, dup_ok && dup_f.kind == .Duplicate_Key)
+
+	// 10. Empty unknown key path (`{"": 1}`), quoted unknown key offset, and `.Bit_Set` refusal path index.
+	Only_X :: struct { x: int `json:"x"` }
+	ox: Only_X
+	path: [dynamic]tape.Step
+	defer delete(path)
+	empty_k_err := json.unmarshal(transmute([]u8)string(`{"":1}`), &ox, read = {refuse_unknown = true, path = &path})
+	ek_f, ek_ok := empty_k_err.(tape.Fault)
+	testing.expect(t, ek_ok && typed.Typed_Refusal(ek_f.detail) == .Unknown_Field && ek_f.at == 1)
+	testing.expect(t, len(path) == 1)
+	if len(path) == 1 {
+		n, is_n := path[0].(tape.Name)
+		testing.expect(t, is_n && string(n) == "")
+	}
+
+	unk_err := json.unmarshal(transmute([]u8)string(`{"x":1,"nope":2}`), &ox, read = {refuse_unknown = true, path = &path})
+	unk_f, unk_ok := unk_err.(tape.Fault)
+	testing.expect(t, unk_ok && typed.Typed_Refusal(unk_f.detail) == .Unknown_Field && unk_f.at == 7)
+
+	Bit_Wrap :: struct { flags: bit_set[0 ..= 3] `json:"flags"` }
+	bw: Bit_Wrap
+	bw_err := json.unmarshal(transmute([]u8)string(`{"flags":[1,99]}`), &bw, read = {path = &path})
+	bw_f, bw_ok := bw_err.(tape.Fault)
+	testing.expect(t, bw_ok && typed.Typed_Refusal(bw_f.detail) == .Above_Maximum && len(path) == 2)
+	if len(path) == 2 {
+		idx, is_i := path[1].(tape.Index)
+		testing.expect(t, is_i && int(idx) == 1)
+	}
+
+	// 11. YAML tight `Budget.memory` with arena caller shares one budget (no 2x leak).
+	va: virtual.Arena
+	_ = virtual.arena_init_growing(&va)
+	defer virtual.arena_destroy(&va)
+	yb := strings.builder_make()
+	defer strings.builder_destroy(&yb)
+	for i in 0 ..< 200 {
+		fmt.sbprintf(&yb, "k%d: value-%d\n", i, i)
+	}
+	y_out: map[string]string
+	y_err := yaml.unmarshal(transmute([]u8)strings.to_string(yb), &y_out, opts = {budget = {memory = 512}}, allocator = virtual.arena_allocator(&va))
+	y_ex, y_is_ex := y_err.(tape.Exceeded)
+	testing.expectf(t, y_is_ex && y_ex.kind == .Memory, "expected Memory exceeded, got %v", y_err)
+}

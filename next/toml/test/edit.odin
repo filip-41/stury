@@ -439,3 +439,342 @@ toml_edit_aot_subtables_implicit_and_dotted_tables :: proc(t: ^testing.T) {
 		tape.destroy_document(&mparsed)
 	}
 }
+
+@(test)
+toml_edit_inline_no_space_comments_and_multiline_strings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. `1#note` without leading space must never corrupt `1` into `11#note`.
+	{
+		src := transmute([]u8)string("arr = [\n  1#note\n]\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
+		arr_h, _ := edit.handle_for_base(&ov, arr_n)
+		_, ierr := edit.insert_element(&ov, arr_h, -1, edit.val_int(2))
+		testing.expect(t, ierr == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "1#note commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, !strings.contains(got, "11#note"), "corrupted value: %q", got)
+		testing.expectf(t, strings.contains(got, "1,#note"), "missing preserved comment: %q", got)
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid TOML:\n%s", got)
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		ca, _ := tape.member(r, tape.ROOT, "arr")
+		e0, _ := tape.element(r, ca, 0)
+		e1, _ := tape.element(r, ca, 1)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[e0].lo, chk.nodes[e0].n)), "1")
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[e1].lo, chk.nodes[e1].n)), "2")
+	}
+
+	// 2. `1,#note` without space after comma must never emit `1,,#note`.
+	{
+		src := transmute([]u8)string("arr = [\n  1,#note\n  2\n]\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
+		arr_h, _ := edit.handle_for_base(&ov, arr_n)
+		_, _ = edit.insert_element(&ov, arr_h, -1, edit.val_int(3))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "1,#note commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, !strings.contains(got, ",,"), "double comma: %q", got)
+		testing.expectf(t, strings.contains(got, "1,#note"), "comment lost: %q", got)
+	}
+
+	// 3. Single-line inline table containing a multiline string must stay single-line under TOML 1.0.
+	{
+		src := transmute([]u8)string("t = { a = \"\"\"\nhi\n\"\"\", b = 2 }\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		tn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "t")
+		th, _ := edit.handle_for_base(&ov, tn)
+		_, ierr := edit.insert_member(&ov, th, -1, "c", edit.val_int(3))
+		testing.expect(t, ierr == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "single-line inline table with multiline string failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, strings.contains(got, ", b = 2, c = 3 }"), "unexpected layout: %q", got)
+	}
+
+	// 4. Leading `#` comments and foot comment inside a multiline inline array are preserved on delta.
+	{
+		src := transmute([]u8)string("arr = [\n  # first\n  1,\n  # second\n  2\n  # tail\n]\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
+		arr_h, _ := edit.handle_for_base(&ov, arr_n)
+		_, _ = edit.insert_element(&ov, arr_h, -1, edit.val_int(3))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "multiline array comments failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, strings.contains(got, "# first"), "lost # first: %q", got)
+		testing.expectf(t, strings.contains(got, "# second"), "lost # second: %q", got)
+		testing.expectf(t, strings.contains(got, "# tail"), "lost # tail: %q", got)
+	}
+}
+
+@(test)
+toml_edit_dotted_comment_rename_aot_replace_v11_headers_and_foot :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Renaming a dotted key with a leading `#` comment preserves the comment and renames the key segment.
+	{
+		src := transmute([]u8)string("# keep head\na.b.c = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.rename_member(&ov, root_h, "a", "alpha") == nil)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ah, _ := edit.handle_for_base(&ov, an)
+		testing.expect(t, edit.rename_member(&ov, ah, "b", "beta") == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "dotted comment rename failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect_value(t, got, "# keep head\nalpha.beta.c = 1\n")
+	}
+
+	// 2. Replacing `[[items]]` AoT triggers `.Layout_Reflow_Needed` unless `reflow = true`.
+	{
+		src := transmute([]u8)string("[[items]]\nname = \"first\"\n\n[[items]]\nname = \"second\"\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("items")}, edit.val_int(42))
+
+		_, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "expected Layout_Reflow_Needed, got %v", cerr)
+
+		res2, cerr2 := toml.commit(&ov, .Toml_1_0, {reflow = true}, alloc)
+		testing.expectf(t, cerr2 == nil, "AoT replace with reflow failed: %v", cerr2)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect(t, strings.contains(string(res2.bytes), "items = 42"))
+	}
+
+	// 3. TOML 1.1 `\e` and `\xHH` escapes in `[...]` section headers match normalized table paths.
+	{
+		src := transmute([]u8)string("[\"\\e\"]\nk = 1\n\n[\"\\x41\"]\nv = 2\n")
+		doc, err := toml.build(src, .Toml_1_1, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("\x1b"), tape.Name("k2")}, edit.val_int(10))
+		testing.expect(t, e1 == nil)
+		_, e2 := edit.set_path(&ov, {tape.Name("A"), tape.Name("v2")}, edit.val_int(20))
+		testing.expect(t, e2 == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_1, {}, alloc)
+		testing.expectf(t, cerr == nil, "TOML 1.1 escaped headers commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		// Must insert into existing sections instead of emitting duplicate `[A]` / `["\u001b"]` headers.
+		testing.expectf(t, !strings.contains(got, "[A]"), "emitted duplicate [A] header:\n%s", got)
+		testing.expectf(t, !strings.contains(got, `["\u001b"]`), "emitted duplicate esc header:\n%s", got)
+
+		chk, berr := toml.build(res.bytes, .Toml_1_1, {}, alloc)
+		testing.expectf(t, berr == nil, "invalid TOML 1.1:\n%s", got)
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		ce, pe := tape.member(r, tape.ROOT, "\x1b")
+		testing.expect_value(t, pe, tape.Presence.Found)
+		_, pk2 := tape.member(r, ce, "k2")
+		testing.expect_value(t, pk2, tape.Presence.Found)
+		ca, pa := tape.member(r, tape.ROOT, "A")
+		testing.expect_value(t, pa, tape.Presence.Found)
+		_, pv2 := tape.member(r, ca, "v2")
+		testing.expect_value(t, pv2, tape.Presence.Found)
+	}
+
+	// 4. Root `.Comment_Foot` replaces existing foot comments rather than appending duplicates.
+	{
+		src := transmute([]u8)string("a = 1\n# old foot 1\n# old foot 2\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment_Foot, {"new foot"}) == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "foot comment replace failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a = 1\n# new foot\n")
+	}
+}
+
+@(test)
+toml_edit_secondary_edges_and_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Renaming a parent table + inserting a subtable into it in the same commit uses the new header prefix.
+	{
+		src := transmute([]u8)string("[a]\nx = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.rename_member(&ov, root_h, "a", "b") == nil)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ah, _ := edit.handle_for_base(&ov, an)
+		yv, _ := edit.new_node(&ov, edit.val_int(2))
+		es := [1]edit.Object_Entry{{key = "y", value = yv}}
+		sub_h, ierr := edit.insert_member(&ov, ah, -1, "sub", edit.val_object(es[:]))
+		testing.expect(t, ierr == nil)
+		// Also test head + inline comments on inserted `.Object` table.
+		testing.expect(t, edit.set_fact(&ov, sub_h, .Comment, {"sub head"}) == nil)
+		testing.expect(t, edit.set_fact(&ov, sub_h, .Comment_Inline, {"sub inline"}) == nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "rename + insert subtable failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, strings.contains(got, "# sub head\n[b.sub] # sub inline\ny = 2\n"), "unexpected output:\n%s", got)
+		testing.expect(t, !strings.contains(got, "[a.sub]"))
+	}
+
+	// 2. Dotted-key table inside an inline table refuses without reflow and succeeds with `reflow = true`.
+	{
+		src := transmute([]u8)string("t = { a.b = 1 }\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("t"), tape.Name("a"), tape.Name("c")}, edit.val_int(2))
+
+		_, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "expected Layout_Reflow_Needed, got %v", cerr)
+
+		res, cerr2 := toml.commit(&ov, .Toml_1_0, {reflow = true}, alloc)
+		testing.expectf(t, cerr2 == nil, "reflow failed: %v", cerr2)
+		defer edit.destroy_commit_result(&res)
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expect(t, berr == nil)
+		defer tape.destroy_document(&chk)
+		r := tape.Reader{doc = &chk}
+		ct, _ := tape.member(r, tape.ROOT, "t")
+		ca, _ := tape.member(r, ct, "a")
+		_, pc := tape.member(r, ca, "c")
+		testing.expect_value(t, pc, tape.Presence.Found)
+	}
+
+	// 3. Placing a `#` comment inside a single-line inline container is refused cleanly.
+	{
+		src := transmute([]u8)string("t = { a = 1, b = 2 }\narr = [1, 2]\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov1: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov1, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov1)
+		tn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "t")
+		an, _ := tape.member(tape.Reader{doc = &doc}, tn, "a")
+		ah, _ := edit.handle_for_base(&ov1, an)
+		_ = edit.set_fact(&ov1, ah, .Comment_Inline, {"bad"})
+		_, e1 := toml.commit(&ov1, .Toml_1_0, {}, alloc)
+		r1, ok1 := e1.(edit.Refusal)
+		testing.expectf(t, ok1 && r1.kind == .Fact_No_Place, "expected Fact_No_Place on inline table comment, got %v", e1)
+
+		ov2: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov2, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov2)
+		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
+		e0, _ := tape.element(tape.Reader{doc = &doc}, arr_n, 0)
+		e0h, _ := edit.handle_for_base(&ov2, e0)
+		_ = edit.set_fact(&ov2, e0h, .Comment, {"bad"})
+		_, e2 := toml.commit(&ov2, .Toml_1_0, {}, alloc)
+		r2, ok2 := e2.(edit.Refusal)
+		testing.expectf(t, ok2 && r2.kind == .Fact_No_Place, "expected Fact_No_Place on single-line array comment, got %v", e2)
+	}
+
+	// 4. `nil_allocator` returns `.Out_Of_Memory` without panicking, and repeated commit does not mutate `ov.by_base`.
+	{
+		src := transmute([]u8)string("src_val = 7\narr = [1]\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect(t, toml.edit_init(&ov, &doc, alloc) == nil)
+		defer toml.edit_destroy(&ov)
+		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
+		arr_h, _ := edit.handle_for_base(&ov, arr_n)
+		_, _ = edit.insert_element(&ov, arr_h, -1, edit.val_int(2))
+
+		_, oom_err := toml.commit(&ov, .Toml_1_0, {}, runtime.nil_allocator())
+		testing.expect_value(t, oom_err, toml.Edit_Error(runtime.Allocator_Error.Out_Of_Memory))
+
+		// Insert a table referencing a base node; committing must not grow `ov.by_base`.
+		sv_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "src_val")
+		ref_h, _ := edit.new_node(&ov, edit.val_base_ref(sv_n))
+		es := [1]edit.Object_Entry{{key = "copied", value = ref_h}}
+		root_h, _ := edit.ensure_root(&ov)
+		_, _ = edit.insert_member(&ov, root_h, -1, "added", edit.val_object(es[:]))
+		before := len(ov.by_base)
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "base-ref table insert commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, len(ov.by_base), before)
+		testing.expect(t, strings.contains(string(res.bytes), "[added]\ncopied = 7\n"))
+	}
+}

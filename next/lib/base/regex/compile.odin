@@ -81,15 +81,14 @@ compile :: proc(
 		src, compile_syntax = strings.to_string(translated), .Oniguruma
 	}
 	message: string
-	re, message = program(src, compile_syntax, flags, gate_allocator(&out))
+	ok: bool
+	re, message, ok = program(src, compile_syntax, flags, gate_allocator(&out))
 	strings.builder_destroy(&translated)
-	if message == "" && automaton {
+	if ok && message == "" && automaton {
 		re.dfa = build_dfa(&re, spans, &out, &tmp)
 	}
 	switch {
-	case out.failed || tmp.failed:
-		return {}, MEMORY_OUT
-	case message == MEMORY_ERROR:
+	case !ok || out.failed || tmp.failed || message == MEMORY_ERROR:
 		return {}, MEMORY_OUT
 	case message != "":
 		return {}, {.Syntax, message}
@@ -100,13 +99,19 @@ compile :: proc(
 // What `compile` returns for `pattern`, with no automaton, the program freed. A message is allocated from `allocator`.
 // The program is built in `scratch`.
 refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratch: mem.Allocator) -> (err: Error) {
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, scratch, scratch, block_size = 4096, out_band_size = 1024)
-	defer mem.dynamic_arena_destroy(&arena)
-	_, err = compile(pattern, syntax, flags, mem.dynamic_arena_allocator(&arena), scratch, automaton = false)
+	if scratch.procedure == nil {
+		return MEMORY_OUT
+	}
+	arena: Scratch_Arena
+	scratch_arena_init(&arena, scratch, block_size = 4096)
+	defer scratch_arena_destroy(&arena)
+	_, err = compile(pattern, syntax, flags, scratch_arena_allocator(&arena), scratch, automaton = false)
 	if err.message != "" {
+		if allocator.procedure == nil {
+			return MEMORY_OUT
+		}
 		message, cloned := strings.clone(err.message, allocator)
-		if cloned != nil {
+		if cloned != nil || len(message) != len(err.message) {
 			return MEMORY_OUT
 		}
 		err.message = message
@@ -114,50 +119,48 @@ refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratc
 	return
 }
 
-// Builds the program of `compile`, without the automaton.
+// Builds the program of `compile`, without the automaton. Returns `ok` false on allocator failure.
 @(private = "file")
-program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Allocator) -> (re: Regex, err: string) {
+program :: proc(
+	pattern: string,
+	syntax: Syntax,
+	flags: Flags,
+	allocator: mem.Allocator,
+) -> (
+	re: Regex,
+	err: string,
+	ok: bool,
+) {
 	context.allocator = allocator
 	if syntax == .Ecma && flags != {} {
-		return {}, "ecma takes no other flag"
+		return {}, "ecma takes no other flag", true
 	}
 	options := Options{flags = flags, ecma = syntax == .Ecma}
 	pat: Pattern
 	if pat, err = parse(pattern, options); err != "" {
-		return
+		return {}, err, true
 	}
 	names := pat.names
 	root := expand_folds(pat.root)
-	if gate_failed(context.allocator) {
-		return {}, MEMORY_ERROR
-	}
+	gate_ok() or_return
 	c := Compiler{
-		slots = 2 * len(names),
-		groups = pat.groups,
+		slots      = 2 * len(names),
+		groups     = pat.groups,
 		referenced = pat.referenced,
-		ecma = options.ecma,
-		loop = -1,
-		counter = -1,
+		ecma       = options.ecma,
+		loop       = -1,
+		counter    = -1,
 	}
 	if pat.has_calls {
-		c.called = make([]bool, len(names))
-		c.recursive = make([]bool, len(names))
-		if gate_failed(context.allocator) {
-			return {}, MEMORY_ERROR
-		}
+		c.called = gate_make([]bool, len(names)) or_return
+		c.recursive = gate_make([]bool, len(names)) or_return
 		if err = check_calls(root, c.groups, c.called, c.recursive); err != "" {
-			return
+			return {}, err, true
 		}
-		c.addr = make([]int, len(names))
-		if gate_failed(context.allocator) {
-			return {}, MEMORY_ERROR
-		}
+		c.addr = gate_make([]int, len(names)) or_return
 		slice.fill(c.addr, -1)
 	} else if !options.ecma {
-		c.undone = slice.clone(c.referenced)
-		if gate_failed(context.allocator) {
-			return {}, MEMORY_ERROR
-		}
+		c.undone = gate_clone(c.referenced) or_return
 		mark_undone(root, c.undone, false)
 	}
 	for g in 1 ..< len(names) {
@@ -165,15 +168,13 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 	}
 	emit(&c, root)
 	add(&c, .Match)
-	if pat.has_calls && c.err == "" && !gate_failed(context.allocator) {
+	if pat.has_calls && c.err == "" && gate_ok() {
 		emit_subroutines(&c)
 	}
 	if c.err != "" {
-		return {}, c.err
+		return {}, c.err, true
 	}
-	if gate_failed(context.allocator) {
-		return {}, MEMORY_ERROR
-	}
+	gate_ok() or_return
 	re = {
 		insts    = c.insts[:],
 		bytes    = string(c.bytes[:]),
@@ -183,10 +184,10 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 		names    = names,
 		slots    = c.slots,
 		opt      = new_clone(search_opt(root)),
-		head     = new(Search_Opt),
+		head     = gate_new(Search_Opt) or_return,
 	}
-	if gate_failed(context.allocator) {
-		return {}, MEMORY_ERROR
+	if re.opt == nil {
+		return {}, "", false
 	}
 	// A callout that ends the search or counts the starts sees which starts are tried, so no head beyond Oniguruma's
 	// optimizer is built.
@@ -220,13 +221,11 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 		}
 		o.kind, o.threshold = .None, 0
 	}
-	if h.kind == .Map {
-		// Upper 128 bytes stay set so SIMD head skipping stops at UTF-8 lead bytes (skip.odin).
-		h.lead = kernel.byte_set([4]u64{h.set[0], h.set[1], max(u64), max(u64)})
-	}
-	if o.kind == .Map {
-		// Upper 128 bytes stay set so SIMD window skipping stops at UTF-8 lead bytes (skip.odin).
-		o.lead = kernel.byte_set([4]u64{o.set[0], o.set[1], max(u64), max(u64)})
+	for opt in ([2]^Search_Opt{h, o}) {
+		if opt.kind == .Map {
+			// Upper 128 bytes stay set so SIMD skipping stops at UTF-8 lead bytes (skip.odin).
+			opt.lead = kernel.byte_set([4]u64{opt.set[0], opt.set[1], max(u64), max(u64)})
+		}
 	}
 	re.narrowed = o.kind != .None || o.anchored || o.end != .None || o.threshold > 0
 	for ins in re.insts {
@@ -238,20 +237,14 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 		re.counting = counting_of(re.insts)
 	}
 	if re.linear {
-		v := new(Visited)
-		if gate_failed(context.allocator) {
-			return {}, MEMORY_ERROR
-		}
+		v := gate_new(Visited) or_return
 		re.visited = v
 		if options.ecma {
 			v.owner = look_owners(re.insts)
 		}
 		if len(c.loops) > 0 || len(c.counters) > 0 {
 			v.loops, v.loop_of = c.loops[:], c.loop_of[:]
-			v.block = make([]int, len(re.insts))
-			if gate_failed(context.allocator) {
-				return {}, MEMORY_ERROR
-			}
+			v.block = gate_make([]int, len(re.insts)) or_return
 			for l, pc in v.loop_of {
 				v.block[pc] = 1
 				for k := l; k >= 0; k = v.loops[k][1] {
@@ -261,15 +254,12 @@ program :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator: mem.Al
 			if len(c.counters) > 0 {
 				v.counters, v.counter_of = c.counters[:], c.counter_of[:]
 			} else {
-				v.rows = make([]int, len(re.insts) + 1)
-				if gate_failed(context.allocator) {
-					return {}, MEMORY_ERROR
-				}
+				v.rows = gate_make([]int, len(re.insts) + 1) or_return
 				lay_out_rows(v, v.rows, nil)
 			}
 		}
 	}
-	return re, ""
+	return re, "", true
 }
 
 // Marks the groups whose bounds Oniguruma pushes (its backtrack_mem), so that the match undoes them as it backs past:

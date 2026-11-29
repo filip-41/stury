@@ -62,8 +62,6 @@ member :: proc(r: Reader, at: Node_Index, name: string, dups := Duplicates.Defau
 // LLVM tail-calls all of them (`b`) and keeps `member` a leaf procedure on the common unescaped-key path.
 @(private = "file", require_results)
 member_plain :: #force_inline proc(r: Reader, at: Node_Index, node: Node, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
-	#assert(size_of(Token) == 16 && offset_of(Token, n) == 8)
-	#assert(offset_of(Token, kind) == 12 && offset_of(Token, role) == 13 && offset_of(Token, spelling) == 14)
 	doc := r.doc
 	if intrinsics.expect(names_expanded(doc, name), false) {
 		return member_expanded(r, at, name, dups)
@@ -93,22 +91,9 @@ member_plain :: #force_inline proc(r: Reader, at: Node_Index, node: Node, name: 
 		kp := nodes[at + 1:] if first else nodes[at + Node_Index(node.n) - 2:]
 		step := 2 if first else -2
 		for rem := child_n; rem > 0; rem -= 1 {
-			key_n: u32
-			when ODIN_ENDIAN == .Little {
-				#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
-				hdr := (^u64)(uintptr(kp) + 8)^
-				hi := u32(hdr >> 32)
-				if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
-					return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
-				}
-				key_n = u32(hdr)
-			} else {
-				t := kp[0]
-				if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-					key_n = t.n
-				} else {
-					return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
-				}
+			key_n, plain := plain_key_len(&kp[0])
+			if intrinsics.expect(!plain, false) {
+				return member_scan_slow(doc, at, at + 1, NO_NODE, name, first)
 			}
 			if int(key_n) == name_len {
 				a := src[kp[0].lo:]
@@ -140,24 +125,10 @@ member_scan_nested :: #force_no_inline proc "contextless" (doc: ^Document, at: N
 	name_p := raw_data(name)
 	found: [^]Node = nil
 	for kp := nodes[at + 1:]; kp < end_p; {
-		key_n: u32
-		when ODIN_ENDIAN == .Little {
-			#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
-			hdr := (^u64)(uintptr(kp) + 8)^
-			hi := u32(hdr >> 32)
-			if intrinsics.expect(((hi - u32(Kind.String)) & 0x0001_00FE) != 0, false) {
-				found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
-				return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
-			}
-			key_n = u32(hdr)
-		} else {
-			t := kp[0]
-			if intrinsics.expect(u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0, true) {
-				key_n = t.n
-			} else {
-				found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
-				return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
-			}
+		key_n, plain := plain_key_len(&kp[0])
+		if intrinsics.expect(!plain, false) {
+			found_idx := Node_Index((uintptr(found) - uintptr(nodes)) >> 4) if found != nil else NO_NODE
+			return member_scan_slow(doc, at, Node_Index((uintptr(kp) - uintptr(nodes)) >> 4), found_idx, name, first)
 		}
 		if int(key_n) == name_len {
 			a := src[kp[0].lo:]
