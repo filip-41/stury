@@ -28,7 +28,9 @@ meets it, and a debug build asserts it after a whole read). So the code point co
 lead bytes with no validation, and only text made at run time is validated first.
 
 A document's numbers are read when they are used. Sorting, grouping and statistics settle each key to a plain
-number once before they compare, so no comparison parses text.
+number once before they compare, so no comparison parses text; numeric `JSON_ORDER` sorts use an 8-bit LSD radix pass
+before falling back to full comparison. Built containers live in `container.odin`, and document-node accessors and
+cursors in `container_walk.odin`.
 
 ## Facts
 
@@ -43,11 +45,12 @@ no fact steps, so it says it cannot index with an object where the engine names 
 
 ## Overlays
 
-An overlay is an `edit.Overlay` over a document: an update through it records what changed and leaves every other
-byte to the base. `overlay_from_doc` makes one. Reading through an overlay reads the changed nodes from the overlay
-and the rest from the base. `fact_write` sets or removes a fact. What a format cannot spell is refused where that
-format writes its edits, not here. The overlay reads its base through one document index, so many updates under one
-container stay linear in their count.
+An overlay is an `edit.Overlay` over a document (`overlay.odin` for lifecycle and reads, `overlay_mut.odin` for
+mutations and fact writes, `overlay_reconcile.odin` for reconciliation): an update through it records what changed and
+leaves every other byte to the base. `overlay_from_doc` makes one. Reading through an overlay reads the changed nodes
+from the overlay and the rest from the base. `fact_write` sets or removes a fact. What a format cannot spell is refused
+where that format writes its edits, not here. The overlay reads its base through one document index, so many updates
+under one container stay linear in their count.
 
 ## Paths, patches and joins
 

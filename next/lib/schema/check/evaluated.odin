@@ -531,12 +531,12 @@ evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	for head := base; head < len(b.eval_queue) && b.err.kind == .None; head += 1 {
 		w := b.eval_queue[head]
 		b.scope = w.scope
-		names := make([dynamic]string, arena)
-		patterns := make([dynamic]^regex.Regex, arena)
-		refs := make([dynamic]^Evaluates, arena)
-		inners := make([dynamic]Inner, arena)
+		names := make([dynamic]string, b.tables)
+		patterns := make([dynamic]^regex.Regex, b.tables)
+		refs := make([dynamic]^Evaluates, b.tables)
+		inners := make([dynamic]Inner, b.tables)
 		collect_evaluates(b, d, arena, w.node, w.skip_own_uneval, w.ev, &names, &patterns, &refs, &inners, &b.eval_queue)
-		w.ev.names, w.ev.patterns, w.ev.refs, w.ev.inner = names[:], patterns[:], refs[:], inners[:]
+		w.ev.names, w.ev.patterns, w.ev.refs, w.ev.inner = clone_slice(b, names[:], arena), clone_slice(b, patterns[:], arena), clone_slice(b, refs[:], arena), clone_slice(b, inners[:], arena)
 	}
 	return root
 }
@@ -564,8 +564,8 @@ finish_static_evals :: proc(b: ^Builder) {
 		s := b.statics[i]
 		clear(&seen)
 		s.names = make(map[string]struct{}, b.arena)
-		patterns := make([dynamic]^regex.Regex, b.arena)
-		inners := make([dynamic]Inner, b.arena)
+		patterns := make([dynamic]^regex.Regex, b.tables)
+		inners := make([dynamic]Inner, b.tables)
 		push_checked(b, &pending, s.root)
 		for len(pending) > 0 {
 			ev := pop(&pending)
@@ -578,7 +578,7 @@ finish_static_evals :: proc(b: ^Builder) {
 			for inn in ev.inner { push_checked(b, &inners, inn) }
 			for sub in ev.refs { push_checked(b, &pending, sub) }
 		}
-		s.patterns, s.inner = patterns[:], inners[:]
+		s.patterns, s.inner = clone_slice(b, patterns[:], b.arena), clone_slice(b, inners[:], b.arena)
 		for inn in s.inner {
 			for ev in inn.evals { register_inner_static(b, ev) }
 			for ev in ([4]^Evaluates{inn.test_eval, inn.then_eval, inn.other_eval, inn.body_eval}) { register_inner_static(b, ev) }

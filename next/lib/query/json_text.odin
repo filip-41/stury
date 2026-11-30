@@ -34,22 +34,30 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 	if t := type_of(v); t != .Array && t != .Object {
 		return write_scalar(h, out, v, opts)
 	}
-	pretty := opts.indent != 0 || opts.tab
-	stack, serr := make([dynamic]Write_Frame, 0, 8, heap_allocator(h))
-	if serr != nil {
-		return fail_memory(h)
+	if v.kind == .Node {
+		d := (^Doc_Block)(v.p)
+		if can_write_node_direct(d, opts) {
+			return write_node_json(h, out, d, tape.Node_Index(v.n), opts, 0)
+		}
 	}
+	pretty := opts.indent != 0 || opts.tab
+	compact_utf8 := !pretty && !opts.ascii
+	st: Small_Stack(Write_Frame, 8)
 	defer {
-		for &f in stack {
+		for k in 0 ..< st.sp {
+			drop_write_frame(h, &st.buf[k])
+		}
+		for &f in st.dyn {
 			drop_write_frame(h, &f)
 		}
-		delete(stack)
+		delete(st.dyn)
 	}
-	open_write(h, out, &stack, retain(v), opts) or_return
-	for len(stack) > 0 {
-		f := &stack[len(stack) - 1]
+	open_write(h, out, &st, retain(v), opts) or_return
+	for small_stack_len(&st) > 0 {
+		f := small_stack_top(&st)
 		k, x: Value
 		more: bool
+		borrowed := false
 		if f.keys != nil {
 			if more = f.i < len(f.keys); more {
 				k = retain(f.keys[f.i])
@@ -61,68 +69,455 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 				}
 				f.i += 1
 			}
+		} else if f.v.kind == .Array {
+			items := items_of(f.v)
+			if more = f.i < len(items); more {
+				x = items[f.i]
+				f.i += 1
+				borrowed = true
+			}
+		} else if f.v.kind == .Object {
+			entries := entries_of(f.v)
+			if more = f.i < len(entries); more {
+				e := entries[f.i]
+				k, x = e.key, e.value
+				f.i += 1
+				borrowed = true
+			}
 		} else {
 			k, x, more = cursor_next(h, &f.c) or_return
 		}
 		object := type_of(f.v) == .Object
 		if !more {
 			if !f.first && pretty {
-				write_newline(h, out, opts, len(stack) - 1) or_return
+				write_newline(h, out, opts, small_stack_len(&st) - 1) or_return
 			}
 			put_byte(h, out, '}' if object else ']') or_return
 			drop_write_frame(h, f)
-			pop(&stack)
+			small_stack_pop(&st)
 			continue
 		}
-		s := put_byte(h, out, ',') if !f.first else .Ok
-		f.first = false
-		if s == .Ok && pretty { s = write_newline(h, out, opts, len(stack)) }
-		if s == .Ok && object { s = write_text(h, out, text_of(k), opts.ascii) }
-		release(h, k)
-		if object {
-			if s == .Ok { s = put_byte(h, out, ':') }
-			if s == .Ok && (opts.indent > 0 || opts.tab) { s = put_byte(h, out, ' ') }
+		s: Status
+		if compact_utf8 && object {
+			s = write_compact_key(h, out, text_of(k), !f.first)
+			f.first = false
+			if !borrowed {
+				release(h, k)
+			}
+		} else {
+			s = put_byte(h, out, ',') if !f.first else .Ok
+			f.first = false
+			if s == .Ok && pretty { s = write_newline(h, out, opts, small_stack_len(&st)) }
+			if s == .Ok && object { s = write_text(h, out, text_of(k), opts.ascii) }
+			if !borrowed {
+				release(h, k)
+			}
+			if object {
+				if s == .Ok { s = put_byte(h, out, ':') }
+				if s == .Ok && (opts.indent > 0 || opts.tab) { s = put_byte(h, out, ' ') }
+			}
 		}
 		if s != .Ok {
-			release(h, x)
+			if !borrowed {
+				release(h, x)
+			}
 			return s
 		}
 		if t := type_of(x); t == .Array || t == .Object {
-			if len(stack) > depth_limit(h) {
-				release(h, x)
+			if small_stack_len(&st) > depth_limit(h) {
+				if !borrowed {
+					release(h, x)
+				}
 				if opts.too_deep == "" {
 					return fail(h, .Depth, .To_Text)
 				}
 				put_bytes(h, out, opts.too_deep) or_return
 				continue
 			}
-			open_write(h, out, &stack, x, opts) or_return
+			if x.kind == .Node {
+				d := (^Doc_Block)(x.p)
+				if can_write_node_direct(d, opts) {
+					ns := write_node_json(h, out, d, tape.Node_Index(x.n), opts, small_stack_len(&st))
+					if !borrowed {
+						release(h, x)
+					}
+					ns or_return
+					continue
+				}
+			}
+			open_write(h, out, &st, retain(x) if borrowed else x, opts) or_return
 			continue
 		}
 		s = write_scalar(h, out, x, opts)
-		release(h, x)
+		if !borrowed {
+			release(h, x)
+		}
 		s or_return
 	}
 	return .Ok
 }
 
-@(private)
-put_byte :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, c: u8) -> Status {
-	_, err := append(out, c)
-	return .Ok if err == nil else fail_memory(h)
+@(private = "file")
+ensure_room :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Status {
+	if cap(out) - len(out) >= need {
+		return .Ok
+	}
+	return grow_out(h, out, need)
+}
+
+@(private = "file", cold)
+grow_out :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, need: int) -> Status {
+	want := max(len(out) + need, max(2 * cap(out), 64))
+	if reserve(out, want) != nil {
+		return fail_memory(h)
+	}
+	return .Ok
 }
 
 @(private)
-put_bytes :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Status {
-	if cap(out) - len(out) < len(s) {
-		if reserve(out, len(out) + len(s)) != nil {
-			return fail_memory(h)
-		}
-	}
+put_byte :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, c: u8) -> Status #no_bounds_check {
+	ensure_room(h, out, 1) or_return
+	raw := (^runtime.Raw_Dynamic_Array)(out)
+	([^]u8)(raw.data)[raw.len] = c
+	raw.len += 1
+	return .Ok
+}
+
+@(private)
+put_bytes :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Status #no_bounds_check {
+	ensure_room(h, out, len(s)) or_return
 	raw := (^runtime.Raw_Dynamic_Array)(out)
 	intrinsics.mem_copy_non_overlapping(&([^]u8)(raw.data)[raw.len], raw_data(s), len(s))
 	raw.len += len(s)
 	return .Ok
+}
+
+@(private = "file")
+write_plain_quoted :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Status #no_bounds_check {
+	need := len(s) + 2
+	ensure_room(h, out, need) or_return
+	raw := (^runtime.Raw_Dynamic_Array)(out)
+	dst := ([^]u8)(raw.data)[raw.len:]
+	dst[0] = '"'
+	intrinsics.mem_copy_non_overlapping(&dst[1], raw_data(s), len(s))
+	dst[need - 1] = '"'
+	raw.len += need
+	return .Ok
+}
+
+@(private = "file")
+write_compact_key :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string, comma: bool) -> Status #no_bounds_check {
+	if intrinsics.expect(plain_run_end(s, 0) == len(s), true) {
+		need := len(s) + 3 + int(comma)
+		ensure_room(h, out, need) or_return
+		raw := (^runtime.Raw_Dynamic_Array)(out)
+		dst := ([^]u8)(raw.data)[raw.len:]
+		off := 0
+		if comma {
+			dst[0] = ','
+			off = 1
+		}
+		dst[off] = '"'
+		intrinsics.mem_copy_non_overlapping(&dst[off + 1], raw_data(s), len(s))
+		dst[off + 1 + len(s)] = '"'
+		dst[off + 2 + len(s)] = ':'
+		raw.len += need
+		return .Ok
+	}
+	return write_compact_key_slow(h, out, s, comma)
+}
+
+@(private = "file", cold)
+write_compact_key_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string, comma: bool) -> Status {
+	if comma {
+		put_byte(h, out, ',') or_return
+	}
+	write_text(h, out, s, false) or_return
+	return put_byte(h, out, ':')
+}
+
+@(private = "file")
+can_write_node_direct :: #force_inline proc "contextless" (d: ^Doc_Block, opts: Json_Options) -> bool {
+	return !opts.sort_keys && d.doc.partial == nil && d.doc.ext == nil &&
+		.Held not_in d.doc.flags && d.flags & BLOCK_GROUPS_NAMES == 0 &&
+		(d.doc.format == nil || .Binary not_in d.doc.format.caps)
+}
+
+@(private = "file")
+Node_Frame :: struct {
+	c:            tape.Children,
+	next, end:    tape.Node_Index,
+	is_obj:       bool,
+	first:        bool,
+	use_children: bool,
+}
+
+@(private = "file")
+write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.Node_Index, opts: Json_Options, base_depth: int) -> Status #no_bounds_check {
+	nodes := raw_data(d.doc.nodes)
+	src := d.doc.src
+	pretty := opts.indent != 0 || opts.tab
+	compact_utf8 := !pretty && !opts.ascii
+	json_nums := d.doc.format != nil && .Json_Numbers in d.doc.format.caps
+	max_depth := depth_limit(h)
+
+	st: Small_Stack(Node_Frame, 8)
+	defer {
+		for k in 0 ..< st.sp {
+			if st.buf[k].use_children {
+				tape.destroy_children(&st.buf[k].c)
+			}
+		}
+		for &f in st.dyn {
+			if f.use_children {
+				tape.destroy_children(&f.c)
+			}
+		}
+		delete(st.dyn)
+	}
+
+	open_node :: #force_inline proc(
+		h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, nodes: [^]tape.Node, src: []u8,
+		st: ^Small_Stack(Node_Frame, 8), at: tape.Node_Index,
+		compact_utf8, json_nums: bool, opts: Json_Options, depth, max_depth: int,
+	) -> Status #no_bounds_check {
+		t := nodes[at]
+		is_obj := t.kind == .Object
+		if t.n <= 1 {
+			return put_bytes(h, out, "{}" if is_obj else "[]")
+		}
+		if !is_obj {
+			put_byte(h, out, '[') or_return
+			return small_stack_push(h, st, Node_Frame{next = at + 1, end = at + tape.Node_Index(t.n), first = true})
+		}
+		c, p, cerr := tape.children(reader(d), at, h.allocator)
+		if cerr != nil {
+			return fail_memory(h)
+		}
+		note_presence(h, p)
+		if p != .Found {
+			tape.destroy_children(&c)
+			return put_bytes(h, out, "{}")
+		}
+		if c.once && c.keys_n == 0 {
+			if compact_utf8 && t.n == 1 + 2 * u32(t.spelling & tape.MAX_CHILDREN) {
+				return write_flat_node_object(h, out, d, nodes, src, at, t, json_nums, opts, depth, max_depth)
+			}
+			put_byte(h, out, '{') or_return
+			return small_stack_push(h, st, Node_Frame{next = at + 1, end = at + tape.Node_Index(t.n), is_obj = true, first = true})
+		}
+		if ps := put_byte(h, out, '{'); ps != .Ok {
+			tape.destroy_children(&c)
+			return ps
+		}
+		if ps := small_stack_push(h, st, Node_Frame{c = c, is_obj = true, first = true, use_children = true}); ps != .Ok {
+			tape.destroy_children(&c)
+			return ps
+		}
+		return .Ok
+	}
+
+	open_node(h, out, d, nodes, src, &st, root, compact_utf8, json_nums, opts, base_depth + 1, max_depth) or_return
+	for small_stack_len(&st) > 0 {
+		f := small_stack_top(&st)
+		key_at, val_at: tape.Node_Index
+		more: bool
+		if !f.use_children {
+			if more = f.next < f.end; more {
+				if f.is_obj {
+					key_at = f.next
+					val_at = f.next + 1
+				} else {
+					val_at = f.next
+				}
+				vt := nodes[val_at]
+				f.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+			}
+		} else {
+			p: tape.Presence
+			key_at, val_at, p = tape.next_child(reader(d), &f.c)
+			if p == .Found {
+				more = true
+			} else {
+				note_presence(h, p)
+			}
+		}
+		if !more {
+			if !f.first && pretty {
+				write_newline(h, out, opts, base_depth + small_stack_len(&st) - 1) or_return
+			}
+			put_byte(h, out, '}' if f.is_obj else ']') or_return
+			if f.use_children {
+				tape.destroy_children(&f.c)
+			}
+			small_stack_pop(&st)
+			continue
+		}
+		if compact_utf8 && f.is_obj {
+			kt := nodes[key_at]
+			if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
+				write_compact_key(h, out, string(src[kt.lo:][:kt.n]), !f.first) or_return
+			} else {
+				if !f.first {
+					put_byte(h, out, ',') or_return
+				}
+				write_node_decoded_string(h, out, d, kt, false) or_return
+				put_byte(h, out, ':') or_return
+			}
+			f.first = false
+		} else {
+			if !f.first {
+				put_byte(h, out, ',') or_return
+			}
+			f.first = false
+			if pretty {
+				write_newline(h, out, opts, base_depth + small_stack_len(&st)) or_return
+			}
+			if f.is_obj {
+				kt := nodes[key_at]
+				if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
+					write_text(h, out, string(src[kt.lo:][:kt.n]), opts.ascii) or_return
+				} else {
+					write_node_decoded_string(h, out, d, kt, opts.ascii) or_return
+				}
+				put_byte(h, out, ':') or_return
+				if opts.indent > 0 || opts.tab {
+					put_byte(h, out, ' ') or_return
+				}
+			}
+		}
+		vt := nodes[val_at]
+		if vt.kind >= .Array {
+			cur_depth := base_depth + small_stack_len(&st)
+			if cur_depth > max_depth {
+				if opts.too_deep == "" {
+					return fail(h, .Depth, .To_Text)
+				}
+				put_bytes(h, out, opts.too_deep) or_return
+				continue
+			}
+			open_node(h, out, d, nodes, src, &st, val_at, compact_utf8, json_nums, opts, cur_depth + 1, max_depth) or_return
+			continue
+		}
+		write_node_scalar(h, out, d, val_at, vt, json_nums, opts) or_return
+	}
+	return .Ok
+}
+
+// Writes a compact, non-ASCII-escaped, unique-key flat document object without pushing a frame.
+@(private = "file")
+write_flat_node_object :: proc(
+	h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, nodes: [^]tape.Node, src: []u8,
+	at: tape.Node_Index, t: tape.Node, json_nums: bool, opts: Json_Options, depth, max_depth: int,
+) -> Status #no_bounds_check {
+	put_byte(h, out, '{') or_return
+	end := at + tape.Node_Index(t.n)
+	first := true
+	for p := at + 1; p < end; p += 2 {
+		kt, vt := nodes[p], nodes[p + 1]
+		if intrinsics.expect(kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.spelling & tape.SPELLING_DECODE == 0, true) {
+			write_compact_key(h, out, string(src[kt.lo:][:kt.n]), !first) or_return
+		} else {
+			if !first {
+				put_byte(h, out, ',') or_return
+			}
+			write_node_decoded_string(h, out, d, kt, false) or_return
+			put_byte(h, out, ':') or_return
+		}
+		first = false
+		if intrinsics.expect(vt.kind < .Array, true) {
+			write_node_scalar(h, out, d, p + 1, vt, json_nums, opts) or_return
+		} else if depth > max_depth {
+			if opts.too_deep == "" {
+				return fail(h, .Depth, .To_Text)
+			}
+			put_bytes(h, out, opts.too_deep) or_return
+		} else {
+			put_bytes(h, out, "{}" if vt.kind == .Object else "[]") or_return
+		}
+	}
+	return put_byte(h, out, '}')
+}
+
+@(private = "file")
+write_node_scalar :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, at: tape.Node_Index, t: tape.Node, json_nums: bool, opts: Json_Options) -> Status #no_bounds_check {
+	#partial switch t.kind {
+	case .String, .Plain:
+		if intrinsics.expect(t.spelling & tape.SPELLING_DECODE == 0, true) {
+			s := string(d.doc.src[t.lo:][:t.n])
+			if intrinsics.expect(!opts.ascii && plain_run_end(s, 0) == len(s), true) {
+				return write_plain_quoted(h, out, s)
+			}
+			return write_text(h, out, s, opts.ascii)
+		}
+		return write_node_decoded_string(h, out, d, t, opts.ascii)
+	case .Number:
+		if intrinsics.expect(json_nums && t.spelling & tape.NUMBER_KIND == 0, true) {
+			return put_bytes(h, out, string(d.doc.src[t.lo:][:t.n]))
+		}
+		return write_node_number_slow(h, out, d, at, t, opts.double)
+	case .Null:
+		return put_bytes(h, out, "null")
+	case .False:
+		return put_bytes(h, out, "false")
+	case .True:
+		return put_bytes(h, out, "true")
+	case .Bytes:
+		return write_node_bytes_slow(h, out, d, t)
+	}
+	return .Ok
+}
+
+@(private = "file", cold)
+decode_node_text :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, t: tape.Node, buf: []u8) -> (s: string, owned: []u8, status: Status) {
+	room := tape.text_room(&d.doc, t)
+	if room == 0 {
+		return string(tape.span_bytes(&d.doc, t.lo, t.n)), nil, .Ok
+	}
+	dst: []u8
+	if room <= len(buf) {
+		dst = buf[:room]
+	} else {
+		owned = make([]u8, room, heap_allocator(h))
+		if owned == nil {
+			return "", nil, fail_memory(h)
+		}
+		dst = owned
+	}
+	ok: bool
+	s, ok = tape.node_text(&d.doc, t, dst)
+	if !ok {
+		delete(owned, heap_allocator(h))
+		return "", nil, fail(h, .Parse, .To_Text)
+	}
+	return s, owned, .Ok
+}
+
+@(private = "file", cold)
+write_node_decoded_string :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, t: tape.Node, ascii: bool) -> Status {
+	buf: [512]u8
+	s, owned := decode_node_text(h, d, t, buf[:]) or_return
+	defer delete(owned, heap_allocator(h))
+	return write_text(h, out, s, ascii)
+}
+
+@(private = "file", cold)
+write_node_number_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, at: tape.Node_Index, t: tape.Node, double: proc(buf: []u8, f: f64) -> string) -> Status {
+	if b := d.doc.src[t.lo:][:t.n]; tape.is_json_number(b) {
+		return put_bytes(h, out, string(b))
+	}
+	return write_number(h, out, Value{p = d, n = u32(at), kind = .Node}, double)
+}
+
+@(private = "file", cold)
+write_node_bytes_slow :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, t: tape.Node) -> Status {
+	if t.spelling & tape.SPELLING_DECODE == 0 {
+		return write_bytes_base64(h, out, d.doc.src[t.lo:][:t.n])
+	}
+	buf: [512]u8
+	s, owned := decode_node_text(h, d, t, buf[:]) or_return
+	defer delete(owned, heap_allocator(h))
+	return write_bytes_base64(h, out, transmute([]u8)s)
 }
 
 @(private)
@@ -134,7 +529,7 @@ drop_write_frame :: proc(h: ^Heap, f: ^Write_Frame) {
 }
 
 @(private)
-open_write :: proc(h: ^Heap, out: ^[dynamic]u8, stack: ^[dynamic]Write_Frame, v: Value, opts: Json_Options) -> Status {
+open_write :: proc(h: ^Heap, out: ^[dynamic]u8, st: ^Small_Stack(Write_Frame, 8), v: Value, opts: Json_Options) -> Status {
 	object := type_of(v) == .Object
 	if length_of(h, v) == 0 {
 		release(h, v)
@@ -152,7 +547,7 @@ open_write :: proc(h: ^Heap, out: ^[dynamic]u8, stack: ^[dynamic]Write_Frame, v:
 			return s
 		}
 		f.keys = keys
-	} else {
+	} else if v.kind != .Array && v.kind != .Object {
 		c, s := cursor_open(h, v)
 		if s != .Ok {
 			release(h, v)
@@ -160,9 +555,9 @@ open_write :: proc(h: ^Heap, out: ^[dynamic]u8, stack: ^[dynamic]Write_Frame, v:
 		}
 		f.c = c
 	}
-	if _, err := append(stack, f); err != nil {
+	if ps := small_stack_push(h, st, f); ps != .Ok {
 		drop_write_frame(h, &f)
-		return fail_memory(h)
+		return ps
 	}
 	return .Ok
 }
@@ -353,19 +748,7 @@ plain_scalar :: proc "contextless" (s: string, from: int) -> int #no_bounds_chec
 write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> Status {
 	HEX := "0123456789abcdef"
 	if plain_run_end(s, 0) == len(s) {
-		need := len(s) + 2
-		if cap(out) - len(out) < need {
-			if reserve(out, len(out) + need) != nil {
-				return fail_memory(h)
-			}
-		}
-		raw := (^runtime.Raw_Dynamic_Array)(out)
-		dst := ([^]u8)(raw.data)[raw.len:]
-		dst[0] = '"'
-		intrinsics.mem_copy_non_overlapping(&dst[1], raw_data(s), len(s))
-		dst[need - 1] = '"'
-		raw.len += need
-		return .Ok
+		return write_plain_quoted(h, out, s)
 	}
 	put_byte(h, out, '"') or_return
 	run := 0

@@ -1,5 +1,5 @@
-// JSON Schema applicator fragments, `unique` item checking, and `.One_Match` union verification
-// compiled onto v2 `check.Plan` and evaluated directly via `check.check_document` (zero JSON serialize-reparse!).
+// JSON Schema applicator fragments, `unique` item checking, and `.One_Match` union verification,
+// compiled to `check.Plan` and evaluated via `check.check_document`.
 package model
 
 import "base:runtime"

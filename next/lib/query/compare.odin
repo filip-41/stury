@@ -2,6 +2,7 @@ package query
 
 import "base:runtime"
 import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 
 // Order, equality and hashing of values, with no recursion over their depth.
 
@@ -611,6 +612,158 @@ hash_scalar :: proc(v: Value) -> u64 {
 	return spell.mix64(u64(t) + 1)
 }
 
+@(private = "file")
+RADIX_MIN :: 64
+
+@(private = "file")
+float_sort_bits :: #force_inline proc "contextless" (f: f64) -> u64 {
+	if f != f {
+		return 4 // NaN: above .True (3) and below -Inf (0x000F_FFFF_FFFF_FFFF)
+	}
+	x := 0.0 if f == 0 else f
+	u := transmute(u64)x
+	return u ~ (~u64(0) if u >> 63 != 0 else u64(1) << 63)
+}
+
+// Order-preserving `u64` key under `JSON_ORDER` for absent/null/bool/double and exact `i64` in `[-(1<<53), 1<<53]`.
+@(private = "file")
+radix_key :: #force_inline proc "contextless" (v: Value) -> (u64, bool) #no_bounds_check {
+	#partial switch v.kind {
+	case .Absent:
+		return 0, true
+	case .Null:
+		return 1, true
+	case .False:
+		return 2, true
+	case .True:
+		return 3, true
+	case .Int:
+		if v.i >= -(1 << 53) && v.i <= (1 << 53) {
+			return float_sort_bits(f64(v.i)), true
+		}
+		return 0, false
+	case .Double:
+		return float_sort_bits(v.f), true
+	case .Node:
+		d := (^Doc_Block)(v.p)
+		at := tape.Node_Index(v.n)
+		#partial switch d.doc.nodes[at].kind {
+		case .Null:
+			return 1, true
+		case .False:
+			return 2, true
+		case .True:
+			return 3, true
+		case .Number:
+			num, ok := tape.node_number(&d.doc, at)
+			if !ok {
+				return 0, false
+			}
+			if num.kind == .Float {
+				if d.doc.format != nil && .Binary in d.doc.format.caps {
+					return 0, false
+				}
+				form, _ := tape.number_form(&d.doc, at)
+				if form.frac_digits != 0 || form.exponent || form.point || form.kind != 0 {
+					return float_sort_bits(transmute(f64)num.bits), true
+				}
+				return 0, false
+			}
+			if num.kind == .Int {
+				i := i64(num.bits)
+				if i >= -(1 << 53) && i <= (1 << 53) {
+					return float_sort_bits(f64(i)), true
+				}
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// Stable 8-bit LSD radix sort when every key is absent, null, boolean, or an IEEE-754-exact number under `JSON_ORDER`.
+@(private = "file", require_results)
+radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool, ties: []bool) -> (done: bool, status: Status) #no_bounds_check {
+	if _, ok := radix_key(keys[0]); !ok {
+		return false, .Ok
+	}
+	Placed :: struct {
+		bits: u64,
+		at:   u32,
+	}
+	n, alloc := len(keys), heap_allocator(h)
+	buf := make([]Placed, 2 * n, alloc)
+	if buf == nil {
+		return false, fail_memory(h)
+	}
+	defer delete(buf, alloc)
+	a, b := buf[:n], buf[n:]
+	counts: [8][256]u32
+	all_of, any_of := ~u64(0), u64(0)
+	for v, i in keys {
+		u, ok := radix_key(v)
+		if !ok {
+			return false, .Ok
+		}
+		if descending {
+			u = ~u
+		}
+		a[i] = {u, u32(i)}
+		all_of &= u
+		any_of |= u
+		counts[0][u & 0xFF] += 1
+		counts[1][(u >> 8) & 0xFF] += 1
+		counts[2][(u >> 16) & 0xFF] += 1
+		counts[3][(u >> 24) & 0xFF] += 1
+		counts[4][(u >> 32) & 0xFF] += 1
+		counts[5][(u >> 40) & 0xFF] += 1
+		counts[6][(u >> 48) & 0xFF] += 1
+		counts[7][u >> 56] += 1
+	}
+	diff := all_of ~ any_of
+	last_pass := -1
+	for d in 0 ..< 8 {
+		if (diff >> (8 * uint(d))) & 0xFF != 0 {
+			last_pass = d
+		}
+	}
+	for d in 0 ..< 8 {
+		shift := 8 * uint(d)
+		if (diff >> shift) & 0xFF == 0 {
+			continue
+		}
+		c := &counts[d]
+		at := u32(0)
+		for &x in c {
+			x, at = at, at + x
+		}
+		if d == last_pass && ties == nil {
+			for p in a {
+				digit := (p.bits >> shift) & 0xFF
+				out[c[digit]] = int(p.at)
+				c[digit] += 1
+			}
+			return true, .Ok
+		}
+		for p in a {
+			digit := (p.bits >> shift) & 0xFF
+			b[c[digit]] = p
+			c[digit] += 1
+		}
+		a, b = b, a
+	}
+	for p, i in a {
+		out[i] = int(p.at)
+	}
+	if ties != nil {
+		ties[0] = false
+		for i in 1 ..< n {
+			ties[i] = a[i].bits == a[i - 1].bits
+		}
+	}
+	return true, .Ok
+}
+
 // The order of the values `keys` into `out`, ascending or `descending`, equal values in their first order. `ties[k]`,
 // when given, is whether `out[k]` equals `out[k - 1]` in that order. A document's numbers and unescaped strings are read
 // once before the sort, so that no compare parses text. A long list of strings is grouped by hash,
@@ -624,8 +777,10 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 		}
 		return .Ok
 	}
-	for i in 0 ..< n {
-		out[i] = i
+	if n >= RADIX_MIN && coll == JSON_ORDER {
+		if radix_number_order(h, keys, out, descending, ties) or_return {
+			return .Ok
+		}
 	}
 	alloc := heap_allocator(h)
 	settled := settled_keys(h, keys) or_return
@@ -633,6 +788,9 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 	by := settled if settled != nil else keys
 	if ties != nil && n >= GROUP_MIN && all_strings(by) {
 		return group_order(h, by, out, descending, ties)
+	}
+	for i in 0 ..< n {
+		out[i] = i
 	}
 	buf := make([]int, n, alloc)
 	if buf == nil {

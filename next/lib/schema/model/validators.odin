@@ -274,6 +274,7 @@ register_reg_named_validator_typed :: proc(reg: ^Registry, name: string, $V: typ
 	return .Invalid_Argument if reg == nil else register_named_validator_typed(&reg.named_validators, name, V, check_fn)
 }
 
+@(private)
 lookup_named_validator :: proc(vr: ^Validator_Registry, name: string) -> (v: Named_Validator, ok: bool) {
 	if vr == nil || len(vr.entries) == 0 { return {}, false }
 	return vr.entries[name]

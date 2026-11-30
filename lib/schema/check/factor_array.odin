@@ -119,7 +119,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	}
 
 	fa.spine_unique, fa.need_unique = fb.spine_unique, need_unique
-	counts_list := make([dynamic]Factor_Count, arena)
+	counts_list := make([dynamic]Factor_Count, b.tables)
 	for pt, pi in fb.parts {
 		bit := u64(1) << uint(pi)
 		if pt.is_presence || pt.is_contains { continue }
@@ -129,7 +129,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		}
 		if pt.arr >= 0 && !pt.no_eval && d.arrays[pt.arr].items != rules.NONE { fa.eval_all_items |= bit }
 	}
-	fa.counts = counts_list[:]
+	fa.counts = clone_slice(b, counts_list[:], arena)
 
 	if len(fb.contains) > 0 {
 		clist, cerr := make([]Factor_Contains, len(fb.contains), arena)
@@ -159,7 +159,6 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	rest_fm, ok := build_array_member(&fb, -1)
 	if !ok { return nil }
 	fa.rest = rest_fm
-	push_checked(b, &b.factors, f)
 	return f
 }
 

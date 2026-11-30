@@ -245,20 +245,6 @@ hash_index_lookup :: proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, st
 	return idx.packed[g.lo:g.lo + g.count], .Ok
 }
 
-// Reports whether at least one row in `idx` matches `key`.
-@(require_results)
-hash_index_has :: proc(idx: ^Hash_Index, key: Value) -> (found: bool, status: Status) {
-	_, found, status = lookup_group(idx, key, false)
-	return
-}
-
-// Returns the number of rows matching `key`.
-@(require_results)
-hash_index_count :: proc(idx: ^Hash_Index, key: Value) -> (count: int, status: Status) {
-	gi, found := lookup_group(idx, key, false) or_return
-	return (int(idx.groups[gi].count) if found else 0), .Ok
-}
-
 // Combines a matched `(left, right)` pair (or `(left, NULL)` when `!has_right` under left outer join)
 // according to `combine`.
 @(require_results)

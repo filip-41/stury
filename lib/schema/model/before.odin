@@ -1,4 +1,4 @@
-// Before-load value coercions operating natively on `rules.Value` (zero serialize-reparse).
+// Before-load value coercions operating natively on `rules.Value`.
 package model
 
 import "base:runtime"

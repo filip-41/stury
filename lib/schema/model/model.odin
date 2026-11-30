@@ -10,6 +10,7 @@ import "core:strings"
 // Tracks which members of a struct were explicitly present in a load or patch (inline 128-bit + wide fallback).
 Fields_Set :: struct { bits: [2]u64, wide: []u64 }
 
+@(private)
 fields_set_has :: proc "contextless" (s: Fields_Set, idx: int) -> bool {
 	if idx < 0 { return false }
 	if idx < 128 { return (s.bits[idx / 64] >> uint(idx % 64)) & 1 != 0 }
@@ -17,6 +18,7 @@ fields_set_has :: proc "contextless" (s: Fields_Set, idx: int) -> bool {
 	return w < len(s.wide) && (s.wide[w] >> uint((idx - 128) % 64)) & 1 != 0
 }
 
+@(private)
 fields_set_set :: proc(s: ^Fields_Set, idx, total_fields: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
 	if idx < 0 { return nil }
 	if idx < 128 { s.bits[idx / 64] |= u64(1) << uint(idx % 64); return nil }

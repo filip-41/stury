@@ -10,6 +10,7 @@ import "core:reflect"
 import "core:time"
 import "stury:lib/base/kernel"
 
+@(private)
 Make_Default :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runtime.Allocator_Error
 
 // `Pod` copies `size` bytes, `String` clones the bytes, `Complex` copies through `copy_value`. `is_zero` lets the plan

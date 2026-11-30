@@ -13,6 +13,7 @@ import jschema "stury:lib/schema/schema"
 
 // Node visits one walk of a plan or a schema document may make when `Budget.steps` is 0. A plan whose types share fields
 // is a graph, and a walk visits every path through it.
+@(private = "file")
 DEFAULT_VALIDATOR_WALK :: 65536
 
 @(private)

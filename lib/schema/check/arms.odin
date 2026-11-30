@@ -130,9 +130,9 @@ arm_record :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator,
 	return at
 }
 
-// Compiles `Use.applies` (full errors mode) and `Use.verdict` (optional conjoined fast path) for held node `node`.
+// Compiles `Use.applies` (full errors mode) and optional conjoined `verdict_rec` (`-1` for none) for held node `node`.
 @(private)
-checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, edge: rules.Rules) -> (applies: []Apply, verdict: []Apply) {
+checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, edge: rules.Rules) -> (applies: []Apply, verdict_rec: i32) {
 	push_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, list: ^[dynamic]Apply, target: rules.Node_Index, kw: string) {
 		site := [1]tape.Step{tape.Name(kw)}
 		saved := b.scope
@@ -157,7 +157,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	}
 
 	n := &d.nodes[node]
-	list := make([dynamic]Apply, arena)
+	list := make([dynamic]Apply, b.tables)
 
 	if has_own_keywords(b, d, n, edge) {
 		push_checked(b, &list, Apply{kind = .Own, record = arm_record(b, d, arena, node, nil, edge, bare = true)})
@@ -167,7 +167,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		push_ref(b, d, arena, &list, dynamic_target(b, d, n, dr), rules.dynamic_keyword(n))
 	}
 	if !push_arms(b, d, arena, &list, .All, "allOf", n.all_of) || !push_arms(b, d, arena, &list, .Any, "anyOf", n.any_of) || !push_arms(b, d, arena, &list, .One, "oneOf", n.one_of) {
-		return nil, nil
+		return nil, -1
 	}
 	if nt, has := n.not.?; has {
 		site := [1]tape.Step{tape.Name("not")}
@@ -185,13 +185,13 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			pats, perr := make([]Apply_Pattern, len(o.patterns), arena)
 			if perr != nil {
 				refuse_plan(b, .No_Memory)
-				return nil, nil
+				return nil, -1
 			}
 			for p, i in o.patterns {
 				re, rerr := rules.program_of(&b.programs, p.expression, arena, b.tables, automaton = false)
 				if rerr.kind != .None {
 					refuse_plan(b, .No_Memory if rerr.kind == .Memory else .Unsupported, "patternProperties")
-					return nil, nil
+					return nil, -1
 				}
 				expr := clone_str(b, arena, p.expression)
 				site := [2]tape.Step{tape.Name("patternProperties"), tape.Name(expr)}
@@ -209,7 +209,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			}
 			push_checked(b, &list, Apply{kind = .Patterns, keyword = "patternProperties", patterns = pats, named = named, additional = add_rec})
 		}
-		deps := make([dynamic]Apply_Dependent, arena)
+		deps := make([dynamic]Apply_Dependent, b.tables)
 		kw := "dependencies" if o.dependencies else "dependentSchemas"
 		for dep in o.dependents {
 			if dn, has := dep.node.?; has {
@@ -219,7 +219,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			}
 		}
 		if len(deps) > 0 {
-			push_checked(b, &list, Apply{kind = .Dependent, keyword = kw, dependents = deps[:]})
+			push_checked(b, &list, Apply{kind = .Dependent, keyword = kw, dependents = clone_slice(b, deps[:], arena)})
 		}
 		saved_ks := b.scope
 		keys := resolve_end(b, d, arena, o.keys)
@@ -250,7 +250,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			ops, err := make([]rules.Value, 1, arena)
 			if err != nil {
 				refuse_plan(b, .No_Memory)
-				return nil, nil
+				return nil, -1
 			}
 			ops[0] = clone_value(b, c, arena, b.tables)
 			push_checked(b, &list, Apply{kind = .Const, keyword = "const", operands = ops})
@@ -259,7 +259,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			ops, err := make([]rules.Value, len(n.enum_of), arena)
 			if err != nil {
 				refuse_plan(b, .No_Memory)
-				return nil, nil
+				return nil, -1
 			}
 			for v, i in n.enum_of {
 				ops[i] = clone_value(b, v, arena, b.tables)
@@ -274,17 +274,12 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		push_checked(b, &list, Apply{kind = .Unevaluated_Items, keyword = "unevaluatedItems", record = arm_record(b, d, arena, ui, UNEVALUATED_ITEMS[:]), evals = static_evaluates(b, arena, evaluates(b, d, arena, node, skip_own_uneval = true))})
 	}
 
-	applies = list[:]
+	applies = clone_slice(b, list[:], arena)
+	verdict_rec = -1
 	if conj := conjoin_verdict(b, d, arena, b.tables, node, edge); conj != rules.NONE {
-		v_list, err := make([]Apply, 1, arena)
-		if err != nil {
-			refuse_plan(b, .No_Memory)
-			return applies, nil
-		}
-		v_list[0] = Apply{kind = .Own, record = arm_record(b, d, arena, conj, nil)}
-		verdict = v_list
+		verdict_rec = arm_record(b, d, arena, conj, nil)
 	}
-	return applies, verdict
+	return applies, verdict_rec
 }
 
 @(private = "file")
@@ -312,7 +307,7 @@ has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, edg
 }
 
 // ============================================================================
-// Runtime `Pool` & `Held_Capture` (captures held values via v2 `build.Builder`)
+// Runtime `Pool` & `Held_Capture` (captures held values via `build.Builder`)
 // ============================================================================
 
 @(private)
@@ -582,11 +577,13 @@ capture_finish :: proc(h: ^Checker) -> bool {
 eval_held_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, at: u64) -> bool {
 	if h.fatal != .None || !charge_step_one(h) { return false }
 	u := &h.plan.uses[owner.meta]
-	applies := u.verdict if (h.sink == nil || h.quiet) && len(u.verdict) > 0 else u.applies
+	if (h.sink == nil || h.quiet) && u.verdict_rec > 0 {
+		return subcheck_node(h, doc, node, u.verdict_rec - 1, nil, owner, quiet = h.quiet)
+	}
 	all_ok := true
 	emit := h.sink != nil && !h.quiet
 
-	for &ap in applies {
+	for &ap in u.applies {
 		if h.fatal != .None { return false }
 		if !eval_apply(h, doc, node, owner, &ap, at, emit) {
 			all_ok = false

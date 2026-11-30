@@ -351,6 +351,7 @@ case_members :: proc(d: ^Data) -> u64 {
 	return each(d, d.logs, proc(d: ^Data, x: query.Value) -> u64 {
 		level, status := member(d, x, "level"), member(d, x, "status")
 		defer query.release(&d.h, level)
+		defer query.release(&d.h, status)
 		n, _ := query.as_i64(status)
 		return u64(n) + (1 << 32 if query.text_of(level) == "error" else 0)
 	})
@@ -358,7 +359,9 @@ case_members :: proc(d: ^Data) -> u64 {
 
 // `sort_by(.duration_ms)`.
 case_sort_by :: proc(d: ^Data) -> u64 {
-	r, s := query.sort_by(&d.h, d.logs, keys_by(d, d.logs, "duration_ms"))
+	keys := keys_by(d, d.logs, "duration_ms")
+	defer query.release(&d.h, keys)
+	r, s := query.sort_by(&d.h, d.logs, keys)
 	check(s, "sort_by")
 	return gone(d, r)
 }
@@ -372,21 +375,27 @@ case_sort :: proc(d: ^Data) -> u64 {
 
 // `group_by(.service)`.
 case_group_by :: proc(d: ^Data) -> u64 {
-	r, s := query.runs_by(&d.h, d.logs, keys_by(d, d.logs, "service"), .Group)
+	keys := keys_by(d, d.logs, "service")
+	defer query.release(&d.h, keys)
+	r, s := query.runs_by(&d.h, d.logs, keys, .Group)
 	check(s, "group_by")
 	return gone(d, r)
 }
 
 // `unique_by(.level)`.
 case_unique_by :: proc(d: ^Data) -> u64 {
-	r, s := query.runs_by(&d.h, d.logs, keys_by(d, d.logs, "level"), .First)
+	keys := keys_by(d, d.logs, "level")
+	defer query.release(&d.h, keys)
+	r, s := query.runs_by(&d.h, d.logs, keys, .First)
 	check(s, "unique_by")
 	return gone(d, r)
 }
 
 // `max_by(.bytes)`.
 case_max_by :: proc(d: ^Data) -> u64 {
-	r, s := query.extreme_by(&d.h, d.logs, keys_by(d, d.logs, "bytes"), true)
+	keys := keys_by(d, d.logs, "bytes")
+	defer query.release(&d.h, keys)
+	r, s := query.extreme_by(&d.h, d.logs, keys, true)
 	check(s, "max_by")
 	return gone(d, r)
 }
@@ -448,7 +457,9 @@ case_split :: proc(d: ^Data) -> u64 {
 // `map(.msg | ascii_upcase)`.
 case_upcase :: proc(d: ^Data) -> u64 {
 	return each(d, d.logs, proc(d: ^Data, x: query.Value) -> u64 {
-		up, s := query.ascii_case(&d.h, member(d, x, "msg"), true)
+		msg := member(d, x, "msg")
+		defer query.release(&d.h, msg)
+		up, s := query.ascii_case(&d.h, msg, true)
 		check(s, "ascii_upcase")
 		n := u64(len(query.text_of(up)))
 		query.release(&d.h, up)
@@ -475,6 +486,7 @@ case_time :: proc(d: ^Data) -> u64 {
 		defer query.release(&d.h, ts)
 		secs, s := query.rfc3339_seconds(&d.h, ts)
 		check(s, "fromdateiso8601")
+		defer query.release(&d.h, secs)
 		return u64(query.trunc_i64(secs))
 	})
 }
@@ -563,8 +575,10 @@ case_join :: proc(d: ^Data) -> u64 {
 case_stats :: proc(d: ^Data) -> u64 {
 	mean, ms := query.mean(&d.h, d.durs)
 	check(ms, "mean")
+	defer query.release(&d.h, mean)
 	median, ds := query.median(&d.h, d.durs)
 	check(ds, "median")
+	defer query.release(&d.h, median)
 	return u64(query.as_f64(mean) + query.as_f64(median))
 }
 
@@ -572,6 +586,9 @@ case_stats :: proc(d: ^Data) -> u64 {
 case_numbers :: proc(d: ^Data) -> u64 {
 	return each(d, d.logs, proc(d: ^Data, x: query.Value) -> u64 {
 		b, st, du := member(d, x, "bytes"), member(d, x, "status"), member(d, x, "duration_ms")
+		defer query.release(&d.h, b)
+		defer query.release(&d.h, st)
+		defer query.release(&d.h, du)
 		p, s := query.num_mul(&d.h, b, st)
 		check(s, "*")
 		r, as := query.num_add(&d.h, p, du)
@@ -770,10 +787,31 @@ main :: proc() {
 	check(s, "escape")
 	d.re, s = query.regex_compile(&d.h, &d.regexes, query.text_borrowed("time(out)?|refused"), .Oniguruma, {})
 	check(s, "regex")
-	d.services, s = query.runs_by(&d.h, d.logs, keys_by(d, d.logs, "service"), .First)
+	svc_keys := keys_by(d, d.logs, "service")
+	d.services, s = query.runs_by(&d.h, d.logs, svc_keys, .First)
+	query.release(&d.h, svc_keys)
 	check(s, "services")
 	d.appends = appends_patch(d)
 	d.empty = empty_items(d)
+	defer {
+		query.release(&d.h, d.empty)
+		query.release(&d.h, d.appends)
+		query.release(&d.h, d.services)
+		query.regex_cache_destroy(&d.regexes)
+		query.release(&d.h, d.escaped)
+		query.release(&d.h, d.texts)
+		query.release(&d.h, d.wide)
+		query.release(&d.h, d.durs)
+		query.release(&d.h, d.built)
+		query.release(&d.h, d.logs)
+		query.release(&d.h, d.logs_doc)
+		query.heap_destroy(&d.h)
+		delete(d.esc_src)
+		delete(d.text_src)
+		delete(d.wide_src)
+		delete(d.logs_src)
+		free(d)
+	}
 
 	logs_bytes := len(d.logs_src)
 	bench.run_with("members", logs_bytes, d, case_members)

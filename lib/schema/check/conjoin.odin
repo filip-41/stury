@@ -25,12 +25,12 @@ clone_with_room :: proc(src: []$T, allocator: runtime.Allocator) -> (out: [dynam
 // `unevaluatedProperties`/`unevaluatedItems`, compiles inline single patterns, and returns the working
 // `rules.Description`.
 @(private)
-conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables: runtime.Allocator) -> (d: rules.Description) {
-	d = {allocator = tables, root = src.root, uri = src.uri, anchors = src.anchors, bases = src.bases}
+conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables, vec_alloc: runtime.Allocator) -> (d: rules.Description) {
+	d = {allocator = vec_alloc, root = src.root, uri = src.uri, anchors = src.anchors, bases = src.bases}
 	e1, e2, e3: runtime.Allocator_Error
-	d.nodes, e1 = clone_with_room(src.nodes[:], tables)
-	d.arrays, e2 = clone_with_room(src.arrays[:], tables)
-	d.objects, e3 = clone_with_room(src.objects[:], tables)
+	d.nodes, e1 = clone_with_room(src.nodes[:], vec_alloc)
+	d.arrays, e2 = clone_with_room(src.arrays[:], vec_alloc)
+	d.objects, e3 = clone_with_room(src.objects[:], vec_alloc)
 	if e1 != nil || e2 != nil || e3 != nil {
 		refuse_plan(b, .No_Memory)
 		return

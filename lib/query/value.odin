@@ -208,7 +208,7 @@ Heap :: struct {
 	depth:     int,
 	// A read reached a value a partial document did not keep, which it read as absent.
 	tainted:         bool,
-	// Optional hook (wired by `Overlay` in Phase 2A) backing writes to fact paths.
+	// Optional hook backing writes to fact paths.
 	write_fact:      Fact_Writer,
 	write_fact_data: rawptr,
 }

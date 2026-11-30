@@ -23,7 +23,7 @@ Spec :: struct {
 Flip :: enum u8 { None, Upper, Lower }
 
 format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (res: Value, status: Status) {
-	// glibc, whose answers v2 gives everywhere, names the zone of a time timegm settles GMT.
+	// glibc names the zone of a time timegm settles GMT.
 	lay := Layout{zone = {name = "GMT"}}
 	if is_number(tm) {
 		at := instant_of(h, tm, zones, local) or_return

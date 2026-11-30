@@ -1,5 +1,5 @@
 // Built-in carriers (`time.Time`, `uuid.Identifier`, `Email`, `Base64`, `Hex`, `Decimal`), `Number_Text` which is matched
-// apart from them, and user-defined `Custom(T, C)` carriers operating natively without serialize-reparse.
+// apart from them, and user-defined `Custom(T, C)` carriers.
 package model
 
 import "base:intrinsics"

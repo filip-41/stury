@@ -55,18 +55,18 @@ tw_drop :: proc(w: ^Token_Writer) {
 }
 
 @(private)
-tw_take :: proc(w: ^Token_Writer, kind: write.Token_Kind, text: string) -> write.Error {
+tw_take :: #force_inline proc(w: ^Token_Writer, kind: write.Token_Kind, text: string) -> write.Error {
 	if w.err == nil { w.err = write.token_tape_take(&w.tt, kind, text) }
 	return w.err
 }
 
-@(private) tw_open_object :: proc(w: ^Token_Writer) { tw_take(w, .Object, "") }
-@(private) tw_open_array :: proc(w: ^Token_Writer)  { tw_take(w, .Array, "") }
-@(private) tw_close :: proc(w: ^Token_Writer)       { tw_take(w, .Close, "") }
-@(private) tw_key :: proc(w: ^Token_Writer, name: string) { tw_take(w, .Key, name) }
-@(private) tw_bool :: proc(w: ^Token_Writer, b: bool) { tw_take(w, .True if b else .False, "") }
-@(private) tw_number :: proc(w: ^Token_Writer, text: string) { tw_take(w, .Number, text) }
-@(private) tw_string :: proc(w: ^Token_Writer, s: string) { tw_take(w, .String, s) }
+@(private) tw_open_object :: #force_inline proc(w: ^Token_Writer) { tw_take(w, .Object, "") }
+@(private) tw_open_array :: #force_inline proc(w: ^Token_Writer)  { tw_take(w, .Array, "") }
+@(private) tw_close :: #force_inline proc(w: ^Token_Writer)       { tw_take(w, .Close, "") }
+@(private) tw_key :: #force_inline proc(w: ^Token_Writer, name: string) { tw_take(w, .Key, name) }
+@(private) tw_bool :: #force_inline proc(w: ^Token_Writer, b: bool) { tw_take(w, .True if b else .False, "") }
+@(private) tw_number :: #force_inline proc(w: ^Token_Writer, text: string) { tw_take(w, .Number, text) }
+@(private) tw_string :: #force_inline proc(w: ^Token_Writer, s: string) { tw_take(w, .String, s) }
 
 // A string of text the checked document or the caller chose, which may not be UTF-8: each bad byte is spelled U+FFFD.
 @(private)
@@ -100,6 +100,26 @@ tw_int :: proc(w: ^Token_Writer, n: i64) {
 @(private)
 tw_value :: proc(w: ^Token_Writer, v: rules.Value, scratch: runtime.Allocator) -> bool {
 	if w.err != nil { return false }
+	#partial switch x in v {
+	case nil, rules.Null: tw_take(w, .Null, ""); return w.err == nil
+	case bool:            tw_bool(w, x); return w.err == nil
+	case string:          tw_string(w, x); return w.err == nil
+	case i64:             tw_int(w, x); return w.err == nil
+	case u64:             tw_uint(w, x); return w.err == nil
+	case rules.Number_Text:
+		s := x.text[1:] if len(x.text) > 0 && x.text[0] == '+' else x.text
+		if tape.is_json_number(transmute([]u8)s) {
+			tw_number(w, s)
+			return w.err == nil
+		}
+	case rules.Node_Ref:
+		if x.doc == nil || x.node == tape.NO_NODE || int(x.node) >= len(x.doc.nodes) {
+			w.err = write.Refused{}
+			return false
+		}
+		if err := write.tokens_of(x.doc, x.node, w, tw_take, scratch); err != nil && w.err == nil { w.err = err }
+		return w.err == nil
+	}
 	if err := value_tokens(v, w, tw_take, &w.frames); err != nil && w.err == nil { w.err = err }
 	return w.err == nil
 }

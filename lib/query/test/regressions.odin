@@ -730,3 +730,178 @@ compare_write_json_and_pointer_index_budget_and_bounds :: proc(t: ^testing.T) {
 	query.clear_error(h)
 	h.limit = 0
 }
+
+@(test)
+radix_number_sort_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// 80 elements (>= RADIX_MIN) mixing null, bools, NaN, -Inf, negative/positive floats, -0.0/0/0.0 ties, exact 2^53, +Inf.
+	vals, vs := query.make_array(h, 80)
+	testing.expect_value(t, vs, query.Status.Ok)
+	defer query.release(h, vals)
+	keys, ks := query.make_array(h, 80)
+	testing.expect_value(t, ks, query.Status.Ok)
+	defer query.release(h, keys)
+
+	nan := query.double_value(math.nan_f64())
+	ninf := query.double_value(math.inf_f64(-1))
+	pinf := query.double_value(math.inf_f64(1))
+	nzero := query.double_value(math.copy_sign(f64(0), -1))
+	specials := [?]query.Value{
+		pinf, query.int_value(1 << 53), query.double_value(1.5), query.double_value(1.0), query.int_value(1),
+		query.double_value(0.0), query.int_value(0), nzero, query.double_value(-1.5), ninf,
+		nan, query.TRUE, query.FALSE, query.NULL, nan,
+	}
+	for i in 0 ..< 80 {
+		k := specials[i] if i < len(specials) else query.double_value(f64(50 - i) * 0.25)
+		testing.expect_value(t, query.append_owned(h, &vals, query.int_value(i64(i))), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &keys, k), query.Status.Ok)
+	}
+
+	sorted, ss := query.sort_by(h, vals, keys)
+	testing.expect_value(t, ss, query.Status.Ok)
+	defer query.release(h, sorted)
+	items := query.items_of(sorted)
+	key_items := query.items_of(keys)
+	for i in 1 ..< len(items) {
+		a_idx, _ := query.as_i64(items[i - 1])
+		b_idx, _ := query.as_i64(items[i])
+		c, cs := query.compare(h, key_items[a_idx], key_items[b_idx])
+		testing.expect_value(t, cs, query.Status.Ok)
+		testing.expect(t, c <= 0)
+		if c == 0 {
+			testing.expect(t, a_idx < b_idx) // stability preserved
+		}
+	}
+
+	// runs_by(.Group) verifies ties across -0.0, 0, 0.0 and duplicate NaNs.
+	grouped, gs := query.runs_by(h, vals, keys, .Group)
+	testing.expect_value(t, gs, query.Status.Ok)
+	defer query.release(h, grouped)
+	total := 0
+	for g in query.items_of(grouped) {
+		gitems := query.items_of(g)
+		testing.expect(t, len(gitems) > 0)
+		total += len(gitems)
+		first_idx, _ := query.as_i64(gitems[0])
+		for k in 1 ..< len(gitems) {
+			idx, _ := query.as_i64(gitems[k])
+			c, cs := query.compare(h, key_items[first_idx], key_items[idx])
+			testing.expect_value(t, cs, query.Status.Ok)
+			testing.expect_value(t, c, 0)
+		}
+	}
+	testing.expect_value(t, total, 80)
+
+	// Descending sort preserves stability and exact reverse order.
+	desc_v, dvs := query.built(h, vals)
+	testing.expect_value(t, dvs, query.Status.Ok)
+	defer query.release(h, desc_v)
+	testing.expect_value(t, query.own_array(h, &desc_v, 0), query.Status.Ok)
+	desc_k, dks := query.built(h, keys)
+	testing.expect_value(t, dks, query.Status.Ok)
+	defer query.release(h, desc_k)
+	testing.expect_value(t, query.own_array(h, &desc_k, 0), query.Status.Ok)
+	testing.expect_value(t, query.sort_values(h, query.items_of(desc_v), query.items_of(desc_k), descending = true), query.Status.Ok)
+	di, dk := query.items_of(desc_v), query.items_of(desc_k)
+	for i in 1 ..< len(di) {
+		c, cs := query.compare(h, dk[i - 1], dk[i])
+		testing.expect_value(t, cs, query.Status.Ok)
+		testing.expect(t, c >= 0)
+		if c == 0 {
+			a_idx, _ := query.as_i64(di[i - 1])
+			b_idx, _ := query.as_i64(di[i])
+			testing.expect(t, a_idx < b_idx)
+		}
+	}
+
+	// Exact i64 past 2^53 falls back cleanly without losing low-bit precision.
+	big_k, bks := query.make_array(h, 70)
+	testing.expect_value(t, bks, query.Status.Ok)
+	defer query.release(h, big_k)
+	base_i := i64(1) << 53
+	for i in 0 ..< 70 {
+		testing.expect_value(t, query.append_owned(h, &big_k, query.int_value(base_i + i64(69 - i))), query.Status.Ok)
+	}
+	big_sorted, bss := query.sort_by(h, big_k)
+	testing.expect_value(t, bss, query.Status.Ok)
+	defer query.release(h, big_sorted)
+	for v, i in query.items_of(big_sorted) {
+		got, ok := query.as_i64(v)
+		testing.expect(t, ok)
+		testing.expect_value(t, got, base_i + i64(i))
+	}
+
+	// Document nodes holding >u64 big integers (parsed as .Float with no point/exp) must fall back to exact order.
+	big_doc_b := strings.builder_make()
+	defer strings.builder_destroy(&big_doc_b)
+	strings.write_byte(&big_doc_b, '[')
+	for i in 0 ..< 70 {
+		if i > 0 { strings.write_byte(&big_doc_b, ',') }
+		strings.write_string(&big_doc_b, "100000000000000000001" if i % 2 == 0 else "100000000000000000000")
+	}
+	strings.write_byte(&big_doc_b, ']')
+	big_doc := read_text(t, h, strings.to_string(big_doc_b))
+	defer query.release(h, big_doc)
+	big_uniq, bus := query.runs_by(h, big_doc, query.ABSENT, .First)
+	testing.expect_value(t, bus, query.Status.Ok)
+	defer query.release(h, big_uniq)
+	testing.expect_value(t, as_json(h, big_uniq), `[100000000000000000000,100000000000000000001]`)
+
+	// Tight memory budget fails cleanly with .Memory.
+	h.limit = h.used + 16
+	_, oom_s := query.sort_by(h, vals, keys)
+	testing.expect_value(t, oom_s, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
+}
+
+@(test)
+write_node_json_direct_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	src := `[{"a":"plain","b":"line\n\"q\"\\b\u007f","u":"caf\u00e9","n":123.45,"t":true,"f":false,"z":null,"e":{},"l":[]},{"k":1,"k":2,"nested":{"x":[1,{"y":"ok"}]}}]`
+	doc_v := read_text(t, h, src)
+	defer query.release(h, doc_v)
+	deep_v, ds := query.built_deep(h, doc_v)
+	testing.expect_value(t, ds, query.Status.Ok)
+	defer query.release(h, deep_v)
+
+	opts_list := [?]query.Json_Options{
+		{},
+		{ascii = true},
+		{indent = 2},
+		{tab = true, ascii = true},
+	}
+	for opts in opts_list {
+		a_buf, b_buf := make([dynamic]u8), make([dynamic]u8)
+		defer { delete(a_buf); delete(b_buf) }
+		testing.expect_value(t, query.write_json(h, &a_buf, doc_v, opts), query.Status.Ok)
+		testing.expect_value(t, query.write_json(h, &b_buf, deep_v, opts), query.Status.Ok)
+		testing.expect_value(t, string(a_buf[:]), string(b_buf[:]))
+	}
+
+	// Depth limit on flat object's empty container and nested containers matches generic path.
+	h.depth = 2
+	defer { h.depth = 0 }
+	a_deep, b_deep := make([dynamic]u8), make([dynamic]u8)
+	defer { delete(a_deep); delete(b_deep) }
+	testing.expect_value(t, query.write_json(h, &a_deep, doc_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, query.write_json(h, &b_deep, deep_v, {too_deep = "<deep>"}), query.Status.Ok)
+	testing.expect_value(t, string(a_deep[:]), string(b_deep[:]))
+
+	err_buf := make([dynamic]u8)
+	defer delete(err_buf)
+	testing.expect_value(t, query.write_json(h, &err_buf, doc_v), query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
+	query.clear_error(h)
+}

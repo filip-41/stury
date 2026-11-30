@@ -170,9 +170,9 @@ hash_index_scalar_and_numeric_equality :: proc(t: ^testing.T) {
 	// NaN key never inserts or matches.
 	nan := query.double_value(transmute(f64)u64(0x7FF8000000000000))
 	testing.expect(t, query.hash_index_add(&idx, nan, query.NULL) == .Ok)
-	has_nan, ns := query.hash_index_has(&idx, nan)
+	m_nan, ns := query.hash_index_lookup(&idx, nan)
 	testing.expect_value(t, ns, query.Status.Ok)
-	testing.expect(t, !has_nan)
+	testing.expect_value(t, len(m_nan), 0)
 
 	// `index_by_field` normalizes `1` and `1.0` both to key `"1"`.
 	obj_single, is1 := query.index_by_field(h, rows, "k")

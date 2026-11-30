@@ -20,7 +20,7 @@ Fact_Info :: struct {
 	class:     Fact_Class,
 }
 
-// Ordered to match v1's error message listing.
+// Canonical fact catalogue; order determines the error-message listing.
 @(rodata)
 FACT_CATALOG := [?]Fact_Info {
 	{"comment",        .Comment,        false, .Comment},
@@ -315,7 +315,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 	return NULL, .Ok
 }
 
-// Hook signature for Phase 2A (`Overlay`) to back fact writes on values.
+// Hook signature backing fact writes on values.
 Fact_Writer :: #type proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value) -> (res: Value, status: Status)
 
 // Validates a fact write (`set_path` / `del_paths` on a fact step) and dispatches to `overlay_write_fact` / `Heap.write_fact`.
