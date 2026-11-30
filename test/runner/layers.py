@@ -33,7 +33,8 @@ def _layer(rel: str) -> int:
 
 
 def _is_test(rel: str) -> bool:
-    return "test" in rel.split("/")
+    parts = rel.split("/")
+    return "test" in parts or parts[0] == "testkit"
 
 
 def _is_format(rel: str) -> bool:
@@ -46,7 +47,7 @@ def _allowed(src: str, dst: str) -> bool:
         return dst == "test/util" or dst.startswith("test/util/")
     if _is_test(src):
         return True
-    if dst == "test" or dst.startswith("test/"):
+    if dst == "test" or dst.startswith("test/") or dst == "testkit" or dst.startswith("testkit/"):
         return False
     s, d = _layer(src), _layer(dst)
     if s < len(LAYERS):

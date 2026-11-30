@@ -80,9 +80,17 @@ TAKEN :: 2
 //	- A helper the system refuses never runs: a call handed to it is taken back by `finish`.
 //	- A pool with none still runs calls, on the caller alone.
 pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
+	if pool == nil {
+		return .Invalid_Argument
+	}
 	pool^ = {runner = {data = pool, start = start, finish = finish}}
 	w := workers > 0 ? workers : os.get_processor_core_count()
-	pool.helpers = make([]Helper, max(w - 1, 0), runtime.heap_allocator()) or_return
+	n := max(w - 1, 0)
+	// Reject counts whose byte size would overflow `int` inside `make` (also keeps `2*index + 4` in range).
+	if n > max(int) / size_of(Helper) {
+		return .Out_Of_Memory
+	}
+	pool.helpers = make([]Helper, n, runtime.heap_allocator()) or_return
 	pool.runner.threads = len(pool.helpers)
 	for &h, i in pool.helpers {
 		h = {pool = pool, index = i}
@@ -90,8 +98,18 @@ pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
 	return nil
 }
 
-// Starts the two children of helper `index` in the tree that also wakes them (`index` -1 is the caller), and the
-// children of any child the system refuses to start.
+// Counts `index` and its descendants in the binary wake tree below `total`.
+@(private = "file")
+subtree_size :: proc(index, total: int) -> int {
+	n := 1
+	for j in min(2 * index + 2, total) ..< min(2 * index + 4, total) {
+		n += subtree_size(j, total)
+	}
+	return n
+}
+
+// Starts the two children of helper `index` in the tree that also wakes them (`index` -1 is the caller). If the system
+// refuses a child, its subtree is marked settled without spawning descendants that would have no parent to wake them.
 @(private = "file")
 spawn_children :: proc(pool: ^Pool, index: int) {
 	// The pool allocates from the heap, never from the caller's arena.
@@ -101,10 +119,9 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 		if h.thread != nil {
 			h.thread.data = &h
 			thread.start(h.thread)
-		}
-		sync.atomic_add(&pool.settled, 1)
-		if h.thread == nil {
-			spawn_children(pool, h.index)
+			sync.atomic_add(&pool.settled, 1)
+		} else {
+			sync.atomic_add(&pool.settled, subtree_size(h.index, len(pool.helpers)))
 		}
 	}
 }
@@ -112,6 +129,10 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 // Stops the helper threads and frees what `pool_init` allocated. Call it once, after the last call has returned. The
 // pool is not usable afterwards.
 pool_destroy :: proc(pool: ^Pool) {
+	if pool == nil {
+		return
+	}
+	assert(!sync.atomic_load(&pool.active), "host.Pool destroyed while a call is active")
 	// Until every start has been tried, a helper's `thread` does not show whether it runs.
 	for pool.spawned && sync.atomic_load(&pool.settled) < len(pool.helpers) {
 		thread.yield()
@@ -153,12 +174,13 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	for &h in pool.helpers[:pool.handed] {
 		sync.atomic_store(&h.ready, HANDED)
 	}
-	for &h in pool.helpers[:min(2, pool.handed)] {
-		sync.futex_signal(&h.ready)
-	}
 	if !pool.spawned && pool.handed > 0 {
 		pool.spawned = true
 		spawn_children(pool, -1)
+	} else {
+		for &h in pool.helpers[:min(2, pool.handed)] {
+			sync.futex_signal(&h.ready)
+		}
 	}
 }
 
@@ -181,11 +203,12 @@ finish :: proc(data: rawptr) {
 			thread.yield()
 		}
 	}
+	now := time.tick_now()
 	if pool.current != nil {
-		adapt_width(pool, time.tick_since(pool.began), time.tick_since(waited))
+		adapt_width(pool, time.tick_diff(pool.began, now), time.tick_diff(waited, now))
 	}
-	pool.ended = time.tick_now()
-	sync.atomic_store(&pool.active, false)
+	pool.ended = now
+	assert(sync.atomic_exchange(&pool.active, false), "host.Pool finish without start")
 }
 
 // Shrinks the current task's width when the call spent too long in `wait` of its `span`, and grows it after `CALM`
@@ -205,10 +228,10 @@ adapt_width :: proc(pool: ^Pool, span, wait: time.Duration) {
 	if wait * WAIT_HIGH > span && w^ > 0 {
 		w^ -= max(w^ / SHRINK, 1)
 		pool.current.calm = 0
-	} else if wait * WAIT_LOW < span {
+	} else if w^ < len(pool.helpers) && wait * WAIT_LOW < span {
 		pool.current.calm += 1
 		if pool.current.calm >= CALM {
-			w^ = min(w^ + 1, len(pool.helpers))
+			w^ += 1
 			pool.current.calm = 0
 		}
 	}
@@ -259,9 +282,13 @@ helper_main :: proc(t: ^thread.Thread) {
 // Waits for `ready` to leave `IDLE`: spins for `SPIN` first when `spin` is set, then sleeps.
 @(private = "file")
 park :: proc(ready: ^sync.Futex, spin: bool) {
+	if !spin {
+		sync.futex_wait(ready, IDLE)
+		return
+	}
 	began := time.tick_now()
 	for spins := 0; sync.atomic_load(ready) == IDLE; spins += 1 {
-		if spins % 64 == 0 && (!spin || time.tick_since(began) > SPIN) {
+		if spins % 64 == 0 && time.tick_since(began) > SPIN {
 			sync.futex_wait(ready, IDLE)
 			return
 		}

@@ -20,6 +20,12 @@ deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, time.Duration(TIMEOUT_SECONDS) * time.Second)
 }
 
+// Whether a run visits a point of a sweep too long to run in full: one point in `of` by default, every point once
+// `ROUNDS >= of`, drawn from the test's seeded generator.
+sampled :: proc(of: int) -> bool {
+	return ROUNDS >= of || rand.int_max(of) < ROUNDS
+}
+
 // Scales a base randomized iteration count by `ROUNDS`.
 rounds :: proc "contextless" (n: int) -> int {
 	return n * ROUNDS
