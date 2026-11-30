@@ -1,0 +1,438 @@
+package query_test
+
+import "core:strings"
+import "core:testing"
+import "core:time"
+import "stury:lib/core/tape"
+import "stury:lib/query"
+import "stury:test/util"
+
+@(private = "file")
+fact_json :: proc(t: ^testing.T, h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, attr := "", is_attr := false, loc := #caller_location) -> string {
+	f, s := query.fact_read(h, v, kind, attr, is_attr)
+	testing.expect_value(t, s, query.Status.Ok, loc = loc)
+	defer query.release(h, f)
+	return as_json(h, f)
+}
+
+@(private = "file")
+member_of :: proc(h: ^query.Heap, v: query.Value, keys: ..string) -> query.Value {
+	cur := query.retain(v)
+	for k in keys {
+		next, _ := query.member(h, cur, k)
+		query.release(h, cur)
+		cur = next
+	}
+	return cur
+}
+
+@(test)
+tags_read_as_their_number_text_or_date :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"a": @foo 1, "b": #42 "x", "c": "2026-01-02", "d": 2}`, &MOCK_BINARY, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	c_at, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "c")
+	doc.flags += {.Dates}
+	doc.nodes[c_at].spelling |= tape.date_bits(.Local_Date)
+	v, s := query.document_value(h, doc, true)
+	testing.expect_value(t, s, query.Status.Ok)
+	defer query.release(h, v)
+	for c in ([?][2]string{{"a", `"foo"`}, {"b", "42"}, {"c", `"date-local"`}, {"d", "null"}}) {
+		m := member_of(h, v, c[0])
+		testing.expect_value(t, fact_json(t, h, m, .Tag), c[1])
+		query.release(h, m)
+	}
+}
+
+@(test)
+styles_read_by_name :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"a": "x", "b": "y"}`, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	a_at, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+	doc.flags += {.Styles}
+	doc.nodes[a_at].spelling |= tape.text_style_bits(.Single)
+	v, s := query.document_value(h, doc, true)
+	testing.expect_value(t, s, query.Status.Ok)
+	defer query.release(h, v)
+	a, b := member_of(h, v, "a"), member_of(h, v, "b")
+	defer query.release(h, a)
+	defer query.release(h, b)
+	testing.expect_value(t, fact_json(t, h, a, .Style), `"single"`)
+	testing.expect_value(t, fact_json(t, h, b, .Style), `"plain"`)
+	testing.expect_value(t, fact_json(t, h, v, .Style), `"block"`)
+}
+
+@(test)
+markup_facts_read_without_the_format :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	v := read_text(t, h, `{"r": ~id="r1" ~Title="a\"b" {"a": ^svg "1", "#text": "mid", "a": "2", "b": {"c": "deep"}}}`, &MOCK_MARKUP)
+	defer query.release(h, v)
+	r := member_of(h, v, "r")
+	defer query.release(h, r)
+	testing.expect_value(t, fact_json(t, h, r, .Attribute), `{"id":"r1","Title":"a\"b"}`)
+	testing.expect_value(t, fact_json(t, h, r, .Attribute, "id", true), `"r1"`)
+	testing.expect_value(t, fact_json(t, h, r, .Attribute, "none", true), "null")
+	testing.expect_value(t, fact_json(t, h, r, .Name), `"r"`)
+	testing.expect_value(t, fact_json(t, h, r, .Content), `"1mid2deep"`)
+	a := member_of(h, r, "a")
+	defer query.release(h, a)
+	second, _ := query.element(h, a, 1)
+	defer query.release(h, second)
+	first, _ := query.element(h, a, 0)
+	defer query.release(h, first)
+	testing.expect_value(t, fact_json(t, h, second, .Name), `"a"`)
+	testing.expect_value(t, fact_json(t, h, first, .Namespace), `"http://www.w3.org/2000/svg"`)
+	testing.expect_value(t, fact_json(t, h, second, .Namespace), "null")
+
+	testing.expect_value(t, fact_json(t, h, v, .Name), "null")
+}
+
+// The value `fact_write` gives for `nv` on member `key` of overlay `root`, which it takes.
+@(private = "file")
+write_fact :: proc(h: ^query.Heap, root: query.Value, key: string, kind: tape.Fact_Kind, nv: query.Value) -> (query.Value, query.Status) {
+	m, _ := query.member(h, root, key)
+	return query.fact_write(h, m, kind, "", false, nv)
+}
+
+@(test)
+tag_and_style_writes_replace_each_other_and_name_a_style :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"a": #7 1, "b": @t 2, "c": 3}`, &MOCK_BINARY, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	a, s := write_fact(h, root, "a", .Tag, query.text_borrowed("text"))
+	testing.expect_value(t, s, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, a, .Tag), `"text"`)
+	query.release(h, a)
+
+	b, bs := write_fact(h, root, "b", .Tag, query.int_value(-5))
+	testing.expect_value(t, bs, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, b, .Tag), "-5")
+	query.release(h, b)
+
+	c, cs := write_fact(h, root, "c", .Style, query.text_borrowed("hex"))
+	testing.expect_value(t, cs, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, c, .Style), `"hex"`)
+	query.release(h, c)
+
+	_, us := write_fact(h, root, "c", .Style, query.text_borrowed("bare"))
+	testing.expect_value(t, us, query.Status.Error)
+	query.clear_error(h)
+
+	big, _, _ := query.parse_number(h, "9223372036854775808")
+	_, ns := write_fact(h, root, "c", .Tag, big)
+	testing.expect_value(t, ns, query.Status.Error)
+	query.clear_error(h)
+
+	gone, gs := write_fact(h, root, "a", .Tag, query.NULL)
+	testing.expect_value(t, gs, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, gone, .Tag), "null")
+	query.release(h, gone)
+}
+
+// Names, namespaces and contents are read from the document whatever its format, for any node a key names.
+@(test)
+element_facts_read_with_no_format :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"r": {"a": ^svg "1", "#text": "mid", "f": true}}`, &MOCK_MARKUP, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	doc.format = nil
+	v, s := query.document_value(h, doc, true)
+	testing.expect_value(t, s, query.Status.Ok)
+	defer query.release(h, v)
+	// Nodes 2, 4 and 8 are the values of `r`, `a` and `f`, read by index as no member lookup runs with no format.
+	d := (^query.Doc_Block)(v.p)
+	r, _ := query.node_at(h, d, 2)
+	a, _ := query.node_at(h, d, 4)
+	f, _ := query.node_at(h, d, 8)
+	defer query.release(h, r)
+	defer query.release(h, a)
+	defer query.release(h, f)
+	testing.expect_value(t, fact_json(t, h, r, .Name), `"r"`)
+	testing.expect_value(t, fact_json(t, h, r, .Content), `"1midtrue"`)
+	testing.expect_value(t, fact_json(t, h, a, .Namespace), `"http://www.w3.org/2000/svg"`)
+	testing.expect_value(t, fact_json(t, h, f, .Name), `"f"`)
+
+	plain := read_text(t, h, `{"k": {"x": "1"}, "e": "a\nb"}`)
+	defer query.release(h, plain)
+	k, e := member_of(h, plain, "k"), member_of(h, plain, "e")
+	defer query.release(h, k)
+	defer query.release(h, e)
+	testing.expect_value(t, fact_json(t, h, k, .Name), `"k"`)
+	testing.expect_value(t, fact_json(t, h, e, .Name), `"e"`)
+	testing.expect_value(t, fact_json(t, h, k, .Content), `"1"`)
+}
+
+// A fact write never reads the format's name: what a format cannot spell is refused where its edits are written.
+@(test)
+fact_writes_do_not_depend_on_the_format_name :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	named := MOCK_MARKUP
+	named.name = "xml"
+	doc, err := build_text(`{"a": 1}`, &named, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+	a, s := write_fact(h, root, "a", .Comment, query.text_borrowed("a--b-"))
+	testing.expect_value(t, s, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, a, .Comment), `["a--b-"]`)
+	query.release(h, a)
+}
+
+// A repeated attribute name reads as its first, by name and in the set of every attribute.
+@(test)
+a_repeated_attribute_reads_as_its_first :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	v := read_text(t, h, `{"r": ~id="1" ~id="2" "x"}`, &MOCK_MARKUP)
+	defer query.release(h, v)
+	r := member_of(h, v, "r")
+	defer query.release(h, r)
+	testing.expect_value(t, fact_json(t, h, r, .Attribute, "id", true), `"1"`)
+	testing.expect_value(t, fact_json(t, h, r, .Attribute), `{"id":"1"}`)
+}
+
+// A tag number past what a number value holds is refused, not read as no tag.
+@(test)
+a_tag_number_past_every_number_is_refused :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	text := strings.concatenate({`{"a": #`, strings.repeat("9", 400, context.temp_allocator), ` 1}`}, context.temp_allocator)
+	v := read_text(t, h, text, &MOCK_BINARY)
+	defer query.release(h, v)
+	a := member_of(h, v, "a")
+	defer query.release(h, a)
+	f, s := query.fact_read(h, a, .Tag)
+	query.release(h, f)
+	testing.expect_value(t, s, query.Status.Error)
+	query.clear_error(h)
+}
+
+// The least of three runs, in the thread's retired instructions where the machine counts them, else in nanoseconds,
+// of reading fact `kind` of each of `count` repeated elements.
+@(private = "file")
+best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> (best: u64) {
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `{"r": {"a": [`)
+	for i in 0 ..< count {
+		if i > 0 { strings.write_string(&sb, ", ") }
+		strings.write_string(&sb, `{"b": "x"}`)
+	}
+	strings.write_string(&sb, "]}}")
+	v := read_text(t, h, strings.to_string(sb), &MOCK_MARKUP)
+	defer query.release(h, v)
+	r := member_of(h, v, "r")
+	defer query.release(h, r)
+	a := member_of(h, r, "a")
+	defer query.release(h, a)
+	elements := make([]query.Value, count)
+	defer delete(elements)
+	for i in 0 ..< count {
+		elements[i], _ = query.element(h, a, i)
+	}
+	defer for e in elements { query.release(h, e) }
+
+	best = max(u64)
+	for _ in 0 ..< 3 {
+		start, counted := util.thread_instructions()
+		tick := time.tick_now()
+		for e in elements {
+			name, s := query.fact_read(h, e, kind)
+			testing.expect_value(t, s, query.Status.Ok)
+			query.release(h, name)
+		}
+		end, _ := util.thread_instructions()
+		best = min(best, end - start if counted else u64(time.tick_since(tick)))
+	}
+	return best
+}
+
+@(test)
+element_names_of_a_repeated_name_grow_linearly :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Four times the elements: about 4x when each read is O(1), about 16x when it walks back over the elements before.
+	for kind in ([?]tape.Fact_Kind{.Name, .Namespace}) {
+		small := best_name_read_cost(t, 2_000, kind)
+		large := best_name_read_cost(t, 8_000, kind)
+		testing.expectf(t, large < small * 8, "%v: 4x elements cost %d against %d", kind, large, small)
+	}
+}
+
+@(test)
+fact_and_style_lists_match_their_tables :: proc(t: ^testing.T) {
+	util.deadline(t)
+	facts := strings.builder_make()
+	defer strings.builder_destroy(&facts)
+	for info in query.FACT_CATALOG {
+		if strings.builder_len(facts) > 0 { strings.write_string(&facts, ", ") }
+		strings.write_string(&facts, info.name)
+	}
+	strings.write_string(&facts, ", comment_head")
+	testing.expect_value(t, strings.to_string(facts), query.FACT_LIST)
+
+	styles := strings.builder_make()
+	defer strings.builder_destroy(&styles)
+	for name, style in tape.STYLE_NAMES {
+		if style == .None { continue }
+		if strings.builder_len(styles) > 0 { strings.write_string(&styles, ", ") }
+		strings.write_string(&styles, name)
+	}
+	testing.expect_value(t, strings.to_string(styles), query.STYLE_LIST)
+}
+
+@(test)
+anchors_aliases_directives_instructions_and_doctypes_read_back_their_text :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	v := read_text(t, h, `%dir {"a": &anc 1, "b": *anc 2, "d": ?pi 4, "e": $html 5, "f": 6}`)
+	defer query.release(h, v)
+	testing.expect_value(t, fact_json(t, h, v, .Directive), `["dir"]`)
+	for c in ([?]struct {
+		key:  string,
+		kind: tape.Fact_Kind,
+		want: string,
+	}{
+		{"a", .Anchor, `"anc"`},
+		{"b", .Alias, `"anc"`},
+		{"d", .Instruction, `["pi"]`},
+		{"e", .Doctype, `"html"`},
+		{"f", .Anchor, "null"},
+		{"f", .Alias, "null"},
+		{"f", .Instruction, "null"},
+		{"f", .Doctype, "null"},
+		{"a", .Alias, "null"},
+	}) {
+		m := member_of(h, v, c.key)
+		testing.expect_value(t, fact_json(t, h, m, c.kind), c.want)
+		query.release(h, m)
+	}
+}
+
+@(test)
+a_foot_belongs_to_its_container_and_an_inline_comment_to_its_value :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	v := read_text(t, h, "{\"a\": /* head */ 1 // inline\n, \"b\": 2 !foot!}")
+	defer query.release(h, v)
+	a, b := member_of(h, v, "a"), member_of(h, v, "b")
+	defer query.release(h, a)
+	defer query.release(h, b)
+	testing.expect_value(t, fact_json(t, h, a, .Comment), `["head"]`)
+	testing.expect_value(t, fact_json(t, h, a, .Comment_Inline), `["inline"]`)
+	testing.expect_value(t, fact_json(t, h, v, .Comment_Foot), `["foot"]`)
+	testing.expect_value(t, fact_json(t, h, b, .Comment_Foot), "null")
+	testing.expect_value(t, fact_json(t, h, b, .Comment), "null")
+}
+
+@(test)
+fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"a": 1}`, &MOCK_MARKUP, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	list := read_text(t, h, `["x", 1]`)
+	defer query.release(h, list)
+	Case :: struct {
+		kind:      tape.Fact_Kind,
+		attr:      string,
+		is_attr:   bool,
+		nv:         query.Value,
+		want:      string,
+	}
+	for c in ([]Case{
+		{.Attribute, "id", true, query.int_value(1), "an attribute is a string or null"},
+		{.Comment, "", false, query.int_value(1), "a comment is a string, an array of strings, or null"},
+		{.Comment, "", false, list, "a comment is a string, an array of strings, or null"},
+		{.Name, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype or document marker cannot be written"},
+		{.Doctype, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype or document marker cannot be written"},
+		{.Anchor, "", false, query.int_value(1), "a tag, an anchor, an alias or a style is a string or null, and a tag may be a number"},
+		{.Tag, "", false, query.TRUE, "a tag, an anchor, an alias or a style is a string or null, and a tag may be a number"},
+	}) {
+		m, _ := query.member(h, root, "a")
+		_, s := query.fact_write(h, m, c.kind, c.attr, c.is_attr, query.retain(c.nv))
+		testing.expect_value(t, s, query.Status.Error)
+		e := query.take_error(h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Raised)
+		testing.expect_value(t, query.text_of(e.a), c.want)
+		query.destroy_error(h, &e)
+	}
+
+	built, _ := query.make_object(h, 0)
+	_, s := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
+	testing.expect_value(t, s, query.Status.Error)
+	e := query.take_error(h)
+	testing.expect_value(t, query.text_of(e.a), "cannot write fact on a value with no overlay node")
+	query.destroy_error(h, &e)
+}
+
+@(test)
+fact_names_resolve_through_the_catalogue :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for info in query.FACT_CATALOG {
+		kind, ok := query.fact_named(info.name)
+		testing.expect(t, ok && kind == info.kind, info.name)
+		testing.expect_value(t, query.fact_step_name(info.kind), info.name)
+	}
+	kind, ok := query.fact_named("comment_head")
+	testing.expect(t, ok && kind == .Comment)
+	_, ok = query.fact_named("nope")
+	testing.expect(t, !ok)
+	style, sok := query.style_named("single")
+	testing.expect(t, sok && style == .Single)
+	_, sok = query.style_named("nope")
+	testing.expect(t, !sok)
+	testing.expect_value(t, query.fact_step_name(.Absent), "")
+}

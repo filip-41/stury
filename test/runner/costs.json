@@ -35,6 +35,7 @@
   "test:lib/ops/typed/test(minimal,r16,novet)": 1.2,
   "test:lib/ops/write/test(minimal)": 0.1,
   "test:lib/ops/write/test(minimal,r16,novet)": 0.7,
+  "test:lib/query/test(minimal)": 1.2,
   "test:lib/schema/check/test(minimal)": 0.7,
   "test:lib/schema/ddl/test(minimal)": 0.7,
   "test:lib/schema/rules/test(minimal)": 0.1,
