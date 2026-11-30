@@ -178,7 +178,7 @@ Step_Result :: enum u8 {
 }
 
 // Format-agnostic direct marshaler. Walks `value` of type `T` by `plan` (building and freeing a one-shot plan under
-// `tag_key` when `plan == nil`) and emits wire bytes via compile-time `$` callbacks.
+// `tag_key` and `keys` when `plan == nil`) and emits wire bytes via compile-time `$` callbacks.
 //
 // Callback contracts:
 // - `SLOP`: guaranteed writable bytes ahead of `p` whenever `uintptr(p) <= uintptr(limit)`. Must cover the largest
@@ -231,11 +231,12 @@ marshal_direct :: proc(
 	$sort_key_less: proc "contextless" (a, b: ^K) -> bool,
 	$put_sort_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^K) -> ([^]u8, [^]u8, [^]u8, bool),
 	allocator := context.allocator,
+	keys: Key_Encoder = nil,
 ) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
 	SORT_KEYS :: KEY_ORDER != .None
 	made: Plan
 	plan := plan
-	if plan, err = resolve_marshal_plan(value, T, tag_key, plan, &made, allocator); err != nil {
+	if plan, err = resolve_marshal_plan(value, T, tag_key, plan, &made, allocator, keys); err != nil {
 		return .None, err
 	}
 	defer if plan == &made {

@@ -562,12 +562,36 @@ diff_tabular_ext_and_facts :: proc(t: ^testing.T) {
 		testing.expect(t, r.changes[1].op == .Fact && r.changes[1].fact_kind == .Anchor && r.changes[1].old_text == "a1" && r.changes[1].new_text == "a2")
 		testing.expect(t, r.changes[2].op == .Fact && r.changes[2].fact_kind == .Attribute)
 
-		// Strict format without facts suppresses fact diffs.
+	}
+
+	// A commented document diffed against one of a format with no comments reports the comment, as the facts are the
+	// documents' whatever their formats, and tag numbers compare by number.
+	{
+		fc: Doc_Store
+		defer doc_store_destroy(&fc)
+		rc := doc_open(&fc, .Object)
+		doc_str(&fc, .Key, "d")
+		vc := doc_str(&fc, .Value, "2024-01-02")
+		doc_fact(&fc, vc, .Comment, "// hello", lead = 2)
+		doc_close(&fc, rc, 1, .Object)
+		doc_finalize(&fc)
 		fs, _ := parse_mock_json(`{"d":"2024-01-02"}`, &MOCK_STRICT_FMT)
 		defer doc_store_destroy(&fs)
-		rs, es := diff.diff_documents(&fa.doc, &fs.doc, {facts = true}, alloc)
+		rs, es := diff.diff_documents(&fc.doc, &fs.doc, {facts = true}, alloc)
 		defer diff.destroy_result(&rs)
-		testing.expect(t, es == nil && len(rs.changes) == 0)
+		testing.expect(t, es == nil && len(rs.changes) == 1)
+		testing.expect(t, len(rs.changes) == 1 && rs.changes[0].fact_kind == .Comment && rs.changes[0].old_text == "hello" && rs.changes[0].new_text == "")
+		quiet, eq := diff.diff_documents(&fs.doc, &fs.doc, {facts = true}, alloc)
+		defer diff.destroy_result(&quiet)
+		testing.expect(t, eq == nil && len(quiet.changes) == 0)
+
+		fs.facts = make([dynamic]tape.Fact, 0, 1)
+		append(&fs.facts, tape.Fact{node = 2, kind = .Tag_Number, value_at = 55799})
+		fs.doc.facts, fs.doc.present = fs.facts[:], {.Tag_Number}
+		ft, et := diff.diff_documents(&fs.doc, &fc.doc, {facts = true}, alloc)
+		defer diff.destroy_result(&ft)
+		testing.expect(t, et == nil && len(ft.changes) == 2)
+		testing.expect(t, len(ft.changes) == 2 && ft.changes[0].fact_kind == .Comment && ft.changes[1].fact_kind == .Tag_Number && ft.changes[1].old_text == "55799" && ft.changes[1].new_text == "")
 	}
 }
 

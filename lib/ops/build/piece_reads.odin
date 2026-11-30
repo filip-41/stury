@@ -426,5 +426,11 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 	if len(doc.facts) > 0 {
 		builder_place_facts(&doc, count)
 	}
+	if .Tag_Number in doc.present {
+		if werr := builder_wide_tags(&doc); werr != nil {
+			tape.destroy(&doc)
+			return {}, werr
+		}
+	}
 	return doc, nil
 }

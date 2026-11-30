@@ -465,7 +465,7 @@ run_mock_direct :: proc(
 		mock_fast_key, mock_member_key,
 		mock_noop_prep, mock_noop_unprep, mock_noop_order,
 		mock_make_sort_key, mock_sort_key_less, mock_put_sort_key,
-		allocator,
+		allocator, typed.quoted_key if USE_PREENCODED else nil,
 	)
 }
 
@@ -515,7 +515,7 @@ typed_direct_marshal_and_regressions :: proc(t: ^testing.T) {
 	_, err_nil := run_mock_direct(&w2, nil, Pair, "json", nil, .None, true, context.temp_allocator)
 	testing.expect(t, err_nil != nil)
 
-	plan, perr := typed.plan_make(Pair, "json", {}, context.allocator)
+	plan, perr := typed.plan_make(Pair, "json", {keys = typed.quoted_key}, context.allocator)
 	testing.expect(t, perr == nil)
 	defer typed.plan_destroy(&plan)
 	n := i64(1)

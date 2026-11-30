@@ -199,8 +199,8 @@ tokens_of_walk :: #force_inline proc(
 	$TABLES: bool,
 ) -> (err: Error) {
 	doc := t.doc
-	tagged := tag != nil && .Tag in doc.present
-	has_fact_name := tagged && doc.format != nil && doc.format.fact_name != nil
+	tagged := tag != nil && doc.present & {.Tag, .Tag_Number} != {}
+	dated := tagged && .Dates in doc.flags
 	for err == nil {
 		s := tree_next(t, false, TABLES)
 		if s.kind == .Done {
@@ -237,7 +237,7 @@ tokens_of_walk :: #force_inline proc(
 			for t.fact < len(t.facts) && t.facts[t.fact].node < s.node {
 				t.fact += 1
 			}
-			if has_fact_name || (t.fact < len(t.facts) && t.facts[t.fact].node == s.node) {
+			if dated || (t.fact < len(t.facts) && t.facts[t.fact].node == s.node) {
 				if err = node_tags(t, s.node, w, tag); err != nil {
 					return
 				}
@@ -295,32 +295,21 @@ node_tags :: #force_no_inline proc(t: ^Tree, at: tape.Node_Index, w: ^$W, tag: p
 	doc := t.doc
 	// Monotonic cursor advance keeps `t.fact` synced without per-node binary search.
 	lo := node_facts(t, at)
-	binary := doc.format != nil && .Binary in doc.format.caps
-	// Binary spelled tags (e.g. MessagePack Timestamp `ext -1`) resolve before raw `.Tag` facts.
-	if binary {
-		if name, ok := tape.fact_name(doc, at, .Tag); ok {
-			return tag(w, name)
-		}
+	// A date the node spells names it in place of its tag facts.
+	if d := tape.date_kind(doc, at); d != .None {
+		return tag(w, tape.DATE_NAMES[d])
 	}
-	emitted := false
 	for f in t.facts[lo:t.fact] {
-		if f.kind != .Tag || f.n == 0 {
-			continue
-		}
-		emitted = true
-		if !binary {
-			tag(w, string(tape.span_bytes(doc, f.lo, f.n))) or_return
-			continue
-		}
-		if n, ok := tape.fact_number(doc, f); ok {
-			buf: [24]u8 = ---
-			tag(w, tag_number_text(&buf, n)) or_return
-		}
-	}
-	// Non-binary spelling-encoded tags (e.g. TOML date-times) have no `.Tag` fact span.
-	if !binary && !emitted {
-		if name, ok := tape.fact_name(doc, at, .Tag); ok {
-			return tag(w, name)
+		#partial switch f.kind {
+		case .Tag:
+			if f.n > 0 {
+				tag(w, string(tape.span_bytes(doc, f.lo, f.n))) or_return
+			}
+		case .Tag_Number:
+			if n, ok := tape.fact_number(doc, f); ok {
+				buf: [24]u8 = ---
+				tag(w, tag_number_text(&buf, n)) or_return
+			}
 		}
 	}
 	return nil

@@ -252,13 +252,13 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 		obj := db_open(&b, .Object)
 		// `SPELLING_PLACED` key: `lo = 7` is column index, NOT a byte offset!
 		append(&b.nodes, tape.Node{lo = 7, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_PLACED | tape.SPELLING_DECODE})
-		val := db_scalar(&b, .String, "2026-11-29", .Value, MOCK_STYLE_SINGLE | MOCK_TAG_DATE)
+		val := db_scalar(&b, .String, "2026-11-29", .Value, MOCK_TAG_DATE)
 		b.present += {.Style, .Tag}
 		db_close(&b, obj, 1)
 		_ = val
 
 		doc := db_doc(&b)
-		doc.flags += {.Mapped_Nodes, .Borrowed}
+		doc.flags += {.Mapped_Nodes, .Borrowed, .Styles, .Dates}
 		// Copy doc struct so `shift_fragment_tape` destroys only the copy while `.Borrowed` keeps `b` intact.
 		dcopy := doc
 		ft, serr := edit.shift_fragment_tape(&dcopy, base_lo = 100, strip_nodes = 1, strip_bytes = 2, allocator = alloc)
@@ -476,8 +476,8 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. Removing the only spelling-encoded `.Style` / `.Tag` node clears those bits in `spliced.present`,
-	//    while surviving siblings carrying `.Style` / `.Tag` preserve them accurately.
+	// 2. Removing the only date clears `.Tag` in `spliced.present`, while a surviving date keeps it, and a styled
+	//    document keeps `.Style` on every node.
 	{
 		src := transmute([]u8)string(`{"a": "2026-11-29", "b": "keep"}`)
 		doc, derr := mj_build(src, alloc)
@@ -486,10 +486,11 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 
 		a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
 		b_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
-		doc.nodes[a_n].spelling |= MOCK_STYLE_SINGLE | MOCK_TAG_DATE
+		doc.nodes[a_n].spelling |= MOCK_TAG_DATE
 		doc.present += {.Style, .Tag}
+		doc.flags += {.Styles, .Dates}
 
-		// Replace `"a"` (the sole `.Style` and `.Tag` carrier) with plain `99` -> both `.Style` and `.Tag` clear!
+		// Replace `"a"` (the sole date) with plain `99`: `.Tag` clears.
 		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
 		sp_a := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("99"), base_node = a_n, flags = {.Subtree_Only}}}
 		out1, recs1, rew1, aerr1 := edit.apply_splices(src, sp_a[:], alloc)
@@ -500,14 +501,14 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 		spliced1, serr1 := edit.splice_document(&doc, &res1, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
 		testing.expect(t, serr1 == nil)
 		defer tape.destroy_document(&spliced1)
-		testing.expect(t, .Style not_in spliced1.present && .Tag not_in spliced1.present)
+		testing.expect(t, .Style in spliced1.present && .Tag not_in spliced1.present)
 
-		// Now mark `"b"` with `MOCK_STYLE_SINGLE` only: replacing `"a"` keeps `.Style` and clears `.Tag`!
-		doc.nodes[b_n].spelling |= MOCK_STYLE_SINGLE
+		// Now `"b"` is a date too: replacing `"a"` keeps `.Tag`.
+		doc.nodes[b_n].spelling |= MOCK_TAG_DATE
 		spliced2, serr2 := edit.splice_document(&doc, &res1, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
 		testing.expect(t, serr2 == nil)
 		defer tape.destroy_document(&spliced2)
-		testing.expect(t, .Style in spliced2.present && .Tag not_in spliced2.present)
+		testing.expect(t, .Style in spliced2.present && .Tag in spliced2.present)
 
 		// Replacing `"b"` while `"a"` is untouched keeps both `.Style` and `.Tag` (even with `len(doc.facts) == 0`)!
 		blo, bhi, _ := edit.node_byte_span(&doc, b_n)
@@ -553,7 +554,7 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[city_n].lo, mat.nodes[city_n].n)), "nyc")
 	}
 
-	// 2. Floats (`1.0`, `-0.0`, `NaN`, `Infinity`, `-Infinity`), `.Style`, `.Tag` (from both `facts` and `fact_name`),
+	// 2. Floats (`1.0`, `-0.0`, `NaN`, `Infinity`, `-Infinity`), `.Style`, `.Tag` (from both `facts` and spelled dates),
 	//    `root_style`, `wrap_key`, `track_handle`, `target_format` -> `.Tolerated`.
 	{
 		b: Doc_Builder
@@ -561,12 +562,15 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		defer db_destroy(&b)
 		root := db_open(&b, .Object)
 		db_scalar(&b, .String, "d", .Key)
-		db_scalar(&b, .String, "2026-11-29", .Value, MOCK_STYLE_SINGLE | MOCK_TAG_DATE)
+		db_scalar(&b, .String, "quoted", .Value, MOCK_STYLE_SINGLE)
+		db_scalar(&b, .String, "day", .Key)
+		db_scalar(&b, .String, "2026-11-29", .Value, MOCK_TAG_DATE)
 		db_scalar(&b, .String, "f", .Key)
 		db_scalar(&b, .Number, "2.5", .Value)
-		db_close(&b, root, 2)
+		db_close(&b, root, 3)
 		b.present += {.Style, .Tag}
 		doc := db_doc(&b)
+		doc.flags += {.Styles, .Dates}
 
 		ov: edit.Overlay
 		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
@@ -584,7 +588,7 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		tracked := tape.NO_NODE
 		mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {
 			wrap_key      = "wrap",
-			root_style    = "flow",
+			root_style    = .Flow,
 			track_handle  = fh,
 			tracked_node  = &tracked,
 			target_format = &MOCK_JSON_FMT,
@@ -599,25 +603,20 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 
 		wrap_v, wp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "wrap")
 		testing.expect(t, wp == .Found)
-		// `root_style` attached as `.Style` fact on wrapped root value.
-		has_flow := false
-		for f in tape.facts_of(&mat, wrap_v) {
-			if f.kind == .Style && string(tape.span_bytes(&mat, f.lo, f.n)) == "flow" {
-				has_flow = true
-			}
-		}
-		testing.expect(t, has_flow)
+		// `root_style` is the wrapped root value's style.
+		testing.expect_value(t, tape.style(&mat, wrap_v), tape.Style.Flow)
 
-		// Untouched `d` keeps spelling-encoded `.Style` ("single") and `.Tag` ("date") materialized into `mat.facts`.
+		// Untouched `d` keeps its style and `day` its date, read back from `mat.facts`.
 		d_n, dp := tape.member(tape.Reader{doc = &mat}, wrap_v, "d")
 		testing.expect(t, dp == .Found)
-		has_single, has_date := false, false
-		for f in tape.facts_of(&mat, d_n) {
-			s := string(tape.span_bytes(&mat, f.lo, f.n))
-			if f.kind == .Style && s == "single" { has_single = true }
-			if f.kind == .Tag && s == "date" { has_date = true }
+		testing.expect_value(t, tape.style(&mat, d_n), tape.Style.Single)
+		day_n, _ := tape.member(tape.Reader{doc = &mat}, wrap_v, "day")
+		testing.expect_value(t, tape.style(&mat, day_n), tape.Style.Plain)
+		has_date := false
+		for f in tape.facts_of(&mat, day_n) {
+			if f.kind == .Tag && string(tape.span_bytes(&mat, f.lo, f.n)) == "date-local" { has_date = true }
 		}
-		testing.expect(t, has_single && has_date)
+		testing.expect(t, has_date)
 
 		// Verify `-0.0`, `NaN`, `Infinity`, `-Infinity` spellings round-trip via `mat_number`.
 		nz_n, _ := tape.member(tape.Reader{doc = &mat}, wrap_v, "nz")
@@ -701,6 +700,14 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		// 20 deduplicated keys + 2 flattened `item` entries = 22 children.
 		testing.expect_value(t, tape.child_count(&mat, 0, mat.nodes[0]), 22)
 		testing.expect(t, .Attribute in mat.present)
+		// The attribute reads back with no format as the text it was set to, unescaped.
+		for f in mat.facts {
+			if f.kind == .Attribute {
+				an, av := tape.attribute(&mat, f)
+				testing.expect(t, string(tape.span_bytes(&mat, an.lo, an.n)) == "x" && string(tape.span_bytes(&mat, av.lo, av.n)) == "a&b\"c")
+				testing.expect(t, av.spelling & tape.SPELLING_DECODE == 0)
+			}
+		}
 		// Last value for `k00` must be `20` (not `0`).
 		k00, kp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "k00")
 		testing.expect(t, kp == .Found)
@@ -825,7 +832,7 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 
 		b_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
 		scopes := [1]tape.Markup_Scope{{node = b_n, end = b_n + tape.Node_Index(doc.nodes[b_n].n)}}
-		ext, eerr := tape.ext_make(nil, tape.Markup_Ext{scopes = scopes[:]}, alloc)
+		ext, eerr := tape.ext_make({format = tape.Markup_Ext{scopes = scopes[:]}}, alloc)
 		testing.expect(t, eerr == nil)
 		doc.ext = ext
 
@@ -846,7 +853,7 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 
 		// Now attach `Html_Ext` -> must trigger `full_build` fallback cleanly.
 		free(doc.ext, alloc)
-		hext, herr := tape.ext_make(nil, tape.Html_Ext{}, alloc)
+		hext, herr := tape.ext_make({format = tape.Html_Ext{}}, alloc)
 		testing.expect(t, herr == nil)
 		doc.ext = hext
 		full_called := false

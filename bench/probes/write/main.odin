@@ -21,6 +21,7 @@ TREE_WIDE_KEYS :: 72
 
 B64_NODE_COUNT :: 32
 NUM_NODE_COUNT :: 128
+FACT_OBJ_COUNT :: 512
 
 @(rodata)
 MOCK_FMT := tape.Format{
@@ -112,12 +113,32 @@ script_finalize :: proc(sc: ^Token_Script) {
 Doc_Store :: struct {
 	src:   [dynamic]u8,
 	nodes: [dynamic]tape.Node,
+	facts: [dynamic]tape.Fact,
 	doc:   tape.Document,
 }
 
 doc_store_destroy :: proc(ds: ^Doc_Store) {
 	delete(ds.nodes)
 	delete(ds.src)
+	delete(ds.facts)
+}
+
+// Appends a `/* text */` comment on node `at`.
+doc_comment :: proc(ds: ^Doc_Store, at: tape.Node_Index, text: string) {
+	lo := u64(len(ds.src))
+	for part in ([3]string{"/* ", text, " */"}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, tape.Fact{lo = lo, node = at, n = u32(len(text) + 6), kind = .Comment, spelling = tape.fact_spelling(2, 2)})
+}
+
+// Appends attribute `name="value"` on node `at`.
+doc_attr :: proc(ds: ^Doc_Store, at: tape.Node_Index, name, value: string) {
+	lo := u64(len(ds.src))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, probe_attr_fact(at, lo, u32(len(name)), lo + u64(len(name)) + 2, u64(len(ds.src))))
 }
 
 doc_open :: proc(ds: ^Doc_Store, kind: tape.Kind) -> tape.Node_Index {
@@ -148,7 +169,11 @@ doc_kv :: proc(ds: ^Doc_Store, key: string, kind: tape.Kind, val: string, key_sp
 }
 
 doc_finalize :: proc(ds: ^Doc_Store) {
-	ds.doc = tape.Document{src = ds.src[:], nodes = ds.nodes[:], format = &MOCK_FMT}
+	present: tape.Facts
+	for f in ds.facts {
+		present += {f.kind}
+	}
+	ds.doc = tape.Document{src = ds.src[:], nodes = ds.nodes[:], facts = ds.facts[:], present = present, format = &MOCK_FMT}
 }
 
 Probe_Data :: struct {
@@ -160,6 +185,7 @@ Probe_Data :: struct {
 	small_script:     Token_Script,
 
 	tree_store:       Doc_Store,
+	facts_store:      Doc_Store,
 
 	num_store:        Doc_Store,
 	num_nodes:        [NUM_NODE_COUNT]tape.Node_Index,
@@ -294,6 +320,31 @@ bench_tree_walk_unsorted :: proc(d: ^Probe_Data) -> u64 {
 
 bench_tree_walk_sorted :: proc(d: ^Probe_Data) -> u64 {
 	return run_tree_walk(&d.tree_store.doc, true)
+}
+
+// Walks a document of many attributes and comments for a target that holds comments and not attributes.
+bench_tree_walk_facts :: proc(d: ^Probe_Data) -> u64 {
+	w: write.Tree
+	frames: write.Tree_Frames = ---
+	if err := write.tree_start(&w, &d.facts_store.doc, {}, tape.COMMENTS, context.allocator, frames[:]); err != nil {
+		return 0
+	}
+	sum: u64
+	for {
+		s := write.tree_next(&w, true, false)
+		if s.kind == .Done {
+			break
+		}
+		sum = sum * 31 + u64(s.node) + u64(len(s.facts)) * 7
+		for f in s.facts {
+			sum = sum * 3 + u64(f.kind)
+		}
+	}
+	dropped := write.tree_end(&w)
+	if w.err != nil {
+		return 0
+	}
+	return sum + u64(transmute(u32)dropped)
 }
 
 bench_text_number_and_b64 :: proc(d: ^Probe_Data) -> u64 {
@@ -480,6 +531,29 @@ build_tree_doc :: proc(ds: ^Doc_Store) {
 	doc_finalize(ds)
 }
 
+// An array of records, each with four attributes and comments on the record and two members.
+build_facts_doc :: proc(ds: ^Doc_Store) {
+	nbuf: [32]u8
+	root := doc_open(ds, .Array)
+	for i in 0 ..< FACT_OBJ_COUNT {
+		obj := doc_open(ds, .Object)
+		doc_attr(ds, obj, "id", fmt.bprintf(nbuf[:], "r%d", i))
+		doc_attr(ds, obj, "class", "record")
+		doc_attr(ds, obj, "lang", "en")
+		doc_attr(ds, obj, "data-owner", "team-ops")
+		doc_comment(ds, obj, "a record of the ledger")
+		doc_scalar(ds, .String, .Key, "name")
+		v := doc_scalar(ds, .String, .Value, "item")
+		doc_comment(ds, v, "the item's name")
+		doc_scalar(ds, .String, .Key, "count")
+		v = doc_scalar(ds, .Number, .Value, fmt.bprintf(nbuf[:], "%d", i * 3))
+		doc_comment(ds, v, "how many")
+		doc_close(ds, obj, 2)
+	}
+	doc_close(ds, root, FACT_OBJ_COUNT)
+	doc_finalize(ds)
+}
+
 build_text_and_b64 :: proc(d: ^Probe_Data) {
 	num_patterns := [8]string{
 		"0",
@@ -517,6 +591,20 @@ build_text_and_b64 :: proc(d: ^Probe_Data) {
 	doc_finalize(&d.b64_store)
 }
 
+// The A/B runs this probe on trees before and after `tape.Fact` gained `value_at`, so it builds attribute facts, and
+// sets the earlier tree's attribute reader, by layout and with names both trees declare.
+FACT_VALUE_AT :: offset_of(tape.Fact, spelling) == 20
+
+probe_attr_fact :: proc(at: tape.Node_Index, lo: u64, name_n: u32, value_lo, hi: u64) -> tape.Fact {
+	f := tape.Fact{lo = lo, node = at, n = u32(hi - lo), kind = .Attribute}
+	when FACT_VALUE_AT {
+		f.spelling = u16(name_n)
+	} else {
+		f.spelling = u16(value_lo - lo) | 1 << 8
+	}
+	return f
+}
+
 main :: proc() {
 	d := new(Probe_Data)
 	defer {
@@ -525,6 +613,7 @@ main :: proc() {
 		script_destroy(&d.utf8_script)
 		script_destroy(&d.small_script)
 		doc_store_destroy(&d.tree_store)
+		doc_store_destroy(&d.facts_store)
 		doc_store_destroy(&d.num_store)
 		doc_store_destroy(&d.b64_store)
 		free(d)
@@ -552,6 +641,7 @@ main :: proc() {
 
 	// 8. Number spelling and base64 document.
 	build_text_and_b64(d)
+	build_facts_doc(&d.facts_store)
 
 	bench.run_with("out_put_byte_and_indent", d.out_indent_bytes, d, bench_out_put_byte_and_indent)
 	bench.run_with("out_put_long_buf", LONG_BUF_BYTES * LONG_BUF_WRITES, d, bench_out_put_long_buf)
@@ -560,5 +650,6 @@ main :: proc() {
 	bench.run_with("token_tape_small_docs", d.small_script.text_bytes * SMALL_DOC_REPS, d, bench_token_tape_small_docs)
 	bench.run_with("tree_walk_unsorted", len(d.tree_store.src), d, bench_tree_walk_unsorted)
 	bench.run_with("tree_walk_sorted", len(d.tree_store.src), d, bench_tree_walk_sorted)
+	bench.run_with("tree_walk_facts", len(d.facts_store.src), d, bench_tree_walk_facts)
 	bench.run_with("text_number_and_b64", d.text_b64_bytes, d, bench_text_number_and_b64)
 }

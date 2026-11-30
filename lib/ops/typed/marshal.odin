@@ -50,12 +50,12 @@ INLINE_FRAMES :: 64
 
 // Validates `value`/`plan` and builds a one-shot plan in `made` when `plan` is nil.
 @(private, require_results)
-resolve_marshal_plan :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, made: ^Plan, allocator: runtime.Allocator) -> (^Plan, tape.Error) {
+resolve_marshal_plan :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, made: ^Plan, allocator: runtime.Allocator, keys: Key_Encoder = nil) -> (^Plan, tape.Error) {
 	if value == nil {
 		return nil, tape.Bad_Option{"value"}
 	}
 	if plan == nil {
-		p, err := plan_make(T, tag_key, {}, allocator)
+		p, err := plan_make(T, tag_key, {keys = keys}, allocator)
 		if err != nil {
 			return nil, err
 		}

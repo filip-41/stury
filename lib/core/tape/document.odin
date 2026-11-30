@@ -1,6 +1,7 @@
 package tape
 
 import "base:runtime"
+import "stury:lib/base/spell"
 
 // A `Document` is stury's parsed representation of an input text. Queries, writers, editors, and format
 // converters all read from it; path scans produce a partial document holding only the nodes they reached.
@@ -97,7 +98,7 @@ clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Do
 			c.src = clone_list(doc.src, allocator) or_return
 		}
 		if doc.ext != nil {
-			c.ext = ext_make(doc.ext.held, doc.ext.format, allocator, doc.ext.origin) or_return
+			c.ext = ext_make(doc.ext^, allocator) or_return
 		}
 	}
 	if x := doc.partial; x != nil {
@@ -161,28 +162,28 @@ clone_list :: proc(list: []$T, allocator: runtime.Allocator) -> (out: []T, err: 
 	return
 }
 
-// Allocates a `Doc_Ext` and copies all referenced slices into one contiguous block (freed whole by `destroy_document`).
-ext_make :: proc(held: []Held_Span, format: Format_Ext, allocator: runtime.Allocator, origin := Origin{}) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
-	f := format
-	size := ext_lists(nil, held, &f)
+// Allocates a copy of `from` and of all the lists it holds in one contiguous block (freed whole by `destroy_document`).
+ext_make :: proc(from: Doc_Ext, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
+	sized := from
+	size := ext_lists(nil, &sized)
 	if size < 0 {
 		return nil, .Out_Of_Memory
 	}
 	raw := alloc_exact(size, align_of(Doc_Ext), allocator) or_return
 	ext = (^Doc_Ext)(raw_data(raw))
-	ext.origin, ext.format = origin, f
-	ext_lists(raw_data(raw), held, &ext.format)
+	ext^ = from
+	ext_lists(raw_data(raw), ext)
 	return
 }
 
-// Places the lists of `held` and `format` in `base`, or only sizes them when `base == nil` (negative on overflow).
+// Places the lists of `ext` in `base` and points `ext` at them, or only sizes them when `base == nil` (negative on
+// overflow).
 @(private = "file")
-ext_lists :: proc "contextless" (base: [^]u8, held: []Held_Span, format: ^Format_Ext) -> int {
+ext_lists :: proc "contextless" (base: [^]u8, ext: ^Doc_Ext) -> int {
 	size := size_of(Doc_Ext)
-	if h := ext_list(&size, base, held); base != nil {
-		(^Doc_Ext)(base).held = h
-	}
-	switch &f in format {
+	ext.held = ext_list(&size, base, ext.held)
+	ext.tag_numbers = ext_list(&size, base, ext.tag_numbers)
+	switch &f in ext.format {
 	case Tabular_Ext:
 		f.tables, f.keys, f.slots = ext_list(&size, base, f.tables), ext_list(&size, base, f.keys), ext_list(&size, base, f.slots)
 	case Markup_Ext:
@@ -234,6 +235,8 @@ Doc_Flag :: enum u8 {
 	Borrowed,
 	// `nodes` was reserved directly from OS virtual memory (`nodes_reserve`) and is freed via `nodes_unmap`.
 	Mapped_Nodes,
+	Styles, // each node's spelling holds its `Style` (see `style`)
+	Dates,  // a string value's spelling holds the `Date_Kind` it is (see `date_kind`)
 }
 
 Doc_Flags :: bit_set[Doc_Flag; u16]
@@ -241,9 +244,11 @@ Doc_Flags :: bit_set[Doc_Flag; u16]
 // Optional side data attached to a `Document`, allocated in one block with all nested slices and freed whole by `destroy`.
 Doc_Ext :: struct {
 	// Under `.Held`, maps original input offsets to packed offsets in `Document.src`, sorted by `lo`.
-	held:   []Held_Span,
-	origin: Origin,
-	format: Format_Ext,
+	held:        []Held_Span,
+	// The numbers of the `.Tag_Number` facts marked `.Wide`, each at its fact's `value_at`.
+	tag_numbers: []spell.Number,
+	origin:      Origin,
+	format:      Format_Ext,
 }
 
 // Per-format data beside the nodes, nil for formats that store none.

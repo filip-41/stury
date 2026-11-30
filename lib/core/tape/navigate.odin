@@ -229,7 +229,7 @@ member_expanded :: #force_no_inline proc "contextless" (r: Reader, at: Node_Inde
 	unknown := false
 	end := at + Node_Index(node.n)
 	for k := at + 1; k < end; k = node_after(doc, k + 1) {
-		p := doc.format.expanded(doc, k, name)
+		p := expanded(doc, k, name)
 		unknown ||= p == .Not_Loaded
 		if p == .Found {
 			found = k
@@ -535,12 +535,6 @@ kept_place :: proc "contextless" (x: ^Partial, c: ^Children) -> (index: u32, ok:
 		return x.kept[c.kept].index, true
 	}
 	return 0, false
-}
-
-// Whether `name` is one the format of `doc` reads as an expanded name.
-@(private)
-names_expanded :: #force_inline proc "contextless" (doc: ^Document, name: string) -> bool {
-	return doc.format.expanded != nil && len(name) > 0 && name[0] == '{'
 }
 
 // Whether key `t` of `doc` reads as `name`.

@@ -278,26 +278,21 @@ text_room :: proc {
 	text_room_token,
 }
 
-// The name of the fact of kind `kind` that node `at` of `doc` holds in its spelling rather than as a span, as its
-// format names it: a `.Style`, how the node is written, as a string's quotes or a number's base, or a `.Tag`, a type
-// the format gives a scalar. False for a node that holds none, for a format that names none and for `NO_NODE`.
-@(require_results)
-fact_name :: proc "contextless" (doc: ^Document, at: Node_Index, kind: Fact_Kind) -> (name: string, ok: bool) {
-	if at == NO_NODE || doc.format == nil || doc.format.fact_name == nil {
-		return "", false
-	}
-	return doc.format.fact_name(doc, at, kind)
-}
-
-// The number of tag `fact` of `doc`, a fact of kind `.Tag`, whose span is the tag's head. False for another fact or
-// a non-`.Binary` format whose tags are text rather than binary heads.
+// The number of `fact` of `doc`, a fact of kind `.Tag_Number`: from `value_at`, or for a `.Wide` one from the
+// document's `Doc_Ext.tag_numbers`. False for another fact.
 @(require_results)
 fact_number :: proc "contextless" (doc: ^Document, fact: Fact) -> (spell.Number, bool) {
-	if fact.kind != .Tag || fact.n == 0 || doc.format == nil || .Binary not_in doc.format.caps {
+	if fact.kind != .Tag_Number {
 		return {}, false
 	}
-	src, t := node_src(doc, {lo = fact.lo, n = fact.n, kind = .Number, role = .Tag})
-	return doc.format.number(src, t), true
+	if .Wide in fact.marks {
+		if doc.ext == nil || u64(fact.value_at) >= u64(len(doc.ext.tag_numbers)) {
+			return {}, false
+		}
+		return doc.ext.tag_numbers[fact.value_at], true
+	}
+	v := i64(i32(fact.value_at)) if .Negative in fact.marks else i64(fact.value_at)
+	return {bits = u64(v), kind = .Int}, true
 }
 
 // The bytes of scalar token `t` as written in `src`, and whether they hold an escape, so that its text is a decode of

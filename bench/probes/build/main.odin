@@ -124,6 +124,29 @@ stream_scalar :: proc(st: ^Token_Stream, kind: tape.Kind, role: tape.Role, text:
 	append(&st.src, ' ')
 }
 
+// Appends a fact token of `role` spanning `text`, with `spelling`.
+stream_fact :: proc(st: ^Token_Stream, role: tape.Role, text: string, spelling: u16) {
+	lo := u64(len(st.src))
+	append(&st.src, text)
+	append(&st.tokens, tape.Token{lo = lo, n = u32(len(text)), kind = .String, role = role, spelling = spelling})
+	append(&st.skip, 0)
+	append(&st.src, ' ')
+}
+
+// Appends an attribute token spanning `name="value"`.
+stream_attr :: proc(st: ^Token_Stream, name, value: string) {
+	buf: [64]u8
+	// The A/B runs this probe on trees before and after an attribute token's spelling became its name's length.
+	when offset_of(tape.Fact, spelling) == 20 {
+		spelling := u16(len(name))
+	} else {
+		spelling := u16(len(name) + 2) | 1 << 8
+	}
+	stream_fact(st, .Attribute, fmt.bprintf(buf[:], `%s="%s"`, name, value), spelling)
+	// An attribute token's kind holds its value's marks, none for a value read as its bytes.
+	st.tokens[len(st.tokens) - 1].kind = .Null
+}
+
 stream_kv :: proc(st: ^Token_Stream, key: string, kind: tape.Kind, val: string, key_sp: u16 = 0) {
 	stream_scalar(st, .String, .Key, key, key_sp)
 	stream_scalar(st, kind, .Value, val)
@@ -170,6 +193,29 @@ walk_builder :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Builde
 		}
 		a: hook.Action
 		s, a = build.builder_hook(h, s, t)
+		if a == .Stop {
+			regs^ = s
+			return 0, nil, false
+		}
+	}
+	regs^ = s
+	return u64(len(src)), nil, false
+}
+
+walk_builder_facts :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Builder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) #no_bounds_check {
+	toks := g_stream.tokens[:]
+	s := regs^
+	end := hook.rooms_end(h)
+	for t in toks {
+		if t.kind != .End && uintptr(s.a) >= end {
+			if !hook.rooms_grow(h, &s, t.lo) {
+				regs^ = s
+				return 0, runtime.Allocator_Error.Out_Of_Memory, false
+			}
+			end = hook.rooms_end(h)
+		}
+		a: hook.Action
+		s, a = build.builder_hook_facts(h, s, t)
 		if a == .Stop {
 			regs^ = s
 			return 0, nil, false
@@ -421,6 +467,7 @@ walk_record_scanner :: proc(r: ^tape.Records, _, _: u64, _: bool, h: ^build.Scan
 
 Probe_Data :: struct {
 	dom_stream:         Token_Stream,
+	facts_stream:       Token_Stream,
 	dups_stream:        Token_Stream,
 	dups_doc:           tape.Document,
 	dups_real_stream:   Token_Stream,
@@ -459,6 +506,20 @@ bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
 	defer tape.destroy(&doc)
 	n := len(doc.nodes)
 	return u64(n) * 31 + u64(doc.nodes[0].n) + doc.nodes[n - 1].lo
+}
+
+bench_build_facts :: proc(d: ^Probe_Data) -> u64 {
+	g_stream = &d.facts_stream
+	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, no_finish)
+	if err != nil || len(doc.facts) == 0 {
+		probe_fail("build probe: build_facts failed: %v", err)
+	}
+	defer tape.destroy(&doc)
+	sum := u64(len(doc.nodes)) * 31 + u64(len(doc.facts))
+	for f in doc.facts {
+		sum = sum * 7 + u64(f.node) + u64(f.kind)
+	}
+	return sum
 }
 
 bench_build_dups_refuse :: proc(d: ^Probe_Data) -> u64 {
@@ -651,6 +712,29 @@ build_dom_stream :: proc(st: ^Token_Stream) {
 		stream_scalar(st, .Number, .Value, "100")
 		stream_close(st, tags, ']')
 
+		stream_close(st, obj, '}')
+	}
+	stream_close(st, root, ']')
+}
+
+// An array of objects, each with four attributes, a comment before it and before each of two members, and a tag on
+// one member.
+build_facts_stream :: proc(st: ^Token_Stream) {
+	num_buf: [32]u8
+	root := stream_open(st, .Array)
+	for i in 0 ..< BUILD_OBJ_COUNT {
+		stream_fact(st, .Comment, "/* a record of the ledger */", tape.fact_spelling(2, 2))
+		stream_attr(st, "id", fmt.bprintf(num_buf[:], "r%d", i))
+		stream_attr(st, "class", "record")
+		stream_attr(st, "lang", "en")
+		stream_attr(st, "data-owner", "team-ops")
+		obj := stream_open(st, .Object)
+		stream_fact(st, .Comment, "/* the item's name */", tape.fact_spelling(2, 2))
+		stream_kv(st, "name", .String, "service_node_alpha")
+		stream_fact(st, .Comment, "/* how many */", tape.fact_spelling(2, 2))
+		stream_scalar(st, .String, .Key, "count")
+		stream_fact(st, .Tag, "!int", tape.fact_spelling(1, 0))
+		stream_scalar(st, .Number, .Value, fmt.bprintf(num_buf[:], "%d", i * 3))
 		stream_close(st, obj, '}')
 	}
 	stream_close(st, root, ']')
@@ -902,6 +986,7 @@ main :: proc() {
 		tape.destroy_demand(&d.rec_demand)
 		tape.destroy_records(&d.rec_holder.records)
 		stream_destroy(&d.dom_stream)
+		stream_destroy(&d.facts_stream)
 		stream_destroy(&d.dups_stream)
 		stream_destroy(&d.dups_real_stream)
 		stream_destroy(&d.dups_hit_stream)
@@ -917,6 +1002,7 @@ main :: proc() {
 
 	// 1. ~16K-node nested array-of-objects stream.
 	build_dom_stream(&d.dom_stream)
+	build_facts_stream(&d.facts_stream)
 
 	// 2. Wide + nested 0-dup document for `builder_dups`, plus real-duplicate streams (`.Last` and `.Refuse` hit).
 	build_dups_stream(&d.dups_stream)
@@ -1004,6 +1090,7 @@ main :: proc() {
 	}
 
 	bench.run_with("build_dom_objects", len(d.dom_stream.src), d, bench_build_dom_objects)
+	bench.run_with("build_facts", len(d.facts_stream.src), d, bench_build_facts)
 	bench.run_with("build_dups_refuse", len(d.dups_stream.src), d, bench_build_dups_refuse)
 	bench.run_with("build_dups_last", len(d.dups_real_stream.src), d, bench_build_dups_last)
 	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit)

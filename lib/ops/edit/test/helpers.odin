@@ -13,9 +13,9 @@ import "stury:lib/ops/edit"
 // Format-free mock formats, lightweight parsers, composers, and synthetic document builders
 // for `lib/ops/edit` root unit tests (zero format-package imports).
 
-// Custom format-defined spelling bits (bits 12..15) used to test spelling-encoded `.Style`/`.Tag` facts.
-MOCK_STYLE_SINGLE :: u16(1 << 12)
-MOCK_TAG_DATE     :: u16(1 << 13)
+// The spellings of a single-quoted text in a document flagged `.Styles` and of a local date in one flagged `.Dates`.
+MOCK_STYLE_SINGLE :: (u16(tape.Style.Single) - u16(tape.Style.Plain)) << tape.TEXT_STYLE_SHIFT
+MOCK_TAG_DATE     :: tape.STYLE_DATED | (u16(tape.Date_Kind.Local_Date) - 1) << tape.DATE_SHIFT
 
 @(rodata)
 MOCK_RULES := tape.Rules {
@@ -194,20 +194,6 @@ mj_close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) ->
 	return 0, false
 }
 
-mj_fact_name :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, kind: tape.Fact_Kind) -> (string, bool) {
-	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
-		return "", false
-	}
-	sp := doc.nodes[at].spelling
-	if kind == .Style && sp & MOCK_STYLE_SINGLE != 0 {
-		return "single", true
-	}
-	if kind == .Tag && sp & MOCK_TAG_DATE != 0 {
-		return "date", true
-	}
-	return "", false
-}
-
 @(rodata)
 MOCK_JSON_FMT := tape.Format {
 	name      = "mock_json",
@@ -222,7 +208,6 @@ MOCK_JSON_FMT := tape.Format {
 	same_text = mj_same_text,
 	key_hash  = mj_key_hash,
 	close_end = mj_close_end,
-	fact_name = mj_fact_name,
 }
 
 @(rodata)
@@ -239,7 +224,6 @@ MOCK_JSON_ALT_FMT := tape.Format {
 	same_text = mj_same_text,
 	key_hash  = mj_key_hash,
 	close_end = mj_close_end,
-	fact_name = mj_fact_name,
 }
 
 Mj_Parser :: struct {
@@ -772,7 +756,7 @@ mb_close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) ->
 MOCK_BIN_FMT := tape.Format {
 	name      = "mock_bin",
 	id        = tape.Format_Id(162),
-	facts     = {.Tag},
+	facts     = {.Tag_Number},
 	caps      = {.Binary},
 	dups      = .Last,
 	bounds    = mb_bounds,
@@ -788,7 +772,7 @@ MOCK_BIN_FMT := tape.Format {
 MOCK_BIN_STRICT_FMT := tape.Format {
 	name      = "mock_bin_strict",
 	id        = tape.Format_Id(163),
-	facts     = {.Tag},
+	facts     = {.Tag_Number},
 	caps      = {.Binary},
 	dups      = .Last,
 	bounds    = mb_bounds,
@@ -817,8 +801,8 @@ mbp_parse :: proc(p: ^Mb_Parser, role: tape.Role) -> bool {
 			p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Truncated}
 			return false
 		}
-		append(&p.facts, tape.Fact{lo = p.pos, node = idx, n = 2, kind = .Tag})
-		p.present += {.Tag}
+		append(&p.facts, tape.Fact{lo = p.pos, node = idx, n = 2, kind = .Tag_Number, value_at = u32(p.src[p.pos + 1])})
+		p.present += {.Tag_Number}
 		p.pos += 2
 	}
 	if p.pos >= u64(len(p.src)) {
@@ -1032,18 +1016,15 @@ mb_put_base_key :: proc(_: rawptr, doc: ^tape.Document, base_key: tape.Node_Inde
 mb_emit_tags :: proc(_: rawptr, doc: ^tape.Document, n: ^edit.Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
 	has_override := false
 	for f in n.facts {
-		if f.kind != .Tag {
+		if f.kind != .Tag_Number {
 			if !f.deleted {
 				dropped^ += {f.kind}
 			}
 			continue
 		}
 		has_override = true
-		if f.deleted {
-			continue
-		}
-		if tv, ok := f.num_tag.?; ok {
-			append(out, MB_TAG, u8(tv)) or_return
+		if !f.deleted {
+			append(out, MB_TAG, u8(f.number)) or_return
 		}
 	}
 	if !has_override && base_c != tape.NO_NODE && tags_lo < item_lo {
@@ -1180,35 +1161,6 @@ mm_html_comment_valid :: proc(body: string, _: bool) -> bool {
 	return true
 }
 
-mm_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
-	s := doc.src[f.lo : f.lo + u64(f.n)]
-	eq := -1
-	for b, i in s {
-		if b == '=' {
-			eq = i
-			break
-		}
-	}
-	if eq < 0 {
-		return tape.Token{lo = f.lo, n = f.n, kind = .String, role = .Key},
-			tape.Token{lo = f.lo + u64(f.n), n = 0, kind = .String, role = .Value}
-	}
-	n_end := eq
-	for n_end > 0 && kernel.is_markup_ws(s[n_end - 1]) {
-		n_end -= 1
-	}
-	v_lo := eq + 1
-	for v_lo < len(s) && kernel.is_markup_ws(s[v_lo]) {
-		v_lo += 1
-	}
-	v_hi := len(s)
-	if v_lo < v_hi && (s[v_lo] == '"' || s[v_lo] == '\'') && v_hi > v_lo + 1 && s[v_hi - 1] == s[v_lo] {
-		v_lo += 1
-		v_hi -= 1
-	}
-	return tape.Token{lo = f.lo, n = u32(n_end), kind = .String, role = .Key},
-		tape.Token{lo = f.lo + u64(v_lo), n = u32(v_hi - v_lo), kind = .String, role = .Value}
-}
 
 mm_name_eq_ci :: proc "contextless" (a, b: string) -> bool {
 	if len(a) != len(b) {
@@ -1414,7 +1366,6 @@ MOCK_XML_FMT := tape.Format {
 	number    = mj_number,
 	same_text = mm_same_text_xml,
 	key_hash  = mm_key_hash_xml,
-	attribute = mm_attribute,
 }
 
 @(rodata)
@@ -1428,7 +1379,6 @@ MOCK_HTML_FMT := tape.Format {
 	number    = mj_number,
 	same_text = mm_same_text_html,
 	key_hash  = mm_key_hash_html,
-	attribute = mm_attribute,
 }
 
 Mm_Parser :: struct {
@@ -1556,6 +1506,7 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 			for p.pos < n && !kernel.is_markup_ws(p.src[p.pos]) && p.src[p.pos] != '=' && p.src[p.pos] != '>' && p.src[p.pos] != '/' {
 				p.pos += 1
 			}
+			name_n := u16(p.pos - alo)
 			if p.pos < n && p.src[p.pos] == '=' {
 				p.pos += 1
 				for p.pos < n && kernel.is_markup_ws(p.src[p.pos]) {
@@ -1578,7 +1529,7 @@ mmp_parse_children :: proc(p: ^Mm_Parser, parent_idx: tape.Node_Index, end_tag_n
 					}
 				}
 			}
-			append(&p.facts, tape.Fact{lo = alo, node = val_idx, n = u32(p.pos - alo), kind = .Attribute})
+			append(&p.facts, tape.Fact{lo = alo, node = val_idx, n = u32(p.pos - alo), kind = .Attribute, spelling = name_n})
 			p.present += {.Attribute}
 		}
 		self_close := false
@@ -1959,7 +1910,7 @@ db_build_table :: proc(b: ^Doc_Builder, headers: []string, rows: [][]string) {
 	}
 	db_close(b, root, len(rows))
 	tables := [1]tape.Table{{node = root, keys_lo = 0, keys_n = u32(len(keys)), first_row = root + 1, unique_keys = true}}
-	ext, err := tape.ext_make(nil, tape.Tabular_Ext{tables = tables[:], keys = keys, dups = .Last}, b.alloc)
+	ext, err := tape.ext_make({format = tape.Tabular_Ext{tables = tables[:], keys = keys, dups = .Last}}, b.alloc)
 	assert(err == nil)
 	b.ext = ext
 }

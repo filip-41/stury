@@ -44,7 +44,7 @@ Options :: struct {
 	max_changes: int,    // stop after this many emitted changes; <= 0 for unlimited
 	max_depth:   int,    // max nesting depth; <= 0 defaults to `tape.DEFAULT_DEPTH`
 	arrays:      Arrays,
-	facts:       bool,   // compare comments, tags, anchors, attributes carried by both formats
+	facts:       bool,   // compare the comments, tags, anchors and attributes either document holds
 }
 
 when size_of(int) == 8 {

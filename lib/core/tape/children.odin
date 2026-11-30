@@ -455,14 +455,14 @@ next_key :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, e
 	return NO_NODE, NO_NODE, .Missing
 }
 
-// Whether key node `k` of `doc` reads as `name`, by the format's reading for an `expanded` one, which sets `unknown`
+// Whether key node `k` of `doc` reads as `name`, by its namespace for an `expanded` one, which sets `unknown`
 // for a key whose document did not keep what decides it.
 @(private = "file")
-key_at_names :: #force_inline proc "contextless" (doc: ^Document, k: Node_Index, name: string, expanded: bool, unknown: ^bool) -> bool #no_bounds_check {
-	if !expanded {
+key_at_names :: #force_inline proc "contextless" (doc: ^Document, k: Node_Index, name: string, by_namespace: bool, unknown: ^bool) -> bool #no_bounds_check {
+	if !by_namespace {
 		return doc_names(doc, doc.nodes[k], name)
 	}
-	p := doc.format.expanded(doc, k, name)
+	p := expanded(doc, k, name)
 	unknown^ ||= p == .Not_Loaded
 	return p == .Found
 }

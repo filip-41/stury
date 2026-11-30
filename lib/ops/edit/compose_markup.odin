@@ -523,12 +523,12 @@ spell_markup_element_one :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, ba
 		for f in vn.facts {
 			if f.kind == .Attribute && !f.deleted && len(f.values) > 0 {
 				attr_name := f.attr
-				if cx.spec.case_fold && bv != tape.NO_NODE && cx.doc.format != nil && cx.doc.format.attribute != nil {
+				if cx.spec.case_fold && bv != tape.NO_NODE {
 					for bf in tape.facts_of(cx.doc, bv) {
 						if bf.kind != .Attribute {
 							continue
 						}
-						kt, _ := cx.doc.format.attribute(cx.doc, bf)
+						kt, _ := tape.attribute(cx.doc, bf)
 						raw_attr := string(tape.span_bytes(cx.doc, kt.lo, kt.n))
 						if markup_name_eq(raw_attr, f.attr, true) {
 							attr_name = raw_attr
@@ -643,7 +643,7 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Marku
 		if bf.kind != .Attribute || bf.lo < el.lo || bf.lo >= el.open {
 			continue
 		}
-		kt, _ := cx.doc.format.attribute(cx.doc, bf)
+		kt, _ := tape.attribute(cx.doc, bf)
 		if markup_name_eq(string(tape.span_bytes(cx.doc, kt.lo, kt.n)), f.attr, cx.spec.case_fold) {
 			found_fact, has_existing = bf, true
 			break
@@ -661,7 +661,7 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Marku
 		return nil
 	}
 	if has_existing {
-		_, vt := cx.doc.format.attribute(cx.doc, found_fact)
+		_, vt := tape.attribute(cx.doc, found_fact)
 		fact_end := found_fact.lo + u64(found_fact.n)
 		has_quotes := vt.lo > found_fact.lo &&
 			vt.lo + u64(vt.n) < fact_end &&
@@ -674,7 +674,7 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Marku
 			push_splice(cx.splices, vt.lo, vt.lo + u64(vt.n), buf[:], v, full_rewalk = true) or_return
 			return nil
 		}
-		has_eq := vt.lo > found_fact.lo && kernel.index_byte(cx.src[found_fact.lo:vt.lo], '=') >= 0
+		has_eq := kernel.index_byte(cx.src[found_fact.lo + u64(found_fact.spelling):vt.lo], '=') >= 0
 		if !has_eq {
 			if len(f.values[0]) == 0 {
 				return nil

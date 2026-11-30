@@ -54,7 +54,7 @@ binary_item_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index
 	item_lo, item_hi, _ = node_byte_span(doc, at)
 	tags_lo = item_lo
 	for f in tape.facts_of(doc, at) {
-		if f.kind == .Tag && f.lo < tags_lo {
+		if f.kind == .Tag_Number && f.lo < tags_lo {
 			tags_lo = f.lo
 		}
 	}

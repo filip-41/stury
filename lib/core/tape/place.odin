@@ -433,9 +433,9 @@ node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64,
 			}
 		}
 	}
-	if doc.format != nil && .Binary in doc.format.caps && .Tag in doc.present {
+	if .Tag_Number in doc.present {
 		for f in facts_of(doc, at) {
-			if f.kind == .Tag && f.lo < off {
+			if f.kind == .Tag_Number && f.lo < off {
 				off = f.lo
 			}
 		}

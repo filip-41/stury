@@ -282,7 +282,7 @@ query_open :: #force_no_inline proc(q: ^Query, at: tape.Node_Index) -> runtime.A
 	node := doc.nodes[at]
 	live, first_pair := u32(len(q.live)), u32(len(q.pairs))
 	walks, deep_names := false, false
-	if dm.deep && node.kind == .Object && node.spelling & tape.CONTAINER_PARTIAL == 0 && doc.ext == nil && .Held not_in doc.flags && doc.format != nil && doc.format.expanded == nil {
+	if dm.deep && node.kind == .Object && node.spelling & tape.CONTAINER_PARTIAL == 0 && doc.ext == nil && .Held not_in doc.flags && doc.format != nil && .Namespace not_in doc.present {
 		for n in q.picks {
 			if .Alls in dm.nodes[n].flags {
 				walks, deep_names = true, true

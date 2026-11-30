@@ -4,7 +4,7 @@
 
 Two boundaries shape both packages:
 
-- **Zero format imports.** Within `stury:`, `lib/ops/diff` imports only `lib/base/spell` and `lib/core/tape`, while `lib/ops/css` imports only `lib/base/kernel`, `lib/base/spell`, and `lib/core/tape`. Format-specific decoding, attribute reading, and duplicate rules arrive exclusively through `tape.Format` and `css.Options`.
+- **Zero format imports.** Within `stury:`, `lib/ops/diff` imports only `lib/base/spell` and `lib/core/tape`, while `lib/ops/css` imports only `lib/base/kernel`, `lib/base/spell`, and `lib/core/tape`. Format-specific decoding and duplicate rules arrive exclusively through `tape.Format`, and attributes are read from their facts by `tape.attribute`.
 - **Zero global mutable state and bounded stack depth.** All buffers, compiled selectors, and result arenas use caller-supplied allocators. Document traversals are iterative so arbitrarily deep inputs cannot overflow the native call stack.
 
 ---
@@ -59,10 +59,10 @@ After `walk_diff`, `probe_key_side` iteratively checks any unvisited `Key_Rule.a
 
 ### Fact Diffing (`facts.odin`)
 
-When `Options.facts` is set, `init_facts` computes `active_facts = a.format.facts & b.format.facts & DIFF_FACT_MASK & (a.present | b.present)` across `.Comment`, `.Comment_Inline`, `.Comment_Foot`, `.Tag`, `.Anchor`, and `.Attribute`:
+When `Options.facts` is set, `init_facts` computes `active_facts = DIFF_FACT_MASK & (a.present | b.present)` across `.Comment`, `.Comment_Inline`, `.Comment_Foot`, `.Tag`, `.Tag_Number`, `.Anchor`, and `.Attribute`, so a commented document diffed against one of a format without comments reports the comments:
 
-- **Subtree and spelled-tag gating:** `quiet` gates hash-equal subtree skipping using binary-searched `subtree_has_facts` and spelled-tag checks (`spells_facts` / `doc.format.fact_name` when `.Tag in doc.present`).
-- **Stack-buffered extraction:** `diff_facts` collects per-kind texts into stack `[8]string` buffers (spilling to `d.scratch` past 8): comments strip one delimiter-adjacent space (`/* x */` and `# x` normalize to `"x"`), tags format numeric tags or fall back to spelled `tape.fact_name`, and attributes sort decoded `key=value` pairs before emitting `.Fact` changes joined by `"\n"`.
+- **Subtree and spelled-tag gating:** `quiet` gates hash-equal subtree skipping using binary-searched `subtree_has_facts` and spelled-date checks (a document flagged `.Dates` when `.Tag in doc.present`).
+- **Stack-buffered extraction:** `diff_facts` collects per-kind texts into stack `[8]string` buffers (spilling to `d.scratch` past 8): comments strip one delimiter-adjacent space (`/* x */` and `# x` normalize to `"x"`), tags format numeric tags or fall back to a spelled date's name (`tape.date_kind`), and attributes sort decoded `key=value` pairs before emitting `.Fact` changes joined by `"\n"`.
 
 ### RFC 6901/6902 Pointers and Patches (`patch.odin`)
 

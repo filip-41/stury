@@ -143,16 +143,9 @@ tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Fac
 		for k := w.fact; k < len(doc.facts) && doc.facts[k].node < w.end; k += 1 {
 			seen += {doc.facts[k].kind}
 		}
-		if doc.format != nil && doc.format.fact_name != nil {
-			if extra := (doc.present - holds) - seen; extra != {} {
-				for at := opts.node; at < w.end && extra != {}; at += 1 {
-					for kind in extra {
-						if _, ok := doc.format.fact_name(doc, at, kind); ok {
-							seen += {kind}
-							extra -= {kind}
-						}
-					}
-				}
+		if doc.flags & {.Styles, .Dates} != {} {
+			for at := opts.node; at < w.end && (doc.present & {.Style, .Tag}) - holds - seen != {}; at += 1 {
+				seen += tape.spelled_facts(doc, at) & doc.present
 			}
 		}
 		w.dropped = seen - holds

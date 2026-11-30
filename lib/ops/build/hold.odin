@@ -225,9 +225,9 @@ scanner_so_far :: proc(h: ^Scanner, regs: hook.Regs, cut: u64, allocator: runtim
 // `.Held`.
 @(private, require_results)
 hold_spans :: proc(h: ^Scanner, doc: ^tape.Document) -> runtime.Allocator_Error {
-	format := doc.ext.format if doc.ext != nil else nil
-	origin := doc.ext.origin if doc.ext != nil else {}
-	ext := tape.ext_make(h.held[:], format, doc.allocator, origin) or_return
+	from := doc.ext^ if doc.ext != nil else {}
+	from.held = h.held[:]
+	ext := tape.ext_make(from, doc.allocator) or_return
 	free(doc.ext, doc.allocator)
 	doc.ext = ext
 	doc.flags += {.Held}

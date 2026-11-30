@@ -5,9 +5,12 @@ import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import "stury:lib/ops/edit"
+import "stury:lib/ops/write"
 import testkit "stury:test/util"
 
 // Direct `builder_start`/`builder_regs`/`builder_hook`/`builder_hook_facts`/`builder_end` lifecycle,
@@ -395,4 +398,241 @@ read_validate_basic_and_options :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, build.read_validate(ok_src, &MOCK_FMT, {dups = .Refuse}, context.allocator, 64, mock_walk_validate), tape.Error(tape.Bad_Option{"dups"}))
 	testing.expect_value(t, build.read_validate(ok_src, &MOCK_NAMES_AHEAD_FMT, {dups = .Refuse}, context.allocator, 64, mock_walk_validate), nil)
+}
+
+// A tag number past what its fact holds reads back from the document with no format, after a build, a clone and a scan
+// that keeps facts.
+@(test)
+wide_tag_numbers_read_without_format :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := `{"a": #7 1, "b": #18446744073709551615 2, "c": #4294967296 [3]}`
+	want := [?]spell.Number{{bits = 7, kind = .Int}, {bits = max(u64), kind = .Uint}, {bits = 1 << 32, kind = .Int}}
+	numbers :: proc(t: ^testing.T, doc: ^tape.Document, want: []spell.Number) {
+		doc.format = nil
+		k := 0
+		for f in doc.facts {
+			if f.kind == .Tag_Number {
+				n, ok := tape.fact_number(doc, f)
+				testing.expectf(t, ok && k < len(want) && n == want[k], "tag %d: %v %v", k, n, ok)
+				k += 1
+			}
+		}
+		testing.expect_value(t, k, len(want))
+	}
+	doc, err := mock_build_doc(src, facts = true)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+	testing.expect(t, doc.ext != nil && len(doc.ext.tag_numbers) == 2)
+	clone, cerr := tape.clone_document(&doc)
+	testing.expect_value(t, cerr, nil)
+	defer tape.destroy(&clone)
+	numbers(t, &doc, want[:])
+	numbers(t, &clone, want[:])
+
+	dm, derr := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+	scanned, serr := build.read_scan(transmute([]u8)string(src), &dm, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&scanned)
+	numbers(t, &scanned, want[1:2])
+}
+
+// A format whose decoded attribute name folds to lower case and whose decoded text drops each `\`.
+@(rodata)
+MOCK_MARKS_FMT := tape.Format {
+	name      = "mock_marks",
+	id        = tape.Format_Id(103),
+	facts     = {.Attribute, .Namespace, .Tag_Number},
+	dups      = .Last,
+	bounds    = mock_bounds,
+	decode    = proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		k := 0
+		for b in src[t.lo:][:t.n] {
+			if k == len(buf) {
+				return "", false
+			}
+			if t.role == .Key {
+				buf[k] = b + 32 if b >= 'A' && b <= 'Z' else b
+				k += 1
+			} else if b != '\\' {
+				buf[k] = b
+				k += 1
+			}
+		}
+		return string(buf[:k]), true
+	},
+	number    = mock_number,
+	room      = mock_room,
+	same_text = mock_same_text,
+	key_hash  = mock_key_hash,
+}
+
+// What a markup read gives a builder reads back with no format hook: an attribute's value and name decode marks and
+// its value's format bits, namespaces the read gives its elements, and tag numbers through every read.
+@(test)
+fact_seams_from_a_read :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text := `{"svg": ^svg ~onClick="a\\b" ~id="x^" {"circle": #7 null}, "p:b": ^math null, "q": ~xmlns="urn:q" ^html null, "div": null}`
+	src := transmute([]u8)text
+	doc, err := build.read_build(src, &MOCK_MARKS_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, mock_walk_build_facts, build.builder_finish_dups, reserve = false)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+	testing.expect(t, doc.present >= {.Attribute, .Namespace, .Tag_Number})
+
+	r := tape.Reader{&doc, nil}
+	svg, _ := tape.member(r, tape.ROOT, "svg")
+	attrs := 0
+	for f in tape.facts_of(&doc, svg) {
+		if f.kind != .Attribute {
+			continue
+		}
+		name, value := tape.attribute(&doc, f)
+		buf, vbuf: [16]u8
+		n, nok := tape.node_text(&doc, name, buf[:])
+		v, vok := tape.node_text(&doc, value, vbuf[:])
+		switch attrs {
+		case 0:
+			testing.expect(t, f.marks == {.Decodes, .Name_Decodes} && nok && n == "onclick" && vok && v == "ab")
+		case 1:
+			testing.expect(t, transmute(u8)f.marks == 0x10 && value.spelling == 1 << 12 && nok && n == "id" && vok && v == "x^")
+		}
+		attrs += 1
+	}
+	testing.expect_value(t, attrs, 2)
+
+	circle, _ := tape.member(r, svg, "circle")
+	b, _ := tape.member(r, tape.ROOT, "p:b")
+	q, _ := tape.member(r, tape.ROOT, "q")
+	div, _ := tape.member(r, tape.ROOT, "div")
+	Want :: struct {
+		at:  tape.Node_Index,
+		uri: string,
+		p:   tape.Presence,
+	}
+	for w in ([]Want{{svg, tape.KNOWN_NAMESPACES[.Svg], .Found}, {circle, tape.KNOWN_NAMESPACES[.Svg], .Found}, {b, tape.KNOWN_NAMESPACES[.Mathml], .Found}, {q, tape.KNOWN_NAMESPACES[.Html], .Found}, {div, "", .Missing}}) {
+		uri, p := tape.namespace(&doc, w.at)
+		testing.expectf(t, uri == w.uri && p == w.p, "node %d: %q %v", w.at, uri, p)
+	}
+	found, pf := tape.member(r, tape.ROOT, "{http://www.w3.org/1998/Math/MathML}b")
+	testing.expect(t, pf == .Found && found == b)
+	for f in doc.facts {
+		if f.kind == .Tag_Number {
+			n, ok := tape.fact_number(&doc, f)
+			testing.expect(t, ok && n.bits == 7)
+		}
+	}
+
+	testing.expect_value(t, build.read_validate(src, &MOCK_MARKS_FMT, {}, context.allocator, 64, mock_walk_validate), nil)
+	answer, ferr := build.read_find(src, {tape.Name("svg"), tape.Name("circle")}, &MOCK_MARKS_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
+	testing.expect(t, ferr == nil && answer.outcome == .Found)
+	dm, derr := tape.demand_of([][]tape.Step{{tape.Name("svg")}}, facts = true)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+	scanned, serr := build.read_scan(src, &dm, &MOCK_MARKS_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&scanned)
+	ssvg, _ := tape.member(tape.Reader{&scanned, nil}, tape.ROOT, "svg")
+	suri, sp := tape.namespace(&scanned, ssvg)
+	testing.expect(t, sp == .Found && suri == tape.KNOWN_NAMESPACES[.Svg])
+}
+
+// Every kind of fact a document holds goes through a build, an overlay that edits some, a materialize and a write, and
+// reads back with no format at each step.
+@(test)
+every_fact_kind_round_trips :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text := "%dir /*lead*/ {\"a\": @tag &anc #18446744073709551615 'single' //inline\n, \"b\": *ali ?pi $doc ~id=\"v\" ^svg {\"c\": #7 1 !foot! |ifoot|}}"
+	EVERY :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Namespace, .Style}
+	doc, err := mock_build_doc(text, facts = true)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+	// What the format's read adds for the styles its nodes spell.
+	doc.flags += {.Styles}
+	doc.present += {.Style}
+	testing.expect_value(t, doc.present, EVERY)
+
+	r := tape.Reader{&doc, nil}
+	a, _ := tape.member(r, tape.ROOT, "a")
+	b, _ := tape.member(r, tape.ROOT, "b")
+	c, _ := tape.member(r, b, "c")
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc), nil)
+	defer edit.destroy(&ov)
+	bh, _ := edit.handle_for_base(&ov, b)
+	ch, _ := edit.handle_for_base(&ov, c)
+	testing.expect_value(t, edit.set_style(&ov, bh, .Flow), nil)
+	testing.expect_value(t, edit.set_fact(&ov, bh, .Anchor, {"anc2"}), nil)
+	testing.expect_value(t, edit.set_fact(&ov, bh, .Attribute, {"w"}, "title"), nil)
+	testing.expect_value(t, edit.set_tag_number(&ov, ch, -5_000_000_000), nil)
+	rh, _ := edit.ensure_root(&ov)
+	mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {flags = {.Attributes, .Include_Root_Comments, .Include_Root_Foot}})
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy(&mat)
+	testing.expect_value(t, mat.present, EVERY)
+
+	// Each node's facts as text, in source order, a style by its name and a namespace by its URI.
+	facts_text :: proc(doc: ^tape.Document, at: tape.Node_Index) -> string {
+		out: [dynamic]string
+		defer delete(out)
+		for f in tape.facts_of(doc, at) {
+			body := string(tape.span_bytes(doc, f.lo, f.n))
+			#partial switch f.kind {
+			case .Tag_Number:
+				n, _ := tape.fact_number(doc, f)
+				body = fmt.tprint(i64(n.bits)) if n.kind == .Int else fmt.tprint(n.bits)
+			case .Attribute:
+				name, value := tape.attribute(doc, f)
+				body = fmt.tprintf("%s=%s", tape.span_bytes(doc, name.lo, name.n), tape.span_bytes(doc, value.lo, value.n))
+			case .Namespace:
+				body, _ = tape.namespace(doc, at)
+			case .Style:
+				continue
+			}
+			append(&out, fmt.tprintf("%v:%s", f.kind, body))
+		}
+		if st := tape.style(doc, at); st != .None {
+			append(&out, fmt.tprintf("Style:%s", tape.STYLE_NAMES[st]))
+		}
+		return strings.join(out[:], " ", context.temp_allocator)
+	}
+	mr := tape.Reader{&mat, nil}
+	ma, _ := tape.member(mr, tape.ROOT, "a")
+	mb, _ := tape.member(mr, tape.ROOT, "b")
+	mc, _ := tape.member(mr, mb, "c")
+	Want :: struct {
+		base, mat: tape.Node_Index,
+		base_text, mat_text: string,
+	}
+	for w in ([]Want{
+		{tape.ROOT, tape.ROOT, "Directive:dir Comment:lead Style:block", "Directive:dir Comment:lead Style:block"},
+		{a, ma, "Tag:tag Anchor:anc Tag_Number:18446744073709551615 Comment_Inline:inline Style:single", "Tag:tag Anchor:anc Tag_Number:18446744073709551615 Comment_Inline:inline Style:single"},
+		{b, mb, "Alias:ali Instruction:pi Doctype:doc Attribute:id=v Namespace:http://www.w3.org/2000/svg Comment_Foot:foot Instruction_Foot:ifoot Style:block", "Alias:ali Instruction:pi Doctype:doc Attribute:id=v Namespace:http://www.w3.org/2000/svg Comment_Foot:foot Instruction_Foot:ifoot Anchor:anc2 Attribute:title=w Style:flow"},
+		{c, mc, "Tag_Number:7 Style:plain", "Tag_Number:-5000000000 Style:plain"},
+	}) {
+		testing.expect_value(t, facts_text(&doc, w.base), w.base_text)
+		testing.expect_value(t, facts_text(&mat, w.mat), w.mat_text)
+	}
+
+	// A write holding every kind drops none and meets each, and one holding none drops each the document holds.
+	for d in ([]^tape.Document{&doc, &mat}) {
+		tw: write.Tree
+		frames: write.Tree_Frames
+		testing.expect_value(t, write.tree_start(&tw, d, {}, EVERY, context.allocator, frames[:]), nil)
+		met: tape.Facts
+		for {
+			s := write.tree_next(&tw, true, false)
+			if s.kind == .Done {
+				break
+			}
+			for f in s.facts {
+				met += {f.kind}
+			}
+			met += tape.spelled_facts(d, s.node)
+		}
+		testing.expect_value(t, write.tree_end(&tw), tape.Facts{})
+		testing.expect_value(t, met, EVERY)
+		testing.expect_value(t, write.tree_start(&tw, d, {}, {}, context.allocator, frames[:]), nil)
+		testing.expect_value(t, write.tree_end(&tw), EVERY)
+	}
 }

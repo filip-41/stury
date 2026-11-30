@@ -161,9 +161,15 @@ Rename :: enum u8 {
 	Snake,     // `last_name`
 }
 
+// How a format spells a struct member's key before the write: the bytes `name` takes, or 0 for a name the format's own
+// key writer spells. `dst` is nil to measure, else exactly that many bytes to fill. The plan stores each spelled key
+// once, so a write copies it.
+Key_Encoder :: proc "contextless" (name: string, dst: []u8) -> int
+
 Plan_Options :: struct {
 	enums:  Enum_Spelling,
 	rename: Rename,
+	keys:   Key_Encoder, // nil for none
 }
 
 // A type's reading for the formats whose tags are read under `tag`. The caller owns it: `plan_make` builds it and
@@ -179,7 +185,7 @@ Plan :: struct {
 	size:      int, // the bytes of a value of `type`
 	tag:       string, // the struct tag key the members' names were read under
 	options:   Plan_Options,
-	strings:   []u8, // plan-owned key bytes: renamed/unescaped names, plus pre-encoded JSON `"name":` keys and 16-byte pad for `"json"` plans
+	strings:   []u8, // plan-owned key bytes: renamed/unescaped names, plus the keys `Plan_Options.keys` spelled and a 16-byte pad after them
 	allocator: runtime.Allocator,
 }
 
@@ -994,8 +1000,8 @@ to_upper :: #force_inline proc "contextless" (c: u8) -> u8 {return c - 32 if is_
 @(private = "file")
 to_lower :: #force_inline proc "contextless" (c: u8) -> u8 {return c + 32 if is_upper(c) else c}
 
-// Validates member uniqueness, builds struct hash tables and expected keys, pre-encodes JSON `"name":` keys when
-// `b.tag == "json"`, appends solo pairs for out-of-order key matching, shrinks buffers into `p`, and resolves block
+// Validates member uniqueness, builds struct hash tables and expected keys, pre-encodes keys through
+// `b.options.keys`, appends solo pairs for out-of-order key matching, shrinks buffers into `p`, and resolves block
 // indices into record pointers.
 @(private = "file")
 plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
@@ -1036,8 +1042,8 @@ plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
 			m.flags += {.Has_Omit}
 		}
 	}
-	if b.tag == "json" {
-		if err := preencode_json_keys(b); err != nil {
+	if b.options.keys != nil {
+		if err := preencode_keys(b); err != nil {
 			return err
 		}
 	}
@@ -1079,18 +1085,21 @@ plan_finish :: proc(b: ^Builder, p: ^Plan) -> tape.Error {
 	return nil
 }
 
-// Pre-encodes clean ASCII, non-omittable struct member keys as `"name":` into `b.strings` for fast JSON marshaling,
+// Spells the non-omittable struct member keys that `b.options.keys` takes into `b.strings` for fast marshaling,
 // reserving upfront so `b.strings` does not move while `b.spelled` spans are read from it.
 @(private = "file")
-preencode_json_keys :: proc(b: ^Builder) -> runtime.Allocator_Error {
+preencode_keys :: proc(b: ^Builder) -> runtime.Allocator_Error {
+	encode := b.options.keys
 	extra := 0
 	for se in b.ends {
 		block, end := se.block, se.end
 		count := int(b.meta[b.records[end].meta].count)
 		for k in 0 ..< count {
-			m := &b.meta[b.records[block + k].meta]
-			if m.flags & {.Omit_Empty, .Omit_Unset} == {} {
-				extra += len(m.name) + 3
+			member := &b.records[block + k]
+			if b.meta[member.meta].flags & {.Omit_Empty, .Omit_Unset} == {} {
+				size := encode(b.meta[member.meta].name, nil)
+				member.key_size = u8(size) if size <= int(max(u8)) else 0
+				extra += int(member.key_size)
 			}
 		}
 	}
@@ -1111,16 +1120,19 @@ preencode_json_keys :: proc(b: ^Builder) -> runtime.Allocator_Error {
 		for k in 0 ..< count {
 			member := &b.records[block + k]
 			m := &b.meta[member.meta]
-			name := m.name
-			if m.flags & {.Omit_Empty, .Omit_Unset} == {} && len(name) + 3 <= int(max(u8)) && len(b.strings) <= int(max(u16)) && is_clean_ascii_key(name) {
-				off := len(b.strings)
-				append(&b.strings, u8('"')) or_return
-				append(&b.strings, ..transmute([]u8)name) or_return
-				append(&b.strings, u8('"'), u8(':')) or_return
-				member.key_size = u8(len(name) + 3)
-				member.key_off = u16(off)
-				any_key = true
+			size := int(member.key_size)
+			if size == 0 {
+				continue
 			}
+			if len(b.strings) > int(max(u16)) {
+				member.key_size = 0
+				continue
+			}
+			off := len(b.strings)
+			resize(&b.strings, off + size) or_return
+			encode(m.name, b.strings[off:][:size])
+			member.key_off = u16(off)
+			any_key = true
 		}
 	}
 	if any_key {
@@ -1130,14 +1142,20 @@ preencode_json_keys :: proc(b: ^Builder) -> runtime.Allocator_Error {
 	return nil
 }
 
-// Whether every byte of `name` is printable ASCII that needs no JSON escape (identical in UTF-8 and `\u`-escaped ASCII modes).
-is_clean_ascii_key :: proc "contextless" (name: string) -> bool {
+// A JSON-style key, `"name":`, for a name of printable ASCII that needs no escape (identical in UTF-8 and
+// `\u`-escaped ASCII modes), which is what a text format with quoted keys gives `Plan_Options.keys`.
+quoted_key :: proc "contextless" (name: string, dst: []u8) -> int {
 	for c in transmute([]u8)name {
 		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
-			return false
+			return 0
 		}
 	}
-	return true
+	if dst != nil {
+		dst[0] = '"'
+		copy(dst[1:], name)
+		dst[len(name) + 1], dst[len(name) + 2] = '"', ':'
+	}
+	return len(name) + 3
 }
 
 // Reads the `size` bytes at `at` as an unsigned integer.

@@ -23,10 +23,10 @@ FLAT_SPLICES :: 256
 MOVE_ITEMS :: 128
 MOVE_ITEM_BYTES :: 1024
 MAT_OBJS :: 128
+FACT_OBJS :: 256
 SPLICE_DOC_OBJS :: 512
 SPLICE_DOC_EDITS :: 16
 
-@(rodata)
 MOCK_FMT := tape.Format {
 	name      = "mock",
 	caps      = {.Json_Numbers},
@@ -38,7 +38,9 @@ MOCK_FMT := tape.Format {
 	same_text = mock_same,
 	key_hash  = mock_hash,
 	close_end = mock_close_end,
+	facts     = tape.COMMENTS + {.Attribute},
 }
+
 
 mock_bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
 	if t.spelling & tape.SPELLING_QUOTED != 0 {
@@ -190,6 +192,26 @@ doc_kv_str :: proc(ds: ^Doc_Store, key, val: string, comma: bool, key_sp: u16 = 
 	return vn
 }
 
+// Appends a `/* text */` comment on node `at`.
+doc_comment :: proc(ds: ^Doc_Store, at: tape.Node_Index, text: string) {
+	lo := u64(len(ds.src))
+	for part in ([3]string{"/* ", text, " */"}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, tape.Fact{lo = lo, node = at, n = u32(len(text) + 6), kind = .Comment, spelling = tape.fact_spelling(2, 2)})
+	ds.present += {.Comment}
+}
+
+// Appends attribute `name="value"` on node `at`.
+doc_attr :: proc(ds: ^Doc_Store, at: tape.Node_Index, name, value: string) {
+	lo := u64(len(ds.src))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, probe_attr_fact(at, lo, u32(len(name)), lo + u64(len(name)) + 2, u64(len(ds.src))))
+	ds.present += {.Attribute}
+}
+
 doc_finalize :: proc(ds: ^Doc_Store) {
 	ds.doc = tape.Document{
 		src        = ds.src[:],
@@ -241,6 +263,9 @@ Probe_Data :: struct {
 
 	splice_store:   Doc_Store,
 	splice_res:     edit.Commit_Result,
+
+	facts_store:    Doc_Store,
+	facts_ov:       edit.Overlay,
 }
 
 bench_overlay_mutate_fields :: proc(d: ^Probe_Data) -> u64 {
@@ -336,6 +361,20 @@ bench_materialize_subtree :: proc(d: ^Probe_Data) -> u64 {
 	defer tape.destroy_document(&mat)
 	last := mat.nodes[len(mat.nodes) - 1]
 	return u64(len(mat.nodes)) * 31 + u64(len(mat.src)) * 17 + u64(len(mat.facts)) * 7 + last.lo + u64(last.n)
+}
+
+bench_materialize_facts :: proc(d: ^Probe_Data) -> u64 {
+	mat, err := edit.materialize_subtree(&d.facts_ov, d.facts_ov.root, tape.ROOT, {flags = {.Attributes, .Include_Root_Comments}}, context.allocator)
+	if err != nil || len(mat.facts) == 0 {
+		tape.destroy_document(&mat)
+		probe_fail("edit probe: materialize_facts failed: err=%v facts=%d", err, len(mat.facts))
+	}
+	defer tape.destroy_document(&mat)
+	sum := u64(len(mat.nodes)) * 31
+	for f in mat.facts {
+		sum = sum * 7 + u64(f.kind)
+	}
+	return sum
 }
 
 bench_splice_document_inc :: proc(d: ^Probe_Data) -> u64 {
@@ -478,6 +517,57 @@ build_mat_fixture :: proc(d: ^Probe_Data) {
 	assert(edit.ensure_linked(&d.mat_ov) == nil)
 }
 
+// An array of records, each with four attributes and comments on the record and two members, and an overlay that
+// sets one attribute in five, adds one in nine and replaces one comment in seven.
+build_facts_fixture :: proc(d: ^Probe_Data) {
+	ds := &d.facts_store
+	kbuf, vbuf: [32]u8 = ---, ---
+	root := doc_open(ds, .Array)
+	objs: [FACT_OBJS]tape.Node_Index
+	for i in 0 ..< FACT_OBJS {
+		obj := doc_open(ds, .Object)
+		objs[i] = obj
+		doc_attr(ds, obj, "id", fmt.bprintf(vbuf[:], "r%d", i))
+		doc_attr(ds, obj, "class", "record")
+		doc_attr(ds, obj, "lang", "en")
+		doc_attr(ds, obj, "data-owner", "team-ops")
+		doc_comment(ds, obj, "a record of the ledger")
+		doc_quoted(ds, .Key, "name")
+		append(&ds.src, ':')
+		v := doc_quoted(ds, .Value, fmt.bprintf(kbuf[:], "item-%d", i))
+		doc_comment(ds, v, "the item's name")
+		append(&ds.src, ',')
+		doc_quoted(ds, .Key, "count")
+		append(&ds.src, ':')
+		v = doc_number(ds, fmt.bprintf(vbuf[:], "%d", i * 3))
+		doc_comment(ds, v, "how many")
+		doc_close(ds, obj, 2, .Object)
+		if i + 1 < FACT_OBJS {
+			append(&ds.src, ',')
+		}
+	}
+	doc_close(ds, root, FACT_OBJS, .Array)
+	doc_finalize(ds)
+	assert(edit.init(&d.facts_ov, &ds.doc, context.allocator) == nil)
+	_, _ = edit.ensure_root(&d.facts_ov)
+	for obj, i in objs {
+		if i % 5 != 0 && i % 9 != 0 && i % 7 != 0 {
+			continue
+		}
+		h, _ := edit.handle_for_base(&d.facts_ov, obj)
+		if i % 5 == 0 {
+			_ = edit.set_fact(&d.facts_ov, h, .Attribute, {"record wide"}, "class")
+		}
+		if i % 9 == 0 {
+			_ = edit.set_fact(&d.facts_ov, h, .Attribute, {"x<y & z"}, "title")
+		}
+		if i % 7 == 0 {
+			_ = edit.set_fact(&d.facts_ov, h, .Comment, {"an edited record"})
+		}
+	}
+	assert(edit.ensure_linked(&d.facts_ov) == nil)
+}
+
 build_splice_doc_fixture :: proc(d: ^Probe_Data) {
 	targets: [SPLICE_DOC_EDITS]tape.Node_Index
 	build_object_array_doc(&d.splice_store, SPLICE_DOC_OBJS, nil)
@@ -505,7 +595,37 @@ build_splice_doc_fixture :: proc(d: ^Probe_Data) {
 	d.splice_res = {bytes = out, splices = recs, rewritten = rew, allocator = context.allocator}
 }
 
+// The A/B runs this probe on trees before and after `tape.Fact` gained `value_at`, so it builds attribute facts, and
+// sets the earlier tree's attribute reader, by layout and with names both trees declare.
+FACT_VALUE_AT :: offset_of(tape.Fact, spelling) == 20
+
+probe_attr_fact :: proc(at: tape.Node_Index, lo: u64, name_n: u32, value_lo, hi: u64) -> tape.Fact {
+	f := tape.Fact{lo = lo, node = at, n = u32(hi - lo), kind = .Attribute}
+	when FACT_VALUE_AT {
+		f.spelling = u16(name_n)
+	} else {
+		f.spelling = u16(value_lo - lo) | 1 << 8
+	}
+	return f
+}
+
+// Gives `format` the attribute reader the earlier tree's `tape.Format` holds second from its end.
+probe_attr_reader :: proc(format: ^tape.Format) {
+	when !FACT_VALUE_AT {
+		(^rawptr)(uintptr(format) + size_of(tape.Format) - 2 * size_of(rawptr))^ = rawptr(mock_attribute)
+	}
+}
+
+// The earlier tree's reader of an attribute fact spanning `name="value"`.
+mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
+	lead := tape.fact_lead(f.spelling)
+	name = {lo = f.lo, n = u32(lead) - 2, kind = .String, role = .Key}
+	value = {lo = f.lo + lead, n = f.n - u32(lead) - 1, kind = .String}
+	return
+}
+
 main :: proc() {
+	probe_attr_reader(&MOCK_FMT)
 	d := new(Probe_Data)
 	defer {
 		doc_store_destroy(&d.mutate_store)
@@ -522,6 +642,8 @@ main :: proc() {
 		doc_store_destroy(&d.mat_store)
 		edit.destroy_commit_result(&d.splice_res)
 		doc_store_destroy(&d.splice_store)
+		edit.destroy(&d.facts_ov)
+		doc_store_destroy(&d.facts_store)
 		free(d)
 	}
 
@@ -531,6 +653,7 @@ main :: proc() {
 	build_move_splice_fixture(d)
 	build_mat_fixture(d)
 	build_splice_doc_fixture(d)
+	build_facts_fixture(d)
 
 	bench.run_with("overlay_mutate_fields", 0, d, bench_overlay_mutate_fields)
 	bench.run_with("effective_members_wide", 0, d, bench_effective_members_wide)
@@ -538,4 +661,5 @@ main :: proc() {
 	bench.run_with("apply_move_splices", len(d.move_src), d, bench_apply_move_splices)
 	bench.run_with("materialize_subtree", len(d.mat_store.src), d, bench_materialize_subtree)
 	bench.run_with("splice_document_inc", len(d.splice_store.src), d, bench_splice_document_inc)
+	bench.run_with("materialize_facts", len(d.facts_store.src), d, bench_materialize_facts)
 }

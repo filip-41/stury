@@ -5,30 +5,22 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// Fact diffing (comments, tags, anchors, attributes) when `Options.facts` is enabled and both documents' formats
-// carry a given `tape.Fact_Kind`.
+// Fact diffing (comments, tags, anchors, attributes) when `Options.facts` is enabled and either document holds a given
+// `tape.Fact_Kind`.
 
 @(private = "file", rodata)
-FACT_KINDS := [?]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Attribute}
+FACT_KINDS := [?]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Attribute}
 
 @(private = "file")
-DIFF_FACT_MASK :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Attribute}
+DIFF_FACT_MASK :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Attribute}
 
-@(private = "file", require_results)
-spells_facts :: #force_inline proc "contextless" (doc: ^tape.Document) -> bool {
-	return doc.format != nil && doc.format.fact_name != nil
-}
-
-// Fact kinds both formats carry and at least one document holds in `present`.
+// Fact kinds at least one document holds in `present`.
 @(private, require_results)
 init_facts :: proc "contextless" (a, b: ^tape.Document) -> tape.Facts {
-	if a.format == nil || b.format == nil {
-		return {}
-	}
-	return a.format.facts & b.format.facts & DIFF_FACT_MASK & (a.present | b.present)
+	return DIFF_FACT_MASK & (a.present | b.present)
 }
 
-// Whether neither subtree holds any active fact (nor spells `.Tag` when `.Tag in doc.present`), so equal subtrees have
+// Whether neither subtree holds any active fact (nor a document flagged `.Dates` a date tag), so equal subtrees have
 // no fact changes to report.
 @(private, require_results)
 quiet :: proc "contextless" (d: ^Differ, a, b: Val) -> bool {
@@ -41,7 +33,7 @@ quiet :: proc "contextless" (d: ^Differ, a, b: Val) -> bool {
 		if doc.present & d.active_facts == {} {
 			continue
 		}
-		if check_spelled && .Tag in doc.present && spells_facts(doc) {
+		if check_spelled && .Tag in doc.present && .Dates in doc.flags {
 			return false
 		}
 		if len(v.group) > 0 {
@@ -80,7 +72,7 @@ subtree_has_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Inde
 @(private, require_results)
 diff_facts :: proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 	da, db := d.docs[0], d.docs[1]
-	check_spelled := .Tag in d.active_facts && ((.Tag in da.present && spells_facts(da)) || (.Tag in db.present && spells_facts(db)))
+	check_spelled := .Tag in d.active_facts && ((.Tag in da.present && .Dates in da.flags) || (.Tag in db.present && .Dates in db.flags))
 	fa := tape.facts_of(da, a) if len(da.facts) > 0 else nil
 	fb := tape.facts_of(db, b) if len(db.facts) > 0 else nil
 	if len(fa) == 0 && len(fb) == 0 && !check_spelled {
@@ -169,31 +161,35 @@ fact_texts :: proc(
 			push_fact_text(d, buf, &n, &spill, body) or_return
 		}
 		return spill[:] if len(spill) > 0 else buf[:n], nil
-	case .Tag:
+	case .Tag_Number:
 		nbuf: [24]u8 = ---
 		for f in facts {
-			if f.kind != .Tag {
+			num, ok := tape.fact_number(doc, f)
+			if !ok {
 				continue
 			}
-			if num, ok := tape.fact_number(doc, f); ok {
-				s: string
-				#partial switch num.kind {
-				case .Int:
-					s = strconv.write_int(nbuf[:], i64(num.bits), 10)
-				case .Uint:
-					s = strconv.write_uint(nbuf[:], num.bits, 10)
-				}
-				if len(s) > 0 {
-					cloned := strings.clone(s, d.scratch) or_return
-					push_fact_text(d, buf, &n, &spill, cloned) or_return
-					continue
-				}
+			s: string
+			#partial switch num.kind {
+			case .Int:
+				s = strconv.write_int(nbuf[:], i64(num.bits), 10)
+			case .Uint:
+				s = strconv.write_uint(nbuf[:], num.bits, 10)
 			}
-			push_fact_text(d, buf, &n, &spill, fact_body(doc, f)) or_return
+			if len(s) > 0 {
+				cloned := strings.clone(s, d.scratch) or_return
+				push_fact_text(d, buf, &n, &spill, cloned) or_return
+			}
+		}
+		return spill[:] if len(spill) > 0 else buf[:n], nil
+	case .Tag:
+		for f in facts {
+			if f.kind == .Tag {
+				push_fact_text(d, buf, &n, &spill, fact_body(doc, f)) or_return
+			}
 		}
 		if n == 0 && len(spill) == 0 {
-			if name, ok := tape.fact_name(doc, at, .Tag); ok {
-				push_fact_text(d, buf, &n, &spill, name) or_return
+			if date := tape.date_kind(doc, at); date != .None {
+				push_fact_text(d, buf, &n, &spill, tape.DATE_NAMES[date]) or_return
 			}
 		}
 		return spill[:] if len(spill) > 0 else buf[:n], nil
@@ -205,15 +201,12 @@ fact_texts :: proc(
 		}
 		return spill[:] if len(spill) > 0 else buf[:n], nil
 	case .Attribute:
-		if doc.format == nil || doc.format.attribute == nil {
-			return nil, nil
-		}
 		kb, vb: [256]u8 = ---, ---
 		for f in facts {
 			if f.kind != .Attribute {
 				continue
 			}
-			kt, vt := doc.format.attribute(doc, f)
+			kt, vt := tape.attribute(doc, f)
 			ks, _, okk := read_token_text(doc, kt, kb[:], d.scratch)
 			vs, _, okv := read_token_text(doc, vt, vb[:], d.scratch)
 			if d.scratch_gate.failed {

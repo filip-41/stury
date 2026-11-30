@@ -82,7 +82,7 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		docs_semantically_equal(t, &spliced, &fresh, "binary shrunk map head")
 	}
 
-	// 3. Deleted `.Tag` fact leaves no ghost tag in spliced `doc.facts`, and non-tag facts are recorded in `dropped`.
+	// 3. Deleted `.Tag_Number` fact leaves no ghost tag in spliced `doc.facts`, and non-tag facts are recorded in `dropped`.
 	{
 		src := make([dynamic]u8, 0, 64, alloc)
 		defer delete(src)
@@ -100,7 +100,7 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		defer edit.destroy(&ov)
 		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
 		ah, _ := edit.handle_for_base(&ov, an)
-		testing.expect(t, edit.del_fact(&ov, ah, .Tag) == nil)
+		testing.expect(t, edit.del_fact(&ov, ah, .Tag_Number) == nil)
 		testing.expect(t, edit.set_fact(&ov, ah, .Comment, {"ignored"}) == nil)
 
 		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
@@ -111,7 +111,7 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
 		testing.expect(t, sperr == nil)
 		defer tape.destroy_document(&spliced)
-		testing.expect(t, len(spliced.facts) == 0 && .Tag not_in spliced.present)
+		testing.expect(t, len(spliced.facts) == 0 && .Tag_Number not_in spliced.present)
 	}
 
 	// 4. `.Strict` + `.Sorted_Maps` + `.Length_First`: upgrades indefinite map to definite, sorts keys by encoded
@@ -537,4 +537,60 @@ compose_markup_base_ref_container_delta :: proc(t: ^testing.T) {
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<root2><a>1</a></root2>`)
 	}
+}
+
+// A tag number keeps its number through an overlay, a materialized document and a binary commit, read from the fact
+// with no format.
+@(test)
+tag_number_round_trips :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	src := make([dynamic]u8, 0, 64, alloc)
+	defer delete(src)
+	append(&src, MB_MAP, 2)
+	_ = mb_put_str(&src, "a")
+	append(&src, MB_TAG, 24)
+	_ = mb_put_str(&src, "x")
+	_ = mb_put_str(&src, "b")
+	append(&src, MB_TAG, 9)
+	_ = mb_put_str(&src, "y")
+	doc, derr := mb_build(src[:], alloc)
+	testing.expect(t, derr == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: edit.Overlay
+	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	defer edit.destroy(&ov)
+	bn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+	bh, _ := edit.handle_for_base(&ov, bn)
+	testing.expect(t, edit.set_tag_number(&ov, bh, 7) == nil)
+	rh, _ := edit.ensure_root(&ov)
+
+	mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {}, alloc)
+	testing.expect(t, merr == nil)
+	defer tape.destroy_document(&mat)
+	numbers: [dynamic]i64
+	defer delete(numbers)
+	for f in mat.facts {
+		if n, ok := tape.fact_number(&mat, f); ok {
+			append(&numbers, i64(n.bits))
+		}
+	}
+	testing.expect(t, .Tag_Number in mat.present && len(numbers) == 2 && numbers[0] == 24 && numbers[1] == 7)
+
+	spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+	res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer edit.destroy_commit_result(&res)
+	out, berr := mb_build(res.bytes, alloc)
+	testing.expect(t, berr == nil)
+	defer tape.destroy_document(&out)
+	got: [dynamic]i64
+	defer delete(got)
+	for f in out.facts {
+		if n, ok := tape.fact_number(&out, f); ok {
+			append(&got, i64(n.bits))
+		}
+	}
+	testing.expect(t, len(got) == 2 && got[0] == 24 && got[1] == 7)
 }

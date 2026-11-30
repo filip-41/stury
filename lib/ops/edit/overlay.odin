@@ -71,11 +71,14 @@ Container_Delta :: struct {
 	order:            [dynamic]u32,
 }
 
+// A fact an edit sets or deletes, with one value for its kind's shape: the lines of a text, an attribute's name in
+// `attr` and its value as the one line, a `.Tag_Number`'s `number`, or a `.Style`'s `style`.
 Fact_Override :: struct {
 	values:  []string,
 	attr:    string,
-	num_tag: Maybe(u64),
+	number:  i64,
 	kind:    tape.Fact_Kind,
+	style:   tape.Style,
 	deleted: bool,
 	padded:  bool,
 }
@@ -763,21 +766,21 @@ recompute_present :: proc(ov: ^Overlay) {
 }
 
 @(private = "file")
-put_fact_override :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, values: []string, attr: string, num_tag: Maybe(u64), padded, deleted: bool) -> Error {
+put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override) -> Error {
 	n, ok := get_node(ov, target)
 	if !ok {
 		return refuse(.Bad_Handle, "invalid overlay handle")
 	}
-	fo := make_fact_override(ov, kind, values, attr, num_tag, padded, deleted) or_return
+	fo := make_fact_override(ov, from) or_return
 	ov.has_structural = true
 	for &f in n.facts {
-		if f.kind == kind && (kind != .Attribute || f.attr == attr) {
+		if f.kind == from.kind && (from.kind != .Attribute || f.attr == from.attr) {
 			free_fact_override(ov, &f)
 			f = fo
-			if deleted {
+			if from.deleted {
 				recompute_present(ov)
 			} else {
-				ov.present += {kind}
+				ov.present += {from.kind}
 			}
 			mark_edited(ov, target)
 			return nil
@@ -787,31 +790,43 @@ put_fact_override :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, va
 		free_fact_override(ov, &fo)
 		return aerr
 	}
-	if !deleted {
-		ov.present += {kind}
+	if !from.deleted {
+		ov.present += {from.kind}
 	}
 	mark_edited(ov, target)
 	return nil
 }
 
-set_fact :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, values: []string, attr := "", num_tag: Maybe(u64) = nil, padded := true) -> Error {
-	return put_fact_override(ov, target, kind, values, attr, num_tag, padded, false)
+set_fact :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, values: []string, attr := "", padded := true) -> Error {
+	return put_fact_override(ov, target, {kind = kind, values = values, attr = attr, padded = padded})
+}
+
+// Sets the `.Tag_Number` of `target` to `number`.
+set_tag_number :: proc(ov: ^Overlay, target: Handle, number: i64) -> Error {
+	return put_fact_override(ov, target, {kind = .Tag_Number, number = number})
+}
+
+// Sets the `.Style` of `target` to `style`.
+set_style :: proc(ov: ^Overlay, target: Handle, style: tape.Style) -> Error {
+	return put_fact_override(ov, target, {kind = .Style, style = style})
 }
 
 del_fact :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, attr := "") -> Error {
-	return put_fact_override(ov, target, kind, nil, attr, nil, false, true)
+	return put_fact_override(ov, target, {kind = kind, attr = attr, deleted = true})
 }
 
+// A copy of `from` that owns its own `attr` and `values`.
 @(private = "file")
-make_fact_override :: proc(ov: ^Overlay, kind: tape.Fact_Kind, values: []string, attr: string, num_tag: Maybe(u64), padded, deleted: bool) -> (fo: Fact_Override, err: runtime.Allocator_Error) {
-	fo = {kind = kind, deleted = deleted, num_tag = num_tag, padded = padded}
+make_fact_override :: proc(ov: ^Overlay, from: Fact_Override) -> (fo: Fact_Override, err: runtime.Allocator_Error) {
+	fo = from
+	fo.attr, fo.values = "", nil
 	defer if err != nil {
 		free_fact_override(ov, &fo)
 	}
-	fo.attr = clone_str(ov, attr) or_return
-	if !deleted && len(values) > 0 {
-		fo.values = make([]string, len(values), ov.allocator) or_return
-		for v, i in values {
+	fo.attr = clone_str(ov, from.attr) or_return
+	if !from.deleted && len(from.values) > 0 {
+		fo.values = make([]string, len(from.values), ov.allocator) or_return
+		for v, i in from.values {
 			fo.values[i] = clone_str(ov, v) or_return
 		}
 	}
@@ -974,7 +989,7 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 			}
 		}
 		for f in sn.facts {
-			fo := make_fact_override(&out, f.kind, f.values, f.attr, f.num_tag, f.padded, f.deleted) or_return
+			fo := make_fact_override(&out, f) or_return
 			if aerr := ov_append(&out, &dn.facts, fo, len(sn.facts)); aerr != nil {
 				free_fact_override(&out, &fo)
 				return {}, aerr

@@ -2,6 +2,7 @@ package build_test
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -13,7 +14,12 @@ import "stury:lib/ops/build"
 //   object  := "{" (member ("," member)*)? facts? "}"
 //   member  := facts? string ":" value
 //   array   := "[" (value ("," value)*)? facts? "]"
-//   facts   := ("/*" ... "*/" -> .Comment | "@" ident -> .Tag | "&" ident -> .Anchor | "%" ident -> .Directive | "!" ident "!" -> .Comment_Foot)
+//   string  := '"' ... '"' | "'" ... "'" (a single-quoted text's spelling holds `.Single`, for a `.Styles` document)
+//   facts   := ("/*" ... "*/" -> .Comment | "@" ident -> .Tag | "&" ident -> .Anchor | "%" ident -> .Directive | "!" ident "!" -> .Comment_Foot
+//               | "*" ident -> .Alias | "?" ident -> .Instruction | "$" ident -> .Doctype | "|" ident "|" -> .Instruction_Foot
+//               | "#" digits -> .Tag_Number | "~" ident "=\"" ... "\"" -> .Attribute | "^" ident -> .Namespace)
+//   An attribute's value decodes when it holds `\`, carries the first format mark when it holds `^`, and its name
+//   decodes when it holds an upper case letter. A namespace is `html`, `svg` or `math`.
 //   inline  := "//" [^\n]* -> .Comment_Inline
 
 @(rodata)
@@ -55,15 +61,26 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 	return string(buf[:n]), true
 }
 
+// A number's decimal digits, or a tag number's past its `#`.
+mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
+	lo := t.lo + 1 if t.role == .Tag_Number else t.lo
+	v: u64
+	for b in src[lo:t.lo + u64(t.n)] {
+		v = v * 10 + u64(b - '0')
+	}
+	return {bits = v, kind = .Uint if v > u64(max(i64)) else .Int}
+}
+
 @(rodata)
 MOCK_FMT := tape.Format {
 	name      = "mock",
 	id        = tape.Format_Id(100),
-	facts     = {.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Directive},
+	facts     = {.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Directive},
 	caps      = {.Rewalk},
 	dups      = .Last,
 	bounds    = mock_bounds,
 	decode    = mock_decode,
+	number    = mock_number,
 	room      = mock_room,
 	same_text = mock_same_text,
 	key_hash  = mock_key_hash,
@@ -343,8 +360,22 @@ mock_facts :: proc "contextless" (
 			}
 			continue
 		}
-		if c == '@' || c == '&' || c == '%' {
-			role := tape.Role.Tag if c == '@' else (tape.Role.Anchor if c == '&' else tape.Role.Directive)
+		if c == '@' || c == '&' || c == '%' || c == '*' || c == '?' || c == '$' {
+			role: tape.Role
+			switch c {
+			case '@':
+				role = .Tag
+			case '&':
+				role = .Anchor
+			case '%':
+				role = .Directive
+			case '*':
+				role = .Alias
+			case '?':
+				role = .Instruction
+			case:
+				role = .Doctype
+			}
 			p.pos += 1
 			lo := p.pos
 			for p.pos < p.end && mock_is_ident(p.src[p.pos]) {
@@ -356,17 +387,74 @@ mock_facts :: proc "contextless" (
 			}
 			continue
 		}
-		if c == '!' {
+		if c == '#' {
+			lo := p.pos
+			p.pos += 1
+			for p.pos < p.end && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+				p.pos += 1
+			}
+			if !mock_emit(p, {lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Tag_Number}, on) {
+				return false
+			}
+			continue
+		}
+		if c == '~' {
 			p.pos += 1
 			lo := p.pos
-			for p.pos < p.end && p.src[p.pos] != '!' {
+			marks: tape.Fact_Marks
+			for p.pos < p.end && mock_is_ident(p.src[p.pos]) {
+				if p.src[p.pos] >= 'A' && p.src[p.pos] <= 'Z' {
+					marks += {.Name_Decodes}
+				}
+				p.pos += 1
+			}
+			name_n := int(p.pos - lo)
+			if p.pos + 1 >= p.end || p.src[p.pos] != '=' || p.src[p.pos + 1] != '"' {
+				p.res = hook.walk_result(p.pos, u8(tape.Fault_Kind.Bad_Char))
+				return false
+			}
+			for p.pos += 2; p.pos < p.end && p.src[p.pos] != '"'; p.pos += 1 {
+				switch p.src[p.pos] {
+				case '\\':
+					marks += {.Decodes}
+				case '^':
+					marks = transmute(tape.Fact_Marks)(transmute(u8)marks | 0x10)
+				}
+			}
+			if p.pos >= p.end {
+				p.res = hook.walk_result(p.pos, u8(tape.Fault_Kind.Truncated))
+				return false
+			}
+			p.pos += 1
+			tok, _ := tape.attribute_token(lo, u32(p.pos - lo), name_n, marks)
+			if !mock_emit(p, tok, on) {
+				return false
+			}
+			continue
+		}
+		if c == '^' {
+			p.pos += 1
+			lo := p.pos
+			for p.pos < p.end && mock_is_ident(p.src[p.pos]) {
+				p.pos += 1
+			}
+			ns := tape.Known_Namespace.Svg if string(p.src[lo:p.pos]) == "svg" else .Mathml if string(p.src[lo:p.pos]) == "math" else .Html
+			if !mock_emit(p, {lo = lo, role = .Namespace, spelling = u16(ns)}, on) {
+				return false
+			}
+			continue
+		}
+		if c == '!' || c == '|' {
+			p.pos += 1
+			lo := p.pos
+			for p.pos < p.end && p.src[p.pos] != c {
 				p.pos += 1
 			}
 			if p.pos >= p.end {
 				p.res = hook.walk_result(p.pos, u8(tape.Fault_Kind.Truncated))
 				return false
 			}
-			tok := tape.Token{lo = lo, n = u32(p.pos - lo), kind = .Plain, role = .Comment_Foot}
+			tok := tape.Token{lo = lo, n = u32(p.pos - lo), kind = .Plain, role = .Comment_Foot if c == '!' else .Instruction_Foot}
 			p.pos += 1
 			if !mock_emit(p, tok, on) {
 				return false
@@ -401,13 +489,14 @@ mock_is_ident :: proc "contextless" (c: u8) -> bool {
 }
 
 mock_parse_string :: proc "contextless" (p: ^Mock_Parser($H), role: tape.Role) -> (tape.Token, bool) {
-	if p.pos >= p.end || p.src[p.pos] != '"' {
+	if p.pos >= p.end || p.src[p.pos] != '"' && p.src[p.pos] != '\'' {
 		p.res = hook.walk_result(p.pos, u8(tape.Fault_Kind.Bad_Char))
 		return {}, false
 	}
+	quote := p.src[p.pos]
 	p.pos += 1
 	lo := p.pos
-	for p.pos < p.end && p.src[p.pos] != '"' {
+	for p.pos < p.end && p.src[p.pos] != quote {
 		p.pos += 1
 	}
 	if p.pos >= p.end {
@@ -416,7 +505,8 @@ mock_parse_string :: proc "contextless" (p: ^Mock_Parser($H), role: tape.Role) -
 	}
 	n := u32(p.pos - lo)
 	p.pos += 1
-	return tape.Token{lo = lo, n = n, kind = .String, role = role, spelling = tape.SPELLING_QUOTED}, true
+	style := tape.text_style_bits(.Single) if quote == '\'' else 0
+	return tape.Token{lo = lo, n = n, kind = .String, role = role, spelling = tape.SPELLING_QUOTED | style}, true
 }
 
 mock_parse_value :: proc "contextless" (
@@ -560,7 +650,7 @@ mock_parse_value :: proc "contextless" (
 			return false
 		}
 
-	case '"':
+	case '"', '\'':
 		tok, ok := mock_parse_string(p, .Value)
 		if !ok {
 			return false

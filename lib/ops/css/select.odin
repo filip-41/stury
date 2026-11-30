@@ -14,13 +14,8 @@ import "stury:lib/core/tape"
 // Default step cap when `Options.budget.steps` is 0, preventing exponential backtracking on adversarial selectors.
 DEFAULT_MAX_STEPS :: u64(10_000_000)
 
-// Reads the name and the value, as texts `tape.node_text` reads with the document, of attribute fact `f` of `doc`. A
-// format that has attributes gives its own, which decodes them as the format does.
-Attribute_Reader :: #type proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token)
-
 // What a select needs beside the selector and the document.
 Options :: struct {
-	attribute: Attribute_Reader,
 	// Element and attribute names compare ASCII case-insensitively, as HTML's do. An attribute value compares as
 	// written unless the selector's `i` flag says otherwise.
 	fold:      bool,
@@ -746,15 +741,12 @@ names_equal :: #force_inline proc "contextless" (fold_case: bool, a, b: string) 
 // Whether the element at frame `at` has the attribute `t` names with a value its operator takes.
 @(private = "file")
 attribute :: proc(m: ^Matcher, t: Test, at: Frame) -> bool {
-	if m.opts.attribute == nil {
-		return false
-	}
 	want := text(m, t.payload.match.name)
 	for fact in tape.facts_of(m.doc, at.value) {
 		if fact.kind != .Attribute {
 			continue
 		}
-		name, value := m.opts.attribute(m.doc, fact)
+		name, value := tape.attribute(m.doc, fact)
 		name_s, plain_n := node_string_plain(m, name)
 		if !plain_n {
 			name_buf: [64]u8 = ---

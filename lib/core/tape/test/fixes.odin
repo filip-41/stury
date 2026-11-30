@@ -186,10 +186,6 @@ read_stream_and_token_edge_fixes :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.records_validate(nil, out[:]), 0)
 	testing.expect_value(t, tape.records_window(nil, nil), tape.Error(tape.Bad_Option{"pieces"}))
 
-	// attribute_spelling clamps negative lead to 0 instead of wrapping.
-	testing.expect_value(t, tape.fact_lead(tape.attribute_spelling(-5, true)), u64(0))
-	testing.expect_value(t, tape.fact_tail(tape.attribute_spelling(-5, true)), u64(1))
-
 	// node_text_read rejects negative room without slice panic.
 	neg_fmt := tape.Format {
 		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return -1 },

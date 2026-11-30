@@ -333,9 +333,10 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 		delete(lw.events)
 	}
 
-	// 1. Objects, arrays, all scalar kinds (including bytes -> base64), text `.Tag` fact, `fact_name` tag, and bytes suppressing tags.
+	// 1. Objects, arrays, all scalar kinds (including bytes -> base64), text `.Tag` fact, spelled date tag, and bytes suppressing tags.
 	b: Doc_Builder
 	db_init(&b, &MOCK_TAG_FMT)
+	b.flags += {.Dates}
 	defer db_destroy(&b)
 	root := db_open(&b, .Object)
 	db_scalar(&b, .String, "arr", .Key)
@@ -397,16 +398,17 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 		testing.expect_value(t, lw.events[i], w_ev)
 	}
 
-	// 3. Binary format tags: numeric `.Tag` fact (`fact_number`) and `fact_name` override.
+	// 3. Binary format tags: a `.Tag_Number` fact (`fact_number`) and a spelled date in place of it.
 	bb: Doc_Builder
 	db_init(&bb, &MOCK_BIN_FMT)
+	bb.flags += {.Dates}
 	defer db_destroy(&bb)
 	broot := db_open(&bb, .Array)
 	b_num_tag := db_scalar(&bb, .String, "tagged_val")
 	b_named_tag := db_scalar(&bb, .String, "ts_val", .Value, SPELLING_DATETIME)
 	db_close(&bb, broot, 2)
-	db_fact(&bb, b_num_tag, .Tag, "U32")
-	db_fact(&bb, b_named_tag, .Tag, "I-1")
+	db_fact(&bb, b_num_tag, .Tag_Number, "U32")
+	db_fact(&bb, b_named_tag, .Tag_Number, "I-1")
 	bdoc := db_doc(&bb)
 
 	clear_log(&lw)
@@ -414,7 +416,7 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 	want_bin := [?]string{
 		"Array:",
 		"Tag:32", "String:tagged_val",
-		"Tag:timestamp", "String:ts_val",
+		"Tag:datetime", "String:ts_val",
 		"Close:",
 	}
 	testing.expect_value(t, len(lw.events), len(want_bin))
@@ -794,9 +796,10 @@ tree_holds_text_and_check_root_cut_ordering :: proc(t: ^testing.T) {
 tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Subtree walk drops only facts inside the subtree (both span facts and `fact_name` tags), and drops key facts on `tree_end`.
+	// Subtree walk drops only facts inside the subtree (both span facts and spelled dates), and drops key facts on `tree_end`.
 	b: Doc_Builder
 	db_init(&b, &MOCK_TAG_FMT)
+	b.flags += {.Dates}
 	defer db_destroy(&b)
 	root := db_open(&b, .Array)
 	sub := db_open(&b, .Object)
@@ -808,7 +811,7 @@ tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 	db_fact(&b, k1, .Comment, "# on key", tape.fact_spelling(1, 0))
 	db_fact(&b, v1, .Comment_Inline, "# on val", tape.fact_spelling(1, 0))
 	db_fact(&b, other, .Comment_Foot, "# outside subtree", tape.fact_spelling(1, 0))
-	b.present += {.Tag} // spelled by `MOCK_TAG_FMT.fact_name` on `v1`
+	b.present += {.Tag} // the date `v1` spells
 	doc := db_doc(&b)
 
 	w: write.Tree
@@ -828,8 +831,48 @@ tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 	}
 	dropped := write.tree_end(&w)
 	testing.expect_value(t, val_facts, 1)
-	// `.Tag` dropped via `fact_name` scan; `.Comment` dropped because it sat on key `k1`; `.Comment_Foot` outside subtree NOT dropped.
+	// `.Tag` dropped as `v1` spells it, `.Comment` dropped as it sat on key `k1`, `.Comment_Foot` outside the subtree not dropped.
 	testing.expect(t, .Tag in dropped)
 	testing.expect(t, .Comment in dropped)
 	testing.expect(t, .Comment_Foot not_in dropped)
+}
+
+// A token tape holds the facts given before a token on that token's node, and its document reads each back with no
+// format of its own: a comment, a tag text, a tag number and an attribute, which a write for a target that holds
+// comments alone drops.
+@(test)
+token_tape_holds_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	tt: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&tt)
+	testing.expect_value(t, write.token_tape_attribute(&tt, "id", "r<1>"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Comment, "the name"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "name"), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Tag, "!str"), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Tag_Number, "-1"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .String, "v"), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Style, "flow"), write.Error(tape.Bad_Option{"fact"}))
+	testing.expect_value(t, write.token_tape_fact(&tt, .Tag_Number, "1.5"), write.Error(tape.Bad_Option{"fact"}))
+	testing.expect_value(t, write.token_tape_fact(&tt, .Tag_Number, "18446744073709551615"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "wide"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Null, ""), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
+	doc, err := write.token_tape_document(&tt)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, doc.present, tape.Facts{.Attribute, .Comment, .Tag, .Tag_Number})
+	testing.expect_value(t, len(doc.facts), 5)
+	wide, wide_ok := tape.fact_number(&doc, doc.facts[4])
+	testing.expect(t, wide_ok && .Wide in doc.facts[4].marks && wide == {bits = max(u64), kind = .Uint})
+	k, v := tape.attribute(&doc, doc.facts[0])
+	testing.expect(t, doc.facts[0].node == tape.ROOT && string(doc.src[k.lo:][:k.n]) == "id" && string(doc.src[v.lo:][:v.n]) == "r<1>")
+	testing.expect(t, doc.facts[1].node == 1 && string(doc.src[doc.facts[1].lo:][:doc.facts[1].n]) == "the name")
+	num, ok := tape.fact_number(&doc, doc.facts[3])
+	testing.expect(t, ok && doc.facts[3].node == 2 && i64(num.bits) == -1)
+
+	w: write.Tree
+	testing.expect_value(t, write.tree_start(&w, &doc, {}, tape.COMMENTS, context.allocator), nil)
+	dropped := write.tree_end(&w)
+	testing.expect(t, dropped >= tape.Facts{.Attribute, .Tag, .Tag_Number})
 }

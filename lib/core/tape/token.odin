@@ -31,13 +31,15 @@ Role :: enum u8 {
 	Comment_Inline,   // on the same line after the preceding value
 	Comment_Foot,     // after the last child (or inside an empty container), attached to the container
 	Tag,
+	Tag_Number,
 	Anchor,
 	Alias,
 	Instruction,      // precedes the next value
 	Instruction_Foot, // after the last child (or inside an empty container), attached to the container
 	Doctype,
 	Directive,
-	Attribute,
+	Attribute,        // its `kind` byte holds its `Fact_Marks` (see `attribute_token`)
+	Namespace,        // no span: the namespace a read gives the next element, a `Known_Namespace` in its `spelling`
 }
 
 // Ordering invariant: metadata facts follow `Key`, so hooks tell values/keys apart from facts in one comparison.

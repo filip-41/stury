@@ -3,6 +3,7 @@ package build
 import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -697,11 +698,12 @@ builder_resize_nodes :: proc(h: ^Builder, s: hook.Regs, want, double: int, fatal
 }
 
 // Stores fact token `t` as a fact of the node it describes. A comment, an instruction or a document type before a value
-// is placed on the node it marks when `builder_end` runs `builder_place_facts`, a tag or an attribute is the next
-// node's, and a directive the root's. An inline comment belongs to the last value completed, and a foot to the
-// innermost open container, or to the root past the last one, except a foot right after a key, which a markup element
-// with no child element holds, and which is its value's. An instruction's foot is placed as a comment's. `.Stop` when
-// memory for the facts is refused.
+// is placed on the node it marks when `builder_end` runs `builder_place_facts`, a tag, an attribute or a namespace is
+// the next node's, and a directive the root's. An attribute's marks are its token's. A tag number is read from its head
+// (`tape.tag_number_fact`), and one its fact cannot hold by `builder_wide_tags`. An inline comment belongs to the last
+// value completed, and a foot to the innermost open container, or to the root past the last one, except a foot right
+// after a key, which a markup element with no child element holds, and which is its value's. An instruction's foot is
+// placed as a comment's. `.Stop` when memory for the facts is refused.
 //
 // `#no_bounds_check` invariants: `h.closed` is `NO_NODE` or a valid node index in `h.doc.nodes` (including a segment's
 // scratch `before` node); `a` is `<= len(h.doc.nodes)` and `a > h.first` guarantees `a - 1 < len(h.doc.nodes)`;
@@ -712,7 +714,7 @@ builder_fact :: #force_no_inline proc "contextless" (h: ^Builder, a_addr, b: u64
 	node := a
 	kind := tape.fact_kind(t.role)
 	#partial switch kind {
-	case .Comment, .Tag, .Anchor, .Alias, .Attribute, .Instruction, .Doctype:
+	case .Comment, .Tag, .Tag_Number, .Anchor, .Alias, .Attribute, .Namespace, .Instruction, .Doctype:
 	case .Directive:
 		node = tape.ROOT
 	case .Comment_Inline:
@@ -743,6 +745,11 @@ builder_fact :: #force_no_inline proc "contextless" (h: ^Builder, a_addr, b: u64
 		return .Stop
 	}
 	h.facts[n] = tape.Fact{lo = t.lo, node = node, n = t.n, kind = kind, spelling = t.spelling}
+	if kind == .Tag_Number {
+		h.facts[n] = tape.tag_number_fact(h.doc.src, h.doc.format, h.facts[n])
+	} else if kind == .Attribute {
+		h.facts[n].marks = tape.token_marks(t)
+	}
 	h.doc.facts = h.facts[:n + 1]
 	if kind != .Comment {
 		h.doc.present += {kind}
@@ -772,6 +779,40 @@ builder_grow_facts :: proc "contextless" (h: ^Builder) -> bool {
 	h.facts = ([^]tape.Fact)(raw_data(raw))[:got]
 	h.doc.facts = h.facts[:len(h.doc.facts)]
 	return true
+}
+
+// Gives each `.Tag_Number` fact of `doc` marked `.Wide` the index in `Doc_Ext.tag_numbers` of its number, read from its
+// head by the format the walk read in. The facts are in their final order.
+@(private, cold)
+builder_wide_tags :: proc(doc: ^tape.Document) -> runtime.Allocator_Error {
+	wide := 0
+	for f in doc.facts {
+		wide += int(f.kind == .Tag_Number && .Wide in f.marks)
+	}
+	if wide == 0 {
+		return nil
+	}
+	numbers := try_make(spell.Number, wide, doc.allocator, zero = false) or_return
+	defer delete(numbers, doc.allocator)
+	k := 0
+	for &f in doc.facts {
+		if f.kind != .Tag_Number || .Wide not_in f.marks {
+			continue
+		}
+		// A head the source no longer holds reads as no number.
+		f.value_at = max(u32)
+		if f.lo + u64(f.n) <= u64(len(doc.src)) {
+			numbers[k] = doc.format.number(doc.src, {lo = f.lo, n = f.n, kind = .Number, role = .Tag_Number})
+			f.value_at = u32(k)
+			k += 1
+		}
+	}
+	from := doc.ext^ if doc.ext != nil else {}
+	from.tag_numbers = numbers[:k]
+	ext := tape.ext_make(from, doc.allocator) or_return
+	free(doc.ext, doc.allocator)
+	doc.ext = ext
+	return nil
 }
 
 // Gives each comment, instruction or document type that waits for the value it marks that value's node: the node after
@@ -916,6 +957,11 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 			builder_free_facts(h)
 		} else {
 			h.doc.facts = builder_trim(h, h.facts, len(h.doc.facts))
+		}
+	}
+	if intrinsics.expect(.Tag_Number in h.doc.present, false) {
+		if werr := builder_wide_tags(&h.doc); werr != nil {
+			return {}, builder_end_fail(h, werr)
 		}
 	}
 	if intrinsics.expect(len(h.counts) > 0, false) {

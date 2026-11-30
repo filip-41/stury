@@ -343,7 +343,7 @@ text_of_token_and_step_key_text :: proc(t: ^testing.T) {
 	root := db_open(&b, .Object)
 	k_plain := db_scalar(&b, .String, "alpha", .Key)
 	v_escaped := db_scalar(&b, .String, "hi~nthere~t!", .Value, tape.SPELLING_DECODE)
-	k_bad := db_scalar(&b, .String, "bad", .Key, tape.SPELLING_DECODE | u16(1 << 13))
+	k_bad := db_scalar(&b, .String, "bad", .Key, tape.SPELLING_DECODE | UNSPELLABLE)
 	v_arr := db_open(&b, .Array)
 	db_close(&b, v_arr, 0)
 	db_close(&b, root, 2)
@@ -410,7 +410,7 @@ text_bytes_base64_direct_decoded_and_oom :: proc(t: ^testing.T) {
 		big_enc[i] = u8('A') ~ 0x55
 	}
 	n_big := db_bytes(&b, big_enc, .Value, tape.SPELLING_DECODE)
-	n_unspell := db_bytes(&b, []u8{1, 2}, .Value, tape.SPELLING_DECODE | u16(1 << 13))
+	n_unspell := db_bytes(&b, []u8{1, 2}, .Value, tape.SPELLING_DECODE | UNSPELLABLE)
 	n_arr := db_open(&b, .Array)
 	db_close(&b, n_arr, 0)
 	db_close(&b, root, 7)

@@ -18,7 +18,6 @@ CARD_GROUPS :: 32
 ITEMS_PER_CARD :: 32
 FLAT_SIBLINGS :: 2048
 
-@(rodata)
 MOCK_FMT := tape.Format {
 	name      = "mock_markup",
 	dups      = .Group,
@@ -28,7 +27,6 @@ MOCK_FMT := tape.Format {
 	room      = mock_room,
 	same_text = mock_same,
 	key_hash  = mock_hash,
-	attribute = mock_attribute,
 }
 
 mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) {
@@ -75,18 +73,6 @@ mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.text_hash(src[t.lo:][:t.n])
 }
 
-mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
-	span := doc.src[f.lo:][:f.n]
-	eq := 0
-	for eq < len(span) && span[eq] != '=' {
-		eq += 1
-	}
-	name = {lo = f.lo, n = u32(eq), kind = .String, role = .Key}
-	lead := int(tape.fact_lead(f.spelling))
-	tail := int(tape.fact_tail(f.spelling))
-	value = {lo = f.lo + u64(lead), n = u32(max(0, int(f.n) - lead - tail)), kind = .String, role = .Value}
-	return
-}
 
 // ---------------------------------------------------------------------------
 // Synthetic markup document store (zero format imports)
@@ -127,13 +113,7 @@ elem_attr :: proc(ms: ^Markup_Store, val_idx: tape.Node_Index, name, val: string
 	append(&ms.src, val)
 	append(&ms.src, '"')
 	hi := u64(len(ms.src))
-	append(&ms.facts, tape.Fact {
-		lo       = lo,
-		node     = val_idx,
-		n        = u32(hi - lo),
-		spelling = tape.attribute_spelling(int(val_lo - lo), true),
-		kind     = .Attribute,
-	})
+	append(&ms.facts, probe_attr_fact(val_idx, lo, u32(len(name)), val_lo, hi))
 }
 
 elem_finish_open :: proc(ms: ^Markup_Store) {
@@ -291,7 +271,12 @@ bench_compile_selectors :: proc(_: ^Probe_Data) -> u64 {
 }
 
 run_select :: proc(doc: ^tape.Document, sel: ^css.Selector) -> u64 {
-	found, err := css.select(doc, tape.ROOT, sel, {attribute = mock_attribute}, context.allocator)
+	opts: css.Options
+	when !FACT_VALUE_AT {
+		// The earlier tree's `css.Options` starts with its attribute reader.
+		(^rawptr)(&opts)^ = rawptr(mock_attribute)
+	}
+	found, err := css.select(doc, tape.ROOT, sel, opts, context.allocator)
 	if err != nil || found.partial {
 		probe_fail("css probe: select failed: err=%v partial=%v", err, found.partial)
 	}
@@ -323,7 +308,37 @@ bench_select_has_direct :: proc(d: ^Probe_Data) -> u64 {
 	return run_select(&d.tree_store.doc, &d.sel_has_direct)
 }
 
+// The A/B runs this probe on trees before and after `tape.Fact` gained `value_at`, so it builds attribute facts, and
+// sets the earlier tree's attribute reader, by layout and with names both trees declare.
+FACT_VALUE_AT :: offset_of(tape.Fact, spelling) == 20
+
+probe_attr_fact :: proc(at: tape.Node_Index, lo: u64, name_n: u32, value_lo, hi: u64) -> tape.Fact {
+	f := tape.Fact{lo = lo, node = at, n = u32(hi - lo), kind = .Attribute}
+	when FACT_VALUE_AT {
+		f.spelling = u16(name_n)
+	} else {
+		f.spelling = u16(value_lo - lo) | 1 << 8
+	}
+	return f
+}
+
+// Gives `format` the attribute reader the earlier tree's `tape.Format` holds second from its end.
+probe_attr_reader :: proc(format: ^tape.Format) {
+	when !FACT_VALUE_AT {
+		(^rawptr)(uintptr(format) + size_of(tape.Format) - 2 * size_of(rawptr))^ = rawptr(mock_attribute)
+	}
+}
+
+// The earlier tree's reader of an attribute fact spanning `name="value"`.
+mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
+	lead := tape.fact_lead(f.spelling)
+	name = {lo = f.lo, n = u32(lead) - 2, kind = .String, role = .Key}
+	value = {lo = f.lo + lead, n = f.n - u32(lead) - 1, kind = .String}
+	return
+}
+
 main :: proc() {
+	probe_attr_reader(&MOCK_FMT)
 	d := new(Probe_Data)
 	defer {
 		css.destroy(&d.sel_descendant)

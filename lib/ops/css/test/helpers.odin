@@ -17,7 +17,6 @@ MOCK_MARKUP_FMT := tape.Format {
 	room      = mock_room,
 	same_text = mock_same_text,
 	key_hash  = mock_key_hash,
-	attribute = mock_attribute,
 }
 
 mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) {
@@ -64,38 +63,7 @@ mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.text_hash(src[t.lo:][:t.n])
 }
 
-// Extracts attribute name and value tokens from a mock attribute fact spanning `name="value"` or `name='value'`.
-mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
-	span := doc.src[f.lo:][:f.n]
-	eq := 0
-	for eq < len(span) && span[eq] != '=' {
-		eq += 1
-	}
-	name_end := eq
-	for name_end > 0 && (span[name_end - 1] == ' ' || span[name_end - 1] == '\t') {
-		name_end -= 1
-	}
-	name = {lo = f.lo, n = u32(name_end), kind = .String, role = .Key}
-	lead := int(tape.fact_lead(f.spelling))
-	tail := int(tape.fact_tail(f.spelling))
-	val_len := int(f.n) - lead - tail
-	if val_len < 0 {
-		val_len = 0
-	}
-	extra: u16
-	if f.spelling & MOCK_ATTR_DECODE != 0 {
-		extra = tape.SPELLING_DECODE
-	}
-	value = {lo = f.lo + u64(lead), n = u32(val_len), kind = .String, role = .Value, spelling = extra}
-	return
-}
-
-// High format-defined bit on attribute fact spelling to force `SPELLING_DECODE` in tests.
-MOCK_ATTR_DECODE :: u16(1 << 12)
-
-MOCK_OPTIONS :: css.Options {
-	attribute = mock_attribute,
-}
+MOCK_OPTIONS :: css.Options{}
 
 // Iterative mock markup parser for `<tag attr="val">...</tag>`, `<tag/>`, `<!--...-->`, and text runs.
 // Produces the same `tape.Document` shape as XML (`.Object` root, `.Null` empty elements, `.String` text-only
@@ -231,6 +199,10 @@ mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Do
 				for i < len(src) && src[i] != '=' && src[i] != '>' && src[i] != '/' {
 					i += 1
 				}
+				attr_name_end := i
+				for attr_name_end > attr_lo && (src[attr_name_end - 1] == ' ' || src[attr_name_end - 1] == '\t') {
+					attr_name_end -= 1
+				}
 				if i < len(src) && src[i] == '=' {
 					i += 1
 				}
@@ -239,7 +211,6 @@ mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Do
 					quote = src[i]
 					i += 1
 				}
-				val_lo := i
 				for i < len(src) && ((quote != 0 && src[i] != quote) || (quote == 0 && src[i] != ' ' && src[i] != '>' && src[i] != '/')) {
 					i += 1
 				}
@@ -247,13 +218,8 @@ mock_parse :: proc(text: string, allocator := context.allocator) -> (md: Mock_Do
 					i += 1
 				}
 				attr_hi := i
-				append(&md.facts, tape.Fact {
-					lo       = u64(attr_lo),
-					node     = val_idx,
-					n        = u32(attr_hi - attr_lo),
-					spelling = tape.attribute_spelling(val_lo - attr_lo, quote != 0),
-					kind     = .Attribute,
-				})
+				fact, _ := tape.attribute_fact(val_idx, u64(attr_lo), u32(attr_name_end - attr_lo), u64(attr_hi))
+				append(&md.facts, fact)
 			}
 
 			if !self_close {
@@ -326,7 +292,7 @@ described :: proc(t: ^testing.T, doc: ^tape.Document, selector: string, from: ta
 			if f.kind != .Attribute {
 				continue
 			}
-			name, value := mock_attribute(doc, f)
+			name, value := tape.attribute(doc, f)
 			if token_str(doc, name) == "id" {
 				strings.write_byte(&b, '#')
 				strings.write_string(&b, token_str(doc, value))

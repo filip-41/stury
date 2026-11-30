@@ -92,21 +92,10 @@ shift_fragment_tape :: proc(
 			present += {sf.kind}
 		}
 	}
-	// Preserve spelling-encoded non-span fact kinds present on kept nodes without leaking stripped wrapper facts.
-	if d.format != nil && d.format.fact_name != nil {
-		if extra := (d.present & {.Style, .Tag, .Name, .Namespace, .Content}) - present; extra != {} {
-			for _, i in sub {
-				at := tape.Node_Index(strip_nodes + i)
-				for kind in extra {
-					if _, ok := d.format.fact_name(d, at, kind); ok {
-						present += {kind}
-						extra -= {kind}
-					}
-				}
-				if extra == {} {
-					break
-				}
-			}
+	// Keep the kinds kept nodes spell without leaking stripped wrapper facts.
+	if d.flags & {.Styles, .Dates} != {} {
+		for i := 0; i < len(sub) && (d.present & {.Style, .Tag}) - present != {}; i += 1 {
+			present += tape.spelled_facts(d, tape.Node_Index(strip_nodes + i)) & d.present
 		}
 	}
 
@@ -469,18 +458,10 @@ assemble_spliced_document :: proc(
 		flags      = flags,
 		allocator  = allocator,
 	}
-	// Recompute spelling-encoded non-span fact bits from surviving nodes so removing the last carrier clears the bit.
-	if out_doc.format != nil && out_doc.format.fact_name != nil {
-		if extra := (base.present & {.Style, .Tag, .Name, .Namespace, .Content}) - present; extra != {} {
-			for i := 0; i < len(new_nodes) && extra != {}; i += 1 {
-				at := tape.Node_Index(i)
-				for kind in extra {
-					if _, ok := out_doc.format.fact_name(&out_doc, at, kind); ok {
-						out_doc.present += {kind}
-						extra -= {kind}
-					}
-				}
-			}
+	// The kinds surviving nodes spell, so removing the last carrier clears the kind.
+	if flags & {.Styles, .Dates} != {} {
+		for i := 0; i < len(new_nodes) && (base.present & {.Style, .Tag}) - out_doc.present != {}; i += 1 {
+			out_doc.present += tape.spelled_facts(&out_doc, tape.Node_Index(i)) & base.present
 		}
 	}
 	return out_doc, false, nil
@@ -729,7 +710,7 @@ clone_shifted_ext :: proc(
 		return nil, false, nil
 	case nil:
 	}
-	ext = tape.ext_make(old_ext.held, old_ext.format, allocator, old_ext.origin) or_return
+	ext = tape.ext_make(old_ext^, allocator) or_return
 	switch &f in ext.format {
 	case tape.Markup_Ext:
 		for &sc in f.scopes {

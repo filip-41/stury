@@ -150,7 +150,7 @@ node_place_synthetic_origin_held_and_guards :: proc(t: ^testing.T) {
 	n_p := tape.node_place(&doc, &idx, 4)
 	testing.expect(t, n_p.ok && n_p.line == 3 && n_p.col == 8 && n_p.byte == 24)
 
-	ext, eerr := tape.ext_make(nil, nil, alloc)
+	ext, eerr := tape.ext_make({}, alloc)
 	testing.expect(t, eerr == nil)
 	ext.origin = {byte = 500, line = 20, col = 4}
 	doc.ext = ext

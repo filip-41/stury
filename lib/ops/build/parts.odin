@@ -230,6 +230,10 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			doc.flags += {.Tolerated}
 		}
 	}
+	if .Tag_Number in doc.present && builder_wide_tags(&doc) != nil {
+		tape.destroy(&doc)
+		return {}, nil, false
+	}
 	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups(&doc, segs, opts.dups, rules, opts.runner)
 	if e != nil {
 		tape.destroy(&doc)

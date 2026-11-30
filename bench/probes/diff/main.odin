@@ -14,13 +14,13 @@ probe_fail :: proc(msg: string, args: ..any) -> ! {
 }
 
 TREE_OBJS      :: 256
+FACT_OBJS      :: 512
 SPARSE_OBJS    :: 512
 ARRAY_POS_LEN  :: 4096
 ARRAY_SEQ_LEN  :: 4096
 KEYED_RECS     :: 512
 PATCH_OBJS     :: 256
 
-@(rodata)
 MOCK_FMT := tape.Format {
 	name      = "mock",
 	caps      = {.Json_Numbers},
@@ -31,7 +31,9 @@ MOCK_FMT := tape.Format {
 	number    = mock_number,
 	same_text = mock_same,
 	key_hash  = mock_hash,
+	facts     = tape.COMMENTS + {.Attribute},
 }
+
 
 mock_bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
 	if t.spelling & tape.SPELLING_QUOTED != 0 {
@@ -77,6 +79,7 @@ Doc_Store :: struct {
 	src:    [dynamic]u8,
 	nodes:  [dynamic]tape.Node,
 	counts: [dynamic]tape.Child_Count,
+	facts:  [dynamic]tape.Fact,
 	doc:    tape.Document,
 }
 
@@ -84,6 +87,26 @@ doc_store_destroy :: proc(ds: ^Doc_Store) {
 	delete(ds.src)
 	delete(ds.nodes)
 	delete(ds.counts)
+	delete(ds.facts)
+}
+
+// Appends a `/* text */` comment on node `at`.
+doc_comment :: proc(ds: ^Doc_Store, at: tape.Node_Index, text: string) {
+	lo := u64(len(ds.src))
+	for part in ([3]string{"/* ", text, " */"}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, tape.Fact{lo = lo, node = at, n = u32(len(text) + 6), kind = .Comment, spelling = tape.fact_spelling(2, 2)})
+}
+
+// Appends attribute `name="value"` on node `at`.
+doc_attr :: proc(ds: ^Doc_Store, at: tape.Node_Index, name, value: string) {
+	lo := u64(len(ds.src))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		append(&ds.src, part)
+	}
+	append(&ds.facts, probe_attr_fact(at, lo, u32(len(name)), lo + u64(len(name)) + 2, u64(len(ds.src))))
+	ds.doc.present += {.Attribute}
 }
 
 doc_open :: proc(ds: ^Doc_Store, kind: tape.Kind) -> tape.Node_Index {
@@ -150,10 +173,16 @@ doc_kv_str :: proc(ds: ^Doc_Store, key, val: string, comma: bool) {
 }
 
 doc_finalize :: proc(ds: ^Doc_Store) {
+	present := ds.doc.present
+	if len(ds.facts) > 0 {
+		present += {.Comment}
+	}
 	ds.doc = tape.Document {
 		src        = ds.src[:],
 		nodes      = ds.nodes[:],
 		counts     = ds.counts[:],
+		facts      = ds.facts[:],
+		present    = present,
 		format     = &MOCK_FMT,
 		root_close = u64(len(ds.src)),
 	}
@@ -277,6 +306,36 @@ build_keyed_doc :: proc(ds: ^Doc_Store, count: int, variant: bool) {
 	doc_finalize(ds)
 }
 
+// An array of `count` records, each with four attributes and a comment on the record and one on each of two members.
+// Variant B changes one attribute in seven and one comment in eleven.
+build_facts_doc :: proc(ds: ^Doc_Store, count: int, variant: bool) {
+	kbuf, vbuf: [32]u8 = ---, ---
+	root := doc_open(ds, .Array)
+	for i in 0 ..< count {
+		obj := doc_open(ds, .Object)
+		doc_attr(ds, obj, "id", fmt.bprintf(vbuf[:], "r%d", i))
+		doc_attr(ds, obj, "class", "record wide" if variant && i % 7 == 0 else "record")
+		doc_attr(ds, obj, "lang", "en")
+		doc_attr(ds, obj, "data-owner", "team-ops")
+		doc_comment(ds, obj, "a record of the ledger")
+		doc_quoted(ds, .Key, "name")
+		append(&ds.src, ':')
+		v := doc_quoted(ds, .Value, fmt.bprintf(kbuf[:], "item-%d", i))
+		doc_comment(ds, v, "changed name" if variant && i % 11 == 0 else "the item's name")
+		append(&ds.src, ',')
+		doc_quoted(ds, .Key, "count")
+		append(&ds.src, ':')
+		v = doc_number(ds, fmt.bprintf(vbuf[:], "%d", i * 3))
+		doc_comment(ds, v, "how many")
+		doc_close(ds, obj, 2, .Object)
+		if i + 1 < count {
+			append(&ds.src, ',')
+		}
+	}
+	doc_close(ds, root, count, .Array)
+	doc_finalize(ds)
+}
+
 // ---------------------------------------------------------------------------
 // Probe data & 6 benchmark cases
 // ---------------------------------------------------------------------------
@@ -288,6 +347,7 @@ Probe_Data :: struct {
 	seq_a, seq_b:       Doc_Store,
 	keyed_a, keyed_b:   Doc_Store,
 	patch_a, patch_b:   Doc_Store,
+	facts_a, facts_b:   Doc_Store,
 	key_rules:          [1]diff.Key_Rule,
 }
 
@@ -361,7 +421,50 @@ bench_diff_to_patch :: proc(d: ^Probe_Data) -> u64 {
 	return sum
 }
 
+bench_diff_facts :: proc(d: ^Probe_Data) -> u64 {
+	r, err := diff.diff_documents(&d.facts_a.doc, &d.facts_b.doc, {facts = true}, context.allocator)
+	if err != nil || r.partial || r.too_deep || len(r.changes) == 0 {
+		probe_fail("diff probe: diff_facts failed: err=%v partial=%v too_deep=%v changes=%d", err, r.partial, r.too_deep, len(r.changes))
+	}
+	defer diff.destroy_result(&r)
+	sum := u64(len(r.changes))
+	for c in r.changes {
+		sum = sum * 31 + u64(c.fact_kind) + u64(len(c.old_text)) + u64(len(c.new_text))
+	}
+	return sum
+}
+
+// The A/B runs this probe on trees before and after `tape.Fact` gained `value_at`, so it builds attribute facts, and
+// sets the earlier tree's attribute reader, by layout and with names both trees declare.
+FACT_VALUE_AT :: offset_of(tape.Fact, spelling) == 20
+
+probe_attr_fact :: proc(at: tape.Node_Index, lo: u64, name_n: u32, value_lo, hi: u64) -> tape.Fact {
+	f := tape.Fact{lo = lo, node = at, n = u32(hi - lo), kind = .Attribute}
+	when FACT_VALUE_AT {
+		f.spelling = u16(name_n)
+	} else {
+		f.spelling = u16(value_lo - lo) | 1 << 8
+	}
+	return f
+}
+
+// Gives `format` the attribute reader the earlier tree's `tape.Format` holds second from its end.
+probe_attr_reader :: proc(format: ^tape.Format) {
+	when !FACT_VALUE_AT {
+		(^rawptr)(uintptr(format) + size_of(tape.Format) - 2 * size_of(rawptr))^ = rawptr(mock_attribute)
+	}
+}
+
+// The earlier tree's reader of an attribute fact spanning `name="value"`.
+mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (name, value: tape.Token) {
+	lead := tape.fact_lead(f.spelling)
+	name = {lo = f.lo, n = u32(lead) - 2, kind = .String, role = .Key}
+	value = {lo = f.lo + lead, n = f.n - u32(lead) - 1, kind = .String}
+	return
+}
+
 main :: proc() {
+	probe_attr_reader(&MOCK_FMT)
 	d := new(Probe_Data)
 	defer {
 		doc_store_destroy(&d.tree_a)
@@ -376,6 +479,8 @@ main :: proc() {
 		doc_store_destroy(&d.keyed_b)
 		doc_store_destroy(&d.patch_a)
 		doc_store_destroy(&d.patch_b)
+		doc_store_destroy(&d.facts_a)
+		doc_store_destroy(&d.facts_b)
 		free(d)
 	}
 
@@ -391,6 +496,8 @@ main :: proc() {
 	build_keyed_doc(&d.keyed_b, KEYED_RECS, true)
 	build_sparse_obj_doc(&d.patch_a, PATCH_OBJS, false)
 	build_sparse_obj_doc(&d.patch_b, PATCH_OBJS, true)
+	build_facts_doc(&d.facts_a, FACT_OBJS, false)
+	build_facts_doc(&d.facts_b, FACT_OBJS, true)
 	d.key_rules = {{member = "id"}}
 
 	bench.run_with("diff_equal_tree", len(d.tree_a.src) + len(d.tree_b.src), d, bench_diff_equal_tree)
@@ -399,4 +506,5 @@ main :: proc() {
 	bench.run_with("diff_arrays_sequence", len(d.seq_a.src) + len(d.seq_b.src), d, bench_diff_arrays_sequence)
 	bench.run_with("diff_arrays_keyed", len(d.keyed_a.src) + len(d.keyed_b.src), d, bench_diff_arrays_keyed)
 	bench.run_with("diff_to_patch", len(d.patch_a.src) + len(d.patch_b.src), d, bench_diff_to_patch)
+	bench.run_with("diff_facts", len(d.facts_a.src) + len(d.facts_b.src), d, bench_diff_facts)
 }

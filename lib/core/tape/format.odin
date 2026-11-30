@@ -163,7 +163,7 @@ Yaml_Options :: struct {
 Format :: struct {
 	name:      string,
 	id:        Format_Id,
-	facts:     Facts,          // fact kinds this format can attach to nodes
+	facts:     Facts,          // fact kinds this format's read produces and its write spells
 	caps:      Caps,
 	options:   Options_Family, // `Options.format` family accepted by this format
 	dups:      Duplicates,     // default duplicate-key policy when caller passes `.Default` (never `.Default`)
@@ -185,14 +185,6 @@ Format :: struct {
 	key_hash:  proc "contextless" (src: []u8, t: Token) -> u32,
 	// Byte offset just past container `at`'s closing delimiter, or false when unavailable (e.g. `.Held` subtrees).
 	close_end: proc "contextless" (doc: ^Document, at: Node_Index) -> (end: u64, ok: bool),
-	// Returns the format-defined name of a spelling-encoded fact (`.Style`, `.Tag`), or nil/false if unsupported.
-	fact_name: proc "contextless" (doc: ^Document, at: Node_Index, kind: Fact_Kind) -> (name: string, ok: bool),
-	// Tests whether key `key` matches an expanded `{uri}local` name (nil for formats without namespaces).
-	expanded:  proc "contextless" (doc: ^Document, key: Node_Index, name: string) -> Presence,
-	// Extracts the name and value tokens of an attribute fact (nil for formats without attributes).
-	attribute: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token),
-	// Resolves the namespace URI of element `at` (nil for formats without namespaces).
-	namespace: proc "contextless" (doc: ^Document, at: Node_Index) -> (uri: string, p: Presence),
 }
 
 // Runtime dispatch table for parsing a format selected dynamically. Kept separate from `Format` so programs that only

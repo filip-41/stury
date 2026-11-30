@@ -192,7 +192,7 @@ scan_fact :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 	switch t.role {
 	case .Value, .Key:
 		return .Next
-	case .Comment_Foot, .Instruction_Foot, .Comment, .Tag, .Anchor, .Alias, .Attribute, .Instruction, .Doctype:
+	case .Comment_Foot, .Instruction_Foot, .Comment, .Tag, .Tag_Number, .Anchor, .Alias, .Attribute, .Namespace, .Instruction, .Doctype:
 		at := builder_cursor(&h.b, s)
 		if h.wait_at != at {
 			h.wait_at, h.wait_from = at, len(h.b.doc.facts)
@@ -223,7 +223,7 @@ scan_pass_facts :: #force_no_inline proc "contextless" (h: ^Scanner, at: tape.No
 	}
 	for &f in h.b.doc.facts[h.wait_from:] {
 		#partial switch f.kind {
-		case .Comment, .Tag, .Anchor, .Alias, .Attribute, .Instruction, .Doctype, .Comment_Foot, .Instruction_Foot:
+		case .Comment, .Tag, .Tag_Number, .Anchor, .Alias, .Attribute, .Namespace, .Instruction, .Doctype, .Comment_Foot, .Instruction_Foot:
 			f.node = tape.NO_NODE
 		}
 	}

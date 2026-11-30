@@ -9,8 +9,8 @@ import "stury:lib/core/tape"
 // Format-free mock formats, lightweight JSON-like parser, and synthetic document builders
 // for `lib/ops/diff` root unit tests (zero format-package imports).
 
-// Custom format spelling bits (bits 12..15) for testing spelled `.Tag` and synthetic number decoding.
-MOCK_TAG_DATE    :: u16(1 << 12)
+// A date the mock read spells, and the number kinds of synthetic number decoding.
+MOCK_TAG_DATE    :: tape.STYLE_DATED | (u16(tape.Date_Kind.Local_Date) - 1) << tape.DATE_SHIFT
 MOCK_NUM_DECODED :: u16(1) // non-zero `tape.NUMBER_KIND`: decoded via `mock_decode`
 MOCK_NUM_FAIL    :: u16(2) // non-zero `tape.NUMBER_KIND`: `mock_decode` fails -> `.Raw_Bytes`
 
@@ -26,8 +26,6 @@ MOCK_FMT := tape.Format {
 	number    = mock_number,
 	same_text = mock_same,
 	key_hash  = mock_hash,
-	fact_name = mock_fact_name,
-	attribute = mock_attribute,
 }
 
 @(rodata)
@@ -56,7 +54,6 @@ MOCK_GROUP_FMT := tape.Format {
 	number    = mock_number,
 	same_text = mock_same,
 	key_hash  = mock_hash,
-	attribute = mock_attribute,
 }
 
 mock_bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
@@ -188,31 +185,6 @@ mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.text_hash(src[t.lo:][:t.n])
 }
 
-mock_fact_name :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, kind: tape.Fact_Kind) -> (string, bool) {
-	if kind == .Tag && doc.nodes[at].spelling & MOCK_TAG_DATE != 0 {
-		return "date-local", true
-	}
-	return "", false
-}
-
-// Decodes a mock `.Attribute` fact whose source span is `key=value` (supports escaped values via `SPELLING_DECODE`).
-mock_attribute :: proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> (k, v: tape.Token) {
-	raw := tape.span_bytes(doc, f.lo, f.n)
-	eq := -1
-	for b, i in raw {
-		if b == '=' {
-			eq = i
-			break
-		}
-	}
-	if eq < 0 {
-		return {lo = f.lo, n = f.n, kind = .String, role = .Key}, {lo = f.lo + u64(f.n), n = 0, kind = .String, role = .Value}
-	}
-	vsp := tape.SPELLING_DECODE if f.spelling & tape.SPELLING_DECODE != 0 else u16(0)
-	return {lo = f.lo, n = u32(eq), kind = .String, role = .Key},
-		{lo = f.lo + u64(eq + 1), n = f.n - u32(eq + 1), kind = .String, role = .Value, spelling = vsp}
-}
-
 // ---------------------------------------------------------------------------
 // Synthetic document builder
 // ---------------------------------------------------------------------------
@@ -320,8 +292,21 @@ doc_null :: proc(ds: ^Doc_Store) -> tape.Node_Index {
 doc_fact :: proc(ds: ^Doc_Store, node: tape.Node_Index, kind: tape.Fact_Kind, raw: string, lead := u8(0), tail := u8(0), extra_sp := u16(0)) {
 	lo := u64(len(ds.src))
 	append(&ds.src, raw)
-	sp := tape.fact_spelling(lead, tail) | extra_sp
-	append(&ds.facts, tape.Fact{lo = lo, n = u32(len(raw)), node = node, kind = kind, spelling = sp})
+	f := tape.Fact{lo = lo, n = u32(len(raw)), node = node, kind = kind, spelling = tape.fact_spelling(lead, tail) | extra_sp}
+	if kind == .Attribute {
+		// A `name=value` span, whose value decodes under `SPELLING_DECODE` in `extra_sp`.
+		f.spelling = u16(len(raw))
+		for b, i in transmute([]u8)raw {
+			if b == '=' {
+				f.spelling = u16(i)
+				break
+			}
+		}
+		if extra_sp & tape.SPELLING_DECODE != 0 {
+			f.marks += {.Decodes}
+		}
+	}
+	append(&ds.facts, f)
 	ds.present += {kind}
 }
 
@@ -335,6 +320,7 @@ doc_finalize :: proc(ds: ^Doc_Store, format: ^tape.Format = nil) {
 		format     = format if format != nil else &MOCK_FMT,
 		ext        = ds.ext,
 		root_close = u64(len(ds.src)),
+		flags      = {.Dates},
 	}
 }
 

@@ -504,7 +504,7 @@ long_decoded_names_and_values_use_scratch :: proc(t: ^testing.T) {
 	defer mock_doc_destroy(&md)
 	// Force `SPELLING_DECODE` on the long key and attribute fact to exercise `non_zero_resize(&m.scratch, ...)`.
 	md.nodes[3].spelling |= tape.SPELLING_DECODE
-	md.facts[0].spelling |= MOCK_ATTR_DECODE
+	md.facts[0].marks += {.Decodes}
 
 	sel_cs := strings.concatenate({long_tag, `[data*="NEEDLE"]`}, context.temp_allocator)
 	sel_ci := strings.concatenate({long_tag, `[data*="needle" i]`}, context.temp_allocator)

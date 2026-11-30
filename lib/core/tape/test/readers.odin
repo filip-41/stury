@@ -277,23 +277,15 @@ member_fast_path_lengths_escapes_and_duplicates :: proc(t: ^testing.T) {
 	}
 }
 
-// `tape.named` yields repeated members in document order for both plain names and expanded names `{ns}local`.
+// `tape.named` yields repeated members in document order for both plain names and expanded names `{ns}local`, whose
+// namespace an `xmlns:ns` attribute on the root declares.
 @(test)
 named_yields_plain_and_expanded_groups :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	expanded_check :: proc "contextless" (doc: ^tape.Document, k: tape.Node_Index, name: string) -> tape.Presence {
-		kn := doc.nodes[k]
-		if string(doc.src[kn.lo:][:kn.n]) == "ns:a" && name == "{urn:test}a" {
-			return .Found
-		}
-		if string(doc.src[kn.lo:][:kn.n]) == "hold" {
-			return .Not_Loaded
-		}
-		return .Missing
-	}
-	fmt_ns := TWICE
-	fmt_ns.expanded = expanded_check
-	src := transmute([]u8)string("p1ns:a2p3ns:a4")
+	src := transmute([]u8)string(`p1ns:a2p3ns:a4 xmlns:ns="urn:test"`)
+	decl, ok := tape.attribute_fact(tape.ROOT, 15, 8, 34)
+	testing.expect(t, ok)
+	facts := []tape.Fact{decl}
 	nodes := []tape.Node{
 		container(0, 7, 3, .Object),
 		scalar(0, 1, .String, .Key), scalar(1, 1, .Number),
@@ -303,7 +295,7 @@ named_yields_plain_and_expanded_groups :: proc(t: ^testing.T) {
 	}
 	nodes[0].n = u32(len(nodes))
 	nodes[0].spelling = 4
-	doc := tape.Document{src = src, nodes = nodes, format = &fmt_ns}
+	doc := tape.Document{src = src, nodes = nodes, facts = facts, present = {.Attribute, .Namespace}, format = &TWICE}
 	r := tape.Reader{&doc, nil}
 
 	// Plain name lookup via `named`.
@@ -324,4 +316,145 @@ named_yields_plain_and_expanded_groups :: proc(t: ^testing.T) {
 
 	_, gm := tape.named(r, tape.ROOT, "{urn:test}missing")
 	testing.expect_value(t, gm, tape.Presence.Missing)
+}
+
+// A namespace resolves through the `xmlns` and `xmlns:p` attributes around an element, the nearest first, with a
+// default undeclared by an empty one and `xml` bound by definition.
+@(test)
+namespace_resolves_default_and_prefixed :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// <r xmlns="urn:d" xmlns:p="urn:p"><a/><p:b/><c xmlns=""><d/><xml:e/></c></r>
+	text := `r a p:b c d xml:e xmlns="urn:d" xmlns:p="urn:p" xmlns=""`
+	src := transmute([]u8)string(text)
+	nodes := []tape.Node{
+		container(0, 1, 1, .Object),
+		scalar(0, 1, .String, .Key), container(0, 11, 3, .Object),
+		scalar(2, 1, .String, .Key), scalar(2, 0, .Null),
+		scalar(4, 3, .String, .Key), scalar(4, 0, .Null),
+		scalar(8, 1, .String, .Key), container(8, 5, 2, .Object),
+		scalar(10, 1, .String, .Key), scalar(10, 0, .Null),
+		scalar(12, 5, .String, .Key), scalar(12, 0, .Null),
+	}
+	nodes[0].n = u32(len(nodes))
+	d1, ok1 := tape.attribute_fact(2, 18, 5, 31)
+	d2, ok2 := tape.attribute_fact(2, 32, 7, 47)
+	d3, ok3 := tape.attribute_fact(8, 48, 5, 56)
+	testing.expect(t, ok1 && ok2 && ok3)
+	facts := []tape.Fact{d1, d2, d3}
+	doc := tape.Document{src = src, nodes = nodes, facts = facts, present = {.Attribute, .Namespace}, format = &TWICE}
+	Want :: struct {
+		at:  tape.Node_Index,
+		uri: string,
+		p:   tape.Presence,
+	}
+	for w in ([]Want{{2, "urn:d", .Found}, {4, "urn:d", .Found}, {6, "urn:p", .Found}, {8, "", .Missing}, {10, "", .Missing}, {12, tape.XML_NAMESPACE, .Found}}) {
+		uri, p := tape.namespace(&doc, w.at)
+		testing.expectf(t, uri == w.uri && p == w.p, "node %d: %q %v", w.at, uri, p)
+	}
+	r := tape.Reader{&doc, nil}
+	b, pb := tape.member(r, 2, "{urn:p}b")
+	testing.expect(t, pb == .Found && b == 6)
+	_, pa := tape.member(r, 2, "{urn:p}a")
+	testing.expect_value(t, pa, tape.Presence.Missing)
+	dn, pd := tape.member(r, 8, "{}d")
+	testing.expect(t, pd == .Found && dn == 10)
+	// A document that holds no `.Namespace` reads a braced name as written.
+	doc.present = {.Attribute}
+	_, pl := tape.member(r, 2, "{urn:p}b")
+	testing.expect_value(t, pl, tape.Presence.Missing)
+}
+
+// An attribute reads back from its fact with no format: a long name, a gap and a quoted or bare value.
+@(test)
+attribute_reads_without_format :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [317]u8
+	for i in 0 ..< 300 {
+		buf[i] = 'a' + u8(i % 26)
+	}
+	copy(buf[300:], ` =  'v1' k=bare e`)
+	src := buf[:]
+	name := string(buf[:300])
+	long, ok1 := tape.attribute_fact(1, 0, 300, 308, {.Decodes})
+	bare, ok2 := tape.attribute_fact(1, 309, 1, 315)
+	empty, ok3 := tape.attribute_fact(1, 316, 1, 317)
+	_, wide := tape.attribute_fact(1, 0, tape.ATTRIBUTE_NAME_MAX + 1, 1 << 20)
+	testing.expect(t, ok1 && ok2 && ok3 && !wide)
+	doc := tape.Document{src = src}
+	Want :: struct {
+		f:           tape.Fact,
+		name, value: string,
+		decodes:     bool,
+	}
+	for w in ([]Want{{long, name, "v1", true}, {bare, "k", "bare", false}, {empty, "e", "", false}}) {
+		k, v := tape.attribute(&doc, w.f)
+		testing.expect(t, k.role == .Key && string(src[k.lo:][:k.n]) == w.name)
+		testing.expect(t, string(src[v.lo:][:v.n]) == w.value)
+		testing.expect_value(t, v.spelling & tape.SPELLING_DECODE != 0, w.decodes)
+	}
+}
+
+// A tag number reads back from its fact: a small one from `value_at`, a negative extension type by its mark, and a
+// wide one from the document's `Doc_Ext.tag_numbers`, with no format.
+@(test)
+tag_number_reads_from_fact :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	wide := [?]spell.Number{{bits = 7, kind = .Int}, {bits = max(u64), kind = .Uint}}
+	ext := tape.Doc_Ext{tag_numbers = wide[:]}
+	doc := tape.Document{src = transmute([]u8)string("18446744073709551615"), ext = &ext}
+	Want :: struct {
+		num:  spell.Number,
+		back: i64,
+	}
+	for w in ([]Want{{{bits = 55799, kind = .Int}, 55799}, {{bits = transmute(u64)i64(-1), kind = .Int}, -1}, {{bits = u64(max(u32)), kind = .Int}, i64(max(u32))}}) {
+		at, marks := tape.tag_number_marks(w.num)
+		n, ok := tape.fact_number(&doc, {kind = .Tag_Number, n = 1, value_at = at, marks = marks})
+		testing.expect(t, ok && n.kind == .Int && i64(n.bits) == w.back)
+	}
+	at, marks := tape.tag_number_marks({bits = max(u64), kind = .Uint})
+	testing.expect(t, at == 0 && marks == {.Wide})
+	n, ok := tape.fact_number(&doc, {kind = .Tag_Number, lo = 0, n = 20, value_at = 1, marks = marks})
+	testing.expect(t, ok && n == wide[1])
+	_, past := tape.fact_number(&doc, {kind = .Tag_Number, lo = 0, n = 20, value_at = 2, marks = marks})
+	_, text_tag := tape.fact_number(&doc, {kind = .Tag, n = 1})
+	testing.expect(t, !past && !text_tag)
+}
+
+// Styles and dates read back from a document's spelling when it is flagged so, from `.Style` facts otherwise, and as
+// none when it records none.
+@(test)
+styles_and_dates_read_without_format :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text :: proc(s: tape.Style) -> u16 { return tape.text_style_bits(s) }
+	nodes := [?]tape.Node{
+		{kind = .Object, n = 13, spelling = 6 | 1 << 13},
+		{kind = .String, role = .Key, spelling = text(.Single)},
+		{kind = .String, spelling = text(.Folded)},
+		{kind = .String, role = .Key},
+		{kind = .String, spelling = tape.date_bits(.Local_Time)},
+		{kind = .String, role = .Key},
+		{kind = .Number, spelling = tape.NUMBER_HEX},
+		{kind = .String, role = .Key},
+		{kind = .Number, spelling = tape.NUMBER_TEXT | text(.Double)},
+		{kind = .String, role = .Key},
+		{kind = .Number, spelling = tape.number_spelling(1, 3, 0)},
+		{kind = .String, role = .Key},
+		{kind = .Array, n = 1, spelling = 3 << 13},
+	}
+	doc := tape.Document{nodes = nodes[:], flags = {.Styles, .Dates}}
+	want := [?]tape.Style{.Flow, .Single, .Folded, .Plain, .Plain, .Plain, .Hex, .Plain, .Double, .Plain, .Plain, .Plain, .Implicit}
+	for w, i in want {
+		testing.expectf(t, tape.style(&doc, tape.Node_Index(i)) == w, "node %d: %v", i, tape.style(&doc, tape.Node_Index(i)))
+	}
+	testing.expect_value(t, tape.date_kind(&doc, 4), tape.Date_Kind.Local_Time)
+	testing.expect_value(t, tape.date_kind(&doc, 2), tape.Date_Kind.None)
+	testing.expect_value(t, tape.DATE_NAMES[tape.date_kind(&doc, 4)], "time-local")
+	testing.expect(t, tape.spelled_facts(&doc, 4) == {.Style, .Tag} && tape.spelled_facts(&doc, 2) == {.Style})
+	testing.expect_value(t, tape.style(&doc, tape.NO_NODE), tape.Style.None)
+
+	doc.flags = {}
+	testing.expect(t, tape.style(&doc, 1) == .None && tape.date_kind(&doc, 4) == .None && tape.spelled_facts(&doc, 4) == {})
+	facts := [?]tape.Fact{{node = 2, kind = .Style, value_at = u32(tape.Style.Literal)}}
+	doc.facts, doc.present = facts[:], {.Style}
+	testing.expect(t, tape.style(&doc, 2) == .Literal && tape.style(&doc, 1) == .None)
 }

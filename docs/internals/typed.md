@@ -25,8 +25,8 @@ Plan :: struct {
 	type:      typeid,
 	size:      int,
 	tag:       string,       // format struct tag key
-	options:   Plan_Options, // Enum_Spelling + Rename
-	strings:   []u8,         // plan-owned renamed/unescaped keys + pre-encoded JSON `"name":` keys
+	options:   Plan_Options, // Enum_Spelling + Rename + Key_Encoder
+	strings:   []u8,         // plan-owned renamed/unescaped keys + keys spelled by `Plan_Options.keys`
 	allocator: runtime.Allocator,
 }
 
@@ -37,7 +37,7 @@ Record :: struct {
 	stride:         u32,               // element byte stride in a list (0 elsewhere)
 	meta:           u32,               // index into Plan.meta
 	kind:           Read_Kind,         // hot kinds up to .F64; numeric kinds contiguous
-	key_size:       u8,                // pre-encoded JSON `"name":` length in Plan.strings (0 = slow path)
+	key_size:       u8,                // pre-encoded key length in Plan.strings (0 = slow path)
 	key_off:        u16,               // byte offset into Plan.strings
 }
 ```
@@ -53,7 +53,7 @@ Record :: struct {
 - **LIFO-safe `plan_make`:** Temporary build lookup tables (`blocks`, `ends`, `unions`, `spelled`, `visiting`) are `[dynamic]` arrays rather than Odin `map`s, so `plan_make` works on LIFO allocators (such as `mem.Stack`) and reports duplicate struct keys deterministically.
 - **Recursive types and union cycle guards:** Container and wrapper blocks register their `typeid` before filling children (`find_block`, `find_union`), storing integer block indices in `Record.first` until `plan_finish` shrinks buffers and resolves indices to `^Record` pointers (promoting structs with `required` members from `.Struct` to `.Required`). For unions, `classes_of` tracks active pointer/union ancestors in `b.visiting` to break recursive pointer-union cycles while enforcing disjoint `Classes` (`Bool`, `Number`, `String`, `Object`, `Array`, `Bytes`) across arms.
 - **Tags, renames, and enum spelling:** `tag_lookup(tag, key)` reads `key:"value"` (honoring `\` escapes), falling back from the format's `tag` to `"stury"`. `"-"` skips a field or flattened `using` struct; flags accept `required`, `omitempty`, and `omitunset`. Unnamed fields apply `Rename` (`.None`, `.Camel`, `.Pascal`, `.Kebab`, `.Screaming`, `.Snake`) via `rename_member`, and enums follow `Enum_Spelling` (`.Name` or `.Int`).
-- **Pre-encoded JSON keys:** When `tag == "json"`, `preencode_json_keys` reserves space upfront in `Plan.strings`, appends clean ASCII non-omittable `"name":` spans plus a 16-byte tail pad, and records `key_off`/`key_size` on each `Record`.
+- **Pre-encoded keys:** When `Plan_Options.keys` (a `Key_Encoder`: the bytes a name takes, 0 to leave it to the format's key writer) is set, `preencode_keys` reserves space upfront in `Plan.strings`, appends the spans it spells for non-omittable members plus a 16-byte tail pad, and records `key_off`/`key_size` on each `Record`.
 
 ---
 
@@ -125,7 +125,7 @@ Drives an explicit `Write_Frame` stack (`INLINE_FRAMES` = 64, spilling via `hook
 Keeps `Plan`, `Record`, and `Meta` private while specializing at compile time on format callbacks (`$SLOP`, `$KEY_ORDER: Key_Order`, `$NEEDS_COUNT`, `$USE_PREENCODED_KEYS`, `$HAS_STRUCT_PREP`, plus buffer/emitter procs) and returning `Marshal_Refusal` (`.None`, `.No_Spelling`, `.Malformed`):
 
 - **Buffer and callback contract:** `buf_state`/`sync_cursor`/`grow`/`has_err` maintain `(buf, p, limit)` with `>= SLOP` writable bytes whenever `uintptr(p) <= uintptr(limit)`. Strings try `put_string_inline` before syncing via `put_string_sync`; rare scalars (`u64`, `f32`, UTC RFC 3339 `time.Time`, integer map keys) route through `Direct_Scalar` to `$put_rare`; map keys decode to `Direct_Key` (`.Text`, `.Int`, `.Uint`).
-- **Scalar-register hot loop:** Holds `(buf, p, limit)` and the active 40-byte `Direct_Frame` (`cur`) in scalar registers; cold out-of-line helpers (`direct_step_map`, `direct_drain_bits`, `direct_step_sorted`) take unpacked scalar fields so `cur` never escapes to memory. Dispatches `.String`, `.I64`, `.F64`, `.Bool` before wrapper unwrapping, reuses the struct frame across consecutive elements of struct lists without pop/push, copies pre-encoded JSON `"name":` keys via `put_fast_bytes` (single 16-byte unaligned load/store for `<= 16` B), and specializes tight loops for `[]i64`/`[]f64`/`[N]i64`/`[N]f64` (`direct_put_prim_list`) and unsorted `map[string]i64`/`map[string]string` (`direct_put_flat_string_map`).
+- **Scalar-register hot loop:** Holds `(buf, p, limit)` and the active 40-byte `Direct_Frame` (`cur`) in scalar registers; cold out-of-line helpers (`direct_step_map`, `direct_drain_bits`, `direct_step_sorted`) take unpacked scalar fields so `cur` never escapes to memory. Dispatches `.String`, `.I64`, `.F64`, `.Bool` before wrapper unwrapping, reuses the struct frame across consecutive elements of struct lists without pop/push, copies pre-encoded keys via `put_fast_bytes` (single 16-byte unaligned load/store for `<= 16` B), and specializes tight loops for `[]i64`/`[]f64`/`[N]i64`/`[N]f64` (`direct_put_prim_list`) and unsorted `map[string]i64`/`map[string]string` (`direct_put_flat_string_map`).
 - **Pre-sorted struct index prep (`$HAS_STRUCT_PREP`):** `plan_for_each_struct` and `struct_member_info` let formats precompute per-struct sorted member indices (`struct_order_base` indexing into `sidx`) once per call, avoiding per-instance sorting for structs.
 - **Iterative zero-alloc introsort (`direct_sort_entries`):** Sorted maps (and unprepped sorted structs) append into one reusable `sorted_entries` stack sorted in place by `direct_sort_entries` — a zero-allocation, zero-recursion introsort (median-of-3 Hoare partition, insertion sort `<= 16`, `direct_heapsort` fallback past `2 * floor(log2(n))`, 64-entry stack).
 

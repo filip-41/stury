@@ -609,7 +609,7 @@ bench_plan_make_struct :: proc(d: ^Probe_Data) -> u64 {
 	_ = d
 	sum: u64
 	for _ in 0 ..< PLAN_REPS {
-		plan, err := typed.plan_make(Plan_Envelope, "json", {}, context.allocator)
+		plan, err := typed.plan_make(Plan_Envelope, "json", {keys = typed.quoted_key}, context.allocator)
 		if err != nil {
 			probe_fail("typed probe: plan_make_struct failed: %v", err)
 		}
@@ -857,7 +857,7 @@ main :: proc() {
 	d.out_buf = make([]u8, 128 << 10)
 
 	var_err: tape.Error
-	d.log_plan, var_err = typed.plan_make([]Log_Entry, "json", {}, context.allocator)
+	d.log_plan, var_err = typed.plan_make([]Log_Entry, "json", {keys = typed.quoted_key}, context.allocator)
 	assert(var_err == nil)
 	d.tab_plan, var_err = typed.plan_make([]Tabular_Row, "csv", {}, context.allocator)
 	assert(var_err == nil)

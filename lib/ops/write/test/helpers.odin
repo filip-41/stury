@@ -9,8 +9,11 @@ import "stury:lib/ops/write"
 
 // Format-free mock formats, document builder, custom io.Writer sinks, and short-return allocator for `lib/ops/write` tests.
 
-// Format-defined spelling bit used by `MOCK_TAG_FMT` to spell a synthetic `"datetime"` tag without a `.Tag` fact span.
-SPELLING_DATETIME :: u16(1 << 12)
+// The spelling of a `.Datetime` string value of a document flagged `.Dates`, a tag with no `.Tag` fact span.
+SPELLING_DATETIME :: tape.STYLE_DATED
+
+// A mock text node whose spelling has this bit has no spelling (`room < 0`).
+UNSPELLABLE :: u16(1 << 15)
 
 // ---------------------------------------------------------------------------
 // Mock text format (`dups = .Last`) and `.First` variant
@@ -20,15 +23,14 @@ SPELLING_DATETIME :: u16(1 << 12)
 // For `.Bytes` with `SPELLING_DECODE`, each byte is XORed with `0x55` into `buf`.
 mock_text_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	_ = src
-	// Sentinel: `t.spelling` bit 13 signals an unspellable node (`room < 0`).
-	if t.spelling & u16(1 << 13) != 0 {
+	if t.spelling & UNSPELLABLE != 0 {
 		return -1
 	}
 	return int(t.n)
 }
 
 mock_text_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	if t.spelling & u16(1 << 13) != 0 {
+	if t.spelling & UNSPELLABLE != 0 {
 		return "", false
 	}
 	raw := src[t.lo:][:t.n]
@@ -98,13 +100,6 @@ mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 	return tape.text_hash(mock_decode_buf(src, t, buf[:]))
 }
 
-mock_tag_fact_name :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, kind: tape.Fact_Kind) -> (string, bool) {
-	if kind == .Tag && doc.nodes[at].spelling & SPELLING_DATETIME != 0 {
-		return "datetime", true
-	}
-	return "", false
-}
-
 @(rodata)
 MOCK_TEXT_FMT := tape.Format {
 	name      = "mock_text",
@@ -145,7 +140,6 @@ MOCK_TAG_FMT := tape.Format {
 	number    = mock_text_number,
 	same_text = mock_same_text,
 	key_hash  = mock_key_hash,
-	fact_name = mock_tag_fact_name,
 }
 
 // ---------------------------------------------------------------------------
@@ -263,18 +257,11 @@ mock_bin_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^t
 	return mock_text_decode(src, t, buf, nil)
 }
 
-mock_bin_fact_name :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, kind: tape.Fact_Kind) -> (string, bool) {
-	if kind == .Tag && doc.nodes[at].spelling & SPELLING_DATETIME != 0 {
-		return "timestamp", true
-	}
-	return "", false
-}
-
 @(rodata)
 MOCK_BIN_FMT := tape.Format {
 	name      = "mock_bin",
 	id        = tape.Format_Id(204),
-	facts     = {.Tag},
+	facts     = {.Tag_Number},
 	caps      = {.Binary},
 	dups      = .Last,
 	decode    = mock_bin_decode,
@@ -282,7 +269,6 @@ MOCK_BIN_FMT := tape.Format {
 	number    = mock_bin_number,
 	same_text = mock_same_text,
 	key_hash  = mock_key_hash,
-	fact_name = mock_bin_fact_name,
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +361,11 @@ db_close :: proc(b: ^Doc_Builder, open_at: tape.Node_Index, children: int) {
 
 db_fact :: proc(b: ^Doc_Builder, node: tape.Node_Index, kind: tape.Fact_Kind, raw: string, spelling := u16(0)) {
 	lo, n := db_put_str(b, raw)
-	append(&b.facts, tape.Fact{lo = lo, node = node, n = n, spelling = spelling, kind = kind})
+	f := tape.Fact{lo = lo, node = node, n = n, spelling = spelling, kind = kind}
+	if kind == .Tag_Number {
+		f = tape.tag_number_fact(b.src[:], b.format, f)
+	}
+	append(&b.facts, f)
 	b.present += {kind}
 }
 
@@ -414,7 +404,7 @@ db_build_table :: proc(
 			unique_keys = b32(unique_keys),
 		},
 	}
-	ext, err := tape.ext_make(nil, tape.Tabular_Ext{tables = tables[:], keys = keys, dups = dups}, b.alloc)
+	ext, err := tape.ext_make({format = tape.Tabular_Ext{tables = tables[:], keys = keys, dups = dups}}, b.alloc)
 	assert(err == nil)
 	b.ext = ext
 }

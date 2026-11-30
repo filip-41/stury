@@ -931,7 +931,8 @@ Mock_Dsv_Cfg :: struct {
 	header:    []tape.Token,
 }
 
-@(private = "file")
+// The serial walk has no user data slot, so each test thread hands it the mock DSV settings here.
+@(private = "file", thread_local)
 g_dsv_cfg: Mock_Dsv_Cfg
 
 @(private = "file")

@@ -116,10 +116,10 @@ Reader :: struct {
 	before:           []u8,
 	// The blocks the target held that the read went into, as `before` holds the target's: its pointees and maps.
 	held:             [dynamic]Held,
-	// One past the head of the last tag 1 the walk gave, so a number that starts there is a count of seconds since the
-	// epoch, as a `time.Time` takes it, which the format notes. 0 for none, as a value after a tag starts past the tag's first byte.
+	// One past the head of the last tag the walk gave that marks a count of seconds since the epoch, so a number that
+	// starts there is one a `time.Time` takes, which the format notes. 0 for none, as a value after a tag starts past the tag's first byte.
 	epoch:            u64,
-	optional_seconds: bool, // a date-time may omit `:SS`, as TOML 1.1 allows
+	optional_seconds: bool, // a date-time may omit `:SS`, set by a format whose date-time grammar allows it
 	allocator:        runtime.Allocator, // the caller's, counted under `Budget.memory` (persistent result data)
 	caller:           runtime.Allocator, // the one a dynamic array or map read keeps for its owner
 	scratch:          runtime.Allocator, // short-lived read scratch (frames, before, held, seen, first_met, refusing tables)
