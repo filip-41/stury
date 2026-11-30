@@ -28,20 +28,20 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 		at := instant_of(h, tm, zones, local) or_return
 		lay = {civil = at.civil, zone = at.zone, secs = at.secs}
 	} else if type_of(tm) != .Array {
-		return NULL, fail(h, .Types, .Time, tm, detail = TIME_DATETIME)
+		return NULL, fail_time(h, .Types, .Datetime, tm)
 	}
 	if !is_text(format) {
-		return NULL, fail(h, .Types, .Time, format, detail = TIME_FORMAT)
+		return NULL, fail_time(h, .Types, .Format, format)
 	}
 	if !is_number(tm) {
 		c, ok := civil_of_array(h, tm) or_return
 		if !ok {
-			return NULL, fail(h, .Types, .Time, tm, detail = TIME_DATETIME)
+			return NULL, fail_time(h, .Types, .Datetime, tm)
 		}
 		if local {
 			t, z, found := local_instant(zones, c)
 			if !found {
-				return NULL, fail(h, .Types, .Time, tm, detail = TIME_DATETIME)
+				return NULL, fail_time(h, .Types, .Datetime, tm)
 			}
 			lay.zone, lay.secs = z, t
 			lay.civil, _ = civil_of_seconds(t + z.offset)
@@ -60,7 +60,7 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 	defer delete(out)
 	write_conversions(&out, f, &lay)
 	if (len(out) == 0 && len(f) > 0) || len(out) >= lay.limit {
-		return NULL, fail(h, .Range, .Time, format, detail = TIME_FAILURE)
+		return NULL, fail_time(h, .Range, .Failure, format)
 	}
 	return text_value(h, string(out[:]))
 }
@@ -114,7 +114,7 @@ convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layou
 	case 'c':      put_composite(out, "%a %b %e %H:%M:%S %Y", spec, lay)
 	case 'C':      put_number(out, 2, c.year / 100 - i64(c.year % 100 < 0), spec, '0')
 	case 'd':      put_number(out, 2, c.mday, spec, '0')
-	case 'D', 'x': put_composite(out, "%m/%d/%y", spec, lay)
+	case 'D':      put_composite(out, "%m/%d/%y", spec, lay)
 	case 'e':      put_number(out, 2, c.mday, spec, '_')
 	case 'F':      put_composite(out, "%Y-%m-%d", spec, lay)
 	case 'g':      y, _ := iso_week(c); put_number(out, 2, (y % 100 + 100) % 100, spec, '0')
@@ -140,6 +140,7 @@ convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layou
 	case 'V':      _, week := iso_week(c); put_number(out, 2, week, spec, '0')
 	case 'w':      put_number(out, 1, c.wday, spec, '0')
 	case 'W':      put_number(out, 2, (c.yday - (c.wday - 1 + 7) % 7 + 7) / 7, spec, '0')
+	case 'x':      put_composite(out, "%m/%d/%Y", spec, lay)
 	case 'y':      put_number(out, 2, (c.year % 100 + 100) % 100, spec, '0')
 	case 'Y':      put_number(out, 1, c.year, spec, '0')
 	case 'z':

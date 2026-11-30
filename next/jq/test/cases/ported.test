@@ -669,7 +669,7 @@ null
 
 strftime("%V %g %C %D %x %X %r %u %w %l %h %%")
 1425599621
-"10 15 20 03/05/15 03/05/15 23:53:41 11:53:41 PM 4 4 11 Mar %"
+"10 15 20 03/05/15 03/05/2015 23:53:41 11:53:41 PM 4 4 11 Mar %"
 
 try strftime("%c%c%c%c%c") catch ., strftime("")
 0
@@ -1455,27 +1455,27 @@ true
 
 setpath(["a", {"fact": "comment"}, 0]; "x")
 {"a":1,"b":[2,1]}
-%%ERROR A comment step must be the last step of a path
+%%ERROR Cannot index number with object ({"fact":"comment"})
 
 getpath(["a", {"fact": "comment"}, 0])
 {"a":1,"b":[2,1]}
-%%ERROR A comment step must be the last step of a path
+%%ERROR Cannot index number with object ({"fact":"comment"})
 
 getpath(["a", {"fact": "bogus"}])
 {"a":1,"b":null}
-%%ERROR unknown fact .@bogus, the facts are comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head
+%%ERROR Cannot index number with object ({"fact":"bogus"})
 
 null | getpath([{"fact": "bogus"}])
 {"a":1,"b":null}
-%%ERROR unknown fact .@bogus, the facts are comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head
+null
 
 setpath([{"fact": "bogus"}]; 1)
 {"a":1,"b":null}
-%%ERROR unknown fact .@bogus, the facts are comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head
+%%ERROR Cannot index object with object ({"fact":"bogus"})
 
 delpaths([[{"fact": "bogus"}]])
 null
-%%ERROR unknown fact .@bogus, the facts are comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head
+null
 
 
 # libc

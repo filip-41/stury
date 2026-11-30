@@ -222,34 +222,34 @@ typed :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value) {
 @(private)
 write_time_error :: proc(out: ^[dynamic]u8, name: string, e: ^query.Error) {
 	arity1 := name == "strftime" || name == "strflocaltime" || name == "strptime"
-	switch e.detail {
-	case query.TIME_NUMBER:
+	#partial switch e.time {
+	case .Number:
 		append_all_str(out, name, "() requires numeric inputs")
-	case query.TIME_ARRAY:
+	case .Array:
 		append(out, "mktime requires array inputs")
-	case query.TIME_DATETIME:
+	case .Datetime:
 		append_all_str(out, name, "/1 requires parsed datetime inputs" if arity1 else " requires parsed datetime inputs")
-	case query.TIME_FORMAT:
+	case .Format:
 		append_all_str(out, name, "/1 requires a string format")
-	case query.TIME_STRINGS:
+	case .Strings:
 		if name == "strptime" {
 			append(out, "strptime/1 requires string inputs and arguments")
 		} else {
 			append_all_str(out, name, " requires string inputs")
 		}
-	case query.TIME_RANGE:
+	case .Calendar:
 		append(out, "error converting number of seconds since epoch to datetime")
-	case query.TIME_REPRESENTATION:
+	case .Representation:
 		append(out, "invalid gmtime representation")
-	case query.TIME_UNSUPPORTED:
+	case .Unsupported:
 		append(out, "mktime not supported on this platform")
-	case query.TIME_MISMATCH:
+	case .Mismatch:
 		append_all_str(out, "date \"", query.text_of(e.a), "\" does not match format \"", query.text_of(e.b), "\"")
-	case query.TIME_FAILURE:
+	case .Failure:
 		append_all_str(out, name, "/1: unknown system failure")
-	case query.TIME_RFC3339:
+	case .Rfc3339:
 		append_all_str(out, "date \"", query.text_of(e.a), "\" is not an RFC 3339 date-time")
-	case query.TIME_YEARS:
+	case .Years:
 		append(out, "torfc3339() input is outside the years 0000 to 9999")
 	}
 }

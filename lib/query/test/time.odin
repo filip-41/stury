@@ -1,6 +1,7 @@
 package query_test
 
 import "core:math"
+import "core:reflect"
 import "core:strings"
 import "core:testing"
 import "stury:lib/query"
@@ -26,7 +27,7 @@ formatted :: proc(h: ^query.Heap, tm: query.Value, format: string, zones := quer
 	if s != .Ok {
 		e := query.take_error(h)
 		defer query.destroy_error(h, &e)
-		return e.detail
+		return reflect.enum_string(e.time)
 	}
 	defer query.release(h, v)
 	return query.text_of(v)
@@ -38,7 +39,7 @@ parsed :: proc(h: ^query.Heap, text, format: string) -> string {
 	if s != .Ok {
 		e := query.take_error(h)
 		defer query.destroy_error(h, &e)
-		return e.detail
+		return reflect.enum_string(e.time)
 	}
 	defer query.release(h, v)
 	return as_json(h, v)
@@ -123,7 +124,7 @@ strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
 	at := query.int_value(1700000000)
 	testing.expect_value(t, formatted(h, at, "%j %a %A %b %B %h %U %W %V %G %g %u %w"), "318 Tue Tuesday Nov November Nov 46 46 46 2023 23 2 2")
 	testing.expect_value(t, formatted(h, at, "%e|%k|%l|%I|%p|%P|%y|%C|%m|%d|%H|%M|%S"), "14|22|10|10|PM|pm|23|20|11|14|22|13|20")
-	testing.expect_value(t, formatted(h, at, "%D %F %T %R %r %x %X"), "11/14/23 2023-11-14 22:13:20 22:13 10:13:20 PM 11/14/23 22:13:20")
+	testing.expect_value(t, formatted(h, at, "%D %F %T %R %r %x %X"), "11/14/23 2023-11-14 22:13:20 22:13 10:13:20 PM 11/14/2023 22:13:20")
 	testing.expect_value(t, formatted(h, at, "%c"), "Tue Nov 14 22:13:20 2023")
 	testing.expect_value(t, formatted(h, at, "%Z %z %s %% %n%t|"), "UTC +0000 1700000000 % \n\t|")
 	// An ISO week that belongs to the year before, and one that belongs to the year after.
@@ -132,15 +133,38 @@ strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
 	// Flags, widths and modifiers.
 	date := query.int_value(1425599507)
 	testing.expect_value(t, formatted(h, date, "%-d/%-m %_H|%5d|%^b|%#b|%10A|%3H"), "5/3 23|00005|MAR|MAR|  Thursday|023")
-	testing.expect_value(t, formatted(h, date, "%Ey %Od %Ex"), "15 05 03/05/15")
+	testing.expect_value(t, formatted(h, date, "%Ey %Od %Ex"), "15 05 03/05/2015")
 	// What no conversion reads is copied.
 	testing.expect_value(t, formatted(h, date, "%Q %Ed %"), "%Q %Ed %")
 	// A year of five digits.
 	testing.expect_value(t, formatted(h, query.int_value(1e12), "%Y %C %y"), "33658 336 58")
 	// A result past the format and 100 bytes, and an empty one for a format that is not, fail.
-	testing.expect_value(t, formatted(h, query.int_value(0), "%c%c%c%c%c"), query.TIME_FAILURE)
+	testing.expect_value(t, formatted(h, query.int_value(0), "%c%c%c%c%c"), "Failure")
 	testing.expect_value(t, formatted(h, query.int_value(0), ""), "")
 	testing.expect_value(t, formatted(h, query.int_value(0), "a\x00b"), "a")
+}
+
+@(test)
+strftime_writes_each_conversion_as_jq_does :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	// jq 1.8.2 on 1425599621, each conversion alone.
+	Case :: struct { conversion, want: string }
+	for c in ([]Case{
+		{"%V", "10"}, {"%g", "15"}, {"%C", "20"}, {"%D", "03/05/15"}, {"%x", "03/05/2015"}, {"%X", "23:53:41"},
+		{"%r", "11:53:41 PM"}, {"%u", "4"}, {"%w", "4"}, {"%l", "11"}, {"%h", "Mar"}, {"%%", "%"},
+		{"%c", "Thu Mar  5 23:53:41 2015"}, {"%e", " 5"}, {"%F", "2015-03-05"}, {"%G", "2015"}, {"%j", "064"},
+		{"%k", "23"}, {"%n", "\n"}, {"%p", "PM"}, {"%R", "23:53"}, {"%s", "1425599621"}, {"%t", "\t"},
+		{"%T", "23:53:41"}, {"%U", "09"}, {"%W", "09"}, {"%y", "15"}, {"%Y", "2015"}, {"%z", "+0000"},
+		{"%Z", "UTC"}, {"%a", "Thu"}, {"%A", "Thursday"}, {"%b", "Mar"}, {"%B", "March"}, {"%d", "05"},
+		{"%H", "23"}, {"%I", "11"}, {"%m", "03"}, {"%M", "53"}, {"%S", "41"},
+		{"%V %g %C %D %x %X %r %u %w %l %h %%", "10 15 20 03/05/15 03/05/2015 23:53:41 11:53:41 PM 4 4 11 Mar %"},
+	}) {
+		testing.expect_value(t, formatted(h, query.int_value(1425599621), c.conversion), c.want)
+	}
 }
 
 @(test)
@@ -151,14 +175,14 @@ strftime_refuses_what_is_no_time_or_no_format :: proc(t: ^testing.T) {
 	defer heap_done(t, &x)
 	h := &x.h
 	text := query.text_borrowed("x")
-	testing.expect_value(t, formatted(h, text, "%Y"), query.TIME_DATETIME)
+	testing.expect_value(t, formatted(h, text, "%Y"), "Datetime")
 	bad := read_text(t, h, `[1,2,"a"]`)
 	defer query.release(h, bad)
-	testing.expect_value(t, formatted(h, bad, "%Y"), query.TIME_DATETIME)
+	testing.expect_value(t, formatted(h, bad, "%Y"), "Datetime")
 	v, s := query.format_time(h, query.int_value(0), query.int_value(1), {}, false)
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
-	testing.expect_value(t, e.detail, query.TIME_FORMAT)
+	testing.expect_value(t, e.time, query.Time_Fault.Format)
 	query.destroy_error(h, &e)
 	query.release(h, v)
 }
@@ -172,7 +196,7 @@ strftime_stops_writing_at_the_output_limit :: proc(t: ^testing.T) {
 	h := &x.h
 	format, _ := strings.repeat("%99999Y", 2000)
 	defer delete(format)
-	testing.expect_value(t, formatted(h, query.int_value(0), format), query.TIME_FAILURE)
+	testing.expect_value(t, formatted(h, query.int_value(0), format), "Failure")
 	testing.expectf(t, x.track.peak_memory_allocated < 1 << 20, "peak %d", x.track.peak_memory_allocated)
 }
 
@@ -185,7 +209,7 @@ strptime_reads_the_c_locale_conversions :: proc(t: ^testing.T) {
 	h := &x.h
 	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Z", "%Y-%m-%dT%H:%M:%SZ"), "[2015,2,5,23,51,47,4,63]")
 	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Z abc", "%Y-%m-%dT%H:%M:%SZ"), `[2015,2,5,23,51,47,4,63," abc"]`)
-	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Zabc", "%Y-%m-%dT%H:%M:%SZ"), query.TIME_MISMATCH)
+	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Zabc", "%Y-%m-%dT%H:%M:%SZ"), "Mismatch")
 	testing.expect_value(t, parsed(h, "Thu Nov 14 22:13:20 2023", "%c"), "[2023,10,14,22,13,20,4,317]")
 	testing.expect_value(t, parsed(h, "january 5 2024", "%B %e %Y"), "[2024,0,5,0,0,0,5,4]")
 	testing.expect_value(t, parsed(h, "2024-01-01 12:00:00 AM", "%F %I:%M:%S %p"), "[2024,0,1,0,0,0,1,0]")
@@ -200,10 +224,10 @@ strptime_reads_the_c_locale_conversions :: proc(t: ^testing.T) {
 	// What is not read is a day 0, and a weekday and day of the year the format did not set are the sentinels 8 and 367.
 	testing.expect_value(t, parsed(h, "12:30:00", "%T"), "[1900,0,0,12,30,0,8,367]")
 	testing.expect_value(t, parsed(h, "+0530", "%z"), "[1900,0,0,0,0,0,8,367]")
-	testing.expect_value(t, parsed(h, "x", "%d"), query.TIME_MISMATCH)
-	testing.expect_value(t, parsed(h, "32", "%d"), query.TIME_MISMATCH)
-	testing.expect_value(t, parsed(h, "1", "%Q"), query.TIME_MISMATCH)
-	testing.expect_value(t, parsed(h, "1", "%"), query.TIME_MISMATCH)
+	testing.expect_value(t, parsed(h, "x", "%d"), "Mismatch")
+	testing.expect_value(t, parsed(h, "32", "%d"), "Mismatch")
+	testing.expect_value(t, parsed(h, "1", "%Q"), "Mismatch")
+	testing.expect_value(t, parsed(h, "1", "%"), "Mismatch")
 	testing.expect_value(t, parsed(h, "060", "%j"), "[1900,0,0,0,0,0,8,59]")
 	testing.expect_value(t, parsed(h, "Thu", "%a"), "[1900,0,0,0,0,0,4,367]")
 	testing.expect_value(t, parsed(h, "2024 02 Mon", "%Y %U %a"), "[2024,0,15,0,0,0,1,14]")
@@ -376,7 +400,7 @@ strptime_reads_offsets_zone_names_and_epoch_seconds :: proc(t: ^testing.T) {
 	h := &x.h
 	testing.expect_value(t, parsed(h, "-0800", "%z"), "[1900,0,0,0,0,0,8,367]")
 	testing.expect_value(t, parsed(h, "+05:30", "%z"), "[1900,0,0,0,0,0,8,367]")
-	testing.expect_value(t, parsed(h, "+5", "%z"), query.TIME_MISMATCH)
+	testing.expect_value(t, parsed(h, "+5", "%z"), "Mismatch")
 	testing.expect_value(t, parsed(h, "UTC", "%Z"), "[1900,0,0,0,0,0,8,367]")
 	testing.expect_value(t, parsed(h, "1425599507", "%s"), "[2015,2,5,23,51,47,4,63]")
 }

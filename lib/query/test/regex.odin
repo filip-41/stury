@@ -67,16 +67,19 @@ compiled_patterns_count_against_the_memory_budget :: proc(t: ^testing.T) {
 	defer heap_done(t, &x)
 	cache: query.Regex_Cache
 	defer query.regex_cache_destroy(&cache)
-	_, status := query.regex_compile(&x.h, &cache, query.text_borrowed("(a|b)+c"), .Oniguruma, {})
-	testing.expect(t, status == .Ok)
-	testing.expect(t, x.h.used > 0)
-	query.regex_cache_destroy(&cache)
-	testing.expect_value(t, x.h.used, 0)
-	x.h.limit = 1 << 10
-	_, status = query.regex_compile(&x.h, &cache, query.text_borrowed("(a|b)+c"), .Oniguruma, {})
-	testing.expect(t, status == .Error)
-	testing.expect_value(t, x.h.err.kind, query.Error_Kind.Memory)
-	query.clear_error(&x.h)
+	for dialect in ([]query.Regex_Dialect{.Oniguruma, .Ecma}) {
+		x.h.limit = 0
+		_, status := query.regex_compile(&x.h, &cache, query.text_borrowed("(a+)+b[0-9]{1,5}c(d|e|f)+"), dialect, {})
+		testing.expect(t, status == .Ok)
+		testing.expect(t, x.h.used > 0)
+		query.regex_cache_destroy(&cache)
+		testing.expect_value(t, x.h.used, 0)
+		x.h.limit = 64
+		_, status = query.regex_compile(&x.h, &cache, query.text_borrowed("(a+)+b[0-9]{1,5}c(d|e|f)+"), dialect, {})
+		testing.expect(t, status == .Error)
+		testing.expect_value(t, x.h.err.kind, query.Error_Kind.Memory)
+		query.clear_error(&x.h)
+	}
 }
 
 @(test)

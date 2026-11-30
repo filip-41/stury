@@ -3,6 +3,7 @@ package query
 import "base:runtime"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Strings: UTF-8 bytes, read as bytes, code points or grapheme clusters as the caller asks. A string a document holds
@@ -241,7 +242,40 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 	return .Ok
 }
 
-// The code points of `s`, each byte of an ill-formed sequence counted as one.
+// The code point at byte `i` of `s` and the bytes it takes, where `i < len(s)`, read as jq 1.8.2 reads ill-formed text:
+// a lead byte announces its sequence (C2 to DF two bytes, E0 to EF three, F0 to F4 four, any other byte one) and takes the
+// continuation bytes up to the first byte that is none, or every byte left when the text ends first. A sequence that is
+// no well-formed code point is U+FFFD with `ok` false.
+@(require_results)
+utf8_sequence :: proc "contextless" (s: string, i: int) -> (r: rune, w: int, ok: bool) {
+	if s[i] < 0x80 {
+		return rune(s[i]), 1, true
+	}
+	if r, w = utf8.decode_rune_in_string(s[i:]); r != utf8.RUNE_ERROR || w != 1 {
+		return r, w, true
+	}
+	announced := 1
+	switch c := s[i]; {
+	case 0xC2 <= c && c < 0xE0:
+		announced = 2
+	case 0xE0 <= c && c < 0xF0:
+		announced = 3
+	case 0xF0 <= c && c < 0xF5:
+		announced = 4
+	}
+	w = min(announced, len(s) - i)
+	if w == announced {
+		for k in 1 ..< announced {
+			if s[i + k] & 0xC0 != 0x80 {
+				w = k
+				break
+			}
+		}
+	}
+	return utf8.RUNE_ERROR, w, false
+}
+
+// The code points of `s`, each ill-formed sequence one as `utf8_sequence` reads it.
 codepoint_count :: proc "contextless" (s: string) -> int {
 	b := transmute([]u8)s
 	if kernel.utf8_valid(b) {
@@ -250,36 +284,41 @@ codepoint_count :: proc "contextless" (s: string) -> int {
 	n := 0
 	i := 0
 	for i < len(s) {
-		c := s[i]
-		if c < 0x80 {
-			i += 1
-		} else {
-			_, w := utf8.decode_rune_in_string(s[i:])
-			i += w
-		}
+		_, w, _ := utf8_sequence(s, i)
+		i += w
 		n += 1
 	}
 	return n
 }
 
-// The code points of string `v`. A string a document holds with no `SPELLING_LAX` is valid UTF-8, read in place or
-// decoded, so its lead bytes are counted without validating it, and its length is the count when `SPELLING_ASCII` is set.
-codepoint_count_of :: proc "contextless" (v: Value) -> int {
+// The spelling of string `v` when a document holds it, whose `SPELLING_LAX` bit says whether it may be ill-formed UTF-8.
+@(private)
+tape_spelling :: #force_inline proc "contextless" (v: Value) -> (spelling: u16, held: bool) {
 	u := v
 	if v.kind == .Overlay {
 		u = overlay_unwrap_scalar(v)
 	}
 	if u.kind == .Node && u.p != nil {
-		t := node_token(u)
-		if t.spelling & tape.SPELLING_LAX == 0 {
-			return int(t.n) if t.spelling & tape.SPELLING_ASCII != 0 else kernel.count_chars(node_bytes(u))
-		}
-	} else if u.kind == .String && u.held {
+		return node_token(u).spelling, true
+	}
+	if u.kind == .String && u.held {
 		if sb := (^Str_Block)(block_of(u)); sb.flags & BLOCK_HAS_DOC != 0 {
-			if str_doc_slot(sb)^.doc.nodes[sb.node].spelling & tape.SPELLING_LAX == 0 {
-				return kernel.count_chars(transmute([]u8)text_of(u))
+			return str_doc_slot(sb)^.doc.nodes[sb.node].spelling, true
+		}
+	}
+	return 0, false
+}
+
+// The code points of string `v`. A string a document holds with no `SPELLING_LAX` is valid UTF-8, read in place or
+// decoded, so its lead bytes are counted without validating it, and its length is the count when `SPELLING_ASCII` is set.
+codepoint_count_of :: proc "contextless" (v: Value) -> int {
+	if sp, held := tape_spelling(v); held && sp & tape.SPELLING_LAX == 0 {
+		if sp & tape.SPELLING_ASCII != 0 {
+			if u := overlay_unwrap_scalar(v) if v.kind == .Overlay else v; u.kind == .Node {
+				return int(node_token(u).n)
 			}
 		}
+		return kernel.count_chars(transmute([]u8)text_of(v))
 	}
 	return codepoint_count(text_of(v))
 }
@@ -291,12 +330,8 @@ codepoint_offset :: proc "contextless" (s: string, k: int) -> int {
 		if i >= len(s) {
 			return len(s)
 		}
-		if s[i] < 0x80 {
-			i += 1
-		} else {
-			_, w := utf8.decode_rune_in_string(s[i:])
-			i += w
-		}
+		_, w, _ := utf8_sequence(s, i)
+		i += w
 	}
 	return i
 }
@@ -422,15 +457,17 @@ grapheme_split :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool) {
 	return a, true
 }
 
-// The code points of `s`, ill-formed bytes read as U+FFFD, as an array of integers.
+// The code points of `s`, each ill-formed sequence U+FFFD, as an array of integers.
 @(require_results)
 explode :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 	a := make_array(h, codepoint_count(s)) or_return
 	defer if status != .Ok {
 		release(h, a)
 	}
-	for r in s {
+	for i := 0; i < len(s); {
+		r, w, _ := utf8_sequence(s, i)
 		append_owned(h, &a, int_value(i64(r))) or_return
+		i += w
 	}
 	return a, .Ok
 }
@@ -524,6 +561,12 @@ text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) 
 @(require_results)
 text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Status) {
 	s := text_of(v)
+	if sp, held := tape_spelling(v); len(sep) != 0 && (!held || sp & tape.SPELLING_LAX != 0) && !kernel.utf8_valid(transmute([]u8)s) {
+		// jq splits the text its ill-formed sequences are replaced in, so a separator never matches inside one.
+		lossy := text_lossy(h, transmute([]u8)s) or_return
+		defer release(h, lossy)
+		return text_split(h, lossy, sep)
+	}
 	a := make_array(h, 0) or_return
 	defer if status != .Ok {
 		release(h, a)
@@ -532,12 +575,10 @@ text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Stat
 		return a, .Ok
 	}
 	if len(sep) == 0 {
+		replacement := spell.REPLACEMENT
 		for i := 0; i < len(s); {
-			w := 1
-			if s[i] >= 0x80 {
-				_, w = utf8.decode_rune_in_string(s[i:])
-			}
-			part := text_value(h, s[i:i + w]) or_return
+			_, w, ok := utf8_sequence(s, i)
+			part := text_value(h, s[i:i + w] if ok else string(replacement[:])) or_return
 			append_owned(h, &a, part) or_return
 			i += w
 		}
@@ -576,20 +617,33 @@ text_trim :: proc(h: ^Heap, v: Value, left, right: bool) -> (res: Value, status:
 	lo, hi := 0, len(s)
 	if left {
 		for lo < hi {
-			r, w := utf8.decode_rune_in_string(s[lo:])
+			r, w, _ := utf8_sequence(s, lo)
 			if !is_space(r) {
 				break
 			}
 			lo += w
 		}
 	}
-	if right {
-		for hi > lo {
-			r, w := utf8.decode_last_rune_in_string(s[lo:hi])
-			if !is_space(r) {
-				break
+	if right && hi > lo && (s[hi - 1] >= 0x80 || is_space(rune(s[hi - 1]))) {
+		if kernel.utf8_valid(transmute([]u8)s[lo:hi]) {
+			for hi > lo {
+				r, w := utf8.decode_last_rune_in_string(s[lo:hi])
+				if !is_space(r) {
+					break
+				}
+				hi -= w
 			}
-			hi -= w
+		} else {
+			// A sequence cut short swallows the bytes after it, so only a forward read finds where the last one starts.
+			end := lo
+			for i := lo; i < hi; {
+				r, w, _ := utf8_sequence(s, i)
+				i += w
+				if !is_space(r) {
+					end = i
+				}
+			}
+			hi = end
 		}
 	}
 	if lo == 0 && hi == len(s) {

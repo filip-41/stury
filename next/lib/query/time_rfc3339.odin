@@ -11,12 +11,12 @@ import "stury:lib/base/spell"
 // lower case, a space for the `T` is not read, and second 60 is read only as the last second of a UTC day.
 rfc3339_seconds :: proc(h: ^Heap, text: Value) -> (res: Value, status: Status) {
 	if !is_text(text) {
-		return NULL, fail(h, .Types, .Time, text, detail = TIME_STRINGS)
+		return NULL, fail_time(h, .Types, .Strings, text)
 	}
 	s := text_of(text)
 	secs, fraction, ok := read_rfc3339(s)
 	if !ok {
-		return NULL, fail(h, .Parse, .Time, text, detail = TIME_RFC3339)
+		return NULL, fail_time(h, .Parse, .Rfc3339, text)
 	}
 	if fraction == 0 {
 		return int_value(secs), .Ok
@@ -44,14 +44,14 @@ read_rfc3339 :: proc(s: string) -> (secs: i64, fraction: f64, ok: bool) {
 // only when there is one, in the digits of the number's shortest spelling.
 rfc3339_text :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if !is_number(v) {
-		return NULL, fail(h, .Types, .Time, v, detail = TIME_NUMBER)
+		return NULL, fail_time(h, .Types, .Number, v)
 	}
 	f := as_f64(v)
 	if math.is_nan(f) {
-		return NULL, fail(h, .Types, .Time, v, detail = TIME_NUMBER)
+		return NULL, fail_time(h, .Types, .Number, v)
 	}
 	if f < -62167219200 || f >= 253402300800 {
-		return NULL, fail(h, .Range, .Time, v, detail = TIME_YEARS)
+		return NULL, fail_time(h, .Range, .Years, v)
 	}
 	spelled: [400]u8
 	text := strconv.write_float(spelled[:], abs(f), 'f', -1, 64, {})

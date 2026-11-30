@@ -65,4 +65,5 @@ Error :: struct {
 	budget: tape.Budget_Kind,
 	a, b:   Value, // held
 	detail: string, // borrowed, rodata or the run's
+	time:   Time_Fault, // which time error `op` `.Time` is
 }

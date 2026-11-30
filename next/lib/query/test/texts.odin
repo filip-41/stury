@@ -1,6 +1,7 @@
 package query_test
 
 import "core:math"
+import "core:strings"
 import "core:testing"
 import "stury:lib/query"
 import "stury:testkit"
@@ -515,4 +516,236 @@ grapheme_clusters_count_slice_and_split :: proc(t: ^testing.T) {
 	testing.expect(t, !ok_oom)
 	testing.expect_value(t, tight.h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(&tight.h)
+}
+
+@(test)
+decoded_bytes_that_are_not_text_count_as_jq_counts_them :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	Case :: struct {
+		text:    string,
+		base:    query.Base,
+		answer:  string,
+	}
+	cases := [?]Case {
+		{"wIA=", .Base64, "\"\ufffd\ufffd\""},
+		{"wYA=", .Base64, "\"\ufffd\ufffd\""},
+		{"9YCAgA==", .Base64, "\"\ufffd\ufffd\ufffd\ufffd\""},
+		{"8ICAgA==", .Base64, "\"\ufffd\""},
+		{"4IA=", .Base64, "\"\ufffd\""},
+		{"4kE=", .Base64, "\"\ufffd\""},
+		{"4oIq", .Base64, "\"\ufffd*\""},
+		{"7aCA", .Base64, "\"\ufffd\""},
+		{"9JCAgA==", .Base64, "\"\ufffd\""},
+		{"QfCfQQ==", .Base64, "\"A\ufffd\""},
+		{"+IiAgIA=", .Base64, "\"\ufffd\ufffd\ufffd\ufffd\ufffd\""},
+	}
+	for c in cases {
+		v, fault, s := query.decode_base(&x.h, c.text, c.base)
+		testing.expect_value(t, fault, query.Decode_Fault.None)
+		testing.expect_value(t, text_answer(&x, t, v, s), c.answer)
+	}
+}
+
+@(test)
+code_point_offsets_count_ill_formed_bytes_one_each :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 0), 0)
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 2), 3)
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 3), 4)
+	testing.expect_value(t, query.codepoint_offset("a\xE2\x82z", 99), 4)
+	testing.expect_value(t, query.codepoint_offset("é€x", 2), 5)
+	testing.expect_value(t, query.codepoint_offset("é€x", 3), 6)
+}
+
+// The answers are jq 1.8.2's for the same bytes decoded from base64: `length`, `explode`, `.[1:3]|explode`,
+// `.[2:]|explode` and `split("")`.
+@(test)
+ill_formed_text_counts_explodes_slices_and_splits_as_jq_does :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	Case :: struct {
+		text:   string,
+		count:  int,
+		cps:    string,
+		middle: string,
+		tail:   string,
+		split:  string,
+	}
+	cases := [?]Case {
+		{"\x80", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\x80\x80", 2, `[65533,65533]`, `[65533]`, `[]`, `["�","�"]`},
+		{"\xC0\x80", 2, `[65533,65533]`, `[65533]`, `[]`, `["�","�"]`},
+		{"\xC1\xBF", 2, `[65533,65533]`, `[65533]`, `[]`, `["�","�"]`},
+		{"\xC2", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xC2\x41", 2, `[65533,65]`, `[65]`, `[]`, `["�","A"]`},
+		{"\x61\xC2", 2, `[97,65533]`, `[65533]`, `[]`, `["a","�"]`},
+		{"\xE2\x82", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xE2\x82\x41", 2, `[65533,65]`, `[65]`, `[]`, `["�","A"]`},
+		{"\xE2\x41", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xE0\x80\x80", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xE0\x80\x80\x41", 2, `[65533,65]`, `[65]`, `[]`, `["�","A"]`},
+		{"\xED\xA0\x80", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xF0\x9F\x98", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xF0\x9F\x98\x41", 2, `[65533,65]`, `[65]`, `[]`, `["�","A"]`},
+		{"\xF0\x9F\x41\x42", 3, `[65533,65,66]`, `[65,66]`, `[66]`, `["�","A","B"]`},
+		{"\xF4\x90\x80\x80", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\xF4\x80\x80\x80", 1, `[1048576]`, `[]`, `[]`, `["􀀀"]`},
+		{"\xF5\x80\x80\x80", 4, `[65533,65533,65533,65533]`, `[65533,65533]`, `[65533,65533]`, `["�","�","�","�"]`},
+		{"\xFF", 1, `[65533]`, `[]`, `[]`, `["�"]`},
+		{"\x41\xFF\x42", 3, `[65,65533,66]`, `[65533,66]`, `[66]`, `["A","�","B"]`},
+		{"\xE2\x82\xAC\x80", 2, `[8364,65533]`, `[65533]`, `[]`, `["€","�"]`},
+		{"\x41\x80\xE2\x82\xAC", 3, `[65,65533,8364]`, `[65533,8364]`, `[8364]`, `["A","�","€"]`},
+		{"\xC3\xA9\xC3", 2, `[233,65533]`, `[65533]`, `[]`, `["é","�"]`},
+		{"\xF0\x9F\x98\x80\x80", 2, `[128512,65533]`, `[65533]`, `[]`, `["😀","�"]`},
+		{"\xE2\x82\xE2\x82\xAC", 2, `[65533,8364]`, `[8364]`, `[]`, `["�","€"]`},
+		{"\xF0\x80\x80\x80\x41", 2, `[65533,65]`, `[65]`, `[]`, `["�","A"]`},
+		{"\xF8\x88\x80\x80\x80", 5, `[65533,65533,65533,65533,65533]`, `[65533,65533]`, `[65533,65533,65533]`, `["�","�","�","�","�"]`},
+	}
+	exploded :: proc(h: ^query.Heap, s: string) -> string {
+		cps, st := query.explode(h, s)
+		defer query.release(h, cps)
+		return strings.clone(as_json(h, cps), context.temp_allocator) if st == .Ok else ""
+	}
+	for c in cases {
+		testing.expectf(t, query.codepoint_count(c.text) == c.count, "%q counts %d, want %d", c.text, query.codepoint_count(c.text), c.count)
+		got := exploded(h, c.text)
+		testing.expectf(t, got == c.cps, "%q explodes to %s, want %s", c.text, got, c.cps)
+		lo := query.codepoint_offset(c.text, 1)
+		hi := lo + query.codepoint_offset(c.text[lo:], 2)
+		got = exploded(h, c.text[lo:hi])
+		testing.expectf(t, got == c.middle, "%q [1:3] is %s, want %s", c.text, got, c.middle)
+		got = exploded(h, c.text[query.codepoint_offset(c.text, 2):])
+		testing.expectf(t, got == c.tail, "%q [2:] is %s, want %s", c.text, got, c.tail)
+		parts, st := query.text_split(h, query.text_borrowed(c.text), "")
+		testing.expect_value(t, st, query.Status.Ok)
+		got = strings.clone(as_json(h, parts), context.temp_allocator)
+		testing.expectf(t, got == c.split, "%q splits to %s, want %s", c.text, got, c.split)
+		query.release(h, parts)
+	}
+}
+
+// The answers are jq 1.8.2's `tojson` and its ASCII-only output for the same bytes decoded from base64.
+@(test)
+ill_formed_text_writes_one_replacement_per_sequence_as_jq_does :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	Case :: struct {
+		text, plain, ascii: string,
+	}
+	cases := [?]Case {
+		{"\x80\x80", `"��"`, `"\ufffd\ufffd"`},
+		{"\xC0\x80", `"��"`, `"\ufffd\ufffd"`},
+		{"\xE2\x82", `"�"`, `"\ufffd"`},
+		{"\xE2\x82\x41", `"�A"`, `"\ufffdA"`},
+		{"\xE2\x41", `"�"`, `"\ufffd"`},
+		{"\xE0\x80\x80\x41", `"�A"`, `"\ufffdA"`},
+		{"\xED\xA0\x80", `"�"`, `"\ufffd"`},
+		{"\xF0\x9F\x98\x41", `"�A"`, `"\ufffdA"`},
+		{"\xF0\x9F\x41\x42", `"�AB"`, `"\ufffdAB"`},
+		{"\xF4\x90\x80\x80", `"�"`, `"\ufffd"`},
+		{"\xF4\x80\x80\x80", `"􀀀"`, `"\udbc0\udc00"`},
+		{"\xF5\x80\x80\x80", `"����"`, `"\ufffd\ufffd\ufffd\ufffd"`},
+		{"\x41\xFF\x42", `"A�B"`, `"A\ufffdB"`},
+		{"\xE2\x82\xAC\x80", `"€�"`, `"\u20ac\ufffd"`},
+		{"\xC3\xA9\xC3", `"é�"`, `"\u00e9\ufffd"`},
+		{"\x22\xE2\x82\x5C", `"\"�\\"`, `"\"\ufffd\\"`},
+		{"\xF8\x88\x80\x80\x80", `"�����"`, `"\ufffd\ufffd\ufffd\ufffd\ufffd"`},
+	}
+	for c in cases {
+		for ascii in ([2]bool{false, true}) {
+			got := make([dynamic]u8)
+			testing.expect_value(t, query.write_text(&x.h, &got, c.text, ascii), query.Status.Ok)
+			want := c.ascii if ascii else c.plain
+			testing.expectf(t, string(got[:]) == want, "%q ascii %v: %s, want %s", c.text, ascii, string(got[:]), want)
+			delete(got)
+		}
+	}
+}
+
+// The answers are jq 1.8.2's `[trim, ltrim, rtrim]` for the same bytes decoded from base64.
+@(test)
+ill_formed_text_trims_as_jq_does :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	Case :: struct {
+		text, want: string,
+	}
+	cases := [?]Case {
+		{"\x20\xE2\x82\x20", `["�","� "," �"]`},
+		{"\xE2\x20", `["�","�","�"]`},
+		{"\x20\xE2\x20", `["�","�"," �"]`},
+		{"\xE2\x82\x20\x20", `["�","�  ","�"]`},
+		{"\x20\xF0\x9F\x98\x20", `["�","� "," �"]`},
+		{"\xF0\x20\x20", `["�","�","�"]`},
+		{"\xF0\xC3\xA9", `["�","�","�"]`},
+		{"\x20\xF0\xC3\xA9", `["�","�"," �"]`},
+		{"\xE3\x80\x80\x80\x80", `["��","��","　��"]`},
+		{"\x20\x80\x20", `["�","� "," �"]`},
+		{"\xC2\xA0\xE2\x82", `["�","�"," �"]`},
+		{"\x41\x20\xE2\x41", `["A �","A �","A �"]`},
+	}
+	for c in cases {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&b, '[')
+		for side, i in ([3][2]bool{{true, true}, {true, false}, {false, true}}) {
+			v, st := query.text_trim(h, query.text_borrowed(c.text), side[0], side[1])
+			testing.expect_value(t, st, query.Status.Ok)
+			if i > 0 {
+				strings.write_byte(&b, ',')
+			}
+			strings.write_string(&b, as_json(h, v))
+			query.release(h, v)
+		}
+		strings.write_byte(&b, ']')
+		testing.expectf(t, strings.to_string(b) == c.want, "%q trims to %s, want %s", c.text, strings.to_string(b), c.want)
+	}
+}
+
+// The answers are jq 1.8.2's `[split("A"), split("*"), split("B")]` for the same bytes decoded from base64.
+@(test)
+ill_formed_text_splits_on_a_separator_as_jq_does :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	Case :: struct {
+		text, want: string,
+	}
+	cases := [?]Case {
+		{"\xE2\x82\x2A\x42", `[["�*B"],["�","B"],["�*",""]]`},
+		{"\xE2\x41", `[["�"],["�"],["�"]]`},
+		{"\x41\xE2\x82\x41\x42", `[["","�","B"],["A�AB"],["A�A",""]]`},
+		{"\xF0\x9F\x41\x42", `[["�","B"],["�AB"],["�A",""]]`},
+		{"\x80\x41", `[["�",""],["�A"],["�A"]]`},
+		{"\xF0\x9F\x98\x41\x42", `[["�","B"],["�AB"],["�A",""]]`},
+		{"\x41\x41", `[["","",""],["AA"],["AA"]]`},
+		{"\xC3\xA9\x41\xE2", `[["é","�"],["éA�"],["éA�"]]`},
+	}
+	for c in cases {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&b, '[')
+		for sep, i in ([3]string{"A", "*", "B"}) {
+			v, st := query.text_split(h, query.text_borrowed(c.text), sep)
+			testing.expect_value(t, st, query.Status.Ok)
+			if i > 0 {
+				strings.write_byte(&b, ',')
+			}
+			strings.write_string(&b, as_json(h, v))
+			query.release(h, v)
+		}
+		strings.write_byte(&b, ']')
+		testing.expectf(t, strings.to_string(b) == c.want, "%q splits to %s, want %s", c.text, strings.to_string(b), c.want)
+	}
 }

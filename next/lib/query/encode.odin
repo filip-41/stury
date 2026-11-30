@@ -99,9 +99,7 @@ has_bad_digit :: proc(s: string, base: Base) -> bool {
 	return false
 }
 
-// A string of `bytes`, each ill-formed UTF-8 sequence in them one U+FFFD, as jq 1.8.2 counts them: a lead byte
-// that cannot start a code point (C0, C1, F5 and above) is a sequence of its own, and a valid-looking lead takes the
-// continuation bytes it announces, or those up to the first that is none.
+// A string of `bytes`, each ill-formed UTF-8 sequence one U+FFFD, as `utf8_sequence` reads them.
 @(private, require_results)
 text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 	if kernel.utf8_valid(bytes) {
@@ -113,40 +111,16 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 		return NULL, fail_memory(h)
 	}
 	defer delete(fixed)
-	p := raw_data(bytes)
-	end := p[len(bytes):]
-	for p < end {
-		if p[0] < 0x80 {
-			append(&fixed, p[0])
-			p = p[1:]
-			continue
+	s := string(bytes)
+	replacement := spell.REPLACEMENT
+	for i := 0; i < len(s); {
+		_, w, ok := utf8_sequence(s, i)
+		if ok {
+			append(&fixed, ..bytes[i:i + w])
+		} else {
+			append(&fixed, ..replacement[:])
 		}
-		if q, fault := spell.utf8_char(p, end); fault == .None {
-			append(&fixed, ..p[:uintptr(q) - uintptr(p)])
-			p = q
-			continue
-		}
-		announced := 1
-		switch {
-		case 0xC2 <= p[0] && p[0] < 0xE0:
-			announced = 2
-		case 0xE0 <= p[0] && p[0] < 0xF0:
-			announced = 3
-		case 0xF0 <= p[0] && p[0] < 0xF5:
-			announced = 4
-		}
-		taken := min(announced, int(uintptr(end) - uintptr(p)))
-		if taken == announced {
-			for i in 1 ..< announced {
-				if p[i] & 0xC0 != 0x80 {
-					taken = i
-					break
-				}
-			}
-		}
-		replacement := spell.REPLACEMENT
-		append(&fixed, ..replacement[:])
-		p = p[taken:]
+		i += w
 	}
 	return text_value(h, string(fixed[:]))
 }

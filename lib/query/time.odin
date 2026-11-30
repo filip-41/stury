@@ -52,19 +52,29 @@ Zones :: struct {
 @(private)
 UTC :: Zone{name = "UTC"}
 
-// What a time operation's error says in `Error.detail`, with `op` `.Time`.
-TIME_NUMBER :: "number" // the input is no number
-TIME_ARRAY :: "array" // the input is no array
-TIME_DATETIME :: "datetime" // the array is no broken-down time
-TIME_FORMAT :: "format" // the format is no string
-TIME_STRINGS :: "strings" // the input or the format is no string
-TIME_RANGE :: "range" // the instant has no broken-down time
-TIME_REPRESENTATION :: "representation" // the broken-down time names no instant
-TIME_UNSUPPORTED :: "unsupported" // the instant two seconds before the epoch, which timegm cannot tell from its error value
-TIME_MISMATCH :: "mismatch" // text `a` does not read as format `b`
-TIME_FAILURE :: "failure" // the formatted text is empty or too long
-TIME_RFC3339 :: "rfc3339" // `a` is no RFC 3339 date-time
-TIME_YEARS :: "years" // the instant is outside the years 0000 to 9999
+// What a time operation's error says in `Error.time`, with `op` `.Time`.
+Time_Fault :: enum u8 {
+	None,
+	Number, // the input is no number
+	Array, // the input is no array
+	Datetime, // the array is no broken-down time
+	Format, // the format is no string
+	Strings, // the input or the format is no string
+	Calendar, // the instant has no broken-down time
+	Representation, // the broken-down time names no instant
+	Unsupported, // the instant two seconds before the epoch, which timegm cannot tell from its error value
+	Mismatch, // text `a` does not read as format `b`
+	Failure, // the formatted text is empty or too long
+	Rfc3339, // `a` is no RFC 3339 date-time
+	Years, // the instant is outside the years 0000 to 9999
+}
+
+@(private, cold)
+fail_time :: proc(h: ^Heap, kind: Error_Kind, fault: Time_Fault, a := ABSENT, b := ABSENT) -> Status {
+	status := fail(h, kind, .Time, a, b)
+	h.err.time = fault
+	return status
+}
 
 @(private)
 DAY :: 86400
@@ -196,7 +206,7 @@ Instant :: struct {
 @(private)
 instant_of :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (at: Instant, status: Status) {
 	if !is_number(v) {
-		return {}, fail(h, .Types, .Time, v, detail = TIME_NUMBER)
+		return {}, fail_time(h, .Types, .Number, v)
 	}
 	f := as_f64(v)
 	at.secs = trunc_i64(v)
@@ -213,7 +223,7 @@ instant_of :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (at: Instan
 		ok = false
 	}
 	if !ok {
-		return {}, fail(h, .Range, .Time, v, detail = TIME_RANGE)
+		return {}, fail_time(h, .Range, .Calendar, v)
 	}
 	return at, .Ok
 }
@@ -248,18 +258,18 @@ civil_of_array :: proc(h: ^Heap, v: Value) -> (c: Civil, ok: bool, status: Statu
 // the instants one and two seconds before the epoch, which timegm cannot tell from its error values, name no instant.
 make_time :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if type_of(v) != .Array {
-		return NULL, fail(h, .Types, .Time, v, detail = TIME_ARRAY)
+		return NULL, fail_time(h, .Types, .Array, v)
 	}
 	c, ok := civil_of_array(h, v) or_return
 	if !ok {
-		return NULL, fail(h, .Types, .Time, v, detail = TIME_DATETIME)
+		return NULL, fail_time(h, .Types, .Datetime, v)
 	}
 	t, fits := civil_normalize(&c)
 	if !fits || t == -1 {
-		return NULL, fail(h, .Range, .Time, v, detail = TIME_REPRESENTATION)
+		return NULL, fail_time(h, .Range, .Representation, v)
 	}
 	if t == -2 {
-		return NULL, fail(h, .Range, .Time, v, detail = TIME_UNSUPPORTED)
+		return NULL, fail_time(h, .Range, .Unsupported, v)
 	}
 	return int_value(t) if abs(t) <= 1 << 53 else double_value(f64(t)), .Ok
 }

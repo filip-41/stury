@@ -390,7 +390,11 @@ write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> St
 		c := s[i]
 		if c >= 0x80 {
 			r, w := utf8.decode_rune_in_string(s[i:])
-			if !ascii && r != utf8.RUNE_ERROR {
+			ok := r != utf8.RUNE_ERROR || w != 1
+			if !ok {
+				_, w, _ = utf8_sequence(s, i)
+			}
+			if !ascii && ok {
 				i += w
 				continue
 			}

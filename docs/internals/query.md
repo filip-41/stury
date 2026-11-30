@@ -37,6 +37,10 @@ namespaces, element names and text content. Facts are read from the tape wheneve
 document's format, so a document built, converted or deserialized with no format reads the same facts. A format that
 holds no fact of a kind reads null for it.
 
+A path step `{"fact": name}` reaches a fact of the node the steps before it reach, in `getpath`, `setpath` and
+`delpaths`. A comment step must be the last step, and an unknown fact name is refused with the list of facts. jq has
+no fact steps, so it says it cannot index with an object where the engine names the fact.
+
 ## Overlays
 
 An overlay is an `edit.Overlay` over a document: an update through it records what changed and leaves every other

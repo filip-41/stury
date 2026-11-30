@@ -1,6 +1,7 @@
 package query_test
 
 import "base:runtime"
+import "core:math"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -434,4 +435,246 @@ hash_index_misses_and_empty_collections :: proc(t: ^testing.T) {
 	testing.expect_value(t, ss, query.Status.Ok)
 	defer query.release(h, semi)
 	testing.expect_value(t, as_json(h, semi), `[{"k":1,"n":"a"}]`)
+}
+
+@(test)
+joins_refuse_inputs_that_are_not_collections :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	rows := read_text(t, h, `[{"k":1}]`)
+	defer query.release(h, rows)
+	expect_types_error :: proc(t: ^testing.T, h: ^query.Heap, s: query.Status, loc := #caller_location) {
+		testing.expect_value(t, s, query.Status.Error, loc)
+		e := query.take_error(h)
+		testing.expect_value(t, e.kind, query.Error_Kind.Types, loc)
+		query.destroy_error(h, &e)
+	}
+	for text in ([]string{`1`, `"s"`, `null`, `true`}) {
+		bad := read_text(t, h, text)
+		defer query.release(h, bad)
+		for kind in query.Join_Kind {
+			_, ls := query.hash_join_fields(h, bad, rows, "k", "k", kind)
+			expect_types_error(t, h, ls)
+			_, rs := query.hash_join_fields(h, rows, bad, "k", "k", kind)
+			expect_types_error(t, h, rs)
+		}
+		for group in ([]bool{false, true}) {
+			_, is := query.index_by_field(h, bad, "k", group)
+			expect_types_error(t, h, is)
+		}
+		_, bs := query.hash_index_build_field(h, bad, "k")
+		expect_types_error(t, h, bs)
+	}
+}
+
+@(test)
+rows_without_a_usable_key_never_match :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	left := read_text(t, h, `[1, "s", null, [1], {"n":"no key"}, {"k":1,"n":"hit"}]`)
+	defer query.release(h, left)
+	right := read_text(t, h, `[2, {"x":1}, {"k":1,"r":"hit"}, "s"]`)
+	defer query.release(h, right)
+
+	cases := []struct {
+		kind: query.Join_Kind,
+		want: string,
+	} {
+		{.Inner, `[[{"k":1,"n":"hit"},{"k":1,"r":"hit"}]]`},
+		{.Left, `[[1,null],["s",null],[null,null],[[1],null],[{"n":"no key"},null],[{"k":1,"n":"hit"},{"k":1,"r":"hit"}]]`},
+		{.Semi, `[{"k":1,"n":"hit"}]`},
+	}
+	for c in cases {
+		out, s := query.hash_join_fields(h, left, right, "k", "k", c.kind, .Pair)
+		testing.expect_value(t, s, query.Status.Ok)
+		testing.expect_value(t, as_json(h, out), c.want)
+		query.release(h, out)
+	}
+
+	// As jq's `INDEX(.k)`, an index refuses a row that is no object or null.
+	_, is := query.index_by_field(h, left, "k")
+	testing.expect_value(t, is, query.Status.Error)
+	query.clear_error(h)
+}
+
+@(test)
+null_keys_join_to_null_keys_in_every_mode :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	left := read_text(t, h, `[{"k":null,"l":1},{"k":1,"l":2},{"l":3}]`)
+	defer query.release(h, left)
+	right := read_text(t, h, `[{"k":null,"r":"a"},{"k":null,"r":"b"},{"k":"null","r":"s"}]`)
+	defer query.release(h, right)
+
+	cases := []struct {
+		kind:    query.Join_Kind,
+		combine: query.Join_Combine,
+		want:    string,
+	} {
+		{.Inner, .Pair, `[[{"k":null,"l":1},{"k":null,"r":"a"}],[{"k":null,"l":1},{"k":null,"r":"b"}]]`},
+		{.Inner, .Merge_Left, `[{"k":null,"r":"a","l":1},{"k":null,"r":"b","l":1}]`},
+		{.Inner, .Merge_Right, `[{"k":null,"l":1,"r":"a"},{"k":null,"l":1,"r":"b"}]`},
+		{.Left, .Pair, `[[{"k":null,"l":1},{"k":null,"r":"a"}],[{"k":null,"l":1},{"k":null,"r":"b"}],[{"k":1,"l":2},null],[{"l":3},null]]`},
+		{.Left, .Merge_Right, `[{"k":null,"l":1,"r":"a"},{"k":null,"l":1,"r":"b"},{"k":1,"l":2},{"l":3}]`},
+		{.Semi, .Pair, `[{"k":null,"l":1}]`},
+	}
+	for c in cases {
+		out, s := query.hash_join_fields(h, left, right, "k", "k", c.kind, c.combine)
+		testing.expect_value(t, s, query.Status.Ok)
+		testing.expect_value(t, as_json(h, out), c.want)
+		query.release(h, out)
+	}
+
+	single, ss := query.index_by_field(h, left, "k")
+	testing.expect_value(t, ss, query.Status.Ok)
+	defer query.release(h, single)
+	testing.expect_value(t, as_json(h, single), `{"null":{"l":3},"1":{"k":1,"l":2}}`)
+	grouped, gs := query.index_by_field(h, right, "k", group_dups = true)
+	testing.expect_value(t, gs, query.Status.Ok)
+	defer query.release(h, grouped)
+	testing.expect_value(t, as_json(h, grouped), `{"null":[{"k":null,"r":"a"},{"k":null,"r":"b"},{"k":"null","r":"s"}]}`)
+}
+
+@(test)
+boolean_array_and_object_keys_match_by_value :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	left := read_text(t, h, `[
+		{"k":true,"l":0},{"k":false,"l":1},{"k":[1,2],"l":2},{"k":{"a":1,"b":[2]},"l":3},
+		{"k":[2,1],"l":4},{"k":"true","l":5},{"k":0,"l":6},{"k":[],"l":7},{"k":{},"l":8}
+	]`)
+	defer query.release(h, left)
+	right := read_text(t, h, `[
+		{"k":true,"r":"t"},{"k":false,"r":"f"},{"k":[1.0,2],"r":"arr"},{"k":{"b":[2],"a":1.0},"r":"obj"},
+		{"k":[],"r":"ea"},{"k":{},"r":"eo"}
+	]`)
+	defer query.release(h, right)
+
+	out, s := query.hash_join_fields(h, left, right, "k", "k", .Semi)
+	testing.expect_value(t, s, query.Status.Ok)
+	defer query.release(h, out)
+	testing.expect_value(
+		t,
+		as_json(h, out),
+		`[{"k":true,"l":0},{"k":false,"l":1},{"k":[1,2],"l":2},{"k":{"a":1,"b":[2]},"l":3},{"k":[],"l":7},{"k":{},"l":8}]`,
+	)
+
+	idx, is := query.index_by_field(h, left, "k")
+	testing.expect_value(t, is, query.Status.Ok)
+	defer query.release(h, idx)
+	testing.expect_value(
+		t,
+		as_json(h, idx),
+		`{"true":{"k":"true","l":5},"false":{"k":false,"l":1},"[1,2]":{"k":[1,2],"l":2},"{\"a\":1,\"b\":[2]}":{"k":{"a":1,"b":[2]},"l":3},"[2,1]":{"k":[2,1],"l":4},"0":{"k":0,"l":6},"[]":{"k":[],"l":7},"{}":{"k":{},"l":8}}`,
+	)
+}
+
+@(test)
+hash_index_zero_empty_and_absent_probes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	zero: query.Hash_Index
+	m, ms := query.hash_index_lookup(&zero, query.NULL)
+	testing.expect_value(t, ms, query.Status.Ok)
+	testing.expect_value(t, len(m), 0)
+	n, ns := query.hash_index_count(&zero, query.int_value(1))
+	testing.expect_value(t, ns, query.Status.Ok)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, query.hash_index_add(&zero, query.NULL, query.NULL), query.Status.Error)
+	query.hash_index_destroy(&zero)
+	query.hash_index_destroy(nil)
+
+	rows := read_text(t, h, `[{"k":null},{"k":1}]`)
+	defer query.release(h, rows)
+	idx, bs := query.hash_index_build_field(h, rows, "k")
+	testing.expect_value(t, bs, query.Status.Ok)
+	defer query.hash_index_destroy(&idx)
+	has, hs := query.hash_index_has(&idx, query.ABSENT)
+	testing.expect_value(t, hs, query.Status.Ok)
+	testing.expect(t, !has)
+	m, ms = query.hash_index_lookup(&idx, query.ABSENT)
+	testing.expect_value(t, ms, query.Status.Ok)
+	testing.expect_value(t, len(m), 0)
+	testing.expect_value(t, query.hash_index_add(&idx, query.ABSENT, query.NULL), query.Status.Ok)
+	n, ns = query.hash_index_count(&idx, query.NULL)
+	testing.expect_value(t, ns, query.Status.Ok)
+	testing.expect_value(t, n, 1)
+
+	empty := read_text(t, h, `[]`)
+	defer query.release(h, empty)
+	e, es := query.hash_index_build_field(h, empty, "k")
+	testing.expect_value(t, es, query.Status.Ok)
+	defer query.hash_index_destroy(&e)
+	m, ms = query.hash_index_lookup(&e, query.int_value(1))
+	testing.expect_value(t, ms, query.Status.Ok)
+	testing.expect_value(t, len(m), 0)
+	n, ns = query.hash_index_count(&e, query.ABSENT)
+	testing.expect_value(t, ns, query.Status.Ok)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, query.hash_index_add(&e, query.NULL, rows), query.Status.Ok)
+	m, ms = query.hash_index_lookup(&e, query.NULL)
+	testing.expect_value(t, ms, query.Status.Ok)
+	testing.expect_value(t, len(m), 1)
+}
+
+// As jq 1.8.2's `INDEX(.k)`: a row with no key, a null row and a NaN key file under "null", and a row that is no
+// object or null is refused.
+@(test)
+index_by_field_files_a_missing_key_under_null :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	rows := read_text(t, h, `[{"a":2},{"a":3,"k":"x"}]`)
+	defer query.release(h, rows)
+	obj, s := query.index_by_field(h, rows, "k")
+	testing.expect_value(t, s, query.Status.Ok)
+	testing.expect_value(t, as_json(h, obj), `{"null":{"a":2},"x":{"a":3,"k":"x"}}`)
+	query.release(h, obj)
+
+	nulls := read_text(t, h, `[{"a":2,"k":null},null]`)
+	defer query.release(h, nulls)
+	last, ls := query.index_by_field(h, nulls, "k")
+	testing.expect_value(t, ls, query.Status.Ok)
+	testing.expect_value(t, as_json(h, last), `{"null":null}`)
+	query.release(h, last)
+
+	nan := query.double_value(math.nan_f64())
+	row, _ := query.make_object(h, 1)
+	k, _ := query.text_value(h, "k")
+	_ = query.object_put(h, &row, k, nan)
+	arr, _ := query.make_array(h, 1)
+	_ = query.append_owned(h, &arr, row)
+	nan_obj, ns := query.index_by_field(h, arr, "k")
+	testing.expect_value(t, ns, query.Status.Ok)
+	testing.expect_value(t, as_json(h, nan_obj), `{"null":{"k":null}}`)
+	query.release(h, nan_obj)
+	query.release(h, arr)
+
+	bad := read_text(t, h, `[1]`)
+	defer query.release(h, bad)
+	_, bs := query.index_by_field(h, bad, "k")
+	testing.expect_value(t, bs, query.Status.Error)
+	query.clear_error(h)
 }

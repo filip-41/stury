@@ -368,7 +368,8 @@ hash_join_fields :: proc(
 }
 
 // Builds a key-indexed lookup object `{key_text: row}` (or `{key_text: [rows]}` when `group_dups`
-// is true) in a single O(N) pass over `collection`. Scalar keys use canonical text (`"1"` for `1` and `1.0`).
+// is true) in a single O(N) pass over `collection`. Scalar keys use canonical text (`"1"` for `1` and `1.0`), and a NaN
+// key is null.
 @(require_results)
 index_by :: proc(
 	h: ^Heap,
@@ -419,13 +420,17 @@ index_by :: proc(
 			return NULL, ks
 		}
 		matchable, ms := join_key_matchable(h, key)
-		if ms != .Ok || !has_key || !matchable {
+		if ms != .Ok || !has_key {
 			release(h, row)
 			release(h, key)
 			if ms != .Ok {
 				return NULL, ms
 			}
 			continue
+		}
+		if !matchable {
+			release(h, key)
+			key = NULL
 		}
 		kstr, kstatus := canonical_index_key(h, key)
 		release(h, key)
@@ -491,7 +496,7 @@ index_by :: proc(
 @(require_results)
 index_by_field :: proc(h: ^Heap, collection: Value, key_field: string, group_dups := false) -> (Value, Status) {
 	ctx := Field_Key_Ctx{field = key_field}
-	return index_by(h, collection, field_key_extractor, &ctx, group_dups)
+	return index_by(h, collection, index_field_extractor, &ctx, group_dups)
 }
 
 // Converts a scalar/value join key to canonical string form without touching `context.temp_allocator`,
@@ -548,6 +553,19 @@ Field_Key_Ctx :: struct {
 @(private = "file")
 field_key_extractor :: proc(ctx: rawptr, h: ^Heap, row: Value) -> (Value, bool, Status) {
 	return extract_object_field(h, row, (^Field_Key_Ctx)(ctx).field)
+}
+
+// The key of `row` for `index_by_field`: a missing member or a null row is null, and a row of another type is refused.
+@(private = "file")
+index_field_extractor :: proc(ctx: rawptr, h: ^Heap, row: Value) -> (key: Value, ok: bool, status: Status) {
+	#partial switch type_of(row) {
+	case .Object:
+		v := member(h, row, (^Field_Key_Ctx)(ctx).field) or_return
+		return NULL if v.kind == .Absent else v, true, .Ok
+	case .Null, .Absent:
+		return NULL, true, .Ok
+	}
+	return ABSENT, false, fail(h, .Types, .Index, row, text_borrowed((^Field_Key_Ctx)(ctx).field))
 }
 
 @(private = "file")

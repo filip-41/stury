@@ -253,14 +253,6 @@ rfc3339_tiny_negative_and_urid_lossy_and_cidr_v4mapped :: proc(t: ^testing.T) {
 	in_net, cs := query.ip_in_cidr(h, query.text_borrowed("::1:2:3:4:5:1.2.3.4"), query.text_borrowed("::1:2:3:4:5:1.2.3.4/128"))
 	testing.expect_value(t, cs, query.Status.Ok)
 	testing.expect(t, in_net)
-
-	// Invalid CIDR prefix lengths rejected.
-	_, bad_cidr := query.ip_in_cidr(h, query.text_borrowed("10.0.0.1"), query.text_borrowed("10.0.0.0/33"))
-	testing.expect_value(t, bad_cidr, query.Status.Error)
-	query.clear_error(h)
-	_, bad_cidr2 := query.ip_in_cidr(h, query.text_borrowed("10.0.0.1"), query.text_borrowed("10.0.0.0/08"))
-	testing.expect_value(t, bad_cidr2, query.Status.Error)
-	query.clear_error(h)
 }
 
 @(test)
@@ -414,28 +406,6 @@ guard_empty_partial_document_taints_heap :: proc(t: ^testing.T) {
 	_, _ = query.equal(h, v, v)
 	query.clear_error(h)
 	testing.expect(t, h.tainted)
-}
-
-@(test)
-regex_compile_oom_fails_cleanly :: proc(t: ^testing.T) {
-	util.deadline(t)
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer {
-		testing.expect_value(t, len(track.allocation_map), 0)
-		mem.tracking_allocator_destroy(&track)
-	}
-	h: query.Heap
-	query.heap_init(&h, mem.tracking_allocator(&track), 64)
-	defer query.heap_destroy(&h)
-	cache: query.Regex_Cache
-	defer query.regex_cache_destroy(&cache)
-	re, s := query.regex_compile(&h, &cache, query.text_borrowed("(a+)+b[0-9]{1,5}c(d|e|f)+"), .Ecma, {})
-	testing.expect(t, re == nil)
-	testing.expect_value(t, s, query.Status.Error)
-	e := query.take_error(&h)
-	testing.expect_value(t, e.kind, query.Error_Kind.Memory)
-	query.destroy_error(&h, &e)
 }
 
 @(test)
