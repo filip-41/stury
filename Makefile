@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test test-one test-wasm test-asan test-tsan test-deep gate bench-ab clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test test-one test-wasm test-asan test-tsan test-deep gate bench-ab clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -44,6 +44,9 @@ check:
 lint:
 	@$(RUNNER) lint $(RUNNER_FLAGS) $(P)
 	$(if $(LIST),,@$(GEN_CHECK))
+
+test-runner:
+	@PYTHONPATH=test python3 -m unittest discover -s test/tests
 
 gen:
 	@$(TOOLS) gen

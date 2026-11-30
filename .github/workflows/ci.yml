@@ -43,6 +43,7 @@ jobs:
           need-llvm-tools: "true"
       - run: PYTHONPATH=test python3 -m runner.cli lint --force
       - run: PYTHONPATH=tools python3 -m generators.cli gen --check
+      - run: PYTHONPATH=test python3 -m unittest discover -s test/tests
 
   test:
     timeout-minutes: 45

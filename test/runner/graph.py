@@ -226,6 +226,43 @@ def imports_package(root_pkg: str, wanted_pkg: str, *, root: Path = REPO_ROOT) -
     return False
 
 
+THREAD_IMPORT_PREFIXES = ("core:thread", "core:sync", "stury:host")
+THREAD_USE_RE = re.compile(r"\bRunner\b")
+
+
+def package_uses_threads(pkg: str, *, root: Path = REPO_ROOT) -> bool:
+    """Reports whether a file of `pkg` itself imports a threading package, or names a `Runner`."""
+    for odin_file in sorted((root / pkg).glob("*.odin")):
+        text = _stripped_text(odin_file)
+        if THREAD_USE_RE.search(text):
+            return True
+        for m in IMPORT_RE.finditer(text):
+            if m.group(1).startswith(THREAD_IMPORT_PREFIXES):
+                return True
+    return False
+
+
+def needs_threads(root_pkg: str, *, root: Path = REPO_ROOT) -> bool:
+    """Reports whether `root_pkg` or a `stury:` package in its import closure uses threads."""
+    seen: set[str] = set()
+    queue = [root_pkg]
+    while queue:
+        pkg = queue.pop()
+        if pkg in seen:
+            continue
+        seen.add(pkg)
+        pkg_dir = root / pkg
+        if not pkg_dir.is_dir():
+            continue
+        if package_uses_threads(pkg, root=root):
+            return True
+        for odin_file in pkg_dir.glob("*.odin"):
+            for m in IMPORT_RE.finditer(_stripped_text(odin_file)):
+                if m.group(1).startswith("stury:"):
+                    queue.append(m.group(1)[len("stury:"):])
+    return False
+
+
 def _rel_load_key(loaded: Path, root: Path) -> str:
     try:
         return f"load:{loaded.relative_to(root).as_posix()}"

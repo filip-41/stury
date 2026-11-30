@@ -17,6 +17,7 @@ from .graph import (
     discover_packages,
     hash_packages,
     imports_package,
+    needs_threads,
     target_arch,
     target_os,
 )
@@ -525,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--no-deep", action="store_true", help="Skip _in_one_mib deep stack tests")
     p_test.add_argument("--asan", action="store_true", help="Run under AddressSanitizer")
     p_test.add_argument("--tsan", action="store_true", help="Run under ThreadSanitizer")
+    p_test.add_argument("--needs-threads", action="store_true", help="Only test packages whose import closure uses threads")
     p_test.add_argument("--rounds", type=int, help="Override -define:ROUNDS=N")
     p_test.add_argument("--seed", type=int, help="Override -define:SEED=N")
 
@@ -587,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
             targets = {"host", "x86", "wasm"}
         opts = _parse_csv(args.opt, VALID_OPTS, "--opt")
         test_pkgs = _match_pkgs(pkgs.test, args.pkgs)
+        if args.needs_threads:
+            test_pkgs = tuple(p for p in test_pkgs if needs_threads(p))
         if args.asan or args.tsan:
             if targets != {"host"} and args.target != "all":
                 raise SystemExit("--asan/--tsan only support --target host")
