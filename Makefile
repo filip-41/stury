@@ -30,7 +30,8 @@ help:
 	@echo "make test-asan / test-tsan        sanitizer runs (supports P=<pkg> T=<name>)"
 	@echo "make test-deep [P=pkg]            randomized sweeps (ROUNDS=16)"
 	@echo "make gate [GATE=quick|merge|full] full merge gate (default: merge)"
-	@echo "make bench-ab PROBE=<p>           A/B probe across A (default HEAD) vs B (default worktree)"
+	@echo "make bench-ab [PROBE=<p>...]      A/B probes (default: those the change reaches) across A (default HEAD)"
+	@echo "                                  and B (default worktree), or every commit of RANGE=BASE..HEAD; TARGET=host,x86"
 	@echo "make clean                        remove build/cache/ (keeps build/bench/ and stamps)"
 	@echo "make clean-stamps                 remove build/cache/ and clear pass stamps"
 	@echo "make clean-all                    remove all of build/ (including build/bench/) and stamps"
@@ -74,9 +75,10 @@ gate:
 
 A ?= HEAD
 B ?= worktree
-PROBE ?= kernel_scan
+PROBE ?=
+TARGET ?= host
 bench-ab:
-	@$(BENCH) ab $(PROBE) --a $(A) --b $(B) $(BENCH_ARGS)
+	@$(BENCH) ab $(if $(PROBE),$(PROBE),--affected) $(if $(RANGE),--range $(RANGE),--a $(A) --b $(B)) --target $(TARGET) $(BENCH_ARGS)
 
 clean:
 	@$(RUNNER) clean

@@ -2,6 +2,7 @@ package hook_probe
 
 import "base:runtime"
 import "core:fmt"
+import "core:strings"
 import bench "bench:harness"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -243,6 +244,23 @@ bench_walk_error_decode :: proc(d: ^Probe_Data) -> u64 {
 	return sum
 }
 
+// Spells an error for parity: a fault's rules pointer differs between processes, so only its format is named.
+error_text :: proc(err: tape.Error) -> string {
+	if f, is_fault := err.(tape.Fault); is_fault {
+		return fmt.tprintf("Fault(at=%d, kind=%v, detail=%d, rules=%s)", f.at, f.kind, f.detail, f.rules.format if f.rules != nil else "nil")
+	}
+	return fmt.tprint(err)
+}
+
+parity_walk_error_decode :: proc(d: ^Probe_Data) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for r, i in d.results {
+		at, err, stopped := hook.walk_error(hook.steps_result(r, u64(i & 3)), &d.rules)
+		fmt.sbprintln(&b, at, stopped, error_text(err))
+	}
+	return strings.to_string(b)
+}
+
 bench_deepen_levels_grow :: proc(d: ^Probe_Data) -> u64 {
 	ctx := context
 	frame: [4]u64
@@ -381,7 +399,7 @@ main :: proc() {
 	bench.run_with("memory_budget_alloc_free", 0, d, bench_memory_budget_alloc_free)
 	bench.run_with("memory_budget_peered", 0, d, bench_memory_budget_peered)
 	bench.run_with("expected_key_batch", d.key_bytes * 16, d, bench_expected_key_batch)
-	bench.run_with("walk_error_decode", 0, d, bench_walk_error_decode)
+	bench.run_with("walk_error_decode", 0, d, bench_walk_error_decode, parity_walk_error_decode)
 	bench.run_with("deepen_levels_grow", 0, d, bench_deepen_levels_grow)
 	bench.run_with("piece_track_and_path", len(d.piece_src) * 32, d, bench_piece_track_and_path)
 }

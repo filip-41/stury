@@ -7,51 +7,52 @@ import k "stury:lib/base/kernel"
 
 DATA_LEN :: 64 * 1024
 
+// The buffers are slices so every length reaches the kernels at run time, as a caller's would.
 Probe_Data :: struct {
-	ascii:  [DATA_LEN]u8,
-	utf8:   [DATA_LEN]u8,
-	ws:     [DATA_LEN]u8,
+	ascii:  []u8,
+	utf8:   []u8,
+	ws:     []u8,
 	out:    [64]u8,
 	bs_bkt: k.Byte_Set,
 	bs_gen: k.Byte_Set,
 }
 
 bench_index_byte_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(k.index_byte(p.ascii[:], '\n'))
+	return u64(k.index_byte(p.ascii, '\n'))
 }
 
 bench_count_byte_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(k.count_byte(p.ascii[:], 'e'))
+	return u64(k.count_byte(p.ascii, 'e'))
 }
 
 bench_count_chars_utf8_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(k.count_chars(p.utf8[:]))
+	return u64(k.count_chars(p.utf8))
 }
 
 bench_utf8_valid_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(int(k.utf8_valid(p.utf8[:])))
+	return u64(int(k.utf8_valid(p.utf8)))
 }
 
 bench_skip_ws_64k :: proc(p: ^Probe_Data) -> u64 {
-	base := raw_data(p.ws[:])
-	end := k.skip_ws(base, base[DATA_LEN:])
+	base := raw_data(p.ws)
+	end := k.skip_ws(base, base[len(p.ws):])
 	return u64(intrinsics.ptr_sub(end, base))
 }
 
 bench_index_set_bucket_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(k.index_set(p.ascii[:], p.bs_bkt))
+	return u64(k.index_set(p.ascii, p.bs_bkt))
 }
 
 bench_index_set_general_64k :: proc(p: ^Probe_Data) -> u64 {
-	return u64(k.index_set(p.ascii[:], p.bs_gen))
+	return u64(k.index_set(p.ascii, p.bs_gen))
 }
 
 bench_compress_64k :: proc(p: ^Probe_Data) -> u64 {
 	total: u64
 	mask := u64(0x5555_5555_5555_5555)
-	base := raw_data(p.ascii[:])
+	base := raw_data(p.ascii)
 	out := raw_data(p.out[:])
-	for off := 0; off < DATA_LEN; off += 64 {
+	for off := 0; off + 64 <= len(p.ascii); off += 64 {
 		n := k.compress(k.load(base[off:]), mask, out)
 		total += u64(n) + u64(out[0])
 		mask = bits.rotate_left64(mask, 1)
@@ -61,7 +62,15 @@ bench_compress_64k :: proc(p: ^Probe_Data) -> u64 {
 
 main :: proc() {
 	d := new(Probe_Data)
-	defer free(d)
+	d.ascii = make([]u8, DATA_LEN)
+	d.utf8 = make([]u8, DATA_LEN)
+	d.ws = make([]u8, DATA_LEN)
+	defer {
+		delete(d.ascii)
+		delete(d.utf8)
+		delete(d.ws)
+		free(d)
+	}
 
 	for i in 0 ..< DATA_LEN {
 		d.ascii[i] = u8('a' + (i % 26))

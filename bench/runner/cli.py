@@ -5,267 +5,214 @@ import datetime
 import os
 import statistics
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .asm import SymDiff, compare_disassembly
-from .build import HOST_ARCH, HOST_OS, build_pair, check_committed_probes, detect_probe_package, find_odin, resolve_probe
-from .measure import CaseSummary, CounterSample, measure_counters_pair, run_ab_wall, verdict
+from .asm import code_fingerprint, compare_disassembly
+from .build import (
+    BuiltProbe, build_key, build_probe, check_committed_probes, detect_probe_package, discover_committed_probes,
+    find_odin, is_rosetta, resolve_probe,
+)
+from .measure import run_ab_wall, summarize
 from .profile import profile_probe
-from .trees import BUILD_ROOT, materialize_tree
+from .report import RunResult, Step, parity_failures, slower_cases, write_run, write_summary
+from .sides import Side, make_side, same_inputs
+from .trees import BUILD_ROOT, prepare_worktree, revs_in_range
 
 
-def _fmt_bytes(n: int) -> str:
-    if n >= 1 << 20:
-        return f"{n / (1 << 20):.2f} MiB"
-    if n >= 1 << 10:
-        return f"{n / (1 << 10):.1f} KiB"
-    return f"{n} B"
+def _probe_names(args: argparse.Namespace) -> list[str]:
+    if args.all or args.affected:
+        names = [path.name if not is_file else path.stem for _, path, is_file in discover_committed_probes()]
+        return names + [p for p in args.probes if p not in names] if args.probes else names
+    if not args.probes:
+        raise SystemExit("name a probe, or pass --all or --affected")
+    return list(args.probes)
 
 
-def _fmt_ns(ns: float) -> str:
-    if ns >= 1e6:
-        return f"{ns / 1e6:.2f} ms"
-    if ns >= 1e3:
-        return f"{ns / 1e3:.2f} us"
-    return f"{ns:.1f} ns"
+def _side_specs(args: argparse.Namespace) -> list[str]:
+    if args.range:
+        if args.a_rev or args.b_rev:
+            raise SystemExit("--range replaces --a and --b")
+        return revs_in_range(args.range)
+    return [args.a_rev or "HEAD", args.b_rev or "worktree"]
 
 
-def _pct(a: float, b: float) -> str:
-    if a == 0:
-        return "n/a"
-    return f"{((b / a) - 1.0) * 100.0:+.2f}%"
+def _build_side(args: argparse.Namespace, odin: str, side: Side, index: int, target: str, scratch: Path) -> BuiltProbe:
+    if side.cmd:
+        return BuiltProbe(side=f"s{index}", tree=None, binary=Path(side.cmd[0]), run_prefix=(), extra_args=side.cmd[1:])
+    assert side.tree is not None and side.probe_path is not None
+    defines = tuple(args.define or ())
+    key = build_key(
+        odin=odin, probe_path=side.probe_path, is_file=side.is_file, deps_digest=side.deps, target=target,
+        tier=args.tier, opt=args.opt, extra_defines=defines,
+    )
+    return build_probe(
+        odin=odin, probe_path=side.probe_path, is_file=side.is_file, side=f"s{index}", tree=side.tree,
+        target=target, tier=args.tier, opt=args.opt, extra_defines=defines, key=key, scratch_dir=scratch,
+    )
 
 
-def _render_report(
-    *,
-    probe_name: str,
-    label_a: str,
-    label_b: str,
-    target: str,
-    tier: int | None,
-    rounds: int,
-    summaries: list[CaseSummary],
-    cnt_a: CounterSample,
-    cnt_b: CounterSample,
-    asm_deltas: list[SymDiff],
-    asm_note: str | None,
-    diff_path: Path | None,
-    prof_a: dict[str, float] | None,
-    prof_b: dict[str, float] | None,
-    prof_note: str | None,
-    out_dir: Path,
-) -> str:
-    lines: list[str] = []
-    tier_s = f" (TIER={tier})" if tier is not None else ""
-    lines.append(f"# A/B Report: {probe_name}")
-    lines.append(f"- A: `{label_a}`")
-    lines.append(f"- B: `{label_b}`")
-    lines.append(f"- Target: `{target}`{tier_s} | Rounds: `{rounds}` | Artifacts: `{out_dir}`")
-    if rounds < 3:
-        lines.append("- note: fewer than 3 rounds — wall verdicts stay `noise` until >= 3 agreeing rounds")
-    lines.append("")
+def _run_one(
+    args: argparse.Namespace, odin: str, probe_name: str, target: str, specs: list[str], out_dir: Path,
+) -> RunResult:
+    probe_path, is_file = resolve_probe(probe_name)
+    probe_slug = probe_path.stem if is_file else probe_path.name
+    probe_pkg = detect_probe_package(probe_path, is_file)
+    counts_native = not is_rosetta(target)
+    run = RunResult(
+        probe=probe_slug, target=target if counts_native else "x86-rosetta", tier=args.tier, rounds=args.rounds,
+        counts_native=counts_native, peer=False, overall=None, steps=[], notes=[], out_dir=out_dir,
+    )
+    roles = ["a"] + ["b"] * (len(specs) - 1)
+    sides = [make_side(spec, probe_name, args.probe_src, role) for spec, role in zip(specs, roles)]
+    ranged = bool(args.range)
+    for s in sides:
+        if s.missing and not ranged:
+            raise SystemExit(f"{s.label} lacks {', '.join(s.missing)}, which the {probe_slug} probe needs")
+        if s.missing:
+            run.notes.append(f"`{s.label}` skipped: it lacks {', '.join(s.missing)}")
+    sides = [s for s in sides if not s.missing]
+    run.peer = any(s.cmd for s in sides)
+    if run.peer:
+        run.notes.append("another program is a side: ratios only, no verdicts")
+    if not ranged and len(sides) == 2 and sides[0].probe_digest != sides[1].probe_digest and not run.peer:
+        run.notes.append(f"probe sources differ: A builds {sides[0].probe_path}, B builds {sides[1].probe_path}")
 
-    # 1. Execution times
-    lines.append("## Execution Time (interleaved; positive B vs A = B faster)")
-    lines.append(f"{'case':28} {'A med':>10} {'B med':>10} {'B vs A':>8} {'range':>17} {'verdict':>8} {'parity':>8}")
-    lines.append("-" * 96)
-    for s in summaries:
-        med_a = statistics.median(s.ns_a)
-        med_b = statistics.median(s.ns_b)
-        med_delta, word = verdict(s.ratios)
-        lo = (min(s.ratios) - 1.0) * 100.0
-        hi = (max(s.ratios) - 1.0) * 100.0
-        extra = ""
-        if s.bytes_per_iter > 0 and s.unit == "B":
-            gb_a = s.bytes_per_iter / max(med_a, 1e-9)
-            gb_b = s.bytes_per_iter / max(med_b, 1e-9)
-            if max(gb_a, gb_b) >= 0.1:
-                extra = f"  ({gb_a:.2f} -> {gb_b:.2f} GB/s)"
+    # A range, and the probes --affected picks, skip a side that compiles the same inputs as the one before it.
+    if ranged or args.affected:
+        kept = [sides[0]]
+        for s in sides[1:]:
+            if same_inputs(kept[-1], s):
+                run.notes.append(f"`{s.label}` skipped: no change to what the probe imports")
             else:
-                extra = f"  ({gb_a * 1e3:.2f} -> {gb_b * 1e3:.2f} MB/s)"
-        elif s.bytes_per_iter > 0 and s.unit:
-            rate_a = (s.bytes_per_iter / max(med_a, 1e-9)) * 1e3
-            rate_b = (s.bytes_per_iter / max(med_b, 1e-9)) * 1e3
-            extra = f"  ({rate_a:.2f} -> {rate_b:.2f} M {s.unit}/s)"
-        lines.append(
-            f"{s.name[:28]:28} {_fmt_ns(med_a):>10} {_fmt_ns(med_b):>10} "
-            f"{med_delta * 100:+7.2f}% {lo:+7.1f}..{hi:+6.1f}% {word:>8} {s.parity:>8}{extra}"
-        )
-    lines.append("")
+                kept.append(s)
+        sides = kept
+    if len(sides) < 2:
+        run.notes.append("not run: no side changes what the probe imports")
+        return run
 
-    # 2. Counters & RSS
-    lines.append("## Instructions, Cycles, IPC & Peak RSS (positive Δ = B uses more)")
-    if target == "x86" and HOST_OS == "darwin" and HOST_ARCH == "arm64":
-        lines.append("note: under Rosetta, `/usr/bin/time -l` measures translated ARM64 + JIT instructions, not native x86")
-    lines.append(f"{'metric':20} {'A':>16} {'B':>16} {'Δ':>10}")
-    lines.append("-" * 66)
-    lines.append(f"{'peak RSS':20} {_fmt_bytes(cnt_a.peak_rss_bytes):>16} {_fmt_bytes(cnt_b.peak_rss_bytes):>16} {_pct(cnt_a.peak_rss_bytes, cnt_b.peak_rss_bytes):>10}")
-    if cnt_a.instructions is not None and cnt_b.instructions is not None:
-        lines.append(f"{'instructions':20} {cnt_a.instructions:>16,} {cnt_b.instructions:>16,} {_pct(cnt_a.instructions, cnt_b.instructions):>10}")
-    if cnt_a.cycles is not None and cnt_b.cycles is not None:
-        lines.append(f"{'cycles':20} {cnt_a.cycles:>16,} {cnt_b.cycles:>16,} {_pct(cnt_a.cycles, cnt_b.cycles):>10}")
-    if cnt_a.ipc is not None and cnt_b.ipc is not None:
-        lines.append(f"{'IPC':20} {cnt_a.ipc:>16.3f} {cnt_b.ipc:>16.3f} {_pct(cnt_a.ipc, cnt_b.ipc):>10}")
-    if cnt_a.branch_misses is not None and cnt_b.branch_misses is not None:
-        lines.append(f"{'branch misses':20} {cnt_a.branch_misses:>16,} {cnt_b.branch_misses:>16,} {_pct(cnt_a.branch_misses, cnt_b.branch_misses):>10}")
-    if cnt_a.cache_misses is not None and cnt_b.cache_misses is not None:
-        lines.append(f"{'cache misses':20} {cnt_a.cache_misses:>16,} {cnt_b.cache_misses:>16,} {_pct(cnt_a.cache_misses, cnt_b.cache_misses):>10}")
-    lines.append("")
+    builds = pool_map(lambda iv: _build_side(args, odin, iv[1], iv[0], target, out_dir), list(enumerate(sides)))
 
-    # 3. Disassembly delta
-    lines.append("## Disassembly Instruction Delta")
-    if asm_note:
-        lines.append(f"note: {asm_note}")
+    if ranged or args.affected:
+        prints = pool_map(lambda b: code_fingerprint(b.binary, probe_pkg=probe_pkg) if b.tree else None, builds)
+        kept_i = [0]
+        for i in range(1, len(builds)):
+            if prints[i] is not None and prints[i] == prints[kept_i[-1]]:
+                run.notes.append(f"`{sides[i].label}` skipped: same code and constants as `{sides[kept_i[-1]].label}`")
+            else:
+                kept_i.append(i)
+        sides = [sides[i] for i in kept_i]
+        builds = [builds[i] for i in kept_i]
+        if len(sides) < 2:
+            run.notes.append("not run: every side has the same code")
+            return run
+
+    probe_args = list(args.probe_args or ())
+    runs, iters_map = run_ab_wall(
+        builds, probe_args, rounds=args.rounds, only=args.only, min_ms=args.min_ms, control=args.control,
+    )
+
+    def step(i: int, j: int) -> Step:
+        summaries, only_a, only_b = summarize(runs[i], runs[j], iters_map, control=args.control)
+        return Step(label_a=sides[i].label, label_b=sides[j].label, summaries=summaries, only_a=only_a,
+                    only_b=only_b, subject=sides[j].subject)
+
+    run.overall = step(0, len(sides) - 1)
+    if len(sides) > 2:
+        run.steps = [step(i - 1, i) for i in range(1, len(sides))]
+
+    first, last = builds[0], builds[-1]
+    if args.no_asm:
+        run.asm_note = "asm skipped (--no-asm)"
+    elif run.peer:
+        run.asm_note = "asm skipped: a side is another program"
     else:
-        changed = [d for d in asm_deltas if d.delta != 0 or d.body_changed]
-        if not changed:
-            lines.append(f"0 instruction differences across {len(asm_deltas)} matched symbols.")
-        else:
-            lines.append(f"{'symbol':54} {'A':>7} {'B':>7} {'Δ':>7} {'%':>8}")
-            lines.append("-" * 87)
-            for d in changed[:20]:
-                tag = " (modified)" if d.delta == 0 and d.body_changed else ""
-                lines.append(f"{d.name[:54]:54} {d.insns_a:>7} {d.insns_b:>7} {d.delta:>+7} {d.pct:>+7.1f}%{tag}")
-            if len(changed) > 20:
-                lines.append(f"... ({len(changed) - 20} more changed symbols in {diff_path})")
-        if diff_path:
-            lines.append(f"disassembly saved: {out_dir / 'a.asm'}, {out_dir / 'b.asm'}, {diff_path}")
-    lines.append("")
+        run.asm_deltas, run.diff_path, note = compare_disassembly(
+            first.binary, last.binary, out_dir, sym_regex=args.sym, probe_pkg=probe_pkg,
+        )
+        run.asm_note = f"note: {note}" if note else None
 
-    # 4. Hotspot profile
-    if prof_a is not None and prof_b is not None:
-        lines.append("## Hotspot Time/Cycle Breakdown (separate profiling pass)")
-        if prof_note:
-            lines.append(f"note: {prof_note}")
-        if prof_a or prof_b:
-            all_syms = sorted(set(prof_a) | set(prof_b), key=lambda k: -max(prof_a.get(k, 0.0), prof_b.get(k, 0.0)))
-            lines.append(f"{'function':54} {'A %':>8} {'B %':>8} {'Δ pp':>8}")
-            lines.append("-" * 82)
-            for sym in all_syms[:15]:
-                pa, pb = prof_a.get(sym, 0.0), prof_b.get(sym, 0.0)
-                lines.append(f"{sym[:54]:54} {pa:>7.1f}% {pb:>7.1f}% {pb - pa:>+7.1f}%")
-        lines.append("")
+    if args.profile:
+        _profile(args, run, first, last, probe_args)
+    return run
 
-    return "\n".join(lines)
+
+def pool_map(fn, items):
+    with ThreadPoolExecutor(max_workers=min(len(items), os.cpu_count() or 2) or 1) as pool:
+        return list(pool.map(fn, items))
+
+
+def _profile(args: argparse.Namespace, run: RunResult, first: BuiltProbe, last: BuiltProbe, probe_args: list[str]) -> None:
+    summaries = run.overall.summaries if run.overall else []
+    notes: list[str] = []
+    if len(summaries) > 1 and not args.only:
+        notes.append(f"multi-case probe ({len(summaries)} cases): use --only <case> for single-case hotspots")
+    # Scale calibrated per-case iters so total profile duration ~= 1.3 * profile_seconds evenly across cases.
+    profile_iters: dict[str, int] | None = None
+    if summaries:
+        target_ns_each = (args.profile_seconds * 1.3 * 1e9) / len(summaries)
+        profile_iters = {
+            s.name: max(int(target_ns_each / max(statistics.median(s.ns_a), 1.0)), 1) for s in summaries
+        }
+    run.prof_a, note_a = profile_probe(
+        first, probe_args, run.out_dir / "profile_a.txt", only=args.only, seconds=args.profile_seconds,
+        profiler=args.profiler, case_count=len(summaries), profile_iters=profile_iters,
+    )
+    run.prof_b, note_b = profile_probe(
+        last, probe_args, run.out_dir / "profile_b.txt", only=args.only, seconds=args.profile_seconds,
+        profiler=args.profiler, case_count=len(summaries), profile_iters=profile_iters,
+    )
+    notes.extend(n for n in (note_a, note_b) if n)
+    run.prof_note = "; ".join(notes) or None
 
 
 def run_ab(args: argparse.Namespace) -> int:
     for flag, val in (
         ("--rounds", args.rounds),
         ("--min-ms", args.min_ms),
-        ("--counter-runs", args.counter_runs),
         ("--profile-seconds", args.profile_seconds),
     ):
         if val < 1:
             raise SystemExit(f"{flag} must be >= 1 (got {val})")
 
     odin = find_odin(args.odin)
-    probe_path, is_file = resolve_probe(args.probe)
-    probe_pkg = detect_probe_package(probe_path, is_file)
-    tree_a = materialize_tree(args.a)
-    tree_b = materialize_tree(args.b)
+    for line in prepare_worktree():
+        print(f"setup: {line}", file=sys.stderr)
+    probes = _probe_names(args)
+    targets = [t.strip() for t in args.target.split(",") if t.strip()]
+    for t in targets:
+        if t not in ("host", "x86"):
+            raise SystemExit(f"--target takes host and x86, got {t!r}")
+    specs = _side_specs(args)
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    probe_slug = probe_path.stem if is_file else probe_path.name
-    out_dir = Path(args.out).resolve() if args.out else (BUILD_ROOT / "runs" / f"{stamp}-{os.getpid()}-{probe_slug}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = Path(args.out).resolve() if args.out else BUILD_ROOT / "runs" / f"{stamp}-{os.getpid()}"
+    out_root.mkdir(parents=True, exist_ok=True)
+    single = len(probes) == 1 and len(targets) == 1
 
-    probe_a, probe_b = build_pair(
-        odin=odin,
-        probe_path=probe_path,
-        is_file=is_file,
-        tree_a=tree_a,
-        tree_b=tree_b,
-        out_dir=out_dir,
-        target=args.target,
-        tier=args.tier,
-        opt=args.opt,
-        extra_defines=tuple(args.define or ()),
-    )
+    results: list[RunResult] = []
+    for probe in probes:
+        for target in targets:
+            run_dir = out_root if single else out_root / f"{probe}-{target}"
+            run = _run_one(args, odin, probe, target, specs, run_dir)
+            text = write_run(run)
+            if single or not run.overall:
+                print(text)
+            results.append(run)
 
-    probe_args = list(args.probe_args or ())
+    if not single:
+        print(write_summary(results, out_root))
+        print(f"\nreports: {out_root}")
 
-    summaries, iters_map, is_structured = run_ab_wall(
-        probe_a,
-        probe_b,
-        probe_args,
-        rounds=args.rounds,
-        only=args.only,
-        min_ms=args.min_ms,
-        control=args.control,
-    )
-
-    cnt_a, cnt_b = measure_counters_pair(
-        probe_a,
-        probe_b,
-        probe_args,
-        only=args.only,
-        iters_map=iters_map if is_structured else None,
-        repeats=args.counter_runs,
-    )
-
-    asm_deltas: list[SymDiff] = []
-    diff_path: Path | None = None
-    asm_note: str | None = None
-    if not args.no_asm:
-        asm_deltas, diff_path, asm_note = compare_disassembly(
-            probe_a.binary, probe_b.binary, out_dir, sym_regex=args.sym, probe_pkg=probe_pkg,
-        )
-
-    prof_a: dict[str, float] | None = None
-    prof_b: dict[str, float] | None = None
-    prof_note: str | None = None
-    if args.profile:
-        notes: list[str] = []
-        if len(summaries) > 1 and not args.only:
-            notes.append(f"multi-case probe ({len(summaries)} cases): use --only <case> for single-case hotspots")
-        # Scale calibrated per-case iters so total profile duration ~= 1.3 * profile_seconds evenly across cases.
-        profile_iters: dict[str, int] | None = None
-        if is_structured and summaries:
-            target_ns_each = (args.profile_seconds * 1.3 * 1e9) / len(summaries)
-            profile_iters = {
-                s.name: max(int(target_ns_each / max(statistics.median(s.ns_a), 1.0)), 1)
-                for s in summaries
-            }
-        prof_a, note_a = profile_probe(
-            probe_a, probe_args, out_dir / "profile_a.txt",
-            only=args.only, seconds=args.profile_seconds, profiler=args.profiler,
-            case_count=len(summaries), profile_iters=profile_iters,
-        )
-        prof_b, note_b = profile_probe(
-            probe_b, probe_args, out_dir / "profile_b.txt",
-            only=args.only, seconds=args.profile_seconds, profiler=args.profiler,
-            case_count=len(summaries), profile_iters=profile_iters,
-        )
-        notes.extend(n for n in (note_a, note_b) if n)
-        prof_note = "; ".join(notes) or None
-
-    report = _render_report(
-        probe_name=probe_slug,
-        label_a=tree_a.label,
-        label_b=tree_b.label,
-        target=args.target,
-        tier=args.tier,
-        rounds=args.rounds,
-        summaries=summaries,
-        cnt_a=cnt_a,
-        cnt_b=cnt_b,
-        asm_deltas=asm_deltas,
-        asm_note=asm_note,
-        diff_path=diff_path,
-        prof_a=prof_a,
-        prof_b=prof_b,
-        prof_note=prof_note,
-        out_dir=out_dir,
-    )
-    (out_dir / "summary.md").write_text(report + "\n", encoding="utf-8")
-    print(report)
-
-    bad_parity = [s for s in summaries if s.parity != "ok"]
-    if bad_parity:
-        names = ", ".join(f"{s.name} ({s.parity})" for s in bad_parity)
-        print(f"ERROR: parity failure: {names}", file=sys.stderr)
+    bad = [(r, s) for r in results for s in parity_failures(r)]
+    if bad:
+        names = ", ".join(f"{r.probe}/{r.target}:{s.name} ({s.parity})" for r, s in bad)
+        print(f"ERROR: parity failure: {names} (texts in each run's parity.diff)", file=sys.stderr)
         return 2
+    slower = [f"{r.probe}/{r.target}:{n}" for r in results for n in slower_cases(r)]
+    if slower:
+        print(f"slower: {', '.join(slower)}", file=sys.stderr)
+        return 3
     return 0
 
 
@@ -298,26 +245,34 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--odin", help="Path to odin compiler (default: $ODIN or odin on PATH)")
     p_chk.add_argument("--target", action="append", help="Odin -target:<t> to check (repeatable; default: host)")
 
-    p_ab = sub.add_parser("ab", help="A/B an Odin probe across two git commits or HEAD vs worktree")
-    p_ab.add_argument("probe", help="Probe name under bench/probes/, directory, or ad-hoc .odin file")
-    p_ab.add_argument("--a", default="HEAD", help="Baseline git rev or 'worktree' (default: HEAD)")
-    p_ab.add_argument("--b", default="worktree", help="Candidate git rev or 'worktree' (default: worktree)")
+    p_ab = sub.add_parser("ab", help="A/B probes across two revisions, or every commit of a range")
+    p_ab.add_argument("probes", nargs="*", help="Probe names under bench/probes/, directories, or .odin files")
+    p_ab.add_argument("--all", action="store_true", help="Every probe under bench/probes/")
+    p_ab.add_argument("--affected", action="store_true",
+                      help="The probes whose imported library files differ between the sides, skipping same code")
+    p_ab.add_argument("--a", dest="a_rev",
+                      help="Baseline: git rev, 'worktree', a directory, 'v1' or 'cmd:PROGRAM ARGS' (default: HEAD)")
+    p_ab.add_argument("--b", dest="b_rev", help="Candidate, as --a (default: worktree)")
+    p_ab.add_argument("--range", help="BASE..HEAD: every commit, each case's move attributed to the commit that made it")
+    p_ab.add_argument("--probe-src", default="current",
+                      help="`current` (default: the checkout's probe for every side), `each` (each side's own), "
+                           "or `a=PATH,b=PATH`")
     p_ab.add_argument("--odin", help="Path to odin compiler (default: $ODIN or odin on PATH)")
-    p_ab.add_argument("--rounds", type=int, default=7, help="Interleaved A/B wall rounds (default: 7)")
+    p_ab.add_argument("--rounds", type=int, default=7, help="Interleaved wall rounds (default: 7)")
     p_ab.add_argument("--min-ms", type=int, default=40, help="Target milliseconds per calibrated case (default: 40)")
-    p_ab.add_argument("--counter-runs", type=int, default=3, help="Runs per side for insns/cycles/RSS (default: 3)")
-    p_ab.add_argument("--only", help="Substring filter for harness case names")
-    p_ab.add_argument("--target", choices=("host", "x86"), default="host", help="Compile/run target")
+    p_ab.add_argument("--only", help="Case names, comma-separated, each exact or a glob (`build_dups_*`)")
+    p_ab.add_argument("--target", default="host", help="Comma-separated targets: host, x86 (default: host)")
     p_ab.add_argument("--tier", type=int, help="Force x86 -define:TIER=<n>")
     p_ab.add_argument("--opt", choices=("none", "minimal", "speed"), default="speed")
     p_ab.add_argument("--define", action="append", help="Extra Odin -define:KEY=VAL (repeatable)")
-    p_ab.add_argument("--control", help="Optional invariant control command for load-normalized wall ratio")
+    p_ab.add_argument("--control", default="builtin",
+                      help="`builtin` (default: each case over the harness's control loop), `none`, or a command")
     p_ab.add_argument("--sym", help="Regex selecting symbols for disassembly comparison")
     p_ab.add_argument("--no-asm", action="store_true", help="Skip disassembly comparison")
     p_ab.add_argument("--profile", action="store_true", help="Run separate hotspot profiling pass")
     p_ab.add_argument("--profiler", choices=("auto", "sample", "xctrace", "perf"), default="auto")
     p_ab.add_argument("--profile-seconds", type=int, default=2, help="Sampling duration per side (default: 2)")
-    p_ab.add_argument("--out", help="Output directory for binaries, summary.md, asm, and profiles")
+    p_ab.add_argument("--out", help="Output directory for reports, asm and profiles")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" in raw_argv:

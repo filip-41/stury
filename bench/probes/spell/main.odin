@@ -23,7 +23,7 @@ Probe_Data :: struct {
 	f64_vals:    [NUM_COUNT]f64,
 	f32_vals:    [NUM_COUNT]f32,
 	i64_vals:    [NUM_COUNT]i64,
-	utf8_buf:    [UTF8_LEN]u8,
+	utf8_buf:    []u8,
 	esc_buf:     [dynamic]u8,
 	esc_offs:    [NUM_COUNT]int,
 	esc_bytes:   int,
@@ -106,7 +106,7 @@ bench_put_i64 :: proc(d: ^Probe_Data) -> u64 {
 }
 
 bench_text_scan_utf8 :: proc(d: ^Probe_Data) -> u64 {
-	bad, lax := spell.text_scan(d.utf8_buf[:], 0, u64(UTF8_LEN), false)
+	bad, lax := spell.text_scan(d.utf8_buf, 0, u64(len(d.utf8_buf)), false)
 	return u64(bad + 1) + (u64(1) if lax else u64(0))
 }
 
@@ -153,7 +153,9 @@ append_span :: proc(buf: ^[dynamic]u8, s: string) -> Span {
 
 main :: proc() {
 	d := new(Probe_Data)
+	d.utf8_buf = make([]u8, UTF8_LEN)
 	defer {
+		delete(d.utf8_buf)
 		delete(d.int_buf)
 		delete(d.flt_buf)
 		delete(d.mix_buf)

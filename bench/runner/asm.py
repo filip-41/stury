@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import hashlib
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -183,3 +184,28 @@ def compare_disassembly(
     ]
     deltas.sort(key=lambda d: (-abs(d.delta), not d.body_changed, -max(d.insns_a, d.insns_b), d.name))
     return deltas, diff_path, None
+
+
+# Sections of constant bytes that hold no addresses, so they compare across builds whatever the layout.
+_CONST_SECTIONS = ("__TEXT,__const", "__TEXT,__cstring", "__TEXT,__literal16", ".rodata")
+
+
+def code_fingerprint(binary: Path, *, probe_pkg: str | None = None) -> str | None:
+    """Hashes a probe binary's normalized code and its constant data, or None without llvm-objdump.
+
+    Two binaries with one fingerprint run the same instructions over the same constants.
+    """
+    objdump = find_llvm_tool("llvm-objdump", "OBJDUMP")
+    if not objdump:
+        return None
+    lines, counts = _disassemble_symbols(objdump, binary, include_pat=None, probe_pkg=probe_pkg)
+    h = hashlib.sha256(_format_asm(lines, counts).encode())
+    for section in _CONST_SECTIONS:
+        r = subprocess.run([objdump, "-s", f"--section={section}", str(binary)], capture_output=True, text=True)
+        if r.returncode == 0:
+            # Each dump line is `ADDR HEX... ASCII`: keep the bytes, drop the address.
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) > 1 and all(c in "0123456789abcdef" for c in parts[0]):
+                    h.update(" ".join(parts[1:5]).encode())
+    return h.hexdigest()

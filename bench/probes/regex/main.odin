@@ -1,5 +1,6 @@
 package regex_probe
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import bench "bench:harness"
@@ -179,6 +180,35 @@ must_compile :: proc(pat: string, syntax: regex.Syntax, flags: regex.Flags, allo
 	return re
 }
 
+search_text :: proc(re: ^regex.Regex, hay: string, d: ^Probe_Data) -> string {
+	ok, err := regex.search(re, hay, 0, nil, &d.scratch)
+	return fmt.tprint(ok, err.kind)
+}
+
+parity_dfa_ecma_hit :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_ecma, d.hay_hit, d)
+}
+
+parity_dfa_ecma_miss :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_ecma, d.hay_miss, d)
+}
+
+parity_counting_ecma :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_count, d.hay_count, d)
+}
+
+parity_dfa_big_table_256k :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_big, d.hay_big, d)
+}
+
+parity_dfa_wide_alphabet_256k :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_wide, d.hay_wide, d)
+}
+
+parity_dfa_many_alternatives_256k :: proc(d: ^Probe_Data) -> string {
+	return search_text(&d.re_words, d.hay_words, d)
+}
+
 main :: proc() {
 	d := new(Probe_Data)
 	mem.dynamic_arena_init(&d.arena)
@@ -289,17 +319,17 @@ main :: proc() {
 		d.small_pats[i] = strings.concatenate({"^k", strings.repeat("[a-f]", i % 5 + 1, d.alloc), "[0-9]+x?$"}, d.alloc)
 	}
 
-	bench.run_with("dfa_ecma_hit_16k", len(d.hay_hit), d, bench_dfa_ecma_hit)
-	bench.run_with("dfa_ecma_miss_16k", len(d.hay_miss), d, bench_dfa_ecma_miss)
+	bench.run_with("dfa_ecma_hit_16k", len(d.hay_hit), d, bench_dfa_ecma_hit, parity_dfa_ecma_hit)
+	bench.run_with("dfa_ecma_miss_16k", len(d.hay_miss), d, bench_dfa_ecma_miss, parity_dfa_ecma_miss)
 	bench.run_with("dfa_spans_jq_16k", len(d.hay_logs), d, bench_dfa_spans_jq)
 	bench.run_with("head_skip_set_64k", len(d.hay_skip), d, bench_head_skip_set)
 	bench.run_with("vm_captures_4k", len(d.hay_kv), d, bench_vm_captures)
 	bench.run_with("vm_backref_4k", len(d.hay_backref), d, bench_vm_backref)
-	bench.run_with("counting_ecma_4k", len(d.hay_count), d, bench_counting_ecma)
+	bench.run_with("counting_ecma_4k", len(d.hay_count), d, bench_counting_ecma, parity_counting_ecma)
 	bench.run_with("unicode_class_4k", len(d.hay_unicode), d, bench_unicode_class)
 	bench.run_with("compile_dfa_8pats", 0, d, bench_compile_dfa)
-	bench.run_with("dfa_big_table_256k", len(d.hay_big), d, bench_dfa_big_table_256k)
-	bench.run_with("dfa_wide_alphabet_256k", len(d.hay_wide), d, bench_dfa_wide_alphabet_256k)
-	bench.run_with("dfa_many_alternatives_256k", len(d.hay_words), d, bench_dfa_many_alternatives_256k)
+	bench.run_with("dfa_big_table_256k", len(d.hay_big), d, bench_dfa_big_table_256k, parity_dfa_big_table_256k)
+	bench.run_with("dfa_wide_alphabet_256k", len(d.hay_wide), d, bench_dfa_wide_alphabet_256k, parity_dfa_wide_alphabet_256k)
+	bench.run_with("dfa_many_alternatives_256k", len(d.hay_words), d, bench_dfa_many_alternatives_256k, parity_dfa_many_alternatives_256k)
 	bench.run_with("compile_dfa_64small", 0, d, bench_compile_dfa_64small)
 }

@@ -671,6 +671,22 @@ bench_read_refuse_dups_hit :: proc(d: ^Probe_Data) -> u64 {
 	return fault.at * 31 + u64(fault.kind) + 1
 }
 
+// Spells an error for parity: a fault's rules pointer differs between processes, so only its format is named.
+error_text :: proc(err: tape.Error) -> string {
+	if f, is_fault := err.(tape.Fault); is_fault {
+		return fmt.tprintf("Fault(at=%d, kind=%v, detail=%d, rules=%s)", f.at, f.kind, f.detail, f.rules.format if f.rules != nil else "nil")
+	}
+	return fmt.tprint(err)
+}
+
+parity_read_refuse_dups_hit :: proc(d: ^Probe_Data) -> string {
+	mem.arena_free_all(&d.arena)
+	g_stream = &d.refuse_hit_stream
+	out: []Log_Entry
+	err := typed.read(d.refuse_hit_stream.src[:], &out, []Log_Entry, &MOCK_FMT, "json", {dups = .Refuse}, {plan = &d.log_plan, borrow_strings = true}, mem.arena_allocator(&d.arena), typed.Refusing_Reader, walk_refusing)
+	return error_text(err)
+}
+
 bench_read_cells_tabular :: proc(d: ^Probe_Data) -> u64 {
 	mem.arena_free_all(&d.arena)
 	a := mem.arena_allocator(&d.arena)
@@ -836,6 +852,28 @@ build_marshal_entries :: proc(d: ^Probe_Data) {
 	}
 }
 
+// Builds the marshal entries and counts their marshaled bytes, so marshal throughput is reported in bytes/sec.
+marshal_setup :: proc(d: ^Probe_Data) {
+	build_marshal_entries(d)
+
+	w_probe := Fast_Out{data = d.out_buf, cursor = 0, alloc = context.allocator}
+	ref, merr := typed.marshal_direct(
+		&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &w_probe,
+		DIRECT_SLOP, .None, false, true, false,
+		fo_buf_state, fo_sync_cursor, fo_grow, fo_has_err,
+		fo_put_null, fo_put_bool, fo_put_i64, fo_put_f64, fo_put_rare,
+		fo_put_str_inline, fo_put_str_sync,
+		fo_open, fo_close, fo_sep, fo_key_lead, fo_key_after,
+		fo_fast_key, fo_member_key,
+		fo_noop_prep, fo_noop_unprep, fo_noop_order,
+		fo_make_sort_key, fo_sort_key_less, fo_put_sort_key,
+		context.allocator,
+	)
+	d.out_buf = w_probe.data
+	assert(ref == .None && merr == nil && w_probe.cursor > 0)
+	d.marshal_bytes = w_probe.cursor
+}
+
 main :: proc() {
 	d := new(Probe_Data)
 	defer {
@@ -862,36 +900,30 @@ main :: proc() {
 	d.tab_plan, var_err = typed.plan_make([]Tabular_Row, "csv", {}, context.allocator)
 	assert(var_err == nil)
 
-	build_log_stream(&d.text_stream, LOG_COUNT)
-	build_log_stream(&d.refuse_stream, REFUSE_COUNT)
-	build_log_stream(&d.dups_first_stream, REFUSE_COUNT, with_dups = true)
-	build_log_stream(&d.refuse_hit_stream, REFUSE_COUNT, late_dup_only = true)
-	build_tabular_stream(&d.tabular)
-	build_marshal_entries(d)
-
-	// Compute exact marshaled byte count once so marshal throughput is reported in bytes/sec.
-	w_probe := Fast_Out{data = d.out_buf, cursor = 0, alloc = context.allocator}
-	ref, merr := typed.marshal_direct(
-		&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &w_probe,
-		DIRECT_SLOP, .None, false, true, false,
-		fo_buf_state, fo_sync_cursor, fo_grow, fo_has_err,
-		fo_put_null, fo_put_bool, fo_put_i64, fo_put_f64, fo_put_rare,
-		fo_put_str_inline, fo_put_str_sync,
-		fo_open, fo_close, fo_sep, fo_key_lead, fo_key_after,
-		fo_fast_key, fo_member_key,
-		fo_noop_prep, fo_noop_unprep, fo_noop_order,
-		fo_make_sort_key, fo_sort_key_less, fo_put_sort_key,
-		context.allocator,
-	)
-	d.out_buf = w_probe.data
-	assert(ref == .None && merr == nil && w_probe.cursor > 0)
-	d.marshal_bytes = w_probe.cursor
+	if bench.selected("read_text_struct_slice") {
+		build_log_stream(&d.text_stream, LOG_COUNT)
+	}
+	if bench.selected("read_refuse_dups") {
+		build_log_stream(&d.refuse_stream, REFUSE_COUNT)
+	}
+	if bench.selected("read_dups_first") {
+		build_log_stream(&d.dups_first_stream, REFUSE_COUNT, with_dups = true)
+	}
+	if bench.selected("read_refuse_dups_hit") {
+		build_log_stream(&d.refuse_hit_stream, REFUSE_COUNT, late_dup_only = true)
+	}
+	if bench.selected("read_cells_tabular") {
+		build_tabular_stream(&d.tabular)
+	}
+	if bench.selected("marshal_tokens", "marshal_direct_compact", "marshal_direct_sorted") {
+		marshal_setup(d)
+	}
 
 	bench.run_with("plan_make_struct", 0, d, bench_plan_make_struct)
 	bench.run_with("read_text_struct_slice", len(d.text_stream.src), d, bench_read_text_struct_slice)
 	bench.run_with("read_refuse_dups", len(d.refuse_stream.src), d, bench_read_refuse_dups)
 	bench.run_with("read_dups_first", len(d.dups_first_stream.src), d, bench_read_dups_first)
-	bench.run_with("read_refuse_dups_hit", len(d.refuse_hit_stream.src), d, bench_read_refuse_dups_hit)
+	bench.run_with("read_refuse_dups_hit", len(d.refuse_hit_stream.src), d, bench_read_refuse_dups_hit, parity_read_refuse_dups_hit)
 	bench.run_with("read_cells_tabular", len(d.tabular.src), d, bench_read_cells_tabular)
 	bench.run_with("marshal_tokens", d.marshal_bytes, d, bench_marshal_tokens)
 	bench.run_with("marshal_direct_compact", d.marshal_bytes, d, bench_marshal_direct_compact)

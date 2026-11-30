@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .trees import BENCH_ROOT, REPO_ROOT, SourceTree
+from .trees import BENCH_ROOT, BUILD_ROOT, REPO_ROOT, SourceTree
+
+BINS_DIR = BUILD_ROOT / "bins"
 
 VET_FLAGS: tuple[str, ...] = (
     "-vet-unused-variables",
@@ -40,9 +44,16 @@ PKG_DECL_RE = re.compile(r"^\s*package\s+([A-Za-z_]\w*)", re.MULTILINE)
 @dataclasses.dataclass(frozen=True)
 class BuiltProbe:
     side: str
-    tree: SourceTree
+    tree: SourceTree | None  # None for another program
     binary: Path
     run_prefix: tuple[str, ...]
+    cached: bool = False
+    extra_args: tuple[str, ...] = ()  # a peer command's own arguments
+
+
+def is_rosetta(target: str) -> bool:
+    """Reports whether `target` runs translated on this host, where counters count the translation."""
+    return target == "x86" and HOST_OS == "darwin" and HOST_ARCH == "arm64"
 
 
 def find_odin(override: str | None = None) -> str:
@@ -73,17 +84,23 @@ def find_llvm_tool(name: str, env_var: str) -> str | None:
 
 
 def resolve_probe(probe_arg: str) -> tuple[Path, bool]:
-    """Resolves a probe name (`kernel_scan`), directory, or single `.odin` file. Returns `(path, is_file)`."""
-    p = Path(probe_arg)
-    if p.is_file():
-        return p.resolve(), True
-    if p.is_dir():
-        return p.resolve(), False
-    named = BENCH_ROOT / "probes" / probe_arg
-    if named.is_dir():
-        return named.resolve(), False
-    if named.with_suffix(".odin").is_file():
-        return named.with_suffix(".odin").resolve(), True
+    """Resolves a probe name (`kernel_scan`), directory, or single `.odin` file. Returns `(path, is_file)`.
+
+    A bare name (no `/`, no `.odin`) is looked up under `bench/probes/` only, so a directory of the same name in the
+    caller's cwd (`build`) is never taken for it.
+    """
+    if "/" not in probe_arg and not probe_arg.endswith(".odin"):
+        named = BENCH_ROOT / "probes" / probe_arg
+        if named.is_dir():
+            return named.resolve(), False
+        if named.with_suffix(".odin").is_file():
+            return named.with_suffix(".odin").resolve(), True
+    else:
+        p = Path(probe_arg)
+        if p.is_file():
+            return p.resolve(), True
+        if p.is_dir():
+            return p.resolve(), False
     raise SystemExit(f"probe not found: {probe_arg!r} (pass a .odin file, dir, or name under bench/probes/)")
 
 
@@ -99,6 +116,37 @@ def detect_probe_package(probe_path: Path, is_file: bool) -> str | None:
     return None
 
 
+def _sources_digest(paths: list[Path]) -> str:
+    h = hashlib.sha256()
+    for f in paths:
+        h.update(f.name.encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+def probe_sources(probe_path: Path, is_file: bool) -> list[Path]:
+    return [probe_path] if is_file else sorted(probe_path.glob("*.odin"))
+
+
+def build_key(
+    *, odin: str, probe_path: Path, is_file: bool, deps_digest: str | None, target: str, tier: int | None, opt: str,
+    extra_defines: tuple[str, ...],
+) -> str | None:
+    """The cache key of one probe binary, or None when the tree has no digest (a directory, not cached)."""
+    if deps_digest is None:
+        return None
+    odin_path = Path(odin).resolve()
+    h = hashlib.sha256()
+    for part in (
+        deps_digest,
+        _sources_digest(probe_sources(probe_path, is_file)),
+        _sources_digest(sorted((BENCH_ROOT / "harness").glob("*.odin"))),
+        target, str(tier), opt, ",".join(extra_defines),
+        str(odin_path), str(odin_path.stat().st_mtime_ns),
+    ):
+        h.update(part.encode() + b"\0")
+    return h.hexdigest()[:24]
+
+
 def build_probe(
     *,
     odin: str,
@@ -106,14 +154,17 @@ def build_probe(
     is_file: bool,
     side: str,
     tree: SourceTree,
-    out_dir: Path,
     target: str,
     tier: int | None,
     opt: str,
     extra_defines: tuple[str, ...],
+    key: str | None,
+    scratch_dir: Path,
 ) -> BuiltProbe:
+    """Builds one probe against `tree`, or reuses the binary cached under `key`."""
+    out_dir = BINS_DIR / key if key else scratch_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = out_dir / f"probe_{side}{EXE_SUFFIX}"
+    bin_path = out_dir / (f"probe{EXE_SUFFIX}" if key else f"probe_{side}{EXE_SUFFIX}")
 
     odin_target: str | None = None
     run_prefix: tuple[str, ...] = ()
@@ -128,16 +179,23 @@ def build_probe(
             run_prefix = ("arch", "-x86_64")
         else:
             raise SystemExit(f"--target x86 is unsupported on host {HOST_OS}/{HOST_ARCH}")
+    if key and bin_path.is_file():
+        return BuiltProbe(side=side, tree=tree, binary=bin_path, run_prefix=run_prefix, cached=True)
 
+    # Odin writes its objects beside the output, so each build gets a directory of its own.
+    tmp_dir = out_dir / f".tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    tmp_dir.mkdir()
+    tmp_bin = tmp_dir / f"probe{EXE_SUFFIX}"
     cmd = [
         odin,
         "build",
         str(probe_path),
+        # The shipped optimisation without `-debug`, which would set `ODIN_DEBUG` and compile debug-only checks into
+        # the measured code. The symbol table stays, so asm and profiles still name every procedure.
         f"-o:{opt}",
-        "-debug",
         f"-collection:stury={tree.path}",
         f"-collection:bench={BENCH_ROOT}",
-        f"-out:{bin_path}",
+        f"-out:{tmp_bin}",
     ]
     if is_file:
         cmd.append("-file")
@@ -148,35 +206,14 @@ def build_probe(
     for d in extra_defines:
         cmd.append(f"-define:{d}")
 
-    r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit(f"build failed for {side} ({tree.label}):\n{r.stdout}{r.stderr}")
-    return BuiltProbe(side=side, tree=tree, binary=bin_path, run_prefix=run_prefix)
-
-
-def build_pair(
-    *,
-    odin: str,
-    probe_path: Path,
-    is_file: bool,
-    tree_a: SourceTree,
-    tree_b: SourceTree,
-    out_dir: Path,
-    target: str,
-    tier: int | None,
-    opt: str,
-    extra_defines: tuple[str, ...],
-) -> tuple[BuiltProbe, BuiltProbe]:
-    def _one(args: tuple[str, SourceTree]) -> BuiltProbe:
-        s, tr = args
-        return build_probe(
-            odin=odin, probe_path=probe_path, is_file=is_file, side=s, tree=tr,
-            out_dir=out_dir, target=target, tier=tier, opt=opt, extra_defines=extra_defines,
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        a, b = list(pool.map(_one, [("a", tree_a), ("b", tree_b)]))
-    return a, b
+    try:
+        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"build failed for {side} ({tree.label}):\n{r.stdout}{r.stderr}")
+        os.replace(tmp_bin, bin_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return BuiltProbe(side=side, tree=tree, binary=bin_path, run_prefix=run_prefix, cached=False)
 
 
 def discover_committed_probes() -> list[tuple[str, Path, bool]]:

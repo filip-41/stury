@@ -558,6 +558,50 @@ bench_build_dups_refuse_hit :: proc(d: ^Probe_Data) -> u64 {
 	return fault.at * 31 + u64(fault.kind) + 1
 }
 
+// Spells an error for parity: a fault's rules pointer differs between processes, so only its format is named.
+error_text :: proc(err: tape.Error) -> string {
+	if f, is_fault := err.(tape.Fault); is_fault {
+		return fmt.tprintf("Fault(at=%d, kind=%v, detail=%d, rules=%s)", f.at, f.kind, f.detail, f.rules.format if f.rules != nil else "nil")
+	}
+	return fmt.tprint(err)
+}
+
+parity_build_dups_refuse_hit :: proc(d: ^Probe_Data) -> string {
+	g_stream = &d.dups_hit_stream
+	doc, err := build.read_build(d.dups_hit_stream.src[:], &MOCK_FMT, &MOCK_RULES, {dups = .Refuse}, context.allocator, mock_bound, walk_builder, build.builder_finish_dups)
+	if err == nil {
+		tape.destroy(&doc)
+	}
+	return error_text(err)
+}
+
+parity_build_facts :: proc(d: ^Probe_Data) -> string {
+	g_stream = &d.facts_stream
+	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, no_finish)
+	if err != nil {
+		return error_text(err)
+	}
+	defer tape.destroy(&doc)
+	kinds := make([]tape.Fact_Kind, len(doc.facts), context.temp_allocator)
+	for f, i in doc.facts {
+		kinds[i] = f.kind
+	}
+	return fmt.tprint(len(doc.nodes), kinds)
+}
+
+parity_find_key_late :: proc(d: ^Probe_Data) -> string {
+	g_stream = &d.find_late_stream
+	ans, err := build.read_find(d.find_late_stream.src[:], d.find_late_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
+	return fmt.tprint(ans, error_text(err))
+}
+
+parity_find_ring_neg :: proc(d: ^Probe_Data) -> string {
+	g_stream = &d.find_ring_stream
+	a1, e1 := build.read_find(d.find_ring_stream.src[:], d.find_neg_idx_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
+	a2, e2 := build.read_find(d.find_ring_stream.src[:], d.find_neg_slc_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
+	return fmt.tprint(a1, error_text(e1), a2, error_text(e2))
+}
+
 bench_find_key_late :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.find_late_stream
 	ans, err := build.read_find(d.find_late_stream.src[:], d.find_late_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
@@ -974,6 +1018,111 @@ put_steps :: proc(store: []tape.Step, at: ^int, steps: ..tape.Step) -> []tape.St
 	return store[lo:at^]
 }
 
+// Wide + nested 0-dup document for `builder_dups`, plus real-duplicate streams (`.Last` and `.Refuse` hit).
+dups_setup :: proc(d: ^Probe_Data) {
+	build_dups_stream(&d.dups_stream)
+	build_dups_stream(&d.dups_real_stream, with_dups = true)
+	build_dups_stream(&d.dups_hit_stream, late_dup_only = true)
+	g_stream = &d.dups_stream
+	dups_err: tape.Error
+	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	if dups_err != nil {
+		probe_fail("build probe: dups setup failed: %v", dups_err)
+	}
+}
+
+// ~1K-object late-key stream.
+find_late_setup :: proc(d: ^Probe_Data) {
+	build_find_late_stream(&d.find_late_stream)
+	d.find_late_path = {tape.Name("entry_1023"), tape.Name("late_price")}
+}
+
+// 512-object array stream with negative Index and Slice paths.
+find_ring_setup :: proc(d: ^Probe_Data) {
+	build_ring_stream(&d.find_ring_stream)
+	d.find_neg_idx_path = {tape.Index(-3), tape.Name("price")}
+	d.find_neg_slc_path = {tape.Slice{lo = -4, hi = i32(-1)}}
+}
+
+// Single-path scan stream (`.items[].price`).
+scan_single_setup :: proc(d: ^Probe_Data) {
+	build_items_stream(&d.scan_single_stream, SCAN_ITEMS)
+	d.scan_single_steps = {tape.Name("items"), tape.All{}, tape.Name("price")}
+	single_paths := [1][]tape.Step{d.scan_single_steps[:]}
+	dem_err: runtime.Allocator_Error
+	d.scan_single_demand, dem_err = tape.demand_of(single_paths[:], allocator = context.allocator)
+	if dem_err != nil {
+		probe_fail("build probe: scan_single_demand setup failed: %v", dem_err)
+	}
+}
+
+// Multi-path scan stream (4 paths incl. Slice{0, 8} and missing key).
+scan_multi_setup :: proc(d: ^Probe_Data) {
+	dem_err: runtime.Allocator_Error
+	build_items_stream(&d.scan_multi_stream, MULTI_ITEMS)
+	ma := 0
+	multi_paths := [4][]tape.Step{
+		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.All{}, tape.Name("price")),
+		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.All{}, tape.Name("promo")),
+		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.Slice{lo = 0, hi = i32(8)}, tape.Name("meta")),
+		put_steps(d.scan_multi_store[:], &ma, tape.Name("meta"), tape.Name("total")),
+	}
+	d.scan_multi_demand, dem_err = tape.demand_of(multi_paths[:], allocator = context.allocator)
+	if dem_err != nil {
+		probe_fail("build probe: scan_multi_demand setup failed: %v", dem_err)
+	}
+}
+
+// 4-column tabular stream selecting 2 columns via `.Columns` replay.
+columns_setup :: proc(d: ^Probe_Data) {
+	dem_err: runtime.Allocator_Error
+	build_tabular_stream(&d.tabular)
+	ta := 0
+	tab_paths := [2][]tape.Step{
+		put_steps(d.tab_store[:], &ta, tape.All{}, tape.Name("host")),
+		put_steps(d.tab_store[:], &ta, tape.All{}, tape.Name("latency")),
+	}
+	d.tab_demand, dem_err = tape.demand_of(tab_paths[:], allocator = context.allocator)
+	if dem_err != nil {
+		probe_fail("build probe: tab_demand setup failed: %v", dem_err)
+	}
+}
+
+// Nested built document for `query` with Descend + multi-path lookup.
+query_setup :: proc(d: ^Probe_Data) {
+	dem_err: runtime.Allocator_Error
+	build_query_stream(&d.query_stream)
+	g_stream = &d.query_stream
+	q_err: tape.Error
+	d.query_doc, q_err = build.read_build(d.query_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	if q_err != nil {
+		probe_fail("build probe: query_doc setup failed: %v", q_err)
+	}
+	qa := 0
+	query_paths := [4][]tape.Step{
+		put_steps(d.query_store[:], &qa, tape.Descend{}, tape.Name("error")),
+		put_steps(d.query_store[:], &qa, tape.Descend{}, tape.Name("score")),
+		put_steps(d.query_store[:], &qa, tape.Name("depts"), tape.All{}, tape.Name("name")),
+		put_steps(d.query_store[:], &qa, tape.Name("depts"), tape.Slice{lo = 0, hi = i32(8)}, tape.Name("teams"), tape.All{}, tape.Name("lead")),
+	}
+	d.query_demand, dem_err = tape.demand_of(query_paths[:], allocator = context.allocator)
+	if dem_err != nil {
+		probe_fail("build probe: query_demand setup failed: %v", dem_err)
+	}
+}
+
+// Mixed 0-match, 1-match, and large records for `records_scan`.
+records_setup :: proc(d: ^Probe_Data) {
+	dem_err: runtime.Allocator_Error
+	build_mixed_records(&d.rec_stream, d.rec_slices[:])
+	d.rec_steps = {tape.Name("items"), tape.All{}, tape.Name("price")}
+	rec_paths := [1][]tape.Step{d.rec_steps[:]}
+	d.rec_demand, dem_err = tape.demand_of(rec_paths[:], allocator = context.allocator)
+	if dem_err != nil {
+		probe_fail("build probe: rec_demand setup failed: %v", dem_err)
+	}
+}
+
 main :: proc() {
 	d := new(Probe_Data)
 	defer {
@@ -1000,102 +1149,44 @@ main :: proc() {
 		free(d)
 	}
 
-	// 1. ~16K-node nested array-of-objects stream.
-	build_dom_stream(&d.dom_stream)
-	build_facts_stream(&d.facts_stream)
-
-	// 2. Wide + nested 0-dup document for `builder_dups`, plus real-duplicate streams (`.Last` and `.Refuse` hit).
-	build_dups_stream(&d.dups_stream)
-	build_dups_stream(&d.dups_real_stream, with_dups = true)
-	build_dups_stream(&d.dups_hit_stream, late_dup_only = true)
-	g_stream = &d.dups_stream
-	dups_err: tape.Error
-	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
-	if dups_err != nil {
-		probe_fail("build probe: dups setup failed: %v", dups_err)
+	if bench.selected("build_dom_objects") {
+		build_dom_stream(&d.dom_stream)
 	}
-
-	// 3. ~1K-object late-key stream.
-	build_find_late_stream(&d.find_late_stream)
-	d.find_late_path = {tape.Name("entry_1023"), tape.Name("late_price")}
-
-	// 4. 512-object array stream with negative Index and Slice paths.
-	build_ring_stream(&d.find_ring_stream)
-	d.find_neg_idx_path = {tape.Index(-3), tape.Name("price")}
-	d.find_neg_slc_path = {tape.Slice{lo = -4, hi = i32(-1)}}
-
-	// 5. Single-path scan stream (`.items[].price`).
-	build_items_stream(&d.scan_single_stream, SCAN_ITEMS)
-	d.scan_single_steps = {tape.Name("items"), tape.All{}, tape.Name("price")}
-	single_paths := [1][]tape.Step{d.scan_single_steps[:]}
-	dem_err: runtime.Allocator_Error
-	d.scan_single_demand, dem_err = tape.demand_of(single_paths[:], allocator = context.allocator)
-	if dem_err != nil {
-		probe_fail("build probe: scan_single_demand setup failed: %v", dem_err)
+	if bench.selected("build_facts") {
+		build_facts_stream(&d.facts_stream)
 	}
-
-	// 6. Multi-path scan stream (4 paths incl. Slice{0, 8} and missing key).
-	build_items_stream(&d.scan_multi_stream, MULTI_ITEMS)
-	ma := 0
-	multi_paths := [4][]tape.Step{
-		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.All{}, tape.Name("price")),
-		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.All{}, tape.Name("promo")),
-		put_steps(d.scan_multi_store[:], &ma, tape.Name("items"), tape.Slice{lo = 0, hi = i32(8)}, tape.Name("meta")),
-		put_steps(d.scan_multi_store[:], &ma, tape.Name("meta"), tape.Name("total")),
+	if bench.selected("build_dups_refuse", "build_dups_last", "build_dups_refuse_hit") {
+		dups_setup(d)
 	}
-	d.scan_multi_demand, dem_err = tape.demand_of(multi_paths[:], allocator = context.allocator)
-	if dem_err != nil {
-		probe_fail("build probe: scan_multi_demand setup failed: %v", dem_err)
+	if bench.selected("find_key_late") {
+		find_late_setup(d)
 	}
-
-	// 7. 4-column tabular stream selecting 2 columns via `.Columns` replay.
-	build_tabular_stream(&d.tabular)
-	ta := 0
-	tab_paths := [2][]tape.Step{
-		put_steps(d.tab_store[:], &ta, tape.All{}, tape.Name("host")),
-		put_steps(d.tab_store[:], &ta, tape.All{}, tape.Name("latency")),
+	if bench.selected("find_ring_neg") {
+		find_ring_setup(d)
 	}
-	d.tab_demand, dem_err = tape.demand_of(tab_paths[:], allocator = context.allocator)
-	if dem_err != nil {
-		probe_fail("build probe: tab_demand setup failed: %v", dem_err)
+	if bench.selected("scan_single_path") {
+		scan_single_setup(d)
 	}
-
-	// 8. Nested built document for `query` with Descend + multi-path lookup.
-	build_query_stream(&d.query_stream)
-	g_stream = &d.query_stream
-	q_err: tape.Error
-	d.query_doc, q_err = build.read_build(d.query_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
-	if q_err != nil {
-		probe_fail("build probe: query_doc setup failed: %v", q_err)
+	if bench.selected("scan_multi_path") {
+		scan_multi_setup(d)
 	}
-	qa := 0
-	query_paths := [4][]tape.Step{
-		put_steps(d.query_store[:], &qa, tape.Descend{}, tape.Name("error")),
-		put_steps(d.query_store[:], &qa, tape.Descend{}, tape.Name("score")),
-		put_steps(d.query_store[:], &qa, tape.Name("depts"), tape.All{}, tape.Name("name")),
-		put_steps(d.query_store[:], &qa, tape.Name("depts"), tape.Slice{lo = 0, hi = i32(8)}, tape.Name("teams"), tape.All{}, tape.Name("lead")),
+	if bench.selected("scan_columns_replay") {
+		columns_setup(d)
 	}
-	d.query_demand, dem_err = tape.demand_of(query_paths[:], allocator = context.allocator)
-	if dem_err != nil {
-		probe_fail("build probe: query_demand setup failed: %v", dem_err)
+	if bench.selected("query_multi_descend") {
+		query_setup(d)
 	}
-
-	// 9. Mixed 0-match, 1-match, and large records for `records_scan`.
-	build_mixed_records(&d.rec_stream, d.rec_slices[:])
-	d.rec_steps = {tape.Name("items"), tape.All{}, tape.Name("price")}
-	rec_paths := [1][]tape.Step{d.rec_steps[:]}
-	d.rec_demand, dem_err = tape.demand_of(rec_paths[:], allocator = context.allocator)
-	if dem_err != nil {
-		probe_fail("build probe: rec_demand setup failed: %v", dem_err)
+	if bench.selected("records_scan_mixed") {
+		records_setup(d)
 	}
 
 	bench.run_with("build_dom_objects", len(d.dom_stream.src), d, bench_build_dom_objects)
-	bench.run_with("build_facts", len(d.facts_stream.src), d, bench_build_facts)
+	bench.run_with("build_facts", len(d.facts_stream.src), d, bench_build_facts, parity_build_facts)
 	bench.run_with("build_dups_refuse", len(d.dups_stream.src), d, bench_build_dups_refuse)
 	bench.run_with("build_dups_last", len(d.dups_real_stream.src), d, bench_build_dups_last)
-	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit)
-	bench.run_with("find_key_late", len(d.find_late_stream.src), d, bench_find_key_late)
-	bench.run_with("find_ring_neg", len(d.find_ring_stream.src) * 2, d, bench_find_ring_neg)
+	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit, parity_build_dups_refuse_hit)
+	bench.run_with("find_key_late", len(d.find_late_stream.src), d, bench_find_key_late, parity_find_key_late)
+	bench.run_with("find_ring_neg", len(d.find_ring_stream.src) * 2, d, bench_find_ring_neg, parity_find_ring_neg)
 	bench.run_with("scan_single_path", len(d.scan_single_stream.src), d, bench_scan_single_path)
 	bench.run_with("scan_multi_path", len(d.scan_multi_stream.src), d, bench_scan_multi_path)
 	bench.run_with("scan_columns_replay", len(d.tabular.src), d, bench_scan_columns_replay)
