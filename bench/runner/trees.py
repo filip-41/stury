@@ -26,8 +26,8 @@ def _main_checkout() -> Path:
 MAIN_CHECKOUT = _main_checkout()
 BUILD_ROOT = MAIN_CHECKOUT / "build" / "bench"
 TREES_DIR = BUILD_ROOT / "trees"
-# What a probe build reads from a revision: the library and the probes.
-TREE_PATHS = ("lib", "bench")
+# What a probe build reads from a revision: the library, the probes and the mock formats probes share with tests.
+TREE_PATHS = ("lib", "bench", "test/mock")
 LOAD_RE = re.compile(r'#load\(\s*"([^"]+)"')
 
 

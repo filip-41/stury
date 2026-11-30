@@ -30,7 +30,7 @@ Spec :: enum u8 {
 // a runner counts the blocks of its parts.
 Options :: tape.Options
 
-CAPS :: tape.Caps{.Rewalk, .Binary}
+CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {

@@ -824,10 +824,12 @@ decimals_normalize_compare_write_and_multiple_of :: proc(t: ^testing.T) {
 // 4. leaf.odin: merged, leaf_of, kept_leaf, judge_number, judge_string, enum_has, operand_text
 // ---------------------------------------------------------------------------
 
+// `refusals` counts the runs a failed allocation turned into a keyword refusal.
 @(private = "file")
 Leaf_Sweep :: struct {
-	node: ^rules.Node,
-	edge: rules.Rules,
+	node:     ^rules.Node,
+	edge:     rules.Rules,
+	refusals: int,
 }
 
 @(private = "file")
@@ -836,7 +838,8 @@ leaf_sweep_arena :: proc(data: rawptr, backing: runtime.Allocator) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, backing, backing)
 	defer mem.dynamic_arena_destroy(&arena)
-	_, _ = rules.leaf_of(s.node, s.edge, mem.dynamic_arena_allocator(&arena), nil, backing)
+	_, refused, _ := rules.leaf_of(s.node, s.edge, mem.dynamic_arena_allocator(&arena), nil, backing)
+	if refused != "" { s.refusals += 1 }
 }
 
 @(private = "file")
@@ -845,7 +848,8 @@ leaf_sweep_scratch :: proc(data: rawptr, scratch: runtime.Allocator) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	_, _ = rules.leaf_of(s.node, s.edge, mem.dynamic_arena_allocator(&arena), nil, scratch)
+	_, refused, _ := rules.leaf_of(s.node, s.edge, mem.dynamic_arena_allocator(&arena), nil, scratch)
+	if refused != "" { s.refusals += 1 }
 }
 
 @(test)
@@ -895,26 +899,26 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	// leaf_of refuses NaN/+Inf/-Inf const & enum, container const/enum, multipleOf <= 0, invalid regex
 	for bad_val in ([?]rules.Value{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
 		nc := rules.Node{kinds = rules.EVERY_KIND, const_of = bad_val, array = -1, object = -1}
-		_, rc := rules.leaf_of(&nc, {})
+		_, rc, _ := rules.leaf_of(&nc, {})
 		testing.expect_value(t, rc, "const")
 	}
 	enum_nan := [2]rules.Value{i64(1), math.nan_f64()}
 	n_enan := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = enum_nan[:], array = -1, object = -1}
-	_, r_enan := rules.leaf_of(&n_enan, {})
+	_, r_enan, _ := rules.leaf_of(&n_enan, {})
 	testing.expect_value(t, r_enan, "enum")
 
 	obj_a := [1]rules.Member_Value{{key = "a", value = i64(1)}}
 	enum_mix := [2]rules.Value{i64(1), rules.Value(obj_a[:])}
 	n_cobj := rules.Node{kinds = rules.EVERY_KIND, const_of = rules.Value(obj_a[:]), has_enum = true, enum_of = enum_mix[:], array = -1, object = -1}
-	_, r_cobj := rules.leaf_of(&n_cobj, {})
+	_, r_cobj, _ := rules.leaf_of(&n_cobj, {})
 	testing.expect_value(t, r_cobj, "const")
 	n_eobj := rules.Node{kinds = rules.EVERY_KIND, const_of = i64(1), has_enum = true, enum_of = enum_mix[:], array = -1, object = -1}
-	_, r_eobj := rules.leaf_of(&n_eobj, {})
+	_, r_eobj, _ := rules.leaf_of(&n_eobj, {})
 	testing.expect_value(t, r_eobj, "enum")
 
 	for bad_mul in ([?]string{"0", "-5", "bad"}) {
 		nm := rules.Node{kinds = {.Number}, rules = {multiple_of = bad_mul}, array = -1, object = -1}
-		_, rm := rules.leaf_of(&nm, {})
+		_, rm, _ := rules.leaf_of(&nm, {})
 		testing.expect_value(t, rm, "multipleOf")
 	}
 
@@ -925,14 +929,14 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	alloc := mem.dynamic_arena_allocator(&arena)
 
 	triv_node := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1}
-	triv_leaf, triv_ref := rules.leaf_of(&triv_node, {}, alloc)
+	triv_leaf, triv_ref, _ := rules.leaf_of(&triv_node, {}, alloc)
 	testing.expect(t, triv_ref == "" && rules.trivial(&triv_leaf) && triv_leaf.fast)
 
 	min_s := strings.clone("0.5")
 	max_s := strings.clone("10.25")
 	mul_s := strings.clone("0.25")
 	bound_node := rules.Node{kinds = {.Number}, rules = {minimum = min_s, maximum = max_s, multiple_of = mul_s}, array = -1, object = -1}
-	bleaf, bref := rules.leaf_of(&bound_node, {}, alloc)
+	bleaf, bref, _ := rules.leaf_of(&bound_node, {}, alloc)
 	delete(min_s)
 	delete(max_s)
 	delete(mul_s)
@@ -949,7 +953,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 		array  = -1,
 		object = -1,
 	}
-	fleaf, fref := rules.leaf_of(&fast_node, {}, alloc)
+	fleaf, fref, _ := rules.leaf_of(&fast_node, {}, alloc)
 	testing.expect(t, fref == "" && fleaf.fast)
 	testing.expect_value(t, rules.judge_number(&fleaf, "15", i64(15)), rules.Failures{})
 	testing.expect(t, .Below_Minimum in rules.judge_number(&fleaf, "10", i64(10)))
@@ -961,7 +965,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	for divisor in divisors {
 		for with_minimum in ([2]bool{false, true}) {
 			node := rules.Node{kinds = {.Integer}, rules = {multiple_of = divisor, minimum = "-9223372036854775808" if with_minimum else ""}, array = -1, object = -1}
-			leaf, refused := rules.leaf_of(&node, {}, alloc)
+			leaf, refused, _ := rules.leaf_of(&node, {}, alloc)
 			testing.expect_value(t, refused, "")
 			for v in values {
 				text := fmt.tprintf("%d", v)
@@ -975,7 +979,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	}
 	for w in wholes {
 		node := rules.Node{kinds = {.Integer}, rules = {multiple_of = w.divisor}, array = -1, object = -1}
-		leaf, _ := rules.leaf_of(&node, {}, alloc)
+		leaf, _, _ := rules.leaf_of(&node, {}, alloc)
 		fails := rules.judge_number(&leaf, fmt.tprintf("%d", w.value), w.value)
 		testing.expectf(t, (.Not_Multiple not_in fails) == w.multiple, "%d multipleOf %s: %v", w.value, w.divisor, fails)
 	}
@@ -991,7 +995,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	ot2 := rules.operand_text(&bleaf, .Above_Maximum, false, alloc)
 	testing.expect_value(t, ot2, "at most 10.25")
 	multi_k_node := rules.Node{kinds = {.Null, .Bool, .Number, .Integer, .String}, rules = {min_length = 1, max_length = u64(3), min_items = 2, max_members = u64(1)}, array = -1, object = -1}
-	mk_leaf, _ := rules.leaf_of(&multi_k_node, {}, alloc)
+	mk_leaf, _, _ := rules.leaf_of(&multi_k_node, {}, alloc)
 	testing.expect_value(t, rules.operand_text(&mk_leaf, .Wrong_Kind, false, alloc), "null, boolean, number or string")
 	testing.expect_value(t, rules.operand_text(&mk_leaf, .Too_Short, false, alloc), "at least 1 character")
 	testing.expect_value(t, rules.operand_text(&mk_leaf, .Too_Long, false, alloc), "at most 3 characters")
@@ -1007,10 +1011,10 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 		array  = -1,
 		object = -1,
 	}
-	sleaf, sref := rules.leaf_of(&snode, {}, alloc, &progs)
+	sleaf, sref, _ := rules.leaf_of(&snode, {}, alloc, &progs)
 	testing.expect_value(t, sref, "")
 	// Second compile hits Programs cache
-	sleaf2, sref2 := rules.leaf_of(&snode, {}, alloc, &progs)
+	sleaf2, sref2, _ := rules.leaf_of(&snode, {}, alloc, &progs)
 	testing.expect(t, sref2 == "" && sleaf2.pattern == sleaf.pattern)
 
 	scratch, serr := regex.scratch_make(context.allocator)
@@ -1027,13 +1031,13 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	testing.expect(t, .No_Match in fails && rerr.kind == .None)
 	// Multi-byte UTF-8 counts Unicode code points (4 chars, not 5 bytes)
 	utf_node := rules.Node{kinds = {.String}, rules = {min_length = 4, max_length = u64(4)}, array = -1, object = -1}
-	utf_leaf, _ := rules.leaf_of(&utf_node, {}, alloc)
+	utf_leaf, _, _ := rules.leaf_of(&utf_node, {}, alloc)
 	fails, _ = rules.judge_string(&utf_leaf, "café", &scratch)
 	testing.expect_value(t, fails, rules.Failures{})
 
 	// .Regex format: invalid syntax returns .Bad_Format; failing format_scratch returns .No_Memory
 	rnode := rules.Node{kinds = {.String}, rules = {format = "regex", assert_format = true}, array = -1, object = -1}
-	rleaf, rref := rules.leaf_of(&rnode, {}, alloc)
+	rleaf, rref, _ := rules.leaf_of(&rnode, {}, alloc)
 	testing.expect_value(t, rref, "")
 	rf_ok, _ := rules.judge_string(&rleaf, `^[a-z]+$`, &scratch)
 	testing.expect_value(t, rf_ok, rules.Failures{})
@@ -1048,7 +1052,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	long_n := strings.concatenate({"1", strings.repeat("0", 70, context.temp_allocator)}, context.temp_allocator)
 	vals := [6]rules.Value{long_s, true, false, rules.Null{}, i64(100), rules.Number_Text{long_n}}
 	enode := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = vals[:], array = -1, object = -1}
-	eleaf, eref := rules.leaf_of(&enode, {}, alloc)
+	eleaf, eref, _ := rules.leaf_of(&enode, {}, alloc)
 	testing.expect_value(t, eref, "")
 	testing.expect(t, rules.enum_has(&eleaf, .String, long_s, mem.nil_allocator()))
 	testing.expect(t, !rules.enum_has(&eleaf, .String, "nope", mem.nil_allocator()))
@@ -1064,10 +1068,10 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	// Combined const + enum (matching vs disjoint)
 	sc_vals := [2]rules.Value{i64(1), i64(2)}
 	n_cm := rules.Node{kinds = rules.EVERY_KIND, const_of = i64(1), has_enum = true, enum_of = sc_vals[:], array = -1, object = -1}
-	lcm, rcm := rules.leaf_of(&n_cm, {}, alloc)
+	lcm, rcm, _ := rules.leaf_of(&n_cm, {}, alloc)
 	testing.expect(t, rcm == "" && lcm.constant && rules.enum_has(&lcm, .Number, "1") && !rules.enum_has(&lcm, .Number, "2"))
 	n_cd := rules.Node{kinds = rules.EVERY_KIND, const_of = i64(9), has_enum = true, enum_of = sc_vals[:], array = -1, object = -1}
-	lcd, rcd := rules.leaf_of(&n_cd, {}, alloc)
+	lcd, rcd, _ := rules.leaf_of(&n_cd, {}, alloc)
 	testing.expect(t, rcd == "" && !lcd.constant && lcd.plain == {} && !rules.enum_has(&lcd, .Number, "9"))
 
 	// OOM sweeps on leaf_of (both arena backing and scratch)
@@ -1085,6 +1089,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	testing.expectf(t, sw_la.bad == 0 && sw_la.refused > 0, "leaf_of arena OOM sweep: %v", sw_la)
 	sw_ls := util.sweep_failures(leaf_sweep_scratch, &ls)
 	testing.expectf(t, sw_ls.bad == 0 && sw_ls.refused > 0, "leaf_of scratch OOM sweep: %v", sw_ls)
+	testing.expectf(t, ls.refusals == 0, "leaf_of refused a keyword for a failed allocation %d times", ls.refusals)
 	free_all(context.temp_allocator)
 }
 
@@ -1390,4 +1395,30 @@ idna_context_bidi_and_uri_iri_template :: proc(t: ^testing.T) {
 	u_empty_q := rules.uri_split("http://a/b?")
 	testing.expect(t, u_empty_q.has_query && u_empty_q.query == "" && !u_empty_q.has_fragment)
 	free_all(context.temp_allocator)
+}
+
+// A leaf's pattern searches through its automaton unless the caller asks for none, so a step budget the backtracker
+// runs out of still gets an answer.
+@(test)
+test_leaf_pattern_judges_through_an_automaton :: proc(t: ^testing.T) {
+	util.deadline(t)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	alloc := mem.dynamic_arena_allocator(&arena)
+	scratch, serr := regex.scratch_make(context.allocator)
+	testing.expect_value(t, serr.kind, regex.Error_Kind.None)
+	defer regex.scratch_destroy(&scratch)
+	node := rules.Node{kinds = {.String}, rules = {pattern = `^(ab|cd)+$`}, array = -1, object = -1}
+	leaf, refused, _ := rules.leaf_of(&node, {}, alloc)
+	testing.expect_value(t, refused, "")
+	testing.expect(t, leaf.pattern != nil && leaf.pattern.dfa != nil)
+	fails, rerr := rules.judge_string(&leaf, "abcdabcdab", &scratch, steps = 1)
+	testing.expect(t, fails == {} && rerr.kind == .None)
+	fails, rerr = rules.judge_string(&leaf, "abcdabcdax", &scratch, steps = 1)
+	testing.expect(t, fails == {.No_Match} && rerr.kind == .None)
+	bare, _, _ := rules.leaf_of(&node, {}, alloc, automaton = false)
+	testing.expect(t, bare.pattern != nil && bare.pattern.dfa == nil)
+	fails, _ = rules.judge_string(&bare, "abcdabcdab", &scratch, steps = 1)
+	testing.expect_value(t, fails, rules.Failures{.Pattern_Undecided})
 }

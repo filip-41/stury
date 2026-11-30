@@ -29,7 +29,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.To
 check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
 	if opts.dups == .All {
 		refused := tape.Error(tape.Bad_Option{"dups"})
-		return {valid = false, err = {kind = .Bad_Option, keyword = "dups", walk_err = refused}, walk_err = refused}
+		return {valid = false, err = {kind = .Bad_Option, keyword = "dups", walk_err = refused}}
 	}
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {

@@ -22,24 +22,22 @@ Check_Error :: struct {
 	walk_err:          tape.Error,
 }
 
-// Collects every validation failure of a check inside an owned `mem.Dynamic_Arena`.
+// Collects every validation failure of a check. Entry strings and steps live in `arena` and die with `sink_clear` or
+// `sink_destroy`. A zero `Sink` takes the checker's allocator on first use. A copied `Sink` shares the arena, so only
+// one copy is destroyed.
 Sink :: struct {
 	entries:     [dynamic]Check_Error,
-	base:        string,
 	allocator:   runtime.Allocator,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	oom:         bool,
 }
 
-Sink_Mark :: struct {
-	count: int,
-}
-
+// With a sink, `err` is the sink's first entry after ordering and lives in the sink's arena. Without one, `err` is the
+// first failure in walk order and its strings live in `arena`, which `result_destroy` frees.
 Result :: struct {
 	valid:     bool,
 	err:       Check_Error,
-	walk_err:  tape.Error,
 	allocator: runtime.Allocator,
 	arena:     ^mem.Dynamic_Arena,
 }
@@ -49,14 +47,17 @@ Compile_Error :: struct {
 	keyword: string,
 }
 
+// `dups` and `budget` as in `tape.Options`. `scratch` holds what a check frees before it returns. With a sink, a failed
+// `oneOf` or `anyOf` is one entry at its keyword, and `arm_errors` adds the errors of each of its failed arms.
 Options :: struct {
-	dups:    tape.Duplicates,
-	budget:  tape.Budget,
-	scratch: runtime.Allocator,
+	dups:       tape.Duplicates,
+	arm_errors: bool,
+	budget:     tape.Budget,
+	scratch:    runtime.Allocator,
 }
 
-sink_init :: proc(s: ^Sink, allocator := context.allocator, base := "") {
-	s^ = {base = base, allocator = allocator}
+sink_init :: proc(s: ^Sink, allocator := context.allocator) {
+	s^ = {allocator = allocator}
 	s.entries.allocator = allocator
 	mem.dynamic_arena_init(&s.arena, allocator, allocator)
 	s.arena_ready = true
@@ -89,12 +90,10 @@ sink_ensure :: proc(s: ^Sink, fallback: runtime.Allocator) -> runtime.Allocator 
 	return mem.dynamic_arena_allocator(&s.arena)
 }
 
-sink_mark :: proc "contextless" (s: ^Sink) -> Sink_Mark {
-	return {count = len(s.entries)} if s != nil else {}
-}
-
-sink_restore :: proc "contextless" (s: ^Sink, mark: Sink_Mark) {
-	if s != nil && mark.count < len(s.entries) { (^runtime.Raw_Dynamic_Array)(&s.entries).len = mark.count }
+// Drops the entries past the first `count`, keeping their strings in the arena, without a context.
+@(private)
+sink_restore :: proc "contextless" (s: ^Sink, count: int) {
+	if s != nil && count < len(s.entries) { (^runtime.Raw_Dynamic_Array)(&s.entries).len = count }
 }
 
 result_destroy :: proc(r: ^Result) {
@@ -133,7 +132,10 @@ format_pointer :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> (str
 				}
 			}
 		case tape.Index:
-			strings.write_int(&b, int(v))
+			if _, werr := strings.write_int(&b, int(v)); werr != nil {
+				strings.builder_destroy(&b)
+				return "", werr
+			}
 		}
 	}
 	return strings.to_string(b), nil
@@ -184,7 +186,7 @@ keyword_of_kind :: proc "contextless" (kind: Error_Kind, l: ^rules.Leaf, members
 @(private)
 order_entries :: proc(sink: ^Sink, from: int) {
 	if sink == nil || len(sink.entries) - from <= 1 { return }
-	slice.sort_by(sink.entries[from:], proc(a, b: Check_Error) -> bool {
+	slice.stable_sort_by(sink.entries[from:], proc(a, b: Check_Error) -> bool {
 		if a.at != b.at { return a.at < b.at }
 		if c := strings.compare(a.instance_location, b.instance_location); c != 0 { return c < 0 }
 		if c := strings.compare(a.keyword_location, b.keyword_location); c != 0 { return c < 0 }

@@ -530,8 +530,8 @@ check_bytes_schema :: proc(
 	}
 	defer engine.check_result_destroy(&res)
 
-	if res.walk_err != nil {
-		return fail_walk(res.walk_err, display, src, sp, rec_no, qw, stderr_w, alloc, place_src, place_off)
+	if res.err.walk_err != nil {
+		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, stderr_w, alloc, place_src, place_off)
 	}
 	if res.valid {
 		if o.report == .Basic {

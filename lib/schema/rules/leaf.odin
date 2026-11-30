@@ -57,8 +57,10 @@ when size_of(int) == 8 {
 
 Programs :: map[string]^regex.Regex
 
+// The program of `expression`, compiled once per `programs`. With no `automaton`, a caller that searches many texts
+// builds it with `regex.build_automaton`.
 @(require_results)
-program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.Allocator, scratch := context.allocator) -> (re: ^regex.Regex, err: regex.Error) {
+program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.Allocator, scratch := context.allocator, automaton := true) -> (re: ^regex.Regex, err: regex.Error) {
 	if programs != nil {
 		if kept, seen := programs[expression]; seen { return kept, {} }
 	}
@@ -66,7 +68,7 @@ program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.A
 	if re, allocated = new(regex.Regex, allocator); allocated != nil {
 		return nil, {.Memory, "out of memory"}
 	}
-	if re^, err = regex.compile(expression, .Ecma, {}, allocator, scratch); err.kind != .None {
+	if re^, err = regex.compile(expression, .Ecma, {}, allocator, scratch, automaton = automaton); err.kind != .None {
 		free(re, allocator)
 		return nil, err
 	}
@@ -139,110 +141,101 @@ kind_mask :: proc "contextless" (k: Value_Kind) -> Kinds {
 	return {}
 }
 
+// `err` is set when an allocation failed, `refused` names the keyword the leaf cannot judge.
 @(require_results)
-leaf_of :: proc(n: ^Node, edge: Rules, allocator := context.allocator, programs: ^Programs = nil, scratch := context.allocator) -> (l: Leaf, refused: string) {
+leaf_of :: proc(n: ^Node, edge: Rules, allocator := context.allocator, programs: ^Programs = nil, scratch := context.allocator, automaton := true) -> (l: Leaf, refused: string, err: runtime.Allocator_Error) {
 	r, clash := merged(n, edge)
-	if clash != "" { return {}, clash }
-	l, refused = kept_leaf(r, n.kinds, allocator, programs, scratch)
+	if clash != "" { return {}, clash, nil }
+	l, refused, err = kept_leaf(r, n.kinds, allocator, programs, scratch, automaton)
 	l.integer_spelled = n.integer_spelled
 	l.has_enum, l.constant = n.const_of != nil || n.has_enum, n.const_of != nil
 	l.fast &&= !l.has_enum
-	if !l.has_enum || refused != "" { return }
+	if !l.has_enum || refused != "" || err != nil { return }
 	if c, has := n.const_of.?; has {
-		if ck := value_kind(c); ck == .Object || ck == .Array { return l, "const" }
+		if ck := value_kind(c); ck == .Object || ck == .Array { return l, "const", nil }
 	}
 	if n.has_enum {
 		for v in n.enum_of {
-			if vk := value_kind(v); vk == .Object || vk == .Array { return l, "enum" }
+			if vk := value_kind(v); vk == .Object || vk == .Array { return l, "enum", nil }
 		}
 	}
 	if c, has := n.const_of.?; has {
 		ck := value_kind(c)
-		ckey, cok := operand_key(c, ck, allocator, scratch)
-		if !cok { return l, "const" }
+		ckey, cst := operand_key(c, ck, allocator, scratch)
+		if cst != .Ok { return l, refusal(cst, "const") }
 		if n.has_enum {
-			matched, ok := operand_in(ckey, ck, n.enum_of, scratch)
-			if !ok {
+			matched, st := operand_in(ckey, ck, n.enum_of, scratch)
+			if st != .Ok || !matched {
 				delete(ckey, allocator)
-				return l, "enum"
-			}
-			if !matched {
-				delete(ckey, allocator)
+				if st != .Ok { return l, refusal(st, "enum") }
 				l.constant = false
 				l.plain = {}
 				return
 			}
 		}
-		keys, kerr := make([dynamic]string, 0, 1, allocator)
-		if kerr != nil || cap(keys) < 1 {
+		keys, kerr := make([]string, 1, allocator)
+		if kerr != nil {
 			delete(ckey, allocator)
-			return l, "const"
+			return l, "", .Out_Of_Memory
 		}
-		if _, aerr := append(&keys, ckey); aerr != nil {
-			delete(ckey, allocator)
-			delete(keys)
-			return l, "const"
-		}
-		l.enum_keys, l.plain = keys[:], l.kinds & kind_mask(ck)
+		keys[0] = ckey
+		l.enum_keys, l.plain = keys, l.kinds & kind_mask(ck)
 		return
 	}
-	keys, kerr := make([dynamic]string, 0, len(n.enum_of), allocator)
-	if kerr != nil || cap(keys) < len(n.enum_of) { return l, "enum" }
+	keys, kerr := make([]string, len(n.enum_of), allocator)
+	if kerr != nil { return l, "", .Out_Of_Memory }
 	held: Kinds
-	for v in n.enum_of {
+	for v, i in n.enum_of {
 		k := value_kind(v)
 		held += kind_mask(k)
-		okey, ok := operand_key(v, k, allocator, scratch)
-		if !ok {
-			for s in keys { delete(s, allocator) }
-			delete(keys)
-			return l, "enum"
-		}
-		if _, aerr := append(&keys, okey); aerr != nil {
-			delete(okey, allocator)
-			for s in keys { delete(s, allocator) }
-			delete(keys)
-			return l, "enum"
+		st: Read_Status
+		if keys[i], st = operand_key(v, k, allocator, scratch); st != .Ok {
+			for s in keys[:i] { delete(s, allocator) }
+			delete(keys, allocator)
+			return l, refusal(st, "enum")
 		}
 	}
-	l.enum_keys, l.plain = keys[:], l.kinds & held
+	l.enum_keys, l.plain = keys, l.kinds & held
 	enum_sort(l.enum_keys)
 	return
 }
 
-@(private = "file", require_results)
-operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched, ok: bool) {
-	for v in operands {
-		if vk := value_kind(v); vk == k {
-			other, ook := operand_key(v, vk, scratch, scratch)
-			if !ook { return false, false }
-			same := other == want
-			delete(other, scratch)
-			if same { return true, true }
-		}
-	}
-	return false, true
+@(private = "file")
+refusal :: proc "contextless" (st: Read_Status, keyword: string) -> (string, runtime.Allocator_Error) {
+	if st == .Out_Of_Memory { return "", .Out_Of_Memory }
+	return keyword, nil
 }
 
 @(private = "file", require_results)
-kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs: ^Programs, scratch: runtime.Allocator) -> (l: Leaf, refused: string) {
-	parse_bound :: proc(text: string, excl: bool, kw, ex_kw: string, allocator: runtime.Allocator) -> (Bound, string) {
-		if text == "" { return {}, "" }
-		bad_kw := ex_kw if excl else kw
-		if !valid_decimal_text(text) { return {}, bad_kw }
-		cloned, err := strings.clone(text, allocator)
-		if err != nil { return {}, bad_kw }
-		return bound_of(cloned, excl), ""
+operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runtime.Allocator) -> (matched: bool, st: Read_Status) {
+	for v in operands {
+		if vk := value_kind(v); vk == k {
+			other: string
+			if other, st = operand_key(v, vk, scratch, scratch); st != .Ok { return }
+			same := other == want
+			delete(other, scratch)
+			if same { return true, .Ok }
+		}
+	}
+	return false, .Ok
+}
+
+@(private = "file", require_results)
+kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs: ^Programs, scratch: runtime.Allocator, automaton: bool) -> (l: Leaf, refused: string, err: runtime.Allocator_Error) {
+	parse_bound :: proc(text: string, excl: bool, kw, ex_kw: string, allocator: runtime.Allocator) -> (b: Bound, refused: string, err: runtime.Allocator_Error) {
+		if text == "" { return {}, "", nil }
+		if !valid_decimal_text(text) { return {}, ex_kw if excl else kw, nil }
+		cloned := strings.clone(text, allocator) or_return
+		return bound_of(cloned, excl), "", nil
 	}
 	l.kinds, l.plain = kinds, kinds
-	if l.minimum, refused = parse_bound(r.minimum, r.exclusive_minimum, "minimum", "exclusiveMinimum", allocator); refused != "" { return }
-	if l.maximum, refused = parse_bound(r.maximum, r.exclusive_maximum, "maximum", "exclusiveMaximum", allocator); refused != "" { return }
+	if l.minimum, refused, err = parse_bound(r.minimum, r.exclusive_minimum, "minimum", "exclusiveMinimum", allocator); refused != "" || err != nil { return }
+	if l.maximum, refused, err = parse_bound(r.maximum, r.exclusive_maximum, "maximum", "exclusiveMaximum", allocator); refused != "" || err != nil { return }
 	if r.multiple_of != "" {
-		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf" }
+		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf", nil }
 		check_d := decimal_of(r.multiple_of)
-		if check_d.head == "" || check_d.neg || !divisor_judged(check_d) { return l, "multipleOf" }
-		cloned, err := strings.clone(r.multiple_of, allocator)
-		if err != nil { return l, "multipleOf" }
+		if check_d.head == "" || check_d.neg || !divisor_judged(check_d) { return l, "multipleOf", nil }
+		cloned := strings.clone(r.multiple_of, allocator) or_return
 		l.multiple_of = {exact = decimal_of(cloned), set = true}
 		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
 	}
@@ -252,8 +245,9 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 	l.min_members, l.max_members = r.min_members, r.max_members.? or_else max(u64)
 	if r.assert_format && !r.format_foreign { l.formats = {format_of(r.format)} - {.None} }
 	if r.pattern != "" {
-		err: regex.Error
-		if l.pattern, err = program_of(programs, r.pattern, allocator, scratch); err.kind != .None { return l, "pattern" }
+		rerr: regex.Error
+		if l.pattern, rerr = program_of(programs, r.pattern, allocator, scratch, automaton); rerr.kind == .Memory { return l, "", .Out_Of_Memory }
+		if rerr.kind != .None { return l, "pattern", nil }
 	}
 	return
 }
@@ -301,8 +295,17 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 	return
 }
 
+// The failures of `l` for a container of kind `want`, before its members are counted. A leaf's `enum` holds only
+// scalars, so no container is a member.
 @(require_results)
-judge_count :: #force_inline proc "contextless" (n, low, high: u64) -> (fails: Failures) {
+judge_container :: #force_inline proc "contextless" (l: ^Leaf, want: Kind) -> (fails: Failures) {
+	if want not_in l.kinds { fails += {.Wrong_Kind} }
+	if l.has_enum { fails += {.Not_A_Member} }
+	return
+}
+
+@(require_results)
+judge_count ::#force_inline proc "contextless" (n, low, high: u64) -> (fails: Failures) {
 	if n < low { fails += {.Too_Few} }
 	if n > high { fails += {.Too_Many} }
 	return
@@ -486,17 +489,24 @@ key_order :: proc(a, b: string) -> slice.Ordering {
 }
 
 @(private = "file", require_results)
-operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, bool) {
+operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocator) -> (string, Read_Status) {
 	buf: [128]u8 = ---
-	text, owned, ok := "", false, true
+	text: string
+	held: []u8
+	owned := false
+	status := Read_Status.Ok
 	#partial switch k {
-	case .String: text, owned, ok = value_string(v, buf[:], scratch)
-	case .Number: text, owned, ok = value_number_text(v, buf[:], scratch)
+	case .String: text, held, status = string_text_ex(v, buf[:], scratch)
+	case .Number:
+		number: Number_Status
+		text, owned, number = number_text_ex(v, buf[:], scratch)
+		status = .Ok if number == .Ok else (.Out_Of_Memory if number == .Out_Of_Memory else .Undecodable)
 	case .True, .False, .Null:
-	case: return "", false
+	case: return "", .Undecodable
 	}
 	defer if owned { delete(text, scratch) }
-	if !ok { return "", false }
+	defer delete(held, scratch)
+	if status != .Ok { return "", status }
 	need := 1
 	#partial switch k {
 	case .String: need = 1 + len(text)
@@ -507,11 +517,11 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 	b, berr := strings.builder_make(0, need, allocator)
 	if berr != nil || cap(b.buf) < need {
 		strings.builder_destroy(&b)
-		return "", false
+		return "", .Out_Of_Memory
 	}
 	if !enum_key(&b, value_to_tape_kind(k), text) {
 		strings.builder_destroy(&b)
-		return "", false
+		return "", .Undecodable
 	}
-	return strings.to_string(b), true
+	return strings.to_string(b), .Ok
 }

@@ -21,6 +21,9 @@ Cap :: enum u8 {
 	Binary,
 	// Plain unflagged `.Number` tokens (`t.spelling & NUMBER_KIND == 0`) are already valid RFC 8259 JSON numbers.
 	Json_Numbers,
+	// A value's bytes, cut out of the input, walk alone as a whole input with the same tokens, so a reader may re-walk
+	// a held value from its slice. Formats whose values lean on context outside their own bytes omit this.
+	Walks_Alone,
 }
 
 Caps :: bit_set[Cap; u32]

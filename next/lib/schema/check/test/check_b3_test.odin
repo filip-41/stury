@@ -909,7 +909,7 @@ wave_b3_single_pass_errors_and_repeated_keys_test :: proc(t: ^testing.T) {
 		sink: check.Sink
 		check.sink_init(&sink)
 		defer check.sink_destroy(&sink)
-		r := json.check(transmute([]u8)strings.to_string(big_prefix), &c.plan, .Json, {budget = {memory = 4096}}, &sink)
+		r := json.check(transmute([]u8)strings.to_string(big_prefix), &c.plan, .Json, {arm_errors = true, budget = {memory = 4096}}, &sink)
 		defer check.result_destroy(&r)
 		testing.expect(t, !r.valid)
 		testing.expect(t, r.err.kind != .Exceeded)
@@ -1187,9 +1187,9 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 			defer check.sink_destroy(&sd)
 			defer check.sink_destroy(&ss)
 
-			r_doc := check.check_document(&doc, &c2.plan, {}, &sd)
+			r_doc := check.check_document(&doc, &c2.plan, {arm_errors = true}, &sd)
 			defer check.result_destroy(&r_doc)
-			r_stream := json.check(src, &c2.plan, .Json, {}, &ss)
+			r_stream := json.check(src, &c2.plan, .Json, {arm_errors = true}, &ss)
 			defer check.result_destroy(&r_stream)
 
 			testing.expect(t, !r_doc.valid && !r_stream.valid)
@@ -1297,7 +1297,7 @@ wave_b3_neon_regressions_test :: proc(t: ^testing.T) {
 		// Node budget: `{"wrap": {"bad": 1}}` takes 6 tokens before `replay_stream_factored`; `nodes = 8` allows Pass 1 through `}` of `wrap`
 		// and then exceeds `nodes = 8` inside `replay_stream_factored` (would silently pass budget if `sub.budget.nodes = 0`)!
 		check.sink_clear(&sink)
-		r_over_nodes := json.check(transmute([]u8)string(`{"wrap": {"bad": 1}}`), &c.plan, .Json, {budget = {nodes = 8}}, &sink)
+		r_over_nodes := json.check(transmute([]u8)string(`{"wrap": {"bad": 1}}`), &c.plan, .Json, {arm_errors = true, budget = {nodes = 8}}, &sink)
 		defer check.result_destroy(&r_over_nodes)
 		testing.expect(t, !r_over_nodes.valid)
 		testing.expect_value(t, r_over_nodes.err.kind, check.Error_Kind.Exceeded)

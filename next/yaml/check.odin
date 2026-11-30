@@ -24,7 +24,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Ya
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> schema_check.Result {
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, format = yaml_opts, scratch = opts.scratch}
 	if e := tape.options_refused(&FORMATS[S], walk_opts); e != nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = e}, walk_err = e}
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = e}}
 	}
 	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {

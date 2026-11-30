@@ -74,3 +74,33 @@ sweep_failures :: proc(read: proc(data: rawptr, a: runtime.Allocator), data: raw
 	}
 	return
 }
+
+// An allocator over `backing` that moves every block it resizes and fills each block it leaves or frees with
+// `POISON` before freeing it (a backing with no free keeps it), so a pointer kept across a growth reads garbage.
+Poisoning :: struct {
+	backing: runtime.Allocator,
+}
+
+POISON :: 0xA5
+
+poisoning_allocator :: proc(p: ^Poisoning) -> runtime.Allocator {
+	return {poisoning_proc, p}
+}
+
+@(private = "file")
+poisoning_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	p := (^Poisoning)(data)
+	#partial switch mode {
+	case .Resize, .Resize_Non_Zeroed:
+		if old_memory == nil || size == 0 { break }
+		out, err := p.backing.procedure(p.backing.data, .Alloc if mode == .Resize else .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
+		if err != nil { return nil, err }
+		mem.copy(raw_data(out), old_memory, min(size, old_size))
+		mem.set(old_memory, POISON, old_size)
+		p.backing.procedure(p.backing.data, .Free, 0, 0, old_memory, old_size, loc)
+		return out, nil
+	case .Free:
+		if old_memory != nil { mem.set(old_memory, POISON, old_size) }
+	}
+	return p.backing.procedure(p.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}

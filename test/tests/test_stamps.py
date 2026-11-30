@@ -52,6 +52,15 @@ class StampStoreTest(unittest.TestCase):
         self.assertFalse(store.is_fresh(JOB, keys[-1]))
         self.assertFalse(store.is_fresh("test:old", KEY_A))
 
+    def test_prune_survives_a_stamp_another_run_removed(self) -> None:
+        store = self.store()
+        store.mark_passed(JOB, KEY_A, 1.0)
+        store.mark_passed(JOB, KEY_B, 1.0)
+        (store.dir / store._stamp_name(JOB, KEY_A)).unlink()
+        store.prune()
+        self.assertFalse(store.is_fresh(JOB, KEY_A))
+        self.assertTrue(store.is_fresh(JOB, KEY_B))
+
     def test_clear_removes_every_stamp(self) -> None:
         store = self.store()
         store.mark_passed(JOB, KEY_A, 1.0)

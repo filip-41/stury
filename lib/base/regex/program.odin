@@ -138,6 +138,8 @@ Inst :: struct {
 // A compiled pattern, which `search` runs.
 Regex :: struct {
 	dfa:             ^Dfa, // the automaton that answers a search that reads no bounds, or nil (dfa.odin)
+	// Whether the automaton has been built or found not to run, by `compile` or by `build_automaton`.
+	automaton_tried: bool,
 	// under ECMA, the counted repeats a search that reads no bounds follows in one pass, or nil (counting.odin)
 	counting:        ^Counting,
 	// what Oniguruma's optimizer would have the search skip by, kept apart since a Regex is copied

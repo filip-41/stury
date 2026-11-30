@@ -357,10 +357,10 @@ run_check_plan :: proc(
 	res := check.check_document(sub_doc, plan, {dups = dups, budget = budget, scratch = scratch}, &chk_sink if use_sink else nil, scratch)
 	defer check.result_destroy(&res)
 	if res.valid { return true }
-	if res.walk_err != nil {
-		if exc, is_exc := res.walk_err.(tape.Exceeded); is_exc { if exceeded != nil { exceeded^ = exc }; return false }
-		if _, is_oom := res.walk_err.(runtime.Allocator_Error); is_oom { oom^ = true; return false }
-		if walk_err_out != nil { walk_err_out^ = res.walk_err; return false }
+	if res.err.walk_err != nil {
+		if exc, is_exc := res.err.walk_err.(tape.Exceeded); is_exc { if exceeded != nil { exceeded^ = exc }; return false }
+		if _, is_oom := res.err.walk_err.(runtime.Allocator_Error); is_oom { oom^ = true; return false }
+		if walk_err_out != nil { walk_err_out^ = res.err.walk_err; return false }
 	}
 	if res.err.kind == .No_Memory || chk_sink.oom { oom^ = true; return false }
 	if res.err.kind == .Exceeded { if exceeded != nil { exceeded^ = {at = res.err.at, kind = .Steps} }; return false }

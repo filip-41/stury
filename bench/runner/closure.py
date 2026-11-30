@@ -1,4 +1,5 @@
-"""What a probe's binary depends on: the `stury:lib/...` packages it reaches through imports, and their files."""
+"""What a probe's binary depends on: the `stury:lib/...` and `stury:test/mock` packages it reaches through imports, and
+their files."""
 
 from __future__ import annotations
 
@@ -9,7 +10,8 @@ from pathlib import Path
 
 from .trees import REPO_ROOT, SourceTree
 
-IMPORT_RE = re.compile(r'^\s*import\s+(?:\w+\s+)?"stury:(lib/[^"]+)"', re.MULTILINE)
+IMPORT_RE = re.compile(r'^\s*import\s+(?:\w+\s+)?"stury:(lib/[^"]+|test/mock)"', re.MULTILINE)
+SOURCE_ROOTS = ("lib", "test/mock")
 
 
 class TreeFiles:
@@ -21,11 +23,11 @@ class TreeFiles:
         self._text: dict[str, str] = {}
 
     def ids(self) -> dict[str, str]:
-        """Maps every file under `lib/` to a content id (the blob sha for a rev, a sha1 of the bytes on disk)."""
+        """Maps every file under `SOURCE_ROOTS` to a content id (the blob sha for a rev, a sha1 of the bytes on disk)."""
         if self._ids is None:
             if self.tree.rev:
                 r = subprocess.run(
-                    ["git", "ls-tree", "-r", "--full-tree", self.tree.rev, "lib"],
+                    ["git", "ls-tree", "-r", "--full-tree", self.tree.rev, *SOURCE_ROOTS],
                     cwd=REPO_ROOT, capture_output=True, text=True, check=True,
                 )
                 self._ids = {}
@@ -36,7 +38,7 @@ class TreeFiles:
                 root = self.tree.path
                 self._ids = {
                     str(p.relative_to(root)): hashlib.sha1(p.read_bytes()).hexdigest()
-                    for p in sorted((root / "lib").rglob("*")) if p.is_file()
+                    for top in SOURCE_ROOTS for p in sorted((root / top).rglob("*")) if p.is_file()
                 }
         return self._ids
 
@@ -51,7 +53,7 @@ class TreeFiles:
 
 
 def probe_imports(probe_path: Path, is_file: bool) -> set[str]:
-    """Returns the `lib/...` packages a probe's sources import directly."""
+    """Returns the `lib/...` and `test/mock` packages a probe's sources import directly."""
     files = [probe_path] if is_file else sorted(probe_path.glob("*.odin"))
     found: set[str] = set()
     for f in files:

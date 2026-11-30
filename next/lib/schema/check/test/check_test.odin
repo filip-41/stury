@@ -142,7 +142,7 @@ expect_json :: proc(t: ^testing.T, plan: ^check.Plan, input: string, want_valid:
 	testing.expectf(t, r_sink.valid == want_valid, "stream sink mismatch on %q: got valid=%v (entries=%d), want %v", input, r_sink.valid, len(sink_stream.entries), want_valid, loc = loc)
 	if want_valid {
 		testing.expect_value(t, len(sink_stream.entries), 0, loc = loc)
-	} else if r_sink.walk_err == nil && r_sink.err.kind != .Exceeded {
+	} else if r_sink.err.walk_err == nil && r_sink.err.kind != .Exceeded {
 		testing.expectf(t, len(sink_stream.entries) > 0, "expected sink entries on invalid %q", input, loc = loc)
 	}
 

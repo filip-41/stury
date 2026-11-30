@@ -435,15 +435,15 @@ main :: proc() {
 	// Compile leaves
 	refused: string
 	n_fast := rules.Node{kinds = {.Integer}, rules = {minimum = "0", maximum = "1000"}, array = -1, object = -1}
-	d.leaf_fast, refused = rules.leaf_of(&n_fast, {}, d.alloc)
+	d.leaf_fast, refused, _ = rules.leaf_of(&n_fast, {}, d.alloc)
 	if refused != "" { fail("leaf_fast compile failed") }
 
 	n_dec := rules.Node{kinds = {.Number}, rules = {minimum = "0.25", maximum = "100.0", multiple_of = "0.25"}, array = -1, object = -1}
-	d.leaf_dec, refused = rules.leaf_of(&n_dec, {}, d.alloc)
+	d.leaf_dec, refused, _ = rules.leaf_of(&n_dec, {}, d.alloc)
 	if refused != "" { fail("leaf_dec compile failed") }
 
 	n_whole := rules.Node{kinds = {.Integer}, rules = {multiple_of = "5"}, array = -1, object = -1}
-	d.leaf_whole, refused = rules.leaf_of(&n_whole, {}, d.alloc)
+	d.leaf_whole, refused, _ = rules.leaf_of(&n_whole, {}, d.alloc)
 	if refused != "" { fail("leaf_whole compile failed") }
 
 	n_str := rules.Node{
@@ -452,14 +452,14 @@ main :: proc() {
 		array  = -1,
 		object = -1,
 	}
-	d.leaf_str, refused = rules.leaf_of(&n_str, {}, d.alloc)
+	d.leaf_str, refused, _ = rules.leaf_of(&n_str, {}, d.alloc)
 	if refused != "" { fail("leaf_str compile failed") }
 
 	d.long_str_ok = strings.repeat("schema-enum-token-", 10, d.alloc)
 	d.long_str_no = strings.repeat("schema-enum-other-", 10, d.alloc)
 	evals := [6]rules.Value{"edge-router-eu", "telemetry-v2", "billing-ledger", d.long_str_ok, i64(42), true}
 	n_enum := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = evals[:], array = -1, object = -1}
-	d.leaf_enum, refused = rules.leaf_of(&n_enum, {}, d.alloc)
+	d.leaf_enum, refused, _ = rules.leaf_of(&n_enum, {}, d.alloc)
 	if refused != "" { fail("leaf_enum compile failed") }
 
 	// Build nested tape fixtures (64 objects each) and matching programmatic object for record 0

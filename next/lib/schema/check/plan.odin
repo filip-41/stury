@@ -5,17 +5,20 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "stury:lib/base/regex"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
+@(private)
 Record_Kind :: enum u8 {
 	End,
 	Checked,
 }
 
 // Hot per-record flags packed into `Record` so the hot streaming path rarely touches cold `Meta`/`Use`.
+@(private)
 Record_Flag :: enum u8 {
 	Step,           // prefixItems record: moves cursor on to next element's record
 	Held,           // has `Use.applies` (non-trivial applicators/arms/unique/container-enum)
@@ -27,8 +30,10 @@ Record_Flag :: enum u8 {
 	Has_Additional, // object has `additionalProperties` or inline `patternProperties`
 }
 
+@(private)
 Record_Flags :: bit_set[Record_Flag; u8]
 
+@(private)
 Record_Fast_Flag :: enum u8 {
 	Pure_String,    // string check needs only `.String in leaf_kinds`
 	Pure_Number,    // number check needs only `.Number`/`.Integer` in `leaf_kinds`
@@ -39,6 +44,7 @@ Record_Fast_Flag :: enum u8 {
 	Has_Deps,       // object has `dependentRequired`
 }
 
+@(private)
 Record_Fast_Flags :: bit_set[Record_Fast_Flag; u8]
 
 // One record in a compiled check plan. Exactly `hook.EXPECTED_STRIDE` (48) bytes so `.Expects` walks
@@ -61,6 +67,7 @@ Record :: struct {
 @(private)
 NO_KEY :: hook.NO_EXPECTED_KEY
 
+@(private)
 Meta :: struct {
 	name:          string,
 	block:         i32,   // first member record of an object's block, -1 for none
@@ -75,6 +82,7 @@ Meta :: struct {
 	counted:       bool,  // object leaf has minProperties / maxProperties
 }
 
+@(private)
 Use :: struct {
 	items:       i32, // `b` offset (1 past first record) for array elements, 0 for none
 	additional:  i32, // `b` offset (1 past record) for `additionalProperties`, 0 for none
@@ -103,6 +111,7 @@ factor_for_token :: #force_inline proc "contextless" (u: ^Use, k: tape.Kind) -> 
 	return u.arr_factor if k == .Array else nil
 }
 
+@(private)
 Requires :: struct {
 	trigger: i32,
 	wants:   []i32,
@@ -119,10 +128,25 @@ Plan :: struct {
 	slots:       []u32,
 	root:        ^Record, // `&records[1]`: `root[-1]` is the root record, `root[0]` is `.End{NO_KEY}`
 	nothing:     i32,     // `b` offset (1 past record) of the trivial accept-everything record
-	base_uri:    string,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator:   runtime.Allocator,
+	automata:    sync.Mutex, // held while a pattern's automaton is built into `arena`
+}
+
+// Builds `re`'s automaton into the plan's arena on its first search, once per plan whatever the threads checking
+// with it, under `p.automata`. The build's working memory comes from `scratch`. A thread that reads
+// `automaton_tried` set reads the automaton whole. False when an allocation failed.
+@(private)
+ready_automaton :: proc(p: ^Plan, re: ^regex.Regex, scratch: runtime.Allocator) -> bool {
+	if intrinsics.atomic_load_explicit(&re.automaton_tried, .Acquire) { return true }
+	sync.mutex_guard(&p.automata)
+	if re.automaton_tried { return true }
+	built := re^
+	if !regex.build_automaton(&built, mem.dynamic_arena_allocator(&p.arena), scratch) { return false }
+	re.dfa = built.dfa
+	intrinsics.atomic_store_explicit(&re.automaton_tried, true, .Release)
+	return true
 }
 
 plan_destroy :: proc(p: ^Plan) {
@@ -139,7 +163,9 @@ plan_destroy :: proc(p: ^Plan) {
 	p^ = {}
 }
 
-// Compiles `d` into an immutable, self-contained, thread-safe `Plan` allocated from `allocator`.
+// Compiles `d` into a self-contained, thread-safe `Plan` allocated from `allocator`. A check builds the automaton of
+// each pattern it searches with on its first search, from `allocator` under the plan's lock, so `allocator` must stay
+// usable from the checking threads while the plan lives.
 @(require_results)
 compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Plan, err: Compile_Error) {
 	if d == nil || d.root < 0 || int(d.root) >= len(d.nodes) {
@@ -155,15 +181,27 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 	defer mem.dynamic_arena_destroy(&tables_arena)
 	tables := mem.dynamic_arena_allocator(&tables_arena)
 
+	// A plan holds about two records per node and member, so its arrays seldom grow.
+	hint := len(d.nodes)
+	for o in d.objects { hint += len(o.members) }
 	b := Builder{
 		p = &p,
+		records = make([dynamic]Record, 0, 2 * hint, allocator),
+		meta = make([dynamic]Meta, 0, 2 * hint, allocator),
+		uses = make([dynamic]Use, 0, 2 * hint, allocator),
+		leaves = make([dynamic]rules.Leaf, allocator),
+		slots = make([dynamic]u32, allocator),
 		arena = arena,
 		tables = tables,
 		blocks = make(map[Block_Key]i32, 32, tables),
 		arm_cache = make(map[Arm_Key]i32, 32, tables),
 		ends = make(map[i32]i32, 32, tables),
 		scopes = make([dynamic]Scope, tables),
+		entered = make(map[[2]i32]i32, 16, tables),
+		anchor_nodes = make(map[Anchor_Key]rules.Node_Index, 16, tables),
+		anchor_names = make(map[rules.Node_Index]string, 16, tables),
 		evaluated = make(map[Block_Key]^Evaluates, 16, tables),
+		statics = make([dynamic]^Static_Eval, tables),
 		conjoined = make(map[Block_Key]Conjoined, 16, tables),
 		pairs = make(map[[2]rules.Node_Index]rules.Node_Index, 16, tables),
 		keys_sites = make(map[rules.Node_Index][]tape.Step, 8, tables),
@@ -171,18 +209,15 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		programs = make(rules.Programs, 16, tables),
 		unevaluated = make(map[[2]i32]bool, 8, tables),
 		nothing = make(map[rules.Node_Index]Nothing, 32, tables),
+		closure_sets = make(map[rules.Node_Index]Static_Set, 16, tables),
 		factors = make([dynamic]^Factor, tables),
 		fills = make([dynamic]Fill, tables),
 	}
-	b.records.allocator = allocator
-	b.meta.allocator = allocator
-	b.uses.allocator = allocator
-	b.leaves.allocator = allocator
-	b.slots.allocator = allocator
 
-	p.base_uri = clone_str(&b, arena, d.uri)
+	defer factor_lists_destroy(&b.factor_lists)
 
-	if root_block(&b) {
+	if at, _ := block_of(&b, 2, {}); at >= 0 {
+		never(&b, 1)
 		work := conjoin_description(&b, d, arena, tables)
 		if b.err.kind == .None {
 			p.nothing = checked_block(&b, &work, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
@@ -204,6 +239,10 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 	}
 	return p, {}
 }
+
+// Members the conjoined objects of one compile may hold in all. Past it a conjunction is refused and judged conjunct by conjunct.
+@(private)
+MAX_MERGED_MEMBERS :: 1 << 15
 
 @(private)
 MAX_FILL :: 2 * int(tape.DEFAULT_DEPTH)
@@ -233,6 +272,12 @@ Scope :: struct {
 }
 
 @(private)
+Anchor_Key :: struct {
+	name:     string,
+	resource: rules.Node_Index,
+}
+
+@(private)
 Fill :: struct {
 	at:    i32,
 	use:   rules.Node_Index,
@@ -255,31 +300,38 @@ Arm_Key :: struct {
 
 @(private)
 Builder :: struct {
-	p:           ^Plan,
-	arena:       runtime.Allocator,
-	tables:      runtime.Allocator,
-	records:     [dynamic]Record,
-	meta:        [dynamic]Meta,
-	uses:        [dynamic]Use,
-	leaves:      [dynamic]rules.Leaf,
-	slots:       [dynamic]u32,
-	blocks:      map[Block_Key]i32,
-	arm_cache:   map[Arm_Key]i32,
-	ends:        map[i32]i32,
-	scope:       i32,
-	scopes:      [dynamic]Scope,
-	evaluated:   map[Block_Key]^Evaluates,
-	conjoined:   map[Block_Key]Conjoined,
-	pairs:       map[[2]rules.Node_Index]rules.Node_Index,
-	keys_sites:  map[rules.Node_Index][]tape.Step,
-	inline:      map[i32]Inline_Pattern,
-	programs:    rules.Programs,
-	unevaluated: map[[2]i32]bool,
-	nothing:     map[rules.Node_Index]Nothing,
-	factors:     [dynamic]^Factor,
-	fills:       [dynamic]Fill,
-	nest:        int,
-	err:         Compile_Error,
+	p:            ^Plan,
+	arena:        runtime.Allocator,
+	tables:       runtime.Allocator,
+	records:      [dynamic]Record,
+	meta:         [dynamic]Meta,
+	uses:         [dynamic]Use,
+	leaves:       [dynamic]rules.Leaf,
+	slots:        [dynamic]u32,
+	blocks:       map[Block_Key]i32,
+	arm_cache:    map[Arm_Key]i32,
+	ends:         map[i32]i32,
+	scope:        i32,
+	scopes:       [dynamic]Scope,
+	entered:      map[[2]i32]i32, // (scope, resource) to the scope that entering the resource gives
+	anchor_nodes: map[Anchor_Key]rules.Node_Index,
+	anchor_names: map[rules.Node_Index]string, // the first anchor name of a node
+	evaluated:    map[Block_Key]^Evaluates,
+	statics:      [dynamic]^Static_Eval,
+	conjoined:    map[Block_Key]Conjoined,
+	pairs:        map[[2]rules.Node_Index]rules.Node_Index,
+	keys_sites:   map[rules.Node_Index][]tape.Step,
+	inline:       map[i32]Inline_Pattern,
+	programs:     rules.Programs,
+	unevaluated:  map[[2]i32]bool,
+	nothing:      map[rules.Node_Index]Nothing,
+	closure_sets: map[rules.Node_Index]Static_Set,
+	factors:      [dynamic]^Factor,
+	factor_lists: Factor_Build,
+	fills:        [dynamic]Fill,
+	nest:         int,
+	merged:       int, // members held by the objects `conjoin_objects` made
+	err:          Compile_Error,
 }
 
 @(private)
@@ -287,6 +339,32 @@ refuse_plan :: proc(b: ^Builder, kind: Error_Kind, keyword := "") {
 	if b.err.kind == .None {
 		b.err = {kind = kind, keyword = keyword}
 	}
+}
+
+// Appends `v`, ending the compile with `No_Memory` when the allocator refuses. A list starts at two elements, since
+// most compile lists stay short and the arenas keep every outgrown buffer.
+@(private)
+push_checked :: proc(b: ^Builder, list: ^[dynamic]$T, v: T) -> bool {
+	v := v // a large `v` is passed by reference, and may point into the buffer the growth below frees
+	if len(list) == cap(list) && reserve(list, max(2 * cap(list), 2)) != nil {
+		refuse_plan(b, .No_Memory)
+		return false
+	}
+	if _, err := append(list, v); err != nil {
+		refuse_plan(b, .No_Memory)
+		return false
+	}
+	return true
+}
+
+// Stores `m[key] = v`, ending the compile with `No_Memory` when the allocator refuses.
+@(private)
+put_checked :: proc(b: ^Builder, m: ^map[$K]$V, key: K, v: V) -> bool {
+	if _, err := map_insert(m, key, v); err != nil {
+		refuse_plan(b, .No_Memory)
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -313,7 +391,7 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 	}
 	root_out: rules.Value
 	stack := make([dynamic]Work, scratch)
-	append(&stack, Work{src = v, dst = &root_out})
+	if !push_checked(b, &stack, Work{src = v, dst = &root_out}) { return {} }
 	buf: [128]u8 = ---
 	for len(stack) > 0 && b.err.kind == .None {
 		w := pop(&stack)
@@ -350,7 +428,7 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 				}
 				w.dst^ = out
 				for i := len(av) - 1; i >= 0; i -= 1 {
-					append(&stack, Work{src = av[i], dst = &out[i]})
+					if !push_checked(b, &stack, Work{src = av[i], dst = &out[i]}) { return {} }
 				}
 			case rules.Node_Ref:
 				r := tape.Reader{doc = av.doc}
@@ -364,10 +442,11 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 					for {
 						_, ch, cp := tape.next_child(r, &it)
 						if cp != .Found { break }
-						append(&children, ch)
-					}
-				}
-				tape.destroy_children(&it)
+						if !push_checked(b, &children, ch) { break }
+						}
+						}
+						tape.destroy_children(&it)
+						if b.err.kind != .None { return {} }
 				out, err := make([]rules.Value, len(children), arena)
 				if err != nil {
 					refuse_plan(b, .No_Memory)
@@ -375,7 +454,7 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 				}
 				w.dst^ = out
 				for i := len(children) - 1; i >= 0; i -= 1 {
-					append(&stack, Work{src = rules.Node_Ref{doc = av.doc, node = children[i]}, dst = &out[i]})
+					if !push_checked(b, &stack, Work{src = rules.Node_Ref{doc = av.doc, node = children[i]}, dst = &out[i]}) { return {} }
 				}
 			case:
 				w.dst^ = nil
@@ -391,8 +470,8 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 				w.dst^ = out
 				for i := len(ov) - 1; i >= 0; i -= 1 {
 					out[i].key = clone_str(b, arena, ov[i].key)
-					append(&stack, Work{src = ov[i].value, dst = &out[i].value})
-				}
+					if !push_checked(b, &stack, Work{src = ov[i].value, dst = &out[i].value}) { return {} }
+					}
 			case rules.Node_Ref:
 				r := tape.Reader{doc = ov.doc}
 				it, p, cerr := tape.children(r, ov.node, scratch)
@@ -420,22 +499,18 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 						ref := rules.Value(rules.Node_Ref{doc = ov.doc, node = val})
 						if idx, dup := seen[cloned_key]; dup {
 							if is_group {
-								if _, aerr := append(&grouped[idx].vals, ref); aerr != nil {
-									refuse_plan(b, .No_Memory)
-									break
-								}
+								if !push_checked(b, &grouped[idx].vals, ref) { break }
 							} else {
 								grouped[idx].vals[0] = ref
 							}
 						} else {
 							vl, verr := make([dynamic]rules.Value, 0, 1, scratch)
-							_, a1 := append(&vl, ref)
-							_, a2 := append(&grouped, Group_Slot{key = cloned_key, vals = vl})
-							if verr != nil || a1 != nil || a2 != nil {
+							if verr != nil {
 								refuse_plan(b, .No_Memory)
 								break
 							}
-							seen[cloned_key] = len(grouped) - 1
+							append(&vl, ref)
+							if !push_checked(b, &grouped, Group_Slot{key = cloned_key, vals = vl}) || !put_checked(b, &seen, cloned_key, len(grouped) - 1) { break }
 						}
 					}
 				}
@@ -452,9 +527,9 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 				for i := len(grouped) - 1; i >= 0; i -= 1 {
 					out[i].key = grouped[i].key
 					if len(grouped[i].vals) == 1 {
-						append(&stack, Work{src = grouped[i].vals[0], dst = &out[i].value})
+						if !push_checked(b, &stack, Work{src = grouped[i].vals[0], dst = &out[i].value}) { return {} }
 					} else {
-						// XML `.Group` with 2+ repeated children -> virtual array of values (A-C5).
+						// XML `.Group` with 2+ repeated children -> virtual array of values.
 						arr_out, aerr := make([]rules.Value, len(grouped[i].vals), arena)
 						if aerr != nil {
 							refuse_plan(b, .No_Memory)
@@ -462,7 +537,7 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 						}
 						out[i].value = arr_out
 						for j := len(grouped[i].vals) - 1; j >= 0; j -= 1 {
-							append(&stack, Work{src = grouped[i].vals[j], dst = &arr_out[j]})
+							if !push_checked(b, &stack, Work{src = grouped[i].vals[j], dst = &arr_out[j]}) { return {} }
 						}
 					}
 				}
@@ -475,20 +550,20 @@ clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocat
 }
 
 @(private)
-root_block :: proc(b: ^Builder) -> bool {
-	at, _ := block_of(b, 2, {})
-	if at < 0 { return false }
-	never(b, 1)
-	return true
-}
-
-@(private)
 block_of :: proc(b: ^Builder, count: int, key: Block_Key) -> (at: i32, fresh: bool) {
 	if key.type != nil {
 		if existing, ok := b.blocks[key]; ok { return existing, false }
 	}
 	at = i32(len(b.records))
 	new_len := len(b.records) + count
+	// `resize` grows to the exact length, so the capacity doubles here to keep a compile linear in its blocks.
+	if new_len > cap(b.records) {
+		room := max(new_len, 2 * cap(b.records))
+		if reserve(&b.records, room) != nil || reserve(&b.meta, room) != nil || reserve(&b.uses, room) != nil {
+			refuse_plan(b, .No_Memory)
+			return -1, false
+		}
+	}
 	if resize(&b.records, new_len) != nil || resize(&b.meta, new_len) != nil || resize(&b.uses, new_len) != nil {
 		refuse_plan(b, .No_Memory)
 		return -1, false
@@ -497,7 +572,7 @@ block_of :: proc(b: ^Builder, count: int, key: Block_Key) -> (at: i32, fresh: bo
 		b.records[i] = Record{word = NO_KEY, meta = u32(i)}
 		b.meta[i] = Meta{block = -1}
 	}
-	if key.type != nil { b.blocks[key] = at }
+	if key.type != nil && !put_checked(b, &b.blocks, key, at) { return -1, false }
 	return at, true
 }
 
@@ -523,17 +598,14 @@ struct_block :: proc(b: ^Builder, key: Block_Key, m: ^Meta, members: []rules.Mem
 	at, _ := block_of(b, n + 1, key)
 	if at < 0 { return -1 }
 	end := int(at) + n
-	b.ends[at] = i32(end)
+	if !put_checked(b, &b.ends, at, i32(end)) { return -1 }
 	m.block, m.members = at, i32(n)
 	never(b, end)
 	req := make([dynamic]i32, b.arena)
 	req_mask := u64(0)
 	for x, i in members {
 		if x.required {
-			if _, err := append(&req, i32(i)); err != nil {
-				refuse_plan(b, .No_Memory)
-				return -1
-			}
+			if !push_checked(b, &req, i32(i)) { return -1 }
 			if i < 64 { req_mask |= u64(1) << uint(i) }
 		}
 	}
@@ -552,41 +624,44 @@ dynamic_ref_only :: proc "contextless" (n: ^rules.Node) -> bool {
 	return n.dynamic_ref != nil && n.ref == nil && n.kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0 && !n.has_enum && n.const_of == nil && len(n.any_of) == 0 && len(n.all_of) == 0 && len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil
 }
 
-// Follows pure `$ref` and `$dynamicRef`/`$recursiveRef` chains while updating `b.scope`.
+// Brent's cycle detection over a walk whose next state follows from the current one: `repeats` is true once a state
+// comes round again, within about twice the walk's length, with no allocation.
+@(private)
+Walk_Cycle :: struct {
+	mark:  u64,
+	power: int,
+	since: int,
+}
+
+@(private)
+repeats :: proc "contextless" (c: ^Walk_Cycle, state: u64) -> bool {
+	if c.power == 0 {
+		c^ = {mark = state, power = 1}
+		return false
+	}
+	if state == c.mark { return true }
+	c.since += 1
+	if c.since == c.power { c^ = {mark = state, power = 2 * c.power} }
+	return false
+}
+
+// Follows pure `$ref` and `$dynamicRef`/`$recursiveRef` chains while updating `b.scope`. Returns `NONE` on a cycle.
 @(private)
 resolve_end :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, use: rules.Node_Index, step_words: ^[dynamic]string = nil) -> rules.Node_Index {
 	if use == rules.NONE { return rules.NONE }
 	cur := use
-	inline_seen: [8]u64 = ---
-	seen_n := 0
-	wide_seen: map[u64]bool
+	walk: Walk_Cycle
 	for cur != rules.NONE && int(cur) < len(d.nodes) {
 		enter_scope(b, d, arena, cur)
-		key := u64(u32(cur)) | (u64(b.scope) << 32)
-		if seen_n < len(inline_seen) {
-			for j in 0 ..< seen_n {
-				if inline_seen[j] == key { return rules.NONE }
-			}
-			inline_seen[seen_n] = key
-			seen_n += 1
-		} else {
-			if len(wide_seen) == 0 {
-				wide_seen = make(map[u64]bool, 16, b.tables)
-				for j in 0 ..< seen_n {
-					wide_seen[inline_seen[j]] = true
-				}
-			}
-			if wide_seen[key] { return rules.NONE }
-			wide_seen[key] = true
-		}
+		if repeats(&walk, u64(u32(cur)) | (u64(b.scope) << 32)) { return rules.NONE }
 		n := &d.nodes[cur]
 		if rules.ref_only(n) {
-			if step_words != nil { append(step_words, rules.ref_keyword(n)) }
+			if step_words != nil && !push_checked(b, step_words, rules.ref_keyword(n)) { return rules.NONE }
 			cur = n.ref.?
 			continue
 		}
 		if dynamic_ref_only(n) {
-			if step_words != nil { append(step_words, rules.dynamic_keyword(n)) }
+			if step_words != nil && !push_checked(b, step_words, rules.dynamic_keyword(n)) { return rules.NONE }
 			cur = dynamic_target(b, d, n, n.dynamic_ref.?)
 			continue
 		}
@@ -674,7 +749,10 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 	if x.step {
 		f.flags += {.Step}
 	}
-	if len(name) > 0 { key_of(&f, name) }
+	if len(name) > 0 {
+		k := hook.expected_key(name)
+		f.word, f.head, f.tail = k.word, k.head, k.tail
+	}
 
 	if node != rules.NONE && !bare && holds(b, d, node, edge) {
 		u.applies, u.verdict = checked_applies(b, d, arena, node, edge)
@@ -747,38 +825,45 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		}
 	}
 
-	if m.block < 0 || u.items == 0 {
-		nothing := checked_block(b, d, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
-		if m.block < 0 { m.block = nothing }
-		if u.items == 0 { u.items = nothing }
-	}
+	if m.block < 0 { m.block = b.p.nothing }
+	if u.items == 0 { u.items = b.p.nothing }
 	b.records[at], b.meta[at], b.uses[at] = f, m, u
 }
 
 @(private)
 dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object) -> ([]rules.Member, []Requires) {
-	place :: proc(b: ^Builder, arena: runtime.Allocator, members: ^[dynamic]rules.Member, name: string) -> i32 {
-		for x, i in members {
-			if x.name == name { return i32(i) }
-		}
-		append(members, rules.Member{name = clone_str(b, arena, name), node = rules.NONE, only_required = true})
-		return i32(len(members) - 1)
+	place :: proc(b: ^Builder, arena: runtime.Allocator, members: ^[dynamic]rules.Member, index: ^map[string]i32, name: string) -> (i32, bool) {
+		if at, found := index[name]; found { return at, true }
+		at := i32(len(members))
+		if !push_checked(b, members, rules.Member{name = clone_str(b, arena, name), node = rules.NONE, only_required = true}) { return 0, false }
+		return at, put_checked(b, index, name, at)
 	}
 	members := make([dynamic]rules.Member, b.tables)
+	index := make(map[string]i32, 16, b.tables)
 	requires := make([dynamic]Requires, arena)
 	for x in o.dependents {
 		if len(x.required) == 0 { continue }
-		if len(members) == 0 { append(&members, ..o.members) }
+		if len(members) == 0 {
+			if _, err := append(&members, ..o.members); err != nil {
+				refuse_plan(b, .No_Memory)
+				return o.members, nil
+			}
+			for m, i in o.members {
+				if m.name not_in index && !put_checked(b, &index, m.name, i32(i)) { return o.members, nil }
+			}
+		}
 		wants, err := make([]i32, len(x.required), arena)
 		if err != nil {
 			refuse_plan(b, .No_Memory)
 			return o.members, nil
 		}
-		r := Requires{trigger = place(b, arena, &members, x.name), wants = wants, keyword = "dependencies" if o.dependencies else "dependentRequired"}
+		trigger, ok := place(b, arena, &members, &index, x.name)
+		r := Requires{trigger = trigger, wants = wants, keyword = "dependencies" if o.dependencies else "dependentRequired"}
 		for name, i in x.required {
-			r.wants[i] = place(b, arena, &members, name)
+			if !ok { break }
+			r.wants[i], ok = place(b, arena, &members, &index, name)
 		}
-		if _, aerr := append(&requires, r); aerr != nil { refuse_plan(b, .No_Memory) }
+		if !ok || !push_checked(b, &requires, r) { return o.members, nil }
 	}
 	if len(requires) == 0 { return o.members, nil }
 	return members[:], requires[:]
@@ -796,55 +881,69 @@ checked_members :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	}
 }
 
+// Moves `b.scope` into the scope a node of `node`'s resource opens: the resource's anchors that no enclosing scope binds
+// yet bind in a scope of their own.
 @(private)
 enter_scope :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index) {
 	if node == rules.NONE || len(d.anchors) == 0 { return }
-	if len(b.scopes) == 0 {
-		append(&b.scopes, Scope{resource = rules.NONE})
-	}
+	if len(b.scopes) == 0 && !push_checked(b, &b.scopes, Scope{resource = rules.NONE}) { return }
+	if len(b.anchor_nodes) == 0 && !index_anchors(b, d) { return }
 	resource := d.nodes[node].resource
+	key := [2]i32{b.scope, i32(resource)}
+	if entered, known := b.entered[key]; known {
+		b.scope = entered
+		return
+	}
 	fresh := false
 	for x in d.anchors {
-		if x.resource == resource && !scope_bound(b, d, x.name) {
+		if x.resource == resource && !scope_bound(b, x.name) {
 			fresh = true
 			break
 		}
 	}
-	if !fresh { return }
-	for x, i in b.scopes {
-		if x.outer == b.scope && x.resource == resource {
-			b.scope = i32(i)
-			return
+	if fresh {
+		at := -1
+		for x, i in b.scopes {
+			if x.outer == b.scope && x.resource == resource {
+				at = i
+				break
+			}
 		}
+		if at < 0 {
+			if !push_checked(b, &b.scopes, Scope{b.scope, resource}) { return }
+			at = len(b.scopes) - 1
+		}
+		if !put_checked(b, &b.entered, key, i32(at)) { return }
+		b.scope = i32(at)
+	} else {
+		put_checked(b, &b.entered, key, b.scope)
 	}
-	append(&b.scopes, Scope{b.scope, resource})
-	b.scope = i32(len(b.scopes) - 1)
 }
 
 @(private = "file")
-scope_bound :: proc(b: ^Builder, d: ^rules.Description, name: string) -> bool {
+index_anchors :: proc(b: ^Builder, d: ^rules.Description) -> bool {
+	for x in d.anchors {
+		if !put_checked(b, &b.anchor_nodes, Anchor_Key{x.name, x.resource}, x.node) { return false }
+		if x.node not_in b.anchor_names && !put_checked(b, &b.anchor_names, x.node, x.name) { return false }
+	}
+	return true
+}
+
+@(private = "file")
+scope_bound :: proc(b: ^Builder, name: string) -> bool {
 	for at := b.scope; at != 0; at = b.scopes[at].outer {
-		for x in d.anchors {
-			if x.name == name && x.resource == b.scopes[at].resource { return true }
-		}
+		if (Anchor_Key{name, b.scopes[at].resource}) in b.anchor_nodes { return true }
 	}
 	return false
 }
 
 @(private)
 dynamic_target :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, node: rules.Node_Index) -> rules.Node_Index {
-	name, named := "", false
-	for x in d.anchors {
-		if x.node == node && .Dynamic_Static not_in n.spelled {
-			name, named = x.name, true
-			break
-		}
-	}
+	name, named := b.anchor_names[node]
+	named &&= .Dynamic_Static not_in n.spelled
 	target := node
 	for at := b.scope; named && at != 0; at = b.scopes[at].outer {
-		for x in d.anchors {
-			if x.name == name && x.resource == b.scopes[at].resource { target = x.node }
-		}
+		if found, ok := b.anchor_nodes[(Anchor_Key{name, b.scopes[at].resource})]; ok { target = found }
 	}
 	return target
 }
@@ -852,8 +951,9 @@ dynamic_target :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, node:
 @(private)
 checked_leaf :: proc(b: ^Builder, n: ^rules.Node, edge: rules.Rules, arena: runtime.Allocator) -> i32 {
 	l, refused := rules.leaf_of(n, edge, arena, &b.programs, b.tables)
-	if refused != "" {
-		refuse_plan(b, .Unsupported, refused)
+	oom: runtime.Allocator_Error
+	if refused != "" || oom != nil {
+		refuse_plan(b, .No_Memory if oom != nil else .Unsupported, refused)
 		return 0
 	}
 	if rules.trivial(&l) { return 0 }
@@ -877,16 +977,32 @@ checked_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocat
 	return at + 1
 }
 
+// The member hash table size for `count` members: a power of two of at least twice as many slots, and at least 4.
+@(private = "file")
+slot_capacity :: proc "contextless" (count: int) -> u32 {
+	cap_n := u32(4)
+	for int(cap_n) < count * 2 {
+		cap_n <<= 1
+	}
+	return cap_n
+}
+
 @(private)
 plan_finish :: proc(b: ^Builder) {
 	p := b.p
+	finish_static_evals(b)
+	slot_total := 0
+	for block, end in b.ends {
+		if end > block { slot_total += int(slot_capacity(int(end - block))) }
+	}
+	if reserve(&b.slots, slot_total) != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
 	for block, end in b.ends {
 		count := int(end - block)
 		if count <= 0 { continue }
-		cap_n := u32(4)
-		for int(cap_n) < count * 2 {
-			cap_n <<= 1
-		}
+		cap_n := slot_capacity(count)
 		off := u32(len(b.slots))
 		if resize(&b.slots, len(b.slots) + int(cap_n)) != nil {
 			refuse_plan(b, .No_Memory)
@@ -917,11 +1033,6 @@ plan_finish :: proc(b: ^Builder) {
 		refuse_plan(b, .No_Memory)
 		return
 	}
-	shrink(&b.records)
-	shrink(&b.meta)
-	shrink(&b.uses)
-	shrink(&b.leaves)
-	shrink(&b.slots)
 	p.records, p.solo, p.meta, p.uses, p.leaves, p.slots = b.records[:], solo, b.meta[:], b.uses[:], b.leaves[:], b.slots[:]
 
 	for &r, i in p.records {
@@ -966,24 +1077,29 @@ plan_finish :: proc(b: ^Builder) {
 		solo[2 * i].word = NO_KEY
 		solo[2 * i + 1] = Record{word = NO_KEY, meta = u32(i), kind = .End}
 	}
+	memo, merr := make([]u8, 2 * len(p.records), b.tables)
+	if merr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
 	for &r, i in p.records {
 		if .Held not_in r.flags { continue }
 		u := &p.uses[i]
 		aps := u.verdict if len(u.verdict) > 0 else u.applies
 		if len(aps) == 1 && (aps[0].kind == .One || aps[0].kind == .Any) {
-			u.obj_arm = unique_kind_arm(p, aps[0].arms, .Object)
-			u.arr_arm = unique_kind_arm(p, aps[0].arms, .Array)
+			u.obj_arm = unique_kind_arm(p, aps[0].arms, .Object, memo)
+			u.arr_arm = unique_kind_arm(p, aps[0].arms, .Array, memo)
 		}
 	}
 	p.root = &p.records[1]
 }
 
 @(private = "file")
-unique_kind_arm :: proc(p: ^Plan, arms: []i32, kind: rules.Kind) -> i32 {
+unique_kind_arm :: proc(p: ^Plan, arms: []i32, kind: rules.Kind, memo: []u8) -> i32 {
 	hits := 0
 	which := i32(-1)
 	for arm in arms {
-		if record_accepts_kind(p, arm, kind, 0) {
+		if record_accepts_kind(p, arm, kind, 0, memo) {
 			hits += 1
 			which = arm
 			if hits > 1 { return 0 }
@@ -992,25 +1108,39 @@ unique_kind_arm :: proc(p: ^Plan, arms: []i32, kind: rules.Kind) -> i32 {
 	return -1 if hits == 0 else which + 1
 }
 
+// Whether a value of `kind` (`.Object` or `.Array` with a `memo`) can pass the record. Answers true when unsure. A `memo`
+// of 2 bytes per record spares the walk of a record already judged, and a record met again while judged answers true.
 @(private)
-record_accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int) -> bool {
+record_accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int, memo: []u8 = nil) -> bool {
 	if depth >= 8 || rec_idx < 0 || int(rec_idx) >= len(p.records) { return true }
+	slot := 2 * int(rec_idx) + int(kind == .Array)
+	if memo != nil {
+		if memo[slot] != 0 { return memo[slot] != 3 }
+		memo[slot] = 1
+	}
+	accepts := accepts_kind(p, rec_idx, kind, depth, memo)
+	if memo != nil { memo[slot] = 2 if accepts else 3 }
+	return accepts
+}
+
+@(private = "file")
+accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int, memo: []u8) -> bool {
 	r := &p.records[rec_idx]
 	if .Held not_in r.flags { return kind in r.leaf_kinds }
 	u := &p.uses[rec_idx]
-	if u.verdict_rec > 0 { return record_accepts_kind(p, u.verdict_rec - 1, kind, depth + 1) }
+	if u.verdict_rec > 0 { return record_accepts_kind(p, u.verdict_rec - 1, kind, depth + 1, memo) }
 	for &ap in u.applies {
 		#partial switch ap.kind {
 		case .Own, .Ref:
-			if !record_accepts_kind(p, ap.record, kind, depth + 1) { return false }
+			if !record_accepts_kind(p, ap.record, kind, depth + 1, memo) { return false }
 		case .All:
 			for arm in ap.arms {
-				if !record_accepts_kind(p, arm, kind, depth + 1) { return false }
+				if !record_accepts_kind(p, arm, kind, depth + 1, memo) { return false }
 			}
 		case .Any, .One:
 			any_ok := false
 			for arm in ap.arms {
-				if record_accepts_kind(p, arm, kind, depth + 1) {
+				if record_accepts_kind(p, arm, kind, depth + 1, memo) {
 					any_ok = true
 					break
 				}
@@ -1019,12 +1149,6 @@ record_accepts_kind :: proc(p: ^Plan, rec_idx: i32, kind: rules.Kind, depth: int
 		}
 	}
 	return true
-}
-
-@(private)
-key_of :: proc "contextless" (r: ^Record, name: string) {
-	k := hook.expected_key(name)
-	r.word, r.head, r.tail = k.word, k.head, k.tail
 }
 
 @(private)

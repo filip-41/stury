@@ -85,7 +85,7 @@ compile :: proc(
 	re, message, ok = program(src, compile_syntax, flags, gate_allocator(&out))
 	strings.builder_destroy(&translated)
 	if ok && message == "" && automaton {
-		re.dfa = build_dfa(&re, spans, &out, &tmp)
+		re.dfa, re.automaton_tried = build_dfa(&re, spans, &out, &tmp), true
 	}
 	switch {
 	case !ok || out.failed || tmp.failed || message == MEMORY_ERROR:
@@ -94,6 +94,19 @@ compile :: proc(
 		return {}, {.Syntax, message}
 	}
 	return re, {}
+}
+
+// Builds the automaton that `compile` under `automaton = false` left out, into `allocator`, with working memory from
+// `scratch` that it frees before returning. `re.dfa` stays nil for a program the automaton does not run or past a cap.
+// False when an allocation failed, leaving `re` as it was.
+build_automaton :: proc(re: ^Regex, allocator, scratch: mem.Allocator) -> bool {
+	spare, spare_scratch: [SPARE_BYTES]byte = ---, ---
+	out := Gate{inner = allocator, spare = spare[:]}
+	tmp := Gate{inner = scratch, spare = spare_scratch[:]}
+	dfa := build_dfa(re, false, &out, &tmp)
+	if out.failed || tmp.failed { return false }
+	re.dfa, re.automaton_tried = dfa, true
+	return true
 }
 
 // What `compile` returns for `pattern`, with no automaton, the program freed. A message is allocated from `allocator`.

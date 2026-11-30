@@ -243,22 +243,30 @@ init_states :: proc(b: ^Builder, stride: u32, with_matched: bool) -> (st: States
 	return st, true
 }
 
-// Sets `bucket` to the threads the items `reached` go on to after reading the symbol `sym`, in their order.
+// The columns each atom reads, `cols[at[atom]:at[atom + 1]]`, so a state hands each reached item to the columns it
+// reads instead of testing it at every column. Uncharged, so the build's work and the patterns it gives up on stay
+// those of a test at every column.
 @(private = "file")
-step_bucket :: proc(b: ^Builder, bucket: ^[dynamic]u32, reached: []u32, sym: int, a: ^Alphabet) -> bool {
-	charge(b, 1 + len(reached)) or_return
-	b.stamp += 1
-	clear(bucket)
-	for it in reached {
-		if !has_bit(a.atom_syms[b.items[it].atom][:], sym) {
-			continue
-		}
-		charge(b, len(b.after[it])) or_return
-		for x in b.after[it] {
-			add_item(b, bucket, x)
+Atom_Columns :: struct {
+	cols: []u16,
+	at:   []int,
+}
+
+@(private = "file")
+atom_columns :: proc(b: ^Builder, a: ^Alphabet) -> (ac: Atom_Columns, ok: bool) {
+	n := len(a.atom_syms)
+	cols := make([dynamic]u16)
+	ac.at = make([]int, n + 1)
+	for atom in 0 ..< n {
+		ac.at[atom] = len(cols)
+		for col in 0 ..= a.syms {
+			if sym, _ := column(a, col); has_bit(a.atom_syms[atom][:], sym) {
+				append(&cols, u16(col))
+			}
 		}
 	}
-	return true
+	ac.at[n] = len(cols)
+	return {cols[:], ac.at}, charge(b, 0)
 }
 
 // Builds the whether automaton from one thread at `start`. With `restart`, a thread at the program's start is added
@@ -292,35 +300,65 @@ build_rows :: proc(
 	}
 	start_end = u32(len(st.table))
 	matched_row := BUILD_FIRST_ENDS if first else MATCHED * stride
+	ac := atom_columns(b, a) or_return
 	bucket := make([dynamic]u32)
 	reached: [CLASSES][dynamic]u32
+	readers := make([][dynamic]u32, a.syms + 1)
+	charge(b, 0) or_return
 	for k := 0; k < len(st.sets); k += 1 {
 		set := st.sets[k]
 		threads, before, ended := set[:len(set) - 1], int(set[len(set) - 1] & 0xFF), set[len(set) - 1] >> 8 != 0
 		at := (head + k) * int(stride)
 		matched: [CLASSES]bool
+		for &r in readers {
+			clear(&r)
+		}
 		for c in 0 ..< CLASSES {
 			if !b.used[c] {
 				continue
 			}
 			matched[c] = expand(b, &reached[c], threads, before, c, first) or_return
+			for it in reached[c] {
+				atom := b.items[it].atom
+				for col in ac.cols[ac.at[atom]:ac.at[atom + 1]] {
+					if _, cc := column(a, int(col)); cc == c {
+						append(&readers[col], it)
+					}
+				}
+			}
 		}
+		// A column no reached item reads goes where every such column of its class goes.
+		unread: [CLASSES]Maybe(u32)
 		for col in 0 ..= a.syms {
-			sym, c := column(a, col)
+			_, c := column(a, col)
 			if matched[c] && !first {
 				st.table[at + col] = matched_row
 				continue
 			}
-			step_bucket(b, &bucket, reached[c][:], sym, a) or_return
-			now_ended := ended || matched[c]
-			if restart && !b.restart_dies && !now_ended {
-				add_item(b, &bucket, u32(n))
+			charge(b, 1 + len(reached[c])) or_return
+			target, known := unread[c].?
+			if !known || len(readers[col]) > 0 {
+				b.stamp += 1
+				clear(&bucket)
+				for it in readers[col] {
+					charge(b, len(b.after[it])) or_return
+					for x in b.after[it] {
+						add_item(b, &bucket, x)
+					}
+				}
+				now_ended := ended || matched[c]
+				if restart && !b.restart_dies && !now_ended {
+					add_item(b, &bucket, u32(n))
+				}
+				// With `$first` the threads keep the backtracker's order. Without it they are a set and are sorted.
+				if !first {
+					sort_runs(bucket[:])
+				}
+				target = first_row(b, &st, bucket[:], c, now_ended) or_return
+				if len(readers[col]) == 0 {
+					unread[c] = target
+				}
 			}
-			// With `$first` the threads keep the backtracker's order. Without it they are a set and are sorted.
-			if !first {
-				sort_runs(bucket[:])
-			}
-			target := first_row(b, &st, bucket[:], c, now_ended) or_return
 			st.table[at + col] = target | (BUILD_FIRST_ENDS if matched[c] else 0)
 		}
 		st.table[at + a.syms + 1] = matched_row if matched[EDGE] else DEAD

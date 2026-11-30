@@ -608,8 +608,8 @@ stury_schema_check :: proc "c" (
 		}
 		return err_ok()
 	}
-	if res.walk_err != nil {
-		return err_from_tape(a, res.walk_err, bytes, engine.format_handle_of_id(id))
+	if res.err.walk_err != nil {
+		return err_from_tape(a, res.err.walk_err, bytes, engine.format_handle_of_id(id))
 	}
 	if res.err.walk_err != nil {
 		return err_from_tape(a, res.err.walk_err, bytes, engine.format_handle_of_id(id))

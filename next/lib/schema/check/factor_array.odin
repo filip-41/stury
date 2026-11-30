@@ -8,13 +8,22 @@ import "base:runtime"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
+// Strings that `Checker.arr_uniq_strs` holds before a `uniqueItems` array spills into a table, and the open-addressed
+// slots over them.
+@(private = "file")
+INLINE_UNIQUE_STRINGS :: 32
+@(private = "file")
+INLINE_UNIQUE_SLOTS :: 2 * INLINE_UNIQUE_STRINGS
+
+#assert(len(Checker{}.arr_uniq_strs) == INLINE_UNIQUE_STRINGS && len(Checker{}.arr_uniq_slots) == INLINE_UNIQUE_SLOTS)
+
 @(private)
 Factor_Contains :: struct {
 	record:       i32,
-	min_contains: u64,
-	max_contains: u64,
 	evals:        bool,
 	part:         u8,
+	min_contains: u64,
+	max_contains: u64,
 }
 
 @(private)
@@ -29,23 +38,34 @@ Factor_Array :: struct {
 	counts:         []Factor_Count,
 }
 
+// An earlier element of a `uniqueItems` array. Entries with equal hashes form a chain through `next`, `-1` ends it.
 @(private)
 Unique_Entry :: struct {
-	hash:      u64,
+	next:      i32,
 	is_scalar: bool,
-	tok:       tape.Token,
-	ref:       rules.Node_Ref,
+	using _:   struct #raw_union {
+		tok: tape.Token,
+		ref: rules.Node_Ref,
+	},
+}
+
+// A one-node document over `h.src`, reused for every scalar token that is hashed or compared.
+@(private)
+Scalar_Doc :: struct {
+	node: [1]tape.Node,
+	doc:  tape.Document,
 }
 
 @(private)
 Arr_Open_State :: struct {
 	contains_hits:  []u64,
 	contains_evals: [dynamic]u64,
-	elem_evals:     [dynamic]u64,
 	elem_at:        [dynamic]u64,
 	spilled_uniq:   bool,
-	uniq_buckets:   map[u64][dynamic]Unique_Entry,
+	uniq_heads:     map[u64]i32,
+	uniq_entries:   [dynamic]Unique_Entry,
 	cap_docs:       [dynamic]^tape.Document,
+	cur, prev:      Scalar_Doc,
 }
 
 @(private)
@@ -60,19 +80,13 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		uneval_false = true
 	}
 
-	fb := Factor_Build{
-		b = b, d = d, arena = arena, tables = b.tables,
-		parts = make([dynamic]Part_Info, b.tables),
-		ops = make([dynamic]Factor_Op, b.tables),
-		closings = make([dynamic]Factor_Closing, b.tables),
-		contains = make([dynamic]Contains_Build, b.tables),
-		ok = true,
-	}
+	fb := new_factor_build(b, d, arena)
+	defer b.factor_lists = fb
 
 	root_op := gather_container(&fb, node, edge, 0, nil, true)
-	if !fb.ok || root_op < 0 || len(fb.parts) == 0 || len(fb.parts) > MAX_FACTOR_PARTS { return nil }
+	if !fb.ok || root_op < 0 || len(fb.parts) == 0 { return nil }
 
-	r_outer, clash := rules.merged(n, edge)
+	r_outer, clash := rules.merged(&d.nodes[node], edge)
 	has_spine := clash == "" && (r_outer.min_items > 0 || r_outer.max_items != nil)
 	has_const_part, has_inner_uniq := false, false
 	max_prefix := 0
@@ -101,8 +115,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	}
 	f.arr = fa
 	if has_spine {
-		cnt_node := rules.Node{kinds = rules.EVERY_KIND, rules = {min_items = r_outer.min_items, max_items = r_outer.max_items}, array = -1, object = -1}
-		f.spine_leaf = checked_leaf(b, &cnt_node, {}, arena)
+		f.spine_leaf = spine_count_leaf(b, arena, r_outer, true)
 	}
 
 	fa.spine_unique, fa.need_unique = fb.spine_unique, need_unique
@@ -112,14 +125,13 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		if pt.is_presence || pt.is_contains { continue }
 		if pt.unique_items { fa.unique_parts |= bit }
 		if pt.min_members > 0 || pt.max_members < max(u64) {
-			merge_factor_count(&counts_list, pt.min_members, pt.max_members, bit)
+			merge_factor_count(b, &counts_list, pt.min_members, pt.max_members, bit)
 		}
 		if pt.arr >= 0 && !pt.no_eval && d.arrays[pt.arr].items != rules.NONE { fa.eval_all_items |= bit }
 	}
 	fa.counts = counts_list[:]
 
 	if len(fb.contains) > 0 {
-		if len(fb.contains) > 64 { return nil }
 		clist, cerr := make([]Factor_Contains, len(fb.contains), arena)
 		if cerr != nil {
 			refuse_plan(b, .No_Memory)
@@ -147,7 +159,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	rest_fm, ok := build_array_member(&fb, -1)
 	if !ok { return nil }
 	fa.rest = rest_fm
-	append(&b.factors, f)
+	push_checked(b, &b.factors, f)
 	return f
 }
 
@@ -167,7 +179,7 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 			if elem_idx >= 0 && elem_idx < len(pt.const_arr) {
 				c_node := const_member_node(fb.b, d, fb.arena, fb.tables, pt.const_arr[elem_idx])
 				if c_node == rules.NONE { return nil, false }
-				append(&cons, Factored_Constraint{node = c_node, part = u8(pi), scope = pt.scope, k_step = tape.Index(elem_idx), elem_idx = -1})
+				fb_append(fb, &cons, Factored_Constraint{node = c_node, part = u8(pi), scope = pt.scope, k_step = tape.Index(elem_idx), elem_idx = -1})
 			}
 			continue
 		}
@@ -175,11 +187,11 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 		a := &d.arrays[pt.arr]
 		if elem_idx >= 0 && elem_idx < len(a.prefix) {
 			if !pt.no_eval { fm.evals |= bit }
-			append(&cons, Factored_Constraint{node = a.prefix[elem_idx], part = u8(pi), scope = pt.scope, k_step = tape.Name("items" if a.tuple else "prefixItems"), elem_idx = elem_idx})
+			fb_append(fb, &cons, Factored_Constraint{node = a.prefix[elem_idx], part = u8(pi), scope = pt.scope, k_step = tape.Name("items" if a.tuple else "prefixItems"), elem_idx = elem_idx})
 		} else if a.items != rules.NONE {
 			if !pt.no_eval { fm.evals |= bit }
 			rest_kw := "unevaluatedItems" if pt.add_uneval else "additionalItems" if a.tuple else "items"
-			append(&cons, Factored_Constraint{node = a.items, part = u8(pi), scope = pt.scope, k_step = tape.Name(rest_kw), elem_idx = -1})
+			fb_append(fb, &cons, Factored_Constraint{node = a.items, part = u8(pi), scope = pt.scope, k_step = tape.Name(rest_kw), elem_idx = -1})
 		}
 	}
 	return compile_member_constraints(fb, fm, cons[:])
@@ -189,15 +201,15 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 factored_arr_open :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 	f := fo.factor
 	fa := f.arr
+	needs_state := len(fa.contains) > 0 || f.uneval_false || len(f.closings) > 0
 	if fa.need_unique && !h.arr_uniq_in_use {
 		h.arr_uniq_in_use = true
 		fo.using_inline_uniq = true
 		runtime.mem_zero(&h.arr_uniq_slots[0], size_of(h.arr_uniq_slots))
 		h.arr_uniq_n = 0
-		if len(fa.contains) == 0 && !f.uneval_false && len(f.closings) == 0 { return true }
+		return !needs_state || ensure_arr_state(h, fo) != nil
 	}
-	if !fa.need_unique && len(fa.contains) == 0 && !f.uneval_false && len(f.closings) == 0 { return true }
-	return ensure_arr_state(h, fo) != nil
+	return !(needs_state || fa.need_unique) || ensure_arr_state(h, fo) != nil
 }
 
 @(private = "file")
@@ -219,9 +231,12 @@ ensure_arr_state :: proc(h: ^Checker, fo: ^Factored_Open) -> ^Arr_Open_State {
 		st.contains_hits = hits
 	}
 	st.contains_evals.allocator = h.scratch
-	st.elem_evals.allocator = h.scratch
 	st.elem_at.allocator = h.scratch
-	st.uniq_buckets.allocator = h.scratch
+	st.uniq_heads.allocator = h.scratch
+	st.uniq_entries.allocator = h.scratch
+	for sd in ([]^Scalar_Doc{&st.cur, &st.prev}) {
+		sd.doc = {src = h.src, nodes = sd.node[:], format = h.format, ext = h.xml_ext}
+	}
 	st.cap_docs.allocator = h.scratch
 	fo.arr_state = st
 	return st
@@ -232,12 +247,9 @@ free_arr_state :: proc(h: ^Checker, st: ^Arr_Open_State) {
 	if st == nil { return }
 	delete(st.contains_hits, h.scratch)
 	delete(st.contains_evals)
-	delete(st.elem_evals)
 	delete(st.elem_at)
-	for _, list in st.uniq_buckets {
-		delete(list)
-	}
-	delete(st.uniq_buckets)
+	delete(st.uniq_heads)
+	delete(st.uniq_entries)
 	for d in st.cap_docs {
 		if d != nil {
 			if d.ext == h.xml_ext { d.ext = nil }
@@ -269,7 +281,7 @@ spill_inline_unique :: proc(h: ^Checker, fo: ^Factored_Open) -> ^Arr_Open_State 
 			}
 			lo := u64(uintptr(raw_data(s)) - uintptr(raw_data(h.src)))
 			tok := tape.Token{lo = lo, n = u32(len(s)), kind = .String, role = .Value, spelling = h.arr_uniq_spells[i]}
-			if !uniq_bucket_add(h, st, hv, true, tok, {}) { return nil }
+			if !uniq_bucket_add(h, st, hv, {is_scalar = true, tok = tok}) { return nil }
 		}
 		h.arr_uniq_in_use, fo.using_inline_uniq = false, false
 	}
@@ -277,24 +289,20 @@ spill_inline_unique :: proc(h: ^Checker, fo: ^Factored_Open) -> ^Arr_Open_State 
 }
 
 @(private = "file")
-uniq_bucket_add :: proc(h: ^Checker, st: ^Arr_Open_State, hv: u64, is_scalar: bool, tok: tape.Token, ref: rules.Node_Ref) -> bool {
-	entry := Unique_Entry{hash = hv, is_scalar = is_scalar, tok = tok, ref = ref}
-	if prevs, exists := &st.uniq_buckets[hv]; exists {
-		if _, aerr := append(prevs, entry); aerr != nil {
-			h.fatal = .No_Memory
-			return false
-		}
-		return true
-	}
-	list, lerr := make([dynamic]Unique_Entry, 0, 2, h.scratch)
-	_, aerr := append(&list, entry)
-	_, _, _, merr := map_entry(&st.uniq_buckets, hv)
-	if lerr != nil || aerr != nil || merr != nil {
-		delete(list)
+uniq_bucket_add :: proc(h: ^Checker, st: ^Arr_Open_State, hv: u64, entry: Unique_Entry) -> bool {
+	_, head, inserted, merr := map_entry(&st.uniq_heads, hv)
+	if merr != nil {
 		h.fatal = .No_Memory
 		return false
 	}
-	st.uniq_buckets[hv] = list
+	entry := entry
+	entry.next = -1 if inserted else head^
+	if _, aerr := append(&st.uniq_entries, entry); aerr != nil {
+		if inserted { head^ = -1 }
+		h.fatal = .No_Memory
+		return false
+	}
+	head^ = i32(len(st.uniq_entries) - 1)
 	return true
 }
 
@@ -306,36 +314,34 @@ uniq_bucket_check :: proc(h: ^Checker, st: ^Arr_Open_State, val: rules.Value) ->
 		h.fatal = .No_Memory
 		return 0, false, false
 	}
-	if prevs, exists := &st.uniq_buckets[hv]; exists {
-		pnodes: [1]tape.Node = ---
-		pdoc: tape.Document = ---
-		for &p in prevs^ {
-			if !charge_step_one(h) { return 0, false, false }
-			pval: rules.Value
-			if p.is_scalar {
-				pnodes[0] = tape.Node(p.tok)
-				pdoc = tape.Document{src = h.src, nodes = pnodes[:], format = h.format, ext = h.xml_ext}
-				pval = rules.Node_Ref{doc = &pdoc, node = 0}
-			} else {
-				if p.ref.doc.ext == nil && h.xml_ext != nil { p.ref.doc.ext = h.xml_ext }
-				pval = p.ref
-			}
-			eq, eerr := rules.value_equal(val, pval, h.dups, h.scratch)
-			if eerr != nil {
-				h.fatal = .No_Memory
-				return 0, false, false
-			}
-			if eq { return hv, true, true }
+	idx, exists := st.uniq_heads[hv]
+	for exists && idx >= 0 {
+		p := &st.uniq_entries[idx]
+		if !charge_step_one(h) { return 0, false, false }
+		pval: rules.Value
+		if p.is_scalar {
+			st.prev.node[0] = tape.Node(p.tok)
+			pval = rules.Node_Ref{doc = &st.prev.doc, node = 0}
+		} else {
+			if p.ref.doc.ext == nil && h.xml_ext != nil { p.ref.doc.ext = h.xml_ext }
+			pval = p.ref
 		}
+		eq, eerr := rules.value_equal(val, pval, h.dups, h.scratch)
+		if eerr != nil {
+			h.fatal = .No_Memory
+			return 0, false, false
+		}
+		if eq { return hv, true, true }
+		idx = p.next
 	}
 	return hv, false, true
 }
 
 @(private = "file")
 check_arr_unique_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> bool #no_bounds_check {
-	if fo.using_inline_uniq && (t.kind == .String && (t.spelling & tape.SPELLING_DECODE == 0)) && h.arr_uniq_n < 32 {
+	if fo.using_inline_uniq && (t.kind == .String && (t.spelling & tape.SPELLING_DECODE == 0)) && int(h.arr_uniq_n) < INLINE_UNIQUE_STRINGS {
 		s := string(h.src[t.lo:][:t.n])
-		hv := member_hash(s) & 63
+		hv := member_hash(s) & (INLINE_UNIQUE_SLOTS - 1)
 		for {
 			slot := h.arr_uniq_slots[hv]
 			if slot == 0 {
@@ -347,21 +353,20 @@ check_arr_unique_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) 
 				return true
 			}
 			if h.arr_uniq_strs[slot - 1] == s { return false }
-			hv = (hv + 1) & 63
+			hv = (hv + 1) & (INLINE_UNIQUE_SLOTS - 1)
 		}
 	}
 	st := spill_inline_unique(h, fo)
 	if st == nil { return false }
-	nodes := [1]tape.Node{tape.Node(t)}
-	doc := tape.Document{src = h.src, nodes = nodes[:], format = h.format, ext = h.xml_ext}
-	hv, is_dup, ok := uniq_bucket_check(h, st, rules.Node_Ref{doc = &doc, node = 0})
+	st.cur.node[0] = tape.Node(t)
+	hv, is_dup, ok := uniq_bucket_check(h, st, rules.Node_Ref{doc = &st.cur.doc, node = 0})
 	if !ok || is_dup { return false }
-	_ = uniq_bucket_add(h, st, hv, true, t, {})
+	_ = uniq_bucket_add(h, st, hv, {is_scalar = true, tok = t})
 	return true
 }
 
 @(private = "file")
-check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Document, doc_ptr: ^tape.Document, node: tape.Node_Index, adopted_copy: bool) -> (unique: bool, kept: bool) {
+check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Document, doc_ptr: ^tape.Document, node: tape.Node_Index) -> (unique: bool, kept: bool) {
 	st := spill_inline_unique(h, fo)
 	if st == nil { return false, false }
 	local_doc := doc_val
@@ -369,7 +374,7 @@ check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Docu
 	if cur_doc.ext == nil && h.xml_ext != nil { cur_doc.ext = h.xml_ext }
 	hv, is_dup, ok := uniq_bucket_check(h, st, rules.Node_Ref{doc = cur_doc, node = node})
 	if !ok || is_dup { return false, false }
-	if adopted_copy {
+	if doc_ptr == nil {
 		heap_doc, derr := new(tape.Document, h.scratch)
 		if derr != nil {
 			h.fatal = .No_Memory
@@ -381,30 +386,31 @@ check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Docu
 			h.fatal = .No_Memory
 			return false, false
 		}
-		_ = uniq_bucket_add(h, st, hv, false, {}, rules.Node_Ref{doc = heap_doc, node = node})
+		_ = uniq_bucket_add(h, st, hv, {ref = {doc = heap_doc, node = node}})
 		return true, true
 	}
-	_ = uniq_bucket_add(h, st, hv, false, {}, rules.Node_Ref{doc = doc_ptr, node = node})
+	_ = uniq_bucket_add(h, st, hv, {ref = {doc = doc_ptr, node = node}})
 	return true, false
 }
 
 @(private = "file")
-set_u64_slot :: proc(arr: ^[dynamic]u64, idx: u64, val: u64) {
-	for len(arr^) <= int(idx) {
-		append(arr, 0)
+set_u64_slot :: proc(h: ^Checker, arr: ^[dynamic]u64, idx: u64, val: u64) -> bool {
+	i := int(idx)
+	for len(arr^) <= i {
+		if _, err := append(arr, 0); err != nil {
+			h.fatal = .No_Memory
+			return false
+		}
 	}
-	arr^[idx] = val
+	arr^[i] = val
+	return true
 }
 
 @(private = "file")
 record_arr_elem_pos_and_refuse :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member, elem_idx: u64, val_at: u64) {
 	f := fo.factor
-	if f.uneval_false || len(f.closings) > 0 {
-		st := ensure_arr_state(h, fo)
-		if st == nil { return }
-		set_u64_slot(&st.elem_at, elem_idx, val_at)
-	}
-	if fm != nil && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 {
+	if (f.uneval_false || len(f.closings) > 0) && !set_u64_slot(h, &fo.arr_state.elem_at, elem_idx, val_at) { return }
+	if fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 {
 		factored_buf_err(h, fo, Factored_Err{
 			kind = .Direct,
 			no_emit_mask = f.no_emit_mask,
@@ -418,6 +424,8 @@ record_arr_elem_pos_and_refuse :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Fac
 	}
 }
 
+// Marks `uniqueItems` failed and records its first error when one may be recorded. True when the failure alone decides
+// the check, so the walk may stop.
 @(private = "file")
 record_arr_unique_fail :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 	f := fo.factor
@@ -432,18 +440,6 @@ record_arr_unique_fail :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 		}
 	}
 	return fa.spine_unique && h.sink == nil && h.dups != .Last && h.dups != .Group && h.nest_depth == 0 && h.nf == 1 && h.choice_depth == 0
-}
-
-@(private = "file")
-record_prefix_eval :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member, elem_idx: u64) -> bool {
-	f := fo.factor
-	if fm == nil || (!f.uneval_false && len(f.closings) == 0) || elem_idx >= u64(len(f.arr.prefix)) {
-		return true
-	}
-	st := ensure_arr_state(h, fo)
-	if st == nil { return false }
-	set_u64_slot(&st.elem_evals, elem_idx, fm.evals)
-	return true
 }
 
 @(private)
@@ -467,16 +463,11 @@ factored_arr_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (
 		record_arr_elem_pos_and_refuse(h, fo, fm, elem_idx, t.lo)
 		if h.fatal != .None { return true }
 	}
-	if fm != nil {
-		fo.failed |= fm.refuse
-		if !record_prefix_eval(h, fo, fm, elem_idx) || factored_scalar(h, fo, t) || h.fatal != .None {
-			return true
-		}
-	}
+	fo.failed |= fm.refuse
+	if factored_scalar(h, fo, t) || h.fatal != .None { return true }
 
 	if len(fa.contains) > 0 {
-		st := ensure_arr_state(h, fo)
-		if st == nil { return true }
+		st := fo.arr_state
 		cmask := u64(0)
 		for c, ci in fa.contains {
 			if !charge_step_one(h) { return true }
@@ -486,7 +477,7 @@ factored_arr_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (
 			}
 			if h.fatal != .None { return true }
 		}
-		if f.uneval_false || len(f.closings) > 0 { set_u64_slot(&st.contains_evals, elem_idx, cmask) }
+		if cmask != 0 && !set_u64_slot(h, &st.contains_evals, elem_idx, cmask) { return true }
 	}
 	return can_doom_factored(h, f, fo.failed)
 }
@@ -500,7 +491,6 @@ factored_arr_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -
 
 	fm := factored_arr_elem_member(fa, elem_idx)
 	fo.active_member = fm
-	if !record_prefix_eval(h, fo, fm, elem_idx) { return nil, false, false, false, true }
 	if fo.collect_errors {
 		record_arr_elem_pos_and_refuse(h, fo, fm, elem_idx, t.lo)
 		if h.fatal != .None { return nil, false, false, false, true }
@@ -521,28 +511,25 @@ factored_arr_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -
 }
 
 @(private)
-factored_arr_finish_elem_capture :: proc(h: ^Checker, doc_val: tape.Document, owner: ^Record, fo_idx: int, fm: ^Factor_Member, at: u64) -> (ok: bool, adopted: bool) {
+factored_arr_finish_elem_capture :: proc(h: ^Checker, doc_val: tape.Document, fo_idx: int, fm: ^Factor_Member) -> (ok: bool, adopted: bool) {
 	fo := factored_at(h, fo_idx)
-	return factored_arr_eval_elem_node(h, doc_val, nil, 0, fo_idx, fm, fo.seen_count - 1, adopt_doc = true)
+	return factored_arr_eval_elem_node(h, doc_val, nil, 0, fo_idx, fm, fo.seen_count - 1)
 }
 
 @(private)
-factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member, elem_idx: u64, adopt_doc: bool) -> (ok: bool, adopted: bool) {
+factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member, elem_idx: u64) -> (ok: bool, adopted: bool) {
 	local_doc := doc_val
 	cur_doc := doc_ptr if doc_ptr != nil else &local_doc
 	fo := factored_at(h, fo_idx)
 	f := fo.factor
 	fa := f.arr
 
-	if fm != nil {
-		fo.failed |= fm.refuse
-		if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm) || h.fatal != .None { return false, false }
-		fo = factored_at(h, fo_idx)
-	}
+	fo.failed |= fm.refuse
+	if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm) || h.fatal != .None { return false, false }
+	fo = factored_at(h, fo_idx)
 
 	if len(fa.contains) > 0 {
-		st := ensure_arr_state(h, fo)
-		if st == nil { return false, false }
+		st := fo.arr_state
 		cmask := u64(0)
 		for c, ci in fa.contains {
 			if !charge_step_one(h) { return false, false }
@@ -553,11 +540,11 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 			if h.fatal != .None { return false, false }
 			fo = factored_at(h, fo_idx)
 		}
-		if f.uneval_false || len(f.closings) > 0 { set_u64_slot(&st.contains_evals, elem_idx, cmask) }
+		if cmask != 0 && !set_u64_slot(h, &st.contains_evals, elem_idx, cmask) { return false, false }
 	}
 
 	if fa.need_unique && (!fo.arr_unique_failed || (!fo.collect_errors && (fa.unique_parts & ~fo.failed) != 0)) {
-		uniq, kept := check_arr_unique_ref(h, fo, local_doc, doc_ptr, node, adopt_doc)
+		uniq, kept := check_arr_unique_ref(h, fo, local_doc, doc_ptr, node)
 		adopted = kept
 		if h.fatal != .None { return false, adopted }
 		fo = factored_at(h, fo_idx)
@@ -566,6 +553,8 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 	return !can_doom_factored(h, f, fo.failed), adopted
 }
 
+// Whether every item of an array of `count` items is evaluated by an active part. A slot of `contains_evals` that was
+// never written, or lies past its end, is zero.
 @(private)
 all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_State, count: u64, active: u64) -> bool #no_bounds_check {
 	if count == 0 { return true }
@@ -579,7 +568,7 @@ all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_Stat
 	pref_n := int(min(count, u64(len(fa.prefix))))
 	for i in 0 ..< int(count) {
 		if i < pref_n {
-			pe := st.elem_evals[i] if (st != nil && i < len(st.elem_evals)) else fa.prefix[i].evals
+			pe := fa.prefix[i].evals
 			if (pe & active) != 0 { continue }
 		} else if eval_all {
 			return true

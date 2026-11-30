@@ -23,7 +23,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cs
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator, dsv_opts: tape.Dsv_Options) -> schema_check.Result {
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = dsv_opts}
 	if _, refused := pass_options(S, walk_opts); refused != nil {
-		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}, walk_err = refused}
+		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}}
 	}
 	rb: hook.Read_Budget
 	out_alloc := hook.read_budget(&rb, walk_opts, allocator)
@@ -38,7 +38,7 @@ check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, 
 		case tape.Exceeded:           kind = .Exceeded
 		case runtime.Allocator_Error: kind = .No_Memory
 		}
-		return {valid = false, err = {kind = kind, walk_err = e}, walk_err = e}
+		return {valid = false, err = {kind = kind, walk_err = e}}
 	}
 	return check_as(src, plan, S, true, opts, walk_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, opts, walk_opts, sink, allocator)
 }

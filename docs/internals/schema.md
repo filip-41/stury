@@ -108,7 +108,38 @@ Leaf :: struct {
 
 ---
 
+## 2. `lib/schema/check`: Compiled Plans and the Streaming Check
+
+`check` turns a `rules.Description` into a `Plan` and judges instances against it during the walk, without building a document unless a keyword needs one. It imports no format: decoding, numbers and duplicate keys come through `tape.Document.format` and the walk, and its tests run over the shared mock format in `test/mock`.
+
+### The plan
+
+`compile` gives an immutable `Plan` that any number of threads can share. Its records are exactly `hook.EXPECTED_STRIDE` (48) bytes, so an `.Expects` walk matches member keys in schema order against the plan directly and calls the hook only on a mismatch or a leaf. Hot flags sit in the record. Object blocks (member hash table, bloom mask over the names, required members) and applicator links sit in cold side tables that only the records that need them reach.
+
+Compiling goes in three steps:
+
+- `allOf` and `$ref` chains are conjoined into one node where the conjuncts merge, so a deep chain costs one verdict rather than one per level. A conjunct that cannot merge marks every closure holding it as refused, and compile then keeps the arms apart.
+- Each node becomes records: scalar rules compile to a `rules.Leaf`, objects to blocks, and arrays to `items`/`prefixItems` links.
+- What the stream cannot judge on the fly becomes a held applicator: `uniqueItems`, container `const`/`enum`, `contains`, the unevaluated keywords, `dependentSchemas`, and the combinators whose arms disagree on a value's type.
+
+Compile is linear in anchors, ref chains, `oneOf` arms, unevaluated chains and merged members. Each site's keyword location spells every `$ref` it passes, so many members over one long chain grow with members times chain length. Every allocation is checked: a refused one ends the compile with `.No_Memory`, never with a partial plan or `.Unsupported`.
+
+### Judging a stream
+
+The checker is a walk hook. Scalars are judged against their leaf as the walk reads them, members are found through the block's table, and a container that needs nothing below it is skipped by the walk, which still judges its bytes.
+
+A held applicator captures the value it covers through a `build.Builder` and judges it when the value closes, so only that value becomes a document. `anyOf`/`oneOf` over objects and arrays is factored: the arms compile into one circuit of parts with one bit each, the value is read once, and the arms' verdicts are read off the bits at the close. `unevaluatedProperties` and `unevaluatedItems` are answered from a static analysis of what each node evaluates when it passes, so most of them need no held value.
+
+A check may read its input more than once, and only when the first read cannot answer. The first read is factored. When a factored circuit fails under a sink with `Options.arm_errors` and cannot replay its arms' failures, the check reads again with factoring off, so each arm reports its own. A held value is judged again from its own bytes when its format has `.Walks_Alone`, else the whole input is read again. When duplicate keys under `.First` change what a held value sees, it reads again judging duplicates. Under `.Last` or `.Group`, a held value with duplicates falls back to `check_document` over a built document. `.Refuse` duplicates use `Refusing_Checker`, which tracks open keys. `check_document` walks a built document with an explicit stack and gives the same answers as the stream.
+
+### Errors
+
+Without a `Sink`, a check stops at its first failure and `Result.err` names it, with its strings in the result's own arena. Under `.Last` a later repeat of a key in a container still open could replace the failing value, so the check walks those containers once more looking only for repeated keys, and reads again in full when it finds one. With a sink, the check collects every failure, orders the entries by location, and `Result.err` is the first entry, living in the sink's arena. A failed `oneOf` or `anyOf` is one entry at its keyword and a failed `not` one entry at `not`, beside every failure outside them and the errors of the branch an `if` picks. `Options.arm_errors` adds the errors of each failed arm, which costs a second read of the failed value. A repeated key under `.Refuse` is named at the root. A stream check under `.Last` whose later repeat of a key needs a document refuses with `.Unsupported` when no builder was given. A failure to allocate, a spent budget and a walk error end the check whatever the sink, with `Result.err.walk_err` holding the walk's error. Held judging and error paths are bounded like the walk: values nested past the sub-checker limit are refused, not overflowed.
+
+---
+
 ## Key Files and Testing
 
 - **`lib/schema/rules/`:** `description.odin`, `value.odin`, `decimal.odin`, `leaf.odin`, `format.odin`, `format_name.odin`, `format_idna.odin`, `uri.odin`, plus `tables/idna.bin`, `tables/idna_map.bin`, and `tables/idna_pool.bin`.
 - **`lib/schema/rules/test/`:** `helpers.odin` (format-free mock formats covering `.Last`/`.Group`/`.First`, interior-subslice decoders, binary/wide/undecodable numbers, and synthetic tabular/document builders) and `rules_test.odin` — format-free root tests covering schema IR helpers and `branches` OOM/limit sweeps, `Value` decoding/hashing/equality across wide decimals and `.Group`/`.First` policies, `Decimal` normalization/comparison/formatting/`multiple_of` paths, `Leaf` merging/compilation/judging/enum lookup and OOM sweeps, all 19 string formats (including `.Regex` OOM sweeps), Punycode, IDNA contextual/Bidi/CJK rules, and RFC 3986/3987/6570 URI/IRI/template validation.
+- **`lib/schema/check/`:** `plan.odin` (plan and compile), `conjoin.odin`, `evaluated.odin` (what a node evaluates), `arms.odin` (held applicators), `factor.odin` and `factor_array.odin` (factored circuits), `checker.odin` (the hook, `check_stream`, `check_document`), `error.odin`. Tests in `lib/schema/check/test/` run over `test/mock`, including allocation-failure sweeps of compile and check, compile-scale shapes and deep schemas under deadlines.

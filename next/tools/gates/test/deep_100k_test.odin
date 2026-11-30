@@ -683,7 +683,7 @@ run_schema_100k :: proc(op: int, text: []u8) -> bool {
 	case 0:
 		r := stury.check_schema(text, json.Spec.Json, compiled)
 		defer stury.destroy_check_result(&r)
-		return !r.valid && (r.err.kind == .Exceeded || is_depth_exceeded(r.walk_err) || is_depth_exceeded(r.err.walk_err))
+		return !r.valid && (r.err.kind == .Exceeded || is_depth_exceeded(r.err.walk_err))
 
 	case 1:
 		r := stury.check_schema(text, json.Spec.Json, compiled, {budget = DEEP_BUDGET})
@@ -695,7 +695,7 @@ run_schema_100k :: proc(op: int, text: []u8) -> bool {
 		defer delete(bad)
 		r := stury.check_schema(bad, json.Spec.Json, compiled, {budget = DEEP_BUDGET})
 		defer stury.destroy_check_result(&r)
-		return !r.valid && r.walk_err == nil && r.err.kind != .Exceeded
+		return !r.valid && r.err.walk_err == nil && r.err.kind != .Exceeded
 
 	case 3:
 		doc, berr := json.build(text, .Json, {budget = DEEP_BUDGET})

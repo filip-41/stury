@@ -28,7 +28,7 @@ Options :: tape.Options
 @(private)
 REWALK :: #config(JSON_REWALK, true)
 
-CAPS :: tape.Caps{.Rewalk, .Json_Numbers} when REWALK else tape.Caps{.Json_Numbers}
+CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers} when REWALK else tape.Caps{.Walks_Alone, .Json_Numbers}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {

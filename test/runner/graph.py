@@ -538,7 +538,7 @@ class StampStore:
     def prune(self) -> None:
         """Removes stamps that last passed over `STAMP_MAX_AGE_DAYS` ago, those past `STAMP_KEEP_PER_JOB` per job, and the keyless stamps of the old layout."""
         newest_first: list[tuple[float, str]] = []
-        for stamp in self._present:
+        for stamp in list(self._present):
             try:
                 newest_first.append((os.stat(self.dir / stamp).st_mtime, stamp))
             except OSError:
