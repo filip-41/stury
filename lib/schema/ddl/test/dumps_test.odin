@@ -10,7 +10,7 @@ import "stury:test/util"
 test_table_check_not_null_makes_the_column_required :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, "CREATE TABLE t (x INT, y INT, CHECK (x IS NOT NULL), CONSTRAINT y_nn CHECK (y IS NOT NULL AND y > 0));")
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"x": 1, "y": 1}`, true)
 	expect_row(t, c, `{"y": 1}`, false)
 	expect_row(t, c, `{"x": null, "y": 1}`, false)
@@ -22,7 +22,7 @@ test_table_check_not_null_makes_the_column_required :: proc(t: ^testing.T) {
 test_columns_named_like_index_keywords :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, "CREATE TABLE t (key mood, index mood, b INT, KEY k_b (b), INDEX (b));")
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"key": "x", "index": "y", "b": 1}`, true)
 	expect_row(t, c, `{"key": "x", "other": 1}`, false)
 }
@@ -44,7 +44,7 @@ CREATE TABLE public.accounts (
     CONSTRAINT accounts_slug_check CHECK ((slug ~ '^[a-z]+$'::text)),
     CONSTRAINT accounts_id_check CHECK ((id > 0))
 );`)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	testing.expect_value(t, c.meta.uncompiled_checks, 1)
 	expect_row(t, c, `{"id": 1, "code": "a", "status": "open", "tier": "pro", "slug": "x"}`, true)
 	expect_row(t, c, `{"id": 1, "code": "a", "status": "closed", "tier": null}`, true)
@@ -67,7 +67,7 @@ test_checks_of_other_operators_are_counted :: proc(t: ^testing.T) {
 	m int CHECK (m > 0 AND m < ALL (ARRAY[10, 20]))
 );`
 	c := must_compile(t, sql)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	testing.expect_value(t, c.meta.uncompiled_checks, 6)
 	expect_row(t, c, `{"a": 3, "tags": [], "b": 1, "n": "admin", "j": 1, "m": 30}`, true)
 	expect_row(t, c, `{"m": 0}`, false)
@@ -109,7 +109,7 @@ CREATE TABLE public.items (
 );
 ALTER TABLE ONLY public.items ADD CONSTRAINT items_pkey PRIMARY KEY (id);
 `)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	testing.expect_value(t, c.meta.table_name, "items")
 	expect_row(t, c, `{"id": 1, "price": 2.5}`, true)
 	expect_row(t, c, `{"id": 1, "price": 2.505}`, false)
@@ -134,7 +134,7 @@ test_rows_as_a_database_takes_them :: proc(t: ^testing.T) {
 	other INT CHECK (other NOT IN (1, NULL)),
 	CHECK (a > 0 OR b > 0)
 );`)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"b": -1, "at": "2024-03-01T10:00:00"}`, true)
 	expect_row(t, c, `{"b": 1, "at": "2024-03-01 10:00:00.25", "clock": "10:00:00", "tz": "2024-03-01T10:00:00+02:00"}`, true)
 	expect_row(t, c, `{"b": 1, "at": "2024-03-01", "tags": ["a", null]}`, true)
@@ -146,10 +146,10 @@ test_rows_as_a_database_takes_them :: proc(t: ^testing.T) {
 
 	// Whole rows are unique only when a key of required columns makes them so.
 	rows := must_compile(t, "CREATE TABLE r (id SERIAL PRIMARY KEY, email TEXT UNIQUE, n INT);", {as_array = true})
-	defer ddl.destroy(rows)
+	defer destroy(rows)
 	expect_row(t, rows, `[{"email": null, "n": 1}, {"email": null, "n": 1}]`, true)
 	keyed := must_compile(t, "CREATE TABLE r (id INT PRIMARY KEY, n INT);", {as_array = true})
-	defer ddl.destroy(keyed)
+	defer destroy(keyed)
 	expect_row(t, keyed, `[{"id": 1, "n": 1}, {"id": 1, "n": 1}]`, false)
 }
 
@@ -181,7 +181,7 @@ ALTER TABLE ONLY public.users
 ALTER TABLE public.users ADD CONSTRAINT users_email_check CHECK (((email)::text <> ''::text));
 \unrestrict 3kFzB1
 `)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	testing.expect_value(t, c.meta.table_name, "users")
 	testing.expect_value(t, len(c.meta.primary_key), 1)
 	testing.expect_value(t, len(c.meta.foreign_keys), 1)
@@ -201,15 +201,15 @@ CREATE TABLE tags(a, b, CHECK (a IS NOT DISTINCT FROM b), CHECK (CASE WHEN a = 1
 CREATE INDEX ix ON users(name);
 CREATE TRIGGER tr AFTER INSERT ON users BEGIN UPDATE users SET score = 0 WHERE id = new.id; END;`
 	users := must_compile(t, sql)
-	defer ddl.destroy(users)
+	defer destroy(users)
 	testing.expect_value(t, users.meta.uncompiled_checks, 1)
 	expect_row(t, users, `{"name": "x", "score": 1}`, true)
 	expect_row(t, users, `{"name": "x", "score": -1}`, false)
 	seq := must_compile(t, sql, {table_name = "sqlite_sequence"})
-	defer ddl.destroy(seq)
+	defer destroy(seq)
 	expect_row(t, seq, `{"name": "users", "seq": 3}`, true)
 	tags := must_compile(t, sql, {table_name = "tags"})
-	defer ddl.destroy(tags)
+	defer destroy(tags)
 	testing.expect_value(t, tags.meta.uncompiled_checks, 2)
 	expect_row(t, tags, `{"a": [1], "b": "x"}`, true)
 }
@@ -224,12 +224,12 @@ CREATE TABLE measurement (city_id int NOT NULL, logdate date NOT NULL) PARTITION
 CREATE TABLE measurement_y2006m02 PARTITION OF measurement FOR VALUES FROM ('2006-02-01') TO ('2006-03-01');
 CREATE TABLE typed OF some_type;`
 	posts := must_compile(t, sql)
-	defer ddl.destroy(posts)
+	defer destroy(posts)
 	expect_row(t, posts, `{"s": "live", "m": 50, "l": "ab"}`, true)
 	expect_row(t, posts, `{"s": "open"}`, false)
 	expect_row(t, posts, `{"s": "live", "l": "b"}`, false)
 	part := must_compile(t, sql, {table_name = "measurement"})
-	defer ddl.destroy(part)
+	defer destroy(part)
 	expect_row(t, part, `{"city_id": 1, "logdate": "2006-02-03"}`, true)
 	missing := compile_error(t, sql, {table_name = "measurement_y2006m02"})
 	testing.expect_value(t, missing.kind, ddl.Error_Kind.No_Table)
@@ -240,7 +240,7 @@ CREATE TABLE typed OF some_type;`
 test_array_dimensions :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, "CREATE TABLE t (a int[3], b int ARRAY[2], c text[][], [d e] int);")
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"a": [1], "b": [2, 3], "c": ["x"], "d e": 1}`, true)
 	expect_row(t, c, `{"a": 1}`, false)
 }
@@ -250,7 +250,7 @@ test_array_dimensions :: proc(t: ^testing.T) {
 test_escape_string_numbers :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, `CREATE TABLE t (a text CHECK (a = E'\x41\102é\U0001F600\xg'));`)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"a": "ABé😀xg"}`, true)
 	expect_row(t, c, `{"a": "x41102u00e9U0001F600xg"}`, false)
 }
@@ -260,7 +260,7 @@ test_escape_string_numbers :: proc(t: ^testing.T) {
 test_number_compared_with_text :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, "CREATE TABLE t (s TEXT CHECK (s > 5), u TEXT CHECK (u > 5 OR u = 'q'), v TEXT CHECK (v BETWEEN 1 AND 2));")
-	defer ddl.destroy(c)
+	defer destroy(c)
 	testing.expect_value(t, c.meta.uncompiled_checks, 3)
 	expect_row(t, c, `{"s": "abc", "u": "abc", "v": "abc"}`, true)
 }
@@ -271,10 +271,26 @@ test_mysqldump_backslash_quotes :: proc(t: ^testing.T) {
 	util.deadline(t)
 	sql := "CREATE TABLE `t` (`a` varchar(9) CHECK (`a` <> 'x\\'y'));\nINSERT INTO `t` VALUES ('it\\'s; x'),('\\\\');\nCREATE TABLE `u` (`b` int NOT NULL);\n"
 	c := must_compile(t, sql, {table_name = "u"})
-	defer ddl.destroy(c)
+	defer destroy(c)
 	expect_row(t, c, `{"b": 1}`, true)
 	d := must_compile(t, sql, {table_name = "t"})
-	defer ddl.destroy(d)
+	defer destroy(d)
 	expect_row(t, d, `{"a": "x'y"}`, false)
 	expect_row(t, d, `{"a": "x\\'y"}`, true)
+}
+
+// MySQL keeps the backslash of `\%` and `\_` in a string, so a `LIKE` reads them as literal, while `E'\%'` is `%`.
+// MySQL has no numeric escapes but `\0`, and `\Z` is Control-Z.
+@(test)
+test_backslash_percent_in_a_like :: proc(t: ^testing.T) {
+	util.deadline(t)
+	my := must_compile(t, "CREATE TABLE `t` (`a` text CHECK (`a` LIKE 'a\\%'), `b` text CHECK (`b` LIKE 'b\\_'), `c` text CHECK (`c` = 'x\\x41\\Z'));")
+	defer destroy(my)
+	expect_row(t, my, `{"a": "a%", "b": "b_", "c": "xx41\u001a"}`, true)
+	expect_row(t, my, `{"c": "xA"}`, false)
+	expect_row(t, my, `{"a": "ab"}`, false)
+	expect_row(t, my, `{"b": "bc"}`, false)
+	pg := must_compile(t, "CREATE TABLE t (a text CHECK (a LIKE E'a\\%'));")
+	defer destroy(pg)
+	expect_row(t, pg, `{"a": "ab"}`, true)
 }

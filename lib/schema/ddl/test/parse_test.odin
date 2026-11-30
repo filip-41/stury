@@ -45,7 +45,7 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	users := must_compile(t, DIALECTS)
-	defer ddl.destroy(users)
+	defer destroy(users)
 	testing.expect_value(t, users.meta.schema_name, "public")
 	testing.expect_value(t, users.meta.table_name, "users")
 	testing.expect_value(t, len(users.meta.primary_key), 1)
@@ -62,7 +62,7 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 	expect_row(t, users, `{"user_id": 1, "email": "alice@example.com", "status": "deleted", "parent_id": 0}`, false)
 
 	orders := must_compile(t, DIALECTS, {table_name = "ORDERS"})
-	defer ddl.destroy(orders)
+	defer destroy(orders)
 	testing.expect_value(t, orders.meta.schema_name, "billing")
 	testing.expect_value(t, orders.meta.table_name, "orders")
 	testing.expect_value(t, len(orders.meta.primary_key), 2)
@@ -77,7 +77,7 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 	expect_row(t, orders, `{"tenant_id": 1, "order_no": 42, "total": 19.999}`, false)
 
 	qualified := must_compile(t, DIALECTS, {table_name = "billing.orders"})
-	defer ddl.destroy(qualified)
+	defer destroy(qualified)
 	testing.expect_value(t, qualified.meta.table_name, "orders")
 
 	missing := compile_error(t, DIALECTS, {table_name = "nonexistent"})
@@ -158,14 +158,14 @@ test_type_modifiers_and_parameters :: proc(t: ^testing.T) {
 	ddl.error_destroy(&many)
 
 	one := must_compile(t, "CREATE TABLE t (x UNSIGNED INT NOT NULL);")
-	defer ddl.destroy(one)
+	defer destroy(one)
 	expect_row(t, one, `{"x": 0}`, true)
 	expect_row(t, one, `{"x": 4294967295}`, true)
 	expect_row(t, one, `{"x": -1}`, false)
 
 	// A scale past the precision leaves the number unbounded.
 	huge := must_compile(t, "CREATE TABLE t (v DECIMAL(38, 18446744073709551516) NOT NULL);")
-	defer ddl.destroy(huge)
+	defer destroy(huge)
 	expect_row(t, huge, `{"v": 12.34}`, true)
 
 	for sql in ([?]string{
@@ -188,7 +188,7 @@ test_text_past_four_gib_is_refused :: proc(t: ^testing.T) {
 	when size_of(int) == 8 {
 		text := "CREATE TABLE t (a INT);"
 		long := ([^]u8)(raw_data(text))[:1 << 32 + 1]
-		c, err := ddl.compile_ddl(long)
+		c, err := compile(long)
 		testing.expect(t, c == nil)
 		testing.expect_value(t, err.kind, ddl.Error_Kind.Too_Large)
 		ddl.error_destroy(&err)

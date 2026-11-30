@@ -18,18 +18,18 @@ import "stury:toml"
 import "stury:yaml"
 
 @(private = "file")
-must_compile :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, loc := #caller_location) -> ^ddl.Compiled {
-	c, err := ddl.compile_ddl(transmute([]u8)sql, opts)
+must_compile :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, loc := #caller_location) -> ^Compiled {
+	c, err := compile(transmute([]u8)sql, opts)
 	if err.kind != .None {
 		defer ddl.error_destroy(&err)
-		testing.expectf(t, false, "compile_ddl failed: kind=%v line=%d col=%d msg=%q table=%q col=%q", err.kind, err.line, err.col, err.message, err.table, err.column, loc = loc)
+		testing.expectf(t, false, "compile failed: kind=%v line=%d col=%d msg=%q table=%q col=%q", err.kind, err.line, err.col, err.message, err.table, err.column, loc = loc)
 		return nil
 	}
 	return c
 }
 
 @(private = "file")
-expect_json :: proc(t: ^testing.T, c: ^ddl.Compiled, text: string, want: bool, loc := #caller_location) {
+expect_json :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, loc := #caller_location) {
 	if c == nil {
 		return
 	}
@@ -81,7 +81,7 @@ ddl_lex_parse_dialects_and_multitable :: proc(t: ^testing.T) {
 
 	// Default selection picks first table (`public.users`)
 	c_users := must_compile(t, sql)
-	defer ddl.destroy(c_users)
+	defer destroy(c_users)
 	testing.expect_value(t, c_users.meta.schema_name, "public")
 	testing.expect_value(t, c_users.meta.table_name, "users")
 	testing.expect_value(t, len(c_users.meta.primary_key), 1)
@@ -100,7 +100,7 @@ ddl_lex_parse_dialects_and_multitable :: proc(t: ^testing.T) {
 
 	// Select second table by unqualified name (case-insensitive)
 	c_orders := must_compile(t, sql, {table_name = "ORDERS"})
-	defer ddl.destroy(c_orders)
+	defer destroy(c_orders)
 	testing.expect_value(t, c_orders.meta.schema_name, "billing")
 	testing.expect_value(t, c_orders.meta.table_name, "orders")
 	testing.expect_value(t, len(c_orders.meta.primary_key), 2)
@@ -116,11 +116,11 @@ ddl_lex_parse_dialects_and_multitable :: proc(t: ^testing.T) {
 
 	// Select by schema-qualified name
 	c_qual := must_compile(t, sql, {table_name = "billing.orders"})
-	defer ddl.destroy(c_qual)
+	defer destroy(c_qual)
 	testing.expect_value(t, c_qual.meta.table_name, "orders")
 
 	// Missing table returns `.No_Table`
-	_, missing_err := ddl.compile_ddl(transmute([]u8)sql, {table_name = "nonexistent"})
+	_, missing_err := compile(transmute([]u8)sql, {table_name = "nonexistent"})
 	defer ddl.error_destroy(&missing_err)
 	testing.expect_value(t, missing_err.kind, ddl.Error_Kind.No_Table)
 }
@@ -153,7 +153,7 @@ ddl_sql_types_options_and_formats :: proc(t: ^testing.T) {
 	);
 	`
 	c := must_compile(t, sql)
-	defer ddl.destroy(c)
+	defer destroy(c)
 
 	good := `{
 		"id": "550e8400-e29b-41d4-a716-446655440000",
@@ -195,7 +195,7 @@ ddl_sql_types_options_and_formats :: proc(t: ^testing.T) {
 
 	// `strict_columns = false` and `default_optional = false`
 	c_opts := must_compile(t, sql, {strict_columns = false, default_optional = false})
-	defer ddl.destroy(c_opts)
+	defer destroy(c_opts)
 	// Missing `active` (has DEFAULT TRUE) now fails because `default_optional = false`!
 	expect_json(t, c_opts, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"US","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
 	// With `active` present AND extra field -> passes because `strict_columns = false`!
@@ -227,7 +227,7 @@ ddl_check_expressions_and_3vl :: proc(t: ^testing.T) {
 	`
 
 	c := must_compile(t, sql)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	// Cross-column `CHECK (end_day >= start_day)` is recorded in `uncompiled_checks`.
 	testing.expect_value(t, c.meta.uncompiled_checks, 1)
 
@@ -288,7 +288,7 @@ ddl_check_expressions_and_3vl :: proc(t: ^testing.T) {
 	expect_json(t, c, `{"sku":"PRD_100","name":"Widget","tier":"pro","region":"EU","rating":3,"code":1,"kind":"remote","url":null,"start_day":1,"end_day":2}`, false)
 
 	// With `strict_checks = true`, cross-column `CHECK (end_day >= start_day)` returns `.Bad_Check`
-	_, berr := ddl.compile_ddl(transmute([]u8)sql, {strict_checks = true})
+	_, berr := compile(transmute([]u8)sql, {strict_checks = true})
 	defer ddl.error_destroy(&berr)
 	testing.expect_value(t, berr.kind, ddl.Error_Kind.Bad_Check)
 }
@@ -308,7 +308,7 @@ ddl_multi_format_json_csv_toml_yaml :: proc(t: ^testing.T) {
 
 	// 1. Single-row TOML & YAML
 	c_row := must_compile(t, sql)
-	defer ddl.destroy(c_row)
+	defer destroy(c_row)
 
 	toml_ok := "id = 1\nname = \"Ada\"\nage = 36\nactive = true\n"
 	tdoc, terr := toml.build(transmute([]u8)toml_ok)
@@ -336,7 +336,7 @@ ddl_multi_format_json_csv_toml_yaml :: proc(t: ^testing.T) {
 
 	// 2. Table-rows array (`as_array = true`): JSON array + CSV (inferred)
 	c_arr := must_compile(t, sql, {as_array = true})
-	defer ddl.destroy(c_arr)
+	defer destroy(c_arr)
 
 	// JSON array of distinct rows passes; duplicate rows fail `uniqueItems` (from PRIMARY KEY)
 	expect_json(t, c_arr, `[{"id":1,"name":"Ada","age":36,"active":true},{"id":2,"name":"Bob","age":29,"active":false}]`, true)
@@ -431,9 +431,9 @@ ddl_compare_sample_write_schema_and_write_odin :: proc(t: ^testing.T) {
 
 	// Verify counterexample witness passes v1 and fails v2_break!
 	c1 := must_compile(t, v1_sql)
-	defer ddl.destroy(c1)
+	defer destroy(c1)
 	c2_break := must_compile(t, v2_break_sql)
-	defer ddl.destroy(c2_break)
+	defer destroy(c2_break)
 	expect_json(t, c1, cmp_brk.old_in_new.witness, true)
 	expect_json(t, c2_break, cmp_brk.old_in_new.witness, false)
 
@@ -506,20 +506,20 @@ ddl_errors_and_depth_bound :: proc(t: ^testing.T) {
 
 	// No CREATE TABLE
 	empty_sql := "-- only comments\nCREATE INDEX i ON t(a);"
-	_, e_empty := ddl.compile_ddl(transmute([]u8)empty_sql)
+	_, e_empty := compile(transmute([]u8)empty_sql)
 	defer ddl.error_destroy(&e_empty)
 	testing.expect_value(t, e_empty.kind, ddl.Error_Kind.No_Table)
 
 	// Duplicate column
 	dup_sql := "CREATE TABLE t (id INT, ID BIGINT);"
-	_, e_dup := ddl.compile_ddl(transmute([]u8)dup_sql)
+	_, e_dup := compile(transmute([]u8)dup_sql)
 	defer ddl.error_destroy(&e_dup)
 	testing.expect_value(t, e_dup.kind, ddl.Error_Kind.Duplicate_Column)
 	testing.expect_value(t, e_dup.column, "ID")
 
 	// Unterminated string literal with accurate line:col
 	str_sql := "CREATE TABLE t (\n  a TEXT DEFAULT 'unterminated\n);"
-	_, e_str := ddl.compile_ddl(transmute([]u8)str_sql)
+	_, e_str := compile(transmute([]u8)str_sql)
 	defer ddl.error_destroy(&e_str)
 	testing.expect_value(t, e_str.kind, ddl.Error_Kind.Syntax)
 	testing.expect_value(t, e_str.line, u32(2))
@@ -527,14 +527,14 @@ ddl_errors_and_depth_bound :: proc(t: ^testing.T) {
 
 	// Unterminated block comment
 	cmt_sql := "/* never closed\nCREATE TABLE t (a INT);"
-	_, e_cmt := ddl.compile_ddl(transmute([]u8)cmt_sql)
+	_, e_cmt := compile(transmute([]u8)cmt_sql)
 	defer ddl.error_destroy(&e_cmt)
 	testing.expect_value(t, e_cmt.kind, ddl.Error_Kind.Syntax)
 	testing.expect_value(t, e_cmt.line, u32(1))
 
 	// Trailing comma syntax error
 	comma_sql := "CREATE TABLE t (a INT,);"
-	_, e_comma := ddl.compile_ddl(transmute([]u8)comma_sql)
+	_, e_comma := compile(transmute([]u8)comma_sql)
 	defer ddl.error_destroy(&e_comma)
 	testing.expect_value(t, e_comma.kind, ddl.Error_Kind.Syntax)
 
@@ -550,7 +550,7 @@ ddl_errors_and_depth_bound :: proc(t: ^testing.T) {
 		strings.write_byte(&b, ')')
 	}
 	strings.write_string(&b, "));")
-	_, e_depth := ddl.compile_ddl(transmute([]u8)strings.to_string(b))
+	_, e_depth := compile(transmute([]u8)strings.to_string(b))
 	defer ddl.error_destroy(&e_depth)
 	testing.expect_value(t, e_depth.kind, ddl.Error_Kind.Depth_Limit)
 }
@@ -579,10 +579,10 @@ ddl_oom_sweep_and_guarded :: proc(t: ^testing.T) {
 	testkit.guarded_init(&g, context.allocator)
 	defer testkit.guarded_destroy(&g)
 	ga := testkit.guarded_allocator(&g)
-	c, err := ddl.compile_ddl(transmute([]u8)sql, {as_array = true}, ga)
+	c, err := compile(transmute([]u8)sql, {as_array = true}, ga)
 	testing.expect_value(t, err.kind, ddl.Error_Kind.None)
 	ddl.error_destroy(&err)
-	ddl.destroy(c)
+	destroy(c)
 	testing.expect(t, testkit.guarded_check(&g))
 
 	// OOM failure sweep across every single allocation point in `compile_ddl`!
@@ -592,12 +592,12 @@ ddl_oom_sweep_and_guarded :: proc(t: ^testing.T) {
 	ctx := Ctx{src = transmute([]u8)sql}
 	sweep := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
 		p := (^Ctx)(data)
-		compiled, cerr := ddl.compile_ddl(p.src, {as_array = true}, a)
+		compiled, cerr := compile(p.src, {as_array = true}, a)
 		if cerr.kind != .None {
 			ddl.error_destroy(&cerr)
 			return
 		}
-		ddl.destroy(compiled)
+		destroy(compiled)
 	}, &ctx, limit = 5000)
 	testing.expectf(t, sweep.bad == 0, "OOM sweep found %d leaky/bad-free runs (first_bad=%d, runs=%d, refused=%d)", sweep.bad, sweep.first_bad, sweep.runs, sweep.refused)
 	testing.expect(t, sweep.runs > 10)
@@ -617,13 +617,13 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 			strings.write_string(&b, "UNSIGNED ")
 		}
 		strings.write_string(&b, "INT);")
-		_, err := ddl.compile_ddl(transmute([]u8)strings.to_string(b))
+		_, err := compile(transmute([]u8)strings.to_string(b))
 		defer ddl.error_destroy(&err)
 		testing.expect_value(t, err.kind, ddl.Error_Kind.Syntax)
 
 		valid_u := "CREATE TABLE t (x UNSIGNED INT NOT NULL);"
 		c := must_compile(t, valid_u)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_json(t, c, `{"x": 0}`, true)
 		expect_json(t, c, `{"x": 4294967295}`, true)
 		expect_json(t, c, `{"x": -1}`, false)
@@ -634,7 +634,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 	{
 		huge_scale := "CREATE TABLE t (v DECIMAL(38, 18446744073709551516) NOT NULL);"
 		c := must_compile(t, huge_scale)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_json(t, c, `{"v": 12.34}`, true)
 
 		bad_params := [?]string{
@@ -645,7 +645,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 			"CREATE TABLE t (v BIT(99999999999999999999));",
 		}
 		for sql in bad_params {
-			_, err := ddl.compile_ddl(transmute([]u8)sql)
+			_, err := compile(transmute([]u8)sql)
 			defer ddl.error_destroy(&err)
 			testing.expectf(t, err.kind == .Syntax, "expected .Syntax for %q, got %v", sql, err.kind)
 		}
@@ -672,12 +672,12 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		g: testkit.Guarded
 		testkit.guarded_init(&g, context.allocator)
 		defer testkit.guarded_destroy(&g)
-		c, err := ddl.compile_ddl(transmute([]u8)strings.to_string(b), {}, testkit.guarded_allocator(&g))
+		c, err := compile(transmute([]u8)strings.to_string(b), {}, testkit.guarded_allocator(&g))
 		testing.expect_value(t, err.kind, ddl.Error_Kind.None)
 		ddl.error_destroy(&err)
 		expect_json(t, c, `{"c0": null, "c39": 20}`, true)
 		expect_json(t, c, `{"c0": 5}`, false)
-		ddl.destroy(c)
+		destroy(c)
 		testing.expect(t, testkit.guarded_check(&g))
 	}
 
@@ -691,7 +691,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		);
 		`
 		c := must_compile(t, sql)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		testing.expect_value(t, c.meta.uncompiled_checks, 2)
 		// `a = 50` satisfies `NOT (50 > 10 AND 51 < 20)` = `NOT (FALSE)` = TRUE; must NOT be rejected!
 		expect_json(t, c, `{"a": 50, "b": 100}`, true)
@@ -714,7 +714,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		);
 		`
 		c := must_compile(t, sql)
-		defer ddl.destroy(c)
+		defer destroy(c)
 
 		// 5a: `{"a": 2, "b": null}` and `{"a": 2}` satisfy `a = 1 OR b > 0` (`FALSE OR UNKNOWN = UNKNOWN`)
 		expect_json(t, c, `{"a": 2, "b": null, "x": null, "y": 1}`, true)
@@ -734,7 +734,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		// 5a negative polarity: `CHECK (NOT (a = 1 AND b > 0))`
 		neg_sql := "CREATE TABLE t_neg (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b > 0)));"
 		cn := must_compile(t, neg_sql)
-		defer ddl.destroy(cn)
+		defer destroy(cn)
 		expect_json(t, cn, `{"a": 1, "b": null}`, true)
 		expect_json(t, cn, `{"a": 1}`, true)
 		expect_json(t, cn, `{"a": 1, "b": -5}`, true)
@@ -745,14 +745,14 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		// `{"a": 1, "b": null}` -> `NOT (TRUE AND UNKNOWN) = UNKNOWN` (valid in SQL!).
 		neg_in_sql := "CREATE TABLE t_neg_in (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b NOT IN (1, 2))));"
 		cni := must_compile(t, neg_in_sql)
-		defer ddl.destroy(cni)
+		defer destroy(cni)
 		expect_json(t, cni, `{"a": 1, "b": null}`, true)
 		expect_json(t, cni, `{"a": 1, "b": 1}`, true)
 		expect_json(t, cni, `{"a": 1, "b": 3}`, false)
 
 		neg_ne_sql := "CREATE TABLE t_neg_ne (a INT NOT NULL, b TEXT, CHECK (NOT (a = 1 AND b <> 'admin')));"
 		cnn := must_compile(t, neg_ne_sql)
-		defer ddl.destroy(cnn)
+		defer destroy(cnn)
 		expect_json(t, cnn, `{"a": 1, "b": null}`, true)
 		expect_json(t, cnn, `{"a": 1, "b": "admin"}`, true)
 		expect_json(t, cnn, `{"a": 1, "b": "guest"}`, false)
@@ -768,7 +768,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		);
 		`
 		c := must_compile(t, sql)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_json(t, c, `{"bio": "a.b\nmulti\nline\nc\nd", "quote": "it's\nline\\2\tend"}`, true)
 		// `.` in LIKE pattern must match literal `.` only, not arbitrary char `X`
 		expect_json(t, c, `{"bio": "aXb\nc\nd", "quote": "it's\nline\\2\tend"}`, false)
@@ -786,7 +786,7 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		);
 		`
 		c := must_compile(t, sql)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		testing.expect_value(t, c.meta.uncompiled_checks, 1)
 		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
 		big_node := &c.description.nodes[row_obj.members[0].node]
@@ -797,8 +797,46 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 	}
 }
 
-valid_document :: proc(c: ^ddl.Compiled, doc: ^tape.Document) -> bool {
+valid_document :: proc(c: ^Compiled, doc: ^tape.Document) -> bool {
 	r := check.check_document(doc, &c.plan)
 	defer check.result_destroy(&r)
 	return r.valid
+}
+
+// A table compiled as a user compiles it: its description and facts from ddl, its plan from check.
+Compiled :: struct {
+	description: rules.Description,
+	plan:        check.Plan,
+	meta:        ddl.Table_Meta,
+	allocator:   runtime.Allocator,
+}
+
+compile :: proc(src: []u8, opts := ddl.Compile_Options{}, allocator := context.allocator) -> (^Compiled, ddl.Error) {
+	c, aerr := new(Compiled, allocator)
+	if aerr != nil {
+		return nil, {kind = .No_Memory}
+	}
+	c.allocator = allocator
+	err: ddl.Error
+	if c.description, err = ddl.compile_description(src, opts, allocator, &c.meta); err.kind != .None {
+		free(c, allocator)
+		return nil, err
+	}
+	plan, cerr := check.compile(&c.description, allocator)
+	if cerr.kind != .None {
+		destroy(c)
+		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check, message = cerr.keyword}
+	}
+	c.plan = plan
+	return c, {}
+}
+
+destroy :: proc(c: ^Compiled) {
+	if c == nil {
+		return
+	}
+	check.plan_destroy(&c.plan)
+	rules.description_destroy(&c.description)
+	ddl.table_meta_destroy(&c.meta)
+	free(c, c.allocator)
 }

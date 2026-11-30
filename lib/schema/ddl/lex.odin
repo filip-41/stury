@@ -426,6 +426,8 @@ decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (s
 	if err != nil {
 		return "", err
 	}
+	// An escaped string without its `E` prefix is MySQL's.
+	mysql := tok.escaped && (tok.lo < 2 || src[tok.lo - 2] | 0x20 != 'e')
 	n := 0
 	for i := 0; i < len(raw); {
 		if tok.escaped && raw[i] == '\\' && i + 1 < len(raw) {
@@ -436,13 +438,26 @@ decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (s
 			case 't':  buf[n] = '\t'
 			case 'b':  buf[n] = '\b'
 			case 'f':  buf[n] = '\f'
+			case '%', '_':
+				// MySQL keeps the backslash, so a `LIKE` reads the character as literal.
+				if mysql {
+					buf[n] = '\\'
+					n += 1
+				}
+				buf[n] = raw[i - 1]
+			case 'Z':
+				buf[n] = 0x1A if mysql else 'Z'
 			case '0' ..= '7':
+				if mysql {
+					buf[n] = 0 if raw[i - 1] == '0' else raw[i - 1]
+					break
+				}
 				v, used := escape_digits(raw[i - 1:], 8, 3)
 				buf[n] = u8(v)
 				i += used - 1
 			case 'x', 'u', 'U':
 				width := 2 if raw[i - 1] == 'x' else 4 if raw[i - 1] == 'u' else 8
-				v, used := escape_digits(raw[i:], 16, width)
+				v, used := escape_digits(raw[i:], 16, 0 if mysql else width)
 				if used == 0 {
 					buf[n] = raw[i - 1]
 				} else if raw[i - 1] == 'x' {

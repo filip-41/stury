@@ -140,7 +140,7 @@ Without a `Sink`, a check stops at its first failure and `Result.err` names it, 
 
 ## 3. `lib/schema/ddl`: SQL Tables as Schemas
 
-`ddl` reads SQL `CREATE TABLE` statements and compiles one table into a `rules.Description` and a `check.Plan` that judge rows. It imports no format and no OS: a row is judged by `check` like any other instance, and its tests run over `test/mock`.
+`ddl` reads SQL `CREATE TABLE` statements and compiles one table into the `rules.Description` of its rows, which `check.compile` turns into a plan like any other description. It imports no format and no OS: a row is judged by `check` like any other instance, and its tests run over `test/mock`.
 
 ### Reading
 
@@ -148,7 +148,7 @@ The lexer keeps tokens as offsets into the input, so an identifier, number or st
 
 ### Compiling
 
-A row is an object with a member per column, or an array of them with `as_array`. A column is required when it is `NOT NULL` and has no default, unless `default_optional` is off. Serial, identity and generated columns have a default, and a nullable column also takes `null`. Types map to kinds and rules: integer widths to their bounds, lengths to `maxLength`, fixed-width text to its maximum only (a database pads a shorter value), zoned dates and times to their formats and zoneless ones to patterns. A `CHECK` on one column folds into that column's node where its rules merge, and compiles as a node of its own otherwise. A table check over several columns compiles under SQL's three-valued logic: a check passes when it is true or unknown, so an unknown arm passes where a false one fails, and `IN` with a listed `NULL` is modelled only where it stands alone. A check the compile cannot model is counted in `Table_Meta.uncompiled_checks`, or refused under `strict_checks`. The primary key, unique groups and foreign keys are kept in `Table_Meta`, and with `as_array` a key whose columns are all required makes rows unique by it. Compile is linear in columns, checks and enum types.
+A row is an object with a member per column, or an array of them with `as_array`. A column is required when it is `NOT NULL` and has no default, unless `default_optional` is off. Serial, identity and generated columns have a default, and a nullable column also takes `null`. Types map to kinds and rules: integer widths to their bounds, lengths to `maxLength`, fixed-width text to its maximum only (a database pads a shorter value), zoned dates and times to their formats and zoneless ones to patterns. A `CHECK` on one column folds into that column's node where its rules merge, and compiles as a node of its own otherwise. A table check over several columns compiles under SQL's three-valued logic: a check passes when it is true or unknown, so an unknown arm passes where a false one fails, and `IN` with a listed `NULL` is modelled only where it stands alone. A check the compile cannot model is counted in `Table_Meta.uncompiled_checks`, or refused under `strict_checks`. The primary key, unique groups and foreign keys are kept in a `Table_Meta` the caller asks for, and with `as_array` a key whose columns are all required makes rows unique by it. Compile is linear in columns, checks and enum types.
 
 ---
 

@@ -1,34 +1,74 @@
 package ddl_test
 
+import "base:runtime"
 import "core:fmt"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/ddl"
+import "stury:lib/schema/rules"
 import "stury:test/mock"
 
-must_compile :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, loc := #caller_location) -> ^ddl.Compiled {
-	c, err := ddl.compile_ddl(transmute([]u8)sql, opts)
+// A table compiled as a user compiles it: its description and facts from ddl, its plan from check.
+Compiled :: struct {
+	description: rules.Description,
+	plan:        check.Plan,
+	meta:        ddl.Table_Meta,
+	allocator:   runtime.Allocator,
+}
+
+compile :: proc(src: []u8, opts := ddl.Compile_Options{}, allocator := context.allocator) -> (^Compiled, ddl.Error) {
+	c, aerr := new(Compiled, allocator)
+	if aerr != nil {
+		return nil, {kind = .No_Memory}
+	}
+	c.allocator = allocator
+	err: ddl.Error
+	if c.description, err = ddl.compile_description(src, opts, allocator, &c.meta); err.kind != .None {
+		free(c, allocator)
+		return nil, err
+	}
+	plan, cerr := check.compile(&c.description, allocator)
+	if cerr.kind != .None {
+		destroy(c)
+		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check, message = cerr.keyword}
+	}
+	c.plan = plan
+	return c, {}
+}
+
+destroy :: proc(c: ^Compiled) {
+	if c == nil {
+		return
+	}
+	check.plan_destroy(&c.plan)
+	rules.description_destroy(&c.description)
+	ddl.table_meta_destroy(&c.meta)
+	free(c, c.allocator)
+}
+
+must_compile :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, loc := #caller_location) -> ^Compiled {
+	c, err := compile(transmute([]u8)sql, opts)
 	if err.kind != .None {
-		msg := fmt.tprintf("compile_ddl: %v at %d:%d: %q (table %q, column %q)", err.kind, err.line, err.col, err.message, err.table, err.column)
+		msg := fmt.tprintf("compile: %v at %d:%d: %q (table %q, column %q)", err.kind, err.line, err.col, err.message, err.table, err.column)
 		ddl.error_destroy(&err)
 		testing.fail_now(t, msg, loc)
 	}
 	return c
 }
 
-// The error `compile_ddl` gives for `sql`, which must not compile.
+// The error `compile` gives for `sql`, which must not compile.
 compile_error :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, loc := #caller_location) -> ddl.Error {
-	c, err := ddl.compile_ddl(transmute([]u8)sql, opts)
+	c, err := compile(transmute([]u8)sql, opts)
 	if c != nil {
-		testing.expectf(t, false, "compile_ddl of %q succeeded", sql, loc = loc)
-		ddl.destroy(c)
+		testing.expectf(t, false, "compile of %q succeeded", sql, loc = loc)
+		destroy(c)
 	}
 	return err
 }
 
 // Expects `row`, a mock text as `format` reads it, to be judged `want` streamed and as a built document.
-expect_row :: proc(t: ^testing.T, c: ^ddl.Compiled, row: string, want: bool, format: ^tape.Format = nil, loc := #caller_location) {
+expect_row :: proc(t: ^testing.T, c: ^Compiled, row: string, want: bool, format: ^tape.Format = nil, loc := #caller_location) {
 	r := mock.check_text(row, &c.plan, format)
 	testing.expectf(t, r.valid == want, "stream %s: valid=%v (%v), want %v", row, r.valid, r.err.kind, want, loc = loc)
 	check.result_destroy(&r)

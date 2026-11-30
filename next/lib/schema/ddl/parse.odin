@@ -1775,7 +1775,8 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 			return p_unsupported(p, start_tok)
 		}
 		skip_pg_cast(p)
-		esc: u8
+		// PostgreSQL and MySQL escape with a backslash unless `ESCAPE` names another character or, as `''`, none.
+		esc := u8('\\')
 		if p_eat_kw(p, "ESCAPE") {
 			es, eok := p_read_string(p)
 			if !eok || len(es) > 1 {

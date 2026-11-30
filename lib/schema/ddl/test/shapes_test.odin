@@ -28,7 +28,7 @@ expect_cases :: proc(t: ^testing.T, cases: []Case, loc := #caller_location) {
 		for r in cs.rows {
 			expect_row(t, c, r.text, r.want, loc = loc)
 		}
-		ddl.destroy(c)
+		destroy(c)
 	}
 }
 
@@ -54,7 +54,7 @@ test_integer_and_numeric_bounds :: proc(t: ^testing.T) {
 		expect_row(t, c, fmt.tprintf(`{{"v": %s1}}`, b.hi), false)
 		expect_row(t, c, fmt.tprintf(`{{"v": %s}}`, "-1" if b.lo == "0" else fmt.tprintf("%s1", b.lo)), false)
 		expect_row(t, c, `{"v": 1.5}`, false)
-		ddl.destroy(c)
+		destroy(c)
 	}
 	expect_cases(t, {
 		{"CREATE TABLE t (v NUMERIC(5) NOT NULL);", {{`{"v": 99999}`, true}, {`{"v": -99999}`, true}, {`{"v": 100000}`, false}, {`{"v": 1.5}`, false}}},
@@ -76,6 +76,8 @@ test_length_and_pattern_checks :: proc(t: ^testing.T) {
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (3 > LENGTH(v)));", {{`{"v": "ab"}`, true}, {`{"v": "abc"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL, CHECK (v NOT LIKE 'a%'));", {{`{"v": "ba"}`, true}, {`{"v": "ab"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (v LIKE 'a!%(b' ESCAPE '!'));", {{`{"v": "a%(b"}`, true}, {`{"v": "ax(b"}`, false}}},
+		{"CREATE TABLE t (v TEXT NOT NULL CHECK (v LIKE 'a\\%b\\_'));", {{`{"v": "a%b_"}`, true}, {`{"v": "axby"}`, false}}},
+		{"CREATE TABLE t (v TEXT NOT NULL CHECK (v LIKE 'a\\%' ESCAPE ''));", {{`{"v": "a\\x"}`, true}, {`{"v": "a%"}`, false}}},
 		{"CREATE TABLE t (v TEXT CHECK (v = 'x'), w BOOLEAN CHECK (w = TRUE));", {{`{"v": null, "w": null}`, true}, {`{"v": "x", "w": true}`, true}, {`{"v": "y"}`, false}, {`{"w": false}`, false}}},
 		{"CREATE TABLE t (v INT NOT NULL CHECK (v <> 3) CHECK (v BETWEEN -5 AND 5));", {{`{"v": 2}`, true}, {`{"v": 3}`, false}, {`{"v": 6}`, false}}},
 	})
@@ -97,7 +99,7 @@ test_unique_rows_of_a_table_array :: proc(t: ^testing.T) {
 		c := must_compile(t, cs.sql, {as_array = true})
 		expect_row(t, c, `[{"a": 1, "b": 1}, {"a": 2, "b": 1}]`, true)
 		expect_row(t, c, two, !cs.unique)
-		ddl.destroy(c)
+		destroy(c)
 	}
 }
 
@@ -136,15 +138,15 @@ test_widened_table_admits_the_rows_it_widens :: proc(t: ^testing.T) {
 	v1 := must_compile(t, `CREATE TABLE accounts (
 		id UUID PRIMARY KEY, username VARCHAR(50) NOT NULL CHECK (LENGTH(username) >= 3), tier SMALLINT NOT NULL CHECK (tier >= 0),
 		balance NUMERIC(10, 2) NOT NULL, status ENUM('open', 'closed') NOT NULL DEFAULT 'open');`)
-	defer ddl.destroy(v1)
+	defer destroy(v1)
 	wide := must_compile(t, `CREATE TABLE accounts (
 		id UUID PRIMARY KEY, username VARCHAR(100) NOT NULL CHECK (LENGTH(username) >= 3), tier INT NOT NULL CHECK (tier >= 0),
 		balance NUMERIC(12, 4) NOT NULL, status ENUM('open', 'closed', 'frozen') NOT NULL DEFAULT 'open', bio TEXT);`)
-	defer ddl.destroy(wide)
+	defer destroy(wide)
 	narrow := must_compile(t, `CREATE TABLE accounts (
 		id UUID PRIMARY KEY, username VARCHAR(20) NOT NULL CHECK (LENGTH(username) >= 3), tier SMALLINT NOT NULL CHECK (tier >= 10),
 		balance NUMERIC(10, 2) NOT NULL, status ENUM('open', 'closed') NOT NULL DEFAULT 'open', org_id INT NOT NULL);`)
-	defer ddl.destroy(narrow)
+	defer destroy(narrow)
 	name := "user_with_a_rather_long_name"
 	statuses := [?]string{"", `, "status": "open"`, `, "status": "closed"`}
 	for i in 0 ..< 64 {

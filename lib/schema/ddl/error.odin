@@ -10,13 +10,12 @@ Error_Kind :: enum u8 {
 	Duplicate_Column,
 	Bad_Check,
 	Depth_Limit,
-	Compile,
 	No_Memory,
 	Too_Large,
 }
 
 // What failed and where: `offset` in bytes, `line` and `col` (bytes) from 1, all 0 when the error has no place.
-// `message` is a fixed text, the compile's refused keyword for `.Compile`. `table` and `column` name what failed, and are
+// `message` is a fixed text. `table` and `column` name what failed, and are
 // the error's own when `owned`, freed by `error_destroy`.
 Error :: struct {
 	kind:      Error_Kind,

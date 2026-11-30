@@ -300,7 +300,7 @@ universal_diff_schema_and_edit :: proc(t: ^testing.T) {
 	// SQL DDL schema compile + streaming check across JSON and YAML.
 	ddl_sc, ddl_err := stury.schema_compile_ddl(transmute([]u8)string("CREATE TABLE users (\n  name VARCHAR(50) NOT NULL,\n  age INT NOT NULL CHECK (age >= 0)\n);\n"))
 	testing.expect_value(t, ddl_err.kind, .None)
-	defer stury.destroy(ddl_sc)
+	defer stury.schema_destroy(ddl_sc)
 	r_json := stury.check_schema(transmute([]u8)string(`{"name":"ada","age":36}`), json.Spec.Json, ddl_sc)
 	r_yaml := stury.check_schema(transmute([]u8)string("name: ada\nage: 36\n"), yaml.Spec.Yaml_1_2, ddl_sc)
 	r_bad := stury.check_schema(transmute([]u8)string("name: ada\nage: -1\n"), yaml.Spec.Yaml_1_2, ddl_sc)

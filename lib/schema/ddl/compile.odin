@@ -1,5 +1,5 @@
-// Compiles SQL `CREATE TABLE` DDL into `stury:lib/schema/rules.Description` and `stury:lib/schema/check.Plan`,
-// preserving table metadata (primary key, unique column groups, foreign keys, uncompiled cross-column checks).
+// Compiles SQL `CREATE TABLE` DDL into a `stury:lib/schema/rules.Description`, which `check.compile` turns into a plan,
+// keeping the table's metadata (primary key, unique column groups, foreign keys, uncompiled cross-column checks).
 // Zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean, OOM-safe.
 package ddl
 
@@ -7,7 +7,6 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strings"
-import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 Compile_Options :: struct {
@@ -26,18 +25,21 @@ Table_Meta :: struct {
 	unique_columns:    [][]string,
 	foreign_keys:      []Foreign_Key,
 	uncompiled_checks: int,
+	arena:             mem.Dynamic_Arena, // holds the strings and lists above
 }
 
-Compiled :: struct {
-	description: rules.Description,
-	plan:        check.Plan,
-	meta:        Table_Meta,
-	arena:       mem.Dynamic_Arena,
-	allocator:   runtime.Allocator,
-}
-
+// Compiles the table `opts.table_name` names, or the first, into the description of its rows. With `meta`, it also
+// gives the table's keys and foreign keys, which `table_meta_destroy` frees.
 @(require_results)
-compile_description :: proc(src: []u8, opts := Compile_Options{}, allocator := context.allocator) -> (desc: rules.Description, err: Error) {
+compile_description :: proc(
+	src: []u8,
+	opts := Compile_Options{},
+	allocator := context.allocator,
+	meta: ^Table_Meta = nil,
+) -> (
+	desc: rules.Description,
+	err: Error,
+) {
 	parsed: Parsed
 	perr := parse_ddl(&parsed, src, allocator)
 	if perr.kind != .None {
@@ -49,57 +51,21 @@ compile_description :: proc(src: []u8, opts := Compile_Options{}, allocator := c
 	if terr.kind != .None {
 		return {}, terr
 	}
-	return compile_table_description(&parsed, tbl, opts, nil, {}, allocator)
+	if meta == nil {
+		return compile_table_description(&parsed, tbl, opts, nil, {}, allocator)
+	}
+	meta^ = {}
+	mem.dynamic_arena_init(&meta.arena, allocator, allocator)
+	desc, err = compile_table_description(&parsed, tbl, opts, meta, mem.dynamic_arena_allocator(&meta.arena), allocator)
+	if err.kind != .None {
+		table_meta_destroy(meta)
+	}
+	return
 }
 
-@(require_results)
-compile_ddl :: proc(src: []u8, opts := Compile_Options{}, allocator := context.allocator) -> (c: ^Compiled, err: Error) {
-	parsed: Parsed
-	perr := parse_ddl(&parsed, src, allocator)
-	if perr.kind != .None {
-		return nil, perr
-	}
-	defer parsed_destroy(&parsed)
-
-	tbl, terr := select_table(&parsed, opts.table_name, allocator)
-	if terr.kind != .None {
-		return nil, terr
-	}
-
-	aerr: runtime.Allocator_Error
-	c, aerr = new(Compiled, allocator)
-	if aerr != nil {
-		return nil, make_error(.No_Memory, "out of memory", allocator)
-	}
-	c.allocator = allocator
-	mem.dynamic_arena_init(&c.arena, allocator, allocator)
-
-	desc, derr := compile_table_description(&parsed, tbl, opts, &c.meta, mem.dynamic_arena_allocator(&c.arena), allocator)
-	if derr.kind != .None {
-		destroy(c)
-		return nil, derr
-	}
-	c.description = desc
-
-	plan, cerr := check.compile(&c.description, allocator)
-	if cerr.kind != .None {
-		destroy(c)
-		ek: Error_Kind = .No_Memory if cerr.kind == .No_Memory else .Compile
-		return nil, Error{kind = ek, message = cerr.keyword}
-	}
-	c.plan = plan
-	return c, {}
-}
-
-destroy :: proc(c: ^Compiled) {
-	if c == nil {
-		return
-	}
-	a := c.allocator
-	check.plan_destroy(&c.plan)
-	rules.description_destroy(&c.description)
-	mem.dynamic_arena_destroy(&c.arena)
-	free(c, a)
+table_meta_destroy :: proc(m: ^Table_Meta) {
+	mem.dynamic_arena_destroy(&m.arena)
+	m^ = {}
 }
 
 // ============================================================================

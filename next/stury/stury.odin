@@ -10,6 +10,7 @@ import ops_edit "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 import schema_check "stury:lib/schema/check"
 import ddl_pkg "stury:lib/schema/ddl"
+import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
 
 // Clean universal v2 facade over all registered formats, backed by `stury:engine`, `stury:lib/core/tape`,
@@ -52,18 +53,16 @@ diff :: proc {
 commit :: engine.edit_commit
 commit_document :: engine.edit_commit_document
 
-// Streaming schema validation accepting `^schema_check.Plan`, compiled `^schema.Compiled`, or compiled `^ddl.Compiled`.
+// Streaming schema validation accepting `^schema_check.Plan` or compiled `^schema.Compiled`.
 check_schema :: proc {
 	engine.check_schema,
 	check_schema_compiled,
-	check_schema_ddl,
 }
 
-// Document schema validation accepting `^schema_check.Plan`, compiled `^schema.Compiled`, or compiled `^ddl.Compiled`.
+// Document schema validation accepting `^schema_check.Plan` or compiled `^schema.Compiled`.
 check_document :: proc {
 	engine.check_document,
 	check_document_compiled,
-	check_document_ddl,
 }
 
 @(private = "file", require_results)
@@ -97,37 +96,6 @@ check_document_compiled :: proc(
 	return engine.check_document(doc, &compiled.plan, opts, sink, allocator)
 }
 
-@(private = "file", require_results)
-check_schema_ddl :: proc(
-	src: []u8,
-	spec: Spec,
-	compiled: ^ddl_pkg.Compiled,
-	opts := schema_check.Options{},
-	sink: ^schema_check.Sink = nil,
-	allocator := context.allocator,
-	dsv_opts := tape.Dsv_Options{},
-	yaml_opts := tape.Yaml_Options{},
-) -> schema_check.Result {
-	if compiled == nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
-	}
-	return engine.check_schema(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts)
-}
-
-@(private = "file", require_results)
-check_document_ddl :: proc(
-	doc: ^Document,
-	compiled: ^ddl_pkg.Compiled,
-	opts := schema_check.Options{},
-	sink: ^schema_check.Sink = nil,
-	allocator := context.allocator,
-) -> schema_check.Result {
-	if compiled == nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
-	}
-	return engine.check_document(doc, &compiled.plan, opts, sink, allocator)
-}
-
 // Overlay mutation helpers (for low-level overlay operations, import `stury:lib/ops/edit` directly).
 edit_init :: ops_edit.init
 edit_destroy :: ops_edit.destroy
@@ -146,11 +114,29 @@ destroy :: proc {
 	tape.destroy_records,
 	ops_css.destroy_found,
 	destroy_attributes_impl,
-	ddl_pkg.destroy,
 }
 destroy_diff :: ops_diff.destroy_result
 schema_compile :: schema_pkg.compile_json
-schema_compile_ddl :: ddl_pkg.compile_ddl
+schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
+	d, err := new(rules.Description, allocator)
+	if err != nil {
+		return nil, {kind = .No_Memory}
+	}
+	derr: ddl_pkg.Error
+	if d^, derr = ddl_pkg.compile_description(src, opts, allocator); derr.kind != .None {
+		free(d, allocator)
+		return nil, derr
+	}
+	c, cerr := schema_pkg.compile_description(d, {}, allocator)
+	if cerr.kind != .None {
+		schema_pkg.error_destroy(&cerr)
+		rules.description_destroy(d)
+		free(d, allocator)
+		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check}
+	}
+	c.owns_description = true
+	return c, {}
+}
 schema_destroy :: schema_pkg.destroy
 schema_error_destroy :: schema_pkg.error_destroy
 destroy_check_result :: schema_check.result_destroy

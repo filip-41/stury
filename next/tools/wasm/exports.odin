@@ -789,12 +789,17 @@ msgpack_surface_wasm :: proc "c" (p: [^]u8, n: int) -> int {
 @(export)
 ddl_and_table_markdown_wasm :: proc "c" (sql_p: [^]u8, sql_n: int, doc_p: [^]u8, doc_n: int) -> int {
 	context = runtime.default_context()
-	compiled, derr := ddl_pkg.compile_ddl(sql_p[:sql_n])
+	desc, derr := ddl_pkg.compile_description(sql_p[:sql_n])
+	defer rules.description_destroy(&desc)
 	if derr.kind != .None {
 		ddl_pkg.error_destroy(&derr)
 		return -1
 	}
-	defer ddl_pkg.destroy(compiled)
+	plan, perr := schema_check.compile(&desc)
+	defer schema_check.plan_destroy(&plan)
+	if perr.kind != .None {
+		return -1
+	}
 
 	doc, berr := json.build(doc_p[:doc_n], .Json)
 	if berr != nil {
@@ -802,7 +807,7 @@ ddl_and_table_markdown_wasm :: proc "c" (sql_p: [^]u8, sql_n: int, doc_p: [^]u8,
 	}
 	defer tape.destroy(&doc)
 
-	chk := schema_check.check_document(&doc, &compiled.plan)
+	chk := schema_check.check_document(&doc, &plan)
 	defer schema_check.result_destroy(&chk)
 
 	tbl, terr := render.write_table(&doc)

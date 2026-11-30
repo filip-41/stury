@@ -40,10 +40,10 @@ test_compile_survives_each_failed_allocation :: proc(t: ^testing.T) {
 	for read in ([2]proc(data: rawptr, a: runtime.Allocator){
 		proc(data: rawptr, a: runtime.Allocator) {
 			p := (^Ctx)(data)
-			c, err := ddl.compile_ddl(p.src, {as_array = true}, a)
+			c, err := compile(p.src, {as_array = true}, a)
 			p.other_errors += int(err.kind != .None && err.kind != .No_Memory)
 			ddl.error_destroy(&err)
-			ddl.destroy(c)
+			destroy(c)
 		},
 		proc(data: rawptr, a: runtime.Allocator) {
 			p := (^Ctx)(data)
@@ -77,7 +77,7 @@ test_compile_reads_no_moved_list :: proc(t: ^testing.T) {
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
 		p := util.Poisoning{backing = mem.tracking_allocator(&track)}
-		c, err := ddl.compile_ddl(transmute([]u8)sql, {}, util.poisoning_allocator(&p))
+		c, err := compile(transmute([]u8)sql, {}, util.poisoning_allocator(&p))
 		testing.expect_value(t, err.kind, ddl.Error_Kind.None)
 		if sql == TASKS {
 			expect_row(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","title":"x","code":1,"state":"done"}`, true)
@@ -86,7 +86,7 @@ test_compile_reads_no_moved_list :: proc(t: ^testing.T) {
 			expect_row(t, c, `{"c0": null, "c39": 20}`, true)
 			expect_row(t, c, `{"c0": 5}`, false)
 		}
-		ddl.destroy(c)
+		destroy(c)
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
@@ -97,10 +97,10 @@ test_compile_reads_no_moved_list :: proc(t: ^testing.T) {
 test_compiled_table_shared_by_threads :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, TASKS)
-	defer ddl.destroy(c)
+	defer destroy(c)
 
 	Worker :: struct {
-		c:  ^ddl.Compiled,
+		c:  ^Compiled,
 		ok: bool,
 	}
 	work :: proc(th: ^thread.Thread) {

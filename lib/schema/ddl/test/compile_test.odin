@@ -58,7 +58,7 @@ types_row :: proc(field := "", value := "") -> string {
 test_sql_types_options_and_formats :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, TYPES)
-	defer ddl.destroy(c)
+	defer destroy(c)
 
 	expect_row(t, c, `{
 		"id": "550e8400-e29b-41d4-a716-446655440000",
@@ -86,7 +86,7 @@ test_sql_types_options_and_formats :: proc(t: ^testing.T) {
 	expect_row(t, c, types_row("extra", "1"), false)
 
 	open := must_compile(t, TYPES, {strict_columns = false, default_optional = false, assert_format = false})
-	defer ddl.destroy(open)
+	defer destroy(open)
 	// `active` has a default, which no longer makes it optional.
 	expect_row(t, open, types_row(), false)
 	expect_row(t, open, types_row("active", "false"), true)
@@ -122,7 +122,7 @@ PRODUCT :: `"sku":"PRD_100","name":"Widget","tier":"pro","region":"EU","rating":
 test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, PRODUCTS)
-	defer ddl.destroy(c)
+	defer destroy(c)
 	// The cross-column `CHECK (end_day >= start_day)` is counted, not compiled.
 	testing.expect_value(t, c.meta.uncompiled_checks, 1)
 
@@ -170,7 +170,7 @@ CREATE TABLE employees (
 test_rows_of_other_formats_and_tables_as_arrays :: proc(t: ^testing.T) {
 	util.deadline(t)
 	row := must_compile(t, EMPLOYEES)
-	defer ddl.destroy(row)
+	defer destroy(row)
 	for f in ([?]^tape.Format{&mock.FMT, &mock.GROUP_FMT, &mock.BINARY_FMT, &mock.NAMES_FMT}) {
 		expect_row(t, row, `{"id":1,"name":"Ada","age":36,"active":true}`, true, f)
 		expect_row(t, row, `{"id":1,"name":"Ada","age":12,"active":true}`, false, f)
@@ -179,7 +179,7 @@ test_rows_of_other_formats_and_tables_as_arrays :: proc(t: ^testing.T) {
 
 	// A table read as an array of rows, whose primary key makes the rows unique.
 	rows := must_compile(t, EMPLOYEES, {as_array = true})
-	defer ddl.destroy(rows)
+	defer destroy(rows)
 	expect_row(t, rows, `[{"id":1,"name":"Ada","age":36,"active":true},{"id":2,"name":"Bob","age":29,"active":false}]`, true)
 	expect_row(t, rows, `[{"id":1,"name":"Ada","age":36,"active":true},{"id":1,"name":"Ada","age":36,"active":true}]`, false)
 
@@ -204,7 +204,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			b INT NOT NULL,
 			CHECK (NOT (a = 1 AND a < b))
 		);`)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		testing.expect_value(t, c.meta.uncompiled_checks, 2)
 		expect_row(t, c, `{"a": 50, "b": 100}`, true)
 		expect_row(t, c, `{"a": 1, "b": 0}`, true)
@@ -221,7 +221,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			y INT CHECK (y IS NOT NULL AND y IN (1, 2)),
 			CHECK (a = 1 OR b > 0)
 		);`)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_row(t, c, `{"a": 2, "b": null, "x": null, "y": 1}`, true)
 		expect_row(t, c, `{"a": 2, "x": -5, "y": 2}`, true)
 		expect_row(t, c, `{"a": 1, "b": -5, "y": 1}`, true)
@@ -234,7 +234,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 	}
 	{
 		c := must_compile(t, "CREATE TABLE t_neg (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b > 0)));")
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
 		expect_row(t, c, `{"a": 1}`, true)
 		expect_row(t, c, `{"a": 1, "b": -5}`, true)
@@ -243,14 +243,14 @@ test_check_regressions :: proc(t: ^testing.T) {
 	}
 	{
 		c := must_compile(t, "CREATE TABLE t_neg_in (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b NOT IN (1, 2))));")
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
 		expect_row(t, c, `{"a": 1, "b": 1}`, true)
 		expect_row(t, c, `{"a": 1, "b": 3}`, false)
 	}
 	{
 		c := must_compile(t, "CREATE TABLE t_neg_ne (a INT NOT NULL, b TEXT, CHECK (NOT (a = 1 AND b <> 'admin')));")
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
 		expect_row(t, c, `{"a": 1, "b": "admin"}`, true)
 		expect_row(t, c, `{"a": 1, "b": "guest"}`, false)
@@ -263,7 +263,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			bio TEXT NOT NULL CHECK (bio LIKE 'a.b%c_d'),
 			quote TEXT NOT NULL CHECK (quote = E'it\'s\nline\\2\tend')
 		);`)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		expect_row(t, c, `{"bio": "a.b\nmulti\nline\nc\nd", "quote": "it's\nline\\2\tend"}`, true)
 		expect_row(t, c, `{"bio": "aXb\nc\nd", "quote": "it's\nline\\2\tend"}`, false)
 		expect_row(t, c, `{"bio": "a.bcXd", "quote": "wrong"}`, false)
@@ -277,7 +277,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			val INT NOT NULL CHECK (edge_t.val >= 0),
 			CHECK (other.val >= 100)
 		);`)
-		defer ddl.destroy(c)
+		defer destroy(c)
 		testing.expect_value(t, c.meta.uncompiled_checks, 1)
 		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
 		testing.expect(t, c.description.nodes[row_obj.members[0].node].default_of != nil)

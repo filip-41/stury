@@ -284,11 +284,15 @@ bench_desc :: proc(c: ^Compile_Case) -> u64 {
 }
 
 bench_plan :: proc(c: ^Compile_Case) -> u64 {
-	compiled, err := ddl.compile_ddl(c.src, {table_name = c.table})
+	d, err := ddl.compile_description(c.src, {table_name = c.table})
 	n := u64(err.kind)
-	if compiled != nil { n += u64(len(compiled.plan.records)) << 8 }
+	if err.kind == .None {
+		plan, cerr := check.compile(&d)
+		n += u64(len(plan.records)) << 8 + u64(cerr.kind) << 4
+		check.plan_destroy(&plan)
+	}
 	ddl.error_destroy(&err)
-	ddl.destroy(compiled)
+	rules.description_destroy(&d)
 	return n
 }
 
@@ -297,7 +301,8 @@ bench_plan :: proc(c: ^Compile_Case) -> u64 {
 // ---------------------------------------------------------------------------
 
 Rows :: struct {
-	compiled: ^ddl.Compiled,
+	description: rules.Description,
+	plan:     check.Plan,
 	valid:    []string,
 	invalid:  []string,
 	docs:     []tape.Document,
@@ -307,7 +312,7 @@ Rows :: struct {
 rows_stream :: proc(r: ^Rows) -> u64 {
 	n: u64
 	for row in r.valid {
-		res := mock.check_text(row, &r.compiled.plan)
+		res := mock.check_text(row, &r.plan)
 		n += u64(res.valid)
 		check.result_destroy(&res)
 	}
@@ -317,7 +322,7 @@ rows_stream :: proc(r: ^Rows) -> u64 {
 rows_first :: proc(r: ^Rows) -> u64 {
 	n: u64
 	for row in r.invalid {
-		res := mock.check_text(row, &r.compiled.plan)
+		res := mock.check_text(row, &r.plan)
 		n += u64(res.valid)
 		check.result_destroy(&res)
 	}
@@ -330,7 +335,7 @@ rows_errors :: proc(r: ^Rows) -> u64 {
 	check.sink_init(&sink)
 	defer check.sink_destroy(&sink)
 	for row in r.invalid {
-		res := mock.check_text(row, &r.compiled.plan, sink = &sink)
+		res := mock.check_text(row, &r.plan, sink = &sink)
 		sum = sum * 31 + u64(res.valid) + u64(len(sink.entries)) << 1
 		check.result_destroy(&res)
 		check.sink_clear(&sink)
@@ -341,7 +346,7 @@ rows_errors :: proc(r: ^Rows) -> u64 {
 rows_doc :: proc(r: ^Rows) -> u64 {
 	n: u64
 	for &doc in r.docs {
-		res := check.check_document(&doc, &r.compiled.plan)
+		res := check.check_document(&doc, &r.plan)
 		n += u64(res.valid)
 		check.result_destroy(&res)
 	}
@@ -354,8 +359,12 @@ rows_load :: proc(table: string, row: proc(i: int, spoil: bool) -> string) -> ^R
 	N :: 2048
 	r := new(Rows)
 	err: ddl.Error
-	if r.compiled, err = ddl.compile_ddl(transmute([]u8)string(PG_PREAMBLE + PG_TABLES + PG_POSTAMBLE), {table_name = table}); err.kind != .None {
+	if r.description, err = ddl.compile_description(transmute([]u8)string(PG_PREAMBLE + PG_TABLES + PG_POSTAMBLE), {table_name = table}); err.kind != .None {
 		fail("%s: %v %q", table, err.kind, err.message)
+	}
+	cerr: check.Compile_Error
+	if r.plan, cerr = check.compile(&r.description); cerr.kind != .None {
+		fail("%s: %v %q", table, cerr.kind, cerr.keyword)
 	}
 	r.valid = make([]string, N)
 	r.invalid = make([]string, N)
@@ -374,7 +383,7 @@ rows_load :: proc(table: string, row: proc(i: int, spoil: bool) -> string) -> ^R
 
 @(private = "file")
 rows_one :: proc(r: ^Rows, row: string) -> bool {
-	res := mock.check_text(row, &r.compiled.plan)
+	res := mock.check_text(row, &r.plan)
 	defer check.result_destroy(&res)
 	return res.valid
 }
