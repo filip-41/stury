@@ -45,7 +45,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-odin
         with:
           need-sanitizers: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli test --tsan --needs-threads --force
+      # A pull request checks out its merge commit, whose first parent is the base, so the parent diff is the PR's change.
+      - run: PYTHONPATH=test python3 -m runner.cli test --tsan --needs-threads --changed-since HEAD^1 --force

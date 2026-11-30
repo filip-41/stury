@@ -5,7 +5,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Callable
 
-from .graph import StampStore
+from .graph import StampStore, estimated_seconds
 
 
 @dataclasses.dataclass
@@ -15,6 +15,21 @@ class Job:
     fn: Callable[[], tuple[bool, str]]
     slots: int = 1
     stampable: bool = True
+
+
+def shard_jobs(jobs: list[Job], index: int, count: int, costs: dict[str, float]) -> list[Job]:
+    """Returns the jobs of shard `index` (1-based) of `count`: longest first, each to the least loaded shard.
+
+    The split depends only on job names and committed costs, so every shard computes the same one.
+    """
+    loads = [0.0] * count
+    mine: list[Job] = []
+    for job in sorted(jobs, key=lambda j: (-estimated_seconds(j.name, costs), j.name)):
+        target = min(range(count), key=lambda i: (loads[i], i))
+        loads[target] += estimated_seconds(job.name, costs)
+        if target == index - 1:
+            mine.append(job)
+    return mine
 
 
 def run_jobs(
@@ -100,6 +115,7 @@ def run_jobs(
                             print(f"        {line}", flush=True)
 
     stamps.save_timings()
+    stamps.prune()
     total = time.monotonic() - t0
     if failed:
         print(f"FAILED after {total:.2f}s ({passed} passed, {skipped} cached)", flush=True)

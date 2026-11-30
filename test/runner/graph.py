@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from .targets import REPO_ROOT, SEPARATE_TREES
@@ -35,6 +36,27 @@ _COLD_ESTIMATES: tuple[tuple[str, float], ...] = (
     ("layers+deadlines", 1.0),
     ("check:", 0.5),
 )
+
+
+COSTS_PATH = Path(__file__).resolve().parent / "costs.json"
+
+
+def committed_costs() -> dict[str, float]:
+    """Reads `costs.json`, the committed seconds per job that shard assignment weighs jobs by."""
+    try:
+        return {str(k): float(v) for k, v in json.loads(COSTS_PATH.read_text(encoding="utf-8")).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def estimated_seconds(name: str, costs: dict[str, float]) -> float:
+    """Gives a job's committed cost, else the estimate of its kind. Independent of local timings, so every shard agrees."""
+    if name in costs:
+        return costs[name]
+    for prefix, estimate in _COLD_ESTIMATES:
+        if name.startswith(prefix):
+            return estimate
+    return 10.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,10 +107,14 @@ def iter_root_odin_files(root: Path = REPO_ROOT) -> list[Path]:
 
 
 def discover_packages(root: Path = REPO_ROOT) -> RepoPackages:
-    """Discovers Odin packages at root from git-visible `.odin` files, skipping separate collections."""
+    """Discovers Odin packages at root from git-visible `.odin` files, skipping separate collections.
+
+    A test package is `<dir>/test`, or `<dir>/test/deep`: a small package holding only the `_in_one_mib` tests of
+    `<dir>/test`, so the deep-stack jobs build that package at `-o:speed` instead of the whole suite.
+    """
     pkgs = {p.parent.relative_to(root).as_posix() for p in iter_root_odin_files(root)}
     all_sorted = tuple(sorted(pkgs))
-    test_pkgs = tuple(p for p in all_sorted if p.endswith("/test") or p == "test")
+    test_pkgs = tuple(p for p in all_sorted if p.endswith(("/test", "/test/deep")) or p == "test")
     probe_pkgs = tuple(p for p in all_sorted if p.startswith("test/probes/"))
     has_cli = "cli" in pkgs
     lib_pkgs = tuple(
@@ -263,6 +289,69 @@ def needs_threads(root_pkg: str, *, root: Path = REPO_ROOT) -> bool:
     return False
 
 
+def _closure_paths(root_pkg: str, root: Path) -> tuple[set[str], set[str]]:
+    """Returns the package directories of `root_pkg`'s `stury:` closure and the `#load` paths its files read, relative to `root`."""
+    seen: set[str] = set()
+    loaded: set[str] = set()
+    queue = [root_pkg]
+    while queue:
+        pkg = queue.pop()
+        if pkg in seen:
+            continue
+        seen.add(pkg)
+        pkg_dir = root / pkg
+        if not pkg_dir.is_dir():
+            continue
+        for odin_file in pkg_dir.glob("*.odin"):
+            text = _stripped_text(odin_file)
+            for m in IMPORT_RE.finditer(text):
+                if m.group(1).startswith("stury:"):
+                    queue.append(m.group(1)[len("stury:"):])
+            for m in LOAD_RE.finditer(text):
+                try:
+                    loaded.add((odin_file.parent / m.group(1)).resolve().relative_to(root.resolve()).as_posix())
+                except ValueError:
+                    pass
+    return seen, loaded
+
+
+def affected_by(root_pkg: str, changed: tuple[str, ...], *, root: Path = REPO_ROOT) -> bool:
+    """Reports whether a changed file lies in a package of `root_pkg`'s import closure or under a path it `#load`s."""
+    pkgs, loaded = _closure_paths(root_pkg, root)
+    for rel in changed:
+        if rel.rpartition("/")[0] in pkgs or any(rel == p or rel.startswith(p + "/") for p in loaded):
+            return True
+    return False
+
+
+def changed_files(ref: str, *, root: Path = REPO_ROOT) -> tuple[str, ...]:
+    """Lists files that differ between `ref` and the working tree, plus untracked ones."""
+    out: list[str] = []
+    for cmd in (["diff", "--name-only", ref], ["ls-files", "--others", "--exclude-standard"]):
+        r = subprocess.run(["git", *cmd], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise SystemExit(f"git {' '.join(cmd)} failed: {r.stderr.strip()}")
+        out.extend(line for line in r.stdout.splitlines() if line)
+    return tuple(sorted(set(out)))
+
+
+def select_for_sanitizer(
+    test_pkgs: tuple[str, ...], *, threads: bool, changed: tuple[str, ...] | None, root: Path = REPO_ROOT
+) -> tuple[str, ...]:
+    """Keeps the test packages that use threads (when `threads`) or are affected by `changed` (when given).
+
+    A change under `test/runner/` affects every package, since it changes how all of them are built.
+    """
+    everything = changed is not None and any(c.startswith("test/runner/") for c in changed)
+    keep: list[str] = []
+    for pkg in test_pkgs:
+        if (threads and needs_threads(pkg, root=root)) or everything:
+            keep.append(pkg)
+        elif changed is not None and affected_by(pkg, changed, root=root):
+            keep.append(pkg)
+    return tuple(keep)
+
+
 def _rel_load_key(loaded: Path, root: Path) -> str:
     try:
         return f"load:{loaded.relative_to(root).as_posix()}"
@@ -270,22 +359,56 @@ def _rel_load_key(loaded: Path, root: Path) -> str:
         return f"load:{loaded}"
 
 
-def hash_packages(
-    roots: tuple[str, ...],
-    arches: tuple[str, ...],
-    extra: str,
-    *,
-    oses: tuple[str, ...] = (),
-    all_files: bool = False,
-    root: Path = REPO_ROOT,
-) -> str:
-    """Hashes transitive `stury:`/`bench:` imports, `#load` files, and `extra` config for `roots`."""
+@dataclasses.dataclass(frozen=True)
+class _Source:
+    """What a key needs of one `.odin` file, read once per run."""
+
+    digest: bytes
+    deps: tuple[str, ...]
+    loads: tuple[Path, ...]
+
+
+@functools.lru_cache(maxsize=None)
+def _source(path: Path) -> _Source:
+    stripped = stripped_text(path)
+    deps: list[str] = []
+    for m in IMPORT_RE.finditer(stripped):
+        imp = m.group(1)
+        if imp.startswith("stury:"):
+            deps.append(imp[len("stury:"):])
+        elif imp.startswith("bench:"):
+            deps.append("bench/" + imp[len("bench:"):])
+    loads = tuple((path.parent / m.group(1)).resolve() for m in LOAD_RE.finditer(stripped))
+    return _Source(hashlib.sha256(stripped.encode("utf-8")).digest(), tuple(deps), loads)
+
+
+@functools.lru_cache(maxsize=None)
+def _admitted(path: Path, arch: str, os_name: str | None) -> bool:
+    return builds_for(_read_text(path), arch, os_name)
+
+
+@functools.lru_cache(maxsize=None)
+def _loaded_digests(loaded: Path, root: Path) -> tuple[tuple[str, bytes], ...]:
+    if loaded.is_file():
+        files = [loaded]
+    elif loaded.is_dir():
+        files = sorted(f for f in loaded.rglob("*") if f.is_file())
+    else:
+        return ()
+    return tuple((_rel_load_key(f, root), hashlib.sha256(_read_bytes(f)).digest()) for f in files)
+
+
+@functools.lru_cache(maxsize=None)
+def _closure_digests(
+    roots: tuple[str, ...], arches: frozenset[str], oses: tuple[str | None, ...], all_files: bool, root: Path
+) -> tuple[tuple[str, bytes], ...]:
+    """Digests of the files `roots` reach through `stury:`/`bench:` imports and `#load`, sorted by key.
+
+    Shared by every job over the same packages and target, whatever else its key mixes in.
+    """
     seen_pkgs: set[str] = set()
     queue = list(roots)
     files: dict[str, bytes] = {}
-    arch_set = set(arches)
-    os_list: tuple[str | None, ...] = oses if oses else (None,)
-
     while queue:
         pkg = queue.pop()
         if pkg in seen_pkgs:
@@ -299,50 +422,57 @@ def hash_packages(
         else:
             continue
         for odin_file in odin_files:
-            raw = _read_text(odin_file)
-            if not all_files and not any(builds_for(raw, a, o) for a in arch_set for o in os_list):
+            if not all_files and not any(_admitted(odin_file, a, o) for a in arches for o in oses):
                 continue
-            rel = odin_file.relative_to(root).as_posix()
-            stripped = stripped_text(odin_file)
-            files[rel] = stripped.encode("utf-8")
-            for m in IMPORT_RE.finditer(stripped):
-                imp = m.group(1)
-                if imp.startswith("stury:"):
-                    dst = imp[len("stury:"):]
-                elif imp.startswith("bench:"):
-                    dst = "bench/" + imp[len("bench:"):]
-                else:
-                    continue
-                if dst not in seen_pkgs:
-                    queue.append(dst)
-            for m in LOAD_RE.finditer(stripped):
-                loaded = (odin_file.parent / m.group(1)).resolve()
-                if loaded.is_file():
-                    files[_rel_load_key(loaded, root)] = _read_bytes(loaded)
-                elif loaded.is_dir():
-                    for f in sorted(loaded.rglob("*")):
-                        if f.is_file():
-                            files[_rel_load_key(f, root)] = _read_bytes(f)
+            src = _source(odin_file)
+            files[odin_file.relative_to(root).as_posix()] = src.digest
+            queue.extend(d for d in src.deps if d not in seen_pkgs)
+            for loaded in src.loads:
+                files.update(_loaded_digests(loaded, root))
+    return tuple(sorted(files.items()))
 
+
+def hash_packages(
+    roots: tuple[str, ...],
+    arches: tuple[str, ...],
+    extra: str,
+    *,
+    oses: tuple[str, ...] = (),
+    all_files: bool = False,
+    root: Path = REPO_ROOT,
+) -> str:
+    """Hashes transitive `stury:`/`bench:` imports, `#load` files, and `extra` config for `roots`."""
+    closure = _closure_digests(roots, frozenset(arches), oses if oses else (None,), all_files, root)
     h = hashlib.sha256()
     h.update(extra.encode("utf-8"))
     h.update(b"\0")
-    for k in sorted(files):
-        h.update(k.encode("utf-8"))
+    for key, digest in closure:
+        h.update(key.encode("utf-8"))
         h.update(b"\0")
-        h.update(files[k])
-        h.update(b"\0")
+        h.update(digest)
     return h.hexdigest()
 
 
+STAMP_KEY_CHARS = 16
+STAMP_MAX_AGE_DAYS = 30
+STAMP_NAME_RE = re.compile(rf"\.[0-9a-f]{{{STAMP_KEY_CHARS}}}\.stamp$")
+STAMP_KEEP_PER_JOB = 8
+
+
 class StampStore:
-    """Worktree-shared pass stamps and job duration history in `<git-common-dir>/stury-stamps`."""
+    """Pass stamps and job duration history in `<git-common-dir>/stury-stamps`.
+
+    A stamp is the empty file `<job>.<key>.stamp`: worktrees at different sources hold different stamps of one job
+    side by side, and one at the same sources shares them.
+    """
 
     def __init__(self, root: Path = REPO_ROOT) -> None:
         self.dir = self._resolve_dir(root)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.timings_path = self.dir / "seconds.json"
         self.timings: dict[str, float] = self._load_timings()
+        self.costs: dict[str, float] = committed_costs()
+        self._present: set[str] = {n for n in os.listdir(self.dir) if n.endswith(".stamp")}
 
     @staticmethod
     def _resolve_dir(root: Path) -> Path:
@@ -389,23 +519,40 @@ class StampStore:
         except OSError:
             pass
 
-    def _stamp_file(self, name: str) -> Path:
+    def _stamp_name(self, name: str, key: str) -> str:
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
-        return self.dir / f"{safe}.stamp"
+        return f"{safe}.{key[:STAMP_KEY_CHARS]}.stamp"
 
     def is_fresh(self, name: str, key: str) -> bool:
-        p = self._stamp_file(name)
-        try:
-            return p.is_file() and p.read_text(encoding="utf-8").strip() == key
-        except OSError:
-            return False
+        return self._stamp_name(name, key) in self._present
 
     def mark_passed(self, name: str, key: str, seconds: float) -> None:
+        stamp = self._stamp_name(name, key)
         try:
-            self._atomic_write(self._stamp_file(name), key + "\n")
+            (self.dir / stamp).touch()
+            self._present.add(stamp)
         except OSError:
             pass
         self.timings[name] = round(seconds, 3)
+
+    def prune(self) -> None:
+        """Removes stamps that last passed over `STAMP_MAX_AGE_DAYS` ago, those past `STAMP_KEEP_PER_JOB` per job, and the keyless stamps of the old layout."""
+        newest_first: list[tuple[float, str]] = []
+        for stamp in self._present:
+            try:
+                newest_first.append((os.stat(self.dir / stamp).st_mtime, stamp))
+            except OSError:
+                self._present.discard(stamp)
+        newest_first.sort(reverse=True)
+        cutoff = time.time() - STAMP_MAX_AGE_DAYS * 86400
+        kept: dict[str, int] = {}
+        for mtime, stamp in newest_first:
+            keyed = STAMP_NAME_RE.search(stamp)
+            job = stamp[: keyed.start()] if keyed else stamp
+            kept[job] = kept.get(job, 0) + 1
+            if not keyed or mtime < cutoff or kept[job] > STAMP_KEEP_PER_JOB:
+                (self.dir / stamp).unlink(missing_ok=True)
+                self._present.discard(stamp)
 
     def has_timing(self, name: str) -> bool:
         return name in self.timings
@@ -413,11 +560,9 @@ class StampStore:
     def expected_seconds(self, name: str) -> float:
         if name in self.timings:
             return self.timings[name]
-        for prefix, estimate in _COLD_ESTIMATES:
-            if name.startswith(prefix):
-                return estimate
-        return 10.0
+        return estimated_seconds(name, self.costs)
 
     def clear(self) -> None:
         for p in self.dir.glob("*.stamp"):
             p.unlink(missing_ok=True)
+        self._present.clear()

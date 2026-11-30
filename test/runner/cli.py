@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -10,23 +11,28 @@ import threading
 from pathlib import Path
 
 from .graph import (
+    COSTS_PATH,
     RepoPackages,
     StampStore,
     compiler_identity,
+    committed_costs,
     discover_deep_tests,
     discover_packages,
     hash_packages,
     imports_package,
-    needs_threads,
+    changed_files,
+    select_for_sanitizer,
     target_arch,
     target_os,
 )
 from .layers import check_layers, check_test_deadlines
-from .sched import Job, run_jobs
+from .sched import Job, run_jobs, shard_jobs
 from .targets import (
     BUILD_DIR,
     CACHE_DIR,
+    CHECK_THREADS,
     CROSS_TARGETS,
+    DEEP_SPEED_SLOTS,
     EXE_SUFFIX,
     FREESTANDING_TARGETS,
     HOST_ARCH,
@@ -63,6 +69,20 @@ def _parse_csv(raw: str, valid: tuple[str, ...], flag: str) -> tuple[str, ...]:
     if bad:
         raise SystemExit(f"invalid {flag} value(s): {', '.join(bad)} (choose from: {', '.join(valid)})")
     return items
+
+
+def write_costs(stamps: StampStore) -> None:
+    """Writes local timings as the shard weights. Checks are left out: they cost under a second and fall back to their estimate."""
+    costs = {name: max(0.1, round(sec, 1)) for name, sec in sorted(stamps.timings.items()) if not name.startswith("check:")}
+    COSTS_PATH.write_text(json.dumps(costs, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"wrote {len(costs)} costs to {COSTS_PATH.relative_to(REPO_ROOT)}")
+
+
+def _parse_shard(raw: str) -> tuple[int, int]:
+    index, sep, count = raw.partition("/")
+    if not (sep and index.isdigit() and count.isdigit() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"{raw!r} is not K/N with 1 <= K <= N")
+    return int(index), int(count)
 
 
 def _prune_bin_cache(prefix: str, keep: Path, max_keep: int = 2) -> None:
@@ -236,7 +256,7 @@ def _check_jobs(
         key = hash_packages((pkg,), (arch,), extra, oses=(os_name,))
 
         def _fn(p: str = pkg, t: str | None = tgt, ep: bool = entry_point) -> tuple[bool, str]:
-            cmd = [odin, "check", str(REPO_ROOT / p), *LINT_FLAGS]
+            cmd = [odin, "check", str(REPO_ROOT / p), *LINT_FLAGS, CHECK_THREADS]
             if not ep:
                 cmd.insert(3, "-no-entry-point")
             if t:
@@ -291,6 +311,7 @@ def _bench_check_jobs(odin: str, cid: str, pkg_filter: list[str]) -> list[Job]:
                 str(p),
                 f"-collection:bench={bench_root}",
                 *LINT_FLAGS,
+                CHECK_THREADS,
             ]
             if is_f:
                 cmd.append("-file")
@@ -469,7 +490,7 @@ def _deep_stack_jobs(odin: str, cid: str, test_pkgs: tuple[str, ...]) -> list[Jo
             def _fn(p: str = pkg, k: str = key, o: str = opt, nm: str = names) -> tuple[bool, str]:
                 return _build_and_run_odin_test(odin, p, k, opt=o, names=nm)
 
-            jobs.append(Job(f"deep:{pkg}({opt})", key, _fn))
+            jobs.append(Job(f"deep:{pkg}({opt})", key, _fn, slots=DEEP_SPEED_SLOTS if opt == "speed" else 1))
     return jobs
 
 
@@ -527,11 +548,20 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--asan", action="store_true", help="Run under AddressSanitizer")
     p_test.add_argument("--tsan", action="store_true", help="Run under ThreadSanitizer")
     p_test.add_argument("--needs-threads", action="store_true", help="Only test packages whose import closure uses threads")
+    p_test.add_argument(
+        "--changed-since", metavar="REF",
+        help="Only test packages affected by files changed since REF; with --needs-threads, the union of both",
+    )
     p_test.add_argument("--rounds", type=int, help="Override -define:ROUNDS=N")
     p_test.add_argument("--seed", type=int, help="Override -define:SEED=N")
 
     p_gate = sub.add_parser("gate", parents=[common], help="Stamped parallel gate: quick, merge, or full")
     p_gate.add_argument("tier", nargs="?", choices=("quick", "merge", "full"), default="merge")
+
+    for sharded in (p_test, p_gate):
+        sharded.add_argument("--shard", type=_parse_shard, metavar="K/N", help="Run only shard K of N, balanced by committed job costs")
+
+    sub.add_parser("costs", parents=[common], help="Write local job timings to test/runner/costs.json for shard balancing")
 
     p_clean = sub.add_parser("clean", parents=[common], help="Remove test binary cache (keeps build/bench unless --all)")
     p_clean.add_argument("--stamps", action="store_true", help="Also clear pass stamps")
@@ -553,6 +583,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.stamps:
             stamps.clear()
         print("cleaned build/cache/" + (" and stamps" if args.stamps else ""))
+        return 0
+
+    if args.cmd == "costs":
+        write_costs(stamps)
         return 0
 
     odin = find_odin(args.odin)
@@ -589,8 +623,12 @@ def main(argv: list[str] | None = None) -> int:
             targets = {"host", "x86", "wasm"}
         opts = _parse_csv(args.opt, VALID_OPTS, "--opt")
         test_pkgs = _match_pkgs(pkgs.test, args.pkgs)
-        if args.needs_threads:
-            test_pkgs = tuple(p for p in test_pkgs if needs_threads(p))
+        if args.needs_threads or args.changed_since:
+            test_pkgs = select_for_sanitizer(
+                test_pkgs,
+                threads=args.needs_threads,
+                changed=changed_files(args.changed_since) if args.changed_since else None,
+            )
         if args.asan or args.tsan:
             if targets != {"host"} and args.target != "all":
                 raise SystemExit("--asan/--tsan only support --target host")
@@ -647,6 +685,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"note: skipping TSan on {HOST_OS}")
             jobs.extend(_host_test_jobs(odin, cid, pkgs.test, opt="minimal", vet=False, rounds=16))
 
+    if getattr(args, "shard", None):
+        jobs = shard_jobs(jobs, *args.shard, committed_costs())
     return run_jobs(jobs, stamps, max_workers=args.jobs, force=args.force, list_only=args.list_only)
 
 

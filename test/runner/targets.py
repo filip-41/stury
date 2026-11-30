@@ -36,6 +36,9 @@ LINT_FLAGS: tuple[str, ...] = (
     "-max-error-count:500",
 )
 
+# `odin check` runs in a pool of jobs, so each gets two threads: one per core, the default, overcommits a small machine.
+CHECK_THREADS = "-thread-count:2"
+
 CROSS_TARGETS: tuple[str, ...] = (
     "linux_amd64",
     "linux_arm64",
@@ -50,6 +53,9 @@ FREESTANDING_TARGETS: tuple[str, ...] = (
     "wasi_wasm32",
 )
 
+# Slots a deep-stack `-o:speed` build takes: a single-module build of a test package peaks at several GiB.
+DEEP_SPEED_SLOTS = 4
+
 # Packages whose x86-64 builds undergo static `tier_check` and multi-tier execution.
 @dataclasses.dataclass(frozen=True)
 class TierSpec:
@@ -61,9 +67,20 @@ class TierSpec:
     x86_test_names: tuple[str, ...] = ()
 
 
+# Regex tests of the search prefilter, which is what calls `kernel.index_set`, `index_byte` and `index_bytes`. Tests that
+# reach a kernel only incidentally (the automaton and counter tests spend their time elsewhere) run on the host alone.
+REGEX_TIER_TESTS: tuple[str, ...] = tuple(f"regex_tests.{n}" for n in (
+    "test_invalid_utf8_gives_one_answer_by_every_path",
+    "test_ecma_set_prefilter_keeps_the_answers",
+    "test_ecma_visited_set_keeps_the_matches",
+    "test_exact_prefix_skip_boundaries",
+    "test_window_map_prefilter_uses_lead_skip",
+    "test_head_skip_steps_over_the_bytes_a_lead_byte_claims",
+))
+
 TIER_SPECS: dict[str, TierSpec] = {
     "lib/base/kernel/test": TierSpec("lib/base/kernel/test"),
-    "lib/base/regex/test": TierSpec("lib/base/regex/test", require="::set_v3"),
+    "lib/base/regex/test": TierSpec("lib/base/regex/test", require="::set_v3", x86_test_names=REGEX_TIER_TESTS),
     "dsv/test": TierSpec(
         "dsv/test",
         require="dsv::pass_default_v3:",

@@ -33,9 +33,11 @@ runs:
         esac
         echo "key=odin-$os-$release-${{ inputs.commit }}-llvm${{ inputs.llvm }}-slim" >> "$GITHUB_OUTPUT"
 
+    # Restore and save are separate so a fresh build is saved even when a later step of the job fails. A cache saved on
+    # the default branch is readable by every pull request; one saved by a pull request only by that one.
     - name: Cache Odin
       id: cache
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/odin
         key: ${{ steps.source.outputs.key }}
@@ -98,6 +100,13 @@ runs:
         esac
         # Strip git history, compiler C++ sources, and build intermediates before caching ~/odin.
         rm -rf .git src tests examples proposals *.o *.obj *.pdb
+
+    - name: Save Odin cache
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/odin
+        key: ${{ steps.source.outputs.key }}
 
     - name: Put Odin on PATH
       shell: bash
