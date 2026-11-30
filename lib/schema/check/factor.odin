@@ -573,7 +573,7 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		if pt.keys_node != rules.NONE {
 			sv := b.scope
 			b.scope = pt.keys_scope
-			kl := checked_leaf(b, &d.nodes[pt.keys_node], {}, arena)
+			kl := node_leaf(b, d, pt.keys_node, {}, arena)
 			b.scope = sv
 			if b.err.kind != .None { return nil }
 			if kl > 0 {
@@ -1047,9 +1047,7 @@ add_trivial_part :: proc(fb: ^Factor_Build, site: []tape.Step) -> i16 {
 add_fail_part :: proc(fb: ^Factor_Build, end_node: rules.Node_Index, edge: rules.Rules, site: []tape.Step) -> i16 {
 	fl := i32(0)
 	if end_node != rules.NONE {
-		judged := fb.d.nodes[end_node]
-		if arm_operands(&judged) { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-		fl = checked_leaf(fb.b, &judged, edge, fb.arena)
+		fl = node_leaf(fb.b, fb.d, end_node, edge, fb.arena, strip = true)
 		if fb.b.err.kind != .None { fb.ok = false; return -1 }
 	}
 	p := empty_part(site)
@@ -1303,7 +1301,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 		}
 		is_plain_leaf := !holds(b, d, end_node, c.edge) && cn.object < 0 && cn.array < 0
 		if is_plain_leaf {
-			leaf_id := checked_leaf(b, cn, c.edge, arena)
+			leaf_id := node_leaf(b, d, end_node, c.edge, arena)
 			b.scope = saved_sc
 			if b.err.kind != .None { return nil, false }
 			if leaf_id == 0 { continue }
