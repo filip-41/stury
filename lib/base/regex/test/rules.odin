@@ -481,6 +481,28 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	testing.expect(t, !regex.in_property("Mark", 'a'))
 	testing.expect(t, regex.in_property("General_Category", 'a') == false)
 	testing.expect(t, !regex.in_property("NoSuchProperty", 'a'))
+
+	// `in_property_table` with each `PROPERTY_*` constant answers as the property's name does.
+	Named :: struct {
+		name:  string,
+		table: int,
+	}
+	named := [?]Named {
+		{"Han", regex.PROPERTY_HAN},
+		{"Hiragana", regex.PROPERTY_HIRAGANA},
+		{"Katakana", regex.PROPERTY_KATAKANA},
+		{"Greek", regex.PROPERTY_GREEK},
+		{"Hebrew", regex.PROPERTY_HEBREW},
+		{"Mark", regex.PROPERTY_MARK},
+	}
+	for n in named {
+		for r := rune(0); r <= 0x10FFFF; r += 7 {
+			if regex.in_property(n.name, r) != regex.in_property_table(n.table, r) {
+				testing.expectf(t, false, "%s differs at %U", n.name, r)
+				break
+			}
+		}
+	}
 }
 
 // Flat patterns with thousands of chained `.Call` and look-behind `.Backref`/`.Call` hops use iterative work stacks

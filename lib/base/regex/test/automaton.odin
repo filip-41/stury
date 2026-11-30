@@ -664,3 +664,72 @@ test_exact_prefix_skip_boundaries :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A search that reads no bounds reads a long text as two halves side by side. It answers as the search that reads the
+// match's bounds does, for matches that lie in either half, cross the middle or are absent.
+@(test)
+test_ecma_whether_search_agrees_with_bounds_search :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		pattern, plant: string,
+		filler:         []string, // pieces that keep the automaton out of its start rows
+	}
+	cases := [?]Case {
+		{`[ab]+c`, "abc", {"a", "b", "ab", "ba"}},
+		{`(?:ab|cd)+e`, "abcde", {"ab", "cd", "abcd"}},
+		{`a+b+c`, "aabbbc", {"a", "aa", "bb", "d"}},
+		{`[^x]*x[^y]*y`, "xy", {"a", "b", "é", "z"}},
+		{`é+ü`, "ééü", {"é", "éé", "a"}},
+		{`needle`, "needle", {"nee", "ne", "needl", " "}},
+		{`\bword\b`, " word ", {"wor", "wo", "word", "w"}},
+		{`^start`, "start", {"a", "b", "st", " "}},
+		{`end$`, "end", {"a", "e", "en", " "}},
+		{`a(?=bc)`, "abc", {"a", "ab", "b", "c"}},
+	}
+	for c in cases {
+		for _ in 0 ..< 200 {
+			b := strings.builder_make(context.temp_allocator)
+			for _ in 0 ..< 2_100 + rand.int_max(5_000) {
+				strings.write_string(&b, c.filler[rand.int_max(len(c.filler))])
+			}
+			text := strings.to_string(b)
+			if rand.int_max(3) != 0 {
+				at := len(text) / 2 + rand.int_max(40) - 20
+				for at > 0 && at < len(text) && text[at] & 0xC0 == 0x80 {
+					at += 1
+				}
+				text = strings.concatenate({text[:at], c.plant, text[at:]}, context.temp_allocator)
+			}
+			whether := search(c.pattern, text, whether = true)
+			bounds := search(c.pattern, text)
+			testing.expectf(
+				t,
+				whether.err == "" && (whether.lo >= 0) == (bounds.lo >= 0),
+				"%q: whether %v, bounds %v %s",
+				c.pattern,
+				whether.lo >= 0,
+				bounds.lo >= 0,
+				whether.err,
+			)
+		}
+	}
+}
+
+// The second half of a long search starts from the row of the class before its first character. Here a word boundary
+// holds at the split only if that class is a non-word one, and the live `[ax]+z` thread keeps the first half out of
+// its start rows so the search does split.
+@(test)
+test_ecma_whether_search_second_half_starts_after_its_class :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pattern := `\ba+b|[ax]+z`
+	for _ in 0 ..< 100 {
+		n := 2_100 + rand.int_max(5_000)
+		run := strings.repeat("a", n, context.temp_allocator)
+		inside := strings.concatenate({"x", run, "b"}, context.temp_allocator)
+		found := search(pattern, inside, whether = true)
+		testing.expectf(t, found.err == "" && found.lo < 0, "no boundary inside the word: %v %s", found.lo, found.err)
+		after_space := strings.concatenate({"x", run, " ", run, "b"}, context.temp_allocator)
+		found = search(pattern, after_space, whether = true)
+		testing.expectf(t, found.err == "" && found.lo >= 0, "a boundary after the space: %v %s", found.lo, found.err)
+	}
+}

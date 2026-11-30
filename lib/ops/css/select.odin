@@ -540,8 +540,8 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 			return false
 		}
 		compound := m.sel.compounds[int(c.compounds.lo) + j]
-		for t in m.sel.tests[compound.tests.lo:][:compound.tests.n] {
-			if !test(m, t, f) {
+		for &t in m.sel.tests[compound.tests.lo:][:compound.tests.n] {
+			if !test(m, &t, f) {
 				return false
 			}
 		}
@@ -653,18 +653,19 @@ sibling_left_of :: proc(m: ^Matcher, c: Complex, j: int, sibling: Frame, anchor:
 }
 
 @(private = "file")
-test :: proc(m: ^Matcher, t: Test, f: i32) -> bool {
-	at := m.frames[f]
-	switch t.kind {
-	case .Type:
-		tok := m.doc.nodes[at.key]
+test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
+	if t.kind == .Type {
+		tok := m.doc.nodes[m.frames[f].key]
 		if s, ok := node_string_plain(m, tok); ok {
-			return names_equal(m.opts.fold, s, text(m, t.payload.match.name))
+			return type_named(m, t, tok, s)
 		}
 		buf: [64]u8 = ---
-		return names_equal(m.opts.fold, node_string(m, tok, buf[:]), text(m, t.payload.match.name))
+		return names_equal(m.opts.fold, node_string(m, tok, buf[:]), text(m, t.payload.named.name))
+	}
+	at := m.frames[f]
+	#partial switch t.kind {
 	case .Attribute:
-		return attribute(m, t, at)
+		return attribute(m, t^, at)
 	case .Is:
 		return match_list(m, t.list, f, -1)
 	case .Not:
@@ -682,9 +683,33 @@ test :: proc(m: ^Matcher, t: Test, f: i32) -> bool {
 	case .Empty:
 		return is_empty(m, m.doc.nodes[at.value])
 	case .Nth:
-		return nth(t.payload.nth.a, t.payload.nth.b, position(m, t, f))
+		return nth(t.payload.nth.a, t.payload.nth.b, position(m, t^, f))
 	}
 	return false
+}
+
+// Whether the plain element name `s`, the text of `tok`, is the name of `.Type` test `t`: its length, then its first
+// eight bytes as one word when they lie inside the source, and the rest.
+@(private = "file")
+type_named :: #force_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, s: string) -> bool #no_bounds_check {
+	when ODIN_ENDIAN != .Little {
+		#panic("type_named assumes a little-endian word")
+	}
+	name := t.payload.named.name
+	if len(s) != int(name.n) {
+		return false
+	}
+	if m.opts.fold {
+		return fold_equal(s, text(m, name))
+	}
+	if tok.lo + 8 > u64(len(m.doc.src)) {
+		return s == text(m, name)
+	}
+	mask := ~u64(0) if name.n >= 8 else 1 << (8 * u64(name.n)) - 1
+	if (kernel.load8(raw_data(m.doc.src[tok.lo:])) ~ t.payload.named.word) & mask != 0 {
+		return false
+	}
+	return name.n <= 8 || s == text(m, name)
 }
 
 // Whether the element whose value is `v` holds no child element and no text.

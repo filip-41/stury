@@ -929,3 +929,54 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 		testing.expect(t, bcerr == nil && len(bres.bytes) == len(bsrc))
 	}
 }
+
+// Splices given in any order apply as they do sorted, ties at one `lo` (an insertion before a replacement, a move block
+// before the splices inside it) included.
+@(test)
+splice_order_does_not_change_the_result :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	src := make([]u8, 256)
+	defer delete(src)
+	for i in 0 ..< len(src) {
+		src[i] = u8('a' + i % 26)
+	}
+	insert := transmute([]u8)string("<>")
+	replace := transmute([]u8)string("R")
+	halves := [2]edit.Move{{lo = 128, hi = 256}, {lo = 0, hi = 128}}
+
+	for with_block in ([2]bool{false, true}) {
+		sorted := make([dynamic]edit.Splice, alloc)
+		defer delete(sorted)
+		if with_block {
+			append(&sorted, edit.Splice{lo = 0, hi = 256, seq = 0, moves = halves[:], flags = {.Rewritten}})
+		}
+		for k in 0 ..< 30 {
+			lo := u64(k * 8 + 2)
+			append(&sorted, edit.Splice{lo = lo, hi = lo, text = insert, seq = len(sorted), base_node = tape.Node_Index(2 * k + 1)})
+			append(&sorted, edit.Splice{lo = lo, hi = lo + 3, text = replace, seq = len(sorted), base_node = tape.Node_Index(2 * k + 2), flags = {.Rewritten}})
+		}
+		want_out, want_recs, want_rew, want_err := edit.apply_splices(src, sorted[:], alloc)
+		testing.expect(t, want_err == nil)
+		defer delete(want_out, alloc)
+		defer delete(want_recs, alloc)
+		defer delete(want_rew, alloc)
+
+		shuffled := make([]edit.Splice, len(sorted), alloc)
+		defer delete(shuffled, alloc)
+		for i in 0 ..< len(sorted) {
+			shuffled[(i * 37 + 11) % len(sorted)] = sorted[i]
+		}
+		got_out, got_recs, got_rew, got_err := edit.apply_splices(src, shuffled, alloc)
+		testing.expect(t, got_err == nil)
+		defer delete(got_out, alloc)
+		defer delete(got_recs, alloc)
+		defer delete(got_rew, alloc)
+		testing.expect_value(t, string(got_out), string(want_out))
+		testing.expect_value(t, len(got_recs), len(want_recs))
+		for rec, i in got_recs {
+			testing.expectf(t, rec == want_recs[i], "record %d: %v, want %v", i, rec, want_recs[i])
+		}
+		testing.expect_value(t, len(got_rew), len(want_rew))
+	}
+}

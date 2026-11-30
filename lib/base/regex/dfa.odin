@@ -123,35 +123,51 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: b
 scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP: bool) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
-	for st > matched && i < end {
-		when SKIP {
-			if st < d.start_end {
-				if i = skip_to_lead(d, s, i); i < 0 {
-					return dead_row(d.table), true
+	stop := lanes_stop(i, end)
+	for {
+		for st > matched && i < stop {
+			when SKIP {
+				if st < d.start_end {
+					if i = skip_to_lead(d, s, i); i < 0 {
+						return dead_row(d.table), true
+					}
+					before, valid := class_before(d, s, i)
+					if !valid {
+						return st, false
+					}
+					if st = d.starts[before]; i >= end {
+						break
+					}
+					stop = lanes_stop(i, end)
 				}
-				before, valid := class_before(d, s, i)
-				if !valid {
+			}
+			b := s[i]
+			sym: u8
+			if b < 0x80 {
+				sym = d.ascii[b]
+				i += 1
+			} else {
+				r, w := utf8.decode_rune_in_string(s[i:])
+				if w == 1 {
 					return st, false
 				}
-				if st = d.starts[before]; i >= end {
-					break
-				}
+				sym = rune_symbol(d, r)
+				i += w
 			}
+			st = step(st, u32(sym))
 		}
-		b := s[i]
-		sym: u8
-		if b < 0x80 {
-			sym = d.ascii[b]
-			i += 1
-		} else {
-			r, w := utf8.decode_rune_in_string(s[i:])
-			if w == 1 {
-				return st, false
-			}
-			sym = rune_symbol(d, r)
-			i += w
+		if st <= matched || i >= end {
+			break
 		}
-		st = step(st, u32(sym))
+		stop = end
+		next, at, done, ok := two_lanes(d, s, st, i, end)
+		if !ok {
+			return st, false
+		}
+		if done {
+			return next, true
+		}
+		st, i = next, at
 	}
 	return st, true
 }
@@ -349,4 +365,105 @@ retries_bounded :: proc(d: ^Dfa, left, limit: int) -> bool {
 		bound = next
 	}
 	return true
+}
+
+// Bytes read in a row outside a start row before a search reads the two halves of the rest at once, and the least left to read then.
+LANE_RUN :: 48
+LANE_MIN :: 2048
+
+// Where a search that is at byte `i` of `end` should try two lanes: after `LANE_RUN` more bytes if enough would be left.
+@(private = "file")
+lanes_stop :: #force_inline proc(i, end: int) -> int {
+	return i + LANE_RUN if end - i >= LANE_MIN + LANE_RUN else end
+}
+
+// Reads one character at byte `i` of `s` from `row`.
+@(private = "file")
+lane_char :: #force_inline proc(d: ^Dfa, s: string, row: uintptr, i: int) -> (next: uintptr, at: int, ok: bool) {
+	b := s[i]
+	if b < 0x80 {
+		return step(row, u32(d.ascii[b])), i + 1, true
+	}
+	r, w := utf8.decode_rune_in_string(s[i:])
+	if w == 1 {
+		return row, i, false
+	}
+	return step(row, u32(rune_symbol(d, r))), i + w, true
+}
+
+// Reads bytes `i` to `end` of `s` from row `st` as two halves that run side by side, so the loads that name each next
+// row overlap. The second half starts as a search starting there, which finds every match inside it. A match that
+// crosses the middle is found by running the first half on from there beside a second reading of the second half,
+// until both are in the same row and the rest of the text decides alike. `done` is false when the caller reads on from
+// `at` in `row`. `ok` is false as `judged` is in `dfa_search`.
+@(private = "file")
+two_lanes :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int) -> (row: uintptr, at: int, done, ok: bool) {
+	matched := matched_row(d)
+	mid := i + (end - i) / 2
+	for mid < end && spell.is_continuation(s[mid]) {
+		mid += 1
+	}
+	if mid >= end {
+		return st, i, false, true
+	}
+	before, valid := class_before(d, s, mid)
+	if !valid {
+		return st, i, false, true
+	}
+	a, ia := st, i
+	b, ib := d.starts[before], mid
+	for a > matched && b > matched && ia < mid && ib < end {
+		ca, cb := s[ia], s[ib]
+		if ca < 0x80 && cb < 0x80 {
+			a, b = step(a, u32(d.ascii[ca])), step(b, u32(d.ascii[cb]))
+			ia, ib = ia + 1, ib + 1
+			continue
+		}
+		if a, ia, ok = lane_char(d, s, a, ia); !ok {
+			return a, ia, false, false
+		}
+		if b, ib, ok = lane_char(d, s, b, ib); !ok {
+			return b, ib, false, false
+		}
+	}
+	for a > matched && b > matched && ia < mid {
+		if a, ia, ok = lane_char(d, s, a, ia); !ok {
+			return a, ia, false, false
+		}
+	}
+	for a > matched && b > matched && ib < end {
+		if b, ib, ok = lane_char(d, s, b, ib); !ok {
+			return b, ib, false, false
+		}
+	}
+	if a == matched || b == matched {
+		return matched, ia, true, true
+	}
+	if a < matched {
+		return a, ia, true, true
+	}
+	if b < matched {
+		return a, ia, false, true
+	}
+	replay := d.starts[before]
+	for ia < end && a != replay {
+		c := s[ia]
+		sym: u8
+		w := 1
+		if c < 0x80 {
+			sym = d.ascii[c]
+		} else {
+			r: rune
+			if r, w = utf8.decode_rune_in_string(s[ia:]); w == 1 {
+				return a, ia, false, false
+			}
+			sym = rune_symbol(d, r)
+		}
+		a, replay = step(a, u32(sym)), step(replay, u32(sym))
+		ia += w
+		if a <= matched {
+			return a, ia, true, true
+		}
+	}
+	return (b if a == replay else a), end, true, true
 }

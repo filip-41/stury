@@ -674,3 +674,21 @@ sibling_scans_enforce_step_budget :: proc(t: ^testing.T) {
 	exc3, is_exc3 := e3.(tape.Exceeded)
 	testing.expect(t, is_exc3 && exc3.kind == .Steps)
 }
+
+@(test)
+type_selectors_compare_names_of_every_length :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	xml := `<r><ab id="1"/><abc id="2"/><abcdefgh id="3"/><abcdefghi id="4"/><abcdefghj id="5"/><x id="6"/></r>`
+	testing.expect_value(t, matched(t, xml, "ab"), "ab#1")
+	testing.expect_value(t, matched(t, xml, "abc"), "abc#2")
+	testing.expect_value(t, matched(t, xml, "abcdefgh"), "abcdefgh#3")
+	testing.expect_value(t, matched(t, xml, "abcdefghi"), "abcdefghi#4")
+	testing.expect_value(t, matched(t, xml, "abcdefghj"), "abcdefghj#5")
+	testing.expect_value(t, matched(t, xml, "abcdefg"), "")
+	testing.expect_value(t, matched(t, xml, "abcdefghk"), "")
+	testing.expect_value(t, matched(t, xml, "x, ab"), "ab#1 x#6")
+	// A name too near the end of the source for a word load.
+	testing.expect_value(t, matched(t, "<ab/>", "ab"), "ab")
+	testing.expect_value(t, matched(t, "<ab/>", "abc"), "")
+}

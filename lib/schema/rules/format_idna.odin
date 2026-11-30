@@ -78,7 +78,7 @@ map_code_point :: proc "contextless" (r: rune, out: ^[MAX_MAPPED]rune) -> (n: in
 has_cjk_script :: proc "contextless" (cps: []rune) -> bool {
 	for r in cps {
 		// Smallest code point in Han/Hiragana/Katakana is U+2E80.
-		if r >= 0x2E80 && (regex.in_property("Hiragana", r) || regex.in_property("Katakana", r) || regex.in_property("Han", r)) {
+		if r >= 0x2E80 && (regex.in_property_table(regex.PROPERTY_HIRAGANA, r) || regex.in_property_table(regex.PROPERTY_KATAKANA, r) || regex.in_property_table(regex.PROPERTY_HAN, r)) {
 			return true
 		}
 	}
@@ -111,8 +111,8 @@ in_context :: proc "contextless" (cps: []rune, i: int) -> bool {
 	after := cps[i + 1] if i + 1 < len(cps) else rune(0)
 	switch cps[i] {
 	case 0xB7:           return before == 'l' && after == 'l'
-	case 0x375:          return after >= 0x0370 && regex.in_property("Greek", after)
-	case 0x5F3, 0x5F4:   return before >= 0x0591 && regex.in_property("Hebrew", before)
+	case 0x375:          return after >= 0x0370 && regex.in_property_table(regex.PROPERTY_GREEK, after)
+	case 0x5F3, 0x5F4:   return before >= 0x0591 && regex.in_property_table(regex.PROPERTY_HEBREW, before)
 	case 0x200D:         return properties_of(before).virama
 	case 0x200C:         return properties_of(before).virama || joins_across(cps, i)
 	case 0x660 ..= 0x669: return !any_between(cps, 0x6F0, 0x6F9)
@@ -162,7 +162,7 @@ bidi_finish :: proc "contextless" (st: Bidi_State) -> bool {
 @(private, require_results)
 ulabel_valid :: proc "contextless" (cps: []rune, bidi: bool) -> (rtl, ok: bool) {
 	n := len(cps)
-	if n == 0 || cps[0] == '-' || cps[n - 1] == '-' || (cps[0] >= 0x0300 && regex.in_property("Mark", cps[0])) { return }
+	if n == 0 || cps[0] == '-' || cps[n - 1] == '-' || (cps[0] >= 0x0300 && regex.in_property_table(regex.PROPERTY_MARK, cps[0])) { return }
 	need_cjk := false
 	st: Bidi_State
 	for r, i in cps {

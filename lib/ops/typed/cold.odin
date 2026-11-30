@@ -727,9 +727,45 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 	return inner, action
 }
 
+// Stores number or string token `t` into the scalar arm of union record `rec` that takes it, and sets the union's tag.
+// False leaves `dest` as it was, for the cold path to read or refuse.
+// Invariant: a scalar arm's element is a record of `.String` or a number kind, so no bytes lie between its value
+// (`meta.size` long) and the rest of the union but the other arms' and the tag, which are zeroed when the tag changes.
+@(private, require_results)
+store_union_scalar :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, rec: ^Record, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> bool {
+	m := &h.plan.meta[rec.meta]
+	arm := pick_arm(t, h.plan.arms[m.arms:][:m.count])
+	if arm == nil {
+		return false
+	}
+	elem := (^Record)(uintptr(&h.plan.records[arm.first]) - size_of(Record))
+	at := dest + uintptr(elem.offset)
+	#partial switch t.kind {
+	case .Number:
+		if elem.kind < .I8 || elem.kind > .F64 || !store_number(elem.kind, number(h.base[:h.len], t), at, t.n) {
+			return false
+		}
+	case .String:
+		if elem.kind != .String {
+			return false
+		}
+		if _, ok := store_text(h, t, at, false); !ok {
+			return false
+		}
+	case:
+		return false
+	}
+	if read_size(dest + uintptr(m.tag), int(m.tag_size)) != u64(arm.tag) {
+		size := uintptr(h.plan.meta[elem.meta].size)
+		intrinsics.mem_zero(rawptr(dest + size), int(m.size) - int(size))
+		write_size(dest + uintptr(m.tag), u64(arm.tag), int(m.tag_size))
+	}
+	return true
+}
+
 // The arm of a union that takes a value of token `t`'s class, nil for none. A delimited text's cell is a string, and a
 // byte string goes to a list of `u8`.
-@(private = "file")
+@(private)
 pick_arm :: proc "contextless" (t: tape.Token, arms: []Arm) -> ^Arm {
 	class: Class
 	#partial switch t.kind {

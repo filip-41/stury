@@ -613,7 +613,7 @@ segments_join_nested_facts_and_wide :: proc(t: ^testing.T) {
 }
 
 // `segments_dups` (via `parts_build` with `finish == nil`): duplicate keys crossing seams for BOTH small crossing
-// count (`<= FEW_KEYS`) and large bucketed crossing count (`> FEW_KEYS`, exercising `DUP_BUCKETS` scatter + parallel
+// count (`<= len(Small_Crossing{})`) and large bucketed crossing count (larger, exercising `DUP_BUCKETS` scatter + parallel
 // `dup_check_buckets`), plus whole-segment object duplicates, across `.Last`, `.First`, `.Refuse`, `.All`, `.Default`.
 @(test)
 segments_dups_policies_small_and_bucketed :: proc(t: ^testing.T) {

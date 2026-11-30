@@ -508,6 +508,49 @@ typed_direct_marshal_and_regressions :: proc(t: ^testing.T) {
 	want := `{"xs":[0.0,-0.0,1.5,1e+06,0.0001,9.999999999999999e-05],"ys":[-9223372036854775808,0,9223372036854775807],"zs":[-1.0,2.25,3.5],"nm":"hi"}`
 	testing.expectf(t, string(got) == want, "got:  %s\nwant: %s", got, want)
 
+	// 1b. Integer fields of every width in the hot dispatch, at their extremes.
+	Widths :: struct {
+		a: i8,
+		b: i16,
+		c: i32,
+		d: u8,
+		e: u16,
+		f: u32,
+		g: u64,
+	}
+	widths := Widths{-128, -32768, -2147483648, 255, 65535, 4294967295, 18446744073709551615}
+	ww: Mock_Out
+	testing.expect(t, write.out_start(&ww.out, context.allocator, {}, 0) == nil)
+	wref, werr := run_mock_direct(&ww, &widths, Widths, "json", nil, .None, true, context.temp_allocator)
+	testing.expect(t, wref == .None && werr == nil)
+	wgot, wferr := write.out_finish(&ww.out)
+	testing.expect(t, wferr == nil)
+	defer delete(wgot)
+	wwant := `{"a":-128,"b":-32768,"c":-2147483648,"d":255,"e":65535,"f":4294967295,"g":18446744073709551615}`
+	testing.expectf(t, string(wgot) == wwant, "got:  %s\nwant: %s", wgot, wwant)
+
+	// 1c. Enums by name: consecutive members, sparse ones, an alias (the first member of a value names it), and a value
+	// that names no member (written as its integer).
+	Dense_E :: enum i8 { Lo = -1, Mid, Hi }
+	Sparse_E :: enum u16 { Few = 3, Many = 70 }
+	Alias_E :: enum u8 { First = 1, Second = 2, Again = 2 }
+	Named :: struct {
+		a, b, c, d: Dense_E,
+		e, f:       Sparse_E,
+		g, h:       Alias_E,
+		i:          Alias_E,
+	}
+	named := Named{.Lo, .Mid, .Hi, Dense_E(2), .Few, Sparse_E(5), .Second, .Again, Alias_E(9)}
+	wn: Mock_Out
+	testing.expect(t, write.out_start(&wn.out, context.allocator, {}, 0) == nil)
+	nref, nerr := run_mock_direct(&wn, &named, Named, "json", nil, .None, true, context.temp_allocator)
+	testing.expect(t, nref == .None && nerr == nil)
+	ngot, nferr := write.out_finish(&wn.out)
+	testing.expect(t, nferr == nil)
+	defer delete(ngot)
+	nwant := `{"a":"Lo","b":"Mid","c":"Hi","d":2,"e":"Few","f":5,"g":"Second","h":"Second","i":9}`
+	testing.expectf(t, string(ngot) == nwant, "got:  %s\nwant: %s", ngot, nwant)
+
 	// 2. Guard checks (`value == nil`, mismatched plan type, mismatched tag_key).
 	w2: Mock_Out
 	testing.expect(t, write.out_start(&w2.out, context.allocator, {}, 0) == nil)

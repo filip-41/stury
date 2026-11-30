@@ -25,7 +25,7 @@ MOVE_ITEM_BYTES :: 1024
 MAT_OBJS :: 128
 FACT_OBJS :: 256
 SPLICE_DOC_OBJS :: 512
-SPLICE_DOC_EDITS :: 16
+SPLICE_DOC_EDITS :: 256
 
 MOCK_FMT := tape.Format {
 	name      = "mock",
@@ -458,8 +458,8 @@ build_flat_splice_fixture :: proc(d: ^Probe_Data) {
 	d.flat_work = make([]edit.Splice, FLAT_SPLICES)
 	stride := u64(FLAT_SRC_BYTES / FLAT_SPLICES)
 	for i in 0 ..< FLAT_SPLICES {
-		// Emit in reverse-permuted pairs so `apply_splices` exercises sorting too.
-		idx := (i ~ 1) if (i | 1) < FLAT_SPLICES else i
+		// Emit in a fixed permutation of the positions (101 is odd, so it is one) so `apply_splices` sorts unsorted input.
+		idx := (i * 101 + 7) % FLAT_SPLICES
 		lo := u64(idx) * stride + 16
 		switch idx % 3 {
 		case 0:

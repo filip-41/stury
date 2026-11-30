@@ -235,6 +235,7 @@ Probe_Data :: struct {
 	scratch:     regex.Scratch,
 	leaf_fast:   rules.Leaf,
 	leaf_dec:    rules.Leaf,
+	leaf_whole:  rules.Leaf,
 	leaf_str:    rules.Leaf,
 	leaf_enum:   rules.Leaf,
 	long_str_ok: string,
@@ -297,6 +298,21 @@ bench_decimal_multiple :: proc(_: ^Probe_Data) -> u64 {
 			m, ex := rules.decimal_multiple_of(dx, dy)
 			cmp := rules.decimal_compare(dx, dy)
 			sum = sum * 31 + (u64(1) if m else 0) + (u64(2) if ex else 0) + u64(cmp + 2)
+		}
+	}
+	return sum | 1
+}
+
+bench_leaf_multiple :: proc(d: ^Probe_Data) -> u64 {
+	sum: u64
+	texts := [?]struct { s: string, v: i64 }{
+		{"0", 0}, {"5", 5}, {"7", 7}, {"10", 10}, {"-15", -15}, {"250", 250}, {"999", 999}, {"4096", 4096},
+		{"1000000", 1000000}, {"-9223372036854775808", min(i64)}, {"9223372036854775805", 9223372036854775805},
+	}
+	for _ in 0 ..< 32 {
+		for t in texts {
+			f := rules.judge_number(&d.leaf_whole, t.s, t.v)
+			sum = sum * 31 + transmute(u64)f + 1
 		}
 	}
 	return sum | 1
@@ -426,6 +442,10 @@ main :: proc() {
 	d.leaf_dec, refused = rules.leaf_of(&n_dec, {}, d.alloc)
 	if refused != "" { fail("leaf_dec compile failed") }
 
+	n_whole := rules.Node{kinds = {.Integer}, rules = {multiple_of = "5"}, array = -1, object = -1}
+	d.leaf_whole, refused = rules.leaf_of(&n_whole, {}, d.alloc)
+	if refused != "" { fail("leaf_whole compile failed") }
+
 	n_str := rules.Node{
 		kinds  = {.String},
 		rules  = {min_length = 4, max_length = u64(64), pattern = `^[a-z0-9-]+(\.[a-z0-9-]+)+$`, format = "hostname", assert_format = true},
@@ -465,6 +485,7 @@ main :: proc() {
 
 	bench.run_with("decimal_multiple", d.bytes_dec, d, bench_decimal_multiple)
 	bench.run_with("leaf_judge", d.bytes_leaf, d, bench_leaf_judge)
+	bench.run_with("leaf_multiple", 64 * 32, d, bench_leaf_multiple)
 	bench.run_with("value_hash_eq", d.bytes_val, d, bench_value_hash_eq)
 	bench.run_with("format_ascii", d.bytes_ascii, d, bench_format_ascii)
 	bench.run_with("format_idna", d.bytes_idna, d, bench_format_idna)

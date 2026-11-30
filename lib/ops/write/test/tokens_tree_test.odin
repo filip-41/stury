@@ -558,6 +558,52 @@ tree_frames_spill_parent_open_count_and_is_last :: proc(t: ^testing.T) {
 	testing.expect(t, sc.kind == .Scalar && sc.cell && !write.tree_is_last(&tw, sc))
 }
 
+// Names that share their first eight bytes, differ only by a trailing zero byte, repeat, or are shorter than eight bytes
+// sort bytewise with equal names in document order, in the insertion sort and past it.
+@(test)
+tree_sorts_names_by_prefix_then_whole_name :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	names := [?]string{"abcdefgh2", "abcdefgh", "a", "abcdefgh1", "ab", "abc\x00", "abc", "abcdefgh"}
+	want := [?]string{"2", "4", "6", "5", "1", "7", "3", "0"}
+	for members in ([?]int{len(names), 300}) {
+		b: Doc_Builder
+		db_init(&b)
+		defer db_destroy(&b)
+		root := db_open(&b, .Object)
+		for i in 0 ..< members {
+			// Past `names` the keys sort after every one of them.
+			key := names[i] if i < len(names) else fmt.tprintf("z%03d", i)
+			db_scalar(&b, .String, key, .Key)
+			db_scalar(&b, .Number, fmt.tprintf("%d", i))
+		}
+		db_close(&b, root, members)
+		doc := db_doc(&b)
+
+		w: write.Tree
+		frames: write.Tree_Frames
+		testing.expect_value(t, write.tree_start(&w, &doc, {sort_keys = true}, {}, context.allocator, frames[:]), nil)
+		defer write.tree_end(&w)
+		got := make([dynamic]string)
+		defer delete(got)
+		for {
+			s := write.tree_next(&w, false, false)
+			if s.kind == .Done {
+				break
+			}
+			if s.kind == .Scalar {
+				v, ok := write.text_of(&w, s.node)
+				testing.expect(t, ok)
+				append(&got, v)
+			}
+		}
+		testing.expect_value(t, w.err, nil)
+		testing.expect_value(t, len(got), members)
+		for wv, i in want {
+			testing.expect_value(t, got[i], wv)
+		}
+	}
+}
+
 @(test)
 tree_sort_members_tail_scratch_pin_and_modes :: proc(t: ^testing.T) {
 	testkit.deadline(t)

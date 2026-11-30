@@ -89,6 +89,10 @@ Test_Payload :: struct #raw_union {
 	nth: struct {
 		a, b: i64,
 	},
+	named: struct { // a `.Type`'s name, and its first eight bytes as `kernel.load8` reads them, zero past its end
+		name: Run,
+		word: u64,
+	},
 }
 
 // One test of a compound. `payload.match` (`name` and `value`) are runs of `text` for `.Type`/`.Attribute`,
@@ -282,6 +286,14 @@ put_run :: proc(p: ^Parser, into: ^[dynamic]$T, items: []T) -> (Run, bool) {
 }
 
 @(private = "file")
+name_word :: proc "contextless" (name: []u8) -> (word: u64) {
+	for c, i in name[:min(len(name), 8)] {
+		word |= u64(c) << (8 * uint(i))
+	}
+	return
+}
+
+@(private = "file")
 parse_complex :: proc(p: ^Parser, relative: bool) -> (c: Complex, depth: int, ok: bool) {
 	base := len(p.scratch_cp)
 	defer resize(&p.scratch_cp, base)
@@ -363,7 +375,7 @@ parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth:
 		}
 		if !universal {
 			t := Test{kind = .Type}
-			t.payload.match.name = name
+			t.payload.named = {name, name_word(p.sel.text[name.lo:][:name.n])}
 			push(p, &p.scratch_tests, t) or_return
 		}
 	}

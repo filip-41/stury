@@ -111,6 +111,9 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	return all_zero(bad)
 }
 
+// The length from which `ascii_prefix` reads 64 bytes per step before it reads 16.
+ASCII_BLOCKS_FROM :: 256
+
 // Returns the index of the first non-ASCII byte (>= 0x80) in `b`, or `len(b)` if all bytes are ASCII.
 // `#no_bounds_check` relies on `n - i >= 16`, `n - i >= 8`, and `i < n` guarding every load.
 @(require_results)
@@ -119,6 +122,13 @@ ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_che
 	n := len(b)
 	i := 0
 	when !NO_SIMD {
+		if n >= ASCII_BLOCKS_FROM {
+			for ; n - i >= 64; i += 64 {
+				if !is_ascii(load(p[i:])) {
+					break
+				}
+			}
+		}
 		for ; n - i >= 16; i += 16 {
 			if !is_ascii16(load16(p[i:])) {
 				break

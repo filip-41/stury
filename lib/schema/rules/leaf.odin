@@ -16,6 +16,13 @@ Error_Kind :: enum u8 {
 
 Failures :: bit_set[Error_Kind; u64]
 
+// `multipleOf`: `whole` is `exact` when that is a whole number from 1 to `max(i64)`, else 0.
+Divisor :: struct {
+	exact: Decimal,
+	set:   bool,
+	whole: i64,
+}
+
 Bound :: struct {
 	set, exclusive, whole: bool,
 	int:                   i64,
@@ -25,7 +32,7 @@ Bound :: struct {
 // Compiled scalar/container leaf rules. `minimum.exact`, `maximum.exact`, and `multiple_of` hold interior slices
 // into cloned strings in `allocator` alongside `pattern` and `enum_keys`; callers supply a plan arena (there is no
 // `leaf_destroy`).
-// `fast` invariant: `multiple_of == nil && !has_enum && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
+// `fast` invariant: `!multiple_of.set && !has_enum && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
 // allowing callers to evaluate `i64` bounds without formatting or parsing decimal text.
 Leaf :: struct {
 	kinds, plain:              Kinds,
@@ -38,7 +45,7 @@ Leaf :: struct {
 	min_items, max_items:      u64,
 	min_members, max_members:  u64,
 	minimum, maximum:          Bound,
-	multiple_of:               Maybe(Decimal),
+	multiple_of:               Divisor,
 }
 
 when size_of(int) == 8 {
@@ -236,9 +243,10 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 		if check_d.head == "" || check_d.neg || !divisor_judged(check_d) { return l, "multipleOf" }
 		cloned, err := strings.clone(r.multiple_of, allocator)
 		if err != nil { return l, "multipleOf" }
-		l.multiple_of = decimal_of(cloned)
+		l.multiple_of = {exact = decimal_of(cloned), set = true}
+		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
 	}
-	l.fast = l.multiple_of == nil && (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole)
+	l.fast = !l.multiple_of.set && (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole)
 	l.min_length, l.max_length = r.min_length, r.max_length.? or_else max(u64)
 	l.min_items, l.max_items = r.min_items, r.max_items.? or_else max(u64)
 	l.min_members, l.max_members = r.min_members, r.max_members.? or_else max(u64)
@@ -256,7 +264,7 @@ trivial :: proc "contextless" (l: ^Leaf) -> bool {
 		!l.has_enum &&
 		!l.minimum.set &&
 		!l.maximum.set &&
-		l.multiple_of == nil &&
+		!l.multiple_of.set &&
 		l.pattern == nil &&
 		l.formats == {} &&
 		l.min_length == 0 &&
@@ -362,10 +370,11 @@ bound_of :: proc "contextless" (text: string, exclusive: bool) -> (b: Bound) {
 
 @(require_results)
 judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -> (fails: Failures) {
-	if !l.minimum.set && !l.maximum.set && l.multiple_of == nil { return }
+	if !l.minimum.set && !l.maximum.set && !l.multiple_of.set { return }
 	v, is_small := small.?
+	whole_multiple := is_small && l.multiple_of.whole != 0
 	d: Decimal
-	if l.minimum.set && !(is_small && l.minimum.whole) || l.maximum.set && !(is_small && l.maximum.whole) || l.multiple_of != nil {
+	if l.minimum.set && !(is_small && l.minimum.whole) || l.maximum.set && !(is_small && l.maximum.whole) || l.multiple_of.set && !whole_multiple {
 		d = decimal_of(text)
 	}
 	if l.minimum.set {
@@ -378,8 +387,10 @@ judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -
 			fails += {.Above_Maximum}
 		}
 	}
-	if m, has := l.multiple_of.?; has {
-		if whole, _ := decimal_multiple_of(d, m); !whole { fails += {.Not_Multiple} }
+	if whole_multiple {
+		if v % l.multiple_of.whole != 0 { fails += {.Not_Multiple} }
+	} else if l.multiple_of.set {
+		if whole, _ := decimal_multiple_of(d, l.multiple_of.exact); !whole { fails += {.Not_Multiple} }
 	}
 	return
 }

@@ -512,6 +512,28 @@ marshal_direct :: proc(
 			continue next
 		}
 
+		#partial switch vf.kind {
+		case .I32:
+			p = put_i64(p, i64((^i32)(va)^))
+			continue next
+		case .U16:
+			np, ok := put_rare(p, {.U64, u64((^u16)(va)^), ""})
+			if !ok {
+				sync_cursor(w, buf, np)
+				return .No_Spelling, nil
+			}
+			p = np
+			continue next
+		case .U32:
+			np, ok := put_rare(p, {.U64, u64((^u32)(va)^), ""})
+			if !ok {
+				sync_cursor(w, buf, np)
+				return .No_Spelling, nil
+			}
+			p = np
+			continue next
+		}
+
 		if vf.kind == .Maybe || vf.kind == .Ptr || vf.kind == .Union {
 			nrec, nat, is_null, uok := direct_unwrap_wrapper(plan, vf, va)
 			if !uok {

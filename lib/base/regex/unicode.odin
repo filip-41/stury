@@ -6,11 +6,26 @@ package regex
 import "core:strings"
 
 // Whether `r` has the Unicode property `name`, spelled as Oniguruma spells `\p{name}`: a general category, a script,
-// or a binary property. Case, spaces, `_`, and `-` are ignored. An unknown name matches no rune.
+// or a binary property. Case, spaces, `_`, and `-` are ignored. An unknown name matches no rune. Each call searches the
+// names: a caller that tests many runes uses `in_property_table`.
 @(require_results)
 in_property :: proc "contextless" (name: string, r: rune) -> bool {
 	it, ok := named_prop(name)
 	return ok && in_table(int(it.table), r)
+}
+
+// The tables of the properties other packages test per rune, for `in_property_table`. A test checks each against its name.
+PROPERTY_HAN :: 96
+PROPERTY_HIRAGANA :: 103
+PROPERTY_KATAKANA :: 459
+PROPERTY_GREEK :: 92
+PROPERTY_HEBREW :: 101
+PROPERTY_MARK :: 47
+
+// `in_property` for a property named by one of the `PROPERTY_*` constants, which skips the search for its name.
+@(require_results)
+in_property_table :: proc "contextless" (table: int, r: rune) -> bool {
+	return in_table(table, r)
 }
 
 // A character type: a property table, or every character outside it.

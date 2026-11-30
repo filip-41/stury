@@ -76,14 +76,15 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 		}
 	}
 	if crossing > 1 && err == nil {
-		if crossing <= FEW_KEYS {
-			small: [FEW_KEYS]Hashed_Key = ---
+		if crossing <= len(Small_Crossing{}) {
+			small: Small_Crossing = ---
 			at := 0
 			for p in parts {
 				copy(small[at:], p.keys[:])
 				at += len(p.keys)
 			}
-			err = repeats_in(doc, small[:crossing], dups, &r)
+			none: [dynamic]Dup_Slot
+			err = repeats_in(doc, small[:crossing], dups, &r, &none)
 			return dups_end(doc, &r, err, rules)
 		}
 		if j.keys, err = try_make(Hashed_Key, crossing, allocator, zero = false); err != nil {
@@ -119,11 +120,15 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 	return dups_end(doc, &r, err, rules)
 }
 
+// The most keys of objects crossing seams that are checked together on the stack.
+@(private = "file")
+Small_Crossing :: [16]Hashed_Key
+
 @(private = "file")
 Dup_Part :: struct {
 	r:       Repeats,
 	keys:    [dynamic]Hashed_Key,
-	scratch: [dynamic]Hashed_Key,
+	scratch: [dynamic]Dup_Slot,
 	counts:  [DUP_BUCKETS]u32,
 	err:     runtime.Allocator_Error,
 }
@@ -175,7 +180,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		stack[top] = top_entry
 		top += 1
 	}
-	inline_scratch: [32]Hashed_Key = ---
+	room: [128]Dup_Slot = ---
 	for i in lo ..< hi {
 		for top > 0 && top_end <= i {
 			top -= 1
@@ -200,7 +205,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		end := i + int(node.n)
 		whole := end <= hi
 		if node.kind == .Object && whole && node.n > 3 {
-			if p.err = dups_scan_object(doc, tape.Node_Index(i), node, j.dups, inline_scratch[:], &p.scratch, &p.r); p.err != nil {
+			if p.err = dups_scan_object(doc, tape.Node_Index(i), node, j.dups, room[:], &p.scratch, &p.r); p.err != nil {
 				return
 			}
 		}
@@ -227,13 +232,12 @@ dup_scatter_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 
 // Claims hash buckets dynamically and probes each node-ordered bucket for duplicate keys across segment seams.
 // `#no_bounds_check` invariant: `j.b_ends` partitions `j.keys` into `DUP_BUCKETS` node-ordered slices, every
-// `hk.node < Node_Index(len(doc.nodes))`, `j.drops` covers `doc.nodes` when `j.dups != .Refuse`, and `mask` is
-// `table_cap - 1` for a power-of-two `table_cap >= 2 * m`.
+// `hk.node < Node_Index(len(doc.nodes))`, and `j.drops` covers `doc.nodes` when `j.dups != .Refuse`.
 @(private = "file")
 dup_check_buckets :: proc(arg: rawptr) #no_bounds_check {
 	j := (^Dup_Job)(arg)
 	doc := j.doc
-	slots: [dynamic]u32
+	slots: [dynamic]Dup_Slot
 	slots.allocator = j.worker_alloc
 	defer delete(slots)
 	worker_dropped := false
@@ -258,68 +262,14 @@ dup_check_buckets :: proc(arg: rawptr) #no_bounds_check {
 		if j.dups == .Refuse && sl[0].node >= limit {
 			continue
 		}
-		if m <= FEW_KEYS {
-			br := Repeats{at = limit, drops = j.drops}
-			if berr := repeats_in(doc, sl, j.dups, &br); berr != nil {
-				intrinsics.atomic_store_explicit(&j.err, u32(berr), .Relaxed)
-				return
-			}
-			if br.at < limit {
-				atomic_min_u32(&j.refuse_limit, u32(br.at))
-			}
-			worker_dropped ||= br.dropped
-			continue
-		}
-		cap_u64 := u64(32)
-		for cap_u64 < u64(m) * 2 {
-			cap_u64 *= 2
-		}
-		if cap_u64 > min(u64(max(int) / size_of(u32)), u64(max(u32))) {
-			intrinsics.atomic_store_explicit(&j.err, u32(runtime.Allocator_Error.Out_Of_Memory), .Relaxed)
-			return
-		}
-		table_cap := int(cap_u64)
-		if berr := try_reserve(&slots, table_cap); berr != nil {
+		br := Repeats{at = limit, drops = j.drops}
+		if berr := repeats_in(doc, sl, j.dups, &br, &slots); berr != nil {
 			intrinsics.atomic_store_explicit(&j.err, u32(berr), .Relaxed)
 			return
 		}
-		tbl := ([^]u32)(raw_data(slots))[:table_cap]
-		runtime.mem_zero(raw_data(tbl), table_cap * size_of(u32))
-		mask := u32(table_cap - 1)
-		local_at := limit
-		bucket_loop: for hk, i in sl {
-			if j.dups == .Refuse && hk.node >= local_at {
-				break
-			}
-			slot := (hk.hash ~ (u32(hk.object) * 0x9E3779B9)) & mask
-			for {
-				entry := tbl[slot]
-				if entry == 0 {
-					tbl[slot] = u32(i + 1)
-					break
-				}
-				prev := &sl[entry - 1]
-				if prev.hash == hk.hash && prev.object == hk.object && tape.same_keys(doc.format, doc.src, doc.nodes[prev.node], doc.src, doc.nodes[hk.node]) {
-					switch j.dups {
-					case .Refuse:
-						local_at = min(local_at, hk.node)
-						break bucket_loop
-					case .First:
-						intrinsics.atomic_or(&j.drops[hk.node / 64], 1 << uint(hk.node % 64))
-						worker_dropped = true
-					case .Last:
-						intrinsics.atomic_or(&j.drops[prev.node / 64], 1 << uint(prev.node % 64))
-						worker_dropped = true
-						tbl[slot] = u32(i + 1)
-					case .Default, .All, .Group:
-					}
-					break
-				}
-				slot = (slot + 1) & mask
-			}
+		if br.at < limit {
+			atomic_min_u32(&j.refuse_limit, u32(br.at))
 		}
-		if local_at < limit {
-			atomic_min_u32(&j.refuse_limit, u32(local_at))
-		}
+		worker_dropped ||= br.dropped
 	}
 }

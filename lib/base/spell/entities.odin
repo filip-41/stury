@@ -2,11 +2,13 @@ package spell
 
 // Trie of the 2,231 WHATWG HTML5 named character references (9,854 nodes, root at 0).
 // The `entities/*.bin` tables are generated from WHATWG `entities.json` by `tools/generators/html_entities.py`.
-// `ENTITY_NODES[i]` packs `ch | count << 7 | first << 13`, `ENTITY_TERMINALS[i]` is 0 or `1 + value_index`,
+// `ENTITY_ROOT[c]` is the root's child for character `c`, 0 for none. `ENTITY_NODES[i]` packs `ch | count << 7 | first << 13`, `ENTITY_TERMINALS[i]` is 0 or `1 + value_index`,
 // and value `v`'s UTF-8 bytes are `ENTITY_TEXT[ENTITY_OFFSETS[v]:ENTITY_OFFSETS[v + 1]]`.
 
 @(private = "file", rodata)
 ENTITY_NODES := #load("entities/nodes.bin", []u32le)
+@(private = "file", rodata)
+ENTITY_ROOT := #load("entities/root.bin", []u8)
 @(private = "file", rodata)
 ENTITY_TERMINALS := #load("entities/terminals.bin", []u16le)
 @(private = "file", rodata)
@@ -18,6 +20,9 @@ ENTITY_TEXT := #load("entities/text.bin")
 // Caller guarantees `node` is 0 or a non-zero node index returned by `entity_child` (`node < len(ENTITY_NODES)`).
 @(private = "file", require_results)
 entity_child :: #force_inline proc "contextless" (node: u32, c: u8) -> u32 #no_bounds_check {
+	if node == 0 {
+		return u32(ENTITY_ROOT[c & 127])
+	}
 	w := u32(ENTITY_NODES[node])
 	lo := w >> 13
 	hi := lo + ((w >> 7) & 63)

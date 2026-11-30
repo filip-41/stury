@@ -734,6 +734,18 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 	value: #partial switch t.kind {
 	case .String:
 		if rec.kind != .String {
+			if rec.kind == .Enum && t.spelling & tape.SPELLING_DECODE == 0 && h.plan.options.enums == .Name && store_enum_plain(h, t, &h.plan.meta[rec.meta], dest) {
+				break value
+			}
+			if rec.kind == .Union && store_union_scalar(h, t, rec, dest, number) {
+				break value
+			}
+			if rec.kind == .Time {
+				// A refused time is read again by the cold path, which names the refusal.
+				if detail, oom := store_time(h, t, dest, number); detail == .None && !oom {
+					break value
+				}
+			}
 			when CELLS {
 				// A cell of a number or boolean field is read from its text here, and one that spells neither in the
 				// cold path.
@@ -757,6 +769,12 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		}
 	case .Number:
 		if rec.kind < .I8 || rec.kind > .F64 {
+			if rec.kind == .Maybe && store_maybe_number(rec, &h.plan.meta[rec.meta], dest, number(h.base[:h.len], t), t.n) {
+				break value
+			}
+			if rec.kind == .Union && store_union_scalar(h, t, rec, dest, number) {
+				break value
+			}
 			return indirect(h, {s.a, s.b, s.c}, t, number, CELLS)
 		}
 		n := number(h.base[:h.len], t)
@@ -792,6 +810,12 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		h.sp += 1
 		f.a, f.b, f.c, f.seen, f.data = s.a, s.b, s.c, 0, nil
 		return {0, u64(uintptr(rec.first)), 0}, .Next
+	case .Null:
+		// A delimited text's empty cell is absent, which the cold path reads.
+		if CELLS || rec.kind != .Maybe && rec.kind != .Ptr {
+			return indirect(h, {s.a, s.b, s.c}, t, number, CELLS)
+		}
+		store_null(rec, &h.plan.meta[rec.meta], dest)
 	case:
 		return indirect(h, {s.a, s.b, s.c}, t, number, CELLS)
 	}

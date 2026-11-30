@@ -414,6 +414,51 @@ enum_lookup_by_number :: proc "contextless" (info: ^runtime.Type_Info_Enum, sign
 	return 0, false
 }
 
+// Stores the member of enum `m.enum_info` that plain string token `t` names, for a read of enums by name. False when the
+// token spells no member, which the caller leaves to `store_enum` for the refusal.
+@(private, require_results)
+store_enum_plain :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr) -> bool #no_bounds_check {
+	info := m.enum_info
+	n := int(t.n)
+	text := h.base[t.lo:]
+	for name, i in info.names {
+		if len(name) == n && string(text[:n]) == name {
+			write_size(dest, u64(info.values[i]), int(m.size))
+			return true
+		}
+	}
+	return false
+}
+
+// Sets the `Maybe` or pointer `rec` at `dest` to nil.
+@(private)
+store_null :: #force_no_inline proc "contextless" (rec: ^Record, m: ^Meta, dest: uintptr) {
+	if rec.kind == .Ptr {
+		(^rawptr)(dest)^ = nil
+		return
+	}
+	intrinsics.mem_zero(rawptr(dest), int(m.size))
+	if m.tag_size != 0 {
+		write_size(dest + uintptr(m.tag), 0, int(m.tag_size))
+	}
+}
+
+// Stores number `n` (whose token has `tok_len` bytes) into the element of `Maybe` record `rec` at `dest` and sets its
+// tag, when the element is a number kind and `n` fits it exactly. False leaves `dest` as it was, for the cold path to
+// read or refuse.
+// Invariant: a `Maybe` of a scalar has `m.size` equal to the scalar's size, so no bytes lie between it and the tag.
+@(private, require_results)
+store_maybe_number :: #force_no_inline proc "contextless" (rec: ^Record, m: ^Meta, dest: uintptr, n: spell.Number, tok_len: u32) -> bool {
+	elem := (^Record)(uintptr(rec.first) - size_of(Record))
+	if elem.kind < .I8 || elem.kind > .F64 || m.tag_size == 0 || !store_number(elem.kind, n, dest + uintptr(elem.offset), tok_len) {
+		return false
+	}
+	if read_size(dest + uintptr(m.tag), int(m.tag_size)) == 0 {
+		write_size(dest + uintptr(m.tag), 1, int(m.tag_size))
+	}
+	return true
+}
+
 // Stores an enum value of `m`'s type at `dest`: a member's name, or under `Plan_Options.enums` `.Int` a member's value.
 @(private, require_results)
 store_enum :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (Typed_Refusal, bool) {

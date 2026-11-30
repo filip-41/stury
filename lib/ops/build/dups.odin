@@ -38,58 +38,94 @@ dup_key_hash :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.T
 	return doc.format.key_hash(doc.src, t)
 }
 
-// Scans one complete object `obj` at index `at` for repeated keys, using caller-owned stack `inline_buf` (which keeps
-// the trailing `repeats_in` call as a sibling tail call) for objects with up to `len(inline_buf)` keys before spilling
-// into `spill`.
+// One slot of the table that finds repeated keys. `ref` locates the latest key of the slot's class and is zero when the
+// slot is empty.
+@(private)
+Dup_Slot :: struct {
+	hash: u32,
+	ref:  tape.Node_Index,
+}
+
+// A zeroed table for `members` keys, a power of two of at least twice that many slots, in `room` when it fits and else
+// in `spill`.
+@(private)
+dup_table :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
+	size := 8
+	for size < 2 * members {
+		size *= 2
+	}
+
+	if size <= len(room) {
+		table = room[:size]
+	} else {
+		try_reserve(spill, size) or_return
+		table = ([^]Dup_Slot)(raw_data(spill^))[:size]
+	}
+	for &s in table {
+		s = {}
+	}
+	return table, nil
+}
+
+// Scans one complete object `obj` at index `at` for repeated keys, through a table in `room` or, for more members than
+// it holds, in `spill`. `.Refuse` ends at the first repeat, which is the smallest since the keys are read in node order.
 // `#no_bounds_check` invariant: `at + Node_Index(obj.n) <= Node_Index(len(doc.nodes))` and every key at `m` has a value
 // node at `node_after(doc, m) < Node_Index(len(doc.nodes))`.
 @(private)
-dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Node, dups: tape.Duplicates, inline_buf: []Hashed_Key, spill: ^[dynamic]Hashed_Key, r: ^Repeats) -> (refused: runtime.Allocator_Error) #no_bounds_check {
-	inline_n := 0
-	overflow := false
+dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Node, dups: tape.Duplicates, room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, r: ^Repeats) -> runtime.Allocator_Error #no_bounds_check {
 	end := at + tape.Node_Index(obj.n)
-	for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
-		hk := Hashed_Key{dup_key_hash(doc, doc.nodes[m]), 0, m}
-		if !overflow && inline_n < len(inline_buf) {
-			inline_buf[inline_n] = hk
-			inline_n += 1
-			continue
+	// The count in `spelling` is exact for a closed object below `MAX_CHILDREN` members, and zero for one a fault left
+	// open.
+	members := int(obj.spelling & tape.MAX_CHILDREN)
+	if members == 0 || members == int(tape.MAX_CHILDREN) {
+		members = 0
+		for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
+			members += 1
 		}
-		if !overflow {
-			clear(spill)
-			if n, err := append(spill, ..inline_buf); err != nil || len(inline_buf) > 0 && n == 0 {
-				return err if err != nil else .Out_Of_Memory
-			}
-			overflow = true
-		}
-		try_append(spill, hk) or_return
 	}
-	return repeats_in(doc, spill[:] if overflow else inline_buf[:inline_n], dups, r)
+	table := dup_table(room, spill, members) or_return
+	mask := u32(len(table) - 1)
+	next_key: for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
+		if dups == .Refuse && m >= r.at {
+			break
+		}
+		h := dup_key_hash(doc, doc.nodes[m])
+		i := h & mask
+		for table[i].ref != 0 {
+			if table[i].hash == h && tape.same_keys(doc.format, doc.src, doc.nodes[table[i].ref], doc.src, doc.nodes[m]) {
+				repeat_policy(doc, dups, r, table[i].ref, m) or_return
+				if dups == .Refuse {
+					return nil
+				}
+				if dups == .Last {
+					table[i].ref = m
+				}
+				continue next_key
+			}
+			i = (i + 1) & mask
+		}
+		table[i] = {h, m}
+	}
+	return nil
 }
 
 // The repeated keys of every object of `doc` under policy `dups`, kept in `r`.
 @(private = "file")
 dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (refused: runtime.Allocator_Error) {
-	inline_scratch: [32]Hashed_Key = ---
-	keys: [dynamic]Hashed_Key
-	keys.allocator = doc.allocator
-	defer delete(keys)
-	nodes := doc.nodes
-	limit := r.at
-	for node, i in nodes {
-		if node.kind != .Object {
-			continue
+	room: [128]Dup_Slot = ---
+	spill: [dynamic]Dup_Slot
+	spill.allocator = doc.allocator
+	defer delete(spill)
+	nodes := raw_data(doc.nodes)
+	limit := min(r.at, tape.Node_Index(len(doc.nodes)))
+	for i := tape.Node_Index(0); i < limit; i += 1 {
+		if nodes[i].kind == .Object && nodes[i].n > 3 {
+			refused = dups_scan_object(doc, i, nodes[i], dups, room[:], &spill, r)
+			if refused != nil {
+				return
+			}
+			limit = min(limit, r.at)
 		}
-		if tape.Node_Index(i) >= limit {
-			break
-		}
-		if node.n <= 3 {
-			continue
-		}
-		if refused = dups_scan_object(doc, tape.Node_Index(i), node, dups, inline_scratch[:], &keys, r); refused != nil {
-			return
-		}
-		limit = r.at
 	}
 	return
 }
@@ -182,61 +218,53 @@ dups_end :: proc(doc: ^tape.Document, r: ^Repeats, refused: runtime.Allocator_Er
 	return err
 }
 
-// Marks the repeated keys among `keys`, which are in node order. Two keys are equal by the format's `key_hash` and
-// `same_keys`, as for the readers, and keys of different `object` are never equal. With more than `FEW_KEYS` keys they
-// are sorted by hash, object and node, and each is compared only within its run of one hash and object.
-// `#no_bounds_check` invariant: every non-`NO_NODE` entry in `keys` satisfies `node < Node_Index(len(doc.nodes))`.
+// Marks the repeated keys among `keys`, the keys of members of objects that cross a seam, which are in node order. Two
+// keys are equal by the format's `key_hash` and `same_keys`, as for the readers, and keys of different `object` are
+// never equal. `.Refuse` ends at the first repeat, which is the smallest.
+// `#no_bounds_check` invariant: every entry in `keys` satisfies `node < Node_Index(len(doc.nodes))`.
 @(private)
-repeats_in :: proc(doc: ^tape.Document, keys: []Hashed_Key, dups: tape.Duplicates, r: ^Repeats) -> runtime.Allocator_Error #no_bounds_check {
-	sorted := len(keys) > FEW_KEYS
-	if sorted {
-		slice.sort_by(keys, proc(a, b: Hashed_Key) -> bool {
-			return a.hash < b.hash || a.hash == b.hash && (a.object < b.object || a.object == b.object && a.node < b.node)
-		})
-	}
-	for run := 0; run < len(keys); {
-		past := run + 1 if sorted else len(keys)
-		for past < len(keys) && keys[past].hash == keys[run].hash && keys[past].object == keys[run].object {
-			past += 1
+repeats_in :: proc(doc: ^tape.Document, keys: []Hashed_Key, dups: tape.Duplicates, r: ^Repeats, spill: ^[dynamic]Dup_Slot) -> runtime.Allocator_Error #no_bounds_check {
+	room: [64]Dup_Slot = ---
+	table := dup_table(room[:], spill, len(keys)) or_return
+	mask := u32(len(table) - 1)
+	next_key: for k, i in keys {
+		if dups == .Refuse && k.node >= r.at {
+			break
 		}
-		// Each key of the run in text order. Its later equal keys are marked taken by setting their node to
-		// `tape.NO_NODE`.
-		for j in run ..< past {
-			first := keys[j].node
-			if first == tape.NO_NODE {
-				continue
-			}
-			last := first
-			for &later in keys[j + 1:past] {
-				if later.node == tape.NO_NODE || later.hash != keys[j].hash || later.object != keys[j].object {
-					continue
-				}
-				if !tape.same_keys(doc.format, doc.src, doc.nodes[first], doc.src, doc.nodes[later.node]) {
-					continue
-				}
-				switch dups {
-				case .Refuse:
-					r.at = min(r.at, later.node)
-				case .First:
-					drop_mark(doc, r, later.node) or_return
-				case .Last:
-					drop_mark(doc, r, last) or_return
-				case .Default, .All, .Group:
-				}
-				last, later.node = later.node, tape.NO_NODE
+		at := (k.hash ~ u32(k.object) * 0x9E3779B9) & mask
+		for table[at].ref != 0 {
+			p := keys[table[at].ref - 1]
+			if table[at].hash == k.hash && p.object == k.object && tape.same_keys(doc.format, doc.src, doc.nodes[p.node], doc.src, doc.nodes[k.node]) {
+				repeat_policy(doc, dups, r, p.node, k.node) or_return
 				if dups == .Refuse {
-					break
+					return nil
 				}
+				if dups == .Last {
+					table[at].ref = tape.Node_Index(i + 1)
+				}
+				continue next_key
 			}
+			at = (at + 1) & mask
 		}
-		run = past
+		table[at] = {k.hash, tape.Node_Index(i + 1)}
 	}
 	return nil
 }
 
-// The most keys that `repeats_in` compares pairwise without sorting.
-@(private)
-FEW_KEYS :: 16
+// Applies policy `dups` to key node `later`, a repeat of the key whose latest member is `kept`.
+@(private = "file")
+repeat_policy :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats, kept, later: tape.Node_Index) -> runtime.Allocator_Error {
+	switch dups {
+	case .Refuse:
+		r.at = min(r.at, later)
+	case .First:
+		return drop_mark(doc, r, later)
+	case .Last:
+		return drop_mark(doc, r, kept)
+	case .Default, .All, .Group:
+	}
+	return nil
+}
 
 // A key node with the hash of its key. `object` is the node of its object for a member of an object that crosses a
 // seam, else 0.

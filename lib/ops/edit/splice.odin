@@ -98,24 +98,58 @@ apply_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator
 		// Tie-breaking invariant at equal `lo`: move blocks sort before non-move splices and wider move blocks
 		// sort before narrower ones (`a.hi > b.hi`) so nested move blocks enclose their children, whereas
 		// non-move splices sort shorter first (`[lo, lo)` insertion before `[lo, hi)` replacement).
-		slice.sort_by(splices, proc(a, b: Splice) -> bool {
-			if a.lo != b.lo {
-				return a.lo < b.lo
-			}
-			am, bm := len(a.moves) > 0, len(b.moves) > 0
-			if am != bm {
-				return am
-			}
-			if a.hi != b.hi {
-				return a.hi < b.hi if !am else a.hi > b.hi
-			}
-			return a.seq < b.seq
-		})
+		sort_splices(splices, allocator) or_return
 	}
 	if has_moves {
 		return apply_move_splices(src, splices, allocator)
 	}
 	return apply_flat_splices(src, splices, allocator)
+}
+
+// Orders `splices` in place by sorting indices and moving each splice once, as a splice is many words wide.
+// Tie-breaking invariant at equal `lo`: move blocks sort before non-move splices and wider move blocks
+// sort before narrower ones (`a.hi > b.hi`) so nested move blocks enclose their children, whereas
+// non-move splices sort shorter first (`[lo, lo)` insertion before `[lo, hi)` replacement).
+@(private = "file")
+sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
+	order := alloc_exact_uninit(int, len(splices), allocator) or_return
+	defer delete(order, allocator)
+	for i in 0 ..< len(order) {
+		order[i] = i
+	}
+	slice.sort_by_with_data(order, proc(i, j: int, user: rawptr) -> bool {
+		a, b := &([^]Splice)(user)[i], &([^]Splice)(user)[j]
+		if a.lo != b.lo {
+			return a.lo < b.lo
+		}
+		am, bm := len(a.moves) > 0, len(b.moves) > 0
+		if am != bm {
+			return am
+		}
+		if a.hi != b.hi {
+			return a.hi < b.hi if !am else a.hi > b.hi
+		}
+		return a.seq < b.seq
+	}, raw_data(splices))
+	// `order[i]` is where the splice that belongs at `i` now stands: follow each cycle once.
+	for start in 0 ..< len(order) {
+		if order[start] < 0 {
+			continue
+		}
+		held := splices[start]
+		at := start
+		for {
+			from := order[at]
+			order[at] = -1
+			if from == start {
+				splices[at] = held
+				break
+			}
+			splices[at] = splices[from]
+			at = from
+		}
+	}
+	return nil
 }
 
 @(private = "file")
@@ -216,11 +250,20 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 		parent_rec_idx: int,
 		parent_rew_idx: int,
 	}
-	buf := make([dynamic]u8, 0, len(src), allocator) or_return
+	// Capacities for blocks moved once: a block moved twice grows the output past them.
+	extra, n_rewritten := 0, 0
+	for s in splices {
+		extra += len(s.text)
+		for m in s.moves {
+			extra += len(m.text) if m.written else 0
+		}
+		n_rewritten += int(.Rewritten in s.flags)
+	}
+	buf := make([dynamic]u8, 0, len(src) + extra, allocator) or_return
 	defer delete(buf)
-	recs := make([dynamic]Splice_Record, 0, min(len(splices), 16), allocator) or_return
+	recs := make([dynamic]Splice_Record, 0, len(splices), allocator) or_return
 	defer delete(recs)
-	rew: [dynamic]Byte_Range
+	rew := make([dynamic]Byte_Range, 0, n_rewritten, allocator) or_return
 	defer delete(rew)
 	stack := make([dynamic]Frame, 0, 16, allocator) or_return
 	defer delete(stack)
@@ -347,9 +390,6 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 				}) or_return
 			}
 			if .Rewritten in s.flags {
-				if rew.allocator.procedure == nil {
-					rew = make([dynamic]Byte_Range, 0, 4, allocator) or_return
-				}
 				append(&rew, Byte_Range{dst_lo, dst_hi}) or_return
 			}
 			continue
@@ -380,9 +420,6 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			rec_idx = len(recs) - 1
 		}
 		if .Rewritten in s.flags {
-			if rew.allocator.procedure == nil {
-				rew = make([dynamic]Byte_Range, 0, 4, allocator) or_return
-			}
 			append(&rew, Byte_Range{dst_lo, dst_lo}) or_return
 			rew_idx = len(rew) - 1
 		}

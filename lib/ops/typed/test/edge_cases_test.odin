@@ -407,3 +407,64 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	m_ex, m_is_ex := m_err.(tape.Exceeded)
 	testing.expectf(t, m_is_ex && m_ex.kind == .Memory, "expected Memory exceeded, got %v", m_err)
 }
+
+// A union read into the same target in turn as a number, a string, a number out of range and a nil keeps the arm and tag
+// the last read value names.
+@(test)
+test_union_scalar_arms :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Rec :: struct {
+		v: union { i32, string },
+	}
+	rec: Rec
+	err := mock_json_unmarshal(transmute([]u8)string(`{"v":7}`), &rec)
+	n, is_n := rec.v.(i32)
+	testing.expect(t, err == nil && is_n && n == 7)
+	err = mock_json_unmarshal(transmute([]u8)string(`{"v":"text"}`), &rec)
+	s, is_s := rec.v.(string)
+	testing.expect(t, err == nil && is_s && s == "text")
+	delete(s)
+	err = mock_json_unmarshal(transmute([]u8)string(`{"v":-9}`), &rec)
+	n, is_n = rec.v.(i32)
+	testing.expect(t, err == nil && is_n && n == -9)
+	err = mock_json_unmarshal(transmute([]u8)string(`{"v":4294967296}`), &rec)
+	testing.expect(t, err != nil)
+	err = mock_json_unmarshal(transmute([]u8)string(`{"v":null}`), &rec)
+	testing.expect(t, err == nil && rec.v == nil)
+}
+
+// The hook's own leaves for an enum by name, a `Maybe` of a number and a nil: each sets what the cold path sets, and
+// a value they do not take (an escaped name, an unknown name, a number out of range) is judged by the cold path.
+@(test)
+test_hot_leaves_match_cold_path :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Level :: enum i16 { Debug = -3, Info = 7, Warn }
+	Rec :: struct {
+		level: Level      `json:"level"`,
+		retry: Maybe(i32) `json:"retry"`,
+		wait:  Maybe(f64) `json:"wait"`,
+		next:  ^i32       `json:"next"`,
+	}
+	rec: Rec
+	err := mock_json_unmarshal(transmute([]u8)string(`{"level":"Warn","retry":5,"wait":1.5,"next":9}`), &rec)
+	testing.expect(t, err == nil)
+	retry, has_retry := rec.retry.?
+	wait, has_wait := rec.wait.?
+	testing.expect(t, rec.level == .Warn && has_retry && retry == 5 && has_wait && wait == 1.5 && rec.next != nil && rec.next^ == 9)
+	free(rec.next)
+	rec.next = nil
+
+	err = mock_json_unmarshal(transmute([]u8)string(`{"level":"Debug","retry":null,"wait":2,"next":null}`), &rec)
+	_, has_retry = rec.retry.?
+	wait, has_wait = rec.wait.?
+	testing.expect(t, err == nil && rec.level == .Debug && !has_retry && has_wait && wait == 2 && rec.next == nil)
+
+	err = mock_json_unmarshal(transmute([]u8)string(`{"level":"Info","retry":-7}`), &rec)
+	retry, has_retry = rec.retry.?
+	testing.expect(t, err == nil && rec.level == .Info && has_retry && retry == -7)
+
+	err = mock_json_unmarshal(transmute([]u8)string(`{"level":"Fatal"}`), &rec)
+	testing.expect(t, err != nil)
+	err = mock_json_unmarshal(transmute([]u8)string(`{"retry":4294967296}`), &rec)
+	testing.expect(t, err != nil)
+}

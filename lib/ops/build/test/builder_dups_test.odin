@@ -291,7 +291,7 @@ builder_dups_policies :: proc(t: ^testing.T) {
 	v_last, p_last := tape.member({&doc_last, nil}, tape.ROOT, "a", .First)
 	testing.expect(t, p_last == .Found && node_text_raw(&doc_last, v_last) == "3")
 
-	// Large object (>32 keys, spills `inline_scratch` and exercises sorted path in `repeats_in`).
+	// Large object (>32 keys, spills `inline_scratch` and exercises the table path in `repeats_in`).
 	sb: strings.Builder
 	strings.builder_init(&sb)
 	defer strings.builder_destroy(&sb)
@@ -323,6 +323,52 @@ builder_dups_policies :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.child_count(&big_last, tape.ROOT, big_last.nodes[0]), 40)
 	v5l, p5l := tape.member({&big_last, nil}, tape.ROOT, "k5", .First)
 	testing.expect(t, p5l == .Found && node_text_raw(&big_last, v5l) == "999")
+}
+
+// An object of `keys` distinct keys followed by `k<mid>` twice and then `k0`, which `repeats_in` finds through each of
+// its paths by key count, under every policy: `.Refuse` names the first repeat read, `.First` and `.Last` keep one
+// member of each key, `.All` and `.Default` keep every member.
+@(test)
+builder_dups_repeats_at_every_size :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for keys in ([?]int{2, 5, 8, 9, 16, 17, 32, 33, 64, 65, 200, 1000, 9000}) {
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		strings.write_byte(&sb, '{')
+		for i in 0 ..< keys {
+			fmt.sbprintf(&sb, `"k%d":%d,`, i, i)
+		}
+		mid := keys / 2
+		first_repeat := strings.builder_len(sb)
+		fmt.sbprintf(&sb, `"k%d":500,"k%d":501,"k0":502}`, mid, mid)
+		text := strings.to_string(sb)
+
+		// A text that ends inside the object still reports a repeat read before its fault.
+		open_doc, open_err := mock_build_doc(text[:len(text) - 1], {dups = .Refuse})
+		defer tape.destroy(&open_doc)
+		open_fault, open_is_fault := open_err.(tape.Fault)
+		testing.expectf(t, open_is_fault && open_fault.kind == .Duplicate_Key && open_fault.at == u64(first_repeat), "keys=%d open: %v", keys, open_err)
+
+		for dups in ([?]tape.Duplicates{.Refuse, .First, .Last, .All, .Default}) {
+			doc, err := mock_build_doc(text, {dups = dups})
+			defer tape.destroy(&doc)
+			if dups == .Refuse {
+				fault, is_fault := err.(tape.Fault)
+				testing.expectf(t, is_fault && fault.kind == .Duplicate_Key && fault.at == u64(first_repeat), "keys=%d refuse: %v", keys, err)
+				continue
+			}
+			testing.expectf(t, err == nil, "keys=%d dups=%v: %v", keys, dups, err)
+			kept := keys + 3 if dups == .All || dups == .Default else keys
+			testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), kept)
+			if dups == .First || dups == .Last {
+				mid_v, mid_p := tape.member({&doc, nil}, tape.ROOT, fmt.tprintf("k%d", mid), .First)
+				zero_v, zero_p := tape.member({&doc, nil}, tape.ROOT, "k0", .First)
+				testing.expect(t, mid_p == .Found && zero_p == .Found)
+				testing.expectf(t, node_text_raw(&doc, mid_v) == ("501" if dups == .Last else fmt.tprintf("%d", mid)), "keys=%d dups=%v mid=%s", keys, dups, node_text_raw(&doc, mid_v))
+				testing.expectf(t, node_text_raw(&doc, zero_v) == ("502" if dups == .Last else "0"), "keys=%d dups=%v zero=%s", keys, dups, node_text_raw(&doc, zero_v))
+			}
+		}
+	}
 }
 
 // Dropping a duplicate member in `builder_dups` removes its facts and clears any fact kind no longer present in `doc.present`.

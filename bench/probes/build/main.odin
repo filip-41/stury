@@ -179,11 +179,18 @@ g_stream: ^Token_Stream
 @(private = "file")
 g_tabular: ^Tabular_Stream
 
+// The tokens as two words each, which a format's lexer holds in registers and the builder stores whole, so the walks
+// read a token as a lexer produces it and not field by field.
+packed_tokens :: #force_inline proc "contextless" (st: ^Token_Stream) -> [][2]u64 {
+	return ([^][2]u64)(raw_data(st.tokens))[:len(st.tokens)]
+}
+
 walk_builder :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Builder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) #no_bounds_check {
-	toks := g_stream.tokens[:]
+	words := packed_tokens(g_stream)
 	s := regs^
 	end := hook.rooms_end(h)
-	for t in toks {
+	for w in words {
+		t := transmute(tape.Token)w
 		if t.kind != .End && uintptr(s.a) >= end {
 			if !hook.rooms_grow(h, &s, t.lo) {
 				regs^ = s
@@ -203,10 +210,11 @@ walk_builder :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Builde
 }
 
 walk_builder_facts :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Builder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) #no_bounds_check {
-	toks := g_stream.tokens[:]
+	words := packed_tokens(g_stream)
 	s := regs^
 	end := hook.rooms_end(h)
-	for t in toks {
+	for w in words {
+		t := transmute(tape.Token)w
 		if t.kind != .End && uintptr(s.a) >= end {
 			if !hook.rooms_grow(h, &s, t.lo) {
 				regs^ = s
@@ -467,9 +475,13 @@ walk_record_scanner :: proc(r: ^tape.Records, _, _: u64, _: bool, h: ^build.Scan
 
 Probe_Data :: struct {
 	dom_stream:         Token_Stream,
+	deep_stream:        Token_Stream,
+	branchy_stream:     Token_Stream,
 	facts_stream:       Token_Stream,
 	dups_stream:        Token_Stream,
 	dups_doc:           tape.Document,
+	dups_small_stream:  Token_Stream,
+	dups_small_doc:     tape.Document,
 	dups_real_stream:   Token_Stream,
 	dups_hit_stream:    Token_Stream,
 	find_late_stream:   Token_Stream,
@@ -497,15 +509,31 @@ Probe_Data :: struct {
 	rec_holder:         Mixed_Records,
 }
 
-bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
-	g_stream = &d.dom_stream
-	doc, err := build.read_build(d.dom_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+build_stream :: proc(st: ^Token_Stream, name: string, opts: tape.Options, $finish: proc(_: ^tape.Document, _: tape.Options, _: ^tape.Rules) -> tape.Error) -> u64 {
+	g_stream = st
+	doc, err := build.read_build(st.src[:], &MOCK_FMT, &MOCK_RULES, opts, context.allocator, mock_bound, walk_builder, finish)
 	if err != nil {
-		probe_fail("build probe: build_dom_objects failed: %v", err)
+		probe_fail("build probe: %s failed: %v", name, err)
 	}
 	defer tape.destroy(&doc)
 	n := len(doc.nodes)
 	return u64(n) * 31 + u64(doc.nodes[0].n) + doc.nodes[n - 1].lo
+}
+
+bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
+	return build_stream(&d.dom_stream, "build_dom_objects", {}, no_finish)
+}
+
+bench_build_dom_dups :: proc(d: ^Probe_Data) -> u64 {
+	return build_stream(&d.dom_stream, "build_dom_dups", {dups = .Refuse}, build.builder_finish_dups)
+}
+
+bench_build_deep :: proc(d: ^Probe_Data) -> u64 {
+	return build_stream(&d.deep_stream, "build_deep", {}, no_finish)
+}
+
+bench_build_branchy :: proc(d: ^Probe_Data) -> u64 {
+	return build_stream(&d.branchy_stream, "build_branchy", {}, no_finish)
 }
 
 bench_build_facts :: proc(d: ^Probe_Data) -> u64 {
@@ -528,6 +556,14 @@ bench_build_dups_refuse :: proc(d: ^Probe_Data) -> u64 {
 		probe_fail("build probe: build_dups_refuse failed: %v", err)
 	}
 	return u64(len(d.dups_doc.nodes)) * 31 + u64(d.dups_doc.nodes[0].n) + 1
+}
+
+bench_build_dups_small :: proc(d: ^Probe_Data) -> u64 {
+	err := build.builder_dups(&d.dups_small_doc, .Refuse, &MOCK_RULES)
+	if err != nil {
+		probe_fail("build probe: build_dups_small failed: %v", err)
+	}
+	return u64(len(d.dups_small_doc.nodes)) * 31 + u64(d.dups_small_doc.nodes[0].n) + 1
 }
 
 bench_build_dups_last :: proc(d: ^Probe_Data) -> u64 {
@@ -761,6 +797,67 @@ build_dom_stream :: proc(st: ^Token_Stream) {
 	stream_close(st, root, ']')
 }
 
+// Arrays nested 1000 deep, each level holding a scalar before the next, so the open stack is pushed and popped far past
+// the depth the other streams reach.
+build_deep_stream :: proc(st: ^Token_Stream) {
+	DEPTH :: 1000
+	opens: [DEPTH]u32 = ---
+	for _ in 0 ..< 24 {
+		for level in 0 ..< DEPTH {
+			opens[level] = stream_open(st, .Array)
+			stream_scalar(st, .Number, .Value, "1")
+		}
+		for level := DEPTH - 1; level >= 0; level -= 1 {
+			stream_close(st, opens[level], ']')
+		}
+	}
+}
+
+Branchy_Scalar :: struct {
+	kind: tape.Kind,
+	text: string,
+}
+
+BRANCHY_SCALARS := [?]Branchy_Scalar{{.Number, "7"}, {.String, "branch"}, {.True, "true"}, {.Null, "null"}, {.Number, "12345.678"}, {.String, "a longer string value"}}
+
+xorshift :: proc(seed: ^u64) -> u64 {
+	seed^ ~= seed^ << 13
+	seed^ ~= seed^ >> 7
+	seed^ ~= seed^ << 17
+	return seed^
+}
+
+// One container of pseudo-random kind and size holding scalars of pseudo-random kind and length and, one in four, a
+// container below it.
+branchy_container :: proc(st: ^Token_Stream, seed: ^u64, depth: int) {
+	kind := tape.Kind.Object if xorshift(seed) & 1 == 0 else .Array
+	open := stream_open(st, kind)
+	for _ in 0 ..< xorshift(seed) % 7 {
+		if kind == .Object {
+			stream_scalar(st, .String, .Key, "k")
+		}
+		r := xorshift(seed)
+		if depth < 10 && r & 3 == 0 {
+			branchy_container(st, seed, depth + 1)
+		} else {
+			sc := BRANCHY_SCALARS[(r >> 8) % len(BRANCHY_SCALARS)]
+			stream_scalar(st, sc.kind, .Value, sc.text)
+		}
+	}
+	stream_close(st, open, '}' if kind == .Object else ']')
+}
+
+// Containers and scalars in an order the builder's container-or-scalar, key-or-value and open-or-close branches cannot
+// predict.
+build_branchy_stream :: proc(st: ^Token_Stream) {
+	seed := u64(0x9E3779B97F4A7C15)
+	root := stream_open(st, .Array)
+	for _ in 0 ..< 1024 {
+		branchy_container(st, &seed, 0)
+	}
+	stream_close(st, root, ']')
+}
+
 // An array of objects, each with four attributes, a comment before it and before each of two members, and a tag on
 // one member.
 build_facts_stream :: proc(st: ^Token_Stream) {
@@ -828,6 +925,20 @@ build_dups_stream :: proc(st: ^Token_Stream, with_dups := false, late_dup_only :
 	}
 	stream_close(st, sm_arr, ']')
 	stream_close(st, root, '}')
+}
+
+// 2048 objects of two to five keys, the size most objects of real documents have.
+build_dups_small_stream :: proc(st: ^Token_Stream) {
+	names := [5]string{"id", "name", "kind", "size", "flag"}
+	root := stream_open(st, .Array)
+	for i in 0 ..< 2048 {
+		obj := stream_open(st, .Object)
+		for k in 0 ..< 2 + i % 4 {
+			stream_kv(st, names[k], .Number, "1")
+		}
+		stream_close(st, obj, '}')
+	}
+	stream_close(st, root, ']')
 }
 
 build_find_late_stream :: proc(st: ^Token_Stream) {
@@ -1023,6 +1134,13 @@ dups_setup :: proc(d: ^Probe_Data) {
 	build_dups_stream(&d.dups_stream)
 	build_dups_stream(&d.dups_real_stream, with_dups = true)
 	build_dups_stream(&d.dups_hit_stream, late_dup_only = true)
+	build_dups_small_stream(&d.dups_small_stream)
+	g_stream = &d.dups_small_stream
+	small_err: tape.Error
+	d.dups_small_doc, small_err = build.read_build(d.dups_small_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	if small_err != nil {
+		probe_fail("build probe: dups small setup failed: %v", small_err)
+	}
 	g_stream = &d.dups_stream
 	dups_err: tape.Error
 	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
@@ -1127,6 +1245,7 @@ main :: proc() {
 	d := new(Probe_Data)
 	defer {
 		tape.destroy(&d.dups_doc)
+		tape.destroy(&d.dups_small_doc)
 		tape.destroy(&d.query_doc)
 		tape.destroy_demand(&d.scan_single_demand)
 		tape.destroy_demand(&d.scan_multi_demand)
@@ -1135,8 +1254,11 @@ main :: proc() {
 		tape.destroy_demand(&d.rec_demand)
 		tape.destroy_records(&d.rec_holder.records)
 		stream_destroy(&d.dom_stream)
+		stream_destroy(&d.deep_stream)
+		stream_destroy(&d.branchy_stream)
 		stream_destroy(&d.facts_stream)
 		stream_destroy(&d.dups_stream)
+		stream_destroy(&d.dups_small_stream)
 		stream_destroy(&d.dups_real_stream)
 		stream_destroy(&d.dups_hit_stream)
 		stream_destroy(&d.find_late_stream)
@@ -1149,13 +1271,19 @@ main :: proc() {
 		free(d)
 	}
 
-	if bench.selected("build_dom_objects") {
+	if bench.selected("build_dom_objects", "build_dom_dups") {
 		build_dom_stream(&d.dom_stream)
+	}
+	if bench.selected("build_deep") {
+		build_deep_stream(&d.deep_stream)
+	}
+	if bench.selected("build_branchy") {
+		build_branchy_stream(&d.branchy_stream)
 	}
 	if bench.selected("build_facts") {
 		build_facts_stream(&d.facts_stream)
 	}
-	if bench.selected("build_dups_refuse", "build_dups_last", "build_dups_refuse_hit") {
+	if bench.selected("build_dups_refuse", "build_dups_small", "build_dups_last", "build_dups_refuse_hit") {
 		dups_setup(d)
 	}
 	if bench.selected("find_key_late") {
@@ -1181,8 +1309,12 @@ main :: proc() {
 	}
 
 	bench.run_with("build_dom_objects", len(d.dom_stream.src), d, bench_build_dom_objects)
+	bench.run_with("build_dom_dups", len(d.dom_stream.src), d, bench_build_dom_dups)
+	bench.run_with("build_deep", len(d.deep_stream.src), d, bench_build_deep)
+	bench.run_with("build_branchy", len(d.branchy_stream.src), d, bench_build_branchy)
 	bench.run_with("build_facts", len(d.facts_stream.src), d, bench_build_facts, parity_build_facts)
 	bench.run_with("build_dups_refuse", len(d.dups_stream.src), d, bench_build_dups_refuse)
+	bench.run_with("build_dups_small", len(d.dups_small_stream.src), d, bench_build_dups_small)
 	bench.run_with("build_dups_last", len(d.dups_real_stream.src), d, bench_build_dups_last)
 	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit, parity_build_dups_refuse_hit)
 	bench.run_with("find_key_late", len(d.find_late_stream.src), d, bench_find_key_late, parity_find_key_late)

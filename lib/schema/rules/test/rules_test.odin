@@ -5,6 +5,7 @@
 package rules_test
 
 import "base:runtime"
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:slice"
@@ -953,6 +954,31 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, rules.judge_number(&fleaf, "15", i64(15)), rules.Failures{})
 	testing.expect(t, .Below_Minimum in rules.judge_number(&fleaf, "10", i64(10)))
 	testing.expect(t, .Above_Maximum in rules.judge_number(&fleaf, "20", i64(20)))
+
+	// A whole number judged with its i64 value gives what its text gives, for whole, fractional, exponent and huge divisors.
+	divisors := [?]string{"1", "2", "3", "5", "7", "10", "25", "1e2", "2.0", "0.5", "2.5", "1e-3", "0.3", "1e19", "100000000000000000000", "9223372036854775807", "9223372036854775808", "4611686018427387904"}
+	values := [?]i64{0, 1, -1, 2, -2, 3, -3, 5, -5, 7, 10, -10, 15, 25, 100, -100, 1000000007, 4611686018427387904, max(i64), max(i64) - 1, min(i64), min(i64) + 1}
+	for divisor in divisors {
+		for with_minimum in ([2]bool{false, true}) {
+			node := rules.Node{kinds = {.Integer}, rules = {multiple_of = divisor, minimum = "-9223372036854775808" if with_minimum else ""}, array = -1, object = -1}
+			leaf, refused := rules.leaf_of(&node, {}, alloc)
+			testing.expect_value(t, refused, "")
+			for v in values {
+				text := fmt.tprintf("%d", v)
+				testing.expectf(t, rules.judge_number(&leaf, text, v) == rules.judge_number(&leaf, text, nil), "%s multipleOf %s", text, divisor)
+			}
+		}
+	}
+	wholes := [?]struct { divisor: string, value: i64, multiple: bool }{
+		{"5", 0, true}, {"5", -15, true}, {"5", 7, false}, {"9223372036854775807", max(i64), true}, {"9223372036854775807", min(i64), false},
+		{"4611686018427387904", min(i64), true}, {"1", min(i64), true}, {"1e2", 300, true}, {"1e2", 250, false},
+	}
+	for w in wholes {
+		node := rules.Node{kinds = {.Integer}, rules = {multiple_of = w.divisor}, array = -1, object = -1}
+		leaf, _ := rules.leaf_of(&node, {}, alloc)
+		fails := rules.judge_number(&leaf, fmt.tprintf("%d", w.value), w.value)
+		testing.expectf(t, (.Not_Multiple not_in fails) == w.multiple, "%d multipleOf %s: %v", w.value, w.divisor, fails)
+	}
 
 	// judge_count
 	testing.expect_value(t, rules.judge_count(3, 1, 5), rules.Failures{})

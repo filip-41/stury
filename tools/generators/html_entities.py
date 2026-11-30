@@ -3,6 +3,7 @@
 
 Each node is one character of an HTML5 named character reference.
 - `nodes.bin` (`[]u32le`): `ch | count << 7 | first << 13`, children contiguous in byte order, root at 0.
+- `root.bin` (`[128]u8`): the root's child for each character, 0 for none.
 - `terminals.bin` (`[]u16le`): 0 or `1 + value_index`.
 - `offsets.bin` (`[]u16le`) + `text.bin`: value `v`'s UTF-8 bytes are `text[offsets[v]:offsets[v + 1]]`.
 """
@@ -80,9 +81,14 @@ def build_tables() -> dict[Path, bytes]:
         v = terminal[node]
         terminals.append(0 if v is None else 1 + value_index[v])
 
+    root = bytearray(128)
+    for c, kid in children[0].items():
+        root[ord(c)] = order.index(kid)
+
     assert len(values) < (1 << 16) and len(text) < (1 << 16)
     return {
         OUT_DIR / "nodes.bin": struct.pack(f"<{len(nodes)}I", *nodes),
+        OUT_DIR / "root.bin": bytes(root),
         OUT_DIR / "terminals.bin": struct.pack(f"<{len(terminals)}H", *terminals),
         OUT_DIR / "offsets.bin": struct.pack(f"<{len(offsets)}H", *offsets),
         OUT_DIR / "text.bin": bytes(text),

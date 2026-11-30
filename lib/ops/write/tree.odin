@@ -473,6 +473,37 @@ name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_
 	return len(a) < len(b)
 }
 
+// A member's place in a sort: the first eight bytes of its name, big-endian and zero-padded, decide most compares.
+@(private = "file")
+Rank :: struct {
+	key:  u64,
+	name: string,
+	at:   int,
+}
+
+@(private = "file")
+name_prefix :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_check {
+	if len(s) >= 8 {
+		return u64(intrinsics.unaligned_load((^u64be)(raw_data(s))))
+	}
+	x: u64
+	for i in 0 ..< len(s) {
+		x |= u64(s[i]) << uint(56 - 8 * i)
+	}
+	return x
+}
+
+@(private = "file")
+rank_less :: #force_inline proc "contextless" (a, b: Rank, length_first: bool) -> bool {
+	if length_first && len(a.name) != len(b.name) {
+		return len(a.name) < len(b.name)
+	}
+	if a.key != b.key {
+		return a.key < b.key
+	}
+	return name_less(a.name, b.name)
+}
+
 @(private = "file")
 SORT_INSERTION_MAX :: 200
 
@@ -575,36 +606,52 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			}
 		}
 	}
+	order_inline: [64]Rank = ---
+	order := order_inline[:n] if n <= len(order_inline) else nil
+	if order == nil {
+		if order, err = make([]Rank, n, w.allocator); err != nil {
+			w.err = err
+			w.i, w.depth = w.end, 0
+			return false
+		}
+	}
+	defer if n > len(order_inline) {
+		delete(order, w.allocator)
+	}
+	for &e, idx in entries {
+		order[idx] = {key = name_prefix(e.name), name = e.name, at = idx}
+	}
+	length_first := w.length_first
 	if n <= SORT_INSERTION_MAX {
 		// The comparator is inlined here, `slice.stable_sort_by` calls it through a pointer per compare.
 		for i in 1 ..< n {
-			e := entries[i]
+			e := order[i]
 			j := i
 			for ; j > 0; j -= 1 {
-				p := &entries[j - 1]
-				if w.length_first {
-					if !(len(e.name) < len(p.name) || len(e.name) == len(p.name) && name_less(e.name, p.name)) {
-						break
-					}
-				} else if !name_less(e.name, p.name) {
+				if !rank_less(e, order[j - 1], length_first) {
 					break
 				}
-				entries[j] = p^
+				order[j] = order[j - 1]
 			}
-			entries[j] = e
+			order[j] = e
 		}
-	} else if w.length_first {
-		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return len(a.name) < len(b.name) || len(a.name) == len(b.name) && name_less(a.name, b.name) })
+	} else if length_first {
+		slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, true) })
 	} else {
-		slice.stable_sort_by(entries, proc(a, b: Sort_Entry) -> bool { return name_less(a.name, b.name) })
+		slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, false) })
+	}
+	sorted := entries
+	for r, idx in order {
+		members[idx] = sorted[r.at].pair
 	}
 	if w.no_dups {
 		prev := -1
-		for e, idx in entries {
+		for r, idx in order {
+			e := sorted[r.at]
 			if e.pair.key != tape.NO_NODE && w.nodes[e.pair.key].kind > .Plain {
 				continue
 			}
-			if prev >= 0 && e.name == entries[prev].name {
+			if prev >= 0 && e.name == order[prev].name {
 				k := e.pair.key
 				w.err = Refused{k if k != tape.NO_NODE else f.node, .No_Spelling}
 				w.i, w.depth = w.end, 0
@@ -612,9 +659,6 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			}
 			prev = idx
 		}
-	}
-	for e, idx in entries {
-		members[idx] = e.pair
 	}
 	return true
 }

@@ -63,10 +63,47 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 	}
 	return string(buf[:w]), true
 }
-mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
+// A plain decimal of at most 15 digits is read with one multiply-add per digit, the cost of a format's own number scan.
+// Anything else goes to `spell.number_strict`.
+mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
+	text := src[t.lo:][:t.n]
+	i := 0
+	neg := len(text) > 0 && text[0] == '-'
+	if neg {
+		i = 1
+	}
+	m: u64
+	digits, frac := 0, 0
+	point := false
+	for ; i < len(text); i += 1 {
+		c := text[i]
+		if c == '.' && !point && digits > 0 {
+			point = true
+			continue
+		}
+		if c < '0' || c > '9' || digits == 15 {
+			return mock_number_slow(src, t)
+		}
+		m = m * 10 + u64(c - '0')
+		digits += 1
+		if point {
+			frac += 1
+		}
+	}
+	if digits == 0 || (point && frac == 0) {
+		return mock_number_slow(src, t)
+	}
+	if !point {
+		return {bits = u64(-i64(m) if neg else i64(m)), kind = .Int}
+	}
+	f := f64(m) / MOCK_POW10[frac]
+	return {bits = transmute(u64)(-f if neg else f), kind = .Float}
+}
+mock_number_slow :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
 	return n if ok else {}
 }
+MOCK_POW10 := [16]f64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15}
 mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
 	if (t.spelling | o.spelling) & tape.SPELLING_DECODE == 0 {
 		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
@@ -115,6 +152,21 @@ Log_Entry :: struct {
 	endpoint: Endpoint   `json:"endpoint"`,
 	tags:     []string   `json:"tags"`,
 	retry:    Maybe(i32) `json:"retry"`,
+}
+
+Stamp :: struct {
+	id: i64       `json:"id"`,
+	at: time.Time `json:"at"`,
+}
+
+Variant :: union {
+	i64,
+	string,
+}
+
+Tagged :: struct {
+	id: i64     `json:"id"`,
+	v:  Variant `json:"v"`,
 }
 
 Plan_Envelope :: struct {
@@ -595,8 +647,12 @@ Probe_Data :: struct {
 	dups_first_stream: Token_Stream,
 	refuse_hit_stream: Token_Stream,
 	tabular:           Tabular_Stream,
+	stamp_stream:      Token_Stream,
+	tagged_stream:     Token_Stream,
 
 	log_plan:       typed.Plan,
+	stamp_plan:     typed.Plan,
+	tagged_plan:    typed.Plan,
 	tab_plan:       typed.Plan,
 	marshal_entries: []Log_Entry,
 	marshal_tags:   [3]string,
@@ -630,6 +686,40 @@ bench_read_text_struct_slice :: proc(d: ^Probe_Data) -> u64 {
 	}
 	last := out[len(out) - 1]
 	return u64(len(out)) * 31 + u64(last.id) * 17 + u64(last.status) + u64(len(last.tags)) + u64(last.endpoint.port)
+}
+
+bench_read_time_field :: proc(d: ^Probe_Data) -> u64 {
+	mem.arena_free_all(&d.arena)
+	a := mem.arena_allocator(&d.arena)
+	g_stream = &d.stamp_stream
+	out: []Stamp
+	err := typed.read(d.stamp_stream.src[:], &out, []Stamp, &MOCK_FMT, "json", {}, {plan = &d.stamp_plan, borrow_strings = true}, a, typed.Text_Reader, walk_text)
+	if err != nil || len(out) != LOG_COUNT {
+		probe_fail("typed probe: read_time_field failed: err=%v len=%d", err, len(out))
+	}
+	last := out[len(out) - 1]
+	return u64(len(out)) * 31 + u64(last.id) * 17 + u64(last.at._nsec)
+}
+
+bench_read_union_field :: proc(d: ^Probe_Data) -> u64 {
+	mem.arena_free_all(&d.arena)
+	a := mem.arena_allocator(&d.arena)
+	g_stream = &d.tagged_stream
+	out: []Tagged
+	err := typed.read(d.tagged_stream.src[:], &out, []Tagged, &MOCK_FMT, "json", {}, {plan = &d.tagged_plan, borrow_strings = true}, a, typed.Text_Reader, walk_text)
+	if err != nil || len(out) != LOG_COUNT {
+		probe_fail("typed probe: read_union_field failed: err=%v len=%d", err, len(out))
+	}
+	sum := u64(len(out))
+	for e in out {
+		switch v in e.v {
+		case i64:
+			sum = sum * 31 + u64(v)
+		case string:
+			sum = sum * 31 + u64(len(v))
+		}
+	}
+	return sum
 }
 
 bench_read_refuse_dups :: proc(d: ^Probe_Data) -> u64 {
@@ -801,6 +891,34 @@ build_log_stream :: proc(st: ^Token_Stream, count: int, with_dups := false, late
 	stream_close(st, root, ']')
 }
 
+build_stamp_stream :: proc(st: ^Token_Stream, count: int) {
+	nbuf, tbuf: [32]u8
+	root := stream_open(st, .Array)
+	for i in 0 ..< count {
+		obj := stream_open(st, .Object)
+		stream_kv(st, "id", .Number, fmt.bprintf(nbuf[:], "%d", 10000 + i))
+		stream_kv(st, "at", .String, fmt.bprintf(tbuf[:], "2026-11-%02dT%02d:%02d:%02dZ", 1 + i % 28, i % 24, (i * 7) % 60, (i * 13) % 60))
+		stream_close(st, obj, '}')
+	}
+	stream_close(st, root, ']')
+}
+
+build_tagged_stream :: proc(st: ^Token_Stream, count: int) {
+	nbuf: [32]u8
+	root := stream_open(st, .Array)
+	for i in 0 ..< count {
+		obj := stream_open(st, .Object)
+		stream_kv(st, "id", .Number, fmt.bprintf(nbuf[:], "%d", 10000 + i))
+		if i & 1 == 0 {
+			stream_kv(st, "v", .Number, fmt.bprintf(nbuf[:], "%d", i * 7))
+		} else {
+			stream_kv(st, "v", .String, "pending")
+		}
+		stream_close(st, obj, '}')
+	}
+	stream_close(st, root, ']')
+}
+
 build_tabular_stream :: proc(tab: ^Tabular_Stream) {
 	col_names := [TAB_COLS]string{"ts", "host", "ignored_col", "status", "latency", "ok"}
 	hosts := [4]string{"api-01", "api-02", "web-01", "worker-04"}
@@ -879,12 +997,16 @@ main :: proc() {
 	defer {
 		delete(d.arena_buf)
 		stream_destroy(&d.text_stream)
+		stream_destroy(&d.stamp_stream)
+		stream_destroy(&d.tagged_stream)
 		stream_destroy(&d.refuse_stream)
 		stream_destroy(&d.dups_first_stream)
 		stream_destroy(&d.refuse_hit_stream)
 		tabular_destroy(&d.tabular)
 		typed.plan_destroy(&d.log_plan)
 		typed.plan_destroy(&d.tab_plan)
+		typed.plan_destroy(&d.stamp_plan)
+		typed.plan_destroy(&d.tagged_plan)
 		delete(d.marshal_entries)
 		delete(d.out_buf)
 		free(d)
@@ -898,6 +1020,10 @@ main :: proc() {
 	d.log_plan, var_err = typed.plan_make([]Log_Entry, "json", {keys = typed.quoted_key}, context.allocator)
 	assert(var_err == nil)
 	d.tab_plan, var_err = typed.plan_make([]Tabular_Row, "csv", {}, context.allocator)
+	assert(var_err == nil)
+	d.stamp_plan, var_err = typed.plan_make([]Stamp, "json", {keys = typed.quoted_key}, context.allocator)
+	assert(var_err == nil)
+	d.tagged_plan, var_err = typed.plan_make([]Tagged, "json", {keys = typed.quoted_key}, context.allocator)
 	assert(var_err == nil)
 
 	if bench.selected("read_text_struct_slice") {
@@ -915,6 +1041,12 @@ main :: proc() {
 	if bench.selected("read_cells_tabular") {
 		build_tabular_stream(&d.tabular)
 	}
+	if bench.selected("read_union_field") {
+		build_tagged_stream(&d.tagged_stream, LOG_COUNT)
+	}
+	if bench.selected("read_time_field") {
+		build_stamp_stream(&d.stamp_stream, LOG_COUNT)
+	}
 	if bench.selected("marshal_tokens", "marshal_direct_compact", "marshal_direct_sorted") {
 		marshal_setup(d)
 	}
@@ -924,6 +1056,8 @@ main :: proc() {
 	bench.run_with("read_refuse_dups", len(d.refuse_stream.src), d, bench_read_refuse_dups)
 	bench.run_with("read_dups_first", len(d.dups_first_stream.src), d, bench_read_dups_first)
 	bench.run_with("read_refuse_dups_hit", len(d.refuse_hit_stream.src), d, bench_read_refuse_dups_hit, parity_read_refuse_dups_hit)
+	bench.run_with("read_time_field", len(d.stamp_stream.src), d, bench_read_time_field)
+	bench.run_with("read_union_field", len(d.tagged_stream.src), d, bench_read_union_field)
 	bench.run_with("read_cells_tabular", len(d.tabular.src), d, bench_read_cells_tabular)
 	bench.run_with("marshal_tokens", d.marshal_bytes, d, bench_marshal_tokens)
 	bench.run_with("marshal_direct_compact", d.marshal_bytes, d, bench_marshal_direct_compact)
