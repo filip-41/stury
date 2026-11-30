@@ -1,6 +1,7 @@
 package jq_tests
 
 import "base:runtime"
+import "core:fmt"
 import "core:testing"
 import "stury:jq"
 import "stury:lib/query"
@@ -67,4 +68,37 @@ paths_of_a_deep_value_stay_in_the_memory_budget :: proc(t: ^testing.T) {
 	jq.run_destroy(&run)
 	delete(outs.vals)
 	testing.expect_value(t, query.heap_live(&h), 0)
+}
+
+REGEX_INPUTS :: 20_000
+
+// Each input is its own pattern, so the cache holds the compiled patterns of every input before it unless the run
+// starts it over between inputs: the budget is far under what 20,000 compiled patterns take.
+@(test)
+distinct_patterns_across_inputs_stay_in_the_memory_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	prog, errors := jq.compile("test(.)")
+	defer jq.destroy_program(prog)
+	testing.expect_value(t, len(errors), 0)
+	h: query.Heap
+	query.heap_init(&h, runtime.heap_allocator(), GROWTH_MEMORY / 4)
+	defer query.heap_destroy(&h)
+	run: jq.Run
+	jq.run_init(&run, prog, &h, nil)
+	defer jq.run_destroy(&run)
+	buf: [32]u8
+	for i in 0 ..< REGEX_INPUTS {
+		pattern := fmt.bprintf(buf[:], "pattern-%d[a-z]*", i)
+		outs := Outputs{h = &h}
+		end := jq.run_value(&run, query.text_borrowed(pattern), collect, &outs)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, len(outs.vals), 1)
+		for v in outs.vals {
+			query.release(&h, v)
+		}
+		delete(outs.vals)
+		if end != .Done {
+			break
+		}
+	}
 }

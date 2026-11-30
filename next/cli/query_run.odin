@@ -704,7 +704,6 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		alloc        = alloc,
 	}
 	query.heap_init(&w.h, alloc, memory_limit = sh.budget.memory, depth = int(sh.budget.depth))
-	w.h.keep_origins = sh.where_mode
 	if sh.is_jp {
 		jsonpath.run_init(&w.jp_run, sh.jp_prog, &w.h, {want_paths = sh.where_mode, budget = sh.budget})
 		return w, true
@@ -1008,7 +1007,7 @@ run_prog_on_value :: proc(w: ^Query_Worker, run_ptr: ^jq.Run, inp: query.Value, 
 }
 
 @(private = "file")
-prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta, keep_origins: bool) -> (cur_w: ^Query_Worker, acquired: bool, err: engine.Exec_Error) {
+prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> (cur_w: ^Query_Worker, acquired: bool, err: engine.Exec_Error) {
 	sh := w.shared
 	cur_w = w
 	if !w.is_exclusive {
@@ -1019,7 +1018,6 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	}
 	cur_w.hook_ctx.file_path = meta.file_path if meta.file_path != "" else cur_w.file_name
 	cur_w.hook_ctx.line_number = i64(meta.record_index) + 1
-	cur_w.h.keep_origins = keep_origins
 	cur_w.h.tainted = false
 	query.clear_error(&cur_w.h)
 	reset_worker_errs(cur_w)
@@ -1048,7 +1046,7 @@ finish_direct_tab_if_active :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worke
 @(private = "file")
 eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	sh := w.shared
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta, sh.where_mode)
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
 	if cur_w == nil { return perr }
 	defer if acquired { release_worker(sh, cur_w) }
 
@@ -1100,7 +1098,7 @@ eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	w := (^Query_Worker)(ctx)
 	if w == nil { return .No_Memory }
 	sh := w.shared
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta, sh.where_mode)
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
 	if cur_w == nil { return perr }
 	defer if acquired { release_worker(sh, cur_w) }
 	if perr != .None {
@@ -1145,7 +1143,7 @@ eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record
 	w := (^Query_Worker)(ctx)
 	if w == nil { return 0, .No_Memory }
 	sh := w.shared
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta, sh.where_mode)
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
 	if cur_w == nil { return 0, perr }
 	defer if acquired { release_worker(sh, cur_w) }
 	if perr != .None {
@@ -1173,7 +1171,7 @@ emit_jq_spine_length :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> e
 	pw := (^Query_Worker)(ctx)
 	if pw == nil || pw.shared == nil { return .No_Memory }
 	sh := pw.shared
-	cur_w, acquired, perr := prepare_worker_doc(pw, nil, {file_path = pw.file_name}, sh.where_mode)
+	cur_w, acquired, perr := prepare_worker_doc(pw, nil, {file_path = pw.file_name})
 	if cur_w == nil { return perr }
 	defer if acquired { release_worker(sh, cur_w) }
 	cur_w.out_count = 1
@@ -1192,7 +1190,7 @@ eval_jq_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta)
 	w, ok := acquire_worker(sh)
 	if !ok { return false, .No_Memory }
 	defer release_worker(sh, w)
-	_, _, perr := prepare_worker_doc(w, doc, meta, false)
+	_, _, perr := prepare_worker_doc(w, doc, meta)
 	if perr != .None {
 		merge_worker_outcome(sh, w, {file_idx = meta.file_index, rec_idx = meta.record_index}, perr, false)
 		return false, perr
@@ -1235,7 +1233,7 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 	if !ok { return .No_Memory }
 	defer { w.tw, w.tw_alloc, w.rtw = nil, {}, nil; release_worker(sh, w) }
 	w.file_name, w.hook_ctx.file_path = pw.file_name, pw.file_name
-	w.h.keep_origins, w.h.tainted = sh.where_mode, false
+	w.h.tainted = false
 	query.clear_error(&w.h)
 	w.tw, w.tw_alloc, w.rtw = pw.tw, pw.tw_alloc, pw.rtw
 

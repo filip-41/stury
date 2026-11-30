@@ -9,6 +9,7 @@ Layout :: struct {
 	civil: Civil,
 	zone:  Zone,
 	secs:  i64,
+	limit: int, // the output length at which a format fails, which bounds the work of a width
 }
 
 @(private = "file")
@@ -25,7 +26,7 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 	lay := Layout{zone = UTC}
 	if is_number(tm) {
 		at := instant_of(h, tm, zones, local) or_return
-		lay = {at.civil, at.zone, at.secs}
+		lay = {civil = at.civil, zone = at.zone, secs = at.secs}
 	} else if type_of(tm) != .Array {
 		return NULL, fail(h, .Types, .Time, tm, detail = TIME_DATETIME)
 	}
@@ -54,10 +55,11 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 		}
 	}
 	f := time_c_str(text_of(format))
+	lay.limit = len(f) + 100
 	out := make([dynamic]u8, h.allocator)
 	defer delete(out)
 	write_conversions(&out, f, &lay)
-	if (len(out) == 0 && len(f) > 0) || len(out) >= len(f) + 100 {
+	if (len(out) == 0 && len(f) > 0) || len(out) >= lay.limit {
 		return NULL, fail(h, .Range, .Time, format, detail = TIME_FAILURE)
 	}
 	return text_value(h, string(out[:]))
@@ -65,7 +67,7 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 
 @(private = "file")
 write_conversions :: proc(out: ^[dynamic]u8, f: string, lay: ^Layout) {
-	for i := 0; i < len(f); {
+	for i := 0; i < len(f) && len(out) < lay.limit; {
 		if f[i] != '%' {
 			append(out, f[i])
 			i += 1
@@ -82,7 +84,7 @@ write_conversions :: proc(out: ^[dynamic]u8, f: string, lay: ^Layout) {
 			}
 		}
 		for ; j < len(f) && '0' <= f[j] && f[j] <= '9'; j += 1 {
-			spec.width = min(spec.width * 10 + int(f[j] - '0'), 1 << 20)
+			spec.width = min(spec.width * 10 + int(f[j] - '0'), lay.limit)
 		}
 		modifier: u8
 		if j < len(f) && (f[j] == 'E' || f[j] == 'O') {

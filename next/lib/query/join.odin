@@ -496,7 +496,8 @@ index_by_field :: proc(h: ^Heap, collection: Value, key_field: string, group_dup
 
 // Converts a scalar/value join key to canonical string form without touching `context.temp_allocator`,
 // ensuring numeric equivalence (`1` and `1.0` both format to `"1"`), sorted keys on compound objects,
-// and distinct markers for `+Inf`/`-Inf`.
+// and distinct markers for `+Inf`/`-Inf`. The result is an object member name, as jq's `INDEX` takes `tostring`, so
+// `"1"` and `1`, `"null"` and `null`, `"Infinity"` and `+Inf` share one key, unlike `Hash_Index`, which keeps types apart.
 @(require_results)
 canonical_index_key :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	switch type_of(v) {

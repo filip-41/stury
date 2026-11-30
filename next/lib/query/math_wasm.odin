@@ -87,10 +87,10 @@ dd_mul :: proc "contextless" (ah, al, bh, bl: f64) -> (hi, lo: f64) {
 // `x` to the power `y` with C99's special cases. A negative `x` takes an integral `y` only. `x` is a mantissa and
 // an exponent: the integral part of `y` raises the mantissa by repeated squaring in doubles of two parts, and
 // the exponent's share of the fractional part is split off exactly, so what `exp` is given stays below 0.6.
-// Past 2^50 the squaring's error is no longer below an ulp, and `exp` of the product takes over.
+// From 2^53 up the squaring would run past 53 rounds, so `exp` of the product takes over.
 libm_pow :: proc "contextless" (x, y: f64) -> f64 {
 	TWO_53 :: 9007199254740992.0
-	SQUARED_MAX :: 0h4310000000000000 // 2^50
+	SQUARED_MAX :: 0h4340000000000000 // 2^53
 	switch {
 	case y == 0 || x == 1:
 		return 1

@@ -78,15 +78,15 @@ integers_and_doubles_meet_by_value :: proc(t: ^testing.T) {
 	defer heap_done(t, &x)
 	h := &x.h
 	one := query.int_value(1)
-	testing.expect(t, query.numbers_equal(one, query.double_value(1)))
-	testing.expect_value(t, query.compare_numbers(query.int_value(max(i64)), query.double_value(9223372036854775808.0)), -1)
-	testing.expect_value(t, query.compare_numbers(query.double_value(0.5), one), -1)
+	testing.expect(t, query.numbers_equal(h, one, query.double_value(1)))
+	testing.expect_value(t, query.compare_numbers(h, query.int_value(max(i64)), query.double_value(9223372036854775808.0)), -1)
+	testing.expect_value(t, query.compare_numbers(h, query.double_value(0.5), one), -1)
 	h1, _ := query.hash(h, one)
 	h2, _ := query.hash(h, query.double_value(1))
 	testing.expect_value(t, h1, h2)
 	nan := query.double_value(transmute(f64)u64(0x7FF8000000000000))
-	testing.expect(t, !query.numbers_equal(nan, nan))
-	testing.expect_value(t, query.compare_numbers(nan, query.int_value(min(i64))), -1)
+	testing.expect(t, !query.numbers_equal(h, nan, nan))
+	testing.expect_value(t, query.compare_numbers(h, nan, query.int_value(min(i64))), -1)
 }
 
 @(test)

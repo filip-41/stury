@@ -377,7 +377,14 @@ range_goes_on :: proc(m: ^Machine, at, to, by: query.Value) -> (go: bool, status
 		}
 	}
 	if by.kind == .Absent {
-		return is_nan_number(at) || is_nan_number(to) || query.compare_numbers(at, to) < 0, .Ok
+		if is_nan_number(at) || is_nan_number(to) {
+			return true, .Ok
+		}
+		before := query.compare_numbers(m.h, at, to) < 0
+		if m.h.err.kind != .None {
+			return false, .Error
+		}
+		return before, .Ok
 	}
 	up := query.compare(m.h, by, query.int_value(0)) or_return
 	if up == 0 {

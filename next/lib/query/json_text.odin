@@ -1,8 +1,13 @@
 package query
 
+import "base:intrinsics"
+import "base:runtime"
 import "core:encoding/base64"
 import "core:math"
+import "core:simd"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
 
 // Values written as JSON text, with no recursion over their depth.
 
@@ -29,6 +34,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 	if t := type_of(v); t != .Array && t != .Object {
 		return write_scalar(h, out, v, opts)
 	}
+	pretty := opts.indent != 0 || opts.tab
 	stack := make([dynamic]Write_Frame, 0, 8, h.allocator)
 	defer {
 		for &f in stack {
@@ -44,7 +50,12 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 		if f.keys != nil {
 			if more = f.i < len(f.keys); more {
 				k = retain(f.keys[f.i])
-				x = member(h, f.v, text_of(k)) or_return
+				ms: Status
+				x, ms = member(h, f.v, text_of(k))
+				if ms != .Ok {
+					release(h, k)
+					return ms
+				}
 				f.i += 1
 			}
 		} else {
@@ -52,7 +63,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 		}
 		object := type_of(f.v) == .Object
 		if !more {
-			if !f.first {
+			if !f.first && pretty {
 				write_newline(h, out, opts, len(stack) - 1) or_return
 			}
 			put_byte(h, out, '}' if object else ']') or_return
@@ -60,20 +71,18 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 			pop(&stack)
 			continue
 		}
-		if !f.first {
-			put_byte(h, out, ',') or_return
-		}
+		s := put_byte(h, out, ',') if !f.first else .Ok
 		f.first = false
-		write_newline(h, out, opts, len(stack)) or_return
+		if s == .Ok && pretty { s = write_newline(h, out, opts, len(stack)) }
+		if s == .Ok && object { s = write_text(h, out, text_of(k), opts.ascii) }
+		release(h, k)
 		if object {
-			s := write_text(h, out, text_of(k), opts.ascii)
-			release(h, k)
 			if s == .Ok { s = put_byte(h, out, ':') }
 			if s == .Ok && (opts.indent > 0 || opts.tab) { s = put_byte(h, out, ' ') }
-			if s != .Ok {
-				release(h, x)
-				return s
-			}
+		}
+		if s != .Ok {
+			release(h, x)
+			return s
 		}
 		if t := type_of(x); t == .Array || t == .Object {
 			if len(stack) > depth_limit(h) {
@@ -87,7 +96,7 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 			open_write(h, out, &stack, x, opts) or_return
 			continue
 		}
-		s := write_scalar(h, out, x, opts)
+		s = write_scalar(h, out, x, opts)
 		release(h, x)
 		s or_return
 	}
@@ -102,8 +111,15 @@ put_byte :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, c: u8) -> Status {
 
 @(private)
 put_bytes :: #force_inline proc(h: ^Heap, out: ^[dynamic]u8, s: string) -> Status {
-	_, err := append(out, s)
-	return .Ok if err == nil else fail_memory(h)
+	if cap(out) - len(out) < len(s) {
+		if reserve(out, len(out) + len(s)) != nil {
+			return fail_memory(h)
+		}
+	}
+	raw := (^runtime.Raw_Dynamic_Array)(out)
+	intrinsics.mem_copy_non_overlapping(&([^]u8)(raw.data)[raw.len], raw_data(s), len(s))
+	raw.len += len(s)
+	return .Ok
 }
 
 @(private)
@@ -149,10 +165,7 @@ open_write :: proc(h: ^Heap, out: ^[dynamic]u8, stack: ^[dynamic]Write_Frame, v:
 }
 
 @(private)
-write_newline :: proc(h: ^Heap, out: ^[dynamic]u8, opts: Json_Options, depth: int) -> Status {
-	if opts.indent == 0 && !opts.tab {
-		return .Ok
-	}
+write_newline :: #force_no_inline proc(h: ^Heap, out: ^[dynamic]u8, opts: Json_Options, depth: int) -> Status {
 	put_byte(h, out, '\n') or_return
 	ch: u8 = '\t' if opts.tab else ' '
 	count := depth if opts.tab else depth * opts.indent
@@ -268,32 +281,14 @@ shortest_double :: proc(buf: []u8, f: f64) -> string {
 }
 
 @(private)
-json_number_text :: proc "contextless" (b: []u8) -> bool {
-	i, n := int(len(b) > 0 && b[0] == '-'), len(b)
-	if i >= n {
+json_number_text :: #force_inline proc "contextless" (b: []u8) -> bool #no_bounds_check {
+	if len(b) == 0 || (b[0] != '-' && b[0] - '0' >= 10) {
 		return false
 	}
-	if b[i] == '0' {
-		i += 1
-	} else {
-		if b[i] - '1' >= 9 {
-			return false
-		}
-		for i < n && b[i] - '0' < 10 { i += 1 }
-	}
-	if i < n && b[i] == '.' {
-		i += 1
-		start := i
-		for i < n && b[i] - '0' < 10 { i += 1 }
-		if i == start { return false }
-	}
-	if i < n && b[i] | 0x20 == 'e' {
-		i += 1 + int(i + 1 < n && (b[i + 1] == '+' || b[i + 1] == '-'))
-		start := i
-		for i < n && b[i] - '0' < 10 { i += 1 }
-		if i == start { return false }
-	}
-	return i == n
+	p := raw_data(b)
+	end := intrinsics.ptr_offset(p, len(b))
+	q, _, kind := tape.number_scan(p, end, false, false)
+	return kind == .None && q == end
 }
 
 // Writes raw bytes `data` as a quoted RFC 4648 standard base64 JSON string directly into `out`.
@@ -315,17 +310,84 @@ write_bytes_base64 :: proc(h: ^Heap, out: ^[dynamic]u8, data: []u8) -> Status {
 	return .Ok
 }
 
+@(private)
+V16 :: #simd[16]u8
+
+// Lanes of `v` that are not plain: below 0x20, a quote, a backslash, 0x7F or above.
+@(private)
+not_plain16 :: #force_inline proc "contextless" (v: V16) -> V16 {
+	return simd.bit_or(
+		kernel.control_or_high16(v, true),
+		simd.bit_or(simd.lanes_eq(v, V16('"')), simd.lanes_eq(v, V16('\\'))),
+	)
+}
+
+// Index of the first byte at or after `from` that may need an escape, len(s) if none.
+@(private)
+plain_run_end :: #force_inline proc "contextless" (s: string, from: int) -> int #no_bounds_check {
+	i := from
+	p := raw_data(s)
+	for ; i + 16 <= len(s); i += 16 {
+		if kernel.any_lane16(not_plain16(kernel.load16(p[i:]))) {
+			return plain_scalar(s, i)
+		}
+	}
+	if n := len(s) - i; n > 0 {
+		if len(s) >= 16 {
+			if kernel.any_lane16(not_plain16(kernel.load16(p[len(s) - 16:]))) {
+				return plain_scalar(s, i)
+			}
+			return len(s)
+		}
+		if v, live, ok := kernel.head16(p[i:], n); ok {
+			if kernel.any_lane16(simd.bit_and(not_plain16(v), live)) {
+				return plain_scalar(s, i)
+			}
+			return len(s)
+		}
+		return plain_scalar(s, i)
+	}
+	return len(s)
+}
+
+@(private)
+plain_scalar :: proc "contextless" (s: string, from: int) -> int #no_bounds_check {
+	i := from
+	for ; i < len(s); i += 1 {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c >= 0x7F {
+			break
+		}
+	}
+	return i
+}
+
 @(require_results)
 write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> Status {
 	HEX := "0123456789abcdef"
+	if plain_run_end(s, 0) == len(s) {
+		need := len(s) + 2
+		if cap(out) - len(out) < need {
+			if reserve(out, len(out) + need) != nil {
+				return fail_memory(h)
+			}
+		}
+		raw := (^runtime.Raw_Dynamic_Array)(out)
+		dst := ([^]u8)(raw.data)[raw.len:]
+		dst[0] = '"'
+		intrinsics.mem_copy_non_overlapping(&dst[1], raw_data(s), len(s))
+		dst[need - 1] = '"'
+		raw.len += need
+		return .Ok
+	}
 	put_byte(h, out, '"') or_return
 	run := 0
 	for i := 0; i < len(s); {
-		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' && c < 0x7F {
-			i += 1
-			continue
+		i = plain_run_end(s, i)
+		if i >= len(s) {
+			break
 		}
+		c := s[i]
 		if c >= 0x80 {
 			r, w := utf8.decode_rune_in_string(s[i:])
 			if !ascii && r != utf8.RUNE_ERROR {

@@ -90,7 +90,12 @@ compile :: proc(src: string, opts: Compile_Options = {}, allocator := context.al
 	inline_prelude(prog, prelude_start)
 	mark(prog)
 	empty, _ := query.make_array(&u.heap, 0)
-	prog.empty = query.freeze(empty)
+	frozen_empty, fst := query.freeze(&u.heap, empty)
+	if fst != .Ok {
+		append(&errs, Compile_Error{msg = "out of memory", kind = .Unlocated})
+		return prog, errs[:]
+	}
+	prog.empty = frozen_empty
 	return prog, nil
 }
 

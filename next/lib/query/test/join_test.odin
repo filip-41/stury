@@ -58,7 +58,7 @@ plan_aux_named_demands_and_explain :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(multi_explain, "aux cfg: whole (whole-value operation)"))
 	strings.builder_destroy(&b2)
 
-	query.plan_destroy(&p)
+	query.destroy_plan(&p)
 	testing.expect(t, p.aux == nil)
 }
 

@@ -288,7 +288,10 @@ bessel_yn :: proc(n: int, x: f64) -> f64 {
 	if math.is_nan(x) {
 		return x
 	}
-	if bits >> 63 != 0 && bits << 1 != 0 {
+	if bits << 1 == 0 {
+		return math.inf_f64(-1)
+	}
+	if bits >> 63 != 0 {
 		return math.nan_f64()
 	}
 	if ix == 0x7ff00000 {

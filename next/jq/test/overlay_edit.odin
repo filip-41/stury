@@ -119,10 +119,6 @@ jq_reconcile_arbitrary_filter_lossless :: proc(t: ^testing.T) {
 	testing.expect(t, err == nil)
 	defer json.destroy(&doc)
 
-	ov: edit.Overlay
-	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-	defer edit.destroy(&ov)
-
 	prog, perrs := jq.compile(`{a: .a, b: (.b + 10)}`)
 	defer jq.destroy_program(prog)
 	testing.expect_value(t, len(perrs), 0)
@@ -131,8 +127,10 @@ jq_reconcile_arbitrary_filter_lossless :: proc(t: ^testing.T) {
 	query.heap_init(&h, alloc)
 	defer query.heap_destroy(&h)
 
-	inp, st := query.overlay_value(&h, &ov)
+	inp, ov, st := query.overlay_from_doc(&h, doc, doc_owned = false)
 	testing.expect_value(t, st, query.Status.Ok)
+	keep := query.retain(inp)
+	defer query.release(&h, keep)
 
 	run: jq.Run
 	jq.run_init(&run, prog, &h, nil)
@@ -148,9 +146,9 @@ jq_reconcile_arbitrary_filter_lossless :: proc(t: ^testing.T) {
 	}
 
 	// Reconcile arbitrary rebuilt object back into Overlay: `.a` keeps its exact `{ "x" :  1 }` spacing!
-	testing.expect(t, query.reconcile_overlay(&h, &ov, outs.vals[0]) == nil)
+	testing.expect(t, query.reconcile_overlay(&h, ov, outs.vals[0]) == nil)
 
-	res, cerr := json.commit(&ov, .Json, {}, alloc)
+	res, cerr := json.commit(ov, .Json, {}, alloc)
 	testing.expect(t, cerr == nil)
 	defer edit.destroy_commit_result(&res)
 	testing.expect_value(t, string(res.bytes), "{\n  \"a\": { \"x\" :  1 },\n  \"b\": 12\n}\n")
@@ -169,10 +167,6 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 
-		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-		defer edit.destroy(&ov)
-
 		prog, perrs := jq.compile(`[., (.a = 2)]`)
 		defer jq.destroy_program(prog)
 		testing.expect_value(t, len(perrs), 0)
@@ -181,8 +175,10 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 
-		inp, st := query.overlay_value(&h, &ov)
+		inp, ov, st := query.overlay_from_doc(&h, doc, doc_owned = false)
 		testing.expect_value(t, st, query.Status.Ok)
+		keep := query.retain(inp)
+		defer query.release(&h, keep)
 
 		run: jq.Run
 		jq.run_init(&run, prog, &h, nil)
@@ -219,10 +215,6 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 
-		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-		defer edit.destroy(&ov)
-
 		prog, perrs := jq.compile(`[css(".hit")]`)
 		defer jq.destroy_program(prog)
 		testing.expect_value(t, len(perrs), 0)
@@ -231,8 +223,10 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 
-		inp, st := query.overlay_value(&h, &ov)
+		inp, ov, st := query.overlay_from_doc(&h, doc, doc_owned = false)
 		testing.expect_value(t, st, query.Status.Ok)
+		keep := query.retain(inp)
+		defer query.release(&h, keep)
 
 		hooks := jq.Hooks{markup = xml_markup}
 		run: jq.Run
@@ -254,10 +248,9 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 
 		// Verify XML `.Group` on `.Container_Delta` (delete `<b>` -> `.r.a` still groups both `<a>` elements!)
 		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
-		rh, _ := edit.handle_for_base(&ov, rn)
-		testing.expect(t, edit.del_member(&ov, rh, "b") == nil)
-		root_v, rs := query.overlay_value(&h, &ov)
-		testing.expect_value(t, rs, query.Status.Ok)
+		rh, _ := edit.handle_for_base(ov, rn)
+		testing.expect(t, edit.del_member(ov, rh, "b") == nil)
+		root_v := query.retain(keep)
 		defer query.release(&h, root_v)
 		r_v, r_st := query.member(&h, root_v, "r")
 		testing.expect_value(t, r_st, query.Status.Ok)
@@ -269,12 +262,12 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		testing.expect_value(t, query.length_of(&h, a_v), 2)
 	}
 	{
-		// Group 1 refusal inside `jq` is catchable by `try ... catch`!
+		// A comment with `--` is written into the overlay and refused when the markup is committed.
 		src := transmute([]u8)string(`<r><a>1</a></r>`)
 		doc, err := xml.build(src, .Xml, {}, alloc)
 		testing.expect(t, err == nil)
 
-		prog, perrs := jq.compile(`try (.r.a.@comment = "bad -- comment") catch "caught"`)
+		prog, perrs := jq.compile(`.r.a.@comment = "bad -- comment"`)
 		defer jq.destroy_program(prog)
 		testing.expect_value(t, len(perrs), 0)
 
@@ -297,7 +290,12 @@ jq_overlay_cow_aliasing_backtracking_css_u64_tag_and_group1 :: proc(t: ^testing.
 		defer for v in outs.vals {
 			query.release(&h, v)
 		}
-		testing.expect_value(t, query.text_of(outs.vals[0]), "caught")
+		// The write is the overlay's to take, the markup's rule against `--` in a comment refuses at commit.
+		out_ov, _, ok := query.overlay_handle(outs.vals[0])
+		testing.expect(t, ok)
+		_, cerr := xml.commit(out_ov, {}, alloc)
+		_, refused := cerr.(edit.Refusal)
+		testing.expect(t, refused)
 	}
 }
 
@@ -458,16 +456,15 @@ jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^te
 		rdoc, rerr := xml.build(rsrc, .Xml, {}, alloc)
 		testing.expect(t, rerr == nil)
 		defer tape.destroy_document(&rdoc)
-		rov: edit.Overlay
-		testing.expect(t, edit.init(&rov, &rdoc, alloc) == nil)
-		defer edit.destroy(&rov)
-
 		rprog, _ := jq.compile(`.r.a = [.r.a[0], "22"]`)
 		defer jq.destroy_program(rprog)
 		rh: query.Heap
 		query.heap_init(&rh, alloc)
 		defer query.heap_destroy(&rh)
-		rinp, _ := query.overlay_value(&rh, &rov)
+		rinp, rov, rst := query.overlay_from_doc(&rh, rdoc, doc_owned = false)
+		testing.expect_value(t, rst, query.Status.Ok)
+		rkeep := query.retain(rinp)
+		defer query.release(&rh, rkeep)
 		rrun: jq.Run
 		jq.run_init(&rrun, rprog, &rh, nil)
 		defer jq.run_destroy(&rrun)
@@ -477,18 +474,18 @@ jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^te
 		defer for v in routs.vals {
 			query.release(&rh, v)
 		}
-		testing.expect(t, query.reconcile_overlay(&rh, &rov, routs.vals[0]) == nil)
-		rres, rcerr := xml.commit(&rov, {}, alloc)
+		testing.expect(t, query.reconcile_overlay(&rh, rov, routs.vals[0]) == nil)
+		rres, rcerr := xml.commit(rov, {}, alloc)
 		testing.expect(t, rcerr == nil)
 		defer edit.destroy_commit_result(&rres)
 		testing.expect_value(t, string(rres.bytes), `<r><a k='verbatim'>1</a><a>22</a></r>`)
 
 		// Repeated XML array-replaced element length changes across multiple `reconcile_overlay` passes (`2 -> 3 -> 2 -> "solo" -> ["one", "two"] -> del`).
-		run_reconcile := proc(t: ^testing.T, h: ^query.Heap, rov: ^edit.Overlay, src_prog: string, want_xml: string) {
+		run_reconcile := proc(t: ^testing.T, h: ^query.Heap, rov: ^edit.Overlay, root: query.Value, src_prog: string, want_xml: string) {
 			p, perr := jq.compile(src_prog)
 			testing.expect(t, perr == nil)
 			defer jq.destroy_program(p)
-			inp, _ := query.overlay_value(h, rov)
+			inp := query.retain(root)
 			run: jq.Run
 			jq.run_init(&run, p, h, nil)
 			defer jq.run_destroy(&run)
@@ -505,13 +502,13 @@ jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^te
 			defer edit.destroy_commit_result(&res)
 			testing.expect_value(t, string(res.bytes), want_xml)
 		}
-		run_reconcile(t, &rh, &rov, `.r.a = [.r.a[0], "22", "33"]`, `<r><a k='verbatim'>1</a><a>22</a><a>33</a></r>`)
-		run_reconcile(t, &rh, &rov, `.r.a = [.r.a[0], "two"]`, `<r><a k='verbatim'>1</a><a>two</a></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `.r.a = [.r.a[0], "22", "33"]`, `<r><a k='verbatim'>1</a><a>22</a><a>33</a></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `.r.a = [.r.a[0], "two"]`, `<r><a k='verbatim'>1</a><a>two</a></r>`)
 
 		// Empty array `.r.a = []` commits with `.Empty_Markup_Array`, and subsequent length change (`0 -> 2` on `array_h`) recovers cleanly!
 		p_empty, _ := jq.compile(`.r.a = []`)
 		defer jq.destroy_program(p_empty)
-		inp_e, _ := query.overlay_value(&rh, &rov)
+		inp_e := query.retain(rkeep)
 		run_e: jq.Run
 		jq.run_init(&run_e, p_empty, &rh, nil)
 		defer jq.run_destroy(&run_e)
@@ -521,14 +518,14 @@ jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^te
 		defer for v in outs_e.vals {
 			query.release(&rh, v)
 		}
-		testing.expect(t, query.reconcile_overlay(&rh, &rov, outs_e.vals[0]) == nil)
-		_, e_cerr := xml.commit(&rov, {}, alloc)
+		testing.expect(t, query.reconcile_overlay(&rh, rov, outs_e.vals[0]) == nil)
+		_, e_cerr := xml.commit(rov, {}, alloc)
 		er_ref, ok_e := e_cerr.(edit.Refusal)
 		testing.expect(t, ok_e && er_ref.kind == .Empty_Markup_Array)
 
-		run_reconcile(t, &rh, &rov, `.r.a = ["recovered", "two"]`, `<r><a k='verbatim'>recovered</a><a>two</a></r>`)
-		run_reconcile(t, &rh, &rov, `.r.a = "solo"`, `<r><a>solo</a></r>`)
-		run_reconcile(t, &rh, &rov, `.r.a = ["one", "two"]`, `<r><a>one</a><a>two</a></r>`)
-		run_reconcile(t, &rh, &rov, `del(.r.a)`, `<r></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `.r.a = ["recovered", "two"]`, `<r><a k='verbatim'>recovered</a><a>two</a></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `.r.a = "solo"`, `<r><a>solo</a></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `.r.a = ["one", "two"]`, `<r><a>one</a><a>two</a></r>`)
+		run_reconcile(t, &rh, rov, rkeep, `del(.r.a)`, `<r></r>`)
 	}
 }

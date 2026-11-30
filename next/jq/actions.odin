@@ -38,7 +38,7 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 	case 40:
 		r = {}
 		if !meta_error(p, v[2].node, l[2]) {
-			append(&r.nodes, literal(p, merge_constants(p, v[2].node.value, v[1].value), at))
+			append(&r.nodes, literal(p, merge_constants(p, v[2].node.value, v[1].value, at), at))
 		}
 	case 41, 42, 43:
 		dep := query.make_object(&p.unit.heap, 4) or_else query.NULL
@@ -47,7 +47,7 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 		}
 		put_constant(p, &dep, "is_data", query.bool_value(rule == 41))
 		put_constant(p, &dep, "relpath", query.text_borrowed(v[2].text))
-		r = {value = query.freeze(dep)}
+		r = {value = frozen(p, dep, at)}
 	case 44:
 		r = {}
 		if s, ok := literal_string(v[1].node); ok {
@@ -114,7 +114,7 @@ act :: proc(p: ^Parser, rule: int, v: []Sem, l: []Loc, at: Loc) -> (r: Sem) {
 	case 91: r = {node = mk(p, Node{kind = .Format, name = v[1].text, loc = at})}
 	case 92: r = {node = node(p, .Neg, v[2].node, at = at)}
 	case 94: r = {node = array_node(p, v[2].node, at)}
-	case 95: r = {node = literal(p, query.freeze(query.make_array(&p.unit.heap, 0) or_else query.NULL), at)}
+	case 95: r = {node = literal(p, frozen(p, query.make_array(&p.unit.heap, 0) or_else query.NULL, at), at)}
 	case 96: r = {node = object_node(p, v[2].nodes[:], at)}
 	case 97, 98, 99:
 		kind: Node_Kind = .Reduce if rule == 97 else .Foreach
@@ -248,7 +248,7 @@ field :: proc(p: ^Parser, target: ^Node, name: string, name_at: Loc, opt: bool, 
 			kind, _ := query.fact_named(name[1:])
 			k, _ = query.fact_key(&p.unit.heap, kind)
 		}
-		return index(p, target, literal(p, query.freeze(k), name_at), opt, at)
+		return index(p, target, literal(p, frozen(p, k, name_at), name_at), opt, at)
 	}
 	return index(p, target, literal(p, query.text_borrowed(name), name_at), opt, at)
 }
@@ -258,7 +258,7 @@ binop :: proc(p: ^Parser, op: Op, a, b: ^Node, at: Loc) -> ^Node {
 	if is_literal(a) && is_literal(b) {
 		h := &p.unit.heap
 		if v, s := binary_value(h, op, a.value, b.value); s == .Ok {
-			return literal(p, query.freeze(v), at)
+			return literal(p, frozen(p, v, at), at)
 		}
 		query.clear_error(h)
 	}
@@ -300,7 +300,7 @@ array_node :: proc(p: ^Parser, q: ^Node, at: Loc) -> ^Node {
 	for x in items {
 		_ = query.append_owned(&p.unit.heap, &a, x)
 	}
-	return literal(p, query.freeze(a), at)
+	return literal(p, frozen(p, a, at), at)
 }
 
 @(private = "file")
@@ -315,7 +315,7 @@ object_node :: proc(p: ^Parser, entries: []^Node, at: Loc) -> ^Node {
 		k, _ := literal_string(entries[i])
 		put_constant(p, &o, k, entries[i + 1].value)
 	}
-	return literal(p, query.freeze(o), at)
+	return literal(p, frozen(p, o, at), at)
 }
 
 @(private = "file")
@@ -323,7 +323,7 @@ loc_literal :: proc(p: ^Parser, at: Loc) -> ^Node {
 	o := query.make_object(&p.unit.heap, 4) or_else query.NULL
 	put_constant(p, &o, "file", query.text_borrowed(p.file if p.file != "" else "<top-level>"))
 	put_constant(p, &o, "line", query.int_value(i64(kernel.count_byte(transmute([]u8)p.src[:at.start], '\n') + 1)))
-	return literal(p, query.freeze(o), at)
+	return literal(p, frozen(p, o, at), at)
 }
 
 @(private = "file")
@@ -393,7 +393,7 @@ put_constant :: proc(p: ^Parser, o: ^query.Value, key: string, v: query.Value) {
 }
 
 @(private = "file")
-merge_constants :: proc(p: ^Parser, meta, over: query.Value) -> query.Value {
+merge_constants :: proc(p: ^Parser, meta, over: query.Value, at: Loc) -> query.Value {
 	o := query.make_object(&p.unit.heap, 4) or_else query.NULL
 	for src in ([2]query.Value{meta, over}) {
 		if src.kind == .Object {
@@ -402,5 +402,5 @@ merge_constants :: proc(p: ^Parser, meta, over: query.Value) -> query.Value {
 			}
 		}
 	}
-	return query.freeze(o)
+	return frozen(p, o, at)
 }

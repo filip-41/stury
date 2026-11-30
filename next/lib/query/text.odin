@@ -2,6 +2,7 @@ package query
 
 import "base:runtime"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Strings: UTF-8 bytes, read as bytes, code points or grapheme clusters as the caller asks. A string a document holds
@@ -240,8 +241,12 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 	return .Ok
 }
 
-// The code points of `s`, each maximal ill-formed subsequence counted as one, as U+FFFD reads it.
+// The code points of `s`, each byte of an ill-formed sequence counted as one.
 codepoint_count :: proc "contextless" (s: string) -> int {
+	b := transmute([]u8)s
+	if kernel.utf8_valid(b) {
+		return kernel.count_chars(b)
+	}
 	n := 0
 	i := 0
 	for i < len(s) {
@@ -255,6 +260,28 @@ codepoint_count :: proc "contextless" (s: string) -> int {
 		n += 1
 	}
 	return n
+}
+
+// The code points of string `v`. A string a document holds with no `SPELLING_LAX` is valid UTF-8, read in place or
+// decoded, so its lead bytes are counted without validating it, and its length is the count when `SPELLING_ASCII` is set.
+codepoint_count_of :: proc "contextless" (v: Value) -> int {
+	u := v
+	if v.kind == .Overlay {
+		u = overlay_unwrap_scalar(v)
+	}
+	if u.kind == .Node && u.p != nil {
+		t := node_token(u)
+		if t.spelling & tape.SPELLING_LAX == 0 {
+			return int(t.n) if t.spelling & tape.SPELLING_ASCII != 0 else kernel.count_chars(node_bytes(u))
+		}
+	} else if u.kind == .String && u.held {
+		if sb := (^Str_Block)(block_of(u)); sb.flags & BLOCK_HAS_DOC != 0 {
+			if str_doc_slot(sb)^.doc.nodes[sb.node].spelling & tape.SPELLING_LAX == 0 {
+				return kernel.count_chars(transmute([]u8)text_of(u))
+			}
+		}
+	}
+	return codepoint_count(text_of(v))
 }
 
 // The byte offset of code point `k` of `s`, `len(s)` past its last, counting as `codepoint_count` does.
@@ -475,7 +502,7 @@ text_slice :: proc(h: ^Heap, v: Value, from, to: int) -> (res: Value, status: St
 @(require_results)
 text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) {
 	s := text_of(v)
-	if n == 1 {
+	if n == 1 || len(s) == 0 {
 		return retain(v), .Ok
 	}
 	total := len(s) * n

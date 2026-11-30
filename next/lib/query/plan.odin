@@ -148,7 +148,6 @@ Plan :: struct {
 	serial:          Serial_Flags,
 	hints:           Hints,
 	allocator:       runtime.Allocator,
-	aux_names_owned: bool, // when true, `destroy_plan` frees each `aux[i].name` via `allocator`
 }
 
 // Returns the broader of grains `a` and `b` (`.Whole` > `.Keys` > `.Exists`).
@@ -171,7 +170,7 @@ whole_demand :: proc "contextless" (facts: bool, reason: Whole_Reason) -> Source
 
 // Normalizes `paths`, applies cost rules (root whole, all-`All` steps, width caps), and compiles the
 // `tape.Demand` trie in `allocator`. Copies step slices into `allocator` so the result outlives `paths`.
-finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator := context.allocator) -> Source_Demand {
+finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: runtime.Allocator) -> Source_Demand {
 	if len(paths) == 0 {
 		return {mode = .None, facts = facts, allocator = allocator}
 	}
@@ -291,14 +290,11 @@ destroy_source_demand :: proc(s: ^Source_Demand) {
 @(private = "file")
 destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
 	for &a in p.aux {
-		if p.aux_names_owned {
-			delete(a.name, alloc)
-		}
+		delete(a.name, alloc)
 		destroy_source_demand(&a.demand)
 	}
 	delete(p.aux, alloc)
 	p.aux = nil
-	p.aux_names_owned = false
 }
 
 destroy_plan :: proc(p: ^Plan) {
@@ -320,9 +316,6 @@ destroy_plan :: proc(p: ^Plan) {
 	p^ = {}
 }
 
-// Alias for `destroy_plan`.
-plan_destroy :: destroy_plan
-
 // Looks up the `Source_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
 aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand, bool) {
 	if p == nil || name == "" {
@@ -336,13 +329,13 @@ aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand
 	return nil, false
 }
 
-// Installs a deep-owned copy of `entries` into `p.aux` using `p.allocator`, freeing any previous `p.aux`.
+// Installs a deep-owned copy of `entries` into `p.aux` using `p.allocator`, which the caller sets first, freeing any
+// previous `p.aux`. A failed call leaves `p.aux` nil.
 set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_Error {
 	if p == nil {
 		return nil
 	}
-	alloc := p.allocator if p.allocator.procedure != nil else context.allocator
-	p.allocator = alloc
+	alloc := p.allocator
 	destroy_aux(p, alloc)
 	if len(entries) == 0 {
 		return nil
@@ -360,7 +353,6 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 		out[i] = {name = name_copy, demand = e.demand}
 	}
 	p.aux = out
-	p.aux_names_owned = true
 	return nil
 }
 
@@ -555,6 +547,7 @@ format_plan :: proc(b: ^strings.Builder, p: ^Plan) {
 	}
 }
 
+@(private = "file")
 format_source_demand :: proc(b: ^strings.Builder, s: ^Source_Demand) {
 	switch s.mode {
 	case .None:
@@ -589,6 +582,7 @@ format_source_demand :: proc(b: ^strings.Builder, s: ^Source_Demand) {
 	}
 }
 
+@(private = "file")
 format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 	if len(steps) == 0 {
 		strings.write_byte(b, '.')

@@ -1,5 +1,7 @@
 package query
 
+import "core:strings"
+
 // Operations over whole arrays and objects: keys, containment, flattening, sorting, grouping, deduplicating, extremes, sets.
 
 @(require_results)
@@ -65,7 +67,7 @@ contained :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
 		release(h, x.b)
 		release(h, x.keys)
 	}
-	stack := make([dynamic]Check, 0, 8, h.allocator)
+	stack := make([dynamic]Check, 0, 8, heap_allocator(h))
 	defer {
 		for len(stack) > 0 {
 			pop_check(h, &stack)
@@ -95,7 +97,11 @@ contained :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
 				release(h, y)
 				return true, false, xs if xs != .Ok else ys
 			}
-			append(stack, Check{a = x, b = y})
+			if _, err := append(stack, Check{a = x, b = y}); err != nil {
+				release(h, x)
+				release(h, y)
+				return true, false, fail_memory(h)
+			}
 			return false, false, .Ok
 		case .Object:
 			keys, s := keys_of(h, b, false)
@@ -104,10 +110,15 @@ contained :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
 				release(h, b)
 				return true, false, s
 			}
-			append(stack, Check{a = a, b = b, keys = keys})
+			if _, err := append(stack, Check{a = a, b = b, keys = keys}); err != nil {
+				release(h, a)
+				release(h, b)
+				release(h, keys)
+				return true, false, fail_memory(h)
+			}
 			return false, false, .Ok
 		case .String:
-			r := text_contains(text_of(a), text_of(b))
+			r := strings.contains(text_of(a), text_of(b))
 			release(h, a)
 			release(h, b)
 			return true, r, .Ok
@@ -167,19 +178,6 @@ contained :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
 		}
 	}
 	return r, .Ok
-}
-
-@(private)
-text_contains :: proc(s, t: string) -> bool {
-	if len(t) == 0 {
-		return true
-	}
-	for i in 0 ..= len(s) - len(t) {
-		if s[i:i + len(t)] == t {
-			return true
-		}
-	}
-	return false
 }
 
 @(require_results)
@@ -259,6 +257,10 @@ keyed :: proc(h: ^Heap, v, keys: Value, move := false) -> (xs, ks: Value, status
 		return xs, retain(xs), .Ok
 	}
 	ks, status = built(h, keys)
+	if status == .Ok && length_of(h, ks) != length_of(h, xs) {
+		release(h, ks)
+		status = fail(h, .Range, .Sort, keys)
+	}
 	if status != .Ok {
 		release(h, xs)
 		return NULL, NULL, status
@@ -267,7 +269,10 @@ keyed :: proc(h: ^Heap, v, keys: Value, move := false) -> (xs, ks: Value, status
 }
 
 @(private)
-key_order :: proc(h: ^Heap, xs, ks: Value, coll: Collation, ties: []bool = nil) -> (order: []int, status: Status) {
+CONTAINERS :: bit_set[Type]{.Array, .Object}
+
+@(private)
+key_order ::proc(h: ^Heap, xs, ks: Value, coll: Collation, ties: []bool = nil) -> (order: []int, status: Status) {
 	alloc, n := heap_allocator(h), len(items_of(xs))
 	order = make([]int, n, alloc)
 	if order == nil && n > 0 {
@@ -282,7 +287,7 @@ key_order :: proc(h: ^Heap, xs, ks: Value, coll: Collation, ties: []bool = nil) 
 	raw_keys := items_of(ks)
 	wrapped := true
 	for k in raw_keys {
-		if k.kind != .Array || len(items_of(k)) != 1 || items_of(k)[0].kind >= .Array {
+		if k.kind != .Array || len(items_of(k)) != 1 || type_of(items_of(k)[0]) in CONTAINERS {
 			wrapped = false
 			break
 		}
@@ -336,7 +341,7 @@ sort_by :: proc(h: ^Heap, v: Value, keys := ABSENT, coll := JSON_ORDER, move := 
 	return out, .Ok
 }
 
-Run_Pick :: enum u8 { Group, First, Last }
+Run_Pick :: enum u8 { Group, First }
 
 @(require_results)
 runs_by :: proc(h: ^Heap, v: Value, keys: Value, pick: Run_Pick, coll := JSON_ORDER, move := false) -> (res: Value, status: Status) {
@@ -378,7 +383,9 @@ runs_by :: proc(h: ^Heap, v: Value, keys: Value, pick: Run_Pick, coll := JSON_OR
 			rblk := (^Array_Block)(run.p)
 			rdst := ([^]Value)(uintptr(rblk) + size_of(Array_Block))
 			for k in 0 ..< g_len {
-				rdst[k] = items[order[at + k]] if can_move else retain(items[order[at + k]])
+				x := &items[order[at + k]]
+				rdst[k] = x^ if can_move else retain(x^)
+				if can_move { x^ = NULL }
 			}
 			rblk.len, rblk.flags = u32(g_len), src_blk.flags
 			append_owned(h, &out, run) or_return
@@ -389,7 +396,7 @@ runs_by :: proc(h: ^Heap, v: Value, keys: Value, pick: Run_Pick, coll := JSON_OR
 		}
 	} else {
 		for i, at in order {
-			if pick == .First ? !ties[at] : (at + 1 == len(order) || !ties[at + 1]) {
+			if !ties[at] {
 				x := items[i]
 				if can_move { items[i] = NULL } else { x = retain(x) }
 				append_owned(h, &out, x) or_return
@@ -420,42 +427,95 @@ extreme_by :: proc(h: ^Heap, v: Value, keys: Value, greatest: bool, coll := JSON
 	return retain(items[best]), .Ok
 }
 
-@(require_results)
-group_ids :: proc(h: ^Heap, keys: []Value) -> (ids: []int, groups: int, status: Status) {
-	n, size := len(keys), 2
-	for size < 2 * n {
-		size *= 2
+// The fewest strings that `order_values` groups by hash instead of sorting.
+@(private)
+GROUP_MIN :: 64
+
+// Sorts the strings `by` as `order_values` does, by hash: the distinct strings are numbered, sorted, and the strings
+// counted into place by their number.
+@(private, require_results)
+group_order :: proc(h: ^Heap, by: []Value, out: []int, descending: bool, ties: []bool) -> Status {
+	n, alloc := len(by), heap_allocator(h)
+	ids := make([]int, 2 * n, alloc)
+	if ids == nil {
+		return fail_memory(h)
 	}
+	defer delete(ids, alloc)
+	firsts := ids[n:]
+	groups := group_ids(h, by, ids[:n], firsts) or_return
+	reps := make([]Value, groups, alloc)
+	ranked := make([]int, 2 * groups, alloc)
+	defer delete(reps, alloc)
+	defer delete(ranked, alloc)
+	if reps == nil || ranked == nil {
+		return fail_memory(h)
+	}
+	for g in 0 ..< groups {
+		reps[g] = by[firsts[g]]
+	}
+	sorted, next := ranked[:groups], ranked[groups:]
+	order_values(h, reps, sorted, descending = descending) or_return
+	for g in ids[:n] {
+		next[g] += 1
+	}
+	at := 0
+	for g in sorted {
+		next[g], at = at, at + next[g]
+	}
+	for g, i in ids[:n] {
+		out[next[g]] = i
+		next[g] += 1
+	}
+	for k in 1 ..< n {
+		ties[k] = ids[out[k]] == ids[out[k - 1]]
+	}
+	return .Ok
+}
+
+// Numbers the distinct strings of `keys` in order of first appearance: `ids[i]` is the number of `keys[i]` and
+// `firsts[g]` the first key numbered `g`. Gives the count of numbers.
+@(private, require_results)
+group_ids :: proc(h: ^Heap, keys: []Value, ids, firsts: []int) -> (groups: int, status: Status) {
 	alloc := heap_allocator(h)
-	ids = make([]int, n, h.allocator)
-	if ids == nil && n > 0 {
-		return nil, 0, fail_memory(h)
+	slots := make([]int, 64, alloc)
+	if slots == nil {
+		return 0, fail_memory(h)
 	}
-	defer if status != .Ok {
-		delete(ids, h.allocator)
-	}
-	slots := make([]int, size, alloc)
 	defer delete(slots, alloc)
-	hashes := make([]u64, n, alloc)
-	defer delete(hashes, alloc)
-	if slots == nil || (hashes == nil && n > 0) {
-		return nil, 0, fail_memory(h)
-	}
 	for k, i in keys {
-		hashes[i] = hash(h, k) or_return
-		for at := int(hashes[i]) & (size - 1); ; at = (at + 1) & (size - 1) {
-			j := slots[at] - 1
-			if j < 0 {
-				slots[at], ids[i], groups = i + 1, groups, groups + 1
+		text := text_of(k)
+		mask := len(slots) - 1
+		at := int(hash_text(text)) & mask
+		for {
+			g := slots[at] - 1
+			if g < 0 {
+				slots[at], ids[i], firsts[groups] = groups + 1, groups, i
+				groups += 1
 				break
 			}
-			if hashes[j] == hashes[i] && (equal(h, keys[j], k) or_return) {
-				ids[i] = ids[j]
+			if text_of(keys[firsts[g]]) == text {
+				ids[i] = g
 				break
 			}
+			at = (at + 1) & mask
+		}
+		if 2 * groups > len(slots) {
+			wider := make([]int, 2 * len(slots), alloc)
+			if wider == nil {
+				return 0, fail_memory(h)
+			}
+			for g in 0 ..< groups {
+				slot := int(hash_text(text_of(keys[firsts[g]]))) & (len(wider) - 1)
+				for wider[slot] != 0 {
+					slot = (slot + 1) & (len(wider) - 1)
+				}
+				wider[slot] = g + 1
+			}
+			delete(slots, alloc)
+			slots = wider
 		}
 	}
-	return ids, groups, .Ok
+	return groups, .Ok
 }
 
 Set_Op :: enum u8 { Union, Intersect, Except }

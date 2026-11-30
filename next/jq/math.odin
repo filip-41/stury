@@ -20,8 +20,14 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	if ins[0].kind == .Int || ins[0].kind == .Big {
 		switch b.name {
 		case "floor", "ceil", "round", "trunc", "rint", "nearbyint", "fabs":
-			if b.name == "fabs" && query.compare_numbers(ins[0], query.int_value(0)) < 0 {
-				return query.num_neg(m.h, ins[0])
+			if b.name == "fabs" {
+				negative := query.compare_numbers(m.h, ins[0], query.int_value(0)) < 0
+				if m.h.err.kind != .None {
+					return query.NULL, .Error
+				}
+				if negative {
+					return query.num_neg(m.h, ins[0])
+				}
 			}
 			return query.retain(ins[0]), .Ok
 		}

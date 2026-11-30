@@ -108,6 +108,7 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 		query.release(m.h, input)
 		return 0, .Tainted
 	}
+	query.regex_cache_trim(&m.regexes)
 	m.out, m.out_data = out, data
 	m.count_mode = count_only
 	m.out_count = 0
@@ -132,9 +133,7 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 		m.steps_rem = 0
 	}
 	m.track_origin = m.prog.uses_where || (m.hooks != nil && m.hooks.place != nil)
-	prev_keep := m.h.keep_origins
 	if m.track_origin {
-		m.h.keep_origins = true
 		m.origin = query.retain(input) if query.has_doc_origin(input) else query.ABSENT
 	}
 	defer {
@@ -143,7 +142,6 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 		if m.track_origin {
 			query.release(m.h, m.origin)
 			m.origin = query.ABSENT
-			m.h.keep_origins = prev_keep
 			m.track_origin = false
 		}
 	}

@@ -3,6 +3,7 @@ package query
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/ops/diff"
 
 // Texts that hold structure: URLs, query strings, logfmt lines, and JSON Pointers.
 
@@ -249,38 +250,20 @@ parse_logfmt :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 
 @(require_results)
 pointer_tokens :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	if !is_text(v) || (text_of(v) != "" && text_of(v)[0] != '/') {
+	if !is_text(v) {
 		return NULL, fail(h, .Parse, .Pointer, v)
 	}
-	rest := text_of(v)
-	out := make_array(h, 4) or_return
+	tokens, ds := decode_ptr(h, text_of(v))
+	if ds != .Ok {
+		return NULL, ds if h.err.kind != .Parse else fail(h, .Parse, .Pointer, v)
+	}
+	defer diff.destroy_pointer_tokens(tokens, heap_allocator(h))
+	out := make_array(h, len(tokens)) or_return
 	defer if status != .Ok { release(h, out) }
-	for len(rest) > 0 {
-		rest = rest[1:]
-		end := strings.index_byte(rest, '/')
-		token := rest if end < 0 else rest[:end]
-		rest = "" if end < 0 else rest[end:]
-		append_owned(h, &out, unescape_token(h, token) or_return) or_return
+	for token in tokens {
+		append_owned(h, &out, text_value(h, token) or_return) or_return
 	}
 	return out, .Ok
-}
-
-@(private, require_results)
-unescape_token :: proc(h: ^Heap, token: string) -> (res: Value, status: Status) {
-	if strings.index_byte(token, '~') < 0 {
-		return text_value(h, token)
-	}
-	bytes := make([dynamic]u8, 0, len(token), h.allocator)
-	defer delete(bytes)
-	for i := 0; i < len(token); i += 1 {
-		if token[i] == '~' && i + 1 < len(token) && (token[i + 1] == '0' || token[i + 1] == '1') {
-			append(&bytes, '~' if token[i + 1] == '0' else '/')
-			i += 1
-		} else {
-			append(&bytes, token[i])
-		}
-	}
-	return text_value(h, string(bytes[:]))
 }
 
 pointer_index :: proc "contextless" (token: string) -> (index: i64, ok: bool) {

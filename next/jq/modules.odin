@@ -231,7 +231,11 @@ data_values :: proc(u: ^Unit, loader: Loader, text: string, raw: bool) -> (v: qu
 		_ = query.append_owned(h, &out, built)
 		rem = transmute([]u8)strings.trim_space(string(rem[adv:]))
 	}
-	return query.freeze(out), ""
+	fz, st := query.freeze(h, out)
+	if st != .Ok {
+		return query.NULL, "out of memory"
+	}
+	return fz, ""
 }
 
 @(private)

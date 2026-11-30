@@ -8,7 +8,11 @@ import "core:strconv"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Exact integers (`i64` or `big.Int`) and doubles, meeting by mathematical value.
+// Exact integers (`i64` or `big.Int`) and doubles, meeting by mathematical value. A `Big` never holds a value that
+// fits `i64` (`normal_big`). A node number spelled as a plain integer past `i64` stays a node for the comparisons.
+// `compare_numbers` orders NaN below every number and equal to itself, `numbers_equal` makes it unequal to itself.
+
+@(private) TWO_63 :: f64(9223372036854775808)
 
 is_number :: #force_inline proc "contextless" (v: Value) -> bool {
 	#partial switch v.kind {
@@ -149,6 +153,38 @@ binary_number_text :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8, 
 	return s, tmp, true
 }
 
+// The most bytes a binary number's text holds: the formats give no text for a number past it, and `text_room` says 0.
+@(private)
+BINARY_TEXT_MAX :: 32 * 1024
+
+@(private, require_results)
+binary_text :: proc(doc: ^tape.Document, at: tape.Node_Index, buf: []u8) -> (string, bool) {
+	room := tape.text_room(doc, at)
+	if room <= 0 || room > len(buf) {
+		return "", false
+	}
+	return tape.node_text(doc, at, buf[:room])
+}
+
+// NaN for a text that does not decode.
+@(private, require_results)
+binary_f64 :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index) -> f64 {
+	buf: [BINARY_TEXT_MAX]u8
+	if s, ok := binary_text(doc, at, buf[:]); ok {
+		if f, valid := spelled_as_f64(s); valid {
+			return f
+		}
+	}
+	return math.nan_f64()
+}
+
+@(private, require_results)
+binary_is_integer :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index) -> bool {
+	buf: [BINARY_TEXT_MAX]u8
+	s, ok := binary_text(doc, at, buf[:])
+	return ok && spelled_is_integer(s)
+}
+
 as_f64 :: proc(v: Value) -> f64 {
 	#partial switch v.kind {
 	case .Int:    return f64(v.i)
@@ -164,15 +200,7 @@ as_f64 :: proc(v: Value) -> f64 {
 		case .Float: return transmute(f64)n.bits
 		case .Wide:
 			if d.doc.format != nil && .Binary in d.doc.format.caps {
-				buf: [512]u8
-				s, owned, ok := binary_number_text(&d.doc, at, buf[:], context.allocator)
-				defer delete(owned, context.allocator)
-				if ok {
-					if f, valid := spelled_as_f64(s); valid {
-						return f
-					}
-				}
-				return math.nan_f64()
+				return binary_f64(&d.doc, at)
 			}
 			return spell.wide_double(node_bytes(v))
 		}
@@ -247,10 +275,7 @@ is_integer :: proc(v: Value) -> bool {
 		case .Float:      return is_integral_f64(transmute(f64)n.bits)
 		}
 		if d.doc.format != nil && .Binary in d.doc.format.caps {
-			buf: [512]u8
-			s, owned, ok := binary_number_text(&d.doc, at, buf[:], context.allocator)
-			defer delete(owned, context.allocator)
-			return ok && spelled_is_integer(s)
+			return binary_is_integer(&d.doc, at)
 		}
 		form, _ := tape.number_form(&d.doc, at)
 		return form.frac_digits == 0 && !form.exponent
@@ -294,24 +319,6 @@ num_div :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 		return (int_value(a.i / b.i) if a.i % b.i == 0 else double_value(f64(a.i) / f64(b.i))), .Ok
 	}
 	return num_slow(h, .Divide, a, b)
-}
-
-@(require_results)
-num_quotient :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
-	if a.kind == .Int && b.kind == .Int && b.i != 0 && !(a.i == min(i64) && b.i == -1) {
-		return int_value(a.i / b.i), .Ok
-	}
-	x := number_of(h, a) or_return
-	defer release(h, x)
-	y := number_of(h, b) or_return
-	defer release(h, y)
-	if x.kind == .Double || y.kind == .Double {
-		return num_div(h, x, y)
-	}
-	if big_is_zero(y) {
-		return NULL, fail(h, .Zero_Divisor, .Quotient, a, b)
-	}
-	return big_op(h, .Quotient, x, y, a, b)
 }
 
 @(require_results)
@@ -375,6 +382,9 @@ num_neg :: proc(h: ^Heap, a: Value) -> (res: Value, status: Status) {
 	if x.kind == .Double {
 		return double_value(-x.f), .Ok
 	}
+	if x.kind == .Int && x.i != min(i64) {
+		return int_value(-x.i), .Ok
+	}
 	if x.kind == .Int {
 		return big_op(h, .Subtract, int_value(0), x, a, a)
 	}
@@ -384,6 +394,15 @@ num_neg :: proc(h: ^Heap, a: Value) -> (res: Value, status: Status) {
 		return NULL, fail_memory(h)
 	}
 	return normal_big(h, r), .Ok
+}
+
+@(private)
+checked_int_op :: #force_inline proc "contextless" (op: Op, a, b: i64) -> (r: i64, overflow: bool) {
+	#partial switch op {
+	case .Add:      return intrinsics.overflow_add(a, b)
+	case .Subtract: return intrinsics.overflow_sub(a, b)
+	}
+	return intrinsics.overflow_mul(a, b)
 }
 
 @(private)
@@ -405,6 +424,12 @@ num_slow :: proc(h: ^Heap, op: Op, a, b: Value) -> (res: Value, status: Status) 
 			return double_value(p / q), .Ok
 		}
 		return NULL, .Ok
+	}
+	if x.kind == .Int && y.kind == .Int && op != .Divide {
+		r, ov := checked_int_op(op, x.i, y.i)
+		if !ov {
+			return int_value(r), .Ok
+		}
 	}
 	if op == .Divide {
 		if big_is_zero(y) {
@@ -430,7 +455,7 @@ big_op :: proc(h: ^Heap, op: Op, x, y: Value, a, b: Value) -> (res: Value, statu
 	case .Add:      err = big.int_add(dst, px, py, alloc)
 	case .Subtract: err = big.int_sub(dst, px, py, alloc)
 	case .Multiply: err = big.int_mul(dst, px, py, alloc)
-	case .Divide, .Quotient:
+	case .Divide:
 		rem: big.Int
 		defer big.int_destroy(&rem)
 		err = big.int_divmod(dst, &rem, px, py, alloc)
@@ -592,17 +617,17 @@ big_from_text :: proc(h: ^Heap, text: string) -> (res: Value, status: Status) {
 	return normal_big(h, r), .Ok
 }
 
-compare_numbers :: proc(a, b: Value, allocator := context.allocator) -> int {
+compare_numbers :: proc(h: ^Heap, a, b: Value) -> int {
 	if a.kind == .Int && b.kind == .Int {
 		return int(a.i > b.i) - int(a.i < b.i)
 	}
 	if a.kind == .Double && b.kind == .Double {
-		an, bn := math.is_nan(a.f), math.is_nan(b.f)
+		an, bn := a.f != a.f, b.f != b.f
 		return (int(bn) - int(an)) if (an || bn) else (int(a.f > b.f) - int(a.f < b.f))
 	}
 	if a.kind == .Int && b.kind == .Double { return -int_against_double(b.f, a.i) }
 	if a.kind == .Double && b.kind == .Int { return int_against_double(a.f, b.i) }
-	return compare_wide(a, b, allocator)
+	return compare_wide(h, a, b)
 }
 
 @(private)
@@ -698,8 +723,10 @@ compare_node_big_double :: proc(a: Value, f: f64) -> int {
 	return compare_decimal(ad, strconv.write_float(fbuf[:], f, 'f', 0, 64, {}))
 }
 
+// The answer is 0 with a `.Memory` error in `h.err` when the heap cannot hold the parsed text. `compare` and `equal` turn
+// that into their status.
 @(private)
-compare_node_big_against_big :: proc(a: Value, y: ^big.Int, allocator: runtime.Allocator) -> int {
+compare_node_big_against_big :: proc(h: ^Heap, a: Value, y: ^big.Int) -> int {
 	u, is_uint, dec, _ := node_big_int(a)
 	if is_uint {
 		if y.sign == .Negative { return 1 }
@@ -717,7 +744,8 @@ compare_node_big_against_big :: proc(a: Value, y: ^big.Int, allocator: runtime.A
 	if d * 33220 < (y_bits - 1) * 10000 { return 1 if aneg else -1 }
 	tmp: big.Int
 	defer big.int_destroy(&tmp)
-	if big.int_atoi(&tmp, dec, 10, allocator = allocator) != nil {
+	if big.int_atoi(&tmp, dec, 10, allocator = heap_allocator(h)) != nil {
+		_ = fail_memory(h)
 		return 0
 	}
 	c, _ := big.int_compare(&tmp, y)
@@ -725,10 +753,10 @@ compare_node_big_against_big :: proc(a: Value, y: ^big.Int, allocator: runtime.A
 }
 
 @(private)
-compare_wide :: proc(a, b: Value, allocator: runtime.Allocator) -> int {
+compare_wide :: proc(h: ^Heap, a, b: Value) -> int {
 	x, y := settle(a), settle(b)
 	xw, yw := x.kind == .Node || x.kind == .Overlay, y.kind == .Node || y.kind == .Overlay
-	if x.kind != .Big && y.kind != .Big && !xw && !yw { return compare_numbers(x, y, allocator) }
+	if x.kind != .Big && y.kind != .Big && !xw && !yw { return compare_numbers(h, x, y) }
 	if x.kind == .Big && y.kind == .Big {
 		c, _ := big.int_compare(&(^Big_Block)(x.p).value, &(^Big_Block)(y.p).value)
 		return c
@@ -737,9 +765,9 @@ compare_wide :: proc(a, b: Value, allocator: runtime.Allocator) -> int {
 		abuf, bbuf: [24]u8
 		return compare_decimal(node_big_decimal(x, &abuf), node_big_decimal(y, &bbuf))
 	}
-	if xw && y.kind == .Big { return compare_node_big_against_big(x, &(^Big_Block)(y.p).value, allocator) }
-	if x.kind == .Big && yw { return -compare_node_big_against_big(y, &(^Big_Block)(x.p).value, allocator) }
-	if x.kind == .Big || xw { return -compare_wide(y, x, allocator) }
+	if xw && y.kind == .Big { return compare_node_big_against_big(h, x, &(^Big_Block)(y.p).value) }
+	if x.kind == .Big && yw { return -compare_node_big_against_big(h, y, &(^Big_Block)(x.p).value) }
+	if x.kind == .Big || xw { return -compare_wide(h, y, x) }
 	if y.kind == .Big {
 		return (1 if big_negative(y) else -1) if x.kind == .Int else compare_double_big(x.f, &(^Big_Block)(y.p).value)
 	}
@@ -754,19 +782,31 @@ compare_wide :: proc(a, b: Value, allocator: runtime.Allocator) -> int {
 @(private)
 settle :: proc(v: Value) -> Value {
 	if v.kind != .Node && v.kind != .Overlay { return v }
+	if v.kind == .Node {
+		d, at := (^Doc_Block)(v.p), tape.Node_Index(v.n)
+		if n, ok := tape.node_number(&d.doc, at); ok {
+			if n.kind == .Int { return int_value(i64(n.bits)) }
+			if n.kind == .Float {
+				form, _ := tape.number_form(&d.doc, at)
+				if form.frac_digits != 0 || form.exponent || form.point || form.kind != 0 {
+					return double_value(transmute(f64)n.bits)
+				}
+			}
+		}
+	}
 	if i, ok := as_i64(v); ok { return int_value(i) }
 	if _, _, _, is_big := node_big_int(v); is_big { return v }
 	return double_value(as_f64(v))
 }
 
-numbers_equal :: proc(a, b: Value, allocator := context.allocator) -> bool {
+numbers_equal :: proc(h: ^Heap, a, b: Value) -> bool {
 	if a.kind == .Int && b.kind == .Int {
 		return a.i == b.i
 	}
 	if (a.kind != .Int && a.kind != .Big && math.is_nan(as_f64(a))) || (b.kind != .Int && b.kind != .Big && math.is_nan(as_f64(b))) {
 		return false
 	}
-	return compare_numbers(a, b, allocator) == 0
+	return compare_numbers(h, a, b) == 0
 }
 
 @(private) HASH_MOD :: u64((1 << 61) - 1)
@@ -783,6 +823,8 @@ hash_wide_int :: #force_inline proc "contextless" (neg: bool, rem: u64) -> u64 {
 	return mix64(rem ~ (0x5555555555555555 if neg else 0xAAAAAAAAAAAAAAAA))
 }
 
+// A value hashes by its residue modulo 2^61-1, so a double, a `Big` and a wide node of one value agree. The `as_i64`
+// return above the residue step is what keeps `e % 61` non-negative there.
 @(private)
 hash_number :: proc(v: Value) -> u64 {
 	if i, ok := as_i64(v); ok {
@@ -915,5 +957,3 @@ integer_text :: proc(s: string) -> bool {
 	}
 	return true
 }
-
-@(private) TWO_63 :: f64(9223372036854775808)

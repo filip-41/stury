@@ -2,6 +2,7 @@ package query
 
 import "core:math"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/base/spell"
 
 // RFC 3339 date-times: `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm|-hh:mm)` and seconds since the Unix epoch.
@@ -80,31 +81,32 @@ rfc3339_text :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	days := math.floor_div(secs, DAY)
 	rest := secs - days * DAY
 	y, m, d := civil_from_days(days)
-	out := make([dynamic]u8, h.allocator)
-	defer delete(out)
-	put :: proc(out: ^[dynamic]u8, n: i64, width: int) {
+	// 19 bytes of date and time, the fraction at most as long as `spelled`, and the `Z`.
+	room: [24 + len(spelled)]u8
+	out := strings.builder_from_bytes(room[:])
+	put :: proc(out: ^strings.Builder, n: i64, width: int) {
 		buf: [24]u8
 		text := strconv.write_int(buf[:], n, 10)
 		for _ in len(text) ..< width {
-			append(out, '0')
+			strings.write_byte(out, '0')
 		}
-		append(out, text)
+		strings.write_string(out, text)
 	}
 	put(&out, y, 4)
-	append(&out, '-')
+	strings.write_byte(&out, '-')
 	put(&out, m, 2)
-	append(&out, '-')
+	strings.write_byte(&out, '-')
 	put(&out, d, 2)
-	append(&out, 'T')
+	strings.write_byte(&out, 'T')
 	put(&out, rest / 3600, 2)
-	append(&out, ':')
+	strings.write_byte(&out, ':')
 	put(&out, rest % 3600 / 60, 2)
-	append(&out, ':')
+	strings.write_byte(&out, ':')
 	put(&out, rest % 60, 2)
 	if fraction != "" {
-		append(&out, '.')
-		append(&out, fraction)
+		strings.write_byte(&out, '.')
+		strings.write_string(&out, fraction)
 	}
-	append(&out, 'Z')
-	return text_value(h, string(out[:]))
+	strings.write_byte(&out, 'Z')
+	return text_value(h, strings.to_string(out))
 }

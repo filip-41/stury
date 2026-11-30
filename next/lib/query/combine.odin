@@ -1,5 +1,7 @@
 package query
 
+import "base:runtime"
+
 // Operations that make a container out of others: concatenation, merging, removal, and freezing a constant.
 
 // The elements of array `a` followed by those of array `b`.
@@ -47,14 +49,22 @@ object_merge :: proc(h: ^Heap, a, b: Value, deep: bool) -> (res: Value, status: 
 	if length_of(h, b) == 0 {
 		return retain(a), .Ok
 	}
-	if !deep && length_of(h, a) == 0 {
+	if length_of(h, a) == 0 {
 		return retain(b), .Ok
+	}
+	if !deep {
+		out := built(h, a) or_return
+		if s := object_merge_into(h, &out, b); s != .Ok {
+			release(h, out)
+			return NULL, s
+		}
+		return out, .Ok
 	}
 	Merge :: struct {
 		into, over, key: Value,
 		c:               Cursor,
 	}
-	stack := make([dynamic]Merge, 0, 4, h.allocator)
+	stack := make([dynamic]Merge, 0, 4, heap_allocator(h))
 	defer {
 		for &m in stack {
 			cursor_close(&m.c)
@@ -98,8 +108,13 @@ object_merge :: proc(h: ^Heap, a, b: Value, deep: bool) -> (res: Value, status: 
 			object_put(h, &stack[len(stack) - 1].into, key, done) or_return
 			continue
 		}
-		if deep && type_of(x) == .Object {
-			mine := member(h, m.into, text_of(k)) or_return
+		if type_of(x) == .Object {
+			mine, ms := member(h, m.into, text_of(k))
+			if ms != .Ok {
+				release(h, k)
+				release(h, x)
+				return NULL, ms
+			}
 			if type_of(mine) == .Object {
 				if len(stack) > depth_limit(h) {
 					release(h, mine)
@@ -224,40 +239,42 @@ array_without :: proc(h: ^Heap, a, b: Value) -> (res: Value, status: Status) {
 	}
 }
 
-// `v` as a constant: it and every block inside it held by no count, so no run frees or changes them.
-freeze :: proc(v: Value) -> Value {
-	if !v.held {
-		return v
-	}
+// `v` as a constant: every container inside it held by no count, so no run frees or changes them. Strings, documents
+// and other leaves keep their counts, which the constant never gives back.
+@(require_results)
+freeze :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	out := v
 	out.held = false
-	if v.kind != .Array && v.kind != .Object {
-		return out
+	if !v.held || (v.kind != .Array && v.kind != .Object) {
+		return out, .Ok
 	}
 	stack_buf: [32]Value
 	sp := 1
 	stack_buf[0] = v
-	dyn: [dynamic]Value
+	dyn := make([dynamic]Value, heap_allocator(h))
 	defer delete(dyn)
 	block_of(v).rc = FROZEN_RC
-	freeze_child :: proc(slot: ^Value, buf: ^[32]Value, sp: ^int, dyn: ^[dynamic]Value) {
+	freeze_child :: proc(slot: ^Value, buf: ^[32]Value, sp: ^int, dyn: ^[dynamic]Value) -> runtime.Allocator_Error {
 		if !slot.held {
-			return
+			return nil
 		}
 		child := slot^
-		b := block_of(child)
 		slot.held = false
-		if b.rc != FROZEN_RC {
-			b.rc = FROZEN_RC
-			if child.kind == .Array || child.kind == .Object {
-				if len(dyn^) == 0 && sp^ < len(buf) {
-					buf[sp^] = child
-					sp^ += 1
-				} else {
-					append(dyn, child)
-				}
-			}
+		if child.kind != .Array && child.kind != .Object {
+			return nil
 		}
+		b := block_of(child)
+		if b.rc == FROZEN_RC {
+			return nil
+		}
+		b.rc = FROZEN_RC
+		if len(dyn^) == 0 && sp^ < len(buf) {
+			buf[sp^] = child
+			sp^ += 1
+			return nil
+		}
+		_, err := append(dyn, child)
+		return err
 	}
 	for sp > 0 || len(dyn) > 0 {
 		cur: Value
@@ -269,19 +286,20 @@ freeze :: proc(v: Value) -> Value {
 		}
 		if cur.kind == .Object {
 			for &e in object_entries((^Object_Block)(cur.p)) {
-				if e.key.held {
-					block_of(e.key).rc = FROZEN_RC
-					e.key.held = false
+				e.key.held = false
+				if freeze_child(&e.value, &stack_buf, &sp, &dyn) != nil {
+					return out, fail_memory(h)
 				}
-				freeze_child(&e.value, &stack_buf, &sp, &dyn)
 			}
 		} else {
 			for &x in array_items((^Array_Block)(cur.p)) {
-				freeze_child(&x, &stack_buf, &sp, &dyn)
+				if freeze_child(&x, &stack_buf, &sp, &dyn) != nil {
+					return out, fail_memory(h)
+				}
 			}
 		}
 	}
-	return out
+	return out, .Ok
 }
 
 // The count of a frozen block, which a block reached twice is known by.

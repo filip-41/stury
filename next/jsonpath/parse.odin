@@ -808,7 +808,11 @@ parse_filter_number :: proc(p: ^Parser) -> (val: query.Value, ok: bool) {
 	if !good {
 		return {}, fail(p, .Syntax, start, "invalid number literal")
 	}
-	return query.freeze(num), true
+	frozen, fst := query.freeze(&p.prog.const_heap, num)
+	if fst != .Ok {
+		return {}, fail(p, .Memory, start, "out of memory parsing number literal")
+	}
+	return frozen, true
 }
 
 @(private = "file")

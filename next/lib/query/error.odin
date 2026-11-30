@@ -25,7 +25,6 @@ Op :: enum u8 {
 	Subtract,
 	Multiply,
 	Divide,
-	Quotient, // a division truncated to an integer
 	Remainder,
 	Negate,
 	Compare,
@@ -36,13 +35,7 @@ Op :: enum u8 {
 	Iterate,
 	Length,
 	Keys,
-	Has,
 	Contains,
-	Join,
-	Split,
-	Implode,
-	Explode,
-	To_Number,
 	To_Text,
 	Repeat,
 	Set_Path,
@@ -52,17 +45,10 @@ Op :: enum u8 {
 	Group,
 	Range,
 	Match,
-	Trim,
-	Affix,
-	Case,
 	Format,
 	Time,
-	Math,
 	Search, // a binary search of `a`, which is no array
-	Entries,
-	Indices,
 	Encode,
-	Decode,
 	Url, // a text read as a URL reference
 	Logfmt, // a text read as a line of logfmt
 	Number_Format, // a number written by a format text
@@ -71,7 +57,6 @@ Op :: enum u8 {
 	Aggregate,
 	Set, // a union, intersection or difference of arrays
 	Reshape, // a melt or pivot of an array of objects
-	Utf8_Length,
 }
 
 Error :: struct {
@@ -79,6 +64,5 @@ Error :: struct {
 	op:     Op,
 	budget: tape.Budget_Kind,
 	a, b:   Value, // held
-	path:   Value, // where in the data, an array of keys and indexes, `.Absent` when not known
 	detail: string, // borrowed, rodata or the run's
 }

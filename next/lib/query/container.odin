@@ -101,7 +101,7 @@ fast_container_length :: #force_inline proc(h: ^Heap, t: Value) -> (count: int, 
 	}
 	if t.kind == .Node {
 		d := (^Doc_Block)(t.p)
-		if (d.doc.format != nil && d.doc.format.dups == .Group) || node_token(t).spelling & tape.CONTAINER_PARTIAL != 0 {
+		if d.flags & BLOCK_GROUPS_NAMES != 0 || node_token(t).spelling & tape.CONTAINER_PARTIAL != 0 {
 			return 0, false
 		}
 	}
@@ -211,7 +211,12 @@ length_of :: proc(h: ^Heap, v: Value) -> int {
 		return int((^Object_Block)(v.p).len)
 	case .Node:
 		d := (^Doc_Block)(v.p)
-		n, p, _ := tape.length(reader(d), tape.Node_Index(v.n), h.allocator)
+		n, p, err := tape.length(reader(d), tape.Node_Index(v.n), h.allocator)
+		if err != nil {
+			// No key table: the member count, which any cursor opened next reports as the same failure.
+			_ = fail_memory(h)
+			return tape.child_count(&d.doc, tape.Node_Index(v.n), node_token(v))
+		}
 		note_presence(h, p)
 		return n
 	case .Overlay:
@@ -276,45 +281,25 @@ value_has_partial :: #force_inline proc "contextless" (v: Value) -> bool {
 	return b != nil && b.flags & BLOCK_HAS_PARTIAL != 0
 }
 
-// Whether nodes of `d` may carry facts or belong to a partial document (so scalars keep their document origin).
-@(private)
-doc_keeps_origin :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
-	return d.doc.present != {} || d.doc.partial != nil || (d.doc.format != nil && (d.doc.format.attribute != nil || d.doc.format.fact_name != nil))
-}
-
 @(private = "file")
 token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool {
 	return t.kind == .Number || t.kind >= .Array || (u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
 }
 
-// The value of node `at` of document block `d`.
+// The value of node `at` of document block `d`. A scalar keeps its document origin, so every fact of its node reads
+// from it.
 @(private, require_results)
-node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, force_origin := false) -> (res: Value, status: Status) #no_bounds_check {
+node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
 	t := d.doc.nodes[at]
-	if intrinsics.expect(token_is_direct_node(t), true) {
-		d.rc += 1
-		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
-	}
-	keep := force_origin || h.keep_origins || doc_keeps_origin(d)
-	#partial switch t.kind {
-	case .String, .Plain:
-		return decoded_text(h, d, at, t.role != .Key && keep)
-	case .Bytes:
-		if t.role == .Key {
-			return decoded_text(h, d, at, false)
-		}
-		return decoded_bytes(h, d, at, keep)
-	case .Null:
-		if !keep {
-			return NULL, .Ok
-		}
-	case .False:
-		if !keep {
-			return FALSE, .Ok
-		}
-	case .True:
-		if !keep {
-			return TRUE, .Ok
+	if !intrinsics.expect(token_is_direct_node(t), true) {
+		#partial switch t.kind {
+		case .String, .Plain:
+			return decoded_text(h, d, at, t.role != .Key)
+		case .Bytes:
+			if t.role == .Key {
+				return decoded_text(h, d, at, false)
+			}
+			return decoded_bytes(h, d, at, true)
 		}
 	}
 	d.rc += 1
@@ -443,7 +428,7 @@ member :: proc(h: ^Heap, v: Value, key: string) -> (res: Value, status: Status) 
 // Whether document object `d`'s node `at` reads its repeated names as one member holding an array, as markup does.
 @(private)
 groups_names :: #force_inline proc "contextless" (d: ^Doc_Block, at: u32) -> bool #no_bounds_check {
-	return d.doc.format.dups == .Group && d.doc.nodes[at].kind == .Object
+	return d.flags & BLOCK_GROUPS_NAMES != 0 && d.doc.nodes[at].kind == .Object
 }
 
 // Member `key` of the markup element at `at` of `d`.
@@ -1117,7 +1102,7 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		if array {
 			append_owned(h, &out, x) or_return
 		} else {
-			object_put(h, &out, k, x) or_return
+			object_put_fresh(h, &out, k, x) or_return
 		}
 	}
 }
@@ -1160,7 +1145,7 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		return .Ok
 	}
 	put_into :: proc(h: ^Heap, f: ^Frame, k, val: Value) -> Status {
-		return append_owned(h, &f.out, val) if type_of(f.from) == .Array else object_put(h, &f.out, k, val)
+		return append_owned(h, &f.out, val) if f.out.kind == .Array else object_put_fresh(h, &f.out, k, val)
 	}
 	scalar :: proc(h: ^Heap, x: Value) -> (Value, Status) {
 		if x.kind == .Node || x.kind == .Overlay {
@@ -1214,7 +1199,7 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			put_into(h, &frames[len(frames) - 1], done.key, done.out) or_return
 			continue
 		}
-		if type_of(f.from) == .Object {
+		if f.out.kind == .Object {
 			ck, ks := text_value(h, text_of(k))
 			release(h, k)
 			if ks != .Ok {
@@ -1224,7 +1209,7 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			k = ck
 		}
 		if t := type_of(x); t == .Array || t == .Object {
-			if len(frames) >= depth_limit(h) {
+			if len(frames) > depth_limit(h) {
 				release(h, k)
 				release(h, x)
 				return NULL, fail(h, .Depth, .None)

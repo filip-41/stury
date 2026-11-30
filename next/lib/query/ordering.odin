@@ -253,26 +253,24 @@ room :: proc(a: ^[dynamic]$T, n: int) -> bool {
 // document outlives the ordering, as `by` holds it.
 @(private)
 scalar_form :: proc(h: ^Heap, v: Value) -> Value {
+	r := scalar_view(v)
+	if v.kind == .Node && r.kind != .Node {
+		release(h, v)
+	}
+	return r
+}
+
+// `v` as `scalar_form` has it, with `v` still owned by the caller. `v` itself when it is no scalar read out, or a big
+// integer.
+@(private)
+scalar_view :: proc(v: Value) -> Value {
 	if v.kind != .Node {
 		return v
 	}
-	t := node_token(v)
-	#partial switch t.kind {
-	case .Number:
-		r := settle(v)
-		if r.kind == .Node {
-			return v
-		}
-		release(h, v)
-		return r
-	case .String, .Plain:
-		r := text_borrowed(text_of(v))
-		release(h, v)
-		return r
-	case .Bytes:
-		r := bytes_borrowed(bytes_of(v))
-		release(h, v)
-		return r
+	#partial switch node_token(v).kind {
+	case .Number: return settle(v)
+	case .String, .Plain: return text_borrowed(text_of(v))
+	case .Bytes: return bytes_borrowed(bytes_of(v))
 	}
 	return v
 }

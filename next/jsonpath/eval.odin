@@ -674,7 +674,7 @@ step_func_expr :: proc(m: ^Machine, f: ^Eval_Frame, e: ^Expr) {
 		out := query.ABSENT
 		#partial switch query.type_of(arg) {
 		case .String:
-			out = query.int_value(i64(query.codepoint_count(query.text_of(arg))))
+			out = query.int_value(i64(query.codepoint_count_of(arg)))
 		case .Bytes:
 			out = query.int_value(i64(len(query.bytes_of(arg))))
 		case .Array, .Object:
@@ -773,7 +773,7 @@ rfc_equal :: proc(m: ^Machine, a, b: query.Value) -> (bool, bool) {
 	case .Null, .False, .True:
 		return true, true
 	case .Number:
-		eq := query.numbers_equal(a, b, query.heap_allocator(m.h))
+		eq := query.numbers_equal(m.h, a, b)
 		if m.h.tainted || m.h.err.kind != .None {
 			abort_run(m, status_to_end(m.h))
 			return false, false
@@ -822,7 +822,7 @@ rfc_less :: proc(m: ^Machine, a, b: query.Value) -> (bool, bool) {
 		if number_is_nan(a) || number_is_nan(b) {
 			return false, true
 		}
-		cmp := query.compare_numbers(a, b, query.heap_allocator(m.h))
+		cmp := query.compare_numbers(m.h, a, b)
 		if m.h.tainted || m.h.err.kind != .None {
 			abort_run(m, status_to_end(m.h))
 			return false, false

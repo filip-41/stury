@@ -252,15 +252,6 @@ fact_read :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr := "", is_attr 
 	if !from_doc {
 		return NULL, .Ok
 	}
-	// If `h` has an active overlay writer matching `d`, check overlay fact overrides (e.g. on decoded base strings)!
-	if h.write_fact_data != nil {
-		ob := (^Overlay_Block)(h.write_fact_data)
-		if ob != nil && ob.ov != nil && &d.doc == ob.ov.base {
-			if ch, has := ob.ov.by_base[at]; has {
-				return overlay_fact_read(h, Value{p = ob, n = ch.idx, kind = .Overlay}, kind, attr, is_attr)
-			}
-		}
-	}
 	return read_base_node_fact(h, d, at, kind, attr, is_attr)
 }
 

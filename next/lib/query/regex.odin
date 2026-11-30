@@ -14,19 +14,20 @@ Regex_Dialect :: regex.Syntax
 Regex_Flags :: regex.Flags
 
 @(private)
-REGEX_CACHED :: 64 // the patterns kept, past which the cache starts over
+REGEX_CACHED :: 64 // the patterns `regex_cache_trim` keeps, past which it starts the cache over
 
 @(private)
 Cached_Regex :: struct {
 	pattern: string, // in the cache's arena
 	dialect: Regex_Dialect,
 	flags:   Regex_Flags,
-	re:      ^Regex, // in the cache's arena
+	re:      ^Regex, // in the cache's arena, nil for a pattern that did not compile
+	failure: string, // the matcher's message for such a pattern, in the cache's arena
 }
 
-// The patterns a run compiled and the matcher's working memory, which live until `regex_cache_destroy`. A pattern is
-// valid until the next `regex_compile`, which may start the cache over, so a caller compiles and matches within one
-// operation. A zero cache is empty.
+// The patterns a run compiled, the ones that did not compile among them, and the matcher's working memory, which live
+// until `regex_cache_destroy`. A pattern is valid until `regex_cache_trim`, which a caller calls only when none is in
+// use. A zero cache is empty.
 Regex_Cache :: struct {
 	arena:   mem.Dynamic_Arena,
 	ready:   bool,
@@ -37,11 +38,14 @@ Regex_Cache :: struct {
 
 // The compiled `pattern` under `dialect` and `flags`, from the cache or compiled now. A pattern that does not compile
 // fails with `.Pattern`, `.Match`, `a` the pattern and `detail` the matcher's message, which lives until the cache's
-// next failure.
+// next failure. The failure is cached as the pattern is.
 regex_compile :: proc(h: ^Heap, c: ^Regex_Cache, pattern: Value, dialect: Regex_Dialect, flags: Regex_Flags) -> (re: ^Regex, status: Status) {
 	text := text_of(pattern)
 	for &e in c.entries {
 		if e.pattern == text && e.dialect == dialect && e.flags == flags {
+			if e.re == nil {
+				return nil, regex_failed_with(h, c, e.failure, pattern)
+			}
 			return e.re, .Ok
 		}
 	}
@@ -50,28 +54,40 @@ regex_compile :: proc(h: ^Heap, c: ^Regex_Cache, pattern: Value, dialect: Regex_
 		mem.dynamic_arena_init(&c.arena, counted, counted, block_size = 16 << 10, out_band_size = 4 << 10)
 		c.entries = make([dynamic]Cached_Regex, counted)
 		c.ready = true
-	} else if len(c.entries) >= REGEX_CACHED {
-		clear(&c.entries)
-		mem.dynamic_arena_reset(&c.arena)
 	}
 	arena := mem.dynamic_arena_allocator(&c.arena)
 	compiled, err := regex.compile(text, dialect, flags, arena, heap_allocator(h), spans = true)
-	if err.kind != .None {
-		return nil, regex_failed(h, c, err, pattern)
-	}
-	clone_err: runtime.Allocator_Error
-	re, clone_err = new_clone(compiled, arena)
-	if clone_err != nil {
+	if err.kind == .Memory {
 		return nil, fail_memory(h)
 	}
-	own, str_err := strings.clone(text, arena)
-	if str_err != nil {
+	entry := Cached_Regex{dialect = dialect, flags = flags}
+	kept: runtime.Allocator_Error
+	entry.pattern, kept = strings.clone(text, arena)
+	if kept == nil {
+		if err.kind == .None {
+			entry.re, kept = new_clone(compiled, arena)
+		} else {
+			entry.failure, kept = strings.clone(err.message, arena)
+		}
+	}
+	if kept != nil {
 		return nil, fail_memory(h)
 	}
-	if _, app_err := append(&c.entries, Cached_Regex{pattern = own, dialect = dialect, flags = flags, re = re}); app_err != nil {
+	if _, app_err := append(&c.entries, entry); app_err != nil {
 		return nil, fail_memory(h)
 	}
-	return re, .Ok
+	if entry.re == nil {
+		return nil, regex_failed_with(h, c, entry.failure, pattern)
+	}
+	return entry.re, .Ok
+}
+
+// Starts the cache over once it holds `REGEX_CACHED` patterns, which makes every pattern it gave out invalid.
+regex_cache_trim :: proc(c: ^Regex_Cache) {
+	if len(c.entries) >= REGEX_CACHED {
+		clear(&c.entries)
+		mem.dynamic_arena_reset(&c.arena)
+	}
 }
 
 @(private)
@@ -79,9 +95,14 @@ regex_failed :: proc(h: ^Heap, c: ^Regex_Cache, err: regex.Error, pattern := ABS
 	if err.kind == .Memory {
 		return fail_memory(h)
 	}
+	return regex_failed_with(h, c, err.message, pattern)
+}
+
+@(private = "file")
+regex_failed_with :: proc(h: ^Heap, c: ^Regex_Cache, message: string, pattern := ABSENT) -> Status {
 	clear(&c.message)
 	c.message.allocator = heap_allocator(h)
-	if _, app_err := append(&c.message, err.message); app_err != nil {
+	if _, app_err := append(&c.message, message); app_err != nil {
 		return fail_memory(h)
 	}
 	return fail(h, .Pattern, .Match, pattern, detail = string(c.message[:]))

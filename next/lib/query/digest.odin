@@ -47,6 +47,8 @@ hmac_hex :: proc(h: ^Heap, s, key: string, kind: Digest) -> (res: Value, status:
 		n = hmac_compute(Sha256_State{h = SHA256_IV}, msg, kb, buf[:32], 64, 56, 32, sha256_block)
 	case .Sha512:
 		n = hmac_compute(Sha512_State{h = SHA512_IV}, msg, kb, buf[:64], 128, 112, 64, sha512_block)
+	case:
+		return {}, fail(h, .Types, .Encode, detail = "hmac takes sha256 or sha512")
 	}
 	return encode_hex(h, string(buf[:n]))
 }

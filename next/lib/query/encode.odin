@@ -23,19 +23,17 @@ encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, 
 	n := base32.encoded_len(data, options32) if base == .Base32 else base64.encoded_len(data, options64)
 	v, bytes := make_text(h, n) or_return
 	out := bytes[:n]
-	failed: bool
 	switch base {
 	case .Base64:
 		_, err := base64.encode_into_buf(out, data, options = options64)
-		failed = err != nil
+		ensure(err == nil, "the text holds the length the encoder gave")
 	case .Base64_Url:
 		_, err := base64.encode_into_buf(out, data, base64.ENC_URL_TABLE, options64)
-		failed = err != nil
+		ensure(err == nil, "the text holds the length the encoder gave")
 	case .Base32:
 		_, err := base32.encode_into_buf(out, data, options = options32)
-		failed = err != nil
+		ensure(err == nil, "the text holds the length the encoder gave")
 	}
-	ensure(!failed, "the text holds the length the encoder gave")
 	return v, .Ok
 }
 
@@ -101,13 +99,19 @@ has_bad_digit :: proc(s: string, base: Base) -> bool {
 	return false
 }
 
-// A string of `bytes`, each ill-formed UTF-8 sequence in them one U+FFFD.
+// A string of `bytes`, each ill-formed UTF-8 sequence in them one U+FFFD, as jq 1.8.2 counts them: a lead byte
+// that cannot start a code point (C0, C1, F5 and above) is a sequence of its own, and a valid-looking lead takes the
+// continuation bytes it announces, or those up to the first that is none.
 @(private, require_results)
 text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 	if kernel.utf8_valid(bytes) {
 		return text_value(h, string(bytes))
 	}
-	fixed := make([dynamic]u8, 0, len(bytes) + 8, h.allocator)
+	// Each byte becomes at most one three-byte U+FFFD, so the appends below never grow the array.
+	fixed, err := make([dynamic]u8, 0, 3 * len(bytes), h.allocator)
+	if err != nil {
+		return NULL, fail_memory(h)
+	}
 	defer delete(fixed)
 	p := raw_data(bytes)
 	end := p[len(bytes):]
@@ -124,11 +128,11 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 		}
 		announced := 1
 		switch {
-		case 0xC0 <= p[0] && p[0] < 0xE0:
+		case 0xC2 <= p[0] && p[0] < 0xE0:
 			announced = 2
 		case 0xE0 <= p[0] && p[0] < 0xF0:
 			announced = 3
-		case 0xF0 <= p[0] && p[0] < 0xF8:
+		case 0xF0 <= p[0] && p[0] < 0xF5:
 			announced = 4
 		}
 		taken := min(announced, int(uintptr(end) - uintptr(p)))
@@ -149,6 +153,8 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 
 @(private)
 HEX_DIGITS :: "0123456789abcdef"
+@(private)
+HEX_DIGITS_UPPER :: "0123456789ABCDEF"
 
 // `s` as lowercase hex.
 @(require_results)
@@ -196,7 +202,7 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 		n += 1 if kept(c, keep) else 3
 	}
 	v, out := make_text(h, n) or_return
-	upper := "0123456789ABCDEF"
+	upper := HEX_DIGITS_UPPER
 	k := 0
 	for c in transmute([]u8)s {
 		if kept(c, keep) {
@@ -213,7 +219,11 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 // `s` with each `%XX` as its byte, `plus` reading `+` as a space, or false for a `%` not before two hex digits.
 @(require_results)
 percent_decode :: proc(h: ^Heap, s: string, plus: bool) -> (res: Value, ok: bool, status: Status) {
-	out := make([dynamic]u8, 0, len(s), h.allocator)
+	// The text never outgrows `s`, so the appends below never grow the array.
+	out, err := make([dynamic]u8, 0, len(s), h.allocator)
+	if err != nil {
+		return NULL, false, fail_memory(h)
+	}
 	defer delete(out)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]

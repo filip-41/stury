@@ -151,7 +151,7 @@ slice :: proc(h: ^Heap, t, from, to: Value) -> (res: Value, status: Status) {
 	if bad_bound(ft) || bad_bound(tot) {
 		return NULL, fail(h, .Types, .Slice, t, from if bad_bound(ft) else to)
 	}
-	n := length_of(h, t) if tt == .Array else codepoint_count(text_of(t))
+	n := length_of(h, t) if tt == .Array else codepoint_count_of(t)
 	lo, hi := slice_bounds(from, to, n)
 	if tt == .String {
 		return text_slice(h, t, lo, hi)
@@ -310,7 +310,7 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 			chain_n += 1
 		} else {
 			if chain_dyn.allocator.procedure == nil {
-				chain_dyn = make([dynamic]Value, 0, len(keys), h.allocator)
+				chain_dyn = make([dynamic]Value, 0, len(keys), heap_allocator(h))
 				if _, err := append(&chain_dyn, ..chain_buf[:chain_n]); err != nil {
 					release(h, cur)
 					release(h, child)

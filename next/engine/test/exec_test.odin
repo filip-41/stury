@@ -22,7 +22,6 @@ Jq_Eval_State :: struct {
 	run:        jq.Run,
 	hooks:      jq.Hooks,
 	hook_data:  Eval_Hook_Data,
-	keep_orig:  bool,
 	eval_count: int,
 	alloc:      runtime.Allocator,
 }
@@ -45,14 +44,12 @@ hook_input_line_number :: proc(data: rawptr) -> i64 {
 }
 
 @(private)
-eval_state_init :: proc(st: ^Jq_Eval_State, prog: ^jq.Program, keep_orig: bool, alloc := context.allocator) {
+eval_state_init :: proc(st: ^Jq_Eval_State, prog: ^jq.Program, alloc := context.allocator) {
 	st^ = {
 		prog      = prog,
-		keep_orig = keep_orig,
 		alloc     = alloc,
 	}
 	query.heap_init(&st.h, alloc)
-	st.h.keep_origins = keep_orig
 	st.hooks = {
 		data              = &st.hook_data,
 		input_filename    = hook_input_filename,
@@ -73,7 +70,7 @@ worker_eval_init :: proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.All
 	_ = worker_idx
 	parent := (^Jq_Eval_State)(parent_ctx)
 	ws := new(Jq_Eval_State, alloc)
-	eval_state_init(ws, parent.prog, parent.keep_orig, alloc)
+	eval_state_init(ws, parent.prog, alloc)
 	return ws
 }
 
@@ -148,7 +145,6 @@ jq_doc_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	st := (^Jq_Eval_State)(ctx)
 	st.eval_count += 1
 	st.hook_data.meta = meta
-	st.h.keep_origins = st.keep_orig
 	st.h.tainted = false
 	query.clear_error(&st.h)
 
@@ -243,7 +239,7 @@ run_jq_engine :: proc(
 	dec = engine.decide(&plan.contract, spec, framing, route_opts)
 
 	st := new(Jq_Eval_State)
-	eval_state_init(st, prog, dec.keep_origins)
+	eval_state_init(st, prog)
 	defer {
 		eval_state_destroy(st)
 		free(st)
@@ -328,7 +324,7 @@ exec_taint_guard_strict_contract :: proc(t: ^testing.T) {
 	// 1. 0 emits before taint, opt-out rerun -> aborts cleanly with `.Tainted`, zero corrupt emissions!
 	{
 		st: Jq_Eval_State
-		eval_state_init(&st, prog_emit_zero_then_secret, false)
+		eval_state_init(&st, prog_emit_zero_then_secret)
 		defer eval_state_destroy(&st)
 		lb := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb)
@@ -348,7 +344,7 @@ exec_taint_guard_strict_contract :: proc(t: ^testing.T) {
 	// 2. 1+ emits before taint EVEN with `rerun_whole_on_taint = true` -> MUST NEVER replay mid-stream!
 	{
 		st: Jq_Eval_State
-		eval_state_init(&st, prog_emit_one_then_secret, false)
+		eval_state_init(&st, prog_emit_one_then_secret)
 		defer eval_state_destroy(&st)
 		lb := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb)
@@ -370,7 +366,7 @@ exec_taint_guard_strict_contract :: proc(t: ^testing.T) {
 	// 3. 0 emits before taint + `rerun_whole_on_taint = true` -> single whole rerun succeeds!
 	{
 		st: Jq_Eval_State
-		eval_state_init(&st, prog_emit_zero_then_secret, false)
+		eval_state_init(&st, prog_emit_zero_then_secret)
 		defer eval_state_destroy(&st)
 		lb := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb)
@@ -552,7 +548,7 @@ exec_conditional_whole_hint3_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
 
 		st: Jq_Eval_State
-		eval_state_init(&st, prog, false)
+		eval_state_init(&st, prog)
 		defer eval_state_destroy(&st)
 		lb := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb)
@@ -595,9 +591,9 @@ exec_conditional_whole_hint3_parity :: proc(t: ^testing.T) {
 		defer jq.destroy_program(pred_prog)
 
 		eval_st, pred_st: Jq_Eval_State
-		eval_state_init(&eval_st, prog, false)
+		eval_state_init(&eval_st, prog)
 		defer eval_state_destroy(&eval_st)
-		eval_state_init(&pred_st, pred_prog, false)
+		eval_state_init(&pred_st, pred_prog)
 		defer eval_state_destroy(&pred_st)
 
 		lb := Lines_Buf{alloc = context.allocator}
@@ -759,9 +755,9 @@ exec_spine_parallel_hint1_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
 
 		each_st, full_st: Jq_Eval_State
-		eval_state_init(&each_st, prog_each, false)
+		eval_state_init(&each_st, prog_each)
 		defer eval_state_destroy(&each_st)
-		eval_state_init(&full_st, prog_full, false)
+		eval_state_init(&full_st, prog_full)
 		defer eval_state_destroy(&full_st)
 
 		lb_sp := Lines_Buf{alloc = context.allocator}
@@ -825,15 +821,15 @@ exec_spine_parallel_hint1_parity :: proc(t: ^testing.T) {
 			p_add, _ := jq.compile(`add`)
 			defer jq.destroy_program(p_add)
 			ast: Jq_Eval_State
-			eval_state_init(&ast, p_add, false)
+			eval_state_init(&ast, p_add)
 			defer eval_state_destroy(&ast)
 			return jq_doc_eval(&ast, &adoc, {}, emit)
 		}
 
 		each_st, full_st: Jq_Eval_State
-		eval_state_init(&each_st, prog_each, false)
+		eval_state_init(&each_st, prog_each)
 		defer eval_state_destroy(&each_st)
-		eval_state_init(&full_st, prog_full, false)
+		eval_state_init(&full_st, prog_full)
 		defer eval_state_destroy(&full_st)
 
 		lb_col := Lines_Buf{alloc = context.allocator}
@@ -899,7 +895,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 		}
 		defer jq.destroy_program(p_red)
 		st: Jq_Eval_State
-		eval_state_init(&st, p_red, false)
+		eval_state_init(&st, p_red)
 		defer eval_state_destroy(&st)
 		return jq_doc_eval(&st, &adoc, {}, emit)
 	}
@@ -949,9 +945,9 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 	defer jq.destroy_program(prog_each)
 
 	each_st, full_st: Jq_Eval_State
-	eval_state_init(&each_st, prog_each, false)
+	eval_state_init(&each_st, prog_each)
 	defer eval_state_destroy(&each_st)
-	eval_state_init(&full_st, prog_sum, false)
+	eval_state_init(&full_st, prog_sum)
 	defer eval_state_destroy(&full_st)
 
 	// 1. Small & large JSON (`reduce .items[] as $x (0; . + $x.id)`) route through `.Spine_Parallel` and match `.Whole`.
@@ -992,7 +988,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan_ord.hints.split.kind, query.Split_Kind.Reduce)
 
 		ord_full_st: Jq_Eval_State
-		eval_state_init(&ord_full_st, prog_ord, false)
+		eval_state_init(&ord_full_st, prog_ord)
 		defer eval_state_destroy(&ord_full_st)
 
 		dec := engine.decide(&plan_ord.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(big_bytes)})
@@ -1105,7 +1101,7 @@ exec_files_parallel_order_and_errors :: proc(t: ^testing.T) {
 	}
 
 	st_par: Jq_Eval_State
-	eval_state_init(&st_par, prog_par, false)
+	eval_state_init(&st_par, prog_par)
 	defer eval_state_destroy(&st_par)
 
 	lb_par := Lines_Buf{alloc = context.allocator}
@@ -1263,7 +1259,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 		defer jq.destroy_plan(&plan)
 
 		st: Jq_Eval_State
-		eval_state_init(&st, prog, false)
+		eval_state_init(&st, prog)
 		defer eval_state_destroy(&st)
 
 		dec_par := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(nd)})
@@ -1323,9 +1319,9 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			defer jq.destroy_program(p_id)
 
 			st_full, st_each: Jq_Eval_State
-			eval_state_init(&st_full, p_full, false)
+			eval_state_init(&st_full, p_full)
 			defer eval_state_destroy(&st_full)
-			eval_state_init(&st_each, p_id, false)
+			eval_state_init(&st_each, p_id)
 			defer eval_state_destroy(&st_each)
 
 			dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(doc_bytes)})
@@ -1364,9 +1360,9 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			p_each.body = pl.each_body
 
 			st_full, st_each: Jq_Eval_State
-			eval_state_init(&st_full, p_full, false)
+			eval_state_init(&st_full, p_full)
 			defer eval_state_destroy(&st_full)
-			eval_state_init(&st_each, &p_each, false)
+			eval_state_init(&st_each, &p_each)
 			defer eval_state_destroy(&st_each)
 
 			dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(doc_bytes)})
@@ -1404,9 +1400,9 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			p_each.body = pl.each_body
 
 			st_full, st_each: Jq_Eval_State
-			eval_state_init(&st_full, p_full, false)
+			eval_state_init(&st_full, p_full)
 			defer eval_state_destroy(&st_full)
-			eval_state_init(&st_each, &p_each, false)
+			eval_state_init(&st_each, &p_each)
 			defer eval_state_destroy(&st_each)
 
 			dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(doc_bytes)})

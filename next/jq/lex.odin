@@ -112,7 +112,7 @@ lex_token :: proc(p: ^Parser) -> (Sym, Sem) {
 		append(&p.modes, Mode.Fact)
 		return .LBracket, {}
 	case is_digit(c) || (c == '.' && is_digit(next)):
-		return .Literal, {value = lex_number(p)}
+		return .Literal, {value = lex_number(p, start)}
 	case !known && len(fact) > 1:
 		p.pos += 1 + len(fact)
 		report(p, {start, p.pos}, fmt.aprintf("unknown fact .%s, the facts are %s", fact, query.FACT_LIST))
@@ -199,7 +199,7 @@ close_bracket :: proc(p: ^Parser, c: u8) -> Sym {
 }
 
 @(private = "file")
-lex_number :: proc(p: ^Parser) -> query.Value {
+lex_number :: proc(p: ^Parser, at: int) -> query.Value {
 	s, start := p.src, p.pos
 	i := run_end(s, start, is_digit)
 	if i < len(s) && s[i] == '.' {
@@ -213,7 +213,7 @@ lex_number :: proc(p: ^Parser) -> query.Value {
 	}
 	p.pos = i
 	v, _ := read_number(&p.unit.heap, s[start:i])
-	return query.freeze(v)
+	return frozen(p, v, {at, p.pos})
 }
 
 @(private = "file")

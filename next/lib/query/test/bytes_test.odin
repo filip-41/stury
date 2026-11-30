@@ -165,11 +165,7 @@ bytes_overlay_preserves_native_type :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, tape.Error(nil))
 	defer tape.destroy(&doc)
 
-	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc, h.allocator), edit.Error(nil))
-	defer edit.destroy(&ov)
-
-	ov_v, ov_st := query.overlay_value(h, &ov)
+	ov_v, ov, ov_st := query.overlay_from_doc(h, doc, doc_owned = false)
 	testing.expect_value(t, ov_st, query.Status.Ok)
 	defer query.release(h, ov_v)
 
@@ -180,9 +176,9 @@ bytes_overlay_preserves_native_type :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(query.bytes_of(a_val), []u8{0x01, 0x02}))
 
 	// Setting a new `.Bytes` value via `edit.set_member` reads back from `Overlay_Ref` as `.Bytes`.
-	root_h, _ := edit.ensure_root(&ov)
+	root_h, _ := edit.ensure_root(ov)
 	new_raw := [?]u8{0xCA, 0xFE, 0xBA, 0xBE}
-	_, sm_err := edit.set_member(&ov, root_h, "a", edit.val_bytes(new_raw[:]))
+	_, sm_err := edit.set_member(ov, root_h, "a", edit.val_bytes(new_raw[:]))
 	testing.expect_value(t, sm_err, edit.Error(nil))
 
 	a_after, _ := query.member(h, ov_v, "a")
@@ -199,8 +195,8 @@ bytes_overlay_preserves_native_type :: proc(t: ^testing.T) {
 	_ = query.object_put(h, &built_obj, query.text_borrowed("a"), bv)
 	_ = query.object_put(h, &built_obj, query.text_borrowed("b"), query.text_borrowed("hi"))
 
-	testing.expect_value(t, query.reconcile_overlay(h, &ov, built_obj), edit.Error(nil))
-	cres, cerr := cbor.commit(&ov, .Cbor, allocator = h.allocator)
+	testing.expect_value(t, query.reconcile_overlay(h, ov, built_obj), edit.Error(nil))
+	cres, cerr := cbor.commit(ov, .Cbor, allocator = h.allocator)
 	testing.expect_value(t, cerr, edit.Error(nil))
 	defer edit.destroy_commit_result(&cres)
 

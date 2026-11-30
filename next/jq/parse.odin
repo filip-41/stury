@@ -226,6 +226,15 @@ syntax_message :: proc(state: int, tok: Sym, have: bool) -> string {
 }
 
 @(private)
+frozen :: proc(p: ^Parser, v: query.Value, at: Loc) -> query.Value {
+	out, st := query.freeze(&p.unit.heap, v)
+	if st != .Ok {
+		report(p, at, "out of memory")
+	}
+	return out
+}
+
+@(private)
 report :: proc(p: ^Parser, loc: Loc, msg: string) {
 	append(p.errors, Compile_Error{msg = msg, loc = loc})
 }

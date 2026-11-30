@@ -23,7 +23,7 @@ compare_bytes :: #force_inline proc "contextless" (a, b: []u8) -> int {
 	return int(len(a) > len(b)) - int(len(a) < len(b))
 }
 
-// Inline stack with dynamic spill for iterative traversals (`equal`, `hash`, `set_path`).
+// Inline stack with dynamic spill for iterative traversals (`equal`, `hash`).
 @(private)
 Small_Stack :: struct($T: typeid, $N: int) {
 	buf: [N]T,
@@ -80,6 +80,30 @@ compare :: proc(h: ^Heap, a, b: Value, coll := JSON_ORDER) -> (res: int, status:
 
 @(private)
 compare_below :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res: int, status: Status) {
+	if h.err.kind != .None {
+		earlier := take_error(h)
+		defer keep_earlier_error(h, &earlier)
+		return compare_below(h, a, b, coll, below)
+	}
+	res, status = compare_walk(h, a, b, coll, below)
+	if status == .Ok && h.err.kind == .Memory {
+		return 0, .Error
+	}
+	return
+}
+
+// Puts back the error `earlier`, set aside while a call ran, unless the call raised its own.
+@(private, cold)
+keep_earlier_error :: proc(h: ^Heap, earlier: ^Error) {
+	if h.err.kind == .None {
+		h.err = earlier^
+	} else {
+		destroy_error(h, earlier)
+	}
+}
+
+@(private)
+compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res: int, status: Status) {
 	r, open := compare_head(h, a, b, coll)
 	if !open {
 		return r, .Ok
@@ -174,7 +198,7 @@ compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 		return 0, false
 	}
 	#partial switch ta {
-	case .Number:        return compare_numbers(a, b, heap_allocator(h)), false
+	case .Number:        return compare_numbers(h, a, b), false
 	case .String:        x, y := text_of(a), text_of(b); return int(x > y) - int(x < y), false
 	case .Bytes:         return compare_bytes(bytes_of(a), bytes_of(b)), false
 	case .Array, .Object: return 0, true
@@ -290,7 +314,27 @@ sort_texts :: proc(keys: []$T) where T == Value || T == Entry {
 }
 
 @(require_results)
-equal :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bounds_check {
+equal :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
+	if h.err.kind != .None {
+		return equal_after_error(h, a, b)
+	}
+	res, status = equal_walk(h, a, b)
+	if status == .Ok && h.err.kind == .Memory {
+		return false, .Error
+	}
+	return
+}
+
+// `equal` while `h` holds an earlier call's error, which a memory failure of this call replaces.
+@(private, cold)
+equal_after_error :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
+	earlier := take_error(h)
+	defer keep_earlier_error(h, &earlier)
+	return equal(h, a, b)
+}
+
+@(private)
+equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bounds_check {
 	same, open := equal_head(h, a, b)
 	if !open {
 		return same, .Ok
@@ -430,7 +474,7 @@ equal_head :: proc(h: ^Heap, a, b: Value) -> (same, open: bool) {
 		return false, false
 	}
 	#partial switch ta {
-	case .Number: return numbers_equal(a, b, heap_allocator(h)), false
+	case .Number: return numbers_equal(h, a, b), false
 	case .String: return text_of(a) == text_of(b), false
 	case .Bytes:
 		x, y := bytes_of(a), bytes_of(b)
@@ -502,6 +546,10 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) {
 				fold_hash(&f.acc, hash_text(text_of(k)), true)
 			}
 			release(h, k)
+			if small_stack_len(&st) > depth_limit(h) {
+				release(h, x)
+				return 0, fail(h, .Depth, .Equal)
+			}
 			open(h, &st, x) or_return
 			continue
 		}
@@ -536,9 +584,13 @@ hash_scalar :: proc(v: Value) -> u64 {
 	return mix64(u64(t) + 1)
 }
 
+// The order of the values `keys` into `out`, ascending or `descending`, equal values in their first order. `ties[k]`,
+// when given, is whether `out[k]` equals `out[k - 1]` in that order. A document's numbers and unescaped strings are read
+// once before the sort, so that no compare parses text. A long list of strings is grouped by hash,
+// and only the distinct ones are sorted.
 @(private, require_results)
-order_values :: proc(h: ^Heap, by: []Value, out: []int, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
-	n := len(by)
+order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
+	n := len(keys)
 	if n < 2 {
 		if n == 1 {
 			out[0] = 0
@@ -548,21 +600,13 @@ order_values :: proc(h: ^Heap, by: []Value, out: []int, coll := JSON_ORDER, desc
 	for i in 0 ..< n {
 		out[i] = i
 	}
-	ints := true
-	for v in by {
-		if v.kind != .Int {
-			ints = false
-			break
-		}
-	}
-	if ints {
-		_ = int_order(h, by, out, descending) or_return
-		for k in 1 ..< len(ties) {
-			ties[k] = by[out[k]].i == by[out[k - 1]].i
-		}
-		return .Ok
-	}
 	alloc := heap_allocator(h)
+	settled := settled_keys(h, keys) or_return
+	defer delete(settled, alloc)
+	by := settled if settled != nil else keys
+	if ties != nil && n >= GROUP_MIN && all_strings(by) {
+		return group_order(h, by, out, descending, ties)
+	}
 	buf := make([]int, n, alloc)
 	if buf == nil {
 		return fail_memory(h)
@@ -598,8 +642,42 @@ order_values :: proc(h: ^Heap, by: []Value, out: []int, coll := JSON_ORDER, desc
 	return .Ok
 }
 
+@(private)
+all_strings :: proc(by: []Value) -> bool {
+	for v in by {
+		if v.kind != .String {
+			return false
+		}
+	}
+	return true
+}
+
+// `keys` with each document number and unescaped string read into a value of its own: a number as an Int or Double, a
+// string as text borrowed from the document, which outlives the copy. Nil when no key needed reading.
+@(private, require_results)
+settled_keys :: proc(h: ^Heap, keys: []Value) -> (res: []Value, status: Status) {
+	for v, i in keys {
+		if v.kind != .Node {
+			continue
+		}
+		r := scalar_view(v)
+		if r.kind == .Node {
+			continue
+		}
+		if res == nil {
+			res = make([]Value, len(keys), heap_allocator(h))
+			if res == nil {
+				return nil, fail_memory(h)
+			}
+			copy(res, keys)
+		}
+		res[i] = r
+	}
+	return res, .Ok
+}
+
 @(require_results)
-sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
+sort_values ::proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
 	n := len(xs)
 	if n < 2 {
 		return .Ok
@@ -616,91 +694,6 @@ sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORD
 		permute(h, keys, order) or_return
 	}
 	return .Ok
-}
-
-@(private)
-int_order :: proc(h: ^Heap, by: []Value, src: []int, descending: bool) -> (res: []int, status: Status) #no_bounds_check {
-	n := len(by)
-	if n < 64 {
-		for i in 1 ..< n {
-			idx, k, j := src[i], by[src[i]].i, i - 1
-			for j >= 0 && (by[src[j]].i < k if descending else by[src[j]].i > k) {
-				src[j + 1] = src[j]
-				j -= 1
-			}
-			src[j + 1] = idx
-		}
-		return src, .Ok
-	}
-	Pair :: struct { k: u64, i: int }
-	hist: [8][256]u32
-	flip := u64(0xFFFF_FFFF_FFFF_FFFF) if descending else u64(0)
-	key_u64 :: #force_inline proc "contextless" (i: i64, flip: u64) -> u64 { return (u64(i) ~ (u64(1) << 63)) ~ flip }
-	first, diff := key_u64(by[0].i, flip), u64(0)
-	for v in by {
-		u := key_u64(v.i, flip)
-		diff |= u ~ first
-		#unroll for b in uint(0) ..< 8 {
-			hist[b][(u >> (b * 8)) & 0xFF] += 1
-		}
-	}
-	if diff == 0 {
-		return src, .Ok
-	}
-	passes: [8]uint
-	np := 0
-	for b in uint(0) ..< 8 {
-		if (diff >> (b * 8)) & 0xFF != 0 {
-			passes[np] = b
-			np += 1
-		}
-	}
-	radix_offsets :: proc "contextless" (counts: ^[256]u32) -> (off: [256]u32) #no_bounds_check {
-		sum := u32(0)
-		for b in 0 ..< 256 {
-			off[b], sum = sum, sum + counts[b]
-		}
-		return
-	}
-	if np == 1 {
-		shift, off := passes[0] * 8, radix_offsets(&hist[passes[0]])
-		for v, i in by {
-			bucket := (key_u64(v.i, flip) >> shift) & 0xFF
-			src[off[bucket]] = i
-			off[bucket] += 1
-		}
-		return src, .Ok
-	}
-	alloc := heap_allocator(h)
-	buf := make([]Pair, 2 * n, alloc)
-	if buf == nil {
-		return nil, fail_memory(h)
-	}
-	defer delete(buf, alloc)
-	from, to := buf[:n], buf[n:]
-	shift0, off0 := passes[0] * 8, radix_offsets(&hist[passes[0]])
-	for v, i in by {
-		u := key_u64(v.i, flip)
-		bucket := (u >> shift0) & 0xFF
-		from[off0[bucket]] = {u, i}
-		off0[bucket] += 1
-	}
-	for p in 1 ..< np - 1 {
-		shift, off := passes[p] * 8, radix_offsets(&hist[passes[p]])
-		for item in from {
-			bucket := (item.k >> shift) & 0xFF
-			to[off[bucket]] = item
-			off[bucket] += 1
-		}
-		from, to = to, from
-	}
-	shift_last, off_last := passes[np - 1] * 8, radix_offsets(&hist[passes[np - 1]])
-	for item in from {
-		bucket := (item.k >> shift_last) & 0xFF
-		src[off_last[bucket]] = item.i
-		off_last[bucket] += 1
-	}
-	return src, .Ok
 }
 
 @(private)

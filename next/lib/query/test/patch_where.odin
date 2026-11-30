@@ -20,7 +20,6 @@ value_place_doc_scalars_partial_and_cbor :: proc(t: ^testing.T) {
 	h: query.Heap
 	query.heap_init(&h, alloc)
 	defer query.heap_destroy(&h)
-	h.keep_origins = true
 
 	src := transmute([]u8)string("{\n  \"flag\": true,\n  \"nil\": null,\n  \"esc\": \"a\\nb\",\n  \"arr\": [10, 20]\n}\n")
 	doc, err := json.build(src, .Json, {}, alloc)
@@ -35,7 +34,7 @@ value_place_doc_scalars_partial_and_cbor :: proc(t: ^testing.T) {
 	rp, rok := query.value_place(&h, root)
 	testing.expect(t, rok && rp.line == 1 && rp.col == 1 && rp.byte == 0)
 
-	// Boolean scalar (with keep_origins).
+	// Boolean scalar.
 	fv, _ := query.member(&h, root, "flag")
 	defer query.release(&h, fv)
 	fp, fok := query.value_place(&h, fv)

@@ -97,6 +97,9 @@ BLOCK_HAS_DOC :: u8(8) // `Str_Block` carries a retained `^Doc_Block` at its tai
 @(private)
 BLOCK_SYNTHETIC :: u8(16) // `Doc_Block` parsed from a synthetic string (e.g. `fromjson`), not an input document
 
+@(private)
+BLOCK_GROUPS_NAMES :: u8(32) // `Doc_Block`'s format reads a repeated name as one member holding an array
+
 // The header of every block a value holds.
 Block :: struct {
 	rc:        u32,
@@ -205,8 +208,6 @@ Heap :: struct {
 	depth:     int,
 	// A read reached a value a partial document did not keep, which it read as absent.
 	tainted:         bool,
-	// Retain document origins on null, boolean, and decoded string scalars (enabled only when `where` runs).
-	keep_origins:    bool,
 	// Optional hook (wired by `Overlay` in Phase 2A) backing writes to fact paths.
 	write_fact:      Fact_Writer,
 	write_fact_data: rawptr,
@@ -463,9 +464,12 @@ block_of :: #force_inline proc "contextless" (v: Value) -> ^Block {
 	return (^Block)(v.p)
 }
 
-// `v` once more, for a copy kept beside it.
+// `v` once more, for a copy kept beside it. A count past `max(u32)` would wrap to a free block, so debug builds refuse it.
 retain :: #force_inline proc "contextless" (v: Value) -> Value {
 	if b := block_of(v); b != nil {
+		when ODIN_DEBUG {
+			assert_contextless(b.rc < max(u32), "reference count overflow")
+		}
 		b.rc += 1
 	}
 	return v
@@ -658,11 +662,10 @@ free_one :: proc(h: ^Heap, kind: Kind, b: ^Block) {
 document_value :: proc(h: ^Heap, doc: tape.Document, owned: bool, synthetic := false) -> (res: Value, status: Status) {
 	b := alloc_block(h, size_of(Doc_Block)) or_return
 	d := (^Doc_Block)(b)
-	d.doc, d.owned = doc, owned
+	init_doc_block(h, d, doc, owned)
 	if synthetic {
 		d.flags |= BLOCK_SYNTHETIC
 	}
-	d.index = {allocator = heap_allocator(h)}
 	whole := Value{p = d, n = u32(tape.ROOT), kind = .Node, held = true}
 	root_idx, p := tape.root(reader(d))
 	note_presence(h, p)
@@ -672,11 +675,20 @@ document_value :: proc(h: ^Heap, doc: tape.Document, owned: bool, synthetic := f
 	}
 	whole.n = u32(root_idx)
 	if k := doc.nodes[root_idx].kind; k != .Array && k != .Object {
-		// A scalar root is the value it reads as, a text decoded, keeping its document origin unless synthetic.
+		// A scalar root is the value it reads as, a text decoded, keeping its document origin.
 		defer release(h, whole)
-		return node_value(h, d, root_idx, !synthetic)
+		return node_value(h, d, root_idx)
 	}
 	return whole, .Ok
+}
+
+// Sets the fresh block `d` to hold `doc`.
+@(private)
+init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Document, owned: bool) {
+	d.doc, d.owned, d.index = doc, owned, {allocator = heap_allocator(h)}
+	if doc.format != nil && doc.format.dups == .Group {
+		d.flags |= BLOCK_GROUPS_NAMES
+	}
 }
 
 // The bytes of the heap's blocks in use: what it took from its allocator, but its free lists.
@@ -708,7 +720,6 @@ fail_memory :: proc(h: ^Heap) -> Status {
 clear_error :: proc(h: ^Heap) {
 	release(h, h.err.a)
 	release(h, h.err.b)
-	release(h, h.err.path)
 	h.err = {}
 }
 
@@ -722,6 +733,5 @@ take_error :: proc(h: ^Heap) -> Error {
 destroy_error :: proc(h: ^Heap, e: ^Error) {
 	release(h, e.a)
 	release(h, e.b)
-	release(h, e.path)
 	e^ = {}
 }

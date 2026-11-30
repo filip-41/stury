@@ -5,28 +5,38 @@ import "core:math"
 // Statistics over arrays of numbers, which every language's aggregates reach: the sum, the mean, the population
 // variance and deviation, quantiles, and how often each value occurs. Integers stay exact wherever the answer is one.
 
-// The elements of array `v`, built, each a number: another value is a `.Types` error of `.Aggregate` naming it.
+// The elements of array `v`, built, each a number read out of any document or overlay, so that no later step parses
+// text: another value is a `.Types` error of `.Aggregate` naming it, a non-array one of `.Iterate`.
 @(private, require_results)
 numbers_in :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if type_of(v) != .Array {
 		return NULL, fail(h, .Types, .Iterate, v)
 	}
 	xs := built(h, v) or_return
+	held := false
 	for x in items_of(xs) {
 		if !is_number(x) {
 			release(h, xs)
 			return NULL, fail(h, .Types, .Aggregate, x)
 		}
+		held ||= x.kind == .Node || x.kind == .Overlay
 	}
-	return xs, .Ok
-}
-
-// The sum of the numbers of array `v`; null for none.
-@(require_results)
-sum :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	xs := numbers_in(h, v) or_return
+	if !held {
+		return xs, .Ok
+	}
 	defer release(h, xs)
-	return sum_of(h, items_of(xs))
+	out := make_array(h, length_of(h, xs)) or_return
+	for x in items_of(xs) {
+		n, s := number_of(h, x)
+		if s == .Ok {
+			s = append_owned(h, &out, n)
+		}
+		if s != .Ok {
+			release(h, out)
+			return NULL, s
+		}
+	}
+	return out, .Ok
 }
 
 // The mean of the numbers of array `v`, an integer when it is one; null for none.
@@ -92,13 +102,25 @@ quantile :: proc(h: ^Heap, v: Value, p: Value) -> (res: Value, status: Status) {
 	if n == 0 {
 		return NULL, .Ok
 	}
-	sorted := sort_by(h, xs) or_return
-	defer release(h, sorted)
-	items := items_of(sorted)
+	alloc := heap_allocator(h)
+	items := make([]Value, n, alloc)
+	if items == nil {
+		return NULL, fail_memory(h)
+	}
+	defer delete(items, alloc)
+	copy(items, items_of(xs))
 	at := f64(n - 1) * as_f64(p)
 	lo, hi := int(math.floor(at)), int(math.ceil(at))
+	select_nth(h, items, lo)
 	if lo == hi {
 		return number_of(h, items[lo])
+	}
+	// After the selection every element past `lo` is at least `items[lo]`, and `hi` is the least of them.
+	hi = lo + 1
+	for i in lo + 2 ..< n {
+		if compare_numbers(h, items[i], items[hi]) < 0 {
+			hi = i
+		}
 	}
 	gap := num_sub(h, items[hi], items[lo]) or_return
 	part, s := num_mul(h, gap, double_value(at - f64(lo)))
@@ -108,6 +130,36 @@ quantile :: proc(h: ^Heap, v: Value, p: Value) -> (res: Value, status: Status) {
 	}
 	defer release(h, part)
 	return num_add(h, items[lo], part)
+}
+
+// Moves the element that a sort of numbers `xs` would put at `k` to `xs[k]`, with no smaller one after it and no larger
+// one before it, in the order `compare_numbers` has (NaN first).
+@(private)
+select_nth :: proc(h: ^Heap, xs: []Value, k: int) {
+	lo, hi := 0, len(xs) - 1
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if compare_numbers(h, xs[mid], xs[lo]) < 0 { xs[mid], xs[lo] = xs[lo], xs[mid] }
+		if compare_numbers(h, xs[hi], xs[lo]) < 0  { xs[hi], xs[lo] = xs[lo], xs[hi] }
+		if compare_numbers(h, xs[hi], xs[mid]) < 0 { xs[hi], xs[mid] = xs[mid], xs[hi] }
+		pivot := xs[mid]
+		i, j := lo, hi
+		for i <= j {
+			for compare_numbers(h, xs[i], pivot) < 0 { i += 1 }
+			for compare_numbers(h, xs[j], pivot) > 0 { j -= 1 }
+			if i <= j {
+				xs[i], xs[j] = xs[j], xs[i]
+				i, j = i + 1, j - 1
+			}
+		}
+		if k <= j {
+			hi = j
+		} else if k >= i {
+			lo = i
+		} else {
+			return
+		}
+	}
 }
 
 // The median of the numbers of array `v`: its quantile at one half.

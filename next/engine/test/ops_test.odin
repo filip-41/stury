@@ -475,11 +475,11 @@ cap_first_out :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
 }
 
 @(private = "file")
-eval_first_overlay :: proc(t: ^testing.T, h: ^query.Heap, ov: ^edit.Overlay, expr: string, loc := #caller_location) -> query.Value {
+eval_first_overlay :: proc(t: ^testing.T, h: ^query.Heap, doc: tape.Document, expr: string, loc := #caller_location) -> (query.Value, ^edit.Overlay) {
 	prog, perrs := jq.compile(expr)
 	testing.expect_value(t, len(perrs), 0, loc = loc)
 	defer jq.destroy_program(prog)
-	inp, ist := query.overlay_value(h, ov)
+	inp, ov, ist := query.overlay_from_doc(h, doc, doc_owned = false)
 	testing.expect_value(t, ist, query.Status.Ok, loc = loc)
 	cap_out: Cap_Out
 	run: jq.Run
@@ -488,7 +488,7 @@ eval_first_overlay :: proc(t: ^testing.T, h: ^query.Heap, ov: ^edit.Overlay, exp
 	end := jq.run_value(&run, inp, cap_first_out, &cap_out)
 	testing.expect_value(t, end, jq.Run_End.Stopped, loc = loc)
 	testing.expect(t, cap_out.has, loc = loc)
-	return cap_out.val
+	return cap_out.val, ov
 }
 
 @(test)
@@ -506,14 +506,10 @@ ops_edit_reconcile_jq :: proc(t: ^testing.T) {
 		testing.expect_value(t, jq_berr, tape.Error(nil))
 		defer tape.destroy(&jq_doc)
 
-		jq_ov: edit.Overlay
-		testing.expect(t, edit.init(&jq_ov, &jq_doc) == nil)
-		defer edit.destroy(&jq_ov)
-
-		val := eval_first_overlay(t, &h, &jq_ov, `{a: .a, b: (.b + 10)}`)
+		val, jq_ov := eval_first_overlay(t, &h, jq_doc, `{a: .a, b: (.b + 10)}`)
 		defer query.release(&h, val)
 
-		rres, rerr := engine.reconcile_edit(&h, &jq_ov, val)
+		rres, rerr := engine.reconcile_edit(&h, jq_ov, val)
 		testing.expect(t, rerr == nil)
 		defer edit.destroy_commit_result(&rres)
 		testing.expect_value(t, string(rres.bytes), "{\n  // keep spacing\n  \"a\": { \"x\" :  1 },\n  \"b\": 12\n}\n")
@@ -524,14 +520,10 @@ ops_edit_reconcile_jq :: proc(t: ^testing.T) {
 		xdoc, xberr := engine.build(transmute([]u8)string(`<r><a>1</a><b>2</b></r>`), xml.Spec.Xml)
 		testing.expect_value(t, xberr, tape.Error(nil))
 		defer tape.destroy(&xdoc)
-		xov: edit.Overlay
-		testing.expect(t, edit.init(&xov, &xdoc) == nil)
-		defer edit.destroy(&xov)
-
-		xval := eval_first_overlay(t, &h, &xov, `.r.b = "9"`)
+		xval, xov := eval_first_overlay(t, &h, xdoc, `.r.b = "9"`)
 		defer query.release(&h, xval)
 
-		xspliced, xres, xcerr := engine.reconcile_edit_document(&h, &xov, xval)
+		xspliced, xres, xcerr := engine.reconcile_edit_document(&h, xov, xval)
 		testing.expect(t, xcerr == nil)
 		defer tape.destroy(&xspliced)
 		defer edit.destroy_commit_result(&xres)
@@ -546,14 +538,10 @@ ops_edit_reconcile_jq :: proc(t: ^testing.T) {
 		testing.expect_value(t, yerr, tape.Error(nil))
 		defer tape.destroy(&ydoc)
 
-		yov: edit.Overlay
-		testing.expect_value(t, edit.init(&yov, &ydoc), edit.Error(nil))
-		defer edit.destroy(&yov)
-
-		yval := eval_first_overlay(t, &h, &yov, `.b = "01"`)
+		yval, yov := eval_first_overlay(t, &h, ydoc, `.b = "01"`)
 		defer query.release(&h, yval)
 
-		sdoc, cres, cerr := engine.reconcile_edit_document(&h, &yov, yval, yaml.Spec.Yaml_1_2, {}, context.allocator, fs_opts)
+		sdoc, cres, cerr := engine.reconcile_edit_document(&h, yov, yval, yaml.Spec.Yaml_1_2, {}, context.allocator, fs_opts)
 		testing.expect_value(t, cerr, edit.Error(nil))
 		defer tape.destroy(&sdoc)
 		defer edit.destroy_commit_result(&cres)

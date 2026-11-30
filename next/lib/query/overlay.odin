@@ -17,32 +17,22 @@ Overlay_Block :: struct {
 }
 
 @(private = "file", require_results)
-alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned, retain_db: bool) -> (ob: ^Overlay_Block, status: Status) {
+alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) -> (ob: ^Overlay_Block, status: Status) {
 	ob_raw := alloc_block(h, size_of(Overlay_Block)) or_return
-	if retain_db { db.rc += 1 }
+	db.rc += 1
 	ob = (^Overlay_Block)(ob_raw)
 	ob.ov, ob.doc_block, ob.owned = ov, db, owned
 	return ob, .Ok
 }
 
-@(require_results)
-overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, doc_block: ^Doc_Block = nil, owned := false) -> (res: Value, status: Status) {
-	if ov == nil || ov.base == nil {
-		return ABSENT, .Ok
-	}
+@(private = "file", require_results)
+overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) -> (res: Value, status: Status) {
 	root_h, rerr := edit.ensure_root(ov)
 	if rerr != nil {
 		return NULL, overlay_fail_edit(h, rerr)
 	}
-	db, created_db := doc_block, doc_block == nil
-	if created_db {
-		b := alloc_block(h, size_of(Doc_Block)) or_return
-		db = (^Doc_Block)(b)
-		db.doc, db.owned, db.index = ov.base^, false, {allocator = heap_allocator(h)}
-	}
-	ob, s := alloc_overlay_block(h, ov, db, owned, !created_db)
+	ob, s := alloc_overlay_block(h, ov, db, owned)
 	if s != .Ok {
-		if created_db { free_one(h, .Node, db) }
 		return NULL, s
 	}
 	refresh_overlay_writer(h, ob)
@@ -105,7 +95,7 @@ cow_clone_overlay :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		return NULL, fail_memory(h)
 	}
 	ov_ptr^ = cloned_ov
-	new_ob, s := alloc_overlay_block(h, ov_ptr, ob.doc_block, owned = true, retain_db = true)
+	new_ob, s := alloc_overlay_block(h, ov_ptr, ob.doc_block, owned = true)
 	if s != .Ok {
 		edit.destroy(ov_ptr)
 		free(ov_ptr, alloc)
@@ -129,7 +119,7 @@ ensure_unique_overlay :: proc(h: ^Heap, v: Value, extra_refs := 0) -> (Value, St
 overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val: Value, ov: ^edit.Overlay, status: Status) {
 	alloc := heap_allocator(h)
 	db := (^Doc_Block)(alloc_block(h, size_of(Doc_Block)) or_return)
-	db.doc, db.owned, db.index = doc, doc_owned, {allocator = alloc}
+	init_doc_block(h, db, doc, doc_owned)
 	ov_ptr, aerr := new(edit.Overlay, alloc)
 	if aerr != nil {
 		free_one(h, .Node, db)
@@ -147,6 +137,7 @@ overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val:
 		free_one(h, .Node, db)
 		return NULL, nil, vs
 	}
+	// The block `alloc_block` made holds the one reference its overlay block took over.
 	db.rc -= 1
 	attach_overlay_writer(h, (^Overlay_Block)(v.p))
 	return v, ov_ptr, .Ok
@@ -558,7 +549,7 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 		if cn.state == .Replaced {
 			if cn.val.kind == .Base_Ref && cn.val.base_ref != tape.NO_NODE {
 				if len(cn.facts) == 0 && cn.base == cn.val.base_ref {
-					return node_value(h, ob.doc_block, cn.val.base_ref, force_origin = true)
+					return node_value(h, ob.doc_block, cn.val.base_ref)
 				}
 				if bt, needed := base_needs_decode(&ob.doc_block.doc, cn.val.base_ref); needed {
 					alloc := heap_allocator(h)
@@ -577,19 +568,19 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 			ensure_overlay_decoded_scalar(h, ob, ch) or_return
 			return overlay_child_ref(ob, ch), .Ok
 		}
-		if cn.base != tape.NO_NODE { return node_value(h, ob.doc_block, cn.base, force_origin = true) }
+		if cn.base != tape.NO_NODE { return node_value(h, ob.doc_block, cn.base) }
 		return overlay_child_ref(ob, ch), .Ok
 	}
 	if cb != tape.NO_NODE {
 		if ob.doc_block.doc.nodes[cb].kind >= .Array {
 			if pn, pok := edit.get_node(ob.ov, parent_h); pok && !edit.is_live_base_node(pn) {
-				return node_value(h, ob.doc_block, cb, force_origin = true)
+				return node_value(h, ob.doc_block, cb)
 			}
 			nh, herr := edit.handle_for_base(ob.ov, cb, parent_h)
 			if herr != nil { return NULL, overlay_fail_edit(h, herr) }
 			return overlay_child_ref(ob, nh), .Ok
 		}
-		return node_value(h, ob.doc_block, cb, force_origin = true)
+		return node_value(h, ob.doc_block, cb)
 	}
 	return ABSENT, .Ok
 }
@@ -847,13 +838,12 @@ overlay_write_fact :: proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kin
 	case nt == .Null || nt == .Absent:
 		edit_err = edit.del_fact(ob.ov, eh, kind, attr if is_attr else "")
 	case is_attr:
-		if msg, bad := validate_fact_write_group1(ob.ov, .Attribute, nil, attr); bad { return NULL, fail_fact_msg(h, msg) }
+		if len(attr) == 0 { return NULL, fail_fact_msg(h, "attribute name cannot be empty") }
 		vals := [1]string{text_of(nv)}
 		edit_err = edit.set_fact(ob.ov, eh, .Attribute, vals[:], attr)
 	case kind == .Comment || kind == .Comment_Inline || kind == .Comment_Foot:
 		if nt == .String {
 			vals := [1]string{text_of(nv)}
-			if msg, bad := validate_fact_write_group1(ob.ov, kind, vals[:], ""); bad { return NULL, fail_fact_msg(h, msg) }
 			edit_err = edit.set_fact(ob.ov, eh, kind, vals[:], padded = true)
 		} else if nt == .Array {
 			alloc, n := heap_allocator(h), length_of(h, nv)
@@ -874,8 +864,6 @@ overlay_write_fact :: proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kin
 			}
 			if len(lines) == 0 {
 				edit_err = edit.del_fact(ob.ov, eh, kind)
-			} else if msg, bad := validate_fact_write_group1(ob.ov, kind, lines[:], ""); bad {
-				return NULL, fail_fact_msg(h, msg)
 			} else {
 				edit_err = edit.set_fact(ob.ov, eh, kind, lines[:], padded = true)
 			}
@@ -894,40 +882,6 @@ overlay_write_fact :: proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kin
 	if cur_v.kind == .Overlay { return cur_v, .Ok }
 	release(h, cur_v)
 	return overlay_child_ref(ob, eh), .Ok
-}
-
-@(private = "file")
-validate_fact_write_group1 :: proc "contextless" (ov: ^edit.Overlay, kind: tape.Fact_Kind, vals: []string, attr: string) -> (msg: string, bad: bool) {
-	if ov == nil || ov.base == nil || ov.base.format == nil { return "", false }
-	fname := ov.base.format.name
-	if kind == .Attribute {
-		if len(attr) == 0 { return "attribute name cannot be empty", true }
-		if fname == "xml" || fname == "html" {
-			for b in transmute([]u8)attr {
-				if b <= 0x20 || b == '=' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '/' {
-					return "invalid markup attribute name", true
-				}
-			}
-		}
-		return "", false
-	}
-	if kind == .Comment || kind == .Comment_Inline || kind == .Comment_Foot {
-		if fname == "xml" || fname == "html" {
-			for line in vals {
-				if len(line) > 0 && line[len(line) - 1] == '-' { return "XML comment cannot end with '-'", true }
-				for i := 0; i + 1 < len(line); i += 1 {
-					if line[i] == '-' && line[i + 1] == '-' { return "XML comment cannot contain '--'", true }
-				}
-			}
-		} else if len(fname) >= 4 && fname[:4] == "toml" {
-			for line in vals {
-				for c in transmute([]u8)line {
-					if (c < 0x20 && c != '\t') || c == 0x7f { return "TOML comment contains disallowed control byte", true }
-				}
-			}
-		}
-	}
-	return "", false
 }
 
 @(private, require_results)

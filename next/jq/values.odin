@@ -64,12 +64,16 @@ v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	case .False, .True:
 		return query.NULL, raise_typed(m, x, " has no length")
 	case .Number:
-		if query.compare_numbers(x, query.int_value(0)) < 0 {
+		negative := query.compare_numbers(m.h, x, query.int_value(0)) < 0
+		if m.h.err.kind != .None {
+			return query.NULL, .Error
+		}
+		if negative {
 			return query.num_neg(m.h, x)
 		}
 		return query.retain(x), .Ok
 	case .String:
-		return query.int_value(i64(query.codepoint_count(query.text_of(x)))), .Ok
+		return query.int_value(i64(query.codepoint_count_of(x))), .Ok
 	case .Bytes:
 		return query.int_value(i64(len(query.bytes_of(x)))), .Ok
 	case .Array, .Object:
