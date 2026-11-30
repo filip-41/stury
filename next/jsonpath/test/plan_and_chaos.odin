@@ -13,7 +13,7 @@ import "stury:testkit"
 @(private = "file")
 has_path :: proc(s: ^query.Source_Demand, want_steps: []tape.Step, want_grain := tape.Grain.Whole) -> bool {
 	for p in s.paths {
-		if p.grain == want_grain && query.steps_equal(p.steps, want_steps) {
+		if p.grain == want_grain && tape.steps_equal(p.steps, want_steps) {
 			return true
 		}
 	}
@@ -64,7 +64,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 
 		sp := &prog.plan.hints.split
 		testing.expect_value(t, sp.kind, query.Split_Kind.Stream)
-		testing.expect(t, query.steps_equal(sp.prefix, {tape.Name("items")}))
+		testing.expect(t, tape.steps_equal(sp.prefix, {tape.Name("items")}))
 		testing.expect(t, sp.has_each)
 		testing.expect_value(t, sp.each_demand.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(&sp.each_demand, {tape.Name("status")}, .Exists))
@@ -108,7 +108,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 
 		sp := &prog.plan.hints.split
 		testing.expect_value(t, sp.kind, query.Split_Kind.Stream)
-		testing.expect(t, query.steps_equal(sp.prefix, {tape.Name("items")}))
+		testing.expect(t, tape.steps_equal(sp.prefix, {tape.Name("items")}))
 		testing.expect(t, sp.has_each)
 		testing.expect_value(t, sp.each_demand.mode, query.Demand_Mode.Whole)
 		testing.expect(t, !prog.plan.hints.conditional.active)

@@ -335,7 +335,7 @@ parse_token_number :: proc "contextless" (text: string) -> (spell.Number, bool) 
 	case "-Inf":
 		return {transmute(u64)math.inf_f64(-1), .Float}, true
 	}
-	if !ops_write.is_json_number(transmute([]u8)text) {
+	if !tape.is_json_number(transmute([]u8)text) {
 		return {}, false
 	}
 	num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))

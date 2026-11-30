@@ -2,11 +2,11 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:encoding/base64"
 import "core:math"
 import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Values written as JSON text, with no recursion over their depth.
@@ -185,13 +185,13 @@ write_scalar :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options =
 	case .Bytes:         return write_bytes_base64(h, out, bytes_of(v))
 	case .Number:
 		if v.kind == .Overlay {
-			if txt, ok := overlay_number_literal(v); ok && json_number_text(txt) {
+			if txt, ok := overlay_number_literal(v); ok && tape.is_json_number(txt) {
 				return put_bytes(h, out, string(txt))
 			}
 		} else if v.kind == .Node {
 			d := (^Doc_Block)(v.p)
 			if d.doc.format == nil || .Binary not_in d.doc.format.caps {
-				if b := node_bytes(v); json_number_text(b) {
+				if b := node_bytes(v); tape.is_json_number(b) {
 					return put_bytes(h, out, string(b))
 				}
 			}
@@ -230,7 +230,7 @@ shortest_double :: proc(buf: []u8, f: f64) -> string {
 		return string(buf[:n + 1])
 	}
 	digits: [17]u8
-	count, point := double_digits(abs(f), &digits)
+	count, point := spell.shortest_digits(f, &digits)
 	if point > -5 && point <= 17 {
 		if point <= 0 {
 			buf[n], buf[n + 1] = '0', '.'
@@ -280,32 +280,16 @@ shortest_double :: proc(buf: []u8, f: f64) -> string {
 	return string(buf[:n])
 }
 
-@(private)
-json_number_text :: #force_inline proc "contextless" (b: []u8) -> bool #no_bounds_check {
-	if len(b) == 0 || (b[0] != '-' && b[0] - '0' >= 10) {
-		return false
-	}
-	p := raw_data(b)
-	end := intrinsics.ptr_offset(p, len(b))
-	q, _, kind := tape.number_scan(p, end, false, false)
-	return kind == .None && q == end
-}
-
 // Writes raw bytes `data` as a quoted RFC 4648 standard base64 JSON string directly into `out`.
 @(require_results)
 write_bytes_base64 :: proc(h: ^Heap, out: ^[dynamic]u8, data: []u8) -> Status {
-	enc_len := base64.encoded_len(data, base64.Encode_Options{})
+	enc_len := (len(data) + 2) / 3 * 4
 	old_len := len(out)
 	if aerr := resize(out, old_len + enc_len + 2); aerr != nil {
 		return fail_memory(h)
 	}
 	out[old_len] = '"'
-	if enc_len > 0 {
-		if _, err := base64.encode_into_buf(out[old_len + 1 : old_len + 1 + enc_len], data, options = base64.Encode_Options{}); err != nil {
-			resize(out, old_len)
-			return fail_memory(h)
-		}
-	}
+	_ = spell.base64_encode(out[old_len + 1 : old_len + 1 + enc_len], data)
 	out[old_len + 1 + enc_len] = '"'
 	return .Ok
 }

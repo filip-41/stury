@@ -1,6 +1,7 @@
 package query
 
 import "base:runtime"
+import "stury:lib/base/spell"
 
 // Order, equality and hashing of values, with no recursion over their depth.
 
@@ -529,7 +530,7 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) {
 		f := small_stack_top(&st)
 		k, x, more := cursor_next(h, &f.c) or_return
 		if !more {
-			done := mix64(f.acc + u64(length_of(h, f.v)))
+			done := spell.mix64(f.acc + u64(length_of(h, f.v)))
 			cursor_close(&f.c)
 			release(h, f.v)
 			small_stack_pop(&st)
@@ -555,7 +556,7 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) {
 		}
 		hx := hash_scalar(x)
 		if k.kind != .Absent {
-			hx = mix64(hx ~ hash_text(text_of(k)))
+			hx = spell.mix64(hx ~ hash_text(text_of(k)))
 		}
 		fold_hash(&f.acc, hx, k.kind != .Absent)
 		release(h, k)
@@ -569,7 +570,7 @@ fold_hash :: #force_inline proc "contextless" (acc: ^u64, x: u64, unordered: boo
 	if unordered {
 		acc^ += x
 	} else {
-		acc^ = mix64(acc^ ~ x)
+		acc^ = spell.mix64(acc^ ~ x)
 	}
 }
 
@@ -581,7 +582,7 @@ hash_scalar :: proc(v: Value) -> u64 {
 	case .String: return hash_text(text_of(v))
 	case .Bytes:  return hash_bytes(bytes_of(v))
 	}
-	return mix64(u64(t) + 1)
+	return spell.mix64(u64(t) + 1)
 }
 
 // The order of the values `keys` into `out`, ascending or `descending`, equal values in their first order. `ties[k]`,

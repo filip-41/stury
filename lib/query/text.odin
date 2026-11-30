@@ -659,7 +659,7 @@ hash_text :: proc "contextless" (s: string) -> u64 {
 	for c in transmute([]u8)s {
 		x = (x ~ u64(c)) * 0x100000001B3
 	}
-	return mix64(x)
+	return spell.mix64(x)
 }
 
 // A deterministic hash of raw byte string `b`, domain-separated from `hash_text`.
@@ -669,5 +669,5 @@ hash_bytes :: proc "contextless" (b: []u8) -> u64 {
 	for c in b {
 		x = (x ~ u64(c)) * 0x100000001B3
 	}
-	return mix64(x)
+	return spell.mix64(x)
 }

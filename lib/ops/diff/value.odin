@@ -3,6 +3,7 @@ package diff
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Semantic value classification, exact equality, and canonical hashing over `tape.Document` nodes (including virtual
@@ -76,14 +77,6 @@ val_class :: #force_inline proc "contextless" (doc: ^tape.Document, v: Val) -> C
 	return class_of(doc, v.node)
 }
 
-@(private)
-mix64 :: #force_inline proc "contextless" (x: u64) -> u64 {
-	x := x
-	x = (x ~ (x >> 30)) * 0xbf58476d1ce4e5b9
-	x = (x ~ (x >> 27)) * 0x94d049bb133111eb
-	return x ~ (x >> 31)
-}
-
 // Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
 // shorter `s` as up to three overlapping loads.
 @(private)
@@ -104,7 +97,7 @@ hash_bytes :: proc "contextless" (s: string) -> u64 #no_bounds_check {
 		w := u64(p[0]) | u64(p[n >> 1]) << 8 | u64(p[n - 1]) << 16
 		h = (h ~ w) * 0x9E3779B97F4A7C15
 	}
-	return mix64(h)
+	return spell.mix64(h)
 }
 
 // Reads the decoded text of scalar node `at` of `doc`, using `buf` when it fits or allocating in `alloc`.
@@ -285,9 +278,9 @@ nonzero_hash :: #force_inline proc "contextless" (h: u64) -> u64 {
 @(private = "file")
 fold_hash :: #force_inline proc "contextless" (f: ^Hash_Frame, kh, vh: u64) {
 	if f.is_obj {
-		f.acc += mix64(kh ~ vh)
+		f.acc += spell.mix64(kh ~ vh)
 	} else {
-		f.acc = mix64(f.acc ~ vh)
+		f.acc = spell.mix64(f.acc ~ vh)
 	}
 }
 
@@ -331,9 +324,9 @@ hash_val :: proc(d: ^Differ, side: int, v: Val, base_depth := 0) -> u64 {
 		if d.too_deep || d.scratch_gate.failed {
 			return 1
 		}
-		acc = mix64(acc ~ vh)
+		acc = spell.mix64(acc ~ vh)
 	}
-	return nonzero_hash(mix64(acc ~ u64(len(v.group))))
+	return nonzero_hash(spell.mix64(acc ~ u64(len(v.group))))
 }
 
 // Invariant: `at` is a valid container index in `d.docs[side].nodes` and `d.hashes[side]`.
@@ -361,7 +354,7 @@ resolve_hash_node :: #force_inline proc(d: ^Differ, side: int, doc: ^tape.Docume
 		hashes[at] = h
 		return h, true
 	}
-	empty_hash := nonzero_hash(mix64(HASH_SEED_OBJ if c == .Object else HASH_SEED_ARR))
+	empty_hash := nonzero_hash(spell.mix64(HASH_SEED_OBJ if c == .Object else HASH_SEED_ARR))
 	if is_empty_container(doc, at) {
 		hashes[at] = empty_hash
 		return empty_hash, true
@@ -419,7 +412,7 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 		}
 
 		if p != .Found {
-			done := nonzero_hash(mix64(f.acc ~ count))
+			done := nonzero_hash(spell.mix64(f.acc ~ count))
 			if f.node != tape.NO_NODE {
 				hashes[f.node] = done
 				tape.destroy_children(&f.c)
@@ -485,11 +478,11 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 	t := doc.nodes[at]
 	#partial switch t.kind {
 	case .Null:
-		return mix64(1)
+		return spell.mix64(1)
 	case .False:
-		return mix64(2)
+		return spell.mix64(2)
 	case .True:
-		return mix64(3)
+		return spell.mix64(3)
 	case .Number:
 		return hash_number(d, doc, at)
 	case .String, .Plain, .Bytes:
@@ -499,9 +492,9 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 			return 1
 		}
 		h := hash_bytes(s)
-		return mix64(h ~ 0x9E3779B97F4A7C15) if t.kind == .Bytes else h
+		return spell.mix64(h ~ 0x9E3779B97F4A7C15) if t.kind == .Bytes else h
 	}
-	return mix64(1)
+	return spell.mix64(1)
 }
 
 @(private = "file")
@@ -519,7 +512,7 @@ hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string) ->
 	if intrinsics.expect(kind == .String, true) {
 		return h
 	}
-	return mix64(h ~ (u64(kind) * 0x9E3779B97F4A7C15 + 0x517CC1B727220A95))
+	return spell.mix64(h ~ (u64(kind) * 0x9E3779B97F4A7C15 + 0x517CC1B727220A95))
 }
 
 @(private, require_results)

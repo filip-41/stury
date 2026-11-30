@@ -24,7 +24,7 @@ has_path :: proc(s: ^query.Source_Demand, want_steps: []tape.Step, want_grain :=
 		return false
 	}
 	for p in s.paths {
-		if p.grain == want_grain && p.limit == want_limit && query.steps_equal(p.steps, want_steps) {
+		if p.grain == want_grain && p.limit == want_limit && tape.steps_equal(p.steps, want_steps) {
 			return true
 		}
 	}
@@ -231,7 +231,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
 		testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.Stream)
-		testing.expect(t, query.steps_equal(plan.hints.split.prefix, {tape.Name("items")}))
+		testing.expect(t, tape.steps_equal(plan.hints.split.prefix, {tape.Name("items")}))
 		testing.expect(t, plan.hints.split.has_each)
 		testing.expect(t, plan.each_body != nil)
 		testing.expect(t, has_path(&plan.hints.split.each_demand, {tape.Name("id")}, .Whole))
@@ -250,7 +250,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
 		testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.Length)
-		testing.expect(t, query.steps_equal(plan.hints.split.prefix, {tape.Name("items")}))
+		testing.expect(t, tape.steps_equal(plan.hints.split.prefix, {tape.Name("items")}))
 	}
 	{
 		prog, plan := analyze_src(t, `reduce .items[] as $x (0; . + $x.n)`)
@@ -268,9 +268,9 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.hints.projection.shape, query.Projection_Shape.Object)
 		testing.expect_value(t, len(plan.hints.projection.fields), 2)
 		testing.expect_value(t, plan.hints.projection.fields[0].key, "a")
-		testing.expect(t, query.steps_equal(plan.hints.projection.fields[0].path, {tape.Name("x")}))
+		testing.expect(t, tape.steps_equal(plan.hints.projection.fields[0].path, {tape.Name("x")}))
 		testing.expect_value(t, plan.hints.projection.fields[1].key, "b")
-		testing.expect(t, query.steps_equal(plan.hints.projection.fields[1].path, {tape.Name("y"), tape.Name("z")}))
+		testing.expect(t, tape.steps_equal(plan.hints.projection.fields[1].path, {tape.Name("y"), tape.Name("z")}))
 		text := engine.explain_plan(&plan.contract)
 		testing.expect(t, strings.contains(text, "source main: partial"))
 		testing.expect(t, strings.contains(text, "hint projection (object): a=.x, b=.y.z"))
@@ -284,7 +284,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		testing.expect(t, plan.hints.conditional.active)
 		testing.expect(t, plan.pred_body != nil)
 		testing.expect_value(t, plan.hints.conditional.cmp.op, query.Compare_Op.Eq)
-		testing.expect(t, query.steps_equal(plan.hints.conditional.cmp.path, {tape.Name("status")}))
+		testing.expect(t, tape.steps_equal(plan.hints.conditional.cmp.path, {tape.Name("status")}))
 		testing.expect(t, has_path(&plan.hints.conditional.pred_demand, {tape.Name("status")}, .Whole))
 		text := engine.explain_plan(&plan.contract)
 		testing.expect(t, strings.contains(text, "hint conditional_whole:"))
@@ -362,7 +362,7 @@ plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 		defer jq.destroy_program(p1)
 		defer jq.destroy_plan(&pl1)
 		testing.expect_value(t, pl1.hints.split.kind, query.Split_Kind.Stream)
-		testing.expect(t, query.steps_equal(pl1.hints.split.prefix, {tape.Name("logs")}))
+		testing.expect(t, tape.steps_equal(pl1.hints.split.prefix, {tape.Name("logs")}))
 		testing.expect(t, pl1.hints.split.has_each)
 		testing.expect(t, pl1.each_body != nil)
 		testing.expect(t, has_path(&pl1.hints.split.each_demand, {tape.Name("msg")}, .Whole))
@@ -381,7 +381,7 @@ plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 		defer jq.destroy_program(p3)
 		defer jq.destroy_plan(&pl3)
 		testing.expect_value(t, pl3.hints.split.kind, query.Split_Kind.Stream)
-		testing.expect(t, query.steps_equal(pl3.hints.split.prefix, {tape.Name("logs")}))
+		testing.expect(t, tape.steps_equal(pl3.hints.split.prefix, {tape.Name("logs")}))
 		testing.expect(t, pl3.hints.split.has_each)
 	}
 
@@ -392,7 +392,7 @@ plan_postfix_splits_identity_and_run_count :: proc(t: ^testing.T) {
 		defer jq.destroy_plan(&plan)
 		testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.Length)
 		testing.expect(t, plan.hints.split.has_each)
-		testing.expect(t, query.steps_equal(plan.hints.split.prefix, {tape.Name("logs")}))
+		testing.expect(t, tape.steps_equal(plan.hints.split.prefix, {tape.Name("logs")}))
 		testing.expect(t, plan.each_body != nil)
 
 		each_prog := prog^

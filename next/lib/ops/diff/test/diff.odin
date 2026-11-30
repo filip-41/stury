@@ -383,9 +383,6 @@ pointer_rfc6901_encoding_and_decoding :: proc(t: ^testing.T) {
 		defer diff.destroy_patch(&p)
 		testing.expect(t, e0 == nil && len(p.ops) == 1 && p.ops[0].path == "")
 	}
-	root_toks, de0 := diff.decode_pointer("", alloc)
-	testing.expect(t, de0 == .None && len(root_toks) == 0)
-
 	// Escaping `~` -> `~0`, `/` -> `~1`, and empty key verified end-to-end through `diff_to_patch`.
 	{
 		a, _ := build_json(t, `{"a/b":{"m~n":[{"~1/0":{"":1}}]}}`)
@@ -397,49 +394,6 @@ pointer_rfc6901_encoding_and_decoding :: proc(t: ^testing.T) {
 		testing.expect(t, e1 == nil && len(p.ops) == 1)
 		enc := p.ops[0].path
 		testing.expect_value(t, enc, "/a~1b/m~0n/0/~01~10/")
-
-		toks, de1 := diff.decode_pointer(enc, alloc)
-		defer diff.destroy_pointer_tokens(toks, alloc)
-		testing.expect(t, de1 == .None && len(toks) == 5)
-		testing.expect_value(t, toks[0], "a/b")
-		testing.expect_value(t, toks[1], "m~n")
-		testing.expect_value(t, toks[2], "0")
-		testing.expect_value(t, toks[3], "~1/0")
-		testing.expect_value(t, toks[4], "")
-	}
-
-	// Additional RFC 6901 decode edge cases.
-	{
-		t1, e1 := diff.decode_pointer("/", alloc)
-		defer diff.destroy_pointer_tokens(t1, alloc)
-		testing.expect(t, e1 == .None && len(t1) == 1 && t1[0] == "")
-
-		t2, e2 := diff.decode_pointer("//", alloc)
-		defer diff.destroy_pointer_tokens(t2, alloc)
-		testing.expect(t, e2 == .None && len(t2) == 2 && t2[0] == "" && t2[1] == "")
-
-		t3, e3 := diff.decode_pointer("/~01", alloc)
-		defer diff.destroy_pointer_tokens(t3, alloc)
-		testing.expect(t, e3 == .None && len(t3) == 1 && t3[0] == "~1")
-	}
-
-	// Error cases.
-	for tc in ([?]struct { ptr: string, err: diff.Pointer_Error }{
-		{"no-leading-slash", .Missing_Slash}, {"/a~2b", .Bad_Escape}, {"/a~", .Bad_Escape},
-		{"/~/", .Bad_Escape}, {"/a~~0", .Bad_Escape},
-	}) {
-		_, perr := diff.decode_pointer(tc.ptr, alloc)
-		testing.expect_value(t, perr, tc.err)
-	}
-
-	// Strict RFC 6901 array index parsing.
-	for tc in ([?]struct { tok: string, idx: int, dash, ok: bool }{
-		{"-", 0, true, true}, {"0", 0, false, true}, {"42", 42, false, true},
-		{"01", 0, false, false}, {"00", 0, false, false}, {"-1", 0, false, false},
-		{"+1", 0, false, false}, {"1a", 0, false, false}, {"9223372036854775808", 0, false, false}, {"", 0, false, false},
-	}) {
-		idx, dash, ok := diff.parse_array_index(tc.tok)
-		testing.expectf(t, ok == tc.ok && (!ok || (idx == tc.idx && dash == tc.dash)), "parse_array_index(%q)", tc.tok)
 	}
 }
 
@@ -1121,12 +1075,6 @@ diff_unused_keys_truncation_old_path_dsv_and_pointer_nil :: proc(t: ^testing.T) 
 		p, perr := diff.diff_to_patch(&da, &db, {}, alloc)
 		defer diff.destroy_patch(&p)
 		testing.expect(t, perr == nil && len(p.ops) == 1 && p.ops[0].path == "/1/name")
-	}
-
-	// 4. `decode_pointer` on `mem.nil_allocator()` and zero `runtime.Allocator{}` must return `.Out_Of_Memory`.
-	for bad in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
-		toks, perr := diff.decode_pointer("/a/b~1c", bad)
-		testing.expect(t, perr == .Out_Of_Memory && toks == nil)
 	}
 
 	// 5. Empty-vs-non-empty Myers fast path and `edit_cap == 1` replacement truncation.

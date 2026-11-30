@@ -1,6 +1,5 @@
 package diff_test
 
-import "base:runtime"
 import "core:fmt"
 import "core:math/rand"
 import "core:mem"
@@ -614,40 +613,9 @@ diff_patch_pointer_and_oom_sweeps :: proc(t: ^testing.T) {
 		testing.expect(t, p.ops[1].op == .Add && p.ops[1].path == "/a~1b/m~0n/3")
 		testing.expect(t, p.ops[2].op == .Remove && p.ops[2].path == "/rm")
 		testing.expect(t, p.ops[3].op == .Add && p.ops[3].path == "/add")
-
-		toks, derr := diff.decode_pointer("/a~1b/m~0n/0/~01/", alloc)
-		defer diff.destroy_pointer_tokens(toks, alloc)
-		testing.expect(t, derr == .None && len(toks) == 5 && toks[0] == "a/b" && toks[1] == "m~n" && toks[3] == "~1" && toks[4] == "")
-
-		empty_toks, ederr := diff.decode_pointer("", alloc)
-		testing.expect(t, ederr == .None && len(empty_toks) == 0)
-
-		for bad in ([2]runtime.Allocator{mem.nil_allocator(), {}}) {
-			bt, berr := diff.decode_pointer("/a/b~1c", bad)
-			testing.expect(t, berr == .Out_Of_Memory && bt == nil)
-		}
-		// Short-return allocator (`(nil, nil)`) on slice, unescaped clone, and escaped buffer.
-		for fail_at in 0 ..< 3 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, alloc)
-			defer mem.tracking_allocator_destroy(&track)
-			sa := Short_Alloc{backing = mem.tracking_allocator(&track), short_at = fail_at}
-			bt, berr := diff.decode_pointer("/plain/es~1c", short_allocator(&sa))
-			testing.expect(t, berr == .Out_Of_Memory && bt == nil)
-			testing.expect_value(t, len(track.allocation_map), 0)
-			testing.expect_value(t, len(track.bad_free_array), 0)
-		}
-
-		for tc in ([?]struct { tok: string, idx: int, dash, ok: bool }{
-			{"-", 0, true, true}, {"0", 0, false, true}, {"17", 17, false, true},
-			{"00", 0, false, false}, {"01", 0, false, false}, {"-1", 0, false, false}, {"", 0, false, false},
-		}) {
-			idx, dash, ok := diff.parse_array_index(tc.tok)
-			testing.expectf(t, ok == tc.ok && (!ok || (idx == tc.idx && dash == tc.dash)), "%q", tc.tok)
-		}
 	}
 
-	// OOM sweeps across default diff, keyed diff, `.Set` diff, `facts = true`, `diff_to_patch`, and `decode_pointer`.
+	// OOM sweeps across default diff, keyed diff, `.Set` diff, `facts = true` and `diff_to_patch`.
 	{
 		defer free_all(context.temp_allocator)
 		long_s := strings.concatenate({strings.repeat("x", 270, context.temp_allocator), `\n`}, context.temp_allocator)

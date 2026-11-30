@@ -598,7 +598,7 @@ prepare_single_aux_demand :: proc(aux_dem: ^query.Source_Demand, index_by_key: s
 		for p in aux_dem.paths {
 			for step in p.steps {
 				if _, is_all := step.(tape.All); is_all {
-					if !query.steps_prefix(prefix, p.steps) {
+					if !tape.steps_prefix(prefix, p.steps) {
 						prefix = nil
 					}
 					break
@@ -617,7 +617,7 @@ prepare_single_aux_demand :: proc(aux_dem: ^query.Source_Demand, index_by_key: s
 	key_steps[len(prefix) + 1] = tape.Name(index_by_key)
 
 	for p in aux_dem.paths {
-		if query.steps_equal(p.steps, key_steps) && p.grain == .Whole && p.limit == 0 {
+		if tape.steps_equal(p.steps, key_steps) && p.grain == .Whole && p.limit == 0 {
 			return aux_dem.demand, false, nil
 		}
 	}

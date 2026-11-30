@@ -93,7 +93,7 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 		}
 	case .Number:
 		ok := false
-		if write.is_json_number(transmute([]u8)text) {
+		if tape.is_json_number(transmute([]u8)text) {
 			number, ok = spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
 		}
 		if !ok {

@@ -855,7 +855,7 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		return true
 	}
 	s, ok := write.number_text(&t.w, at, &buf)
-	if !ok || !t.toml && (!write.is_json_number(transmute([]u8)s) || value.kind != .Int && !strings.contains_any(s, ".eE")) {
+	if !ok || !t.toml && (!tape.is_json_number(transmute([]u8)s) || value.kind != .Int && !strings.contains_any(s, ".eE")) {
 		return refuse(t, at)
 	}
 	put_str(t, s)

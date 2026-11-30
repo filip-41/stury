@@ -124,7 +124,7 @@ value_to_tape :: proc(v: rules.Value, tt: ^write.Token_Tape, allocator: runtime.
 @(private = "file")
 canonical_number :: proc(raw: string, b: ^strings.Builder) -> (string, bool) {
 	s := raw[1:] if len(raw) > 0 && raw[0] == '+' else raw
-	if write.is_json_number(transmute([]u8)s) { return s, true }
+	if tape.is_json_number(transmute([]u8)s) { return s, true }
 	if !rules.valid_decimal_text(s) { return "", false }
 	strings.builder_reset(b)
 	rules.write_decimal(b, rules.decimal_of(s))

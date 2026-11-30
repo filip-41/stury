@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -174,7 +175,7 @@ jq_double :: proc(buf: []u8, f: f64) -> string {
 		return string(buf[:n + 1])
 	}
 	digits: [17]u8
-	count, point := query.double_digits(x, &digits)
+	count, point := spell.shortest_digits(x, &digits)
 	if point <= -4 || point > count + 15 {
 		buf[n] = digits[0]
 		n += 1

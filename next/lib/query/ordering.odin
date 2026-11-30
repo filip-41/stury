@@ -1,6 +1,7 @@
 package query
 
 import "core:slice"
+import "stury:lib/base/spell"
 
 // The order of many values among themselves, for a sort, a run or an extreme over n values. An object, or an array of
 // one object, is read once into a form: its keys, sorted, are one of the distinct key lists, ranked once, and its values
@@ -281,7 +282,7 @@ scalar_view :: proc(v: Value) -> Value {
 intern_shape :: proc(o: ^Ordering, entries: []Entry) -> int {
 	hash := u64(len(entries))
 	for e in entries {
-		hash = mix64(hash ~ hash_text(text_of(e.key)))
+		hash = spell.mix64(hash ~ hash_text(text_of(e.key)))
 	}
 	mask := len(o.table) - 1
 	at := int(hash) & mask

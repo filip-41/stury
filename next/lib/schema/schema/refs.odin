@@ -4,8 +4,8 @@ package schema
 
 import "base:runtime"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -248,23 +248,23 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string) {
 	if !found { return 0, false, strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch) }
 	if fragment == "" { return r.memo[{sc.source, sc.root}], false, "" }
 	if fragment[0] == '/' {
-		tokens, ptr_why := parse_json_pointer(fragment, r.scratch)
-		if ptr_why != "" { return 0, false, strings.concatenate({"has a fragment that is no JSON Pointer: it ", ptr_why}, r.scratch) }
+		parts, perr := spell.pointer_split(fragment, r.scratch)
+		if perr != .None { return 0, false, strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch) }
 		doc := r.sources[sc.source]
 		at, cur_sc, here := sc.root, sc, Position.Schema
 		rd := tape.Reader{doc = doc}
-		for tok in tokens {
+		for name in parts.tokens {
 			if here == .Schema { cur_sc = enter(r, cur_sc, at) }
 			ok := false
 			if doc.nodes[at].kind == .Array {
-				if tok.has_index {
-					if el, ep := tape.element(rd, at, tok.index); ep == .Found { at, ok = el, true }
+				if index, append_end, is_index := spell.array_index(name); is_index && !append_end {
+					if el, ep := tape.element(rd, at, index); ep == .Found { at, ok = el, true }
 				}
 			} else if doc.nodes[at].kind == .Object {
-				at, ok = member_named(r, cur_sc.source, doc, at, tok.name)
+				at, ok = member_named(r, cur_sc.source, doc, at, name)
 			}
 			if !ok { return 0, false, "points at nothing" }
-			here = position_below(here, tok.name, doc, at)
+			here = position_below(here, name, doc, at)
 		}
 		return read_schema(r, cur_sc, at), false, ""
 	}
@@ -273,54 +273,15 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string) {
 	return r.memo[anchor.site], anchor.late && p.late, ""
 }
 
-// A step of a JSON Pointer (RFC 6901): the unescaped name, and the array index it spells when it is one.
 @(private)
-Pointer_Token :: struct {
-	name:      string,
-	index:     int,
-	has_index: bool,
-}
-
-// The steps of the pointer `ptr`, or why it is none. A name borrows `ptr` unless it has an escape, which `allocator` holds.
-@(private, require_results)
-parse_json_pointer :: proc(ptr: string, allocator: runtime.Allocator) -> (tokens: []Pointer_Token, why: string) {
-	if ptr == "" { return nil, "" }
-	if ptr[0] != '/' { return nil, "does not start with a slash" }
-	out := make([dynamic]Pointer_Token, allocator)
-	rest := ptr[1:]
-	for {
-		slash := strings.index_byte(rest, '/')
-		name, name_why := decode_pointer_token(rest if slash < 0 else rest[:slash], allocator)
-		if name_why != "" { return nil, name_why }
-		idx, is_idx := parse_array_index(name)
-		append(&out, Pointer_Token{name = name, index = idx, has_index = is_idx})
-		if slash < 0 { break }
-		rest = rest[slash + 1:]
+pointer_fault :: proc "contextless" (err: spell.Pointer_Error) -> string {
+	switch err {
+	case .Missing_Slash:  return "does not start with a slash"
+	case .Bad_Escape:     return "has a ~ that is neither ~0 nor ~1"
+	case .Out_Of_Memory:  return "ran out of memory"
+	case .None:
 	}
-	return out[:], ""
-}
-
-@(private, require_results)
-decode_pointer_token :: proc(raw: string, allocator: runtime.Allocator) -> (string, string) {
-	if strings.index_byte(raw, '~') < 0 { return raw, "" }
-	out, err := make([dynamic]u8, 0, len(raw), allocator)
-	if err != nil { return "", "ran out of memory" }
-	for i := 0; i < len(raw); i += 1 {
-		if raw[i] != '~' { append(&out, raw[i]); continue }
-		if i + 1 >= len(raw) || (raw[i + 1] != '0' && raw[i + 1] != '1') { return "", "has a ~ that is neither ~0 nor ~1" }
-		append(&out, '~' if raw[i + 1] == '0' else '/')
-		i += 1
-	}
-	return string(out[:]), ""
-}
-
-@(private, require_results)
-parse_array_index :: proc(s: string) -> (int, bool) {
-	if s == "0" { return 0, true }
-	if len(s) == 0 || s[0] < '1' || s[0] > '9' { return 0, false }
-	for c in transmute([]u8)s { if c < '0' || c > '9' { return 0, false } }
-	v, ok := strconv.parse_int(s, 10)
-	return v, ok && v >= 0
+	return ""
 }
 
 // An object with at least this many members gets a name index for pointer steps, so a pointer into a large `$defs` map

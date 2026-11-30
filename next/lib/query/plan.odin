@@ -167,7 +167,7 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 		}
 		merged := false
 		for &k in kept {
-			if steps_equal(k.steps, p.steps) {
+			if tape.steps_equal(k.steps, p.steps) {
 				k.grain = broader_grain(k.grain, p.grain)
 				k.limit = merge_limit(k.limit, p.limit)
 				merged = true
@@ -189,7 +189,7 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 				continue
 			}
 			other := kept[j]
-			if other.grain == .Whole && other.limit == 0 && len(other.steps) < len(cand.steps) && steps_prefix(other.steps, cand.steps) {
+			if other.grain == .Whole && other.limit == 0 && len(other.steps) < len(cand.steps) && tape.steps_prefix(other.steps, cand.steps) {
 				continue outer
 			}
 		}
@@ -336,16 +336,6 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 	}
 	p.aux = out
 	return nil
-}
-
-// Whether two step slices are identical.
-steps_equal :: proc "contextless" (a, b: []tape.Step) -> bool {
-	return slice.equal(a, b)
-}
-
-// Whether `prefix` is a prefix of `full`.
-steps_prefix :: proc "contextless" (prefix, full: []tape.Step) -> bool {
-	return len(prefix) <= len(full) && slice.equal(prefix, full[:len(prefix)])
 }
 
 @(private = "file")

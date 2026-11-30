@@ -148,7 +148,7 @@ number_text :: proc(w: ^Tree, at: tape.Node_Index, buf: ^[NUMBER_ROOM]u8) -> (re
 		}
 	}
 	b := tape.span_bytes(doc, t.lo, t.n)
-	if is_json_number(b) {
+	if tape.is_json_number(b) {
 		return string(b), true
 	}
 	return number_text_slow(w, doc, at, t, buf)
@@ -175,7 +175,7 @@ number_text_slow :: #force_no_inline proc(w: ^Tree, doc: ^tape.Document, at: tap
 		key_tok.role = .Key
 		if room := tape.text_room(doc, key_tok); room > 0 {
 			dst := number_buf(w, buf, room) or_return
-			if s, dok := tape.node_text(doc, key_tok, dst); dok && is_json_number(transmute([]u8)s) {
+			if s, dok := tape.node_text(doc, key_tok, dst); dok && tape.is_json_number(transmute([]u8)s) {
 				return s, true
 			}
 		}
@@ -195,24 +195,6 @@ number_text_slow :: #force_no_inline proc(w: ^Tree, doc: ^tape.Document, at: tap
 	case .Wide:
 	}
 	return "", false
-}
-
-// Scans `b` as one RFC 8259 number; returns packed `tape.Node.spelling` when `SPELLED`. Invariant: `len(b) > 0` before `b[0]`.
-@(private, require_results)
-scan_json_number :: #force_inline proc "contextless" (b: []u8, $SPELLED: bool) -> (u16, bool) #no_bounds_check {
-	if len(b) == 0 || (b[0] != '-' && b[0] - '0' >= 10) {
-		return 0, false
-	}
-	p, end := raw_data(b), intrinsics.ptr_offset(raw_data(b), len(b))
-	q, sp, kind := tape.number_scan(p, end, SPELLED, false)
-	return u16(sp), kind == .None && q == end
-}
-
-// Whether `b` is one exact RFC 8259 number. Invariant: delegates all indexing to `scan_json_number`.
-@(require_results)
-is_json_number :: #force_inline proc "contextless" (b: []u8) -> bool #no_bounds_check {
-	_, ok := scan_json_number(b, false)
-	return ok
 }
 
 // Body bytes of comment `f` (between its delimiters) and whether it is a line comment.

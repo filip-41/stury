@@ -472,11 +472,11 @@ text_number_text_and_is_json_number :: proc(t: ^testing.T) {
 	// `is_json_number` boundary cases.
 	valid_nums := [?]string{"0", "-0", "42", "-123", "0.5", "-0.001", "1e10", "1E+10", "1.25e-3"}
 	for s in valid_nums {
-		testing.expectf(t, write.is_json_number(transmute([]u8)s), "expected valid json number: %q", s)
+		testing.expectf(t, tape.is_json_number(transmute([]u8)s), "expected valid json number: %q", s)
 	}
 	invalid_nums := [?]string{"", "+", "-", "+1", "01", "-01", ".5", "5.", "1.", "1e", "1e+", "1e-", "0x10", "NaN", "Infinity", " 1", "1 ", "1a", "+-1", "-+1"}
 	for s in invalid_nums {
-		testing.expectf(t, !write.is_json_number(transmute([]u8)s), "expected invalid json number: %q", s)
+		testing.expectf(t, !tape.is_json_number(transmute([]u8)s), "expected invalid json number: %q", s)
 	}
 
 	// Text format: RFC 8259, fallback `node_number`, and refusals (non-numbers, non-finite, wide).

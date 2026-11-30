@@ -809,96 +809,43 @@ numbers_equal :: proc(h: ^Heap, a, b: Value) -> bool {
 	return compare_numbers(h, a, b) == 0
 }
 
-@(private) HASH_MOD :: u64((1 << 61) - 1)
-
-@(private)
-mod_hash_p :: #force_inline proc "contextless" (v: u128) -> u64 {
-	r := (v & u128(HASH_MOD)) + (v >> 61)
-	r = (r & u128(HASH_MOD)) + (r >> 61)
-	return 0 if u64(r) == HASH_MOD else u64(r)
-}
-
-@(private)
-hash_wide_int :: #force_inline proc "contextless" (neg: bool, rem: u64) -> u64 {
-	return mix64(rem ~ (0x5555555555555555 if neg else 0xAAAAAAAAAAAAAAAA))
-}
-
 // A value hashes by its residue modulo 2^61-1, so a double, a `Big` and a wide node of one value agree. The `as_i64`
 // return above the residue step is what keeps `e % 61` non-negative there.
 @(private)
 hash_number :: proc(v: Value) -> u64 {
 	if i, ok := as_i64(v); ok {
-		return mix64(u64(i))
+		return spell.mix64(u64(i))
 	}
 	if v.kind == .Big {
 		x := &(^Big_Block)(v.p).value
 		acc: u64
 		#reverse for d in x.digit[:x.used] {
-			acc = mod_hash_p((u128(acc) << big._DIGIT_BITS) + u128(d))
+			acc = spell.residue((u128(acc) << big._DIGIT_BITS) + u128(d))
 		}
-		return hash_wide_int(x.sign == .Negative, acc)
+		return spell.residue_hash(x.sign == .Negative, acc)
 	}
 	if u, is_uint, dec, is_big := node_big_int(v); is_big {
 		if is_uint {
-			return hash_wide_int(false, mod_hash_p(u128(u)))
+			return spell.residue_hash(false, spell.residue(u128(u)))
 		}
-		neg, digits := spell.decimal_parts(dec)
-		acc: u64
-		for c in transmute([]u8)digits {
-			acc = mod_hash_p(u128(acc) * 10 + u128(c - '0'))
-		}
-		return hash_wide_int(neg, acc)
+		return spell.decimal_hash(dec)
 	}
 	f := as_f64(v)
 	if f == 0 {
-		return mix64(0)
+		return spell.mix64(0)
 	}
 	if is_integral_f64(f) {
-		bits := transmute(u64)abs(f)
-		m := (u64(1) << 52) | (bits & ((u64(1) << 52) - 1))
-		e := int((bits >> 52) & 0x7FF) - 1023 - 52
-		return hash_wide_int(f < 0, mod_hash_p(u128(m) * (u128(1) << uint(e % 61))))
+		return spell.integral_double_hash(f)
 	}
-	return mix64(transmute(u64)f ~ 0x9E3779B97F4A7C15)
+	return spell.mix64(transmute(u64)f ~ 0x9E3779B97F4A7C15)
 }
 
-@(private)
-mix64 :: #force_inline proc "contextless" (x: u64) -> u64 {
-	x := x
-	x ~= x >> 30
-	x *= 0xBF58476D1CE4E5B9
-	x ~= x >> 27
-	x *= 0x94D049BB133111EB
-	x ~= x >> 31
-	return x
-}
-
-double_digits :: proc(f: f64, digits: ^[17]u8) -> (n: int, point: int) {
-	buf: [32]u8
-	s := strconv.write_float(buf[:], f, 'e', -1, 64, {})
-	e := 0
-	for c, i in transmute([]u8)s {
-		if c == 'e' {
-			e = i
-			break
-		}
-		if c != '.' && n < len(digits) {
-			digits[n] = c
-			n += 1
-		}
-	}
-	exp, _ := strconv.parse_int(s[e + 1:], 10)
-	for n > 1 && digits[n - 1] == '0' {
-		n -= 1
-	}
-	return n, exp + 1
-}
 
 @(private)
 write_integer :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value) -> Status {
 	if v.kind == .Int {
 		buf: [24]u8
-		return put_bytes(h, out, strconv.write_int(buf[:], v.i, 10))
+		return put_bytes(h, out, string(buf[:spell.put_i64(raw_data(&buf), v.i)]))
 	}
 	alloc := heap_allocator(h)
 	s, err := big.int_itoa_string(&(^Big_Block)(v.p).value, 10, false, alloc)

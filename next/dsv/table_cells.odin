@@ -286,7 +286,7 @@ write_cell_spelled :: #force_no_inline proc(t: ^Table_Write, at: tape.Node_Index
 	d := t.d
 	// An empty key is a cell of no bytes, but a line of one is a blank line, which a read skips.
 	empty := len(b) == 0 && t.keys < 2
-	looks_typed := !typed && t.keys == 0 && d.infer && (string(b) == "true" || string(b) == "false" || write.is_json_number(b))
+	looks_typed := !typed && t.keys == 0 && d.infer && (string(b) == "true" || string(b) == "false" || tape.is_json_number(b))
 	comment := j == 0 && len(b) > 0 && d.comment != 0 && b[0] == d.comment
 	bom := j == 0 && !t.started && spell.bom_length(b) > 0
 	switch t.cells {

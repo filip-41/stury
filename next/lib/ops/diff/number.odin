@@ -14,22 +14,6 @@ TWO_63 :: f64(1 << 63)
 @(private = "file")
 TWO_64 :: f64(1 << 64)
 @(private = "file")
-HASH_MOD :: u64((1 << 61) - 1)
-
-// Reduces `v` mod `2^61 - 1` via two Mersenne folds. Invariant: `v < 2^122 - 2^61`.
-@(private = "file", require_results)
-mod_hash_p :: #force_inline proc "contextless" (v: u128) -> u64 {
-	r := (v & u128(HASH_MOD)) + (v >> 61)
-	r = (r & u128(HASH_MOD)) + (r >> 61)
-	return 0 if u64(r) == HASH_MOD else u64(r)
-}
-
-@(private = "file", require_results)
-hash_wide_int :: #force_inline proc "contextless" (neg: bool, rem: u64) -> u64 {
-	return mix64(rem ~ (0x5555555555555555 if neg else 0xAAAAAAAAAAAAAAAA))
-}
-
-@(private = "file")
 Num_Kind :: enum u8 {
 	Int,
 	Uint,
@@ -270,46 +254,31 @@ wide_int_equals_float :: proc(dec: string, f: f64) -> bool {
 }
 
 // Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
-// Integers in `[-2^63, 2^63-1]` hash via `mix64(u64(i))`; all integers outside `i64` (`.Uint`, `.Wide_Int`,
+// Integers in `[-2^63, 2^63-1]` hash via `spell.mix64(u64(i))`; all integers outside `i64` (`.Uint`, `.Wide_Int`,
 // and integral `.Float`) hash via `hash_wide_int(neg, |n| mod (2^61 - 1))`.
 @(private, require_results)
 hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
 	v := node_num(doc, at, d.scratch)
 	switch v.kind {
 	case .Int:
-		return mix64(u64(v.i))
+		return spell.mix64(u64(v.i))
 	case .Uint:
-		return hash_wide_int(false, mod_hash_p(u128(v.u)))
+		return spell.residue_hash(false, spell.residue(u128(v.u)))
 	case .Wide_Int:
-		neg, digits := spell.decimal_parts(v.dec)
-		acc: u64
-		for c in transmute([]u8)digits {
-			acc = mod_hash_p(u128(acc) * 10 + u128(c - '0'))
-		}
-		return hash_wide_int(neg, acc)
+		return spell.decimal_hash(v.dec)
 	case .Raw_Bytes:
 		return hash_bytes(v.dec)
 	case .Float:
 		f := v.f
 		if math.is_nan(f) {
 			d.has_nan = true
-			return mix64(0x7FF8000000000000)
+			return spell.mix64(0x7FF8000000000000)
 		}
 		if f == math.trunc(f) && !math.is_inf(f) {
-			bits := transmute(u64)abs(f)
-			m := (u64(1) << 52) | (bits & ((u64(1) << 52) - 1))
-			// `float_num` already mapped every integer in `[-2^63, 2^64)` to `.Int`/`.Uint`, so `|f| >= 2^63 + 2048`
-			// and `exp >= 11 > 0` here.
-			exp := int((bits >> 52) & 0x7FF) - 1023 - 52
-			rem := mod_hash_p(u128(m))
-			if exp > 0 {
-				// Multiply by 2^exp mod (2^61 - 1): 2^61 == 1 mod (2^61 - 1).
-				shift := uint(exp % 61)
-				rem = mod_hash_p(u128(rem) << shift)
-			}
-			return hash_wide_int(f < 0, rem)
+			// `float_num` already mapped every integer in `[-2^63, 2^64)` to `.Int`/`.Uint`.
+			return spell.integral_double_hash(f)
 		}
-		return mix64(transmute(u64)f)
+		return spell.mix64(transmute(u64)f)
 	}
 	return 1
 }

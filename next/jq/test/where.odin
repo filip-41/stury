@@ -121,7 +121,7 @@ where_partial_scan_cbor_and_custom_hook :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		found_exists := false
 		for dp in s.paths {
-			if dp.grain == .Exists && query.steps_equal(dp.steps, {tape.Name("a"), tape.Name("b")}) {
+			if dp.grain == .Exists && tape.steps_equal(dp.steps, {tape.Name("a"), tape.Name("b")}) {
 				found_exists = true
 			}
 		}

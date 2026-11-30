@@ -1,5 +1,6 @@
 package query
 
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/diff"
 
@@ -196,24 +197,24 @@ is_proper_prefix :: proc "contextless" (from, path: string) -> bool {
 }
 
 @(private)
-decode_ptr :: proc(h: ^Heap, ptr: string) -> (tokens: []string, status: Status) {
+decode_ptr :: proc(h: ^Heap, ptr: string) -> (parts: spell.Pointer, status: Status) {
 	alloc := heap_allocator(h)
-	toks, perr := diff.decode_pointer(ptr, alloc)
+	p, perr := spell.pointer_split(ptr, alloc)
 	switch perr {
 	case .None:
-		if len(toks) > depth_limit(h) {
-			diff.destroy_pointer_tokens(toks, alloc)
-			return nil, fail(h, .Depth, .Pointer)
+		if len(p.tokens) > depth_limit(h) {
+			spell.pointer_destroy(p, alloc)
+			return {}, fail(h, .Depth, .Pointer)
 		}
-		return toks, .Ok
+		return p, .Ok
 	case .Out_Of_Memory:
-		return nil, fail_memory(h)
+		return {}, fail_memory(h)
 	case .Missing_Slash:
-		return nil, fail(h, .Parse, .Pointer, detail = "JSON Pointer must be empty or start with '/'")
+		return {}, fail(h, .Parse, .Pointer, detail = "JSON Pointer must be empty or start with '/'")
 	case .Bad_Escape:
-		return nil, fail(h, .Parse, .Pointer, detail = "invalid JSON Pointer '~' escape")
+		return {}, fail(h, .Parse, .Pointer, detail = "invalid JSON Pointer '~' escape")
 	}
-	return nil, fail(h, .Parse, .Pointer)
+	return {}, fail(h, .Parse, .Pointer)
 }
 
 // Steps one JSON Pointer token into `cur` (borrowed), returning the child, whether `cur` was an array, and its index.
@@ -228,7 +229,7 @@ ptr_step_child :: proc(h: ^Heap, cur: Value, tok: string) -> (child: Value, is_a
 		return child, false, 0, .Ok
 	case .Array:
 		is_dash, ok: bool
-		idx, is_dash, ok = diff.parse_array_index(tok)
+		idx, is_dash, ok = spell.array_index(tok)
 		if !ok || is_dash || idx < 0 || idx >= length_of(h, cur) {
 			return NULL, true, 0, fail(h, .Range, .Pointer, detail = "pointer array index out of bounds")
 		}
@@ -242,13 +243,13 @@ ptr_step_child :: proc(h: ^Heap, cur: Value, tok: string) -> (child: Value, is_a
 @(private = "file", require_results)
 ptr_get :: proc(h: ^Heap, root: Value, ptr: string) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
-	tokens := decode_ptr(h, ptr) or_return
-	defer diff.destroy_pointer_tokens(tokens, alloc)
+	parts := decode_ptr(h, ptr) or_return
+	defer spell.pointer_destroy(parts, alloc)
 	cur := retain(root)
 	defer if status != .Ok {
 		release(h, cur)
 	}
-	for tok in tokens {
+	for tok in parts.tokens {
 		next, _, _ := ptr_step_child(h, cur, tok) or_return
 		release(h, cur)
 		cur = next
@@ -275,13 +276,14 @@ Chain_Step :: struct {
 @(private = "file", require_results)
 ptr_mutate :: proc(h: ^Heap, root: Value, ptr: string, mut: Mut_Kind, val: Value) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
-	tokens, ds := decode_ptr(h, ptr)
+	parts, ds := decode_ptr(h, ptr)
 	if ds != .Ok {
 		release(h, root)
 		release(h, val)
 		return NULL, ds
 	}
-	defer diff.destroy_pointer_tokens(tokens, alloc)
+	defer spell.pointer_destroy(parts, alloc)
+	tokens := parts.tokens
 
 	if len(tokens) == 0 {
 		release(h, root)
@@ -386,7 +388,7 @@ mutate_leaf :: proc(h: ^Heap, parent: Value, tok: string, mut: Mut_Kind, val: Va
 
 	case .Array:
 		n := length_of(h, out)
-		idx, is_dash, ok := diff.parse_array_index(tok)
+		idx, is_dash, ok := spell.array_index(tok)
 		if !ok {
 			return NULL, fail(h, .Parse, .Pointer, detail = "invalid array index in JSON Pointer")
 		}

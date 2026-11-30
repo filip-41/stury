@@ -3,7 +3,6 @@ package query
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
-import "stury:lib/ops/diff"
 
 // Texts that hold structure: URLs, query strings, logfmt lines, and JSON Pointers.
 
@@ -253,22 +252,23 @@ pointer_tokens :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	if !is_text(v) {
 		return NULL, fail(h, .Parse, .Pointer, v)
 	}
-	tokens, ds := decode_ptr(h, text_of(v))
+	parts, ds := decode_ptr(h, text_of(v))
 	if ds != .Ok {
 		return NULL, ds if h.err.kind != .Parse else fail(h, .Parse, .Pointer, v)
 	}
-	defer diff.destroy_pointer_tokens(tokens, heap_allocator(h))
-	out := make_array(h, len(tokens)) or_return
+	defer spell.pointer_destroy(parts, heap_allocator(h))
+	out := make_array(h, len(parts.tokens)) or_return
 	defer if status != .Ok { release(h, out) }
-	for token in tokens {
+	for token in parts.tokens {
 		append_owned(h, &out, text_value(h, token) or_return) or_return
 	}
 	return out, .Ok
 }
 
 pointer_index :: proc "contextless" (token: string) -> (index: i64, ok: bool) {
-	if len(token) > 1 && token[0] == '0' {
+	at, append_end, found := spell.array_index(token)
+	if !found || append_end || at >= 1 << 31 {
 		return 0, false
 	}
-	return decimal_below(token, 1 << 31)
+	return i64(at), true
 }

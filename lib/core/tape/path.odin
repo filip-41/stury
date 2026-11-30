@@ -86,6 +86,12 @@ answer_node :: proc "contextless" (a: Span_Answer) -> Node {
 	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - u64(a.head) - u64(a.tail)), kind = a.kind, role = .Value, spelling = a.spelling}
 }
 
+// Reports whether path `prefix` is the first steps of `full`.
+@(require_results)
+steps_prefix :: proc "contextless" (prefix, full: []Step) -> bool {
+	return len(prefix) <= len(full) && steps_equal(prefix, full[:len(prefix)])
+}
+
 // Reports whether two paths contain identical steps.
 @(require_results)
 steps_equal :: proc "contextless" (a, b: []Step) -> bool {

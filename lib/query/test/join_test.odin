@@ -38,7 +38,7 @@ plan_aux_named_demands :: proc(t: ^testing.T) {
 	testing.expect(t, u_ok && u_dem != nil)
 	testing.expect_value(t, u_dem.mode, query.Demand_Mode.Partial)
 	testing.expect_value(t, len(u_dem.paths), 1)
-	testing.expect(t, query.steps_equal(u_dem.paths[0].steps, {tape.All{}, tape.Name("name")}))
+	testing.expect(t, tape.steps_equal(u_dem.paths[0].steps, {tape.All{}, tape.Name("name")}))
 
 	c_dem, c_ok := query.aux_demand_for(&p, "cfg")
 	testing.expect(t, c_ok && c_dem != nil)

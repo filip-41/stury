@@ -321,7 +321,7 @@ need_join :: proc(a: ^Analyzer, x, y: Need) -> Need {
 	for p in y.paths {
 		merged := false
 		for &k in out {
-			if query.steps_equal(k.steps, p.steps) {
+			if tape.steps_equal(k.steps, p.steps) {
 				k.grain, k.limit, merged = query.broader_grain(k.grain, p.grain), query.merge_limit(k.limit, p.limit), true
 				break
 			}
@@ -346,7 +346,7 @@ need_equal :: proc "contextless" (x, y: Need) -> bool {
 	}
 	for p, i in x.paths {
 		q := y.paths[i]
-		if p.grain != q.grain || p.limit != q.limit || !query.steps_equal(p.steps, q.steps) {
+		if p.grain != q.grain || p.limit != q.limit || !tape.steps_equal(p.steps, q.steps) {
 			return false
 		}
 	}

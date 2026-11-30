@@ -327,3 +327,20 @@ Token_Kind :: enum u8 {
 	Close,  // closes the innermost container
 }
 
+// Scans `b` as one RFC 8259 number, and gives its packed `Node.spelling` when `SPELLED`.
+@(require_results)
+scan_json_number :: #force_inline proc "contextless" (b: []u8, $SPELLED: bool) -> (u16, bool) #no_bounds_check {
+	if len(b) == 0 || (b[0] != '-' && b[0] - '0' >= 10) {
+		return 0, false
+	}
+	p, end := raw_data(b), intrinsics.ptr_offset(raw_data(b), len(b))
+	q, sp, kind := number_scan(p, end, SPELLED, false)
+	return u16(sp), kind == .None && q == end
+}
+
+// Whether `b` is one exact RFC 8259 number.
+@(require_results)
+is_json_number :: #force_inline proc "contextless" (b: []u8) -> bool #no_bounds_check {
+	_, ok := scan_json_number(b, false)
+	return ok
+}

@@ -4,20 +4,12 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strconv"
-import "core:strings"
 import "stury:lib/core/tape"
 
 // RFC 6901 JSON Pointer encoding/decoding and RFC 6902 JSON Patch generation from two `tape.Document`s.
 // Explicit heap stack throughout (zero native recursion).
 
 // ---- RFC 6901 JSON Pointer
-
-Pointer_Error :: enum u8 {
-	None,
-	Missing_Slash,
-	Bad_Escape,
-	Out_Of_Memory,
-}
 
 // Encodes `steps` (`tape.Name` and `tape.Index`) as an RFC 6901 JSON Pointer (`~` -> `~0`, `/` -> `~1`).
 // Empty `steps` encodes to `""` (root).
@@ -69,126 +61,6 @@ encode_pointer :: proc(steps: []tape.Step, allocator := context.allocator) -> (r
 		}
 	}
 	return string(buf), nil
-}
-
-// Decodes an RFC 6901 JSON Pointer into its unescaped reference tokens (`~1` -> `/`, `~0` -> `~`).
-// `""` decodes to an empty slice. Non-empty pointers must start with `'/'`.
-// Caller frees the result with `destroy_pointer_tokens` (or allocates into an arena).
-@(require_results)
-decode_pointer :: proc(ptr: string, allocator := context.allocator) -> (tokens: []string, err: Pointer_Error) {
-	if len(ptr) == 0 {
-		return nil, .None
-	}
-	if ptr[0] != '/' {
-		return nil, .Missing_Slash
-	}
-	if allocator.procedure == nil {
-		return nil, .Out_Of_Memory
-	}
-	count := 0
-	for b in transmute([]u8)ptr {
-		if b == '/' {
-			count += 1
-		}
-	}
-	out, aerr := make([]string, count, allocator)
-	if aerr != nil || len(out) < count {
-		return nil, .Out_Of_Memory
-	}
-	filled := 0
-	defer if err != .None {
-		for k in 0 ..< filled {
-			delete(out[k], allocator)
-		}
-		delete(out, allocator)
-	}
-
-	i := 1
-	for t in 0 ..< count {
-		start := i
-		escapes := 0
-		for i < len(ptr) && ptr[i] != '/' {
-			if ptr[i] == '~' {
-				if i + 1 >= len(ptr) || (ptr[i + 1] != '0' && ptr[i + 1] != '1') {
-					return nil, .Bad_Escape
-				}
-				escapes += 1
-				i += 2
-				continue
-			}
-			i += 1
-		}
-		raw := ptr[start:i]
-		if escapes == 0 {
-			cloned, cerr := strings.clone(raw, allocator)
-			if cerr != nil || len(cloned) < len(raw) {
-				return nil, .Out_Of_Memory
-			}
-			out[t] = cloned
-		} else {
-			need := len(raw) - escapes
-			buf, berr := make([]u8, need, allocator)
-			if berr != nil || len(buf) < need {
-				return nil, .Out_Of_Memory
-			}
-			w := 0
-			for j := 0; j < len(raw); {
-				if raw[j] == '~' {
-					buf[w] = '~' if raw[j + 1] == '0' else '/'
-					w += 1
-					j += 2
-				} else {
-					buf[w] = raw[j]
-					w += 1
-					j += 1
-				}
-			}
-			out[t] = string(buf)
-		}
-		filled += 1
-		if i < len(ptr) {
-			i += 1
-		}
-	}
-	return out, .None
-}
-
-// Frees a token slice returned by `decode_pointer`.
-destroy_pointer_tokens :: proc(tokens: []string, allocator := context.allocator) {
-	for tok in tokens {
-		delete(tok, allocator)
-	}
-	delete(tokens, allocator)
-}
-
-// Parses an RFC 6901 array index token: `"-"` sets `append_end = true`; `"0"` or non-zero-prefixed unsigned decimal
-// sets `index`; leading zeros (e.g. `"01"`, `"00"`) or non-digits return `ok = false`.
-@(require_results)
-parse_array_index :: proc "contextless" (token: string) -> (index: int, append_end: bool, ok: bool) {
-	if len(token) == 0 {
-		return 0, false, false
-	}
-	if token == "-" {
-		return 0, true, true
-	}
-	if token == "0" {
-		return 0, false, true
-	}
-	if token[0] == '0' {
-		return 0, false, false
-	}
-	val := 0
-	for c in transmute([]u8)token {
-		if c < '0' || c > '9' {
-			return 0, false, false
-		}
-		d := int(c - '0')
-		if val > (max(int) - d) / 10 {
-			return 0, false, false
-		}
-		val = val * 10 + d
-	}
-	return val, false, true
 }
 
 // ---- RFC 6902 JSON Patch

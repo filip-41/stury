@@ -133,3 +133,46 @@ zmij_non_finite_powers_and_subnormals :: proc(t: ^testing.T) {
 		testing.expectf(t, rt_ok && transmute(u64)rt == bits, "f64 subnormal 0x%016x -> %q", bits, string(buf[:n]))
 	}
 }
+
+@(test)
+shortest_digits_match_strconv :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state := u64(0x9E3779B97F4A7C15)
+	for i in 0 ..< 200_000 {
+		state = state * 6364136223846793005 + 1442695040888963407
+		f := transmute(f64)(state ~ state >> 29)
+		if i % 4 == 0 {
+			f = f64(i64(state >> 20)) / 1000.0
+		}
+		if math.is_nan(f) || math.is_inf(f) || f == 0 {
+			continue
+		}
+		buf: [32]u8
+		s := strconv.write_float(buf[:], abs(f), 'e', -1, 64, {})
+		want: [17]u8
+		want_n, e := 0, 0
+		for c, k in transmute([]u8)s {
+			if c == 'e' {
+				e = k
+				break
+			}
+			if c != '.' {
+				want[want_n] = c
+				want_n += 1
+			}
+		}
+		want_point, _ := strconv.parse_int(s[e + 1:], 10)
+		for want_n > 1 && want[want_n - 1] == '0' {
+			want_n -= 1
+		}
+		got: [17]u8
+		n, point := spell.shortest_digits(f, &got)
+		if n != want_n || point != want_point + 1 || string(got[:n]) != string(want[:want_n]) {
+			testing.expectf(t, false, "%v: got %s e%d, want %s e%d", f, string(got[:n]), point, string(want[:want_n]), want_point + 1)
+			return
+		}
+	}
+	one: [17]u8
+	n, point := spell.shortest_digits(1.5, &one)
+	testing.expect(t, n == 2 && point == 1 && string(one[:2]) == "15")
+}

@@ -238,7 +238,7 @@ token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: strin
 	if kind != .Number {
 		return 0, true
 	}
-	return scan_json_number(transmute([]u8)text, true)
+	return tape.scan_json_number(transmute([]u8)text, true)
 }
 
 // Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.

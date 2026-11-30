@@ -48,7 +48,7 @@ token :: proc(w: ^Writer, kind: write.Token_Kind, text := "") -> Write_Error {
 			return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 		}
 	case .Number:
-		if !write.is_json_number(transmute([]u8)text) {
+		if !tape.is_json_number(transmute([]u8)text) {
 			return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 		}
 	case .Object, .Array, .True, .False, .Null, .Close:

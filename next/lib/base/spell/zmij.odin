@@ -265,6 +265,16 @@ f64_digits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> (k, n: i
 	return k, int(dec_exp) + 16 + extra
 }
 
+// The shortest round-trip decimal digits of finite nonzero `f` into `digits`, without trailing zeros, and the position
+// of the decimal point before digit `point` (so 1.5 is "15" with point 1).
+@(require_results)
+shortest_digits :: proc "contextless" (f: f64, digits: ^[17]u8) -> (n: int, point: int) {
+	buf: [32]u8
+	k, at := f64_digits(raw_data(&buf), transmute(u64)abs(f))
+	copy(digits[:], buf[1:1 + k])
+	return k, at
+}
+
 @(private = "file")
 f32_digits :: #force_inline proc "contextless" (p: [^]u8, bits: u32) -> (k, n: int) #no_bounds_check {
 	raw_exp := u64(bits >> 23) & 0xff
