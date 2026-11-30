@@ -57,9 +57,11 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 	}
 	f := time_c_str(text_of(format))
 	lay.limit = len(f) + 100
-	out := make([dynamic]u8, h.allocator)
+	out := make([dynamic]u8, heap_allocator(h))
 	defer delete(out)
-	write_conversions(&out, f, &lay)
+	if !write_conversions(&out, f, &lay) {
+		return NULL, fail_memory(h)
+	}
 	if (len(out) == 0 && len(f) > 0) || len(out) >= lay.limit {
 		return NULL, fail_time(h, .Range, .Failure, format)
 	}
@@ -67,10 +69,12 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 }
 
 @(private = "file")
-write_conversions :: proc(out: ^[dynamic]u8, f: string, lay: ^Layout) {
+write_conversions :: proc(out: ^[dynamic]u8, f: string, lay: ^Layout) -> bool {
 	for i := 0; i < len(f) && len(out) < lay.limit; {
 		if f[i] != '%' {
-			append(out, f[i])
+			if _, err := append(out, f[i]); err != nil {
+				return false
+			}
 			i += 1
 			continue
 		}
@@ -92,91 +96,112 @@ write_conversions :: proc(out: ^[dynamic]u8, f: string, lay: ^Layout) {
 			modifier = f[j]
 			j += 1
 		}
-		if j == len(f) || !convert(out, f[j], modifier, spec, lay) {
-			append(out, f[i:min(j + 1, len(f))])
+		if j < len(f) {
+			handled, ok := convert(out, f[j], modifier, spec, lay)
+			if !ok {
+				return false
+			}
+			if !handled {
+				if _, err := append(out, f[i:min(j + 1, len(f))]); err != nil {
+					return false
+				}
+			}
+		} else {
+			if _, err := append(out, f[i:]); err != nil {
+				return false
+			}
 		}
 		i = j + 1
-	}
-}
-
-@(private = "file")
-convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layout) -> bool {
-	if !time_valid_modifier(modifier, letter) {
-		return false
-	}
-	c := lay.civil
-	hour12 := c.hour % 12 if c.hour % 12 != 0 else 12
-	switch letter {
-	case '%':      put_text(out, "%", spec)
-	case 'a':      put_text(out, TIME_WEEKDAYS[c.wday][:3] if 0 <= c.wday && c.wday < 7 else "?", spec, .Upper)
-	case 'A':      put_text(out, TIME_WEEKDAYS[c.wday] if 0 <= c.wday && c.wday < 7 else "?", spec, .Upper)
-	case 'b', 'h': put_text(out, TIME_MONTHS[c.mon][:3] if 0 <= c.mon && c.mon < 12 else "?", spec, .Upper)
-	case 'B':      put_text(out, TIME_MONTHS[c.mon] if 0 <= c.mon && c.mon < 12 else "?", spec, .Upper)
-	case 'c':      put_composite(out, "%a %b %e %H:%M:%S %Y", spec, lay)
-	case 'C':      put_number(out, 2, c.year / 100 - i64(c.year % 100 < 0), spec, '0')
-	case 'd':      put_number(out, 2, c.mday, spec, '0')
-	case 'D':      put_composite(out, "%m/%d/%y", spec, lay)
-	case 'e':      put_number(out, 2, c.mday, spec, '_')
-	case 'F':      put_composite(out, "%Y-%m-%d", spec, lay)
-	case 'g':      y, _ := iso_week(c); put_number(out, 2, (y % 100 + 100) % 100, spec, '0')
-	case 'G':      y, _ := iso_week(c); put_number(out, 1, y, spec, '0')
-	case 'H':      put_number(out, 2, c.hour, spec, '0')
-	case 'I':      put_number(out, 2, hour12, spec, '0')
-	case 'j':      put_number(out, 3, c.yday + 1, spec, '0')
-	case 'k':      put_number(out, 2, c.hour, spec, '_')
-	case 'l':      put_number(out, 2, hour12, spec, '_')
-	case 'm':      put_number(out, 2, c.mon + 1, spec, '0')
-	case 'M':      put_number(out, 2, c.min, spec, '0')
-	case 'n':      put_text(out, "\n", spec)
-	case 'p':      put_text(out, "PM" if c.hour >= 12 else "AM", spec, .Lower)
-	case 'P':      put_text(out, "pm" if c.hour >= 12 else "am", spec)
-	case 'r':      put_composite(out, "%I:%M:%S %p", spec, lay)
-	case 'R':      put_composite(out, "%H:%M", spec, lay)
-	case 's':      put_number(out, 1, lay.secs, spec, '0')
-	case 'S':      put_number(out, 2, c.sec, spec, '0')
-	case 't':      put_text(out, "\t", spec)
-	case 'T', 'X': put_composite(out, "%H:%M:%S", spec, lay)
-	case 'u':      put_number(out, 1, c.wday if c.wday != 0 else 7, spec, '0')
-	case 'U':      put_number(out, 2, (c.yday - c.wday + 7) / 7, spec, '0')
-	case 'V':      _, week := iso_week(c); put_number(out, 2, week, spec, '0')
-	case 'w':      put_number(out, 1, c.wday, spec, '0')
-	case 'W':      put_number(out, 2, (c.yday - (c.wday - 1 + 7) % 7 + 7) / 7, spec, '0')
-	case 'x':      put_composite(out, "%m/%d/%y", spec, lay)
-	case 'y':      put_number(out, 2, (c.year % 100 + 100) % 100, spec, '0')
-	case 'Y':      put_number(out, 1, c.year, spec, '0')
-	case 'z':
-		off := lay.zone.offset
-		put_text(out, "-" if off < 0 else "+", {})
-		put_number(out, 4, abs(off) / 3600 * 100 + abs(off) % 3600 / 60, Spec{pad = spec.pad, width = max(spec.width - 1, 0)}, '0')
-	case 'Z':      put_text(out, lay.zone.name, spec, .Lower)
-	case:          return false
 	}
 	return true
 }
 
 @(private = "file")
-put_composite :: proc(out: ^[dynamic]u8, format: string, spec: Spec, lay: ^Layout) {
-	inner := make([dynamic]u8, out.allocator)
-	defer delete(inner)
-	write_conversions(&inner, format, lay)
-	put_text(out, string(inner[:]), spec)
+convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layout) -> (handled: bool, ok: bool) {
+	if !time_valid_modifier(modifier, letter) {
+		return false, true
+	}
+	c := lay.civil
+	hour12 := c.hour % 12 if c.hour % 12 != 0 else 12
+	switch letter {
+	case '%':      return true, put_text(out, "%", spec)
+	case 'a':      return true, put_text(out, TIME_WEEKDAYS[c.wday][:3] if 0 <= c.wday && c.wday < 7 else "?", spec, .Upper)
+	case 'A':      return true, put_text(out, TIME_WEEKDAYS[c.wday] if 0 <= c.wday && c.wday < 7 else "?", spec, .Upper)
+	case 'b', 'h': return true, put_text(out, TIME_MONTHS[c.mon][:3] if 0 <= c.mon && c.mon < 12 else "?", spec, .Upper)
+	case 'B':      return true, put_text(out, TIME_MONTHS[c.mon] if 0 <= c.mon && c.mon < 12 else "?", spec, .Upper)
+	case 'c':      return true, put_composite(out, "%a %b %e %H:%M:%S %Y", spec, lay)
+	case 'C':      return true, put_number(out, 2, c.year / 100 - i64(c.year % 100 < 0), spec, '0')
+	case 'd':      return true, put_number(out, 2, c.mday, spec, '0')
+	case 'D':      return true, put_composite(out, "%m/%d/%y", spec, lay)
+	case 'e':      return true, put_number(out, 2, c.mday, spec, '_')
+	case 'F':      return true, put_composite(out, "%Y-%m-%d", spec, lay)
+	case 'g':      y, _ := iso_week(c); return true, put_number(out, 2, (y % 100 + 100) % 100, spec, '0')
+	case 'G':      y, _ := iso_week(c); return true, put_number(out, 1, y, spec, '0')
+	case 'H':      return true, put_number(out, 2, c.hour, spec, '0')
+	case 'I':      return true, put_number(out, 2, hour12, spec, '0')
+	case 'j':      return true, put_number(out, 3, c.yday + 1, spec, '0')
+	case 'k':      return true, put_number(out, 2, c.hour, spec, '_')
+	case 'l':      return true, put_number(out, 2, hour12, spec, '_')
+	case 'm':      return true, put_number(out, 2, c.mon + 1, spec, '0')
+	case 'M':      return true, put_number(out, 2, c.min, spec, '0')
+	case 'n':      return true, put_text(out, "\n", spec)
+	case 'p':      return true, put_text(out, "PM" if c.hour >= 12 else "AM", spec, .Lower)
+	case 'P':      return true, put_text(out, "pm" if c.hour >= 12 else "am", spec)
+	case 'r':      return true, put_composite(out, "%I:%M:%S %p", spec, lay)
+	case 'R':      return true, put_composite(out, "%H:%M", spec, lay)
+	case 's':      return true, put_number(out, 1, lay.secs, spec, '0')
+	case 'S':      return true, put_number(out, 2, c.sec, spec, '0')
+	case 't':      return true, put_text(out, "\t", spec)
+	case 'T', 'X': return true, put_composite(out, "%H:%M:%S", spec, lay)
+	case 'u':      return true, put_number(out, 1, c.wday if c.wday != 0 else 7, spec, '0')
+	case 'U':      return true, put_number(out, 2, (c.yday - c.wday + 7) / 7, spec, '0')
+	case 'V':      _, week := iso_week(c); return true, put_number(out, 2, week, spec, '0')
+	case 'w':      return true, put_number(out, 1, c.wday, spec, '0')
+	case 'W':      return true, put_number(out, 2, (c.yday - (c.wday - 1 + 7) % 7 + 7) / 7, spec, '0')
+	case 'x':      return true, put_composite(out, "%m/%d/%y", spec, lay)
+	case 'y':      return true, put_number(out, 2, (c.year % 100 + 100) % 100, spec, '0')
+	case 'Y':      return true, put_number(out, 1, c.year, spec, '0')
+	case 'z':
+		off := lay.zone.offset
+		if !put_text(out, "-" if off < 0 else "+", {}) {
+			return true, false
+		}
+		return true, put_number(out, 4, abs(off) / 3600 * 100 + abs(off) % 3600 / 60, Spec{pad = spec.pad, width = max(spec.width - 1, 0)}, '0')
+	case 'Z':      return true, put_text(out, lay.zone.name, spec, .Lower)
+	case:          return false, true
+	}
 }
 
 @(private = "file")
-put_text :: proc(out: ^[dynamic]u8, s: string, spec: Spec, flip := Flip.None) {
+put_composite :: proc(out: ^[dynamic]u8, format: string, spec: Spec, lay: ^Layout) -> bool {
+	inner := make([dynamic]u8, out.allocator)
+	defer delete(inner)
+	if !write_conversions(&inner, format, lay) {
+		return false
+	}
+	return put_text(out, string(inner[:]), spec)
+}
+
+@(private = "file")
+put_text :: proc(out: ^[dynamic]u8, s: string, spec: Spec, flip := Flip.None) -> bool {
 	if spec.pad != '-' && spec.width > len(s) {
 		for _ in len(s) ..< spec.width {
-			append(out, '0' if spec.pad == '0' else ' ')
+			if _, err := append(out, '0' if spec.pad == '0' else ' '); err != nil {
+				return false
+			}
 		}
 	}
 	up, down := spec.upper || (spec.flip && flip == .Upper), spec.flip && flip == .Lower
 	for b in transmute([]u8)s {
-		append(out, (b - 32) if (up && 'a' <= b && b <= 'z') else ((b + 32) if (down && 'A' <= b && b <= 'Z') else b))
+		if _, err := append(out, (b - 32) if (up && 'a' <= b && b <= 'z') else ((b + 32) if (down && 'A' <= b && b <= 'Z') else b)); err != nil {
+			return false
+		}
 	}
+	return true
 }
 
 @(private = "file")
-put_number :: proc(out: ^[dynamic]u8, digits: int, n: i64, spec: Spec, fill: u8) {
+put_number :: proc(out: ^[dynamic]u8, digits: int, n: i64, spec: Spec, fill: u8) -> bool {
 	buf: [24]u8
 	text := strconv.write_uint(buf[:], u64(abs(n)), 10)
 	pad := spec.pad if spec.pad != 0 else fill
@@ -184,15 +209,22 @@ put_number :: proc(out: ^[dynamic]u8, digits: int, n: i64, spec: Spec, fill: u8)
 	zeros := pad != '_' && pad != '-'
 	room := total - len(text) - int(n < 0)
 	if zeros && n < 0 {
-		append(out, '-')
+		if _, err := append(out, '-'); err != nil {
+			return false
+		}
 	}
 	for _ in 0 ..< max(room, 0) {
-		append(out, '0' if zeros else ' ')
+		if _, err := append(out, '0' if zeros else ' '); err != nil {
+			return false
+		}
 	}
 	if !zeros && n < 0 {
-		append(out, '-')
+		if _, err := append(out, '-'); err != nil {
+			return false
+		}
 	}
-	append(out, text)
+	_, err := append(out, text)
+	return err == nil
 }
 
 @(private = "file")

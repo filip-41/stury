@@ -277,3 +277,38 @@ infer_reads_documents_held_on_the_callers_frame :: proc(t: ^testing.T) {
 	defer rules.description_destroy(&d)
 	testing.expect(t, .Object in d.nodes[d.root].kinds, "the root of two objects is not an object")
 }
+
+@(test)
+infer_number_oom_propagates_to_inferred :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// A >512-byte non-canonical number (leading '+') forces heap allocation inside `rules.value_number_text`.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&b, '+')
+	for _ in 0 ..< 600 { strings.write_byte(&b, '9') }
+	big_num := strings.to_string(b)
+	nodes := [1]tape.Token{{kind = .Number, role = .Value, lo = 0, n = u32(len(big_num))}}
+	doc := tape.Document{src = transmute([]u8)big_num, nodes = nodes[:]}
+
+	saw_oom := false
+	for fail_at in 0 ..< 64 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		inf := schema.Inferred{ranges = true}
+		defer schema.inferred_destroy(&inf)
+		err := schema.infer_document(&inf, &doc, allocator = fa)
+		if err == .Out_Of_Memory {
+			saw_oom = true
+			d, derr := schema.inferred(&inf)
+			if derr == nil { rules.description_destroy(&d) }
+			testing.expect_value(t, derr, runtime.Allocator_Error.Out_Of_Memory)
+		} else {
+			testing.expect_value(t, err, runtime.Allocator_Error.None)
+			d, derr := schema.inferred(&inf)
+			testing.expect_value(t, derr, runtime.Allocator_Error.None)
+			defer rules.description_destroy(&d)
+			testing.expect(t, .Integer in d.nodes[d.root].kinds)
+			break
+		}
+	}
+	testing.expect(t, saw_oom, "expected at least one OOM during long-number inference")
+}

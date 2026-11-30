@@ -587,3 +587,33 @@ odin_joined_object_is_linear :: proc(t: ^testing.T) {
 	if !counted { return }
 	testing.expectf(t, f64(large) < 2.6 * f64(small), "%d instructions for 2000 members, %d for 4000", small, large)
 }
+
+@(test)
+write_odin_oom_no_hang_or_panic :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := schema_of(t, `{
+		"$defs": {
+			"a0": {"anyOf": [{"not": {"$ref": "#/$defs/a1"}}, {"$ref": "#/$defs/a1"}]},
+			"a1": {"type": ["string", "null"]}
+		},
+		"allOf": [
+			{"type": "object", "properties": {"a": {"$ref": "#/$defs/a0"}, "b": {"type": "string"}}},
+			{"type": "object", "properties": {"b": {"maxLength": 10}, "c": {"enum": ["x", "y"]}}}
+		]
+	}`)
+	if c == nil { return }
+	defer schema.destroy(c)
+
+	for fail_at in 0 ..< 200 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		src, err := model.write_odin(c.description, "oom_pkg", allocator = fa)
+		if err == nil {
+			delete(src, fa)
+			break
+		}
+		_, is_oom := err.(runtime.Allocator_Error)
+		testing.expectf(t, is_oom, "fail_at=%d expected Out_Of_Memory, got %v", fail_at, err)
+		model.error_destroy(err, fa)
+	}
+}

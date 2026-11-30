@@ -980,3 +980,57 @@ splice_order_does_not_change_the_result :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(got_rew), len(want_rew))
 	}
 }
+
+@(private = "file")
+fold_attr_name_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
+	if tok.spelling & tape.SPELLING_DECODE == 0 {
+		return mm_decode(src, tok, buf, ext)
+	}
+	n := int(tok.n)
+	if len(buf) < n {
+		return "", false
+	}
+	for b, i in src[tok.lo:][:n] {
+		buf[i] = b + ('a' - 'A') if b >= 'A' && b <= 'Z' else b
+	}
+	return string(buf[:n]), true
+}
+
+// An attribute whose name requires decoding (`.Name_Decodes`, e.g. HTML ASCII case-folding) must go through the
+// decode path during `materialize_subtree` rather than copying raw uppercase bytes verbatim and stripping the mark.
+@(test)
+materialize_decodes_name_decodes_attribute :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+	fold_fmt := MOCK_HTML_FMT
+	fold_fmt.decode = fold_attr_name_decode
+
+	doc, derr := mm_build(transmute([]u8)string(`<div ID="main">hi</div>`), true, alloc)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_document(&doc)
+	doc.format = &fold_fmt
+	testing.expect(t, len(doc.facts) == 1 && doc.facts[0].kind == .Attribute)
+	doc.facts[0].marks = {.Name_Decodes}
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+	defer edit.destroy(&ov)
+	rh, rerr := edit.ensure_root(&ov)
+	testing.expect_value(t, rerr, nil)
+
+	mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {flags = {.Attributes}}, alloc)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy_document(&mat)
+
+	found := false
+	for f in mat.facts {
+		if f.kind == .Attribute {
+			kt, vt := tape.attribute(&mat, f)
+			testing.expect_value(t, f.marks, tape.Fact_Marks{})
+			testing.expect_value(t, string(tape.span_bytes(&mat, kt.lo, kt.n)), "id")
+			testing.expect_value(t, string(tape.span_bytes(&mat, vt.lo, vt.n)), "main")
+			found = true
+		}
+	}
+	testing.expect(t, found)
+}

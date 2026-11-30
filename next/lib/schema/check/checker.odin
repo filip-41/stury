@@ -261,10 +261,7 @@ REGEX_STACK_ROOM :: 2048
 
 @(private)
 run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
-	if !ready_automaton(h.plan, re, h.scratch) {
-		h.fatal = .No_Memory
-		return false, false
-	}
+	ready_automaton(h.plan, re)
 	room: [REGEX_STACK_ROOM]u8 = ---
 	sa: regex.Spill_Arena = ---
 	regex.spill_arena_init(&sa, room[:], h.scratch)
@@ -290,10 +287,7 @@ run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: r
 	sa: regex.Spill_Arena = ---
 	sc: regex.Scratch
 	if l.pattern != nil {
-		if !ready_automaton(h.plan, l.pattern, h.scratch) {
-			h.fatal = .No_Memory
-			return {}, false
-		}
+		ready_automaton(h.plan, l.pattern)
 		regex.spill_arena_init(&sa, room[:], h.scratch)
 		merr: regex.Error
 		sc, merr = regex.scratch_make(regex.spill_allocator(&sa))
@@ -310,6 +304,10 @@ run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: r
 	if sc_ptr != nil { charge_steps(h, sc.spent) }
 	if rerr.kind != .None {
 		h.fatal = .Exceeded if rerr.kind == .Steps else .No_Memory
+		return {}, false
+	}
+	if .No_Memory in sf {
+		h.fatal = .No_Memory
 		return {}, false
 	}
 	return sf, true
@@ -519,7 +517,7 @@ refusing_withheld :: proc "contextless" (h: ^Refusing_Checker, t: tape.Token) ->
 }
 
 @(private)
-checker_step ::proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
+checker_step :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.budget.nodes > 0 && t.kind != .End {
 		h.nodes_seen += 1
 		if h.nodes_seen > u64(h.budget.nodes) {
@@ -1900,7 +1898,7 @@ verdict_key :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec
 
 @(private)
 verdict_memo_start :: proc(h: ^Checker, memo: ^Verdict_Memo, budget: tape.Budget) {
-	if budget.steps == 0 && budget.nodes == 0 && budget.memory == 0 { h.verdicts = memo }
+	if budget.steps == 0 && budget.nodes == 0 && budget.memory == 0 && budget.depth == 0 { h.verdicts = memo }
 }
 
 @(private)
@@ -2202,8 +2200,13 @@ walk_document_node :: proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Nod
 						if h.fatal != .None { return true, false }
 						fo = factored_at(h, fo_idx)
 						if fo.active_member != nil && len(fo.active_member.leaves) > 0 {
-							cnt_i, _, _ := tape.length(r, node, h.scratch)
+							cnt_i, _, lerr := tape.length(r, node, h.scratch)
+							if lerr != nil {
+								h.fatal = .No_Memory
+								return true, false
+							}
 							finish_choice_leaf_counts(h, fo, n.kind == .Object, u64(max(cnt_i, 0)), n.lo)
+							if h.fatal != .None { return true, false }
 						}
 						if !passed && fo.active_member != nil && fo.active_choice >= 0 {
 							fo.failed |= fo.active_member.choices[fo.active_choice].parts
@@ -2373,7 +2376,7 @@ check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^P
 	if doc.partial != nil {
 		return {valid = false, err = {kind = .Unsupported, keyword = "partial"}}
 	}
-	if len(doc.nodes) == 0 || node == tape.NO_NODE || int(node) >= len(doc.nodes) {
+	if len(doc.nodes) == 0 || node == tape.NO_NODE || u64(node) >= u64(len(doc.nodes)) {
 		return {valid = false, err = {kind = .Walk}}
 	}
 
@@ -2581,6 +2584,8 @@ probe_repeats :: #force_no_inline proc(
 	$walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 ) -> tape.Error {
 	h := checker_ptr(hh)
+	saved_nodes, saved_budget := h.nodes_seen, h.budget.nodes
+	h.budget.nodes = 0
 	keys_room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 	probe: Repeat_Probe
 	hook.open_keys_init(&probe.keys, keys_room[:], src, h.format, scratch, ctx)
@@ -2590,6 +2595,7 @@ probe_repeats :: #force_no_inline proc(
 	hook.open_keys_finish(&probe.keys)
 	h.need_reread = probe.keys.repeat != hook.NO_REPEAT || probe.keys.refused != nil || probe.reached < h.sp
 	hook.open_keys_destroy(&probe.keys)
+	h.nodes_seen, h.budget.nodes = saved_nodes, saved_budget
 	h.repeat_probe, h.capture_depth, h.direct = nil, 0, h.budget.nodes == 0
 	return err
 }

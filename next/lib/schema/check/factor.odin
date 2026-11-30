@@ -10,6 +10,7 @@ import "base:runtime"
 import "core:slice"
 import "core:strings"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -1203,7 +1204,11 @@ build_factor_member :: proc(fb: ^Factor_Build, name: string, pat_mask: u8, unnam
 			add_kw := "unevaluatedProperties" if pt.add_uneval else "additionalProperties"
 			if pt.add_false {
 				fm.refuse |= bit
-				add_site := make([]tape.Step, 1, fb.arena)
+				add_site, aerr := make([]tape.Step, 1, fb.arena)
+				if aerr != nil {
+					refuse_plan(fb.b, .No_Memory)
+					return nil, false
+				}
 				add_site[0] = tape.Name(add_kw)
 				fb_append(fb, &refuse_sites, Member_Site{parts = bit, site = add_site})
 			} else if pt.add_node != rules.NONE {
@@ -2104,22 +2109,35 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 					lookup_text, lookup_owned = nt, nown
 				}
 			} else if t.kind == .Plain {
+				str_parts := u64(0)
 				if idx, found := rules.enum_find(tbl.keys, .String, text, h.scratch); found {
-					matched_parts = tbl.parts[idx]
-					fo.failed |= tbl.all & ~matched_parts
+					str_parts = tbl.parts[idx]
+				}
+				tk, lookup_text = infer_plain_scalar_kind(text)
+				if tk == .String {
+					matched_parts = str_parts
 					valid_scalar = false
-				} else {
-					tk, lookup_text = infer_plain_scalar_kind(text)
+				} else if str_parts != 0 {
+					// A leaf that accepts the inferred plain kind resolves `text` as `tk`, not `.String`,
+					// matching `resolve_plain_token`.
+					for tfl in fm.table_leaves {
+						if (tfl.parts & str_parts) == 0 { continue }
+						pl := h.plan.leaves[tfl.leaf - 1].plain
+						prefers_inferred :=
+							(tk == .Null && .Null in pl) ||
+							((tk == .True || tk == .False) && .Bool in pl) ||
+							(tk == .Number && (.Number in pl || .Integer in pl))
+						if prefers_inferred { str_parts &~= tfl.parts }
+					}
+					matched_parts = str_parts
 				}
 			}
 			if valid_scalar {
 				if idx, found := rules.enum_find(tbl.keys, tk, lookup_text, h.scratch); found {
-					matched_parts = tbl.parts[idx]
-					fo.failed |= tbl.all & ~matched_parts
-				} else {
-					fo.failed |= tbl.all
+					matched_parts |= tbl.parts[idx]
 				}
 			}
+			fo.failed |= tbl.all & ~matched_parts
 			if lookup_owned { delete(lookup_text, h.scratch) }
 		}
 		bad_tbl := tbl.all & ~matched_parts
@@ -2207,7 +2225,7 @@ infer_plain_scalar_kind :: proc "contextless" (text: string) -> (tape.Kind, stri
 	if len(text) == 0 || text == "null" { return .Null, "" }
 	if text == "true" { return .True, "" }
 	if text == "false" { return .False, "" }
-	if rules.valid_decimal_text(text) { return .Number, text }
+	if _, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); ok { return .Number, text }
 	return .String, text
 }
 

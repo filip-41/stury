@@ -114,7 +114,7 @@ Leaf :: struct {
 
 ### The plan
 
-`compile` gives an immutable `Plan` that any number of threads can share. Its records are exactly `hook.EXPECTED_STRIDE` (48) bytes, so an `.Expects` walk matches member keys in schema order against the plan directly and calls the hook only on a mismatch or a leaf. Hot flags sit in the record. Object blocks (member hash table, bloom mask over the names, required members) and applicator links sit in cold side tables that only the records that need them reach.
+`compile` gives a `Plan` that any number of threads can share: its records and tables are immutable after compile, while compiled regex automata build lazily on first match under the plan's mutex using the plan's allocator. Its records are exactly `hook.EXPECTED_STRIDE` (48) bytes, so an `.Expects` walk matches member keys in schema order against the plan directly and calls the hook only on a mismatch or a leaf. Hot flags sit in the record. Object blocks (member hash table, bloom mask over the names, required members) and applicator links sit in cold side tables that only the records that need them reach.
 
 Compiling goes in three steps:
 
@@ -196,7 +196,7 @@ Without a sink, a load stops at its first failure. With one, it collects every f
 
 ### Migrations and generated code
 
-A versioned model reads a document's version under the load's duplicate policy, refusing a repeated version under `.Group`. It runs each step from that version to the target, and validates the source and target against their registered schemas. The plan is validated once per change, in one linear pass. `write_odin` writes Odin types and a `register` proc from a description. Rules a tag cannot hold become a fragment registered as a token literal, which `register_fragment` rebuilds as a schema document. An allocation that fails while writing gives `.Out_Of_Memory`.
+A versioned model reads a document's version under the load's duplicate policy, refusing a repeated version under `.Group` or `.Refuse`, and refuses partial documents. It runs each step from that version to the target, and validates the source and target against their registered schemas. The plan is validated once per change, in one linear pass. `write_odin` writes Odin types and a `register` proc from a description. Rules a tag cannot hold become a fragment registered as a token literal, which `register_fragment` rebuilds as a schema document. An allocation that fails while writing gives `.Out_Of_Memory`.
 
 ---
 

@@ -8,7 +8,6 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -174,8 +173,25 @@ jq_double :: proc(buf: []u8, f: f64) -> string {
 		buf[n] = '0'
 		return string(buf[:n + 1])
 	}
+	ebuf: [32]u8
+	s := strconv.write_float(ebuf[:], x, 'e', -1, 64, {})
 	digits: [17]u8
-	count, point := spell.shortest_digits(x, &digits)
+	count, e_idx := 0, 0
+	for c, k in transmute([]u8)s {
+		if c == 'e' {
+			e_idx = k
+			break
+		}
+		if c != '.' {
+			digits[count] = c
+			count += 1
+		}
+	}
+	exp, _ := strconv.parse_int(s[e_idx + 1:], 10)
+	for count > 1 && digits[count - 1] == '0' {
+		count -= 1
+	}
+	point := exp + 1
 	if point <= -4 || point > count + 15 {
 		buf[n] = digits[0]
 		n += 1

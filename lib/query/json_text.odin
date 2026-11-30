@@ -35,7 +35,10 @@ write_json :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, opts: Json_Options = {
 		return write_scalar(h, out, v, opts)
 	}
 	pretty := opts.indent != 0 || opts.tab
-	stack := make([dynamic]Write_Frame, 0, 8, h.allocator)
+	stack, serr := make([dynamic]Write_Frame, 0, 8, heap_allocator(h))
+	if serr != nil {
+		return fail_memory(h)
+	}
 	defer {
 		for &f in stack {
 			drop_write_frame(h, &f)

@@ -64,6 +64,7 @@ compile_description :: proc(
 }
 
 table_meta_destroy :: proc(m: ^Table_Meta) {
+	if m == nil { return }
 	mem.dynamic_arena_destroy(&m.arena)
 	m^ = {}
 }

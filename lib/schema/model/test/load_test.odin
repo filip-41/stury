@@ -7,6 +7,7 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/model"
@@ -1341,4 +1342,191 @@ shared_model_is_thread_safe :: proc(t: ^testing.T) {
 	for w in workers {
 		testing.expect(t, w.ok)
 	}
+}
+
+@(test)
+failed_map_and_capture_map_loads_no_leak :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Entry :: struct {
+		name:  string,
+		count: i64,
+	}
+	With_Cap :: struct {
+		id:    string,
+		extra: map[string]Entry `stury:",unknown"`,
+	}
+
+	m_map, em := model.compile(nil, map[string]Entry)
+	defer model.destroy(&m_map)
+	testing.expect_value(t, em, nil)
+	m_cap, ec := model.compile(nil, With_Cap)
+	defer model.destroy(&m_cap)
+	testing.expect_value(t, ec, nil)
+
+	// Value failure with `sink == nil` (default) must free staged `kbuf`/`vbuf` from pending `.Map_Insert` frames.
+	{
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+
+		doc_map := built(t, `{"ok":{"name":"alice","count":1},"bad":{"name":"bob","count":"nope"}}`)
+		defer tape.destroy(&doc_map)
+		out_m: map[string]Entry
+		err := model.load_document(&m_map, &doc_map, &out_m, allocator = a)
+		testing.expect(t, err != nil)
+		model.error_destroy(err, a)
+		testing.expect_value(t, len(track.allocation_map), 0)
+
+		doc_cap := built(t, `{"id":"r1","ok":{"name":"alice","count":1},"bad":{"name":"bob","count":"nope"}}`)
+		defer tape.destroy(&doc_cap)
+		out_c: With_Cap
+		err2 := model.load_document(&m_cap, &doc_cap, &out_c, allocator = a)
+		testing.expect(t, err2 != nil)
+		model.error_destroy(err2, a)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+
+	// OOM sweep over map and capture-map loads must leave zero leaks at every `fail_at`.
+	doc_map := built(t, `{"k1":{"name":"alpha","count":1},"k2":{"name":"beta","count":2}}`)
+	defer tape.destroy(&doc_map)
+	for fail_at in 0 ..< 48 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		f := util.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		out_m: map[string]Entry
+		err := model.load_document(&m_map, &doc_map, &out_m, allocator = fa)
+		if err == nil { model.free_value(&out_m, type_info_of(map[string]Entry), fa) }
+		model.error_destroy(err, fa)
+		testing.expectf(t, len(track.allocation_map) == 0, "map OOM fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
+		if !f.failed { break }
+	}
+
+	doc_cap := built(t, `{"id":"root","k1":{"name":"alpha","count":1},"k2":{"name":"beta","count":2}}`)
+	defer tape.destroy(&doc_cap)
+	for fail_at in 0 ..< 48 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		f := util.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		out_c: With_Cap
+		err := model.load_document(&m_cap, &doc_cap, &out_c, allocator = fa)
+		if err == nil { model.free_value(&out_c, type_info_of(With_Cap), fa) }
+		model.error_destroy(err, fa)
+		testing.expectf(t, len(track.allocation_map) == 0, "capture OOM fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
+		if !f.failed { break }
+	}
+}
+
+@(private = "file")
+Rec_Attr_U :: union { ^Rec_Attr_U, Box }
+
+@(private = "file")
+Rec_Only_U :: union { ^Rec_Only_U, i64 }
+
+@(test)
+recursive_union_reads_attributes_no_overflow :: proc(t: ^testing.T) {
+	util.deadline(t)
+	u: Rec_Attr_U
+	err := load_attributes(t, nil, Rec_Attr_U, "7", &u)
+	defer model.free_value(&u, type_info_of(Rec_Attr_U), context.allocator)
+	testing.expect_value(t, err, nil)
+	b, is_b := u.(Box)
+	testing.expect(t, is_b && b.side == "7")
+
+	// Recursive union with no struct/map arm must also terminate without overflowing the stack.
+	u2: Rec_Only_U
+	err2 := load_attributes(t, nil, Rec_Only_U, "7", &u2)
+	defer model.error_destroy(err2)
+	testing.expect_value(t, err2, nil)
+	testing.expect(t, u2 == nil)
+}
+
+@(test)
+tag_union_epoch_number_time :: proc(t: ^testing.T) {
+	util.deadline(t)
+	When :: union { time.Time, string }
+	Holder :: struct { ts: When }
+	m, cerr := model.compile(nil, Holder)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	h: Holder
+	defer model.free_value(&h, type_info_of(Holder), context.allocator)
+	testing.expect_value(t, doc_load(&m, `{"ts":1700000000}`, &h), nil)
+	tm, is_tm := h.ts.(time.Time)
+	testing.expect(t, is_tm && tm._nsec == time.unix(1700000000, 0)._nsec)
+}
+
+@(test)
+merge_deep_nested_maybe_struct_iterative :: proc(t: ^testing.T) {
+	util.deadline(t)
+	L5 :: struct { val: string, keep: i64, set: model.Fields_Set }
+	L4 :: struct { child: Maybe(L5), keep: i64, set: model.Fields_Set }
+	L3 :: struct { child: Maybe(L4), keep: i64, set: model.Fields_Set }
+	L2 :: struct { child: Maybe(L3), keep: i64, set: model.Fields_Set }
+	L1 :: struct { child: Maybe(L2), keep: i64, set: model.Fields_Set }
+	Root :: struct { child: Maybe(L1), keep: i64, set: model.Fields_Set }
+
+	m, cerr := model.compile(nil, Root)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	existing := Root{
+		keep = 1,
+		child = L1{
+			keep = 2,
+			child = L2{
+				keep = 3,
+				child = L3{
+					keep = 4,
+					child = L4{
+						keep = 5,
+						child = L5{val = strings.clone("old"), keep = 6},
+					},
+				},
+			},
+		},
+	}
+	defer model.free_value(&existing, type_info_of(Root), context.allocator)
+
+	patch_doc := built(t, `{"child":{"child":{"child":{"child":{"child":{"val":"new"}}}}}}`)
+	defer tape.destroy(&patch_doc)
+	testing.expect_value(t, model.patch_document(&m, &existing, &patch_doc), nil)
+	l5 := existing.child.?.child.?.child.?.child.?.child.?
+	testing.expect_value(t, l5.val, "new")
+	testing.expect_value(t, l5.keep, 6)
+	testing.expect_value(t, existing.keep, 1)
+	testing.expect_value(t, existing.child.?.keep, 2)
+}
+
+@(test)
+load_small_value_zero_heap_scratch_spill :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Small :: struct {
+		name: string,
+		port: i64,
+		ok:   bool,
+	}
+	m, cerr := model.compile(nil, Small)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	doc := built(t, `{"name":"svc","port":8080,"ok":true}`)
+	defer tape.destroy(&doc)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	scr := mem.tracking_allocator(&track)
+
+	out: Small
+	defer model.free_value(&out, type_info_of(Small), context.allocator)
+	testing.expect_value(t, model.load_document(&m, &doc, &out, opts = {scratch = scr}), nil)
+	testing.expect_value(t, out.name, "svc")
+	testing.expect_value(t, out.port, 8080)
+	testing.expect_value(t, track.total_allocation_count, 0)
 }

@@ -174,8 +174,8 @@ loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool 
 		if order[root] != 0 { continue }
 		visited += 1
 		order[root], low[root], open[root] = visited, visited, true
-		append(&members, root)
-		append(&calls, Visit{root, starts[root]})
+		if _, merr := append(&members, root); merr != nil { return nil }
+		if _, cerr := append(&calls, Visit{root, starts[root]}); cerr != nil { return nil }
 		for len(calls) > 0 {
 			top := &calls[len(calls) - 1]
 			v := top.node
@@ -188,15 +188,15 @@ loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool 
 				case order[w] == 0:
 					visited += 1
 					order[w], low[w], open[w] = visited, visited, true
-					append(&members, w)
-					append(&calls, Visit{w, starts[w]})
+					if _, merr := append(&members, w); merr != nil { return nil }
+					if _, cerr := append(&calls, Visit{w, starts[w]}); cerr != nil { return nil }
 				case open[w]: low[v] = min(low[v], order[w])
 				}
 				continue
 			}
 			if low[v] == order[v] {
 				size := 0
-				for from := len(members) - 1; ; from -= 1 { size += 1; if members[from] == v { break } }
+				for from := len(members) - 1; from >= 0; from -= 1 { size += 1; if members[from] == v { break } }
 				for len(members) > 0 {
 					w := pop(&members)
 					open[w] = false
@@ -370,7 +370,10 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 		fail_memory(r, {}, "$ref")
 		return 0, false
 	}
-	append(&r.sources, doc)
+	if _, serr := append(&r.sources, doc); serr != nil {
+		fail_memory(r, {}, "$ref")
+		return 0, false
+	}
 	idx := len(r.sources) - 1
 	r.loaded[uri] = idx
 	return idx, true
@@ -443,11 +446,12 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	for m in META {
 		if d, is_draft := m.draft.?; is_draft && m.uri == named { return d, ALL_VOCABS, "" }
 	}
+	if depth > 4 {
+		return {}, {}, "chains $schema through more than four meta-schemas"
+	}
 	source, at, found := 0, tape.ROOT, false
 	if sc, embedded := r.resources[named]; embedded {
 		source, at, found = int(sc.source), sc.root, true
-	} else if depth > 4 {
-		return {}, {}, "chains $schema through more than four meta-schemas"
 	} else {
 		source, found = load(r, named)
 	}

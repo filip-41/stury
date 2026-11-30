@@ -104,7 +104,7 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 	stack, child_buf := &inf.stack, &inf.children
 	clear(stack)
 
-	append(stack, Infer_Work{p = inf.root, node = v.node})
+	if !inf_push(inf, stack, Infer_Work{p = inf.root, node = v.node}) { return .Out_Of_Memory }
 	text_buf: [512]u8 = ---
 
 	for len(stack) > 0 && !inf.failed {
@@ -134,6 +134,8 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 
 @(require_results)
 inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Description, runtime.Allocator_Error) {
+	if inf != nil && inf.refused { return {}, .Invalid_Argument }
+	if inf != nil && inf.failed { return {}, .Out_Of_Memory }
 	d := rules.Description {
 		nodes     = make([dynamic]rules.Node, allocator),
 		arrays    = make([dynamic]rules.Array, allocator),
@@ -396,6 +398,10 @@ infer_number :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, v: rules
 	if ok {
 		whole = rules.integral(rules.decimal_of(txt))
 	} else {
+		noted := Noted{backing = inf.allocator}
+		txt2, owned2, ok2 := rules.value_number_text(v, text_buf, {noted_proc, &noted})
+		if owned2 { delete(txt2, inf.allocator) }
+		if !ok2 && noted.refused { inf.failed = true; return }
 		p.unranged = true
 	}
 	p.kinds += {.Integer if whole else .Number}
@@ -569,7 +575,10 @@ make_collected_node :: proc(d: ^rules.Description, item: rules.Node_Index, alone
 	arms := make([]rules.Node_Index, 2, d.allocator) or_return
 	arms[0], arms[1] = item, at
 	wrapper := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms}) or_return
+	if _, aerr := append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms}); aerr != nil {
+		delete(arms, d.allocator)
+		return 0, aerr
+	}
 	return wrapper, nil
 }
 

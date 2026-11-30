@@ -682,3 +682,46 @@ every_fact_kind_round_trips :: proc(t: ^testing.T) {
 		testing.expect_value(t, write.tree_end(&tw), EVERY)
 	}
 }
+
+// Objects with more than 64 members spill `dup_table` past its inline `room` into `spill` and propagate OOM cleanly.
+@(test)
+builder_dups_spills_past_inline_room_and_handles_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< 79 {
+		fmt.sbprintf(&sb, `"k%d":%d,`, i, i)
+	}
+	strings.write_string(&sb, `"k0":999}`)
+	src := strings.to_string(sb)
+
+	for tc in ([?]struct {
+		dups: tape.Duplicates,
+		want: string,
+	}{
+		{.First, "0"},
+		{.Last, "999"},
+	}) {
+		doc, err := mock_build_doc(src, {dups = tc.dups})
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+		val, p := tape.member({&doc, nil}, tape.ROOT, "k0")
+		testing.expect_value(t, p, tape.Presence.Found)
+		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[val].lo, doc.nodes[val].n)), tc.want)
+	}
+
+	_, rerr := mock_build_doc(src, {dups = .Refuse})
+	fault, is_fault := rerr.(tape.Fault)
+	testing.expect(t, is_fault && fault.kind == .Duplicate_Key)
+
+	// Force `dup_table` spill OOM via `nil_allocator` on a caller-backed document.
+	doc, err := mock_build_doc(src, {dups = .All})
+	testing.expect_value(t, err, nil)
+	owned_alloc := doc.allocator
+	owned_nodes := doc.nodes
+	doc.allocator = runtime.nil_allocator()
+	oom := build.builder_dups(&doc, .Last, nil)
+	testing.expect_value(t, oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	delete(owned_nodes, owned_alloc)
+}

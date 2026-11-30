@@ -284,4 +284,21 @@ test_check_regressions :: proc(t: ^testing.T) {
 		expect_row(t, c, `{"val": 5}`, true)
 		expect_row(t, c, `{"val": -1}`, false)
 	}
+
+	// MySQL strings preceded by an identifier ending in `E` (`LIKE'a\%'`, `LIKE'a\01'`, `ELSE'a\0b'`) still use
+	// MySQL backslash escapes rather than PG `E'...'`, and `N'a\'b'` respects MySQL backslash escapes.
+	{
+		c := must_compile(t, "CREATE TABLE `mysql_esc` (\n"+
+			"  `a` TEXT NOT NULL CHECK (`a` LIKE'a\\%' ESCAPE '\\\\'),\n"+
+			"  `b` TEXT NOT NULL CHECK (`b` LIKE'a\\01'),\n"+
+			"  `c` TEXT NOT NULL CHECK (`c` = N'a\\'b')\n"+
+			");")
+		defer destroy(c)
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u00001\", \"c\": \"a'b\"}", true)
+		// If `LIKE'a\%'` were misread as PG `E'a\%'`, `"a%"` would treat `%` as wildcard and wrongly admit `"ax"`.
+		expect_row(t, c, "{\"a\": \"ax\", \"b\": \"a\\u00001\", \"c\": \"a'b\"}", false)
+		// If `LIKE'a\01'` were misread as PG octal `E'a\01'`, `\01` would decode to U+0001 instead of NUL + `'1'`.
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u0001\", \"c\": \"a'b\"}", false)
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u00001\", \"c\": \"wrong\"}", false)
+	}
 }

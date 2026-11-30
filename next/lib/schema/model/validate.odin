@@ -27,12 +27,17 @@ Omit_Pred :: proc(ctx: rawptr, si: ^Struct_Info, fi: int, struct_ptr: rawptr) ->
 @(private)
 Omit_Hook :: struct { fn: Omit_Pred, ctx: rawptr }
 
+// `validate_inner` stays within its own 4 KiB inline stack room (matching `Walk_Frame` stack depth without
+// forcing an extra stack probe per call) while `w.vals` keeps a 16 KiB reusable arena block.
+@(private = "file")
+VALIDATE_SCRATCH_ROOM :: 4 << 10
+
 @(private)
 validate_inner :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sink: ^Sink, opts: Load_Opts, omit: ^Omit_Hook, allocator: runtime.Allocator) -> Error {
 	policy, ok := resolve_dups(opts.dups, nil)
 	if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
-	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---; regex.spill_arena_init(&spill, room[:], sc.scratch)
+	room: [VALIDATE_SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---; regex.spill_arena_init(&spill, room[:], sc.scratch)
 	scratch := regex.spill_allocator(&spill)
 	from := len(sink.entries) if sink != nil else 0
 

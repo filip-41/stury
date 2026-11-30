@@ -50,11 +50,29 @@ Dup_Slot :: struct {
 // in `spill`.
 @(private)
 dup_table :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
+	if members < 0 || members > len(room) / 4 || len(room) < 8 {
+		return dup_table_spill(room, spill, members)
+	}
 	size := 8
 	for size < 2 * members {
 		size *= 2
 	}
+	table = room[:size]
+	for &s in table {
+		s = {}
+	}
+	return table, nil
+}
 
+@(private = "file")
+dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
+	if members < 0 || members > max(int) / 4 {
+		return nil, .Out_Of_Memory
+	}
+	size := 8
+	for size < 2 * members {
+		size *= 2
+	}
 	if size <= len(room) {
 		table = room[:size]
 	} else {

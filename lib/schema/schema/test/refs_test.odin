@@ -287,3 +287,26 @@ json_pointer_fragments_decode_escapes_and_refuse_bad_ones :: proc(t: ^testing.T)
 		schema.error_destroy(&e)
 	}
 }
+
+@(test)
+dialect_embedded_cycle_fails_cleanly :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Embedded `$id` + relative `$schema` cycle through `r.resources` must hit the depth limit instead of overflowing the stack.
+	src := `{
+		"$id": "https://example.com/a",
+		"$defs": {
+			"sub": {
+				"$id": "https://example.com/sub/a",
+				"$schema": "a"
+			},
+			"trigger": {
+				"$id": "https://example.com/trigger",
+				"$schema": "https://example.com/sub/a"
+			}
+		}
+	}`
+	err := compile_error(src)
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Schema)
+	testing.expect(t, strings.contains(err.message, "more than four"), "expected depth-limit refusal message")
+}

@@ -1,4 +1,5 @@
-// Immutable, thread-safe compiled schema check plan (`Plan`) and its compiler (`compile`).
+// Thread-safe compiled schema check plan (`Plan`, read-only except for its mutex-guarded lazy regex automaton cache)
+// and its compiler (`compile`).
 package check
 
 import "base:intrinsics"
@@ -118,7 +119,8 @@ Requires :: struct {
 	keyword: string,
 }
 
-// An immutable, self-contained, thread-safe compiled schema check plan.
+// A self-contained, thread-safe compiled schema check plan. Read-only after `compile` except for the mutex-guarded
+// lazy regex automaton cache in `arena`.
 Plan :: struct {
 	records:     []Record,
 	solo:        []Record, // 2 records per record: `[copy, End{NO_KEY}]`
@@ -135,18 +137,19 @@ Plan :: struct {
 }
 
 // Builds `re`'s automaton into the plan's arena on its first search, once per plan whatever the threads checking
-// with it, under `p.automata`. The build's working memory comes from `scratch`. A thread that reads
-// `automaton_tried` set reads the automaton whole. False when an allocation failed.
+// with it, under `p.automata`. Working memory comes from `p.allocator` and is freed before returning so a caller's
+// tight scratch budget never aborts or leaks into `p.arena`. On `p.allocator` failure `re.dfa` stays nil (running
+// the compiled NFA) and `automaton_tried` is still marked so repeated checks never leak into `p.arena`.
 @(private)
-ready_automaton :: proc(p: ^Plan, re: ^regex.Regex, scratch: runtime.Allocator) -> bool {
-	if intrinsics.atomic_load_explicit(&re.automaton_tried, .Acquire) { return true }
+ready_automaton :: proc(p: ^Plan, re: ^regex.Regex) {
+	if intrinsics.atomic_load_explicit(&re.automaton_tried, .Acquire) { return }
 	sync.mutex_guard(&p.automata)
-	if re.automaton_tried { return true }
+	if re.automaton_tried { return }
 	built := re^
-	if !regex.build_automaton(&built, mem.dynamic_arena_allocator(&p.arena), scratch) { return false }
-	re.dfa = built.dfa
+	if regex.build_automaton(&built, mem.dynamic_arena_allocator(&p.arena), p.allocator) {
+		re.dfa = built.dfa
+	}
 	intrinsics.atomic_store_explicit(&re.automaton_tried, true, .Release)
-	return true
 }
 
 plan_destroy :: proc(p: ^Plan) {
@@ -214,11 +217,13 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		inline = make(map[i32]Inline_Pattern, 8, tables),
 		programs = make(rules.Programs, 16, tables),
 		unevaluated = make(map[[2]i32]bool, 8, tables),
-		nothing = make(map[rules.Node_Index]Nothing, max(32, hint / 2), tables),
+		nothing = make(map[[2]i32]Nothing, max(32, hint / 2), tables),
 		closure_sets = make(map[rules.Node_Index]Static_Set, 16, tables),
 		factors = make([dynamic]^Factor, tables),
 		overflowing = make(map[[2]i32]bool, 8, tables),
 		fills = make([dynamic]Fill, tables),
+		nothing_stack = make([dynamic]Nothing_Frame, tables),
+		eval_queue = make([dynamic]Eval_Work, tables),
 	}
 
 	defer factor_lists_destroy(&b.factor_lists)
@@ -339,15 +344,17 @@ Builder :: struct {
 	inline:       map[i32]Inline_Pattern,
 	programs:     rules.Programs,
 	unevaluated:  map[[2]i32]bool,
-	nothing:      map[rules.Node_Index]Nothing,
+	nothing:      map[[2]i32]Nothing,
 	closure_sets: map[rules.Node_Index]Static_Set,
 	factors:      [dynamic]^Factor,
 	overflowing:  map[[2]i32]bool, // (node, scope) whose object factor gathers past `MAX_FACTOR_PARTS`
 	factor_lists: Factor_Build,
 	member:       runtime.Allocator, // the lists of the factor member being built, reset before the next one
 	member_arena: ^mem.Dynamic_Arena,
-	fills:        [dynamic]Fill,
-	nest:         int,
+	fills:         [dynamic]Fill,
+	nothing_stack: [dynamic]Nothing_Frame,
+	eval_queue:    [dynamic]Eval_Work,
+	nest:          int,
 	merged:       int, // members held by the objects `conjoin_objects` made
 	err:          Compile_Error,
 }

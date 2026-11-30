@@ -1,5 +1,6 @@
 package query_test
 
+import "base:runtime"
 import "core:math"
 import "core:reflect"
 import "core:strings"
@@ -417,4 +418,52 @@ searching_an_empty_array_finds_the_slot_before_everything :: proc(t: ^testing.T)
 	at, s := query.search_sorted(h, empty, query.int_value(1))
 	testing.expect_value(t, s, query.Status.Ok)
 	testing.expect_value(t, at, -1)
+}
+
+@(test)
+strftime_fails_with_memory_error_under_budget_and_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Tight memory budget fails with .Memory rather than silently truncating output.
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	h.limit = h.used + 16
+	v, s := query.format_time(h, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
+	testing.expect_value(t, s, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	query.release(h, v)
+	h.limit = 0
+
+	// Sweep every allocation failure point in format_time.
+	State :: struct {
+		leaked: int,
+		wrong:  int,
+	}
+	run_fmt :: proc(data: rawptr, alloc: runtime.Allocator) {
+		st := (^State)(data)
+		hh: query.Heap
+		query.heap_init(&hh, alloc)
+		defer query.heap_destroy(&hh)
+		out, fs := query.format_time(&hh, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
+		if fs != .Ok {
+			if hh.err.kind != .Memory {
+				st.wrong += 1
+			}
+			query.clear_error(&hh)
+		} else {
+			if query.text_of(out) != "Thu Mar  5 23:51:47 2015 2015-03-05 23:51:47 +0000" {
+				st.wrong += 1
+			}
+			query.release(&hh, out)
+		}
+		st.leaked += int(query.heap_live(&hh))
+	}
+	st: State
+	sweep := util.sweep_failures(run_fmt, &st)
+	testing.expect(t, sweep.runs > 2)
+	testing.expect_value(t, sweep.bad, 0)
+	testing.expect_value(t, st.wrong, 0)
+	testing.expect_value(t, st.leaked, 0)
 }

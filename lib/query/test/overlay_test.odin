@@ -516,7 +516,13 @@ set_path_out_of_memory_sweep_gives_back_every_block :: proc(t: ^testing.T) {
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 
-		for path_text, i in ([]string{`["c","d","e"]`, `["b",1]`, `["a",{"fact":"comment"}]`, `["a","x"]`}) {
+		for path_text, i in ([]string{
+			`["c","d","e"]`,
+			`["b",1]`,
+			`["a",{"fact":"comment"}]`,
+			`["a","x"]`,
+			`["k0","k1","k2","k3","k4","k5","k6","k7","k8","k9","k10","k11","k12","k13","k14","k15","k16","k17","k18","k19"]`,
+		}) {
 			doc, err := build_text(`{"a": 1, "b": [10, 20], "c": {"n": "ok"}}`, allocator = alloc)
 			if err != nil {
 				return
@@ -589,4 +595,85 @@ document_and_overlay_values_leave_a_refused_document_to_the_caller :: proc(t: ^t
 	sweep := util.sweep_failures(run, nil)
 	testing.expect(t, sweep.runs > 10)
 	testing.expect_value(t, sweep.bad, 0)
+}
+
+@(test)
+reconcile_overlay_with_escaped_doc_keys_and_overlay_keys :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Reconcile against a parsed document whose keys need unescaping (cursor yields rc == 1 key values).
+	doc, err := build_text(`{"a\nb": 1, "k\"1": 2, "drop\tme": 3, "nested": {"x\ny": 10, "z\\w": 20}}`, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	want_doc := read_text(t, h, `{"k\"1": 20, "add\nkey": 4, "a\nb": 1, "nested": {"z\\w": 20, "x\ny": 11}}`)
+	defer query.release(h, want_doc)
+	testing.expect_value(t, query.reconcile_overlay(h, ov, want_doc), edit.Error(nil))
+	testing.expect_value(t, as_json(h, root), `{"k\"1":20,"add\nkey":4,"a\nb":1,"nested":{"z\\w":20,"x\ny":11}}`)
+
+	// Reconcile against another overlay value with inserted/reordered escaped keys.
+	ov2_doc, err2 := build_text(`{"a\nb": 99, "k\"1": 20}`, allocator = h.allocator)
+	testing.expect(t, err2 == nil)
+	ov2_root, ov2, st2 := query.overlay_from_doc(h, ov2_doc, doc_owned = true)
+	testing.expect_value(t, st2, query.Status.Ok)
+	defer query.release(h, ov2_root)
+	ov2_root_h, herr := edit.ensure_root(ov2)
+	testing.expect_value(t, herr, edit.Error(nil))
+	_, serr := edit.set_member(ov2, ov2_root_h, "fresh\noverlay", edit.val_int(7))
+	testing.expect_value(t, serr, edit.Error(nil))
+
+	testing.expect_value(t, query.reconcile_overlay(h, ov, ov2_root), edit.Error(nil))
+	testing.expect_value(t, as_json(h, root), `{"a\nb":99,"k\"1":20,"fresh\noverlay":7}`)
+}
+
+@(test)
+reconcile_overlay_out_of_memory_sweep_gives_back_every_block :: proc(t: ^testing.T) {
+	util.deadline(t)
+	run_checked :: proc(data: rawptr, alloc: runtime.Allocator) {
+		leaked := (^int)(data)
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+		{
+			base_doc, berr := build_text(`{"a\nb": 1, "b": [1, 2, 3], "c": {"x": 1, "y": 2}, "drop": 9}`, allocator = alloc)
+			if berr != nil {
+				return
+			}
+			root, ov, st := query.overlay_from_doc(&h, base_doc, doc_owned = true)
+			if st != .Ok {
+				tape.destroy(&base_doc)
+				query.clear_error(&h)
+				return
+			}
+			defer query.release(&h, root)
+
+			want_doc, werr := build_text(`{"c": {"y": 2, "x": 10}, "z\tnew": 5, "b": [1, 4], "a\nb": 1}`, allocator = alloc)
+			if werr != nil {
+				return
+			}
+			want, ws := query.document_value(&h, want_doc, true)
+			if ws != .Ok {
+				tape.destroy(&want_doc)
+				query.clear_error(&h)
+				return
+			}
+			defer query.release(&h, want)
+
+			if rerr := query.reconcile_overlay(&h, ov, want); rerr != nil {
+				query.clear_error(&h)
+			}
+		}
+		leaked^ += int(query.heap_live(&h))
+	}
+	leaked: int
+	sweep := util.sweep_failures(run_checked, &leaked)
+	testing.expect(t, sweep.runs > 20)
+	testing.expect_value(t, sweep.bad, 0)
+	testing.expect_value(t, leaked, 0)
 }

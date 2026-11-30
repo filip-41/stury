@@ -8,6 +8,7 @@ import "core:testing"
 
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:test/util"
 import "stury:test/mock"
 
@@ -567,4 +568,137 @@ test_array_const_beyond_factor_limit :: proc(t: ^testing.T) {
 	expect_check(t, &plan, same, true)
 	expect_check(t, &plan, fmt.tprintf("[%s,0]", strings.to_string(items)), false)
 	expect_check(t, &plan, fmt.tprintf("[%s]", strings.to_string(items)[2:]), false)
+}
+
+// Compiling a factored `oneOf` where each arm has `additionalProperties: false` and disjoint members hits the
+// `add_false` refusal-site allocation in `build_factor_member`; every failed allocation must refuse with `No_Memory`.
+@(test)
+test_compile_factored_add_false_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[{"k":"o","one_of":[1,3],"resource":0},
+{"k":"o","object":0,"resource":0},
+{"k":"i","resource":0},
+{"k":"o","object":1,"resource":0},
+{"k":"s","resource":0},
+{"k":"","resource":0}],
+"arrays":[],
+"objects":[{"additional":5,"keys":-1,"members":[{"name":"a","node":2,"required":true}]},
+{"additional":5,"keys":-1,"members":[{"name":"b","node":4,"required":true}]}],
+"anchors":[],"names":[],"bases":[]}`
+	for c in ([?]struct { input: string, valid: bool }{{`{"a":1}`, true}, {`{"b":"x"}`, true}, {`{"a":1,"b":"x"}`, false}}) {
+		run := Compile_Run{text = IR, input = c.input, valid = c.valid}
+		s := sweep_both(compile_under, &run)
+		testing.expectf(t, run.wrong == 0, "%s: %d failed allocations changed the plan", c.input, run.wrong)
+		testing.expectf(t, s.bad == 0, "%s: %d compiles leaked or double freed, first at %d", c.input, s.bad, s.first_bad)
+	}
+}
+
+// Format validation OOM inside `not` (e.g. `{"not": {"type": "string", "format": "regex"}}`) must return `.No_Memory`
+// or `.Exceeded`, never be swallowed as a normal format failure turning `not` into `valid = true`.
+@(test)
+test_not_regex_format_oom_never_valid :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	inner := mock.db_node(&b, mock.make_node({.String}, {format = "regex", assert_format = true}))
+	root := mock.make_node(rules.EVERY_KIND)
+	root.not = inner
+	b.d.root = mock.db_node(&b, root)
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	expect_check(t, &plan, `"[a-z]+"`, false)
+	expect_check(t, &plan, `"[unclosed"`, true)
+
+	// Tight memory budget must end with `.Exceeded`, never `valid = true`.
+	r_budget := mock.check_text(`"[a-z]+"`, &plan, opts = {budget = {memory = 64}})
+	defer check.result_destroy(&r_budget)
+	testing.expect(t, !r_budget.valid)
+	testing.expect_value(t, r_budget.err.kind, check.Error_Kind.Exceeded)
+
+	// Failing scratch allocator at every allocation point must either return `.No_Memory` or the true `valid = false`.
+	doc, derr := mock.build_text(`"[a-z]+"`)
+	testing.expect_value(t, derr, tape.Error{})
+	defer tape.destroy(&doc)
+	for fail_at in 0 ..< 40 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+		fa := util.failing_allocator(&f)
+		rs := mock.check_text(`"[a-z]+"`, &plan, opts = {scratch = fa})
+		testing.expectf(t, !rs.valid, "stream fail_at=%d: format OOM inverted `not` to valid=true", fail_at)
+		testing.expectf(t, rs.err.kind == .No_Memory || rs.err.kind == .Not_Allowed, "stream fail_at=%d: unexpected err %v", fail_at, rs.err.kind)
+		check.result_destroy(&rs)
+
+		rd := check.check_document(&doc, &plan, {scratch = fa})
+		testing.expectf(t, !rd.valid, "doc fail_at=%d: format OOM inverted `not` to valid=true", fail_at)
+		testing.expectf(t, rd.err.kind == .No_Memory || rd.err.kind == .Not_Allowed, "doc fail_at=%d: unexpected err %v", fail_at, rd.err.kind)
+		check.result_destroy(&rd)
+		if !f.failed { break }
+	}
+}
+
+// A factored object member combining a held array choice (`uniqueItems`) and an array count leaf (`minItems`)
+// checks `tape.length` and `finish_choice_leaf_counts` on document walks and propagates scratch OOM cleanly.
+@(test)
+test_factored_choice_leaf_count_doc_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[{"k":"o","one_of":[1,3],"resource":0},
+{"k":"o","object":0,"resource":0},
+{"k":"a","unique":true,"resource":0},
+{"k":"o","object":1,"resource":0},
+{"k":"a","min_items":2,"resource":0}],
+"arrays":[],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"m","node":2,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"m","node":4,"required":true}]}],
+"anchors":[],"names":[],"bases":[]}`
+	plan := mock.ir_compile(t, IR)
+	defer check.plan_destroy(&plan)
+	for input in ([?]string{`{"m":[1]}`, `{"m":[1,1]}`, `{"m":[1,2]}`}) {
+		doc, derr := mock.build_text(input)
+		testing.expect_value(t, derr, tape.Error{})
+		defer tape.destroy(&doc)
+		run := Memory_Run{plan = &plan, input = input, doc = &doc}
+		reference(&run)
+		defer check.sink_destroy(&run.ref)
+		defer check.result_destroy(&run.first)
+		s := sweep_both(run_under, &run)
+		testing.expectf(t, run.wrong == 0, "%s: %d failed allocations changed verdict", input, run.wrong)
+		testing.expectf(t, s.bad == 0, "%s: %d runs leaked or double freed, first at %d", input, s.bad, s.first_bad)
+	}
+}
+
+// Repeated checks under tight `opts.budget.memory` or failing `opts.scratch` must never leak permanently into `Plan.arena`.
+@(test)
+test_ready_automaton_no_plan_arena_leak_on_tight_scratch :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[{"k":"s","pattern":"^(ab|cd|ef|gh){4}[0-9]{2,5}$","resource":0}],
+"arrays":[],"objects":[],"anchors":[],"names":[],"bases":[]}`
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	l, loaded := mock.load_ir(IR)
+	testing.expect(t, loaded)
+	defer mock.loaded_destroy(&l)
+	plan, err := check.compile(&l.d, mem.tracking_allocator(&track))
+	testing.expect_value(t, err.kind, check.Error_Kind.None)
+	defer check.plan_destroy(&plan)
+
+	fail_scratch := util.Failing{backing = context.allocator, fail_at = 0, sticky = true}
+	r0 := mock.check_text(`"abababab12"`, &plan, opts = {scratch = util.failing_allocator(&fail_scratch)})
+	check.result_destroy(&r0)
+	after_first := track.total_memory_allocated
+
+	for _ in 0 ..< 100 {
+		f := util.Failing{backing = context.allocator, fail_at = 0, sticky = true}
+		r := mock.check_text(`"abababab12"`, &plan, opts = {scratch = util.failing_allocator(&f)})
+		check.result_destroy(&r)
+		rb := mock.check_text(`"abababab12"`, &plan, opts = {budget = {memory = 32}})
+		check.result_destroy(&rb)
+	}
+	testing.expect_value(t, track.total_memory_allocated, after_first)
+
+	expect_check(t, &plan, `"abababab12"`, true)
+	expect_check(t, &plan, `"nope"`, false)
 }

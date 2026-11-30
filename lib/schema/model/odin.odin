@@ -426,6 +426,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 	}
 	if k, own := s.of_node[f.inner]; !own || k != out.decl {
 		k = odin_declare(s, f.inner, f.hint)
+		if k < 0 { s.res = out; return }
 		s.decls[k].text = strings.concatenate({s.decls[k].name, " :: distinct ", out.type, "\n"}, s.a)
 		s.decls[k].open = false
 		out.type, out.decl = s.decls[k].name, k
@@ -602,6 +603,7 @@ step_object :: proc(s: ^Source, fi: int) {
 		}
 		if r.min_members > 0 || r.max_members != nil { odin_refuse(s, first_keyword(r)) }
 		k := odin_declare(s, f.part, f.hint)
+		if k < 0 { pop(&s.frames); return }
 		s.decls[k].null = f.part.kind == nil && .Null in n.kinds
 		name := s.decls[k].name
 		b := strings.builder_make(s.a)
@@ -757,6 +759,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 			return
 		}
 		k := odin_declare(s, part_of(s, f.i), f.hint)
+		if k < 0 { pop(&s.frames); return }
 		s.decls[k].arms = make(map[rules.Kind]Spelled, len(arms), s.a)
 		f.k, f.name, f.arms, f.overlap, f.null = k, s.decls[k].name, arms, overlap, null
 		f.types, f.listed, f.stage, f.idx = make([dynamic]string, s.a), make(map[string]struct{}, len(arms), s.a), 2, 0
@@ -1076,7 +1079,9 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 		if a.items == rules.NONE { a.items = u; out.array = add_block(&s.d.arrays, a) }
 	}
 	idx := node_added(s, out)
-	if name, named := s.d.names[top]; named { s.d.names[idx] = name }
+	if idx != rules.NONE {
+		if name, named := s.d.names[top]; named { s.d.names[idx] = name }
+	}
 	return idx
 }
 
@@ -1090,8 +1095,8 @@ joined_object :: proc(s: ^Source, objects: []i32) -> i32 {
 			at, seen := named[m.name]
 			if !seen {
 				at = len(members)
+				if _, aerr := append(&members, rules.Member{name = m.name, node = rules.NONE, only_required = true}); aerr != nil { return -1 }
 				named[m.name] = at
-				append(&members, rules.Member{name = m.name, node = rules.NONE, only_required = true})
 			}
 			x := &members[at]
 			x.required ||= m.required
@@ -1137,13 +1142,13 @@ odin_any_node :: proc(s: ^Source) -> rules.Node_Index {
 
 @(private = "file")
 node_added :: proc(s: ^Source, n: rules.Node) -> rules.Node_Index {
-	append(&s.d.nodes, n)
+	if _, err := append(&s.d.nodes, n); err != nil { return rules.NONE }
 	return rules.Node_Index(len(s.d.nodes) - 1)
 }
 
 @(private = "file")
 add_block :: proc(blocks: ^[dynamic]$T, x: T) -> i32 {
-	append(blocks, x)
+	if _, err := append(blocks, x); err != nil { return -1 }
 	return i32(len(blocks) - 1)
 }
 
@@ -1177,7 +1182,7 @@ takes_null :: proc(s: ^Source, at: rules.Node_Index) -> bool {
 	}
 	if state, known := s.nulls[at]; known { return state == .Yes }
 	push(s, at)
-	for len(s.null_frames) > 0 {
+	for len(s.null_frames) > 0 && !s.memory.refused {
 		f := &s.null_frames[len(s.null_frames) - 1]
 		if need, value, done := null_step(s, f); done {
 			s.nulls[f.at] = .Yes if value else .No
@@ -1241,6 +1246,7 @@ CARRIED := #partial [rules.String_Format]string{.Date_Time = "time.Time", .Uuid 
 @(private = "file")
 distinct_spelled :: proc(s: ^Source, part: Odin_Part, spelled: Spelled, hint: string) -> Spelled {
 	k := odin_declare(s, part, hint)
+	if k < 0 { return {decl = -1} }
 	name := s.decls[k].name
 	s.decls[k].text = strings.concatenate({name, " :: distinct ", spelled.type, "\n"}, s.a)
 	s.decls[k].open = false
@@ -1655,10 +1661,12 @@ enum_spelled :: proc(s: ^Source, i: rules.Node_Index, hint: string) -> (out: Spe
 	case classes == 1 && o.truth[0]: out.type = "bool"; return
 	case classes == 1:
 		out.decl = enum_declared(s, part_of(s, i), n.description, o.texts[:], o.numbers[:], hint)
+		if out.decl < 0 { return {decl = -1} }
 		out.type = s.decls[out.decl].name
 		return
 	}
 	k := odin_declare(s, part_of(s, i), hint)
+	if k < 0 { return {decl = -1} }
 	name := s.decls[k].name
 	b := strings.builder_make(s.a)
 	odin_comment(&b, "", n.description)
@@ -1666,11 +1674,13 @@ enum_spelled :: proc(s: ^Source, i: rules.Node_Index, hint: string) -> (out: Spe
 	literals := make(map[string]string, 16, s.a)
 	if len(o.texts) > 0 {
 		arm := enum_declared(s, part_of(s, i, .String), "", o.texts[:], nil, strings.concatenate({name, "_String"}, s.a))
+		if arm < 0 { return {decl = -1} }
 		strings.write_string(&b, s.decls[arm].name)
 		for op, val in s.decls[arm].literals { literals[op] = strings.concatenate({name, "(", val, ")"}, s.a) }
 	}
 	if len(o.numbers) > 0 {
 		arm := enum_declared(s, part_of(s, i, .Integer), "", nil, o.numbers[:], strings.concatenate({name, "_Integer"}, s.a))
+		if arm < 0 { return {decl = -1} }
 		odin_put(&b, ", " if len(o.texts) > 0 else "", s.decls[arm].name)
 		for op, val in s.decls[arm].literals { literals[op] = strings.concatenate({name, "(", val, ")"}, s.a) }
 	}
@@ -1686,6 +1696,7 @@ enum_spelled :: proc(s: ^Source, i: rules.Node_Index, hint: string) -> (out: Spe
 @(private = "file")
 enum_declared :: proc(s: ^Source, part: Odin_Part, description: string, texts: []string, numbers: []i64, hint: string) -> int {
 	k := odin_declare(s, part, hint)
+	if k < 0 { return -1 }
 	name := s.decls[k].name
 	b := strings.builder_make(s.a)
 	odin_comment(&b, "", description)
@@ -1743,7 +1754,9 @@ odin_held_type :: proc(v: Spelled, a: runtime.Allocator) -> string {
 @(private = "file")
 odin_declare :: proc(s: ^Source, part: Odin_Part, hint: string) -> int {
 	name := spelled_as_is(s.d.names[part.node] or_else s.d.nodes[part.node].title, true, s.a) if part.kind == nil else ""
-	append(&s.decls, Decl{name = odin_unique(&s.taken, name if name != "" else hint, s.a), open = true})
+	if _, err := append(&s.decls, Decl{name = odin_unique(&s.taken, name if name != "" else hint, s.a), open = true}); err != nil {
+		return -1
+	}
 	idx := len(s.decls) - 1
 	s.of_node[part] = idx
 	if s.judged_bind.active && s.judged_bind.inner == part { s.of_node[s.judged_bind.outer] = idx }

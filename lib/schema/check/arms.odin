@@ -124,7 +124,7 @@ arm_record :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator,
 	}
 	at, _ := block_of(b, 2, {})
 	if at < 0 { return 0 }
-	if edge == {} { b.arm_cache[cache_key] = at }
+	if edge == {} && !put_checked(b, &b.arm_cache, cache_key, at) { return 0 }
 	never(b, int(at) + 1)
 	fill_checked(b, d, arena, int(at), node, "", edge, site, bare = bare)
 	return at
@@ -916,93 +916,101 @@ Eval_Collector :: struct {
 	eval_bits:  []bool,
 }
 
-// Adds what `ev` evaluates once its part passed, and what its own inner parts evaluate on this value.
+// Iteratively adds what `root_inner` and any passing nested `Inner` parts evaluate on this value.
 @(private = "file")
-gather_runtime_eval :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, ev: ^Evaluates, c: ^Eval_Collector) {
-	if ev == nil || c.all_eval || h.fatal != .None { return }
-	st := ev.static
-	if slice.contains(c.statics[:], st) { return }
-	if _, err := append(&c.statics, st); err != nil {
-		h.fatal = .No_Memory
-		return
-	}
-	if c.is_items ? st.all_items : st.all_members {
-		c.all_eval = true
-		return
-	}
-	c.prefix_max = max(c.prefix_max, st.items)
-	gather_inner_parts(h, doc, node, st.inner, c)
-}
-
-@(private = "file")
-gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, inner: []Inner, c: ^Eval_Collector) {
-	for inn in inner {
-		if c.all_eval || h.fatal != .None { return }
-		gather_inner(h, doc, node, inn, c)
-	}
-}
-
-@(private = "file")
-gather_inner :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, inn: Inner, c: ^Eval_Collector) {
-	switch inn.kind {
-	case .Any:
-		for arm_rec, i in inn.arms {
-			if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
-				gather_runtime_eval(h, doc, node, inn.evals[i], c)
-			}
-			if h.fatal != .None { return }
+gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, root_inner: []Inner, c: ^Eval_Collector) {
+	queue_eval :: proc(h: ^Checker, pending: ^[dynamic][]Inner, ev: ^Evaluates, c: ^Eval_Collector) {
+		if ev == nil || c.all_eval || h.fatal != .None { return }
+		st := ev.static
+		if st == nil || slice.contains(c.statics[:], st) { return }
+		if _, err := append(&c.statics, st); err != nil {
+			h.fatal = .No_Memory
+			return
 		}
-	case .One:
-		hits, hit_idx := 0, -1
-		for arm_rec, i in inn.arms {
-			if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
-				hits, hit_idx = hits + 1, i
-			}
-			if h.fatal != .None { return }
+		if c.is_items ? st.all_items : st.all_members {
+			c.all_eval = true
+			return
 		}
-		if hits == 1 { gather_runtime_eval(h, doc, node, inn.evals[hit_idx], c) }
-	case .If:
-		cond_ok := subcheck_node(h, doc, node, inn.test, nil, nil, quiet = true)
-		if h.fatal != .None { return }
-		if cond_ok {
-			gather_runtime_eval(h, doc, node, inn.test_eval, c)
-			if inn.then >= 0 && subcheck_node(h, doc, node, inn.then, nil, nil, quiet = true) {
-				gather_runtime_eval(h, doc, node, inn.then_eval, c)
-			}
-		} else if inn.other >= 0 && subcheck_node(h, doc, node, inn.other, nil, nil, quiet = true) {
-			gather_runtime_eval(h, doc, node, inn.other_eval, c)
-		}
-	case .Dependent:
-		if !c.is_items && object_has_key(h, doc, node, inn.name) && subcheck_node(h, doc, node, inn.body, nil, nil, quiet = true) {
-			gather_runtime_eval(h, doc, node, inn.body_eval, c)
-		}
-	case .Contains:
-		if c.is_items {
-			r := tape.Reader{doc = doc}
-			it, p, cerr := tape.children(r, node, h.scratch)
-			if cerr != nil {
+		c.prefix_max = max(c.prefix_max, st.items)
+		if len(st.inner) > 0 {
+			if _, err := append(pending, st.inner); err != nil {
 				h.fatal = .No_Memory
-				return
 			}
-			defer tape.destroy_children(&it)
-			if p == .Found {
-				matched := make([dynamic]int, h.scratch)
-				defer delete(matched)
-				for idx := 0; ; idx += 1 {
-					_, ch, cp := tape.next_child(r, &it)
-					if cp != .Found { break }
-					if subcheck_node(h, doc, ch, inn.body, nil, nil, quiet = true) {
-						if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+		}
+	}
+
+	pending := make([dynamic][]Inner, h.scratch)
+	defer delete(pending)
+
+	cur_inner := root_inner
+	for {
+		for inn in cur_inner {
+			if c.all_eval || h.fatal != .None { return }
+			switch inn.kind {
+			case .Any:
+				for arm_rec, i in inn.arms {
+					if c.all_eval || h.fatal != .None { return }
+					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+						queue_eval(h, &pending, inn.evals[i], c)
 					}
 					if h.fatal != .None { return }
 				}
-				if hits := u64(len(matched)); hits >= inn.min_contains && hits <= inn.max_contains {
-					for m_idx in matched {
-						if m_idx < len(c.eval_bits) { c.eval_bits[m_idx] = true }
+			case .One:
+				hits, hit_idx := 0, -1
+				for arm_rec, i in inn.arms {
+					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+						hits, hit_idx = hits + 1, i
+					}
+					if h.fatal != .None { return }
+				}
+				if hits == 1 { queue_eval(h, &pending, inn.evals[hit_idx], c) }
+			case .If:
+				cond_ok := subcheck_node(h, doc, node, inn.test, nil, nil, quiet = true)
+				if h.fatal != .None { return }
+				if cond_ok {
+					queue_eval(h, &pending, inn.test_eval, c)
+					if !c.all_eval && h.fatal == .None && inn.then >= 0 && subcheck_node(h, doc, node, inn.then, nil, nil, quiet = true) {
+						queue_eval(h, &pending, inn.then_eval, c)
+					}
+				} else if inn.other >= 0 && subcheck_node(h, doc, node, inn.other, nil, nil, quiet = true) {
+					queue_eval(h, &pending, inn.other_eval, c)
+				}
+			case .Dependent:
+				if !c.is_items && object_has_key(h, doc, node, inn.name) && subcheck_node(h, doc, node, inn.body, nil, nil, quiet = true) {
+					queue_eval(h, &pending, inn.body_eval, c)
+				}
+			case .Contains:
+				if c.is_items {
+					r := tape.Reader{doc = doc}
+					it, p, cerr := tape.children(r, node, h.scratch)
+					if cerr != nil {
+						h.fatal = .No_Memory
+						return
+					}
+					defer tape.destroy_children(&it)
+					if p == .Found {
+						matched := make([dynamic]int, h.scratch)
+						defer delete(matched)
+						for idx := 0; ; idx += 1 {
+							_, ch, cp := tape.next_child(r, &it)
+							if cp != .Found { break }
+							if subcheck_node(h, doc, ch, inn.body, nil, nil, quiet = true) {
+								if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+							}
+							if h.fatal != .None { return }
+						}
+						if hits := u64(len(matched)); hits >= inn.min_contains && hits <= inn.max_contains {
+							for m_idx in matched {
+								if m_idx < len(c.eval_bits) { c.eval_bits[m_idx] = true }
+							}
+						}
 					}
 				}
 			}
+			if h.fatal != .None { return }
 		}
+		if len(pending) == 0 || c.all_eval || h.fatal != .None { return }
+		cur_inner = pop(&pending)
 	}
 }
 

@@ -67,7 +67,7 @@ migrate_version_read_follows_dups_policy :: proc(t: ^testing.T) {
 	_, gerr := model.versioned_load_document(&vm, &doc, &grouped, load_opts = {dups = .Group}, migrate_opts = {dups = .Group})
 	defer model.error_destroy(gerr)
 	gme, gok := gerr.(model.Model_Error)
-	testing.expectf(t, gok && gme.kind == .Missing_Version && gme.pointer == "schema_version", "%v", gerr)
+	testing.expectf(t, gok && gme.kind == .Missing_Version && gme.pointer == "/schema_version", "%v", gerr)
 }
 
 @(test)
@@ -495,4 +495,114 @@ strict_version_token_rejections_and_nil_compat :: proc(t: ^testing.T) {
 	_, vdups_err := model.versioned_load_document(&vm, &ok_doc, &out_item, migrate_opts = {dups = .All})
 	vdme, vdok := vdups_err.(model.Model_Error)
 	testing.expectf(t, vdok && vdme.kind == .Bad_Option && vdme.want.text == "dups", "expected Bad_Option dups, got %v", vdups_err)
+}
+
+@(test)
+migrate_dups_plain_pointer_fallback_partial_zero_format :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// (a)+(b)+(d) Default policy resolves to .Refuse for JSON-like format and refuses repeated version keys with JSON Pointer.
+	{
+		p: model.Migration_Plan
+		model.migration_plan_init(&p, 2)
+		defer model.destroy(&p)
+		doc := built(t, `{"schema_version":1,"schema_version":2}`)
+		defer tape.destroy(&doc)
+		_, err := model.extract_document_version(&p, &doc)
+		me, ok := err.(model.Model_Error)
+		testing.expectf(t, ok && me.kind == .Duplicate_Key && me.pointer == "/schema_version", "got %v", err)
+
+		// Default policy resolves to .Group for a .Group-default format.
+		gdoc := built(t, `{"schema_version":1,"schema_version":2}`, &mock.GROUP_FMT)
+		defer tape.destroy(&gdoc)
+		_, gerr := model.extract_document_version(&p, &gdoc)
+		gme, gok := gerr.(model.Model_Error)
+		testing.expectf(t, gok && gme.kind == .Missing_Version && gme.pointer == "/schema_version", "got %v", gerr)
+	}
+
+	// (c) `.Plain` tokens (YAML/CSV unquoted scalars) are accepted as version values.
+	{
+		p: model.Migration_Plan
+		model.migration_plan_init(&p, 2)
+		defer model.destroy(&p)
+		doc := built(t, `{"schema_version":"v2"}`)
+		defer tape.destroy(&doc)
+		// Rewrite the value token kind to `.Plain` to emulate YAML/CSV unquoted tokens.
+		for &tok in doc.nodes {
+			if tok.kind == .String && tok.role == .Value { tok.kind = .Plain }
+		}
+		v, err := model.extract_document_version(&p, &doc)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, v, 2)
+	}
+
+	// (d) Custom field names with `/` are RFC 6901 escaped in `Model_Error.pointer`.
+	{
+		p: model.Migration_Plan
+		model.migration_plan_init(&p, 2, version_field = "meta/ver", fallback_field = "")
+		defer model.destroy(&p)
+		bad := built(t, `{"meta/ver":"bad"}`)
+		defer tape.destroy(&bad)
+		_, err := model.extract_document_version(&p, &bad)
+		me, ok := err.(model.Model_Error)
+		testing.expectf(t, ok && me.kind == .Missing_Version && me.pointer == "/meta~1ver", "got %v", err)
+
+		// (e) Explicit `fallback_field = ""` disables fallback to `"version"`.
+		only_fb := built(t, `{"version":1}`)
+		defer tape.destroy(&only_fb)
+		_, ferr := model.extract_document_version(&p, &only_fb)
+		fme, fok := ferr.(model.Model_Error)
+		testing.expectf(t, fok && fme.kind == .Missing_Version, "fallback should be disabled, got %v", ferr)
+	}
+
+	// (e) Partial documents are rejected by `extract_document_version`, `migrate_document`, and `versioned_load_document`.
+	{
+		p: model.Migration_Plan
+		model.migration_plan_init(&p, 2)
+		defer model.destroy(&p)
+		doc := built(t, `{"schema_version":2}`)
+		defer tape.destroy(&doc)
+		partial := tape.Partial{}
+		doc.partial = &partial
+		defer doc.partial = nil
+
+		_, e1 := model.extract_document_version(&p, &doc)
+		m1, ok1 := e1.(model.Model_Error)
+		testing.expectf(t, ok1 && m1.kind == .Unsupported, "extract partial: %v", e1)
+
+		_, _, e2 := model.migrate_document(&p, &doc)
+		m2, ok2 := e2.(model.Model_Error)
+		testing.expectf(t, ok2 && m2.kind == .Unsupported, "migrate partial: %v", e2)
+
+		Item :: struct { schema_version: int }
+		mi, _ := model.compile(nil, Item)
+		defer model.destroy(&mi)
+		vm := model.Versioned_Model(Item){target = &mi, plan = &p}
+		out: Item
+		_, e3 := model.versioned_load_document(&vm, &doc, &out)
+		m3, ok3 := e3.(model.Model_Error)
+		testing.expectf(t, ok3 && m3.kind == .Unsupported, "versioned_load partial: %v", e3)
+	}
+
+	// (f) Overlay migration preserves `cur_doc.format`, and targeting version `0` targets 0 rather than `plan.current`.
+	{
+		p: model.Migration_Plan
+		model.migration_plan_init(&p, 2)
+		defer model.destroy(&p)
+		testing.expect_value(t, model.register_migration(&p, 1, 2, set_version_2), nil)
+
+		d1 := built(t, `{"schema_version":1,"a":"x"}`)
+		defer tape.destroy(&d1)
+		out, res, err := model.migrate_document(&p, &d1)
+		defer tape.destroy(&out)
+		testing.expect_value(t, err, nil)
+		testing.expect(t, res.migrated && out.format == d1.format)
+
+		d0 := built(t, `{"schema_version":0,"a":"x"}`)
+		defer tape.destroy(&d0)
+		out0, res0, err0 := model.migrate_document(&p, &d0, target_version = 0)
+		defer tape.destroy(&out0)
+		testing.expect_value(t, err0, nil)
+		testing.expect(t, !res0.migrated && res0.from_version == 0 && res0.to_version == 0)
+	}
 }

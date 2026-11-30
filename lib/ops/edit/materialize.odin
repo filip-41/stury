@@ -407,8 +407,8 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 					mat_append_tag_number(cx, out_node, num) or_return
 				}
 			} else if bf.kind == .Attribute && .Attributes in opts.flags && !(is_root_val && .Skip_Root_Attributes in opts.flags) {
-				if .Decodes not_in bf.marks {
-					// A value read as its bytes keeps its fact's span as written.
+				if .Decodes not_in bf.marks && .Name_Decodes not_in bf.marks {
+					// A name and value read as their bytes keep their fact's span as written.
 					lo := u64(len(cx.src))
 					append(&cx.src, ..tape.span_bytes(base, bf.lo, bf.n)) or_return
 					append(&cx.facts, tape.Fact{node = out_node, lo = lo, n = bf.n, spelling = bf.spelling, kind = .Attribute}) or_return

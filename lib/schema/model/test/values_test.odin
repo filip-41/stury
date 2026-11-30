@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:test/util"
 
@@ -187,4 +188,40 @@ free_of_a_deep_value_with_a_refusing_allocator :: proc(t: ^testing.T) {
 	gate.armed = true
 	model.free_value(&head, type_info_of(^Node), a)
 	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+patch_capture_map_copy_oom_no_leak :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Pair :: struct { a, b: string }
+	Holder :: struct {
+		extra: map[string]Pair `stury:",unknown"`,
+		set:   model.Fields_Set,
+	}
+	m, cerr := model.compile(nil, Holder)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	patch_doc := built(t, `{"k3":{"a":"v3a","b":"v3b"}}`)
+	defer tape.destroy(&patch_doc)
+
+	for fail_at in 0 ..< 48 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		tracked := mem.tracking_allocator(&track)
+
+		existing: Holder
+		existing.extra = make(map[string]Pair, 2, tracked)
+		existing.extra[strings.clone("k1", tracked)] = {strings.clone("v1a", tracked), strings.clone("v1b", tracked)}
+		existing.extra[strings.clone("k2", tracked)] = {strings.clone("v2a", tracked), strings.clone("v2b", tracked)}
+
+		f := util.Failing{backing = tracked, fail_at = fail_at}
+		fa := util.failing_allocator(&f)
+		err := model.patch_document(&m, &existing, &patch_doc, allocator = fa)
+		model.error_destroy(err, fa)
+		model.free_value(&existing, type_info_of(Holder), tracked)
+		testing.expectf(t, len(track.allocation_map) == 0, "fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
+		if !f.failed { break }
+	}
 }

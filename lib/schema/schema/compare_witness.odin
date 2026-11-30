@@ -283,7 +283,7 @@ cand_arrays :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value 
 			for blk in blocks {
 				if e := blk.prefix[i] if i < len(blk.prefix) else blk.items; e != rules.NONE { append(&have, e) }
 			}
-			append(&per_item, fitting(s, have[:], depth + 1))
+			if _, aerr := append(&per_item, fitting(s, have[:], depth + 1)); aerr != nil { return out[:] }
 		}
 		// Past the longest list of picks, a variant repeats an earlier one.
 		variants := 1
@@ -291,7 +291,8 @@ cand_arrays :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value 
 			if len(picks) > 1 { variants = max(variants, min(len(picks) + 1, ARRAY_VARIANTS)) }
 		}
 		for variant in 0 ..< variants {
-			items := make([]rules.Value, count, s.scratch)
+			items, ierr := make([]rules.Value, count, s.scratch)
+			if ierr != nil { return out[:] }
 			for picks, i in per_item[:count] {
 				if len(picks) == 0 {
 					items[i] = rules.Null{}

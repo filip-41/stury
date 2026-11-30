@@ -160,6 +160,9 @@ compare_forms :: proc(o: ^Ordering, x, y: Form, above: int) -> (res: int, status
 // `compare_forms`, so that its walk over scalars stays in its caller.
 @(private)
 compare_members :: #force_no_inline proc(o: ^Ordering, i, j: int, above: int) -> (res: int, status: Status) {
+	if o.h.err.kind == .Memory {
+		return 0, .Error
+	}
 	if above > depth_limit(o.h) {
 		return 0, fail(o.h, .Depth, .Compare)
 	}

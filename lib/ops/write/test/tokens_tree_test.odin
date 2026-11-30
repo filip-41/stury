@@ -941,3 +941,36 @@ token_tape_release_hands_the_buffers_to_an_owning_document :: proc(t: ^testing.T
 	testing.expect(t, ok && num == {bits = max(u64), kind = .Uint})
 	tape.destroy_document(&doc)
 }
+
+@(test)
+token_tape_attribute_round_trips_special_values :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]struct {
+		name, value: string,
+	}{
+		{"empty", ""},
+		{"lead_ws", " foo"},
+		{"trail_ws", "foo "},
+		{"mixed_ws", "\t\n x "},
+		{"single_open", "'x"},
+		{"double_open", `"abc`},
+		{"quoted", `"a"`},
+		{"both_quotes", `a'b"c`},
+	}
+	tt: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&tt)
+	for c in cases {
+		testing.expect_value(t, write.token_tape_attribute(&tt, c.name, c.value), nil)
+	}
+	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
+	doc, err := write.token_tape_document(&tt)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, len(doc.facts), len(cases))
+	for c, i in cases {
+		k, v := tape.attribute(&doc, doc.facts[i])
+		testing.expect_value(t, string(tape.span_bytes(&doc, k.lo, k.n)), c.name)
+		testing.expect_value(t, string(tape.span_bytes(&doc, v.lo, v.n)), c.value)
+	}
+}

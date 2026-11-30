@@ -172,7 +172,8 @@ conjunction_key :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch:
 
 @(private)
 nodes_of :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtime.Allocator) -> []^rules.Node {
-	out := make([]^rules.Node, len(ids), scratch)
+	out, err := make([]^rules.Node, len(ids), scratch)
+	if err != nil { return nil }
 	for id, i in ids {
 		out[i] = &d.nodes[id]
 	}
@@ -525,6 +526,7 @@ array_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^ru
 
 @(private)
 member_nodes :: proc(blocks: []^rules.Object, names: []Member_Names, name: string, scratch: runtime.Allocator) -> []rules.Node_Index {
+	if len(names) < len(blocks) { return nil }
 	out := make([dynamic]rules.Node_Index, scratch)
 	for blk, j in blocks {
 		node := blk.additional
@@ -542,6 +544,7 @@ member_nodes :: proc(blocks: []^rules.Object, names: []Member_Names, name: strin
 
 @(private)
 required_in :: proc(blocks: []^rules.Object, names: []Member_Names, name: string) -> bool {
+	if len(names) < len(blocks) { return false }
 	for blk, j in blocks {
 		for k := first_named(&names[j], name); k >= 0; k = next_named(&names[j], k) {
 			if blk.members[k].required {
@@ -554,7 +557,8 @@ required_in :: proc(blocks: []^rules.Object, names: []Member_Names, name: string
 
 @(private)
 names_of_blocks :: proc(blocks: []^rules.Object, scratch: runtime.Allocator) -> []Member_Names {
-	names := make([]Member_Names, len(blocks), scratch)
+	names, err := make([]Member_Names, len(blocks), scratch)
+	if err != nil { return nil }
 	for blk, j in blocks {
 		names[j] = member_names(blk.members, scratch)
 	}
@@ -709,6 +713,7 @@ pattern_node :: proc(patterns: []rules.Pattern, expression: string) -> (rules.No
 
 @(private = "file")
 judging_nodes :: proc(p: ^Prover, blocks: []^rules.Object, names: []Member_Names, name: string) -> ([]rules.Node_Index, bool) {
+	if len(names) < len(blocks) { return nil, false }
 	nodes := make([dynamic]rules.Node_Index, p.scratch)
 	decided := true
 	for blk, j in blocks {
@@ -745,6 +750,7 @@ name_matches :: proc(p: ^Prover, expression, name: string) -> (bool, bool) {
 
 @(private = "file")
 member_rules_kept :: proc(blocks: []^rules.Object, names: []Member_Names, want: rules.Member) -> bool {
+	if len(names) < len(blocks) { return false }
 	for blk, j in blocks {
 		for k := first_named(&names[j], want.name); k >= 0; k = next_named(&names[j], k) {
 			if blk.members[k].rules == want.rules { return true }
@@ -924,7 +930,8 @@ OTHER_NAME :: "zz"
 @(private)
 nodes_or_none :: proc(n: rules.Node_Index, scratch: runtime.Allocator) -> []rules.Node_Index {
 	if n == rules.NONE { return nil }
-	out := make([]rules.Node_Index, 1, scratch)
+	out, err := make([]rules.Node_Index, 1, scratch)
+	if err != nil { return nil }
 	out[0] = n
 	return out
 }

@@ -143,15 +143,28 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 // Stores attribute `name` with `value`, its text, on the next token `t` takes.
 @(require_results)
 token_tape_attribute :: proc(t: ^Token_Tape, name, value: string) -> Error {
+	if u64(len(name)) > u64(tape.ATTRIBUTE_NAME_MAX) {
+		return tape.Bad_Option{"fact"}
+	}
+	if u64(len(name)) + u64(len(value)) + 3 > u64(max(u32)) {
+		return .Out_Of_Memory
+	}
 	lo := u64(len(t.texts))
-	for part in ([3]string{name, "=", value}) {
-		append(&t.texts, part) or_return
+	for part in ([4]string{name, `="`, value, `"`}) {
+		if _, err := append(&t.texts, part); err != nil {
+			(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(lo)
+			return err
+		}
 	}
 	f, ok := tape.attribute_fact(tape.Node_Index(len(t.nodes)), lo, u32(len(name)), u64(len(t.texts)))
 	if !ok {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(lo)
 		return tape.Bad_Option{"fact"}
 	}
-	append(&t.facts, f) or_return
+	if _, err := append(&t.facts, f); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(lo)
+		return err
+	}
 	t.present += {.Attribute}
 	return nil
 }

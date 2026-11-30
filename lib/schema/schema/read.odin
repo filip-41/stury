@@ -113,7 +113,11 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 
 	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
-	append(&r.sources, doc)
+	if _, aerr := append(&r.sources, doc); aerr != nil {
+		fail_memory(&r, {}, "")
+		rules.description_destroy(&d)
+		return {}, r.err
+	}
 	refuse_repeated_keys(&r, 0)
 	read_root(&r, 0, node, norm_base)
 	if r.err.kind == .None { resolve_all(&r) }
@@ -162,13 +166,21 @@ schema_enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, steps: []tape.S
 	site := Site{sc.source, at}
 	if known, ok := r.memo[site]; ok { return known, false }
 	path := len(r.path)
-	append(&r.path, ..steps)
+	if _, perr := append(&r.path, ..steps); perr != nil {
+		fail_memory(r, site, "")
+		return 0, false
+	}
 	i = rules.Node_Index(len(r.d.nodes))
 	if b := r.res.opts.budget; b.nodes > 0 && len(r.d.nodes) >= int(b.nodes) {
 		fail_budget(r, site, .Nodes)
+		resize(&r.path, path)
 		return 0, false
 	}
-	append(&r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = sc.resource})
+	if _, nerr := append(&r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = sc.resource}); nerr != nil {
+		fail_memory(r, site, "")
+		resize(&r.path, path)
+		return 0, false
+	}
 	r.memo[site] = i
 	k := r.sources[sc.source].nodes[at].kind
 	#partial switch k {
@@ -668,7 +680,12 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 		}
 	case .Exclusive_Maximum, .Exclusive_Minimum:
 		if sc.draft == .D04 {
-			_, _ = bool_of(r, kind, site, name)
+			if _, ok := bool_of(r, kind, site, name); ok {
+				companion := "maximum" if kw == .Exclusive_Maximum else "minimum"
+				if _, has_c := doc_member(doc, at, companion, dups_in(r, doc)); !has_c {
+					fail(r, site, name, "requires maximum in draft 4" if kw == .Exclusive_Maximum else "requires minimum in draft 4")
+				}
+			}
 		} else if text, ok := number_of(r, doc, site, name); ok {
 			bound(&n.rules, kw == .Exclusive_Minimum, text, true)
 		}
@@ -935,6 +952,7 @@ pattern_refusal :: proc(r: ^Reader, expression: string) -> string {
 
 @(private)
 fail :: proc(r: ^Reader, site: Site, keyword, why: string) {
+	if r.noted != nil && r.noted.refused { fail_memory(r, site, keyword); return }
 	fail_kind(r, .Bad_Schema, site, keyword, why)
 }
 
@@ -948,6 +966,15 @@ fail_budget :: proc(r: ^Reader, site: Site, kind: tape.Budget_Kind) {
 
 @(private)
 fail_memory :: proc(r: ^Reader, site: Site, keyword: string) {
+	if r.err.kind == .Bad_Schema {
+		if keyword == "" && r.err.keyword != "" {
+			old := r.err
+			r.err = make_error(.No_Memory, old.keyword, "out of memory", old.at, old.path, r.err_alloc)
+			error_destroy(&old)
+			return
+		}
+		error_destroy(&r.err)
+	}
 	fail_kind(r, .No_Memory, site, keyword, "out of memory")
 }
 

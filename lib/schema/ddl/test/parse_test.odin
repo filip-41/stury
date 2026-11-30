@@ -194,3 +194,18 @@ test_text_past_four_gib_is_refused :: proc(t: ^testing.T) {
 		ddl.error_destroy(&err)
 	}
 }
+
+// `table_meta_destroy(nil)` is a safe no-op, and skipped MySQL statements align `"` handling with `lexer_next`.
+@(test)
+test_meta_destroy_nil_and_mysql_skip_quotes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	ddl.table_meta_destroy(nil)
+
+	// In MySQL mode (activated by a backticked name), `"` is a quoted identifier without backslash escapes,
+	// so `\"` closes the identifier in `lexer_skip_statement` instead of swallowing the following `CREATE TABLE`.
+	sql := "CREATE INDEX `idx` ON `t` (\"col\\\");\nSELECT CASE WHEN 1=1 THEN 'x' ELSE'a\\0b' END;\nCREATE TABLE `t` (`id` INT NOT NULL);"
+	c := must_compile(t, sql)
+	defer destroy(c)
+	expect_row(t, c, `{"id": 42}`, true)
+	expect_row(t, c, `{"id": "bad"}`, false)
+}

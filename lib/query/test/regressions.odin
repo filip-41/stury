@@ -678,3 +678,55 @@ a_compare_after_an_earlier_memory_failure_succeeds :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(h)
 }
+
+@(test)
+compare_write_json_and_pointer_index_budget_and_bounds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// pointer_index boundary at 2^31.
+	idx_max, ok_max := query.pointer_index("2147483647")
+	testing.expect(t, ok_max)
+	testing.expect_value(t, idx_max, i64(2147483647))
+	_, ok_over := query.pointer_index("2147483648")
+	testing.expect(t, !ok_over)
+
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Build a 12-level nested array so Small_Stack (N=8) in equal and stack in compare / write_json allocate via heap_allocator(h).
+	make_nested :: proc(t: ^testing.T, h: ^query.Heap, depth: int) -> query.Value {
+		v := query.int_value(1)
+		for _ in 0 ..< depth {
+			a, s := query.make_array(h, 1)
+			testing.expect_value(t, s, query.Status.Ok)
+			testing.expect_value(t, query.append_owned(h, &a, v), query.Status.Ok)
+			v = a
+		}
+		return v
+	}
+	a := make_nested(t, h, 12)
+	defer query.release(h, a)
+	b := make_nested(t, h, 12)
+	defer query.release(h, b)
+
+	// Tight budget forces Small_Stack spill / Compare_Frame stack / Write_Frame stack to fail with .Memory.
+	h.limit = h.used + 16
+	_, cs := query.compare(h, a, b)
+	testing.expect_value(t, cs, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	_, es := query.equal(h, a, b)
+	testing.expect_value(t, es, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	buf := make([dynamic]u8, context.allocator)
+	defer delete(buf)
+	ws := query.write_json(h, &buf, a)
+	testing.expect_value(t, ws, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
+}

@@ -98,6 +98,9 @@ prefix_end :: proc "contextless" (written: []u8) -> int {
 // elements of one array in order costs one step each, not a walk back over the elements before.
 @(require_results)
 element_key :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_Index = nil) -> (key: Node_Index, ok: bool) #no_bounds_check {
+	if doc == nil || at == ROOT || at == NO_NODE || uint(at) >= uint(len(doc.nodes)) {
+		return NO_NODE, false
+	}
 	if doc.nodes[at].kind == .Array {
 		return NO_NODE, false
 	}

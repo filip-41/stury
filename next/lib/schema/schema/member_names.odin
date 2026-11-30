@@ -14,7 +14,9 @@ Member_Names :: struct {
 @(private, require_results)
 member_names :: proc(members: []rules.Member, allocator: runtime.Allocator) -> (m: Member_Names) {
 	m.first = make(map[string]int, len(members), allocator)
-	m.next = make([dynamic]int, len(members), allocator)
+	next, err := make([dynamic]int, len(members), allocator)
+	if err != nil { delete(m.first); return {} }
+	m.next = next
 	for i := len(members) - 1; i >= 0; i -= 1 {
 		name := members[i].name
 		prev, has := m.first[name]

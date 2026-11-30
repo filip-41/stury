@@ -16,15 +16,22 @@ Token_Kind :: enum u8 {
 	Plus, Minus, Star, Slash, Percent, Concat, Cast, Op,
 }
 
+@(private)
+Quote_Escape :: enum u8 {
+	None,
+	Pg,
+	MySQL,
+}
+
 // `lo` and `hi` bound the token's bytes, a quoted token's without its quotes. An error's line and column are counted
 // from `lo` when the error is made.
 @(private)
 Token :: struct {
-	lo:      u32,
-	hi:      u32,
-	kind:    Token_Kind,
-	quote:   u8,
-	escaped: bool,
+	lo:     u32,
+	hi:     u32,
+	kind:   Token_Kind,
+	quote:  u8,
+	escape: Quote_Escape,
 }
 
 @(private)
@@ -120,8 +127,15 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 		case '\'', '"', '`':
 			l.pos = pos
 			l.backslashes ||= c == '`'
-			escaped := c != '`' && l.backslashes || c == '\'' && pos > 0 && l.src[pos - 1] | 0x20 == 'e' && (pos == 1 || !is_ident_start(l.src[pos - 2]))
-			if scan_quoted(l, c, pos, .String, escaped).kind == .Error {
+			esc: Quote_Escape
+			if c == '\'' {
+				if l.backslashes {
+					esc = .MySQL
+				} else if pos > 0 && l.src[pos - 1] | 0x20 == 'e' && (pos == 1 || !(is_ident_start(l.src[pos - 2]) || is_digit(l.src[pos - 2]))) {
+					esc = .Pg
+				}
+			}
+			if scan_quoted(l, c, pos, .String, esc).kind == .Error {
 				l.pos = pos
 				return
 			}
@@ -230,14 +244,15 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 
 	if has_next && l.src[pos + 1] == '\'' && (c == 'E' || c == 'e' || c == 'N' || c == 'n') {
 		lexer_advance(l)
-		return scan_quoted(l, '\'', pos, .String, c == 'E' || c == 'e')
+		esc: Quote_Escape = .Pg if (c == 'E' || c == 'e') else (.MySQL if l.backslashes else .None)
+		return scan_quoted(l, '\'', pos, .String, esc)
 	}
 	if c == '\'' {
-		return scan_quoted(l, '\'', pos, .String, l.backslashes)
+		return scan_quoted(l, '\'', pos, .String, .MySQL if l.backslashes else .None)
 	}
 	if c == '"' || c == '`' {
 		l.backslashes ||= c == '`'
-		return scan_quoted(l, c, pos, .Quoted_Ident, false)
+		return scan_quoted(l, c, pos, .Quoted_Ident, .None)
 	}
 	if c == '[' {
 		if lexer_match2(l, '[', ']') {
@@ -249,7 +264,7 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 			lexer_advance(l)
 			return Token{kind = .LBracket, lo = u32(pos), hi = u32(l.pos)}
 		}
-		return scan_quoted(l, ']', pos, .Quoted_Ident, false)
+		return scan_quoted(l, ']', pos, .Quoted_Ident, .None)
 	}
 	if is_digit(c) || (c == '.' && has_next && is_digit(l.src[pos + 1])) {
 		return scan_number(l, pos)
@@ -300,12 +315,12 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 }
 
 @(private = "file")
-scan_quoted :: proc "contextless" (l: ^Lexer, close: u8, pos: int, kind: Token_Kind, pg_escape: bool) -> Token {
+scan_quoted :: proc "contextless" (l: ^Lexer, close: u8, pos: int, kind: Token_Kind, escape: Quote_Escape) -> Token {
 	open := lexer_advance(l)
 	content_lo := u32(l.pos)
 	for l.pos < len(l.src) {
 		ch := lexer_advance(l)
-		if pg_escape && ch == '\\' {
+		if escape != .None && ch == '\\' {
 			if l.pos < len(l.src) {
 				lexer_advance(l)
 				continue
@@ -316,7 +331,7 @@ scan_quoted :: proc "contextless" (l: ^Lexer, close: u8, pos: int, kind: Token_K
 			if lexer_match(l, close) {
 				continue
 			}
-			return Token{kind = kind, lo = content_lo, hi = u32(l.pos - 1), quote = open, escaped = pg_escape}
+			return Token{kind = kind, lo = content_lo, hi = u32(l.pos - 1), quote = open, escape = escape}
 		}
 	}
 	return lexer_fail(l, u64(pos), "unterminated string literal" if kind == .String else "unterminated quoted identifier")
@@ -419,18 +434,17 @@ token_is_kw :: proc "contextless" (src: []u8, tok: Token, kw: string) -> bool {
 decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	raw := src[tok.lo:tok.hi]
 	close := u8(']') if tok.quote == '[' else tok.quote
-	if tok.quote == '$' || !slice.contains(raw, close) && !(tok.escaped && slice.contains(raw, '\\')) {
+	if tok.quote == '$' || !slice.contains(raw, close) && !(tok.escape != .None && slice.contains(raw, '\\')) {
 		return string(raw), nil
 	}
 	buf, err := make([]u8, len(raw), allocator)
 	if err != nil {
 		return "", err
 	}
-	// An escaped string without its `E` prefix is MySQL's.
-	mysql := tok.escaped && (tok.lo < 2 || src[tok.lo - 2] | 0x20 != 'e')
+	mysql := tok.escape == .MySQL
 	n := 0
 	for i := 0; i < len(raw); {
-		if tok.escaped && raw[i] == '\\' && i + 1 < len(raw) {
+		if tok.escape != .None && raw[i] == '\\' && i + 1 < len(raw) {
 			i += 2
 			switch raw[i - 1] {
 			case 'n':  buf[n] = '\n'

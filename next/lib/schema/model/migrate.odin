@@ -26,19 +26,22 @@ Version_Schema :: struct { version: int, desc: rules.Description, plan: check.Pl
 // Initialise with `migration_plan_init`, free with `migration_plan_destroy`. It owns an arena, so it is never copied:
 // `Versioned_Model` holds it by pointer. Errors that name a field point into the plan's strings and end with it.
 Migration_Plan :: struct {
-	current:        int,
-	version_field:  string,
-	fallback_field: string,
-	extract:        Version_Extract_Proc,
-	extract_data:   rawptr,
-	steps:          [dynamic]Migration_Step,
-	step_from:      map[int]int, // the index in `steps` of the step out of each version
-	schemas:        [dynamic]Version_Schema,
-	schema_of:      map[int]int, // the index in `schemas` of each version's schema
-	arena:          mem.Dynamic_Arena,
-	arena_ready:    bool,
-	validated:      bool, // `migration_plan_validate` passed and no step was added since
-	allocator:      runtime.Allocator,
+	current:          int,
+	version_field:    string,
+	fallback_field:   string,
+	version_pointer:  string,
+	fallback_pointer: string,
+	fallback_set:     bool,
+	extract:          Version_Extract_Proc,
+	extract_data:     rawptr,
+	steps:            [dynamic]Migration_Step,
+	step_from:        map[int]int, // the index in `steps` of the step out of each version
+	schemas:          [dynamic]Version_Schema,
+	schema_of:        map[int]int, // the index in `schemas` of each version's schema
+	arena:            mem.Dynamic_Arena,
+	arena_ready:      bool,
+	validated:        bool, // `migration_plan_validate` passed and no step was added since
+	allocator:        runtime.Allocator,
 }
 
 // `dups` and `budget` bound the schema validation and every typed step. `versioned_load_document` takes them from its
@@ -71,14 +74,17 @@ schema_compat_destroy :: proc(c: ^Schema_Compat) {
 	c^ = {}
 }
 
-// The plan copies both field names. After an allocation failure it is left destroyed.
+// The plan copies both field names. Passing `fallback_field = ""` disables the fallback field. After an allocation
+// failure it is left destroyed.
 migration_plan_init :: proc(p: ^Migration_Plan, current_version: int, version_field := "schema_version", fallback_field := "version", allocator := context.allocator) -> (err: runtime.Allocator_Error) {
 	if p == nil { return .Invalid_Argument }
-	p^ = {current = current_version, version_field = version_field, fallback_field = fallback_field, allocator = allocator}
+	p^ = {current = current_version, version_field = version_field, fallback_field = fallback_field, fallback_set = true, allocator = allocator}
 	arena := plan_arena(p)
 	defer if err != nil { migration_plan_destroy(p) }
 	if len(version_field) > 0 { p.version_field = strings.clone(version_field, arena) or_return }
 	if len(fallback_field) > 0 { p.fallback_field = strings.clone(fallback_field, arena) or_return }
+	p.version_pointer = tape.pointer_of({tape.Name(p.version_field)}, arena) or_return
+	if len(p.fallback_field) > 0 { p.fallback_pointer = tape.pointer_of({tape.Name(p.fallback_field)}, arena) or_return }
 	return nil
 }
 
@@ -105,7 +111,7 @@ plan_ready :: proc(p: ^Migration_Plan) {
 	p.steps.allocator, p.schemas.allocator = alloc, alloc
 	p.step_from.allocator, p.schema_of.allocator = alloc, alloc
 	if len(p.version_field) == 0 { p.version_field = "schema_version" }
-	if len(p.fallback_field) == 0 { p.fallback_field = "version" }
+	if !p.fallback_set && len(p.fallback_field) == 0 { p.fallback_field = "version" }
 }
 
 // Replaces how the version is read. `fn` reports `ok = false` when the document carries none.
@@ -274,31 +280,52 @@ has_migration_path :: proc(p: ^Migration_Plan, from, to: int) -> bool {
 	return false
 }
 
+@(private)
+version_field_pointer :: proc(p: ^Migration_Plan, field: string) -> string {
+	if field == "schema_version" { return "/schema_version" }
+	if field == "version" { return "/version" }
+	if p != nil {
+		if field == p.version_field && len(p.version_pointer) > 0 { return p.version_pointer }
+		if field == p.fallback_field && len(p.fallback_pointer) > 0 { return p.fallback_pointer }
+		if ptr, err := tape.pointer_of({tape.Name(field)}, plan_arena(p)); err == nil { return ptr }
+	}
+	return ""
+}
+
 // The version of `doc`: the extractor's, else the plan's version field, else its fallback field (a number, or a string
-// such as "v2"). `dups` picks which of a repeated field is read, `.First` or else the last, as a load under that policy
-// sees it. Errors name the plan's field strings, which end with the plan.
+// such as "v2"). `dups` picks how a repeated field is handled, resolved against `doc.format` just as a load does.
+// Errors name the plan's pointer strings, which end with the plan.
 @(require_results)
 extract_document_version :: proc(p: ^Migration_Plan, doc: ^tape.Document, dups := tape.Duplicates.Default) -> (version: int, err: Error) {
 	if doc == nil || len(doc.nodes) == 0 { return 0, Model_Error{kind = .Bad_Option, want = {text = "document"}} }
+	if doc.partial != nil { return 0, Model_Error{kind = .Unsupported, want = {text = "partial"}} }
+	policy, dups_ok := resolve_dups(dups, doc.format)
+	if !dups_ok { return 0, Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	if p != nil && p.extract != nil {
 		v, ok := p.extract(doc, p.extract_data)
 		return v, nil if ok else Model_Error{kind = .Missing_Version, want = {text = "extractor"}}
 	}
 	primary := p.version_field if (p != nil && len(p.version_field) > 0) else "schema_version"
-	fallback := p.fallback_field if p != nil else "version"
+	fallback := "version"
+	if p != nil && (p.fallback_set || len(p.fallback_field) > 0) { fallback = p.fallback_field }
 	alloc := p.allocator if (p != nil && p.allocator.procedure != nil) else context.allocator
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, alloc, alloc); defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 
-	read := tape.Duplicates.First if dups == .First else tape.Duplicates.Last
+	read := tape.Duplicates.First if policy == .First else tape.Duplicates.Last
 	vnode, presence := tape.member(tape.Reader{doc = doc}, tape.ROOT, primary, read)
 	field_used := primary
 	if presence != .Found && len(fallback) > 0 && fallback != primary { vnode, presence = tape.member(tape.Reader{doc = doc}, tape.ROOT, fallback, read); field_used = fallback }
 	if presence != .Found { return 0, Model_Error{kind = .Missing_Version, want = {text = primary}} }
+	if policy == .Refuse {
+		if first, _ := tape.member(tape.Reader{doc = doc}, tape.ROOT, field_used, .First); first != vnode {
+			return 0, Model_Error{kind = .Duplicate_Key, at = doc.nodes[vnode].lo, pointer = version_field_pointer(p, field_used)}
+		}
+	}
 	v, ok := parse_version_token(doc, vnode, scratch)
 	// `.Group` reads a repeated version as a list, which names no version.
-	if dups == .Group { if first, _ := tape.member(tape.Reader{doc = doc}, tape.ROOT, field_used, .First); first != vnode { ok = false } }
-	if !ok { return 0, Model_Error{kind = .Missing_Version, pointer = field_used, want = {text = "integer version"}} }
+	if policy == .Group { if first, _ := tape.member(tape.Reader{doc = doc}, tape.ROOT, field_used, .First); first != vnode { ok = false } }
+	if !ok { return 0, Model_Error{kind = .Missing_Version, pointer = version_field_pointer(p, field_used), want = {text = "integer version"}} }
 	return v, nil
 }
 
@@ -325,7 +352,7 @@ parse_version_token :: proc(doc: ^tape.Document, node: tape.Node_Index, scratch:
 		if !ok { return 0, false }
 		defer if owned { delete(s, scratch) }
 		return parse_strict_version_digits(s)
-	case .String:
+	case .String, .Plain:
 		s, owned, ok := rules.value_string(rules.Node_Ref{doc, node}, buf[:], scratch)
 		if !ok { return 0, false }
 		defer if owned { delete(s, scratch) }
@@ -350,17 +377,18 @@ validate_doc_against_version :: proc(p: ^Migration_Plan, version: int, doc: ^tap
 	return first if first.kind != .None else Model_Error{kind = .Check_Failed}
 }
 
-// Rewrites `doc` to `target_version` (the plan's current one when 0) and returns the new document, which the caller
+// Rewrites `doc` to `target_version` (the plan's current one when `nil`) and returns the new document, which the caller
 // destroys. A document already at the target is cloned. `.All` is refused for `opts.dups`. On a failure
 // `res.steps_run` counts the steps that ran, so the step that failed is the one out of the version they reached.
 @(require_results)
-migrate_document :: proc(p: ^Migration_Plan, doc: ^tape.Document, target_version := 0, opts := Migrate_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> (out_doc: tape.Document, res: Migration_Result, err: Error) {
+migrate_document :: proc(p: ^Migration_Plan, doc: ^tape.Document, target_version: Maybe(int) = nil, opts := Migrate_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> (out_doc: tape.Document, res: Migration_Result, err: Error) {
 	if p == nil || doc == nil || len(doc.nodes) == 0 { return {}, {}, Model_Error{kind = .Bad_Option, want = {text = "document"}} }
+	if doc.partial != nil { return {}, {}, Model_Error{kind = .Unsupported, want = {text = "partial"}} }
 	policy, dups_ok := resolve_dups(opts.dups, doc.format)
 	if !dups_ok { return {}, {}, Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	migration_plan_validate(p) or_return
 
-	target := target_version if target_version != 0 else p.current
+	target := target_version.? or_else p.current
 	src_ver := extract_document_version(p, doc, policy) or_return
 	res = {from_version = src_ver, to_version = target}
 	if src_ver > target { return {}, res, Model_Error{kind = .Downgrade_Not_Allowed, want = {text = "target < source"}} }
@@ -391,7 +419,8 @@ migrate_document :: proc(p: ^Migration_Plan, doc: ^tape.Document, target_version
 			run(&ov, step.data, allocator) or_return
 			root_h, rerr := edit.ensure_root(&ov)
 			if rerr != nil { return {}, res, edit_failed(rerr) }
-			mat, merr := edit.materialize_subtree(&ov, root_h, allocator = allocator)
+			target_fmt := cur_doc.format if (cur_doc.format != nil && .Binary not_in cur_doc.format.caps) else nil
+			mat, merr := edit.materialize_subtree(&ov, root_h, opts = {target_format = target_fmt}, allocator = allocator)
 			if merr != nil { return {}, res, edit_failed(merr) }
 			next_doc = mat
 		case Doc_Migrate_Proc:
@@ -425,6 +454,7 @@ edit_failed :: proc(e: edit.Error) -> Error {
 @(require_results)
 versioned_load_document :: proc(vm: ^Versioned_Model($T), doc: ^tape.Document, out: ^T, sink: ^Sink = nil, load_opts := Load_Opts{}, migrate_opts := Migrate_Opts{}, allocator := context.allocator) -> (res: Migration_Result, err: Error) {
 	if vm == nil || vm.target == nil || vm.plan == nil || doc == nil || out == nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "versioned_model"}} }
+	if doc.partial != nil { return {}, Model_Error{kind = .Unsupported, want = {text = "partial"}} }
 	mopts := migrate_opts
 	if mopts.dups == .Default { mopts.dups = load_opts.dups }
 	if mopts.budget == {} { mopts.budget = load_opts.budget }

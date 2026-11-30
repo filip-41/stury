@@ -658,3 +658,51 @@ compile_owned_document_keeps_the_document_its_values_view :: proc(t: ^testing.T)
 	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Schema)
 	testing.expect(t, bad == nil, "a schema that fails to read gave a handle")
 }
+
+@(test)
+draft4_standalone_exclusive_bounds_refused :: proc(t: ^testing.T) {
+	util.deadline(t)
+	cases := [?]struct { text, want: string }{
+		{`{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMaximum":true}`, "requires maximum in draft 4"},
+		{`{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMaximum":false}`, "requires maximum in draft 4"},
+		{`{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true}`, "requires minimum in draft 4"},
+		{`{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":false}`, "requires minimum in draft 4"},
+	}
+	for tc in cases {
+		err := compile_error(tc.text)
+		defer schema.error_destroy(&err)
+		testing.expectf(t, err.kind == .Bad_Schema && strings.contains(err.message, tc.want), "%s -> %v %q", tc.text, err.kind, err.message)
+	}
+	ok_c := compile_or_fail(t, `{"$schema":"http://json-schema.org/draft-04/schema#","minimum":0,"exclusiveMinimum":true,"maximum":10,"exclusiveMaximum":false}`)
+	defer schema.destroy(ok_c)
+	expect_valid(t, ok_c, `0`, false)
+	expect_valid(t, ok_c, `10`, true)
+}
+
+@(test)
+read_oom_never_misclassified_as_bad_schema :: proc(t: ^testing.T) {
+	util.deadline(t)
+	src := `{
+		"$id": "https://example.com/root.json",
+		"$defs": {
+			"a b": {"$anchor": "anch", "type": "string", "pattern": "^[a-z]+$"}
+		},
+		"type": "object",
+		"properties": {
+			"x": {"$ref": "#/$defs/a%20b"},
+			"y": {"$ref": "#anch"},
+			"n": {"type": "number", "minimum": 1.5, "multipleOf": 0.5}
+		},
+		"required": ["x", "y"]
+	}`
+	doc := built(t, src)
+	defer tape.destroy_document(&doc)
+	for fail_at in 0 ..< 400 {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at}
+		c, err := schema.compile_document(&doc, opts = {reader = reader()}, allocator = util.failing_allocator(&f))
+		if c != nil { schema.destroy(c) }
+		testing.expectf(t, err.kind != .Bad_Schema, "fail_at=%d misclassified OOM as Bad_Schema: %q %q", fail_at, err.keyword, err.message)
+		schema.error_destroy(&err)
+		if !f.failed { break }
+	}
+}

@@ -205,6 +205,7 @@ stream_walk_load :: #force_no_inline proc(
 		if h.wrote_alloc && out_alloc.procedure != mem.arena_allocator_proc { free_value(out, out_ti, out_alloc) } else { mem.zero(out, out_ti.size) }
 		return h.first
 	}
+	rebind_allocators(out, out_ti, out_alloc, allocator)
 	return nil
 }
 
@@ -214,13 +215,14 @@ load_via_build_raw :: #force_no_inline proc(
 	allocator: runtime.Allocator, $build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
 	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc)); scratch_begin(sp, opts, allocator); defer scratch_end(sp)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
 	b_opts := walk_opts; b_opts.dups = policy; b_opts.scratch = sp.scratch
 	doc, berr := build_fallback(src, b_opts, sp.scratch)
 	if berr != nil { return map_build_fault(berr, sink) }
 	defer tape.destroy(&doc)
 	if len(doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return Model_Error{kind = .Unsupported, want = {text = "partial"}} }
-	return load_value_scoped_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, policy, sp, keys_once = policy == .Refuse)
+	return load_value_scoped_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, policy, sp, allocator, keys_once = policy == .Refuse)
 }
 
 @(private)
@@ -632,6 +634,15 @@ stream_key_miss :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 	key, owned, ok := stream_decode_token_text(h, t, buf[:]); if !ok { return s, .Stop }
 	if f.kind == .Map {
 		if f.fflags & SF_KEY_OWNED != 0 { delete(f.cur_key, h.scratch); f.fflags &~= SF_KEY_OWNED }
+		f.cur_key = ""
+		if !owned && len(key) > 0 && uintptr(raw_data(key)) >= uintptr(&buf[0]) && uintptr(raw_data(key)) < uintptr(&buf[0]) + uintptr(len(buf)) {
+			heap, herr := make([]u8, len(key), h.scratch)
+			if herr != nil { h.oom = true; return s, .Stop }
+			copy(heap, key)
+			key, owned = string(heap), true
+		} else if len(key) == 0 {
+			key = ""
+		}
 		f.cur_key, f.key_at, f.start_fails = key, t.lo, h.fail_count; f.fflags &~= SF_KEY_VALID
 		if owned { f.fflags |= SF_KEY_OWNED }
 		tn := &h.plan.nodes[f.node_idx]; ktn, vtn := &h.plan.nodes[tn.key_node], &h.plan.nodes[tn.child]
@@ -921,7 +932,12 @@ stream_fail_at_depth :: proc(h: ^Stream_Loader, sp: int, kind: Error_Kind, at: u
 @(private, cold)
 stream_check_string_report :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sf: ^Stream_Field, leaf: ^rules.Leaf, s: string, init_fails: rules.Failures, at: u64) -> bool {
 	context = h.ctx; fails := init_fails
-	for fmt_kind in leaf.formats { if !rules.format_valid(fmt_kind, s, h.scratch) { fails += {.Bad_Format} } }
+	if leaf.formats != {} {
+		fmt_leaf := rules.Leaf{formats = leaf.formats, max_length = max(u64)}
+		fmt_fails, _ := rules.judge_string(&fmt_leaf, s, nil, 0, h.scratch)
+		if .No_Memory in fmt_fails { h.oom = true; return false }
+		fails += fmt_fails
+	}
 	return true if fails == {} else stream_emit_leaf_fails(h, h.sp, leaf, fails, false, at, sf)
 }
 
@@ -963,13 +979,23 @@ stream_number_text :: proc(h: ^Stream_Loader, t: tape.Token, buf: []u8) -> (s: s
 		}
 	}
 	if rules.valid_decimal_text(raw) { return raw, false, true, false }
-	ns, nown, nok := rules.normalize_decimal_text(raw, buf, h.scratch)
+	Noted_Alloc :: struct { backing: runtime.Allocator, refused: bool }
+	noted_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		n := (^Noted_Alloc)(data)
+		out, err := n.backing.procedure(n.backing.data, mode, size, align, old, old_size, loc)
+		if err == .Out_Of_Memory { n.refused = true }
+		return out, err
+	}
+	na := Noted_Alloc{backing = h.scratch}
+	ns, nown, nok := rules.normalize_decimal_text(raw, buf, {noted_proc, &na})
+	if !nok && na.refused { h.oom = true }
 	return ns if nok else "", nown if nok else false, nok, false
 }
 
 @(private, cold)
 stream_finish_num_leaf_cold :: proc(h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, small: Maybe(i64)) -> (hook.Regs, hook.Action) {
 	nbuf: [64]u8 = ---; ns, nown, nok, nf := stream_number_text(h, t, nbuf[:]); defer if nown { delete(ns, h.scratch) }
+	if h.oom { return s, .Stop }
 	ok := false
 	if nf { _ = stream_fail(h, .Non_Finite, t.lo, sf = sf) } else if nok { ok = stream_check_num_leaf(h, sf.rule_idx, ns, small, t.lo, sf) }
 	return stream_finish_scalar(h, s, sf, uintptr(s.c) + uintptr(sf.offset), t.lo, ok)
@@ -997,6 +1023,7 @@ stream_f64_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, 
 @(private, cold)
 stream_number_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, dest: uintptr) -> (hook.Regs, hook.Action) {
 	context = h.ctx; nbuf: [64]u8 = ---; ns, nown, nok, nf := stream_number_text(h, t, nbuf[:]); defer if nown { delete(ns, h.scratch) }
+	if h.oom { return s, .Stop }
 	env := stream_scalar_env(h, sf)
 	ok := decode_scalar_common(&env, &h.plan.nodes[sf.node], rawptr(dest), sf.rule_idx, .Not_Null in sf.flags, t.lo, .Non_Finite if nf else (.Number if nok else .Wrong), ns)
 	return stream_finish_scalar(h, s, sf, dest, t.lo, ok)
@@ -1086,7 +1113,7 @@ stream_indirect :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 	case .True:  sk = .True
 	case .False: sk = .False
 	case .String: dok: bool; text, owned, dok = stream_decode_token_text(h, t, buf[:]); if !dok { return s, .Stop }; sk = .String
-	case .Number: nok, nf: bool; text, owned, nok, nf = stream_number_text(h, t, buf[:64]); sk = .Non_Finite if nf else (.Number if nok else .Wrong)
+	case .Number: nok, nf: bool; text, owned, nok, nf = stream_number_text(h, t, buf[:64]); if h.oom { return s, .Stop }; sk = .Non_Finite if nf else (.Number if nok else .Wrong)
 	}
 	defer if owned { delete(text, h.scratch) }
 	ok := decode_scalar_common(&env, tn, rawptr(dest), cur_rule, not_null, t.lo, sk, text)

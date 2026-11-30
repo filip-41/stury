@@ -598,6 +598,7 @@ Obj_Entry :: struct {
 add_block_members :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, b: ^rules.Object) {
 	for &m in b.members {
 		e := obj_entry(g, entries, m.name)
+		if e == nil { return }
 		e.required ||= m.required
 		if !m.only_required { append(&e.parts, Part{node = m.node, extra = &m.rules}) }
 	}
@@ -622,7 +623,7 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 			b := blocks[b_i]
 			for dep in b.dependents {
 				if !entry_present(entries[:], dep.name, depth) { continue }
-				for name in dep.required { obj_entry(g, &entries, name, b).required = true }
+				for name in dep.required { if e := obj_entry(g, &entries, name, b); e != nil { e.required = true } }
 				if dn, has_dn := dep.node.?; has_dn && !seen_deps[dn] {
 					seen_deps[dn] = true
 					dep_parts := make([dynamic]Part, g.scratch)
@@ -696,7 +697,7 @@ obj_entry :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, name: string, block: ^r
 	for &e in entries { if e.name == name { return &e } }
 	e := Obj_Entry{name = name, parts = make([dynamic]Part, g.scratch)}
 	if block != nil && block.additional != rules.NONE { append(&e.parts, Part{node = block.additional}) }
-	append(entries, e)
+	if _, err := append(entries, e); err != nil { return nil }
 	return &entries[len(entries) - 1]
 }
 
@@ -748,22 +749,26 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 	case []rules.Value:
 		if len(x) > 0 {
 			append(&mutants, x[:len(x) - 1])
-			dup := make([]rules.Value, len(x) + 1, g.scratch)
-			copy(dup, x); dup[len(x)] = x[0]
-			append(&mutants, dup)
+			if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+				copy(dup, x); dup[len(x)] = x[0]
+				append(&mutants, dup)
+			}
 		}
-		ext := make([]rules.Value, len(x) + 1, g.scratch)
-		copy(ext, x); ext[len(x)] = rules.Null{}
-		append(&mutants, ext)
+		if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+			copy(ext, x); ext[len(x)] = rules.Null{}
+			append(&mutants, ext)
+		}
 	case []rules.Member_Value:
 		for _, i in x {
-			wo := make([]rules.Member_Value, len(x) - 1, g.scratch)
-			copy(wo[:i], x[:i]); copy(wo[i:], x[i + 1:])
-			append(&mutants, wo)
+			if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
+				copy(wo[:i], x[:i]); copy(wo[i:], x[i + 1:])
+				append(&mutants, wo)
+			}
 		}
-		ext := make([]rules.Member_Value, len(x) + 1, g.scratch)
-		copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
-		append(&mutants, ext)
+		if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
+			copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
+			append(&mutants, ext)
+		}
 	case string:
 		append(&mutants, strings.concatenate({x, x, "x"}, g.scratch))
 	}
@@ -783,11 +788,13 @@ clone_val :: proc(v: rules.Value, allocator: runtime.Allocator, depth := 0) -> r
 	if depth > 64 { return v }
 	#partial switch x in v {
 	case []rules.Value:
-		cp := make([]rules.Value, len(x), allocator)
+		cp, err := make([]rules.Value, len(x), allocator)
+		if err != nil { return v }
 		for e, i in x { cp[i] = clone_val(e, allocator, depth + 1) }
 		return cp
 	case []rules.Member_Value:
-		cp := make([]rules.Member_Value, len(x), allocator)
+		cp, err := make([]rules.Member_Value, len(x), allocator)
+		if err != nil { return v }
 		for m, i in x { cp[i] = {key = m.key, value = clone_val(m.value, allocator, depth + 1)} }
 		return cp
 	}

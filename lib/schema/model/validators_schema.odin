@@ -204,10 +204,16 @@ annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Documen
 		return cloned, cerr if cerr != nil else nil
 	}
 	ov: edit.Overlay
-	if edit.init(&ov, schema_doc, allocator) != nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "overlay"}} }
+	if ierr := edit.init(&ov, schema_doc, allocator); ierr != nil {
+		if aerr, is_oom := ierr.(runtime.Allocator_Error); is_oom { return {}, aerr }
+		return {}, Model_Error{kind = .Bad_Option, want = {text = "overlay"}}
+	}
 	defer edit.destroy(&ov)
 	root_h, rerr := edit.ensure_root(&ov)
-	if rerr != nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "root"}} }
+	if rerr != nil {
+		if aerr, is_oom := rerr.(runtime.Allocator_Error); is_oom { return {}, aerr }
+		return {}, Model_Error{kind = .Bad_Option, want = {text = "root"}}
+	}
 
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
 	annotate_schema_nodes(plan, plan.root, direction, &ov, root_h, mem.dynamic_arena_allocator(&scratch_arena), limit) or_return
@@ -232,7 +238,12 @@ schema_document_raw :: proc(plan: ^Type_Plan, judging: ^Applied, direction: Dire
 	if plan == nil || len(plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
 	desc := describe(plan, direction, allocator, judging) or_return; defer rules.description_destroy(&desc)
 	written, serr := jschema.write_schema(&desc, allocator)
-	if serr.kind != .None { jschema.error_destroy(&serr); return {}, Model_Error{kind = .Unsupported, want = {text = "schema"}} }
+	if serr.kind != .None {
+		kind := serr.kind
+		jschema.error_destroy(&serr)
+		if kind == .No_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
+		return {}, Model_Error{kind = .Unsupported, want = {text = "schema"}}
+	}
 	if !plan.has_named_validators { return written, nil }
 	defer tape.destroy_document(&written)
 	return annotate_schema_document_raw(plan, &written, direction, allocator, limit)

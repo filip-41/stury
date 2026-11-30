@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:io"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -40,14 +41,21 @@ dump_document :: proc(m: ^Model($T), v: ^T, opts := Dump_Opts{}, sink: ^Sink = n
 @(require_results)
 dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> Error {
 	if m == nil || v == nil || tt == nil || len(m.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "value"}} }
+	return dump_tokens_raw(&m.plan, m.judging, rawptr(v), tt, opts, sink, allocator)
+}
+
+@(private, require_results)
+dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^write.Token_Tape, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator) -> Error {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 16 * 1024); defer mem.dynamic_arena_destroy(&arena)
-	scr := mem.dynamic_arena_allocator(&arena)
-	omit_state := Dump_Omit{plan = &m.plan, opts = opts}
-	mem.dynamic_arena_init(&omit_state.defaults, scr, scr); defer mem.dynamic_arena_destroy(&omit_state.defaults)
+	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---
+	regex.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
+	scr := regex.spill_allocator(&spill)
+	omit_state := Dump_Omit{plan = plan, opts = opts}
+	mem.dynamic_arena_init(&omit_state.defaults, scr, scr, block_size = 1024); defer mem.dynamic_arena_destroy(&omit_state.defaults)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
-	if opts.check { dump_check_with_omit(&m.plan, m.judging, rawptr(v), sink, &omit_hook, opts.validators, allocator, scr) or_return }
-	return emit_node(&m.plan, tt, m.plan.root, rawptr(v), &omit_hook, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr) or_return }
+	return emit_node(plan, tt, plan.root, v, &omit_hook, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
 }
 
 @(require_results)

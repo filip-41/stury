@@ -1132,7 +1132,8 @@ reconcile_push_child :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Recon
 @(private = "file")
 reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_node: tape.Node_Index, val: Value) -> edit.Error {
 	alloc := heap_allocator(h)
-	stack := make([dynamic]Reconcile_Pair, 0, 16, alloc)
+	stack, stack_err := make([dynamic]Reconcile_Pair, 0, 16, alloc)
+	if stack_err != nil { return stack_err }
 	defer {
 		for p in stack { release(h, p.val) }
 		delete(stack)
@@ -1154,35 +1155,57 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 			defer edit.destroy_effective_members(eff, owned_keys, alloc)
 			Eff_Info :: struct { handle: edit.Handle, base_val: tape.Node_Index }
 			Eff_Group :: struct { array_h: edit.Handle, has_base: bool, first_base_idx: int, items: [dynamic]Eff_Info }
-			eff_groups := make(map[string]Eff_Group, len(eff), alloc)
+			eff_groups, eg_err := make(map[string]Eff_Group, len(eff), alloc)
+			if eg_err != nil { return eg_err }
 			defer {
 				for _, g in eff_groups { delete(g.items) }
 				delete(eff_groups)
 			}
 			grouped := ov.base.format != nil && ov.base.format.dups == .Group
-			replaced_arr := make(map[string]bool, 4, alloc)
+			replaced_arr, ra_err := make(map[string]bool, len(eff) if grouped else 0, alloc)
+			if ra_err != nil { return ra_err }
 			defer delete(replaced_arr)
 			for m in eff {
-				g, g_exists := eff_groups[m.key]
-				if !g_exists { g = {array_h = edit.NO_HANDLE, first_base_idx = -1} }
+				_, g, just_inserted, me_err := map_entry(&eff_groups, m.key)
+				if me_err != nil { return me_err }
+				if just_inserted { g^ = {array_h = edit.NO_HANDLE, first_base_idx = -1} }
 				if m.base_val != tape.NO_NODE && !m.is_inserted && !g.has_base { g.has_base, g.first_base_idx = true, m.base_idx }
-				if grouped && m.base_val != tape.NO_NODE && !m.is_inserted && replaced_arr[m.key] { eff_groups[m.key] = g; continue }
+				if grouped && m.base_val != tape.NO_NODE && !m.is_inserted && replaced_arr[m.key] { continue }
 				if grouped {
 					if elems, is_arr := replaced_array_elems(ov, m.handle); is_arr {
-						replaced_arr[m.key], g.array_h = true, m.handle
-						if g.items.allocator.procedure == nil { g.items = make([dynamic]Eff_Info, 0, len(elems), alloc) } else { clear(&g.items) }
+						_, ra_ptr, _, ra_merr := map_entry(&replaced_arr, m.key)
+						if ra_merr != nil { return ra_merr }
+						ra_ptr^, g.array_h = true, m.handle
+						if g.items.allocator.procedure == nil {
+							items, items_err := make([dynamic]Eff_Info, 0, len(elems), alloc)
+							if items_err != nil { return items_err }
+							g.items = items
+						} else {
+							clear(&g.items)
+						}
 						for eh in elems { append(&g.items, Eff_Info{handle = eh, base_val = tape.NO_NODE}) or_return }
-						eff_groups[m.key] = g
 						continue
 					}
 				}
-				if g.items.allocator.procedure == nil { g.items = make([dynamic]Eff_Info, 0, 1, alloc) }
+				if g.items.allocator.procedure == nil {
+					items, items_err := make([dynamic]Eff_Info, 0, 1, alloc)
+					if items_err != nil { return items_err }
+					g.items = items
+				}
 				append(&g.items, Eff_Info{handle = m.handle, base_val = m.base_val}) or_return
-				eff_groups[m.key] = g
 			}
-			kept := make(map[string]bool, len(eff_groups), alloc)
+			// Keep cursor key values alive until `kept` and `result_keys` are done borrowing their text.
+			held_keys, hk_err := make([dynamic]Value, 0, len(eff), alloc)
+			if hk_err != nil { return hk_err }
+			defer {
+				for v in held_keys { release(h, v) }
+				delete(held_keys)
+			}
+			kept, kept_err := make(map[string]bool, len(eff_groups), alloc)
+			if kept_err != nil { return kept_err }
 			defer delete(kept)
-			result_keys := make([dynamic]string, 0, len(eff), alloc)
+			result_keys, rk_err := make([dynamic]string, 0, len(eff), alloc)
+			if rk_err != nil { return rk_err }
 			defer delete(result_keys)
 			vc, vs := cursor_open(h, cur.val)
 			if vs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
@@ -1191,12 +1214,18 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 				kv, xv, more, ns := cursor_next(h, &vc)
 				if ns != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
 				if !more { break }
-				defer { release(h, kv); release(h, xv) }
+				defer release(h, xv)
+				if _, aerr := append(&held_keys, kv); aerr != nil {
+					release(h, kv)
+					return aerr
+				}
 				kname := text_of(kv)
 				append(&result_keys, kname) or_return
 				if g, exists := eff_groups[kname]; exists {
 					infos := g.items[:]
-					kept[kname] = true
+					_, kept_ptr, _, kept_merr := map_entry(&kept, kname)
+					if kept_merr != nil { return kept_merr }
+					kept_ptr^ = true
 					if grouped && (g.array_h != edit.NO_HANDLE || len(infos) > 1 || (type_of(xv) == .Array && len(infos) == 1 && edit.node_kind(ov, infos[0].handle) != .Array)) {
 						new_arr := type_of(xv) == .Array
 						if !new_arr && (g.array_h != edit.NO_HANDLE || len(infos) > 1) {
@@ -1205,10 +1234,12 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 						}
 						if new_n := length_of(h, xv) if new_arr else 1; new_n == len(infos) {
 							for i in 0 ..< new_n {
-								ev := retain(xv)
+								ev: Value
 								if new_arr {
 									es: Status
 									if ev, es = element(h, xv, i); es != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
+								} else {
+									ev = retain(xv)
 								}
 								reconcile_push_child(h, ov, &stack, cur.target, infos[i].handle, infos[i].base_val, ev) or_return
 							}
@@ -1269,13 +1300,17 @@ reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []strin
 	if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
 		n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
 	}
-	slot_of := make(map[string]u32, len(eff), alloc)
+	slot_of, so_err := make(map[string]u32, len(eff), alloc)
+	if so_err != nil { return so_err }
 	defer delete(slot_of)
 	for m in eff {
 		if m.key in slot_of { return nil }
-		slot_of[m.key] = u32(n_base + m.insert_idx if m.is_inserted else m.base_idx)
+		_, slot_ptr, _, me_err := map_entry(&slot_of, m.key)
+		if me_err != nil { return me_err }
+		slot_ptr^ = u32(n_base + m.insert_idx if m.is_inserted else m.base_idx)
 	}
-	order := make([]u32, len(keys), alloc)
+	order, ord_err := make([]u32, len(keys), alloc)
+	if ord_err != nil { return ord_err }
 	defer delete(order, alloc)
 	moved := false
 	for k, i in keys {

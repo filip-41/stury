@@ -1,8 +1,10 @@
 package query_test
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:test/util"
 
@@ -155,4 +157,117 @@ quantile_by_selection_equals_the_sorted_array :: proc(t: ^testing.T) {
 	m, ms := query.median(h, small)
 	testing.expect_value(t, ms, query.Status.Ok)
 	testing.expect_value(t, as_json(h, m), `3`)
+}
+
+// Comparing or sorting a wide document big integer against a .Big integer propagates OOM cleanly instead of returning
+// .Ok with a corrupted sort order.
+@(test)
+sort_and_compare_wide_node_against_big_propagates_oom :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Same 100-digit magnitude so compare_node_big_against_big must parse the node decimal text via big.int_atoi.
+	wide_a :: "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+	wide_b :: "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+
+	// Sweep every allocation failure point during object form sorting (ordering.odin:compare_forms).
+	Sweep_State :: struct {
+		leaked: int,
+		wrong:  int,
+	}
+	run_sort :: proc(data: rawptr, alloc: runtime.Allocator) {
+		st := (^Sweep_State)(data)
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+		{
+			doc, err := build_text(`{"k":` + wide_a + `}`, allocator = alloc)
+			if err != nil {
+				return
+			}
+			obj_node, ns := query.document_value(&h, doc, true)
+			if ns != .Ok {
+				tape.destroy(&doc)
+				query.clear_error(&h)
+				return
+			}
+			defer query.release(&h, obj_node)
+
+			big_b, ok_b, bs := query.parse_number(&h, wide_b)
+			if !ok_b || bs != .Ok {
+				query.clear_error(&h)
+				return
+			}
+			obj_big, os := query.make_object(&h, 1)
+			if os != .Ok {
+				query.release(&h, big_b)
+				query.clear_error(&h)
+				return
+			}
+			if ps := query.object_put(&h, &obj_big, query.text_borrowed("k"), big_b); ps != .Ok {
+				query.release(&h, obj_big)
+				query.clear_error(&h)
+				return
+			}
+			defer query.release(&h, obj_big)
+
+			arr, as := query.make_array(&h, 2)
+			if as != .Ok {
+				query.clear_error(&h)
+				return
+			}
+			defer query.release(&h, arr)
+			if query.append_owned(&h, &arr, query.retain(obj_big)) != .Ok || query.append_owned(&h, &arr, query.retain(obj_node)) != .Ok {
+				query.clear_error(&h)
+				return
+			}
+
+			sorted, ss := query.sort_by(&h, arr)
+			if ss != .Ok {
+				if h.err.kind != .Memory {
+					st.wrong += 1
+				}
+				query.clear_error(&h)
+			} else {
+				defer query.release(&h, sorted)
+				// When sort succeeds, obj_node (wide_a) must precede obj_big (wide_b), and no Memory error may linger.
+				if h.err.kind != .None || query.items_of(sorted)[0].kind != .Node {
+					st.wrong += 1
+				}
+			}
+		}
+		st.leaked += int(query.heap_live(&h))
+	}
+	st: Sweep_State
+	sweep := util.sweep_failures(run_sort, &st)
+	testing.expect(t, sweep.runs > 10)
+	testing.expect_value(t, sweep.bad, 0)
+	testing.expect_value(t, st.wrong, 0)
+	testing.expect_value(t, st.leaked, 0)
+
+	// Tight memory budget directly triggers OOM in compare / equal / numbers_equal on wide .Node vs .Big.
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	node_a := read_text(t, h, wide_a)
+	defer query.release(h, node_a)
+	big_b, ok_b, bs := query.parse_number(h, wide_b)
+	testing.expect(t, ok_b && bs == .Ok)
+	defer query.release(h, big_b)
+
+	h.limit = h.used + 8
+	_, cs := query.compare(h, node_a, big_b)
+	testing.expect_value(t, cs, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	_, es := query.equal(h, node_a, big_b)
+	testing.expect_value(t, es, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+
+	eq := query.numbers_equal(h, node_a, big_b)
+	testing.expect(t, !eq)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
+	query.clear_error(h)
+	h.limit = 0
 }

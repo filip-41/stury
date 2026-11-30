@@ -506,3 +506,29 @@ threads_read_a_group_through_their_own_indexes :: proc(t: ^testing.T) {
 		testing.expect_value(t, readers[i].wrong, 0)
 	}
 }
+
+@(test)
+element_key_guards_root_no_node_and_oob :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	k, ok := tape.element_key(nil, tape.ROOT)
+	testing.expect(t, !ok && k == tape.NO_NODE)
+
+	empty := tape.Document{}
+	for at in ([?]tape.Node_Index{tape.ROOT, tape.Node_Index(1), tape.NO_NODE}) {
+		ek, eok := tape.element_key(&empty, at)
+		testing.expect(t, !eok && ek == tape.NO_NODE)
+	}
+
+	nodes := [3]tape.Node{
+		container(0, 3, 1, .Object),
+		scalar(0, 1, .String, .Key),
+		scalar(1, 1, .Number),
+	}
+	doc := tape.Document{src = transmute([]u8)string("a1"), nodes = nodes[:]}
+	for at in ([?]tape.Node_Index{tape.ROOT, tape.Node_Index(3), tape.Node_Index(99), tape.NO_NODE}) {
+		ek, eok := tape.element_key(&doc, at)
+		testing.expect(t, !eok && ek == tape.NO_NODE)
+	}
+	vk, vok := tape.element_key(&doc, tape.Node_Index(2))
+	testing.expect(t, vok && vk == tape.Node_Index(1))
+}

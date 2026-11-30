@@ -50,7 +50,11 @@ small_stack_push :: #force_inline proc(h: ^Heap, s: ^Small_Stack($T, $N), item: 
 		return .Ok
 	}
 	if s.dyn.allocator.procedure == nil {
-		s.dyn = make([dynamic]T, 0, 2 * N, h.allocator)
+		dyn, derr := make([dynamic]T, 0, 2 * N, heap_allocator(h))
+		if derr != nil {
+			return fail_memory(h)
+		}
+		s.dyn = dyn
 	}
 	if _, err := append(&s.dyn, item); err != nil {
 		return fail_memory(h)
@@ -109,10 +113,19 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res
 	if !open {
 		return r, .Ok
 	}
+	if h.err.kind == .Memory {
+		return 0, .Error
+	}
 	if r, open = compare_flat(h, a, b, coll); !open {
 		return r, .Ok
 	}
-	stack := make([dynamic]Compare_Frame, 0, 8, h.allocator)
+	if h.err.kind == .Memory {
+		return 0, .Error
+	}
+	stack, serr := make([dynamic]Compare_Frame, 0, 8, heap_allocator(h))
+	if serr != nil {
+		return 0, fail_memory(h)
+	}
 	defer {
 		for &f in stack {
 			drop_frame(h, &f)
@@ -153,6 +166,11 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res
 		f.i += 1
 		r, open = compare_head(h, x, y, coll)
 		if open {
+			if h.err.kind == .Memory {
+				release(h, x)
+				release(h, y)
+				return 0, .Error
+			}
 			if len(stack) + below > depth_limit(h) {
 				release(h, x)
 				release(h, y)
@@ -199,7 +217,12 @@ compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 		return 0, false
 	}
 	#partial switch ta {
-	case .Number:        return compare_numbers(h, a, b), false
+	case .Number:
+		r := compare_numbers(h, a, b)
+		if r == 0 && h.err.kind == .Memory {
+			return 0, true
+		}
+		return r, false
 	case .String:        x, y := text_of(a), text_of(b); return int(x > y) - int(x < y), false
 	case .Bytes:         return compare_bytes(bytes_of(a), bytes_of(b)), false
 	case .Array, .Object: return 0, true
@@ -241,7 +264,10 @@ compare_keys :: proc(h: ^Heap, f: ^Compare_Frame) -> (res: int, status: Status) 
 
 @(private, require_results)
 sorted_keys :: proc(h: ^Heap, v: Value) -> (res: [dynamic]Value, status: Status) {
-	keys := make([dynamic]Value, 0, length_of(h, v), h.allocator)
+	keys, kerr := make([dynamic]Value, 0, length_of(h, v), heap_allocator(h))
+	if kerr != nil {
+		return nil, fail_memory(h)
+	}
 	defer if status != .Ok {
 		drop_values(h, &keys)
 	}

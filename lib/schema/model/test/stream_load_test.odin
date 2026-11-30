@@ -1109,3 +1109,48 @@ model_streaming_built_refuses_repeat_in_unknown :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+stream_escaped_map_key_pointer_asan :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Escaped map key <= 128 B whose value fails validation must not leave a dangling stack pointer in `f.cur_key`.
+	m, cerr := model.compile(nil, map[string]i64)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	out: map[string]i64
+	defer model.free_value(&out, type_info_of(map[string]i64), context.allocator)
+	err := stream_load(&m, `{"a\nb":"not_an_int"}`, &out)
+	defer model.error_destroy(err)
+	me, ok := err.(model.Model_Error)
+	testing.expectf(t, ok && me.kind == .Wrong_Kind && me.pointer == "/a\nb", "got %v", err)
+
+	sink: model.Sink
+	defer model.destroy(&sink)
+	err2 := stream_load(&m, `{"k\/1":"bad","k~2":"also_bad"}`, &out, &sink)
+	defer model.error_destroy(err2)
+	testing.expect_value(t, len(sink.entries), 2)
+	if len(sink.entries) == 2 {
+		testing.expect_value(t, sink.entries[0].pointer, "/k~11")
+		testing.expect_value(t, sink.entries[1].pointer, "/k~02")
+	}
+}
+
+@(test)
+stream_oom_regex_format_and_long_number :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Re_Holder :: struct {
+		pat: string `model:"format=regex"`,
+	}
+	m, cerr := model.compile(nil, Re_Holder)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	out: Re_Holder
+	defer model.free_value(&out, type_info_of(Re_Holder), context.allocator)
+	f := util.Failing{backing = context.allocator, fail_at = 0}
+	err := stream_load(&m, `{"pat":"^[a-z]+$"}`, &out, opts = {scratch = util.failing_allocator(&f)})
+	defer model.error_destroy(err)
+	_, is_oom := err.(runtime.Allocator_Error)
+	testing.expectf(t, is_oom, "expected Out_Of_Memory for regex format OOM, got %v", err)
+}

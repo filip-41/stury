@@ -45,22 +45,33 @@ Step :: union #no_nil {
 // The RFC 6901 pointer of the `Name` and `Index` steps of `steps`, `""` for none, owned by the caller.
 pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string, err: runtime.Allocator_Error) {
 	ibuf: [24]u8 = ---
-	n, escapes := 0, 0
+	total: u64
+	has_escapes := false
 	for s in steps {
-		n += 1
+		total += 1
 		#partial switch v in s {
-		case Name:  e := spell.token_escaped_len(string(v)); n += e; escapes += e - len(v)
-		case Index: n += spell.put_i64(&ibuf[0], i64(v))
+		case Name:
+			e := spell.token_escaped_len(string(v))
+			if e < len(v) {
+				return "", .Out_Of_Memory
+			}
+			total += u64(e)
+			has_escapes |= e != len(v)
+		case Index:
+			total += u64(spell.put_i64(&ibuf[0], i64(v)))
+		}
+		if total > u64(max(int)) {
+			return "", .Out_Of_Memory
 		}
 	}
-	if n == 0 { return "", nil }
-	buf := runtime.mem_alloc_non_zeroed(n, 1, allocator) or_return
+	if total == 0 { return "", nil }
+	buf := runtime.mem_alloc_non_zeroed(int(total), 1, allocator) or_return
 	w := 0
 	for s in steps {
 		buf[w] = '/'
 		w += 1
 		#partial switch v in s {
-		case Name:  w += copy(buf[w:], string(v)) if escapes == 0 else spell.token_escape(buf[w:], string(v))
+		case Name:  w += copy(buf[w:], string(v)) if !has_escapes else spell.token_escape(buf[w:], string(v))
 		case Index: w += copy(buf[w:], ibuf[:spell.put_i64(&ibuf[0], i64(v))])
 		}
 	}

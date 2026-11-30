@@ -35,8 +35,15 @@ conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables:
 		refuse_plan(b, .No_Memory)
 		return
 	}
-	for node in reached_first(b, &d, tables) {
-		settle_unevaluated(b, &d, node, b.p.allocator)
+	order := reached_first(b, &d, tables)
+	settled, serr := make([]bool, len(d.nodes), tables)
+	if serr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
+	for node in order {
+		settle_unevaluated(b, &d, node, settled, b.p.allocator)
+		settled[node] = true
 	}
 	inline_patterns(b, &d, arena, tables)
 	return d

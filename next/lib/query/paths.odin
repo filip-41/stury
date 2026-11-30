@@ -310,9 +310,14 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 			chain_n += 1
 		} else {
 			if chain_dyn.allocator.procedure == nil {
-				chain_dyn = make([dynamic]Value, 0, len(keys), heap_allocator(h))
+				dyn, derr := make([dynamic]Value, 0, len(keys), heap_allocator(h))
+				if derr != nil {
+					release(h, child)
+					s = fail_memory(h)
+					break
+				}
+				chain_dyn = dyn
 				if _, err := append(&chain_dyn, ..chain_buf[:chain_n]); err != nil {
-					release(h, cur)
 					release(h, child)
 					s = fail_memory(h)
 					break
@@ -320,7 +325,6 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 				chain_n = 0
 			}
 			if _, err := append(&chain_dyn, cur); err != nil {
-				release(h, cur)
 				release(h, child)
 				s = fail_memory(h)
 				break

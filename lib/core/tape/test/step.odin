@@ -1,5 +1,6 @@
 package tape_test
 
+import "base:runtime"
 import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:test/util"
@@ -355,4 +356,20 @@ a_paths_pointer_escapes_its_names :: proc(t: ^testing.T) {
 	root, rerr := tape.pointer_of(nil, context.allocator)
 	testing.expect_value(t, rerr, nil)
 	testing.expect_value(t, root, "")
+
+	plain := [?]tape.Step{tape.Name("foo"), tape.Index(-1), tape.Index(0)}
+	pptr, perr := tape.pointer_of(plain[:], context.allocator)
+	defer delete(pptr)
+	testing.expect_value(t, perr, nil)
+	testing.expect_value(t, pptr, "/foo/-1/0")
+
+	all_steps := [?]tape.Step{tape.All{}, tape.Name("")}
+	aptr, aerr := tape.pointer_of(all_steps[:], context.allocator)
+	defer delete(aptr)
+	testing.expect_value(t, aerr, nil)
+	testing.expect_value(t, aptr, "//")
+
+	oom_ptr, oom_err := tape.pointer_of(steps[:], runtime.nil_allocator())
+	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, oom_ptr, "")
 }

@@ -68,69 +68,248 @@ Nothing :: enum u8 {
 	No,
 }
 
-// Whether `node` accepts every value without restriction.
 @(private)
-judges_nothing :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index) -> bool {
-	if node == rules.NONE { return true }
-	if state, seen := b.nothing[node]; seen { return state == .Yes }
-	if !put_checked(b, &b.nothing, node, .Checking) { return false }
-	res := false
-	defer b.nothing[node] = .Yes if res else .No
+Nothing_Stage :: enum u8 {
+	Array_Items,
+	Array_Prefix,
+	Obj_Additional,
+	Obj_Keys,
+	Obj_Members,
+	Obj_Patterns,
+	Obj_Dependents,
+	Ref,
+	Dynamic_Ref,
+	All_Of,
+	Any_Of,
+	Cond_Then,
+	Cond_Other,
+	Uneval_Items,
+	Uneval_Props,
+	Done,
+}
 
+@(private)
+Nothing_Frame :: struct {
+	node:        rules.Node_Index,
+	scope:       i32,
+	saved_scope: i32,
+	stage:       Nothing_Stage,
+	idx:         int,
+}
+
+@(private = "file")
+local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.Node_Index) -> (ok: bool, has_children: bool) {
 	n := &d.nodes[node]
 	if n.kinds != rules.EVERY_KIND || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 {
-		return false
+		return false, false
 	}
 	r := n.rules
 	if r.minimum != "" || r.maximum != "" || r.multiple_of != "" || r.pattern != "" || (r.assert_format && rules.format_of(r.format) != .None) || r.unique || r.min_length > 0 || r.max_length != nil || r.min_items > 0 || r.max_items != nil || r.min_members > 0 || r.max_members != nil {
-		return false
+		return false, false
 	}
 	if n.array >= 0 {
 		a := &d.arrays[n.array]
-		if a.contains != nil || !judges_nothing(b, d, a.items) { return false }
-		for p in a.prefix {
-			if !judges_nothing(b, d, p) { return false }
-		}
+		if a.contains != nil { return false, false }
+		if a.items != rules.NONE || len(a.prefix) > 0 { has_children = true }
 	}
 	if n.object >= 0 {
 		o := &d.objects[n.object]
-		if !judges_nothing(b, d, o.additional) || !judges_nothing(b, d, o.keys) { return false }
+		if o.additional != rules.NONE || o.keys != rules.NONE { has_children = true }
 		for m in o.members {
-			if m.required || m.rules != {} || !judges_nothing(b, d, m.node) { return false }
+			if m.required || m.rules != {} { return false, false }
+			if m.node != rules.NONE { has_children = true }
 		}
 		for p in o.patterns {
-			if !judges_nothing(b, d, p.node) { return false }
+			if p.node != rules.NONE { has_children = true }
 		}
 		for dep in o.dependents {
-			if len(dep.required) > 0 { return false }
-			if dn, has := dep.node.?; has && !judges_nothing(b, d, dn) { return false }
+			if len(dep.required) > 0 { return false, false }
+			if dn, has := dep.node.?; has && dn != rules.NONE { has_children = true }
 		}
 	}
-	if r_node, has := n.ref.?; has && !judges_nothing(b, d, r_node) { return false }
-	if dr, has := n.dynamic_ref.?; has && !judges_nothing(b, d, dynamic_target(b, d, n, dr)) {
+	if rn, has := n.ref.?; has && rn != rules.NONE { has_children = true }
+	if n.dynamic_ref != nil { has_children = true }
+	if len(n.all_of) > 0 || len(n.any_of) > 0 { has_children = true }
+	if n.cond.test != nil && (n.cond.then != nil || n.cond.other != nil) { has_children = true }
+	if n.unevaluated_items != nil || n.unevaluated_properties != nil { has_children = true }
+	return true, has_children
+}
+
+// Whether `node` accepts every value without restriction in the current dynamic scope.
+@(private)
+judges_nothing :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index) -> bool {
+	if node == rules.NONE { return true }
+	saved_root_scope := b.scope
+	defer b.scope = saved_root_scope
+
+	enter_scope(b, d, b.arena, node)
+	if b.err.kind != .None { return false }
+	root_key := [2]i32{i32(node), b.scope}
+	if state, seen := b.nothing[root_key]; seen { return state == .Yes }
+	lok, has_children := local_judges_nothing(d, node)
+	if !lok {
+		put_checked(b, &b.nothing, root_key, .No)
 		return false
 	}
-	for a in n.all_of {
-		if !judges_nothing(b, d, a) { return false }
+	if !has_children {
+		put_checked(b, &b.nothing, root_key, .Yes)
+		return true
 	}
-	if len(n.any_of) > 0 {
-		ok := false
-		for a in n.any_of {
-			if judges_nothing(b, d, a) {
-				ok = true
-				break
+
+	stack := &b.nothing_stack
+	clear(stack)
+	if !put_checked(b, &b.nothing, root_key, .Checking) { return false }
+	if !push_checked(b, stack, Nothing_Frame{node = node, scope = b.scope, saved_scope = saved_root_scope}) {
+		b.nothing[root_key] = .No
+		return false
+	}
+
+	for len(stack) > 0 {
+		f := &stack[len(stack) - 1]
+		b.scope = f.scope
+		n := &d.nodes[f.node]
+
+		child := rules.NONE
+		in_any := false
+		next_child: for f.stage != .Done && child == rules.NONE {
+			switch f.stage {
+			case .Array_Items:
+				f.stage = .Array_Prefix
+				if n.array >= 0 { child = d.arrays[n.array].items }
+			case .Array_Prefix:
+				if n.array >= 0 && f.idx < len(d.arrays[n.array].prefix) {
+					child = d.arrays[n.array].prefix[f.idx]
+					f.idx += 1
+				} else {
+					f.stage, f.idx = .Obj_Additional, 0
+				}
+			case .Obj_Additional:
+				f.stage = .Obj_Keys
+				if n.object >= 0 { child = d.objects[n.object].additional }
+			case .Obj_Keys:
+				f.stage = .Obj_Members
+				if n.object >= 0 { child = d.objects[n.object].keys }
+			case .Obj_Members:
+				if n.object >= 0 && f.idx < len(d.objects[n.object].members) {
+					child = d.objects[n.object].members[f.idx].node
+					f.idx += 1
+				} else {
+					f.stage, f.idx = .Obj_Patterns, 0
+				}
+			case .Obj_Patterns:
+				if n.object >= 0 && f.idx < len(d.objects[n.object].patterns) {
+					child = d.objects[n.object].patterns[f.idx].node
+					f.idx += 1
+				} else {
+					f.stage, f.idx = .Obj_Dependents, 0
+				}
+			case .Obj_Dependents:
+				if n.object >= 0 && f.idx < len(d.objects[n.object].dependents) {
+					dep := d.objects[n.object].dependents[f.idx]
+					f.idx += 1
+					if dn, has := dep.node.?; has { child = dn }
+				} else {
+					f.stage, f.idx = .Ref, 0
+				}
+			case .Ref:
+				f.stage = .Dynamic_Ref
+				if rn, has := n.ref.?; has { child = rn }
+			case .Dynamic_Ref:
+				f.stage = .All_Of
+				if dr, has := n.dynamic_ref.?; has { child = dynamic_target(b, d, n, dr) }
+			case .All_Of:
+				if f.idx < len(n.all_of) {
+					child = n.all_of[f.idx]
+					f.idx += 1
+				} else {
+					f.stage, f.idx = .Any_Of, 0
+				}
+			case .Any_Of:
+				if len(n.any_of) == 0 {
+					f.stage = .Cond_Then
+				} else if f.idx < len(n.any_of) {
+					child = n.any_of[f.idx]
+					f.idx += 1
+					in_any = true
+					if child == rules.NONE {
+						f.stage, f.idx = .Cond_Then, 0
+						in_any = false
+					}
+				} else {
+					break next_child
+				}
+			case .Cond_Then:
+				f.stage = .Cond_Other
+				if n.cond.test != nil {
+					if th, has := n.cond.then.?; has { child = th }
+				}
+			case .Cond_Other:
+				f.stage = .Uneval_Items
+				if n.cond.test != nil {
+					if ot, has := n.cond.other.?; has { child = ot }
+				}
+			case .Uneval_Items:
+				f.stage = .Uneval_Props
+				if ui, has := n.unevaluated_items.?; has { child = ui }
+			case .Uneval_Props:
+				f.stage = .Done
+				if up, has := n.unevaluated_properties.?; has { child = up }
+			case .Done:
 			}
 		}
-		if !ok { return false }
+
+		res := false
+		finished := false
+		if child != rules.NONE {
+			enter_scope(b, d, b.arena, child)
+			if b.err.kind != .None { return false }
+			child_scope := b.scope
+			child_key := [2]i32{i32(child), child_scope}
+			if state, seen := b.nothing[child_key]; seen {
+				res = state == .Yes
+			} else if c_ok, c_has := local_judges_nothing(d, child); !c_ok {
+				if !put_checked(b, &b.nothing, child_key, .No) { return false }
+				res = false
+			} else if !c_has {
+				if !put_checked(b, &b.nothing, child_key, .Yes) { return false }
+				res = true
+			} else {
+				if !put_checked(b, &b.nothing, child_key, .Checking) { return false }
+				if !push_checked(b, stack, Nothing_Frame{node = child, scope = child_scope, saved_scope = f.scope}) {
+					b.nothing[child_key] = .No
+					return false
+				}
+				continue
+			}
+			if in_any {
+				if res { f.stage, f.idx = .Cond_Then, 0 }
+				continue
+			}
+			if res { continue }
+			finished, res = true, false
+		} else if f.stage == .Any_Of {
+			finished, res = true, false
+		} else {
+			finished, res = true, true
+		}
+
+		for finished {
+			done := pop(stack)
+			b.nothing[{i32(done.node), done.scope}] = .Yes if res else .No
+			b.scope = done.saved_scope
+			if len(stack) == 0 { return res }
+			parent := &stack[len(stack) - 1]
+			if parent.stage == .Any_Of {
+				if res { parent.stage, parent.idx = .Cond_Then, 0 }
+				finished = false
+			} else if res {
+				finished = false
+			} else {
+				res = false
+			}
+		}
 	}
-	if n.cond.test != nil {
-		if th, has := n.cond.then.?; has && !judges_nothing(b, d, th) { return false }
-		if ot, has := n.cond.other.?; has && !judges_nothing(b, d, ot) { return false }
-	}
-	if ui, has := n.unevaluated_items.?; has && !judges_nothing(b, d, ui) { return false }
-	if up, has := n.unevaluated_properties.?; has && !judges_nothing(b, d, up) { return false }
-	res = true
-	return true
+	return false
 }
 
 @(private)
@@ -142,9 +321,10 @@ Static_Set :: struct {
 }
 
 // Walks the `$ref` and `allOf` closure of `node` on an explicit stack held in `scratch` and freed on return. A node
-// whose own walk settled stands in for its closure.
+// whose own walk settled stands in for its closure. Reaching a node not yet settled indicates a `$ref`/`allOf` cycle
+// and marks the closure non-static so mutual `unevaluated*` nodes never strip one another.
 @(private = "file")
-probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, scratch: runtime.Allocator) -> (out: Static_Set) {
+probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, scratch: runtime.Allocator) -> (out: Static_Set) {
 	out.static = true
 	seen := make(map[rules.Node_Index]bool, 16, scratch)
 	stack := make([dynamic]rules.Node_Index, scratch)
@@ -159,6 +339,10 @@ probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index,
 		if at == rules.NONE || at in seen { continue }
 		if _, err := map_insert(&seen, at, true); err != nil {
 			refuse_plan(b, .No_Memory)
+			return
+		}
+		if at != node && !settled[at] {
+			out.static = false
 			return
 		}
 		if known, done := b.closure_sets[at]; done && at != node {
@@ -261,11 +445,11 @@ remember_closure :: proc(b: ^Builder, node: rules.Node_Index, found: Static_Set,
 // Rewrites `unevaluatedProperties` / `unevaluatedItems` directly into `additionalProperties` / `items` when all
 // evaluated members/items of `node` are statically known.
 @(private)
-settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, scratch: runtime.Allocator) {
+settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, scratch: runtime.Allocator) {
 	n := &d.nodes[node]
 	if up, has := n.unevaluated_properties.?; has {
 		n.unevaluated_properties = nil
-		st := probe_static(b, d, node, scratch)
+		st := probe_static(b, d, node, settled, scratch)
 		n.unevaluated_properties = up
 		remember_closure(b, node, st, n)
 		if st.static {
@@ -286,7 +470,7 @@ settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_
 	}
 	if ui, has := n.unevaluated_items.?; has {
 		n.unevaluated_items = nil
-		st := probe_static(b, d, node, scratch)
+		st := probe_static(b, d, node, settled, scratch)
 		n.unevaluated_items = ui
 		remember_closure(b, node, st, n)
 		if st.static {
@@ -307,13 +491,18 @@ settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_
 	}
 }
 
-// Builds the runtime `Evaluates` descriptor for `node` in the current dynamic scope.
-// Keeps child `^Evaluates` edges in `ev.refs` so cyclic `$ref`s never lose evaluations,
-// and distinguishes `skip_own_uneval` cache keys so sibling `unevaluated*` never alias.
 @(private)
-evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, skip_own_uneval := false) -> ^Evaluates {
+Eval_Work :: struct {
+	ev:              ^Evaluates,
+	node:            rules.Node_Index,
+	scope:           i32,
+	skip_own_uneval: bool,
+}
+
+@(private = "file")
+queue_eval :: proc(b: ^Builder, arena: runtime.Allocator, queue: ^[dynamic]Eval_Work, node: rules.Node_Index, scope: i32, skip_own_uneval := false) -> ^Evaluates {
 	if node == rules.NONE { return nil }
-	key := block_key(typeid_of(Evaluates), i32(node) * 2 + (1 if skip_own_uneval else 0), b.scope)
+	key := block_key(typeid_of(Evaluates), i32(node) * 2 + (1 if skip_own_uneval else 0), scope)
 	if cached, ok := b.evaluated[key]; ok { return cached }
 	ev, err := new(Evaluates, arena)
 	if err != nil {
@@ -321,13 +510,35 @@ evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		return nil
 	}
 	if !put_checked(b, &b.evaluated, key, ev) { return nil }
-	names := make([dynamic]string, arena)
-	patterns := make([dynamic]^regex.Regex, arena)
-	refs := make([dynamic]^Evaluates, arena)
-	inners := make([dynamic]Inner, arena)
-	collect_evaluates(b, d, arena, node, skip_own_uneval, ev, &names, &patterns, &refs, &inners)
-	ev.names, ev.patterns, ev.refs, ev.inner = names[:], patterns[:], refs[:], inners[:]
+	if !push_checked(b, queue, Eval_Work{ev = ev, node = node, scope = scope, skip_own_uneval = skip_own_uneval}) { return nil }
 	return ev
+}
+
+// Builds the runtime `Evaluates` descriptor for `node` in the current dynamic scope using an explicit worklist.
+// Keeps child `^Evaluates` edges in `ev.refs` so cyclic `$ref`s never lose evaluations,
+// and distinguishes `skip_own_uneval` cache keys so sibling `unevaluated*` never alias.
+@(private)
+evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, skip_own_uneval := false) -> ^Evaluates {
+	if node == rules.NONE { return nil }
+	base := len(b.eval_queue)
+	defer resize(&b.eval_queue, base)
+
+	root := queue_eval(b, arena, &b.eval_queue, node, b.scope, skip_own_uneval)
+	if len(b.eval_queue) == base { return root }
+
+	saved_scope := b.scope
+	defer b.scope = saved_scope
+	for head := base; head < len(b.eval_queue) && b.err.kind == .None; head += 1 {
+		w := b.eval_queue[head]
+		b.scope = w.scope
+		names := make([dynamic]string, arena)
+		patterns := make([dynamic]^regex.Regex, arena)
+		refs := make([dynamic]^Evaluates, arena)
+		inners := make([dynamic]Inner, arena)
+		collect_evaluates(b, d, arena, w.node, w.skip_own_uneval, w.ev, &names, &patterns, &refs, &inners, &b.eval_queue)
+		w.ev.names, w.ev.patterns, w.ev.refs, w.ev.inner = names[:], patterns[:], refs[:], inners[:]
+	}
+	return root
 }
 
 // Registers the `Static_Eval` of `root`. `finish_static_evals` fills it once every `Evaluates` is complete.
@@ -381,15 +592,15 @@ register_inner_static :: proc(b: ^Builder, ev: ^Evaluates) {
 }
 
 @(private = "file")
-collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, skip_own_uneval: bool, ev: ^Evaluates, names: ^[dynamic]string, patterns: ^[dynamic]^regex.Regex, refs: ^[dynamic]^Evaluates, inners: ^[dynamic]Inner) {
-	push_scoped_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, target: rules.Node_Index, refs: ^[dynamic]^Evaluates) {
+collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, skip_own_uneval: bool, ev: ^Evaluates, names: ^[dynamic]string, patterns: ^[dynamic]^regex.Regex, refs: ^[dynamic]^Evaluates, inners: ^[dynamic]Inner, queue: ^[dynamic]Eval_Work) {
+	push_scoped_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, target: rules.Node_Index, refs: ^[dynamic]^Evaluates, queue: ^[dynamic]Eval_Work) {
 		saved := b.scope
 		enter_scope(b, d, arena, target)
-		sub := evaluates(b, d, arena, target)
+		sub := queue_eval(b, arena, queue, target, b.scope)
 		b.scope = saved
 		if sub != nil { push_checked(b, refs, sub) }
 	}
-	push_arms :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, kind: Inner_Kind, nodes: []rules.Node_Index, inners: ^[dynamic]Inner) {
+	push_arms :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, kind: Inner_Kind, nodes: []rules.Node_Index, inners: ^[dynamic]Inner, queue: ^[dynamic]Eval_Work) {
 		if len(nodes) == 0 { return }
 		arms, aerr := make([]i32, len(nodes), arena)
 		evals, eerr := make([]^Evaluates, len(nodes), arena)
@@ -399,7 +610,7 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 		}
 		for a, i in nodes {
 			arms[i] = arm_record(b, d, arena, a, nil)
-			evals[i] = evaluates(b, d, arena, a)
+			evals[i] = queue_eval(b, arena, queue, a, b.scope)
 		}
 		push_checked(b, inners, Inner{kind = kind, arms = arms, evals = evals})
 	}
@@ -439,7 +650,7 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 					kind = .Dependent,
 					name = clone_str(b, arena, dep.name),
 					body = arm_record(b, d, arena, dn, nil),
-					body_eval = evaluates(b, d, arena, dn),
+					body_eval = queue_eval(b, arena, queue, dn, b.scope),
 				})
 			}
 		}
@@ -448,22 +659,22 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 		ev.all_items ||= n.unevaluated_items != nil
 		ev.all_members ||= n.unevaluated_properties != nil
 	}
-	if r, has := n.ref.?; has { push_scoped_ref(b, d, arena, r, refs) }
-	if dr, has := n.dynamic_ref.?; has { push_scoped_ref(b, d, arena, dynamic_target(b, d, n, dr), refs) }
+	if r, has := n.ref.?; has { push_scoped_ref(b, d, arena, r, refs, queue) }
+	if dr, has := n.dynamic_ref.?; has { push_scoped_ref(b, d, arena, dynamic_target(b, d, n, dr), refs, queue) }
 	for a in n.all_of {
-		if sub := evaluates(b, d, arena, a); sub != nil { push_checked(b, refs, sub) }
+		if sub := queue_eval(b, arena, queue, a, b.scope); sub != nil { push_checked(b, refs, sub) }
 	}
-	push_arms(b, d, arena, .Any, n.any_of, inners)
-	push_arms(b, d, arena, .One, n.one_of, inners)
+	push_arms(b, d, arena, .Any, n.any_of, inners, queue)
+	push_arms(b, d, arena, .One, n.one_of, inners, queue)
 	if test, has := n.cond.test.?; has {
-		inn := Inner{kind = .If, test = arm_record(b, d, arena, test, nil), then = -1, other = -1, test_eval = evaluates(b, d, arena, test)}
+		inn := Inner{kind = .If, test = arm_record(b, d, arena, test, nil), then = -1, other = -1, test_eval = queue_eval(b, arena, queue, test, b.scope)}
 		if th, has_th := n.cond.then.?; has_th {
 			inn.then = arm_record(b, d, arena, th, nil)
-			inn.then_eval = evaluates(b, d, arena, th)
+			inn.then_eval = queue_eval(b, arena, queue, th, b.scope)
 		}
 		if ot, has_ot := n.cond.other.?; has_ot {
 			inn.other = arm_record(b, d, arena, ot, nil)
-			inn.other_eval = evaluates(b, d, arena, ot)
+			inn.other_eval = queue_eval(b, arena, queue, ot, b.scope)
 		}
 		push_checked(b, inners, inn)
 	}

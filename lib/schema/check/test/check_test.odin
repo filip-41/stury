@@ -2222,3 +2222,114 @@ test_cold_patterns_build_once_across_threads :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, taken[0] > 0 && taken[1] == taken[0], "the plan's allocator gave %d bytes to one thread and %d to %d", taken[0], taken[1], N)
 }
+
+// `probe_repeats` re-walking an open `.Last` object after an early failure must not double-count `nodes_seen`
+// and falsely trip `opts.budget.nodes`.
+@(test)
+test_probe_repeats_does_not_double_count_nodes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	int_n := mock.db_node(&b, mock.make_node({.Integer}))
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {
+		additional = rules.NONE,
+		keys = rules.NONE,
+		members = []rules.Member{{name = "a", node = int_n}, {name = "b", node = int_n}},
+	}))
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	// Input has 5 tokens excluding `.End`: `{`, `"a"`, `"bad"`, `"b"`, `1`.
+	r := mock.check_text(`{"a":"bad","b":1}`, &plan, opts = {dups = .Last, budget = {nodes = 5}})
+	defer check.result_destroy(&r)
+	testing.expect(t, !r.valid)
+	testing.expect_value(t, r.err.kind, check.Error_Kind.Wrong_Kind)
+}
+
+// Factored discriminator tables must match unfactored `resolve_plain_token` on `.Plain` scalars:
+// `oneOf` over `{k: const "1"}` and `{k: const 1}` rejects `.Plain` `"1"` (2 arms match).
+@(test)
+test_factored_plain_scalar_discriminator_parity :: proc(t: ^testing.T) {
+	util.deadline(t)
+	make_plain_doc :: proc(t: ^testing.T, json_text: string) -> tape.Document {
+		doc, err := mock.build_text(json_text)
+		testing.expect_value(t, err, tape.Error{})
+		for &n in doc.nodes {
+			if n.role == .Value && (n.kind == .Number || n.kind == .True || n.kind == .False || n.kind == .Null) {
+				n.kind = .Plain
+			}
+		}
+		return doc
+	}
+
+	// `oneOf` over `{k: const "1"}` and `{k: const 1}` -> both arms accept `.Plain` `"1"`, so `oneOf` rejects.
+	{
+		b := mock.db_init()
+		c_str := mock.make_node(rules.EVERY_KIND)
+		c_str.const_of = rules.Value("1")
+		c_num := mock.make_node(rules.EVERY_KIND)
+		c_num.const_of = rules.Value(i64(1))
+		arm0 := mock.db_node(&b, mock.db_object(&b, {
+			additional = rules.NONE, keys = rules.NONE,
+			members = []rules.Member{{name = "k", node = mock.db_node(&b, c_str), required = true}},
+		}))
+		arm1 := mock.db_node(&b, mock.db_object(&b, {
+			additional = rules.NONE, keys = rules.NONE,
+			members = []rules.Member{{name = "k", node = mock.db_node(&b, c_num), required = true}},
+		}))
+		root := mock.make_node({.Object})
+		root.one_of = mock.db_ids(&b, arm0, arm1)
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		doc_one := make_plain_doc(t, `{"k":1}`)
+		defer tape.destroy(&doc_one)
+		r_verdict := check.check_document(&doc_one, &plan)
+		defer check.result_destroy(&r_verdict)
+		testing.expect(t, !r_verdict.valid)
+
+		sink: check.Sink
+		check.sink_init(&sink)
+		defer check.sink_destroy(&sink)
+		r_sink := check.check_document(&doc_one, &plan, {arm_errors = true}, &sink)
+		defer check.result_destroy(&r_sink)
+		testing.expect(t, !r_sink.valid)
+		testing.expect(t, len(sink.entries) > 0)
+	}
+
+	// `oneOf` over `{k: enum ["1", 2]}` and `{k: const 3}` -> `resolve_plain_token` resolves `.Plain` `"1"` as `.Number`
+	// (because arm 0 accepts numbers), which is not in `["1", 2]`, so neither arm matches.
+	{
+		b := mock.db_init()
+		en := mock.make_node(rules.EVERY_KIND)
+		en.has_enum = true
+		en.enum_of = mock.db_vals(&b, rules.Value("1"), rules.Value(i64(2)))
+		c3 := mock.make_node(rules.EVERY_KIND)
+		c3.const_of = rules.Value(i64(3))
+		arm0 := mock.db_node(&b, mock.db_object(&b, {
+			additional = rules.NONE, keys = rules.NONE,
+			members = []rules.Member{{name = "k", node = mock.db_node(&b, en), required = true}},
+		}))
+		arm1 := mock.db_node(&b, mock.db_object(&b, {
+			additional = rules.NONE, keys = rules.NONE,
+			members = []rules.Member{{name = "k", node = mock.db_node(&b, c3), required = true}},
+		}))
+		root := mock.make_node({.Object})
+		root.one_of = mock.db_ids(&b, arm0, arm1)
+		b.d.root = mock.db_node(&b, root)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		doc_one := make_plain_doc(t, `{"k":1}`)
+		defer tape.destroy(&doc_one)
+		r1 := check.check_document(&doc_one, &plan)
+		defer check.result_destroy(&r1)
+		testing.expect(t, !r1.valid)
+
+		doc_two := make_plain_doc(t, `{"k":2}`)
+		defer tape.destroy(&doc_two)
+		r2 := check.check_document(&doc_two, &plan)
+		defer check.result_destroy(&r2)
+		testing.expect(t, r2.valid)
+	}
+}

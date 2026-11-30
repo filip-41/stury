@@ -806,7 +806,8 @@ numbers_equal :: proc(h: ^Heap, a, b: Value) -> bool {
 	if (a.kind != .Int && a.kind != .Big && math.is_nan(as_f64(a))) || (b.kind != .Int && b.kind != .Big && math.is_nan(as_f64(b))) {
 		return false
 	}
-	return compare_numbers(h, a, b) == 0
+	cmp := compare_numbers(h, a, b)
+	return cmp == 0 && h.err.kind != .Memory
 }
 
 // A value hashes by its residue modulo 2^61-1, so a double, a `Big` and a wide node of one value agree. The `as_i64`

@@ -425,6 +425,82 @@ a_format_text_fails_cleanly_when_the_heap_is_full :: proc(t: ^testing.T) {
 }
 
 @(test)
+number_format_d_preserves_exact_integers_and_big_ints :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	// Exact i64 past 2^53 and extremes.
+	for c in ([]struct { n: i64, spec, want: string }{
+		{9007199254740993, "%d", "9007199254740993"},
+		{9007199254740993, "%,d", "9,007,199,254,740,993"},
+		{9007199254740993, "%020d", "00009007199254740993"},
+		{9007199254740993, "%-20d|", "9007199254740993    |"},
+		{-9007199254740993, "%d", "-9007199254740993"},
+		{-9007199254740993, "%,d", "-9,007,199,254,740,993"},
+		{-9007199254740993, "%020d", "-0009007199254740993"},
+		{max(i64), "%d", "9223372036854775807"},
+		{min(i64), "%d", "-9223372036854775808"},
+		{min(i64), "%,d", "-9,223,372,036,854,775,808"},
+	}) {
+		v, s := query.number_format(h, query.int_value(c.n), query.text_borrowed(c.spec))
+		testing.expect_value(t, text_answer(&x, t, v, s), text_quoted(c.want))
+	}
+
+	// 400-digit positive and negative Big integers (well past f64 max ~1.8e308).
+	big_digits_b: strings.Builder
+	strings.builder_init(&big_digits_b)
+	defer strings.builder_destroy(&big_digits_b)
+	for i in 0 ..< 400 {
+		strings.write_byte(&big_digits_b, u8('1' + i % 9))
+	}
+	big_pos_str := strings.to_string(big_digits_b)
+	big_neg_str := strings.concatenate({"-", big_pos_str})
+	defer delete(big_neg_str)
+
+	big_pos, ok_p, sp := query.parse_number(h, big_pos_str)
+	testing.expect(t, ok_p && sp == .Ok)
+	defer query.release(h, big_pos)
+	v_pos, s_pos := query.number_format(h, big_pos, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, v_pos, s_pos), text_quoted(big_pos_str))
+
+	big_neg, ok_n, sn := query.parse_number(h, big_neg_str)
+	testing.expect(t, ok_n && sn == .Ok)
+	defer query.release(h, big_neg)
+	v_neg, s_neg := query.number_format(h, big_neg, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, v_neg, s_neg), text_quoted(big_neg_str))
+
+	// %f on a 400-digit Big integer still fails with .Range because it overflows f64.
+	_, sf := query.number_format(h, big_pos, query.text_borrowed("%f"))
+	testing.expect_value(t, sf, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
+	query.clear_error(h)
+
+	// Document .Node numbers: Int (>2^53), Uint (max u64), Wide (400-digit), and Float (truncates).
+	node_int := read_text(t, h, `9007199254740993`)
+	defer query.release(h, node_int)
+	vn1, sn1 := query.number_format(h, node_int, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, vn1, sn1), text_quoted("9007199254740993"))
+
+	node_uint := read_text(t, h, `18446744073709551615`)
+	defer query.release(h, node_uint)
+	vn2, sn2 := query.number_format(h, node_uint, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, vn2, sn2), text_quoted("18446744073709551615"))
+
+	node_wide := read_text(t, h, big_pos_str)
+	defer query.release(h, node_wide)
+	vn3, sn3 := query.number_format(h, node_wide, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, vn3, sn3), text_quoted(big_pos_str))
+
+	node_flt := read_text(t, h, `-3.9`)
+	defer query.release(h, node_flt)
+	vn4, sn4 := query.number_format(h, node_flt, query.text_borrowed("%d"))
+	testing.expect_value(t, text_answer(&x, t, vn4, sn4), text_quoted("-3"))
+}
+
+@(test)
 base_decoding_names_the_first_fault_jq_would :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap

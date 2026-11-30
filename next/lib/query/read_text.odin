@@ -267,7 +267,7 @@ pointer_tokens :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 
 pointer_index :: proc "contextless" (token: string) -> (index: i64, ok: bool) {
 	at, append_end, found := spell.array_index(token)
-	if !found || append_end || at >= 1 << 31 {
+	if !found || append_end || i64(at) >= 1 << 31 {
 		return 0, false
 	}
 	return i64(at), true

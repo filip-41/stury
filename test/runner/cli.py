@@ -90,7 +90,7 @@ def _prune_bin_cache(prefix: str, keep: Path, max_keep: int = 2) -> None:
     try:
         matches: list[tuple[int, Path]] = []
         for p in CACHE_DIR.glob(f"{prefix}*{EXE_SUFFIX}"):
-            if p == keep or p.name.startswith("."):
+            if p == keep or p.name.startswith(".") or p.suffix == ".dSYM":
                 continue
             try:
                 st = p.stat()
