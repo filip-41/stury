@@ -138,8 +138,23 @@ Without a `Sink`, a check stops at its first failure and `Result.err` names it, 
 
 ---
 
+## 3. `lib/schema/ddl`: SQL Tables as Schemas
+
+`ddl` reads SQL `CREATE TABLE` statements and compiles one table into a `rules.Description` and a `check.Plan` that judge rows. It imports no format and no OS: a row is judged by `check` like any other instance, and its tests run over `test/mock`.
+
+### Reading
+
+The lexer keeps tokens as offsets into the input, so an identifier, number or string is a view until a node needs its text. Inputs past 4 GiB are refused. The parser reads the statements a schema needs and skips the rest by their bytes: a skipped statement is searched only for the quotes, comments and parentheses that could hide its `;`. It reads what database dumps write, as `pg_dump`, `mysqldump` and the SQLite shell spell it: quoted names in each dialect's quotes, dollar-quoted and escape strings, casts, `ANY (ARRAY[...])` as `IN`, enum types, `ALTER TABLE` constraints, defaults and `NOT NULL`, psql meta-commands, and `COPY ... FROM stdin` rows. Once a backticked name shows a MySQL text, its strings take backslash escapes, as MySQL reads them. Columns and enum types are found by name in any case: a table looks its columns up by a scan until it has enough of them for a map, and enum types are kept in a map by name and by `schema.name`. The parse fills a caller's `Parsed` in place, as its maps hold the arena's allocator.
+
+### Compiling
+
+A row is an object with a member per column, or an array of them with `as_array`. A column is required when it is `NOT NULL` and has no default, unless `default_optional` is off. Serial, identity and generated columns have a default, and a nullable column also takes `null`. Types map to kinds and rules: integer widths to their bounds, lengths to `maxLength`, fixed-width text to its maximum only (a database pads a shorter value), zoned dates and times to their formats and zoneless ones to patterns. A `CHECK` on one column folds into that column's node where its rules merge, and compiles as a node of its own otherwise. A table check over several columns compiles under SQL's three-valued logic: a check passes when it is true or unknown, so an unknown arm passes where a false one fails, and `IN` with a listed `NULL` is modelled only where it stands alone. A check the compile cannot model is counted in `Table_Meta.uncompiled_checks`, or refused under `strict_checks`. The primary key, unique groups and foreign keys are kept in `Table_Meta`, and with `as_array` a key whose columns are all required makes rows unique by it. Compile is linear in columns, checks and enum types.
+
+---
+
 ## Key Files and Testing
 
 - **`lib/schema/rules/`:** `description.odin`, `value.odin`, `decimal.odin`, `leaf.odin`, `format.odin`, `format_name.odin`, `format_idna.odin`, `uri.odin`, plus `tables/idna.bin`, `tables/idna_map.bin`, and `tables/idna_pool.bin`.
 - **`lib/schema/rules/test/`:** `helpers.odin` (format-free mock formats covering `.Last`/`.Group`/`.First`, interior-subslice decoders, binary/wide/undecodable numbers, and synthetic tabular/document builders) and `rules_test.odin` — format-free root tests covering schema IR helpers and `branches` OOM/limit sweeps, `Value` decoding/hashing/equality across wide decimals and `.Group`/`.First` policies, `Decimal` normalization/comparison/formatting/`multiple_of` paths, `Leaf` merging/compilation/judging/enum lookup and OOM sweeps, all 19 string formats (including `.Regex` OOM sweeps), Punycode, IDNA contextual/Bidi/CJK rules, and RFC 3986/3987/6570 URI/IRI/template validation.
 - **`lib/schema/check/`:** `plan.odin` (plan and compile), `conjoin.odin`, `evaluated.odin` (what a node evaluates), `arms.odin` (held applicators), `factor.odin` and `factor_array.odin` (factored circuits), `checker.odin` (the hook, `check_stream`, `check_document`), `error.odin`. Tests in `lib/schema/check/test/` run over `test/mock`, including allocation-failure sweeps of compile and check, compile-scale shapes and deep schemas under deadlines.
+- **`lib/schema/ddl/`:** `lex.odin` (tokens and the raw statement skip), `parse.odin` (statements into `Parsed`), `compile.odin` (a table into a description and plan, and `Table_Meta`), `error.odin`. Tests in `lib/schema/ddl/test/` run over `test/mock`, including the spellings of database dumps, allocation-failure sweeps, input past 4 GiB and compile scale.

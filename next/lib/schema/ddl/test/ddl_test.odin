@@ -39,7 +39,7 @@ expect_json :: proc(t: ^testing.T, c: ^ddl.Compiled, text: string, want: bool, l
 		return
 	}
 	defer tape.destroy_document(&doc)
-	got := ddl.valid_document(c, &doc)
+	got := valid_document(c, &doc)
 	testing.expectf(t, got == want, "json %s: got valid=%v, want %v", text, got, want, loc = loc)
 }
 
@@ -181,8 +181,8 @@ ddl_sql_types_options_and_formats :: proc(t: ^testing.T) {
 	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":128,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"US","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
 	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":127,"utiny":-1,"small":0,"whole":0,"big":0,"price":1.00,"country":"US","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
 	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":40000,"whole":0,"big":0,"price":1.00,"country":"US","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
-	// CHAR(2) enforces exact length 2
-	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"U","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
+	// CHAR(2) holds at most 2 characters, and a database pads a shorter one
+	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"U","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, true)
 	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"USA","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
 	// VARCHAR(8) enforces maxLength 8
 	expect_json(t, c, `{"id":"550e8400-e29b-41d4-a716-446655440000","tiny":0,"utiny":0,"small":0,"whole":0,"big":0,"price":1.00,"country":"US","nick":"123456789","created_date":"2026-11-26","updated_at":"2026-11-26T18:00:00Z","role":"admin"}`, false)
@@ -314,25 +314,25 @@ ddl_multi_format_json_csv_toml_yaml :: proc(t: ^testing.T) {
 	tdoc, terr := toml.build(transmute([]u8)toml_ok)
 	testing.expect(t, terr == nil)
 	defer tape.destroy_document(&tdoc)
-	testing.expect(t, ddl.valid_document(c_row, &tdoc))
+	testing.expect(t, valid_document(c_row, &tdoc))
 
 	toml_bad := "id = 1\nname = \"Ada\"\nage = 12\nactive = true\n"
 	tdoc_bad, terr2 := toml.build(transmute([]u8)toml_bad)
 	testing.expect(t, terr2 == nil)
 	defer tape.destroy_document(&tdoc_bad)
-	testing.expect(t, !ddl.valid_document(c_row, &tdoc_bad))
+	testing.expect(t, !valid_document(c_row, &tdoc_bad))
 
 	yaml_ok := "id: 2\nname: Grace\nage: 45\nactive: false\n"
 	ydoc, yerr := yaml.build(transmute([]u8)yaml_ok)
 	testing.expect(t, yerr == nil)
 	defer tape.destroy_document(&ydoc)
-	testing.expect(t, ddl.valid_document(c_row, &ydoc))
+	testing.expect(t, valid_document(c_row, &ydoc))
 
 	yaml_bad := "id: 2\nname: \"\"\nage: 45\nactive: false\n"
 	ydoc_bad, yerr2 := yaml.build(transmute([]u8)yaml_bad)
 	testing.expect(t, yerr2 == nil)
 	defer tape.destroy_document(&ydoc_bad)
-	testing.expect(t, !ddl.valid_document(c_row, &ydoc_bad))
+	testing.expect(t, !valid_document(c_row, &ydoc_bad))
 
 	// 2. Table-rows array (`as_array = true`): JSON array + CSV (inferred)
 	c_arr := must_compile(t, sql, {as_array = true})
@@ -348,14 +348,14 @@ ddl_multi_format_json_csv_toml_yaml :: proc(t: ^testing.T) {
 	cdoc, cerr := dsv.build(transmute([]u8)csv_ok, .Csv, csv_opts)
 	testing.expect(t, cerr == nil)
 	defer tape.destroy_document(&cdoc)
-	testing.expect(t, ddl.valid_document(c_arr, &cdoc))
+	testing.expect(t, valid_document(c_arr, &cdoc))
 
 	// CSV with underage row (`age = 15`) fails `CHECK (age >= 18)`
 	csv_bad := "id,name,age,active\n1,Ada,36,true\n2,Kid,15,true\n"
 	cdoc_bad, cerr2 := dsv.build(transmute([]u8)csv_bad, .Csv, csv_opts)
 	testing.expect(t, cerr2 == nil)
 	defer tape.destroy_document(&cdoc_bad)
-	res := ddl.check_document(c_arr, &cdoc_bad)
+	res := check.check_document(&cdoc_bad, &c_arr.plan)
 	defer check.result_destroy(&res)
 	testing.expect(t, !res.valid)
 	testing.expect_value(t, res.err.kind, rules.Error_Kind.Below_Minimum)
@@ -495,7 +495,7 @@ ddl_compare_sample_write_schema_and_write_odin :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(odin_src, "package db_models"))
 	testing.expect(t, strings.contains(odin_src, "Accounts :: struct {"))
 	testing.expect(t, strings.contains(odin_src, "id: uuid.Identifier"))
-	testing.expect(t, strings.contains(odin_src, "created_at: time.Time"))
+	testing.expect(t, strings.contains(odin_src, "created_at: string"))
 	testing.expect(t, strings.contains(odin_src, `model.register_extra(reg, Accounts, .Forbid)`))
 	testing.expect(t, strings.contains(odin_src, `model.register_default(reg, Accounts, "status",`))
 }
@@ -795,4 +795,10 @@ ddl_audit_regressions :: proc(t: ^testing.T) {
 		expect_json(t, c, `{"val": 5}`, true)
 		expect_json(t, c, `{"val": -1}`, false)
 	}
+}
+
+valid_document :: proc(c: ^ddl.Compiled, doc: ^tape.Document) -> bool {
+	r := check.check_document(doc, &c.plan)
+	defer check.result_destroy(&r)
+	return r.valid
 }

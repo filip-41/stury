@@ -1,0 +1,280 @@
+// Tests of what database dumps hold: the spellings `pg_dump` and `mysqldump` write, the statements around the tables,
+// and table constraints that name their columns.
+package ddl_test
+
+import "core:testing"
+import "stury:lib/schema/ddl"
+import "stury:test/util"
+
+@(test)
+test_table_check_not_null_makes_the_column_required :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, "CREATE TABLE t (x INT, y INT, CHECK (x IS NOT NULL), CONSTRAINT y_nn CHECK (y IS NOT NULL AND y > 0));")
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"x": 1, "y": 1}`, true)
+	expect_row(t, c, `{"y": 1}`, false)
+	expect_row(t, c, `{"x": null, "y": 1}`, false)
+	expect_row(t, c, `{"x": 1}`, false)
+	expect_row(t, c, `{"x": 1, "y": 0}`, false)
+}
+
+@(test)
+test_columns_named_like_index_keywords :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, "CREATE TABLE t (key mood, index mood, b INT, KEY k_b (b), INDEX (b));")
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"key": "x", "index": "y", "b": 1}`, true)
+	expect_row(t, c, `{"key": "x", "other": 1}`, false)
+}
+
+// The spellings `pg_dump` gives the checks it reads back from the catalog.
+@(test)
+test_pg_dump_checks :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `
+CREATE TABLE public.accounts (
+    id integer NOT NULL,
+    code character varying(16) NOT NULL,
+    status character varying(10) NOT NULL,
+    tier text,
+    slug text,
+    CONSTRAINT accounts_code_check CHECK (((code)::text <> ''::text)),
+    CONSTRAINT accounts_status_check CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'closed'::character varying])::text[]))),
+    CONSTRAINT accounts_tier_check CHECK ((tier = ANY (ARRAY['free'::text, 'pro'::text]))),
+    CONSTRAINT accounts_slug_check CHECK ((slug ~ '^[a-z]+$'::text)),
+    CONSTRAINT accounts_id_check CHECK ((id > 0))
+);`)
+	defer ddl.destroy(c)
+	testing.expect_value(t, c.meta.uncompiled_checks, 1)
+	expect_row(t, c, `{"id": 1, "code": "a", "status": "open", "tier": "pro", "slug": "x"}`, true)
+	expect_row(t, c, `{"id": 1, "code": "a", "status": "closed", "tier": null}`, true)
+	expect_row(t, c, `{"id": 1, "code": "", "status": "open"}`, false)
+	expect_row(t, c, `{"id": 1, "code": "a", "status": "gone"}`, false)
+	expect_row(t, c, `{"id": 1, "code": "a", "status": "open", "tier": "gold"}`, false)
+	expect_row(t, c, `{"id": 0, "code": "a", "status": "open"}`, false)
+}
+
+// A check the reader cannot express is counted, and refused only under `strict_checks`, whatever operators it holds.
+@(test)
+test_checks_of_other_operators_are_counted :: proc(t: ^testing.T) {
+	util.deadline(t)
+	sql := `CREATE TABLE t (
+	a int CHECK (a % 2 = 0),
+	tags text[] CHECK (tags @> ARRAY['x'::text]),
+	b int CHECK (b & 1 = 0 OR b IS NULL),
+	n text CHECK (n !~* '^admin'),
+	j jsonb CHECK (jsonb_typeof(j) = 'object'),
+	m int CHECK (m > 0 AND m < ALL (ARRAY[10, 20]))
+);`
+	c := must_compile(t, sql)
+	defer ddl.destroy(c)
+	testing.expect_value(t, c.meta.uncompiled_checks, 6)
+	expect_row(t, c, `{"a": 3, "tags": [], "b": 1, "n": "admin", "j": 1, "m": 30}`, true)
+	expect_row(t, c, `{"m": 0}`, false)
+
+	strict := compile_error(t, sql, {strict_checks = true})
+	testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
+	ddl.error_destroy(&strict)
+
+	// A check that does not close is still a syntax error.
+	open := compile_error(t, "CREATE TABLE t (a int CHECK (a > 0);")
+	testing.expect_value(t, open.kind, ddl.Error_Kind.Syntax)
+	ddl.error_destroy(&open)
+}
+
+// The statements a `pg_dump` puts around its tables, with function bodies in dollar quotes.
+@(test)
+test_pg_dump_statements_around_tables :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `
+SET standard_conforming_strings = on;
+SELECT pg_catalog.set_config('search_path', '', false);
+CREATE FUNCTION public.touch() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    NEW.updated_at := now(); -- it's
+    RAISE NOTICE 'a ; b';
+    RETURN NEW;
+END;
+$$;
+CREATE FUNCTION public.f(x integer) RETURNS integer LANGUAGE sql AS $fn$ SELECT $1 + 1; $fn$;
+CREATE TABLE public.items (
+    id integer NOT NULL,
+    price numeric(10,2) DEFAULT 0.00 NOT NULL,
+    data bytea DEFAULT '\x00'::bytea,
+    flags bit(8) DEFAULT B'00000000',
+    mask binary(4) DEFAULT 0x00ff00ff,
+    EXCLUDE USING gist (id WITH =)
+);
+ALTER TABLE ONLY public.items ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+`)
+	defer ddl.destroy(c)
+	testing.expect_value(t, c.meta.table_name, "items")
+	expect_row(t, c, `{"id": 1, "price": 2.5}`, true)
+	expect_row(t, c, `{"id": 1, "price": 2.505}`, false)
+}
+
+// Rows as a database takes them: the values it fills in, the nulls it allows, and the spellings of times without a
+// zone that exports write.
+@(test)
+test_rows_as_a_database_takes_them :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `CREATE TABLE t (
+	id SERIAL PRIMARY KEY,
+	n INT NOT NULL AUTO_INCREMENT,
+	g INT GENERATED ALWAYS AS IDENTITY,
+	a INT NOT NULL DEFAULT 5,
+	b INT NOT NULL,
+	tags TEXT[],
+	at TIMESTAMP NOT NULL,
+	tz TIMESTAMP WITH TIME ZONE,
+	clock TIME,
+	code INT CHECK (code IN (1, NULL)),
+	other INT CHECK (other NOT IN (1, NULL)),
+	CHECK (a > 0 OR b > 0)
+);`)
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"b": -1, "at": "2024-03-01T10:00:00"}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01 10:00:00.25", "clock": "10:00:00", "tz": "2024-03-01T10:00:00+02:00"}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01", "tags": ["a", null]}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01T10:00:00", "code": 3, "other": 3}`, true)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01T10:00:00", "other": 1}`, false)
+	expect_row(t, c, `{"id": null, "b": 1, "at": "2024-03-01T10:00:00"}`, false)
+	expect_row(t, c, `{"b": 1, "at": "yesterday"}`, false)
+	expect_row(t, c, `{"b": 1, "at": "2024-03-01T10:00:00", "clock": "noon"}`, false)
+
+	// Whole rows are unique only when a key of required columns makes them so.
+	rows := must_compile(t, "CREATE TABLE r (id SERIAL PRIMARY KEY, email TEXT UNIQUE, n INT);", {as_array = true})
+	defer ddl.destroy(rows)
+	expect_row(t, rows, `[{"email": null, "n": 1}, {"email": null, "n": 1}]`, true)
+	keyed := must_compile(t, "CREATE TABLE r (id INT PRIMARY KEY, n INT);", {as_array = true})
+	defer ddl.destroy(keyed)
+	expect_row(t, keyed, `[{"id": 1, "n": 1}, {"id": 1, "n": 1}]`, false)
+}
+
+// A plain `pg_dump`: psql meta-commands, `COPY` data, and the keys and defaults its `ALTER TABLE` statements add.
+@(test)
+test_pg_dump_alters_and_data :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `\restrict 3kFzB1
+SET statement_timeout = 0;
+CREATE TABLE public.users (
+    id integer NOT NULL,
+    email character varying(254) NOT NULL,
+    org_id integer,
+    note text
+);
+CREATE SEQUENCE public.users_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;
+ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;
+COPY public.users (id, email, org_id, note) FROM stdin;
+1	it's;	\N	CREATE TABLE x (y int);
+\.
+ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_id_seq'::regclass);
+ALTER TABLE ONLY public.users ALTER COLUMN note SET NOT NULL;
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_email_key UNIQUE (email);
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+ALTER TABLE public.users ADD CONSTRAINT users_email_check CHECK (((email)::text <> ''::text));
+\unrestrict 3kFzB1
+`)
+	defer ddl.destroy(c)
+	testing.expect_value(t, c.meta.table_name, "users")
+	testing.expect_value(t, len(c.meta.primary_key), 1)
+	testing.expect_value(t, len(c.meta.foreign_keys), 1)
+	testing.expect_value(t, len(c.meta.unique_columns), 2)
+	expect_row(t, c, `{"email": "a@b.c", "note": "n"}`, true)
+	expect_row(t, c, `{"email": "a@b.c"}`, false)
+	expect_row(t, c, `{"email": "", "note": "n"}`, false)
+}
+
+// SQLite's `.schema`: columns without a type, and checks of its own operators.
+@(test)
+test_sqlite_schema :: proc(t: ^testing.T) {
+	util.deadline(t)
+	sql := `CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL CHECK (name GLOB '[A-Za-z]*'), score REAL CHECK (score >= 0));
+CREATE TABLE sqlite_sequence(name,seq);
+CREATE TABLE tags(a, b, CHECK (a IS NOT DISTINCT FROM b), CHECK (CASE WHEN a = 1 THEN b IS NOT NULL ELSE 1 END));
+CREATE INDEX ix ON users(name);
+CREATE TRIGGER tr AFTER INSERT ON users BEGIN UPDATE users SET score = 0 WHERE id = new.id; END;`
+	users := must_compile(t, sql)
+	defer ddl.destroy(users)
+	testing.expect_value(t, users.meta.uncompiled_checks, 1)
+	expect_row(t, users, `{"name": "x", "score": 1}`, true)
+	expect_row(t, users, `{"name": "x", "score": -1}`, false)
+	seq := must_compile(t, sql, {table_name = "sqlite_sequence"})
+	defer ddl.destroy(seq)
+	expect_row(t, seq, `{"name": "users", "seq": 3}`, true)
+	tags := must_compile(t, sql, {table_name = "tags"})
+	defer ddl.destroy(tags)
+	testing.expect_value(t, tags.meta.uncompiled_checks, 2)
+	expect_row(t, tags, `{"a": [1], "b": "x"}`, true)
+}
+
+@(test)
+test_partitions_enum_schemas_and_defaults :: proc(t: ^testing.T) {
+	util.deadline(t)
+	sql := `CREATE TYPE a.status AS ENUM ('open', 'closed');
+CREATE TYPE b.status AS ENUM ('draft', 'live');
+CREATE TABLE b.posts (s b.status NOT NULL, n INT DEFAULT 10 % 3, m INT CHECK (-m < 10), l TEXT CHECK (l LIKE 'a%' ESCAPE ''));
+CREATE TABLE measurement (city_id int NOT NULL, logdate date NOT NULL) PARTITION BY RANGE (logdate);
+CREATE TABLE measurement_y2006m02 PARTITION OF measurement FOR VALUES FROM ('2006-02-01') TO ('2006-03-01');
+CREATE TABLE typed OF some_type;`
+	posts := must_compile(t, sql)
+	defer ddl.destroy(posts)
+	expect_row(t, posts, `{"s": "live", "m": 50, "l": "ab"}`, true)
+	expect_row(t, posts, `{"s": "open"}`, false)
+	expect_row(t, posts, `{"s": "live", "l": "b"}`, false)
+	part := must_compile(t, sql, {table_name = "measurement"})
+	defer ddl.destroy(part)
+	expect_row(t, part, `{"city_id": 1, "logdate": "2006-02-03"}`, true)
+	missing := compile_error(t, sql, {table_name = "measurement_y2006m02"})
+	testing.expect_value(t, missing.kind, ddl.Error_Kind.No_Table)
+	ddl.error_destroy(&missing)
+}
+
+@(test)
+test_array_dimensions :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, "CREATE TABLE t (a int[3], b int ARRAY[2], c text[][], [d e] int);")
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"a": [1], "b": [2, 3], "c": ["x"], "d e": 1}`, true)
+	expect_row(t, c, `{"a": 1}`, false)
+}
+
+// `E'...'` spells a byte in hex or octal and a code point in hex.
+@(test)
+test_escape_string_numbers :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `CREATE TABLE t (a text CHECK (a = E'\x41\102é\U0001F600\xg'));`)
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"a": "ABé😀xg"}`, true)
+	expect_row(t, c, `{"a": "x41102u00e9U0001F600xg"}`, false)
+}
+
+// A number compared with a column that holds none is not modelled, alone or inside an expression.
+@(test)
+test_number_compared_with_text :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, "CREATE TABLE t (s TEXT CHECK (s > 5), u TEXT CHECK (u > 5 OR u = 'q'), v TEXT CHECK (v BETWEEN 1 AND 2));")
+	defer ddl.destroy(c)
+	testing.expect_value(t, c.meta.uncompiled_checks, 3)
+	expect_row(t, c, `{"s": "abc", "u": "abc", "v": "abc"}`, true)
+}
+
+// A `mysqldump` escapes the quotes of its data with a backslash, and the backticks of its names give its dialect away.
+@(test)
+test_mysqldump_backslash_quotes :: proc(t: ^testing.T) {
+	util.deadline(t)
+	sql := "CREATE TABLE `t` (`a` varchar(9) CHECK (`a` <> 'x\\'y'));\nINSERT INTO `t` VALUES ('it\\'s; x'),('\\\\');\nCREATE TABLE `u` (`b` int NOT NULL);\n"
+	c := must_compile(t, sql, {table_name = "u"})
+	defer ddl.destroy(c)
+	expect_row(t, c, `{"b": 1}`, true)
+	d := must_compile(t, sql, {table_name = "t"})
+	defer ddl.destroy(d)
+	expect_row(t, d, `{"a": "x'y"}`, false)
+	expect_row(t, d, `{"a": "x\\'y"}`, true)
+}

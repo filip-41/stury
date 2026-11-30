@@ -296,7 +296,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	}
 	ext := filepath.ext(path)
 	if strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl") {
-		d, derr := ddl.compile_description(data, {dups = o.dups, budget = o.budget}, alloc)
+		d, derr := ddl.compile_description(data, {}, alloc)
 		if derr.kind != .None {
 			if derr.line > 0 {
 				fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)

@@ -7,7 +7,6 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strings"
-import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
@@ -18,8 +17,6 @@ Compile_Options :: struct {
 	default_optional: Maybe(bool),
 	assert_format:    Maybe(bool),
 	strict_checks:    bool,
-	dups:             tape.Duplicates,
-	budget:           tape.Budget,
 }
 
 Table_Meta :: struct {
@@ -35,15 +32,14 @@ Compiled :: struct {
 	description: rules.Description,
 	plan:        check.Plan,
 	meta:        Table_Meta,
-	opts:        Compile_Options,
 	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
 	allocator:   runtime.Allocator,
 }
 
 @(require_results)
 compile_description :: proc(src: []u8, opts := Compile_Options{}, allocator := context.allocator) -> (desc: rules.Description, err: Error) {
-	parsed, perr := parse_ddl(src, allocator)
+	parsed: Parsed
+	perr := parse_ddl(&parsed, src, allocator)
 	if perr.kind != .None {
 		return {}, perr
 	}
@@ -58,7 +54,8 @@ compile_description :: proc(src: []u8, opts := Compile_Options{}, allocator := c
 
 @(require_results)
 compile_ddl :: proc(src: []u8, opts := Compile_Options{}, allocator := context.allocator) -> (c: ^Compiled, err: Error) {
-	parsed, perr := parse_ddl(src, allocator)
+	parsed: Parsed
+	perr := parse_ddl(&parsed, src, allocator)
 	if perr.kind != .None {
 		return nil, perr
 	}
@@ -71,13 +68,11 @@ compile_ddl :: proc(src: []u8, opts := Compile_Options{}, allocator := context.a
 
 	aerr: runtime.Allocator_Error
 	c, aerr = new(Compiled, allocator)
-	if aerr != nil || c == nil {
-		return nil, make_error(.No_Memory, "out of memory", allocator = allocator)
+	if aerr != nil {
+		return nil, make_error(.No_Memory, "out of memory", allocator)
 	}
 	c.allocator = allocator
-	c.opts = opts
 	mem.dynamic_arena_init(&c.arena, allocator, allocator)
-	c.arena_ready = true
 
 	desc, derr := compile_table_description(&parsed, tbl, opts, &c.meta, mem.dynamic_arena_allocator(&c.arena), allocator)
 	if derr.kind != .None {
@@ -90,7 +85,7 @@ compile_ddl :: proc(src: []u8, opts := Compile_Options{}, allocator := context.a
 	if cerr.kind != .None {
 		destroy(c)
 		ek: Error_Kind = .No_Memory if cerr.kind == .No_Memory else .Compile
-		return nil, Error{kind = ek, message = cerr.keyword, compile_err = cerr}
+		return nil, Error{kind = ek, message = cerr.keyword}
 	}
 	c.plan = plan
 	return c, {}
@@ -103,25 +98,8 @@ destroy :: proc(c: ^Compiled) {
 	a := c.allocator
 	check.plan_destroy(&c.plan)
 	rules.description_destroy(&c.description)
-	if c.arena_ready {
-		mem.dynamic_arena_destroy(&c.arena)
-	}
+	mem.dynamic_arena_destroy(&c.arena)
 	free(c, a)
-}
-
-@(require_results)
-check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
-	if c == nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "compiled"}}
-	}
-	return check.check_document(doc, &c.plan, {dups = c.opts.dups, budget = c.opts.budget}, sink, allocator)
-}
-
-valid_document :: proc(c: ^Compiled, doc: ^tape.Document, allocator := context.allocator) -> bool {
-	res := check_document(c, doc, nil, allocator)
-	ok := res.valid
-	check.result_destroy(&res)
-	return ok
 }
 
 // ============================================================================
@@ -131,7 +109,7 @@ valid_document :: proc(c: ^Compiled, doc: ^tape.Document, allocator := context.a
 @(private = "file")
 select_table :: proc(parsed: ^Parsed, want: string, err_alloc: runtime.Allocator) -> (^Table_Def, Error) {
 	if len(parsed.tables) == 0 {
-		return nil, make_error(.No_Table, "no CREATE TABLE statement found in SQL DDL", allocator = err_alloc)
+		return nil, make_error(.No_Table, "no CREATE TABLE statement found in SQL DDL", err_alloc)
 	}
 	if want == "" {
 		return &parsed.tables[0], {}
@@ -144,7 +122,7 @@ select_table :: proc(parsed: ^Parsed, want: string, err_alloc: runtime.Allocator
 			return &t, {}
 		}
 	}
-	return nil, make_error(.No_Table, "requested table not found in SQL DDL", table = want, allocator = err_alloc)
+	return nil, make_error(.No_Table, "requested table not found in SQL DDL", err_alloc, table = want)
 }
 
 @(private = "file")
@@ -231,11 +209,8 @@ c_not :: proc(c: ^Compiler, inner: rules.Node_Index, kinds: rules.Kinds = rules.
 
 @(private = "file")
 c_maybe_not :: proc(c: ^Compiler, inner: rules.Node_Index, negated: bool) -> (rules.Node_Index, bool, Null_Eval) {
-	if c.oom {
-		return rules.NONE, false, .Unknown
-	}
-	if !negated {
-		return inner, true, .Unknown
+	if c.oom || !negated {
+		return inner, !c.oom, .Unknown
 	}
 	return c_not(c, inner), !c.oom, .Unknown
 }
@@ -264,23 +239,9 @@ c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 
 @(private = "file")
 c_find_col :: proc(c: ^Compiler, name: string) -> int {
-	for col, i in c.tbl.columns {
-		if ascii_eq_fold(col.name, name) {
-			return i
-		}
-	}
-	return -1
+	return column_index(c.tbl, name)
 }
 
-@(private = "file")
-c_find_enum :: proc(c: ^Compiler, name: string) -> ([]string, bool) {
-	for e in c.parsed.enums {
-		if ascii_eq_fold(e.name, name) {
-			return e.values, true
-		}
-	}
-	return nil, false
-}
 
 @(private = "file")
 flatten_and :: proc(c: ^Compiler, root: Expr_Index, work, out: ^[dynamic]Expr_Index) {
@@ -332,7 +293,7 @@ compile_table_description :: proc(
 	}
 
 	oom_err :: proc(a: runtime.Allocator) -> Error {
-		return make_error(.No_Memory, "out of memory", allocator = a)
+		return make_error(.No_Memory, "out of memory", a)
 	}
 
 	nm, nm_err := make(map[rules.Node_Index]string, 4, allocator)
@@ -340,6 +301,10 @@ compile_table_description :: proc(
 		return {}, oom_err(allocator)
 	}
 	d.names = nm
+	// A column takes a node and its name a text, and the row and the array of rows a node each.
+	if reserve(&d.nodes, len(tbl.columns) + 2) != nil || reserve(&d.texts, len(tbl.columns)) != nil {
+		return {}, oom_err(allocator)
+	}
 
 	scratch_arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch_arena, allocator, allocator)
@@ -399,11 +364,7 @@ compile_table_description :: proc(
 			}
 		}
 
-		members[i] = {
-			name     = c_keep(&c, col.name),
-			node     = node_idx,
-			required = c.col_not_null[i] && !(c.default_optional && col.has_default),
-		}
+		members[i] = {name = c_keep(&c, col.name), node = node_idx}
 		if c.oom {
 			return {}, oom_err(allocator)
 		}
@@ -429,6 +390,10 @@ compile_table_description :: proc(
 		}
 	}
 
+	// A table check may make a column not null, so `required` waits for every check.
+	for &m, i in members {
+		m.required = c.col_not_null[i] && !(c.default_optional && tbl.columns[i].has_default)
+	}
 	for i in 0 ..< len(tbl.columns) {
 		if len(col_extras[i]) == 0 {
 			continue
@@ -463,11 +428,8 @@ compile_table_description :: proc(
 	}
 	row_idx := c_add_node(&c, row_node)
 	if !c.oom {
-		tname := c_keep(&c, tbl.name)
-		if !c.oom {
-			if _, merr := map_insert(&d.names, row_idx, tname); merr != nil {
-				c.oom = true
-			}
+		if _, merr := map_insert(&d.names, row_idx, row_node.title); merr != nil {
+			c.oom = true
 		}
 	}
 	if c.oom {
@@ -475,12 +437,19 @@ compile_table_description :: proc(
 	}
 
 	if opts.as_array {
-		has_unique := len(tbl.primary_key) > 0 || len(tbl.uniques) > 0
-		for col in tbl.columns {
-			if col.primary_key || col.unique {
-				has_unique = true
-				break
+		// Equal rows break a key only when every column of the key is given: NULLs are distinct in a key, and a filled
+		// column takes a fresh value.
+		has_unique := false
+		for col, i in tbl.columns {
+			has_unique ||= (col.primary_key || col.unique) && members[i].required
+		}
+		for u in tbl.uniques {
+			given := true
+			for name in u.columns {
+				ci := c_find_col(&c, name)
+				given &&= ci >= 0 && members[ci].required
 			}
+			has_unique ||= given
 		}
 		arr_idx := c_add_array(&c, rules.Array{items = row_idx})
 		d.root = c_add_node(&c, rules.Node{kinds = {.Array}, array = arr_idx, object = -1, rules = {unique = has_unique}})
@@ -504,7 +473,7 @@ c_final_error :: proc(c: ^Compiler) -> Error {
 	if c.err.kind != .None {
 		return c.err
 	}
-	return make_error(.No_Memory, "out of memory", allocator = c.allocator)
+	return make_error(.No_Memory, "out of memory", c.allocator)
 }
 
 @(private = "file")
@@ -632,7 +601,7 @@ populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> 
 @(private = "file")
 build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules.Node_Index {
 	not_null := c.col_not_null[col_idx]
-	elem := build_scalar_type_node(c, col.type, not_null || col.type.is_array)
+	elem := build_scalar_type_node(c, col.type, not_null && !col.type.is_array)
 	if c.oom {
 		destroy_node_slices(&elem, c.allocator)
 		return rules.NONE
@@ -652,19 +621,27 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 	return c_add_node(c, n)
 }
 
+// A time or timestamp without a zone as exports spell it: RFC 3339 with or without the offset, a space for `T`, or a
+// date alone, which the database reads as midnight.
+@(private = "file")
+LOCAL_TIMESTAMP :: `^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`
+
+@(private = "file")
+LOCAL_TIME :: `^\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`
+
 @(private = "file")
 Int_Bounds :: struct { smin, smax, umax: string }
 
-@(private = "file")
-INT_BOUNDS := [?]struct { kind: Sql_Type_Kind, b: Int_Bounds }{
-	{.TinyInt,     {"-128", "127", "255"}},
-	{.SmallInt,    {"-32768", "32767", "65535"}},
-	{.SmallSerial, {"-32768", "32767", "65535"}},
-	{.MediumInt,   {"-8388608", "8388607", "16777215"}},
-	{.Int,         {"-2147483648", "2147483647", "4294967295"}},
-	{.Serial,      {"-2147483648", "2147483647", "4294967295"}},
-	{.BigInt,      {"-9223372036854775808", "9223372036854775807", "18446744073709551615"}},
-	{.BigSerial,   {"-9223372036854775808", "9223372036854775807", "18446744073709551615"}},
+@(private = "file", rodata)
+INT_BOUNDS := #partial [Sql_Type_Kind]Int_Bounds {
+	.TinyInt     = {"-128", "127", "255"},
+	.SmallInt    = {"-32768", "32767", "65535"},
+	.SmallSerial = {"-32768", "32767", "65535"},
+	.MediumInt   = {"-8388608", "8388607", "16777215"},
+	.Int         = {"-2147483648", "2147483647", "4294967295"},
+	.Serial      = {"-2147483648", "2147483647", "4294967295"},
+	.BigInt      = {"-9223372036854775808", "9223372036854775807", "18446744073709551615"},
+	.BigSerial   = {"-9223372036854775808", "9223372036854775807", "18446744073709551615"},
 }
 
 @(private = "file")
@@ -674,13 +651,9 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 	switch t.kind {
 	case .TinyInt, .SmallInt, .SmallSerial, .MediumInt, .Int, .Serial, .BigInt, .BigSerial:
 		n.kinds = {.Integer}
-		for entry in INT_BOUNDS {
-			if entry.kind == t.kind {
-				n.rules.minimum = "0" if t.unsigned else entry.b.smin
-				n.rules.maximum = entry.b.umax if t.unsigned else entry.b.smax
-				break
-			}
-		}
+		b := INT_BOUNDS[t.kind]
+		n.rules.minimum = "0" if t.unsigned else b.smin
+		n.rules.maximum = b.umax if t.unsigned else b.smax
 	case .Float, .Double:
 		n.kinds = {.Number}
 		if t.unsigned {
@@ -694,18 +667,25 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 		n.kinds = {.String}
 		if t.has_len && (t.kind != .Text || t.len > 0) {
 			n.rules.max_length = t.len
-			if t.kind == .Char {
-				n.rules.min_length = t.len
-			}
 		}
 	case .Uuid, .Date, .Time, .Timestamp:
 		n.kinds = {.String}
 		n.rules.assert_format = c.assert_format
 		#partial switch t.kind {
-		case .Uuid:      n.rules.format = "uuid"
-		case .Date:      n.rules.format = "date"
-		case .Time:      n.rules.format = "time"
-		case .Timestamp: n.rules.format = "date-time"
+		case .Uuid: n.rules.format = "uuid"
+		case .Date: n.rules.format = "date"
+		case .Time:
+			if t.zoned {
+				n.rules.format = "time"
+			} else if c.assert_format {
+				n.rules.pattern = LOCAL_TIME
+			}
+		case .Timestamp:
+			if t.zoned {
+				n.rules.format = "date-time"
+			} else if c.assert_format {
+				n.rules.pattern = LOCAL_TIMESTAMP
+			}
 		}
 	case .Bytes:
 		n.kinds = {.String}
@@ -713,7 +693,7 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 		n.kinds = {.String}
 		build_string_enum(c, t.enum_values, not_null, &n)
 	case .Named:
-		if vals, found := c_find_enum(c, t.named); found {
+		if vals, found := find_enum(c.parsed, t.named_schema, t.named); found {
 			n.kinds = {.String}
 			build_string_enum(c, vals, not_null, &n)
 		} else {
@@ -890,7 +870,7 @@ check_single_column :: proc(c: ^Compiler, root: Expr_Index) -> (int, bool) {
 mark_uncompiled :: proc(c: ^Compiler, e: Expr, msg: string) {
 	c.uncompiled += 1
 	if c.opts.strict_checks && c.err.kind == .None {
-		c.err = make_error(.Bad_Check, msg, e.offset, e.line, e.col, table = c.tbl.name, allocator = c.allocator)
+		c.err = make_error(.Bad_Check, msg, c.allocator, c.parsed.src, e.offset, c.tbl.name)
 	}
 }
 
@@ -944,13 +924,17 @@ set_const_or_nullable_enum :: proc(c: ^Compiler, n: ^rules.Node, val: rules.Valu
 	return true
 }
 
+// Folds `edge` into `n`, or reports that it could not, so the check compiles as its own node.
 @(private = "file")
 merge_num_edge :: proc(c: ^Compiler, n: ^rules.Node, edge: rules.Rules) -> bool {
-	if !c.oom {
-		if merged_r, clash := rules.merged(n, edge); clash == "" {
-			n.rules = merged_r
-		}
+	if c.oom {
+		return true
 	}
+	merged_r, refused := rules.merged(n, edge)
+	if refused != "" {
+		return false
+	}
+	n.rules = merged_r
 	return true
 }
 
@@ -988,6 +972,10 @@ try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Nod
 		return !e.negated && try_fold_between(c, col_idx, n, e)
 
 	case .In_List:
+		// `x IN (..., NULL)` is true or unknown, so a check of it alone always passes.
+		if e.null_listed && !e.negated {
+			return true
+		}
 		if e.negated || n.has_enum || n.const_of != nil {
 			return false
 		}
@@ -1106,6 +1094,9 @@ try_fold_compare :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr, no
 	}
 	switch lit.kind {
 	case .Integer, .Decimal:
+		if n.kinds & {.Integer, .Number} == {} {
+			return false
+		}
 		#partial switch op {
 		case .Gte, .Gt: return merge_num_edge(c, n, {minimum = c_keep(c, lit.text), exclusive_minimum = op == .Gt})
 		case .Lte, .Lt: return merge_num_edge(c, n, {maximum = c_keep(c, lit.text), exclusive_maximum = op == .Lt})
@@ -1182,7 +1173,7 @@ try_fold_between :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr) ->
 		_ = apply_length_cmp(&n.rules, .Gte, lo.lit.int_val)
 		return apply_length_cmp(&n.rules, .Lte, hi.lit.int_val)
 	}
-	if lhs.kind == .Ident && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
+	if lhs.kind == .Ident && n.kinds & {.Integer, .Number} != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
 		return merge_num_edge(c, n, {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)})
 	}
 	return false
@@ -1317,10 +1308,10 @@ compile_bool_expr :: proc(
 
 		case:
 			if !is_table {
-				atom, aok, ane := compile_col_atom(c, col_idx, e, non_null_k)
+				atom, aok, ane := compile_col_atom(c, col_idx, e, non_null_k, fr.expr == root)
 				_ = c_push(c, &results, Eval_Result{node = atom, ok = aok, null_eval = ane})
 			} else {
-				res := compile_table_leaf(c, fr.expr, e, fr.strict_true)
+				res := compile_table_leaf(c, fr.expr, e, fr.strict_true, fr.expr == root)
 				_ = c_push(c, &results, res)
 			}
 		}
@@ -1334,17 +1325,18 @@ compile_bool_expr :: proc(
 }
 
 @(private = "file")
-compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_true: bool) -> Eval_Result {
+compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_true, top: bool) -> Eval_Result {
 	ci, is_single := check_single_column(c, expr_idx)
 	if !is_single {
 		mark_uncompiled(c, e, "cross-column CHECK predicate cannot be represented in rules.Description")
 		return {node = rules.NONE}
 	}
-	col_pred, pok, atom_ne := compile_col_atom(c, ci, e, c.col_non_null_k[ci])
+	col_pred, pok, atom_ne := compile_col_atom(c, ci, e, c.col_non_null_k[ci], top)
 	if !pok || col_pred == rules.NONE {
 		return {node = rules.NONE}
 	}
-	req := atom_ne != .True
+	// An absent column the database fills in is no absent value.
+	req := atom_ne != .True && !(c.default_optional && c.tbl.columns[ci].has_default)
 	if atom_ne == .Unknown && !c.col_not_null[ci] {
 		if !strict_true {
 			req = false
@@ -1379,13 +1371,7 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 }
 
 @(private = "file")
-col_num_kinds :: proc "contextless" (non_null_k: rules.Kinds) -> rules.Kinds {
-	nk := non_null_k & {.Integer, .Number}
-	return nk if nk != {} else {.Number}
-}
-
-@(private = "file")
-compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.Kinds) -> (rules.Node_Index, bool, Null_Eval) {
+compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.Kinds, top: bool) -> (rules.Node_Index, bool, Null_Eval) {
 	col_name := c.tbl.columns[col_idx].name
 
 	#partial switch e.kind {
@@ -1429,7 +1415,10 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 		}
 		switch lit.kind {
 		case .Integer, .Decimal:
-			nk := col_num_kinds(non_null_k)
+			nk := non_null_k & {.Integer, .Number}
+			if nk == {} {
+				break
+			}
 			#partial switch op {
 			case .Gte, .Gt: return c_scalar(c, rules.Node{kinds = nk, rules = {minimum = c_keep(c, lit.text), exclusive_minimum = op == .Gt}}), !c.oom, .Unknown
 			case .Lte, .Lt: return c_scalar(c, rules.Node{kinds = nk, rules = {maximum = c_keep(c, lit.text), exclusive_maximum = op == .Lt}}), !c.oom, .Unknown
@@ -1468,8 +1457,8 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 			inner := c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = u64(max(lo.lit.int_val, 0)), max_length = u64(hi.lit.int_val)}})
 			return c_maybe_not(c, inner, e.negated)
 		}
-		if lhs.kind == .Ident && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
-			inner := c_scalar(c, rules.Node{kinds = col_num_kinds(non_null_k), rules = {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)}})
+		if nk := non_null_k & {.Integer, .Number}; lhs.kind == .Ident && nk != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
+			inner := c_scalar(c, rules.Node{kinds = nk, rules = {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)}})
 			return c_maybe_not(c, inner, e.negated)
 		}
 		mark_uncompiled(c, e, "unsupported BETWEEN expression in CHECK")
@@ -1480,6 +1469,17 @@ compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.
 		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
 			mark_uncompiled(c, e, "unsupported IN target in CHECK")
 			return rules.NONE, false, .Unknown
+		}
+		// A listed NULL makes the answer unknown where it would be false, or true where it would be unknown. Alone in a
+		// check, `NOT IN` then fails only on a listed value and `IN` never fails. Inside an expression it is not modelled.
+		if e.null_listed {
+			if !top {
+				mark_uncompiled(c, e, "IN list with NULL inside a CHECK expression")
+				return rules.NONE, false, .Unknown
+			}
+			if !e.negated {
+				return c_scalar(c, rules.Node{kinds = rules.EVERY_KIND}), !c.oom, .Unknown
+			}
 		}
 		vals, vok := make_literal_values(c, e.literals, false)
 		if !vok {

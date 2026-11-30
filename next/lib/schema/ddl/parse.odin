@@ -12,9 +12,12 @@ import "stury:lib/schema/rules"
 
 MAX_EXPR_DEPTH :: 128
 
+@(private)
 Expr_Index :: distinct i32
+@(private)
 NO_EXPR :: Expr_Index(-1)
 
+@(private)
 Sql_Type_Kind :: enum u8 {
 	Unknown,
 	TinyInt, SmallInt, MediumInt, Int, BigInt,
@@ -25,6 +28,7 @@ Sql_Type_Kind :: enum u8 {
 	Json, Bytes, Enum, Named,
 }
 
+@(private)
 Sql_Type :: struct {
 	kind:        Sql_Type_Kind,
 	has_len:     bool,
@@ -33,12 +37,16 @@ Sql_Type :: struct {
 	scale:       u64,
 	unsigned:    bool,
 	is_array:    bool,
+	zoned:       bool, // a time or timestamp with its time zone
 	enum_values: []string,
 	named:       string,
+	named_schema: string,
 }
 
+@(private)
 Literal_Kind :: enum u8 { Null, Bool, Integer, Decimal, String }
 
+@(private)
 Literal :: struct {
 	kind:     Literal_Kind,
 	bool_val: bool,
@@ -46,16 +54,20 @@ Literal :: struct {
 	text:     string,
 }
 
+@(private)
 Cmp_Op :: enum u8 { Eq, Neq, Lt, Lte, Gt, Gte }
 
+@(private)
 Expr_Kind :: enum u8 {
 	Ident, Literal, Length_Call, Compare, Between, In_List, Is_Null, Like, And, Or, Not, Unsupported,
 }
 
+@(private)
 Expr :: struct {
 	kind:       Expr_Kind,
 	cmp:        Cmp_Op,
 	negated:    bool,
+	null_listed: bool, // an `IN` list held a NULL, which `literals` leaves out
 	lhs:        Expr_Index,
 	rhs:        Expr_Index,
 	hi:         Expr_Index,
@@ -65,8 +77,6 @@ Expr :: struct {
 	literals:   []Literal,
 	pattern:    string,
 	escape:     u8,
-	line:       u32,
-	col:        u32,
 	offset:     u64,
 }
 
@@ -77,12 +87,14 @@ Foreign_Key :: struct {
 	ref_columns: []string,
 }
 
+@(private)
 Unique_Constraint :: struct {
 	name:    string,
 	columns: []string,
 	primary: bool,
 }
 
+@(private)
 Column_Def :: struct {
 	name:            string,
 	type:            Sql_Type,
@@ -94,38 +106,41 @@ Column_Def :: struct {
 	default_lit:     Literal,
 	checks:          []Expr_Index,
 	references:      Maybe(Foreign_Key),
-	line:            u32,
-	col:             u32,
 	offset:          u64,
 }
 
+@(private)
 Table_Def :: struct {
 	schema_name:  string,
 	name:         string,
 	columns:      []Column_Def,
+	by_name:      map[string]i32, // each column's index by its name in lower case, once there are `INDEXED_COLUMNS`
 	primary_key:  []string,
-	uniques:      []Unique_Constraint,
-	foreign_keys: []Foreign_Key,
-	checks:       []Expr_Index,
-	line:         u32,
-	col:          u32,
+	uniques:      [dynamic]Unique_Constraint,
+	foreign_keys: [dynamic]Foreign_Key,
+	checks:       [dynamic]Expr_Index,
 	offset:       u64,
 }
 
+@(private)
 Enum_Type_Def :: struct {
 	schema_name: string,
 	name:        string,
 	values:      []string,
 }
 
+@(private)
 Parsed :: struct {
+	src:         []u8, // the text the parse read, which offsets index
 	tables:      []Table_Def,
 	enums:       []Enum_Type_Def,
+	enum_index:  map[string]i32, // each enum type's first index by its name and by `schema.name`, in lower case
 	exprs:       []Expr,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 }
 
+@(private)
 parsed_destroy :: proc(p: ^Parsed) {
 	if p == nil {
 		return
@@ -148,6 +163,8 @@ Parser :: struct {
 	exprs:     [dynamic]Expr,
 	tables:    [dynamic]Table_Def,
 	enums:     [dynamic]Enum_Type_Def,
+	enum_index: map[string]i32,
+	table:     string, // the table being read, which errors name
 	err:       Error,
 }
 
@@ -162,7 +179,7 @@ p_advance :: proc(p: ^Parser) -> Token {
 	}
 	if p.cur.kind == .Error && p.err.kind == .None {
 		msg := p.lex.err_msg if p.lex.err_msg != "" else "lexical error in SQL DDL"
-		p.err = make_error(.Syntax, msg, p.lex.err_offset, p.lex.err_line, p.lex.err_col, allocator = p.err_alloc)
+		p.err = make_error(.Syntax, msg, p.err_alloc, p.src, u64(p.cur.lo))
 	}
 	return prev
 }
@@ -179,7 +196,7 @@ p_peek :: proc(p: ^Parser) -> Token {
 @(private = "file")
 p_fail :: proc(p: ^Parser, kind: Error_Kind, msg: string, tok: Token, table := "", column := "") {
 	if p.err.kind == .None {
-		p.err = make_error(kind, msg, u64(tok.lo), tok.line, tok.col, table = table, column = column, allocator = p.err_alloc)
+		p.err = make_error(kind, msg, p.err_alloc, p.src, u64(tok.lo), table if table != "" else p.table, column)
 	}
 }
 
@@ -204,10 +221,20 @@ p_is_kw :: proc "contextless" (p: ^Parser, kw: string) -> bool {
 
 @(private = "file")
 p_is_any_kw :: proc "contextless" (p: ^Parser, kws: ..string) -> bool {
-	if p.cur.kind != .Ident {
+	return token_is_any_kw(p.src, p.cur, ..kws)
+}
+
+@(private = "file")
+p_peek_any_kw :: proc(p: ^Parser, kws: ..string) -> bool {
+	return token_is_any_kw(p.src, p_peek(p), ..kws)
+}
+
+@(private = "file")
+token_is_any_kw :: proc "contextless" (src: []u8, tok: Token, kws: ..string) -> bool {
+	if tok.kind != .Ident {
 		return false
 	}
-	raw := token_raw(p.src, p.cur)
+	raw := token_raw(src, tok)
 	for kw in kws {
 		if ascii_eq_fold(raw, kw) {
 			return true
@@ -216,19 +243,40 @@ p_is_any_kw :: proc "contextless" (p: ^Parser, kws: ..string) -> bool {
 	return false
 }
 
+// Skips tokens up to what ends a clause outside parentheses: `stop`, a `;`, or the `)` that closes an enclosing one.
 @(private = "file")
-p_peek_any_kw :: proc(p: ^Parser, kws: ..string) -> bool {
-	pk := p_peek(p)
-	if pk.kind != .Ident {
-		return false
-	}
-	raw := token_raw(p.src, pk)
-	for kw in kws {
-		if ascii_eq_fold(raw, kw) {
-			return true
+skip_to :: proc(p: ^Parser, $stop: proc(p: ^Parser) -> bool) {
+	for depth := 0; p.cur.kind != .Eof && p.cur.kind != .Semi && p.err.kind == .None; {
+		if p.cur.kind == .LParen {
+			depth += 1
+		} else if p.cur.kind == .RParen {
+			if depth == 0 {
+				return
+			}
+			depth -= 1
+		} else if depth == 0 && stop(p) {
+			return
 		}
+		p_advance(p)
 	}
-	return false
+}
+
+// A constraint's tail, up to the `,` or `)` after it.
+@(private = "file")
+skip_constraint_tail :: proc(p: ^Parser) {
+	skip_to(p, proc(p: ^Parser) -> bool { return p.cur.kind == .Comma })
+}
+
+// A default's expression, up to the next column constraint.
+@(private = "file")
+skip_default_expr_tail :: proc(p: ^Parser) {
+	skip_to(p, proc(p: ^Parser) -> bool { return p.cur.kind == .Comma || is_col_constraint_kw(p) })
+}
+
+// An expression the parser does not model, up to the `AND` or `OR` after it.
+@(private = "file")
+skip_unsupported_atom :: proc(p: ^Parser) {
+	skip_to(p, proc(p: ^Parser) -> bool { return p_is_any_kw(p, "AND", "OR") })
 }
 
 @(private = "file")
@@ -260,20 +308,9 @@ p_expect :: proc(p: ^Parser, kind: Token_Kind, msg: string) -> bool {
 }
 
 @(private = "file")
-p_clone :: proc(p: ^Parser, s: string) -> string {
-	out, aerr := strings.clone(s, p.a)
-	if aerr != nil {
-		p_oom(p)
-		return ""
-	}
-	return out
-}
-
-@(private = "file")
 p_read_ident :: proc(p: ^Parser) -> (string, bool) {
 	if p.cur.kind == .Ident {
-		raw := token_raw(p.src, p_advance(p))
-		return p_clone(p, raw), p.err.kind == .None
+		return token_raw(p.src, p_advance(p)), true
 	}
 	if p.cur.kind == .Quoted_Ident {
 		dec, err := decode_quoted(p.src, p_advance(p), p.a)
@@ -320,8 +357,6 @@ p_read_qualified_name :: proc(p: ^Parser) -> (schema_name, name: string, ok: boo
 @(private = "file")
 p_expr :: proc(p: ^Parser, tok: Token, e: Expr) -> Expr_Index {
 	e := e
-	e.line = tok.line
-	e.col = tok.col
 	e.offset = u64(tok.lo)
 	if !p_push(p, &p.exprs, e) {
 		return NO_EXPR
@@ -334,8 +369,12 @@ p_unsupported :: proc(p: ^Parser, tok: Token) -> Expr_Index {
 	return p_expr(p, tok, Expr{kind = .Unsupported})
 }
 
-@(require_results)
-parse_ddl :: proc(src: []u8, allocator := context.allocator) -> (out: Parsed, err: Error) {
+// Parses `src` into `out`, in place, as its lists and maps keep the address of its arena.
+@(private, require_results)
+parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Error {
+	if u64(len(src)) > u64(max(u32)) {
+		return make_error(.Too_Large, "SQL DDL text past 4 GiB", allocator)
+	}
 	mem.dynamic_arena_init(&out.arena, allocator, allocator)
 	out.arena_ready = true
 	a := mem.dynamic_arena_allocator(&out.arena)
@@ -347,32 +386,52 @@ parse_ddl :: proc(src: []u8, allocator := context.allocator) -> (out: Parsed, er
 		exprs     = make([dynamic]Expr, a),
 		tables    = make([dynamic]Table_Def, a),
 		enums     = make([dynamic]Enum_Type_Def, a),
+		enum_index = make(map[string]i32, a),
 	}
 	lexer_init(&p.lex, src)
 	p_advance(&p)
 
 	for p.cur.kind != .Eof && p.err.kind == .None {
+		p.table = ""
 		if p.cur.kind == .Semi {
 			p_advance(&p)
 		} else if p_is_kw(&p, "CREATE") {
 			parse_create(&p)
+		} else if p_is_kw(&p, "ALTER") && p_peek_any_kw(&p, "TABLE") {
+			p_advance(&p)
+			p_advance(&p)
+			parse_alter_table(&p)
+		} else if p.cur.kind == .Op && p.src[p.cur.lo] == '\\' && !p.has_peek {
+			// A psql meta-command, as `\restrict` in a pg_dump, runs to the end of its line.
+			p.lex.pos = int(p.cur.lo)
+			lexer_skip_line(&p.lex)
+			p_advance(&p)
+		} else if p_is_kw(&p, "COPY") {
+			skip_copy(&p)
 		} else {
 			skip_statement(&p)
 		}
 	}
 
 	if p.err.kind != .None {
-		parsed_destroy(&out)
-		return {}, p.err
+		parsed_destroy(out)
+		return p.err
 	}
+	out.src = src
 	out.tables = p.tables[:]
 	out.enums = p.enums[:]
+	out.enum_index = p.enum_index
 	out.exprs = p.exprs[:]
-	return out, {}
+	return {}
 }
 
 @(private = "file")
 skip_statement :: proc(p: ^Parser) {
+	if !p.has_peek && p.cur.kind != .Semi && p.cur.kind != .Eof && p.cur.kind != .Error {
+		lexer_skip_statement(&p.lex, 1 if p.cur.kind == .LParen else 0)
+		p_advance(p)
+		return
+	}
 	depth := 0
 	for p.cur.kind != .Eof && p.err.kind == .None {
 		if p.cur.kind == .LParen {
@@ -408,22 +467,152 @@ skip_balanced_parens :: proc(p: ^Parser) {
 	}
 }
 
+// `COPY ... FROM stdin;` and its rows, which run to a line of `\.`.
 @(private = "file")
-skip_constraint_tail :: proc(p: ^Parser) {
-	depth := 0
-	for p.cur.kind != .Eof && p.err.kind == .None {
-		if p.cur.kind == .LParen {
-			depth += 1
-		} else if p.cur.kind == .RParen {
-			if depth == 0 {
-				return
+skip_copy :: proc(p: ^Parser) {
+	from_stdin := false
+	for p.cur.kind != .Eof && p.cur.kind != .Semi && p.err.kind == .None {
+		from_stdin ||= p_is_kw(p, "STDIN")
+		p_advance(p)
+	}
+	if from_stdin && p.cur.kind == .Semi && !p.has_peek {
+		lexer_skip_copy_rows(&p.lex)
+	}
+	p_advance(p)
+}
+
+// `ALTER TABLE [IF EXISTS] [ONLY] name`, after `ALTER TABLE`: the constraints it adds, and the defaults and `NOT NULL`
+// it sets or drops, as a `pg_dump` writes them after its tables. Other actions are skipped.
+@(private = "file")
+parse_alter_table :: proc(p: ^Parser) {
+	_ = p_eat_kw(p, "IF") && p_eat_kw(p, "EXISTS")
+	_ = p_eat_kw(p, "ONLY")
+	schema_name, name, ok := p_read_qualified_name(p)
+	p.table = name
+	tbl: ^Table_Def
+	for &t in p.tables {
+		if ok && ascii_eq_fold(t.name, name) && (schema_name == "" || ascii_eq_fold(t.schema_name, schema_name)) {
+			tbl = &t
+		}
+	}
+	for tbl != nil && p.err.kind == .None {
+		if p_eat_kw(p, "ADD") && is_table_constraint_start(p) {
+			parse_table_constraint(p, tbl)
+		} else if p_eat_kw(p, "ALTER") {
+			_ = p_eat_kw(p, "COLUMN")
+			cname, cok := p_read_ident(p)
+			col := table_column(tbl, cname) if cok else nil
+			set := p_eat_kw(p, "SET")
+			if !set && !p_eat_kw(p, "DROP") {
+				col = nil
 			}
-			depth -= 1
-		} else if p.cur.kind == .Comma && depth == 0 {
-			return
+			if col != nil && p_eat_kw(p, "DEFAULT") {
+				col.has_default = set
+				col.has_default_lit = false
+			} else if col != nil && p_eat_kw(p, "NOT") && p_eat_kw(p, "NULL") {
+				col.not_null = set
+			}
+		}
+		skip_constraint_tail(p)
+		if p.cur.kind != .Comma {
+			break
 		}
 		p_advance(p)
 	}
+	skip_statement(p)
+}
+
+@(private = "file")
+table_column :: proc(tbl: ^Table_Def, name: string) -> ^Column_Def {
+	i := column_index(tbl, name)
+	return &tbl.columns[i] if i >= 0 else nil
+}
+
+// The enum type `schema_name.name` names in any case, or `name` alone when `schema_name` is empty.
+@(private)
+find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []string, found: bool) {
+	buf: [128]u8
+	if len(schema_name) + 1 + len(name) <= len(buf) {
+		n := 0
+		if schema_name != "" {
+			n = copy(buf[:], schema_name)
+			buf[n] = '.'
+			n += 1
+		}
+		n += copy(buf[n:], name)
+		key, _ := folded(string(buf[:n]), buf[:], {})
+		i := parsed.enum_index[key] or_return
+		return parsed.enums[i].values, true
+	}
+	for e in parsed.enums {
+		if ascii_eq_fold(e.name, name) && (schema_name == "" || ascii_eq_fold(e.schema_name, schema_name)) {
+			return e.values, true
+		}
+	}
+	return nil, false
+}
+
+// A table of fewer columns finds a name faster by a scan than through a map.
+@(private = "file")
+INDEXED_COLUMNS :: 16
+
+@(private = "file")
+add_column :: proc(p: ^Parser, tbl: ^Table_Def, cols: ^[dynamic]Column_Def, col: Column_Def) -> bool {
+	tbl.columns = cols[:]
+	if column_index(tbl, col.name) >= 0 {
+		p_fail(p, .Duplicate_Column, "duplicate column name in CREATE TABLE", Token{lo = u32(col.offset)}, column = col.name)
+		return false
+	}
+	if !p_push(p, cols, col) {
+		return false
+	}
+	if len(cols) < INDEXED_COLUMNS {
+		return true
+	}
+	if len(tbl.by_name) == 0 {
+		tbl.by_name = make(map[string]i32, 2 * INDEXED_COLUMNS, p.a)
+	}
+	for i in len(tbl.by_name) ..< len(cols) {
+		key, kerr := folded(cols[i].name, nil, p.a)
+		if kerr != nil {
+			p_oom(p)
+			return false
+		}
+		if _, merr := map_insert(&tbl.by_name, key, i32(i)); merr != nil {
+			p_oom(p)
+			return false
+		}
+	}
+	return true
+}
+
+// The index of the column `name` names in any case, or -1.
+@(private)
+column_index :: proc(tbl: ^Table_Def, name: string) -> int {
+	buf: [64]u8
+	if len(tbl.by_name) > 0 && len(name) <= len(buf) {
+		key, _ := folded(name, buf[:], {})
+		return int(tbl.by_name[key] or_else -1)
+	}
+	for col, i in tbl.columns {
+		if ascii_eq_fold(col.name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// `s` in lower case ASCII, in `buf` when it fits, else from `a`.
+@(private = "file")
+folded :: proc(s: string, buf: []u8, a: runtime.Allocator) -> (out_s: string, err: runtime.Allocator_Error) {
+	out := buf[:len(s)] if len(s) <= len(buf) else nil
+	if out == nil && len(s) > 0 {
+		out = make([]u8, len(s), a) or_return
+	}
+	for c, i in transmute([]u8)s {
+		out[i] = c + 32 if c >= 'A' && c <= 'Z' else c
+	}
+	return string(out), nil
 }
 
 @(private = "file")
@@ -443,7 +632,7 @@ parse_create :: proc(p: ^Parser) {
 }
 
 @(private = "file")
-parse_enum_values :: proc(p: ^Parser, table := "", col := "") -> ([]string, bool) {
+parse_enum_values :: proc(p: ^Parser, col := "") -> ([]string, bool) {
 	if !p_expect(p, .LParen, "expected '(' after ENUM") {
 		return nil, false
 	}
@@ -451,7 +640,7 @@ parse_enum_values :: proc(p: ^Parser, table := "", col := "") -> ([]string, bool
 	for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
 		s, sok := p_read_string(p)
 		if !sok {
-			p_fail(p, .Syntax, "expected string literal in ENUM definition", p.cur, table = table, column = col)
+			p_fail(p, .Syntax, "expected string literal in ENUM definition", p.cur, column = col)
 			return nil, false
 		}
 		if !p_push(p, &vals, s) {
@@ -483,7 +672,25 @@ parse_create_type :: proc(p: ^Parser) {
 	if p.cur.kind == .Semi {
 		p_advance(p)
 	}
-	_ = p_push(p, &p.enums, Enum_Type_Def{schema_name = schema_name, name = name, values = vals})
+	at := i32(len(p.enums))
+	if !p_push(p, &p.enums, Enum_Type_Def{schema_name = schema_name, name = name, values = vals}) {
+		return
+	}
+	qualified, qerr := strings.concatenate({schema_name, ".", name}, p.a)
+	for text in ([2]string{name, qualified if schema_name != "" else ""}) {
+		key, kerr := folded(text, nil, p.a)
+		if qerr != nil || kerr != nil {
+			p_oom(p)
+			return
+		}
+		if text == "" || key in p.enum_index {
+			continue
+		}
+		if _, merr := map_insert(&p.enum_index, key, at); merr != nil {
+			p_oom(p)
+			return
+		}
+	}
 }
 
 @(private = "file")
@@ -495,11 +702,13 @@ parse_create_table :: proc(p: ^Parser) {
 
 	name_tok := p.cur
 	schema_name, name, ok := p_read_qualified_name(p)
+	p.table = name
 	if !ok {
 		p_fail(p, .Syntax, "expected table name after CREATE TABLE", name_tok)
 		return
 	}
-	if p_is_any_kw(p, "AS", "LIKE") {
+	// `AS SELECT`, `PARTITION OF` and `OF type` take their columns from elsewhere.
+	if p.cur.kind != .LParen {
 		skip_statement(p)
 		return
 	}
@@ -507,27 +716,25 @@ parse_create_table :: proc(p: ^Parser) {
 		return
 	}
 
-	tbl := Table_Def{schema_name = schema_name, name = name, line = name_tok.line, col = name_tok.col, offset = u64(name_tok.lo)}
+	tbl := Table_Def {
+		schema_name  = schema_name,
+		name         = name,
+		offset       = u64(name_tok.lo),
+		uniques      = make([dynamic]Unique_Constraint, p.a),
+		foreign_keys = make([dynamic]Foreign_Key, p.a),
+		checks       = make([dynamic]Expr_Index, p.a),
+	}
 	cols := make([dynamic]Column_Def, p.a)
-	uniques := make([dynamic]Unique_Constraint, p.a)
-	fks := make([dynamic]Foreign_Key, p.a)
-	checks := make([dynamic]Expr_Index, p.a)
 
 	for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
 		if is_table_constraint_start(p) {
-			parse_table_constraint(p, &tbl, &uniques, &fks, &checks)
+			parse_table_constraint(p, &tbl)
 		} else {
-			col, cok := parse_column_def(p, tbl.name)
+			col, cok := parse_column_def(p)
 			if !cok {
 				return
 			}
-			for existing in cols {
-				if ascii_eq_fold(existing.name, col.name) {
-					p_fail(p, .Duplicate_Column, "duplicate column name in CREATE TABLE", Token{lo = u32(col.offset), line = col.line, col = col.col}, table = tbl.name, column = col.name)
-					return
-				}
-			}
-			if !p_push(p, &cols, col) {
+			if !add_column(p, &tbl, &cols, col) {
 				return
 			}
 		}
@@ -537,7 +744,7 @@ parse_create_table :: proc(p: ^Parser) {
 		if p.cur.kind == .Comma {
 			p_advance(p)
 			if p.cur.kind == .RParen {
-				p_fail(p, .Syntax, "unexpected trailing ',' before ')' in CREATE TABLE", p.cur, table = tbl.name)
+				p_fail(p, .Syntax, "unexpected trailing ',' before ')' in CREATE TABLE", p.cur)
 				return
 			}
 			continue
@@ -571,9 +778,6 @@ parse_create_table :: proc(p: ^Parser) {
 	}
 
 	tbl.columns = cols[:]
-	tbl.uniques = uniques[:]
-	tbl.foreign_keys = fks[:]
-	tbl.checks = checks[:]
 	_ = p_push(p, &p.tables, tbl)
 }
 
@@ -582,17 +786,19 @@ is_table_constraint_start :: proc(p: ^Parser) -> bool {
 	if p_is_any_kw(p, "CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "FULLTEXT", "SPATIAL") {
 		return true
 	}
+	pk := p_peek(p)
 	if p_is_any_kw(p, "INDEX", "KEY") {
-		pk := p_peek(p)
 		if pk.kind == .LParen {
 			return true
 		}
-		if pk.kind == .Ident || pk.kind == .Quoted_Ident {
-			_, known := lookup_sql_type(token_raw(p.src, pk))
-			return !(pk.kind == .Ident && known)
+		if pk.kind == .Quoted_Ident || (pk.kind == .Ident && !is_sql_type(token_raw(p.src, pk))) {
+			// `KEY name (cols)` or `KEY name USING ...` names an index, `key mood` is a column of a named type.
+			ahead := p.lex
+			next := lexer_next(&ahead)
+			return next.kind == .LParen || token_is_kw(p.src, next, "USING")
 		}
 	}
-	return false
+	return p_is_kw(p, "EXCLUDE") && (pk.kind == .LParen || token_is_kw(p.src, pk, "USING"))
 }
 
 @(private = "file")
@@ -608,18 +814,12 @@ parse_check_parens :: proc(p: ^Parser) -> (Expr_Index, bool) {
 }
 
 @(private = "file")
-parse_table_constraint :: proc(
-	p: ^Parser,
-	tbl: ^Table_Def,
-	uniques: ^[dynamic]Unique_Constraint,
-	fks: ^[dynamic]Foreign_Key,
-	checks: ^[dynamic]Expr_Index,
-) {
+parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 	cname := ""
 	if p_eat_kw(p, "CONSTRAINT") {
 		nm, ok := p_read_ident(p)
 		if !ok {
-			p_fail(p, .Syntax, "expected constraint name after CONSTRAINT", p.cur, table = tbl.name)
+			p_fail(p, .Syntax, "expected constraint name after CONSTRAINT", p.cur)
 			return
 		}
 		cname = nm
@@ -627,16 +827,16 @@ parse_table_constraint :: proc(
 
 	if p_eat_kw(p, "PRIMARY") {
 		if !p_eat_kw(p, "KEY") {
-			p_fail(p, .Syntax, "expected KEY after PRIMARY", p.cur, table = tbl.name)
+			p_fail(p, .Syntax, "expected KEY after PRIMARY", p.cur)
 			return
 		}
-		cols := parse_column_name_list(p, tbl.name)
+		cols := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
 		skip_constraint_tail(p)
 		tbl.primary_key = cols
-		_ = p_push(p, uniques, Unique_Constraint{name = cname, columns = cols, primary = true})
+		_ = p_push(p, &tbl.uniques, Unique_Constraint{name = cname, columns = cols, primary = true})
 		return
 	}
 
@@ -652,33 +852,33 @@ parse_table_constraint :: proc(
 				cname = idx_name
 			}
 		}
-		cols := parse_column_name_list(p, tbl.name)
+		cols := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
 		skip_constraint_tail(p)
-		_ = p_push(p, uniques, Unique_Constraint{name = cname, columns = cols})
+		_ = p_push(p, &tbl.uniques, Unique_Constraint{name = cname, columns = cols})
 		return
 	}
 
 	if p_eat_kw(p, "FOREIGN") {
 		if !p_eat_kw(p, "KEY") {
-			p_fail(p, .Syntax, "expected KEY after FOREIGN", p.cur, table = tbl.name)
+			p_fail(p, .Syntax, "expected KEY after FOREIGN", p.cur)
 			return
 		}
 		if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
 			_, _ = p_read_ident(p)
 		}
-		cols := parse_column_name_list(p, tbl.name)
+		cols := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
 		if !p_eat_kw(p, "REFERENCES") {
-			p_fail(p, .Syntax, "expected REFERENCES in FOREIGN KEY constraint", p.cur, table = tbl.name)
+			p_fail(p, .Syntax, "expected REFERENCES in FOREIGN KEY constraint", p.cur)
 			return
 		}
-		if fk, fok := parse_references_clause(p, cname, cols, tbl.name); fok {
-			_ = p_push(p, fks, fk)
+		if fk, fok := parse_references_clause(p, cname, cols); fok {
+			_ = p_push(p, &tbl.foreign_keys, fk)
 		}
 		return
 	}
@@ -686,7 +886,7 @@ parse_table_constraint :: proc(
 	if p_eat_kw(p, "CHECK") {
 		if ex, cok := parse_check_parens(p); cok {
 			skip_constraint_tail(p)
-			_ = p_push(p, checks, ex)
+			_ = p_push(p, &tbl.checks, ex)
 		}
 		return
 	}
@@ -695,7 +895,7 @@ parse_table_constraint :: proc(
 }
 
 @(private = "file")
-parse_column_name_list :: proc(p: ^Parser, table_name: string) -> []string {
+parse_column_name_list :: proc(p: ^Parser) -> []string {
 	if !p_expect(p, .LParen, "expected '(' for column list") {
 		return nil
 	}
@@ -703,7 +903,7 @@ parse_column_name_list :: proc(p: ^Parser, table_name: string) -> []string {
 	for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
 		nm, ok := p_read_ident(p)
 		if !ok {
-			p_fail(p, .Syntax, "expected column name in constraint column list", p.cur, table = table_name)
+			p_fail(p, .Syntax, "expected column name in constraint column list", p.cur)
 			return nil
 		}
 		if !p_push(p, &list, nm) {
@@ -739,10 +939,10 @@ parse_column_name_list :: proc(p: ^Parser, table_name: string) -> []string {
 }
 
 @(private = "file")
-parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string, table_name: string) -> (fk: Foreign_Key, ok: bool) {
+parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string) -> (fk: Foreign_Key, ok: bool) {
 	ref_schema, ref_tbl, rok := p_read_qualified_name(p)
 	if !rok {
-		p_fail(p, .Syntax, "expected referenced table name after REFERENCES", p.cur, table = table_name)
+		p_fail(p, .Syntax, "expected referenced table name after REFERENCES", p.cur)
 		return {}, false
 	}
 	full_ref := ref_tbl
@@ -756,7 +956,7 @@ parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string, table
 	}
 	ref_cols: []string
 	if p.cur.kind == .LParen {
-		ref_cols = parse_column_name_list(p, table_name)
+		ref_cols = parse_column_name_list(p)
 		if p.err.kind != .None {
 			return {}, false
 		}
@@ -813,17 +1013,21 @@ is_col_constraint_kw :: proc "contextless" (p: ^Parser) -> bool {
 }
 
 @(private = "file")
-parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok: bool) {
+parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 	tok := p.cur
 	cname, nok := p_read_ident(p)
 	if !nok {
-		p_fail(p, .Syntax, "expected column name in CREATE TABLE", tok, table = table_name)
+		p_fail(p, .Syntax, "expected column name in CREATE TABLE", tok)
 		return {}, false
 	}
-	col = {name = cname, line = tok.line, col = tok.col, offset = u64(tok.lo)}
-	col.type, ok = parse_sql_type(p, table_name, cname)
+	col = {name = cname, offset = u64(tok.lo)}
+	col.type, ok = parse_sql_type(p, cname)
 	if !ok {
 		return {}, false
+	}
+	// A serial column is not null, and its sequence fills it in.
+	if col.type.kind == .SmallSerial || col.type.kind == .Serial || col.type.kind == .BigSerial {
+		col.not_null, col.has_default = true, true
 	}
 
 	checks := make([dynamic]Expr_Index, p.a)
@@ -832,7 +1036,7 @@ parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok
 		if p_eat_kw(p, "CONSTRAINT") {
 			nm, cok := p_read_ident(p)
 			if !cok {
-				p_fail(p, .Syntax, "expected constraint name after CONSTRAINT", p.cur, table = table_name, column = col.name)
+				p_fail(p, .Syntax, "expected constraint name after CONSTRAINT", p.cur, column = col.name)
 				return {}, false
 			}
 			cname_c = nm
@@ -842,21 +1046,25 @@ parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok
 			if p_eat_kw(p, "NULL") {
 				col.not_null = true
 			} else if !p_eat_any_kw(p, "DEFERRABLE", "ENFORCED", "VALID") {
-				p_fail(p, .Syntax, "expected NULL after NOT in column constraint", p.cur, table = table_name, column = col.name)
+				p_fail(p, .Syntax, "expected NULL after NOT in column constraint", p.cur, column = col.name)
 				return {}, false
 			}
-		} else if p_eat_any_kw(p, "NULL", "AUTO_INCREMENT", "AUTOINCREMENT") {
+		} else if p_eat_kw(p, "NULL") {
 			// accepted no-op
+		} else if p_eat_any_kw(p, "AUTO_INCREMENT", "AUTOINCREMENT") {
+			col.has_default = true
 		} else if p_eat_kw(p, "PRIMARY") {
 			if !p_eat_kw(p, "KEY") {
-				p_fail(p, .Syntax, "expected KEY after PRIMARY", p.cur, table = table_name, column = col.name)
+				p_fail(p, .Syntax, "expected KEY after PRIMARY", p.cur, column = col.name)
 				return {}, false
 			}
 			col.primary_key = true
 			col.not_null = true
 			col.unique = true
 			_ = p_eat_any_kw(p, "ASC", "DESC")
-			_ = p_eat_kw(p, "AUTOINCREMENT")
+			if p_eat_kw(p, "AUTOINCREMENT") {
+				col.has_default = true
+			}
 			if p_eat_kw(p, "ON") && p_eat_kw(p, "CONFLICT") && p.cur.kind == .Ident {
 				p_advance(p)
 			}
@@ -891,12 +1099,13 @@ parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok
 				return {}, false
 			}
 			ref_cols[0] = col.name
-			fk, fok := parse_references_clause(p, cname_c, ref_cols, table_name)
+			fk, fok := parse_references_clause(p, cname_c, ref_cols)
 			if !fok {
 				return {}, false
 			}
 			col.references = fk
 		} else if p_eat_kw(p, "GENERATED") {
+			col.has_default = true
 			_ = p_eat_kw(p, "ALWAYS") || (p_eat_kw(p, "BY") && p_eat_kw(p, "DEFAULT"))
 			if p_eat_kw(p, "AS") {
 				if p_eat_kw(p, "IDENTITY") {
@@ -926,7 +1135,7 @@ parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok
 		} else if p_eat_any_kw(p, "DEFERRABLE", "INITIALLY", "ENFORCED") {
 			consume_deferrable(p)
 		} else {
-			p_fail(p, .Syntax, "unexpected token in column definition", p.cur, table = table_name, column = col.name)
+			p_fail(p, .Syntax, "unexpected token in column definition", p.cur, column = col.name)
 			return {}, false
 		}
 	}
@@ -936,7 +1145,7 @@ parse_column_def :: proc(p: ^Parser, table_name: string) -> (col: Column_Def, ok
 }
 
 @(private = "file")
-Type_Flag :: enum u8 { Params, Signed, Charset, Time_Zone, Double_Prec, Char_Varying, Bit, Enum }
+Type_Flag :: enum u8 { Params, Signed, Charset, Time_Zone, Zoned, Double_Prec, Char_Varying, Bit, Enum }
 
 @(private = "file")
 Type_Spec :: struct {
@@ -992,9 +1201,9 @@ SQL_TYPES := [?]Type_Spec{
 	{"UUID",        .Uuid,        {}},
 	{"DATE",        .Date,        {}},
 	{"TIME",        .Time,        {.Params, .Time_Zone}},
-	{"TIMETZ",      .Time,        {.Params, .Time_Zone}},
+	{"TIMETZ",      .Time,        {.Params, .Time_Zone, .Zoned}},
 	{"TIMESTAMP",   .Timestamp,   {.Params, .Time_Zone}},
-	{"TIMESTAMPTZ", .Timestamp,   {.Params, .Time_Zone}},
+	{"TIMESTAMPTZ", .Timestamp,   {.Params, .Time_Zone, .Zoned}},
 	{"DATETIME",    .Timestamp,   {.Params, .Time_Zone}},
 	{"JSON",        .Json,        {}},
 	{"JSONB",       .Json,        {}},
@@ -1009,6 +1218,12 @@ SQL_TYPES := [?]Type_Spec{
 }
 
 @(private = "file")
+is_sql_type :: proc "contextless" (s: string) -> bool {
+	_, known := lookup_sql_type(s)
+	return known
+}
+
+@(private = "file")
 lookup_sql_type :: proc "contextless" (s: string) -> (Type_Spec, bool) {
 	for spec in SQL_TYPES {
 		if ascii_eq_fold(s, spec.name) {
@@ -1019,24 +1234,28 @@ lookup_sql_type :: proc "contextless" (s: string) -> (Type_Spec, bool) {
 }
 
 @(private = "file")
-parse_sql_type :: proc(p: ^Parser, table_name, col_name: string) -> (t: Sql_Type, ok: bool) {
+parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) {
 	leading_unsigned := false
 	if p_eat_kw(p, "UNSIGNED") {
 		leading_unsigned = true
 		if p_is_kw(p, "UNSIGNED") {
-			p_fail(p, .Syntax, "duplicate UNSIGNED modifier in SQL type", p.cur, table = table_name, column = col_name)
+			p_fail(p, .Syntax, "duplicate UNSIGNED modifier in SQL type", p.cur, column = col_name)
 			return {}, false
 		}
 	} else if p_eat_kw(p, "SIGNED") {
 		if p_is_any_kw(p, "SIGNED", "UNSIGNED") {
-			p_fail(p, .Syntax, "duplicate signedness modifier in SQL type", p.cur, table = table_name, column = col_name)
+			p_fail(p, .Syntax, "duplicate signedness modifier in SQL type", p.cur, column = col_name)
 			return {}, false
 		}
 	}
 
 	tok := p.cur
+	// SQLite lets a column have no type.
+	if !leading_unsigned && (tok.kind == .Comma || tok.kind == .RParen || is_col_constraint_kw(p)) {
+		return {kind = .Unknown}, true
+	}
 	if tok.kind != .Ident && tok.kind != .Quoted_Ident {
-		p_fail(p, .Syntax, "expected SQL type name for column", tok, table = table_name, column = col_name)
+		p_fail(p, .Syntax, "expected SQL type name for column", tok, column = col_name)
 		return {}, false
 	}
 
@@ -1051,10 +1270,10 @@ parse_sql_type :: proc(p: ^Parser, table_name, col_name: string) -> (t: Sql_Type
 		p_advance(p)
 		second_name, sok := p_read_ident(p)
 		if !sok {
-			p_fail(p, .Syntax, "expected type name after '.'", p.cur, table = table_name, column = col_name)
+			p_fail(p, .Syntax, "expected type name after '.'", p.cur, column = col_name)
 			return {}, false
 		}
-		t = {kind = .Named, named = second_name}
+		t = {kind = .Named, named = second_name, named_schema = first_name}
 		parse_array_suffix(p, &t)
 		return t, true
 	}
@@ -1074,7 +1293,7 @@ parse_sql_type :: proc(p: ^Parser, table_name, col_name: string) -> (t: Sql_Type
 			t.kind = .Varchar
 		}
 		if .Enum in spec.flags {
-			vals, vok := parse_enum_values(p, table_name, col_name)
+			vals, vok := parse_enum_values(p, col_name)
 			if !vok {
 				return {}, false
 			}
@@ -1106,7 +1325,7 @@ parse_sql_type :: proc(p: ^Parser, table_name, col_name: string) -> (t: Sql_Type
 			}
 		}
 		if .Time_Zone in spec.flags {
-			skip_time_zone(p)
+			t.zoned = skip_time_zone(p) || .Zoned in spec.flags
 		}
 	} else {
 		t = {kind = .Named, named = first_name}
@@ -1171,25 +1390,40 @@ parse_type_params :: proc(p: ^Parser, t: ^Sql_Type) {
 }
 
 @(private = "file")
-skip_time_zone :: proc(p: ^Parser) {
+// Skips `WITH TIME ZONE` or `WITHOUT TIME ZONE`, reporting the first.
+skip_time_zone :: proc(p: ^Parser) -> (with: bool) {
+	with = p_is_kw(p, "WITH")
 	if p_eat_any_kw(p, "WITH", "WITHOUT") {
 		_ = p_eat_kw(p, "TIME")
 		_ = p_eat_kw(p, "ZONE")
 	}
+	return
 }
 
 @(private = "file")
 parse_array_suffix :: proc(p: ^Parser, t: ^Sql_Type) {
-	for p.cur.kind == .Empty_Brackets || p_is_kw(p, "ARRAY") {
+	for {
+		if p.cur.kind == .LBracket {
+			p_advance(p)
+			if p.cur.kind == .Number {
+				p_advance(p)
+			}
+			if !p_expect(p, .RBracket, "expected ']' closing an array dimension") {
+				return
+			}
+		} else if p.cur.kind == .Empty_Brackets || p_is_kw(p, "ARRAY") {
+			p_advance(p)
+		} else {
+			return
+		}
 		t.is_array = true
-		p_advance(p)
 	}
 }
 
 @(private = "file")
 is_arith_op :: proc "contextless" (k: Token_Kind) -> bool {
 	#partial switch k {
-	case .Plus, .Minus, .Star, .Slash, .Percent, .Concat:
+	case .Plus, .Minus, .Star, .Slash, .Percent, .Concat, .Op:
 		return true
 	}
 	return false
@@ -1213,7 +1447,7 @@ parse_default_value :: proc(p: ^Parser) -> (Literal, bool) {
 			skip_pg_cast(p)
 			return {}, false
 		}
-		if is_arith_op(p.cur.kind) && p.cur.kind != .Percent {
+		if is_arith_op(p.cur.kind) {
 			skip_default_expr_tail(p)
 			return {}, false
 		}
@@ -1226,24 +1460,6 @@ parse_default_value :: proc(p: ^Parser) -> (Literal, bool) {
 		skip_default_expr_tail(p)
 	}
 	return {}, false
-}
-
-@(private = "file")
-skip_default_expr_tail :: proc(p: ^Parser) {
-	depth := 0
-	for p.cur.kind != .Eof && p.err.kind == .None {
-		if p.cur.kind == .LParen {
-			depth += 1
-		} else if p.cur.kind == .RParen {
-			if depth == 0 {
-				return
-			}
-			depth -= 1
-		} else if depth == 0 && (p.cur.kind == .Comma || is_col_constraint_kw(p)) {
-			return
-		}
-		p_advance(p)
-	}
 }
 
 @(private = "file")
@@ -1260,7 +1476,7 @@ skip_pg_cast :: proc(p: ^Parser) {
 			}
 			_ = p_eat_any_kw(p, "VARYING", "PRECISION")
 			skip_balanced_parens(p)
-			skip_time_zone(p)
+			_ = skip_time_zone(p)
 			for p.cur.kind == .Empty_Brackets {
 				p_advance(p)
 			}
@@ -1291,7 +1507,8 @@ try_parse_literal :: proc(p: ^Parser) -> (Literal, bool) {
 		neg = p.cur.kind == .Minus
 		p_advance(p)
 	}
-	if p.cur.kind != .Number {
+	// A hexadecimal number names bytes, not a number.
+	if p.cur.kind != .Number || (p.cur.hi - p.cur.lo > 1 && p.src[p.cur.lo + 1] | 0x20 == 'x') {
 		return {}, false
 	}
 	raw := token_raw(p.src, p_advance(p))
@@ -1304,7 +1521,7 @@ try_parse_literal :: proc(p: ^Parser) -> (Literal, bool) {
 		}
 		text = joined
 	} else {
-		text = p_clone(p, raw)
+		text = raw
 	}
 	if !rules.valid_decimal_text(text) || strings.has_prefix(text, ".") || strings.has_prefix(text, "-.") || strings.has_suffix(text, ".") {
 		if norm, _, nok := rules.normalize_decimal_text(text, nil, p.a); nok {
@@ -1412,6 +1629,7 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 				p_fail(p, .Syntax, "mismatched ')' in CHECK expression", p.cur)
 				return NO_EXPR
 			}
+			skip_pg_cast(p)
 			if len(vals) > 0 && is_predicate_continuation(p) {
 				pred := parse_predicate_rhs(p, pop(&vals))
 				if p.err.kind != .None || !p_push(p, &vals, pred) {
@@ -1436,8 +1654,17 @@ parse_expr :: proc(p: ^Parser) -> Expr_Index {
 			continue
 		}
 
-		p_fail(p, .Syntax, "unexpected token in CHECK expression", p.cur)
-		return NO_EXPR
+		// An operand followed by what the parser does not model, as `x COLLATE "C" = 'a'`, is one unsupported atom.
+		if len(vals) == 0 || p.cur.kind == .Semi {
+			p_fail(p, .Syntax, "unexpected token in CHECK expression", p.cur)
+			return NO_EXPR
+		}
+		tok := p.cur
+		skip_unsupported_atom(p)
+		vals[len(vals) - 1] = p_unsupported(p, tok)
+		if vals[len(vals) - 1] == NO_EXPR {
+			return NO_EXPR
+		}
 	}
 
 	if p.err.kind != .None {
@@ -1499,8 +1726,9 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 			}
 			return p_expr(p, tok, Expr{kind = .Compare, cmp = .Neq if neg else .Eq, lhs = lhs, rhs = lit_idx})
 		}
-		p_fail(p, .Syntax, "expected NULL after IS", p.cur)
-		return NO_EXPR
+		// `IS DISTINCT FROM`, `IS UNKNOWN` and the like are not modelled.
+		skip_unsupported_atom(p)
+		return p_unsupported(p, tok)
 	}
 
 	neg := false
@@ -1530,31 +1758,14 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		if !p_expect(p, .LParen, "expected '(' after IN") {
 			return NO_EXPR
 		}
-		lits := make([dynamic]Literal, p.a)
-		unsupported := false
-		for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
-			if l, lok := try_parse_literal(p); lok {
-				skip_pg_cast(p)
-				if !p_push(p, &lits, l) {
-					return NO_EXPR
-				}
-			} else {
-				unsupported = true
-				skip_constraint_tail(p)
-			}
-			if p.cur.kind == .Comma {
-				p_advance(p)
-				continue
-			}
-			break
-		}
+		lits, null_listed, all_literal := parse_literal_list(p, .RParen)
 		if !p_expect(p, .RParen, "expected ')' after IN list") {
 			return NO_EXPR
 		}
-		if unsupported {
+		if !all_literal {
 			return p_unsupported(p, start_tok)
 		}
-		return p_expr(p, start_tok, Expr{kind = .In_List, lhs = lhs, literals = lits[:], negated = neg})
+		return p_expr(p, start_tok, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = neg, null_listed = null_listed})
 	}
 
 	if p_eat_kw(p, "LIKE") {
@@ -1567,11 +1778,11 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 		esc: u8
 		if p_eat_kw(p, "ESCAPE") {
 			es, eok := p_read_string(p)
-			if !eok || len(es) != 1 {
+			if !eok || len(es) > 1 {
 				p_fail(p, .Syntax, "expected single-character string literal after ESCAPE", p.cur)
 				return NO_EXPR
 			}
-			esc = es[0]
+			esc = es[0] if len(es) == 1 else 0
 		}
 		return p_expr(p, start_tok, Expr{kind = .Like, lhs = lhs, pattern = pat, escape = esc, negated = neg})
 	}
@@ -1583,6 +1794,9 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 
 	if cmp, is_cmp := token_to_cmp(p.cur.kind); is_cmp {
 		tok := p_advance(p)
+		if p_is_any_kw(p, "ANY", "SOME", "ALL") && p_peek(p).kind == .LParen {
+			return parse_quantified(p, lhs, cmp, tok)
+		}
 		rhs := parse_term(p)
 		if p.err.kind != .None {
 			return NO_EXPR
@@ -1595,6 +1809,70 @@ parse_predicate_rhs :: proc(p: ^Parser, lhs: Expr_Index) -> Expr_Index {
 	}
 
 	return lhs
+}
+
+// The literals of a list up to `close` but its NULLs, whether it held a NULL, and whether every item was a literal.
+@(private = "file")
+parse_literal_list :: proc(p: ^Parser, close: Token_Kind) -> (lits: []Literal, null_listed, all_literal: bool) {
+	list := make([dynamic]Literal, p.a)
+	all_literal = true
+	for p.cur.kind != close && p.cur.kind != .Eof && p.err.kind == .None {
+		if l, lok := try_parse_literal(p); lok {
+			skip_pg_cast(p)
+			if l.kind == .Null {
+				null_listed = true
+			} else if !p_push(p, &list, l) {
+				return nil, false, false
+			}
+		} else {
+			all_literal = false
+			skip_to(p, proc(p: ^Parser) -> bool { return p.cur.kind == .Comma || p.cur.kind == .RBracket })
+		}
+		if p.cur.kind != .Comma {
+			break
+		}
+		p_advance(p)
+	}
+	return list[:], null_listed, all_literal
+}
+
+// `x = ANY (ARRAY[...])` and `x <> ALL (ARRAY[...])`, which `pg_dump` writes for `IN` and `NOT IN`, as those lists.
+// pg_dump wraps a cast array in one more pair of parentheses: `= ANY ((ARRAY[...])::text[])`.
+@(private = "file")
+parse_quantified :: proc(p: ^Parser, lhs: Expr_Index, cmp: Cmp_Op, tok: Token) -> Expr_Index {
+	all := p_is_kw(p, "ALL")
+	p_advance(p)
+	p_advance(p)
+	wrapped := p.cur.kind == .LParen
+	if wrapped {
+		p_advance(p)
+	}
+	listed := (cmp == .Eq && !all) || (cmp == .Neq && all)
+	if !listed || !p_is_kw(p, "ARRAY") || p_peek(p).kind != .LBracket {
+		skip_open_parens(p, 2 if wrapped else 1)
+		skip_pg_cast(p)
+		return p_unsupported(p, tok)
+	}
+	p_advance(p)
+	p_advance(p)
+	lits, null_listed, all_literal := parse_literal_list(p, .RBracket)
+	if !p_expect(p, .RBracket, "expected ']' closing ARRAY") {
+		return NO_EXPR
+	}
+	skip_pg_cast(p)
+	if wrapped {
+		if !p_expect(p, .RParen, "expected ')' closing ARRAY") {
+			return NO_EXPR
+		}
+		skip_pg_cast(p)
+	}
+	if !p_expect(p, .RParen, "expected ')' after ANY or ALL") {
+		return NO_EXPR
+	}
+	if !all_literal {
+		return p_unsupported(p, tok)
+	}
+	return p_expr(p, tok, Expr{kind = .In_List, lhs = lhs, literals = lits, negated = all, null_listed = null_listed})
 }
 
 @(private = "file")
@@ -1613,6 +1891,13 @@ token_to_cmp :: proc "contextless" (k: Token_Kind) -> (Cmp_Op, bool) {
 @(private = "file")
 parse_term :: proc(p: ^Parser) -> Expr_Index {
 	tok := p.cur
+	if p_eat_kw(p, "CASE") {
+		for depth := 1; p.cur.kind != .Eof && depth > 0 && p.err.kind == .None; {
+			if p_is_kw(p, "CASE") { depth += 1 } else if p_is_kw(p, "END") { depth -= 1 }
+			p_advance(p)
+		}
+		return p_unsupported(p, tok)
+	}
 	if lit, lok := try_parse_literal(p); lok {
 		skip_pg_cast(p)
 		return p_expr(p, tok, Expr{kind = .Literal, lit = lit})
@@ -1658,32 +1943,12 @@ parse_term :: proc(p: ^Parser) -> Expr_Index {
 		return p_expr(p, tok, Expr{kind = .Ident, ident = name, table_qual = qual})
 	}
 
-	if p_eat_kw(p, "CASE") {
-		for depth := 1; p.cur.kind != .Eof && depth > 0 && p.err.kind == .None; {
-			if p_is_kw(p, "CASE") { depth += 1 } else if p_is_kw(p, "END") { depth -= 1 }
-			p_advance(p)
-		}
-		return p_unsupported(p, tok)
+	#partial switch tok.kind {
+	case .RParen, .Comma, .Semi, .Eof:
+		p_fail(p, .Syntax, "expected column, literal, or expression in CHECK", tok)
+		return NO_EXPR
 	}
-
-	p_fail(p, .Syntax, "expected column, literal, or expression in CHECK", tok)
-	return NO_EXPR
+	skip_unsupported_atom(p)
+	return p_unsupported(p, tok)
 }
 
-@(private = "file")
-skip_unsupported_atom :: proc(p: ^Parser) {
-	depth := 0
-	for p.cur.kind != .Eof && p.err.kind == .None {
-		if p.cur.kind == .LParen {
-			depth += 1
-		} else if p.cur.kind == .RParen {
-			if depth == 0 {
-				return
-			}
-			depth -= 1
-		} else if depth == 0 && p_is_any_kw(p, "AND", "OR") {
-			return
-		}
-		p_advance(p)
-	}
-}
