@@ -256,7 +256,7 @@ perf_paths_negative_zero_c1_and_partial_doc_parity :: proc(t: ^testing.T) {
 		defer jq.destroy_program(prog)
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 
 		h: query.Heap
 		query.heap_init(&h, runtime.heap_allocator())
@@ -265,7 +265,7 @@ perf_paths_negative_zero_c1_and_partial_doc_parity :: proc(t: ^testing.T) {
 		src := transmute([]u8)logs_src
 		bdoc, berr := json.build(src, .Json, {}, runtime.heap_allocator())
 		testing.expect_value(t, berr, nil)
-		sdoc, serr := json.scan(src, &plan.sources[.Main].demand, .Json, {}, {}, runtime.heap_allocator())
+		sdoc, serr := json.scan(src, &plan.main.demand, .Json, {}, {}, runtime.heap_allocator())
 		testing.expect_value(t, serr, nil)
 
 		run_doc :: proc(t: ^testing.T, prog: ^jq.Program, h: ^query.Heap, doc: tape.Document) -> string {

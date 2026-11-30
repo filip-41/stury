@@ -9,22 +9,18 @@ import "stury:lib/query"
 import "stury:test/util"
 
 @(test)
-plan_aux_named_demands_and_explain :: proc(t: ^testing.T) {
+plan_aux_named_demands :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// Zero-initialized single-source plan works identically with `aux == nil`.
 	p := query.Plan{allocator = context.allocator}
-	p.sources[.Main] = query.finalize_source_demand({{steps = {tape.Name("id")}, grain = .Whole}}, false, context.allocator)
+	p.main = query.finalize_source_demand({{steps = {tape.Name("id")}, grain = .Whole}}, false, context.allocator)
 	if sd, ok := query.aux_demand_for(&p, "users"); ok || sd != nil {
 		testing.expect(t, false, "unexpected aux demand on single-source plan")
 	}
 
-	b := strings.builder_make(context.allocator)
-	query.format_plan(&b, &p)
-	single_explain := strings.to_string(b)
-	testing.expect(t, strings.contains(single_explain, "source main: partial [.id]"))
-	testing.expect(t, !strings.contains(single_explain, "aux "))
-	strings.builder_destroy(&b)
+	testing.expect_value(t, p.main.mode, query.Demand_Mode.Partial)
+	testing.expect(t, p.aux == nil)
 
 	// Install named aux demands with cloned names (`strings.clone` on transient buffer).
 	dyn_name := strings.clone("users", context.allocator)
@@ -50,13 +46,6 @@ plan_aux_named_demands_and_explain :: proc(t: ^testing.T) {
 
 	_, miss_ok := query.aux_demand_for(&p, "missing")
 	testing.expect(t, !miss_ok)
-
-	b2 := strings.builder_make(context.allocator)
-	query.format_plan(&b2, &p)
-	multi_explain := strings.to_string(b2)
-	testing.expect(t, strings.contains(multi_explain, "aux users: partial [[].name]"))
-	testing.expect(t, strings.contains(multi_explain, "aux cfg: whole (whole-value operation)"))
-	strings.builder_destroy(&b2)
 
 	query.destroy_plan(&p)
 	testing.expect(t, p.aux == nil)

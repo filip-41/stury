@@ -201,12 +201,12 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(errs), 0)
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
-		testing.expect(t, plan.sources[.Main].facts)
-		testing.expect(t, plan.sources[.Main].demand.facts)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, plan.main.facts)
+		testing.expect(t, plan.main.demand.facts)
 
 		src := transmute([]u8)string("{\n  // note\n  \"a\": 1,\n  \"b\": 2\n}\n")
-		pdoc, perr := json.scan(src, &plan.sources[.Main].demand, .Jsonc, {}, {}, runtime.heap_allocator())
+		pdoc, perr := json.scan(src, &plan.main.demand, .Jsonc, {}, {}, runtime.heap_allocator())
 		testing.expect(t, perr == nil)
 		defer tape.destroy_document(&pdoc)
 

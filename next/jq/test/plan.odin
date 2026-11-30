@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:jq"
 import "stury:json"
 import "stury:lib/core/tape"
@@ -43,7 +44,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `42`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.None)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.None)
 	}
 
 	// Single field, multi-field object, nested path.
@@ -51,7 +52,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `{a: .user.name, b: .scores[0]}`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect_value(t, len(s.paths), 2)
 		testing.expect(t, has_path(s, {tape.Name("user"), tape.Name("name")}, .Whole))
@@ -63,7 +64,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `(.a | type), (.b | length), (.c | keys), has("d")`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("a")}, .Exists))
 		testing.expect(t, has_path(s, {tape.Name("b")}, .Keys))
@@ -76,7 +77,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `. as $r | $r.x + $r.y`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect_value(t, len(s.paths), 2)
 		testing.expect(t, has_path(s, {tape.Name("x")}, .Whole))
@@ -88,7 +89,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `. as {a: $x, b: [$y]} | $x + $y`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("a")}, .Whole))
 		testing.expect(t, has_path(s, {tape.Name("b"), tape.Index(0)}, .Whole))
@@ -99,7 +100,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `first(.items[].id)`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{limit = 1}, tape.Name("id")}, .Whole, 1))
 	}
@@ -107,7 +108,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `first(.items[] | select(.ok) | .id)`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("id")}, .Whole, 0))
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("ok")}, .Exists, 0))
@@ -118,7 +119,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `reduce .items[] as $x (0; . + $x.price)`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("price")}, .Whole))
 	}
@@ -128,7 +129,7 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `def pick_id: .id; .items | map(pick_id)`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("id")}, .Whole))
 	}
@@ -138,8 +139,8 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `.[]`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Whole)
-		testing.expect_value(t, plan.sources[.Main].reason, query.Whole_Reason.All_Steps_Only)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, plan.main.reason, query.Whole_Reason.All_Steps_Only)
 	}
 
 	// Cost rule: >= 5 shallow leaves past unbounded `[]` degrades to `.Whole` (`.Too_Wide`),
@@ -148,26 +149,26 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `.logs[] | select(.status == 500) | {id, ts, level, msg}`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Whole)
-		testing.expect_value(t, plan.sources[.Main].reason, query.Whole_Reason.Too_Wide)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, plan.main.reason, query.Whole_Reason.Too_Wide)
 	}
 	{
 		prog, plan := analyze_src(t, `.logs[] | select(.status == 500) | .id`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 	}
 	{
 		prog, plan := analyze_src(t, `.statuses[] | {id, text, name: .user.name, count: .retweet_count, lang}`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 	}
 	{
 		prog, plan := analyze_src(t, `.items[] | {a: (.a | length), b, c, d, e}`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 	}
 
 	// Stream mode forces `.Whole` with `.Stream_Mode`.
@@ -175,8 +176,8 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `.a`, {stream = true})
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Whole)
-		testing.expect_value(t, plan.sources[.Main].reason, query.Whole_Reason.Stream_Mode)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, plan.main.reason, query.Whole_Reason.Stream_Mode)
 	}
 }
 
@@ -193,7 +194,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `[inputs | .id]`, {null_input = true})
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.None)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.None)
 		testing.expect_value(t, plan.sources[.Inputs].mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(&plan.sources[.Inputs], {tape.Name("id")}, .Whole))
 		testing.expect(t, .Inputs in plan.serial)
@@ -270,7 +271,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		testing.expect(t, query.steps_equal(plan.hints.projection.fields[0].path, {tape.Name("x")}))
 		testing.expect_value(t, plan.hints.projection.fields[1].key, "b")
 		testing.expect(t, query.steps_equal(plan.hints.projection.fields[1].path, {tape.Name("y"), tape.Name("z")}))
-		text := jq.explain_plan(&plan)
+		text := engine.explain_plan(&plan.contract)
 		testing.expect(t, strings.contains(text, "source main: partial"))
 		testing.expect(t, strings.contains(text, "hint projection (object): a=.x, b=.y.z"))
 	}
@@ -285,7 +286,7 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.hints.conditional.cmp.op, query.Compare_Op.Eq)
 		testing.expect(t, query.steps_equal(plan.hints.conditional.cmp.path, {tape.Name("status")}))
 		testing.expect(t, has_path(&plan.hints.conditional.pred_demand, {tape.Name("status")}, .Whole))
-		text := jq.explain_plan(&plan)
+		text := engine.explain_plan(&plan.contract)
 		testing.expect(t, strings.contains(text, "hint conditional_whole:"))
 	}
 	{
@@ -330,7 +331,7 @@ plan_heap_allocator_no_leaks :: proc(t: ^testing.T) {
 		prog, errs := jq.compile(src)
 		testing.expect(t, len(errs) == 0)
 		plan := jq.analyze(prog)
-		exp := jq.explain_plan(&plan)
+		exp := engine.explain_plan(&plan.contract)
 		delete(exp)
 		jq.destroy_plan(&plan)
 		jq.destroy_program(prog)
@@ -644,7 +645,7 @@ regression_used_globals_iterative_deep_filter :: proc(t: ^testing.T) {
 	cplan, ok := jq.analyze_with_vars(prog, ext[:])
 	defer query.destroy_plan(&cplan)
 	testing.expect(t, ok)
-	testing.expect_value(t, cplan.sources[.Main].mode, query.Demand_Mode.Whole)
+	testing.expect_value(t, cplan.main.mode, query.Demand_Mode.Whole)
 }
 
 @(test)
@@ -669,7 +670,7 @@ plan_wide_75_field_projection_stays_partial :: proc(t: ^testing.T) {
 	defer jq.destroy_program(prog)
 	defer jq.destroy_plan(&plan)
 
-	s := &plan.sources[.Main]
+	s := &plan.main
 	testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 	testing.expect_value(t, len(s.paths), 75)
 	testing.expect_value(t, plan.hints.projection.shape, query.Projection_Shape.Object)

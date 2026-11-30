@@ -1,26 +1,17 @@
 package query
 
 import "base:runtime"
-import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// The query contract shared by every query frontend (`jq`, `jsonpath`) and the execution engine:
-// per-source demand (what parts of each input source a program reads), serial requirements, three optional
-// execution hints (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole`), and `--explain` formatting.
+// The query contract shared by every query frontend and the execution engine: per-source demand (what parts of
+// each input source a program reads), serial requirements, and three optional execution hints
+// (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole`).
 
 // Caps past which a demand degrades to `.Whole` so planning and scanning stay bounded.
 MAX_DEMAND_PATHS :: 1024
 MAX_DEMAND_NODES :: 4096
-
-// Which input source a `Source_Demand` describes.
-Source_Kind :: enum u8 {
-	Main,   // `.` (the main input)
-	Inputs, // `input` / `inputs` (e.g. under `-n`)
-	Slurp,  // each record of a slurped input array (under `-s`)
-	Raw,    // raw lines (under `-R`)
-}
 
 // How much of an input source a program needs.
 Demand_Mode :: enum u8 {
@@ -29,20 +20,20 @@ Demand_Mode :: enum u8 {
 	Whole,   // the whole document is needed
 }
 
-// Why a source demand settled on `.Whole` (for `--explain`).
+// Why a source demand settled on `.Whole`.
 Whole_Reason :: enum u8 {
 	None,
-	Identity,       // reads `.` whole
+	Identity,       // reads the input whole
 	Dynamic_Step,   // dynamic index/slice/path cannot be bounded
 	Dynamic_Call,   // unknown/recursive/opaque operation
 	Analysis_Cap,   // demand exceeded path/depth/memo budget
 	All_Steps_Only, // demand has only unbounded `[]` steps; building whole is cheaper
-	Too_Wide,       // demand exceeded path or trie node cap
-	Stream_Mode,    // `--stream` / `tostream` reads whole
+	Too_Wide,       // path or trie node cap, the shallow fanout cost rule, or an allocation failure
+	Stream_Mode,    // the program reads the input as a stream of events
 	Whole_Op,       // mutation or whole-value builtin
 }
 
-// One normalized demand path kept beside the compiled `tape.Demand` for explain output and cost decisions.
+// One normalized demand path kept beside the compiled `tape.Demand` for cost decisions and plan listings.
 // String names in `Name` steps borrow the program's memory.
 Demand_Path :: struct {
 	steps: []tape.Step,
@@ -60,24 +51,13 @@ Source_Demand :: struct {
 	allocator: runtime.Allocator,
 }
 
-// Why a program must run on one thread with inputs in order.
-Serial :: enum u8 {
-	Inputs,   // calls `input` or `inputs`
-	Position, // reads `input_filename` or `input_line_number`
-	Messages, // writes `debug` or `stderr`
-	Halts,    // calls `halt` or `halt_error`
-	Recurses, // runs `recurse(f)` or a recursive function
-}
-
-Serial_Flags :: bit_set[Serial; u8]
-
 // Hint 1: filter over the elements of an array reached by `prefix`.
 Split_Kind :: enum u8 {
 	None,
-	Stream,  // `.prefix[] | each`
-	Collect, // `[.prefix[] | each] | tail` or `.prefix | map(each) | tail`
-	Length,  // `.prefix | length` or `[.prefix[] | each] | length`
-	Reduce,  // `reduce .prefix[] as $x (init; update)`
+	Stream,  // each element's answers, in order
+	Collect, // each element's answers collected into one array, then a tail
+	Length,  // the count of the elements, or of each element's answers
+	Reduce,  // the elements folded into one accumulator
 }
 
 Per_Element_Split :: struct {
@@ -91,10 +71,10 @@ Per_Element_Split :: struct {
 // Hint 2: output built purely from static demanded leaves.
 Projection_Shape :: enum u8 {
 	None,
-	Single, // `.p`
-	Stream, // `.p1, .p2`
-	Array,  // `[.p1, .p2]`
-	Object, // `{k1: .p1, k2: .p2}`
+	Single, // one leaf
+	Stream, // the leaves as separate answers
+	Array,  // the leaves in one array
+	Object, // the leaves under keys
 }
 
 Projection_Field :: struct {
@@ -107,7 +87,7 @@ Projection_Template :: struct {
 	fields: []Projection_Field,
 }
 
-// Hint 3: `select(P)` — evaluate predicate on `pred_demand` first, keep whole only when selected.
+// Hint 3: a filter that evaluates its predicate on `pred_demand` first and builds the whole value only when selected.
 Compare_Op :: enum u8 {
 	None,
 	Eq,
@@ -136,18 +116,19 @@ Hints :: struct {
 	conditional: Conditional_Whole,
 }
 
-// What a program reads of one named auxiliary input source (e.g. `--with name=file` / `$name`).
+// What a program reads of one named auxiliary input source.
 Named_Demand :: struct {
 	name:   string,
 	demand: Source_Demand,
 }
 
 Plan :: struct {
-	sources:         [Source_Kind]Source_Demand,
-	aux:             []Named_Demand, // external named sources; nil for single-source queries
-	serial:          Serial_Flags,
-	hints:           Hints,
-	allocator:       runtime.Allocator,
+	main:       Source_Demand,
+	extra:      []Named_Demand, // other sources the plan listing names, borrowed: the frontend owns their demands and names
+	aux:        []Named_Demand, // external named sources; nil for single-source queries
+	serial_why: []string,       // names of the reasons the program must run on one thread with inputs in order; empty if none
+	hints:      Hints,
+	allocator:  runtime.Allocator,
 }
 
 // Returns the broader of grains `a` and `b` (`.Whole` > `.Keys` > `.Exists`).
@@ -301,9 +282,9 @@ destroy_plan :: proc(p: ^Plan) {
 	if p == nil {
 		return
 	}
-	for &s in p.sources {
-		destroy_source_demand(&s)
-	}
+	destroy_source_demand(&p.main)
+	delete(p.extra, p.allocator)
+	delete(p.serial_why, p.allocator)
 	destroy_aux(p, p.allocator)
 	delete(p.hints.split.prefix, p.allocator)
 	destroy_source_demand(&p.hints.split.each_demand)
@@ -329,8 +310,9 @@ aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand
 	return nil, false
 }
 
-// Installs a deep-owned copy of `entries` into `p.aux` using `p.allocator`, which the caller sets first, freeing any
-// previous `p.aux`. A failed call leaves `p.aux` nil.
+// Installs `entries` into `p.aux` using `p.allocator`, which the caller sets first, freeing any previous `p.aux`.
+// The names are cloned and each demand is moved: on success the plan owns the demands, on failure the caller still does
+// and `p.aux` is nil.
 set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_Error {
 	if p == nil {
 		return nil
@@ -410,205 +392,4 @@ shallow_all_too_wide :: proc "contextless" (paths: []Demand_Path) -> bool {
 		}
 	}
 	return true
-}
-
-// ---- `--explain` formatting
-
-@(private = "file", rodata)
-SOURCE_NAMES := [Source_Kind]string {
-	.Main   = "main",
-	.Inputs = "inputs",
-	.Slurp  = "slurp",
-	.Raw    = "raw",
-}
-
-@(private = "file", rodata)
-GRAIN_NAMES := [tape.Grain]string {
-	.Whole  = "whole",
-	.Keys   = "keys",
-	.Exists = "exists",
-}
-
-@(private = "file", rodata)
-REASON_NAMES := [Whole_Reason]string {
-	.None           = "",
-	.Identity       = "reads whole input",
-	.Dynamic_Step   = "dynamic path step",
-	.Dynamic_Call   = "dynamic or recursive call",
-	.Analysis_Cap   = "analysis cap reached",
-	.All_Steps_Only = "all-element walk cheaper whole",
-	.Too_Wide       = "demand too wide",
-	.Stream_Mode    = "streaming mode",
-	.Whole_Op       = "whole-value operation",
-}
-
-@(private = "file", rodata)
-SERIAL_NAMES := [Serial]string {
-	.Inputs   = "inputs",
-	.Position = "position",
-	.Messages = "messages",
-	.Halts    = "halts",
-	.Recurses = "recurses",
-}
-
-@(private = "file", rodata)
-SPLIT_NAMES := [Split_Kind]string {
-	.None    = "none",
-	.Stream  = "stream",
-	.Collect = "collect",
-	.Length  = "length",
-	.Reduce  = "reduce",
-}
-
-@(private = "file", rodata)
-PROJ_NAMES := [Projection_Shape]string {
-	.None   = "none",
-	.Single = "single",
-	.Stream = "stream",
-	.Array  = "array",
-	.Object = "object",
-}
-
-@(private = "file", rodata)
-CMP_NAMES := [Compare_Op]string {
-	.None = "",
-	.Eq   = "==",
-	.Ne   = "!=",
-	.Lt   = "<",
-	.Le   = "<=",
-	.Gt   = ">",
-	.Ge   = ">=",
-}
-
-// Renders `p` in human-readable form for `--explain`.
-format_plan :: proc(b: ^strings.Builder, p: ^Plan) {
-	for kind in Source_Kind {
-		s := &p.sources[kind]
-		if s.mode == .None && kind != .Main {
-			continue
-		}
-		fmt.sbprintf(b, "source %s: ", SOURCE_NAMES[kind])
-		format_source_demand(b, s)
-		strings.write_byte(b, '\n')
-	}
-	for &aux in p.aux {
-		fmt.sbprintf(b, "aux %s: ", aux.name)
-		format_source_demand(b, &aux.demand)
-		strings.write_byte(b, '\n')
-	}
-	if p.serial != {} {
-		strings.write_string(b, "serial:")
-		first := true
-		for flag in Serial {
-			if flag not_in p.serial {
-				continue
-			}
-			strings.write_string(b, " " if first else ", ")
-			strings.write_string(b, SERIAL_NAMES[flag])
-			first = false
-		}
-		strings.write_byte(b, '\n')
-	}
-	if p.hints.split.kind != .None {
-		sp := &p.hints.split
-		fmt.sbprintf(b, "hint split (%s): ", SPLIT_NAMES[sp.kind])
-		format_steps(b, sp.prefix)
-		if sp.kind != .Length {
-			strings.write_string(b, "[]")
-		}
-		if sp.each_demand.mode != .None {
-			strings.write_string(b, " each=")
-			format_source_demand(b, &sp.each_demand)
-		}
-		strings.write_byte(b, '\n')
-	}
-	if p.hints.projection.shape != .None {
-		pr := &p.hints.projection
-		fmt.sbprintf(b, "hint projection (%s):", PROJ_NAMES[pr.shape])
-		for f, i in pr.fields {
-			strings.write_string(b, " " if i == 0 else ", ")
-			if pr.shape == .Object {
-				fmt.sbprintf(b, "%s=", f.key)
-			}
-			format_steps(b, f.path)
-		}
-		strings.write_byte(b, '\n')
-	}
-	if p.hints.conditional.active {
-		cw := &p.hints.conditional
-		strings.write_string(b, "hint conditional_whole: pred=")
-		format_source_demand(b, &cw.pred_demand)
-		if cw.cmp.op != .None {
-			strings.write_string(b, " cmp=")
-			format_steps(b, cw.cmp.path)
-			fmt.sbprintf(b, " %s ...", CMP_NAMES[cw.cmp.op])
-		}
-		strings.write_byte(b, '\n')
-	}
-}
-
-@(private = "file")
-format_source_demand :: proc(b: ^strings.Builder, s: ^Source_Demand) {
-	switch s.mode {
-	case .None:
-		strings.write_string(b, "none")
-	case .Whole:
-		strings.write_string(b, "whole")
-		if s.facts {
-			strings.write_string(b, "+facts")
-		}
-		if s.reason != .None {
-			fmt.sbprintf(b, " (%s)", REASON_NAMES[s.reason])
-		}
-	case .Partial:
-		strings.write_string(b, "partial")
-		if s.facts {
-			strings.write_string(b, "+facts")
-		}
-		strings.write_string(b, " [")
-		for path, i in s.paths {
-			if i > 0 {
-				strings.write_string(b, ", ")
-			}
-			format_steps(b, path.steps)
-			if path.grain != .Whole {
-				fmt.sbprintf(b, ":%s", GRAIN_NAMES[path.grain])
-			}
-			if path.limit > 0 {
-				fmt.sbprintf(b, "(limit=%d)", path.limit)
-			}
-		}
-		strings.write_byte(b, ']')
-	}
-}
-
-@(private = "file")
-format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
-	if len(steps) == 0 {
-		strings.write_byte(b, '.')
-		return
-	}
-	for s in steps {
-		switch step in s {
-		case tape.Name:
-			strings.write_byte(b, '.')
-			strings.write_string(b, string(step))
-		case tape.Index:
-			fmt.sbprintf(b, "[%d]", int(step))
-		case tape.All:
-			if step.limit > 0 {
-				fmt.sbprintf(b, "[:%d][]", step.limit)
-			} else {
-				strings.write_string(b, "[]")
-			}
-		case tape.Slice:
-			if hi, has_hi := step.hi.?; has_hi {
-				fmt.sbprintf(b, "[%d:%d]", step.lo, hi)
-			} else {
-				fmt.sbprintf(b, "[%d:]", step.lo)
-			}
-		case tape.Descend:
-			strings.write_string(b, "..")
-		}
-	}
 }

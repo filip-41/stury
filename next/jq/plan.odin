@@ -3,7 +3,6 @@ package jq
 import "base:runtime"
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -20,8 +19,47 @@ Analyze_Options :: struct {
 	materialize_each: bool,
 }
 
+// The input sources besides the main one that a program can read.
+Source_Kind :: enum u8 {
+	Inputs, // `input` / `inputs`, e.g. under `-n`
+	Slurp,  // each record of a slurped input array, under `-s`
+	Raw,    // raw lines, under `-R`
+}
+
+// Why a program must run on one thread with inputs in order.
+Serial :: enum u8 {
+	Inputs,   // calls `input` or `inputs`
+	Position, // reads `input_filename` or `input_line_number`
+	Messages, // writes `debug` or `stderr`
+	Halts,    // calls `halt` or `halt_error`
+	Recurses, // runs a recursive function, whose evaluation depth is unbounded
+}
+
+Serial_Flags :: bit_set[Serial; u8]
+
+@(private = "file", rodata)
+SOURCE_NAMES := [Source_Kind]string {
+	.Inputs = "inputs",
+	.Slurp  = "slurp",
+	.Raw    = "raw",
+}
+
+@(private = "file", rodata)
+SERIAL_NAMES := [Serial]string {
+	.Inputs   = "inputs",
+	.Position = "position",
+	.Messages = "messages",
+	.Halts    = "halts",
+	.Recurses = "recurses",
+}
+
+// The query contract plus what only jq programs have: the sources of `-n`, `-s` and `-R`, and the typed serial flags.
+// `contract.main` is the main input. `contract.extra` and `contract.serial_why` list `sources` and `serial` for the
+// engine and are filled once the analysis is done.
 Plan :: struct {
 	using contract: query.Plan,
+	sources:        [Source_Kind]query.Source_Demand,
+	serial:         Serial_Flags,
 	each_body:      ^Node,
 	tail_body:      ^Node,
 	pred_body:      ^Node,
@@ -70,7 +108,7 @@ Analyzer :: struct {
 	prog:              ^Program,
 	arena:             mem.Dynamic_Arena,
 	scratch:           runtime.Allocator,
-	serial:            query.Serial_Flags,
+	serial:            Serial_Flags,
 	inputs_need:       Need,
 	ext_names:         []string,
 	global_to_ext:     []int,
@@ -114,31 +152,31 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 		collect_ext_reachable(&a)
 	}
 
-	plan = Plan{contract = {allocator = allocator, serial = a.serial}}
+	plan = Plan{contract = {allocator = allocator}, serial = a.serial}
 	if opts.stream {
 		stream_facts := needs_facts(prog, a.scratch)
-		plan.sources[.Main] = query.whole_demand(stream_facts, .Stream_Mode)
+		plan.main = query.whole_demand(stream_facts, .Stream_Mode)
 		for ext_i in 0 ..< len(a.ext_names) {
 			if a.ext_reachable[ext_i] {
 				a.ext_needs[ext_i] = whole_need(.Stream_Mode, stream_facts)
 			}
 		}
 		finalize_ext_aux(&a, &plan.contract, allocator)
-		return plan, true
+		return plan, seal_listing(&plan)
 	}
 
 	root_need := demand_node(&a, prog.body, whole_need(.Identity), nil)
 	plan.serial |= a.serial
 	switch {
 	case opts.null_input:
-		plan.sources[.Main] = {mode = .None, allocator = allocator}
+		plan.main = {mode = .None, allocator = allocator}
 	case opts.raw_input:
 		plan.sources[.Raw] = finalize_need(&a, root_need, allocator)
 	case opts.slurp:
 		plan.sources[.Slurp] = finalize_need(&a, unwrap_container_need(&a, root_need, false, ""), allocator)
-		plan.sources[.Main] = finalize_need(&a, root_need, allocator)
+		plan.main = finalize_need(&a, root_need, allocator)
 	case:
-		plan.sources[.Main] = finalize_need(&a, root_need, allocator)
+		plan.main = finalize_need(&a, root_need, allocator)
 	}
 	if !need_is_empty(a.inputs_need) {
 		plan.sources[.Inputs] = finalize_need(&a, a.inputs_need, allocator)
@@ -147,7 +185,40 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 	if !opts.null_input && !opts.slurp && !opts.raw_input {
 		extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
 	}
-	return plan, true
+	return plan, seal_listing(&plan)
+}
+
+// Fills `contract.extra` and `contract.serial_why` from `sources` and `serial`. On an allocation failure the plan is
+// destroyed and `false` returned, as a plan without its serial reasons would let a serial program run in parallel.
+@(private = "file")
+seal_listing :: proc(plan: ^Plan) -> bool {
+	alloc := plan.allocator
+	count := 0
+	for s in plan.sources {
+		count += int(s.mode != .None)
+	}
+	extra, eerr := make([]query.Named_Demand, count, alloc)
+	why, werr := make([]string, card(plan.serial), alloc)
+	if eerr != nil || werr != nil {
+		delete(extra, alloc)
+		delete(why, alloc)
+		destroy_plan(plan)
+		return false
+	}
+	i := 0
+	for s, kind in plan.sources {
+		if s.mode != .None {
+			extra[i] = {name = SOURCE_NAMES[kind], demand = s}
+			i += 1
+		}
+	}
+	i = 0
+	for flag in plan.serial {
+		why[i] = SERIAL_NAMES[flag]
+		i += 1
+	}
+	plan.extra, plan.serial_why = extra, why
+	return true
 }
 
 @(private = "file")
@@ -204,14 +275,11 @@ destroy_jq_extras :: proc(p: ^Plan) {
 
 destroy_plan :: proc(p: ^Plan) {
 	destroy_jq_extras(p)
+	for &s in p.sources {
+		query.destroy_source_demand(&s)
+	}
 	query.destroy_plan(&p.contract)
 	p^ = {}
-}
-
-explain_plan :: proc(p: ^Plan, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	query.format_plan(&b, &p.contract)
-	return strings.to_string(b)
 }
 
 // ---- Need algebra
@@ -1012,7 +1080,7 @@ walk_reachable :: proc(prog: ^Program, alloc: runtime.Allocator, ctx: rawptr, vi
 }
 
 @(private = "file")
-collect_serial :: proc(prog: ^Program, alloc: runtime.Allocator) -> (why: query.Serial_Flags) {
+collect_serial :: proc(prog: ^Program, alloc: runtime.Allocator) -> (why: Serial_Flags) {
 	if prog == nil || prog.body == nil {
 		return
 	}

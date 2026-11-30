@@ -138,7 +138,7 @@ corpus_under_real_demand_has_zero_taints :: proc(t: ^testing.T) {
 			plan := jq.analyze(prog)
 
 			// Only JSON inputs where the analyzer actually picked `.Partial` or `.None` exercise the scan seam.
-			mode := plan.sources[.Main].mode
+			mode := plan.main.mode
 			if mode == .Whole {
 				jq.destroy_plan(&plan)
 				jq.destroy_program(prog)
@@ -163,7 +163,7 @@ corpus_under_real_demand_has_zero_taints :: proc(t: ^testing.T) {
 				scan_res = run_on_doc(prog, {}, false, true)
 			} else {
 				partials += 1
-				pdoc, perr := json.scan(src, &plan.sources[.Main].demand, .Json, {}, {}, runtime.heap_allocator())
+				pdoc, perr := json.scan(src, &plan.main.demand, .Json, {}, {}, runtime.heap_allocator())
 				if perr != nil {
 					testing.expectf(t, false, "%s:%d %s: scan failed: %v", c.file, c.line, c.prog, perr)
 					mismatches += 1
@@ -245,13 +245,13 @@ corpus_under_real_demand_has_zero_taints :: proc(t: ^testing.T) {
 			// Test BOTH `stop_early = false` AND `stop_early = true` on partial demands!
 			for stop_early in ([?]bool{false, true}) {
 				scan_res: Run_Snapshot
-				if plan.sources[.Main].mode == .None {
+				if plan.main.mode == .None {
 					scan_res = run_on_doc(prog, {}, false, true)
-				} else if plan.sources[.Main].mode == .Whole {
+				} else if plan.main.mode == .Whole {
 					wdoc2, _ := json.build(src, .Json, {}, runtime.heap_allocator())
 					scan_res = run_on_doc(prog, wdoc2, true, false)
 				} else {
-					pdoc, perr := json.scan(src, &plan.sources[.Main].demand, .Json, {stop_early = stop_early}, {}, runtime.heap_allocator())
+					pdoc, perr := json.scan(src, &plan.main.demand, .Json, {stop_early = stop_early}, {}, runtime.heap_allocator())
 					testing.expect(t, perr == nil)
 					scan_res = run_on_doc(prog, pdoc, true, false)
 					partials += 1

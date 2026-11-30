@@ -3,6 +3,7 @@ package jsonpath_tests
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:json"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
@@ -29,7 +30,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
 
-		s := &prog.plan.sources[.Main]
+		s := &prog.plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("a"), tape.Name("b"), tape.Index(0), tape.Name("c")}, .Whole))
 		testing.expect_value(t, prog.plan.hints.projection.shape, query.Projection_Shape.Single)
@@ -42,7 +43,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
 
-		s := &prog.plan.sources[.Main]
+		s := &prog.plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("user"), tape.Name("id")}, .Whole))
 		testing.expect(t, has_path(s, {tape.Name("user"), tape.Name("name")}, .Whole))
@@ -56,7 +57,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
 
-		s := &prog.plan.sources[.Main]
+		s := &prog.plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("status")}, .Exists))
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("id")}, .Whole))
@@ -89,7 +90,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
 
-		s := &prog.plan.sources[.Main]
+		s := &prog.plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("price")}, .Whole))
 		testing.expect(t, has_path(s, {tape.Name("items"), tape.All{}, tape.Name("name")}, .Whole))
@@ -112,7 +113,7 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		testing.expect_value(t, sp.each_demand.mode, query.Demand_Mode.Whole)
 		testing.expect(t, !prog.plan.hints.conditional.active)
 
-		txt := jsonpath.explain_plan(&prog.plan)
+		txt := engine.explain_plan(&prog.plan)
 		defer delete(txt)
 		testing.expect(t, strings.contains(txt, "hint split (stream):"))
 		testing.expect(t, !strings.contains(txt, "hint conditional_whole:"))
@@ -134,19 +135,19 @@ plan_demands_and_hints :: proc(t: ^testing.T) {
 		prog, err := jsonpath.compile(`$`)
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
-		testing.expect_value(t, prog.plan.sources[.Main].mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, prog.plan.main.mode, query.Demand_Mode.Whole)
 	}
 	{
 		prog, err := jsonpath.compile(`$..id`)
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
-		testing.expect_value(t, prog.plan.sources[.Main].mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, prog.plan.main.mode, query.Demand_Mode.Whole)
 	}
 	{
 		prog, err := jsonpath.compile(`$.sub..id`)
 		testing.expect_value(t, err.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(prog)
-		s := &prog.plan.sources[.Main]
+		s := &prog.plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(s, {tape.Name("sub")}, .Whole))
 	}
@@ -204,7 +205,7 @@ snapshots_equal :: proc(a, b: Snapshot) -> bool {
 	return true
 }
 
-// Query Contract Proof 1: Real demand (`json.scan` with `prog.plan.sources[.Main].demand`) vs forced whole (`json.build`)
+// Query Contract Proof 1: Real demand (`json.scan` with `prog.plan.main.demand`) vs forced whole (`json.build`)
 // produces 100% identical outputs AND normalized paths with ZERO `.Tainted` guard hits!
 @(test)
 real_demand_matches_whole_with_zero_taints :: proc(t: ^testing.T) {
@@ -260,7 +261,7 @@ real_demand_matches_whole_with_zero_taints :: proc(t: ^testing.T) {
 				whole := run_doc_snapshot(prog, wdoc, want_paths)
 				defer destroy_snapshot(&whole)
 
-				mode := prog.plan.sources[.Main].mode
+				mode := prog.plan.main.mode
 				for stop_early in ([?]bool{false, true}) {
 					scan_snap: Snapshot
 					if mode == .None {
@@ -277,7 +278,7 @@ real_demand_matches_whole_with_zero_taints :: proc(t: ^testing.T) {
 						scan_snap = run_doc_snapshot(prog, wdoc2, want_paths)
 					} else {
 						partials += 1
-						pdoc, perr := json.scan(raw, &prog.plan.sources[.Main].demand, .Json, {stop_early = stop_early})
+						pdoc, perr := json.scan(raw, &prog.plan.main.demand, .Json, {stop_early = stop_early})
 						testing.expect(t, perr == nil)
 						scan_snap = run_doc_snapshot(prog, pdoc, want_paths)
 					}

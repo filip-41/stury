@@ -3,20 +3,13 @@ package jsonpath
 import "base:runtime"
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // Query planning for compiled RFC 9535 JSONPath programs:
-// 1. Exact `query.Demand_Path` extraction into `prog.plan.sources[.Main]`.
+// 1. Exact `query.Demand_Path` extraction into `prog.plan.main`.
 // 2. Hint 1 (`Per_Element_Split`) for `$[*].rest`, `$.prefix[*].rest`, and `$.prefix[?pred].rest`.
 // 3. Hint 2 (`Projection_Template`) for static single-path and multi-selector projections.
-
-explain_plan :: proc(p: ^query.Plan, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	query.format_plan(&b, p)
-	return strings.to_string(b)
-}
 
 @(private = "file")
 MAX_PLAN_DEPTH :: 32
@@ -63,7 +56,7 @@ build_plan :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	defer if !ok {
 		query.destroy_plan(&plan)
 	}
-	plan.sources[.Main] = collect_demand(nil, prog.root.segments, .Whole, scratch, prog.backing) or_return
+	plan.main = collect_demand(nil, prog.root.segments, .Whole, scratch, prog.backing) or_return
 	extract_hints(prog, &plan, scratch, prog.backing) or_return
 	prog.plan = plan
 	ok = true

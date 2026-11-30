@@ -358,7 +358,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	sh.main_prog = prog
 	sh.used_globals = jq.used_globals_of(prog, alloc)
 	sh.ident_main = jq.is_identity(prog)
-	sh.needs_overlay = plan.sources[.Main].facts || (o.has_to && (o.to_name == "xml" || o.to_name == "jsonc" || strings.has_prefix(o.to_name, "toml")))
+	sh.needs_overlay = plan.main.facts || (o.has_to && (o.to_name == "xml" || o.to_name == "jsonc" || strings.has_prefix(o.to_name, "toml")))
 	sh.collect_each = plan.hints.split.kind == .Collect
 	if !o.raw && !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq && !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status && !o.skip_bad && o.budget == {} {
 		sh.fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
@@ -1557,7 +1557,7 @@ projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Confi
 fallback_non_direct_route :: proc(dec: ^engine.Decision, o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, runner: ^tape.Runner, input_bytes: int) {
 	if dec.framing != .Single {
 		rec_par := (dec.framing == .Lines || dec.framing == .Seq) && (dec.entry.family == .Json || dec.entry.family == .Dsv) &&
-			runner != nil && runner.threads > 0 && (plan == nil || plan.serial == {}) &&
+			runner != nil && runner.threads > 0 && (plan == nil || len(plan.serial_why) == 0) &&
 			!cfg.one_doc && !cfg.to_tabular && cfg.to_render == .None && (input_bytes == 0 || input_bytes >= engine.RECORDS_PARALLEL_FROM)
 		dec.kind, dec.parallel = .Records_Parallel if rec_par else .Records_Serial, rec_par
 		return
@@ -2615,7 +2615,7 @@ run_query :: proc(
 			}
 		}
 		direct_guard := plan_ptr.hints.projection.shape != .None && projection_direct_blocked(o, &cfg, 1)
-		if same_spec && parallel_allowed && plan_ptr.serial == {} && !cfg.to_tabular && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc) {
+		if same_spec && parallel_allowed && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc) {
 			finputs := make([]engine.File_Input, len(paths), alloc)
 			loaded_n, open_failed := 0, false
 			for p, idx in paths {

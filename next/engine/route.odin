@@ -103,10 +103,10 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	if !ok {
 		entry, _ = entry_of_id(.Json)
 	}
-	main := plan.sources[.Main] if plan != nil else query.whole_demand(false, .Identity)
+	main := plan.main if plan != nil else query.whole_demand(false, .Identity)
 	keep_facts := opts.comments_out || opts.facts || main.facts
 	has_runner := opts.runner != nil && opts.runner.threads > 0
-	serial_blocked := plan != nil && plan.serial != {}
+	serial_blocked := plan != nil && len(plan.serial_why) > 0
 	parallel_eval_blocked := serial_blocked || opts.serial_eval_ctx
 	dups_build := dups_needs_build(entry, opts.dups)
 
@@ -329,7 +329,7 @@ can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	if plan.hints.projection.shape == .None || len(plan.hints.projection.fields) == 0 {
 		return false
 	}
-	if !entry.supports_scan || entry.groups_dups || opts.where_mode || opts.comments_out || opts.facts || plan.serial != {} {
+	if !entry.supports_scan || entry.groups_dups || opts.where_mode || opts.comments_out || opts.facts || len(plan.serial_why) > 0 {
 		return false
 	}
 	return true
@@ -346,7 +346,7 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 
 @(private = "file")
 can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, has_runner, parallel_blocked: bool, opts: Route_Options) -> bool {
-	if plan.serial != {} || opts.where_mode {
+	if len(plan.serial_why) > 0 || opts.where_mode {
 		return false
 	}
 	sp := &plan.hints.split

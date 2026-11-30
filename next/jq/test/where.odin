@@ -117,7 +117,7 @@ where_partial_scan_cbor_and_custom_hook :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(errs), 0)
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
-		s := &plan.sources[.Main]
+		s := &plan.main
 		testing.expect_value(t, s.mode, query.Demand_Mode.Partial)
 		found_exists := false
 		for dp in s.paths {

@@ -83,7 +83,7 @@ explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) 
 	}
 	fmt.sbprintf(b, "format: %s (%s), framing: %s\n", decision.entry.title, decision.entry.name, FRAMING_NAMES[decision.framing])
 	if plan != nil {
-		query.format_plan(b, plan)
+		format_plan(b, plan)
 	}
 	fmt.sbprintf(
 		b,
@@ -102,11 +102,217 @@ explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) 
 	}
 }
 
+// The plan's own lines of `explain`, without the format, route and why lines.
+@(require_results)
+explain_plan :: proc(plan: ^query.Plan, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	format_plan(&b, plan)
+	return strings.to_string(b)
+}
+
 @(require_results)
 explain :: proc(plan: ^query.Plan, decision: ^Decision, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
 	explain_to(&b, plan, decision)
 	return strings.to_string(b)
+}
+
+@(private = "file", rodata)
+GRAIN_NAMES := [tape.Grain]string {
+	.Whole  = "whole",
+	.Keys   = "keys",
+	.Exists = "exists",
+}
+
+@(private = "file", rodata)
+REASON_NAMES := [query.Whole_Reason]string {
+	.None           = "",
+	.Identity       = "reads whole input",
+	.Dynamic_Step   = "dynamic path step",
+	.Dynamic_Call   = "dynamic or recursive call",
+	.Analysis_Cap   = "analysis cap reached",
+	.All_Steps_Only = "all-element walk cheaper whole",
+	.Too_Wide       = "demand too wide",
+	.Stream_Mode    = "streaming mode",
+	.Whole_Op       = "whole-value operation",
+}
+
+@(private = "file", rodata)
+SPLIT_NAMES := [query.Split_Kind]string {
+	.None    = "none",
+	.Stream  = "stream",
+	.Collect = "collect",
+	.Length  = "length",
+	.Reduce  = "reduce",
+}
+
+@(private = "file", rodata)
+PROJ_NAMES := [query.Projection_Shape]string {
+	.None   = "none",
+	.Single = "single",
+	.Stream = "stream",
+	.Array  = "array",
+	.Object = "object",
+}
+
+@(private = "file", rodata)
+CMP_NAMES := [query.Compare_Op]string {
+	.None = "",
+	.Eq   = "==",
+	.Ne   = "!=",
+	.Lt   = "<",
+	.Le   = "<=",
+	.Gt   = ">",
+	.Ge   = ">=",
+}
+
+@(private = "file")
+format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
+	strings.write_string(b, "source main: ")
+	format_source_demand(b, &p.main)
+	strings.write_byte(b, '\n')
+	for &extra in p.extra {
+		fmt.sbprintf(b, "source %s: ", extra.name)
+		format_source_demand(b, &extra.demand)
+		strings.write_byte(b, '\n')
+	}
+	for &aux in p.aux {
+		fmt.sbprintf(b, "aux %s: ", aux.name)
+		format_source_demand(b, &aux.demand)
+		strings.write_byte(b, '\n')
+	}
+	if len(p.serial_why) > 0 {
+		strings.write_string(b, "serial:")
+		for why, i in p.serial_why {
+			strings.write_string(b, " " if i == 0 else ", ")
+			strings.write_string(b, why)
+		}
+		strings.write_byte(b, '\n')
+	}
+	if p.hints.split.kind != .None {
+		sp := &p.hints.split
+		fmt.sbprintf(b, "hint split (%s): ", SPLIT_NAMES[sp.kind])
+		format_steps(b, sp.prefix)
+		if sp.kind != .Length {
+			strings.write_string(b, "[]")
+		}
+		if sp.each_demand.mode != .None {
+			strings.write_string(b, " each=")
+			format_source_demand(b, &sp.each_demand)
+		}
+		strings.write_byte(b, '\n')
+	}
+	if p.hints.projection.shape != .None {
+		pr := &p.hints.projection
+		fmt.sbprintf(b, "hint projection (%s):", PROJ_NAMES[pr.shape])
+		for f, i in pr.fields {
+			strings.write_string(b, " " if i == 0 else ", ")
+			if pr.shape == .Object {
+				fmt.sbprintf(b, "%s=", f.key)
+			}
+			format_steps(b, f.path)
+		}
+		strings.write_byte(b, '\n')
+	}
+	if p.hints.conditional.active {
+		cw := &p.hints.conditional
+		strings.write_string(b, "hint conditional_whole: pred=")
+		format_source_demand(b, &cw.pred_demand)
+		if cw.cmp.op != .None {
+			strings.write_string(b, " cmp=")
+			format_steps(b, cw.cmp.path)
+			fmt.sbprintf(b, " %s ...", CMP_NAMES[cw.cmp.op])
+		}
+		strings.write_byte(b, '\n')
+	}
+}
+
+@(private = "file")
+format_source_demand :: proc(b: ^strings.Builder, s: ^query.Source_Demand) {
+	switch s.mode {
+	case .None:
+		strings.write_string(b, "none")
+	case .Whole:
+		strings.write_string(b, "whole")
+		if s.facts {
+			strings.write_string(b, "+facts")
+		}
+		if s.reason != .None {
+			fmt.sbprintf(b, " (%s)", REASON_NAMES[s.reason])
+		}
+	case .Partial:
+		strings.write_string(b, "partial")
+		if s.facts {
+			strings.write_string(b, "+facts")
+		}
+		strings.write_string(b, " [")
+		for path, i in s.paths {
+			if i > 0 {
+				strings.write_string(b, ", ")
+			}
+			format_steps(b, path.steps)
+			if path.grain != .Whole {
+				fmt.sbprintf(b, ":%s", GRAIN_NAMES[path.grain])
+			}
+			if path.limit > 0 {
+				fmt.sbprintf(b, "(limit=%d)", path.limit)
+			}
+		}
+		strings.write_byte(b, ']')
+	}
+}
+
+@(private = "file")
+format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
+	if len(steps) == 0 {
+		strings.write_byte(b, '.')
+		return
+	}
+	for s in steps {
+		switch step in s {
+		case tape.Name:
+			if name_is_identifier(string(step)) {
+				strings.write_byte(b, '.')
+				strings.write_string(b, string(step))
+			} else {
+				fmt.sbprintf(b, ".%q", string(step))
+			}
+		case tape.Index:
+			fmt.sbprintf(b, "[%d]", int(step))
+		case tape.All:
+			if step.limit > 0 {
+				fmt.sbprintf(b, "[:%d][]", step.limit)
+			} else {
+				strings.write_string(b, "[]")
+			}
+		case tape.Slice:
+			if hi, has_hi := step.hi.?; has_hi {
+				fmt.sbprintf(b, "[%d:%d]", step.lo, hi)
+			} else {
+				fmt.sbprintf(b, "[%d:]", step.lo)
+			}
+			if step.limit > 0 {
+				fmt.sbprintf(b, "[:%d]", step.limit)
+			}
+		case tape.Descend:
+			strings.write_string(b, "..")
+		}
+	}
+}
+
+// Whether `name` reads back as a bare `.name` step: a letter or `_` first, then letters, numerals or `_`.
+@(private = "file")
+name_is_identifier :: proc "contextless" (name: string) -> bool {
+	if len(name) == 0 {
+		return false
+	}
+	for c, i in transmute([]u8)name {
+		letter := c | 0x20 >= 'a' && c | 0x20 <= 'z' || c == '_'
+		if !letter && (i == 0 || c - '0' >= 10) {
+			return false
+		}
+	}
+	return true
 }
 
 Plan_Pin :: struct {

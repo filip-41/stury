@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -27,7 +28,7 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		main := &plan.sources[.Main]
+		main := &plan.main
 		testing.expect_value(t, main.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(main, {tape.Name("user_id")}))
 
@@ -47,8 +48,8 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(&plan.sources[.Main], {tape.Name("uid")}))
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&plan.main, {tape.Name("uid")}))
 
 		ud, uok := query.aux_demand_for(&plan, "users")
 		testing.expect(t, uok)
@@ -72,7 +73,7 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		testing.expect(t, has_path(&plan.sources[.Main], {tape.Name("id")}))
+		testing.expect(t, has_path(&plan.main, {tape.Name("id")}))
 		ud, uok := query.aux_demand_for(&plan, "users")
 		testing.expect(t, uok)
 		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
@@ -89,14 +90,14 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer jq.destroy_plan(&plan)
 
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(&plan.sources[.Main], {tape.Name("id")}))
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&plan.main, {tape.Name("id")}))
 
 		ud, uok := query.aux_demand_for(&plan, "users")
 		testing.expect(t, uok)
 		testing.expect_value(t, ud.mode, query.Demand_Mode.Whole)
 
-		explained := jq.explain_plan(&plan)
+		explained := engine.explain_plan(&plan.contract)
 		testing.expect(t, strings.contains(explained, "source main: partial [.id]"))
 		testing.expect(t, strings.contains(explained, "aux users: whole"))
 	}
@@ -111,7 +112,7 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		testing.expect_value(t, plan.sources[.Main].mode, query.Demand_Mode.None)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.None)
 		ud, uok := query.aux_demand_for(&plan, "users")
 		testing.expect(t, uok)
 		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
@@ -397,7 +398,7 @@ jq_join_nan_empty_inf_compound_and_preamble_regressions :: proc(t: ^testing.T) {
 		plan, ok := jq.analyze_with_vars(p_stream, {"users", "unused"}, context.allocator, {stream = true})
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
-		testing.expect(t, plan.sources[.Main].facts)
+		testing.expect(t, plan.main.facts)
 		ud, uok := query.aux_demand_for(&plan, "users")
 		testing.expect(t, uok && ud.mode == .Whole && ud.facts)
 		un, unok := query.aux_demand_for(&plan, "unused")

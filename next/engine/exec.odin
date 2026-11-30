@@ -679,7 +679,7 @@ exec_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Resul
 
 @(private)
 exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
-	main := &plan.sources[.Main] if plan != nil else nil
+	main := &plan.main if plan != nil else nil
 	if !dec.entry.supports_scan || (main != nil && main.mode == .Whole) || dups_needs_build(dec.entry, opts.read.dups) {
 		return exec_whole(dec, src, opts)
 	}
@@ -805,7 +805,7 @@ exec_records :: proc(
 		return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
 	}
 
-	main := &plan.sources[.Main] if plan != nil else nil
+	main := &plan.main if plan != nil else nil
 	use_partial := dec.demand_mode != .Whole && dec.entry.supports_scan && main != nil && (main.mode == .Partial || main.mode == .None)
 	dem, dem_owned, derr := prepare_demand(main if use_partial else nil, dec.keep_facts || !use_partial, opts.allocator)
 	if derr != nil {
@@ -819,7 +819,7 @@ exec_records :: proc(
 		ro.runner != nil &&
 		ro.runner.threads > 0 &&
 		opts.eval != nil &&
-		(plan == nil || plan.serial == {}) &&
+		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
 	if can_eval_par && dec.entry.family == .Json && (tf == .Lines || tf == .Seq) && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
@@ -893,7 +893,7 @@ exec_records_find_whole :: proc(
 		ro.runner != nil &&
 		ro.runner.threads > 0 &&
 		opts.eval != nil &&
-		(plan == nil || plan.serial == {}) &&
+		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
 	rec_ro := ro

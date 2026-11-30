@@ -8,6 +8,7 @@ import "stury:engine"
 import "stury:host"
 import "stury:jq"
 import "stury:json"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 import "stury:toml"
@@ -256,6 +257,27 @@ explain_output_determinism_and_contents :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(txt1, "facts=yes"))
 	testing.expect(t, strings.contains(txt1, engine.route_why_text(.Facts_Need_Scan)))
 	testing.expect_value(t, engine.route_kind_name(.Projection_Direct), "projection_direct")
+}
+
+@(test)
+explain_plan_lists_main_and_aux_demands :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	p := query.Plan{allocator = context.allocator}
+	p.main = query.finalize_source_demand({{steps = {tape.Name("id")}, grain = .Whole}}, false, context.allocator)
+	defer query.destroy_plan(&p)
+	single := engine.explain_plan(&p)
+	defer delete(single)
+	testing.expect(t, strings.contains(single, "source main: partial [.id]"))
+	testing.expect(t, !strings.contains(single, "aux "))
+
+	aux := query.finalize_source_demand({{steps = {tape.All{}, tape.Name("name")}, grain = .Whole}}, false, context.allocator)
+	entries := []query.Named_Demand{{name = "users", demand = aux}, {name = "cfg", demand = query.whole_demand(false, .Whole_Op)}}
+	testing.expect_value(t, query.set_aux_demands(&p, entries), nil)
+	multi := engine.explain_plan(&p)
+	defer delete(multi)
+	testing.expect(t, strings.contains(multi, "aux users: partial [[].name]"))
+	testing.expect(t, strings.contains(multi, "aux cfg: whole (whole-value operation)"))
 }
 
 @(test)
@@ -509,4 +531,16 @@ route_projection_direct_parallel_and_length_each :: proc(t: ^testing.T) {
 		d_no_pool := engine.decide(&plan.contract, json.Spec.Json, .Single)
 		testing.expect_value(t, d_no_pool.kind, engine.Route_Kind.Scan)
 	}
+}
+
+// A slice's limit is printed, and a name that is no identifier is quoted as a string.
+@(test)
+explain_prints_slice_limits_and_quotes_names :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	p := query.Plan{allocator = context.allocator}
+	p.main = query.finalize_source_demand({{steps = {tape.Name("a b"), tape.Slice{lo = 1, hi = 9, limit = 3}, tape.Name("q\"x")}, grain = .Whole}}, false, context.allocator)
+	defer query.destroy_plan(&p)
+	text := engine.explain_plan(&p)
+	defer delete(text)
+	testing.expectf(t, strings.contains(text, `[."a b"[1:9][:3]."q\"x"]`), "got %q", text)
 }

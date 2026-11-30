@@ -384,7 +384,7 @@ spine_fallback :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec
 	if opts.eval == nil {
 		return {err = .Failed}
 	}
-	if dec.demand_mode != .Whole && dec.entry.supports_scan && plan != nil && plan.sources[.Main].mode == .Partial {
+	if dec.demand_mode != .Whole && dec.entry.supports_scan && plan != nil && plan.main.mode == .Partial {
 		return exec_scan(plan, dec, src, opts)
 	}
 	return exec_whole(dec, src, opts)
