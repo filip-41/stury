@@ -166,7 +166,7 @@ materialize_subtree :: proc(
 	for len(cx.stack) > 0 {
 		fr := &cx.stack[len(cx.stack) - 1]
 		if fr.base_c != tape.NO_NODE && fr.has_children {
-			kn, vn, np := tape.next_child(tape.Reader{doc = ov.base}, &fr.children)
+			kn, vn, np := tape.next_child(base_reader(ov), &fr.children)
 			if np != .Found {
 				finalize_mat_frame(&cx.nodes, &cx.counts, fr) or_return
 				tape.destroy_children(&fr.children)
@@ -180,7 +180,7 @@ materialize_subtree :: proc(
 				if kn != tape.NO_NODE {
 					kt = decode_node_text_tmp(ov.base, kn, allocator) or_return
 				} else if fr.children.keys_n != 0 {
-					kt = decode_token_text_tmp(ov.base, tape.cell_key(tape.Reader{doc = ov.base}, fr.children), allocator) or_return
+					kt = decode_token_text_tmp(ov.base, tape.cell_key(base_reader(ov), fr.children), allocator) or_return
 				}
 				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && kn != tape.NO_NODE && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
 				aerr := mat_append_node(&cx, kt.text, .String, .Key, ksp)

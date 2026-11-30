@@ -102,6 +102,9 @@ Edit_Node :: struct {
 
 Overlay :: struct {
 	base:                                    ^tape.Document,
+	// Borrowed from the caller when given to `init`, else `own_index` serves the lookups into `base`.
+	index:                                   ^tape.Doc_Index,
+	own_index:                               tape.Doc_Index,
 	allocator:                               runtime.Allocator,
 	nodes:                                   handle_map.Dynamic_Handle_Map(Edit_Node, Handle),
 	root:                                    Handle,
@@ -113,14 +116,15 @@ Overlay :: struct {
 }
 
 @(require_results)
-init :: proc(ov: ^Overlay, base: ^tape.Document, allocator := context.allocator) -> Error {
+init :: proc(ov: ^Overlay, base: ^tape.Document, allocator := context.allocator, index: ^tape.Doc_Index = nil) -> Error {
 	if base == nil || len(base.nodes) == 0 {
 		return refuse(.No_Document, "overlay requires a built document")
 	}
 	if base.partial != nil {
 		return refuse(.Partial_Document, "cannot edit a partial document")
 	}
-	ov^ = {base = base, allocator = allocator, present = base.present}
+	ov^ = {base = base, index = index, allocator = allocator, present = base.present}
+	ov.own_index.allocator = allocator
 	handle_map.dynamic_init(&ov.nodes, allocator)
 	by_base, merr := make(map[tape.Node_Index]Handle, 16, allocator)
 	if merr != nil {
@@ -147,7 +151,13 @@ destroy :: proc(ov: ^Overlay) {
 	handle_map.dynamic_destroy(&ov.nodes)
 	delete(ov.by_base)
 	delete(ov.parents, ov.allocator)
+	tape.destroy_index(&ov.own_index)
 	ov^ = {}
+}
+
+// Reads of `base` go through one index per container, so the elements of a container cost one walk in all.
+base_reader :: #force_inline proc "contextless" (ov: ^Overlay) -> tape.Reader {
+	return {doc = ov.base, index = ov.index if ov.index != nil else &ov.own_index}
 }
 
 // Iterates live `Edit_Node`s stored in `Overlay.nodes`.
@@ -924,7 +934,7 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 		return {}, refuse(.No_Document, "overlay has no document")
 	}
 	out: Overlay
-	init(&out, src.base, allocator) or_return
+	init(&out, src.base, allocator, src.index) or_return
 	defer if err != nil {
 		destroy(&out)
 	}

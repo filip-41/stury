@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:test/util"
@@ -455,4 +456,49 @@ overlay_oom_sweep :: proc(t: ^testing.T) {
 	}, &doc, limit = 600)
 	testing.expectf(t, sw.bad == 0, "overlay OOM sweep leaked/bad-freed %d runs (first_bad=%d)", sw.bad, sw.first_bad)
 	testing.expect(t, sw.refused > 0)
+}
+
+// Updates every tenth element of an array of `len` elements and returns the least of three runs, in the thread's
+// retired instructions where the machine counts them, as another thread's work does not move those, else in
+// nanoseconds.
+best_update_cost :: proc(t: ^testing.T, len: int) -> (best: u64) {
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< len {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		strings.write_byte(&sb, '0')
+	}
+	strings.write_byte(&sb, ']')
+	doc, derr := mj_build(transmute([]u8)strings.to_string(sb), context.allocator)
+	testing.expect(t, derr == nil)
+	defer tape.destroy_document(&doc)
+
+	best = max(u64)
+	for _ in 0 ..< 3 {
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		start, counted := util.thread_instructions()
+		tick := time.tick_now()
+		for i := 0; i < len; i += 10 {
+			_, serr := edit.set_element(&ov, rh, i, edit.val_int(1))
+			testing.expect(t, serr == nil)
+		}
+		end, _ := util.thread_instructions()
+		best = min(best, end - start if counted else u64(time.tick_since(tick)))
+	}
+	return best
+}
+
+@(test)
+overlay_element_updates_of_one_array_grow_linearly :: proc(t: ^testing.T) {
+	util.deadline(t)
+	small := best_update_cost(t, 10_000)
+	large := best_update_cost(t, 40_000)
+	// Four times the elements: about 4x when each update is O(1), about 16x when it walks the siblings.
+	testing.expectf(t, large < small * 8, "4x elements cost %d against %d", large, small)
 }

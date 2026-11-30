@@ -104,7 +104,7 @@ find_base_member_idx :: proc(ov: ^Overlay, base_obj: tape.Node_Index, orig_key: 
 	if base_obj == tape.NO_NODE {
 		return -1, tape.NO_NODE, false, nil
 	}
-	c, p, cerr := tape.children(tape.Reader{doc = ov.base}, base_obj, ov.allocator)
+	c, p, cerr := tape.children(base_reader(ov), base_obj, ov.allocator)
 	if cerr != nil {
 		return -1, tape.NO_NODE, false, cerr
 	}
@@ -113,7 +113,7 @@ find_base_member_idx :: proc(ov: ^Overlay, base_obj: tape.Node_Index, orig_key: 
 	}
 	defer tape.destroy_children(&c)
 	for i := 0; ; i += 1 {
-		kn, vn, np := tape.next_child(tape.Reader{doc = ov.base}, &c)
+		kn, vn, np := tape.next_child(base_reader(ov), &c)
 		if np != .Found {
 			break
 		}
@@ -133,7 +133,7 @@ remove_base_key_from_order :: proc(ov: ^Overlay, base_obj: tape.Node_Index, d: ^
 	if len(d.order) == 0 || base_obj == tape.NO_NODE {
 		return nil
 	}
-	c, p, cerr := tape.children(tape.Reader{doc = ov.base}, base_obj, ov.allocator)
+	c, p, cerr := tape.children(base_reader(ov), base_obj, ov.allocator)
 	if cerr != nil {
 		return cerr
 	}
@@ -142,7 +142,7 @@ remove_base_key_from_order :: proc(ov: ^Overlay, base_obj: tape.Node_Index, d: ^
 	}
 	defer tape.destroy_children(&c)
 	for i := 0; ; i += 1 {
-		kn, _, np := tape.next_child(tape.Reader{doc = ov.base}, &c)
+		kn, _, np := tape.next_child(base_reader(ov), &c)
 		if np != .Found {
 			break
 		}
@@ -248,7 +248,7 @@ set_member :: proc(ov: ^Overlay, obj: Handle, key: string, val: Edit_Value) -> (
 		}
 		if ri := find_rename(d, key, true); ri >= 0 {
 			if live_base {
-				if cb, p := tape.member(tape.Reader{doc = ov.base}, base_obj, d.renamed_members[ri].old_key); p == .Found {
+				if cb, p := tape.member(base_reader(ov), base_obj, d.renamed_members[ri].old_key); p == .Found {
 					return set_base_child(ov, obj, cb, val)
 				}
 			} else {
@@ -288,7 +288,7 @@ set_member :: proc(ov: ^Overlay, obj: Handle, key: string, val: Edit_Value) -> (
 		}
 	}
 	if base_obj != tape.NO_NODE && live_base {
-		if cb, p := tape.member(tape.Reader{doc = ov.base}, base_obj, key); p == .Found {
+		if cb, p := tape.member(base_reader(ov), base_obj, key); p == .Found {
 			return set_base_child(ov, obj, cb, val)
 		}
 	} else if base_obj != tape.NO_NODE {
@@ -450,7 +450,7 @@ set_element :: proc(ov: ^Overlay, arr: Handle, index: int, val: Edit_Value) -> (
 	}
 	base_arr := node_base_container(n)
 	if n.state == .Ancestor && is_live_base_node(n) {
-		if elem_base, p := tape.element(tape.Reader{doc = ov.base}, base_arr, index); p == .Found {
+		if elem_base, p := tape.element(base_reader(ov), base_arr, index); p == .Found {
 			return set_base_child(ov, arr, elem_base, val)
 		}
 		cur_len := container_len(ov, arr)
@@ -727,7 +727,7 @@ lookup_base_member :: proc(ov: ^Overlay, base_obj: tape.Node_Index, key: string,
 	if base_obj == tape.NO_NODE {
 		return NO_HANDLE, tape.NO_NODE, false
 	}
-	cb, p := tape.member(tape.Reader{doc = ov.base}, base_obj, key)
+	cb, p := tape.member(base_reader(ov), base_obj, key)
 	return resolve_base_lookup(ov, cb, p, use_by_base)
 }
 
@@ -736,7 +736,7 @@ lookup_base_element :: proc(ov: ^Overlay, base_arr: tape.Node_Index, index: int,
 	if base_arr == tape.NO_NODE {
 		return NO_HANDLE, tape.NO_NODE, false
 	}
-	cb, p := tape.element(tape.Reader{doc = ov.base}, base_arr, index)
+	cb, p := tape.element(base_reader(ov), base_arr, index)
 	return resolve_base_lookup(ov, cb, p, use_by_base)
 }
 
@@ -818,13 +818,13 @@ container_len :: proc(ov: ^Overlay, h: Handle) -> int {
 		case .Object:
 			return len(n.members)
 		case .Base_Ref:
-			c, _, _ := tape.length(tape.Reader{doc = ov.base}, n.val.base_ref, ov.allocator)
+			c, _, _ := tape.length(base_reader(ov), n.val.base_ref, ov.allocator)
 			return c
 		}
 		return 0
 	}
 	if n.state == .Ancestor {
-		c, _, _ := tape.length(tape.Reader{doc = ov.base}, node_base_container(n), ov.allocator)
+		c, _, _ := tape.length(base_reader(ov), node_base_container(n), ov.allocator)
 		return c
 	}
 	k := node_kind(ov, h)
@@ -966,14 +966,14 @@ effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocat
 	bc := tape.child_count(ov.base, base_arr, ov.base.nodes[base_arr])
 	base_nodes := make([dynamic]tape.Node_Index, 0, bc if bc > 0 else 8, allocator) or_return
 	defer delete(base_nodes)
-	c, p, cerr := tape.children(tape.Reader{doc = ov.base}, base_arr, allocator)
+	c, p, cerr := tape.children(base_reader(ov), base_arr, allocator)
 	if cerr != nil {
 		return nil, cerr
 	}
 	defer tape.destroy_children(&c)
 	if p == .Found {
 		for {
-			_, v, np := tape.next_child(tape.Reader{doc = ov.base}, &c)
+			_, v, np := tape.next_child(base_reader(ov), &c)
 			if np != .Found {
 				break
 			}
@@ -1075,14 +1075,14 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 	d := n.delta
 	delta_keys := delta_key_index(d, allocator) or_return
 	defer delete(delta_keys)
-	c, p, cerr := tape.children(tape.Reader{doc = ov.base}, node_base_container(n), allocator)
+	c, p, cerr := tape.children(base_reader(ov), node_base_container(n), allocator)
 	if cerr != nil {
 		return nil, nil, cerr
 	}
 	defer tape.destroy_children(&c)
 	if p == .Found {
 		for {
-			kn, vn, np := tape.next_child(tape.Reader{doc = ov.base}, &c)
+			kn, vn, np := tape.next_child(base_reader(ov), &c)
 			if np != .Found {
 				break
 			}
