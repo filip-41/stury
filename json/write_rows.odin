@@ -173,12 +173,17 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 				r.limit = min(line_at, held - 1)
 				owed := r.top
 			}
-			write.room(out, row_room)
+			if write.room(out, row_room) == nil || out.err != nil {
+				break
+			}
 			chunk := (out.size - out.cursor - owed) / row_room
 			if chunk < ROW_CHUNK_MIN && owed + ROW_CHUNK_MIN * row_room <= out.size {
 				// A sink's buffer nearly full would take runs of a few rows each, so it is written out first, unless
 				// even an empty one would not hold a chunk.
 				write.drain(out)
+				if out.err != nil {
+					break
+				}
 				chunk = (out.size - out.cursor - owed) / row_room
 			}
 			if chunk > 0 {
@@ -236,6 +241,16 @@ write_rows :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $
 	}
 }
 
+// Packs `kind`, `role`, and `spelling` of `t` into a single `u32` (little-endian bit layout).
+@(private)
+node_word :: #force_inline proc "contextless" (t: ^tape.Node) -> u32 {
+	when ODIN_ENDIAN == .Little {
+		return (^u32)(&t.kind)^
+	} else {
+		return u32(t.kind) | u32(t.role) << 8 | u32(t.spelling) << 16
+	}
+}
+
 // The rows from row `i`, with nothing owed before it, up to `c.stop`, a row and its key at a time. A value is written
 // with its key, with no test between. Returns the row it stopped at, and `after` says what is owed before it. It calls
 // nothing and holds the cursor in a local, so the loop keeps every value in a register.
@@ -263,7 +278,7 @@ rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]ta
 		p := c.p
 		for {
 			t := &nodes[i]
-			word := (^u32)(&t.kind)^
+			word := node_word(t)
 			if word & KEY_MASK == KEY_WORD {
 				// A JSON5 key may be bare, with no quote on either side.
 				head := (word >> 17) & 1 when TEXT == .Json5 else u32(1)
@@ -273,7 +288,7 @@ rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]ta
 				}
 				p = p[n:]
 				when PRETTY {
-					intrinsics.unaligned_store((^u16)(p), u16(':') | u16(' ') << 8)
+					intrinsics.unaligned_store((^u16le)(p), u16le(':') | u16le(' ') << 8)
 					p = p[2:]
 				} else {
 					p[0] = ':'
@@ -281,7 +296,7 @@ rows_run :: #force_no_inline proc "contextless" (r: ^Rows($PRETTY), nodes: [^]ta
 				}
 				i += 1
 				t = &nodes[i]
-				word = (^u32)(&t.kind)^
+				word = node_word(t)
 			}
 			// A string's quotes are the bytes around its span, and of a JSON document's kinds only a string has bit 2.
 			// One test takes a container and a string the target must respell: a kind past `Plain`, or under `ascii` a

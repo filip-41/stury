@@ -2,12 +2,13 @@ package json
 
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 
-// Byte-preserving JSON / JSONC / JSON5 editing over `edit.Overlay`, reusing `json.write` (SIMD escaping,
-// `.Bytes` base64, JSON5 styles, comments) and `walk_fragment` incremental tape splicing.
+// Byte-preserving JSON, JSONC, and JSON5 editing over `edit.Overlay`, reusing `json.write`
+// for containers and complex values and incremental `walk_fragment` tape splicing.
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
@@ -16,13 +17,8 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
 
-edit_init :: proc(ov: ^Overlay, doc: ^tape.Document, allocator := context.allocator, index: ^tape.Doc_Index = nil) -> Edit_Error {
-	return edit.init(ov, doc, allocator, index)
-}
-
-edit_destroy :: proc(ov: ^Overlay) {
-	edit.destroy(ov)
-}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 commit :: proc(
 	ov: ^Overlay,
@@ -33,22 +29,8 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	return commit_json(ov, resolved, opts, allocator)
-}
-
-commit_as :: proc(
-	ov: ^Overlay,
-	spec: Spec,
-	opts := Edit_Options{},
-	allocator := context.allocator,
-) -> (
-	res: Commit_Result,
-	err: Edit_Error,
-) {
-	o := opts
-	o.target = as(spec)
-	return commit(ov, spec, o, allocator)
 }
 
 commit_document :: proc(
@@ -61,11 +43,12 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	r := commit(ov, resolved, opts, allocator) or_return
 	eff_opts := opts
 	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, json_walk_fragment_cb, &resolved, json_full_build_cb, &resolved, allocator)
+	cb_ctx := Json_Spec_Budget{spec = resolved, budget = opts.budget}
+	d, serr := edit.splice_document(ov.base, &r, eff_opts, json_walk_fragment_cb, &cb_ctx, json_full_build_cb, &cb_ctx, allocator)
 	if serr != nil {
 		edit.destroy_commit_result(&r)
 		return {}, {}, serr
@@ -73,22 +56,14 @@ commit_document :: proc(
 	return d, r, nil
 }
 
-commit_document_as :: proc(
-	ov: ^Overlay,
-	spec: Spec,
-	opts := Edit_Options{},
-	allocator := context.allocator,
-) -> (
-	doc: tape.Document,
-	res: Commit_Result,
-	err: Edit_Error,
-) {
-	o := opts
-	o.target = as(spec)
-	return commit_document(ov, spec, o, allocator)
+@(private = "file")
+Json_Spec_Budget :: struct {
+	spec:   Spec,
+	budget: tape.Budget,
 }
 
-// Walks ONLY `src[range.lo:range.hi]` as a standalone JSON/JSONC/JSON5 value and shifts all offsets by `range.lo`.
+// Walks `src[range.lo:range.hi]` as a standalone JSON/JSONC/JSON5 value and shifts all offsets by `range.lo`.
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,
@@ -103,8 +78,9 @@ walk_fragment :: proc(
 	if ctx.base_depth > eff_depth {
 		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
 	}
-	avail := max(u32(1), eff_depth - ctx.base_depth)
-	d := build(src[range.lo:range.hi], spec, {budget = {depth = avail}}, allocator) or_return
+	b := ctx.budget
+	b.depth = max(u32(1), eff_depth - ctx.base_depth)
+	d := build(src[range.lo:range.hi], spec, {budget = b}, allocator) or_return
 	sft, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
 	if aerr != nil {
 		return {}, aerr
@@ -113,23 +89,34 @@ walk_fragment :: proc(
 }
 
 @(private = "file")
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> Spec {
-	json_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
-		if f != nil && f.id >= tape.FORMAT_ID_JSON && f.id <= tape.FORMAT_ID_JSON + 2 {
-			return Spec(f.id - tape.FORMAT_ID_JSON)
-		}
-		return .Json
+json_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f != nil && f.id >= tape.FORMAT_ID_JSON && f.id <= tape.FORMAT_ID_JSON + tape.Format_Id(max(Spec)) {
+		return Spec(f.id - tape.FORMAT_ID_JSON), true
+	}
+	return .Json, false
+}
+
+@(private = "file")
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Json, tape.Bad_Option{"spec"}
 	}
 	if opts.target != nil {
-		return json_spec_of(opts.target)
+		s, ok := json_spec_of(opts.target)
+		if !ok {
+			return .Json, tape.Bad_Option{"target"}
+		}
+		return s, nil
 	}
 	if s, ok := spec.?; ok {
-		return s
+		return s, nil
 	}
 	if ov != nil && ov.base != nil {
-		return json_spec_of(ov.base.format)
+		if s, ok := json_spec_of(ov.base.format); ok {
+			return s, nil
+		}
 	}
-	return .Json
+	return .Json, nil
 }
 
 @(private = "file")
@@ -140,17 +127,20 @@ json_walk_fragment_cb :: proc(
 	ctx: edit.Fragment_Context,
 	allocator: runtime.Allocator,
 ) -> (edit.Fragment_Tape, tape.Error) {
-	return walk_fragment(src, range, ctx, (^Spec)(data)^, allocator)
+	sb := (^Json_Spec_Budget)(data)^
+	return walk_fragment(src, range, ctx, sb.spec, allocator)
 }
 
 @(private = "file")
 json_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build(src, (^Spec)(data)^, {}, allocator)
+	sb := (^Json_Spec_Budget)(data)^
+	return build(src, sb.spec, {budget = sb.budget}, allocator)
 }
 
 @(private)
 json_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	return validate(src, (^Spec)(data)^, {}, allocator)
+	cx := (^Json_Compose_Cx)(data)
+	return validate(src, cx.spec, {budget = cx.opts.budget}, allocator)
 }
 
 @(private)
@@ -159,8 +149,11 @@ json_spell_key :: proc(spec: Spec, key: string, out: ^[dynamic]u8, quote: u8) ->
 		append(out, key) or_return
 		return nil
 	}
-	q := u8('\'') if (spec == .Json5 && quote == '\'') else u8('"')
-	edit.append_quoted_escaped(out, key, q) or_return
+	if spec == .Json5 && quote == '\'' {
+		edit.append_quoted_escaped(out, key, '\'') or_return
+	} else {
+		append_json_string(out, key) or_return
+	}
 	return nil
 }
 
@@ -178,7 +171,41 @@ json5_ident :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-// Reuses `json.write` via `edit.materialize_subtree` — zero duplicate JSON tree/scalar/base64 serializer.
+@(private = "file")
+append_json_string :: proc(out: ^[dynamic]u8, s: string) -> runtime.Allocator_Error #no_bounds_check {
+	raw := transmute([]u8)s
+	reserve(out, len(out) + len(raw) + 2) or_return
+	append(out, '"') or_return
+	run := 0
+	for {
+		i := escape_from(raw, run, 0)
+		if i > run {
+			append(out, ..raw[run:i]) or_return
+		}
+		if i >= len(raw) {
+			break
+		}
+		esc: [8]u8 = ---
+		en := escape_into(&esc[0], raw[i])
+		append(out, ..esc[:en]) or_return
+		run = i + 1
+	}
+	append(out, '"') or_return
+	return nil
+}
+
+@(private = "file")
+has_non_style_fact :: #force_inline proc "contextless" (facts: []edit.Fact_Override) -> bool {
+	for f in facts {
+		if f.kind != .Style {
+			return true
+		}
+	}
+	return false
+}
+
+// Spells overlay value `h` directly for common replaced scalars and base spans, falling back to
+// `edit.materialize_subtree` + `json.write` for containers, `.Bytes`, non-finite floats, and complex facts.
 @(private)
 json_spell_value :: proc(
 	spec: Spec,
@@ -207,7 +234,43 @@ json_spell_value :: proc(
 				}
 			}
 		}
-		// JSON5 single-quoted string override on a replaced or base string scalar.
+		if n.state == .Replaced && !has_non_style_fact(n.facts[:]) {
+			#partial switch n.val.kind {
+			case .Null:
+				append(out, "null") or_return
+				return nil
+			case .False:
+				append(out, "false") or_return
+				return nil
+			case .True:
+				append(out, "true") or_return
+				return nil
+			case .Int:
+				buf: [24]u8 = ---
+				nn := spell.put_i64(&buf[0], n.val.i)
+				append(out, ..buf[:nn]) or_return
+				return nil
+			case .Uint:
+				buf: [24]u8 = ---
+				nn := spell.put_u64(&buf[0], n.val.u)
+				append(out, ..buf[:nn]) or_return
+				return nil
+			case .Float:
+				buf: [32]u8 = ---
+				if nn, fok := spell.put_f64(&buf[0], n.val.f); fok {
+					append(out, ..buf[:nn]) or_return
+					return nil
+				}
+			case .String:
+				if spec == .Json5 && style == .Single {
+					edit.append_quoted_escaped(out, n.val.text, '\'') or_return
+				} else {
+					append_json_string(out, n.val.text) or_return
+				}
+				return nil
+			}
+		}
+		// JSON5 single-quoted string override on a replaced (with non-style facts) or base string scalar.
 		if spec == .Json5 && style == .Single {
 			if n.state == .Replaced && n.val.kind == .String {
 				edit.append_quoted_escaped(out, n.val.text, '\'') or_return

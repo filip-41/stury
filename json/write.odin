@@ -93,14 +93,17 @@ Layout :: struct {
 
 // `write_rows` for the text the document holds: its own quotes when it is JSON5, the ASCII bytes when `ascii`.
 @(private)
-write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, facts: bool, spec: Spec) {
-	switch {
-	case l.json5:
-		write_rows(out, w, l, PRETTY, WIDTH, .Json5, facts, spec)
-	case l.ascii:
-		write_rows(out, w, l, PRETTY, WIDTH, .Ascii, facts, spec)
-	case:
-		write_rows(out, w, l, PRETTY, WIDTH, .Json, facts, spec)
+write_rows_of_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $PRETTY: bool, $WIDTH: int, facts: bool, $T: Spec) {
+	when T == .Json5 {
+		if l.json5 {
+			write_rows(out, w, l, PRETTY, WIDTH, .Json5, facts, T)
+			return
+		}
+	}
+	if l.ascii {
+		write_rows(out, w, l, PRETTY, WIDTH, .Ascii, facts, T)
+	} else {
+		write_rows(out, w, l, PRETTY, WIDTH, .Json, facts, T)
 	}
 }
 
@@ -159,11 +162,20 @@ write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: 
 // `write_tree` with `facts` and `tables` as constants.
 @(private)
 write_tree_for :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, facts, tables: bool, $PRETTY: bool) {
-	switch {
-	case !facts && !tables: write_tree(out, w, l, T, false, false, PRETTY)
-	case !facts:            write_tree(out, w, l, T, false, true, PRETTY)
-	case !tables:           write_tree(out, w, l, T, true, false, PRETTY)
-	case:                   write_tree(out, w, l, T, true, true, PRETTY)
+	when T == .Json {
+		_ = facts
+		if !tables {
+			write_tree(out, w, l, T, false, false, PRETTY)
+		} else {
+			write_tree(out, w, l, T, false, true, PRETTY)
+		}
+	} else {
+		switch {
+		case !facts && !tables: write_tree(out, w, l, T, false, false, PRETTY)
+		case !facts:            write_tree(out, w, l, T, false, true, PRETTY)
+		case !tables:           write_tree(out, w, l, T, true, false, PRETTY)
+		case:                   write_tree(out, w, l, T, true, true, PRETTY)
+		}
 	}
 }
 
@@ -278,11 +290,11 @@ line_indent :: #force_inline proc(out: ^write.Out, l: ^Layout, depth: int) #no_b
 
 // The word of each literal's bytes, which `false`'s five take eight bytes of.
 @(private)
-NULL_TEXT :: u32('n') | u32('u') << 8 | u32('l') << 16 | u32('l') << 24
+NULL_TEXT :: u32le('n') | u32le('u') << 8 | u32le('l') << 16 | u32le('l') << 24
 @(private)
-TRUE_TEXT :: u32('t') | u32('r') << 8 | u32('u') << 16 | u32('e') << 24
+TRUE_TEXT :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
 @(private)
-FALSE_TEXT :: u64('f') | u64('a') << 8 | u64('l') << 16 | u64('s') << 24 | u64('e') << 32
+FALSE_TEXT :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
 
 // Writes scalar node `at`, false with `w.err` set for one JSON cannot spell.
 @(private)
@@ -290,13 +302,25 @@ put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at
 	t := w.nodes[at]
 	switch t.kind {
 	case .Null:
-		intrinsics.unaligned_store((^u32)(write.room(out, 4)), NULL_TEXT)
+		p := write.room(out, 4)
+		if p == nil {
+			return false
+		}
+		intrinsics.unaligned_store((^u32le)(p), NULL_TEXT)
 		out.cursor += 4
 	case .True:
-		intrinsics.unaligned_store((^u32)(write.room(out, 4)), TRUE_TEXT)
+		p := write.room(out, 4)
+		if p == nil {
+			return false
+		}
+		intrinsics.unaligned_store((^u32le)(p), TRUE_TEXT)
 		out.cursor += 4
 	case .False:
-		intrinsics.unaligned_store((^u64)(write.room(out, 8)), FALSE_TEXT)
+		p := write.room(out, 8)
+		if p == nil {
+			return false
+		}
+		intrinsics.unaligned_store((^u64le)(p), FALSE_TEXT)
 		out.cursor += 5
 	case .Number:
 		if l.numbers && (t.spelling & tape.NUMBER_KIND == 0 || T == .Json5 && l.json5) {
@@ -417,9 +441,10 @@ put_cell_key :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout) -> bool {
 // Writes the colon after a key, with a space after it under `PRETTY`.
 @(private)
 put_colon :: #force_inline proc(out: ^write.Out, $PRETTY: bool) {
-	p := write.room(out, 2)
-	p[0], p[1] = ':', ' '
-	out.cursor += 2 if PRETTY else 1
+	if p := write.room(out, 2); p != nil {
+		p[0], p[1] = ':', ' '
+		out.cursor += 2 if PRETTY else 1
+	}
 }
 
 // The open bracket of a container of kind `kind`, its close two bytes past it.
@@ -428,49 +453,13 @@ bracket_of :: #force_inline proc "contextless" (kind: tape.Kind) -> u8 {
 	return '[' | u8(kind == .Object) << 5
 }
 
-// Writes `s` as a JSON string, under `ascii` with each character past ASCII escaped.
-@(private)
-put_string :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) {
-	if ascii {
-		put_ascii(out, s, true)
-	} else {
-		put_escaped(out, s)
-	}
-}
-
-// Writes `s` with each character past ASCII as a `\u` escape, a surrogate pair past U+FFFF, between quotes and with
-// the escapes of `put_escaped` when `quoted`, else as it is, as a comment's body.
-@(private)
-put_ascii :: proc(out: ^write.Out, s: string, quoted: bool) {
-	if quoted {
-		write.put_byte(out, '"')
-	}
-	for r in s {
-		p := write.room(out, 12)
-		n := 1
-		switch {
-		case r >= 0x80:
-			n = rune_units(p, r)
-		case quoted && ESCAPE_OF[u8(r)] != 0:
-			// Previous arm handles `r >= 0x80` (including `utf8.RUNE_ERROR`), so here `0 <= r < 0x80`.
-			n = escape_into(p, u8(r))
-		case:
-			p[0] = u8(r)
-		}
-		out.cursor += n
-	}
-	if quoted {
-		write.put_byte(out, '"')
-	}
-}
-
 // Writes `s`, a string of a JSON or JSON5 text with its quotes, with each character past ASCII as a `\u` escape and
 // every other byte, escapes included, as it is. `s` is well formed UTF-8.
 @(private)
 put_ascii_text :: proc(out: ^write.Out, s: []u8) #no_bounds_check {
 	run, i := 0, 0
-	for i < len(s) {
-		for i + 8 <= len(s) && intrinsics.unaligned_load((^u64)(raw_data(s[i:]))) & 0x8080808080808080 == 0 {
+	for i < len(s) && out.err == nil {
+		for i + 8 <= len(s) && u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:])))) & ASCII_BYTES == 0 {
 			i += 8
 		}
 		if i >= len(s) {
@@ -492,8 +481,12 @@ put_ascii_text :: proc(out: ^write.Out, s: []u8) #no_bounds_check {
 		}
 		write.put(out, s[run:end])
 		for i < len(s) && s[i] >= 0x80 {
+			p := write.room(out, 12)
+			if p == nil {
+				return
+			}
 			r, size := utf8.decode_rune(s[i:])
-			out.cursor += rune_units(write.room(out, 12), r)
+			out.cursor += rune_units(p, r)
 			i += size
 		}
 		run = i
@@ -533,13 +526,16 @@ is_line_separator :: #force_inline proc "contextless" (s: []u8) -> bool {
 put_json5_as_json :: proc(out: ^write.Out, l: ^Layout, s: []u8) #no_bounds_check {
 	write.put_byte(out, '"')
 	run, i := 0, 0
-	for {
+	for out.err == nil {
 		i = escape_from(s, i, ASCII_BYTES if l.ascii else 0)
 		if i >= len(s) {
 			break
 		}
 		write.put(out, s[run:i])
 		p := write.room(out, 12)
+		if p == nil {
+			return
+		}
 		n := 0
 		switch c := s[i]; {
 		case c != '\\':
@@ -576,7 +572,7 @@ put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool)
 	case len(d) == 0:
 		return 0
 	case len(d) == 1:
-		if ESCAPE_OF[d[0]] != 0 {
+		if needs_escape(d[0]) {
 			return escape_into(p, d[0])
 		}
 		p[0] = d[0]
@@ -587,91 +583,6 @@ put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool)
 	}
 	p[0], p[1] = d[0], d[1]
 	return 2
-}
-
-// Writes the `\u` escapes of code point `r`, past ASCII, at `p`: a surrogate pair past U+FFFF. Returns their length.
-@(private)
-rune_units :: #force_inline proc "contextless" (p: [^]u8, r: rune) -> int #no_bounds_check {
-	if r >= 0x10000 {
-		c := u32(r) - 0x10000
-		return u_escape(p, 0xD800 + c >> 10) + u_escape(p[6:], 0xDC00 + c & 0x3FF)
-	}
-	return u_escape(p, u32(r))
-}
-
-// Writes `\u` and the four lowercase hex digits of `unit` at `p` and returns 6.
-@(private)
-u_escape :: #force_inline proc "contextless" (p: [^]u8, unit: u32) -> int #no_bounds_check {
-	p[0], p[1] = '\\', 'u'
-	p[2], p[3], p[4], p[5] = HEX_DIGITS[unit >> 12 & 15], HEX_DIGITS[unit >> 8 & 15], HEX_DIGITS[unit >> 4 & 15], HEX_DIGITS[unit & 15]
-	return 6
-}
-
-// Writes byte `c`, which a JSON string cannot hold as itself, at `p` with its shortest escape, and returns its length.
-@(private)
-escape_into :: #force_inline proc "contextless" (p: [^]u8, c: u8) -> int #no_bounds_check {
-	if e := ESCAPE_OF[c]; e != 'u' {
-		p[0], p[1] = '\\', e
-		return 2
-	}
-	return u_escape(p, u32(c))
-}
-
-// The escape of each byte a JSON string cannot hold as itself: the letter after the backslash, `u` for `\u00XX`, and 0
-// for a byte that stands for itself.
-@(private, rodata)
-ESCAPE_OF := [256]u8 {
-	0x00 ..= 0x07 = 'u',
-	'\b' = 'b',
-	'\t' = 't',
-	'\n' = 'n',
-	0x0B = 'u',
-	'\f' = 'f',
-	'\r' = 'r',
-	0x0E ..= 0x1F = 'u',
-	'"' = '"',
-	'\\' = '\\',
-}
-
-@(private, rodata)
-HEX_DIGITS := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
-
-// The high bit of each of eight bytes, which a byte past 0x7F has set.
-@(private)
-ASCII_BYTES :: u64(0x8080808080808080)
-
-// The first offset from `i` of a byte of `s` that a JSON string cannot hold as itself, a quote, a backslash or a control
-// byte, and with `past_ascii` set to `ASCII_BYTES` a byte past 0x7F too, else `len(s)`.
-@(private)
-escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u64) -> int #no_bounds_check {
-	i := i
-	// Eight bytes at a time while none needs an escape. A byte past 0x7F never flags unless `past_ascii` says so, and the
-	// lowest flagged byte is a byte below 0x20, a quote or a backslash, as a borrow only flags bytes above a true one.
-	for i + 8 <= len(s) {
-		v := intrinsics.unaligned_load((^u64)(raw_data(s[i:])))
-		ONES :: u64(0x0101010101010101)
-		quote := v ~ (ONES * '"')
-		slash := v ~ (ONES * '\\')
-		hit := ((v - ONES * 0x20) | (quote - ONES) | (slash - ONES)) & ~v & ASCII_BYTES | v & past_ascii
-		if hit != 0 {
-			i += int(intrinsics.count_trailing_zeros(hit) >> 3)
-			break
-		}
-		i += 8
-	}
-	for i < len(s) && ESCAPE_OF[s[i]] == 0 && (s[i] < 0x80 || past_ascii == 0) {
-		i += 1
-	}
-	return i
-}
-
-// Writes `s` as a JSON string: a quote, a backslash and the control bytes escaped, each with its shortest escape, and
-// every other byte as itself.
-@(private)
-put_escaped :: proc(out: ^write.Out, s: string) #no_bounds_check {
-	write.put_byte(out, '"')
-	put_escaped_body(out, transmute([]u8)s)
-	write.put_byte(out, '"')
 }
 
 // Writes a number whose text is not JSON's: a JSON5 number, or one a JSON read took under `.Non_Finite`, in JSON's
@@ -824,7 +735,7 @@ inline_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $
 @(private)
 put_body :: proc(out: ^write.Out, l: ^Layout, body: []u8) {
 	if l.ascii {
-		put_ascii(out, string(body), false)
+		put_ascii_comment(out, body)
 	} else {
 		write.put(out, body)
 	}

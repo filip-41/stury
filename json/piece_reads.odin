@@ -82,7 +82,7 @@ find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Opti
 @(private)
 scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		root_close, err, tolerated := piece_read(src, S, opts, h, regs, a, ctx, build.scanner_hook)
+		root_close, err, tolerated := piece_read(src, S, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 		// A scan of facts copies a comment's bytes out of the window in which the walk gives it. That window may be
 		// later than the one holding its bytes, when the run's end was not in the same window.
 		if p := opts.pieces; err == nil && p.more && h.facts {

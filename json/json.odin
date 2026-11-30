@@ -28,6 +28,7 @@ Options :: tape.Options
 @(private)
 REWALK :: #config(JSON_REWALK, true)
 
+@(private)
 CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers} when REWALK else tape.Caps{.Walks_Alone, .Json_Numbers}
 
 @(private, rodata)
@@ -65,7 +66,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, 
 	case .Jsonc: return validate_as(src, .Jsonc, true, opts, allocator) if lax else validate_as(src, .Jsonc, false, opts, allocator)
 	case .Json5: return validate_as(src, .Json5, true, opts, allocator) if lax else validate_as(src, .Json5, false, opts, allocator)
 	}
-	runtime.panic_contextless("json: spec out of range")
+	return tape.Bad_Option{option = "spec"}
 }
 
 // Builds a document of every value in `src` read as `spec`, with keys as written and comments as facts, and the
@@ -87,7 +88,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, all
 	case .Jsonc: if lax { return build_as(src, .Jsonc, true, opts, allocator) }; return build_as(src, .Jsonc, false, opts, allocator)
 	case .Json5: if lax { return build_as(src, .Json5, true, opts, allocator) }; return build_as(src, .Json5, false, opts, allocator)
 	}
-	panic("json: spec out of range")
+	return {}, tape.Bad_Option{option = "spec"}
 }
 
 // The first value `path` reaches in `src`, a text of `spec`, read with no document, or why none was reached.
@@ -104,7 +105,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read
 	case .Jsonc: if lax { return find_as(src, path, .Jsonc, true, read, opts, allocator) }; return find_as(src, path, .Jsonc, false, read, opts, allocator)
 	case .Json5: if lax { return find_as(src, path, .Json5, true, read, opts, allocator) }; return find_as(src, path, .Json5, false, read, opts, allocator)
 	}
-	panic("json: spec out of range")
+	return {}, tape.Bad_Option{option = "spec"}
 }
 
 // Builds a document of the nodes of `src` that the paths of `demand` reach, read as `spec`, with each path's answers in
@@ -121,7 +122,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, r
 	case .Jsonc: if lax { return scan_as(src, demand, .Jsonc, true, read, opts, allocator) }; return scan_as(src, demand, .Jsonc, false, read, opts, allocator)
 	case .Json5: if lax { return scan_as(src, demand, .Json5, true, read, opts, allocator) }; return scan_as(src, demand, .Json5, false, read, opts, allocator)
 	}
-	panic("json: spec out of range")
+	return {}, tape.Bad_Option{option = "spec"}
 }
 
 // Walks `src` as `S` for hook `h` from its registers `regs`, the walk the reads above run. Returns where its root value
@@ -179,10 +180,10 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		}
 	}
 	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook)
+		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_key_skip_hook)
 	}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_hook)
+		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	return build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk)
 }

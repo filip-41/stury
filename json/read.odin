@@ -1,6 +1,7 @@
 package json
 
 import "base:intrinsics"
+import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -50,10 +51,13 @@ text_decoded :: #force_inline proc "contextless" (src: []u8, t: tape.Node, buf: 
 		}
 		return string(buf[:decode5(buf, src, t.lo, t.lo + u64(t.n))]), true
 	}
-	if t.n < 256 {
-		return string(buf[:decode_bytes(buf, 0, src, t.lo, t.lo + u64(t.n), false, false)]), true
+	if t.n >= 64 {
+		return decode_blocks(src, t, buf)
 	}
-	return decode_blocks(src, t, buf)
+	if t.n >= 16 {
+		return decode_vec16(src, t, buf)
+	}
+	return string(buf[:decode_bytes(buf, 0, src, t.lo, t.lo + u64(t.n), false, false)]), true
 }
 
 // Decodes the text of a `SPELLING_LAX` string node, reading each maximal subpart of an ill-formed sequence as U+FFFD.
@@ -121,6 +125,35 @@ decode_escape :: #force_inline proc "contextless" (base: [^]u8, p, end: u64, out
 		return w + 1, p + 2
 	}
 	return decode_unicode_into(base, p, end, out, w)
+}
+
+// Decodes a 16..63-byte JSON string into `buf`, scanning 16 bytes at a time for `\`.
+// Caller guarantees `len(buf) >= int(t.n)` and `t.lo + u64(t.n) <= u64(len(src))`.
+// Every JSON escape writes no more bytes than it reads, so `w <= int(p - t.lo)` and whenever
+// `p + 16 <= end` at least 16 bytes remain at `out[w:]`.
+@(private)
+decode_vec16 :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (string, bool) #no_bounds_check {
+	base := raw_data(src)
+	out := raw_data(buf)
+	end := t.lo + u64(t.n)
+	p := t.lo
+	w := 0
+	slash := V('\\')
+	for p + 16 <= end {
+		v := kernel.load16(base[p:])
+		kernel.store16(out[w:], v)
+		k := kernel.first_lane16(simd.lanes_eq(v, slash))
+		if k == 16 {
+			p += 16
+			w += 16
+			continue
+		}
+		w, p = decode_escape(base, p + k, end, out, w + int(k))
+	}
+	if p < end {
+		w = decode_bytes(buf, w, src, p, end, false, false)
+	}
+	return string(buf[:w]), true
 }
 
 // Decodes the text of a long string node into `buf` 64 bytes at a time. A block with no escape is stored whole. A
@@ -383,12 +416,47 @@ decode5_escape :: proc "contextless" (base: [^]u8, p, end: u64, out: [^]u8, w: i
 	return w + 1, p + 2
 }
 
-// Whether string `t` of `src` and string `o` of `other` read as the same text, decoding an escape at a time.
+// Length of the unescaped plain prefix starting at `k.p` (requires `k.at == k.n`).
+@(private = "file")
+plain_run_len :: #force_inline proc "contextless" (k: ^Key_Reader) -> u64 #no_bounds_check {
+	rem := k.end - k.p
+	if rem == 0 || !k.decode {
+		return rem
+	}
+	if !k.lax {
+		idx := kernel.index_byte(k.base[k.p:k.end], '\\')
+		return rem if idx < 0 else u64(idx)
+	}
+	for q := k.p; q < k.end; q += 1 {
+		c := k.base[q]
+		if c == '\\' || c >= 0x80 {
+			return q - k.p
+		}
+	}
+	return rem
+}
+
+// Whether string `t` of `src` and string `o` of `other` read as the same text, comparing plain runs
+// directly and decoding escapes as needed.
 @(private)
-same_text :: proc
- "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
+same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool #no_bounds_check {
+	if (t.spelling | o.spelling) & tape.SPELLING_DECODE == 0 {
+		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	}
 	a, b := key_reader(src, t), key_reader(other, o)
 	for {
+		if a.at == a.n && b.at == b.n {
+			if run := min(plain_run_len(&a), plain_run_len(&b)); run > 0 {
+				if string(a.base[a.p:][:run]) != string(b.base[b.p:][:run]) {
+					return false
+				}
+				a.p += run
+				b.p += run
+				if a.p == a.end && b.p == b.end {
+					return true
+				}
+			}
+		}
 		x, more := key_byte(&a)
 		y, other_more := key_byte(&b)
 		if more != other_more || x != y {
@@ -400,7 +468,7 @@ same_text :: proc
 	}
 }
 
-// `tape.text_hash` of the text that string `t` of `src` reads as, decoding an escape at a time.
+// `tape.text_hash` of the text that string `t` of `src` reads as, decoding escapes as needed.
 // Invariant for `#no_bounds_check`: the walk gives a key token's span inside the text, `t.lo + u64(t.n) <= len(src)`.
 @(private)
 key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
@@ -412,10 +480,40 @@ key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_chec
 
 // `key_hash` of a key that decodes an escape, out of line so a plain key's hash takes no frame.
 @(private = "file", cold)
-key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
+	buf: [256]u8 = ---
+	if t.spelling & tape.SPELLING_LAX == 0 {
+		if t.n <= len(buf) {
+			if t.spelling & SPELLING_JSON5 != 0 {
+				w := decode5(buf[:], src, t.lo, t.lo + u64(t.n))
+				return tape.text_hash(buf[:w])
+			}
+			if t.n >= 16 {
+				s, _ := decode_vec16(src, t, buf[:])
+				return tape.text_hash(transmute([]u8)s)
+			}
+			w := decode_bytes(buf[:], 0, src, t.lo, t.lo + u64(t.n), false, false)
+			return tape.text_hash(buf[:w])
+		}
+	} else if t.n <= len(buf) / 3 {
+		if s, ok := text_lax(src, t, buf[:]); ok {
+			return tape.text_hash(transmute([]u8)s)
+		}
+	}
 	x := tape.text_hasher()
 	k := key_reader(src, t)
 	for {
+		if k.at == k.n {
+			if run := plain_run_len(&k); run > 0 {
+				for c in k.base[k.p:][:run] {
+					tape.text_hash_byte(&x, c)
+				}
+				k.p += run
+				if k.p == k.end {
+					return tape.text_hasher_end(&x)
+				}
+			}
+		}
 		b, more := key_byte(&k)
 		if !more {
 			return tape.text_hasher_end(&x)

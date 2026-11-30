@@ -3,6 +3,7 @@ package json_tests
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "stury:json"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -304,5 +305,80 @@ numbers_read_as_strconv_reads_them :: proc(t: ^testing.T) {
 		want := strconv_number(s)
 		testing.expectf(t, ok && num == want, "%q at %d: %v %x, want %v %x", s, lo, num.kind, num.bits, want.kind, want.bits)
 		tape.destroy(&doc)
+	}
+}
+
+
+// Decoded string values, `same_text`, and `key_hash` agree across 16-byte, 64-byte, and >256-byte boundaries,
+// including JSON5 line continuations and lax lone surrogates.
+@(test)
+strings_and_keys_chunked_paths :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Escaped strings across lengths 0..90 and 250..270 with tight buffers and escapes at varied offsets.
+	for prefix_len in ([]int{0, 1, 7, 14, 15, 16, 17, 30, 31, 32, 47, 48, 62, 63, 64, 65, 80, 250, 256, 260}) {
+		prefix := strings.repeat("a", prefix_len, context.temp_allocator)
+		for suffix_len in ([]int{0, 1, 15, 16, 17, 64}) {
+			suffix := strings.repeat("b", suffix_len, context.temp_allocator)
+			raw := strings.concatenate({`"`, prefix, `\n\u00e9`, suffix, `"`}, context.temp_allocator)
+			want := strings.concatenate({prefix, "\n\u00e9", suffix}, context.temp_allocator)
+			doc, err := build(t, raw)
+			testing.expect_value(t, err, nil)
+			buf := make([]u8, doc.nodes[0].n, context.temp_allocator)
+			got, ok := tape.node_text(&doc, 0, buf)
+			testing.expectf(t, ok && got == want, "prefix=%d suffix=%d: got %q, want %q", prefix_len, suffix_len, got, want)
+			tape.destroy(&doc)
+		}
+	}
+
+	// 2. `same_text` and `key_hash` agreement for escaped keys of lengths <16, 16..63, 64..256, and >256.
+	f_json := json.as(.Json)
+	for n in ([]int{2, 14, 16, 32, 64, 128, 255, 256, 300}) {
+		p := strings.repeat("k", n, context.temp_allocator)
+		esc_src := strings.concatenate({`{"`, p, `\u0020end":1}`}, context.temp_allocator)
+		plain_key := strings.concatenate({p, " end"}, context.temp_allocator)
+		doc, err := json.build(transmute([]u8)esc_src, .Json, {}, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		kn := doc.nodes[1]
+		plain_tok := tape.Token{kind = .String, role = .Key, lo = 0, n = u32(len(plain_key))}
+		testing.expect(t, f_json.same_text(doc.src, kn, transmute([]u8)plain_key, plain_tok))
+		testing.expect(t, f_json.same_text(transmute([]u8)plain_key, plain_tok, doc.src, kn))
+		testing.expect_value(t, f_json.key_hash(doc.src, kn), tape.text_hash(transmute([]u8)plain_key))
+
+		// Mismatch near the end must fail.
+		diff_key := strings.concatenate({p, " enX"}, context.temp_allocator)
+		diff_tok := tape.Token{kind = .String, role = .Key, lo = 0, n = u32(len(diff_key))}
+		testing.expect(t, !f_json.same_text(doc.src, kn, transmute([]u8)diff_key, diff_tok))
+		tape.destroy(&doc)
+	}
+
+	// 3. JSON5 line continuation key (short and >256 bytes) matches unescaped equivalent and hashes identically.
+	f_json5 := json.as(.Json5)
+	for n in ([]int{4, 32, 280}) {
+		p := strings.repeat("z", n, context.temp_allocator)
+		src5 := strings.concatenate({`{'`, p, "\\\n", `tail':1}`}, context.temp_allocator)
+		plain := strings.concatenate({p, "tail"}, context.temp_allocator)
+		doc5, err5 := json.build(transmute([]u8)src5, .Json5, {}, context.temp_allocator)
+		testing.expect_value(t, err5, nil)
+		kn := doc5.nodes[1]
+		ptok := tape.Token{kind = .String, role = .Key, lo = 0, n = u32(len(plain))}
+		testing.expect(t, f_json5.same_text(doc5.src, kn, transmute([]u8)plain, ptok))
+		testing.expect_value(t, f_json5.key_hash(doc5.src, kn), tape.text_hash(transmute([]u8)plain))
+		tape.destroy(&doc5)
+	}
+
+	// 4. Lax lone surrogate key (short and >85 bytes) matches U+FFFD equivalent and hashes identically.
+	for n in ([]int{4, 100}) {
+		p := strings.repeat("q", n, context.temp_allocator)
+		src_lax := strings.concatenate({`{"`, p, `\uD800x":1}`}, context.temp_allocator)
+		plain := strings.concatenate({p, "\uFFFDx"}, context.temp_allocator)
+		doc_lax, err_lax := json.build(transmute([]u8)src_lax, .Json, {tolerate = {.Lone_Surrogate}}, context.temp_allocator)
+		testing.expect_value(t, err_lax, nil)
+		kn := doc_lax.nodes[1]
+		ptok := tape.Token{kind = .String, role = .Key, lo = 0, n = u32(len(plain))}
+		testing.expect(t, f_json.same_text(doc_lax.src, kn, transmute([]u8)plain, ptok))
+		testing.expect_value(t, f_json.key_hash(doc_lax.src, kn), tape.text_hash(transmute([]u8)plain))
+		tape.destroy(&doc_lax)
 	}
 }

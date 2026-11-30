@@ -1,8 +1,11 @@
 package json_tests
 
 import "base:runtime"
+import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -61,7 +64,7 @@ json_edit_comment_facts_and_drop_on_strict_json :: proc(t: ^testing.T) {
 	testing.expect(t, edit.set_fact(&ov, ha, .Comment_Inline, {"inline note"}) == nil)
 
 	// Committing to `.Jsonc` emits BOTH comments cleanly!
-	res_c, err_c := json.commit_as(&ov, .Jsonc, {}, alloc)
+	res_c, err_c := json.commit(&ov, .Jsonc, {}, alloc)
 	testing.expect(t, err_c == nil)
 	defer edit.destroy_commit_result(&res_c)
 	testing.expect(t, strings.contains(string(res_c.bytes), "// added comment"))
@@ -69,7 +72,7 @@ json_edit_comment_facts_and_drop_on_strict_json :: proc(t: ^testing.T) {
 	testing.expect_value(t, res_c.dropped, tape.Facts{})
 
 	// Committing the same overlay to strict `.Json` drops comments cleanly and reports `dropped`!
-	res_j, err_j := json.commit_as(&ov, .Json, {}, alloc)
+	res_j, err_j := json.commit(&ov, .Json, {}, alloc)
 	testing.expect(t, err_j == nil)
 	defer edit.destroy_commit_result(&res_j)
 	testing.expect(t, !strings.contains(string(res_j.bytes), "//"))
@@ -96,7 +99,7 @@ json_edit_group2_flow_comments_reorder_and_json5_style :: proc(t: ^testing.T) {
 		root_h, _ := edit.ensure_root(&ov)
 		testing.expect(t, edit.reorder(&ov, root_h, {2, 0, 1}) == nil)
 
-		res, cerr := json.commit_as(&ov, .Jsonc, {}, alloc)
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		got := string(res.bytes)
@@ -126,7 +129,7 @@ json_edit_group2_flow_comments_reorder_and_json5_style :: proc(t: ^testing.T) {
 		defer json.edit_destroy(&ov)
 		_, _ = edit.set_path(&ov, {tape.Name("c")}, edit.val_int(3))
 
-		res, cerr := json.commit_as(&ov, .Json5, {}, alloc)
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `{a: 'hello', b: 2, c: 3}`)
@@ -145,7 +148,7 @@ json_edit_group2_flow_comments_reorder_and_json5_style :: proc(t: ^testing.T) {
 		nan_bits := u64(0x7FF8_0000_0000_0000)
 		_, _ = edit.set_path(&ov, {tape.Name("x")}, edit.val_float(transmute(f64)nan_bits))
 
-		_, cerr := json.commit_as(&ov, .Json, {reflow = true}, alloc)
+		_, cerr := json.commit(&ov, .Json, {reflow = true}, alloc)
 		ref, is_ref := cerr.(edit.Refusal)
 		testing.expect(t, is_ref)
 		testing.expect_value(t, ref.kind, edit.Refusal_Kind.Unspellable_Value)
@@ -354,7 +357,7 @@ json_edit_foot_comment_replace_dup_reflow_and_splice_doc :: proc(t: ^testing.T) 
 		testing.expect_value(t, string(res.bytes), `{"a": 100, "b": "world", "c": [1, 2]}`)
 	}
 
-	// 4. JSONC reorder fallback to `emit_bracket_reflow` MUST NOT duplicate head/inline `.Comment` splices.
+	// 4. JSONC reorder fallback to `emit_json_reflow` must not duplicate head/inline `.Comment` splices.
 	{
 		src := transmute([]u8)string("{\n  // old head\n  \"a\": {} // old inline\n}\n")
 		doc, err := json.build(src, .Jsonc, {}, alloc)
@@ -452,7 +455,7 @@ json_edit_regressions_trailing_comma_strip_inline_tail_and_comments :: proc(t: ^
 		defer json.edit_destroy(&ov)
 		_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(42))
 		testing.expect(t, e1 == nil)
-		res, cerr := json.commit_as(&ov, .Json, {}, alloc)
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
 		testing.expectf(t, cerr == nil, "comment-strip + container replace failed: %v", cerr)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `{"a": 42, "b": 2}`)
@@ -464,7 +467,7 @@ json_edit_regressions_trailing_comma_strip_inline_tail_and_comments :: proc(t: ^
 		defer json.edit_destroy(&ov2)
 		root_h, _ := edit.ensure_root(&ov2)
 		testing.expect(t, edit.del_member(&ov2, root_h, "a") == nil)
-		res2, cerr2 := json.commit_as(&ov2, .Json, {}, alloc)
+		res2, cerr2 := json.commit(&ov2, .Json, {}, alloc)
 		testing.expectf(t, cerr2 == nil, "comment-strip + container delete failed: %v", cerr2)
 		defer edit.destroy_commit_result(&res2)
 		testing.expect_value(t, string(res2.bytes), `{"b": 2}`)
@@ -482,7 +485,7 @@ json_edit_regressions_trailing_comma_strip_inline_tail_and_comments :: proc(t: ^
 		defer json.edit_destroy(&ov)
 		root_h, _ := edit.ensure_root(&ov)
 		testing.expect(t, edit.del_member(&ov, root_h, "a") == nil)
-		res, cerr := json.commit_as(&ov, .Json, {}, alloc)
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
 		testing.expectf(t, cerr == nil, "comment-strip + boundary whitespace delete failed: %v", cerr)
 		defer edit.destroy_commit_result(&res)
 		testing.expect(t, !strings.contains(string(res.bytes), "/*"))
@@ -725,4 +728,290 @@ json_edit_regressions_trailing_comma_strip_inline_tail_and_comments :: proc(t: ^
 		_, oom_err := json.commit(&ov, .Jsonc, {}, runtime.nil_allocator())
 		testing.expect(t, oom_err != nil)
 	}
+}
+
+
+@(test)
+json_edit_spec_and_target_validation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`{"a": 1}`)
+	doc, err := json.build(src, .Json, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: json.Overlay
+	testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov)
+	_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(2))
+	testing.expect(t, e1 == nil)
+
+	// Out-of-range spec returns Bad_Option{"spec"} without panicking.
+	bad_spec := json.Spec(99)
+	_, serr := json.commit(&ov, bad_spec, {}, alloc)
+	testing.expect_value(t, serr, json.Edit_Error(tape.Bad_Option{"spec"}))
+	_, _, sderr := json.commit_document(&ov, bad_spec, {}, alloc)
+	testing.expect_value(t, sderr, json.Edit_Error(tape.Bad_Option{"spec"}))
+
+	// Non-JSON opts.target returns Bad_Option{"target"}.
+	foreign_fmt := tape.Format{name = "other", id = 200}
+	_, terr := json.commit(&ov, nil, {target = &foreign_fmt}, alloc)
+	testing.expect_value(t, terr, json.Edit_Error(tape.Bad_Option{"target"}))
+	_, _, tderr := json.commit_document(&ov, nil, {target = &foreign_fmt}, alloc)
+	testing.expect_value(t, tderr, json.Edit_Error(tape.Bad_Option{"target"}))
+	_, terr2 := json.commit(&ov, .Json, {target = &foreign_fmt}, alloc)
+	testing.expect_value(t, terr2, json.Edit_Error(tape.Bad_Option{"target"}))
+}
+
+@(test)
+json_edit_forwards_budget_depth_above_default :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Build a document deeper than tape.DEFAULT_DEPTH.
+	DEPTH :: tape.DEFAULT_DEPTH + 64
+	b := strings.builder_make(0, DEPTH * 2 + 16, alloc)
+	defer strings.builder_destroy(&b)
+	for _ in 0 ..< DEPTH - 1 {
+		strings.write_byte(&b, '[')
+	}
+	strings.write_string(&b, `{"x":1}`)
+	for _ in 0 ..< DEPTH - 1 {
+		strings.write_byte(&b, ']')
+	}
+	src := transmute([]u8)strings.to_string(b)
+
+	budget := tape.Budget{depth = DEPTH + 256}
+	doc, berr := json.build(src, .Json, {budget = budget}, alloc)
+	testing.expectf(t, berr == nil, "deep build failed: %v", berr)
+	defer tape.destroy_document(&doc)
+
+	// Locate innermost object node directly and edit both scalar (fast + incremental) and container delta (full validate + full rebuild).
+	inner_obj := tape.Node_Index(DEPTH - 1)
+	testing.expect_value(t, doc.nodes[inner_obj].kind, tape.Kind.Object)
+
+	// 1. Scalar edit -> fast path + incremental splice_document.
+	{
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		xn, xp := tape.member(tape.Reader{doc = &doc}, inner_obj, "x")
+		testing.expect_value(t, xp, tape.Presence.Found)
+		xh, xerr := edit.handle_for_base(&ov, xn)
+		testing.expect(t, xerr == nil)
+		testing.expect(t, edit.set(&ov, xh, edit.val_int(42)) == nil)
+
+		sdoc, res, cerr := json.commit_document(&ov, .Json, {budget = budget}, alloc)
+		testing.expectf(t, cerr == nil, "deep scalar commit_document failed: %v", cerr)
+		defer tape.destroy_document(&sdoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, strings.contains(string(res.bytes), `"x":42`))
+	}
+
+	// 2. Structural insert -> full validate + full rebuild callback must forward opts.budget.
+	{
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		oh, oerr := edit.handle_for_base(&ov, inner_obj)
+		testing.expect(t, oerr == nil)
+		_, merr := edit.set_member(&ov, oh, "y", edit.val_int(99))
+		testing.expect(t, merr == nil)
+
+		sdoc, res, cerr := json.commit_document(&ov, .Json, {budget = budget}, alloc)
+		testing.expectf(t, cerr == nil, "deep structural commit_document failed: %v", cerr)
+		defer tape.destroy_document(&sdoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, strings.contains(string(res.bytes), `"y":99`))
+
+		// Default budget (tape.DEFAULT_DEPTH) still rejects this deep document.
+		_, _, small_err := json.commit_document(&ov, .Json, {}, alloc)
+		exc, is_exc := small_err.(tape.Exceeded)
+		testing.expect(t, is_exc && exc.kind == .Depth)
+	}
+}
+
+@(test)
+json_edit_json5_line_comment_u2028_u2029_terminator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// U+2028 terminates `//` comment before the comma in JSON5: deleting `a` must find and drop the comma after U+2028.
+	{
+		src := transmute([]u8)string("{a: 1 // ls\u2028, b: 2}")
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expectf(t, err == nil, "build U+2028 json5 failed: %v", err)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.del_member(&ov, root_h, "a") == nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "delete across // + U+2028 failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		chk, ck_err := json.build(res.bytes, .Json5, {}, alloc)
+		testing.expectf(t, ck_err == nil, "invalid json5 after delete: %q (%v)", string(res.bytes), ck_err)
+		defer tape.destroy_document(&chk)
+		_, ap := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "a")
+		bn, bp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "b")
+		testing.expect_value(t, ap, tape.Presence.Missing)
+		testing.expect_value(t, bp, tape.Presence.Found)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[bn].lo, chk.nodes[bn].n)), "2")
+	}
+
+	// U+2029 terminates `//` comment before trailing comma: inserting `c` must detect the existing comma after U+2029.
+	{
+		src := transmute([]u8)string("{a: 1 // ps\u2029,}")
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expectf(t, err == nil, "build U+2029 json5 failed: %v", err)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(3))
+		testing.expect(t, e1 == nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "insert across // + U+2029 failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		chk, ck_err := json.build(res.bytes, .Json5, {}, alloc)
+		testing.expectf(t, ck_err == nil, "invalid json5 after insert: %q (%v)", string(res.bytes), ck_err)
+		defer tape.destroy_document(&chk)
+		cn, cp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "c")
+		testing.expect_value(t, cp, tape.Presence.Found)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[cn].lo, chk.nodes[cn].n)), "3")
+	}
+}
+
+@(test)
+json_edit_direct_scalar_fast_path :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`{"n":1,"f":1,"t":1,"i":1,"u":1,"d":1,"s":1,"sq":1}`)
+	doc, err := json.build(src, .Json5, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: json.Overlay
+	testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov)
+	_, _ = edit.set_path(&ov, {tape.Name("n")}, edit.val_null())
+	_, _ = edit.set_path(&ov, {tape.Name("f")}, edit.val_bool(false))
+	_, _ = edit.set_path(&ov, {tape.Name("t")}, edit.val_bool(true))
+	_, _ = edit.set_path(&ov, {tape.Name("i")}, edit.val_int(min(i64)))
+	_, _ = edit.set_path(&ov, {tape.Name("u")}, edit.Edit_Value{kind = .Uint, u = max(u64)})
+	_, _ = edit.set_path(&ov, {tape.Name("d")}, edit.val_float(3.5))
+	_, _ = edit.set_path(&ov, {tape.Name("s")}, edit.val_string("hi \"world\"\n\t\x01"))
+	hsq, _ := edit.set_path(&ov, {tape.Name("sq")}, edit.val_string("it's ok"))
+	testing.expect(t, edit.set_style(&ov, hsq, .Single) == nil)
+
+	res, cerr := json.commit(&ov, .Json5, {}, alloc)
+	testing.expectf(t, cerr == nil, "direct scalar commit failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(
+		t,
+		string(res.bytes),
+		`{"n":null,"f":false,"t":true,"i":-9223372036854775808,"u":18446744073709551615,"d":3.5,"s":"hi \"world\"\n\t\u0001","sq":'it\'s ok'}`,
+	)
+
+	// Non-finite float (+Inf) still refuses cleanly in strict JSON.
+	ov2: json.Overlay
+	testing.expect(t, json.edit_init(&ov2, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov2)
+	_, _ = edit.set_path(&ov2, {tape.Name("d")}, edit.val_float(math.inf_f64(1)))
+	_, ferr := json.commit(&ov2, .Json, {}, alloc)
+	ref, is_ref := ferr.(edit.Refusal)
+	testing.expect(t, is_ref && ref.kind == .Unspellable_Value)
+}
+
+@(test)
+json_edit_large_object_container_delta_and_dups :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. 500 unique keys: insert + delete completes quickly (O(N), not O(N^2)) and preserves all untouched keys.
+	N_KEYS :: 500
+	b := strings.builder_make(0, N_KEYS * 16, alloc)
+	defer strings.builder_destroy(&b)
+	strings.write_byte(&b, '{')
+	for i in 0 ..< N_KEYS {
+		if i > 0 {
+			strings.write_string(&b, ", ")
+		}
+		fmt.sbprintf(&b, `"k%d": %d`, i, i)
+	}
+	strings.write_byte(&b, '}')
+	src := transmute([]u8)strings.to_string(b)
+
+	doc, err := json.build(src, .Json, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: json.Overlay
+	testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov)
+	root_h, _ := edit.ensure_root(&ov)
+	testing.expect(t, edit.del_member(&ov, root_h, "k250") == nil)
+	_, merr := edit.set_member(&ov, root_h, "k_new", edit.val_int(9999))
+	testing.expect(t, merr == nil)
+
+	t0 := time.now()
+	res, cerr := json.commit(&ov, .Json, {}, alloc)
+	elapsed := time.since(t0)
+	testing.expectf(t, cerr == nil, "500-key container delta failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	testing.expectf(t, elapsed < 500 * time.Millisecond, "500-key container delta too slow: %v", elapsed)
+
+	chk, ck_err := json.build(res.bytes, .Json, {}, alloc)
+	testing.expect(t, ck_err == nil)
+	defer tape.destroy_document(&chk)
+	_, p250 := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "k250")
+	n_new, p_new := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "k_new")
+	n_last, p_last := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "k499")
+	testing.expect_value(t, p250, tape.Presence.Missing)
+	testing.expect_value(t, p_new, tape.Presence.Found)
+	testing.expect_value(t, p_last, tape.Presence.Found)
+	testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[n_new].lo, chk.nodes[n_new].n)), "9999")
+	testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[n_last].lo, chk.nodes[n_last].n)), "499")
+
+	// 2. 500-key object WITH a duplicate key (via escape): container delta detects it and refuses without reflow, succeeds with reflow.
+	strings.builder_reset(&b)
+	strings.write_byte(&b, '{')
+	for i in 0 ..< N_KEYS {
+		if i > 0 {
+			strings.write_string(&b, ", ")
+		}
+		fmt.sbprintf(&b, `"k%d": %d`, i, i)
+	}
+	strings.write_string(&b, `, "\u006b0": 777}`)
+	dup_src := transmute([]u8)strings.to_string(b)
+
+	dup_doc, derr := json.build(dup_src, .Json, {}, alloc)
+	testing.expect(t, derr == nil)
+	defer tape.destroy_document(&dup_doc)
+
+	dup_ov: json.Overlay
+	testing.expect(t, json.edit_init(&dup_ov, &dup_doc, alloc) == nil)
+	defer json.edit_destroy(&dup_ov)
+	dup_root, _ := edit.ensure_root(&dup_ov)
+	testing.expect(t, edit.del_member(&dup_ov, dup_root, "k10") == nil)
+
+	_, ref_err := json.commit(&dup_ov, .Json, {}, alloc)
+	ref, is_ref := ref_err.(edit.Refusal)
+	testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "expected Layout_Reflow_Needed, got %v", ref_err)
+
+	ref_res, ok_err := json.commit(&dup_ov, .Json, {reflow = true}, alloc)
+	testing.expectf(t, ok_err == nil, "500-key dup reflow failed: %v", ok_err)
+	defer edit.destroy_commit_result(&ref_res)
+	testing.expect(t, len(ref_res.rewritten) > 0)
+	chk2, ck2_err := json.build(ref_res.bytes, .Json, {}, alloc)
+	testing.expect(t, ck2_err == nil)
+	defer tape.destroy_document(&chk2)
+	n0, p0 := tape.member(tape.Reader{doc = &chk2}, tape.ROOT, "k0")
+	testing.expect_value(t, p0, tape.Presence.Found)
+	testing.expect_value(t, string(tape.span_bytes(&chk2, chk2.nodes[n0].lo, chk2.nodes[n0].n)), "777")
 }

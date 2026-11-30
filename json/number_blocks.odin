@@ -27,12 +27,48 @@ st_number_blocks :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64
 	for floor > 1 && dep - floor < FLOOR_LEVELS && u8(w.stack[floor - 1]) == ']' {
 		floor -= 1
 	}
+	last, stop: [^]u8
+	when ODIN_ARCH == .amd64 {
+		if w.tier == .V3 {
+			last, stop, dep = number_blocks_run_v3(p, end, dep, floor, w, &hs, on)
+		} else {
+			last, stop, dep = number_blocks_run_v2(p, end, dep, floor, w, &hs, on)
+		}
+	} else {
+		last, stop, dep = number_blocks_run(p, end, dep, floor, w, &hs, on)
+	}
+	if stop != nil {
+		return stopped(w, hs, stop)
+	}
+	// No `,`, `[` or `]` follows the last one judged before the block's end, so the walk is at depth `dep` in an array.
+	slot := u64(w.stack[dep - 1] >> 8)
+	if last == nil {
+		return #must_tail st_after(p, end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
+	}
+	if last[0] == '[' {
+		return #must_tail st_open(last[1:], end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
+	}
+	return #must_tail st_after(last[1:] if last[0] == ']' else last, end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
+}
+
+when ODIN_ARCH == .amd64 {
+	@(private = "file", enable_target_feature = kernel.FEATURES[.V2])
+	number_blocks_run_v2 :: #force_no_inline proc "contextless" (p, end: [^]u8, dep, floor: u64, w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> ([^]u8, [^]u8, u64) {
+		return number_blocks_run(p, end, dep, floor, w, hs, on)
+	}
+	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
+	number_blocks_run_v3 :: #force_no_inline proc "contextless" (p, end: [^]u8, dep, floor: u64, w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> ([^]u8, [^]u8, u64) {
+		return number_blocks_run(p, end, dep, floor, w, hs, on)
+	}
+}
+
+@(private = "file")
+number_blocks_run :: #force_inline proc "contextless" (p, end: [^]u8, dep, floor: u64, w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (last, stop: [^]u8, out_dep: u64) #no_bounds_check {
+	dep := dep
 	// The stack's levels from `floor` up to `zeroed` hold arrays. An array passes on the gap slot it opened with, so each
 	// level holds the slot of the one below, and `m` is read back from the level the walk goes on in.
 	zeroed := dep
 	q := p
-	// The last `,`, `[` or `]` of the blocks judged, nil before one is judged.
-	last: [^]u8
 	// The previous block's masks, whose top bits carry into this block's first byte. The byte before `p` is a digit,
 	// whose number the hook was given.
 	pd, pm, pp, pl, po, pc, pk: u64 = 1 << 63, 0, 0, 0, 0, 0, 0
@@ -100,15 +136,15 @@ st_number_blocks :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64
 			t := Block_Tokens{q, after_num & ~num & ~u64(q == p), dot, open | comma, open, close}
 			when !LAX && H == build.Builder {
 				if on == build.builder_hook {
-					block_tokens_builder(w.hooks, w.base, &hs, t, start, dot_at, false)
+					block_tokens_builder(w.hooks, w.base, hs, t, start, dot_at, false)
 				} else if on == build.builder_hook_facts {
-					block_tokens_builder(w.hooks, w.base, &hs, t, start, dot_at, true)
-				} else if stop := block_tokens(w, on, &hs, t, start, dot_at); stop != nil {
-					return stopped(w, hs, stop)
+					block_tokens_builder(w.hooks, w.base, hs, t, start, dot_at, true)
+				} else if s := block_tokens(w, on, hs, t, start, dot_at); s != nil {
+					return nil, s, dep
 				}
 			} else {
-				if stop := block_tokens(w, on, &hs, t, start, dot_at); stop != nil {
-					return stopped(w, hs, stop)
+				if s := block_tokens(w, on, hs, t, start, dot_at); s != nil {
+					return nil, s, dep
 				}
 			}
 			start, dot_at = q[top + 1:], nil
@@ -124,15 +160,7 @@ st_number_blocks :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64
 		pd, pm, pl = next_pd, next_pm, next_pl
 		q = q[64:]
 	}
-	// No `,`, `[` or `]` follows the last one judged before the block's end, so the walk is at depth `dep` in an array.
-	slot := u64(w.stack[dep - 1] >> 8)
-	if last == nil {
-		return #must_tail st_after(p, end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
-	}
-	if last[0] == '[' {
-		return #must_tail st_open(last[1:], end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
-	}
-	return #must_tail st_after(last[1:] if last[0] == ']' else last, end, dep << 1, ind, w, hs.a, hs.b, hs.c, slot, on)
+	return last, nil, dep
 }
 
 // The token masks of a block.

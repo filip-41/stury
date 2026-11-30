@@ -3,15 +3,15 @@ package json
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Walks a text in pieces. Runs the `LAX` walk over one window, tracks each token's place in the grammar and the open
 // containers, and ends at the window's end as at a token. The walk of the next window continues from the place past
 // the last token and reads again from there. A string, number or JSON5 unquoted key that the window cuts short is read
-// on in the next window from where the last stopped, with the spelling its bytes so far gave. So is a run of white
-// space and comments, whose comments wait for the token past it. Any other token is read again whole.
+// on in the next window from where the last stopped, with the spelling its bytes so far gave (`pieces_cut.odin`). So
+// is a run of white space and comments, whose comments wait for the token past it (`pieces_comments.odin`). Any other
+// token is read again whole.
 //
 // Inside a container whose hook answered `Skip`, `Keep`, `Keep_Stubs` or `Rest`, and in the value of a member whose key
 // it answered `Skip` for, the walk continues in the same states and gives each token to no hook, or to the inner hook
@@ -57,32 +57,6 @@ piece_free :: proc(p: ^tape.Pieces) {
 	delete(s.comments)
 	free(s.gaps, hook.piece_lists(p))
 	hook.piece_release(p)
-}
-
-// A token the window ended inside, read up to `on`, which the next window reads on from rather than from its first
-// byte. `on` is 0 for none.
-@(private)
-Cut_Token :: struct {
-	lo, on:   u64,
-	digits:   [2]u64, // a number's integer and fraction digits so far
-	spelling: u16, // the spelling so far
-	part:     u8, // the part of the token `on` is in
-	quote:    u8, // a string's closing quote
-}
-
-// A run of white space and comments the window ended inside, read up to `on`, which the next window reads on from. Its
-// comments wait in `Piece.comments`.
-@(private)
-Cut_Run :: struct {
-	state:   u8, // the state the run is read in, 0 for none
-	part:    u8, // the part of the run `on` is in
-	place:   u8, // the place in the grammar before the run's first comment
-	line:    bool, // a line ends in the run before `on`
-	crossed: bool, // the run crossed the one comma it may hold
-	held:    bool, // the comment `on` is in holds a line end
-	comma:   u32, // with `crossed`, the comments before the comma
-	lo:      u64, // the first byte of the comment `on` is in
-	on:      u64,
 }
 
 // The window of a text in pieces that a walk reads.
@@ -229,17 +203,16 @@ piece_open_grow :: #force_no_inline proc "contextless" (pw: ^Piece_Walk) -> bool
 piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: ^hook.Regs, t: tape.Token, a: hook.Action) -> hook.Action {
 	s := pw.s
 	s.nest_open = 0
-	#partial switch a {
-	case .Skip:
-		s.nest = .Skip
-	case .Rest:
-		s.nest = .Rest
-		w.rested = true
-	case .Keep, .Keep_Stubs:
+	if a == .Keep || a == .Keep_Stubs {
 		when .Keeps in C {
-			s.nest = .Keep if a == .Keep else .Keep_Stubs
+			s.nest = hook.nest_of(a)
 			return piece_keep(w, hs, t, s.nest, true)
 		}
+		return .Next
+	}
+	s.nest = hook.nest_of(a)
+	if a == .Rest {
+		w.rested = true
 	}
 	return .Next
 }
@@ -393,7 +366,8 @@ piece_grow_inner :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, 
 piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
 	s := pw.s
 	if !s.started || s.place == PLACE_ROOT && s.last == 0 && s.cut.on == 0 && s.run.state == 0 {
-		return enter(p, end, indent_start(w), w, w.regs^, GAP_START, on)
+		regs := w.regs^
+		return enter(p, end, indent_start(w), w, regs.a, regs.b, regs.c, GAP_START, on)
 	}
 	when ODIN_DEBUG || ODIN_SANITIZER_FLAGS != {} {
 		if (piece_cut_keep(s.cut) if s.cut.on != 0 else piece_keep_from(s, S)) < pw.from {
@@ -412,7 +386,9 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	if open > w.room && !hook.levels_room(w, open) {
 		return too_deep(w, w.regs^, w.base[s.last:], hook.WALK_NO_MEMORY)
 	}
-	intrinsics.mem_copy_non_overlapping(w.stack, raw_data(s.levels), int(open) * size_of(u32))
+	if open > 0 {
+		intrinsics.mem_copy_non_overlapping(w.stack, raw_data(s.levels), int(open) * size_of(u32))
+	}
 	w.depth = min(w.room, w.limit)
 	when .Levels in C {
 		w.depth = min(w.depth, open + u64(hook.levels_held(w.hooks)) - w.regs.c)
@@ -434,10 +410,15 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 	}
 	if s.place == PLACE_ROOT {
 		// Past the comments before the root value, which the hook was given.
-		return enter_place(PLACE_VALUE, kernel.skip_ws(q, end), end, 0, w, w.regs^, on)
+		regs := w.regs^
+		return enter_place(PLACE_VALUE, skip_white_spec(q, end, S), end, 0, w, regs.a, regs.b, regs.c, on)
 	}
 	d := open << 1 | u64(s.opened[open - 1].object)
-	return enter_place(s.place, q, end, d, w, w.regs^, on)
+	if s.place == PLACE_VALUE {
+		q = skip_white_spec(q, end, S)
+	}
+	regs := w.regs^
+	return enter_place(s.place, q, end, d, w, regs.a, regs.b, regs.c, on)
 }
 
 // Drops the gaps recorded before offset `from`, the first byte of a window, as a gap is matched against the bytes it
@@ -454,227 +435,6 @@ gaps_drop :: proc "contextless" (gaps: ^Gaps, from: u64) {
 	}
 }
 
-// The parts of a token a window cut short, `Cut_Token.part`.
-@(private)
-CUT_STRING :: u8(0)
-@(private)
-CUT_INT :: u8(1) // a number's integer digits
-@(private)
-CUT_FRAC :: u8(2) // its fraction digits
-@(private)
-CUT_EXP :: u8(3) // its exponent digits
-@(private)
-CUT_HEX :: u8(4) // a JSON5 number's hex digits
-@(private)
-CUT_IDENT :: u8(5) // a JSON5 unquoted key
-
-// Records where the string at `p`, which the window's end cut short, is read on from.
-@(private, cold)
-piece_cut_string :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8) {
-	quote := p[0] if S == .Json5 else '"'
-	q, spelling, _ := string_exact_on(S == .Json5, quote, p[1:], end, w.tolerate, tape.SPELLING_ASCII)
-	w.piece[0].s.cut = {lo = at(w, p), on = at(w, q), spelling = spelling, part = CUT_STRING, quote = quote}
-}
-
-// Records where the number token `t`, which the window's end cut short in a run of digits, is read on from. A number
-// cut after its first integer digit or after its point is read again whole, because the next byte decides whether a
-// lone `0` is valid and changes the spelling of a JSON5 `5.`.
-@(private, cold)
-piece_cut_number :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, t: tape.Token) #no_bounds_check {
-	b, k, e := w.base, t.lo, t.lo + u64(t.n)
-	c := Cut_Token{lo = t.lo, on = e}
-	if b[k] == '-' || b[k] == '+' {
-		c.spelling = u16(Number_Spelling.Decimal) if b[k] == '+' else 0
-		k += 1
-	}
-	if b[k] - '0' >= 10 && b[k] != '.' {
-		return
-	}
-	if t.spelling & tape.NUMBER_KIND == u16(Number_Spelling.Hex) {
-		c.spelling, c.part = u16(Number_Spelling.Hex), CUT_HEX
-	} else {
-		run := k
-		for k < e && b[k] - '0' < 10 {
-			k += 1
-		}
-		c.digits[0], c.part = k - run, CUT_INT
-		if k < e && b[k] == '.' {
-			k += 1
-			run = k
-			for k < e && b[k] - '0' < 10 {
-				k += 1
-			}
-			c.digits[1], c.part = k - run, CUT_FRAC
-			if c.digits[0] == 0 || c.digits[1] == 0 {
-				c.spelling = u16(Number_Spelling.Decimal)
-			}
-		}
-		if k < e {
-			c.part = CUT_EXP
-		} else if c.digits[c.part - CUT_INT] < 1 + u64(c.part == CUT_INT) {
-			return
-		}
-	}
-	pw.s.cut = c
-}
-
-// Reads on the token the last window cut short, gives it to the hook once it ends, and continues past it.
-@(private, cold)
-piece_resume :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	s := pw.s
-	c := s.cut
-	s.cut = {}
-	hs := w.regs^
-	open := u64(len(s.opened))
-	object := open > 0 && s.opened[open - 1].object
-	q: [^]u8
-	t: tape.Token
-	kind: tape.Fault_Kind
-	if c.part == CUT_STRING {
-		q, t.spelling, kind = string_exact_on(S == .Json5, c.quote, w.base[c.on:], end, w.tolerate, c.spelling)
-		if kind == .Truncated && pw.more {
-			s.cut, s.cut.on, s.cut.spelling = c, at(w, q), t.spelling
-		}
-		if kind != .None {
-			return fault(w, hs, end if kind == .Truncated else q, kind)
-		}
-		w.tolerated ||= t.spelling & tape.SPELLING_LAX != 0
-		key := object && s.place != PLACE_COLON && s.place != PLACE_VALUE
-		t = {c.lo + 1, u32(at(w, q) - c.lo - 2), .String, .Key if key else .Value, t.spelling | tape.SPELLING_QUOTED}
-	} else if c.part == CUT_IDENT {
-		when S == .Json5 {
-			esc: bool
-			q, esc, kind = ident5_on(w.base[c.lo:], w.base[c.on:], end, c.spelling != 0)
-			if q >= end && pw.more && (kind == .None || kind == .Truncated) {
-				from := at(w, end) if kind == .None else piece_ident_cut(w, c.on, end)
-				s.cut, s.cut.on, s.cut.spelling, kind = c, from, tape.SPELLING_DECODE if esc else 0, .Truncated
-			}
-			if kind != .None {
-				return fault(w, hs, end if kind == .Truncated else q, kind)
-			}
-			t = {c.lo, u32(at(w, q) - c.lo), .String, .Key, tape.SPELLING_DECODE if esc else 0}
-		}
-	} else {
-		if q, t.spelling, kind = piece_number_on(w, pw, c, end); kind != .None {
-			return fault(w, hs, q, kind)
-		}
-		t = {c.lo, u32(at(w, q) - c.lo), .Number, .Value, t.spelling}
-	}
-	if too_wide(w.base[c.lo:], q) {
-		return fault(w, hs, w.base[c.lo:], .Too_Wide)
-	}
-	for {
-		a := emit_token(w, on, &hs, t)
-		if a == .Stop {
-			return stopped(w, hs, q)
-		}
-		if !grows(C, a) {
-			break
-		}
-		if !grow_room(w, &hs) {
-			return stopped(w, hs, w.base[c.lo:])
-		}
-	}
-	if open == 0 {
-		return done(w, hs, q)
-	}
-	return enter_place(PLACE_COLON if t.role == .Key else PLACE_AFTER, q, end, open << 1 | u64(object), w, hs, on)
-}
-
-// Returns the end of number `c` and its spelling, read on from its digits at `c.on`, or the fault. A number that the
-// window's end cuts short again is kept for the next window and answers `Truncated`, so each window after one that cut
-// a number reads on from bytes past the last window's. Past its run of digits, the grammar reads on from the run's last
-// digit, which gives the same spelling as the whole run would.
-@(private)
-piece_number_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, c: Cut_Token, end: [^]u8) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) #no_bounds_check {
-	c := c
-	p := w.base[c.on:]
-	q = spell.hex_digit_end(p, end) if c.part == CUT_HEX else spell.digit_end(p, end)
-	if c.part == CUT_INT || c.part == CUT_FRAC {
-		c.digits[c.part - CUT_INT] += u64(intrinsics.ptr_sub(q, p))
-	}
-	if q >= end && pw.more {
-		pw.s.cut, pw.s.cut.on = c, at(w, q)
-		return end, 0, .Truncated
-	}
-	k := c.spelling & tape.NUMBER_KIND
-	flags := tape.NUMBER_EXP if c.part == CUT_EXP else 0
-	if q < end && (c.part == CUT_INT && (q[0] == '.' || q[0] | 0x20 == 'e') || c.part == CUT_FRAC && q[0] | 0x20 == 'e') {
-		run := q
-		tail: u16
-		when S == .Json5 {
-			q, tail, kind = number5(run[-1:], end)
-		} else {
-			wide: u64
-			q, wide, kind = tape.number_scan(run[-1:], end, true, S == .Json5)
-			tail = u16(wide)
-		}
-		if kind == .Truncated && pw.more {
-			pw.s.cut, pw.s.cut.on = c, at(w, run)
-		}
-		if kind != .None {
-			return
-		}
-		_, frac := tape.number_digits(tail)
-		if c.part == CUT_INT {
-			c.digits[1] = u64(frac)
-		}
-		k = max(k, tail & tape.NUMBER_KIND)
-		if q >= end && pw.more {
-			// A point with no digit after it reads on from the point, because a digit after it changes the spelling.
-			at_run := tail & tape.NUMBER_EXP == 0 && frac == 0
-			if !at_run {
-				c.part, c.spelling = CUT_EXP if tail & tape.NUMBER_EXP != 0 else CUT_FRAC, k
-			}
-			pw.s.cut, pw.s.cut.on = c, at(w, run if at_run else q)
-			return end, 0, .Truncated
-		}
-		flags |= tail & (tape.NUMBER_EXP | tape.NUMBER_POINT)
-	}
-	when H == hook.No_Hooks || .Unspelled in C {
-		if k == u16(Number_Spelling.Json) {
-			return q, 0, .None
-		}
-	}
-	return q, tape.number_spelling(k, c.digits[0], c.digits[1]) | flags, .None
-}
-
-// Records where the unquoted key at `p`, whose escape or UTF-8 sequence the window's end cut short, is read on from.
-// A key whose first character is cut is not recorded, because that character may be white space, which the walk of the
-// next window reads from the last token.
-@(private, cold)
-piece_cut_ident :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8) {
-	lo := at(w, p)
-	on := piece_ident_cut(w, lo, end)
-	if on == lo {
-		return
-	}
-	_, esc, _ := ident5_on(p, p, end, false)
-	w.piece[0].s.cut = {lo = lo, on = on, spelling = tape.SPELLING_DECODE if esc else 0, part = CUT_IDENT}
-}
-
-// The offset of the first byte of the `\u` escape or UTF-8 sequence that the window's `end` cuts in an identifier read
-// on from `on`. It is the last `\` or lead byte, since a hex digit or continuation byte is neither.
-@(private)
-piece_ident_cut :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), on: u64, end: [^]u8) -> u64 #no_bounds_check {
-	e := at(w, end)
-	for k := e; k > on && k + 6 > e; k -= 1 {
-		if w.base[k - 1] == '\\' || w.base[k - 1] >= 0xc0 {
-			return k - 1
-		}
-	}
-	return on
-}
-
-// The lowest offset that a read past a window ending inside token `c` needs of the token: the bytes from where it reads
-// on, and for a number also the digit before, which the grammar reads on from. An unquoted key also needs the byte
-// before, because the key may end where the next window starts, and that window's read then needs the byte before the
-// key's end.
-@(private)
-piece_cut_keep :: proc "contextless" (c: Cut_Token) -> u64 {
-	return c.on - u64(c.part != CUT_STRING)
-}
-
 // Moves the walk's room check to the room of the inner hook a kept container's tokens go to.
 @(private)
 piece_keep_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
@@ -686,260 +446,44 @@ piece_keep_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
 	}
 }
 
-// Enters the walk at `place` of container `d` at `p`. A separate call whose frame has no base pointer, as `enter` has
-// in a sanitizer build.
+// Enters the walk at `place` of container `d` at `p`.
 @(private)
-enter_place :: #force_no_inline proc "contextless" (place: u8, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+enter_place :: #force_no_inline proc "contextless" (place: u8, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	ind := indent_start(w)
-	switch place {
-	case PLACE_OPEN:   return st_open(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	case PLACE_COLON:  return st_colon(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	case PLACE_VALUE:  return st_value(skip_white_spec(p, end, S), end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	case PLACE_MEMBER: return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	}
-	return st_after(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-}
-
-// Handles the bytes after the root value ending at `p`, in a window that more bytes may follow. A run of comments is
-// held back, because only the last window ends the foot. Anything else is a fault.
-@(private, cold)
-piece_tail :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, q, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	hs := w.regs^
-	when S != .Json {
-		if opens_run(q, end, S) || piece_short(w, q, end, .Bad_Char) == .Truncated {
-			return piece_hold_run(w, hs, p, RUN_FOOT, end, on)
-		}
-	}
-	return fault(w, hs, q, .Bad_Char, .Trailing)
-}
-
-// The states a run of white space and comments is read in, `Cut_Run.state`: before a value, before a key, before
-// a key's colon, past a value (a comma may lie in the run), and past the root value.
-@(private)
-RUN_VALUE :: u8(1)
-@(private)
-RUN_KEY :: u8(2)
-@(private)
-RUN_COLON :: u8(3)
-@(private)
-RUN_AFTER :: u8(4)
-@(private)
-RUN_FOOT :: u8(5)
-
-// The parts of a run that `Cut_Run.on` can be in: between its comments, in a `//` comment or in a `/* */` comment.
-@(private)
-RUN_GAP :: u8(0)
-@(private)
-RUN_LINE :: u8(1)
-@(private)
-RUN_BLOCK :: u8(2)
-
-// Holds back the run of white space and comments that the window's end cuts short, read in state `run` from `p`. In
-// `RUN_AFTER` and `RUN_FOOT`, `p` is the end of the value, whose line a comment may share. Otherwise `p` is the run's
-// first byte.
-@(private, cold)
-piece_hold_run :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, p: [^]u8, run: u8, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	pw := w.piece[0]
-	s := pw.s
-	r := &s.run
-	open := len(s.opened)
-	object := open > 0 && s.opened[open - 1].object
-	r.state, r.part, r.lo, r.on = run, RUN_GAP, 0, at(w, p)
-	r.line, r.crossed, r.held, r.comma = run < RUN_AFTER, false, false, 0
-	// The place past a key's colon, as a comment after the colon sets it.
-	r.place = PLACE_VALUE if run == RUN_VALUE && object else s.place
-	return piece_run(w, pw, hs, end, on)
-}
-
-// Reads on the run of white space and comments `s.run` from where it stopped, reading each byte once, as `comment_run`
-// does. Keeps each comment for the hook with what its role needs: whether a line ended before it in the run, and
-// whether the run's comma did. When the window ends and more bytes may follow, it holds the run back again. Past the
-// run it gives the hook the comments, with their roles as `emit_comments` gives them, and continues from the token
-// there.
-@(private, cold)
-piece_run :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: hook.Regs, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
-	s := pw.s
-	r := &s.run
-	w.gap_lo = GAP_UNLEARNABLE
-	q := w.base[r.on:]
-	for {
-		if r.part != RUN_GAP {
-			body := q
-			nl: bool
-			kind: tape.Fault_Kind
-			if r.part == RUN_BLOCK {
-				q, nl, kind = comment_body(q, end, true, S)
-			} else {
-				q, nl, kind = comment_body(q, end, false, S)
+	when .Address in ODIN_SANITIZER_FLAGS {
+		fn: State_Entry
+		switch place {
+		case PLACE_OPEN:
+			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+				return st_open(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
 			}
-			r.held ||= nl
-			// A `//` comment that the window's end ends may continue in the next window.
-			if pw.more && (kind == .Truncated || kind == .None && q >= end && r.part == RUN_LINE) {
-				r.on = piece_comment_on(w, body, end, r.part == RUN_BLOCK)
-				return piece_run_held(w, pw, hs, end)
+		case PLACE_COLON:
+			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+				return st_colon(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
 			}
-			if kind != .None {
-				return fault(w, hs, q, kind)
+		case PLACE_VALUE:
+			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+				return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
 			}
-			c := w.base[r.lo:]
-			if too_wide(c, q) {
-				return fault(w, hs, c, .Too_Wide)
+		case PLACE_MEMBER:
+			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+				return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
 			}
-			when H != hook.No_Hooks {
-				if !piece_passes(w) {
-					role := tape.Role.Comment if r.line else .Comment_Inline
-					spelling := BLOCK_COMMENT if r.part == RUN_BLOCK else LINE_COMMENT
-					t := tape.Token{r.lo, u32(intrinsics.ptr_sub(q, c)), .Plain, role, spelling}
-					context = pw.ctx^
-					if _, err := append(&s.comments, t); err != nil {
-						pw.refused = true
-						return stopped(w, hs, q)
-					}
-				}
-			}
-			r.line ||= r.held
-			r.part, r.held = RUN_GAP, false
-		}
-		g := q
-		q = kernel.skip_ws(q, end)
-		for x := g; !r.line && x < q; x = x[1:] {
-			r.line = x[0] == '\n' || x[0] == '\r'
-		}
-		if q >= end {
-			if pw.more {
-				r.on = at(w, q)
-				return piece_run_held(w, pw, hs, end)
-			}
-			break
-		}
-		when S == .Json5 {
-			if n := ws5_len(q, end); n > 0 {
-				r.line ||= line_end(q, end, S)
-				q = q[n:]
-				continue
+		case:
+			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+				return st_after(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
 			}
 		}
-		if piece_short(w, q, end, .Bad_Char) == .Truncated {
-			r.on = at(w, q)
-			return piece_run_held(w, pw, hs, end)
+		return call_state(fn, p, end, d, ind, w, s0, s1, s2, GAP_OFF)
+	} else {
+		switch place {
+		case PLACE_OPEN:   return st_open(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
+		case PLACE_COLON:  return st_colon(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
+		case PLACE_VALUE:  return st_value(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
+		case PLACE_MEMBER: return st_member_ws(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
 		}
-		when S != .Json {
-			if q[0] == '/' {
-				if intrinsics.ptr_sub(end, q) < 2 || q[1] != '/' && q[1] != '*' {
-					return fault(w, hs, q, .Bad_Char, run_stray(S, r.state))
-				}
-				r.part, r.lo = RUN_BLOCK if q[1] == '*' else RUN_LINE, at(w, q)
-				q = q[2:]
-				continue
-			}
-		}
-		if r.state == RUN_AFTER && !r.crossed && q[0] == ',' {
-			r.crossed, r.comma = true, u32(len(s.comments))
-			q = q[1:]
-			continue
-		}
-		break
+		return st_after(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
 	}
-	return piece_run_end(w, pw, hs, q, end, on)
-}
-
-// The offset from which a comment body or run of white space read from `body` is read on after a window that ended at
-// `end`. It is the final `*` of the window, which may close a `/* */` comment, or the first byte of the UTF-8 character
-// the window may cut, or else `end`.
-@(private)
-piece_comment_on :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), body, end: [^]u8, star: bool) -> u64 #no_bounds_check {
-	if star && end > body && end[-1] == '*' {
-		return at(w, end) - 1
-	}
-	for k := end; k > body && intrinsics.ptr_sub(end, k) < 4; k = k[-1:] {
-		if k[-1] >= 0xc0 {
-			return at(w, k) - 1
-		}
-		if k[-1] < 0x80 {
-			break
-		}
-	}
-	return at(w, end)
-}
-
-// The result of a walk of a window that ends inside run `s.run`, which is held back for the next window. A run past
-// the root value ends the walk past it, and any other run gives the fault `Truncated`.
-@(private)
-piece_run_held :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: hook.Regs, end: [^]u8) -> hook.Walk_Result {
-	if pw.s.run.state == RUN_FOOT {
-		pw.foot = true
-		return done(w, hs, w.base[pw.s.last:])
-	}
-	return fault(w, hs, end, .Truncated)
-}
-
-// Gives the hook the comments of run `s.run`, which ends at `q`, and continues from the token there in the run's state.
-// The place past each comment is set as `piece_fact` sets it, and the place past the run is the place before its token.
-@(private)
-piece_run_end :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, hs: hook.Regs, q, end: [^]u8, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
-	s := pw.s
-	r := &s.run
-	hs := hs
-	state, crossed, root := r.state, r.crossed, s.last
-	r.state = 0
-	if state == RUN_FOOT && q < end {
-		return fault(w, hs, q, .Bad_Char, .Trailing)
-	}
-	open := u64(len(s.opened))
-	object := open > 0 && s.opened[open - 1].object
-	d := open << 1 | u64(object)
-	when H != hook.No_Hooks {
-		rest := tape.Role.Comment
-		switch state {
-		case RUN_VALUE: rest = .Comment_Foot if !object && open > 0 && q < end && q[0] == ']' else .Comment
-		case RUN_KEY:   rest = .Comment_Foot if q < end && q[0] == '}' else .Comment
-		case RUN_AFTER: rest = .Comment if crossed && q < end && q[0] != ']' | u8(object) << 5 else .Comment_Foot
-		case RUN_FOOT:  rest = .Comment_Foot
-		}
-		for t, i in s.comments {
-			t := t
-			if t.role != .Comment_Inline {
-				t.role = rest
-			}
-			s.place, s.last = PLACE_MEMBER if crossed && u32(i) >= r.comma else r.place, t.lo
-			if emit_token(w, on, &hs, t) == .Stop {
-				clear(&s.comments)
-				return stopped(w, hs, w.base[t.lo + u64(t.n):])
-			}
-		}
-		clear(&s.comments)
-	}
-	if state == RUN_FOOT {
-		pw.foot = true
-		return done(w, hs, w.base[root:])
-	}
-	s.place, s.last = PLACE_MEMBER if crossed else r.place, at(w, q)
-	return enter_run(state, crossed, q, end, d, w, hs, on)
-}
-
-// Enters the walk at the token `p` past a run of comments read in state `run`, in container `d`. `crossed` is whether
-// the run held its comma. A separate call whose frame has no base pointer, as `enter` has in a sanitizer build.
-@(private)
-enter_run :: #force_no_inline proc "contextless" (run: u8, crossed: bool, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	ind := indent_start(w)
-	switch run {
-	case RUN_VALUE: return st_value(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	case RUN_KEY:   return st_key(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	case RUN_COLON: return st_colon(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	}
-	if crossed {
-		return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-	}
-	return st_after_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
-}
-
-// The offset of the first byte of the comments that run `s.run` holds back, which a hook that reads a comment's bytes
-// needs in the window that gives it the comment. `max(u64)` when the run holds none.
-@(private)
-piece_run_facts :: proc "contextless" (s: ^Piece) -> u64 {
-	r := &s.run
-	if r.state == 0 { return max(u64) }
-	return s.comments[0].lo if len(s.comments) > 0 else r.lo if r.part != RUN_GAP else max(u64)
 }
 
 // The result of a walk of a window that ended as `r`. When more bytes may follow the window and the walk ended inside
@@ -967,7 +511,9 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 	if resize(&s.levels, open) != nil {
 		return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
 	}
-	intrinsics.mem_copy_non_overlapping(raw_data(s.levels), w.stack, open * size_of(u32))
+	if open > 0 {
+		intrinsics.mem_copy_non_overlapping(raw_data(s.levels), w.stack, open * size_of(u32))
+	}
 	if GAPS {
 		if s.gaps == nil {
 			gaps, err := new(Gaps, s.opened.allocator)

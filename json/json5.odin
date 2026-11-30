@@ -292,7 +292,7 @@ st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64,
 	ok: bool
 	stop := w.resume
 	if stop == nil {
-		q, stop, ok, _ = string_lean(p, end, '\'')
+		q, stop, ok, _ = string_lean(p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '\'')
 	}
 	spelling := tape.SPELLING_ASCII
 	// The block readers take only JSON's escapes, so a first escape of JSON5's alone goes to `string_exact`.

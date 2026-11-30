@@ -1,5 +1,7 @@
 package json_tests
 
+import "base:runtime"
+import "core:io"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
@@ -313,7 +315,7 @@ perf4_write_rows_deep_nesting_past_stack_limit :: proc(t: ^testing.T) {
 }
 
 // Exercises `doc_span` / `doc_span_held` on `.Held` windowed documents (`records_scan` over pieces), JSON5
-// non-finite numbers in `put_number`, ASCII/astral escapes in `put_ascii`, and comment fallbacks in
+// non-finite numbers in `put_number`, ASCII/astral escapes in `put_string`, and comment fallbacks in
 // `inline_comments` / `put_comment`.
 @(test)
 perf4_write_held_span_ascii_and_comments :: proc(t: ^testing.T) {
@@ -417,4 +419,126 @@ perf4_write_dense_bypass_and_refusals :: proc(t: ^testing.T) {
 	defer delete(cout)
 	cref, is_cref := cwerr.(write.Refused)
 	testing.expectf(t, is_cref && cref.why == .Partial, "expected Partial refusal on .Cut doc, got %v", cwerr)
+}
+
+// Exercises `write.room` returning `nil` (via a short-returning resize allocator) across `write_dense`, `write_rows`,
+// `write_tree`, `put_ascii_text`, `put_json5_as_json`, `put_ascii_comment`, and `json.token` single-pass UTF-8 rollback.
+@(test)
+write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Short-resize OOM on `write_dense`, `write_rows`, `write_tree` (sort_keys), `ascii`, and JSON5->JSON.
+	// Emoji-heavy strings expand 3x under `ascii = true` and `indent = 64` exceeds `size_hint`, forcing `write.Out`
+	// to resize and drop `out.buf` to `nil` via `Short_Alloc`.
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `{"items":[`)
+	for i in 0 ..< 400 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		strings.write_string(&sb, `{"k":"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀","n":123,"b":true,"f":false,"z":null}`)
+	}
+	strings.write_string(&sb, `]}`)
+	src := transmute([]u8)strings.to_string(sb)
+
+	doc, berr := json.build(src, .Json)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	// Helper allocator: lets initial `out_start` and small auxiliary arrays succeed, then short-resizes `write.Out` grows.
+	Short_Alloc :: struct {
+		backing: runtime.Allocator,
+		resizes: int,
+	}
+	short_alloc :: proc(s: ^Short_Alloc) -> runtime.Allocator {
+		return {
+			data = s,
+			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+				s := (^Short_Alloc)(data)
+				if (mode == .Resize || mode == .Resize_Non_Zeroed) && old_size >= write.ROOM_MAX {
+					s.resizes += 1
+					if old_memory != nil {
+						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
+					}
+					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
+				}
+				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+			},
+		}
+	}
+
+	// `write_rows` + `write_tree` (`sort_keys`, `ascii`, deep `indent = 64`).
+	for opts in ([?]json.Write_Options{
+		{ascii = true},
+		{indent = 64},
+		{indent = 64, ascii = true},
+		{sort_keys = true, ascii = true},
+		{sort_keys = true, indent = 64},
+	}) {
+		sa := Short_Alloc{backing = context.allocator}
+		out, _, werr := json.write(&doc, .Json, opts, short_alloc(&sa))
+		defer delete(out)
+		ae, is_ae := werr.(runtime.Allocator_Error)
+		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize opts=%v: %v (resizes=%d)", opts, werr, sa.resizes)
+	}
+
+	// `write_dense` with a failing sink after first flush (triggers early `out.err != nil` break).
+	fail_sink := io.Writer{
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+	_, derr := json.write_to(fail_sink, &doc, .Json, {})
+	ioe, is_ioe := derr.(io.Error)
+	testing.expectf(t, is_ioe && ioe == .EOF, "write_dense failing sink: %v", derr)
+
+	// JSON5 -> JSON (`put_json5_as_json`) + JSONC ascii comments (`put_ascii_comment`).
+	sb5: strings.Builder
+	strings.builder_init(&sb5)
+	defer strings.builder_destroy(&sb5)
+	strings.write_string(&sb5, "/* ")
+	for _ in 0 ..< 1200 {
+		strings.write_string(&sb5, "😀")
+	}
+	strings.write_string(&sb5, " */\n[")
+	for i in 0 ..< 400 {
+		if i > 0 {
+			strings.write_byte(&sb5, ',')
+		}
+		strings.write_string(&sb5, `'😀😀😀😀😀😀😀😀\v\x41"q"'`)
+	}
+	strings.write_byte(&sb5, ']')
+	doc5, b5err := json.build(transmute([]u8)strings.to_string(sb5), .Json5)
+	defer tape.destroy(&doc5)
+	testing.expect_value(t, b5err, nil)
+	for spec in ([?]json.Spec{.Json, .Jsonc}) {
+		sa := Short_Alloc{backing = context.allocator}
+		out5, _, w5err := json.write(&doc5, spec, {ascii = true}, short_alloc(&sa))
+		defer delete(out5)
+		ae, is_ae := w5err.(runtime.Allocator_Error)
+		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "json5->%v short-resize: %v (resizes=%d)", spec, w5err, sa.resizes)
+	}
+
+	// 2. `json.token` single-pass UTF-8 validation rolls back cleanly on invalid UTF-8 and accepts next valid token.
+	w: json.Writer
+	testing.expect_value(t, json.writer_start(&w, {}), nil)
+	testing.expect_value(t, json.token(&w, .Object), nil)
+	testing.expect_value(t, json.token(&w, .Key, "ok"), nil)
+	prefix_a := strings.repeat("a", 40)
+	defer delete(prefix_a)
+	bad_tail := [2]u8{0xFF, 0xFE}
+	bad_long := strings.concatenate({prefix_a, string(bad_tail[:])})
+	defer delete(bad_long)
+	ref_err := json.token(&w, .String, bad_long)
+	ref, is_ref := ref_err.(write.Refused)
+	testing.expectf(t, is_ref && ref.why == .No_Spelling, "token bad utf8: %v", ref_err)
+	// Writer must remain valid and accept the replacement value with zero leaked bytes from the refused token.
+	testing.expect_value(t, json.token(&w, .String, "good"), nil)
+	testing.expect_value(t, json.token(&w, .Close), nil)
+	tok_text, end_err := json.writer_end(&w)
+	defer delete(tok_text)
+	testing.expect_value(t, end_err, nil)
+	testing.expect_value(t, string(tok_text), `{"ok":"good"}`)
 }

@@ -44,8 +44,26 @@ dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Op
 	return dump_tokens_raw(&m.plan, m.judging, rawptr(v), tt, opts, sink, allocator)
 }
 
+// Streams tokens of `v` (described by `mv`) directly into `take(tok_ctx, kind, text)` with no intermediate `Token_Tape`.
+@(require_results)
+dump_to_tokens_raw :: proc(
+	mv: Model_View, v: rawptr, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator,
+	tok_ctx: ^$W, $take: proc(w: ^W, kind: write.Token_Kind, text: string) -> write.Error,
+) -> Error {
+	if mv.plan == nil || v == nil || len(mv.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "value"}} }
+	return dump_emit_raw(mv.plan, mv.judging, v, opts, sink, allocator, tok_ctx, take)
+}
+
 @(private, require_results)
 dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^write.Token_Tape, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator) -> Error {
+	return dump_emit_raw(plan, judging, v, opts, sink, allocator, tt, write.token_tape_take)
+}
+
+@(private, require_results)
+dump_emit_raw :: proc(
+	plan: ^Type_Plan, judging: ^Applied, v: rawptr, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator,
+	tok_ctx: ^$W, $take: proc(w: ^W, kind: write.Token_Kind, text: string) -> write.Error,
+) -> Error {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 16 * 1024); defer mem.dynamic_arena_destroy(&arena)
 	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---
@@ -55,7 +73,7 @@ dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^wri
 	mem.dynamic_arena_init(&omit_state.defaults, scr, scr, block_size = 1024); defer mem.dynamic_arena_destroy(&omit_state.defaults)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
 	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr) or_return }
-	return emit_node(plan, tt, plan.root, v, &omit_hook, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	return emit_node_to(plan, tok_ctx, take, plan.root, v, &omit_hook, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
 }
 
 @(require_results)

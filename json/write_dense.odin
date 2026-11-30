@@ -31,12 +31,15 @@ DENSE_SEGMENT :: 2048
 DENSE_PROBE_GAP :: 64
 
 // How `dense_run` reads a block: `Escapes` takes the quotes no backslash escapes, `Plain` every quote, stopping before
-// the first block that holds a backslash, and `Blind` none, stopping before the first block that holds a space.
+// the first block that holds a backslash, `Blind` none, stopping before the first block that holds a space, `Sample`
+// counts dropped blanks without storing bytes, and `State` updates string/escape carry state without storing bytes.
 @(private)
 Dense_Mode :: enum {
 	Escapes,
 	Plain,
 	Blind,
+	Sample,
+	State,
 }
 
 // What a block carries to the next: whether the block ended inside a string, as all ones or zero, and whether it ended
@@ -73,59 +76,74 @@ dense_sample :: proc "contextless" (src: []u8) -> bool {
 	if len(src) <= DENSE_SEGMENT {
 		return true
 	}
-	scratch: [DENSE_SEGMENT + 64]u8 = ---
 	state: Dense_State
-	kept, _, _ := dense_run_tier(kernel.tier(), raw_data(scratch[:]), src, 0, DENSE_SEGMENT, &state, .Escapes)
-	return (DENSE_SEGMENT - kept) * 16 < DENSE_SEGMENT
+	dropped, _, _ := dense_run_tier(kernel.tier(), nil, src, 0, DENSE_SEGMENT, &state, .Sample)
+	return dropped * 16 < DENSE_SEGMENT
 }
 
 // Stores the blocks of `src` from `lo` to `hi` without their blanks outside strings, at `out`, which has room for `hi -
-// lo + 64` bytes. Returns the count of bytes stored, where the run stopped and the backslashes it met. `hi` is a whole
-// number of blocks past `lo`, or `len(src)`, where the last block is the source's tail, padded with zeros that fall
-// after the value and so are dropped. A block's string mask comes from its quotes that no backslash escapes. Inside a
-// string a byte below 0x21 can only be a space, which the mask keeps. `Blind` reads no string mask and leaves `s` as it
-// was: a block with no space drops every byte below 0x21, since only a space can be inside a string, and so its string
-// state is owed to whoever runs the next block with a space.
+// lo + 64` bytes. Returns the count of bytes stored (or dropped blanks under `.Sample`), where the run stopped and the
+// backslashes it met. `hi` is a whole number of blocks past `lo`, or `len(src)`, where the last block is the source's
+// tail, padded with zeros that fall after the value and so are dropped. A block's string mask comes from its quotes
+// that no backslash escapes. Inside a string a byte below 0x21 can only be a space, which the mask keeps. `Blind` reads
+// no string mask and leaves `s` as it was: a block with no space drops every byte below 0x21, since only a space can be
+// inside a string, and so its string state is owed to whoever runs the next block with a space.
 @(private)
 dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $MODE: Dense_Mode) -> (w, i: int, escapes: u64) #no_bounds_check {
 	in_string, odd := s.in_string, s.odd
 	for i = lo; i < hi; i += 64 {
 		b := kernel.load_block(src, i)
-		drop: u64
-		when MODE == .Blind {
-			// A block with no blank, nearly every block of a dense text, is stored with one test and no mask: a space is
-			// a blank.
-			blank := kernel.below(b, ' ' + 1)
-			if !kernel.any_lane(blank) {
-				intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
-				w += 64
-				continue
-			}
-			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, ' '), blank})
-			if m[0] != 0 {
-				break
-			}
-			drop = m[1]
-		} else {
-			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+		when MODE == .State {
+			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
 			escapes |= m[1]
-			when MODE == .Plain {
-				if escapes != 0 {
-					break
-				}
-				quotes := m[0]
-			} else {
-				quotes := m[0] &~ kernel.escaped(m[1], &odd)
-			}
+			quotes := m[0] &~ kernel.escaped(m[1], &odd)
 			inside := kernel.prefix_xor(T, quotes) ~ in_string
 			in_string = u64(i64(inside) >> 63)
-			drop = m[2] &~ inside
-		}
-		if drop == 0 {
-			intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
-			w += 64
+			continue
+		} else when MODE == .Sample {
+			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+			quotes := m[0] &~ kernel.escaped(m[1], &odd)
+			inside := kernel.prefix_xor(T, quotes) ~ in_string
+			in_string = u64(i64(inside) >> 63)
+			w += int(intrinsics.count_ones(m[2] &~ inside))
+			continue
 		} else {
-			w += kernel.compress(b, ~drop, out[w:])
+			drop: u64
+			when MODE == .Blind {
+				// A block with no blank, nearly every block of a dense text, is stored with one test and no mask: a space is
+				// a blank.
+				blank := kernel.below(b, ' ' + 1)
+				if !kernel.any_lane(blank) {
+					intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
+					w += 64
+					continue
+				}
+				m := kernel.pack_n([2]kernel.Block{kernel.eq(b, ' '), blank})
+				if m[0] != 0 {
+					break
+				}
+				drop = m[1]
+			} else {
+				m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+				escapes |= m[1]
+				when MODE == .Plain {
+					if escapes != 0 {
+						break
+					}
+					quotes := m[0]
+				} else {
+					quotes := m[0] &~ kernel.escaped(m[1], &odd)
+				}
+				inside := kernel.prefix_xor(T, quotes) ~ in_string
+				in_string = u64(i64(inside) >> 63)
+				drop = m[2] &~ inside
+			}
+			if drop == 0 {
+				intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
+				w += 64
+			} else {
+				w += kernel.compress(b, ~drop, out[w:])
+			}
 		}
 	}
 	when MODE != .Blind {
@@ -178,8 +196,14 @@ write_dense :: proc(out: ^write.Out, src: []u8) #no_bounds_check {
 	// Whether a block with a backslash was read, after which every block takes the escape mask.
 	escaped := false
 	for i < len(src) {
+		if out.err != nil {
+			break
+		}
 		hi := min(i + DENSE_SEGMENT, len(src))
 		at := write.room(out, hi - i + 64)
+		if at == nil || out.err != nil {
+			break
+		}
 		w := 0
 		if gap > 0 {
 			gap -= 1
@@ -188,9 +212,8 @@ write_dense :: proc(out: ^write.Out, src: []u8) #no_bounds_check {
 			gap = DENSE_PROBE_GAP if i < hi else 0
 		}
 		if i < hi {
-			scratch: [DENSE_SEGMENT + 64]u8 = ---
-			for ; owed < i; owed += DENSE_SEGMENT {
-				_, _, e := dense_run_tier(tier, raw_data(scratch[:]), src, owed, min(owed + DENSE_SEGMENT, i), &state, .Escapes)
+			if owed < i {
+				_, _, e := dense_run_tier(tier, nil, src, owed, i, &state, .State)
 				escaped ||= e != 0
 			}
 			if !escaped {

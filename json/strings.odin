@@ -404,12 +404,16 @@ BLOCK_RETRY :: 64
 @(private, require_results)
 string_exact_in :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) {
 	q, spelling, kind = string_exact(S == .Json5, p, end, w.tolerate)
-	w.tolerated ||= spelling & tape.SPELLING_LAX != 0
-	when LAX {
-		if kind == .Truncated && piece_more(w) {
-			piece_cut_string(w, p, end)
+	if kind == .Truncated {
+		when LAX {
+			if piece_more(w) {
+				quote := p[0] if S == .Json5 else '"'
+				w.piece[0].s.cut = {lo = at(w, p), on = at(w, q), spelling = spelling, part = CUT_STRING, quote = quote}
+			}
 		}
+		return end, 0, .Truncated
 	}
+	w.tolerated ||= spelling & tape.SPELLING_LAX != 0
 	return
 }
 
@@ -557,14 +561,14 @@ when !NO_SIMD {
 			bs = bs[64:]
 		}
 	}
+}
 
-	// The length of the escape at the backslash `e` that the block reader accepts, a one-letter escape, a `\u` escape
-	// outside the surrogates or a surrogate pair, and 0 for any other.
-	@(private = "file", require_results)
-	escape_len :: #force_inline proc "contextless" (e, end: [^]u8) -> u64 {
-		_, n := spell.string_escape(e, intrinsics.ptr_sub(end, e))
-		return u64(n)
-	}
+// The length of the escape at the backslash `e` that the block reader accepts, a one-letter escape, a `\u` escape
+// outside the surrogates or a surrogate pair, and 0 for any other.
+@(private = "file", require_results)
+escape_len :: #force_inline proc "contextless" (e, end: [^]u8) -> u64 {
+	_, n := spell.string_escape(e, intrinsics.ptr_sub(end, e))
+	return u64(n)
 }
 
 // As `escape_len`, with the credit the escape saves: its source bytes less the bytes its code point decodes to. Only
@@ -592,11 +596,7 @@ rune_len :: #force_inline proc "contextless" (r: rune) -> u32 {
 // `.Lone_Surrogate` an escape of a surrogate half with no partner is passed and the string is `SPELLING_LAX` as well.
 @(private, cold, require_results)
 string_exact :: #force_no_inline proc "contextless" ($json5: bool, p, end: [^]u8, tol: tape.Tolerances) -> (q: [^]u8, spelling: u16, kind: tape.Fault_Kind) {
-	q, spelling, kind = string_exact_on(json5, p[0] if json5 else '"', p[1:], end, tol, tape.SPELLING_ASCII)
-	if kind == .Truncated {
-		return end, 0, .Truncated
-	}
-	return
+	return string_exact_on(json5, p[0] if json5 else '"', p[1:], end, tol, tape.SPELLING_ASCII)
 }
 
 // `string_exact` read on from `q` inside a string closed by `quote`, outside an escape and a UTF-8 sequence, with the

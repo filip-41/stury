@@ -3,8 +3,6 @@ package json
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:simd"
-import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -39,6 +37,9 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 		return nil, err
 	}
 	fj: Fast_Json
+	oom_buf: [JSON_PRETTY_SLOP]u8 = ---
+	fj.oom_scratch = &oom_buf[0]
+	defer fj.oom_scratch = nil
 	if e := write.out_start(&fj.out, allocator, sink, 0); e != nil {
 		return nil, e
 	}
@@ -131,11 +132,12 @@ Json_Sort_Prep :: struct {
 
 @(private)
 Fast_Json :: struct {
-	out:       write.Out,
-	line_fill: JSON_V,
-	fill:      u64,
-	width:     int,
-	prep:      ^Json_Sort_Prep,
+	out:         write.Out,
+	line_fill:   JSON_V,
+	fill:        u64,
+	width:       int,
+	prep:        ^Json_Sort_Prep,
+	oom_scratch: [^]u8,
 }
 
 @(private)
@@ -593,6 +595,10 @@ fast_grow :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, need, slop: in
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	q := write.room(&fj.out, need)
 	out := &fj.out
+	if intrinsics.expect(q == nil, false) {
+		s := fj.oom_scratch
+		return s, s, s
+	}
 	return out.buf, q, out.buf[max(out.size - slop, 0):]
 }
 
@@ -627,19 +633,33 @@ fast_put_line_long :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, n, sl
 	write.line_indent(&fj.out, 1, fj.fill, n)
 	q := write.room(&fj.out, slop)
 	out := &fj.out
+	if intrinsics.expect(q == nil, false) {
+		s := fj.oom_scratch
+		return s, s, s
+	}
 	return out.buf, q, out.buf[max(out.size - slop, 0):]
 }
 
 @(private)
 fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int, $ASCII: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if !put_string_long_fast(&fj.out, s, ASCII) {
+	if !put_string_long_fast(&fj.out, s, ASCII, true) {
 		out := &fj.out
+		if intrinsics.expect(out.buf == nil, false) {
+			sc := fj.oom_scratch
+			return sc, sc, sc, false
+		}
 		return out.buf, out.buf[out.cursor:], out.buf, false
 	}
 	out := &fj.out
-	if out.size - out.cursor < slop && out.err == nil {
-		_ = write.room(out, slop)
+	if out.size - out.cursor < slop {
+		if out.err == nil {
+			_ = write.room(out, slop)
+		}
+		if intrinsics.expect(out.buf == nil, false) {
+			sc := fj.oom_scratch
+			return sc, sc, sc, true
+		}
 	}
 	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
 }
@@ -652,300 +672,4 @@ fast_put_string_utf8_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8
 @(private)
 fast_put_string_ascii_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	return fast_put_string_sync(fj, buf, p, s, slop, true)
-}
-
-@(private)
-JSON_V :: #simd[16]u8
-
-@(private)
-JSON_PAD :: JSON_V(0x61)
-
-@(private)
-JSON_PAD_WORD :: u64(0x6161616161616161)
-
-@(private)
-JSON_MID_MAX :: write.ROOM_MAX - 18
-
-@(private)
-JSON_SEGMENT :: 512
-
-// Whether any lane in `v` needs escaping (`< 0x20`, `"`, `\`) or is non-ASCII (`>= 0x80`).
-@(private)
-json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
-	return kernel.any_lane16(kernel.control_or_high16(v, false) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
-}
-
-// Writes `s` directly at `p` (caller guarantees >= 64 B free) when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
-@(private)
-fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
-	when NO_SIMD || ODIN_ENDIAN != .Little {
-		return 0
-	} else {
-		n := len(s)
-		if n == 0 {
-			p[0], p[1] = '"', '"'
-			return 2
-		}
-		src := raw_data(s)
-		if n < 16 {
-			v, live, ok := kernel.head16(src, n)
-			if ok {
-				v = simd.select(simd.lanes_ne(live, JSON_V(0)), v, JSON_PAD)
-			} else {
-				v = json_short_block(src, n)
-			}
-			if !json_dirty16(v) {
-				p[0] = '"'
-				kernel.store16(p[1:], v)
-				p[1 + n] = '"'
-				return n + 2
-			}
-		} else if n <= 32 {
-			v0 := kernel.load16(src)
-			v1 := kernel.load16(src[n - 16:])
-			d0 := kernel.control_or_high16(v0, false) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
-			d1 := kernel.control_or_high16(v1, false) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
-			if !kernel.any_lane16(d0 | d1) {
-				p[0] = '"'
-				kernel.store16(p[1:], v0)
-				kernel.store16(p[1 + n - 16:], v1)
-				p[1 + n] = '"'
-				return n + 2
-			}
-		}
-		return 0
-	}
-}
-
-// Writes strings > 32 B cleanly via 16-byte SIMD copies while pure ASCII; falls back to `put_string_mixed` (UTF-8)
-// or `put_string_slow` (ASCII / scalar WASM / big-endian), reusing any clean prefix already copied.
-@(private)
-put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII: bool) -> bool #no_bounds_check {
-	i := 0
-	when !NO_SIMD {
-		n := len(s)
-		src := raw_data(s)
-		if n >= 16 && n <= JSON_MID_MAX && src[0] < 0x80 {
-			p := write.room(out, n + 18)
-			clean := true
-			for ; i + 16 < n; i += 16 {
-				v := kernel.load16(src[i:])
-				if json_dirty16(v) {
-					clean = false
-					break
-				}
-				kernel.store16(p[1 + i:], v)
-			}
-			if clean {
-				v := kernel.load16(src[n - 16:])
-				if !json_dirty16(v) {
-					kernel.store16(p[1 + n - 16:], v)
-					p[0], p[1 + n] = '"', '"'
-					out.cursor += n + 2
-					return true
-				}
-			}
-		}
-	}
-	when !ASCII && !NO_SIMD && ODIN_ENDIAN == .Little {
-		return put_string_mixed(out, s, i)
-	} else {
-		return put_string_slow(out, s, i, ASCII)
-	}
-}
-
-when !NO_SIMD && ODIN_ENDIAN == .Little {
-	// Writes escaped and/or non-ASCII strings in 16-byte SIMD blocks using `MODEL_ESC_SEQ`, validating UTF-8 inline
-	// via `kernel.utf8_window` on already-loaded vectors with no second scan pass.
-	@(private, enable_target_feature = STATE_FEATURES)
-	put_string_mixed :: #force_no_inline proc(out: ^write.Out, s: string, i0: int) -> bool #no_bounds_check {
-		n := len(s)
-		src := raw_data(s)
-		if i0 > 0 {
-			// Caller (`put_string_long_fast`) already reserved `n + 18` bytes and copied `src[:i0]` at `out.buf[out.cursor + 1:]`.
-			out.buf[out.cursor] = '"'
-			out.cursor += 1 + i0
-		}
-		prev, bad: JSON_V
-		high := false
-		for i := i0; i < n; {
-			if out.err != nil {
-				return true
-			}
-			end := min(i + JSON_SEGMENT, n)
-			base := write.room(out, 6 * (end - i + 16) + 18)
-			o := 0
-			if i == 0 {
-				base[0] = '"'
-				o = 1
-			}
-			for i < end {
-				left := n - i
-				v := kernel.load16(src[i:]) if left >= 16 else json_short_block(src[i:], left)
-				take := min(left, 16)
-				h := !kernel.is_ascii16(v)
-				if h || high {
-					bad |= kernel.utf8_window(prev, v)
-				}
-				prev, high = v, h
-				esc := simd.lanes_lt(v, JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))
-				if kernel.any_lane16(esc) {
-					o = model_put_esc16(base[o:], v) + o - (16 - take)
-				} else {
-					kernel.store16(base[o:], v)
-					o += take
-				}
-				i += take
-			}
-			if end == n {
-				if high {
-					bad |= kernel.utf8_window(prev, JSON_PAD)
-				}
-				if !kernel.all_zero(bad) {
-					return false
-				}
-				base[o] = '"'
-				o += 1
-			}
-			out.cursor += o
-		}
-		return true
-	}
-}
-
-// Loads `n` (`0 < n < 16`) bytes from `src` strictly within `[0, n)` and pads remaining lanes with `'a'`.
-@(private)
-json_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> JSON_V #no_bounds_check {
-	when ODIN_ENDIAN != .Little {
-		#panic("json_short_block requires little-endian")
-	}
-	low, high := JSON_PAD_WORD, JSON_PAD_WORD
-	switch {
-	case n > 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-		last := u64(intrinsics.unaligned_load((^u64le)(src[n - 8:])))
-		high = last >> (8 * u64(16 - n)) | JSON_PAD_WORD << (8 * u64(n - 8))
-	case n == 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-	case n >= 4:
-		first := u64(intrinsics.unaligned_load((^u32le)(src)))
-		last := u64(intrinsics.unaligned_load((^u32le)(src[n - 4:])))
-		low = first | last << (8 * u64(n - 4)) | JSON_PAD_WORD << (8 * u64(n))
-	case n > 0:
-		mid := n / 2
-		low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1)) | JSON_PAD_WORD << (8 * u64(n))
-	}
-	return transmute(JSON_V)[2]u64{low, high}
-}
-
-// Validates UTF-8 of `s[i0:]` and writes the string, reusing the clean ASCII prefix `s[:i0]` already copied past
-// `out.cursor` when `i0 > 0`.
-@(private, cold)
-put_string_slow :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $ASCII: bool) -> bool #no_bounds_check {
-	b := transmute([]u8)s
-	if !kernel.utf8_valid(b[i0:]) {
-		return false
-	}
-	if i0 > 0 {
-		write.room(out, 1)[0] = '"'
-		out.cursor += 1 + i0
-	} else {
-		write.put_byte(out, '"')
-	}
-	when ASCII {
-		put_ascii_body(out, s[i0:])
-	} else {
-		put_escaped_body(out, b[i0:])
-	}
-	write.put_byte(out, '"')
-	return true
-}
-
-@(private)
-put_escaped_body :: proc(out: ^write.Out, b: []u8) #no_bounds_check {
-	run, i := 0, 0
-	for {
-		i = escape_from(b, i, 0)
-		if i >= len(b) {
-			break
-		}
-		write.put(out, b[run:i])
-		out.cursor += escape_into(write.room(out, 6), b[i])
-		i += 1
-		run = i
-	}
-	write.put(out, b[run:])
-}
-
-@(private)
-put_ascii_body :: proc(out: ^write.Out, s: string) #no_bounds_check {
-	b := transmute([]u8)s
-	run, i := 0, 0
-	for {
-		i = escape_from(b, i, ASCII_BYTES)
-		if i >= len(b) {
-			break
-		}
-		write.put(out, b[run:i])
-		p := write.room(out, 12)
-		if b[i] < 0x80 {
-			out.cursor += escape_into(p, b[i])
-			i += 1
-		} else {
-			r, size := utf8.decode_rune(b[i:])
-			out.cursor += rune_units(p, r)
-			i += size
-		}
-		run = i
-	}
-	write.put(out, b[run:])
-}
-
-// Branchless JSON escape table: low bytes hold the escaped ASCII sequence, high byte holds its length (1, 2, or 6).
-@(private, rodata)
-MODEL_ESC_SEQ := [256]u64le{
-	0x060030303030755c, 0x060031303030755c, 0x060032303030755c, 0x060033303030755c, 0x060034303030755c, 0x060035303030755c, 0x060036303030755c, 0x060037303030755c,
-	0x020000000000625c, 0x020000000000745c, 0x0200000000006e5c, 0x060062303030755c, 0x020000000000665c, 0x020000000000725c, 0x060065303030755c, 0x060066303030755c,
-	0x060030313030755c, 0x060031313030755c, 0x060032313030755c, 0x060033313030755c, 0x060034313030755c, 0x060035313030755c, 0x060036313030755c, 0x060037313030755c,
-	0x060038313030755c, 0x060039313030755c, 0x060061313030755c, 0x060062313030755c, 0x060063313030755c, 0x060064313030755c, 0x060065313030755c, 0x060066313030755c,
-	0x0100000000000020, 0x0100000000000021, 0x020000000000225c, 0x0100000000000023, 0x0100000000000024, 0x0100000000000025, 0x0100000000000026, 0x0100000000000027,
-	0x0100000000000028, 0x0100000000000029, 0x010000000000002a, 0x010000000000002b, 0x010000000000002c, 0x010000000000002d, 0x010000000000002e, 0x010000000000002f,
-	0x0100000000000030, 0x0100000000000031, 0x0100000000000032, 0x0100000000000033, 0x0100000000000034, 0x0100000000000035, 0x0100000000000036, 0x0100000000000037,
-	0x0100000000000038, 0x0100000000000039, 0x010000000000003a, 0x010000000000003b, 0x010000000000003c, 0x010000000000003d, 0x010000000000003e, 0x010000000000003f,
-	0x0100000000000040, 0x0100000000000041, 0x0100000000000042, 0x0100000000000043, 0x0100000000000044, 0x0100000000000045, 0x0100000000000046, 0x0100000000000047,
-	0x0100000000000048, 0x0100000000000049, 0x010000000000004a, 0x010000000000004b, 0x010000000000004c, 0x010000000000004d, 0x010000000000004e, 0x010000000000004f,
-	0x0100000000000050, 0x0100000000000051, 0x0100000000000052, 0x0100000000000053, 0x0100000000000054, 0x0100000000000055, 0x0100000000000056, 0x0100000000000057,
-	0x0100000000000058, 0x0100000000000059, 0x010000000000005a, 0x010000000000005b, 0x0200000000005c5c, 0x010000000000005d, 0x010000000000005e, 0x010000000000005f,
-	0x0100000000000060, 0x0100000000000061, 0x0100000000000062, 0x0100000000000063, 0x0100000000000064, 0x0100000000000065, 0x0100000000000066, 0x0100000000000067,
-	0x0100000000000068, 0x0100000000000069, 0x010000000000006a, 0x010000000000006b, 0x010000000000006c, 0x010000000000006d, 0x010000000000006e, 0x010000000000006f,
-	0x0100000000000070, 0x0100000000000071, 0x0100000000000072, 0x0100000000000073, 0x0100000000000074, 0x0100000000000075, 0x0100000000000076, 0x0100000000000077,
-	0x0100000000000078, 0x0100000000000079, 0x010000000000007a, 0x010000000000007b, 0x010000000000007c, 0x010000000000007d, 0x010000000000007e, 0x010000000000007f,
-	0x0100000000000080, 0x0100000000000081, 0x0100000000000082, 0x0100000000000083, 0x0100000000000084, 0x0100000000000085, 0x0100000000000086, 0x0100000000000087,
-	0x0100000000000088, 0x0100000000000089, 0x010000000000008a, 0x010000000000008b, 0x010000000000008c, 0x010000000000008d, 0x010000000000008e, 0x010000000000008f,
-	0x0100000000000090, 0x0100000000000091, 0x0100000000000092, 0x0100000000000093, 0x0100000000000094, 0x0100000000000095, 0x0100000000000096, 0x0100000000000097,
-	0x0100000000000098, 0x0100000000000099, 0x010000000000009a, 0x010000000000009b, 0x010000000000009c, 0x010000000000009d, 0x010000000000009e, 0x010000000000009f,
-	0x01000000000000a0, 0x01000000000000a1, 0x01000000000000a2, 0x01000000000000a3, 0x01000000000000a4, 0x01000000000000a5, 0x01000000000000a6, 0x01000000000000a7,
-	0x01000000000000a8, 0x01000000000000a9, 0x01000000000000aa, 0x01000000000000ab, 0x01000000000000ac, 0x01000000000000ad, 0x01000000000000ae, 0x01000000000000af,
-	0x01000000000000b0, 0x01000000000000b1, 0x01000000000000b2, 0x01000000000000b3, 0x01000000000000b4, 0x01000000000000b5, 0x01000000000000b6, 0x01000000000000b7,
-	0x01000000000000b8, 0x01000000000000b9, 0x01000000000000ba, 0x01000000000000bb, 0x01000000000000bc, 0x01000000000000bd, 0x01000000000000be, 0x01000000000000bf,
-	0x01000000000000c0, 0x01000000000000c1, 0x01000000000000c2, 0x01000000000000c3, 0x01000000000000c4, 0x01000000000000c5, 0x01000000000000c6, 0x01000000000000c7,
-	0x01000000000000c8, 0x01000000000000c9, 0x01000000000000ca, 0x01000000000000cb, 0x01000000000000cc, 0x01000000000000cd, 0x01000000000000ce, 0x01000000000000cf,
-	0x01000000000000d0, 0x01000000000000d1, 0x01000000000000d2, 0x01000000000000d3, 0x01000000000000d4, 0x01000000000000d5, 0x01000000000000d6, 0x01000000000000d7,
-	0x01000000000000d8, 0x01000000000000d9, 0x01000000000000da, 0x01000000000000db, 0x01000000000000dc, 0x01000000000000dd, 0x01000000000000de, 0x01000000000000df,
-	0x01000000000000e0, 0x01000000000000e1, 0x01000000000000e2, 0x01000000000000e3, 0x01000000000000e4, 0x01000000000000e5, 0x01000000000000e6, 0x01000000000000e7,
-	0x01000000000000e8, 0x01000000000000e9, 0x01000000000000ea, 0x01000000000000eb, 0x01000000000000ec, 0x01000000000000ed, 0x01000000000000ee, 0x01000000000000ef,
-	0x01000000000000f0, 0x01000000000000f1, 0x01000000000000f2, 0x01000000000000f3, 0x01000000000000f4, 0x01000000000000f5, 0x01000000000000f6, 0x01000000000000f7,
-	0x01000000000000f8, 0x01000000000000f9, 0x01000000000000fa, 0x01000000000000fb, 0x01000000000000fc, 0x01000000000000fd, 0x01000000000000fe, 0x01000000000000ff,
-}
-
-@(private)
-model_put_esc16 :: #force_inline proc "contextless" (dst: [^]u8, v: JSON_V) -> int #no_bounds_check {
-	pos := 0
-	blk := transmute([16]u8)v
-	for c in blk {
-		seq := MODEL_ESC_SEQ[c]
-		intrinsics.unaligned_store((^u64le)(dst[pos:]), seq)
-		pos += int(seq >> 56)
-	}
-	return pos
 }

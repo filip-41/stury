@@ -2043,3 +2043,24 @@ unmarshal_agrees_with_the_build :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, a.read > 500 && a.refused > 500, "%v", a)
 }
+
+// `unmarshal` with a runner must still refuse foreign `Options.format` instead of bypassing option validation on the parallel path.
+@(test)
+unmarshal_parallel_refuses_foreign_format_option :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&sb, '[')
+	for i in 0 ..< 256 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		strings.write_string(&sb, `{"x":1,"y":2}`)
+	}
+	strings.write_byte(&sb, ']')
+	src := transmute([]u8)strings.to_string(sb)
+	runner := tape.Runner{threads = 2}
+	out: []Point
+	err := json.unmarshal(src, &out, .Json, {}, {runner = &runner, format = tape.Dsv_Options{}}, context.temp_allocator)
+	testing.expect_value(t, expect_bad_option(t, err), "format")
+}

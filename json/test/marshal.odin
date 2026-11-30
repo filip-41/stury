@@ -702,4 +702,49 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 		ae, is_ae := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc: %v", aerr)
 	}
+
+	// 6. Short-returning resize allocator forces `write.room` to drop `out.buf` to `nil`; must return `.Out_Of_Memory` without NULL deref.
+	Short_Marshal_Alloc :: struct {
+		backing: runtime.Allocator,
+		resizes: int,
+	}
+	make_short :: proc(s: ^Short_Marshal_Alloc) -> runtime.Allocator {
+		return {
+			data = s,
+			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+				s := (^Short_Marshal_Alloc)(data)
+				if mode == .Resize || mode == .Resize_Non_Zeroed {
+					s.resizes += 1
+					if old_memory != nil {
+						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
+					}
+					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
+				}
+				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+			},
+		}
+	}
+	Row :: struct {
+		long_s: string,
+		utf8_s: string,
+		n:      i64,
+	}
+	rows := make([]Row, 200, heap_alloc)
+	defer delete(rows, heap_alloc)
+	for i in 0 ..< len(rows) {
+		rows[i] = {
+			long_s = "0123456789abcdef0123456789abcdef0123456789abcdef",
+			utf8_s = "café-🚀-quote\"-newline\n-0123456789abcdef",
+			n      = i64(i),
+		}
+	}
+	rplan, rperr := json.plan_make([]Row, {}, heap_alloc)
+	testing.expect(t, rperr == nil)
+	defer json.plan_destroy(&rplan)
+	for opts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}, {indent = 2, ascii = true}, {sort_keys = true}}) {
+		sa := Short_Marshal_Alloc{backing = heap_alloc}
+		_, aerr := json.marshal(&rows, opts, &rplan, make_short(&sa))
+		ae, is_ae := aerr.(runtime.Allocator_Error)
+		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
+	}
 }

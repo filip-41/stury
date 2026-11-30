@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:math"
 import "core:strings"
 import "core:testing"
+import "stury:json"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -381,4 +382,39 @@ json5_white_space :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(doc.facts), 2)
 	_, serr := build(t, src, spec = .Jsonc)
 	testing.expect(t, serr != nil)
+}
+
+// Out-of-range specs return `tape.Bad_Option{"spec"}` across validate, build, find, and scan (including parallel paths).
+@(test)
+out_of_range_spec_returns_bad_option :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	bad := json.Spec(99)
+	want := tape.Error(tape.Bad_Option{option = "spec"})
+	src := transmute([]u8)string(`{"a":1}`)
+	testing.expect_value(t, json.validate(src, spec = bad), want)
+	doc, berr := json.build(src, spec = bad)
+	tape.destroy(&doc)
+	testing.expect_value(t, berr, want)
+	_, ferr := json.find(src, {tape.Name("a")}, spec = bad)
+	testing.expect_value(t, ferr, want)
+	paths := [1][]tape.Step{{tape.Name("a")}}
+	demand, derr := tape.demand_of(paths[:])
+	defer tape.destroy(&demand)
+	testing.expect_value(t, derr, nil)
+	sdoc, serr := json.scan(src, &demand, spec = bad)
+	tape.destroy(&sdoc)
+	testing.expect_value(t, serr, want)
+	// Parallel validate/build entry points also return `Bad_Option{"spec"}`.
+	big := make([]u8, tape.PARALLEL_FROM + 16)
+	defer delete(big)
+	big[0] = '['
+	for i in 1 ..< len(big) - 1 {
+		big[i] = ' '
+	}
+	big[len(big) - 1] = ']'
+	r := testkit.serial_runner(2)
+	testing.expect_value(t, json.validate(big, spec = bad, opts = {runner = &r}), want)
+	pdoc, pberr := json.build(big, spec = bad, opts = {runner = &r})
+	tape.destroy(&pdoc)
+	testing.expect_value(t, pberr, want)
 }

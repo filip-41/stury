@@ -154,10 +154,10 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 		if pw != nil {
 			r = piece_walk(&w, pw, p, end, on)
 		} else {
-			r = enter(p, end, indent_start(&w), &w, regs^, m, on)
+			r = enter(p, end, indent_start(&w), &w, regs.a, regs.b, regs.c, m, on)
 		}
 	} else {
-		r = enter(p, end, indent_start(&w), &w, regs^, m, on)
+		r = enter(p, end, indent_start(&w), &w, regs.a, regs.b, regs.c, m, on)
 	}
 	when LAX {
 		// A foot read on from a run of comments was judged to the text's end, whose bytes before the window are gone.
@@ -171,9 +171,7 @@ walk_value :: #force_inline proc "contextless" (src: []u8, p: [^]u8, $S: Spec, $
 		h.walk = nil
 	}
 	when LAX {
-		if u8(r) == hook.WALK_STOPPED && w.steps[0] == 0 {
-			r = hook.walk_result(u64(r) >> 16, hook.WALK_STEPS)
-		}
+		r = hook.steps_result(r, w.steps[0])
 		if pw != nil {
 			r = piece_end(&w, pw, r)
 		}
@@ -294,38 +292,48 @@ walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64
 	}
 	w.stack, w.regs, w.limit, w.room, w.skip_len = raw_data(levels[:]), regs, MAX_LEVELS, REWALK_LEVELS, 0
 	w.depth = hook.held_depth(w.hooks, regs, REWALK_LEVELS)
-	r := enter(raw_data(src)[lo:], raw_data(src)[len(src):], indent_start(w), w, regs^, GAP_OFF, on)
+	r := enter(raw_data(src)[lo:], raw_data(src)[len(src):], indent_start(w), w, regs.a, regs.b, regs.c, GAP_OFF, on)
 	hook.levels_leave(w, saved)
 	w.regs, w.resume, w.ind, w.gap_lo, w.grow, w.skip_len = wregs, resume, ind, gap_lo, grow, skip_len
 	return r
 }
 
-// Enters the walk at the value at `p`, at the indent and gap slot of the level it starts in. A call from a frame with a
-// base pointer to a "preserve/none" state is wrong on arm64, as LLVM keeps the base pointer in x19, which the state
-// does not preserve. The sanitizer's frames of `walk_value`, `pass_over` and `keep_through` have one, so in its builds
-// this is a call of its own, whose frame has none.
+// Enters the walk at the value at `p`, at the indent and gap slot of the level it starts in. On arm64, a `"preserve/none"`
+// state may clobber `x19`, which LLVM uses as the base/fake-stack register in ASan frames. Since Odin does not propagate
+// `@(no_sanitize_address)` to polymorphic instantiations, ASan builds route entry through a non-polymorphic unsanitized
+// bridge (`call_state`) whose frame has no sanitizer state or base pointer.
 when .Address in ODIN_SANITIZER_FLAGS {
 	@(private)
-	enter :: #force_no_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-		return st_value(p, end, 0, ind, w, hs.a, hs.b, hs.c, m, on)
+	State_Entry :: #type proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result
+
+	@(private, no_sanitize_address)
+	call_state :: #force_no_inline proc "contextless" (fn: State_Entry, p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+		return fn(p, end, d, ind, w, s0, s1, s2, m)
 	}
-} else {
-	@(private)
-	enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-		return st_value(p, end, 0, ind, w, hs.a, hs.b, hs.c, m, on)
+}
+
+@(private)
+enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+			return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
+		}
+		return call_state(thunk, p, end, 0, ind, w, s0, s1, s2, m)
+	} else {
+		return st_value(p, end, 0, ind, w, s0, s1, s2, m, on)
 	}
 }
 
 // `enter` past a comma in the container `d` names, as a walk of a seam starts.
-when .Address in ODIN_SANITIZER_FLAGS {
-	@(private)
-	enter_member :: #force_no_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-		return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
-	}
-} else {
-	@(private)
-	enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), hs: hook.Regs, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-		return st_member_ws(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+@(private)
+enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+			return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
+		}
+		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, m)
+	} else {
+		return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on)
 	}
 }
 
@@ -344,7 +352,7 @@ pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p,
 		saved_ind := w.ind
 	}
 	saved := hook.levels_scope(w, d >> 1)
-	r := enter(p, end, ind, (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w), hs, m, hook.no_hook)
+	r := enter(p, end, ind, (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w), hs.a, hs.b, hs.c, m, hook.no_hook)
 	hook.levels_leave(w, saved)
 	when IND_IN_WALK {
 		w.ind = saved_ind
@@ -388,7 +396,7 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	when .Rooms in IC {
 		w.rooms = hook.rooms_end(inner.hooks)
 	}
-	r := enter(p, end, ind, inner, hs^, m, on)
+	r := enter(p, end, ind, inner, hs.a, hs.b, hs.c, m, on)
 	hs^ = w.regs^
 	hook.levels_leave(w, saved)
 	when IND_IN_WALK {

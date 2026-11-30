@@ -1479,13 +1479,9 @@ parity_model_first :: proc(c: ^Model_Case($T)) -> string {
 bench_model_dump :: proc(c: ^Model_Case($T)) -> u64 {
 	total_bytes: u64
 	for &v in c.values {
-		doc, derr := model.dump_document(&c.m, &v, allocator = c.alloc)
-		if derr != nil {
-			probe_fail("json probe: model dump_document failed: %v", derr)
-		}
-		text, _, werr := json.write(&doc, .Json, {}, c.alloc)
-		if werr != nil || len(text) == 0 {
-			probe_fail("json probe: model dump json.write failed: %v", werr)
+		text, derr := json.dump(&c.m, &v, allocator = c.alloc)
+		if derr != nil || len(text) == 0 {
+			probe_fail("json probe: model json.dump failed: %v", derr)
 		}
 		total_bytes += u64(len(text))
 		free_all(context.temp_allocator)
@@ -1498,13 +1494,9 @@ bench_model_dump :: proc(c: ^Model_Case($T)) -> u64 {
 parity_model_dump :: proc(c: ^Model_Case($T)) -> string {
 	total_bytes: u64
 	for &v in c.values {
-		doc, derr := model.dump_document(&c.m, &v, allocator = c.alloc)
+		text, derr := json.dump(&c.m, &v, allocator = c.alloc)
 		if derr != nil {
 			return fmt.tprintf("err=%v", derr)
-		}
-		text, _, werr := json.write(&doc, .Json, {}, c.alloc)
-		if werr != nil {
-			return fmt.tprintf("werr=%v", werr)
 		}
 		total_bytes += u64(len(text))
 		free_all(context.temp_allocator)
