@@ -61,6 +61,7 @@ Reader :: struct {
 	anything:  Maybe(rules.Node_Index),
 	path:      [dynamic]tape.Step,
 	frames:    [dynamic]Frame,
+	steps:     u64, // the subschemas opened, against `Budget.steps`
 	err:       Error,
 	// The read's own allocations: one it refused may have left a list short, so the read fails then.
 	noted:     ^Noted,
@@ -71,7 +72,7 @@ RECURSIVE :: "$recursive"
 
 // Reads the schema at `node` of `doc` into a description. `res` carries the options and keeps the documents the read
 // loaded, so it must outlive the description: values of `const`, `default`, `enum` and `examples` view them.
-@(require_results)
+@(private, require_results)
 read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocator := context.allocator) -> (rules.Description, Error) {
 	if doc == nil || len(doc.nodes) == 0 || int(node) >= len(doc.nodes) {
 		return {}, make_error(.Bad_Option, "document", "schema document is empty", allocator = allocator)
@@ -113,6 +114,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
 	append(&r.sources, doc)
+	refuse_repeated_keys(&r, 0)
 	read_root(&r, 0, node, norm_base)
 	if r.err.kind == .None { resolve_all(&r) }
 	if r.noted.refused { fail_memory(&r, {}, "") }
@@ -162,6 +164,10 @@ schema_enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, steps: []tape.S
 	path := len(r.path)
 	append(&r.path, ..steps)
 	i = rules.Node_Index(len(r.d.nodes))
+	if b := r.res.opts.budget; b.nodes > 0 && len(r.d.nodes) >= int(b.nodes) {
+		fail_budget(r, site, .Nodes)
+		return 0, false
+	}
 	append(&r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = sc.resource})
 	r.memo[site] = i
 	k := r.sources[sc.source].nodes[at].kind
@@ -225,9 +231,48 @@ Sub :: struct {
 }
 
 @(private)
-doc_member :: proc(doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
-	node, p := tape.member({doc = doc}, at, name, .Last)
+doc_member :: proc(doc: ^tape.Document, at: tape.Node_Index, name: string, dups := tape.Duplicates.Last) -> (tape.Node_Index, bool) {
+	node, p := tape.member({doc = doc}, at, name, dups)
 	return node, p == .Found
+}
+
+// The member a read of `doc` takes of a repeated key: the option's, else the format's own. `.All` and `.Group`, the
+// option's or the format's, give the last, since a schema keyword holds one value.
+@(private)
+dups_in :: proc(r: ^Reader, doc: ^tape.Document) -> tape.Duplicates {
+	if doc.format == nil { return .Last }
+	d := tape.read_dups(doc.format, r.res.opts.dups)
+	return .Last if d == .Group else d
+}
+
+// Under `.Refuse`, fails the read when an object of source `source` repeats a key. A schema text was already refused by
+// its build, so this judges the documents a caller or a loader gave.
+@(private)
+refuse_repeated_keys :: proc(r: ^Reader, source: int) {
+	if r.res.opts.dups != .Refuse || r.err.kind != .None { return }
+	doc := r.sources[source]
+	rd := tape.Reader{doc = doc}
+	seen := make(map[string]struct{}, 8, r.scratch)
+	for node, at in doc.nodes {
+		if node.kind != .Object { continue }
+		it, p, err := tape.children(rd, tape.Node_Index(at), r.scratch)
+		if err != nil { fail_memory(r, {u32(source), tape.Node_Index(at)}, ""); return }
+		if p != .Found { continue }
+		clear(&seen)
+		for {
+			k, _, cp := tape.next_child(rd, &it, .Group)
+			if cp != .Found { break }
+			key, kok := doc_child_key_string(rd, it, k, r.scratch)
+			if !kok { fail_memory(r, {u32(source), k}, ""); return }
+			if key in seen {
+				tape.destroy_children(&it)
+				fail(r, {u32(source), k}, key, "repeats a key under the duplicate policy that refuses one")
+				return
+			}
+			seen[key] = {}
+		}
+		tape.destroy_children(&it)
+	}
 }
 
 @(private)
@@ -242,14 +287,14 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 	doc := r.sources[sc.source]
 	sc := sc
 	sc.boolean = false
-	if v, ok := doc_member(doc, at, "$schema"); ok && is_resource_root(r, sc, at) {
+	if v, ok := doc_member(doc, at, "$schema", dups_in(r, doc)); ok && is_resource_root(r, sc, at) {
 		uri, is_text := string_of(r, doc, v)
 		if !is_text { fail(r, {sc.source, v}, "$schema", "must be a string"); return false }
 		draft, vocab, why := dialect(r, uri_resolve(sc.base, uri, r.scratch))
 		if why != "" { fail(r, {sc.source, v}, "$schema", why); return false }
 		sc.draft, sc.vocab = draft, vocab
 	}
-	ref, has_ref := doc_member(doc, at, "$ref")
+	ref, has_ref := doc_member(doc, at, "$ref", dups_in(r, doc))
 	overridden := has_ref && sc.draft <= .D07 && is_text(doc.nodes[ref].kind)
 	retrieved, starts := sc.base, at == sc.root
 	if !overridden {
@@ -261,6 +306,11 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		register_resource(r, sc, sc.base)
 		if starts && retrieved != sc.base { register_resource(r, sc, retrieved) }
 		if r.err.kind != .None { return false }
+	}
+	r.steps += 1
+	if b := r.res.opts.budget; (b.depth > 0 && len(r.frames) >= int(b.depth)) || (b.steps > 0 && r.steps > b.steps) {
+		fail_budget(r, {sc.source, at}, .Depth if b.depth > 0 && len(r.frames) >= int(b.depth) else .Steps)
+		return false
 	}
 	it, p, err := tape.children({doc = doc}, at, r.scratch)
 	if err != nil { fail_memory(r, {sc.source, at}, "schema"); return false }
@@ -312,7 +362,7 @@ frame_step :: proc(r: ^Reader) {
 	rd := tape.Reader{doc = r.sources[f.sc.source]}
 	k, v: tape.Node_Index
 	p: tape.Presence
-	if f.it_open { k, v, p = tape.next_child(rd, &f.it, .Last) }
+	if f.it_open { k, v, p = tape.next_child(rd, &f.it, dups_in(r, rd.doc)) }
 	if p != .Found {
 		if f.it_open { tape.destroy_children(&f.it); f.it_open = false }
 		finish_blocks(r, &f.n, &f.sh)
@@ -364,7 +414,7 @@ keyword_open :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) -> 
 	case .All_Of, .Any_Of, .One_Of:
 		subs_of_array(r, f, v, name)
 	case .Additional_Items:
-		if items, ok := doc_member(doc, f.at, "items"); ok && doc.nodes[items].kind == .Array {
+		if items, ok := doc_member(doc, f.at, "items", dups_in(r, doc)); ok && doc.nodes[items].kind == .Array {
 			f.sh.is_array = true
 			append(&f.subs, Sub{v = v, boolean = true})
 		}
@@ -477,7 +527,7 @@ keyword_close :: proc(r: ^Reader, f: ^Frame) {
 is_resource_root :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> bool {
 	doc := r.sources[sc.source]
 	for name in ([?]string{"$id", "id"}) {
-		if v, has := doc_member(doc, at, name); has {
+		if v, has := doc_member(doc, at, name, dups_in(r, doc)); has {
 			if text, is_text := string_of(r, doc, v); is_text && text != "" && text[0] != '#' { return true }
 		}
 	}
@@ -497,7 +547,7 @@ register_resource :: proc(r: ^Reader, sc: Scope, key: string) {
 read_id :: proc(r: ^Reader, sc: ^Scope, at: tape.Node_Index, i: rules.Node_Index) {
 	doc := r.sources[sc.source]
 	name := "id" if sc.draft == .D04 else "$id"
-	v, ok := doc_member(doc, at, name)
+	v, ok := doc_member(doc, at, name, dups_in(r, doc))
 	if !ok { return }
 	text, is_text := string_of(r, doc, v)
 	if !is_text { fail(r, {sc.source, v}, name, "must be a string"); return }
@@ -564,7 +614,7 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 		if text, ok := string_of(r, doc, v); !ok || text != "#" {
 			fail(r, site, name, "must be \"#\"")
 		} else {
-			anchor, has_a := doc_member(doc, sc.root, "$recursiveAnchor")
+			anchor, has_a := doc_member(doc, sc.root, "$recursiveAnchor", dups_in(r, doc))
 			recursive := has_a && doc.nodes[anchor].kind == .True
 			pend(r, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive)
 		}
@@ -613,7 +663,7 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 		}
 	case .Maximum, .Minimum:
 		if text, ok := number_of(r, doc, site, name); ok {
-			beside, has_b := doc_member(doc, at, "exclusiveMaximum" if kw == .Maximum else "exclusiveMinimum")
+			beside, has_b := doc_member(doc, at, "exclusiveMaximum" if kw == .Maximum else "exclusiveMinimum", dups_in(r, doc))
 			bound(&n.rules, kw == .Minimum, text, sc.draft == .D04 && has_b && doc.nodes[beside].kind == .True)
 		}
 	case .Exclusive_Maximum, .Exclusive_Minimum:
@@ -645,7 +695,7 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 		} else { fail(r, site, name, "must be a string") }
 	case .Xml:
 		if kind == .Object {
-			if node, has := doc_member(doc, v, "nodeType"); has {
+			if node, has := doc_member(doc, v, "nodeType", dups_in(r, doc)); has {
 				if text, tok := string_of(r, doc, node); tok {
 					switch text {
 					case "attribute": n.rules.markup = .Attribute
@@ -869,7 +919,7 @@ subs_of_members :: proc(r: ^Reader, f: ^Frame, v: tape.Node_Index, name: string)
 	defer tape.destroy_children(&it)
 	if p != .Found { return }
 	for {
-		k, value, cp := tape.next_child(rd, &it, .Last)
+		k, value, cp := tape.next_child(rd, &it, dups_in(r, doc))
 		if cp != .Found { return }
 		key, kok := doc_child_key_string(rd, it, k, r.scratch)
 		if !kok { fail_memory(r, site, name); return }
@@ -886,6 +936,14 @@ pattern_refusal :: proc(r: ^Reader, expression: string) -> string {
 @(private)
 fail :: proc(r: ^Reader, site: Site, keyword, why: string) {
 	fail_kind(r, .Bad_Schema, site, keyword, why)
+}
+
+// Fails the read at `site` for the budget limit `kind`, keeping it as the error's `tape.Exceeded`.
+@(private)
+fail_budget :: proc(r: ^Reader, site: Site, kind: tape.Budget_Kind) {
+	if r.err.kind != .None { return }
+	fail_kind(r, .Parse, site, "", "exceeds the read budget")
+	r.err.tape_err = tape.Exceeded{r.err.at, kind}
 }
 
 @(private)

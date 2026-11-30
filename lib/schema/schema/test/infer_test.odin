@@ -255,3 +255,25 @@ infer_refuses_a_markup_scan_that_kept_no_facts :: proc(t: ^testing.T) {
 	defer schema.inferred_destroy(&kept)
 	testing.expect_value(t, schema.infer_document(&kept, &doc), nil)
 }
+
+// Builds each text on this frame and infers from it through a caller's `Inferred`, which keeps nothing of the document.
+@(private = "file")
+infer_texts :: proc(t: ^testing.T, inf: ^schema.Inferred, texts: ..string) {
+	for text in texts {
+		doc := built(t, text)
+		testing.expect_value(t, schema.infer_document(inf, &doc), nil)
+		tape.destroy_document(&doc)
+	}
+}
+
+@(test)
+infer_reads_documents_held_on_the_callers_frame :: proc(t: ^testing.T) {
+	util.deadline(t)
+	inf: schema.Inferred
+	defer schema.inferred_destroy(&inf)
+	infer_texts(t, &inf, `{"a": [1, 2]}`, `{"a": [3], "b": "x"}`)
+	d, err := schema.inferred(&inf)
+	testing.expect_value(t, err, nil)
+	defer rules.description_destroy(&d)
+	testing.expect(t, .Object in d.nodes[d.root].kinds, "the root of two objects is not an object")
+}

@@ -47,11 +47,12 @@ Member_Seen :: struct {
 	ordinal:    u64,
 }
 
-// A node waiting its turn on the explicit stack, with the summary of the place it sits at.
+// A node of the document being read, waiting its turn on the explicit stack, with the summary of the place it sits at.
+// It holds no document, so an `Inferred` keeps nothing of a document past the call that read it.
 @(private)
 Infer_Work :: struct {
-	p: ^Summary,
-	v: rules.Value,
+	p:    ^Summary,
+	node: tape.Node_Index,
 }
 
 Inferred :: struct {
@@ -103,14 +104,13 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 	stack, child_buf := &inf.stack, &inf.children
 	clear(stack)
 
-	append(stack, Infer_Work{p = inf.root, v = v})
+	append(stack, Infer_Work{p = inf.root, node = v.node})
 	text_buf: [512]u8 = ---
 
 	for len(stack) > 0 && !inf.failed {
 		w := pop(stack)
-		p, cur := w.p, w.v
-
-		ref := cur.(rules.Node_Ref)
+		p := w.p
+		ref := rules.Node_Ref{v.doc, w.node}
 		doc := ref.doc
 		node := doc.nodes[ref.node]
 		is_markup := .Attribute in doc.present
@@ -125,7 +125,7 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 		#partial switch node.kind {
 		case .Array:  infer_array_node(inf, a, p, ref, is_markup, child_buf, stack, text_buf[:])
 		case .Object: infer_object_node(inf, a, p, ref, false, child_buf, stack, text_buf[:])
-		case:         infer_leaf(inf, a, p, cur, text_buf[:])
+		case:         infer_leaf(inf, a, p, ref, text_buf[:])
 		}
 	}
 	if inf.refused { return .Invalid_Argument }
@@ -280,7 +280,7 @@ infer_array_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref:
 			item := inf_child(inf, a, &p.items)
 			if !is_markup && is_scalar_node(ref.doc, ch) {
 				infer_leaf(inf, a, item, rules.Node_Ref{ref.doc, ch}, text_buf)
-			} else if !inf_push(inf, child_buf, Infer_Work{p = item, v = rules.Node_Ref{ref.doc, ch}}) { return }
+			} else if !inf_push(inf, child_buf, Infer_Work{p = item, node = ch}) { return }
 		}
 	}
 	p.min_items = n if p.arrays == 1 else min(p.min_items, n)
@@ -356,7 +356,7 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 			if key_owned { delete(key_s, inf.allocator) }
 			if !is_markup && is_scalar_node(doc, v_idx) {
 				infer_leaf(inf, a, m_sum, rules.Node_Ref{doc, v_idx}, text_buf)
-			} else if !inf_push(inf, child_buf, Infer_Work{p = m_sum, v = rules.Node_Ref{doc, v_idx}}) { return }
+			} else if !inf_push(inf, child_buf, Infer_Work{p = m_sum, node = v_idx}) { return }
 		}
 	}
 	for i := len(child_buf) - 1; i >= 0; i -= 1 { if !inf_push(inf, stack, child_buf[i]) { return } }

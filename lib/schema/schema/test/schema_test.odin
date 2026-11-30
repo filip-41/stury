@@ -562,3 +562,99 @@ compile_text_frees_everything_under_each_failed_allocation :: proc(t: ^testing.T
 	testing.expectf(t, s.bad == 0, "%d of %d runs left a block live or freed one twice, first at %d", s.bad, s.runs, s.first_bad)
 	testing.expectf(t, s.refused > 20, "the sweep refused only %d allocations", s.refused)
 }
+
+@(test)
+schema_read_takes_the_duplicate_policy_of_its_options :: proc(t: ^testing.T) {
+	util.deadline(t)
+	text := `{"type": "string", "type": "integer"}`
+	first := compile_or_fail(t, text, {dups = .First})
+	if first != nil {
+		defer schema.destroy(first)
+		expect_valid(t, first, `"x"`, true)
+	}
+	last := compile_or_fail(t, text, {dups = .Last})
+	if last != nil {
+		defer schema.destroy(last)
+		expect_valid(t, last, `"x"`, false)
+	}
+
+	doc := built(t, text)
+	defer tape.destroy_document(&doc)
+	held, err := schema.compile_document(&doc, opts = {dups = .First})
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.None)
+	if held != nil {
+		defer schema.destroy(held)
+		expect_valid(t, held, `"x"`, true)
+	}
+}
+
+@(test)
+schema_read_refuses_repeated_keys_under_refuse :: proc(t: ^testing.T) {
+	util.deadline(t)
+	text := `{"properties": {"a": {"type": "string"}, "a": {}}}`
+	terr := compile_error(text, {dups = .Refuse})
+	defer schema.error_destroy(&terr)
+	testing.expect(t, terr.kind != .None, "schema text with a repeated key was read under .Refuse")
+
+	doc := built(t, text)
+	defer tape.destroy_document(&doc)
+	c, derr := schema.compile_document(&doc, opts = {dups = .Refuse})
+	defer schema.error_destroy(&derr)
+	if c != nil { schema.destroy(c) }
+	testing.expect_value(t, derr.kind, schema.Error_Kind.Bad_Schema)
+
+	all := compile_or_fail(t, `{"type": "string", "type": "integer"}`, {dups = .All})
+	if all != nil {
+		defer schema.destroy(all)
+		expect_valid(t, all, `1`, true)
+	}
+}
+
+@(test)
+schema_read_keeps_to_the_budget_of_its_options :: proc(t: ^testing.T) {
+	util.deadline(t)
+	text := `{"items": {"items": {"items": {"items": {"type": "string"}}}}}`
+	terr := compile_error(text, {budget = {depth = 3}})
+	defer schema.error_destroy(&terr)
+	_, exceeded := terr.tape_err.(tape.Exceeded)
+	testing.expectf(t, exceeded, "schema text past the depth budget gave %v", terr.kind)
+
+	doc := built(t, text)
+	defer tape.destroy_document(&doc)
+	c, derr := schema.compile_document(&doc, opts = {budget = {depth = 3}})
+	defer schema.error_destroy(&derr)
+	if c != nil { schema.destroy(c) }
+	_, held_exceeded := derr.tape_err.(tape.Exceeded)
+	testing.expectf(t, held_exceeded, "a schema document past the depth budget gave %v", derr.kind)
+
+	nodes := compile_error(text, {budget = {nodes = 4}})
+	defer schema.error_destroy(&nodes)
+	_, nodes_exceeded := nodes.tape_err.(tape.Exceeded)
+	testing.expectf(t, nodes_exceeded, "schema text past the node budget gave %v", nodes.kind)
+}
+
+// A handle compiled on this frame from a document that the frame built and gave away.
+@(private = "file")
+compiled_from_this_frame :: proc(t: ^testing.T, text: string) -> ^schema.Compiled {
+	doc := built(t, text)
+	c, err := schema.compile_owned_document(doc)
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.None)
+	return c
+}
+
+@(test)
+compile_owned_document_keeps_the_document_its_values_view :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := compiled_from_this_frame(t, `{"properties": {"p": {"enum": ["alpha", "beta"]}}}`)
+	if c == nil { return }
+	defer schema.destroy(c)
+	expect_valid(t, c, `{"p": "beta"}`, true)
+	expect_valid(t, c, `{"p": "gamma"}`, false)
+
+	bad, err := schema.compile_owned_document(built(t, `{"type": 1}`))
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Schema)
+	testing.expect(t, bad == nil, "a schema that fails to read gave a handle")
+}

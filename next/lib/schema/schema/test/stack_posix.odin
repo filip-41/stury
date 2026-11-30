@@ -139,16 +139,14 @@ write_schema_deep_2000_levels_in_one_mib_stack :: proc(t: ^testing.T) {
 
 @(private = "file")
 run_deep_compare :: proc(doc: ^tape.Document) -> bool {
-	res: schema.Resolver
-	defer schema.resolver_destroy(&res)
-	d, rerr := schema.read(doc, tape.ROOT, &res)
+	c, rerr := schema.compile_document(doc)
 	if rerr.kind != .None {
 		schema.error_destroy(&rerr)
 		return false
 	}
-	defer rules.description_destroy(&d)
+	defer schema.destroy(c)
 
-	cmp, cerr := schema.compare(&d, &d)
+	cmp, cerr := schema.compare(c.description, c.description)
 	if cerr != .None {
 		return false
 	}

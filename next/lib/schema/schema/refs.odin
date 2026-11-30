@@ -57,6 +57,7 @@ Ref_Loader :: struct {
 
 // The options of a read and the documents it loaded. The description of a `read` holds views into `documents`, so the
 // resolver outlives it. `allocator` is set by the first `read` when unset.
+@(private)
 Resolver :: struct {
 	opts:      Options,
 	documents: [dynamic]Owned_Doc,
@@ -70,6 +71,7 @@ Owned_Doc :: struct {
 	owned: bool,
 }
 
+@(private)
 resolver_destroy :: proc(res: ^Resolver) {
 	if res == nil { return }
 	a := res.allocator
@@ -327,7 +329,7 @@ parse_array_index :: proc(s: string) -> (int, bool) {
 
 @(private)
 member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
-	if doc.nodes[at].kind != .Object || doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name) }
+	if doc.nodes[at].kind != .Object || doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name, dups_in(r, doc)) }
 	index, built := r.indexes[{int(source), int(at)}]
 	if !built {
 		index = make(map[string]tape.Node_Index, 32, r.scratch)
@@ -335,7 +337,7 @@ member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node
 		it, p, err := tape.children(rd, at, r.scratch)
 		if err == nil && p == .Found {
 			for {
-				k, v, cp := tape.next_child(rd, &it, .Last)
+				k, v, cp := tape.next_child(rd, &it, dups_in(r, doc))
 				if cp != .Found { break }
 				if key, kok := doc_child_key_string(rd, it, k, r.scratch); kok { index[key] = v }
 			}
@@ -369,12 +371,12 @@ enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> Scope {
 	doc := r.sources[sc.source]
 	if at == sc.root || doc.nodes[at].kind != .Object { return sc }
 	inner_draft := sc.draft
-	if sv, has_s := doc_member(doc, at, "$schema"); has_s {
+	if sv, has_s := doc_member(doc, at, "$schema", dups_in(r, doc)); has_s {
 		if s_uri, is_s := string_of(r, doc, sv); is_s {
 			if d_found, _, why := dialect(r, uri_resolve(sc.base, s_uri, r.scratch)); why == "" { inner_draft = d_found }
 		}
 	}
-	id, has := doc_member(doc, at, "id" if inner_draft == .D04 else "$id")
+	id, has := doc_member(doc, at, "id" if inner_draft == .D04 else "$id", dups_in(r, doc))
 	if !has { return sc }
 	text, is_text := string_of(r, doc, id)
 	if !is_text || text == "" || text[0] == '#' { return sc }
@@ -444,7 +446,11 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 			if r.err.kind == .None { r.err = lerr } else { err_copy := lerr; error_destroy(&err_copy) }
 			return 0, false
 		}
-		if ok { return register_loaded_doc(r, uri, loaded_doc, owned) }
+		if ok {
+			idx, rok := register_loaded_doc(r, uri, loaded_doc, owned)
+			if rok { refuse_repeated_keys(r, idx) }
+			return idx, rok
+		}
 	}
 	if opts.loader.load_bytes != nil {
 		if bytes, owned_bytes, ok := opts.loader.load_bytes(opts.loader.data, uri, r.res.allocator); ok {
@@ -455,7 +461,7 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 					return 0, false
 				}
 			}
-			built, terr := read_text(opts.reader, bytes, r.res.allocator)
+			built, terr := read_text(opts.reader, bytes, r.res.allocator, opts^)
 			if terr != nil { fail_read(r, "cannot read the text a loader gave", terr); return 0, false }
 			return register_loaded_doc(r, uri, built, true)
 		}
@@ -465,9 +471,9 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 
 // The document of schema text `src` read through `with`, borrowing `src`.
 @(private)
-read_text :: proc(with: Schema_Reader, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+read_text :: proc(with: Schema_Reader, src: []u8, allocator: runtime.Allocator, opts := Options{}) -> (tape.Document, tape.Error) {
 	if with.format == nil || with.reads == nil || with.reads.build == nil { return {}, tape.Bad_Option{"reader"} }
-	return with.reads.build(with.format, src, {}, allocator)
+	return with.reads.build(with.format, src, {dups = opts.dups, budget = opts.budget}, allocator)
 }
 
 @(private)
@@ -487,10 +493,10 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	if !found { return {}, {}, "names a meta-schema that is neither a draft's nor provided by the VFS loader" }
 	doc := r.sources[source]
 	draft, vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
-	if parent, has := doc_member(doc, at, "$schema"); has {
+	if parent, has := doc_member(doc, at, "$schema", dups_in(r, doc)); has {
 		if text, tok := string_of(r, doc, parent); tok { draft, vocab, why = dialect(r, uri_resolve(named, text, r.scratch), depth + 1) }
 	}
-	if required, has := doc_member(doc, at, "$vocabulary"); has && why == "" { vocab, why = vocabularies_of(r, doc, required) }
+	if required, has := doc_member(doc, at, "$vocabulary", dups_in(r, doc)); has && why == "" { vocab, why = vocabularies_of(r, doc, required) }
 	return
 }
 
@@ -501,7 +507,7 @@ vocabularies_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> 
 	if err != nil || p != .Found { return {}, "" }
 	defer tape.destroy_children(&it)
 	for {
-		k, value, cp := tape.next_child(rd, &it, .Last)
+		k, value, cp := tape.next_child(rd, &it, dups_in(r, doc))
 		if cp != .Found { return }
 		uri, uok := doc_node_string(doc, k, r.scratch)
 		if !uok { continue }

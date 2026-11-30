@@ -279,7 +279,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	}
 	data, rok := read_path_or_stdin(path, false, stderr_w, alloc)
 	if !rok { return nil, {}, false }
-	defer delete(data, alloc)
+	given := false // the schema document took `data`, whose bytes its values view
+	defer if !given { delete(data, alloc) }
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
@@ -340,8 +341,12 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			_ = print_tape_error(stderr_w, path, berr, data, sp)
 			return nil, {}, false
 		}
-		defer tape.destroy_document(&doc)
-		c, cerr = schema.compile_document(&doc, tape.ROOT, sopts, alloc)
+		views_data := raw_data(doc.src) == raw_data(data) && .Owns_Src not_in doc.flags
+		c, cerr = schema.compile_owned_document(doc, tape.ROOT, sopts, alloc)
+		if c != nil && views_data {
+			c.doc.flags += {.Owns_Src}
+			given = true
+		}
 	}
 	if cerr.kind != .None {
 		if cerr.kind == .Parse && cerr.tape_err != nil {
@@ -588,7 +593,9 @@ check_bytes_schema :: proc(
 // Writes the Basic report of `entries` against `sc` as a line of JSON. A report that cannot be made writes nothing.
 @(private = "file")
 write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entries: []engine.Check_Error, ropts: schema.Report_Options, alloc: runtime.Allocator) -> bool {
-	doc, berr := schema.write_basic_report(entries, sc.description.uri, sc.description.bases[:], ropts, alloc)
+	with_schema := ropts
+	with_schema.schema = &sc.doc if sc.owns_doc else nil
+	doc, berr := schema.write_basic_report(entries, sc.description.uri, sc.description.bases[:], with_schema, alloc)
 	if berr.kind != .None {
 		schema.error_destroy(&berr)
 		return true
@@ -1501,26 +1508,20 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		it, ok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
-		// `Inferred` keeps its work stack between calls, so a document it reads is held on the heap, not on this frame.
-		held := new(tape.Document, alloc)
-		defer free(held, alloc)
 		for rec, rinfo, err in rec_loop_next(&it) {
 			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp); return EXIT_RUNTIME }
 			doc, berr := engine.build(rec, sp, ro, alloc)
 			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo); return EXIT_RUNTIME }
-			held^ = doc
-			ierr := schema.infer_document(inf, held, tape.ROOT, alloc)
-			tape.destroy_document(held)
+			ierr := schema.infer_document(inf, &doc, tape.ROOT, alloc)
+			tape.destroy_document(&doc)
 			if ierr != nil { return EXIT_RUNTIME }
 		}
 		return EXIT_OK if it.tail_err == nil else EXIT_RUNTIME
 	}
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
-	held := new_clone(doc, alloc)
-	defer free(held, alloc)
-	defer tape.destroy_document(held)
-	return EXIT_OK if schema.infer_document(inf, held, tape.ROOT, alloc) == nil else EXIT_RUNTIME
+	defer tape.destroy_document(&doc)
+	return EXIT_OK if schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 }
 
 // Writes schema document `doc` as the output format asks, or as JSON spelled by `json_opts` for none. `ind` is the indent

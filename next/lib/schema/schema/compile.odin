@@ -11,7 +11,10 @@ import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 // `format_assert`, `base`, `loader`, `reader`, `meta` and `draft` govern the read of the schema. `dups` and `budget`
-// govern each check against the plan, and bound neither the read of the schema nor of what a loader gives.
+// govern both the read of the schema, with what a loader gives, and each check against the plan. The read takes
+// `.First`, `.Last` and `.Refuse`, `.Default` as the format's own, and `.All` and `.Group` as `.Last`. A schema text
+// is built under the budget, and the read of a document bounds its nesting by `depth`, its description nodes by
+// `nodes` and its subschemas by `steps`, where 0 sets no bound.
 Options :: struct {
 	format_assert: bool,
 	base:          string,
@@ -25,7 +28,8 @@ Options :: struct {
 
 // Owns the plan and the allocations the description and the loaded documents lie in. `allocator` must outlive the
 // handle and serve every thread that checks, since the plan builds lazy automata from it. `compile_text` owns a copy
-// of its text. `compile_document` and `compile_description` borrow `doc` and `d`, which must outlive the handle. Never
+// of its text and `compile_owned_document` takes its document. `compile_document` and `compile_description` borrow
+// `doc` and `d`, which must outlive the handle. Never
 // copy a `Compiled`: its plan holds a lock.
 Compiled :: struct {
 	description:      ^rules.Description,
@@ -60,22 +64,28 @@ compile_document :: proc(doc: ^tape.Document, node := tape.ROOT, opts := Options
 // Compiles schema text `src` as `opts.reader` reads it, keeping a copy of `src`.
 @(require_results)
 compile_text :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> (^Compiled, Error) {
-	c, nerr := compiled_new(allocator)
-	if nerr.kind != .None { return nil, nerr }
 	text, cerr := slice.clone(src, allocator)
-	if cerr != nil {
-		free(c, allocator)
-		return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator)
-	}
-	doc, terr := read_text(opts.reader, text, allocator)
+	if cerr != nil { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+	doc, terr := read_text(opts.reader, text, allocator, opts)
 	if terr != nil {
 		delete(text, allocator)
-		free(c, allocator)
 		return nil, read_error("schema", "failed to read schema text", terr, allocator)
 	}
 	doc.flags += {.Owns_Src}
+	return compile_owned_document(doc, tape.ROOT, opts, allocator)
+}
+
+// Compiles the schema at `node` of `doc`, taking `doc`: the handle destroys it, also when the compile fails.
+@(require_results)
+compile_owned_document :: proc(doc: tape.Document, node := tape.ROOT, opts := Options{}, allocator := context.allocator) -> (^Compiled, Error) {
+	c, nerr := compiled_new(allocator)
+	if nerr.kind != .None {
+		owned := doc
+		tape.destroy_document(&owned)
+		return nil, nerr
+	}
 	c.doc, c.owns_doc = doc, true
-	if err := compile_into(c, &c.doc, tape.ROOT, opts); err.kind != .None {
+	if err := compile_into(c, &c.doc, node, opts); err.kind != .None {
 		destroy(c)
 		return nil, err
 	}

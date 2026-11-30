@@ -16,12 +16,11 @@ import "stury:test/mock"
 // Every row works on a schema lane of `<fixtures>/jsonschema-benchmark/<name>/` (the first argument, `bench/fixtures` by
 // default), and a missing file ends the probe. The documents of the schema and of the lane's instances are built once in
 // setup, outside every timed region, since the two sides read JSON with different readers. What each row times:
-//   read_<lane>      `schema.read` of the schema document to a description, destroyed each run. v1 cannot read a built
-//                    document, so its read, compile and convert rows include a JSON parse that root does in setup: the
+//   compile_<lane>   `schema.compile_document`: the read and `check.compile`, destroyed each run. v1 cannot read a
+//                    built document, so its compile and convert rows include a JSON parse that root does in setup: the
 //                    comparable v1 figure is that row minus its v1-only `parse_<lane>` row.
-//   compile_<lane>   `schema.compile_document`: the read and `check.compile`, destroyed each run.
 //   infer_<lane>     `infer_document` over the lane's first `INFER_BYTES` of instances, then `inferred`.
-//   write_<lane>     `write_schema` of the read description, to a document. v1 writes JSON text.
+//   write_<lane>     `write_schema` of the compiled description, to a document. v1 writes JSON text.
 //   convert_<lane>   `convert_to_2020_12` of the draft-07 schema document (a read and a `write_schema`). v1 reads, then
 //                    writes JSON text.
 //   sample_<lane>    `schema.sample` of `SAMPLES` documents from one seed, each checked by the sampler. v1 writes each
@@ -52,8 +51,10 @@ Lane :: struct {
 	name:      string,
 	bytes:     int, // the schema text
 	doc:       tape.Document,
-	desc:      rules.Description,
-	narrowed:  rules.Description,
+	comp:      ^schema.Compiled,
+	desc:      ^rules.Description,
+	narrow:    ^schema.Compiled,
+	narrowed:  ^rules.Description,
 	has_narrow: bool,
 	narrow_doc: tape.Document,
 	buffers:    [dynamic][]u8, // the texts the documents view, freed with the lane
@@ -97,9 +98,9 @@ read_prefix :: proc(path: string) -> string {
 lane_destroy :: proc(l: ^Lane) {
 	for &d in l.insts { tape.destroy_document(&d) }
 	for &s in l.sinks { check.sink_destroy(&s) }
-	rules.description_destroy(&l.desc)
+	schema.destroy(l.comp)
 	if l.has_narrow {
-		rules.description_destroy(&l.narrowed)
+		schema.destroy(l.narrow)
 		tape.destroy_document(&l.narrow_doc)
 	}
 	tape.destroy_document(&l.doc)
@@ -116,12 +117,10 @@ build :: proc(who: string, text: []u8) -> tape.Document {
 	return doc
 }
 
-read_desc :: proc(who: string, doc: ^tape.Document) -> rules.Description {
-	res: schema.Resolver
-	defer schema.resolver_destroy(&res)
-	d, err := schema.read(doc, tape.ROOT, &res)
-	if err.kind != .None { fail("%s: read failed: %v %s", who, err.kind, err.keyword) }
-	return d
+compiled :: proc(who: string, doc: ^tape.Document) -> ^schema.Compiled {
+	c, err := schema.compile_document(doc)
+	if err.kind != .None { fail("%s: compile failed: %v %s", who, err.kind, err.keyword) }
+	return c
 }
 
 // The schema text with `maxProperties` put before its first object `type`, or nothing when it has none.
@@ -173,16 +172,16 @@ lane_load :: proc(fixtures, name: string) -> ^Lane {
 	l.name, l.bytes = name, len(text)
 	append(&l.buffers, text)
 	l.doc = build(name, text)
-	l.desc = read_desc(name, &l.doc)
+	l.comp = compiled(name, &l.doc)
+	l.desc = l.comp.description
 	if ntext, ok := narrowed_text(string(text)); ok {
 		append(&l.buffers, transmute([]u8)ntext)
 		l.narrow_doc = build(name, transmute([]u8)ntext)
-		l.narrowed, l.has_narrow = read_desc(name, &l.narrow_doc), true
+		l.narrow, l.has_narrow = compiled(name, &l.narrow_doc), true
+		l.narrowed = l.narrow.description
 	}
 
-	c, cerr := schema.compile_document(&l.doc)
-	if cerr.kind != .None { fail("%s: compile failed: %v %s", name, cerr.kind, cerr.keyword) }
-	defer schema.destroy(c)
+	c := l.comp
 
 	rest := read_prefix(fmt.tprintf("%s/instances.jsonl", dir))
 	append(&l.buffers, transmute([]u8)rest)
@@ -224,16 +223,6 @@ description_size :: proc(d: ^rules.Description) -> u64 {
 	return u64(len(d.nodes)) + u64(len(d.arrays)) << 16 + u64(len(d.objects)) << 32 + u64(len(d.texts)) << 48
 }
 
-bench_read :: proc(c: ^Case) -> u64 {
-	defer free_all(context.temp_allocator)
-	res: schema.Resolver
-	defer schema.resolver_destroy(&res)
-	d, err := schema.read(&c.lane.doc, tape.ROOT, &res)
-	n := description_size(&d) + u64(err.kind)
-	rules.description_destroy(&d)
-	return n
-}
-
 bench_compile :: proc(c: ^Case) -> u64 {
 	defer free_all(context.temp_allocator)
 	comp, err := schema.compile_document(&c.lane.doc)
@@ -266,7 +255,7 @@ bench_infer :: proc(c: ^Case) -> u64 {
 
 bench_write :: proc(c: ^Case) -> u64 {
 	defer free_all(context.temp_allocator)
-	doc, err := schema.write_schema(&c.lane.desc)
+	doc, err := schema.write_schema(c.lane.desc)
 	n := u64(len(doc.nodes)) + u64(err.kind)
 	tape.destroy_document(&doc)
 	return n
@@ -284,7 +273,7 @@ sample_options :: proc() -> schema.Sample_Options { return {seed = 7, count = SA
 
 bench_sample :: proc(c: ^Case) -> u64 {
 	defer free_all(context.temp_allocator)
-	docs, err := schema.sample(&c.lane.desc, sample_options())
+	docs, err := schema.sample(c.lane.desc, sample_options())
 	n := u64(len(docs)) + u64(err.kind)
 	for &d in docs {
 		n += u64(len(d.nodes))
@@ -302,9 +291,9 @@ compare_run :: proc(old, new: ^rules.Description) -> u64 {
 	return n
 }
 
-bench_compare_same :: proc(c: ^Case) -> u64 { return compare_run(&c.lane.desc, &c.lane.desc) }
+bench_compare_same :: proc(c: ^Case) -> u64 { return compare_run(c.lane.desc, c.lane.desc) }
 
-bench_compare_narrowed :: proc(c: ^Case) -> u64 { return compare_run(&c.lane.desc, &c.lane.narrowed) }
+bench_compare_narrowed :: proc(c: ^Case) -> u64 { return compare_run(c.lane.desc, c.lane.narrowed) }
 
 bench_report :: proc(c: ^Case) -> u64 {
 	defer free_all(context.temp_allocator)
@@ -345,14 +334,13 @@ main :: proc() {
 	fixtures := os.args[1] if len(os.args) > 1 else "bench/fixtures"
 	for name in LANES {
 		l := lane_load(fixtures, name)
-		add("read", l, l.bytes, fmt.aprintf("nodes=%d", len(l.desc.nodes)), bench_read)
 		add("compile", l, l.bytes, "ok", bench_compile)
 		if len(l.insts) == 0 { fail("%s: no instances", name) }
 		inferred, iok := infer_of(l)
 		if !iok || len(inferred.nodes) == 0 { fail("%s: infer failed", name) }
 		rules.description_destroy(&inferred)
 		add("infer", l, l.inst_text, "ok", bench_infer)
-		if w, err := schema.write_schema(&l.desc); err.kind == .None && len(w.nodes) > 0 {
+		if w, err := schema.write_schema(l.desc); err.kind == .None && len(w.nodes) > 0 {
 			tape.destroy_document(&w)
 			add("write", l, l.bytes, "ok", bench_write)
 		} else {
@@ -364,16 +352,16 @@ main :: proc() {
 		} else {
 			skip("convert", l, err.kind, err.keyword)
 		}
-		if docs, err := schema.sample(&l.desc, sample_options()); err.kind == .None && len(docs) == SAMPLES {
+		if docs, err := schema.sample(l.desc, sample_options()); err.kind == .None && len(docs) == SAMPLES {
 			for &d in docs { tape.destroy_document(&d) }
 			delete(docs)
 			add("sample", l, l.bytes, fmt.aprintf("samples=%d", SAMPLES), bench_sample)
 		} else {
 			skip("sample", l, err.kind, err.keyword)
 		}
-		add("compare_same", l, l.bytes, verdicts(&l.desc, &l.desc), bench_compare_same)
+		add("compare_same", l, l.bytes, verdicts(l.desc, l.desc), bench_compare_same)
 		if l.has_narrow {
-			add("compare_narrowed", l, l.bytes, verdicts(&l.desc, &l.narrowed), bench_compare_narrowed)
+			add("compare_narrowed", l, l.bytes, verdicts(l.desc, l.narrowed), bench_compare_narrowed)
 		} else {
 			skip("compare_narrowed", l, "no object type")
 		}

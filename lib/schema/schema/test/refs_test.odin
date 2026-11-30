@@ -6,8 +6,6 @@ import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
-import "stury:lib/schema/check"
-import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:test/mock"
 import "stury:test/util"
@@ -156,42 +154,6 @@ vfs_custom_meta_vocabulary_and_embedded_meta_ref :: proc(t: ^testing.T) {
 	expect_valid(t, c_meta, `{"minLength": -5}`, false)
 }
 
-
-@(test)
-read_without_resolver_vendored_meta_no_uaf :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	// A description read through a resolver that loads a vendored meta-schema holds no view into anything the
-	// resolver frees before it.
-	doc := built(t, `{"$ref": "https://json-schema.org/draft/2020-12/schema"}`)
-	defer tape.destroy_document(&doc)
-
-	res := schema.Resolver{opts = {meta = reader()}}
-	defer schema.resolver_destroy(&res)
-	desc, rerr := schema.read(&doc, tape.ROOT, &res)
-	defer schema.error_destroy(&rerr)
-	testing.expect_value(t, rerr.kind, schema.Error_Kind.None)
-	defer rules.description_destroy(&desc)
-
-	plan, cerr := check.compile(&desc)
-	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
-	defer check.plan_destroy(&plan)
-
-	ok_res := mock.check_text(`{"type": "integer", "minimum": 0}`, &plan)
-	defer check.result_destroy(&ok_res)
-	testing.expect(t, ok_res.valid)
-
-	bad_res := mock.check_text(`{"type": "not-a-type"}`, &plan)
-	defer check.result_destroy(&bad_res)
-	testing.expect(t, !bad_res.valid)
-
-	// Serializing `desc` exercises every materialized `default` and `enum` value under ASan.
-	written_doc, werr := schema.write_schema(&desc)
-	defer schema.error_destroy(&werr)
-	testing.expect_value(t, werr.kind, schema.Error_Kind.None)
-	defer tape.destroy_document(&written_doc)
-	testing.expect(t, written(t, &written_doc) != "")
-}
 
 @(test)
 vendored_meta_schemas_read_through_the_meta_reader :: proc(t: ^testing.T) {
