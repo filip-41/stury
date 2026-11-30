@@ -25,7 +25,7 @@ from .graph import (
     target_arch,
     target_os,
 )
-from .layers import check_layers, check_test_deadlines
+from .layers import QUERY_FRONTENDS, check_layers, check_test_deadlines
 from .sched import Job, run_jobs, shard_jobs
 from .targets import (
     BUILD_DIR,
@@ -272,7 +272,9 @@ def _check_jobs(
         if p.startswith("lib/base/"):
             for tgt in FREESTANDING_TARGETS:
                 add_check(p, tgt)
-        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/")):
+        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/")) or p in QUERY_FRONTENDS:
+            # Format packages use `#must_tail` (needing `-target-features:tail-call`, which `odin check` does not
+            # accept) and are built and executed on wasm32 via `test/probes/wasm_*`.
             add_check(p, "freestanding_wasm32")
 
     for p in test_pkgs:

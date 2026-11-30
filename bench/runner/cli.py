@@ -66,12 +66,16 @@ def _run_one(
     roles = ["a"] + ["b"] * (len(specs) - 1)
     sides = [make_side(spec, probe_name, args.probe_src, role) for spec, role in zip(specs, roles)]
     ranged = bool(args.range)
+    skip_missing = ranged or args.affected
     for s in sides:
-        if s.missing and not ranged:
+        if s.missing and not skip_missing:
             raise SystemExit(f"{s.label} lacks {', '.join(s.missing)}, which the {probe_slug} probe needs")
         if s.missing:
             run.notes.append(f"`{s.label}` skipped: it lacks {', '.join(s.missing)}")
     sides = [s for s in sides if not s.missing]
+    if len(sides) < 2:
+        run.notes.append("not run: fewer than two sides can build the probe")
+        return run
     run.peer = any(s.cmd for s in sides)
     if run.peer:
         run.notes.append("another program is a side: ratios only, no verdicts")

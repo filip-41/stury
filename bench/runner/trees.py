@@ -26,31 +26,72 @@ def _main_checkout() -> Path:
 MAIN_CHECKOUT = _main_checkout()
 BUILD_ROOT = MAIN_CHECKOUT / "build" / "bench"
 TREES_DIR = BUILD_ROOT / "trees"
-# What a probe build reads from a revision: the library, the probes and the mock formats probes share with tests.
-TREE_PATHS = ("lib", "bench", "test/mock")
+# Top-level directories excluded from archived revisions and `stury:` source scans.
+# `bench/` is archived for `--probe-src each`, but is not part of the `stury:` package collection.
+NON_TREE_DIRS = frozenset({"next", "docs", "examples", "tools", "build", "lab", "tmp"})
+NON_SOURCE_DIRS = NON_TREE_DIRS | {"bench"}
 LOAD_RE = re.compile(r'#load\(\s*"([^"]+)"')
 
 
+def _is_excluded_dir(name: str, excluded: frozenset[str]) -> bool:
+    return name.startswith(".") or name.endswith(".dSYM") or name in excluded
+
+
+def rev_tree_paths(rev: str, *, include_bench: bool = True) -> list[str]:
+    """Lists top-level directories present in `rev` for probe builds (every root package, plus `bench` if requested)."""
+    excluded = NON_TREE_DIRS if include_bench else NON_SOURCE_DIRS
+    r = subprocess.run(["git", "ls-tree", "-z", rev], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+    paths: list[str] = []
+    for entry in r.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, name = entry.split("\t", 1)
+        if meta.split()[1] == "tree" and not _is_excluded_dir(name, excluded):
+            paths.append(name)
+    return sorted(paths)
+
+
+def disk_source_roots(root: Path) -> list[str]:
+    """Lists top-level directories on disk under `root` that may hold `stury:` Odin packages."""
+    if not root.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and not _is_excluded_dir(entry.name, NON_SOURCE_DIRS)
+    )
+
+
 def fill_loads(root: Path) -> list[str]:
-    """Copies the files `lib/` `#load`s that `root` lacks from the main checkout, where they exist untracked.
+    """Copies files root Odin sources `#load` that `root` lacks from the main checkout, where they exist untracked.
 
     Generated tables with no generator (the IDNA tables) are not in git, so a revision or a fresh worktree builds
     with the main checkout's copy. Returns the paths copied.
     """
     copied: list[str] = []
-    lib = root / "lib"
-    if not lib.is_dir() or root == MAIN_CHECKOUT:
+    resolved_root = root.resolve()
+    if resolved_root == MAIN_CHECKOUT:
         return copied
-    for src in lib.rglob("*.odin"):
-        for rel in LOAD_RE.findall(src.read_text(encoding="utf-8", errors="replace")):
-            want = (src.parent / rel).resolve()
-            if want.exists() or not want.is_relative_to(root.resolve()):
-                continue
-            have = MAIN_CHECKOUT / want.relative_to(root.resolve())
-            if have.is_file():
-                want.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(have, want)
-                copied.append(str(want.relative_to(root.resolve())))
+    for top in disk_source_roots(root):
+        for dirpath, dirnames, filenames in os.walk(root / top):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d != "__pycache__" and not d.endswith(".dSYM")
+            )
+            dp = Path(dirpath)
+            for fname in sorted(filenames):
+                if not fname.endswith(".odin"):
+                    continue
+                src = dp / fname
+                for rel in LOAD_RE.findall(src.read_text(encoding="utf-8", errors="replace")):
+                    want = (src.parent / rel).resolve()
+                    if want.exists() or not want.is_relative_to(resolved_root):
+                        continue
+                    have = MAIN_CHECKOUT / want.relative_to(resolved_root)
+                    if have.is_file():
+                        want.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(have, want)
+                        copied.append(str(want.relative_to(resolved_root)))
     return copied
 
 
@@ -118,32 +159,42 @@ def materialize_tree(spec: str) -> SourceTree:
     full_sha = rev_of(spec)
     dest = TREES_DIR / full_sha
     marker = dest / ".extracted"
-    if not marker.is_file():
+    paths = rev_tree_paths(full_sha, include_bench=True)
+    expected_marker = "\n".join([full_sha, *paths]) + "\n"
+    if not (marker.is_file() and marker.read_text(encoding="utf-8", errors="replace") == expected_marker):
         TREES_DIR.mkdir(parents=True, exist_ok=True)
         tmp_dir = TREES_DIR / f".tmp-{full_sha}-{os.getpid()}-{secrets.token_hex(4)}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tar_path = tmp_dir / "archive.tar"
         try:
-            paths = [p for p in TREE_PATHS if _rev_has(full_sha, p)]
-            subprocess.run(
-                ["git", "archive", "--format=tar", f"--output={tar_path}", full_sha, *paths],
-                cwd=REPO_ROOT,
-                check=True,
-                capture_output=True,
-            )
-            with tarfile.open(tar_path, "r") as tf:
-                if hasattr(tarfile, "data_filter"):
-                    tf.extractall(tmp_dir, filter="data")
+            if paths:
+                subprocess.run(
+                    ["git", "archive", "--format=tar", f"--output={tar_path}", full_sha, *paths],
+                    cwd=REPO_ROOT,
+                    check=True,
+                    capture_output=True,
+                )
+                with tarfile.open(tar_path, "r") as tf:
+                    if hasattr(tarfile, "data_filter"):
+                        tf.extractall(tmp_dir, filter="data")
+                    else:
+                        tf.extractall(tmp_dir)
+                tar_path.unlink(missing_ok=True)
+            (tmp_dir / ".extracted").write_text(expected_marker, encoding="utf-8")
+            if dest.exists():
+                stale = TREES_DIR / f".stale-{full_sha}-{os.getpid()}-{secrets.token_hex(4)}"
+                try:
+                    os.replace(dest, stale)
+                except OSError:
+                    pass
                 else:
-                    tf.extractall(tmp_dir)
-            tar_path.unlink(missing_ok=True)
-            (tmp_dir / ".extracted").write_text(full_sha + "\n", encoding="utf-8")
+                    shutil.rmtree(stale, ignore_errors=True)
             try:
                 os.replace(tmp_dir, dest)
             except OSError:
                 # Another concurrent process won the extraction race.
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                if not marker.is_file():
+                if not (marker.is_file() and marker.read_text(encoding="utf-8", errors="replace") == expected_marker):
                     raise
         except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -152,8 +203,3 @@ def materialize_tree(spec: str) -> SourceTree:
     fill_loads(dest)
     label = full_sha[:9] if full_sha.startswith(spec) else f"{spec}({full_sha[:9]})"
     return SourceTree(spec=spec, label=label, path=dest, is_worktree=False, rev=full_sha)
-
-
-def _rev_has(rev: str, path: str) -> bool:
-    r = subprocess.run(["git", "cat-file", "-e", f"{rev}:{path}"], cwd=REPO_ROOT, capture_output=True)
-    return r.returncode == 0

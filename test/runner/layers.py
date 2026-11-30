@@ -37,8 +37,14 @@ def _is_test(rel: str) -> bool:
     return "test" in parts or parts[0] == "testkit"
 
 
-def _is_format(rel: str) -> bool:
-    return _layer(rel) == len(LAYERS) and rel != HOST and rel not in TOP_EDGES and rel not in QUERY_FRONTENDS
+def is_format(rel: str) -> bool:
+    return (
+        not _is_test(rel)
+        and _layer(rel) == len(LAYERS)
+        and rel != HOST
+        and rel not in TOP_EDGES
+        and rel not in QUERY_FRONTENDS
+    )
 
 
 def _allowed(src: str, dst: str) -> bool:
@@ -60,7 +66,7 @@ def _allowed(src: str, dst: str) -> bool:
     if src == "cli":
         return dst in TOP_EDGES["cli"] or dst in CLI_ALLOWED_LIB
     if src in TOP_EDGES:
-        return d < len(LAYERS) or dst == HOST or dst in TOP_EDGES[src] or _is_format(dst)
+        return d < len(LAYERS) or dst == HOST or dst in TOP_EDGES[src] or is_format(dst)
     # Formats and host may only import layers below `lib/query`.
     return d < len(LAYERS) - 1
 
