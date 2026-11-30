@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
 @(require_results)
@@ -43,7 +44,7 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 
 	b := strings.builder_make(a)
 	odin_put(&b, "// The types of a schema's values, written by stury's schema.write_odin.\npackage ", package_name, "\n\n")
-	if s.fragments { s.imports += {.Schema, .Strings} }
+	if s.fragments { s.imports += {.Schema, .Strings, .Json} }
 	if !s.defaults || s.fragments || s.factories { strings.write_string(&b, "import \"base:runtime\"\n") }
 	for name, i in ODIN_IMPORTS {
 		if Odin_Import(i) in s.imports { strings.write_string(&b, name) }
@@ -73,7 +74,7 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 REGISTER_FRAGMENT ::
 	"\n// Adds the JSON Schema `text` to the rules of `T`.\n" +
 	"register_fragment :: proc(reg: ^model.Registry, T: typeid, text: string) -> model.Error {\n" +
-	"\ts, serr := schema.compile_json(transmute([]u8)text)\n" +
+	"\ts, serr := schema.compile_text(transmute([]u8)text, {reader = {format = json.as(.Json), reads = json.reads(.Json)}})\n" +
 	"\tif serr.kind != .None {\n" +
 	"\t\tdefer schema.error_destroy(&serr)\n" +
 	"\t\tif serr.kind == .No_Memory { return runtime.Allocator_Error.Out_Of_Memory }\n" +
@@ -89,7 +90,7 @@ REGISTER_FRAGMENT ::
 	"\treturn nil\n}\n"
 
 @(private = "file")
-Odin_Import :: enum u8 { Uuid, Strings, Time, Rules, Schema }
+Odin_Import :: enum u8 { Uuid, Strings, Time, Rules, Schema, Json }
 
 @(private = "file", rodata)
 ODIN_IMPORTS := [Odin_Import]string {
@@ -98,6 +99,7 @@ ODIN_IMPORTS := [Odin_Import]string {
 	.Time    = "import \"core:time\"\n",
 	.Rules   = "import rules \"stury:lib/schema/rules\"\n",
 	.Schema  = "import schema \"stury:lib/schema/schema\"\n",
+	.Json    = "import \"stury:json\"\n",
 }
 
 @(private = "file")
@@ -836,15 +838,89 @@ fragment_registered :: proc(s: ^Source, type: string, f: rules.Node, first: stri
 	root := node_added(s, f)
 	fragment := s.d^
 	fragment.root = root
-	text, werr := write_schema(&fragment, {}, s.a)
+	doc, werr := write_schema(&fragment, s.a)
 	if werr.kind != .None {
 		odin_refuse(s, werr.keyword if werr.keyword != "" else first)
 		return
 	}
+	defer tape.destroy_document(&doc)
+	text, terr := fragment_json(&doc, s.a)
+	if terr != nil {
+		odin_refuse(s, first)
+		return
+	}
 	s.fragments = true
 	odin_put(&s.registers, "\tregister_fragment(reg, ", type, ", ")
-	odin_literal(&s.registers, string(text))
+	odin_literal(&s.registers, text)
 	strings.write_string(&s.registers, ") or_return\n")
+}
+
+@(private = "file")
+Fragment_Json :: struct {
+	b:           strings.Builder,
+	objects:     [dynamic]bool, // per open container, whether it is an object
+	after_value: bool,
+	after_key:   bool,
+}
+
+// The compact JSON text of `doc`, in `allocator`. The generated code reads it back with the JSON reader.
+@(private = "file")
+fragment_json :: proc(doc: ^tape.Document, allocator: runtime.Allocator) -> (text: string, err: write.Error) {
+	w := Fragment_Json{b = strings.builder_make(allocator), objects = make([dynamic]bool, allocator)}
+	defer delete(w.objects)
+	write.tokens_of(doc, tape.ROOT, &w, fragment_token, allocator) or_return
+	return strings.to_string(w.b), nil
+}
+
+@(private = "file")
+fragment_token :: proc(w: ^Fragment_Json, kind: write.Token_Kind, text: string) -> write.Error {
+	if kind == .Close {
+		closing := pop(&w.objects)
+		strings.write_byte(&w.b, '}' if closing else ']')
+		w.after_value = true
+		return nil
+	}
+	if w.after_value && !w.after_key { strings.write_byte(&w.b, ',') }
+	w.after_key, w.after_value = false, false
+	switch kind {
+	case .Key:
+		fragment_quoted(&w.b, text)
+		strings.write_byte(&w.b, ':')
+		w.after_key = true
+	case .String:
+		fragment_quoted(&w.b, text)
+		w.after_value = true
+	case .Object, .Array:
+		strings.write_byte(&w.b, '{' if kind == .Object else '[')
+		append(&w.objects, kind == .Object) or_return
+	case .Number: strings.write_string(&w.b, text); w.after_value = true
+	case .Null:   strings.write_string(&w.b, "null"); w.after_value = true
+	case .True:   strings.write_string(&w.b, "true"); w.after_value = true
+	case .False:  strings.write_string(&w.b, "false"); w.after_value = true
+	case .Close:
+	}
+	return nil
+}
+
+@(private = "file")
+fragment_quoted :: proc(b: ^strings.Builder, s: string) {
+	hex := "0123456789abcdef"
+	strings.write_byte(b, '"')
+	for c in transmute([]u8)s {
+		switch c {
+		case '"':  strings.write_string(b, `\"`)
+		case '\\': strings.write_string(b, `\\`)
+		case '\n': strings.write_string(b, `\n`)
+		case '\r': strings.write_string(b, `\r`)
+		case '\t': strings.write_string(b, `\t`)
+		case 0 ..< 0x20:
+			strings.write_string(b, `\u00`)
+			strings.write_byte(b, hex[c >> 4])
+			strings.write_byte(b, hex[c & 0xF])
+		case: strings.write_byte(b, c)
+		}
+	}
+	strings.write_byte(b, '"')
 }
 
 @(private = "file")

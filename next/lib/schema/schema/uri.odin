@@ -1,43 +1,53 @@
-// RFC 3986 URI resolution, normalization, percent-decoding, and anchor validation.
+// RFC 3986 reference resolution and normalization for `$id` and `$ref`, percent-decoding, and anchor names.
 package schema
 
 import "base:runtime"
-import "core:encoding/hex"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/schema/rules"
 
+// The reference `ref` resolved against `base`, normalized so equal URIs compare equal as strings: lower-case scheme and
+// host, upper-case percent escapes, unreserved bytes unescaped and dot segments removed.
+@(private, require_results)
 uri_resolve :: proc(base, ref: string, allocator := context.allocator) -> string {
-	r, b := rules.uri_split(ref), rules.uri_split(base)
-	t := r
 	tmp_path: string
-	tmp_path_owned := false
-	defer if tmp_path_owned { delete(tmp_path, allocator) }
-	if !r.has_scheme {
-		t.scheme, t.has_scheme = b.scheme, b.has_scheme
-		if !r.has_authority {
-			t.authority, t.has_authority = b.authority, b.has_authority
-			switch {
-			case r.path == "":
-				t.path = b.path
-				if !r.has_query { t.query, t.has_query = b.query, b.has_query }
-			case r.path[0] == '/':
-			case b.has_authority && b.path == "":
-				tmp_path, tmp_path_owned = strings.concatenate({"/", r.path}, allocator), true
-				t.path = tmp_path
-			case:
-				tmp_path, tmp_path_owned = strings.concatenate({b.path[:strings.last_index_byte(b.path, '/') + 1], r.path}, allocator), true
-				t.path = tmp_path
-			}
-		}
+	defer delete(tmp_path, allocator)
+	return normalized(merged(rules.uri_split(base), rules.uri_split(ref), &tmp_path, allocator), allocator)
+}
+
+// RFC 3986 section 5.2.2. A merged path is allocated in `tmp_path`, which the caller frees.
+@(private = "file")
+merged :: proc(b, r: rules.Uri, tmp_path: ^string, allocator: runtime.Allocator) -> (t: rules.Uri) {
+	t = r
+	if r.has_scheme { return }
+	t.scheme, t.has_scheme = b.scheme, b.has_scheme
+	if r.has_authority { return }
+	t.authority, t.has_authority = b.authority, b.has_authority
+	switch {
+	case r.path == "":
+		t.path = b.path
+		if !r.has_query { t.query, t.has_query = b.query, b.has_query }
+	case r.path[0] == '/':
+	case b.has_authority && b.path == "":
+		tmp_path^ = strings.concatenate({"/", r.path}, allocator)
+		t.path = tmp_path^
+	case:
+		tmp_path^ = strings.concatenate({b.path[:strings.last_index_byte(b.path, '/') + 1], r.path}, allocator)
+		t.path = tmp_path^
 	}
-	scheme_low := strings.to_lower(t.scheme, allocator)
-	defer delete(scheme_low, allocator)
+	return
+}
+
+@(private = "file")
+normalized :: proc(t: rules.Uri, allocator: runtime.Allocator) -> string {
+	scheme, scheme_owned := lowered(t.scheme, allocator)
+	defer if scheme_owned { delete(scheme, allocator) }
 
 	authority, auth_owned := normal_escapes(t.authority, allocator)
 	defer if auth_owned { delete(authority, allocator) }
 	host_idx := strings.last_index_byte(authority, '@') + 1
-	host_low := strings.to_lower(authority[host_idx:], allocator)
-	defer delete(host_low, allocator)
+	host, host_owned := lowered(authority[host_idx:], allocator)
+	defer if host_owned { delete(host, allocator) }
 
 	norm_path, norm_path_owned := normal_escapes(t.path, allocator)
 	defer if norm_path_owned { delete(norm_path, allocator) }
@@ -50,19 +60,40 @@ uri_resolve :: proc(base, ref: string, allocator := context.allocator) -> string
 	defer if norm_frag_owned { delete(norm_frag, allocator) }
 
 	return strings.concatenate({
-		scheme_low, ":" if t.has_scheme else "", "//" if t.has_authority else "",
-		authority[:host_idx], host_low, clean_path,
+		scheme, ":" if t.has_scheme else "", "//" if t.has_authority else "",
+		authority[:host_idx], host, clean_path,
 		"?" if t.has_query else "", norm_query, "#" if t.has_fragment else "", norm_frag,
 	}, allocator)
 }
 
-@(private)
+// `s` in lower case outside percent escapes, which keep their upper-case hex digits, and whether it was copied.
+@(private = "file")
+lowered :: proc(s: string, allocator: runtime.Allocator) -> (string, bool) {
+	needs := false
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '%' { i += 2 } else if 'A' <= s[i] && s[i] <= 'Z' { needs = true; break }
+	}
+	if !needs { return s, false }
+	out, err := make([]u8, len(s), allocator)
+	if err != nil { return s, false }
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '%' {
+			for j in i ..< min(i + 3, len(s)) { out[j] = s[j] }
+			i += 2
+		} else {
+			out[i] = s[i] + 32 if 'A' <= s[i] && s[i] <= 'Z' else s[i]
+		}
+	}
+	return string(out), true
+}
+
+@(private = "file")
 normal_escapes :: proc(part: string, allocator: runtime.Allocator) -> (string, bool) {
 	if strings.index_byte(part, '%') < 0 { return part, false }
 	out := make([dynamic]u8, 0, len(part), allocator)
 	for i := 0; i < len(part); i += 1 {
 		b, ok := u8(0), false
-		if part[i] == '%' && i + 2 < len(part) { b, ok = hex.decode_sequence(part[i + 1:i + 3]) }
+		if part[i] == '%' && i + 2 < len(part) { b, ok = hex_byte(part[i + 1:i + 3]) }
 		if !ok { append(&out, part[i]); continue }
 		if ('A' <= b && b <= 'Z') || ('a' <= b && b <= 'z') || ('0' <= b && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
 			append(&out, b)
@@ -75,7 +106,15 @@ normal_escapes :: proc(part: string, allocator: runtime.Allocator) -> (string, b
 	return string(out[:]), true
 }
 
-@(private)
+// The byte two hex digits spell. `digits` has two bytes.
+@(private = "file")
+hex_byte :: proc "contextless" (digits: string) -> (u8, bool) {
+	hi, lo := spell.HEX_NIBBLE[digits[0]], spell.HEX_NIBBLE[digits[1]]
+	return hi << 4 | lo, (hi | lo) & 0xf0 == 0
+}
+
+// RFC 3986 section 5.2.4.
+@(private = "file")
 remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool) {
 	if strings.index_byte(path, '.') < 0 { return path, false }
 	out := make([dynamic]u8, 0, len(path), allocator)
@@ -97,6 +136,7 @@ remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool
 	return string(out[:]), true
 }
 
+// The text of a URI fragment with its percent escapes decoded, whether it had any, and whether they were all valid.
 @(private)
 percent_decode :: proc(s: string, allocator: runtime.Allocator) -> (string, bool, bool) {
 	if strings.index_byte(s, '%') < 0 { return s, false, true }
@@ -104,7 +144,7 @@ percent_decode :: proc(s: string, allocator: runtime.Allocator) -> (string, bool
 	for i := 0; i < len(s); i += 1 {
 		if s[i] != '%' { append(&out, s[i]); continue }
 		if i + 2 >= len(s) { delete(out); return "", false, false }
-		b, ok := hex.decode_sequence(s[i + 1:i + 3])
+		b, ok := hex_byte(s[i + 1:i + 3])
 		if !ok { delete(out); return "", false, false }
 		append(&out, b)
 		i += 2
@@ -112,12 +152,17 @@ percent_decode :: proc(s: string, allocator: runtime.Allocator) -> (string, bool
 	return string(out[:]), true, true
 }
 
+// Whether `s` is a plain name for `$anchor` or a `#name` `$id` under `draft`. The drafts up to 2019-09 take a letter
+// first and allow colons, 2020-12 takes a letter or underscore first and no colon.
 @(private)
-is_anchor :: proc "contextless" (s: string) -> bool {
+is_anchor :: proc "contextless" (s: string, draft: Draft) -> bool {
 	for c, i in transmute([]u8)s {
 		switch c {
-		case 'A' ..= 'Z', 'a' ..= 'z', '_':
+		case 'A' ..= 'Z', 'a' ..= 'z':
+		case '_': if draft <= .D2019_09 && i == 0 { return false }
 		case '0' ..= '9', '-', '.': if i == 0 { return false }
+		case ':': if draft > .D2019_09 { return false }
+			if i == 0 { return false }
 		case: return false
 		}
 	}

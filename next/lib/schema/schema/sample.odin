@@ -1,12 +1,11 @@
-// Seeded deterministic JSON sample generator for `rules.Description` verified against `check.check_document`.
-// Zero `core:mem/virtual`, zero `context.temp_allocator`, explicit depth bound, WASM-clean.
+// Seeded deterministic sample documents of a `rules.Description`, each verified against `check.check_document`.
+// Zero `core:mem/virtual`, zero `context.temp_allocator`, explicit depth bound.
 package schema
 
 import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/kernel"
@@ -24,11 +23,10 @@ Sample_Options :: struct {
 	size:          int,
 	invalid:       bool,
 	format_assert: bool,
-	indent:        u8,
-	tab:           bool,
 }
 
-Sample_Sink :: #type proc(text: []u8, user: rawptr)
+// Takes each sample, a document borrowed for the call: it does not own its source, which the sampler frees afterwards.
+Sample_Sink :: #type proc(doc: ^tape.Document, user: rawptr)
 
 @(private = "file")
 Part :: struct {
@@ -47,6 +45,9 @@ Gen :: struct {
 	eval:    ^mem.Dynamic_Arena,
 	eval_a:  runtime.Allocator,
 	backing: runtime.Allocator,
+	// The last sample `eval_sample` accepted, built on the eval arena, which holds it until the next evaluation.
+	tokens:  write.Token_Tape,
+	doc:     tape.Document,
 }
 
 @(private = "file")
@@ -71,7 +72,7 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 	asserted := asserting(d, opts.format_assert, allocator)
 	defer asserting_destroy(&asserted, opts.format_assert, allocator)
 	plan, cerr := check.compile(&asserted, allocator)
-	if cerr.kind != .None { return Error{kind = .Compile, keyword = cerr.keyword, compile_err = cerr} }
+	if cerr.kind != .None { return compile_failure(cerr) }
 	defer check.plan_destroy(&plan)
 
 	arena, eval_arena: mem.Dynamic_Arena
@@ -92,26 +93,27 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 	for _ in 0 ..< max(opts.count, 1) {
 		mem.dynamic_arena_reset(&arena)
 		mem.dynamic_arena_reset(&eval_arena)
-		text, ok := draw_verified_text(&g, &plan, opts)
-		if !ok { return no_sample_error(&g, .No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
-		sink(text, user)
+		if !draw_verified(&g, &plan, opts) { return no_sample_error(&g, .No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
+		sink(&g.doc, user)
 	}
 	return {}
 }
 
 @(require_results)
-sample :: proc(d: ^rules.Description, opts := Sample_Options{}, allocator := context.allocator) -> ([][]u8, Error) {
-	Collect :: struct { list: [dynamic][]u8, oom: bool }
-	ctx := Collect{list = make([dynamic][]u8, allocator)}
-	err := sample_each(d, opts, proc(text: []u8, user: rawptr) {
+sample :: proc(d: ^rules.Description, opts := Sample_Options{}, allocator := context.allocator) -> ([]tape.Document, Error) {
+	Collect :: struct { list: [dynamic]tape.Document, oom: bool }
+	ctx := Collect{list = make([dynamic]tape.Document, allocator)}
+	err := sample_each(d, opts, proc(doc: ^tape.Document, user: rawptr) {
 		c := (^Collect)(user)
 		if c.oom { return }
-		cp, cerr := slice.clone(text, c.list.allocator)
+		owning := doc^
+		owning.flags += {.Owns_Src}
+		cp, cerr := tape.clone_document(&owning, c.list.allocator)
 		if cerr != nil { c.oom = true; return }
-		if _, aerr := append(&c.list, cp); aerr != nil { delete(cp, c.list.allocator); c.oom = true }
+		if _, aerr := append(&c.list, cp); aerr != nil { tape.destroy_document(&cp); c.oom = true }
 	}, &ctx, allocator)
 	if err.kind != .None || ctx.oom {
-		for t in ctx.list { delete(t, allocator) }
+		for &t in ctx.list { tape.destroy_document(&t) }
 		delete(ctx.list)
 		if err.kind == .None { return nil, make_error(.No_Memory, "sample", "out of memory", allocator = allocator) }
 		return nil, err
@@ -190,21 +192,20 @@ through_node :: proc(s: ^Path_Search, node: rules.Node_Index, depth: int, steps:
 eval_sample :: proc(g: ^Gen, plan: ^check.Plan, v: rules.Value, single_fail: bool) -> bool {
 	if g.eval != nil { mem.dynamic_arena_reset(g.eval) }
 	a := g.eval_a if g.eval != nil else g.backing
-	tt: write.Token_Tape
-	doc, ok := value_to_tape(v, &tt, a)
+	ok: bool
+	g.doc, ok = value_to_tape(v, &g.tokens, a)
 	if !ok { return false }
-	defer write.token_tape_drop(&tt)
 	sink: check.Sink
 	if single_fail { check.sink_init(&sink, a) }
 	defer if single_fail { check.sink_destroy(&sink) }
-	res := check.check_document(&doc, plan, {}, &sink if single_fail else nil, a)
+	res := check.check_document(&g.doc, plan, {}, &sink if single_fail else nil, a)
 	valid := res.valid
 	check.result_destroy(&res)
 	return (!valid && len(sink.entries) == 1) if single_fail else valid
 }
 
 @(private = "file")
-draw_verified_text :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> ([]u8, bool) {
+draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool {
 	depth := min(opts.depth if opts.depth > 0 else 4, 32)
 	tries := opts.tries if opts.tries > 0 else 64
 	for attempt in 0 ..< tries {
@@ -212,19 +213,12 @@ draw_verified_text :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> 
 		v, drawn := draw_value(g, {{node = g.d.root}}, depth)
 		if !drawn { continue }
 		if opts.invalid {
-			if bv, brok := break_value(g, plan, v); brok {
-				if bytes, wok := value_to_json(bv, opts.indent, opts.tab, g.scratch, g.scratch); wok { return bytes, true }
-			}
+			if break_value(g, plan, v) { return true }
 		} else if eval_sample(g, plan, v, false) {
-			if bytes, wok := value_to_json(v, opts.indent, opts.tab, g.scratch, g.scratch); wok { return bytes, true }
+			return true
 		}
 	}
-	if opts.invalid {
-		if bv, brok := break_value(g, plan, rules.Null{}); brok {
-			if bytes, wok := value_to_json(bv, opts.indent, opts.tab, g.scratch, g.scratch); wok { return bytes, true }
-		}
-	}
-	return nil, false
+	return opts.invalid && break_value(g, plan, rules.Null{})
 }
 
 @(private = "file")
@@ -622,7 +616,7 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 			if !block_listed(b, e.name) && b.additional != rules.NONE { append(&e.parts, Part{node = b.additional}) }
 		}
 	}
-	seen_deps := make(map[rules.Node_Index]bool, 4, g.scratch)
+	seen_deps := make(map[rules.Node_Index]bool, g.scratch)
 	for _ in 0 ..< 4 {
 		for b_i := 0; b_i < len(blocks); b_i += 1 {
 			b := blocks[b_i]
@@ -737,7 +731,7 @@ draw_key_text :: proc(g: ^Gen, blocks: []^rules.Object, i: int) -> string {
 }
 
 @(private = "file")
-break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> (rules.Value, bool) {
+break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 	v := clone_val(root, g.scratch)
 	at := &v
 	for {
@@ -778,10 +772,10 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> (rules.Val
 		old := at^
 		at^ = mutants[idx]
 		unordered_remove(&mutants, idx)
-		if eval_sample(g, plan, v, true) { return v, true }
+		if eval_sample(g, plan, v, true) { return true }
 		at^ = old
 	}
-	return {}, false
+	return false
 }
 
 @(private = "file")

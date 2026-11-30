@@ -1,5 +1,5 @@
-// Reads a JSON Schema (Draft 4, 6, 7, 2019-09, or 2020-12) from any `tape.Document` into a `rules.Description`.
-// Explicit heap frame stack (`Reader.frames`), zero `core:mem/virtual`, zero `core:os`, zero `context.temp_allocator`, WASM-clean.
+// Reads a schema (Draft 4, 6, 7, 2019-09 or 2020-12) from a `tape.Document` of any format into a `rules.Description`.
+// Schemas nest through an explicit frame stack (`Reader.frames`), not native recursion, so depth costs heap, not stack.
 package schema
 
 import "base:runtime"
@@ -11,55 +11,15 @@ import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-Parse_Proc :: #type proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (doc: tape.Document, err: tape.Error)
-Doc_Load_Proc :: #type proc(data: rawptr, uri: string, allocator: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: Error)
-Bytes_Load_Proc :: #type proc(data: rawptr, uri: string, allocator: runtime.Allocator) -> (bytes: []u8, owned: bool, found: bool)
-
-Ref_Loader :: struct {
-	load_doc:   Doc_Load_Proc,
-	load_bytes: Bytes_Load_Proc,
-	data:       rawptr,
-}
-
-Resolver :: struct {
-	loader:        Ref_Loader,
-	parse:         Parse_Proc,
-	parse_data:    rawptr,
-	draft:         Maybe(Draft),
-	format_assert: bool,
-	documents:     [dynamic]Owned_Doc,
-	texts:         [dynamic][]u8,
-	allocator:     runtime.Allocator,
-}
-
-@(private)
-Owned_Doc :: struct {
-	doc:   ^tape.Document,
-	owned: bool,
-}
-
-resolver_destroy :: proc(res: ^Resolver) {
-	if res == nil { return }
-	a := res.allocator
-	for item in res.documents {
-		if item.owned && item.doc != nil { tape.destroy_document(item.doc) }
-		if item.doc != nil { free(item.doc, a) }
-	}
-	for t in res.texts { delete(t, a) }
-	delete(res.documents)
-	delete(res.texts)
-	res.documents, res.texts = nil, nil
-}
-
 @(private)
 Site :: struct {
-	source: int,
+	source: u32,
 	at:     tape.Node_Index,
 }
 
 @(private)
 Scope :: struct {
-	source:   int,
+	source:   u32,
 	base:     string,
 	draft:    Draft,
 	vocab:    Vocabs,
@@ -102,38 +62,44 @@ Reader :: struct {
 	path:      [dynamic]tape.Step,
 	frames:    [dynamic]Frame,
 	err:       Error,
+	// The read's own allocations: one it refused may have left a list short, so the read fails then.
+	noted:     ^Noted,
 }
 
 @(private)
 RECURSIVE :: "$recursive"
 
+// Reads the schema at `node` of `doc` into a description. `res` carries the options and keeps the documents the read
+// loaded, so it must outlive the description: values of `const`, `default`, `enum` and `examples` view them.
 @(require_results)
-read :: proc(doc: ^tape.Document, node := tape.ROOT, base := "", res: ^Resolver = nil, allocator := context.allocator) -> (rules.Description, Error) {
+read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocator := context.allocator) -> (rules.Description, Error) {
 	if doc == nil || len(doc.nodes) == 0 || int(node) >= len(doc.nodes) {
 		return {}, make_error(.Bad_Option, "document", "schema document is empty", allocator = allocator)
 	}
-	local_res: Resolver
-	active_res := res if res != nil else &local_res
-	defer if res == nil { resolver_destroy(&local_res) }
-	if active_res.allocator.procedure == nil {
-		active_res.allocator = allocator
-		active_res.documents.allocator = allocator
-		active_res.texts.allocator = allocator
+	if doc.partial != nil {
+		return {}, make_error(.Unsupported, "document", "schema document is a partial path-scan result", allocator = allocator)
 	}
+	if res.allocator.procedure == nil { res.allocator = allocator }
+	res.documents.allocator, res.texts.allocator = res.allocator, res.allocator
 
+	// Held on the heap: the description returned must not hold the address of a local.
+	noted_at, nerr := new(Noted, allocator)
+	if nerr != nil { return {}, {kind = .No_Memory} }
+	defer free(noted_at, allocator)
+	noted_at.backing = allocator
+	noted := runtime.Allocator{noted_proc, noted_at}
 	d := rules.Description {
-		nodes     = make([dynamic]rules.Node, allocator),
-		arrays    = make([dynamic]rules.Array, allocator),
-		objects   = make([dynamic]rules.Object, allocator),
-		texts     = make([dynamic]string, allocator),
-		anchors   = make([dynamic]rules.Anchor, allocator),
-		names     = make(map[rules.Node_Index]string, allocator),
-		bases     = make([dynamic]rules.Base, allocator),
-		allocator = allocator,
+		nodes     = make([dynamic]rules.Node, noted),
+		arrays    = make([dynamic]rules.Array, noted),
+		objects   = make([dynamic]rules.Object, noted),
+		texts     = make([dynamic]string, noted),
+		anchors   = make([dynamic]rules.Anchor, noted),
+		names     = make(map[rules.Node_Index]string, noted),
+		bases     = make([dynamic]rules.Base, noted),
+		allocator = noted,
 	}
-
-	r := Reader{d = &d, res = active_res, err_alloc = allocator}
-	mem.dynamic_arena_init(&r.arena, allocator, allocator)
+	r := Reader{d = &d, res = res, err_alloc = allocator, noted = noted_at}
+	mem.dynamic_arena_init(&r.arena, noted, noted)
 	defer mem.dynamic_arena_destroy(&r.arena)
 	r.scratch = mem.dynamic_arena_allocator(&r.arena)
 
@@ -144,65 +110,24 @@ read :: proc(doc: ^tape.Document, node := tape.ROOT, base := "", res: ^Resolver 
 	r.anchors = make(map[string]Anchor_Site, 8, r.scratch)
 	r.indexes = make(map[[2]int]map[string]tape.Node_Index, 4, r.scratch)
 
+	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
 	append(&r.sources, doc)
 	read_root(&r, 0, node, norm_base)
 	if r.err.kind == .None { resolve_all(&r) }
-	if r.err.kind == .None && res == nil && len(local_res.documents) > 0 && !detach_local_refs(&d, local_res.documents[:], r.scratch) {
-		r.err = make_error(.Bad_Option, "$ref", "external schema contains non-scalar literal; pass a Resolver to keep loaded documents alive", allocator = allocator)
-	}
+	if r.noted.refused { fail_memory(&r, {}, "") }
 	if r.err.kind != .None {
 		rules.description_destroy(&d)
 		return {}, r.err
 	}
+	d.nodes.allocator, d.arrays.allocator, d.objects.allocator, d.texts.allocator = allocator, allocator, allocator, allocator
+	d.anchors.allocator, d.names.allocator, d.bases.allocator, d.allocator = allocator, allocator, allocator, allocator
 	return d, {}
 }
 
-@(private = "file")
-detach_local_refs :: proc(d: ^rules.Description, docs: []Owned_Doc, scratch: runtime.Allocator) -> bool {
-	materialize :: proc(d: ^rules.Description, docs: []Owned_Doc, v: rules.Value, scratch: runtime.Allocator) -> (rules.Value, bool) {
-		nr, is_ref := v.(rules.Node_Ref)
-		if !is_ref { return v, true }
-		local := false
-		for od in docs { if od.doc == nr.doc { local = true; break } }
-		if !local { return v, true }
-		if nr.doc == nil || nr.node == tape.NO_NODE || int(nr.node) >= len(nr.doc.nodes) { return nil, false }
-		switch nr.doc.nodes[nr.node].kind {
-		case .Null:  return rules.Null{}, true
-		case .True:  return bool(true), true
-		case .False: return bool(false), true
-		case .Number:
-			txt, ok := doc_node_number_text(nr.doc, nr.node, d.allocator)
-			if !ok { return nil, false }
-			append(&d.texts, txt)
-			return rules.Number_Text{text = txt}, true
-		case .String, .Plain:
-			txt, ok := doc_node_string(nr.doc, nr.node, d.allocator)
-			if !ok { return nil, false }
-			append(&d.texts, txt)
-			return txt, true
-		case .Array, .Object:
-			n, _, lerr := tape.length({doc = nr.doc}, nr.node, scratch)
-			if lerr == nil && n == 0 {
-				return (([]rules.Value)(nil) if nr.doc.nodes[nr.node].kind == .Array else ([]rules.Member_Value)(nil)), true
-			}
-		case .Bytes, .End:
-		}
-		return nil, false
-	}
-	for &n in d.nodes {
-		for list in ([2][]rules.Value{n.enum_of, n.examples}) {
-			for &v in list { v = materialize(d, docs, v, scratch) or_return }
-		}
-		if c, has := n.const_of.?; has { n.const_of = materialize(d, docs, c, scratch) or_return }
-		if df, has := n.default_of.?; has { n.default_of = materialize(d, docs, df, scratch) or_return }
-	}
-	return true
-}
-
 @(private)
-read_root :: proc(r: ^Reader, source: int, at: tape.Node_Index, uri: string) {
-	sc := Scope{source = source, base = uri, draft = r.res.draft.? or_else .D2020_12, vocab = ALL_VOCABS, root = at, resource = rules.Node_Index(len(r.d.nodes))}
+read_root :: proc(r: ^Reader, source: u32, at: tape.Node_Index, uri: string) {
+	sc := Scope{source = source, base = uri, draft = r.res.opts.draft.? or_else .D2020_12, vocab = ALL_VOCABS, root = at, resource = rules.Node_Index(len(r.d.nodes))}
 	_ = read_schema(r, sc, at)
 	if r.err.kind == .None && uri != "" && uri not_in r.resources {
 		register_resource(r, sc, uri)
@@ -214,12 +139,16 @@ read_schema :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, steps: ..tape.St
 	i, opened := schema_enter(r, sc, at, steps)
 	if !opened { return i }
 	for base := len(r.frames) - 1; len(r.frames) > base; {
+		if r.noted.refused { fail_memory(r, {}, "") }
 		if r.err.kind == .None {
 			frame_step(r)
 			continue
 		}
 		f := pop(&r.frames)
 		if f.it_open { tape.destroy_children(&f.it) }
+		// Stored so that the description's destroy frees the lists the node already owns.
+		if int(f.i) < len(r.d.nodes) { r.d.nodes[f.i] = f.n }
+		for x in f.sh.dependents { delete(x.required, r.d.allocator) }
 		resize(&r.path, f.path)
 	}
 	return i
@@ -264,6 +193,9 @@ Shape :: struct {
 	is_array:   bool,
 }
 
+// One schema object being read. Its members are visited in order: a keyword that holds sub-schemas (`properties`,
+// `allOf`, `not`, ...) queues them in `subs` and sets `keyword`, and the frame then reads one sub-schema per step
+// before it takes the next member.
 @(private)
 Frame :: struct {
 	sc:         Scope,
@@ -275,12 +207,14 @@ Frame :: struct {
 	it:         tape.Children,
 	it_open:    bool,
 	overridden: bool,
-	keyword:    string,
+	keyword:    Keyword,
 	subs:       [dynamic]Sub,
 	next:       int,
 	list:       [dynamic]rules.Node_Index,
 }
 
+// A sub-schema a keyword queued: its node, its key under `properties` and the like, and the path step it adds.
+// `boolean` allows a boolean schema in draft 4, `stepped` says `step` is part of the path.
 @(private)
 Sub :: struct {
 	v:       tape.Node_Index,
@@ -297,8 +231,9 @@ doc_member :: proc(doc: ^tape.Document, at: tape.Node_Index, name: string) -> (t
 }
 
 @(private)
-doc_length :: proc(r: ^Reader, doc: ^tape.Document, at: tape.Node_Index) -> int {
-	n, p, _ := tape.length({doc = doc}, at, r.scratch)
+doc_length :: proc(r: ^Reader, site: Site, keyword: string) -> int {
+	n, p, err := tape.length({doc = r.sources[site.source]}, site.at, r.scratch)
+	if err != nil { fail_memory(r, site, keyword) }
 	return n if p == .Found else 0
 }
 
@@ -315,7 +250,7 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		sc.draft, sc.vocab = draft, vocab
 	}
 	ref, has_ref := doc_member(doc, at, "$ref")
-	overridden := has_ref && sc.draft <= .D07 && doc.nodes[ref].kind == .String
+	overridden := has_ref && sc.draft <= .D07 && is_text(doc.nodes[ref].kind)
 	retrieved, starts := sc.base, at == sc.root
 	if !overridden {
 		read_id(r, &sc, at, i)
@@ -328,7 +263,7 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		if r.err.kind != .None { return false }
 	}
 	it, p, err := tape.children({doc = doc}, at, r.scratch)
-	if err != nil { fail(r, {sc.source, at}, "schema", "out of memory"); return false }
+	if err != nil { fail_memory(r, {sc.source, at}, "schema"); return false }
 	sh := Shape {
 		members    = make([dynamic]rules.Member, r.scratch),
 		required   = make([dynamic]string, r.scratch),
@@ -338,23 +273,29 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		object     = {additional = rules.NONE, keys = rules.NONE},
 		array      = {items = rules.NONE},
 	}
-	append(&r.frames, Frame{
+	if _, aerr := append(&r.frames, Frame{
 		sc = sc, at = at, i = i, path = path,
 		n = {kinds = rules.EVERY_KIND, array = -1, object = -1, resource = sc.resource},
 		sh = sh, it = it, it_open = p == .Found, overridden = overridden,
 		subs = make([dynamic]Sub, r.scratch), list = make([dynamic]rules.Node_Index, r.scratch),
-	})
+	}); aerr != nil {
+		if p == .Found { tape.destroy_children(&it) }
+		fail_memory(r, {sc.source, at}, "")
+		return false
+	}
 	return true
 }
 
+// Advances the innermost frame by one unit of work: reads the next sub-schema its open keyword queued, closes that
+// keyword when none is left, or else takes the next member of the schema object and finishes the frame after the last.
 @(private)
 frame_step :: proc(r: ^Reader) {
 	at := len(r.frames) - 1
 	f := &r.frames[at]
-	if f.keyword != "" {
+	if f.keyword != .None {
 		if f.next == len(f.subs) {
 			keyword_close(r, f)
-			f.keyword = ""
+			f.keyword = .None
 			pop(&r.path)
 			return
 		}
@@ -380,55 +321,65 @@ frame_step :: proc(r: ^Reader) {
 		pop(&r.frames)
 		return
 	}
-	name, nok := doc_child_key_string(rd, f.it, k, r.scratch)
-	if !nok { fail(r, {f.sc.source, f.at}, "schema", "out of memory"); return }
-	if !is_keyword(name, f.sc.draft, f.sc.vocab) || (f.overridden && name != "$ref" && name != "$defs" && name != "definitions") { return }
-	append(&r.path, tape.Name(name))
-	if !keyword_open(r, f, name, v) {
-		read_keyword(r, f.sc, f.i, f.at, &f.n, &f.sh, name, v)
+	kw := keyword_at(rd, f.it, k)
+	if !keyword_in(kw, f.sc.draft, f.sc.vocab) || (f.overridden && kw != .Ref && kw != .Defs && kw != .Definitions) { return }
+	append(&r.path, tape.Name(KEYWORDS[kw].name))
+	if !keyword_open(r, f, kw, v) {
+		read_keyword(r, f, kw, v)
 		pop(&r.path)
 	}
 }
 
+// The keyword spelled by member key `k`, decoded in a stack buffer. A key too long for it is no keyword.
 @(private)
-keyword_open :: proc(r: ^Reader, f: ^Frame, name: string, v: tape.Node_Index) -> bool {
+keyword_at :: proc(rd: tape.Reader, it: tape.Children, k: tape.Node_Index) -> Keyword {
+	t, ok := doc_child_key_token(rd, it, k)
+	if !ok || (t.kind != .String && t.kind != .Plain && t.role != .Key) { return .None }
+	buf: [128]u8 = ---
+	text, decoded := tape.node_text(rd.doc, t, buf[:])
+	return keyword_of(text) if decoded else .None
+}
+
+@(private)
+keyword_open :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) -> bool {
 	sc := f.sc
 	doc := r.sources[sc.source]
 	clear(&f.subs)
 	clear(&f.list)
 	f.next = 0
-	switch name {
-	case "$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependentRequired", "dependencies":
-		if name != "$defs" && name != "definitions" { f.sh.is_object = true }
-		if name == "dependentSchemas" || name == "dependentRequired" || name == "dependencies" { f.sh.object.dependencies = name == "dependencies" }
-		for e in members_of(r, sc, v, name) { append(&f.subs, Sub{v = e.v, key = e.key, step = tape.Name(e.key), stepped = true}) }
-	case "prefixItems", "items":
+	name := KEYWORDS[kw].name
+	#partial switch kw {
+	case .Defs, .Definitions, .Properties, .Pattern_Properties, .Dependent_Schemas, .Dependent_Required, .Dependencies:
+		if kw != .Defs && kw != .Definitions { f.sh.is_object = true }
+		if kw == .Dependent_Schemas || kw == .Dependent_Required || kw == .Dependencies { f.sh.object.dependencies = kw == .Dependencies }
+		subs_of_members(r, f, v, name)
+	case .Prefix_Items, .Items:
 		f.sh.is_array = true
-		if name == "prefixItems" || (doc.nodes[v].kind == .Array && sc.draft != .D2020_12) {
-			f.sh.array.tuple = name == "items"
+		if kw == .Prefix_Items || (doc.nodes[v].kind == .Array && sc.draft != .D2020_12) {
+			f.sh.array.tuple = kw == .Items
 			subs_of_array(r, f, v, name)
 		} else {
 			append(&f.subs, Sub{v = v})
 		}
-	case "allOf", "anyOf", "oneOf":
+	case .All_Of, .Any_Of, .One_Of:
 		subs_of_array(r, f, v, name)
-	case "additionalItems":
+	case .Additional_Items:
 		if items, ok := doc_member(doc, f.at, "items"); ok && doc.nodes[items].kind == .Array {
 			f.sh.is_array = true
 			append(&f.subs, Sub{v = v, boolean = true})
 		}
-	case "contains":
+	case .Contains:
 		f.sh.is_array = true
 		append(&f.subs, Sub{v = v})
-	case "additionalProperties", "propertyNames":
+	case .Additional_Properties, .Property_Names:
 		f.sh.is_object = true
-		append(&f.subs, Sub{v = v, boolean = name == "additionalProperties"})
-	case "if", "then", "else", "not", "unevaluatedItems", "unevaluatedProperties":
+		append(&f.subs, Sub{v = v, boolean = kw == .Additional_Properties})
+	case .If, .Then, .Else, .Not, .Unevaluated_Items, .Unevaluated_Properties:
 		append(&f.subs, Sub{v = v})
 	case:
 		return false
 	}
-	f.keyword = name
+	f.keyword = kw
 	return true
 }
 
@@ -436,7 +387,7 @@ keyword_open :: proc(r: ^Reader, f: ^Frame, name: string, v: tape.Node_Index) ->
 array_children :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> ([]tape.Node_Index, bool) {
 	rd := tape.Reader{doc = doc}
 	it, p, err := tape.children(rd, site.at, r.scratch)
-	if err != nil { fail(r, site, name, "out of memory"); return nil, false }
+	if err != nil { fail_memory(r, site, name); return nil, false }
 	defer tape.destroy_children(&it)
 	out := make([dynamic]tape.Node_Index, r.scratch)
 	if p == .Found {
@@ -452,7 +403,7 @@ array_children :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string
 @(private)
 subs_of_array :: proc(r: ^Reader, f: ^Frame, v: tape.Node_Index, name: string) {
 	doc := r.sources[f.sc.source]
-	if doc.nodes[v].kind != .Array || doc_length(r, doc, v) == 0 {
+	if doc.nodes[v].kind != .Array || doc_length(r, {f.sc.source, v}, name) == 0 {
 		fail(r, {f.sc.source, v}, name, "must be an array with a schema in it")
 		return
 	}
@@ -463,21 +414,24 @@ subs_of_array :: proc(r: ^Reader, f: ^Frame, v: tape.Node_Index, name: string) {
 
 @(private)
 sub_before :: proc(r: ^Reader, f: ^Frame, sub: Sub) -> bool {
-	switch f.keyword {
-	case "patternProperties":
+	name := KEYWORDS[f.keyword].name
+	#partial switch f.keyword {
+	case .Pattern_Properties:
 		if why := pattern_refusal(r, sub.key); why != "" {
-			fail(r, {f.sc.source, sub.v}, f.keyword, strings.concatenate({"holds a name that is no regular expression: ", why}, r.scratch))
+			fail(r, {f.sc.source, sub.v}, name, strings.concatenate({"holds a name that is no regular expression: ", why}, r.scratch))
 			return false
 		}
-	case "dependentSchemas", "dependentRequired", "dependencies":
+	case .Dependent_Schemas, .Dependent_Required, .Dependencies:
 		names := r.sources[f.sc.source].nodes[sub.v].kind == .Array
-		if (names && f.keyword == "dependentSchemas") || (!names && f.keyword == "dependentRequired") {
-			fail(r, {f.sc.source, sub.v}, f.keyword, "holds a value its keyword does not take")
+		if (names && f.keyword == .Dependent_Schemas) || (!names && f.keyword == .Dependent_Required) {
+			fail(r, {f.sc.source, sub.v}, name, "holds a value its keyword does not take")
 			return false
 		}
 		if names {
-			if required, ok := strings_of(r, f.sc, sub.v, f.keyword); ok {
-				append(&f.sh.dependents, rules.Dependent{name = keep(r, sub.key), required = required})
+			if required, ok := strings_of(r, f.sc, sub.v, name); ok {
+				if _, aerr := append(&f.sh.dependents, rules.Dependent{name = keep(r, sub.key), required = required}); aerr != nil {
+					delete(required, r.d.allocator)
+				}
 			}
 			return false
 		}
@@ -487,35 +441,35 @@ sub_before :: proc(r: ^Reader, f: ^Frame, sub: Sub) -> bool {
 
 @(private)
 sub_read :: proc(r: ^Reader, f: ^Frame, sub: Sub, i: rules.Node_Index) {
-	switch f.keyword {
-	case "$defs", "definitions": named(r, i, sub.key)
-	case "properties":           append(&f.sh.members, rules.Member{name = keep(r, sub.key), node = i})
-	case "patternProperties":    append(&f.sh.patterns, rules.Pattern{expression = keep(r, sub.key), node = i})
-	case "dependentSchemas", "dependentRequired", "dependencies":
+	#partial switch f.keyword {
+	case .Defs, .Definitions: named(r, i, sub.key)
+	case .Properties:           append(&f.sh.members, rules.Member{name = keep(r, sub.key), node = i})
+	case .Pattern_Properties:    append(&f.sh.patterns, rules.Pattern{expression = keep(r, sub.key), node = i})
+	case .Dependent_Schemas, .Dependent_Required, .Dependencies:
 		append(&f.sh.dependents, rules.Dependent{name = keep(r, sub.key), node = i})
-	case "prefixItems", "items", "allOf", "anyOf", "oneOf":
+	case .Prefix_Items, .Items, .All_Of, .Any_Of, .One_Of:
 		if sub.stepped { append(&f.list, i) } else { f.sh.array.items = i }
-	case "additionalItems":       f.sh.array.items = i
-	case "contains":              f.sh.array.contains = i
-	case "additionalProperties":  f.sh.object.additional = i
-	case "propertyNames":         f.sh.object.keys = i
-	case "if":                    f.n.cond.test = i
-	case "then":                  f.n.cond.then = i
-	case "else":                  f.n.cond.other = i
-	case "not":                   f.n.not = i
-	case "unevaluatedItems":      f.n.unevaluated_items = i
-	case "unevaluatedProperties": f.n.unevaluated_properties = i
+	case .Additional_Items:       f.sh.array.items = i
+	case .Contains:              f.sh.array.contains = i
+	case .Additional_Properties:  f.sh.object.additional = i
+	case .Property_Names:         f.sh.object.keys = i
+	case .If:                    f.n.cond.test = i
+	case .Then:                  f.n.cond.then = i
+	case .Else:                  f.n.cond.other = i
+	case .Not:                   f.n.not = i
+	case .Unevaluated_Items:      f.n.unevaluated_items = i
+	case .Unevaluated_Properties: f.n.unevaluated_properties = i
 	}
 }
 
 @(private)
 keyword_close :: proc(r: ^Reader, f: ^Frame) {
-	switch f.keyword {
-	case "prefixItems", "items": append(&f.sh.prefix, ..f.list[:])
-	case "contains":             f.sh.array.evaluates_contains = f.sc.draft >= .D2020_12
-	case "allOf":                f.n.all_of = own(r, f.list[:])
-	case "anyOf":                f.n.any_of = own(r, f.list[:])
-	case "oneOf":                f.n.one_of = own(r, f.list[:])
+	#partial switch f.keyword {
+	case .Prefix_Items, .Items: append(&f.sh.prefix, ..f.list[:])
+	case .Contains:             f.sh.array.evaluates_contains = f.sc.draft >= .D2020_12
+	case .All_Of:                f.n.all_of = own(r, f.list[:])
+	case .Any_Of:                f.n.any_of = own(r, f.list[:])
+	case .One_Of:                f.n.one_of = own(r, f.list[:])
 	}
 }
 
@@ -549,7 +503,7 @@ read_id :: proc(r: ^Reader, sc: ^Scope, at: tape.Node_Index, i: rules.Node_Index
 	if !is_text { fail(r, {sc.source, v}, name, "must be a string"); return }
 	if strings.index_byte(text, '#') >= 0 && sc.draft > .D07 { fail(r, {sc.source, v}, name, "must not have a fragment"); return }
 	resource, _, fragment := strings.partition(uri_resolve(sc.base, text, r.scratch), "#")
-	if fragment != "" && is_anchor(fragment) { register_anchor(r, sc^, {sc.source, at}, resource, fragment, name, false, i) }
+	if fragment != "" && is_anchor(fragment, sc.draft) { register_anchor(r, sc^, {sc.source, at}, resource, fragment, name, false, i) }
 	if text != "" && text[0] != '#' {
 		sc.base, sc.root, sc.resource = resource, at, i
 		if sc.source == 0 && len(r.path) > 0 && !through_ref(r.path[:]) { add_base(r, resource) }
@@ -558,7 +512,8 @@ read_id :: proc(r: ^Reader, sc: ^Scope, at: tape.Node_Index, i: rules.Node_Index
 
 @(private)
 add_base :: proc(r: ^Reader, uri: string) {
-	steps := make([]tape.Step, len(r.path), r.d.allocator)
+	steps, err := make([]tape.Step, len(r.path), r.d.allocator)
+	if err != nil { return }
 	for s, k in r.path {
 		if nm, is_name := s.(tape.Name); is_name {
 			steps[k] = tape.Name(keep(r, string(nm)))
@@ -566,7 +521,7 @@ add_base :: proc(r: ^Reader, uri: string) {
 			steps[k] = s
 		}
 	}
-	append(&r.d.bases, rules.Base{steps = steps, uri = keep(r, uri)})
+	if _, aerr := append(&r.d.bases, rules.Base{steps = steps, uri = keep(r, uri)}); aerr != nil { delete(steps, r.d.allocator) }
 }
 
 @(private)
@@ -593,17 +548,19 @@ bool_of :: proc(r: ^Reader, kind: tape.Kind, site: Site, name: string) -> (bool,
 }
 
 @(private)
-read_keyword :: proc(r: ^Reader, sc: Scope, i: rules.Node_Index, at: tape.Node_Index, n: ^rules.Node, sh: ^Shape, name: string, v: tape.Node_Index) {
+read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
+	sc, i, at, n, sh := f.sc, f.i, f.at, &f.n, &f.sh
+	name := KEYWORDS[kw].name
 	doc := r.sources[sc.source]
 	site := Site{sc.source, v}
 	kind := doc.nodes[v].kind
-	switch name {
-	case "$schema", "$id", "id":
-	case "$ref", "$dynamicRef":
+	#partial switch kw {
+	case .Schema, .Id, .Id_Draft_4:
+	case .Ref, .Dynamic_Ref:
 		if text, ok := string_of(r, doc, v); ok {
-			pend(r, i, site, name, uri_resolve(sc.base, text, r.scratch), name == "$dynamicRef")
+			pend(r, i, site, name, uri_resolve(sc.base, text, r.scratch), kw == .Dynamic_Ref)
 		} else { fail(r, site, name, "must be a string") }
-	case "$recursiveRef":
+	case .Recursive_Ref:
 		if text, ok := string_of(r, doc, v); !ok || text != "#" {
 			fail(r, site, name, "must be \"#\"")
 		} else {
@@ -611,63 +568,65 @@ read_keyword :: proc(r: ^Reader, sc: Scope, i: rules.Node_Index, at: tape.Node_I
 			recursive := has_a && doc.nodes[anchor].kind == .True
 			pend(r, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive)
 		}
-	case "$anchor", "$dynamicAnchor":
-		if text, ok := string_of(r, doc, v); ok && is_anchor(text) {
-			register_anchor(r, sc, {sc.source, at}, sc.base, text, name, name == "$dynamicAnchor", i)
+	case .Anchor, .Dynamic_Anchor:
+		if text, ok := string_of(r, doc, v); ok && is_anchor(text, sc.draft) {
+			register_anchor(r, sc, {sc.source, at}, sc.base, text, name, kw == .Dynamic_Anchor, i)
 		} else { fail(r, site, name, "must be a plain name") }
-	case "$recursiveAnchor":
+	case .Recursive_Anchor:
 		if b, ok := bool_of(r, kind, site, name); ok && b && at == sc.root {
 			register_anchor(r, sc, {sc.source, at}, sc.base, RECURSIVE, name, true, i)
 		}
-	case "$vocabulary":
+	case .Vocabulary:
 		if kind != .Object { fail(r, site, name, "must be an object") }
-	case "maxContains":   sh.array.max_contains, _ = count_of(r, doc, site, name)
-	case "minContains":   sh.array.min_contains, _ = count_of(r, doc, site, name)
-	case "maxLength":     n.rules.max_length, _ = count_of(r, doc, site, name)
-	case "minLength":     n.rules.min_length, _ = count_of(r, doc, site, name)
-	case "maxItems":      n.rules.max_items, _ = count_of(r, doc, site, name)
-	case "minItems":      n.rules.min_items, _ = count_of(r, doc, site, name)
-	case "maxProperties": n.rules.max_members, _ = count_of(r, doc, site, name)
-	case "minProperties": n.rules.min_members, _ = count_of(r, doc, site, name)
-	case "required":
+	case .Max_Contains:   sh.array.max_contains, _ = count_of(r, doc, site, name)
+	case .Min_Contains:   sh.array.min_contains, _ = count_of(r, doc, site, name)
+	case .Max_Length:     n.rules.max_length, _ = count_of(r, doc, site, name)
+	case .Min_Length:     n.rules.min_length, _ = count_of(r, doc, site, name)
+	case .Max_Items:      n.rules.max_items, _ = count_of(r, doc, site, name)
+	case .Min_Items:      n.rules.min_items, _ = count_of(r, doc, site, name)
+	case .Max_Properties: n.rules.max_members, _ = count_of(r, doc, site, name)
+	case .Min_Properties: n.rules.min_members, _ = count_of(r, doc, site, name)
+	case .Required:
 		sh.is_object = true
 		if names, ok := strings_of(r, sc, v, name); ok {
 			append(&sh.required, ..names)
 			delete(names, r.d.allocator)
 		}
-	case "type":
+	case .Type:
 		n.kinds = types_of(r, doc, site)
 		n.integer_spelled = sc.draft == .D04 && .Integer in n.kinds
-	case "const":   n.const_of = rules.Value(rules.Node_Ref{doc, v})
-	case "default": n.default_of = rules.Value(rules.Node_Ref{doc, v})
-	case "examples": n.examples = values_of(r, doc, site, name)
-	case "enum":
+	case .Const:   n.const_of = rules.Value(rules.Node_Ref{doc, v})
+	case .Default: n.default_of = rules.Value(rules.Node_Ref{doc, v})
+	case .Examples: n.examples = values_of(r, doc, site, name)
+	case .Enum:
 		if sc.draft == .D04 && kind == .Array {
-			if doc_length(r, doc, v) == 0 { fail(r, site, name, "must hold at least one value in draft 4"); return }
-			if uniq, uok := doc_array_unique(doc, v, r.scratch); !uok || !uniq { fail(r, site, name, "must not repeat a value in draft 4"); return }
+			if doc_length(r, site, name) == 0 { fail(r, site, name, "must hold at least one value in draft 4"); return }
+			uniq, uok := doc_array_unique(doc, v, r.scratch)
+			if !uok { fail_memory(r, site, name); return }
+			if !uniq { fail(r, site, name, "must not repeat a value in draft 4"); return }
 		}
 		n.enum_of, n.has_enum = values_of(r, doc, site, name), true
-	case "multipleOf":
+	case .Multiple_Of:
 		if text, ok := number_of(r, doc, site, name); ok {
 			if d := rules.decimal_of(text); d.head == "" || d.neg { fail(r, site, name, "must be above zero") }
 			n.rules.multiple_of = text
 		}
-	case "maximum", "minimum":
+	case .Maximum, .Minimum:
 		if text, ok := number_of(r, doc, site, name); ok {
-			beside, has_b := doc_member(doc, at, "exclusiveMaximum" if name == "maximum" else "exclusiveMinimum")
-			bound(&n.rules, name == "minimum", text, sc.draft == .D04 && has_b && doc.nodes[beside].kind == .True)
+			beside, has_b := doc_member(doc, at, "exclusiveMaximum" if kw == .Maximum else "exclusiveMinimum")
+			bound(&n.rules, kw == .Minimum, text, sc.draft == .D04 && has_b && doc.nodes[beside].kind == .True)
 		}
-	case "exclusiveMaximum", "exclusiveMinimum":
+	case .Exclusive_Maximum, .Exclusive_Minimum:
 		if sc.draft == .D04 {
 			_, _ = bool_of(r, kind, site, name)
 		} else if text, ok := number_of(r, doc, site, name); ok {
-			bound(&n.rules, name == "exclusiveMinimum", text, true)
+			bound(&n.rules, kw == .Exclusive_Minimum, text, true)
 		}
-	case "uniqueItems": if b, ok := bool_of(r, kind, site, name); ok { n.rules.unique = b }
-	case "readOnly":    if b, ok := bool_of(r, kind, site, name); ok { n.rules.read_only = b }
-	case "writeOnly":   if b, ok := bool_of(r, kind, site, name); ok { n.rules.write_only = b }
-	case "deprecated":  if b, ok := bool_of(r, kind, site, name); ok { n.deprecated = b }
-	case "pattern":
+	case .Unique_Items: if b, ok := bool_of(r, kind, site, name); ok { n.rules.unique = b }
+	case .Read_Only:    if b, ok := bool_of(r, kind, site, name); ok { n.rules.read_only = b }
+	case .Write_Only:   if b, ok := bool_of(r, kind, site, name); ok { n.rules.write_only = b }
+	case .Deprecated:  if b, ok := bool_of(r, kind, site, name); ok { n.deprecated = b }
+	case .Pattern:
 		if text, ok := string_of(r, doc, v); !ok {
 			fail(r, site, name, "must be a string")
 		} else if why := pattern_refusal(r, text); why != "" {
@@ -675,16 +634,16 @@ read_keyword :: proc(r: ^Reader, sc: Scope, i: rules.Node_Index, at: tape.Node_I
 		} else {
 			n.rules.pattern = keep(r, text)
 		}
-	case "$comment", "title", "description", "contentEncoding", "contentMediaType":
+	case .Comment, .Title, .Description, .Content_Encoding, .Content_Media_Type:
 		if text, ok := string_of(r, doc, v); ok {
-			switch name {
-			case "title":            n.title = keep(r, text)
-			case "description":      n.description = keep(r, text)
-			case "contentEncoding":  n.content_encoding = keep(r, text)
-			case "contentMediaType": n.content_media_type = keep(r, text)
+			#partial switch kw {
+			case .Title:              n.title = keep(r, text)
+			case .Description:        n.description = keep(r, text)
+			case .Content_Encoding:   n.content_encoding = keep(r, text)
+			case .Content_Media_Type: n.content_media_type = keep(r, text)
 			}
 		} else { fail(r, site, name, "must be a string") }
-	case "xml":
+	case .Xml:
 		if kind == .Object {
 			if node, has := doc_member(doc, v, "nodeType"); has {
 				if text, tok := string_of(r, doc, node); tok {
@@ -696,10 +655,10 @@ read_keyword :: proc(r: ^Reader, sc: Scope, i: rules.Node_Index, at: tape.Node_I
 				}
 			}
 		}
-	case "format":
+	case .Format:
 		if text, ok := string_of(r, doc, v); ok {
 			format := rules.format_of(text)
-			asserts := .Format_Assert in sc.vocab || r.res.format_assert
+			asserts := .Format_Assert in sc.vocab || r.res.opts.format_assert
 			if format == .None && .Format_Assert in sc.vocab && sc.draft >= .D2020_12 {
 				fail(r, site, name, "is a format no check judges, which the format-assertion vocabulary refuses")
 			}
@@ -717,7 +676,10 @@ finish_blocks :: proc(r: ^Reader, n: ^rules.Node, sh: ^Shape) {
 	if sh.is_array {
 		sh.array.prefix = own(r, sh.prefix[:])
 		n.array = i32(len(d.arrays))
-		append(&d.arrays, sh.array)
+		if _, aerr := append(&d.arrays, sh.array); aerr != nil {
+			delete(sh.array.prefix, d.allocator)
+			n.array = -1
+		}
 	}
 	if len(sh.required) > 0 {
 		names := member_names(sh.members[:], r.scratch)
@@ -735,8 +697,15 @@ finish_blocks :: proc(r: ^Reader, n: ^rules.Node, sh: ^Shape) {
 		sh.object.members = own(r, sh.members[:])
 		sh.object.patterns = own(r, sh.patterns[:])
 		sh.object.dependents = own(r, sh.dependents[:])
+		if sh.object.dependents == nil { for x in sh.dependents { delete(x.required, d.allocator) } }
 		n.object = i32(len(d.objects))
-		append(&d.objects, sh.object)
+		if _, aerr := append(&d.objects, sh.object); aerr != nil {
+			delete(sh.object.members, d.allocator)
+			delete(sh.object.patterns, d.allocator)
+			for x in sh.object.dependents { delete(x.required, d.allocator) }
+			delete(sh.object.dependents, d.allocator)
+			n.object = -1
+		}
 	}
 }
 
@@ -752,7 +721,7 @@ any_node :: proc(r: ^Reader) -> rules.Node_Index {
 @(private)
 bound :: proc(rl: ^rules.Rules, lower: bool, text: string, strict: bool) {
 	exclusive := strict
-	have := &rl.minimum if lower else &rl.maximum
+		have := &rl.minimum if lower else &rl.maximum
 	flag := &rl.exclusive_minimum if lower else &rl.exclusive_maximum
 	if have^ != "" {
 		order := rules.decimal_compare(rules.decimal_of(text), rules.decimal_of(have^))
@@ -776,7 +745,7 @@ types_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site) -> (kinds: rules.K
 	names: []tape.Node_Index
 	single := [1]tape.Node_Index{site.at}
 	#partial switch doc.nodes[site.at].kind {
-	case .String: names = single[:]
+	case .String, .Plain: names = single[:]
 	case .Array:
 		ok: bool
 		names, ok = array_children(r, doc, site, "type")
@@ -808,7 +777,8 @@ values_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> 
 	if doc.nodes[site.at].kind != .Array { fail(r, site, name, "must be an array"); return nil }
 	elems, ok := array_children(r, doc, site, name)
 	if !ok { return nil }
-	out := make([]rules.Value, len(elems), r.d.allocator)
+	out, err := make([]rules.Value, len(elems), r.d.allocator)
+	if err != nil { return nil }
 	for c, i in elems { out[i] = rules.Node_Ref{doc, c} }
 	return out
 }
@@ -818,7 +788,10 @@ number_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> 
 	if doc.nodes[site.at].kind != .Number { fail(r, site, name, "must be a number"); return "", false }
 	txt, ok := doc_node_number_text(doc, site.at, r.d.allocator)
 	if !ok { fail(r, site, name, "must be a finite decimal number"); return "", false }
-	append(&r.d.texts, txt)
+	if _, aerr := append(&r.d.texts, txt); aerr != nil {
+		delete(txt, r.d.allocator)
+		return "", false
+	}
 	return txt, true
 }
 
@@ -840,15 +813,23 @@ count_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> (
 }
 
 @(private)
+is_text :: proc "contextless" (kind: tape.Kind) -> bool {
+	return kind == .String || kind == .Plain
+}
+
+@(private)
 string_of :: proc(r: ^Reader, doc: ^tape.Document, v: tape.Node_Index) -> (string, bool) {
-	if int(v) >= len(doc.nodes) || (doc.nodes[v].kind != .String && doc.nodes[v].kind != .Plain) { return "", false }
+	if !is_text(doc.nodes[v].kind) { return "", false }
 	return doc_node_string(doc, v, r.scratch)
 }
 
 @(private)
 keep :: proc(r: ^Reader, s: string) -> string {
 	t := strings.clone(s, r.d.allocator)
-	append(&r.d.texts, t)
+	if _, aerr := append(&r.d.texts, t); aerr != nil {
+		delete(t, r.d.allocator)
+		return ""
+	}
 	return t
 }
 
@@ -862,8 +843,10 @@ strings_of :: proc(r: ^Reader, sc: Scope, v: tape.Node_Index, name: string) -> (
 	doc := r.sources[sc.source]
 	site := Site{sc.source, v}
 	if doc.nodes[v].kind != .Array { fail(r, site, name, "must be an array of names"); return nil, false }
-	if sc.draft == .D04 && doc_length(r, doc, v) == 0 { fail(r, site, name, "must name at least one property in draft 4"); return nil, false }
-	if uniq, uok := doc_array_unique(doc, v, r.scratch); !uok || !uniq { fail(r, site, name, "must not name a property twice"); return nil, false }
+	if sc.draft == .D04 && doc_length(r, site, name) == 0 { fail(r, site, name, "must name at least one property in draft 4"); return nil, false }
+	uniq, uok := doc_array_unique(doc, v, r.scratch)
+	if !uok { fail_memory(r, site, name); return nil, false }
+	if !uniq { fail(r, site, name, "must not name a property twice"); return nil, false }
 	elems := array_children(r, doc, site, name) or_return
 	out := make([dynamic]string, 0, len(elems), r.d.allocator)
 	for c in elems {
@@ -874,31 +857,24 @@ strings_of :: proc(r: ^Reader, sc: Scope, v: tape.Node_Index, name: string) -> (
 	return out[:], true
 }
 
+// Queues the schema of each member of the object `v` of the keyword `name`, under its key.
 @(private)
-Entry :: struct {
-	key: string,
-	v:   tape.Node_Index,
-}
-
-@(private)
-members_of :: proc(r: ^Reader, sc: Scope, v: tape.Node_Index, name: string) -> []Entry {
-	doc := r.sources[sc.source]
-	if doc.nodes[v].kind != .Object { fail(r, {sc.source, v}, name, "must be an object"); return nil }
-	entries := make([dynamic]Entry, r.scratch)
+subs_of_members :: proc(r: ^Reader, f: ^Frame, v: tape.Node_Index, name: string) {
+	site := Site{f.sc.source, v}
+	doc := r.sources[site.source]
+	if doc.nodes[v].kind != .Object { fail(r, site, name, "must be an object"); return }
 	rd := tape.Reader{doc = doc}
 	it, p, err := tape.children(rd, v, r.scratch)
-	if err != nil { fail(r, {sc.source, v}, name, "out of memory"); return nil }
+	if err != nil { fail_memory(r, site, name); return }
 	defer tape.destroy_children(&it)
-	if p == .Found {
-		for {
-			k, value, cp := tape.next_child(rd, &it, .Last)
-			if cp != .Found { break }
-			key, kok := doc_child_key_string(rd, it, k, r.scratch)
-			if !kok { fail(r, {sc.source, v}, name, "out of memory"); return nil }
-			append(&entries, Entry{key, value})
-		}
+	if p != .Found { return }
+	for {
+		k, value, cp := tape.next_child(rd, &it, .Last)
+		if cp != .Found { return }
+		key, kok := doc_child_key_string(rd, it, k, r.scratch)
+		if !kok { fail_memory(r, site, name); return }
+		append(&f.subs, Sub{v = value, key = key, step = tape.Name(key), stepped = true})
 	}
-	return entries[:]
 }
 
 @(private)
@@ -909,7 +885,17 @@ pattern_refusal :: proc(r: ^Reader, expression: string) -> string {
 
 @(private)
 fail :: proc(r: ^Reader, site: Site, keyword, why: string) {
+	fail_kind(r, .Bad_Schema, site, keyword, why)
+}
+
+@(private)
+fail_memory :: proc(r: ^Reader, site: Site, keyword: string) {
+	fail_kind(r, .No_Memory, site, keyword, "out of memory")
+}
+
+@(private = "file")
+fail_kind :: proc(r: ^Reader, kind: Error_Kind, site: Site, keyword, why: string) {
 	if r.err.kind != .None { return }
-	at := r.sources[site.source].nodes[site.at].lo if (site.source >= 0 && site.source < len(r.sources) && int(site.at) < len(r.sources[site.source].nodes)) else u64(0)
-	r.err = make_error(.Bad_Schema, keyword, why, at, r.path[:], r.err_alloc)
+	at := r.sources[site.source].nodes[site.at].lo if (int(site.source) < len(r.sources) && int(site.at) < len(r.sources[site.source].nodes)) else u64(0)
+	r.err = make_error(kind, keyword, why, at, r.path[:], r.err_alloc)
 }

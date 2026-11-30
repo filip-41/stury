@@ -116,7 +116,12 @@ destroy :: proc {
 	destroy_attributes_impl,
 }
 destroy_diff :: ops_diff.destroy_result
-schema_compile :: schema_pkg.compile_json
+// Compiles JSON Schema text, read as JSON unless `opts.reader` names another format.
+schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, schema_pkg.Error) {
+	o := opts
+	if o.reader.reads == nil { o.reader = engine.schema_reader(.Json) }
+	return schema_pkg.compile_text(src, o, allocator)
+}
 schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
 	d, err := new(rules.Description, allocator)
 	if err != nil {

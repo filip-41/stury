@@ -1,6 +1,6 @@
-// Structural subset / inclusion prover over `rules.Description` conjunctions and disjunctions.
-// Deterministic member iteration order, iterative `same_node`, strictly depth-bounded `included`,
-// zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
+// The inclusion prover: `included` is true only with a proof that every value the `from` conjunction takes, the `to`
+// conjunction takes. False is never a proof of the opposite: `why` names the keyword it could not prove, and `foci`
+// the places the witness search starts from.
 package schema
 
 import "base:runtime"
@@ -12,13 +12,13 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
-@(private) MAX_BRANCHES :: 32
-@(private) MAX_DEPTH :: 24
+@(private) MAX_BRANCHES :: 32 // the disjunctive branches of one conjunction
+@(private) MAX_DEPTH :: 24    // nested inclusions, and the depth the change walk descends
 
-@(private = "file") MAX_FINITE :: 8192
-@(private = "file") STEP_BUDGET :: 40_000
-@(private = "file") MAX_FOCI :: 8
-@(private = "file") MAX_EVALUATING :: 256
+@(private = "file") MAX_FINITE :: 8192     // the enum values one inclusion checks one by one
+@(private = "file") STEP_BUDGET :: 40_000  // inclusions, equality pairs and finite values checked, per prover
+@(private = "file") MAX_FOCI :: 8          // the places kept for the witness search
+@(private = "file") MAX_EVALUATING :: 256  // the nodes `unevaluatedProperties` gathers members from
 
 @(private)
 Prover :: struct {
@@ -37,10 +37,12 @@ Prover :: struct {
 	backing:       runtime.Allocator,
 }
 
+// `taken` is a value `a` takes and `b` refuses, when the proof met one.
 @(private)
 Focus :: struct {
-	path: []tape.Step,
-	a, b: []rules.Node_Index,
+	path:  []tape.Step,
+	a, b:  []rules.Node_Index,
+	taken: Maybe(rules.Value),
 }
 
 @(private)
@@ -69,17 +71,17 @@ prover_destroy :: proc(p: ^Prover) {
 	}
 }
 
-@(private)
-spent :: proc(p: ^Prover) -> bool {
-	p.steps += 1
-	if p.steps > STEP_BUDGET {
-		p.exhausted = true
+@(private = "file")
+spent :: proc(p: ^Prover, steps := 1) -> bool {
+	p.steps += steps
+	if p.steps > STEP_BUDGET && !p.exhausted {
+		p.exhausted, p.why = true, "budget"
 		prover_refuse(p, "budget")
 	}
 	return p.exhausted
 }
 
-@(private)
+@(private = "file")
 prover_refuse :: proc(p: ^Prover, why: string) -> bool {
 	if p.why == "" {
 		p.why = why
@@ -94,7 +96,7 @@ prover_refuse :: proc(p: ^Prover, why: string) -> bool {
 	return false
 }
 
-@(private)
+@(private = "file")
 included_at :: proc(p: ^Prover, step: tape.Step, a, b: []rules.Node_Index, depth: int) -> bool {
 	append(&p.path, step)
 	defer pop(&p.path)
@@ -113,6 +115,8 @@ included :: proc(p: ^Prover, a, b: []rules.Node_Index, depth: int) -> bool {
 		return true
 	}
 	key := strings.concatenate({conjunction_key(p.from.d, a, p.scratch), "|", conjunction_key(p.to.d, b, p.scratch)}, p.scratch)
+	// A pair met again deeper down is assumed included: read refuses a cycle through references and in-place
+	// subschemas alone, so the way back passed a member or item step.
 	if at, held := p.running[key]; held {
 		return at < depth || prover_refuse(p, "$ref")
 	}
@@ -143,6 +147,8 @@ included :: proc(p: ^Prover, a, b: []rules.Node_Index, depth: int) -> bool {
 	return true
 }
 
+// The sorted distinct nodes `ids` reach through bare references, as bytes. Joined by `|`, two keys stay apart: a stray
+// separator byte would be the top byte of an index, never 0x7C.
 @(private = "file")
 conjunction_key :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtime.Allocator) -> string {
 	reached := make([dynamic]rules.Node_Index, 0, len(ids), scratch)
@@ -184,7 +190,7 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 	bn := nodes_of(p.to.d, bb[:], p.scratch)
 	ka := rules.kinds_of(p.from.d, ab[:])
 	kb := rules.kinds_of(p.to.d, bb[:])
-	if ka == {} {
+	if ka == {} { // a branch whose types contradict takes nothing
 		return true
 	}
 	for list in ([2][]^rules.Node{an, bn}) {
@@ -224,6 +230,7 @@ applicators_hold :: proc(p: ^Prover, ab: []rules.Node_Index, ka: rules.Kinds, n:
 	if negated, has := n.not.?; has && ka & rules.kinds_of(p.to.d, {negated}) != {} {
 		return prover_refuse(p, "not")
 	}
+	// A failed arm is not the reason of the verdict.
 	why := p.why
 	one_holds := len(n.one_of) == 0
 	for arm, i in n.one_of {
@@ -301,7 +308,8 @@ finite_of :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runti
 		if at, _ := rules.ref_end(d, id); at != rules.NONE {
 			n := &d.nodes[at]
 			if c, has := n.const_of.?; has {
-				return slice.clone([]rules.Value{c}, scratch), true
+				one, err := slice.clone([]rules.Value{c}, scratch)
+				return one, err == nil
 			}
 			if n.has_enum {
 				return n.enum_of, true
@@ -348,6 +356,9 @@ finite_included :: proc(p: ^Prover, ab, a, b: []rules.Node_Index, ka: rules.Kind
 	if !finite || len(values) > MAX_FINITE {
 		return prover_refuse(p, "enum")
 	}
+	if spent(p, len(values)) {
+		return false
+	}
 	eval_arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&eval_arena, p.backing, p.backing)
 	defer mem.dynamic_arena_destroy(&eval_arena)
@@ -367,6 +378,14 @@ finite_included :: proc(p: ^Prover, ab, a, b: []rules.Node_Index, ka: rules.Kind
 		if held && taken {
 			fits, decided := accepts_doc(p.to, b, &doc, eval_alloc)
 			held &&= fits && decided
+			if !fits && decided {
+				write.token_tape_drop(&tt)
+				prover_refuse(p, "enum")
+				if n := len(p.foci); n > 0 && slice.equal(p.foci[n - 1].a, a) && slice.equal(p.foci[n - 1].b, b) {
+					p.foci[n - 1].taken = v
+				}
+				return false
+			}
 		}
 		write.token_tape_drop(&tt)
 		if !held {
@@ -408,7 +427,10 @@ facets_included :: proc(p: ^Prover, an, bn: []^rules.Node, ka: rules.Kinds, dept
 		edge := a.rules
 		edge.multiple_of, edge.pattern = "", ""
 		tmp := rules.Node{rules = have}
-		have, _ = rules.merged(&tmp, edge)
+		refused: string
+		if have, refused = rules.merged(&tmp, edge); refused != "" {
+			return prover_refuse(p, refused)
+		}
 	}
 	for b in bn {
 		r := &b.rules
@@ -470,6 +492,9 @@ array_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^ru
 		}
 	}
 	for i in 0 ..= longest {
+		if limit, bounded := have.max_items.?; bounded && u64(i) >= limit {
+			break
+		}
 		target := want.prefix[i] if i < len(want.prefix) else want.items
 		if target == rules.NONE {
 			continue
@@ -682,7 +707,7 @@ pattern_node :: proc(patterns: []rules.Pattern, expression: string) -> (rules.No
 	return rules.NONE, false
 }
 
-@(private)
+@(private = "file")
 judging_nodes :: proc(p: ^Prover, blocks: []^rules.Object, names: []Member_Names, name: string) -> ([]rules.Node_Index, bool) {
 	nodes := make([dynamic]rules.Node_Index, p.scratch)
 	decided := true
@@ -758,7 +783,7 @@ same_node :: proc(p: ^Prover, root_a, root_b: rules.Node_Index) -> bool {
 	work := make([dynamic][2]rules.Node_Index, 0, 16, p.scratch)
 	seen := make(map[[2]rules.Node_Index]struct{}, 16, p.scratch)
 	append(&work, [2]rules.Node_Index{root_a, root_b})
-	return drain_same_work(p, &work, &seen, 0)
+	return drain_same_work(p, &work, &seen)
 }
 
 @(private)
@@ -768,14 +793,14 @@ same_object :: proc(p: ^Prover, x, y: ^rules.Object) -> bool {
 	}
 	work := make([dynamic][2]rules.Node_Index, 0, 16, p.scratch)
 	seen := make(map[[2]rules.Node_Index]struct{}, 16, p.scratch)
-	return queue_same_object(p, x, y, &work, 0) && drain_same_work(p, &work, &seen, 0)
+	return queue_same_object(p, x, y, &work) && drain_same_work(p, &work, &seen)
 }
 
 @(private = "file")
 queue_pair :: proc(work: ^[dynamic][2]rules.Node_Index, a, b: rules.Node_Index) -> bool {
 	if a == rules.NONE || b == rules.NONE { return a == b }
-	append(work, [2]rules.Node_Index{a, b})
-	return true
+	_, err := append(work, [2]rules.Node_Index{a, b})
+	return err == nil
 }
 
 @(private = "file")
@@ -793,7 +818,7 @@ queue_slice :: proc(work: ^[dynamic][2]rules.Node_Index, a, b: []rules.Node_Inde
 }
 
 @(private = "file")
-queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]rules.Node_Index, dup_depth: int) -> bool {
+queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]rules.Node_Index) -> bool {
 	if len(x.members) != len(y.members) || len(x.patterns) != len(y.patterns) || len(x.dependents) != len(y.dependents) {
 		return false
 	}
@@ -807,26 +832,9 @@ queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]ru
 				match_count += 1
 			}
 		}
-		if match_count == 0 {
+		// Two matching members of one name would let one `y` member go unmatched, so that is not proved equal.
+		if match_count != 1 || !queue_pair(work, m.node, y.members[first_match].node) {
 			return false
-		}
-		if match_count == 1 {
-			if !queue_pair(work, m.node, y.members[first_match].node) { return false }
-		} else {
-			if dup_depth >= 8 { return false }
-			found := false
-			for k := first_named(&names, m.name); k >= 0; k = next_named(&names, k) {
-				n := y.members[k]
-				if n.rules == m.rules && n.required == m.required && n.only_required == m.only_required {
-					sub_work := make([dynamic][2]rules.Node_Index, 0, 8, p.scratch)
-					sub_seen := make(map[[2]rules.Node_Index]struct{}, 8, p.scratch)
-					if queue_pair(&sub_work, m.node, n.node) && drain_same_work(p, &sub_work, &sub_seen, dup_depth + 1) {
-						found = true
-						break
-					}
-				}
-			}
-			if !found { return false }
 		}
 	}
 	for pat, i in x.patterns {
@@ -844,7 +852,7 @@ queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]ru
 }
 
 @(private = "file")
-drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^map[[2]rules.Node_Index]struct{}, dup_depth: int) -> bool {
+drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^map[[2]rules.Node_Index]struct{}) -> bool {
 	for len(work) > 0 {
 		pair := pop(work)
 		a, b := pair[0], pair[1]
@@ -894,12 +902,24 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 		}
 		if x.object < 0 || y.object < 0 {
 			if x.object != y.object { return false }
-		} else if !queue_same_object(p, &p.from.d.objects[x.object], &p.to.d.objects[y.object], work, dup_depth) {
+		} else if !queue_same_object(p, &p.from.d.objects[x.object], &p.to.d.objects[y.object], work) {
 			return false
 		}
 	}
 	return true
 }
+
+// The name a witness takes for a member that `expression` matches.
+@(private = "file")
+name_of_pattern :: proc(expression: string, scratch, backing: runtime.Allocator) -> string {
+	drawn := make([dynamic]string, scratch)
+	pattern_samples(&drawn, expression, scratch, backing)
+	return drawn[0] if len(drawn) > 0 else OTHER_NAME
+}
+
+// The name a witness takes for a member that no property or pattern names.
+@(private)
+OTHER_NAME :: "zz"
 
 @(private)
 nodes_or_none :: proc(n: rules.Node_Index, scratch: runtime.Allocator) -> []rules.Node_Index {

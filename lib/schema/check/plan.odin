@@ -1126,6 +1126,12 @@ plan_finish :: proc(b: ^Builder) {
 			}
 		}
 	}
+	// The room was sized for the whole description, which a plan of a node inside it seldom fills. A failed shrink
+	// keeps the room.
+	shrink(&b.records)
+	shrink(&b.meta)
+	shrink(&b.uses)
+	shrink(&b.leaves)
 	solo, serr := make([]Record, len(b.records) * 2, p.allocator)
 	if serr != nil {
 		refuse_plan(b, .No_Memory)

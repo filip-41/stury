@@ -1,5 +1,5 @@
-// Iterative tandem walker over two `rules.Description`s emitting structured `Change` entries.
-// Zero native recursion (safe on 10k-deep schemas in 1 MiB stack), zero `core:mem/virtual`, WASM-clean.
+// The change walk: the keywords that differ between two descriptions walked in step, each with its effect on what
+// the schema takes.
 package schema
 
 import "base:runtime"
@@ -12,13 +12,13 @@ import "stury:lib/schema/rules"
 @(private = "file")
 Walk_Op_Kind :: enum u8 { Visit, Push_Step, Pop_Step, Unvisit }
 
+// A `Push_Step` or `Pop_Step` with no `step` enters or leaves an arm, which names itself in `via`.
 @(private = "file")
 Walk_Op :: struct {
-	kind:    Walk_Op_Kind,
-	x, y:    rules.Node_Index,
-	step:    tape.Step,
-	via:     string,
-	has_via: bool,
+	kind: Walk_Op_Kind,
+	x, y: rules.Node_Index,
+	step: Maybe(tape.Step),
+	via:  string,
 }
 
 @(private = "file")
@@ -64,11 +64,11 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 		op := pop(&w.ops)
 		switch op.kind {
 		case .Push_Step:
-			append(&w.path, op.step)
-			if op.has_via { append(&w.via, op.via) }
+			if step, has := op.step.?; has { append(&w.path, step) }
+			if op.via != "" { append(&w.via, op.via) }
 		case .Pop_Step:
-			if op.has_via { pop(&w.via) }
-			pop(&w.path)
+			if op.via != "" { pop(&w.via) }
+			if op.step != nil { pop(&w.path) }
 		case .Unvisit:
 			delete_key(&w.visited, [2]rules.Node_Index{op.x, op.y})
 		case .Visit:
@@ -92,14 +92,17 @@ emit_numbers :: proc(w: ^Walk, keyword, old, new: string, effect: Effect) {
 	emit_values(w, keyword, ov, nv, effect)
 }
 
+// Inside a `oneOf` arm a change can widen one arm and so refuse what two arms took, so its effect is unknown.
 @(private = "file")
 emit_values :: proc(w: ^Walk, keyword: string, old, new: Maybe(rules.Value), effect: Effect) {
-	told := Effect.Unknown if w.forward.exhausted || w.backward.exhausted else effect
+	told := Effect.Unknown if w.forward.exhausted || w.backward.exhausted || slice.contains(w.via[:], "oneOf") else effect
 	named := keyword
 	if len(w.via) > 0 {
 		named = strings.join({strings.join(w.via[:], "/", w.scratch), keyword}, "/", w.scratch)
 	}
-	append(&w.out, Change{path = steps_clone(w.path[:], w.allocator), keyword = strings.clone(named, w.allocator), old = old, new = new, effect = told})
+	if _, err := append(&w.out, Change{path = steps_clone(w.path[:], w.allocator), keyword = strings.clone(named, w.allocator), old = old, new = new, effect = told}); err != nil {
+		w.truncated = true
+	}
 }
 
 @(private = "file")
@@ -113,11 +116,10 @@ relation :: proc(w: ^Walk, x, y: []rules.Node_Index) -> Effect {
 }
 
 @(private = "file")
-queue_step :: proc(w: ^Walk, step: tape.Step, x, y: rules.Node_Index, via := "") {
-	has_via := via != ""
-	append(&w.ops, Walk_Op{kind = .Push_Step, step = step, via = via, has_via = has_via})
+queue_step :: proc(w: ^Walk, step: Maybe(tape.Step), x, y: rules.Node_Index, via := "") {
+	append(&w.ops, Walk_Op{kind = .Push_Step, step = step, via = via})
 	append(&w.ops, Walk_Op{kind = .Visit, x = x, y = y})
-	append(&w.ops, Walk_Op{kind = .Pop_Step, has_via = has_via})
+	append(&w.ops, Walk_Op{kind = .Pop_Step, step = step, via = via})
 }
 
 @(private = "file")
@@ -133,10 +135,16 @@ visit_nodes :: proc(w: ^Walk, x, y: rules.Node_Index) {
 		w.truncated = true
 		return
 	}
-	pair := [2]rules.Node_Index{x, y}
-	if pair in w.visited || len(w.path) > MAX_DEPTH || same_node(&w.forward, x, y) {
+	if len(w.path) > MAX_DEPTH {
+		w.truncated = true
 		return
 	}
+	pair := [2]rules.Node_Index{x, y}
+	if pair in w.visited || same_node(&w.forward, x, y) {
+		return
+	}
+	// `visited` marks the pairs on the walk's way down, so a cycle ends, and `Unvisit` clears the mark once the
+	// children have run. The ops are a stack, so the children's ops are reversed to run in the order queued.
 	w.visited[pair] = {}
 	append(&w.ops, Walk_Op{kind = .Unvisit, x = x, y = y})
 
@@ -258,11 +266,12 @@ enum_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 	} else if a.has_enum {
 		in_a := value_index(a.enum_of, w.scratch)
 		in_b := value_index(b.enum_of, w.scratch)
+		told := make(map[u64][dynamic]rules.Value, 8, w.scratch)
 		for v in a.enum_of {
-			if !has_value(in_b, v, w.scratch) { emit_values(w, "enum", v, nil, .Narrows) }
+			if !has_value(in_b, v, w.scratch) && index_add(&told, v, w.scratch) { emit_values(w, "enum", v, nil, .Narrows) }
 		}
 		for v in b.enum_of {
-			if !has_value(in_a, v, w.scratch) { emit_values(w, "enum", nil, v, .Widens) }
+			if !has_value(in_a, v, w.scratch) && index_add(&told, v, w.scratch) { emit_values(w, "enum", nil, v, .Widens) }
 		}
 	}
 	x, y := a.const_of, b.const_of
@@ -280,13 +289,23 @@ enum_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 value_index :: proc(vs: []rules.Value, scratch: runtime.Allocator) -> (index: map[u64][dynamic]rules.Value) {
 	index = make(map[u64][dynamic]rules.Value, len(vs), scratch)
 	for v in vs {
-		h, _ := rules.value_hash(v, .Last, scratch)
-		same := index[h]
-		if same == nil { same = make([dynamic]rules.Value, scratch) }
-		append(&same, v)
-		index[h] = same
+		index_add(&index, v, scratch)
 	}
 	return
+}
+
+// Adds `v` to `index`, or says an equal value is there already.
+@(private = "file")
+index_add :: proc(index: ^map[u64][dynamic]rules.Value, v: rules.Value, scratch: runtime.Allocator) -> bool {
+	if has_value(index^, v, scratch) {
+		return false
+	}
+	h, _ := rules.value_hash(v, .Last, scratch)
+	same := index[h]
+	if same == nil { same = make([dynamic]rules.Value, scratch) }
+	append(&same, v)
+	index[h] = same
+	return true
 }
 
 @(private = "file")
@@ -312,7 +331,7 @@ arms_changed :: proc(w: ^Walk, keyword: string, xs, ys: []rules.Node_Index, remo
 	}
 	for x, i in left {
 		if i < len(right) {
-			append(&w.ops, Walk_Op{kind = .Visit, x = x, y = right[i]})
+			queue_step(w, nil, x, right[i], keyword)
 		} else {
 			emit(w, keyword, "arm", "", removed)
 		}
@@ -351,10 +370,7 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 	} else if a.contains != nil {
 		queue_step(w, tape.All{}, a.contains.?, b.contains.?, "contains")
 	}
-	if a.min_contains != b.min_contains {
-		ba, bb: [24]u8 = ---, ---
-		emit_numbers(w, "minContains", strconv.write_uint(ba[:], a.min_contains.? or_else 1, 10), strconv.write_uint(bb[:], b.min_contains.? or_else 1, 10), .Unknown)
-	}
+	count_changed(w, "minContains", a.min_contains.? or_else 1, b.min_contains.? or_else 1)
 	limit_changed(w, "maxContains", a.max_contains, b.max_contains)
 }
 

@@ -9,6 +9,7 @@ import "stury:lib/schema/rules"
 import "stury:xml"
 
 Schema_Description :: rules.Description
+Schema_Value :: rules.Value
 destroy_schema_description :: rules.description_destroy
 
 @(private = "file")

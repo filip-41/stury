@@ -922,3 +922,22 @@ token_tape_holds_facts :: proc(t: ^testing.T) {
 	dropped := write.tree_end(&w)
 	testing.expect(t, dropped >= tape.Facts{.Attribute, .Tag, .Tag_Number})
 }
+
+@(test)
+token_tape_release_hands_the_buffers_to_an_owning_document :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	tt: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Tag_Number, "18446744073709551615"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "wide"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .String, "v"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
+	doc, err := write.token_tape_release(&tt)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, len(tt.nodes), 0)
+	testing.expect_value(t, len(doc.nodes), 3)
+	num, ok := tape.fact_number(&doc, doc.facts[0])
+	testing.expect(t, ok && num == {bits = max(u64), kind = .Uint})
+	tape.destroy_document(&doc)
+}

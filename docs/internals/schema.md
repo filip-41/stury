@@ -152,9 +152,32 @@ A row is an object with a member per column, or an array of them with `as_array`
 
 ---
 
+## 4. `lib/schema/schema`: JSON Schema Documents and Descriptions
+
+`schema` reads JSON Schema documents into `rules.Description`s and works on descriptions: it compiles them with `check`, writes them back as Draft 2020-12 schemas, converts older drafts, infers a description from instances, draws samples, compares two descriptions, and makes a check's Basic Output report. It reads and writes no text itself: a schema arrives as a `tape.Document` of any format, and what the package makes is a `tape.Document` that the caller's format spells.
+
+### Reading
+
+The read walks the schema document with an explicit frame stack, so nesting depth costs heap, not native stack. Each keyword is resolved once to a known keyword of the schema's draft, and member keys are read in place. Drafts 4, 6, 7, 2019-09 and 2020-12 are read by their `$schema` or by `Options.draft`, and a custom meta-schema's `$vocabulary` turns vocabularies on and off. `$ref`, `$dynamicRef` and `$recursiveRef` are resolved by RFC 3986 against each resource's base, through anchors and JSON Pointers, into documents the schema embeds, the vendored meta-schemas, or what `Options.loader` gives. Schema text, from `compile_text` or from a loader's bytes, is read through `Options.reader`, a `tape.Format` and its `tape.Reads`. The vendored meta-schemas are JSON text, read through `Options.meta`, or `Options.reader` when unset. A partial document is refused, and a failed read keeps the format's error. A description holds values that point into the schema documents, so a `Compiled` keeps them, and a copy of the text under `compile_text`, as long as it lives.
+
+### Writing and reports
+
+A written schema, a converted schema, a report, a sample and a comparison's witness are made as tokens on a `write.Token_Tape`, whose buffers the document then takes over. Text a document holds is valid UTF-8, so only text from the caller is checked. The writer refuses what 2020-12 cannot say and names the keyword. A report entry below a `$ref` gets its `absoluteKeywordLocation` in the target, found by following the keyword path through the schema document, so only entries that pass a `$ref` pay for it.
+
+### Inference and samples
+
+Inference reads instance documents with a reused work stack and summarizes each location's kinds, ranges, members and lengths. Repeated names group by the format's own duplicate policy, attributes are read only when the document holds them, and a partial container, or a scan of a format with attributes that kept no facts, is refused. Samples are drawn by seed, so the same seed gives the same documents, and each is checked against the compiled description before it is given.
+
+### Comparison
+
+A comparison proves inclusion each way by a budgeted coinductive search over the two descriptions, and when it cannot prove one, searches for a witness that one side takes and the other refuses, confirmed by checking it against both. Each direction works in one arena reset after it, so memory follows one direction's search, not the whole comparison. A refused allocation fails the comparison, since a proof over a list cut short could prove an inclusion that does not hold. The change list walks both descriptions keyword by keyword and marks each change as widening, narrowing, both or unknown. A change inside a `oneOf` arm is unknown.
+
+---
+
 ## Key Files and Testing
 
 - **`lib/schema/rules/`:** `description.odin`, `value.odin`, `decimal.odin`, `leaf.odin`, `format.odin`, `format_name.odin`, `format_idna.odin`, `uri.odin`, plus `tables/idna.bin`, `tables/idna_map.bin`, and `tables/idna_pool.bin`.
 - **`lib/schema/rules/test/`:** `helpers.odin` (format-free mock formats covering `.Last`/`.Group`/`.First`, interior-subslice decoders, binary/wide/undecodable numbers, and synthetic tabular/document builders) and `rules_test.odin` — format-free root tests covering schema IR helpers and `branches` OOM/limit sweeps, `Value` decoding/hashing/equality across wide decimals and `.Group`/`.First` policies, `Decimal` normalization/comparison/formatting/`multiple_of` paths, `Leaf` merging/compilation/judging/enum lookup and OOM sweeps, all 19 string formats (including `.Regex` OOM sweeps), Punycode, IDNA contextual/Bidi/CJK rules, and RFC 3986/3987/6570 URI/IRI/template validation.
 - **`lib/schema/check/`:** `plan.odin` (plan and compile), `conjoin.odin`, `evaluated.odin` (what a node evaluates), `arms.odin` (held applicators), `factor.odin` and `factor_array.odin` (factored circuits), `checker.odin` (the hook, `check_stream`, `check_document`), `error.odin`. Tests in `lib/schema/check/test/` run over `test/mock`, including allocation-failure sweeps of compile and check, compile-scale shapes and deep schemas under deadlines.
 - **`lib/schema/ddl/`:** `lex.odin` (tokens and the raw statement skip), `parse.odin` (statements into `Parsed`), `compile.odin` (a table into a description and plan, and `Table_Meta`), `error.odin`. Tests in `lib/schema/ddl/test/` run over `test/mock`, including the spellings of database dumps, allocation-failure sweeps, input past 4 GiB and compile scale.
+- **`lib/schema/schema/`:** `read.odin`, `refs.odin`, `uri.odin`, `drafts.odin`, `document.odin` (reading), `member_names.odin`, `compile.odin`, `convert.odin`, `write.odin`, `tokens.odin`, `report.odin`, `infer.odin`, `sample.odin`, the `compare*.odin` files, `error.odin`, and the vendored meta-schemas in `meta/`. Tests in `lib/schema/schema/test/` run over `test/mock`, including deep schemas and documents on a 1 MiB thread stack and comparisons under refused allocations.

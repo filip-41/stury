@@ -1,4 +1,4 @@
-// Writes the `rules.Description` that `schema.compile_json` reads from a JSON Schema as an IR text, one JSON object
+// Writes the `rules.Description` that `schema.compile_text` reads from a JSON Schema as an IR text, one JSON object
 // whose fields are the description's own: node, array and object indices stay indices. The root check probe and
 // tests load it without a schema compiler.
 //
@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
@@ -18,7 +19,7 @@ main :: proc() {
 		fmt.eprintln("usage: check_ir <schema.json> <out.ir.json> [d07]")
 		os.exit(2)
 	}
-	opts: schema.Options
+	opts := schema.Options{reader = {format = json.as(.Json), reads = json.reads(.Json)}}
 	if len(os.args) == 4 && os.args[3] == "d07" {
 		opts.draft = .D07
 	}
@@ -27,7 +28,7 @@ main :: proc() {
 		fmt.eprintln("cannot read", os.args[1])
 		os.exit(1)
 	}
-	c, err := schema.compile_json(src, opts)
+	c, err := schema.compile_text(src, opts)
 	if err.kind != .None {
 		fmt.eprintln("compile failed:", err.kind, err.keyword)
 		os.exit(1)

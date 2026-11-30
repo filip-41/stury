@@ -27,6 +27,7 @@ FORMAT_PATTERNS := #partial [String_Format]string {
 // Maps a JSON Schema `format` keyword string to its `String_Format`, or `.None` if unknown.
 @(require_results)
 format_of :: proc "contextless" (name: string) -> String_Format {
+	if name == "" { return .None }
 	switch name {
 	case "date-time":             return .Date_Time
 	case "date":                  return .Date

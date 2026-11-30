@@ -1,10 +1,9 @@
-// Explicit-stack schema inference from `tape.Document`s or `rules.Value`s into `rules.Description`.
+// Explicit-stack schema inference from `tape.Document`s into `rules.Description`.
 // Zero native stack recursion (handles 10,000+ level nesting in 1 MiB stack),
-// zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
+// zero `core:mem/virtual`, zero `context.temp_allocator`.
 package schema
 
 import "base:runtime"
-import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:strings"
@@ -12,6 +11,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
+// The most member names a place keeps apart before it collapses into one `additionalProperties` summary.
 @(private) MAX_NAMES :: 64
 
 @(private) Key_Form :: enum u8 { Integer, Uuid }
@@ -29,8 +29,9 @@ Summary :: struct {
 	members:              [dynamic]Member_Seen,
 	values:               ^Summary,
 	collapsed:            bool,
+	bytes:                bool, // a byte string was seen, whose length the character range does not cover
 	forms:                bit_set[Key_Form],
-	hint:                 int,
+	hint:                 int, // where the next member lookup starts, one past the last hit, always below `len(members)` or 0
 }
 
 @(private)
@@ -46,27 +47,40 @@ Member_Seen :: struct {
 	ordinal:    u64,
 }
 
+// A node waiting its turn on the explicit stack, with the summary of the place it sits at.
+@(private)
+Infer_Work :: struct {
+	p: ^Summary,
+	v: rules.Value,
+}
+
 Inferred :: struct {
 	root:        ^Summary,
 	ranges:      bool,
-	rows:        bool,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator:   runtime.Allocator,
 	failed:      bool,
+	refused:     bool, // a partial container was met, whose members the summary would claim to be none
 	seq:         u64,
 	trash:       Summary,
+	stack:       [dynamic]Infer_Work, // kept across `infer_value` calls
+	children:    [dynamic]Infer_Work, // the children of one container, reversed onto `stack`
 }
 
 inferred_destroy :: proc(inf: ^Inferred) {
 	if inf == nil { return }
 	if inf.arena_ready { mem.dynamic_arena_destroy(&inf.arena) }
+	delete(inf.stack)
+	delete(inf.children)
 	inf^ = {}
 }
 
 infer_document :: proc(inf: ^Inferred, doc: ^tape.Document, at := tape.ROOT, allocator := context.allocator) -> runtime.Allocator_Error {
 	if doc == nil || len(doc.nodes) == 0 || int(at) >= len(doc.nodes) { return .None }
-	return infer_value(inf, rules.Node_Ref{doc, at}, allocator)
+	// A scan that kept no facts dropped the attributes of a format that reads them, which would read as none.
+	if doc.partial != nil && !doc.partial.facts && doc.format != nil && .Attribute in doc.format.facts { return .Invalid_Argument }
+	return infer_value(inf, {doc, at}, allocator)
 }
 
 @(private = "file")
@@ -75,88 +89,47 @@ inf_push :: proc(inf: ^Inferred, arr: ^[dynamic]$T, val: T) -> bool {
 	return true
 }
 
-infer_value :: proc(inf: ^Inferred, v: rules.Value, allocator := context.allocator) -> runtime.Allocator_Error {
+@(private = "file")
+infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Allocator) -> runtime.Allocator_Error {
 	if !inf_ensure(inf, allocator) { return .Out_Of_Memory }
 	a := mem.dynamic_arena_allocator(&inf.arena)
 
-	Work :: struct { p: ^Summary, v: rules.Value }
-	stack, serr := make([dynamic]Work, 0, 64, inf.allocator)
-	child_buf, cberr := make([dynamic]Work, 0, 64, inf.allocator)
-	defer { delete(stack); delete(child_buf) }
-	if serr != nil || cberr != nil { inf.failed = true; return .Out_Of_Memory }
+	if inf.stack.allocator.procedure == nil {
+		serr, cberr: runtime.Allocator_Error
+		inf.stack, serr = make([dynamic]Infer_Work, 0, 64, inf.allocator)
+		inf.children, cberr = make([dynamic]Infer_Work, 0, 64, inf.allocator)
+		if serr != nil || cberr != nil { inf.failed = true; return .Out_Of_Memory }
+	}
+	stack, child_buf := &inf.stack, &inf.children
+	clear(stack)
 
-	append(&stack, Work{p = inf.root, v = v})
+	append(stack, Infer_Work{p = inf.root, v = v})
 	text_buf: [512]u8 = ---
 
 	for len(stack) > 0 && !inf.failed {
-		w := pop(&stack)
+		w := pop(stack)
 		p, cur := w.p, w.v
 
-		if ref, is_ref := cur.(rules.Node_Ref); is_ref && ref.doc != nil && int(ref.node) < len(ref.doc.nodes) {
-			doc := ref.doc
-			node := doc.nodes[ref.node]
-			is_markup := doc.format != nil && .Attribute in doc.format.facts
-			if is_markup && node.kind != .Array {
-				has_attr := false
-				for f in tape.facts_of(doc, ref.node) { if f.kind == .Attribute { has_attr = true; break } }
-				if has_attr || node.kind == .Object {
-					infer_object_node(inf, a, p, ref, true, &child_buf, &stack, text_buf[:])
-					continue
-				}
+		ref := cur.(rules.Node_Ref)
+		doc := ref.doc
+		node := doc.nodes[ref.node]
+		is_markup := .Attribute in doc.present
+		if is_markup && node.kind != .Array {
+			has_attr := false
+			for f in tape.facts_of(doc, ref.node) { if f.kind == .Attribute { has_attr = true; break } }
+			if has_attr || node.kind == .Object {
+				infer_object_node(inf, a, p, ref, true, child_buf, stack, text_buf[:])
+				continue
 			}
-			#partial switch node.kind {
-			case .Array:  infer_array_node(inf, a, p, ref, &child_buf, &stack)
-			case .Object: infer_object_node(inf, a, p, ref, false, &child_buf, &stack, text_buf[:])
-			case:         infer_leaf(inf, a, p, cur, text_buf[:])
-			}
-			continue
 		}
-
-		switch rules.value_kind(cur) {
-		case .Array:
-			p.kinds += {.Array}
-			p.arrays += 1
-			elems := cur.([]rules.Value) or_else nil
-			n := u64(len(elems))
-			p.min_items = n if p.arrays == 1 else min(p.min_items, n)
-			p.max_items = max(p.max_items, n)
-			if len(elems) > 0 {
-				it_sum := inf_child(inf, a, &p.items)
-				for i := len(elems) - 1; i >= 0; i -= 1 { if !inf_push(inf, &stack, Work{it_sum, elems[i]}) { break } }
-			}
-		case .Object:
-			p.kinds += {.Object}
-			p.objects += 1
-			members := cur.([]rules.Member_Value) or_else nil
-			clear(&child_buf)
-			for m, idx in members {
-				dup := false
-				for j in idx + 1 ..< len(members) { if members[j].key == m.key { dup = true; break } }
-				if !dup {
-					if !inf_push(inf, &child_buf, Work{inf_member(inf, a, p, m.key, false, .Any), m.value}) { break }
-				}
-			}
-			for i := len(child_buf) - 1; i >= 0; i -= 1 { if !inf_push(inf, &stack, child_buf[i]) { break } }
-		case .Null, .False, .True, .Number, .String:
-			infer_leaf(inf, a, p, cur, text_buf[:])
+		#partial switch node.kind {
+		case .Array:  infer_array_node(inf, a, p, ref, is_markup, child_buf, stack, text_buf[:])
+		case .Object: infer_object_node(inf, a, p, ref, false, child_buf, stack, text_buf[:])
+		case:         infer_leaf(inf, a, p, cur, text_buf[:])
 		}
 	}
+	if inf.refused { return .Invalid_Argument }
 	return .Out_Of_Memory if inf.failed else .None
-}
-
-infer_merge :: proc(dst, src: ^Inferred, allocator := context.allocator) -> runtime.Allocator_Error {
-	if src == nil || src.root == nil { return .None }
-	if src.failed || !inf_ensure(dst, allocator) { return .Out_Of_Memory }
-	dst.rows ||= src.rows
-	a := mem.dynamic_arena_allocator(&dst.arena)
-	stack, serr := make([dynamic]Join_Pair, 0, 32, dst.allocator)
-	if serr != nil { dst.failed = true; return .Out_Of_Memory }
-	defer delete(stack)
-	if inf_push(dst, &stack, Join_Pair{dst.root, src.root, dst.seq}) {
-		join_drain(dst, a, &stack)
-	}
-	dst.seq += src.seq
-	return .Out_Of_Memory if dst.failed else .None
 }
 
 @(require_results)
@@ -176,11 +149,6 @@ inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Descr
 
 	empty_root := Summary{kinds = rules.EVERY_KIND}
 	root := inf.root if (inf != nil && inf.root != nil) else &empty_root
-	rows_root: Summary
-	if inf != nil && inf.rows {
-		rows_root = Summary{kinds = {.Array}, arrays = 1, items = root}
-		root = &rows_root
-	}
 
 	Task :: struct { idx: rules.Node_Index, p: ^Summary, markup: rules.Markup_Node }
 	stack, serr := make([dynamic]Task, 0, 64, allocator)
@@ -262,7 +230,6 @@ inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Descr
 		}
 	}
 
-	if inf != nil && inf.rows && len(d.nodes) > 0 { d.nodes[0].rules.min_items, d.nodes[0].rules.max_items = 0, nil }
 	ok = true
 	return d, .None
 }
@@ -294,36 +261,48 @@ inf_child :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^^Summary) -> ^Summar
 }
 
 @(private = "file")
-infer_array_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref: rules.Node_Ref, child_buf, stack: ^[dynamic]$W) {
+infer_array_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref: rules.Node_Ref, is_markup: bool, child_buf, stack: ^[dynamic]Infer_Work, text_buf: []u8) {
 	p.kinds += {.Array}
 	p.arrays += 1
 	rd := tape.Reader{doc = ref.doc}
 	it, pres, err := tape.children(rd, ref.node, inf.allocator)
 	if err != nil { inf.failed = true; return }
 	defer tape.destroy_children(&it)
+	if pres == .Not_Loaded { inf.failed, inf.refused = true, true; return }
 	clear(child_buf)
+	n: u64
 	if pres == .Found {
 		for {
 			_, ch, cp := tape.next_child(rd, &it)
+			if cp == .Not_Loaded { inf.failed, inf.refused = true, true; return }
 			if cp != .Found { break }
-			if !inf_push(inf, child_buf, W{p = inf_child(inf, a, &p.items), v = rules.Node_Ref{ref.doc, ch}}) { return }
+			n += 1
+			item := inf_child(inf, a, &p.items)
+			if !is_markup && is_scalar_node(ref.doc, ch) {
+				infer_leaf(inf, a, item, rules.Node_Ref{ref.doc, ch}, text_buf)
+			} else if !inf_push(inf, child_buf, Infer_Work{p = item, v = rules.Node_Ref{ref.doc, ch}}) { return }
 		}
 	}
-	n := u64(len(child_buf))
 	p.min_items = n if p.arrays == 1 else min(p.min_items, n)
 	p.max_items = max(p.max_items, n)
 	for i := len(child_buf) - 1; i >= 0; i -= 1 { if !inf_push(inf, stack, child_buf[i]) { return } }
 }
 
+// Whether node `at` is a leaf: one that adds to its place's summary alone, so it need not wait on the stack.
 @(private = "file")
-decode_token_text :: proc(doc: ^tape.Document, tok: tape.Token, text_buf: []u8, allocator: runtime.Allocator) -> (string, bool, bool) {
-	if s, ok := tape.node_text(doc, tok, text_buf); ok { return s, false, true }
-	s, ok := doc_token_string(doc, tok, allocator)
+is_scalar_node :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool {
+	return int(at) < len(doc.nodes) && doc.nodes[at].kind != .Array && doc.nodes[at].kind != .Object
+}
+
+@(private = "file")
+decode_token_text :: proc(doc: ^tape.Document, tok: tape.Token, text_buf: []u8, allocator: runtime.Allocator) -> (s: string, owned, ok: bool) {
+	if s, ok = tape.node_text(doc, tok, text_buf); ok { return s, false, true }
+	s, ok = doc_token_string(doc, tok, allocator)
 	return s, ok, ok
 }
 
 @(private = "file")
-infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref: rules.Node_Ref, is_markup: bool, child_buf, stack: ^[dynamic]$W, text_buf: []u8) {
+infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref: rules.Node_Ref, is_markup: bool, child_buf, stack: ^[dynamic]Infer_Work, text_buf: []u8) {
 	p.kinds += {.Object}
 	p.objects += 1
 	doc := ref.doc
@@ -357,11 +336,13 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 	it, pres, err := tape.children(rd, ref.node, inf.allocator)
 	if err != nil { inf.failed = true; return }
 	defer tape.destroy_children(&it)
+	if pres == .Not_Loaded { inf.failed, inf.refused = true, true; return }
 	clear(child_buf)
 	if pres == .Found {
-		dups := tape.Duplicates.Group if is_markup else .Last
+		grouped := tape.read_dups(doc.format, .Default) == .Group
 		for {
-			k_idx, v_idx, cp := tape.next_child(rd, &it, dups)
+			k_idx, v_idx, cp := tape.next_child(rd, &it)
+			if cp == .Not_Loaded { inf.failed, inf.refused = true, true; return }
 			if cp != .Found { break }
 			kt: tape.Token
 			if k_idx == tape.NO_NODE && it.keys_n != 0 {
@@ -371,9 +352,11 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 			} else { inf.failed = true; return }
 			key_s, key_owned, key_ok := decode_token_text(doc, kt, text_buf, inf.allocator)
 			if !key_ok { inf.failed = true; return }
-			m_sum := inf_member(inf, a, p, key_s, is_markup, .Any)
+			m_sum := inf_member(inf, a, p, key_s, grouped, .Any)
 			if key_owned { delete(key_s, inf.allocator) }
-			if !inf_push(inf, child_buf, W{p = m_sum, v = rules.Node_Ref{doc, v_idx}}) { return }
+			if !is_markup && is_scalar_node(doc, v_idx) {
+				infer_leaf(inf, a, m_sum, rules.Node_Ref{doc, v_idx}, text_buf)
+			} else if !inf_push(inf, child_buf, Infer_Work{p = m_sum, v = rules.Node_Ref{doc, v_idx}}) { return }
 		}
 	}
 	for i := len(child_buf) - 1; i >= 0; i -= 1 { if !inf_push(inf, stack, child_buf[i]) { return } }
@@ -383,6 +366,8 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 infer_leaf :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, v: rules.Value, text_buf: []u8) {
 	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && int(ref.node) < len(ref.doc.nodes) && ref.doc.nodes[ref.node].kind == .Bytes {
 		p.kinds += {.String}
+		p.strings += 1
+		p.bytes = true
 		return
 	}
 	#partial switch rules.value_kind(v) {
@@ -412,7 +397,6 @@ infer_number :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, v: rules
 		whole = rules.integral(rules.decimal_of(txt))
 	} else {
 		p.unranged = true
-		if f, is_f := v.(f64); is_f { whole = f == math.trunc(f) && !math.is_inf(f, 0) && !math.is_nan(f) }
 	}
 	p.kinds += {.Integer if whole else .Number}
 	p.numbers += 1
@@ -435,12 +419,15 @@ widen_range :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, low, high
 }
 
 @(private = "file")
-inf_member :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, name: string, is_markup: bool, node: rules.Markup_Node) -> ^Summary {
+inf_member :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, name: string, grouped: bool, node: rules.Markup_Node) -> ^Summary {
 	if p.collapsed { return inf_child(inf, a, &p.values) }
-	p.forms &= forms_of(name)
+	if p.forms != {} { p.forms &= forms_of(name) }
 	found := -1
-	for k in 0 ..< len(p.members) {
-		if i := (p.hint + k) % len(p.members); p.members[i].name == name { found = i; break }
+	n := len(p.members)
+	for k in 0 ..< n {
+		i := p.hint + k
+		if i >= n { i -= n }
+		if p.members[i].name == name { found = i; break }
 	}
 	if found < 0 {
 		if len(p.members) == MAX_NAMES {
@@ -451,15 +438,16 @@ inf_member :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, name: stri
 		if cerr != nil { inf.failed = true; return &inf.trash }
 		if !inf_push(inf, &p.members, Member_Seen{name = text, at = inf_fresh(inf, a), markup = node, ordinal = inf.seq}) { return &inf.trash }
 		inf.seq += 1
-		found = len(p.members) - 1
+		found = n
+		n += 1
 	}
 	m := &p.members[found]
-	p.hint = (found + 1) % len(p.members)
+	p.hint = found + 1 if found + 1 < n else 0
 	m.attributed ||= node == .Attribute
 	if m.last != p.objects {
 		m.count, m.last = m.count + 1, p.objects
 	} else if node == .Any && m.last_node == .Any {
-		m.collected ||= is_markup
+		m.collected ||= grouped
 	}
 	if m.markup != node { m.markup = .Any }
 	m.last_node = node
@@ -518,6 +506,7 @@ join_drain :: proc(inf: ^Inferred, a: runtime.Allocator, stack: ^[dynamic]Join_P
 			dst.min_chars = src.min_chars if dst.strings == 0 else min(dst.min_chars, src.min_chars)
 			dst.max_chars = max(dst.max_chars, src.max_chars)
 			dst.strings += src.strings
+			dst.bytes ||= src.bytes
 		}
 		if src.arrays > 0 {
 			dst.min_items = src.min_items if dst.arrays == 0 else min(dst.min_items, src.min_items)
@@ -592,7 +581,7 @@ ranges_of :: proc(d: ^rules.Description, p: ^Summary) -> (r: rules.Rules, ok: bo
 		if e1 != nil || e2 != nil { return {}, false }
 		r.minimum, r.maximum = lo, hi
 	}
-	if p.strings > 0 { r.min_length, r.max_length = p.min_chars, p.max_chars }
+	if p.strings > 0 && !p.bytes { r.min_length, r.max_length = p.min_chars, p.max_chars }
 	if p.arrays > 0 { r.min_items, r.max_items = p.min_items, p.max_items }
 	return r, true
 }

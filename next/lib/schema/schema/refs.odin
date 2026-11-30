@@ -1,9 +1,10 @@
-// Vendored meta-schemas (`#load`), VFS `$ref`/`$dynamicRef`/`$recursiveRef` resolution, and in-place loop detection.
-// Zero `core:os`, zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
+// Reference resolution: the vendored meta-schemas (`#load`), the loaders that supply other documents, `$ref`,
+// `$dynamicRef` and `$recursiveRef` targets, and detection of loops that run through references alone.
 package schema
 
 import "base:runtime"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -19,7 +20,7 @@ META := [?]struct { uri, text: string, draft: Maybe(Draft) } {
 	{"https://json-schema.org/draft/2020-12/meta/format-annotation", #load("meta/draft2020-12/meta/format-annotation.json", string), nil},
 	{"https://json-schema.org/draft/2020-12/meta/format-assertion", #load("meta/draft2020-12/meta/format-assertion.json", string), nil},
 	{"https://json-schema.org/draft/2020-12/meta/content", #load("meta/draft2020-12/meta/content.json", string), nil},
-	{DIALECT_URI, DIALECT, nil},
+	{DIALECT_URI, #load("meta/stury/format-assertion.json", string), nil},
 	{"https://json-schema.org/draft/2019-09/schema", #load("meta/draft2019-09/schema.json", string), .D2019_09},
 	{"https://json-schema.org/draft/2019-09/meta/core", #load("meta/draft2019-09/meta/core.json", string), nil},
 	{"https://json-schema.org/draft/2019-09/meta/applicator", #load("meta/draft2019-09/meta/applicator.json", string), nil},
@@ -32,11 +33,57 @@ META := [?]struct { uri, text: string, draft: Maybe(Draft) } {
 	{"http://json-schema.org/draft-04/schema", #load("meta/draft4/schema.json", string), .D04},
 }
 
-meta_schema_text :: proc "contextless" (uri: string) -> (string, bool) {
-	for m in META { if m.uri == uri { return m.text, true } }
-	return "", false
+// The format that reads schema text: `compile_text`'s input and the bytes a loader gives. As a meta-schema reader it
+// reads the vendored meta-schemas, which are JSON text, so a reader of another format needs `Options.meta` set.
+Schema_Reader :: struct {
+	format: ^tape.Format,
+	reads:  ^tape.Reads,
 }
 
+// Supplies the document of `uri`. `found = false` falls through to `Ref_Loader.load_bytes`. With `owned` the
+// `Resolver` destroys the document.
+Doc_Load_Proc :: #type proc(data: rawptr, uri: string, allocator: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: Error)
+
+// Supplies the text of `uri`, read through `Options.reader`. `found = false` means the loader has no such document. With
+// `owned` the bytes were allocated with `allocator` and the `Resolver` frees them.
+Bytes_Load_Proc :: #type proc(data: rawptr, uri: string, allocator: runtime.Allocator) -> (bytes: []u8, owned: bool, found: bool)
+
+// Where `$ref` documents outside the schema come from. `load_doc` is asked before `load_bytes`.
+Ref_Loader :: struct {
+	load_doc:   Doc_Load_Proc,
+	load_bytes: Bytes_Load_Proc,
+	data:       rawptr,
+}
+
+// The options of a read and the documents it loaded. The description of a `read` holds views into `documents`, so the
+// resolver outlives it. `allocator` is set by the first `read` when unset.
+Resolver :: struct {
+	opts:      Options,
+	documents: [dynamic]Owned_Doc,
+	texts:     [dynamic][]u8,
+	allocator: runtime.Allocator,
+}
+
+@(private)
+Owned_Doc :: struct {
+	doc:   ^tape.Document,
+	owned: bool,
+}
+
+resolver_destroy :: proc(res: ^Resolver) {
+	if res == nil { return }
+	a := res.allocator
+	for item in res.documents {
+		if item.owned && item.doc != nil { tape.destroy_document(item.doc) }
+		if item.doc != nil { free(item.doc, a) }
+	}
+	for t in res.texts { delete(t, a) }
+	delete(res.documents)
+	delete(res.texts)
+	res.documents, res.texts = nil, nil
+}
+
+// Records a reference to resolve once the whole schema is read, since its target may come later.
 @(private)
 pend :: proc(r: ^Reader, node: rules.Node_Index, site: Site, keyword, uri: string, late: bool) {
 	append(&r.pending, Pending{node, uri, site, keyword, slice.clone(r.path[:], r.scratch), late})
@@ -58,11 +105,13 @@ resolve_all :: proc(r: ^Reader) {
 	}
 	if r.err.kind != .None { return }
 	looping := loop_nodes(r.d, r.scratch)
+	if looping == nil { return }
 	reached: []bool
 	for p in r.pending {
 		n := &r.d.nodes[p.node]
 		if (n.ref == nil && n.dynamic_ref == nil) || !looping[p.node] { continue }
 		if reached == nil { reached = reachable(r.d, r.scratch) }
+		if reached == nil { return }
 		if !reached[p.node] { continue }
 		resize(&r.path, 0)
 		append(&r.path, ..p.path)
@@ -98,18 +147,23 @@ place_reference :: proc(n: ^rules.Node, target: rules.Node_Index, keyword: strin
 	return true
 }
 
+// Marks the nodes on a cycle of in-place edges (Tarjan's strongly connected components, with an explicit stack).
 @(private)
 loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
 	count := len(d.nodes)
-	starts := make([]int, count + 1, scratch)
+	starts, serr := make([]int, count + 1, scratch)
+	if serr != nil { return nil }
 	edges := make([dynamic]rules.Node_Index, scratch)
 	for i in 0 ..< count {
 		starts[i] = len(edges)
 		subschemas(d, rules.Node_Index(i), &edges, true)
 	}
 	starts[count] = len(edges)
-	looping, open := make([]bool, count, scratch), make([]bool, count, scratch)
-	order, low := make([]int, count, scratch), make([]int, count, scratch)
+	looping, lerr := make([]bool, count, scratch)
+	open, oerr := make([]bool, count, scratch)
+	order, rerr := make([]int, count, scratch)
+	low, werr := make([]int, count, scratch)
+	if lerr != nil || oerr != nil || rerr != nil || werr != nil { return nil }
 	Visit :: struct { node, edge: int }
 	calls := make([dynamic]Visit, scratch)
 	members := make([dynamic]int, scratch)
@@ -157,7 +211,8 @@ loop_nodes :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool 
 
 @(private)
 reachable :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
-	seen := make([]bool, len(d.nodes), scratch)
+	seen, err := make([]bool, len(d.nodes), scratch)
+	if err != nil { return nil }
 	todo := make([dynamic]rules.Node_Index, scratch)
 	append(&todo, d.root)
 	for len(todo) > 0 {
@@ -191,8 +246,8 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string) {
 	if !found { return 0, false, strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch) }
 	if fragment == "" { return r.memo[{sc.source, sc.root}], false, "" }
 	if fragment[0] == '/' {
-		tokens, ptr_ok := parse_json_pointer(fragment, r.scratch)
-		if !ptr_ok { return 0, false, "has a fragment that is no JSON Pointer" }
+		tokens, ptr_why := parse_json_pointer(fragment, r.scratch)
+		if ptr_why != "" { return 0, false, strings.concatenate({"has a fragment that is no JSON Pointer: it ", ptr_why}, r.scratch) }
 		doc := r.sources[sc.source]
 		at, cur_sc, here := sc.root, sc, Position.Schema
 		rd := tape.Reader{doc = doc}
@@ -216,12 +271,64 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string) {
 	return r.memo[anchor.site], anchor.late && p.late, ""
 }
 
+// A step of a JSON Pointer (RFC 6901): the unescaped name, and the array index it spells when it is one.
+@(private)
+Pointer_Token :: struct {
+	name:      string,
+	index:     int,
+	has_index: bool,
+}
+
+// The steps of the pointer `ptr`, or why it is none. A name borrows `ptr` unless it has an escape, which `allocator` holds.
+@(private, require_results)
+parse_json_pointer :: proc(ptr: string, allocator: runtime.Allocator) -> (tokens: []Pointer_Token, why: string) {
+	if ptr == "" { return nil, "" }
+	if ptr[0] != '/' { return nil, "does not start with a slash" }
+	out := make([dynamic]Pointer_Token, allocator)
+	rest := ptr[1:]
+	for {
+		slash := strings.index_byte(rest, '/')
+		name, name_why := decode_pointer_token(rest if slash < 0 else rest[:slash], allocator)
+		if name_why != "" { return nil, name_why }
+		idx, is_idx := parse_array_index(name)
+		append(&out, Pointer_Token{name = name, index = idx, has_index = is_idx})
+		if slash < 0 { break }
+		rest = rest[slash + 1:]
+	}
+	return out[:], ""
+}
+
+@(private, require_results)
+decode_pointer_token :: proc(raw: string, allocator: runtime.Allocator) -> (string, string) {
+	if strings.index_byte(raw, '~') < 0 { return raw, "" }
+	out, err := make([dynamic]u8, 0, len(raw), allocator)
+	if err != nil { return "", "ran out of memory" }
+	for i := 0; i < len(raw); i += 1 {
+		if raw[i] != '~' { append(&out, raw[i]); continue }
+		if i + 1 >= len(raw) || (raw[i + 1] != '0' && raw[i + 1] != '1') { return "", "has a ~ that is neither ~0 nor ~1" }
+		append(&out, '~' if raw[i + 1] == '0' else '/')
+		i += 1
+	}
+	return string(out[:]), ""
+}
+
+@(private, require_results)
+parse_array_index :: proc(s: string) -> (int, bool) {
+	if s == "0" { return 0, true }
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' { return 0, false }
+	for c in transmute([]u8)s { if c < '0' || c > '9' { return 0, false } }
+	v, ok := strconv.parse_int(s, 10)
+	return v, ok && v >= 0
+}
+
+// An object with at least this many members gets a name index for pointer steps, so a pointer into a large `$defs` map
+// does not scan it once per step.
 @(private) INDEX_FROM :: 32
 
 @(private)
-member_named :: proc(r: ^Reader, source: int, doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
-	if doc.nodes[at].kind != .Object || doc_length(r, doc, at) < INDEX_FROM { return doc_member(doc, at, name) }
-	index, built := r.indexes[{source, int(at)}]
+member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
+	if doc.nodes[at].kind != .Object || doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name) }
+	index, built := r.indexes[{int(source), int(at)}]
 	if !built {
 		index = make(map[string]tape.Node_Index, 32, r.scratch)
 		rd := tape.Reader{doc = doc}
@@ -234,7 +341,7 @@ member_named :: proc(r: ^Reader, source: int, doc: ^tape.Document, at: tape.Node
 			}
 		}
 		tape.destroy_children(&it)
-		r.indexes[{source, int(at)}] = index
+		r.indexes[{int(source), int(at)}] = index
 	}
 	return index[name]
 }
@@ -281,7 +388,7 @@ enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> Scope {
 fetch :: proc(r: ^Reader, uri: string) -> (sc: Scope, found: bool) {
 	if sc, found = r.resources[uri]; found { return }
 	source := load(r, uri) or_return
-	read_root(r, source, tape.ROOT, uri)
+	read_root(r, u32(source), tape.ROOT, uri)
 	return r.resources[uri]
 }
 
@@ -290,14 +397,14 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 	doc, derr := new(tape.Document, r.res.allocator)
 	if derr != nil || doc == nil {
 		if owned { ld := loaded_doc; tape.destroy_document(&ld) }
-		if r.err.kind == .None { r.err = make_error(.No_Memory, "$ref", "out of memory", allocator = r.err_alloc) }
+		fail_memory(r, {}, "$ref")
 		return 0, false
 	}
 	doc^ = loaded_doc
 	if _, aerr := append(&r.res.documents, Owned_Doc{doc = doc, owned = owned}); aerr != nil {
 		if owned { tape.destroy_document(doc) }
 		free(doc, r.res.allocator)
-		if r.err.kind == .None { r.err = make_error(.No_Memory, "$ref", "out of memory", allocator = r.err_alloc) }
+		fail_memory(r, {}, "$ref")
 		return 0, false
 	}
 	append(&r.sources, doc)
@@ -306,16 +413,32 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 	return idx, true
 }
 
+// The reader of the vendored meta-schemas: `Options.meta`, else `Options.reader`, which must then read JSON text.
+@(private = "file")
+meta_reader :: proc(res: ^Resolver) -> Schema_Reader {
+	return res.opts.meta if res.opts.meta.reads != nil else res.opts.reader
+}
+
+// A failed text read of a `$ref` document, reported with its cause and place unless an earlier error holds the read.
+@(private = "file")
+fail_read :: proc(r: ^Reader, message: string, terr: tape.Error) {
+	err := read_error("$ref", message, terr, r.err_alloc)
+	if r.err.kind == .None { r.err = err } else { error_destroy(&err) }
+}
+
 @(private)
 load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 	if source, found := r.loaded[uri]; found { return source, true }
-	if meta_text, is_meta := meta_schema_text(uri); is_meta {
-		built, ok := parse_json_owned(transmute([]u8)meta_text, r.res.allocator)
-		if !ok { return 0, false }
+	opts := &r.res.opts
+	for m in META {
+		if m.uri != uri { continue }
+		// The text is rodata: the build borrows it and must not write to it.
+		built, terr := read_text(meta_reader(r.res), transmute([]u8)m.text, r.res.allocator)
+		if terr != nil { fail_read(r, "cannot read a vendored meta-schema: set Options.meta to a reader of JSON", terr); return 0, false }
 		return register_loaded_doc(r, uri, built, true)
 	}
-	if r.res.loader.load_doc != nil {
-		loaded_doc, owned, ok, lerr := r.res.loader.load_doc(r.res.loader.data, uri, r.res.allocator)
+	if opts.loader.load_doc != nil {
+		loaded_doc, owned, ok, lerr := opts.loader.load_doc(opts.loader.data, uri, r.res.allocator)
 		if lerr.kind != .None {
 			if owned { ld := loaded_doc; tape.destroy_document(&ld) }
 			if r.err.kind == .None { r.err = lerr } else { err_copy := lerr; error_destroy(&err_copy) }
@@ -323,30 +446,28 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 		}
 		if ok { return register_loaded_doc(r, uri, loaded_doc, owned) }
 	}
-	if r.res.loader.load_bytes != nil {
-		if bytes, owned_bytes, ok := r.res.loader.load_bytes(r.res.loader.data, uri, r.res.allocator); ok {
+	if opts.loader.load_bytes != nil {
+		if bytes, owned_bytes, ok := opts.loader.load_bytes(opts.loader.data, uri, r.res.allocator); ok {
 			if owned_bytes {
 				if _, aerr := append(&r.res.texts, bytes); aerr != nil {
 					delete(bytes, r.res.allocator)
-					if r.err.kind == .None { r.err = make_error(.No_Memory, "$ref", "out of memory", allocator = r.err_alloc) }
+					fail_memory(r, {}, "$ref")
 					return 0, false
 				}
 			}
-			built, parsed := parse_schema_bytes(r.res, bytes, r.res.allocator)
-			if !parsed { return 0, false }
+			built, terr := read_text(opts.reader, bytes, r.res.allocator)
+			if terr != nil { fail_read(r, "cannot read the text a loader gave", terr); return 0, false }
 			return register_loaded_doc(r, uri, built, true)
 		}
 	}
 	return 0, false
 }
 
+// The document of schema text `src` read through `with`, borrowing `src`.
 @(private)
-parse_schema_bytes :: proc(res: ^Resolver, src: []u8, allocator: runtime.Allocator) -> (tape.Document, bool) {
-	if res != nil && res.parse != nil {
-		doc, err := res.parse(res.parse_data, src, allocator)
-		return doc, err == nil
-	}
-	return parse_json_owned(src, allocator)
+read_text :: proc(with: Schema_Reader, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+	if with.format == nil || with.reads == nil || with.reads.build == nil { return {}, tape.Bad_Option{"reader"} }
+	return with.reads.build(with.format, src, {}, allocator)
 }
 
 @(private)
@@ -357,13 +478,15 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	}
 	source, at, found := 0, tape.ROOT, false
 	if sc, embedded := r.resources[named]; embedded {
-		source, at, found = sc.source, sc.root, true
-	} else if depth <= 4 {
+		source, at, found = int(sc.source), sc.root, true
+	} else if depth > 4 {
+		return {}, {}, "chains $schema through more than four meta-schemas"
+	} else {
 		source, found = load(r, named)
 	}
 	if !found { return {}, {}, "names a meta-schema that is neither a draft's nor provided by the VFS loader" }
 	doc := r.sources[source]
-	draft, vocab = r.res.draft.? or_else .D2020_12, ALL_VOCABS
+	draft, vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
 	if parent, has := doc_member(doc, at, "$schema"); has {
 		if text, tok := string_of(r, doc, parent); tok { draft, vocab, why = dialect(r, uri_resolve(named, text, r.scratch), depth + 1) }
 	}

@@ -8,7 +8,6 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 import jschema "stury:lib/schema/schema"
 
@@ -187,30 +186,23 @@ annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Documen
 	return mat, nil
 }
 
+// The JSON Schema document of `m`, with the validators it names, freed by `tape.destroy_document`. The caller spells it
+// in the format it wants.
 @(require_results)
-schema_json :: proc(m: ^Model($T), direction := Direction.Load, wopts := jschema.Write_Options{}, allocator := context.allocator) -> (text: []u8, err: Error) {
-	if m == nil { return nil, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
-	return schema_json_raw(&m.plan, m.judging, direction, wopts, allocator)
+schema_document :: proc(m: ^Model($T), direction := Direction.Load, allocator := context.allocator) -> (doc: tape.Document, err: Error) {
+	if m == nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
+	return schema_document_raw(&m.plan, m.judging, direction, allocator)
 }
 
 @(private)
-schema_json_raw :: proc(plan: ^Type_Plan, judging: ^Applied, direction: Direction, wopts: jschema.Write_Options, allocator: runtime.Allocator) -> (text: []u8, err: Error) {
-	if plan == nil || len(plan.nodes) == 0 { return nil, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
+schema_document_raw :: proc(plan: ^Type_Plan, judging: ^Applied, direction: Direction, allocator: runtime.Allocator) -> (doc: tape.Document, err: Error) {
+	if plan == nil || len(plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
 	desc := describe(plan, direction, allocator, judging) or_return; defer rules.description_destroy(&desc)
-	raw, serr := jschema.write_schema(&desc, wopts, allocator)
-	if serr.kind != .None { jschema.error_destroy(&serr); return nil, Model_Error{kind = .Unsupported, want = {text = "schema"}} }
-	if !plan.has_named_validators { return raw, nil }
-	defer delete(raw, allocator)
-
-	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
-	scratch := mem.dynamic_arena_allocator(&scratch_arena)
-	tt: write.Token_Tape
-	base_doc, pok := jschema.parse_json_to_tape(raw, &tt, scratch)
-	if !pok { return nil, Model_Error{kind = .Walk, want = {text = "schema json"}} }
-	defer write.token_tape_drop(&tt)
-	annotated := annotate_schema_document_raw(plan, &base_doc, direction, scratch) or_return; defer tape.destroy(&annotated)
-	out, werr := jschema.tape_to_json(&annotated, wopts, allocator, scratch)
-	return out, werr if werr != nil else nil
+	written, serr := jschema.write_schema(&desc, allocator)
+	if serr.kind != .None { jschema.error_destroy(&serr); return {}, Model_Error{kind = .Unsupported, want = {text = "schema"}} }
+	if !plan.has_named_validators { return written, nil }
+	defer tape.destroy_document(&written)
+	return annotate_schema_document_raw(plan, &written, direction, allocator)
 }
 
 @(private)

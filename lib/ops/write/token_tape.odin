@@ -315,6 +315,17 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = &TOKEN_FORMAT, ext = t.ext, allocator = t.nodes.allocator}, nil
 }
 
+// Moves `t`'s buffers into an owning `tape.Document`, freed by `tape.destroy_document`, and drops `t`. On error `t` is
+// unchanged and the caller drops it.
+@(require_results)
+token_tape_release :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
+	doc = token_tape_document(t) or_return
+	doc.flags += {.Owns_Src}
+	t.nodes, t.texts, t.counts, t.facts, t.ext = nil, nil, nil, nil, nil
+	token_tape_drop(t)
+	return doc, nil
+}
+
 // Gives each `.Wide` tag number of `t` the index in `t.ext.tag_numbers` of its number, read from its digits.
 @(private = "file", cold)
 token_tape_wide_tags :: proc(t: ^Token_Tape) -> runtime.Allocator_Error {

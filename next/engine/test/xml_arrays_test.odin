@@ -12,7 +12,7 @@ import "stury:xml"
 
 @(private = "file")
 compile_test_schema :: proc(t: ^testing.T, src: string, loc := #caller_location) -> ^schema.Compiled {
-	sc, err := schema.compile_json(transmute([]u8)src)
+	sc, err := schema.compile_text(transmute([]u8)src, {reader = engine.schema_reader(.Json)})
 	if err.kind != .None {
 		testing.expectf(t, false, "schema compile failed: %s", err.message, loc = loc)
 		schema.error_destroy(&err)

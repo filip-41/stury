@@ -248,7 +248,7 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 		},
 		"required": ["name", "count"]
 	}`
-	sc, sc_err := schema.compile_json(transmute([]u8)obj_schema)
+	sc, sc_err := schema.compile_text(transmute([]u8)obj_schema, {reader = engine.schema_reader(.Json)})
 	testing.expect_value(t, sc_err.kind, schema.Error_Kind.None)
 	defer schema.destroy(sc)
 
@@ -279,7 +279,7 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 
 	// XML & CSV (`dsv_opts = {infer = true}`) schema checks + `check_document`.
 	csv_schema := `{"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}`
-	csv_sc, csv_sc_err := schema.compile_json(transmute([]u8)csv_schema)
+	csv_sc, csv_sc_err := schema.compile_text(transmute([]u8)csv_schema, {reader = engine.schema_reader(.Json)})
 	testing.expect_value(t, csv_sc_err.kind, schema.Error_Kind.None)
 	defer schema.destroy(csv_sc)
 
@@ -292,7 +292,7 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 	testing.expect(t, !rdsv_bad.valid)
 
 	xml_schema := `{"type": "object", "required": ["root"]}`
-	xml_sc, xml_sc_err := schema.compile_json(transmute([]u8)xml_schema)
+	xml_sc, xml_sc_err := schema.compile_text(transmute([]u8)xml_schema, {reader = engine.schema_reader(.Json)})
 	testing.expect_value(t, xml_sc_err.kind, schema.Error_Kind.None)
 	defer schema.destroy(xml_sc)
 	rxml := engine.check_schema(transmute([]u8)string(`<root><item>x</item></root>`), xml.Spec.Xml, &xml_sc.plan)
@@ -323,7 +323,7 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 	defer check.result_destroy(&rmp)
 	testing.expect(t, rmp.valid)
 
-	html_sc, hscerr := schema.compile_json(transmute([]u8)string(`{"type":"object","required":["html"]}`))
+	html_sc, hscerr := schema.compile_text(transmute([]u8)string(`{"type":"object","required":["html"]}`), {reader = engine.schema_reader(.Json)})
 	testing.expect_value(t, hscerr.kind, schema.Error_Kind.None)
 	defer schema.destroy(html_sc)
 	rhtml := engine.check_schema(transmute([]u8)string(`<!DOCTYPE html><html><body><p>hello</p></body></html>`), html.Spec.Html, &html_sc.plan)

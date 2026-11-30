@@ -175,7 +175,7 @@ make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Alloc
 		} else if mk == .Missing_Field && ce.expected != "" {
 			entry.operand = fmt.aprintf("member %q", ce.expected, allocator = alloc)
 		} else {
-			entry.operand = schema.error_message(ce, alloc)
+			entry.operand, _ = schema.error_message(ce, alloc)
 		}
 		me[i] = entry
 	}
@@ -288,6 +288,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	if se, _, ok := engine.format_of_path(path); ok { sp = se.spec }
 	sopts := schema.Options{
 		format_assert = o.format_assert,
+		reader        = engine.schema_reader(.Json),
 		base          = path,
 		loader        = {data = &rc, load_bytes = schema_vfs_load_bytes},
 		draft         = o.schema_draft,
@@ -328,7 +329,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	c: ^schema.Compiled
 	cerr: schema.Error
 	if se.id == .Json {
-		c, cerr = schema.compile_json(data, sopts, alloc)
+		c, cerr = schema.compile_text(data, sopts, alloc)
 	} else {
 		bo := tape.Options{budget = o.budget, dups = o.dups}
 		if se.family == .Yaml && o.yaml_schema_set {
@@ -534,13 +535,7 @@ check_bytes_schema :: proc(
 		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, stderr_w, alloc, place_src, place_off)
 	}
 	if res.valid {
-		if o.report == .Basic {
-			if txt, berr := schema.write_basic_report(nil, sc.description.uri, sc.description.bases[:], {file = display}, alloc); berr.kind == .None {
-				ok := out_stream_bytes_nl(osink, txt)
-				delete(txt, alloc)
-				if !ok { return EXIT_USAGE }
-			}
-		}
+		if o.report == .Basic && !write_basic_report_line(osink, sc, nil, {file = display}, alloc) { return EXIT_USAGE }
 		return EXIT_OK
 	}
 
@@ -559,7 +554,7 @@ check_bytes_schema :: proc(
 		for ce in entries {
 			off := min(place_off + ce.at, u64(len(psrc)))
 			pl := tape.offset_place(psrc, &lidx, off, 0, 1, alloc)
-			msg := schema.error_message(ce, alloc)
+			msg, _ := schema.error_message(ce, alloc)
 			loc := ce.instance_location if ce.instance_location != "" else "/"
 			if !e.binary && len(psrc) > 0 {
 				if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
@@ -572,11 +567,7 @@ check_bytes_schema :: proc(
 			delete(msg, alloc)
 		}
 	case .Basic:
-		if txt, berr := schema.write_basic_report(entries, sc.description.uri, sc.description.bases[:], {file = display, truncated = truncated}, alloc); berr.kind == .None {
-			ok := out_stream_bytes_nl(osink, txt)
-			delete(txt, alloc)
-			if !ok { return EXIT_USAGE }
-		}
+		if !write_basic_report_line(osink, sc, entries, {file = display, truncated = truncated}, alloc) { return EXIT_USAGE }
 	case .Problem:
 		me := make_problem_entries(entries, alloc)
 		defer free_problem_entries(me, alloc)
@@ -592,6 +583,18 @@ check_bytes_schema :: proc(
 		}
 	}
 	return EXIT_FALSY
+}
+
+// Writes the Basic report of `entries` against `sc` as a line of JSON. A report that cannot be made writes nothing.
+@(private = "file")
+write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entries: []engine.Check_Error, ropts: schema.Report_Options, alloc: runtime.Allocator) -> bool {
+	doc, berr := schema.write_basic_report(entries, sc.description.uri, sc.description.bases[:], ropts, alloc)
+	if berr.kind != .None {
+		schema.error_destroy(&berr)
+		return true
+	}
+	defer tape.destroy_document(&doc)
+	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc)
 }
 
 @(private = "file")
@@ -1395,10 +1398,10 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		os_txt, ns_txt := "none", "none"
 		os_own, ns_own := false, false
 		if ov, ok := ch.old.?; ok {
-			if jb, jok := schema.value_to_json(ov, 0, false, alloc, alloc); jok { os_txt, os_own = string(jb), true }
+			if jt, jok := value_json_text(ov, alloc); jok { os_txt, os_own = jt, true }
 		}
 		if nv, ok := ch.new.?; ok {
-			if jb, jok := schema.value_to_json(nv, 0, false, alloc, alloc); jok { ns_txt, ns_own = string(jb), true }
+			if jt, jok := value_json_text(nv, alloc); jok { ns_txt, ns_own = jt, true }
 		}
 		if o.diff_json {
 			strings.write_string(&sb, `{"path":`)
@@ -1429,18 +1432,41 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	return EXIT_FALSY
 }
 
+// The compact JSON text of `v`, owned by the caller. False when `v` has no JSON spelling.
+@(private = "file")
+value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (string, bool) {
+	doc, ok := schema.value_document(v, alloc)
+	if !ok { return "", false }
+	defer tape.destroy_document(&doc)
+	return json_text(&doc, alloc)
+}
+
+@(private = "file")
+json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, bool) {
+	text, _, err := engine.write(doc, engine.spec_of_id(.Json), {}, alloc)
+	return string(text), err == nil
+}
+
 @(private = "file")
 print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool, name: string, inc: schema.Inclusion, from, to: string) -> bool {
 	strings.builder_reset(sb)
+	witness_doc := inc.witness
+	witness, has_witness := "", len(witness_doc.nodes) > 0
+	if has_witness {
+		w, wok := json_text(&witness_doc, context.allocator)
+		if !wok { has_witness = false }
+		witness = w
+	}
+	defer if has_witness { delete(witness) }
 	if as_json {
 		fmt.sbprintf(sb, "{{\"%s\":{{\"verdict\":\"%v\"", name, inc.verdict)
-		if inc.witness != "" { fmt.sbprintf(sb, ",\"witness\":%s", inc.witness) }
+		if has_witness { fmt.sbprintf(sb, ",\"witness\":%s", witness) }
 		if inc.reason != "" { fmt.sbprintf(sb, ",\"reason\":%q", inc.reason) }
 		strings.write_string(sb, "}}\n")
 	} else {
 		fmt.sbprintf(sb, "%s: %v", name, inc.verdict)
 		if inc.verdict == .No {
-			fmt.sbprintf(sb, ", %s passes %s and fails %s", inc.witness, from, to)
+			fmt.sbprintf(sb, ", %s passes %s and fails %s", witness, from, to)
 		} else if inc.verdict == .Unknown && inc.reason != "" {
 			fmt.sbprintf(sb, ", not proven at %s", inc.reason)
 		}
@@ -1475,40 +1501,45 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 		it, ok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
+		// `Inferred` keeps its work stack between calls, so a document it reads is held on the heap, not on this frame.
+		held := new(tape.Document, alloc)
+		defer free(held, alloc)
 		for rec, rinfo, err in rec_loop_next(&it) {
 			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp); return EXIT_RUNTIME }
 			doc, berr := engine.build(rec, sp, ro, alloc)
 			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo); return EXIT_RUNTIME }
-			ierr := schema.infer_document(inf, &doc, tape.ROOT, alloc)
-			tape.destroy_document(&doc)
+			held^ = doc
+			ierr := schema.infer_document(inf, held, tape.ROOT, alloc)
+			tape.destroy_document(held)
 			if ierr != nil { return EXIT_RUNTIME }
 		}
 		return EXIT_OK if it.tail_err == nil else EXIT_RUNTIME
 	}
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
-	defer tape.destroy_document(&doc)
-	return EXIT_OK if schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
+	held := new_clone(doc, alloc)
+	defer free(held, alloc)
+	defer tape.destroy_document(held)
+	return EXIT_OK if schema.infer_document(inf, held, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 }
 
+// Writes schema document `doc` as the output format asks, or as JSON spelled by `json_opts` for none. `ind` is the indent
+// of another format's text. `formatted_ok` is false when the document cannot be spelled that way, and `io_ok` when
+// the output failed.
 @(private = "file")
-emit_schema_text :: proc(osink: ^Out_Stream, txt: []u8, o: ^Options, ind: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
+emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, json_opts: engine.Write_Options, ind: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
 	if o.to_render != .None {
-		doc, berr := engine.build(txt, engine.spec_of_id(.Json), {}, alloc)
-		if berr != nil { return false, true }
-		defer tape.destroy_document(&doc)
-		ft, werr := write_doc_render(&doc, o.to_render, o.sort_keys, o.compact, o.dsv_out.no_header, tape.ROOT, alloc)
+		ft, werr := write_doc_render(doc, o.to_render, o.sort_keys, o.compact, o.dsv_out.no_header, tape.ROOT, alloc)
 		if werr != nil { return false, true }
 		defer delete(ft, alloc)
 		return true, out_stream_bytes_nl(osink, ft)
 	}
-	if o.has_to && o.to_name != "json" {
-		ft, _, ferr := engine.format(txt, engine.spec_of_id(.Json), o.to_spec, {}, make_write_opts(o, o.to_spec, ind), alloc)
-		if ferr != nil { return false, true }
-		defer delete(ft, alloc)
-		return true, out_stream_bytes_nl(osink, ft)
-	}
-	return true, out_stream_bytes_nl(osink, txt)
+	to, wopts := engine.spec_of_id(.Json), json_opts
+	if o.has_to && o.to_name != "json" { to, wopts = o.to_spec, make_write_opts(o, o.to_spec, ind) }
+	ft, _, ferr := engine.write(doc, to, wopts, alloc)
+	if ferr != nil { return false, true }
+	defer delete(ft, alloc)
+	return true, out_stream_bytes_nl(osink, ft)
 }
 
 run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
@@ -1532,15 +1563,15 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
 		defer engine.destroy_schema_description(&desc)
-		wopts := schema.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
-		txt, werr := schema.write_schema(&desc, wopts, alloc)
+		jopts := engine.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+		sdoc, werr := schema.write_schema(&desc, alloc)
 		if werr.kind != .None {
 			fmt.wprintf(stderr_w, "stury: error: %s\n", werr.message)
 			schema.error_destroy(&werr)
 			return EXIT_RUNTIME
 		}
-		defer delete(txt, alloc)
-		fok, iok := emit_schema_text(&osink, txt, o, i8(wopts.indent), alloc)
+		defer tape.destroy_document(&sdoc)
+		fok, iok := emit_schema_doc(&osink, &sdoc, o, jopts, i8(jopts.indent), alloc)
 		if !fok { fmt.wprintln(stderr_w, "stury: error formatting inferred schema"); return EXIT_RUNTIME }
 		return report_stdout_error(stderr_w, osink.io_err) if (!iok || !out_stream_flush(&osink)) else EXIT_OK
 	case .Sample, .Odin:
@@ -1554,17 +1585,20 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		defer schema.destroy(sc)
 
 		if o.schema_verb == .Sample {
-			SOut :: struct { osink: ^Out_Stream, o: ^Options, alloc: runtime.Allocator }
-			sout := SOut{osink = &osink, o = o, alloc = alloc}
-			sopts := schema.Sample_Options{
-				seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid,
-				format_assert = o.format_assert, indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact,
+			SOut :: struct { osink: ^Out_Stream, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator }
+			sout := SOut{
+				osink = &osink, o = o, alloc = alloc,
+				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact},
 			}
-			serr := schema.sample_each(sc.description, sopts, proc(text: []u8, user: rawptr) {
+			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert}
+			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
 				so := (^SOut)(user)
 				if so.osink.failed { return }
-				if fok, _ := emit_schema_text(so.osink, text, so.o, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
-					_ = out_stream_bytes_nl(so.osink, text)
+				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.json_opts, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
+					if text, _, werr := engine.write(doc, engine.spec_of_id(.Json), so.json_opts, so.alloc); werr == nil {
+						defer delete(text, so.alloc)
+						_ = out_stream_bytes_nl(so.osink, text)
+					}
 				}
 			}, &sout, alloc)
 			if osink.failed || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }

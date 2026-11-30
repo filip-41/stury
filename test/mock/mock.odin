@@ -4,11 +4,13 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:math"
 import "core:strconv"
+import "core:strings"
 import "core:testing"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
@@ -524,6 +526,113 @@ walk_builder :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Bui
 build_text :: proc(text: string, format: ^tape.Format = nil, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	f := format if format != nil else &FMT
 	return build.read_build(transmute([]u8)text, f, &RULES, opts, allocator, bound, walk_builder, build.builder_finish_dups, reserve = false)
+}
+
+// Marks container `at` of `doc` as one whose members were not loaded, as a path scan leaves it.
+mark_partial :: proc(doc: ^tape.Document, at: tape.Node_Index) {
+	nodes := doc.nodes
+	nodes[at].spelling |= tape.CONTAINER_PARTIAL
+}
+
+// Makes string node `at` of `doc` a byte string, as a binary format reads one.
+mark_bytes :: proc(doc: ^tape.Document, at: tape.Node_Index) {
+	nodes := doc.nodes
+	nodes[at].kind = .Bytes
+}
+
+// The read table of the mock text, whose `build` reads as the format it is given.
+@(rodata)
+READS := tape.Reads {
+	build = build_reads,
+}
+
+@(private = "file")
+build_reads :: proc(f: ^tape.Format, src: []u8, opts: tape.Options, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+	return build_text(string(src), f, opts, allocator)
+}
+
+@(private = "file")
+Text_Level :: struct {
+	close:  u8,
+	filled: bool,
+}
+
+@(private = "file")
+Text_Out :: struct {
+	b:         strings.Builder,
+	levels:    [dynamic]Text_Level,
+	after_key: bool,
+}
+
+@(private = "file")
+text_token :: proc(w: ^Text_Out, kind: write.Token_Kind, text: string) -> write.Error {
+	if kind == .Close {
+		top := pop(&w.levels)
+		strings.write_byte(&w.b, top.close)
+		return nil
+	}
+	if w.after_key {
+		w.after_key = false
+	} else if n := len(w.levels); n > 0 {
+		if w.levels[n - 1].filled { strings.write_byte(&w.b, ',') }
+		w.levels[n - 1].filled = true
+	}
+	switch kind {
+	case .Object:
+		strings.write_byte(&w.b, '{')
+		append(&w.levels, Text_Level{close = '}'})
+	case .Array:
+		strings.write_byte(&w.b, '[')
+		append(&w.levels, Text_Level{close = ']'})
+	case .Key:
+		text_quoted(&w.b, text)
+		strings.write_byte(&w.b, ':')
+		w.after_key = true
+	case .String:
+		text_quoted(&w.b, text)
+	case .Number:
+		strings.write_string(&w.b, text)
+	case .True:
+		strings.write_string(&w.b, "true")
+	case .False:
+		strings.write_string(&w.b, "false")
+	case .Null:
+		strings.write_string(&w.b, "null")
+	case .Close:
+	}
+	return nil
+}
+
+@(private = "file")
+text_quoted :: proc(b: ^strings.Builder, text: string) {
+	hex := "0123456789abcdef"
+	strings.write_byte(b, '"')
+	for c in transmute([]u8)text {
+		switch c {
+		case '"':  strings.write_string(b, `\"`)
+		case '\\': strings.write_string(b, `\\`)
+		case '\n': strings.write_string(b, `\n`)
+		case '\r': strings.write_string(b, `\r`)
+		case '\t': strings.write_string(b, `\t`)
+		case 0 ..< 0x20:
+			strings.write_string(b, `\u00`)
+			strings.write_byte(b, hex[c >> 4])
+			strings.write_byte(b, hex[c & 15])
+		case: strings.write_byte(b, c)
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+// The compact RFC 8259 text of `doc`, or "" when its tokens cannot be spelled.
+text_of :: proc(doc: ^tape.Document, allocator := context.allocator) -> string {
+	w := Text_Out{b = strings.builder_make(allocator), levels = make([dynamic]Text_Level, allocator)}
+	defer delete(w.levels)
+	if write.tokens_of(doc, tape.ROOT, &w, text_token, allocator) != nil {
+		strings.builder_destroy(&w.b)
+		return ""
+	}
+	return strings.to_string(w.b)
 }
 
 @(private = "file")

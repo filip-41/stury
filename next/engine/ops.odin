@@ -13,6 +13,7 @@ import ops_typed "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
+import "stury:lib/schema/schema"
 import "stury:msgpack"
 import "stury:render"
 import "stury:toml"
@@ -101,6 +102,11 @@ markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 		return {attribute = doc.format.attribute, fold = fold}, true
 	}
 	return {}, false
+}
+
+// The reader of schema text, and of the vendored meta-schemas, in format `id`, for `schema.Options.reader`.
+schema_reader :: proc "contextless" (id: Format_Id) -> schema.Schema_Reader {
+	return {format = format_handle_of_id(id), reads = reads_of_id(id)}
 }
 
 @(require_results)

@@ -21,7 +21,9 @@ import "stury:xml"
 
 @(private = "file")
 compile_b3_json :: proc(t: ^testing.T, schema_text: string, opts := schema.Options{}, loc := #caller_location) -> ^schema.Compiled {
-	c, cerr := schema.compile_json(transmute([]u8)schema_text, opts)
+	o := opts
+	o.reader = {format = json.as(.Json), reads = json.reads(.Json)}
+	c, cerr := schema.compile_text(transmute([]u8)schema_text, o)
 	defer schema.error_destroy(&cerr)
 	testing.expectf(t, cerr.kind == .None, "schema compile failed: %v", cerr, loc = loc)
 	return c

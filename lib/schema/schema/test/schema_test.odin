@@ -1,0 +1,564 @@
+// JSON Schema Draft 4 / 6 / 7 / 2019-09 / 2020-12 reading and compiling, schemas read from other mock texts, writing,
+// draft conversion, Basic Output reports and pieces.
+package schema_test
+
+import "base:runtime"
+import "core:strings"
+import "core:testing"
+import "stury:lib/core/tape"
+import "stury:lib/schema/check"
+import "stury:lib/schema/schema"
+import "stury:test/mock"
+import "stury:test/util"
+
+@(test)
+draft4_keywords_and_rules :: proc(t: ^testing.T) {
+	util.deadline(t)
+	s := `{
+		"$schema": "http://json-schema.org/draft-04/schema#",
+		"id": "https://example.com/d4.json",
+		"type": "object",
+		"definitions": {
+			"posInt": {
+				"type": "integer",
+				"minimum": 0,
+				"exclusiveMinimum": true,
+				"maximum": 10,
+				"exclusiveMaximum": true
+			}
+		},
+		"properties": {
+			"n": {"$ref": "#/definitions/posInt"},
+			"pair": {
+				"type": "array",
+				"items": [{"type": "string"}, {"type": "integer"}],
+				"additionalItems": false
+			},
+			"a": {"type": "number"},
+			"b": {"type": "number"}
+		},
+		"required": ["n"],
+		"dependencies": {
+			"a": ["b"]
+		},
+		"additionalProperties": false
+	}`
+	c := compile_or_fail(t, s)
+	defer schema.destroy(c)
+
+	expect_valid(t, c, `{"n": 5, "pair": ["hi", 2]}`, true)
+	// Draft 4 exclusiveMinimum/exclusiveMaximum
+	expect_valid(t, c, `{"n": 0}`, false)
+	expect_valid(t, c, `{"n": 10}`, false)
+	// Draft 4 integer rejects `1.0` (integer_spelled)
+	expect_valid(t, c, `{"n": 5.0}`, false)
+	// Tuple items + additionalItems: false
+	expect_valid(t, c, `{"n": 1, "pair": ["hi", 2, 3]}`, false)
+	// dependencies array form
+	expect_valid(t, c, `{"n": 1, "a": 1}`, false)
+	expect_valid(t, c, `{"n": 1, "a": 1, "b": 2}`, true)
+	// additionalProperties: false
+	expect_valid(t, c, `{"n": 1, "extra": 1}`, false)
+
+	// Draft 4 refuses boolean root schema
+	err := compile_error(`true`, {draft = .D04})
+	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Schema)
+	schema.error_destroy(&err)
+
+	// Draft 4 refuses empty required array and duplicate enum values
+	err2 := compile_error(`{"$schema":"http://json-schema.org/draft-04/schema#","required":[]}`)
+	testing.expect_value(t, err2.kind, schema.Error_Kind.Bad_Schema)
+	schema.error_destroy(&err2)
+
+	err3 := compile_error(`{"$schema":"http://json-schema.org/draft-04/schema#","enum":[1, 1.0]}`)
+	testing.expect_value(t, err3.kind, schema.Error_Kind.Bad_Schema)
+	schema.error_destroy(&err3)
+
+	// Draft 4 `$ref` overrides sibling keywords
+	c_ref := compile_or_fail(t, `{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"s":{"type":"string"}},"$ref":"#/definitions/s","type":"integer"}`)
+	defer schema.destroy(c_ref)
+	expect_valid(t, c_ref, `"hello"`, true)
+	expect_valid(t, c_ref, `42`, false)
+}
+
+@(test)
+draft6_and_draft7_keywords :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Draft 6: boolean root, numeric exclusiveMinimum, const, contains, propertyNames
+	c6 := compile_or_fail(t, `{
+		"$schema": "http://json-schema.org/draft-06/schema#",
+		"type": "object",
+		"propertyNames": {"minLength": 2},
+		"properties": {
+			"ver": {"const": 6},
+			"gt0": {"type": "number", "exclusiveMinimum": 0},
+			"arr": {"type": "array", "contains": {"type": "integer", "minimum": 10}}
+		}
+	}`)
+	defer schema.destroy(c6)
+	expect_valid(t, c6, `{"ver": 6, "gt0": 0.1, "arr": [1, 10]}`, true)
+	expect_valid(t, c6, `{"ver": 7}`, false)
+	expect_valid(t, c6, `{"gt0": 0}`, false)
+	expect_valid(t, c6, `{"arr": [1, 2]}`, false)
+	expect_valid(t, c6, `{"x": 1}`, false)
+
+	// Draft 7: if / then / else + format assertion
+	c7 := compile_or_fail(t, `{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"properties": {
+			"kind": {"type": "string"},
+			"day": {"type": "string", "format": "date"}
+		},
+		"if": {"properties": {"kind": {"const": "dated"}}, "required": ["kind"]},
+		"then": {"required": ["day"]},
+		"else": {"not": {"required": ["day"]}}
+	}`, {format_assert = true})
+	defer schema.destroy(c7)
+	expect_valid(t, c7, `{"kind": "dated", "day": "2026-11-25"}`, true)
+	expect_valid(t, c7, `{"kind": "dated", "day": "not-a-date"}`, false)
+	expect_valid(t, c7, `{"kind": "dated"}`, false)
+	expect_valid(t, c7, `{"kind": "plain"}`, true)
+	expect_valid(t, c7, `{"kind": "plain", "day": "2026-11-25"}`, false)
+}
+
+@(test)
+draft2019_09_and_2020_12_keywords :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// Draft 2019-09: $defs, $anchor, $recursiveAnchor/$recursiveRef, dependentRequired/dependentSchemas,
+	// minContains/maxContains, unevaluatedProperties
+	c19 := compile_or_fail(t, `{
+		"$schema": "https://json-schema.org/draft/2019-09/schema",
+		"$id": "https://example.com/tree19",
+		"$recursiveAnchor": true,
+		"type": "object",
+		"properties": {
+			"val": {"type": "integer"},
+			"next": {"$recursiveRef": "#"}
+		},
+		"required": ["val"],
+		"unevaluatedProperties": false
+	}`)
+	defer schema.destroy(c19)
+	expect_valid(t, c19, `{"val": 1, "next": {"val": 2}}`, true)
+	expect_valid(t, c19, `{"val": 1, "next": {"val": "bad"}}`, false)
+	expect_valid(t, c19, `{"val": 1, "extra": true}`, false)
+
+	// Draft 2020-12: prefixItems + items + contains + minContains/maxContains + uniqueItems + unevaluatedItems
+	c20 := compile_or_fail(t, `{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type": "array",
+		"prefixItems": [{"type": "string"}],
+		"contains": {"type": "integer", "minimum": 10},
+		"minContains": 1,
+		"maxContains": 2,
+		"uniqueItems": true,
+		"unevaluatedItems": {"type": "boolean"}
+	}`)
+	defer schema.destroy(c20)
+	// In 2020-12, `contains` evaluates matching elements for `unevaluatedItems`
+	expect_valid(t, c20, `["head", 10, true]`, true)
+	expect_valid(t, c20, `["head", 10, 20, false]`, true)
+	expect_valid(t, c20, `["head", 10, 10]`, false) // not unique
+	expect_valid(t, c20, `["head", 10, 20, 30]`, false) // maxContains = 2
+	expect_valid(t, c20, `["head", 10, "stray"]`, false) // unevaluatedItems rejects string
+
+	// Draft 2020-12: $dynamicAnchor + $dynamicRef across embedded $id resources
+	c_dyn := compile_or_fail(t, `{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://example.com/outer",
+		"$defs": {
+			"overrideItem": {
+				"$dynamicAnchor": "item",
+				"type": "integer"
+			},
+			"list": {
+				"$id": "https://example.com/list",
+				"$defs": {
+					"defaultItem": {
+						"$dynamicAnchor": "item",
+						"type": "string"
+					}
+				},
+				"type": "array",
+				"items": {"$dynamicRef": "#item"}
+			}
+		},
+		"$ref": "https://example.com/list"
+	}`)
+	defer schema.destroy(c_dyn)
+	// `outer` defines `$dynamicAnchor: "item"` as integer, and list's `$dynamicRef: "#item"` resolves to outer's
+	expect_valid(t, c_dyn, `[1, 2, 3]`, true)
+	expect_valid(t, c_dyn, `["a", "b"]`, false)
+}
+
+@(test)
+format_agnostic_schema_documents :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// A schema document read as a markup-like text compiles directly through `compile_document`, with no reader.
+	sdoc := built(t, `{
+		"type": "object",
+		"required": ["name", "port"],
+		"additionalProperties": false,
+		"properties": {
+			"name": {"type": "string", "minLength": 1},
+			"port": {"type": "integer", "minimum": 1, "maximum": 65535}
+		}
+	}`, &mock.GROUP_FMT)
+	defer tape.destroy_document(&sdoc)
+
+	c, cerr := schema.compile_document(&sdoc)
+	defer schema.error_destroy(&cerr)
+	testing.expect_value(t, cerr.kind, schema.Error_Kind.None)
+	defer schema.destroy(c)
+
+	expect_valid(t, c, `{"name": "api", "port": 8080}`, true)
+	expect_valid(t, c, `{"name": "", "port": 8080}`, false)
+	expect_valid(t, c, `{"name": "api", "port": 70000}`, false)
+
+	// Instances of other formats are judged by the same plan, streamed and as built documents.
+	for format in ([?]^tape.Format{&mock.GROUP_FMT, &mock.BINARY_FMT, &mock.NAMES_FMT}) {
+		inst := `{"name": "api", "port": 443}`
+		res := mock.check_text(inst, &c.plan, format)
+		testing.expectf(t, res.valid, "%s: stream refused %q", format.name, inst)
+		check.result_destroy(&res)
+		doc := built(t, inst, format)
+		testing.expectf(t, valid_document(c, &doc), "%s: document refused %q", format.name, inst)
+		tape.destroy_document(&doc)
+		bad := `{"name": "api", "port": 0}`
+		doc_bad := built(t, bad, format)
+		testing.expectf(t, !valid_document(c, &doc_bad), "%s: document accepted %q", format.name, bad)
+		tape.destroy_document(&doc_bad)
+	}
+}
+
+@(test)
+write_schema_convert_report_and_pieces :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	// Convert a Draft 4 schema to normalized Draft 2020-12 and verify roundtrip behavior
+	d4 := `{
+		"$schema": "http://json-schema.org/draft-04/schema#",
+		"definitions": {
+			"item": {"type": "string", "minLength": 2}
+		},
+		"type": "array",
+		"items": [{"$ref": "#/definitions/item"}],
+		"additionalItems": {"type": "number", "minimum": 0, "exclusiveMinimum": true},
+		"minItems": 1
+	}`
+	d4_doc := built(t, d4)
+	defer tape.destroy_document(&d4_doc)
+
+	d20_doc, werr := schema.convert_to_2020_12(&d4_doc)
+	defer schema.error_destroy(&werr)
+	testing.expect_value(t, werr.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&d20_doc)
+
+	d20_str := written(t, &d20_doc)
+	testing.expect(t, strings.contains(d20_str, `"https://json-schema.org/draft/2020-12/schema"`))
+	testing.expect(t, strings.contains(d20_str, `"prefixItems"`))
+	testing.expect(t, strings.contains(d20_str, `"exclusiveMinimum"`))
+	testing.expect(t, strings.contains(d20_str, `"$defs"`))
+
+	c20 := compile_or_fail(t, d20_str)
+	defer schema.destroy(c20)
+	expect_valid(t, c20, `["ab", 0.5]`, true)
+	expect_valid(t, c20, `["a", 0.5]`, false)
+	expect_valid(t, c20, `["ab", 0]`, false)
+
+	// Structured Basic Output report with embedded `$id` base
+	rep_schema := `{
+		"$id": "https://example.com/root.json",
+		"type": "object",
+		"properties": {
+			"sub": {
+				"$id": "https://example.com/sub.json",
+				"type": "object",
+				"properties": {"age": {"type": "integer", "minimum": 18}}
+			}
+		}
+	}`
+	cr := compile_or_fail(t, rep_schema)
+	defer schema.destroy(cr)
+
+	bad_doc := built(t, `{"sub": {"age": 12}}`)
+	defer tape.destroy_document(&bad_doc)
+	sink: check.Sink
+	check.sink_init(&sink)
+	defer check.sink_destroy(&sink)
+	res := schema.check_document(cr, &bad_doc, &sink)
+	defer check.result_destroy(&res)
+	testing.expect(t, !res.valid)
+	testing.expect(t, len(sink.entries) == 1)
+
+	rep_doc, rerr := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {file = "data.json"})
+	defer schema.error_destroy(&rerr)
+	testing.expect_value(t, rerr.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&rep_doc)
+	rep_str := written(t, &rep_doc)
+	testing.expect(t, strings.contains(rep_str, `"valid":false`))
+	testing.expect(t, strings.contains(rep_str, `"file":"data.json"`))
+	testing.expect(t, strings.contains(rep_str, `"instanceLocation":"/sub/age"`))
+	testing.expect(t, strings.contains(rep_str, `"absoluteKeywordLocation":"https://example.com/sub.json#/properties/age/minimum"`))
+
+	// `check_rows`
+	row_c := compile_or_fail(t, `{"type": "object", "required": ["id"]}`)
+	defer schema.destroy(row_c)
+	rows_doc := built(t, `[{"id":1},{"id":2}]`)
+	defer tape.destroy_document(&rows_doc)
+	rr := schema.check_rows(row_c, &rows_doc)
+	defer check.result_destroy(&rr)
+	testing.expect(t, rr.valid)
+}
+
+@(test)
+draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	// 1. Draft 2019-09 `contains` does NOT evaluate items for `unevaluatedItems: false`,
+	//    and `convert_to_2020_12` preserves that exact semantics in Draft 2020-12
+	d19_src := `{
+		"$schema": "https://json-schema.org/draft/2019-09/schema",
+		"type": "array",
+		"contains": {"type": "integer"},
+		"unevaluatedItems": false
+	}`
+	c19 := compile_or_fail(t, d19_src)
+	defer schema.destroy(c19)
+	expect_valid(t, c19, `[1]`, false)
+
+	d19_doc := built(t, d19_src)
+	defer tape.destroy_document(&d19_doc)
+	conv, cerr := schema.convert_to_2020_12(&d19_doc)
+	defer schema.error_destroy(&cerr)
+	testing.expect_value(t, cerr.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&conv)
+	c20 := compile_or_fail(t, written(t, &conv))
+	defer schema.destroy(c20)
+	expect_valid(t, c20, `[1]`, false)
+
+	// 2. Scientific integer counts (`minLength: 1.5e1` == 15)
+	c_sci := compile_or_fail(t, `{"type": "string", "minLength": 1.5e1}`)
+	defer schema.destroy(c_sci)
+	expect_valid(t, c_sci, `"123456789012345"`, true)
+	expect_valid(t, c_sci, `"12345678901234"`, false)
+
+	// 3. Draft 2020-12 forbids empty `#` fragment in `$id`
+	id_err := compile_error(`{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/a#"}`)
+	testing.expect_value(t, id_err.kind, schema.Error_Kind.Bad_Schema)
+	schema.error_destroy(&id_err)
+
+	// 4. Lax number spellings (`.5`, `+5`) normalize to strict RFC 8259 numbers in the converted schema
+	lax_doc := built(t, `{"enum": [.5, +5]}`)
+	defer tape.destroy_document(&lax_doc)
+	lax_out, lax_err := schema.convert_to_2020_12(&lax_doc)
+	defer schema.error_destroy(&lax_err)
+	testing.expect_value(t, lax_err.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&lax_out)
+	// The output must read as strict RFC 8259 text and validate `0.5` and `5`.
+	lax_text := written(t, &lax_out)
+	strict, strict_err := mock.build_text(lax_text, opts = {})
+	testing.expect_value(t, strict_err, nil)
+	tape.destroy_document(&strict)
+	c_lax := compile_or_fail(t, lax_text)
+	defer schema.destroy(c_lax)
+	expect_valid(t, c_lax, `0.5`, true)
+	expect_valid(t, c_lax, `5`, true)
+	expect_valid(t, c_lax, `2`, false)
+
+	// 5. `check_rows` with failing rows + sink AND a row with >= 8191 keys (child-count table)
+	row_c := compile_or_fail(t, `{"type": "object", "required": ["k0"]}`)
+	defer schema.destroy(row_c)
+	bad_rows := built(t, `[{"k0":1},{"x":2},{"y":3}]`)
+	defer tape.destroy_document(&bad_rows)
+	rsink: check.Sink
+	check.sink_init(&rsink)
+	defer check.sink_destroy(&rsink)
+	rfail := schema.check_rows(row_c, &bad_rows, &rsink)
+	defer check.result_destroy(&rfail)
+	testing.expect(t, !rfail.valid)
+	testing.expect_value(t, len(rsink.entries), 2)
+	testing.expect_value(t, rsink.entries[0].instance_location, "/1")
+	testing.expect_value(t, rsink.entries[1].instance_location, "/2")
+	testing.expect_value(t, len(rsink.entries[1].path), 1)
+	testing.expect_value(t, rfail.err.instance_location, "/1")
+	rfail_plain := schema.check_rows(row_c, &bad_rows)
+	defer check.result_destroy(&rfail_plain)
+	testing.expect_value(t, rfail_plain.err.instance_location, "/1")
+
+	// A row with 8200 keys exercises `doc.counts` overflow without slicing `doc.nodes`
+	wide_b := strings.builder_make(0, 8200 * 10 + 16)
+	defer strings.builder_destroy(&wide_b)
+	strings.write_string(&wide_b, `[{`)
+	for i in 0 ..< 8200 {
+		if i > 0 {
+			strings.write_byte(&wide_b, ',')
+		}
+		strings.write_string(&wide_b, `"k`)
+		strings.write_int(&wide_b, i)
+		strings.write_string(&wide_b, `":1`)
+	}
+	strings.write_string(&wide_b, `}]`)
+	wide_doc := built(t, strings.to_string(wide_b))
+	defer tape.destroy_document(&wide_doc)
+	wres := schema.check_rows(row_c, &wide_doc)
+	defer check.result_destroy(&wres)
+	testing.expect(t, wres.valid)
+}
+
+@(test)
+duplicate_key_policies_first_last_refuse :: proc(t: ^testing.T) {
+	util.deadline(t)
+	dup_json := `{"a": "bad", "a": 42}`
+	doc := built(t, dup_json)
+	defer tape.destroy_document(&doc)
+
+	s := `{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}`
+	c_last := compile_or_fail(t, s, {dups = .Last})
+	defer schema.destroy(c_last)
+	testing.expect(t, valid_document(c_last, &doc))
+
+	c_first := compile_or_fail(t, s, {dups = .First})
+	defer schema.destroy(c_first)
+	testing.expect(t, !valid_document(c_first, &doc))
+
+	c_refuse := compile_or_fail(t, s, {dups = .Refuse})
+	defer schema.destroy(c_refuse)
+	r_ref := mock.check_text(dup_json, &c_refuse.plan, nil, {dups = .Refuse})
+	defer check.result_destroy(&r_ref)
+	testing.expect(t, !r_ref.valid)
+}
+
+@(test)
+compile_text_reads_through_its_reader_and_keeps_its_own_copy :: proc(t: ^testing.T) {
+	util.deadline(t)
+	buf := make([]u8, 64)
+	defer delete(buf)
+	copy(buf, `{"type":"integer","minimum":5}`)
+	text := buf[:len(`{"type":"integer","minimum":5}`)]
+
+	c, err := schema.compile_text(text, {reader = reader()})
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.None)
+	defer schema.destroy(c)
+
+	// The caller's buffer is free to change once the schema is compiled.
+	for &b in buf { b = 'x' }
+	expect_valid(t, c, `5`, true)
+	expect_valid(t, c, `4`, false)
+	expect_valid(t, c, `"5"`, false)
+	again := written_description(t, c)
+	defer free_all(context.temp_allocator)
+	testing.expect_value(t, again, `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"integer","minimum":5}`)
+
+	// With no reader there is no way to read text.
+	_, nerr := schema.compile_text(transmute([]u8)string(`{"type":"integer"}`))
+	testing.expect_value(t, nerr.kind, schema.Error_Kind.Bad_Option)
+	schema.error_destroy(&nerr)
+}
+
+@(private = "file")
+written_description :: proc(t: ^testing.T, c: ^schema.Compiled) -> string {
+	doc, err := schema.write_schema(c.description)
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&doc)
+	return written(t, &doc)
+}
+
+@(test)
+keywords_belong_to_the_drafts_that_define_them :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	// A keyword outside its drafts is an annotation: `contains` is no keyword in draft 4, `prefixItems` none in 2019-09,
+	// and `dependentSchemas` none in draft 7.
+	draft_04 := compile_or_fail(t, `{"$schema": "http://json-schema.org/draft-04/schema#", "contains": {"type": "string"}}`)
+	defer schema.destroy(draft_04)
+	expect_valid(t, draft_04, `[1]`, true)
+	c_2019 := compile_or_fail(t, `{"$schema": "https://json-schema.org/draft/2019-09/schema", "prefixItems": [{"type": "string"}]}`)
+	defer schema.destroy(c_2019)
+	expect_valid(t, c_2019, `[1]`, true)
+	c_07 := compile_or_fail(t, `{"$schema": "http://json-schema.org/draft-07/schema#", "dependentSchemas": {"a": false}}`)
+	defer schema.destroy(c_07)
+	expect_valid(t, c_07, `{"a": 1}`, true)
+	c_2020 := compile_or_fail(t, `{"contains": {"type": "string"}, "prefixItems": [{"type": "string"}]}`)
+	defer schema.destroy(c_2020)
+	expect_valid(t, c_2020, `["a", "b"]`, true)
+	expect_valid(t, c_2020, `[1]`, false)
+
+	// A keyword is read by its decoded spelling, and a name that merely resembles one is an annotation.
+	escaped := compile_or_fail(t, `{"\u0074ype": "integer", "typo": 1, "types": "x", "minimumm": 3, "m": 1, "this-key-is-longer-than-any-keyword-and-is-ignored-whatever-it-says": 1}`)
+	defer schema.destroy(escaped)
+	expect_valid(t, escaped, `1`, true)
+	expect_valid(t, escaped, `"s"`, false)
+}
+
+@(test)
+partial_schema_document_is_refused_not_read_as_empty :: proc(t: ^testing.T) {
+	util.deadline(t)
+	doc := built(t, `{"type": "integer"}`)
+	defer tape.destroy_document(&doc)
+	partial: tape.Partial
+	doc.partial = &partial
+	defer doc.partial = nil
+	c, err := schema.compile_document(&doc)
+	defer schema.error_destroy(&err)
+	testing.expect(t, c == nil)
+	testing.expect_value(t, err.kind, schema.Error_Kind.Unsupported)
+}
+
+@(test)
+compile_text_keeps_a_copy_and_rows_refuse_what_is_no_array :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := make([]u8, len(`{"type": "integer"}`))
+	defer delete(src)
+	copy(src, `{"type": "integer"}`)
+	c := compile_or_fail(t, string(src))
+	defer schema.destroy(c)
+	for &b in src { b = 'x' }
+	expect_valid(t, c, `1`, true)
+	expect_valid(t, c, `"s"`, false)
+
+	scalar := built(t, `1`)
+	defer tape.destroy_document(&scalar)
+	refused := schema.check_rows(c, &scalar)
+	defer check.result_destroy(&refused)
+	testing.expect(t, !refused.valid)
+	testing.expect_value(t, refused.err.kind, check.Error_Kind.Bad_Option)
+
+	partial_doc := built(t, `[1]`)
+	defer tape.destroy_document(&partial_doc)
+	partial: tape.Partial
+	partial_doc.partial = &partial
+	defer partial_doc.partial = nil
+	unsupported := schema.check_rows(c, &partial_doc)
+	defer check.result_destroy(&unsupported)
+	testing.expect_value(t, unsupported.err.kind, check.Error_Kind.Unsupported)
+}
+
+@(test)
+convert_reports_a_missing_reader_for_a_vendored_meta_schema :: proc(t: ^testing.T) {
+	util.deadline(t)
+	doc := built(t, `{"$ref": "https://json-schema.org/draft/2020-12/schema"}`)
+	defer tape.destroy_document(&doc)
+	_, err := schema.convert_to_2020_12(&doc)
+	defer schema.error_destroy(&err)
+	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Option)
+}
+
+@(private = "file")
+SWEPT_SCHEMA :: `{"$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": {"n": {"type": "integer", "minimum": 0}}, "type": "object", "properties": {"a": {"$ref": "#/$defs/n"}, "b": {"type": "string", "pattern": "^x+$"}, "c": {"enum": [1, "two", null]}}, "required": ["a"], "dependentRequired": {"a": ["b"]}, "anyOf": [{"required": ["b"]}, {"required": ["c"]}]}`
+
+@(test)
+compile_text_frees_everything_under_each_failed_allocation :: proc(t: ^testing.T) {
+	util.deadline(t)
+	s := util.sweep_failures(proc(_: rawptr, a: runtime.Allocator) {
+		c, err := schema.compile_text(transmute([]u8)string(SWEPT_SCHEMA), {reader = reader()}, a)
+		schema.error_destroy(&err)
+		if c != nil { schema.destroy(c) }
+	}, nil)
+	testing.expectf(t, s.bad == 0, "%d of %d runs left a block live or freed one twice, first at %d", s.bad, s.runs, s.first_bad)
+	testing.expectf(t, s.refused > 20, "the sweep refused only %d allocations", s.refused)
+}

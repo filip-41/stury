@@ -28,6 +28,14 @@ must_compile :: proc(t: ^testing.T, sql: string, opts := ddl.Compile_Options{}, 
 	return c
 }
 
+// Compiles `src` as JSON Schema text read as JSON.
+@(private = "file")
+compile_json :: proc(src: []u8, opts := schema.Options{}) -> (^schema.Compiled, schema.Error) {
+	o := opts
+	o.reader = {format = json.as(.Json), reads = json.reads(.Json)}
+	return schema.compile_text(src, o)
+}
+
 @(private = "file")
 expect_json :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, loc := #caller_location) {
 	if c == nil {
@@ -420,53 +428,58 @@ ddl_compare_sample_write_schema_and_write_odin :: proc(t: ^testing.T) {
 	// Note: `d1` and `d2_compat` already carry `assert_format = true` on UUID/TIMESTAMP nodes directly.
 	cmp_ok, _ := schema.compare(&d1, &d2_compat)
 	defer schema.comparison_destroy(&cmp_ok)
-	testing.expectf(t, cmp_ok.old_in_new.verdict == .Yes, "expected compatible migration, got %v (witness=%q reason=%q)", cmp_ok.old_in_new.verdict, cmp_ok.old_in_new.witness, cmp_ok.old_in_new.reason)
+	testing.expectf(t, cmp_ok.old_in_new.verdict == .Yes, "expected compatible migration, got %v (reason=%q)", cmp_ok.old_in_new.verdict, cmp_ok.old_in_new.reason)
 	testing.expect_value(t, cmp_ok.new_in_old.verdict, schema.Verdict.No)
 
 	// 2. `schema.compare`: v1 -> v2_break is BREAKING (`old_in_new == .No` with counterexample witness!)
 	cmp_brk, _ := schema.compare(&d1, &d2_break)
 	defer schema.comparison_destroy(&cmp_brk)
 	testing.expect_value(t, cmp_brk.old_in_new.verdict, schema.Verdict.No)
-	testing.expect(t, cmp_brk.old_in_new.witness != "")
+	witness, _, wterr := json.write(&cmp_brk.old_in_new.witness, .Json)
+	defer delete(witness)
+	testing.expect_value(t, wterr, nil)
+	testing.expect(t, len(witness) > 0)
 
 	// Verify counterexample witness passes v1 and fails v2_break!
 	c1 := must_compile(t, v1_sql)
 	defer destroy(c1)
 	c2_break := must_compile(t, v2_break_sql)
 	defer destroy(c2_break)
-	expect_json(t, c1, cmp_brk.old_in_new.witness, true)
-	expect_json(t, c2_break, cmp_brk.old_in_new.witness, false)
+	expect_json(t, c1, string(witness), true)
+	expect_json(t, c2_break, string(witness), false)
 
 	// 3. `schema.sample`: generate 5 valid samples from DDL description and validate every one!
 	samples, serr := schema.sample(&d1, {seed = 42, count = 5})
 	defer schema.error_destroy(&serr)
 	testing.expectf(t, serr.kind == .None, "schema.sample failed: %v %q", serr.kind, serr.message)
 	defer {
-		for s in samples {
-			delete(s)
+		for &s in samples {
+			tape.destroy_document(&s)
 		}
 		delete(samples)
 	}
 	testing.expect_value(t, len(samples), 5)
-	for s in samples {
-		expect_json(t, c1, string(s), true)
+	for &s in samples {
+		testing.expect(t, valid_document(c1, &s))
 	}
 
 	// 4. `schema.write_schema`: round-trip DDL -> Draft 2020-12 JSON Schema -> `schema.compile_json`
-	js_bytes, werr := schema.write_schema(&d1, {indent = 2})
+	js_doc, werr := schema.write_schema(&d1)
 	defer schema.error_destroy(&werr)
 	testing.expect_value(t, werr.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&js_doc)
+	js_bytes, _, jwerr := json.write(&js_doc, .Json, {indent = 2})
 	defer delete(js_bytes)
-	js_compiled, jcerr := schema.compile_json(js_bytes, {format_assert = true})
+	testing.expect_value(t, jwerr, nil)
+	js_compiled, jcerr := compile_json(js_bytes, {format_assert = true})
 	defer schema.error_destroy(&jcerr)
 	testing.expect_value(t, jcerr.kind, schema.Error_Kind.None)
 	defer schema.destroy(js_compiled)
 	// Every generated sample from DDL passes the round-tripped JSON Schema!
-	for s in samples {
-		sdoc, sjerr := json.build(s)
-		testing.expect(t, sjerr == nil)
-		testing.expect(t, schema.valid_document(js_compiled, &sdoc))
-		tape.destroy_document(&sdoc)
+	for &s in samples {
+		r := schema.check_document(js_compiled, &s)
+		testing.expect(t, r.valid)
+		check.result_destroy(&r)
 	}
 	// Round-trip structural equivalence on a schema without `FORMAT_PATTERNS` regex expansion:
 	plain_sql := "CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL, price NUMERIC(8, 2) NOT NULL);"
@@ -474,11 +487,14 @@ ddl_compare_sample_write_schema_and_write_odin :: proc(t: ^testing.T) {
 	defer ddl.error_destroy(&e_plain)
 	testing.expect_value(t, e_plain.kind, ddl.Error_Kind.None)
 	defer rules.description_destroy(&d_plain)
-	js_plain, wp_err := schema.write_schema(&d_plain)
+	js_plain_doc, wp_err := schema.write_schema(&d_plain)
 	defer schema.error_destroy(&wp_err)
 	testing.expect_value(t, wp_err.kind, schema.Error_Kind.None)
+	defer tape.destroy_document(&js_plain_doc)
+	js_plain, _, jpwerr := json.write(&js_plain_doc, .Json)
 	defer delete(js_plain)
-	js_plain_c, jp_err := schema.compile_json(js_plain)
+	testing.expect_value(t, jpwerr, nil)
+	js_plain_c, jp_err := compile_json(js_plain)
 	defer schema.error_destroy(&jp_err)
 	testing.expect_value(t, jp_err.kind, schema.Error_Kind.None)
 	defer schema.destroy(js_plain_c)

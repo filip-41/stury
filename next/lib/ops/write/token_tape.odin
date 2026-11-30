@@ -243,6 +243,17 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], format = &TOKEN_FORMAT, allocator = t.nodes.allocator}, nil
 }
 
+// Moves `t`'s buffers into an owning `tape.Document`, freed by `tape.destroy_document`, and drops `t`. On error `t` is
+// unchanged and the caller drops it.
+@(require_results)
+token_tape_release :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
+	doc = token_tape_document(t) or_return
+	doc.flags += {.Owns_Src}
+	t.nodes, t.texts, t.counts = nil, nil, nil
+	token_tape_drop(t)
+	return doc, nil
+}
+
 // Self-referential (`tokens` points into itself), so must not be copied after `tape_writer_start`.
 Tape_Writer :: struct {
 	tokens:    Token_Tape,

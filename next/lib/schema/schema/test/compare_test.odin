@@ -2,9 +2,19 @@
 // and counterexample witness verification against `check`.
 package schema_test
 
+import "base:runtime"
+import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:testkit"
+
+// The text of a witness, which must hold a value.
+@(private = "file")
+witness_text :: proc(t: ^testing.T, w: ^tape.Document, loc: runtime.Source_Code_Location) -> string {
+	testing.expect(t, len(w.nodes) > 0, "an inclusion refused with no witness", loc = loc)
+	return text_of(w, context.temp_allocator)
+}
 
 @(private = "file")
 verify_compare :: proc(
@@ -16,22 +26,20 @@ verify_compare :: proc(
 ) -> (c_old, c_new: ^schema.Compiled, cmp: schema.Comparison) {
 	c_old = compile_or_fail(t, old_s, {format_assert = opts.format_assert}, loc)
 	c_new = compile_or_fail(t, new_s, {format_assert = opts.format_assert}, loc)
-	err: any
 	cmp, _ = schema.compare(c_old.description, c_new.description, opts)
-	_ = err
-	testing.expectf(t, cmp.old_in_new.verdict == want_old_in_new, "old_in_new: got %v (reason=%q witness=%q), want %v", cmp.old_in_new.verdict, cmp.old_in_new.reason, cmp.old_in_new.witness, want_old_in_new, loc = loc)
-	testing.expectf(t, cmp.new_in_old.verdict == want_new_in_old, "new_in_old: got %v (reason=%q witness=%q), want %v", cmp.new_in_old.verdict, cmp.new_in_old.reason, cmp.new_in_old.witness, want_new_in_old, loc = loc)
+	testing.expectf(t, cmp.old_in_new.verdict == want_old_in_new, "old_in_new: got %v (reason=%q), want %v", cmp.old_in_new.verdict, cmp.old_in_new.reason, want_old_in_new, loc = loc)
+	testing.expectf(t, cmp.new_in_old.verdict == want_new_in_old, "new_in_old: got %v (reason=%q), want %v", cmp.new_in_old.verdict, cmp.new_in_old.reason, want_new_in_old, loc = loc)
 	if cmp.old_in_new.verdict == .No {
-		testing.expect(t, cmp.old_in_new.witness != "", loc = loc)
-		// Witness MUST pass `old` and FAIL `new`!
-		expect_json_valid(t, c_old, cmp.old_in_new.witness, true, loc)
-		expect_json_valid(t, c_new, cmp.old_in_new.witness, false, loc)
+		// The witness passes `old` and fails `new`.
+		w := witness_text(t, &cmp.old_in_new.witness, loc)
+		expect_valid(t, c_old, w, true, loc)
+		expect_valid(t, c_new, w, false, loc)
 	}
 	if cmp.new_in_old.verdict == .No {
-		testing.expect(t, cmp.new_in_old.witness != "", loc = loc)
-		// Witness MUST pass `new` and FAIL `old`!
-		expect_json_valid(t, c_new, cmp.new_in_old.witness, true, loc)
-		expect_json_valid(t, c_old, cmp.new_in_old.witness, false, loc)
+		// The witness passes `new` and fails `old`.
+		w := witness_text(t, &cmp.new_in_old.witness, loc)
+		expect_valid(t, c_new, w, true, loc)
+		expect_valid(t, c_old, w, false, loc)
 	}
 	return
 }
@@ -39,6 +47,7 @@ verify_compare :: proc(
 @(test)
 compare_equivalent_narrowing_widening_and_both :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	// 1. Equivalent schemas
 	{
 		c1, c2, cmp := verify_compare(t,
@@ -107,6 +116,7 @@ compare_equivalent_narrowing_widening_and_both :: proc(t: ^testing.T) {
 @(test)
 compare_multipleof_enum_oneof_recursive_and_format :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	// multipleOf divisibility: multipleOf 6 implies multipleOf 3
 	{
 		c1, c2, cmp := verify_compare(t,
@@ -175,6 +185,7 @@ compare_multipleof_enum_oneof_recursive_and_format :: proc(t: ^testing.T) {
 @(test)
 compare_evaluates_contains_and_numeric_equality :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	// 1. Draft 2020-12 vs Draft 2019-09 `contains` + `unevaluatedItems: false`:
 	//    2020-12 accepts `[1]` (contains evaluates it); 2019-09 rejects `[1]` (contains does not).
 	//    Prover MUST NOT falsely conclude `Verdict.Yes` via `same_array`!
@@ -219,5 +230,173 @@ compare_evaluates_contains_and_numeric_equality :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, saw_dep_schema)
+	}
+}
+
+@(test)
+compare_finds_witnesses_of_enums_and_pattern_properties :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := [?]struct { old, new: string, old_in_new, new_in_old: schema.Verdict }{
+		{`{"enum": [2, 1, 3]}`, `{"enum": [1, 2]}`, .No, .Yes},
+		{`{"enum": [1, 2]}`, `{"enum": [2, 1, 3]}`, .Yes, .No},
+		{`{"properties": {"ab": {"type": "integer"}}, "additionalProperties": {"type": "string"}}`, `{"patternProperties": {"^a": {"type": "integer"}}}`, .No, .No},
+	}
+	for c in cases {
+		c1, c2, cmp := verify_compare(t, c.old, c.new, c.old_in_new, c.new_in_old)
+		schema.destroy(c1)
+		schema.destroy(c2)
+		schema.comparison_destroy(&cmp)
+	}
+}
+
+@(private = "file")
+enum_text :: proc(n: int) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"enum": [`)
+	for i in 0 ..< n {
+		if i > 0 { strings.write_string(&b, ", ") }
+		strings.write_int(&b, i)
+	}
+	strings.write_string(&b, "]}")
+	return strings.to_string(b)
+}
+
+@(test)
+compare_proves_unreachable_items_and_finds_late_enum_values :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := [?]struct { old, new: string, old_in_new, new_in_old: schema.Verdict }{
+		{`{"type": "array", "maxItems": 0}`, `{"prefixItems": [{"type": "string"}]}`, .Yes, .No},
+		{enum_text(300), enum_text(299), .No, .Yes},
+	}
+	for c in cases {
+		c1, c2, cmp := verify_compare(t, c.old, c.new, c.old_in_new, c.new_in_old)
+		schema.destroy(c1)
+		schema.destroy(c2)
+		schema.comparison_destroy(&cmp)
+	}
+}
+
+@(test)
+compare_without_a_description_and_a_moved_witness :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	c := compile_or_fail(t, `{"type": "integer", "maximum": 10}`)
+	defer schema.destroy(c)
+	none, err := schema.compare(nil, c.description)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, none.old_in_new.verdict, schema.Verdict.Unknown)
+	testing.expect_value(t, none.new_in_old.verdict, schema.Verdict.Unknown)
+
+	wide := compile_or_fail(t, `{"type": "integer"}`)
+	defer schema.destroy(wide)
+	moved: schema.Comparison
+	{
+		cmp, cerr := schema.compare(wide.description, c.description)
+		testing.expect_value(t, cerr, nil)
+		moved = cmp
+	}
+	defer schema.comparison_destroy(&moved)
+	w := &moved.old_in_new.witness
+	testing.expect_value(t, moved.old_in_new.verdict, schema.Verdict.No)
+	again, aerr := tape.clone_document(w, w.allocator)
+	testing.expect_value(t, aerr, nil)
+	testing.expect_value(t, text_of(&again, context.temp_allocator), text_of(w, context.temp_allocator))
+}
+
+@(test)
+compare_never_proves_inclusion_under_a_failed_allocation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	wide := compile_or_fail(t, `{"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "string"}}, "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}`)
+	defer schema.destroy(wide)
+	narrow := compile_or_fail(t, `{"type": "object", "properties": {"a": {"type": "integer", "minimum": 5}, "b": {"type": "string"}}, "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}`)
+	defer schema.destroy(narrow)
+	runs := 0
+	for n in 0 ..< 20_000 {
+		f := testkit.Failing{backing = context.allocator, fail_at = n, sticky = true}
+		cmp, err := schema.compare(wide.description, narrow.description, allocator = testkit.failing_allocator(&f))
+		if err == nil {
+			testing.expectf(t, cmp.old_in_new.verdict != .Yes, "inclusion proved with allocation %d refused", n)
+			testing.expectf(t, cmp.new_in_old.verdict != .No, "a narrower schema refuted with allocation %d refused", n)
+			schema.comparison_destroy(&cmp)
+		}
+		runs += 1
+		if !f.failed { break }
+	}
+	testing.expectf(t, runs > 20, "the sweep refused only %d allocations", runs)
+}
+
+@(private = "file")
+changes_between :: proc(t: ^testing.T, old_s, new_s: string, loc := #caller_location) -> (c_old, c_new: ^schema.Compiled, cmp: schema.Comparison) {
+	c_old = compile_or_fail(t, old_s, loc = loc)
+	c_new = compile_or_fail(t, new_s, loc = loc)
+	cmp, _ = schema.compare(c_old.description, c_new.description)
+	return
+}
+
+@(private = "file")
+nested_text :: proc(depth: int, minimum: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< depth { strings.write_string(&b, `{"properties": {"a": `) }
+	strings.write_string(&b, `{"minimum": `)
+	strings.write_string(&b, minimum)
+	strings.write_string(&b, "}")
+	for _ in 0 ..< depth { strings.write_string(&b, "}}") }
+	return strings.to_string(b)
+}
+
+@(test)
+compare_changes_in_arms_deep_members_contains_and_enums :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	{ // A change below the walk's depth is not silently left out.
+		c1, c2, cmp := changes_between(t, nested_text(30, "0"), nested_text(30, "5"))
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect(t, cmp.truncated || len(cmp.changes) > 0, "a deep change was dropped without truncation")
+	}
+	{ // `-3` passed only the second arm before and passes both after, so the change does not widen.
+		c1, c2, cmp := changes_between(t, `{"oneOf": [{"minimum": 0}, {"maximum": 10}]}`, `{"oneOf": [{"minimum": -5}, {"maximum": 10}]}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect(t, len(cmp.changes) > 0)
+		for ch in cmp.changes {
+			testing.expectf(t, ch.effect == .Unknown, "%s in a oneOf arm: %v", ch.keyword, ch.effect)
+		}
+	}
+	{ // An arm's change is told apart from its parent's.
+		c1, c2, cmp := changes_between(t, `{"minimum": 1, "anyOf": [{"minimum": 0}, {"maximum": 10}]}`, `{"minimum": 2, "anyOf": [{"minimum": -5}, {"maximum": 10}]}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 2)
+		if len(cmp.changes) == 2 {
+			testing.expect(t, cmp.changes[0].keyword != cmp.changes[1].keyword, "parent and arm changes read the same")
+		}
+	}
+	{ // `minContains` absent is 1.
+		c1, c2, cmp := changes_between(t, `{"contains": {"type": "string"}}`, `{"contains": {"type": "string"}, "minContains": 1}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 0)
+	}
+	{
+		c1, c2, cmp := changes_between(t, `{"contains": {"type": "string"}, "minContains": 1}`, `{"contains": {"type": "string"}, "minContains": 3}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
+		if len(cmp.changes) == 1 { testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Narrows) }
+	}
+	{ // A value listed twice is one change.
+		c1, c2, cmp := changes_between(t, `{"enum": [1, 2, 2]}`, `{"enum": [1]}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
 	}
 }

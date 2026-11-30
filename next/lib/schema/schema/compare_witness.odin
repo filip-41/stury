@@ -1,5 +1,5 @@
-// Counterexample witness search for schema comparison, confirmed directly against `check.check_document`.
-// Zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
+// The witness search: values built from each side's keywords and hints, placed at the prover's foci, until one the
+// `from` side takes and the `to` side refuses, as both sides' plans judge it.
 package schema
 
 import "base:runtime"
@@ -12,19 +12,16 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
-@(private = "file") MAX_CANDIDATES :: 12
-@(private = "file") MAX_WITNESS_DEPTH :: 5
-@(private = "file") MAX_BUILT :: 20_000
-@(private = "file") MAX_LISTED :: 256
-@(private = "file") ARRAY_VARIANTS :: 6
-@(private = "file") MAX_HINTS :: 48
-@(private = "file") PATTERN_SAMPLES :: 3
-@(private = "file") MAX_PLACED :: 4
-@(private = "file") MAX_OUTER :: 64
-@(private = "file") MAX_PREFIX_PLACED :: 64
-
-@(private)
-OTHER_NAME :: "zz"
+@(private = "file") MAX_CANDIDATES :: 12    // the values of one node kept to build containers from
+@(private = "file") MAX_WITNESS_DEPTH :: 5  // the nesting of a built value
+@(private = "file") MAX_BUILT :: 20_000     // the values and items built in one search
+@(private = "file") MAX_LISTED :: 256       // the enum values and member names one node offers
+@(private = "file") ARRAY_VARIANTS :: 6     // the arrays built for one length
+@(private = "file") MAX_HINTS :: 48         // the numbers, counts, names and strings kept of each kind
+@(private = "file") PATTERN_SAMPLES :: 3    // the strings drawn from one pattern
+@(private = "file") MAX_PLACED :: 4         // the values tried at one focus
+@(private = "file") MAX_OUTER :: 64         // the whole values a focus value is placed into
+@(private = "file") MAX_PREFIX_PLACED :: 64 // the array index a focus value is placed at
 
 @(private = "file")
 Hints :: struct {
@@ -46,8 +43,10 @@ Search :: struct {
 	cut:      bool,
 }
 
+// A value `from` takes and `to` refuses, which lives as long as `scratch` and the descriptions. `exhausted` says the
+// search was cut short rather than having tried everything it builds.
 @(private)
-refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator) -> (text: string, found, exhausted: bool) {
+refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found, exhausted: bool) {
 	s := Search {
 		from    = from,
 		to      = to,
@@ -80,43 +79,41 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 		for w in found_at(&s, f) {
 			for i in -1 ..< min(len(whole), MAX_OUTER) {
 				outer: rules.Value = whole[i] if i >= 0 else rules.Null{}
-				if text, found = confirmed(&s, {from.d.root}, {to.d.root}, placed(outer, f.path, w, scratch)); found {
-					return text, true, false
+				if witness = placed(outer, f.path, w, scratch); confirmed(&s, {from.d.root}, {to.d.root}, witness) {
+					return witness, true, false
 				}
 			}
 		}
 	}
 	for v in whole {
-		if text, found = confirmed(&s, {from.d.root}, {to.d.root}, v); found {
-			return text, true, false
+		if confirmed(&s, {from.d.root}, {to.d.root}, v) {
+			return v, true, false
 		}
 	}
-	return "", false, s.budget <= 0 || s.cut
+	return nil, false, s.budget <= 0 || s.cut
 }
 
 @(private = "file")
-confirmed :: proc(s: ^Search, a, b: []rules.Node_Index, v: rules.Value) -> (string, bool) {
+confirmed :: proc(s: ^Search, a, b: []rules.Node_Index, v: rules.Value) -> bool {
 	mem.dynamic_arena_reset(&s.eval)
 	tt: write.Token_Tape
 	doc, ok := value_to_tape(v, &tt, s.eval_a)
-	if !ok { return "", false }
+	if !ok { return false }
 	defer write.token_tape_drop(&tt)
 	taken, known := accepts_doc(s.from, a, &doc, s.eval_a)
 	refused, judged := accepts_doc(s.to, b, &doc, s.eval_a)
-	if taken && known && !refused && judged {
-		if bytes, jok := value_to_json(v, 0, false, s.scratch, s.eval_a); jok {
-			return string(bytes), true
-		}
-	}
-	return "", false
+	return taken && known && !refused && judged
 }
 
 @(private = "file")
 found_at :: proc(s: ^Search, f: Focus) -> []rules.Value {
 	out := make([dynamic]rules.Value, s.scratch)
+	if v, has := f.taken.?; has {
+		append(&out, v)
+	}
 	for v in candidates(s, f.a, min(len(f.path), MAX_WITNESS_DEPTH)) {
 		if len(out) == MAX_PLACED || s.budget <= 0 { break }
-		if _, found := confirmed(s, f.a, f.b, v); found { append(&out, v) }
+		if confirmed(s, f.a, f.b, v) { append(&out, v) }
 	}
 	return out[:]
 }
@@ -126,32 +123,23 @@ placed :: proc(v: rules.Value, path: []tape.Step, w: rules.Value, scratch: runti
 	if len(path) == 0 { return w }
 	#partial switch step in path[0] {
 	case tape.Name:
-		base := make([dynamic]rules.Member_Value, scratch)
+		o, _ := v.([]rules.Member_Value)
 		inner: rules.Value = rules.Null{}
-		if o, is_obj := v.([]rules.Member_Value); is_obj {
-			for m in o {
-				if m.key == string(step) { inner = m.value }
-				append(&base, m)
-			}
+		for m in o {
+			if m.key == string(step) { inner = m.value }
 		}
-		return object_with(base[:], string(step), placed(inner, path[1:], w, scratch), scratch)
+		return object_with(o, string(step), placed(inner, path[1:], w, scratch), scratch)
 	case tape.Index:
 		at := int(step)
 		if at < 0 || at > MAX_PREFIX_PLACED { return v }
 		items := make([dynamic]rules.Value, scratch)
 		if a, is_arr := v.([]rules.Value); is_arr { append(&items, ..a) }
+		if at < len(items) { items[at] = placed(items[at], path[1:], w, scratch) }
+		// The padding holds the witness too, so that an `items` the path reached through sees it in every slot.
 		for len(items) <= at { append(&items, placed(rules.Null{}, path[1:], w, scratch)) }
-		items[at] = placed(items[at], path[1:], w, scratch)
 		return items[:]
 	}
 	return v
-}
-
-@(private)
-name_of_pattern :: proc(expression: string, scratch, backing: runtime.Allocator) -> string {
-	drawn := make([dynamic]string, scratch)
-	pattern_samples(&drawn, expression, scratch, backing)
-	return drawn[0] if len(drawn) > 0 else OTHER_NAME
 }
 
 @(private = "file")
@@ -199,7 +187,7 @@ gather :: proc(h: ^Hints, d: ^rules.Description, scratch, backing: runtime.Alloc
 	}
 }
 
-@(private = "file")
+@(private)
 pattern_samples :: proc(out: ^[dynamic]string, expression: string, scratch, backing: runtime.Allocator) {
 	if expression == "" { return }
 	state := u64(1)
@@ -238,7 +226,10 @@ candidates :: proc(s: ^Search, nodes: []rules.Node_Index, depth: int) -> []rules
 	defer s.budget -= len(out)
 	bs, fits := rules.branches(s.from.d, nodes, true, MAX_BRANCHES, s.scratch, s.scratch)
 	if !fits { bs, fits = rules.branches(s.from.d, nodes, false, MAX_BRANCHES, s.scratch, s.scratch) }
-	if !fits { return nil }
+	if !fits {
+		s.cut = true
+		return nil
+	}
 	for ab in bs {
 		an := nodes_of(s.from.d, ab[:], s.scratch)
 		kinds := rules.kinds_of(s.from.d, ab[:])
@@ -284,19 +275,24 @@ cand_arrays :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value 
 	blocks := make([dynamic]^rules.Array, s.scratch)
 	for n in an { if n.array >= 0 { append(&blocks, &s.from.d.arrays[n.array]) } }
 	out := make([dynamic]rules.Value, s.scratch)
+	per_item := make([dynamic][]rules.Value, s.scratch)
 	for count in s.hints.counts {
 		if count > 6 { continue }
-		per_item := make([][]rules.Value, count, s.scratch)
-		for i in 0 ..< count {
+		for i in len(per_item) ..< count {
 			have := make([dynamic]rules.Node_Index, s.scratch)
 			for blk in blocks {
 				if e := blk.prefix[i] if i < len(blk.prefix) else blk.items; e != rules.NONE { append(&have, e) }
 			}
-			per_item[i] = fitting(s, have[:], depth + 1)
+			append(&per_item, fitting(s, have[:], depth + 1))
 		}
-		for variant in 0 ..< ARRAY_VARIANTS {
+		// Past the longest list of picks, a variant repeats an earlier one.
+		variants := 1
+		for picks in per_item[:count] {
+			if len(picks) > 1 { variants = max(variants, min(len(picks) + 1, ARRAY_VARIANTS)) }
+		}
+		for variant in 0 ..< variants {
 			items := make([]rules.Value, count, s.scratch)
-			for picks, i in per_item {
+			for picks, i in per_item[:count] {
 				if len(picks) == 0 {
 					items[i] = rules.Null{}
 				} else {

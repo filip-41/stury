@@ -77,26 +77,17 @@ VOCABS_2020 := [?]Vocabulary {
 @(private)
 vocabulary_of :: proc(uri: string) -> (set: Vocabs, known: bool) {
 	if strings.has_prefix(uri, VOCAB_URI_2019) {
-		for v in VOCABS_2019 {
-			if v.name == uri[len(VOCAB_URI_2019):] {
-				return v.set, true
-			}
-		}
-	}
-	if strings.has_prefix(uri, VOCAB_URI_2020) {
-		for v in VOCABS_2020 {
-			if v.name == uri[len(VOCAB_URI_2020):] {
-				return v.set, true
-			}
-		}
+		for v in VOCABS_2019 { if v.name == uri[len(VOCAB_URI_2019):] { return v.set, true } }
+	} else if strings.has_prefix(uri, VOCAB_URI_2020) {
+		for v in VOCABS_2020 { if v.name == uri[len(VOCAB_URI_2020):] { return v.set, true } }
 	}
 	return
 }
 
-// The first draft that defines each format.
+// The first draft that defines each format. A `format` newer than the draft it is read in is foreign and only annotates.
 @(private, rodata)
 FORMAT_DRAFTS := [rules.String_Format]Draft {
-	.None                  = .D04,
+	.None                  = .D04, // an unknown format is never foreign
 	.Date_Time             = .D04,
 	.Date                  = .D07,
 	.Time                  = .D07,
@@ -118,6 +109,76 @@ FORMAT_DRAFTS := [rules.String_Format]Draft {
 	.Regex                 = .D07,
 }
 
+// The keywords of every draft, each spelled once. `.None` is a name no draft knows.
+@(private)
+Keyword :: enum u8 {
+	None,
+	Schema,
+	Id,
+	Id_Draft_4,
+	Ref,
+	Anchor,
+	Dynamic_Ref,
+	Dynamic_Anchor,
+	Recursive_Ref,
+	Recursive_Anchor,
+	Vocabulary,
+	Comment,
+	Defs,
+	Definitions,
+	Prefix_Items,
+	Items,
+	Additional_Items,
+	Contains,
+	Additional_Properties,
+	Properties,
+	Pattern_Properties,
+	Dependent_Schemas,
+	Dependent_Required,
+	Dependencies,
+	Property_Names,
+	If,
+	Then,
+	Else,
+	All_Of,
+	Any_Of,
+	One_Of,
+	Not,
+	Unevaluated_Items,
+	Unevaluated_Properties,
+	Type,
+	Const,
+	Enum,
+	Multiple_Of,
+	Maximum,
+	Exclusive_Maximum,
+	Minimum,
+	Exclusive_Minimum,
+	Max_Length,
+	Min_Length,
+	Pattern,
+	Max_Items,
+	Min_Items,
+	Unique_Items,
+	Max_Contains,
+	Min_Contains,
+	Max_Properties,
+	Min_Properties,
+	Required,
+	Format,
+	Read_Only,
+	Write_Only,
+	Description,
+	Xml,
+	Title,
+	Default,
+	Examples,
+	Deprecated,
+	Content_Encoding,
+	Content_Media_Type,
+}
+
+
 // A keyword of the drafts from `first` to `last`, and the vocabulary it belongs to. A keyword in a draft that has no
 // row for it is an unknown keyword, which is an annotation.
 @(private)
@@ -128,79 +189,156 @@ Row :: struct {
 }
 
 @(private, rodata)
-KEYWORDS := [?]Row {
-	{"$schema", .Core, .D04, .D2020_12},
-	{"$id", .Core, .D06, .D2020_12},
-	{"id", .Core, .D04, .D04},
-	{"$ref", .Core, .D04, .D2020_12},
-	{"$anchor", .Core, .D2019_09, .D2020_12},
-	{"$dynamicRef", .Core, .D2020_12, .D2020_12},
-	{"$dynamicAnchor", .Core, .D2020_12, .D2020_12},
-	{"$recursiveRef", .Core, .D2019_09, .D2019_09},
-	{"$recursiveAnchor", .Core, .D2019_09, .D2019_09},
-	{"$vocabulary", .Core, .D2019_09, .D2020_12},
-	{"$comment", .Core, .D07, .D2020_12},
-	{"$defs", .Core, .D2019_09, .D2020_12},
-	{"definitions", .Core, .D04, .D07},
-	{"prefixItems", .Applicator, .D2020_12, .D2020_12},
-	{"items", .Applicator, .D04, .D2020_12},
-	{"additionalItems", .Applicator, .D04, .D2019_09},
-	{"contains", .Applicator, .D06, .D2020_12},
-	{"additionalProperties", .Applicator, .D04, .D2020_12},
-	{"properties", .Applicator, .D04, .D2020_12},
-	{"patternProperties", .Applicator, .D04, .D2020_12},
-	{"dependentSchemas", .Applicator, .D2019_09, .D2020_12},
-	{"dependentRequired", .Validation, .D2019_09, .D2020_12},
-	{"dependencies", .Applicator, .D04, .D07},
-	{"propertyNames", .Applicator, .D06, .D2020_12},
-	{"if", .Applicator, .D07, .D2020_12},
-	{"then", .Applicator, .D07, .D2020_12},
-	{"else", .Applicator, .D07, .D2020_12},
-	{"allOf", .Applicator, .D04, .D2020_12},
-	{"anyOf", .Applicator, .D04, .D2020_12},
-	{"oneOf", .Applicator, .D04, .D2020_12},
-	{"not", .Applicator, .D04, .D2020_12},
-	{"unevaluatedItems", .Unevaluated, .D2019_09, .D2020_12},
-	{"unevaluatedProperties", .Unevaluated, .D2019_09, .D2020_12},
-	{"type", .Validation, .D04, .D2020_12},
-	{"const", .Validation, .D06, .D2020_12},
-	{"enum", .Validation, .D04, .D2020_12},
-	{"multipleOf", .Validation, .D04, .D2020_12},
-	{"maximum", .Validation, .D04, .D2020_12},
-	{"exclusiveMaximum", .Validation, .D04, .D2020_12},
-	{"minimum", .Validation, .D04, .D2020_12},
-	{"exclusiveMinimum", .Validation, .D04, .D2020_12},
-	{"maxLength", .Validation, .D04, .D2020_12},
-	{"minLength", .Validation, .D04, .D2020_12},
-	{"pattern", .Validation, .D04, .D2020_12},
-	{"maxItems", .Validation, .D04, .D2020_12},
-	{"minItems", .Validation, .D04, .D2020_12},
-	{"uniqueItems", .Validation, .D04, .D2020_12},
-	{"maxContains", .Validation, .D2019_09, .D2020_12},
-	{"minContains", .Validation, .D2019_09, .D2020_12},
-	{"maxProperties", .Validation, .D04, .D2020_12},
-	{"minProperties", .Validation, .D04, .D2020_12},
-	{"required", .Validation, .D04, .D2020_12},
-	{"format", .Format, .D04, .D2020_12},
-	{"readOnly", .Meta, .D07, .D2020_12},
-	{"writeOnly", .Meta, .D07, .D2020_12},
-	{"description", .Meta, .D04, .D2020_12},
-	{"xml", .Meta, .D04, .D2020_12},
-	{"title", .Meta, .D04, .D2020_12},
-	{"default", .Meta, .D04, .D2020_12},
-	{"examples", .Meta, .D06, .D2020_12},
-	{"deprecated", .Meta, .D2019_09, .D2020_12},
-	{"contentEncoding", .Meta, .D07, .D2020_12},
-	{"contentMediaType", .Meta, .D07, .D2020_12},
+KEYWORDS := [Keyword]Row {
+	.None = {},
+	.Schema = {"$schema", .Core, .D04, .D2020_12},
+	.Id = {"$id", .Core, .D06, .D2020_12},
+	.Id_Draft_4 = {"id", .Core, .D04, .D04},
+	.Ref = {"$ref", .Core, .D04, .D2020_12},
+	.Anchor = {"$anchor", .Core, .D2019_09, .D2020_12},
+	.Dynamic_Ref = {"$dynamicRef", .Core, .D2020_12, .D2020_12},
+	.Dynamic_Anchor = {"$dynamicAnchor", .Core, .D2020_12, .D2020_12},
+	.Recursive_Ref = {"$recursiveRef", .Core, .D2019_09, .D2019_09},
+	.Recursive_Anchor = {"$recursiveAnchor", .Core, .D2019_09, .D2019_09},
+	.Vocabulary = {"$vocabulary", .Core, .D2019_09, .D2020_12},
+	.Comment = {"$comment", .Core, .D07, .D2020_12},
+	.Defs = {"$defs", .Core, .D2019_09, .D2020_12},
+	.Definitions = {"definitions", .Core, .D04, .D07},
+	.Prefix_Items = {"prefixItems", .Applicator, .D2020_12, .D2020_12},
+	.Items = {"items", .Applicator, .D04, .D2020_12},
+	.Additional_Items = {"additionalItems", .Applicator, .D04, .D2019_09},
+	.Contains = {"contains", .Applicator, .D06, .D2020_12},
+	.Additional_Properties = {"additionalProperties", .Applicator, .D04, .D2020_12},
+	.Properties = {"properties", .Applicator, .D04, .D2020_12},
+	.Pattern_Properties = {"patternProperties", .Applicator, .D04, .D2020_12},
+	.Dependent_Schemas = {"dependentSchemas", .Applicator, .D2019_09, .D2020_12},
+	.Dependent_Required = {"dependentRequired", .Validation, .D2019_09, .D2020_12},
+	.Dependencies = {"dependencies", .Applicator, .D04, .D07},
+	.Property_Names = {"propertyNames", .Applicator, .D06, .D2020_12},
+	.If = {"if", .Applicator, .D07, .D2020_12},
+	.Then = {"then", .Applicator, .D07, .D2020_12},
+	.Else = {"else", .Applicator, .D07, .D2020_12},
+	.All_Of = {"allOf", .Applicator, .D04, .D2020_12},
+	.Any_Of = {"anyOf", .Applicator, .D04, .D2020_12},
+	.One_Of = {"oneOf", .Applicator, .D04, .D2020_12},
+	.Not = {"not", .Applicator, .D04, .D2020_12},
+	.Unevaluated_Items = {"unevaluatedItems", .Unevaluated, .D2019_09, .D2020_12},
+	.Unevaluated_Properties = {"unevaluatedProperties", .Unevaluated, .D2019_09, .D2020_12},
+	.Type = {"type", .Validation, .D04, .D2020_12},
+	.Const = {"const", .Validation, .D06, .D2020_12},
+	.Enum = {"enum", .Validation, .D04, .D2020_12},
+	.Multiple_Of = {"multipleOf", .Validation, .D04, .D2020_12},
+	.Maximum = {"maximum", .Validation, .D04, .D2020_12},
+	.Exclusive_Maximum = {"exclusiveMaximum", .Validation, .D04, .D2020_12},
+	.Minimum = {"minimum", .Validation, .D04, .D2020_12},
+	.Exclusive_Minimum = {"exclusiveMinimum", .Validation, .D04, .D2020_12},
+	.Max_Length = {"maxLength", .Validation, .D04, .D2020_12},
+	.Min_Length = {"minLength", .Validation, .D04, .D2020_12},
+	.Pattern = {"pattern", .Validation, .D04, .D2020_12},
+	.Max_Items = {"maxItems", .Validation, .D04, .D2020_12},
+	.Min_Items = {"minItems", .Validation, .D04, .D2020_12},
+	.Unique_Items = {"uniqueItems", .Validation, .D04, .D2020_12},
+	.Max_Contains = {"maxContains", .Validation, .D2019_09, .D2020_12},
+	.Min_Contains = {"minContains", .Validation, .D2019_09, .D2020_12},
+	.Max_Properties = {"maxProperties", .Validation, .D04, .D2020_12},
+	.Min_Properties = {"minProperties", .Validation, .D04, .D2020_12},
+	.Required = {"required", .Validation, .D04, .D2020_12},
+	.Format = {"format", .Format, .D04, .D2020_12},
+	.Read_Only = {"readOnly", .Meta, .D07, .D2020_12},
+	.Write_Only = {"writeOnly", .Meta, .D07, .D2020_12},
+	.Description = {"description", .Meta, .D04, .D2020_12},
+	.Xml = {"xml", .Meta, .D04, .D2020_12},
+	.Title = {"title", .Meta, .D04, .D2020_12},
+	.Default = {"default", .Meta, .D04, .D2020_12},
+	.Examples = {"examples", .Meta, .D06, .D2020_12},
+	.Deprecated = {"deprecated", .Meta, .D2019_09, .D2020_12},
+	.Content_Encoding = {"contentEncoding", .Meta, .D07, .D2020_12},
+	.Content_Media_Type = {"contentMediaType", .Meta, .D07, .D2020_12},
 }
 
-// Whether `name` is a keyword in `draft` when the dialect's vocabularies include its own.
+// Open-addressed table of keywords hashed by the length, first, last and middle bytes.
+@(private, rodata)
+KEYWORD_SLOTS := [128]Keyword {
+	0 = .Unevaluated_Properties,
+	1 = .Contains,
+	2 = .Write_Only,
+	3 = .Const,
+	8 = .Required,
+	9 = .Recursive_Ref,
+	10 = .Definitions,
+	11 = .Else,
+	12 = .Items,
+	13 = .Type,
+	19 = .Anchor,
+	20 = .Multiple_Of,
+	21 = .Unevaluated_Items,
+	22 = .Deprecated,
+	23 = .Properties,
+	28 = .Dynamic_Anchor,
+	30 = .Recursive_Anchor,
+	32 = .Pattern_Properties,
+	35 = .Pattern,
+	40 = .Vocabulary,
+	42 = .Title,
+	43 = .Dependent_Required,
+	45 = .Examples,
+	46 = .Additional_Items,
+	47 = .Exclusive_Maximum,
+	48 = .Exclusive_Minimum,
+	52 = .If,
+	54 = .Id_Draft_4,
+	56 = .Max_Properties,
+	57 = .Min_Properties,
+	58 = .Format,
+	59 = .Enum,
+	61 = .Max_Items,
+	62 = .Min_Items,
+	63 = .Read_Only,
+	64 = .Defs,
+	66 = .Max_Contains,
+	67 = .Min_Contains,
+	69 = .Any_Of,
+	71 = .Max_Length,
+	72 = .Min_Length,
+	73 = .Dependencies,
+	75 = .Description,
+	77 = .Xml,
+	78 = .Prefix_Items,
+	82 = .Then,
+	85 = .Id,
+	86 = .Content_Encoding,
+	88 = .Maximum,
+	89 = .Minimum,
+	93 = .One_Of,
+	95 = .Content_Media_Type,
+	96 = .Comment,
+	97 = .Default,
+	99 = .Dynamic_Ref,
+	101 = .Not,
+	105 = .All_Of,
+	108 = .Schema,
+	113 = .Additional_Properties,
+	118 = .Unique_Items,
+	121 = .Dependent_Schemas,
+	122 = .Ref,
+	124 = .Property_Names,
+}
+
+// The keyword spelled `name` in some draft, or `.None`.
 @(private)
-is_keyword :: proc(name: string, draft: Draft, vocab: Vocabs) -> bool {
-	for row in KEYWORDS {
-		if row.name == name && row.first <= draft && draft <= row.last && row.vocab in vocab {
-			return true
-		}
+keyword_of :: proc "contextless" (name: string) -> Keyword {
+	if len(name) < 2 || len(name) > 21 { return .None }
+	h := (len(name) * 111 + int(name[0]) * 92 + int(name[len(name) - 1]) * 115 + int(name[len(name) / 2]) * 76) & 127
+	for k := KEYWORD_SLOTS[h]; k != .None; k = KEYWORD_SLOTS[h] {
+		if KEYWORDS[k].name == name { return k }
+		h = (h + 1) & 127
 	}
-	return false
+	return .None
+}
+
+// Whether `kw` is a keyword in `draft` when the dialect's vocabularies include its own.
+@(private)
+keyword_in :: proc "contextless" (kw: Keyword, draft: Draft, vocab: Vocabs) -> bool {
+	row := KEYWORDS[kw]
+	return kw != .None && row.first <= draft && draft <= row.last && row.vocab in vocab
 }

@@ -460,7 +460,7 @@ rules_format_valid :: proc "c" (fmt_p: [^]u8, fmt_n: int, val_p: [^]u8, val_n: i
 @(export)
 schema_compile_check_infer_sample :: proc "c" (sc_p: [^]u8, sc_n: int, doc_p: [^]u8, doc_n: int) -> int {
 	context = runtime.default_context()
-	compiled, serr := schema_pkg.compile_json(sc_p[:sc_n])
+	compiled, serr := stury.schema_compile(sc_p[:sc_n])
 	if serr.kind != .None {
 		schema_pkg.error_destroy(&serr)
 		return -1
@@ -493,8 +493,8 @@ schema_compile_check_infer_sample :: proc "c" (sc_p: [^]u8, sc_n: int, doc_p: [^
 		return -1
 	}
 	total := len(samples)
-	for s in samples {
-		delete(s)
+	for &s in samples {
+		tape.destroy_document(&s)
 	}
 	delete(samples)
 	return total + (1 if chk.valid else 0)

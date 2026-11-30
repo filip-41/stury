@@ -546,7 +546,7 @@ stury_schema_compile :: proc "c" (
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid schema buffer or length")
 	}
-	compiled, serr := schema_pkg.compile_json(bytes, {}, runtime.default_allocator())
+	compiled, serr := stury.schema_compile(bytes, {}, runtime.default_allocator())
 	if serr.kind != .None {
 		defer schema_pkg.error_destroy(&serr)
 		if serr.kind == .No_Memory {

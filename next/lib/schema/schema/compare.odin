@@ -1,10 +1,9 @@
-// Schema comparison, subset/equivalence proving, breaking-change classification, and counterexample witnesses.
-// Zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
+// `compare`: whether each of two descriptions takes every value the other takes, with a witness when not, and the
+// keyword changes between them. Each side keeps the check plans it compiles for its nodes.
 package schema
 
 import "base:runtime"
 import "core:mem"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -14,7 +13,7 @@ Verdict :: enum u8 { Yes, No, Unknown }
 
 Inclusion :: struct {
 	verdict: Verdict,
-	witness: string,
+	witness: tape.Document, // under `.No`, a value one side takes and the other refuses, else no nodes. Freed with the comparison.
 	reason:  string,
 }
 
@@ -33,20 +32,21 @@ Compare_Options :: struct {
 }
 
 Comparison :: struct {
-	old_in_new:  Inclusion,
-	new_in_old:  Inclusion,
-	changes:     []Change,
-	truncated:   bool,
-	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
+	old_in_new: Inclusion,
+	new_in_old: Inclusion,
+	changes:    []Change,
+	truncated:  bool,
+	arena:      ^mem.Dynamic_Arena, // on the heap, since the witnesses' `allocator` points at it
 }
 
 comparison_destroy :: proc(c: ^Comparison) {
 	if c == nil {
 		return
 	}
-	if c.arena_ready {
-		mem.dynamic_arena_destroy(&c.arena)
+	if c.arena != nil {
+		backing := c.arena.block_allocator
+		mem.dynamic_arena_destroy(c.arena)
+		free(c.arena, backing)
 	}
 	c^ = {}
 }
@@ -54,39 +54,66 @@ comparison_destroy :: proc(c: ^Comparison) {
 @(private)
 MAX_JUDGES :: 64
 
+// `judges` holds nil for a node whose plan cannot compile. A plan is compiled from its node alone, which is sound only
+// when the description has no anchors, so with anchors only the root is judged.
 @(private)
 Side :: struct {
 	d:         ^rules.Description,
 	judges:    map[rules.Node_Index]^check.Plan,
+	plans:     int,
 	allocator: runtime.Allocator,
 }
 
+// Nil descriptions compare as `.Unknown` both ways. An allocation failure returns no comparison.
 @(require_results)
 compare :: proc(old, new: ^rules.Description, opts := Compare_Options{}, allocator := context.allocator) -> (r: Comparison, err: runtime.Allocator_Error) {
 	if old == nil || new == nil {
-		return {}, .None
+		return {old_in_new = {verdict = .Unknown, reason = "description"}, new_in_old = {verdict = .Unknown, reason = "description"}}, nil
 	}
-	mem.dynamic_arena_init(&r.arena, allocator, allocator)
-	r.arena_ready = true
-	out_alloc := mem.dynamic_arena_allocator(&r.arena)
+	// The proofs read a refused allocation as a smaller list, which can prove an inclusion that does not hold, so any
+	// refusal fails the comparison.
+	noted := Noted{backing = allocator}
+	r, err = compare_noted(old, new, opts, allocator, {noted_proc, &noted})
+	if err == nil && noted.refused {
+		comparison_destroy(&r)
+		return {}, .Out_Of_Memory
+	}
+	return
+}
+
+// `compare` with its working memory in `inner` and its result in `allocator`.
+@(private = "file")
+compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, allocator, inner: runtime.Allocator) -> (r: Comparison, err: runtime.Allocator_Error) {
+	r.arena = runtime.new(mem.Dynamic_Arena, allocator) or_return
+	mem.dynamic_arena_init(r.arena, allocator, allocator)
+	defer if err != nil {
+		comparison_destroy(&r)
+	}
+	out_alloc := mem.dynamic_arena_allocator(r.arena)
 
 	scratch_arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch_arena, allocator, allocator)
+	mem.dynamic_arena_init(&scratch_arena, inner, inner)
 	defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
+	// The proofs and the searches keep what they make until they end, so each direction works in `work`, reset after it.
+	work: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&work, inner, inner)
+	defer mem.dynamic_arena_destroy(&work)
 
 	old_on := asserting(old, opts.format_assert, scratch)
 	new_on := asserting(new, opts.format_assert, scratch)
 
-	a := Side{d = &old_on, judges = make(map[rules.Node_Index]^check.Plan, 8, allocator), allocator = allocator}
-	b := Side{d = &new_on, judges = make(map[rules.Node_Index]^check.Plan, 8, allocator), allocator = allocator}
+	a := Side{d = &old_on, allocator = inner}
+	b := Side{d = &new_on, allocator = inner}
 	defer side_destroy(&a)
 	defer side_destroy(&b)
+	a.judges = make(map[rules.Node_Index]^check.Plan, 8, inner) or_return
+	b.judges = make(map[rules.Node_Index]^check.Plan, 8, inner) or_return
 
-	r.old_in_new = inclusion(&a, &b, out_alloc, scratch, allocator)
-	r.new_in_old = inclusion(&b, &a, out_alloc, scratch, allocator)
-	r.changes, r.truncated = changes_of(&a, &b, out_alloc, scratch, allocator)
-	return r, .None
+	r.old_in_new = inclusion(&a, &b, out_alloc, &work, inner) or_return
+	r.new_in_old = inclusion(&b, &a, out_alloc, &work, inner) or_return
+	r.changes, r.truncated = changes_of(&a, &b, out_alloc, mem.dynamic_arena_allocator(&work), inner)
+	return
 }
 
 @(private = "file")
@@ -100,18 +127,28 @@ side_destroy :: proc(s: ^Side) {
 	delete(s.judges)
 }
 
+// A reason names a keyword or a member, never text of `work`, which is reset on return.
 @(private = "file")
-inclusion :: proc(from, to: ^Side, out_alloc, scratch, backing: runtime.Allocator) -> Inclusion {
+inclusion :: proc(from, to: ^Side, out_alloc: runtime.Allocator, work: ^mem.Dynamic_Arena, backing: runtime.Allocator) -> (Inclusion, runtime.Allocator_Error) {
+	defer mem.dynamic_arena_reset(work)
+	scratch := mem.dynamic_arena_allocator(work)
+
 	p := prover_of(from, to, scratch, backing)
 	defer prover_destroy(&p)
 	if included(&p, {from.d.root}, {to.d.root}, 0) && !p.exhausted {
-		return {verdict = .Yes}
+		return {verdict = .Yes}, nil
 	}
-	text, found, searched_out := refute(from, to, p.foci[:], scratch, backing)
-	if found {
-		return {verdict = .No, witness = strings.clone(text, out_alloc)}
+	witness, found, searched_out := refute(from, to, p.foci[:], scratch, backing)
+	if !found {
+		return {verdict = .Unknown, reason = p.why if p.why != "" else ("search" if searched_out else "")}, nil
 	}
-	return {verdict = .Unknown, reason = p.why if p.why != "" else ("search" if searched_out else "")}
+	// `confirmed` spelled the witness already, so only an allocation can fail here.
+	made, ok := value_document(witness, scratch)
+	if !ok {
+		return {}, .Out_Of_Memory
+	}
+	doc, cerr := tape.clone_document(&made, out_alloc)
+	return {verdict = .No, witness = doc}, cerr
 }
 
 @(private)
@@ -119,7 +156,7 @@ judge_of :: proc(s: ^Side, n: rules.Node_Index) -> ^check.Plan {
 	if j, found := s.judges[n]; found {
 		return j
 	}
-	if (n != s.d.root && len(s.d.anchors) > 0) || len(s.judges) >= MAX_JUDGES {
+	if (n != s.d.root && len(s.d.anchors) > 0) || s.plans >= MAX_JUDGES {
 		return nil
 	}
 	root := s.d.root
@@ -136,10 +173,20 @@ judge_of :: proc(s: ^Side, n: rules.Node_Index) -> ^check.Plan {
 		return nil
 	}
 	j^ = plan
-	s.judges[n] = j
+	if _, ierr := map_insert(&s.judges, n, j); ierr != nil {
+		check.plan_destroy(j)
+		free(j, s.allocator)
+		return nil
+	}
+	s.plans += 1
 	return j
 }
 
+// The failures that say a check could not run, not that the value is refused.
+@(private = "file")
+NOT_JUDGED :: rules.Failures{.Pattern_Undecided, .Exceeded, .Walk, .No_Memory, .Bad_Option, .Unsupported}
+
+// Whether every node of `nodes` takes `doc`, and whether each check could run.
 @(private)
 accepts_doc :: proc(s: ^Side, nodes: []rules.Node_Index, doc: ^tape.Document, scratch: runtime.Allocator) -> (bool, bool) {
 	for n in nodes {
@@ -148,10 +195,10 @@ accepts_doc :: proc(s: ^Side, nodes: []rules.Node_Index, doc: ^tape.Document, sc
 			return false, false
 		}
 		res := check.check_document(doc, j, {}, nil, scratch)
-		ok := res.valid
+		ok, judged := res.valid, res.err.kind not_in NOT_JUDGED
 		check.result_destroy(&res)
 		if !ok {
-			return false, true
+			return false, judged
 		}
 	}
 	return true, true
