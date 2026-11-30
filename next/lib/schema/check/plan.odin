@@ -181,21 +181,27 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 	defer mem.dynamic_arena_destroy(&tables_arena)
 	tables := mem.dynamic_arena_allocator(&tables_arena)
 
-	// A plan holds about two records per node and member, so its arrays seldom grow.
+	// A plan holds about two records per node and member, a few distinct leaves, and its block, arm, end and nothing
+	// tables up to half as many entries, so they seldom grow. Each element is written as it is appended, so the
+	// arrays' room is not zeroed.
 	hint := len(d.nodes)
 	for o in d.objects { hint += len(o.members) }
 	b := Builder{
 		p = &p,
-		records = make([dynamic]Record, 0, 2 * hint, allocator),
-		meta = make([dynamic]Meta, 0, 2 * hint, allocator),
-		uses = make([dynamic]Use, 0, 2 * hint, allocator),
-		leaves = make([dynamic]rules.Leaf, allocator),
+		records = non_zero_make([dynamic]Record, 0, 2 * hint, allocator),
+		meta = non_zero_make([dynamic]Meta, 0, 2 * hint, allocator),
+		uses = non_zero_make([dynamic]Use, 0, 2 * hint, allocator),
+		leaves = non_zero_make([dynamic]rules.Leaf, 0, 16 + hint / 4, allocator),
+		leaf_index = make(map[string]i32, 16 + hint / 4, tables),
+		node_leaves = make(map[Node_Leaf]i32, max(32, hint / 2), tables),
+		edge_leaves = make(map[Edge_Leaf]i32, 16, tables),
+		leaf_key = make([dynamic]u8, tables),
 		slots = make([dynamic]u32, allocator),
 		arena = arena,
 		tables = tables,
-		blocks = make(map[Block_Key]i32, 32, tables),
-		arm_cache = make(map[Arm_Key]i32, 32, tables),
-		ends = make(map[i32]i32, 32, tables),
+		blocks = make(map[Block_Key]i32, max(32, hint / 2), tables),
+		arm_cache = make(map[Arm_Key]i32, max(32, hint / 2), tables),
+		ends = make(map[i32]i32, max(32, hint / 2), tables),
 		scopes = make([dynamic]Scope, tables),
 		entered = make(map[[2]i32]i32, 16, tables),
 		anchor_nodes = make(map[Anchor_Key]rules.Node_Index, 16, tables),
@@ -208,13 +214,18 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		inline = make(map[i32]Inline_Pattern, 8, tables),
 		programs = make(rules.Programs, 16, tables),
 		unevaluated = make(map[[2]i32]bool, 8, tables),
-		nothing = make(map[rules.Node_Index]Nothing, 32, tables),
+		nothing = make(map[rules.Node_Index]Nothing, max(32, hint / 2), tables),
 		closure_sets = make(map[rules.Node_Index]Static_Set, 16, tables),
 		factors = make([dynamic]^Factor, tables),
+		overflowing = make(map[[2]i32]bool, 8, tables),
 		fills = make([dynamic]Fill, tables),
 	}
 
 	defer factor_lists_destroy(&b.factor_lists)
+	member_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&member_arena, allocator, allocator)
+	defer mem.dynamic_arena_destroy(&member_arena)
+	b.member, b.member_arena = mem.dynamic_arena_allocator(&member_arena), &member_arena
 
 	if at, _ := block_of(&b, 2, {}); at >= 0 {
 		never(&b, 1)
@@ -307,6 +318,10 @@ Builder :: struct {
 	meta:         [dynamic]Meta,
 	uses:         [dynamic]Use,
 	leaves:       [dynamic]rules.Leaf,
+	leaf_index:   map[string]i32, // a leaf's `leaf_bytes` to its index in `leaves`, so equal leaves are kept once
+	leaf_key:     [dynamic]u8,
+	node_leaves:  map[Node_Leaf]i32, // the leaf a node judges with no edge, 0 for a trivial one
+	edge_leaves:  map[Edge_Leaf]i32, // the leaf a node judges under a non-empty edge
 	slots:        [dynamic]u32,
 	blocks:       map[Block_Key]i32,
 	arm_cache:    map[Arm_Key]i32,
@@ -327,7 +342,10 @@ Builder :: struct {
 	nothing:      map[rules.Node_Index]Nothing,
 	closure_sets: map[rules.Node_Index]Static_Set,
 	factors:      [dynamic]^Factor,
+	overflowing:  map[[2]i32]bool, // (node, scope) whose object factor gathers past `MAX_FACTOR_PARTS`
 	factor_lists: Factor_Build,
+	member:       runtime.Allocator, // the lists of the factor member being built, reset before the next one
+	member_arena: ^mem.Dynamic_Arena,
 	fills:        [dynamic]Fill,
 	nest:         int,
 	merged:       int, // members held by the objects `conjoin_objects` made
@@ -355,6 +373,12 @@ push_checked :: proc(b: ^Builder, list: ^[dynamic]$T, v: T) -> bool {
 		return false
 	}
 	return true
+}
+
+// Takes back what the last factor member's lists took, keeping the blocks for the next member.
+@(private)
+reset_member_lists :: proc(b: ^Builder) {
+	mem.dynamic_arena_reset(b.member_arena)
 }
 
 // Stores `m[key] = v`, ending the compile with `No_Memory` when the allocator refuses.
@@ -769,9 +793,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		}
 	} else if node != rules.NONE {
 		n := &d.nodes[node]
-		judged := n^
-		if arm_operands(n) { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-		m.rule_set = checked_leaf(b, &judged, edge, arena)
+		m.rule_set = node_leaf(b, d, node, edge, arena, strip = true)
 		f.rule_set = m.rule_set
 		if m.rule_set > 0 {
 			l := &b.leaves[m.rule_set - 1]
@@ -806,7 +828,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 			}
 			saved_kscope := b.scope
 			if keys := resolve_end(b, d, arena, o.keys); keys != rules.NONE && !holds(b, d, keys, {}) {
-				u.keys = checked_leaf(b, &d.nodes[keys], {}, arena)
+				u.keys = node_leaf(b, d, keys, {}, arena)
 				if u.keys > 0 {
 					f.flags += {.Has_Keys}
 					if ks, has_ks := b.keys_sites[node]; has_ks { u.keys_site = ks }
@@ -839,11 +861,12 @@ dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object
 		return at, put_checked(b, index, name, at)
 	}
 	members := make([dynamic]rules.Member, b.tables)
-	index := make(map[string]i32, 16, b.tables)
+	index: map[string]i32
 	requires := make([dynamic]Requires, arena)
 	for x in o.dependents {
 		if len(x.required) == 0 { continue }
 		if len(members) == 0 {
+			index = make(map[string]i32, 16, b.tables)
 			if _, err := append(&members, ..o.members); err != nil {
 				refuse_plan(b, .No_Memory)
 				return o.members, nil
@@ -949,19 +972,94 @@ dynamic_target :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, node:
 }
 
 @(private)
+Node_Leaf :: struct {
+	node:  rules.Node_Index,
+	strip: bool,
+}
+
+@(private)
+Edge_Leaf :: struct {
+	using at: Node_Leaf,
+	edge:     rules.Rules,
+}
+
+// The leaf of `node` under `edge`, without the `enum` and `const` an arm judges when `strip` and the node has them. A
+// leaf depends on the node, the edge and the strip alone, so each is built once.
+@(private)
+node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, edge: rules.Rules, arena: runtime.Allocator, strip := false) -> i32 {
+	n := &d.nodes[node]
+	at := Node_Leaf{node, strip && arm_operands(n)}
+	if edge == {} {
+		if leaf, seen := b.node_leaves[at]; seen { return leaf }
+	} else if leaf, seen := b.edge_leaves[{at, edge}]; seen {
+		return leaf
+	}
+	judged := n^
+	if at.strip { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
+	leaf := checked_leaf(b, &judged, edge, arena)
+	if b.err.kind != .None { return 0 }
+	if edge == {} {
+		put_checked(b, &b.node_leaves, at, leaf)
+	} else {
+		put_checked(b, &b.edge_leaves, Edge_Leaf{at, edge}, leaf)
+	}
+	return leaf
+}
+
+@(private)
 checked_leaf :: proc(b: ^Builder, n: ^rules.Node, edge: rules.Rules, arena: runtime.Allocator) -> i32 {
-	l, refused := rules.leaf_of(n, edge, arena, &b.programs, b.tables)
-	oom: runtime.Allocator_Error
+	l, refused, oom := rules.leaf_of(n, edge, arena, &b.programs, b.tables, automaton = false)
 	if refused != "" || oom != nil {
 		refuse_plan(b, .No_Memory if oom != nil else .Unsupported, refused)
 		return 0
 	}
 	if rules.trivial(&l) { return 0 }
-	if _, err := append(&b.leaves, l); err != nil {
+	if !leaf_bytes(&b.leaf_key, l) {
 		refuse_plan(b, .No_Memory)
 		return 0
 	}
+	if at, seen := b.leaf_index[string(b.leaf_key[:])]; seen { return at }
+	key, kerr := strings.clone(string(b.leaf_key[:]), b.tables)
+	if kerr != nil {
+		refuse_plan(b, .No_Memory)
+		return 0
+	}
+	if !push_checked(b, &b.leaves, l) { return 0 }
+	if !put_checked(b, &b.leaf_index, key, i32(len(b.leaves))) { return 0 }
 	return i32(len(b.leaves))
+}
+
+// Writes into `out` the bytes that tell leaves apart: each field judging reads, a bound or divisor only when set, and
+// each text after its length. Equal bytes are equal leaves. A leaf's pattern is the program `Builder.programs` keeps
+// for its expression, so equal patterns are one pointer.
+@(private = "file")
+leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf) -> bool {
+	put :: proc(out: ^[dynamic]u8, v: $T) -> bool {
+		v := v
+		_, err := append(out, ..mem.ptr_to_bytes(&v))
+		return err == nil
+	}
+	text :: proc(out: ^[dynamic]u8, t: string) -> bool {
+		if !put(out, len(t)) { return false }
+		_, err := append(out, t)
+		return err == nil
+	}
+	decimal :: proc(out: ^[dynamic]u8, d: rules.Decimal) -> bool {
+		return put(out, d.point) && put(out, [2]bool{d.neg, d.wide_neg}) && text(out, d.head) && text(out, d.tail) && text(out, d.wide)
+	}
+	bound :: proc(out: ^[dynamic]u8, b: rules.Bound) -> bool {
+		if !b.set { return put(out, false) }
+		return put(out, [3]bool{b.set, b.exclusive, b.whole}) && put(out, b.int) && decimal(out, b.exact)
+	}
+	clear(out)
+	ok := put(out, [4]bool{l.integer_spelled, l.has_enum, l.constant, l.fast}) && put(out, [2]rules.Kinds{l.kinds, l.plain})
+	ok = ok && put(out, l.formats) && put(out, l.pattern) && put(out, [6]u64{l.min_length, l.max_length, l.min_items, l.max_items, l.min_members, l.max_members})
+	ok = ok && bound(out, l.minimum) && bound(out, l.maximum) && put(out, l.multiple_of.set)
+	if ok && l.multiple_of.set { ok = put(out, l.multiple_of.whole) && decimal(out, l.multiple_of.exact) }
+	for k in l.enum_keys {
+		ok = ok && text(out, k)
+	}
+	return ok
 }
 
 @(private)
@@ -1060,7 +1158,7 @@ plan_finish :: proc(b: ^Builder) {
 					if l.min_length == 0 && l.max_length == max(u64) && l.pattern == nil && l.formats == {} {
 						ff += {.Pure_String}
 					}
-					if !l.minimum.set && !l.maximum.set && l.multiple_of == nil && !l.integer_spelled {
+					if !l.minimum.set && !l.maximum.set && !l.multiple_of.set && !l.integer_spelled {
 						ff += {.Pure_Number}
 					}
 					if l.min_items == 0 && l.max_items == max(u64) {

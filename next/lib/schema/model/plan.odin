@@ -6,6 +6,7 @@ package model
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
+import "core:slice"
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -17,16 +18,18 @@ NO_KEY :: hook.NO_EXPECTED_KEY
 @(private)
 KEY_MASK :: hook.KEY_MASK
 
+// `Plain_Leaf` marks a member whose value a validate judges in place: its node holds no children, no validator and no
+// applicator, and the member has no after-validator.
 @(private)
 Stream_Field_Flag :: enum u8 {
 	Read_Only, Write_Only, Optional, Required, Not_Null,
 	Has_Default, Nonzero_Default, Has_After, Has_Unique, Has_Before,
-	Omit_Empty, Omit_Unset, Is_Root, Is_Elem, Secret,
+	Omit_Empty, Omit_Unset, Is_Root, Is_Elem, Secret, Plain_Leaf,
 }
 @(private)
 Stream_Field_Flags :: bit_set[Stream_Field_Flag; u16]
 
-// 48-byte hot record for both `.Expects` streaming load and direct-buffer JSON dump.
+// The hot record of a member for the `.Expects` streaming load, one `hook.EXPECTED_STRIDE` apart.
 @(private)
 Stream_Field :: struct {
 	using expected: hook.Expected_Key,
@@ -36,8 +39,6 @@ Stream_Field :: struct {
 	struct_idx:     i32,
 	field_idx:      u16,
 	flags:          Stream_Field_Flags,
-	key_off:        u16,
-	key_size:       u8,
 	kind:           Type_Kind,
 }
 #assert(size_of(Stream_Field) == hook.EXPECTED_STRIDE)
@@ -71,7 +72,7 @@ Field_Info :: struct {
 	flags:            Stream_Field_Flags,
 	make_default:     Make_Default,
 	default_data:     rawptr,
-	before:           Before,
+	before:           Before_Fn,
 	afters:           []Validator,
 	named_validators: []Named_Validator_Ref,
 }
@@ -79,12 +80,13 @@ Field_Info :: struct {
 @(private)
 Struct_Info :: struct {
 	type:                                                              typeid,
-	name, capture_name:                                                string,
+	name:                                                              string,
 	fields:                                                            []Field_Info,
+	names:                                                             []string,
 	slots:                                                             []u32,
 	stream_fields:                                                     []Stream_Field,
 	req_mask0, def_mask0:                                              u64,
-	has_req_hi, has_def_hi, has_omit_tag, has_optional, has_field_afters, has_fields_set, forbid_extra, has_secret: bool,
+	has_req_hi, has_def_hi, has_fields_set, forbid_extra:              bool,
 	fields_set_offset, capture_offset:                                 uintptr,
 	capture_idx, capture_node:                                         i32,
 	validators:                                                        []Validator,
@@ -100,8 +102,6 @@ Union_Info :: struct { type: typeid, mode: Union_Mode, tag_key: string, no_nil: 
 @(private)
 Type_Plan :: struct {
 	root:        i32,
-	type:        typeid,
-	tag:         string,
 	nodes:       []Type_Node,
 	structs:     []Struct_Info,
 	enums:       []Enum_Info,
@@ -111,12 +111,9 @@ Type_Plan :: struct {
 	leaves:      []rules.Leaf,
 	root_field:  Stream_Field,
 	elem_fields: []Stream_Field,
-	json_keys:   []u8,
-	dump_hint:   int,
 	can_stream, has_validators, has_secrets, has_named_validators: bool,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
-	allocator:   runtime.Allocator,
 }
 
 @(private)
@@ -143,23 +140,24 @@ b_push :: #force_inline proc(b: ^Plan_Builder, list: ^[dynamic]$T, x: T) -> bool
 
 @(private)
 build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Default_Of, validators: ^Validator_Registry, defer_validators: bool, allocator, scratch: runtime.Allocator) -> (p: Type_Plan, err: Error) {
-	p = {type = T, tag = tag, allocator = allocator, arena_ready = true}
+	p.arena_ready = true
 	mem.dynamic_arena_init(&p.arena, allocator, allocator)
 	arena := mem.dynamic_arena_allocator(&p.arena)
 	defer if err != nil { type_plan_destroy(&p) }
+	custom_cycle(reg) or_return
 
 	b := Plan_Builder{reg = reg, validators = validators, defer_validators = defer_validators, tag = tag, defaults = defaults, arena = arena, scratch = scratch}
-	b.nodes.allocator, b.structs.allocator, b.enums.allocator = arena, arena, arena
-	b.unions.allocator, b.customs.allocator, b.rule_sets.allocator, b.leaves.allocator = arena, arena, arena, arena
+	b.nodes.allocator, b.structs.allocator, b.enums.allocator = scratch, scratch, scratch
+	b.unions.allocator, b.customs.allocator, b.rule_sets.allocator, b.leaves.allocator = scratch, scratch, scratch, scratch
 	b.programs = make(rules.Programs, 16, scratch) or_return
 	b.type_cache = make(map[typeid]i32, 32, scratch) or_return
 	if reg != nil { for c in reg.customs { append(&b.customs, c) or_return } }
 
 	p.root = compile_type_node(&b, type_info_of(T))
 	if b.err != nil { return p, b.err }
-	p.nodes, p.structs, p.enums, p.unions = b.nodes[:], b.structs[:], b.enums[:], b.unions[:]
-	p.customs, p.rule_sets, p.leaves = b.customs[:], b.rule_sets[:], b.leaves[:]
-	finalize_stream_plan(&p, arena) or_return
+	p.nodes, p.structs, p.enums, p.unions = slice.clone(b.nodes[:], arena) or_return, slice.clone(b.structs[:], arena) or_return, slice.clone(b.enums[:], arena) or_return, slice.clone(b.unions[:], arena) or_return
+	p.customs, p.rule_sets, p.leaves = slice.clone(b.customs[:], arena) or_return, slice.clone(b.rule_sets[:], arena) or_return, slice.clone(b.leaves[:], arena) or_return
+	finalize_stream_plan(&p, arena, scratch) or_return
 	return p, nil
 }
 
@@ -168,7 +166,8 @@ compile_rule_leaf :: proc(b: ^Plan_Builder, r: rules.Rules, ti: ^runtime.Type_In
 	if r == {} { return 0 }
 	cloned, cerr := clone_rules(r, b.arena); if cerr != nil { b.err = cerr; return 0 }
 	dummy := rules.Node{kinds = rules.EVERY_KIND, rules = cloned, array = -1, object = -1}
-	leaf, refused := rules.leaf_of(&dummy, {}, b.arena, &b.programs, b.scratch)
+	leaf, refused, lerr := rules.leaf_of(&dummy, {}, b.arena, &b.programs, b.scratch)
+	if lerr != nil { b.err = lerr; return 0 }
 	if refused != "" { b.err = Model_Error{kind = .Bad_Tag, want = {ti.id if ti != nil else nil, refused}}; return 0 }
 	if !b_push(b, &b.rule_sets, cloned) || !b_push(b, &b.leaves, leaf) { return 0 }
 	return i32(len(b.rule_sets))
@@ -184,7 +183,8 @@ clone_rules :: proc(r: rules.Rules, a: runtime.Allocator) -> (out: rules.Rules, 
 @(private)
 collect_type_rules :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, mr: ^Member_Rule) -> bool {
 	subject := subject_of(ti, b.reg)
-	for cur := ti; cur != nil; cur = held_type(cur) {
+	path: Kind_Path
+	for cur := ti; cur != nil; cur = held_next(cur, &path) {
 		carrier := carried(b.reg, cur.id)
 		if c, is_c := carrier_of(carrier); is_c && !read_tag(c.tag, subject, false, mr, b.scratch) { return false }
 		if b.reg != nil { for x in b.reg.types { if (x.type == cur.id || x.type == carrier) && !read_tag(x.tag, subject, false, mr, b.scratch) { return false } } }
@@ -292,7 +292,11 @@ compile_enum :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type_I
 	by_name := true
 	if b.reg != nil { en_err: runtime.Allocator_Error; by_name, en_err = enum_names(b.reg, ti.id, names, b.arena); if en_err != nil { b.err = en_err; return -1 } }
 	if by_name {
-		for i in 0 ..< len(names) { for j in i + 1 ..< len(names) { if names[i] == names[j] { b.err = Model_Error{kind = .Bad_Tag, want = {ti.id, names[i]}}; return -1 } } }
+		seen, serr := make(map[string]struct{}, len(names), b.scratch); if serr != nil { b.err = serr; return -1 }
+		for name in names {
+			if name in seen { b.err = Model_Error{kind = .Bad_Tag, want = {ti.id, name}}; return -1 }
+			seen[name] = {}
+		}
 	}
 	base_iv, _ := runtime.type_info_base(v.base).variant.(^runtime.Type_Info_Integer)
 	eidx := i32(len(b.enums))
@@ -308,6 +312,8 @@ compile_union :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type_
 		arm_node := compile_type_node(b, arm_ti); if b.err != nil { return -1 }
 		arm_name := ""; if named, ok := arm_ti.variant.(^runtime.Type_Info_Named); ok { arm_name = named.name }
 		_, is_st := runtime.type_info_base(arm_ti).variant.(^runtime.Type_Info_Struct)
+		// A tagged object loads only into a struct arm, so a union arm would be described wider than it loads.
+		if _, is_un := runtime.type_info_base(arm_ti).variant.(^runtime.Type_Info_Union); is_un && mode == .Tag && len(tag_key) > 0 { b.err = Model_Error{kind = .Unsupported, want = {ti.id, "union arm of a tagged union"}}; return -1 }
 		arms[i] = {arm_name, i64(i) if v.no_nil else i64(i + 1), arm_node, is_st}
 	}
 	tag_cp := ""
@@ -322,10 +328,14 @@ compile_struct :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type
 	sidx := i32(len(b.structs))
 	sname := ""; if named, ok := ti.variant.(^runtime.Type_Info_Named); ok { sname = named.name }
 	if !b_push(b, &b.structs, Struct_Info{type = ti.id, name = sname, capture_idx = -1, capture_node = -1, forbid_extra = forbids_extra(b.reg, ti.id)}) { return -1 }
-	fields_list, ferr := make([dynamic]Field_Info, 0, int(v.field_count), b.arena); if ferr != nil { b.err = ferr; return sidx }
+	fields_list, ferr := make([dynamic]Field_Info, 0, int(v.field_count), b.scratch); if ferr != nil { b.err = ferr; return sidx }
 	collect_struct_fields(b, ti, ti, v, 0, &fields_list, sidx); if b.err != nil { return sidx }
+	if len(fields_list) > int(max(u16)) + 1 { b.err = Model_Error{kind = .Unsupported, want = {ti.id, "members"}}; return sidx }
 
-	fields := fields_list[:]; slots: []u32
+	fields, fcerr := slice.clone(fields_list[:], b.arena); if fcerr != nil { b.err = fcerr; return sidx }
+	names, nerr := make([]string, len(fields), b.arena); if nerr != nil { b.err = nerr; return sidx }
+	for f, fi in fields { names[fi] = f.name }
+	slots: []u32
 	if len(fields) > 0 {
 		cap_slots := 8; for cap_slots < 2 * len(fields) { cap_slots <<= 1 }
 		slots_buf, serr := make([]u32, cap_slots, b.arena); if serr != nil { b.err = serr; return sidx }
@@ -333,16 +343,17 @@ compile_struct :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type
 		for f, fi in fields {
 			h := tape.text_hash(transmute([]u8)f.name) & mask
 			for slots_buf[h] != 0 {
-				if fields[slots_buf[h] - 1].name == f.name { b.err = Model_Error{kind = .Bad_Tag, pointer = f.odin_name, want = {ti.id, f.name}}; return sidx }
+				if names[slots_buf[h] - 1] == f.name { b.err = Model_Error{kind = .Bad_Tag, pointer = f.odin_name, want = {ti.id, f.name}}; return sidx }
 				h = (h + 1) & mask
 			}
 			slots_buf[h] = u32(fi + 1)
 		}
 		slots = slots_buf
 	}
-	svals := make([dynamic]Validator, b.arena)
+	svals := make([dynamic]Validator, b.scratch)
 	if b.reg != nil { for x in b.reg.validators { if x.type == ti.id && len(x.field) == 0 && !b_push(b, &svals, x.v) { return sidx } } }
-	b.structs[sidx].fields, b.structs[sidx].slots, b.structs[sidx].validators = fields, slots, svals[:]
+	validators, verr := slice.clone(svals[:], b.arena); if verr != nil { b.err = verr; return sidx }
+	b.structs[sidx].fields, b.structs[sidx].names, b.structs[sidx].slots, b.structs[sidx].validators = fields, names, slots, validators
 	return sidx
 }
 
@@ -352,7 +363,10 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 	for i in 0 ..< int(v.field_count) {
 		fname := v.names[i]; if fname == "_" { continue }
 		fti, ftag, foff := v.types[i], v.tags[i], base_offset + v.offsets[i]
-		fmt_tag := parse_format_tag(ftag, b.tag); if fmt_tag.skip { continue }
+		fmt_tag, terr := parse_format_tag(ftag, b.tag, b.arena)
+		if terr != nil { b.err = terr; return }
+		if fmt_tag.refused != "" { bad_tag(b, owner_ti.id, fname, fmt_tag.refused); return }
+		if fmt_tag.skip { continue }
 
 		if v.usings[i] {
 			if emb, is_emb := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Struct); is_emb && emb.soa_kind == .None && .raw_union not_in emb.flags && builtin_carrier_kind(fti) == .Invalid {
@@ -367,7 +381,7 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 			m_info, is_map := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Map)
 			if b.structs[sidx].forbid_extra || b.structs[sidx].capture_idx >= 0 || !is_map || runtime.type_info_base(m_info.key).id != string { bad_tag(b, owner_ti.id, fname, "unknown"); return }
 			cnode := compile_type_node(b, fti); if b.err != nil { return }
-			b.structs[sidx].capture_idx, b.structs[sidx].capture_offset, b.structs[sidx].capture_node, b.structs[sidx].capture_name = i32(i), foff, cnode, fname; continue
+			b.structs[sidx].capture_idx, b.structs[sidx].capture_offset, b.structs[sidx].capture_node = i32(i), foff, cnode; continue
 		}
 
 		wire_name := fname
@@ -381,15 +395,18 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		if model_tag, has_mtag := typed.tag_lookup(ftag, "model"); has_mtag && !read_tag(model_tag, subject, true, &mr, b.scratch, swallows = true) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
 		if fmt_tag.required && mr.access == .Read_Only { bad_tag(b, owner_ti.id, fname, "required"); return }
 
-		has_def := false; var_make: Make_Default; var_data: rawptr
-		for d in b.defaults { if (d.type == owner_ti.id || d.type == ti.id) && d.field == fname { has_def, var_make, var_data = true, d.make, d.data } }
+		has_def := false; def: Default_Of
+		for d in b.defaults { if (d.type == owner_ti.id || d.type == ti.id) && d.field == fname { has_def, def = true, d } }
 		bf, has_bf := before_of(b.reg, owner_ti.id, fname); if !has_bf && ti.id != owner_ti.id { bf, has_bf = before_of(b.reg, ti.id, fname) }
 
-		afters_dyn := make([dynamic]Validator, b.arena)
+		afters_dyn := make([dynamic]Validator, b.scratch)
 		if b.reg != nil { for x in b.reg.validators { if (x.type == owner_ti.id || x.type == ti.id) && x.field == fname && !b_push(b, &afters_dyn, x.v) { return } } }
 		ridx := compile_rule_leaf(b, mr.rules, fti); if b.err != nil { return }
 		named_vals := compile_named_validators(b, mr.validators[:], owner_ti.id, fname); if b.err != nil { return }
 
+		afters: []Validator
+		if len(afters_dyn) > 0 { aerr: runtime.Allocator_Error; afters, aerr = slice.clone(afters_dyn[:], b.arena); if aerr != nil { b.err = aerr; return } }
+		if foff > uintptr(max(u32)) { b.err = Model_Error{kind = .Unsupported, pointer = fname, want = {owner_ti.id, "member offset"}}; return }
 		is_optional := (mr.optional || has_def) && !fmt_tag.required
 		flags: Stream_Field_Flags
 		if mr.access == .Read_Only    { flags += {.Read_Only} }
@@ -403,8 +420,8 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		if has_bf                     { flags += {.Has_Before} }
 		if len(afters_dyn) > 0 || len(named_vals) > 0 { flags += {.Has_After} }
 		if mr.secret || fmt_tag.secret { flags += {.Secret} }
-		if has_def { flags += {.Has_Default}; if !default_is_zero(var_make, var_data) { flags += {.Nonzero_Default} } }
-		if !b_push(b, fields_list, Field_Info{fname, wire_name, foff, fnode, ridx, flags, var_make, var_data, bf, afters_dyn[:], named_vals}) { return }
+		if has_def { flags += {.Has_Default}; if !default_is_zero(def) { flags += {.Nonzero_Default} } }
+		if !b_push(b, fields_list, Field_Info{fname, wire_name, foff, fnode, ridx, flags, def.make, def.data, bf, afters, named_vals}) { return }
 	}
 }
 
@@ -414,7 +431,7 @@ struct_find_field :: proc "contextless" (s: ^Struct_Info, name: string) -> int {
 	mask := u32(len(s.slots) - 1)
 	for h := tape.text_hash(transmute([]u8)name) & mask; ; h = (h + 1) & mask {
 		k := s.slots[h]; if k == 0 { return -1 }
-		if s.fields[k - 1].name == name { return int(k - 1) }
+		if s.names[k - 1] == name { return int(k - 1) }
 	}
 }
 
@@ -424,13 +441,12 @@ find_struct_info :: proc "contextless" (plan: ^Type_Plan, S: typeid) -> ^Struct_
 }
 
 @(private)
-finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime.Allocator_Error {
+finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -> runtime.Allocator_Error {
 	p.can_stream = true
-	keys_buf := make([dynamic]u8, 0, 256, arena) or_return
-	elem_buf := make([dynamic]Stream_Field, 0, 16, arena) or_return
+	elem_buf := make([dynamic]Stream_Field, 0, 16, scratch) or_return
 
 	for &tn in p.nodes {
-		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique || tn.judged { p.can_stream = false }
+		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique { p.can_stream = false }
 		if len(tn.named_validators) > 0 { p.has_named_validators, p.has_validators, p.can_stream = true, true, false }
 		if tn.child >= 0 {
 			ctn := &p.nodes[tn.child]; tn.elem_field_idx = i32(len(elem_buf))
@@ -445,20 +461,15 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime
 		for &f, fi in si.fields {
 			ftn := &p.nodes[f.node]
 			if (.Has_Before in f.flags) || (.Has_Unique in f.flags) { p.can_stream = false }
-			if .Has_After in f.flags { si.has_field_afters, p.has_validators = true, true }
+			if .Has_After in f.flags { p.has_validators = true }
 			if len(f.named_validators) > 0 { p.has_named_validators = true }
-			if .Secret in f.flags { si.has_secret, p.has_secrets = true, true }
-			if f.flags & {.Write_Only, .Omit_Empty, .Omit_Unset} != {} { si.has_omit_tag = true }
-			if .Optional in f.flags { si.has_optional = true }
+			if .Secret in f.flags { p.has_secrets = true }
 
 			sf := Stream_Field{expected = {word = NO_KEY}, node = f.node, rule_idx = f.rule_idx if f.rule_idx > 0 else ftn.rule_idx, offset = u32(f.offset), struct_idx = ftn.struct_idx, field_idx = u16(fi), flags = f.flags, kind = ftn.kind}
 			if .Nonzero_Default in f.flags { if fi < 64 { si.def_mask0 |= u64(1) << uint(fi) } else { si.has_def_hi = true } }
 			if .Required in f.flags { if fi < 64 { si.req_mask0 |= u64(1) << uint(fi) } else { si.has_req_hi = true } }
 			if .Read_Only not_in f.flags { sf.expected = hook.expected_key(f.name) }
-			if len(f.name) + 3 <= int(max(u8)) && len(keys_buf) <= int(max(u16)) && typed.is_clean_ascii_key(f.name) {
-				sf.key_off, sf.key_size = u16(len(keys_buf)), u8(len(f.name) + 3)
-				append(&keys_buf, '"') or_return; append(&keys_buf, ..transmute([]u8)f.name) or_return; append(&keys_buf, '"', ':') or_return
-			}
+			if .Has_After not_in f.flags && leaf_node(p, f.node) != nil { sf.flags += {.Plain_Leaf} }
 			sfs[fi] = sf
 		}
 		sfs[len(si.fields)] = {expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}
@@ -466,26 +477,8 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena: runtime.Allocator) -> runtime
 	}
 
 	if len(elem_buf) > 0 { append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}) or_return }
-	if len(keys_buf) > 0 { pad: [16]u8; append(&keys_buf, ..pad[:]) or_return }
-	p.json_keys, p.elem_fields, p.dump_hint = keys_buf[:], elem_buf[:], estimate_dump_size(p, p.root, 0)
+	p.elem_fields = slice.clone(elem_buf[:], arena) or_return
 	rtn := &p.nodes[p.root]
 	p.root_field = {expected = {word = NO_KEY}, node = p.root, rule_idx = rtn.rule_idx, struct_idx = rtn.struct_idx, flags = {.Is_Root}, kind = rtn.kind}
 	return nil
 }
-
-@(private)
-estimate_dump_size :: proc(p: ^Type_Plan, node_idx: i32, depth: int) -> int {
-	if node_idx < 0 || depth > 8 { return 32 }
-	tn := &p.nodes[node_idx]
-	#partial switch tn.kind {
-	case .Struct:
-		est := 2; for f in p.structs[tn.struct_idx].fields { if .Write_Only not_in f.flags { est += len(f.name) + 4 + estimate_dump_size(p, f.node, depth + 1) } }; return est
-	case .String, .Email, .Cstring: return 32
-	case .I8 ..= .F64:              return 12
-	case .Bool, .Bool_Wide:         return 6
-	case .Maybe, .Ptr:              return estimate_dump_size(p, tn.child, depth + 1)
-	}
-	return 64
-}
-
-dump_size_hint :: proc "contextless" (m: ^Model($T)) -> int { return m.plan.dump_hint if m != nil else 0 }

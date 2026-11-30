@@ -1,6 +1,6 @@
 // Comprehensive tests for SQL DDL (`CREATE TABLE`) schema frontend (`stury:lib/schema/ddl`):
 // lexing/parsing dialects, SQL types, CHECK expressions, multi-format validation (JSON, CSV, TOML, YAML),
-// schema.compare DDL evolution, schema.sample, schema.write_schema, schema.write_odin, errors, and OOM sweep.
+// schema.compare DDL evolution, schema.sample, schema.write_schema, model.write_odin, errors, and OOM sweep.
 package ddl_test
 
 import "base:runtime"
@@ -11,6 +11,7 @@ import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/ddl"
+import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:testkit"
@@ -503,10 +504,10 @@ ddl_compare_sample_write_schema_and_write_odin :: proc(t: ^testing.T) {
 	testing.expect_value(t, cmp_rt.old_in_new.verdict, schema.Verdict.Yes)
 	testing.expect_value(t, cmp_rt.new_in_old.verdict, schema.Verdict.Yes)
 
-	// 5. `schema.write_odin`: generate Odin types from DDL `rules.Description`
-	odin_src, oerr := schema.write_odin(&d1, "db_models", true)
-	defer schema.error_destroy(&oerr)
-	testing.expectf(t, oerr.kind == .None, "schema.write_odin failed: %v %q %q", oerr.kind, oerr.keyword, oerr.message)
+	// 5. `model.write_odin`: generate Odin types from DDL `rules.Description`
+	odin_src, oerr := model.write_odin(&d1, "db_models", true)
+	defer model.error_destroy(oerr)
+	testing.expectf(t, oerr == nil, "model.write_odin failed: %v", oerr)
 	defer delete(odin_src)
 	testing.expect(t, strings.contains(odin_src, "package db_models"))
 	testing.expect(t, strings.contains(odin_src, "Accounts :: struct {"))

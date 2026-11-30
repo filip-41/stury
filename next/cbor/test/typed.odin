@@ -304,6 +304,8 @@ tags_read_as_the_item_they_hold :: proc(t: ^testing.T) {
 		{"c1 fb41d452d9ec200000", 1363896240_500_000_000},
 		{"c1 3a0000ffff", -65536e9},
 		{"d9d9f7 c1 1a514b67b0", 1363896240e9},
+		{"1a514b67b0", 1363896240e9},
+		{"d864 1a514b67b0", 1363896240e9},
 		{"74 323031332d30332d32315432303a30343a30305a", 1363896240e9},
 	}
 	for r in stamps {
@@ -318,8 +320,6 @@ tags_read_as_the_item_they_hold :: proc(t: ^testing.T) {
 		{"6a 323031332d30332d3231", .Bad_Date_Time},
 		{"f5", .Expected_Date_Time},
 		{"80", .Expected_Date_Time},
-		{"1a514b67b0", .Expected_Date_Time},
-		{"d864 1a514b67b0", .Expected_Date_Time},
 		// NaN as a half, a single and a double, minus infinity, a double whose nanoseconds pass `max(i64)`, and an
 		// integer whose nanoseconds do.
 		{"c1 f97e00", .Out_Of_Range},

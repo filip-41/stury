@@ -261,11 +261,10 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, yaml.unmarshal(transmute([]u8)string("0x10: hex\n"), &ym) == nil)
 	testing.expect_value(t, ym["16"], "hex")
 
-	// 4. `store_time` refuses untagged offset-0 numbers.
+	// 4. A top-level number is seconds since the epoch.
 	ts: time.Time
-	ts_err := json.unmarshal(transmute([]u8)string("12345"), &ts)
-	ts_f, ts_ok := ts_err.(tape.Fault)
-	testing.expect(t, ts_ok && typed.Typed_Refusal(ts_f.detail) == .Expected_Date_Time)
+	testing.expect_value(t, json.unmarshal(transmute([]u8)string("12345"), &ts), nil)
+	testing.expect_value(t, ts._nsec, 12345 * i64(time.Second))
 
 	// 5. `enum u64` high values and `enum i64 { Lo = min(i64) }` sentinel-free lookup.
 	Big_U :: enum u64 { Zero = 0, Max = max(u64) }

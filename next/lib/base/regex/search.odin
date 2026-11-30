@@ -67,6 +67,46 @@ scratch_destroy :: proc(scratch: ^Scratch) {
 	scratch^ = {}
 }
 
+// An allocator for `scratch_make` that takes `room`, often the caller's stack, first and `fallback` past it.
+// `spill_arena_init` sets it up and `spill_allocator` hands it out. Freeing a block inside `room` does nothing, and
+// until `spilled` is set nothing outside it is held, so the scratch needs no `scratch_destroy`.
+Spill_Arena :: struct {
+	stack:    mem.Arena,
+	fallback: mem.Allocator,
+	spilled:  bool,
+}
+
+spill_arena_init :: #force_inline proc "contextless" (sa: ^Spill_Arena, room: []u8, fallback: mem.Allocator) {
+	sa^ = {stack = {data = room}, fallback = fallback}
+}
+
+spill_allocator :: proc(sa: ^Spill_Arena) -> mem.Allocator {
+	return {spill_proc, sa}
+}
+
+@(private = "file")
+spill_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	sa := (^Spill_Arena)(data)
+	base := uintptr(raw_data(sa.stack.data))
+	inside := old != nil && uintptr(old) >= base && uintptr(old) < base + uintptr(len(sa.stack.data))
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if old != nil && !inside { break }
+		if got, err := mem.arena_allocator_proc(&sa.stack, mode, size, alignment, old, old_size, loc); err != .Out_Of_Memory {
+			return got, err
+		}
+		sa.spilled = true
+		got, err := mem.alloc_bytes(size, alignment, sa.fallback, loc)
+		if err == nil && old != nil { copy(got, mem.byte_slice(old, min(old_size, size))) }
+		return got, err
+	case .Free:
+		if inside || old == nil { return nil, nil }
+	case .Free_All:
+		return nil, .Mode_Not_Implemented
+	}
+	return sa.fallback.procedure(sa.fallback.data, mode, size, alignment, old, old_size, loc)
+}
+
 @(private)
 Matcher :: struct {
 	re:          ^Regex,

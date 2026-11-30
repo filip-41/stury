@@ -1,4 +1,4 @@
-// Streaming `json.load` and direct-buffer `json.dump` / `json.dump_to` parity, wide structs,
+// Streaming `json.load` and `model.dump` / `model.dump_stream` parity, wide structs,
 // edge-case, and memory-safety tests.
 package model_test
 
@@ -128,7 +128,7 @@ model_streaming_json_load_and_dump_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.register(&reg, Stream_Rich, "def_str", "local"), nil)
 	testing.expect_value(t, model.register(&reg, Stream_Rich, "def_num", i64(42)), nil)
 
-	m, cerr := model.compile(&reg, Stream_Rich)
+	m, cerr := model.compile(&reg, Stream_Rich, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -162,7 +162,7 @@ model_streaming_json_load_and_dump_parity :: proc(t: ^testing.T) {
 	testing.expect(t, !model.was_set(&m, Stream_Rich, v_stream._set, "def_str"))
 	testing.expect(t, !model.was_set(&m, Stream_Rich, v_stream._set, "ro"))
 
-	// Compare direct `json.dump` and `json.dump_to` byte-for-byte against `model.dump` across all option combinations.
+	// Compare a streamed load's dump through `model.dump` and `model.dump_stream` byte-for-byte against a document load's across all option combinations.
 	dump_cases := []struct {
 		opts:  model.Dump_Opts,
 		wopts: json.Write_Options,
@@ -184,14 +184,14 @@ model_streaming_json_load_and_dump_parity :: proc(t: ^testing.T) {
 		defer delete(ref)
 		testing.expect_value(t, rerr, nil)
 
-		got, gerr := json.dump(&m, &v_stream, tc.opts, tc.wopts)
+		got, gerr := dump_json(&m, &v_stream, tc.opts, tc.wopts)
 		defer delete(got)
 		testing.expect_value(t, gerr, nil)
 		testing.expect_value(t, string(got), string(ref))
 
 		buf: bytes.Buffer
 		defer bytes.buffer_destroy(&buf)
-		terr := json.dump_to(bytes.buffer_to_stream(&buf), &m, &v_stream, tc.opts, tc.wopts)
+		terr := model.dump_stream(bytes.buffer_to_stream(&buf), &m, &v_stream, write_json_to, tc.opts, tc.wopts)
 		testing.expect_value(t, terr, nil)
 		testing.expect_value(t, string(bytes.buffer_to_bytes(&buf)), string(ref))
 	}
@@ -205,7 +205,7 @@ model_streaming_wide_structs_and_fields_set :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.register(&reg, Wide_140, "f135", 777), nil)
 	testing.expect_value(t, model.register(&reg, Wide_140, "f139", "tail"), nil)
 
-	m140, e140 := model.compile(&reg, Wide_140)
+	m140, e140 := model.compile(&reg, Wide_140, "json")
 	defer model.destroy(&m140)
 	testing.expect_value(t, e140, nil)
 
@@ -235,7 +235,7 @@ model_streaming_wide_structs_and_fields_set :: proc(t: ^testing.T) {
 		testing.expect(t, !model.was_set(&m140, Wide_140, w_stream.set, "f135"))
 		testing.expect(t, !model.was_set(&m140, Wide_140, w_stream.set, "f139"))
 
-		d_stream, ds_err := json.dump(&m140, &w_stream, {exclude_unset = true}, allocator = a)
+		d_stream, ds_err := dump_json(&m140, &w_stream, {exclude_unset = true}, allocator = a)
 		defer delete(d_stream, a)
 		testing.expect_value(t, ds_err, nil)
 		testing.expect_value(t, string(d_stream), stream_body)
@@ -312,7 +312,7 @@ model_streaming_errors_sink_vs_first_and_rollback :: proc(t: ^testing.T) {
 		if v.a == "bad" { model.fail_at(rep, "a", "struct rejected") }
 	}), nil)
 
-	m, cerr := model.compile(&reg, Strict_Rec)
+	m, cerr := model.compile(&reg, Strict_Rec, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -375,7 +375,7 @@ model_streaming_duplicate_keys_and_policies :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
-	m, cerr := model.compile(&reg, Dup_Rec)
+	m, cerr := model.compile(&reg, Dup_Rec, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -457,7 +457,7 @@ model_streaming_fallbacks_and_specs :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.register(&reg, model.Union_Rule{type = Fb_Union, mode = .Tag, tag = "kind"}), nil)
 	testing.expect_value(t, model.register(&reg, model.Enum_Rule{type = Fb_Bit, by_number = false}), nil)
 
-	m, cerr := model.compile(&reg, Fallback_Rec)
+	m, cerr := model.compile(&reg, Fallback_Rec, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -474,13 +474,13 @@ model_streaming_fallbacks_and_specs :: proc(t: ^testing.T) {
 	ref, rerr := model.dump(&m, &v, write_json_default)
 	defer delete(ref)
 	testing.expect_value(t, rerr, nil)
-	got, gerr := json.dump(&m, &v)
+	got, gerr := dump_json(&m, &v)
 	defer delete(got)
 	testing.expect_value(t, gerr, nil)
 	testing.expect_value(t, string(got), string(ref))
 
 	mr: model.Model(Stream_Inner)
-	mr, cerr = model.compile(&reg, Stream_Inner)
+	mr, cerr = model.compile(&reg, Stream_Inner, "json")
 	defer model.destroy(&mr)
 	testing.expect_value(t, cerr, nil)
 
@@ -498,7 +498,7 @@ model_streaming_fallbacks_and_specs :: proc(t: ^testing.T) {
 
 	// JSON5 NaN rejected as `.Non_Finite`, and `json.dump` refuses NaN.
 	Float_Box :: struct { f: f64 }
-	mf, ef := model.compile(&reg, Float_Box)
+	mf, ef := model.compile(&reg, Float_Box, "json")
 	defer model.destroy(&mf)
 	testing.expect_value(t, ef, nil)
 	fb: Float_Box
@@ -508,14 +508,14 @@ model_streaming_fallbacks_and_specs :: proc(t: ^testing.T) {
 	testing.expect(t, is_nme && nme.kind == .Non_Finite)
 
 	nan_box := Float_Box{f = math.nan_f64()}
-	_, dn_err := json.dump(&mf, &nan_box)
+	_, dn_err := dump_json(&mf, &nan_box)
 	dn_me, is_dn := dn_err.(model.Model_Error)
 	testing.expect(t, is_dn && dn_me.kind == .Non_Finite)
 
 	bad_inner := Stream_Inner{x = -5}
 	chk_sink: model.Sink
 	defer model.destroy(&chk_sink)
-	_, chk_err := json.dump(&mr, &bad_inner, {check = true}, {}, &chk_sink)
+	_, chk_err := dump_json(&mr, &bad_inner, {check = true}, {}, &chk_sink)
 	chk_me, is_chk := chk_err.(model.Model_Error)
 	testing.expect(t, is_chk && chk_me.kind == .Check_Failed && len(chk_sink.entries) == 1)
 }
@@ -531,7 +531,7 @@ model_streaming_budget_deep_nesting_and_long_strings :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
-	m, cerr := model.compile(&reg, Deep_Node)
+	m, cerr := model.compile(&reg, Deep_Node, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -558,13 +558,13 @@ model_streaming_budget_deep_nesting_and_long_strings :: proc(t: ^testing.T) {
 	deep: Deep_Node
 	defer model.free_value(&deep, type_info_of(Deep_Node), context.allocator)
 	testing.expect_value(t, json.load(&m, deep_src, &deep), nil)
-	dumped, derr := json.dump(&m, &deep, {exclude_none = true})
+	dumped, derr := dump_json(&m, &deep, {exclude_none = true})
 	defer delete(dumped)
 	testing.expect_value(t, derr, nil)
 	testing.expect_value(t, string(dumped), string(deep_src))
 
 	Str_Box :: struct { s: string }
-	ms, es := model.compile(&reg, Str_Box)
+	ms, es := model.compile(&reg, Str_Box, "json")
 	defer model.destroy(&ms)
 	testing.expect_value(t, es, nil)
 
@@ -574,7 +574,7 @@ model_streaming_budget_deep_nesting_and_long_strings :: proc(t: ^testing.T) {
 		strings.write_string(&long_sb, `hello "escaped" 日本語 0123456789 `)
 	}
 	long_box := Str_Box{s = strings.to_string(long_sb)}
-	long_json, lerr := json.dump(&ms, &long_box)
+	long_json, lerr := dump_json(&ms, &long_box)
 	defer delete(long_json)
 	testing.expect_value(t, lerr, nil)
 
@@ -590,7 +590,7 @@ model_streaming_budget_deep_nesting_and_long_strings :: proc(t: ^testing.T) {
 
 	bad_bytes := [3]u8{0xff, 0xfe, 'a'}
 	bad_utf8 := Str_Box{s = string(bad_bytes[:])}
-	_, uerr := json.dump(&ms, &bad_utf8)
+	_, uerr := dump_json(&ms, &bad_utf8)
 	_, is_werr := uerr.(write.Error)
 	testing.expect(t, is_werr)
 }
@@ -628,7 +628,7 @@ model_streaming_dump_key_buffer_boundaries :: proc(t: ^testing.T) {
 		tag  = "long_union_tag_key_24chr",
 	}), nil)
 
-	m, cerr := model.compile(&reg, Dump_Key_Bounds_Rec)
+	m, cerr := model.compile(&reg, Dump_Key_Bounds_Rec, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -661,7 +661,7 @@ model_streaming_dump_key_buffer_boundaries :: proc(t: ^testing.T) {
 			val    = rules.Value(val_members),
 			extra  = extra,
 		}
-		got, gerr := json.dump(&m, &rec)
+		got, gerr := dump_json(&m, &rec)
 		testing.expect_value(t, gerr, nil)
 		if pad_len == 3980 || pad_len == 4050 {
 			ref, rerr := model.dump(&m, &rec, write_json_default)
@@ -671,7 +671,7 @@ model_streaming_dump_key_buffer_boundaries :: proc(t: ^testing.T) {
 		}
 		delete(got)
 
-		got_p, gperr := json.dump(&m, &rec, {}, {indent = 2})
+		got_p, gperr := dump_json(&m, &rec, {}, {indent = 2})
 		testing.expect_value(t, gperr, nil)
 		delete(got_p)
 	}
@@ -693,7 +693,7 @@ model_streaming_leak_regressions :: proc(t: ^testing.T) {
 	reg: model.Registry
 	defer model.destroy(&reg)
 
-	mm, em := model.compile(&reg, Map_Leaks_Rec)
+	mm, em := model.compile(&reg, Map_Leaks_Rec, "json")
 	defer model.destroy(&mm)
 	testing.expect_value(t, em, nil)
 
@@ -716,8 +716,15 @@ model_streaming_leak_regressions :: proc(t: ^testing.T) {
 	{
 		v: Map_Leaks_Rec
 		defer model.free_value(&v, type_info_of(Map_Leaks_Rec), context.allocator)
-		testing.expect_value(t, json.load(&mm, transmute([]u8)string(`{"mi":{"1":"v1","01":"v2"}}`), &v), nil)
+		// A repeated integer key under `.Last` replaces the value it held, which is freed. `01` spells no key.
+		testing.expect_value(t, json.load(&mm, transmute([]u8)string(`{"mi":{"1":"v1","1":"v2"}}`), &v, .Json, nil, {dups = .Last}), nil)
 		testing.expect_value(t, v.mi[1], "v2")
+		w: Map_Leaks_Rec
+		bad := json.load(&mm, transmute([]u8)string(`{"mi":{"01":"v1"}}`), &w)
+		testing.expect(t, bad != nil)
+		me, is_me := bad.(model.Model_Error)
+		testing.expect(t, is_me && me.kind == .Wrong_Kind)
+		model.error_destroy(bad)
 	}
 
 	for bad_val in ([]string{`{"mn":{"k_obj":{"nested":1}}}`, `{"mn":{"k_arr":[1,2,3],"ok":5}}`}) {
@@ -731,7 +738,7 @@ model_streaming_leak_regressions :: proc(t: ^testing.T) {
 
 	// #2c: >128-field struct with NO Fields_Set / defaults / required / validators hits fast struct-close — `seen_wide` must not leak.
 	{
-		mp, ep := model.compile(&reg, Wide_140_Plain)
+		mp, ep := model.compile(&reg, Wide_140_Plain, "json")
 		defer model.destroy(&mp)
 		testing.expect_value(t, ep, nil)
 		vp: Wide_140_Plain
@@ -788,7 +795,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 	// #3: `opts.budget.memory > 0` returns `Exceeded{kind = .Memory}` cleanly with zero uninitialized reads (ASan).
 	{
 		Str_Box :: struct { s: string }
-		ms, es := model.compile(&reg, Str_Box)
+		ms, es := model.compile(&reg, Str_Box, "json")
 		defer model.destroy(&ms)
 		testing.expect_value(t, es, nil)
 		big := strings.repeat("x", 512)
@@ -804,7 +811,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #5: `sink.truncated` restored across fallback `load_via_build`.
 	{
-		md, ed := model.compile(&reg, Dup_Rec)
+		md, ed := model.compile(&reg, Dup_Rec, "json")
 		defer model.destroy(&md)
 		testing.expect_value(t, ed, nil)
 		sink := model.Sink{max_errors = 1}
@@ -819,7 +826,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #6: `.First` duplicate map entry where 1st occurrence has invalid value, 2nd has valid value -> parity with `model.load`.
 	{
-		mm, em := model.compile(&reg, Map_Leaks_Rec)
+		mm, em := model.compile(&reg, Map_Leaks_Rec, "json")
 		defer model.destroy(&mm)
 		testing.expect_value(t, em, nil)
 		src := transmute([]u8)string(`{"mn":{"k":"bad","k":42}}`)
@@ -839,7 +846,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #7: Fixed `[2]i32` with `len>=2,len<=2` emits single `Too_Few`/`Too_Many` (no double emission).
 	{
-		mf, ef := model.compile(&reg, Fixed_Len_Rec)
+		mf, ef := model.compile(&reg, Fixed_Len_Rec, "json")
 		defer model.destroy(&mf)
 		testing.expect_value(t, ef, nil)
 		for raw in ([]string{`{"arr":[1]}`, `{"arr":[1,2,3]}`}) {
@@ -857,7 +864,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #8: `Budget.depth` parity on root `^i64`, `^Stream_Inner`, `^^Stream_Inner`.
 	{
-		mp1, _ := model.compile(&reg, ^i64)
+		mp1, _ := model.compile(&reg, ^i64, "json")
 		defer model.destroy(&mp1)
 		p1a, p1b: ^i64
 		defer model.free_value(&p1a, type_info_of(^i64), context.allocator)
@@ -868,7 +875,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, e1b, nil)
 		testing.expect(t, p1a != nil && p1a^ == 42)
 
-		mp2, _ := model.compile(&reg, ^Stream_Inner)
+		mp2, _ := model.compile(&reg, ^Stream_Inner, "json")
 		defer model.destroy(&mp2)
 		p2a, p2b: ^Stream_Inner
 		e2a := json.load(&mp2, transmute([]u8)string(`{"x":1}`), &p2a, .Json, nil, {budget = {depth = 1}})
@@ -877,7 +884,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 		_, t2b := e2b.(tape.Error)
 		testing.expect(t, t2a && t2b)
 
-		mp3, _ := model.compile(&reg, ^^Stream_Inner)
+		mp3, _ := model.compile(&reg, ^^Stream_Inner, "json")
 		defer model.destroy(&mp3)
 		p3a, p3b: ^^Stream_Inner
 		e3a := json.load(&mp3, transmute([]u8)string(`{"x":1}`), &p3a, .Json, nil, {budget = {depth = 2}})
@@ -889,7 +896,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #9: JSON5 numbers (`0x10`, `.5`, `5.`, `+200`) parity across `multiple_of`, integer `Enum`, `Number_Text`, `Decimal`.
 	{
-		mj, ej := model.compile(&reg, Json5_Num_Rec)
+		mj, ej := model.compile(&reg, Json5_Num_Rec, "json")
 		defer model.destroy(&mj)
 		testing.expect_value(t, ej, nil)
 		src := transmute([]u8)string(`{mul: 0x10, flt: .5, code: +200, num: 5., dec: 0x20}`)
@@ -907,7 +914,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #10: `Extra.Forbid` repeated unknown / `Read_Only` keys under `.First` & `.Last` -> exact parity with `model.load`.
 	{
-		mfe, efe := model.compile(&reg, Forbid_Extra_Rec)
+		mfe, efe := model.compile(&reg, Forbid_Extra_Rec, "json")
 		defer model.destroy(&mfe)
 		testing.expect_value(t, efe, nil)
 		src := transmute([]u8)string(`{"x":1,"ro":2,"x":3,"ro":4}`)
@@ -929,7 +936,7 @@ model_streaming_audit_parity_regressions :: proc(t: ^testing.T) {
 
 	// #11: `min(i64)` bound on `f64` does not overflow `abs(min(i64))`.
 	{
-		mmn, emn := model.compile(&reg, Min_I64_Bound_Rec)
+		mmn, emn := model.compile(&reg, Min_I64_Bound_Rec, "json")
 		defer model.destroy(&mmn)
 		testing.expect_value(t, emn, nil)
 		v: Min_I64_Bound_Rec

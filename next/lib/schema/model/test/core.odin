@@ -66,7 +66,7 @@ model_validates_rules_with_paths_and_sink_limits :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	account_registry(&reg)
 
-	m, cerr := model.compile(&reg, Account)
+	m, cerr := model.compile(&reg, Account, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -153,7 +153,7 @@ model_validates_write_refusals_non_finite_and_bad_enum :: proc(t: ^testing.T) {
 		e: Kind_Enum,
 		n: i32 `model:">=0"`,
 	}
-	m, cerr := model.compile(nil, Picked)
+	m, cerr := model.compile(nil, Picked, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -165,9 +165,9 @@ model_validates_write_refusals_non_finite_and_bad_enum :: proc(t: ^testing.T) {
 	testing.expect(t, is_me && me.kind == .Non_Finite)
 	testing.expect_value(t, len(sink.entries), 3)
 	if len(sink.entries) == 3 {
-		testing.expect_value(t, sink.entries[0].kind, model.Error_Kind.Not_A_Member)
-		testing.expect_value(t, sink.entries[1].kind, model.Error_Kind.Below_Minimum)
-		testing.expect_value(t, sink.entries[2].kind, model.Error_Kind.Non_Finite)
+		testing.expect_value(t, sink.entries[0].kind, model.Error_Kind.Non_Finite)
+		testing.expect_value(t, sink.entries[1].kind, model.Error_Kind.Not_A_Member)
+		testing.expect_value(t, sink.entries[2].kind, model.Error_Kind.Below_Minimum)
 	}
 }
 
@@ -206,7 +206,7 @@ bad_tags_and_unsatisfiable_rules_refuse_compile :: proc(t: ^testing.T) {
 	}
 
 	check_bad :: proc(t: ^testing.T, $T: typeid, want_item: string, loc := #caller_location) {
-		m, err := model.compile(nil, T)
+		m, err := model.compile(nil, T, "json")
 		defer model.destroy(&m)
 		me, ok := err.(model.Model_Error)
 		testing.expectf(t, ok && me.kind == .Bad_Tag && me.want.text == want_item, "got %v, want Bad_Tag(%s)", err, want_item, loc = loc)
@@ -227,7 +227,7 @@ bad_tags_and_unsatisfiable_rules_refuse_compile :: proc(t: ^testing.T) {
 	reg: model.Registry
 	defer model.destroy(&reg)
 	_ = model.register(&reg, model.Field_Rule_Of{Room, "nope", ">=1"})
-	m, uerr := model.compile(&reg, Room)
+	m, uerr := model.compile(&reg, Room, "json")
 	defer model.destroy(&m)
 	me, ok := uerr.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Bad_Tag && me.want.type == Room && me.pointer == "nope")
@@ -247,7 +247,7 @@ float_validate_load_and_schema_agree :: proc(t: ^testing.T) {
 	}
 
 	float_law :: proc(t: ^testing.T, val: $T, want_valid: bool, loc := #caller_location) {
-		m, cerr := model.compile(nil, T)
+		m, cerr := model.compile(nil, T, "json")
 		defer model.destroy(&m)
 		testing.expect_value(t, cerr, nil, loc = loc)
 
@@ -324,7 +324,7 @@ defaults_constants_conversions_factories_and_isolation :: proc(t: ^testing.T) {
 		testing.expect(t, ok && me.kind == .Wrong_Kind)
 	}
 
-	m, cerr := model.compile(&reg, Counter)
+	m, cerr := model.compile(&reg, Counter, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -355,7 +355,7 @@ problem_document_and_json_serialization :: proc(t: ^testing.T) {
 		level: int,
 		nick:  string,
 	}
-	m, cerr := model.compile(nil, Simple)
+	m, cerr := model.compile(nil, Simple, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -383,7 +383,7 @@ problem_document_and_json_serialization :: proc(t: ^testing.T) {
 	tt: write.Token_Tape
 	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), runtime.Allocator_Error.None)
 	defer write.token_tape_drop(&tt)
-	testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p), nil)
+	testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p.title, p.status, p.type), nil)
 	doc, derr := write.token_tape_document(&tt)
 	testing.expect_value(t, derr, runtime.Allocator_Error.None)
 	bytes, _, werr := json.write(&doc)
@@ -406,7 +406,7 @@ naming_renames_and_forbid_extra_and_roles :: proc(t: ^testing.T) {
 	_ = model.register(&reg, model.Naming{fields = .Camel})
 	_ = model.register(&reg, User, model.Extra.Forbid)
 
-	m, cerr := model.compile(&reg, User)
+	m, cerr := model.compile(&reg, User, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -462,7 +462,7 @@ native_load_document_and_load_value_multi_format :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	_ = model.register(&reg, Config, "enabled", true)
 
-	m, cerr := model.compile(&reg, Config)
+	m, cerr := model.compile(&reg, Config, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -518,7 +518,7 @@ native_load_document_and_load_value_multi_format :: proc(t: ^testing.T) {
 		Xml_Root :: struct {
 			config: Config,
 		}
-		xm, xerr := model.compile(&reg, Xml_Root)
+		xm, xerr := model.compile(&reg, Xml_Root, "json")
 		defer model.destroy(&xm)
 		testing.expect_value(t, xerr, nil)
 
@@ -574,7 +574,7 @@ patch_inside_maybe_struct_recursive_null_and_nil_init :: proc(t: ^testing.T) {
 	_ = model.register(&reg, Address, "country", "US")
 	_ = model.register(&reg, Address, "zip", 10001)
 
-	m, cerr := model.compile(&reg, Profile)
+	m, cerr := model.compile(&reg, Profile, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -659,7 +659,7 @@ dump_options_and_stream_round_trip :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	_ = model.register(&reg, Note, "level", 5)
 
-	m, cerr := model.compile(&reg, Note)
+	m, cerr := model.compile(&reg, Note, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -702,4 +702,28 @@ dump_options_and_stream_round_trip :: proc(t: ^testing.T) {
 	me, ok := bad_err.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Check_Failed && me.want.text == "too_short")
 	testing.expect_value(t, len(sink.entries), 1)
+}
+
+// Dumps `v` as JSON text through `model.dump` and the JSON writer.
+@(private)
+dump_json :: proc(m: ^model.Model($T), v: ^T, opts := model.Dump_Opts{}, wopts := write.Options{}, sink: ^model.Sink = nil, allocator := context.allocator) -> ([]u8, model.Error) {
+	return model.dump(m, v, write_json_default, opts, wopts, sink, allocator)
+}
+
+@(private)
+write_json_to :: proc(w: io.Writer, doc: ^tape.Document, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
+	return json.write_to(w, doc, .Json, opts, allocator)
+}
+
+// Expects `text` to load the same way through the streaming walk and through a built document, and returns the
+// streamed error. `out` holds the streamed value.
+@(private)
+both_load :: proc(t: ^testing.T, m: ^model.Model($T), text: string, out: ^T, opts := model.Load_Opts{}, allocator := context.allocator, loc := #caller_location) -> model.Error {
+	built: T
+	berr := load_json(m, text, &built, nil, opts, allocator)
+	defer model.free_value(&built, type_info_of(T), allocator)
+	serr := json.load(m, transmute([]u8)text, out, .Json, nil, opts, allocator)
+	testing.expectf(t, (serr == nil) == (berr == nil), "stream and document loads disagree on %q: %v vs %v", text, serr, berr, loc = loc)
+	model.error_destroy(berr, allocator)
+	return serr
 }

@@ -1,4 +1,4 @@
-// `model:` and format struct tag parsing and compile-time satisfiability checks.
+// Struct tag parsing (the `stury` key, a format's own key and the model rules) and compile-time satisfiability checks.
 package model
 
 import "base:intrinsics"
@@ -13,56 +13,86 @@ import "stury:lib/schema/rules"
 Value_Kind :: enum u8 { Text, Integer, Float, List, Map }
 @(private)
 Value_Kinds :: bit_set[Value_Kind; u8]
+// What a tag's rules apply to: the kinds a value may take, the fixed count of an array, the `[min, max]` text of an
+// integer type's range, and whether the value can be null.
 @(private)
 Subject :: struct { kinds: Value_Kinds, length: Maybe(u64), limits: Maybe([2]string), nilable: bool }
 @(private)
 Member_Rule :: struct { rules: rules.Rules, optional, not_null, secret: bool, access: Access, validators: [dynamic]string, refused: string }
+// A member's tag under a format's key: `name,flag,flag` as `lib/ops/typed` reads it, a backslash in the name making the
+// byte after it literal, or `-` to leave the member out. `refused` is the first flag no load or dump reads.
 @(private)
-Format_Tag :: struct { name: string, has_name, skip, omit_empty, omit_unset, required, unknown, secret: bool }
+Format_Tag :: struct { name, refused: string, has_name, skip, omit_empty, omit_unset, required, unknown, secret: bool }
 
+// The tag key every format reads where a member has no tag under the format's own, as `lib/ops/typed` reads it.
 @(private)
-parse_format_tag :: proc(raw_tag, tag_key: string) -> (ft: Format_Tag) {
+SHARED_TAG :: "stury"
+
+// `secret` spelled exactly may stand first under the shared key, where it names no member, and `\secret` names one.
+// A name with an escape is unescaped into `scratch`. When a format's own key supplied the tag, the shared key is still
+// scanned for a `secret` flag, since a member is secret for every format.
+@(private)
+parse_format_tag :: proc(raw_tag, tag_key: string, scratch: runtime.Allocator) -> (ft: Format_Tag, err: runtime.Allocator_Error) {
 	val, found := typed.tag_lookup(raw_tag, tag_key)
-	from_stury := tag_key == "stury"
-	if !found && !from_stury { val, found = typed.tag_lookup(raw_tag, "stury"); from_stury = found }
-	if found && len(val) > 0 {
-		if val == "-" { ft.skip = true; return }
-		for rest, first := val, true; len(rest) > 0; first = false {
-			comma := strings.index_byte(rest, ',')
-			part := rest[:comma] if comma >= 0 else rest
-			rest = rest[comma + 1:] if comma >= 0 else ""
-			if first {
-				if from_stury && strings.trim_space(part) == "secret" { ft.secret = true } else if len(part) > 0 { ft.name, ft.has_name = part, true }
-				continue
-			}
-			switch strings.trim_space(part) {
-			case "omitempty": ft.omit_empty = true
-			case "omitunset": ft.omit_unset = true
-			case "required":  ft.required = true
-			case "unknown":   ft.unknown = true
-			case "secret":    ft.secret = true
-			}
+	from_stury := tag_key == SHARED_TAG
+	if !found && !from_stury { val, found = typed.tag_lookup(raw_tag, SHARED_TAG); from_stury = found }
+	if found && val == "-" { ft.skip = true; return }
+	i, escaped := 0, false
+	for ; i < len(val) && val[i] != ','; i += 1 { if val[i] == '\\' && i + 1 < len(val) { escaped = true; i += 1 } }
+	if from_stury && val[:i] == "secret" { ft.secret = true } else if escaped {
+		b := strings.builder_make(0, i, scratch) or_return
+		for k := 0; k < i; k += 1 { if val[k] == '\\' && k + 1 < i { k += 1 }; strings.write_byte(&b, val[k]) or_return }
+		ft.name, ft.has_name = strings.to_string(b), true
+	} else if i > 0 { ft.name, ft.has_name = val[:i], true }
+	for rest := val[min(i + 1, len(val)):]; len(rest) > 0; {
+		part := next_flag(&rest)
+		switch part {
+		case "":
+		case "omitempty": ft.omit_empty = true
+		case "omitunset": ft.omit_unset = true
+		case "required":  ft.required = true
+		case "unknown":   ft.unknown = true
+		case "secret":    ft.secret = true
+		case:             if ft.refused == "" { ft.refused = part }
 		}
 	}
 	if !from_stury && !ft.secret {
-		if sval, sfound := typed.tag_lookup(raw_tag, "stury"); sfound {
-			for rest := sval; len(rest) > 0; {
-				comma := strings.index_byte(rest, ',')
-				part := rest[:comma] if comma >= 0 else rest
-				rest = rest[comma + 1:] if comma >= 0 else ""
-				if strings.trim_space(part) == "secret" { ft.secret = true; break }
-			}
+		if sval, sfound := typed.tag_lookup(raw_tag, SHARED_TAG); sfound {
+			for rest := sval; len(rest) > 0; { if next_flag(&rest) == "secret" { ft.secret = true; break } }
 		}
 	}
 	return
 }
 
+// The next comma-separated flag of `rest`, trimmed, which `rest` no longer holds.
 @(private)
-value_kinds :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (k: Value_Kinds) {
-	if ti == nil { return {} }
+next_flag :: proc(rest: ^string) -> string {
+	comma := strings.index_byte(rest^, ',')
+	part := strings.trim_space(rest[:comma] if comma >= 0 else rest^)
+	rest^ = rest[comma + 1:] if comma >= 0 else ""
+	return part
+}
+
+// The types `kinds_along` is inside of, so a type that holds itself through pointers and unions ends the walk.
+@(private)
+Kind_Path :: struct { ids: [16]typeid, len: int }
+
+@(private)
+value_kinds :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> Value_Kinds {
+	path: Kind_Path
+	return kinds_along(ti, reg, &path)
+}
+
+// A type met again on the path adds nothing to its own kinds, and a path past the array is cut, no real type nests so deep.
+@(private)
+kinds_along :: proc(ti: ^runtime.Type_Info, reg: ^Registry, path: ^Kind_Path) -> (k: Value_Kinds) {
+	if ti == nil || path.len == len(path.ids) { return {} }
+	for id in path.ids[:path.len] { if id == ti.id { return {} } }
+	path.ids[path.len] = ti.id; path.len += 1
+	defer path.len -= 1
 	id := carried(reg, ti.id)
 	if c, is_carrier := carrier_of(id); is_carrier { return c.subject }
-	if id != ti.id { return value_kinds(type_info_of(id), reg) }
+	if id != ti.id { return kinds_along(type_info_of(id), reg, path) }
 	if is_number_text_type(ti) { return {.Float} }
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_String:  k = {.Text}
@@ -71,8 +101,8 @@ value_kinds :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (k: Value_Kinds) 
 	case ^runtime.Type_Info_Slice:   k = {.Text} if runtime.type_info_base(ti).id == []u8 else {.List}
 	case ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Array, ^runtime.Type_Info_Enumerated_Array, ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array, ^runtime.Type_Info_Bit_Set: k = {.List}
 	case ^runtime.Type_Info_Map:     k = {.Map}
-	case ^runtime.Type_Info_Pointer: k = value_kinds(v.elem, reg) if v.elem != nil else {}
-	case ^runtime.Type_Info_Union:   for arm in v.variants { k += value_kinds(arm, reg) }
+	case ^runtime.Type_Info_Pointer: k = kinds_along(v.elem, reg, path)
+	case ^runtime.Type_Info_Union:   for arm in v.variants { k += kinds_along(arm, reg, path) }
 	}
 	return
 }
@@ -83,7 +113,7 @@ subject_of :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (s: Subject) {
 	s.kinds = value_kinds(ti, reg)
 	s.nilable = held_type(ti) != nil || is_number_text_type(ti)
 	if str, is_str := runtime.type_info_base(ti).variant.(^runtime.Type_Info_String); is_str && str.is_cstring { s.nilable = true }
-	base := ti; for next := held_type(base); next != nil; next = held_type(base) { base = next }
+	base := held_base(ti)
 	#partial switch v in runtime.type_info_base(base).variant {
 	case ^runtime.Type_Info_Array:   s.length = u64(v.count)
 	case ^runtime.Type_Info_Integer: if base.size <= 8 { s.limits = LIMITS[intrinsics.count_trailing_zeros(base.size) + (0 if v.signed else 4)] }
@@ -91,6 +121,11 @@ subject_of :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (s: Subject) {
 	return
 }
 
+// `subject_of` indexes `LIMITS` by log2 of the size, the unsigned sizes four on, and `describe` by `Type_Kind`.
+#assert(len(LIMITS) == 8 && int(Type_Kind.U64) - int(Type_Kind.I8) == 7 && int(Type_Kind.U8) - int(Type_Kind.I8) == 4)
+// Reads the comma-separated items of a model tag into `r`, `r.refused` naming the first item that cannot hold. With
+// `swallows`, a `pattern=` that holds a later valid item is refused too, since its comma is as likely a rule separator as
+// part of the regex.
 @(private)
 read_tag :: proc(tag: string, subject: Subject, member: bool, r: ^Member_Rule, scratch: runtime.Allocator, swallows := false) -> bool {
 	for rest := tag; len(rest) > 0; {
@@ -108,6 +143,7 @@ read_tag :: proc(tag: string, subject: Subject, member: bool, r: ^Member_Rule, s
 	return true
 }
 
+// Whether a comma-separated piece after the first in `pattern` reads as a rule item of its own.
 @(private)
 holds_item :: proc(pattern: string, scratch: runtime.Allocator) -> bool {
 	any_value := Subject{kinds = {.Text, .Integer, .Float, .List, .Map}, nilable = true}

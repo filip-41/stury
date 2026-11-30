@@ -28,7 +28,7 @@ builtin_carriers_time_uuid_email_base64_hex_decimal :: proc(t: ^testing.T) {
 		price: model.Decimal,
 	}
 
-	m, cerr := model.compile(nil, Payload)
+	m, cerr := model.compile(nil, Payload, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -122,7 +122,7 @@ custom_carrier_and_discriminated_and_oneof_unions :: proc(t: ^testing.T) {
 	_ = model.register(&reg, model.Union_Rule{type = Figure, mode = .Tag, tag = "kind"})
 	_ = model.register(&reg, model.Union_Rule{type = Ambiguous, mode = .One_Match})
 
-	m, cerr := model.compile(&reg, Holder)
+	m, cerr := model.compile(&reg, Holder, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -141,7 +141,7 @@ custom_carrier_and_discriminated_and_oneof_unions :: proc(t: ^testing.T) {
 	Wrap :: struct {
 		a: Ambiguous,
 	}
-	am, aerr := model.compile(&reg, Wrap)
+	am, aerr := model.compile(&reg, Wrap, "json")
 	defer model.destroy(&am)
 	testing.expect_value(t, aerr, nil)
 
@@ -153,7 +153,7 @@ custom_carrier_and_discriminated_and_oneof_unions :: proc(t: ^testing.T) {
 
 	// Adding `Extra.Forbid` on Overlap_A makes `{"x":1,"y":2}` match ONLY Overlap_B!
 	_ = model.register(&reg, Overlap_A, model.Extra.Forbid)
-	am2, aerr2 := model.compile(&reg, Wrap)
+	am2, aerr2 := model.compile(&reg, Wrap, "json")
 	defer model.destroy(&am2)
 	testing.expect_value(t, aerr2, nil)
 	w2: Wrap
@@ -212,7 +212,7 @@ before_coercions_and_after_and_struct_validators :: proc(t: ^testing.T) {
 		}
 	})
 
-	m, cerr := model.compile(&reg, Order)
+	m, cerr := model.compile(&reg, Order, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -281,7 +281,7 @@ schema_applicators_and_unique_items :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, Payment, &frag), runtime.Allocator_Error.None)
 
-	m, cerr := model.compile(&reg, Payment)
+	m, cerr := model.compile(&reg, Payment, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -320,7 +320,7 @@ consistent_default_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T
 		n:   int `model:">=0"`,
 		set: model.Fields_Set,
 	}
-	m, cerr := model.compile(nil, Item)
+	m, cerr := model.compile(nil, Item, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -370,7 +370,7 @@ shared_model_is_thread_safe :: proc(t: ^testing.T) {
 		user: string `model:"len>=2,pattern=^[a-z]+$"`,
 		seq:  i64 `model:">=0"`,
 	}
-	m, cerr := model.compile(nil, Msg)
+	m, cerr := model.compile(nil, Msg, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -433,7 +433,7 @@ enum_rules_bit_sets_and_extra_collision :: proc(t: ^testing.T) {
 	_ = model.register(&reg, model.Enum_Rule{type = Color, renames = {{member = "Red", name = "crimson"}}})
 	_ = model.register(&reg, model.Enum_Rule{type = Status, by_number = true})
 
-	m, cerr := model.compile(&reg, Item)
+	m, cerr := model.compile(&reg, Item, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 

@@ -131,7 +131,7 @@ member_index :: proc "contextless" (h: ^Reader, owner: ^Record, m: ^Meta, t: tap
 		}
 		r := &members[k - 1]
 		if plain && r.word != NO_KEY && (t.n > 8 || t.lo + 8 <= h.len) {
-			if key_hit(h, r, t) {
+			if hook.expected_hit(h, r, t, h.base, h.len, key_rest) {
 				return int(k - 1)
 			}
 		} else if tape.key_names(h.format, src, t, h.plan.meta[r.meta].name) {

@@ -15,7 +15,7 @@ Conjoined :: struct {
 // Room left for the nodes, arrays and objects a compile appends, so the first append does not copy the whole table.
 @(private = "file")
 clone_with_room :: proc(src: []$T, allocator: runtime.Allocator) -> (out: [dynamic]T, err: runtime.Allocator_Error) {
-	out = make([dynamic]T, 0, len(src) + len(src) / 4, allocator) or_return
+	out = make([dynamic]T, 0, len(src) + min(len(src) / 4, len(src) / 8 + 32), allocator) or_return
 	append(&out, ..src) or_return
 	return
 }
@@ -54,7 +54,7 @@ inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 	for &o, idx in d.objects {
 		if len(o.patterns) != 1 { continue }
 		p := o.patterns[0]
-		re, rerr := rules.program_of(&b.programs, p.expression, arena, tables)
+		re, rerr := rules.program_of(&b.programs, p.expression, arena, tables, automaton = false)
 		if rerr.kind != .None {
 			refuse_plan(b, .No_Memory if rerr.kind == .Memory else .Unsupported, "patternProperties")
 			return

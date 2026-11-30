@@ -4,18 +4,27 @@ package model
 
 import "base:runtime"
 import "core:mem"
-import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/rules"
 import jschema "stury:lib/schema/schema"
 
-@(private)
-VALIDATOR_WALK_LIMIT :: 65536
+// Node visits one walk of a plan or a schema document may make when `Budget.steps` is 0. A plan whose types share fields
+// is a graph, and a walk visits every path through it.
+DEFAULT_VALIDATOR_WALK :: 65536
 
-// One instance-path binding of declarative named validators (`x-stury-validators`).
+@(private)
+walk_limit :: proc "contextless" (b: tape.Budget) -> int { return int(b.steps) if b.steps > 0 else DEFAULT_VALIDATOR_WALK }
+
+// One instance-path binding of declarative named validators (`x-stury-validators`). The pointer is an RFC 6901 JSON
+// Pointer in which a `*` segment stands for every member or element, and `~2` for a member named `*`.
 Validator_Binding :: struct { pointer: string, validators: []string }
+
+// A segment of a binding path: a member name, or the wildcard over members and elements.
+@(private)
+Binding_Step :: struct { name: string, wildcard: bool }
 
 // Collection of named-validator bindings extracted from a `Model(T)` or a JSON Schema document.
 Schema_Validators :: struct { bindings: []Validator_Binding, allocator: runtime.Allocator }
@@ -37,20 +46,20 @@ free_validator_bindings :: proc(bindings: []Validator_Binding, a: runtime.Alloca
 }
 
 @(require_results)
-model_validators :: proc(m: ^Model($T), direction := Direction.Load, allocator := context.allocator) -> (sv: Schema_Validators, err: Error) {
+model_validators :: proc(m: ^Model($T), direction := Direction.Load, allocator := context.allocator, budget := tape.Budget{}) -> (sv: Schema_Validators, err: Error) {
 	if m == nil || len(m.plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
 	out := make([dynamic]Validator_Binding, allocator)
 	defer if err != nil { free_validator_bindings(out[:], allocator) }
-	collect_plan_validators(&m.plan, m.plan.root, direction, &out, allocator, mem.dynamic_arena_allocator(&scratch_arena)) or_return
+	collect_plan_validators(&m.plan, m.plan.root, direction, &out, allocator, mem.dynamic_arena_allocator(&scratch_arena), walk_limit(budget)) or_return
 	return {bindings = out[:], allocator = allocator}, nil
 }
 
 @(private)
-collect_plan_validators :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, out: ^[dynamic]Validator_Binding, allocator, scratch: runtime.Allocator) -> Error {
-	Frame :: struct { kind: enum u8 { Enter, Push_Field, Pop_Step, Leave_Node }, node_idx: i32, step: string, refs: []Named_Validator_Ref }
+collect_plan_validators :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, out: ^[dynamic]Validator_Binding, allocator, scratch: runtime.Allocator, limit: int) -> Error {
+	Frame :: struct { kind: enum u8 { Enter, Push_Field, Pop_Step, Leave_Node }, node_idx: i32, step: Binding_Step, refs: []Named_Validator_Ref }
 	stack := make([dynamic]Frame, 0, 32, scratch) or_return
-	steps := make([dynamic]string, 0, 16, scratch) or_return
+	steps := make([dynamic]Binding_Step, 0, 16, scratch) or_return
 	active := make(map[i32]bool, 16, scratch) or_return
 	append(&stack, Frame{kind = .Enter, node_idx = root_idx}) or_return
 
@@ -65,7 +74,7 @@ collect_plan_validators :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction,
 			append(&stack, Frame{kind = .Pop_Step}, Frame{kind = .Enter, node_idx = fr.node_idx}) or_return
 		case .Enter:
 			visits += 1
-			if visits > VALIDATOR_WALK_LIMIT { return Model_Error{kind = .Exceeded, want = {text = "validator schema walk"}} }
+			if visits > limit { return Model_Error{kind = .Exceeded, want = {text = "validator schema walk"}} }
 			if fr.node_idx < 0 || int(fr.node_idx) >= len(plan.nodes) { continue }
 			at, _ := unwrap_node(plan, fr.node_idx, false)
 			if at < 0 { continue }
@@ -80,10 +89,10 @@ collect_plan_validators :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction,
 				for i := len(si.fields) - 1; i >= 0; i -= 1 {
 					f := &si.fields[i]
 					if (dir == .Dump && .Write_Only in f.flags) || (dir == .Load && .Read_Only in f.flags) { continue }
-					append(&stack, Frame{kind = .Push_Field, node_idx = f.node, step = f.name, refs = f.named_validators}) or_return
+					append(&stack, Frame{kind = .Push_Field, node_idx = f.node, step = {name = f.name}, refs = f.named_validators}) or_return
 				}
 			case .Slice, .Dynamic, .Array, .Fixed_List, .Map:
-				append(&stack, Frame{kind = .Push_Field, node_idx = tn.child, step = "*"}) or_return
+				append(&stack, Frame{kind = .Push_Field, node_idx = tn.child, step = {wildcard = true}}) or_return
 			}
 		}
 	}
@@ -117,7 +126,7 @@ append_unique_validator_names :: proc(existing: []string, refs: []Named_Validato
 }
 
 @(private)
-push_validator_binding :: proc(steps: []string, refs: []Named_Validator_Ref, out: ^[dynamic]Validator_Binding, a: runtime.Allocator) -> (err: runtime.Allocator_Error) {
+push_validator_binding :: proc(steps: []Binding_Step, refs: []Named_Validator_Ref, out: ^[dynamic]Validator_Binding, a: runtime.Allocator) -> (err: runtime.Allocator_Error) {
 	ptr := format_string_pointer(steps, a) or_return
 	kept := false
 	defer if !kept { delete(ptr, a) }
@@ -136,35 +145,59 @@ push_validator_binding :: proc(steps: []string, refs: []Named_Validator_Ref, out
 }
 
 @(private)
-format_string_pointer :: proc(steps: []string, allocator: runtime.Allocator) -> (res: string, err: runtime.Allocator_Error) {
+format_string_pointer :: proc(steps: []Binding_Step, allocator: runtime.Allocator) -> (res: string, err: runtime.Allocator_Error) {
 	if len(steps) == 0 { return "", nil }
-	buf := make([dynamic]u8, 0, 32, allocator) or_return
-	defer if err != nil { delete(buf) }
+	n := 0
+	for s in steps { n += 1 + (1 if s.wildcard else 2 if s.name == "*" else spell.token_escaped_len(s.name)) }
+	buf := make([]u8, n, allocator) or_return
+	w := 0
 	for s in steps {
-		append(&buf, '/') or_return
-		for c in transmute([]u8)s {
-			switch c {
-			case '~': append(&buf, '~', '0') or_return
-			case '/': append(&buf, '~', '1') or_return
-			case:     append(&buf, c) or_return
-			}
+		buf[w] = '/'; w += 1
+		switch {
+		case s.wildcard:    buf[w] = '*'; w += 1
+		case s.name == "*": buf[w], buf[w + 1] = '~', '2'; w += 2
+		case:               w += spell.token_escape(buf[w:], s.name)
 		}
 	}
-	return string(buf[:]), nil
+	return string(buf), nil
+}
+
+// The `$defs` member a local `$ref` names by `tail`: percent escapes are decoded first, then `~1` and `~0`. A tail that does not
+// decode names itself.
+@(private)
+ref_def_name :: proc(tail: string, scratch: runtime.Allocator) -> string {
+	if strings.index_byte(tail, '%') < 0 && strings.index_byte(tail, '~') < 0 { return tail }
+	hex :: proc "contextless" (c: u8) -> int {
+		switch c {
+		case '0' ..= '9': return int(c - '0')
+		case 'a' ..= 'f': return int(c - 'a') + 10
+		case 'A' ..= 'F': return int(c - 'A') + 10
+		}
+		return -1
+	}
+	buf, err := make([]u8, len(tail) + 1, scratch)
+	if err != nil { return tail }
+	buf[0] = '/'
+	n := 1
+	for i := 0; i < len(tail); i += 1 {
+		c := tail[i]
+		if c == '%' {
+			if i + 2 >= len(tail) || hex(tail[i + 1]) < 0 || hex(tail[i + 2]) < 0 { return tail }
+			c = u8(hex(tail[i + 1]) << 4 | hex(tail[i + 2])); i += 2
+		}
+		buf[n] = c; n += 1
+	}
+	parts, perr := spell.pointer_split(string(buf[:n]), scratch)
+	if perr != .None || len(parts.tokens) != 1 { return tail }
+	return parts.tokens[0]
 }
 
 // ============================================================================
 // Exporting `"x-stury-validators"` into JSON Schema documents and JSON text
 // ============================================================================
 
-@(require_results)
-annotate_schema_document :: proc(m: ^Model($T), schema_doc: ^tape.Document, direction := Direction.Load, allocator := context.allocator) -> (doc: tape.Document, err: Error) {
-	if m == nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
-	return annotate_schema_document_raw(&m.plan, schema_doc, direction, allocator)
-}
-
 @(private)
-annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Document, direction: Direction, allocator: runtime.Allocator) -> (doc: tape.Document, err: Error) {
+annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Document, direction: Direction, allocator: runtime.Allocator, limit: int) -> (doc: tape.Document, err: Error) {
 	if plan == nil || schema_doc == nil || len(schema_doc.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
 	if !plan.has_named_validators {
 		cloned, cerr := tape.clone_document(schema_doc, allocator)
@@ -177,7 +210,7 @@ annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Documen
 	if rerr != nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "root"}} }
 
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
-	annotate_schema_nodes(plan, plan.root, direction, &ov, root_h, mem.dynamic_arena_allocator(&scratch_arena)) or_return
+	annotate_schema_nodes(plan, plan.root, direction, &ov, root_h, mem.dynamic_arena_allocator(&scratch_arena), limit) or_return
 	mat, merr := edit.materialize_subtree(&ov, root_h, allocator = allocator)
 	if merr != nil {
 		if aerr, is_oom := merr.(runtime.Allocator_Error); is_oom { return {}, aerr }
@@ -189,20 +222,20 @@ annotate_schema_document_raw :: proc(plan: ^Type_Plan, schema_doc: ^tape.Documen
 // The JSON Schema document of `m`, with the validators it names, freed by `tape.destroy_document`. The caller spells it
 // in the format it wants.
 @(require_results)
-schema_document :: proc(m: ^Model($T), direction := Direction.Load, allocator := context.allocator) -> (doc: tape.Document, err: Error) {
+schema_document :: proc(m: ^Model($T), direction := Direction.Load, allocator := context.allocator, budget := tape.Budget{}) -> (doc: tape.Document, err: Error) {
 	if m == nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
-	return schema_document_raw(&m.plan, m.judging, direction, allocator)
+	return schema_document_raw(&m.plan, m.judging, direction, allocator, walk_limit(budget))
 }
 
 @(private)
-schema_document_raw :: proc(plan: ^Type_Plan, judging: ^Applied, direction: Direction, allocator: runtime.Allocator) -> (doc: tape.Document, err: Error) {
+schema_document_raw :: proc(plan: ^Type_Plan, judging: ^Applied, direction: Direction, allocator: runtime.Allocator, limit: int) -> (doc: tape.Document, err: Error) {
 	if plan == nil || len(plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "model"}} }
 	desc := describe(plan, direction, allocator, judging) or_return; defer rules.description_destroy(&desc)
 	written, serr := jschema.write_schema(&desc, allocator)
 	if serr.kind != .None { jschema.error_destroy(&serr); return {}, Model_Error{kind = .Unsupported, want = {text = "schema"}} }
 	if !plan.has_named_validators { return written, nil }
 	defer tape.destroy_document(&written)
-	return annotate_schema_document_raw(plan, &written, direction, allocator)
+	return annotate_schema_document_raw(plan, &written, direction, allocator, limit)
 }
 
 @(private)
@@ -231,7 +264,7 @@ schema_resolve_ref_handle :: proc(ov: ^edit.Overlay, root_h, h: edit.Handle, scr
 	if !ok || !strings.has_prefix(ref_str, "#/$defs/") { return h }
 	dh := overlay_child_handle(ov, root_h, "$defs")
 	if dh == edit.NO_HANDLE { return h }
-	th := overlay_child_handle(ov, dh, ref_str[len("#/$defs/"):])
+	th := overlay_child_handle(ov, dh, ref_def_name(ref_str[len("#/$defs/"):], scratch))
 	return th if th != edit.NO_HANDLE else h
 }
 
@@ -280,7 +313,7 @@ overlay_set_validators :: proc(ov: ^edit.Overlay, obj_h: edit.Handle, refs: []Na
 }
 
 @(private)
-annotate_schema_nodes :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, ov: ^edit.Overlay, root_h: edit.Handle, scratch: runtime.Allocator) -> Error {
+annotate_schema_nodes :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, ov: ^edit.Overlay, root_h: edit.Handle, scratch: runtime.Allocator, limit: int) -> Error {
 	Frame :: struct { kind: enum u8 { Enter, Leave_Node }, node_idx: i32, cur_h: edit.Handle }
 	stack := make([dynamic]Frame, 0, 32, scratch) or_return
 	active := make(map[i32]bool, 16, scratch) or_return
@@ -290,7 +323,7 @@ annotate_schema_nodes :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, o
 		fr := pop(&stack)
 		if fr.kind == .Leave_Node { delete_key(&active, fr.node_idx); continue }
 		visits += 1
-		if visits > VALIDATOR_WALK_LIMIT { return Model_Error{kind = .Exceeded, want = {text = "validator schema annotate"}} }
+		if visits > limit { return Model_Error{kind = .Exceeded, want = {text = "validator schema annotate"}} }
 		if fr.node_idx < 0 || fr.cur_h == edit.NO_HANDLE { continue }
 		at, _ := unwrap_node(plan, fr.node_idx, false)
 		if at < 0 { continue }
@@ -327,73 +360,56 @@ annotate_schema_nodes :: proc(plan: ^Type_Plan, root_idx: i32, dir: Direction, o
 // ============================================================================
 
 @(require_results)
-extract_schema_validators :: proc(schema_doc: ^tape.Document, allocator := context.allocator) -> (sv: Schema_Validators, err: Error) {
+extract_schema_validators :: proc(schema_doc: ^tape.Document, allocator := context.allocator, budget := tape.Budget{}) -> (sv: Schema_Validators, err: Error) {
 	if schema_doc == nil || len(schema_doc.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
 	out := make([dynamic]Validator_Binding, allocator)
 	defer if err != nil { free_validator_bindings(out[:], allocator) }
-	extract_schema_nodes(schema_doc, tape.ROOT, &out, allocator, mem.dynamic_arena_allocator(&scratch_arena)) or_return
+	extract_schema_nodes(schema_doc, tape.ROOT, &out, allocator, mem.dynamic_arena_allocator(&scratch_arena), walk_limit(budget)) or_return
 	return {bindings = out[:], allocator = allocator}, nil
 }
 
+// The member `name` of the object at `node`, the last one when it repeats.
 @(private)
-doc_object_find :: proc(doc: ^tape.Document, obj_node: tape.Node_Index, want_key: string, scratch: runtime.Allocator) -> (tape.Node_Index, bool) {
-	if doc == nil || int(obj_node) >= len(doc.nodes) || doc.nodes[obj_node].kind != .Object { return tape.NO_NODE, false }
-	r := tape.Reader{doc = doc}
-	ch, p, cerr := tape.children(r, obj_node, scratch)
-	if cerr != nil || p != .Found { return tape.NO_NODE, false }
-	defer tape.destroy_children(&ch)
-	buf: [128]u8 = ---
-	for {
-		kn, vn, np := tape.next_child(r, &ch, .Last)
-		if np != .Found { break }
-		ktok := doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch)
-		if ks, kok := tape.node_text(doc, ktok, buf[:]); kok {
-			if ks == want_key { return vn, true }
-		} else if kcl, ok2 := clone_token_text(doc, ktok, scratch); ok2 && kcl == want_key { return vn, true }
-	}
-	return tape.NO_NODE, false
+doc_object_find :: proc(doc: ^tape.Document, node: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
+	at, found := tape.member(tape.Reader{doc = doc}, node, name, .Last)
+	return at, found == .Found
 }
 
 @(private)
-Doc_Child :: struct { node: tape.Node_Index, step: tape.Step }
+Doc_Member :: struct { node: tape.Node_Index, name: string }
 
+// The members of the object at `parent` with their names, which `scratch` holds.
 @(private)
-doc_collect_children :: proc(doc: ^tape.Document, parent: tape.Node_Index, out: ^[dynamic]Doc_Child, scratch: runtime.Allocator) -> runtime.Allocator_Error {
+doc_members :: proc(doc: ^tape.Document, parent: tape.Node_Index, out: ^[dynamic]Doc_Member, scratch: runtime.Allocator) -> runtime.Allocator_Error {
 	clear(out)
 	r := tape.Reader{doc = doc}
 	ch, p, cerr := tape.children(r, parent, scratch)
 	if cerr != nil { return cerr }
 	defer tape.destroy_children(&ch)
 	if p != .Found { return nil }
-	is_obj := doc.nodes[parent].kind == .Object
-	for idx := 0; ; idx += 1 {
-		kn, vn, np := tape.next_child(r, &ch, .Last if is_obj else .Default)
+	for {
+		kn, vn, np := tape.next_child(r, &ch, .Last)
 		if np != .Found { break }
-		st: tape.Step = tape.Index(idx)
-		if is_obj {
-			ktok := doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch)
-			kstr, kok := clone_token_text(doc, ktok, scratch)
-			if !kok { return .Out_Of_Memory }
-			st = tape.Name(kstr)
-		}
-		append(out, Doc_Child{node = vn, step = st}) or_return
+		name, ok := clone_token_text(doc, doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch), scratch)
+		if !ok { return .Out_Of_Memory }
+		append(out, Doc_Member{vn, name}) or_return
 	}
 	return nil
 }
 
 @(private)
-extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[dynamic]Validator_Binding, allocator, scratch: runtime.Allocator) -> Error {
-	Frame :: struct { kind: enum u8 { Enter, Push_Step, Pop_Step, Leave_Node }, node: tape.Node_Index, step: string }
-	bad_tag :: proc(steps: []string, want: string, a: runtime.Allocator) -> Error {
+extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[dynamic]Validator_Binding, allocator, scratch: runtime.Allocator, limit: int) -> Error {
+	Frame :: struct { kind: enum u8 { Enter, Push_Step, Pop_Step, Leave_Node }, node: tape.Node_Index, step: Binding_Step }
+	bad_tag :: proc(steps: []Binding_Step, want: string, a: runtime.Allocator) -> Error {
 		ptr, _ := format_string_pointer(steps, a); wt, _ := strings.clone(want, a)
 		return Model_Error{kind = .Bad_Tag, pointer = ptr, want = {text = wt}, owned = len(ptr) > 0 || len(wt) > 0}
 	}
 
 	stack := make([dynamic]Frame, 0, 32, scratch) or_return
-	steps := make([dynamic]string, 0, 16, scratch) or_return
+	steps := make([dynamic]Binding_Step, 0, 16, scratch) or_return
 	active := make(map[tape.Node_Index]bool, 16, scratch) or_return
-	props_buf := make([dynamic]Doc_Child, 0, 16, scratch) or_return
+	props_buf := make([dynamic]Doc_Member, 0, 16, scratch) or_return
 	append(&stack, Frame{kind = .Enter, node = root}) or_return
 
 	for visits := 0; len(stack) > 0; {
@@ -406,13 +422,13 @@ extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[
 			append(&stack, Frame{kind = .Pop_Step}, Frame{kind = .Enter, node = fr.node}) or_return
 		case .Enter:
 			visits += 1
-			if visits > VALIDATOR_WALK_LIMIT { return Model_Error{kind = .Exceeded, want = {text = "validator schema extract"}} }
+			if visits > limit { return Model_Error{kind = .Exceeded, want = {text = "validator schema extract"}} }
 			node := fr.node
 			if node == tape.NO_NODE || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Object || active[node] { continue }
 			map_insert(&active, node, true) or_return
 			append(&stack, Frame{kind = .Leave_Node, node = node}) or_return
 
-			if vnode, has_v := doc_object_find(doc, node, X_STURY_VALIDATORS_KEY, scratch); has_v {
+			if vnode, has_v := doc_object_find(doc, node, X_STURY_VALIDATORS_KEY); has_v {
 				if doc.nodes[vnode].kind != .Array { return bad_tag(steps[:], X_STURY_VALIDATORS_KEY, allocator) }
 				elems, aok := extract_array(rules.Node_Ref{doc, vnode}, scratch)
 				if !aok { return runtime.Allocator_Error.Out_Of_Memory }
@@ -429,7 +445,7 @@ extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[
 				if len(refs) > 0 { push_validator_binding(steps[:], refs, out, allocator) or_return }
 			}
 
-			if all_node, has_all := doc_object_find(doc, node, "allOf", scratch); has_all && doc.nodes[all_node].kind == .Array {
+			if all_node, has_all := doc_object_find(doc, node, "allOf"); has_all && doc.nodes[all_node].kind == .Array {
 				elems, aok := extract_array(rules.Node_Ref{doc, all_node}, scratch)
 				if !aok { return runtime.Allocator_Error.Out_Of_Memory }
 				for i := len(elems) - 1; i >= 0; i -= 1 {
@@ -437,17 +453,17 @@ extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[
 				}
 			}
 			for key in ([2]string{"additionalProperties", "items"}) {
-				if sub, has := doc_object_find(doc, node, key, scratch); has && doc.nodes[sub].kind == .Object {
-					append(&stack, Frame{kind = .Push_Step, node = sub, step = "*"}) or_return
+				if sub, has := doc_object_find(doc, node, key); has && doc.nodes[sub].kind == .Object {
+					append(&stack, Frame{kind = .Push_Step, node = sub, step = {wildcard = true}}) or_return
 				}
 			}
-			if props_node, has_props := doc_object_find(doc, node, "properties", scratch); has_props && doc.nodes[props_node].kind == .Object {
-				doc_collect_children(doc, props_node, &props_buf, scratch) or_return
+			if props_node, has_props := doc_object_find(doc, node, "properties"); has_props && doc.nodes[props_node].kind == .Object {
+				doc_members(doc, props_node, &props_buf, scratch) or_return
 				for i := len(props_buf) - 1; i >= 0; i -= 1 {
-					append(&stack, Frame{kind = .Push_Step, node = props_buf[i].node, step = string(props_buf[i].step.(tape.Name))}) or_return
+					append(&stack, Frame{kind = .Push_Step, node = props_buf[i].node, step = {name = props_buf[i].name}}) or_return
 				}
 			}
-			if ref_node, has_ref := doc_object_find(doc, node, "$ref", scratch); has_ref && doc.nodes[ref_node].kind == .String {
+			if ref_node, has_ref := doc_object_find(doc, node, "$ref"); has_ref && doc.nodes[ref_node].kind == .String {
 				if ref_text, rok := clone_token_text(doc, doc.nodes[ref_node], scratch); rok {
 					if target, tok := resolve_local_def(doc, ref_text, scratch); tok { append(&stack, Frame{kind = .Enter, node = target}) or_return }
 				}
@@ -461,13 +477,13 @@ extract_schema_nodes :: proc(doc: ^tape.Document, root: tape.Node_Index, out: ^[
 resolve_local_def :: proc(doc: ^tape.Document, ref: string, scratch: runtime.Allocator) -> (tape.Node_Index, bool) {
 	key, name := "", ""
 	if strings.has_prefix(ref, "#/$defs/") { key, name = "$defs", ref[len("#/$defs/"):] } else if strings.has_prefix(ref, "#/definitions/") { key, name = "definitions", ref[len("#/definitions/"):] } else { return tape.NO_NODE, false }
-	defs, ok := doc_object_find(doc, tape.ROOT, key, scratch)
+	defs, ok := doc_object_find(doc, tape.ROOT, key)
 	if !ok { return tape.NO_NODE, false }
-	return doc_object_find(doc, defs, name, scratch)
+	return doc_object_find(doc, defs, ref_def_name(name, scratch))
 }
 
 @(require_results)
-register_schema_validators :: proc(reg: ^Registry, $T: typeid, schema_doc: ^tape.Document, tag := "json") -> Error {
+register_schema_validators :: proc(reg: ^Registry, $T: typeid, schema_doc: ^tape.Document, tag := SHARED_TAG) -> Error {
 	if reg == nil || schema_doc == nil || len(schema_doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
 	alloc := reg.loads.allocator if reg.loads.allocator.procedure != nil else context.allocator
 	sv := extract_schema_validators(schema_doc, alloc) or_return; defer schema_validators_destroy(&sv)
@@ -499,7 +515,7 @@ resolve_struct_field_path :: proc(ti: ^runtime.Type_Info, pointer, tag_key: stri
 	for {
 		slash := strings.index_byte(rest, '/')
 		seg, is_last := rest[:slash] if slash >= 0 else rest, slash < 0
-		for next := held_type(cur_ti); next != nil; next = held_type(cur_ti) { cur_ti = next }
+		cur_ti = held_base(cur_ti)
 		base := runtime.type_info_base(cur_ti)
 		if seg == "*" {
 			#partial switch v in base.variant {
@@ -519,7 +535,8 @@ resolve_struct_field_path :: proc(ti: ^runtime.Type_Info, pointer, tag_key: stri
 		for i in 0 ..< int(st.field_count) {
 			fname := st.names[i]
 			if fname == "_" { continue }
-			ft := parse_format_tag(st.tags[i], tag_key)
+			ft, terr := parse_format_tag(st.tags[i], tag_key, scratch)
+			if terr != nil || ft.refused != "" { return nil, "", false }
 			if ft.skip { continue }
 			wire := fname
 			if ft.has_name { wire = ft.name } else if reg != nil && reg.naming.fields != .None {
@@ -541,10 +558,13 @@ validate_schema_validators :: proc(doc: ^tape.Document, sv: ^Schema_Validators, 
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 	from := len(sink.entries) if sink != nil else 0
 	first: Model_Error; oom := false; rep: Report; report_init(&rep, scratch); defer report_destroy(&rep)
-	steps := make([dynamic]tape.Step, 0, 16, scratch)
+	w := Doc_Walk{doc = doc, vr = vr, rep = &rep, sink = sink, first = &first, oom = &oom, allocator = allocator, scratch = scratch}
+	w.steps.allocator, w.stack.allocator, w.kids.allocator = scratch, scratch, scratch
+	reserve(&w.steps, 16); reserve(&w.stack, 32); reserve(&w.kids, 16)
+	defer doc_walk_release(&w)
 	for b in sv.bindings {
-		clear(&steps)
-		run_binding_on_doc(doc, tape.ROOT, b.pointer, b.validators, vr, &steps, &rep, sink, &first, &oom, allocator, scratch)
+		clear(&w.steps)
+		run_binding_on_doc(&w, b.pointer, b.validators)
 		if oom || (sink == nil && first.kind != .None) { break }
 	}
 	if sink != nil { order_sink(sink, from) }
@@ -553,36 +573,95 @@ validate_schema_validators :: proc(doc: ^tape.Document, sv: ^Schema_Validators, 
 }
 
 @(private)
-run_binding_on_doc :: proc(
-	doc: ^tape.Document, root: tape.Node_Index, root_pattern: string, validators: []string, vr: ^Validator_Registry,
-	steps: ^[dynamic]tape.Step, rep: ^Report, sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator, scratch: runtime.Allocator,
-) {
-	Frame :: struct { kind: enum u8 { Enter, Push_Step, Pop_Step }, node: tape.Node_Index, pattern: string, step: tape.Step }
-	stack, serr := make([dynamic]Frame, 0, 32, scratch)
-	children_buf, cerr := make([dynamic]Doc_Child, 0, 16, scratch)
-	if serr != nil || cerr != nil || !push_oom(oom, &stack, Frame{kind = .Enter, node = root, pattern = root_pattern}) { oom^ = true; return }
+Doc_Frame :: struct {
+	kind:       enum u8 { Enter, Push_Step, Pop_Step },
+	node:       tape.Node_Index,
+	pattern:    string,
+	step:       tape.Step,
+	key:        tape.Token, // with `member`, the name of the child, which Push_Step copies
+	member:     bool,
+	owned:      string, // a name copy that the Pop_Step frame frees
+}
 
-	for len(stack) > 0 && !oom^ && !(sink == nil && first.kind != .None) {
-		fr := pop(&stack)
+@(private)
+Doc_Child :: struct { node: tape.Node_Index, key: tape.Token, member: bool }
+
+// The state of one walk of a document by the bindings of a `Schema_Validators`. `stack` holds the frames still to run,
+// so the names it owns are freed at their Pop_Step and at most one copy per open level is alive.
+@(private)
+Doc_Walk :: struct {
+	doc:                ^tape.Document,
+	vr:                 ^Validator_Registry,
+	rep:                ^Report,
+	sink:               ^Sink,
+	first:              ^Model_Error,
+	oom:                ^bool,
+	allocator, scratch: runtime.Allocator,
+	steps:              [dynamic]tape.Step,
+	stack:              [dynamic]Doc_Frame,
+	kids:               [dynamic]Doc_Child,
+}
+
+// Frees the names the pending frames own and empties the stack, which a walk that stopped early leaves full.
+@(private)
+doc_walk_release :: proc(w: ^Doc_Walk) {
+	for fr in w.stack { delete(fr.owned, w.allocator) }
+	clear(&w.stack)
+}
+
+// The member name a pattern segment spells: `~0`, `~1` and `~2` stand for `~`, `/` and `*`. A copy comes from
+// `allocator` and is `owned` by the caller.
+@(private)
+segment_name :: proc(seg: string, allocator: runtime.Allocator) -> (name: string, owned, ok: bool) {
+	if strings.index_byte(seg, '~') < 0 { return seg, false, true }
+	buf, err := make([]u8, len(seg), allocator)
+	if err != nil { return "", false, false }
+	n := 0
+	for i := 0; i < len(seg); i += 1 {
+		c := seg[i]
+		if c == '~' && i + 1 < len(seg) && seg[i + 1] >= '0' && seg[i + 1] <= '2' { c = POINTER_ESCAPES[seg[i + 1] - '0']; i += 1 }
+		buf[n] = c; n += 1
+	}
+	return string(buf[:n]), true, true
+}
+
+@(private)
+run_binding_on_doc :: proc(w: ^Doc_Walk, root_pattern: string, validators: []string) {
+	doc_walk_release(w)
+	if !push_oom(w.oom, &w.stack, Doc_Frame{kind = .Enter, node = tape.ROOT, pattern = root_pattern}) { return }
+	doc, rep, sink, first, oom := w.doc, w.rep, w.sink, w.first, w.oom
+	r := tape.Reader{doc = doc}
+
+	for len(w.stack) > 0 && !oom^ && !(sink == nil && first.kind != .None) {
+		fr := pop(&w.stack)
 		switch fr.kind {
-		case .Pop_Step: if len(steps^) > 0 { pop(steps) }
+		case .Pop_Step:
+			if len(w.steps) > 0 { pop(&w.steps) }
+			delete(fr.owned, w.allocator)
 		case .Push_Step:
-			if !push_oom(oom, steps, fr.step) || !push_oom(oom, &stack, Frame{kind = .Pop_Step}) || !push_oom(oom, &stack, Frame{kind = .Enter, node = fr.node, pattern = fr.pattern}) { return }
+			step, owned := fr.step, fr.owned
+			if fr.member {
+				name, ok := clone_token_text(doc, fr.key, w.allocator)
+				if !ok { oom^ = true; return }
+				step, owned = tape.Name(name), name
+			}
+			if !push_oom(oom, &w.stack, Doc_Frame{kind = .Pop_Step, owned = owned}) { delete(owned, w.allocator); return }
+			if !push_oom(oom, &w.steps, step) || !push_oom(oom, &w.stack, Doc_Frame{kind = .Enter, node = fr.node, pattern = fr.pattern}) { return }
 		case .Enter:
 			node, pattern := fr.node, fr.pattern
 			if node == tape.NO_NODE || int(node) >= len(doc.nodes) { continue }
 			if len(pattern) == 0 {
 				val, at := rules.Value(rules.Node_Ref{doc, node}), doc.nodes[node].lo
 				for vname in validators {
-					nv, found := lookup_named_validator(vr, vname)
+					nv, found := lookup_named_validator(w.vr, vname)
 					if !found {
-						_ = record_failure(sink, first, oom, allocator, .Missing_Validator, at, steps^[:], "", {text = vname})
+						_ = record_failure(sink, first, oom, w.allocator, .Missing_Validator, at, w.steps[:], "", {text = vname})
 						if oom^ || sink == nil { return }
 						continue
 					}
 					report_reset(rep)
 					if nv.vfn != nil { nv.vfn(val, rep, nv.data) } else if nv.fn != nil { nv.fn(any{&val, typeid_of(rules.Value)}, rep, nv.data) }
-					if (rep.failed || rep.oom) && !emit_report(rep, steps^[:], at, nil, sink, first, oom, allocator, scratch) { return }
+					if (rep.failed || rep.oom) && !emit_report(rep, w.steps[:], at, nil, sink, first, oom, w.allocator, w.scratch) { return }
 				}
 				continue
 			}
@@ -592,20 +671,32 @@ run_binding_on_doc :: proc(
 			seg, next_pat := rest[:slash] if slash >= 0 else rest, rest[slash:] if slash >= 0 else ""
 			nk := doc.nodes[node].kind
 			if nk != .Object && nk != .Array { continue }
-			if doc_collect_children(doc, node, &children_buf, scratch) != nil { oom^ = true; return }
 			if seg == "*" {
-				for i := len(children_buf) - 1; i >= 0; i -= 1 {
-					if !push_oom(oom, &stack, Frame{kind = .Push_Step, node = children_buf[i].node, pattern = next_pat, step = children_buf[i].step}) { return }
+				ch, p, cerr := tape.children(r, node, w.scratch)
+				if cerr != nil { oom^ = true; return }
+				if p != .Found { continue }
+				clear(&w.kids)
+				for {
+					kn, vn, np := tape.next_child(r, &ch, .Last if nk == .Object else .Default)
+					if np != .Found { break }
+					child := Doc_Child{node = vn, member = nk == .Object}
+					if child.member { child.key = doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch) }
+					if !push_oom(oom, &w.kids, child) { tape.destroy_children(&ch); return }
+				}
+				tape.destroy_children(&ch)
+				for i := len(w.kids) - 1; i >= 0; i -= 1 {
+					kid := w.kids[i]
+					if !push_oom(oom, &w.stack, Doc_Frame{kind = .Push_Step, node = kid.node, pattern = next_pat, step = tape.Index(i), key = kid.key, member = kid.member}) { return }
 				}
 			} else if nk == .Object {
-				for c in children_buf {
-					if pointer_segment_equals(seg, string(c.step.(tape.Name))) {
-						if !push_oom(oom, &stack, Frame{kind = .Push_Step, node = c.node, pattern = next_pat, step = c.step}) { return }
-						break
-					}
-				}
-			} else if want_idx, iok := strconv.parse_int(seg); iok && want_idx >= 0 && want_idx < len(children_buf) {
-				if !push_oom(oom, &stack, Frame{kind = .Push_Step, node = children_buf[want_idx].node, pattern = next_pat, step = children_buf[want_idx].step}) { return }
+				name, owned, ok := segment_name(seg, w.allocator)
+				if !ok { oom^ = true; return }
+				child, found := tape.member(r, node, name, .Last)
+				if found != .Found { if owned { delete(name, w.allocator) }; continue }
+				if !push_oom(oom, &w.stack, Doc_Frame{kind = .Push_Step, node = child, pattern = next_pat, step = tape.Name(name), owned = name if owned else ""}) { if owned { delete(name, w.allocator) }; return }
+			} else if want_idx, append_end, iok := spell.array_index(seg); iok && !append_end {
+				child, found := tape.element(r, node, want_idx)
+				if found == .Found && !push_oom(oom, &w.stack, Doc_Frame{kind = .Push_Step, node = child, pattern = next_pat, step = tape.Index(want_idx)}) { return }
 			}
 		}
 	}

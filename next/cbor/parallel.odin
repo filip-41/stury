@@ -99,9 +99,6 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		d := (^Typed_Data)(data)
 		C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-			if t.role == .Tag {
-				note_epoch(&h.epoch, h.base, t)
-			}
 			when REFUSE {
 				return typed.refusing_hook(h, s, t, number_in_place)
 			} else {

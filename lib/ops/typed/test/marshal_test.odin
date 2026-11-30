@@ -610,3 +610,35 @@ typed_direct_marshal_and_regressions :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && a == .Out_Of_Memory, "nil/zero alloc sort: %v", aerr)
 	}
 }
+
+// A number unmarshals into a time as seconds since 1970-01-01T00:00:00Z, refused past what a time holds, and the time
+// marshals as RFC 3339.
+@(test)
+typed_number_reads_as_epoch_seconds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Stamp :: struct { at: time.Time }
+	taken := [?]struct { text: string, nsec: i64 } {
+		{`{"at":1363896240}`, 1363896240 * i64(time.Second)},
+		{`{"at":1363896240.5}`, 1363896240 * i64(time.Second) + 500 * i64(time.Millisecond)},
+		{`{"at":-65536}`, -65536 * i64(time.Second)},
+	}
+	for c in taken {
+		v: Stamp
+		err := mock_json_unmarshal(transmute([]u8)c.text, &v)
+		testing.expectf(t, err == nil && v.at._nsec == c.nsec, "%s: %v %v", c.text, err, v.at._nsec)
+	}
+	for text in ([]string{`{"at":1363896240000}`, `{"at":-1e300}`, `{"at":18446744073709551615}`}) {
+		v: Stamp
+		f, ok := mock_json_unmarshal(transmute([]u8)text, &v).(tape.Fault)
+		testing.expectf(t, ok && typed.Typed_Refusal(f.detail) == .Out_Of_Range, "%s: %v", text, f)
+	}
+	v: Stamp
+	testing.expect_value(t, mock_json_unmarshal(transmute([]u8)string(`{"at":1363896240}`), &v), nil)
+	sink := Token_Sink{items = make([dynamic]Token_Rec, 0, 8, context.allocator)}
+	defer destroy_sink(&sink)
+	werr, err := typed.marshal(&v, Stamp, "json", nil, &sink, record_token, context.allocator)
+	testing.expect(t, werr == nil && err == nil)
+	written := false
+	for it in sink.items { written ||= it.kind == .String && it.text == "2013-03-21T20:04:00Z" }
+	testing.expect(t, written)
+}

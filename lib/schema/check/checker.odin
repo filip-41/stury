@@ -259,34 +259,6 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 @(private = "file")
 REGEX_STACK_ROOM :: 2048
 
-@(private = "file")
-Spill_Arena :: struct {
-	stack:    mem.Arena,
-	fallback: runtime.Allocator,
-}
-
-@(private = "file")
-spill_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	sa := (^Spill_Arena)(data)
-	base := uintptr(raw_data(sa.stack.data))
-	inside := old != nil && uintptr(old) >= base && uintptr(old) < base + uintptr(len(sa.stack.data))
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if old != nil && !inside { break }
-		if got, err := mem.arena_allocator_proc(&sa.stack, mode, size, alignment, old, old_size, loc); err != .Out_Of_Memory {
-			return got, err
-		}
-		got, err := runtime.mem_alloc_bytes(size, alignment, sa.fallback, loc)
-		if err == nil && old != nil { copy(got, mem.byte_slice(old, min(old_size, size))) }
-		return got, err
-	case .Free:
-		if inside || old == nil { return nil, nil }
-	case .Free_All:
-		return nil, .Mode_Not_Implemented
-	}
-	return sa.fallback.procedure(sa.fallback.data, mode, size, alignment, old, old_size, loc)
-}
-
 @(private)
 run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
 	if !ready_automaton(h.plan, re, h.scratch) {
@@ -294,9 +266,9 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 		return false, false
 	}
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa := Spill_Arena{fallback = h.scratch}
-	mem.arena_init(&sa.stack, room[:])
-	sc, merr := regex.scratch_make({spill_proc, &sa})
+	sa: regex.Spill_Arena = ---
+	regex.spill_arena_init(&sa, room[:], h.scratch)
+	sc, merr := regex.scratch_make(regex.spill_allocator(&sa))
 	if merr.kind != .None {
 		h.fatal = .No_Memory
 		return false, false
@@ -315,17 +287,16 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: rules.Failures, ok: bool) {
 	sc_ptr: ^regex.Scratch
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa: Spill_Arena = ---
+	sa: regex.Spill_Arena = ---
 	sc: regex.Scratch
 	if l.pattern != nil {
 		if !ready_automaton(h.plan, l.pattern, h.scratch) {
 			h.fatal = .No_Memory
 			return {}, false
 		}
-		sa = {fallback = h.scratch}
-		mem.arena_init(&sa.stack, room[:])
+		regex.spill_arena_init(&sa, room[:], h.scratch)
 		merr: regex.Error
-		sc, merr = regex.scratch_make({spill_proc, &sa})
+		sc, merr = regex.scratch_make(regex.spill_allocator(&sa))
 		if merr.kind != .None {
 			h.fatal = .No_Memory
 			return {}, false
@@ -3106,8 +3077,8 @@ emit_check_error_steps :: proc(
 	} else {
 		arena = sink_ensure(target, h.scratch if buffering else h.allocator)
 	}
-	inst_ptr, ierr := format_pointer(inst_steps, arena)
-	kw_ptr, kerr := format_pointer(kw_steps, arena)
+	inst_ptr, ierr := tape.pointer_of(inst_steps, arena)
+	kw_ptr, kerr := tape.pointer_of(kw_steps, arena)
 	path_cp, perr := clone_steps(inst_steps, arena)
 	kw_cp, kperr := clone_steps(kw_steps, arena)
 	exp_cp, kw_str: string

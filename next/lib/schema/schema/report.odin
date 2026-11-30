@@ -197,7 +197,7 @@ through_ref :: proc(steps: []tape.Step) -> bool {
 // `base`, `#`, `prefix` (an encoded fragment) and `steps` as a JSON Pointer percent-encoded for a URI fragment (RFC 3986), owned by the caller.
 @(private = "file")
 absolute_location :: proc(base, prefix: string, steps: []tape.Step, allocator: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
-	ptr := check.format_pointer(steps, allocator) or_return
+	ptr := tape.pointer_of(steps, allocator) or_return
 	defer delete(ptr, allocator)
 	b := strings.builder_make(0, len(base) + 1 + len(ptr), allocator) or_return
 	hex_digits := "0123456789ABCDEF"

@@ -95,3 +95,28 @@ COMMENTS :: Facts{.Comment, .Comment_Inline, .Comment_Foot}
 
 // Fact spelling for a line comment opened by a single `#` and closed by end-of-line.
 HASH_COMMENT :: u16(1)
+
+// The name and value tokens of attribute fact `f` of `doc`, as its format reads them.
+@(require_results)
+attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token) {
+	if doc.format == nil || doc.format.attribute == nil {
+		return
+	}
+	return doc.format.attribute(doc, f)
+}
+
+// The type of a date a node spells: `.None` for a node that is not one.
+Date_Kind :: enum u8 {
+	None,
+	Datetime,
+}
+
+// Whether date node `at` of `doc` spells a date, through the type its format gives it as a `.Tag`.
+@(require_results)
+date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind {
+	if doc.format == nil || doc.format.fact_name == nil || uint(at) >= uint(len(doc.nodes)) {
+		return .None
+	}
+	_, ok := doc.format.fact_name(doc, at, .Tag)
+	return .Datetime if ok else .None
+}

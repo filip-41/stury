@@ -46,7 +46,7 @@ c1_error_pointer_lifetime_with_and_without_sink :: proc(t: ^testing.T) {
 		}
 	})
 
-	m, cerr := model.compile(&reg, User)
+	m, cerr := model.compile(&reg, User, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -130,7 +130,7 @@ c2_multi_field_before_and_after_hooks_no_double_free :: proc(t: ^testing.T) {
 		_ = model.register(&reg, Multi, name, check_after)
 	}
 
-	m, cerr := model.compile(&reg, Multi)
+	m, cerr := model.compile(&reg, Multi, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -169,7 +169,7 @@ c3_pure_maybe_pointer_and_cstring_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.register(&reg, Ptr_Holder, "p", nil_ptr), nil)
 	testing.expect_value(t, model.register(&reg, Ptr_Holder, "c", non_nil_c), nil)
 
-	m, cerr := model.compile(&reg, Ptr_Holder)
+	m, cerr := model.compile(&reg, Ptr_Holder, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -190,7 +190,7 @@ c4_deep_recursive_struct_and_budget_enforcement :: proc(t: ^testing.T) {
 		set:  model.Fields_Set,
 	}
 
-	m, cerr := model.compile(nil, Node)
+	m, cerr := model.compile(nil, Node, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -271,7 +271,7 @@ c6_float_to_int_default_bounds :: proc(t: ^testing.T) {
 	defer model.destroy(&reg_ok)
 	_ = model.register(&reg_ok, Nums, "si", f64(i64(1) << 50))
 	_ = model.register(&reg_ok, Nums, "ui", f64(9223372036854775808.0))
-	m_ok, err_ok := model.compile(&reg_ok, Nums)
+	m_ok, err_ok := model.compile(&reg_ok, Nums, "json")
 	defer model.destroy(&m_ok)
 	testing.expect_value(t, err_ok, nil)
 	v: Nums
@@ -311,7 +311,7 @@ c7_failed_load_auto_rollback_zero_leaks :: proc(t: ^testing.T) {
 		score: int `model:">=100"`,
 	}
 
-	m, cerr := model.compile(nil, Rich)
+	m, cerr := model.compile(nil, Rich, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -358,7 +358,7 @@ h1_xml_attributes_text_and_grouped_repeated_elements :: proc(t: ^testing.T) {
 	Root_Doc :: struct {
 		r: Root,
 	}
-	m2, c2 := model.compile(nil, Root_Doc)
+	m2, c2 := model.compile(nil, Root_Doc, "json")
 	defer model.destroy(&m2)
 	testing.expect_value(t, c2, nil)
 
@@ -383,7 +383,7 @@ h2_dsv_infer_false_infer_true_string_and_no_header :: proc(t: ^testing.T) {
 		age:    int `model:">=0"`,
 		active: bool,
 	}
-	m, cerr := model.compile(nil, []Person)
+	m, cerr := model.compile(nil, []Person, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -416,7 +416,7 @@ h2_dsv_infer_false_infer_true_string_and_no_header :: proc(t: ^testing.T) {
 		name: string,
 		code: string,
 	}
-	mc, cmc := model.compile(nil, []Code_Row)
+	mc, cmc := model.compile(nil, []Code_Row, "json")
 	defer model.destroy(&mc)
 	testing.expect_value(t, cmc, nil)
 	csv2 := "name,code\nada,12345\n"
@@ -448,7 +448,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	Num_Wrap :: struct {
 		n: Bounded_Num `model:">=0"`,
 	}
-	mn, cmn := model.compile(nil, Num_Wrap)
+	mn, cmn := model.compile(nil, Num_Wrap, "json")
 	defer model.destroy(&mn)
 	testing.expect_value(t, cmn, nil)
 	nw: Num_Wrap
@@ -460,7 +460,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	Ts_Wrap :: struct {
 		ts: time.Time,
 	}
-	mt, cmt := model.compile(nil, Ts_Wrap)
+	mt, cmt := model.compile(nil, Ts_Wrap, "json")
 	defer model.destroy(&mt)
 	testing.expect_value(t, cmt, nil)
 
@@ -475,7 +475,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	testing.expect_value(t, model.load_document(&mt, &tdoc, &t_toml), nil)
 	testing.expect_value(t, t_toml.ts._nsec, t_space.ts._nsec - 50 * i64(time.Second))
 
-	mt_bare, cmtb := model.compile(nil, time.Time)
+	mt_bare, cmtb := model.compile(nil, time.Time, "json")
 	defer model.destroy(&mt_bare)
 	testing.expect_value(t, cmtb, nil)
 	cbor_epoch := [?]u8{0xc1, 0x1a, 0x51, 0x4b, 0x67, 0xb0}
@@ -489,7 +489,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	F32_Wrap :: struct {
 		x: f32,
 	}
-	mf, cmf := model.compile(nil, F32_Wrap)
+	mf, cmf := model.compile(nil, F32_Wrap, "json")
 	defer model.destroy(&mf)
 	testing.expect_value(t, cmf, nil)
 	fw: F32_Wrap
@@ -502,7 +502,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	Dec_Wrap :: struct {
 		d: model.Decimal,
 	}
-	md, cmd := model.compile(nil, Dec_Wrap)
+	md, cmd := model.compile(nil, Dec_Wrap, "json")
 	defer model.destroy(&md)
 	testing.expect_value(t, cmd, nil)
 	dw: Dec_Wrap
@@ -514,7 +514,7 @@ h3_carriers_distinct_alias_time_cbor_toml_f32_decimal_bytes :: proc(t: ^testing.
 	Blob_Wrap :: struct {
 		raw: []u8,
 	}
-	mb, cmb := model.compile(nil, Blob_Wrap)
+	mb, cmb := model.compile(nil, Blob_Wrap, "json")
 	defer model.destroy(&mb)
 	testing.expect_value(t, cmb, nil)
 	orig := Blob_Wrap{raw = {0xFF, 0x00, 0xFE, 0x80, 0x7F}}
@@ -555,7 +555,7 @@ h4_schema_applicators_on_non_struct_kind :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, Even_Port, &frag), runtime.Allocator_Error.None)
 
-	m, cerr := model.compile(&reg, Svc)
+	m, cerr := model.compile(&reg, Svc, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -587,7 +587,7 @@ h5_using_embedded_struct_padding_skip_and_required_tag :: proc(t: ^testing.T) {
 		opt:        Maybe(int) `json:",required"`,
 	}
 
-	m, cerr := model.compile(nil, Derived)
+	m, cerr := model.compile(nil, Derived, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -632,7 +632,7 @@ h6_partial_patch_runs_after_hook_post_merge :: proc(t: ^testing.T) {
 		}
 	})
 
-	m, cerr := model.compile(&reg, Profile)
+	m, cerr := model.compile(&reg, Profile, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -668,7 +668,7 @@ h7_union_tag_missing_key_and_scalar_fallback :: proc(t: ^testing.T) {
 	reg: model.Registry
 	defer model.destroy(&reg)
 	_ = model.register(&reg, model.Union_Rule{type = Tagged, mode = .Tag, tag = "kind"})
-	m1, c1 := model.compile(&reg, Wrap_Tagged)
+	m1, c1 := model.compile(&reg, Wrap_Tagged, "json")
 	defer model.destroy(&m1)
 	testing.expect_value(t, c1, nil)
 
@@ -685,7 +685,7 @@ h7_union_tag_missing_key_and_scalar_fallback :: proc(t: ^testing.T) {
 	Wrap_Scalar :: struct {
 		v: Scalar_U,
 	}
-	m2, c2 := model.compile(nil, Wrap_Scalar)
+	m2, c2 := model.compile(nil, Wrap_Scalar, "json")
 	defer model.destroy(&m2)
 	testing.expect_value(t, c2, nil)
 
@@ -701,7 +701,7 @@ h7_union_tag_missing_key_and_scalar_fallback :: proc(t: ^testing.T) {
 @(test)
 m1_schema_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	m_map, cm := model.compile(nil, map[u32]string)
+	m_map, cm := model.compile(nil, map[u32]string, "json")
 	defer model.destroy(&m_map)
 	testing.expect_value(t, cm, nil)
 	desc_m, dm_err := model.schema(&m_map, .Load)
@@ -720,7 +720,7 @@ m1_schema_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, !r_neg0.valid)
 
 	Empty_Enum :: enum u8 {}
-	m_empty, ce := model.compile(nil, Empty_Enum)
+	m_empty, ce := model.compile(nil, Empty_Enum, "json")
 	defer model.destroy(&m_empty)
 	testing.expect_value(t, ce, nil)
 	desc_e, de_err := model.schema(&m_empty, .Load)
@@ -733,7 +733,7 @@ m1_schema_edge_cases :: proc(t: ^testing.T) {
 		opt: int `json:",omitunset"`,
 		set: model.Fields_Set,
 	}
-	m_omit, co := model.compile(nil, Omit_Struct)
+	m_omit, co := model.compile(nil, Omit_Struct, "json")
 	defer model.destroy(&m_omit)
 	testing.expect_value(t, co, nil)
 	desc_d, dd_err := model.schema(&m_omit, .Dump)
@@ -807,7 +807,7 @@ bug1_judged_failure_with_sink_stops_post_hooks :: proc(t: ^testing.T) {
 	{
 		reg: model.Registry; defer model.destroy(&reg)
 		_ = model.register(&reg, Unique_Box, "nums", after_unique)
-		m, cerr := model.compile(&reg, Unique_Box)
+		m, cerr := model.compile(&reg, Unique_Box, "json")
 		defer model.destroy(&m)
 		testing.expect_value(t, cerr, nil)
 
@@ -841,7 +841,7 @@ bug1_judged_failure_with_sink_stops_post_hooks :: proc(t: ^testing.T) {
 		_ = model.register(&reg, model.Union_Rule{type = Outer_U, mode = .Tag})
 		_ = model.register(&reg, model.Custom(Custom_Target, Schema_Rec){from = c_from, to = c_to})
 
-		m, cerr := model.compile(&reg, W_Outer)
+		m, cerr := model.compile(&reg, W_Outer, "json")
 		defer model.destroy(&m)
 		testing.expect_value(t, cerr, nil)
 
@@ -863,7 +863,7 @@ bug1_judged_failure_with_sink_stops_post_hooks :: proc(t: ^testing.T) {
 		ru: model.Registry; defer model.destroy(&ru)
 		_ = model.register(&ru, model.Union_Rule{type = Dual, mode = .One_Match})
 		_ = model.register(&ru, Wrap_U, "u", after_union)
-		mu, mue := model.compile(&ru, Wrap_U)
+		mu, mue := model.compile(&ru, Wrap_U, "json")
 		defer model.destroy(&mu)
 		testing.expect_value(t, mue, nil)
 		usink: model.Sink; defer model.destroy(&usink)
@@ -913,7 +913,7 @@ bug2_stream_indirect_skips_after_and_numtext_alloc_on_fail :: proc(t: ^testing.T
 	_ = model.register(&reg, S2, "ce", proc(_: Color, _r: ^model.Report) { g_bug2_calls[8] += 1 })
 	_ = model.register(&reg, S2, "m_str", proc(_: Maybe(string), _r: ^model.Report) { g_bug2_calls[9] += 1 })
 
-	m, cerr := model.compile(&reg, S2)
+	m, cerr := model.compile(&reg, S2, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -930,13 +930,13 @@ bug2_stream_indirect_skips_after_and_numtext_alloc_on_fail :: proc(t: ^testing.T
 	g_bug2_ptr = 0
 	rp: model.Registry; defer model.destroy(&rp)
 	_ = model.register(&rp, Ptr_After, "p", proc(v: ^i32, r: ^model.Report) { if v != nil && v^ == 7 { g_bug2_ptr += 1 } })
-	mp, mperr := model.compile(&rp, Ptr_After); defer model.destroy(&mp); testing.expect_value(t, mperr, nil)
+	mp, mperr := model.compile(&rp, Ptr_After, "json"); defer model.destroy(&mp); testing.expect_value(t, mperr, nil)
 	pa: Ptr_After; defer model.free_value(&pa, type_info_of(Ptr_After), context.allocator)
 	testing.expect_value(t, json.load(&mp, transmute([]u8)string(`{"p":7}`), &pa), nil)
 	testing.expect_value(t, g_bug2_ptr, 1)
 
 	Nt_Only :: struct { nt: model.Number_Text `model:">=100"` }
-	mnt, mnterr := model.compile(nil, Nt_Only)
+	mnt, mnterr := model.compile(nil, Nt_Only, "json")
 	defer model.destroy(&mnt)
 	testing.expect_value(t, mnterr, nil)
 
@@ -962,7 +962,7 @@ bug3_bytes_slice_classified_as_text_tag_and_unique_refused :: proc(t: ^testing.T
 	Good_Bytes :: struct {
 		payload: []u8 `model:"len>=4,len<=8,pattern=^AQI"`,
 	}
-	mg, errg := model.compile(nil, Good_Bytes)
+	mg, errg := model.compile(nil, Good_Bytes, "json")
 	defer model.destroy(&mg)
 	testing.expect_value(t, errg, nil)
 
@@ -972,7 +972,7 @@ bug3_bytes_slice_classified_as_text_tag_and_unique_refused :: proc(t: ^testing.T
 	testing.expect(t, len(out.payload) == 3 && out.payload[0] == 1 && out.payload[1] == 2 && out.payload[2] == 3)
 	testing.expect_value(t, model.validate(&mg, &out), nil)
 
-	dumped, derr := json.dump(&mg, &out, {check = true})
+	dumped, derr := dump_json(&mg, &out, {check = true})
 	defer delete(dumped)
 	testing.expect_value(t, derr, nil)
 	testing.expect_value(t, string(dumped), `{"payload":"AQID"}`)
@@ -988,14 +988,14 @@ bug3_bytes_slice_classified_as_text_tag_and_unique_refused :: proc(t: ^testing.T
 	testing.expect(t, verr != nil)
 
 	Fmt_Bytes :: struct { u: []u8 `model:"format=uuid"` }
-	mfb, efb := model.compile(nil, Fmt_Bytes)
+	mfb, efb := model.compile(nil, Fmt_Bytes, "json")
 	defer model.destroy(&mfb)
 	testing.expect_value(t, efb, nil)
 
 	Bad_Unique_Bytes :: struct {
 		payload: []u8 `model:"unique"`,
 	}
-	mb, errb := model.compile(nil, Bad_Unique_Bytes)
+	mb, errb := model.compile(nil, Bad_Unique_Bytes, "json")
 	defer model.destroy(&mb)
 	me, is_me := errb.(model.Model_Error)
 	testing.expect(t, is_me && me.kind == .Bad_Tag)
@@ -1015,7 +1015,7 @@ bug4_f32_single_rounding_and_negative_zero_sign :: proc(t: ^testing.T) {
 		f64v: f64,
 		nt:   model.Number_Text,
 	}
-	m, cerr := model.compile(nil, Rec)
+	m, cerr := model.compile(nil, Rec, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -1047,7 +1047,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 
 	// Cyclic pointer stops cleanly at `tape.DEFAULT_DEPTH` (`Exceeded{kind = .Depth}`) in both `model.dump_document` and `json.dump`.
 	Cycle :: struct { next: ^Cycle `model:"optional"` }
-	mc, cerr := model.compile(nil, Cycle)
+	mc, cerr := model.compile(nil, Cycle, "json")
 	defer model.destroy(&mc)
 	testing.expect_value(t, cerr, nil)
 	cyc: Cycle
@@ -1056,7 +1056,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	te1, is_te1 := cderr.(tape.Error)
 	exc1, is_exc1 := te1.(tape.Exceeded)
 	testing.expect(t, is_te1 && is_exc1 && exc1.kind == .Depth)
-	_, jderr := json.dump(&mc, &cyc)
+	_, jderr := dump_json(&mc, &cyc)
 	te2, is_te2 := jderr.(tape.Error)
 	exc2, is_exc2 := te2.(tape.Exceeded)
 	testing.expect(t, is_te2 && is_exc2 && exc2.kind == .Depth)
@@ -1071,7 +1071,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 		items: []Child_Cap `model:"optional"`,
 		nan_c: Child_Nan `model:"optional"`,
 	}
-	mp, mperr := model.compile(nil, Parent)
+	mp, mperr := model.compile(nil, Parent, "json")
 	defer model.destroy(&mp)
 	testing.expect_value(t, mperr, nil)
 
@@ -1082,7 +1082,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	doc1, de1 := model.dump_document(&mp, &p1, {}, &s1)
 	defer tape.destroy(&doc1)
 	testing.expect(t, de1 != nil && len(s1.entries) == 1 && s1.entries[0].kind == .Duplicate_Key && s1.entries[0].pointer == "/child/k")
-	j1, je1 := json.dump(&mp, &p1, {}, {}, &s2)
+	j1, je1 := dump_json(&mp, &p1, {}, {}, &s2)
 	defer delete(j1)
 	me1, _ := de1.(model.Model_Error); me2, _ := je1.(model.Model_Error)
 	testing.expect(t, je1 != nil && me1.pointer == "/child/k" && me2.pointer == "/child/k")
@@ -1092,7 +1092,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	p2 := Parent{items = []Child_Cap{{k = 1}, {k = 2, extra = ex}}}
 	s3, s4: model.Sink; defer model.destroy(&s3); defer model.destroy(&s4)
 	_, _ = model.dump_document(&mp, &p2, {}, &s3)
-	j2, je2 := json.dump(&mp, &p2, {}, {}, &s4)
+	j2, je2 := dump_json(&mp, &p2, {}, {}, &s4)
 	defer delete(j2)
 	me3, _ := je2.(model.Model_Error)
 	testing.expect(t, je2 != nil && me3.pointer == "/items/1/k")
@@ -1105,7 +1105,7 @@ bug5_dump_cycle_depth_sink_and_nested_capture_pointer :: proc(t: ^testing.T) {
 	_, de5 := model.dump_document(&mp, &p3, {}, &s5)
 	testing.expect(t, de5 != nil && len(s5.entries) == 1 && s5.entries[0].kind == .Non_Finite && s5.entries[0].pointer == "/nan_c/f")
 	p4 := Parent{nan_c = {f = math.inf_f64(1)}}
-	_, je6 := json.dump(&mp, &p4, {}, {}, &s6)
+	_, je6 := dump_json(&mp, &p4, {}, {}, &s6)
 	me6, is_me6 := je6.(model.Model_Error)
 	testing.expect(t, is_me6 && me6.kind == .Non_Finite)
 	testing.expect(t, len(s6.entries) == 1 && s6.entries[0].kind == .Non_Finite && s6.entries[0].pointer == "/nan_c/f")
@@ -1122,7 +1122,7 @@ bug6_edge_parity_dsv_map_empty_enum_oom :: proc(t: ^testing.T) {
 		age:   i32,
 		extra: map[string]string `json:",unknown"`,
 	}
-	mc, emc := model.compile(nil, []Dsv_Cap)
+	mc, emc := model.compile(nil, []Dsv_Cap, "json")
 	defer model.destroy(&mc)
 	testing.expect_value(t, emc, nil)
 	d1, db1 := dsv.build(transmute([]u8)string("ada,36,bonus1,bonus2\n"), .Csv, {format = tape.Dsv_Options{no_header = true}})
@@ -1137,7 +1137,7 @@ bug6_edge_parity_dsv_map_empty_enum_oom :: proc(t: ^testing.T) {
 	Dsv_Forbid :: struct { ro: i32 `model:"read_only"`, name: string, age: i32 }
 	reg: model.Registry; defer model.destroy(&reg)
 	_ = model.register(&reg, Dsv_Forbid, model.Extra.Forbid)
-	mf, emf := model.compile(&reg, []Dsv_Forbid)
+	mf, emf := model.compile(&reg, []Dsv_Forbid, "json")
 	defer model.destroy(&mf)
 	testing.expect_value(t, emf, nil)
 	d2, _ := dsv.build(transmute([]u8)string("ada,36\n"), .Csv, {format = tape.Dsv_Options{no_header = true}})
@@ -1155,7 +1155,7 @@ bug6_edge_parity_dsv_map_empty_enum_oom :: proc(t: ^testing.T) {
 
 	// (6b) Map `min_members`/`max_members` with invalid keys (`sink != nil`) parity across `json.load` and `model.load_document`.
 	Map_Hold :: struct { m: map[i32]i32 `model:"len>=2,len<=2"` }
-	mm, emm := model.compile(nil, Map_Hold)
+	mm, emm := model.compile(nil, Map_Hold, "json")
 	defer model.destroy(&mm)
 	testing.expect_value(t, emm, nil)
 	for raw in ([]string{`{"m":{"bad":1,"1":2}}`, `{"m":{"1":2,"bad":3}}`, `{"m":{"bad":1,"1":2,"3":4}}`}) {
@@ -1179,12 +1179,12 @@ bug6_edge_parity_dsv_map_empty_enum_oom :: proc(t: ^testing.T) {
 		arr: [3]i32        `json:",omitempty"`,
 		k:   i32,
 	}
-	mo, emo := model.compile(nil, Omit_Val)
+	mo, emo := model.compile(nil, Omit_Val, "json")
 	defer model.destroy(&mo)
 	testing.expect_value(t, emo, nil)
 	for zdec in ([]model.Decimal{{}, {text = "0"}, {text = "-0.00"}}) {
 		val := Omit_Val{dec = zdec, k = 7}
-		jout, jerr := json.dump(&mo, &val); defer delete(jout)
+		jout, jerr := dump_json(&mo, &val); defer delete(jout)
 		mout, merr := model.dump(&mo, &val, write_json_default); defer delete(mout)
 		testing.expect_value(t, jerr, nil)
 		testing.expect_value(t, merr, nil)
@@ -1192,14 +1192,14 @@ bug6_edge_parity_dsv_map_empty_enum_oom :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(mout), `{"k":7}`)
 	}
 	non_empty := Omit_Val{bs = {.A}, dec = {text = "1.5"}, arr = {0, 2, 0}, k = 7}
-	jne, _ := json.dump(&mo, &non_empty); defer delete(jne)
+	jne, _ := dump_json(&mo, &non_empty); defer delete(jne)
 	testing.expect_value(t, string(jne), `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"k":7}`)
 
 	// (6d) Large non-contiguous `Enum` map key uses exact enumeration instead of `[lo, hi]` range.
 	Big_Enum :: enum u64 { HighA = u64(1) << 60, HighB = (u64(1) << 60) + 100 }
 	reg_e: model.Registry; defer model.destroy(&reg_e)
 	_ = model.register(&reg_e, model.Enum_Rule{type = Big_Enum, by_number = true})
-	mbig, embig := model.compile(&reg_e, map[Big_Enum]i32)
+	mbig, embig := model.compile(&reg_e, map[Big_Enum]i32, "json")
 	defer model.destroy(&mbig)
 	testing.expect_value(t, embig, nil)
 	desc, derr := model.schema(&mbig, .Load); defer rules.description_destroy(&desc)
@@ -1255,7 +1255,7 @@ bug7_walk_fail_silent_aborts_emit_without_phantom_too_few :: proc(t: ^testing.T)
 
 	reg1: model.Registry; defer model.destroy(&reg1)
 	testing.expect_value(t, model.register(&reg1, Raw_Wrap, &d), runtime.Allocator_Error.None)
-	mr, mrc := model.compile(&reg1, Raw_Wrap); defer model.destroy(&mr)
+	mr, mrc := model.compile(&reg1, Raw_Wrap, "json"); defer model.destroy(&mr)
 	testing.expect_value(t, mrc, nil)
 	rsink: model.Sink; defer model.destroy(&rsink)
 	rv := Raw_Wrap{items = []typed.Raw{typed.Raw("1"), typed.Raw("2")}}
@@ -1264,7 +1264,7 @@ bug7_walk_fail_silent_aborts_emit_without_phantom_too_few :: proc(t: ^testing.T)
 
 	reg2: model.Registry; defer model.destroy(&reg2)
 	testing.expect_value(t, model.register(&reg2, Nan_Wrap, &d), runtime.Allocator_Error.None)
-	mn, mnc := model.compile(&reg2, Nan_Wrap); defer model.destroy(&mn)
+	mn, mnc := model.compile(&reg2, Nan_Wrap, "json"); defer model.destroy(&mn)
 	testing.expect_value(t, mnc, nil)
 	nsink: model.Sink; defer model.destroy(&nsink)
 	nv := Nan_Wrap{items = []f64{math.nan_f64(), 1.0}}
@@ -1286,7 +1286,7 @@ bug8_stream_out_of_order_nested_struct_step_pointer :: proc(t: ^testing.T) {
 		b: i32   `model:"optional"`,
 		s: []i32 `model:"optional"`,
 	}
-	m, cerr := model.compile(nil, Outer); defer model.destroy(&m)
+	m, cerr := model.compile(nil, Outer, "json"); defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
 	for policy in ([]tape.Duplicates{.Refuse, .Last}) {

@@ -342,3 +342,17 @@ dups_validation_rules :: proc(t: ^testing.T) {
 		testing.expectf(t, tape.path_dups(&ahead, opts) == want_ahead, "path ahead %v", d)
 	}
 }
+
+// A path's pointer escapes `~` and `/` in names and spells indexes in decimal, and the root's is empty.
+@(test)
+a_paths_pointer_escapes_its_names :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	steps := [?]tape.Step{tape.Name("a/b"), tape.Name("~"), tape.Index(12), tape.Name("")}
+	ptr, err := tape.pointer_of(steps[:], context.allocator)
+	defer delete(ptr)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, ptr, "/a~1b/~0/12/")
+	root, rerr := tape.pointer_of(nil, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	testing.expect_value(t, root, "")
+}

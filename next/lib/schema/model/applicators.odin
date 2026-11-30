@@ -11,6 +11,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
+import jschema "stury:lib/schema/schema"
 
 @(private)
 Schema_Of :: struct { type: typeid, fragment: rules.Description }
@@ -30,6 +31,28 @@ register_schema :: proc(reg: ^Registry, T: typeid, fragment: ^rules.Description)
 	x.fragment.root = graft(&x.fragment, fragment, true) or_return
 	_, err := append(&reg.schemas, x)
 	return err
+}
+
+// Adds the schema whose document `tokens` spell, as `write_odin` emits it, to the rules of `T`. The schema is read as
+// Draft 2020-12, its formats asserting under `format_assert`.
+register_fragment :: proc(reg: ^Registry, T: typeid, tokens: []Fragment_Token, format_assert := false, allocator := context.allocator) -> Error {
+	tt: write.Token_Tape
+	write.token_tape_start(&tt, false, 0, allocator) or_return
+	defer write.token_tape_drop(&tt)
+	for t in tokens { write.token_tape_take(&tt, t.kind, t.text) or_return }
+	if !write.token_tape_done(&tt) { return Model_Error{kind = .Bad_Option, want = {text = "fragment"}} }
+	doc := write.token_tape_document(&tt) or_return
+	c, serr := jschema.compile_document(&doc, opts = {format_assert = format_assert, draft = .D2020_12}, allocator = allocator)
+	if serr.kind != .None {
+		defer jschema.error_destroy(&serr)
+		if serr.kind == .No_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		kind: Error_Kind = .Unsupported if serr.kind == .Unsupported else .Bad_Option if serr.kind == .Bad_Option else .Check_Failed
+		ptr, op, wt := alloc_error_strings(allocator, serr.path, serr.keyword, serr.message) or_return
+		return Model_Error{kind = kind, at = serr.at, pointer = ptr, operand = op, want = {text = wt}, owned = true}
+	}
+	defer jschema.destroy(c)
+	register_schema(reg, T, c.description) or_return
+	return nil
 }
 
 @(private)
@@ -133,7 +156,7 @@ graft :: proc(into, from: ^rules.Description, own: bool) -> (root: rules.Node_In
 		append(&into.arrays, x) or_return
 	}
 	for o in from.objects {
-		x := rules.Object{additional = at(o.additional, nb), keys = at(o.keys, nb)}
+		x := o; x.additional, x.keys, x.members, x.patterns, x.dependents = at(o.additional, nb), at(o.keys, nb), nil, nil, nil
 		if len(o.members) > 0 {
 			x.members = make([]rules.Member, len(o.members), a) or_return
 			for m, i in o.members { x.members[i] = m; x.members[i].name = tcopy(m.name, own, a) or_return; x.members[i].node = at(m.node, nb); x.members[i].rules = rcopy(m.rules, own, a) or_return }
@@ -159,7 +182,7 @@ graft :: proc(into, from: ^rules.Description, own: bool) -> (root: rules.Node_In
 }
 
 @(private)
-Applied :: struct { schemas: []Schema_Of, unions: []typeid, judged: [dynamic]^Judged, kept: mem.Dynamic_Arena, kept_ready: bool, allocator: runtime.Allocator }
+Applied :: struct { schemas: []Schema_Of, unions: []typeid, judged: map[Judged_Key]^Judged, kept: mem.Dynamic_Arena, kept_ready: bool, allocator: runtime.Allocator }
 @(private)
 Judged :: struct { type: typeid, unique: bool, plan: check.Plan }
 @(private)
@@ -174,7 +197,8 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 	if len(keys) == 0 { return nil, nil }
 
 	j = new(Applied, allocator) or_return
-	j.allocator, j.judged.allocator, j.kept_ready = allocator, allocator, true
+	j.allocator, j.kept_ready = allocator, true
+	j.judged = make(map[Judged_Key]^Judged, len(keys), allocator) or_return
 	mem.dynamic_arena_init(&j.kept, allocator, allocator)
 	kept_alloc := mem.dynamic_arena_allocator(&j.kept)
 	defer if err != nil { judging_destroy(j); j = nil }
@@ -191,7 +215,7 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 	for k in keys {
 		if perr := pattern_beside_extra(j, plan, k.type, scratch); perr.kind != .None { return j, perr }
 		x := new(Judged, allocator) or_return
-		append(&j.judged, x) or_return
+		if _, merr := map_insert(&j.judged, Judged_Key{k.type, k.unique}, x); merr != nil { free(x, allocator); return j, merr }
 		x.type, x.unique = k.type, k.unique
 		d: rules.Description
 		init_desc(&d, scratch) or_return
@@ -201,6 +225,7 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 		x.plan = cp
 	}
 	for &tn in plan.nodes { if tn.type != nil { tn.judged = judged_of(j, tn.type, tn.has_unique) != nil || judged_of(j, tn.type, false) != nil } }
+	for &si in plan.structs { for &sf in si.stream_fields { if sf.node >= 0 && plan.nodes[sf.node].judged { sf.flags -= {.Plain_Leaf} } } }
 	return j, nil
 }
 
@@ -292,15 +317,15 @@ fragments_of :: proc(j: ^Applied, d: ^rules.Description, type: typeid) -> (roots
 
 @(private)
 judged_of :: proc(j: ^Applied, type: typeid, unique: bool) -> ^Judged {
-	if j != nil { for x in j.judged { if x.type == type && x.unique == unique { return x } } }
-	return nil
+	if j == nil { return nil }
+	return j.judged[{type, unique}]
 }
 
 @(private)
 judging_destroy :: proc(j: ^Applied) {
 	if j == nil { return }
 	a := j.allocator
-	for x in j.judged { check.plan_destroy(&x.plan); free(x, a) }
+	for _, x in j.judged { check.plan_destroy(&x.plan); free(x, a) }
 	delete(j.judged); delete(j.schemas, a); delete(j.unions, a)
 	if j.kept_ready { mem.dynamic_arena_destroy(&j.kept) }
 	free(j, a)
@@ -309,18 +334,7 @@ judging_destroy :: proc(j: ^Applied) {
 @(private)
 run_judged_on_doc :: proc(j: ^Judged, doc: ^tape.Document, node: tape.Node_Index, dups: tape.Duplicates, budget: tape.Budget, prefix_steps: []tape.Step, sink: ^Sink, first: ^Model_Error, oom: ^bool, exceeded: ^tape.Exceeded, allocator, scratch: runtime.Allocator, silent := false, secret := false) -> bool {
 	if j == nil || doc == nil || int(node) >= len(doc.nodes) { return true }
-	sub_doc: tape.Document; tt: write.Token_Tape; used_tape := false
-	defer if used_tape { write.token_tape_drop(&tt) }
-	if node == 0 { sub_doc = doc^ } else if len(doc.counts) == 0 && doc.ext == nil && len(doc.facts) == 0 {
-		n := doc.nodes[node]; sub_doc = doc^; sub_doc.nodes = doc.nodes[node : node + tape.Node_Index(u32(1) if n.kind <= .Plain else n.n)]
-	} else {
-		if write.token_tape_start(&tt, false, 0, scratch) != nil { oom^ = true; return false }
-		used_tape = true
-		if write.tokens_of(doc, node, &tt, write.token_tape_take, scratch) != nil { oom^ = true; return false }
-		td, terr := write.token_tape_document(&tt); if terr != nil { oom^ = true; return false }
-		sub_doc = td
-	}
-	return run_judged_on_subdoc(j, &sub_doc, dups, budget, prefix_steps, sink, first, oom, exceeded, allocator, scratch, silent, secret)
+	return run_check_plan(&j.plan, doc, dups, budget, prefix_steps, sink, first, oom, exceeded, nil, allocator, scratch, .Wrong_Kind, silent, secret, node)
 }
 
 @(private)
@@ -347,14 +361,14 @@ run_judged_on_subdoc :: proc(j: ^Judged, sub_doc: ^tape.Document, dups: tape.Dup
 run_check_plan :: proc(
 	plan: ^check.Plan, sub_doc: ^tape.Document, dups: tape.Duplicates, budget: tape.Budget, prefix_steps: []tape.Step,
 	sink: ^Sink, first: ^Model_Error, oom: ^bool, exceeded: ^tape.Exceeded, walk_err_out: ^tape.Error,
-	allocator, scratch: runtime.Allocator, fallback_kind: Error_Kind, silent := false, secret := false,
+	allocator, scratch: runtime.Allocator, fallback_kind: Error_Kind, silent := false, secret := false, node := tape.ROOT,
 ) -> bool {
 	chk_sink: check.Sink
 	use_sink := sink != nil && !silent
 	if use_sink { check.sink_init(&chk_sink, scratch) }
 	defer check.sink_destroy(&chk_sink)
 
-	res := check.check_document(sub_doc, plan, {dups = dups, budget = budget, scratch = scratch}, &chk_sink if use_sink else nil, scratch)
+	res := check.check_document_node(sub_doc, node, plan, {dups = dups, budget = budget, scratch = scratch}, &chk_sink if use_sink else nil, scratch)
 	defer check.result_destroy(&res)
 	if res.valid { return true }
 	if res.err.walk_err != nil {

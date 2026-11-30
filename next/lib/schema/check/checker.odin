@@ -57,7 +57,7 @@ Frame_Flag :: enum u8 {
 @(private)
 Frame_Flags :: bit_set[Frame_Flag;u16]
 
-#assert(size_of(Frame) == 88)
+#assert(size_of(rawptr) != 8 || size_of(Frame) == 88)
 
 // Frames the close and key fast paths leave to the cold paths. `Wide` is set with `seen_wide`.
 @(private)
@@ -259,34 +259,6 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 @(private = "file")
 REGEX_STACK_ROOM :: 2048
 
-@(private = "file")
-Spill_Arena :: struct {
-	stack:    mem.Arena,
-	fallback: runtime.Allocator,
-}
-
-@(private = "file")
-spill_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	sa := (^Spill_Arena)(data)
-	base := uintptr(raw_data(sa.stack.data))
-	inside := old != nil && uintptr(old) >= base && uintptr(old) < base + uintptr(len(sa.stack.data))
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if old != nil && !inside { break }
-		if got, err := mem.arena_allocator_proc(&sa.stack, mode, size, alignment, old, old_size, loc); err != .Out_Of_Memory {
-			return got, err
-		}
-		got, err := runtime.mem_alloc_bytes(size, alignment, sa.fallback, loc)
-		if err == nil && old != nil { copy(got, mem.byte_slice(old, min(old_size, size))) }
-		return got, err
-	case .Free:
-		if inside || old == nil { return nil, nil }
-	case .Free_All:
-		return nil, .Mode_Not_Implemented
-	}
-	return sa.fallback.procedure(sa.fallback.data, mode, size, alignment, old, old_size, loc)
-}
-
 @(private)
 run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
 	if !ready_automaton(h.plan, re, h.scratch) {
@@ -294,9 +266,9 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 		return false, false
 	}
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa := Spill_Arena{fallback = h.scratch}
-	mem.arena_init(&sa.stack, room[:])
-	sc, merr := regex.scratch_make({spill_proc, &sa})
+	sa: regex.Spill_Arena = ---
+	regex.spill_arena_init(&sa, room[:], h.scratch)
+	sc, merr := regex.scratch_make(regex.spill_allocator(&sa))
 	if merr.kind != .None {
 		h.fatal = .No_Memory
 		return false, false
@@ -315,17 +287,16 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: rules.Failures, ok: bool) {
 	sc_ptr: ^regex.Scratch
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa: Spill_Arena = ---
+	sa: regex.Spill_Arena = ---
 	sc: regex.Scratch
 	if l.pattern != nil {
 		if !ready_automaton(h.plan, l.pattern, h.scratch) {
 			h.fatal = .No_Memory
 			return {}, false
 		}
-		sa = {fallback = h.scratch}
-		mem.arena_init(&sa.stack, room[:])
+		regex.spill_arena_init(&sa, room[:], h.scratch)
 		merr: regex.Error
-		sc, merr = regex.scratch_make({spill_proc, &sa})
+		sc, merr = regex.scratch_make(regex.spill_allocator(&sa))
 		if merr.kind != .None {
 			h.fatal = .No_Memory
 			return {}, false
@@ -1046,16 +1017,9 @@ open_choice_held_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: ho
 @(private = "file", cold)
 open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, l: ^rules.Leaf, is_obj, is_choice: bool) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
 	context = h.ctx^
-	want := rules.Kind.Object if is_obj else rules.Kind.Array
-	kind := Error_Kind.Wrong_Kind if want not_in l.kinds else Error_Kind.Not_A_Member
-	kw := keyword_of_kind(kind, l, is_obj)
-	exp := rules.operand_text(l, kind, is_obj, h.scratch) if kind == .Wrong_Kind else ""
-	defer if len(exp) > 0 {
-		delete(exp, h.scratch)
-	}
 	if !is_choice || (h.sink != nil && !h.quiet) {
 		err_owner, alt_site := resolve_err_owner(h, r, s.b, is_choice)
-		emit_or_first(h, kind, t.lo, kw, exp, err_owner, alt_site = alt_site)
+		emit_leaf_failures(h, l, rules.judge_container(l, .Object if is_obj else .Array), t.lo, err_owner, is_obj, alt_site)
 		if !is_choice { h.failed = true }
 	}
 	if is_choice {
@@ -1637,7 +1601,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				}
 			} else if !h.is_binary && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 {
 				is_int = true
-				if !(l.minimum.set || l.maximum.set || l.multiple_of != nil || l.has_enum) { return fails }
+				if !(l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum) { return fails }
 				if ((t.spelling >> 4) & 31) <= 18 && len(num_text) > 0 {
 					p := raw_data(num_text)
 					neg := p[0] == '-'
@@ -1659,7 +1623,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				}
 			} else if (t.spelling != 0 || h.is_binary) && h.format != nil && h.format.number != nil {
 				num := h.format.number(h.src, tape.Node(t))
-				need_text := l.minimum.set || l.maximum.set || l.multiple_of != nil || l.has_enum
+				need_text := l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum
 				switch num.kind {
 				case .Int:
 					small, is_int = i64(num.bits), true
@@ -1717,13 +1681,13 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				fv := transmute(f64)num.bits
 				if l.minimum.set && !(num.kind == .Float && math.is_inf(fv, 1)) { fails += {.Below_Minimum} }
 				if l.maximum.set && !(num.kind == .Float && math.is_inf(fv, -1)) { fails += {.Above_Maximum} }
-				if l.multiple_of != nil { fails += {.Not_Multiple} }
+				if l.multiple_of.set { fails += {.Not_Multiple} }
 				if l.has_enum { fails += {.Not_A_Member} }
 				return fails
 			}
 			if unspellable {
 				if !want_num { fails += {.Wrong_Kind} }
-				if l.minimum.set || l.maximum.set || l.multiple_of != nil || l.has_enum {
+				if l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum {
 					h.fatal = .Unsupported
 				}
 				return fails
@@ -3113,8 +3077,8 @@ emit_check_error_steps :: proc(
 	} else {
 		arena = sink_ensure(target, h.scratch if buffering else h.allocator)
 	}
-	inst_ptr, ierr := format_pointer(inst_steps, arena)
-	kw_ptr, kerr := format_pointer(kw_steps, arena)
+	inst_ptr, ierr := tape.pointer_of(inst_steps, arena)
+	kw_ptr, kerr := tape.pointer_of(kw_steps, arena)
 	path_cp, perr := clone_steps(inst_steps, arena)
 	kw_cp, kperr := clone_steps(kw_steps, arena)
 	exp_cp, kw_str: string

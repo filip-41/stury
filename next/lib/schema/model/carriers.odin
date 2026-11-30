@@ -1,5 +1,5 @@
-// Built-in carriers (`time.Time`, `uuid.Identifier`, `Email`, `Base64`, `Hex`, `Decimal`, `Number_Text`)
-// and user-defined `Custom(T, C)` carriers operating natively without serialize-reparse.
+// Built-in carriers (`time.Time`, `uuid.Identifier`, `Email`, `Base64`, `Hex`, `Decimal`), `Number_Text` which is matched
+// apart from them, and user-defined `Custom(T, C)` carriers operating natively without serialize-reparse.
 package model
 
 import "base:intrinsics"
@@ -22,21 +22,33 @@ Decimal :: distinct Number_Text
 @(private)
 Carrier :: struct { type: typeid, tag: string, subject: Value_Kinds, kinds: rules.Kinds, encoding: string }
 
-@(private, rodata)
-CARRIERS := [?]Carrier{
-	{time.Time, `format=date-time,pattern=^(?![0-9]{4}-)|^(?:16(?:7[89]|[89][0-9])|1[7-9][0-9]{2}|2[01][0-9]{2}|22(?:[0-5][0-9]|6[01]))-`, {.Text}, {.String}, ""},
+// Canonical padded base64 text.
+@(private)
+BASE64_PATTERN :: `^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$`
+
+// In `Type_Kind` order from `.Time` to `.Decimal`. The time pattern is the years `time.Time` reaches, 1677 to 2262: an
+// offset moves the instant but never across a year the range touches at its ends, and `decode_time` judges the instant.
+@(private)
+CARRIERS :: [?]Carrier{
+	{time.Time, `format=date-time,pattern=^(?![0-9]{4}-)|^(?:167[7-9]|16[89][0-9]|1[7-9][0-9]{2}|2[01][0-9]{2}|22[0-5][0-9]|226[0-2])-`, {.Text}, {.String}, ""},
 	{uuid.Identifier, "format=uuid", {.Text}, {.String}, ""},
 	{Email, "format=email", {.Text}, {.String}, ""},
-	{Base64, `pattern=^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$`, {.Text}, {.String}, "base64"},
+	{Base64, "pattern=" + BASE64_PATTERN, {.Text}, {.String}, "base64"},
 	{Hex, `pattern=^(?:[0-9a-fA-F]{2})*$`, {.Text}, {.String}, "base16"},
 	{Decimal, `pattern=^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`, {.Text, .Float}, {.Number, .String}, ""},
 }
 
+#assert(len(CARRIERS) == int(Type_Kind.Decimal) - int(Type_Kind.Time) + 1)
+#assert(CARRIERS[0].type == time.Time && CARRIERS[int(Type_Kind.Uuid) - int(Type_Kind.Time)].type == uuid.Identifier)
+#assert(CARRIERS[int(Type_Kind.Email) - int(Type_Kind.Time)].type == Email && CARRIERS[int(Type_Kind.Base64) - int(Type_Kind.Time)].type == Base64)
+#assert(CARRIERS[int(Type_Kind.Hex) - int(Type_Kind.Time)].type == Hex && CARRIERS[int(Type_Kind.Decimal) - int(Type_Kind.Time)].type == Decimal)
+
 // Walks `ti` and any `distinct` wrappers to identify a built-in carrier or special type.
 @(private)
 builtin_carrier_kind :: proc(ti: ^runtime.Type_Info) -> Type_Kind {
+	carriers := CARRIERS
 	for cur := ti; cur != nil; {
-		for c, idx in CARRIERS { if cur.id == c.type { return Type_Kind(int(Type_Kind.Time) + idx) } }
+		for c, idx in carriers { if cur.id == c.type { return Type_Kind(int(Type_Kind.Time) + idx) } }
 		switch cur.id {
 		case Number_Text: return .Number_Text
 		case typed.Raw:   return .Raw
@@ -66,17 +78,30 @@ carried :: proc(reg: ^Registry, T: typeid) -> typeid {
 	return T
 }
 
+// The built-in carrier `T` is, through `distinct` wrappers.
 @(private)
-carrier_of :: proc(T: typeid) -> (Carrier, bool) {
-	if T == nil { return {}, false }
-	ti := type_info_of(T)
-	for cur := ti; cur != nil; {
-		for c in CARRIERS { if c.type == cur.id { return c, true } }
-		named, ok := cur.variant.(^runtime.Type_Info_Named); if !ok { break }
-		cur = named.base
+carrier_of :: proc(T: typeid) -> (c: Carrier, ok: bool) {
+	if T == nil { return }
+	kind := builtin_carrier_kind(type_info_of(T))
+	if kind < .Time || kind > .Decimal { return }
+	carriers := CARRIERS
+	return carriers[int(kind) - int(Type_Kind.Time)], true
+}
+
+// The refusal of a custom whose carrier leads back to its own type, through other customs.
+@(private)
+custom_cycle :: proc(reg: ^Registry) -> Error {
+	if reg == nil { return nil }
+	for x in reg.customs {
+		cur := x.carrier
+		for _ in reg.customs {
+			if cur == x.type { return Model_Error{kind = .Bad_Option, want = {x.type, "custom"}} }
+			next := carried(reg, cur)
+			if next == cur { break }
+			cur = next
+		}
 	}
-	if builtin_carrier_kind(ti) == .Time { return CARRIERS[0], true }
-	return {}, false
+	return nil
 }
 
 Custom :: struct($T, $C: typeid) {
@@ -91,7 +116,9 @@ Custom_Of :: struct {
 	convert_to:   proc(fn, val_ptr, carrier_out: rawptr, allocator: runtime.Allocator) -> Error_Kind,
 }
 
+// Registers how `T` is read from and written as `C`, replacing any earlier custom for `T`. Both procs are required.
 register_custom :: proc(reg: ^Registry, custom: Custom($T, $C)) -> runtime.Allocator_Error {
+	if custom.from == nil || custom.to == nil { return .Invalid_Argument }
 	cfrom :: proc(fn, cp, op: rawptr, a: runtime.Allocator) -> Error_Kind { return (proc(c: ^C, out: ^T, a: runtime.Allocator) -> Error_Kind)(fn)((^C)(cp), (^T)(op), a) }
 	cto :: proc(fn, vp, co: rawptr, a: runtime.Allocator) -> Error_Kind { c, k := (proc(t: ^T, a: runtime.Allocator) -> (C, Error_Kind))(fn)((^T)(vp), a); (^C)(co)^ = c; return k }
 	entry := Custom_Of{T, C, rawptr(custom.from), rawptr(custom.to), cfrom, cto}
@@ -147,9 +174,11 @@ decode_base64 :: proc(s: string, allocator: runtime.Allocator) -> (Base64, Error
 	_, oom := err.(runtime.Allocator_Error); return nil, .No_Memory if oom else .Bad_Format
 }
 @(private)
-encode_base64 :: proc(b: []u8, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	if len(b) == 0 { return "", nil }
-	return base64.encode(b, allocator = allocator)
+encode_base64 :: proc(b: []u8, allocator: runtime.Allocator) -> (s: string, err: runtime.Allocator_Error) {
+	room, _ := spell.base64_room(len(b))
+	if room == 0 { return "", nil }
+	dst := make([]u8, room, allocator) or_return
+	return string(spell.base64_encode(dst, b)), nil
 }
 
 @(private)
@@ -165,5 +194,6 @@ encode_hex :: proc(h: Hex, allocator: runtime.Allocator) -> (s: string, err: run
 	enc := hex.encode(([]u8)(h), allocator) or_return
 	return string(enc), nil
 }
+// The nearest binary64 to number text, +-Inf past its range. The caller has checked the text and keeps it.
 @(private)
 parse_f64_approx :: proc(s: string) -> f64 { v, _ := strconv.parse_f64(s); return v }

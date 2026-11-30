@@ -1456,7 +1456,7 @@ a_refused_wrapper_element_leaves_the_rest_as_it_was_and_nothing_allocated :: pro
 		},
 		t: Maybe(time.Time),
 	}
-	for text in ([]string{`{"m":"x"}`, `{"u":1.5}`, `{"t":5}`}) {
+	for text in ([]string{`{"m":"x"}`, `{"u":1.5}`, `{"t":true}`}) {
 		s: Nil
 		e := json.unmarshal(transmute([]u8)text, &s, allocator = alloc)
 		testing.expectf(t, refusal_of(e) != .None, "%s: %v", text, e)

@@ -160,6 +160,22 @@ expected_key :: proc "contextless" (name: string) -> Expected_Key {
 	return {word = tape.key_word(u64(n)), head = head, tail = tail}
 }
 
+// Whether key token `t` of the text at `base` (`n` bytes long) is the key record `k` packs: a plain string key of its
+// length, with its bytes. A key of at most eight bytes is one load masked by `tail`, which needs eight bytes of the text
+// from the key on, a longer one its first and last eight bytes, and past sixteen `rest` compares the middle out of line.
+// Invariant for `#no_bounds_check`: when `KEY_MASK` matches `k.word`, `t` has `SPELLING_DECODE == 0`, so the walk
+// guarantees `t.lo + u64(t.n) <= n`.
+expected_hit :: #force_inline proc "contextless" (
+	h: ^$H, k: ^$K, t: tape.Token, base: [^]u8, n: u64, $rest: proc "contextless" (h: ^H, k: ^K, p: [^]u8, n: u64) -> bool,
+) -> bool #no_bounds_check {
+	when ODIN_ENDIAN != .Little { #panic("expected_hit assumes little-endian Token layout") }
+	if (transmute([2]u64)t)[1] & KEY_MASK != k.word { return false }
+	p, kn := base[t.lo:], u64(t.n)
+	if kn <= 8 { return t.lo + 8 <= n && (u64(intrinsics.unaligned_load((^u64le)(p))) ~ k.head) & k.tail == 0 }
+	if u64(intrinsics.unaligned_load((^u64le)(p))) != k.head || u64(intrinsics.unaligned_load((^u64le)(p[kn - 8:]))) != k.tail { return false }
+	return kn <= 16 || rest(h, k, p, kn)
+}
+
 // Byte stride between consecutive `Expected_Key` entries in a `.Expects` hook's table.
 EXPECTED_STRIDE :: 48
 

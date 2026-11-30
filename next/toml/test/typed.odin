@@ -215,8 +215,9 @@ clock = 07:32:00
 		testing.expectf(t, is_fault && f.kind == .Refused, "%q: %v", text, e)
 	}
 	testkit.expect_typed_refusal(t, toml.unmarshal(transmute([]u8)string("v = true\n"), &only_time, allocator = context.temp_allocator), .Expected_Date_Time, 4)
-	// A number names no instant either.
-	testkit.expect_typed_refusal(t, toml.unmarshal(transmute([]u8)string("v = 86400\n"), &only_time, allocator = context.temp_allocator), .Expected_Date_Time, 4)
+	// A number is seconds since the Unix epoch.
+	testing.expect_value(t, toml.unmarshal(transmute([]u8)string("v = 86400\n"), &only_time, allocator = context.temp_allocator), nil)
+	testing.expect_value(t, only_time.v._nsec, 86400 * i64(time.Second))
 	// Space-separated timestamps longer than 64 bytes read cleanly.
 	long_src := "v = 2024-01-01 00:00:00.000000000000000000000000000000000000000000000Z\n"
 	testing.expect_value(t, toml.unmarshal(transmute([]u8)long_src, &only_time, allocator = context.temp_allocator), nil)

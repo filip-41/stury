@@ -1,6 +1,5 @@
-// Streaming walk-driven model loader (`Stream_Loader` with `.Skips` + `.Expects`,
-// `Refusing_Loader` for `.Refuse` duplicate-key detection, and `load_stream` generic runner).
-// Zero intermediate `tape.Document` and zero per-record `Dynamic_Arena` on the common path.
+// The streaming model load: `Stream_Loader` fills the value during the walk, `Refusing_Loader` wraps it to refuse a
+// repeated key, and `load_stream` runs either and falls back to a built document when the walk cannot decide.
 package model
 
 import "base:intrinsics"
@@ -61,38 +60,6 @@ SF_KEY_VALID :: u8(2)
 @(private)
 SF_KEY_OWNED :: u8(4)
 
-@(private)
-Stack_Spill :: struct { buf: []u8, used: int, spilled: bool, fallback: runtime.Allocator }
-
-@(private)
-stack_spill_allocator :: proc(s: ^Stack_Spill) -> runtime.Allocator { return {procedure = stack_spill_proc, data = s} }
-
-@(private)
-stack_spill_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	s := (^Stack_Spill)(data); lo := uintptr(raw_data(s.buf)); hi := lo + uintptr(len(s.buf))
-	inside := old_ptr != nil && uintptr(old_ptr) >= lo && uintptr(old_ptr) < hi
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		aligned := mem.align_forward_uintptr(lo + uintptr(s.used), uintptr(max(alignment, 1)))
-		if size >= 0 && aligned + uintptr(size) <= hi {
-			s.used = int(aligned + uintptr(size) - lo); block := ([^]u8)(aligned)[:size]
-			if mode == .Alloc { mem.zero_slice(block) }
-			return block, nil
-		}
-	case .Resize, .Resize_Non_Zeroed:
-		if inside {
-			s.spilled = true
-			got, err := s.fallback.procedure(s.fallback.data, .Alloc if mode == .Resize else .Alloc_Non_Zeroed, size, alignment, nil, 0, loc)
-			if err == nil && size > 0 { copy(got, mem.byte_slice(old_ptr, min(old_size, size))) }
-			return got, err
-		}
-	case .Free:     if old_ptr == nil || inside { return nil, nil }
-	case .Free_All: return nil, .Mode_Not_Implemented
-	}
-	if mode != .Free { s.spilled = true }
-	return s.fallback.procedure(s.fallback.data, mode, size, alignment, nil if inside else old_ptr, old_size, loc)
-}
-
 Stream_Loader :: struct {
 	base:        [^]u8,
 	src_len:     u64,
@@ -100,7 +67,6 @@ Stream_Loader :: struct {
 	sp, room:    int,
 	plan:        ^Type_Plan,
 	expected:    ^hook.Expected_Memo,
-	// Cold fields past Cache Line 0.
 	home:        [^]Stream_Frame,
 	format:      ^tape.Format,
 	sink:        ^Sink,
@@ -111,7 +77,7 @@ Stream_Loader :: struct {
 	fail_count:  u64,
 	budget:      Budget_Tracker,
 	re_scratch:  regex.Scratch,
-	re_spill:    ^Stack_Spill,
+	re_spill:    ^regex.Spill_Arena,
 	rep:         Report,
 	allocator, scratch: runtime.Allocator,
 	ctx:         runtime.Context,
@@ -136,24 +102,38 @@ Refusing_Loader :: struct {
 
 @(require_results)
 load_stream :: #force_inline proc(
-	m: ^Model($T), src: []u8, format: ^tape.Format, out: ^T, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator, $H: typeid,
-	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	m: ^Model($T), src: []u8, format: ^tape.Format, out: ^T, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
+	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^Stream_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	$walk_refusing: proc "contextless" (src: []u8, opts: WOpts, h: ^Refusing_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
 	if m == nil || out == nil { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	return load_stream_raw(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, H, walk, build_fallback)
+	return load_stream_raw(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, walk, walk_refusing, build_fallback)
 }
 
+// Loads through `walk_refusing` when the resolved policy is `.Refuse`, through `walk` otherwise, as the hooks read
+// `.Refuse` as "the hook is a `Refusing_Loader`".
 @(require_results)
 load_stream_raw :: proc(
-	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator, $H: typeid,
+	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
+	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^Stream_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	$walk_refusing: proc "contextless" (src: []u8, opts: WOpts, h: ^Refusing_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
+) -> Error {
+	if mv.plan == nil || format == nil || out == nil || mv.ti == nil || len(mv.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
+	policy, ok := resolve_dups(opts.dups, format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
+	if !mv.plan.can_stream || policy == .Group { return load_via_build_raw(mv.plan, mv.judging, src, out, mv.ti, sink, opts, walk_opts, policy, allocator, build_fallback) }
+	if policy == .Refuse { return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, Refusing_Loader, walk_refusing, build_fallback) }
+	return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, Stream_Loader, walk, build_fallback)
+}
+
+@(private, require_results)
+stream_walk_load :: #force_no_inline proc(
+	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator, policy: tape.Duplicates, $H: typeid,
 	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
 	plan, judging, out_ti := mv.plan, mv.judging, mv.ti
-	if plan == nil || format == nil || out == nil || out_ti == nil || len(plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	policy, ok := resolve_dups(opts.dups, format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
-	if !plan.can_stream || policy == .Group { return load_via_build_raw(plan, judging, src, out, out_ti, sink, opts, walk_opts, policy, allocator, build_fallback) }
 	mem.zero(out, out_ti.size)
 
 	rb: hook.Read_Budget; mb: hook.Memory_Budget
@@ -165,7 +145,7 @@ load_stream_raw :: proc(
 	}
 
 	frames: [STREAM_INLINE_FRAMES]Stream_Frame = ---
-	spill_buf: [256]u8 = ---; re_spill := Stack_Spill{buf = spill_buf[:], fallback = scr_alloc}
+	spill_buf: [256]u8 = ---; re_spill: regex.Spill_Arena = ---; regex.spill_arena_init(&re_spill, spill_buf[:], scr_alloc)
 	from := len(sink.entries) if sink != nil else 0
 	saved_truncated := sink.truncated if sink != nil else false
 
@@ -208,7 +188,7 @@ load_stream_raw :: proc(
 		if dup_at != hook.NO_REPEAT {
 			if f, is_f := walk_err.(tape.Fault); walk_err == nil || (is_f && f.at > dup_at) {
 				rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true)
-				if sink != nil { _ = sink_push(sink, allocator, .Duplicate_Key, dup_at, nil) }
+				if sink != nil { _ = sink_push(sink, .Duplicate_Key, dup_at, nil) }
 				return Model_Error{kind = .Duplicate_Key, at = dup_at}
 			}
 		}
@@ -233,14 +213,14 @@ load_via_build_raw :: #force_no_inline proc(
 	plan: ^Type_Plan, judging: ^Applied, src: []u8, out: rawptr, out_ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, policy: tape.Duplicates,
 	allocator: runtime.Allocator, $build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
-	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
-	b_opts := walk_opts; b_opts.dups = policy; b_opts.scratch = sc.scratch
-	doc, berr := build_fallback(src, b_opts, sc.scratch)
-	if berr != nil { return map_build_fault(berr, sink, allocator) }
+	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc)); scratch_begin(sp, opts, allocator); defer scratch_end(sp)
+	b_opts := walk_opts; b_opts.dups = policy; b_opts.scratch = sp.scratch
+	doc, berr := build_fallback(src, b_opts, sp.scratch)
+	if berr != nil { return map_build_fault(berr, sink) }
 	defer tape.destroy(&doc)
 	if len(doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return Model_Error{kind = .Unsupported, want = {text = "partial"}} }
-	return load_value_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, allocator)
+	return load_value_scoped_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, policy, sp, keys_once = policy == .Refuse)
 }
 
 @(private)
@@ -318,7 +298,7 @@ refusing_loader_hook :: #force_inline proc "contextless" (
 		}
 		if t.role == .Key {
 			sf := (^Stream_Field)(uintptr(s.b))
-			if stream_key_hit(&h.loader, sf, t) {
+			if hook.expected_hit(&h.loader, sf, t, h.loader.base, h.loader.src_len, stream_key_rest) {
 				if pf := &h.loader.frames[h.loader.sp - 1]; sf.field_idx < 64 && (pf.seen.bits[0] & (u64(1) << uint(sf.field_idx))) == 0 {
 					r := s; r.b += size_of(Stream_Field); return r, .Next
 				}
@@ -417,13 +397,16 @@ refusing_done_key :: #force_no_inline proc "contextless" (h: ^Refusing_Loader, t
 // Hot streaming hook (`Stream_Loader`)
 // ============================================================================
 
+// Registers: `a` is `STREAM_NO_LIMIT` in a struct and the end of the element buffer in a list (0 in a map and before
+// a list's first element), `b` is one `Stream_Field` past the expected one, and `c` is the struct's base or the next
+// element's slot, so an element stores inline until `c` reaches `a`.
 stream_loader_hook :: #force_inline proc "contextless" (
 	h: ^Stream_Loader, s: hook.Regs, t: tape.Token,
 	$number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number,
 ) -> (hook.Regs, hook.Action) #no_bounds_check {
 	s := s
 	if t.role == .Key {
-		if stream_key_hit(h, (^Stream_Field)(uintptr(s.b)), t) { s.b += size_of(Stream_Field); return s, .Next }
+		if hook.expected_hit(h, (^Stream_Field)(uintptr(s.b)), t, h.base, h.src_len, stream_key_rest) { s.b += size_of(Stream_Field); return s, .Next }
 		return stream_key_miss(h, s, t)
 	}
 	if t.role != .Value { return s, .Next }
@@ -444,10 +427,13 @@ stream_loader_hook :: #force_inline proc "contextless" (
 	}
 	sf := (^Stream_Field)(uintptr(s.b) - size_of(Stream_Field))
 	dest: uintptr
-	if s.c >= s.a {
-		var_dest: uintptr; ok, act := stream_container_elem(h, s, t, &var_dest)
-		if !ok { return s, act }
-		dest = var_dest
+	if s.a != STREAM_NO_LIMIT {
+		if s.c < s.a {
+			f := &h.frames[h.sp - 1]; dest = uintptr(s.c); s.c += u64(f.stride); f.count += 1
+		} else {
+			ok, act := stream_container_elem(h, &s, t, &dest)
+			if !ok { return s, act }
+		}
 	} else {
 		if .Is_Root not_in sf.flags {
 			pf := &h.frames[h.sp - 1]; fi := sf.field_idx
@@ -541,23 +527,15 @@ stream_loader_hook :: #force_inline proc "contextless" (
 	return s, .Next
 }
 
-@(private)
-stream_key_hit :: #force_inline proc "contextless" (h: ^Stream_Loader, k: ^Stream_Field, t: tape.Token) -> bool #no_bounds_check {
-	when ODIN_ENDIAN != .Little { #panic("stream_key_hit requires little-endian") }
-	if (transmute([2]u64)t)[1] & KEY_MASK != k.word { return false }
-	p, n := h.base[t.lo:], u64(t.n)
-	if n <= 8 { return t.lo + 8 <= h.src_len && (kernel.load8(p) ~ k.head) & k.tail == 0 }
-	if kernel.load8(p) != k.head || kernel.load8(p[n - 8:]) != k.tail { return false }
-	return n <= 16 || stream_key_rest(h, k, p, n)
-}
-
 @(private, cold)
 stream_key_rest :: #force_no_inline proc "contextless" (h: ^Stream_Loader, k: ^Stream_Field, p: [^]u8, n: u64) -> bool #no_bounds_check {
 	return string(p[8:n - 8]) == h.frames[h.sp - 1].si.fields[k.field_idx].name[8:n - 8]
 }
 
+// With no sink a failure ends the walk, except under `.Last`, where a later repeat of a key may replace the failed value
+// and send the load to the built document.
 @(private)
-stream_stopped :: #force_inline proc "contextless" (h: ^Stream_Loader) -> bool { return h.oom || h.budget.exceeded.kind != .None || (h.sink == nil && h.first.kind != .None) }
+stream_stopped :: #force_inline proc "contextless" (h: ^Stream_Loader) -> bool { return h.oom || h.budget.exceeded.kind != .None || (h.sink == nil && h.first.kind != .None && h.policy != .Last) }
 
 @(private)
 stream_store_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, kind: Type_Kind) {
@@ -592,7 +570,7 @@ stream_alloc_str_slow :: #force_no_inline proc "contextless" (h: ^Stream_Loader,
 @(private, cold)
 stream_ensure_re :: proc(h: ^Stream_Loader) -> bool {
 	if h.re_ready { return true }
-	rerr: regex.Error; h.re_scratch, rerr = regex.scratch_make(stack_spill_allocator(h.re_spill))
+	rerr: regex.Error; h.re_scratch, rerr = regex.scratch_make(regex.spill_allocator(h.re_spill))
 	if rerr.kind != .None { h.oom = true; return false }
 	h.re_ready = true; return true
 }
@@ -709,11 +687,11 @@ stream_frames_grow :: #force_no_inline proc "contextless" (h: ^Stream_Loader) ->
 }
 
 @(private, cold)
-stream_container_elem :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, out_dest: ^uintptr) -> (bool, hook.Action) {
+stream_container_elem :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ^hook.Regs, t: tape.Token, out_dest: ^uintptr) -> (bool, hook.Action) {
 	context = h.ctx; f := &h.frames[h.sp - 1]
 	#partial switch f.kind {
 	case .Map:
-		if f.fflags & SF_KEY_VALID == 0 { _, act := stream_skip_container(h, s, t); return false, act }
+		if f.fflags & SF_KEY_VALID == 0 { _, act := stream_skip_container(h, s^, t); return false, act }
 		out_dest^ = uintptr(f.val_buf); return true, .Next
 	case .Slice, .Dynamic:
 		if f.count == f.cap {
@@ -726,10 +704,11 @@ stream_container_elem :: #force_no_inline proc "contextless" (h: ^Stream_Loader,
 			}
 			f.data, f.cap, h.wrote_alloc = raw_data(raw), next_cap, true
 		}
-		out_dest^ = uintptr(f.data) + uintptr(f.count) * uintptr(f.stride); f.count += 1; return true, .Next
+		out_dest^ = uintptr(f.data) + uintptr(f.count) * uintptr(f.stride); f.count += 1
+		s.a, s.c = u64(uintptr(f.data)) + u64(f.cap) * u64(f.stride), u64(out_dest^) + u64(f.stride); return true, .Next
 	case .Array, .Fixed_List:
 		idx := f.count; f.count += 1
-		if idx >= f.cap { _, act := stream_skip_container(h, s, t); return false, act }
+		if idx >= f.cap { _, act := stream_skip_container(h, s^, t); return false, act }
 		out_dest^ = uintptr(f.data) + uintptr(idx) * uintptr(f.stride); return true, .Next
 	}
 	return false, .Stop
@@ -783,7 +762,8 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 			}
 		}
 		for miss_req := si.req_mask0 & ~f.seen.bits[0]; miss_req != 0; miss_req &= miss_req - 1 {
-			if !stream_fail_at_depth(h, h.sp + 1, .Missing_Field, close_at, "", {}, extra_step = tape.Step(tape.Name(si.fields[intrinsics.count_trailing_zeros(miss_req)].name))) { return ret, .Stop }
+			_ = stream_fail_at_depth(h, h.sp + 1, .Missing_Field, close_at, "", {}, extra_step = tape.Step(tape.Name(si.fields[intrinsics.count_trailing_zeros(miss_req)].name)))
+			if stream_stopped(h) { return ret, .Stop }
 		}
 		if si.has_req_hi || si.has_def_hi {
 			for fi in 64 ..< len(si.fields) {
@@ -793,7 +773,10 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 						if fld.make_default(rawptr(uintptr(f.target) + fld.offset), fld.default_data, h.allocator) != nil { h.oom = true; return ret, .Stop }
 						h.wrote_alloc = true
 					}
-				} else if .Required in fld.flags && !stream_fail_at_depth(h, h.sp + 1, .Missing_Field, close_at, "", {}, extra_step = tape.Step(tape.Name(fld.name))) { return ret, .Stop }
+				} else if .Required in fld.flags {
+					_ = stream_fail_at_depth(h, h.sp + 1, .Missing_Field, close_at, "", {}, extra_step = tape.Step(tape.Name(fld.name)))
+					if stream_stopped(h) { return ret, .Stop }
+				}
 			}
 		}
 		if len(si.validators) > 0 && h.fail_count == f.start_fails {
@@ -814,7 +797,8 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 		case .Fixed_List: (^int)(uintptr(f.target) + tn.len_offset)^ = min(f.count, tn.count)
 		}
 		if (tn.kind == .Array && f.count < tn.count) || ((tn.kind == .Array || tn.kind == .Fixed_List) && f.count > tn.count) {
-			if !stream_fail_at_depth(h, h.sp + 1, .Too_Few if f.count < tn.count else .Too_Many, f.open_at) { return ret, .Stop }
+			_ = stream_fail_at_depth(h, h.sp + 1, .Too_Few if f.count < tn.count else .Too_Many, f.open_at)
+			if stream_stopped(h) { return ret, .Stop }
 		} else if !stream_check_count_leaf(h, h.sp + 1, f.rule_idx, u64(f.count), false, f.open_at) && stream_stopped(h) { return ret, .Stop }
 	case .Map:
 		if f.fflags & SF_KEY_OWNED != 0 { delete(f.cur_key, h.scratch); f.fflags &~= SF_KEY_OWNED }
@@ -825,13 +809,7 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 	if f.fflags & SF_HAS_AFTER != 0 && h.fail_count == f.start_fails {
 		if pf := &h.frames[h.sp - 1]; pf.kind == .Struct {
 			stream_ensure_report(h); fld := &pf.si.fields[f.parent_fi]; field_ptr := rawptr(uintptr(pf.target) + fld.offset)
-			for av in fld.afters { av.call(field_ptr, av.fn, &h.rep) }
-			if len(fld.named_validators) > 0 {
-				if missing := run_named_validators(fld.named_validators, field_ptr, h.plan.nodes[fld.node].ti, h.validators, &h.rep); missing != "" {
-					if !stream_fail_at_depth(h, h.sp + 1, .Missing_Validator, f.open_at, "", {text = missing}) { return ret, .Stop }
-					return stream_finish_action(h, ret)
-				}
-			}
+			run_field_validators(fld.afters, fld.named_validators, field_ptr, h.plan.nodes[fld.node].ti, h.validators, &h.rep)
 			if !stream_emit_report(h, h.sp + 1, f.open_at, nil) { return ret, .Stop }
 		}
 	}
@@ -888,12 +866,7 @@ stream_check_num_leaf :: proc(h: ^Stream_Loader, rule_idx: i32, text: string, sm
 stream_run_field_after :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sf: ^Stream_Field, dest: uintptr, at: u64) -> bool {
 	context = h.ctx; pf := &h.frames[h.sp - 1]; if pf.kind != .Struct { return true }
 	stream_ensure_report(h); fld := &pf.si.fields[sf.field_idx]
-	for av in fld.afters { av.call(rawptr(dest), av.fn, &h.rep) }
-	if len(fld.named_validators) > 0 {
-		if missing := run_named_validators(fld.named_validators, rawptr(dest), h.plan.nodes[fld.node].ti, h.validators, &h.rep); missing != "" {
-			return stream_fail(h, .Missing_Validator, at, "", {text = missing}, sf = sf)
-		}
-	}
+	run_field_validators(fld.afters, fld.named_validators, rawptr(dest), h.plan.nodes[fld.node].ti, h.validators, &h.rep)
 	return stream_emit_report(h, h.sp, at, nil, sf)
 }
 
@@ -1087,8 +1060,9 @@ stream_indirect :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 		if t.kind != .Array { return skip_wrong(h, s, t, orig_sf, {tn.type, "array"}) }
 		fk := Stream_Frame_Kind.Slice if tn.kind == .Slice else (.Dynamic if tn.kind == .Dynamic else (.Array if tn.kind == .Array else .Fixed_List))
 		f, pok := prepare_frame(h, s, t, fk, cur_node, cur_rule, dest, open_flags, orig_sf.field_idx, &opened); if !pok { return s, .Stop }
-		f.stride = u32(h.plan.nodes[tn.child].size); if tn.kind == .Array || tn.kind == .Fixed_List { f.data, f.cap = rawptr(dest), tn.count }
-		return {0, u64(uintptr(&h.plan.elem_fields[tn.elem_field_idx]) + size_of(Stream_Field)), 0}, .Next
+		f.stride = u32(h.plan.nodes[tn.child].size); r := hook.Regs{0, u64(uintptr(&h.plan.elem_fields[tn.elem_field_idx]) + size_of(Stream_Field)), 0}
+		if tn.kind == .Array || tn.kind == .Fixed_List { f.data, f.cap = rawptr(dest), tn.count; r.a, r.c = u64(dest) + u64(tn.count) * u64(f.stride), u64(dest) }
+		return r, .Next
 	case .Map:
 		if t.kind != .Object { return skip_wrong(h, s, t, orig_sf, {tn.type, "object"}) }
 		if h.policy != .Refuse { h.fallback = true; return s, .Stop }

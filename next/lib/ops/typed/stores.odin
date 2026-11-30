@@ -548,7 +548,7 @@ store_bit :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uint
 }
 
 // Stores a `time.Time` at `dest`: an RFC 3339 date-time with an offset (allowing optional `:SS` when
-// `h.optional_seconds` is set, and space for `T`), or under CBOR tag 1 a Unix epoch timestamp.
+// `h.optional_seconds` is set, and space for `T`), or a number of seconds since the Unix epoch.
 @(private, require_results)
 store_time :: proc "contextless" (h: ^Reader, t: tape.Token, dest: uintptr, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (Typed_Refusal, bool) {
 	at: time.Time
@@ -556,9 +556,6 @@ store_time :: proc "contextless" (h: ^Reader, t: tape.Token, dest: uintptr, $num
 	oom := false
 	#partial switch t.kind {
 	case .Number:
-		if h.epoch == 0 || h.epoch != t.lo {
-			return .Expected_Date_Time, false
-		}
 		at, detail = epoch_time(number(h.base[:h.len], t))
 	case .String, .Plain:
 		at, detail, oom = text_time(h, t)

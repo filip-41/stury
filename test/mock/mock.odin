@@ -250,7 +250,7 @@ mock_fail :: proc "contextless" (p: ^Mock_Walk($H), kind: tape.Fault_Kind) -> bo
 
 // Whether a hook with `.Expects` expects plain key `t` at `b`, compared as the JSON walk compares it.
 @(private = "file")
-mock_expects :: proc "contextless" (src: []u8, b: u64, t: tape.Token) -> bool {
+mock_expects :: #force_inline proc "contextless" (src: []u8, b: u64, t: tape.Token) -> bool {
 	e := (^hook.Expected_Key)(uintptr(b))
 	if t.spelling & tape.SPELLING_DECODE != 0 || t.n > 16 || e.word != tape.key_word(u64(t.n)) {
 		return false

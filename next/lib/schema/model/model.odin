@@ -30,18 +30,6 @@ fields_set_set :: proc(s: ^Fields_Set, idx, total_fields: int, allocator: runtim
 	return nil
 }
 
-fields_set_merge :: proc(dst: ^Fields_Set, src: Fields_Set, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	dst.bits[0] |= src.bits[0]; dst.bits[1] |= src.bits[1]
-	if len(src.wide) == 0 { return nil }
-	if len(dst.wide) < len(src.wide) {
-		fresh := make([]u64, len(src.wide), allocator) or_return
-		if len(dst.wide) > 0 { copy(fresh, dst.wide); delete(dst.wide, allocator) }
-		dst.wide = fresh
-	}
-	for word, i in src.wide { dst.wide[i] |= word }
-	return nil
-}
-
 fields_set_destroy :: proc(s: ^Fields_Set, allocator := context.allocator) { if s != nil { delete(s.wide, allocator); s^ = {} } }
 
 Access :: enum u8 { Read_Write, Read_Only, Write_Only }
@@ -89,14 +77,14 @@ register_field :: proc(reg: ^Registry, rule: Field_Rule_Of) -> runtime.Allocator
 register_default :: proc(reg: ^Registry, $T: typeid, field: string, value: $V) -> Error where !intrinsics.type_is_proc(V) {
 	held: rawptr
 	if has_member(T, field, nil) { val := value; held = default_constant(reg, reflect.struct_field_by_name(T, field).type, field, any{&val, typeid_of(V)}) or_return }
-	if aerr := add_default(reg, {T, field, copied_constant, held}); aerr != nil { return aerr }
+	if aerr := add_default(reg, {T, field, copied_constant, held, true}); aerr != nil { return aerr }
 	return nil
 }
 
 register_factory :: proc(reg: ^Registry, $T: typeid, field: string, make_fn: proc(allocator: runtime.Allocator) -> $V) -> runtime.Allocator_Error {
 	if has_member(T, field, nil) && !has_member(T, field, V) { return .Invalid_Argument }
 	made :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runtime.Allocator_Error { (^V)(dest)^ = (proc(allocator: runtime.Allocator) -> V)(data)(allocator); return nil }
-	return add_default(reg, {T, field, made, rawptr(make_fn)})
+	return add_default(reg, {T, field, made, rawptr(make_fn), false})
 }
 
 register_extra :: proc(reg: ^Registry, $T: typeid, extra: Extra) -> runtime.Allocator_Error {
@@ -121,7 +109,8 @@ add_hook :: proc(reg: ^Registry, list: ^[dynamic]$X, x: X, replace: bool) -> run
 
 // Options for `compile_with_opts`.
 Compile_Options :: struct {
-	// Struct tag key for wire names and flags (defaults to `"json"` when empty via `compile`, or `"stury"` if explicitly empty in `compile`).
+	// The struct tag key a format reads wire names under, the shared `"stury"` key when empty. A member with no tag under it
+	// is read under `"stury"`.
 	tag:              string,
 	// Optional caller-owned registry of declarative named validators (`validate=...` / `validator=...`).
 	validators:       ^Validator_Registry,
@@ -129,7 +118,7 @@ Compile_Options :: struct {
 	defer_validators: bool,
 }
 
-Model :: struct($T: typeid) { plan: Type_Plan, tag: string, judging: ^Applied, constants: mem.Dynamic_Arena, const_ready: bool, allocator: runtime.Allocator }
+Model :: struct($T: typeid) { plan: Type_Plan, judging: ^Applied, constants: mem.Dynamic_Arena, const_ready: bool, allocator: runtime.Allocator }
 
 // Type-erased view of a compiled `Model(T)` so format streaming/dumping entrypoints instantiate once per format mode
 // instead of once per `$T`.
@@ -145,21 +134,21 @@ model_view :: #force_inline proc "contextless" (m: ^Model($T)) -> Model_View {
 }
 
 @(require_results)
-compile :: proc(reg: ^Registry, $T: typeid, tag := "json", allocator := context.allocator) -> (m: Model(T), err: Error) {
-	return compile_with_opts(reg, T, Compile_Options{tag = tag if tag != "" else "stury"}, allocator)
+compile :: proc(reg: ^Registry, $T: typeid, tag := "", allocator := context.allocator) -> (m: Model(T), err: Error) {
+	return compile_with_opts(reg, T, Compile_Options{tag = tag}, allocator)
 }
 
 @(require_results)
 compile_with_opts :: proc(reg: ^Registry, $T: typeid, opts := Compile_Options{}, allocator := context.allocator) -> (m: Model(T), err: Error) {
-	tag := opts.tag if opts.tag != "" else "json"
-	m.allocator, m.tag, m.const_ready = allocator, tag, true
+	tag := opts.tag if opts.tag != "" else SHARED_TAG
+	m.allocator, m.const_ready = allocator, true
 	mem.dynamic_arena_init(&m.constants, allocator, allocator)
 	defer if err != nil { model_destroy(&m) }
 	if reg != nil { unknown_member(reg) or_return; if eerr := enum_rules_refused(reg); eerr.kind != .None { return m, eerr } }
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 	defaults := copied_defaults(reg, mem.dynamic_arena_allocator(&m.constants), scratch) or_return
-	m.plan = build_type_plan(reg, T, m.tag, defaults, opts.validators, opts.defer_validators, allocator, scratch) or_return
+	m.plan = build_type_plan(reg, T, tag,defaults, opts.validators, opts.defer_validators, allocator, scratch) or_return
 	m.judging = judging_of(reg, &m.plan, allocator, scratch) or_return
 	if m.judging != nil { m.plan.can_stream = false }
 	return m, nil
@@ -202,6 +191,25 @@ held_type :: proc(ti: ^runtime.Type_Info) -> ^runtime.Type_Info {
 	case ^runtime.Type_Info_Union:   if len(v.variants) == 1 && !v.no_nil { return v.variants[0] }
 	}
 	return nil
+}
+
+// The type `cur` holds, nil where the chain of held types in `path` would meet a type again.
+@(private)
+held_next :: proc(cur: ^runtime.Type_Info, path: ^Kind_Path) -> ^runtime.Type_Info {
+	next := held_type(cur)
+	if next == nil || path.len == len(path.ids) { return nil }
+	path.ids[path.len] = cur.id; path.len += 1
+	for id in path.ids[:path.len] { if id == next.id { return nil } }
+	return next
+}
+
+// The type `ti` holds past every pointer and one-armed union.
+@(private)
+held_base :: proc(ti: ^runtime.Type_Info) -> ^runtime.Type_Info {
+	path: Kind_Path
+	base := ti
+	for next := held_next(base, &path); next != nil; next = held_next(base, &path) { base = next }
+	return base
 }
 
 @(private)

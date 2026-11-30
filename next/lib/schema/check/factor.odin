@@ -458,11 +458,16 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		uneval_false = true
 	}
 
+	// Past the root's edge, which can only clash before any part is gathered, the parts depend on the node and the
+	// scope alone, so a gather that filled every part fails the same way again.
+	at := [2]i32{i32(node), b.scope}
+	if at in b.overflowing { return nil }
 	fb := new_factor_build(b, d, arena)
 	defer b.factor_lists = fb
 
 	root_op := gather_container(&fb, node, edge, 0, nil, false)
 	if !fb.ok || root_op < 0 || len(fb.parts) == 0 || len(fb.patterns) > MAX_FACTOR_PATTERNS {
+		if !fb.ok && len(fb.parts) == MAX_FACTOR_PARTS { put_checked(b, &b.overflowing, at, true) }
 		return nil
 	}
 
@@ -568,7 +573,7 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		if pt.keys_node != rules.NONE {
 			sv := b.scope
 			b.scope = pt.keys_scope
-			kl := checked_leaf(b, &d.nodes[pt.keys_node], {}, arena)
+			kl := node_leaf(b, d, pt.keys_node, {}, arena)
 			b.scope = sv
 			if b.err.kind != .None { return nil }
 			if kl > 0 {
@@ -817,7 +822,7 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, edge: rules.
 						fb.ok = false
 						return -1
 					}
-					re, rerr := rules.program_of(&b.programs, p.expression, fb.arena, fb.tables)
+					re, rerr := rules.program_of(&b.programs, p.expression, fb.arena, fb.tables, automaton = false)
 					if rerr.kind != .None {
 						fb.ok = false
 						return -1
@@ -1042,9 +1047,7 @@ add_trivial_part :: proc(fb: ^Factor_Build, site: []tape.Step) -> i16 {
 add_fail_part :: proc(fb: ^Factor_Build, end_node: rules.Node_Index, edge: rules.Rules, site: []tape.Step) -> i16 {
 	fl := i32(0)
 	if end_node != rules.NONE {
-		judged := fb.d.nodes[end_node]
-		if arm_operands(&judged) { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-		fl = checked_leaf(fb.b, &judged, edge, fb.arena)
+		fl = node_leaf(fb.b, fb.d, end_node, edge, fb.arena, strip = true)
 		if fb.b.err.kind != .None { fb.ok = false; return -1 }
 	}
 	p := empty_part(site)
@@ -1153,8 +1156,9 @@ build_factor_member :: proc(fb: ^Factor_Build, name: string, pat_mask: u8, unnam
 		refuse_plan(fb.b, .No_Memory)
 		return nil, false
 	}
-	cons := make([dynamic]Factored_Constraint, fb.tables)
-	refuse_sites := make([dynamic]Member_Site, fb.tables)
+	reset_member_lists(fb.b)
+	cons := make([dynamic]Factored_Constraint, fb.b.member)
+	refuse_sites := make([dynamic]Member_Site, fb.b.member)
 
 	for pt, pi in fb.parts {
 		bit := u64(1) << uint(pi)
@@ -1253,15 +1257,15 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 	for rs in pre_refuse_sites {
 		append_member_site(b, &ref_sites, rs.parts, rs.site)
 	}
-	disc_entries := make([dynamic]Disc_Entry, tables)
+	disc_entries := make([dynamic]Disc_Entry, b.member)
 	disc_parts := u64(0)
-	table_leaf_list := make([dynamic]Factor_Leaf, tables)
+	table_leaf_list := make([dynamic]Factor_Leaf, b.member)
 	Leaf_Build :: struct {
 		leaf:  i32,
 		parts: u64,
 		sites: [dynamic]Member_Site,
 	}
-	leaf_list := make([dynamic]Leaf_Build, tables)
+	leaf_list := make([dynamic]Leaf_Build, b.member)
 	Resolved_Cons :: struct {
 		end_node: rules.Node_Index,
 		edge:     rules.Rules,
@@ -1270,14 +1274,14 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 		site:     []tape.Step,
 		is_keys:  bool,
 	}
-	res_cons := make([dynamic]Resolved_Cons, tables)
+	res_cons := make([dynamic]Resolved_Cons, b.member)
 
 	for c in cons {
 		bit := u64(1) << c.part
 		if (fm.refuse & bit) != 0 { continue }
 		saved_sc := b.scope
 		b.scope = c.scope
-		words := make([dynamic]string, tables)
+		words := make([dynamic]string, b.member)
 		end_node := resolve_end(b, d, arena, c.node, &words)
 		eff_scope := b.scope
 		b.scope = saved_sc
@@ -1297,12 +1301,12 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 		}
 		is_plain_leaf := !holds(b, d, end_node, c.edge) && cn.object < 0 && cn.array < 0
 		if is_plain_leaf {
-			leaf_id := checked_leaf(b, cn, c.edge, arena)
+			leaf_id := node_leaf(b, d, end_node, c.edge, arena)
 			b.scope = saved_sc
 			if b.err.kind != .None { return nil, false }
 			if leaf_id == 0 { continue }
 			l := &b.leaves[leaf_id - 1]
-			is_disc := l.has_enum && !l.minimum.set && !l.maximum.set && l.multiple_of == nil && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && !l.integer_spelled && (disc_parts & bit) == 0 && enum_keys_fit_kinds(l)
+			is_disc := l.has_enum && !l.minimum.set && !l.maximum.set && !l.multiple_of.set && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && !l.integer_spelled && (disc_parts & bit) == 0 && enum_keys_fit_kinds(l)
 			if is_disc && len(l.enum_keys) > 0 {
 				disc_parts |= bit
 				for k in l.enum_keys {
@@ -1356,7 +1360,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 		parts: u64,
 		sites: [dynamic]Member_Site,
 	}
-	choice_nodes := make([dynamic]Choice_Node, tables)
+	choice_nodes := make([dynamic]Choice_Node, b.member)
 	add_choice_node :: proc(fb: ^Factor_Build, list: ^[dynamic]Choice_Node, node: rules.Node_Index, edge: rules.Rules, scope: i32, bit: u64, site: []tape.Step) {
 		for &ch in list^ {
 			if ch.node == node && ch.edge == edge && ch.scope == scope {
@@ -1505,7 +1509,7 @@ enum_keys_fit_kinds :: proc "contextless" (l: ^rules.Leaf) -> bool {
 
 @(private = "file")
 build_factor_table :: proc(b: ^Builder, arena, tables: runtime.Allocator, entries: []Disc_Entry, all_parts: u64) -> ^Factor_Table {
-	uniq := make([dynamic]string, tables)
+	uniq := make([dynamic]string, b.member)
 	for e in entries {
 		if !slice.contains(uniq[:], e.key) && !push_checked(b, &uniq, e.key) { return nil }
 	}
@@ -2019,13 +2023,6 @@ names_unevaluated :: #force_inline proc "contextless" (fo: ^Factored_Open, fm: ^
 	return f.eval_all == 0 && (fm == nil || fm.evals == 0)
 }
 
-// The failures of `l` for a container of kind `want`, before its members are counted.
-@(private)
-container_leaf_fails :: #force_inline proc "contextless" (l: ^rules.Leaf, want: rules.Kind) -> rules.Failures {
-	if want not_in l.kinds { return {.Wrong_Kind} }
-	return {.Not_A_Member} if l.has_enum else {}
-}
-
 @(private)
 factored_begin_value :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member, val_at: u64) {
 	if !fo.collect_errors || fo.factor.arr != nil { return }
@@ -2244,7 +2241,7 @@ factored_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (c
 			for tfl in fm.table_leaves {
 				if (tfl.parts & ~f.no_emit_mask) == 0 { continue }
 				l := &h.plan.leaves[tfl.leaf - 1]
-				if fails := container_leaf_fails(l, want_kind); fails != {} {
+				if fails := rules.judge_container(l, want_kind); fails != {} {
 					factored_note_leaf_fails(h, fo, l, fails, t.lo, false, tfl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
 					if h.fatal != .None { return nil, false, false, true }
 					if !collect { break }
@@ -2255,7 +2252,7 @@ factored_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (c
 	for fl in fm.leaves {
 		if !charge_step_one(h) { return nil, false, false, true }
 		l := &h.plan.leaves[fl.leaf - 1]
-		if fails := container_leaf_fails(l, want_kind); fails != {} {
+		if fails := rules.judge_container(l, want_kind); fails != {} {
 			fo.failed |= fl.parts
 			if (fl.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
 				factored_note_leaf_fails(h, fo, l, fails, t.lo, false, fl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
@@ -2633,11 +2630,13 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 	if pm.fail_leaf > 0 {
 		l := &h.plan.leaves[pm.fail_leaf - 1]
 		want := rules.Kind.Object if is_obj else rules.Kind.Array
-		kind := Error_Kind.Wrong_Kind if want not_in l.kinds else Error_Kind.Not_A_Member
-		kw := keyword_of_kind(kind, l, is_obj)
-		exp := rules.operand_text(l, kind, is_obj, h.scratch) if kind == .Wrong_Kind else ""
-		emit_built_factored_err(h, fo, target, kind, fo.open_at, kw, exp, outer_inst, outer_kw, mid_site = pm.site, extra_step = tape.Name(kw))
-		if len(exp) > 0 { delete(exp, h.scratch) }
+		for kind in rules.judge_container(l, want) {
+			kw := keyword_of_kind(kind, l, is_obj)
+			exp := rules.operand_text(l, kind, is_obj, h.scratch)
+			emit_built_factored_err(h, fo, target, kind, fo.open_at, kw, exp, outer_inst, outer_kw, mid_site = pm.site, extra_step = tape.Name(kw))
+			if len(exp) > 0 { delete(exp, h.scratch) }
+			if first_only { break }
+		}
 		return
 	}
 	if pm.uneval_kw != "" {

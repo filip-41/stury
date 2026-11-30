@@ -18,16 +18,27 @@ schema :: proc(m: ^Model($T), direction: Direction, allocator := context.allocat
 describe :: proc(plan: ^Type_Plan, direction: Direction, allocator: runtime.Allocator, judging: ^Applied = nil) -> (d: rules.Description, err: Error) {
 	if plan == nil || plan.root < 0 || int(plan.root) >= len(plan.nodes) { return d, Model_Error{kind = .Bad_Option, want = {text = "plan"}} }
 	init_desc(&d, allocator) or_return
-	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
+	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator, DESCRIBE_BLOCK); defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
-	r := Reading{plan, &d, make(map[Desc_Use]rules.Node_Index, 32, scratch), make(map[i32]i32, 32, scratch), false, direction, judging, allocator, scratch}
+	r := Reading{
+		plan = plan, d = &d, nodes = make(map[Desc_Use]rules.Node_Index, 32, scratch), shapes = make(map[i32]i32, 32, scratch),
+		direction = direction, judging = judging, allocator = allocator, scratch = scratch,
+	}
 	d.root = desc_node_of(&r, plan.root, true, false, {})
-	if r.failed { rules.description_destroy(&d); return {}, runtime.Allocator_Error.Out_Of_Memory }
+	if r.failed {
+		rules.description_destroy(&d)
+		if r.refusal.kind != .None { return {}, r.refusal }
+		return {}, runtime.Allocator_Error.Out_Of_Memory
+	}
 	return d, nil
 }
 
+// The scratch arena's block, sized for the two lookup maps of a small model rather than the arena's default.
 @(private)
-Reading :: struct { plan: ^Type_Plan, d: ^rules.Description, nodes: map[Desc_Use]rules.Node_Index, shapes: map[i32]i32, failed: bool, direction: Direction, judging: ^Applied, allocator, scratch: runtime.Allocator }
+DESCRIBE_BLOCK :: 4 << 10
+
+@(private)
+Reading :: struct { plan: ^Type_Plan, d: ^rules.Description, nodes: map[Desc_Use]rules.Node_Index, shapes: map[i32]i32, failed: bool, refusal: Model_Error, direction: Direction, judging: ^Applied, allocator, scratch: runtime.Allocator }
 @(private)
 Desc_Use :: struct { node: i32, nullable, not_null: bool, rule_idx: i32 }
 @(private)
@@ -84,9 +95,17 @@ desc_node_of :: proc(r: ^Reading, idx: i32, ruled, arm: bool, tag: Arm_Tag, not_
 		}
 	case: n = desc_leaf(r, tn, not_null)
 	}
+	// A byte list is read and written as base64 text. Its pattern sits apart so a tag's own pattern does not clash.
+	if tn.kind == .Bytes {
+		text := desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, rules = {pattern = BASE64_PATTERN}, array = -1, object = -1})
+		n.all_of = clone_slice([]rules.Node_Index{text}, r.allocator, &r.failed)
+	}
 
 	if nullable { n.kinds += {.Null} }
-	if ridx > 0 { n.rules, _ = rules.merged(&n, r.plan.rule_sets[ridx - 1]) }
+	if ridx > 0 {
+		merged, refused := rules.merged(&n, r.plan.rule_sets[ridx - 1])
+		if refused != "" { r.failed, r.refusal = true, Model_Error{kind = .Bad_Tag, want = {tn.type, refused}} } else { n.rules = merged }
+	}
 	if r.judging != nil {
 		fragments, ferr := fragments_of(r.judging, r.d, tn.type); r.failed ||= ferr != nil
 		if len(fragments) > 0 {
@@ -107,14 +126,15 @@ desc_node_of :: proc(r: ^Reading, idx: i32, ruled, arm: bool, tag: Arm_Tag, not_
 desc_leaf :: proc(r: ^Reading, tn: ^Type_Node, not_null: bool) -> (n: rules.Node) {
 	n.array, n.object = -1, -1
 	#partial switch tn.kind {
-	case .String, .Bytes, .Email, .Time, .Uuid: n.kinds = {.String}
+	case .String, .Email, .Uuid:                n.kinds = {.String}
+	case .Time:                                 n.kinds = {.String, .Number} // a number is seconds since the Unix epoch
 	case .Cstring:                              n.kinds = {.String} if not_null else {.String, .Null}
 	case .Bool, .Bool_Wide:                     n.kinds = {.Bool}
 	case .I8 ..= .U64:                          lim := LIMITS[int(tn.kind) - int(Type_Kind.I8)]; n.kinds, n.rules.minimum, n.rules.maximum = {.Integer}, lim[0], lim[1]
 	case .F32:         n.kinds, n.rules = {.Number}, {minimum = "-" + F32_PAST, maximum = F32_PAST, exclusive_minimum = true, exclusive_maximum = true}
 	case .F64:         n.kinds, n.rules = {.Number}, {minimum = "-" + F64_PAST, maximum = F64_PAST, exclusive_minimum = true, exclusive_maximum = true}
 	case .Number_Text: n.kinds = {.Number} if not_null else {.Number, .Null}
-	case .Base64:      n.kinds, n.content_encoding = {.String}, "base64"
+	case .Bytes, .Base64: n.kinds, n.content_encoding = {.String}, "base64"
 	case .Hex:         n.kinds, n.content_encoding = {.String}, "base16"
 	case .Decimal:     n.kinds = {.Number, .String}
 	case .Enum:

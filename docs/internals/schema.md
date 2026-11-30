@@ -170,7 +170,33 @@ Inference reads instance documents with a reused work stack and summarizes each 
 
 ### Comparison
 
-A comparison proves inclusion each way by a budgeted coinductive search over the two descriptions, and when it cannot prove one, searches for a witness that one side takes and the other refuses, confirmed by checking it against both. Each direction works in one arena reset after it, so memory follows one direction's search, not the whole comparison. A refused allocation fails the comparison, since a proof over a list cut short could prove an inclusion that does not hold. The change list walks both descriptions keyword by keyword and marks each change as widening, narrowing, both or unknown. A change inside a `oneOf` arm is unknown.
+A comparison proves inclusion each way by a budgeted coinductive search over the two descriptions, with the rules a member carries folded into its node when the first pass cannot decide, and when it cannot prove one, searches for a witness that one side takes and the other refuses, confirmed by checking it against both. Each direction works in one arena reset after it, so memory follows one direction's search, not the whole comparison. A refused allocation fails the comparison, since a proof over a list cut short could prove an inclusion that does not hold. The change list walks both descriptions keyword by keyword and marks each change as widening, narrowing, both or unknown. A change inside a `oneOf` arm is unknown.
+
+---
+
+## 5. `lib/schema/model`: Odin Types as Schemas
+
+`model` compiles an Odin type, with rules from its struct tags and a `Registry`, into a plan that loads, validates, dumps, patches and migrates values of that type, and describes the type as a `rules.Description`. It imports no format: a load reads a `tape.Document` or a format's walk, a dump writes a `tape.Document` or tokens that a format's writer spells, and its tests run over `test/mock`.
+
+### The plan
+
+A member's wire name and flags come from the format's tag key, then the shared `stury` key, read with the same grammar `typed` reads: a backslash makes the byte after it part of the name, and an unknown flag is refused. Rules come from the `model` tag, from the registry's type and field rules, and from carriers (`time.Time`, `uuid.Identifier`, `Email`, `Base64`, `Hex`, `Decimal`, `Number_Text` and `Custom` carriers), and compile to `rules.Leaf`s. A type that holds itself through pointers and one-armed unions compiles. A walk of held types stops where the chain meets a type again, and customs that carry each other are refused. A member offset or count the stream records cannot hold is refused at compile.
+
+### Loading
+
+There are two loads, with the same answers. The document load walks a `tape.Document` with an explicit frame stack. Its scratch follows depth: members, key text and met fields live on stacks cut back as the load leaves an object, and arrays are read through a cursor. Union arms are probed on the load's own stack, charged to its budget, and each value keeps the arm it chose. The streaming load is an `.Expects` hook on a format's walk. Member keys are matched in plan order through `hook.expected_hit`, and list elements are stored through a cursor in the hook's register, calling out only to grow. `load_stream` picks the refusing or plain hook from the resolved duplicate policy. Under `.Last` a failure does not end the walk while a later repeat of the key could replace the failed value. A load reads the facts the document holds, not its format: a tabular document's cells as text, attributes when the document holds them, a date by its date kind, and a number into a time as seconds since the Unix epoch.
+
+### Validating, dumping and describing
+
+`validate` walks a value in memory against its plan. It judges scalars in place, with no frame each, and frees each value's scratch once it is judged, so memory follows depth. A dump writes a value as a document or tokens. It skips omitted members, and compares defaults to scalars and strings directly. The value walk under copy, equality and free keeps its memory to the depth of a value. Every value op takes a tree: a pointer cycle is not supported. `schema` describes the type as what its load takes. A list of bytes is base64 text, an integer map key is spelled canonically, and a time is a string or a number.
+
+### Errors and reports
+
+Without a sink, a load stops at its first failure. With one, it collects every failure in walk order, up to `max_errors`. A problem report spells the entries as tokens, with secret members redacted through the same pattern matcher a dump uses. Pointers to members are written by `tape.pointer_of`, with `~2` for a member named `*` in validator bindings.
+
+### Migrations and generated code
+
+A versioned model reads a document's version under the load's duplicate policy, refusing a repeated version under `.Group`. It runs each step from that version to the target, and validates the source and target against their registered schemas. The plan is validated once per change, in one linear pass. `write_odin` writes Odin types and a `register` proc from a description. Rules a tag cannot hold become a fragment registered as a token literal, which `register_fragment` rebuilds as a schema document. An allocation that fails while writing gives `.Out_Of_Memory`.
 
 ---
 
@@ -181,3 +207,4 @@ A comparison proves inclusion each way by a budgeted coinductive search over the
 - **`lib/schema/check/`:** `plan.odin` (plan and compile), `conjoin.odin`, `evaluated.odin` (what a node evaluates), `arms.odin` (held applicators), `factor.odin` and `factor_array.odin` (factored circuits), `checker.odin` (the hook, `check_stream`, `check_document`), `error.odin`. Tests in `lib/schema/check/test/` run over `test/mock`, including allocation-failure sweeps of compile and check, compile-scale shapes and deep schemas under deadlines.
 - **`lib/schema/ddl/`:** `lex.odin` (tokens and the raw statement skip), `parse.odin` (statements into `Parsed`), `compile.odin` (a table into a description and plan, and `Table_Meta`), `error.odin`. Tests in `lib/schema/ddl/test/` run over `test/mock`, including the spellings of database dumps, allocation-failure sweeps, input past 4 GiB and compile scale.
 - **`lib/schema/schema/`:** `read.odin`, `refs.odin`, `uri.odin`, `drafts.odin`, `document.odin` (reading), `member_names.odin`, `compile.odin`, `convert.odin`, `write.odin`, `tokens.odin`, `report.odin`, `infer.odin`, `sample.odin`, the `compare*.odin` files, `error.odin`, and the vendored meta-schemas in `meta/`. Tests in `lib/schema/schema/test/` run over `test/mock`, including deep schemas and documents on a 1 MiB thread stack and comparisons under refused allocations.
+- **`lib/schema/model/`:** `model.odin` (registry and models), `tags.odin`, `carriers.odin`, `plan.odin`, `load.odin` (the document load), `stream.odin` (the streaming load), `validate.odin`, `dump.odin`, `values.odin`, `defaults.odin`, `describe.odin`, `applicators.odin` (schema fragments judged on load), `validators.odin`, `validators_schema.odin`, `problem.odin`, `redact.odin`, `merge.odin`, `migrate.odin`, `variants.odin`, `before.odin`, and `odin.odin` (the Odin type generator). Tests in `lib/schema/model/test/` run over `test/mock`, with both loads compared on the same inputs, allocation-failure sweeps of the generator, and scratch held to depth under budgets.

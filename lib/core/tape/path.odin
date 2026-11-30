@@ -1,5 +1,8 @@
 package tape
 
+import "base:runtime"
+import "stury:lib/base/spell"
+
 // A path is a sequence of steps from a root value to target values, followed during a streaming read or document query.
 
 // Selects an object member by its decoded key name.
@@ -37,6 +40,31 @@ Step :: union #no_nil {
 	All,
 	Slice,
 	Descend,
+}
+
+// The RFC 6901 pointer of the `Name` and `Index` steps of `steps`, `""` for none, owned by the caller.
+pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string, err: runtime.Allocator_Error) {
+	ibuf: [24]u8 = ---
+	n, escapes := 0, 0
+	for s in steps {
+		n += 1
+		#partial switch v in s {
+		case Name:  e := spell.token_escaped_len(string(v)); n += e; escapes += e - len(v)
+		case Index: n += spell.put_i64(&ibuf[0], i64(v))
+		}
+	}
+	if n == 0 { return "", nil }
+	buf := runtime.mem_alloc_non_zeroed(n, 1, allocator) or_return
+	w := 0
+	for s in steps {
+		buf[w] = '/'
+		w += 1
+		#partial switch v in s {
+		case Name:  w += copy(buf[w:], string(v)) if escapes == 0 else spell.token_escape(buf[w:], string(v))
+		case Index: w += copy(buf[w:], ibuf[:spell.put_i64(&ibuf[0], i64(v))])
+		}
+	}
+	return string(buf[:w]), nil
 }
 
 // How much of a matched value a partial read retains. Scalars are always kept whole.

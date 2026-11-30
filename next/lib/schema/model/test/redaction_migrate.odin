@@ -30,7 +30,7 @@ redaction_secret_tags_dump_and_custom_mask :: proc(t: ^testing.T) {
 		paired_tok: string `json:"tok" stury:"secret"`,
 	}
 
-	m, cerr := model.compile(nil, Creds)
+	m, cerr := model.compile(nil, Creds, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -48,7 +48,7 @@ redaction_secret_tags_dump_and_custom_mask :: proc(t: ^testing.T) {
 			paired_tok = "bearer-xyz",
 		}
 
-		plain_fast, perr1 := json.dump(&m, &c, allocator = a)
+		plain_fast, perr1 := dump_json(&m, &c, allocator = a)
 		defer delete(plain_fast, a)
 		testing.expect_value(t, perr1, nil)
 		testing.expect(t, strings.contains(string(plain_fast), `"password":"hunter2"`))
@@ -56,7 +56,7 @@ redaction_secret_tags_dump_and_custom_mask :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(plain_fast), `"pin":4321`))
 		testing.expect(t, strings.contains(string(plain_fast), `"tok":"bearer-xyz"`))
 
-		red_fast, rerr1 := json.dump(&m, &c, {redact = true}, allocator = a)
+		red_fast, rerr1 := dump_json(&m, &c, {redact = true}, allocator = a)
 		defer delete(red_fast, a)
 		testing.expect_value(t, rerr1, nil)
 		rs := string(red_fast)
@@ -70,7 +70,7 @@ redaction_secret_tags_dump_and_custom_mask :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(rs, "4321"))
 		testing.expect(t, !strings.contains(rs, "bearer-xyz"))
 
-		red_pretty, rerr2 := json.dump(&m, &c, {redact = true, redact_mask = "***"}, {indent = 2}, allocator = a)
+		red_pretty, rerr2 := dump_json(&m, &c, {redact = true, redact_mask = "***"}, {indent = 2}, allocator = a)
 		defer delete(red_pretty, a)
 		testing.expect_value(t, rerr2, nil)
 		testing.expect(t, strings.contains(string(red_pretty), `"password": "***"`))
@@ -102,7 +102,7 @@ redaction_arbitrary_paths_and_wildcards :: proc(t: ^testing.T) {
 		meta:    map[string]string,
 	}
 
-	m, cerr := model.compile(nil, Nested)
+	m, cerr := model.compile(nil, Nested, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -118,7 +118,7 @@ redaction_arbitrary_paths_and_wildcards :: proc(t: ^testing.T) {
 	}
 	paths := []string{"/auth/token", "/headers/*/value", "/meta/secret_note"}
 
-	out_fast, err1 := json.dump(&m, &v, {redact_paths = paths, redact_mask = "MASKED"})
+	out_fast, err1 := dump_json(&m, &v, {redact_paths = paths, redact_mask = "MASKED"})
 	defer delete(out_fast)
 	testing.expect_value(t, err1, nil)
 
@@ -155,7 +155,7 @@ redaction_errors_and_problem_never_leak_secrets :: proc(t: ^testing.T) {
 		}
 	})
 
-	m, cerr := model.compile(&reg, Login)
+	m, cerr := model.compile(&reg, Login, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -179,7 +179,7 @@ redaction_errors_and_problem_never_leak_secrets :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, found_pw)
 
-		p, perr := model.problem(sink.entries[:], "Bad Login", 422, opts = {redact = true, redact_mask = "[HIDDEN]", redact_paths = {"/note"}})
+		p, perr := model.problem(sink.entries[:], "Bad Login", 422, opts = {redact_mask = "[HIDDEN]", redact_paths = {"/note"}})
 		defer model.problem_destroy(p)
 		testing.expect_value(t, perr, runtime.Allocator_Error.None)
 		for pe in p.errors {
@@ -194,7 +194,7 @@ redaction_errors_and_problem_never_leak_secrets :: proc(t: ^testing.T) {
 		tt: write.Token_Tape
 		testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), runtime.Allocator_Error.None)
 		defer write.token_tape_drop(&tt)
-		testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p, opts = {redact = true, redact_mask = "[HIDDEN]", redact_paths = {"/note"}}), nil)
+		testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p.title, p.status, p.type, opts = {redact_mask = "[HIDDEN]", redact_paths = {"/note"}}), nil)
 		doc, derr := write.token_tape_document(&tt)
 		testing.expect_value(t, derr, runtime.Allocator_Error.None)
 		bytes, _, werr := json.write(&doc)
@@ -445,7 +445,7 @@ named_validators_x_stury_validators_schema_roundtrip :: proc(t: ^testing.T) {
 	_ = model.register_named_validator(&reg_sku, "sku_prefix", string, check_sku)
 	_ = model.register(&reg_sku, model.Type_Rule{Sku, "validate=sku_prefix"})
 
-	om, ocerr := model.compile(&reg_sku, Order)
+	om, ocerr := model.compile(&reg_sku, Order, "json")
 	defer model.destroy(&om)
 	testing.expect_value(t, ocerr, nil)
 
@@ -481,11 +481,11 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 		retries:        int `model:">=0,<=10"`,
 	}
 
-	m1, e1 := model.compile(nil, Config_V1)
+	m1, e1 := model.compile(nil, Config_V1, "json")
 	defer model.destroy(&m1)
-	m2, e2 := model.compile(nil, Config_V2)
+	m2, e2 := model.compile(nil, Config_V2, "json")
 	defer model.destroy(&m2)
-	m3, e3 := model.compile(nil, Config_V3)
+	m3, e3 := model.compile(nil, Config_V3, "json")
 	defer model.destroy(&m3)
 	testing.expect(t, e1 == nil && e2 == nil && e3 == nil)
 
@@ -545,7 +545,7 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 
 		testing.expect_value(t, model.verify_migration_plan_compat(&plan, allocator = a), nil)
 
-		vm := model.Versioned_Model(Config_V3){target = &m3, plan = plan}
+		vm := model.Versioned_Model(Config_V3){target = &m3, plan = &plan}
 		v1_doc, berr := json.build(transmute([]u8)string(`{"schema_version":1,"host":"api.internal"}`), allocator = a)
 		defer tape.destroy(&v1_doc)
 		testing.expect_value(t, berr, nil)
@@ -578,9 +578,9 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 		defer model.destroy(&reg_closed)
 		_ = model.register_extra(&reg_closed, Config_V3, .Forbid)
 		_ = model.register_extra(&reg_closed, Config_V4, .Forbid)
-		m3c, e3c := model.compile(&reg_closed, Config_V3, allocator = a)
+		m3c, e3c := model.compile(&reg_closed, Config_V3, "json", allocator = a)
 		defer model.destroy(&m3c)
-		m4c, e4c := model.compile(&reg_closed, Config_V4, allocator = a)
+		m4c, e4c := model.compile(&reg_closed, Config_V4, "json", allocator = a)
 		defer model.destroy(&m4c)
 		testing.expect(t, e3c == nil && e4c == nil)
 		d3, d3err := model.schema(&m3c, .Load, a); defer rules.description_destroy(&d3)
@@ -715,19 +715,19 @@ audit_secret_judged_unique_one_match_and_schema_and_stury_flags :: proc(t: ^test
 		}
 	})
 
-	m, cerr := model.compile(&reg, Vault)
+	m, cerr := model.compile(&reg, Vault, "json")
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
 	v_empty := Vault{codes = {"a", "b"}, token = ""}
-	d_empty, derr1 := json.dump(&m, &v_empty, {redact = true})
+	d_empty, derr1 := dump_json(&m, &v_empty, {redact = true})
 	defer delete(d_empty)
 	testing.expect_value(t, derr1, nil)
 	testing.expect(t, !strings.contains(string(d_empty), `"token"`))
 	testing.expect(t, strings.contains(string(d_empty), `"codes":"[REDACTED]"`))
 
 	v_full := Vault{codes = {"a", "b"}, token = "supersecret"}
-	d_full, derr2 := json.dump(&m, &v_full, {redact = true})
+	d_full, derr2 := dump_json(&m, &v_full, {redact = true})
 	defer delete(d_full)
 	testing.expect_value(t, derr2, nil)
 	testing.expect(t, strings.contains(string(d_full), `"token":"[REDACTED]"`))
@@ -803,7 +803,7 @@ audit_secret_judged_unique_one_match_and_schema_and_stury_flags :: proc(t: ^test
 		defer model.destroy(&reg2)
 		testing.expect_value(t, model.register_schema(&reg2, Secret_Box, &frag), runtime.Allocator_Error.None)
 
-		hm, hcerr := model.compile(&reg2, Holder)
+		hm, hcerr := model.compile(&reg2, Holder, "json")
 		defer model.destroy(&hm)
 		testing.expect_value(t, hcerr, nil)
 
@@ -912,7 +912,7 @@ audit_strict_version_token_rejections_and_nil_compat :: proc(t: ^testing.T) {
 
 	// Reject unsupported `dups = .All` in `migrate_document` and `versioned_load_document`.
 	Item :: struct { version: int }
-	mi, mie := model.compile(nil, Item)
+	mi, mie := model.compile(nil, Item, "json")
 	defer model.destroy(&mi)
 	testing.expect_value(t, mie, nil)
 	testing.expect_value(t, model.register_version_model(&p, 2, &mi), nil)
@@ -922,7 +922,7 @@ audit_strict_version_token_rejections_and_nil_compat :: proc(t: ^testing.T) {
 	_, _, dups_err := model.migrate_document(&p, &ok_doc, opts = {dups = .All})
 	dme, dok := dups_err.(model.Model_Error)
 	testing.expectf(t, dok && dme.kind == .Bad_Option && dme.want.text == "dups", "expected Bad_Option dups, got %v", dups_err)
-	vm := model.Versioned_Model(Item){target = &mi, plan = p}
+	vm := model.Versioned_Model(Item){target = &mi, plan = &p}
 	out_item: Item
 	_, vdups_err := model.versioned_load_document(&vm, &ok_doc, &out_item, migrate_opts = {dups = .All})
 	vdme, vdok := vdups_err.(model.Model_Error)

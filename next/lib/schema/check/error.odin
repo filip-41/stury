@@ -105,42 +105,6 @@ result_destroy :: proc(r: ^Result) {
 	r^ = {}
 }
 
-// Formats `steps` as an RFC 6901 JSON Pointer (`""` for empty, `"/a/0/b~1c"` otherwise).
-format_pointer :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	if len(steps) == 0 { return "", nil }
-	b, err := strings.builder_make(0, len(steps) * 8, allocator)
-	if err != nil { return "", err }
-	for s in steps {
-		if _, werr := strings.write_byte(&b, '/'); werr != nil {
-			strings.builder_destroy(&b)
-			return "", werr
-		}
-		#partial switch v in s {
-		case tape.Name:
-			for c in transmute([]u8)string(v) {
-				ok := true
-				switch c {
-				case '~': ok = strings.write_string(&b, "~0") == 2
-				case '/': ok = strings.write_string(&b, "~1") == 2
-				case:
-					_, werr := strings.write_byte(&b, c)
-					ok = werr == nil
-				}
-				if !ok {
-					strings.builder_destroy(&b)
-					return "", .Out_Of_Memory
-				}
-			}
-		case tape.Index:
-			if _, werr := strings.write_int(&b, int(v)); werr != nil {
-				strings.builder_destroy(&b)
-				return "", werr
-			}
-		}
-	}
-	return strings.to_string(b), nil
-}
-
 @(private)
 clone_steps :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> ([]tape.Step, runtime.Allocator_Error) {
 	if len(steps) == 0 { return nil, nil }

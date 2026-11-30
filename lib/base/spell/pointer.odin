@@ -64,17 +64,9 @@ pointer_split :: proc(ptr: string, allocator: runtime.Allocator) -> (p: Pointer,
 		raw := pointer_raw_token(ptr, at)
 		at += len(raw) + 1
 		if token_escaped(raw) {
-			start := used
-			for j := 0; j < len(raw); j += 1 {
-				if raw[j] == '~' {
-					j += 1
-					store[used] = '~' if raw[j] == '0' else '/'
-				} else {
-					store[used] = raw[j]
-				}
-				used += 1
-			}
-			raw = string(store[start:used])
+			n := token_unescape(store[used:], raw)
+			raw = string(store[used:][:n])
+			used += n
 		}
 		tokens[t] = raw
 	}
@@ -84,6 +76,57 @@ pointer_split :: proc(ptr: string, allocator: runtime.Allocator) -> (p: Pointer,
 pointer_destroy :: proc(p: Pointer, allocator: runtime.Allocator) {
 	delete(p.store, allocator)
 	delete(p.tokens, allocator)
+}
+
+// The length of `token` written as a pointer token, with `~` as `~0` and `/` as `~1`.
+@(require_results)
+token_escaped_len :: proc "contextless" (token: string) -> int {
+	n := len(token)
+	for c in transmute([]u8)token {
+		if c == '~' || c == '/' {
+			n += 1
+		}
+	}
+	return n
+}
+
+// Writes `token` as a pointer token into `buf`, which holds at least `token_escaped_len(token)` bytes, and returns the
+// bytes written.
+token_escape :: proc "contextless" (buf: []u8, token: string) -> (w: int) {
+	plain := 0
+	for plain < len(token) && token[plain] != '~' && token[plain] != '/' {
+		plain += 1
+	}
+	w = copy(buf, token[:plain])
+	for c in transmute([]u8)token[plain:] {
+		switch c {
+		case '~':
+			buf[w], buf[w + 1] = '~', '0'
+			w += 2
+		case '/':
+			buf[w], buf[w + 1] = '~', '1'
+			w += 2
+		case:
+			buf[w] = c
+			w += 1
+		}
+	}
+	return
+}
+
+// Writes the token pointer token `raw` names into `buf`, which holds at least `len(raw)` bytes, and returns the bytes
+// written. Every `~` in `raw` is followed by `0` or `1`, as `pointer_split` checks.
+token_unescape :: proc "contextless" (buf: []u8, raw: string) -> (w: int) {
+	for j := 0; j < len(raw); j += 1 {
+		if raw[j] == '~' {
+			j += 1
+			buf[w] = '~' if raw[j] == '0' else '/'
+		} else {
+			buf[w] = raw[j]
+		}
+		w += 1
+	}
+	return
 }
 
 // The index a pointer token names: `-` is the end of an array (`append_end`), a decimal without a leading zero is

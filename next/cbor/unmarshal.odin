@@ -73,9 +73,6 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 	when REFUSE {
 		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 			on :: #force_inline proc "contextless" (h: ^typed.Refusing_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-				if t.role == .Tag {
-					note_epoch(&h.epoch, h.base, t)
-				}
 				return typed.refusing_hook(h, s, t, number_in_place)
 			}
 			end, err, tolerated := walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
@@ -85,9 +82,6 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 	} else {
 		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 			on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-				if t.role == .Tag {
-					note_epoch(&h.epoch, h.base, t)
-				}
 				return typed.text_hook(h, s, t, number_in_place)
 			}
 			return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
@@ -96,13 +90,3 @@ unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: 
 	}
 }
 
-// Sets `epoch` to where tag fact `t` of the item at `base` ends when it is tag 1, whose number of seconds since the Unix
-// epoch a `time.Time` takes.
-@(private)
-note_epoch :: #force_no_inline proc "contextless" (epoch: ^u64, base: [^]u8, t: tape.Token) {
-	if t.kind == .Number {
-		if n := number_value(base[:t.lo + u64(t.n)], t); n.kind == .Int && n.bits == 1 {
-			epoch^ = t.lo + u64(t.n)
-		}
-	}
-}

@@ -4,6 +4,7 @@ package schema
 
 import "base:runtime"
 import "core:mem"
+import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -81,9 +82,22 @@ compare :: proc(old, new: ^rules.Description, opts := Compare_Options{}, allocat
 	return
 }
 
-// `compare` with its working memory in `inner` and its result in `allocator`.
+// `compare` with its working memory in `inner` and its result in `allocator`. The members' own rules are folded into
+// their nodes only when the first pass cannot decide and a side carries such rules, since folding gives every such
+// member a node of its own.
 @(private = "file")
 compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, allocator, inner: runtime.Allocator) -> (r: Comparison, err: runtime.Allocator_Error) {
+	r = compare_pass(old, new, opts, allocator, inner, false) or_return
+	undecided := r.old_in_new.verdict == .Unknown || r.new_in_old.verdict == .Unknown
+	if !undecided || !(members_carry_rules(old.objects[:]) || members_carry_rules(new.objects[:])) {
+		return
+	}
+	comparison_destroy(&r)
+	return compare_pass(old, new, opts, allocator, inner, true)
+}
+
+@(private = "file")
+compare_pass :: proc(old, new: ^rules.Description, opts: Compare_Options, allocator, inner: runtime.Allocator, fold: bool) -> (r: Comparison, err: runtime.Allocator_Error) {
 	r.arena = runtime.new(mem.Dynamic_Arena, allocator) or_return
 	mem.dynamic_arena_init(r.arena, allocator, allocator)
 	defer if err != nil {
@@ -102,6 +116,10 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 
 	old_on := asserting(old, opts.format_assert, scratch)
 	new_on := asserting(new, opts.format_assert, scratch)
+	if fold {
+		old_on = folded(old_on, scratch) or_return
+		new_on = folded(new_on, scratch) or_return
+	}
 
 	a := Side{d = &old_on, allocator = inner}
 	b := Side{d = &new_on, allocator = inner}
@@ -117,7 +135,46 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 }
 
 @(private = "file")
-side_destroy :: proc(s: ^Side) {
+members_carry_rules ::proc(objects: []rules.Object) -> bool {
+	for &o in objects {
+		for &m in o.members {
+			if m.rules != {} {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// `d` with each member's own rules merged into a copy of its node, so the proofs see them as node rules. A member whose
+// rules clash with its node's keeps them, and the proof names that member as the reason it cannot decide. The copies
+// live in `scratch`, which also holds the nodes and objects the result shares with `d`.
+@(private = "file")
+folded ::proc(d: rules.Description, scratch: runtime.Allocator) -> (out: rules.Description, err: runtime.Allocator_Error) {
+	out = d
+	out.nodes = slice.clone_to_dynamic(d.nodes[:], scratch) or_return
+	out.objects = slice.clone_to_dynamic(d.objects[:], scratch) or_return
+	for &o in out.objects {
+		o.members = slice.clone(o.members, scratch) or_return
+		for &m in o.members {
+			if m.rules == {} || m.node == rules.NONE || int(m.node) >= len(d.nodes) {
+				continue
+			}
+			node := out.nodes[m.node]
+			merged, clash := rules.merged(&node, m.rules)
+			if clash != "" {
+				continue
+			}
+			node.rules = merged
+			append(&out.nodes, node) or_return
+			m.node, m.rules = rules.Node_Index(len(out.nodes) - 1), {}
+		}
+	}
+	return
+}
+
+@(private = "file")
+side_destroy ::proc(s: ^Side) {
 	for _, j in s.judges {
 		if j != nil {
 			check.plan_destroy(j)

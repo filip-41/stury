@@ -188,7 +188,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				return nil, nil
 			}
 			for p, i in o.patterns {
-				re, rerr := rules.program_of(&b.programs, p.expression, arena, b.tables)
+				re, rerr := rules.program_of(&b.programs, p.expression, arena, b.tables, automaton = false)
 				if rerr.kind != .None {
 					refuse_plan(b, .No_Memory if rerr.kind == .Memory else .Unsupported, "patternProperties")
 					return nil, nil
@@ -494,7 +494,7 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 			l := &h.plan.leaves[fl.leaf - 1]
 			fails: rules.Failures
 			if root_k == .Object || root_k == .Array {
-				fails += container_leaf_fails(l, .Object if root_k == .Object else .Array)
+				fails += rules.judge_container(l, .Object if root_k == .Object else .Array)
 				lo, hi := l.min_items, l.max_items
 				if root_k == .Object { lo, hi = l.min_members, l.max_members }
 				if !counted && (lo > 0 || hi < max(u64)) {

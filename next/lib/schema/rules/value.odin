@@ -60,10 +60,10 @@ aliases_buf :: #force_inline proc "contextless" (s: string, buf: []u8) -> bool {
 	return p >= lo && p < lo + uintptr(len(buf))
 }
 
-@(private = "file")
+@(private)
 Read_Status :: enum u8 { Ok, Undecodable, Out_Of_Memory }
 
-@(private = "file")
+@(private)
 Number_Status :: enum u8 { Ok, Not_Number, Out_Of_Memory }
 
 @(private = "file")
@@ -84,7 +84,7 @@ value_string :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (s:
 	return "", false, false
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 string_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: []u8, status: Read_Status) {
 	#partial switch x in v {
 	case string: return x, nil, .Ok
@@ -174,7 +174,7 @@ decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc
 	return "", false, .Not_Number
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
 	#partial switch x in v {
 	case i64: return format_i64_num(x, buf, allocator)

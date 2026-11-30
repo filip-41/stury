@@ -1,4 +1,4 @@
-// Deep transactional `patch` / `merge` with >128-field structs, budgets, and recursive `Maybe(struct)` patching.
+// Transactional `patch`: reads a document onto an existing value, field by field into nested structs and `Maybe(struct)`s.
 package model
 
 import "base:runtime"
@@ -6,18 +6,26 @@ import "core:mem"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
+// The fields a patch names in one struct. `children` is indexed by field and holds a node for each field that is itself
+// patched, nil for the others. `set_null` and `partial_maybe` are for a `Maybe(struct)`: the patch says null, or patches
+// the struct inside.
 @(private)
-Patch_Node :: struct { struct_idx: i32, present: Fields_Set, set_null, partial_maybe: bool, children: map[int]^Patch_Node }
+Patch_Node :: struct { struct_idx: i32, present: Fields_Set, set_null, partial_maybe: bool, children: []^Patch_Node }
 
+// The node of field `fi` of `parent`, a struct of `fields` fields, made on first use. Nil when `scratch` is out of memory.
 @(private)
-alloc_patch_child :: proc(parent: ^Patch_Node, fi: int, scratch: runtime.Allocator) -> ^Patch_Node {
-	if parent.children == nil { m, merr := make(map[int]^Patch_Node, 4, scratch); if merr != nil { return nil }; parent.children = m }
-	if existing, ok := parent.children[fi]; ok { return existing }
-	child, err := new(Patch_Node, scratch); if err != nil { return nil }; child.struct_idx = -1
-	if _, merr := map_insert(&parent.children, fi, child); merr != nil { return nil }
-	return child
+alloc_patch_child :: proc(parent: ^Patch_Node, fi, fields: int, scratch: runtime.Allocator) -> ^Patch_Node {
+	if parent.children == nil { children, err := make([]^Patch_Node, fields, scratch); if err != nil { return nil }; parent.children = children }
+	if parent.children[fi] == nil {
+		child, err := new(Patch_Node, scratch); if err != nil { return nil }
+		child.struct_idx = -1
+		parent.children[fi] = child
+	}
+	return parent.children[fi]
 }
 
+// Reads `body` and applies it to `existing`, which must hold a `Fields_Set` at the root. On any error `existing` is
+// untouched. A partial document is refused.
 @(require_results)
 patch :: proc(
 	m: ^Model($T), existing: ^T, body: []u8, format: ^tape.Format, reads: ^tape.Reads,
@@ -27,8 +35,9 @@ patch :: proc(
 	policy, ok := resolve_dups(opts.dups, format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc))
 	scratch_begin(sp, opts, allocator); defer scratch_end(sp)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
 	doc, berr := reads.build(format, body, {budget = opts.budget, dups = policy, format = format_opts, scratch = sp.scratch}, sp.scratch)
-	if berr != nil { return map_build_fault(berr, sink, allocator) }
+	if berr != nil { return map_build_fault(berr, sink) }
 	defer tape.destroy(&doc)
 	return patch_document(m, existing, &doc, sink, opts, allocator)
 }
@@ -40,7 +49,7 @@ patch_document :: proc(m: ^Model($T), existing: ^T, doc: ^tape.Document, sink: ^
 	return patch_value(m, existing, rules.Node_Ref{doc, tape.ROOT}, sink, opts, allocator)
 }
 
-@(require_results)
+@(private, require_results)
 patch_value :: proc(m: ^Model($T), existing: ^T, v: rules.Value, sink: ^Sink = nil, opts := Load_Opts{}, allocator := context.allocator) -> Error {
 	if m == nil || existing == nil || len(m.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
 	root_tn := &m.plan.nodes[m.plan.root]
@@ -49,6 +58,7 @@ patch_value :: proc(m: ^Model($T), existing: ^T, v: rules.Value, sink: ^Sink = n
 	policy, ok := resolve_dups(opts.dups, fmt); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc))
 	scratch_begin(sp, opts, allocator); defer scratch_end(sp)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
 	from := len(sink.entries) if sink != nil else 0
 	l, lerr := loader_make(&m.plan, m.judging, policy, opts.budget, sink, sp.out, sp.scratch, validators = opts.validators)
 	if lerr != nil { return scratch_oom_error(sp) }
@@ -59,9 +69,7 @@ patch_value :: proc(m: ^Model($T), existing: ^T, v: rules.Value, sink: ^Sink = n
 	if sink != nil { order_sink(sink, from) }
 	err := loader_result_err(&l, sp)
 	if err == nil {
-		if jerr := merge_struct(.Prepare, &m.plan, &root_patch, uintptr(existing), uintptr(&changes), sp.out, sp.scratch); jerr != nil {
-			err = scratch_oom_error(sp) if opts.budget.memory > 0 else Error(jerr)
-		}
+		if merge_struct(.Prepare, &m.plan, &root_patch, uintptr(existing), uintptr(&changes), sp.out, sp.scratch) != nil { err = scratch_oom_error(sp) }
 	}
 	merged := existing^
 	if err == nil {
@@ -74,6 +82,9 @@ patch_value :: proc(m: ^Model($T), existing: ^T, v: rules.Value, sink: ^Sink = n
 	return nil
 }
 
+// The three passes that make a patch transactional. `.Prepare` may allocate and touches only `changes`, so a failure
+// leaves `existing` intact. `.Move` allocates nothing and writes only the merged copy. `.Free_Old` frees what the patch
+// replaced in `existing`, once validation has passed. Only `.Prepare` can fail.
 @(private)
 Merge_Step :: enum u8 { Prepare, Move, Free_Old }
 

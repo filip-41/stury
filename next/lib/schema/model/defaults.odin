@@ -12,8 +12,10 @@ import "stury:lib/base/kernel"
 
 Make_Default :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runtime.Allocator_Error
 
+// `Pod` copies `size` bytes, `String` clones the bytes, `Complex` copies through `copy_value`. `is_zero` lets the plan
+// leave zero defaults unwritten. A `constant` default's `data` is a `^Constant`, a factory's is the caller's proc.
 @(private)
-Default_Of :: struct { type: typeid, field: string, make: Make_Default, data: rawptr }
+Default_Of :: struct { type: typeid, field: string, make: Make_Default, data: rawptr, constant: bool }
 @(private)
 Constant_Kind :: enum u8 { Complex, Pod, String }
 @(private)
@@ -38,8 +40,8 @@ bytes_all_zero :: proc "contextless" (p: rawptr, n: int) -> bool {
 }
 
 @(private)
-default_is_zero :: proc "contextless" (make_fn: Make_Default, data: rawptr) -> bool {
-	return data != nil && (make_fn == copied_pod || make_fn == copied_string) && (^Constant)(data).is_zero
+default_is_zero :: proc "contextless" (d: Default_Of) -> bool {
+	return d.constant && d.data != nil && (^Constant)(d.data).is_zero
 }
 
 @(private)
@@ -54,13 +56,14 @@ default_constant :: proc(reg: ^Registry, member: ^runtime.Type_Info, field: stri
 	return held, nil
 }
 
+// A factory keeps the caller's `data` pointer, which must outlive every model compiled from the registry.
 @(private)
 copied_defaults :: proc(reg: ^Registry, arena, scratch: runtime.Allocator) -> (out: []Default_Of, err: Error) {
 	if reg == nil || len(reg.loads.defaults) == 0 { return nil, nil }
 	out = make([]Default_Of, len(reg.loads.defaults), scratch) or_return
 	for x, i in reg.loads.defaults {
 		out[i] = x
-		if x.make != copied_constant || x.data == nil { continue }
+		if !x.constant || x.data == nil { continue }
 		from := (^Constant)(x.data)
 		c := new(Constant, arena) or_return; c^ = from^
 		c.value = mem.alloc(max(from.type.size, 1), from.type.align, arena) or_return
@@ -100,14 +103,17 @@ default_into :: proc(slot: rawptr, member: ^runtime.Type_Info, value: any, a: ru
 	if u, is_u := runtime.type_info_base(member).variant.(^runtime.Type_Info_Union); is_u && len(u.variants) == 1 && !u.no_nil {
 		fits = default_into(slot, u.variants[0], value, a) or_return
 		if fits && !reflect.type_info_union_is_pure_maybe(u^) && u.tag_type != nil && u.tag_offset < uintptr(member.size) {
+			when ODIN_ENDIAN != .Little { #panic("default_into requires little-endian") }
 			one := u64(1); mem.copy(rawptr(uintptr(slot) + u.tag_offset), &one, u.tag_type.size)
 		}
 	}
 	return
 }
 
+// Stores a numeric literal into a member of another numeric type, only when its value is exactly representable there.
 @(private)
 store_number :: proc(slot: rawptr, to: ^runtime.Type_Info, from: any) -> bool {
+	when ODIN_ENDIAN != .Little { #panic("store_number requires little-endian") }
 	n: i128; x: f64; is_int, valid: bool
 	#partial switch v in runtime.type_info_base(type_info_of(from.id)).variant {
 	case ^runtime.Type_Info_Integer: is_int = true; if v.signed { i, ok := reflect.as_i64(from); n, valid = i128(i), ok } else { u, ok := reflect.as_u64(from); n, valid = i128(u), ok }
@@ -115,30 +121,38 @@ store_number :: proc(slot: rawptr, to: ^runtime.Type_Info, from: any) -> bool {
 	}
 	if !valid { return false }
 	#partial switch t in runtime.type_info_base(to).variant {
-	case ^runtime.Type_Info_Integer:
-		if to.size > 8 || t.endianness != .Platform { return false }
-		if !is_int {
-			if math.is_nan(x) || math.is_inf(x, 0) || math.trunc(x) != x { return false }
-			if t.signed { if x < f64(min(i64)) || x >= 9223372036854775808.0 { return false }; n = i128(i64(x)) } else {
-				if x < 0 || x >= 18446744073709551616.0 { return false }; n = i128(u64(x))
-			}
-		}
-		bits := uint(to.size) * 8
-		low, high := -(i128(1) << (bits - 1)) if t.signed else i128(0), (i128(1) << (bits - 1)) - 1 if t.signed else (i128(1) << bits) - 1
-		if n < low || n > high { return false }
-		mem.copy(slot, &n, to.size); return true
-	case ^runtime.Type_Info_Float:
-		if t.endianness != .Platform { return false }
-		f := x if !is_int else f64(n)
-		if is_int && (f < f64(min(i64)) || f >= 18446744073709551616.0 || (i128(u64(f)) if f >= 0 else i128(i64(f))) != n) { return false }
-		switch to.size {
-		case 8: (^f64)(slot)^ = f
-		case 4: narrow := f32(f); if f64(narrow) != f && !math.is_nan(f) { return false }; (^f32)(slot)^ = narrow
-		case: return false
-		}
-		return true
+	case ^runtime.Type_Info_Integer: return t.endianness == .Platform && store_integer(slot, to.size, t.signed, n, x, is_int)
+	case ^runtime.Type_Info_Float:   return t.endianness == .Platform && store_float(slot, to.size, n, x, is_int)
 	}
 	return false
+}
+
+@(private)
+store_integer :: proc(slot: rawptr, size: int, signed: bool, n: i128, x: f64, is_int: bool) -> bool {
+	if size > 8 { return false }
+	n := n
+	if !is_int {
+		if math.is_nan(x) || math.is_inf(x, 0) || math.trunc(x) != x { return false }
+		if signed { if x < f64(min(i64)) || x >= 9223372036854775808.0 { return false }; n = i128(i64(x)) } else {
+			if x < 0 || x >= 18446744073709551616.0 { return false }; n = i128(u64(x))
+		}
+	}
+	bits := uint(size) * 8
+	low, high := -(i128(1) << (bits - 1)) if signed else i128(0), (i128(1) << (bits - 1)) - 1 if signed else (i128(1) << bits) - 1
+	if n < low || n > high { return false }
+	mem.copy(slot, &n, size); return true
+}
+
+@(private)
+store_float :: proc(slot: rawptr, size: int, n: i128, x: f64, is_int: bool) -> bool {
+	f := x if !is_int else f64(n)
+	if is_int && (f < f64(min(i64)) || f >= 18446744073709551616.0 || (i128(u64(f)) if f >= 0 else i128(i64(f))) != n) { return false }
+	switch size {
+	case 8: (^f64)(slot)^ = f
+	case 4: narrow := f32(f); if f64(narrow) != f && !math.is_nan(f) { return false }; (^f32)(slot)^ = narrow
+	case: return false
+	}
+	return true
 }
 
 @(private)
@@ -150,7 +164,7 @@ type_name_short :: proc(ti: ^runtime.Type_Info) -> string {
 	case ^runtime.Type_Info_Boolean: return "bool"
 	case ^runtime.Type_Info_Integer:
 		idx := intrinsics.count_trailing_zeros(ti.size)
-		names := [4]string{"i8", "i16", "i32", "int"} if v.signed else [4]string{"u8", "u16", "u32", "u64"}
+		names := [4]string{"i8", "i16", "i32", "i64"} if v.signed else [4]string{"u8", "u16", "u32", "u64"}
 		if idx < 4 { return names[idx] }
 	case ^runtime.Type_Info_Float:   return "f32" if ti.size == 4 else "f64"
 	case ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Array: return "array"

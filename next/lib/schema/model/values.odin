@@ -1,4 +1,13 @@
-// Deep copy, structural equality, and iterative free over arbitrary Odin values (O(1) native stack).
+// Deep copy, structural equality and free over arbitrary Odin values.
+//
+// The walk keeps its pending work in a stack of frames on the heap, one chain of frames per level of nesting, so the
+// native stack stays flat and the memory used follows the depth of a value, not its element count. Every op takes a
+// tree: Copy and Equal of a pointer cycle never end, and Free of one releases a block twice.
+//
+// Copy needs a zeroed destination and leaves it partly built when it fails, so the caller frees it. Equal ignores
+// padding and compares floats by value, so `-0.0` equals `0.0` and NaN equals nothing. Free zeroes nothing inside
+// the value. Pointers to a type copy their target. A multi-pointer, an `any`, a procedure and a raw union are plain
+// bytes and are copied and compared as such.
 package model
 
 import "base:runtime"
@@ -8,46 +17,76 @@ import "core:strings"
 
 @(private)
 Values_Op :: enum u8 { Copy, Equal, Free }
+
+// A `Range` walks the elements of type `ti` from `a` (and `b`) up to the address `extra`, `Fields` the fields of the
+// struct `ti` from index `extra`, `Map_Entries` the map `ti` from iterator position `extra`. `Map_Insert` adds the
+// copied entry staged in key buffer `b` and value buffer `extra` to the map `a`.
 @(private)
-Copy_Frame_Kind :: enum u8 { Value, Free_Block, Free_Map, Copy_Map_Insert }
+Frame_Kind :: enum uintptr { Value, Range, Fields, Map_Entries, Free_Block, Free_Map, Map_Insert }
 @(private)
-Copy_Frame :: struct { kind: Copy_Frame_Kind, a, b: rawptr, ti: ^runtime.Type_Info, alloc: runtime.Allocator, map_info: ^runtime.Map_Info, key_ti, val_ti: ^runtime.Type_Info, key_buf, val_buf: rawptr }
-@(private)
-Copy_Stack :: struct { inline: [32]Copy_Frame, n: int, spilled: bool, dyn: [dynamic]Copy_Frame }
+Frame :: struct { kind: Frame_Kind, ti: ^runtime.Type_Info, a, b: rawptr, extra: uintptr, alloc: runtime.Allocator }
 
 @(private)
-cs_push :: #force_inline proc(s: ^Copy_Stack, f: Copy_Frame) -> runtime.Allocator_Error {
-	if !s.spilled {
-		if s.n < len(s.inline) { s.inline[s.n] = f; s.n += 1; return nil }
-		reserve(&s.dyn, len(s.inline) * 2) or_return; append(&s.dyn, ..s.inline[:s.n]) or_return; s.spilled = true
+INLINE_FRAMES :: 8
+
+// The first frames live inline, the rest in `dyn`, which holds all of them once `cap(dyn)` is not zero.
+@(private)
+Frame_Stack :: struct { inline: [INLINE_FRAMES]Frame, n: int, dyn: [dynamic]Frame }
+
+@(private)
+frames_of :: #force_inline proc(s: ^Frame_Stack) -> []Frame { return s.dyn[:] if cap(s.dyn) > 0 else s.inline[:s.n] }
+
+@(private)
+cs_push :: #force_inline proc(s: ^Frame_Stack, f: Frame) -> runtime.Allocator_Error {
+	if cap(s.dyn) == 0 {
+		if s.n < INLINE_FRAMES { s.inline[s.n] = f; s.n += 1; return nil }
+		reserve(&s.dyn, INLINE_FRAMES * 4) or_return; append(&s.dyn, ..s.inline[:]) or_return
 	}
 	_, err := append(&s.dyn, f); return err
 }
 
 @(private)
+cs_pop :: #force_inline proc(s: ^Frame_Stack) -> Frame {
+	if cap(s.dyn) > 0 { return pop(&s.dyn) }
+	s.n -= 1; return s.inline[s.n]
+}
+
+// `allocator` owns the copies, `scratch` holds the frame stack once it outgrows its inline part and the entries of a
+// map copy before they are inserted.
+@(private)
 values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: runtime.Allocator, scratch := context.allocator) -> (same: bool, err: runtime.Allocator_Error) {
 	scr := scratch if scratch.procedure != nil else (allocator if allocator.procedure != nil else context.allocator)
-	st: Copy_Stack; st.dyn.allocator = scr
+	st: Frame_Stack = ---; st.n, st.dyn = 0, nil; st.dyn.allocator = scr
 	defer {
-		for f in (st.dyn[:] if st.spilled else st.inline[:st.n]) {
-			if f.kind == .Copy_Map_Insert { runtime.mem_free(f.key_buf, scr); runtime.mem_free(f.val_buf, scr) }
-		}
-		if st.spilled { delete(st.dyn) }
+		for f in frames_of(&st) { if f.kind == .Map_Insert { runtime.mem_free(f.b, scr); runtime.mem_free(rawptr(f.extra), scr) } }
+		if cap(st.dyn) > 0 { delete(st.dyn) }
 	}
 	cs_push(&st, {kind = .Value, a = a, b = b, ti = ti, alloc = allocator}) or_return
 
-	for (len(st.dyn) if st.spilled else st.n) > 0 {
-		f: Copy_Frame
-		if st.spilled { f = pop(&st.dyn) } else { st.n -= 1; f = st.inline[st.n] }
+	for len(frames_of(&st)) > 0 {
+		f := cs_pop(&st)
 		switch f.kind {
 		case .Free_Block: if f.a != nil { runtime.mem_free(f.a, f.alloc) }; continue
-		case .Free_Map:   _ = runtime.map_free_dynamic((^runtime.Raw_Map)(f.a)^, f.map_info); continue
-		case .Copy_Map_Insert:
-			_, failed := runtime.__dynamic_map_set_without_hash((^runtime.Raw_Map)(f.a), f.map_info, f.key_buf, f.val_buf)
-			if failed != nil { free_value(f.key_buf, f.key_ti, f.alloc); free_value(f.val_buf, f.val_ti, f.alloc) }
-			runtime.mem_free(f.key_buf, scr); runtime.mem_free(f.val_buf, scr)
+		case .Free_Map:   _ = runtime.map_free_dynamic((^runtime.Raw_Map)(f.a)^, f.ti.variant.(^runtime.Type_Info_Map).map_info); continue
+		case .Map_Insert:
+			v := f.ti.variant.(^runtime.Type_Info_Map)
+			_, failed := runtime.__dynamic_map_set_without_hash((^runtime.Raw_Map)(f.a), v.map_info, f.b, rawptr(f.extra))
+			if failed != nil { free_value(f.b, v.key, f.alloc); free_value(rawptr(f.extra), v.value, f.alloc) }
+			runtime.mem_free(f.b, scr); runtime.mem_free(rawptr(f.extra), scr)
 			if failed != nil { return false, .Out_Of_Memory }
 			continue
+		case .Map_Entries:
+			if !(map_step(&st, op, f) or_return) { return false, nil }
+			continue
+		case .Fields:
+			v := f.ti.variant.(^runtime.Type_Info_Struct); i := int(f.extra)
+			if i + 1 < int(v.field_count) { rest := f; rest.extra += 1; cs_push(&st, rest) or_return }
+			cs_push(&st, {kind = .Value, a = rawptr(uintptr(f.a) + v.offsets[i]), b = rawptr(uintptr(f.b) + v.offsets[i]), ti = v.types[i], alloc = f.alloc}) or_return
+			continue
+		case .Range:
+			size := uintptr(f.ti.size)
+			if uintptr(f.a) + size < f.extra { rest := f; rest.a, rest.b = rawptr(uintptr(f.a) + size), rawptr(uintptr(f.b) + size); cs_push(&st, rest) or_return }
+			fallthrough
 		case .Value:
 		}
 		base := runtime.type_info_base(f.ti)
@@ -69,58 +108,85 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 				}
 			}
 			continue
+		case ^runtime.Type_Info_Float:
+			if op == .Equal {
+				x, _ := reflect.as_f64(any{f.a, base.id}); y, _ := reflect.as_f64(any{f.b, base.id})
+				if x != y { return false, nil }
+				continue
+			}
 		case ^runtime.Type_Info_Slice:
-			x, y := (^runtime.Raw_Slice)(f.a), (^runtime.Raw_Slice)(f.b); if op == .Copy { x.len = y.len }
-			if !(push_elements(&st, op, &x.data, x.len, y.data, y.len, v.elem, f.alloc) or_return) { return false, nil }
+			x, y := (^runtime.Raw_Slice)(f.a), (^runtime.Raw_Slice)(f.b)
+			switch op {
+			case .Copy:
+				if y.len == 0 || y.data == nil { continue }
+				x^ = {raw_data(runtime.mem_alloc(y.len * max(v.elem.size, 1), v.elem.align, f.alloc) or_return), y.len}
+			case .Equal: if x.len != y.len { return false, nil }
+			case .Free:  cs_push(&st, {kind = .Free_Block, a = x.data, alloc = f.alloc}) or_return
+			}
+			if !(push_elements(&st, op, x.data, y.data, x.len, v.elem, f.alloc) or_return) { return false, nil }
+			if op == .Free { x^ = {} }
 			continue
 		case ^runtime.Type_Info_Dynamic_Array:
-			x, y := (^runtime.Raw_Dynamic_Array)(f.a), (^runtime.Raw_Dynamic_Array)(f.b); if op == .Copy { x.len, x.cap, x.allocator = y.len, y.len, f.alloc }
-			el_alloc := f.alloc if op == .Copy else (x.allocator if x.allocator.procedure != nil else f.alloc)
-			if !(push_elements(&st, op, &x.data, x.len, y.data, y.len, v.elem, el_alloc) or_return) { return false, nil }
+			x, y := (^runtime.Raw_Dynamic_Array)(f.a), (^runtime.Raw_Dynamic_Array)(f.b); owner := f.alloc
+			switch op {
+			case .Copy:
+				x.allocator = f.alloc
+				if y.len == 0 || y.data == nil { continue }
+				x.data = raw_data(runtime.mem_alloc(y.len * max(v.elem.size, 1), v.elem.align, f.alloc) or_return)
+				x.len, x.cap = y.len, y.len
+			case .Equal: if x.len != y.len { return false, nil }
+			case .Free:  if x.allocator.procedure != nil { owner = x.allocator }; cs_push(&st, {kind = .Free_Block, a = x.data, alloc = owner}) or_return
+			}
+			if !(push_elements(&st, op, x.data, y.data, x.len, v.elem, owner) or_return) { return false, nil }
+			if op == .Free { x.data, x.len, x.cap = nil, 0, 0 }
+			continue
+		case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+			xn, yn := (^int)(uintptr(f.a) + v.len_offset), (^int)(uintptr(f.b) + v.len_offset)
+			if op == .Copy { xn^ = yn^ } else if op == .Equal && xn^ != yn^ { return false, nil }
+			if !(push_elements(&st, op, f.a, f.b, xn^, v.elem, f.alloc) or_return) { return false, nil }
 			continue
 		case ^runtime.Type_Info_Array:
-			for i := v.count - 1; i >= 0; i -= 1 { at := uintptr(i * v.elem_size); cs_push(&st, {kind = .Value, a = rawptr(uintptr(f.a) + at), b = rawptr(uintptr(f.b) + at), ti = v.elem, alloc = f.alloc}) or_return }
+			if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
 			continue
 		case ^runtime.Type_Info_Struct:
+			// A raw union is plain bytes: leave the switch for the bitwise path below.
 			if .raw_union in v.flags { break }
-			for i := int(v.field_count) - 1; i >= 0; i -= 1 { cs_push(&st, {kind = .Value, a = rawptr(uintptr(f.a) + v.offsets[i]), b = rawptr(uintptr(f.b) + v.offsets[i]), ti = v.types[i], alloc = f.alloc}) or_return }
+			if v.field_count > 0 { cs_push(&st, {kind = .Fields, ti = base, a = f.a, b = f.b, alloc = f.alloc}) or_return }
 			continue
 		case ^runtime.Type_Info_Pointer:
 			x, y := (^rawptr)(f.a), (^rawptr)(f.b)
-			if op == .Equal && (x^ == y^ || x^ == nil || y^ == nil) { if x^ != y^ { return false, nil }; continue }
-			if v.elem == nil { if op == .Copy { x^ = y^ } else if op == .Equal && x^ != y^ { return false, nil }; continue }
-			if !(push_elements(&st, op, x, 1 if x^ != nil else 0, y^, 1 if y^ != nil else 0, v.elem, f.alloc) or_return) { return false, nil }
+			switch op {
+			case .Copy:
+				if v.elem == nil || y^ == nil { x^ = y^; continue }
+				x^ = raw_data(runtime.mem_alloc(max(v.elem.size, 1), v.elem.align, f.alloc) or_return)
+			case .Equal:
+				if x^ == y^ { continue }
+				if v.elem == nil || x^ == nil || y^ == nil { return false, nil }
+			case .Free:
+				if v.elem == nil || x^ == nil { continue }
+				cs_push(&st, {kind = .Free_Block, a = x^, alloc = f.alloc}) or_return
+			}
+			target, source := x^, y^; if op == .Free { x^ = nil }
+			if !(push_elements(&st, op, target, source, 1, v.elem, f.alloc) or_return) { return false, nil }
 			continue
 		case ^runtime.Type_Info_Union:
 			if reflect.type_info_union_is_pure_maybe(v^) { cs_push(&st, {kind = .Value, a = f.a, b = f.b, ti = v.variants[0], alloc = f.alloc}) or_return; continue }
 			tag := reflect.get_union_variant_raw_tag(any{f.b if op == .Copy else f.a, f.ti.id})
+			// The arm is copied into a payload cleared of what the bytewise copy put in front of the tag.
 			if op == .Copy { mem.copy(f.a, f.b, base.size); mem.zero(f.a, int(v.tag_offset)) } else if op == .Equal && tag != reflect.get_union_variant_raw_tag(any{f.b, f.ti.id}) { return false, nil }
 			if arm := tag if v.no_nil else tag - 1; arm >= 0 && int(arm) < len(v.variants) { cs_push(&st, {kind = .Value, a = f.a, b = f.b, ti = v.variants[arm], alloc = f.alloc}) or_return }
 			continue
 		case ^runtime.Type_Info_Map:
-			x, y := (^runtime.Raw_Map)(f.a), (^runtime.Raw_Map)(f.b); it := 0
+			x, y := (^runtime.Raw_Map)(f.a), (^runtime.Raw_Map)(f.b); entries := Frame{kind = .Map_Entries, ti = base, a = f.a, b = f.b, alloc = f.alloc}
 			switch op {
-			case .Copy:
-				if y.len == 0 { continue }; if x.allocator.procedure == nil { x.allocator = f.alloc }
-				for k, e in reflect.iterate_map(any{f.b, f.ti.id}, &it) {
-					if held := map_entry(x, v^, k.data); held != nil { free_value(held, v.value, x.allocator); cs_push(&st, {kind = .Value, a = held, b = e.data, ti = v.value, alloc = f.alloc}) or_return; continue }
-					kbuf := runtime.mem_alloc(max(v.key.size, 1), v.key.align, scr) or_return
-					vbuf, verr := runtime.mem_alloc(max(v.value.size, 1), v.value.align, scr)
-					if verr != nil { runtime.mem_free(raw_data(kbuf), scr); return false, verr }
-					cs_push(&st, {kind = .Copy_Map_Insert, a = f.a, alloc = f.alloc, map_info = v.map_info, key_ti = v.key, val_ti = v.value, key_buf = raw_data(kbuf), val_buf = raw_data(vbuf)}) or_return
-					cs_push(&st, {kind = .Value, a = raw_data(vbuf), b = e.data, ti = v.value, alloc = f.alloc}) or_return
-					cs_push(&st, {kind = .Value, a = raw_data(kbuf), b = k.data, ti = v.key, alloc = f.alloc}) or_return
-				}
-			case .Equal:
-				if x.len != y.len { return false, nil }
-				for k, e in reflect.iterate_map(any{f.a, f.ti.id}, &it) { found := map_entry(y, v^, k.data); if found == nil { return false, nil }; cs_push(&st, {kind = .Value, a = e.data, b = found, ti = v.value, alloc = f.alloc}) or_return }
+			case .Copy:  if y.len == 0 { continue }; if x.allocator.procedure == nil { x.allocator = f.alloc }
+			case .Equal: if x.len != y.len { return false, nil }
 			case .Free:
-				if x.len > 0 || x.data != 0 {
-					m_alloc := x.allocator if x.allocator.procedure != nil else f.alloc
-					cs_push(&st, {kind = .Free_Map, a = f.a, map_info = v.map_info, alloc = m_alloc}) or_return
-					for k, e in reflect.iterate_map(any{f.a, f.ti.id}, &it) { cs_push(&st, {kind = .Value, a = e.data, b = e.data, ti = v.value, alloc = m_alloc}) or_return; cs_push(&st, {kind = .Value, a = k.data, b = k.data, ti = v.key, alloc = m_alloc}) or_return }
-				}
+				if x.len == 0 && x.data == 0 { continue }
+				entries.alloc = x.allocator if x.allocator.procedure != nil else f.alloc
+				cs_push(&st, {kind = .Free_Map, ti = base, a = f.a, alloc = entries.alloc}) or_return
 			}
+			cs_push(&st, entries) or_return
 			continue
 		}
 		if op == .Copy { mem.copy(f.a, f.b, base.size) } else if op == .Equal && mem.compare_ptrs(f.a, f.b, base.size) != 0 { return false, nil }
@@ -128,15 +194,68 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 	return true, nil
 }
 
+// Whether a value of `ti` holds nothing to free and nothing to deep copy, so blocks of it move as bytes. When
+// `comparing`, floats (by value) and structs (padding) are not plain.
 @(private)
-push_elements :: proc(st: ^Copy_Stack, op: Values_Op, x: ^rawptr, n: int, y: rawptr, m: int, elem: ^runtime.Type_Info, allocator: runtime.Allocator) -> (ok: bool, err: runtime.Allocator_Error) {
-	switch op {
-	case .Copy:  if m == 0 || y == nil { x^ = nil; return true, nil }; data := runtime.mem_alloc(m * max(elem.size, 1), elem.align, allocator) or_return; x^ = raw_data(data)
-	case .Equal: if n != m { return false, nil }
-	case .Free:  if x^ != nil { cs_push(st, {kind = .Free_Block, a = x^, alloc = allocator}) or_return }
+plain :: proc(ti: ^runtime.Type_Info, comparing: bool) -> bool {
+	#partial switch v in runtime.type_info_base(ti).variant {
+	case ^runtime.Type_Info_String, ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Pointer, ^runtime.Type_Info_Union, ^runtime.Type_Info_Map, ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+		return false
+	case ^runtime.Type_Info_Float: return !comparing
+	case ^runtime.Type_Info_Array:  return plain(v.elem, comparing)
+	case ^runtime.Type_Info_Struct:
+		if .raw_union in v.flags { return true }
+		if comparing { return false }
+		for i in 0 ..< int(v.field_count) { if !plain(v.types[i], false) { return false } }
 	}
-	base_x := x^; if op == .Free { x^ = nil }
-	for i := (m if op == .Copy else n) - 1; i >= 0; i -= 1 { at := uintptr(i * elem.size); cs_push(st, {kind = .Value, a = rawptr(uintptr(base_x) + at), b = rawptr(uintptr(y) + at), ti = elem, alloc = allocator}) or_return }
+	return true
+}
+
+// Walks `n` elements of `elem` at `x` against those at `y`. Plain elements are moved or compared as one block, the
+// others get one range frame that stands for all of them.
+@(private)
+push_elements :: proc(st: ^Frame_Stack, op: Values_Op, x, y: rawptr, n: int, elem: ^runtime.Type_Info, allocator: runtime.Allocator) -> (same: bool, err: runtime.Allocator_Error) {
+	if n <= 0 || elem.size == 0 || x == nil { return true, nil }
+	if plain(elem, op == .Equal) {
+		switch op {
+		case .Copy:  mem.copy(x, y, n * elem.size)
+		case .Equal: return mem.compare_ptrs(x, y, n * elem.size) == 0, nil
+		case .Free:
+		}
+		return true, nil
+	}
+	cs_push(st, {kind = .Range, ti = elem, a = x, b = y, extra = uintptr(x) + uintptr(n * elem.size), alloc = allocator}) or_return
+	return true, nil
+}
+
+// Takes the next entry of a map walk, queues the walk's rest and the work for that entry.
+@(private)
+map_step :: proc(st: ^Frame_Stack, op: Values_Op, f: Frame) -> (same: bool, err: runtime.Allocator_Error) {
+	v := f.ti.variant.(^runtime.Type_Info_Map); it := int(f.extra)
+	k, e, more := reflect.iterate_map(any{f.b if op == .Copy else f.a, f.ti.id}, &it)
+	if !more { return true, nil }
+	cs_push(st, Frame{kind = .Map_Entries, ti = f.ti, a = f.a, b = f.b, extra = uintptr(it), alloc = f.alloc}) or_return
+	switch op {
+	case .Copy:
+		x := (^runtime.Raw_Map)(f.a)
+		if held := map_entry(x, v^, k.data); held != nil {
+			free_value(held, v.value, x.allocator)
+			cs_push(st, {kind = .Value, a = held, b = e.data, ti = v.value, alloc = f.alloc}) or_return
+			return true, nil
+		}
+		kbuf := runtime.mem_alloc(max(v.key.size, 1), v.key.align, st.dyn.allocator) or_return
+		vbuf, verr := runtime.mem_alloc(max(v.value.size, 1), v.value.align, st.dyn.allocator)
+		if verr != nil { runtime.mem_free(raw_data(kbuf), st.dyn.allocator); return false, verr }
+		cs_push(st, {kind = .Map_Insert, ti = f.ti, a = f.a, b = raw_data(kbuf), extra = uintptr(raw_data(vbuf)), alloc = f.alloc}) or_return
+		cs_push(st, {kind = .Value, a = raw_data(vbuf), b = e.data, ti = v.value, alloc = f.alloc}) or_return
+		cs_push(st, {kind = .Value, a = raw_data(kbuf), b = k.data, ti = v.key, alloc = f.alloc}) or_return
+	case .Equal:
+		found := map_entry((^runtime.Raw_Map)(f.b), v^, k.data); if found == nil { return false, nil }
+		cs_push(st, {kind = .Value, a = e.data, b = found, ti = v.value, alloc = f.alloc}) or_return
+	case .Free:
+		cs_push(st, {kind = .Value, a = e.data, b = e.data, ti = v.value, alloc = f.alloc}) or_return
+		cs_push(st, {kind = .Value, a = k.data, b = k.data, ti = v.key, alloc = f.alloc}) or_return
+	}
 	return true, nil
 }
 
@@ -148,4 +267,7 @@ map_entry :: proc(m: ^runtime.Raw_Map, v: runtime.Type_Info_Map, key: rawptr) ->
 copy_value :: proc(dst, src: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator, scratch := context.allocator) -> runtime.Allocator_Error { _, err := values(.Copy, dst, src, ti, a, scratch); return err }
 @(private)
 equal_values :: proc(a, b: rawptr, ti: ^runtime.Type_Info, scratch := context.allocator) -> bool { same, _ := values(.Equal, a, b, ti, {}, scratch); return same }
-free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) { if v != nil && ti != nil { values(.Free, v, v, ti, a, a); mem.zero(v, ti.size) } }
+
+// Frees what `v` owns through `a` and zeroes it. The frame stack outgrows its inline part in `context.allocator`, so
+// a refusing or budgeted `a` cannot make the free lose memory.
+free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) { if v != nil && ti != nil { values(.Free, v, v, ti, a); mem.zero(v, ti.size) } }

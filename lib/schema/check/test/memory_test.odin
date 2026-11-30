@@ -538,13 +538,13 @@ test_choice_close_frees_wide_seen :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
-// A pointer whose index does not fit is refused, never cut short.
+// A pointer the allocator cannot hold is refused, never cut short.
 @(test)
-test_format_pointer_refuses_short_index :: proc(t: ^testing.T) {
+test_pointer_the_allocator_cannot_hold_is_refused :: proc(t: ^testing.T) {
 	util.deadline(t)
 	steps := [?]tape.Step{tape.Index(123456789)}
-	f := util.Failing{backing = context.allocator, fail_at = 1}
-	ptr, err := check.format_pointer(steps[:], util.failing_allocator(&f))
+	f := util.Failing{backing = context.allocator, fail_at = 0}
+	ptr, err := tape.pointer_of(steps[:], util.failing_allocator(&f))
 	defer delete(ptr)
 	testing.expect(t, f.failed)
 	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)

@@ -1,67 +1,11 @@
 package diff
 
-import "base:runtime"
 import "core:mem"
 import "core:slice"
-import "core:strconv"
 import "stury:lib/core/tape"
 
 // RFC 6901 JSON Pointer encoding/decoding and RFC 6902 JSON Patch generation from two `tape.Document`s.
 // Explicit heap stack throughout (zero native recursion).
-
-// ---- RFC 6901 JSON Pointer
-
-// Encodes `steps` (`tape.Name` and `tape.Index`) as an RFC 6901 JSON Pointer (`~` -> `~0`, `/` -> `~1`).
-// Empty `steps` encodes to `""` (root).
-@(private = "file", require_results)
-encode_pointer :: proc(steps: []tape.Step, allocator := context.allocator) -> (res: string, err: runtime.Allocator_Error) {
-	if len(steps) == 0 {
-		return "", nil
-	}
-	ibuf: [24]u8 = ---
-	total := u64(0)
-	for s in steps {
-		total += 1
-		#partial switch step in s {
-		case tape.Name:
-			for b in transmute([]u8)string(step) {
-				total += 2 if (b == '~' || b == '/') else 1
-			}
-		case tape.Index:
-			total += u64(len(strconv.write_int(ibuf[:], i64(step), 10)))
-		}
-		if total > u64(max(int)) {
-			return "", .Out_Of_Memory
-		}
-	}
-	buf := make([]u8, int(total), allocator) or_return
-	w := 0
-	for s in steps {
-		buf[w] = '/'
-		w += 1
-		#partial switch step in s {
-		case tape.Name:
-			for b in transmute([]u8)string(step) {
-				switch b {
-				case '~':
-					buf[w], buf[w + 1] = '~', '0'
-					w += 2
-				case '/':
-					buf[w], buf[w + 1] = '~', '1'
-					w += 2
-				case:
-					buf[w] = b
-					w += 1
-				}
-			}
-		case tape.Index:
-			idx := strconv.write_int(ibuf[:], i64(step), 10)
-			copy(buf[w:], idx)
-			w += len(idx)
-		}
-	}
-	return string(buf), nil
-}
 
 // ---- RFC 6902 JSON Patch
 
@@ -136,7 +80,7 @@ emit_patch_op :: proc(d: ^Differ, ops: ^[dynamic]Patch_Op, op: Patch_Op_Kind, v:
 		d.truncated = true
 		return nil
 	}
-	ptr := encode_pointer(d.new[:], d.allocator) or_return
+	ptr := tape.pointer_of(d.new[:], d.allocator) or_return
 	po := Patch_Op{op = op, path = ptr, node = tape.NO_NODE}
 	if op != .Remove {
 		po.doc = d.docs[1]

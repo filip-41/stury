@@ -425,7 +425,7 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 			if !m.only_required { push_checked(b, names, clone_str(b, arena, m.name)) }
 		}
 		for p in o.patterns {
-			re, rerr := rules.program_of(&b.programs, p.expression, arena, b.tables)
+			re, rerr := rules.program_of(&b.programs, p.expression, arena, b.tables, automaton = false)
 			if rerr.kind != .None {
 				refuse_plan(b, .No_Memory if rerr.kind == .Memory else .Unsupported, "patternProperties")
 				return

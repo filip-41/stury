@@ -6,11 +6,12 @@ import "base:runtime"
 import "core:encoding/uuid"
 import "core:math"
 import "core:reflect"
-import "core:slice"
+import "core:sort"
 import "core:strconv"
 import "core:strings"
 import "core:time"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -31,13 +32,15 @@ validate_inner :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sin
 	policy, ok := resolve_dups(opts.dups, nil)
 	if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
+	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---; regex.spill_arena_init(&spill, room[:], sc.scratch)
+	scratch := regex.spill_allocator(&spill)
 	from := len(sink.entries) if sink != nil else 0
-	rs, rerr := regex.scratch_make(sc.scratch)
-	if rerr.kind != .None { return scratch_oom_error(&sc) }
-	defer regex.scratch_destroy(&rs)
 
-	w := Walk_State{mode = .Validate, plan = plan, judging = judging, validators = opts.validators, policy = policy, sink = sink, omit = omit, re_scratch = rs, allocator = sc.out, scratch = sc.scratch}
-	budget_init(&w.budget, opts.budget); w.steps.allocator = sc.scratch; report_init(&w.rep, sc.scratch); defer report_destroy(&w.rep)
+	w := Walk_State{mode = .Validate, track_steps = true, plan = plan, judging = judging, validators = opts.validators, policy = policy, sink = sink, omit = omit, allocator = sc.out, scratch = scratch}
+	rerr: regex.Error; w.re_scratch, rerr = regex.scratch_make(scratch)
+	if rerr.kind != .None { return scratch_oom_error(&sc) }
+	defer regex.scratch_destroy(&w.re_scratch)
+	budget_init(&w.budget, opts.budget); w.steps.allocator = scratch; report_init(&w.rep, scratch); defer report_destroy(&w.rep)
 	walk_loop(&w, plan.root, val_ptr)
 	if sink != nil { order_sink(sink, from) }
 	if w.budget.exceeded.kind != .None { error_destroy(w.first, sc.out); return tape.Error(w.budget.exceeded) }
@@ -47,13 +50,20 @@ validate_inner :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sin
 
 @(private)
 emit_node :: proc(plan: ^Type_Plan, tt: ^write.Token_Tape, root_idx: i32, root_ptr: rawptr, omit: ^Omit_Hook, sink: ^Sink, allocator, scratch: runtime.Allocator, silent := false, redact := false, redact_mask := "", redact_paths: []string = nil) -> Error {
-	w := Walk_State{mode = .Emit, plan = plan, tt = tt, sink = sink, omit = omit, silent = silent, redact = redact, redact_mask = resolve_redact_mask(redact_mask), redact_paths = redact_paths, allocator = allocator, scratch = scratch}
+	w := Walk_State{mode = .Emit, track_steps = sink != nil || len(redact_paths) > 0 || plan_has_capture(plan), plan = plan, tt = tt, sink = sink, omit = omit, silent = silent, redact = redact, redact_mask = resolve_redact_mask(redact_mask), redact_paths = redact_paths, allocator = allocator, scratch = scratch}
 	budget_init(&w.budget, {}); w.steps.allocator = scratch
 	walk_loop(&w, root_idx, root_ptr)
 	if w.budget.exceeded.kind != .None { error_destroy(w.first, allocator); return tape.Error(w.budget.exceeded) }
 	if w.oom { error_destroy(w.first, allocator); return runtime.Allocator_Error.Out_Of_Memory }
 	if w.write_err != nil { error_destroy(w.first, allocator); return w.write_err }
 	return w.first if w.first.kind != .None else nil
+}
+
+// Whether a struct of `plan` takes unknown members into a map, whose duplicate-key failure names a path even on a dump with no sink.
+@(private)
+plan_has_capture :: proc "contextless" (plan: ^Type_Plan) -> bool {
+	for &si in plan.structs { if si.capture_idx >= 0 { return true } }
+	return false
 }
 
 @(private)
@@ -78,6 +88,8 @@ Walk_State :: struct {
 	fail_count:         u64,
 	budget:             Budget_Tracker,
 	steps:              [dynamic]tape.Step,
+	track_steps:        bool,
+	vals:               runtime.Arena,
 	rep:                Report,
 	re_scratch:         regex.Scratch,
 	allocator, scratch: runtime.Allocator,
@@ -111,14 +123,7 @@ run_after_validators :: proc(
 	oom: ^bool, fail_count: ^u64, allocator, scratch: runtime.Allocator, silent, secret: bool,
 ) {
 	report_reset(rep)
-	for av in afters { av.call(val_ptr, av.fn, rep) }
-	if len(named) > 0 {
-		if missing := run_named_validators(named, val_ptr, ti, vr, rep); missing != "" {
-			fail_count^ += 1
-			_ = record_failure(sink, first, oom, allocator, .Missing_Validator, at, steps, "", {text = missing}, silent, secret)
-			return
-		}
-	}
+	run_field_validators(afters, named, val_ptr, ti, vr, rep)
 	if rep.failed || rep.oom {
 		fail_count^ += 1
 		_ = emit_report(rep, steps, at, si, sink, first, oom, allocator, scratch, silent, secret)
@@ -126,37 +131,66 @@ run_after_validators :: proc(
 }
 
 @(private)
-Walk_Frame_Kind :: enum u8 { Node, Struct_Fields, Struct_Finish, Close, Field_After, Node_After, List_Elems, Map_Entries, Run_Judged, Pop_Step, Leave_Depth }
+Walk_Frame_Kind :: enum u8 { Node, Struct_Fields, Struct_Finish, Close, Field_After, Node_After, List_Elems, Map_Entries, Run_Judged, Pop_Step, Leave_Depth, Release }
 
 @(private)
+Walk_Frame_Flag :: enum u8 { Unique, Not_Null, Pop_Secret, Capture }
+@(private)
+Walk_Frame_Flags :: bit_set[Walk_Frame_Flag; u8]
+
+// What a frame needs beyond the header depends on its kind: `start_fails` for the after-validator and struct-finish
+// frames, `tag` (the union whose arm `fi` names, for a node written with a tag member) for a node, `list` for list
+// elements and `entries` for map entries.
+@(private)
 Walk_Frame :: struct {
-	kind:                               Walk_Frame_Kind,
-	node_idx, field_rule_idx:           i32,
-	ptr:                                rawptr,
-	field_unique, not_null, pop_secret: bool,
-	tag_key, tag_val:                   string,
-	si:                                 ^Struct_Info,
-	fi, idx, count:                     int,
-	stride, base:                       uintptr,
-	start_fails:                        u64,
-	entries:                            []Sorted_Map_Entry,
-	is_cap:                             bool,
+	node_idx, field_rule_idx: i32,
+	kind:                     Walk_Frame_Kind,
+	flags:                    Walk_Frame_Flags,
+	fi:                       u32,
+	ptr:                      rawptr,
+	idx:                      int,
+	si:                       ^Struct_Info,
+	using _:                  struct #raw_union {
+		start_fails: u64,
+		tag:         ^Union_Info,
+		entries:     []Sorted_Map_Entry,
+		using list:  struct { base, stride: uintptr, count: int },
+	},
+}
+#assert(size_of(Walk_Frame) <= 64)
+
+@(private)
+release_frame :: proc "contextless" (t: runtime.Arena_Temp) -> Walk_Frame { return {kind = .Release, ptr = t.block, idx = int(t.used)} }
+
+@(private)
+frame_flags :: proc "contextless" (unique, not_null: bool) -> Walk_Frame_Flags {
+	fl: Walk_Frame_Flags
+	if unique { fl += {.Unique} }
+	if not_null { fl += {.Not_Null} }
+	return fl
 }
 
 @(private)
+push_step :: #force_inline proc(w: ^Walk_State, step: tape.Step) -> bool { return !w.track_steps || push_oom(&w.oom, &w.steps, step) }
+@(private)
+pop_step :: #force_inline proc(w: ^Walk_State) { if w.track_steps && len(w.steps) > 0 { pop(&w.steps) } }
+
+@(private)
 walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
-	stack, serr := make([dynamic]Walk_Frame, 0, 32, w.scratch)
-	if serr != nil { w.oom = true; return }
+	stack: [dynamic]Walk_Frame; stack.allocator = w.scratch
+	if serr := non_zero_reserve(&stack, 32); serr != nil { w.oom = true; return }
 	defer delete(stack)
+	w.vals = {backing_allocator = w.scratch, minimum_block_size = 16 << 10}; defer runtime.arena_destroy(&w.vals)
 	if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = root_idx, ptr = root_ptr}) { return }
 
-	for len(stack) > 0 && !walk_stopped(w) {
+	walk: for len(stack) > 0 && !walk_stopped(w) {
 		top := &stack[len(stack) - 1]
 		switch top.kind {
-		case .Pop_Step:    f := pop(&stack); if f.pop_secret && w.secret_depth > 0 { w.secret_depth -= 1 }; if len(w.steps) > 0 { pop(&w.steps) }
+		case .Pop_Step:    f := pop(&stack); if .Pop_Secret in f.flags && w.secret_depth > 0 { w.secret_depth -= 1 }; pop_step(w)
 		case .Leave_Depth: pop(&stack); budget_leave(&w.budget)
+		case .Release:     f := pop(&stack); runtime.arena_temp_end(runtime.Arena_Temp{&w.vals, (^runtime.Memory_Block)(f.ptr), uint(f.idx)})
 		case .Close:       pop(&stack); _ = walk_emit_tok(w, .Close, ""); budget_leave(&w.budget)
-		case .Run_Judged:  f := pop(&stack); if !val_run_judged(w, &w.plan.nodes[f.node_idx], f.node_idx, f.field_unique, f.ptr) { w.fail_count += 1 }
+		case .Run_Judged:  f := pop(&stack); if !val_run_judged(w, &w.plan.nodes[f.node_idx], f.node_idx, .Unique in f.flags, f.ptr) { w.fail_count += 1 }
 		case .Field_After:
 			f := pop(&stack); if w.fail_count != f.start_fails { continue }
 			fld := &f.si.fields[f.fi]
@@ -177,43 +211,78 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
 			budget_leave(&w.budget)
 		case .Struct_Fields:
 			si := top.si
-			if top.idx < len(si.fields) {
-				fi := top.idx; top.idx += 1; fld := &si.fields[fi]
-				if .Write_Only in fld.flags || (w.omit != nil && w.omit.fn(w.omit.ctx, si, fi, top.ptr)) { continue }
+			// Leaf fields are judged in this loop, and a field holding a node leaves it, as its frames move `top`.
+			for top.idx < len(si.fields) {
+				fi := top.idx; top.idx += 1
+				if w.mode == .Validate && w.omit == nil && .Plain_Leaf in si.stream_fields[fi].flags {
+					sf := &si.stream_fields[fi]
+					if !budget_node(&w.budget, 0) { return }
+					if leaf_passes(w, sf.kind, sf.rule_idx, rawptr(uintptr(top.ptr) + uintptr(sf.offset)), .Not_Null in sf.flags) { continue }
+					w.budget.nodes -= 1
+				}
+				fld := &si.fields[fi]
+				if (.Write_Only in fld.flags && (w.mode == .Emit || w.omit != nil)) || (w.omit != nil && w.omit.fn(w.omit.ctx, si, fi, top.ptr)) { continue }
 				if w.mode == .Emit && !walk_emit_tok(w, .Key, fld.name) { return }
-				if !push_oom(&w.oom, &w.steps, tape.Step(tape.Name(fld.name))) { return }
-				if w.mode == .Emit && ((w.redact && .Secret in fld.flags) || redact_steps_match(w.steps[:], w.redact_paths)) { _ = walk_emit_tok(w, .String, w.redact_mask); pop(&w.steps); continue }
+				if !push_step(w, tape.Step(tape.Name(fld.name))) { return }
+				if w.mode == .Emit && ((w.redact && .Secret in fld.flags) || redact_steps_match(w.steps[:], w.redact_paths)) { _ = walk_emit_tok(w, .String, w.redact_mask); pop_step(w); continue }
 				fdest, field_secret := rawptr(uintptr(top.ptr) + fld.offset), w.mode == .Validate && .Secret in fld.flags
 				if field_secret { w.secret_depth += 1 }
-				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step, pop_secret = field_secret}) { return }
-				if w.mode == .Validate && (len(fld.afters) > 0 || len(fld.named_validators) > 0) && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Field_After, si = si, fi = fi, ptr = fdest, start_fails = w.fail_count}) { return }
-				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = fld.node, ptr = fdest, field_rule_idx = fld.rule_idx, field_unique = .Has_Unique in fld.flags, not_null = .Not_Null in fld.flags}) { return }
-				continue
+				if ftn := leaf_node(w.plan, fld.node); ftn != nil {
+					start_fails := w.fail_count
+					if !walk_leaf(w, fld.node, ftn, fdest, fld.rule_idx if fld.rule_idx > 0 else ftn.rule_idx, .Not_Null in fld.flags) { return }
+					if w.mode == .Validate && w.fail_count == start_fails && (len(fld.afters) > 0 || len(fld.named_validators) > 0) {
+						run_after_validators(fld.afters, fld.named_validators, fdest, ftn.ti, nil, w.validators, &w.rep, w.steps[:], 0, w.sink, &w.first, &w.oom, &w.fail_count, w.allocator, w.scratch, false, w.secret_depth > 0)
+					}
+					if field_secret { w.secret_depth -= 1 }
+					if walk_stopped(w) { return }
+					pop_step(w); continue
+				}
+				if w.track_steps && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step, flags = {.Pop_Secret} if field_secret else {}}) { return }
+				if w.mode == .Validate && (len(fld.afters) > 0 || len(fld.named_validators) > 0) && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Field_After, si = si, fi = u32(fi), ptr = fdest, start_fails = w.fail_count}) { return }
+				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = fld.node, ptr = fdest, field_rule_idx = fld.rule_idx, flags = frame_flags(.Has_Unique in fld.flags, .Not_Null in fld.flags)}) { return }
+				continue walk
 			}
 			ptr := top.ptr; pop(&stack)
 			if si.capture_idx >= 0 {
 				cap_tn := &w.plan.nodes[si.capture_node]
-				entries, merr := collect_sorted_map_entries(cap_tn.ti, rawptr(uintptr(ptr) + si.capture_offset), w.scratch)
+				temp := runtime.arena_temp_begin(&w.vals)
+				entries, merr := collect_sorted_map_entries(cap_tn.ti, rawptr(uintptr(ptr) + si.capture_offset), runtime.arena_allocator(&w.vals))
 				if merr != nil { w.oom = true; return }
-				if len(entries) > 0 && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Map_Entries, node_idx = cap_tn.child, si = si, entries = entries, is_cap = true}) { return }
+				if len(entries) == 0 { runtime.arena_temp_end(temp) } else if !push_oom(&w.oom, &stack, release_frame(temp)) || !push_oom(&w.oom, &stack, Walk_Frame{kind = .Map_Entries, node_idx = cap_tn.child, si = si, entries = entries, flags = {.Capture}}) { return }
 			}
 		case .List_Elems:
 			if top.idx >= top.count { pop(&stack); continue }
 			i := top.idx; top.idx += 1
-			if !push_oom(&w.oom, &w.steps, tape.Step(tape.Index(i))) { return }
-			if w.mode == .Emit && redact_steps_match(w.steps[:], w.redact_paths) { _ = walk_emit_tok(w, .String, w.redact_mask); pop(&w.steps); continue }
-			if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step}) || !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = top.node_idx, ptr = rawptr(top.base + uintptr(i) * top.stride)}) { return }
+			eptr, etn := rawptr(top.base + uintptr(i) * top.stride), leaf_node(w.plan, top.node_idx)
+			if w.mode == .Validate && etn != nil && !etn.judged {
+				if !budget_node(&w.budget, 0) { return }
+				if leaf_passes(w, etn.kind, etn.rule_idx, eptr, false) { continue }
+				w.budget.nodes -= 1
+			}
+			if !push_step(w, tape.Step(tape.Index(i))) { return }
+			if w.mode == .Emit && redact_steps_match(w.steps[:], w.redact_paths) { _ = walk_emit_tok(w, .String, w.redact_mask); pop_step(w); continue }
+			if etn != nil {
+				if !walk_leaf(w, top.node_idx, etn, eptr, etn.rule_idx, false) { return }
+				pop_step(w); continue
+			}
+			elem := Walk_Frame{kind = .Node, node_idx = top.node_idx, ptr = eptr}
+			if w.track_steps && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step}) || !push_oom(&w.oom, &stack, elem) { return }
 		case .Map_Entries:
 			if top.idx >= len(top.entries) { pop(&stack); continue }
 			e := top.entries[top.idx]; top.idx += 1
-			if !push_oom(&w.oom, &w.steps, tape.Step(tape.Name(e.key_text))) { return }
-			if top.is_cap && struct_find_field(top.si, e.key_text) >= 0 { _ = walk_fail(w, .Duplicate_Key); pop(&w.steps); continue }
-			if w.mode == .Emit && !walk_emit_tok(w, .Key, e.key_text) { pop(&w.steps); return }
-			if w.mode == .Emit && redact_steps_match(w.steps[:], w.redact_paths) { _ = walk_emit_tok(w, .String, w.redact_mask); pop(&w.steps); continue }
-			if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step}) || !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = top.node_idx, ptr = e.val_ptr}) { return }
+			if !push_step(w, tape.Step(tape.Name(e.key_text))) { return }
+			if .Capture in top.flags && struct_find_field(top.si, e.key_text) >= 0 { _ = walk_fail(w, .Duplicate_Key); pop_step(w); continue }
+			if w.mode == .Emit && !walk_emit_tok(w, .Key, e.key_text) { pop_step(w); return }
+			if w.mode == .Emit && redact_steps_match(w.steps[:], w.redact_paths) { _ = walk_emit_tok(w, .String, w.redact_mask); pop_step(w); continue }
+			if etn := leaf_node(w.plan, top.node_idx); etn != nil {
+				if !walk_leaf(w, top.node_idx, etn, e.val_ptr, etn.rule_idx, false) { return }
+				pop_step(w); continue
+			}
+			elem := Walk_Frame{kind = .Node, node_idx = top.node_idx, ptr = e.val_ptr}
+			if w.track_steps && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Pop_Step}) || !push_oom(&w.oom, &stack, elem) { return }
 		case .Node:
 			f := pop(&stack); if !budget_node(&w.budget, 0) { return }
-			tn := &w.plan.nodes[f.node_idx]; rule_idx := f.field_rule_idx if f.field_rule_idx > 0 else tn.rule_idx; has_unique := f.field_unique || tn.has_unique; ptr := f.ptr
+			tn := &w.plan.nodes[f.node_idx]; rule_idx := f.field_rule_idx if f.field_rule_idx > 0 else tn.rule_idx; has_unique := .Unique in f.flags || tn.has_unique; ptr := f.ptr
 			if w.mode == .Validate && len(tn.named_validators) > 0 && tn.kind != .Maybe && tn.kind != .Ptr {
 				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node_After, node_idx = f.node_idx, ptr = ptr, start_fails = w.fail_count}) { return }
 			}
@@ -221,15 +290,15 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
 			case .Maybe, .Ptr:
 				inner := ptr if tn.kind == .Maybe else (^rawptr)(ptr)^
 				set := maybe_is_set(tn, ptr) if tn.kind == .Maybe else inner != nil
-				if !set { if w.mode == .Emit { _ = walk_emit_tok(w, .Null, "") } else if f.not_null { _ = walk_fail(w, .Wrong_Kind, "", {type = tn.type, text = "non-null"}) } } else {
+				if !set { if w.mode == .Emit { _ = walk_emit_tok(w, .Null, "") } else if .Not_Null in f.flags { _ = walk_fail(w, .Wrong_Kind, "", {type = tn.type, text = "non-null"}) } } else {
 					if tn.kind == .Ptr && (!budget_enter(&w.budget, 0) || !push_oom(&w.oom, &stack, Walk_Frame{kind = .Leave_Depth})) { return }
-					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = tn.child, ptr = inner, field_rule_idx = rule_idx, field_unique = has_unique, tag_key = f.tag_key, tag_val = f.tag_val}) { return }
+					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = tn.child, ptr = inner, field_rule_idx = rule_idx, flags = frame_flags(has_unique, false), tag = f.tag, fi = f.fi}) { return }
 				}
 			case .Struct:
 				if !budget_enter(&w.budget, 0) || !budget_step(&w.budget, 0) { return }
 				si := &w.plan.structs[tn.struct_idx]
 				if w.mode == .Emit {
-					if !walk_emit_tok(w, .Object, "") || (f.tag_key != "" && (!walk_emit_tok(w, .Key, f.tag_key) || !walk_emit_tok(w, .String, f.tag_val))) { budget_leave(&w.budget); return }
+					if !walk_emit_tok(w, .Object, "") || (f.tag != nil && (!walk_emit_tok(w, .Key, f.tag.tag_key) || !walk_emit_tok(w, .String, f.tag.arms[f.fi].name))) { budget_leave(&w.budget); return }
 					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Close}) { return }
 				} else if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Struct_Finish, node_idx = f.node_idx, ptr = ptr, si = si, start_fails = w.fail_count}) { return }
 				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Struct_Fields, si = si, ptr = ptr}) { return }
@@ -239,7 +308,7 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
 				if w.mode == .Validate {
 					if !check_count_leaf(w.plan, rule_idx, u64(n), false, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0) { w.fail_count += 1; if walk_stopped(w) { budget_leave(&w.budget); return } }
 					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Leave_Depth}) { return }
-					if (has_unique || tn.judged) && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr, field_unique = has_unique}) { return }
+					if (has_unique || tn.judged) && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr, flags = frame_flags(has_unique, false)}) { return }
 				} else if !walk_emit_tok(w, .Array, "") { budget_leave(&w.budget); return } else if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Close}) { return }
 				if n > 0 && !push_oom(&w.oom, &stack, Walk_Frame{kind = .List_Elems, node_idx = tn.child, base = base, count = n, stride = uintptr(w.plan.nodes[tn.child].size)}) { return }
 			case .Map:
@@ -247,7 +316,9 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
 				rm := (^runtime.Raw_Map)(ptr)
 				if w.mode == .Validate && !check_count_leaf(w.plan, rule_idx, u64(rm.len), true, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0) { w.fail_count += 1; if walk_stopped(w) { budget_leave(&w.budget); return } }
 				entries: []Sorted_Map_Entry
-				if rm.len > 0 { merr: runtime.Allocator_Error; entries, merr = collect_sorted_map_entries(tn.ti, ptr, w.scratch); if merr != nil { budget_leave(&w.budget); w.oom = true; return } }
+				temp := runtime.arena_temp_begin(&w.vals)
+				if rm.len > 0 { merr: runtime.Allocator_Error; entries, merr = collect_sorted_map_entries(tn.ti, ptr, runtime.arena_allocator(&w.vals)); if merr != nil { budget_leave(&w.budget); w.oom = true; return } }
+				if len(entries) == 0 { runtime.arena_temp_end(temp) } else if !push_oom(&w.oom, &stack, release_frame(temp)) { return }
 				if w.mode == .Validate {
 					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Leave_Depth}) { return }
 					if tn.judged && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr}) { return }
@@ -257,25 +328,74 @@ walk_loop :: proc(w: ^Walk_State, root_idx: i32, root_ptr: rawptr) {
 			case .Union:
 				u := &w.plan.unions[tn.union_idx]; arm_idx := int(read_union_tag(ptr, u.tag_offset, u.tag_size)) - (0 if u.no_nil else 1)
 				if arm_idx < 0 { if w.mode == .Emit { _ = walk_emit_tok(w, .Null, "") } else if tn.judged && !val_run_judged(w, tn, f.node_idx, false, ptr) { w.fail_count += 1 } } else if arm_idx >= len(u.arms) { _ = walk_fail(w, .No_Arm) } else {
-					arm := u.arms[arm_idx]; tkey := u.tag_key if w.mode == .Emit && u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != "" else ""
+					arm := u.arms[arm_idx]; tagged := w.mode == .Emit && u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != ""
 					if w.mode == .Validate && tn.judged && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr}) { return }
-					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = arm.node, ptr = ptr, field_rule_idx = rule_idx, tag_key = tkey, tag_val = arm.name}) { return }
+					if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = arm.node, ptr = ptr, field_rule_idx = rule_idx, tag = u if tagged else nil, fi = u32(arm_idx)}) { return }
 				}
 			case .Custom:
 				c, ctn := &w.plan.customs[tn.custom_idx], &w.plan.nodes[tn.child]
-				cbuf, cerr := runtime.mem_alloc(max(ctn.size, 1), ctn.align, w.scratch); if cerr != nil { w.oom = true; return }
-				if ck := c.convert_to(c.to, ptr, raw_data(cbuf), w.scratch); ck != .None { _ = walk_fail(w, ck); continue }
+				temp, vals := runtime.arena_temp_begin(&w.vals), runtime.arena_allocator(&w.vals)
+				cbuf, cerr := runtime.mem_alloc(max(ctn.size, 1), ctn.align, vals); if cerr != nil { w.oom = true; return }
+				if ck := c.convert_to(c.to, ptr, raw_data(cbuf), vals); ck != .None { _ = walk_fail(w, ck); runtime.arena_temp_end(temp); continue }
+				if !push_oom(&w.oom, &stack, release_frame(temp)) { return }
 				if w.mode == .Validate && tn.judged && !push_oom(&w.oom, &stack, Walk_Frame{kind = .Run_Judged, node_idx = f.node_idx, ptr = ptr}) { return }
-				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = tn.child, ptr = raw_data(cbuf), field_rule_idx = rule_idx, field_unique = has_unique, tag_key = f.tag_key, tag_val = f.tag_val}) { return }
-			case: walk_scalar(w, f.node_idx, tn, ptr, rule_idx, f.not_null)
+				if !push_oom(&w.oom, &stack, Walk_Frame{kind = .Node, node_idx = tn.child, ptr = raw_data(cbuf), field_rule_idx = rule_idx, flags = frame_flags(has_unique, false), tag = f.tag, fi = f.fi}) { return }
+			case: walk_scalar(w, f.node_idx, tn, ptr, rule_idx, .Not_Null in f.flags)
 			}
 		}
 	}
 }
 
+// The node when it holds no children and no named validator, so a walk judges its value in place.
+@(private)
+leaf_node :: proc "contextless" (plan: ^Type_Plan, idx: i32) -> ^Type_Node {
+	tn := &plan.nodes[idx]
+	#partial switch tn.kind {
+	case .Struct, .Slice, .Dynamic, .Array, .Fixed_List, .Map, .Bit_Set, .Maybe, .Ptr, .Union, .Custom: return nil
+	}
+	return tn if len(tn.named_validators) == 0 else nil
+}
+
+// Whether a validate's leaf of `kind` at `ptr` passes its rules, judged with no report. A failing value, or one of a kind
+// judged only by `walk_scalar`, goes there, which names its failures.
+@(private)
+leaf_passes :: #force_inline proc(w: ^Walk_State, kind: Type_Kind, rule_idx: i32, ptr: rawptr, not_null: bool) -> bool {
+	s: string; buf: [64]u8 = ---
+	#partial switch kind {
+	case .Bool, .Bool_Wide: return true
+	case .String, .Email:   s = (^string)(ptr)^
+	case .Cstring:          cs := (^cstring)(ptr)^; if cs == nil { return !not_null }; s = string(cs)
+	case .I8 ..= .U64:
+		if rule_idx <= 0 { return true }
+		leaf := &w.plan.leaves[rule_idx - 1]; small: Maybe(i64); text: string
+		if kind <= .I64 { small = read_signed_int(ptr, kind) } else if uv := read_unsigned_int(ptr, kind); uv <= u64(max(i64)) { small = i64(uv) }
+		if !(small != nil && leaf.fast) { text = string(buf[:spell.put_i64(&buf[0], small.?)]) if small != nil else string(buf[:spell.put_u64(&buf[0], read_unsigned_int(ptr, kind))]) }
+		return rules.judge_number(leaf, text, small) == {}
+	case .F32, .F64:
+		x := f64((^f32)(ptr)^) if kind == .F32 else (^f64)(ptr)^
+		if math.is_nan(x) || math.is_inf(x, 0) { return false }
+		if rule_idx <= 0 { return true }
+		n: int
+		if kind == .F32 { n, _ = spell.put_f32(&buf[0], f32(x)) } else { n, _ = spell.put_f64(&buf[0], x) }
+		return rules.judge_number(&w.plan.leaves[rule_idx - 1], string(buf[:n]), nil) == {}
+	case: return false
+	}
+	if rule_idx <= 0 { return true }
+	leaf := &w.plan.leaves[rule_idx - 1]; fails, _ := rules.judge_string(leaf, s, &w.re_scratch if leaf.pattern != nil else nil, 0, w.scratch)
+	return fails == {}
+}
+
+// Judges a leaf and reports whether the walk goes on.
+@(private)
+walk_leaf :: proc(w: ^Walk_State, node_idx: i32, tn: ^Type_Node, ptr: rawptr, rule_idx: i32, not_null: bool) -> bool {
+	if !budget_node(&w.budget, 0) { return false }
+	walk_scalar(w, node_idx, tn, ptr, rule_idx, not_null)
+	return !walk_stopped(w)
+}
+
 @(private)
 walk_bit_set :: proc(w: ^Walk_State, node_idx: i32, tn: ^Type_Node, ptr: rawptr, rule_idx: i32) {
-	if w.mode == .Emit { if !budget_enter(&w.budget, 0) { return }; defer budget_leave(&w.budget); if !walk_emit_tok(w, .Array, "") { return } }
+	if w.mode == .Emit { if !budget_enter(&w.budget, 0) { return }; budget_leave(&w.budget); if !walk_emit_tok(w, .Array, "") { return } }
 	bytes, cnt := ([^]u8)(ptr)[:tn.size], u64(0); buf: [32]u8 = ---
 	for bit in 0 ..< tn.count {
 		if (bytes[bit / 8] >> uint(bit % 8)) & 1 == 0 { continue }
@@ -295,11 +415,18 @@ walk_bit_set :: proc(w: ^Walk_State, node_idx: i32, tn: ^Type_Node, ptr: rawptr,
 @(private)
 walk_scalar :: proc(w: ^Walk_State, node_idx: i32, tn: ^Type_Node, ptr: rawptr, rule_idx: i32, not_null: bool) {
 	leaf_ok := true
-	check_s :: proc(w: ^Walk_State, rule_idx: i32, s: string) -> bool {
-		return walk_emit_tok(w, .String, s) if w.mode == .Emit else check_string_leaf(w.plan, &w.re_scratch, rule_idx, s, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0)
+	// A passing leaf reports nothing, so its judging stays here and only a failure goes to `emit_leaf_fails`.
+	check_s :: #force_inline proc(w: ^Walk_State, rule_idx: i32, s: string) -> bool {
+		if w.mode == .Emit { return walk_emit_tok(w, .String, s) }
+		if rule_idx <= 0 { return true }
+		leaf := &w.plan.leaves[rule_idx - 1]; fails, _ := rules.judge_string(leaf, s, &w.re_scratch if leaf.pattern != nil else nil, 0, w.scratch)
+		return fails == {} || emit_leaf_fails(leaf, fails, false, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0)
 	}
-	check_n :: proc(w: ^Walk_State, rule_idx: i32, s: string, small: Maybe(i64)) -> bool {
-		return walk_emit_tok(w, .Number, s) if w.mode == .Emit else check_number_leaf(w.plan, rule_idx, s, small, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0)
+	check_n :: #force_inline proc(w: ^Walk_State, rule_idx: i32, s: string, small: Maybe(i64)) -> bool {
+		if w.mode == .Emit { return walk_emit_tok(w, .Number, s) }
+		if rule_idx <= 0 { return true }
+		leaf := &w.plan.leaves[rule_idx - 1]; fails := rules.judge_number(leaf, s, small)
+		return fails == {} || emit_leaf_fails(leaf, fails, false, 0, w.steps[:], w.sink, &w.first, &w.oom, w.allocator, w.scratch, false, w.secret_depth > 0)
 	}
 	buf: [64]u8 = ---
 	#partial switch tn.kind {
@@ -317,17 +444,31 @@ walk_scalar :: proc(w: ^Walk_State, node_idx: i32, tn: ^Type_Node, ptr: rawptr, 
 	case .Cstring:
 		if cs := (^cstring)(ptr)^; cs == nil { if w.mode == .Emit { _ = walk_emit_tok(w, .Null, "") } else if not_null { leaf_ok = false; _ = walk_fail(w, .Wrong_Kind, "", {type = tn.type, text = "string"}) } } else { leaf_ok = check_s(w, rule_idx, string(cs)) }
 	case .Bytes, .Base64, .Hex:
+		temp, vals := runtime.arena_temp_begin(&w.vals), runtime.arena_allocator(&w.vals)
 		enc: string; err: runtime.Allocator_Error
-		if tn.kind == .Hex { enc, err = encode_hex((^Hex)(ptr)^, w.scratch) } else { enc, err = encode_base64((^[]u8)(ptr)^, w.scratch) }
+		if tn.kind == .Hex { enc, err = encode_hex((^Hex)(ptr)^, vals) } else { enc, err = encode_base64((^[]u8)(ptr)^, vals) }
 		if err != nil { w.oom = true; return }
 		leaf_ok = check_s(w, rule_idx, enc)
+		runtime.arena_temp_end(temp)
 	case .Bool, .Bool_Wide:
 		if w.mode == .Emit { _ = walk_emit_tok(w, .True if ((^bool)(ptr)^ if tn.kind == .Bool else read_wide_bool(ptr, tn.size)) else .False, "") }
-	case .I8 ..= .I64: iv := read_signed_int(ptr, tn.kind); leaf_ok = check_n(w, rule_idx, strconv.write_int(buf[:], iv, 10), iv)
-	case .U8 ..= .U64: uv := read_unsigned_int(ptr, tn.kind); leaf_ok = check_n(w, rule_idx, strconv.write_uint(buf[:], uv, 10), i64(uv) if uv <= u64(max(i64)) else nil)
+	case .I8 ..= .U64:
+		// A fast leaf judges a small integer by its value alone, so its text is never spelled.
+		small: Maybe(i64); text: string
+		if tn.kind <= .I64 { small = read_signed_int(ptr, tn.kind) } else if uv := read_unsigned_int(ptr, tn.kind); uv <= u64(max(i64)) { small = i64(uv) }
+		if w.mode == .Emit || rule_idx > 0 && !(small != nil && w.plan.leaves[rule_idx - 1].fast) {
+			text = string(buf[:spell.put_i64(&buf[0], small.?)]) if small != nil else string(buf[:spell.put_u64(&buf[0], read_unsigned_int(ptr, tn.kind))])
+		}
+		leaf_ok = check_n(w, rule_idx, text, small)
 	case .F32, .F64:
 		x := f64((^f32)(ptr)^) if tn.kind == .F32 else (^f64)(ptr)^
-		if math.is_nan(x) || math.is_inf(x, 0) { leaf_ok = false; _ = walk_fail(w, .Non_Finite) } else { leaf_ok = check_n(w, rule_idx, strconv.write_float(buf[:], x, 'g', -1, 32 if tn.kind == .F32 else 64, {}), nil) }
+		if math.is_nan(x) || math.is_inf(x, 0) { leaf_ok = false; _ = walk_fail(w, .Non_Finite) } else if w.mode == .Emit {
+			leaf_ok = walk_emit_tok(w, .Number, strconv.write_float(buf[:], x, 'g', -1, 32 if tn.kind == .F32 else 64, {}))
+		} else if rule_idx > 0 {
+			n: int
+			if tn.kind == .F32 { n, _ = spell.put_f32(&buf[0], f32(x)) } else { n, _ = spell.put_f64(&buf[0], x) }
+			leaf_ok = check_n(w, rule_idx, string(buf[:n]), nil)
+		}
 	case .Number_Text:
 		if nt := (^Number_Text)(ptr)^; nt.text == "" { if w.mode == .Emit { _ = walk_emit_tok(w, .Null, "") } else if not_null { leaf_ok = false; _ = walk_fail(w, .Wrong_Kind, "", {type = tn.type, text = "number"}) } } else { leaf_ok = check_n(w, rule_idx, nt.text, nil) }
 	case .Time:
@@ -406,6 +547,10 @@ read_i64_size :: proc "contextless" (ptr: rawptr, size: int) -> i64 {
 	return 0
 }
 
+// The integer readers take the width from the distance to the first kind of their run.
+#assert(int(Type_Kind.I16) == int(Type_Kind.I8) + 1 && int(Type_Kind.I32) == int(Type_Kind.I8) + 2 && int(Type_Kind.I64) == int(Type_Kind.I8) + 3)
+#assert(int(Type_Kind.U16) == int(Type_Kind.U8) + 1 && int(Type_Kind.U32) == int(Type_Kind.U8) + 2 && int(Type_Kind.U64) == int(Type_Kind.U8) + 3)
+
 @(private)
 read_wide_bool :: proc "contextless" (ptr: rawptr, size: int) -> bool { return read_u64_size(ptr, size) != 0 }
 @(private)
@@ -423,6 +568,7 @@ read_union_tag :: proc "contextless" (ptr: rawptr, offset: uintptr, size: int) -
 @(private)
 Sorted_Map_Entry :: struct { key_text: string, val_ptr: rawptr }
 
+// Entries sort by their key text, so integer keys come in text order (10 before 9).
 @(private)
 collect_sorted_map_entries :: proc(ti: ^runtime.Type_Info, map_ptr: rawptr, scratch: runtime.Allocator) -> (res: []Sorted_Map_Entry, err: runtime.Allocator_Error) {
 	rm := (^runtime.Raw_Map)(map_ptr)
@@ -430,7 +576,7 @@ collect_sorted_map_entries :: proc(ti: ^runtime.Type_Info, map_ptr: rawptr, scra
 	out := make([dynamic]Sorted_Map_Entry, 0, rm.len, scratch) or_return
 	it := 0
 	for k, val in reflect.iterate_map(any{map_ptr, ti.id}, &it) { append(&out, Sorted_Map_Entry{format_map_key(k, scratch) or_return, val.data}) or_return }
-	slice.sort_by(out[:], proc(a, b: Sorted_Map_Entry) -> bool { return strings.compare(a.key_text, b.key_text) < 0 })
+	sort.quick_sort_proc(out[:], proc(a, b: Sorted_Map_Entry) -> int { return strings.compare(a.key_text, b.key_text) })
 	return out[:], nil
 }
 

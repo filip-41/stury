@@ -171,7 +171,8 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 		refuse_plan(fb.b, .No_Memory)
 		return nil, false
 	}
-	cons := make([dynamic]Factored_Constraint, fb.tables)
+	reset_member_lists(fb.b)
+	cons := make([dynamic]Factored_Constraint, fb.b.member)
 	for pt, pi in fb.parts {
 		bit := u64(1) << uint(pi)
 		if pt.is_presence || pt.is_contains { continue }

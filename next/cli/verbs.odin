@@ -225,8 +225,8 @@ quarantine_write_invalid :: proc(
 		return false
 	}
 	defer engine.token_tape_drop(&tt)
-	popts := model.Problem_Opts{redact = len(redact_paths) > 0, redact_paths = redact_paths}
-	if model.write_problem_tokens(&tt, me, {title = "Invalid input", status = 422}, false, alloc, popts) != nil {
+	popts := model.Problem_Opts{redact_paths = redact_paths}
+	if model.write_problem_tokens(&tt, me, "Invalid input", 422, "", false, alloc, popts) != nil {
 		qw.write_failed = true
 		return false
 	}
@@ -579,8 +579,8 @@ check_bytes_schema :: proc(
 		tt: engine.Write_Token_Tape
 		if engine.token_tape_start(&tt, false, 0, alloc) == nil {
 			defer engine.token_tape_drop(&tt)
-			popts := model.Problem_Opts{redact = len(o.redact_paths) > 0, redact_paths = o.redact_paths[:]}
-			if model.write_problem_tokens(&tt, me, {title = "Invalid input", status = 422}, truncated, alloc, popts) == nil {
+			popts := model.Problem_Opts{redact_paths = o.redact_paths[:]}
+			if model.write_problem_tokens(&tt, me, "Invalid input", 422, "", truncated, alloc, popts) == nil {
 				if doc, derr := engine.token_tape_document(&tt); derr == nil {
 					if !write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc) { return EXIT_USAGE }
 				}
@@ -1613,10 +1613,15 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		pkg := strings.clone(o.schema_package, alloc) if o.schema_package != "" else strings.to_snake_case(filepath.short_stem(spath), alloc)
 		defer delete(pkg, alloc)
 		if pkg == "" { pkg = strings.clone("schema_types", alloc) }
-		src, oerr := schema.write_odin(sc.description, pkg, o.format_assert, alloc)
-		if oerr.kind != .None {
-			fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s\n", spath, oerr.message)
-			schema.error_destroy(&oerr)
+		src, oerr := model.write_odin(sc.description, pkg, o.format_assert, alloc)
+		if oerr != nil {
+			me, is_model := oerr.(model.Model_Error)
+			if is_model {
+				fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s %s\n", spath, me.operand, me.want.text)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, oerr)
+			}
+			model.error_destroy(oerr, alloc)
 			return EXIT_FALSY
 		}
 		defer delete(src, alloc)

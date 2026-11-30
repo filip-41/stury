@@ -226,7 +226,7 @@ values_equal_and_hash :: proc(t: ^testing.T) {
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	leaf_node := rules.Node{kinds = {.String}, rules = {pattern = `^(a+)+$`, min_length = 2}, array = -1, object = -1}
-	leaf, refused := rules.leaf_of(&leaf_node, {}, mem.dynamic_arena_allocator(&arena))
+	leaf, refused, _ := rules.leaf_of(&leaf_node, {}, mem.dynamic_arena_allocator(&arena))
 	testing.expect_value(t, refused, "")
 	scratch, serr := regex.scratch_make(context.allocator)
 	testing.expect_value(t, serr.kind, regex.Error_Kind.None)
@@ -250,7 +250,7 @@ review_regressions_rules :: proc(t: ^testing.T) {
 		max_s := strings.clone("10.25")
 		mul_s := strings.clone("0.25")
 		bound_node := rules.Node{kinds = {.Number}, rules = {minimum = min_s, maximum = max_s, multiple_of = mul_s}, array = -1, object = -1}
-		leaf, refused := rules.leaf_of(&bound_node, {}, mem.dynamic_arena_allocator(&arena))
+		leaf, refused, _ := rules.leaf_of(&bound_node, {}, mem.dynamic_arena_allocator(&arena))
 		delete(min_s)
 		delete(max_s)
 		delete(mul_s)
@@ -349,7 +349,7 @@ review_regressions_rules :: proc(t: ^testing.T) {
 			array = -1,
 			object = -1,
 		}
-		_, refused := rules.leaf_of(&n, {})
+		_, refused, _ := rules.leaf_of(&n, {})
 		testing.expect_value(t, refused, "const")
 
 		// Scalar `const` + `enum` containing a container also refuses cleanly as "enum".
@@ -362,7 +362,7 @@ review_regressions_rules :: proc(t: ^testing.T) {
 			array = -1,
 			object = -1,
 		}
-		_, refused2 := rules.leaf_of(&n2, {})
+		_, refused2, _ := rules.leaf_of(&n2, {})
 		testing.expect_value(t, refused2, "enum")
 
 		// Combined scalar `const` + `enum`: matching stays satisfiable, disjoint is unsatisfiable.
@@ -375,7 +375,7 @@ review_regressions_rules :: proc(t: ^testing.T) {
 			array = -1,
 			object = -1,
 		}
-		l3, r3 := rules.leaf_of(&n3, {})
+		l3, r3, _ := rules.leaf_of(&n3, {})
 		defer delete(l3.enum_keys)
 		defer for k in l3.enum_keys { delete(k) }
 		testing.expect_value(t, r3, "")
@@ -600,16 +600,16 @@ leaf_safety_and_enum_fast_path :: proc(t: ^testing.T) {
 
 	// const: NaN / +Inf and enum: [NaN] refuse cleanly instead of matching 0
 	n_nan := rules.Node{kinds = rules.EVERY_KIND, const_of = math.nan_f64(), array = -1, object = -1}
-	_, r_nan := rules.leaf_of(&n_nan, {})
+	_, r_nan, _ := rules.leaf_of(&n_nan, {})
 	testing.expect_value(t, r_nan, "const")
 
 	n_inf := rules.Node{kinds = rules.EVERY_KIND, const_of = math.inf_f64(1), array = -1, object = -1}
-	_, r_inf := rules.leaf_of(&n_inf, {})
+	_, r_inf, _ := rules.leaf_of(&n_inf, {})
 	testing.expect_value(t, r_inf, "const")
 
 	enum_nan := [2]rules.Value{i64(1), math.nan_f64()}
 	n_enan := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = enum_nan[:], array = -1, object = -1}
-	_, r_enan := rules.leaf_of(&n_enan, {})
+	_, r_enan, _ := rules.leaf_of(&n_enan, {})
 	testing.expect_value(t, r_enan, "enum")
 
 	// merged refuses invalid minimum/maximum on either side
@@ -623,10 +623,10 @@ leaf_safety_and_enum_fast_path :: proc(t: ^testing.T) {
 
 	// kept_leaf refuses multipleOf <= 0 without leaking
 	n_m0 := rules.Node{kinds = {.Number}, rules = {multiple_of = "0"}, array = -1, object = -1}
-	_, r_m0 := rules.leaf_of(&n_m0, {})
+	_, r_m0, _ := rules.leaf_of(&n_m0, {})
 	testing.expect_value(t, r_m0, "multipleOf")
 	n_mneg := rules.Node{kinds = {.Number}, rules = {multiple_of = "-5"}, array = -1, object = -1}
-	_, r_mneg := rules.leaf_of(&n_mneg, {})
+	_, r_mneg, _ := rules.leaf_of(&n_mneg, {})
 	testing.expect_value(t, r_mneg, "multipleOf")
 
 	// Zero-copy enum_find on long string (>64 B), bool, null, and rejection of non-scalar tape.Kind
@@ -634,7 +634,7 @@ leaf_safety_and_enum_fast_path :: proc(t: ^testing.T) {
 	defer delete(long_s)
 	vals := [4]rules.Value{long_s, true, false, rules.Null{}}
 	n_e := rules.Node{kinds = rules.EVERY_KIND, has_enum = true, enum_of = vals[:], array = -1, object = -1}
-	le, re := rules.leaf_of(&n_e, {})
+	le, re, _ := rules.leaf_of(&n_e, {})
 	testing.expect_value(t, re, "")
 	defer {
 		for k in le.enum_keys { delete(k) }

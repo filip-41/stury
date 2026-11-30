@@ -1,28 +1,36 @@
-// Generates idiomatic Odin types (structs, enums, unions, distinct types, json:/model: tags, and `register` proc)
-// from a `rules.Description` using an explicit heap frame stack (zero unbounded native recursion).
-// Zero `core:mem/virtual`, zero `context.temp_allocator`, WASM-clean.
-package schema
+// Generates the Odin types of a schema's values (structs, enums, unions and distinct types with their `stury:` and
+// `model:` tags) and a `register` proc for the rules no tag holds, walking the description on a heap frame stack.
+package model
 
 import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
+import jschema "stury:lib/schema/schema"
 
+// A token of the document of a schema fragment, as `write_odin` emits it for `register_fragment`.
+Fragment_Token :: struct { kind: tape.Token_Kind, text: string }
+
+// The Odin source of package `package_name` holding the types of `d`'s values. A refusal is a `Model_Error` with the
+// keyword as `operand` and the place in the schema as `pointer`, freed with `error_destroy(err, allocator)`.
 @(require_results)
 write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {
+	watch := Refused_Memory{backing = allocator}
+	backing := runtime.Allocator{refused_memory_proc, &watch}
 	if d == nil || d.root < 0 || int(d.root) >= len(d.nodes) {
-		return "", make_error(.Bad_Option, "description", "empty description", allocator = allocator)
+		return "", generated_error(.Bad_Option, "description", "empty description", nil, allocator)
 	}
 	if !package_spelled(package_name) {
-		return "", make_error(.Bad_Option, package_name, "invalid Odin package name", allocator = allocator)
+		return "", generated_error(.Bad_Option, package_name, "invalid Odin package name", nil, allocator)
 	}
 	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, allocator, allocator)
+	mem.dynamic_arena_init(&arena, backing, backing)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 
@@ -32,20 +40,21 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 	local.objects = slice.clone_to_dynamic(d.objects[:], a)
 	local.names = make(map[rules.Node_Index]string, len(d.names), a)
 	for k, v in d.names { local.names[k] = v }
+	if watch.refused { return "", runtime.Allocator_Error.Out_Of_Memory }
 
-	s, root := root_spelled(&local, format_assert, "Root", a, allocator)
+	s, root := root_spelled(&local, format_assert, "Root", a, backing, &watch)
 	alias := root.decl != 0 || root.null
-	if alias && s.taken["Root"] {
-		s, root = root_spelled(&local, format_assert, "Root_Value", a, allocator)
+	if alias && s.taken["Root"] && !watch.refused {
+		s, root = root_spelled(&local, format_assert, "Root_Value", a, backing, &watch)
 	}
+	if watch.refused { return "", runtime.Allocator_Error.Out_Of_Memory }
 	if s.refused.kind != .None {
-		return "", make_error(s.refused.kind, s.refused.keyword, s.refused.message, 0, s.refused.path, allocator)
+		return "", generated_error(s.refused.kind, s.refused.keyword, "unsupported keyword for Odin code generation", s.refused.path, allocator)
 	}
 
 	b := strings.builder_make(a)
-	odin_put(&b, "// The types of a schema's values, written by stury's schema.write_odin.\npackage ", package_name, "\n\n")
-	if s.fragments { s.imports += {.Schema, .Strings, .Json} }
-	if !s.defaults || s.fragments || s.factories { strings.write_string(&b, "import \"base:runtime\"\n") }
+	odin_put(&b, "// The types of a schema's values, written by stury's model.write_odin.\npackage ", package_name, "\n\n")
+	if s.factories { strings.write_string(&b, "import \"base:runtime\"\n") }
 	for name, i in ODIN_IMPORTS {
 		if Odin_Import(i) in s.imports { strings.write_string(&b, name) }
 	}
@@ -59,47 +68,53 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 	odin_put(
 		&b,
 		"\n// Adds the rules of these types that their tags do not hold to `reg`, before `model.compile`.\n",
-		"register :: proc(reg: ^model.Registry) -> ",
-		"model.Error {\n" if (s.fragments || s.defaults) else "runtime.Allocator_Error {\n",
+		"register :: proc(reg: ^model.Registry) -> model.Error {\n",
 		strings.to_string(s.registers),
 		"\treturn nil\n}\n",
 	)
-	if s.fragments { strings.write_string(&b, REGISTER_FRAGMENT) }
 	out, cloned := strings.clone(strings.to_string(b), allocator)
-	if cloned != nil { return "", make_error(.No_Memory, "", "out of memory", allocator = allocator) }
-	return out, {}
+	if cloned != nil { return "", cloned }
+	return out, nil
+}
+
+// An allocator that remembers it refused a request, so a generation that ran out of memory reports that and never a
+// refusal built from the half-made state it left.
+@(private = "file")
+Refused_Memory :: struct {
+	backing: runtime.Allocator,
+	refused: bool,
 }
 
 @(private = "file")
-REGISTER_FRAGMENT ::
-	"\n// Adds the JSON Schema `text` to the rules of `T`.\n" +
-	"register_fragment :: proc(reg: ^model.Registry, T: typeid, text: string) -> model.Error {\n" +
-	"\ts, serr := schema.compile_text(transmute([]u8)text, {reader = {format = json.as(.Json), reads = json.reads(.Json)}})\n" +
-	"\tif serr.kind != .None {\n" +
-	"\t\tdefer schema.error_destroy(&serr)\n" +
-	"\t\tif serr.kind == .No_Memory { return runtime.Allocator_Error.Out_Of_Memory }\n" +
-	"\t\tkind: model.Error_Kind = .Unsupported if serr.kind == .Unsupported else .Bad_Option if serr.kind == .Bad_Option else .Walk if serr.kind == .Parse else .Check_Failed\n" +
-	"\t\top, err1 := strings.clone(serr.keyword)\n" +
-	"\t\tif err1 != nil { return err1 }\n" +
-	"\t\tmsg, err2 := strings.clone(serr.message)\n" +
-	"\t\tif err2 != nil { delete(op); return err2 }\n" +
-	"\t\treturn model.Model_Error{kind = kind, at = serr.at, operand = op, want = {text = msg}, owned = true}\n" +
-	"\t}\n" +
-	"\tdefer schema.destroy(s)\n" +
-	"\tmodel.register_schema(reg, T, s.description) or_return\n" +
-	"\treturn nil\n}\n"
+refused_memory_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	w := (^Refused_Memory)(data)
+	out, err := w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err == .Out_Of_Memory { w.refused = true }
+	return out, err
+}
 
 @(private = "file")
-Odin_Import :: enum u8 { Uuid, Strings, Time, Rules, Schema, Json }
+generated_error :: proc(kind: Error_Kind, keyword, message: string, path: []tape.Step, allocator: runtime.Allocator) -> Error {
+	ptr, op, wt, err := alloc_error_strings(allocator, path, keyword, message)
+	if err != nil { return err }
+	return Model_Error{kind = kind, pointer = ptr, operand = op, want = {text = wt}, owned = true}
+}
+
+@(private = "file")
+Odin_Import :: enum u8 { Uuid, Time, Rules }
 
 @(private = "file", rodata)
 ODIN_IMPORTS := [Odin_Import]string {
-	.Uuid    = "import \"core:encoding/uuid\"\n",
-	.Strings = "import \"core:strings\"\n",
-	.Time    = "import \"core:time\"\n",
-	.Rules   = "import rules \"stury:lib/schema/rules\"\n",
-	.Schema  = "import schema \"stury:lib/schema/schema\"\n",
-	.Json    = "import \"stury:json\"\n",
+	.Uuid  = "import \"core:encoding/uuid\"\n",
+	.Time  = "import \"core:time\"\n",
+	.Rules = "import rules \"stury:lib/schema/rules\"\n",
+}
+
+@(private = "file")
+Refusal :: struct {
+	kind:    Error_Kind,
+	keyword: string,
+	path:    []tape.Step,
 }
 
 @(private = "file")
@@ -145,28 +160,28 @@ Frame_Kind :: enum u8 { Type, Node, Judged, Kind, Array, Object, Arms }
 Odin_Frame :: struct {
 	kind:          Frame_Kind,
 	stage:         u8,
+	held:          bool,
+	set_null:      bool,
 	at:            rules.Node_Index,
 	i:             rules.Node_Index,
+	other:         rules.Node_Index,
 	part:          Odin_Part,
 	outer:         Odin_Part,
 	inner:         Odin_Part,
 	saved_bind:    Judged_Bind,
-	hint:          string,
-	held:          bool,
-	set_null:      bool,
 	one:           rules.Kind,
-	r:             rules.Rules,
-	n:             rules.Node,
-	a:             rules.Array,
-	o:             rules.Object,
-	other:         rules.Node_Index,
 	forbids:       bool,
 	pattern_extra: bool,
 	pattern_other: bool,
 	enums:         bool,
 	kinds_null:    bool,
 	tuple:         bool,
-	whole_inc:     int,
+	overlap:       bool,
+	null:          bool,
+	whole_inc:     u8,
+	hint:          string,
+	a:             rules.Array,
+	o:             rules.Object,
 	element:       string,
 	element_type:  string,
 	k:             int,
@@ -176,53 +191,60 @@ Odin_Frame :: struct {
 	arms:          [dynamic]Odin_Arm,
 	types:         [dynamic]string,
 	listed:        map[string]struct{},
-	overlap:       bool,
-	null:          bool,
 	idx:           int,
 }
+
+// A frame holds no node or rules of its own, which are read from `Source.d` by its index.
+#assert(size_of(int) != 8 || size_of(Odin_Frame) == 464)
 
 @(private = "file")
 Source :: struct {
 	d:             ^rules.Description,
 	format_assert: bool,
-	fragments:     bool,
-	defaults:      bool,
 	factories:     bool,
 	decls:         [dynamic]Decl,
 	of_node:       map[Odin_Part]int,
 	taken:         map[string]bool,
 	spelling:      map[Odin_Part]bool,
 	joined:        map[string]rules.Node_Index,
+	settled_of:    map[rules.Node_Index]rules.Node_Index,
+	nulls:         map[rules.Node_Index]Null_State,
+	null_frames:   [dynamic]Null_Frame,
 	null_type:     string,
 	registers:     strings.Builder,
 	imports:       bit_set[Odin_Import],
 	path:          [dynamic]tape.Step,
 	frames:        [dynamic]Odin_Frame,
 	res:           Spelled,
-	refused:       Error,
-	whole:         int,
+	refused:       Refusal,
+	whole:         int, // above zero inside a unique, tuple or judged container: an array or object there is a part of its own
 	judged_bind:   Judged_Bind,
 	a:             runtime.Allocator,
 	backing:       runtime.Allocator,
+	memory:        ^Refused_Memory,
 }
 
 @(private = "file")
-root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a, backing: runtime.Allocator) -> (s: Source, root: Spelled) {
+root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a, backing: runtime.Allocator, memory: ^Refused_Memory) -> (s: Source, root: Spelled) {
 	s = Source {
 		d             = d,
 		format_assert = format_assert,
 		a             = a,
 		backing       = backing,
+		memory        = memory,
 		decls         = make([dynamic]Decl, a),
 		of_node       = make(map[Odin_Part]int, 16, a),
 		taken         = make(map[string]bool, 32, a),
 		spelling      = make(map[Odin_Part]bool, 16, a),
 		joined        = make(map[string]rules.Node_Index, 8, a),
+		settled_of    = make(map[rules.Node_Index]rules.Node_Index, 16, a),
+		nulls         = make(map[rules.Node_Index]Null_State, 16, a),
+		null_frames   = make([dynamic]Null_Frame, a),
 		registers     = strings.builder_make(a),
 		path          = make([dynamic]tape.Step, a),
 		frames        = make([dynamic]Odin_Frame, 0, 32, a),
 	}
-	s.taken["Maybe"] = true
+	s.taken["Maybe"] = true // a builtin the generated types use
 	append(&s.frames, Odin_Frame{kind = .Type, at = d.root, hint = hint, held = true})
 	odin_run(&s)
 	return s, s.res
@@ -236,14 +258,21 @@ part_of :: proc "contextless" (s: ^Source, i: rules.Node_Index, kind: Maybe(rule
 @(private = "file")
 odin_refuse :: proc(s: ^Source, keyword: string) {
 	if s.refused.kind == .None {
-		s.refused = {kind = .Unsupported, keyword = keyword, message = "unsupported keyword for Odin code generation", path = steps_clone(s.path[:], s.a)}
+		s.refused = {kind = .Unsupported, keyword = keyword, path = slice.clone(s.path[:], s.a)}
 	}
 }
 
-// Iterative driver for type generation (O(1) native stack regardless of schema nesting depth).
+// Refuses `keyword` and ends the frame on top with no type.
+@(private = "file")
+frame_refused :: proc(s: ^Source, keyword: string) {
+	odin_refuse(s, keyword)
+	s.res = {decl = -1}
+	pop(&s.frames)
+}
+
 @(private = "file")
 odin_run :: proc(s: ^Source) {
-	for len(s.frames) > 0 {
+	for len(s.frames) > 0 && !s.memory.refused {
 		fi := len(s.frames) - 1
 		switch s.frames[fi].kind {
 		case .Type:   step_type(s, fi)
@@ -275,9 +304,7 @@ step_type :: proc(s: ^Source, fi: int) {
 			return
 		}
 		if s.spelling[part] || s.refused.kind != .None {
-			odin_refuse(s, "$ref")
-			s.res = {decl = -1}
-			pop(&s.frames)
+			frame_refused(s, "$ref")
 			return
 		}
 		s.spelling[part] = true
@@ -298,16 +325,14 @@ step_node :: proc(s: ^Source, fi: int) {
 	f := s.frames[fi]
 	n := s.d.nodes[f.i]
 	if keyword := unspelled(&n); keyword != "" {
-		odin_refuse(s, keyword)
-		s.res = {decl = -1}
-		pop(&s.frames)
+		frame_refused(s, keyword)
 		return
 	}
 	if odin_judged(s, &n) {
 		s.frames[fi] = Odin_Frame{kind = .Judged, i = f.i, hint = f.hint, held = f.held}
 		return
 	}
-	kinds := n.kinds + ({.Integer} if .Number in n.kinds else {})
+	kinds := widened(n.kinds)
 	one, count := rules.Kind.Null, 0
 	for k in kinds_apart(kinds) { one, count = k, count + 1 }
 	switch {
@@ -320,9 +345,7 @@ step_node :: proc(s: ^Source, fi: int) {
 		s.res = {type = null_type(s), decl = -1}
 		pop(&s.frames)
 	case count == 0:
-		odin_refuse(s, "false")
-		s.res = {decl = -1}
-		pop(&s.frames)
+		frame_refused(s, "false")
 	case kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0:
 		s.imports += {.Rules}
 		s.res = {type = "rules.Value", decl = -1}
@@ -378,7 +401,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 		s.whole += 1
 		inner := part_of(s, at)
 		f.saved_bind = s.judged_bind
-		f.outer, f.inner, f.n, f.a, f.o = outer, inner, n, a, o
+		f.outer, f.inner, f.a, f.o = outer, inner, a, o
 		f.pattern_extra, f.pattern_other, f.enums, f.kinds_null = pattern_extra, pattern_other, enums, kinds_null
 		f.stage = 1
 		s.judged_bind = {inner = inner, outer = outer, active = true}
@@ -387,14 +410,15 @@ step_judged :: proc(s: ^Source, fi: int) {
 		return
 	}
 	f := pop(&s.frames)
+	n := s.d.nodes[f.i]
 	s.judged_bind = f.saved_bind
 	s.whole -= 1
 	out := s.res
 	switch {
 	case f.kinds_null:
 		out.null = takes_null(s, f.i)
-	case (f.n.not != nil || f.n.cond != {}) && out.null && !takes_null(s, f.i):
-		odin_refuse(s, "not" if f.n.not != nil else "if")
+	case (n.not != nil || n.cond != {}) && out.null && !takes_null(s, f.i):
+		odin_refuse(s, "not" if n.not != nil else "if")
 	}
 	if s.refused.kind != .None {
 		s.res = out
@@ -407,8 +431,8 @@ step_judged :: proc(s: ^Source, fi: int) {
 		out.type, out.decl = s.decls[k].name, k
 	}
 	s.of_node[f.outer] = out.decl
-	fr := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, not = f.n.not, cond = f.n.cond, resource = f.n.resource}
-	if f.enums { fr.has_enum, fr.enum_of, fr.const_of = f.n.has_enum, f.n.enum_of, f.n.const_of }
+	fr := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, not = n.not, cond = n.cond, resource = n.resource}
+	if f.enums { fr.has_enum, fr.enum_of, fr.const_of = n.has_enum, n.enum_of, n.const_of }
 	if c, has := f.a.contains.?; has {
 		fr.array = add_block(&s.d.arrays, rules.Array{items = rules.NONE, contains = c, min_contains = f.a.min_contains, max_contains = f.a.max_contains})
 	}
@@ -424,7 +448,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 		}
 		fr.object = add_block(&s.d.objects, x)
 	}
-	first := "not" if f.n.not != nil else "if" if f.n.cond != {} else "enum" if f.n.has_enum else "const" if f.enums else "contains" if f.a.contains != nil else "propertyNames"
+	first := "not" if n.not != nil else "if" if n.cond != {} else "enum" if n.has_enum else "const" if f.enums else "contains" if f.a.contains != nil else "propertyNames"
 	fragment_registered(s, out.type, fr, first)
 	s.res = out
 }
@@ -444,7 +468,7 @@ step_kind :: proc(s: ^Source, fi: int) {
 		f.stage = 1
 		fk: Frame_Kind = .Array if f.one == .Array else .Object
 		i, hint, held := f.i, f.hint, f.held
-		append(&s.frames, Odin_Frame{kind = fk, i = i, part = part, r = r, hint = hint, held = held})
+		append(&s.frames, Odin_Frame{kind = fk, i = i, part = part, hint = hint, held = held})
 		return
 	}
 	out := Spelled{decl = -1, rules = r}
@@ -483,15 +507,16 @@ step_kind :: proc(s: ^Source, fi: int) {
 @(private = "file")
 step_array :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
+	r := rules_on(s.d.nodes[f.i].rules, .Array)
 	if f.stage == 0 {
 		n := s.d.nodes[f.i]
 		a := s.d.arrays[n.array] if n.array >= 0 else rules.Array{items = rules.NONE}
-		f.n, f.a = n, a
+		f.a = a
 		f.element = strings.concatenate({f.hint, "_Item"}, s.a)
 		append(&s.path, tape.All{})
-		f.whole_inc = int(f.r.unique) + int(len(a.prefix) > 0)
-		s.whole += f.whole_inc
-		f.tuple = len(a.prefix) > 0 && (f.r.min_items != u64(len(a.prefix)) || (f.r.max_items.? or_else 0) != u64(len(a.prefix)))
+		f.whole_inc = u8(r.unique) + u8(len(a.prefix) > 0)
+		s.whole += int(f.whole_inc)
+		f.tuple = len(a.prefix) > 0 && (r.min_items != u64(len(a.prefix)) || (r.max_items.? or_else 0) != u64(len(a.prefix)))
 		if len(a.prefix) > 0 && !f.tuple {
 			f.stage, f.idx = 1, 0
 			el := f.element
@@ -516,13 +541,13 @@ step_array :: proc(s: ^Source, fi: int) {
 			return
 		}
 		ibuf: [24]u8 = ---
-		out := Spelled{decl = -1, rules = f.r, type = strings.concatenate({"[", strconv.write_int(ibuf[:], i64(len(f.a.prefix)), 10), "]", f.element_type}, s.a)}
+		out := Spelled{decl = -1, rules = r, type = strings.concatenate({"[", strconv.write_int(ibuf[:], i64(len(f.a.prefix)), 10), "]", f.element_type}, s.a)}
 		out.rules.min_items, out.rules.max_items = 0, nil
 		finish_array(s, pop(&s.frames), out)
 		return
 	}
 	item := s.res
-	out := Spelled{decl = -1, rules = f.r, type = strings.concatenate({"[]", odin_held_type(item, s.a)}, s.a)}
+	out := Spelled{decl = -1, rules = r, type = strings.concatenate({"[]", odin_held_type(item, s.a)}, s.a)}
 	if item.type == s.null_type && !item.null { odin_refuse(s, "type") }
 	finish_array(s, pop(&s.frames), out)
 }
@@ -544,12 +569,12 @@ start_array_items :: proc(s: ^Source, fi: int) {
 @(private = "file")
 finish_array :: proc(s: ^Source, f: Odin_Frame, out: Spelled) {
 	out := out
-	s.whole -= f.whole_inc
+	s.whole -= int(f.whole_inc)
 	pop(&s.path)
 	if f.tuple || (f.held && rules_on(out.rules, .Array) != {}) {
 		out = distinct_spelled(s, f.part, out, f.hint)
 		if f.tuple {
-			fr := rules.Node{kinds = rules.EVERY_KIND, array = add_block(&s.d.arrays, rules.Array{prefix = f.a.prefix, items = f.a.items}), object = -1, resource = f.n.resource}
+			fr := rules.Node{kinds = rules.EVERY_KIND, array = add_block(&s.d.arrays, rules.Array{prefix = f.a.prefix, items = f.a.items}), object = -1, resource = s.d.nodes[f.i].resource}
 			fragment_registered(s, out.type, fr, "prefixItems")
 		}
 	}
@@ -559,6 +584,7 @@ finish_array :: proc(s: ^Source, f: Odin_Frame, out: Spelled) {
 @(private = "file")
 step_object :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
+	r := rules_on(s.d.nodes[f.i].rules, .Object)
 	if f.stage == 0 {
 		n := s.d.nodes[f.i]
 		o := s.d.objects[n.object] if n.object >= 0 else rules.Object{additional = rules.NONE, keys = rules.NONE}
@@ -574,7 +600,7 @@ step_object :: proc(s: ^Source, fi: int) {
 			append(&s.frames, Odin_Frame{kind = .Type, at = other, hint = vhint, held = true})
 			return
 		}
-		if f.r.min_members > 0 || f.r.max_members != nil { odin_refuse(s, first_keyword(f.r)) }
+		if r.min_members > 0 || r.max_members != nil { odin_refuse(s, first_keyword(r)) }
 		k := odin_declare(s, f.part, f.hint)
 		s.decls[k].null = f.part.kind == nil && .Null in n.kinds
 		name := s.decls[k].name
@@ -593,8 +619,8 @@ step_object :: proc(s: ^Source, fi: int) {
 	if f.stage == 1 {
 		f_done := pop(&s.frames)
 		pop(&s.path)
-		out := Spelled{type = strings.concatenate({"map[string]", odin_held_type(s.res, s.a)}, s.a), rules = f_done.r, decl = -1}
-		s.res = distinct_spelled(s, f_done.part, out, f_done.hint) if (f_done.held && rules_on(f_done.r, .Object) != {}) else out
+		out := Spelled{type = strings.concatenate({"map[string]", odin_held_type(s.res, s.a)}, s.a), rules = r, decl = -1}
+		s.res = distinct_spelled(s, f_done.part, out, f_done.hint) if (f_done.held && r != {}) else out
 		return
 	}
 	if f.stage == 2 {
@@ -635,7 +661,7 @@ step_object :: proc(s: ^Source, fi: int) {
 		return
 	}
 	pop(&s.path)
-	odin_put(&f.b, "\t", odin_unique(&f.fields, "extra", s.a), ": map[string]", odin_held_type(s.res, s.a), " `json:\",unknown\"`,\n")
+	odin_put(&f.b, "\t", odin_unique(&f.fields, "extra", s.a), ": map[string]", odin_held_type(s.res, s.a), " `stury:\",unknown\"`,\n")
 	close_object_struct(s, pop(&s.frames))
 }
 
@@ -684,7 +710,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 		null := .Null in n.kinds && len(n.any_of) == 0 && len(n.one_of) == 0
 		if len(n.any_of) == 0 && len(n.one_of) == 0 {
 			for k in kinds_apart(n.kinds) {
-				append(&arms, Odin_Arm{f.i, k, {k} if k != .Number else {.Integer, .Number}})
+				append(&arms, Odin_Arm{f.i, k, widened({k})})
 			}
 		}
 		overlap, null_twice := false, false
@@ -708,18 +734,22 @@ step_arms :: proc(s: ^Source, fi: int) {
 				null ||= .Null in arm.kinds
 			case:
 				null ||= .Null in arm.kinds
-				append(&arms, Odin_Arm{x, nil, arm.kinds + ({.Integer} if .Number in arm.kinds else {}) - {.Null}})
+				append(&arms, Odin_Arm{x, nil, widened(arm.kinds) - {.Null}})
 			}
 		}
 		taken: rules.Kinds
 		for a in arms { overlap ||= a.kinds & taken != {}; taken += a.kinds }
 		switch {
 		case null_twice:
-			odin_refuse(s, "oneOf"); s.res = {decl = -1}; pop(&s.frames); return
+			frame_refused(s, "oneOf")
+			return
 		case len(arms) == 0 && null:
-			s.res = {type = null_type(s), decl = -1}; pop(&s.frames); return
+			s.res = {type = null_type(s), decl = -1}
+			pop(&s.frames)
+			return
 		case len(arms) == 0:
-			odin_refuse(s, "false"); s.res = {decl = -1}; pop(&s.frames); return
+			frame_refused(s, "false")
+			return
 		case len(arms) == 1 && arms[0].kind == nil:
 			f.null, f.stage = null, 1
 			hint := f.hint
@@ -728,7 +758,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 		}
 		k := odin_declare(s, part_of(s, f.i), f.hint)
 		s.decls[k].arms = make(map[rules.Kind]Spelled, len(arms), s.a)
-		f.n, f.k, f.name, f.arms, f.overlap, f.null = n, k, s.decls[k].name, arms, overlap, null
+		f.k, f.name, f.arms, f.overlap, f.null = k, s.decls[k].name, arms, overlap, null
 		f.types, f.listed, f.stage, f.idx = make([dynamic]string, s.a), make(map[string]struct{}, len(arms), s.a), 2, 0
 		push_arm(s, fi)
 		return
@@ -747,13 +777,13 @@ step_arms :: proc(s: ^Source, fi: int) {
 			if sk not_in s.decls[f.k].arms { s.decls[f.k].arms[sk] = value }
 		}
 	}
-	if len(f.n.one_of) > 0 && !value.null && takes_null(s, a.node) { odin_refuse(s, "oneOf") }
+	if len(s.d.nodes[f.i].one_of) > 0 && !value.null && takes_null(s, a.node) { odin_refuse(s, "oneOf") }
 	f.null ||= value.null
 	value.null = false
 	if t := odin_member_type(s, value); t not_in f.listed {
 		f.listed[t] = {}
 		append(&f.types, t)
-	} else if len(f.n.one_of) > 0 {
+	} else if len(s.d.nodes[f.i].one_of) > 0 {
 		odin_refuse(s, "oneOf")
 	}
 	f.idx += 1
@@ -763,7 +793,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 	}
 	f_done := pop(&s.frames)
 	b := strings.builder_make(s.a)
-	odin_comment(&b, "", f_done.n.description)
+	odin_comment(&b, "", s.d.nodes[f_done.i].description)
 	strings.write_string(&b, f_done.name)
 	if len(f_done.types) == 1 && !f_done.null {
 		odin_put(&b, " :: ", f_done.types[0], "\n")
@@ -776,7 +806,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 	strings.write_string(&b, "}\n")
 	s.decls[f_done.k].text, s.decls[f_done.k].open = strings.to_string(b), false
 	if f_done.overlap {
-		odin_put(&s.registers, "\tmodel.register_union(reg, {", f_done.name, ", .One_Match, \"\"}) or_return\n" if len(f_done.n.one_of) > 0 else ", .First_Match, \"\"}) or_return\n")
+		odin_put(&s.registers, "\tmodel.register_union(reg, {", f_done.name, ", .One_Match, \"\"}) or_return\n" if len(s.d.nodes[f_done.i].one_of) > 0 else ", .First_Match, \"\"}) or_return\n")
 	}
 	s.res = {type = f_done.name, decl = f_done.k}
 }
@@ -808,6 +838,12 @@ kinds_apart :: proc "contextless" (kinds: rules.Kinds) -> rules.Kinds {
 	return k - {.Integer} if .Number in k else k
 }
 
+// `kinds` with `.Integer`, which every number may be.
+@(private = "file")
+widened :: proc "contextless" (kinds: rules.Kinds) -> rules.Kinds {
+	return kinds + {.Integer} if .Number in kinds else kinds
+}
+
 @(private = "file")
 unspelled :: proc "contextless" (n: ^rules.Node) -> string {
 	switch {
@@ -833,99 +869,71 @@ odin_judged :: proc(s: ^Source, n: ^rules.Node) -> bool {
 	return false
 }
 
+// Registers the schema of `f` on `type`, from the tokens of its document. The document is written on the backing
+// allocator and freed here, since the arena would keep every fragment's whole-description scratch.
 @(private = "file")
 fragment_registered :: proc(s: ^Source, type: string, f: rules.Node, first: string) {
 	root := node_added(s, f)
 	fragment := s.d^
 	fragment.root = root
-	doc, werr := write_schema(&fragment, s.a)
+	doc, werr := jschema.write_schema(&fragment, s.backing)
 	if werr.kind != .None {
-		odin_refuse(s, werr.keyword if werr.keyword != "" else first)
+		odin_refuse(s, strings.clone(werr.keyword, s.a) if werr.keyword != "" else first)
+		jschema.error_destroy(&werr)
 		return
 	}
 	defer tape.destroy_document(&doc)
-	text, terr := fragment_json(&doc, s.a)
-	if terr != nil {
+	odin_put(&s.registers, "\tmodel.register_fragment(reg, ", type, ", {")
+	w := Fragment_Literal{b = &s.registers}
+	if terr := write.tokens_of(&doc, tape.ROOT, &w, fragment_token, s.backing); terr != nil {
 		odin_refuse(s, first)
 		return
 	}
-	s.fragments = true
-	odin_put(&s.registers, "\tregister_fragment(reg, ", type, ", ")
-	odin_literal(&s.registers, text)
-	strings.write_string(&s.registers, ") or_return\n")
+	strings.write_string(&s.registers, "}, format_assert = true) or_return\n" if s.format_assert || w.asserts else "}) or_return\n")
+}
+
+// The tokens of a fragment's document as an Odin literal of `[]Fragment_Token`, leaving out the root's `$schema`: the
+// fragment is read as Draft 2020-12 with no meta-schema to load, and a `$schema` naming the format-assertion dialect
+// becomes `format_assert`.
+@(private = "file")
+Fragment_Literal :: struct {
+	b:       ^strings.Builder,
+	depth:   int,
+	written: int,
+	dialect: bool, // the next token is the value of the root's `$schema`
+	asserts: bool,
 }
 
 @(private = "file")
-Fragment_Json :: struct {
-	b:           strings.Builder,
-	objects:     [dynamic]bool, // per open container, whether it is an object
-	after_value: bool,
-	after_key:   bool,
-}
-
-// The compact JSON text of `doc`, in `allocator`. The generated code reads it back with the JSON reader.
-@(private = "file")
-fragment_json :: proc(doc: ^tape.Document, allocator: runtime.Allocator) -> (text: string, err: write.Error) {
-	w := Fragment_Json{b = strings.builder_make(allocator), objects = make([dynamic]bool, allocator)}
-	defer delete(w.objects)
-	write.tokens_of(doc, tape.ROOT, &w, fragment_token, allocator) or_return
-	return strings.to_string(w.b), nil
-}
-
-@(private = "file")
-fragment_token :: proc(w: ^Fragment_Json, kind: write.Token_Kind, text: string) -> write.Error {
-	if kind == .Close {
-		closing := pop(&w.objects)
-		strings.write_byte(&w.b, '}' if closing else ']')
-		w.after_value = true
+fragment_token :: proc(w: ^Fragment_Literal, kind: write.Token_Kind, text: string) -> write.Error {
+	if w.dialect {
+		w.dialect, w.asserts = false, text != "https://json-schema.org/draft/2020-12/schema"
 		return nil
 	}
-	if w.after_value && !w.after_key { strings.write_byte(&w.b, ',') }
-	w.after_key, w.after_value = false, false
-	switch kind {
-	case .Key:
-		fragment_quoted(&w.b, text)
-		strings.write_byte(&w.b, ':')
-		w.after_key = true
-	case .String:
-		fragment_quoted(&w.b, text)
-		w.after_value = true
-	case .Object, .Array:
-		strings.write_byte(&w.b, '{' if kind == .Object else '[')
-		append(&w.objects, kind == .Object) or_return
-	case .Number: strings.write_string(&w.b, text); w.after_value = true
-	case .Null:   strings.write_string(&w.b, "null"); w.after_value = true
-	case .True:   strings.write_string(&w.b, "true"); w.after_value = true
-	case .False:  strings.write_string(&w.b, "false"); w.after_value = true
-	case .Close:
+	if kind == .Key && w.depth == 1 && text == "$schema" {
+		w.dialect = true
+		return nil
 	}
+	#partial switch kind {
+	case .Object, .Array: w.depth += 1
+	case .Close:          w.depth -= 1
+	}
+	odin_put(w.b, ", {." if w.written > 0 else "{.", TOKEN_NAMES[kind], ", ")
+	strings.write_quoted_string(w.b, text)
+	strings.write_byte(w.b, '}')
+	w.written += 1
 	return nil
 }
 
-@(private = "file")
-fragment_quoted :: proc(b: ^strings.Builder, s: string) {
-	hex := "0123456789abcdef"
-	strings.write_byte(b, '"')
-	for c in transmute([]u8)s {
-		switch c {
-		case '"':  strings.write_string(b, `\"`)
-		case '\\': strings.write_string(b, `\\`)
-		case '\n': strings.write_string(b, `\n`)
-		case '\r': strings.write_string(b, `\r`)
-		case '\t': strings.write_string(b, `\t`)
-		case 0 ..< 0x20:
-			strings.write_string(b, `\u00`)
-			strings.write_byte(b, hex[c >> 4])
-			strings.write_byte(b, hex[c & 0xF])
-		case: strings.write_byte(b, c)
-		}
-	}
-	strings.write_byte(b, '"')
+@(private = "file", rodata)
+TOKEN_NAMES := [write.Token_Kind]string {
+	.Object = "Object", .Array = "Array", .Key = "Key", .String = "String", .Number = "Number",
+	.True = "True", .False = "False", .Null = "Null", .Close = "Close",
 }
 
 @(private = "file")
 odin_literal :: proc(b: ^strings.Builder, text: string, newline := false) {
-	raw := true
+	raw := utf8.valid_string(text)
 	for c in transmute([]u8)text {
 		raw &&= (c >= ' ' && c != '`' && c != 0x7f) || c == '\t' || (newline && c == '\n')
 	}
@@ -959,6 +967,7 @@ settled :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	n := s.d.nodes[i]
 	conjunction := len(n.all_of) > 0 || n.ref != nil || n.dynamic_ref != nil
 	if !conjunction && n.not == nil && n.unevaluated_items == nil && n.unevaluated_properties == nil { return i }
+	if j, known := s.settled_of[i]; known { return j }
 	conjuncts := []rules.Node_Index{i}
 	roots := make([dynamic]rules.Node_Index, s.a)
 	append(&roots, i)
@@ -983,9 +992,12 @@ settled :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	ibuf: [24]u8 = ---
 	for c in sorted { odin_put(&key, strconv.write_int(ibuf[:], i64(c), 10), ",") }
 	ks := strings.to_string(key)
-	if k, ok := s.joined[ks]; ok { return k }
-	j := joined_node(s, i, conjuncts, conjunction)
-	s.joined[ks] = j
+	j, joined := s.joined[ks]
+	if !joined {
+		j = joined_node(s, i, conjuncts, conjunction)
+		s.joined[ks] = j
+	}
+	if s.refused.kind == .None { s.settled_of[i] = j }
 	return j
 }
 
@@ -1014,7 +1026,7 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 		tmp := rules.Node{rules = out.rules}
 		clash := ""
 		out.rules, clash = rules.merged(&tmp, x.rules)
-		out.kinds &= x.kinds + ({.Integer} if .Number in x.kinds else {})
+		out.kinds &= widened(x.kinds)
 		out.integer_spelled ||= x.integer_spelled
 		if x.content_encoding != "" { out.content_encoding = x.content_encoding }
 		if x.array >= 0 && !slice.contains(arrays[:], x.array) { append(&arrays, x.array) }
@@ -1022,7 +1034,7 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 		if not, has := x.not.?; has {
 			if kinds, plain := kinds_only(s, not); plain {
 				if .Integer in kinds && .Number not_in kinds && .Number in out.kinds { clash = "not" }
-				out.kinds -= kinds + ({.Integer} if .Number in kinds else {})
+				out.kinds -= widened(kinds)
 			} else {
 				if out.not != nil { clash = "not" }
 				out.not = not
@@ -1072,13 +1084,14 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 joined_object :: proc(s: ^Source, objects: []i32) -> i32 {
 	out := rules.Object{keys = rules.NONE}
 	members := make([dynamic]rules.Member, s.a)
+	named := make(map[string]int, 16, s.a)
 	for o in objects {
 		for m in s.d.objects[o].members {
-			at := -1
-			for x, j in members { if x.name == m.name { at = j } }
-			if at < 0 {
+			at, seen := named[m.name]
+			if !seen {
+				at = len(members)
+				named[m.name] = at
 				append(&members, rules.Member{name = m.name, node = rules.NONE, only_required = true})
-				at = len(members) - 1
 			}
 			x := &members[at]
 			x.required ||= m.required
@@ -1095,10 +1108,10 @@ joined_object :: proc(s: ^Source, objects: []i32) -> i32 {
 	for i in objects {
 		o := s.d.objects[i]
 		if o.additional != rules.NONE {
+			clear(&named)
+			for om in o.members { if !om.only_required { named[om.name] = 0 } }
 			for m in members {
-				found := false
-				for om in o.members { if om.name == m.name && !om.only_required { found = true; break } }
-				if !found { odin_refuse(s, "additionalProperties"); return -1 }
+				if m.name not_in named { odin_refuse(s, "additionalProperties"); return -1 }
 			}
 			append(&others, o.additional)
 		}
@@ -1145,26 +1158,72 @@ kinds_only :: proc(s: ^Source, at: rules.Node_Index) -> (rules.Kinds, bool) {
 }
 
 @(private = "file")
-takes_null :: proc(s: ^Source, at: rules.Node_Index, depth := 0) -> bool {
-	i := settled(s, odin_target(s, at))
-	if i == rules.NONE { return true }
-	n := s.d.nodes[i]
-	if .Null not_in n.kinds || depth > 32 { return false }
-	if x, has := n.not.?; has && takes_null(s, x, depth + 1) { return false }
+Null_State :: enum u8 { Busy, No, Yes }
+
+// A node waiting on the answers of the nodes it names, `i` its settled node, and `k` its next `anyOf` or `oneOf` arm.
+@(private = "file")
+Null_Frame :: struct {
+	at, i:    rules.Node_Index,
+	k, taken: int,
+}
+
+// Whether a value of `at` may be null, settled once per node on a heap stack. A node met again while its own answer
+// is pending (a cycle) is taken not to.
+@(private = "file")
+takes_null :: proc(s: ^Source, at: rules.Node_Index) -> bool {
+	push :: proc(s: ^Source, at: rules.Node_Index) {
+		s.nulls[at] = .Busy
+		append(&s.null_frames, Null_Frame{at = at, i = settled(s, odin_target(s, at))})
+	}
+	if state, known := s.nulls[at]; known { return state == .Yes }
+	push(s, at)
+	for len(s.null_frames) > 0 {
+		f := &s.null_frames[len(s.null_frames) - 1]
+		if need, value, done := null_step(s, f); done {
+			s.nulls[f.at] = .Yes if value else .No
+			pop(&s.null_frames)
+		} else {
+			push(s, need)
+		}
+	}
+	return s.nulls[at] == .Yes
+}
+
+// The answer of `f`, or a node it needs whose answer is not known yet. The questions before the arms are asked again
+// on each call, as their answers are known by then.
+@(private = "file")
+null_step :: proc(s: ^Source, f: ^Null_Frame) -> (need: rules.Node_Index, value, done: bool) {
+	if f.i == rules.NONE { return 0, true, true }
+	n := &s.d.nodes[f.i]
+	if .Null not_in n.kinds { return 0, false, true }
+	if x, has := n.not.?; has {
+		state, known := s.nulls[x]
+		if !known { return x, false, false }
+		if state == .Yes { return 0, false, true }
+	}
 	if test, has := n.cond.test.?; has {
-		branch := n.cond.then if takes_null(s, test, depth + 1) else n.cond.other
-		if x, set := branch.?; set && !takes_null(s, x, depth + 1) { return false }
+		state, known := s.nulls[test]
+		if !known { return test, false, false }
+		if x, set := (n.cond.then if state == .Yes else n.cond.other).?; set {
+			branch, answered := s.nulls[x]
+			if !answered { return x, false, false }
+			if branch != .Yes { return 0, false, true }
+		}
 	}
 	if n.has_enum || n.const_of != nil {
 		for v in (n.enum_of if n.has_enum else []rules.Value{n.const_of.?}) {
-			if rules.value_kind(v) == .Null { return true }
+			if rules.value_kind(v) == .Null { return 0, true, true }
 		}
-		return false
+		return 0, false, true
 	}
-	taken := 0
-	for x in n.any_of { if takes_null(s, x, depth + 1) { return true } }
-	for x in n.one_of { taken += int(takes_null(s, x, depth + 1)) }
-	return len(n.any_of) == 0 && (len(n.one_of) == 0 || taken == 1)
+	for ; f.k < len(n.any_of) + len(n.one_of); f.k += 1 {
+		x := n.any_of[f.k] if f.k < len(n.any_of) else n.one_of[f.k - len(n.any_of)]
+		state, known := s.nulls[x]
+		if !known { return x, false, false }
+		if state == .Yes && f.k < len(n.any_of) { return 0, true, true }
+		f.taken += int(state == .Yes)
+	}
+	return 0, len(n.any_of) == 0 && (len(n.one_of) == 0 || f.taken == 1), true
 }
 
 @(private = "file")
@@ -1218,8 +1277,10 @@ first_keyword :: proc "contextless" (r: rules.Rules) -> string {
 	case r.pattern != "":     return "pattern"
 	case r.format != "":      return "format"
 	}
-	for low, j in ([?]u64{r.min_length, r.min_items, r.min_members}) { if low > 0 { return MIN_KEYS[j] } }
-	for high, j in ([?]Maybe(u64){r.max_length, r.max_items, r.max_members}) { if high != nil { return MAX_KEYS[j] } }
+	Low :: struct { low: u64, key: string }
+	for c in ([?]Low{{r.min_length, "minLength"}, {r.min_items, "minItems"}, {r.min_members, "minProperties"}}) { if c.low > 0 { return c.key } }
+	High :: struct { high: Maybe(u64), key: string }
+	for c in ([?]High{{r.max_length, "maxLength"}, {r.max_items, "maxItems"}, {r.max_members, "maxProperties"}}) { if c.high != nil { return c.key } }
 	return ""
 }
 
@@ -1237,8 +1298,8 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	} else if has_high && (high < least || (has_low && high > most)) {
 		odin_refuse(s, "exclusiveMaximum" if r.exclusive_maximum else "maximum")
 	}
-	if has_low && low > least { out.minimum = whole_text(low, s.a) }
-	if has_high && high < most { out.maximum = whole_text(high, s.a) }
+	if has_low && low > least && low <= most { out.minimum = whole_text(low, s.a) }
+	if has_high && high < most && high >= least { out.maximum = whole_text(high, s.a) }
 	if r.multiple_of != "" {
 		if p, held := numerator(rules.decimal_of(r.multiple_of), s.a); !held {
 			odin_refuse(s, "multipleOf")
@@ -1249,6 +1310,7 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	return "u64" if wide else "i64", out
 }
 
+// A bound past every integer type, standing for one the bound's digits cannot hold.
 @(private = "file")
 WIDE :: i128(1) << 80
 
@@ -1288,8 +1350,10 @@ numerator :: proc(d: rules.Decimal, a: runtime.Allocator) -> (p: i128, held: boo
 	return p, p <= i128(max(u64))
 }
 
+// The decimal text of `v`, which lies within the 64-bit integers' range, signed or not.
 @(private = "file")
 whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
+	assert(v >= i128(min(i64)) && v <= i128(max(u64)))
 	buf: [32]u8 = ---
 	if v < 0 { return strings.concatenate({"-", strconv.write_uint(buf[:], u64(-v), 10)}, a) }
 	return strings.clone(strconv.write_uint(buf[:], u64(v), 10), a)
@@ -1324,7 +1388,6 @@ default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.
 		odin_put(&s.registers, ", proc(a: runtime.Allocator) -> ", field_type, " {\n\t\tp, _ := new_clone(", value, ", a)\n\t\treturn p\n\t}) or_return\n")
 		return
 	}
-	s.defaults = true
 	odin_put(&s.registers, "\tmodel.register_default(reg, ", owner, ", ")
 	strings.write_quoted_string(&s.registers, field)
 	odin_put(&s.registers, ", ", value, ") or_return\n")
@@ -1431,7 +1494,8 @@ default_number :: proc(x: rules.Value, base: string, a: runtime.Allocator) -> (s
 		floor, _ := whole_bound(text, false, false, a)
 		least := i128(0) if base == "u64" else i128(min(i64))
 		most := i128(max(u64)) if base == "u64" else i128(max(i64))
-		return whole_text(whole, a), set && floor == whole && whole >= least && whole <= most
+		if !set || floor != whole || whole < least || whole > most { return "", false }
+		return whole_text(whole, a), true
 	}
 	return "", false
 }
@@ -1450,10 +1514,10 @@ member_tag :: proc(s: ^Source, b: ^strings.Builder, owner: string, m: rules.Memb
 	tag := strings.builder_make(s.a)
 	named := field != m.name || omit || unset
 	if named {
-		strings.write_string(&tag, "json:\"")
+		strings.write_string(&tag, "stury:\"")
 		if field != m.name {
-			for c in transmute([]u8)m.name {
-				if c == '\\' || c == ',' || c == '"' || m.name == "-" { strings.write_byte(&tag, '\\') }
+			for c, k in transmute([]u8)m.name {
+				if c == '\\' || c == ',' || c == '"' || (k == 0 && (m.name == "-" || m.name == "secret")) { strings.write_byte(&tag, '\\') }
 				strings.write_byte(&tag, c)
 			}
 		}
@@ -1511,13 +1575,16 @@ Operands :: struct {
 operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string) {
 	o.texts.allocator, o.numbers.allocator = s.a, s.a
 	values := n.enum_of if n.has_enum else []rules.Value{n.const_of.?}
-	kinds := n.kinds + ({.Integer} if .Number in n.kinds else {})
+	kinds := widened(n.kinds)
 	judged := rules.Node{kinds = n.kinds, rules = n.rules, array = -1, object = -1}
 	judged.rules.assert_format ||= s.format_assert && !n.rules.format_foreign
 	leaf: rules.Leaf
-	if leaf, refused = rules.leaf_of(&judged, {}, s.a, nil, s.backing); refused != "" { return }
+	lerr: runtime.Allocator_Error
+	if leaf, refused, lerr = rules.leaf_of(&judged, {}, s.a, nil, s.backing); refused != "" { return }
+	if lerr != nil { refused = "out of memory"; return }
 	rs, rserr := regex.scratch_make(s.backing)
-	defer if rserr.kind == .None { regex.scratch_destroy(&rs) }
+	if rserr.kind != .None { refused = "out of memory"; return }
+	defer regex.scratch_destroy(&rs)
 	listed_texts := make(map[string]struct{}, len(values), s.a)
 	listed_numbers := make(map[i64]struct{}, len(values), s.a)
 	buf: [256]u8 = ---
@@ -1724,15 +1791,17 @@ package_spelled :: proc(name: string) -> bool {
 	return true
 }
 
+// A package name is unique in a program, so a generated package takes none of the packages it links on any target:
+// those `model`, `rules`, `core:time` and `core:encoding/uuid` import, the compiler's own, and `css` and `diff`.
 @(private = "file", rodata)
 ODIN_PACKAGES := [?]string {
-	"_blake2", "_sha3", "_subtle", "blake2b", "blake2s", "bufio", "build", "builtin", "bytes", "c", "check", "compose",
-	"container_queue", "core", "crypto", "crypto_hash", "darwin", "datetime", "encoding_base64", "encoding_endian", "fmt",
-	"hash", "hook", "intrinsics", "io", "keccak", "kernel", "kqueue", "libc", "linux", "markup", "math", "math_bits",
-	"md5", "mem", "mem_virtual", "model", "os", "posix", "rand", "records", "reflect", "regex", "rules", "runtime",
-	"schema", "sha1", "sha2", "sha3", "simd", "simd_arm", "simd_x86", "slice", "sm3", "spell", "strconv",
-	"strconv_decimal", "strings", "sync", "sys_valgrind", "sysinfo", "tape", "time", "typed", "unicode", "unix",
-	"utf16", "utf8", "uuid", "windows", "write",
+	"_blake2", "_sha3", "_subtle", "blake2b", "blake2s", "bufio", "build", "builtin", "bytes", "c", "check",
+	"container_handle_map", "container_queue", "container_xar", "crypto", "crypto_hash", "css", "darwin", "datetime",
+	"diff", "edit", "encoding_base64", "encoding_endian", "encoding_hex", "fmt", "hook", "intrinsics", "io", "keccak",
+	"kernel", "kqueue", "libc", "linux", "math", "math_bits", "md5", "mem", "model", "os", "posix", "rand", "reflect",
+	"regex", "rules", "runtime", "sanitizer", "schema", "sha1", "sha2", "sha3", "simd", "simd_arm", "simd_x86", "slice",
+	"sm3", "spell", "strconv", "strconv_decimal", "strings", "sync", "sys_valgrind", "sys_windows", "sysinfo", "tape",
+	"time", "typed", "unicode", "unix", "utf16", "utf8", "uuid", "write",
 }
 
 @(private = "file", rodata)
@@ -1749,13 +1818,15 @@ odin_comment :: proc(b: ^strings.Builder, indent, text: string) {
 	rest := text
 	for line in strings.split_lines_iterator(&rest) {
 		odin_put(b, indent, "//" if line == "" else "// ")
-		for c in transmute([]u8)line {
-			if (c < ' ' && c != '\t') || c == 0x7f {
-				esc := [4]u8{'\\', 'x', hex_digits[c >> 4], hex_digits[c & 0xF]}
+		for i := 0; i < len(line); {
+			r, width := utf8.decode_rune_in_string(line[i:])
+			if (r < ' ' && r != '\t') || r == 0x7f || (r == utf8.RUNE_ERROR && width == 1) {
+				esc := [4]u8{'\\', 'x', hex_digits[line[i] >> 4], hex_digits[line[i] & 0xF]}
 				strings.write_bytes(b, esc[:])
 			} else {
-				strings.write_byte(b, c)
+				strings.write_string(b, line[i:][:width])
 			}
+			i += width
 		}
 		strings.write_byte(b, '\n')
 	}

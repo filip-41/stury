@@ -116,9 +116,6 @@ Reader :: struct {
 	before:           []u8,
 	// The blocks the target held that the read went into, as `before` holds the target's: its pointees and maps.
 	held:             [dynamic]Held,
-	// One past the head of the last tag 1 the walk gave, so a number that starts there is a count of seconds since the
-	// epoch, as a `time.Time` takes it, which the format notes. 0 for none, as a value after a tag starts past the tag's first byte.
-	epoch:            u64,
 	optional_seconds: bool, // a date-time may omit `:SS`, as TOML 1.1 allows
 	allocator:        runtime.Allocator, // the caller's, counted under `Budget.memory` (persistent result data)
 	caller:           runtime.Allocator, // the one a dynamic array or map read keeps for its owner
@@ -704,7 +701,7 @@ cleanup_reader :: #force_no_inline proc(h: ^Reader, before_room: int) {
 reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number, $CELLS: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
 	s := s
 	if t.role == .Key {
-		if key_hit(h, (^Record)(uintptr(s.b)), t) {
+		if hook.expected_hit(h, (^Record)(uintptr(s.b)), t, h.base, h.len, key_rest) {
 			s.b += size_of(Record)
 			return s, .Next
 		}
@@ -797,31 +794,6 @@ reader_hook :: #force_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 	}
 	s.c += u64(rec.stride)
 	return s, .Next
-}
-
-// Whether key token `t` is the key of record `k`: a plain string key of its length, with its bytes. A key of at most
-// eight bytes is one load masked by `tail`, which needs eight bytes of the text from the key on, and a longer one its
-// first and last eight bytes, and past sixteen the rest compared out of line.
-// Invariant for `#no_bounds_check`: when `hook.KEY_MASK` matches `k.word`, `t` has `SPELLING_DECODE == 0` so the walk
-// guarantees `t.lo + u64(t.n) <= h.len`; for `n <= 8` the `t.lo + 8 <= h.len` guard precedes `kernel.load8`, and for
-// `n > 8` both `p[:8]` and `p[n - 8:n]` lie inside `h.base[:h.len]`.
-@(private)
-key_hit :: #force_inline proc "contextless" (h: ^Reader, k: ^Record, t: tape.Token) -> bool #no_bounds_check {
-	when ODIN_ENDIAN != .Little {
-		#panic("key_hit assumes little-endian Token layout")
-	}
-	if (transmute([2]u64)t)[1] & hook.KEY_MASK != k.word {
-		return false
-	}
-	p := h.base[t.lo:]
-	n := u64(t.n)
-	if n <= 8 {
-		return t.lo + 8 <= h.len && (kernel.load8(p) ~ k.head) & k.tail == 0
-	}
-	if kernel.load8(p) != k.head || kernel.load8(p[n - 8:]) != k.tail {
-		return false
-	}
-	return n <= 16 || key_rest(h, k, p, n)
 }
 
 // Whether the middle bytes past the first eight and before the last eight of the `n`-byte key at `p` are those of

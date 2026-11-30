@@ -8,7 +8,6 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
-import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 Error_Kind :: enum u8 {
@@ -22,7 +21,7 @@ Error_Kind :: enum u8 {
 }
 
 Want :: struct { type: typeid, text: string }
-Error_Entry :: struct { kind: Error_Kind, at: u64, path: []tape.Step, pointer, operand: string, want: Want, secret: bool }
+Error_Entry :: struct { kind: Error_Kind, at: u64, pointer, operand: string, want: Want, secret: bool }
 Model_Error :: struct { kind: Error_Kind, at: u64, pointer, operand: string, want: Want, owned, secret: bool }
 Error :: union { Model_Error, tape.Error, write.Error, runtime.Allocator_Error }
 
@@ -32,6 +31,9 @@ error_destroy :: proc(err: Error, allocator := context.allocator) {
 	delete(me.pointer, allocator); delete(me.operand, allocator); delete(me.want.text, allocator)
 }
 
+// Entries and the strings they hold live in the sink's arena and die with `sink_clear` and `sink_destroy`, as does the
+// `Model_Error` a load returns after recording into a sink. `max_errors` 0 means unlimited. A zero sink takes
+// `context.allocator`, never the allocator of a budgeted load.
 Sink :: struct {
 	entries:     [dynamic]Error_Entry,
 	max_errors:  int,
@@ -45,7 +47,7 @@ Sink :: struct {
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator, max_errors := 0) {
 	s^ = {max_errors = max_errors, allocator = allocator}; s.entries.allocator = allocator
-	_ = sink_ensure(s, allocator)
+	_ = sink_ensure(s)
 }
 
 sink_destroy :: proc(s: ^Sink) {
@@ -61,8 +63,8 @@ sink_clear :: proc(s: ^Sink) {
 }
 
 @(private)
-sink_ensure :: proc(s: ^Sink, fallback: runtime.Allocator) -> runtime.Allocator {
-	if s.allocator.procedure == nil { s.allocator, s.entries.allocator = fallback, fallback }
+sink_ensure :: proc(s: ^Sink) -> runtime.Allocator {
+	if s.allocator.procedure == nil { s.allocator, s.entries.allocator = context.allocator, context.allocator }
 	if !s.arena_ready { mem.dynamic_arena_init(&s.arena, s.allocator, s.allocator); s.arena_ready = true }
 	return mem.dynamic_arena_allocator(&s.arena)
 }
@@ -74,45 +76,24 @@ redact_err_texts :: proc "contextless" (kind: Error_Kind, operand, want_text: st
 }
 
 @(private)
-sink_push :: proc(s: ^Sink, fallback: runtime.Allocator, kind: Error_Kind, at: u64, steps: []tape.Step, operand := "", want := Want{}, secret := false) -> bool {
+sink_push :: proc(s: ^Sink, kind: Error_Kind, at: u64, steps: []tape.Step, operand := "", want := Want{}, secret := false) -> bool {
 	if s == nil { return false }
 	if s.max_errors > 0 && len(s.entries) >= s.max_errors { s.truncated = true; return false }
-	arena := sink_ensure(s, fallback); s.arena_dirty = true
+	arena := sink_ensure(s); s.arena_dirty = true
 	safe_op, safe_wt := redact_err_texts(kind, operand, want.text, secret)
 	entry := Error_Entry{kind = kind, at = at, want = {type = want.type}, secret = secret}
 	perr: runtime.Allocator_Error
 	if entry.pointer, entry.operand, entry.want.text, perr = alloc_error_strings(arena, steps, safe_op, safe_wt); perr == nil {
-		if entry.path, perr = clone_steps(steps, arena); perr == nil { _, perr = append(&s.entries, entry) }
+		_, perr = append(&s.entries, entry)
 	}
 	if perr != nil { s.oom = true; return false }
 	return true
 }
 
 @(private)
-format_pointer_fast :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	if len(steps) == 0 { return "", nil }
-	n := 0
-	for s in steps {
-		nm, is_nm := s.(tape.Name)
-		if !is_nm { return check.format_pointer(steps, allocator) }
-		n += 1 + len(string(nm))
-		for c in transmute([]u8)string(nm) { if c == '~' || c == '/' { return check.format_pointer(steps, allocator) } }
-	}
-	buf, err := runtime.mem_alloc_non_zeroed(n, 1, allocator)
-	if err != nil { return "", err }
-	pos := 0
-	for s in steps {
-		nm := string(s.(tape.Name))
-		buf[pos] = '/'; pos += 1
-		if len(nm) > 0 { copy(buf[pos:], nm); pos += len(nm) }
-	}
-	return string(buf[:n]), nil
-}
-
-@(private)
 alloc_error_strings :: proc(allocator: runtime.Allocator, steps: []tape.Step, operand, want_text: string) -> (ptr, op, wt: string, err: runtime.Allocator_Error) {
 	defer if err != nil { delete(ptr, allocator); delete(op, allocator); delete(wt, allocator) }
-	ptr = format_pointer_fast(steps, allocator) or_return
+	ptr = tape.pointer_of(steps, allocator) or_return
 	if len(operand) > 0 { op = strings.clone(operand, allocator) or_return }
 	if len(want_text) > 0 { wt = strings.clone(want_text, allocator) or_return }
 	return ptr, op, wt, nil
@@ -121,7 +102,7 @@ alloc_error_strings :: proc(allocator: runtime.Allocator, steps: []tape.Step, op
 @(private)
 record_failure :: proc(sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator: runtime.Allocator, kind: Error_Kind, at: u64, steps: []tape.Step, operand := "", want := Want{}, silent := false, secret := false) -> bool {
 	if silent { if first.kind == .None { first^ = {kind = kind, at = at, secret = secret} }; return false }
-	pushed := sink_push(sink, allocator, kind, at, steps, operand, want, secret) if sink != nil else false
+	pushed := sink_push(sink, kind, at, steps, operand, want, secret) if sink != nil else false
 	if sink != nil && sink.oom { if oom != nil { oom^ = true }; return false }
 	if first.kind == .None {
 		if pushed {
@@ -139,27 +120,9 @@ record_failure :: proc(sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator: 
 }
 
 @(private)
-clone_steps :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> (out: []tape.Step, err: runtime.Allocator_Error) {
-	if len(steps) == 0 { return nil, nil }
-	out = make([]tape.Step, len(steps), allocator) or_return
-	for s, i in steps {
-		#partial switch v in s {
-		case tape.Name:  out[i] = tape.Name(strings.clone(string(v), allocator) or_return)
-		case tape.Index: out[i] = v
-		}
-	}
-	return out, nil
-}
-
-@(private)
 order_sink :: proc(s: ^Sink, from: int) {
 	if s == nil || len(s.entries) - from <= 1 { return }
-	slice.sort_by(s.entries[from:], proc(a, b: Error_Entry) -> bool {
-		if a.at != b.at { return a.at < b.at }
-		if c := strings.compare(a.pointer, b.pointer); c != 0 { return c < 0 }
-		if a.kind != b.kind { return a.kind < b.kind }
-		return strings.compare(a.operand, b.operand) < 0
-	})
+	slice.stable_sort_by(s.entries[from:], proc(a, b: Error_Entry) -> bool { return a.at < b.at })
 }
 
 @(private, rodata)
@@ -205,16 +168,15 @@ error_code :: proc "contextless" (kind: Error_Kind) -> string { return ERROR_MET
 entry_message :: proc(e: Error_Entry, allocator := context.allocator, opts := Problem_Opts{}) -> (msg: string, err: runtime.Allocator_Error) {
 	redacted := e.secret || redact_pointer_matches(e.pointer, opts.redact_paths)
 	if !redacted && e.kind == .Custom && len(e.want.text) > 0 { return strings.clone(e.want.text, allocator) }
-	b := strings.builder_make(0, 64, allocator) or_return
-	strings.write_string(&b, ERROR_META[e.kind].msg if e.kind <= max(Error_Kind) else "Validation failed")
-	if redacted {
-		strings.write_string(&b, " ("); strings.write_string(&b, resolve_redact_mask(opts.redact_mask)); strings.write_byte(&b, ')')
-	} else if len(e.operand) > 0 {
-		strings.write_string(&b, ", "); strings.write_string(&b, e.operand)
-	} else if len(e.want.text) > 0 {
-		strings.write_string(&b, ", expected "); strings.write_string(&b, e.want.text)
+	head := ERROR_META[e.kind].msg if e.kind <= max(Error_Kind) else "Validation failed"
+	parts: [4]string
+	switch {
+	case redacted:               parts = {head, " (", resolve_redact_mask(opts.redact_mask), ")"}
+	case len(e.operand) > 0:     parts = {head, ", ", e.operand, ""}
+	case len(e.want.text) > 0:   parts = {head, ", expected ", e.want.text, ""}
+	case:                        parts[0] = head
 	}
-	return strings.to_string(b), nil
+	return strings.concatenate(parts[:], allocator)
 }
 
 Problem :: struct { type: string `stury:"type,omitempty"`, title: string, status: int, errors: []Problem_Error }
@@ -236,15 +198,15 @@ problem_destroy :: proc(p: Problem, allocator := context.allocator) {
 	delete(p.errors, allocator)
 }
 
-write_problem_tokens :: proc(t: ^write.Token_Tape, entries: []Error_Entry, p: Problem, truncated := false, scratch := context.allocator, opts := Problem_Opts{}) -> write.Error {
+write_problem_tokens :: proc(t: ^write.Token_Tape, entries: []Error_Entry, title: string, status: int, type := "", truncated := false, scratch := context.allocator, opts := Problem_Opts{}) -> write.Error {
 	kv :: proc(t: ^write.Token_Tape, k: string, kind: write.Token_Kind, v: string) -> write.Error {
 		write.token_tape_take(t, .Key, k) or_return; return write.token_tape_take(t, kind, v)
 	}
 	write.token_tape_take(t, .Object, "") or_return
-	if p.type != "" { kv(t, "type", .String, p.type) or_return }
-	kv(t, "title", .String, p.title) or_return
+	if type != "" { kv(t, "type", .String, type) or_return }
+	kv(t, "title", .String, title) or_return
 	sbuf: [24]u8 = ---
-	kv(t, "status", .Number, strconv.write_int(sbuf[:], i64(p.status), 10)) or_return
+	kv(t, "status", .Number, strconv.write_int(sbuf[:], i64(status), 10)) or_return
 	kv(t, "errors", .Array, "") or_return
 	for e in entries {
 		write.token_tape_take(t, .Object, "") or_return
