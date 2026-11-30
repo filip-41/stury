@@ -1,6 +1,7 @@
 # Where the jq frontend answers otherwise than jq 1.8.2, case by case of jq's own tests, and why.
 # case	kind	reason
 # kind: `better` is a divergence kept on purpose; `reader` is the JSON reader's own wording; `platform` is what jq takes from its libc or libm, which differs by platform; `bug` is a difference not yet fixed or ruled on. A `pending` case (none now) waits on what is not built yet.
+# strftime by platform (2026-11-30 ruling): jq 1.8.2 calls the platform strftime, and v2 gives glibc's C-locale answer everywhere. macOS libc also differs where no case below reaches: it writes `%P` as `P`, leaves the `^`, `#` and width flags, `%N`, `%E`, `%O` and `%q` as text without the `%`, gives `%Ox` as a date and `%+` as `date`'s format, where glibc gives `pm`, honours the flags and writes the rest back with its `%`.
 # Math by platform (2026-11-25 ruling): `sin`, `cos`, `tan`, `exp` and `pow` call the platform libm through `core:math` and may differ by platform in the last digit (within 1 ulp), as jq's do. Every other math builtin is pure Odin and bit-exact across platforms.
 # Native bytes extension: binary byte strings from CBOR, MessagePack, and YAML `!!binary` have `type == "bytes"`, `length` equal to their byte count, native lexicographic ordering (distinct from strings), and encode as RFC 4648 base64 when serialized to JSON.
 jq.test:2211	better	Integers are exact: arithmetic past 2^53 keeps every digit, where jq rounds to a double.
@@ -101,3 +102,5 @@ ported.test:1464	better	Fact steps in a path are stury's and jq has none: a {"fa
 ported.test:1472	better	Fact steps in a path are stury's and jq has none: a {"fact": ...} step names a fact of a node, so an unknown fact or a comment step before the last step is refused in its own words, where jq says it cannot index the value with an object.
 ported.test:1468	better	Fact steps in a path are stury's and jq has none: jq reads a path through null as null and deletes nothing from null, so it never sees the step, where an unknown fact name is refused with the list of facts.
 ported.test:1476	better	Fact steps in a path are stury's and jq has none: jq reads a path through null as null and deletes nothing from null, so it never sees the step, where an unknown fact name is refused with the list of facts.
+ported.test:670	platform	macOS libc: strftime writes %x with a four-digit year, where glibc writes two.
+ported.test:1483	platform	macOS libc: jq sets TZ=UTC around strftime, so %Z names a UTC time UTC, where glibc's timegm names it GMT.

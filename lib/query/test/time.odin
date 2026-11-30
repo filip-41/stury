@@ -124,16 +124,16 @@ strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
 	at := query.int_value(1700000000)
 	testing.expect_value(t, formatted(h, at, "%j %a %A %b %B %h %U %W %V %G %g %u %w"), "318 Tue Tuesday Nov November Nov 46 46 46 2023 23 2 2")
 	testing.expect_value(t, formatted(h, at, "%e|%k|%l|%I|%p|%P|%y|%C|%m|%d|%H|%M|%S"), "14|22|10|10|PM|pm|23|20|11|14|22|13|20")
-	testing.expect_value(t, formatted(h, at, "%D %F %T %R %r %x %X"), "11/14/23 2023-11-14 22:13:20 22:13 10:13:20 PM 11/14/2023 22:13:20")
+	testing.expect_value(t, formatted(h, at, "%D %F %T %R %r %x %X"), "11/14/23 2023-11-14 22:13:20 22:13 10:13:20 PM 11/14/23 22:13:20")
 	testing.expect_value(t, formatted(h, at, "%c"), "Tue Nov 14 22:13:20 2023")
-	testing.expect_value(t, formatted(h, at, "%Z %z %s %% %n%t|"), "UTC +0000 1700000000 % \n\t|")
+	testing.expect_value(t, formatted(h, at, "%Z %z %s %% %n%t|"), "GMT +0000 1700000000 % \n\t|")
 	// An ISO week that belongs to the year before, and one that belongs to the year after.
 	testing.expect_value(t, formatted(h, query.int_value(1104537600), "%G-W%V-%u"), "2004-W53-6")
 	testing.expect_value(t, formatted(h, query.int_value(1230681600), "%G-W%V-%u"), "2009-W01-3")
 	// Flags, widths and modifiers.
 	date := query.int_value(1425599507)
 	testing.expect_value(t, formatted(h, date, "%-d/%-m %_H|%5d|%^b|%#b|%10A|%3H"), "5/3 23|00005|MAR|MAR|  Thursday|023")
-	testing.expect_value(t, formatted(h, date, "%Ey %Od %Ex"), "15 05 03/05/2015")
+	testing.expect_value(t, formatted(h, date, "%Ey %Od %Ex"), "15 05 03/05/15")
 	// What no conversion reads is copied.
 	testing.expect_value(t, formatted(h, date, "%Q %Ed %"), "%Q %Ed %")
 	// A year of five digits.
@@ -151,17 +151,17 @@ strftime_writes_each_conversion_as_jq_does :: proc(t: ^testing.T) {
 	heap_start(&x)
 	defer heap_done(t, &x)
 	h := &x.h
-	// jq 1.8.2 on 1425599621, each conversion alone.
+	// jq 1.8.2 on glibc (Linux) on 1425599621, each conversion alone.
 	Case :: struct { conversion, want: string }
 	for c in ([]Case{
-		{"%V", "10"}, {"%g", "15"}, {"%C", "20"}, {"%D", "03/05/15"}, {"%x", "03/05/2015"}, {"%X", "23:53:41"},
+		{"%V", "10"}, {"%g", "15"}, {"%C", "20"}, {"%D", "03/05/15"}, {"%x", "03/05/15"}, {"%X", "23:53:41"},
 		{"%r", "11:53:41 PM"}, {"%u", "4"}, {"%w", "4"}, {"%l", "11"}, {"%h", "Mar"}, {"%%", "%"},
 		{"%c", "Thu Mar  5 23:53:41 2015"}, {"%e", " 5"}, {"%F", "2015-03-05"}, {"%G", "2015"}, {"%j", "064"},
 		{"%k", "23"}, {"%n", "\n"}, {"%p", "PM"}, {"%R", "23:53"}, {"%s", "1425599621"}, {"%t", "\t"},
 		{"%T", "23:53:41"}, {"%U", "09"}, {"%W", "09"}, {"%y", "15"}, {"%Y", "2015"}, {"%z", "+0000"},
-		{"%Z", "UTC"}, {"%a", "Thu"}, {"%A", "Thursday"}, {"%b", "Mar"}, {"%B", "March"}, {"%d", "05"},
+		{"%Z", "GMT"}, {"%a", "Thu"}, {"%A", "Thursday"}, {"%b", "Mar"}, {"%B", "March"}, {"%d", "05"},
 		{"%H", "23"}, {"%I", "11"}, {"%m", "03"}, {"%M", "53"}, {"%S", "41"},
-		{"%V %g %C %D %x %X %r %u %w %l %h %%", "10 15 20 03/05/15 03/05/2015 23:53:41 11:53:41 PM 4 4 11 Mar %"},
+		{"%V %g %C %D %x %X %r %u %w %l %h %%", "10 15 20 03/05/15 03/05/15 23:53:41 11:53:41 PM 4 4 11 Mar %"},
 	}) {
 		testing.expect_value(t, formatted(h, query.int_value(1425599621), c.conversion), c.want)
 	}

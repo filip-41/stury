@@ -23,10 +23,11 @@ Spec :: struct {
 Flip :: enum u8 { None, Upper, Lower }
 
 format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (res: Value, status: Status) {
-	lay := Layout{zone = UTC}
+	// glibc, whose answers v2 gives everywhere, names the zone of a time timegm settles GMT.
+	lay := Layout{zone = {name = "GMT"}}
 	if is_number(tm) {
 		at := instant_of(h, tm, zones, local) or_return
-		lay = {civil = at.civil, zone = at.zone, secs = at.secs}
+		lay = {civil = at.civil, zone = at.zone if local else lay.zone, secs = at.secs}
 	} else if type_of(tm) != .Array {
 		return NULL, fail_time(h, .Types, .Datetime, tm)
 	}
@@ -140,7 +141,7 @@ convert :: proc(out: ^[dynamic]u8, letter, modifier: u8, spec: Spec, lay: ^Layou
 	case 'V':      _, week := iso_week(c); put_number(out, 2, week, spec, '0')
 	case 'w':      put_number(out, 1, c.wday, spec, '0')
 	case 'W':      put_number(out, 2, (c.yday - (c.wday - 1 + 7) % 7 + 7) / 7, spec, '0')
-	case 'x':      put_composite(out, "%m/%d/%Y", spec, lay)
+	case 'x':      put_composite(out, "%m/%d/%y", spec, lay)
 	case 'y':      put_number(out, 2, (c.year % 100 + 100) % 100, spec, '0')
 	case 'Y':      put_number(out, 1, c.year, spec, '0')
 	case 'z':
