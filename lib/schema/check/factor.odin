@@ -458,11 +458,16 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 		uneval_false = true
 	}
 
+	// Past the root's edge, which can only clash before any part is gathered, the parts depend on the node and the
+	// scope alone, so a gather that filled every part fails the same way again.
+	at := [2]i32{i32(node), b.scope}
+	if at in b.overflowing { return nil }
 	fb := new_factor_build(b, d, arena)
 	defer b.factor_lists = fb
 
 	root_op := gather_container(&fb, node, edge, 0, nil, false)
 	if !fb.ok || root_op < 0 || len(fb.parts) == 0 || len(fb.patterns) > MAX_FACTOR_PATTERNS {
+		if !fb.ok && len(fb.parts) == MAX_FACTOR_PARTS { put_checked(b, &b.overflowing, at, true) }
 		return nil
 	}
 

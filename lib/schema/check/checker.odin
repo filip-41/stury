@@ -57,7 +57,7 @@ Frame_Flag :: enum u8 {
 @(private)
 Frame_Flags :: bit_set[Frame_Flag;u16]
 
-#assert(size_of(Frame) == 88)
+#assert(size_of(rawptr) != 8 || size_of(Frame) == 88)
 
 // Frames the close and key fast paths leave to the cold paths. `Wide` is set with `seen_wide`.
 @(private)

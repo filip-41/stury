@@ -213,6 +213,7 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		nothing = make(map[rules.Node_Index]Nothing, max(32, hint / 2), tables),
 		closure_sets = make(map[rules.Node_Index]Static_Set, 16, tables),
 		factors = make([dynamic]^Factor, tables),
+		overflowing = make(map[[2]i32]bool, 8, tables),
 		fills = make([dynamic]Fill, tables),
 	}
 
@@ -333,6 +334,7 @@ Builder :: struct {
 	nothing:      map[rules.Node_Index]Nothing,
 	closure_sets: map[rules.Node_Index]Static_Set,
 	factors:      [dynamic]^Factor,
+	overflowing:  map[[2]i32]bool, // (node, scope) whose object factor gathers past `MAX_FACTOR_PARTS`
 	factor_lists: Factor_Build,
 	member:       runtime.Allocator, // the lists of the factor member being built, reset before the next one
 	member_arena: ^mem.Dynamic_Arena,
@@ -853,11 +855,12 @@ dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object
 		return at, put_checked(b, index, name, at)
 	}
 	members := make([dynamic]rules.Member, b.tables)
-	index := make(map[string]i32, 16, b.tables)
+	index: map[string]i32
 	requires := make([dynamic]Requires, arena)
 	for x in o.dependents {
 		if len(x.required) == 0 { continue }
 		if len(members) == 0 {
+			index = make(map[string]i32, 16, b.tables)
 			if _, err := append(&members, ..o.members); err != nil {
 				refuse_plan(b, .No_Memory)
 				return o.members, nil

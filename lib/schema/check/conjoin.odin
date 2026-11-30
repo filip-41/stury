@@ -15,7 +15,7 @@ Conjoined :: struct {
 // Room left for the nodes, arrays and objects a compile appends, so the first append does not copy the whole table.
 @(private = "file")
 clone_with_room :: proc(src: []$T, allocator: runtime.Allocator) -> (out: [dynamic]T, err: runtime.Allocator_Error) {
-	out = make([dynamic]T, 0, len(src) + len(src) / 4, allocator) or_return
+	out = make([dynamic]T, 0, len(src) + min(len(src) / 4, len(src) / 8 + 32), allocator) or_return
 	append(&out, ..src) or_return
 	return
 }

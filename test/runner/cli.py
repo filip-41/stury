@@ -272,7 +272,7 @@ def _check_jobs(
         if p.startswith("lib/base/"):
             for tgt in FREESTANDING_TARGETS:
                 add_check(p, tgt)
-        elif p.startswith(("lib/core/", "lib/ops/")):
+        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/")):
             add_check(p, "freestanding_wasm32")
 
     for p in test_pkgs:
