@@ -11,6 +11,7 @@ import "base:runtime"
 // - per-object duplicate-key bitsets (`examined` / `repeats`)
 // - lazy line-checkpoint table (`lines`) for `node_place`
 // Allocation failures degrade cleanly to linear walks. Zero-initialized with `allocator` set; free with `destroy_index`.
+// One reader at a time: every lookup may write it. Threads that share a `Document` each keep their own `Doc_Index`.
 Doc_Index :: struct {
 	examined:   []u64, // 1 bit per node: set once a whole object's keys have been checked for duplicates
 	repeats:    []u64, // 1 bit per node: set when an examined object has duplicate or clashing keys
@@ -20,6 +21,10 @@ Doc_Index :: struct {
 	allocator:  runtime.Allocator,
 	last_node:  Node_Index, // 1-slot MRU cache of the last looked-up container node
 	last_entry: u32, // 1-based index into `entries`, 0 when empty
+	// The grouped array `element_key` last resolved: its key, the element that follows the last one read, and its end.
+	group_key:  Node_Index,
+	group_next: Node_Index,
+	group_end:  Node_Index,
 }
 
 // Per-container tables stored in a `Doc_Index` (either an array's element table or an object's distinct-key table).

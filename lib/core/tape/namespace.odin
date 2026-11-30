@@ -27,11 +27,11 @@ KNOWN_NAMESPACES := [Known_Namespace]string {
 // `.Missing` for an element in no namespace, and `.Not_Loaded` when `doc` is partial and its facts do not hold the
 // declarations around the element, or a declaration's value decodes and its format data holds no decode of it.
 @(require_results)
-namespace :: proc "contextless" (doc: ^Document, at: Node_Index) -> (uri: string, p: Presence) {
+namespace :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_Index = nil) -> (uri: string, p: Presence) {
 	if at == ROOT || at == NO_NODE || int(at) >= len(doc.nodes) {
 		return "", .Missing
 	}
-	key, ok := element_key(doc, at)
+	key, ok := element_key(doc, at, index)
 	if !ok {
 		return "", .Missing
 	}
@@ -94,19 +94,27 @@ prefix_end :: proc "contextless" (written: []u8) -> int {
 }
 
 // The key node naming the element whose value is node `at`: the key before it, or before the array of elements it is
-// one of.
-@(private = "file")
-element_key :: proc "contextless" (doc: ^Document, at: Node_Index) -> (key: Node_Index, ok: bool) #no_bounds_check {
+// one of. False for an array, for the value of a text key and for a node no key names. With `index`, reading the
+// elements of one array in order costs one step each, not a walk back over the elements before.
+@(require_results)
+element_key :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_Index = nil) -> (key: Node_Index, ok: bool) #no_bounds_check {
 	if doc.nodes[at].kind == .Array {
 		return NO_NODE, false
 	}
 	if prev := doc.nodes[at - 1]; prev.role == .Key {
 		return at - 1, !is_text_key(prev)
 	}
+	if index != nil && index.group_next == at && at < index.group_end {
+		index.group_next = node_after(doc, at)
+		return index.group_key, true
+	}
 	for i := int(at) - 1; i >= 0; i -= 1 {
 		c := doc.nodes[i]
 		if c.kind > .Plain && i + int(c.n) > int(at) {
 			if c.kind == .Array && i > 0 && doc.nodes[i - 1].role == .Key && !is_text_key(doc.nodes[i - 1]) {
+				if index != nil {
+					index.group_key, index.group_next, index.group_end = Node_Index(i - 1), node_after(doc, at), Node_Index(i) + Node_Index(c.n)
+				}
 				return Node_Index(i - 1), true
 			}
 			return NO_NODE, false

@@ -1,6 +1,7 @@
 package tape_test
 
 import "core:testing"
+import "core:thread"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import testkit "stury:test/util"
@@ -457,4 +458,51 @@ styles_and_dates_read_without_format :: proc(t: ^testing.T) {
 	facts := [?]tape.Fact{{node = 2, kind = .Style, value_at = u32(tape.Style.Literal)}}
 	doc.facts, doc.present = facts[:], {.Style}
 	testing.expect(t, tape.style(&doc, 2) == .Literal && tape.style(&doc, 1) == .None)
+}
+
+GROUP_ELEMENTS :: 2_000
+
+Group_Reader :: struct {
+	doc:    ^tape.Document,
+	wrong:  int,
+}
+
+read_group_elements :: proc(r: ^Group_Reader) {
+	index := tape.Doc_Index{allocator = context.allocator}
+	defer tape.destroy_index(&index)
+	for _ in 0 ..< 20 {
+		for at in 3 ..< 3 + GROUP_ELEMENTS {
+			key, ok := tape.element_key(r.doc, tape.Node_Index(at), &index)
+			_, p := tape.namespace(r.doc, tape.Node_Index(at), &index)
+			if !ok || key != 1 || p != .Missing {
+				r.wrong += 1
+			}
+		}
+	}
+}
+
+// Threads that share a document each read the elements of a group through their own `Doc_Index`.
+@(test)
+threads_read_a_group_through_their_own_indexes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	nodes := make([]tape.Node, 3 + GROUP_ELEMENTS)
+	defer delete(nodes)
+	nodes[0] = container(0, len(nodes), 1, .Object)
+	nodes[1] = scalar(0, 1, .String, .Key)
+	nodes[2] = container(0, len(nodes) - 2, GROUP_ELEMENTS, .Array)
+	for i in 3 ..< len(nodes) {
+		nodes[i] = scalar(0, 1, .Number)
+	}
+	doc := tape.Document{src = transmute([]u8)string("a"), nodes = nodes}
+	readers: [2]Group_Reader
+	threads: [2]^thread.Thread
+	for i in 0 ..< 2 {
+		readers[i].doc = &doc
+		threads[i] = thread.create_and_start_with_poly_data(&readers[i], read_group_elements)
+	}
+	for i in 0 ..< 2 {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		testing.expect_value(t, readers[i].wrong, 0)
+	}
 }

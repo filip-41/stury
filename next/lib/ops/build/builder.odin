@@ -3,6 +3,7 @@ package build
 import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -944,6 +945,32 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 		doc.nodes = h.doc.nodes[:count]
 	}
 	return doc, nil
+}
+
+// Debug check, run after a whole read of a document whose `src` is its input, of the text invariant: a string or key node without `SPELLING_LAX` holds valid UTF-8, as bytes or decoded.
+@(cold)
+builder_assert_text :: proc(doc: ^tape.Document) {
+	if .Held in doc.flags {
+		return
+	}
+	buf: []u8
+	defer delete(buf)
+	for i in 0 ..< len(doc.nodes) {
+		t := doc.nodes[i]
+		if t.kind != .String && t.kind != .Plain || t.role != .Value && t.role != .Key || t.spelling & tape.SPELLING_LAX != 0 {
+			continue
+		}
+		if t.lo + u64(t.n) > u64(len(doc.src)) {
+			continue
+		}
+		if need := tape.text_room(doc, tape.Node_Index(i)); need > len(buf) {
+			delete(buf)
+			buf = make([]u8, need)
+		}
+		if text, ok := tape.node_text(doc, tape.Node_Index(i), buf); ok {
+			assert(kernel.utf8_valid(transmute([]u8)text), "a string node without SPELLING_LAX holds ill-formed UTF-8")
+		}
+	}
 }
 
 @(private = "file", cold)

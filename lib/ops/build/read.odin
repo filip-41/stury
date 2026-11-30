@@ -79,6 +79,11 @@ read_build :: #force_inline proc(src: []u8, format: ^tape.Format, rules: ^tape.R
 	if e == nil {
 		e = finish(&doc, opts, rules)
 	}
+	when ODIN_DEBUG {
+		if e == nil {
+			builder_assert_text(&doc)
+		}
+	}
 	e = read_end(&doc, e, &m.main, tolerated, caller)
 	return doc, e
 }

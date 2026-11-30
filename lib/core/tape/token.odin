@@ -126,6 +126,8 @@ SPELLING_QUOTED :: u16(2)
 SPELLING_PLACED :: u16(8)
 // Combined with `SPELLING_DECODE` when a tolerated rule was triggered (e.g. ill-formed UTF-8 replaced by U+FFFD),
 // so decoded text may be longer than the raw source span (`text_room` returns the true bound).
+// Invariant, whatever the format: a `.String` or `.Plain` node with no `SPELLING_LAX` holds valid UTF-8 text, as its
+// bytes or once decoded. A read refuses ill-formed text or sets this flag, so a reader of node text may skip validating.
 SPELLING_LAX :: u16(4)
 // Set on quoted strings known to be pure unescaped ASCII (< 0x80). Advisory: its absence does not prove non-ASCII.
 SPELLING_ASCII :: u16(16)
