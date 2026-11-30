@@ -436,3 +436,130 @@ fact_names_resolve_through_the_catalogue :: proc(t: ^testing.T) {
 	testing.expect(t, !sok)
 	testing.expect_value(t, query.fact_step_name(.Absent), "")
 }
+
+@(test)
+fact_info_names_every_kind_in_the_catalogue :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for info in query.FACT_CATALOG {
+		got, ok := query.fact_info(info.kind)
+		testing.expect(t, ok && got == info, info.name)
+	}
+	_, ok := query.fact_info(.Absent)
+	testing.expect(t, !ok)
+	name, _ := query.fact_info(.Name)
+	testing.expect(t, name.read_only && name.class == .Property)
+	comment, _ := query.fact_info(.Comment)
+	testing.expect(t, !comment.read_only && comment.class == .Comment)
+}
+
+@(test)
+fact_and_attribute_keys_read_back_as_path_steps :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	for info in query.FACT_CATALOG {
+		key, s := query.fact_key(h, info.kind)
+		testing.expect_value(t, s, query.Status.Ok)
+		kind, is_attr, ok := query.fact_step(h, key)
+		testing.expect(t, ok && !is_attr && kind == info.kind, info.name)
+		lkind, lattr, lok := query.fact_step_literal(key)
+		testing.expect(t, lok && !lattr && lkind == info.kind, info.name)
+		testing.expect(t, !query.is_unknown_fact_step_literal(key))
+		_, unknown := query.unknown_fact_step(h, key)
+		testing.expect(t, !unknown)
+		query.release(h, key)
+	}
+
+	attr, s := query.attribute_key(h, "id")
+	testing.expect_value(t, s, query.Status.Ok)
+	defer query.release(h, attr)
+	testing.expect_value(t, as_json(h, attr), `{"fact":"attribute","name":"id"}`)
+	kind, is_attr, ok := query.fact_step(h, attr)
+	testing.expect(t, ok && is_attr && kind == .Attribute)
+	lkind, lattr, lok := query.fact_step_literal(attr)
+	testing.expect(t, lok && lattr && lkind == .Attribute)
+	name, ns := query.fact_step_attr(h, attr)
+	testing.expect_value(t, ns, query.Status.Ok)
+	defer query.release(h, name)
+	testing.expect_value(t, query.text_of(name), "id")
+}
+
+@(test)
+fact_step_refuses_what_is_not_a_known_fact_step :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	for text in ([]string{
+		`"comment"`,
+		`{}`,
+		`{"fact": 1}`,
+		`{"fact": "nope"}`,
+		`{"fact": "attribute"}`,
+		`{"fact": "attribute", "name": 1}`,
+		`{"fact": "comment", "name": "x"}`,
+		`{"name": "x"}`,
+		`{"fact": "comment", "a": 1, "b": 2}`,
+	}) {
+		key := read_text(t, h, text)
+		_, _, ok := query.fact_step(h, key)
+		testing.expect(t, !ok, text)
+		query.release(h, key)
+	}
+
+	unknown := read_text(t, h, `{"fact": "nope"}`)
+	defer query.release(h, unknown)
+	name, is_unknown := query.unknown_fact_step(h, unknown)
+	testing.expect(t, is_unknown)
+	testing.expect_value(t, query.text_of(name), "nope")
+	query.release(h, name)
+
+	for text in ([]string{`{"fact": "comment"}`, `{"fact": 1}`, `{"fact": "nope", "x": 1}`, `"nope"`}) {
+		key := read_text(t, h, text)
+		name, is_unknown = query.unknown_fact_step(h, key)
+		testing.expect(t, !is_unknown, text)
+		query.release(h, name)
+		query.release(h, key)
+	}
+
+	built, _ := query.make_object(h, 1)
+	defer query.release(h, built)
+	testing.expect_value(t, query.object_put(h, &built, query.text_borrowed("fact"), query.text_borrowed("nope")), query.Status.Ok)
+	testing.expect(t, query.is_unknown_fact_step_literal(built))
+	_, _, lok := query.fact_step_literal(built)
+	testing.expect(t, !lok)
+}
+
+@(test)
+validate_path_facts_refuses_unknown_names_and_a_fact_before_the_end :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	comment := read_text(t, h, `{"fact": "comment"}`)
+	defer query.release(h, comment)
+	nope := read_text(t, h, `{"fact": "nope"}`)
+	defer query.release(h, nope)
+	a := query.text_borrowed("a")
+
+	testing.expect_value(t, query.validate_path_facts(h, nil), query.Status.Ok)
+	testing.expect_value(t, query.validate_path_facts(h, {a, query.int_value(1), comment}), query.Status.Ok)
+	testing.expect_value(t, query.validate_path_facts(h, {comment}), query.Status.Ok)
+
+	testing.expect_value(t, query.validate_path_facts(h, {comment, a}), query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
+	testing.expect_value(t, query.text_of(h.err.a), "A comment step must be the last step of a path")
+	query.clear_error(h)
+
+	testing.expect_value(t, query.validate_path_facts(h, {a, nope}), query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
+	testing.expect_value(t, query.text_of(h.err.a), "unknown fact .@nope, the facts are " + query.FACT_LIST)
+	query.clear_error(h)
+}

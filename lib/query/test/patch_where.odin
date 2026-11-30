@@ -144,24 +144,41 @@ rfc6902_apply_patch_all_ops_errors_and_atomic_rollback :: proc(t: ^testing.T) {
 		tgt := read_text(t, h, `{"a":{"b":{"c":1}},"arr":[1,2]}`)
 		defer query.release(h, tgt)
 
-		bad_patches := [?]string{
-			`[{"op":"move","from":"/a","path":"/a/b"}]`,       // proper prefix cycle
-			`[{"op":"move","from":"","path":"/a"}]`,           // root into child cycle
-			`[{"op":"move","from":"/missing","path":"/x"}]`,   // missing from
-			`[{"op":"remove","path":"/arr/-"}]`,               // `-` not allowed in remove
-			`[{"op":"replace","path":"/arr/-","value":9}]`,    // `-` not allowed in replace
-			`[{"op":"add","path":"/arr/01","value":9}]`,       // leading zero forbidden by RFC 6901
-			`[{"op":"add","path":"/arr/5","value":9}]`,        // index > len
-			`[{"op":"remove","path":"/nope"}]`,                // missing key
-			`[{"op":"replace","path":"/nope","value":1}]`,     // missing key
-			`[{"op":"add","path":"no-slash","value":1}]`,      // missing leading slash
-			`[{"op":"add","path":"/bad~2","value":1}]`,        // bad escape
-			`[{"op":"remove","path":""}]`,                     // cannot remove root
+		Bad :: struct {
+			patch:  string,
+			kind:   query.Error_Kind,
+			detail: string,
+		}
+		bad_patches := [?]Bad{
+			{`[{"op":"move","from":"/a","path":"/a/b"}]`, .Range, "move 'from' cannot be a proper prefix of 'path'"},
+			{`[{"op":"move","from":"","path":"/a"}]`, .Range, "move 'from' cannot be a proper prefix of 'path'"},
+			{`[{"op":"move","from":"/missing","path":"/x"}]`, .Range, "pointer target member not found"},
+			{`[{"op":"remove","path":"/arr/-"}]`, .Range, "array index out of bounds"},
+			{`[{"op":"replace","path":"/arr/-","value":9}]`, .Range, "array index out of bounds"},
+			{`[{"op":"add","path":"/arr/01","value":9}]`, .Parse, "invalid array index in JSON Pointer"},
+			{`[{"op":"add","path":"/arr/5","value":9}]`, .Range, "add array index out of bounds"},
+			{`[{"op":"remove","path":"/nope"}]`, .Range, "target object member does not exist"},
+			{`[{"op":"replace","path":"/nope","value":1}]`, .Range, "target object member does not exist"},
+			{`[{"op":"add","path":"no-slash","value":1}]`, .Parse, "JSON Pointer must be empty or start with '/'"},
+			{`[{"op":"add","path":"/bad~2","value":1}]`, .Parse, "invalid JSON Pointer '~' escape"},
+			{`[{"op":"remove","path":""}]`, .Range, "cannot remove root document"},
+			{`{"op":"add"}`, .Types, "JSON Patch must be an array"},
+			{`[1]`, .Types, "patch operation must be an object"},
+			{`[{"path":"/a"}]`, .Parse, "patch operation missing string 'op'"},
+			{`[{"op":"frob","path":"/a"}]`, .Parse, "unknown patch op"},
+			{`[{"op":"add","path":5,"value":1}]`, .Parse, "patch operation missing string 'path'"},
+			{`[{"op":"add","path":"/x"}]`, .Parse, "patch operation missing 'value'"},
+			{`[{"op":"copy","path":"/x"}]`, .Parse, "move/copy operation missing string 'from'"},
+			{`[{"op":"test","path":"/arr","value":[1,3]}]`, .Raised, "patch test failed"},
+			{`[{"op":"test","path":"/a","value":{"b":{"c":2}}}]`, .Raised, "patch test failed"},
 		}
 		for bp in bad_patches {
-			pv := read_text(t, h, bp)
+			pv := read_text(t, h, bp.patch)
 			got, s := query.apply_patch(h, tgt, pv)
-			testing.expectf(t, s == .Error, "expected error for %s", bp)
+			testing.expectf(t, s == .Error, "expected error for %s", bp.patch)
+			testing.expect_value(t, h.err.kind, bp.kind)
+			testing.expect_value(t, h.err.op, query.Op.Pointer)
+			testing.expect_value(t, h.err.detail, bp.detail)
 			query.clear_error(h)
 			query.release(h, got)
 			query.release(h, pv)
@@ -525,4 +542,44 @@ rfc7396_merge_patch_leaves_its_inputs_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, ds, query.Status.Ok)
 	defer query.release(h, same)
 	testing.expect_value(t, as_json(h, same), `{}`)
+}
+
+@(test)
+value_place_columns_count_characters_after_multibyte_text_tabs_and_crlf :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	text := "{\n  \"é\": \"ü\", \"k\":\tnull,\r\n  \"z\": [1,\r\n\t 2]\r\n}\n"
+	root := read_text(t, h, text)
+	defer query.release(h, root)
+
+	Case :: struct {
+		key:    string,
+		needle: string,
+		line:   u64,
+		col:    u64,
+	}
+	for c in ([]Case{
+		{"é", `"ü"`, 2, 8},
+		{"k", "null", 2, 18},
+		{"z", "[1", 3, 8},
+	}) {
+		v, s := query.member(h, root, c.key)
+		testing.expect_value(t, s, query.Status.Ok)
+		place, ok := query.value_place(h, v)
+		testing.expect_value(t, place, tape.Place{byte = u64(strings.index(text, c.needle)), line = c.line, col = c.col, ok = true})
+		testing.expect(t, ok, c.key)
+		query.release(h, v)
+	}
+
+	z, _ := query.member(h, root, "z")
+	defer query.release(h, z)
+	two, _ := query.element(h, z, 1)
+	defer query.release(h, two)
+	place, ok := query.value_place(h, two)
+	testing.expect(t, ok)
+	testing.expect_value(t, place, tape.Place{byte = u64(strings.index(text, "2]")), line = 4, col = 3, ok = true})
 }

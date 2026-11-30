@@ -676,8 +676,12 @@ document_value :: proc(h: ^Heap, doc: tape.Document, owned: bool, synthetic := f
 	whole.n = u32(root_idx)
 	if k := doc.nodes[root_idx].kind; k != .Array && k != .Object {
 		// A scalar root is the value it reads as, a text decoded, keeping its document origin.
-		defer release(h, whole)
-		return node_value(h, d, root_idx)
+		v, vs := node_value(h, d, root_idx)
+		if vs != .Ok {
+			d.owned = false
+		}
+		release(h, whole)
+		return v, vs
 	}
 	return whole, .Ok
 }

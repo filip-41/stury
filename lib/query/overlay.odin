@@ -38,6 +38,7 @@ overlay_value :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: bool) 
 	refresh_overlay_writer(h, ob)
 	res = Value{p = ob, n = root_h.idx, kind = .Overlay, held = true}
 	if es := ensure_overlay_decoded_scalar(h, ob, root_h); es != .Ok {
+		ob.owned = false
 		release(h, res)
 		return NULL, es
 	}
@@ -119,7 +120,8 @@ ensure_unique_overlay :: proc(h: ^Heap, v: Value, extra_refs := 0) -> (Value, St
 overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val: Value, ov: ^edit.Overlay, status: Status) {
 	alloc := heap_allocator(h)
 	db := (^Doc_Block)(alloc_block(h, size_of(Doc_Block)) or_return)
-	init_doc_block(h, db, doc, doc_owned)
+	// The block takes the document only once the overlay exists, so a failure leaves it to the caller.
+	init_doc_block(h, db, doc, false)
 	ov_ptr, aerr := new(edit.Overlay, alloc)
 	if aerr != nil {
 		free_one(h, .Node, db)
@@ -139,6 +141,7 @@ overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val:
 	}
 	// The block `alloc_block` made holds the one reference its overlay block took over.
 	db.rc -= 1
+	db.owned = doc_owned
 	attach_overlay_writer(h, (^Overlay_Block)(v.p))
 	return v, ov_ptr, .Ok
 }
@@ -1179,6 +1182,8 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 			}
 			kept := make(map[string]bool, len(eff_groups), alloc)
 			defer delete(kept)
+			result_keys := make([dynamic]string, 0, len(eff), alloc)
+			defer delete(result_keys)
 			vc, vs := cursor_open(h, cur.val)
 			if vs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
 			defer cursor_close(&vc)
@@ -1188,6 +1193,7 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 				if !more { break }
 				defer { release(h, kv); release(h, xv) }
 				kname := text_of(kv)
+				append(&result_keys, kname) or_return
 				if g, exists := eff_groups[kname]; exists {
 					infos := g.items[:]
 					kept[kname] = true
@@ -1224,6 +1230,7 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 			for bk in eff_groups {
 				if !kept[bk] { edit.del_member(ov, cur.target, bk) or_return }
 			}
+			if !grouped { reorder_members_to(ov, cur.target, result_keys[:], alloc) or_return }
 			continue
 		}
 		if cur_kind == .Array && val_type == .Array {
@@ -1247,6 +1254,37 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 		}
 		write_value_to_handle(h, ov, cur.target, cur.val) or_return
 	}
+	return nil
+}
+
+// Puts the members of `target` in the order of `keys`, when they hold the same distinct keys.
+@(private = "file")
+reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []string, alloc: runtime.Allocator) -> edit.Error {
+	eff, owned_keys, merr := edit.effective_members(ov, target, alloc)
+	if merr != nil { return merr }
+	defer edit.destroy_effective_members(eff, owned_keys, alloc)
+	if len(eff) != len(keys) { return nil }
+	n, _ := edit.get_node(ov, target)
+	n_base := 0
+	if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
+		n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
+	}
+	slot_of := make(map[string]u32, len(eff), alloc)
+	defer delete(slot_of)
+	for m in eff {
+		if m.key in slot_of { return nil }
+		slot_of[m.key] = u32(n_base + m.insert_idx if m.is_inserted else m.base_idx)
+	}
+	order := make([]u32, len(keys), alloc)
+	defer delete(order, alloc)
+	moved := false
+	for k, i in keys {
+		slot, found := slot_of[k]
+		if !found { return nil }
+		order[i] = slot
+		moved ||= k != eff[i].key
+	}
+	if moved { return edit.reorder(ov, target, order) }
 	return nil
 }
 

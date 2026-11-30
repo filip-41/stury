@@ -473,3 +473,120 @@ a_fact_written_on_an_overlay_reads_back_and_leaves_the_values :: proc(t: ^testin
 	bf, _ := query.fact_read(h, b, .Comment)
 	testing.expect_value(t, as_json(h, bf), "null")
 }
+
+@(test)
+reconcile_overlay_applies_removed_reordered_and_resized_members :: proc(t: ^testing.T) {
+	util.deadline(t)
+	base :: `{"a": 1, "b": [1, 2, 3], "c": {"x": 1, "y": 2}}`
+	for result in ([]string{
+		`{"a":1,"c":{"x":1}}`,
+		`{"c":{"y":2,"x":1},"b":[1,2,3],"a":1}`,
+		`{"a":1,"b":[1],"c":{"x":1,"y":2}}`,
+		`{"a":1,"b":[1,2,3,4,5],"c":{"x":1,"y":2}}`,
+		`{"a":1,"b":[],"c":{}}`,
+		`{"a":1,"b":"s","c":[1]}`,
+		`{"z":0,"a":1,"b":[1,2,3],"c":{"x":1,"y":2}}`,
+		`{"z":0,"c":{"y":2,"x":1},"a":1}`,
+		`{"q":1,"z":0,"c":{"x":1,"y":2},"b":[3],"a":1}`,
+		`7`,
+		`[1,2]`,
+	}) {
+		x: Test_Heap
+		heap_start(&x)
+		h := &x.h
+		doc, err := build_text(base, allocator = h.allocator)
+		testing.expect(t, err == nil)
+		root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+		testing.expect_value(t, st, query.Status.Ok)
+		want := read_text(t, h, result)
+		testing.expect(t, query.reconcile_overlay(h, ov, want) == nil, result)
+		testing.expect_value(t, as_json(h, root), result)
+		query.release(h, want)
+		query.release(h, root)
+		heap_done(t, &x)
+	}
+}
+
+@(test)
+set_path_out_of_memory_sweep_gives_back_every_block :: proc(t: ^testing.T) {
+	util.deadline(t)
+	run_set_paths :: proc(data: rawptr, alloc: runtime.Allocator) {
+		leaked := (^int)(data)
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+
+		for path_text, i in ([]string{`["c","d","e"]`, `["b",1]`, `["a",{"fact":"comment"}]`, `["a","x"]`}) {
+			doc, err := build_text(`{"a": 1, "b": [10, 20], "c": {"n": "ok"}}`, allocator = alloc)
+			if err != nil {
+				return
+			}
+			root, _, st := query.overlay_from_doc(&h, doc, doc_owned = true)
+			if st != .Ok {
+				tape.destroy(&doc)
+				query.clear_error(&h)
+				continue
+			}
+			pdoc, perr := build_text(path_text, allocator = alloc)
+			if perr != nil {
+				query.release(&h, root)
+				continue
+			}
+			path, ps := query.document_value(&h, pdoc, true)
+			if ps != .Ok {
+				tape.destroy(&pdoc)
+				query.release(&h, root)
+				query.clear_error(&h)
+				continue
+			}
+			value := query.text_borrowed("note") if i == 2 else query.int_value(5)
+			made, s := query.set_path(&h, root, path, value)
+			if s == .Ok {
+				query.release(&h, made)
+			} else {
+				query.clear_error(&h)
+			}
+			query.release(&h, path)
+		}
+		leaked^ += int(query.heap_live(&h))
+	}
+	leaked: int
+	sweep := util.sweep_failures(run_set_paths, &leaked)
+	testing.expect(t, sweep.runs > 20)
+	testing.expect_value(t, sweep.bad, 0)
+	testing.expect_value(t, leaked, 0)
+}
+
+@(test)
+document_and_overlay_values_leave_a_refused_document_to_the_caller :: proc(t: ^testing.T) {
+	util.deadline(t)
+	run :: proc(data: rawptr, alloc: runtime.Allocator) {
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+		for text in ([]string{`{"a": 1}`, `"a\nb"`, `7`}) {
+			for as_overlay in ([]bool{false, true}) {
+				doc, err := build_text(text, allocator = alloc)
+				if err != nil {
+					continue
+				}
+				v: query.Value
+				s: query.Status
+				if as_overlay {
+					v, _, s = query.overlay_from_doc(&h, doc, doc_owned = true)
+				} else {
+					v, s = query.document_value(&h, doc, true)
+				}
+				if s == .Ok {
+					query.release(&h, v)
+				} else {
+					tape.destroy(&doc)
+					query.clear_error(&h)
+				}
+			}
+		}
+	}
+	sweep := util.sweep_failures(run, nil)
+	testing.expect(t, sweep.runs > 10)
+	testing.expect_value(t, sweep.bad, 0)
+}
