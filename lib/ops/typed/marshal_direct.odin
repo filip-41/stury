@@ -2,7 +2,10 @@ package typed
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:time"
 import "stury:lib/core/tape"
+
+#assert(size_of(time.Time) == size_of(i64) && offset_of(time.Time, _nsec) == 0)
 
 // Format-agnostic direct marshaler specialized at compile time on format emitter callbacks.
 // Keeps `Plan`, `Record`, and `Meta` private to `package typed` while allowing formats (JSON, CBOR, etc.)
@@ -50,8 +53,8 @@ Direct_Scalar_Kind :: enum u8 {
 	Key_Uint,
 }
 
-// Cold scalar value handed to `$put_rare`: `raw` holds `u64`, `u64(transmute(u32)f32)`, or bit-pattern of `i64`/`u64`;
-// `text` holds formatted UTC RFC 3339 for `.Time`.
+// Cold scalar value handed to `$put_rare`: `raw` holds `u64`, `u64(transmute(u32)f32)`, bit-pattern of `i64`/`u64`,
+// or `u64(time.Time._nsec)` when `RAW_TIME` is true; `text` holds formatted UTC RFC 3339 for `.Time` otherwise.
 Direct_Scalar :: struct {
 	kind: Direct_Scalar_Kind,
 	raw:  u64,
@@ -188,10 +191,62 @@ Step_Result :: enum u8 {
 // - `HAS_STRUCT_PREP`: when true, `prep_plan`/`unprep_plan` precompute format-owned struct key state (`PV`) and,
 //   when `KEY_ORDER != .None`, per-struct sorted member index offsets returned by `struct_order_base(pv, struct_id)`
 //   indexing into `sidx`. When false and `KEY_ORDER == .Text`, struct blocks are insertion-sorted natively by name.
+// - `RAW_TIME`: optional compile-time flag (defaults to `false`). When true, `.Time` skips `format_time_utc` and
+//   hands `Direct_Scalar{kind = .Time, raw = u64(t._nsec)}` directly to `put_rare`.
+marshal_direct :: proc {
+	marshal_direct_std,
+	marshal_direct_raw_time,
+}
+
 @(require_results)
-marshal_direct :: proc(
+marshal_direct_std :: #force_inline proc(
 	value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W,
 	$SLOP: int, $KEY_ORDER: Key_Order, $NEEDS_COUNT, $USE_PREENCODED_KEYS, $HAS_STRUCT_PREP: bool,
+	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
+	$sync_cursor: proc "contextless" (w: ^W, buf, p: [^]u8),
+	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> (new_buf, new_p, new_limit: [^]u8),
+	$has_err: proc "contextless" (w: ^W) -> bool,
+	$put_null: proc "contextless" (p: [^]u8) -> [^]u8,
+	$put_bool: proc "contextless" (p: [^]u8, b: bool) -> [^]u8,
+	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
+	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
+	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
+	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
+	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
+	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
+	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_key_lead: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_key_after: proc "contextless" (p: [^]u8) -> [^]u8,
+	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
+	$put_member_key: proc(w: ^W, pv: $PV, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool),
+	$prep_plan: proc(w: ^W, plan: ^Plan, allocator: runtime.Allocator) -> (pv: PV, sidx: [^]u32, err: runtime.Allocator_Error),
+	$unprep_plan: proc(w: ^W),
+	$struct_order_base: proc "contextless" (pv: PV, struct_id: u32) -> u32,
+	$make_sort_key: proc "contextless" (dk: Direct_Key) -> (key: $K, ok: bool),
+	$sort_key_less: proc "contextless" (a, b: ^K) -> bool,
+	$put_sort_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^K) -> ([^]u8, [^]u8, [^]u8, bool),
+	allocator := context.allocator,
+	keys: Key_Encoder = nil,
+) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
+	return marshal_direct_raw_time(
+		value, T, tag_key, plan, w,
+		SLOP, KEY_ORDER, NEEDS_COUNT, USE_PREENCODED_KEYS, HAS_STRUCT_PREP, false,
+		buf_state, sync_cursor, grow, has_err,
+		put_null, put_bool, put_i64, put_f64, put_rare,
+		put_string_inline, put_string_sync,
+		open_container, close_container, put_sep, put_key_lead, put_key_after,
+		put_fast_key, put_member_key,
+		prep_plan, unprep_plan, struct_order_base,
+		make_sort_key, sort_key_less, put_sort_key,
+		allocator, keys,
+	)
+}
+
+@(require_results)
+marshal_direct_raw_time :: proc(
+	value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W,
+	$SLOP: int, $KEY_ORDER: Key_Order, $NEEDS_COUNT, $USE_PREENCODED_KEYS, $HAS_STRUCT_PREP, $RAW_TIME: bool,
 	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
 	$sync_cursor: proc "contextless" (w: ^W, buf, p: [^]u8),
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> (new_buf, new_p, new_limit: [^]u8),
@@ -558,27 +613,26 @@ marshal_direct :: proc(
 				if mlen == 0 {
 					p, _ = open_container(p, true, 0, true)
 				} else {
-					when !SORT_KEYS || KEY_ORDER == .Text {
-						mm := &plan.meta[vf.meta]
-						elem := element_of(vf)
-						if mm.key_kind == .String && (elem.kind == .I64 || elem.kind == .String) {
-							ok: bool
-							merr: tape.Error
-							buf, p, limit, ok, merr = direct_put_flat_string_map(SORT_KEYS, mm.map_info, raw, mlen, elem.kind == .I64, top + 1, w, buf, p, limit, SLOP, allocator, grow, has_err, open_container, close_container, put_key_lead, put_key_after, put_i64, put_string_inline, put_string_sync)
-							if merr != nil {
-								sync_cursor(w, buf, p)
-								return .None, merr
-							}
-							if !ok {
-								sync_cursor(w, buf, p)
-								return .No_Spelling, nil
-							}
-							if has_err(w) {
-								sync_cursor(w, buf, p)
-								return .None, nil
-							}
-							continue next
+					mm := &plan.meta[vf.meta]
+					elem := element_of(vf)
+					if mm.key_kind == .String && (elem.kind == .I64 || elem.kind == .String) {
+						LEN_FIRST :: KEY_ORDER == .Written || KEY_ORDER == .Length_First
+						ok: bool
+						merr: tape.Error
+						buf, p, limit, ok, merr = direct_put_flat_string_map(SORT_KEYS, LEN_FIRST, mm.map_info, raw, mlen, elem.kind == .I64, top + 1, w, buf, p, limit, SLOP, allocator, grow, has_err, open_container, close_container, put_key_lead, put_key_after, put_i64, put_string_inline, put_string_sync)
+						if merr != nil {
+							sync_cursor(w, buf, p)
+							return .None, merr
 						}
+						if !ok {
+							sync_cursor(w, buf, p)
+							return .No_Spelling, nil
+						}
+						if has_err(w) {
+							sync_cursor(w, buf, p)
+							return .None, nil
+						}
+						continue next
 					}
 					when SORT_KEYS {
 						nf, mref, merr := direct_open_sorted_map(KEY_ORDER, plan, vf, raw, &sorted_entries, allocator, make_sort_key, sort_key_less)
@@ -632,7 +686,7 @@ marshal_direct :: proc(
 		case:
 			rref: Marshal_Refusal
 			rerr: tape.Error
-			buf, p, limit, rref, rerr = direct_put_rare_scalar(plan, vf, va, w, buf, p, limit, SLOP, grow, put_bool, put_i64, put_f64, put_rare, put_string_inline, put_string_sync)
+			buf, p, limit, rref, rerr = direct_put_rare_scalar(RAW_TIME, plan, vf, va, w, buf, p, limit, SLOP, grow, put_bool, put_i64, put_f64, put_rare, put_string_inline, put_string_sync)
 			if rerr != nil || rref != .None {
 				sync_cursor(w, buf, p)
 				return rref, rerr
@@ -713,12 +767,13 @@ direct_put_prim_list :: #force_no_inline proc(
 	return buf, p, limit, .None
 }
 
-// Tight loop for `map[string]i64` and `map[string]string` (unsorted or lexicographically sorted when `SORTED`).
+// Tight loop for `map[string]i64` and `map[string]string` (unsorted, lexicographic when `SORTED && !LEN_FIRST`,
+// or length-first canonical CBOR order `(len(s), lex)` when `SORTED && LEN_FIRST`).
 // Invariant: `size_of(string)` (16/8) and `size_of(i64)` (8) both divide Odin's `runtime.MAP_CACHE_LINE_SIZE` (64),
 // so Odin map cells have zero inter-cell padding and `ks`/`vs` can be indexed directly as contiguous arrays.
 @(private = "file", require_results)
 direct_put_flat_string_map :: #force_no_inline proc(
-	$SORTED: bool, info: ^runtime.Map_Info, raw: runtime.Raw_Map, mlen: int, is_i64: bool, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int, allocator: runtime.Allocator,
+	$SORTED, $LEN_FIRST: bool, info: ^runtime.Map_Info, raw: runtime.Raw_Map, mlen: int, is_i64: bool, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int, allocator: runtime.Allocator,
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
 	$has_err: proc "contextless" (w: ^W) -> bool,
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
@@ -767,7 +822,7 @@ direct_put_flat_string_map :: #force_no_inline proc(
 	aux: u32
 	when SORTED {
 		inline_items: [64]Direct_Str_Sort_Item = ---
-		items, heap_items, cerr := direct_collect_sorted_str_slots(inline_items[:], keys_arr, hs, mlen, runtime.map_cap(raw), allocator)
+		items, heap_items, cerr := direct_collect_sorted_str_slots(LEN_FIRST, inline_items[:], keys_arr, hs, mlen, runtime.map_cap(raw), allocator)
 		if cerr != nil {
 			return buf, p, limit, true, cerr
 		}
@@ -936,7 +991,7 @@ direct_put_enum_scalar :: proc(
 // Invariant: caller guarantees `>= SLOP` writable bytes at `p` (`SLOP >= 64` covers every formatted scalar/timestamp).
 @(private = "file", cold, require_results)
 direct_put_rare_scalar :: #force_no_inline proc(
-	plan: ^Plan, vf: ^Record, va: uintptr, w: ^$W, buf, p, limit: [^]u8, slop: int,
+	$RAW_TIME: bool, plan: ^Plan, vf: ^Record, va: uintptr, w: ^$W, buf, p, limit: [^]u8, slop: int,
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_bool: proc "contextless" (p: [^]u8, b: bool) -> [^]u8,
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
@@ -985,16 +1040,24 @@ direct_put_rare_scalar :: #force_no_inline proc(
 		nbuf, np, nlimit, ok := direct_put_enum_scalar(plan, m, v, w, buf, p, limit, slop, grow, put_i64, put_rare, put_string_inline, put_string_sync)
 		return nbuf, np, nlimit, .None if ok else .No_Spelling, nil
 	case .Time:
-		tbuf: [SCALAR_ROOM]u8 = ---
-		text, ok := format_time_utc(va, &tbuf)
-		if !ok {
-			return buf, p, limit, .None, tape.Bad_Option{"time"}
+		when RAW_TIME {
+			np, pok := put_rare(p, {.Time, u64((^time.Time)(va)^._nsec), ""})
+			if !pok {
+				return buf, np, limit, .No_Spelling, nil
+			}
+			p = np
+		} else {
+			tbuf: [SCALAR_ROOM]u8 = ---
+			text, ok := format_time_utc(va, &tbuf)
+			if !ok {
+				return buf, p, limit, .None, tape.Bad_Option{"time"}
+			}
+			np, pok := put_rare(p, {.Time, 0, text})
+			if !pok {
+				return buf, np, limit, .No_Spelling, nil
+			}
+			p = np
 		}
-		np, pok := put_rare(p, {.Time, 0, text})
-		if !pok {
-			return buf, np, limit, .No_Spelling, nil
-		}
-		p = np
 	case .Raw:
 		return buf, p, limit, .None, tape.Bad_Option{"raw"}
 	case:

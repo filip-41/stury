@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:container/handle_map"
 import "core:slice"
 import "stury:lib/core/tape"
 
@@ -85,9 +86,6 @@ commit_binary :: proc(
 	if fast {
 		return fast_res, nil
 	}
-	if ov.unlinked_parents {
-		ensure_linked(ov) or_return
-	}
 
 	doc := ov.base
 	can_read_src := .Same_Family in spec.flags && .Held not_in doc.flags
@@ -101,6 +99,27 @@ commit_binary :: proc(
 		verbatim_ok  = can_read_src && (.Strict not_in spec.flags || doc.format == target),
 		allocator    = allocator,
 	}
+	// Fast leaf-only splice path: replacing scalar leaves inside compatible containers never changes item counts
+	// or map key order (when unsorted), so we splice only the edited leaf spans without walking untouched items.
+	if !ov.has_structural && cx.verbatim_ok && .Sorted_Maps not_in spec.flags && spec.head_len != nil {
+		used, saw_raw, leaf_res, lerr := try_leaf_splice_binary(&cx, allocator)
+		if lerr != nil {
+			return {}, lerr
+		}
+		if used {
+			if spec.validate != nil && (saw_raw || opts.budget != {}) {
+				if verr := spec.validate(spec.data, leaf_res.bytes, allocator); verr != nil {
+					destroy_commit_result(&leaf_res)
+					return {}, convert_tape_error(verr)
+				}
+			}
+			return leaf_res, nil
+		}
+	}
+	if ov.unlinked_parents {
+		ensure_linked(ov) or_return
+	}
+
 	out := make([dynamic]u8, 0, len(doc.src), allocator) or_return
 	defer delete(out)
 	recs := make([dynamic]Splice_Record, 0, 8, allocator) or_return
@@ -108,7 +127,8 @@ commit_binary :: proc(
 
 	emit_binary_iterative(&cx, &out, &recs) or_return
 
-	if spec.validate != nil {
+	need_validate := !cx.verbatim_ok || cx.saw_raw || cx.may_add_dups || cx.may_add_depth || opts.budget != {}
+	if spec.validate != nil && need_validate {
 		if verr := spec.validate(spec.data, out[:], allocator); verr != nil {
 			return {}, convert_tape_error(verr)
 		}
@@ -123,15 +143,143 @@ commit_binary :: proc(
 
 @(private = "file")
 Binary_Cx :: struct {
-	ov:           ^Overlay,
-	doc:          ^tape.Document,
-	src:          []u8,
-	spec:         ^Binary_Spec,
-	opts:         Options,
-	can_read_src: bool,
-	verbatim_ok:  bool,
-	dropped:      tape.Facts,
-	allocator:    runtime.Allocator,
+	ov:            ^Overlay,
+	doc:           ^tape.Document,
+	src:           []u8,
+	spec:          ^Binary_Spec,
+	opts:          Options,
+	can_read_src:  bool,
+	verbatim_ok:   bool,
+	saw_raw:       bool,
+	may_add_dups:  bool,
+	may_add_depth: bool,
+	dropped:       tape.Facts,
+	allocator:     runtime.Allocator,
+}
+
+@(private = "file")
+Leaf_Span :: struct {
+	tags_lo, item_hi: u64,
+	rep_lo, rep_hi:   int,
+	base_node:        tape.Node_Index,
+}
+
+// Fast leaf-only splice path: collects replaced scalar leaves, verifies non-strict ancestor heads will not shrink,
+// spells only the edited leaves, and applies them in one pass via `apply_splices`.
+@(private = "file", require_results)
+try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> (used, saw_raw: bool, res: Commit_Result, err: Error) {
+	ov, doc, spec := cx.ov, cx.doc, cx.spec
+	strict := .Strict in spec.flags
+	if !strict && ov.unlinked_parents {
+		return false, false, {}, nil
+	}
+	spans := make([dynamic]Leaf_Span, 0, 16, allocator) or_return
+	defer delete(spans)
+	rep_buf := make([dynamic]u8, 0, 128, allocator) or_return
+	defer delete(rep_buf)
+	tmp_head: [dynamic]u8
+	if !strict {
+		tmp_head = make([dynamic]u8, 0, 16, allocator) or_return
+	}
+	defer delete(tmp_head)
+
+	dropped: tape.Facts
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in dynamic_iter_next(&it) {
+		if !n.has_edits {
+			continue
+		}
+		if len(n.facts) > 0 || n.base_ref != tape.NO_NODE || n.state == .Container_Delta {
+			return false, false, {}, nil
+		}
+		if n.state == .Ancestor {
+			if n.base == tape.NO_NODE {
+				return false, false, {}, nil
+			}
+			bnode := doc.nodes[n.base]
+			if bnode.kind < .Array {
+				return false, false, {}, nil
+			}
+			if !strict {
+				_, base_item_lo, _ := binary_item_span(doc, n.base)
+				was_indef := spec.is_indefinite != nil && spec.is_indefinite(cx.src, base_item_lo)
+				if was_indef {
+					if spec.put_indefinite == nil {
+						return false, false, {}, nil
+					}
+				} else {
+					cnt := u64(max(0, tape.child_count(doc, n.base, bnode)))
+					clear(&tmp_head)
+					spec.put_head(spec.data, bnode.kind == .Object, cnt, &tmp_head) or_return
+					if u64(len(tmp_head)) != spec.head_len(cx.src, base_item_lo) {
+						return false, false, {}, nil
+					}
+				}
+			}
+			continue
+		}
+		if n.base == tape.NO_NODE {
+			continue
+		}
+		if n.base == tape.ROOT {
+			return false, false, {}, nil
+		}
+		bnode := doc.nodes[n.base]
+		if bnode.kind >= .Array || bnode.role != .Value {
+			return false, false, {}, nil
+		}
+		if n.val.kind == .Array || n.val.kind == .Object || n.val.kind == .Base_Ref {
+			return false, false, {}, nil
+		}
+		if n.val.kind == .Raw {
+			saw_raw = true
+		}
+		tags_lo, _, item_hi := binary_item_span(doc, n.base)
+		rep_lo := len(rep_buf)
+		spec.spell_value(spec.data, ov, n.handle, tape.NO_NODE, &dropped, &rep_buf) or_return
+		rep_hi := len(rep_buf)
+		append(&spans, Leaf_Span{
+			tags_lo   = tags_lo,
+			item_hi   = item_hi,
+			rep_lo    = rep_lo,
+			rep_hi    = rep_hi,
+			base_node = n.base,
+		}) or_return
+	}
+
+	inline_splices: [32]Splice = ---
+	heap_splices: []Splice
+	defer if heap_splices != nil {
+		delete(heap_splices, allocator)
+	}
+	splices: []Splice
+	if len(spans) <= len(inline_splices) {
+		splices = inline_splices[:len(spans)]
+	} else {
+		heap_splices = alloc_exact_uninit(Splice, len(spans), allocator) or_return
+		splices = heap_splices
+	}
+	for sp, i in spans {
+		splices[i] = Splice{
+			lo        = sp.tags_lo,
+			hi        = sp.item_hi,
+			text      = rep_buf[sp.rep_lo:sp.rep_hi],
+			seq       = i,
+			base_node = sp.base_node,
+			flags     = {.Subtree_Only},
+		}
+	}
+
+	out_bytes, recs, rew := apply_splices(cx.src, splices, allocator) or_return
+	if rew != nil {
+		delete(rew, allocator)
+	}
+	return true, saw_raw, Commit_Result{
+		bytes     = out_bytes,
+		dropped   = dropped,
+		splices   = recs,
+		allocator = allocator,
+	}, nil
 }
 
 // Slice bounds into `Binary_Frame.sort_buf`: `buf[lo:mid]` is the encoded key, `buf[lo:hi]` is key + value.
@@ -332,6 +480,14 @@ emit_binary_node :: proc(
 
 	// Replaced or newly built node:
 	if n.state == .Replaced || (n.base == tape.NO_NODE && n.base_ref == tape.NO_NODE) {
+		if n.val.kind == .Raw {
+			cx.saw_raw = true
+		} else if n.val.kind == .Array || n.val.kind == .Object || n.val.kind == .Base_Ref {
+			cx.may_add_depth = true
+			if n.val.kind == .Object || .Spell_Containers in cx.spec.flags {
+				cx.may_add_dups = true
+			}
+		}
 		if .Spell_Containers not_in cx.spec.flags && (n.val.kind == .Array || n.val.kind == .Object) {
 			emit_binary_tags(cx, n, tape.NO_NODE, rec_tags_lo, rec_item_lo, dst) or_return
 			is_obj := n.val.kind == .Object
@@ -405,8 +561,19 @@ emit_binary_node :: proc(
 	was_indef := cx.can_read_src && cx.spec.is_indefinite != nil && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE && cx.spec.is_indefinite(cx.src, base_item_lo)
 	use_indef := was_indef && .Strict not_in cx.spec.flags && cx.spec.put_indefinite != nil
 
-	if d := n.delta; n.state == .Container_Delta && d != nil && len(d.order) > 0 {
-		validate_binary_order(cx, d, base_c, bnode, is_obj) or_return
+	if n.base_ref != tape.NO_NODE {
+		cx.may_add_depth = true
+	}
+	if d := n.delta; n.state == .Container_Delta && d != nil {
+		if is_obj && (len(d.inserted_members) > 0 || len(d.renamed_members) > 0) {
+			cx.may_add_dups = true
+		}
+		if len(d.inserted_members) > 0 || len(d.inserted_elems) > 0 {
+			cx.may_add_depth = true
+		}
+		if len(d.order) > 0 {
+			validate_binary_order(cx, d, base_c, bnode, is_obj) or_return
+		}
 	}
 
 	fr := Binary_Frame{
@@ -528,6 +695,23 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			child_h, child_base = m.handle, m.base_val
 		case .Eff_Arr:
 			e := fr.eff_elems[item_idx]
+			if cx.verbatim_ok && !in_sorted && e.handle == NO_HANDLE {
+				run_lo, _, run_hi := binary_item_span(cx.doc, e.base)
+				for fr.idx < len(fr.eff_elems) {
+					ne := fr.eff_elems[fr.idx]
+					if ne.handle != NO_HANDLE {
+						break
+					}
+					nlo, _, nhi := binary_item_span(cx.doc, ne.base)
+					if nlo != run_hi {
+						break
+					}
+					run_hi = nhi
+					fr.idx += 1
+				}
+				append(target_buf, ..cx.src[run_lo:run_hi]) or_return
+				continue
+			}
 			child_h, child_base = e.handle, e.base
 		}
 

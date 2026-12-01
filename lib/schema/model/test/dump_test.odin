@@ -1,12 +1,15 @@
 // Dumps: options, keys of every origin, defaults, cycles and stream round trips.
 package model_test
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:test/util"
@@ -339,4 +342,357 @@ compile_and_dump_document_free_all_plan_and_scratch_memory :: proc(t: ^testing.T
 		}
 	}
 	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(private = "file")
+COUNT_MOCK_SLOP :: 256
+
+@(private = "file")
+Count_Mock_Out :: struct {
+	out:         write.Out,
+	oom_scratch: [COUNT_MOCK_SLOP]u8,
+}
+
+@(private = "file")
+cm_buf_state :: #force_inline proc "contextless" (w: ^Count_Mock_Out, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return w.out.buf, w.out.buf[w.out.cursor:], w.out.buf[max(w.out.size - slop, 0):]
+}
+
+@(private = "file")
+cm_sync :: #force_inline proc "contextless" (w: ^Count_Mock_Out, buf, p: [^]u8) {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+}
+
+@(private = "file")
+cm_grow :: proc(w: ^Count_Mock_Out, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	q := write.room(&w.out, need)
+	if q == nil {
+		s := &w.oom_scratch[0]
+		return s, s, s
+	}
+	return w.out.buf, q, w.out.buf[max(w.out.size - slop, 0):]
+}
+
+@(private = "file")
+cm_has_err :: #force_inline proc "contextless" (w: ^Count_Mock_Out) -> bool {
+	return w.out.err != nil
+}
+
+@(private = "file")
+cm_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+	copy(p[:4], "null")
+	return p[4:]
+}
+
+@(private = "file")
+cm_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
+	if b {
+		copy(p[:4], "true")
+		return p[4:]
+	}
+	copy(p[:5], "false")
+	return p[5:]
+}
+
+@(private = "file")
+cm_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
+	return p[spell.put_i64(p, v):]
+}
+
+@(private = "file")
+cm_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
+	return p[spell.put_u64(p, v):]
+}
+
+@(private = "file")
+cm_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
+	n, ok := spell.put_f64(p, f)
+	if !ok { return p, false }
+	if n >= 2 && p[n - 2] == '.' && p[n - 1] == '0' { n -= 2 }
+	return p[n:], true
+}
+
+@(private = "file")
+cm_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool) #no_bounds_check {
+	n, ok := spell.put_f32(p, f)
+	if !ok { return p, false }
+	if n >= 2 && p[n - 2] == '.' && p[n - 1] == '0' { n -= 2 }
+	return p[n:], true
+}
+
+@(private = "file")
+cm_put_raw_number :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.put(&w.out, transmute([]u8)text)
+	nb, np, nl := cm_buf_state(w, slop)
+	return nb, np, nl, true
+}
+
+@(private = "file")
+cm_put_str_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
+	if len(s) > 32 { return 0 }
+	p[0] = '"'
+	if len(s) > 0 { copy(p[1:1 + len(s)], s) }
+	p[1 + len(s)] = '"'
+	return len(s) + 2
+}
+
+@(private = "file")
+cm_put_str_sync :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.put_byte(&w.out, '"')
+	write.put(&w.out, transmute([]u8)s)
+	write.put_byte(&w.out, '"')
+	nb, np, nl := cm_buf_state(w, slop)
+	return nb, np, nl, true
+}
+
+// Writes `O<count>{` / `A<count>[` (or `O0{}` / `A0[]` when `empty == true`).
+@(private = "file")
+cm_open :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
+	p[0] = 'O' if is_obj else 'A'
+	n := 1 + spell.put_u64(p[1:], count)
+	if empty {
+		p[n] = '{' if is_obj else '['
+		p[n + 1] = '}' if is_obj else ']'
+		return p[n + 2:], 0
+	}
+	p[n] = '{' if is_obj else '['
+	return p[n + 1:], 0
+}
+
+@(private = "file")
+cm_close :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	_, _ = aux, depth
+	buf, p, limit := buf, p, limit
+	if uintptr(p) > uintptr(limit) {
+		buf, p, limit = cm_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
+	}
+	p[0] = '}' if is_obj else ']'
+	return buf, p[1:], limit
+}
+
+@(private = "file")
+cm_sep :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_ = depth
+	p := p
+	if aux^ != 0 {
+		p[0] = ','
+		p = p[1:]
+	}
+	aux^ = 1
+	return buf, p, limit, false
+}
+
+@(private = "file")
+cm_noop_fast :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) {
+	_, _, _, _, _ = w, aux, depth, src, size
+	return buf, p, limit
+}
+
+@(private = "file")
+cm_member_key :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_ = depth
+	buf, p, limit := buf, p, limit
+	if aux^ != 0 {
+		p[0] = ','
+		p = p[1:]
+	}
+	aux^ = 1
+	if wrote := cm_put_str_inline(p, name); wrote > 0 {
+		p = p[wrote:]
+	} else {
+		ok: bool
+		buf, p, limit, ok = cm_put_str_sync(w, buf, p, limit, name, COUNT_MOCK_SLOP)
+		if !ok { return buf, p, limit, false }
+		if uintptr(p) > uintptr(limit) {
+			buf, p, limit = cm_grow(w, buf, p, COUNT_MOCK_SLOP, COUNT_MOCK_SLOP)
+		}
+	}
+	p[0] = ':'
+	return buf, p[1:], limit, true
+}
+
+@(private = "file")
+dump_counted :: proc(m: ^model.Model($T), v: ^T, opts := model.Dump_Opts{}, allocator := context.allocator) -> (string, model.Error) {
+	w: Count_Mock_Out
+	if oerr := write.out_start(&w.out, allocator, {}, 0); oerr != nil {
+		return "", oerr
+	}
+	err_slot: model.Error
+	ok := model.dump_direct_raw(
+		model.model_view(m), rawptr(v), opts, nil, allocator, &w, &err_slot,
+		COUNT_MOCK_SLOP, false, true, true,
+		cm_buf_state, cm_sync, cm_grow, cm_has_err,
+		cm_put_null, cm_put_bool, cm_put_i64, cm_put_u64, cm_put_f64, cm_put_f32, cm_put_raw_number,
+		cm_put_str_inline, cm_put_str_sync,
+		cm_open, cm_close, cm_sep, cm_noop_fast, cm_member_key,
+	)
+	if !ok {
+		write.out_drop(&w.out)
+		return "", err_slot
+	}
+	bytes, ferr := write.out_finish(&w.out)
+	if ferr != nil {
+		return "", ferr
+	}
+	return string(bytes), nil
+}
+
+@(test)
+dump_direct_needs_count_exact_counts :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. Plain struct + empty root struct + list-of-structs frame reuse (mixed empty & non-empty).
+	Empty_Struct :: struct {}
+	me, me_err := model.compile(nil, Empty_Struct)
+	defer model.destroy(&me)
+	testing.expect_value(t, me_err, nil)
+	ev := Empty_Struct{}
+	es, es_err := dump_counted(&me, &ev)
+	defer delete(es)
+	testing.expect_value(t, es_err, nil)
+	testing.expect_value(t, es, `O0{}`)
+
+	Item :: struct {
+		a: string `stury:",omitempty"`,
+		b: Maybe(i64) `stury:",omitunset"`,
+	}
+	List_Wrap :: struct {
+		items: []Item,
+		nums:  []i64,
+		empty: []i64,
+	}
+	ml, ml_err := model.compile(nil, List_Wrap)
+	defer model.destroy(&ml)
+	testing.expect_value(t, ml_err, nil)
+	lv := List_Wrap{
+		items = {{a = "x", b = 1}, {}, {a = "y"}, {}},
+		nums  = {10, 20, 30},
+	}
+	ls, ls_err := dump_counted(&ml, &lv)
+	defer delete(ls)
+	testing.expect_value(t, ls_err, nil)
+	testing.expect_value(t, ls, `O3{"items":A4[O2{"a":"x","b":1},O0{},O1{"a":"y"},O0{}],"nums":A3[10,20,30],"empty":A0[]}`)
+
+	// 2. Omit options (`exclude_unset`, `exclude_none`, `exclude_defaults`, `write_only`), capture map, and tagged union.
+	Arm_Empty :: struct {
+		opt: string `stury:",omitempty" model:"optional"`,
+	}
+	Arm_Full :: struct {
+		x: i64,
+		y: i64,
+	}
+	Tag_U :: union { Arm_Empty, Arm_Full }
+	Rich :: struct {
+		id:     i64 `model:"read_only"`,
+		title:  string,
+		note:   Maybe(string) `model:"optional"`,
+		level:  i64,
+		hidden: string `model:"write_only,optional"`,
+		u:      Tag_U `model:"optional"`,
+		extra:  map[string]i64 `stury:",unknown"`,
+		set:    model.Fields_Set,
+	}
+	reg: model.Registry
+	defer model.destroy(&reg)
+	testing.expect_value(t, model.register(&reg, Rich, "level", i64(5)), nil)
+	testing.expect_value(t, model.register(&reg, model.Union_Rule{type = Tag_U, mode = .Tag, tag = "kind"}), nil)
+
+	mr, mr_err := model.compile(&reg, Rich)
+	defer model.destroy(&mr)
+	testing.expect_value(t, mr_err, nil)
+
+	cap_map := make(map[string]i64, 2, alloc)
+	defer delete(cap_map)
+	cap_map["z1"] = 11
+	cap_map["z2"] = 22
+
+	r: Rich
+	defer {
+		r.extra = nil
+		model.free_value(&r, type_info_of(Rich), alloc)
+	}
+	testing.expect_value(t, both_load(t, &mr, `{"title":"hi","u":{"kind":"Arm_Empty"}}`, &r), nil)
+	r.id = 7
+	r.extra = cap_map
+
+	rs_all, r_e1 := dump_counted(&mr, &r)
+	defer delete(rs_all)
+	testing.expect_value(t, r_e1, nil)
+	testing.expect_value(t, rs_all, `O7{"id":7,"title":"hi","note":null,"level":5,"u":O1{"kind":"Arm_Empty"},"z1":11,"z2":22}`)
+
+	rs_none, r_e2 := dump_counted(&mr, &r, {exclude_none = true})
+	defer delete(rs_none)
+	testing.expect_value(t, r_e2, nil)
+	testing.expect_value(t, rs_none, `O6{"id":7,"title":"hi","level":5,"u":O1{"kind":"Arm_Empty"},"z1":11,"z2":22}`)
+
+	rs_unset, r_e3 := dump_counted(&mr, &r, {exclude_unset = true})
+	defer delete(rs_unset)
+	testing.expect_value(t, r_e3, nil)
+	testing.expect_value(t, rs_unset, `O5{"id":7,"title":"hi","u":O1{"kind":"Arm_Empty"},"z1":11,"z2":22}`)
+
+	rs_def, r_e4 := dump_counted(&mr, &r, {exclude_defaults = true})
+	defer delete(rs_def)
+	testing.expect_value(t, r_e4, nil)
+	testing.expect_value(t, rs_def, `O5{"id":7,"title":"hi","u":O1{"kind":"Arm_Empty"},"z1":11,"z2":22}`)
+
+	// Arm_Full has 2 fields + 1 discriminator tag = 3.
+	r.u = Arm_Full{x = 1, y = 2}
+	rs_full, r_e5 := dump_counted(&mr, &r, {exclude_defaults = true})
+	defer delete(rs_full)
+	testing.expect_value(t, r_e5, nil)
+	testing.expect_value(t, rs_full, `O5{"id":7,"title":"hi","u":O3{"kind":"Arm_Full","x":1,"y":2},"z1":11,"z2":22}`)
+
+	// 3. Maps, bit_sets (empty & sparse enum with stray bit), and `rules.Value` (arrays, objects, `Node_Ref`).
+	Flag :: enum u8 { A = 0, C = 2, E = 4 }
+	Flag_Set :: bit_set[Flag; u8]
+	Complex :: struct {
+		m_empty: map[string]i64,
+		m_full:  map[string]i64,
+		bs0:     Flag_Set,
+		bs1:     Flag_Set,
+		rv:      rules.Value,
+		nr:      rules.Value,
+	}
+	mc, mc_err := model.compile(nil, Complex)
+	defer model.destroy(&mc)
+	testing.expect_value(t, mc_err, nil)
+
+	m_full := make(map[string]i64, 2, alloc)
+	defer delete(m_full)
+	m_full["b"] = 2
+	m_full["a"] = 1
+
+	// Build a tape.Document for `rules.Node_Ref`.
+	Inner_Ref :: struct { k: i64, arr: []i64, empty_arr: []i64 }
+	mir, _ := model.compile(nil, Inner_Ref)
+	defer model.destroy(&mir)
+	irv := Inner_Ref{k = 42, arr = {1, 2}}
+	ref_doc, ref_err := model.dump_document(&mir, &irv)
+	defer tape.destroy(&ref_doc)
+	testing.expect_value(t, ref_err, nil)
+
+	// Set valid bits A (0) and E (4), plus stray invalid bit 1 (0x02) -> must count only 2!
+	stray_bs := transmute(Flag_Set)u8((1 << 0) | (1 << 1) | (1 << 4))
+	rv_arr := []rules.Value{rules.Value(i64(1)), rules.Value([]rules.Value{}), rules.Value([]rules.Member_Value{{key = "k", value = rules.Value(true)}})}
+	rv_obj := []rules.Member_Value{
+		{key = "arr", value = rules.Value(rv_arr)},
+		{key = "empty", value = rules.Value([]rules.Member_Value{})},
+	}
+	cv := Complex{
+		m_full = m_full,
+		bs1    = stray_bs,
+		rv     = rules.Value(rv_obj),
+		nr     = rules.Value(rules.Node_Ref{doc = &ref_doc, node = tape.ROOT}),
+	}
+	cs, cs_err := dump_counted(&mc, &cv)
+	defer delete(cs)
+	testing.expect_value(t, cs_err, nil)
+	testing.expect_value(
+		t, cs,
+		`O6{"m_empty":O0{},"m_full":O2{"a":1,"b":2},"bs0":A0[],"bs1":A2["A","E"],"rv":O2{"arr":A3[1,A0[],O1{"k":true}],"empty":O0{}},"nr":O3{"k":42,"arr":A2[1,2],"empty_arr":A0[]}}`,
+	)
 }

@@ -229,6 +229,36 @@ direct_key_word :: #force_inline proc "contextless" (s: string, d: int) -> u64 #
 }
 
 @(private = "file", require_results)
+direct_key_word_len_first :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_check {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	// Keys of len >= 255 share the `255 << 56` sentinel with zeroed low 56 bits so they always
+	// compare equal on `word` and fall through to exact `(len(a), a) < (len(b), b)` tie-breaking.
+	if n >= 255 {
+		return u64(255) << 56
+	}
+	len_byte := u64(n) << 56
+	p := raw_data(s)
+	if n >= 8 {
+		return len_byte | (u64(intrinsics.unaligned_load((^u64be)(p))) >> 8)
+	}
+	word := len_byte
+	if n >= 4 {
+		word |= u64(intrinsics.unaligned_load((^u32be)(p))) << 24
+		for i := 4; i < n; i += 1 {
+			word |= u64(p[i]) << uint(48 - 8 * i)
+		}
+		return word
+	}
+	for i := 0; i < n; i += 1 {
+		word |= u64(p[i]) << uint(48 - 8 * i)
+	}
+	return word
+}
+
+@(private = "file", require_results)
 direct_str_tail_less :: #force_inline proc "contextless" (a, b: string, start: int) -> bool #no_bounds_check {
 	na, nb := len(a), len(b)
 	m := min(na, nb)
@@ -267,9 +297,27 @@ direct_str_item_less :: #force_inline proc "contextless" (ctx: Direct_Str_Sort_C
 	return direct_str_tail_less(ctx.keys[a.slot], ctx.keys[b.slot], ctx.next_off)
 }
 
+@(private = "file", require_results)
+direct_str_item_less_len_first :: #force_inline proc "contextless" (ctx: Direct_Str_Sort_Ctx, a, b: ^Direct_Str_Sort_Item) -> bool #no_bounds_check {
+	if a.word != b.word {
+		return a.word < b.word
+	}
+	sa, sb := ctx.keys[a.slot], ctx.keys[b.slot]
+	na, nb := len(sa), len(sb)
+	if na != nb {
+		return na < nb
+	}
+	return direct_str_tail_less(sa, sb, 0 if na >= 255 else ctx.next_off)
+}
+
 @(private = "file")
 direct_sort_str_items_intro :: #force_inline proc "contextless" (s: []Direct_Str_Sort_Item, keys: [^]string, next_off: int) #no_bounds_check {
 	direct_introsort(s, Direct_Str_Sort_Ctx{keys, next_off}, direct_str_item_less)
+}
+
+@(private = "file")
+direct_sort_str_items_intro_len_first :: #force_inline proc "contextless" (s: []Direct_Str_Sort_Item, keys: [^]string, next_off: int) #no_bounds_check {
+	direct_introsort(s, Direct_Str_Sort_Ctx{keys, next_off}, direct_str_item_less_len_first)
 }
 
 // Single LSD 8-bit radix pass over `seg[i].word`, skipping bytes that do not vary across `seg`.
@@ -308,19 +356,27 @@ direct_radix_words :: proc "contextless" (seg, tmp: []Direct_Str_Sort_Item) #no_
 	}
 }
 
-// Sorts string-map items lexicographically: iterative prefix-word introsort for small maps, iterative LSD 8-bit
-// radix sort skipping invariant prefix bytes for large maps (`>= DIRECT_STR_RADIX_MIN`), falling back to in-place
-// introsort if scratch allocation fails.
+// Sorts string-map items lexicographically (`!LEN_FIRST`) or by `(len(s), lex)` (`LEN_FIRST`, canonical CBOR order):
+// iterative prefix-word introsort for small maps, iterative LSD 8-bit radix sort skipping invariant prefix bytes for
+// large maps (`>= DIRECT_STR_RADIX_MIN`), falling back to in-place introsort if scratch allocation fails.
 @(private = "file")
-direct_sort_str_items :: proc(items: []Direct_Str_Sort_Item, keys: [^]string, allocator: runtime.Allocator) #no_bounds_check {
+direct_sort_str_items :: proc($LEN_FIRST: bool, items: []Direct_Str_Sort_Item, keys: [^]string, allocator: runtime.Allocator) #no_bounds_check {
 	n := len(items)
 	if n < DIRECT_STR_RADIX_MIN || allocator.procedure == nil {
-		direct_sort_str_items_intro(items, keys, 8)
+		when LEN_FIRST {
+			direct_sort_str_items_intro_len_first(items, keys, 7)
+		} else {
+			direct_sort_str_items_intro(items, keys, 8)
+		}
 		return
 	}
 	tmp, aerr := make([]Direct_Str_Sort_Item, n, allocator)
 	if aerr != nil || len(tmp) < n || raw_data(tmp) == nil {
-		direct_sort_str_items_intro(items, keys, 8)
+		when LEN_FIRST {
+			direct_sort_str_items_intro_len_first(items, keys, 7)
+		} else {
+			direct_sort_str_items_intro(items, keys, 8)
+		}
 		return
 	}
 	defer delete(tmp, allocator)
@@ -335,6 +391,42 @@ direct_sort_str_items :: proc(items: []Direct_Str_Sort_Item, keys: [^]string, al
 		seg := items[rng.lo:rng.hi]
 		m := len(seg)
 		direct_radix_words(seg, tmp[rng.lo:rng.hi])
+		when LEN_FIRST {
+			if rng.depth == 0 {
+				for lo := 0; lo < m; {
+					hi := lo + 1
+					w0 := seg[lo].word
+					for hi < m && seg[hi].word == w0 {
+						hi += 1
+					}
+					run_len := hi - lo
+					if run_len > 1 {
+						top_len := w0 >> 56
+						if top_len >= 255 {
+							// All keys in this run have len >= 255; pack exact length into `word` so introsort
+							// orders by exact length first, then compares from byte 0 on equal lengths.
+							for &it in seg[lo:hi] {
+								it.word = u64(len(keys[it.slot]))
+							}
+							direct_sort_str_items_intro(seg[lo:hi], keys, 0)
+						} else if top_len > 7 {
+							// All keys in this run have identical length `top_len` and identical prefix `[:7]`.
+							for &it in seg[lo:hi] {
+								it.word = direct_key_word(keys[it.slot], 7)
+							}
+							if run_len >= DIRECT_STR_RADIX_MIN && wp < len(work) {
+								work[wp] = {lo = rng.lo + lo, hi = rng.lo + hi, depth = 7}
+								wp += 1
+							} else {
+								direct_sort_str_items_intro(seg[lo:hi], keys, 15)
+							}
+						}
+					}
+					lo = hi
+				}
+				continue
+			}
+		}
 		next_d := rng.depth + 8
 		for lo := 0; lo < m; {
 			hi := lo + 1
@@ -363,11 +455,11 @@ direct_sort_str_items :: proc(items: []Direct_Str_Sort_Item, keys: [^]string, al
 	}
 }
 
-// Collects occupied string-map slots into `inline_buf` (or a heap slice on overflow) and sorts them lexicographically.
-// Caller frees `heap_items` when `len(heap_items) > 0`.
+// Collects occupied string-map slots into `inline_buf` (or a heap slice on overflow) and sorts them
+// lexicographically (`!LEN_FIRST`) or by `(len(s), lex)` (`LEN_FIRST`). Caller frees `heap_items` when non-empty.
 @(private, require_results)
 direct_collect_sorted_str_slots :: #force_inline proc(
-	inline_buf: []Direct_Str_Sort_Item, keys_arr: [^]string, hs: [^]uintptr, mlen, mcap: int, allocator: runtime.Allocator,
+	$LEN_FIRST: bool, inline_buf: []Direct_Str_Sort_Item, keys_arr: [^]string, hs: [^]uintptr, mlen, mcap: int, allocator: runtime.Allocator,
 ) -> (items, heap_items: []Direct_Str_Sort_Item, err: runtime.Allocator_Error) #no_bounds_check {
 	if mlen <= len(inline_buf) {
 		items = inline_buf[:mlen]
@@ -387,12 +479,16 @@ direct_collect_sorted_str_slots :: #force_inline proc(
 		if !runtime.map_hash_is_valid(hs[slot]) {
 			continue
 		}
-		items[count] = {word = direct_key_word(keys_arr[slot], 0), slot = u64(slot)}
+		when LEN_FIRST {
+			items[count] = {word = direct_key_word_len_first(keys_arr[slot]), slot = u64(slot)}
+		} else {
+			items[count] = {word = direct_key_word(keys_arr[slot], 0), slot = u64(slot)}
+		}
 		count += 1
 	}
 	items = items[:count]
 	if count > 1 {
-		direct_sort_str_items(items, keys_arr, allocator)
+		direct_sort_str_items(LEN_FIRST, items, keys_arr, allocator)
 	}
 	return items, heap_items, nil
 }
@@ -564,11 +660,12 @@ direct_open_sorted_map :: #force_no_inline proc(
 		return {}, .None, aerr if aerr != nil else .Out_Of_Memory
 	}
 	dst := sorted_entries[old_len:need]
-	when KEY_ORDER == .Text {
+	when KEY_ORDER == .Text || KEY_ORDER == .Written || KEY_ORDER == .Length_First {
 		if mm.key_kind == .String {
+			LEN_FIRST :: KEY_ORDER != .Text
 			keys_arr := ([^]string)(ks)
 			inline_items: [256]Direct_Str_Sort_Item = ---
-			items, heap_items, cerr := direct_collect_sorted_str_slots(inline_items[:], keys_arr, hs, mlen, mcap, allocator)
+			items, heap_items, cerr := direct_collect_sorted_str_slots(LEN_FIRST, inline_items[:], keys_arr, hs, mlen, mcap, allocator)
 			if cerr != nil {
 				non_zero_resize(sorted_entries, old_len)
 				return {}, .None, cerr

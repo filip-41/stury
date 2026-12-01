@@ -492,6 +492,7 @@ dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, b
 
 // Invariant: caller guarantees >= 2 writable bytes at `p`.
 @(private = "file")
-dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool) -> ([^]u8, u32) #no_bounds_check {
+dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
+	_ = count
 	return json_open_container(p, is_obj, 0, empty)
 }

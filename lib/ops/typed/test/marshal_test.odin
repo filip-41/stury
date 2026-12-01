@@ -650,3 +650,275 @@ typed_number_reads_as_epoch_seconds :: proc(t: ^testing.T) {
 	for it in sink.items { written ||= it.kind == .String && it.text == "2013-03-21T20:04:00Z" }
 	testing.expect(t, written)
 }
+
+@(private = "file")
+mock_put_rare_raw_time :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Scalar) -> ([^]u8, bool) #no_bounds_check {
+	if s.kind == .Time {
+		if len(s.text) != 0 {
+			return p, false
+		}
+		p[0] = 'T'
+		n := spell.put_i64(p[1:], i64(s.raw))
+		return p[1 + n:], true
+	}
+	return mock_put_rare(p, s)
+}
+
+@(private = "file")
+mock_len_first_less :: proc "contextless" (a, b: ^Mock_Sort_Key) -> bool #no_bounds_check {
+	sa := a.text if a.is_text else string(a.dec_buf[:a.dec_len])
+	sb := b.text if b.is_text else string(b.dec_buf[:b.dec_len])
+	if len(sa) != len(sb) {
+		return len(sa) < len(sb)
+	}
+	return sa < sb
+}
+
+@(test)
+typed_direct_raw_time_and_len_first_map_sort :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+
+	// 1. `RAW_TIME = true` passes exact `_nsec` in `Direct_Scalar.raw` with empty `text`, skipping RFC 3339 formatting.
+	{
+		Ev :: struct {
+			t0, t1, t2: time.Time,
+		}
+		v := Ev{
+			t0 = {_nsec = 0},
+			t1 = {_nsec = -1234567890123456},
+			t2 = {_nsec = max(i64)},
+		}
+		w: Mock_Out
+		testing.expect(t, write.out_start(&w.out, alloc, {}, 0) == nil)
+		ref, err := typed.marshal_direct(
+			&v, Ev, "json", nil, &w,
+			MOCK_SLOP, .None, false, false, false, true,
+			mock_buf_state, mock_sync_cursor, mock_grow, mock_has_err,
+			mock_put_null, mock_put_bool, mock_put_i64, mock_put_f64, mock_put_rare_raw_time,
+			mock_put_str_inline, mock_put_str_sync,
+			mock_open, mock_close, mock_sep, mock_key_lead, mock_key_after,
+			mock_fast_key, mock_member_key,
+			mock_noop_prep, mock_noop_unprep, mock_noop_order,
+			mock_make_sort_key, mock_sort_key_less, mock_put_sort_key,
+			alloc,
+		)
+		testing.expect(t, ref == .None && err == nil)
+		got, ferr := write.out_finish(&w.out)
+		testing.expect(t, ferr == nil)
+		defer delete(got, alloc)
+		testing.expect_value(t, string(got), `{"t0":T0,"t1":T-1234567890123456,"t2":T9223372036854775807}`)
+	}
+
+	// Helper to extract the sequence of serialized keys from `{"k1":...,"k2":...}` output.
+	run_len_first :: proc(
+		$ORDER: typed.Key_Order, value: rawptr, T: typeid, a: runtime.Allocator,
+	) -> ([]u8, typed.Marshal_Refusal, tape.Error) {
+		w: Mock_Out
+		if oerr := write.out_start(&w.out, a, {}, 0); oerr != nil {
+			return nil, .None, oerr
+		}
+		ref, err := typed.marshal_direct(
+			value, T, "cbor", nil, &w,
+			MOCK_SLOP, ORDER, true, false, true,
+			mock_buf_state, mock_sync_cursor, mock_grow, mock_has_err,
+			mock_put_null, mock_put_bool, mock_put_i64, mock_put_f64, mock_put_rare,
+			mock_put_str_inline, mock_put_str_sync,
+			mock_open, mock_close, mock_sep, mock_key_lead, mock_key_after,
+			mock_fast_key, mock_member_key,
+			mock_noop_prep, mock_noop_unprep, mock_noop_order,
+			mock_make_sort_key, mock_len_first_less, mock_put_sort_key,
+			a,
+		)
+		if ref != .None || err != nil {
+			write.out_drop(&w.out)
+			return nil, ref, err
+		}
+		got, ferr := write.out_finish(&w.out)
+		if ferr != nil {
+			return nil, .None, .Out_Of_Memory
+		}
+		return got, .None, nil
+	}
+
+	make_key :: proc(ch: u8, n: int, tail_ch: u8, a: runtime.Allocator) -> string {
+		b := make([]u8, n, a)
+		for i in 0 ..< n {
+			b[i] = ch
+		}
+		if n > 0 {
+			b[n - 1] = tail_ch
+		}
+		return string(b)
+	}
+
+	// 2. Small map (introsort path): edge cases including "", len 1..8, embedded NUL, and len 254/255/256/300.
+	{
+		k254 := make_key('z', 254, 'z', alloc); defer delete(k254, alloc)
+		k255_a := make_key('a', 255, 'a', alloc); defer delete(k255_a, alloc)
+		k255_z := make_key('z', 255, 'z', alloc); defer delete(k255_z, alloc)
+		k256_a := make_key('a', 256, 'a', alloc); defer delete(k256_a, alloc)
+		k256_b := make_key('a', 256, 'b', alloc); defer delete(k256_b, alloc)
+		k300 := make_key('a', 300, '0', alloc); defer delete(k300, alloc)
+
+		expected := []string{
+			"",
+			"\x00",
+			"a",
+			"z",
+			"aa",
+			"1234567",
+			"123456\x00a",
+			"123456\x00b",
+			"1234567a",
+			"1234567b",
+			k254,
+			k255_a,
+			k255_z,
+			k256_a,
+			k256_b,
+			k300,
+		}
+
+		// Flat `map[string]i64`
+		m_i64 := make(map[string]i64, len(expected), alloc)
+		defer delete(m_i64)
+		for k, idx in expected {
+			m_i64[k] = i64(idx)
+		}
+		// Nested `map[string][]i64` (exercises `direct_open_sorted_map`)
+		m_nest := make(map[string][]i64, len(expected), alloc)
+		defer delete(m_nest)
+		vals := make([][1]i64, len(expected), alloc)
+		defer delete(vals, alloc)
+		for k, idx in expected {
+			vals[idx][0] = i64(idx)
+			m_nest[k] = vals[idx][:]
+		}
+
+		// Build expected output strings.
+		want_i64 := make([dynamic]u8, 0, 2048, alloc); defer delete(want_i64)
+		want_nest := make([dynamic]u8, 0, 2048, alloc); defer delete(want_nest)
+		append(&want_i64, '{')
+		append(&want_nest, '{')
+		for k, idx in expected {
+			if idx > 0 {
+				append(&want_i64, ',')
+				append(&want_nest, ',')
+			}
+			append(&want_i64, '"'); append(&want_i64, k); append(&want_i64, '"', ':')
+			append(&want_nest, '"'); append(&want_nest, k); append(&want_nest, '"', ':', '[')
+			ib: [24]u8 = ---
+			in_n := spell.put_i64(&ib[0], i64(idx))
+			append(&want_i64, ..ib[:in_n])
+			append(&want_nest, ..ib[:in_n])
+			append(&want_nest, ']')
+		}
+		append(&want_i64, '}')
+		append(&want_nest, '}')
+
+		got_w, r1, e1 := run_len_first(.Written, &m_i64, map[string]i64, alloc)
+		defer delete(got_w, alloc)
+		testing.expect(t, r1 == .None && e1 == nil && string(got_w) == string(want_i64[:]))
+
+		got_lf, r2, e2 := run_len_first(.Length_First, &m_i64, map[string]i64, alloc)
+		defer delete(got_lf, alloc)
+		testing.expect(t, r2 == .None && e2 == nil && string(got_lf) == string(want_i64[:]))
+
+		got_nw, r3, e3 := run_len_first(.Written, &m_nest, map[string][]i64, alloc)
+		defer delete(got_nw, alloc)
+		testing.expect(t, r3 == .None && e3 == nil && string(got_nw) == string(want_nest[:]))
+	}
+
+	// 3. Large map (>= 256 entries, LSD radix path) with shared 7/15-byte prefixes, embedded NULs, and len >= 255 keys!
+	{
+		owned_keys := make([dynamic]string, 0, 320, alloc)
+		defer {
+			for k in owned_keys { delete(k, alloc) }
+			delete(owned_keys)
+		}
+		m_big := make(map[string]i64, 320, alloc)
+		defer delete(m_big)
+
+		// 100 keys of length 20 sharing first 7 bytes "prefix_" + varying suffix
+		for i in 0 ..< 100 {
+			b := make([]u8, 20, alloc)
+			copy(b[:7], "prefix_")
+			copy(b[7:17], "0000000000")
+			b[17] = u8('0' + (i / 100) % 10)
+			b[18] = u8('0' + (i / 10) % 10)
+			b[19] = u8('0' + i % 10)
+			s := string(b)
+			append(&owned_keys, s)
+			m_big[s] = i64(i)
+		}
+		// 100 keys of length 10 sharing first 7 bytes "nul___\x00" (embedded NUL at byte 6!)
+		for i in 0 ..< 100 {
+			b := make([]u8, 10, alloc)
+			copy(b[:6], "nul___")
+			b[6] = 0
+			b[7] = u8('0' + (i / 100) % 10)
+			b[8] = u8('0' + (i / 10) % 10)
+			b[9] = u8('0' + i % 10)
+			s := string(b)
+			append(&owned_keys, s)
+			m_big[s] = i64(1000 + i)
+		}
+		// 60 short keys of lengths 1..4
+		for i in 0 ..< 60 {
+			b := make([]u8, 1 + (i % 4), alloc)
+			for j in 0 ..< len(b) {
+				b[j] = u8('a' + ((i + j * 7) % 26))
+			}
+			s := string(b)
+			append(&owned_keys, s)
+			m_big[s] = i64(2000 + i)
+		}
+		// 20 long keys of lengths 255..274 (testing `top_len >= 255` radix bucket!)
+		for i in 0 ..< 20 {
+			n := 255 + (i % 5)
+			b := make([]u8, n, alloc)
+			fill := u8('z' - (i % 5)) // reverse lex order vs length order!
+			for j in 0 ..< n { b[j] = fill }
+			b[n - 1] = u8('a' + i)
+			s := string(b)
+			append(&owned_keys, s)
+			m_big[s] = i64(3000 + i)
+		}
+
+		got_big, rb, eb := run_len_first(.Written, &m_big, map[string]i64, alloc)
+		defer delete(got_big, alloc)
+		testing.expect(t, rb == .None && eb == nil && len(got_big) > 2)
+
+		// Parse emitted key sequence and verify strict `(len(prev), prev) < (len(cur), cur)` order!
+		pos := 1 // skip '{'
+		count := 0
+		prev := ""
+		has_prev := false
+		for pos < len(got_big) - 1 {
+			testing.expect(t, got_big[pos] == '"')
+			pos += 1
+			kstart := pos
+			for pos < len(got_big) && got_big[pos] != '"' {
+				pos += 1
+			}
+			cur_key := string(got_big[kstart:pos])
+			pos += 1 // skip '"'
+			testing.expect(t, got_big[pos] == ':')
+			pos += 1
+			for pos < len(got_big) && got_big[pos] != ',' && got_big[pos] != '}' {
+				pos += 1
+			}
+			if pos < len(got_big) && got_big[pos] == ',' {
+				pos += 1
+			}
+			if has_prev {
+				in_order := len(prev) < len(cur_key) || (len(prev) == len(cur_key) && prev < cur_key)
+				testing.expectf(t, in_order, "out of CBOR len-first order at #%d: prev(len=%d) vs cur(len=%d)", count, len(prev), len(cur_key))
+			}
+			prev, has_prev = cur_key, true
+			count += 1
+		}
+		testing.expect_value(t, count, len(m_big))
+	}
+}

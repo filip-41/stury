@@ -594,3 +594,172 @@ tag_number_round_trips :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, len(got) == 2 && got[0] == 24 && got[1] == 7)
 }
+
+@(test)
+compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	Val_Count :: struct {
+		calls: int,
+	}
+	counting_validate :: proc(data: rawptr, src: []u8, a: runtime.Allocator) -> tape.Error {
+		(^Val_Count)(data).calls += 1
+		return mb_validate(nil, src, a)
+	}
+
+	// 1. Leaf-only splice inside nested indefinite & definite containers skips redundant `spec.validate`,
+	//    preserves base tags on untouched/replaced leaves, and maintains exact `splice_document` parity.
+	{
+		src := make([dynamic]u8, 0, 128, alloc)
+		defer delete(src)
+		append(&src, MB_MAP_INDEF)
+		_ = mb_put_str(&src, "arr")
+		append(&src, MB_ARR, 4)
+		_ = mb_put_i64(&src, 10)
+		append(&src, MB_TAG, 7)
+		_ = mb_put_i64(&src, 20)
+		_ = mb_put_str(&src, "keep")
+		_ = mb_put_i64(&src, 40)
+		_ = mb_put_str(&src, "z")
+		_ = mb_put_i64(&src, 99)
+		append(&src, MB_BREAK)
+
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("arr"), tape.Index(1)}, edit.val_int(200))
+		_, e2 := edit.set_path(&ov, {tape.Name("z")}, edit.val_string("updated"))
+		testing.expect(t, e1 == nil && e2 == nil)
+
+		vc := Val_Count{}
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		spec.validate = counting_validate
+		spec.data = &vc
+
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, vc.calls, 0)
+		testing.expect_value(t, len(res.splices), 2)
+		testing.expect(t, res.splices[0].subtree_only && !res.splices[0].full_rewalk)
+		testing.expect(t, res.splices[1].subtree_only && !res.splices[1].full_rewalk)
+
+		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
+		testing.expect(t, sperr == nil)
+		defer tape.destroy_document(&spliced)
+		fresh, ferr := mb_build(res.bytes, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		docs_semantically_equal(t, &spliced, &fresh, "leaf splice nested indef+def")
+
+		// Non-zero `opts.budget` MUST still invoke `spec.validate`.
+		res_b, cerr_b := edit.commit_binary(&ov, &spec, {budget = {depth = 16}}, alloc)
+		testing.expect(t, cerr_b == nil)
+		edit.destroy_commit_result(&res_b)
+		testing.expect_value(t, vc.calls, 1)
+
+		// `.Raw` leaf replacement MUST still invoke `spec.validate`.
+		ov_raw: edit.Overlay
+		testing.expect(t, edit.init(&ov_raw, &doc, alloc) == nil)
+		defer edit.destroy(&ov_raw)
+		raw_int := make([dynamic]u8, 0, 16, alloc)
+		defer delete(raw_int)
+		_ = mb_put_i64(&raw_int, 777)
+		_, er := edit.set_path(&ov_raw, {tape.Name("z")}, edit.val_raw(string(raw_int[:])))
+		testing.expect(t, er == nil)
+		res_r, cerr_r := edit.commit_binary(&ov_raw, &spec, {}, alloc)
+		testing.expect(t, cerr_r == nil)
+		edit.destroy_commit_result(&res_r)
+		testing.expect_value(t, vc.calls, 2)
+	}
+
+	// 2. Contiguous untouched array-run coalescing (structural insert/delete & non-contiguous reorder).
+	{
+		src := make([dynamic]u8, 0, 128, alloc)
+		defer delete(src)
+		append(&src, MB_ARR, 8)
+		for i in 0 ..< 8 {
+			_ = mb_put_i64(&src, i64(i * 10))
+		}
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.del_element(&ov, rh, 3) == nil)
+		_, _ = edit.insert_element(&ov, rh, 5, edit.val_int(999))
+		_, _ = edit.set_element(&ov, rh, 1, edit.val_int(111))
+
+		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+		res, cerr := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+
+		rebuilt, rerr := mb_build(res.bytes, alloc)
+		testing.expect(t, rerr == nil)
+		defer tape.destroy_document(&rebuilt)
+		want := [8]i64{0, 111, 20, 40, 999, 50, 60, 70}
+		for wv, idx in want {
+			en, p := tape.element(tape.Reader{doc = &rebuilt}, tape.ROOT, idx)
+			testing.expect(t, p == .Found)
+			num, nok := tape.node_number(&rebuilt, en)
+			testing.expect(t, nok && i64(num.bits) == wv)
+		}
+
+		// Reorder breaks contiguous runs cleanly.
+		testing.expect(t, edit.reorder(&ov, rh, {7, 6, 5, 4, 2, 1, 0, 8}) == nil)
+		res2, cerr2 := edit.commit_binary(&ov, &spec, {}, alloc)
+		testing.expect(t, cerr2 == nil)
+		defer edit.destroy_commit_result(&res2)
+		rebuilt2, rerr2 := mb_build(res2.bytes, alloc)
+		testing.expect(t, rerr2 == nil)
+		defer tape.destroy_document(&rebuilt2)
+		want2 := [8]i64{70, 60, 50, 40, 20, 111, 0, 999}
+		for wv, idx in want2 {
+			en, p := tape.element(tape.Reader{doc = &rebuilt2}, tape.ROOT, idx)
+			testing.expect(t, p == .Found)
+			num, nok := tape.node_number(&rebuilt2, en)
+			testing.expect(t, nok && i64(num.bits) == wv)
+		}
+	}
+
+	// 3. Leaf-only splice OOM sweep (0 leaks / bad frees).
+	{
+		src := make([dynamic]u8, 0, 64, alloc)
+		defer delete(src)
+		append(&src, MB_MAP, 3)
+		_ = mb_put_str(&src, "a")
+		_ = mb_put_i64(&src, 1)
+		_ = mb_put_str(&src, "b")
+		_ = mb_put_i64(&src, 2)
+		_ = mb_put_str(&src, "c")
+		_ = mb_put_i64(&src, 3)
+		doc, derr := mb_build(src[:], alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		sw := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+			d := (^tape.Document)(data)
+			ov: edit.Overlay
+			if edit.init(&ov, d, a) != nil { return }
+			defer edit.destroy(&ov)
+			if _, e := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(10)); e != nil { return }
+			if _, e := edit.set_path(&ov, {tape.Name("c")}, edit.val_string("hi")); e != nil { return }
+			spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
+			res, cerr := edit.commit_binary(&ov, &spec, {}, a)
+			if cerr == nil {
+				edit.destroy_commit_result(&res)
+			}
+		}, &doc, limit = 600)
+		testing.expectf(t, sw.bad == 0, "binary leaf-splice OOM sweep leaked/bad-freed %d runs (first_bad=%d)", sw.bad, sw.first_bad)
+		testing.expect(t, sw.refused > 0)
+	}
+}
