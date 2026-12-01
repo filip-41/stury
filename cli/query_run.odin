@@ -54,12 +54,12 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 
 	exe_dir, exe_owned := "", false
 	home_dir, home_owned := "", false
-	if hd, hok := os.lookup_env("HOME", alloc); hok {
-		home_dir, home_owned = hd, true
-	} else if up, uok := os.lookup_env("USERPROFILE", alloc); uok {
-		home_dir, home_owned = up, true
-	}
 	if filter_needs_module_dirs(o, filter_text) {
+		if hd, hok := os.lookup_env("HOME", alloc); hok {
+			home_dir, home_owned = hd, true
+		} else if up, uok := os.lookup_env("USERPROFILE", alloc); uok {
+			home_dir, home_owned = up, true
+		}
 		if ed, ed_err := os.get_executable_directory(alloc); ed_err == nil { exe_dir, exe_owned = ed, true }
 		if origin_dir == "" {
 			if cd, cd_err := os.get_working_directory(alloc); cd_err == nil { origin_dir, origin_owned = cd, true }
@@ -177,7 +177,9 @@ run_query :: proc(
 	stdout_w, stderr_w: io.Writer,
 	base_runner: ^tape.Runner,
 	alloc: runtime.Allocator,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
+	fast_exit := rctx_fast_exit(rctx)
 	to_e, to_ok := engine.entry_of_spec(o.to_spec)
 	cfg := Render_Config{
 		raw          = o.raw,
@@ -209,10 +211,10 @@ run_query :: proc(
 		if !cok { fmt.wprintln(stderr_w, "Failed to set $JQ_COLORS") }
 		cfg.colors, cfg.colors_owned = c, co
 	}
-	defer render_config_destroy(&cfg, alloc)
+	defer if !fast_exit { render_config_destroy(&cfg, alloc) }
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, cfg.color)
+	out_stream_init(&osink, stdout_w, o.unbuffered, cfg.color, rctx_wrote_ptr(rctx))
 
 	jq_prog: ^jq.Program
 	jq_plan: jq.Plan
@@ -257,7 +259,7 @@ run_query :: proc(
 			return EXIT_USAGE
 		}
 	}
-	defer {
+	defer if !fast_exit {
 		shared_query_destroy(sh)
 		if o.jsonpath { jsonpath.destroy_program(jp_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
 	}
@@ -269,7 +271,7 @@ run_query :: proc(
 		if !sc_ok { return EXIT_USAGE }
 		sh.xml_schema_desc = xml_sc.description
 	}
-	defer schema.destroy(xml_sc)
+	defer if !fast_exit { schema.destroy(xml_sc) }
 
 	if !o.jsonpath && len(o.with_sources) > 0 {
 		if acode := load_shared_aux(sh, o, plan_ptr, stderr_w, alloc); acode != EXIT_OK { return acode }
@@ -278,11 +280,11 @@ run_query :: proc(
 	worker, wok := new_query_worker(sh, sh.locked_alloc, true)
 	if !wok { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
 	sh.serial_worker = worker
-	defer free_query_worker(worker)
+	defer if !fast_exit { free_query_worker(worker) }
 
 	pin: Plan_Pin_State
 	if !plan_pin_init(&pin, o, stderr_w, alloc) { return EXIT_USAGE }
-	defer plan_pin_destroy(&pin)
+	defer if !fast_exit { plan_pin_destroy(&pin) }
 
 	qw: Quarantine_Writer
 	if !o.jsonpath && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) { return EXIT_USAGE }
@@ -294,7 +296,7 @@ run_query :: proc(
 	parallel_min_bytes := parallel_min_bytes_of(o)
 	lazy_pool: host.Pool
 	has_lazy_pool := false
-	defer if has_lazy_pool { host.pool_destroy(&lazy_pool) }
+	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
 	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = &osink}
 
@@ -328,7 +330,7 @@ run_query :: proc(
 		}
 
 		// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
-		if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc); handled {
+		if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
 			return pcode
 		}
 	}
@@ -342,17 +344,19 @@ run_query :: proc(
 		b := v.data
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
-		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
+		size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
+		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
+		skip_release := fast_exit && fidx == len(paths) - 1
 
 		res, pin_code := exec_query_on_bytes(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)
 		if pin_code != EXIT_OK {
-			input_view_release(&v)
+			if !skip_release { input_view_release(&v) }
 			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else pin_code, false)
 		}
 		if res.bad_records > 0 && o.skip_bad { had_bad = true }
 		if res.err != .None && res.err != .Stopped {
 			fcode := handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
-			input_view_release(&v)
+			if !skip_release { input_view_release(&v) }
 			if res.err == .Halted {
 				return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, fcode == EXIT_OK && !has_open_err)
 			}
@@ -360,7 +364,7 @@ run_query :: proc(
 			if o.jsonpath || !o.skip_bad {
 				return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else fcode, false)
 			}
-		} else {
+		} else if !skip_release {
 			input_view_release(&v)
 		}
 		if osink.failed { return report_out_stream_error(&osink, stderr_w) }

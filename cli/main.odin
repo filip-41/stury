@@ -7,8 +7,37 @@ import "core:os"
 import "stury:engine"
 import "stury:host"
 
+@(private)
+Run_Ctx :: struct {
+	fast_exit:    bool,
+	stdout_wrote: bool,
+}
+
+@(private)
+rctx_fast_exit :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> bool {
+	return rctx != nil && rctx.fast_exit
+}
+
+@(private)
+rctx_wrote_ptr :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> ^bool {
+	return &rctx.stdout_wrote if rctx != nil else nil
+}
+
+@(private)
+auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
+	if opts_threads > 0 || input_bytes <= 0 || input_bytes >= 24 << 20 {
+		return opts_threads
+	}
+	cores := os.get_processor_core_count()
+	if cores <= 2 {
+		return opts_threads
+	}
+	want := int(input_bytes / (1 << 20)) + 3
+	return clamp(want, 2, cores)
+}
+
 @(private = "file")
-check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer) -> int {
+check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_flag: ^bool = nil) -> int {
 	if !ok {
 		return report_stdout_error(stderr_w, .Short_Write)
 	}
@@ -19,35 +48,38 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer) -> int {
 			}
 		}
 	}
+	if wrote_flag != nil {
+		wrote_flag^ = true
+	}
 	return EXIT_OK
 }
 
 @(private = "file")
-should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> bool {
+should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
 	if opts.threads == 1 {
-		return false
+		return false, 0
 	}
 	if opts.threads > 1 || len(opts.files) > 1 {
-		return true
+		return true, 0
 	}
 	if len(opts.files) == 1 && opts.files[0] != "-" {
 		fi, err := os.stat(opts.files[0], alloc)
 		if err != nil {
-			return false
+			return false, 0
 		}
 		sz := fi.size
 		is_reg := fi.type == .Regular
 		os.file_info_delete(fi, alloc)
-		if !is_reg { return false }
+		if !is_reg { return false, 0 }
 		if opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check) {
 			_, fr := detect_file_spec(opts, opts.files[0])
 			if fr == .Lines || fr == .Seq {
-				return sz >= 128 << 10
+				return sz >= 128 << 10, sz
 			}
 		}
-		return sz >= 4 << 20
+		return sz >= 4 << 20, sz
 	}
-	return false
+	return false, 0
 }
 
 @(private = "file")
@@ -57,22 +89,26 @@ run_with_options :: proc(
 	stdout_w, stderr_w: io.Writer,
 	stdout_is_tty, stdin_is_tty: bool,
 	alloc: runtime.Allocator,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
+	wrote_ptr := rctx_wrote_ptr(rctx)
 	if opts.show_help {
 		if opts.command == .Run && len(opts.files) == 0 && opts.filter == nil && stdout_w.data == rawptr(os.stdout) {
-			_ = write_help(stdout_w, opts.command, false)
+			if write_help(stdout_w, opts.command, false) && wrote_ptr != nil {
+				wrote_ptr^ = true
+			}
 			return EXIT_OK
 		}
-		return check_stdout_write(write_help(stdout_w, opts.command, false), stdout_w, stderr_w)
+		return check_stdout_write(write_help(stdout_w, opts.command, false), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version {
-		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w)
+		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_build_config {
 		buf: [256]u8
 		s := fmt.bprintf(buf[:], "%s\n", BUILD_CONFIG)
 		_, werr := io.write_string(stdout_w, s)
-		return check_stdout_write(werr == .None, stdout_w, stderr_w)
+		return check_stdout_write(werr == .None, stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.command == .Run && opts.filter == nil && !opts.from_file && stdin_is_tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Run, true)
@@ -96,29 +132,32 @@ run_with_options :: proc(
 		}
 	}
 
+	fast_exit := rctx_fast_exit(rctx)
 	pool: host.Pool
 	pool_ready := false
-	if opts.command != .Run && should_init_verb_pool(opts, alloc) {
-		pool_ready = host.pool_init(&pool, opts.threads) == nil
+	if opts.command != .Run {
+		if use_pool, size_hint := should_init_verb_pool(opts, alloc); use_pool {
+			pool_ready = host.pool_init(&pool, auto_pool_workers(opts.threads, size_hint)) == nil
+		}
 	}
-	defer if pool_ready {
+	defer if pool_ready && !fast_exit {
 		host.pool_destroy(&pool)
 	}
 	runner := &pool.runner if pool_ready else nil
 
 	switch opts.command {
 	case .Check:
-		return run_check(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_check(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Fmt:
-		return run_fmt(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_fmt(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Edit:
-		return run_edit(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_edit(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
-		return run_diff(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_diff(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Schema:
-		return run_schema(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_schema(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Run:
-		return run_query(opts, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_query(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	}
 	return EXIT_USAGE
 }
@@ -148,10 +187,8 @@ run_process :: proc() -> int {
 	stdout_w := os.to_writer(os.stdout)
 	stderr_w := os.to_writer(os.stderr)
 	opts, perr := parse_args(cli_args, alloc)
-	defer options_destroy(&opts)
 	if perr != "" {
 		fmt.wprintf(stderr_w, "stury: %s\n", perr)
-		delete(perr, alloc)
 		_ = os.flush(os.stderr)
 		return EXIT_USAGE
 	}
@@ -160,11 +197,10 @@ run_process :: proc() -> int {
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
 	stdin_tty := os.is_tty(os.stdin) if (need_stdin_tty && stdout_tty) else false
-	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_tty, alloc)
-	if check_closed && code != EXIT_USAGE {
-		if fi, serr := os.fstat(os.stdout, alloc); serr == nil {
-			os.file_info_delete(fi, alloc)
-		} else {
+	rctx := Run_Ctx{fast_exit = true}
+	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_tty, alloc, &rctx)
+	if check_closed && !rctx.stdout_wrote && code != EXIT_USAGE {
+		if _, serr := os.fstat(os.stdout, alloc); serr != nil {
 			code = report_stdout_os_error(stderr_w, serr)
 		}
 	}

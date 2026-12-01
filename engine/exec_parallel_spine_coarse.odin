@@ -111,6 +111,253 @@ spine_scan_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src
 	return
 }
 
+@(private)
+Spine_Lex_State :: enum u8 {
+	Out,
+	Quoted,
+	Line,
+	Block,
+}
+
+@(private)
+Spine_Jsonc_Summary :: struct {
+	end_state: Spine_Lex_State,
+	depth:     int,
+	low:       int,
+}
+
+@(private = "file")
+skip_line_comment_end :: #force_inline proc "contextless" (src: []u8, from: int) -> (next: int, ended: bool) #no_bounds_check {
+	n := len(src)
+	for p := from; p < n; p += 64 {
+		rem := min(64, n - p)
+		valid := ~u64(0) if rem == 64 else (u64(1) << uint(rem)) - 1
+		b := kernel.load_block(src, p)
+		m := kernel.pack(kernel.either(kernel.eq(b, '\n'), kernel.eq(b, '\r'))) & valid
+		if m != 0 {
+			return p + int(intrinsics.count_trailing_zeros(m)) + 1, true
+		}
+	}
+	return n, false
+}
+
+@(private = "file")
+skip_block_comment_end :: #force_inline proc "contextless" (src: []u8, from: int) -> (next: int, ended: bool) #no_bounds_check {
+	n := len(src)
+	for p := from; p < n; {
+		rel := kernel.index_byte(src[p:], '*')
+		if rel < 0 {
+			return n, false
+		}
+		at := p + rel
+		if at + 1 < n && src[at + 1] == '/' {
+			return at + 2, true
+		}
+		p = at + 1
+	}
+	return n, false
+}
+
+@(private)
+spine_jsonc_scan_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary #no_bounds_check {
+	n := len(src)
+	state := entry
+	depth, low := 0, 0
+	pos := 0
+	for pos < n {
+		switch state {
+		case .Line:
+			ended: bool
+			pos, ended = skip_line_comment_end(src, pos)
+			if ended {
+				state = .Out
+			}
+		case .Block:
+			ended: bool
+			pos, ended = skip_block_comment_end(src, pos)
+			if ended {
+				state = .Out
+			}
+		case .Out, .Quoted:
+			odd := u64(0)
+			parity := ~u64(0) if state == .Quoted else u64(0)
+			for pos < n {
+				rem := min(64, n - pos)
+				valid := ~u64(0) if rem == 64 else (u64(1) << uint(rem)) - 1
+				b := kernel.load_block(src, pos)
+				m := kernel.pack_n([4]kernel.Block{
+					kernel.eq(b, '\\'),
+					kernel.eq(b, '"'),
+					kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')),
+					kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}')),
+				})
+				slashes := kernel.pack(kernel.eq(b, '/')) & valid
+				esc := kernel.escaped(m[0] & valid, &odd)
+				q := (m[1] & valid) &~ esc
+				in_q := (kernel.prefix_xor(T, q) if q != 0 else 0) ~ parity
+				unquoted_slash := slashes & (~in_q & valid)
+				if unquoted_slash == 0 {
+					opens := m[2] & valid
+					closes := m[3] & valid
+					for ev := (opens | closes) & (~in_q & valid); ev != 0; ev &= ev - 1 {
+						bit := ev & (~ev + 1)
+						depth += 1 if (opens & bit) != 0 else -1
+						low = min(low, depth)
+					}
+					parity = ~u64(0) if ((in_q >> uint(rem - 1)) & 1) != 0 else 0
+					pos += rem
+					continue
+				}
+				first_sl := int(intrinsics.count_trailing_zeros(unquoted_slash))
+				before_mask := (u64(1) << uint(first_sl)) - 1
+				opens := m[2] & before_mask
+				closes := m[3] & before_mask
+				for ev := (opens | closes) & (~in_q & before_mask); ev != 0; ev &= ev - 1 {
+					bit := ev & (~ev + 1)
+					depth += 1 if (opens & bit) != 0 else -1
+					low = min(low, depth)
+				}
+				sl_pos := pos + first_sl
+				if sl_pos + 1 < n {
+					if src[sl_pos + 1] == '/' {
+						pos = sl_pos + 2
+						state = .Line
+						parity = 0
+						break
+					} else if src[sl_pos + 1] == '*' {
+						pos = sl_pos + 2
+						state = .Block
+						parity = 0
+						break
+					}
+				}
+				pos = sl_pos + 1
+				parity, odd = 0, 0
+			}
+			if state == .Out || state == .Quoted {
+				state = .Quoted if parity != 0 else .Out
+			}
+		}
+	}
+	return {end_state = state, depth = depth, low = low}
+}
+
+@(private)
+spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (first_comma: int, trailing_commas: u64) #no_bounds_check {
+	first_comma = -1
+	n := len(src)
+	if n == 0 || entry_depth < 0 {
+		return
+	}
+	state := entry
+	depth := entry_depth
+	pos := 0
+	for pos < n {
+		switch state {
+		case .Line:
+			ended: bool
+			pos, ended = skip_line_comment_end(src, pos)
+			if ended {
+				state = .Out
+			}
+		case .Block:
+			ended: bool
+			pos, ended = skip_block_comment_end(src, pos)
+			if ended {
+				state = .Out
+			}
+		case .Out, .Quoted:
+			odd := u64(0)
+			parity := ~u64(0) if state == .Quoted else u64(0)
+			for pos < n {
+				rem := min(64, n - pos)
+				valid := ~u64(0) if rem == 64 else (u64(1) << uint(rem)) - 1
+				b := kernel.load_block(src, pos)
+				m := kernel.pack_n([4]kernel.Block{
+					kernel.eq(b, '\\'),
+					kernel.eq(b, '"'),
+					kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')),
+					kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}')),
+				})
+				slashes := kernel.pack(kernel.eq(b, '/')) & valid
+				commas := kernel.pack(kernel.eq(b, ',')) & valid
+				esc := kernel.escaped(m[0] & valid, &odd)
+				q := (m[1] & valid) &~ esc
+				in_q := (kernel.prefix_xor(T, q) if q != 0 else 0) ~ parity
+				unquoted_slash := slashes & (~in_q & valid)
+				if unquoted_slash == 0 {
+					opens := m[2] & valid
+					closes := m[3] & valid
+					for ev := (opens | closes | commas) & (~in_q & valid); ev != 0; ev &= ev - 1 {
+						idx := int(intrinsics.count_trailing_zeros(ev))
+						bit := u64(1) << uint(idx)
+						if (opens & bit) != 0 {
+							depth += 1
+						} else if (closes & bit) != 0 {
+							depth -= 1
+							if depth < 0 {
+								return
+							}
+						} else if depth == 0 {
+							if first_comma < 0 {
+								first_comma = pos + idx
+							} else {
+								trailing_commas += 1
+							}
+						}
+					}
+					parity = ~u64(0) if ((in_q >> uint(rem - 1)) & 1) != 0 else 0
+					pos += rem
+					continue
+				}
+				first_sl := int(intrinsics.count_trailing_zeros(unquoted_slash))
+				before_mask := (u64(1) << uint(first_sl)) - 1
+				opens := m[2] & before_mask
+				closes := m[3] & before_mask
+				c_before := commas & before_mask
+				for ev := (opens | closes | c_before) & (~in_q & before_mask); ev != 0; ev &= ev - 1 {
+					idx := int(intrinsics.count_trailing_zeros(ev))
+					bit := u64(1) << uint(idx)
+					if (opens & bit) != 0 {
+						depth += 1
+					} else if (closes & bit) != 0 {
+						depth -= 1
+						if depth < 0 {
+							return
+						}
+					} else if depth == 0 {
+						if first_comma < 0 {
+							first_comma = pos + idx
+						} else {
+							trailing_commas += 1
+						}
+					}
+				}
+				sl_pos := pos + first_sl
+				if sl_pos + 1 < n {
+					if src[sl_pos + 1] == '/' {
+						pos = sl_pos + 2
+						state = .Line
+						parity = 0
+						break
+					} else if src[sl_pos + 1] == '*' {
+						pos = sl_pos + 2
+						state = .Block
+						parity = 0
+						break
+					}
+				}
+				pos = sl_pos + 1
+				parity, odd = 0, 0
+			}
+			if state == .Out || state == .Quoted {
+				state = .Quoted if parity != 0 else .Out
+			}
+		}
+	}
+	return
+}
+
 @(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
 spine_quote_run_base :: #force_no_inline proc "contextless" (src: []u8) -> Spine_Quotes {
 	return spine_quote_run_impl(kernel.Tier(0), src)
@@ -119,6 +366,16 @@ spine_quote_run_base :: #force_no_inline proc "contextless" (src: []u8) -> Spine
 @(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
 spine_scan_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry_quoted: bool, entry_depth: int) -> (int, u64) {
 	return spine_scan_commas_impl(kernel.Tier(0), src, entry_quoted, entry_depth)
+}
+
+@(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
+spine_jsonc_scan_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
+	return spine_jsonc_scan_impl(kernel.Tier(0), src, entry)
+}
+
+@(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
+spine_jsonc_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
+	return spine_jsonc_commas_impl(kernel.Tier(0), src, entry, entry_depth)
 }
 
 @(private = "file")
@@ -142,10 +399,32 @@ spine_scan_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: [
 }
 
 @(private = "file")
+spine_jsonc_scan :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
+	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+		if tier == .V3 {
+			return spine_jsonc_scan_v3(src, entry)
+		}
+	}
+	return spine_jsonc_scan_base(src, entry)
+}
+
+@(private = "file")
+spine_jsonc_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
+	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+		if tier == .V3 {
+			return spine_jsonc_commas_v3(src, entry, entry_depth)
+		}
+	}
+	return spine_jsonc_commas_base(src, entry, entry_depth)
+}
+
+@(private = "file")
 Spine_Quote_Chunk :: struct {
 	lo, hi:          int,
 	q:               Spine_Quotes,
+	js:              Spine_Jsonc_Summary,
 	entry_quoted:    bool,
+	entry_state:     Spine_Lex_State,
 	entry_depth:     int,
 	comma_rel:       int,
 	trailing_commas: u64,
@@ -186,14 +465,78 @@ find_spine_close :: proc "contextless" (sub: []u8, start_depth: int, start_quote
 	return -1, false
 }
 
-// Coarse 3-wave Hint 1 execution for strict JSON arrays.
+@(private = "file")
+find_spine_close_jsonc :: proc "contextless" (sub: []u8, start_depth: int, start_state: Spine_Lex_State) -> (rel: int, is_arr_close: bool) #no_bounds_check {
+	depth := start_depth
+	state := start_state
+	esc := false
+	n := len(sub)
+	for i := 0; i < n; {
+		switch state {
+		case .Line:
+			if sub[i] == '\n' || sub[i] == '\r' {
+				state = .Out
+			}
+			i += 1
+		case .Block:
+			if sub[i] == '*' && i + 1 < n && sub[i + 1] == '/' {
+				state = .Out
+				i += 2
+			} else {
+				i += 1
+			}
+		case .Quoted:
+			b := sub[i]
+			if esc {
+				esc = false
+			} else if b == '\\' {
+				esc = true
+			} else if b == '"' {
+				state = .Out
+			}
+			i += 1
+		case .Out:
+			switch sub[i] {
+			case '"':
+				state = .Quoted
+				i += 1
+			case '/':
+				if i + 1 < n && sub[i + 1] == '/' {
+					state = .Line
+					i += 2
+				} else if i + 1 < n && sub[i + 1] == '*' {
+					state = .Block
+					i += 2
+				} else {
+					i += 1
+				}
+			case '[', '{':
+				depth += 1
+				i += 1
+			case ']', '}':
+				depth -= 1
+				if depth < 0 {
+					return i, sub[i] == ']'
+				}
+				i += 1
+			case:
+				i += 1
+			}
+		}
+	}
+	return -1, false
+}
+
+// Coarse 3-wave Hint 1 execution for strict JSON and JSONC arrays.
 @(private)
 exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> (res: Exec_Result, handled: bool) {
-	if dec.entry.id != .Json || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
+	is_jsonc := dec.entry.id == .Jsonc
+	if (dec.entry.id != .Json && !is_jsonc) || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
 		return {}, false
 	}
+	jspec := json.Spec.Jsonc if is_jsonc else json.Spec.Json
 	sp := &plan.hints.split
-	at, _, sok := json.spine(src, .Json, {dups = opts.read.dups, budget = opts.read.budget})
+	at, _, sok := json.spine(src, jspec, {dups = opts.read.dups, budget = opts.read.budget})
 	if !sok || int(at) + 1 >= len(src) {
 		return {}, false
 	}
@@ -231,8 +574,20 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	qnc, lo := 0, 0
 	for k in 0 ..< want {
 		hi := n_inner if k == want - 1 else max(lo, n_inner * (k + 1) / want)
-		for hi < n_inner && hi > lo && inner[hi - 1] == '\\' {
-			hi += 1
+		if k < want - 1 && hi < n_inner && hi > lo {
+			if is_jsonc {
+				if nl := kernel.index_byte(inner[hi:min(hi + 4096, n_inner)], '\n'); nl >= 0 {
+					hi += nl + 1
+				} else {
+					for hi < n_inner && hi > lo && (inner[hi - 1] == '\\' || inner[hi - 1] == '/' || inner[hi - 1] == '*') {
+						hi += 1
+					}
+				}
+			} else {
+				for hi < n_inner && hi > lo && inner[hi - 1] == '\\' {
+					hi += 1
+				}
+			}
 		}
 		if hi > lo {
 			qchunks[qnc] = {lo = lo, hi = hi}
@@ -250,37 +605,67 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	tier := kernel.tier()
 
 	Quote_Job :: struct {
-		inner:  []u8,
-		chunks: []Spine_Quote_Chunk,
-		tier:   kernel.Tier,
+		inner:    []u8,
+		chunks:   []Spine_Quote_Chunk,
+		tier:     kernel.Tier,
+		is_jsonc: bool,
 	}
-	qjob := Quote_Job{inner = inner, chunks = qchunks[:qnc], tier = tier}
+	qjob := Quote_Job{inner = inner, chunks = qchunks[:qnc], tier = tier, is_jsonc = is_jsonc}
 	tape.fan_each(opts.runner, qnc, proc(arg: rawptr, k: int) {
 		j := (^Quote_Job)(arg)
 		c := &j.chunks[k]
-		c.q = spine_quote_run(j.tier, j.inner[c.lo:c.hi])
+		if j.is_jsonc {
+			c.js = spine_jsonc_scan(j.tier, j.inner[c.lo:c.hi], .Out)
+		} else {
+			c.q = spine_quote_run(j.tier, j.inner[c.lo:c.hi])
+		}
 	}, &qjob)
 
-	quoted, depth, close_chunk := false, 0, -1
-	for k in 0 ..< qnc {
-		c := &qchunks[k]
-		c.entry_quoted, c.entry_depth = quoted, depth
-		g := 1 if quoted else 0
-		if depth + c.q.low[g] < 0 {
-			close_chunk = k
-			break
+	close_chunk := -1
+	if is_jsonc {
+		state := Spine_Lex_State.Out
+		depth := 0
+		for k in 0 ..< qnc {
+			c := &qchunks[k]
+			c.entry_state, c.entry_depth = state, depth
+			if state != .Out {
+				c.js = spine_jsonc_scan(tier, inner[c.lo:c.hi], state)
+			}
+			if depth + c.js.low < 0 {
+				close_chunk = k
+				break
+			}
+			depth += c.js.depth
+			state = c.js.end_state
 		}
-		depth += c.q.depth[g]
-		quoted = quoted != c.q.quoted
-		if k < qnc - 1 && c.q.odd {
-			return {}, false
+	} else {
+		quoted, depth := false, 0
+		for k in 0 ..< qnc {
+			c := &qchunks[k]
+			c.entry_quoted, c.entry_depth = quoted, depth
+			g := 1 if quoted else 0
+			if depth + c.q.low[g] < 0 {
+				close_chunk = k
+				break
+			}
+			depth += c.q.depth[g]
+			quoted = quoted != c.q.quoted
+			if k < qnc - 1 && c.q.odd {
+				return {}, false
+			}
 		}
 	}
 	if close_chunk < 0 {
 		return {}, false
 	}
 	cc := qchunks[close_chunk]
-	close_rel, is_arr_close := find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_quoted)
+	close_rel: int
+	is_arr_close: bool
+	if is_jsonc {
+		close_rel, is_arr_close = find_spine_close_jsonc(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state)
+	} else {
+		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_quoted)
+	}
 	if close_rel < 0 || !is_arr_close {
 		return {}, false
 	}
@@ -301,10 +686,10 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	copy(shell[at + 2:], src[abs_close + 1:])
 
 	v_opts := json.Options{dups = opts.read.dups, runner = opts.runner}
-	if json.validate(shell, .Json, v_opts) != nil {
+	if json.validate(shell, jspec, v_opts) != nil {
 		return {}, false
 	}
-	if ans, ferr := json.find(shell, sp.prefix, .Json, {stop_early = true}, v_opts, opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array || ans.lo != at {
+	if ans, ferr := json.find(shell, sp.prefix, jspec, {stop_early = true}, v_opts, opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array || ans.lo != at {
 		return {}, false
 	}
 
@@ -314,8 +699,9 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		close_chunk:     int,
 		close_inner_off: int,
 		tier:            kernel.Tier,
+		is_jsonc:        bool,
 	}
-	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_chunk = close_chunk, close_inner_off = close_inner_off, tier = tier}
+	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_chunk = close_chunk, close_inner_off = close_inner_off, tier = tier, is_jsonc = is_jsonc}
 	tape.fan_each(opts.runner, close_chunk + 1, proc(arg: rawptr, k: int) {
 		j := (^Comma_Job)(arg)
 		c := &j.chunks[k]
@@ -324,7 +710,11 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			c.comma_rel, c.trailing_commas = -1, 0
 			return
 		}
-		c.comma_rel, c.trailing_commas = spine_scan_commas(j.tier, j.inner[c.lo:hi], c.entry_quoted, c.entry_depth)
+		if j.is_jsonc {
+			c.comma_rel, c.trailing_commas = spine_jsonc_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth)
+		} else {
+			c.comma_rel, c.trailing_commas = spine_scan_commas(j.tier, j.inner[c.lo:hi], c.entry_quoted, c.entry_depth)
+		}
 	}, &cjob)
 
 	stack_parts: [tape.MAX_RECORD_CHUNKS + 1]Spine_Part
@@ -391,6 +781,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		dec:             ^Decision,
 		sp:              ^query.Per_Element_Split,
 		src:             []u8,
+		jspec:           json.Spec,
 		dem:             ^tape.Demand,
 		clear_partial:   bool,
 		opts:            ^Exec_Options,
@@ -408,6 +799,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		dec             = dec,
 		sp              = sp,
 		src             = src,
+		jspec           = jspec,
 		dem             = &dem,
 		clear_partial   = !use_partial,
 		opts            = opts,
@@ -487,7 +879,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			}
 		}
 
-		lr, open_ok := open_spine_part_records(j.src, p.lo, p.hi, is_last, j.opts.read.dups, lalloc)
+		lr, open_ok := open_spine_part_records(j.src, p.lo, p.hi, is_last, j.jspec, j.opts.read.dups, lalloc)
 		if !open_ok {
 			slot.read_err_fallback = true
 			return
@@ -578,7 +970,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 				}
 			}
 		}
-		if !spine_part_ended_cleanly(j.src, &lr, p.hi, is_last, slot.records) {
+		if !spine_part_ended_cleanly(j.src, &lr, p.hi, is_last, slot.records, j.jspec) {
 			slot.read_err_fallback = true
 			if slot.read_err == nil {
 				slot.read_err = lr.err

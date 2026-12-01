@@ -77,6 +77,7 @@ check_lines_parallel :: proc(
 	stderr_w: io.Writer,
 	runner: ^tape.Runner,
 	alloc: runtime.Allocator,
+	skip_release := false,
 ) -> (code: int, handled: bool) {
 	if runner == nil || runner.threads <= 0 || len(src) < CHECK_PARALLEL_MIN_BYTES {
 		return EXIT_OK, false
@@ -105,7 +106,7 @@ check_lines_parallel :: proc(
 		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
 		s.err_sb = strings.builder_make(lalloc)
 	}
-	defer {
+	defer if !skip_release {
 		for &s in slots {
 			bytes.buffer_destroy(&s.out_buf)
 			strings.builder_destroy(&s.err_sb)
@@ -245,10 +246,12 @@ check_one_file :: proc(
 	lazy_pool: ^host.Pool,
 	has_lazy_pool: ^bool,
 	alloc: runtime.Allocator,
+	single_file := false,
+	skip_release := false,
 ) -> (code: int, open_err: bool) {
 	v, rok := read_input_view(p, stdin_override, stderr_w, alloc)
 	if !rok { return EXIT_OK, true }
-	defer input_view_release(&v)
+	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 
 	disp := "<stdin>" if p == "-" else p
@@ -256,7 +259,7 @@ check_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && !e.tabular && e.id == .Json && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && !o.unbuffered && !qw.active {
-		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o)
+		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
 	}
 	ro := read_opts_of(o, sp, cur_runner)
 
@@ -266,7 +269,7 @@ check_one_file :: proc(
 	}
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
 		if e.id == .Json && fr == .Lines && !qw.active && !o.unbuffered && cur_runner != nil && cur_runner.threads > 0 {
-			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc); handled {
+			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, skip_release); handled {
 				return pcode, false
 			}
 		}
@@ -316,14 +319,15 @@ check_one_file :: proc(
 	return EXIT_OK, false
 }
 
-run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
+run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
+	fast_exit := rctx_fast_exit(rctx)
 	sc: ^schema.Compiled
 	if o.schema_file != "" {
 		ok: bool
 		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc)
 		if !ok { return EXIT_USAGE }
 	}
-	defer schema.destroy(sc)
+	defer if !fast_exit { schema.destroy(sc) }
 
 	qw: Quarantine_Writer
 	if o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) {
@@ -333,16 +337,16 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 
 	lazy_pool: host.Pool
 	has_lazy_pool := false
-	defer if has_lazy_pool { host.pool_destroy(&lazy_pool) }
+	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false)
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 	fb := [1]string{"-"}
 	paths := o.files[:] if len(o.files) > 0 else fb[:]
 	has_open_err, worst := false, EXIT_OK
 
-	for p in paths {
-		code, oerr := check_one_file(o, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, alloc)
+	for p, pidx in paths {
+		code, oerr := check_one_file(o, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, alloc, len(paths) == 1, fast_exit && pidx == len(paths) - 1)
 		if oerr { has_open_err = true; continue }
 		worst = max(worst, code)
 		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }

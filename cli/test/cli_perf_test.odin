@@ -347,3 +347,107 @@ cli_review_regressions_b1_b3_b4_b6_b7 :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_pin.stdout, r_norm.stdout)
 	}
 }
+
+@(test)
+cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	min_bytes := max(int(engine.SPINE_PARALLEL_FROM), 140 * 1024)
+
+	// 1. Multi-line JSONC with `//` and multi-line `/* */` comments containing quotes/brackets/commas,
+	//    strings containing `//` and `/* */`, and trailing commas in objects and the outer array.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "// top header \"not a string\" ]}\n{\n  /* block\n     comment with ], }, \" and , */\n  \"logs\": [\n")
+		for i := 0; strings.builder_len(sb) < min_bytes || i < 400; i += 1 {
+			if i % 7 == 0 {
+				strings.write_string(&sb, "    // line comment with \", ], }, /*, ,\n")
+			} else if i % 11 == 0 {
+				strings.write_string(&sb, "    /* multi-line block\n       * star, \"quote\", [1,2], // nested\n       */\n")
+			}
+			fmt.sbprintf(
+				&sb,
+				"    {{\"id\":\"req-%06d\",\"url\":\"https://example.com/*not-comment*/?a=1//b\",\"n\":%d,}},\n",
+				i,
+				i,
+			)
+		}
+		strings.write_string(&sb, "    /* trailing comment after last comma */\n  ],\n}\n")
+		doc := strings.to_string(sb)
+
+		for pair in ([?][2]string{
+			{"-c", `.logs[].id`},
+			{"-r", `.logs[].url`},
+			{"-c", `[.logs[].id]`},
+			{"-c", `[.logs[].id] | length`},
+		}) {
+			r1 := invoke_str({"--threads", "1", "--from", "jsonc", pair[0], pair[1]}, doc)
+			defer run_out_destroy(&r1)
+			testing.expectf(t, r1.code == 0, "jsonc t=1 %s failed: %s", pair[1], r1.stderr)
+
+			r4 := invoke_str({"--threads", "4", "--from", "jsonc", pair[0], pair[1]}, doc)
+			defer run_out_destroy(&r4)
+			testing.expectf(t, r4.code == 0, "jsonc t=4 %s failed: %s", pair[1], r4.stderr)
+			testing.expectf(t, r4.stdout == r1.stdout, "jsonc parity mismatch on %s", pair[1])
+		}
+	}
+
+	// 2. Single-line minified JSONC with `/* */` comments and long strings crossing chunk boundaries.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `{"logs":[`)
+		for i := 0; strings.builder_len(sb) < min_bytes || i < 300; i += 1 {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			if i % 5 == 0 {
+				strings.write_string(&sb, `/* c "],}" */`)
+			}
+			fmt.sbprintf(&sb, `{{"id":%d,"pad":"http://host/%d/*x*/_0123456789abcdef",}}`, i, i)
+		}
+		strings.write_string(&sb, `,{"id":99999,"pad":"`)
+		for _ in 0 ..< 4096 {
+			strings.write_byte(&sb, 'z')
+		}
+		strings.write_string(&sb, `",},/*end*/]}`)
+		doc := strings.to_string(sb)
+
+		r1 := invoke_str({"--threads", "1", "--from", "jsonc", "-c", `.logs[].id`}, doc)
+		defer run_out_destroy(&r1)
+		r4 := invoke_str({"--threads", "4", "--from", "jsonc", "-c", `.logs[].id`}, doc)
+		defer run_out_destroy(&r4)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r4.code, 0)
+		testing.expect_value(t, r4.stdout, r1.stdout)
+	}
+
+	// 3. Invalid JSONC (double comma, unclosed block comment, stray slash) fails cleanly under `--threads 4`.
+	{
+		make_bad_jsonc :: proc(tail: string, min_b: int) -> string {
+			sb := strings.builder_make()
+			strings.write_string(&sb, "{\"logs\":[\n")
+			for i := 0; strings.builder_len(sb) < min_b; i += 1 {
+				fmt.sbprintf(&sb, "  {{\"id\":%d,\"msg\":\"pad_%d_0123456789abcdef\"}},\n", i, i)
+			}
+			strings.write_string(&sb, tail)
+			return strings.to_string(sb)
+		}
+
+		for tail in ([?]string{
+			"  ,\n]}\n",
+			"  /* unclosed comment\n]}\n",
+			"  / stray\n]}\n",
+		}) {
+			bad := make_bad_jsonc(tail, min_bytes)
+			defer delete(bad)
+			r1 := invoke_str({"--threads", "1", "--from", "jsonc", "-c", `.logs[].id`}, bad)
+			defer run_out_destroy(&r1)
+			r4 := invoke_str({"--threads", "4", "--from", "jsonc", "-c", `.logs[].id`}, bad)
+			defer run_out_destroy(&r4)
+			testing.expect_value(t, r1.code, 5)
+			testing.expect_value(t, r4.code, 5)
+		}
+	}
+}

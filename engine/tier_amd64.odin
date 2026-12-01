@@ -16,4 +16,14 @@ when !kernel.NO_SIMD {
 	spine_scan_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry_quoted: bool, entry_depth: int) -> (int, u64) {
 		return spine_scan_commas_impl(.V3, src, entry_quoted, entry_depth)
 	}
+
+	@(private, enable_target_feature = kernel.FEATURES[.V3])
+	spine_jsonc_scan_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
+		return spine_jsonc_scan_impl(.V3, src, entry)
+	}
+
+	@(private, enable_target_feature = kernel.FEATURES[.V3])
+	spine_jsonc_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
+		return spine_jsonc_commas_impl(.V3, src, entry, entry_depth)
+	}
 }

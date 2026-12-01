@@ -59,10 +59,11 @@ fmt_one_file :: proc(
 	stderr_w: io.Writer,
 	runner: ^tape.Runner,
 	alloc: runtime.Allocator,
+	skip_release := false,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place)
 	if !rok { return EXIT_OK, true, false }
-	defer input_view_release(&v)
+	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 
 	disp := "<stdin>" if p == "-" else p
@@ -196,24 +197,25 @@ fmt_one_file :: proc(
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
 
-run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
+run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if !preflight_in_place(o, true, stderr_w, alloc) { return EXIT_USAGE }
+	fast_exit := rctx_fast_exit(rctx)
 	sc: ^schema.Compiled
 	if o.schema_file != "" {
 		ok: bool
 		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc)
 		if !ok { return EXIT_USAGE }
 	}
-	defer schema.destroy(sc)
+	defer if !fast_exit { schema.destroy(sc) }
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false)
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 	fb := [1]string{"-"}
 	paths := o.files[:] if len(o.files) > 0 else fb[:]
 	has_open_err, worst := false, EXIT_OK
 
-	for p in paths {
-		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, &osink, stderr_w, runner, alloc)
+	for p, pidx in paths {
+		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, &osink, stderr_w, runner, alloc, fast_exit && pidx == len(paths) - 1)
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if oerr { has_open_err = true; continue }
 		worst = max(worst, code)
@@ -429,10 +431,11 @@ edit_one_file :: proc(
 	runner: ^tape.Runner,
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
+	skip_release := false,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place)
 	if !rok { return EXIT_OK, true, false, false }
-	defer input_view_release(&v)
+	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 
 	disp := "<stdin>" if p == "-" else p
@@ -440,7 +443,7 @@ edit_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	ro := read_opts_of(o, sp, runner)
 	edited: []u8
-	defer delete(edited, alloc)
+	defer if !skip_release { delete(edited, alloc) }
 
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
 		spans := make([dynamic]Edit_Span, alloc)
@@ -513,21 +516,22 @@ edit_one_file :: proc(
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 
-run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
+run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if !preflight_in_place(o, false, stderr_w, alloc) { return EXIT_USAGE }
 	if o.filter == nil && !o.from_file {
 		fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
 		return EXIT_USAGE
 	}
+	fast_exit := rctx_fast_exit(rctx)
 	prog, cok, ccode := compile_jq_cmd(o, stderr_w, alloc)
 	if !cok { return ccode }
-	defer jq.destroy_program(prog)
+	defer if !fast_exit { jq.destroy_program(prog) }
 
 	plan := jq.analyze(prog, {slurp = o.slurp, raw_input = o.raw_input}, alloc)
-	defer jq.destroy_plan(&plan)
+	defer if !fast_exit { jq.destroy_plan(&plan) }
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false)
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 	cfg := Render_Config{compact = o.compact, indent = o.indent, tab = o.tab, sort_keys = o.sort_keys, ascii = o.ascii, colors = DEFAULT_COLORS}
 	sh, serr := shared_query_init_jq(o, &cfg, prog, &plan, &osink, stderr_w, alloc)
 	if serr != "" {
@@ -535,22 +539,22 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		delete(serr, alloc)
 		return EXIT_USAGE
 	}
-	defer shared_query_destroy(sh)
+	defer if !fast_exit { shared_query_destroy(sh) }
 
 	worker, wok := new_query_worker(sh, alloc, true)
 	if !wok {
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME
 	}
-	defer free_query_worker(worker)
+	defer if !fast_exit { free_query_worker(worker) }
 
 	fb := [1]string{"-"}
 	paths := o.files[:] if len(o.files) > 0 else fb[:]
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
 
-	for p in paths {
-		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc)
+	for p, pidx in paths {
+		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if oerr { has_open_err = true; continue }

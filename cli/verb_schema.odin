@@ -60,17 +60,18 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 	return {doc = bdoc}, true
 }
 
-run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
+run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
+	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false)
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 
 	two_named := o.old_schema != "" && o.new_schema != ""
 	schema_two := (o.schema_file != "" || o.schema_flag_set) && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
 		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc)
 		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc)
-		defer schema.destroy(sa)
-		defer schema.destroy(sb)
+		defer if !fast_exit { schema.destroy(sa) }
+		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
 		code := report_schema_compare(o, sa.description, sb.description, &osink, stderr_w, alloc)
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
@@ -79,11 +80,11 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if (o.schema_file != "" || o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
 		sp_file := o.schema_file if o.schema_file != "" else o.old_schema if o.old_schema != "" else o.new_schema
 		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc)
-		defer schema.destroy(sc)
+		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
 		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc)
 		if !rok { return EXIT_USAGE }
-		defer input_view_release(&v)
+		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
 		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
 		sp, _ := detect_file_spec(o, o.files[0])
@@ -92,15 +93,15 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 		}
 		seen, scode := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc)
-		defer engine.destroy_schema_description(&seen)
+		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)
 		if cerr != nil { return EXIT_RUNTIME }
-		defer schema.comparison_destroy(&cmp)
+		defer if !fast_exit { schema.comparison_destroy(&cmp) }
 
 		drifted := false
 		sb := strings.builder_make(alloc)
-		defer strings.builder_destroy(&sb)
+		defer if !fast_exit { strings.builder_destroy(&sb) }
 		for ch in cmp.changes {
 			if ch.keyword == "properties" && ch.old == nil && ch.effect != .Unknown {
 				drifted = true
@@ -126,10 +127,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if o.diff_shape {
 		if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: --shape requires two files"); return EXIT_USAGE }
 		da, code_a := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc)
-		defer engine.destroy_schema_description(&da)
+		defer if !fast_exit { engine.destroy_schema_description(&da) }
 		if code_a != EXIT_OK { return code_a }
 		db, code_b := infer_one_desc(o, o.files[1], stdin_override, runner, stderr_w, alloc)
-		defer engine.destroy_schema_description(&db)
+		defer if !fast_exit { engine.destroy_schema_description(&db) }
 		if code_b != EXIT_OK { return code_b }
 		code := report_schema_compare(o, &da, &db, &osink, stderr_w, alloc)
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
@@ -140,26 +141,26 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc)
 	if !ok_a { return EXIT_USAGE }
-	defer input_view_release(&va)
+	defer if !fast_exit { input_view_release(&va) }
 	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc)
 	if !ok_b { return EXIT_USAGE }
-	defer input_view_release(&vb)
+	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 
 	sp_a, fr_a := detect_file_spec(o, o.files[0])
 	sp_b, fr_b := detect_file_spec(o, o.files[1])
 	da, build_a := build_diff_document(o, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(o, sp_a, runner), stderr_w, alloc)
 	if !build_a { return EXIT_RUNTIME }
-	defer diff_doc_destroy(&da)
+	defer if !fast_exit { diff_doc_destroy(&da) }
 	db, build_b := build_diff_document(o, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(o, sp_b, runner), stderr_w, alloc)
 	if !build_b { return EXIT_RUNTIME }
-	defer diff_doc_destroy(&db)
+	defer if !fast_exit { diff_doc_destroy(&db) }
 
 	dopts := engine.Diff_Options{arrays = o.diff_arrays, keys = o.diff_keys[:], facts = o.diff_facts, max_depth = int(o.budget.depth)}
 	if o.diff_patch {
 		patch, perr := engine.diff_to_patch(&da.doc, &db.doc, dopts, alloc)
 		if perr != nil { return EXIT_RUNTIME }
-		defer engine.destroy_diff_patch(&patch)
+		defer if !fast_exit { engine.destroy_diff_patch(&patch) }
 		if patch.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
 		if !print_rfc6902_patch(&osink, &patch, alloc) || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 		return EXIT_FALSY if len(patch.ops) > 0 else EXIT_OK
@@ -167,7 +168,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	res, derr := engine.diff_documents(&da.doc, &db.doc, dopts, alloc)
 	if derr != nil { return EXIT_RUNTIME }
-	defer engine.destroy_diff_result(&res)
+	defer if !fast_exit { engine.destroy_diff_result(&res) }
 	if res.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
 	if len(res.unused_keys) > 0 {
 		idx := res.unused_keys[0]
@@ -440,27 +441,28 @@ emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, js
 	return true, out_stream_bytes_nl(osink, ft)
 }
 
-run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator) -> int {
+run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
+	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false)
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 	switch o.schema_verb {
 	case .None:
 		fmt.wprintln(stderr_w, "stury: schema takes infer, sample, odin, check, or diff")
 		return EXIT_USAGE
 	case .Check:
-		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
-		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc)
+		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Infer:
 		inf := schema.Inferred{ranges = o.ranges}
-		defer schema.inferred_destroy(&inf)
+		defer if !fast_exit { schema.inferred_destroy(&inf) }
 		fb := [1]string{"-"}
 		for p in (o.files[:] if len(o.files) > 0 else fb[:]) {
 			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc); code != EXIT_OK { return code }
 		}
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
-		defer engine.destroy_schema_description(&desc)
+		defer if !fast_exit { engine.destroy_schema_description(&desc) }
 		jopts := engine.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 		sdoc, werr := schema.write_schema(&desc, alloc)
 		if werr.kind != .None {
@@ -468,7 +470,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			schema.error_destroy(&werr)
 			return EXIT_RUNTIME
 		}
-		defer tape.destroy_document(&sdoc)
+		defer if !fast_exit { tape.destroy_document(&sdoc) }
 		fok, iok := emit_schema_doc(&osink, &sdoc, o, jopts, i8(jopts.indent), alloc)
 		if !fok { fmt.wprintln(stderr_w, "stury: error formatting inferred schema"); return EXIT_RUNTIME }
 		return report_stdout_error(stderr_w, osink.io_err) if (!iok || !out_stream_flush(&osink)) else EXIT_OK
@@ -480,7 +482,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		}
 		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc)
 		if !ok { return EXIT_USAGE }
-		defer schema.destroy(sc)
+		defer if !fast_exit { schema.destroy(sc) }
 
 		if o.schema_verb == .Sample {
 			SOut :: struct { osink: ^Out_Stream, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator }

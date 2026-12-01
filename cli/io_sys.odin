@@ -33,16 +33,18 @@ Out_Stream :: struct {
 	failed:        bool,
 	reported:      bool,
 	io_err:        io.Error,
+	wrote_flag:    ^bool,
 	file_label:    string,
 	color_label:   bool,
 	open_line:     bool,
 }
 
-out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color_label := false) {
+out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color_label := false, wrote_flag: ^bool = nil) {
 	s^ = {
 		w           = w,
 		no_io_flush = (w.data == rawptr(os.stdout) || w.data == rawptr(os.stderr)),
 		unbuffered  = unbuffered,
+		wrote_flag  = wrote_flag,
 		color_label = color_label,
 	}
 }
@@ -61,6 +63,9 @@ out_stream_flush :: proc(s: ^Out_Stream) -> bool {
 		if err != .None {
 			s.failed, s.io_err = true, err
 			return false
+		}
+		if s.wrote_flag != nil {
+			s.wrote_flag^ = true
 		}
 		left = left[wrote:]
 	}
@@ -99,6 +104,9 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 			if err != .None {
 				s.failed, s.io_err = true, err
 				return false
+			}
+			if s.wrote_flag != nil {
+				s.wrote_flag^ = true
 			}
 			rem = rem[wrote:]
 			continue

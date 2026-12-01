@@ -397,10 +397,10 @@ exec_query_on_bytes :: proc(
 // ---- Multi-File & Pool Helpers ----
 
 @(private)
-ensure_lazy_pool :: proc(base_runner: ^tape.Runner, lazy: ^host.Pool, has_lazy: ^bool, o: ^Options) -> ^tape.Runner {
+ensure_lazy_pool :: proc(base_runner: ^tape.Runner, lazy: ^host.Pool, has_lazy: ^bool, o: ^Options, input_bytes := i64(0)) -> ^tape.Runner {
 	if base_runner != nil { return base_runner }
 	if !has_lazy^ {
-		if host.pool_init(lazy, o.threads) != nil { return nil }
+		if host.pool_init(lazy, auto_pool_workers(o.threads, input_bytes)) != nil { return nil }
 		has_lazy^ = true
 	}
 	return &lazy.runner
@@ -477,6 +477,7 @@ try_run_files_parallel :: proc(
 	parallel_allowed: bool,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
+	fast_exit := false,
 ) -> (code: int, handled: bool) {
 	same_spec := len(paths) > 1
 	if same_spec {
@@ -507,7 +508,7 @@ try_run_files_parallel :: proc(
 		delete(finputs, alloc)
 		return EXIT_OK, false
 	}
-	defer {
+	defer if !fast_exit {
 		for i in 0 ..< len(fviews) { input_view_release(&fviews[i]) }
 		delete(fviews, alloc)
 		delete(finputs, alloc)

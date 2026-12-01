@@ -489,7 +489,8 @@ run_jq_each_files :: proc(
 			b := v.data
 			disp := "<stdin>" if p == "-" else p
 			sp, fr := detect_file_spec(o, p)
-			cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
+			size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
+			cur_runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
 			bad_ctx: Quarantine_Bad_Ctx
 			res, pcode := exec_query_on_bytes(o, cfg, plan, sh, worker, osink, emit, qw, cur_runner, b, disp, sp, fr, 0, 1, &bad_ctx, pin, stderr_w, alloc)
 			if pcode != EXIT_OK {

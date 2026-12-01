@@ -98,7 +98,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	}
 
 	can_par_each := can_parallel_eval(opts.workers.init != nil, opts.eval_each_ctx, true, opts.eval_ctx_thread_safe)
-	if dec.entry.id == .Json && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
+	if (dec.entry.id == .Json || dec.entry.id == .Jsonc) && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
 	   opts.max_bytes == 0 && len(src) >= max(SPINE_PARALLEL_FROM, 4096) && can_par_each {
 		if cres, handled := exec_spine_coarse_parallel(plan, dec, src, opts); handled {
 			return cres
@@ -378,10 +378,11 @@ open_spine_part_records :: proc(
 	src: []u8,
 	lo, hi: int,
 	is_last: bool,
+	spec: json.Spec,
 	dups: tape.Duplicates,
 	alloc: runtime.Allocator,
 ) -> (lr: json.Records, ok: bool) {
-	lr = json.records_open(SPINE_PRIME_ARRAY[:], .Elements, .Json, {dups = dups})
+	lr = json.records_open(SPINE_PRIME_ARRAY[:], .Elements, spec, {dups = dups})
 	if lr.err != nil {
 		tape.destroy_records(&lr)
 		return {}, false
@@ -404,10 +405,50 @@ open_spine_part_records :: proc(
 	return lr, true
 }
 
+@(private = "file")
+skip_jsonc_ws_comments :: proc "contextless" (src: []u8, pos, hi: int) -> bool #no_bounds_check {
+	p := pos
+	for p < hi {
+		switch src[p] {
+		case ' ', '\t', '\r', '\n':
+			p += 1
+		case '/':
+			if p + 1 >= hi {
+				return false
+			}
+			if src[p + 1] == '/' {
+				p += 2
+				for p < hi && src[p] != '\n' && src[p] != '\r' {
+					p += 1
+				}
+			} else if src[p + 1] == '*' {
+				p += 2
+				closed := false
+				for p + 1 < hi {
+					if src[p] == '*' && src[p + 1] == '/' {
+						p += 2
+						closed = true
+						break
+					}
+					p += 1
+				}
+				if !closed {
+					return false
+				}
+			} else {
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
 @(private)
-spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi: int, is_last: bool, records: u64) -> bool #no_bounds_check {
+spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi: int, is_last: bool, records: u64, spec: json.Spec) -> bool #no_bounds_check {
 	if records == 0 {
-		return false
+		return is_last && spec == .Jsonc && lr.err == nil
 	}
 	if is_last {
 		return lr.err == nil
@@ -418,6 +459,9 @@ spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi
 	}
 	if lr.pos > u64(hi) {
 		return false
+	}
+	if spec == .Jsonc {
+		return skip_jsonc_ws_comments(src, int(lr.pos), hi)
 	}
 	base := raw_data(src)
 	return kernel.skip_ws(base[lr.pos:], base[hi:]) == base[hi:]
