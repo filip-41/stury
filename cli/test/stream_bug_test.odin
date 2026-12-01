@@ -30,13 +30,27 @@ byte_stream_raw_line_compaction_integrity :: proc(t: ^testing.T) {
 	alpha := "abcdefghijklmnopqrstuvwxyz0123456789"
 	for i in 0 ..< 2400 {
 		line := fmt.aprintf("line-%04d-payload-%08x-%s", i, u32(i * 2654435761), alpha[:(i % len(alpha)) + 1])
-		append(&expected, line)
-		strings.write_string(&payload, line)
 		if i == 2399 {
 			// Final line intentionally omits trailing newline.
+			append(&expected, line)
+			strings.write_string(&payload, line)
 		} else if i % 7 == 0 {
-			strings.write_string(&payload, "\r\n")
+			when ODIN_OS == .Windows {
+				append(&expected, line)
+			} else {
+				with_cr := strings.concatenate({line, "\r"})
+				delete(line)
+				append(&expected, with_cr)
+			}
+			strings.write_string(&payload, expected[len(expected) - 1])
+			when ODIN_OS == .Windows {
+				strings.write_string(&payload, "\r\n")
+			} else {
+				strings.write_byte(&payload, '\n')
+			}
 		} else {
+			append(&expected, line)
+			strings.write_string(&payload, line)
 			strings.write_byte(&payload, '\n')
 		}
 	}
@@ -70,7 +84,7 @@ byte_stream_raw_line_compaction_integrity :: proc(t: ^testing.T) {
 	r := invoke({"-R", "-r", ".", path})
 	defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 0)
-	lines_out := strings.split_lines(strings.trim_right(r.stdout, "\n"))
+	lines_out := strings.split(strings.trim_right(r.stdout, "\n"), "\n")
 	defer delete(lines_out)
 	testing.expect_value(t, len(lines_out), len(expected))
 	if len(lines_out) == len(expected) {

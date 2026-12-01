@@ -1,6 +1,7 @@
 #+build windows
 package cli
 
+import "base:runtime"
 import "core:os"
 import "core:sys/windows"
 
@@ -30,4 +31,18 @@ unmap_readonly_file :: proc(data: []u8, handle: rawptr) {
 	if handle != nil {
 		_ = windows.CloseHandle(windows.HANDLE(handle))
 	}
+}
+
+@(private)
+open_input_path :: proc(path: string, _: runtime.Allocator) -> (^os.File, os.Error) {
+	return os.open(path)
+}
+
+@(private)
+write_stdout_direct :: proc(_: []u8) -> (bool, os.Error) {
+	return false, nil
+}
+
+format_os_error :: proc(err: os.Error) -> string {
+	return os.error_string(err)
 }

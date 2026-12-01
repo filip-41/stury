@@ -44,11 +44,22 @@ Preloaded_Pos :: struct {
 }
 
 @(private)
+Deferred_Err :: struct {
+	key: Order_Key,
+	msg: string,
+}
+
+@(private)
 Merge_State :: struct {
 	total_emitted: u64,
 	has_last:      bool,
 	last_key:      Order_Key,
 	last_falsy:    bool,
+	has_last_rec:  bool,
+	last_rec_key:  Order_Key,
+	last_rec_hi:   u64,
+	last_was_err:  bool,
+	deferred_errs: [dynamic]Deferred_Err,
 	has_err:       bool,
 	err_key:       Order_Key,
 	err_kind:      engine.Exec_Error,
@@ -67,12 +78,16 @@ Direct_Tab_Sink :: struct {
 @(private)
 Quarantine_Bad_Ctx :: struct {
 	qw:          ^Quarantine_Writer,
+	osink:       ^Out_Stream,
 	display:     string,
 	src:         []u8,
 	sp:          engine.Spec,
+	fr:          engine.Framing,
 	ignoring:    bool,
 	skip_active: bool,
 	bad_cnt:     i64,
+	scan_off:    u64,
+	rec_seen:    i64,
 	stderr_w:    io.Writer,
 	alloc:       runtime.Allocator,
 }
@@ -103,10 +118,12 @@ Shared_Query_State :: struct {
 	zones:             Zone_Cache,
 	needs_overlay:     bool,
 	need_record_index: bool,
+	serial_flags:      jq.Serial_Flags,
 	where_mode:        bool,
 	collect_each:      bool,
 	budget:            tape.Budget,
 	osink:             ^Out_Stream,
+	each_join_label:   string,
 	serial_worker:     ^Query_Worker,
 	direct_tab:        Direct_Tab_Sink,
 	direct_tab_bytes:  u64,
@@ -120,38 +137,53 @@ Shared_Query_State :: struct {
 	free_workers:      [dynamic]^Query_Worker,
 	merge_lock:        sync.Mutex,
 	merge:             Merge_State,
+	had_any_err:       i32,
 	xml_schema_desc:   ^engine.Schema_Description,
 }
 
 @(private)
 Hook_Ctx :: struct {
-	o:               ^Options,
-	paths:           []string,
-	stdin_override:  Maybe([]u8),
-	file_idx:        int,
-	file_path:       string,
-	line_number:     i64,
-	raw_lines:       bool,
-	raw_stream:      Byte_Stream,
-	stream_open:     bool,
-	file_buf:        []u8,
-	file_view:       Input_View,
-	cur_spec:        engine.Spec,
-	cur_framing:     engine.Framing,
-	cur_tabular:     bool,
-	dsv_header:      []u8,
-	recs_open:       bool,
-	rec_loop:        Rec_Loop,
-	single_done:     bool,
-	has_open_err:    bool,
-	stream_prog:     ^jq.Program,
-	stream_heap:     ^query.Heap,
-	stream_events:   [dynamic]query.Value,
-	stream_idx:      int,
-	runner:          ^tape.Runner,
-	xml_schema_desc: ^engine.Schema_Description,
-	stderr_w:        io.Writer,
-	alloc:           runtime.Allocator,
+	o:                  ^Options,
+	paths:              []string,
+	stdin_override:     Maybe([]u8),
+	file_idx:           int,
+	file_path:          string,
+	line_number:        i64,
+	raw_lines:          bool,
+	raw_stream:         Byte_Stream,
+	stream_open:        bool,
+	pending_raw:        [dynamic]u8,
+	pending_raw_file:   string,
+	pending_raw_line:   i64,
+	pipe_json:          bool,
+	pipe_lines_prev:    i64,
+	pipe_buf:           [dynamic]u8,
+	json_streamer:      Json_Streamer,
+	json_streamer_open: bool,
+	osink:              ^Out_Stream,
+	file_buf:           []u8,
+	file_view:          Input_View,
+	file_last_nl:       int,
+	file_scan_pos:      u64,
+	file_scan_nl:       i64,
+	cur_spec:           engine.Spec,
+	cur_framing:        engine.Framing,
+	cur_tabular:        bool,
+	dsv_header:         []u8,
+	recs_open:          bool,
+	rec_loop:           Rec_Loop,
+	single_done:        bool,
+	has_open_err:       bool,
+	bad_cnt:            i64,
+	qw:                 ^Quarantine_Writer,
+	stream_prog:        ^jq.Program,
+	stream_heap:        ^query.Heap,
+	stream_events:      [dynamic]query.Value,
+	stream_idx:         int,
+	runner:             ^tape.Runner,
+	xml_schema_desc:    ^engine.Schema_Description,
+	stderr_w:           io.Writer,
+	alloc:              runtime.Allocator,
 }
 
 @(private)
@@ -190,16 +222,26 @@ Query_Worker :: struct {
 	scratch:        [dynamic]u8,
 	render_scratch: Render_Scratch,
 	where_sb:       strings.Builder,
-	tw:           ^engine.Dsv_Writer,
-	tw_alloc:     runtime.Allocator,
-	rtw:          ^Render_Table_Writer,
-	file_name:    string,
-	err_msg:      string,
+	tw:              ^engine.Dsv_Writer,
+	tw_alloc:        runtime.Allocator,
+	pipe_tab_header: [dynamic]string,
+	pipe_tab_headed: bool,
+	pipe_tab_dirty:  bool,
+	rtw:             ^Render_Table_Writer,
+	file_name:      string,
+	cur_src:        []u8,
+	cur_src_last_nl: int,
+	line_scan_pos:  u64,
+	line_scan_nl:   i64,
+	err_msg:        string,
 	halt_msg:     string,
 	has_halt:     bool,
 	halt_code:    int,
 	last_falsy:   bool,
 	out_count:    u64,
+	has_ok_rec:   bool,
+	max_ok_key:   Order_Key,
+	has_pipe_line: bool,
 	nul_err:      bool,
 	is_exclusive: bool,
 	alloc:        runtime.Allocator,
@@ -363,6 +405,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	}
 	sh.needs_overlay = plan.main.facts || to_needs_overlay
 	sh.need_record_index = .Position in plan.serial
+	sh.serial_flags = plan.serial
 	sh.collect_each = plan.hints.split.kind == .Collect
 	if !o.raw && !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq && !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status && !o.skip_bad && o.budget == {} {
 		sh.fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
@@ -411,12 +454,20 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 			}
 			pv.doc, pv.has_doc = doc, true
 		case .Raw_File, .Slurp_File:
-			data, rerr := os.read_entire_file_from_path(vs.raw, alloc)
-			if rerr != nil {
+			f_var, ferr_var := open_input_path(vs.raw, alloc)
+			if ferr_var != nil {
 				sh.vars[i] = pv
 				shared_query_destroy(sh)
 				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
-				return nil, fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, os.error_string(rerr), allocator = alloc)
+				return nil, fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, format_os_error(ferr_var), allocator = alloc)
+			}
+			data, rok_var := read_open_file_heap(f_var, vs.raw, 0, io.Writer{}, alloc)
+			os.close(f_var)
+			if !rok_var {
+				sh.vars[i] = pv
+				shared_query_destroy(sh)
+				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
+				return nil, fmt.aprintf("%s %s %s: Could not read %s", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
 			}
 			pv.raw_text, pv.raw_owned = string(data), true
 			if vs.kind == .Slurp_File {
@@ -491,6 +542,8 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	delete(sh.pos, a)
 	for e in sh.env_entries { delete(e, a) }
 	delete(sh.env_entries, a)
+	for de in sh.merge.deferred_errs { delete(de.msg, sh.locked_alloc) }
+	delete(sh.merge.deferred_errs)
 	if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
 	if sh.merge.halt_msg != "" { delete(sh.merge.halt_msg, sh.locked_alloc) }
 	free(sh.each_prog, a)
@@ -589,7 +642,14 @@ build_globals_from_shared :: proc(h: ^query.Heap, prog: ^jq.Program, sh: ^Shared
 	need_any_var := false
 	for name, idx in prog.globals {
 		if !global_needed(sh.used_globals, idx) { continue }
-		if name == "ARGS" { args_slot = idx } else if name == "JQ_BUILD_CONFIGURATION" { build_cfg_slot = idx } else if idx >= 2 { need_any_var = true }
+		if name == "ARGS" {
+			args_slot = idx
+		} else if name == "JQ_BUILD_CONFIGURATION" {
+			build_cfg_slot = idx
+			if has_var_spec(sh.o.vars[:], "JQ_BUILD_CONFIGURATION") { need_any_var = true }
+		} else if idx >= 2 {
+			need_any_var = true
+		}
 	}
 	need_prog_args := global_needed(sh.used_globals, 1)
 
@@ -671,7 +731,7 @@ build_globals_from_shared :: proc(h: ^query.Heap, prog: ^jq.Program, sh: ^Shared
 		query.release(h, globals[args_slot])
 		globals[args_slot] = args_obj
 	}
-	if build_cfg_slot >= 0 {
+	if build_cfg_slot >= 0 && !has_var_spec(sh.o.vars[:], "JQ_BUILD_CONFIGURATION") {
 		if bv, bs := query.text_value(h, BUILD_CONFIG); bs == .Ok {
 			query.release(h, globals[build_cfg_slot])
 			globals[build_cfg_slot] = bv
@@ -734,7 +794,11 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		debug             = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, true) },
 		stderr            = proc(d: rawptr, v: query.Value, h: ^query.Heap) { hook_msg((^Query_Worker)(d).shared, v, h, false) },
 		input             = proc(d: rawptr, h: ^query.Heap) -> (query.Value, bool, query.Status) { return hook_next_input(&(^Query_Worker)(d).hook_ctx, h) },
-		input_filename    = proc(d: rawptr, h: ^query.Heap) -> (query.Value, query.Status) { return query.text_value(h, (^Query_Worker)(d).hook_ctx.file_path) },
+		input_filename    = proc(d: rawptr, h: ^query.Heap) -> (query.Value, query.Status) {
+			fp := (^Query_Worker)(d).hook_ctx.file_path
+			if fp == "" || fp == "<null>" { return query.NULL, .Ok }
+			return query.text_value(h, fp)
+		},
 		input_line_number = proc(d: rawptr) -> i64 { return (^Query_Worker)(d).hook_ctx.line_number },
 		zone              = proc(d: rawptr, secs: i64) -> (query.Zone, bool) { return local_zone_at(&(^Query_Worker)(d).shared.zones, secs) },
 	}
@@ -767,6 +831,8 @@ free_query_worker :: proc(w: ^Query_Worker) {
 		engine.dsv_writer_drop(w.tw)
 		free(w.tw, ta)
 	}
+	for hname in w.pipe_tab_header { delete(hname, a) }
+	delete(w.pipe_tab_header)
 	if w.rtw != nil {
 		ra := w.rtw.allocator if w.rtw.allocator.procedure != nil else a
 		render_table_writer_drop(w.rtw)

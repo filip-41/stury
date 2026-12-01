@@ -73,7 +73,7 @@ tt_kv :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_
 	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, v) == nil
 }
 
-@(private = "file")
+@(private)
 sanitize_utf8_text :: proc(text: []u8, alloc: runtime.Allocator) -> (s: string, owned: bool) {
 	raw := string(text)
 	if utf8.valid_string(raw) {
@@ -150,6 +150,7 @@ quarantine_write_bad :: proc(
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	line_offset: i64 = 0,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
 	e, _ := engine.entry_of_spec(sp)
@@ -161,7 +162,7 @@ quarantine_write_bad :: proc(
 		lidx := tape.Line_Index{allocator = alloc}
 		defer tape.destroy_line_index(&lidx)
 		pl := tape.offset_place(psrc, &lidx, min(place_off + f.at, u64(len(psrc))), 0, 1, alloc)
-		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, pl.line, pl.col, allocator = alloc), true
+		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, pl.col, allocator = alloc), true
 	}
 	defer if at_owned { delete(at_str, alloc) }
 
@@ -191,21 +192,52 @@ quarantine_write_bad :: proc(
 	return quarantine_emit_doc(qw, &tt, alloc)
 }
 
+@(private = "file")
+append_json_pointer_token :: proc(base, token: string, alloc: runtime.Allocator) -> (string, bool) {
+	sb := strings.builder_make(0, len(base) + len(token) + 4, alloc)
+	if _, err := strings.write_string(&sb, base); err != nil { strings.builder_destroy(&sb); return "", false }
+	if _, err := strings.write_byte(&sb, '/'); err != nil { strings.builder_destroy(&sb); return "", false }
+	for i := 0; i < len(token); i += 1 {
+		switch token[i] {
+		case '~':
+			if _, err := strings.write_string(&sb, "~0"); err != nil { strings.builder_destroy(&sb); return "", false }
+		case '/':
+			if _, err := strings.write_string(&sb, "~1"); err != nil { strings.builder_destroy(&sb); return "", false }
+		case:
+			if _, err := strings.write_byte(&sb, token[i]); err != nil { strings.builder_destroy(&sb); return "", false }
+		}
+	}
+	return strings.to_string(sb), true
+}
+
 @(private)
-make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Allocator) -> ([]model.Error_Entry, bool) {
+make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Allocator) -> ([]model.Error_Entry, []bool, bool) {
 	me, aerr := make([]model.Error_Entry, len(entries), alloc)
 	if aerr != nil {
-		return nil, false
+		return nil, nil, false
+	}
+	owned_ptrs, perr := make([]bool, len(entries), alloc)
+	if perr != nil {
+		delete(me, alloc)
+		return nil, nil, false
 	}
 	for ce, i in entries {
 		mk := model.Error_Kind(int(ce.kind)) if int(ce.kind) <= int(model.Error_Kind.Duplicate_Key) else .Check_Failed
-		entry := model.Error_Entry{kind = mk, at = ce.at, pointer = ce.instance_location}
+		ptr := ce.instance_location
+		if mk == .Missing_Field && ce.expected != "" {
+			if joined, jok := append_json_pointer_token(ce.instance_location, ce.expected, alloc); jok {
+				ptr = joined
+				owned_ptrs[i] = true
+			}
+		}
+		entry := model.Error_Entry{kind = mk, at = ce.at, pointer = ptr}
 		if mk == .Wrong_Kind && ce.expected != "" {
 			cloned, cerr := strings.clone(ce.expected, alloc)
 			if cerr != nil {
-				free_problem_entries(me[:i], alloc)
+				free_problem_entries(me[:i], owned_ptrs[:i], alloc)
 				delete(me, alloc)
-				return nil, false
+				delete(owned_ptrs, alloc)
+				return nil, nil, false
 			}
 			entry.want = {text = cloned}
 		} else if mk == .Missing_Field && ce.expected != "" {
@@ -215,16 +247,18 @@ make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Alloc
 		}
 		me[i] = entry
 	}
-	return me, true
+	return me, owned_ptrs, true
 }
 
 @(private)
-free_problem_entries :: proc(me: []model.Error_Entry, alloc: runtime.Allocator) {
-	for item in me {
+free_problem_entries :: proc(me: []model.Error_Entry, owned_ptrs: []bool, alloc: runtime.Allocator) {
+	for item, i in me {
+		if i < len(owned_ptrs) && owned_ptrs[i] && item.pointer != "" { delete(item.pointer, alloc) }
 		if item.want.text != "" { delete(item.want.text, alloc) }
 		if item.operand != "" { delete(item.operand, alloc) }
 	}
 	delete(me, alloc)
+	delete(owned_ptrs, alloc)
 }
 
 quarantine_write_invalid :: proc(
@@ -251,12 +285,12 @@ quarantine_write_invalid :: proc(
 	}
 	defer delete(at_str, alloc)
 
-	me, me_ok := make_problem_entries(entries, alloc)
+	me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
 	if !me_ok {
 		qw.write_failed = true
 		return false
 	}
-	defer free_problem_entries(me, alloc)
+	defer free_problem_entries(me, owned_ptrs, alloc)
 
 	tt: engine.Write_Token_Tape
 	if !quarantine_begin_entry(&tt, rec_no, at_str, src, alloc) {
@@ -325,12 +359,24 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
 	rc := Ref_Ctx{dir = dir, alloc = alloc}
-	sp := engine.spec_of_id(.Json)
-	if se, _, ok := engine.format_of_path(path); ok { sp = se.spec }
+	sp := o.from_spec if (o.command == .Schema && o.has_from) else engine.spec_of_id(.Json)
+	if !(o.command == .Schema && o.has_from) {
+		if se, _, ok := engine.format_of_path(path); ok { sp = se.spec }
+	}
+	base_uri := path
+	base_uri_owned := false
+	if path != "" && path != "-" {
+		if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil {
+			base_uri = strings.concatenate({"file://", ap}, alloc)
+			delete(ap, alloc)
+			base_uri_owned = true
+		}
+	}
+	defer if base_uri_owned { delete(base_uri, alloc) }
 	sopts := schema.Options{
 		format_assert = o.format_assert,
 		reader        = engine.schema_reader(.Json),
-		base          = path,
+		base          = base_uri,
 		loader        = {data = &rc, load_bytes = schema_vfs_load_bytes},
 		draft         = o.schema_draft,
 		dups          = o.dups,

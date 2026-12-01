@@ -114,6 +114,10 @@ run_with_options :: proc(
 		_ = write_help(stderr_w, .Run, true)
 		return EXIT_USAGE
 	}
+	if opts.command == .Check && len(opts.files) == 0 && stdin_is_tty && stdout_is_tty {
+		_ = write_help(stderr_w, .Check, false)
+		return EXIT_USAGE
+	}
 	if opts.has_to {
 		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && opts.command != .Check {
 			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else te.name
@@ -193,7 +197,7 @@ run_process :: proc() -> int {
 		return EXIT_USAGE
 	}
 	check_closed := !(opts.show_help || (opts.command == .Check && opts.report == .Lines) || opts.in_place || opts.check) && !opts.show_build_config
-	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command == .Run && opts.filter == nil && !opts.from_file
+	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && ((opts.command == .Run && opts.filter == nil && !opts.from_file) || (opts.command == .Check && len(opts.files) == 0))
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
 	stdin_tty := os.is_tty(os.stdin) if (need_stdin_tty && stdout_tty) else false

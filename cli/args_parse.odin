@@ -198,7 +198,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "raw-output0":         o.raw, o.join, o.raw0 = true, true, true
 	case "ascii-output":        o.ascii = true
 	case "sort-keys":           o.sort_keys = true
-	case "color-output":        o.color_mode = .Always
+	case "color-output":        if o.color_mode != .Never { o.color_mode = .Always }
 	case "monochrome-output":   o.color_mode = .Never
 	case "unbuffered":          o.unbuffered = true
 	case "binary":
@@ -464,7 +464,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'R': o.raw_input = true
 		case 'e': o.exit_status = true
 		case 'f': o.from_file = true
-		case 'C': o.color_mode = .Always
+		case 'C': if o.color_mode != .Never { o.color_mode = .Always }
 		case 'M': o.color_mode = .Never
 		case 'b':
 		case 'i': o.in_place = true

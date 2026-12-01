@@ -53,11 +53,41 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 		return res, true
 	}
 	bdoc, berr := engine.build(src, sp, ro, alloc)
-	if berr != nil {
-		_ = print_tape_error(stderr_w, display, berr, src, sp)
-		return {}, false
+	if berr == nil {
+		return {doc = bdoc}, true
 	}
-	return {doc = bdoc}, true
+	// A15: Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
+	if fr == .Single && (e.family == .Yaml || e.family == .Cbor || e.family == .Json) {
+		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc)
+		if iok {
+			defer rec_loop_close(&it)
+			if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) == nil {
+				keep := false
+				defer if !keep { engine.token_tape_drop(&res.tt) }
+				if engine.token_tape_take(&res.tt, .Array, "") == nil {
+					cnt := 0
+					all_ok := true
+					for rec, _, err in rec_loop_next(&it) {
+						if err != nil { all_ok = false; break }
+						rdoc, rberr := engine.build(rec, sp, ro, alloc)
+						if rberr != nil { all_ok = false; break }
+						werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
+						tape.destroy_document(&rdoc)
+						if werr != nil { all_ok = false; break }
+						cnt += 1
+					}
+					if all_ok && it.tail_err == nil && cnt > 1 && engine.token_tape_take(&res.tt, .Close, "") == nil {
+						if tdoc, derr := engine.token_tape_document(&res.tt); derr == nil {
+							res.doc, res.using_tt, keep = tdoc, true, true
+							return res, true
+						}
+					}
+				}
+			}
+		}
+	}
+	_ = print_tape_error(stderr_w, display, berr, src, sp)
+	return {}, false
 }
 
 run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
@@ -400,8 +430,10 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	display := "<stdin>" if path == "-" else path
 	sp, fr := detect_file_spec(o, path)
 	ro := read_opts_of(o, sp, runner)
-	if se, ok_e := engine.entry_of_spec(sp); ok_e && !se.tabular && (fr == .Lines || fr == .Seq) {
-		it, ok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc)
+	se, ok_e := engine.entry_of_spec(sp)
+	eff_fr := engine.Framing.Concatenated if (ok_e && fr == .Single && (se.family == .Json || se.family == .Yaml || se.family == .Cbor || se.family == .Msgpack)) else fr
+	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
 		for rec, rinfo, err in rec_loop_next(&it) {
@@ -485,21 +517,29 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		defer if !fast_exit { schema.destroy(sc) }
 
 		if o.schema_verb == .Sample {
-			SOut :: struct { osink: ^Out_Stream, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator }
+			SOut :: struct { osink: ^Out_Stream, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int }
+			to_is_yaml := false
+			if o.has_to && o.to_render == .None {
+				if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
+			}
 			sout := SOut{
-				osink = &osink, o = o, alloc = alloc,
+				osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml,
 				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact},
 			}
 			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert}
 			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
 				so := (^SOut)(user)
 				if so.osink.failed { return }
+				if so.is_yaml && so.emitted > 0 {
+					if !out_stream_write(so.osink, transmute([]u8)string("---\n")) { return }
+				}
 				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.json_opts, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
 					if text, _, werr := engine.write(doc, engine.spec_of_id(.Json), so.json_opts, so.alloc); werr == nil {
 						defer delete(text, so.alloc)
 						_ = out_stream_bytes_nl(so.osink, text)
 					}
 				}
+				so.emitted += 1
 			}, &sout, alloc)
 			if osink.failed || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 			if serr.kind != .None {

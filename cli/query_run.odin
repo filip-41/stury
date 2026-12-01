@@ -34,6 +34,9 @@ filter_needs_module_dirs :: proc(o: ^Options, filter_text: string) -> bool {
 		strings.contains(filter_text, "get_search_list")
 }
 
+@(private = "file", rodata)
+DEFAULT_MOD_SEARCH := [3]string{"~/.jq", "$ORIGIN/../lib/jq", "$ORIGIN/../lib"}
+
 compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> (prog: ^jq.Program, ok: bool, code: int) {
 	ft, has_f := o.filter.?
 	filter_text, filter_owned := ft if has_f else ".", false
@@ -47,23 +50,45 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 			return nil, false, EXIT_USAGE
 		}
 		filter_text, filter_owned = string(fb), true
-		origin_dir = filepath.dir(ft)
-		if origin_dir == "" { origin_dir = "." }
+		raw_dir := filepath.dir(ft)
+		if raw_dir == "" { raw_dir = "." }
+		if abs_dir, aerr := os.get_absolute_path(raw_dir, alloc); aerr == nil {
+			origin_dir, origin_owned = abs_dir, true
+		} else {
+			origin_dir = raw_dir
+		}
 	}
 	defer if filter_owned { delete(filter_text, alloc) }
 
 	exe_dir, exe_owned := "", false
 	home_dir, home_owned := "", false
-	if filter_needs_module_dirs(o, filter_text) {
-		if hd, hok := os.lookup_env("HOME", alloc); hok {
-			home_dir, home_owned = hd, true
-		} else if up, uok := os.lookup_env("USERPROFILE", alloc); uok {
-			home_dir, home_owned = up, true
+	if hd, hok := os.lookup_env("HOME", alloc); hok {
+		home_dir, home_owned = hd, true
+	} else if up, uok := os.lookup_env("USERPROFILE", alloc); uok {
+		home_dir, home_owned = up, true
+	}
+	need_dirs := filter_needs_module_dirs(o, filter_text)
+	if !need_dirs && home_dir != "" {
+		// Load `$HOME/.jq` or `$HOME/jq/main.jq` when present (matching jq).
+		if p1, e1 := filepath.join({home_dir, ".jq"}, alloc); e1 == nil {
+			if os.exists(p1) { need_dirs = true }
+			delete(p1, alloc)
 		}
+		if !need_dirs {
+			if p2, e2 := filepath.join({home_dir, "jq", "main.jq"}, alloc); e2 == nil {
+				if os.exists(p2) { need_dirs = true }
+				delete(p2, alloc)
+			}
+		}
+	}
+	if need_dirs {
 		if ed, ed_err := os.get_executable_directory(alloc); ed_err == nil { exe_dir, exe_owned = ed, true }
 		if origin_dir == "" {
 			if cd, cd_err := os.get_working_directory(alloc); cd_err == nil { origin_dir, origin_owned = cd, true }
 		}
+	} else if home_owned {
+		delete(home_dir, alloc)
+		home_dir, home_owned = "", false
 	}
 	defer {
 		if exe_owned { delete(exe_dir, alloc) }
@@ -77,12 +102,13 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 	for vs in o.vars { if !slice.contains(var_names[:], vs.name) { append(&var_names, vs.name) } }
 	for ws in o.with_sources { if !slice.contains(var_names[:], ws.name) { append(&var_names, ws.name) } }
 
-	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = parse_json_for_jq}, search = o.lib_dirs[:], origin = origin_dir, jq_origin = exe_dir, home = home_dir}
+	search_list := o.lib_dirs[:] if len(o.lib_dirs) > 0 else DEFAULT_MOD_SEARCH[:]
+	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = parse_json_for_jq}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
 	with_joins := len(o.with_sources) > 0
 	p: ^jq.Program; errs: []jq.Compile_Error
 	if with_joins { p, errs = jq.compile_with_joins(filter_text, {variables = var_names[:], modules = mods}, alloc) } else { p, errs = jq.compile(filter_text, {variables = var_names[:], modules = mods}, alloc) }
 	if len(errs) > 0 {
-		jq.destroy_program(p)
+		defer jq.destroy_program(p)
 		for e in errs {
 			if e.kind == .Located && len(e.src) > 0 {
 				esrc, off := transmute([]u8)e.src, u64(max(e.loc.start, 0))
@@ -101,11 +127,27 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 			} else {
 				m := jq.locate(e, alloc)
 				fmt.wprintf(stderr_w, "jq: error: %s\n", m)
-				delete(m, alloc)
+				if raw_data(m) != raw_data(e.msg) {
+					delete(m, alloc)
+				}
 			}
 		}
 		fmt.wprintf(stderr_w, "jq: %d compile error%s\n", len(errs), "" if len(errs) == 1 else "s")
 		return nil, false, EXIT_COMPILE
+	}
+	if !has_var_spec(o.vars[:], "__prog_args") {
+		if used := jq.used_globals_of(p, alloc); len(used) > 0 {
+			leaks := len(used) > 1 && used[1]
+			delete(used, alloc)
+			if leaks {
+				jq.destroy_program(p)
+				if stderr_w.procedure != nil {
+					fmt.wprintln(stderr_w, "jq: error: $__prog_args is not defined")
+					fmt.wprintln(stderr_w, "jq: 1 compile error")
+				}
+				return nil, false, EXIT_COMPILE
+			}
+		}
 	}
 	return p, true, EXIT_OK
 }
@@ -115,8 +157,15 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 @(private)
 finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil && osink.failed { return report_out_stream_error(osink, stderr_w) }
+	flush_deferred_errs(sh, osink, stderr_w)
 	sync.mutex_guard(&sh.merge_lock)
 	m := &sh.merge
+	if sh.serial_worker != nil && sh.serial_worker.has_ok_rec {
+		if !m.has_last_rec || !key_lt(sh.serial_worker.max_ok_key, m.last_rec_key) {
+			m.has_last_rec, m.last_rec_key, m.last_was_err = true, sh.serial_worker.max_ok_key, false
+		}
+		sh.serial_worker.has_ok_rec = false
+	}
 	if m.has_err {
 		switch m.err_kind {
 		case .None, .Stopped:
@@ -127,6 +176,9 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			if m.err_msg != "" && stderr_w.procedure != nil { fmt.wprintf(stderr_w, "jq: error: %s\n", m.err_msg) }
 			return EXIT_RUNTIME
 		}
+	}
+	if m.has_last_rec && m.last_was_err {
+		return EXIT_RUNTIME
 	}
 	if o.exit_status {
 		if m.total_emitted == 0 { return EXIT_NO_OUTPUT }
@@ -192,7 +244,7 @@ run_query :: proc(
 		ascii        = o.ascii,
 		seq          = o.seq,
 		no_fast_json = o.dups == .All,
-		color        = o.color_mode == .Always && !o.raw && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
+		color        = o.color_mode == .Always && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
 		colors       = DEFAULT_COLORS,
 		to_spec      = o.to_spec,
 		to_framing   = o.to_framing,
@@ -227,8 +279,8 @@ run_query :: proc(
 		cerr: jsonpath.Compile_Error
 		jp_prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
 		if cerr.kind != .None {
-			jsonpath.destroy_program(jp_prog)
 			print_located_error(stderr_w, "stury: jsonpath error", "<jsonpath>", transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
+			jsonpath.destroy_program(jp_prog)
 			return EXIT_COMPILE
 		}
 		plan_ptr = &jp_prog.plan
@@ -292,7 +344,8 @@ run_query :: proc(
 
 	fb := [1]string{"-"}
 	paths := o.files[:] if len(o.files) > 0 else fb[:]
-	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && cfg.to_render == .None && !o.unbuffered
+	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
+	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
 	lazy_pool: host.Pool
 	has_lazy_pool := false
@@ -315,6 +368,11 @@ run_query :: proc(
 			code := flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if oerr else ncode, flush_null)
 			return code
 		}
+		if !o.slurp && (.Inputs in jq_plan.serial) {
+			code := run_jq_inputs_loop(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, runner, stderr_w, alloc)
+			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+			return EXIT_USAGE if qw.write_failed else code
+		}
 		if o.raw_input || o.slurp || o.stream {
 			code := run_jq_special(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
 			code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
@@ -336,7 +394,9 @@ run_query :: proc(
 	}
 
 	// Sequential per-file streaming loop (shared by both jq and JSONPath).
-	has_open_err, has_exec_err, had_bad := false, false, false
+	has_open_err, has_exec_err := false, false
+	total_bad := u64(0)
+	seen_non_empty_json := false
 	bad_ctx: Quarantine_Bad_Ctx
 	for p, fidx in paths {
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc)
@@ -344,17 +404,29 @@ run_query :: proc(
 		b := v.data
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
+		fe, _ := engine.entry_of_spec(sp)
+		if fe.id == .Json && len(b) > 0 {
+			if seen_non_empty_json && has_utf8_bom(b) {
+				_ = out_stream_flush(&osink)
+				print_located_error(stderr_w, "stury: parse error", disp, b, 0, "Expected a value")
+				input_view_release(&v)
+				return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else EXIT_RUNTIME, false)
+			}
+			seen_non_empty_json = true
+		}
 		size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
 		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
 		skip_release := fast_exit && fidx == len(paths) - 1
 
 		res, pin_code := exec_query_on_bytes(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)
+		flush_deferred_errs(sh, &osink, stderr_w)
 		if pin_code != EXIT_OK {
 			if !skip_release { input_view_release(&v) }
 			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else pin_code, false)
 		}
-		if res.bad_records > 0 && o.skip_bad { had_bad = true }
+		if res.bad_records > 0 && o.skip_bad { total_bad += res.bad_records }
 		if res.err != .None && res.err != .Stopped {
+			_ = out_stream_flush(&osink)
 			fcode := handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
 			if !skip_release { input_view_release(&v) }
 			if res.err == .Halted {
@@ -370,6 +442,10 @@ run_query :: proc(
 		if osink.failed { return report_out_stream_error(&osink, stderr_w) }
 	}
 
+	had_bad := total_bad > 0
+	if had_bad && o.skip_bad && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
+	}
 	flush_end := !has_open_err && !has_exec_err && !(had_bad && o.skip_bad) && !qw.write_failed
 	if tcode := finish_query_writers(worker, &osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 		if osink.failed || !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }

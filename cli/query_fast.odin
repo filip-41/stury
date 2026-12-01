@@ -1,6 +1,7 @@
 package cli
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
@@ -80,6 +81,10 @@ can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config
 @(private = "file")
 route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, file_count, input_bytes, total_files: int) -> engine.Route_Options {
 	fe, ok := engine.entry_of_spec(sp)
+	to_is_yaml := false
+	if cfg.to_non_json {
+		if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
+	}
 	return {
 		runner            = runner,
 		where_mode        = o.where_mode,
@@ -88,7 +93,7 @@ route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^q
 		file_count        = file_count,
 		input_bytes       = input_bytes,
 		allow_rerun_whole = true,
-		serial_eval_ctx   = cfg.one_doc || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
+		serial_eval_ctx   = cfg.one_doc || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
 	}
 }
 
@@ -144,9 +149,10 @@ direct_tab_nl_emit :: proc(d: rawptr, b: []u8) -> bool {
 ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator, force_no_header := false) -> bool {
 	if !cfg.to_tabular || w.tw != nil { return true }
 	dopts := o.dsv_out
-	if force_no_header { dopts.no_header = true }
+	if force_no_header || w.pipe_tab_headed { dopts.no_header = true }
+	hdr: []string = w.pipe_tab_header[:] if (w.pipe_tab_headed && len(w.pipe_tab_header) > 0) else nil
 	tw := new(engine.Dsv_Writer, alloc)
-	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, format = dopts}, out_stream_writer(osink), alloc) != nil {
+	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, header = hdr, format = dopts}, out_stream_writer(osink), alloc) != nil {
 		free(tw, alloc)
 		return false
 	}
@@ -338,6 +344,10 @@ exec_query_on_bytes :: proc(
 ) -> (res: engine.Exec_Result, pin_code: int) {
 	ro := read_opts_of(o, sp, runner)
 	worker.file_name = disp
+	worker.cur_src = b
+	worker.cur_src_last_nl = bytes.last_index_byte(b, '\n') if sh.need_record_index else -1
+	worker.line_scan_pos = 0
+	worker.line_scan_nl = 0
 	if !sh.is_jp {
 		worker.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
 	}
@@ -384,17 +394,38 @@ exec_query_on_bytes :: proc(
 	bad_cb :: proc(ctx: rawptr, bad: tape.Bad_Record) -> bool {
 		qc := (^Quarantine_Bad_Ctx)(ctx)
 		qc.bad_cnt += 1
+		if qc.osink != nil { _ = out_stream_flush(qc.osink) }
+		rec_no := qc.bad_cnt
+		if qc.fr == .Lines && len(qc.src) > 0 {
+			lo := min(bad.lo, u64(len(qc.src)))
+			if lo < qc.scan_off {
+				qc.scan_off, qc.rec_seen = 0, 0
+			}
+			// Count non-blank lines in qc.src[qc.scan_off:lo].
+			p := qc.scan_off
+			for p < lo {
+				nl := bytes.index_byte(qc.src[p:lo], '\n')
+				end := (p + u64(nl)) if nl >= 0 else lo
+				if len(bytes.trim_space(qc.src[p:end])) > 0 {
+					qc.rec_seen += 1
+				}
+				p = (end + 1) if nl >= 0 else lo
+			}
+			qc.scan_off = lo
+			rec_no = qc.rec_seen + 1
+		}
 		if qc.stderr_w.procedure != nil { _ = print_tape_error(qc.stderr_w, qc.display, bad.err, qc.src, qc.sp, qc.ignoring) }
-		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, qc.bad_cnt, qc.display, bad.err, bad.text, qc.sp, qc.alloc, qc.src) }
+		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, qc.src) }
 		return qc.skip_active
 	}
 	if bad_ctx != nil {
-		bad_ctx^ = {qw = qw, display = disp, src = b, sp = sp, ignoring = true, skip_active = skip_active, stderr_w = stderr_w, alloc = alloc}
+		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stderr_w = stderr_w, alloc = alloc}
 	}
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
 	eopts := make_exec_opts(o, cfg, plan, sh, worker, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp)
 	res = engine.execute(plan, &dec, b, eopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+	final_direct := dec.kind == .Projection_Direct
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
 		if f, is_f := res.read_err.(tape.Fault); is_f && f.kind == .Bad_Char {
@@ -411,7 +442,19 @@ exec_query_on_bytes :: proc(
 			eopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
 			res = engine.execute(plan, &dec2, b, eopts2)
 			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+			final_direct = use_direct2
 		}
+	}
+	// If `Projection_Direct` emitted later record(s) without calling `eval_jq_doc`, clear stale `last_was_err`.
+	if (res.err == .None || res.err == .Stopped) && res.emitted > 0 && final_direct {
+		sync.mutex_lock(&sh.merge_lock)
+		m := &sh.merge
+		if m.has_last_rec && m.last_was_err {
+			if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && (m.last_rec_key.rec_idx + 1 < res.records || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(b)) && len(bytes.trim_space(b[m.last_rec_hi:])) > 0))) {
+				m.last_was_err = false
+			}
+		}
+		sync.mutex_unlock(&sh.merge_lock)
 	}
 	if pin_active && !pin_applied {
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
@@ -518,10 +561,19 @@ try_run_files_parallel :: proc(
 	finputs := make([]engine.File_Input, len(paths), alloc)
 	fviews := make([]Input_View, len(paths), alloc)
 	loaded_n, open_failed := 0, false
+	seen_non_empty_json := false
 	for p, idx in paths {
 		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc)
 		if !rok { open_failed = true; break }
 		sp, fr := detect_file_spec(o, p)
+		if e, ok_e := engine.entry_of_spec(sp); ok_e && e.id == .Json && len(v.data) > 0 {
+			if seen_non_empty_json && has_utf8_bom(v.data) {
+				input_view_release(&v)
+				open_failed = true
+				break
+			}
+			seen_non_empty_json = true
+		}
 		if e, ok_e := engine.entry_of_spec(sp); ok_e && (e.id == .Json || e.family == .Yaml) && fr == .Single { fr = .Concatenated }
 		fviews[idx] = v
 		finputs[idx] = {path = p, src = v.data, spec = sp, framing = fr}
@@ -547,6 +599,7 @@ try_run_files_parallel :: proc(
 	f_eopts := make_exec_opts(o, cfg, plan_ptr, sh, worker, emit, ro, runner, nil, nil, false, 0, "")
 	res := engine.execute_files(plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc}, f_eopts)
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }
+	flush_deferred_errs(sh, osink, stderr_w)
 	err_fi := finputs[0]
 	if res.err == .Read_Error {
 		err_fi = finputs[find_files_read_error(o, plan_ptr, finputs, ro, sh.locked_alloc)]

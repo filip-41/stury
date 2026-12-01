@@ -1,8 +1,10 @@
 package cli
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:io"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -67,7 +69,7 @@ emit_writer_io :: proc(ew: ^Emit_Writer) -> io.Writer {
 	return io.Writer{procedure = stream_proc, data = ew}
 }
 
-@(private = "file")
+@(private)
 key_lt :: proc "contextless" (a, b: Order_Key) -> bool {
 	if a.file_idx != b.file_idx { return a.file_idx < b.file_idx }
 	if a.lo != b.lo { return a.lo < b.lo }
@@ -131,6 +133,15 @@ acquire_worker :: proc(sh: ^Shared_Query_State) -> (^Query_Worker, bool) {
 @(private)
 release_worker :: proc(sh: ^Shared_Query_State, w: ^Query_Worker) {
 	if w == nil { return }
+	if w.has_ok_rec {
+		sync.mutex_lock(&sh.merge_lock)
+		m := &sh.merge
+		if !m.has_last_rec || !key_lt(w.max_ok_key, m.last_rec_key) {
+			m.has_last_rec, m.last_rec_key, m.last_was_err = true, w.max_ok_key, false
+		}
+		sync.mutex_unlock(&sh.merge_lock)
+		w.has_ok_rec = false
+	}
 	reset_worker_errs(w)
 	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.rtw = "", "", nil, {}, nil
 	sync.mutex_guard(&sh.pool_lock)
@@ -153,14 +164,53 @@ worker_hook_fini :: proc(_: rawptr, _: int, wctx: rawptr) {
 }
 
 @(private)
-merge_worker_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, key: Order_Key, ee: engine.Exec_Error, count_e := true) {
+compute_input_line_number :: proc(src: []u8, hi: u64, last_nl: int, scan_pos: ^u64, scan_nl: ^i64) -> i64 {
+	if len(src) == 0 { return 0 }
+	end := min(hi, u64(len(src))) if hi > 0 else u64(len(src))
+	if end < scan_pos^ {
+		scan_pos^ = 0
+		scan_nl^ = 0
+	}
+	if end > scan_pos^ {
+		scan_nl^ += count_newlines(src[scan_pos^:end])
+		scan_pos^ = end
+	}
+	nl := scan_nl^
+	if end > 0 && src[end - 1] != '\n' && last_nl >= 0 && end <= u64(last_nl) {
+		nl += 1
+	}
+	return nl
+}
+
+@(private)
+flush_deferred_errs :: proc(sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_w: io.Writer) {
+	sync.mutex_guard(&sh.merge_lock)
+	if len(sh.merge.deferred_errs) == 0 { return }
+	if osink != nil { _ = out_stream_flush(osink) }
+	slice.sort_by(sh.merge.deferred_errs[:], proc(a, b: Deferred_Err) -> bool { return key_lt(a.key, b.key) })
+	if stderr_w.procedure != nil {
+		for de in sh.merge.deferred_errs {
+			_, _ = io.write_string(stderr_w, de.msg)
+		}
+	}
+	for de in sh.merge.deferred_errs { delete(de.msg, sh.locked_alloc) }
+	clear(&sh.merge.deferred_errs)
+}
+
+@(private)
+merge_worker_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, key: Order_Key, ee: engine.Exec_Error, count_e := true, rec_failed := false, rec_hi: u64 = 0) {
 	if ee == .Tainted { return }
 	sync.mutex_guard(&sh.merge_lock)
 	m := &sh.merge
-	if count_e && w.out_count > 0 {
-		m.total_emitted += w.out_count
-		if !m.has_last || !key_lt(key, m.last_key) {
-			m.has_last, m.last_key, m.last_falsy = true, key, w.last_falsy
+	if count_e {
+		if !m.has_last_rec || !key_lt(key, m.last_rec_key) {
+			m.has_last_rec, m.last_rec_key, m.last_rec_hi, m.last_was_err = true, key, rec_hi, rec_failed
+		}
+		if w.out_count > 0 {
+			m.total_emitted += w.out_count
+			if !m.has_last || !key_lt(key, m.last_key) {
+				m.has_last, m.last_key, m.last_falsy = true, key, w.last_falsy
+			}
 		}
 	}
 	if w.nul_err { m.nul_err = true }
@@ -172,14 +222,6 @@ merge_worker_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, key: Ord
 		if w.halt_msg != "" { m.halt_msg = strings.clone(w.halt_msg, sh.locked_alloc) }
 		if w.has_halt { m.halt_code = w.halt_code }
 	}
-}
-
-@(private = "file")
-build_where_prefix :: proc(sb: ^strings.Builder, h: ^query.Heap, v: query.Value, file, norm_path: string) -> []u8 {
-	strings.builder_reset(sb)
-	if pl, pok := query.value_place(h, v); pok { where_prefix(sb, file, pl) }
-	if norm_path != "" { fmt.sbprintf(sb, "%s ", norm_path) }
-	return transmute([]u8)strings.to_string(sb^)
 }
 
 format_halt_text :: proc(h: ^query.Heap, hs: jq.Halt_State, alloc: runtime.Allocator) -> string {
@@ -226,6 +268,22 @@ emit_rendered_value :: proc(
 				return .Write_Error
 			}
 		}
+		if !w.pipe_tab_headed && len(w.pipe_tab_header) == 0 && query.type_of(v) == .Object {
+			if c, cs := query.cursor_open(&w.h, v); cs == .Ok {
+				if w.pipe_tab_header.allocator.procedure == nil { w.pipe_tab_header.allocator = w.alloc }
+				for {
+					ck, cv, more, ns := query.cursor_next(&w.h, &c)
+					if ns != .Ok || !more { break }
+					append(&w.pipe_tab_header, strings.clone(query.text_of(ck), w.alloc))
+					query.release(&w.h, ck)
+					query.release(&w.h, cv)
+				}
+				query.cursor_close(&c)
+				if sh.o.sort_keys && len(w.pipe_tab_header) > 1 {
+					slice.sort(w.pipe_tab_header[:])
+				}
+			}
+		}
 		if ok, werr := write_table_row(&w.h, v, w.tw, &w.render_scratch); !ok {
 			err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
 			if ioe, is_io := err.(io.Error); is_io {
@@ -235,6 +293,7 @@ emit_rendered_value :: proc(
 			w.err_msg = write_error_string(err, w.alloc)
 			return .Write_Error
 		}
+		w.pipe_tab_dirty = true
 		return .None
 	}
 	if allow_tabular && cfg.to_render != .None {
@@ -265,8 +324,13 @@ emit_rendered_value :: proc(
 			w.err_msg = fmt.aprintf("--to %s writes one document: the filter gave a second output; collect the outputs into one value with [...]", cfg.to_name, allocator = w.alloc)
 			return .Write_Error
 		}
+		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&w.scratch)
 		ew := Emit_Writer{emit = emit}
+		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
+			sep := "---\n"
+			if _, werr := io.write(emit_writer_io(&ew), transmute([]u8)sep); werr != .None { return .Stopped }
+		}
 		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.scratch, emit_writer_io(&ew), int(sh.budget.depth), w.alloc)
 		if !ok {
 			if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
@@ -274,20 +338,36 @@ emit_rendered_value :: proc(
 			w.err_msg = emsg
 			return .Write_Error
 		}
-		e, _ := engine.entry_of_spec(cfg.to_spec)
 		if !e.binary && (!ew.wrote_any || ew.last_byte != '\n') {
 			nl := [1]u8{'\n'}
 			if _, werr := io.write(emit_writer_io(&ew), nl[:]); werr != .None { return .Stopped }
 		}
 		if !emit_writer_flush(&ew) { return .Stopped }
-		if cfg.one_doc { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
+		if cfg.one_doc || e.family == .Yaml { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
 		return .None
 	}
 	prefix: []u8
-	if sh.where_mode && allow_tabular {
-		prefix = build_where_prefix(&w.where_sb, &w.h, v, meta.file_path if meta.file_path != "" else w.file_name, norm_path)
+	if (sh.where_mode || sh.each_join_label != "") && allow_tabular {
+		strings.builder_reset(&w.where_sb)
+		if sh.each_join_label != "" {
+			if cfg.color {
+				strings.write_string(&w.where_sb, "\e[35m")
+				strings.write_string(&w.where_sb, sh.each_join_label)
+				strings.write_string(&w.where_sb, "\e[0m:")
+			} else {
+				strings.write_string(&w.where_sb, sh.each_join_label)
+				strings.write_byte(&w.where_sb, ':')
+			}
+		}
+		if sh.where_mode {
+			if pl, pok := query.value_place(&w.h, v); pok {
+				where_prefix(&w.where_sb, meta.file_path if meta.file_path != "" else w.file_name, pl)
+			}
+			if norm_path != "" { fmt.sbprintf(&w.where_sb, "%s ", norm_path) }
+		}
+		prefix = transmute([]u8)strings.to_string(w.where_sb)
 	}
-	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.scratch, emit, emit.fn == out_sink_emit, &w.nul_err, &w.render_scratch)
+	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.scratch, emit, allow_tabular, &w.nul_err, &w.render_scratch)
 	if stopped { return .Stopped }
 	if st != .Ok {
 		if w.h.tainted { return .Tainted }
@@ -358,7 +438,20 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 		cur_w, acquired = cw, true
 	}
 	cur_w.hook_ctx.file_path = meta.file_path if meta.file_path != "" else cur_w.file_name
-	cur_w.hook_ctx.line_number = i64(meta.record_index) + 1
+	if cur_w.has_pipe_line {
+		// Streaming stdin already populated `cur_w.hook_ctx.line_number`.
+	} else if len(cur_w.cur_src) > 0 && cur_w == sh.serial_worker {
+		cur_w.hook_ctx.line_number = compute_input_line_number(cur_w.cur_src, meta.hi, cur_w.cur_src_last_nl, &cur_w.line_scan_pos, &cur_w.line_scan_nl)
+	} else if len(meta.raw_bytes) > 0 {
+		// Fallback when evaluating an isolated record slice without parent source context.
+		cur_w.hook_ctx.line_number = i64(meta.record_index) + 1
+	} else if doc != nil && len(doc.src) > 0 {
+		last_nl := bytes.last_index_byte(doc.src, '\n')
+		pos, nl := u64(0), i64(0)
+		cur_w.hook_ctx.line_number = compute_input_line_number(doc.src, u64(len(doc.src)), last_nl, &pos, &nl)
+	} else {
+		cur_w.hook_ctx.line_number = 0
+	}
 	cur_w.h.tainted = false
 	query.clear_error(&cur_w.h)
 	reset_worker_errs(cur_w)
@@ -416,8 +509,36 @@ eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta
 		ee = run_prog_on_value(cur_w, run_ptr, inp, meta, emit, cfg, count_e)
 	}
 	finish_direct_tab_if_active(sh, cur_w, was_unwritten, &ee)
-	if !((ee == .None || ee == .Stopped) && !sh.o.exit_status && !cur_w.nul_err) {
-		merge_worker_outcome(sh, cur_w, order_key_of(meta), ee, count_e)
+	// A21: on jq runtime error (.Failed) for record N, report the error and continue to record N+1.
+	if ee == .Failed && !use_each && !sh.is_jp {
+		sync.atomic_store(&sh.had_any_err, 1)
+		fdisp := meta.file_path if meta.file_path != "" else cur_w.file_name
+		if fdisp == "" { fdisp = "<stdin>" }
+		msg := cur_w.err_msg if cur_w.err_msg != "" else "execution failed"
+		if cur_w == sh.serial_worker {
+			if sh.osink != nil { _ = out_stream_flush(sh.osink) }
+			if sh.stderr_w.procedure != nil {
+				sync.mutex_guard(&sh.stderr_lock)
+				fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
+			}
+		} else {
+			line := fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
+			sync.mutex_lock(&sh.merge_lock)
+			if sh.merge.deferred_errs.allocator.procedure == nil { sh.merge.deferred_errs.allocator = sh.locked_alloc }
+			append(&sh.merge.deferred_errs, Deferred_Err{key = order_key_of(meta), msg = line})
+			sync.mutex_unlock(&sh.merge_lock)
+		}
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), .None, count_e, rec_failed = true, rec_hi = meta.hi)
+		return .None
+	}
+	if ee == .None && count_e {
+		ok_key := order_key_of(meta)
+		if !cur_w.has_ok_rec || !key_lt(ok_key, cur_w.max_ok_key) {
+			cur_w.has_ok_rec, cur_w.max_ok_key = true, ok_key
+		}
+	}
+	if !((ee == .None || ee == .Stopped) && !sh.o.exit_status && !cur_w.nul_err && sync.atomic_load(&sh.had_any_err) == 0) {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), ee, count_e, rec_failed = false)
 	}
 	return ee
 }

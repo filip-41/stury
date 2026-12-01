@@ -424,8 +424,12 @@ parallel_threads_parity_and_errors :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r_halt.stderr, "boom"), r_halt.stderr)
 
 	r_err := invoke_str({"--threads", "4", "--from", "ndjson", `if .k == 5 then ("x" + 1) else .k end`}, nd); defer run_out_destroy(&r_err)
-	testing.expect_value(t, r_err.code, 5)
+	// A21: runtime error on mid-stream record reports to stderr and continues to subsequent records (exit 0 since last record succeeds).
+	testing.expect_value(t, r_err.code, 0)
 	testing.expect(t, len(r_err.stderr) > 0, "expected runtime error message on parallel worker error")
+	r_err_last := invoke_str({"--threads", "4", "--from", "ndjson", `if .k == 23 then ("x" + 1) else .k end`}, nd); defer run_out_destroy(&r_err_last)
+	testing.expect_value(t, r_err_last.code, 5)
+	testing.expect(t, len(r_err_last.stderr) > 0, "expected runtime error message when last record fails")
 
 	r_jp := invoke_str({"--jsonpath", "--threads", "4", "--from", "ndjson", "-e", "$.ok"}, nd); defer run_out_destroy(&r_jp)
 	testing.expect_value(t, r_jp.code, 1)
@@ -688,8 +692,11 @@ reaudit_parallel_streaming_and_seq_fixes :: proc(t: ^testing.T) {
 		testing.expect(t, strings.has_prefix(r_ok.stdout, "1\n2\n") && strings.has_suffix(r_ok.stdout, "599\n600\n"), "parallel records order")
 
 		r_err := invoke({"--threads", "4", "-c", "if .i == 300 then error(\"boom\") else .i end", nd_p}); defer run_out_destroy(&r_err)
-		testing.expect_value(t, r_err.code, 5)
+		testing.expect_value(t, r_err.code, 0)
 		testing.expect(t, strings.contains(r_err.stderr, "boom"), r_err.stderr)
+		r_err_last := invoke({"--threads", "4", "-c", "if .i == 599 then error(\"boom\") else .i end", nd_p}); defer run_out_destroy(&r_err_last)
+		testing.expect_value(t, r_err_last.code, 5)
+		testing.expect(t, strings.contains(r_err_last.stderr, "boom"), r_err_last.stderr)
 
 		// Hint 1 `.Collect` (`[.[].x] | input_filename`) keeps real filename & locked allocs cleanly.
 		sp_sb := strings.builder_make(); defer strings.builder_destroy(&sp_sb)
@@ -799,8 +806,12 @@ reaudit_parallel_streaming_and_seq_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, rseq_ok.stdout, "\x1e{\"a\":1}\n\x1e{\"a\":2}\n")
 
 		rseq_err := invoke_str({"--seq", "-c", `if . == 1 then error("boom") else . end`}, "\x1e1\n\x1e2\n"); defer run_out_destroy(&rseq_err)
-		testing.expect_value(t, rseq_err.code, 5)
-		testing.expect_value(t, rseq_err.stdout, "")
+		testing.expect_value(t, rseq_err.code, 0)
+		testing.expect_value(t, rseq_err.stdout, "\x1e2\n")
+		testing.expect(t, strings.contains(rseq_err.stderr, "boom"), rseq_err.stderr)
+		rseq_err_last := invoke_str({"--seq", "-c", `if . == 2 then error("boom") else . end`}, "\x1e1\n\x1e2\n"); defer run_out_destroy(&rseq_err_last)
+		testing.expect_value(t, rseq_err_last.code, 5)
+		testing.expect_value(t, rseq_err_last.stdout, "\x1e1\n")
 
 		// `-f` with NUL byte rejected with exit 2.
 		nul_f := write_tmp_file(t, dir, "bad.jq", []u8{'.', 0, 'a'}); defer delete(nul_f)

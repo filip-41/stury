@@ -29,10 +29,12 @@ Out_Stream :: struct {
 	total_written: u64,
 	last_byte:     u8,
 	no_io_flush:   bool,
+	is_stdout:     bool,
 	unbuffered:    bool,
 	failed:        bool,
 	reported:      bool,
 	io_err:        io.Error,
+	os_err:        os.Error,
 	wrote_flag:    ^bool,
 	file_label:    string,
 	color_label:   bool,
@@ -43,18 +45,31 @@ out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color
 	s^ = {
 		w           = w,
 		no_io_flush = (w.data == rawptr(os.stdout) || w.data == rawptr(os.stderr)),
+		is_stdout   = (w.data == rawptr(os.stdout)),
 		unbuffered  = unbuffered,
 		wrote_flag  = wrote_flag,
 		color_label = color_label,
 	}
 }
 
-out_stream_flush :: proc(s: ^Out_Stream) -> bool {
-	if s.failed {
-		return false
+@(private = "file")
+out_stream_write_target :: proc(s: ^Out_Stream, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
 	}
-	left := s.buf[:s.cursor]
-	s.cursor = 0
+	if s.is_stdout {
+		if handled, oerr := write_stdout_direct(data); handled {
+			if oerr != nil {
+				s.failed, s.os_err, s.io_err = true, oerr, .Unknown
+				return false
+			}
+			if s.wrote_flag != nil {
+				s.wrote_flag^ = true
+			}
+			return true
+		}
+	}
+	left := data
 	for len(left) > 0 {
 		wrote, err := io.write(s.w, left)
 		if err == .None && wrote <= 0 {
@@ -68,6 +83,18 @@ out_stream_flush :: proc(s: ^Out_Stream) -> bool {
 			s.wrote_flag^ = true
 		}
 		left = left[wrote:]
+	}
+	return true
+}
+
+out_stream_flush :: proc(s: ^Out_Stream) -> bool {
+	if s.failed {
+		return false
+	}
+	left := s.buf[:s.cursor]
+	s.cursor = 0
+	if !out_stream_write_target(s, left) {
+		return false
 	}
 	if !s.no_io_flush {
 		if f, ok := io.to_flusher(s.w); ok {
@@ -93,23 +120,12 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 			space = len(s.buf)
 		}
 		if s.cursor == 0 && len(rem) >= len(s.buf) {
-			wrote, err := io.write(s.w, rem)
-			if wrote > 0 {
-				s.total_written += u64(wrote)
-				s.last_byte = rem[wrote - 1]
-			}
-			if err == .None && wrote <= 0 {
-				err = .Short_Write
-			}
-			if err != .None {
-				s.failed, s.io_err = true, err
+			if !out_stream_write_target(s, rem) {
 				return false
 			}
-			if s.wrote_flag != nil {
-				s.wrote_flag^ = true
-			}
-			rem = rem[wrote:]
-			continue
+			s.total_written += u64(len(rem))
+			s.last_byte = rem[len(rem) - 1]
+			return true
 		}
 		take := min(space, len(rem))
 		copy(s.buf[s.cursor:], rem[:take])
@@ -213,6 +229,9 @@ report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil && !osink.reported {
 		osink.reported = true
+		if osink.os_err != nil {
+			return report_stdout_os_error(stderr_w, osink.os_err)
+		}
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
 	return EXIT_USAGE
@@ -221,7 +240,7 @@ report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int 
 report_stdout_os_error :: proc(stderr_w: io.Writer, err: os.Error) -> int {
 	if stderr_w.procedure != nil {
 		if err != nil {
-			fmt.wprintf(stderr_w, "stury: error: writing output failed: %s\n", os.error_string(err))
+			fmt.wprintf(stderr_w, "stury: error: writing output failed: %s\n", format_os_error(err))
 		} else {
 			fmt.wprintln(stderr_w, "stury: error: writing output failed")
 		}
@@ -269,19 +288,20 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 	return ro
 }
 
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false) {
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0) {
 	if stderr_w.procedure == nil {
 		return
 	}
 	pl := tape.offset_place(src, nil, min(off, u64(len(src))))
+	line := i64(pl.line) + line_offset
 	if !binary && len(src) > 0 {
 		snip_buf: [1024]u8
 		if snip, has_snip := tape.error_snippet(snip_buf[:], src, min(off, u64(len(src)))); has_snip {
-			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, pl.line, pl.col, msg, snip)
+			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, pl.col, msg, snip)
 			return
 		}
 	}
-	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, pl.line, pl.col, msg)
+	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, line, pl.col, msg)
 }
 
 tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^[512]u8, note_buf: ^[1024]u8) -> (at: u64, msg, note: string, has_place: bool) {
@@ -346,6 +366,7 @@ print_tape_error :: proc(
 	ignoring := false,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	line_offset: i64 = 0,
 ) -> int {
 	if stderr_w.procedure == nil {
 		return EXIT_RUNTIME
@@ -362,7 +383,7 @@ print_tape_error :: proc(
 		at, sent = ex.at, exceeded_sentence(ex.kind)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent)
+		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset)
 		return EXIT_RUNTIME
 	}
 	msg := tape.error_message(err_buf[:], err, msg_src, e.format)

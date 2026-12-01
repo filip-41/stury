@@ -94,10 +94,10 @@ open_readable_file :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer,
 		f = os.stdin
 	} else {
 		ferr: os.Error
-		f, ferr = os.open(path)
+		f, ferr = open_input_path(path, alloc)
 		if ferr != nil {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not open %s: %s\n", path, os.error_string(ferr))
+				fmt.wprintf(stderr_w, "stury: error: Could not open %s: %s\n", path, format_os_error(ferr))
 			}
 			return nil, false, 0, false, false
 		}
@@ -122,19 +122,37 @@ open_readable_file :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer,
 	return f, close_f, size_hint, is_regular, true
 }
 
+@(private)
+stdin_is_regular :: proc(alloc: runtime.Allocator) -> bool {
+	if fi, serr := os.fstat(os.stdin, alloc); serr == nil {
+		is_reg := fi.type == .Regular
+		os.file_info_delete(fi, alloc)
+		return is_reg
+	}
+	return false
+}
+
+@(private)
+has_utf8_bom :: #force_inline proc "contextless" (b: []u8) -> bool {
+	return len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF
+}
+
 // Streaming byte source for a single path or stdin.
 // Slices returned by `byte_stream_next_raw_line` view `buf` directly and stay valid until the next
 // `byte_stream_next_*` call or `byte_stream_close`, because compaction happens only before scanning/refilling.
 Byte_Stream :: struct {
-	file:       ^os.File,
-	close_file: bool,
-	mem_buf:    []u8,
-	mem_off:    int,
-	buf:        [dynamic]u8,
-	off:        int,
-	eof:        bool,
-	err:        os.Error,
-	alloc:      runtime.Allocator,
+	file:              ^os.File,
+	close_file:        bool,
+	mem_buf:           []u8,
+	mem_off:           int,
+	buf:               [dynamic]u8,
+	off:               int,
+	eof:               bool,
+	err:               os.Error,
+	flush_before_read: ^Out_Stream,
+	before_read_fn:    proc(rawptr),
+	before_read_data:  rawptr,
+	alloc:             runtime.Allocator,
 }
 
 byte_stream_open :: proc(path: string, stdin_override: Maybe([]u8), stderr_w: io.Writer, alloc: runtime.Allocator) -> (bs: Byte_Stream, ok: bool) {
@@ -173,7 +191,7 @@ byte_stream_close :: proc(bs: ^Byte_Stream) {
 	bs.buf = nil
 }
 
-@(private = "file")
+@(private)
 byte_stream_unread :: proc(bs: ^Byte_Stream) -> []u8 {
 	return bs.mem_buf[bs.mem_off:] if bs.file == nil else bs.buf[bs.off:]
 }
@@ -208,6 +226,12 @@ byte_stream_consume :: proc(bs: ^Byte_Stream, n: int) {
 @(private = "file")
 byte_stream_fill :: proc(bs: ^Byte_Stream) -> bool {
 	if bs.eof || bs.file == nil { return false }
+	if bs.before_read_fn != nil {
+		bs.before_read_fn(bs.before_read_data)
+	}
+	if bs.flush_before_read != nil && bs.flush_before_read.cursor > 0 {
+		_ = out_stream_flush(bs.flush_before_read)
+	}
 	byte_stream_compact(bs, force = true)
 	chunk: [65536]u8 = ---
 	n, err := os.read(bs.file, chunk[:])
@@ -226,6 +250,226 @@ byte_stream_fill :: proc(bs: ^Byte_Stream) -> bool {
 	return false
 }
 
+@(private)
+byte_stream_strip_leading_bom :: proc(bs: ^Byte_Stream) -> os.Error {
+	for len(byte_stream_unread(bs)) < 3 && !bs.eof {
+		rem := byte_stream_unread(bs)
+		if len(rem) >= 1 && rem[0] != 0xEF { return nil }
+		if len(rem) >= 2 && rem[1] != 0xBB { return nil }
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return bs.err
+	}
+	if rem := byte_stream_unread(bs); has_utf8_bom(rem) {
+		byte_stream_consume(bs, 3)
+	}
+	return nil
+}
+
+// Reads one complete JSON value from a streaming byte source, returning its raw slice in `out`
+// and updating `line_num` (0-based newline count before the end of the value).
+@(private)
+byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before: ^i64) -> (has: bool, start_line: i64, err: os.Error) {
+	byte_stream_compact(bs)
+	clear(out)
+	// Skip leading JSON whitespace.
+	for {
+		rem := byte_stream_unread(bs)
+		ws := 0
+		for ws < len(rem) {
+			c := rem[ws]
+			if c == ' ' || c == '\t' || c == '\r' {
+				ws += 1
+			} else if c == '\n' {
+				lines_before^ += 1
+				ws += 1
+			} else {
+				break
+			}
+		}
+		if ws > 0 {
+			byte_stream_consume(bs, ws)
+			rem = byte_stream_unread(bs)
+		}
+		if len(rem) > 0 {
+			break
+		}
+		if !byte_stream_fill(bs) {
+			return false, lines_before^, bs.err
+		}
+	}
+
+	start_line = lines_before^
+	first := byte_stream_unread(bs)[0]
+	is_json_delim :: proc "contextless" (c: u8) -> bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+			c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == '"'
+	}
+
+	scan_pos := 0
+	if first == '{' || first == '[' {
+		depth := 0
+		in_str := false
+		esc := false
+		for {
+			rem := byte_stream_unread(bs)
+			for scan_pos < len(rem) {
+				c := rem[scan_pos]
+				scan_pos += 1
+				if c == '\n' {
+					lines_before^ += 1
+				}
+				if in_str {
+					if esc {
+						esc = false
+					} else if c == '\\' {
+						esc = true
+					} else if c == '"' {
+						in_str = false
+					}
+				} else {
+					switch c {
+					case '"':
+						in_str = true
+					case '{', '[':
+						depth += 1
+					case '}', ']':
+						depth -= 1
+						if depth == 0 {
+							if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
+								return false, start_line, aerr
+							}
+							byte_stream_consume(bs, scan_pos)
+							return true, start_line, nil
+						}
+					}
+				}
+			}
+			if !byte_stream_fill(bs) {
+				if bs.err != nil { return false, start_line, bs.err }
+				rem = byte_stream_unread(bs)
+				if _, aerr := append(out, ..rem); aerr != nil {
+					return false, start_line, aerr
+				}
+				byte_stream_consume(bs, len(rem))
+				return true, start_line, nil
+			}
+		}
+	} else if first == '"' {
+		scan_pos = 1
+		esc := false
+		for {
+			rem := byte_stream_unread(bs)
+			for scan_pos < len(rem) {
+				c := rem[scan_pos]
+				scan_pos += 1
+				if c == '\n' {
+					lines_before^ += 1
+				}
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
+						return false, start_line, aerr
+					}
+					byte_stream_consume(bs, scan_pos)
+					return true, start_line, nil
+				}
+			}
+			if !byte_stream_fill(bs) {
+				if bs.err != nil { return false, start_line, bs.err }
+				rem = byte_stream_unread(bs)
+				if _, aerr := append(out, ..rem); aerr != nil {
+					return false, start_line, aerr
+				}
+				byte_stream_consume(bs, len(rem))
+				return true, start_line, nil
+			}
+		}
+	} else if first == '}' || first == ']' || first == ':' || first == ',' {
+		if _, aerr := append(out, first); aerr != nil {
+			return false, start_line, aerr
+		}
+		byte_stream_consume(bs, 1)
+		return true, start_line, nil
+	} else {
+		// Primitive token (number, true, false, null, or invalid token): wait for delimiter or EOF.
+		scan_pos = 1
+		for {
+			rem := byte_stream_unread(bs)
+			for scan_pos < len(rem) {
+				c := rem[scan_pos]
+				if is_json_delim(c) {
+					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
+						return false, start_line, aerr
+					}
+					byte_stream_consume(bs, scan_pos)
+					return true, start_line, nil
+				}
+				scan_pos += 1
+			}
+			if !byte_stream_fill(bs) {
+				if bs.err != nil { return false, start_line, bs.err }
+				rem = byte_stream_unread(bs)
+				if _, aerr := append(out, ..rem); aerr != nil {
+					return false, start_line, aerr
+				}
+				byte_stream_consume(bs, len(rem))
+				return true, start_line, nil
+			}
+		}
+	}
+}
+
+// Reads one complete DSV (CSV/TSV) row including its trailing newline, respecting RFC 4180 quotes for CSV.
+@(private)
+byte_stream_next_dsv_row :: proc(bs: ^Byte_Stream, is_csv: bool, out: ^[dynamic]u8, lines_before: ^i64) -> (has: bool, start_line: i64, err: os.Error) {
+	byte_stream_compact(bs)
+	clear(out)
+	for len(byte_stream_unread(bs)) == 0 {
+		if !byte_stream_fill(bs) {
+			return false, lines_before^, bs.err
+		}
+	}
+	start_line = lines_before^
+	scan_pos := 0
+	in_quote := false
+	for {
+		rem := byte_stream_unread(bs)
+		for scan_pos < len(rem) {
+			c := rem[scan_pos]
+			scan_pos += 1
+			if is_csv && c == '"' {
+				in_quote = !in_quote
+			} else if c == '\n' {
+				lines_before^ += 1
+				if !in_quote {
+					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
+						return false, start_line, aerr
+					}
+					byte_stream_consume(bs, scan_pos)
+					return true, start_line, nil
+				}
+			}
+		}
+		if !byte_stream_fill(bs) {
+			if bs.err != nil { return false, start_line, bs.err }
+			rem = byte_stream_unread(bs)
+			if len(rem) == 0 { return false, start_line, nil }
+			if _, aerr := append(out, ..rem); aerr != nil {
+				return false, start_line, aerr
+			}
+			byte_stream_consume(bs, len(rem))
+			return true, start_line, nil
+		}
+	}
+}
+
 byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: bool, had_nl: bool, err: os.Error) {
 	byte_stream_compact(bs)
 	scan_pos := 0
@@ -233,7 +477,11 @@ byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: 
 		rem := byte_stream_unread(bs)
 		if rel := bytes.index_byte(rem[scan_pos:], '\n'); rel >= 0 {
 			i := scan_pos + rel
-			line_out^ = string(rem[:i - 1 if (i > 0 && rem[i - 1] == '\r') else i])
+			when ODIN_OS == .Windows {
+				line_out^ = string(rem[:i - 1 if (i > 0 && rem[i - 1] == '\r') else i])
+			} else {
+				line_out^ = string(rem[:i])
+			}
 			byte_stream_consume(bs, i + 1)
 			return true, true, nil
 		}
@@ -324,7 +572,7 @@ byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8
 	}
 }
 
-@(private = "file")
+@(private)
 read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w: io.Writer, alloc: runtime.Allocator) -> ([]u8, bool) {
 	cap_hint := min(size_hint, 1 << 30) if size_hint > 0 else 4096
 	buf, berr := make([dynamic]u8, 0, cap_hint, alloc)
