@@ -582,3 +582,102 @@ string_escaped_surrogates_and_utf8_tail :: proc(t: ^testing.T) {
 	}
 	tape.destroy(&long_doc)
 }
+
+// Exercises 64-byte block-boundary `\uXXXX` and surrogate pairs in `string_escaped_scan`, dense short-run escape
+// decoding in `decode_vec16`, and inline surrogate-pair decoding in `decode_unicode_into`.
+@(test)
+string_escaped_block_boundary_and_dense_decode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	tail_pad := strings.repeat("z", 80, context.temp_allocator)
+
+	// Sweep escape start offset across lanes 50..63 from the first backslash (`bs`).
+	for off in 50 ..= 63 {
+		// Leading `\n` places `bs` at byte 2; `off - 2` ASCII filler bytes place the boundary escape at lane `off`.
+		prefix := strings.repeat("a", off - 2, context.temp_allocator)
+		want_pre := strings.concatenate({"\n", prefix}, context.temp_allocator)
+
+		// 1. Valid BMP `\u00e9` straddling the 64-byte boundary.
+		bmp_src := strings.concatenate({`["\n`, prefix, `\u00e9`, tail_pad, `"]`}, context.temp_allocator)
+		bmp_want := strings.concatenate({want_pre, "é", tail_pad}, context.temp_allocator)
+		doc, err := json.build(transmute([]u8)bmp_src)
+		testing.expectf(t, err == nil, "boundary bmp off=%d: %v", off, err)
+		if err == nil {
+			buf := make([]u8, len(bmp_src), context.temp_allocator)
+			got, ok := tape.node_text(&doc, 1, buf)
+			testing.expectf(t, ok && got == bmp_want, "boundary bmp decode off=%d", off)
+		}
+		tape.destroy(&doc)
+		testing.expectf(t, json.validate(transmute([]u8)bmp_src) == nil, "boundary bmp validate off=%d", off)
+
+		// 2. Valid surrogate pair `\uD83D\uDE00` straddling the 64-byte boundary.
+		pair_src := strings.concatenate({`["\n`, prefix, `\uD83D\uDE00`, tail_pad, `"]`}, context.temp_allocator)
+		pair_want := strings.concatenate({want_pre, "😀", tail_pad}, context.temp_allocator)
+		pdoc, perr := json.build(transmute([]u8)pair_src)
+		testing.expectf(t, perr == nil, "boundary pair off=%d: %v", off, perr)
+		if perr == nil {
+			buf := make([]u8, len(pair_src), context.temp_allocator)
+			got, ok := tape.node_text(&pdoc, 1, buf)
+			testing.expectf(t, ok && got == pair_want, "boundary pair decode off=%d", off)
+		}
+		tape.destroy(&pdoc)
+
+		// 3. Lone high surrogate at boundary -> Bad_Escape strictly, U+FFFD under `.Lone_Surrogate`.
+		lone_hi := strings.concatenate({`["\n`, prefix, `\uD83D`, tail_pad, `"]`}, context.temp_allocator)
+		k_hi, _ := fault_of(json.validate(transmute([]u8)lone_hi))
+		testing.expectf(t, k_hi == .Bad_Escape, "boundary lone high off=%d: %v", off, k_hi)
+		ldoc, lerr := json.build(transmute([]u8)lone_hi, opts = {tolerate = {.Lone_Surrogate}})
+		testing.expectf(t, lerr == nil, "boundary lax lone high off=%d: %v", off, lerr)
+		if lerr == nil {
+			buf := make([]u8, len(lone_hi) * 3, context.temp_allocator)
+			got, ok := tape.node_text(&ldoc, 1, buf)
+			testing.expectf(t, ok && got == strings.concatenate({want_pre, "\uFFFD", tail_pad}, context.temp_allocator), "boundary lax lone high decode off=%d", off)
+		}
+		tape.destroy(&ldoc)
+
+		// 4. Lone low surrogate at boundary -> Bad_Escape.
+		lone_lo := strings.concatenate({`["\n`, prefix, `\uDE00`, tail_pad, `"]`}, context.temp_allocator)
+		k_lo, _ := fault_of(json.validate(transmute([]u8)lone_lo))
+		testing.expectf(t, k_lo == .Bad_Escape, "boundary lone low off=%d: %v", off, k_lo)
+
+		// 5. High surrogate followed by non-low `\u0041` at boundary -> Bad_Escape.
+		bad_pair := strings.concatenate({`["\n`, prefix, `\uD83D\u0041`, tail_pad, `"]`}, context.temp_allocator)
+		k_bp, _ := fault_of(json.validate(transmute([]u8)bad_pair))
+		testing.expectf(t, k_bp == .Bad_Escape, "boundary bad pair off=%d: %v", off, k_bp)
+
+		// 6. Escaped backslash right before `uD83D` (literal `\uD83D`, not a surrogate escape).
+		esc_bs := strings.concatenate({`["\n`, prefix, `\\uD83D`, tail_pad, `"]`}, context.temp_allocator)
+		ebdoc, eberr := json.build(transmute([]u8)esc_bs)
+		testing.expectf(t, eberr == nil, "boundary escaped backslash off=%d: %v", off, eberr)
+		if eberr == nil {
+			buf := make([]u8, len(esc_bs), context.temp_allocator)
+			got, ok := tape.node_text(&ebdoc, 1, buf)
+			testing.expectf(t, ok && got == strings.concatenate({want_pre, `\uD83D`, tail_pad}, context.temp_allocator), "boundary escaped backslash decode off=%d", off)
+		}
+		tape.destroy(&ebdoc)
+	}
+
+	// Dense short-run escapes exercising `decode_vec16` (16..63 bytes) and inline surrogate pairs.
+	Dense :: struct {
+		raw, want: string,
+	}
+	dense := []Dense {
+		{`\ta\tb\nc\r\"d\\e\/f\bg\f`, "\ta\tb\nc\r\"d\\e/f\bg\f"},
+		{`\tab\tcd\nef\rgh\"ij\\kl`, "\tab\tcd\nef\rgh\"ij\\kl"},
+		{`\tabc\tdef\nghi\rjkl\"mno`, "\tabc\tdef\nghi\rjkl\"mno"},
+		{`\n\t\r\"\\\/\b\f\n\t\r\"\\`, "\n\t\r\"\\/\b\f\n\t\r\"\\"},
+		{`\uD83D\uDE00a\uD83D\uDE01bc\uD83D\uDE02`, "😀a😁bc😂"},
+		{`x\u0041\u00e9\u4e2d\uD83D\uDE80yz`, "xAé中🚀yz"},
+	}
+	for c in dense {
+		src := strings.concatenate({`["`, c.raw, `"]`}, context.temp_allocator)
+		doc, err := json.build(transmute([]u8)src)
+		testing.expectf(t, err == nil, "dense %q: %v", c.raw, err)
+		if err == nil {
+			buf: [128]u8
+			got, ok := tape.node_text(&doc, 1, buf[:])
+			testing.expectf(t, ok && got == c.want, "dense %q: got %q want %q", c.raw, got, c.want)
+		}
+		tape.destroy(&doc)
+	}
+}

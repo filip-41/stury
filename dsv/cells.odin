@@ -32,7 +32,16 @@ cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo,
 	if role == .Value && hi == field_lo {
 		kind = .Null
 	} else if role == .Value && infer && spelling == 0 {
-		return infer_cell(base, u64(lo), u32(n))
+		c := base[lo]
+		if c - '0' <= 9 || c == '-' {
+			return infer_cell(base, u64(lo), u32(n))
+		}
+		if c == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x65757274 {
+			return {u64(lo), 4, .True, .Value, 0}
+		}
+		if c == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x736c6166 && base[lo + 4] == 'e' {
+			return {u64(lo), 5, .False, .Value, 0}
+		}
 	}
 	return {u64(lo), u32(n), kind, role, spelling}
 }

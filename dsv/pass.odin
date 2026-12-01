@@ -42,8 +42,8 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	widest:     int, // the most cells a record had
 	// The header's cells as the `Key` tokens a data cell names its column with.
 	keys:       []tape.Token,
-	// With `.Columns`, the columns whose keys the hook takes, by `column_bit`. The first record the hook read whole
-	// sets it. Until then it holds every column, and `taken` gathers the columns the hook did not skip in that record.
+	// With `.Columns`, the columns whose keys the hook takes: bits 0..63 in `columns`, bits 64..254 and bit 255
+	// (overflow) in `columns_hi`. Keeping the low 64 bits as a plain `u64` avoids array indexing on tables <= 64 cols.
 	columns:    u64,
 	taken:      u64,
 	learnt:     bool,
@@ -84,6 +84,9 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	// The comment lines before this byte precede the header and were given as the text's own.
 	given:      int,
 	tolerated:  bool, // the walk took a rule of `tolerate`
+	// High 192 bits (columns 64..254, plus bit 255 overflow) of the `.Columns` masks, kept cold at the end of `Pass`.
+	columns_hi: [3]u64,
+	taken_hi:   [3]u64,
 }
 
 // The bit a read of one record sets in its pass's capabilities. Such a pass starts at the record's first byte in the
@@ -190,10 +193,6 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 	delim := w.delim
 	comment := opts.comment
 	_ = comment
-	// All ones for a comment byte, 0 for none, so a pass with comment code and no comment byte starts no comment line at
-	// a NUL, which a text's last block is padded with.
-	comment_on := u64(0) - u64(comment != 0)
-	_ = comment_on
 
 	pos, resumed := piece_resumes(w, PIECE)
 	if !resumed {
@@ -282,120 +281,223 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 				blk_cr, blk_prev_cr := u64(0), last_cr
 			}
 			when S == .Csv {
-				m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, delim), kernel.eq(b, '\n'), kernel.eq(b, '\r')})
-				q, d, nl, crm := m[0], m[1], m[2], m[3]
-				// A comment line's bytes are text: they make no separator, open no quoted cell and hold no CR, and its
-				// LF still ends the line. Each run is cleared from `q`, `d` and `crm` before the next line start is
-				// judged, so a quote in a comment line does not flip the quoted-cell state.
-				when COMMENTS {
-					if w.in_comment != 0 {
-						run, lf := comment_span(nl, 0, true)
-						cb |= run
-						clfs |= lf
-						q &= ~run
-						d &= ~run
-						crm &= ~run
-					}
-					remaining := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment)) & comment_on
-					for remaining != 0 {
-						s := remaining & -remaining
-						remaining &~= s
-						if quoted || q != 0 {
-							// Under `.Bare_Quote` the quotes before a line start pair up without its bare ones, which
-							// the quote loop below would drop only after the comment lines are cleared.
-							if .Bare_Quote in opts.tolerate {
+				when !COMMENTS {
+					if !quoted {
+						q_blk := kernel.eq(b, '"')
+						cr_blk := kernel.eq(b, '\r')
+						if intrinsics.expect(last_cr == 0 && !kernel.any_lane(kernel.either(q_blk, cr_blk)), true) {
+							m := kernel.pack_n([2]kernel.Block{kernel.eq(b, delim), kernel.eq(b, '\n')})
+							seps = m[0] | m[1]
+							lfs = m[1]
+							start = seps >> 63
+						} else {
+							m := kernel.pack_n([4]kernel.Block{q_blk, kernel.eq(b, delim), kernel.eq(b, '\n'), cr_blk})
+							q, d, nl, crm := m[0], m[1], m[2], m[3]
+							if q == 0 {
+								seps = d | nl
+								lfs = nl
+								when PIECE && H == hook.No_Hooks {
+									blk_cr = crm
+								}
+								bad, carried := cr_fault(last_cr, crm, nl)
+								if carried {
+									fault = pos - 1
+								} else if bad != 0 {
+									fault = pos + int(intrinsics.count_trailing_zeros(bad))
+								}
+								start = seps >> 63
+								last_cr = crm >> 63
+							} else {
+								quoted = true
+								instr, closing, cr, bad, bare: u64
+								carried: bool
 								for {
-									_, _, _, bare := quote_masks(T, q, d | nl, in_quote, start, close)
-									if bare &= s - 1; bare == 0 {
+									instr = kernel.prefix_xor(T, q) ~ in_quote
+									open := q & instr
+									closing = q & ~instr
+									seps = (d | nl) & ~instr
+									lfs = nl & ~instr
+									cr = crm & ~instr
+									after := closing << 1 | close
+									bare = open & ~(seps << 1 | start | after)
+									bad = bare | after & ~(q | d | nl | crm | ~valid)
+									cr_bad, c := cr_fault(last_cr, cr, nl)
+									bad |= cr_bad
+									carried = c
+									first := bad & -bad
+									if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
 										break
 									}
-									q &~= bare & -bare
+									q &~= first
 									w.tolerated = true
 								}
-							}
-							if s & (kernel.prefix_xor(T, q) ~ in_quote) != 0 {
-								continue
+								when EMIT {
+									bs = (closing << 1 | close) & q
+								}
+								if carried {
+									fault = pos - 1
+								} else if bad != 0 {
+									fault = pos + int(intrinsics.count_trailing_zeros(bad))
+								}
+								in_quote = u64(0) - (instr >> 63)
+								start = seps >> 63
+								close = closing >> 63
+								last_cr = cr >> 63
+								when PIECE && H == hook.No_Hooks {
+									blk_cr = cr
+								}
 							}
 						}
-						run, lf := comment_span(nl, s, false)
-						cb |= run
-						clfs |= lf
-						q &= ~run
-						d &= ~run
-						crm &= ~run
+					} else {
+						m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, delim), kernel.eq(b, '\n'), kernel.eq(b, '\r')})
+						q, d, nl, crm := m[0], m[1], m[2], m[3]
+						instr, closing, cr, bad, bare: u64
+						carried: bool
+						for {
+							instr = kernel.prefix_xor(T, q) ~ in_quote
+							open := q & instr
+							closing = q & ~instr
+							seps = (d | nl) & ~instr
+							lfs = nl & ~instr
+							cr = crm & ~instr
+							after := closing << 1 | close
+							bare = open & ~(seps << 1 | start | after)
+							bad = bare | after & ~(q | d | nl | crm | ~valid)
+							cr_bad, c := cr_fault(last_cr, cr, nl)
+							bad |= cr_bad
+							carried = c
+							first := bad & -bad
+							if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
+								break
+							}
+							q &~= first
+							w.tolerated = true
+						}
+						when EMIT {
+							bs = (closing << 1 | close) & q
+						}
+						if carried {
+							fault = pos - 1
+						} else if bad != 0 {
+							fault = pos + int(intrinsics.count_trailing_zeros(bad))
+						}
+						in_quote = u64(0) - (instr >> 63)
+						start = seps >> 63
+						close = closing >> 63
+						last_cr = cr >> 63
+						when PIECE && H == hook.No_Hooks {
+							blk_cr = cr
+						}
 					}
-					w.in_comment = cb >> 63
-				}
-				// With no quote byte in this block and none in any earlier block, no quoted cell is open, so every
-				// separator is a delimiter or an LF, no quote placement needs judging, and `in_quote` stays clear.
-				if !quoted && q == 0 {
-					seps = d | nl
-					lfs = nl
-					when PIECE && H == hook.No_Hooks {
-						blk_cr = crm
-					}
-					bad, carried := cr_fault(last_cr, crm, nl)
-					if carried {
-						fault = pos - 1
-					} else if bad != 0 {
-						fault = pos + int(intrinsics.count_trailing_zeros(bad))
-					}
-					start = seps >> 63
-					last_cr = crm >> 63
 				} else {
-					quoted = true
-					instr, closing, cr, bad, bare: u64
-					carried: bool
-					for {
-						// Once a text has held a quote every block takes this path, as a branch per block on its own
-						// quotes mispredicts on a text that quotes some cells and not others.
-						instr = kernel.prefix_xor(T, q) ~ in_quote
-						open := q & instr
-						closing = q & ~instr
-						seps = (d | nl) & ~instr
-						lfs = nl & ~instr
-						cr = crm & ~instr
-						// A quote opens a cell only at the cell's first byte. A closing quote may be followed only by a
-						// quote that doubles it, the delimiter, LF, CR or the end of the text.
-						after := closing << 1 | close
-						bare = open & ~(seps << 1 | start | after)
-						// `open` is a quote that starts a run of quoted bytes. `~valid` keeps the zero padding past the
-						// text's end from faulting after a closing quote at the last byte.
-						bad = bare | after & ~(q | d | nl | crm | ~valid)
-						cr_bad, c := cr_fault(last_cr, cr, nl)
-						bad |= cr_bad
-						carried = c
-						// Under `.Bare_Quote` a tolerated bare quote is no quote, and the block's quotes pair up again
-						// without it.
-						first := bad & -bad
-						if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
-							break
+					m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, delim), kernel.eq(b, '\n'), kernel.eq(b, '\r')})
+					q, d, nl, crm := m[0], m[1], m[2], m[3]
+					// A comment line's bytes are text: they make no separator, open no quoted cell and hold no CR, and its
+					// LF still ends the line. Each run is cleared from `q`, `d` and `crm` before the next line start is
+					// judged, so a quote in a comment line does not flip the quoted-cell state.
+					if intrinsics.expect(comment != 0, false) {
+						if w.in_comment != 0 {
+							run, lf := comment_span(nl, 0, true)
+							cb |= run
+							clfs |= lf
+							q &= ~run
+							d &= ~run
+							crm &= ~run
 						}
-						q &~= first
-						w.tolerated = true
+						remaining := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment))
+						for remaining != 0 {
+							s := remaining & -remaining
+							remaining &~= s
+							if quoted || q != 0 {
+								if .Bare_Quote in opts.tolerate {
+									for {
+										_, _, _, bare := quote_masks(T, q, d | nl, in_quote, start, close)
+										if bare &= s - 1; bare == 0 {
+											break
+										}
+										q &~= bare & -bare
+										w.tolerated = true
+									}
+								}
+								if s & (kernel.prefix_xor(T, q) ~ in_quote) != 0 {
+									continue
+								}
+							}
+							run, lf := comment_span(nl, s, false)
+							cb |= run
+							clfs |= lf
+							q &= ~run
+							d &= ~run
+							crm &= ~run
+						}
+						w.in_comment = cb >> 63
+						w.line = nl >> 63
 					}
-					// A quote that opens right after a closing one is the second of a `""`, which a cell's decode
-					// reads.
-					when EMIT {
-						bs = (closing << 1 | close) & q
-					}
-					if carried {
-						fault = pos - 1
-					} else if bad != 0 {
-						fault = pos + int(intrinsics.count_trailing_zeros(bad))
-					}
-					// All ones when the block ended inside a quoted cell, the mask the next block's run starts from.
-					in_quote = u64(0) - (instr >> 63)
-					start = seps >> 63
-					close = closing >> 63
-					last_cr = cr >> 63
-					when PIECE && H == hook.No_Hooks {
-						blk_cr = cr
+					if !quoted && q == 0 {
+						seps = d | nl
+						lfs = nl
+						when PIECE && H == hook.No_Hooks {
+							blk_cr = crm
+						}
+						bad, carried := cr_fault(last_cr, crm, nl)
+						if carried {
+							fault = pos - 1
+						} else if bad != 0 {
+							fault = pos + int(intrinsics.count_trailing_zeros(bad))
+						}
+						start = seps >> 63
+						last_cr = crm >> 63
+					} else {
+						quoted = true
+						instr, closing, cr, bad, bare: u64
+						carried: bool
+						for {
+							instr = kernel.prefix_xor(T, q) ~ in_quote
+							open := q & instr
+							closing = q & ~instr
+							seps = (d | nl) & ~instr
+							lfs = nl & ~instr
+							cr = crm & ~instr
+							after := closing << 1 | close
+							bare = open & ~(seps << 1 | start | after)
+							bad = bare | after & ~(q | d | nl | crm | ~valid)
+							cr_bad, c := cr_fault(last_cr, cr, nl)
+							bad |= cr_bad
+							carried = c
+							first := bad & -bad
+							if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
+								break
+							}
+							q &~= first
+							w.tolerated = true
+						}
+						when EMIT {
+							bs = (closing << 1 | close) & q
+						}
+						if carried {
+							fault = pos - 1
+						} else if bad != 0 {
+							fault = pos + int(intrinsics.count_trailing_zeros(bad))
+						}
+						in_quote = u64(0) - (instr >> 63)
+						start = seps >> 63
+						close = closing >> 63
+						last_cr = cr >> 63
+						when PIECE && H == hook.No_Hooks {
+							blk_cr = cr
+						}
 					}
 				}
 			} else {
-				m := kernel.pack_n([3]kernel.Block{kernel.eq(b, delim), kernel.eq(b, '\n'), kernel.eq(b, '\r')})
-				d, nl, crm := m[0], m[1], m[2]
+				cr_blk := kernel.eq(b, '\r')
+				d, nl, crm: u64
+				if intrinsics.expect(last_cr == 0 && !kernel.any_lane(cr_blk), true) {
+					m := kernel.pack_n([2]kernel.Block{kernel.eq(b, delim), kernel.eq(b, '\n')})
+					d, nl = m[0], m[1]
+				} else {
+					m := kernel.pack_n([3]kernel.Block{kernel.eq(b, delim), kernel.eq(b, '\n'), cr_blk})
+					d, nl, crm = m[0], m[1], m[2]
+				}
 				when S == .Tsv {
 					// A block with no backslash holds no escaped cell, so the mask is packed only for a block that
 					// holds one.
@@ -408,24 +510,29 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 				lfs = nl
 				// A comment line's bytes are text, its LF ends the line, and a backslash in it opens no escape.
 				when COMMENTS {
-					starts := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment)) & comment_on
-					cb, clfs = comment_span(nl, starts, w.in_comment != 0)
-					d &= ~cb
-					crm &= ~cb
-					bs &= ~cb
-					seps = d | nl
-					w.in_comment = cb >> 63
+					if intrinsics.expect(comment != 0, false) {
+						starts := ((nl << 1) | w.line) & kernel.pack(kernel.eq(b, comment))
+						cb, clfs = comment_span(nl, starts, w.in_comment != 0)
+						d &= ~cb
+						crm &= ~cb
+						bs &= ~cb
+						seps = d | nl
+						w.in_comment = cb >> 63
+						w.line = nl >> 63
+					}
 				}
-				when PIECE && H == hook.No_Hooks {
-					blk_cr = crm
+				if intrinsics.expect(last_cr != 0 || crm != 0, false) {
+					when PIECE && H == hook.No_Hooks {
+						blk_cr = crm
+					}
+					bad, carried := cr_fault(last_cr, crm, nl)
+					if carried {
+						fault = pos - 1
+					} else if bad != 0 {
+						fault = pos + int(intrinsics.count_trailing_zeros(bad))
+					}
+					last_cr = crm >> 63
 				}
-				bad, carried := cr_fault(last_cr, crm, nl)
-				if carried {
-					fault = pos - 1
-				} else if bad != 0 {
-					fault = pos + int(intrinsics.count_trailing_zeros(bad))
-				}
-				last_cr = crm >> 63
 				when S == .Tsv {
 					// A backslash must open one of the five escapes. Any other byte after it is a `.Bad_Escape` fault
 					// at the backslash.
@@ -435,9 +542,6 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 						}
 					}
 				}
-			}
-			when COMMENTS {
-				w.line = nl >> 63
 			}
 			_ = bs
 
@@ -719,6 +823,7 @@ pass_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), n: i
 	}
 	when .Columns in C {
 		w.columns = ~u64(0)
+		w.columns_hi = {~u64(0), ~u64(0), ~u64(0)}
 	}
 }
 

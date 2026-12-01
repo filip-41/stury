@@ -166,7 +166,7 @@ credit_spelling :: #force_inline proc "contextless" (credit: u32) -> u16 {
 
 // Clears escape-credit bits from a text spelling before storing a token in a `Document`.
 without_credit :: #force_inline proc "contextless" (spelling: u16) -> u16 {
-	return spelling &~ (SPELLING_CREDIT_EXACT | SPELLING_CREDIT)
+	return spelling &~ (SPELLING_CREDIT_EXACT | SPELLING_CREDIT) if spelling & SPELLING_CREDIT_EXACT != 0 else spelling
 }
 
 // Extracts the escape-length credit from a text spelling. Callers must check `SPELLING_CREDIT_EXACT` first.

@@ -77,7 +77,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 		h.replay.fixed, h.replay.cells = .Ragged not_in p.tolerate, cells[:]
 	}
 	r: hook.Walk_Result
-	when .Columns in C && S == .Csv && !LAX {
+	when .Columns in C && !LAX {
 		if h.alike && len(w.keys) >= MASKED_WIDTH {
 			// The same walk state read by the instance that takes the learnt columns by mask.
 			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(&w)

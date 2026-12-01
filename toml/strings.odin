@@ -13,10 +13,29 @@ import "stury:lib/core/tape"
 // text. A string's or quoted key's span holds its text without its quotes, and a multi-line string's without the line
 // end right after its opening quotes, which `bounds` gives back.
 
-// The spelling of a quoted text of `style`, with `SPELLING_DECODE` when its text is not its bytes.
+// TOML-private spelling bit (bit 14, shared with date kind bits on unquoted dated tokens): set only together with
+// `tape.SPELLING_QUOTED` on basic double-quoted strings whose span contains only printable ASCII `0x20..0x7E`
+// excluding `"` and `\`, so `toml.write` can memcpy `doc.src[lo-1:][:n+2]` verbatim.
 @(private)
-string_spelling :: #force_inline proc "contextless" (style: tape.Style, decodes: bool) -> u16 {
-	return tape.SPELLING_QUOTED | tape.text_style_bits(style) | (tape.SPELLING_DECODE if decodes else 0)
+SPELLING_CLEAN :: u16(1) << 14
+
+@(private)
+SPELLING_CLEAN_QUOTED :: SPELLING_CLEAN | tape.SPELLING_QUOTED
+
+#assert(SPELLING_CLEAN & (tape.SPELLING_SHARED | tape.TEXT_STYLE) == 0)
+
+// The spelling of a quoted text of `style`, with `SPELLING_DECODE` when its text is not its bytes, and
+// `SPELLING_ASCII` / `SPELLING_CLEAN` when `clean_ascii` holds.
+@(private)
+string_spelling :: #force_inline proc "contextless" (style: tape.Style, decodes: bool, clean_ascii := false) -> u16 {
+	s := tape.SPELLING_QUOTED | tape.text_style_bits(style) | (tape.SPELLING_DECODE if decodes else 0)
+	if clean_ascii {
+		s |= tape.SPELLING_ASCII
+		if style == .Double {
+			s |= SPELLING_CLEAN
+		}
+	}
+	return s
 }
 
 @(private)
@@ -49,10 +68,9 @@ utf8_step :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int,
 scan_comment :: proc "contextless" (src: []u8, i: int) -> (end: int, v: Verdict) #no_bounds_check {
 	k := i + 1
 	for k < len(src) {
-		run := plain_run(src, k, 0)
-		k += run
-		if run == 16 {
-			continue
+		k = plain_run(src, k, 0)
+		if k >= len(src) {
+			return k, 0
 		}
 		b := src[k]
 		if b >= 0x80 {
@@ -124,22 +142,57 @@ scan_escape :: proc "contextless" (src: []u8, i: int, v11: bool) -> (next: int, 
 	return i + 2 + count, 0
 }
 
-// The count of bytes from `k` that a string closed by `quote` holds as they are, up to 16, and 0 within 16 bytes of the
-// text's end: printable ASCII but `quote` and, in a basic string, `\`. A tab, which a string holds too, ends the run,
-// and the scan judges it apart. A count below 16 stops at a byte of the text.
-@(private)
-plain_run :: #force_inline proc "contextless" (src: []u8, k: int, $quote: u8) -> int #no_bounds_check {
-	if k + 16 > len(src) {
-		return 0
-	}
-	when !kernel.NO_SIMD {
+when !kernel.NO_SIMD {
+	@(private = "file")
+	plain_stops16 :: #force_inline proc "contextless" (v: #simd[16]u8, $quote: u8) -> #simd[16]u8 {
 		V :: #simd[16]u8
-		v := kernel.load16(raw_data(src)[k:])
-		stops := simd.bit_or(simd.lanes_eq(v, V(quote)), kernel.control_or_high16(v, true))
+		stops := kernel.control_or_high16(v, true)
+		when quote != 0 {
+			stops = simd.bit_or(stops, simd.lanes_eq(v, V(quote)))
+		}
 		when quote == '"' {
 			stops = simd.bit_or(stops, simd.lanes_eq(v, V('\\')))
 		}
-		return int(kernel.first_lane16(stops))
+		return stops
+	}
+}
+
+// Advances `k` over printable ASCII bytes (`0x20..0x7E` excluding `quote`, and `\` when `quote == '"'`) using
+// 64-byte SIMD bulk chunks (4x16 B ORed) followed by 16-byte SIMD and tail scalar checks.
+// Returns the index of the first stop byte (or `len(src)`).
+@(private)
+plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -> int #no_bounds_check {
+	n := len(src)
+	p := raw_data(src)
+	k := k0
+	when !kernel.NO_SIMD {
+		for k + 16 <= n {
+			s0 := plain_stops16(kernel.load16(p[k:]), quote)
+			if kernel.any_lane16(s0) {
+				return k + int(kernel.first_lane16(s0))
+			}
+			k += 16
+			// Bulk 64-byte scan once a string or comment spans beyond 16 bytes.
+			for k + 64 <= n {
+				m0 := plain_stops16(kernel.load16(p[k:]), quote)
+				m1 := plain_stops16(kernel.load16(p[k + 16:]), quote)
+				m2 := plain_stops16(kernel.load16(p[k + 32:]), quote)
+				m3 := plain_stops16(kernel.load16(p[k + 48:]), quote)
+				if kernel.any_lane16(m0 | m1 | m2 | m3) {
+					if kernel.any_lane16(m0) {
+						return k + int(kernel.first_lane16(m0))
+					}
+					if kernel.any_lane16(m1) {
+						return k + 16 + int(kernel.first_lane16(m1))
+					}
+					if kernel.any_lane16(m2) {
+						return k + 32 + int(kernel.first_lane16(m2))
+					}
+					return k + 48 + int(kernel.first_lane16(m3))
+				}
+				k += 64
+			}
+		}
 	} else when ODIN_ENDIAN == .Little {
 		ONES :: u64(0x0101_0101_0101_0101)
 		HIGH :: u64(0x8080_8080_8080_8080)
@@ -156,49 +209,48 @@ plain_run :: #force_inline proc "contextless" (src: []u8, k: int, $quote: u8) ->
 			}
 			return m
 		}
-		p := raw_data(src)[k:]
-		if m := word_stops(kernel.load8(p)); m != 0 {
-			return int(intrinsics.count_trailing_zeros(m) >> 3)
-		}
-		if m := word_stops(kernel.load8(p[8:])); m != 0 {
-			return 8 + int(intrinsics.count_trailing_zeros(m) >> 3)
-		}
-		return 16
-	} else {
-		p := raw_data(src)[k:]
-		for i in 0 ..< 16 {
-			b := p[i]
-			if b < 0x20 || b >= 0x7f || (quote != 0 && b == quote) || (quote == '"' && b == '\\') {
-				return i
+		for k + 8 <= n {
+			if m := word_stops(kernel.load8(p[k:])); m != 0 {
+				return k + int(intrinsics.count_trailing_zeros(m) >> 3)
 			}
+			k += 8
 		}
-		return 16
 	}
+	for k < n {
+		b := p[k]
+		if b < 0x20 || b >= 0x7f || (quote != 0 && b == quote) || (quote == '"' && b == '\\') {
+			return k
+		}
+		k += 1
+	}
+	return k
 }
 
 // Scans a string on one line whose opening quote is at `i`, a literal one under `LITERAL` and else a basic one.
-// Returns the byte past its closing quote and whether it holds an escape, which a literal string has none of.
+// Returns the byte past its closing quote, whether it holds an escape, and whether every content byte is clean
+// printable ASCII (`0x20..0x7E` excluding `"` and `\`).
 @(private)
-scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool) -> (end: int, escaped: bool, v: Verdict) #no_bounds_check {
+scan_string :: proc "contextless" (src: []u8, i: int, v11: bool, $LITERAL: bool) -> (end: int, escaped: bool, clean_ascii: bool, v: Verdict) #no_bounds_check {
 	Q :: u8('\'') when LITERAL else u8('"')
 	k := i + 1
+	clean_ascii = true
 	for k < len(src) {
-		run := plain_run(src, k, Q)
-		k += run
-		if run == 16 {
-			continue
+		k = plain_run(src, k, Q)
+		if k >= len(src) {
+			break
 		}
-		if src[k] == Q {
-			return k + 1, escaped, 0
+		if intrinsics.expect(src[k] == Q, true) {
+			return k + 1, escaped, clean_ascii, 0
 		}
+		clean_ascii = false
 		again: bool
 		k, again, v = string_step(src, k, v11, LITERAL)
 		escaped ||= again
 		if v != 0 {
-			return k, escaped, v
+			return k, escaped, false, v
 		}
 	}
-	return k, escaped, bad(k, .Truncated, .Open_String)
+	return k, escaped, false, bad(k, .Truncated, .Open_String)
 }
 
 // Judges the byte at `k` of a string on one line, which is no closing quote and which a run of plain bytes stopped at,
@@ -224,7 +276,7 @@ string_step :: #force_no_inline proc "contextless" (src: []u8, k: int, v11: bool
 
 // The length of the run of byte `q` at `i`.
 @(private)
-quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int {
+quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int #no_bounds_check {
 	k := i
 	for k < len(src) && src[k] == q {
 		k += 1
@@ -234,7 +286,7 @@ quote_run :: #force_inline proc "contextless" (src: []u8, i: int, q: u8) -> int 
 
 // Judges the line end at `i`, LF or CR LF. Returns the byte past it, or the fault for a CR no LF follows.
 @(private)
-line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) {
+line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, v: Verdict) #no_bounds_check {
 	if src[i] == '\r' {
 		if i + 1 < len(src) && src[i + 1] == '\n' {
 			return i + 2, 0
@@ -245,12 +297,16 @@ line_end :: #force_inline proc "contextless" (src: []u8, i: int) -> (next: int, 
 }
 
 // Scans a multi-line string whose opening quotes are at `i`. A run of three to five quotes ends it, and the quotes
-// before the last three belong to the text. Returns the byte past it and whether it holds a backslash.
+// before the last three belong to the text. Uses `plain_run` to bulk-skip printable ASCII runs.
 @(private)
-scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bool) -> (end: int, escaped: bool, v: Verdict) {
+scan_multiline :: proc "contextless" (src: []u8, i: int, $LITERAL: bool, v11: bool) -> (end: int, escaped: bool, v: Verdict) #no_bounds_check {
 	q :: u8('\'') when LITERAL else u8('"')
 	k := i + 3
 	for k < len(src) {
+		k = plain_run(src, k, q)
+		if k >= len(src) {
+			break
+		}
 		b := src[k]
 		switch {
 		case b == q:

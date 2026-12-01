@@ -1,7 +1,10 @@
 package toml
 
 import "base:runtime"
+import "core:math"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -228,7 +231,7 @@ toml_spell_value :: proc(
 		return edit.refuse(.Unspellable_Value, "TOML has no null value", ref_base)
 	}
 
-	// Explicit datetime `.Tag`: validate tag name and value, then emit unquoted.
+	// Explicit datetime `.Tag`: validate tag name and value directly with `datetime_starts` + `scan_datetime`, then emit unquoted.
 	if len(tag) > 0 {
 		known_dt := tag == "datetime" || tag == "date-time" || tag == "date" || tag == "time" ||
 			tag == "date-local" || tag == "time-local" || tag == "datetime-local" ||
@@ -238,15 +241,59 @@ toml_spell_value :: proc(
 		}
 		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
-		chk := make([]u8, 4 + len(txt), scratch) or_return
-		defer delete(chk, scratch)
-		copy(chk[:4], "v = ")
-		copy(chk[4:], txt)
-		if validate(chk, spec, {}, scratch) != nil {
+		b := transmute([]u8)txt
+		if !datetime_starts(b, 0) {
+			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value", ref_base)
+		}
+		end, _, v := scan_datetime(b, 0, spec == .Toml_1_1)
+		if v != 0 || end != len(b) {
 			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value", ref_base)
 		}
 		append(out, txt) or_return
 		return nil
+	}
+
+	// Direct scalar fast path for replaced scalars with no style override (avoids `materialize_subtree` + `toml.write`).
+	if style == .None && n != nil && n.state == .Replaced {
+		nbuf: [64]u8 = ---
+		#partial switch n.val.kind {
+		case .True:
+			append(out, "true") or_return
+			return nil
+		case .False:
+			append(out, "false") or_return
+			return nil
+		case .Int:
+			ln := spell.put_i64(&nbuf[0], n.val.i)
+			append(out, ..nbuf[:ln]) or_return
+			return nil
+		case .Uint:
+			if n.val.u > u64(max(i64)) {
+				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)", ref_base)
+			}
+			ln := spell.put_u64(&nbuf[0], n.val.u)
+			append(out, ..nbuf[:ln]) or_return
+			return nil
+		case .Float:
+			if fn, ok := spell.put_f64(&nbuf[0], n.val.f); ok {
+				append(out, ..nbuf[:fn]) or_return
+				return nil
+			}
+			if math.is_nan(n.val.f) {
+				append(out, "nan") or_return
+			} else if n.val.f > 0 {
+				append(out, "inf") or_return
+			} else {
+				append(out, "-inf") or_return
+			}
+			return nil
+		case .String:
+			if _, ok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !ok {
+				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
+			}
+			spell_basic_out(nil, out, n.val.text, false, false) or_return
+			return nil
+		}
 	}
 
 	// Explicit string style overrides (`.Single`, `.Multiline_Double`, `.Multiline_Single`).

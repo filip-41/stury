@@ -149,6 +149,31 @@ decode_vec16 :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (stri
 			continue
 		}
 		w, p = decode_escape(base, p + k, end, out, w + int(k))
+		// Drain consecutive escapes and short 1..3 byte literal runs inline to avoid overlapping 16-byte
+		// load/store-forwarding stalls on dense escape runs.
+		for p < end {
+			c := base[p]
+			if c == '\\' {
+				w, p = decode_escape(base, p, end, out, w)
+				continue
+			}
+			if p + 1 < end && base[p + 1] == '\\' {
+				out[w] = c
+				w, p = decode_escape(base, p + 1, end, out, w + 1)
+				continue
+			}
+			if p + 2 < end && base[p + 2] == '\\' {
+				out[w], out[w + 1] = c, base[p + 1]
+				w, p = decode_escape(base, p + 2, end, out, w + 2)
+				continue
+			}
+			if p + 3 < end && base[p + 3] == '\\' {
+				out[w], out[w + 1], out[w + 2] = c, base[p + 1], base[p + 2]
+				w, p = decode_escape(base, p + 3, end, out, w + 3)
+				continue
+			}
+			break
+		}
 	}
 	if p < end {
 		w = decode_bytes(buf, w, src, p, end, false, false)
@@ -246,12 +271,6 @@ decode_unicode_into :: #force_inline proc "contextless" (base: [^]u8, p, end: u6
 		out[w + 2] = 0x80 | u8(unit & 0x3F)
 		return w + 3, p + 6
 	}
-	return decode_surrogate_into(base, p, end, unit, out, w)
-}
-
-// `decode_unicode_into` for a surrogate `unit`. Reads a pair as one code point and a lone half as U+FFFD.
-@(private)
-decode_surrogate_into :: #force_no_inline proc "contextless" (base: [^]u8, p, end: u64, unit: u32, out: [^]u8, w: int) -> (int, u64) #no_bounds_check {
 	if unit < 0xDC00 && p + 12 <= end && base[p + 6] == '\\' && base[p + 7] == 'u' {
 		low := spell.hex4_value(base[p + 8:])
 		if spell.low_surrogate(low) {
@@ -264,6 +283,12 @@ decode_surrogate_into :: #force_no_inline proc "contextless" (base: [^]u8, p, en
 			return w + 4, p + 12
 		}
 	}
+	return decode_lone_surrogate(out, w, p)
+}
+
+// `decode_unicode_into` for a lone surrogate half, written as U+FFFD.
+@(private = "file", cold)
+decode_lone_surrogate :: #force_no_inline proc "contextless" (out: [^]u8, w: int, p: u64) -> (int, u64) #no_bounds_check {
 	// A walk passes a lone surrogate half only under `.Lone_Surrogate`, which marks the string `SPELLING_LAX`.
 	out[w], out[w + 1], out[w + 2] = spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]
 	return w + 3, p + 6

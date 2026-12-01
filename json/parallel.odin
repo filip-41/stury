@@ -128,7 +128,12 @@ plan_parts :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Alloca
 	start := spell.bom_length(src)
 	n := len(src) - start
 	base_chunks := tape.chunk_count(opts.runner, n)
-	want := min(min(base_chunks, max(int) / 4) * 4, max(n / max(tape.PARALLEL_FROM / 8, 1), base_chunks)) if base_chunks >= 2 else base_chunks
+	want: int
+	when COUNT {
+		want = min(min(base_chunks, max(int) / 4) * 4, max(n / max(tape.PARALLEL_FROM / 8, 1), base_chunks)) if base_chunks >= 2 else base_chunks
+	} else {
+		want = min(min(base_chunks, max(int) / 2) * 2, max(n / max(tape.PARALLEL_FROM / 4, 1), base_chunks)) if base_chunks >= 2 else base_chunks
+	}
 	chunks, cut_ok := lex_chunks(src, start, want, S, opts.runner, allocator, COUNT)
 	if !cut_ok {
 		return nil, nil, false
@@ -226,16 +231,25 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 		return
 	}
 	state := Lex.Out
-	tail_open := false
+	when COUNT {
+		tail_open := false
+	}
 	for &c, k in chunks {
 		rare: Lex_Run
 		r := chunk_reading(src, &c, state, S, COUNT, &rare)
 		pre_hi := r.seam if r.seam >= 0 else c.hi
+		when S == .Json {
+			if !r.fill_post && r.fill_to > r.fill_from && r.pre.n > 0 && r.pre.n <= SEAM_OPENS {
+				lex_fill_opens_run(src, r.fill_from, r.fill_to, r.fill_in, r.fill_odd, &r.pre)
+			}
+		}
 		if !apply(src, c.lo, pre_hi, state, &open, &r.pre, limit, &list[len(list) - 1]) {
 			return
 		}
-		list[len(list) - 1].nodes -= int(r.lead_close && tail_open)
-		tail_open = r.tail == .Open || r.tail == .Chunk && tail_open
+		when COUNT {
+			list[len(list) - 1].nodes -= int(r.lead_close && tail_open)
+			tail_open = r.tail == .Open || r.tail == .Chunk && tail_open
+		}
 		if r.seam >= 0 {
 			if k > 0 {
 				if len(open) == 0 {
@@ -250,6 +264,11 @@ seam_plan :: proc(src: []u8, chunks: []Lex_Chunk, $S: Spec, $COUNT: bool, limit:
 					if _, err := append(&held, tape.Kind.Object if c == '{' else .Array); err != nil {
 						return
 					}
+				}
+			}
+			when S == .Json {
+				if r.fill_post && r.fill_to > r.fill_from && r.post.n > 0 && r.post.n <= SEAM_OPENS {
+					lex_fill_opens_run(src, r.fill_from, r.fill_to, r.fill_in, r.fill_odd, &r.post)
 				}
 			}
 			if !apply(src, r.seam, c.hi, .Out, &open, &r.post, limit, &list[len(list) - 1]) {

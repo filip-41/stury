@@ -67,16 +67,17 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 			}
 		}
 		b := src[i]
+		cls := CLASS[b]
 		key_due := key_is_due(top)
-		if b == 0xc1 || key_due && !KEY_ALLOWED[b] {
+		if key_due && cls & KEY_OK == 0 {
 			return .Ended
 		}
-		switch Class(u8(CLASS[b]) & 15) {
+		switch Class(cls & 15) {
 		case .Fixint, .Nil, .False, .True:
 			i += 1
 			part.nodes += 1
 		case .Uint_N, .Int_N, .Float:
-			wlen := ARG_WIDTH[b]
+			wlen := wlen_of(cls)
 			if u64(wlen) > n - i - 1 {
 				return .Ended
 			}
@@ -90,7 +91,7 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 			i += 1 + arg
 			part.nodes += 1
 		case .Str_N, .Bin_N:
-			wlen := ARG_WIDTH[b]
+			wlen := wlen_of(cls)
 			arg, ok := read_arg(src, i, wlen)
 			hl := u64(1 + wlen)
 			if !ok || arg > n - i - hl {
@@ -107,7 +108,7 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 					return .Ended
 				}
 			} else {
-				wlen := ARG_WIDTH[b]
+				wlen := wlen_of(cls)
 				ok: bool
 				arg, ok = read_arg(src, i, wlen)
 				hl = u64(2 + wlen)
@@ -128,7 +129,7 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 				arg = u64(b & 0x0f)
 				pair = u64(b < 0x90)
 			} else {
-				wlen := ARG_WIDTH[b]
+				wlen := wlen_of(cls)
 				ok: bool
 				arg, ok = read_arg(src, i, wlen)
 				if !ok {

@@ -1,6 +1,7 @@
 package cbor
 
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -418,6 +419,44 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 		tlo, ilo, _ = edit.binary_item_span(doc, tag_base)
 	}
 	cbor_emit_tags(data, doc, n, tag_base, tlo, ilo, dropped, out) or_return
+
+	// Direct zero-allocation spelling for replaced scalar leaves.
+	if n.state == .Replaced {
+		#partial switch n.val.kind {
+		case .Null:
+			append(out, 0xF6) or_return
+			return nil
+		case .False:
+			append(out, 0xF4) or_return
+			return nil
+		case .True:
+			append(out, 0xF5) or_return
+			return nil
+		case .Int:
+			if n.val.i < 0 {
+				return cbor_put_head_raw(1, ~u64(n.val.i), out)
+			}
+			return cbor_put_head_raw(0, u64(n.val.i), out)
+		case .Uint:
+			return cbor_put_head_raw(0, n.val.u, out)
+		case .Float:
+			b: [9]u8 = ---
+			cnt := cbor_put_f64(&b[0], n.val.f)
+			append(out, ..b[:cnt]) or_return
+			return nil
+		case .String:
+			if _, vok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !vok {
+				return edit.refuse(.Unspellable_Value, "invalid UTF-8 in CBOR string", tag_base)
+			}
+			cbor_put_head_raw(3, u64(len(n.val.text)), out) or_return
+			append(out, n.val.text) or_return
+			return nil
+		case .Bytes:
+			cbor_put_head_raw(2, u64(len(n.val.raw)), out) or_return
+			append(out, ..n.val.raw) or_return
+			return nil
+		}
+	}
 
 	tmp_doc := edit.materialize_subtree(ov, h, base_node, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
 	defer tape.destroy_document(&tmp_doc)

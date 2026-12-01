@@ -50,21 +50,36 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	return integer(span)
 }
 
-// `number_value` for a typed read's hook, which reads an unsigned integer and a binary64 in place and gives any other
-// number to `number_value`.
+// `number_value` for a typed/model read's hook: decodes integers (positive and negative) and floats (`f16`/`f32`/`f64`)
+// directly from their known span length `t.n` (`1/2/3/5/9`) and delegates tags and folded numbers to `number_value`.
 @(private)
 number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
-	if t.role != .Tag_Number {
-		b := src[t.lo]
-		switch t.spelling & tape.NUMBER_KIND {
-		case NUMBER_INT:
+	if intrinsics.expect(t.role != .Tag_Number, true) {
+		sp := raw_data(src)[t.lo:]
+		nk := t.spelling & tape.NUMBER_KIND
+		if nk == NUMBER_INT {
+			b := sp[0]
+			arg: u64
+			switch t.n {
+			case 1: arg = u64(b & 31)
+			case 2: arg = u64(sp[1])
+			case 3: arg = u64(intrinsics.unaligned_load((^u16be)(sp[1:])))
+			case 5: arg = u64(intrinsics.unaligned_load((^u32be)(sp[1:])))
+			case:   arg = u64(intrinsics.unaligned_load((^u64be)(sp[1:])))
+			}
 			if b < 0x20 {
-				arg, _, _ := read_head(src, t.lo, b)
 				return {arg, .Int if arg <= u64(max(i64)) else .Uint}
 			}
-		case NUMBER_FLOAT:
-			if b == 0xfb {
-				return {u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[t.lo + 1:]))), .Float}
+			if intrinsics.expect(arg <= u64(max(i64)), true) {
+				return {u64(-1 - i64(arg)), .Int}
+			}
+			return negative_wide(arg)
+		}
+		if nk == NUMBER_FLOAT {
+			switch t.n {
+			case 9: return {u64(intrinsics.unaligned_load((^u64be)(sp[1:]))), .Float}
+			case 5: return {transmute(u64)f64(transmute(f32)u32(intrinsics.unaligned_load((^u32be)(sp[1:])))), .Float}
+			case:   return {transmute(u64)f64(transmute(f16)u16(intrinsics.unaligned_load((^u16be)(sp[1:])))), .Float}
 			}
 		}
 	}
@@ -86,18 +101,32 @@ head_of :: #force_inline proc "contextless" (span: []u8) -> (major: u8, arg: u64
 	return
 }
 
+@(private = "file", cold)
+negative_wide :: #force_no_inline proc "contextless" (arg: u64) -> spell.Number {
+	// `arg + 1` overflows for the largest argument, whose value is -2^64.
+	if arg == max(u64) {
+		return {transmute(u64)f64(-18446744073709551616.0), .Float}
+	}
+	return {transmute(u64)(-f64(arg + 1)), .Float} if holds_exactly(u128(arg) + 1) else {0, .Wide}
+}
+
 @(private)
-integer :: proc "contextless" (span: []u8) -> spell.Number {
-	major, arg, _ := head_of(span)
-	if major == 1 {
-		if arg > u64(max(i64)) {
-			// `arg + 1` overflows for the largest argument, whose value is -2^64.
-			if arg == max(u64) {
-				return {transmute(u64)f64(-18446744073709551616.0), .Float}
-			}
-			return {transmute(u64)(-f64(arg + 1)), .Float} if holds_exactly(u128(arg) + 1) else {0, .Wide}
+integer :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
+	sp := raw_data(span)
+	b := sp[0]
+	arg: u64
+	switch len(span) {
+	case 1: arg = u64(b & 31)
+	case 2: arg = u64(sp[1])
+	case 3: arg = u64(intrinsics.unaligned_load((^u16be)(sp[1:])))
+	case 5: arg = u64(intrinsics.unaligned_load((^u32be)(sp[1:])))
+	case:   arg = u64(intrinsics.unaligned_load((^u64be)(sp[1:])))
+	}
+	if b >= 0x20 {
+		if intrinsics.expect(arg <= u64(max(i64)), true) {
+			return {u64(-1 - i64(arg)), .Int}
 		}
-		return {u64(-1 - i64(arg)), .Int}
+		return negative_wide(arg)
 	}
 	return {arg, .Int if arg <= u64(max(i64)) else .Uint}
 }
@@ -109,17 +138,16 @@ holds_exactly :: #force_inline proc "contextless" (m: u128) -> bool {
 }
 
 @(private)
-float_bits :: proc "contextless" (span: []u8) -> u64 {
-	f: f64
+float_bits :: #force_inline proc "contextless" (span: []u8) -> u64 #no_bounds_check {
+	sp := raw_data(span)
 	switch len(span) {
 	case 3:
-		f = f64(transmute(f16)(u16(span[1]) << 8 | u16(span[2])))
+		return transmute(u64)f64(transmute(f16)u16(intrinsics.unaligned_load((^u16be)(sp[1:]))))
 	case 5:
-		f = f64(transmute(f32)(u32(span[1]) << 24 | u32(span[2]) << 16 | u32(span[3]) << 8 | u32(span[4])))
+		return transmute(u64)f64(transmute(f32)u32(intrinsics.unaligned_load((^u32be)(sp[1:]))))
 	case:
-		return u64(intrinsics.unaligned_load((^u64be)(raw_data(span[1:9]))))
+		return u64(intrinsics.unaligned_load((^u64be)(sp[1:])))
 	}
-	return transmute(u64)f
 }
 
 // The value of the bignum whose byte string `span` is, `-1 - n` for a negative one of payload `n`.

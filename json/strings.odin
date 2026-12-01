@@ -298,7 +298,20 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 			bad := esc_bad | ctl
 			real := quotes &~ escaped &~ digits
 			if real == 0 {
-				if bad != 0 {
+				if intrinsics.expect(bad != 0, false) {
+					// A valid `\uXXXX` starting at lanes 59..62 (`u` in 60..63) or surrogate pair starting at lanes
+					// 53..58 (`high` in 54..59) straddles the 64-byte block boundary: validate it inline and advance
+					// past it so the loop continues without falling back to a byte-0 rescan.
+					if boundary := (u & (u64(0xF) << 60)) | (high & (u64(0x3F) << 54)); boundary != 0 {
+						cut := intrinsics.count_trailing_zeros(boundary) - 1
+						if bad & ((u64(1) << cut) - 1) == 0 {
+							if esc_n := escape_len(bs[cut:], end); esc_n != 0 {
+								bs = bs[cut + esc_n:]
+								odd = 0
+								continue
+							}
+						}
+					}
 					return nil, false, false
 				}
 				bs = bs[64:]

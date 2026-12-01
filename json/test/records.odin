@@ -1239,3 +1239,108 @@ parallel_records_worker_reuse_and_gaps :: proc(t: ^testing.T) {
 		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "max_bytes validate parity: ns=%d np=%d idx=%d/%d pos=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.pos, rp.pos, rs.err, rp.err)
 	}
 }
+
+// Whole-root `.Lines` `records_scan` fast path: chunk refill across >64 KiB of nodes, huge single-line fallback,
+// faulting lines, `stop_early`, shared `Partial` cloning/destroying, and parallel parity.
+@(test)
+records_whole_lines_fast_path_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	whole, derr := tape.demand_of({{}})
+	testing.expect(t, derr == nil)
+	defer tape.destroy_demand(&whole)
+
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	// Enough records to overflow the initial 64 KiB `Record_Block` chunk multiple times, plus faults and trailing tokens.
+	for i in 0 ..< 800 {
+		switch {
+		case i == 100:
+			// Trailing tokens on the same line (valid with `stop_early`, fault without).
+			strings.write_string(&b, `{"id":100} {"extra":1}` + "\n")
+		case i == 250:
+			// Malformed line.
+			strings.write_string(&b, `{"id":250, bad}` + "\n")
+		case i == 500:
+			// Large single line (> 5000 nodes -> exceeds chunk refill cap, hits non-in-place `Builder` growth).
+			strings.write_string(&b, `{"big":[`)
+			for j in 0 ..< 5000 {
+				if j > 0 {
+					strings.write_byte(&b, ',')
+				}
+				fmt.sbprintf(&b, "%d", j)
+			}
+			strings.write_string(&b, "]}\n")
+		case:
+			fmt.sbprintf(&b, `{{"id":%d,"msg":"row-%04d","tags":["a","b","c"],"ok":true}}` + "\n", i, i)
+		}
+	}
+	src := transmute([]u8)strings.to_string(b)
+
+	// 1. Serial whole-root scan vs `stop_early = true` (which must skip the whole-root Builder path and ignore trailing tokens).
+	for stop in ([]bool{false, true}) {
+		r := json.records_open(src, .Lines, .Json)
+		defer tape.destroy_records(&r)
+		out := make([]tape.Record, 1024, context.temp_allocator)
+		docs := make([]tape.Document, 1024, context.temp_allocator)
+		n := json.records_scan(&r, &whole, out, docs, {stop_early = stop})
+		testing.expectf(t, n == 800 && r.err == nil && r.index == 800, "stop=%v n=%d err=%v idx=%d", stop, n, r.err, r.index)
+
+		// Line 100 has trailing tokens: faults when `!stop`, succeeds with `.Stopped` when `stop`.
+		if stop {
+			testing.expectf(t, out[100].err == nil && .Stopped in docs[100].flags, "stop=true line 100: err=%v flags=%v", out[100].err, docs[100].flags)
+		} else {
+			testing.expectf(t, out[100].err != nil && docs[100].partial == nil, "stop=false line 100: err=%v", out[100].err)
+		}
+		// Line 250 is malformed in both modes; line 251 immediately after must remain fully readable (`src`/`format` intact).
+		testing.expectf(t, out[250].err != nil && docs[250].partial == nil, "stop=%v line 250: err=%v", stop, out[250].err)
+		testing.expectf(t, out[251].err == nil && docs[251].format != nil && len(docs[251].src) == len(src), "stop=%v line 251 header", stop)
+		if m251, p251 := tape.member(tape.Reader{doc = &docs[251]}, 0, "msg"); p251 == .Found {
+			tbuf: [32]u8
+			txt, tok := tape.node_text(&docs[251], m251, tbuf[:])
+			testing.expectf(t, tok && txt == "row-0251", "stop=%v line 251 msg=%q", stop, txt)
+		} else {
+			testing.expectf(t, false, "stop=%v line 251 missing msg: %v", stop, p251)
+		}
+		// Line 500 large array has 5003 nodes (root obj + key + arr + 5000 ints).
+		testing.expectf(t, out[500].err == nil && len(docs[500].nodes) == 5003, "stop=%v line 500: err=%v nodes=%d", stop, out[500].err, len(docs[500].nodes))
+		// Verify `tape.answer`, `clone_document`, and `destroy` work cleanly on shared `Partial` documents.
+		root_node, pres, _ := tape.answer(tape.Reader{doc = &docs[0]}, 0, 0)
+		testing.expectf(t, pres == .Found && root_node == 0, "stop=%v doc[0] answer: %v %v", stop, root_node, pres)
+		cloned, cerr := tape.clone_document(&docs[500])
+		testing.expect(t, cerr == nil && len(cloned.nodes) == 5003)
+		croot, cpres, _ := tape.answer(tape.Reader{doc = &cloned}, 0, 0)
+		testing.expect(t, cpres == .Found && croot == 0)
+		tape.destroy(&cloned)
+		for i in 0 ..< n {
+			tape.destroy(&docs[i])
+		}
+	}
+
+	// 2. Parallel whole-root `.Lines` parity with serial.
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+
+	rs := json.records_open(src, .Lines, .Json)
+	rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+	defer tape.destroy_records(&rs)
+	defer tape.destroy_records(&rp)
+	out_s := make([]tape.Record, 256, context.temp_allocator)
+	docs_s := make([]tape.Document, 256, context.temp_allocator)
+	out_p := make([]tape.Record, 256, context.temp_allocator)
+	docs_p := make([]tape.Document, 256, context.temp_allocator)
+	for {
+		ns := json.records_scan(&rs, &whole, out_s, docs_s)
+		np := json.records_scan(&rp, &whole, out_p, docs_p)
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.err == rp.err, "whole par parity: ns=%d np=%d", ns, np)
+		for i in 0 ..< min(ns, np) {
+			testing.expect_value(t, out_p[i], out_s[i])
+			testing.expect_value(t, len(docs_p[i].nodes), len(docs_s[i].nodes))
+		}
+		if ns == 0 {
+			break
+		}
+	}
+}

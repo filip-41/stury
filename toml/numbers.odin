@@ -23,14 +23,22 @@ Number_Spelling :: enum u16 {
 #assert(u16(Number_Spelling.Binary) == tape.NUMBER_BINARY)
 #assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND && u16(max(Number_Spelling)) & tape.NUMBER_TEXT == 0)
 
+@(private, rodata)
+TERM_BYTES := [256]u8 {
+	' '  = 1,
+	'\t' = 1,
+	'\n' = 1,
+	'\r' = 1,
+	'#'  = 1,
+	','  = 1,
+	']'  = 1,
+	'}'  = 1,
+}
+
 // Whether `b` ends a value: white space, a line end, a comment, a separator or a close.
 @(private)
 terminator :: #force_inline proc "contextless" (b: u8) -> bool {
-	switch b {
-	case ' ', '\t', '\n', '\r', '#', ',', ']', '}':
-		return true
-	}
-	return false
+	return TERM_BYTES[b] != 0
 }
 
 // The end of the run of bytes that is no terminator from `i`.
@@ -85,6 +93,101 @@ digit_group :: proc "contextless" (src: []u8, i, end: int, base: u64, value: ^u6
 		k += 1
 	}
 	return k, count, underscore
+}
+
+// Judges a number or date-time starting at `i` (sign, digit, `i`, or `n`). Scans digits once before dispatching
+// to `scan_datetime` only when `!neg` and digits stop on `'-'` at 4 digits or `':'` at 2 digits (including leading-zero
+// dates/times such as `0001-01-01` or `07:32:00`). Guarantees `end == len(src) || terminator(src[end])` for numbers.
+@(private)
+scan_num_or_dt :: #force_inline proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, kind: tape.Kind, spelling: u16, is_dt: bool, v: Verdict) #no_bounds_check {
+	n := len(src)
+	k := i
+	neg := src[k] == '-'
+	if neg {
+		k += 1
+		if k >= n {
+			e, sp, vv := scan_number_slow(src, i)
+			return e, .Number, sp, false, vv
+		}
+	}
+	b := src[k]
+	if b < '0' || b > '9' {
+		e, sp, vv := scan_number_slow(src, i)
+		return e, .Number, sp, false, vv
+	}
+	int_digits: int
+	if b == '0' {
+		k += 1
+		int_digits = 1
+		if k == n || terminator(src[k]) {
+			form := Number_Spelling.Decimal if neg else .Plain
+			return k, .Number, tape.number_spelling(u16(form), 1, 0), false, 0
+		}
+		if !neg && src[k] >= '0' && src[k] <= '9' && datetime_starts(src, i) {
+			de, dk, dv := scan_datetime(src, i, v11)
+			return de, .String, tape.date_bits(dk), true, dv
+		}
+	} else {
+		k += 1
+		int_digits = 1
+		for k < n {
+			c := src[k]
+			if c < '0' || c > '9' {
+				break
+			}
+			int_digits += 1
+			if int_digits > 18 {
+				e, sp, vv := scan_number_slow(src, i)
+				return e, .Number, sp, false, vv
+			}
+			k += 1
+		}
+		if k == n || terminator(src[k]) {
+			return k, .Number, tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), 0), false, 0
+		}
+		if !neg && ((int_digits == 4 && src[k] == '-') || (int_digits == 2 && src[k] == ':')) {
+			de, dk, dv := scan_datetime(src, i, v11)
+			return de, .String, tape.date_bits(dk), true, dv
+		}
+	}
+	frac_digits := 0
+	exp := false
+	if k < n && src[k] == '.' {
+		k += 1
+		fstart := k
+		for k < n && src[k] >= '0' && src[k] <= '9' {
+			k += 1
+		}
+		frac_digits = k - fstart
+		if frac_digits == 0 {
+			e, sp, vv := scan_number_slow(src, i)
+			return e, .Number, sp, false, vv
+		}
+	}
+	if k < n && (src[k] == 'e' || src[k] == 'E') {
+		exp = true
+		k += 1
+		if k < n && (src[k] == '+' || src[k] == '-') {
+			k += 1
+		}
+		estart := k
+		for k < n && src[k] >= '0' && src[k] <= '9' {
+			k += 1
+		}
+		if k == estart {
+			e, sp, vv := scan_number_slow(src, i)
+			return e, .Number, sp, false, vv
+		}
+	}
+	if (frac_digits > 0 || exp) && (k == n || terminator(src[k])) {
+		spelling = tape.number_spelling(u16(Number_Spelling.Plain), u64(int_digits), u64(frac_digits))
+		if exp {
+			spelling |= tape.NUMBER_EXP
+		}
+		return k, .Number, spelling, false, 0
+	}
+	e, sp, vv := scan_number_slow(src, i)
+	return e, .Number, sp, false, vv
 }
 
 // Judges the number at `i`, a sign or a digit or the start of `inf` or `nan`. Returns the byte past it and its

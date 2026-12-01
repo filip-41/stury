@@ -3,6 +3,7 @@ package dsv
 import "base:intrinsics"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // The tokens of a hooked pass. A block's separators in order, each ending a cell or a record, give every token's span:
 // an `Array` for the text, then for each record an `Object` (an `Array` without a header), each cell as its column's
@@ -159,6 +160,31 @@ read_no_header :: #force_no_inline proc "contextless" (plain, quoted: bool, w: ^
 values_run :: #force_inline proc "contextless" ($ESC, $KEYS, $PAST, $QUOTES: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
 	dm := run.d
 	next_lo, count = field_lo, cells
+	// Batched upfront room check for `build.Rows_Builder`: guarantees all cells in `dm` fit without per-cell room tests.
+	when H == build.Rows_Builder && !LAX && .Keeps not_in C && .Columns not_in C {
+		need := u64(intrinsics.count_ones(dm)) * size_of(tape.Node)
+		if intrinsics.expect(u64(w.rooms) - hs.a >= need, true) {
+			for dm != 0 {
+				k := intrinsics.count_trailing_zeros(dm)
+				at := run.pos + int(k)
+				dm &= dm - 1
+				esc, lax := false, false
+				when ESC {
+					esc = run.esc_ends & (u64(1) << k) != 0
+					lax = run.lax_ends & (u64(1) << k) != 0
+				}
+				t := cell_token(S, run.base, next_lo, at, esc, lax, .Value, opts.infer, QUOTES)
+				a: hook.Action
+				hs^, a = on(w.h, hs^, t)
+				if intrinsics.expect(a == .Stop, false) {
+					return next_lo, count, stopped(u64(next_lo), u32(at - next_lo)), true
+				}
+				count += 1
+				next_lo = at + 1
+			}
+			return
+		}
+	}
 	for dm != 0 {
 		k := intrinsics.count_trailing_zeros(dm)
 		at := run.pos + int(k)
@@ -206,21 +232,31 @@ values_run :: #force_inline proc "contextless" ($ESC, $KEYS, $PAST, $QUOTES: boo
 MASKED_WIDTH :: 12
 
 // `values_run` of a headed record's cells for a hook of `.Columns` whose columns are learnt: the cells of columns it
-// takes are read one by one, and the cells between them pass with no token and no test. A bit of the learnt `columns`
-// is a column below the 63rd, and the last bit is every column from there on.
+// takes are read one by one, and the cells between them pass with no token and no test. Bits 0..254 of `columns` track
+// individual columns and bit 255 covers every column from 255 on.
 @(private)
-values_masked :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
-	// The cells the hook takes are read by the pass without `MASK_COLUMNS`, so this code is not read again from it.
+values_masked :: #force_inline proc "contextless" (plain, quoted: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) #no_bounds_check {
 	v := unmasked(w)
 	dm := run.d
 	next_lo, count = field_lo, cells
-	high := u64(0) - w.columns >> 63
+	n_cells := int(intrinsics.count_ones(dm))
+	high := u64(0) - (w.columns_hi[2] >> 63)
 	taken := high
-	if count < hook.COLUMN_BITS {
-		below := u64(1) << u64(hook.COLUMN_BITS - count) - 1
-		taken = (w.columns >> u64(count)) & below | high & ~below
+	if count < PASS_COLUMN_BITS {
+		word := count >> 6
+		shift := u64(count & 63)
+		cur := w.columns if word == 0 else w.columns_hi[word - 1]
+		lo := cur >> shift
+		if shift != 0 {
+			nxt := w.columns_hi[word] if word < 3 else high
+			lo |= nxt << (64 - shift)
+		}
+		taken = lo
 	}
-	taken &= u64(1) << u64(intrinsics.count_ones(dm)) - 1
+	taken &= ~u64(0) >> u64(64 - n_cells)
+	if intrinsics.expect(taken == 0, true) {
+		return run.pos + 64 - int(intrinsics.count_leading_zeros(dm)), count + n_cells, 0, false
+	}
 	for taken != 0 {
 		for skip := intrinsics.count_trailing_zeros(taken); skip != 0; skip -= 1 {
 			next_lo = run.pos + int(intrinsics.count_trailing_zeros(dm)) + 1
@@ -229,13 +265,41 @@ values_masked :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 			taken >>= 1
 		}
 		taken >>= 1
-		one := run
-		one.d = dm & -dm
+		k := intrinsics.count_trailing_zeros(dm)
+		at := run.pos + int(k)
 		dm &= dm - 1
-		next_lo, count, r, done = values_run(true, true, false, true, v, opts, hs, one, next_lo, count, on)
-		if done {
-			return
+		esc, lax := false, false
+		if !plain {
+			esc = run.esc_ends & (u64(1) << k) != 0
+			lax = run.lax_ends & (u64(1) << k) != 0
 		}
+		if w.h.replay.replays {
+			when .Cell_Values in C {
+				if a, lo, n := put_value(v, opts, hs, run.base, next_lo, at, esc, lax, quoted, on); a == .Stop {
+					return next_lo, count, stopped(lo, n), true
+				}
+			} else {
+				w.h.replay.cells[w.h.replay.given] = cell_token(S, run.base, next_lo, at, esc, lax, .Value, false, quoted)
+				w.h.replay.given += 1
+			}
+			count += 1
+			next_lo = at + 1
+			continue
+		}
+		ka, klo, kn := put_key(false, v, hs, count, next_lo, at, on)
+		if ka == .Stop {
+			return next_lo, count, stopped(klo, kn), true
+		}
+		if ka == .Skip {
+			count += 1
+			next_lo = at + 1
+			continue
+		}
+		if a, lo, n := put_value(v, opts, hs, run.base, next_lo, at, esc, lax, quoted, on); a == .Stop {
+			return next_lo, count, stopped(lo, n), true
+		}
+		count += 1
+		next_lo = at + 1
 	}
 	if dm != 0 {
 		count += int(intrinsics.count_ones(dm))
@@ -250,8 +314,8 @@ values_masked :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 values_run_for :: #force_inline proc "contextless" ($KEYS: bool, plain, quoted: bool, w: ^Pass($S, $H, $LAX, $C), opts: Pass_Options, hs: ^hook.Regs, run: Cell_Run, field_lo, cells: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (next_lo, count: int, r: hook.Walk_Result, done: bool) {
 	when KEYS && MASK_COLUMNS <= C {
 		// A record the hook keeps gives every cell.
-		if w.learnt && w.keep == .None && w.columns != ~u64(0) {
-			return values_masked(w, opts, hs, run, field_lo, cells, on)
+		if w.learnt && w.keep == .None && !column_all_taken(w) {
+			return values_masked(plain, quoted, w, opts, hs, run, field_lo, cells, on)
 		}
 	}
 	when S == .Csv {

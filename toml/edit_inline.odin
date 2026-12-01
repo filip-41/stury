@@ -53,8 +53,32 @@ skip_toml_quoted :: proc "contextless" (src: []u8, start, hi: u64, allow_multili
 	return p
 }
 
+// Zero-alloc fast check for already-normalized bare or dotted-bare header paths (`a`, `a.b.c`).
 @(private = "file")
-normalize_toml_header_path :: proc(cx: ^Section_Cx, raw: []u8) -> (res: string, err: edit.Error) {
+is_normalized_bare_path :: #force_inline proc "contextless" (raw: []u8) -> bool #no_bounds_check {
+	n := len(raw)
+	if n == 0 || !bare_byte(raw[0]) || !bare_byte(raw[n - 1]) {
+		return false
+	}
+	prev_dot := false
+	for i in 1 ..< n {
+		b := raw[i]
+		if bare_byte(b) {
+			prev_dot = false
+		} else if b == '.' && !prev_dot {
+			prev_dot = true
+		} else {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+normalize_toml_header_path :: proc(cx: ^Section_Cx, raw: []u8) -> (res: string, owned: bool, err: edit.Error) {
+	if is_normalized_bare_path(raw) {
+		return string(raw), false, nil
+	}
 	out := make([dynamic]u8, 0, len(raw) + 4, cx.allocator) or_return
 	defer if err != nil {
 		delete(out)
@@ -125,7 +149,7 @@ normalize_toml_header_path :: proc(cx: ^Section_Cx, raw: []u8) -> (res: string, 
 			i += 1
 		}
 	}
-	return string(out[:]), nil
+	return string(out[:]), true, nil
 }
 
 @(private)
@@ -151,7 +175,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 			for r < n && src[r] != '\n' && src[r] != '\r' && src[r] != ']' {
 				r = skip_toml_quoted(src, r, n) if (src[r] == '"' || src[r] == '\'') else r + 1
 			}
-			norm := normalize_toml_header_path(cx, src[start:r]) or_return
+			norm, norm_owned := normalize_toml_header_path(cx, src[start:r]) or_return
 			head_lo := ls
 			for head_lo > 0 {
 				prev_ls := edit.line_start(src, head_lo - 1)
@@ -166,7 +190,9 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 			}
 			nl := edit.next_line(src, r)
 			if _, aerr := append(&cx.sections, Toml_Section{ls, start, r, nl, n, head_lo, norm, is_arr}); aerr != nil {
-				delete(norm, cx.allocator)
+				if norm_owned {
+					delete(norm, cx.allocator)
+				}
 				return aerr
 			}
 			p = nl

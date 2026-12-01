@@ -158,10 +158,10 @@ record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
 		r.at = .Done
 		return
 	}
-	m := r.held.tree.nodes[r.member]
-	r.key = m.key
+	m := &r.held.tree.nodes[r.member]
+	r.key = key_token(m) if r.framing == .Members else {}
 	lo = m.value.lo
-	if m.kind == .Scalar {
+	if m.meta.kind == .Scalar {
 		head, _ := bounds(r.src, m.value)
 		lo -= u64(head)
 	}
@@ -185,12 +185,12 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 		return false
 	}
 	r.held = p
-	if !parser_init(p, r.src, S == .Toml_1_1, tape.read_depth(r.opts), tree_allocator) {
+	if !parser_init(p, r.src, S == .Toml_1_1, tape.read_depth(r.opts), 0, tree_allocator) {
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, runtime.Allocator_Error.Out_Of_Memory), .Done
 		return false
 	}
 	p.pos = text_start(r.src, 0)
-	if !parse_rest(p) {
+	if !parse_rest(p, false) {
 		_, walk_err, _ := hook.walk_error(p.fail, &RULES)
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, walk_err), .Done
 		return false
@@ -207,7 +207,7 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 		}
 	}
 	at := path_node(&p.tree, r.path)
-	if at == NIL || p.tree.nodes[at].kind != (.Table if r.framing == .Members else .Array) {
+	if at == NIL || p.tree.nodes[at].meta.kind != (.Table if r.framing == .Members else .Array) {
 		if at != NIL {
 			r.err = tape.Bad_Option{"framing"}
 		}
@@ -226,7 +226,7 @@ steps_past :: proc "contextless" (t: ^Table_Tree, left: u64) -> (at: u64, past: 
 	id := t.nodes[0].first
 	for id != NIL {
 		n := &t.nodes[id]
-		if n.kind != .Scalar {
+		if n.meta.kind != .Scalar {
 			left -= 1
 			if left == 0 {
 				return n.value.lo, true
@@ -255,12 +255,12 @@ path_node :: proc(t: ^Table_Tree, path: []tape.Step) -> u32 {
 	for step in path {
 		#partial switch s in step {
 		case tape.Name:
-			if t.nodes[at].kind != .Table {
+			if t.nodes[at].meta.kind != .Table {
 				return NIL
 			}
 			at = find_child(t, at, string(s))
 		case tape.Index:
-			if t.nodes[at].kind != .Array {
+			if t.nodes[at].meta.kind != .Array {
 				return NIL
 			}
 			at = t.nodes[at].first
@@ -325,11 +325,11 @@ member_walk :: proc(r: ^Records, $LAX: bool, h: ^$H, regs: ^hook.Regs, allocator
 	context.allocator = allocator
 	p := r.held
 	id := r.member
-	m := p.tree.nodes[id]
+	m := &p.tree.nodes[id]
 	local: hook.Memory_Budget
-	frames: [dynamic]Frame
-	frames.allocator = hook.scratch(r.opts, allocator, &local)
-	defer delete(frames)
+	frames_buf: [INLINE_WALK_FRAMES]Frame = ---
+	frames := frame_stack_inline(frames_buf[:], hook.scratch(r.opts, allocator, &local))
+	defer frame_stack_destroy(&frames)
 	w := Walk(H, LAX, C) {
 		p      = p,
 		hooks  = h,
@@ -344,7 +344,7 @@ member_walk :: proc(r: ^Records, $LAX: bool, h: ^$H, regs: ^hook.Regs, allocator
 	}
 	hs := regs^
 	res: hook.Walk_Result
-	if m.kind == .Scalar {
+	if m.meta.kind == .Scalar {
 		_, tail := bounds(p.src, m.value)
 		end := m.value.lo + u64(m.value.n) + u64(tail)
 		res = hook.walk_result(end, 0)
@@ -357,7 +357,7 @@ member_walk :: proc(r: ^Records, $LAX: bool, h: ^$H, regs: ^hook.Regs, allocator
 	} else {
 		t := tape.Token{lo = m.value.lo, kind = m.value.kind, spelling = m.value.spelling}
 		a := give(&w, &hs, t, on)
-		if _, err := append(&frames, frame_in(&p.tree, {}, id, t.lo)); err != nil {
+		if !frame_push(&frames, frame_in(&p.tree, {}, id, t.lo)) {
 			w.failed = true
 			res = stopped(t.lo)
 		} else if a != .Next {

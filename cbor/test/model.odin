@@ -90,7 +90,7 @@ expect_dump_parity :: proc(
 	testing.expectf(t, bytes.equal(got, stream_bytes), "cbor.dump vs cbor.dump_to mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
 	testing.expectf(t, cbor.validate(got, spec) == nil, "cbor.dump invalid for %v: %v", spec, cbor.validate(got, spec), loc = loc)
 
-	if spec != .Cbor || wopts.sort_keys || wopts.node != tape.ROOT {
+	if (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT {
 		testing.expectf(t, bytes.equal(got, ref_bytes), "cbor.dump byte mismatch (spec=%v wopts=%v): got %d B, want %d B", spec, wopts, len(got), len(ref_bytes), loc = loc)
 		return
 	}
@@ -467,16 +467,16 @@ cbor_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 		_, is_moom := merr.(runtime.Allocator_Error)
 		testing.expectf(t, is_moom, "marshal nil/zero alloc: %v", merr)
 	}
-	// Direct-buffer `cbor.dump(..., .Cbor)` and `cbor.marshal` resize `write.Out`, so short-resize triggers OOM cleanly.
-	{
+	// Direct-buffer `cbor.dump(..., .Cbor/.Preferred)` and `cbor.marshal` resize `write.Out`, so short-resize triggers OOM cleanly.
+	for spec in ([?]cbor.Spec{.Cbor, .Preferred}) {
 		sra := Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
 		sa := short_resize_allocator(&sra)
-		out, aerr := cbor.dump(&mb, &big, .Cbor, {}, {}, nil, sa)
+		out, aerr := cbor.dump(&mb, &big, spec, {}, {}, nil, sa)
 		if aerr == nil {
 			delete(out, sa)
 		}
 		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom && sra.resizes > 0, "short-resize dump .Cbor: %v (resizes=%d)", aerr, sra.resizes)
+		testing.expectf(t, is_oom && sra.resizes > 0, "short-resize dump %v: %v (resizes=%d)", spec, aerr, sra.resizes)
 	}
 	for spec in ([?]cbor.Spec{.Cbor, .Preferred, .Deterministic}) {
 		sra2 := Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
@@ -601,12 +601,14 @@ cbor_dump_stack_spill_non_struct_roots_and_allocs :: proc(t: ^testing.T) {
 	testing.expect_value(t, e1, nil)
 	i64s := []i64{-1, 0, 42, max(i64)}
 	expect_dump_parity(t, &m_i64_slice, &i64s, .Cbor)
+	expect_dump_parity(t, &m_i64_slice, &i64s, .Preferred)
 
 	m_f64_slice, e2 := model.compile(nil, []f64)
 	defer model.destroy(&m_f64_slice)
 	testing.expect_value(t, e2, nil)
 	f64s := []f64{1.0, 2.5, -0.0}
 	expect_dump_parity(t, &m_f64_slice, &f64s, .Cbor)
+	expect_dump_parity(t, &m_f64_slice, &f64s, .Preferred)
 
 	bad_f64s := []f64{1.0, 2.0, math.nan_f64(), 4.0}
 	nan_sink: model.Sink

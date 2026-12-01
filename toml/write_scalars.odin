@@ -169,7 +169,7 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 
 // Writes the scalar at `at`. False with `w.err` set when TOML has no spelling for it.
 @(private)
-put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
+put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 	n := t.w.nodes[at]
 	#partial switch n.kind {
 	case .True:
@@ -177,6 +177,10 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	case .False:
 		write.put(t.out, transmute([]u8)string("false"))
 	case .Number:
+		if t.toml && (n.spelling & tape.NUMBER_KIND) == u16(Number_Spelling.Plain) && .Held not_in t.w.doc.flags {
+			write.put(t.out, t.w.doc.src[n.lo:][:n.n])
+			return t.w.err == nil
+		}
 		return put_number(t, at)
 	case .Bytes:
 		encoded, ok := write.bytes_base64(&t.w, at)
@@ -185,6 +189,10 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		}
 		_ = spell_basic_out(t.out, nil, encoded, false, true)
 	case .String, .Plain:
+		if t.toml && (n.spelling & SPELLING_CLEAN_QUOTED) == SPELLING_CLEAN_QUOTED && !t.has_fact_tags && .Held not_in t.w.doc.flags {
+			write.put(t.out, t.w.doc.src[n.lo - 1 : n.lo + u64(n.n) + 1])
+			return t.w.err == nil
+		}
 		if dk := tape.date_kind(t.w.doc, at); dk != .None {
 			put_datetime(t, tape.span_bytes(t.w.doc, n.lo, n.n), dk)
 			return true
@@ -193,9 +201,11 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		if !ok {
 			return false
 		}
-		if dk, is_dt := fact_datetime(t, at, s); is_dt {
-			put_datetime(t, transmute([]u8)s, dk)
-			return true
+		if t.has_fact_tags {
+			if dk, is_dt := fact_datetime(t, at, s); is_dt {
+				put_datetime(t, transmute([]u8)s, dk)
+				return true
+			}
 		}
 		return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
 	case:
@@ -479,7 +489,15 @@ toml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
 
 // Writes the indent of `level` levels.
 @(private)
-put_indent :: proc(t: ^Writing, level: int) {
+put_indent :: #force_inline proc(t: ^Writing, level: int) {
+	if len(t.unit) == 0 || level == 0 {
+		return
+	}
+	put_indent_slow(t, level)
+}
+
+@(private = "file")
+put_indent_slow :: #force_no_inline proc(t: ^Writing, level: int) {
 	for _ in 0 ..< level {
 		write.put(t.out, t.unit)
 	}

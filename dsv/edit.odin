@@ -115,81 +115,35 @@ dsv_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator)
 // `dsv.write` (`j = 0, started = false, keys = 0`) without materializing a temporary `tape.Document`.
 @(private = "file")
 append_dsv_cell_bytes :: proc(cx: ^Dsv_Compose_Cx, b: []u8, typed: bool, out: ^[dynamic]u8) -> Edit_Error {
-	d := cx.dopts
-	if len(b) > 0 && ((!typed && !cx.tables.lead[b[0]]) || (typed && cx.tables.typed_plain)) && !has_special_tables(&cx.tables, cx.cells, b) {
-		append(out, ..b) or_return
-		return nil
-	}
-	empty := len(b) == 0
-	looks_typed := !typed && d.infer && (string(b) == "true" || string(b) == "false" || tape.is_json_number(b))
-	comment := len(b) > 0 && d.comment != 0 && b[0] == d.comment
-	bom := spell.bom_length(b) > 0
 	known_special := len(b) > 0 && has_special_tables(&cx.tables, cx.cells, b)
-	switch cx.cells {
-	case .Quoted:
-		if !(empty || looks_typed || comment || bom || known_special) {
-			append(out, ..b) or_return
-			return nil
-		}
-		if typed {
-			break
-		}
-		append(out, '"') or_return
-		run := 0
-		for from := 0; from < len(b); {
-			k := kernel.index_byte(b[from:], '"')
-			if k < 0 {
-				break
-			}
-			from += k + 1
-			append(out, ..b[run:from]) or_return
-			run = from - 1
-		}
-		append(out, ..b[run:]) or_return
-		append(out, '"') or_return
-		return nil
-	case .Escaped:
-		if empty || looks_typed || bom || comment && d.comment != '\t' {
-			break
-		}
-		if !known_special {
-			append(out, ..b) or_return
-			return nil
-		}
-		if d.delimiter != '\t' && kernel.index_byte(b, d.delimiter) >= 0 {
-			break
-		}
-		run := 0
-		for c, i in b {
-			e: u8
-			switch c {
-			case '\t':
-				e = 't'
-			case '\n':
-				e = 'n'
-			case '\r':
-				e = 'r'
-			case '\\':
-				e = '\\'
-			case 0:
-				e = '0'
-			case:
-				continue
-			}
-			append(out, ..b[run:i]) or_return
-			append(out, '\\', e) or_return
-			run = i + 1
-		}
-		append(out, ..b[run:]) or_return
-		return nil
-	case .Bare:
-		if empty || looks_typed || bom || comment || known_special {
-			break
-		}
+	if len(b) > 0 && ((!typed && !cx.tables.lead[b[0]]) || (typed && cx.tables.typed_plain)) && !known_special {
 		append(out, ..b) or_return
 		return nil
 	}
-	return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
+	if len(b) <= 1024 {
+		// Worst-case escaped/quoted expansion of <= 1024 B fits in ROOM_MAX (4096 B) with zero heap allocations.
+		stack_buf: [ops_write.ROOM_MAX]u8 = ---
+		wout := ops_write.Out{buf = &stack_buf[0], size = ops_write.ROOM_MAX}
+		if !write_cell_spelled_out(&wout, cx.cells, cx.dopts, b, 0, false, 0, typed, known_special) {
+			return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
+		}
+		append(out, ..stack_buf[:wout.cursor]) or_return
+		return nil
+	}
+	wout: ops_write.Out
+	ops_write.out_start(&wout, cx.allocator, {}, 0) or_return
+	defer ops_write.out_drop(&wout)
+	if !write_cell_spelled_out(&wout, cx.cells, cx.dopts, b, 0, false, 0, typed, known_special) {
+		return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
+	}
+	if wout.err != nil {
+		if aerr, ok := wout.err.(runtime.Allocator_Error); ok {
+			return aerr
+		}
+		return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
+	}
+	append(out, ..wout.buf[:wout.cursor]) or_return
+	return nil
 }
 
 // Spells a single scalar cell directly into `out` when `h` holds a replaced scalar `Edit_Value`, falling back to

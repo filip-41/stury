@@ -341,29 +341,7 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 			r := row_item_at(cx, t.first_row + tape.Node_Index(di) * stride, bom, has_comments, true) or_return
 			edit.push_splice(cx.splices, r.head_lo, r.hi, base_node = tape.ROOT, full_rewalk = true) or_return
 		}
-		eof_buf: [dynamic]u8
-		for ins in d.inserted_elems {
-			if ins.at >= 0 && ins.at < n_rows {
-				r := row_item_at(cx, t.first_row + tape.Node_Index(ins.at) * stride, bom, has_comments, false) or_return
-				b := make([dynamic]u8, 0, 64, cx.allocator) or_return
-				spell_tabular_row(cx, ins.value, &b) or_return
-				append(&b, cx.eol) or_return
-				edit.push_splice(cx.splices, r.head_lo, r.head_lo, b[:], tape.ROOT, full_rewalk = true) or_return
-			} else {
-				if eof_buf.allocator.procedure == nil {
-					eof_buf = make([dynamic]u8, 0, 64, cx.allocator) or_return
-					if !tail_nl {
-						append(&eof_buf, cx.eol) or_return
-					}
-				}
-				spell_tabular_row(cx, ins.value, &eof_buf) or_return
-				append(&eof_buf, cx.eol) or_return
-			}
-		}
-		if len(eof_buf) > 0 {
-			edit.push_splice(cx.splices, eof_pos, eof_pos, eof_buf[:], tape.ROOT, full_rewalk = true) or_return
-			eof_ends_nl = true
-		}
+		eof_ends_nl = emit_tail_inserts(cx, d.inserted_elems[:], nil, t, n_rows, bom, has_comments, eof_pos, tail_nl) or_return
 	}
 
 	if len(rn.facts) > 0 {
@@ -532,21 +510,23 @@ tail_ends_with_nl :: proc "contextless" (cx: ^Dsv_Compose_Cx, rows: []Row_Item, 
 	return tail_pos <= bom || cx.src[tail_pos - 1] == '\n'
 }
 
+// Emits in-place and EOF row insertions for both uniform-stride (`rows == nil`) and collected-row root deltas.
 @(private = "file", require_results)
-compose_tabular_root_delta :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, rows: []Row_Item, bom, eof_pos: u64) -> (eof_ends_nl: bool, err: Edit_Error) {
-	if len(d.order) > 0 {
-		return compose_tabular_reorder(cx, d, rows, bom, eof_pos)
-	}
-	for r in rows {
-		if r.deleted {
-			edit.push_splice(cx.splices, r.head_lo, r.hi, base_node = tape.ROOT, full_rewalk = true) or_return
-		}
-	}
-	tail_nl := tail_ends_with_nl(cx, rows, bom, eof_pos)
+emit_tail_inserts :: proc(
+	cx: ^Dsv_Compose_Cx, inserts: []edit.Array_Insert, rows: []Row_Item,
+	t: tape.Table, n_rows: int, bom: u64, has_comments: bool, eof_pos: u64, tail_nl: bool,
+) -> (eof_ends_nl: bool, err: Edit_Error) {
+	stride := tape.Node_Index(t.width + 1)
 	eof_buf: [dynamic]u8
-	for ins in d.inserted_elems {
-		if ins.at >= 0 && ins.at < len(rows) {
-			pos := rows[ins.at].head_lo
+	for ins in inserts {
+		if ins.at >= 0 && ins.at < n_rows {
+			pos: u64
+			if rows != nil {
+				pos = rows[ins.at].head_lo
+			} else {
+				r := row_item_at(cx, t.first_row + tape.Node_Index(ins.at) * stride, bom, has_comments, false) or_return
+				pos = r.head_lo
+			}
 			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			spell_tabular_row(cx, ins.value, &b) or_return
 			append(&b, cx.eol) or_return
@@ -567,6 +547,20 @@ compose_tabular_root_delta :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta
 		return true, nil
 	}
 	return tail_nl, nil
+}
+
+@(private = "file", require_results)
+compose_tabular_root_delta :: proc(cx: ^Dsv_Compose_Cx, d: ^edit.Container_Delta, rows: []Row_Item, bom, eof_pos: u64) -> (eof_ends_nl: bool, err: Edit_Error) {
+	if len(d.order) > 0 {
+		return compose_tabular_reorder(cx, d, rows, bom, eof_pos)
+	}
+	for r in rows {
+		if r.deleted {
+			edit.push_splice(cx.splices, r.head_lo, r.hi, base_node = tape.ROOT, full_rewalk = true) or_return
+		}
+	}
+	tail_nl := tail_ends_with_nl(cx, rows, bom, eof_pos)
+	return emit_tail_inserts(cx, d.inserted_elems[:], rows, {}, len(rows), bom, false, eof_pos, tail_nl)
 }
 
 @(private = "file", require_results)

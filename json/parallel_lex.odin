@@ -45,6 +45,13 @@ Lex_Run :: struct {
 	// ends in.
 	lead_close:      bool,
 	tail:            Lex_Before,
+	// Deferred `lex_fill_opens` span for strict `.Json` fast scans, materialized lazily in `seam_plan` for the winning
+	// reading only.
+	fill_from:       int,
+	fill_to:         int,
+	fill_in:         u64,
+	fill_odd:        u64,
+	fill_post:       bool,
 }
 
 // A chunk and its readings from outside strings and comments and from inside a `"` string, and whether the chunk
@@ -56,7 +63,7 @@ Lex_Chunk :: struct {
 	line:   bool,
 }
 
-// The number of bytes past a cut in which a spec with comments looks for a line end, to cut after it instead.
+// The number of bytes past a cut in which `lex_cut` looks for a line end, to cut after it instead.
 @(private)
 CUT_LINE :: 4096
 
@@ -67,15 +74,20 @@ Lex_Job :: struct {
 }
 
 // Cuts `src` from `start` into `len(chunks)` chunks of about equal size. A chunk never starts at a byte that follows a
-// backslash, `/` or `*`, so no escape or comment marker is split, or at a UTF-8 continuation byte. In a spec with
-// comments a chunk starts after a line end when one lies within `CUT_LINE` bytes of the cut, because in a text the
-// walk accepts that position is outside strings and line comments.
+// backslash, `/` or `*`, so no escape or comment marker is split, or at a UTF-8 continuation byte. A chunk starts after
+// a line end when one lies within `CUT_LINE` bytes of the cut, because in any text the walk accepts (strict RFC 8259
+// forbids unescaped `\n` inside strings, and line comments end at `\n`) that position is outside strings and line
+// comments.
 @(private)
 lex_cut :: proc "contextless" (src: []u8, start: int, chunks: []Lex_Chunk, $S: Spec) {
+	has_lines := true
+	when S == .Json {
+		has_lines = kernel.index_byte(src[start:min(start + 512, len(src))], '\n') >= 0
+	}
 	lo := start
 	for &c, k in chunks {
 		hi := len(src) if k == len(chunks) - 1 else max(lo, start + int(u64(len(src) - start) * u64(k + 1) / u64(len(chunks))))
-		when S != .Json {
+		if has_lines {
 			if idx := kernel.index_byte(src[hi:min(hi + CUT_LINE, len(src))], '\n'); idx >= 0 {
 				hi, c.line = hi + idx + 1, true
 			}
@@ -209,6 +221,20 @@ lex_fill_opens_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: [
 	}
 }
 
+// Runtime-dispatched `lex_fill_opens` for `seam_plan` to materialize the chosen reading's deferred `opens`.
+@(private)
+lex_fill_opens_run :: #force_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
+	when ODIN_ARCH == .amd64 {
+		if kernel.tier() == .V3 {
+			lex_fill_opens_v3(src, from, to, in_carry, odd, p)
+			return
+		}
+		lex_fill_opens_v2(src, from, to, in_carry, odd, p)
+	} else {
+		lex_fill_opens_base(src, from, to, in_carry, odd, p)
+	}
+}
+
 @(private = "file")
 lex_fast_flush :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, f: ^Lex_Fast, p: ^Lex_Profile, $MAX_OPENS: int) {
 	p.pops = -f.low
@@ -217,6 +243,29 @@ lex_fast_flush :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, 
 	p.nodes = f.nodes
 	if p.n > 0 && p.n <= MAX_OPENS && f.last_br_hi > f.tail_base {
 		lex_fill_opens(T, src, f.tail_base, f.last_br_hi, f.tail_in, f.tail_odd, p)
+	}
+}
+
+// Flushes summary counts from `f` into `run`'s active profile. Short L1-hot tails (`<= 512` bytes) populate `opens`
+// immediately on the worker thread; longer tails are deferred to `seam_plan` so discarded readings skip rescanning.
+@(private = "file")
+lex_fast_finish :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, f: ^Lex_Fast, run: ^Lex_Run) {
+	post := run.seam >= 0
+	p := &run.post if post else &run.pre
+	p.pops = -f.low
+	p.n = f.depth - f.low
+	p.peak = f.peak
+	p.nodes = f.nodes
+	if p.n > 0 && p.n <= SEAM_OPENS && f.last_br_hi > f.tail_base {
+		if f.last_br_hi - f.tail_base <= 512 {
+			lex_fill_opens(T, src, f.tail_base, f.last_br_hi, f.tail_in, f.tail_odd, p)
+		} else {
+			run.fill_from = f.tail_base
+			run.fill_to = f.last_br_hi
+			run.fill_in = f.tail_in
+			run.fill_odd = f.tail_odd
+			run.fill_post = post
+		}
 	}
 }
 
@@ -271,56 +320,50 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 		}
 		when COUNT {
 			prev_oc_bit: u64
-		}
-		for ; base < hi; base += 64 {
-			b := kernel.load_block(text, base)
-			prev_odd, prev_in := odd, in_carry
-			qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
-			q := qb[0] &~ kernel.escaped(qb[1], &odd)
-			inside := kernel.prefix_xor(T, q) ~ in_carry
-			in_carry = u64(i64(inside) >> 63)
-			m := lex_brackets(b, COUNT)
-			when COUNT {
+			for ; base < hi; base += 64 {
+				b := kernel.load_block(text, base)
+				prev_odd, prev_in := odd, in_carry
+				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+				q := qb[0] &~ kernel.escaped(qb[1], &odd)
+				inside := kernel.prefix_xor(T, q) ~ in_carry
+				in_carry = u64(i64(inside) >> 63)
+				m := lex_brackets(b, true)
 				oc := m[0] | m[2]
 				prev_oc := (oc << 1) | prev_oc_bit
 				prev_oc_bit = oc >> 63
-			}
-			if (m[0] | m[1] | m[2] | m[3]) == 0 {
-				continue
-			}
-			need0 := runs[0].seam < 0 && (m[2] &~ inside) != 0
-			need1 := runs[1].seam < 0 && (m[2] & inside) != 0
-			if intrinsics.expect(need0 || need1, false) {
-				#unroll for idx in 0 ..< 2 {
-					out := ~inside if idx == 0 else inside
-					need := need0 if idx == 0 else need1
-					if need {
-						// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
-						lex_fast_flush(T, src, &fast[idx], &runs[idx].pre, SEAM_OPENS + 64)
-						lex_block(&runs[idx], src, lo, base, m, out, 0, 0, .Json, COUNT)
-						p := &runs[idx].post
-						fast[idx] = {
-							depth      = p.n - p.pops,
-							low        = -p.pops,
-							peak       = p.peak,
-							nodes      = p.nodes,
-							tail_base  = runs[idx].seam,
-							tail_mark  = max(runs[idx].seam, hi - 16384),
-							last_br_hi = min(base + 64, hi),
-						}
-					} else {
-						when COUNT {
+				if (m[0] | m[1] | m[2] | m[3]) == 0 {
+					continue
+				}
+				need0 := runs[0].seam < 0 && (m[2] &~ inside) != 0
+				need1 := runs[1].seam < 0 && (m[2] & inside) != 0
+				if intrinsics.expect(need0 || need1, false) {
+					#unroll for idx in 0 ..< 2 {
+						out := ~inside if idx == 0 else inside
+						need := need0 if idx == 0 else need1
+						if need {
+							// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
+							lex_fast_flush(T, src, &fast[idx], &runs[idx].pre, SEAM_OPENS + 64)
+							lex_block(&runs[idx], src, lo, base, m, out, 0, 0, .Json, true)
+							p := &runs[idx].post
+							fast[idx] = {
+								depth      = p.n - p.pops,
+								low        = -p.pops,
+								peak       = p.peak,
+								nodes      = p.nodes,
+								tail_base  = runs[idx].seam,
+								tail_mark  = max(runs[idx].seam, hi - 16384),
+								last_br_hi = min(base + 64, hi),
+							}
+						} else {
 							fast[idx].nodes += int(intrinsics.count_ones((m[0] | m[2] | m[3]) & out))
 							if empty := prev_oc & m[1] & out; empty != 0 {
 								fast[idx].nodes -= int(intrinsics.count_ones(empty))
 							}
+							lex_fast_brackets(&fast[idx], m[0] & out, m[1] & out, base, hi, prev_in if idx == 0 else ~prev_in, in_carry if idx == 0 else ~in_carry, prev_odd, odd)
 						}
-						lex_fast_brackets(&fast[idx], m[0] & out, m[1] & out, base, hi, prev_in if idx == 0 else ~prev_in, in_carry if idx == 0 else ~in_carry, prev_odd, odd)
 					}
+					continue
 				}
-				continue
-			}
-			when COUNT {
 				intro := m[0] | m[2] | m[3]
 				fast[0].nodes += int(intrinsics.count_ones(intro &~ inside))
 				fast[1].nodes += int(intrinsics.count_ones(intro & inside))
@@ -328,20 +371,90 @@ lex_pair_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, l
 					fast[0].nodes -= int(intrinsics.count_ones(empty &~ inside))
 					fast[1].nodes -= int(intrinsics.count_ones(empty & inside))
 				}
-			}
-			if br := m[0] | m[1]; br != 0 {
-				if br &~ inside != 0 {
-					lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
+				if br := m[0] | m[1]; br != 0 {
+					if br &~ inside != 0 {
+						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
+					}
+					if br & inside != 0 {
+						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
+					}
 				}
-				if br & inside != 0 {
-					lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
+			}
+		} else {
+			// Pre-seam loop: compute commas only until both readings locate their seam.
+			for ; base < hi && (runs[0].seam < 0 || runs[1].seam < 0); base += 64 {
+				b := kernel.load_block(text, base)
+				prev_odd, prev_in := odd, in_carry
+				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+				q := qb[0] &~ kernel.escaped(qb[1], &odd)
+				inside := kernel.prefix_xor(T, q) ~ in_carry
+				in_carry = u64(i64(inside) >> 63)
+				m := lex_brackets(b, false)
+				if (m[0] | m[1] | m[2]) == 0 {
+					continue
+				}
+				need0 := runs[0].seam < 0 && (m[2] &~ inside) != 0
+				need1 := runs[1].seam < 0 && (m[2] & inside) != 0
+				if intrinsics.expect(need0 || need1, false) {
+					#unroll for idx in 0 ..< 2 {
+						out := ~inside if idx == 0 else inside
+						need := need0 if idx == 0 else need1
+						if need {
+							// A close bracket before the seam comma can drop `pre.n` by up to 64 into `SEAM_OPENS`.
+							lex_fast_flush(T, src, &fast[idx], &runs[idx].pre, SEAM_OPENS + 64)
+							lex_block(&runs[idx], src, lo, base, m, out, 0, 0, .Json, false)
+							p := &runs[idx].post
+							fast[idx] = {
+								depth      = p.n - p.pops,
+								low        = -p.pops,
+								peak       = p.peak,
+								nodes      = p.nodes,
+								tail_base  = runs[idx].seam,
+								tail_mark  = max(runs[idx].seam, hi - 16384),
+								last_br_hi = min(base + 64, hi),
+							}
+						} else {
+							lex_fast_brackets(&fast[idx], m[0] & out, m[1] & out, base, hi, prev_in if idx == 0 else ~prev_in, in_carry if idx == 0 else ~in_carry, prev_odd, odd)
+						}
+					}
+					continue
+				}
+				if br := m[0] | m[1]; br != 0 {
+					if br &~ inside != 0 {
+						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
+					}
+					if br & inside != 0 {
+						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
+					}
+				}
+			}
+			// Post-seam bracket-only loop: commas are unused when `!COUNT`.
+			for ; base < hi; base += 64 {
+				b := kernel.load_block(text, base)
+				prev_odd, prev_in := odd, in_carry
+				qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+				q := qb[0] &~ kernel.escaped(qb[1], &odd)
+				inside := kernel.prefix_xor(T, q) ~ in_carry
+				in_carry = u64(i64(inside) >> 63)
+				m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')), kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}'))})
+				if br := m[0] | m[1]; br != 0 {
+					if br &~ inside != 0 {
+						lex_fast_brackets(&fast[0], m[0] &~ inside, m[1] &~ inside, base, hi, prev_in, in_carry, prev_odd, odd)
+					}
+					if br & inside != 0 {
+						lex_fast_brackets(&fast[1], m[0] & inside, m[1] & inside, base, hi, ~prev_in, ~in_carry, prev_odd, odd)
+					}
 				}
 			}
 		}
 		runs[0].end = .Double if in_carry != 0 else .Out
 		runs[1].end = .Out if in_carry != 0 else .Double
 		#unroll for idx in 0 ..< 2 {
-			lex_fast_flush(T, src, &fast[idx], &runs[idx].post if runs[idx].seam >= 0 else &runs[idx].pre, SEAM_OPENS)
+			lex_fast_finish(T, src, &fast[idx], &runs[idx])
+		}
+		when !COUNT {
+			runs[0].at, runs[1].at = base, base
+			return
 		}
 	} else {
 		for ; base < hi; base += 64 {
@@ -539,20 +652,127 @@ when ODIN_ARCH == .amd64 {
 lex_on_impl :: #force_inline proc "contextless" ($T: kernel.Tier, run: ^Lex_Run, src: []u8, lo, hi, base: int, odd: u64, $S: Spec, $COUNT: bool) #no_bounds_check {
 	odd := odd
 	base := base
-	for ; base < hi; base += 64 {
-		m, outside, comments, starts := lex_step_block(T, run, src, hi, base, &odd, S, COUNT)
-		lex_block(run, src, lo, base, m, outside, comments, starts, S, COUNT)
-		when S != .Json {
+	when S == .Json {
+		if base < hi && run.end <= .Double && run.at <= base {
+			text := src[:hi]
+			in_carry := max(u64) if run.end == .Double else 0
+			when COUNT {
+				if run.end == .Out {
+					if first := kernel.skip_ws(raw_data(src)[lo:], raw_data(src)[hi:]); first < raw_data(src)[hi:] && (first[0] == ']' || first[0] == '}') {
+						run.lead_close = true
+					}
+				}
+			}
+			fast := Lex_Fast{
+				tail_base = base,
+				tail_mark = max(base, hi - 16384),
+				tail_in   = in_carry,
+				tail_odd  = odd,
+			}
+			when COUNT {
+				prev_oc_bit: u64
+				for ; base < hi; base += 64 {
+					b := kernel.load_block(text, base)
+					prev_odd, prev_in := odd, in_carry
+					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+					q := qb[0] &~ kernel.escaped(qb[1], &odd)
+					inside := kernel.prefix_xor(T, q) ~ in_carry
+					in_carry = u64(i64(inside) >> 63)
+					m := lex_brackets(b, true)
+					oc := m[0] | m[2]
+					prev_oc := (oc << 1) | prev_oc_bit
+					prev_oc_bit = oc >> 63
+					if (m[0] | m[1] | m[2] | m[3]) == 0 {
+						continue
+					}
+					out := ~inside
+					if intrinsics.expect(run.seam < 0 && (m[2] & out) != 0, false) {
+						lex_fast_flush(T, src, &fast, &run.pre, SEAM_OPENS + 64)
+						lex_block(run, src, lo, base, m, out, 0, 0, .Json, true)
+						p := &run.post
+						fast = {
+							depth      = p.n - p.pops,
+							low        = -p.pops,
+							peak       = p.peak,
+							nodes      = p.nodes,
+							tail_base  = run.seam,
+							tail_mark  = max(run.seam, hi - 16384),
+							last_br_hi = min(base + 64, hi),
+						}
+						continue
+					}
+					fast.nodes += int(intrinsics.count_ones((m[0] | m[2] | m[3]) & out))
+					if empty := prev_oc & m[1] & out; intrinsics.expect(empty != 0, false) {
+						fast.nodes -= int(intrinsics.count_ones(empty))
+					}
+					if (m[0] | m[1]) & out != 0 {
+						lex_fast_brackets(&fast, m[0] & out, m[1] & out, base, hi, prev_in, in_carry, prev_odd, odd)
+					}
+				}
+			} else {
+				for ; base < hi && run.seam < 0; base += 64 {
+					b := kernel.load_block(text, base)
+					prev_odd, prev_in := odd, in_carry
+					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+					q := qb[0] &~ kernel.escaped(qb[1], &odd)
+					inside := kernel.prefix_xor(T, q) ~ in_carry
+					in_carry = u64(i64(inside) >> 63)
+					m := lex_brackets(b, false)
+					out := ~inside
+					if (m[0] | m[1] | m[2]) & out == 0 {
+						continue
+					}
+					if intrinsics.expect((m[2] & out) != 0, false) {
+						lex_fast_flush(T, src, &fast, &run.pre, SEAM_OPENS + 64)
+						lex_block(run, src, lo, base, m, out, 0, 0, .Json, false)
+						p := &run.post
+						fast = {
+							depth      = p.n - p.pops,
+							low        = -p.pops,
+							peak       = p.peak,
+							nodes      = p.nodes,
+							tail_base  = run.seam,
+							tail_mark  = max(run.seam, hi - 16384),
+							last_br_hi = min(base + 64, hi),
+						}
+						continue
+					}
+					lex_fast_brackets(&fast, m[0] & out, m[1] & out, base, hi, prev_in, in_carry, prev_odd, odd)
+				}
+				for ; base < hi; base += 64 {
+					b := kernel.load_block(text, base)
+					prev_odd, prev_in := odd, in_carry
+					qb := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
+					q := qb[0] &~ kernel.escaped(qb[1], &odd)
+					inside := kernel.prefix_xor(T, q) ~ in_carry
+					in_carry = u64(i64(inside) >> 63)
+					m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')), kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}'))})
+					out := ~inside
+					if (m[0] | m[1]) & out != 0 {
+						lex_fast_brackets(&fast, m[0] & out, m[1] & out, base, hi, prev_in, in_carry, prev_odd, odd)
+					}
+				}
+			}
+			run.end = .Double if in_carry != 0 else .Out
+			lex_fast_finish(T, src, &fast, run)
+			run.at = base
+		}
+	} else {
+		for ; base < hi; base += 64 {
+			m, outside, comments, starts := lex_step_block(T, run, src, hi, base, &odd, S, COUNT)
+			lex_block(run, src, lo, base, m, outside, comments, starts, S, COUNT)
 			run.comment_bytes = comments
 		}
 	}
-	switch run.end {
-	case .Out:
-		run.tail = lex_follows_open(src, lo, base, hi, run, 0, S)
-	case .Line, .Block:
-		run.tail = lex_follows_open(src, lo, base, run.comment_from, run, 0, S)
-	case .Double, .Single:
-		run.tail = .Other
+	when COUNT {
+		switch run.end {
+		case .Out:
+			run.tail = lex_follows_open(src, lo, base, hi, run, 0, S)
+		case .Line, .Block:
+			run.tail = lex_follows_open(src, lo, base, run.comment_from, run, 0, S)
+		case .Double, .Single:
+			run.tail = .Other
+		}
 	}
 }
 

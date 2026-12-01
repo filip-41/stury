@@ -350,13 +350,15 @@ emit_json_delete_item :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, it:
 	}
 	// Remove pre-emitted comment-strip splices inside the deleted span and trim any empty deletion
 	// splice that shares boundary whitespace with `[del_lo, del_hi)`.
-	edit.drop_splices_in_range(cx.splices, del_lo, del_hi)
-	for &s in cx.splices^ {
-		if len(s.text) == 0 && len(s.moves) == 0 {
-			if s.lo < del_hi && s.hi > del_hi {
-				s.lo = del_hi
-			} else if s.lo < del_lo && s.hi > del_lo {
-				s.hi = del_lo
+	if cx.has_comment_strips {
+		edit.drop_splices_in_range(cx.splices, del_lo, del_hi)
+		for &s in cx.splices^ {
+			if len(s.text) == 0 && len(s.moves) == 0 {
+				if s.lo < del_hi && s.hi > del_hi {
+					s.lo = del_hi
+				} else if s.lo < del_lo && s.hi > del_lo {
+					s.hi = del_lo
+				}
 			}
 		}
 	}
@@ -399,7 +401,7 @@ emit_json_empty_insert :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_
 		append(&b, cx.eol) or_return
 		append(&b, layout.close_indent) or_return
 	}
-	if n == 0 && c_hi > c_lo + 1 {
+	if cx.has_comment_strips && n == 0 && c_hi > c_lo + 1 {
 		edit.drop_splices_in_range(cx.splices, c_lo + 1, c_hi - 1)
 	}
 	edit.push_splice(cx.splices, c_lo + 1 if n == 0 else c_hi - 1, c_hi - 1, b[:], base_c) or_return

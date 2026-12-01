@@ -2,6 +2,7 @@ package dsv
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -156,50 +157,66 @@ validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	return build.parts_validate(src, parts, opts, &ctx, walk)
 }
 
-// Allocates, cuts, and scans `want` parallel chunks of `src` from `start` under `S`.
+// Returns the parallel chunk count for an `n`-byte DSV span at `mult` chunks per worker (< 2 stays single-threaded).
 @(private)
-scan_csv_chunks :: proc(src: []u8, start: int, $S: Spec, p: Pass_Options, runner: ^tape.Runner, want: int, allocator: runtime.Allocator, $COUNT: bool) -> ([]Chunk, bool) {
-	if want < 2 {
-		return nil, false
+dsv_chunk_count :: proc "contextless" (runner: ^tape.Runner, n, mult: int) -> int {
+	base := tape.chunk_count(runner, n)
+	if base < 2 {
+		return base
 	}
-	chunks, cerr := make([]Chunk, want, allocator)
-	if cerr != nil || raw_data(chunks) == nil {
-		return nil, false
-	}
+	workers := min(runner.threads, max(int) / mult - 1) + 1
+	min_bytes := max(tape.PARALLEL_FROM / 16, 1)
+	return min(workers * mult, max(n / min_bytes, base))
+}
+
+// Cuts and scans `chunks` of `src` from `start` under `S` on `runner`.
+@(private)
+scan_csv_chunks_into :: proc(src: []u8, start: int, $S: Spec, p: Pass_Options, runner: ^tape.Runner, chunks: []Chunk, $COUNT: bool) {
 	cut_chunks(src, start, chunks)
-	read :: proc(arg: rawptr, k: int) {
+	read :: proc(arg: rawptr, idx: int) {
 		j := (^Chunk_Job)(arg)
+		// Reverse order runs dual-state chunks before chunk 0 so workers finish evenly.
+		k := len(j.chunks) - 1 - idx
 		read_chunk(j.src, &j.chunks[k], S, j.p, S == .Csv && k > 0, COUNT)
 	}
 	cj := Chunk_Job{src = src, chunks = chunks, p = p}
 	tape.fan_each(runner, len(chunks), read, &cj)
-	return chunks, true
 }
 
 // Plans record-boundary parts of `src` from `start`, with all seams past `head_end`. For non-CSV specs every LF ends
 // a record so no quote-tracking chunk scan is needed; CSV scans chunks in parallel from both quote states.
 @(private)
 plan_dsv_parts :: proc(src: []u8, start, head_end, header: int, $S: Spec, p: Pass_Options, runner: ^tape.Runner, allocator: runtime.Allocator) -> (parts: []build.Part, ok: bool) {
-	want := tape.chunk_count(runner, len(src) - start)
-	when S == .Csv {
-		chunks, cok := scan_csv_chunks(src, start, S, p, runner, want, allocator, false)
-		if !cok {
-			return nil, false
-		}
-		defer delete(chunks, allocator)
-		parts = seam_plan(src, chunks, head_end, header, allocator)
-		return parts, len(parts) >= 2
+	want := dsv_chunk_count(runner, len(src) - start, 12)
+	if want < 2 {
+		return nil, false
+	}
+	chunks_buf: [tape.MAX_RECORD_CHUNKS]Chunk = ---
+	chunks: []Chunk
+	heap := false
+	if want <= len(chunks_buf) {
+		chunks = chunks_buf[:want]
 	} else {
-		if want < 2 {
-			return nil, false
-		}
-		chunks, cerr := make([]Chunk, want, allocator)
+		cerr: runtime.Allocator_Error
+		chunks, cerr = make([]Chunk, want, allocator)
 		if cerr != nil || raw_data(chunks) == nil {
 			return nil, false
 		}
-		defer delete(chunks, allocator)
+		heap = true
+	}
+	defer if heap {
+		delete(chunks, allocator)
+	}
+	when S == .Csv {
+		scan_csv_chunks_into(src, start, S, p, runner, chunks, false)
+		parts = seam_plan(src, chunks, head_end, header, allocator)
+		return parts, len(parts) >= 2
+	} else {
 		cut_chunks(src, start, chunks)
-		list := make([dynamic]build.Part, allocator)
+		list, lerr := make([dynamic]build.Part, 0, len(chunks) + 1, allocator)
+		if lerr != nil {
+			return nil, false
+		}
 		if _, err := append(&list, build.Part{from = 0, levels = 2}); err != nil {
 			delete(list)
 			return nil, false
@@ -227,12 +244,34 @@ plan_dsv_records_chunks :: proc(src: []u8, pos: u64, $S: Spec, p: Pass_Options, 
 	when S != .Csv {
 		return tape.cut_delim_chunks(src, pos, '\n', runner, chunks, cap)
 	} else {
-		want := min(tape.record_chunk_count(runner, len(src) - int(pos), cap) if cap > 0 else tape.chunk_count(runner, len(src) - int(pos)), len(chunks))
-		raw, rok := scan_csv_chunks(src, int(pos), S, p, runner, want, allocator, false)
-		if !rok {
+		rem := len(src) - int(pos)
+		want: int
+		if cap > 0 {
+			want = tape.record_chunk_count(runner, rem, cap)
+		} else {
+			want = dsv_chunk_count(runner, rem, 12)
+		}
+		want = min(want, len(chunks))
+		if want < 2 {
 			return 0
 		}
-		defer delete(raw, allocator)
+		chunks_buf: [tape.MAX_RECORD_CHUNKS]Chunk = ---
+		raw: []Chunk
+		heap := false
+		if want <= len(chunks_buf) {
+			raw = chunks_buf[:want]
+		} else {
+			cerr: runtime.Allocator_Error
+			raw, cerr = make([]Chunk, want, allocator)
+			if cerr != nil || raw_data(raw) == nil {
+				return 0
+			}
+			heap = true
+		}
+		defer if heap {
+			delete(raw, allocator)
+		}
+		scan_csv_chunks_into(src, int(pos), S, p, runner, raw, false)
 		nc := 0
 		lo := pos
 		place := Place.Line
@@ -287,6 +326,30 @@ count_dsv_records :: proc "contextless" (src: []u8, lo, hi: u64, $S: Spec, p: Pa
 				m := kernel.eq(blk, '\n')
 				if kernel.any_lane(m) {
 					bits := kernel.pack(m)
+					cr_blk := kernel.eq(blk, '\r')
+					no_blank := (bits & (bits << 1)) == 0
+					if no_blank && kernel.any_lane(cr_blk) {
+						cr := kernel.pack(cr_blk)
+						no_blank = (bits & (cr << 1) & (bits << 2)) == 0
+					}
+					if intrinsics.expect(no_blank, true) {
+						count += u64(intrinsics.count_ones(bits))
+						after := pos + 64 - int(intrinsics.count_leading_zeros(bits))
+						if after >= end {
+							return count
+						}
+						if base[after] != '\n' && base[after] != '\r' {
+							line_start = after
+							pos += 64
+							continue
+						}
+						pos = record_start(sub, after, 0)
+						if pos >= end {
+							return count
+						}
+						line_start = pos
+						continue
+					}
 					for bits != 0 {
 						bit := int(intrinsics.count_trailing_zeros(bits))
 						bits &= bits - 1
@@ -345,11 +408,27 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	if !ok {
 		return {}, nil, false
 	}
-	chunks, cok := scan_csv_chunks(src, start, S, p, opts.runner, tape.chunk_count(opts.runner, len(src) - start), allocator, true)
-	if !cok {
+	want := dsv_chunk_count(opts.runner, len(src) - start, 10)
+	if want < 2 {
 		return {}, nil, false
 	}
-	defer delete(chunks, allocator)
+	chunks_buf: [tape.MAX_RECORD_CHUNKS]Chunk = ---
+	chunks: []Chunk
+	heap := false
+	if want <= len(chunks_buf) {
+		chunks = chunks_buf[:want]
+	} else {
+		cerr: runtime.Allocator_Error
+		chunks, cerr = make([]Chunk, want, allocator)
+		if cerr != nil || raw_data(chunks) == nil {
+			return {}, nil, false
+		}
+		heap = true
+	}
+	defer if heap {
+		delete(chunks, allocator)
+	}
+	scan_csv_chunks_into(src, start, S, p, opts.runner, chunks, true)
 	parts := seam_plan(src, chunks, head.line_end + 1 if !p.no_header else 0, head.cells + 1 if !p.no_header else 0, allocator)
 	defer delete(parts, allocator)
 	if len(parts) < 2 {
@@ -402,10 +481,10 @@ cut_chunks :: proc "contextless" (src: []u8, start: int, chunks: []Chunk) #no_bo
 			at := start + int(u64(n) * u64(k + 1) / u64(len(chunks)))
 			next := start + int(u64(n) * u64(k + 2) / u64(len(chunks)))
 			hi = lo
-			for i in max(at - 1, lo) ..< next {
-				if src[i] == '\n' {
-					hi = i + 1
-					break
+			from := max(at - 1, lo)
+			if from < next {
+				if i := kernel.index_byte(src[from:next], '\n'); i >= 0 {
+					hi = from + i + 1
 				}
 			}
 		}
@@ -439,6 +518,16 @@ read_chunk_floor :: #force_no_inline proc "contextless" (src: []u8, c: ^Chunk, $
 	read_chunk_in(src, c, S, p, both, COUNT, PASS_FLOOR)
 }
 
+@(private = "file")
+xor_block :: #force_inline proc "contextless" (a, b: kernel.Block) -> kernel.Block {
+	when ODIN_ARCH == .arm64 || ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
+		return {simd.bit_xor(a[0], b[0]), simd.bit_xor(a[1], b[1]), simd.bit_xor(a[2], b[2]), simd.bit_xor(a[3], b[3])}
+	} else {
+		W :: #simd[64]u8
+		return transmute(kernel.Block)simd.bit_xor(transmute(W)a, transmute(W)b)
+	}
+}
+
 @(private)
 read_chunk_in :: #force_inline proc "contextless" (src: []u8, c: ^Chunk, $S: Spec, p: Pass_Options, both: bool, $COUNT: bool, $T: kernel.Tier) #no_bounds_check {
 	c.runs[.Line] = reading_from(c.lo, .Line)
@@ -461,6 +550,31 @@ read_chunk_in :: #force_inline proc "contextless" (src: []u8, c: ^Chunk, $S: Spe
 	r0 := c.runs[.Line]
 	r1 := c.runs[.Quoted]
 	for base := c.lo; base < c.hi; base += 64 {
+		when !COUNT && S == .Csv {
+			if r0.seam >= 0 && (!both || r1.seam >= 0) {
+				raw := raw_data(src)
+				pos := base
+				p0, p1: kernel.Block
+				for ; pos + 256 <= c.hi; pos += 256 {
+					q0 := kernel.eq(kernel.load(raw[pos:]), '"')
+					q1 := kernel.eq(kernel.load(raw[pos + 64:]), '"')
+					q2 := kernel.eq(kernel.load(raw[pos + 128:]), '"')
+					q3 := kernel.eq(kernel.load(raw[pos + 192:]), '"')
+					p0 = xor_block(p0, xor_block(q0, q2))
+					p1 = xor_block(p1, xor_block(q1, q3))
+				}
+				p0 = xor_block(p0, p1)
+				for ; pos < c.hi; pos += 64 {
+					p0 = xor_block(p0, kernel.eq(kernel.load_block(text, pos), '"'))
+				}
+				flip := u64(0) - (intrinsics.count_ones(kernel.pack(p0)) & 1)
+				r0.in_quote ~= flip
+				if both {
+					r1.in_quote ~= flip
+				}
+				break
+			}
+		}
 		b := kernel.load_block(text, base)
 		q, d, nl: u64
 		when S == .Csv {
@@ -651,7 +765,10 @@ tally :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lf
 // header's line makes no row and counts as `header` nodes.
 @(private)
 seam_plan :: proc(src: []u8, chunks: []Chunk, head_end, header: int, allocator: runtime.Allocator) -> []build.Part {
-	parts := make([dynamic]build.Part, allocator)
+	parts, perr := make([dynamic]build.Part, 0, len(chunks) + 1, allocator)
+	if perr != nil {
+		return nil
+	}
 	// The root node, and two levels per part, the root's and a record's. A part that plans more nodes than it stores
 	// has every part after it moved down when they are joined.
 	if _, err := append(&parts, build.Part{nodes = 1 - header, levels = 2}); err != nil {
@@ -761,12 +878,8 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		cells: [hook.COLUMN_BITS]tape.Token = ---
 		hk.replay.fixed, hk.replay.cells = .Ragged not_in d.p.tolerate, cells[:]
 		r: hook.Walk_Result
-		when S == .Csv {
-			if hk.alike && len(w.keys) >= MASKED_WIDTH {
-				r = run((^Pass(S, typed.Cells_Reader, false, C + MASK_COLUMNS))(&w), d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
-			} else {
-				r = run(&w, d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
-			}
+		if hk.alike && len(w.keys) >= MASKED_WIDTH {
+			r = run((^Pass(S, typed.Cells_Reader, false, C + MASK_COLUMNS))(&w), d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
 		} else {
 			r = run(&w, d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
 		}

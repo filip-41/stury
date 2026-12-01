@@ -1,10 +1,18 @@
 package toml_tests
 
+import "base:runtime"
+import "core:bytes"
+import "core:io"
+import "core:math"
+import "core:mem"
+import "core:strings"
 import "core:testing"
+import "core:time"
+import "stury:lib/ops/typed"
 import "stury:testkit"
 import "stury:toml"
 
-// Typed writes: a value written as TOML reads back as the same value.
+// Typed writes: a value written as TOML reads back as the same value and matches `toml.write` byte-for-byte.
 
 @(private = "file")
 Server :: struct {
@@ -52,4 +60,275 @@ a_value_marshals_to_a_table_that_reads_back :: proc(t: ^testing.T) {
 	_, tb_err := toml.marshal(&tb)
 	r, ok := tb_err.(toml.Refused)
 	testing.expectf(t, ok && r.why == .No_Spelling, "marshal u64 max: %v", tb_err)
+}
+
+@(private = "file")
+Direct_Tls :: struct {
+	enabled: bool,
+	cert:    string,
+}
+
+@(private = "file")
+Direct_Addr :: struct {
+	tls:  Direct_Tls, // declared BEFORE inline fields to exercise section-after-inline reordering
+	host: string,
+	port: u16,
+}
+
+@(private = "file")
+Direct_Log :: struct {
+	ts:          string,
+	level:       string,
+	msg:         string,
+	status:      i32,
+	bytes:       i64,
+	duration_ms: f64,
+	score:       f32,
+	tags:        []string,
+	nums:        []i64,
+	floats:      []f64,
+}
+
+@(private = "file")
+Direct_Color :: enum u8 {
+	Red,
+	Green,
+	Blue,
+}
+
+@(private = "file")
+Direct_Flags :: bit_set[Direct_Color]
+
+@(private = "file")
+Direct_Doc :: struct {
+	primary: Direct_Addr,             // section before inline fields
+	backup:  Direct_Addr,             // shared struct type at a second path
+	logs:    []Direct_Log,            // array of tables
+	quoted:  struct {                 // quoted section header
+		val: i64 `toml:"k.1"`,
+	} `toml:"odd section"`,
+	empty_s: struct {},               // empty sub-struct
+	title:   string,
+	version: i64,
+	color:   Direct_Color,
+	flags:   Direct_Flags,
+	when_at: time.Time,
+	hidden:  i64 `toml:"-"`,
+}
+
+@(test)
+direct_marshal_matches_write_parity_sort_keys_and_sinks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap := context.allocator
+
+	long_ascii := strings.repeat("abcdefgh01234567", 15, heap)
+	defer delete(long_ascii, heap)
+	escaped_str := "line1\nline2\t\"q\"\\b\r\b\f\x01\x7f_café_🚀"
+
+	logs := []Direct_Log {
+		{
+			ts          = "2026-01-01T00:00:00Z",
+			level       = "INFO",
+			msg         = long_ascii,
+			status      = 200,
+			bytes       = 4096,
+			duration_ms = 12.5,
+			score       = 1.25,
+			tags        = {"api", "v2"},
+			nums        = {1, -2, 300},
+			floats      = {0.0, 1.5, -2.25},
+		},
+		{
+			ts          = "2026-01-01T00:00:01Z",
+			level       = "WARN",
+			msg         = escaped_str,
+			status      = 404,
+			bytes       = 0,
+			duration_ms = 0.0,
+			score       = -0.5,
+			tags        = nil,
+			nums        = nil,
+			floats      = nil,
+		},
+	}
+	doc_val := Direct_Doc {
+		primary = {tls = {enabled = true, cert = "/etc/cert.pem"}, host = "127.0.0.1", port = 8443},
+		backup  = {tls = {enabled = false, cert = ""}, host = "10.0.0.2", port = 8444},
+		logs    = logs,
+		quoted  = {val = 42},
+		title   = "demo",
+		version = 3,
+		color   = .Green,
+		flags   = {.Red, .Blue},
+		when_at = time.unix(1_700_000_000, 0),
+		hidden  = 999,
+	}
+
+	plan_toml, perr := toml.plan_make(Direct_Doc, {}, heap)
+	testing.expectf(t, perr == nil, "plan_make: %v", perr)
+	defer toml.plan_destroy(&plan_toml)
+
+	// Plan built without pre-encoded keys (`keys == nil`) must also produce identical output.
+	plan_raw, rperr := typed.plan_make(Direct_Doc, "toml", {}, heap)
+	testing.expectf(t, rperr == nil, "typed.plan_make: %v", rperr)
+	defer typed.plan_destroy(&plan_raw)
+
+	for sort_k in ([?]bool{false, true}) {
+		// Reference via `toml.build` + `toml.write` (on default marshal output, and compare all three plan modes).
+		out_plan, err := toml.marshal(&doc_val, .Toml_1_0, {sort_keys = sort_k}, &plan_toml, heap)
+		testing.expectf(t, err == nil, "marshal plan sort=%v: %v", sort_k, err)
+		defer delete(out_plan, heap)
+		testing.expectf(t, toml.validate(out_plan) == nil, "validate sort=%v: %v\n%s", sort_k, toml.validate(out_plan), out_plan)
+
+		parsed, berr := toml.build(out_plan, .Toml_1_0, {}, heap)
+		testing.expectf(t, berr == nil, "build sort=%v: %v", sort_k, berr)
+		defer toml.destroy(&parsed)
+		rewritten, _, werr := toml.write(&parsed, .Toml_1_0, {sort_keys = sort_k}, heap)
+		testing.expectf(t, werr == nil, "write sort=%v: %v", sort_k, werr)
+		defer delete(rewritten, heap)
+		testing.expectf(t, bytes.equal(out_plan, rewritten), "parity sort=%v mismatch:\nGOT:\n%s\nWANT:\n%s", sort_k, out_plan, rewritten)
+
+		out_nil, err_nil := toml.marshal(&doc_val, .Toml_1_0, {sort_keys = sort_k}, nil, heap)
+		testing.expectf(t, err_nil == nil && bytes.equal(out_nil, out_plan), "nil plan sort=%v mismatch: %v", sort_k, err_nil)
+		delete(out_nil, heap)
+
+		out_raw, err_raw := toml.marshal(&doc_val, .Toml_1_0, {sort_keys = sort_k}, &plan_raw, heap)
+		testing.expectf(t, err_raw == nil && bytes.equal(out_raw, out_plan), "raw plan sort=%v mismatch: %v", sort_k, err_raw)
+		delete(out_raw, heap)
+
+		// Streaming sink parity.
+		sink: bytes.Buffer
+		bytes.buffer_init_allocator(&sink, 0, 0, heap)
+		defer bytes.buffer_destroy(&sink)
+		serr := toml.marshal_to(bytes.buffer_to_stream(&sink), &doc_val, .Toml_1_0, {sort_keys = sort_k}, &plan_toml, heap)
+		testing.expectf(t, serr == nil && bytes.equal(bytes.buffer_to_bytes(&sink), out_plan), "marshal_to sort=%v: %v", sort_k, serr)
+	}
+
+	// Empty root struct writes 0 bytes.
+	Empty_Root :: struct {}
+	er := Empty_Root{}
+	er_out, er_err := toml.marshal(&er, .Toml_1_0, {}, nil, heap)
+	defer delete(er_out, heap)
+	testing.expectf(t, er_err == nil && len(er_out) == 0, "empty root: %v %q", er_err, er_out)
+
+	// Empty AoT slice falls back cleanly and writes inline `logs = []` before sections.
+	doc_empty_aot := doc_val
+	doc_empty_aot.logs = nil
+	ea_out, ea_err := toml.marshal(&doc_empty_aot, .Toml_1_0, {}, &plan_toml, heap)
+	defer delete(ea_out, heap)
+	testing.expectf(t, ea_err == nil && toml.validate(ea_out) == nil && strings.contains(string(ea_out), "logs = []\n"), "empty AoT: %v\n%s", ea_err, ea_out)
+
+	// Non-finite floats and invalid UTF-8 are refused with `.No_Spelling`.
+	Bad_Float :: struct {
+		x: f64,
+	}
+	for f in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
+		bf := Bad_Float{x = f}
+		_, berr := toml.marshal(&bf, .Toml_1_0, {}, nil, heap)
+		r, rok := berr.(toml.Refused)
+		testing.expectf(t, rok && r.why == .No_Spelling, "non-finite float %v: %v", f, berr)
+	}
+	Bad_Str :: struct {
+		s: string,
+	}
+	for bs in ([?]string{"\x80", "ok\xff"}) {
+		v := Bad_Str{s = bs}
+		_, berr := toml.marshal(&v, .Toml_1_0, {}, nil, heap)
+		r, rok := berr.(toml.Refused)
+		testing.expectf(t, rok && r.why == .No_Spelling, "bad short utf8: %v", berr)
+	}
+	long_220 := strings.repeat("a", 220, heap)
+	defer delete(long_220, heap)
+	bad_long := strings.concatenate({long_220, "\xfe"}, heap)
+	defer delete(bad_long, heap)
+	blv := Bad_Str{s = bad_long}
+	_, blerr := toml.marshal(&blv, .Toml_1_0, {}, nil, heap)
+	blr, blrok := blerr.(toml.Refused)
+	testing.expectf(t, blrok && blr.why == .No_Spelling, "bad long utf8: %v", blerr)
+}
+
+@(test)
+direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap := context.allocator
+
+	logs := []Direct_Log {
+		{ts = "2026-01-01T00:00:00Z", level = "INFO", msg = "hello world", status = 200, bytes = 100, duration_ms = 1.5, score = 2.5, tags = {"a", "b"}, nums = {1, 2}, floats = {3.5}},
+		{ts = "2026-01-01T00:00:01Z", level = "ERR", msg = "boom", status = 500, bytes = 0, duration_ms = 9.25, score = 0.0},
+	}
+	doc_val := Direct_Doc {
+		primary = {tls = {enabled = true, cert = "c"}, host = "h1", port = 80},
+		backup  = {tls = {enabled = false, cert = ""}, host = "h2", port = 81},
+		logs    = logs,
+		quoted  = {val = 7},
+		title   = "t",
+		version = 1,
+		color   = .Blue,
+		flags   = {.Green},
+		when_at = time.unix(1_700_000_000, 0),
+	}
+	plan, perr := toml.plan_make(Direct_Doc, {}, heap)
+	testing.expectf(t, perr == nil, "plan: %v", perr)
+	defer toml.plan_destroy(&plan)
+
+	// Zero `temp_allocator` allocations during direct marshal (both unsorted and sorted, with and without plan).
+	temp_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&temp_track, heap)
+	defer mem.tracking_allocator_destroy(&temp_track)
+	saved_temp := context.temp_allocator
+	context.temp_allocator = mem.tracking_allocator(&temp_track)
+	defer context.temp_allocator = saved_temp
+
+	for sort_k in ([?]bool{false, true}) {
+		out1, e1 := toml.marshal(&doc_val, .Toml_1_0, {sort_keys = sort_k}, &plan, heap)
+		testing.expectf(t, e1 == nil, "temp check plan sort=%v: %v", sort_k, e1)
+		delete(out1, heap)
+
+		out2, e2 := toml.marshal(&doc_val, .Toml_1_0, {sort_keys = sort_k}, nil, heap)
+		testing.expectf(t, e2 == nil, "temp check nil-plan sort=%v: %v", sort_k, e2)
+		delete(out2, heap)
+	}
+	testing.expectf(t, temp_track.total_allocation_count == 0, "expected 0 temp_allocator allocs, got %d", temp_track.total_allocation_count)
+
+	// OOM sweep across direct marshal (precompiled plan + one-shot plan, unsorted + sorted).
+	Sweep_Ctx :: struct {
+		v:      ^Direct_Doc,
+		plan:   ^toml.Plan,
+		sort_k: bool,
+	}
+	run_sweep :: proc(data: rawptr, a: runtime.Allocator) {
+		s := (^Sweep_Ctx)(data)
+		saved := context.allocator
+		context.allocator = a
+		defer context.allocator = saved
+		out, err := toml.marshal(s.v, .Toml_1_0, {sort_keys = s.sort_k}, s.plan, a)
+		if err == nil {
+			delete(out, a)
+		} else {
+			_ = err.(runtime.Allocator_Error)
+		}
+	}
+	for sort_k in ([?]bool{false, true}) {
+		sw1 := testkit.sweep_failures(run_sweep, &Sweep_Ctx{&doc_val, &plan, sort_k})
+		testing.expectf(t, sw1.bad == 0 && sw1.refused >= 1, "marshal plan sort=%v OOM sweep: %v", sort_k, sw1)
+		sw2 := testkit.sweep_failures(run_sweep, &Sweep_Ctx{&doc_val, nil, sort_k})
+		testing.expectf(t, sw2.bad == 0 && sw2.refused >= 1, "marshal nil-plan sort=%v OOM sweep: %v", sort_k, sw2)
+	}
+
+	// Failing sink returns `io.Error` cleanly without OOB.
+	fail_sink := io.Writer {
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+	big_logs := make([]Direct_Log, 200, heap)
+	defer delete(big_logs, heap)
+	for i in 0 ..< len(big_logs) {
+		big_logs[i] = logs[0]
+	}
+	big_doc := doc_val
+	big_doc.logs = big_logs
+	serr := toml.marshal_to(fail_sink, &big_doc, .Toml_1_0, {}, &plan, heap)
+	io_err, is_io := serr.(io.Error)
+	testing.expectf(t, is_io && io_err == .EOF, "failing sink: %v", serr)
 }

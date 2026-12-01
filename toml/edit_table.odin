@@ -7,14 +7,33 @@ import "stury:lib/ops/edit"
 
 // Structural table, dotted-key, and array-of-tables (`[[aot]]`) editing for TOML 1.0 and 1.1.
 
+// Binary-searches `cx.sections` (strictly ascending by `head_lo`) for the first section with `head_lo >= span_lo`.
+@(private = "file")
+sections_from_lo :: #force_inline proc "contextless" (cx: ^Section_Cx, span_lo: u64) -> int #no_bounds_check {
+	lo, hi := 0, len(cx.sections)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if cx.sections[mid].head_lo < span_lo {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 @(private)
 collect_aot_items :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: u64, deleted_indices: []u32) -> (items: [dynamic]Aot_Item, err: runtime.Allocator_Error) {
 	items = make([dynamic]Aot_Item, 0, 4, cx.allocator) or_return
 	defer if err != nil {
 		delete(items)
 	}
-	for sec, si in cx.sections {
-		if !section_in_span(sec, span_lo, span_hi) || !sec.is_array || sec.path != path_pref {
+	for si := sections_from_lo(cx, span_lo); si < len(cx.sections); si += 1 {
+		sec := cx.sections[si]
+		if sec.head_lo >= span_hi {
+			break
+		}
+		if sec.body_hi > span_hi || !sec.is_array || sec.path != path_pref {
 			continue
 		}
 		hi := sec.body_hi
@@ -92,8 +111,11 @@ collect_dotted_member_ranges :: proc(cx: ^Section_Cx, base_d: tape.Node_Index, b
 							return aerr
 						}
 					} else {
-						for sec in cx.sections {
-							if section_in_span(sec, span_lo, span_hi) && path_matches_or_child(sec.path, cp) {
+						for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+							if sec.head_lo >= span_hi {
+								break
+							}
+							if sec.body_hi <= span_hi && path_matches_or_child(sec.path, cp) {
 								if _, aerr := append(ranges, Member_Range{lo = sec.head_lo, hi = sec.body_hi, key_lo = sec.header_lo, is_section = true}); aerr != nil {
 									tape.destroy_children(&c)
 									return aerr
@@ -186,8 +208,11 @@ toml_member_ranges :: proc(
 	}
 	vnode, st := cx.doc.nodes[vn], toml_container_style(cx.doc, vn)
 	if (vnode.kind == .Object || vnode.kind == .Array) && (st == .Block || st == .None || st == .Implicit) {
-		for sec in cx.sections {
-			if section_in_span(sec, span_lo, span_hi) && path_matches_or_child(sec.path, full_path) {
+		for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+			if sec.head_lo >= span_hi {
+				break
+			}
+			if sec.body_hi <= span_hi && path_matches_or_child(sec.path, full_path) {
 				append(&ranges, Member_Range{lo = sec.head_lo, hi = sec.body_hi, key_lo = sec.header_lo, is_section = true}) or_return
 			}
 		}
@@ -208,15 +233,21 @@ toml_member_ranges :: proc(
 @(private = "file")
 toml_table_insert_pos_ex :: proc(cx: ^Section_Cx, sec_path: string, span_lo, span_hi: u64, allow_array := false) -> (u64, bool) {
 	if len(sec_path) == 0 {
-		for sec in cx.sections {
-			if section_in_span(sec, span_lo, span_hi) {
+		for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+			if sec.head_lo >= span_hi {
+				break
+			}
+			if sec.body_hi <= span_hi {
 				return sec.head_lo, true
 			}
 		}
 		return span_hi, true
 	}
-	for sec in cx.sections {
-		if section_in_span(sec, span_lo, span_hi) && sec.path == sec_path && (!sec.is_array || allow_array) {
+	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+		if sec.head_lo >= span_hi {
+			break
+		}
+		if sec.body_hi <= span_hi && sec.path == sec_path && (!sec.is_array || allow_array) {
 			return sec.body_hi, true
 		}
 	}
@@ -226,8 +257,11 @@ toml_table_insert_pos_ex :: proc(cx: ^Section_Cx, sec_path: string, span_lo, spa
 @(private = "file")
 toml_implicit_insert_pos :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: u64) -> u64 {
 	best, has_best := span_hi, false
-	for sec in cx.sections {
-		if section_in_span(sec, span_lo, span_hi) && path_matches_or_child(sec.path, path_pref) {
+	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+		if sec.head_lo >= span_hi {
+			break
+		}
+		if sec.body_hi <= span_hi && path_matches_or_child(sec.path, path_pref) {
 			best, has_best = sec.body_hi, true
 		}
 	}
@@ -238,8 +272,11 @@ toml_implicit_insert_pos :: proc(cx: ^Section_Cx, path_pref: string, span_lo, sp
 emit_toml_header_renames :: proc(cx: ^Section_Cx, out_path_pref, old_full, renamed_to: string, base_c: tape.Node_Index, span_lo, span_hi: u64) -> edit.Error {
 	new_pref := join_dotted_path(cx, out_path_pref, renamed_to) or_return
 	defer delete(new_pref, cx.allocator)
-	for sec in cx.sections {
-		if !section_in_span(sec, span_lo, span_hi) || !path_matches_or_child(sec.path, old_full) {
+	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+		if sec.head_lo >= span_hi {
+			break
+		}
+		if sec.body_hi > span_hi || !path_matches_or_child(sec.path, old_full) {
 			continue
 		}
 		nb := make([dynamic]u8, 0, len(new_pref) + len(sec.path), cx.allocator) or_return
@@ -403,9 +440,9 @@ emit_toml_table_reorder :: proc(
 	if span_lo >= span_hi {
 		return false, nil
 	}
-	for sec in cx.sections {
-		if sec.head_lo < span_lo || sec.head_lo >= span_hi {
-			continue
+	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+		if sec.head_lo >= span_hi {
+			break
 		}
 		owned := false
 		outer: for m in members {
@@ -652,8 +689,11 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 		edit.validate_order(d.order[:], deleted_flags, len(d.inserted_elems), cx.allocator) or_return
 		if len(aot_items) > 0 {
 			span_lo, span_hi := aot_items[0].lo, aot_items[len(aot_items) - 1].hi
-			for sec in cx.sections {
-				if sec.head_lo >= span_lo && sec.head_lo < span_hi && !path_matches_or_child(sec.path, path_pref) {
+			for sec in cx.sections[sections_from_lo(cx, span_lo):] {
+				if sec.head_lo >= span_hi {
+					break
+				}
+				if !path_matches_or_child(sec.path, path_pref) {
 					return reflow_or_refuse(cx, "TOML array-of-tables reorder spans a foreign section; pass reflow=true", n.base)
 				}
 			}

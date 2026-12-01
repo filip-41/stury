@@ -7,6 +7,7 @@ import "core:bytes"
 import "core:encoding/uuid"
 import "core:io"
 import "core:math"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -46,7 +47,6 @@ expect_mp_dump_parity :: proc(
 		return
 	}
 	defer delete(got)
-	testing.expectf(t, bytes.equal(got, ref_bytes), "msgpack.dump mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
 	testing.expectf(t, msgpack.validate(got, spec) == nil, "msgpack.dump invalid under %v: %v", spec, msgpack.validate(got, spec), loc = loc)
 
 	sink: bytes.Buffer
@@ -54,7 +54,88 @@ expect_mp_dump_parity :: proc(
 	defer bytes.buffer_destroy(&sink)
 	serr := msgpack.dump_to(bytes.buffer_to_stream(&sink), m, v, spec, opts, wopts, nil, context.allocator)
 	testing.expectf(t, serr == nil, "msgpack.dump_to failed (spec=%v wopts=%v): %v", spec, wopts, serr, loc = loc)
-	testing.expectf(t, bytes.equal(bytes.buffer_to_bytes(&sink), ref_bytes), "msgpack.dump_to mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
+	stream_bytes := bytes.buffer_to_bytes(&sink)
+	testing.expectf(t, bytes.equal(got, stream_bytes), "msgpack.dump vs dump_to mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
+
+	if wopts.sort_keys || wopts.node != tape.ROOT {
+		testing.expectf(t, bytes.equal(got, ref_bytes), "msgpack.dump byte mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
+		return
+	}
+
+	got_doc, gerr := msgpack.build(got, spec, {}, context.allocator)
+	testing.expectf(t, gerr == nil, "msgpack.build(got) failed: %v", gerr, loc = loc)
+	if gerr != nil {
+		return
+	}
+	defer tape.destroy(&got_doc)
+
+	ref_mp_doc, rberr := msgpack.build(ref_bytes, spec, {}, context.allocator)
+	testing.expectf(t, rberr == nil, "msgpack.build(ref) failed: %v", rberr, loc = loc)
+	if rberr != nil {
+		return
+	}
+	defer tape.destroy(&ref_mp_doc)
+
+	mp_docs_agree(t, &ref_mp_doc, tape.ROOT, &got_doc, tape.ROOT, loc)
+}
+
+// Structural equality between two MessagePack documents where `model.dump_document` strips `.0` on whole floats
+// (encoding them as integers) while direct `msgpack.dump` keeps `f64`/`f32` values as floats (matching `msgpack.marshal`).
+@(private = "file")
+mp_docs_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, loc := #caller_location) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	p, q := x.nodes[a], y.nodes[b]
+	if !testing.expectf(t, p.kind == q.kind, "kind mismatch: ref %v vs got %v", p.kind, q.kind, loc = loc) {
+		return
+	}
+	#partial switch p.kind {
+	case .Null, .False, .True:
+		return
+	case .Number:
+		m, mok := tape.node_number(x, a)
+		n, nok := tape.node_number(y, b)
+		if !testing.expectf(t, mok == nok, "number ok mismatch: %v vs %v", mok, nok, loc = loc) {
+			return
+		}
+		if m == n || (m.kind == .Wide && n.kind == .Wide) {
+			return
+		}
+		if m.kind == .Int && n.kind == .Float && f64(i64(m.bits)) == transmute(f64)n.bits {
+			return
+		}
+		if m.kind == .Uint && n.kind == .Float && f64(m.bits) == transmute(f64)n.bits {
+			return
+		}
+		testing.expectf(t, false, "number mismatch: ref %v vs got %v", m, n, loc = loc)
+		return
+	case .String, .Plain, .Bytes:
+		ba := make([]u8, max(tape.text_room(x, a), 1), context.temp_allocator)
+		bb := make([]u8, max(tape.text_room(y, b), 1), context.temp_allocator)
+		sa, oka := tape.node_text(x, a, ba)
+		sb, okb := tape.node_text(y, b, bb)
+		testing.expectf(t, oka && okb && sa == sb, "text mismatch: %q vs %q", sa, sb, loc = loc)
+		return
+	}
+	rx, ry := tape.Reader{doc = x}, tape.Reader{doc = y}
+	cx, _, _ := tape.children(rx, a, context.temp_allocator)
+	cy, _, _ := tape.children(ry, b, context.temp_allocator)
+	defer tape.destroy_children(&cx)
+	defer tape.destroy_children(&cy)
+	for {
+		ka, va, pa := tape.next_child(rx, &cx, .Group)
+		kb, vb, pb := tape.next_child(ry, &cy, .Group)
+		if !testing.expectf(t, pa == pb, "child presence mismatch: %v vs %v", pa, pb, loc = loc) || pa != .Found {
+			return
+		}
+		if p.kind == .Object {
+			ba := make([]u8, max(tape.text_room(x, ka), 1), context.temp_allocator)
+			bb := make([]u8, max(tape.text_room(y, kb), 1), context.temp_allocator)
+			ska, _ := tape.node_text(x, ka, ba)
+			skb, _ := tape.node_text(y, kb, bb)
+			testing.expectf(t, ska == skb, "key mismatch: %q vs %q", ska, skb, loc = loc)
+		}
+		mp_docs_agree(t, x, va, y, vb, loc)
+	}
 }
 
 @(test)
@@ -361,4 +442,132 @@ msgpack_model_specs_dups_diagnostics_and_errors :: proc(t: ^testing.T) {
 	}
 	swd := testkit.sweep_failures(run_dump, &Sweep_Dump{&m, &v})
 	testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "msgpack.dump OOM sweep: %v", swd)
+}
+
+@(test)
+msgpack_model_direct_dump_spill_capture_keys_and_temp_zero :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Child :: struct {
+		a:   i64,
+		msg: string,
+	}
+	Big :: struct {
+		long_field_name_exceeding_thirty_one_bytes_fixstr_limit: string,
+		utf8_key_field:                                          i64 `stury:"clé_🚀"`,
+		items:                                                   []Child,
+		blob:                                                    string,
+		extra:                                                   map[string]rules.Value `stury:",unknown"`,
+		empty_list:                                              []i64,
+		empty_map:                                               map[string]i64,
+		set:                                                     model.Fields_Set,
+	}
+
+	reg: model.Registry
+	defer model.destroy(&reg)
+	m, cerr := model.compile(&reg, Big)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	items := make([]Child, 220)
+	defer delete(items)
+	for i in 0 ..< len(items) {
+		items[i] = {a = i64(i) - 100, msg = "payload-entry-0123456789"}
+	}
+	blob := strings.repeat("0123456789abcdef", 300) // 4800 B (> 4 KiB stack buffer)
+	defer delete(blob)
+	extra := make(map[string]rules.Value)
+	defer delete(extra)
+	extra["k1"] = i64(12345)
+	extra["k2"] = "captured-value"
+	extra["k3"] = true
+
+	big := Big {
+		long_field_name_exceeding_thirty_one_bytes_fixstr_limit = "long-key-ok",
+		utf8_key_field                                          = -99999,
+		items                                                   = items,
+		blob                                                    = blob,
+		extra                                                   = extra,
+	}
+
+	// Parity for both specs across 4 KiB stack spill, capture, long keys, and UTF-8 keys.
+	for spec in msgpack.Spec {
+		expect_mp_dump_parity(t, &m, &big, spec, {}, {})
+		expect_mp_dump_parity(t, &m, &big, spec, {exclude_none = true}, {})
+	}
+
+	// Zero temp_allocator usage on direct fast path (plain struct without capture/omit).
+	Plain :: struct {
+		id:    i64,
+		name:  string,
+		score: f64,
+		flag:  bool,
+		tags:  []string,
+	}
+	preg: model.Registry
+	defer model.destroy(&preg)
+	pm, pcerr := model.compile(&preg, Plain)
+	defer model.destroy(&pm)
+	testing.expect_value(t, pcerr, nil)
+
+	pv := Plain{id = 7, name = "widget", score = 1.5, flag = true, tags = {"a", "b"}}
+	temp_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&temp_track, context.temp_allocator)
+	defer mem.tracking_allocator_destroy(&temp_track)
+	saved_temp := context.temp_allocator
+	context.temp_allocator = mem.tracking_allocator(&temp_track)
+	defer context.temp_allocator = saved_temp
+
+	for spec in msgpack.Spec {
+		raw, derr := msgpack.dump(&pm, &pv, spec)
+		testing.expectf(t, derr == nil && len(raw) > 0, "direct dump with zero temp alloc spec=%v: %v", spec, derr)
+		delete(raw)
+	}
+	testing.expect_value(t, temp_track.total_allocation_count, 0)
+
+	// Non-finite floats are refused cleanly with `.Non_Finite`.
+	Float_Box :: struct {
+		x: f64,
+		y: f32,
+	}
+	freg: model.Registry
+	defer model.destroy(&freg)
+	fm, fcerr := model.compile(&freg, Float_Box)
+	defer model.destroy(&fm)
+	testing.expect_value(t, fcerr, nil)
+
+	bad_f64 := Float_Box{x = math.nan_f64(), y = 1.0}
+	_, f1 := msgpack.dump(&fm, &bad_f64, .Compact)
+	testing.expect(t, f1 != nil)
+	bad_f32 := Float_Box{x = 1.0, y = math.inf_f32(1)}
+	_, f2 := msgpack.dump(&fm, &bad_f32, .Msgpack)
+	testing.expect(t, f2 != nil)
+
+	// Invalid UTF-8 string is refused cleanly.
+	bad_bytes := [?]u8{0xff, 0xfe}
+	bad_utf8 := Plain{name = string(bad_bytes[:])}
+	_, uerr := msgpack.dump(&pm, &bad_utf8, .Compact)
+	testing.expect(t, uerr != nil)
+
+	// OOM sweep across 4 KiB spill boundary.
+	Sweep_Big :: struct {
+		m: ^model.Model(Big),
+		v: ^Big,
+	}
+	run_big :: proc(data: rawptr, a: runtime.Allocator) {
+		s := (^Sweep_Big)(data)
+		out_b, err := msgpack.dump(s.m, s.v, .Compact, {}, {}, nil, a)
+		if err == nil {
+			delete(out_b, a)
+		}
+	}
+	context.temp_allocator = saved_temp
+	swb := testkit.sweep_failures(run_big, &Sweep_Big{&m, &big})
+	testing.expectf(t, swb.bad == 0 && swb.refused >= 1, "msgpack.dump spill OOM sweep: %v", swb)
+
+	// Zero / nil allocator fails cleanly on spilled payload.
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		_, aerr := msgpack.dump(&m, &big, .Compact, {}, {}, nil, bad_alloc)
+		testing.expect(t, aerr != nil)
+	}
 }

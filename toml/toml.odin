@@ -141,7 +141,13 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	// The walk sizes the document's room once the text is read, so it starts with the least.
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build.builder_finish_dups, max(int))
+	// TOML natively forbids duplicate keys in `Table_Tree`, so no post-build duplicate scan is needed.
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, builder_finish_noop, max(int))
+}
+
+@(private)
+builder_finish_noop :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error {
+	return nil
 }
 
 @(private)

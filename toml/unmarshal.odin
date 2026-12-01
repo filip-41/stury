@@ -18,10 +18,14 @@ plan_destroy :: typed.plan_destroy
 @(private)
 TAG :: "toml"
 
-// The plan of `T` for TOML reads, as `typed.plan_make` makes it, which `unmarshal` takes in `Unmarshal_Options.plan`.
+// The plan of `T` for TOML reads and writes, as `typed.plan_make` makes it, which `unmarshal` and `marshal` take.
 @(require_results)
 plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context.allocator) -> (Plan, tape.Error) {
-	return typed.plan_make(T, TAG, opts, allocator)
+	o := opts
+	if o.keys == nil {
+		o.keys = toml_key
+	}
+	return typed.plan_make(T, TAG, o, allocator)
 }
 
 // Reads `src`, a text of `spec`, into `target`, as `typed.read` reads. A key is never repeated, as a repeat is a fault.

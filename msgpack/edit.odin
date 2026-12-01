@@ -2,7 +2,7 @@ package msgpack
 
 import "base:runtime"
 import "core:strconv"
-import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -36,7 +36,7 @@ commit :: proc(
 	ctx := Edit_Ctx {
 		spec        = resolved,
 		budget      = opts.budget,
-		verbatim_ok = same_family && (resolved != .Compact || ov.base.format == as(.Compact)),
+		verbatim_ok = same_family && .Held not_in ov.base.flags && (resolved != .Compact || ov.base.format == as(.Compact)),
 		allocator   = allocator,
 	}
 	bflags := edit.Binary_Flags{.No_Prefix_Tags}
@@ -269,6 +269,11 @@ msgpack_spell_value :: proc(
 	cc := (^Edit_Ctx)(data)
 	doc := ov.base
 	if h == edit.NO_HANDLE {
+		if cc.verbatim_ok {
+			tlo, _, ihi := edit.binary_item_span(doc, base_node)
+			append(dst, ..doc.src[tlo:ihi]) or_return
+			return nil
+		}
 		return write_base_subtree(doc, cc.spec, base_node, dropped, cc.allocator, dst)
 	}
 	n, ok := edit.get_node(ov, h)
@@ -276,6 +281,11 @@ msgpack_spell_value :: proc(
 		return edit.refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
+		if cc.verbatim_ok {
+			tlo, _, ihi := edit.binary_item_span(doc, n.base)
+			append(dst, ..doc.src[tlo:ihi]) or_return
+			return nil
+		}
 		return write_base_subtree(doc, cc.spec, n.base, dropped, cc.allocator, dst)
 	}
 	if base_node != tape.NO_NODE && n.state != .Replaced {
@@ -365,6 +375,52 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 
 @(private = "file")
 write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> Edit_Error {
+	if bnode := doc.nodes[at]; bnode.kind <= .Plain && (doc.present == {} || (len(tape.facts_of(doc, at)) == 0 && tape.date_kind(doc, at) == .None)) {
+		#partial switch bnode.kind {
+		case .Null:
+			append(dst, u8(0xc0)) or_return
+			return nil
+		case .False:
+			append(dst, u8(0xc2)) or_return
+			return nil
+		case .True:
+			append(dst, u8(0xc3)) or_return
+			return nil
+		case .Number:
+			if read_as_msgpack(doc) && (spec != .Compact || doc.format == as(.Compact)) {
+				append(dst, ..tape.span_bytes(doc, bnode.lo, bnode.n)) or_return
+				return nil
+			}
+			num, nok := tape.node_number(doc, at)
+			if !nok || num.kind == .Wide {
+				return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack", at)
+			}
+			put_compact_number_bytes(dst, num) or_return
+			return nil
+		case .Bytes:
+			if !read_as_msgpack(doc) && bnode.role == .Value && bnode.spelling & tape.SPELLING_DECODE != 0 {
+				tk := edit.decode_node_text_tmp(doc, at, allocator) or_return
+				defer edit.free_tmp_text(tk, allocator)
+				return append_msgpack_bin(dst, transmute([]u8)tk.text, at)
+			}
+			return append_msgpack_bin(dst, tape.span_bytes(doc, bnode.lo, bnode.n), at)
+		case .String, .Plain:
+			if bnode.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
+				raw := tape.span_bytes(doc, bnode.lo, bnode.n)
+				if u64(len(raw)) > u64(max(u32)) {
+					return edit.refuse(.Unspellable_Value, "oversized string", at)
+				}
+				buf: [5]u8 = ---
+				k := encode_str_head(&buf[0], u32(len(raw)))
+				append(dst, ..buf[:k]) or_return
+				append(dst, ..raw) or_return
+				return nil
+			}
+			tk := edit.decode_node_text_tmp(doc, at, allocator) or_return
+			defer edit.free_tmp_text(tk, allocator)
+			return append_msgpack_str(dst, tk.text, at)
+		}
+	}
 	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
 	if werr != nil {
 		return map_write_err(werr)
@@ -391,7 +447,7 @@ map_write_err :: proc "contextless" (err: Write_Error) -> Edit_Error {
 
 @(private = "file")
 append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> Edit_Error {
-	if !utf8.valid_string(s) || u64(len(s)) > u64(max(u32)) {
+	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok || u64(len(s)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string", node)
 	}
 	buf: [5]u8 = ---

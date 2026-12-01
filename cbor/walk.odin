@@ -127,7 +127,7 @@ walk_init :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: 
 WINDOWS :: hook.Capabilities{.Windows}
 
 // What an initial byte starts. `Reserved` is additional information 28 to 30, and 31 on a major type that has no
-// indefinite form.
+// indefinite form. Exactly 16 variants so `u8(CLASS[b]) & 15` needs no range check.
 @(private)
 Class :: enum u8 {
 	Int,
@@ -147,6 +147,8 @@ Class :: enum u8 {
 	Break,
 	Reserved,
 }
+
+#assert(len(Class) == 16)
 
 @(private, rodata)
 CLASS := [256]Class {
@@ -186,13 +188,9 @@ HEAD_LEN := [32]u8{0 ..= 23 = 1, 24 = 2, 25 = 3, 26 = 5, 27 = 9}
 @(private, rodata)
 ARG_SHIFT := [32]u8{24 = 56, 25 = 48, 26 = 32, 27 = 0}
 
-// The head argument of the item at `i` whose initial byte has additional information `ai` of at most 27, and the
-// head's length, false when the head is cut short.
+// The head argument of the item at `i` whose initial byte has additional information `ai` in `24..=27`.
 @(private)
-read_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (arg: u64, hl: u64, ok: bool) #no_bounds_check {
-	if ai < 24 {
-		return u64(ai), 1, true
-	}
+read_head_wide :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (arg: u64, hl: u64, ok: bool) #no_bounds_check {
 	hl = u64(HEAD_LEN[ai])
 	if i + 9 <= u64(len(src)) {
 		w := u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))
@@ -205,6 +203,16 @@ read_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (ar
 		arg = arg << 8 | u64(b)
 	}
 	return arg, hl, true
+}
+
+// The head argument of the item at `i` whose initial byte has additional information `ai` of at most 27, and the
+// head's length, false when the head is cut short.
+@(private)
+read_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (arg: u64, hl: u64, ok: bool) #no_bounds_check {
+	if ai < 24 {
+		return u64(ai), 1, true
+	}
+	return read_head_wide(src, i, ai)
 }
 
 @(private)
@@ -290,6 +298,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 		ai := b & 31
 		key_due := key_is_due(top)
 		role := tape.Role.Key if key_due else .Value
+		val_role := tape.Role.Value when .Expects in C else role
 		// What the hook answered a scalar, which on a key may be `Skip`.
 		a := hook.Action.Next
 		// A key is an integer, a byte string or a text string, or the break that ends an indefinite map, which is 0xff.
@@ -325,6 +334,17 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Text:
+			when .Expects in C {
+				if key_due && ai <= 16 {
+					arg := u64(ai)
+					q := i + 1
+					if arg <= n - q && expected_text(hs.b, src, q, arg) {
+						hs.b += hook.EXPECTED_STRIDE
+						i = q + arg
+						break
+					}
+				}
+			}
 			arg, hl, ok := read_head(src, i, ai)
 			if !ok || arg > n - i - hl {
 				return short(w, start, d, top, passing)
@@ -348,12 +368,6 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			i = q + arg
-			when .Expects in C {
-				if key_due && expected_text(hs.b, src, q, arg) {
-					hs.b += hook.EXPECTED_STRIDE
-					break
-				}
-			}
 			if a = give(w, &hs, t, on); a == .Stop {
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
@@ -396,7 +410,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 					return k
 				}
 			}
-			t := tape.Token{lo = i, n = u32(hl), kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = role}
+			t := tape.Token{lo = i, n = u32(hl), kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = val_role}
 			i += hl
 			// An empty container waits for one item, which the count below supplies at once.
 			frame := frame_of(arg, pair)
@@ -416,8 +430,24 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			}
 		case .False, .True, .Null:
 			i += 1
-			if give(w, &hs, {lo = start, n = 1, kind = .Null if b == 0xf6 else tape.Kind(b - 0xf3), role = role}, on) == .Stop {
-				return hook.walk_result(i, hook.WALK_STOPPED)
+			when .Expects in C {
+				if b == 0xf6 {
+					if give(w, &hs, {lo = start, n = 1, kind = .Null, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				} else if b == 0xf5 {
+					if give(w, &hs, {lo = start, n = 1, kind = .True, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				} else {
+					if give(w, &hs, {lo = start, n = 1, kind = .False, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				}
+			} else {
+				if give(w, &hs, {lo = start, n = 1, kind = .Null if b == 0xf6 else tape.Kind(b - 0xf3), role = role}, on) == .Stop {
+					return hook.walk_result(i, hook.WALK_STOPPED)
+				}
 			}
 		case .Float:
 			wide := u64(1) << (ai - 24)
@@ -430,12 +460,12 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				}
 			}
 			i += 1 + wide
-			if give(w, &hs, {lo = start, n = u32(1 + wide), kind = .Number, role = role, spelling = NUMBER_FLOAT}, on) == .Stop {
+			if give(w, &hs, {lo = start, n = u32(1 + wide), kind = .Number, role = val_role, spelling = NUMBER_FLOAT}, on) == .Stop {
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Simple:
 			i += 1
-			if give(w, &hs, {lo = start, n = 1, kind = .Null, role = role, spelling = simple_spelling(ai)}, on) == .Stop {
+			if give(w, &hs, {lo = start, n = 1, kind = .Null, role = val_role, spelling = simple_spelling(ai)}, on) == .Stop {
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Simple_8:
@@ -446,7 +476,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return fault(i, .Bad_Char, .Bad_Simple)
 			}
 			i += 2
-			if give(w, &hs, {lo = start, n = 2, kind = .Null, role = role, spelling = simple_spelling(src[start + 1])}, on) == .Stop {
+			if give(w, &hs, {lo = start, n = 2, kind = .Null, role = val_role, spelling = simple_spelling(src[start + 1])}, on) == .Stop {
 				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Tag:
@@ -467,7 +497,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				if r.fault != 0 {
 					return short_fault(w, r.fault, start, d, top, passing)
 				}
-				v := tape.Token{lo = i, n = u32(r.end - i), kind = .Number, role = role, spelling = r.spelling}
+				v := tape.Token{lo = i, n = u32(r.end - i), kind = .Number, role = val_role, spelling = r.spelling}
 				i = r.end
 				if give(w, &hs, t, on) == .Stop {
 					return hook.walk_result(v.lo, hook.WALK_STOPPED)
@@ -553,7 +583,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			pair := u64(b >> 5) & 1
-			t := tape.Token{lo = i, n = 1, kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = role, spelling = STYLE_INDEFINITE}
+			t := tape.Token{lo = i, n = 1, kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = val_role, spelling = STYLE_INDEFINITE}
 			i += 1
 			if a = give(w, &hs, t, on); a != .Next {
 				end, done := opened(w, &hs, a, start, i, d, top, on)

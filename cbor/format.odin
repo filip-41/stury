@@ -33,6 +33,19 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 		return 0, false
 	}
 	last := at + tape.Node_Index(doc.nodes[at].n) - 1
+	t := doc.nodes[last]
+	end := t.lo + u64(t.n)
+	if t.kind > .Plain {
+		end = t.lo + max(u64(HEAD_LEN[doc.src[t.lo] & 31]), 1)
+	} else {
+		_, tail := bounds(doc.src, t)
+		end += u64(tail)
+	}
+	// Non-.Cbor specs forbid indefinite containers, and any open indefinite container ending at `last`
+	// must be closed by a break byte (`0xFF`) immediately at `doc.src[end]`.
+	if doc.format.id != ID || end >= u64(len(doc.src)) || doc.src[end] != 0xFF {
+		return end, true
+	}
 	breaks: u64
 	x := at
 	for {
@@ -54,14 +67,6 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 			k = after
 		}
 		x = k
-	}
-	t := doc.nodes[last]
-	end := t.lo + u64(t.n)
-	if t.kind > .Plain {
-		end = t.lo + max(u64(HEAD_LEN[doc.src[t.lo] & 31]), 1)
-	} else {
-		_, tail := bounds(doc.src, t)
-		end += u64(tail)
 	}
 	return end + breaks, true
 }

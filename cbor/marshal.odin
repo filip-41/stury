@@ -224,7 +224,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 		if wrote := cbor_put_text_inline(p, name); wrote > 0 {
 			return buf, p[wrote:], limit, true
 		}
-		nbuf, np, nlimit, ok := cbor_put_string_sync(fc, buf, p, name, CBOR_SLOP)
+		nbuf, np, nlimit, ok := cbor_put_string_sync(fc, buf, p, limit, name, CBOR_SLOP)
 		if !ok {
 			return nbuf, np, nlimit, false
 		}
@@ -308,7 +308,7 @@ cbor_put_head :: #force_inline proc "contextless" (p: [^]u8, major: u8, arg: u64
 }
 
 // Invariant: caller guarantees >= 9 writable bytes at `p`.
-@(private = "file", require_results)
+@(private, require_results)
 cbor_put_open :: #force_inline proc "contextless" (p: [^]u8, major: u8, n: u64, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
 	when INDEFINITE {
 		p[0] = (major << 5) | 31
@@ -319,7 +319,7 @@ cbor_put_open :: #force_inline proc "contextless" (p: [^]u8, major: u8, n: u64, 
 }
 
 // Invariant: caller guarantees >= 2 writable bytes at `p`.
-@(private = "file", require_results)
+@(private, require_results)
 cbor_put_empty :: #force_inline proc "contextless" (p: [^]u8, major: u8, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
 	when INDEFINITE {
 		p[0], p[1] = (major << 5) | 31, 0xFF
@@ -371,19 +371,19 @@ cbor_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> int #no_b
 	return cbor_put_f32(p, s)
 }
 
-@(private = "file")
+@(private)
 cbor_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
 	p[0] = 0xF6
 	return p[1:]
 }
 
-@(private = "file")
+@(private)
 cbor_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
 	p[0] = 0xF5 if b else 0xF4
 	return p[1:]
 }
 
-@(private = "file")
+@(private)
 cbor_put_i64_ptr :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
 	return p[cbor_put_i64(p, v):]
 }
@@ -435,7 +435,7 @@ cbor_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> CBO
 }
 
 // Writes `s` directly at `p` when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
-// Invariant: caller guarantees >= 34 writable bytes at `p` (1 + 16 = 17 B over-store when n < 16; 2 + 32 = 34 B when 16 <= n <= 32).
+// Invariant: caller guarantees >= 48 writable bytes at `p`.
 @(private, require_results)
 cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> int #no_bounds_check {
 	when kernel.NO_SIMD || ODIN_ENDIAN != .Little {
@@ -496,8 +496,8 @@ cbor_make_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Cbor_Sort
 	return k, true
 }
 
-// Compares two encoded CBOR map keys (`head || text`). Because `head[0]` uniquely determines `head_len`,
-// equal heads imply equal `head_len`, so comparing `head` bytes first then `a.text < b.text` is exact.
+// Compares two encoded CBOR map keys (`head || text`). Because `head[0]` uniquely determines `head_len`
+// and unused trailing bytes of `head` are zero, one `u8` compare + optional `u64be` compare suffices.
 @(private = "file", require_results)
 cbor_key_less_bytes :: #force_inline proc "contextless" (a, b: ^Cbor_Sort_Key, $LEN_FIRST: bool) -> bool #no_bounds_check {
 	when LEN_FIRST {
@@ -507,15 +507,15 @@ cbor_key_less_bytes :: #force_inline proc "contextless" (a, b: ^Cbor_Sort_Key, $
 			return la < lb
 		}
 	}
-	ha, hb := int(a.head_len), int(b.head_len)
-	hm := min(ha, hb)
-	for i in 0 ..< hm {
-		if a.head[i] != b.head[i] {
-			return a.head[i] < b.head[i]
-		}
+	if a.head[0] != b.head[0] {
+		return a.head[0] < b.head[0]
 	}
-	if ha != hb {
-		return ha < hb
+	if intrinsics.expect(a.head_len > 1, false) {
+		wa := u64(intrinsics.unaligned_load((^u64be)(&a.head[1])))
+		wb := u64(intrinsics.unaligned_load((^u64be)(&b.head[1])))
+		if wa != wb {
+			return wa < wb
+		}
 	}
 	return a.text < b.text
 }
@@ -550,15 +550,24 @@ cbor_text_sort_key_less :: proc "contextless" (a, b: ^Cbor_Text_Sort_Key) -> boo
 @(private = "file")
 cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [^]u8, head: [^]u8, head_len: int, text: string) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	buf, p, limit := buf0, p0, limit0
-	intrinsics.mem_copy_non_overlapping(p, head, head_len)
-	p = p[head_len:]
-	if len(text) > 0 {
-		if len(text) <= 256 {
-			intrinsics.mem_copy_non_overlapping(p, raw_data(text), len(text))
-			p = p[len(text):]
+	if intrinsics.expect(head_len == 1, true) {
+		p[0] = head[0]
+		p = p[1:]
+	} else {
+		cbor_copy_small(p, head, head_len)
+		p = p[head_len:]
+	}
+	n := len(text)
+	if n > 0 {
+		if intrinsics.expect(n <= 64, true) {
+			cbor_copy_small(p, raw_data(text), n)
+			p = p[n:]
+		} else if n <= 256 {
+			intrinsics.mem_copy_non_overlapping(p, raw_data(text), n)
+			p = p[n:]
 		} else {
-			for at := 0; at < len(text); {
-				chunk := min(4096, len(text) - at)
+			for at := 0; at < n; {
+				chunk := min(4096, n - at)
 				buf, p, limit = cbor_grow(fc, buf, p, chunk, CBOR_SLOP)
 				if cbor_has_err(fc) {
 					break
@@ -729,12 +738,38 @@ cbor_resync_room :: #force_inline proc(fc: ^Fast_Cbor, slop: int, check_room: bo
 }
 
 @(private)
-cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
+cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	written := int(intrinsics.ptr_sub(p, buf))
+	fc.out.cursor = written
+	n := len(s)
+	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {
+		if n >= 24 && n <= 255 && fc.out.err == nil && written + 2 + n + slop <= fc.out.size {
+			src := raw_data(s)
+			dst := p[2:]
+			acc := kernel.load16(src)
+			kernel.store16(dst, acc)
+			for k := 16; k + 16 < n; k += 16 {
+				v := kernel.load16(src[k:])
+				acc |= v
+				kernel.store16(dst[k:], v)
+			}
+			tail := kernel.load16(src[n - 16:])
+			acc |= tail
+			kernel.store16(dst[n - 16:], tail)
+			if !kernel.is_ascii16(acc) {
+				if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+					return cbor_resync_fail(fc)
+				}
+			}
+			p[0], p[1] = 0x78, u8(n)
+			fc.out.cursor = written + 2 + n
+			return buf, p[2 + n:], buf[max(fc.out.size - slop, 0):], true
+		}
+	}
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
 		return cbor_resync_fail(fc)
 	}
-	put_head(&fc.out, 3, u64(len(s)))
+	put_head(&fc.out, 3, u64(n))
 	write.put(&fc.out, transmute([]u8)s)
 	return cbor_resync_room(fc, slop, true)
 }

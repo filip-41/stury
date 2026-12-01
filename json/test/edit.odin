@@ -1015,3 +1015,63 @@ json_edit_large_object_container_delta_and_dups :: proc(t: ^testing.T) {
 	testing.expect_value(t, p0, tape.Presence.Found)
 	testing.expect_value(t, string(tape.span_bytes(&chk2, chk2.nodes[n0].lo, chk2.nodes[n0].n)), "777")
 }
+
+// Fast-path bulk scalar replaces on a >64-key object exercise the O(N + K) hash path in `json_fast_has_duplicate_key`
+// and O(K) splice emission when no comment strips exist: unique keys, unedited duplicates, and edited duplicates.
+@(test)
+edit_fast_bulk_replace_large_object_dups :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+	N_KEYS :: 500
+	b := strings.builder_make(context.temp_allocator)
+
+	// 1. 500-key object with an UNEDITED duplicate key (`k0` and `\u006b0`) while 200 other keys are replaced.
+	strings.write_byte(&b, '{')
+	for i in 0 ..< N_KEYS {
+		if i > 0 {
+			strings.write_string(&b, ", ")
+		}
+		fmt.sbprintf(&b, `"k%d": %d`, i, i)
+	}
+	strings.write_string(&b, `, "\u006b0": 777}`)
+	src := transmute([]u8)strings.to_string(b)
+
+	doc, berr := json.build(src, .Json, {}, alloc)
+	testing.expect(t, berr == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: json.Overlay
+	testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov)
+	for i in 1 ..= 200 {
+		key := fmt.tprintf("k%d", i)
+		_, serr := edit.set_path(&ov, {tape.Name(key)}, edit.val_int(i64(i + 10_000)))
+		testing.expect(t, serr == nil)
+	}
+	res, cerr := json.commit(&ov, .Json, {}, alloc)
+	testing.expectf(t, cerr == nil, "bulk replace with unedited dup failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	chk, ck_err := json.build(res.bytes, .Json, {}, alloc)
+	testing.expect(t, ck_err == nil)
+	defer tape.destroy_document(&chk)
+	n200, p200 := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "k200")
+	testing.expect_value(t, p200, tape.Presence.Found)
+	testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[n200].lo, chk.nodes[n200].n)), "10200")
+
+	// 2. Editing the duplicated key `k0` alongside other edits must detect the duplicate and refuse without reflow.
+	_, serr0 := edit.set_path(&ov, {tape.Name("k0")}, edit.val_int(999))
+	testing.expect(t, serr0 == nil)
+	_, ref_err := json.commit(&ov, .Json, {}, alloc)
+	ref, is_ref := ref_err.(edit.Refusal)
+	testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "expected Layout_Reflow_Needed on edited dup, got %v", ref_err)
+
+	ref_res, ok_err := json.commit(&ov, .Json, {reflow = true}, alloc)
+	testing.expectf(t, ok_err == nil, "reflow on edited dup failed: %v", ok_err)
+	defer edit.destroy_commit_result(&ref_res)
+	chk2, ck2_err := json.build(ref_res.bytes, .Json, {}, alloc)
+	testing.expect(t, ck2_err == nil)
+	defer tape.destroy_document(&chk2)
+	n0, p0 := tape.member(tape.Reader{doc = &chk2}, tape.ROOT, "k0")
+	testing.expect_value(t, p0, tape.Presence.Found)
+	testing.expect_value(t, string(tape.span_bytes(&chk2, chk2.nodes[n0].lo, chk2.nodes[n0].n)), "999")
+}

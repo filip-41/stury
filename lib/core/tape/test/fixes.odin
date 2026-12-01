@@ -457,3 +457,41 @@ mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 		testing.expect(t, ztrimmed == nil && raw_data(ztrimmed) == nil)
 	}
 }
+
+@(test)
+credit_attribute_and_partial_root_namespace :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// without_credit preserves non-credit spelling bits (e.g. YAML explicit block-scalar indent bits).
+	raw_indent := tape.SPELLING_DECODE | u16(3 << 6)
+	testing.expect_value(t, tape.without_credit(raw_indent), raw_indent)
+	with_cred := tape.credit_spelling(5)
+	testing.expect_value(t, tape.without_credit(with_cred), tape.SPELLING_DECODE)
+
+	// attribute propagates format bits to name when Name_Decodes is set, guards EOF unclosed quote, and handles DTD defaults.
+	src := transmute([]u8)string(`VIEWBOX="0 0" a="xy x CDATA "def"`)
+	doc := tape.Document{src = src}
+	f_foreign := tape.Fact{lo = 0, n = 13, spelling = 7, kind = .Attribute, marks = transmute(tape.Fact_Marks)(transmute(u8)tape.Fact_Marks{.Name_Decodes} | u8(1 << 4))}
+	n1, v1 := tape.attribute(&doc, f_foreign)
+	testing.expect_value(t, n1.spelling, tape.SPELLING_DECODE | (u16(1 << 4) << 8))
+	testing.expect_value(t, string(src[v1.lo:][:v1.n]), "0 0")
+
+	f_eof := tape.Fact{lo = 14, n = 5, spelling = 1, kind = .Attribute}
+	_, v2 := tape.attribute(&doc, f_eof)
+	testing.expect_value(t, string(src[v2.lo:][:v2.n]), "xy")
+
+	f_dtd := tape.Fact{lo = 20, n = 13, spelling = 1, kind = .Attribute}
+	n3, v3 := tape.attribute(&doc, f_dtd)
+	testing.expect_value(t, string(src[n3.lo:][:n3.n]), "x")
+	testing.expect_value(t, string(src[v3.lo:][:v3.n]), "def")
+
+	// namespace on ROOT returns .Not_Loaded for partial docs without whole Markup_Ext, .Missing otherwise.
+	partial := tape.Partial{}
+	pdoc := tape.Document{partial = &partial}
+	_, p := tape.namespace(&pdoc, tape.ROOT)
+	testing.expect_value(t, p, tape.Presence.Not_Loaded)
+	ext := tape.Doc_Ext{format = tape.Markup_Ext{whole = true}}
+	pdoc.ext = &ext
+	_, p = tape.namespace(&pdoc, tape.ROOT)
+	testing.expect_value(t, p, tape.Presence.Missing)
+}

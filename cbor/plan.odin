@@ -81,13 +81,20 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 		if key_due && b - 0x80 < 0x7f {
 			return .Ended
 		}
-		switch CLASS[b] {
-		case .Int, .Bytes, .Text:
-			arg, hl, read := read_head(src, i, ai)
-			if !read || b >> 5 >= 2 && arg > n - i - hl {
+		switch Class(u8(CLASS[b]) & 15) {
+		case .Int:
+			_, hl, read := read_head(src, i, ai)
+			if !read {
 				return .Ended
 			}
-			i += hl + (arg if b >> 5 >= 2 else 0)
+			i += hl
+			part.nodes += 1
+		case .Bytes, .Text:
+			arg, hl, read := read_head(src, i, ai)
+			if !read || arg > n - i - hl {
+				return .Ended
+			}
+			i += hl + arg
 			part.nodes += 1
 		case .Array, .Map, .Indefinite_Container:
 			if d == SEAM_LEVELS {

@@ -184,7 +184,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			return 0, nil, false
 		}
 		tree_allocator := hook.scratch(opts, lists, &s.tree_budget)
-		if !parser_init(&s.parser, text, S == .Toml_1_1, tape.read_depth(opts), tree_allocator) {
+		if !parser_init(&s.parser, text, S == .Toml_1_1, tape.read_depth(opts), 0, tree_allocator) {
 			return 0, hook.memory_budget_error(&s.tree_budget, runtime.Allocator_Error.Out_Of_Memory), false
 		}
 		s.begun = true
@@ -195,11 +195,12 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		s.steps, s.counts = tape.read_steps(opts), opts.budget.steps != 0
 	}
 	pa := &s.parser
-	pa.src, pa.final = text, p.last
+	pa.src, pa.tree.src, pa.final = text, text, p.last
+	fs := frame_stack_dyn(&s.frames)
 	w := Walk(H, true, C) {
 		p      = pa,
 		hooks  = h,
-		frames = &s.frames,
+		frames = &fs,
 		levels = s.base,
 		floor  = s.floor,
 		nest   = s.nest,
@@ -211,6 +212,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	}
 	hs := regs^
 	r := walk_end(&w, piece_walk(&w, &hs, s, on))
+	frame_stack_sync_dyn(&fs)
 	spelled_into(&w)
 	regs^ = hs
 	s.steps, s.nest, s.floor, s.base, s.regs = w.steps[0], w.nest, w.floor, w.levels, hs
@@ -246,7 +248,7 @@ piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc 
 			if !pa.final && !statement_ends(s, pa) {
 				return hook.walk_result(u64(pa.pos), hook.WALK_MORE)
 			}
-			if !statement(pa) {
+			if !statement(pa, false, false) {
 				return pa.fail
 			}
 			s.first = true
@@ -268,15 +270,15 @@ piece_walk :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, s: ^Piece, $on: proc 
 held_from :: proc "contextless" (w: ^Walk($H, $LAX, $C)) -> u64 {
 	p := w.p
 	lo := max(u64)
-	for f in w.frames[:] {
+	for f in w.frames.data[:w.frames.len] {
 		if next := p.tree.nodes[f.node].first if f.last == NIL else p.tree.nodes[f.last].next; next != NIL {
 			x := notes_of(&p.tree, next)
-			n := p.tree.nodes[next]
+			n := &p.tree.nodes[next]
 			switch {
 			case x.heads != 0:
 				lo = min(lo, p.tree.comments[x.head].lo)
-			case n.key.kind == .String:
-				lo = min(lo, n.key.lo)
+			case p.tree.nodes[f.node].meta.kind == .Table:
+				lo = min(lo, n.key_lo)
 			case:
 				lo = min(lo, n.value.lo)
 			}
@@ -299,15 +301,15 @@ piece_open :: proc(p: ^tape.Pieces, s: ^Piece) -> runtime.Allocator_Error {
 	clear(&s.steps_buf)
 	tree := &s.parser.tree
 	for id := s.parser.cur; id != 0; id = tree.nodes[id].parent {
-		parent := tree.nodes[tree.nodes[id].parent]
-		if parent.kind == .Array {
+		parent := &tree.nodes[tree.nodes[id].parent]
+		if parent.meta.kind == .Array {
 			index := 0
 			for k := parent.first; k != tree.nodes[id].parent && k != NIL && k != id; k = tree.nodes[k].next {
 				index += 1
 			}
 			append(&s.steps_buf, tape.Step(tape.Index(index))) or_return
 		} else {
-			append(&s.steps_buf, tape.Step(tape.Name(tree.nodes[id].name))) or_return
+			append(&s.steps_buf, tape.Step(tape.Name(node_name(tree, id)))) or_return
 		}
 	}
 	slice.reverse(s.steps_buf[:])
@@ -329,7 +331,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build.builder_finish_dups)
+	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, builder_finish_noop)
 }
 
 @(private)

@@ -44,7 +44,8 @@ Cell_Tables :: struct {
 	special:     [256]bool, // the bytes a cell's spec must quote, escape or refuse
 	lead:        [256]bool, // the first bytes that may make a cell read as another value
 	typed_plain: bool, // booleans and numbers always write verbatim without quoting or escaping
-	probe:       Cell_Probes, // SIMD splats of `special` (0..4 for CSV/Plain, 0..6 for TSV)
+	probe_count: u8, // active SIMD probe lanes: 4 for CSV/Plain, 5 for default TSV, 6 for custom-delimiter TSV
+	probe:       Cell_Probes, // SIMD splats of `special`
 }
 
 // Populates the special-byte, leading-byte, typed fast-path, and SIMD probe tables for `cells` and `d`.
@@ -54,15 +55,18 @@ init_cell_tables :: proc "contextless" (tb: ^Cell_Tables, cells: Cells, d: tape.
 	switch cells {
 	case .Quoted:
 		tb.special['"'] = true
+		tb.probe_count = 4
 		when !kernel.NO_SIMD {
 			tb.probe = {Lanes16(d.delimiter), Lanes16('\n'), Lanes16('\r'), Lanes16('"'), Lanes16(d.delimiter), Lanes16(d.delimiter)}
 		}
 	case .Escaped:
 		tb.special['\t'], tb.special['\\'], tb.special[0] = true, true, true
+		tb.probe_count = 5 if d.delimiter == '\t' else 6
 		when !kernel.NO_SIMD {
-			tb.probe = {Lanes16(d.delimiter), Lanes16('\n'), Lanes16('\r'), Lanes16('\t'), Lanes16('\\'), Lanes16(0)}
+			tb.probe = {Lanes16('\t'), Lanes16('\n'), Lanes16('\r'), Lanes16('\\'), Lanes16(0), Lanes16(d.delimiter)}
 		}
 	case .Bare:
+		tb.probe_count = 4
 		when !kernel.NO_SIMD {
 			tb.probe = {Lanes16(d.delimiter), Lanes16('\n'), Lanes16('\r'), Lanes16(d.delimiter), Lanes16(d.delimiter), Lanes16(d.delimiter)}
 		}
@@ -93,7 +97,7 @@ is_typed_byte :: proc "contextless" (c: u8) -> bool {
 // Writes the cell at `at`, the `j`th of its record.
 @(private)
 put_record_cell :: #force_inline proc(t: ^Table_Write, at: tape.Node_Index, j: int) -> bool {
-	if t.verbatim && (j > 0 || t.d.comment == 0) && put_verbatim_run(t, at, 1) == 1 {
+	if t.verbatim && (j > 0 || t.d.comment == 0) && put_verbatim_run(t, at, 1, 1, j) == 1 {
 		return true
 	}
 	return put_cell_of(t, at, j)
@@ -111,7 +115,7 @@ put_verbatim_cells :: proc(t: ^Table_Write, first: tape.Node_Index, cells: int) 
 		at := first + tape.Node_Index(j)
 		k := 0
 		if !spelled {
-			k = put_verbatim_run(t, at, cells - j)
+			k = put_verbatim_run(t, at, cells - j, cells, j)
 			spelled = k < 0
 		}
 		if k > 0 {
@@ -126,55 +130,120 @@ put_verbatim_cells :: proc(t: ^Table_Write, first: tape.Node_Index, cells: int) 
 	return true
 }
 
-// Whether the cell `c` of a verbatim or translate write reads back as itself from its source bytes: a scalar that is
-// not null, bytes, quoted, escaped or laxly spelled, and a string (or any cell under `translate`) that is non-empty and
-// does not start with a byte that may make it read as another value. Reads `kind` and `spelling` as one little-endian
-// 32-bit word. Invariant: `c.lo < src_len` dominates `src[c.lo]`, and `t.tables.lead` is `[256]bool`.
+// Writes the cells from node `first`, at most `left` of them, that can be copied directly from `doc.src` (unquoted
+// scalars, multi-cell nulls, verbatim quoted CSV cells, and verbatim escaped TSV cells) and follow one another a
+// delimiter byte apart. Under `translate`, copies plain spans and replaces delimiters in place. Returns how many cells
+// were written, 0 for none, or -1 under `translate` when the run contains a target-special byte.
+// Invariant: `left >= 1` and `first + tape.Node_Index(left) <= tape.Node_Index(len(doc.nodes))`.
 @(private = "file")
-verbatim_cell :: #force_inline proc "contextless" (t: ^Table_Write, c: ^tape.Node, src: [^]u8, src_len: u64, translate: bool) -> bool #no_bounds_check {
+put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cells, j_start: int) -> int #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
-		#panic("verbatim_cell assumes little-endian layout")
+		#panic("put_verbatim_run assumes little-endian layout")
 	}
 	#assert(offset_of(tape.Node, kind) % 4 == 0)
 	#assert(offset_of(tape.Node, spelling) == offset_of(tape.Node, kind) + 2)
 	SPELLED :: u32(tape.SPELLING_DECODE | tape.SPELLING_QUOTED | tape.SPELLING_LAX)
-	word := (^u32)(&c.kind)^
-	kind := word & 0xFF
-	if kind - u32(tape.Kind.False) > u32(tape.Kind.Plain) - u32(tape.Kind.False) || kind == u32(tape.Kind.Bytes) || word >> 16 & SPELLED != 0 {
-		return false
-	}
-	return kind < u32(tape.Kind.String) && !translate || c.n > 0 && c.lo < src_len && !t.tables.lead[src[c.lo]]
-}
+	SPELLED_HI :: SPELLED << 16
 
-// Writes the cells from node `first`, at most `left` of them, that `verbatim_cell` takes and that follow one another in
-// the source a delimiter byte apart, with one copy of their source bytes, under `translate` each delimiter replaced.
-// Returns how many it wrote, 0 for none, which leaves the first to `put_cell_of`, and -1 under `translate` for a run
-// that holds a byte the target must spell or that ends `translate`.
-// Invariant: `left >= 1` and `first + tape.Node_Index(left) <= tape.Node_Index(len(doc.nodes))`.
-@(private = "file")
-put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left: int) -> int #no_bounds_check {
 	doc := t.w.doc
 	nodes, src, src_len := raw_data(doc.nodes[first:]), raw_data(doc.src), u64(len(doc.src))
-	translate := t.translate
+	if t.verbatim {
+		need_lead := t.d.infer || (j_start == 0 && (t.d.comment != 0 || !t.started))
+		lo := nodes[0].lo
+		if t.cells == .Quoted && nodes[0].spelling & tape.SPELLING_QUOTED != 0 {
+			if lo < 1 {
+				return 0
+			}
+			lo -= 1
+		}
+		gap := lo - 1
+		k := 0
+		for ; k < left; k += 1 {
+			c := &nodes[k]
+			word := (^u32)(&c.kind)^
+			kind := word & 0xFF
+			// Hot path: unquoted, unescaped non-empty scalar (numbers, booleans, plain strings).
+			if intrinsics.expect(word & SPELLED_HI == 0 && kind - u32(tape.Kind.False) <= u32(tape.Kind.Plain) - u32(tape.Kind.False) && kind != u32(tape.Kind.Bytes) && c.n > 0, true) {
+				if c.lo != gap + 1 {
+					break
+				}
+				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) {
+					if (t.d.infer || j_start + k == 0) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
+						break
+					}
+				}
+				gap = c.lo + u64(c.n)
+				continue
+			}
+			// Cold path: multi-cell nulls, quoted CSV cells (including `""` escapes), and escaped TSV cells.
+			spelling := word >> 16
+			if kind == u32(tape.Kind.Null) {
+				if row_cells <= 1 || spelling != 0 || c.n != 0 || c.lo != gap + 1 {
+					break
+				}
+				gap = c.lo
+				continue
+			}
+			if kind - u32(tape.Kind.False) > u32(tape.Kind.Plain) - u32(tape.Kind.False) || kind == u32(tape.Kind.Bytes) || spelling & u32(tape.SPELLING_LAX) != 0 {
+				break
+			}
+			if t.cells == .Quoted && spelling & u32(tape.SPELLING_QUOTED) != 0 {
+				if c.lo < 1 || c.lo - 1 != gap + 1 || c.lo + u64(c.n) + 1 > src_len {
+					break
+				}
+				gap = c.lo + u64(c.n) + 1
+				continue
+			}
+			if t.cells == .Escaped && spelling & u32(tape.SPELLING_QUOTED) == 0 && c.n > 0 && c.lo == gap + 1 {
+				if intrinsics.expect(need_lead, false) && kind >= u32(tape.Kind.String) {
+					if (t.d.infer || j_start + k == 0) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
+						break
+					}
+				}
+				gap = c.lo + u64(c.n)
+				continue
+			}
+			break
+		}
+		if k == 0 || gap > src_len {
+			return 0
+		}
+		write.put(t.out, doc.src[lo:gap])
+		return k
+	}
+
+	// Translate path (`t.translate && !t.d.infer`): plain non-empty scalars (and multi-cell nulls) with delimiters swapped.
+	need_lead := j_start == 0 && (t.d.comment != 0 || !t.started)
 	lo := nodes[0].lo
-	// The byte before the cell the run expects next (wraps to `max(u64)` when `lo == 0`, so `gap + 1 == 0 == lo`).
 	gap := lo - 1
 	k := 0
 	for ; k < left; k += 1 {
 		c := &nodes[k]
-		if c.lo != gap + 1 || !verbatim_cell(t, c, src, src_len, translate) || translate && c.lo + u64(c.n) - lo > write.ROOM_MAX {
+		if c.lo != gap + 1 {
 			break
 		}
-		gap = c.lo + u64(c.n)
+		word := (^u32)(&c.kind)^
+		kind := word & 0xFF
+		if intrinsics.expect(word & SPELLED_HI == 0 && kind - u32(tape.Kind.False) <= u32(tape.Kind.Plain) - u32(tape.Kind.False) && kind != u32(tape.Kind.Bytes) && c.n > 0, true) {
+			if intrinsics.expect(need_lead && k == 0, false) && (c.lo >= src_len || t.tables.lead[src[c.lo]]) {
+				break
+			}
+			if c.lo + u64(c.n) - lo > write.ROOM_MAX {
+				break
+			}
+			gap = c.lo + u64(c.n)
+			continue
+		}
+		if kind == u32(tape.Kind.Null) && row_cells > 1 && word >> 16 == 0 && c.n == 0 && c.lo - lo <= write.ROOM_MAX {
+			gap = c.lo
+			continue
+		}
+		break
 	}
 	if k == 0 || gap > src_len {
 		return 0
 	}
 	run := doc.src[lo:gap]
-	if t.verbatim {
-		write.put(t.out, run)
-		return k
-	}
 	// Every cell of the document is one byte apart, so a source separator that is special to the target would make
 	// `has_special` reject every multi-cell run; disable `translate` and fall back to cell-by-cell writes.
 	if k > 1 && t.tables.special[src[nodes[1].lo - 1]] {
@@ -185,6 +254,9 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left: int) -> 
 		return -1
 	}
 	p := write.room(t.out, len(run))
+	if p == nil {
+		return k
+	}
 	intrinsics.mem_copy_non_overlapping(p, raw_data(run), len(run))
 	for c in 1 ..< k {
 		p[nodes[c].lo - 1 - lo] = t.d.delimiter
@@ -399,32 +471,38 @@ has_special :: #force_inline proc "contextless" (t: ^Table_Write, b: []u8) -> bo
 when !kernel.NO_SIMD {
 	// Invariant: `len(b) >= 16` so `len(b) - 16 >= 0` and every 16-byte load stays within `b`.
 	@(private = "file")
-	has_special_long_lanes :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, b: []u8, $SIX: bool) -> bool #no_bounds_check {
+	has_special_long_lanes :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, b: []u8, $N: int) -> bool #no_bounds_check {
 		// Invariant: `p` points to at least 16 readable bytes and `probe` holds `SPECIAL_MAX` (6) splats.
-		check :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, p: [^]u8, $SIX: bool) -> bool #no_bounds_check {
+		check :: #force_inline proc "contextless" (probe: ^[SPECIAL_MAX]Lanes16, p: [^]u8, $N: int) -> bool #no_bounds_check {
 			v := kernel.load16(p)
 			hit := simd.lanes_eq(v, probe[0]) | simd.lanes_eq(v, probe[1]) | simd.lanes_eq(v, probe[2]) | simd.lanes_eq(v, probe[3])
-			when SIX {
-				hit |= simd.lanes_eq(v, probe[4]) | simd.lanes_eq(v, probe[5])
+			when N >= 5 {
+				hit |= simd.lanes_eq(v, probe[4])
+			}
+			when N >= 6 {
+				hit |= simd.lanes_eq(v, probe[5])
 			}
 			return kernel.any_lane16(hit)
 		}
 		p := raw_data(b)
 		i := 0
 		for ; i + 16 <= len(b); i += 16 {
-			if check(probe, p[i:], SIX) {
+			if check(probe, p[i:], N) {
 				return true
 			}
 		}
-		return i < len(b) && check(probe, p[len(b) - 16:], SIX)
+		return i < len(b) && check(probe, p[len(b) - 16:], N)
 	}
 
 	// Invariant: `len(b) >= 16`, satisfying `has_special_long_lanes`.
 	@(private = "file")
 	has_special_tables_long :: #force_no_inline proc "contextless" (tb: ^Cell_Tables, cells: Cells, b: []u8) -> bool #no_bounds_check {
 		if cells == .Escaped {
-			return has_special_long_lanes(&tb.probe, b, true)
+			if tb.probe_count <= 5 {
+				return has_special_long_lanes(&tb.probe, b, 5)
+			}
+			return has_special_long_lanes(&tb.probe, b, 6)
 		}
-		return has_special_long_lanes(&tb.probe, b, false)
+		return has_special_long_lanes(&tb.probe, b, 4)
 	}
 }

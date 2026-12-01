@@ -28,7 +28,18 @@ KNOWN_NAMESPACES := [Known_Namespace]string {
 // declarations around the element, or a declaration's value decodes and its format data holds no decode of it.
 @(require_results)
 namespace :: proc "contextless" (doc: ^Document, at: Node_Index, index: ^Doc_Index = nil) -> (uri: string, p: Presence) {
-	if at == ROOT || at == NO_NODE || int(at) >= len(doc.nodes) {
+	if at == ROOT {
+		if doc != nil && doc.partial != nil {
+			if doc.ext != nil {
+				if m, ok := &doc.ext.format.(Markup_Ext); ok && m.whole {
+					return "", .Missing
+				}
+			}
+			return "", .Not_Loaded
+		}
+		return "", .Missing
+	}
+	if at == NO_NODE || int(at) >= len(doc.nodes) {
 		return "", .Missing
 	}
 	key, ok := element_key(doc, at, index)

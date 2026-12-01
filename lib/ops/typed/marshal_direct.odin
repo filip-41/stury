@@ -178,7 +178,7 @@ Step_Result :: enum u8 {
 //   with `p <= limit`), and returns refreshed `(buf, p, limit)`.
 // - `has_err(w)`: whether `w` recorded a sticky I/O or allocator error.
 // - `put_string_inline(p, s)`: writes short clean `s` at `p` and returns bytes written (`> 0`), or `0` to delegate.
-// - `put_string_sync(w, buf, p, s, slop)`: syncs cursor, writes `s`, refreshes `(buf, p, limit)` (including on `!ok`,
+// - `put_string_sync(w, buf, p, limit, s, slop)`: syncs cursor, writes `s`, refreshes `(buf, p, limit)` (including on `!ok`,
 //   never returning stale freed pointers), and returns `ok = false` on unspellable text (e.g. invalid UTF-8).
 // - `put_sep`/`put_key_lead`: emit separator/lead (and optional pretty indent); return `grew = true` only if `grow`
 //   or an out-of-line writer path ran so loops can break on sticky `has_err(w)` with zero cost on the inline path.
@@ -212,7 +212,7 @@ marshal_direct_std :: #force_inline proc(
 	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
@@ -257,7 +257,7 @@ marshal_direct_raw_time :: proc(
 	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
@@ -706,13 +706,13 @@ direct_unwrap_wrapper :: #force_no_inline proc "contextless" (plan: ^Plan, rec: 
 direct_put_str :: #force_inline proc(
 	w: ^$W, buf, p, limit: [^]u8, s: string, slop: int, $ENSURE_ROOM: bool,
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
 ) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	if wrote := put_string_inline(p, s); wrote > 0 {
 		return buf, p[wrote:], limit, true
 	}
-	nbuf, np, nlimit, ok := put_string_sync(w, buf, p, s, slop)
+	nbuf, np, nlimit, ok := put_string_sync(w, buf, p, limit, s, slop)
 	if !ok {
 		return nbuf, np, nlimit, false
 	}
@@ -782,7 +782,7 @@ direct_put_flat_string_map :: #force_no_inline proc(
 	$put_key_after: proc "contextless" (p: [^]u8) -> [^]u8,
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 ) -> ([^]u8, [^]u8, [^]u8, bool, tape.Error) #no_bounds_check {
 	emit_entry :: #force_inline proc(
 		keys_arr: [^]string, vals_i64: [^]i64, vals_str: [^]string, slot: int, is_i64: bool, depth: int,
@@ -868,7 +868,7 @@ direct_step_map :: #force_no_inline proc(
 	$put_key_after: proc "contextless" (p: [^]u8) -> [^]u8,
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 ) -> (step: int, aux: u32, buf, p, limit: [^]u8, vf: ^Record, va: uintptr, res: Step_Result) #no_bounds_check {
 	step, aux = step0, aux0
@@ -914,7 +914,7 @@ direct_drain_bits :: #force_no_inline proc(
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 ) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
@@ -957,7 +957,7 @@ direct_put_non_string_key :: proc(
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 ) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	dk := decode_map_key(plan, m, key)
 	if dk.kind == .Text {
@@ -975,7 +975,7 @@ direct_put_enum_scalar :: proc(
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 ) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	if name, ok := enum_lookup_name(plan, m.enum_info, value); ok {
 		return direct_put_str(w, buf, p, limit, name, slop, false, put_string_inline, put_string_sync, grow)
@@ -998,7 +998,7 @@ direct_put_rare_scalar :: #force_no_inline proc(
 	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
 	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
+	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 ) -> ([^]u8, [^]u8, [^]u8, Marshal_Refusal, tape.Error) #no_bounds_check {
 	p := p
 	m := &plan.meta[vf.meta]

@@ -199,7 +199,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			return n
 		}
 	}
-	return records_scan_one(r, demand, out, docs, S, LAX, read, caller)
+	return records_scan_one(r, demand, out, docs, S, LAX, read, caller, {}, false)
 }
 
 @(private)

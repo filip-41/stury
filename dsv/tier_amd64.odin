@@ -2,6 +2,7 @@
 package dsv
 
 import "base:intrinsics"
+import "core:simd"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -85,6 +86,32 @@ read_chunk_v3 :: #force_no_inline proc "contextless" (src: []u8, c: ^Chunk, $S: 
 	r0 := c.runs[.Line]
 	r1 := c.runs[.Quoted]
 	for base := c.lo; base < c.hi; base += 64 {
+		when !COUNT && S == .Csv {
+			if r0.seam >= 0 && (!both || r1.seam >= 0) {
+				W :: #simd[64]u8
+				raw := raw_data(src)
+				pos := base
+				p0, p1: W
+				for ; pos + 256 <= c.hi; pos += 256 {
+					q0 := transmute(W)kernel.eq(kernel.load(raw[pos:]), '"')
+					q1 := transmute(W)kernel.eq(kernel.load(raw[pos + 64:]), '"')
+					q2 := transmute(W)kernel.eq(kernel.load(raw[pos + 128:]), '"')
+					q3 := transmute(W)kernel.eq(kernel.load(raw[pos + 192:]), '"')
+					p0 = simd.bit_xor(p0, simd.bit_xor(q0, q2))
+					p1 = simd.bit_xor(p1, simd.bit_xor(q1, q3))
+				}
+				p0 = simd.bit_xor(p0, p1)
+				for ; pos < c.hi; pos += 64 {
+					p0 = simd.bit_xor(p0, transmute(W)kernel.eq(kernel.load_block(text, pos), '"'))
+				}
+				flip := u64(0) - (intrinsics.count_ones(kernel.pack(transmute(kernel.Block)p0)) & 1)
+				r0.in_quote ~= flip
+				if both {
+					r1.in_quote ~= flip
+				}
+				break
+			}
+		}
 		b := kernel.load_block(text, base)
 		q, d, nl: u64
 		when S == .Csv {

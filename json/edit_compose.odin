@@ -12,17 +12,18 @@ import "stury:lib/ops/edit"
 
 @(private)
 Json_Compose_Cx :: struct {
-	ov:              ^Overlay,
-	doc:             ^tape.Document,
-	src:             []u8,
-	spec:            Spec,
-	allows_comments: bool,
-	trailing_comma:  bool,
-	opts:            Edit_Options,
-	eol:             string,
-	splices:         ^[dynamic]edit.Splice,
-	dropped:         tape.Facts,
-	allocator:       runtime.Allocator,
+	ov:                 ^Overlay,
+	doc:                ^tape.Document,
+	src:                []u8,
+	spec:               Spec,
+	allows_comments:    bool,
+	trailing_comma:     bool,
+	has_comment_strips: bool,
+	opts:               Edit_Options,
+	eol:                string,
+	splices:            ^[dynamic]edit.Splice,
+	dropped:            tape.Facts,
+	allocator:          runtime.Allocator,
 }
 
 @(private)
@@ -88,6 +89,7 @@ json_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: s
 			if f.kind in tape.COMMENTS {
 				lo, hi := edit.comment_delete_span(cx.src, f.lo, f.lo + u64(f.n), !edit.first_on_line(cx.src, f.lo))
 				edit.push_splice(cx.splices, lo, hi, base_node = f.node, full_rewalk = true) or_return
+				cx.has_comment_strips = true
 			}
 		}
 	}
@@ -378,7 +380,7 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 	}
 	// Drop any pre-emitted comment-strip splices strictly inside the replaced span while preserving
 	// parent prefix/tail insertions anchored at `lo` or `hi`.
-	if hi > lo + 1 {
+	if cx.has_comment_strips && hi > lo + 1 {
 		edit.drop_splices_in_range(cx.splices, lo + 1, hi - 1)
 	}
 	edit.push_splice(cx.splices, lo, hi, text, n.base, subtree_only = true) or_return
@@ -466,6 +468,7 @@ emit_json_comment_fact :: proc(cx: ^Json_Compose_Cx, node: tape.Node_Index, f: e
 			lo, hi := edit.comment_delete_span(cx.src, bf.lo, bf.lo + u64(bf.n), f.kind == .Comment_Inline)
 			if !(skip_span.hi > skip_span.lo && lo >= skip_span.lo && hi <= skip_span.hi) {
 				edit.push_splice(cx.splices, lo, hi, base_node = node, full_rewalk = true) or_return
+				cx.has_comment_strips = true
 			}
 		}
 		return nil

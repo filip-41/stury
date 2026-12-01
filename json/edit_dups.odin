@@ -137,6 +137,117 @@ object_has_edited_dup_large :: proc(cx: ^Json_Compose_Cx, n: ^edit.Edit_Node, en
 }
 
 @(private = "file")
+Fast_Dup_Ctx :: struct {
+	doc:        ^tape.Document,
+	splices:    []edit.Splice,
+	edited_buf: []tape.Node_Index,
+	scratch:    runtime.Allocator,
+	sorted:     bool,
+}
+
+// Cold out-of-line duplicate check for `json_fast_has_duplicate_key` when an edited object exceeds 64 keys, has
+// escaped keys, or has duplicates. Kept out of line with a compact pointer argument so the hot array-skip loop stays
+// free of register spills.
+@(private = "file", cold)
+fast_obj_dup_slow :: #force_no_inline proc(ctx: ^Fast_Dup_Ctx, fr: ^Skip_Frame, cur: tape.Node_Index, si: int) -> bool #no_bounds_check {
+	doc := ctx.doc
+	if !fr.has_dups {
+		if fr.n_keys > 64 || fr.n_keys < 0 || (si + 1 < len(ctx.splices) && (ctx.splices[si + 1].base_node if ctx.sorted else ctx.edited_buf[si + 1]) < fr.end) {
+			if has_dup, ok := object_fast_has_edited_dup(doc, fr.node, fr.end, fr.n_keys, ctx.splices, ctx.edited_buf, ctx.sorted, si, ctx.scratch); ok {
+				if has_dup {
+					return true
+				}
+				fr.dup_free = true
+				return false
+			}
+		}
+		fr.has_dups = true
+	}
+	return key_has_duplicate(doc, fr.node, fr.end, cur)
+}
+
+// O(N + K) duplicate-key check for `json_fast_has_duplicate_key` on large (`> 64`-key) or multi-edited
+// objects: scans `obj` once and checks whether any key containing a sorted target in `splices`/`edited_buf`
+// starting at `si` duplicates another key of `obj`. Returns `(has_dup, ok)` where `ok == false` on OOM/overflow.
+@(private = "file", cold)
+object_fast_has_edited_dup :: #force_no_inline proc(doc: ^tape.Document, obj, end: tape.Node_Index, n_keys: int, splices: []edit.Splice, edited_buf: []tape.Node_Index, sorted: bool, si: int, scratch: runtime.Allocator) -> (has_dup, ok: bool) #no_bounds_check {
+	nk := n_keys
+	if nk < 0 {
+		nk = 0
+		for kn := obj + 1; kn < end; kn = tape.node_after(doc, kn + 1) {
+			nk += 1
+		}
+	}
+	if nk <= 1 {
+		return false, true
+	}
+	if nk > max(int) / 4 {
+		return false, false
+	}
+	cap := 16
+	for cap < nk * 2 {
+		cap <<= 1
+	}
+	Slot :: struct {
+		node:   tape.Node_Index,
+		hash:   u32,
+		edited: bool,
+	}
+	slots, aerr := make([]Slot, cap, scratch)
+	if aerr != nil || len(slots) < cap {
+		return false, false
+	}
+	defer delete(slots, scratch)
+	nodes, src := doc.nodes, doc.src
+	mask := u32(cap - 1)
+	n_targets := len(splices)
+	ti := si
+	for kn := obj + 1; kn < end; {
+		vn := kn + 1
+		if vn >= end {
+			break
+		}
+		after := tape.node_after(doc, vn)
+		is_ed := false
+		for ti < n_targets {
+			t := splices[ti].base_node if sorted else edited_buf[ti]
+			if t >= after {
+				break
+			}
+			is_ed = true
+			ti += 1
+		}
+		knode := nodes[kn]
+		plain := knode.spelling & tape.SPELLING_DECODE == 0
+		h := tape.text_hash(src[knode.lo:][:knode.n]) if plain else doc.format.key_hash(src, knode)
+		for slot := h & mask; ; slot = (slot + 1) & mask {
+			s := &slots[slot]
+			if s.node == 0 {
+				s.node, s.hash, s.edited = kn, h, is_ed
+				break
+			}
+			if s.hash == h {
+				pn := nodes[s.node]
+				same := false
+				if plain && pn.spelling & tape.SPELLING_DECODE == 0 {
+					same = pn.n == knode.n && string(src[pn.lo:][:pn.n]) == string(src[knode.lo:][:knode.n])
+				} else {
+					same = tape.same_keys(doc.format, src, pn, src, knode)
+				}
+				if same {
+					if is_ed || s.edited {
+						return true, true
+					}
+					break
+				}
+			}
+		}
+		kn = after
+	}
+	return false, true
+}
+
+@(private = "file")
 Skip_Frame :: struct {
 	node, end, cur, last_kn:    tape.Node_Index,
 	n_keys:                     int,
@@ -199,15 +310,13 @@ json_fast_has_duplicate_key :: proc(doc: ^tape.Document, splices: []edit.Splice,
 				fr.cur = cur
 				if fr.is_obj && !fr.dup_free && cur != fr.last_kn {
 					fr.last_kn = cur
-					if !fr.has_dups {
-						if fr.n_keys >= 0 && fr.n_keys <= 64 && object_keys_all_unique(doc, fr.node, fr.end, fr.n_keys) {
-							fr.dup_free = true
-						} else {
-							fr.has_dups = true
+					if !fr.has_dups && fr.n_keys >= 0 && fr.n_keys <= 64 && object_keys_all_unique(doc, fr.node, fr.end, fr.n_keys) {
+						fr.dup_free = true
+					} else {
+						ctx := Fast_Dup_Ctx{doc, splices, edited_buf, scratch, sorted}
+						if fast_obj_dup_slow(&ctx, fr, cur, si) {
+							return true
 						}
-					}
-					if fr.has_dups && key_has_duplicate(doc, fr.node, fr.end, cur) {
-						return true
 					}
 				}
 				if vn == target {

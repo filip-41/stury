@@ -1104,3 +1104,49 @@ perf4_records_parallel_validate_mid_chunk_split :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Strict `.Json` multiline parallel validate/build exercises `\n` cut-snapping (`c.line = true`) and single-state
+// `Lex_Fast`, including invalid multiline input with an unescaped `\n` inside a string.
+@(test)
+parallel_json_multiline_cut_snapping :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, "[\n")
+	for i in 0 ..< 4500 {
+		if i > 0 {
+			strings.write_string(&b, ",\n")
+		}
+		fmt.sbprintf(&b, "  {{\n    \"id\": %d,\n    \"msg\": \"multiline payload %05d with [brackets] and {{braces}}\",\n    \"vals\": [1, 2, 3, %d]\n  }}", i, i, i % 100)
+	}
+	strings.write_string(&b, "\n]\n")
+	src := transmute([]u8)strings.to_string(b)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+
+	// 1. Valid multiline JSON: parallel validate & build agree with serial.
+	testing.expect_value(t, json.validate(src, .Json, {runner = &pool.runner}), nil)
+	sdoc, serr := json.build(src, .Json)
+	pdoc, perr := json.build(src, .Json, {runner = &pool.runner})
+	defer tape.destroy(&sdoc)
+	defer tape.destroy(&pdoc)
+	testing.expectf(t, serr == nil && perr == nil && len(sdoc.nodes) == len(pdoc.nodes), "multiline build: serr=%v perr=%v nodes=%d/%d", serr, perr, len(sdoc.nodes), len(pdoc.nodes))
+
+	// 2. Invalid multiline JSON with an unescaped `\n` inside a string near chunk cuts: parallel returns exact serial fault.
+	for frac in ([]int{25, 50, 75}) {
+		bad := make([]u8, len(src), context.temp_allocator)
+		copy(bad, src)
+		pos := strings.index(string(bad[len(bad) * frac / 100:]), "multiline payload")
+		testing.expect(t, pos >= 0)
+		bad[len(bad) * frac / 100 + pos + 5] = '\n'
+		want := json.validate(bad, .Json)
+		got := json.validate(bad, .Json, {runner = &pool.runner})
+		testing.expectf(t, want != nil && got == want, "unescaped newline frac=%d: got=%v want=%v", frac, got, want)
+		_, bd_err := json.build(bad, .Json, {runner = &pool.runner})
+		testing.expectf(t, bd_err == want, "unescaped newline build frac=%d: got=%v want=%v", frac, bd_err, want)
+	}
+}

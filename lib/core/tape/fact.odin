@@ -110,7 +110,9 @@ token_marks :: #force_inline proc "contextless" (t: Token) -> Fact_Marks {
 // length alone.
 @(require_results)
 attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token) #no_bounds_check {
-	name = {lo = f.lo, n = u32(f.spelling), kind = .String, role = .Key, spelling = SPELLING_DECODE if .Name_Decodes in f.marks else 0}
+	bits := transmute(u8)f.marks
+	fmt_bits := u16(bits & FACT_MARKS_FORMAT) << 8
+	name = {lo = f.lo, n = u32(f.spelling), kind = .String, role = .Key, spelling = (SPELLING_DECODE | fmt_bits) if .Name_Decodes in f.marks else 0}
 	span := span_bytes(doc, f.lo, f.n)
 	p, hi := int(f.spelling), len(span)
 	for p < hi && kernel.is_markup_ws(span[p]) {
@@ -122,14 +124,29 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 			p += 1
 		}
 		if p < hi && (span[p] == '"' || span[p] == '\'') {
+			q := span[p]
 			p += 1
+			if hi > p && span[hi - 1] == q {
+				hi -= 1
+			}
+		}
+	} else if hi > p + 1 && (span[hi - 1] == '"' || span[hi - 1] == '\'') {
+		// XML DTD `<!ATTLIST ... a TYPE "default">` defaulted attribute spans hold the quoted default at the tail.
+		q := span[hi - 1]
+		open := hi - 2
+		for open >= p && span[open] != q {
+			open -= 1
+		}
+		if open >= p {
+			p = open + 1
 			hi -= 1
+		} else {
+			p = hi
 		}
 	} else {
 		p = hi
 	}
-	bits := transmute(u8)f.marks
-	value = {lo = f.lo + u64(p), n = u32(max(hi - p, 0)), kind = .String, spelling = (SPELLING_DECODE if .Decodes in f.marks else 0) | u16(bits & FACT_MARKS_FORMAT) << 8}
+	value = {lo = f.lo + u64(p), n = u32(max(hi - p, 0)), kind = .String, spelling = (SPELLING_DECODE if .Decodes in f.marks else 0) | fmt_bits}
 	return
 }
 

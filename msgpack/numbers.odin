@@ -21,11 +21,12 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	return integer_value(span)
 }
 
-// Fast-path `number_value` for typed reads: reads fixints and `float64` inline and falls back for wider heads.
+// Fast-path `number_value` for typed reads: decodes all MessagePack integers and floats inline.
 @(private)
 number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
-	if t.role != .Tag_Number {
-		b := src[t.lo]
+	if intrinsics.expect(t.role != .Tag_Number, true) {
+		p := raw_data(src)[t.lo:]
+		b := p[0]
 		if t.spelling & tape.NUMBER_KIND == NUMBER_INT {
 			if b < 0x80 {
 				return {u64(b), .Int}
@@ -33,8 +34,33 @@ number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) ->
 			if b >= 0xe0 {
 				return {u64(i64(i8(b))), .Int}
 			}
-		} else if b == 0xcb {
-			return {u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[t.lo + 1:]))), .Float}
+			switch b {
+			case 0xcc:
+				return {u64(p[1]), .Int}
+			case 0xcd:
+				return {u64(intrinsics.unaligned_load((^u16be)(p[1:]))), .Int}
+			case 0xce:
+				return {u64(intrinsics.unaligned_load((^u32be)(p[1:]))), .Int}
+			case 0xcf:
+				u := u64(intrinsics.unaligned_load((^u64be)(p[1:])))
+				return {u, .Int if u <= u64(max(i64)) else .Uint}
+			case 0xd0:
+				return {u64(i64(i8(p[1]))), .Int}
+			case 0xd1:
+				return {u64(i64(i16(intrinsics.unaligned_load((^u16be)(p[1:]))))), .Int}
+			case 0xd2:
+				return {u64(i64(i32(intrinsics.unaligned_load((^u32be)(p[1:]))))), .Int}
+			case 0xd3:
+				return {u64(i64(intrinsics.unaligned_load((^u64be)(p[1:])))), .Int}
+			}
+		} else {
+			if b == 0xcb {
+				return {u64(intrinsics.unaligned_load((^u64be)(p[1:]))), .Float}
+			}
+			if b == 0xca {
+				u := u32(intrinsics.unaligned_load((^u32be)(p[1:])))
+				return {transmute(u64)f64(transmute(f32)u), .Float}
+			}
 		}
 	}
 	return number_value(src, t)
@@ -50,7 +76,7 @@ respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 
 // Decodes a MessagePack integer token span into a `spell.Number`.
 @(private)
-integer_value :: proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
+integer_value :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
 	b := span[0]
 	if b < 0x80 {
 		return {u64(b), .Int}
@@ -82,7 +108,7 @@ integer_value :: proc "contextless" (span: []u8) -> spell.Number #no_bounds_chec
 
 // Decodes the binary64 bit pattern of a `float32` (`0xca`, 5 bytes) or `float64` (`0xcb`, 9 bytes).
 @(private)
-float_bits :: proc "contextless" (span: []u8) -> u64 #no_bounds_check {
+float_bits :: #force_inline proc "contextless" (span: []u8) -> u64 #no_bounds_check {
 	if len(span) == 5 {
 		u := u32(intrinsics.unaligned_load((^u32be)(raw_data(span)[1:])))
 		return transmute(u64)f64(transmute(f32)u)

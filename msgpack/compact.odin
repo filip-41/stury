@@ -1,5 +1,7 @@
 package msgpack
 
+import "base:intrinsics"
+
 // Shortest-encoding (`.Compact`) validation rules for MessagePack items and Timestamps.
 
 // Returns true if unsigned integer head `b` (`0xcc..0xcf`) encodes `arg` in its shortest form.
@@ -93,11 +95,11 @@ compact_ext_ok :: #force_inline proc "contextless" (b: u8, n: u64) -> bool {
 
 // Returns true if binary64 `bits` fits without loss in binary32 (including Inf, -0.0, and canonical qNaN bits).
 @(private)
-double_fits_single :: proc "contextless" (bits: u64) -> bool {
-	if bits >> 52 & 0x7ff == 0x7ff {
-		return bits & 0xf_ffff_ffff_ffff == 0 || bits & 0x1fff_ffff == 0
+double_fits_single :: #force_inline proc "contextless" (bits: u64) -> bool {
+	if transmute(u64)f64(f32(transmute(f64)bits)) == bits {
+		return true
 	}
-	return transmute(u64)f64(f32(transmute(f64)bits)) == bits
+	return intrinsics.expect((bits >> 52) & 0x7ff == 0x7ff && bits & 0x1fff_ffff == 0, false)
 }
 
 // Returns true if a Timestamp (`ext -1`) payload uses its canonical shortest 32/64/96-bit encoding.

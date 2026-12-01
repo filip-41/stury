@@ -72,7 +72,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 	if is_fix {
 		arg, head_len = u64(b & 0x0f), 1
 	} else {
-		wlen := ARG_WIDTH[b]
+		wlen := arg_width(b)
 		ok: bool
 		arg, ok = read_arg(src, 0, wlen)
 		if !ok {

@@ -176,11 +176,11 @@ marshal_mode :: #force_no_inline proc(
 	SLOP :: JSON_PRETTY_SLOP when PRETTY else JSON_COMPACT_SLOP
 	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
 
-	put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		when ASCII {
-			return fast_put_string_ascii_sync(fj, buf, p, s, slop)
+			return fast_put_string_ascii_sync(fj, buf, p, limit, s, slop)
 		} else {
-			return fast_put_string_utf8_sync(fj, buf, p, s, slop)
+			return fast_put_string_utf8_sync(fj, buf, p, limit, s, slop)
 		}
 	}
 	close_container :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
@@ -255,7 +255,7 @@ marshal_mode :: #force_no_inline proc(
 			return buf, json_put_key_after(p[wrote:], PRETTY), limit, true
 		}
 		ok: bool
-		buf, p, limit, ok = put_string_sync(fj, buf, p, name, SLOP)
+		buf, p, limit, ok = put_string_sync(fj, buf, p, limit, name, SLOP)
 		if !ok {
 			return buf, p, limit, false
 		}
@@ -525,7 +525,15 @@ fast_resync_room :: #force_inline proc(fj: ^Fast_Json, slop: int, check_room: bo
 }
 
 @(private)
-fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int, $ASCII: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, s: string, slop: int, $ASCII: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {
+		n := len(s)
+		if n >= 16 && uintptr(n + 18) <= uintptr(limit) - uintptr(p) && uintptr(p) <= uintptr(limit) && fj.out.err == nil {
+			if clean, _ := put_clean_ascii_mid(p, s); clean {
+				return buf, p[n + 2:], limit, true
+			}
+		}
+	}
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	if !put_string_long_fast(&fj.out, s, ASCII, true) {
 		return fast_resync_fail(fj)
@@ -534,11 +542,11 @@ fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: str
 }
 
 @(private)
-fast_put_string_utf8_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	return fast_put_string_sync(fj, buf, p, s, slop, false)
+fast_put_string_utf8_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	return fast_put_string_sync(fj, buf, p, limit, s, slop, false)
 }
 
 @(private)
-fast_put_string_ascii_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	return fast_put_string_sync(fj, buf, p, s, slop, true)
+fast_put_string_ascii_sync :: #force_no_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	return fast_put_string_sync(fj, buf, p, limit, s, slop, true)
 }

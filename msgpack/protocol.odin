@@ -1,6 +1,7 @@
 package msgpack
 
 import "base:intrinsics"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -59,6 +60,68 @@ opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hoo
 pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), start, d: u64) -> hook.Walk_Result {
 	step_again(w)
 	return judge_item(w, start, d, 0, 0)
+}
+
+@(private)
+skip_value :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d: u64) -> hook.Walk_Result #no_bounds_check {
+	when !LAX {
+		piece_ok := true
+		when .Windows in C {
+			piece_ok = w.piece[0] == nil
+		}
+		if piece_ok {
+			src := w.src
+			n := u64(len(src))
+			if lo < n {
+				b := src[lo]
+				#partial switch Class(CLASS[b] & 15) {
+				case .Fixint, .Nil, .False, .True:
+					return hook.walk_result(lo + 1, 0)
+				case .Fixstr:
+					arg := u64(b & 0x1f)
+					q := lo + 1
+					if arg <= n - q && spell.ascii_16(src, q, arg) {
+						return hook.walk_result(q + arg, 0)
+					}
+				case .Uint_N, .Int_N:
+					when S != .Compact {
+						vw := u64(1) << (b & 3)
+						if vw <= n - lo - 1 {
+							return hook.walk_result(lo + 1 + vw, 0)
+						}
+					}
+				case .Float:
+					when S != .Compact {
+						vw := u64(8) if b == 0xcb else u64(4)
+						if vw <= n - lo - 1 {
+							return hook.walk_result(lo + 1 + vw, 0)
+						}
+					}
+				case .Str_N:
+					if b == 0xd9 && n - lo >= 2 {
+						arg := u64(src[lo + 1])
+						q := lo + 2
+						if (S != .Compact || arg >= 32) && arg <= n - q && spell.ascii_16(src, q, arg) {
+							return hook.walk_result(q + arg, 0)
+						}
+					}
+				case .Bin_N:
+					if b == 0xc4 && n - lo >= 2 {
+						arg := u64(src[lo + 1])
+						if arg <= n - lo - 2 {
+							return hook.walk_result(lo + 2 + arg, 0)
+						}
+					}
+				}
+			}
+		}
+	}
+	return judge_item_cold(w, lo, d)
+}
+
+@(private, cold)
+judge_item_cold :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d: u64) -> hook.Walk_Result {
+	return judge_item(w, lo, d, 0, 0)
 }
 
 @(private)

@@ -8,6 +8,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 
@@ -79,20 +80,21 @@ load_run :: #force_no_inline proc(
 }
 
 // Dumps `v` according to compiled model `m` as CBOR bytes of `spec` in a buffer from `allocator`.
-// Under `.Cbor` (without `wopts.sort_keys` and at `tape.ROOT`), writes straight into the output buffer
-// using indefinite containers (`0xBF`/`0x9F`..`0xFF`) with no intermediate `tape.Document`;
-// `.Preferred`, `.Deterministic`, `.Length_First`, `sort_keys`, and non-root nodes delegate to `model.dump` + `cbor.write`.
+// Under `.Cbor` and `.Preferred` (without `wopts.sort_keys` and at `tape.ROOT`), writes straight into the output
+// buffer (indefinite containers for `.Cbor`, definite-length preferred containers for `.Preferred`) with no
+// intermediate `tape.Document`; `.Deterministic`, `.Length_First`, `sort_keys`, and non-root nodes delegate to
+// `model.dump` + `cbor.write`.
 @(require_results)
 dump :: #force_inline proc(
 	m: ^model.Model($T), v: ^T, spec := Spec.Cbor, opts := model.Dump_Opts{}, wopts := Write_Options{},
 	sink: ^model.Sink = nil, allocator := context.allocator,
 ) -> (text: []u8, err: model.Error) {
 	if m == nil || v == nil { return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
-	if werr := check_dump_opts(spec, wopts); werr != nil { return nil, werr }
-	if spec != .Cbor || wopts.sort_keys || wopts.node != tape.ROOT {
+	if werr := check_cbor_write_opts(u8(spec), wopts); werr != nil { return nil, werr }
+	if (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT {
 		return model.dump(m, v, DUMP_WRITERS[spec], opts, wopts, sink, allocator)
 	}
-	return dump_raw(model.model_view(m), rawptr(v), {}, opts, sink, allocator)
+	return dump_raw(model.model_view(m), rawptr(v), {}, spec, opts, sink, allocator)
 }
 
 // `dump` into `w`, through a buffer of `write.SINK_BYTES` from `allocator`. On a refusal or a failed sink
@@ -104,24 +106,12 @@ dump_to :: #force_inline proc(
 ) -> model.Error {
 	if w.procedure == nil { return write.Error(tape.Bad_Option{"sink"}) }
 	if m == nil || v == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
-	if werr := check_dump_opts(spec, wopts); werr != nil { return werr }
-	if spec != .Cbor || wopts.sort_keys || wopts.node != tape.ROOT {
+	if werr := check_cbor_write_opts(u8(spec), wopts); werr != nil { return werr }
+	if (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT {
 		return model.dump_stream(w, m, v, DUMP_SINK_WRITERS[spec], opts, wopts, sink, allocator)
 	}
-	_, err := dump_raw(model.model_view(m), rawptr(v), w, opts, sink, allocator)
+	_, err := dump_raw(model.model_view(m), rawptr(v), w, spec, opts, sink, allocator)
 	return err
-}
-
-@(private = "file")
-check_dump_opts :: #force_inline proc "contextless" (spec: Spec, opts: Write_Options) -> Write_Error {
-	if u8(spec) > u8(max(Spec)) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.format != nil || opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "indent"
-		return tape.Bad_Option{opt}
-	}
-	return nil
 }
 
 @(private = "file", rodata)
@@ -152,7 +142,7 @@ Dump_Cbor :: struct {
 
 @(private, require_results)
 dump_raw :: proc(
-	mv: model.Model_View, v: rawptr, dst: io.Writer,
+	mv: model.Model_View, v: rawptr, dst: io.Writer, spec: Spec,
 	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
 ) -> (text: []u8, err: model.Error) {
 	lift_write_err :: #force_inline proc "contextless" (werr: write.Error) -> model.Error {
@@ -180,14 +170,7 @@ dump_raw :: proc(
 	}
 
 	err_slot: model.Error
-	ok := model.dump_direct_raw(
-		mv, v, opts, sink, allocator, &dc, &err_slot,
-		CBOR_SLOP, false, true,
-		dump_buf_state, dump_sync_cursor, dump_grow, dump_has_err,
-		dump_put_null, dump_put_bool, dump_put_i64, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
-		cbor_put_text_inline, dump_put_string_sync,
-		dump_open_container, dump_close_container, dump_noop_sep, dump_noop_fast_key, dump_put_member_key,
-	)
+	ok := dump_mode(&dc, mv, v, opts, sink, allocator, &err_slot, true) if spec == .Cbor else dump_mode(&dc, mv, v, opts, sink, allocator, &err_slot, false)
 	if intrinsics.expect(!ok, false) {
 		if !dc.on_stack {
 			write.out_drop(&dc.fc.out)
@@ -219,6 +202,45 @@ dump_raw :: proc(
 		return nil, lift_write_err(werr)
 	}
 	return text, nil
+}
+
+@(private = "file", require_results)
+dump_mode :: #force_no_inline proc(
+	dc: ^Dump_Cbor, mv: model.Model_View, v: rawptr,
+	opts: model.Dump_Opts, sink: ^model.Sink, allocator: runtime.Allocator,
+	err_out: ^model.Error, $INDEFINITE: bool,
+) -> bool {
+	NEEDS_COUNT :: !INDEFINITE
+
+	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
+		major := u8(5) if is_obj else u8(4)
+		if empty {
+			return cbor_put_empty(p, major, INDEFINITE), 0
+		}
+		return cbor_put_open(p, major, count, INDEFINITE), 0
+	}
+	close_container :: #force_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+		_, _, _ = is_obj, aux, depth
+		when INDEFINITE {
+			buf, p, limit := buf, p, limit
+			if uintptr(p) > uintptr(limit) {
+				buf, p, limit = dump_grow(dc, buf, p, CBOR_SLOP, CBOR_SLOP)
+			}
+			p[0] = 0xFF
+			return buf, p[1:], limit
+		} else {
+			return buf, p, limit
+		}
+	}
+
+	return model.dump_direct_raw(
+		mv, v, opts, sink, allocator, dc, err_out,
+		CBOR_SLOP, true, true, NEEDS_COUNT,
+		dump_buf_state, dump_sync_cursor, dump_grow, dump_has_err,
+		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
+		cbor_put_text_inline, dump_put_string_sync,
+		open_container, close_container, dump_noop_sep, dump_put_fast_key, dump_put_member_key,
+	)
 }
 
 @(private = "file")
@@ -275,23 +297,6 @@ dump_grow :: #force_no_inline proc(dc: ^Dump_Cbor, buf, p: [^]u8, need, slop: in
 }
 
 @(private = "file")
-dump_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
-	p[0] = 0xF6
-	return p[1:]
-}
-
-@(private = "file")
-dump_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	p[0] = 0xF5 if b else 0xF4
-	return p[1:]
-}
-
-@(private = "file")
-dump_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[cbor_put_i64(p, v):]
-}
-
-@(private = "file")
 dump_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
 	return p[cbor_put_head(p, 0, v):]
 }
@@ -314,38 +319,22 @@ dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, b
 }
 
 @(private = "file")
-dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
-	_ = count
-	major := u8(5) if is_obj else u8(4)
-	if empty {
-		p[0], p[1] = (major << 5) | 31, 0xFF
-		return p[2:], 0
-	}
-	p[0] = (major << 5) | 31
-	return p[1:], 0
-}
-
-@(private = "file")
-dump_close_container :: #force_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	_, _, _ = is_obj, aux, depth
-	buf, p, limit := buf, p, limit
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = dump_grow(dc, buf, p, CBOR_SLOP, CBOR_SLOP)
-	}
-	p[0] = 0xFF
-	return buf, p[1:], limit
-}
-
-@(private = "file")
 dump_noop_sep :: #force_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
 	_, _, _ = dc, aux, depth
 	return buf, p, limit, false
 }
 
+// Emits a pre-validated struct field key from `plan.quoted_keys` (`'"' + name + '"' + ':'`, padded by 16 trailing bytes).
 @(private = "file")
-dump_noop_fast_key :: #force_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) {
-	_, _, _, _, _ = dc, aux, depth, src, size
-	return buf, p, limit
+dump_put_fast_key :: #force_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	_, _, _ = dc, aux, depth
+	n := size - 3
+	if intrinsics.expect(n < 24, true) {
+		p[0] = 0x60 | u8(n)
+		return buf, p[1 + typed.put_fast_bytes(p[1:], src[1:], n):], limit
+	}
+	p[0], p[1] = 0x78, u8(n)
+	return buf, p[2 + typed.put_fast_bytes(p[2:], src[1:], n):], limit
 }
 
 @(private = "file")
@@ -363,10 +352,33 @@ dump_put_string_sync :: #force_no_inline proc(dc: ^Dump_Cbor, buf, p, limit: [^]
 		sc := dc.fc.oom_scratch
 		return sc, sc, sc, true
 	}
+	n := len(s)
+	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {
+		if n >= 24 && n <= 255 && uintptr(p) <= uintptr(limit) && uintptr(2 + n) <= uintptr(limit) - uintptr(p) {
+			src := raw_data(s)
+			dst := p[2:]
+			acc := kernel.load16(src)
+			kernel.store16(dst, acc)
+			for k := 16; k + 16 < n; k += 16 {
+				v := kernel.load16(src[k:])
+				acc |= v
+				kernel.store16(dst[k:], v)
+			}
+			tail := kernel.load16(src[n - 16:])
+			acc |= tail
+			kernel.store16(dst[n - 16:], tail)
+			if !kernel.is_ascii16(acc) {
+				if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+					return buf, p, limit, false
+				}
+			}
+			p[0], p[1] = 0x78, u8(n)
+			return buf, p[2 + n:], limit, true
+		}
+	}
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
 		return buf, p, limit, false
 	}
-	n := len(s)
 	// Fast path when `s` fits directly in remaining room ahead of `p` with `slop` to spare.
 	if uintptr(p) <= uintptr(limit) && uintptr(9 + n) <= uintptr(limit) - uintptr(p) {
 		hl := cbor_put_head(p, 3, u64(n))
