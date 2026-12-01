@@ -159,13 +159,25 @@ fill_token_scalar :: proc(cx: ^Unmarshal_Cx, tok: tape.Token, dst: rawptr, ti: ^
 }
 
 @(private)
+ensure_buf :: #force_inline proc(cx: ^Unmarshal_Cx, room: int) -> runtime.Allocator_Error {
+	if cap(cx.buf) < room {
+		new_cap := cap(cx.buf) * 2
+		if new_cap < room { new_cap = room }
+		if new_cap < 64 { new_cap = 64 }
+		reserve(&cx.buf, new_cap) or_return
+	}
+	(^runtime.Raw_Dynamic_Array)(&cx.buf).len = cap(cx.buf)
+	return nil
+}
+
+@(private)
 read_token_tmp :: proc(cx: ^Unmarshal_Cx, tok: tape.Token) -> (res: string, err: runtime.Allocator_Error) {
 	if !tape.text_decodes(tok) && .Held not_in cx.doc.flags { return string(cx.doc.src[tok.lo:][:tok.n]), nil }
 	if tok.role == .Key && .Held not_in cx.doc.flags {
 		if fx := table_key_text(cx.doc.src, tok); len(fx) > 0 { return fx, nil }
 	}
 	room := max(tape.text_room(cx.doc, tok), int(tok.n), 64)
-	if len(cx.buf) < room { resize(&cx.buf, room) or_return }
+	ensure_buf(cx, room) or_return
 	s, ok := tape.node_text(cx.doc, tok, cx.buf[:])
 	return s if ok else "", nil
 }
@@ -194,7 +206,7 @@ clone_token :: proc(cx: ^Unmarshal_Cx, tok: tape.Token) -> (cloned: string, err:
 	}
 	room := max(tape.text_room(cx.doc, tok), int(tok.n))
 	if room == 0 { return "", nil }
-	if len(cx.buf) < room { resize(&cx.buf, room) or_return }
+	ensure_buf(cx, room) or_return
 	s, ok := tape.node_text(cx.doc, tok, cx.buf[:])
 	if !ok || len(s) == 0 { return "", nil }
 	if cx.read.borrow_strings && s == string(cx.doc.src[tok.lo:][:tok.n]) { return string(cx.doc.src[tok.lo:][:tok.n]), nil }

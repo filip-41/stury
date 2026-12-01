@@ -791,3 +791,183 @@ nested_multi_variant_unions_rollback_and_rebase :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
 }
+
+@(test)
+unmarshal_large_table_bounded_memory_and_scratch_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	Row :: struct {
+		td: []string,
+	}
+	Table_Doc :: struct {
+		html: struct {
+			body: struct {
+				table: struct {
+					tbody: struct {
+						tr: []Row,
+					},
+				},
+			},
+		},
+	}
+
+	NROWS :: 2500
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	strings.write_string(&b, "<!DOCTYPE html><html><body><table><tbody>")
+	for i in 0 ..< NROWS {
+		strings.write_string(&b, "<tr><td>r")
+		strings.write_int(&b, i)
+		strings.write_string(&b, "</td><td>info</td><td>svc</td><td>msg</td><td>200</td><td>1024</td><td>1.5</td><td>id-")
+		strings.write_int(&b, i)
+		strings.write_string(&b, "</td></tr>")
+	}
+	strings.write_string(&b, "</tbody></table></body></html>")
+	src := transmute([]u8)strings.to_string(b)
+
+	// 1. Both borrow and copy modes stay strictly O(N) in scratch and output memory, with zero leaks.
+	for borrow in ([2]bool{true, false}) {
+		out_track, sc_track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&out_track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&out_track)
+		mem.tracking_allocator_init(&sc_track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&sc_track)
+		out_alloc := mem.tracking_allocator(&out_track)
+		sc_alloc := mem.tracking_allocator(&sc_track)
+
+		doc: Table_Doc
+		err := html.unmarshal(src, &doc, .Html, {borrow_strings = borrow}, {scratch = sc_alloc}, out_alloc)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, len(sc_track.allocation_map), 0)
+		testing.expect_value(t, len(sc_track.bad_free_array), 0)
+		// Before fixing exact-capacity group_pool resizing, 2,500 rows allocated >120 MiB; linear budget is <16 MiB.
+		testing.expectf(t, sc_track.total_memory_allocated < 16 << 20, "borrow=%v scratch total=%d", borrow, sc_track.total_memory_allocated)
+		testing.expectf(t, out_track.total_memory_allocated < 2 << 20, "borrow=%v out total=%d", borrow, out_track.total_memory_allocated)
+
+		rows := doc.html.body.table.tbody.tr
+		if testing.expect_value(t, len(rows), NROWS) {
+			if testing.expect_value(t, len(rows[0].td), 8) {
+				testing.expect_value(t, rows[0].td[0], "r0")
+				testing.expect_value(t, rows[0].td[7], "id-0")
+			}
+			mid := NROWS / 2
+			if testing.expect_value(t, len(rows[mid].td), 8) {
+				testing.expect_value(t, rows[mid].td[0], "r1250")
+				testing.expect_value(t, rows[mid].td[7], "id-1250")
+			}
+			last := NROWS - 1
+			if testing.expect_value(t, len(rows[last].td), 8) {
+				testing.expect_value(t, rows[last].td[0], "r2499")
+				testing.expect_value(t, rows[last].td[7], "id-2499")
+			}
+		}
+		for r in rows {
+			if !borrow {
+				for cell in r.td {
+					delete(cell, out_alloc)
+				}
+			}
+			delete(r.td, out_alloc)
+		}
+		delete(rows, out_alloc)
+		testing.expect_value(t, len(out_track.allocation_map), 0)
+		testing.expect_value(t, len(out_track.bad_free_array), 0)
+	}
+
+	// 2. Scratch OOM sweep on repeated siblings + nested union verifies zero leaks in both scratch and caller.
+	{
+		U_Arm :: union {
+			struct {
+				item: [dynamic]int,
+				bad:  int,
+			},
+			struct {
+				item: []string,
+				bad:  string,
+			},
+		}
+		Wrap :: struct {
+			a: U_Arm,
+		}
+		u_src := transmute([]u8)string(`<a><item>1</item><item>2</item><item>3</item><bad>text</bad></a>`)
+		out_track, sc_track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&out_track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&out_track)
+		mem.tracking_allocator_init(&sc_track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&sc_track)
+		out_alloc := mem.tracking_allocator(&out_track)
+		sc_alloc := mem.tracking_allocator(&sc_track)
+
+		for k in 0 ..< 120 {
+			fail := testkit.Failing{backing = sc_alloc, fail_at = k}
+			w: Wrap
+			err := html.unmarshal(u_src, &w, .Fragment, {}, {scratch = testkit.failing_allocator(&fail)}, out_alloc)
+			if err == nil {
+				if s, ok := w.a.(struct {
+					item: []string,
+					bad:  string,
+				}); ok {
+					for it in s.item {
+						delete(it, out_alloc)
+					}
+					delete(s.item, out_alloc)
+					delete(s.bad, out_alloc)
+				}
+				testing.expect_value(t, len(out_track.allocation_map), 0)
+				testing.expect_value(t, len(sc_track.allocation_map), 0)
+				if !fail.failed {
+					break
+				}
+				continue
+			}
+			testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+			testing.expect_value(t, len(out_track.allocation_map), 0)
+			testing.expect_value(t, len(sc_track.allocation_map), 0)
+		}
+	}
+
+	// 3. Memory budget refusal and container allocator liveness after budgeted unmarshal.
+	{
+		Box :: struct {
+			ul: struct {
+				li: [dynamic]string,
+			},
+			m:  map[string]string,
+		}
+		box_src := transmute([]u8)string(`<ul><li>one</li><li>two</li></ul><m><k>v</k></m>`)
+		out_track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&out_track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&out_track)
+		out_alloc := mem.tracking_allocator(&out_track)
+
+		too_small: Box
+		berr := html.unmarshal(box_src, &too_small, .Fragment, {}, {budget = {memory = 64}}, out_alloc)
+		ex, is_ex := berr.(tape.Exceeded)
+		testing.expect(t, is_ex && ex.kind == .Memory)
+		testing.expect_value(t, len(out_track.allocation_map), 0)
+
+		ok_box: Box
+		oerr := html.unmarshal(box_src, &ok_box, .Fragment, {}, {budget = {memory = 1 << 20}}, out_alloc)
+		testing.expect_value(t, oerr, nil)
+		testing.expect_value(t, len(ok_box.ul.li), 2)
+		testing.expect_value(t, ok_box.m["k"], "v")
+		// Verify returned containers hold caller allocator (not stack-local budget wrapper).
+		s3, _ := strings.clone("three", out_alloc)
+		append(&ok_box.ul.li, s3)
+		k2, _ := strings.clone("k2", out_alloc)
+		v2, _ := strings.clone("v2", out_alloc)
+		ok_box.m[k2] = v2
+		for s in ok_box.ul.li {
+			delete(s, out_alloc)
+		}
+		delete(ok_box.ul.li)
+		for mk, mv in ok_box.m {
+			delete(mk, out_alloc)
+			delete(mv, out_alloc)
+		}
+		delete(ok_box.m)
+		testing.expect_value(t, len(out_track.allocation_map), 0)
+		testing.expect_value(t, len(out_track.bad_free_array), 0)
+	}
+}

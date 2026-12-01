@@ -3,6 +3,7 @@ package html
 import "base:intrinsics"
 import "base:runtime"
 import "core:time"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 
@@ -33,24 +34,38 @@ unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, fopts: 
 	if opts.pieces != nil { return tape.Bad_Option{"pieces"} }
 	if read.plan != nil && (read.plan.type != T || read.plan.tag != TAG) { return tape.Bad_Option{"plan"} }
 
-	arena := new(runtime.Arena, caller) or_return
-	defer free(arena, caller)
-	runtime.arena_init(arena, 0, caller) or_return
-	defer runtime.arena_destroy(arena)
-	scratch := runtime.arena_allocator(arena)
+	rb_buf: [size_of(hook.Read_Budget) / size_of(u64)]u64
+	#assert(size_of(rb_buf) == size_of(hook.Read_Budget) && align_of(hook.Read_Budget) <= align_of(u64))
+	rb := (^hook.Read_Budget)(rawptr(&rb_buf[0]))
+	sc_buf: [size_of(hook.Memory_Budget) / size_of(u64)]u64
+	#assert(size_of(sc_buf) == size_of(hook.Memory_Budget) && align_of(hook.Memory_Budget) <= align_of(u64))
+	local_sc := (^hook.Memory_Budget)(rawptr(&sc_buf[0]))
 
+	alloc := caller
+	scratch_alloc: runtime.Allocator
+	if opts.budget.memory == 0 {
+		scratch_alloc = hook.scratch(opts, caller, local_sc)
+	} else {
+		alloc = hook.read_budget(rb, opts, caller)
+		scratch_alloc = hook.scratch(opts, alloc, local_sc)
+	}
+
+	build_opts := opts
+	build_opts.scratch = scratch_alloc
 	doc: tape.Document
 	err: tape.Error
 	if spec == .Fragment && (fopts.context_name != "" || fopts.scripting || fopts.context_namespace != .Html) {
-		doc, err = build_as_inner(src, spec, opts, fopts, scratch)
+		doc, err = build_as_inner(src, spec, build_opts, fopts, scratch_alloc)
 	} else {
-		doc, err = build(src, spec, opts, scratch)
+		doc, err = build(src, spec, build_opts, scratch_alloc)
 	}
-	if err != nil { return err }
+	if err != nil { return hook.memory_budget_error(&rb.main, err) if opts.budget.memory != 0 else err }
+	defer tape.destroy(&doc)
 	if len(doc.nodes) == 0 { return nil }
 
-	cx := Unmarshal_Cx{doc = &doc, read = read, opts = opts, caller = caller, tmp = scratch}
-	return unmarshal_root(&cx, target, T)
+	cx := Unmarshal_Cx{doc = &doc, read = read, opts = opts, caller = caller, alloc = alloc, tmp = scratch_alloc}
+	err = unmarshal_root(&cx, target, T)
+	return hook.memory_budget_error(&rb.main, err) if err != nil && opts.budget.memory != 0 else err
 }
 
 @(private)
@@ -101,7 +116,7 @@ Union_Trial :: struct {
 	group_len:   u32,
 	dst:         rawptr,
 	ti:          ^runtime.Type_Info_Union,
-	ti_size, path_idx, stack_base, next_var, path_len: int,
+	ti_size, path_idx, stack_base, next_var, path_len, pool_len: int,
 	work:        []u8,
 	alloc:       ^Trial_Alloc,
 	containers:  [dynamic]Trial_Container,
@@ -110,17 +125,19 @@ Union_Trial :: struct {
 
 @(private)
 Unmarshal_Cx :: struct {
-	doc:        ^tape.Document,
-	read:       Unmarshal_Options,
-	opts:       Options,
-	caller:     runtime.Allocator,
-	tmp:        runtime.Allocator,
-	buf:        [dynamic]u8,
-	path_nodes: [dynamic]Path_Node,
-	trials:     [dynamic]Union_Trial,
-	plans:      [dynamic]Struct_Plan,
-	group_pool: [dynamic]tape.Node_Index,
-	links:      [dynamic]Group_Link,
+	doc:           ^tape.Document,
+	read:          Unmarshal_Options,
+	opts:          Options,
+	caller:        runtime.Allocator,
+	alloc:         runtime.Allocator,
+	tmp:           runtime.Allocator,
+	buf:           [dynamic]u8,
+	path_nodes:    [dynamic]Path_Node,
+	trials:        [dynamic]Union_Trial,
+	plans:         [dynamic]Struct_Plan,
+	group_pool:    [dynamic]tape.Node_Index,
+	links:         [dynamic]Group_Link,
+	last_plan_idx: int,
 }
 
 @(private)
@@ -135,6 +152,29 @@ Unmarshal_Frame :: struct {
 }
 
 @(private)
+reserve_grow :: #force_inline proc(arr: ^$D/[dynamic]$E, add: int) -> runtime.Allocator_Error {
+	need := len(arr) + add
+	if need <= cap(arr) { return nil }
+	new_cap := cap(arr) * 2
+	if new_cap < need { new_cap = need }
+	if new_cap < 16 { new_cap = 16 }
+	return reserve(arr, new_cap)
+}
+
+@(private)
+release_group_range :: #force_inline proc "contextless" (cx: ^Unmarshal_Cx, in_group: bool, group_lo, group_len: u32) {
+	if !in_group || group_len <= 1 { return }
+	if int(group_lo) + int(group_len) != len(cx.group_pool) { return }
+	if len(cx.trials) > 0 && int(group_lo) < cx.trials[len(cx.trials) - 1].pool_len { return }
+	(^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = int(group_lo)
+}
+
+@(private)
+release_group :: #force_inline proc "contextless" (cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame) {
+	release_group_range(cx, fr.in_group, fr.group_lo, fr.group_len)
+}
+
+@(private)
 push_path_node :: proc(cx: ^Unmarshal_Cx, parent: int, step: tape.Step) -> int {
 	if cx.read.path == nil { return -1 }
 	idx := len(cx.path_nodes)
@@ -144,6 +184,11 @@ push_path_node :: proc(cx: ^Unmarshal_Cx, parent: int, step: tape.Step) -> int {
 
 @(private)
 caller_alloc :: #force_inline proc "contextless" (cx: ^Unmarshal_Cx) -> runtime.Allocator {
+	return runtime.Allocator{trial_alloc_proc, cx.trials[len(cx.trials) - 1].alloc} if len(cx.trials) > 0 else cx.alloc
+}
+
+@(private)
+container_alloc :: #force_inline proc "contextless" (cx: ^Unmarshal_Cx) -> runtime.Allocator {
 	return runtime.Allocator{trial_alloc_proc, cx.trials[len(cx.trials) - 1].alloc} if len(cx.trials) > 0 else cx.caller
 }
 
@@ -203,6 +248,18 @@ rollback_trial_allocs :: proc(tr: ^Union_Trial) {
 }
 
 @(private)
+free_trial :: proc(cx: ^Unmarshal_Cx, tr: ^Union_Trial) {
+	if tr.alloc != nil {
+		delete(tr.alloc.blocks)
+		free(tr.alloc, cx.tmp)
+		tr.alloc = nil
+	}
+	delete(tr.containers)
+	delete(tr.work, cx.tmp)
+	tr.work = nil
+}
+
+@(private)
 set_union_tag :: proc "contextless" (dst: rawptr, info: ^runtime.Type_Info_Union, ti_size: int, tag_val: u64) {
 	if info.tag_type == nil || info.tag_offset >= uintptr(ti_size) { return }
 	p := rawptr(uintptr(dst) + uintptr(info.tag_offset))
@@ -229,8 +286,24 @@ push_union_variant :: proc(cx: ^Unmarshal_Cx, tr: ^Union_Trial, vi: int, stack: 
 unmarshal_root :: proc(cx: ^Unmarshal_Cx, target: rawptr, T: typeid) -> tape.Error {
 	cx.buf.allocator, cx.path_nodes.allocator, cx.trials.allocator = cx.tmp, cx.tmp, cx.tmp
 	cx.plans.allocator, cx.group_pool.allocator, cx.links.allocator = cx.tmp, cx.tmp, cx.tmp
+	defer {
+		#reverse for &tr in cx.trials {
+			rollback_trial_allocs(&tr)
+			free_trial(cx, &tr)
+		}
+		for sp in cx.plans {
+			delete(sp.fields, cx.tmp)
+			delete(sp.slots, cx.tmp)
+		}
+		delete(cx.plans)
+		delete(cx.links)
+		delete(cx.group_pool)
+		delete(cx.trials)
+		delete(cx.path_nodes)
+		delete(cx.buf)
+	}
 	stack := make([dynamic]Unmarshal_Frame, 0, 16, cx.tmp) or_return
-	defer for &tr in cx.trials { rollback_trial_allocs(&tr) }
+	defer delete(stack)
 	append(&stack, Unmarshal_Frame{val_node = tape.ROOT, dst = target, ti = type_info_of(T), path_idx = -1}) or_return
 
 	for len(stack) > 0 {
@@ -244,6 +317,7 @@ unmarshal_root :: proc(cx: ^Unmarshal_Cx, target: rawptr, T: typeid) -> tape.Err
 				if len(stack) > tr.stack_base { resize(&stack, tr.stack_base) }
 				rollback_trial_allocs(tr)
 				if len(cx.path_nodes) > tr.path_len { resize(&cx.path_nodes, tr.path_len) }
+				if len(cx.group_pool) > tr.pool_len { resize(&cx.group_pool, tr.pool_len) }
 				if tr.next_var < len(tr.ti.variants) {
 					vi := tr.next_var
 					tr.next_var += 1
@@ -252,7 +326,9 @@ unmarshal_root :: proc(cx: ^Unmarshal_Cx, target: rawptr, T: typeid) -> tape.Err
 					break
 				}
 				v_idx, p_idx := tr.val_node, tr.path_idx
-				_ = pop(&cx.trials)
+				done_tr := pop(&cx.trials)
+				release_group_range(cx, done_tr.in_group, done_tr.group_lo, done_tr.group_len)
+				free_trial(cx, &done_tr)
 				err = refuse_typed(cx, cx.doc.nodes[v_idx].lo, .No_Arm)
 				fr.path_idx = p_idx
 			}
@@ -267,7 +343,7 @@ unmarshal_root :: proc(cx: ^Unmarshal_Cx, target: rawptr, T: typeid) -> tape.Err
 		}
 		for len(cx.trials) > 0 && len(stack) == cx.trials[len(cx.trials) - 1].stack_base {
 			tr := pop(&cx.trials)
-			next_alloc := caller_alloc(cx)
+			next_alloc := container_alloc(cx)
 			work_lo := uintptr(raw_data(tr.work))
 			work_hi := work_lo + uintptr(tr.ti_size)
 			for tc in tr.containers {
@@ -277,15 +353,25 @@ unmarshal_root :: proc(cx: ^Unmarshal_Cx, target: rawptr, T: typeid) -> tape.Err
 			if len(cx.trials) > 0 {
 				parent := &cx.trials[len(cx.trials) - 1]
 				if tr.alloc != nil && len(tr.alloc.blocks) > 0 {
-					if _, berr := append(&parent.alloc.blocks, ..tr.alloc.blocks[:]); berr != nil { rollback_trial_allocs(&tr); return berr }
+					if _, berr := append(&parent.alloc.blocks, ..tr.alloc.blocks[:]); berr != nil {
+						rollback_trial_allocs(&tr)
+						free_trial(cx, &tr)
+						return berr
+					}
 					clear(&tr.alloc.blocks)
 				}
 				for tc in tr.containers {
 					raw_ptr := tc.raw
 					if uintptr(raw_ptr) >= work_lo && uintptr(raw_ptr) < work_hi { raw_ptr = rawptr(uintptr(tr.dst) + (uintptr(raw_ptr) - work_lo)) }
-					if _, cerr := append(&parent.containers, Trial_Container{raw_ptr, tc.is_map}); cerr != nil { rollback_trial_allocs(&tr); return cerr }
+					if _, cerr := append(&parent.containers, Trial_Container{raw_ptr, tc.is_map}); cerr != nil {
+						rollback_trial_allocs(&tr)
+						free_trial(cx, &tr)
+						return cerr
+					}
 				}
 			}
+			release_group_range(cx, tr.in_group, tr.group_lo, tr.group_len)
+			free_trial(cx, &tr)
 		}
 	}
 	return nil
@@ -313,6 +399,7 @@ step_unmarshal :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, stack: ^[dynamic
 	case ^runtime.Type_Info_Union:         return fill_union(cx, fr, info, stack)
 	}
 	v, ok := group_pick(cx, fr)
+	release_group(cx, fr)
 	if !ok { return nil }
 	return fill_scalar(cx, v, fr.dst, fr.ti)
 }
@@ -328,8 +415,14 @@ fnv1a_str :: #force_inline proc "contextless" (s: string) -> u64 {
 
 @(private)
 get_struct_plan :: proc(cx: ^Unmarshal_Cx, info: ^runtime.Type_Info_Struct) -> (plan: ^Struct_Plan, err: runtime.Allocator_Error) {
-	for &p in cx.plans {
-		if p.info == info { return &p, nil }
+	if cx.last_plan_idx < len(cx.plans) && cx.plans[cx.last_plan_idx].info == info {
+		return &cx.plans[cx.last_plan_idx], nil
+	}
+	for &p, idx in cx.plans {
+		if p.info == info {
+			cx.last_plan_idx = idx
+			return &p, nil
+		}
 	}
 	n := int(info.field_count)
 	fields := make([]Field_Plan, n, cx.tmp) or_return
@@ -363,7 +456,11 @@ get_struct_plan :: proc(cx: ^Unmarshal_Cx, info: ^runtime.Type_Info_Struct) -> (
 	if n > 8 {
 		cap := 16
 		for cap < n * 2 { cap *= 2 }
-		slots := make([]i32, cap, cx.tmp) or_return
+		slots, serr := make([]i32, cap, cx.tmp)
+		if serr != nil {
+			delete(fields, cx.tmp)
+			return nil, serr
+		}
 		for &s in slots { s = -1 }
 		mask := u64(cap - 1)
 		for fi in 0 ..< n {
@@ -383,8 +480,13 @@ get_struct_plan :: proc(cx: ^Unmarshal_Cx, info: ^runtime.Type_Info_Struct) -> (
 		}
 		p.slots, p.slot_mask = slots, mask
 	}
-	append(&cx.plans, p) or_return
-	return &cx.plans[len(cx.plans) - 1], nil
+	if _, perr := append(&cx.plans, p); perr != nil {
+		delete(p.fields, cx.tmp)
+		delete(p.slots, cx.tmp)
+		return nil, perr
+	}
+	cx.last_plan_idx = len(cx.plans) - 1
+	return &cx.plans[cx.last_plan_idx], nil
 }
 
 @(private)
@@ -418,6 +520,7 @@ mark_seen :: #force_inline proc "contextless" (idx: int, seen_mask: ^u64, seen_w
 @(private)
 fill_struct :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Struct, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
 	v, ok := group_pick(cx, fr)
+	release_group(cx, fr)
 	if !ok { return nil }
 	if fr.ti.id == time.Time { return fill_scalar(cx, v, fr.dst, fr.ti) }
 	plan := get_struct_plan(cx, info) or_return
@@ -428,6 +531,7 @@ fill_struct :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type
 	if nfields > 64 {
 		seen_wide = make([]bool, nfields - 64, cx.tmp) or_return
 	}
+	defer if seen_wide != nil { delete(seen_wide, cx.tmp) }
 	if node.kind == .Null {
 		fill_struct_attributes(cx, fr, plan, v, &seen_mask, seen_wide) or_return
 		return check_required_fields(cx, plan, seen_mask, seen_wide, node.lo)
@@ -475,18 +579,36 @@ fill_struct :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type
 		intrinsics.mem_zero(raw_data(slots), nfields * size_of(Field_Slot))
 	} else {
 		slots = make([]Field_Slot, nfields, cx.tmp) or_return
-		order = make([]i32, nfields, cx.tmp) or_return
+		order_tmp, oerr := make([]i32, nfields, cx.tmp)
+		if oerr != nil {
+			delete(slots, cx.tmp)
+			return oerr
+		}
+		order = order_tmp
+	}
+	defer if nfields > len(slots_inline) {
+		delete(slots, cx.tmp)
+		delete(order, cx.tmp)
 	}
 	order_n := 0
 	all_scalar := true
 	clear(&cx.links)
 
+	nodes := cx.doc.nodes
+	src := cx.doc.src
+	held := .Held in cx.doc.flags
 	for k, end := v + 1, tape.node_after(cx.doc, v); k < end; {
 		val := tape.node_after(cx.doc, k)
-		mname := read_token_tmp(cx, cx.doc.nodes[k]) or_return
+		kt := nodes[k]
+		mname: string
+		if !tape.text_decodes(kt) && !held {
+			mname = string(src[kt.lo:][:kt.n])
+		} else {
+			mname = read_token_tmp(cx, kt) or_return
+		}
 		fidx, found := plan_find(plan, mname)
 		if !found {
-			if cx.read.refuse_unknown { return refuse_typed(cx, cx.doc.nodes[k].lo, .Unknown_Field, tape.Step(tape.Name(path_token_name(cx, cx.doc.nodes[k])))) }
+			if cx.read.refuse_unknown { return refuse_typed(cx, kt.lo, .Unknown_Field, tape.Step(tape.Name(path_token_name(cx, kt)))) }
 			k = tape.node_after(cx.doc, val)
 			continue
 		}
@@ -565,10 +687,17 @@ fill_struct :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type
 			append(stack, Unmarshal_Frame{val_node = slot.first, group_len = 1, dst = dst, ti = f.type, path_idx = child_path, in_group = true}) or_return
 		} else {
 			glo := u32(len(cx.group_pool))
-			reserve(&cx.group_pool, len(cx.group_pool) + int(slot.count)) or_return
-			for cur := slot.head; cur != 0; cur = cx.links[cur - 1].next {
-				append(&cx.group_pool, cx.links[cur - 1].val) or_return
+			cnt := int(slot.count)
+			reserve_grow(&cx.group_pool, cnt) or_return
+			raw_pool := (^runtime.Raw_Dynamic_Array)(&cx.group_pool)
+			dst_pool := ([^]tape.Node_Index)(raw_pool.data)[glo:][:cnt]
+			links := cx.links[:]
+			wi := 0
+			for cur := slot.head; cur != 0; cur = links[cur - 1].next {
+				dst_pool[wi] = links[cur - 1].val
+				wi += 1
 			}
+			raw_pool.len = int(glo) + cnt
 			append(stack, Unmarshal_Frame{val_node = slot.first, group_lo = glo, group_len = slot.count, dst = dst, ti = f.type, path_idx = child_path, in_group = true}) or_return
 		}
 	}
@@ -594,7 +723,8 @@ check_required_fields :: proc(cx: ^Unmarshal_Cx, plan: ^Struct_Plan, seen_mask: 
 
 @(private)
 fill_struct_attributes :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, plan: ^Struct_Plan, v: tape.Node_Index, seen_mask: ^u64, seen_wide: []bool) -> tape.Error {
-	if len(cx.doc.facts) == 0 { return nil }
+	all_facts := cx.doc.facts
+	if len(all_facts) == 0 || v < all_facts[0].node || v > all_facts[len(all_facts) - 1].node { return nil }
 	facts := tape.facts_of(cx.doc, v)
 	if len(facts) == 0 { return nil }
 	for af in facts {
@@ -657,6 +787,7 @@ push_list_frames :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, elems: []tape.
 		}
 		return nil
 	}
+	reserve_grow(stack, len(elems)) or_return
 	for idx := len(elems) - 1; idx >= 0; idx -= 1 {
 		cpath := push_path_node(cx, fr.path_idx, tape.Step(tape.Index(idx)))
 		append(stack, Unmarshal_Frame{val_node = elems[idx], dst = rawptr(uintptr(data) + uintptr(idx * elem_size)), ti = elem_ti, path_idx = cpath}) or_return
@@ -666,11 +797,16 @@ push_list_frames :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, elems: []tape.
 
 @(private)
 fill_dynamic_array :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Dynamic_Array, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
-	elems := collect_list_elems(cx, fr) or_return
+	elems, pool_restore := collect_list_elems(cx, fr) or_return
+	defer if pool_restore >= 0 {
+		(^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore
+	} else {
+		release_group(cx, fr)
+	}
 	raw := (^runtime.Raw_Dynamic_Array)(fr.dst)
 	alloc := caller_alloc(cx)
 	if raw.allocator.procedure == nil {
-		raw.allocator = alloc
+		raw.allocator = container_alloc(cx)
 		if len(cx.trials) > 0 { append(&cx.trials[len(cx.trials) - 1].containers, Trial_Container{raw, false}) or_return }
 	} else {
 		alloc = raw.allocator
@@ -685,7 +821,12 @@ fill_dynamic_array :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runti
 
 @(private)
 fill_slice :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Slice, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
-	elems := collect_list_elems(cx, fr) or_return
+	elems, pool_restore := collect_list_elems(cx, fr) or_return
+	defer if pool_restore >= 0 {
+		(^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore
+	} else {
+		release_group(cx, fr)
+	}
 	raw := (^runtime.Raw_Slice)(fr.dst)
 	if len(elems) == 0 { raw^ = {}; return nil }
 	bytes := runtime.mem_alloc(len(elems) * info.elem_size, info.elem.align, caller_alloc(cx)) or_return
@@ -696,45 +837,62 @@ fill_slice :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_
 
 @(private)
 fill_fixed_array :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Array, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
-	elems := collect_list_elems(cx, fr) or_return
+	elems, pool_restore := collect_list_elems(cx, fr) or_return
+	defer if pool_restore >= 0 {
+		(^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore
+	} else {
+		release_group(cx, fr)
+	}
 	if len(elems) > info.count { return refuse_typed(cx, cx.doc.nodes[elems[info.count]].lo, .Too_Many, tape.Step(tape.Index(info.count))) }
 	push_list_frames(cx, fr, elems, fr.dst, info.elem_size, info.elem, stack) or_return
 	return nil
 }
 
 @(private)
-collect_list_elems :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame) -> (elems: []tape.Node_Index, err: tape.Error) {
+collect_list_elems :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame) -> (elems: []tape.Node_Index, pool_restore: int, err: tape.Error) {
+	pool_restore = -1
 	if fr.in_group {
-		if fr.group_len == 0 { return nil, nil }
-		if fr.group_len == 1 { return ([^]tape.Node_Index)(&fr.val_node)[:1], nil }
-		return cx.group_pool[fr.group_lo:][:fr.group_len], nil
+		if fr.group_len == 0 { return nil, -1, nil }
+		if fr.group_len == 1 { return ([^]tape.Node_Index)(&fr.val_node)[:1], -1, nil }
+		return cx.group_pool[fr.group_lo:][:fr.group_len], -1, nil
 	}
 	node := cx.doc.nodes[fr.val_node]
-	if node.kind == .Null { return nil, nil }
-	if node.kind != .Array { return nil, refuse_typed(cx, node.lo, .Expected_Array) }
-	out := make([dynamic]tape.Node_Index, 0, int(tape.child_count(cx.doc, fr.val_node, node)), cx.tmp) or_return
+	if node.kind == .Null { return nil, -1, nil }
+	if node.kind != .Array { return nil, -1, refuse_typed(cx, node.lo, .Expected_Array) }
+	base := len(cx.group_pool)
+	cnt := int(tape.child_count(cx.doc, fr.val_node, node))
+	reserve_grow(&cx.group_pool, cnt) or_return
 	for c, end := fr.val_node + 1, tape.node_after(cx.doc, fr.val_node); c < end; c = tape.node_after(cx.doc, c) {
-		append(&out, c) or_return
+		append(&cx.group_pool, c) or_return
 	}
-	return out[:], nil
+	return cx.group_pool[base:], base, nil
 }
 
 @(private)
 fill_map :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Map, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
 	v, ok := group_pick(cx, fr)
+	release_group(cx, fr)
 	if !ok { return nil }
 	node := cx.doc.nodes[v]
 	if node.kind == .Null { return nil }
 	if node.kind != .Object { return refuse_typed(cx, node.lo, .Expected_Object) }
 	if runtime.type_info_base(info.key).id != string { return tape.Bad_Option{"map"} }
 	raw := (^runtime.Raw_Map)(fr.dst)
+	restore_map_alloc := false
 	if raw.allocator.procedure == nil {
 		raw.allocator = caller_alloc(cx)
-		if len(cx.trials) > 0 { append(&cx.trials[len(cx.trials) - 1].containers, Trial_Container{raw, true}) or_return }
+		if len(cx.trials) > 0 {
+			append(&cx.trials[len(cx.trials) - 1].containers, Trial_Container{raw, true}) or_return
+		} else if cx.alloc != cx.caller {
+			restore_map_alloc = true
+		}
 	}
+	defer if restore_map_alloc { raw.allocator = cx.caller }
 	zero := make([]u8, info.value.size, cx.tmp) or_return
+	defer delete(zero, cx.tmp)
 	Map_Pending :: struct { key: string, val_node: tape.Node_Index, path_idx: int }
 	pending := make([dynamic]Map_Pending, 0, 8, cx.tmp) or_return
+	defer delete(pending)
 	kalloc := caller_alloc(cx)
 	for k, end := v + 1, tape.node_after(cx.doc, v); k < end; {
 		val := tape.node_after(cx.doc, k)
@@ -757,6 +915,7 @@ fill_map :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_In
 		}
 		k = tape.node_after(cx.doc, val)
 	}
+	reserve_grow(stack, len(pending)) or_return
 	for idx := len(pending) - 1; idx >= 0; idx -= 1 {
 		p := pending[idx]
 		h := info.map_info.key_hasher(&p.key, runtime.map_seed(raw^))
@@ -770,6 +929,7 @@ fill_map :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_In
 @(private)
 fill_pointer :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_Info_Pointer, stack: ^[dynamic]Unmarshal_Frame) -> tape.Error {
 	v, ok := group_pick(cx, fr)
+	release_group(cx, fr)
 	if !ok { return nil }
 	if cx.doc.nodes[v].kind == .Null { (^rawptr)(fr.dst)^ = nil; return nil }
 	p := (^rawptr)(fr.dst)^
@@ -787,26 +947,41 @@ fill_union :: proc(cx: ^Unmarshal_Cx, fr: ^Unmarshal_Frame, info: ^runtime.Type_
 	v, ok := group_pick(cx, fr)
 	if !ok { return nil }
 	if cx.doc.nodes[v].kind == .Null && !info.no_nil && (!fr.in_group || fr.group_len <= 1) {
+		release_group(cx, fr)
 		intrinsics.mem_zero(fr.dst, fr.ti.size)
 		return nil
 	}
-	if len(info.variants) == 0 { return refuse_typed(cx, cx.doc.nodes[v].lo, .No_Arm) }
+	if len(info.variants) == 0 {
+		release_group(cx, fr)
+		return refuse_typed(cx, cx.doc.nodes[v].lo, .No_Arm)
+	}
 	if len(info.variants) == 1 {
 		set_union_tag(fr.dst, info, fr.ti.size, u64(0 if info.no_nil else 1))
 		append(stack, Unmarshal_Frame{val_node = v, group_lo = fr.group_lo, group_len = fr.group_len, dst = fr.dst, ti = info.variants[0], path_idx = fr.path_idx, in_group = fr.in_group}) or_return
 		return nil
 	}
 	work := make([]u8, fr.ti.size, cx.tmp) or_return
-	ta := new(Trial_Alloc, cx.tmp) or_return
-	ta^ = {backing = cx.caller}
+	ta, ta_err := new(Trial_Alloc, cx.tmp)
+	if ta_err != nil {
+		delete(work, cx.tmp)
+		return ta_err
+	}
+	ta^ = {backing = cx.alloc}
 	ta.blocks.allocator = cx.tmp
 	tr := Union_Trial{
 		val_node = v, group_lo = fr.group_lo, group_len = fr.group_len, dst = fr.dst, ti = info, ti_size = fr.ti.size,
 		path_idx = fr.path_idx, stack_base = len(stack), next_var = 1, work = work,
-		path_len = len(cx.path_nodes), alloc = ta, in_group = fr.in_group,
+		path_len = len(cx.path_nodes), pool_len = len(cx.group_pool), alloc = ta, in_group = fr.in_group,
 	}
 	tr.containers.allocator = cx.tmp
-	append(&cx.trials, tr) or_return
-	push_union_variant(cx, &cx.trials[len(cx.trials) - 1], 0, stack) or_return
+	if _, aerr := append(&cx.trials, tr); aerr != nil {
+		free_trial(cx, &tr)
+		return aerr
+	}
+	if perr := push_union_variant(cx, &cx.trials[len(cx.trials) - 1], 0, stack); perr != nil {
+		popped := pop(&cx.trials)
+		free_trial(cx, &popped)
+		return perr
+	}
 	return nil
 }
