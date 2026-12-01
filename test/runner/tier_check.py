@@ -23,7 +23,7 @@ TIER_ROOTS = (
     re.compile(r"kernel::\[tier_amd64\.odin\]::index_bytes_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::clmul_prefix_xor"),
     re.compile(r"dsv::(pass_default|pass_with|read_chunk|line_end)_v3:"),
-    re.compile(r"json::\w+_v3:"),
+    re.compile(r"json::(?:\[[^\]]+\]::)?\w+_v3(?::|$)"),
     re.compile(r"xml::span_v3:"),
 )
 BEYOND_V2 = re.compile(
