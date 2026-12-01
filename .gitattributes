@@ -12,11 +12,4 @@
 /cbor/test/vectors/** -text
 /html/test/conformance/html5lib/** -text
 /html/test/conformance/wpt/** -text
-/next/json/test/conformance/** -text
-/next/toml/test/conformance/** -text
-/next/xml/test/conformance/cases.tsv -text
-/next/yaml/test/suite/** -text
-/next/cbor/test/vectors/** -text
-/next/html/test/conformance/html5lib/** -text
-/next/html/test/conformance/wpt/** -text
-/next/lib/base/spell/entities/* -text
+/lib/base/spell/entities/* -text

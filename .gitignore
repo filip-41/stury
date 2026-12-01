@@ -1,6 +1,5 @@
 # Build outputs
 /build/
-/next/build/
 *.o
 *.obj
 *.exe
@@ -30,9 +29,6 @@ __pycache__/
 !/lib/base/spell/entities/*.bin
 !/lib/base/spell/zmij/*.bin
 !/lib/schema/rules/tables/*.bin
-!/next/lib/base/regex/tables/*.bin
-!/next/lib/base/spell/entities/*.bin
-!/next/lib/base/spell/zmij/*.bin
 *.dmp
 
 # Editor and OS droppings
