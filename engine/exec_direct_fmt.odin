@@ -19,7 +19,7 @@ is_toml_format_id :: #force_inline proc "contextless" (id: tape.Format_Id) -> bo
 }
 
 // Appends `"raw"` with a single capacity check and copy.
-@(private = "file")
+@(private)
 append_quoted_raw :: #force_inline proc(buf: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error #no_bounds_check {
 	n := len(raw)
 	cur := len(buf^)
@@ -228,7 +228,7 @@ append_node_dsv_cell :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.
 @(private = "file")
 V16 :: #simd[16]u8
 
-@(private = "file")
+@(private)
 find_dsv_special :: #force_inline proc "contextless" (b: []u8, delim: u8) -> int #no_bounds_check {
 	n := len(b)
 	i := 0
@@ -340,21 +340,24 @@ append_dsv_escaped :: proc(buf: ^[dynamic]u8, s: string, delim: u8) -> runtime.A
 	return nil
 }
 
-@(private = "file")
+@(private)
 find_json_escape :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds_check {
 	n := len(b)
 	i := 0
 	when !kernel.NO_SIMD {
 		for ; i + 64 <= n; i += 64 {
 			blk := kernel.load(raw_data(b)[i:])
-			hit := kernel.either(kernel.below(blk, 0x20), kernel.either(kernel.eq(blk, '"'), kernel.eq(blk, '\\')))
+			hit := kernel.either(
+				kernel.either(kernel.below(blk, 0x20), kernel.eq(blk, 0x7f)),
+				kernel.either(kernel.eq(blk, '"'), kernel.eq(blk, '\\')),
+			)
 			if m := kernel.pack(hit); m != 0 {
 				return i + int(intrinsics.count_trailing_zeros(m))
 			}
 		}
 		for ; i + 16 <= n; i += 16 {
 			v := kernel.load16(raw_data(b)[i:])
-			hit := simd.lanes_lt(v, V16(0x20)) | simd.lanes_eq(v, V16('"')) | simd.lanes_eq(v, V16('\\'))
+			hit := simd.lanes_lt(v, V16(0x20)) | simd.lanes_eq(v, V16(0x7f)) | simd.lanes_eq(v, V16('"')) | simd.lanes_eq(v, V16('\\'))
 			if kernel.any_lane16(hit) {
 				return i + int(kernel.first_lane16(hit))
 			}
@@ -362,7 +365,7 @@ find_json_escape :: #force_inline proc "contextless" (b: []u8) -> int #no_bounds
 	}
 	for ; i < n; i += 1 {
 		c := b[i]
-		if c < 0x20 || c == '"' || c == '\\' {
+		if c < 0x20 || c == '"' || c == '\\' || c == 0x7f {
 			return i
 		}
 	}

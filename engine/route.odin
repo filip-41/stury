@@ -219,7 +219,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
 			d.parallel = (framing == .Lines || framing == .Seq) &&
-				entry.family == .Json &&
+				(entry.family == .Json || (entry.family == .Dsv && framing == .Lines)) &&
 				has_runner &&
 				!opts.serial_eval_ctx &&
 				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
@@ -235,6 +235,14 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		if can_use_conditional_whole(plan, entry, opts, serial_blocked) {
 			d.kind = .Conditional_Whole
 			d.active_hint = .Conditional_Whole
+			d.parallel = framing == .Lines &&
+				entry.family == .Dsv &&
+				has_runner &&
+				!opts.serial_eval_ctx &&
+				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
+			if d.parallel {
+				d.whys += {.Parallel_Worker_Pool}
+			}
 			d.whys += {.Conditional_Whole_Hit}
 			d.primary_why = .Conditional_Whole_Hit
 			return d

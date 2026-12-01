@@ -8,7 +8,7 @@ import "stury:lib/query"
 @(private)
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
 	cw := &plan.hints.conditional
-	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !opts.direct_num_pred.active) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
 		return exec_whole(dec, src, opts) if dec.framing == .Single else exec_records(plan, dec, src, opts, dec.parallel)
 	}
 	dem, dem_owned, derr := prepare_demand(&cw.pred_demand, keep_facts = false, alloc = opts.allocator)
@@ -52,6 +52,11 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
+	if dec.parallel && dec.entry.family == .Dsv && tf == .Lines && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		if cres, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, &dem, opts); handled {
+			return cres
+		}
+	}
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
 	if !open_ok {
 		return open_err_res
@@ -137,7 +142,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	return res
 }
 
-@(private = "file")
+@(private)
 eval_predicate_doc :: proc(
 	doc: ^tape.Document,
 	cw: ^query.Conditional_Whole,

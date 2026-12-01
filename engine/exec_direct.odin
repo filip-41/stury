@@ -68,9 +68,15 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opts.runner != nil && opts.runner.threads > 0)
-	if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && dec.entry.family == .Json && (tf == .Lines || tf == .Seq) && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, opts); handled {
-			return cres
+	if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, opts); handled {
+				return cres
+			}
+		} else if dec.entry.family == .Dsv && tf == .Lines {
+			if cres, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, opts); handled {
+				return cres
+			}
 		}
 	}
 
@@ -119,7 +125,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	return res
 }
 
-@(private = "file")
+@(private)
 finish_projected_error :: proc "contextless" (res: ^Exec_Result, werr: write.Error, wrong: bool) {
 	if werr != nil {
 		if aerr, is_a := werr.(runtime.Allocator_Error); is_a {
@@ -134,7 +140,7 @@ finish_projected_error :: proc "contextless" (res: ^Exec_Result, werr: write.Err
 	}
 }
 
-@(private = "file")
+@(private)
 emit_direct_header :: proc(
 	need_header: bool,
 	header_emitted: ^bool,
@@ -611,7 +617,7 @@ format_projected_row :: proc(
 	return false, nil
 }
 
-@(private = "file")
+@(private)
 emit_projected_doc :: proc(
 	doc: ^tape.Document,
 	pr: ^query.Projection_Template,

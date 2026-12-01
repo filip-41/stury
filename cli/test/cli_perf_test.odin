@@ -451,3 +451,79 @@ cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), 160 * 1024)
+
+	// Build plain + quoted CSV fixtures with embedded newlines, doubled quotes, commas, UTF-8, and empty cells.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "id,qty,name,quote,note\n")
+	for i := 0; strings.builder_len(sb) < min_bytes || i < 600; i += 1 {
+		qty := 8200 + (i * 23) % 1800
+		switch i % 5 {
+		case 0:
+			fmt.sbprintf(&sb, "%d,%d,Ada Tanaka,\"to returns \"\"returns\"\" on\n pending billing, %d\",\"n%d, ok\"\n", i, qty, i, i)
+		case 1:
+			fmt.sbprintf(&sb, "%d,%d,Emre Müller,\"unnecessary_quote_%d\",ok\n", i, qty, i)
+		case 2:
+			fmt.sbprintf(&sb, "%d,%d,Zoë O'Neil,,n%d\n", i, qty, i)
+		case 3:
+			fmt.sbprintf(&sb, "%d,%d,Łukasz Nowak,\"\",\"quoted_empty_%d\"\n", i, qty, i)
+		case:
+			fmt.sbprintf(&sb, "%d,%d,Hana Ngu,plain text %d,ok\n", i, qty, i)
+		}
+	}
+	csv_doc := strings.to_string(sb)
+
+	Case :: struct {
+		args:     []string,
+		want_exp: string,
+	}
+	cases := [?]Case{
+		{{"--from", "csv", "--to", "csv", `{id,qty}`}, "route: projection_direct (hint=projection_direct, parallel=yes"},
+		{{"--from", "csv", "--to", "csv", `{id,quote}`}, "route: projection_direct (hint=projection_direct, parallel=yes"},
+		{{"--from", "csv", "--to", "csv", `select(.qty | tonumber >= 9000)`}, "route: conditional_whole (hint=conditional_whole, parallel=yes"},
+		{{"--from", "csv", "--to", "csv", `select(.qty | tonumber >= 999999)`}, "route: conditional_whole (hint=conditional_whole, parallel=yes"},
+		{{"--from", "csv", "-c", `.`}, "route: records_parallel (hint=none, parallel=yes"},
+		{{"--from", "csv", "-c", `select(.qty | tonumber >= 9500)`}, "route: conditional_whole (hint=conditional_whole, parallel=yes"},
+	}
+
+	for tc in cases {
+		a1 := make([dynamic]string, 0, len(tc.args) + 2)
+		defer delete(a1)
+		append(&a1, "--threads", "1")
+		append(&a1, ..tc.args)
+		r1 := invoke_str(a1[:], csv_doc)
+		defer run_out_destroy(&r1)
+		testing.expectf(t, r1.code == 0, "t=1 %v failed: %s", tc.args, r1.stderr)
+
+		a4 := make([dynamic]string, 0, len(tc.args) + 3)
+		defer delete(a4)
+		append(&a4, "--threads", "4", "--explain")
+		append(&a4, ..tc.args)
+		r4 := invoke_str(a4[:], csv_doc)
+		defer run_out_destroy(&r4)
+		testing.expectf(t, r4.code == 0, "t=4 %v failed: %s", tc.args, r4.stderr)
+		testing.expectf(t, r4.stdout == r1.stdout, "parity mismatch on %v", tc.args)
+		testing.expectf(t, strings.contains(r4.stderr, tc.want_exp), "explain for %v missing %q:\n%s", tc.args, tc.want_exp, r4.stderr)
+	}
+
+	// Malformed CSV (ragged width mid-file at a clean row boundary) must fail identically under 1T and 4T.
+	bad_sb := strings.builder_make()
+	defer strings.builder_destroy(&bad_sb)
+	strings.write_string(&bad_sb, csv_doc)
+	strings.write_string(&bad_sb, "bad_row_too_few_cols\n")
+	strings.write_string(&bad_sb, "999999,9500,Hana Ngu,plain tail,ok\n")
+	bad_csv := strings.to_string(bad_sb)
+
+	rb1 := invoke_str({"--threads", "1", "--from", "csv", "--to", "csv", `{id,qty}`}, bad_csv)
+	defer run_out_destroy(&rb1)
+	rb4 := invoke_str({"--threads", "4", "--from", "csv", "--to", "csv", `{id,qty}`}, bad_csv)
+	defer run_out_destroy(&rb4)
+	testing.expect(t, rb1.code != 0)
+	testing.expect_value(t, rb4.code, rb1.code)
+}

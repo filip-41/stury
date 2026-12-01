@@ -72,6 +72,16 @@ Direct_Output :: enum u8 {
 	Raw,
 }
 
+// Direct numeric comparison predicate for `.Conditional_Whole` over tabular text cells (`select(.col | tonumber <op> <num>)`).
+Numeric_Pred :: struct {
+	active:     bool,
+	field:      string,
+	op:         query.Compare_Op,
+	rhs_i64:    i64,
+	rhs_f64:    f64,
+	rhs_is_int: bool,
+}
+
 File_Input :: struct {
 	path:    string,
 	src:     []u8,
@@ -88,6 +98,8 @@ Exec_Options :: struct {
 	emit_spine_length:       Emit_Total_Proc,
 	pred_eval:               Pred_Doc_Proc,
 	pred_ctx:                rawptr,
+	direct_num_pred:         Numeric_Pred,
+	direct_tabular_cond:     bool,
 	spine_collect:           Spine_Collect_Proc,
 	spine_reduce:            Spine_Reduce_Proc,
 	on_bad_record:           Bad_Record_Proc,

@@ -64,7 +64,21 @@ fallback_non_direct_route :: proc(dec: ^engine.Decision, o: ^Options, cfg: ^Rend
 }
 
 @(private = "file")
-route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: engine.Spec, runner: ^tape.Runner, file_count, input_bytes: int) -> engine.Route_Options {
+can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, total_files: int) -> bool {
+	if !cfg.to_tabular || total_files > 1 || !can_direct_tabular(o, cfg, cfg.to_spec) || plan == nil || len(plan.serial_why) > 0 {
+		return false
+	}
+	if plan.hints.projection.shape != .None && !projection_direct_blocked(o, cfg, plan, total_files) {
+		return true
+	}
+	if e, ok := engine.entry_of_spec(sp); ok && e.family == .Dsv && plan.hints.conditional.active && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0 && !o.exit_status && !o.where_mode {
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, file_count, input_bytes, total_files: int) -> engine.Route_Options {
 	fe, ok := engine.entry_of_spec(sp)
 	return {
 		runner            = runner,
@@ -74,7 +88,7 @@ route_opts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: engi
 		file_count        = file_count,
 		input_bytes       = input_bytes,
 		allow_rerun_whole = true,
-		serial_eval_ctx   = cfg.one_doc || cfg.to_tabular || cfg.to_render != .None,
+		serial_eval_ctx   = cfg.one_doc || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
 	}
 }
 
@@ -94,7 +108,7 @@ decide_file_route :: proc(
 	total_files := 1,
 ) -> (dec: engine.Decision, eff_fr: engine.Framing) {
 	eff_fr = fr
-	ropts := route_opts_for(o, cfg, sp, runner, file_count, input_bytes)
+	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
 	direct_blocked := projection_direct_blocked(o, cfg, plan, total_files)
 	if e, ok := engine.entry_of_spec(sp); ok && (e.id == .Json || e.family == .Yaml) && eff_fr == .Single && !o.seq {
@@ -120,6 +134,9 @@ decide_file_route :: proc(
 direct_tab_nl_emit :: proc(d: rawptr, b: []u8) -> bool {
 	dt := (^Direct_Tab_Sink)(d)
 	if dt.suppress_next_hdr { dt.suppress_next_hdr = false; return true }
+	if len(b) > 0 && b[len(b) - 1] == '\n' {
+		return out_stream_bytes(dt.osink, b)
+	}
 	return out_stream_bytes_nl(dt.osink, b)
 }
 
@@ -241,12 +258,15 @@ make_exec_opts :: proc(
 			allocator            = sh.locked_alloc,
 		}
 	}
-	coalesce := !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
+	direct_tab_ok := cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
+	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
+	coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
 	sp_hint := &plan.hints.split if plan != nil else nil
 	has_count := sh.each_prog != nil && sp_hint != nil && sp_hint.kind == .Length && sp_hint.has_each
 	fast_each := sh.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
 	collect_compact := sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && !o.join && !o.raw0 && !o.sort_keys && !o.ascii && o.compact && !cfg.color && !o.seq && !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
 	need_idx := sh.need_record_index
+	fast_main := sh.fast_json if (sh.ident_main || sh.direct_num_pred.active || (plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None)) else .None
 	return {
 		eval                  = eval_jq_doc,
 		eval_ctx              = worker,
@@ -256,6 +276,8 @@ make_exec_opts :: proc(
 		emit_spine_length     = emit_jq_spine_length if has_count else nil,
 		pred_eval             = eval_jq_pred if sh.pred_prog != nil else nil,
 		pred_ctx              = sh if sh.pred_prog != nil else nil,
+		direct_num_pred       = sh.direct_num_pred,
+		direct_tabular_cond   = direct_tab_cond,
 		spine_collect         = eval_spine_collect if sh.tail_prog != nil else nil,
 		on_bad_record         = bad_cb if skip_active else nil,
 		bad_ctx               = bad_ctx,
@@ -266,10 +288,10 @@ make_exec_opts :: proc(
 		direct_out            = direct_out_of(o, o.to_spec),
 		direct_csv_header     = !o.dsv_out.no_header,
 		skip_bad              = skip_active,
-		fast_json             = sh.fast_json if sh.ident_main else .None,
+		fast_json             = fast_main,
 		fast_json_each        = fast_each,
 		coalesce_emit         = coalesce,
-		direct_append_nl      = !cfg.to_tabular,
+		direct_append_nl      = true,
 		spine_collect_compact = collect_compact,
 		eval_ctx_thread_safe  = true,
 		rerun_whole_on_taint  = true,
@@ -323,9 +345,12 @@ exec_query_on_bytes :: proc(
 	if dec.kind == .Projection_Direct && cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw) {
 		fallback_non_direct_route(&dec, o, cfg, plan, runner, len(b))
 	}
+	if dec.kind == .Conditional_Whole && dec.parallel && cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw) {
+		dec.parallel = false
+	}
 
 	decide_concat_fallback :: proc(o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, sp: engine.Spec, runner: ^tape.Runner, nbytes, total_files: int, worker: ^Query_Worker) -> engine.Decision {
-		d := engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, sp, runner, 1, nbytes))
+		d := engine.decide(plan, sp, .Concatenated, route_opts_for(o, cfg, plan, sp, runner, 1, nbytes, total_files))
 		if d.kind == .Projection_Direct && (projection_direct_blocked(o, cfg, plan, total_files) || (cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw))) {
 			fallback_non_direct_route(&d, o, cfg, plan, runner, nbytes)
 		}
@@ -346,7 +371,7 @@ exec_query_on_bytes :: proc(
 		}
 	}
 
-	use_direct := dec.kind == .Projection_Direct
+	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && dec.parallel && can_direct_tabular_route(o, cfg, plan, sp, total_files))
 	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !engine.dsv_writer_headed(worker.tw) {
 		_ = finish_tab_writer(worker.tw, worker.tw_alloc, osink, stderr_w, alloc)
 		worker.tw, worker.tw_alloc = nil, {}

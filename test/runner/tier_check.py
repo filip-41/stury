@@ -27,7 +27,7 @@ TIER_ROOTS = (
     re.compile(r"xml::span_v3:"),
     re.compile(r"html::(?:\[[^\]]+\]::)?stop_at_v3(?::|$)"),
     re.compile(r"yaml::(classify_block|breaks_and_colons)_v3:"),
-    re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas)_v3(?::|$)"),
+    re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas|dsv_scan_csv_seam)_v3(?::|$)"),
 )
 BEYOND_V2 = re.compile(
     r"v\w+|(andn|bextr|blsi|blsmsk|blsr|bzhi|lzcnt|movbe|mulx|pdep|pext|rorx|sarx|shlx|shrx)[wlq]?|pclmul\w*"

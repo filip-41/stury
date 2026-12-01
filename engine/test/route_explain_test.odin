@@ -503,7 +503,12 @@ route_projection_direct_parallel_and_length_each :: proc(t: ^testing.T) {
 
 		d_csv := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = 1 << 20})
 		testing.expect_value(t, d_csv.kind, engine.Route_Kind.Projection_Direct)
-		testing.expect(t, !d_csv.parallel)
+		testing.expect(t, d_csv.parallel)
+		testing.expect(t, .Parallel_Worker_Pool in d_csv.whys)
+
+		d_csv_ser := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = 1 << 20, serial_eval_ctx = true})
+		testing.expect_value(t, d_csv_ser.kind, engine.Route_Kind.Projection_Direct)
+		testing.expect(t, !d_csv_ser.parallel)
 	}
 
 	{

@@ -390,9 +390,15 @@ exec_records :: proc(
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
-	if can_eval_par && dec.entry.family == .Json && (tf == .Lines || tf == .Seq) && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
-			return cres
+	if can_eval_par && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+			if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
+				return cres
+			}
+		} else if dec.entry.family == .Dsv && tf == .Lines {
+			if cres, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
+				return cres
+			}
 		}
 	}
 

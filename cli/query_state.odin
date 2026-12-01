@@ -3,7 +3,9 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:math"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -90,6 +92,7 @@ Shared_Query_State :: struct {
 	used_globals:      []bool,
 	ident_main:        bool,
 	fast_json:         engine.Fast_Json_Mode,
+	direct_num_pred:   engine.Numeric_Pred,
 	compact_cfg:       Render_Config,
 	env_entries:       []string,
 	vars:              []Preloaded_Var,
@@ -202,6 +205,99 @@ Query_Worker :: struct {
 	alloc:        runtime.Allocator,
 }
 
+@(private = "file")
+parse_select_tonumber_pred :: proc(o: ^Options, plan: ^query.Plan) -> engine.Numeric_Pred {
+	if o == nil || o.from_file || o.exit_status || o.where_mode || plan == nil || len(plan.serial_why) > 0 {
+		return {}
+	}
+	cw := &plan.hints.conditional
+	if !cw.active || cw.cmp.op != .None || len(cw.pred_demand.paths) != 1 || len(cw.pred_demand.paths[0].steps) != 1 {
+		return {}
+	}
+	field_name, is_name := cw.pred_demand.paths[0].steps[0].(tape.Name)
+	if !is_name || len(field_name) == 0 {
+		return {}
+	}
+	ft, has_f := o.filter.?
+	if !has_f {
+		return {}
+	}
+	s := strings.trim_space(ft)
+	if !strings.has_prefix(s, "select") {
+		return {}
+	}
+	s = strings.trim_space(s[len("select"):])
+	if len(s) < 2 || s[0] != '(' || s[len(s) - 1] != ')' {
+		return {}
+	}
+	inner := strings.trim_space(s[1 : len(s) - 1])
+	wrapped := false
+	if len(inner) > 0 && inner[0] == '(' {
+		wrapped = true
+		inner = strings.trim_space(inner[1:])
+	}
+	if len(inner) == 0 || inner[0] != '.' {
+		return {}
+	}
+	inner = inner[1:]
+	if !strings.has_prefix(inner, string(field_name)) {
+		return {}
+	}
+	rest := inner[len(field_name):]
+	// Ensure field identifier ends here (not a prefix of a longer identifier).
+	if len(rest) > 0 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= '0' && rest[0] <= '9') || rest[0] == '_') {
+		return {}
+	}
+	rest = strings.trim_space(rest)
+	if len(rest) == 0 || rest[0] != '|' {
+		return {}
+	}
+	rest = strings.trim_space(rest[1:])
+	if !strings.has_prefix(rest, "tonumber") {
+		return {}
+	}
+	rest = rest[len("tonumber"):]
+	if len(rest) > 0 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= '0' && rest[0] <= '9') || rest[0] == '_') {
+		return {}
+	}
+	rest = strings.trim_space(rest)
+	if wrapped {
+		if len(rest) == 0 || rest[0] != ')' {
+			return {}
+		}
+		rest = strings.trim_space(rest[1:])
+	}
+	op := query.Compare_Op.None
+	switch {
+	case strings.has_prefix(rest, ">="): op = .Ge; rest = rest[2:]
+	case strings.has_prefix(rest, "<="): op = .Le; rest = rest[2:]
+	case strings.has_prefix(rest, "=="): op = .Eq; rest = rest[2:]
+	case strings.has_prefix(rest, "!="): op = .Ne; rest = rest[2:]
+	case strings.has_prefix(rest, ">"):  op = .Gt; rest = rest[1:]
+	case strings.has_prefix(rest, "<"):  op = .Lt; rest = rest[1:]
+	case: return {}
+	}
+	num_s := strings.trim_space(rest)
+	if len(num_s) == 0 {
+		return {}
+	}
+	// Reject non-numeric trailing characters or hex/underscore literals.
+	for c in transmute([]u8)num_s {
+		if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+			return {}
+		}
+	}
+	if !strings.contains_any(num_s, ".eE+") {
+		if iv, ok_i := strconv.parse_i64_of_base(num_s, 10); ok_i {
+			return {active = true, field = string(field_name), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true}
+		}
+	}
+	if fv, ok_f := strconv.parse_f64(num_s); ok_f && !math.is_nan(fv) && !math.is_inf(fv, 0) {
+		return {active = true, field = string(field_name), op = op, rhs_f64 = fv, rhs_is_int = false}
+	}
+	return {}
+}
+
 @(private)
 parse_json_for_jq :: proc(_: rawptr, src: []u8, budget: tape.Budget, alloc: runtime.Allocator) -> (tape.Document, tape.Error) {
 	return engine.build(src, engine.spec_of_id(.Json), {budget = budget}, alloc)
@@ -291,6 +387,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	}
 	if plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None && plan.pred_body != nil {
 		sh.pred_prog = clone_body(prog, plan.pred_body, alloc)
+		sh.direct_num_pred = parse_select_tonumber_pred(o, &plan.contract)
 	}
 	if len(sh.used_globals) == 0 || sh.used_globals[0] {
 		if ev, ev_err := os.environ(alloc); ev_err == nil { sh.env_entries = ev }

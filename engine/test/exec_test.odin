@@ -1829,3 +1829,180 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), 160 * 1024)
+
+	// Build a large CSV with quotes, doubled quotes, commas, embedded newlines, UTF-8, empty and quoted-empty cells.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "id,qty,tag,quote,note\n")
+	n_rows := 0
+	for strings.builder_len(sb) < min_bytes || n_rows < 600 {
+		qty := 8000 + (n_rows * 17) % 2000
+		tag := "hot" if n_rows % 7 == 0 else "cold"
+		switch n_rows % 6 {
+		case 0:
+			fmt.sbprintf(&sb, "%d,%d,%s,\"line one \"\"quoted\"\"\nline two, Müller\",plain_%d\n", n_rows, qty, tag, n_rows)
+		case 1:
+			fmt.sbprintf(&sb, "%d,%d,%s,\"plain_unnecessary\",Zürich_%d\n", n_rows, qty, tag, n_rows)
+		case 2:
+			fmt.sbprintf(&sb, "%d,%d,%s,,\"has,comma_%d\"\n", n_rows, qty, tag, n_rows)
+		case 3:
+			fmt.sbprintf(&sb, "%d,%d,%s,\"\",empty_quoted_%d\n", n_rows, qty, tag, n_rows)
+		case 4:
+			fmt.sbprintf(&sb, "%d,%d,%s,\"with \\\\ backslash and\ttab\",n_%d\n", n_rows, qty, tag, n_rows)
+		case:
+			fmt.sbprintf(&sb, "%d,%d,%s,simple text row %d,ok\n", n_rows, qty, tag, n_rows)
+		}
+		n_rows += 1
+	}
+	csv_bytes := transmute([]u8)strings.to_string(sb)
+
+	Byte_Sink :: struct {
+		buf: [dynamic]u8,
+	}
+	byte_emit :: proc(ctx: rawptr, b: []u8) -> bool {
+		s := (^Byte_Sink)(ctx)
+		append(&s.buf, ..b)
+		return true
+	}
+
+	// 1. Parallel `Projection_Direct` CSV -> CSV (`{id, quote}`) == serial.
+	{
+		prog, errs := jq.compile(`{id, quote}`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		dec_s := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
+		dec_p := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(csv_bytes)})
+		testing.expect_value(t, dec_p.kind, engine.Route_Kind.Projection_Direct)
+		testing.expect(t, dec_p.parallel)
+
+		out_s, out_p: Byte_Sink
+		defer { delete(out_s.buf); delete(out_p.buf) }
+
+		rs := engine.execute(&plan.contract, &dec_s, csv_bytes, {
+			direct_out        = .Csv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			coalesce_emit     = true,
+			emit              = {fn = byte_emit, data = &out_s},
+		})
+		rp := engine.execute(&plan.contract, &dec_p, csv_bytes, {
+			runner            = runner,
+			direct_out        = .Csv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			coalesce_emit     = true,
+			emit              = {fn = byte_emit, data = &out_p},
+		})
+		testing.expect_value(t, rs.err, engine.Exec_Error.None)
+		testing.expect_value(t, rp.err, engine.Exec_Error.None)
+		testing.expect_value(t, rp.records, u64(n_rows))
+		testing.expect_value(t, string(out_p.buf[:]), string(out_s.buf[:]))
+	}
+
+	// 2. Parallel `Records_Parallel` fast JSON (`.`) == serial jq eval.
+	{
+		prog, errs := jq.compile(`.`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		st: Jq_Eval_State
+		eval_state_init(&st, prog)
+		defer eval_state_destroy(&st)
+
+		dec_s := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
+		dec_p := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(csv_bytes)})
+		testing.expect_value(t, dec_p.kind, engine.Route_Kind.Records_Parallel)
+		testing.expect(t, dec_p.parallel)
+
+		lb_s := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_s)
+		out_p: Byte_Sink
+		defer delete(out_p.buf)
+
+		rs := engine.execute(&plan.contract, &dec_s, csv_bytes, {
+			eval     = jq_doc_eval,
+			eval_ctx = &st,
+			emit     = {fn = lines_emit, data = &lb_s},
+		})
+		rp := engine.execute(&plan.contract, &dec_p, csv_bytes, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &st,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			emit          = {fn = byte_emit, data = &out_p},
+		})
+		testing.expect_value(t, rs.err, engine.Exec_Error.None)
+		testing.expect_value(t, rp.err, engine.Exec_Error.None)
+		testing.expect_value(t, rp.records, u64(n_rows))
+		testing.expect_value(t, len(lb_s.lines), n_rows)
+
+		expected := strings.builder_make()
+		defer strings.builder_destroy(&expected)
+		for line in lb_s.lines {
+			strings.write_string(&expected, line)
+			strings.write_byte(&expected, '\n')
+		}
+		testing.expect_value(t, string(out_p.buf[:]), strings.to_string(expected))
+	}
+
+	// 3. Parallel `Conditional_Whole` CSV -> CSV with numeric `tonumber` predicate and 0-match threshold.
+	{
+		prog, errs := jq.compile(`select(.qty | tonumber >= 9500)`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		dec_p := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(csv_bytes)})
+		testing.expect_value(t, dec_p.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect(t, dec_p.parallel)
+
+		out_hit, out_zero: Byte_Sink
+		defer { delete(out_hit.buf); delete(out_zero.buf) }
+
+		r_hit := engine.execute(&plan.contract, &dec_p, csv_bytes, {
+			runner              = runner,
+			direct_out          = .Csv,
+			direct_csv_header   = true,
+			direct_append_nl    = true,
+			direct_tabular_cond = true,
+			coalesce_emit       = true,
+			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
+			emit                = {fn = byte_emit, data = &out_hit},
+		})
+		testing.expect_value(t, r_hit.err, engine.Exec_Error.None)
+		testing.expect_value(t, r_hit.records, u64(n_rows))
+		testing.expect(t, strings.has_prefix(string(out_hit.buf[:]), "id,qty,tag,quote,note\n"))
+
+		r_zero := engine.execute(&plan.contract, &dec_p, csv_bytes, {
+			runner              = runner,
+			direct_out          = .Csv,
+			direct_csv_header   = true,
+			direct_append_nl    = true,
+			direct_tabular_cond = true,
+			coalesce_emit       = true,
+			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 999999, rhs_f64 = 999999, rhs_is_int = true},
+			emit                = {fn = byte_emit, data = &out_zero},
+		})
+		testing.expect_value(t, r_zero.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(out_zero.buf), 0)
+	}
+}
