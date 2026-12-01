@@ -498,7 +498,7 @@ fo_put_str_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -> i
 	return n + 2
 }
 
-fo_put_str_sync :: #force_no_inline proc(w: ^Fast_Out, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+fo_put_str_sync :: #force_no_inline proc(w: ^Fast_Out, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	w.cursor = int(intrinsics.ptr_sub(p, buf))
 	need := len(s) + 2 + slop
 	if len(w.data) - w.cursor < need {
@@ -589,7 +589,7 @@ fo_member_key :: #force_inline proc(w: ^Fast_Out, pv: struct{}, buf, p, limit: [
 		q = q[wrote:]
 	} else {
 		ok: bool
-		b, q, lim, ok = fo_put_str_sync(w, b, q, name, DIRECT_SLOP)
+		b, q, lim, ok = fo_put_str_sync(w, b, q, lim, name, DIRECT_SLOP)
 		if !ok {
 			return b, q, lim, false
 		}

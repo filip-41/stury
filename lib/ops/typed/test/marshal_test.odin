@@ -312,7 +312,7 @@ mock_put_str_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) ->
 }
 
 @(private = "file")
-mock_put_str_sync :: #force_no_inline proc(w: ^Mock_Out, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+mock_put_str_sync :: #force_no_inline proc(w: ^Mock_Out, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	w.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.put_byte(&w.out, '"')
 	write.put(&w.out, transmute([]u8)s)
@@ -400,7 +400,7 @@ mock_member_key :: #force_inline proc(w: ^Mock_Out, pv: struct{}, buf, p, limit:
 	_ = member_id
 	b, q, lim, _ := mock_key_lead(w, buf, p, limit, aux, 0)
 	ok: bool
-	b, q, lim, ok = mock_put_str_sync(w, b, q, name, MOCK_SLOP)
+	b, q, lim, ok = mock_put_str_sync(w, b, q, lim, name, MOCK_SLOP)
 	if !ok {
 		return b, q, lim, false
 	}
