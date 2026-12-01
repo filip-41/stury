@@ -228,10 +228,11 @@ records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: [
 	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
 }
 
-// Fast path for whole-root `.Concatenated` `records_scan` without memory budget: walks directly into `rb`
-// through `build.Builder` with one reused `Walk` and level stack, avoiding `Scanner` and `lent` node copies.
+// Fast path for whole-root `.Concatenated` `records_scan` without memory budget: keeps `stack`, `Walk`, and `Builder`
+// alive across the batch, writes nodes directly into the unused tail of `rb.chunk`, and shares one immutable `Partial`
+// block across the batch.
 @(private)
-records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record_Block, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false) -> (n: int) {
+records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record_Block, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false) -> (n: int) #no_bounds_check {
 	if refused := tape.options_refused(&FORMATS[S], r.opts); refused != nil {
 		r.err, r.at = refused, .Done
 		return 0
@@ -246,100 +247,193 @@ records_scan_whole_concat :: #force_no_inline proc(r: ^Records, rb: ^tape.Record
 	if r.at == .Done || limit_out == 0 {
 		return 0
 	}
-	scratch := r.opts.scratch if r.opts.scratch.procedure != nil else block
-	dups := r.opts.dups if r.opts.dups != .Default else FORMATS[S].dups
-	max_depth := tape.read_depth(r.opts)
+	scratch := r.opts.scratch if r.opts.scratch.procedure != nil else caller
+	chunks := [1]tape.Record_Chunk{{lo = r.pos, hi = u64(len(r.src)), limit = limit_out}}
+	records_scan_whole_chunks(r.src, r.opts, r.max_bytes, rb, block, owner, scratch, chunks[:], nil, out, docs, S)
+	c := chunks[0]
+	r.index += u64(c.done)
+	r.pos = c.end_pos
+	r.err = c.fatal
+	if r.err != nil || r.pos >= u64(len(r.src)) {
+		r.at = .Done
+	} else {
+		r.at = .After
+	}
+	return c.done
+}
+
+// Walks one or more `.Concatenated` chunks (claiming dynamically via `cursor` when non-nil) into `out`/`docs`, keeping
+// `stack`, `frames`, `counts_buf`, `Builder`, `Walk`, and `shared_partial` alive across all chunks processed by this thread.
+@(private)
+records_scan_whole_chunks :: #force_no_inline proc(
+	src: []u8, opts: Options, max_bytes: u64,
+	rb: ^tape.Record_Block, block, owner, scratch: runtime.Allocator,
+	chunks: []tape.Record_Chunk, cursor: ^uint,
+	out: []tape.Record, docs: []tape.Document, $S: Spec,
+) #no_bounds_check {
+	counts_cover :: build.LINES_COUNTS_STACK * int(tape.MAX_CHILDREN)
+	dups := tape.read_dups(&FORMATS[S], opts.dups)
+	max_depth := tape.read_depth(opts)
 	walk_limit := min(max_depth, MAX_LEVELS)
 
 	stack: [WALK_LEVELS]Level(S) = ---
-	frames: [1024]u64 = ---
-	counts_buf: [64]tape.Child_Count = ---
+	frames: [build.LINES_FRAME_DEPTH]u64 = ---
+	counts_buf: [build.LINES_COUNTS_STACK]tape.Child_Count = ---
 	#assert(align_of(build.Builder) <= align_of(u64))
 	b_raw: [size_of(build.Builder) / size_of(u64)]u64 = ---
 	b := (^build.Builder)(&b_raw)
+	build.lines_builder_init(b, src, &FORMATS[S], frames[:], counts_buf[:], block, scratch)
+	defer build.lines_builder_cleanup(b)
 
 	w: Walk(S, build.Builder, false, build.BUILDER_CAPS)
-	walk_init(&w, r.src, b, raw_data(stack[:]), walk_limit, WALK_LEVELS, r.opts)
-	w.allocator = block
+	walk_init(&w, src, b, raw_data(stack[:]), walk_limit, WALK_LEVELS, opts)
+	w.allocator = scratch
+	w.ctx = &b.ctx
+	base_depth := min(w.limit, WALK_LEVELS)
+	shared_partial: ^tape.Partial
 
-	src_n := u64(len(r.src))
-	pos := r.pos
-	max_bytes := r.max_bytes
-	for n < limit_out {
-		if pos >= src_n {
-			r.pos, r.at = pos, .Done
-			return n
+	next_k := 0
+	for {
+		k := int(intrinsics.atomic_add(cursor, 1)) if cursor != nil else next_k
+		next_k += 1
+		if k >= len(chunks) {
+			return
 		}
-		most := tape.node_most(node_bound(r.src[pos:], min(max_depth, src_n - pos)), r.opts)
-		build.builder_start(b, r.src, &FORMATS[S], 32, most, frames[:], block, counts_buf = counts_buf[:], scratch = scratch)
-		if intrinsics.expect(b.err != nil, false) {
-			r.err, r.pos, r.at = b.err, pos, .Done
-			return n
+		chunk := &chunks[k]
+		if chunk.limit == 0 {
+			chunk.end_pos = chunk.lo
+			continue
 		}
-		regs := build.builder_regs(b)
-		w.ctx = &b.ctx
-		w.rooms = uintptr(b.end)
-		w.depth = hook.held_depth(b, &regs, min(w.limit, WALK_LEVELS))
-		w.tolerated = false
-
-		res := run(&w, pos, 0, 0, &regs, build.builder_hook)
-		if intrinsics.expect(w.owned, false) {
-			hook.levels_free(&w)
-			w.stack, w.room, w.owned = raw_data(stack[:]), WALK_LEVELS, false
-		}
-		end := res
-		tolerated := w.tolerated
-		if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {
-			none: hook.No_Hooks
-			none_regs: hook.Regs
-			end2, took2, _ := walk_item(r.src, pos, S, false, r.opts, max_depth, 0, &none, &none_regs, block, &b.ctx, hook.no_hook)
-			end = end2
-			tolerated ||= took2
-		}
-		if intrinsics.expect(u8(end) != 0, false) {
-			_, _ = build.builder_end(b, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
-			_, r.err, _ = hook.walk_error(end, &RULES)
-			r.pos, r.at = pos, .Done
-			return n
-		}
-		hi := u64(end) >> 16
-		if intrinsics.expect(max_bytes != 0 && hi - pos > max_bytes, false) {
-			_, _ = build.builder_end(b, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
-			r.err = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
-			r.pos, r.at = pos, .Done
-			return n
-		}
-		root_close, werr, _ := hook.walk_error(res, &RULES)
-		doc, e := build.builder_end(b, regs, root_close, werr)
-		if intrinsics.expect(e == nil, true) {
-			if rb.last >= 0 && rb.chunk != nil && uintptr(raw_data(doc.nodes)) == uintptr(raw_data(rb.chunk)) + uintptr(rb.last) {
-				rb.used = rb.last + len(doc.nodes) * size_of(tape.Node)
+		src_chunk := src[:chunk.hi]
+		b.doc.src = src_chunk
+		w.src = src_chunk
+		c_out := out[chunk.offset:][:chunk.limit]
+		c_docs := docs[chunk.offset:][:chunk.limit]
+		pos := chunk.lo
+		src_end := chunk.hi
+		n := 0
+		fatal: tape.Error
+		for n < chunk.limit {
+			if pos >= src_end {
+				break
 			}
-			x, perr := tape.partial_block(1, 1, 0, 0, 0, dups, block)
-			if intrinsics.expect(perr != nil, false) {
-				tape.destroy(&doc)
-				e = perr
-			} else {
-				x.answers[0] = {tape.ROOT, .Found}
-				x.starts[1] = 1
-				doc.partial = x
-				if tolerated {
-					doc.flags += {.Tolerated}
+			if intrinsics.expect(shared_partial == nil, false) {
+				perr: runtime.Allocator_Error
+				shared_partial, perr = tape.partial_block(1, 1, 0, 0, 0, dups, block)
+				if perr != nil {
+					fatal = perr
+					break
 				}
-				doc.allocator = owner
+				shared_partial.answers[0] = {tape.ROOT, .Found}
+				shared_partial.starts[1] = 1
 			}
-		} else {
-			doc = {}
+			most := tape.node_most(node_bound(src_chunk[pos:src_end], min(max_depth, src_end - pos)), opts)
+			want_min := clamp(most, 1, 64)
+			aligned_off := 0
+			aligned_ptr := uintptr(0)
+			inplace := false
+			if rb.chunk != nil {
+				base_ptr := uintptr(raw_data(rb.chunk))
+				mask := uintptr(align_of(tape.Node) - 1)
+				aligned_ptr = (base_ptr + uintptr(rb.used) + mask) &~ mask
+				aligned_off = int(aligned_ptr - base_ptr)
+				avail := (len(rb.chunk) - aligned_off) / size_of(tape.Node) if aligned_off <= len(rb.chunk) else 0
+				if intrinsics.expect(avail >= want_min, true) {
+					room_nodes := min(avail, most, counts_cover)
+					rb.last = aligned_off
+					rb.used = aligned_off + room_nodes * size_of(tape.Node)
+					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
+					b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
+					b.most = u32(most)
+					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
+					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
+					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
+					inplace = true
+				}
+			}
+			if intrinsics.expect(!inplace, false) {
+				raw, aerr := runtime.mem_alloc_non_zeroed(want_min * size_of(tape.Node), align_of(tape.Node), block)
+				if aerr != nil || len(raw) < want_min * size_of(tape.Node) {
+					fatal = aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
+					break
+				}
+				if raw_data(raw) == raw_data(rb.chunk) {
+					avail := len(rb.chunk) / size_of(tape.Node)
+					room_nodes := min(avail, most, counts_cover)
+					aligned_off = 0
+					aligned_ptr = uintptr(raw_data(rb.chunk))
+					rb.last = 0
+					rb.used = room_nodes * size_of(tape.Node)
+					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
+					b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
+					b.most = u32(most)
+					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
+					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
+					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
+					inplace = true
+				} else {
+					aligned_ptr = uintptr(raw_data(raw))
+					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:want_min]
+					b.end = u64(aligned_ptr) + u64(want_min * size_of(tape.Node))
+					b.most = u32(most)
+					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
+					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
+					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
+				}
+			}
+			regs := build.builder_regs(b)
+			w.rooms = uintptr(b.end)
+			w.depth = base_depth
+			w.tolerated = false
+
+			res := run(&w, pos, 0, 0, &regs, build.builder_hook)
+			if intrinsics.expect(w.owned, false) {
+				hook.levels_free(&w)
+				w.stack, w.room, w.owned = raw_data(stack[:]), WALK_LEVELS, false
+			}
+			end := res
+			tolerated := w.tolerated
+			if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {
+				none: hook.No_Hooks
+				none_regs: hook.Regs
+				end2, took2, _ := walk_item(src_chunk, pos, S, false, opts, max_depth, 0, &none, &none_regs, scratch, &b.ctx, hook.no_hook)
+				end = end2
+				tolerated ||= took2
+			}
+			stayed_inplace := inplace && uintptr(raw_data(b.doc.nodes)) == aligned_ptr
+			if intrinsics.expect(u8(end) != 0, false) {
+				if stayed_inplace {
+					rb.used = aligned_off
+				}
+				_, _ = build.lines_builder_finish(b, rb, regs, 0, runtime.Allocator_Error.Out_Of_Memory, aligned_off, false, shared_partial, false, owner, frames[:], counts_buf[:])
+				_, fatal, _ = hook.walk_error(end, &RULES)
+				break
+			}
+			hi := u64(end) >> 16
+			if intrinsics.expect(max_bytes != 0 && hi - pos > max_bytes, false) {
+				if stayed_inplace {
+					rb.used = aligned_off
+				}
+				_, _ = build.lines_builder_finish(b, rb, regs, 0, runtime.Allocator_Error.Out_Of_Memory, aligned_off, false, shared_partial, false, owner, frames[:], counts_buf[:])
+				fatal = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+				break
+			}
+			root_close, werr, _ := hook.walk_error(res, &RULES)
+			doc, e := build.lines_builder_finish(b, rb, regs, root_close, werr, aligned_off, stayed_inplace, shared_partial, tolerated, owner, frames[:], counts_buf[:])
+			if intrinsics.expect(!stayed_inplace && e == nil, false) {
+				if rb.last >= 0 && rb.chunk != nil && uintptr(raw_data(doc.nodes)) == uintptr(raw_data(rb.chunk)) + uintptr(rb.last) {
+					rb.used = rb.last + len(doc.nodes) * size_of(tape.Node)
+				}
+			} else if intrinsics.expect(e != nil && stayed_inplace, false) {
+				rb.used = aligned_off
+			}
+			c_out[n] = {lo = pos, hi = hi, err = e}
+			c_docs[n] = doc
+			n += 1
+			pos = hi
 		}
-		out[n] = {lo = pos, hi = hi, err = e}
-		docs[n] = doc
-		n += 1
-		pos = hi
-		r.index += 1
+		chunk.done, chunk.end_pos, chunk.fatal = n, pos, fatal
 	}
-	r.pos = pos
-	r.at = .After
-	return n
 }
 
 @(private)

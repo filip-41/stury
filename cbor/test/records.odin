@@ -421,3 +421,135 @@ concat_records_parallel_agree :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Parallel `.Concatenated` records over payloads containing decoy container headers (`0x99`/`0x9a`/`0x9f`/`0x87`/`0xbf`)
+// inside float64/u32/u16 values, trailing same-lead nested maps, and heterogeneous top-level items match serial exactly.
+@(test)
+concat_records_parallel_decoys_and_nested_agree :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	pool: host.Pool
+	if perr := host.pool_init(&pool, 6); perr != nil {
+		testing.expectf(t, false, "pool_init failed: %v", perr)
+		return
+	}
+	defer host.pool_destroy(&pool)
+
+	// 1. Homogeneous `0xa4` maps with decoy `0x99`/`0x9a`/`0x9f`/`0x87`/`0xbf` bytes inside u16, u32, and float64 payloads.
+	decoy_seq := make([dynamic]u8, 0, 280 * 1024, context.temp_allocator)
+	decoy_floats := [4][8]u8{
+		{0x40, 0x71, 0x99, 0xff, 0xff, 0x74, 0xbc, 0x6a}, // embedded 0x99 0xffff (huge 2-byte array)
+		{0x40, 0x9a, 0x00, 0x10, 0x00, 0x00, 0x01, 0x02}, // embedded 0x9a (4-byte array)
+		{0x40, 0x9f, 0xbf, 0x87, 0x8c, 0x98, 0xfe, 0x01}, // embedded 0x9f/0xbf/0x87/0x98
+		{0x40, 0xb9, 0x7f, 0xff, 0x9b, 0x00, 0x00, 0x01}, // embedded 0xb9 (huge 2-byte map)
+	}
+	for i in 0 ..< 4200 {
+		append(&decoy_seq, 0xa4)
+		append(&decoy_seq, 0x62, 'i', 'd', 0x68, 'r', 'e', 'q', '-', '0' + u8(i % 10), 'x', 'y', 'z')
+		append(&decoy_seq, 0x66, 's', 't', 'a', 't', 'u', 's', 0x19, 0x01, 0x87)
+		append(&decoy_seq, 0x65, 'b', 'y', 't', 'e', 's', 0x1a, 0x00, 0x99, 0xff, 0x23)
+		f := decoy_floats[i & 3]
+		append(&decoy_seq, 0x63, 'l', 'a', 't', 0xfb, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
+	}
+
+	// 2. Trailing inner map with the exact same `0xa3` lead byte as its enclosing top-level map.
+	nested_same_lead := make([dynamic]u8, 0, 260 * 1024, context.temp_allocator)
+	for i in 0 ..< 4500 {
+		append(&nested_same_lead, 0xa3)
+		append(&nested_same_lead, 0x62, 'i', 'd', 0x65, 'r', '0' + u8(i % 10), 'a', 'b', 'c')
+		append(&nested_same_lead, 0x61, 'n', 0x19, 0x01, 0x99)
+		append(&nested_same_lead, 0x64, 't', 'a', 'i', 'l', 0xa3, 0x61, 'x', 0x01, 0x61, 'y', 0x02, 0x61, 'z', u8(i % 24))
+	}
+
+	// 3. Heterogeneous sequence mixing varying map sizes, arrays, tags, and scalars.
+	hetero := make([dynamic]u8, 0, 260 * 1024, context.temp_allocator)
+	for i in 0 ..< 5500 {
+		switch i % 4 {
+		case 0:
+			append(&hetero, 0xa2, 0x62, 'i', 'd', u8(i % 24), 0x61, 'f', 0xfb, 0x40, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a)
+		case 1:
+			append(&hetero, 0x83, 0x01, 0x64, 'a', 'b', 'c', 'd', 0x19, 0x01, 0x87)
+		case 2:
+			append(&hetero, 0xc1, 0x1a, 0x65, 0x99, 0xbf, 0x10)
+		case 3:
+			append(&hetero, 0xa5, 0x61, 'a', 0x01, 0x61, 'b', 0x02, 0x61, 'c', 0x03, 0x61, 'd', 0x04, 0x62, 'i', 'd', 0x63, 'k', 'e', 'y')
+		}
+	}
+
+	dem_whole, derr1 := cbor.demand_of([][]tape.Step{{}})
+	testing.expect_value(t, derr1, nil)
+	defer cbor.destroy(&dem_whole)
+
+	p_id := [1]tape.Step{tape.Name("id")}
+	dem_id, derr2 := cbor.demand_of([][]tape.Step{p_id[:]})
+	testing.expect_value(t, derr2, nil)
+	defer cbor.destroy(&dem_id)
+
+	for src, case_i in ([][]u8{decoy_seq[:], nested_same_lead[:], hetero[:]}) {
+		// Validate parity
+		rs := cbor.records_open(src, .Concatenated, .Cbor)
+		defer tape.destroy_records(&rs)
+		rp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
+		defer tape.destroy_records(&rp)
+		out_s, out_p: [64]tape.Record
+		ns := cbor.records_validate(&rs, out_s[:])
+		np := cbor.records_validate(&rp, out_p[:])
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err && rs.at == rp.at,
+			"case %d validate: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+			case_i, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err)
+
+		// Find parity
+		{
+			fs := cbor.records_open(src, .Concatenated, .Cbor)
+			defer tape.destroy_records(&fs)
+			fp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
+			defer tape.destroy_records(&fp)
+			ro_s, ro_p: [512]tape.Record
+			an_s, an_p: [512]tape.Span_Answer
+			for {
+				fns := cbor.records_find(&fs, p_id[:], ro_s[:], an_s[:])
+				fnp := cbor.records_find(&fp, p_id[:], ro_p[:], an_p[:])
+				testing.expectf(t, fns == fnp && fs.index == fp.index && fs.pos == fp.pos && fs.err == fp.err,
+					"case %d find: serial=(%d idx=%d pos=%d) par=(%d idx=%d pos=%d)",
+					case_i, fns, fs.index, fs.pos, fnp, fp.index, fp.pos)
+				if fns != fnp {
+					break
+				}
+				for i in 0 ..< fns {
+					testing.expectf(t, ro_s[i] == ro_p[i] && an_s[i] == an_p[i], "case %d find[%d] mismatch", case_i, i)
+				}
+				if fns < len(ro_s) {
+					break
+				}
+			}
+		}
+
+		// Scan parity (whole-root & field)
+		for dem in ([2]^tape.Demand{&dem_whole, &dem_id}) {
+			ss := cbor.records_open(src, .Concatenated, .Cbor)
+			defer tape.destroy_records(&ss)
+			sp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
+			defer tape.destroy_records(&sp)
+			ro_s, ro_p: [512]tape.Record
+			dc_s, dc_p: [512]tape.Document
+			for {
+				sns := cbor.records_scan(&ss, dem, ro_s[:], dc_s[:])
+				snp := cbor.records_scan(&sp, dem, ro_p[:], dc_p[:])
+				testing.expectf(t, sns == snp && ss.index == sp.index && ss.pos == sp.pos && ss.err == sp.err,
+					"case %d scan: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+					case_i, sns, ss.index, ss.pos, ss.err, snp, sp.index, sp.pos, sp.err)
+				if sns != snp {
+					break
+				}
+				for i in 0 ..< sns {
+					testing.expectf(t, ro_s[i] == ro_p[i] && len(dc_s[i].nodes) == len(dc_p[i].nodes) && dc_s[i].root_close == dc_p[i].root_close,
+						"case %d scan[%d] mismatch", case_i, i)
+				}
+				if sns < len(ro_s) {
+					break
+				}
+			}
+		}
+	}
+}
