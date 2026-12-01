@@ -211,6 +211,14 @@ overlay_same_base_ref :: proc "contextless" (ov: ^edit.Overlay, v: Value) -> (ba
 	if v.kind == .Node && &(^Doc_Block)(v.p).doc == ov.base {
 		return tape.Node_Index(v.n), nil, true
 	}
+	if (v.kind == .String || v.kind == .Bytes) && v.held {
+		sb := (^Str_Block)(block_of(v))
+		if sb != nil && sb.flags & BLOCK_HAS_DOC != 0 {
+			if d := str_doc_slot(sb)^; d != nil && &d.doc == ov.base {
+				return tape.Node_Index(sb.node), nil, true
+			}
+		}
+	}
 	if v.kind == .Overlay {
 		if ob, _, n, valid := resolve_overlay(v); valid && ob.ov.base == ov.base {
 			if n.state == .Ancestor && n.base != tape.NO_NODE && !edit.base_subtree_has_edits(ob.ov, n.base) {
