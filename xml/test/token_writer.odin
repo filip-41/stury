@@ -79,7 +79,7 @@ writer_start_refuses_options :: proc(t: ^testing.T) {
 	cases := [?]struct {
 		opts: xml.Write_Options,
 		want: string,
-	}{{{format = tape.Dsv_Options{}}, "format"}, {{framing = .Lines}, "options"}, {{ascii = true}, "options"}, {{sort_keys = true}, "options"}, {{grow_header = true}, "header"}, {{header = {"a"}}, "header"}, {{node = 1}, "node"}}
+	}{{{format = tape.Dsv_Options{}}, "format"}, {{framing = .Lines}, "options"}, {{sort_keys = true}, "options"}, {{grow_header = true}, "header"}, {{header = {"a"}}, "header"}, {{node = 1}, "node"}}
 	for c in cases {
 		w: xml.Writer
 		err := xml.writer_start(&w, .Xml, c.opts)

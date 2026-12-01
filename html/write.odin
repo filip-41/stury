@@ -21,11 +21,11 @@ Refused :: ops_write.Refused
 Refusal :: ops_write.Refusal
 
 write :: proc(doc: ^tape.Document, spec := Spec.Html, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
-	return ops_write.to_buffer(doc, u8(spec), opts, allocator, write_out)
+	return ops_write.to_buffer_raw(doc, u8(spec), opts, allocator, write_out)
 }
 
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Html, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
-	return ops_write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
+	return ops_write.to_sink_raw(sink, doc, u8(spec), opts, allocator, write_out)
 }
 
 @(private)
@@ -560,7 +560,7 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact) -> bool {
 	out, doc := s.out, s.doc
 	for f in facts {
 		if f.kind != .Attribute { continue }
-		if s.html { ops_write.put_byte(out, ' '); ops_write.put(out, tape.span_bytes(doc, f.lo, f.n)); continue }
+		if s.html && !s.ascii { ops_write.put_byte(out, ' '); ops_write.put(out, tape.span_bytes(doc, f.lo, f.n)); continue }
 		kt, vt := tape.attribute(doc, f)
 		nroom, vroom := max(tape.text_room(doc, kt), int(kt.n)), max(tape.text_room(doc, vt), int(vt.n))
 		if len(s.attr_buf) < nroom + vroom {
@@ -568,7 +568,7 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact) -> bool {
 		}
 		aname := decode_token_into(doc, kt, s.attr_buf[:nroom])
 		aval := decode_token_into(doc, vt, s.attr_buf[nroom:])
-		if !is_attr_name_lower(aname) { return false }
+		if !s.html && !is_attr_name_lower(aname) { return false }
 		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname); ops_write.put(out, transmute([]u8)string(`="`))
 		if !put_escaped(out, aval, true, s.ascii) { return false }
 		ops_write.put_byte(out, '"')
@@ -617,8 +617,8 @@ put_escaped :: proc(out: ^ops_write.Out, s: string, attr, ascii: bool) -> bool {
 		case c == '>' && !attr:  ops_write.put(out, transmute([]u8)string("&gt;"))
 		case c >= 0x80 && ascii:
 			digits: [24]u8 = ---
-			ds := strconv.write_uint(digits[:], u64(r), 10)
-			ops_write.put(out, transmute([]u8)string("&#")); ops_write.put(out, transmute([]u8)ds); ops_write.put_byte(out, ';')
+			ds := strconv.write_uint(digits[:], u64(r), 16)
+			ops_write.put(out, transmute([]u8)string("&#x")); ops_write.put(out, transmute([]u8)ds); ops_write.put_byte(out, ';')
 		case: ops_write.put(out, b[i : i + size])
 		}
 		i += size; run = i

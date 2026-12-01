@@ -161,7 +161,7 @@ marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocato
 // non-omittable field), valid non-`#text` field names, and no maps, unions, or nested lists.
 @(private = "file")
 xml_can_direct :: proc(T: typeid, opts: Write_Options) -> bool {
-	if !write.compact(opts) {
+	if !write.compact(opts) || opts.ascii {
 		return false
 	}
 	root := runtime.type_info_base(type_info_of(T))

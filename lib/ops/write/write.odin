@@ -15,7 +15,7 @@ Options :: struct {
 	indent:      u8,                // spaces per level (0 with `!tab` = compact); `tab` wins over `indent` except in YAML
 	tab:         bool,              // indent with tabs instead of `indent` spaces
 	sort_keys:   bool,              // sort object members (and table columns) by decoded key bytes
-	ascii:       bool,              // escape non-ASCII code points in JSON, YAML, and HTML
+	ascii:       bool,              // escape non-ASCII code points in JSON, YAML, XML, and HTML
 	framing:     Record_Framing,    // record framing for root values (`.Lines` = NDJSON, `.Seq` = RFC 7464)
 	grow_header: bool,              // buffer streaming delimited rows to emit the union of all keys as header at end
 }
@@ -131,14 +131,32 @@ when size_of(int) == 8 {
 Write_Out :: #type proc(out: ^Out, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator) -> (tape.Facts, Error)
 
 // Runs `write_out` into a newly allocated buffer owned by the caller; returns `(nil, {}, err)` on failure.
+// Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic arrays for non-markup targets.
 @(require_results)
 to_buffer :: proc(doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
-	return run_out({}, doc, spec, opts, allocator, write_out)
+	return run_out_grouped({}, doc, spec, opts, allocator, write_out)
 }
 
 // Runs `write_out` into `sink` via a `SINK_BYTES` buffer. Nil sink returns `Bad_Option{"sink"}`.
+// Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic arrays for non-markup targets.
 @(require_results)
 to_sink :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (dropped: tape.Facts, err: Error) {
+	if sink.procedure == nil {
+		return {}, tape.Bad_Option{"sink"}
+	}
+	_, dropped, err = run_out_grouped(sink, doc, spec, opts, allocator, write_out)
+	return
+}
+
+// Like `to_buffer`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+@(require_results)
+to_buffer_raw :: proc(doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	return run_out({}, doc, spec, opts, allocator, write_out)
+}
+
+// Like `to_sink`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+@(require_results)
+to_sink_raw :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (dropped: tape.Facts, err: Error) {
 	if sink.procedure == nil {
 		return {}, tape.Bad_Option{"sink"}
 	}
@@ -159,6 +177,37 @@ run_out :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, op
 	}
 	if text, err = out_finish(&out); err != nil {
 		dropped = {}
+	}
+	return
+}
+
+@(private = "file", require_results)
+run_out_grouped :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	if doc != nil && doc.format != nil && doc.format.dups == .Group && doc.partial == nil && .Cut not_in doc.flags && u64(opts.node) < u64(len(doc.nodes)) && doc.nodes[opts.node].role == .Value && doc.nodes[opts.node].kind >= .Array {
+		return run_out_with_group(sink, doc, spec, opts, allocator, write_out)
+	}
+	return run_out(sink, doc, spec, opts, allocator, write_out)
+}
+
+@(private = "file", cold, require_results)
+run_out_with_group :: #force_no_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	grouped: Grouped_Doc
+	eff_doc, eff_opts := doc, opts
+	has_dups, gerr := group_doc_subtree(&grouped, doc, opts.node, allocator)
+	if gerr != nil {
+		return nil, {}, gerr
+	}
+	defer destroy_grouped_doc(&grouped, allocator)
+	if has_dups {
+		eff_doc = &grouped.doc
+		eff_opts.node = tape.ROOT
+	}
+	text, dropped, err = run_out(sink, eff_doc, spec, eff_opts, allocator, write_out)
+	if err != nil && grouped.active {
+		if r, ok := err.(Refused); ok && u64(r.node) < u64(len(grouped.new_to_old)) {
+			r.node = grouped.new_to_old[r.node]
+			err = r
+		}
 	}
 	return
 }

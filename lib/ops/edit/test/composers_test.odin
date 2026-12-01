@@ -537,6 +537,35 @@ compose_markup_base_ref_container_delta :: proc(t: ^testing.T) {
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<root2><a>1</a></root2>`)
 	}
+
+	// 4. Grouped array replacement inside container delta keeps surviving interleaved siblings in place + OOM-clean.
+	{
+		xsrc := transmute([]u8)string(`<r><b id="1">x</b><m/><b id="2">y</b><b id="3">z</b><d/></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, r_b, _ := edit.lookup_member(&ov, rh, "r")
+		r_h, _ := edit.handle_for_base(&ov, r_b, rh)
+		c, _ := tape.named(tape.Reader{doc = &xdoc}, r_b, "b")
+		defer tape.destroy_children(&c)
+		_, b0, _ := tape.next_child(tape.Reader{doc = &xdoc}, &c)
+		_, b1, _ := tape.next_child(tape.Reader{doc = &xdoc}, &c)
+		b0_h, _ := edit.handle_for_base(&ov, b0, r_h)
+		ref0, _ := edit.new_node(&ov, edit.val_base_ref(b0))
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(b1))
+		testing.expect(t, edit.set(&ov, b0_h, edit.val_array({ref0, ref1})) == nil)
+		testing.expect(t, edit.del_member(&ov, r_h, "d") == nil)
+
+		res, cmerr := edit.commit_markup(&ov, &spec, {}, alloc)
+		testing.expectf(t, cmerr == nil, "grouped array delta commit failed: %v", cmerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><b id="1">x</b><m/><b id="2">y</b></r>`)
+	}
 }
 
 // A tag number keeps its number through an overlay, a materialized document and a binary commit, read from the fact

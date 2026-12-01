@@ -311,3 +311,140 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 		testing.expect(t, len(res1.rewritten) > 0)
 	}
 }
+
+@(test)
+xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+
+	// 1. Deleting the 3rd `<book>` interleaved after `<mag>` keeps `<book id="c" lang="en">` in place with its attributes.
+	{
+		src := `<lib><book id="a" lang="en-GB" class="new old"><title>A</title><note/></book><mag id="b"/><book id="c" lang="en"><title>C</title></book><book id="d" lang="fr" data-x="a b"/></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		books: [dynamic]tape.Node_Index
+		defer delete(books)
+		for {
+			_, vn, p := tape.next_child(tape.Reader{doc = &doc}, &c)
+			if p != .Found { break }
+			append(&books, vn)
+		}
+		testing.expect_value(t, len(books), 3)
+
+		b0_h, _ := edit.handle_for_base(&ov, books[0])
+		ref0, _ := edit.new_node(&ov, edit.val_base_ref(books[0]))
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(books[1]))
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref0, ref1})), nil)
+
+		res, cerr := xml.commit(&ov, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><book id="a" lang="en-GB" class="new old"><title>A</title><note/></book><mag id="b"/><book id="c" lang="en"><title>C</title></book></lib>`)
+	}
+
+	// 2. Deleting the 1st `<book>` and editing an attribute on `<book id="c">` preserves `<mag>` and untargeted bytes.
+	{
+		src := `<lib><book id="a"/><mag id="b"/><book id="c" lang="en"><title>C</title></book></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		_, b0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		_, b1, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+
+		b0_h, _ := edit.handle_for_base(&ov, b0)
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(b1))
+		testing.expect_value(t, edit.set_fact(&ov, ref1, .Attribute, {"de"}, "lang"), nil)
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1})), nil)
+
+		res, cerr := xml.commit(&ov, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><mag id="b"/><book id="c" lang="de"><title>C</title></book></lib>`)
+	}
+
+	// 3. Reversing `[book1, book0]` preserves all attributes on moved `Base_Ref` elements.
+	{
+		src := `<lib><book id="a" k="1">A</book><mag id="m"/><book id="c" lang="en"><title>C</title></book></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		_, b0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		_, b1, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+
+		b0_h, _ := edit.handle_for_base(&ov, b0)
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(b1))
+		ref0, _ := edit.new_node(&ov, edit.val_base_ref(b0))
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1, ref0})), nil)
+
+		res, cerr := xml.commit(&ov, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><book id="c" lang="en"><title>C</title></book><book id="a" k="1">A</book><mag id="m"/></lib>`)
+	}
+
+	// 4. Attribute update + delete on self-closing element and combined child + attribute + delete edits on object element.
+	{
+		src := "<r\n a = 'one'\n b=\"2\"/>\n"
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"3"}, "b"), nil)
+		testing.expect_value(t, edit.del_fact(&ov, rh, .Attribute, "a"), nil)
+
+		res, cerr := xml.commit(&ov, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "<r\n b=\"3\"/>\n")
+	}
+	{
+		src := `<r k="v"><c/><d/></r>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		_, _ = edit.set_member(&ov, rh, "c", edit.val_string("C"))
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"w"}, "k"), nil)
+		testing.expect_value(t, edit.del_member(&ov, rh, "d"), nil)
+
+		res, cerr := xml.commit(&ov, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r k="w"><c>C</c></r>`)
+	}
+}

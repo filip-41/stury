@@ -536,5 +536,24 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 		return edit.reorder(ov, hp, {0, 3, 2, 1})
 	})
 	expect_refusal(t, bad_reord, .Layout_Reflow_Needed)
+
+	// Object-element attribute update + delete on unquoted HTML attributes, plus full-doc `--infer` check.
+	doc_src := "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p id=a class=x>Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n"
+	out, err = edited(doc_src, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "html", "body", "p")) or_return
+		edit.set_fact(ov, hp, .Attribute, {"y z"}, "class") or_return
+		return edit.del_fact(ov, hp, .Attribute, "id")
+	}, .Html)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p class=\"y z\">Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n")
+
+	inf_doc, inf_err := html.build(transmute([]u8)string("<a>12</a><b>true</b><i></i>"), .Html, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
+	testing.expect_value(t, inf_err, nil)
+	a_n := at_node(&inf_doc, "html", "body", "a")
+	b_n := at_node(&inf_doc, "html", "body", "b")
+	i_n := at_node(&inf_doc, "html", "body", "i")
+	testing.expect_value(t, inf_doc.nodes[a_n].kind, tape.Kind.Number)
+	testing.expect_value(t, inf_doc.nodes[b_n].kind, tape.Kind.True)
+	testing.expect_value(t, inf_doc.nodes[i_n].kind, tape.Kind.Null)
 }
 

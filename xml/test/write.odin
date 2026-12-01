@@ -81,7 +81,7 @@ values_with_no_element_are_refused :: proc(t: ^testing.T) {
 	}
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
 	defer json.destroy(&doc)
-	_, _, err := xml.write(&doc, .Xml, {ascii = true})
+	_, _, err := xml.write(&doc, .Xml, {sort_keys = true})
 	testing.expect(t, err != nil)
 }
 
@@ -379,4 +379,75 @@ tabular_row_writes_header_key_to_xml :: proc(t: ^testing.T) {
 	_, _, werr := xml.write(&bad, .Xml, {node = row0})
 	r, refused := werr.(write.Refused)
 	testing.expectf(t, refused && r.why == .No_Spelling, "invalid tabular header name: %v", werr)
+}
+
+@(test)
+xml_write_ascii_escapes_non_ascii_and_roundtrips :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. JSON -> XML with `ascii = true` escapes BMP and supplementary code points as lowercase hex NCRs.
+	jdoc, jerr := json.build(transmute([]u8)string(`{"r":"é€😀&<>\r"}`))
+	defer json.destroy(&jdoc)
+	testing.expect_value(t, jerr, nil)
+	jtxt, _, jwerr := xml.write(&jdoc, .Xml, {ascii = true})
+	defer delete(jtxt)
+	testing.expect_value(t, jwerr, nil)
+	testing.expect_value(t, string(jtxt), `<r>&#xe9;&#x20ac;&#x1f600;&amp;&lt;&gt;&#13;</r>`)
+
+	// 2. XML -> XML with `ascii = true` escapes both text and attribute values (including decoded entities) and round-trips.
+	xsrc := `<r k="a &amp; é" q='x"€'><b attr="😀">xé</b><e k="é"/></r>`
+	xdoc, xerr := xml.build(transmute([]u8)xsrc)
+	defer xml.destroy(&xdoc)
+	testing.expect_value(t, xerr, nil)
+	xtxt, _, xwerr := xml.write(&xdoc, .Xml, {ascii = true})
+	defer delete(xtxt)
+	testing.expect_value(t, xwerr, nil)
+	testing.expect_value(t, string(xtxt), `<r k="a &amp; &#xe9;" q="x&quot;&#x20ac;"><b attr="&#x1f600;">x&#xe9;</b><e k="&#xe9;"/></r>`)
+	for c in xtxt {
+		testing.expect(t, c < 0x80)
+	}
+	back, berr := xml.build(xtxt)
+	defer xml.destroy(&back)
+	testing.expect_value(t, berr, nil)
+	testkit.values_agree(t, &xdoc, tape.ROOT, &back, tape.ROOT, {facts = {.Attribute}}, "xml-ascii")
+
+	// 3. `xml.marshal` honors `ascii = true` as well.
+	Msg :: struct {
+		r: string,
+	}
+	m := Msg{r = "café"}
+	mtxt, merr := xml.marshal(&m, .Xml, {ascii = true})
+	defer delete(mtxt)
+	testing.expect_value(t, merr, nil)
+	testing.expect_value(t, string(mtxt), `<r>caf&#xe9;</r>`)
+
+	// 4. XML 1.0 noncharacter U+FFFE is still refused under `ascii = true`.
+	bad_doc, bad_err := json.build(transmute([]u8)string("{\"r\":\"\ufffe\"}"))
+	defer json.destroy(&bad_doc)
+	testing.expect_value(t, bad_err, nil)
+	_, _, bad_werr := xml.write(&bad_doc, .Xml, {ascii = true})
+	ref, is_ref := bad_werr.(write.Refused)
+	testing.expect(t, is_ref && ref.why == .No_Spelling)
+}
+
+@(test)
+xml_to_json_groups_repeated_elements_into_arrays :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]struct {
+		src, want: string,
+	}{
+		{`<r><a>1</a><b>2</b><b>3</b></r>`, `{"r":{"a":"1","b":["2","3"]}}`},
+		{`<r>hello <b>bold</b> tail<b>x</b></r>`, `{"r":{"#text":["hello "," tail"],"b":["bold","x"]}}`},
+		{`<r><a>1</a><b>2</b><a>3</a></r>`, `{"r":{"a":["1","3"],"b":"2"}}`},
+		{`<r><a><x>1</x><x>2</x></a><a><y>3</y></a></r>`, `{"r":{"a":[{"x":["1","2"]},{"y":"3"}]}}`},
+	}
+	for c in cases {
+		doc, err := xml.build(transmute([]u8)c.src)
+		defer xml.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		jtxt, _, werr := json.write(&doc, .Json)
+		defer delete(jtxt)
+		testing.expect_value(t, werr, nil)
+		testing.expectf(t, string(jtxt) == c.want, "%q -> %q, want %q", c.src, string(jtxt), c.want)
+	}
 }

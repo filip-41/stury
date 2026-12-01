@@ -974,3 +974,105 @@ token_tape_attribute_round_trips_special_values :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(tape.span_bytes(&doc, v.lo, v.n)), c.value)
 	}
 }
+
+@(test)
+to_buffer_groups_repeated_keys_for_group_formats :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	group_fmt := tape.Format{
+		name      = "mock-group",
+		dups      = .Group,
+		facts     = tape.COMMENTS + {.Attribute},
+		same_text = proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
+			return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
+		},
+		key_hash  = proc "contextless" (src: []u8, k: tape.Token) -> u32 {
+			return tape.text_hash(src[k.lo:][:k.n])
+		},
+	}
+
+	// Build `{ "a": "1", "b": "2", "a": "3" }` with a comment on "b" and an attribute on root.
+	src := transmute([]u8)string(`a1b2a3c1k="v"`)
+	nodes := [?]tape.Node{
+		{kind = .Object, role = .Value, n = 7, spelling = 3},
+		{lo = 0, n = 1, kind = .String, role = .Key},
+		{lo = 1, n = 1, kind = .String, role = .Value},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 3, n = 1, kind = .String, role = .Value},
+		{lo = 4, n = 1, kind = .String, role = .Key},
+		{lo = 5, n = 1, kind = .String, role = .Value},
+	}
+	facts := [?]tape.Fact{
+		{node = 0, lo = 8, n = 5, kind = .Attribute},
+		{node = 4, lo = 6, n = 2, kind = .Comment},
+	}
+	doc := tape.Document{
+		src     = src,
+		nodes   = nodes[:],
+		facts   = facts[:],
+		format  = &group_fmt,
+		present = {.Attribute, .Comment},
+	}
+
+	dump_writer :: proc(out: ^write.Out, d: ^tape.Document, _: u8, opts: write.Options, alloc: runtime.Allocator) -> (dropped: tape.Facts, err: write.Error) {
+		w: write.Tree
+		frames: write.Tree_Frames = ---
+		write.tree_start(&w, d, opts, {.Comment}, alloc, frames[:]) or_return
+		for {
+			s := write.tree_next(&w, true, false)
+			if s.kind == .Done { break }
+			if s.kind == .Close {
+				write.put_byte(out, ']' if w.nodes[s.node].kind == .Array else '}')
+				continue
+			}
+			if !s.first { write.put_byte(out, ',') }
+			if s.key != tape.NO_NODE {
+				k, _ := write.text_of(&w, s.key)
+				write.put(out, transmute([]u8)k)
+				write.put_byte(out, ':')
+			}
+			for f in s.facts {
+				if f.kind == .Comment {
+					write.put_byte(out, '#')
+				}
+			}
+			if s.kind == .Open {
+				write.put_byte(out, '[' if w.nodes[s.node].kind == .Array else '{')
+			} else {
+				v, _ := write.text_of(&w, s.node)
+				write.put(out, transmute([]u8)v)
+			}
+		}
+		return write.tree_end(&w), w.err
+	}
+
+	// Default (`preserve_groups = false`): repeated `"a"` grouped into `[1,3]`, comment preserved on `"b"`, `.Attribute` reported dropped.
+	grouped_txt, dropped, err := write.to_buffer(&doc, 0, {}, context.allocator, dump_writer)
+	defer delete(grouped_txt)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, string(grouped_txt), `{a:[1,3],b:#2}`)
+	testing.expect_value(t, dropped, tape.Facts{.Attribute})
+
+	// `to_buffer_raw`: keeps raw repeated members in document order.
+	raw_txt, raw_dropped, raw_err := write.to_buffer_raw(&doc, 0, {}, context.allocator, dump_writer)
+	defer delete(raw_txt)
+	testing.expect_value(t, raw_err, nil)
+	testing.expect_value(t, string(raw_txt), `{a:1,b:#2,a:3}`)
+	testing.expect_value(t, raw_dropped, tape.Facts{.Attribute})
+
+	// Refusal remaps `Refused.node` back to the caller's original `doc` node index.
+	refuse_b :: proc(_: ^write.Out, d: ^tape.Document, _: u8, _: write.Options, _: runtime.Allocator) -> (tape.Facts, write.Error) {
+		for n, i in d.nodes {
+			if n.role == .Value && n.kind == .String && string(d.src[n.lo:][:n.n]) == "2" {
+				return {}, write.Refused{tape.Node_Index(i), .No_Spelling}
+			}
+		}
+		return {}, nil
+	}
+	_, _, rerr := write.to_buffer(&doc, 0, {}, context.allocator, refuse_b)
+	testing.expect_value(t, rerr, write.Error(write.Refused{4, .No_Spelling}))
+
+	// OOM during grouping cleans up cleanly with zero leaks.
+	_, _, oom_err := write.to_buffer(&doc, 0, {}, runtime.nil_allocator(), dump_writer)
+	testing.expect_value(t, oom_err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+}

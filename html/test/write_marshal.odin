@@ -971,3 +971,60 @@ unmarshal_large_table_bounded_memory_and_scratch_oom :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(out_track.bad_free_array), 0)
 	}
 }
+
+@(test)
+html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. HTML -> XML preserves attributes (including decoded entities & boolean attrs) and comments.
+	{
+		src := `<html><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled></body></html>`
+		hdoc, herr := html.build(transmute([]u8)src, .Html)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, herr, nil)
+		xtxt, dropped, xerr := xml.write(&hdoc, .Xml)
+		defer delete(xtxt)
+		testing.expect_value(t, xerr, nil)
+		testing.expect_value(t, dropped, tape.Facts{.Namespace})
+		testing.expect_value(t, string(xtxt), `<html><head/><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled=""/></body></html>`)
+	}
+
+	// 2. XML -> HTML preserves attributes and comments.
+	{
+		src := `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`
+		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, xerr, nil)
+		htxt, _, herr := html.write(&xdoc, .Fragment)
+		defer delete(htxt)
+		testing.expect_value(t, herr, nil)
+		testing.expect_value(t, string(htxt), `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`)
+	}
+
+	// 3. HTML `ascii = true` escapes non-ASCII text and attribute values as `&#x...;` (keeping foreign camelCase attrs).
+	{
+		src := `<html><body><p title="café">xé</p><svg viewBox="0 0 1 1"></svg></body></html>`
+		hdoc, herr := html.build(transmute([]u8)src, .Html)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, herr, nil)
+		htxt, _, werr := html.write(&hdoc, .Html, {ascii = true})
+		defer delete(htxt)
+		testing.expect_value(t, werr, nil)
+		testing.expect_value(t, string(htxt), `<html><head></head><body><p title="caf&#xe9;">x&#xe9;</p><svg viewBox="0 0 1 1"></svg></body></html>`)
+		for c in htxt {
+			testing.expect(t, c < 0x80)
+		}
+	}
+
+	// 4. HTML -> JSON groups repeated sibling elements and `#text` runs into arrays.
+	{
+		src := `<div>hello <b>1</b> tail<b>2</b></div>`
+		hdoc, herr := html.build(transmute([]u8)src, .Fragment)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, herr, nil)
+		jtxt, _, werr := json.write(&hdoc, .Json)
+		defer delete(jtxt)
+		testing.expect_value(t, werr, nil)
+		testing.expect_value(t, string(jtxt), `{"div":{"#text":["hello "," tail"],"b":["1","2"]}}`)
+	}
+}

@@ -693,7 +693,7 @@ node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -
 }
 
 // Exponential search from `near` for the first fact with `node >= at`. Invariant: `facts` sorted by `node` and `near >= 0`.
-@(private = "file", require_results)
+@(private, require_results)
 facts_from :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near: int) -> int #no_bounds_check {
 	f := min(near, len(facts))
 	lo, hi := f, f
