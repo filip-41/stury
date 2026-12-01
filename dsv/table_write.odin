@@ -131,12 +131,6 @@ table_rows :: proc(t: ^Table_Write, sort_keys: bool) {
 	if t.stream != nil && t.stream.shape != .Unset && !stream_shape(t, root, header, objects) {
 		return
 	}
-	// Arrays of cells have no keys to name a header by. Records under keys write with no header line under
-	// `no_header`, which reads them back as arrays of cells.
-	if !objects && !header.scalars && !t.d.no_header && node.n > 1 {
-		w.err = tape.Bad_Option{"no_header"}
-		return
-	}
 	if t.stream != nil && t.stream.shape == .Unset && !stream_shape(t, root, header, objects) {
 		return
 	}
@@ -392,9 +386,6 @@ write_delimited_row :: proc(t: ^Table_Write, at: tape.Node_Index, h: Header) -> 
 		return table_refuse(w, at, .Not_A_Table)
 	}
 	count := int(node.n) - 1
-	if !h.delimited && tape.child_count(doc, at, node) != h.width {
-		return table_refuse(w, at, .Row_Keys)
-	}
 	if h.delimited && h.node != tape.NO_NODE && count < h.width {
 		if !table_record_short_row(t, at, h, count) {
 			return false

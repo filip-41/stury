@@ -59,14 +59,17 @@ Dsv_Cell :: struct {
 
 @(private = "file")
 Dsv_Slot :: struct {
-	buf:     [dynamic]u8,
-	scratch: [dynamic]u8,
-	records: u64,
-	emitted: u64,
-	astray:  bool,
-	err:     Exec_Error,
-	rerr:    tape.Error,
-	werr:    write.Error,
+	buf:        [dynamic]u8,
+	scratch:    [dynamic]u8,
+	records:    u64,
+	emitted:    u64,
+	astray:     bool,
+	first_bom:  bool,
+	has_last:   bool,
+	last_falsy: bool,
+	err:        Exec_Error,
+	rerr:       tape.Error,
+	werr:       write.Error,
 }
 
 @(private = "file")
@@ -75,9 +78,27 @@ dsv_slot_reset :: proc(s: ^Dsv_Slot) {
 	s.records = 0
 	s.emitted = 0
 	s.astray = false
+	s.first_bom = false
+	s.has_last = false
+	s.last_falsy = false
 	s.err = .None
 	s.rerr = nil
 	s.werr = nil
+}
+
+@(private = "file")
+dsv_cell_is_null :: #force_inline proc "contextless" (ci: int, cells: []Dsv_Cell) -> bool #no_bounds_check {
+	return ci < 0 || (cells[ci].lo == cells[ci].hi && !cells[ci].quoted)
+}
+
+@(private = "file")
+dsv_cell_is_empty_str :: #force_inline proc "contextless" (ci: int, cells: []Dsv_Cell) -> bool #no_bounds_check {
+	return ci >= 0 && cells[ci].lo == cells[ci].hi && cells[ci].quoted
+}
+
+@(private = "file")
+dsv_cell_starts_with_bom :: #force_inline proc "contextless" (src: []u8, c: Dsv_Cell) -> bool #no_bounds_check {
+	return c.hi - c.lo >= 3 && src[c.lo] == 0xEF && src[c.lo + 1] == 0xBB && src[c.lo + 2] == 0xBF
 }
 
 @(private = "file")
@@ -843,19 +864,21 @@ emit_dsv_header_names :: proc(
 	append_nl: bool,
 	emit: Emitter,
 	emitted: ^u64,
-) -> (ok: bool, aerr: runtime.Allocator_Error) {
+) -> (ok: bool, werr: write.Error) {
 	if !need_header || header_emitted^ {
 		return true, nil
 	}
 	delim := u8('\t') if mode == .Tsv else u8(',')
 	clear(hdr_buf)
+	n_cols := len(names)
 	for name, i in names {
 		if i > 0 {
 			if _, err := append(hdr_buf, delim); err != nil {
 				return false, err
 			}
 		}
-		if err := append_dsv_escaped(hdr_buf, name, delim); err != nil {
+		flags := Dsv_Cell_Flags{.Is_Hdr} | ({.At_Start} if i == 0 else {}) | ({.Single_Col} if n_cols <= 1 else {})
+		if err := append_dsv_text_cell(hdr_buf, name, delim, flags, tape.NO_NODE); err != nil {
 			return false, err
 		}
 	}
@@ -915,18 +938,22 @@ exec_dsv_projection_direct_parallel :: proc(
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
 
-	// Map each projected field to its column index (last-wins on duplicate headers, -1 if missing).
+	// Map each projected field to its column index (first-wins under `.First`, last-wins otherwise, -1 if missing).
 	col_map, cm_err := make([]int, n_fields, opts.allocator)
 	if cm_err != nil {
 		return {err = .No_Memory, read_err = cm_err}, true
 	}
 	defer delete(col_map, opts.allocator)
+	keep_first := ro.dups == .First
 	for f, fi in pr.fields {
 		name := string(f.path[0].(tape.Name))
 		idx := -1
 		for hk, ci in hdr.keys {
 			if hk == name {
 				idx = ci
+				if keep_first {
+					break
+				}
 			}
 		}
 		col_map[fi] = idx
@@ -994,30 +1021,32 @@ exec_dsv_projection_direct_parallel :: proc(
 	}
 
 	Proj_Job :: struct {
-		src:        []u8,
-		dspec:      dsv.Spec,
-		delim:      u8,
-		width:      int,
-		pr:         ^query.Projection_Template,
-		col_map:    []int,
-		json_leads: []string,
-		out_mode:   Direct_Output,
-		chunks:     []tape.Record_Chunk,
-		slots:      []Dsv_Slot,
-		alloc_wrap: hook.Locked_Allocator,
+		src:         []u8,
+		dspec:       dsv.Spec,
+		delim:       u8,
+		width:       int,
+		pr:          ^query.Projection_Template,
+		col_map:     []int,
+		json_leads:  []string,
+		out_mode:    Direct_Output,
+		need_header: bool,
+		chunks:      []tape.Record_Chunk,
+		slots:       []Dsv_Slot,
+		alloc_wrap:  hook.Locked_Allocator,
 	}
 
 	job := Proj_Job{
-		src        = src,
-		dspec      = dspec,
-		delim      = hdr.delim,
-		width      = hdr.width,
-		pr         = pr,
-		col_map    = col_map,
-		json_leads = json_leads,
-		out_mode   = opts.direct_out,
-		chunks     = chunks[:nc],
-		slots      = slots,
+		src         = src,
+		dspec       = dspec,
+		delim       = hdr.delim,
+		width       = hdr.width,
+		pr          = pr,
+		col_map     = col_map,
+		json_leads  = json_leads,
+		out_mode    = opts.direct_out,
+		need_header = need_header,
+		chunks      = chunks[:nc],
+		slots       = slots,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
@@ -1084,6 +1113,38 @@ exec_dsv_projection_direct_parallel :: proc(
 
 			switch out_mode {
 			case .Csv:
+				if shape == .Stream {
+					for fi in 0 ..< n_fields {
+						ci := j.col_map[fi]
+						if dsv_cell_is_null(ci, cells) {
+							slot.astray = true
+							return
+						}
+						if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[ci]) {
+							slot.first_bom = true
+						}
+						if aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch, true); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
+						}
+						if _, aerr := append(&slot.buf, '\n'); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
+						}
+						slot.emitted += 1
+					}
+					slot.has_last, slot.last_falsy = true, false
+					break
+				}
+				if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
+					slot.astray = true
+					return
+				}
+				if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) {
+					if c0 := j.col_map[0]; c0 >= 0 && dsv_cell_starts_with_bom(j.src, cells[c0]) {
+						slot.first_bom = true
+					}
+				}
 				// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
 				if j.dspec == .Csv && j.delim == ',' && !had_quoted {
 					if aerr := buf_ensure(&slot.buf, (row_hi - row_lo) + n_fields + 2); aerr != nil {
@@ -1121,7 +1182,7 @@ exec_dsv_projection_direct_parallel :: proc(
 						}
 						ci := j.col_map[fi]
 						if ci >= 0 {
-							if aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch, false); aerr != nil {
+							if aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch, true); aerr != nil {
 								slot.err, slot.rerr = .No_Memory, aerr
 								return
 							}
@@ -1133,7 +1194,40 @@ exec_dsv_projection_direct_parallel :: proc(
 					}
 					slot.emitted += 1
 				}
+				slot.has_last, slot.last_falsy = true, false
 			case .Tsv:
+				if shape == .Stream {
+					for fi in 0 ..< n_fields {
+						ci := j.col_map[fi]
+						if dsv_cell_is_null(ci, cells) || dsv_cell_is_empty_str(ci, cells) {
+							slot.astray = true
+							return
+						}
+						if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[ci]) {
+							slot.first_bom = true
+						}
+						if aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
+						}
+						if _, aerr := append(&slot.buf, '\n'); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
+						}
+						slot.emitted += 1
+					}
+					slot.has_last, slot.last_falsy = true, false
+					break
+				}
+				if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
+					slot.astray = true
+					return
+				}
+				if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) {
+					if c0 := j.col_map[0]; c0 >= 0 && dsv_cell_starts_with_bom(j.src, cells[c0]) {
+						slot.first_bom = true
+					}
+				}
 				for fi in 0 ..< n_fields {
 					if fi > 0 {
 						if _, aerr := append(&slot.buf, '\t'); aerr != nil {
@@ -1142,6 +1236,10 @@ exec_dsv_projection_direct_parallel :: proc(
 						}
 					}
 					ci := j.col_map[fi]
+					if dsv_cell_is_empty_str(ci, cells) {
+						slot.astray = true
+						return
+					}
 					if ci >= 0 {
 						if aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
 							slot.err, slot.rerr = .No_Memory, aerr
@@ -1154,6 +1252,7 @@ exec_dsv_projection_direct_parallel :: proc(
 					return
 				}
 				slot.emitted += 1
+				slot.has_last, slot.last_falsy = true, false
 			case .Raw:
 				for fi in 0 ..< n_fields {
 					ci := j.col_map[fi]
@@ -1174,6 +1273,7 @@ exec_dsv_projection_direct_parallel :: proc(
 					}
 				}
 				slot.emitted += u64(n_fields)
+				slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
 			case .Json:
 				switch shape {
 				case .Single, .Stream:
@@ -1196,6 +1296,7 @@ exec_dsv_projection_direct_parallel :: proc(
 						}
 					}
 					slot.emitted += u64(n_fields)
+					slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
 				case .Array:
 					if _, aerr := append(&slot.buf, '['); aerr != nil {
 						slot.err, slot.rerr = .No_Memory, aerr
@@ -1226,6 +1327,7 @@ exec_dsv_projection_direct_parallel :: proc(
 						return
 					}
 					slot.emitted += 1
+					slot.has_last, slot.last_falsy = true, false
 				case .Object:
 					for fi in 0 ..< n_fields {
 						if _, aerr := append(&slot.buf, j.json_leads[fi]); aerr != nil {
@@ -1250,6 +1352,7 @@ exec_dsv_projection_direct_parallel :: proc(
 						return
 					}
 					slot.emitted += 1
+					slot.has_last, slot.last_falsy = true, false
 				case .None:
 					slot.astray = true
 					return
@@ -1294,7 +1397,10 @@ exec_dsv_projection_direct_parallel :: proc(
 
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
-			if slot.astray {
+			if slot.astray || (slot.first_bom && res.emitted == 0 && !header_emitted) {
+				if res.emitted == 0 {
+					return {}, false
+				}
 				return finish_dsv_proj_serial_tail(dec, src, dspec, chunks[k].lo, ro, pr, need_header, &header_emitted, &hdr_buf, opts, &res), true
 			}
 			if slot.err != .None {
@@ -1304,8 +1410,7 @@ exec_dsv_projection_direct_parallel :: proc(
 			if len(slot.buf) > 0 {
 				hok, herr := emit_direct_header(need_header, &header_emitted, &hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted)
 				if !hok {
-					res.err = .No_Memory if herr != nil else .Stopped
-					res.read_err = herr
+					finish_projected_error(&res, herr, false)
 					return res, true
 				}
 				if !emit_bytes(opts.emit, slot.buf[:]) {
@@ -1313,6 +1418,10 @@ exec_dsv_projection_direct_parallel :: proc(
 					return res, true
 				}
 				res.emitted += slot.emitted
+				if slot.has_last {
+					res.has_last = true
+					res.last_falsy = slot.last_falsy
+				}
 			}
 			res.records += slot.records
 		}
@@ -1370,6 +1479,24 @@ finish_dsv_proj_serial_tail :: proc(
 	row_buf, scratch: [dynamic]u8
 	row_buf.allocator, scratch.allocator = opts.allocator, opts.allocator
 	defer { delete(row_buf); delete(scratch) }
+	emit_state := Direct_Emit_State{
+		cfg = {
+			pr        = pr,
+			mode      = opts.direct_out,
+			dups      = ro.dups,
+			append_nl = opts.direct_append_nl,
+			alloc     = opts.allocator,
+		},
+		need_header    = need_header,
+		header_emitted = header_emitted,
+		hdr_buf        = hdr_buf,
+		buf            = &row_buf,
+		scratch        = &scratch,
+		emit           = opts.emit,
+		emitted        = &res.emitted,
+		has_last       = &res.has_last,
+		last_falsy     = &res.last_falsy,
+	}
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
@@ -1387,7 +1514,7 @@ finish_dsv_proj_serial_tail :: proc(
 				continue
 			}
 			res.records += 1
-			ok, wrong, werr := emit_projected_doc(&docs[i], pr, opts.direct_out, need_header, header_emitted, hdr_buf, &row_buf, &scratch, opts.emit, &res.emitted, opts.allocator, opts.direct_append_nl)
+			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
 				finish_projected_error(res, werr, wrong)
 				return res^
@@ -2328,6 +2455,8 @@ exec_dsv_conditional_parallel :: proc(
 		delete(slots, opts.allocator)
 	}
 
+	need_header := direct_tab && opts.direct_csv_header
+
 	Cond_Job :: struct {
 		src:         []u8,
 		dspec:       dsv.Spec,
@@ -2338,6 +2467,7 @@ exec_dsv_conditional_parallel :: proc(
 		pmode:       Pred_Mode,
 		pred_col:    int,
 		direct_tab:  bool,
+		need_header: bool,
 		out_mode:    Direct_Output,
 		leads:       []string,
 		leads_total: int,
@@ -2357,6 +2487,7 @@ exec_dsv_conditional_parallel :: proc(
 		pmode       = pmode,
 		pred_col    = pred_col,
 		direct_tab  = direct_tab,
+		need_header = need_header,
 		out_mode    = opts.direct_out,
 		leads       = leads,
 		leads_total = leads_total,
@@ -2375,11 +2506,27 @@ exec_dsv_conditional_parallel :: proc(
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		if j.direct_tab {
+			if j.width == 1 && dsv_cell_is_null(0, cells) {
+				slot.astray = true
+				return false
+			}
+			if j.out_mode == .Tsv && had_quoted {
+				for ci in 0 ..< j.width {
+					if dsv_cell_is_empty_str(ci, cells) {
+						slot.astray = true
+						return false
+					}
+				}
+			}
+			if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[0]) {
+				slot.first_bom = true
+			}
 			if aerr := append_dsv_full_row_as_tabular(&slot.buf, j.src, j.dspec, j.delim, j.out_mode, row_lo, row_hi, had_quoted, cells, stack_dec, &slot.scratch); aerr != nil {
 				slot.err, slot.rerr = .No_Memory, aerr
 				return false
 			}
 			slot.emitted += 1
+			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
 		if !had_quoted && !needs_esc {
@@ -2540,7 +2687,6 @@ exec_dsv_conditional_parallel :: proc(
 		}
 	}
 
-	need_header := direct_tab && opts.direct_csv_header
 	hdr_buf: [dynamic]u8
 	hdr_buf.allocator = opts.allocator
 	defer delete(hdr_buf)
@@ -2576,7 +2722,10 @@ exec_dsv_conditional_parallel :: proc(
 		}
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
-			if slot.astray {
+			if slot.astray || (direct_tab && slot.first_bom && res.emitted == 0 && !header_emitted) {
+				if res.emitted == 0 {
+					return {}, false
+				}
 				return finish_dsv_cond_serial_tail(dec, src, dspec, chunks[k].lo, hdr.data_start, ro, cw, dem, opts, &res), true
 			}
 			if slot.err != .None {
@@ -2587,8 +2736,7 @@ exec_dsv_conditional_parallel :: proc(
 				if direct_tab {
 					hok, herr := emit_dsv_header_names(need_header, &header_emitted, &hdr_buf, hdr.keys, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted)
 					if !hok {
-						res.err = .No_Memory if herr != nil else .Stopped
-						res.read_err = herr
+						finish_projected_error(&res, herr, false)
 						return res, true
 					}
 				}
@@ -2597,6 +2745,10 @@ exec_dsv_conditional_parallel :: proc(
 					return res, true
 				}
 				res.emitted += slot.emitted
+				if slot.has_last {
+					res.has_last = true
+					res.last_falsy = slot.last_falsy
+				}
 			}
 			res.records += slot.records
 		}

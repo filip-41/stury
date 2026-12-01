@@ -155,10 +155,20 @@ records_open :: proc(src: []u8, spec: Spec, framing := tape.Framing.Lines, opts 
 	return recs, nil
 }
 
+@(private = "file")
+normalize_json_write_opts :: #force_inline proc "contextless" (opts: ops_write.Options) -> ops_write.Options {
+	eff := opts
+	if eff.framing == .Lines {
+		eff.indent = 0
+		eff.tab = false
+	}
+	return eff
+}
+
 @(require_results)
 write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
-	case json.Spec:    return json.write(doc, target, opts, allocator)
+	case json.Spec:    return json.write(doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write(doc, target, opts, allocator)
 	case xml.Spec:     return xml.write(doc, target, opts, allocator)
 	case dsv.Spec:     return dsv.write(doc, target, opts, allocator)
@@ -174,7 +184,7 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 @(require_results)
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
-	case json.Spec:    return json.write_to(sink, doc, target, opts, allocator)
+	case json.Spec:    return json.write_to(sink, doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write_to(sink, doc, target, opts, allocator)
 	case xml.Spec:     return xml.write_to(sink, doc, target, opts, allocator)
 	case dsv.Spec:     return dsv.write_to(sink, doc, target, opts, allocator)
@@ -222,7 +232,7 @@ marshal :: proc(
 	err: ops_write.Error,
 ) {
 	switch s in to {
-	case json.Spec:    return json.marshal(value, opts, plan, allocator)
+	case json.Spec:    return json.marshal(value, normalize_json_write_opts(opts), plan, allocator)
 	case toml.Spec:    return toml.marshal(value, s, opts, plan, allocator)
 	case xml.Spec:     return xml.marshal(value, s, opts, plan, allocator)
 	case dsv.Spec:     return dsv.marshal(value, s, opts, plan, allocator)
@@ -245,7 +255,7 @@ marshal_to :: proc(
 	allocator := context.allocator,
 ) -> ops_write.Error {
 	switch s in to {
-	case json.Spec:    return json.marshal_to(sink, value, opts, plan, allocator)
+	case json.Spec:    return json.marshal_to(sink, value, normalize_json_write_opts(opts), plan, allocator)
 	case toml.Spec:    return toml.marshal_to(sink, value, s, opts, plan, allocator)
 	case xml.Spec:     return xml.marshal_to(sink, value, s, opts, plan, allocator)
 	case dsv.Spec:     return dsv.marshal_to(sink, value, s, opts, plan, allocator)

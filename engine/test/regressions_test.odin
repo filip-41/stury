@@ -1,6 +1,7 @@
 package engine_tests
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -12,6 +13,7 @@ import "stury:host"
 import "stury:jq"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:testkit"
 import "stury:xml"
@@ -419,7 +421,7 @@ regression_projection_direct_parity_and_headers :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(lb2.lines), 0)
 	}
 
-	// 2. `tape.Index` header formatting (`[.[0], .[2]]` -> `"0,2"`).
+	// 2. Array projection (`[.[0], .[2]]`) emits headerless CSV rows even when `direct_csv_header` is set.
 	{
 		prog, _ := jq.compile(`[.[0], .[2]]`)
 		defer jq.destroy_program(prog)
@@ -436,9 +438,8 @@ regression_projection_direct_parity_and_headers :: proc(t: ^testing.T) {
 			emit              = {fn = lines_emit, data = &lb},
 		})
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
-		testing.expect_value(t, len(lb.lines), 2)
-		testing.expect_value(t, lb.lines[0], "0,2")
-		testing.expect_value(t, lb.lines[1], "10,30")
+		testing.expect_value(t, len(lb.lines), 1)
+		testing.expect_value(t, lb.lines[0], "10,30")
 	}
 
 	// 3. JSON5 finite numbers normalize in BOTH JSON and CSV; non-finite `NaN`/`Infinity` fail cleanly
@@ -1583,5 +1584,556 @@ regression_coarse_record_index_counts_seq_tail_and_guards :: proc(t: ^testing.T)
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
 		testing.expect_value(t, len(lb.lines), 1)
 		testing.expect_value(t, lb.lines[0], `{"a":2}`)
+	}
+}
+
+@(private = "file")
+Byte_Sink :: struct {
+	buf:   [dynamic]u8,
+	alloc: runtime.Allocator,
+}
+
+@(private = "file")
+byte_sink_emit :: proc(data: rawptr, bytes: []u8) -> bool {
+	s := (^Byte_Sink)(data)
+	if s.buf.allocator.procedure == nil {
+		s.buf.allocator = s.alloc
+	}
+	append(&s.buf, ..bytes)
+	return true
+}
+
+@(private = "file")
+eval_doc_jq_compact :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	_ = meta
+	prog := (^jq.Program)(ctx)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	v, s := query.document_value(&h, doc^, owned = false)
+	if s != .Ok {
+		return .Failed
+	}
+	if prog == nil {
+		defer query.release(&h, v)
+		buf := make([dynamic]u8, context.allocator)
+		defer delete(buf)
+		if query.write_json(&h, &buf, v) != .Ok {
+			return .Write_Error
+		}
+		append(&buf, '\n')
+		return .None if engine.emit_bytes(emit, buf[:]) else .Stopped
+	}
+	run: jq.Run
+	jq.run_init(&run, prog, &h, nil)
+	defer jq.run_destroy(&run)
+	Ctx :: struct {
+		emit:    engine.Emitter,
+		stopped: bool,
+	}
+	cx := Ctx{emit = emit}
+	on_val :: proc(data: rawptr, out: query.Value, hp: ^query.Heap) -> bool {
+		c := (^Ctx)(data)
+		defer query.release(hp, out)
+		buf := make([dynamic]u8, context.allocator)
+		defer delete(buf)
+		if query.write_json(hp, &buf, out) != .Ok {
+			return false
+		}
+		append(&buf, '\n')
+		if !engine.emit_bytes(c.emit, buf[:]) {
+			c.stopped = true
+			return false
+		}
+		return true
+	}
+	end := jq.run_value(&run, v, on_val, &cx)
+	if cx.stopped {
+		return .Stopped
+	}
+	#partial switch end {
+	case .Done:    return .None
+	case .Tainted: return .Tainted
+	case .Halted:  return .Halted
+	}
+	return .Failed
+}
+
+@(test)
+regression_fast_paths_deduplicate_last :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. Whole-doc fast JSON (`exec_whole`, `.Compact` & `.Pretty2`) deduplicates duplicate keys to `.Last`.
+	{
+		p, _ := jq.compile(`.`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single)
+
+		for mode in ([?]engine.Fast_Json_Mode{.Compact, .Pretty2}) {
+			lb := Lines_Buf{alloc = context.allocator}
+			defer destroy_lines(&lb)
+			res := engine.execute(&pl.contract, &dec, transmute([]u8)string(`{"k":[1,2],"k":0,"n":{"a":1,"a":2}}`), {
+				eval      = eval_doc_jq_compact,
+				fast_json = mode,
+				emit      = {fn = lines_emit, data = &lb},
+			})
+			testing.expect_value(t, res.err, engine.Exec_Error.None)
+			testing.expect_value(t, len(lb.lines), 1)
+			testing.expect_value(t, lb.lines[0], "{\"k\":0,\"n\":{\"a\":2}}\n")
+		}
+	}
+
+	// 2. Serial & coarse-parallel NDJSON fast JSON deduplicates duplicate-key records while keeping clean records fast.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		for i in 0 ..< 400 {
+			if i % 25 == 0 {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"a\":1,\"a\":2,\"pad\":\"record_payload_%d\"}}\n", i, i)
+			} else {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"a\":2,\"pad\":\"record_payload_%d\"}}\n", i, i)
+			}
+		}
+		src := transmute([]u8)strings.to_string(sb)
+		p, _ := jq.compile(`.`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+
+		for r in ([?]^tape.Runner{nil, runner}) {
+			dec := engine.decide(&pl.contract, json.Spec.Json, .Lines, {runner = r, input_bytes = len(src)})
+			out := Byte_Sink{alloc = context.allocator}
+			defer delete(out.buf)
+			res := engine.execute(&pl.contract, &dec, src, {
+				eval                 = eval_doc_jq_compact,
+				eval_ctx_thread_safe = true,
+				fast_json            = .Compact,
+				runner               = r,
+				coalesce_emit        = true,
+				emit                 = {fn = byte_sink_emit, data = &out},
+			})
+			testing.expect_value(t, res.err, engine.Exec_Error.None)
+			testing.expect_value(t, res.records, u64(400))
+			got := string(out.buf[:])
+			testing.expect(t, !strings.contains(got, `"a":1,"a":2`))
+			testing.expect(t, strings.contains(got, `{"id":0,"a":2,"pad":"record_payload_0"}`))
+		}
+	}
+
+	// 3. Coarse-parallel JSON array spine (`fast_json_each`) deduplicates duplicate keys inside elements.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_byte(&sb, '[')
+		for i in 0 ..< 400 {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			if i % 20 == 0 {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":1,\"k\":2,\"pad\":\"spine_payload_%d\"}}", i, i)
+			} else {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":2,\"pad\":\"spine_payload_%d\"}}", i, i)
+			}
+		}
+		strings.write_byte(&sb, ']')
+		src := transmute([]u8)strings.to_string(sb)
+
+		p, _ := jq.compile(`.[]`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(src)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
+
+		out := Byte_Sink{alloc = context.allocator}
+		defer delete(out.buf)
+		res := engine.execute(&pl.contract, &dec, src, {
+			eval                 = eval_doc_jq_compact,
+			eval_ctx             = p,
+			eval_each            = eval_doc_jq_compact,
+			eval_ctx_thread_safe = true,
+			fast_json_each       = .Compact,
+			runner               = runner,
+			coalesce_emit        = true,
+			emit                 = {fn = byte_sink_emit, data = &out},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, res.emitted, u64(400))
+		got := string(out.buf[:])
+		testing.expect(t, !strings.contains(got, `"k":1,"k":2`))
+		testing.expect(t, strings.contains(got, `{"id":0,"k":2,"pad":"spine_payload_0"}`))
+	}
+
+	// 4. `Projection_Direct` deduplicates projected containers and routes duplicate-key object literals off direct path.
+	{
+		p, _ := jq.compile(`.a`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single)
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+		res := engine.execute(&pl.contract, &dec, transmute([]u8)string(`{"a":[{"x":1,"x":2},{"y":3,"y":4}]}`), {
+			direct_out = .Json,
+			emit       = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb.lines), 1)
+		testing.expect_value(t, lb.lines[0], `[{"x":2},{"y":4}]`)
+
+		p_dup, _ := jq.compile(`{a: .x, a: .y}`)
+		defer jq.destroy_program(p_dup)
+		pl_dup := jq.analyze(p_dup)
+		defer jq.destroy_plan(&pl_dup)
+		dec_dup := engine.decide(&pl_dup.contract, json.Spec.Json, .Single)
+		testing.expect(t, dec_dup.kind != .Projection_Direct)
+	}
+
+	// 5. `Conditional_Whole` respects `read.dups = .First` vs `.Last` in `eval_simple_compare_fast`.
+	{
+		p, _ := jq.compile(`select(.a == 1)`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		src := transmute([]u8)string(`{"a":1,"a":2}`)
+
+		dec_last := engine.decide(&pl.contract, json.Spec.Json, .Single, {dups = .Last})
+		lb_last := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_last)
+		r_last := engine.execute(&pl.contract, &dec_last, src, {
+			eval = eval_doc_jq_compact,
+			read = {dups = .Last},
+			emit = {fn = lines_emit, data = &lb_last},
+		})
+		testing.expect_value(t, r_last.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_last.lines), 0)
+
+		dec_first := engine.decide(&pl.contract, json.Spec.Json, .Single, {dups = .First})
+		lb_first := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_first)
+		r_first := engine.execute(&pl.contract, &dec_first, src, {
+			eval = eval_doc_jq_compact,
+			read = {dups = .First},
+			emit = {fn = lines_emit, data = &lb_first},
+		})
+		testing.expect_value(t, r_first.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_first.lines), 1)
+	}
+}
+
+@(test)
+regression_projection_direct_dsv_laws_and_exit_status :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	run_proj :: proc(
+		t: ^testing.T,
+		expr: string,
+		src: string,
+		spec: engine.Spec,
+		framing: engine.Framing,
+		out_mode: engine.Direct_Output,
+		header: bool,
+		read_opts := tape.Options{},
+		r: ^tape.Runner = nil,
+	) -> (
+		string,
+		engine.Exec_Result,
+	) {
+		prog, _ := jq.compile(expr)
+		defer jq.destroy_program(prog)
+		pl := jq.analyze(prog)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, spec, framing, {runner = r, input_bytes = len(src), dups = read_opts.dups})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		sink := Byte_Sink{alloc = context.allocator}
+		res := engine.execute(&pl.contract, &dec, transmute([]u8)src, {
+			direct_out        = out_mode,
+			direct_csv_header = header,
+			direct_append_nl  = true,
+			coalesce_emit     = true,
+			read              = read_opts,
+			runner            = r,
+			emit              = {fn = byte_sink_emit, data = &sink},
+		})
+		return string(sink.buf[:]), res
+	}
+
+	// 1. Header rules: only `.Object` emits a CSV/TSV header; `.Single`, `.Array`, and `.Stream` never do.
+	{
+		src := "{\"id\":1,\"msg\":\"hi\"}\n"
+		o1, r1 := run_proj(t, `.id`, src, json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o1)
+		testing.expectf(t, r1.err == .None && o1 == "1\n", "single: %v %q", r1.err, o1)
+
+		o2, r2 := run_proj(t, `[.msg, .id]`, src, json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o2)
+		testing.expectf(t, r2.err == .None && o2 == "hi,1\n", "array: %v %q", r2.err, o2)
+
+		o3, r3 := run_proj(t, `.id, .msg`, src, json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o3)
+		testing.expectf(t, r3.err == .None && o3 == "1\nhi\n", "stream csv: %v %q", r3.err, o3)
+
+		o4, r4 := run_proj(t, `{id, m: .msg}`, src, json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o4)
+		testing.expectf(t, r4.err == .None && o4 == "id,m\n1,hi\n", "object csv: %v %q", r4.err, o4)
+	}
+
+	// 2. `.Stream` emits field 0 before failing on lone-null field 1; lone-null `{id}` fails with no header.
+	{
+		o_st, r_st := run_proj(t, `.id, .msg`, "{\"id\":1,\"msg\":null}\n", json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o_st)
+		ref_st, ok_st := r_st.write_err.(write.Refused)
+		testing.expectf(t, r_st.err == .Write_Error && ok_st && ref_st.why == .No_Spelling && o_st == "1\n", "stream nul: %v %v %q", r_st.err, r_st.write_err, o_st)
+
+		o_obj, r_obj := run_proj(t, `{id}`, "{\"id\":null}\n", json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o_obj)
+		ref_obj, ok_obj := r_obj.write_err.(write.Refused)
+		testing.expectf(t, r_obj.err == .Write_Error && ok_obj && ref_obj.why == .No_Spelling && o_obj == "", "obj nul: %v %v %q", r_obj.err, r_obj.write_err, o_obj)
+	}
+
+	// 3. Empty string quoting (CSV) vs refusal (TSV), BOM handling, and non-scalar refusal.
+	{
+		o_ec, r_ec := run_proj(t, `{a: .a, b: .b}`, "{\"a\":\"\",\"b\":\"x\"}\n", json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o_ec)
+		testing.expectf(t, r_ec.err == .None && o_ec == "a,b\n\"\",x\n", "csv empty: %v %q", r_ec.err, o_ec)
+
+		o_et, r_et := run_proj(t, `{a: .a, b: .b}`, "{\"a\":\"\",\"b\":\"x\"}\n", json.Spec.Json, .Lines, .Tsv, true)
+		defer delete(o_et)
+		ref_et, ok_et := r_et.write_err.(write.Refused)
+		testing.expectf(t, r_et.err == .Write_Error && ok_et && ref_et.why == .No_Spelling, "tsv empty: %v %v", r_et.err, r_et.write_err)
+
+		bom_src := "{\"a\":\"\xef\xbb\xbfhi\"}\n"
+		o_bc, r_bc := run_proj(t, `.a`, bom_src, json.Spec.Json, .Lines, .Csv, false)
+		defer delete(o_bc)
+		testing.expectf(t, r_bc.err == .None && o_bc == "\"\xef\xbb\xbfhi\"\n", "csv bom: %v %q", r_bc.err, o_bc)
+
+		o_bt, r_bt := run_proj(t, `.a`, bom_src, json.Spec.Json, .Lines, .Tsv, false)
+		defer delete(o_bt)
+		ref_bt, ok_bt := r_bt.write_err.(write.Refused)
+		testing.expectf(t, r_bt.err == .Write_Error && ok_bt && ref_bt.why == .No_Spelling, "tsv bom: %v %v", r_bt.err, r_bt.write_err)
+
+		// After header, BOM is not at byte 0 of output so TSV allows it and CSV leaves it unquoted.
+		o_bh, r_bh := run_proj(t, `{a}`, bom_src, json.Spec.Json, .Lines, .Tsv, true)
+		defer delete(o_bh)
+		testing.expectf(t, r_bh.err == .None && o_bh == "a\n\xef\xbb\xbfhi\n", "tsv bom after header: %v %q", r_bh.err, o_bh)
+
+		// Non-scalar cell is refused with `.Not_A_Table`.
+		o_ns, r_ns := run_proj(t, `{id}`, "{\"id\":[1]}\n", json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o_ns)
+		ref_ns, ok_ns := r_ns.write_err.(write.Refused)
+		testing.expectf(t, r_ns.err == .Write_Error && ok_ns && ref_ns.why == .Not_A_Table, "non-scalar: %v %v", r_ns.err, r_ns.write_err)
+	}
+
+	// 4. `Exec_Result.has_last` / `last_falsy` tracking (serial & parallel NDJSON and parallel DSV).
+	{
+		o_f, r_f := run_proj(t, `.v`, "{\"v\":true}\n{\"v\":false}\n", json.Spec.Json, .Lines, .Json, false)
+		defer delete(o_f)
+		testing.expect(t, r_f.err == .None && r_f.has_last && r_f.last_falsy)
+
+		o_t, r_t := run_proj(t, `.v`, "{\"v\":false}\n{\"v\":1}\n", json.Spec.Json, .Lines, .Json, false)
+		defer delete(o_t)
+		testing.expect(t, r_t.err == .None && r_t.has_last && !r_t.last_falsy)
+
+		o_obj, r_obj := run_proj(t, `{v}`, "{\"v\":false}\n", json.Spec.Json, .Lines, .Csv, true)
+		defer delete(o_obj)
+		testing.expect(t, r_obj.err == .None && r_obj.has_last && !r_obj.last_falsy)
+
+		// Parallel DSV: `.id, .msg` emits 2 separate lines per row, no header, and tracks `has_last`/`last_falsy`.
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "id,msg,pad\n")
+		for i in 0 ..< 400 {
+			fmt.sbprintf(&sb, "%d,m%d,padding_bytes_%d\n", i, i, i)
+		}
+		o_pd, r_pd := run_proj(t, `.id, .msg`, strings.to_string(sb), dsv.Spec.Csv, .Lines, .Csv, true, {}, runner)
+		defer delete(o_pd)
+		testing.expectf(t, r_pd.err == .None && r_pd.emitted == 800 && r_pd.has_last && !r_pd.last_falsy && strings.has_prefix(o_pd, "0\nm0\n1\nm1\n"),
+			"par dsv stream: err=%v emit=%d has_last=%v falsy=%v", r_pd.err, r_pd.emitted, r_pd.has_last, r_pd.last_falsy)
+	}
+}
+
+@(test)
+regression_ndjson_write_normalizes_indent :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, derr := engine.build(transmute([]u8)string(`[{"a":1},{"b":2}]`), json.Spec.Json)
+	defer tape.destroy(&doc)
+	testing.expect_value(t, derr, nil)
+
+	wopts := write.Options{framing = .Lines, indent = 2, tab = true}
+
+	text, _, werr := engine.write(&doc, json.Spec.Json, wopts)
+	defer delete(text)
+	testing.expect_value(t, werr, nil)
+	testing.expect_value(t, string(text), "[{\"a\":1},{\"b\":2}]\n")
+
+	var_buf: bytes.Buffer
+	bytes.buffer_init_allocator(&var_buf, 0, 64)
+	defer bytes.buffer_destroy(&var_buf)
+	_, wterr := engine.write_to(bytes.buffer_to_stream(&var_buf), &doc, json.Spec.Json, wopts)
+	testing.expect_value(t, wterr, nil)
+	testing.expect_value(t, bytes.buffer_to_string(&var_buf), "[{\"a\":1},{\"b\":2}]\n")
+
+	Row :: struct {
+		a: int,
+	}
+	rows := []Row{{a = 1}, {a = 2}}
+	m_out, merr := engine.marshal(&rows, json.Spec.Json, wopts)
+	defer delete(m_out)
+	testing.expect_value(t, merr, nil)
+	testing.expect_value(t, string(m_out), "[{\"a\":1},{\"a\":2}]\n")
+
+	bytes.buffer_reset(&var_buf)
+	mterr := engine.marshal_to(bytes.buffer_to_stream(&var_buf), &rows, json.Spec.Json, wopts)
+	testing.expect_value(t, mterr, nil)
+	testing.expect_value(t, bytes.buffer_to_string(&var_buf), "[{\"a\":1},{\"a\":2}]\n")
+}
+
+@(test)
+regression_dsv_comments_infer_and_del_escape :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. `.@comment` on CSV preserves root and per-row comments (`keep_facts` with `.None` demand + `dsv.records_scan`).
+	{
+		p, _ := jq.compile(`.@comment`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+
+		src := transmute([]u8)string("#top note\na,b\n#row0 note\n1,2\n3,4\n")
+		dec_lines := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines)
+		lb := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb)
+		res := engine.execute(&pl.contract, &dec_lines, src, {
+			eval = eval_doc_jq_compact,
+			eval_ctx = p,
+			read = {format = tape.Dsv_Options{comment = '#'}},
+			emit = {fn = lines_emit, data = &lb},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb.lines), 2)
+		testing.expect_value(t, lb.lines[0], "[\"row0 note\"]\n")
+		testing.expect_value(t, lb.lines[1], "null\n")
+
+		dec_single := engine.decide(&pl.contract, dsv.Spec.Csv, .Single)
+		lb_s := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_s)
+		res_s := engine.execute(&pl.contract, &dec_single, src, {
+			eval = eval_doc_jq_compact,
+			eval_ctx = p,
+			read = {format = tape.Dsv_Options{comment = '#'}},
+			emit = {fn = lines_emit, data = &lb_s},
+		})
+		testing.expect_value(t, res_s.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lb_s.lines), 1)
+		testing.expect_value(t, lb_s.lines[0], "[\"top note\"]\n")
+	}
+
+	// 2. `Projection_Direct` with `Dsv_Options{infer = true}` quotes typed-looking strings in CSV and refuses them in TSV.
+	{
+		p, _ := jq.compile(`{a, b}`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines)
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		src := transmute([]u8)string("a,b\n\"1\",\"true\"\n2,false\n")
+		sink := Byte_Sink{alloc = context.allocator}
+		defer delete(sink.buf)
+		res := engine.execute(&pl.contract, &dec, src, {
+			direct_out        = .Csv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			read              = {format = tape.Dsv_Options{infer = true}},
+			emit              = {fn = byte_sink_emit, data = &sink},
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, string(sink.buf[:]), "a,b\n\"1\",\"true\"\n2,false\n")
+
+		sink_tsv := Byte_Sink{alloc = context.allocator}
+		defer delete(sink_tsv.buf)
+		res_tsv := engine.execute(&pl.contract, &dec, src, {
+			direct_out        = .Tsv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			read              = {format = tape.Dsv_Options{infer = true}},
+			emit              = {fn = byte_sink_emit, data = &sink_tsv},
+		})
+		ref, ok := res_tsv.write_err.(write.Refused)
+		testing.expectf(t, res_tsv.err == .Write_Error && ok && ref.why == .No_Spelling, "tsv infer: %v %v", res_tsv.err, res_tsv.write_err)
+	}
+
+	// 3. `Projection_Direct` escapes both literal 0x7F and `\u007f` as `\u007f` in JSON output.
+	{
+		p, _ := jq.compile(`.s`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single)
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+		for src in ([?]string{"{\"s\":\"a\x7fb\"}", "{\"s\":\"a\\u007fb\"}"}) {
+			lb := Lines_Buf{alloc = context.allocator}
+			defer destroy_lines(&lb)
+			res := engine.execute(&pl.contract, &dec, transmute([]u8)src, {
+				direct_out = .Json,
+				emit       = {fn = lines_emit, data = &lb},
+			})
+			testing.expect_value(t, res.err, engine.Exec_Error.None)
+			testing.expect_value(t, len(lb.lines), 1)
+			testing.expect_value(t, lb.lines[0], `"a\u007fb"`)
+		}
+	}
+
+	// 4. Parallel DSV `Projection_Direct` respects `dups = .First` vs `.Last` on duplicate headers.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "k,k,pad\n")
+		for i in 0 ..< 400 {
+			fmt.sbprintf(&sb, "first_%d,last_%d,padding_bytes_%d\n", i, i, i)
+		}
+		src := transmute([]u8)strings.to_string(sb)
+		p, _ := jq.compile(`.k`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+
+		for dups, want_prefix in ([2]struct {
+			d: tape.Duplicates,
+			p: string,
+		}{{.First, "first_0\nfirst_1\n"}, {.Last, "last_0\nlast_1\n"}}) {
+			_ = want_prefix
+			dec := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(src), dups = dups.d})
+			sink := Byte_Sink{alloc = context.allocator}
+			defer delete(sink.buf)
+			res := engine.execute(&pl.contract, &dec, src, {
+				direct_out       = .Raw,
+				direct_append_nl = true,
+				coalesce_emit    = true,
+				read             = {dups = dups.d},
+				runner           = runner,
+				emit             = {fn = byte_sink_emit, data = &sink},
+			})
+			testing.expectf(t, res.err == .None && strings.has_prefix(string(sink.buf[:]), dups.p),
+				"dups=%v: err=%v prefix=%q", dups.d, res.err, string(sink.buf[:min(len(sink.buf), 32)]))
+		}
 	}
 }

@@ -135,6 +135,8 @@ Exec_Result :: struct {
 	bad_records: u64,
 	tainted:     bool,
 	reran_whole: bool,
+	has_last:    bool,
+	last_falsy:  bool,
 }
 
 // Executes a single input `src` according to `decision` and `plan`.
@@ -222,6 +224,10 @@ merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 	dst.bad_records += src.bad_records
 	dst.tainted ||= src.tainted
 	dst.reran_whole ||= src.reran_whole
+	if src.has_last {
+		dst.has_last = true
+		dst.last_falsy = src.last_falsy
+	}
 	if src.err != .None {
 		dst.err = src.err
 		dst.read_err = src.read_err
@@ -392,7 +398,13 @@ handle_bad_record :: proc(opts: ^Exec_Options, src: []u8, r_info: tape.Record, r
 @(private)
 prepare_demand :: proc(s: ^query.Source_Demand, keep_facts: bool, alloc: runtime.Allocator) -> (dem: tape.Demand, owned: bool, err: runtime.Allocator_Error) {
 	if s != nil && s.mode == .None {
-		d := tape.demand_of(nil, nil, nil, keep_facts, alloc) or_return
+		if keep_facts {
+			root_paths := [1][]tape.Step{{}}
+			root_grains := [1]tape.Grain{.Exists}
+			d := tape.demand_of(root_paths[:], root_grains[:], nil, true, alloc) or_return
+			return d, true, nil
+		}
+		d := tape.demand_of(nil, nil, nil, false, alloc) or_return
 		return d, true, nil
 	}
 	if s != nil && s.mode == .Partial {

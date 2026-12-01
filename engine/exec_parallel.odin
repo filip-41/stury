@@ -164,6 +164,10 @@ execute_files_parallel :: proc(
 		total.bad_records += sb.res.bad_records
 		total.tainted ||= sb.res.tainted
 		total.reran_whole ||= sb.res.reran_whole
+		if sb.res.has_last {
+			total.has_last = true
+			total.last_falsy = sb.res.last_falsy
+		}
 		if sb.res.err != .None {
 			total.err, total.read_err, total.write_err = sb.res.err, sb.res.read_err, sb.res.write_err
 			return total

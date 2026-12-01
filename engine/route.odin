@@ -334,11 +334,21 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 @(private = "file")
 can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, opts: Route_Options) -> bool {
-	if plan.hints.projection.shape == .None || len(plan.hints.projection.fields) == 0 {
+	pr := &plan.hints.projection
+	if pr.shape == .None || len(pr.fields) == 0 {
 		return false
 	}
 	if !entry.supports_scan || entry.groups_dups || opts.where_mode || opts.comments_out || opts.facts || len(plan.serial_why) > 0 {
 		return false
+	}
+	if pr.shape == .Object {
+		for i in 0 ..< len(pr.fields) {
+			for j in i + 1 ..< len(pr.fields) {
+				if pr.fields[i].key == pr.fields[j].key {
+					return false
+				}
+			}
+		}
 	}
 	return true
 }

@@ -158,7 +158,7 @@ eval_predicate_doc :: proc(
 		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
 		return m, false, e
 	}
-	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp); handled {
+	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp, opts.read.dups); handled {
 		return m, w, e
 	}
 	if !pred_heap_ready^ {
@@ -173,6 +173,7 @@ eval_predicate_doc :: proc(
 eval_simple_compare_fast :: proc(
 	doc: ^tape.Document,
 	cmp: query.Simple_Compare,
+	dups: tape.Duplicates = .Default,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps {
 		return false, false, .None, false
@@ -196,7 +197,7 @@ eval_simple_compare_fast :: proc(
 			if k != .Object {
 				return false, true, .None, true
 			}
-			next, p = tape.member(r, cur, string(s))
+			next, p = tape.member(r, cur, string(s), dups)
 		case tape.Index:
 			if k != .Array {
 				return false, true, .None, true

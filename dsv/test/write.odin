@@ -516,3 +516,118 @@ direct_marshal_options_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expectf(t, s.bad == 0 && s.refused > 0, "sort=%v: bad=%d refused=%d", sort, s.bad, s.refused)
 	}
 }
+
+@(test)
+array_rows_write_without_no_header_and_variable_width :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Fixed-width and variable-width array rows write to CSV and TSV without requiring `no_header`.
+	{
+		doc, derr := json.build(transmute([]u8)string(`[[1,"a,b"],[2,"c"]]`))
+		defer json.destroy(&doc)
+		testing.expect_value(t, derr, nil)
+
+		csv_out, _, cerr := dsv.write(&doc, .Csv)
+		defer delete(csv_out)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(csv_out), "1,\"a,b\"\n2,c\n")
+
+		tsv_out, _, terr := dsv.write(&doc, .Tsv)
+		defer delete(tsv_out)
+		testing.expect_value(t, terr, nil)
+		testing.expect_value(t, string(tsv_out), "1\ta,b\n2\tc\n")
+	}
+	{
+		doc, derr := json.build(transmute([]u8)string(`[[null,null],[1]]`))
+		defer json.destroy(&doc)
+		testing.expect_value(t, derr, nil)
+
+		csv_out, _, cerr := dsv.write(&doc, .Csv)
+		defer delete(csv_out)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(csv_out), ",\n1\n")
+
+		tsv_out, _, terr := dsv.write(&doc, .Tsv)
+		defer delete(tsv_out)
+		testing.expect_value(t, terr, nil)
+		testing.expect_value(t, string(tsv_out), "\t\n1\n")
+	}
+
+	// Streaming `.Lines` writer accepts variable-width array rows without `no_header`.
+	{
+		w: dsv.Writer
+		testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines}), nil)
+		for row in ([?]string{`[1,"x"]`, `[2]`, `[null,null]`}) {
+			doc, derr := json.build(transmute([]u8)row)
+			defer json.destroy(&doc)
+			testing.expect(t, derr == nil && dsv.put(&w, &doc) == nil)
+		}
+		out, werr := dsv.writer_end(&w)
+		defer delete(out)
+		testing.expect_value(t, werr, nil)
+		testing.expect_value(t, string(out), "1,x\n2\n,\n")
+	}
+
+	// Empty array row, lone-null array row, nested container, and mixed object/array rows remain refused.
+	for bad_case in ([?]struct {
+		src: string,
+		why: write.Refusal,
+	}{
+		{`[[]]`, .No_Spelling},
+		{`[[null]]`, .No_Spelling},
+		{`[[[1]]]`, .Not_A_Table},
+		{`[[1,2],{"a":1}]`, .Not_A_Table},
+		{`[{"a":1},[1]]`, .Not_A_Table},
+	}) {
+		doc, derr := json.build(transmute([]u8)bad_case.src)
+		defer json.destroy(&doc)
+		testing.expect_value(t, derr, nil)
+		out, _, werr := dsv.write(&doc, .Csv)
+		defer delete(out)
+		ref, ok := werr.(write.Refused)
+		testing.expectf(t, ok && ref.why == bad_case.why, "%s: got %v want %v", bad_case.src, werr, bad_case.why)
+	}
+}
+
+@(test)
+infer_write_requotes_typed_looking_strings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := `[{"a":"1","b":"true","c":"-0","d":"1e2","e":"false","f":"ok"}]`
+	doc, derr := json.build(transmute([]u8)src)
+	defer json.destroy(&doc)
+	testing.expect_value(t, derr, nil)
+
+	infer_opts := dsv.Write_Options{format = dsv.Dsv_Options{infer = true}}
+	csv_out, _, cerr := dsv.write(&doc, .Csv, infer_opts)
+	defer delete(csv_out)
+	testing.expect_value(t, cerr, nil)
+	testing.expect_value(t, string(csv_out), "a,b,c,d,e,f\n\"1\",\"true\",\"-0\",\"1e2\",\"false\",ok\n")
+
+	// Round-trip under `infer = true`: every cell must read back as `.String`.
+	rt, rerr := dsv.build(csv_out, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	defer dsv.destroy(&rt)
+	testing.expect_value(t, rerr, nil)
+	r := tape.Reader{doc = &rt}
+	row, rp := tape.element(r, tape.ROOT, 0)
+	testing.expect_value(t, rp, tape.Presence.Found)
+	for name in ([?]string{"a", "b", "c", "d", "e", "f"}) {
+		cell, cp := tape.member(r, row, name)
+		testing.expectf(t, cp == .Found && rt.nodes[cell].kind == .String, "col %s: p=%v kind=%v", name, cp, rt.nodes[cell].kind if cp == .Found else tape.Kind.Null)
+	}
+
+	// TSV cannot quote strings, so typed-looking strings under `infer = true` are refused.
+	tsv_out, _, terr := dsv.write(&doc, .Tsv, infer_opts)
+	defer delete(tsv_out)
+	tref, tok := terr.(write.Refused)
+	testing.expectf(t, tok && tref.why == .No_Spelling, "expected No_Spelling for TSV infer string, got %v", terr)
+
+	// Streaming `.Lines` writer respects `infer = true` re-quoting as well.
+	w: dsv.Writer
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = dsv.Dsv_Options{infer = true}}), nil)
+	row_doc, rderr := json.build(transmute([]u8)string(`{"k":"2","b":"false"}`))
+	defer json.destroy(&row_doc)
+	testing.expect(t, rderr == nil && dsv.put(&w, &row_doc) == nil)
+	s_out, serr := dsv.writer_end(&w)
+	defer delete(s_out)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, string(s_out), "k,b\n\"2\",\"false\"\n")
+}

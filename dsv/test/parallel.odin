@@ -624,4 +624,58 @@ parallel_dsv_review_regressions :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, total == 2000 && rp.err == nil, "C2 dsv scan: total=%d err=%v", total, rp.err)
 	}
+
+	// Parallel `dsv.records_scan` with `comment = '#'` preserves identical `.Comment` facts as serial scan.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a,b\n")
+		for i in 0 ..< 1600 {
+			if i % 4 == 0 {
+				fmt.sbprintf(&sb, "#note-%d\n", i)
+			}
+			fmt.sbprintf(&sb, "%d,row_%d_payload_padding\n", i, i)
+		}
+		src := transmute([]u8)strings.to_string(sb)
+		dem, derr := tape.demand_of({{}}, {.Whole}, nil, true)
+		defer tape.destroy_demand(&dem)
+		testing.expect_value(t, derr, nil)
+
+		rs := dsv.records_open(src, .Lines, .Csv, {format = tape.Dsv_Options{comment = '#'}})
+		rp := dsv.records_open(src, .Lines, .Csv, {format = tape.Dsv_Options{comment = '#'}, runner = &pool.runner})
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+
+		out_s := make([]tape.Record, 512)
+		docs_s := make([]tape.Document, 512)
+		out_p := make([]tape.Record, 512)
+		docs_p := make([]tape.Document, 512)
+		defer delete(out_s)
+		defer delete(docs_s)
+		defer delete(out_p)
+		defer delete(docs_p)
+
+		total_s, total_p := 0, 0
+		for {
+			ns := dsv.records_scan(&rs, &dem, out_s, docs_s)
+			np := dsv.records_scan(&rp, &dem, out_p, docs_p)
+			testing.expectf(t, ns == np, "comment scan batch mismatch: ns=%d np=%d", ns, np)
+			if ns == 0 || ns != np {
+				break
+			}
+			for i in 0 ..< ns {
+				fs := tape.facts_of(&docs_s[i], tape.ROOT)
+				fp := tape.facts_of(&docs_p[i], tape.ROOT)
+				testing.expectf(t, len(fs) == len(fp), "rec %d facts len: s=%d p=%d", total_s + i, len(fs), len(fp))
+				if len(fs) == len(fp) && len(fs) > 0 {
+					ts := string(tape.span_bytes(&docs_s[i], fs[0].lo, fs[0].n))
+					tp := string(tape.span_bytes(&docs_p[i], fp[0].lo, fp[0].n))
+					testing.expectf(t, fs[0].kind == fp[0].kind && ts == tp, "rec %d comment mismatch: s=%q p=%q", total_s + i, ts, tp)
+				}
+			}
+			total_s += ns
+			total_p += np
+		}
+		testing.expectf(t, total_s == 1600 && total_p == 1600 && rs.err == nil && rp.err == nil, "total s=%d p=%d err s=%v p=%v", total_s, total_p, rs.err, rp.err)
+	}
 }

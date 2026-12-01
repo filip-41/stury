@@ -300,9 +300,6 @@ stream_shape :: proc(t: ^Table_Write, root: tape.Node_Index, h: Header, objects:
 	if shape != s.shape {
 		return table_refuse(t.w, root + 1, .Not_A_Table)
 	}
-	if shape == .Cells && h.width != s.width {
-		return table_refuse(t.w, root + 1, .Row_Keys)
-	}
 	return true
 }
 

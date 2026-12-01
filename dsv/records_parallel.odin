@@ -47,7 +47,7 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
 		lr.opts.runner, lr.opts.scratch = nil, scratch
 		lr.spec, lr.p, lr.width, lr.count = S, ctx.p, ctx.width, ctx.count
-		lr.refuse, lr.fold, lr.clip = false, ctx.fold, 0
+		lr.refuse, lr.fold, lr.clip, lr.comment_lo, lr.skip_lo = false, ctx.fold, 0, 0, 0
 		lr.held, lr.head, lr.head_lo = ctx.held, ctx.head, 0
 		lr.frame, lr.scan = {}, {}
 		lr.open, lr.started, lr.carried = false, false, false
@@ -55,7 +55,7 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 		return true
 	}
 	lr.src, lr.pos, lr.index, lr.err, lr.at = ctx.src[:chunk.hi], chunk.lo, 0, nil, .Open
-	lr.width, lr.clip = ctx.width, 0
+	lr.width, lr.clip, lr.comment_lo, lr.skip_lo = ctx.width, 0, 0, 0
 	lr.open, lr.carried = false, false
 	return false
 }
@@ -344,5 +344,9 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 		}
 		r.width = saved_width
 	}
-	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
+	got := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
+	if p := r.opts.pieces; p != nil && r.skip_lo != 0 && r.at != .Done {
+		p.keep = min(p.keep, u64(r.skip_lo - 1))
+	}
+	return got
 }

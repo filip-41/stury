@@ -973,3 +973,73 @@ dsv_records_quarantine_and_max_bytes :: proc(t: ^testing.T) {
 	f, is_f := rm.err.(tape.Fault)
 	testing.expectf(t, nm == 1 && is_f && f.kind == .Too_Wide && tape.fault_rule(f).code == "too_long", "dsv max_bytes: nm=%d err=%v", nm, rm.err)
 }
+
+@(test)
+records_scan_preserves_comment_facts_and_dups_refuse :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Headed CSV: comment lines before each row attach as `.Comment` facts on the scanned record.
+	{
+		src := transmute([]u8)string("a,b\n#row1 note\n1,2\n#row2a\n#row2b\n3,4\n")
+		r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{comment = '#'}})
+		defer tape.destroy_records(&r)
+		testing.expect_value(t, r.err, nil)
+
+		dem, derr := tape.demand_of({{}}, {.Whole}, nil, true)
+		defer tape.destroy_demand(&dem)
+		testing.expect_value(t, derr, nil)
+
+		out: [4]tape.Record
+		docs: [4]tape.Document
+		n := dsv.records_scan(&r, &dem, out[:], docs[:])
+		testing.expect_value(t, n, 2)
+		testing.expect_value(t, r.err, nil)
+
+		f0 := tape.facts_of(&docs[0], tape.ROOT)
+		f1 := tape.facts_of(&docs[1], tape.ROOT)
+		testing.expect_value(t, len(f0), 1)
+		testing.expect_value(t, len(f1), 2)
+		testing.expect(t, f0[0].kind == .Comment && string(tape.span_bytes(&docs[0], f0[0].lo, f0[0].n)) == "#row1 note")
+		testing.expect(t, f1[0].kind == .Comment && string(tape.span_bytes(&docs[1], f1[0].lo, f1[0].n)) == "#row2a")
+		testing.expect(t, f1[1].kind == .Comment && string(tape.span_bytes(&docs[1], f1[1].lo, f1[1].n)) == "#row2b")
+	}
+
+	// Headerless CSV (`no_header = true`): leading comments attach to record 0 and subsequent records.
+	{
+		src := transmute([]u8)string("#first\n1,2\n#second\n3,4\n")
+		r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{comment = '#', no_header = true}})
+		defer tape.destroy_records(&r)
+		testing.expect_value(t, r.err, nil)
+
+		dem, derr := tape.demand_of({{}}, {.Exists}, nil, true)
+		defer tape.destroy_demand(&dem)
+		testing.expect_value(t, derr, nil)
+
+		out: [4]tape.Record
+		docs: [4]tape.Document
+		n := dsv.records_scan(&r, &dem, out[:], docs[:])
+		testing.expect_value(t, n, 2)
+		f0 := tape.facts_of(&docs[0], tape.ROOT)
+		f1 := tape.facts_of(&docs[1], tape.ROOT)
+		testing.expect_value(t, len(f0), 1)
+		testing.expect_value(t, len(f1), 1)
+		testing.expect(t, f0[0].kind == .Comment && string(tape.span_bytes(&docs[0], f0[0].lo, f0[0].n)) == "#first")
+		testing.expect(t, f1[0].kind == .Comment && string(tape.span_bytes(&docs[1], f1[0].lo, f1[0].n)) == "#second")
+	}
+
+	// Duplicate headers under `dups = .Refuse` fail `records_open`, whereas `.Default`/`.Last` and `.First` succeed.
+	{
+		dup_src := transmute([]u8)string("a,a\n1,2\n")
+		rr := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Refuse})
+		defer tape.destroy_records(&rr)
+		f, ok := rr.err.(tape.Fault)
+		testing.expectf(t, ok && f.kind == .Duplicate_Key, "expected Duplicate_Key, got %v", rr.err)
+
+		rl := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Default})
+		defer tape.destroy_records(&rl)
+		testing.expect_value(t, rl.err, nil)
+
+		rf := dsv.records_open(dup_src, .Lines, .Csv, {dups = .First})
+		defer tape.destroy_records(&rf)
+		testing.expect_value(t, rf.err, nil)
+	}
+}

@@ -22,6 +22,8 @@ Records :: struct {
 	refuse:        bool, // the records were opened under `.Refuse`, which their header judges and their reads take as `.Default`
 	fold:          bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
 	clip:          u64, // the end of a record a fold's walk read past, an unclosed quote having moved it to its line, which the record's walk alone ends at
+	comment_lo:    int, // 1-based byte offset of skipped comment lines before the current record, 0 for none
+	skip_lo:       int, // 1-based byte offset of comment lines skipped across windows before the next record
 	held:          []tape.Token, // the header's keys the batch being read gives each record's cells
 	keys:          [FRAME_KEYS]tape.Token,
 	// What the header's keys index: the text, or in a text in pieces a copy of the header's bytes, from `head_lo`.
@@ -150,9 +152,15 @@ frame_window :: proc(r: ^Records, $S: Spec, more: bool, $CLIP: bool) -> (lo, cut
 		if r.p.comment != 0 && !skipped_judged(r, from - f.pending, more) {
 			return
 		}
+		when CLIP {
+			if r.p.comment != 0 && r.skip_lo == 0 && (f.i > from || f.comment) {
+				r.skip_lo = from + 1
+			}
+		}
 		r.pos = u64(f.i - f.pending)
 		if !found {
 			if !more {
+				r.skip_lo = 0
 				r.at = .Done
 			}
 			return
@@ -166,6 +174,9 @@ frame_window :: proc(r: ^Records, $S: Spec, more: bool, $CLIP: bool) -> (lo, cut
 	lo = r.pos
 	f.i = min(r.scan.line_end + 1, n)
 	r.open, r.pos = false, u64(f.i)
+	when CLIP {
+		r.comment_lo, r.skip_lo = r.skip_lo, 0
+	}
 	return lo, u64(r.scan.line_end_lo), true
 }
 
@@ -457,9 +468,15 @@ record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
 		}
 		return frame_window(r, S, !p.last, true)
 	}
-	lo = u64(record_start(r.src, int(r.pos), r.p.comment))
-	if lo != r.pos && r.p.comment != 0 && !skipped_judged(r, int(r.pos), false, int(lo)) {
-		return
+	prev := int(r.pos)
+	lo = u64(record_start(r.src, prev, r.p.comment))
+	if lo != r.pos && r.p.comment != 0 {
+		if !skipped_judged(r, prev, false, int(lo)) {
+			return
+		}
+		r.comment_lo = prev + 1
+	} else {
+		r.comment_lo = 0
 	}
 	if lo >= u64(len(r.src)) {
 		r.at = .Done
@@ -558,6 +575,11 @@ record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo,
 	}
 	pass_start(&w, int(cut), h, r.p, r.opts.budget.steps)
 	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
+	when H == build.Scanner {
+		if r.p.comment != 0 && r.comment_lo != 0 {
+			w.held = r.comment_lo
+		}
+	}
 	if r.opts.pieces != nil {
 		when H == build.Finder {
 			h.key_text = r.head

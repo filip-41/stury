@@ -1,5 +1,6 @@
 package engine
 
+import "base:intrinsics"
 import "base:runtime"
 import "stury:dsv"
 import "stury:lib/base/kernel"
@@ -73,7 +74,7 @@ append_spaces :: #force_inline proc(out: ^[dynamic]u8, n: int) -> runtime.Alloca
 // Directly serializes a strict canonical JSON document (`Compact` or `Pretty2`) into `buf`
 // without `query.Heap` conversion. Returns false (restoring `len(buf)`) on partial/dup/OOM edge cases.
 @(private)
-append_fast_json_doc :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_Json_Mode, append_nl: bool) -> bool #no_bounds_check {
+append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_Json_Mode, append_nl: bool) -> bool #no_bounds_check {
 	if mode == .None || len(doc.nodes) == 0 {
 		return false
 	}
@@ -83,7 +84,6 @@ append_fast_json_doc :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_
 		resize(buf, saved)
 		return false
 	}
-	check_dups := doc.partial != nil
 	frames: [64]Fast_Json_Frame = ---
 	depth := 0
 	obj_keys: [64]tape.Node = ---
@@ -96,7 +96,7 @@ append_fast_json_doc :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_
 		for depth > 0 && idx >= frames[depth - 1].end_idx {
 			depth -= 1
 			f := &frames[depth]
-			if check_dups && f.is_obj {
+			if f.is_obj {
 				key_count = f.key_start
 			}
 			if pretty {
@@ -128,29 +128,27 @@ append_fast_json_doc :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_
 				return false
 			}
 			top := &frames[depth - 1]
-			if check_dups {
-				if key_count >= len(obj_keys) {
-					resize(buf, saved)
-					return false
-				}
-				h := u32(t.n) * 0x9e3779b1
-				if t.n > 0 {
-					h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
-				}
-				bit := u64(1) << (h & 63)
-				if top.key_bloom & bit != 0 {
-					kraw := src[t.lo:][:t.n]
-					for k in obj_keys[top.key_start:key_count] {
-						if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
-							resize(buf, saved)
-							return false
-						}
+			if intrinsics.expect(key_count >= len(obj_keys), false) {
+				resize(buf, saved)
+				return false
+			}
+			h := u32(t.n) * 0x9e3779b1
+			if t.n > 0 {
+				h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
+			}
+			bit := u64(1) << (h & 63)
+			if intrinsics.expect(top.key_bloom & bit != 0, false) {
+				kraw := src[t.lo:][:t.n]
+				for k in obj_keys[top.key_start:key_count] {
+					if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
+						resize(buf, saved)
+						return false
 					}
 				}
-				top.key_bloom |= bit
-				obj_keys[key_count] = t
-				key_count += 1
 			}
+			top.key_bloom |= bit
+			obj_keys[key_count] = t
+			key_count += 1
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
 			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
 			if _, aerr := append(buf, "\": " if pretty else "\":"); aerr != nil { resize(buf, saved); return false }
