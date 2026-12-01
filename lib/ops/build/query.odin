@@ -21,8 +21,26 @@ query :: proc(r: tape.Reader, demand: ^tape.Demand, opts := tape.Options{}, allo
 	scratch := hook.scratch(opts, a, &scratch_local)
 	room: Query_Room = ---
 	dups := tape.read_dups(format, opts.dups) if format != nil else (opts.dups if opts.dups != .Default else .Last)
-	q := Query{r = r, demand = demand, allocator = a, scratch = scratch, ctx = context, room = &room, most = tape.read_depth(opts), steps = opts.budget.steps, pending = -1, dups = dups}
-	room_list(&q.answers, room.answers[:], scratch)
+	simple_mode := len(demand.paths) == 1 && !demand.deep
+	q := Query{
+		r           = r,
+		demand      = demand,
+		allocator   = a,
+		scratch     = scratch,
+		ctx         = context,
+		room        = &room,
+		budget      = &m.main if opts.budget.memory != 0 else nil,
+		most        = tape.read_depth(opts),
+		steps       = opts.budget.steps,
+		pending     = -1,
+		dups        = dups,
+		simple_mode = simple_mode,
+	}
+	if simple_mode {
+		room_list(&q.simple, room.answers[:], scratch)
+	} else {
+		room_list(&q.answers, room.answers[:], scratch)
+	}
 	room_list(&q.frames, room.frames[:], scratch)
 	room_list(&q.live, room.live[:], scratch)
 	room_list(&q.picks, room.picks[:], scratch)
@@ -42,31 +60,35 @@ query :: proc(r: tape.Reader, demand: ^tape.Demand, opts := tape.Options{}, allo
 
 @(private = "file")
 Query :: struct {
-	r:         tape.Reader,
-	demand:    ^tape.Demand,
-	answers:   [dynamic]Query_Answer,
-	frames:    [dynamic]Query_Frame,
-	live:      [dynamic]u32,
-	picks:     [dynamic]u32,
-	pairs:     [dynamic]Query_Pair,
-	made:      [dynamic]u32,
-	allocator: runtime.Allocator,
-	scratch:   runtime.Allocator,
-	ctx:       runtime.Context,
-	room:      ^Query_Room,
-	most:      u64,
-	steps:     u64,
-	opened:    u64,
-	pending:   int, // limited paths still below `limit` when every path is limited, else -1
-	over:      tape.Error,
-	dups:      tape.Duplicates,
-	unsorted:  bool,
+	r:           tape.Reader,
+	demand:      ^tape.Demand,
+	answers:     [dynamic]Query_Answer,
+	simple:      [dynamic]Query_Simple, // used instead of `answers` when `simple_mode`
+	frames:      [dynamic]Query_Frame,
+	live:        [dynamic]u32,
+	picks:       [dynamic]u32,
+	pairs:       [dynamic]Query_Pair,
+	made:        [dynamic]u32,
+	allocator:   runtime.Allocator,
+	scratch:     runtime.Allocator,
+	ctx:         runtime.Context,
+	room:        ^Query_Room,
+	budget:      ^hook.Memory_Budget,
+	most:        u64,
+	steps:       u64,
+	opened:      u64,
+	last_pos:    u64,
+	pending:     int, // limited paths still below `limit` when every path is limited, else -1
+	over:        tape.Error,
+	dups:        tape.Duplicates,
+	unsorted:    bool,
+	simple_mode: bool, // `len(demand.paths) == 1 && !demand.deep`
 }
 
 // Raw byte arrays keep `Query_Room` padding-free so `room: Query_Room = ---` is not zeroed on entry.
 @(private = "file")
 Query_Room :: struct #align (16) {
-	answers: [32 * size_of(Query_Answer)]u8,
+	answers: [256 * size_of(Query_Answer)]u8,
 	frames:  [8 * size_of(Query_Frame)]u8,
 	live:    [32 * size_of(u32)]u8,
 	picks:   [32 * size_of(u32)]u8,
@@ -84,6 +106,15 @@ room_list :: proc "contextless" (list: ^[dynamic]$T, room: []u8, allocator: runt
 @(private = "file")
 query_in_room :: #force_inline proc "contextless" (q: ^Query, p: rawptr) -> bool {
 	return uintptr(p) - uintptr(q.room) < size_of(Query_Room)
+}
+
+@(private = "file", require_results)
+query_reserve :: #force_inline proc "contextless" (q: ^Query, list: ^[dynamic]$T, more: int) -> runtime.Allocator_Error {
+	raw := (^runtime.Raw_Dynamic_Array)(list)
+	if raw.cap - raw.len >= more {
+		return nil
+	}
+	return query_grow(q, raw, size_of(T), align_of(T), raw.len + more)
 }
 
 @(private = "file", require_results)
@@ -117,15 +148,19 @@ query_grow :: #force_no_inline proc "contextless" (q: ^Query, list: ^runtime.Raw
 		return .Out_Of_Memory
 	}
 	context = q.ctx
-	doubled := 2 * list.cap if list.cap <= max_items / 2 else max_items
-	want := min(max(doubled, 8, least), max_items)
-	need := want * size
+	cur_cap := list.cap
 	in_room := query_in_room(q, list.data)
-	data, _, err := alloc_backoff(nil if in_room else list.data, list.cap, want, want, size, align, list.allocator)
+	doubled := 2 * cur_cap if cur_cap <= max_items / 2 else max_items
+	want := min(max(doubled, 8, least), max_items)
+	if q.budget == nil && (size == size_of(Query_Answer) || size == size_of(Query_Simple)) && cur_cap < 65_536 && cur_cap <= max_items / 4 {
+		want = min(max(4 * cur_cap, want), max_items)
+	}
+	want = budget_grow_cap(q.budget, want, least, 0 if in_room else cur_cap, max_items, size)
+	data, got, err := alloc_backoff(nil if in_room else list.data, cur_cap, want, least, size, align, list.allocator)
 	if err != nil {
 		return err
 	}
-	if len(data) < need {
+	if len(data) < got * size {
 		if in_room {
 			runtime.mem_free_bytes(data, list.allocator)
 		} else {
@@ -133,12 +168,23 @@ query_grow :: #force_no_inline proc "contextless" (q: ^Query, list: ^runtime.Raw
 		}
 		return .Out_Of_Memory
 	}
-	if in_room {
+	if in_room && list.len > 0 {
 		runtime.mem_copy_non_overlapping(raw_data(data), list.data, list.len * size)
 	}
-	list.data, list.cap = raw_data(data), want
+	list.data, list.cap = raw_data(data), got
 	return nil
 }
+
+// Direct 8-byte answer layout for single-path non-deep queries (`simple_mode`), matching `tape.Partial.answers`.
+@(private = "file")
+Query_Simple :: struct {
+	node:    tape.Node_Index,
+	outcome: tape.Presence,
+}
+
+#assert(size_of(Query_Simple) == size_of(type_of(tape.Partial{}.answers[0])))
+#assert(offset_of(Query_Simple, node) == offset_of(type_of(tape.Partial{}.answers[0]), node))
+#assert(offset_of(Query_Simple, outcome) == offset_of(type_of(tape.Partial{}.answers[0]), outcome))
 
 // Answer and its document-order key: at `place`, or just before `place` (`before = true`) for container-close misses.
 @(private = "file")
@@ -158,11 +204,12 @@ Query_Frame :: struct {
 	count:                   int, // array length, or -1 when unknown on a partial document
 	at:                      tape.Node_Index,
 	live, n_live:            u32,
-	pairs, n_pairs, pair_at: u32,
+	pairs, n_pairs, pair_at: u32, // when `all_only`, `n_pairs == 0` and `pair_at` holds the single unbounded `All` target
 	next:                    u32,
 	walks:                   bool,
 	deep_names:              bool, // `.Deep` `Name` edges matched inline during `walk`
 	object:                  bool,
+	all_only:                bool, // `!dm.deep && walks && n_live == 1 && n_pairs == 0` with one unbounded `All` edge
 }
 
 when size_of(int) == 8 {
@@ -191,12 +238,25 @@ query_walk :: proc(q: ^Query) -> runtime.Allocator_Error {
 		}
 		return nil
 	}
-	query_push(q, &q.picks, 0) or_return
-	query_visit(q, at, tape.NO_NODE) or_return
+	if !dm.deep {
+		query_root_fast(q, at) or_return
+	} else {
+		query_push(q, &q.picks, 0) or_return
+		query_visit(q, at, tape.NO_NODE) or_return
+	}
 	for len(q.frames) > 0 && q.pending != 0 {
-		query_step(q) or_return
+		if !dm.deep && q.frames[len(q.frames) - 1].all_only {
+			query_step_all_only(q) or_return
+		} else {
+			query_step(q) or_return
+		}
 	}
 	return nil
+}
+
+@(private = "file", require_results)
+query_root_fast :: #force_no_inline proc(q: ^Query, at: tape.Node_Index) -> runtime.Allocator_Error {
+	return query_visit_one(q, at, tape.NO_NODE, 0)
 }
 
 @(private = "file", cold, require_results)
@@ -232,6 +292,231 @@ query_enter :: #force_inline proc "contextless" (q: ^Query, at: tape.Node_Index,
 query_spent :: #force_no_inline proc "contextless" (q: ^Query, at: tape.Node_Index, kind: tape.Budget_Kind) -> runtime.Allocator_Error {
 	q.over = tape.Exceeded{at = q.r.doc.nodes[at].lo, kind = kind}
 	return .Out_Of_Memory
+}
+
+// Direct evaluation of a single-edge leaf step (`Name`, `Index`, or unbounded `All`) on container `at` without
+// pushing a `Query_Frame` or `Query_Pair`. Returns `handled = true` when the step was fully evaluated inline.
+// `#no_bounds_check` invariants: `at < len(q.r.doc.nodes)`, `dn` is a non-deep compiled `Demand_Node` with
+// `dn.n_edges == 1`, and `step_enters(dm.edges[dn.edges].step, node.kind)` holds.
+@(private = "file", require_results)
+query_leaf_step :: #force_inline proc(q: ^Query, at: tape.Node_Index, depth: u64, dn: ^type_of(q.demand.nodes[0]), node: tape.Node) -> (handled: bool, err: runtime.Allocator_Error) #no_bounds_check {
+	dm := q.demand
+	e := dm.edges[dn.edges]
+	to := e.to
+	leaf := &dm.nodes[to]
+	if leaf.n_edges != 0 || leaf.descend != 0 {
+		return false, nil
+	}
+	#partial switch s in e.step {
+	case tape.Name:
+		if q.dups != .Group {
+			query_enter(q, at, depth + 1) or_return
+			child, p := tape.member(q.r, at, string(s), q.dups)
+			if p == .Found {
+				return true, query_ends(q, child, to)
+			}
+			return true, query_missed(q, at, to, p, depth + 1)
+		}
+	case tape.Index:
+		query_enter(q, at, depth + 1) or_return
+		child, p := tape.element(q.r, at, int(s))
+		if p == .Found {
+			return true, query_ends(q, child, to)
+		}
+		return true, query_missed(q, at, to, p, depth + 1)
+	case tape.All:
+		doc := q.r.doc
+		if s.limit <= 0 && !dm.limited && doc.partial == nil && doc.ext == nil && node.spelling & tape.CONTAINER_PARTIAL == 0 && leaf.n_ends == 1 {
+			query_enter(q, at, depth + 1) or_return
+			return true, query_emit_all(q, at, node, dm.ends[leaf.ends])
+		}
+	}
+	return false, nil
+}
+
+// Emits every direct child value of a whole, non-tabular container `at` for a single-end unbounded `All` leaf.
+// `#no_bounds_check` invariants: `at < len(q.r.doc.nodes)`, `at + node.n <= len(q.r.doc.nodes)`, `doc.partial == nil`,
+// `doc.ext == nil`, `node.spelling & CONTAINER_PARTIAL == 0`, and `node.kind` is `.Object` or `.Array`.
+@(private = "file", require_results)
+query_emit_all :: #force_inline proc "contextless" (q: ^Query, at: tape.Node_Index, node: tape.Node, path: u32) -> runtime.Allocator_Error #no_bounds_check {
+	nodes := raw_data(q.r.doc.nodes)
+	child_n := node.spelling & tape.MAX_CHILDREN
+	end := at + tape.Node_Index(node.n)
+	if q.simple_mode {
+		if node.kind == .Object {
+			if node.n == 1 + 2 * u32(child_n) {
+				if child_n == 0 {
+					return nil
+				}
+				n := int(child_n)
+				query_reserve(q, &q.simple, n) or_return
+				raw := (^runtime.Raw_Dynamic_Array)(&q.simple)
+				dst := ([^]Query_Simple)(raw.data)[raw.len:]
+				v := at + 2
+				for j in 0 ..< n {
+					dst[j] = {v, .Found}
+					v += 2
+				}
+				raw.len += n
+				return nil
+			}
+			for k := at + 1; k < end; {
+				v := k + 1
+				query_push(q, &q.simple, Query_Simple{v, .Found}) or_return
+				vn := nodes[v]
+				k = v + (tape.Node_Index(vn.n) if vn.kind > .Plain else 1)
+			}
+			return nil
+		}
+		if node.n == 1 + u32(child_n) {
+			if child_n == 0 {
+				return nil
+			}
+			n := int(child_n)
+			query_reserve(q, &q.simple, n) or_return
+			raw := (^runtime.Raw_Dynamic_Array)(&q.simple)
+			dst := ([^]Query_Simple)(raw.data)[raw.len:]
+			v := at + 1
+			for j in 0 ..< n {
+				dst[j] = {v, .Found}
+				v += 1
+			}
+			raw.len += n
+			return nil
+		}
+		for v := at + 1; v < end; {
+			query_push(q, &q.simple, Query_Simple{v, .Found}) or_return
+			vn := nodes[v]
+			v += tape.Node_Index(vn.n) if vn.kind > .Plain else 1
+		}
+		return nil
+	}
+	if node.kind == .Object {
+		if node.n == 1 + 2 * u32(child_n) {
+			if child_n == 0 {
+				return nil
+			}
+			n := int(child_n)
+			query_reserve(q, &q.answers, n) or_return
+			first_pos := 2 * u64(at + 2)
+			if first_pos < q.last_pos {
+				q.unsorted = true
+			}
+			raw := (^runtime.Raw_Dynamic_Array)(&q.answers)
+			dst := ([^]Query_Answer)(raw.data)[raw.len:]
+			v := at + 2
+			for j in 0 ..< n {
+				dst[j] = {v, path, v, .Found, false}
+				v += 2
+			}
+			raw.len += n
+			q.last_pos = 2 * u64(v - 2)
+			return nil
+		}
+		for k := at + 1; k < end; {
+			v := k + 1
+			query_answer(q, v, path, .Found, 2 * u64(v), 0) or_return
+			vn := nodes[v]
+			k = v + (tape.Node_Index(vn.n) if vn.kind > .Plain else 1)
+		}
+		return nil
+	}
+	if node.n == 1 + u32(child_n) {
+		if child_n == 0 {
+			return nil
+		}
+		n := int(child_n)
+		query_reserve(q, &q.answers, n) or_return
+		first_pos := 2 * u64(at + 1)
+		if first_pos < q.last_pos {
+			q.unsorted = true
+		}
+		raw := (^runtime.Raw_Dynamic_Array)(&q.answers)
+		dst := ([^]Query_Answer)(raw.data)[raw.len:]
+		v := at + 1
+		for j in 0 ..< n {
+			dst[j] = {v, path, v, .Found, false}
+			v += 1
+		}
+		raw.len += n
+		q.last_pos = 2 * u64(v - 1)
+		return nil
+	}
+	for v := at + 1; v < end; {
+		query_answer(q, v, path, .Found, 2 * u64(v), 0) or_return
+		vn := nodes[v]
+		v += tape.Node_Index(vn.n) if vn.kind > .Plain else 1
+	}
+	return nil
+}
+
+// Fast single-pick visit for non-deep demands (`!q.demand.deep`), avoiding `q.picks` clears/pushes.
+// `#no_bounds_check` invariants: `at < len(q.r.doc.nodes)`, `n < len(q.demand.nodes)`, and `!q.demand.deep`.
+@(private = "file", require_results)
+query_visit_one :: #force_inline proc(q: ^Query, at, owner: tape.Node_Index, n: u32) -> runtime.Allocator_Error #no_bounds_check {
+	dm := q.demand
+	node := q.r.doc.nodes[at]
+	dn := &dm.nodes[n]
+	if dn.n_ends > 0 {
+		query_ends(q, at, n) or_return
+	}
+	if dn.n_edges == 0 {
+		return nil
+	}
+	depth := u64(len(q.frames))
+	if dn.n_edges == 1 {
+		e := dm.edges[dn.edges]
+		if !step_enters(e.step, node.kind) {
+			return paths_fail(q, dm, e.to, tape.step_refused(node.kind), depth, at, owner, 2 * u64(at), query_answer)
+		}
+		if q.pending == 0 {
+			return nil
+		}
+		if query_leaf_step(q, at, depth, dn, node) or_return {
+			return nil
+		}
+		query_cut(&q.picks, 0)
+		query_push(q, &q.picks, n) or_return
+		return query_open(q, at)
+	}
+	// Multi-name leaf fast path on non-limited objects: look up each `Name` edge directly without pushing a frame or pairs.
+	if node.kind == .Object && q.dups != .Group && !dm.limited && dn.n_edges == dn.names {
+		all_leaves := true
+		for &e in dm.edges[dn.edges:][:dn.n_edges] {
+			if leaf := &dm.nodes[e.to]; leaf.n_edges != 0 || leaf.descend != 0 {
+				all_leaves = false
+				break
+			}
+		}
+		if all_leaves {
+			query_enter(q, at, depth + 1) or_return
+			for &e in dm.edges[dn.edges:][:dn.n_edges] {
+				if name, ok := e.step.(tape.Name); ok {
+					child, p := tape.member(q.r, at, string(name), q.dups)
+					if p == .Found {
+						query_ends(q, child, e.to) or_return
+					} else {
+						query_missed(q, at, e.to, p, depth + 1) or_return
+					}
+				}
+			}
+			return nil
+		}
+	}
+	enters := false
+	for &e in dm.edges[dn.edges:][:dn.n_edges] {
+		if step_enters(e.step, node.kind) {
+			enters = true
+		} else {
+			paths_fail(q, dm, e.to, tape.step_refused(node.kind), depth, at, owner, 2 * u64(at), query_answer) or_return
+		}
+	}
+	if enters && q.pending != 0 {
+		query_cut(&q.picks, 0)
+		query_push(q, &q.picks, n) or_return
+		return query_open(q, at)
+	}
+	return nil
 }
 
 // Invariants: `at < len(q.r.doc.nodes)` and `q.picks` holds valid indices into compiled `q.demand.nodes`.
@@ -363,6 +648,12 @@ query_open :: #force_no_inline proc(q: ^Query, at: tape.Node_Index) -> runtime.A
 			}
 		} else {
 			f.walk = c
+			if !dm.deep && f.n_live == 1 && f.n_pairs == 0 {
+				if dn := &dm.nodes[q.live[f.live]]; dn.n_edges == 1 && .Alls in dn.flags && .Bounded not_in dn.flags {
+					f.all_only = true
+					f.pair_at = dm.edges[dn.edges].to
+				}
+			}
 		}
 	}
 	pairs := q.pairs[f.pairs:]
@@ -417,6 +708,38 @@ query_pair_before :: proc(a, b: Query_Pair) -> bool {
 	return a.child < b.child
 }
 
+// Tight loop over a non-deep walking frame with a single unbounded `All` edge (`f.all_only`), kept out of
+// `query_step` so multi-path and deep frames stay lean in registers.
+// `#no_bounds_check` invariants: `len(q.frames) > 0`, top frame has `f.all_only && f.walks`, and `!q.demand.deep`.
+@(private = "file", require_results)
+query_step_all_only :: #force_no_inline proc(q: ^Query) -> runtime.Allocator_Error #no_bounds_check {
+	frame_idx := len(q.frames) - 1
+	f := &q.frames[frame_idx]
+	at := f.at
+	to := f.pair_at
+	for q.pending != 0 {
+		_, child, p := tape.next_child(q.r, &f.walk, .Group)
+		if p == .Missing {
+			query_close(q)
+			return nil
+		}
+		if p != .Found {
+			paths_fail(q, q.demand, to, .Not_Loaded, 0, at, at, 2 * u64(f.walk.next) - 1, query_answer) or_return
+			if f.count < 0 {
+				query_close(q)
+				return nil
+			}
+			continue
+		}
+		f.next += 1
+		query_visit_one(q, child, at, to) or_return
+		if len(q.frames) - 1 != frame_idx {
+			return nil
+		}
+	}
+	return nil
+}
+
 // Invariants: `len(q.frames) > 0`; top frame's `at`, `live[:n_live]`, and `pairs[:n_pairs]` are in bounds.
 // `f.pairs` stays fixed for `query_close`; `f.pair_at` tracks pairs consumed while walking so `query_walked` drains any remainder.
 @(private = "file", require_results)
@@ -442,7 +765,7 @@ query_step :: proc(q: ^Query) -> runtime.Allocator_Error #no_bounds_check {
 	key, child, p := tape.next_child(q.r, &f.walk, .Group)
 	past := f.count < 0 && p == .Not_Loaded
 	if p == .Missing {
-		query_walked(f)
+		query_walked(q, f)
 		return nil
 	}
 	index := u64(f.next)
@@ -491,7 +814,7 @@ query_step :: proc(q: ^Query) -> runtime.Allocator_Error #no_bounds_check {
 		}
 	}
 	if past {
-		query_walked(f)
+		query_walked(q, f)
 		return nil
 	}
 	if p != .Found || len(q.picks) == 0 {
@@ -514,19 +837,25 @@ query_key_maybe :: #force_inline proc "contextless" (doc: ^tape.Document, key: t
 }
 
 @(private = "file")
-query_walked :: proc(f: ^Query_Frame) {
+query_walked :: #force_inline proc(q: ^Query, f: ^Query_Frame) {
+	if f.pair_at == f.n_pairs {
+		query_close(q)
+		return
+	}
 	tape.destroy_children(&f.walk)
 	f.walks, f.next = false, f.pair_at
 }
 
 @(private = "file")
-query_close :: proc(q: ^Query) {
-	f := pop(&q.frames)
+query_close :: #force_inline proc(q: ^Query) #no_bounds_check {
+	n := len(q.frames) - 1
+	f := &q.frames[n]
 	if f.walks {
 		tape.destroy_children(&f.walk)
 	}
 	query_cut(&q.live, f.live)
 	query_cut(&q.pairs, f.pairs)
+	query_cut(&q.frames, u32(n))
 }
 
 // `pos` encodes document order: `2 * node` at a node, `2 * end - 1` just before `end` (`before = true`).
@@ -545,11 +874,16 @@ query_answer :: #force_inline proc "contextless" (q: ^Query, node: tape.Node_Ind
 			}
 		}
 	}
-	a := Query_Answer{node, path, tape.Node_Index((pos + 1) / 2), outcome, pos & 1 != 0}
-	if n := len(q.answers); n > 0 && query_answer_before(a, q.answers[n - 1]) {
-		q.unsorted = true
+	if q.simple_mode {
+		return query_push(q, &q.simple, Query_Simple{node, outcome})
 	}
-	return query_push(q, &q.answers, a)
+	if q.demand.deep {
+		if pos < q.last_pos {
+			q.unsorted = true
+		}
+		q.last_pos = pos
+	}
+	return query_push(q, &q.answers, Query_Answer{node, path, tape.Node_Index((pos + 1) / 2), outcome, pos & 1 != 0})
 }
 
 @(private = "file")
@@ -580,35 +914,45 @@ query_partial_holds :: #force_no_inline proc "contextless" (doc: ^tape.Document,
 
 @(private = "file", require_results)
 query_document :: proc(q: ^Query) -> (result: tape.Document, err: runtime.Allocator_Error) {
-	dm := q.demand
 	doc := q.r.doc
-	answers := q.answers[:]
-	if q.unsorted {
-		slice.stable_sort_by(answers, proc(a, b: Query_Answer) -> bool { return query_answer_before(a, b) })
-	}
-	paths := len(dm.paths)
-	if paths > cap(q.live) {
-		query_grow(q, (^runtime.Raw_Dynamic_Array)(&q.live), size_of(u32), align_of(u32), paths) or_return
-	}
-	query_cut(&q.live, u32(paths))
-	runtime.mem_zero(raw_data(q.live), paths * size_of(u32))
-	kept := q.live[:]
-	live := 0
-	for a in answers {
-		if limit := dm.paths[a.path].limit; limit == 0 || kept[a.path] < limit {
-			kept[a.path] += 1
-			live += 1
+	x: ^tape.Partial
+	if q.simple_mode {
+		live := len(q.simple)
+		x = tape.partial_block(1, live, 0, 0, 0, q.dups, q.allocator) or_return
+		x.starts[1] = u32(live)
+		if live > 0 {
+			runtime.mem_copy_non_overlapping(raw_data(x.answers), raw_data(q.simple), live * size_of(Query_Simple))
 		}
-	}
-	x := tape.partial_block(paths, live, 0, 0, 0, q.dups, q.allocator) or_return
-	for p in 0 ..< paths {
-		x.starts[p + 1] = x.starts[p] + kept[p]
-	}
-	copy(kept, x.starts[:paths])
-	for a in answers {
-		if kept[a.path] < x.starts[a.path + 1] {
-			x.answers[kept[a.path]] = {a.node, a.outcome}
-			kept[a.path] += 1
+	} else {
+		dm := q.demand
+		answers := q.answers[:]
+		if q.unsorted {
+			slice.stable_sort_by(answers, proc(a, b: Query_Answer) -> bool { return query_answer_before(a, b) })
+		}
+		paths := len(dm.paths)
+		if paths > cap(q.live) {
+			query_grow(q, (^runtime.Raw_Dynamic_Array)(&q.live), size_of(u32), align_of(u32), paths) or_return
+		}
+		query_cut(&q.live, u32(paths))
+		runtime.mem_zero(raw_data(q.live), paths * size_of(u32))
+		kept := q.live[:]
+		live := 0
+		for a in answers {
+			if limit := dm.paths[a.path].limit; limit == 0 || kept[a.path] < limit {
+				kept[a.path] += 1
+				live += 1
+			}
+		}
+		x = tape.partial_block(paths, live, 0, 0, 0, q.dups, q.allocator) or_return
+		for p in 0 ..< paths {
+			x.starts[p + 1] = x.starts[p] + kept[p]
+		}
+		copy(kept, x.starts[:paths])
+		for a in answers {
+			if kept[a.path] < x.starts[a.path + 1] {
+				x.answers[kept[a.path]] = {a.node, a.outcome}
+				kept[a.path] += 1
+			}
 		}
 	}
 	if src := doc.partial; src != nil {
@@ -636,11 +980,12 @@ query_free :: proc(q: ^Query) {
 	}
 	free_list :: #force_inline proc(q: ^Query, list: ^[dynamic]$T) {
 		raw := (^runtime.Raw_Dynamic_Array)(list)
-		if !query_in_room(q, raw.data) {
+		if raw.data != nil && !query_in_room(q, raw.data) {
 			runtime.mem_free_with_size(raw.data, raw.cap * size_of(T), raw.allocator)
 		}
 	}
 	free_list(q, &q.answers)
+	free_list(q, &q.simple)
 	free_list(q, &q.frames)
 	free_list(q, &q.live)
 	free_list(q, &q.picks)

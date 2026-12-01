@@ -57,33 +57,44 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 	if t.role == .Key {
 		f := &h.frames.data[h.frames.len - 1]
 		h.picks.len = 0
-		if .Alls not_in f.flags && scan_key_unmatched(h, f, t) {
-			when KEY_SKIP {
-				if .Passes in f.flags && h.key_skips {
-					f.count += 1
-					return s, .Skip
+		if .Alls not_in f.flags {
+			if scan_key_unmatched(h, f, t) {
+				when KEY_SKIP {
+					if .Passes in f.flags && h.key_skips {
+						f.count += 1
+						return s, .Skip
+					}
 				}
+				return s, .Next
 			}
-			return s, .Next
-		}
-		// Fast paths for short undecoded scalar keys in non-deep `.Passes` frames: check unmatched bitmasks first,
-		// delay `h.key`/`h.has_key` until match, avoid `h.live`, and move duplicate/slow handling out-of-line.
-		if f.u.obj.named != 0 && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
-			e := f.u.obj.named - 1
-			edge := &h.demand.edges[e]
-			if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
-				scan_key_hit(h, f, t, e, edge.to, true)
-			}
-		} else if .Names in f.flags && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
-			dm := h.demand
-			node := &dm.nodes[h.live.data[f.live]]
-			for e in node.edges ..< node.edges + node.n_edges {
-				edge := &dm.edges[e]
+			// Fast paths for short undecoded scalar keys in non-deep `.Passes` frames: check unmatched bitmasks first,
+			// delay `h.key`/`h.has_key` until match, avoid `h.live`, and move duplicate/slow handling out-of-line.
+			if f.u.obj.named != 0 && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
+				e := f.u.obj.named - 1
+				edge := &h.demand.edges[e]
 				if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
-					scan_key_hit(h, f, t, e, edge.to, false)
-					break
+					scan_key_hit(h, f, t, e, edge.to, true)
 				}
+			} else if .Names in f.flags && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
+				dm := h.demand
+				node := &dm.nodes[h.live.data[f.live]]
+				for e in node.edges ..< node.edges + node.n_edges {
+					edge := &dm.edges[e]
+					if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
+						scan_key_hit(h, f, t, e, edge.to, false)
+						break
+					}
+				}
+			} else {
+				scan_key_slow(h, t)
 			}
+		} else if .All_One in f.flags {
+			h.key = t
+			h.key.spelling = tape.without_credit(h.key.spelling)
+			h.has_key = true
+			h.picks.data[0] = f.u.obj.all_to
+			h.picks.len = 1
+			return s, .Next
 		} else {
 			scan_key_slow(h, t)
 		}
@@ -434,7 +445,7 @@ scan_keep_element :: #force_inline proc "contextless" (h: ^Scanner, d: u64, kind
 	f := &h.frames.data[d - 1]
 	is_obj := .Object in f.flags
 	// An `Index` picks one element, and a ring keeps an entry per element.
-	if f.unmet != 0 || (f.u.obj.named == 0 if is_obj else f.u.arr.ring_k != 0) {
+	if f.unmet != 0 || ((f.u.obj.named == 0 && .All_One not_in f.flags) if is_obj else f.u.arr.ring_k != 0) {
 		return
 	}
 	f.element = .End

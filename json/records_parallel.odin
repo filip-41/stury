@@ -35,6 +35,21 @@ chunk_records_init :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk
 	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
 	lr.validate_as, lr.find_as, lr.scan_as = nil, nil, nil
 	walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
+	lr.walk.gaps.misses = chunk.lo / GAP_MISS_BYTES
+}
+
+// Retargets an initialized worker `lr` to `chunk`, preserving `lr.walk.gaps` (including retired rows) and `lr.block`,
+// while advancing `gaps.misses` across the skipped byte gap between `prev_pos` and `chunk.lo`.
+@(private)
+chunk_records_reuse :: #force_inline proc "contextless" (lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, prev_pos: u64) {
+	lr.src, lr.pos, lr.index, lr.err, lr.at = ctx.src[:chunk.hi], chunk.lo, 0, nil, .Open
+	lr.window, lr.seen, lr.open = 0, 0, false
+	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
+	prev_base := prev_pos / GAP_MISS_BYTES
+	next_base := chunk.lo / GAP_MISS_BYTES
+	if next_base > prev_base {
+		lr.walk.gaps.misses += next_base - prev_base
+	}
 }
 
 @(private)
@@ -68,26 +83,43 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 	if nc < 2 {
 		return 0, false
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, max_bad: int, bad_out: ^[dynamic]build.Bad_Entry, alloc, scratch: runtime.Allocator) {
+	run_worker :: proc(data: rawptr, w: ^build.Validate_Worker) {
+		ctx := (^Chunk_Context)(data)^
 		lr: Records = ---
-		chunk_records_init(&lr, (^Chunk_Context)(data)^, chunk, k, S, LAX, scratch)
-		for len(bad_out) < max_bad && lr.at != .Done {
-			buf: [1]tape.Record = ---
-			if records_validate_one(&lr, buf[:], S, LAX, alloc) == 0 {
+		inited := false
+		prev_pos: u64
+		for {
+			k, ok := build.validate_worker_next(w)
+			if !ok {
 				break
 			}
-			if _, err := append(bad_out, build.Bad_Entry{rec = buf[0], index_after = lr.index, pos_after = lr.pos}); err != nil {
-				chunk.fatal = err
-				break
+			chunk := &w.chunks[k]
+			if !inited {
+				chunk_records_init(&lr, ctx, chunk, k, S, LAX, w.scratch)
+				inited = true
+			} else {
+				chunk_records_reuse(&lr, ctx, chunk, k, prev_pos)
 			}
-		}
-		chunk.count, chunk.end_pos = lr.index, lr.pos
-		if chunk.fatal == nil {
-			chunk.fatal = lr.err
+			bad_out := &w.bads[k]
+			for len(bad_out) < w.max_bad && lr.at != .Done {
+				buf: [1]tape.Record = ---
+				if records_validate_one(&lr, buf[:], S, LAX, w.alloc) == 0 {
+					break
+				}
+				if _, err := append(bad_out, build.Bad_Entry{rec = buf[0], index_after = lr.index, pos_after = lr.pos}); err != nil {
+					chunk.fatal = err
+					break
+				}
+			}
+			prev_pos = lr.pos
+			chunk.count, chunk.end_pos = lr.index, lr.pos
+			if chunk.fatal == nil {
+				chunk.fatal = lr.err
+			}
 		}
 	}
 	ctx := chunk_context_of(r)
-	n, done := build.records_validate_chunks(r, out, chunks[:nc], caller, &ctx, run_chunk)
+	n, done := build.records_validate_chunks(r, out, chunks[:nc], caller, &ctx, run_worker)
 	sync_seq_rs(r)
 	return n, done
 }
@@ -138,20 +170,35 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 		path:       []tape.Step,
 		answers:    []tape.Span_Answer,
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, alloc, scratch: runtime.Allocator) {
+	run_worker :: proc(data: rawptr, w: ^build.Find_Worker) {
 		d := (^Find_Data)(data)
-		if chunk.limit == 0 {
-			chunk.end_pos = chunk.lo
-			return
-		}
 		lr: Records = ---
-		chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, scratch)
-		chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, alloc)
-		chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		inited := false
+		prev_pos: u64
+		for {
+			k, ok := build.find_worker_next(w)
+			if !ok {
+				break
+			}
+			chunk := &w.chunks[k]
+			if chunk.limit == 0 {
+				chunk.end_pos = chunk.lo
+				continue
+			}
+			if !inited {
+				chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, w.scratch)
+				inited = true
+			} else {
+				chunk_records_reuse(&lr, d.ctx, chunk, k, prev_pos)
+			}
+			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, w.alloc)
+			prev_pos = lr.pos
+			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		}
 	}
 	delim := u8('\n') if r.framing == .Lines else 0x1e
 	fd := Find_Data{head = {chunk_context_of(r), r.pos, out, read}, path = path, answers = answers}
-	if n, done := build.records_find_chunks(r, &FORMATS[S], path, delim, cap, caller, &fd, delim_cut_window, delim_count_chunk_for(S), run_chunk); done {
+	if n, done := build.records_find_chunks(r, &FORMATS[S], path, delim, cap, caller, &fd, delim_cut_window, delim_count_chunk_for(S), run_worker); done {
 		sync_seq_rs(r)
 		return n, true
 	}
@@ -176,22 +223,41 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		demand:     ^tape.Demand,
 		docs:       []tape.Document,
 	}
-	run_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int, block: ^tape.Record_Block, batch_alloc, scratch: runtime.Allocator) {
+	run_worker :: proc(data: rawptr, w: ^build.Scan_Worker, wid: int) {
 		d := (^Scan_Data)(data)
-		if chunk.limit == 0 {
-			chunk.end_pos = chunk.lo
-			return
-		}
+		block := &w.blocks[wid]
 		lr: Records = ---
-		chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, scratch)
-		lr.block = block^
-		chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, batch_alloc)
-		block^ = lr.block
-		chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		inited := false
+		prev_pos: u64
+		lent: []tape.Node
+		for {
+			k, ok := build.scan_worker_next(w)
+			if !ok {
+				break
+			}
+			chunk := &w.chunks[k]
+			if chunk.limit == 0 {
+				chunk.end_pos = chunk.lo
+				continue
+			}
+			if !inited {
+				chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, w.scratch)
+				lr.block = block^
+				inited = true
+			} else {
+				chunk_records_reuse(&lr, d.ctx, chunk, k, prev_pos)
+			}
+			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, w.batch_alloc, true, &lent)
+			prev_pos = lr.pos
+			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		}
+		if inited {
+			block^ = lr.block
+		}
 	}
 	delim := u8('\n') if r.framing == .Lines else 0x1e
 	sd := Scan_Data{head = {chunk_context_of(r), r.pos, out, read}, demand = demand, docs = docs}
-	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, delim, cap, caller, &sd, delim_cut_window, delim_count_chunk_for(S), run_chunk); done {
+	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, delim, cap, caller, &sd, delim_cut_window, delim_count_chunk_for(S), run_worker); done {
 		sync_seq_rs(r)
 		return n, true
 	}

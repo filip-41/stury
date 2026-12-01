@@ -304,3 +304,39 @@ dump_check_keeps_the_kind_of_a_failure_that_is_not_a_refused_value :: proc(t: ^t
 	me, ok := err.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Missing_Validator)
 }
+
+@(test)
+compile_and_dump_document_free_all_plan_and_scratch_memory :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Rec :: struct {
+		a:      string,
+		b:      i64 `model:"optional"`,
+		hidden: string `model:"write_only,optional"`,
+		secret: string `model:"secret"`,
+		empty:  string `stury:",omitempty"`,
+		set:    model.Fields_Set,
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+
+	{
+		reg: model.Registry
+		defer model.destroy(&reg)
+		testing.expect_value(t, model.register(&reg, Rec, "b", 7), nil)
+
+		m, cerr := model.compile(&reg, Rec, allocator = a)
+		defer model.destroy(&m)
+		testing.expect_value(t, cerr, nil)
+
+		v := Rec{a = "ok", b = 7, hidden = "no", secret = "shh"}
+		for dopts in ([]model.Dump_Opts{{}, {exclude_defaults = true}, {exclude_unset = true}, {redact = true}}) {
+			doc, derr := model.dump_document(&m, &v, dopts, nil, a)
+			testing.expect_value(t, derr, nil)
+			tape.destroy(&doc)
+		}
+	}
+	testing.expect_value(t, len(track.allocation_map), 0)
+}

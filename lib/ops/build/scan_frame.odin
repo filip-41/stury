@@ -163,6 +163,7 @@ scan_kill :: #force_no_inline proc "contextless" (h: ^Scanner, lo, hi: int, to: 
 	for &a in h.answers.data[lo:hi] {
 		if a.leaf >= to && a.leaf <= last && !a.dead {
 			a.dead = true
+			h.has_dead = true
 			if h.made != nil && h.demand.paths[a.path].limit > 0 {
 				h.made[a.path] -= 1
 			}
@@ -179,6 +180,7 @@ scan_kill :: #force_no_inline proc "contextless" (h: ^Scanner, lo, hi: int, to: 
 // and records each missing name once, though several demand nodes may look for it.
 @(private = "file", cold)
 scan_close_misses :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, d: u64, open: tape.Node_Index, pos: u64) #no_bounds_check {
+	h.unordered = true
 	dm := h.demand
 	missed := int(h.missing.len)
 	is_obj := .Object in f.flags
@@ -294,7 +296,11 @@ scan_open :: proc "contextless" (h: ^Scanner, t: tape.Token, live: u32, whole: b
 		}
 		f.u.arr.ring_k = u32(k)
 		f.u.arr.ring = h.tokens.len if .Replays in f.flags else h.ring.len
-		if k != 0 || .Alls in f.flags {
+		if k != 0 {
+			h.has_dead = true
+			h.unordered = true
+			f.flags -= {.Indexed}
+		} else if .Alls in f.flags {
 			f.flags -= {.Indexed}
 		}
 	}
@@ -305,6 +311,13 @@ scan_open :: proc "contextless" (h: ^Scanner, t: tape.Token, live: u32, whole: b
 					f.u.obj.named = node.edges + 1
 				}
 				to := dm.edges[node.edges].to
+				if dm.nodes[to].n_edges == 0 && dm.nodes[to].descend == 0 && .Settles not_in h.flags && h.made == nil {
+					f.leaf = to
+				}
+			} else if .Passes in f.flags && node.n_edges == 1 && .Alls in node.flags && .Bounded not_in node.flags {
+				to := dm.edges[node.edges].to
+				f.flags += {.All_One}
+				f.u.obj.all_to = to
 				if dm.nodes[to].n_edges == 0 && dm.nodes[to].descend == 0 && .Settles not_in h.flags && h.made == nil {
 					f.leaf = to
 				}

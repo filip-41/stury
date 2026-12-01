@@ -22,6 +22,24 @@ MAX_U32_INT :: min(u64(max(u32)), u64(max(int)))
 scan_lists :: proc(h: ^Scanner, doc: ^tape.Document, answers: []Scan_Answer, missing: []Scan_Missing, made: []u32) -> runtime.Allocator_Error #no_bounds_check {
 	allocator := doc.allocator
 	paths := len(h.demand.paths)
+	// Fast path for clean single-path scans without replay, limits, dead answers, out-of-order closes, or missing names.
+	if paths == 1 && h.record.replayed == 0 && !h.demand.limited && !h.has_dead && !h.unordered && len(missing) == 0 {
+		if u64(len(answers)) > MAX_U32_INT {
+			return .Out_Of_Memory
+		}
+		x := tape.partial_block(1, len(answers), int(h.kept.len), 0, 0, h.dups, allocator) or_return
+		x.facts = h.facts
+		doc.partial = x
+		dst := raw_data(x.answers)
+		for a, i in answers {
+			dst[i] = {a.node, a.outcome}
+		}
+		x.starts[1] = u32(len(answers))
+		if h.kept.len > 0 {
+			runtime.mem_copy_non_overlapping(raw_data(x.kept), h.kept.data, int(h.kept.len) * size_of(Scan_Kept))
+		}
+		return nil
+	}
 	// Fast path for the common single-record / empty / 1-answer scans without replay or limits.
 	if h.record.replayed == 0 && !h.demand.limited && h.kept.len == 0 && len(answers) <= 1 && len(missing) <= 1 && (len(answers) == 0 || !answers[0].dead) {
 		names := len(missing[0].name) if len(missing) == 1 else 0
@@ -72,9 +90,13 @@ scan_lists :: proc(h: ^Scanner, doc: ^tape.Document, answers: []Scan_Answer, mis
 	}
 
 	unordered := false
-	for a, i in tail_answers {
-		live += u64(!a.dead)
-		unordered ||= i > 0 && a.pos < tail_answers[i - 1].pos
+	if h.record.replayed == 0 && !h.demand.limited && !h.has_dead && !h.unordered {
+		live = u64(len(tail_answers))
+	} else {
+		for a, i in tail_answers {
+			live += u64(!a.dead)
+			unordered ||= i > 0 && a.pos < tail_answers[i - 1].pos
+		}
 	}
 	if unordered {
 		slice.stable_sort_by(tail_answers, proc(a, b: Scan_Answer) -> bool { return a.pos < b.pos })

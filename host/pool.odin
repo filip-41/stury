@@ -9,6 +9,9 @@ import "core:thread"
 import "core:time"
 import "stury:lib/core/tape"
 
+@(private = "file")
+CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
+
 // Helper threads kept between calls, so a caller that makes many calls starts the threads once. Pass `&pool.runner`.
 //
 //	- Helpers spin briefly after a call, when the calls come close together, then sleep.
@@ -16,27 +19,30 @@ import "stury:lib/core/tape"
 //	  `pool_destroy` joins them. The pool must not move between `pool_init` and `pool_destroy`, and runs one call at a
 //	  time.
 Pool :: struct {
-	runner:  tape.Runner,
-	helpers: []Helper,
-	// How many helpers have been started or refused.
-	settled: int,
+	runner:       tape.Runner,
+	helpers:      []Helper,
 	// The current call, and how many helpers it was handed to.
-	task:    proc(arg: rawptr),
-	arg:     rawptr,
-	handed:  int,
-	// Handed helpers that have not returned or been taken back.
-	pending: int,
+	task:         proc(arg: rawptr),
+	arg:          rawptr,
+	handed:       int,
 	// How many helpers each recent task gets, and when the current call started.
-	widths:  [4]Width,
-	current: ^Width,
-	began:   time.Tick,
-	// When the last call finished, and flags: whether the first non-empty call started helpers, whether idle helpers
-	// spin before they sleep (true on the first call and when a call starts within `SPIN` of the previous end), and
-	// single-flight active guard.
-	ended:   time.Tick,
-	spawned: bool,
-	spin:    bool,
-	active:  bool,
+	widths:       [4]Width,
+	current:      ^Width,
+	began:        time.Tick,
+	// When the last call finished, and flags: whether the first non-empty call started helpers, whether this call is
+	// the initial lazy-spawn call (skipped by `adapt_width`), whether idle helpers spin before they sleep (true on the
+	// first call and when a call starts within `SPIN` of the previous end), and single-flight active guard.
+	ended:        time.Tick,
+	spawned:      bool,
+	spawning:     bool,
+	spin:         bool,
+	active:       bool,
+	// Handed helpers that have not returned or been taken back, isolated on its own cache line from read-mostly fields.
+	_pad_pending: [CACHE_LINE]u8,
+	pending:      int,
+	// How many helpers have been started or refused, isolated from `pending`.
+	_pad_settled: [CACHE_LINE]u8,
+	settled:      int,
 }
 
 // A helper that has taken a task can lose its core to another process, and the caller then waits for it. On a loaded
@@ -55,21 +61,25 @@ Width :: struct {
 SPIN :: 200 * time.Microsecond
 
 @(private = "file")
-Helper :: struct {
+Helper :: struct #align(CACHE_LINE) {
 	thread: ^thread.Thread,
 	pool:   ^Pool,
 	index:  int,
 	ready:  sync.Futex,
 }
 
-// The states of a helper's `ready`: parked, handed the pool's task, or running it. `finish` sets a helper it takes a
-// task back from to `IDLE`.
+#assert(size_of(Helper) >= CACHE_LINE)
+
+// The states of a helper's `ready`: idle (spinning or about to park), handed the pool's task, running it, or sleeping
+// in `futex_wait`. `finish` sets a helper it takes a task back from to `IDLE`.
 @(private = "file")
 IDLE :: 0
 @(private = "file")
 HANDED :: 1
 @(private = "file")
 TAKEN :: 2
+@(private = "file")
+SLEEPING :: 3
 
 // Makes a pool of `workers - 1` helpers (for `workers <= 0`, one worker per core, counting the caller), whose threads
 // the first call starts. A failed allocation returns its error and leaves a pool that runs calls on the caller alone.
@@ -140,8 +150,9 @@ pool_destroy :: proc(pool: ^Pool) {
 	pool.task = nil
 	for &h in pool.helpers {
 		if h.thread != nil {
-			sync.atomic_store(&h.ready, HANDED)
-			sync.futex_signal(&h.ready)
+			if sync.atomic_exchange(&h.ready, HANDED) == SLEEPING {
+				sync.futex_signal(&h.ready)
+			}
 		}
 	}
 	for &h in pool.helpers {
@@ -153,8 +164,8 @@ pool_destroy :: proc(pool: ^Pool) {
 	pool^ = {}
 }
 
-// Hands the task to the first `n` helpers, none for a negative `n` or a nil task, then wakes two. Each helper wakes
-// two more once it starts, so the caller makes two wakes, not one per helper.
+// Hands the task to the first `n` helpers, none for a negative `n` or a nil task, waking only helpers that have
+// transitioned to `SLEEPING` (skipping futex syscalls when helpers are still spinning).
 @(private = "file")
 start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	pool := (^Pool)(data)
@@ -170,16 +181,19 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 		pool.current = nil
 		pool.handed = 0
 	}
+	pool.spawning = !pool.spawned && pool.handed > 0
 	sync.atomic_store(&pool.pending, pool.handed)
-	for &h in pool.helpers[:pool.handed] {
-		sync.atomic_store(&h.ready, HANDED)
-	}
-	if !pool.spawned && pool.handed > 0 {
+	if pool.spawning {
+		for &h in pool.helpers[:pool.handed] {
+			sync.atomic_store(&h.ready, HANDED)
+		}
 		pool.spawned = true
 		spawn_children(pool, -1)
 	} else {
-		for &h in pool.helpers[:min(2, pool.handed)] {
-			sync.futex_signal(&h.ready)
+		for &h in pool.helpers[:pool.handed] {
+			if sync.atomic_exchange(&h.ready, HANDED) == SLEEPING {
+				sync.futex_signal(&h.ready)
+			}
 		}
 	}
 }
@@ -188,11 +202,15 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 // call, then waits for the rest and adapts the width to how long that took.
 @(private = "file")
 finish :: proc(data: rawptr) {
-	FINISH_SPINS :: 64
+	FINISH_SPINS :: 1024
 	pool := (^Pool)(data)
-	for &h in pool.helpers[:pool.handed] {
-		if _, took := sync.atomic_compare_exchange_strong(&h.ready, HANDED, IDLE); took {
-			sync.atomic_sub(&pool.pending, 1)
+	if sync.atomic_load(&pool.pending) > 0 {
+		for &h in pool.helpers[:pool.handed] {
+			if sync.atomic_load(&h.ready) == HANDED {
+				if _, took := sync.atomic_compare_exchange_strong(&h.ready, HANDED, IDLE); took {
+					sync.atomic_sub(&pool.pending, 1)
+				}
+			}
 		}
 	}
 	waited := time.tick_now()
@@ -204,9 +222,10 @@ finish :: proc(data: rawptr) {
 		}
 	}
 	now := time.tick_now()
-	if pool.current != nil {
+	if pool.current != nil && !pool.spawning {
 		adapt_width(pool, time.tick_diff(pool.began, now), time.tick_diff(waited, now))
 	}
+	pool.spawning = false
 	pool.ended = now
 	assert(sync.atomic_exchange(&pool.active, false), "host.Pool finish without start")
 }
@@ -265,12 +284,6 @@ helper_main :: proc(t: ^thread.Thread) {
 		if pool.task == nil {
 			return
 		}
-		for j in 2 * h.index + 2 ..< min(2 * h.index + 4, pool.handed) {
-			kid := &pool.helpers[j]
-			if sync.atomic_load(&kid.ready) == HANDED {
-				sync.futex_signal(&kid.ready)
-			}
-		}
 		pool.task(pool.arg)
 		// Set to idle before the helper counts as done, so the next `start` cannot hand it a task that this store
 		// overwrites.
@@ -279,19 +292,25 @@ helper_main :: proc(t: ^thread.Thread) {
 	}
 }
 
-// Waits for `ready` to leave `IDLE`: spins for `SPIN` first when `spin` is set, then sleeps.
+// Waits for `ready` to leave `IDLE`: spins for `SPIN` first when `spin` is set, then transitions `IDLE -> SLEEPING`
+// and sleeps in `futex_wait` until woken.
 @(private = "file")
 park :: proc(ready: ^sync.Futex, spin: bool) {
-	if !spin {
-		sync.futex_wait(ready, IDLE)
-		return
-	}
-	began := time.tick_now()
-	for spins := 0; sync.atomic_load(ready) == IDLE; spins += 1 {
-		if spins % 64 == 0 && time.tick_since(began) > SPIN {
-			sync.futex_wait(ready, IDLE)
-			return
+	if spin {
+		began := time.tick_now()
+		for spins := 0; ; spins += 1 {
+			if sync.atomic_load(ready) != IDLE {
+				return
+			}
+			if spins % 64 == 0 && time.tick_since(began) > SPIN {
+				break
+			}
+			intrinsics.cpu_relax()
 		}
-		intrinsics.cpu_relax()
+	}
+	if _, ok := sync.atomic_compare_exchange_strong(ready, IDLE, SLEEPING); ok {
+		for sync.atomic_load(ready) == SLEEPING {
+			sync.futex_wait(ready, SLEEPING)
+		}
 	}
 }

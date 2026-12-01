@@ -44,36 +44,19 @@ dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Op
 	return dump_tokens_raw(&m.plan, m.judging, rawptr(v), tt, opts, sink, allocator)
 }
 
-// Streams tokens of `v` (described by `mv`) directly into `take(tok_ctx, kind, text)` with no intermediate `Token_Tape`.
-@(require_results)
-dump_to_tokens_raw :: proc(
-	mv: Model_View, v: rawptr, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator,
-	tok_ctx: ^$W, $take: proc(w: ^W, kind: write.Token_Kind, text: string) -> write.Error,
-) -> Error {
-	if mv.plan == nil || v == nil || len(mv.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "value"}} }
-	return dump_emit_raw(mv.plan, mv.judging, v, opts, sink, allocator, tok_ctx, take)
-}
-
 @(private, require_results)
 dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^write.Token_Tape, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator) -> Error {
-	return dump_emit_raw(plan, judging, v, opts, sink, allocator, tt, write.token_tape_take)
-}
-
-@(private, require_results)
-dump_emit_raw :: proc(
-	plan: ^Type_Plan, judging: ^Applied, v: rawptr, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator,
-	tok_ctx: ^$W, $take: proc(w: ^W, kind: write.Token_Kind, text: string) -> write.Error,
-) -> Error {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 16 * 1024); defer mem.dynamic_arena_destroy(&arena)
 	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---
 	regex.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
 	scr := regex.spill_allocator(&spill)
-	omit_state := Dump_Omit{plan = plan, opts = opts}
-	mem.dynamic_arena_init(&omit_state.defaults, scr, scr, block_size = 1024); defer mem.dynamic_arena_destroy(&omit_state.defaults)
+	need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
+	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
+	defer dump_omit_destroy(&omit_state)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
 	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr) or_return }
-	return emit_node_to(plan, tok_ctx, take, plan.root, v, &omit_hook, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
+	return emit_node(plan, tt, plan.root, v, &omit_hook if need_omit else nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
 }
 
 @(require_results)
@@ -94,7 +77,12 @@ dump_stream :: proc(w: io.Writer, m: ^Model($T), v: ^T, format_write_to: Format_
 }
 
 @(private)
-Dump_Omit :: struct { plan: ^Type_Plan, opts: Dump_Opts, defaults: mem.Dynamic_Arena, made: map[rawptr]rawptr, zero: rawptr, zero_size, zero_align: int }
+Dump_Omit :: struct { plan: ^Type_Plan, opts: Dump_Opts, scratch: runtime.Allocator, defaults: mem.Dynamic_Arena, defaults_ready: bool, made: map[rawptr]rawptr, zero: rawptr, zero_size, zero_align: int }
+
+@(private)
+dump_omit_destroy :: proc(o: ^Dump_Omit) {
+	if o.defaults_ready { mem.dynamic_arena_destroy(&o.defaults); o.defaults_ready = false }
+}
 
 @(private)
 dump_field_omitted :: proc(ctx: rawptr, si: ^Struct_Info, fi: int, struct_ptr: rawptr) -> bool {
@@ -106,6 +94,11 @@ dump_field_omitted :: proc(ctx: rawptr, si: ^Struct_Info, fi: int, struct_ptr: r
 	if o.opts.exclude_none && holds_null_value(o.plan, ftn, field_ptr) { return true }
 	if o.opts.exclude_unset && si.has_fields_set && .Read_Only not_in f.flags && !fields_set_has((^Fields_Set)(uintptr(struct_ptr) + si.fields_set_offset)^, fi) { return true }
 	if !o.opts.exclude_defaults { return false }
+	return dump_field_equals_default(o, f, ftn, field_ptr)
+}
+
+@(private)
+dump_field_equals_default :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node, field_ptr: rawptr) -> bool {
 	def_ptr := default_value_for(o, f, ftn)
 	if def_ptr == nil { return false }
 	#partial switch ftn.kind {
@@ -119,6 +112,10 @@ dump_field_omitted :: proc(ctx: rawptr, si: ^Struct_Info, fi: int, struct_ptr: r
 
 @(private)
 default_value_for :: proc(o: ^Dump_Omit, f: ^Field_Info, ftn: ^Type_Node) -> rawptr {
+	if !o.defaults_ready {
+		mem.dynamic_arena_init(&o.defaults, o.scratch, o.scratch, block_size = 1024)
+		o.defaults_ready = true
+	}
 	memory := mem.dynamic_arena_allocator(&o.defaults)
 	if .Nonzero_Default not_in f.flags {
 		need_align := max(ftn.align, 16)

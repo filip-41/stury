@@ -239,6 +239,13 @@ record_block_batch :: proc(b: ^Record_Block, caller: runtime.Allocator) -> runti
 	return bump_allocator(b, record_block_grow)
 }
 
+// Returns the bump allocator for `b` without resetting `b.used` or freeing `b.outgrown`, allowing a parallel worker
+// to keep allocating into its own `Record_Block` across multiple chunks within one batch.
+@(require_results)
+record_block_allocator :: #force_inline proc "contextless" (b: ^Record_Block) -> runtime.Allocator {
+	return bump_allocator(b, record_block_grow)
+}
+
 @(private = "file")
 RECORD_CHUNK :: 64 * 1024
 
@@ -505,6 +512,9 @@ CHUNKS_PER_THREAD :: 4
 // Chunks per worker on small pools (<= 8 workers), keeping a single trailing chunk below `host.Pool`'s 25% wait shrink threshold.
 @(private = "file")
 SMALL_POOL_CHUNKS :: 6
+// Chunks per worker for unbounded record validation, keeping a single trailing chunk well below `host.Pool`'s wait threshold.
+@(private = "file")
+VALIDATE_CHUNKS_PER_THREAD :: 12
 
 // Maximum byte chunks per parallel record batch call (stack-allocated, zero heap planning).
 MAX_RECORD_CHUNKS :: 128
@@ -558,7 +568,15 @@ cut_delim_chunks :: proc "contextless" (src: []u8, pos: u64, delim: u8, runner: 
 		return 0
 	}
 	rem := n - pos
-	want := min(record_chunk_count(runner, int(rem), cap) if cap > 0 else chunk_count(runner, int(rem)), len(chunks))
+	want: int
+	if cap > 0 {
+		want = record_chunk_count(runner, int(rem), cap)
+	} else if runner != nil && runner.threads > 0 && rem > 0 {
+		workers := min(runner.threads, max(int) / VALIDATE_CHUNKS_PER_THREAD - 1) + 1
+		min_bytes := max(PARALLEL_FROM / 16, 1)
+		want = min(workers * VALIDATE_CHUNKS_PER_THREAD, int(rem) / min_bytes)
+	}
+	want = min(want, len(chunks))
 	if want < 2 {
 		return 0
 	}

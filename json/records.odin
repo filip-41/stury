@@ -159,9 +159,83 @@ records_scan :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tap
 
 @(private)
 records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	when !LAX {
+		if r.framing == .Lines && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil {
+			return records_validate_lines(r, out, S, caller)
+		}
+	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return record_frame_of(r, S, LAX, hook.No_Hooks, a) }
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walked(container_of(r, Records, "records"), S, LAX, lo, cut, alone, h, regs, a, ctx, hook.no_hook) }
 	return build.records_validate(r, out, &FORMATS[S], &RULES, caller, frame, walk, false)
+}
+
+// Fast path for non-LAX `.Lines` validation without memory budget, `max_bytes`, or quarantine: keeps `stack` and `Walk`
+// attached across the line loop instead of re-attaching and detaching per record.
+@(private = "file")
+records_validate_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> (n: int) {
+	if !tape.validate_dups(&FORMATS[S], r.opts) {
+		r.err, r.at = tape.Bad_Option{"dups"}, .Done
+		return 0
+	}
+	if r.at == .Done || len(out) == 0 {
+		return 0
+	}
+	w := (^Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS))(&r.walk)
+	stack: [WALK_LEVELS]u32 = ---
+	h: hook.No_Hooks
+	regs: hook.Regs
+	ctx := context
+	limit := tape.read_depth(r.opts)
+	walk_start(w, r.src, raw_data(stack[:]), &h, &regs, caller, &ctx, limit, r.opts.tolerate, 0)
+	base_depth := min(w.limit, WALK_LEVELS)
+	w.depth = base_depth
+	defer walk_detach(w)
+
+	base := raw_data(r.src)
+	src_n := u64(len(r.src))
+	for n < len(out) {
+		lo, cut, framed := record_frame_delim(r, S, false)
+		if !framed {
+			break
+		}
+		w.ind, w.tolerated = INDENT_START, false
+		when S == .Json5 {
+			w.refused = 0
+		}
+		res := enter(base[lo:], base[min(src_n, cut + RECORD_AHEAD):], indent_start(w), w, 0, 0, 0, GAP_START, hook.no_hook)
+		if w.owned {
+			hook.levels_free(w)
+			w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
+		}
+		if !line_read(r.src, res, cut, false) {
+			res = validate_line_alone(w, base, lo, cut, raw_data(stack[:]), base_depth)
+		}
+		if u8(res) != 0 {
+			_, err, _ := hook.walk_error(res, &RULES)
+			if err != nil {
+				out[n] = {lo = lo, hi = cut, err = err}
+				n += 1
+			}
+		}
+		r.index += 1
+	}
+	return n
+}
+
+// Re-walks a line that did not read cleanly against the whole text, keeping `w` attached to `stack`.
+@(private = "file", cold)
+validate_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS), base: [^]u8, lo, cut: u64, stack: [^]u32, base_depth: u64) -> hook.Walk_Result {
+	w.ind, w.tolerated = INDENT_START, false
+	when S == .Json5 {
+		w.refused = 0
+	}
+	res := enter(base[lo:], base[cut:], indent_start(w), w, 0, 0, 0, GAP_START, hook.no_hook)
+	res = walk_tail(w, res, base[cut:], hook.no_hook)
+	if w.owned {
+		hook.levels_free(w)
+		w.stack, w.room, w.depth, w.owned = stack, WALK_LEVELS, base_depth, false
+	}
+	return res
 }
 
 @(private)
@@ -173,11 +247,11 @@ records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []ta
 }
 
 @(private)
-records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}) -> int {
+records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> int {
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return record_frame_of(r, S, LAX, build.Scanner, a) }
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walked(container_of(r, Records, "records"), S, LAX, lo, cut, alone, h, regs, a, ctx, build.scanner_hook) }
 	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result { return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook) }
-	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk, doc_alloc)
+	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
 }
 
 // Frees the levels of the records `r` at a long path.

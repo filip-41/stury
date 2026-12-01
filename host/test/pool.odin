@@ -376,3 +376,61 @@ destroy_immediately_after_first_spawn :: proc(t: ^testing.T) {
 		host.pool_destroy(&pool)
 	}
 }
+
+// A slow initial lazy-spawn call must not trigger `adapt_width` shrink.
+@(test)
+initial_spawn_does_not_shrink_width :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 5), nil)
+	defer host.pool_destroy(&pool)
+
+	state := Adapt_State{slow = true}
+	pool.runner.start(pool.runner.data, pool.runner.threads, adapt_task, &state)
+	began := time.tick_now()
+	for sync.atomic_load(&state.entered) == 0 && time.tick_since(began) < 5 * time.Second {
+		intrinsics.cpu_relax()
+	}
+	pool.runner.finish(pool.runner.data)
+	for w in pool.widths {
+		if w.task == adapt_task {
+			testing.expect_value(t, w.width, pool.runner.threads)
+		}
+	}
+}
+
+// Exercises `IDLE <-> SLEEPING <-> HANDED` wakeups, rapid take-backs, and shutdown across repeated sleep boundaries
+// with no lost wakeups or races.
+@(test)
+sleep_wake_race_and_takeback_stress :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 6), nil)
+	defer host.pool_destroy(&pool)
+
+	for round in 0 ..< 40 {
+		// Sleep right around the 200us SPIN boundary to stress concurrent IDLE->SLEEPING vs HANDED transitions.
+		switch round % 4 {
+		case 0:
+			time.sleep(250 * time.Microsecond)
+		case 1:
+			time.sleep(180 * time.Microsecond)
+		case 2:
+			time.sleep(50 * time.Microsecond)
+		case 3:
+		}
+		if round % 3 == 0 {
+			// Rapid start/finish take-back while helpers may be waking from SLEEPING.
+			count: int
+			pool.runner.start(pool.runner.data, pool.runner.threads, bump, &count)
+			pool.runner.finish(pool.runner.data)
+		} else {
+			// Reset adaptive widths so `adapt_width` does not shrink the barrier width below 6 across stress rounds;
+			// every helper must still wake cleanly after prior take-backs and sleeps.
+			pool.widths = {}
+			b := Barrier{target = 6}
+			run(&pool.runner, pool.runner.threads, meet_all_warm, &b)
+			testing.expect_value(t, sync.atomic_load(&b.arrived), 6)
+		}
+	}
+}

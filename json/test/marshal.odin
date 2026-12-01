@@ -391,6 +391,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	}
 	sweep_marshal :: proc(data: rawptr, a: runtime.Allocator) {
 		d := (^Sweep_Data)(data)
+		context.allocator = a
 		out, err := json.marshal(d.k, d.opts, nil, a)
 		if err == nil {
 			delete(out, a)
@@ -408,7 +409,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	saved_temp := context.temp_allocator
 	context.temp_allocator = testkit.failing_allocator(&tf)
 	defer context.temp_allocator = saved_temp
-	for opts in ([?]json.Write_Options{{}, {indent = 2}, {tab = true}, {ascii = true}}) {
+	for opts in ([?]json.Write_Options{{}, {indent = 2}, {tab = true}, {ascii = true}, {sort_keys = true}, {indent = 2, sort_keys = true}}) {
 		out, merr := json.marshal(&ts, opts, nil, heap_alloc)
 		testing.expectf(t, merr == nil, "no-temp marshal %v: %v", opts, merr)
 		delete(out, heap_alloc)
@@ -571,25 +572,33 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 		testing.expectf(t, got == want, "zmij f32 %v: got %q, want %q", f32v, got, want)
 	}
 
-	// Failing-allocator OOM sweep for `sort_keys = true`.
+	// Failing-allocator OOM sweep for `sort_keys = true` (covers both combined output+scratch and scratch-only failures).
 	context.allocator = heap_alloc
 	Sort_Sweep :: struct {
-		d:    ^Sorted_Doc,
-		opts: json.Write_Options,
+		d:          ^Sorted_Doc,
+		opts:       json.Write_Options,
+		out_alloc:  runtime.Allocator,
+		split_mode: bool,
 	}
 	sweep_sorted :: proc(data: rawptr, a: runtime.Allocator) {
 		ss := (^Sort_Sweep)(data)
-		out, err := json.marshal(ss.d, ss.opts, nil, a)
+		context.allocator = a
+		out_a := ss.out_alloc if ss.split_mode else a
+		out, err := json.marshal(ss.d, ss.opts, nil, out_a)
 		if err == nil {
-			delete(out, a)
+			delete(out, out_a)
 		} else {
 			_ = err.(runtime.Allocator_Error)
 		}
 	}
 	for opts in ([?]json.Write_Options{{sort_keys = true}, {sort_keys = true, indent = 2}}) {
-		ss := Sort_Sweep{&sd, opts}
-		sw := testkit.sweep_failures(sweep_sorted, &ss)
-		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "sort_keys sweep %v: %v", opts, sw)
+		ss_both := Sort_Sweep{d = &sd, opts = opts}
+		sw_both := testkit.sweep_failures(sweep_sorted, &ss_both)
+		testing.expectf(t, sw_both.bad == 0 && sw_both.refused >= 1, "sort_keys sweep %v: %v", opts, sw_both)
+
+		ss_scratch := Sort_Sweep{d = &sd, opts = opts, out_alloc = heap_alloc, split_mode = true}
+		sw_scratch := testkit.sweep_failures(sweep_sorted, &ss_scratch)
+		testing.expectf(t, sw_scratch.bad == 0 && sw_scratch.refused >= 1, "sort_keys scratch sweep %v: %v", opts, sw_scratch)
 	}
 }
 
@@ -747,4 +756,227 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 		ae, is_ae := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
 	}
+}
+
+@(test)
+marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap_alloc := context.allocator
+
+	// Single-buffer output allocator: only supports one live output buffer (alloc once, resize in place).
+	// Any transient scratch allocated from this allocator would either increment `allocs > 1` or overwrite the buffer.
+	Single_Buf_Alloc :: struct {
+		buf:     []u8,
+		allocs:  int,
+		resizes: int,
+		frees:   int,
+	}
+	single_buf_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		s := (^Single_Buf_Alloc)(data)
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			s.allocs += 1
+			if size > len(s.buf) {
+				return nil, .Out_Of_Memory
+			}
+			return s.buf[:size], nil
+		case .Resize, .Resize_Non_Zeroed:
+			s.resizes += 1
+			if size > len(s.buf) {
+				return nil, .Out_Of_Memory
+			}
+			return s.buf[:size], nil
+		case .Free:
+			s.frees += 1
+		}
+		return nil, nil
+	}
+
+	// Struct with > 64 fields in reverse alphabetical order so `Json_Sort_Prep` and `Direct_Sorted_Structs` spill past inline capacity.
+	Wide_Struct :: struct {
+		z01, z02, z03, z04, z05, z06, z07, z08, z09, z10: i64,
+		y01, y02, y03, y04, y05, y06, y07, y08, y09, y10: i64,
+		x01, x02, x03, x04, x05, x06, x07, x08, x09, x10: i64,
+		w01, w02, w03, w04, w05, w06, w07, w08, w09, w10: i64,
+		v01, v02, v03, v04, v05, v06, v07, v08, v09, v10: i64,
+		u01, u02, u03, u04, u05, u06, u07, u08, u09, u10: i64,
+		t01, t02, t03, t04, t05, t06, t07, t08, t09, t10: i64,
+		a_tail:                                            string,
+	}
+	Omit_Row :: struct {
+		zeta:  i64 `json:",omitempty"`,
+		alpha: string `json:",omitempty"`,
+		mid:   bool `json:",omitempty"`,
+	}
+	Big_Sorted :: struct {
+		z_wide:   Wide_Struct,
+		m_str:    map[string]string,
+		m_int:    map[string]i64,
+		m_struct: map[string]Inner,
+		a_rows:   []Omit_Row,
+	}
+
+	data_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&data_arena, heap_alloc, heap_alloc, 64 * 1024)
+	defer mem.dynamic_arena_destroy(&data_arena)
+	da := mem.dynamic_arena_allocator(&data_arena)
+
+	bs: Big_Sorted
+	bs.z_wide.z01 = 1
+	bs.z_wide.t01 = 70
+	bs.z_wide.a_tail = "end"
+	bs.a_rows = make([]Omit_Row, 4, da)
+	bs.a_rows[0] = {zeta = 9, alpha = "first"}
+	bs.a_rows[1] = {}
+	bs.a_rows[2] = {mid = true}
+	bs.a_rows[3] = {zeta = 1, alpha = "last", mid = true}
+
+	bs.m_str = make(map[string]string, 400, da)
+	bs.m_int = make(map[string]i64, 400, da)
+	bs.m_struct = make(map[string]Inner, 400, da)
+
+	// Populate >= 300 entries to exercise radix sort, shared >8-byte prefixes, exact 8-byte boundaries, and embedded NULs.
+	edge_keys := [?]string{
+		"",
+		"a",
+		"a\x00",
+		"a\x00a",
+		"a\x00b",
+		"1234567",
+		"1234567\x00x",
+		"1234567\x00y",
+		"12345678",
+		"12345678\x00",
+		"12345678\x00a",
+		"12345678\x00b",
+		"12345678\x00\x00\x00\x00\x00\x00\x00\x00a",
+		"12345678\x00\x00\x00\x00\x00\x00\x00\x00b",
+		"123456789",
+		"123456780",
+		"same_prefix_over_sixteen_bytes_001",
+		"same_prefix_over_sixteen_bytes_002",
+		"same_prefix_over_sixteen_bytes_000",
+	}
+	for ek, idx in edge_keys {
+		bs.m_str[ek] = ek
+		bs.m_int[ek] = i64(idx)
+		bs.m_struct[ek] = {a = idx, b = "e"}
+	}
+	for i in 0 ..< 320 {
+		nbuf: [32]u8
+		d := strconv.write_int(nbuf[:], i64(1000 + i), 10)
+		// Reverse insert order with shared 12-byte prefix to force multi-pass radix + equal-word sub-runs.
+		k := strings.concatenate({"shared_pfx_0", d}, da)
+		bs.m_str[k] = d
+		bs.m_int[k] = i64(i)
+		bs.m_struct[k] = {a = i, b = d}
+	}
+
+	plan, perr := json.plan_make(Big_Sorted, {}, heap_alloc)
+	testing.expect(t, perr == nil)
+	defer json.plan_destroy(&plan)
+
+	out_backing := make([]u8, 256 * 1024, heap_alloc)
+	defer delete(out_backing, heap_alloc)
+
+	tf := testkit.Failing{backing = context.temp_allocator, fail_at = -1}
+	saved_temp := context.temp_allocator
+	context.temp_allocator = testkit.failing_allocator(&tf)
+	defer context.temp_allocator = saved_temp
+
+	for opts in ([?]json.Write_Options{{sort_keys = true}, {sort_keys = true, indent = 2}}) {
+		sba := Single_Buf_Alloc{buf = out_backing}
+		out_alloc := runtime.Allocator{single_buf_proc, &sba}
+
+		scratch_track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&scratch_track, heap_alloc)
+		defer mem.tracking_allocator_destroy(&scratch_track)
+
+		context.allocator = mem.tracking_allocator(&scratch_track)
+		text, merr := json.marshal(&bs, opts, &plan, out_alloc)
+		context.allocator = heap_alloc
+		testing.expectf(t, merr == nil && len(text) > 0, "single-buf sorted marshal opts=%v: %v", opts, merr)
+		// Output allocator must receive ONLY the single output buffer allocation and zero sort-scratch allocations.
+		testing.expectf(t, sba.allocs == 1 && sba.frees == 0, "output alloc got scratch opts=%v: allocs=%d resizes=%d frees=%d", opts, sba.allocs, sba.resizes, sba.frees)
+		// Scratch allocator must have served transient sort/prep allocations and freed all of them cleanly.
+		testing.expectf(t, scratch_track.total_allocation_count > 0 && len(scratch_track.allocation_map) == 0 && len(scratch_track.bad_free_array) == 0,
+			"scratch tracking opts=%v: total=%d leaked=%d bad_frees=%d", opts, scratch_track.total_allocation_count, len(scratch_track.allocation_map), len(scratch_track.bad_free_array))
+
+		// Output must parse cleanly and match `json.write(..., opts)` byte-for-byte.
+		doc, berr := json.build(text, .Json, {}, heap_alloc)
+		testing.expectf(t, berr == nil, "build sorted big opts=%v: %v", opts, berr)
+		defer json.destroy(&doc)
+		want, _, werr := json.write(&doc, .Json, opts, heap_alloc)
+		testing.expectf(t, werr == nil && string(want) == string(text), "sorted parity mismatch opts=%v: werr=%v len=%d/%d", opts, werr, len(text), len(want))
+		delete(want, heap_alloc)
+	}
+	testing.expect_value(t, tf.count, 0)
+
+	// Zero `context.allocator = {}` falls back cleanly to the caller's output `allocator`.
+	{
+		saved := context.allocator
+		context.allocator = {}
+		text, merr := json.marshal(&bs, {sort_keys = true}, &plan, heap_alloc)
+		context.allocator = saved
+		testing.expectf(t, merr == nil && len(text) > 0, "zero context.allocator fallback: %v", merr)
+		delete(text, heap_alloc)
+	}
+
+	// Sorted flat string maps: invalid UTF-8 key/value refusal and failing sink propagation.
+	{
+		bad_k := make(map[string]string, 4, da)
+		bad_k["ok"] = "v"
+		bad_k["bad\xff"] = "v"
+		_, err := json.marshal(&bad_k, {sort_keys = true}, nil, heap_alloc)
+		r, ok := err.(write.Refused)
+		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad key: %v", err)
+
+		bad_v := make(map[string]string, 4, da)
+		bad_v["a"] = "ok"
+		bad_v["b"] = "bad\xfe"
+		_, err = json.marshal(&bad_v, {sort_keys = true}, nil, heap_alloc)
+		r, ok = err.(write.Refused)
+		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad val: %v", err)
+
+		bad_ik := make(map[string]i64, 4, da)
+		bad_ik["bad\x80"] = 1
+		_, err = json.marshal(&bad_ik, {sort_keys = true}, nil, heap_alloc)
+		r, ok = err.(write.Refused)
+		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]i64 bad key: %v", err)
+
+		fail_sink := io.Writer{
+			procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+				return 0, .EOF
+			},
+		}
+		serr := json.marshal_to(fail_sink, &bs.m_str, {sort_keys = true}, nil, heap_alloc)
+		io_err, is_io := serr.(io.Error)
+		testing.expectf(t, is_io && io_err == .EOF, "sorted flat map failing sink: %v", serr)
+	}
+
+	// OOM sweep on the large spilled-struct + large-map document (both scratch-only and combined).
+	Big_Sweep :: struct {
+		bs:         ^Big_Sorted,
+		plan:       ^json.Plan,
+		out_alloc:  runtime.Allocator,
+		split_mode: bool,
+	}
+	sweep_big :: proc(data: rawptr, a: runtime.Allocator) {
+		s := (^Big_Sweep)(data)
+		context.allocator = a
+		out_a := s.out_alloc if s.split_mode else a
+		out, err := json.marshal(s.bs, {sort_keys = true}, s.plan, out_a)
+		if err == nil {
+			delete(out, out_a)
+		} else {
+			_ = err.(runtime.Allocator_Error)
+		}
+	}
+	b_both := Big_Sweep{bs = &bs, plan = &plan}
+	sw_both := testkit.sweep_failures(sweep_big, &b_both)
+	testing.expectf(t, sw_both.bad == 0 && sw_both.refused >= 1, "big sorted sweep: %v", sw_both)
+
+	b_scratch := Big_Sweep{bs = &bs, plan = &plan, out_alloc = heap_alloc, split_mode = true}
+	sw_scratch := testkit.sweep_failures(sweep_big, &b_scratch)
+	testing.expectf(t, sw_scratch.bad == 0 && sw_scratch.refused >= 1, "big sorted scratch sweep: %v", sw_scratch)
 }

@@ -264,10 +264,11 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 
 // Reads the next records of `r` into `out` and for each builds its `demand` partial document into `docs` (allocated in
 // `r.block`, valid until the next batch or `tape.destroy_records`). When `doc_alloc` is set (e.g. a parallel batch's
-// shared parent block allocator), completed documents record it as their `Document.allocator`. Returns how many slots
-// it filled.
+// shared parent block allocator), completed documents record it as their `Document.allocator`. When `keep_block` is
+// true, `r.block` continues bumping without resetting prior chunks, and `lent_inout` preserves the reusable node room
+// across chunks on the same worker. Returns how many slots it filled.
 @(require_results)
-records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, doc_alloc := runtime.Allocator{}) -> (n: int) {
+records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> (n: int) {
 	defer tape.records_window_end(r)
 	if refused := scan_refused(format, r.opts, demand); refused != nil {
 		records_stop(r, refused)
@@ -278,7 +279,7 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	read.stop_early &&= delimited
 	limit := min(len(out), len(docs))
 	// The documents of the batch are in the records' block, which the last batch's documents leave.
-	block := tape.record_block_batch(&r.block, caller)
+	block := tape.record_block_allocator(&r.block) if keep_block else tape.record_block_batch(&r.block, caller)
 	owner := doc_alloc if doc_alloc.procedure != nil else block
 	m: hook.Read_Budget
 	frames: [FRAME_DEPTH]u64 = ---
@@ -286,7 +287,10 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	h: Scanner
 	// Each record is built in one node room the batch lends, and its nodes are copied out to their own block. A memory
 	// budget counts each record's own room instead.
-	lent: []tape.Node
+	lent := lent_inout^ if lent_inout != nil else nil
+	defer if lent_inout != nil {
+		lent_inout^ = lent
+	}
 	has_mem_budget := r.opts.budget.memory != 0
 	max_depth := tape.read_depth(r.opts)
 	pieces := r.opts.pieces != nil

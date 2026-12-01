@@ -78,6 +78,32 @@ Field_Info :: struct {
 }
 
 @(private)
+Dump_Field_Flag :: enum u8 {
+	Omit_Empty,
+	Omit_Unset,
+	Optional,
+	Secret,
+	Read_Only,
+}
+@(private)
+Dump_Field_Flags :: bit_set[Dump_Field_Flag; u8]
+
+// Compact per-member record for direct model dumping, with `.Write_Only` members stripped at compile time.
+// A trailing sentinel has `kind == .Invalid` and `key_size == 0`.
+@(private)
+Dump_Field :: struct {
+	offset:    u32,
+	node:      i32,
+	field_idx: u16,
+	key_off:   u16,
+	kind:      Type_Kind,
+	key_size:  u8,
+	flags:     Dump_Field_Flags,
+	_pad:      u8,
+}
+#assert(size_of(Dump_Field) == 16)
+
+@(private)
 Struct_Info :: struct {
 	type:                                                              typeid,
 	name:                                                              string,
@@ -85,8 +111,10 @@ Struct_Info :: struct {
 	names:                                                             []string,
 	slots:                                                             []u32,
 	stream_fields:                                                     []Stream_Field,
+	dump_fields:                                                       []Dump_Field,
 	req_mask0, def_mask0:                                              u64,
 	has_req_hi, has_def_hi, has_fields_set, forbid_extra:              bool,
+	has_dump_omit, has_optional, has_secret:                           bool,
 	fields_set_offset, capture_offset:                                 uintptr,
 	capture_idx, capture_node:                                         i32,
 	validators:                                                        []Validator,
@@ -111,7 +139,9 @@ Type_Plan :: struct {
 	leaves:      []rules.Leaf,
 	root_field:  Stream_Field,
 	elem_fields: []Stream_Field,
+	quoted_keys: []u8,
 	can_stream, has_validators, has_secrets, has_named_validators: bool,
+	has_capture, has_dump_omit, has_optional:                      bool,
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 }
@@ -444,6 +474,7 @@ find_struct_info :: proc "contextless" (plan: ^Type_Plan, S: typeid) -> ^Struct_
 finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -> runtime.Allocator_Error {
 	p.can_stream = true
 	elem_buf := make([dynamic]Stream_Field, 0, 16, scratch) or_return
+	qkeys := make([dynamic]u8, 0, 256, scratch) or_return
 
 	for &tn in p.nodes {
 		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique { p.can_stream = false }
@@ -455,9 +486,15 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 	}
 
 	for &si in p.structs {
-		if si.capture_idx >= 0 { p.can_stream = false }
+		if si.capture_idx >= 0 { p.can_stream = false; p.has_capture = true }
 		if len(si.validators) > 0 { p.has_validators = true }
 		sfs := make([]Stream_Field, len(si.fields) + 1, arena) or_return
+		dump_count := 0
+		for &f in si.fields {
+			if .Write_Only not_in f.flags { dump_count += 1 }
+		}
+		dfs := make([]Dump_Field, dump_count + 1, arena) or_return
+		di := 0
 		for &f, fi in si.fields {
 			ftn := &p.nodes[f.node]
 			if (.Has_Before in f.flags) || (.Has_Unique in f.flags) { p.can_stream = false }
@@ -471,11 +508,45 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 			if .Read_Only not_in f.flags { sf.expected = hook.expected_key(f.name) }
 			if .Has_After not_in f.flags && leaf_node(p, f.node) != nil { sf.flags += {.Plain_Leaf} }
 			sfs[fi] = sf
+
+			if .Write_Only not_in f.flags {
+				dflags: Dump_Field_Flags
+				if .Omit_Empty in f.flags { dflags += {.Omit_Empty}; si.has_dump_omit, p.has_dump_omit = true, true }
+				if .Omit_Unset in f.flags { dflags += {.Omit_Unset}; si.has_dump_omit, p.has_dump_omit = true, true }
+				if .Optional in f.flags   { dflags += {.Optional};   si.has_optional, p.has_optional = true, true }
+				if .Secret in f.flags     { dflags += {.Secret};     si.has_secret = true }
+				if .Read_Only in f.flags  { dflags += {.Read_Only} }
+
+				koff, ksize := u16(0), u8(0)
+				if enc_len := typed.quoted_key(f.name, nil); enc_len > 0 && enc_len <= int(max(u8)) && len(qkeys) <= int(max(u16)) {
+					off := len(qkeys)
+					non_zero_resize(&qkeys, off + enc_len) or_return
+					_ = typed.quoted_key(f.name, qkeys[off:off + enc_len])
+					koff, ksize = u16(off), u8(enc_len)
+				}
+				dfs[di] = Dump_Field{
+					offset    = u32(f.offset),
+					node      = f.node,
+					field_idx = u16(fi),
+					key_off   = koff,
+					kind      = ftn.kind,
+					key_size  = ksize,
+					flags     = dflags,
+				}
+				di += 1
+			}
 		}
 		sfs[len(si.fields)] = {expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}
 		si.stream_fields = sfs
+		dfs[di] = {node = -1, kind = .Invalid}
+		si.dump_fields = dfs
 	}
 
+	if len(qkeys) > 0 {
+		pad: [16]u8
+		append(&qkeys, ..pad[:]) or_return
+		p.quoted_keys = slice.clone(qkeys[:], arena) or_return
+	}
 	if len(elem_buf) > 0 { append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}) or_return }
 	p.elem_fields = slice.clone(elem_buf[:], arena) or_return
 	rtn := &p.nodes[p.root]

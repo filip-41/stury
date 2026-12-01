@@ -120,7 +120,9 @@ Scanner :: struct {
 	wait_from:    int,
 	passed:       tape.Node_Index, // with `facts`, the node written next when the walk last passed a value
 	scratch_used: bool, // any transient scan list or marks/made/done left `room`, freed in `scanner_free`
-	_pad0:        [3]u8,
+	has_dead:     bool, // any answer in `answers` may have `dead == true`
+	unordered:    bool, // `answers` may not be in ascending `pos` order
+	_pad0:        u8,
 	held:         [dynamic]tape.Held_Span,
 	bytes:        [dynamic]u8,
 	hold_from:    u64,
@@ -216,6 +218,8 @@ Scan_Frame_Flag :: enum u8 {
 	Names,
 	// In an object that `.Passes` and `.Names`, every step's target is a 1-end leaf with `!(.Settles in h.flags) && h.made == nil`.
 	Leaves,
+	// In an object that `.Passes`: its one live demand node is not deep and has one unbounded `All` step (`u.obj.all_to`).
+	All_One,
 }
 
 @(private)
@@ -247,7 +251,8 @@ Scan_Frame :: struct {
 			// In an object that `.Passes`, one more than the edge of its one live demand node's one step when that step
 			// is a `Name` and the node is not deep, so a key is judged with no look at the demand node. 0 for none.
 			named:   u32,
-			_pad:    u32,
+			// With `.All_One`, the target demand node of its single unbounded `All` edge.
+			all_to:  u32,
 		},
 		arr: struct {
 			fills:  u64, // the fewest elements an array has for each of its `Index` steps to take one
@@ -423,6 +428,7 @@ scan_reset_state :: #force_inline proc "contextless" (h: ^Scanner, src: []u8, de
 	}
 	h.key_text = src
 	h.scattered, h.has_key, h.scratch_used = false, false, false
+	h.has_dead, h.unordered = false, false
 	h.walk, h.dropped = nil, 0
 	h.end_of, h.opens, h.pending, h.passed, h.wait_at = .None, 0, len(demand.paths), tape.NO_NODE, tape.NO_NODE
 	h.wait_from, h.hold_from, h.held_live, h.head = 0, 0, 0, {}
@@ -571,7 +577,7 @@ scan_grow_to :: #force_no_inline proc "contextless" (h: ^Scanner, list: ^Scan_Ra
 	want := min(max(doubled, 8, least), max_items)
 	if in_room && h.b.budget == nil && size <= 32 {
 		want = min(max(want, 256), max_items)
-	} else if h.b.budget == nil && size == size_of(Scan_Answer) && len(h.b.doc.src) >= 1 << 18 && cur_cap <= max_items / 4 {
+	} else if h.b.budget == nil && size == size_of(Scan_Answer) && len(h.b.doc.src) >= 1 << 18 && cur_cap < 65_536 && cur_cap <= max_items / 4 {
 		want = min(max(4 * cur_cap, want), max_items)
 	}
 	want = budget_grow_cap(h.b.budget, want, least, 0 if in_room else cur_cap, max_items, size)

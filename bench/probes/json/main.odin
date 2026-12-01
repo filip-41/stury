@@ -417,12 +417,60 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	return fmt.tprintf("nodes=%d found=%d", len(doc.nodes), found)
 }
 
+Query_Case :: struct {
+	doc:    tape.Document,
+	demand: tape.Demand,
+}
+
+bench_query :: proc(c: ^Query_Case) -> u64 {
+	res, err := json.query({&c.doc, nil}, &c.demand, {}, context.allocator)
+	if err != nil {
+		probe_fail("json probe: query failed: %v", err)
+	}
+	defer json.destroy(&res)
+	rd := json.Reader{doc = &res}
+	ans_total: u64
+	for pi in 0 ..< len(c.demand.paths) {
+		cnt := int(res.partial.starts[pi + 1] - res.partial.starts[pi])
+		ans_total += u64(cnt)
+		if cnt > 0 {
+			n0, p0, _ := json.answer(rd, pi, 0)
+			nl, pl, _ := json.answer(rd, pi, cnt - 1)
+			ans_total += u64(n0) + u64(p0) + u64(nl) + u64(pl)
+		}
+	}
+	return ans_total * 17 + 1
+}
+
+parity_query :: proc(c: ^Query_Case) -> string {
+	res, err := json.query({&c.doc, nil}, &c.demand, {}, context.allocator)
+	if err != nil {
+		return fmt.tprintf("err=%v", err)
+	}
+	defer json.destroy(&res)
+	rd := json.Reader{doc = &res}
+	found := 0
+	for pi in 0 ..< len(c.demand.paths) {
+		for k := 0; ; k += 1 {
+			_, p, ok := json.answer(rd, pi, k)
+			if !ok {
+				break
+			}
+			if p == .Found {
+				found += 1
+			}
+		}
+	}
+	return fmt.tprintf("found=%d", found)
+}
+
 run_find_scan_group :: proc(fixtures: string) {
 	if !bench.selected(
 		"find_early", "find_middle", "find_late", "find_absent",
 		"find_early_stop", "find_middle_stop", "find_late_stop",
 		"find_twitter_last",
-		"scan_logs_id", "scan_logs_neg1", "scan_logs_five", "scan_logs_all",
+		"scan_logs_id", "scan_logs_neg1", "scan_logs_five", "scan_logs_all", "scan_logs_all_all",
+		"query_logs_id", "query_logs_all_all", "query_logs_five",
 	) {
 		return
 	}
@@ -464,7 +512,10 @@ run_find_scan_group :: proc(fixtures: string) {
 		bench.run_with("find_twitter_last", len(tw), &c, bench_find, parity_find)
 	}
 
-	if bench.selected("scan_logs_id", "scan_logs_neg1", "scan_logs_five", "scan_logs_all") {
+	if bench.selected(
+		"scan_logs_id", "scan_logs_neg1", "scan_logs_five", "scan_logs_all", "scan_logs_all_all",
+		"query_logs_id", "query_logs_all_all", "query_logs_five",
+	) {
 		logs := read_fixture(fixtures, "logs.json")
 		defer delete(logs)
 
@@ -489,11 +540,38 @@ run_find_scan_group :: proc(fixtures: string) {
 		p_status := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("status")}
 		p_bytes := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("bytes")}
 		p_all := [2]tape.Step{tape.Name("logs"), tape.All{}}
+		p_all_all := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.All{}}
 
 		run_scan_one("scan_logs_id", logs, [][]tape.Step{p_id[:]})
 		run_scan_one("scan_logs_neg1", logs, [][]tape.Step{p_neg1[:]})
 		run_scan_one("scan_logs_five", logs, [][]tape.Step{p_ts[:], p_level[:], p_service[:], p_status[:], p_bytes[:]})
 		run_scan_one("scan_logs_all", logs, [][]tape.Step{p_all[:]})
+		run_scan_one("scan_logs_all_all", logs, [][]tape.Step{p_all_all[:]})
+
+		if bench.selected("query_logs_id", "query_logs_all_all", "query_logs_five") {
+			doc, berr := json.build(logs, .Json, {}, context.allocator)
+			if berr != nil {
+				probe_fail("json probe: build logs for query failed: %v", berr)
+			}
+			defer json.destroy(&doc)
+
+			run_query_one :: proc(name: string, doc: tape.Document, src_len: int, paths: [][]tape.Step) {
+				if !bench.selected(name) {
+					return
+				}
+				dem, derr := json.demand_of(paths, allocator = context.allocator)
+				if derr != nil {
+					probe_fail("json probe: demand_of %s failed: %v", name, derr)
+				}
+				defer json.destroy(&dem)
+				c := Query_Case{doc = doc, demand = dem}
+				bench.run_with(name, src_len, &c, bench_query, parity_query)
+			}
+
+			run_query_one("query_logs_id", doc, len(logs), [][]tape.Step{p_id[:]})
+			run_query_one("query_logs_all_all", doc, len(logs), [][]tape.Step{p_all_all[:]})
+			run_query_one("query_logs_five", doc, len(logs), [][]tape.Step{p_ts[:], p_level[:], p_service[:], p_status[:], p_bytes[:]})
+		}
 	}
 }
 

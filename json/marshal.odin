@@ -43,7 +43,11 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 	if e := write.out_start(&fj.out, allocator, sink, 0); e != nil {
 		return nil, e
 	}
-	if err = marshal_out(&fj, value, T, opts, plan, allocator); err != nil {
+	scratch := context.allocator
+	if scratch.procedure == nil {
+		scratch = allocator
+	}
+	if err = marshal_out(&fj, value, T, opts, plan, scratch); err != nil {
 		write.out_drop(&fj.out)
 		return nil, err
 	}

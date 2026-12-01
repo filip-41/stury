@@ -433,3 +433,218 @@ json_load_specs_and_duplicate_policies :: proc(t: ^testing.T) {
 
 	free_all(context.temp_allocator)
 }
+
+@(test)
+json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Stack-buffer spill boundary: sweep string lengths across compact and pretty slop boundaries
+	// with clean ASCII, escaped/UTF-8 text, framing, and tracking allocator (zero leaks, zero temp allocs).
+	Spill_Rec :: struct {
+		pad:     string,
+		tail:    string,
+		escaped: string,
+		num:     f64,
+		nt:      model.Number_Text,
+	}
+	ms, mserr := model.compile(nil, Spill_Rec)
+	defer model.destroy(&ms)
+	testing.expect_value(t, mserr, nil)
+
+	pad_src := strings.repeat("abcdefghij", 450)
+	defer delete(pad_src)
+
+	temp_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&temp_track, context.temp_allocator)
+	defer mem.tracking_allocator_destroy(&temp_track)
+
+	out_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&out_track, context.allocator)
+	defer mem.tracking_allocator_destroy(&out_track)
+	out_alloc := mem.tracking_allocator(&out_track)
+
+	{
+		context.temp_allocator = mem.tracking_allocator(&temp_track)
+		for n in ([]int{0, 16, 32, 33, 128, 1950, 2000, 2048, 3700, 3750, 3800, 4090, 4100, 4400}) {
+			rec := Spill_Rec{
+				pad     = pad_src[:n],
+				tail    = "end-tail",
+				escaped = "a\"b\ncé",
+				num     = 12.0,
+				nt      = {text = "12345678901234567890"},
+			}
+			for wopts in ([]json.Write_Options{{}, {indent = 2}, {ascii = true}, {framing = .Lines}, {framing = .Seq, indent = 2}}) {
+				got, derr := json.dump(&ms, &rec, {}, wopts, nil, out_alloc)
+				testing.expectf(t, derr == nil, "spill n=%d wopts=%v err=%v", n, wopts, derr)
+				if derr == nil {
+					delete(got, out_alloc)
+				}
+			}
+		}
+		testing.expect_value(t, temp_track.total_allocation_count, 0)
+	}
+	testing.expect_value(t, len(out_track.allocation_map), 0)
+
+	// Verify exact parity right across the 4096-byte stack spill boundary.
+	for n in ([]int{1980, 2020, 3740, 3770, 4080, 4120}) {
+		rec := Spill_Rec{
+			pad     = pad_src[:n],
+			tail    = "tail-value-123456789012345678901234567890",
+			escaped = "quote:\" slash:\\ 日本語",
+			num     = 42.0,
+			nt      = {text = "9999999999999999999999"},
+		}
+		expect_dump_parity(t, &ms, &rec, {}, {})
+		expect_dump_parity(t, &ms, &rec, {}, {indent = 2})
+		expect_dump_parity(t, &ms, &rec, {}, {indent = 2, ascii = true})
+		expect_dump_parity(t, &ms, &rec, {}, {framing = .Lines})
+		expect_dump_parity(t, &ms, &rec, {}, {framing = .Seq})
+	}
+
+	// 2. Non-struct roots: slices, maps, scalars, unions, bit_set, rules.Value.
+	m_i64_slice, e1 := model.compile(nil, []i64)
+	defer model.destroy(&m_i64_slice)
+	testing.expect_value(t, e1, nil)
+	i64s := []i64{-1, 0, 42, max(i64)}
+	expect_dump_parity(t, &m_i64_slice, &i64s, {}, {})
+	expect_dump_parity(t, &m_i64_slice, &i64s, {}, {indent = 2})
+
+	m_f64_slice, e2 := model.compile(nil, []f64)
+	defer model.destroy(&m_f64_slice)
+	testing.expect_value(t, e2, nil)
+	f64s := []f64{1.0, 2.5, -0.0}
+	expect_dump_parity(t, &m_f64_slice, &f64s, {}, {})
+	expect_dump_parity(t, &m_f64_slice, &f64s, {}, {indent = 2})
+
+	// Primitive list NaN reports exact index pointer into sink.
+	bad_f64s := []f64{1.0, 2.0, math.nan_f64(), 4.0}
+	nan_sink: model.Sink
+	defer model.destroy(&nan_sink)
+	_, nan_err := json.dump(&m_f64_slice, &bad_f64s, {}, {}, &nan_sink)
+	nan_me, is_nan_me := nan_err.(model.Model_Error)
+	testing.expectf(t, is_nan_me && nan_me.kind == .Non_Finite, "prim list nan: %v", nan_err)
+	testing.expect(t, len(nan_sink.entries) == 1 && nan_sink.entries[0].pointer == "/2")
+
+	m_map, e3 := model.compile(nil, map[string]i64)
+	defer model.destroy(&m_map)
+	testing.expect_value(t, e3, nil)
+	rm := make(map[string]i64)
+	defer delete(rm)
+	rm["b"] = 2
+	rm["a"] = 1
+	expect_dump_parity(t, &m_map, &rm, {}, {})
+	expect_dump_parity(t, &m_map, &rm, {}, {indent = 2})
+
+	m_str, e4 := model.compile(nil, string)
+	defer model.destroy(&m_str)
+	testing.expect_value(t, e4, nil)
+	rs := "hello world"
+	expect_dump_parity(t, &m_str, &rs, {}, {})
+
+	// 3. List-of-structs frame reuse (both empty structs and populated structs) + custom carrier + capture + long bytes/hex.
+	Point :: struct {
+		x, y: i64,
+	}
+	Empty_St :: struct {
+		hidden: string `model:"write_only,optional"`,
+	}
+	Wrapped :: struct {
+		val: i64,
+	}
+	Carrier_St :: struct {
+		doubled: i64,
+	}
+	Cap_Host :: struct {
+		a:       i32,
+		wide:    b32,
+		cs:      cstring,
+		nil_cs:  cstring,
+		pts:     []Point,
+		empties: []Empty_St,
+		custom:  Wrapped,
+		big_b64: []u8,
+		big_hex: model.Hex,
+		extra:   map[string]i32 `stury:",unknown"`,
+	}
+
+	reg: model.Registry
+	defer model.destroy(&reg)
+	testing.expect_value(t, model.register_custom(&reg, model.Custom(Wrapped, Carrier_St){
+		from = proc(c: ^Carrier_St, out: ^Wrapped, a: runtime.Allocator) -> model.Error_Kind {
+			out.val = c.doubled / 2
+			return .None
+		},
+		to = proc(v: ^Wrapped, a: runtime.Allocator) -> (Carrier_St, model.Error_Kind) {
+			if v.val < 0 {
+				return {}, .Custom
+			}
+			return {doubled = v.val * 2}, .None
+		},
+	}), runtime.Allocator_Error.None)
+
+	mc, mcerr := model.compile(&reg, Cap_Host)
+	defer model.destroy(&mc)
+	testing.expect_value(t, mcerr, nil)
+
+	big_raw := make([]u8, 600)
+	defer delete(big_raw)
+	for i in 0 ..< len(big_raw) {
+		big_raw[i] = u8(i & 0xFF)
+	}
+	extra := make(map[string]i32)
+	defer delete(extra)
+	extra["z_extra"] = 9
+	extra["b_extra"] = 4
+
+	host := Cap_Host{
+		a       = 1,
+		wide    = true,
+		cs      = "cstr-ok",
+		nil_cs  = nil,
+		pts     = {{1, 2}, {3, 4}, {5, 6}},
+		empties = {{hidden = "a"}, {hidden = "b"}},
+		custom  = {val = 21},
+		big_b64 = big_raw,
+		big_hex = model.Hex(big_raw),
+		extra   = extra,
+	}
+	expect_dump_parity(t, &mc, &host, {}, {})
+	expect_dump_parity(t, &mc, &host, {}, {indent = 2})
+	expect_dump_parity(t, &mc, &host, {redact_paths = []string{"/pts/1/x", "/extra/z_extra"}}, {})
+	expect_dump_parity(t, &mc, &host, {redact_paths = []string{"/pts/1"}}, {indent = 2})
+
+	// Capture duplicate key reports exact JSON pointer even without sink.
+	dup_extra := make(map[string]i32)
+	defer delete(dup_extra)
+	dup_extra["a"] = 99
+	bad_cap := host
+	bad_cap.extra = dup_extra
+	_, cap_err := json.dump(&mc, &bad_cap)
+	defer model.error_destroy(cap_err)
+	cap_me, is_cap_me := cap_err.(model.Model_Error)
+	testing.expectf(t, is_cap_me && cap_me.kind == .Duplicate_Key && cap_me.pointer == "/a", "capture dup: %v", cap_err)
+
+	// Custom converter failure reports pointer into sink.
+	bad_cust := host
+	bad_cust.custom = {val = -1}
+	cust_sink: model.Sink
+	defer model.destroy(&cust_sink)
+	_, cust_err := json.dump(&mc, &bad_cust, {}, {}, &cust_sink)
+	cust_me, is_cust_me := cust_err.(model.Model_Error)
+	testing.expectf(t, is_cust_me && cust_me.kind == .Custom, "custom fail: %v", cust_err)
+	testing.expect(t, len(cust_sink.entries) == 1 && cust_sink.entries[0].pointer == "/custom")
+
+	// Cyclic pointer stops cleanly at `tape.DEFAULT_DEPTH`.
+	Cycle :: struct {
+		next: ^Cycle `model:"optional"`,
+	}
+	mcyc, cycerr := model.compile(nil, Cycle)
+	defer model.destroy(&mcyc)
+	testing.expect_value(t, cycerr, nil)
+	cyc: Cycle
+	cyc.next = &cyc
+	_, cderr := json.dump(&mcyc, &cyc)
+	cte, is_cte := cderr.(tape.Error)
+	cexc, is_cexc := cte.(tape.Exceeded)
+	testing.expectf(t, is_cte && is_cexc && cexc.kind == .Depth, "cycle dump: %v", cderr)
+}

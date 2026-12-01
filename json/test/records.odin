@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
+import "stury:host"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -1124,5 +1125,117 @@ perf4_records_dynamic_spec_and_path_lengths :: proc(t: ^testing.T) {
 			nl := json.records_find(&rlong, long_path[:], lout[:], lans[:])
 			testing.expectf(t, nl == 2 && lans[0].outcome == .Found && lans[1].outcome == .Found, "long path find spec=%v nl=%d", spec, nl)
 		}
+	}
+}
+
+// Verifies per-worker `Records`/`Record_Block`/`lent` reuse, `gaps.misses` seeding across multi-chunk NDJSON and
+// RFC 7464 `.Seq` streams, whole-root slab sizing, and first-chunk fatal error ordering against serial runs.
+@(test)
+parallel_records_worker_reuse_and_gaps :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 4), nil)
+	defer host.pool_destroy(&pool)
+
+	// Build >= 256 KiB of heterogeneous JSON lines (forces multiple chunks per worker, gap misses/retirements,
+	// periodic bad records, and multi-batch whole-root + projected scans).
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 2400 {
+		if i % 600 == 250 {
+			fmt.sbprintf(&b, "{{\"id\":%d,\"broken\":!}}\n", i)
+		} else {
+			fmt.sbprintf(&b, "{{\"id\":%d,\"k_%d\":\"val-%04d\",\"arr\":[1,2,3,4,5,6],\"nest\":{{\"a_%d\":%d,\"b_%d\":\"padding-payload-for-chunk-span\"}}}}\n",
+				i, i % 97, i, i % 53, i, i % 37)
+		}
+	}
+	src := transmute([]u8)strings.to_string(b)
+
+	// 1. Validate parity (also exercises `.Lines` attached fast loop in both serial and parallel).
+	{
+		rs := json.records_open(src, .Lines, .Json)
+		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+		out_s: [16]tape.Record
+		out_p: [16]tape.Record
+		ns := json.records_validate(&rs, out_s[:])
+		np := json.records_validate(&rp, out_p[:])
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "validate parity: ns=%d np=%d idx=%d/%d pos=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.pos, rp.pos, rs.err, rp.err)
+		for i in 0 ..< min(ns, np) {
+			testing.expect_value(t, out_p[i], out_s[i])
+		}
+	}
+
+	// 2. Whole-root and projected `records_scan` parity across multiple 256-record batches (per-worker Record_Block + lent reuse).
+	dem_whole, derr_w := tape.demand_of({{}})
+	testing.expect_value(t, derr_w, nil)
+	defer tape.destroy_demand(&dem_whole)
+	p_id := [1]tape.Step{tape.Name("id")}
+	p_arr := [1]tape.Step{tape.Name("arr")}
+	dem_proj, derr_p := tape.demand_of({p_id[:], p_arr[:]})
+	testing.expect_value(t, derr_p, nil)
+	defer tape.destroy_demand(&dem_proj)
+
+	for dem in ([]^tape.Demand{&dem_whole, &dem_proj}) {
+		rs := json.records_open(src, .Lines, .Json)
+		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+		out_s := make([]tape.Record, 256, context.temp_allocator)
+		docs_s := make([]tape.Document, 256, context.temp_allocator)
+		out_p := make([]tape.Record, 256, context.temp_allocator)
+		docs_p := make([]tape.Document, 256, context.temp_allocator)
+		for {
+			ns := json.records_scan(&rs, dem, out_s, docs_s)
+			np := json.records_scan(&rp, dem, out_p, docs_p)
+			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "scan parity: ns=%d np=%d idx=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.err, rp.err)
+			for i in 0 ..< min(ns, np) {
+				testing.expect_value(t, out_p[i], out_s[i])
+				testing.expect_value(t, len(docs_p[i].nodes), len(docs_s[i].nodes))
+			}
+			if ns == 0 {
+				break
+			}
+		}
+	}
+
+	// 3. `records_find` parity across multiple batches (per-worker `Records` reuse).
+	{
+		rs := json.records_open(src, .Lines, .Json)
+		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+		out_s := make([]tape.Record, 256, context.temp_allocator)
+		ans_s := make([]tape.Span_Answer, 256, context.temp_allocator)
+		out_p := make([]tape.Record, 256, context.temp_allocator)
+		ans_p := make([]tape.Span_Answer, 256, context.temp_allocator)
+		for {
+			ns := json.records_find(&rs, p_id[:], out_s, ans_s)
+			np := json.records_find(&rp, p_id[:], out_p, ans_p)
+			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "find parity: ns=%d np=%d", ns, np)
+			for i in 0 ..< min(ns, np) {
+				testing.expect_value(t, out_p[i], out_s[i])
+				testing.expect_value(t, ans_p[i], ans_s[i])
+			}
+			if ns == 0 {
+				break
+			}
+		}
+	}
+
+	// 4. First-chunk fatal error (`max_bytes`) wins even when multiple later chunks also exceed `max_bytes`.
+	{
+		rs := json.records_open(src, .Lines, .Json)
+		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
+		rs.max_bytes, rp.max_bytes = 120, 120
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+		out_s: [16]tape.Record
+		out_p: [16]tape.Record
+		ns := json.records_validate(&rs, out_s[:])
+		np := json.records_validate(&rp, out_p[:])
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "max_bytes validate parity: ns=%d np=%d idx=%d/%d pos=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.pos, rp.pos, rs.err, rp.err)
 	}
 }

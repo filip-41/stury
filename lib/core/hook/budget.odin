@@ -27,7 +27,15 @@ is_thread_safe_heap :: proc "contextless" (a: runtime.Allocator) -> bool {
 	when ODIN_OS == .Freestanding || ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
 		return false
 	} else {
-		return a.procedure == runtime.heap_allocator_proc
+		if a.procedure == runtime.heap_allocator_proc {
+			return true
+		}
+		when !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+			if a.procedure == runtime.default_allocator_proc {
+				return true
+			}
+		}
+		return false
 	}
 }
 

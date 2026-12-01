@@ -558,3 +558,176 @@ find_huge_negative_index_missing_not_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, ans.outcome, tape.Presence.Missing)
 }
+
+// `.All_One` object fast path and `has_dead`/`unordered` `scan_lists` fast path across flat/nested/empty containers,
+// long/escaped keys, duplicate policies, duplicate paths, limits, budgets, and room growth.
+@(test)
+scan_all_one_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Flat `.logs[][]` across 40 objects (exceeds `Scan_Room` 16 answers, exercises `.All_One`, `scan_leaf`,
+	//    `scan_reopen`, `scan_grow_to`, and single-pass `scan_lists`).
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb)
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `{"logs":[`)
+		for i in 0 ..< 40 {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			fmt.sbprintf(&sb, `{{"k1":%d,"very_long_key_exceeding_16_bytes":%d,"a_b":"s%d"}}`, i, i + 100, i)
+		}
+		strings.write_string(&sb, `]}`)
+		src := transmute([]u8)strings.to_string(sb)
+
+		p := []tape.Step{tape.Name("logs"), tape.All{}, tape.All{}}
+		dm, derr := tape.demand_of([][]tape.Step{p})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dm)
+
+		doc, err := build.read_scan(src, &dm, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy(&doc)
+
+		r := tape.Reader{&doc, nil}
+		buf: [16]u8
+		for i in 0 ..< 40 {
+			n0, pr0, ok0 := tape.answer(r, 0, 3 * i)
+			n1, pr1, ok1 := tape.answer(r, 0, 3 * i + 1)
+			n2, pr2, ok2 := tape.answer(r, 0, 3 * i + 2)
+			testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&doc, n0) == fmt.bprintf(buf[:], "%d", i))
+			testing.expect(t, ok1 && pr1 == .Found && node_text_raw(&doc, n1) == fmt.bprintf(buf[:], "%d", i + 100))
+			testing.expect(t, ok2 && pr2 == .Found && node_text_raw(&doc, n2) == fmt.bprintf(buf[:], "s%d", i))
+		}
+		_, _, extra := tape.answer(r, 0, 120)
+		testing.expect(t, !extra)
+	}
+
+	// 2. `.All_One` with nested container values, empty objects/arrays, and child-frame reopening (`.[].x`).
+	{
+		src := transmute([]u8)string(`{"a":{"x":1,"y":2},"b":{"x":3},"c":[10,20],"d":{},"e":42}`)
+		p_all := []tape.Step{tape.All{}}
+		dm_all, e1 := tape.demand_of([][]tape.Step{p_all})
+		testing.expect_value(t, e1, nil)
+		defer tape.destroy(&dm_all)
+
+		doc_all, err_all := build.read_scan(src, &dm_all, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err_all, nil)
+		defer tape.destroy(&doc_all)
+
+		r := tape.Reader{&doc_all, nil}
+		kinds := [5]tape.Kind{.Object, .Object, .Array, .Object, .Number}
+		for want, i in kinds {
+			n, pr, ok := tape.answer(r, 0, i)
+			testing.expectf(t, ok && pr == .Found && doc_all.nodes[n].kind == want, "idx=%d kind=%v want=%v", i, doc_all.nodes[n].kind, want)
+		}
+		_, _, extra := tape.answer(r, 0, 5)
+		testing.expect(t, !extra)
+
+		// `.[].x`: `.All_One` object whose children are objects (reopens via `scan_keep_element`), array (`.Wrong_Kind`),
+		// empty object (`.Missing`), and scalar (`.Wrong_Kind`).
+		p_x := []tape.Step{tape.All{}, tape.Name("x")}
+		dm_x, e2 := tape.demand_of([][]tape.Step{p_x})
+		testing.expect_value(t, e2, nil)
+		defer tape.destroy(&dm_x)
+
+		doc_x, err_x := build.read_scan(src, &dm_x, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err_x, nil)
+		defer tape.destroy(&doc_x)
+
+		rx := tape.Reader{&doc_x, nil}
+		nx0, px0, okx0 := tape.answer(rx, 0, 0)
+		nx1, px1, okx1 := tape.answer(rx, 0, 1)
+		_, px2, okx2 := tape.answer(rx, 0, 2)
+		_, px3, okx3 := tape.answer(rx, 0, 3)
+		_, px4, okx4 := tape.answer(rx, 0, 4)
+		_, _, extra_x := tape.answer(rx, 0, 5)
+		testing.expect(t, okx0 && px0 == .Found && node_text_raw(&doc_x, nx0) == "1")
+		testing.expect(t, okx1 && px1 == .Found && node_text_raw(&doc_x, nx1) == "3")
+		testing.expect(t, okx2 && px2 == .Wrong_Kind)
+		testing.expect(t, okx3 && px3 == .Missing)
+		testing.expect(t, okx4 && px4 == .Wrong_Kind)
+		testing.expect(t, !extra_x)
+	}
+
+	// 3. Duplicate keys under `.All_One` (`.First`, `.Last`, `.Group`) and duplicate paths (`n_ends == 2`).
+	{
+		src := transmute([]u8)string(`{"a":1,"a":2,"b":3}`)
+		p := []tape.Step{tape.All{}}
+		dm, derr := tape.demand_of([][]tape.Step{p})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dm)
+
+		for dups in ([3]tape.Duplicates{.First, .Last, .Group}) {
+			doc, err := build.read_scan(src, &dm, &MOCK_FMT, {}, {dups = dups}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+			testing.expect_value(t, err, nil)
+			defer tape.destroy(&doc)
+			r := tape.Reader{&doc, nil}
+			n0, pr0, ok0 := tape.answer(r, 0, 0)
+			n1, pr1, ok1 := tape.answer(r, 0, 1)
+			n2, pr2, ok2 := tape.answer(r, 0, 2)
+			_, _, ok3 := tape.answer(r, 0, 3)
+			testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&doc, n0) == "1")
+			testing.expect(t, ok1 && pr1 == .Found && node_text_raw(&doc, n1) == "2")
+			testing.expect(t, ok2 && pr2 == .Found && node_text_raw(&doc, n2) == "3")
+			testing.expect(t, !ok3)
+		}
+
+		// Duplicate identical paths (`n_ends == 2` on `.All_One` leaf).
+		dm2, derr2 := tape.demand_of([][]tape.Step{p, p})
+		testing.expect_value(t, derr2, nil)
+		defer tape.destroy(&dm2)
+		doc2, err2 := build.read_scan(src, &dm2, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err2, nil)
+		defer tape.destroy(&doc2)
+		for pi in 0 ..< 2 {
+			r := tape.Reader{&doc2, nil}
+			n0, pr0, ok0 := tape.answer(r, pi, 0)
+			n2, pr2, ok2 := tape.answer(r, pi, 2)
+			_, _, ok3 := tape.answer(r, pi, 3)
+			testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&doc2, n0) == "1")
+			testing.expect(t, ok2 && pr2 == .Found && node_text_raw(&doc2, n2) == "3")
+			testing.expect(t, !ok3)
+		}
+	}
+
+	// 4. `.All_One` with path limit (`limits = {2}`), bounded `All{limit = 1}` under `.First`/`.Last`,
+	//    and `has_dead` on single-path `.Last` duplicate replacement.
+	{
+		src := transmute([]u8)string(`{"a":1,"b":2,"c":3}`)
+		p := []tape.Step{tape.All{}}
+		dm_lim, e1 := tape.demand_of([][]tape.Step{p}, limits = {2})
+		testing.expect_value(t, e1, nil)
+		defer tape.destroy(&dm_lim)
+
+		doc_lim, err_lim := build.read_scan(src, &dm_lim, &MOCK_FMT, {stop_early = true}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err_lim, nil)
+		defer tape.destroy(&doc_lim)
+		r := tape.Reader{&doc_lim, nil}
+		n0, pr0, ok0 := tape.answer(r, 0, 0)
+		n1, pr1, ok1 := tape.answer(r, 0, 1)
+		_, _, ok2 := tape.answer(r, 0, 2)
+		testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&doc_lim, n0) == "1")
+		testing.expect(t, ok1 && pr1 == .Found && node_text_raw(&doc_lim, n1) == "2")
+		testing.expect(t, !ok2)
+
+		// Single-path `.Last` duplicate replacement (`scan_kill` sets `has_dead`).
+		src_dup := transmute([]u8)string(`{"a":1,"a":2,"a":3}`)
+		p_a := []tape.Step{tape.Name("a")}
+		dm_a, e2 := tape.demand_of([][]tape.Step{p_a})
+		testing.expect_value(t, e2, nil)
+		defer tape.destroy(&dm_a)
+		doc_a, err_a := build.read_scan(src_dup, &dm_a, &MOCK_FMT, {}, {dups = .Last}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, err_a, nil)
+		defer tape.destroy(&doc_a)
+		na0, pa0, oka0 := tape.answer({&doc_a, nil}, 0, 0)
+		_, _, oka1 := tape.answer({&doc_a, nil}, 0, 1)
+		testing.expect(t, oka0 && pa0 == .Found && node_text_raw(&doc_a, na0) == "3" && !oka1)
+
+		// `All` with `nil_allocator` OOM returns cleanly.
+		doc_oom, err_oom := build.read_scan(src, &dm_lim, &MOCK_FMT, {}, {}, mem.nil_allocator(), mock_scan_rewalk, mock_bound, mock_walk_scan)
+		defer tape.destroy(&doc_oom)
+		testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+}

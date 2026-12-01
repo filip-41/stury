@@ -288,6 +288,7 @@ walk_seam :: proc "contextless" (src: []u8, from: int, opens: []tape.Kind, $S: S
 	stack: [WALK_LEVELS]u32 = ---
 	w: Walk(S, H, false, C) = ---
 	walk_init(&w, src, raw_data(stack[:]), h, regs, {}, ctx, limit, tolerate, 0)
+	w.gaps.misses = u64(from) / GAP_MISS_BYTES
 	w.depth = min(w.limit, u64(hook.levels_held(h))) when .Levels in C else min(w.limit, WALK_LEVELS)
 	d := init_open_stack(stack[:], opens)
 	w.gap_lo = GAP_UNLEARNABLE
