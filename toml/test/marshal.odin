@@ -332,3 +332,36 @@ direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
 	io_err, is_io := serr.(io.Error)
 	testing.expectf(t, is_io && io_err == .EOF, "failing sink: %v", serr)
 }
+
+@(test)
+marshal_ascii_escapes_non_ascii_in_direct_and_fallback_paths :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	heap := context.allocator
+	Sub :: struct {
+		label: string `toml:"clé"`,
+	}
+	Doc :: struct {
+		msg: string,
+		sub: Sub `toml:"café"`,
+	}
+	v := Doc{msg = "xé🚀", sub = {label = "naïve"}}
+	// Direct marshal path (unindented struct) and fallback path (indented struct) must both emit pure ASCII.
+	for opts in ([?]toml.Write_Options{{ascii = true}, {ascii = true, sort_keys = true}, {ascii = true, indent = 2}}) {
+		out, err := toml.marshal(&v, .Toml_1_0, opts, nil, heap)
+		defer delete(out, heap)
+		testing.expectf(t, err == nil, "marshal %v: %v", opts, err)
+		for b in out {
+			testing.expectf(t, b < 0x80, "non-ascii byte 0x%02x in %q", b, out)
+		}
+		testing.expect(t, strings.contains(string(out), `msg = "x\u00e9\U0001f680"`))
+		testing.expect(t, strings.contains(string(out), `["caf\u00e9"]`))
+		testing.expect(t, strings.contains(string(out), `"cl\u00e9" = "na\u00efve"`))
+		back: Doc
+		uerr := toml.unmarshal(out, &back, .Toml_1_0, {}, {}, heap)
+		defer {
+			delete(back.msg, heap)
+			delete(back.sub.label, heap)
+		}
+		testing.expectf(t, uerr == nil && back.msg == v.msg && back.sub.label == v.sub.label, "unmarshal %v: %v %v", opts, uerr, back)
+	}
+}

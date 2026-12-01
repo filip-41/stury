@@ -78,5 +78,14 @@ writer_start_refuses_a_node :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	w: toml.Writer
 	testing.expect_value(t, toml.writer_start(&w, .Toml_1_0, {node = 1}), toml.Write_Error(toml.Bad_Option{"node"}))
-	testing.expect_value(t, toml.writer_start(&w, .Toml_1_0, {ascii = true}), toml.Write_Error(toml.Bad_Option{"options"}))
+	testing.expect_value(t, toml.writer_start(&w, .Toml_1_0, {framing = .Lines}), toml.Write_Error(toml.Bad_Option{"options"}))
+
+	// `ascii = true` escapes non-ASCII keys and strings.
+	testing.expect_value(t, toml.writer_start(&w, .Toml_1_0, {ascii = true}), nil)
+	for s in ([?]struct{kind: toml.Token_Kind, text: string}{{.Object, ""}, {.Key, "café"}, {.String, "xé🚀"}, {.Close, ""}}) {
+		testing.expect_value(t, toml.token(&w, s.kind, s.text), nil)
+	}
+	text, err := toml.writer_end(&w)
+	defer delete(text)
+	testing.expectf(t, err == nil && string(text) == "\"caf\\u00e9\" = \"x\\u00e9\\U0001f680\"\n", "%v %q", err, text)
 }

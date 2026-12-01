@@ -124,45 +124,77 @@ put_datetime :: proc(t: ^Writing, span: []u8, dk: tape.Date_Kind) {
 	write.put(t.out, span)
 }
 
-// Matches a `.Tag` fact name against `tape.DATE_NAMES`.
-@(private = "file")
+// Matches a `.Tag` fact name against TOML datetime tag names and aliases.
+@(private)
 tag_date_kind :: proc "contextless" (tag: string) -> tape.Date_Kind {
-	for dk in tape.Date_Kind {
-		if dk != .None && tape.DATE_NAMES[dk] == tag {
-			return dk
-		}
+	switch tag {
+	case "datetime", "date-time", "offset-date-time":          return .Datetime
+	case "datetime-local", "local-date-time", "local-datetime": return .Local_Datetime
+	case "date-local", "local-date", "date":                   return .Local_Date
+	case "time-local", "local-time", "time":                   return .Local_Time
 	}
 	return .None
 }
 
-// Checks explicit `.Tag` facts on node `at` (e.g. from materialized reflow docs or non-TOML docs) for a valid TOML
-// date-time tag and payload. Returns the parsed `tape.Date_Kind` and true if `s` should be emitted unquoted.
+// Whether `tag` is a YAML `!!timestamp` tag spelling.
+@(private = "file")
+is_yaml_timestamp_tag :: proc "contextless" (tag: string) -> bool {
+	switch tag {
+	case "!!timestamp", "!<tag:yaml.org,2002:timestamp>", "tag:yaml.org,2002:timestamp":
+		return true
+	}
+	return false
+}
+
+// Checks explicit `.Tag` / `.Tag_Number` facts on node `at` (e.g. from materialized reflow docs, YAML `!!timestamp`,
+// or CBOR tags 0 / 1004) for a valid TOML date-time tag and payload. Returns the parsed `tape.Date_Kind` and true if
+// `s` should be emitted unquoted.
 @(private = "file")
 fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.Date_Kind, ok: bool) {
-	if !t.tagged || len(t.w.doc.facts) == 0 {
+	if !t.has_fact_tags {
 		return .None, false
 	}
-	has_tag := false
+	b := transmute([]u8)s
 	for f in tape.facts_of(t.w.doc, at) {
-		if f.kind != .Tag {
-			continue
-		}
-		has_tag = true
-		tag := string(tape.span_bytes(t.w.doc, f.lo, f.n))
-		want := tag_date_kind(tag)
-		if want == .None {
-			continue
-		}
-		b := transmute([]u8)s
-		if datetime_starts(b, 0) {
-			end, got, v := scan_datetime(b, 0, true)
-			if v == 0 && end == len(b) && got == want {
-				return got, true
+		#partial switch f.kind {
+		case .Tag:
+			tag := string(tape.span_bytes(t.w.doc, f.lo, f.n))
+			if want := tag_date_kind(tag); want != .None {
+				if datetime_starts(b, 0) {
+					end, got, v := scan_datetime(b, 0, true)
+					if v == 0 && end == len(b) && got == want {
+						t.tag_used += 1
+						return got, true
+					}
+				}
+			} else if is_yaml_timestamp_tag(tag) {
+				if datetime_starts(b, 0) {
+					end, got, v := scan_datetime(b, 0, true)
+					if v == 0 && end == len(b) && got != .Local_Time {
+						t.tag_used += 1
+						return got, true
+					}
+				}
+			}
+		case .Tag_Number:
+			num, nok := tape.fact_number(t.w.doc, f)
+			if !nok || (num.kind != .Uint && (num.kind != .Int || i64(num.bits) < 0)) {
+				continue
+			}
+			want: tape.Date_Kind
+			switch num.bits {
+			case 0:    want = .Datetime
+			case 1004: want = .Local_Date
+			case:      continue
+			}
+			if datetime_starts(b, 0) {
+				end, got, v := scan_datetime(b, 0, true)
+				if v == 0 && end == len(b) && got == want {
+					t.tag_num_used += 1
+					return got, true
+				}
 			}
 		}
-	}
-	if has_tag {
-		t.skipped += {.Tag}
 	}
 	return .None, false
 }
@@ -187,7 +219,7 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 		if !ok {
 			return false
 		}
-		_ = spell_basic_out(t.out, nil, encoded, false, true)
+		_ = spell_basic_out(t.out, nil, encoded, false, false, true)
 	case .String, .Plain:
 		if t.toml && (n.spelling & SPELLING_CLEAN_QUOTED) == SPELLING_CLEAN_QUOTED && !t.has_fact_tags && .Held not_in t.w.doc.flags {
 			write.put(t.out, t.w.doc.src[n.lo - 1 : n.lo + u64(n.n) + 1])
@@ -243,7 +275,7 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 			return true
 		}
 	}
-	if base != 0 && (value.kind == .Uint || value.kind == .Int && i64(value.bits) >= 0) {
+	if base != 0 && (value.kind == .Uint && value.bits <= u64(max(i64)) || value.kind == .Int && i64(value.bits) >= 0) {
 		put_str(t, "0x" if base == 16 else "0o" if base == 8 else "0b")
 		put_str(t, strconv.write_bits(buf[:], value.bits, base, false, 64, "0123456789abcdef", {}))
 		return true
@@ -299,7 +331,7 @@ spell_key :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 		t.key = transmute([]u8)s
 		return true
 	}
-	if st == .Single && is_literal(s, false) {
+	if st == .Single && is_literal(s, false, t.ascii) {
 		if !literal_string(t, s, false) {
 			return false
 		}
@@ -311,9 +343,10 @@ spell_key :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 }
 
 // Whether `s` can be written between single quotes: valid UTF-8, no single quote, and no control character but tab,
-// and for a multi-line string a line feed too, but not three quotes in a row.
+// and for a multi-line string a line feed too, but not three quotes in a row. Under `ascii`, non-ASCII bytes are
+// rejected because literal strings cannot escape them.
 @(private)
-is_literal :: proc(s: string, multi: bool) -> bool {
+is_literal :: proc(s: string, multi: bool, ascii := false) -> bool {
 	high: u8 = 0
 	for c in transmute([]u8)s {
 		high |= c
@@ -321,7 +354,7 @@ is_literal :: proc(s: string, multi: bool) -> bool {
 			return false
 		}
 	}
-	if high >= 0x80 && !utf8.valid_string(s) {
+	if high >= 0x80 && (ascii || !utf8.valid_string(s)) {
 		return false
 	}
 	return !multi || !strings.contains(s, "'''")
@@ -342,11 +375,13 @@ literal_string :: proc(t: ^Writing, s: string, multi: bool) -> bool {
 put_string :: proc(t: ^Writing, s: string, style: tape.Style) -> bool {
 	ok := true
 	switch {
-	case style == .Single && is_literal(s, false):          ok = literal_string(t, s, false)
-	case style == .Multiline_Single && is_literal(s, true): ok = literal_string(t, s, true)
-	case style == .Multiline_Double:                        ok = basic_string(t, s, true)
+	case style == .Single && is_literal(s, false, t.ascii):                                    ok = literal_string(t, s, false)
+	case (style == .Multiline_Single || style == .Literal || style == .Folded) && is_literal(s, true, t.ascii):
+		ok = literal_string(t, s, true)
+	case style == .Multiline_Double || style == .Multiline_Single || style == .Literal || style == .Folded:
+		ok = basic_string(t, s, true)
 	case:
-		_ = spell_basic_out(t.out, nil, s, false, true)
+		_ = spell_basic_out(t.out, nil, s, false, t.ascii, true)
 		return true
 	}
 	if ok {
@@ -356,12 +391,12 @@ put_string :: proc(t: ^Writing, s: string, style: tape.Style) -> bool {
 }
 
 // Makes the basic string of `s` in `t.tmp`: a quote, a backslash and the control bytes escaped, each other character
-// as itself, and with `multi` between triple quotes with its line feeds as they are. A string of invalid UTF-8 has no
-// TOML spelling, so each bad byte is a replacement character.
+// as itself (or `\uXXXX`/`\UXXXXXXXX` under `t.ascii`), and with `multi` between triple quotes with its line feeds as
+// they are. A string of invalid UTF-8 has no TOML spelling, so each bad byte is a replacement character.
 @(private)
 basic_string :: proc(t: ^Writing, s: string, multi := false) -> bool {
 	clear(&t.tmp)
-	if err := spell_basic_out(nil, &t.tmp, s, multi, false); err != nil {
+	if err := spell_basic_out(nil, &t.tmp, s, multi, t.ascii, false); err != nil {
 		t.w.err = err
 		return false
 	}
@@ -369,9 +404,10 @@ basic_string :: proc(t: ^Writing, s: string, multi := false) -> bool {
 }
 
 // Spells `s` as a TOML basic string (or multiline basic string when `multi`), writing directly to `out` under `DIRECT`
-// or appending to `dst` otherwise. Shared by `toml.write` and `toml.edit`.
+// or appending to `dst` otherwise. Under `ascii`, non-ASCII code points are escaped with `\uXXXX` or `\UXXXXXXXX`.
+// Shared by `toml.write`, `toml.marshal`, and `toml.edit`.
 @(private)
-spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bool, $DIRECT: bool) -> runtime.Allocator_Error {
+spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bool, ascii: bool, $DIRECT: bool) -> runtime.Allocator_Error {
 	emit :: #force_inline proc(out: ^write.Out, dst: ^[dynamic]u8, b: []u8, $DIRECT: bool) -> runtime.Allocator_Error {
 		when DIRECT {
 			write.put(out, b)
@@ -394,7 +430,26 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 		if c >= 0x80 {
 			r, width := utf8.decode_rune_in_string(s[i:])
 			if !(r == utf8.RUNE_ERROR && width == 1) {
+				if !ascii {
+					i += width
+					continue
+				}
+				emit(out, dst, transmute([]u8)s[run:i], DIRECT) or_return
 				i += width
+				run = i
+				u := u32(r)
+				esc: [10]u8
+				if u <= 0xFFFF {
+					esc = {'\\', 'u', hex[(u >> 12) & 15], hex[(u >> 8) & 15], hex[(u >> 4) & 15], hex[u & 15], 0, 0, 0, 0}
+					emit(out, dst, esc[:6], DIRECT) or_return
+				} else {
+					esc = {
+						'\\', 'U',
+						hex[(u >> 28) & 15], hex[(u >> 24) & 15], hex[(u >> 20) & 15], hex[(u >> 16) & 15],
+						hex[(u >> 12) & 15], hex[(u >> 8) & 15], hex[(u >> 4) & 15], hex[u & 15],
+					}
+					emit(out, dst, esc[:10], DIRECT) or_return
+				}
 				continue
 			}
 		}
@@ -414,6 +469,7 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 		case c == '\b':             escape[1] = 'b'
 		case c == '\f':             escape[1] = 'f'
 		case c < 0x20 || c == 0x7F: escape, n = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]}, 6
+		case ascii:                 escape, n = {'\\', 'u', 'f', 'f', 'f', 'd'}, 6
 		case:                       escape, n = {0xEF, 0xBF, 0xBD, 0, 0, 0}, 3
 		}
 		emit(out, dst, escape[:n], DIRECT) or_return

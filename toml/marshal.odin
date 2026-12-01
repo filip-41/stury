@@ -137,6 +137,7 @@ TOML_INLINE_HDR :: 512
 Toml_Prep :: struct {
 	root_ti:      ^runtime.Type_Info,
 	sort_keys:    bool,
+	ascii:        bool,
 	bad_key:      bool,
 	inline_base:  []u32,
 	inline_sidx:  []u32,
@@ -174,6 +175,7 @@ Fast_Toml :: struct {
 	hdr_base:     [^]u8,
 	aot_mask:     u64,
 	wrote:        bool,
+	ascii:        bool,
 	node_stack:   [64]u32,
 	inline_count: [64]u32,
 	aot_hdr_off:  [64]u32,
@@ -191,6 +193,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	needs_reorder := false
 	if can_direct_marshal(T, value, opts, plan, &needs_reorder) {
 		ft: Fast_Toml
+		ft.ascii = opts.ascii
 		oom_buf: [TOML_SLOP]u8 = ---
 		ft.oom_scratch = &oom_buf[0]
 		defer ft.oom_scratch = nil
@@ -576,6 +579,7 @@ toml_marshal_mode :: #force_no_inline proc(
 	prep := Toml_Prep{
 		root_ti      = type_info_of(T),
 		sort_keys    = SORT_KEYS,
+		ascii        = ft.ascii,
 		inline_base  = inline_base[:],
 		inline_sidx  = inline_sidx[:],
 		inline_nodes = inline_nodes[:],
@@ -1004,7 +1008,7 @@ toml_put_string_sync :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, _limit: [^
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
 		return toml_resync_fail(ft)
 	}
-	_ = spell_basic_out(&ft.out, nil, s, false, true)
+	_ = spell_basic_out(&ft.out, nil, s, false, ft.ascii, true)
 	return toml_resync_room(ft, slop)
 }
 
@@ -1416,7 +1420,7 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 
 // Appends a TOML-spelled header key segment (bare or basic-quoted) to `dst`.
 @(private = "file", require_results)
-append_header_segment :: proc(dst: ^[dynamic]u8, name: string, bad_key: ^bool) -> runtime.Allocator_Error {
+append_header_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool, bad_key: ^bool) -> runtime.Allocator_Error {
 	if is_bare_key(name) {
 		append(dst, name) or_return
 		return nil
@@ -1425,7 +1429,7 @@ append_header_segment :: proc(dst: ^[dynamic]u8, name: string, bad_key: ^bool) -
 		bad_key^ = true
 		return nil
 	}
-	return spell_basic_out(nil, dst, name, false, false)
+	return spell_basic_out(nil, dst, name, false, ascii, false)
 }
 
 @(private = "file", require_results)
@@ -1458,7 +1462,7 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 		if base_path_len > 0 {
 			append(path_tmp, '.') or_return
 		}
-		append_header_segment(path_tmp, name, &prep.bad_key) or_return
+		append_header_segment(path_tmp, name, prep.ascii, &prep.bad_key) or_return
 
 		// Emit `\n\n[path]` or `\n\n[[path]]` into `prep.hdr_slice`.
 		brackets := 2 if is_aot else 1

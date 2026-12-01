@@ -4,10 +4,12 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "stury:cbor"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:toml"
+import "stury:yaml"
 
 // The TOML writer: a document is written as a text that reads back as the same values, a table's own keys before its
 // subtables.
@@ -84,7 +86,7 @@ values_with_no_toml_spelling_are_refused :: proc(t: ^testing.T) {
 	}
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
 	defer json.destroy(&doc)
-	_, _, err := toml.write(&doc, .Toml_1_0, {ascii = true})
+	_, _, err := toml.write(&doc, .Toml_1_0, {framing = .Lines})
 	testing.expect(t, err != nil)
 	_ = tape.ROOT
 	_ = testkit.deadline
@@ -372,4 +374,163 @@ suite_texts_write_and_read_back_with_their_facts :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, written > 100)
+}
+
+@(test)
+ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`{"b":"xé","a":1,"emoji":"🚀","café":"ok"}`))
+	defer json.destroy(&jdoc)
+	testing.expect_value(t, jerr, nil)
+	for spec in toml.Spec {
+		text, dropped, werr := toml.write(&jdoc, spec, {sort_keys = true, ascii = true})
+		defer delete(text)
+		want := "a = 1\nb = \"x\\u00e9\"\n\"caf\\u00e9\" = \"ok\"\nemoji = \"\\U0001f680\"\n"
+		testing.expectf(t, werr == nil && dropped == {} && string(text) == want, "%v: %v %v\n%q", spec, werr, dropped, text)
+		for b in text {
+			testing.expectf(t, b < 0x80, "non-ascii byte 0x%02x in %q", b, text)
+		}
+		testing.expect_value(t, toml.validate(text, spec), nil)
+		back, berr := toml.build(text, spec)
+		defer toml.destroy(&back)
+		testing.expect_value(t, berr, nil)
+		j_back, _, _ := json.write(&back, .Json, {sort_keys = true})
+		defer delete(j_back)
+		j_want, _, _ := json.write(&jdoc, .Json, {sort_keys = true})
+		defer delete(j_want)
+		testing.expect_value(t, string(j_back), string(j_want))
+	}
+
+	// Literal and multiline-literal TOML strings with non-ASCII fall back to escaped basic strings under `ascii = true`.
+	tsrc := "a = 'café'\nb = '''\nhello 🚀\n'''\n\"ké\" = 'plain'\n"
+	tdoc, terr := toml.build(transmute([]u8)tsrc)
+	defer toml.destroy(&tdoc)
+	testing.expect_value(t, terr, nil)
+	tout, _, twerr := toml.write(&tdoc, .Toml_1_0, {ascii = true})
+	defer delete(tout)
+	testing.expectf(t, twerr == nil && toml.validate(tout, .Toml_1_0) == nil, "%v\n%s", twerr, tout)
+	for b in tout {
+		testing.expectf(t, b < 0x80, "non-ascii byte 0x%02x in %q", b, tout)
+	}
+	testing.expect(t, strings.contains(string(tout), `a = "caf\u00e9"`))
+	testing.expect(t, strings.contains(string(tout), `\U0001f680`))
+	testing.expect(t, strings.contains(string(tout), `"k\u00e9" = 'plain'`))
+	tback, tberr := toml.build(tout)
+	defer toml.destroy(&tback)
+	testing.expect_value(t, tberr, nil)
+	testing.expect(t, testkit.values_agree(t, &tdoc, toml.ROOT, &tback, toml.ROOT, {}, "ascii"))
+
+	// Invalid UTF-8 byte under `ascii = true` writes `\ufffd` so output stays pure ASCII.
+	bad_buf := transmute([]u8)strings.clone("a = 'badX'\n")
+	defer delete(bad_buf)
+	bdoc, berr := toml.build(bad_buf)
+	defer toml.destroy(&bdoc)
+	testing.expect_value(t, berr, nil)
+	bad_buf[8] = 0xff
+	bout, _, bwerr := toml.write(&bdoc, .Toml_1_0, {ascii = true})
+	defer delete(bout)
+	testing.expectf(t, bwerr == nil && string(bout) == "a = \"bad\\ufffd\"\n", "%v %q", bwerr, bout)
+}
+
+@(test)
+yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// YAML `.inf` / `-.inf` / `.nan` write natively to TOML.
+	ydoc, yerr := yaml.build(transmute([]u8)string("a: .inf\nb: -.inf\nc: .nan\n"))
+	defer yaml.destroy(&ydoc)
+	testing.expect_value(t, yerr, nil)
+	yout, ydrop, ywerr := toml.write(&ydoc)
+	defer delete(yout)
+	testing.expectf(t, ywerr == nil && ydrop == {} && string(yout) == "a = inf\nb = -inf\nc = nan\n", "%v %v %q", ywerr, ydrop, yout)
+	testing.expect_value(t, toml.validate(yout), nil)
+
+	// YAML styles (`single`, block `|`, `>`, `hex`) carry into TOML.
+	sdoc, serr := yaml.build(transmute([]u8)string("a: 'single'\nb: |\n  m\n  l\nc: 0xff\nd: 1\ne: \"dq\"\n"))
+	defer yaml.destroy(&sdoc)
+	testing.expect_value(t, serr, nil)
+	sout, _, swerr := toml.write(&sdoc)
+	defer delete(sout)
+	want_s := "a = 'single'\nb = '''\nm\nl\n'''\nc = 0xff\nd = 1\ne = \"dq\"\n"
+	testing.expectf(t, swerr == nil && string(sout) == want_s, "%v\n%q\nwant\n%q", swerr, sout, want_s)
+	testing.expect_value(t, toml.validate(sout), nil)
+
+	// YAML `!!timestamp` writes as bare TOML datetime; non-TOML timestamp spelling falls back to string + drops `.Tag`.
+	ts_ok_doc, ts_ok_err := yaml.build(transmute([]u8)string("a: !!timestamp 2013-03-21T20:04:00Z\nb: !!timestamp 2013-03-21\n"))
+	defer yaml.destroy(&ts_ok_doc)
+	testing.expect_value(t, ts_ok_err, nil)
+	ts_ok_out, ts_ok_drop, ts_ok_werr := toml.write(&ts_ok_doc)
+	defer delete(ts_ok_out)
+	testing.expectf(t, ts_ok_werr == nil && ts_ok_drop == {} && string(ts_ok_out) == "a = 2013-03-21T20:04:00Z\nb = 2013-03-21\n", "%v %v %q", ts_ok_werr, ts_ok_drop, ts_ok_out)
+
+	ts_bad_doc, ts_bad_err := yaml.build(transmute([]u8)string("a: !!timestamp 2013-03-21T20:04:00Z\nc: !!timestamp 2013-03-21 20:04:00 -5\n"))
+	defer yaml.destroy(&ts_bad_doc)
+	testing.expect_value(t, ts_bad_err, nil)
+	ts_bad_out, ts_bad_drop, ts_bad_werr := toml.write(&ts_bad_doc)
+	defer delete(ts_bad_out)
+	testing.expectf(t, ts_bad_werr == nil && .Tag in ts_bad_drop && string(ts_bad_out) == "a = 2013-03-21T20:04:00Z\nc = \"2013-03-21 20:04:00 -5\"\n", "%v %v %q", ts_bad_werr, ts_bad_drop, ts_bad_out)
+
+	// Foreign hex uint > max(i64) is refused instead of emitting an out-of-range TOML integer.
+	big_hex, bherr := yaml.build(transmute([]u8)string("big: 0xffffffffffffffff\n"))
+	defer yaml.destroy(&big_hex)
+	testing.expect_value(t, bherr, nil)
+	_, _, bhwerr := toml.write(&big_hex)
+	bh_ref, bh_ok := bhwerr.(toml.Refused)
+	testing.expectf(t, bh_ok && bh_ref.why == .No_Spelling, "big hex: %v", bhwerr)
+
+	// CBOR tag 0 (RFC 3339 datetime) and tag 1004 (RFC 8943 full-date) write as bare TOML datetimes with 0 dropped facts.
+	cw: cbor.Writer
+	testing.expect_value(t, cbor.writer_start(&cw), nil)
+	testing.expect_value(t, cbor.token(&cw, .Object), nil)
+	testing.expect_value(t, cbor.token(&cw, .Key, "a"), nil)
+	testing.expect_value(t, cbor.tag(&cw, 0), nil)
+	testing.expect_value(t, cbor.token(&cw, .String, "2013-03-21T20:04:00Z"), nil)
+	testing.expect_value(t, cbor.token(&cw, .Key, "b"), nil)
+	testing.expect_value(t, cbor.tag(&cw, 1004), nil)
+	testing.expect_value(t, cbor.token(&cw, .String, "2013-03-21"), nil)
+	testing.expect_value(t, cbor.token(&cw, .Close), nil)
+	cbor_bytes, cerr := cbor.writer_end(&cw)
+	defer delete(cbor_bytes)
+	testing.expect_value(t, cerr, nil)
+
+	cdoc, cberr := cbor.build(cbor_bytes)
+	defer cbor.destroy(&cdoc)
+	testing.expect_value(t, cberr, nil)
+	ctoml, cdrop, cwerr := toml.write(&cdoc)
+	defer delete(ctoml)
+	testing.expectf(t, cwerr == nil && cdrop == {} && string(ctoml) == "a = 2013-03-21T20:04:00Z\nb = 2013-03-21\n", "%v %v %q", cwerr, cdrop, ctoml)
+
+	// CBOR with non-datetime tag 32 (URI) reports `.Tag_Number` in `dropped`.
+	cw2: cbor.Writer
+	testing.expect_value(t, cbor.writer_start(&cw2), nil)
+	testing.expect_value(t, cbor.token(&cw2, .Object), nil)
+	testing.expect_value(t, cbor.token(&cw2, .Key, "a"), nil)
+	testing.expect_value(t, cbor.tag(&cw2, 0), nil)
+	testing.expect_value(t, cbor.token(&cw2, .String, "2013-03-21T20:04:00Z"), nil)
+	testing.expect_value(t, cbor.token(&cw2, .Key, "b"), nil)
+	testing.expect_value(t, cbor.tag(&cw2, 32), nil)
+	testing.expect_value(t, cbor.token(&cw2, .String, "https://example.com"), nil)
+	testing.expect_value(t, cbor.token(&cw2, .Close), nil)
+	cbor_bytes2, cerr2 := cbor.writer_end(&cw2)
+	defer delete(cbor_bytes2)
+	testing.expect_value(t, cerr2, nil)
+
+	cdoc2, cberr2 := cbor.build(cbor_bytes2)
+	defer cbor.destroy(&cdoc2)
+	testing.expect_value(t, cberr2, nil)
+	ctoml2, cdrop2, cwerr2 := toml.write(&cdoc2)
+	defer delete(ctoml2)
+	testing.expectf(t, cwerr2 == nil && .Tag_Number in cdrop2 && string(ctoml2) == "a = 2013-03-21T20:04:00Z\nb = \"https://example.com\"\n", "%v %v %q", cwerr2, cdrop2, ctoml2)
+
+	// Round-trip: TOML datetimes -> YAML (`!!timestamp`) and TOML datetimes -> CBOR (tag 0 & tag 1004).
+	tdoc, terr := toml.build(ctoml)
+	defer toml.destroy(&tdoc)
+	testing.expect_value(t, terr, nil)
+	yaml_out, yaml_drop, yaml_werr := yaml.write(&tdoc, .Yaml_1_2, {indent = 2})
+	defer delete(yaml_out)
+	testing.expectf(t, yaml_werr == nil && yaml_drop == {} && string(yaml_out) == "a: !!timestamp 2013-03-21T20:04:00Z\nb: !!timestamp 2013-03-21\n", "%v %v %q", yaml_werr, yaml_drop, yaml_out)
+
+	cbor_out, cbor_drop, cbor_werr := cbor.write(&tdoc)
+	defer delete(cbor_out)
+	testing.expectf(t, cbor_werr == nil && .Tag not_in cbor_drop && string(cbor_out) == "\xA2\x61a\xC0\x74" + "2013-03-21T20:04:00Z" + "\x61b\xD9\x03\xEC\x6A" + "2013-03-21", "%v %v % x", cbor_werr, cbor_drop, cbor_out)
 }

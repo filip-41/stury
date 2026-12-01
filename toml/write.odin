@@ -26,7 +26,7 @@ Refusal :: write.Refusal
 
 // The kinds of fact a TOML target writes of any document.
 @(private)
-HELD :: tape.COMMENTS + {.Style, .Tag}
+HELD :: tape.COMMENTS + {.Style, .Tag, .Tag_Number}
 
 // Guaranteed writable bytes ahead of `p` on the register-hoisted `write_tables_fast` path.
 @(private = "file")
@@ -38,8 +38,8 @@ WRITE_SLOP :: 512
 // comment on an element of an array or a member of a table in braces is not written, nor is any fact but comments,
 // styles and date-time tags. A value with no TOML spelling is `Refused` with its node: a null, a number with no
 // decimal text, a key that is a container, a duplicate key, and a root that is no object. `indent` and `tab` indent
-// each level of table by that much, and `sort_keys` writes the members of each table in the order of their keys'
-// texts. `ascii` and `framing` have no meaning and are `Bad_Option`.
+// each level of table by that much, `sort_keys` writes the members of each table in the order of their keys' texts,
+// and `ascii` escapes non-ASCII code points in strings and keys. `framing` has no meaning and is `Bad_Option`.
 write :: proc(doc: ^tape.Document, spec := Spec.Toml_1_0, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
 }
@@ -79,10 +79,15 @@ Writing :: struct {
 	v11:           bool, // the text is TOML 1.1's
 	wrote:         bool,
 	sort:          bool,
+	ascii:         bool, // escape non-ASCII code points in strings and keys
 	comments:      bool, // the document holds comments
 	styled:        bool, // the document holds styles
-	tagged:        bool, // the document holds `.Tag` facts
-	has_fact_tags: bool, // `doc.facts` contains at least one `.Tag` fact
+	tagged:        bool, // the document holds `.Tag` or `.Tag_Number` facts
+	has_fact_tags: bool, // `doc.facts` contains at least one `.Tag` or `.Tag_Number` fact in the written subtree
+	tag_total:     int,
+	tag_used:      int,
+	tag_num_total: int,
+	tag_num_used:  int,
 }
 
 // A table still to be written under its table: an object, one element of a non-native array of tables, or an entire
@@ -158,7 +163,7 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 	if spec > u8(max(Spec)) {
 		return tape.Bad_Option{"spec"}
 	}
-	if opts.format != nil || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
+	if opts.format != nil || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
 		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
 		return tape.Bad_Option{opt}
 	}
@@ -170,7 +175,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	if e := write_check(spec, opts); e != nil {
 		return {}, e
 	}
-	t := Writing{out = out, sort = opts.sort_keys, root = opts.node}
+	t := Writing{out = out, sort = opts.sort_keys, ascii = opts.ascii, root = opts.node}
 	t.path.allocator, t.dots.allocator, t.via.allocator, t.tmp.allocator, t.pending.allocator, t.members.allocator, t.inline_stack.allocator = allocator, allocator, allocator, allocator, allocator, allocator, allocator
 	t.unit = transmute([]u8)string("\t") if opts.tab else TABS[:int(opts.indent)]
 	defer {
@@ -194,12 +199,16 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	t.reader = {doc, nil}
 	t.comments = doc.present & tape.COMMENTS != {}
 	t.styled = .Style in doc.present
-	t.tagged = .Tag in doc.present
+	t.tagged = doc.present & {.Tag, .Tag_Number} != {}
 	if t.tagged && len(doc.facts) > 0 {
-		for f in doc.facts {
-			if f.kind == .Tag {
+		for k := t.w.fact; k < len(doc.facts) && doc.facts[k].node < t.w.end; k += 1 {
+			#partial switch doc.facts[k].kind {
+			case .Tag:
+				t.tag_total += 1
 				t.has_fact_tags = true
-				break
+			case .Tag_Number:
+				t.tag_num_total += 1
+				t.has_fact_tags = true
 			}
 		}
 	}
@@ -213,6 +222,12 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		}
 	} else {
 		write_tables(&t, opts.node, allocator)
+	}
+	if t.tag_used < t.tag_total {
+		t.skipped += {.Tag}
+	}
+	if t.tag_num_used < t.tag_num_total {
+		t.skipped += {.Tag_Number}
 	}
 	// The facts are found by node, not given in order, so the walk reports none of them.
 	t.w.fact = len(t.w.facts)

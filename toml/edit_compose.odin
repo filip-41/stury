@@ -484,13 +484,20 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 		return nil
 	}
 	stmt_ls := edit.line_start(cx.src, lo)
+	cmt_hi := hi
+	if cx.doc.nodes[n.base].kind == .Object && toml_container_style(cx.doc, n.base) == .Block {
+		hdr_end := cx.doc.nodes[n.base].lo
+		if hdr_end > 0 && hdr_end <= u64(len(cx.src)) && cx.src[hdr_end - 1] == ']' {
+			cmt_hi = hdr_end
+		}
+	}
 	need_respell := false
 	style_override := tape.Style.None
 	tag_override := ""
 	for f in n.facts {
 		#partial switch f.kind {
 		case .Comment, .Comment_Inline:
-			emit_toml_comment(cx, n.base, f, stmt_ls, lo, hi, fr) or_return
+			emit_toml_comment(cx, n.base, f, stmt_ls, lo, cmt_hi, fr) or_return
 		case .Comment_Foot:
 			if n.base != tape.ROOT {
 				return edit.refuse(.Fact_No_Place, "TOML table has no foot comment", n.base, lo)

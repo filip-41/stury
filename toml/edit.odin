@@ -233,10 +233,8 @@ toml_spell_value :: proc(
 
 	// Explicit datetime `.Tag`: validate tag name and value directly with `datetime_starts` + `scan_datetime`, then emit unquoted.
 	if len(tag) > 0 {
-		known_dt := tag == "datetime" || tag == "date-time" || tag == "date" || tag == "time" ||
-			tag == "date-local" || tag == "time-local" || tag == "datetime-local" ||
-			tag == "offset-date-time" || tag == "local-date-time" || tag == "local-date" || tag == "local-time"
-		if !known_dt {
+		want := tag_date_kind(tag)
+		if want == .None {
 			return edit.refuse(.Fact_No_Place, "unknown TOML datetime tag", ref_base)
 		}
 		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
@@ -245,12 +243,44 @@ toml_spell_value :: proc(
 		if !datetime_starts(b, 0) {
 			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value", ref_base)
 		}
-		end, _, v := scan_datetime(b, 0, spec == .Toml_1_1)
-		if v != 0 || end != len(b) {
-			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value", ref_base)
+		end, got, v := scan_datetime(b, 0, spec == .Toml_1_1)
+		if v != 0 || end != len(b) || got != want {
+			return edit.refuse(.Fact_No_Place, "the text is not a TOML datetime of the type its tag names", ref_base)
 		}
 		append(out, txt) or_return
 		return nil
+	}
+
+	// Validate explicit `.Style` overrides against the target node's kind and value.
+	if style != .None {
+		#partial switch style {
+		case .Single, .Double, .Multiline_Double, .Multiline_Single, .Literal, .Folded:
+			if kind != .String {
+				return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", ref_base)
+			}
+		case .Hex, .Octal, .Binary:
+			if kind != .Number {
+				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", ref_base)
+			}
+			valid_base_int := false
+			if n != nil && n.state == .Replaced {
+				#partial switch n.val.kind {
+				case .Int:  valid_base_int = n.val.i >= 0
+				case .Uint: valid_base_int = n.val.u <= u64(max(i64))
+				}
+			} else if ref_base != tape.NO_NODE {
+				if num, nok := tape.node_number(ov.base, ref_base); nok {
+					valid_base_int = (num.kind == .Int && i64(num.bits) >= 0) || (num.kind == .Uint && num.bits <= u64(max(i64)))
+				}
+			}
+			if !valid_base_int {
+				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", ref_base)
+			}
+		case .Block, .Flow, .Dotted, .Implicit:
+			if kind != .Object && kind != .Array {
+				return edit.refuse(.Fact_No_Place, "a container style applies only to a table or array", ref_base)
+			}
+		}
 	}
 
 	// Direct scalar fast path for replaced scalars with no style override (avoids `materialize_subtree` + `toml.write`).
@@ -291,7 +321,7 @@ toml_spell_value :: proc(
 			if _, ok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !ok {
 				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
 			}
-			spell_basic_out(nil, out, n.val.text, false, false) or_return
+			spell_basic_out(nil, out, n.val.text, false, false, false) or_return
 			return nil
 		}
 	}
@@ -319,7 +349,7 @@ toml_spell_value :: proc(
 				return nil
 			}
 		case .Multiline_Double:
-			spell_basic_out(nil, out, txt, true, false) or_return
+			spell_basic_out(nil, out, txt, true, false, false) or_return
 			return nil
 		}
 	}

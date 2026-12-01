@@ -818,3 +818,98 @@ toml_edit_reflow_preserves_datetimes :: proc(t: ^testing.T) {
 		testing.expect_value(t, toml.date_kind(&chk, ni), c.kind)
 	}
 }
+
+@(test)
+toml_edit_tag_kind_mismatch_style_validation_and_header_inline_comment :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Mismatched datetime tag kind (setting `"datetime"` on a `date-local` value) is refused.
+	{
+		src := transmute([]u8)string("a = 1979-05-27T07:32:00Z\nb = 1979-05-27\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		bn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		bh, _ := edit.handle_for_base(&ov, bn)
+		testing.expect_value(t, edit.set_fact(&ov, bh, .Tag, {"datetime"}), nil)
+		_, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		ref, ok := cerr.(edit.Refusal)
+		testing.expectf(t, ok && ref.kind == .Fact_No_Place, "expected Fact_No_Place on date-local as datetime, got %v", cerr)
+	}
+
+	// 2. Invalid `.@style` overrides are refused, while valid `.Binary` on a non-negative integer succeeds.
+	{
+		src := transmute([]u8)string("a = 'lit'\nd = 1\nn = -5\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		// `.Hex` on string -> refused.
+		ov1: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov1, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov1)
+		an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		ah, _ := edit.handle_for_base(&ov1, an)
+		testing.expect_value(t, edit.set_style(&ov1, ah, .Hex), nil)
+		_, e1 := toml.commit(&ov1, .Toml_1_0, {}, alloc)
+		r1, ok1 := e1.(edit.Refusal)
+		testing.expectf(t, ok1 && r1.kind == .Fact_No_Place, "hex on string: %v", e1)
+
+		// `.Hex` on negative integer -> refused.
+		ov2: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov2, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov2)
+		nn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "n")
+		nh, _ := edit.handle_for_base(&ov2, nn)
+		testing.expect_value(t, edit.set_style(&ov2, nh, .Hex), nil)
+		_, e2 := toml.commit(&ov2, .Toml_1_0, {}, alloc)
+		r2, ok2 := e2.(edit.Refusal)
+		testing.expectf(t, ok2 && r2.kind == .Fact_No_Place, "hex on negative int: %v", e2)
+
+		// `.Single` on number -> refused.
+		ov3: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov3, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov3)
+		dn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "d")
+		dh, _ := edit.handle_for_base(&ov3, dn)
+		testing.expect_value(t, edit.set_style(&ov3, dh, .Single), nil)
+		_, e3 := toml.commit(&ov3, .Toml_1_0, {}, alloc)
+		r3, ok3 := e3.(edit.Refusal)
+		testing.expectf(t, ok3 && r3.kind == .Fact_No_Place, "single on number: %v", e3)
+
+		// `.Binary` on non-negative integer -> `d = 0b1`.
+		ov4: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov4, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov4)
+		dh4, _ := edit.handle_for_base(&ov4, dn)
+		testing.expect_value(t, edit.set_style(&ov4, dh4, .Binary), nil)
+		res4, e4 := toml.commit(&ov4, .Toml_1_0, {}, alloc)
+		testing.expectf(t, e4 == nil, "binary on int: %v", e4)
+		defer edit.destroy_commit_result(&res4)
+		testing.expect_value(t, string(res4.bytes), "a = 'lit'\nd = 0b1\nn = -5\n")
+	}
+
+	// 3. Inline comment inserted on a `[table]` block header lands on the header line, not the last member.
+	{
+		src := transmute([]u8)string("[t]\nx = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		tn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "t")
+		th, _ := edit.handle_for_base(&ov, tn)
+		testing.expect_value(t, edit.set_fact(&ov, th, .Comment_Inline, {"hdr"}), nil)
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "header inline comment: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[t] # hdr\nx = 1\n")
+	}
+}

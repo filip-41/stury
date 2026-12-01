@@ -215,6 +215,67 @@ document_toml_1_1 :: proc(t: ^testing.T) {
 	testing.expect_value(t, check_documents(t, LIST_1_1, .Toml_1_1), 218)
 }
 
+// Explicit check of the TOML 1.1.0-only valid conformance cases: accepted and decoded accurately under `.Toml_1_1`,
+// strictly rejected under `.Toml_1_0`, and rewritten to valid `.Toml_1_0` by `toml.write`.
+@(test)
+toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]string{
+		"valid/datetime/no-seconds.toml",
+		"valid/inline-table/newline.toml",
+		"valid/inline-table/newline-comment.toml",
+		"valid/key/empty-05.toml",
+		"valid/string/escape-esc.toml",
+		"valid/string/hex-escape.toml",
+		"valid/spec-1.1.0/common-12.toml",
+		"valid/spec-1.1.0/common-29.toml",
+		"valid/spec-1.1.0/common-31.toml",
+		"valid/spec-1.1.0/common-34.toml",
+		"valid/spec-1.1.0/common-47.toml",
+	}
+	for name in cases {
+		data, found := case_data(name)
+		expected, has_json := case_data(strings.concatenate({name[:len(name) - 5], ".json"}, context.temp_allocator))
+		testing.expectf(t, found && has_json, "%s not vendored", name)
+		want, perr := json.parse(expected, .JSON, true, context.temp_allocator)
+		testing.expectf(t, perr == .None, "%s json parse", name)
+
+		// Accepted by TOML 1.1.0.
+		testing.expectf(t, toml.validate(data, .Toml_1_1) == nil, "%s: validate 1.1 failed: %v", name, toml.validate(data, .Toml_1_1))
+		doc, err := toml.build(data, .Toml_1_1)
+		if testing.expectf(t, err == nil, "%s: build 1.1 failed: %v", name, err) {
+			why: strings.Builder
+			strings.builder_init(&why, context.temp_allocator)
+			testing.expectf(t, matches(&doc, toml.ROOT, want, &why), "%s: %s", name, strings.to_string(why))
+
+			// Downgrade write to TOML 1.0.0 must validate as TOML 1.0.0 and preserve all values.
+			as10, _, werr := toml.write(&doc, .Toml_1_0)
+			if testing.expectf(t, werr == nil, "%s: write 1.0 failed: %v", name, werr) {
+				testing.expectf(t, toml.validate(as10, .Toml_1_0) == nil, "%s: 1.0 output invalid: %v\n%s", name, toml.validate(as10, .Toml_1_0), as10)
+				doc10, err10 := toml.build(as10, .Toml_1_0)
+				if testing.expectf(t, err10 == nil, "%s: build 1.0 output failed: %v", name, err10) {
+					why10: strings.Builder
+					strings.builder_init(&why10, context.temp_allocator)
+					testing.expectf(t, matches(&doc10, toml.ROOT, want, &why10), "%s (1.0 rewrite): %s", name, strings.to_string(why10))
+					toml.destroy(&doc10)
+				}
+				delete(as10)
+			}
+			toml.destroy(&doc)
+		}
+
+		// Strictly rejected by TOML 1.0.0.
+		_, is_v10_fault := toml.validate(data, .Toml_1_0).(tape.Fault)
+		testing.expectf(t, is_v10_fault, "%s: expected TOML 1.0 validate fault", name)
+		bad_doc, err10 := toml.build(data, .Toml_1_0)
+		_, is_b10_fault := err10.(tape.Fault)
+		if !testing.expectf(t, is_b10_fault, "%s: expected TOML 1.0 build fault, got %v", name, err10) {
+			toml.destroy(&bad_doc)
+		}
+		free_all(context.temp_allocator)
+	}
+}
+
 // Every invalid case is a fault of the text, of a kind and a place, and no case builds a document.
 @(test)
 invalid_cases_do_not_build :: proc(t: ^testing.T) {
