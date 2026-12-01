@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test test-one test-wasm test-asan test-tsan test-deep gate bench-ab clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test test-one test-wasm test-asan test-tsan test-deep gate bench-ab build-cli build-cli-minimal test-capi test-gates clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -32,6 +32,10 @@ help:
 	@echo "make gate [GATE=quick|merge|full] full merge gate (default: merge)"
 	@echo "make bench-ab [PROBE=<p>...]      A/B probes (default: those the change reaches) across A (default HEAD)"
 	@echo "                                  and B (default worktree), or every commit of RANGE=BASE..HEAD; TARGET=host,x86"
+	@echo "make build-cli                    build optimized CLI binary at build/stury (-o:speed)"
+	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
+	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
+	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
 	@echo "make clean                        remove build/cache/ (keeps build/bench/ and stamps)"
 	@echo "make clean-stamps                 remove build/cache/ and clear pass stamps"
 	@echo "make clean-all                    remove all of build/ (including build/bench/) and stamps"
@@ -82,6 +86,22 @@ PROBE ?=
 TARGET ?= host
 bench-ab:
 	@$(BENCH) ab $(if $(PROBE),$(PROBE),--affected) $(if $(RANGE),--range $(RANGE),--a $(A) --b $(B)) --target $(TARGET) $(BENCH_ARGS)
+
+ODIN_BIN := $(if $(ODIN),$(ODIN),odin)
+
+build-cli:
+	@mkdir -p build
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury -o:speed -strict-style -warnings-as-errors
+
+build-cli-minimal:
+	@mkdir -p build
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal -strict-style -warnings-as-errors
+
+test-capi:
+	@python3 tools/test_capi.py
+
+test-gates:
+	@$(RUNNER) test $(RUNNER_FLAGS) tools/gates/test --target host --no-layers --no-deep
 
 clean:
 	@$(RUNNER) clean

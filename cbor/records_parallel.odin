@@ -24,7 +24,7 @@ CONCAT_CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
 
 // Runs `task(job, k)` for `k in 0 ..< count` across `runner`'s threads and the calling thread.
 @(private)
-concat_fan_job :: #force_inline proc(runner: ^tape.Runner, count: int, job: ^$J, $task: proc(j: ^J, k: int)) {
+concat_fan_job :: proc(runner: ^tape.Runner, count: int, job: rawptr, task: proc(j: rawptr, k: int)) {
 	if count <= 1 || runner == nil || runner.threads <= 0 || runner.start == nil || runner.finish == nil {
 		for k in 0 ..< count {
 			task(job, k)
@@ -32,7 +32,8 @@ concat_fan_job :: #force_inline proc(runner: ^tape.Runner, count: int, job: ^$J,
 		return
 	}
 	Wrap :: struct {
-		job:         ^J,
+		job:         rawptr,
+		task:        proc(j: rawptr, k: int),
 		count:       uint,
 		_cursor_pad: [CONCAT_CACHE_LINE]u8,
 		next:        uint,
@@ -45,10 +46,10 @@ concat_fan_job :: #force_inline proc(runner: ^tape.Runner, count: int, job: ^$J,
 			if k >= w.count {
 				return
 			}
-			task(w.job, int(k))
+			w.task(w.job, int(k))
 		}
 	}
-	w := Wrap{job = job, count = uint(count)}
+	w := Wrap{job = job, task = task, count = uint(count)}
 	runner.start(runner.data, min(runner.threads, count - 1), run, &w)
 	run(&w)
 	runner.finish(runner.data)
@@ -304,7 +305,8 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, $S: Spec, caller
 		alloc     = alloc,
 		chunks    = chunks[:nc],
 	}
-	concat_fan_job(r.opts.runner, nc, &job, proc(j: ^Job, k: int) {
+	concat_fan_job(r.opts.runner, nc, &job, proc(raw: rawptr, k: int) {
+		j := (^Job)(raw)
 		cut := j.pos + j.rem * u64(k) / u64(j.nc)
 		stop := j.pos + j.rem * u64(k + 1) / u64(j.nc) if k + 1 < j.nc else u64(len(j.src))
 		c := &j.chunks[k]
@@ -518,7 +520,8 @@ concat_cut_window_for :: #force_inline proc "contextless" ($S: Spec) -> proc(raw
 			parts: []Raw_Part,
 		}
 		pj := Plan_Job{src = src, pos = pos, rem = win_rem, want = want, parts = parts[:want]}
-		concat_fan_job(d.ctx.opts.runner, want, &pj, proc(j: ^Plan_Job, k: int) {
+		concat_fan_job(d.ctx.opts.runner, want, &pj, proc(raw: rawptr, k: int) {
+			j := (^Plan_Job)(raw)
 			cut := j.pos + j.rem * u64(k) / u64(j.want)
 			stop := j.pos + j.rem * u64(k + 1) / u64(j.want) if k + 1 < j.want else j.pos + j.rem
 			p := &j.parts[k]

@@ -458,7 +458,8 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 		starts   = starts,
 		ends     = ends,
 	}
-	concat_fan_job(opts.runner, want, &job, proc(j: ^Job, k: int) {
+	concat_fan_job(opts.runner, want, &job, proc(raw: rawptr, k: int) {
+		j := (^Job)(raw)
 		cut := u64(len(j.src) / j.want * k)
 		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
 		if k == 0 {
