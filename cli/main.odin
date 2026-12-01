@@ -156,7 +156,11 @@ run_process :: proc() -> int {
 		return EXIT_USAGE
 	}
 	check_closed := !(opts.show_help || (opts.command == .Check && opts.report == .Lines) || opts.in_place || opts.check) && !opts.show_build_config
-	code := run_with_options(&opts, nil, stdout_w, stderr_w, os.is_tty(os.stdout), os.is_tty(os.stdin), alloc)
+	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command == .Run && opts.filter == nil && !opts.from_file
+	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
+	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
+	stdin_tty := os.is_tty(os.stdin) if (need_stdin_tty && stdout_tty) else false
+	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_tty, alloc)
 	if check_closed && code != EXIT_USAGE {
 		if fi, serr := os.fstat(os.stdout, alloc); serr == nil {
 			os.file_info_delete(fi, alloc)

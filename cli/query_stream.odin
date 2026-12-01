@@ -93,7 +93,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if !ok { hc.has_open_err = true; continue }
 		buf := v.data
 		hc.file_view, hc.file_buf, hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular, hc.single_done = v, buf, disp, 0, sp, fr, e.tabular, false
-		if e.id == .Json && fr == .Single { fr, hc.cur_framing = .Concatenated, .Concatenated }
+		if (e.id == .Json || e.family == .Yaml) && fr == .Single { fr, hc.cur_framing = .Concatenated, .Concatenated }
 		if _, framed := engine.to_tape_framing(fr); framed {
 			serr_mode := hc.o.stream && hc.o.stream_errors
 			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(hc.o, sp, hc.runner), hc.o.skip_bad || (fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else hc.stderr_w, hc.alloc)
@@ -623,7 +623,7 @@ run_jq_special :: proc(
 		sp, fr := detect_file_spec(o, p)
 		e, _ := engine.entry_of_spec(sp)
 		ro := read_opts_of(o, sp, nil)
-		single_doc_slurp := !o.stream && (e.tabular || (fr == .Single && e.id != .Json))
+		single_doc_slurp := !o.stream && (e.tabular || (fr == .Single && e.id != .Json && e.family != .Yaml))
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_slurp)
 		if !rok { has_open_err = true; continue }
 		b := v.data
@@ -653,7 +653,7 @@ run_jq_special :: proc(
 			continue
 		}
 
-		eff_fr := engine.Framing.Concatenated if (e.id == .Json && fr == .Single) else fr
+		eff_fr := engine.Framing.Concatenated if ((e.id == .Json || e.family == .Yaml) && fr == .Single) else fr
 		it, iok := rec_loop_open(b, sp, eff_fr, ro, o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
 		if !iok {
 			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }

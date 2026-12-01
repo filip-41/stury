@@ -122,4 +122,11 @@ overlay_preserved_case_insensitive_formats :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "[[[\"a\"],1],[[\"a\"]]]\n")
 	}
+	// Multi-document YAML streams evaluate every document by default (matching `yq` and concatenated JSON).
+	{
+		r := invoke_str({"--from", "yaml", "-r", `.kind`}, "---\nkind: ConfigMap\n---\nkind: Service\n---\nkind: Deployment\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "ConfigMap\nService\nDeployment\n")
+	}
 }

@@ -88,14 +88,26 @@ bench-ab:
 	@$(BENCH) ab $(if $(PROBE),$(PROBE),--affected) $(if $(RANGE),--range $(RANGE),--a $(A) --b $(B)) --target $(TARGET) $(BENCH_ARGS)
 
 ODIN_BIN := $(if $(ODIN),$(ODIN),odin)
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+CLI_LINKER_FLAGS := -extra-linker-flags:"-Wl,-dead_strip_dylibs -Wl,-dead_strip -Wl,-no_exported_symbols"
+else ifeq ($(UNAME_S),Linux)
+CLI_LINKER_FLAGS := -extra-linker-flags:"-Wl,--as-needed -Wl,--gc-sections"
+else
+CLI_LINKER_FLAGS :=
+endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury -o:speed -strict-style -warnings-as-errors
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury -o:speed -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+ifeq ($(UNAME_S),Darwin)
+	@strip -x build/stury
+endif
 
 build-cli-minimal:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal -strict-style -warnings-as-errors
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 
 test-capi:
 	@python3 tools/test_capi.py

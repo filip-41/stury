@@ -97,7 +97,7 @@ decide_file_route :: proc(
 	ropts := route_opts_for(o, cfg, sp, runner, file_count, input_bytes)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
 	direct_blocked := projection_direct_blocked(o, cfg, plan, total_files)
-	if e, ok := engine.entry_of_spec(sp); ok && e.id == .Json && eff_fr == .Single && !o.seq {
+	if e, ok := engine.entry_of_spec(sp); ok && (e.id == .Json || e.family == .Yaml) && eff_fr == .Single && !o.seq {
 		keep_single := (dec.kind == .Spine_Parallel && has_each_cb) ||
 			(dec.kind == .Conditional_Whole && (has_pred_cb || (plan != nil && plan.hints.conditional.cmp.op != .None))) ||
 			(dec.kind == .Projection_Direct && !direct_blocked) ||
@@ -332,7 +332,7 @@ exec_query_on_bytes :: proc(
 		return d
 	}
 
-	can_fallback_concat := eff_fr == .Single && dec.entry.id == .Json
+	can_fallback_concat := eff_fr == .Single && (dec.entry.id == .Json || dec.entry.family == .Yaml)
 	pin_active := pin != nil && (pin.has_expected || pin.out_path != "")
 	pin_applied := false
 	if pin_active && !can_fallback_concat {
@@ -496,7 +496,7 @@ try_run_files_parallel :: proc(
 		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc)
 		if !rok { open_failed = true; break }
 		sp, fr := detect_file_spec(o, p)
-		if e, ok_e := engine.entry_of_spec(sp); ok_e && e.id == .Json && fr == .Single { fr = .Concatenated }
+		if e, ok_e := engine.entry_of_spec(sp); ok_e && (e.id == .Json || e.family == .Yaml) && fr == .Single { fr = .Concatenated }
 		fviews[idx] = v
 		finputs[idx] = {path = p, src = v.data, spec = sp, framing = fr}
 		loaded_n = idx + 1
