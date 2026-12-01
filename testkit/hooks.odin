@@ -140,9 +140,9 @@ probe_store :: proc(h: ^Probe, s: hook.Regs, t: tape.Token, end: uintptr) -> hoo
 		((^tape.Node)(uintptr(s.a)))^ = t
 		s.a += size_of(tape.Node)
 	}
-	if t.kind == .End {
+	if t.role <= .Key && t.kind == .End {
 		s.c -= 1
-	} else if t.kind > .Plain {
+	} else if t.role <= .Key && t.kind > .Plain {
 		if int(s.c) >= h.levels {
 			panic("testkit: a container past the probe's levels")
 		}
@@ -243,10 +243,12 @@ probe_run :: proc(walk: Probe_Walk, src: []u8, opts: tape.Options, room, levels:
 end_of :: proc(tokens: []tape.Token, at: int) -> int {
 	depth := 0
 	for i in at ..< len(tokens) {
-		if tokens[i].kind == .End {
-			depth -= 1
-		} else if tokens[i].kind > .Plain {
-			depth += 1
+		if tokens[i].role <= .Key {
+			if tokens[i].kind == .End {
+				depth -= 1
+			} else if tokens[i].kind > .Plain {
+				depth += 1
+			}
 		}
 		if depth == 0 {
 			return i
@@ -279,7 +281,7 @@ key_skip :: proc(t: ^testing.T, walk: Probe_Walk, src: []u8, want: []tape.Token,
 	for want[j].role > .Key {
 		j += 1
 	}
-	end := end_of(want, j) if want[j].kind > .Plain else j
+	end := end_of(want, j) if want[j].role <= .Key && want[j].kind > .Plain else j
 	expected := make([dynamic]tape.Token, context.temp_allocator)
 	append(&expected, ..want[:j])
 	append(&expected, ..want[end + 1:])
@@ -316,10 +318,10 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 		containers := 0
 		for tok in want {
 			nodes += int(tok.role <= .Key && tok.kind != .End)
-			containers += int(tok.kind > .Plain && tok.kind != .End)
+			containers += int(tok.role <= .Key && tok.kind > .Plain && tok.kind != .End)
 		}
 		for i in 0 ..< len(want) {
-			container := want[i].kind > .Plain && want[i].kind != .End
+			container := want[i].role <= .Key && want[i].kind > .Plain && want[i].kind != .End
 			end := end_of(want, i) if container else i
 			h, e := probe_run(walk, src, {}, 1024, 1024, i, .Stop)
 			testing.expectf(t, e == nil, "Stop at %d of %q: %v", i, text, e)
@@ -385,8 +387,10 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 		deep := 0
 		open := 0
 		for tok in want {
-			open += -1 if tok.kind == .End else int(tok.kind > .Plain)
-			deep = max(deep, open)
+			if tok.role <= .Key {
+				open += -1 if tok.kind == .End else int(tok.kind > .Plain)
+				deep = max(deep, open)
+			}
 		}
 		testing.expectf(t, h.levels >= deep && (h.deepens > 0) == (deep > 1), "one level of %q: %d levels after %d growths, %d deep", text, h.levels, h.deepens, deep)
 		probe_end(&h)
@@ -405,7 +409,7 @@ hook_protocol :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
 				testing.expectf(t, ok && x.kind == .Steps, "%d steps of %q: %v", steps, text, e)
 				opened := 0
 				for tok in h.tokens {
-					opened += int(tok.kind > .Plain && tok.kind != .End)
+					opened += int(tok.role <= .Key && tok.kind > .Plain && tok.kind != .End)
 				}
 				testing.expectf(t, opened == steps, "%d steps of %q: %d containers given", steps, text, opened)
 			} else {

@@ -25,6 +25,8 @@ TIER_ROOTS = (
     re.compile(r"dsv::(pass_default|pass_with|read_chunk|line_end)_v3:"),
     re.compile(r"json::(?:\[[^\]]+\]::)?\w+_v3(?::|$)"),
     re.compile(r"xml::span_v3:"),
+    re.compile(r"html::(?:\[[^\]]+\]::)?stop_at_v3(?::|$)"),
+    re.compile(r"yaml::(classify_block|breaks_and_colons)_v3:"),
 )
 BEYOND_V2 = re.compile(
     r"v\w+|(andn|bextr|blsi|blsmsk|blsr|bzhi|lzcnt|movbe|mulx|pdep|pext|rorx|sarx|shlx|shrx)[wlq]?|pclmul\w*"

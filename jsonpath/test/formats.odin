@@ -5,10 +5,10 @@ import "stury:cbor"
 import "stury:json"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:testkit"
 import "stury:toml"
+import "stury:xml"
 
 @(private = "file")
 eval_doc_expect :: proc(t: ^testing.T, prog: ^jsonpath.Program, doc: tape.Document, want_vals: []string, want_paths: []string = nil, loc := #caller_location) {
@@ -33,10 +33,10 @@ eval_doc_expect :: proc(t: ^testing.T, prog: ^jsonpath.Program, doc: tape.Docume
 	}
 }
 
-// Multi-format independence test: the exact same compiled JSONPath runs over JSON, TOML, and Token_Tape
-// documents strictly through `stury:lib/query` (zero format imports in `jsonpath`).
+// Multi-format independence test: the exact same compiled JSONPath runs over JSON, TOML, and XML documents
+// strictly through `stury:lib/query` (zero format imports in `jsonpath`).
 @(test)
-multi_format_json_toml_token_tape :: proc(t: ^testing.T) {
+multi_format_json_toml_xml :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	prog, cerr := jsonpath.compile(`$.server[?@.port >= 8000].host`)
@@ -70,24 +70,15 @@ port = 9000
 		eval_doc_expect(t, prog, doc, {`"b.local"`, `"c.local"`})
 	}
 
-	// 3. Token_Tape (markup-shaped nested document with string ports)
+	// 3. XML
 	{
+		xml_src := `<config><server><host>a.local</host><port>80</port></server><server><host>b.local</host><port>8080</port></server></config>`
 		xprog, xerr := jsonpath.compile(`$.config.server[?@.host == "b.local"].port`)
 		testing.expect_value(t, xerr.kind, jsonpath.Error_Kind.None)
 		defer jsonpath.destroy_program(xprog)
 
-		tt: write.Token_Tape
-		testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
-		for step in ([?]struct { kind: write.Token_Kind, text: string }{
-			{.Object, ""}, {.Key, "config"}, {.Object, ""}, {.Key, "server"}, {.Array, ""},
-			{.Object, ""}, {.Key, "host"}, {.String, "a.local"}, {.Key, "port"}, {.String, "80"}, {.Close, ""},
-			{.Object, ""}, {.Key, "host"}, {.String, "b.local"}, {.Key, "port"}, {.String, "8080"}, {.Close, ""},
-			{.Close, ""}, {.Close, ""}, {.Close, ""},
-		}) {
-			testing.expect_value(t, write.token_tape_take(&tt, step.kind, step.text), nil)
-		}
-		doc, derr := write.token_tape_release(&tt)
-		testing.expect_value(t, derr, nil)
+		doc, err := xml.build(transmute([]u8)xml_src)
+		testing.expect(t, err == nil)
 		eval_doc_expect(t, xprog, doc, {`"8080"`})
 	}
 }

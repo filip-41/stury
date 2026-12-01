@@ -115,6 +115,8 @@ TIER_SPECS: dict[str, TierSpec] = {
     "cbor/test": TierSpec("cbor/test"),
     "xml/test": TierSpec("xml/test", require="xml::span_v3:"),
     "json/test": TierSpec("json/test", require="json::string_span_v3:", run_x86_tests=False),
+    "html/test": TierSpec("html/test", require="::stop_at_v3", run_x86_tests=False),
+    "yaml/test": TierSpec("yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
 }
 
 HOST_OS = platform.system().lower()
