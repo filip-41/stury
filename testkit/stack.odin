@@ -17,6 +17,7 @@ Stack_Read :: #type proc(read: int, text: []u8) -> bool
 // The reads of a nested text past those every format's own deep test makes, `read` 0 to `DEEP_READS - 1`: a query of
 // `paths` over its document, a scan of `paths`, the records of the container `at` reaches under `framing`, and a
 // clone of its document. `paths` descend, so each read visits every level.
+@(private = "file")
 deep_read :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, opts: tape.Options, paths: [][]tape.Step, framing: tape.Framing, at: []tape.Step) -> bool {
 	d, derr := tape.demand_of(paths)
 	defer tape.destroy(&d)

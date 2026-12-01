@@ -32,6 +32,7 @@ Probe :: struct {
 	protocol: hook.Protocol(PROBE_CAPS, hook.Levels(probe_levels_held, probe_levels_grow), hook.Rooms(probe_rooms_end, probe_rooms_grow), hook.Keeps(Probe_Inner, probe_inner, probe_kept, probe_kept_stubs)),
 }
 
+@(private = "file")
 PROBE_CAPS :: hook.Capabilities{.Skips, .Levels, .Rooms, .Keeps}
 
 // The hook a `Probe` keeps a container with. It stores the probe's nodes in a room one node short of the probe's, with
@@ -43,6 +44,7 @@ Probe_Inner :: struct {
 	protocol: hook.Protocol(PROBE_INNER_CAPS, hook.Levels(inner_levels_held, inner_levels_grow), hook.Rooms(inner_rooms_end, probe_rooms_grow_inner), hook.Unused),
 }
 
+@(private = "file")
 PROBE_INNER_CAPS :: hook.Capabilities{.Levels, .Rooms}
 
 // A `Probe` whose hook has no `.Rooms`, which keeps every container it answers `Keep` or `Keep_Stubs` for through its
@@ -52,6 +54,7 @@ Probe_Bare :: struct {
 	protocol: hook.Protocol(BARE_CAPS, hook.Levels(bare_levels_held, bare_levels_grow), hook.Unused, hook.Keeps(Probe_Inner, bare_inner, probe_kept, probe_kept_stubs)),
 }
 
+@(private = "file")
 BARE_CAPS :: hook.Capabilities{.Skips, .Levels, .Keeps}
 
 // The walk of a format for a `Probe_Bare` from registers `regs`.
@@ -471,14 +474,15 @@ hook_inner_rooms :: proc(t: ^testing.T, walk: Bare_Walk, texts: []string) {
 	}
 }
 
-// Checks `hook_protocol` with `walk` fed each text in two pieces, cut at its midpoint.
-hook_protocol_in_pieces :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
+// Runs `check` with `walk` fed each text in two pieces, cut at its midpoint.
+@(private = "file")
+hook_check_in_pieces :: proc($H: typeid, t: ^testing.T, walk: $W, check: proc(^testing.T, W, []string), texts: []string) {
 	saved := context.user_ptr
 	w := walk
 	context.user_ptr = &w
 	defer context.user_ptr = saved
-	wrapper :: proc(src: []u8, opts: tape.Options, h: ^Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
-		inner := (^Probe_Walk)(context.user_ptr)^
+	wrapper :: proc(src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs) -> (u64, tape.Error) {
+		inner := (^W)(context.user_ptr)^
 		p := tape.Pieces{allocator = context.allocator}
 		defer tape.destroy(&p)
 		o := opts
@@ -490,29 +494,17 @@ hook_protocol_in_pieces :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string
 		p.from, p.last = p.keep, true
 		return inner(src[p.keep:], o, h, regs)
 	}
-	hook_protocol(t, wrapper, texts)
+	check(t, wrapper, texts)
+}
+
+// Checks `hook_protocol` with `walk` fed each text in two pieces, cut at its midpoint.
+hook_protocol_in_pieces :: proc(t: ^testing.T, walk: Probe_Walk, texts: []string) {
+	hook_check_in_pieces(Probe, t, walk, hook_protocol, texts)
 }
 
 // Checks `hook_inner_rooms` with `walk` fed each text in two pieces, cut at its midpoint.
 hook_inner_rooms_in_pieces :: proc(t: ^testing.T, walk: Bare_Walk, texts: []string) {
-	saved := context.user_ptr
-	w := walk
-	context.user_ptr = &w
-	defer context.user_ptr = saved
-	wrapper :: proc(src: []u8, opts: tape.Options, h: ^Probe_Bare, regs: ^hook.Regs) -> (u64, tape.Error) {
-		inner := (^Bare_Walk)(context.user_ptr)^
-		p := tape.Pieces{allocator = context.allocator}
-		defer tape.destroy(&p)
-		o := opts
-		o.pieces = &p
-		at, err := inner(src[:len(src) / 2], o, h, regs)
-		if err != nil || !p.more {
-			return at, err
-		}
-		p.from, p.last = p.keep, true
-		return inner(src[p.keep:], o, h, regs)
-	}
-	hook_inner_rooms(t, wrapper, texts)
+	hook_check_in_pieces(Probe_Bare, t, walk, hook_inner_rooms, texts)
 }
 
 // Checks that a hook stops `walk` through a flag another thread sets, as a cancel or a deadline does, at the token it

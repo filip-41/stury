@@ -495,7 +495,7 @@ walk_scalar :: proc(w: ^Walk_State, tt: ^write.Token_Tape, node_idx: i32, tn: ^T
 		if is_emit { _ = walk_emit_tok(w, tt, .Number, text) } else if !rules.valid_decimal_text(text) { leaf_ok = false; _ = walk_fail(w, .No_Match) } else { leaf_ok = check_n(w, tt, rule_idx, text, nil) }
 	case .Value:
 		if is_emit {
-			if eerr := emit_rules_value_tokens(tt, (^rules.Value)(ptr)^, w.scratch); eerr != nil {
+			if eerr := emit_rules_value_tokens(tt, write.token_tape_take, (^rules.Value)(ptr)^, w.scratch); eerr != nil {
 				switch e in eerr {
 				case runtime.Allocator_Error: w.oom = true
 				case write.Error: if _, is_oom := e.(runtime.Allocator_Error); is_oom { w.oom = true } else { w.write_err = e }

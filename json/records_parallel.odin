@@ -25,31 +25,31 @@ chunk_context_of :: #force_inline proc "contextless" (r: ^Records) -> Chunk_Cont
 	return {src = r.src, opts = r.opts, framing = r.framing, max_bytes = r.max_bytes, seq_rs = r.seq_rs}
 }
 
-// Initializes caller-owned unzeroed `lr` (`Records = ---`) for parallel chunk `chunk`, with locked `scratch` and serial
-// runner, avoiding zeroing/copying the `Walk.gaps` array per worker chunk.
+// Initializes caller-owned unzeroed `lr` (`Records = ---`) on its first parallel chunk or retargets it to `chunk` on
+// subsequent chunks, preserving `lr.walk.gaps` (advancing `gaps.misses` across the skipped byte gap) and `lr.block`.
+// Returns `true` when `lr` was freshly initialized.
 @(private)
-chunk_records_init :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, $S: Spec, $LAX: bool, scratch: runtime.Allocator) {
-	lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
-	lr.opts.runner, lr.opts.scratch = nil, scratch
-	lr.spec, lr.frame, lr.window, lr.seen, lr.open = S, {}, 0, 0, false
-	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
-	lr.validate_as, lr.find_as, lr.scan_as = nil, nil, nil
-	walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
-	lr.walk.gaps.misses = chunk.lo / GAP_MISS_BYTES
-}
-
-// Retargets an initialized worker `lr` to `chunk`, preserving `lr.walk.gaps` (including retired rows) and `lr.block`,
-// while advancing `gaps.misses` across the skipped byte gap between `prev_pos` and `chunk.lo`.
-@(private)
-chunk_records_reuse :: #force_inline proc "contextless" (lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, prev_pos: u64) {
-	lr.src, lr.pos, lr.index, lr.err, lr.at = ctx.src[:chunk.hi], chunk.lo, 0, nil, .Open
-	lr.window, lr.seen, lr.open = 0, 0, false
-	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
-	prev_base := prev_pos / GAP_MISS_BYTES
+chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, chunk: ^tape.Record_Chunk, k: int, inited: ^bool, $S: Spec, $LAX: bool, scratch: runtime.Allocator) -> bool {
+	if !inited^ {
+		lr.records = {src = ctx.src[:chunk.hi], opts = ctx.opts, framing = ctx.framing, pos = chunk.lo, at = .Open, max_bytes = ctx.max_bytes}
+		lr.opts.runner, lr.opts.scratch = nil, scratch
+		lr.spec, lr.frame, lr.window, lr.seen, lr.open = S, {}, 0, 0, false
+		lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
+		lr.validate_as, lr.find_as, lr.scan_as = nil, nil, nil
+		walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
+		lr.walk.gaps.misses = chunk.lo / GAP_MISS_BYTES
+		inited^ = true
+		return true
+	}
+	prev_base := lr.pos / GAP_MISS_BYTES
 	next_base := chunk.lo / GAP_MISS_BYTES
 	if next_base > prev_base {
 		lr.walk.gaps.misses += next_base - prev_base
 	}
+	lr.src, lr.pos, lr.index, lr.err, lr.at = ctx.src[:chunk.hi], chunk.lo, 0, nil, .Open
+	lr.window, lr.seen, lr.open = 0, 0, false
+	lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
+	return false
 }
 
 @(private)
@@ -87,19 +87,13 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 		ctx := (^Chunk_Context)(data)^
 		lr: Records = ---
 		inited := false
-		prev_pos: u64
 		for {
 			k, ok := build.validate_worker_next(w)
 			if !ok {
 				break
 			}
 			chunk := &w.chunks[k]
-			if !inited {
-				chunk_records_init(&lr, ctx, chunk, k, S, LAX, w.scratch)
-				inited = true
-			} else {
-				chunk_records_reuse(&lr, ctx, chunk, k, prev_pos)
-			}
+			chunk_records_prepare(&lr, ctx, chunk, k, &inited, S, LAX, w.scratch)
 			bad_out := &w.bads[k]
 			for len(bad_out) < w.max_bad && lr.at != .Done {
 				buf: [1]tape.Record = ---
@@ -111,7 +105,6 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 					break
 				}
 			}
-			prev_pos = lr.pos
 			chunk.count, chunk.end_pos = lr.index, lr.pos
 			if chunk.fatal == nil {
 				chunk.fatal = lr.err
@@ -174,7 +167,6 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 		d := (^Find_Data)(data)
 		lr: Records = ---
 		inited := false
-		prev_pos: u64
 		for {
 			k, ok := build.find_worker_next(w)
 			if !ok {
@@ -185,14 +177,8 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 				chunk.end_pos = chunk.lo
 				continue
 			}
-			if !inited {
-				chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, w.scratch)
-				inited = true
-			} else {
-				chunk_records_reuse(&lr, d.ctx, chunk, k, prev_pos)
-			}
+			chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch)
 			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, w.alloc)
-			prev_pos = lr.pos
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 		}
 	}
@@ -228,7 +214,6 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		block := &w.blocks[wid]
 		lr: Records = ---
 		inited := false
-		prev_pos: u64
 		lent: []tape.Node
 		for {
 			k, ok := build.scan_worker_next(w)
@@ -240,15 +225,10 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 				chunk.end_pos = chunk.lo
 				continue
 			}
-			if !inited {
-				chunk_records_init(&lr, d.ctx, chunk, k, S, LAX, w.scratch)
+			if chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch) {
 				lr.block = block^
-				inited = true
-			} else {
-				chunk_records_reuse(&lr, d.ctx, chunk, k, prev_pos)
 			}
 			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, w.batch_alloc, true, &lent)
-			prev_pos = lr.pos
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 		}
 		if inited {
@@ -268,16 +248,14 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 @(private)
 count_lines_records :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
-		if kernel.tier() == .V3 {
-			return count_lines_records_v3(src, lo, hi, .V3)
-		}
-		return count_lines_records_v2(src, lo, hi, .V2)
+		return count_lines_records_v3(src, lo, hi, .V3) if kernel.tier() == .V3 else count_lines_records_v2(src, lo, hi, .V2)
 	} else {
 		return count_lines_records_loop(src, lo, hi)
 	}
 }
 
 when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+	// Polymorphic `$T` keeps the mangled symbol `json::count_lines_records_v3:...` matching `tier_check.py`'s `TIER_ROOTS`.
 	@(private, enable_target_feature = kernel.FEATURES[.V2])
 	count_lines_records_v2 :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, $T: kernel.Tier) -> u64 {
 		return count_lines_records_loop(src, lo, hi)

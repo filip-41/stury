@@ -236,52 +236,8 @@ piece_run_end :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk
 		return done(w, hs, w.base[root:])
 	}
 	s.place, s.last = PLACE_MEMBER if crossed else r.place, at(w, q)
-	return enter_run(state, crossed, q, end, d, w, hs.a, hs.b, hs.c, on)
-}
-
-// Enters the walk at the token `p` past a run of comments read in state `run`, in container `d`. `crossed` is whether
-// the run held its comma.
-@(private)
-enter_run :: #force_no_inline proc "contextless" (run: u8, crossed: bool, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	ind := indent_start(w)
-	when .Address in ODIN_SANITIZER_FLAGS {
-		fn: State_Entry
-		switch run {
-		case RUN_VALUE:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case RUN_KEY:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_key(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case RUN_COLON:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_colon(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case:
-			if crossed {
-				fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-					return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-				}
-			} else {
-				fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-					return st_after_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-				}
-			}
-		}
-		return call_state(fn, p, end, d, ind, w, s0, s1, s2, GAP_OFF)
-	} else {
-		switch run {
-		case RUN_VALUE: return st_value(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		case RUN_KEY:   return st_key(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		case RUN_COLON: return st_colon(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		}
-		if crossed {
-			return st_member_ws(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		}
-		return st_after_ws(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-	}
+	place := PLACE_VALUE if state == RUN_VALUE else PLACE_KEY if state == RUN_KEY else PLACE_COLON if state == RUN_COLON else PLACE_MEMBER if crossed else PLACE_AFTER_WS
+	return enter_place(place, q, end, d, w, hs.a, hs.b, hs.c, on)
 }
 
 // The offset of the first byte of the comments that run `s.run` holds back, which a hook that reads a comment's bytes

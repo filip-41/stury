@@ -85,16 +85,24 @@ dump_omit_destroy :: proc(o: ^Dump_Omit) {
 }
 
 @(private)
+field_omitted_non_default :: #force_inline proc(
+	plan: ^Type_Plan, si: ^Struct_Info, fi: int, fflags: $F, ftn: ^Type_Node, struct_ptr, field_ptr: rawptr, opts: Dump_Opts,
+) -> (omitted, check_default: bool) {
+	if fflags & {.Omit_Unset, .Omit_Empty, .Optional} == {} { return false, false }
+	if .Omit_Unset in fflags && holds_null_value(plan, ftn, field_ptr) { return true, false }
+	if .Omit_Empty in fflags && is_empty_value(plan, ftn, field_ptr) { return true, false }
+	// Omit_Unset and Omit_Empty apply to any field, the rest only to optional ones.
+	if .Optional not_in fflags { return false, false }
+	if opts.exclude_none && holds_null_value(plan, ftn, field_ptr) { return true, false }
+	if opts.exclude_unset && si.has_fields_set && .Read_Only not_in fflags && !fields_set_has((^Fields_Set)(uintptr(struct_ptr) + si.fields_set_offset)^, fi) { return true, false }
+	return false, opts.exclude_defaults
+}
+
+@(private)
 dump_field_omitted :: proc(ctx: rawptr, si: ^Struct_Info, fi: int, struct_ptr: rawptr) -> bool {
 	o := (^Dump_Omit)(ctx); f := &si.fields[fi]; field_ptr := rawptr(uintptr(struct_ptr) + f.offset); ftn := &o.plan.nodes[f.node]
-	if .Omit_Unset in f.flags && holds_null_value(o.plan, ftn, field_ptr) { return true }
-	if .Omit_Empty in f.flags && is_empty_value(o.plan, ftn, field_ptr) { return true }
-	// Omit_Unset and Omit_Empty apply to any field, the rest only to optional ones.
-	if .Optional not_in f.flags { return false }
-	if o.opts.exclude_none && holds_null_value(o.plan, ftn, field_ptr) { return true }
-	if o.opts.exclude_unset && si.has_fields_set && .Read_Only not_in f.flags && !fields_set_has((^Fields_Set)(uintptr(struct_ptr) + si.fields_set_offset)^, fi) { return true }
-	if !o.opts.exclude_defaults { return false }
-	return dump_field_equals_default(o, f, ftn, field_ptr)
+	omitted, check_default := field_omitted_non_default(o.plan, si, fi, f.flags, ftn, struct_ptr, field_ptr, o.opts)
+	return omitted || (check_default && dump_field_equals_default(o, f, ftn, field_ptr))
 }
 
 @(private)

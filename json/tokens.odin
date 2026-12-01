@@ -149,17 +149,12 @@ token_string :: proc(w: ^Writer, kind: write.Token_Kind, text: string, pretty: b
 	indent_room := (1 + d * width) if pretty else 0
 	avail := out.size - out.cursor - indent_room - 64
 	if out.sink.procedure == nil || (avail > 0 && len(text) <= avail / 6) {
-		saved_taken := w.seq.taken
-		saved_has_root := w.seq.has_root
-		saved_level: u8
-		if d > 0 {
-			saved_level = ([^]u8)(w.seq.levels)[d - 1]
-		}
+		mark := write.sequence_mark(&w.seq)
 		saved_cursor := out.cursor
 		p, err := write.sequence_take(&w.seq, kind)
 		if err != nil {
 			if _, ok := kernel.utf8_valid_fast(transmute([]u8)text); !ok {
-				return write.Refused{tape.Node_Index(saved_taken), .No_Spelling}
+				return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 			}
 			return err
 		}
@@ -167,12 +162,8 @@ token_string :: proc(w: ^Writer, kind: write.Token_Kind, text: string, pretty: b
 		ok := put_string_long_fast(out, text, true, true) if w.opts.ascii else put_string_long_fast(out, text, false, true)
 		if !ok {
 			out.cursor = saved_cursor
-			w.seq.taken = saved_taken
-			w.seq.has_root = saved_has_root
-			if d > 0 {
-				([^]u8)(w.seq.levels)[d - 1] = saved_level
-			}
-			return write.Refused{tape.Node_Index(saved_taken), .No_Spelling}
+			write.sequence_undo(&w.seq, mark)
+			return write.Refused{tape.Node_Index(w.seq.taken), .No_Spelling}
 		}
 		token_string_suffix(w, kind, pretty)
 		return w.out.err

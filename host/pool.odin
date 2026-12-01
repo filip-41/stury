@@ -108,7 +108,7 @@ pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
 	return nil
 }
 
-// Counts `index` and its descendants in the binary wake tree below `total`.
+// Counts `index` and its descendants in the binary spawn tree below `total`.
 @(private = "file")
 subtree_size :: proc(index, total: int) -> int {
 	n := 1
@@ -118,8 +118,8 @@ subtree_size :: proc(index, total: int) -> int {
 	return n
 }
 
-// Starts the two children of helper `index` in the tree that also wakes them (`index` -1 is the caller). If the system
-// refuses a child, its subtree is marked settled without spawning descendants that would have no parent to wake them.
+// Starts the two children of helper `index` in the binary spawn tree (`index` -1 is the caller; waking uses a flat loop).
+// If the system refuses a child, its subtree is marked settled without spawning its descendants.
 @(private = "file")
 spawn_children :: proc(pool: ^Pool, index: int) {
 	// The pool allocates from the heap, never from the caller's arena.

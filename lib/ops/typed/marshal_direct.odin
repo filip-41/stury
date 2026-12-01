@@ -122,7 +122,7 @@ put_fast_bytes_long :: #force_no_inline proc "contextless" (p, src: [^]u8, size:
 	return size
 }
 
-@(private = "file")
+@(private)
 Direct_Frame_Mode :: enum u16 {
 	Root,
 	Struct,
@@ -132,15 +132,15 @@ Direct_Frame_Mode :: enum u16 {
 	Sorted,
 }
 
-@(private = "file")
+@(private)
 Direct_Frame_Flag :: enum u16 {
 	Has_Omit,
 }
 
-@(private = "file")
+@(private)
 Direct_Frame_Flags :: bit_set[Direct_Frame_Flag; u16]
 
-@(private = "file")
+@(private)
 Direct_Frame :: struct {
 	r:     ^Record,
 	at:    uintptr, // Struct/Map/Bits: value addr; List: next element addr; Sorted: saved `len(sorted_entries)`
@@ -156,21 +156,7 @@ when size_of(uintptr) == 8 {
 	#assert(size_of(Direct_Frame) == 24)
 }
 
-@(private = "file")
-Direct_Sort_Entry :: struct($K: typeid) {
-	key: K,
-	rec: ^Record,
-	val: uintptr,
-}
-
-// Compact map-only sort entry used when `HAS_STRUCT_PREP` handles structs separately (every map entry shares `cur.r`).
-@(private = "file")
-Direct_Sort_Map_Entry :: struct($K: typeid) {
-	key: K,
-	val: uintptr,
-}
-
-@(private = "file")
+@(private)
 Step_Result :: enum u8 {
 	Value,
 	Closed,
@@ -201,7 +187,7 @@ Step_Result :: enum u8 {
 //   for empty containers.
 // - `HAS_STRUCT_PREP`: when true, `prep_plan`/`unprep_plan` precompute format-owned struct key state (`PV`) and,
 //   when `KEY_ORDER != .None`, per-struct sorted member index offsets returned by `struct_order_base(pv, struct_id)`
-//   indexing into `sidx`; otherwise sorted structs fall back to `sorted_entries`.
+//   indexing into `sidx`. When false and `KEY_ORDER == .Text`, struct blocks are insertion-sorted natively by name.
 @(require_results)
 marshal_direct :: proc(
 	value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W,
@@ -234,6 +220,7 @@ marshal_direct :: proc(
 	keys: Key_Encoder = nil,
 ) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
 	SORT_KEYS :: KEY_ORDER != .None
+	#assert(!SORT_KEYS || HAS_STRUCT_PREP || KEY_ORDER == .Text, "non-.Text key ordering requires HAS_STRUCT_PREP")
 	made: Plan
 	plan := plan
 	if plan, err = resolve_marshal_plan(value, T, tag_key, plan, &made, allocator, keys); err != nil {
@@ -243,8 +230,8 @@ marshal_direct :: proc(
 		plan_destroy(&made)
 	}
 	prep_view: PV
+	struct_sidx: [^]u32
 	when HAS_STRUCT_PREP {
-		struct_sidx: [^]u32
 		perr: runtime.Allocator_Error
 		prep_view, struct_sidx, perr = prep_plan(w, plan, allocator)
 		if perr != nil {
@@ -252,25 +239,26 @@ marshal_direct :: proc(
 			return .None, perr
 		}
 		defer unprep_plan(w)
-		when SORT_KEYS {
-			inline_sfirst: [DIRECT_INLINE_STRUCTS]^Record = ---
-			inline_srecs: [DIRECT_INLINE_RECS]Record = ---
-			sstructs := Direct_Sorted_Structs{
-				first_inline = inline_sfirst[:],
-				recs_inline  = inline_srecs[:],
-			}
-			sorted_first: [^]^Record
-			sorted_first, perr = direct_build_sorted_structs(&sstructs, plan, prep_view, struct_sidx, struct_order_base, allocator)
-			if perr != nil {
-				direct_sorted_structs_destroy(&sstructs)
-				return .None, perr
-			}
-			defer direct_sorted_structs_destroy(&sstructs)
-		} else {
-			_ = struct_sidx
-		}
 	}
-	when USE_PREENCODED_KEYS && (!SORT_KEYS || HAS_STRUCT_PREP) {
+	when SORT_KEYS {
+		inline_sfirst: [DIRECT_INLINE_STRUCTS]^Record = ---
+		inline_srecs: [DIRECT_INLINE_RECS]Record = ---
+		sstructs := Direct_Sorted_Structs{
+			first_inline = inline_sfirst[:],
+			recs_inline  = inline_srecs[:],
+		}
+		sorted_first: [^]^Record
+		serr: runtime.Allocator_Error
+		sorted_first, serr = direct_build_sorted_structs(HAS_STRUCT_PREP, &sstructs, plan, prep_view, struct_sidx, struct_order_base, allocator)
+		if serr != nil {
+			direct_sorted_structs_destroy(&sstructs)
+			return .None, serr
+		}
+		defer direct_sorted_structs_destroy(&sstructs)
+	} else {
+		_ = struct_sidx
+	}
+	when USE_PREENCODED_KEYS {
 		keys := raw_data(plan.strings)
 	}
 	inline_frames: [INLINE_FRAMES]Direct_Frame = ---
@@ -278,8 +266,7 @@ marshal_direct :: proc(
 	top, cap_frames := 0, INLINE_FRAMES
 	defer free_frames(frames, cap_frames, allocator)
 	when SORT_KEYS {
-		Sort_Entry :: Direct_Sort_Map_Entry(K) when HAS_STRUCT_PREP else Direct_Sort_Entry(K)
-		sorted_entries: [dynamic]Sort_Entry
+		sorted_entries: [dynamic]Direct_Sort_Map_Entry(K)
 		sorted_entries.allocator = allocator
 		defer delete(sorted_entries)
 	}
@@ -292,7 +279,7 @@ marshal_direct :: proc(
 		va: uintptr
 		pop_cur := false
 		if cur.mode == .Struct {
-			when USE_PREENCODED_KEYS && (!SORT_KEYS || HAS_STRUCT_PREP) {
+			when USE_PREENCODED_KEYS {
 				// Fast path: `r.key_size != 0` guarantees `r.kind != .End`, non-omittable, and pre-encoded key in `plan.strings`.
 				r := cur.r
 				ks := int(r.key_size)
@@ -363,7 +350,7 @@ marshal_direct :: proc(
 					}
 					aux_one := u32(1)
 					buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top - 1)
-					first := (^Record)(uintptr(cur.step)) when (HAS_STRUCT_PREP && SORT_KEYS) else up.r.first
+					first := (^Record)(uintptr(cur.step)) when SORT_KEYS else up.r.first
 					when NEEDS_COUNT {
 						cnt := count_struct_members(plan, first, up.at) if .Has_Omit in cur.flags else u64(plan.meta[up.r.meta].count)
 						p, _ = open_container(p, true, cnt, cnt == 0)
@@ -424,7 +411,7 @@ marshal_direct :: proc(
 			case .Sorted:
 				when SORT_KEYS {
 					res: Step_Result
-					cur.step, cur.aux, buf, p, limit, vf, va, res = direct_step_sorted(HAS_STRUCT_PREP, cur.r, cur.at, cur.left, cur.step, cur.aux, top, &sorted_entries, w, buf, p, limit, SLOP, grow, put_sort_key, close_container)
+					cur.step, cur.aux, buf, p, limit, vf, va, res = direct_step_sorted(cur.r, cur.at, cur.left, cur.step, cur.aux, top, &sorted_entries, w, buf, p, limit, SLOP, grow, put_sort_key, close_container)
 					if res == .Refused {
 						sync_cursor(w, buf, p)
 						return .No_Spelling, nil
@@ -513,51 +500,31 @@ marshal_direct :: proc(
 			}
 			#partial switch vf.kind {
 			case .Struct, .Required:
-				when SORT_KEYS && !HAS_STRUCT_PREP {
-					nf, opened, serr := direct_open_sorted_struct(plan, vf, va, &sorted_entries, allocator, make_sort_key, sort_key_less)
-					if serr != nil {
-						sync_cursor(w, buf, p)
-						return .None, serr
-					}
-					if !opened {
+				has_omit := .Has_Omit in plan.meta[vf.meta].flags
+				first := vf.first
+				when SORT_KEYS {
+					scount := int(plan.meta[vf.meta].count)
+					end_meta := intrinsics.ptr_offset(vf.first, scount).meta
+					first = sorted_first[end_meta]
+				}
+				cnt := u64(0)
+				when NEEDS_COUNT {
+					cnt = count_struct_members(plan, first, va) if has_omit else u64(plan.meta[vf.meta].count)
+					if cnt == 0 {
 						p, _ = open_container(p, true, 0, true)
-					} else {
-						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
-							sync_cursor(w, buf, p)
-							return .None, err
-						}
-						init_aux: u32
-						p, init_aux = open_container(p, true, u64(nf.left - nf.step), false)
-						nf.aux = init_aux
-						cur = nf
+						continue next
 					}
+				}
+				if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+					sync_cursor(w, buf, p)
+					return .None, err
+				}
+				init_aux: u32
+				p, init_aux = open_container(p, true, cnt, false)
+				when SORT_KEYS {
+					cur = Direct_Frame{r = first, at = va, step = int(uintptr(first)), aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
 				} else {
-					has_omit := .Has_Omit in plan.meta[vf.meta].flags
-					first := vf.first
-					when HAS_STRUCT_PREP && SORT_KEYS {
-						scount := int(plan.meta[vf.meta].count)
-						end_meta := intrinsics.ptr_offset(vf.first, scount).meta
-						first = sorted_first[end_meta]
-					}
-					cnt := u64(0)
-					when NEEDS_COUNT {
-						cnt = count_struct_members(plan, first, va) if has_omit else u64(plan.meta[vf.meta].count)
-						if cnt == 0 {
-							p, _ = open_container(p, true, 0, true)
-							continue next
-						}
-					}
-					if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
-						sync_cursor(w, buf, p)
-						return .None, err
-					}
-					init_aux: u32
-					p, init_aux = open_container(p, true, cnt, false)
-					when HAS_STRUCT_PREP && SORT_KEYS {
-						cur = Direct_Frame{r = first, at = va, step = int(uintptr(first)), aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
-					} else {
-						cur = Direct_Frame{r = first, at = va, aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
-					}
+					cur = Direct_Frame{r = first, at = va, aux = init_aux, mode = .Struct, flags = {.Has_Omit} if has_omit else {}}
 				}
 			case .Slice, .Dynamic, .Array:
 				data, n := list_data_len(plan, vf, va)
@@ -591,30 +558,30 @@ marshal_direct :: proc(
 				if mlen == 0 {
 					p, _ = open_container(p, true, 0, true)
 				} else {
-					when SORT_KEYS {
-						when KEY_ORDER == .Text {
-							mm := &plan.meta[vf.meta]
-							elem := element_of(vf)
-							if mm.key_kind == .String && (elem.kind == .I64 || elem.kind == .String) {
-								ok: bool
-								merr: tape.Error
-								buf, p, limit, ok, merr = direct_put_sorted_flat_string_map(mm.map_info, raw, mlen, elem.kind == .I64, top + 1, w, buf, p, limit, SLOP, allocator, grow, has_err, open_container, close_container, put_key_lead, put_key_after, put_i64, put_string_inline, put_string_sync)
-								if merr != nil {
-									sync_cursor(w, buf, p)
-									return .None, merr
-								}
-								if !ok {
-									sync_cursor(w, buf, p)
-									return .No_Spelling, nil
-								}
-								if has_err(w) {
-									sync_cursor(w, buf, p)
-									return .None, nil
-								}
-								continue next
+					when !SORT_KEYS || KEY_ORDER == .Text {
+						mm := &plan.meta[vf.meta]
+						elem := element_of(vf)
+						if mm.key_kind == .String && (elem.kind == .I64 || elem.kind == .String) {
+							ok: bool
+							merr: tape.Error
+							buf, p, limit, ok, merr = direct_put_flat_string_map(SORT_KEYS, mm.map_info, raw, mlen, elem.kind == .I64, top + 1, w, buf, p, limit, SLOP, allocator, grow, has_err, open_container, close_container, put_key_lead, put_key_after, put_i64, put_string_inline, put_string_sync)
+							if merr != nil {
+								sync_cursor(w, buf, p)
+								return .None, merr
 							}
+							if !ok {
+								sync_cursor(w, buf, p)
+								return .No_Spelling, nil
+							}
+							if has_err(w) {
+								sync_cursor(w, buf, p)
+								return .None, nil
+							}
+							continue next
 						}
-						nf, mref, merr := direct_open_sorted_map(HAS_STRUCT_PREP, KEY_ORDER, plan, vf, raw, &sorted_entries, allocator, make_sort_key, sort_key_less)
+					}
+					when SORT_KEYS {
+						nf, mref, merr := direct_open_sorted_map(KEY_ORDER, plan, vf, raw, &sorted_entries, allocator, make_sort_key, sort_key_less)
 						if mref != .None || merr != nil {
 							sync_cursor(w, buf, p)
 							return mref, merr
@@ -628,28 +595,13 @@ marshal_direct :: proc(
 						nf.aux = init_aux
 						cur = nf
 					} else {
-						mm := &plan.meta[vf.meta]
-						elem := element_of(vf)
-						if mm.key_kind == .String && (elem.kind == .I64 || elem.kind == .String) {
-							ok: bool
-							buf, p, limit, ok = direct_put_flat_string_map(mm.map_info, raw, mlen, elem.kind == .I64, top + 1, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_key_lead, put_key_after, put_i64, put_string_inline, put_string_sync)
-							if !ok {
-								sync_cursor(w, buf, p)
-								return .No_Spelling, nil
-							}
-							if has_err(w) {
-								sync_cursor(w, buf, p)
-								return .None, nil
-							}
-						} else {
-							if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
-								sync_cursor(w, buf, p)
-								return .None, err
-							}
-							init_aux: u32
-							p, init_aux = open_container(p, true, u64(mlen), false)
-							cur = Direct_Frame{r = vf, at = va, left = runtime.map_cap(raw), step = 0, aux = init_aux, mode = .Map}
+						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
+							sync_cursor(w, buf, p)
+							return .None, err
 						}
+						init_aux: u32
+						p, init_aux = open_container(p, true, u64(mlen), false)
+						cur = Direct_Frame{r = vf, at = va, left = runtime.map_cap(raw), step = 0, aux = init_aux, mode = .Map}
 					}
 				}
 			case .Bit_Set:
@@ -696,7 +648,7 @@ direct_unwrap_wrapper :: #force_no_inline proc "contextless" (plan: ^Plan, rec: 
 
 // Writes `s` inline or via `put_string_sync`; when `ENSURE_ROOM` is true, guarantees `uintptr(p) <= uintptr(limit)`
 // even when `put_string_sync` encountered a sticky error so subsequent writes (colon/value) stay inside scratch.
-@(private = "file", require_results)
+@(private, require_results)
 direct_put_str :: #force_inline proc(
 	w: ^$W, buf, p, limit: [^]u8, s: string, slop: int, $ENSURE_ROOM: bool,
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
@@ -761,12 +713,12 @@ direct_put_prim_list :: #force_no_inline proc(
 	return buf, p, limit, .None
 }
 
-// Tight loop for unsorted `map[string]i64` and `map[string]string`.
+// Tight loop for `map[string]i64` and `map[string]string` (unsorted or lexicographically sorted when `SORTED`).
 // Invariant: `size_of(string)` (16/8) and `size_of(i64)` (8) both divide Odin's `runtime.MAP_CACHE_LINE_SIZE` (64),
 // so Odin map cells have zero inter-cell padding and `ks`/`vs` can be indexed directly as contiguous arrays.
 @(private = "file", require_results)
 direct_put_flat_string_map :: #force_no_inline proc(
-	info: ^runtime.Map_Info, raw: runtime.Raw_Map, mlen: int, is_i64: bool, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int,
+	$SORTED: bool, info: ^runtime.Map_Info, raw: runtime.Raw_Map, mlen: int, is_i64: bool, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int, allocator: runtime.Allocator,
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
 	$has_err: proc "contextless" (w: ^W) -> bool,
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
@@ -776,44 +728,80 @@ direct_put_flat_string_map :: #force_no_inline proc(
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
-) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+) -> ([^]u8, [^]u8, [^]u8, bool, tape.Error) #no_bounds_check {
+	emit_entry :: #force_inline proc(
+		keys_arr: [^]string, vals_i64: [^]i64, vals_str: [^]string, slot: int, is_i64: bool, depth: int,
+		w: ^W, buf0, p0, limit0: [^]u8, aux: ^u32, slop: int,
+	) -> (buf, p, limit: [^]u8, ok, stop: bool) #no_bounds_check {
+		buf, p, limit = buf0, p0, limit0
+		if uintptr(p) > uintptr(limit) {
+			buf, p, limit = grow(w, buf, p, slop, slop)
+			if has_err(w) {
+				return buf, p, limit, true, true
+			}
+		}
+		grew: bool
+		buf, p, limit, grew = put_key_lead(w, buf, p, limit, aux, depth)
+		if grew && has_err(w) {
+			return buf, p, limit, true, true
+		}
+		buf, p, limit, ok = direct_put_str(w, buf, p, limit, keys_arr[slot], slop, true, put_string_inline, put_string_sync, grow)
+		if !ok {
+			return buf, p, limit, false, true
+		}
+		p = put_key_after(p)
+		if is_i64 {
+			p = put_i64(p, vals_i64[slot])
+		} else {
+			buf, p, limit, ok = direct_put_str(w, buf, p, limit, vals_str[slot], slop, false, put_string_inline, put_string_sync, grow)
+			if !ok {
+				return buf, p, limit, false, true
+			}
+		}
+		return buf, p, limit, true, false
+	}
+
 	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
 	keys_arr, vals_i64, vals_str := ([^]string)(ks), ([^]i64)(vs), ([^]string)(vs)
 	buf, p, limit := buf0, p0, limit0
 	aux: u32
-	p, aux = open_container(p, true, u64(mlen), false)
-	for i in 0 ..< runtime.map_cap(raw) {
-		if !runtime.map_hash_is_valid(hs[i]) {
-			continue
+	when SORTED {
+		inline_items: [64]Direct_Str_Sort_Item = ---
+		items, heap_items, cerr := direct_collect_sorted_str_slots(inline_items[:], keys_arr, hs, mlen, runtime.map_cap(raw), allocator)
+		if cerr != nil {
+			return buf, p, limit, true, cerr
 		}
-		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = grow(w, buf, p, slop, slop)
-			if has_err(w) {
-				return buf, p, limit, true
+		defer if len(heap_items) > 0 {
+			delete(heap_items, allocator)
+		}
+		if len(items) == 0 {
+			p, _ = open_container(p, true, 0, true)
+			return buf, p, limit, true, nil
+		}
+		p, aux = open_container(p, true, u64(len(items)), false)
+		for it in items {
+			ok, stop: bool
+			buf, p, limit, ok, stop = emit_entry(keys_arr, vals_i64, vals_str, int(it.slot), is_i64, depth, w, buf, p, limit, &aux, slop)
+			if stop {
+				return buf, p, limit, ok, nil
 			}
 		}
-		grew: bool
-		buf, p, limit, grew = put_key_lead(w, buf, p, limit, &aux, depth)
-		if grew && has_err(w) {
-			return buf, p, limit, true
-		}
-		ok: bool
-		buf, p, limit, ok = direct_put_str(w, buf, p, limit, keys_arr[i], slop, true, put_string_inline, put_string_sync, grow)
-		if !ok {
-			return buf, p, limit, false
-		}
-		p = put_key_after(p)
-		if is_i64 {
-			p = put_i64(p, vals_i64[i])
-		} else {
-			buf, p, limit, ok = direct_put_str(w, buf, p, limit, vals_str[i], slop, false, put_string_inline, put_string_sync, grow)
-			if !ok {
-				return buf, p, limit, false
+	} else {
+		_ = allocator
+		p, aux = open_container(p, true, u64(mlen), false)
+		for i in 0 ..< runtime.map_cap(raw) {
+			if !runtime.map_hash_is_valid(hs[i]) {
+				continue
+			}
+			ok, stop: bool
+			buf, p, limit, ok, stop = emit_entry(keys_arr, vals_i64, vals_str, i, is_i64, depth, w, buf, p, limit, &aux, slop)
+			if stop {
+				return buf, p, limit, ok, nil
 			}
 		}
 	}
 	buf, p, limit = close_container(w, buf, p, limit, true, aux, depth - 1)
-	return buf, p, limit, true
+	return buf, p, limit, true, nil
 }
 
 // Scalar-field parameters avoid passing 40-byte `Direct_Frame` by hidden stack pointer, keeping `cur` in registers in `marshal_direct`.
@@ -904,718 +892,6 @@ direct_drain_bits :: #force_no_inline proc(
 	}
 	buf, p, limit = close_container(w, buf, p, limit, false, aux, top - 1)
 	return buf, p, limit, true
-}
-
-@(private = "file", require_results)
-direct_step_sorted :: #force_inline proc(
-	$MAP_ONLY: bool, frame_r: ^Record, at: uintptr, left, step0: int, aux0: u32, top: int, sorted_entries: ^[dynamic]$E, w: ^$W, buf0, p0, limit0: [^]u8, slop: int,
-	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_sort_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^$K) -> ([^]u8, [^]u8, [^]u8, bool),
-	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
-) -> (step: int, aux: u32, buf, p, limit: [^]u8, vf: ^Record, va: uintptr, res: Step_Result) #no_bounds_check {
-	step, aux = step0, aux0
-	buf, p, limit = buf0, p0, limit0
-	if step >= left {
-		buf, p, limit = close_container(w, buf, p, limit, true, aux, top - 1)
-		resize(sorted_entries, int(at))
-		return step, aux, buf, p, limit, nil, 0, .Closed
-	}
-	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = grow(w, buf, p, slop, slop)
-	}
-	e := &sorted_entries[step]
-	step += 1
-	ok: bool
-	buf, p, limit, ok = put_sort_key(w, buf, p, limit, &aux, top, &e.key)
-	if !ok {
-		return step, aux, buf, p, limit, nil, 0, .Refused
-	}
-	when MAP_ONLY {
-		return step, aux, buf, p, limit, frame_r, e.val, .Value
-	} else {
-		_ = frame_r
-		return step, aux, buf, p, limit, e.rec, e.val, .Value
-	}
-}
-
-@(private = "file")
-DIRECT_INLINE_STRUCTS :: 128
-@(private = "file")
-DIRECT_INLINE_RECS :: 64
-
-// Precomputed per-struct sorted `Record` blocks (`first[struct_id]`). Structs already in sorted order point
-// straight at `rec.first` in `plan.records`; only reordered structs copy their records + `.End` into `recs`.
-@(private = "file")
-Direct_Sorted_Structs :: struct {
-	first_inline: []^Record,
-	recs_inline:  []Record,
-	first:        []^Record,
-	first_heap:   bool,
-	recs_dyn:     [dynamic]Record,
-	allocator:    runtime.Allocator,
-}
-
-@(private = "file", require_results)
-direct_build_sorted_structs :: #force_no_inline proc(
-	ss: ^Direct_Sorted_Structs,
-	plan: ^Plan,
-	prep_view: $PV,
-	struct_sidx: [^]u32,
-	$struct_order_base: proc "contextless" (pv: PV, struct_id: u32) -> u32,
-	allocator: runtime.Allocator,
-) -> ([^]^Record, runtime.Allocator_Error) #no_bounds_check {
-	if !plan_has_structs(plan) {
-		return nil, nil
-	}
-	ss.allocator = allocator
-	ss.recs_dyn.allocator = allocator
-	n_meta := len(plan.meta)
-	if n_meta > len(ss.first_inline) {
-		if allocator.procedure == nil {
-			return nil, .Out_Of_Memory
-		}
-		mem, aerr := make([]^Record, n_meta, allocator)
-		if aerr != nil || len(mem) < n_meta || raw_data(mem) == nil {
-			return nil, aerr if aerr != nil else .Out_Of_Memory
-		}
-		ss.first, ss.first_heap = mem, true
-	} else {
-		ss.first = ss.first_inline[:n_meta]
-		if n_meta > 0 {
-			intrinsics.mem_zero(raw_data(ss.first), n_meta * size_of(^Record))
-		}
-	}
-	need_recs := 0
-	for &rec in plan.records {
-		if rec.kind != .Struct && rec.kind != .Required {
-			continue
-		}
-		scount := int(plan.meta[rec.meta].count)
-		struct_id := intrinsics.ptr_offset(rec.first, scount).meta
-		if ss.first[struct_id] != nil {
-			continue
-		}
-		base := int(struct_order_base(prep_view, struct_id))
-		in_order := true
-		for i in 0 ..< scount {
-			if struct_sidx[base + i] != u32(i) {
-				in_order = false
-				break
-			}
-		}
-		if in_order {
-			ss.first[struct_id] = rec.first
-		} else {
-			ss.first[struct_id] = (^Record)(uintptr(1))
-			need_recs += scount + 1
-		}
-	}
-	if need_recs == 0 {
-		return raw_data(ss.first), nil
-	}
-	recs: []Record
-	if need_recs <= len(ss.recs_inline) {
-		recs = ss.recs_inline[:need_recs]
-	} else {
-		if allocator.procedure == nil {
-			return nil, .Out_Of_Memory
-		}
-		if aerr := non_zero_resize(&ss.recs_dyn, need_recs); aerr != nil || len(ss.recs_dyn) < need_recs || raw_data(ss.recs_dyn) == nil {
-			return nil, aerr if aerr != nil else .Out_Of_Memory
-		}
-		recs = ss.recs_dyn[:need_recs]
-	}
-	pos := 0
-	for &rec in plan.records {
-		if rec.kind != .Struct && rec.kind != .Required {
-			continue
-		}
-		scount := int(plan.meta[rec.meta].count)
-		struct_id := intrinsics.ptr_offset(rec.first, scount).meta
-		if uintptr(ss.first[struct_id]) != 1 {
-			continue
-		}
-		base := int(struct_order_base(prep_view, struct_id))
-		dst := &recs[pos]
-		for i in 0 ..< scount {
-			recs[pos + i] = intrinsics.ptr_offset(rec.first, int(struct_sidx[base + i]))^
-		}
-		recs[pos + scount] = intrinsics.ptr_offset(rec.first, scount)^
-		ss.first[struct_id] = dst
-		pos += scount + 1
-	}
-	return raw_data(ss.first), nil
-}
-
-@(private = "file")
-direct_sorted_structs_destroy :: proc(ss: ^Direct_Sorted_Structs) {
-	if ss.first_heap {
-		delete(ss.first, ss.allocator)
-	}
-	delete(ss.recs_dyn)
-}
-
-// Compact 16-byte string-map sort item: big-endian 8-byte key prefix plus map slot index.
-@(private = "file")
-Direct_Str_Sort_Item :: struct {
-	word: u64,
-	slot: u64,
-}
-#assert(size_of(Direct_Str_Sort_Item) == 16)
-
-@(private = "file")
-DIRECT_STR_RADIX_MIN :: 256
-
-@(private = "file", require_results)
-direct_key_word :: #force_inline proc "contextless" (s: string, d: int) -> u64 #no_bounds_check {
-	n := len(s)
-	if d >= n {
-		return 0
-	}
-	rem := n - d
-	p := raw_data(s)[d:]
-	if rem >= 8 {
-		return u64(intrinsics.unaligned_load((^u64be)(p)))
-	}
-	word: u64
-	if rem >= 4 {
-		word = u64(intrinsics.unaligned_load((^u32be)(p))) << 32
-		for i := 4; i < rem; i += 1 {
-			word |= u64(p[i]) << uint(56 - 8 * i)
-		}
-		return word
-	}
-	for i := 0; i < rem; i += 1 {
-		word |= u64(p[i]) << uint(56 - 8 * i)
-	}
-	return word
-}
-
-@(private = "file", require_results)
-direct_str_tail_less :: #force_inline proc "contextless" (a, b: string, start: int) -> bool #no_bounds_check {
-	na, nb := len(a), len(b)
-	m := min(na, nb)
-	if m <= start {
-		return na < nb
-	}
-	pa, pb := raw_data(a), raw_data(b)
-	i := start
-	for i + 8 <= m {
-		wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
-		wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
-		if wa != wb {
-			return wa < wb
-		}
-		i += 8
-	}
-	for ; i < m; i += 1 {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
-		}
-	}
-	return na < nb
-}
-
-@(private = "file")
-Direct_Str_Sort_Ctx :: struct {
-	keys:     [^]string,
-	next_off: int,
-}
-
-@(private = "file", require_results)
-direct_str_item_less :: #force_inline proc "contextless" (ctx: Direct_Str_Sort_Ctx, a, b: ^Direct_Str_Sort_Item) -> bool #no_bounds_check {
-	if a.word != b.word {
-		return a.word < b.word
-	}
-	return direct_str_tail_less(ctx.keys[a.slot], ctx.keys[b.slot], ctx.next_off)
-}
-
-@(private = "file")
-direct_sort_str_items_intro :: #force_inline proc "contextless" (s: []Direct_Str_Sort_Item, keys: [^]string, next_off: int) #no_bounds_check {
-	direct_introsort(s, Direct_Str_Sort_Ctx{keys, next_off}, direct_str_item_less)
-}
-
-// Single LSD 8-bit radix pass over `seg[i].word`, skipping bytes that do not vary across `seg`.
-@(private = "file")
-direct_radix_words :: proc "contextless" (seg, tmp: []Direct_Str_Sort_Item) #no_bounds_check {
-	m := len(seg)
-	all_or, all_and := u64(0), ~u64(0)
-	for it in seg {
-		all_or |= it.word
-		all_and &= it.word
-	}
-	varying := all_or ~ all_and
-	src, dst := seg, tmp
-	for b in uint(0) ..< 8 {
-		shift := 8 * b
-		if (varying >> shift) & 0xFF == 0 {
-			continue
-		}
-		counts: [256]int
-		for it in src {
-			counts[(it.word >> shift) & 0xFF] += 1
-		}
-		sum := 0
-		for &c in counts {
-			c, sum = sum, sum + c
-		}
-		for it in src {
-			k := (it.word >> shift) & 0xFF
-			dst[counts[k]] = it
-			counts[k] += 1
-		}
-		src, dst = dst, src
-	}
-	if raw_data(src) != raw_data(seg) {
-		intrinsics.mem_copy_non_overlapping(raw_data(seg), raw_data(src), m * size_of(Direct_Str_Sort_Item))
-	}
-}
-
-// Sorts string-map items lexicographically: iterative prefix-word introsort for small maps, iterative LSD 8-bit
-// radix sort skipping invariant prefix bytes for large maps (`>= DIRECT_STR_RADIX_MIN`), falling back to in-place
-// introsort if scratch allocation fails.
-@(private = "file")
-direct_sort_str_items :: proc(items: []Direct_Str_Sort_Item, keys: [^]string, allocator: runtime.Allocator) #no_bounds_check {
-	n := len(items)
-	if n < DIRECT_STR_RADIX_MIN || allocator.procedure == nil {
-		direct_sort_str_items_intro(items, keys, 8)
-		return
-	}
-	tmp, aerr := make([]Direct_Str_Sort_Item, n, allocator)
-	if aerr != nil || len(tmp) < n || raw_data(tmp) == nil {
-		direct_sort_str_items_intro(items, keys, 8)
-		return
-	}
-	defer delete(tmp, allocator)
-
-	// Iterative work stack of `(lo, hi, depth_bytes)` ranges to radix-sort.
-	work: [64]Direct_Sort_Range = ---
-	wp := 1
-	work[0] = {lo = 0, hi = n, depth = 0}
-	for wp > 0 {
-		wp -= 1
-		rng := work[wp]
-		seg := items[rng.lo:rng.hi]
-		m := len(seg)
-		direct_radix_words(seg, tmp[rng.lo:rng.hi])
-		next_d := rng.depth + 8
-		for lo := 0; lo < m; {
-			hi := lo + 1
-			w0 := seg[lo].word
-			for hi < m && seg[hi].word == w0 {
-				hi += 1
-			}
-			run_len := hi - lo
-			if run_len > 1 {
-				if w0 & 0xFF == 0 {
-					direct_sort_str_items_intro(seg[lo:hi], keys, next_d)
-				} else {
-					for &it in seg[lo:hi] {
-						it.word = direct_key_word(keys[it.slot], next_d)
-					}
-					if run_len >= DIRECT_STR_RADIX_MIN {
-						if wp < len(work) {
-							work[wp] = {lo = rng.lo + lo, hi = rng.lo + hi, depth = next_d}
-							wp += 1
-						} else {
-							sub := seg[lo:hi]
-							direct_radix_words(sub, tmp[rng.lo + lo:rng.lo + hi])
-							for slo := 0; slo < run_len; {
-								shi := slo + 1
-								sw0 := sub[slo].word
-								for shi < run_len && sub[shi].word == sw0 {
-									shi += 1
-								}
-								if shi - slo > 1 {
-									direct_sort_str_items_intro(sub[slo:shi], keys, next_d + 8)
-								}
-								slo = shi
-							}
-						}
-					} else {
-						direct_sort_str_items_intro(seg[lo:hi], keys, next_d + 8)
-					}
-				}
-			}
-			lo = hi
-		}
-	}
-}
-
-// Tight loop for lexicographically sorted `map[string]i64` and `map[string]string` (`KEY_ORDER == .Text`).
-// Uses a 64-entry stack buffer for small maps and skips `.Sorted` frame push/pop.
-@(private = "file", require_results)
-direct_put_sorted_flat_string_map :: #force_no_inline proc(
-	info: ^runtime.Map_Info, raw: runtime.Raw_Map, mlen: int, is_i64: bool, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int, allocator: runtime.Allocator,
-	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
-	$has_err: proc "contextless" (w: ^W) -> bool,
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
-	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_key_lead: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$put_key_after: proc "contextless" (p: [^]u8) -> [^]u8,
-	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
-	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
-) -> ([^]u8, [^]u8, [^]u8, bool, tape.Error) #no_bounds_check {
-	buf, p, limit := buf0, p0, limit0
-	inline_items: [64]Direct_Str_Sort_Item = ---
-	items: []Direct_Str_Sort_Item
-	heap_items: []Direct_Str_Sort_Item
-	if mlen <= len(inline_items) {
-		items = inline_items[:mlen]
-	} else {
-		if allocator.procedure == nil {
-			return buf, p, limit, true, .Out_Of_Memory
-		}
-		aerr: runtime.Allocator_Error
-		heap_items, aerr = make([]Direct_Str_Sort_Item, mlen, allocator)
-		if aerr != nil || len(heap_items) < mlen || raw_data(heap_items) == nil {
-			return buf, p, limit, true, aerr if aerr != nil else .Out_Of_Memory
-		}
-		items = heap_items
-	}
-	defer if len(heap_items) > 0 {
-		delete(heap_items, allocator)
-	}
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
-	keys_arr, vals_i64, vals_str := ([^]string)(ks), ([^]i64)(vs), ([^]string)(vs)
-	count := 0
-	for slot in 0 ..< runtime.map_cap(raw) {
-		if !runtime.map_hash_is_valid(hs[slot]) {
-			continue
-		}
-		items[count] = {word = direct_key_word(keys_arr[slot], 0), slot = u64(slot)}
-		count += 1
-	}
-	if count == 0 {
-		p, _ = open_container(p, true, 0, true)
-		return buf, p, limit, true, nil
-	}
-	direct_sort_str_items(items[:count], keys_arr, allocator)
-	aux: u32
-	p, aux = open_container(p, true, u64(count), false)
-	for it in items[:count] {
-		slot := int(it.slot)
-		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = grow(w, buf, p, slop, slop)
-			if has_err(w) {
-				return buf, p, limit, true, nil
-			}
-		}
-		grew: bool
-		buf, p, limit, grew = put_key_lead(w, buf, p, limit, &aux, depth)
-		if grew && has_err(w) {
-			return buf, p, limit, true, nil
-		}
-		ok: bool
-		buf, p, limit, ok = direct_put_str(w, buf, p, limit, keys_arr[slot], slop, true, put_string_inline, put_string_sync, grow)
-		if !ok {
-			return buf, p, limit, false, nil
-		}
-		p = put_key_after(p)
-		if is_i64 {
-			p = put_i64(p, vals_i64[slot])
-		} else {
-			buf, p, limit, ok = direct_put_str(w, buf, p, limit, vals_str[slot], slop, false, put_string_inline, put_string_sync, grow)
-			if !ok {
-				return buf, p, limit, false, nil
-			}
-		}
-	}
-	buf, p, limit = close_container(w, buf, p, limit, true, aux, depth - 1)
-	return buf, p, limit, true, nil
-}
-
-@(private = "file")
-Direct_Sort_Range :: struct {
-	lo:    int,
-	hi:    int,
-	depth: int,
-}
-
-@(private = "file")
-direct_insertion_sort :: #force_inline proc "contextless" (s: []$E, lo, hi: int, ctx: $C, $less: proc "contextless" (ctx: C, a, b: ^E) -> bool) #no_bounds_check {
-	for i := lo + 1; i <= hi; i += 1 {
-		cur := s[i]
-		j := i - 1
-		for j >= lo && less(ctx, &cur, &s[j]) {
-			s[j + 1] = s[j]
-			j -= 1
-		}
-		s[j + 1] = cur
-	}
-}
-
-@(private = "file", cold)
-direct_heapsort :: #force_no_inline proc "contextless" (s: []$E, ctx: $C, $less: proc "contextless" (ctx: C, a, b: ^E) -> bool) #no_bounds_check {
-	sift_down :: #force_inline proc "contextless" (arr: []E, start, end: int, c: C, $cmp: proc "contextless" (c: C, a, b: ^E) -> bool) #no_bounds_check {
-		root := start
-		for {
-			child := root * 2 + 1
-			if child >= end {
-				return
-			}
-			if child + 1 < end && cmp(c, &arr[child], &arr[child + 1]) {
-				child += 1
-			}
-			if !cmp(c, &arr[root], &arr[child]) {
-				return
-			}
-			arr[root], arr[child] = arr[child], arr[root]
-			root = child
-		}
-	}
-	m := len(s)
-	for start := m / 2 - 1; start >= 0; start -= 1 {
-		sift_down(s, start, m, ctx, less)
-	}
-	for end := m - 1; end > 0; end -= 1 {
-		s[0], s[end] = s[end], s[0]
-		sift_down(s, 0, end, ctx, less)
-	}
-}
-
-// In-place O(n log n) worst-case iterative introsort (median-of-3 Hoare partition, insertion sort for <= 16,
-// heapsort fallback when depth exceeds 2 * log2(n)). Zero allocation, zero recursion (`freestanding_wasm32` safe).
-@(private = "file")
-direct_introsort :: proc "contextless" (s: []$E, ctx: $C, $less: proc "contextless" (ctx: C, a, b: ^E) -> bool) #no_bounds_check {
-	n := len(s)
-	if n <= 1 {
-		return
-	}
-	if n <= 16 {
-		direct_insertion_sort(s, 0, n - 1, ctx, less)
-		return
-	}
-	// Always pushing the larger half bounds stack depth to <= floor(log2(n)) <= 63.
-	stack: [64]Direct_Sort_Range = ---
-	sp := 0
-	lo, hi := 0, n - 1
-	depth := 2 * (63 - int(intrinsics.count_leading_zeros(u64(n))))
-	for {
-		for hi - lo >= 16 {
-			if depth == 0 {
-				direct_heapsort(s[lo:hi + 1], ctx, less)
-				hi = lo
-				break
-			}
-			depth -= 1
-			mid := lo + ((hi - lo) >> 1)
-			if less(ctx, &s[mid], &s[lo]) {
-				s[lo], s[mid] = s[mid], s[lo]
-			}
-			if less(ctx, &s[hi], &s[mid]) {
-				s[mid], s[hi] = s[hi], s[mid]
-				if less(ctx, &s[mid], &s[lo]) {
-					s[lo], s[mid] = s[mid], s[lo]
-				}
-			}
-			pivot := s[mid]
-			i, j := lo, hi
-			for {
-				for {
-					i += 1
-					if !less(ctx, &s[i], &pivot) {
-						break
-					}
-				}
-				for {
-					j -= 1
-					if !less(ctx, &pivot, &s[j]) {
-						break
-					}
-				}
-				if i >= j {
-					break
-				}
-				s[i], s[j] = s[j], s[i]
-			}
-			left_len := j - lo + 1
-			right_len := hi - j
-			if left_len > right_len {
-				stack[sp] = {lo = lo, hi = j, depth = depth}
-				sp += 1
-				lo = j + 1
-			} else {
-				stack[sp] = {lo = j + 1, hi = hi, depth = depth}
-				sp += 1
-				hi = j
-			}
-		}
-		if hi > lo {
-			direct_insertion_sort(s, lo, hi, ctx, less)
-		}
-		if sp == 0 {
-			return
-		}
-		sp -= 1
-		lo, hi, depth = stack[sp].lo, stack[sp].hi, stack[sp].depth
-	}
-}
-
-@(private = "file")
-direct_sort_entries :: #force_inline proc "contextless" (s: []$E, $sort_key_less: proc "contextless" (a, b: ^$K) -> bool) #no_bounds_check {
-	entry_less :: #force_inline proc "contextless" (_: struct{}, a, b: ^E) -> bool #no_bounds_check {
-		return sort_key_less(&a.key, &b.key)
-	}
-	direct_introsort(s, struct{}{}, entry_less)
-}
-
-@(private = "file", cold, require_results)
-direct_open_sorted_struct :: #force_no_inline proc(
-	plan: ^Plan, vf: ^Record, va: uintptr, sorted_entries: ^[dynamic]Direct_Sort_Entry($K), allocator: runtime.Allocator,
-	$make_sort_key: proc "contextless" (dk: Direct_Key) -> (K, bool),
-	$sort_key_less: proc "contextless" (a, b: ^K) -> bool,
-) -> (nf: Direct_Frame, non_empty: bool, err: tape.Error) #no_bounds_check {
-	old_len := len(sorted_entries^)
-	block := ([^]Record)(vf.first)
-	for j in 0 ..< int(plan.meta[vf.meta].count) {
-		member := &block[j]
-		m_at := va + uintptr(member.offset)
-		if member_omitted(plan, member, m_at) {
-			continue
-		}
-		if allocator.procedure == nil {
-			resize(sorted_entries, old_len)
-			return {}, false, .Out_Of_Memory
-		}
-		key, _ := make_sort_key({.Text, plan.meta[member.meta].name, 0})
-		if added, aerr := append(sorted_entries, Direct_Sort_Entry(K){key = key, rec = member, val = m_at}); aerr != nil || added == 0 {
-			resize(sorted_entries, old_len)
-			return {}, false, aerr if aerr != nil else .Out_Of_Memory
-		}
-	}
-	if len(sorted_entries^) == old_len {
-		return {}, false, nil
-	}
-	direct_sort_entries(sorted_entries[old_len:], sort_key_less)
-	return Direct_Frame{at = uintptr(old_len), left = len(sorted_entries^), step = old_len, mode = .Sorted}, true, nil
-}
-
-@(private = "file", require_results)
-direct_open_sorted_map :: #force_no_inline proc(
-	$MAP_ONLY: bool, $KEY_ORDER: Key_Order, plan: ^Plan, vf: ^Record, raw: runtime.Raw_Map, sorted_entries: ^[dynamic]$E, allocator: runtime.Allocator,
-	$make_sort_key: proc "contextless" (dk: Direct_Key) -> ($K, bool),
-	$sort_key_less: proc "contextless" (a, b: ^K) -> bool,
-) -> (nf: Direct_Frame, refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
-	mm := &plan.meta[vf.meta]
-	info := mm.map_info
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
-	val_rec := element_of(vf)
-	mlen := runtime.map_len(raw)
-	old_len := len(sorted_entries^)
-	need := old_len + mlen
-	mcap := runtime.map_cap(raw)
-	when KEY_ORDER == .Text {
-		if mm.key_kind == .String {
-			inline_items: [256]Direct_Str_Sort_Item = ---
-			items: []Direct_Str_Sort_Item
-			heap_items: []Direct_Str_Sort_Item
-			if mlen <= len(inline_items) {
-				items = inline_items[:mlen]
-			} else {
-				if allocator.procedure == nil {
-					return {}, .None, .Out_Of_Memory
-				}
-				aerr: runtime.Allocator_Error
-				heap_items, aerr = make([]Direct_Str_Sort_Item, mlen, allocator)
-				if aerr != nil || len(heap_items) < mlen || raw_data(heap_items) == nil {
-					return {}, .None, aerr if aerr != nil else .Out_Of_Memory
-				}
-				items = heap_items
-			}
-			defer if len(heap_items) > 0 {
-				delete(heap_items, allocator)
-			}
-			if need > cap(sorted_entries^) && allocator.procedure == nil {
-				return {}, .None, .Out_Of_Memory
-			}
-			if aerr := non_zero_resize(sorted_entries, need); aerr != nil || len(sorted_entries^) < need || raw_data(sorted_entries^) == nil {
-				return {}, .None, aerr if aerr != nil else .Out_Of_Memory
-			}
-			keys_arr := ([^]string)(ks)
-			count := 0
-			for slot in 0 ..< mcap {
-				if !runtime.map_hash_is_valid(hs[slot]) {
-					continue
-				}
-				items[count] = {word = direct_key_word(keys_arr[slot], 0), slot = u64(slot)}
-				count += 1
-			}
-			direct_sort_str_items(items[:count], keys_arr, allocator)
-			dst := sorted_entries[old_len:need]
-			for it, idx in items[:count] {
-				slot := int(it.slot)
-				key, kok := make_sort_key({.Text, keys_arr[slot], 0})
-				if !kok {
-					non_zero_resize(sorted_entries, old_len)
-					return {}, .No_Spelling, nil
-				}
-				vptr := runtime.map_cell_index_dynamic(vs, info.vs, uintptr(slot))
-				when MAP_ONLY {
-					dst[idx] = {key = key, val = vptr}
-				} else {
-					dst[idx] = {key = key, rec = val_rec, val = vptr}
-				}
-			}
-			if count != mlen {
-				non_zero_resize(sorted_entries, old_len + count)
-			}
-			return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + count, step = old_len, mode = .Sorted}, .None, nil
-		}
-	}
-	if need > cap(sorted_entries^) && allocator.procedure == nil {
-		return {}, .None, .Out_Of_Memory
-	}
-	if aerr := non_zero_resize(sorted_entries, need); aerr != nil || len(sorted_entries^) < need || raw_data(sorted_entries^) == nil {
-		return {}, .None, aerr if aerr != nil else .Out_Of_Memory
-	}
-	dst := sorted_entries[old_len:need]
-	count := 0
-	if mm.key_kind == .String {
-		keys_arr := ([^]string)(ks)
-		for slot in 0 ..< mcap {
-			if !runtime.map_hash_is_valid(hs[slot]) {
-				continue
-			}
-			key, kok := make_sort_key({.Text, keys_arr[slot], 0})
-			if !kok {
-				non_zero_resize(sorted_entries, old_len)
-				return {}, .No_Spelling, nil
-			}
-			vptr := runtime.map_cell_index_dynamic(vs, info.vs, uintptr(slot))
-			when MAP_ONLY {
-				dst[count] = {key = key, val = vptr}
-			} else {
-				dst[count] = {key = key, rec = val_rec, val = vptr}
-			}
-			count += 1
-		}
-	} else {
-		for slot in 0 ..< mcap {
-			if !runtime.map_hash_is_valid(hs[slot]) {
-				continue
-			}
-			kptr := runtime.map_cell_index_dynamic(ks, info.ks, uintptr(slot))
-			vptr := runtime.map_cell_index_dynamic(vs, info.vs, uintptr(slot))
-			key, kok := make_sort_key(decode_map_key(plan, mm, kptr))
-			if !kok {
-				non_zero_resize(sorted_entries, old_len)
-				return {}, .No_Spelling, nil
-			}
-			when MAP_ONLY {
-				dst[count] = {key = key, val = vptr}
-			} else {
-				dst[count] = {key = key, rec = val_rec, val = vptr}
-			}
-			count += 1
-		}
-	}
-	if count != mlen {
-		non_zero_resize(sorted_entries, old_len + count)
-	}
-	direct_sort_entries(sorted_entries[old_len:old_len + count], sort_key_less)
-	return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + count, step = old_len, mode = .Sorted}, .None, nil
 }
 
 // Writes a non-string map key (integer or enum). Routes `.Text` enum keys through `direct_put_str(..., ENSURE_ROOM = true)`

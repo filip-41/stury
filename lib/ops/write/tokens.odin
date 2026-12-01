@@ -49,8 +49,7 @@ when size_of(int) == 8 {
 	#assert(size_of(Sequence) == 128)
 }
 
-// Snapshot of `Sequence` before `sequence_take`, used to roll back on caller push OOM.
-@(private)
+// Snapshot of `Sequence` before `sequence_take`, used to roll back on caller push OOM or refusal.
 Sequence_Mark :: struct {
 	depth:    int,
 	top:      Level_Flags,
@@ -74,7 +73,7 @@ sequence_done :: proc "contextless" (s: ^Sequence) -> bool {
 	return s.depth == 0 && (s.has_root || s.framed)
 }
 
-@(private, require_results)
+@(require_results)
 sequence_mark :: #force_inline proc "contextless" (s: ^Sequence) -> Sequence_Mark {
 	top: Level_Flags
 	if s.depth > 0 {
@@ -83,7 +82,7 @@ sequence_mark :: #force_inline proc "contextless" (s: ^Sequence) -> Sequence_Mar
 	return {depth = s.depth, top = top, has_root = s.has_root}
 }
 
-@(private, cold)
+@(cold)
 sequence_undo :: #force_no_inline proc "contextless" (s: ^Sequence, m: Sequence_Mark) {
 	s.depth = m.depth
 	s.has_root = m.has_root

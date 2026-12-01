@@ -58,32 +58,13 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 				return p, true
 			}
 		case '/':
-			if p + 1 < u64(len(src)) && src[p + 1] == '*' {
-				p += 2
-				for p + 1 < u64(len(src)) && !(src[p] == '*' && src[p + 1] == '/') {
-					p += 1
-				}
-				p += 2
-			} else {
-				p = line_comment_end(src, p, doc.format == &FORMATS[.Json5])
-			}
+			end, ok := skip_json_comment(src, p, u64(len(src)), doc.format == &FORMATS[.Json5])
+			p = end if ok else p + 1
 		case:
 			p += 1
 		}
 	}
 	return u64(len(src)), true
-}
-
-// The line end that closes the `//` comment at `p` of `src`: LF or CR, and in JSON5 U+2028 or U+2029 too.
-@(private)
-line_comment_end :: proc "contextless" (src: []u8, p: u64, json5: bool) -> u64 #no_bounds_check {
-	end := raw_data(src)[len(src):]
-	for q := p; q < u64(len(src)); q += 1 {
-		if src[q] == '\n' || src[q] == '\r' || json5 && line_sep5(raw_data(src)[q:], end) {
-			return q
-		}
-	}
-	return u64(len(src))
 }
 
 // The size in bytes of a buffer that holds the decoded text of node `t`: its span, since an escape decodes to no more

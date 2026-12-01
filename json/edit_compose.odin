@@ -105,8 +105,7 @@ is_simple_json_scalar :: proc "contextless" (frag: []u8) -> bool {
 	}
 	switch frag[0] {
 	case '0' ..= '9', '-':
-		_, ok := spell.number_strict(frag, 0, u64(len(frag)))
-		return ok
+		return tape.is_json_number(frag)
 	case 't':
 		return string(frag) == "true"
 	case 'f':

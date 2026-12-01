@@ -20,6 +20,7 @@ Commit_Result :: edit.Commit_Result
 edit_init :: edit.init
 edit_destroy :: edit.destroy
 
+// Commits overlay edits into byte-preserving JSON, JSONC, or JSON5 text in `allocator`.
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
@@ -33,6 +34,7 @@ commit :: proc(
 	return commit_json(ov, resolved, opts, allocator)
 }
 
+// Commits overlay edits and splices the changed fragments into a new `tape.Document` in `allocator`.
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
@@ -149,49 +151,21 @@ json_spell_key :: proc(spec: Spec, key: string, out: ^[dynamic]u8, quote: u8) ->
 		append(out, key) or_return
 		return nil
 	}
-	if spec == .Json5 && quote == '\'' {
-		edit.append_quoted_escaped(out, key, '\'') or_return
-	} else {
-		append_json_string(out, key) or_return
-	}
+	edit.append_quoted_escaped(out, key, '\'' if spec == .Json5 && quote == '\'' else '"') or_return
 	return nil
 }
 
 @(private = "file")
-json5_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 {
+json5_ident :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if len(s) == 0 || IDENT[s[0]] != IDENT_START {
 		return false
 	}
-	for c, i in transmute([]u8)s {
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || (i > 0 && c >= '0' && c <= '9')
-		if !ok {
+	for c in (transmute([]u8)s)[1:] {
+		if IDENT[c] == 0 {
 			return false
 		}
 	}
 	return true
-}
-
-@(private = "file")
-append_json_string :: proc(out: ^[dynamic]u8, s: string) -> runtime.Allocator_Error #no_bounds_check {
-	raw := transmute([]u8)s
-	reserve(out, len(out) + len(raw) + 2) or_return
-	append(out, '"') or_return
-	run := 0
-	for {
-		i := escape_from(raw, run, 0)
-		if i > run {
-			append(out, ..raw[run:i]) or_return
-		}
-		if i >= len(raw) {
-			break
-		}
-		esc: [8]u8 = ---
-		en := escape_into(&esc[0], raw[i])
-		append(out, ..esc[:en]) or_return
-		run = i + 1
-	}
-	append(out, '"') or_return
-	return nil
 }
 
 @(private = "file")
@@ -262,11 +236,7 @@ json_spell_value :: proc(
 					return nil
 				}
 			case .String:
-				if spec == .Json5 && style == .Single {
-					edit.append_quoted_escaped(out, n.val.text, '\'') or_return
-				} else {
-					append_json_string(out, n.val.text) or_return
-				}
+				edit.append_quoted_escaped(out, n.val.text, '\'' if spec == .Json5 && style == .Single else '"') or_return
 				return nil
 			}
 		}

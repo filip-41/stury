@@ -194,24 +194,30 @@ put_string :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) {
 	}
 }
 
-// Validates UTF-8 of `s` and writes it as a JSON string; returns false on invalid UTF-8.
-@(private)
-put_string_checked :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) -> bool {
-	if out.err != nil {
-		return true
+// Copies clean ASCII `s` (`len(s) >= 16`) with quotes into `p` (caller guarantees `>= len(s) + 18` writable bytes).
+// Returns `(true, len(s))` on full copy, or `(false, prefix)` with `s[:prefix]` already copied at `p[1:]`.
+@(private, require_results)
+put_clean_ascii_mid :: #force_inline proc "contextless" (p: [^]u8, s: string) -> (clean: bool, prefix: int) #no_bounds_check {
+	n := len(s)
+	src := raw_data(s)
+	if src[0] >= 0x80 {
+		return false, 0
 	}
-	if p := write.room(out, 64); p != nil {
-		if wrote := fast_put_string_inline(p, s); wrote > 0 {
-			out.cursor += wrote
-			return true
+	i := 0
+	for ; i + 16 < n; i += 16 {
+		v := kernel.load16(src[i:])
+		if json_dirty16(v) {
+			return false, i
 		}
-	} else {
-		return true
+		kernel.store16(p[1 + i:], v)
 	}
-	if ascii {
-		return put_string_long_fast(out, s, true, true)
+	v := kernel.load16(src[n - 16:])
+	if json_dirty16(v) {
+		return false, i
 	}
-	return put_string_long_fast(out, s, false, true)
+	kernel.store16(p[1 + n - 16:], v)
+	p[0], p[1 + n] = '"', '"'
+	return true, n
 }
 
 // Writes strings via 16-byte SIMD copies while pure ASCII; falls back to `put_string_mixed` (UTF-8)
@@ -221,29 +227,15 @@ put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII
 	i := 0
 	when !NO_SIMD {
 		n := len(s)
-		src := raw_data(s)
-		if n >= 16 && n <= JSON_MID_MAX && src[0] < 0x80 {
+		if n >= 16 && n <= JSON_MID_MAX && raw_data(s)[0] < 0x80 {
 			p := write.room(out, n + 18)
 			if intrinsics.expect(p == nil, false) {
 				return true
 			}
-			clean := true
-			for ; i + 16 < n; i += 16 {
-				v := kernel.load16(src[i:])
-				if json_dirty16(v) {
-					clean = false
-					break
-				}
-				kernel.store16(p[1 + i:], v)
-			}
-			if clean {
-				v := kernel.load16(src[n - 16:])
-				if !json_dirty16(v) {
-					kernel.store16(p[1 + n - 16:], v)
-					p[0], p[1 + n] = '"', '"'
-					out.cursor += n + 2
-					return true
-				}
+			clean: bool
+			if clean, i = put_clean_ascii_mid(p, s); clean {
+				out.cursor += n + 2
+				return true
 			}
 		}
 	}
@@ -431,31 +423,45 @@ put_ascii_body :: proc(out: ^write.Out, s: string) #no_bounds_check {
 	write.put(out, b[run:])
 }
 
-// Writes an unquoted comment body with each character past ASCII as a `\u` escape.
+// Writes `s` (valid UTF-8) with each character past ASCII as a `\u` escape and all ASCII bytes as written.
+// When `UNESCAPE_LS` is true (JSON/JSON5 string spans), strips an odd preceding backslash and skips escaped U+2028/U+2029.
 @(private)
-put_ascii_comment :: proc(out: ^write.Out, body: []u8) #no_bounds_check {
+put_ascii_span :: proc(out: ^write.Out, s: []u8, $UNESCAPE_LS: bool) #no_bounds_check {
 	run, i := 0, 0
-	for i < len(body) && out.err == nil {
-		for i + 8 <= len(body) && u64(intrinsics.unaligned_load((^u64le)(raw_data(body[i:])))) & ASCII_BYTES == 0 {
+	for i < len(s) && out.err == nil {
+		for i + 8 <= len(s) && u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:])))) & ASCII_BYTES == 0 {
 			i += 8
 		}
-		for i < len(body) && body[i] < 0x80 {
+		for i < len(s) && s[i] < 0x80 {
 			i += 1
 		}
-		if i >= len(body) {
+		if i >= len(s) {
 			break
 		}
-		write.put(out, body[run:i])
-		for i < len(body) && body[i] >= 0x80 {
+		end := i
+		when UNESCAPE_LS {
+			back := 0
+			for end - back > run && s[end - back - 1] == '\\' {
+				back += 1
+			}
+			if back & 1 == 1 {
+				end -= 1
+				if is_line_separator(s[i:]) {
+					i += 3
+				}
+			}
+		}
+		write.put(out, s[run:end])
+		for i < len(s) && s[i] >= 0x80 {
 			p := write.room(out, 12)
 			if p == nil {
 				return
 			}
-			r, size := utf8.decode_rune(body[i:])
+			r, size := utf8.decode_rune(s[i:])
 			out.cursor += rune_units(p, r)
 			i += size
 		}
 		run = i
 	}
-	write.put(out, body[run:])
+	write.put(out, s[run:])
 }

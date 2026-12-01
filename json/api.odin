@@ -23,6 +23,7 @@ Reads :: tape.Reads
 Fact :: tape.Fact
 Fact_Kind :: tape.Fact_Kind
 Facts :: tape.Facts
+facts_of :: tape.facts_of
 
 // What a read takes beside the text.
 Budget :: tape.Budget

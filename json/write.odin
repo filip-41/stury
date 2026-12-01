@@ -368,7 +368,7 @@ put_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: 
 				// A bare key's `\u` escapes cannot spell a pair past the BMP, so under `ascii` it is quoted.
 				if head == 0 && l.ascii && t.spelling & tape.SPELLING_ASCII == 0 && has_astral(span) {
 					write.put_byte(out, '"')
-					put_ascii_text(out, span)
+					put_ascii_span(out, span, true)
 					write.put_byte(out, '"')
 					return true
 				}
@@ -397,7 +397,7 @@ put_text :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at: 
 @(private)
 put_span :: #force_inline proc(out: ^write.Out, l: ^Layout, span: []u8, spelling: u16) {
 	if l.ascii && spelling & tape.SPELLING_ASCII == 0 {
-		put_ascii_text(out, span)
+		put_ascii_span(out, span, true)
 	} else {
 		write.put(out, span)
 	}
@@ -451,47 +451,6 @@ put_colon :: #force_inline proc(out: ^write.Out, $PRETTY: bool) {
 @(private)
 bracket_of :: #force_inline proc "contextless" (kind: tape.Kind) -> u8 {
 	return '[' | u8(kind == .Object) << 5
-}
-
-// Writes `s`, a string of a JSON or JSON5 text with its quotes, with each character past ASCII as a `\u` escape and
-// every other byte, escapes included, as it is. `s` is well formed UTF-8.
-@(private)
-put_ascii_text :: proc(out: ^write.Out, s: []u8) #no_bounds_check {
-	run, i := 0, 0
-	for i < len(s) && out.err == nil {
-		for i + 8 <= len(s) && u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:])))) & ASCII_BYTES == 0 {
-			i += 8
-		}
-		if i >= len(s) {
-			break
-		}
-		if s[i] < 0x80 {
-			i += 1
-			continue
-		}
-		end, back := i, 0
-		for end - back > run && s[end - back - 1] == '\\' {
-			back += 1
-		}
-		if back & 1 == 1 {
-			end -= 1
-			if is_line_separator(s[i:]) {
-				i += 3
-			}
-		}
-		write.put(out, s[run:end])
-		for i < len(s) && s[i] >= 0x80 {
-			p := write.room(out, 12)
-			if p == nil {
-				return
-			}
-			r, size := utf8.decode_rune(s[i:])
-			out.cursor += rune_units(p, r)
-			i += size
-		}
-		run = i
-	}
-	write.put(out, s[run:])
 }
 
 // Whether `s` holds a character past the BMP, which UTF-8 leads with a byte from 0xF0.
@@ -735,7 +694,7 @@ inline_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, $T: Spec, $
 @(private)
 put_body :: proc(out: ^write.Out, l: ^Layout, body: []u8) {
 	if l.ascii {
-		put_ascii_comment(out, body)
+		put_ascii_span(out, body, false)
 	} else {
 		write.put(out, body)
 	}

@@ -32,6 +32,10 @@ PLACE_VALUE :: u8(4) // past a key's colon, which a comment followed
 PLACE_MEMBER :: u8(5) // past a comma, which a comment followed
 @(private)
 PLACE_TAIL :: u8(6) // past the root value, whose foot only the last window judges
+@(private)
+PLACE_KEY :: u8(7) // before an object key, past a held comment run
+@(private)
+PLACE_AFTER_WS :: u8(8) // past a value and its held comment run (without a comma)
 
 // What JSON's walk keeps from one piece to the next.
 @(private)
@@ -450,39 +454,35 @@ piece_keep_rooms :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
 @(private)
 enter_place :: #force_no_inline proc "contextless" (place: u8, p, end: [^]u8, d: u64, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	ind := indent_start(w)
+	switch place {
+	case PLACE_OPEN:     return enter_state(PLACE_OPEN, p, end, d, ind, w, s0, s1, s2, on)
+	case PLACE_COLON:    return enter_state(PLACE_COLON, p, end, d, ind, w, s0, s1, s2, on)
+	case PLACE_VALUE:    return enter_state(PLACE_VALUE, p, end, d, ind, w, s0, s1, s2, on)
+	case PLACE_KEY:      return enter_state(PLACE_KEY, p, end, d, ind, w, s0, s1, s2, on)
+	case PLACE_MEMBER:   return enter_state(PLACE_MEMBER, p, end, d, ind, w, s0, s1, s2, on)
+	case PLACE_AFTER_WS: return enter_state(PLACE_AFTER_WS, p, end, d, ind, w, s0, s1, s2, on)
+	}
+	return enter_state(PLACE_AFTER, p, end, d, ind, w, s0, s1, s2, on)
+}
+
+@(private = "file")
+enter_state :: #force_inline proc "contextless" ($P: u8, p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	dispatch :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk(S, H, LAX, C), s0, s1, s2, m: u64) -> hook.Walk_Result {
+		when P == PLACE_OPEN { return st_open(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else when P == PLACE_COLON { return st_colon(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else when P == PLACE_VALUE { return st_value(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else when P == PLACE_KEY { return st_key(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else when P == PLACE_MEMBER { return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else when P == PLACE_AFTER_WS { return st_after_ws(p, end, d, ind, w, s0, s1, s2, m, on) }
+		else { return st_after(p, end, d, ind, w, s0, s1, s2, m, on) }
+	}
 	when .Address in ODIN_SANITIZER_FLAGS {
-		fn: State_Entry
-		switch place {
-		case PLACE_OPEN:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_open(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case PLACE_COLON:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_colon(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case PLACE_VALUE:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case PLACE_MEMBER:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
-		case:
-			fn = proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-				return st_after(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
-			}
+		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+			return dispatch(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m)
 		}
-		return call_state(fn, p, end, d, ind, w, s0, s1, s2, GAP_OFF)
+		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, GAP_OFF)
 	} else {
-		switch place {
-		case PLACE_OPEN:   return st_open(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		case PLACE_COLON:  return st_colon(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		case PLACE_VALUE:  return st_value(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		case PLACE_MEMBER: return st_member_ws(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
-		}
-		return st_after(p, end, d, ind, w, s0, s1, s2, GAP_OFF, on)
+		return dispatch(p, end, d, ind, w, s0, s1, s2, GAP_OFF)
 	}
 }
 

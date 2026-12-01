@@ -170,7 +170,7 @@ value_of :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Duplicates
 		return nil, .No_Arm
 	case .Number:
 		n, _ := tape.node_number(doc, at)
-		text := typed_text_at(doc, at, allocator)
+		text := strings.clone(scalar_text(doc, at), allocator)
 		switch n.kind {
 		case .Int:
 			// `-0` is the integer 0, and a float keeps its sign.
@@ -225,16 +225,7 @@ value_of :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Duplicates
 		}
 		return table, .None
 	}
-	return typed_text_at(doc, at, allocator), .None
-}
-
-// The text of scalar node `at` of `doc`, decoded.
-@(private = "file")
-typed_text_at :: proc(doc: ^tape.Document, at: tape.Node_Index, allocator: runtime.Allocator) -> string {
-	buf := make([]u8, max(tape.text_room(doc, at), 64), allocator)
-	defer delete(buf, allocator)
-	s, _ := tape.node_text(doc, at, buf)
-	return strings.clone(s, allocator)
+	return strings.clone(scalar_text(doc, at), allocator), .None
 }
 
 // Expects `e` to be a typed refusal `want` at byte `at`.

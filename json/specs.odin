@@ -285,38 +285,58 @@ run_stray :: #force_inline proc "contextless" ($S: Spec, run: u8) -> Detail {
 	return .None
 }
 
-// Reads the run of comments at `p` up to the next token and emits each as `Comment`, or as `Comment_Foot` when the token
-// is the byte `close`, 0 for none. Returns the token's byte, or `done` with the result the state returns. `run` names
-// the state for a run the window's end cuts short.
+// Reads a run of comments up to the next token and emits each with its role. In `RUN_AFTER`, reads from `w.resume`
+// after the value ending at `p`, crossing one comma unless `crossed` is set; otherwise reads from `p`. Returns the
+// token's byte and whether a comma lies before it, or `done` with the result the state returns.
 @(private)
-comments_before :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, end: [^]u8, close: u8, $run: u8) -> (q: [^]u8, done: bool, result: hook.Walk_Result) {
+comments_read :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, end: [^]u8, close: u8, crossed: bool, $run: u8) -> (q: [^]u8, comma, done: bool, result: hook.Walk_Result) {
 	w.gap_lo = GAP_UNLEARNABLE
+	more: bool
 	kind: tape.Fault_Kind
-	q, _, kind = comment_run(p, end, false, S)
+	q, more, kind = comment_run(w.resume when run == RUN_AFTER else p, end, !crossed when run == RUN_AFTER else false, S)
 	if kind != .None {
 		kind = piece_short(w, q, end, kind)
 		when LAX {
 			if kind == .Truncated && piece_more(w) {
-				return q, true, piece_hold_run(w, hs^, p, run, end, on)
+				return q, false, true, piece_hold_run(w, hs^, p, run, end, on)
 			}
 		}
-		return q, true, fault(w, hs^, q, kind, run_stray(S, run) if kind == .Bad_Char && q[0] == '/' else .None)
+		detail := Detail.None
+		when run != RUN_AFTER {
+			if kind == .Bad_Char && q[0] == '/' {
+				detail = run_stray(S, run)
+			}
+		}
+		return q, false, true, fault(w, hs^, q, kind, detail)
 	}
 	// The token past the run decides its comments' roles, and a window more bytes may follow has none past it: neither
 	// a byte at the window's end, nor a character it cuts, which may be white space.
 	when LAX {
 		if (q >= end || piece_short(w, q, end, .Bad_Char) == .Truncated) && piece_more(w) {
-			return q, true, piece_hold_run(w, hs^, p, run, end, on)
+			return q, false, true, piece_hold_run(w, hs^, p, run, end, on)
 		}
 	}
+	comma = crossed || more
 	when H != hook.No_Hooks {
-		foot := close != 0 && q < end && q[0] == close
-		r, stop := emit_comments(w, on, hs, p, q, false, .Comment_Foot if foot else .Comment)
+		when run == RUN_AFTER {
+			rest := tape.Role.Comment if comma && q < end && q[0] != close else .Comment_Foot
+		} else {
+			rest := tape.Role.Comment_Foot if close != 0 && q < end && q[0] == close else .Comment
+		}
+		r, stop := emit_comments(w, on, hs, p, q, run == RUN_AFTER, rest)
 		if stop {
-			return q, true, stopped(w, hs^, r)
+			return q, false, true, stopped(w, hs^, r)
 		}
 	}
-	return q, false, 0
+	return
+}
+
+// Reads the run of comments at `p` up to the next token and emits each as `Comment`, or as `Comment_Foot` when the token
+// is the byte `close`, 0 for none.
+@(private)
+comments_before :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, end: [^]u8, close: u8, $run: u8) -> (q: [^]u8, done: bool, result: hook.Walk_Result) {
+	q, _, done, result = comments_read(w, on, hs, p, end, close, false, run)
+	return
 }
 
 // The state at a comment where a value must start. Each comment of the run is a `Comment`, or the array's
@@ -359,7 +379,7 @@ st_comments_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 @(private, cold, enable_target_feature = STATE_FEATURES)
 st_comments_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, comma, done, result := comments_after(w, on, &hs, p, end, d, false)
+	q, comma, done, result := comments_read(w, on, &hs, p, end, ']' | u8(d & 1) << 5, false, RUN_AFTER)
 	if done {
 		return result
 	}
@@ -373,45 +393,9 @@ st_comments_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 @(private, cold, enable_target_feature = STATE_FEATURES)
 st_comments_member :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, _, done, result := comments_after(w, on, &hs, p, end, d, true)
+	q, _, done, result := comments_read(w, on, &hs, p, end, ']' | u8(d & 1) << 5, true, RUN_AFTER)
 	if done {
 		return result
 	}
 	return #must_tail st_member_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
-}
-
-// Reads the run of comments after the value ending at `p` from `w.resume` to the next token, crossing one comma unless
-// one lies before the run, `crossed`. A comment on the value's line is its inline comment. Past that line a comment is
-// the next member's when a comma and a member follow, else the container's foot. Returns the token's byte and whether a
-// comma lies before it, or `done` with the result the state returns.
-@(private)
-comments_after :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, end: [^]u8, d: u64, crossed: bool) -> (q: [^]u8, comma, done: bool, result: hook.Walk_Result) {
-	w.gap_lo = GAP_UNLEARNABLE
-	more: bool
-	kind: tape.Fault_Kind
-	q, more, kind = comment_run(w.resume, end, !crossed, S)
-	if kind != .None {
-		kind = piece_short(w, q, end, kind)
-		when LAX {
-			if kind == .Truncated && piece_more(w) {
-				return q, false, true, piece_hold_run(w, hs^, p, RUN_AFTER, end, on)
-			}
-		}
-		return q, false, true, fault(w, hs^, q, kind)
-	}
-	when LAX {
-		if (q >= end || piece_short(w, q, end, .Bad_Char) == .Truncated) && piece_more(w) {
-			return q, false, true, piece_hold_run(w, hs^, p, RUN_AFTER, end, on)
-		}
-	}
-	comma = crossed || more
-	when H != hook.No_Hooks {
-		close := ']' | u8(d & 1) << 5
-		rest := tape.Role.Comment if comma && q < end && q[0] != close else .Comment_Foot
-		r, stop := emit_comments(w, on, hs, p, q, true, rest)
-		if stop {
-			return q, false, true, stopped(w, hs^, r)
-		}
-	}
-	return
 }

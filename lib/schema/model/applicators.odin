@@ -344,7 +344,7 @@ run_judged_on_value :: proc(j: ^Judged, v: rules.Value, dups: tape.Duplicates, b
 	tt: write.Token_Tape
 	if write.token_tape_start(&tt, false, 0, scratch) != nil { oom^ = true; return false }
 	defer write.token_tape_drop(&tt)
-	if eerr := emit_rules_value_tokens(&tt, v, scratch); eerr != nil {
+	if eerr := emit_rules_value_tokens(&tt, write.token_tape_take, v, scratch); eerr != nil {
 		if me, is_me := eerr.(Model_Error); is_me { return record_failure(sink, first, oom, allocator, me.kind, 0, prefix_steps, "", me.want, silent, secret) }
 		oom^ = true; return false
 	}
@@ -396,36 +396,41 @@ run_check_plan :: proc(
 }
 
 @(private)
-emit_rules_value_tokens :: proc(tt: ^write.Token_Tape, v: rules.Value, scratch: runtime.Allocator) -> Error {
+emit_rules_value_tokens :: proc(
+	ctx: ^$W,
+	$take: proc(w: ^W, kind: write.Token_Kind, text: string) -> write.Error,
+	v: rules.Value,
+	scratch: runtime.Allocator,
+) -> Error {
 	Frame :: struct { kind: enum u8 { Val, Key, Close }, val: rules.Value, key: string }
 	stack := make([dynamic]Frame, 0, 16, scratch) or_return; defer delete(stack)
 	append(&stack, Frame{kind = .Val, val = v}) or_return
-	take :: #force_inline proc(tt: ^write.Token_Tape, k: write.Token_Kind, t: string) -> Error { werr := write.token_tape_take(tt, k, t); return werr if werr != nil else nil }
+	emit :: #force_inline proc(ctx: ^W, k: write.Token_Kind, t: string) -> Error { werr := take(ctx, k, t); return werr if werr != nil else nil }
 	buf: [128]u8 = ---
 	for len(stack) > 0 {
 		f := pop(&stack)
 		switch f.kind {
-		case .Key:   take(tt, .Key, f.key) or_return; continue
-		case .Close: take(tt, .Close, "") or_return; continue
+		case .Key:   emit(ctx, .Key, f.key) or_return; continue
+		case .Close: emit(ctx, .Close, "") or_return; continue
 		case .Val:
 		}
 		switch x in f.val {
-		case rules.Null, nil: take(tt, .Null, "") or_return
-		case bool:            take(tt, .True if x else .False, "") or_return
+		case rules.Null, nil: emit(ctx, .Null, "") or_return
+		case bool:            emit(ctx, .True if x else .False, "") or_return
 		case i64, u64, f64, rules.Number_Text:
 			if fv, is_f64 := x.(f64); is_f64 && (math.is_nan(fv) || math.is_inf(fv, 0)) { return Model_Error{kind = .Non_Finite} }
 			s, owned, ok := rules.value_number_text(f.val, buf[:], scratch); defer if owned { delete(s, scratch) }
 			if !ok { return Model_Error{kind = .Non_Finite} }
-			take(tt, .Number, s) or_return
-		case string: take(tt, .String, x) or_return
+			emit(ctx, .Number, s) or_return
+		case string: emit(ctx, .String, x) or_return
 		case []rules.Value:
-			take(tt, .Array, "") or_return; append(&stack, Frame{kind = .Close}) or_return
+			emit(ctx, .Array, "") or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i]}) or_return }
 		case []rules.Member_Value:
-			take(tt, .Object, "") or_return; append(&stack, Frame{kind = .Close}) or_return
+			emit(ctx, .Object, "") or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i].value}, Frame{kind = .Key, key = x[i].key}) or_return }
 		case rules.Node_Ref:
-			if x.doc == nil || int(x.node) >= len(x.doc.nodes) { take(tt, .Null, "") or_return } else if werr := write.tokens_of(x.doc, x.node, tt, write.token_tape_take, scratch); werr != nil { return werr }
+			if x.doc == nil || int(x.node) >= len(x.doc.nodes) { emit(ctx, .Null, "") or_return } else if werr := write.tokens_of(x.doc, x.node, ctx, take, scratch); werr != nil { return werr }
 		}
 	}
 	return nil

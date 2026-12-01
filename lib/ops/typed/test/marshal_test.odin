@@ -600,12 +600,20 @@ typed_direct_marshal_and_regressions :: proc(t: ^testing.T) {
 	mref, merr := run_mock_direct(&w5, &enum_map, map[Long_Enum]string, "json", nil, .None, true, context.temp_allocator)
 	testing.expect(t, mref == .None && merr == nil && w5.out.err == .EOF)
 
-	// 6. `mem.nil_allocator()` and zero `runtime.Allocator{}` under `SORT_KEYS` return `.Out_Of_Memory` cleanly.
+	// 6. `mem.nil_allocator()` and zero `runtime.Allocator{}` under `SORT_KEYS` return `.Out_Of_Memory` cleanly
+	// when sorting spills to heap allocation (e.g. non-flat map entries).
+	sort_map := make(map[string]f64, 4, context.allocator)
+	defer delete(sort_map)
+	sort_map["b"] = 2.0
+	sort_map["a"] = 1.0
+	mplan, mperr := typed.plan_make(map[string]f64, "json", {}, context.allocator)
+	testing.expect(t, mperr == nil)
+	defer typed.plan_destroy(&mplan)
 	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
 		w6: Mock_Out
 		testing.expect(t, write.out_start(&w6.out, context.allocator, {}, 0) == nil)
 		defer write.out_drop(&w6.out)
-		_, aerr := run_mock_direct(&w6, &v, Pair, "json", &plan, .Text, false, bad_alloc)
+		_, aerr := run_mock_direct(&w6, &sort_map, map[string]f64, "json", &mplan, .Text, false, bad_alloc)
 		a, ok := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, ok && a == .Out_Of_Memory, "nil/zero alloc sort: %v", aerr)
 	}

@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem"
 
 // The bytes after each block that a `Guarded` allocator fills, and checks when the block ends or is checked.
+@(private = "file")
 GUARD_BYTES :: 32
 
 // An allocator over `backing` that detects a write past the end of a block: each block has `GUARD_BYTES` more after it,
