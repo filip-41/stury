@@ -413,7 +413,7 @@ resume_try :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		return
 	}
 	caught, s := error_value(m)
-	r.n, r.input, r.path, r.env, r.k, r.track = n.b, caught, query.ABSENT, f.env, f.k, false
+	r.n, r.input, r.path, r.env, r.k, r.track = n.b, caught, not_path_marker(m, caught) if f.track else query.ABSENT, f.env, f.k, f.track
 	f.env = nil
 	drop_frame(m, f)
 	pop_frame(m)
@@ -437,7 +437,7 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		t := truthy(l)
 		query.release(h, l)
 		if n.kind == .And && !t || n.kind == .Or && t {
-			give_value(m, r, f, query.bool_value(t))
+			give_or_keep_path(m, r, f, query.bool_value(t))
 			return
 		}
 		g, s := push(m, Input_Frame, .Truth, f.k)
@@ -445,7 +445,7 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 			r.sig, r.mode = .Fail, .Ret
 			return
 		}
-		g.track, g.path = f.track, query.retain(f.path)
+		g.track, g.path, g.input = f.track, query.retain(f.path), query.retain(f.input)
 		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.b, query.retain(f.input), query.ABSENT, env_retain(f.env), g, false, .Eval
 		return
 	}
@@ -454,7 +454,17 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
-	give_value(m, r, f, v)
+	give_or_keep_path(m, r, f, v)
+}
+
+@(private)
+give_or_keep_path :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame, v: query.Value) {
+	if f.track && is_path(f.path) && identical(v, f.input) {
+		r.vpath = query.retain(f.path)
+	} else {
+		r.vpath = not_path_marker(m, v, f.path) if f.track else query.ABSENT
+	}
+	r.v, r.k, r.mode = v, f.k, .Emit
 }
 
 @(private)

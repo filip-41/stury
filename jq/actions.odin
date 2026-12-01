@@ -255,7 +255,7 @@ field :: proc(p: ^Parser, target: ^Node, name: string, name_at: Loc, opt: bool, 
 
 @(private = "file")
 binop :: proc(p: ^Parser, op: Op, a, b: ^Node, at: Loc) -> ^Node {
-	if is_literal(a) && is_literal(b) {
+	if is_literal(a) && is_literal(b) && can_fold_binop(op, a.value, b.value) {
 		h := &p.unit.heap
 		if v, s := binary_value(h, op, a.value, b.value); s == .Ok {
 			return literal(p, frozen(p, v, at), at)
@@ -263,6 +263,21 @@ binop :: proc(p: ^Parser, op: Op, a, b: ^Node, at: Loc) -> ^Node {
 		query.clear_error(h)
 	}
 	return mk(p, Node{kind = .Binary, op = op, a = a, b = b, loc = at})
+}
+
+@(private = "file")
+can_fold_binop :: proc(op: Op, a, b: query.Value) -> bool {
+	ta, tb := query.type_of(a), query.type_of(b)
+	if ta == .Array || ta == .Object || tb == .Array || tb == .Object {
+		return false
+	}
+	if op == .Add && ta == .String && tb == .String {
+		return len(query.text_of(a)) + len(query.text_of(b)) <= 256
+	}
+	if op == .Mul && (ta == .String || tb == .String) {
+		return false
+	}
+	return true
 }
 
 @(private = "file")

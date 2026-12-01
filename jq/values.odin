@@ -71,6 +71,12 @@ v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 		if negative {
 			return query.num_neg(m.h, x)
 		}
+		if x.kind != .Int && x.kind != .Big {
+			f := query.as_f64(x)
+			if f == 0 && math.sign_bit(f) {
+				return query.double_value(0.0), .Ok
+			}
+		}
 		return query.retain(x), .Ok
 	case .String:
 		return query.int_value(i64(query.codepoint_count_of(x))), .Ok
@@ -115,8 +121,193 @@ v_has :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> 
 
 @(private)
 v_contains :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
+	ta, tb := query.type_of(x), query.type_of(args[0])
+	if (ta == .True && tb == .False) || (ta == .False && tb == .True) {
+		return query.NULL, query.fail(m.h, .Types, .Contains, x, args[0])
+	}
+	if ta == .Array && tb == .Array {
+		na, nb := query.length_of(m.h, x), query.length_of(m.h, args[0])
+		if na >= 64 && nb >= 64 {
+			ok := contains_large_arrays(m, x, args[0]) or_return
+			return query.bool_value(ok), .Ok
+		}
+	}
 	ok := query.contains(m.h, x, args[0]) or_return
 	return query.bool_value(ok), .Ok
+}
+
+@(private = "file")
+contains_large_arrays :: proc(m: ^Machine, a_val, b_val: query.Value) -> (ok: bool, status: query.Status) {
+	h := m.h
+	a := query.built(h, a_val) or_return
+	defer query.release(h, a)
+	b := query.built(h, b_val) or_return
+	defer query.release(h, b)
+	xs, ys := query.items_of(a), query.items_of(b)
+	if len(ys) == 0 {
+		return true, .Ok
+	}
+	if len(xs) == 0 {
+		return false, .Ok
+	}
+	alloc := h.allocator
+	has_null, has_false, has_true, has_big_num, has_str := false, false, false, false, false
+	dbl_set := make(map[u64]struct{}, 0, alloc)
+	defer delete(dbl_set)
+	big_int_set := make(map[i64]struct{}, 0, alloc)
+	defer delete(big_int_set)
+	str_set := make(map[string]struct{}, 0, alloc)
+	defer delete(str_set)
+	str_items := make([dynamic]string, 0, 0, alloc)
+	defer delete(str_items)
+	other_items := make([dynamic]query.Value, 0, 0, alloc)
+	defer delete(other_items)
+
+	canon_f64 :: #force_inline proc "contextless" (f: f64) -> u64 {
+		return 0 if f == 0 else transmute(u64)f
+	}
+
+	for el in xs {
+		switch query.type_of(el) {
+		case .Absent, .Null:
+			has_null = true
+		case .False:
+			has_false = true
+		case .True:
+			has_true = true
+		case .Number:
+			if el.kind == .Int {
+				if el.i >= -(1 << 53) && el.i <= (1 << 53) {
+					dbl_set[canon_f64(f64(el.i))] = {}
+				} else {
+					big_int_set[el.i] = {}
+					has_big_num = true
+				}
+			} else if el.kind == .Double {
+				if !math.is_nan(el.f) {
+					dbl_set[canon_f64(el.f)] = {}
+				}
+			} else if el.kind == .Big {
+				has_big_num = true
+				append(&other_items, el)
+			} else {
+				if i, ok_i := query.as_i64(el); ok_i && i >= -(1 << 53) && i <= (1 << 53) {
+					dbl_set[canon_f64(f64(i))] = {}
+				} else if ok_i {
+					big_int_set[i] = {}
+					has_big_num = true
+				} else {
+					f := query.as_f64(el)
+					if !math.is_nan(f) {
+						dbl_set[canon_f64(f)] = {}
+					}
+					has_big_num = true
+					append(&other_items, el)
+				}
+			}
+		case .String:
+			s := query.text_of(el)
+			str_set[s] = {}
+			append(&str_items, s)
+			has_str = true
+		case .Bytes, .Array, .Object:
+			append(&other_items, el)
+		}
+	}
+
+	for y in ys {
+		if !step_tick(m) {
+			return false, .Error
+		}
+		yt := query.type_of(y)
+		switch yt {
+		case .Absent, .Null:
+			if !has_null {
+				return false, .Ok
+			}
+		case .False:
+			if !has_false {
+				return false, .Ok
+			}
+		case .True:
+			if !has_true {
+				return false, .Ok
+			}
+		case .Number:
+			if y.kind == .Int && (y.i < -(1 << 53) || y.i > (1 << 53)) {
+				if y.i in big_int_set {
+					continue
+				}
+				if !has_big_num {
+					return false, .Ok
+				}
+			} else if y.kind == .Int {
+				if canon_f64(f64(y.i)) in dbl_set {
+					continue
+				}
+				if !has_big_num {
+					return false, .Ok
+				}
+			} else if y.kind == .Double {
+				if math.is_nan(y.f) {
+					return false, .Ok
+				}
+				if canon_f64(y.f) in dbl_set {
+					continue
+				}
+				if !has_big_num {
+					return false, .Ok
+				}
+			}
+			// Fallback for .Big / large .Node numbers.
+			matched := false
+			for ax in xs {
+				if query.type_of(ax) == .Number {
+					c := query.contains(h, ax, y) or_return
+					if c {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				return false, .Ok
+			}
+		case .String:
+			if !has_str {
+				return false, .Ok
+			}
+			sy := query.text_of(y)
+			if sy in str_set {
+				continue
+			}
+			matched := false
+			for sx in str_items {
+				if strings.contains(sx, sy) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, .Ok
+			}
+		case .Bytes, .Array, .Object:
+			matched := false
+			for ax in other_items {
+				if query.type_of(ax) == yt {
+					c := query.contains(h, ax, y) or_return
+					if c {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				return false, .Ok
+			}
+		}
+	}
+	return true, .Ok
 }
 
 @(private)
@@ -141,7 +332,7 @@ v_format :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 v_tonumber :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	#partial switch query.type_of(x) {
 	case .Number:
-		return query.number_of(m.h, x)
+		return query.retain(x), .Ok
 	case .String:
 		s := query.text_of(x)
 		if number_text(s) || named_number(s) {
@@ -352,13 +543,212 @@ v_by :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (
 				return fast_res, fast_status
 			}
 		}
+		if query.length_of(h, x) >= 2 && keys_have_nan(h, keys) {
+			return runs_by_with_nan(h, x, keys, .Group, move = b.takes_input)
+		}
 		return query.runs_by(h, x, keys, .Group, move = b.takes_input)
 	case "_unique_by_impl", "unique":
+		ksrc := keys if len(args) > 0 else x
+		if query.length_of(h, x) >= 2 && keys_have_nan(h, ksrc) {
+			return runs_by_with_nan(h, x, keys, .First, move = b.takes_input)
+		}
 		return query.runs_by(h, x, keys, .First, move = b.takes_input)
 	case "_min_by_impl", "min":
 		return query.extreme_by(h, x, keys, false)
 	}
 	return query.extreme_by(h, x, keys, true)
+}
+
+@(private = "file")
+keys_have_nan :: proc(h: ^query.Heap, ks: query.Value) -> bool #no_bounds_check {
+	if ks.kind != .Array {
+		return value_has_nan(h, ks)
+	}
+	for item in query.items_of(ks) {
+		k := item
+		if k.kind == .Array {
+			ki := query.items_of(k)
+			if len(ki) == 1 {
+				k = ki[0]
+			}
+		}
+		switch k.kind {
+		case .Double:
+			if math.is_nan(k.f) {
+				return true
+			}
+		case .Int, .Big, .String, .Bytes, .False, .True, .Null, .Absent:
+			continue
+		case .Array, .Object, .Node, .Overlay:
+			if value_has_nan(h, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+value_has_nan :: proc(h: ^query.Heap, root: query.Value) -> bool {
+	if root.kind == .Double {
+		return math.is_nan(root.f)
+	}
+	t := query.type_of(root)
+	if t == .Number {
+		return math.is_nan(query.as_f64(root))
+	}
+	if t != .Array && t != .Object {
+		return false
+	}
+	limit := query.depth_limit(h)
+	stack := make([dynamic]query.Value, 0, 16, h.allocator)
+	defer {
+		for v in stack {
+			query.release(h, v)
+		}
+		delete(stack)
+	}
+	append(&stack, query.retain(root))
+	for len(stack) > 0 {
+		v := pop(&stack)
+		vt := query.type_of(v)
+		if vt == .Number {
+			is_n := math.is_nan(query.as_f64(v))
+			query.release(h, v)
+			if is_n {
+				return true
+			}
+			continue
+		}
+		if (vt != .Array && vt != .Object) || len(stack) >= limit {
+			query.release(h, v)
+			continue
+		}
+		if v.kind == .Array {
+			for el in query.items_of(v) {
+				switch el.kind {
+				case .Double:
+					if math.is_nan(el.f) {
+						query.release(h, v)
+						return true
+					}
+				case .Int, .Big, .String, .Bytes, .False, .True, .Null, .Absent:
+				case .Array, .Object, .Node, .Overlay:
+					append(&stack, query.retain(el))
+				}
+			}
+		} else if v.kind == .Object {
+			for e in query.entries_of(v) {
+				switch e.value.kind {
+				case .Double:
+					if math.is_nan(e.value.f) {
+						query.release(h, v)
+						return true
+					}
+				case .Int, .Big, .String, .Bytes, .False, .True, .Null, .Absent:
+				case .Array, .Object, .Node, .Overlay:
+					append(&stack, query.retain(e.value))
+				}
+			}
+		} else {
+			c, cs := query.cursor_open(h, v)
+			if cs == .Ok {
+				for {
+					ck, cv, more, ns := query.cursor_next(h, &c)
+					if ns != .Ok || !more {
+						break
+					}
+					query.release(h, ck)
+					append(&stack, cv)
+				}
+				query.cursor_close(&c)
+			} else {
+				query.clear_error(h)
+			}
+		}
+		query.release(h, v)
+	}
+	return false
+}
+
+@(private = "file")
+runs_by_with_nan :: proc(h: ^query.Heap, x, keys: query.Value, pick: query.Run_Pick, move: bool) -> (res: query.Value, status: query.Status) {
+	xs: query.Value
+	if move && x.kind == .Array {
+		xs = x
+	} else {
+		xs, status = query.built(h, x)
+		if move {
+			query.release(h, x)
+		}
+		if status != .Ok {
+			return query.NULL, status
+		}
+	}
+	defer query.release(h, xs)
+	ks: query.Value
+	if keys.kind == .Absent {
+		ks = query.retain(xs)
+	} else {
+		ks = query.built(h, keys) or_return
+	}
+	defer query.release(h, ks)
+	items := query.items_of(xs)
+	kitems := query.items_of(ks)
+	n := len(items)
+	if n == 0 {
+		return query.make_array(h, 0)
+	}
+	idx_arr := query.make_array(h, n) or_return
+	for i in 0 ..< n {
+		if s := query.append_owned(h, &idx_arr, query.int_value(i64(i))); s != .Ok {
+			query.release(h, idx_arr)
+			return query.NULL, s
+		}
+	}
+	sorted_idx := query.sort_by(h, idx_arr, ks, move = true) or_return
+	defer query.release(h, sorted_idx)
+	sitems := query.items_of(sorted_idx)
+	out := query.make_array(h, 0) or_return
+	defer if status != .Ok {
+		query.release(h, out)
+	}
+	if pick == .Group {
+		for at := 0; at < n; {
+			end := at + 1
+			for end < n {
+				prev_k := kitems[int(sitems[end - 1].i)]
+				cur_k := kitems[int(sitems[end].i)]
+				eq := jq_equal(h, prev_k, cur_k) or_return
+				if !eq {
+					break
+				}
+				end += 1
+			}
+			run := query.make_array(h, end - at) or_return
+			for k in at ..< end {
+				if s := query.append_owned(h, &run, query.retain(items[int(sitems[k].i)])); s != .Ok {
+					query.release(h, run)
+					return query.NULL, s
+				}
+			}
+			query.append_owned(h, &out, run) or_return
+			at = end
+		}
+	} else {
+		for at := 0; at < n; at += 1 {
+			if at > 0 {
+				prev_k := kitems[int(sitems[at - 1].i)]
+				cur_k := kitems[int(sitems[at].i)]
+				eq := jq_equal(h, prev_k, cur_k) or_return
+				if eq {
+					continue
+				}
+			}
+			query.append_owned(h, &out, query.retain(items[int(sitems[at].i)])) or_return
+		}
+	}
+	return out, .Ok
 }
 
 @(private = "file")
@@ -574,12 +964,12 @@ v_flatten :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 
 @(private)
 v_setpath :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (query.Value, query.Status) {
-	return query.set_path(m.h, x, args[0], query.retain(args[1]))
+	return jq_set_path(m.h, x, args[0], query.retain(args[1]))
 }
 
 @(private)
 v_delpaths :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (query.Value, query.Status) {
-	return query.del_paths(m.h, x, args[0])
+	return jq_del_paths(m.h, x, args[0])
 }
 
 @(private)
@@ -682,11 +1072,18 @@ v_frexp :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -
 	switch b.name {
 	case "frexp":
 		fr, e := math.frexp(a)
+		if a == 0 {
+			fr = a
+		}
 		v0, v1 = query.double_value(fr), query.int_value(i64(e))
 	case "modf":
 		ip, fr := math.modf(a)
-		if math.is_inf(a) {
+		if a == 0 {
+			ip, fr = a, a
+		} else if math.is_inf(a) {
 			ip, fr = a, math.copy_sign(0, a)
+		} else if ip == 0 {
+			ip = math.copy_sign(0, a)
 		}
 		v0, v1 = query.double_value(fr), query.double_value(ip)
 	case:

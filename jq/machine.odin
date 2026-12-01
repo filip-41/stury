@@ -29,8 +29,9 @@ Machine :: struct {
 	globals:  []query.Value,
 	hooks:    ^Hooks,
 	stack:    Stack,
-	brk:      ^Frame, // the label or limit a `.Break` unwinds to, nil for the run's own end
-	through:  ^Frame, // the try that an error raised downstream of its output passes
+	brk:        ^Frame, // the limit or isempty a `.Break` unwinds to, nil for the run's own end
+	through:    ^Frame, // the try that an error raised downstream of its output passes
+	next_label: int, // sequential label id per run, matching jq's `{"__jq": id}` break values
 	out:      Output,
 	out_data: rawptr,
 	halt:     Halt_State,
@@ -545,15 +546,46 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 			finish(m, r, .Fail)
 			return
 		}
-		env_slots(e)[0].value = query.int_value(i64(uintptr(f)))
+		id := m.next_label
+		m.next_label += 1
+		f.i = id
+		env_slots(e)[0].value = query.int_value(i64(id))
 		env_release(m, r.env)
 		r.env = e
 		r.n = n.a
 	case .Break:
 		e := env_up(r.env, n.ref.hops)
-		m.brk = (^Frame)(uintptr(env_slots(e)[n.ref.slot].value.i))
-		finish(m, r, .Break)
+		id := env_slots(e)[n.ref.slot].value.i
+		obj, s := query.make_object(h, 1)
+		if s == .Ok {
+			s = query.object_put_fresh(h, &obj, query.text_borrowed("__jq"), query.int_value(id))
+		}
+		if s != .Ok {
+			query.release(h, obj)
+			finish(m, r, .Fail)
+			return
+		}
+		_ = query.fail(h, .Raised, .None, obj)
+		query.release(h, obj)
+		finish(m, r, .Fail)
 	case .Bind:
+		if .Native in n.a.flags && len(n.patterns) == 1 && n.patterns[0].kind == .Var {
+			x, found, s := eval_native(m, n.a, query.retain(r.input), r.env)
+			if s != .Ok || !found {
+				finish(m, r, fail_status(s))
+				return
+			}
+			e, es := new_env(m, r.env, int(n.slots), false)
+			if es != .Ok {
+				query.release(h, x)
+				finish(m, r, .Fail)
+				return
+			}
+			env_set(m, e, n.patterns[0].slot, x)
+			env_release(m, r.env)
+			r.env, r.n = e, n.b
+			return
+		}
 		f := push_or_fail(m, r, Input_Frame, .Bind)
 		if f == nil {
 			return
@@ -568,9 +600,7 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 			return
 		}
 		f.n, f.env, f.input, f.path = n, env_retain(r.env), query.retain(r.input), query.retain(r.path)
-		query.release(h, r.path)
-		r.path = query.ABSENT
-		r.n, r.k, r.track = n.b, f, false
+		r.n, r.k = n.b, f
 	case .String, .Object:
 		eval_parts(m, r)
 	case .Format:
@@ -585,9 +615,10 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 @(private)
 value_out :: #force_inline proc(m: ^Machine, r: ^Regs, v: query.Value) {
 	if r.track {
-		if !identical(v, r.input) {
+		if !is_path(r.path) || !identical(v, r.input) {
+			np := not_path_marker(m, v, r.path)
 			query.release(m.h, r.path)
-			r.path = not_path_marker(m, v)
+			r.path = np
 		}
 	}
 	give(m, r, v)

@@ -23,12 +23,32 @@ v_time :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 		res, status = query.break_time(h, x, zones_of(m), true)
 	case "mktime":
 		res, status = query.make_time(h, x)
+		if status == .Ok {
+			// jq's mktime calls timegm on a C `struct tm` and refuses instants before 1900-01-01T00:00:00Z.
+			if query.as_f64(res) < -2208988800 {
+				query.release(h, res)
+				return query.NULL, raise_text(m, "invalid gmtime representation")
+			}
+		}
 	case "strftime":
-		res, status = query.format_time(h, x, args[0], {}, false)
+		// Use UTC zone (local = true with empty Zones -> UTC) so `%Z` renders "UTC" matching jq 1.8.2.
+		res, status = query.format_time(h, x, args[0], {}, true)
+		if status == .Error && h.err.op == .Time && h.err.time == .Datetime && query.type_of(x) == .Array {
+			query.clear_error(h)
+			res, status = query.format_time(h, x, args[0], {}, false)
+		}
 	case "strflocaltime":
 		res, status = query.format_time(h, x, args[0], zones_of(m), true)
 	case "strptime":
 		res, status = query.parse_time(h, x, args[0], zones_of(m))
+		if status == .Ok && res.kind == .Array {
+			items := query.items_of(res)
+			// When no date field was parsed, `query.parse_time` leaves sentinel wday=8, yday=367; match jq 1.8.2's [..., 6, -1].
+			if len(items) >= 8 && items[6].kind == .Int && items[6].i == 8 && items[7].kind == .Int && items[7].i == 367 {
+				items[6] = query.int_value(6)
+				items[7] = query.int_value(-1)
+			}
+		}
 	case "fromrfc3339":
 		res, status = query.rfc3339_seconds(h, x)
 	case:

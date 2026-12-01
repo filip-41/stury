@@ -285,6 +285,7 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 	switch b.op {
 	case .None:
 		inp := r.input
+		inp_num := b.fn == v_tonumber && query.type_of(inp) == .Number
 		if b.takes_input {
 			r.input = query.ABSENT
 		}
@@ -293,7 +294,11 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 			finish(m, r, .Fail)
 			return
 		}
-		value_out(m, r, v)
+		if inp_num {
+			give(m, r, v)
+		} else {
+			value_out(m, r, v)
+		}
 	case .Empty:
 		finish(m, r, .Go)
 	case .Select:
@@ -312,11 +317,14 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 		finish(m, r, .Fail)
 	case .Path, .Isempty:
 		if f := push_or_fail(m, r, Input_Frame, .Path if b.op == .Path else .Isempty); f != nil {
+			if b.op == .Path {
+				f.input = query.retain(r.input)
+			}
 			query.release(h, r.path)
 			r.path, r.n, r.k, r.track = query.ABSENT, n.args[0], f, b.op == .Path
 		}
 	case .Getpath:
-		v, s := query.get_path(h, r.input, vals[0])
+		v, s := jq_get_path(h, r.input, vals[0])
 		if s == .Ok && r.track {
 			if !is_path(r.path) {
 				s = raise_taken(h, path_error(m, "Invalid path expression with result ", r.path))
@@ -387,7 +395,7 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 		}
 		v, ok, s := next_input(m)
 		if s == .Ok && !ok {
-			s = raise_text(m, "No more inputs")
+			s = raise_text(m, "break")
 		}
 		if s != .Ok {
 			finish(m, r, .Fail)

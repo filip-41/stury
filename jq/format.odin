@@ -1,6 +1,9 @@
 package jq
 
 import "base:runtime"
+import "core:math"
+import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/query"
 
 // jq's `@name` formats and the texts of values.
@@ -118,7 +121,7 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 	case "uri":
 		return query.percent_encode(h, s, "-_.~")
 	case "urid":
-		x, ok := query.percent_decode(h, s, false) or_return
+		x, ok := decode_uri_utf8(h, s) or_return
 		if !ok {
 			return query.NULL, cannot_decode(m, t, "is not a valid uri encoding")
 		}
@@ -129,7 +132,14 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 		return query.encode_base(h, s, .Base32, true)
 	case "base64d", "base32d":
 		is_64 := name == "base64d"
-		x, fault := query.decode_base(h, s, .Base64 if is_64 else .Base32) or_return
+		in_s := s
+		if is_64 {
+			// Match jq 1.8.2: stop base64 decoding at the first `=` padding byte (so `"=a"` -> `""`).
+			if eq := strings.index_byte(in_s, '='); eq >= 0 {
+				in_s = in_s[:eq]
+			}
+		}
+		x, fault := query.decode_base(h, in_s, .Base64 if is_64 else .Base32) or_return
 		if fault != .None {
 			return query.NULL, cannot_decode(m, t, base_fault_text(fault, "base64" if is_64 else "base32"))
 		}
@@ -155,6 +165,53 @@ cannot_decode :: proc(m: ^Machine, t: query.Value, why: string) -> query.Status 
 	return raise_owned_text(m, string(out[:]))
 }
 
+@(private = "file")
+hex_nibble :: #force_inline proc "contextless" (c: u8) -> (u8, bool) {
+	switch c {
+	case '0' ..= '9': return c - '0', true
+	case 'a' ..= 'f': return c - 'a' + 10, true
+	case 'A' ..= 'F': return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// Percent-decodes `s` and rejects invalid UTF-8 byte sequences, matching jq 1.8.2's `@urid`.
+@(private = "file")
+decode_uri_utf8 :: proc(h: ^query.Heap, s: string) -> (res: query.Value, ok: bool, status: query.Status) {
+	out, aerr := make([dynamic]u8, 0, len(s), query.heap_allocator(h))
+	if aerr != nil {
+		return query.NULL, false, query.fail(h, .Memory, .None)
+	}
+	defer delete(out)
+	raw := transmute([]u8)s
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '%' {
+			if i + 2 >= len(raw) {
+				return query.NULL, false, .Ok
+			}
+			hi, hok := hex_nibble(raw[i + 1])
+			lo, lok := hex_nibble(raw[i + 2])
+			if !hok || !lok {
+				return query.NULL, false, .Ok
+			}
+			b = (hi << 4) | lo
+			i += 3
+		} else {
+			i += 1
+		}
+		if _, err := append(&out, b); err != nil {
+			return query.NULL, false, query.fail(h, .Memory, .None)
+		}
+	}
+	decoded := string(out[:])
+	if !utf8.valid_string(decoded) {
+		return query.NULL, false, .Ok
+	}
+	v := query.text_value(h, decoded) or_return
+	return v, true, .Ok
+}
+
 @(private)
 escape_html :: proc(h: ^query.Heap, s: string) -> (query.Value, query.Status) {
 	out, aerr := make([dynamic]u8, 0, len(s), query.heap_allocator(h))
@@ -170,6 +227,7 @@ escape_html :: proc(h: ^query.Heap, s: string) -> (query.Value, query.Status) {
 		case '&':  _, err = append(&out, "&amp;")
 		case '\'': _, err = append(&out, "&apos;")
 		case '"':  _, err = append(&out, "&quot;")
+		case 0:    _, err = append(&out, `\0`)
 		case:      _, err = append(&out, c)
 		}
 		if err != nil {
@@ -201,16 +259,19 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 		case .True:
 			append(&out, "true")
 		case .Number:
-			query.write_number(h, &out, x, jq_double) or_return
+			if !math.is_nan(query.as_f64(x)) {
+				query.write_number(h, &out, x, jq_double) or_return
+			}
 		case .String:
 			s := query.text_of(x)
 			if csv {
 				append(&out, '"')
 				for c in transmute([]u8)s {
-					if c == '"' {
-						append(&out, '"')
+					switch c {
+					case '"': append(&out, `""`)
+					case 0:   append(&out, `\0`)
+					case:     append(&out, c)
 					}
-					append(&out, c)
 				}
 				append(&out, '"')
 			} else {
@@ -266,10 +327,10 @@ format_shell :: proc(m: ^Machine, v: query.Value) -> (res: query.Value, status: 
 		case .String:
 			append(&out, '\'')
 			for c in transmute([]u8)query.text_of(x) {
-				if c == '\'' {
-					append(&out, `'\''`)
-				} else {
-					append(&out, c)
+				switch c {
+				case '\'': append(&out, `'\''`)
+				case 0:    append(&out, `\0`)
+				case:      append(&out, c)
 				}
 			}
 			append(&out, '\'')

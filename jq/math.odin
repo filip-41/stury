@@ -39,7 +39,7 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	switch b.name {
 	case "floor": r = math.floor(a)
 	case "ceil": r = math.ceil(a)
-	case "round": r = math.round(a)
+	case "round": r = a if a == 0 || math.is_nan(a) else math.copy_sign(math.round(a), a)
 	case "trunc": r = math.trunc(a)
 	case "rint", "nearbyint": r = round_even(a)
 	case "fabs": r = abs(a)
@@ -92,7 +92,12 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	case "nextafter", "nexttoward": r = math.nextafter(a, c)
 	case "remainder", "drem": r = math.remainder(a, c)
 	case "ldexp", "scalbln": r = math.ldexp(a, int_of(c))
-	case "scalb": r = query.math_scalb(a, c)
+	case "scalb":
+		if math.is_nan(a) || math.is_nan(c) {
+			r = math.nan_f64()
+		} else {
+			r = math.ldexp(a, int_of(c))
+		}
 	case "jn": r = query.bessel_jn(int_of(a), c)
 	case "yn": r = query.bessel_yn(int_of(a), c)
 	case "fma": r = query.math_fma(a, c, d)

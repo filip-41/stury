@@ -145,7 +145,11 @@ write_error :: proc(h: ^query.Heap, out: ^[dynamic]u8, e: ^query.Error) {
 		if e.kind == .Pattern && e.op == .Match {
 			append(out, "Regex failure: ")
 		}
-		append(out, e.detail)
+		if e.detail != "" {
+			append(out, e.detail)
+		} else if query.is_text(e.a) {
+			append(out, query.text_of(e.a))
+		}
 	case .Memory:
 		append(out, "Out of memory")
 	case .Budget:

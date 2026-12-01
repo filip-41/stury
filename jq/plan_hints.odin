@@ -236,20 +236,22 @@ collect_static_steps :: proc(n: ^Node, steps: ^[dynamic]tape.Step, mode: Static_
 	at := len(steps)
 	for cur := n; cur != nil && (.Opt not_in cur.flags); {
 		#partial switch cur.kind {
-		case .Identity: return true
+		case .Identity:
+			slice.reverse(steps[at:])
+			return true
 		case .Field:
-			inject_at(steps, at, tape.Name(cur.name))
+			append(steps, tape.Name(cur.name))
 			cur = cur.a
 		case .Index:
 			if mode == .Nonneg_Idx {
 				if idx, ok := literal_nonneg_int(cur.b); ok {
-					inject_at(steps, at, tape.Index(idx))
+					append(steps, tape.Index(idx))
 					cur = cur.a
 					continue
 				}
 			} else if mode == .Any_Idx && cur.b.kind == .Literal {
 				if idx, ok := query.as_i64(cur.b.value); ok && idx >= -(1 << 30) && idx <= (1 << 30) {
-					inject_at(steps, at, tape.Index(int(idx)))
+					append(steps, tape.Index(int(idx)))
 					cur = cur.a
 					continue
 				}

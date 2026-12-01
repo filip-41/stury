@@ -48,27 +48,43 @@ clone_env :: proc(m: ^Machine, src: ^Env) -> (e: ^Env, status: query.Status) {
 @(private)
 emit_bind :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	h := m.h
-	n := f.n
+	tail := (^Frame)(f) == m.stack.top
+	n, fenv, finp, fpath, fk, ftrack := f.n, f.env, f.input, f.path, f.k, f.track
 	query.release(h, r.vpath)
 	x := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	if len(n.patterns) > 1 {
-		alternatives(m, r, f, x)
+		if tail {
+			pop_frame(m)
+		} else {
+			fenv, finp, fpath = env_retain(fenv), query.retain(finp), query.retain(fpath)
+		}
+		alternatives(m, r, n, fenv, finp, fpath, fk, ftrack, x)
 		return
 	}
-	e, s := new_env(m, f.env, int(n.slots), false)
+	if tail {
+		pop_frame(m)
+	} else {
+		fenv, finp, fpath = env_retain(fenv), query.retain(finp), query.retain(fpath)
+	}
+	e, s := new_env(m, fenv, int(n.slots), false)
+	env_release(m, fenv)
 	if s != .Ok {
 		query.release(h, x)
+		query.release(h, finp)
+		query.release(h, fpath)
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
 	if n.patterns[0].kind == .Var {
 		env_set(m, e, n.patterns[0].slot, x)
-		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.b, query.retain(f.input), query.retain(f.path), e, f.k, f.track, .Eval
+		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.b, finp, fpath, e, fk, ftrack, .Eval
 		return
 	}
 	init := [1]Destruct_Work{{p = n.patterns[0], v = x}}
-	destructure_run(m, r, n, e, f.input, f.path, f.k, f.track, nil, .Bind, init[:])
+	destructure_run(m, r, n, e, finp, fpath, fk, ftrack, nil, .Bind, init[:])
+	query.release(h, finp)
+	query.release(h, fpath)
 }
 
 @(private)
@@ -78,14 +94,17 @@ resume_bind :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 }
 
 @(private)
-alternatives :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame, x: query.Value) {
-	g, s := push(m, Input_Frame, .Alternative, f.k)
+alternatives :: proc(m: ^Machine, r: ^Regs, n: ^Node, env: ^Env, input, path: query.Value, k: ^Frame, track: bool, x: query.Value) {
+	g, s := push(m, Input_Frame, .Alternative, k)
 	if s != .Ok {
+		env_release(m, env)
+		query.release(m.h, input)
+		query.release(m.h, path)
 		query.release(m.h, x)
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
-	g.track, g.n, g.env, g.input, g.path, g.v, g.i = f.track, f.n, env_retain(f.env), query.retain(f.input), query.retain(f.path), x, 0
+	g.track, g.n, g.env, g.input, g.path, g.v, g.i = track, n, env, input, path, x, 0
 	try_alternative(m, r, g)
 }
 
@@ -108,7 +127,7 @@ try_alternative :: proc(m: ^Machine, r: ^Regs, g: ^Input_Frame) {
 		}
 		init := [1]Destruct_Work{{p = n.patterns[g.i], v = query.retain(g.v)}}
 		destructure_run(m, r, n, e, g.input, g.path, g, g.track, g, mode, init[:])
-		if r.mode != .Ret || r.sig != .Fail || (is_fold && g.got) {
+		if r.mode != .Ret || r.sig != .Fail {
 			return
 		}
 		if g.i + 1 >= len(n.patterns) || is_fatal_error(h) {
@@ -124,14 +143,12 @@ try_alternative :: proc(m: ^Machine, r: ^Regs, g: ^Input_Frame) {
 
 @(private)
 resume_alternative :: proc(m: ^Machine, r: ^Regs, g: ^Input_Frame) {
-	if r.sig == .Fail && g.i + 1 < len(g.n.patterns) && m.through == nil && !is_fatal_error(m.h) && (g.owner == nil || !g.got) {
+	if r.sig == .Fail && g.i + 1 < len(g.n.patterns) && !is_fatal_error(m.h) {
 		query.clear_error(m.h)
+		m.through = nil
 		g.i += 1
 		try_alternative(m, r, g)
 		return
-	}
-	if m.through == g {
-		m.through = nil
 	}
 	drop_frame(m, g)
 	pop_frame(m)
@@ -435,17 +452,29 @@ drop_destruct :: proc(m: ^Machine, df: ^Destruct_Frame) {
 @(private)
 emit_fold_start :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	init_path := r.vpath
 	r.vpath = query.ABSENT
 	run, s := push(m, Input_Frame, .Foreach, f.k)
 	if s != .Ok {
 		query.release(h, r.v)
+		query.release(h, init_path)
 		r.v = query.ABSENT
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
 	n := f.n
-	run.n, run.v, run.input, run.track = n, r.v, query.retain(f.input), f.track
+	fold_input: query.Value
+	if n.kind == .Reduce {
+		// Match jq 1.8.2's `DUPN` in `gen_reduce`: the first `INIT` value consumes the saved input, leaving `null` for any further `INIT` outputs.
+		fold_input = f.input
+		f.input = query.NULL
+	} else {
+		fold_input = query.retain(f.input)
+	}
+	run.n, run.v, run.path, run.input, run.track = n, r.v, init_path if f.track else query.ABSENT, fold_input, f.track
+	if !f.track {
+		query.release(h, init_path)
+	}
 	r.v = query.ABSENT
 	e, es := new_env(m, f.env, int(n.slots), false)
 	if es != .Ok {
@@ -455,7 +484,7 @@ emit_fold_start :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		return
 	}
 	run.env = e
-	r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.a, query.retain(f.input), query.ABSENT, env_retain(f.env), run, false, .Eval
+	r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.a, query.retain(fold_input), query.ABSENT, env_retain(f.env), run, false, .Eval
 }
 
 // Runs one fold update step for `run` with bound scope `e` (takes ownership of `e`).
@@ -465,9 +494,9 @@ run_fold_update :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame, e: ^Env) {
 	n := run.n
 	upd := n.c
 	is_reduce := n.kind == .Reduce
-	if is_reduce && .Native in upd.flags {
+	if is_reduce && !run.track && .Native in upd.flags {
 		state := run.v
-		run.v = query.ABSENT
+		run.v = query.NULL
 		out, found, us := eval_native_maybe_origin(m, upd, state, e)
 		env_release(m, e)
 		if us != .Ok {
@@ -485,7 +514,9 @@ run_fold_update :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame, e: ^Env) {
 		return
 	}
 	state := run.v
-	run.v = query.ABSENT if is_reduce else query.NULL
+	state_path := run.path if run.track else query.ABSENT
+	run.v = query.NULL
+	run.path = query.ABSENT
 	u.owner = run
 	if !is_reduce {
 		u.env = env_retain(e)
@@ -494,11 +525,12 @@ run_fold_update :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame, e: ^Env) {
 		if push_origin(m, state, u) != .Ok {
 			env_release(m, e)
 			query.release(h, state)
+			query.release(h, state_path)
 			r.sig, r.mode = .Fail, .Ret
 			return
 		}
 	}
-	r.n, r.input, r.path, r.env, r.k, r.track, r.mode = upd, state, query.ABSENT, e, u, false, .Eval
+	r.n, r.input, r.path, r.env, r.k, r.track, r.mode = upd, state, state_path, e, u, run.track, .Eval
 }
 
 @(private = "file")
@@ -527,9 +559,9 @@ emit_foreach_item :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame) {
 			return
 		}
 		env_set(m, run.env, n.patterns[0].slot, x)
-		if n.kind == .Reduce && .Native in n.c.flags {
+		if n.kind == .Reduce && !run.track && .Native in n.c.flags {
 			state := run.v
-			run.v = query.ABSENT
+			run.v = query.NULL
 			out, found, us := eval_native_maybe_origin(m, n.c, state, run.env)
 			if us != .Ok {
 				r.sig, r.mode = .Fail, .Ret
@@ -588,11 +620,11 @@ emit_foreach_item :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame) {
 @(private)
 resume_fold :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame) {
 	if r.sig == .Go && run.n.kind == .Reduce {
-		v, k, track := run.v, run.k, run.track
-		run.v = query.ABSENT
+		v, vp, k, track := run.v, run.path, run.k, run.track
+		run.v, run.path = query.ABSENT, query.ABSENT
 		drop_frame(m, run)
 		pop_frame(m)
-		r.v, r.vpath, r.k, r.mode = v, not_path_marker(m, v) if track else query.ABSENT, k, .Emit
+		r.v, r.vpath, r.k, r.mode = v, vp if track else query.ABSENT, k, .Emit
 		return
 	}
 	drop_frame(m, run)

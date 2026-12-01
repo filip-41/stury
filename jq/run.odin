@@ -112,7 +112,7 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 	m.out, m.out_data = out, data
 	m.count_mode = count_only
 	m.out_count = 0
-	m.brk, m.through, m.over, m.cancelled = nil, nil, false, false
+	m.brk, m.through, m.next_label, m.over, m.cancelled = nil, nil, 0, false, false
 	if m.cancel != nil {
 		if intrinsics.atomic_load_explicit(m.cancel, .Relaxed) != 0 {
 			m.cancelled = true

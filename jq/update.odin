@@ -25,8 +25,13 @@ materialize_path :: proc(m: ^Machine, p: query.Value) -> (res: query.Value, stat
 @(private)
 emit_path :: proc(m: ^Machine, r: ^Regs, f: ^Frame) {
 	p := r.vpath
-	query.release(m.h, r.v)
+	v := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
+	if p.mark == NOT_PATH && identical(v, (^Input_Frame)(f).input) {
+		query.release(m.h, p)
+		p = m.empty
+	}
+	query.release(m.h, v)
 	mat, s := materialize_path(m, p)
 	if s != .Ok {
 		r.sig, r.mode = .Fail, .Ret
@@ -176,8 +181,13 @@ emit_update_each :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 		return
 	}
 	p := r.vpath
-	query.release(h, r.v)
+	v := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
+	if p.mark == NOT_PATH && identical(v, f.state) {
+		query.release(h, p)
+		p = m.empty
+	}
+	query.release(h, v)
 	mat, s := materialize_path(m, p)
 	if s == .Ok {
 		s = query.append_owned(h, &f.paths, mat)
@@ -199,7 +209,7 @@ resume_update_each :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 		p := query.items_of(f.paths)[f.i]
 		s: query.Status
 		if f.got {
-			f.state, s = query.set_path(h, f.state, p, f.out)
+			f.state, s = jq_set_path(h, f.state, p, f.out)
 			f.out, f.got = query.ABSENT, false
 		} else {
 			s = query.append_owned(h, &f.dels, query.retain(p))
@@ -237,7 +247,7 @@ update_next :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 		p := paths[f.i]
 		s := query.Status.Ok
 		if n.op == .Assign {
-			f.state, s = query.set_path(h, f.state, p, query.retain(f.x))
+			f.state, s = jq_set_path(h, f.state, p, query.retain(f.x))
 		} else {
 			cur: query.Value
 			cur, s = query.get_path(h, f.state, p)
@@ -262,7 +272,7 @@ update_next :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 						v, found, vs := eval_native_maybe_origin(m, n.b, cur, f.env)
 						s = vs
 						if s == .Ok && found {
-							f.state, s = query.set_path(h, f.state, p, v)
+							f.state, s = jq_set_path(h, f.state, p, v)
 						} else if s == .Ok {
 							s = query.append_owned(h, &f.dels, query.retain(p))
 						}
@@ -280,7 +290,7 @@ update_next :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 						v, s = binary_owned(h, n.op, cur, f.x)
 					}
 					if s == .Ok {
-						f.state, s = query.set_path(h, f.state, p, v)
+						f.state, s = jq_set_path(h, f.state, p, v)
 					}
 				}
 			}
@@ -295,7 +305,7 @@ update_next :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 	v := f.state
 	s := query.Status.Ok
 	if len(query.items_of(f.dels)) > 0 {
-		v, s = query.del_paths(h, v, f.dels)
+		v, s = jq_del_paths(h, v, f.dels)
 	}
 	f.state = query.ABSENT
 	k, track := f.k, f.track

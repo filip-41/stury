@@ -88,10 +88,8 @@ jq_double :: proc(buf: []u8, f: f64) -> string {
 	}
 	n := 0
 	if x < 0 || x == 0 && transmute(u64)x >> 63 != 0 {
-		if x != 0 {
-			buf[0] = '-'
-			n = 1
-		}
+		buf[0] = '-'
+		n = 1
 		x = -x
 	}
 	if x == 0 {

@@ -28,7 +28,7 @@ native_update :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (
 			query.release(h, input)
 			return k, kg
 		}
-		v, s := query.set_one_key_owned(h, input, k, rhs)
+		v, s := jq_set_one_key_owned(h, input, k, rhs)
 		return v, got_of(s)
 	}
 	return native_update_general(m, n, input, env)
@@ -121,9 +121,9 @@ native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: que
 	}
 	set_at :: proc(h: ^query.Heap, depth: int, k, path_arr, state, val: query.Value) -> (query.Value, query.Status) {
 		if depth == 1 {
-			return query.set_one(h, state, k, val)
+			return jq_set_one(h, state, k, val)
 		}
-		return query.set_path(h, state, path_arr, val)
+		return jq_set_path(h, state, path_arr, val)
 	}
 	if n.op == .Assign {
 		r := rhs
@@ -168,7 +168,7 @@ native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: que
 		}
 		if vg == .None {
 			if depth == 1 {
-				out, ds := query.del_one(h, state, keys[0])
+				out, ds := jq_del_one(h, state, keys[0])
 				return out, got_of(ds)
 			}
 			dels, ds := query.make_array(h, 1)
@@ -178,7 +178,7 @@ native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: que
 				return query.NULL, .Failed
 			}
 			defer query.release(h, dels)
-			out, dss := query.del_paths(h, state, dels)
+			out, dss := jq_del_paths(h, state, dels)
 			return out, got_of(dss)
 		}
 	} else if n.op == .Alt {

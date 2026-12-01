@@ -436,3 +436,247 @@ cancel_flag_aborts_uncatchably_and_preserves_steps :: proc(t: ^testing.T) {
 		testing.expect_value(t, query.heap_live(&h), u64(0))
 	}
 }
+
+@(test)
+audit_bucket_a_parity_tail_and_facts_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	// A1: `jq.locate` always returns a caller-owned allocation, even for non-`.Located` module errors.
+	{
+		empty_files: Memory_Files
+		mods := jq.Modules{
+			loader = {data = &empty_files, read = read_memory, parse_json = parse_json_hook},
+			search = {"/m"},
+		}
+		prog, errs := jq.compile(`import "nope" as n; 1`, {modules = mods})
+		testing.expect(t, len(errs) > 0)
+		testing.expect(t, errs[0].kind != .Located)
+		msg := jq.locate(errs[0], runtime.heap_allocator())
+		testing.expect(t, strings.contains(msg, "module not found: nope"))
+		jq.destroy_program(prog)
+		// Freeing `msg` after `destroy_program` must succeed cleanly under ASan/tracking allocator.
+		delete(msg, runtime.heap_allocator())
+	}
+
+	// A23: `try input catch .` raises `"break"` on EOF and propagates parse errors cleanly.
+	{
+		Feed :: struct {
+			step: int,
+		}
+		feed_eof :: proc(data: rawptr, h: ^query.Heap) -> (query.Value, bool, query.Status) {
+			f := (^Feed)(data)
+			f.step += 1
+			if f.step <= 2 {
+				return query.int_value(i64(f.step)), true, .Ok
+			}
+			return query.ABSENT, false, .Ok
+		}
+		feed_err :: proc(data: rawptr, h: ^query.Heap) -> (query.Value, bool, query.Status) {
+			f := (^Feed)(data)
+			f.step += 1
+			switch f.step {
+			case 1:
+				return query.int_value(1), true, .Ok
+			case 2:
+				return query.NULL, false, query.fail(h, .Parse, .None, detail = "Unmatched ']' at line 1, column 3")
+			case 3:
+				return query.int_value(2), true, .Ok
+			}
+			return query.ABSENT, false, .Ok
+		}
+
+		f1 := Feed{}
+		h1 := jq.Hooks{data = &f1, input = feed_eof, parse_json = parse_json_hook}
+		out1, end1, _ := eval_expr(t, `[range(4) as $i | try input catch .]`, "null", &h1)
+		testing.expect_value(t, end1, jq.Run_End.Done)
+		testing.expect_value(t, out1, `[1,2,"break","break"]`)
+
+		f2 := Feed{}
+		h2 := jq.Hooks{data = &f2, input = feed_err, parse_json = parse_json_hook}
+		out2, end2, _ := eval_expr(t, `[range(4) as $i | try input catch .]`, "null", &h2)
+		testing.expect_value(t, end2, jq.Run_End.Done)
+		testing.expect_value(t, out2, `[1,"Unmatched ']' at line 1, column 3",2,"break"]`)
+	}
+
+	// A26: Deep equality depth limit in `index($x)`, `indices($x)`, and `==`.
+	{
+		for expr in ([?]string{
+			`reduce range(10002) as $_ ([]; [.]) as $x | [$x, [$x]] | index($x)`,
+			`reduce range(10002) as $_ ([]; [.]) as $x | [$x, [$x]] | indices($x)`,
+			`(reduce range(10001) as $_ (1; [.])) == (reduce range(10001) as $_ (2; [.]))`,
+		}) {
+			out, end, kind := eval_expr(t, expr, "null")
+			testing.expect_value(t, end, jq.Run_End.Failed)
+			testing.expect_value(t, kind, query.Error_Kind.Depth)
+			testing.expect_value(t, out, "error: Equality check too deep")
+		}
+		out_ok, end_ok, _ := eval_expr(t, `reduce range(10001) as $_ ([]; [.]) as $x | [$x, [$x]] | index($x)`, "null")
+		testing.expect_value(t, end_ok, jq.Run_End.Done)
+		testing.expect_value(t, out_ok, "null")
+
+		out_ok2, end_ok2, _ := eval_expr(t, `(reduce range(10000) as $_ (1; [.])) == (reduce range(10000) as $_ (2; [.]))`, "null")
+		testing.expect_value(t, end_ok2, jq.Run_End.Done)
+		testing.expect_value(t, out_ok2, "false")
+	}
+
+	// A27: NaN grouping & uniqueness (`NaN != NaN`).
+	{
+		out, end, _ := eval_expr(t, `group_by(nan), unique_by(nan)`, `[1,2,3]`)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, out, "[[1],[2],[3]]\n[1,2,3]")
+
+		out2, end2, _ := eval_expr(t, `[nan, nan, 1, nan] | unique, group_by(.), unique_by(.)`, "null")
+		testing.expect_value(t, end2, jq.Run_End.Done)
+		testing.expect_value(t, out2, "[null,null,null,1]\n[[null],[null],[null],[1]]\n[null,null,null,1]")
+
+		out3, end3, _ := eval_expr(t, `[[nan], [nan]] | group_by(.), unique`, "null")
+		testing.expect_value(t, end3, jq.Run_End.Done)
+		testing.expect_value(t, out3, "[[[null]],[[null]]]\n[[null],[null]]")
+	}
+
+	// A28: `?//` alternative destructuring & `label/break`.
+	{
+		cases := [?][3]string{
+			{`reduce ([1] as [$a] ?// $a | $a) as $x ("s"; .["a"])`, `null`, `null`},
+			{`reduce ([1] as [$a] ?// $a | $a) as $x (5; if $x == 1 then error("e") else . + 10 end)`, `null`, `10`},
+			{`[label $f | label $g | try (break $g, break $f) catch .]`, `null`, `[{"__jq":1}]`},
+			{`[label $f | 1, error({__jq: 0}), 2]`, `null`, `[1]`},
+			{`[flatten(label $out | (. as [$a] ?// {a: $a} ?// $a | $a) | ., break $out)]`, `{"c":1}`, `[[1]]`},
+			{`[label $f | reduce ([1] as [$a] ?// $a | $a) as $x (5; if $x == 1 then break $f else . end)]`, `null`, `[null]`},
+		}
+		for c in cases {
+			out, end, _ := eval_expr(t, c[0], c[1])
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
+		}
+	}
+
+	// A29: `path(...)`, `del(...)`, `getpath(...)` edge cases.
+	{
+		out1, end1, _ := eval_expr(t, `getpath([["a"]])`, `null`)
+		testing.expect_value(t, end1, jq.Run_End.Failed)
+		testing.expect_value(t, out1, `error: Cannot index null with array (["a"])`)
+
+		out2, end2, _ := eval_expr(t, `[path(. as $d | 1 | $d)]`, `[[1,2]]`)
+		testing.expect_value(t, end2, jq.Run_End.Done)
+		testing.expect_value(t, out2, `[[]]`)
+
+		out3, end3, _ := eval_expr(t, `[false] | path(.[0] | (. and true))`, `null`)
+		testing.expect_value(t, end3, jq.Run_End.Done)
+		testing.expect_value(t, out3, `[0]`)
+
+		out4, end4, _ := eval_expr(t, `path(add(.a))`, `null`)
+		testing.expect_value(t, end4, jq.Run_End.Done)
+		testing.expect_value(t, out4, `[]`)
+
+		out5, end5, _ := eval_expr(t, `path(tonumber)`, `1`)
+		testing.expect_value(t, end5, jq.Run_End.Done)
+		testing.expect_value(t, out5, `[]`)
+
+		out6, end6, _ := eval_expr(t, `del(try .[0].a catch "a")`, `"abc"`)
+		testing.expect_value(t, end6, jq.Run_End.Failed)
+		testing.expect_value(t, out6, `error: Invalid path expression with result "a"`)
+
+		out7, end7, _ := eval_expr(t, `.a.b or del(foreach 2 as $y (0.5; .c?; .))`, `{}`)
+		testing.expect_value(t, end7, jq.Run_End.Failed)
+		testing.expect_value(t, out7, `error: Invalid path expression near attempt to access element "c" of 0.5`)
+	}
+
+	// A30: `reduce paths(...) as $x (recurse; limit(0; .))` matching jq 1.8.2.
+	{
+		out, end, _ := eval_expr(t, `reduce paths("aXbXc") as $x (recurse; limit(0; .))`, `{"a":false}`)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, out, "null\nfalse")
+
+		out2, end2, _ := eval_expr(t, `reduce (1, 2) as $x (5; empty)`, `null`)
+		testing.expect_value(t, end2, jq.Run_End.Done)
+		testing.expect_value(t, out2, "null")
+	}
+
+	// A31: Builtin and compiler parity fixes.
+	{
+		cases := [?][3]string{
+			{`[scalb(1; 0.5), scalb(1; 1.9), scalb(1; -1.9)]`, `null`, `[1,2,0.5]`},
+			{`"12:30:00" | strptime("%T")`, `null`, `[1900,0,0,12,30,0,6,-1]`},
+			{`[0,0,0,0,0,0,0,0] | try mktime catch .`, `null`, `"invalid gmtime representation"`},
+			{`0 | strftime("%Z")`, `null`, `"UTC"`},
+			{`[length, round, frexp[0], modf[0], modf[1]] | map(copysign(1; .))`, `-0.0`, `[1,-1,-1,-1,-1]`},
+			{`[(length | tostring), (round | tostring), (frexp | tojson), (modf | tojson)]`, `-0.0`, `["0","-0","[-0,0]","[-0,-0]"]`},
+			{`nan | try reverse catch .`, `null`, `"Cannot index number with number (null)"`},
+			{`true | [try contains(false) catch ., try inside(false) catch ., contains(true)]`, `null`, `["boolean (true) and boolean (false) cannot have their containment checked","boolean (false) and boolean (true) cannot have their containment checked",true]`},
+			{`"%ff" | try @urid catch .`, `null`, `"string (\"%ff\") is not a valid uri encoding"`},
+			{`"=a" | @base64d`, `null`, `""`},
+			{`[nan, 1, null] | [@csv, @tsv]`, `null`, `[",1,","\t1\t"]`},
+			{`["a\u0000b"] | [@csv, @tsv, @sh]`, `null`, `["\"a\\0b\"","a\\0b","'a\\0b'"]`},
+			{`"a\u0000b" | @html`, `null`, `"a\\0b"`},
+			{`[range(20000)] | contains([range(20000)])`, `null`, `true`},
+			{`[range(20000)] | contains([range(19999), 99999])`, `null`, `false`},
+		}
+		for c in cases {
+			out, end, _ := eval_expr(t, c[0], c[1])
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
+		}
+
+		// `leaf_paths` is removed as in jq 1.8.2.
+		p_lp, errs_lp := jq.compile(`leaf_paths`)
+		jq.destroy_program(p_lp)
+		testing.expect(t, len(errs_lp) > 0)
+
+		// Huge chain of literal string `+` compiles linearly without quadratic constant-folding blowup.
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `"a"`)
+		for _ in 0 ..< 5000 {
+			strings.write_string(&sb, ` + "a"`)
+		}
+		p_huge, errs_huge := jq.compile(strings.to_string(sb))
+		jq.destroy_program(p_huge)
+		testing.expect_value(t, len(errs_huge), 0)
+
+		// Huge static index chain (`cli.tsv:1562`) compiles and plans linearly (no quadratic `inject_at`).
+		sb_idx := strings.builder_make()
+		defer strings.builder_destroy(&sb_idx)
+		strings.write_byte(&sb_idx, '.')
+		for _ in 0 ..< 20000 {
+			strings.write_string(&sb_idx, "\n[0]")
+		}
+		p_idx, errs_idx := jq.compile(strings.to_string(sb_idx))
+		defer jq.destroy_program(p_idx)
+		testing.expect_value(t, len(errs_idx), 0)
+		plan_idx := jq.analyze(p_idx)
+		jq.destroy_plan(&plan_idx)
+	}
+
+	// A33: Tail-recursion (`bind_tail` and `def_tail`) runs in constant bounded memory (< 256 KiB).
+	{
+		out_b, end_b, _ := eval_expr(t, `def f: . as $x | if $x < 200000 then $x+1|f else $x end; 0|f`, "null", mem_limit = 256 << 10)
+		testing.expect_value(t, end_b, jq.Run_End.Done)
+		testing.expect_value(t, out_b, "200000")
+
+		out_d, end_d, _ := eval_expr(t, `def f: def g: .+1; if . < 200000 then g|f else . end; 0|f`, "null", mem_limit = 256 << 10)
+		testing.expect_value(t, end_d, jq.Run_End.Done)
+		testing.expect_value(t, out_d, "200000")
+	}
+
+	// A37: Fact writes on newly constructed values succeed and preserve facts.
+	{
+		cases := [?][3]string{
+			{`5 | .@comment = "five" | [., .@comment]`, `null`, `[5,["five"]]`},
+			{`"2020-01-01" | .@tag = "date-local" | [., .@tag]`, `null`, `["2020-01-01","date-local"]`},
+			{`{a: 1} | .a.@comment = "one" | .a.@style = "hex" | .a.&id = "x" | [.a, .a.@comment, .a.@style, .a.&id]`, `null`, `[1,["one"],"hex","x"]`},
+			{`5 | .@comment = "a" | del(.@comment) | [., .@comment]`, `null`, `[5,null]`},
+			{`5 | setpath([{"fact": "comment"}]; "five") | [., .@comment]`, `null`, `[5,["five"]]`},
+			{`5 | [., (.@comment = "five")] | map(.@comment)`, `null`, `[null,["five"]]`},
+		}
+		for c in cases {
+			out, end, _ := eval_expr(t, c[0], c[1])
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
+		}
+	}
+}

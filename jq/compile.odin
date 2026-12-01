@@ -452,7 +452,7 @@ mark :: proc(prog: ^Program) {
 				n.flags -= {.Single}
 			}
 		}
-		for fn in prog.funcs {
+		#reverse for fn in prog.funcs {
 			if fn.single && .Single not_in fn.body.flags {
 				fn.single, changed = false, true
 			}

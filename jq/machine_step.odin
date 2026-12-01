@@ -11,9 +11,17 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	switch f.kind {
 	case .Pipe:
 		p := (^Input_Frame)(f)
-		if .Native in p.n.flags && !p.track {
+		tail := f == m.stack.top
+		pn, penv, pk, ptrack := p.n, p.env, p.k, p.track
+		if .Native in pn.flags && !ptrack {
+			if tail {
+				pop_frame(m)
+			}
 			if steps^ >= 0 {
 				if steps^ == 0 && !step_refill(m, steps) {
+					if tail {
+						env_release(m, penv)
+					}
 					over_budget(m, r)
 					return
 				}
@@ -24,7 +32,10 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			r.vpath = query.ABSENT
 			inp := r.v
 			r.v = query.ABSENT
-			out, found, s := eval_native_maybe_origin(m, p.n, inp, p.env)
+			out, found, s := eval_native_maybe_origin(m, pn, inp, penv)
+			if tail {
+				env_release(m, penv)
+			}
 			if steps^ >= 0 {
 				steps^ = m.steps
 			}
@@ -39,11 +50,17 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 				r.sig, r.mode = fail_status(s), .Ret
 				return
 			}
-			r.v, r.k = out, p.k
+			r.v, r.k = out, pk
 			return
 		}
+		if tail {
+			pop_frame(m)
+		} else {
+			penv = env_retain(penv)
+		}
 		if intrinsics.expect(m.track_origin, false) && query.has_doc_origin(r.v) {
-			if os := push_origin(m, r.v, p.k); os != .Ok {
+			if os := push_origin(m, r.v, pk); os != .Ok {
+				env_release(m, penv)
 				query.release(h, r.v)
 				query.release(h, r.vpath)
 				r.v, r.vpath = query.ABSENT, query.ABSENT
@@ -51,7 +68,7 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 				return
 			}
 		}
-		r.n, r.input, r.path, r.env, r.k, r.track = p.n, r.v, r.vpath, env_retain(p.env), p.k, p.track
+		r.n, r.input, r.path, r.env, r.k, r.track = pn, r.v, r.vpath, penv, pk, ptrack
 		r.v, r.vpath, r.mode = query.ABSENT, query.ABSENT, .Eval
 	case .Collect:
 		c := (^Collect_Frame)(f)
@@ -68,16 +85,24 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		r.sig, r.mode = .Go, .Ret
 	case .If:
 		p := (^Input_Frame)(f)
+		tail := f == m.stack.top
 		t := truthy(r.v)
 		query.release(h, r.v)
 		query.release(h, r.vpath)
 		r.v, r.vpath = query.ABSENT, query.ABSENT
 		n := p.n.b if t else p.n.c
+		pin, ppath, penv, pk, ptrack := p.input, p.path, p.env, p.k, p.track
+		if tail {
+			pop_frame(m)
+		} else {
+			pin, ppath, penv = query.retain(pin), query.retain(ppath), env_retain(penv)
+		}
 		if n == nil {
-			r.v, r.vpath, r.k = query.retain(p.input), query.retain(p.path), p.k
+			env_release(m, penv)
+			r.v, r.vpath, r.k = pin, ppath, pk
 			return
 		}
-		r.n, r.input, r.path, r.env, r.k, r.track = n, query.retain(p.input), query.retain(p.path), env_retain(p.env), p.k, p.track
+		r.n, r.input, r.path, r.env, r.k, r.track = n, pin, ppath, penv, pk, ptrack
 		r.mode = .Eval
 	case .Neg:
 		query.release(h, r.vpath)
@@ -104,18 +129,19 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			return
 		}
 		g.n, g.v, g.track = p.n, r.v, p.track
-		g.path = query.retain(p.path)
+		g.input, g.path = query.retain(p.input), query.retain(p.path)
 		r.v = query.ABSENT
 		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = p.n.a, query.retain(p.input), query.ABSENT, env_retain(p.env), g, false, .Eval
 	case .Bin_L:
 		emit_binary(m, r, (^Input_Frame)(f))
 	case .Truth:
+		p := (^Input_Frame)(f)
 		query.release(h, r.vpath)
 		r.vpath = query.ABSENT
 		t := truthy(r.v)
 		query.release(h, r.v)
 		r.v = query.ABSENT
-		give_value(m, r, f, query.bool_value(t))
+		give_or_keep_path(m, r, p, query.bool_value(t))
 	case .Step:
 		p := (^Step_Frame)(f)
 		if p.n.kind == .Iterate && !p.track && m.steps < 0 &&
@@ -146,8 +172,10 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		}
 		p.got = true
 		r.k = f.k
-	case .Try, .Alternative:
+	case .Try:
 		pass_through(m, r, f)
+	case .Alternative:
+		r.k = f.k
 	case .Bind:
 		emit_bind(m, r, (^Input_Frame)(f))
 	case .Destruct:
@@ -156,9 +184,10 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		emit_fold_start(m, r, (^Input_Frame)(f))
 	case .Reduce_Update:
 		p := (^Input_Frame)(f)
-		query.release(h, p.v)
-		query.release(h, r.vpath)
-		p.v, p.got, r.v, r.vpath = r.v, true, query.ABSENT, query.ABSENT
+		run := (^Input_Frame)(p.owner)
+		query.release(h, run.v)
+		query.release(h, run.path)
+		run.v, run.path, r.v, r.vpath = r.v, r.vpath, query.ABSENT, query.ABSENT
 		r.sig, r.mode = .Go, .Ret
 	case .Foreach:
 		if steps^ == 0 && !step_refill(m, steps) {
@@ -176,18 +205,24 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	case .Foreach_Update:
 		p := (^Input_Frame)(f)
 		run := (^Input_Frame)(p.owner)
-		query.release(h, r.vpath)
+		vp := r.vpath
 		r.vpath = query.ABSENT
 		query.release(h, run.v)
+		query.release(h, run.path)
 		run.v = query.retain(r.v)
+		run.path = query.retain(vp) if run.track else query.ABSENT
 		if run.n.d == nil {
-			if run.track {
-				r.vpath = not_path_marker(m, r.v)
+			r.vpath = vp if run.track else query.ABSENT
+			if !run.track {
+				query.release(h, vp)
 			}
 			r.k = run.k
 			return
 		}
-		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = run.n.d, r.v, not_path_marker(m, r.v) if run.track else query.ABSENT, env_retain(p.env), run.k, run.track, .Eval
+		r.n, r.input, r.path, r.env, r.k, r.track, r.mode = run.n.d, r.v, vp if run.track else query.ABSENT, env_retain(p.env), run.k, run.track, .Eval
+		if !run.track {
+			query.release(h, vp)
+		}
 		r.v = query.ABSENT
 	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Args, .Origin:
 		// These frames give their outputs straight to `k`: none is a `k` itself.
@@ -335,7 +370,14 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			m.through = o.owner
 		}
 		pop_frame(m)
-	case .Label, .Limit:
+	case .Label:
+		label_id := (^Input_Frame)(f).i
+		pop_frame(m)
+		if sig == .Fail && is_label_break(h, label_id) {
+			query.clear_error(h)
+			r.sig = .Go
+		}
+	case .Limit:
 		pop_frame(m)
 		if sig == .Break && m.brk == f {
 			r.sig = .Go
@@ -388,13 +430,6 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		drop_destruct(m, (^Destruct_Frame)(f))
 		pop_frame(m)
 	case .Reduce_Update:
-		p := (^Input_Frame)(f)
-		run := (^Input_Frame)(p.owner)
-		if sig == .Go {
-			run.v = p.v if p.got else query.NULL
-		} else {
-			query.release(h, p.v)
-		}
 		pop_frame(m)
 	case .Foreach:
 		resume_fold(m, r, (^Input_Frame)(f))
@@ -553,4 +588,34 @@ add_tally_count :: #force_inline proc(m: ^Machine, k: ^Frame, cnt: int) {
 	} else {
 		m.out_count += u64(cnt)
 	}
+}
+
+@(private)
+is_label_break :: proc(h: ^query.Heap, id: int) -> bool {
+	if h.err.kind != .Raised {
+		return false
+	}
+	v := h.err.a
+	if v.kind == .Object {
+		es := query.entries_of(v)
+		if len(es) != 1 || query.text_of(es[0].key) != "__jq" {
+			return false
+		}
+		n, ok := query.as_i64(es[0].value)
+		return ok && n == i64(id)
+	}
+	if query.type_of(v) != .Object || query.length_of(h, v) != 1 {
+		return false
+	}
+	saved := query.take_error(h)
+	mv, s := query.member(h, saved.a, "__jq")
+	if s != .Ok || mv.kind == .Absent {
+		query.clear_error(h)
+		h.err = saved
+		return false
+	}
+	n, ok := query.as_i64(mv)
+	query.release(h, mv)
+	h.err = saved
+	return ok && n == i64(id)
 }

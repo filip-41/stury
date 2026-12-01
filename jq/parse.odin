@@ -96,7 +96,7 @@ parse :: proc(u: ^Unit, src: string, errors: ^[dynamic]Compile_Error, max_depth:
 
 locate :: proc(e: Compile_Error, allocator := context.allocator) -> string {
 	if e.kind != .Located {
-		return e.msg
+		return strings.clone(e.msg, allocator)
 	}
 	src := e.src
 	start := min(e.loc.start, len(src))

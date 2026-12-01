@@ -282,7 +282,7 @@ def unique_by(f): _unique_by_impl(map([f]));
 def max_by(f): _max_by_impl(map([f]));
 def min_by(f): _min_by_impl(map([f]));
 def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];
-def reverse: [.[range(length-1;-1;-1)]];
+def reverse: [.[length - 1 - range(0; length)]];
 def join($x): reduce .[] as $i (null;
             (if .==null then "" else .+$x end) |
             . + ($i | if type=="boolean" or type=="number" then tostring end)
@@ -400,7 +400,6 @@ def fromstream(f): { x: null, e: false } as $init
       if .e then .x else empty end);
 def truncate_stream(stream): . as $n | null | stream | . as $input
   | if (.[0] | length) > $n then setpath([0]; .[0][$n:]) else empty end;
-def leaf_paths: paths(scalars);
 def avg(f): map(f) | avg;
 def variance(f): map(f) | variance;
 def stddev(f): map(f) | stddev;
