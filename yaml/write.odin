@@ -123,7 +123,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	}
 	l.commented = len(doc.facts) > 0
 	l.styled = .Style in doc.present
-	l.tagged = !l.own && .Tag in doc.present
+	l.tagged = !l.own && (.Tag in doc.present || .Dates in doc.flags)
 
 	put_root(&l, opts.node)
 	l.w.fact = len(l.w.facts)
@@ -212,7 +212,7 @@ props_of :: #force_inline proc(l: ^Layout, node: tape.Node_Index) -> (pr: Proper
 props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bool) {
 	doc := l.w.doc
 	if !l.own {
-		if .Tag not_in doc.present { return pr, true }
+		if .Tag not_in doc.present && .Dates not_in doc.flags { return pr, true }
 		if dk := tape.date_kind(doc, node); dk != .None {
 			if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
 				s := write.text_of(&l.w, node) or_return

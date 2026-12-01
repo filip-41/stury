@@ -117,6 +117,7 @@ hex_byte :: proc "contextless" (digits: string) -> (u8, bool) {
 @(private = "file")
 remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool) {
 	if strings.index_byte(path, '.') < 0 { return path, false }
+	abs := len(path) > 0 && path[0] == '/'
 	out := make([dynamic]u8, 0, len(path), allocator)
 	for rest := path; rest != ""; {
 		switch {
@@ -126,6 +127,9 @@ remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool
 		case strings.has_prefix(rest, "/../") || rest == "/..":
 			rest = "/" if rest == "/.." else rest[3:]
 			resize(&out, max(strings.last_index_byte(string(out[:]), '/'), 0))
+			if !abs && len(out) == 0 && len(rest) > 0 && rest[0] == '/' {
+				rest = rest[1:]
+			}
 		case:
 			end := strings.index_byte(rest[1:], '/')
 			end = len(rest) if end < 0 else end + 1

@@ -49,7 +49,7 @@ JSON_ESC_SEQ := [256]u64le{
 	0x0100000000000060, 0x0100000000000061, 0x0100000000000062, 0x0100000000000063, 0x0100000000000064, 0x0100000000000065, 0x0100000000000066, 0x0100000000000067,
 	0x0100000000000068, 0x0100000000000069, 0x010000000000006a, 0x010000000000006b, 0x010000000000006c, 0x010000000000006d, 0x010000000000006e, 0x010000000000006f,
 	0x0100000000000070, 0x0100000000000071, 0x0100000000000072, 0x0100000000000073, 0x0100000000000074, 0x0100000000000075, 0x0100000000000076, 0x0100000000000077,
-	0x0100000000000078, 0x0100000000000079, 0x010000000000007a, 0x010000000000007b, 0x010000000000007c, 0x010000000000007d, 0x010000000000007e, 0x010000000000007f,
+	0x0100000000000078, 0x0100000000000079, 0x010000000000007a, 0x010000000000007b, 0x010000000000007c, 0x010000000000007d, 0x010000000000007e, 0x060066373030755c,
 	0x0100000000000080, 0x0100000000000081, 0x0100000000000082, 0x0100000000000083, 0x0100000000000084, 0x0100000000000085, 0x0100000000000086, 0x0100000000000087,
 	0x0100000000000088, 0x0100000000000089, 0x010000000000008a, 0x010000000000008b, 0x010000000000008c, 0x010000000000008d, 0x010000000000008e, 0x010000000000008f,
 	0x0100000000000090, 0x0100000000000091, 0x0100000000000092, 0x0100000000000093, 0x0100000000000094, 0x0100000000000095, 0x0100000000000096, 0x0100000000000097,
@@ -71,7 +71,7 @@ JSON_ESC_SEQ := [256]u64le{
 // Whether byte `c` requires escaping inside a JSON string.
 @(private)
 needs_escape :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c < 0x20 || c == '"' || c == '\\'
+	return c < 0x20 || c == '"' || c == '\\' || c == 0x7f
 }
 
 // Writes the `\u` escapes of code point `r`, past ASCII, at `p`: a surrogate pair past U+FFFF. Returns their length.
@@ -112,7 +112,8 @@ escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u6
 		ONES :: u64(0x0101010101010101)
 		quote := v ~ (ONES * '"')
 		slash := v ~ (ONES * '\\')
-		hit := ((v - ONES * 0x20) | (quote - ONES) | (slash - ONES)) & ~v & ASCII_BYTES | v & past_ascii
+		del := v ~ (ONES * 0x7f)
+		hit := ((v - ONES * 0x20) | (quote - ONES) | (slash - ONES) | (del - ONES)) & ~v & ASCII_BYTES | v & past_ascii
 		if hit != 0 {
 			i += int(intrinsics.count_trailing_zeros(hit) >> 3)
 			break
@@ -125,10 +126,49 @@ escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u6
 	return i
 }
 
-// Whether any lane in `v` needs escaping (`< 0x20`, `"`, `\`) or is non-ASCII (`>= 0x80`).
+// Nibble-lookup tables for JSON escape classification on arm64 (`tbl` avoids a 4th compare for 0x7f).
+// Bit 0: control (< 0x20, plus >= 0x80 in `JSON_DIRTY_HI`), bit 1: '"', bit 2: '\\', bit 3: 0x7f.
+@(private)
+JSON_ESC_LO :: JSON_V{
+	0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+	0x01, 0x01, 0x01, 0x01, 0x05, 0x01, 0x01, 0x09,
+}
+
+@(private)
+JSON_ESC_HI :: JSON_V{
+	0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+}
+
+@(private)
+JSON_DIRTY_HI :: JSON_V{
+	0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+}
+
+// Whether any lane in `v` (masked by `live`, 0xFF/0x00 per lane) needs escaping (`< 0x20`, `"`, `\`, `0x7f`) or is non-ASCII (`>= 0x80`).
+// On arm64, `v - 0x20` maps clean printable ASCII (`0x20..0x7e`) to `0x00..0x5e` and maps `< 0x20` and `>= 0x7f` to `>= 0x5f`,
+// avoiding an extra `+ 1` vector op before `umaxv`.
+@(private)
+json_dirty16_masked :: #force_inline proc "contextless" (v, live: JSON_V) -> bool {
+	when ODIN_ARCH == .arm64 {
+		m := ((v - JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
+		return simd.reduce_max(m) >= 0x5f
+	} else {
+		m := (kernel.control_or_high16(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))) & live
+		return kernel.any_lane16(m)
+	}
+}
+
+// Whether any lane in `v` needs escaping (`< 0x20`, `"`, `\`, `0x7f`) or is non-ASCII (`>= 0x80`).
 @(private)
 json_dirty16 :: #force_inline proc "contextless" (v: JSON_V) -> bool {
-	return kernel.any_lane16(kernel.control_or_high16(v, false) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
+	when ODIN_ARCH == .arm64 {
+		hit := simd.runtime_swizzle(JSON_ESC_LO, v & JSON_V(0x0f)) & simd.runtime_swizzle(JSON_DIRTY_HI, simd.shr(v, JSON_V(4)))
+		return !kernel.all_zero(hit)
+	} else {
+		return kernel.any_lane16(kernel.control_or_high16(v, true) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')))
+	}
 }
 
 // Writes `s` directly at `p` (caller guarantees >= 64 B free) when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
@@ -145,12 +185,10 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		src := raw_data(s)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
-			if ok {
-				v = simd.select(simd.lanes_ne(live, JSON_V(0)), v, JSON_PAD)
-			} else {
-				v = json_short_block(src, n)
+			if !ok {
+				v, live = json_short_block(src, n), JSON_V(0xFF)
 			}
-			if !json_dirty16(v) {
+			if !json_dirty16_masked(v, live) {
 				p[0] = '"'
 				kernel.store16(p[1:], v)
 				p[1 + n] = '"'
@@ -159,9 +197,16 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		} else if n <= 32 {
 			v0 := kernel.load16(src)
 			v1 := kernel.load16(src[n - 16:])
-			d0 := kernel.control_or_high16(v0, false) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
-			d1 := kernel.control_or_high16(v1, false) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
-			if !kernel.any_lane16(d0 | d1) {
+			when ODIN_ARCH == .arm64 {
+				eq := (simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))) |
+					(simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\')))
+				clean := simd.reduce_max(simd.max(v0 - JSON_V(0x20), v1 - JSON_V(0x20)) | eq) < 0x5f
+			} else {
+				d0 := kernel.control_or_high16(v0, true) | simd.lanes_eq(v0, JSON_V('"')) | simd.lanes_eq(v0, JSON_V('\\'))
+				d1 := kernel.control_or_high16(v1, true) | simd.lanes_eq(v1, JSON_V('"')) | simd.lanes_eq(v1, JSON_V('\\'))
+				clean := !kernel.any_lane16(d0 | d1)
+			}
+			if clean {
 				p[0] = '"'
 				kernel.store16(p[1:], v0)
 				kernel.store16(p[1 + n - 16:], v1)
@@ -287,8 +332,14 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 					}
 					prev, high = v, h
 				}
-				esc := simd.lanes_lt(v, JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\'))
-				if kernel.any_lane16(esc) {
+				when ODIN_ARCH == .arm64 {
+					esc := simd.runtime_swizzle(JSON_ESC_LO, v & JSON_V(0x0f)) & simd.runtime_swizzle(JSON_ESC_HI, simd.shr(v, JSON_V(4)))
+					has_esc := !kernel.all_zero(esc)
+				} else {
+					esc := simd.lanes_lt(v, JSON_V(0x20)) | simd.lanes_eq(v, JSON_V('"')) | simd.lanes_eq(v, JSON_V('\\')) | simd.lanes_eq(v, JSON_V(0x7f))
+					has_esc := kernel.any_lane16(esc)
+				}
+				if has_esc {
 					o = json_put_esc16(base[o:], v) + o - (16 - take)
 				} else {
 					kernel.store16(base[o:], v)

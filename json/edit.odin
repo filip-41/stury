@@ -198,7 +198,8 @@ json_spell_value :: proc(
 		}
 		if n.state == .Replaced && n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && len(n.facts) == 0 {
 			bf := ov.base.format
-			same_compat := bf != nil && (bf.id == tape.FORMAT_ID_JSON || bf == as(spec))
+			same_compat := bf != nil && (bf.id == tape.FORMAT_ID_JSON || bf == as(spec) ||
+				(bf.id == tape.FORMAT_ID_JSON + tape.Format_Id(Spec.Jsonc) && ov.base.nodes[n.val.base_ref].kind < .Array))
 			if same_compat {
 				if blo, bhi, bok := edit.node_byte_span(ov.base, n.val.base_ref); bok && bhi <= u64(len(ov.base.src)) {
 					if raw := ov.base.src[blo:bhi]; kernel.index_byte(raw, '\n') < 0 {

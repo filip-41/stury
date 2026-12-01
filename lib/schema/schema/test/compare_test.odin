@@ -400,4 +400,23 @@ compare_changes_in_arms_deep_members_contains_and_enums :: proc(t: ^testing.T) {
 		defer schema.comparison_destroy(&cmp)
 		testing.expect_value(t, len(cmp.changes), 1)
 	}
+	{ // Object member changes emit in depth-first order: member `id`'s `required` and `minimum` before added `tel`.
+		c1, c2, cmp := verify_compare(t,
+			`{"type":"object","properties":{"id":{"type":"integer","minimum":0}},"required":["id"]}`,
+			`{"type":"object","properties":{"id":{"type":"integer","minimum":1},"tel":{"type":"string"}}}`,
+			.No, .No,
+		)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 3)
+		if len(cmp.changes) == 3 {
+			testing.expect_value(t, cmp.changes[0].keyword, "required")
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Widens)
+			testing.expect_value(t, cmp.changes[1].keyword, "minimum")
+			testing.expect_value(t, cmp.changes[1].effect, schema.Effect.Narrows)
+			testing.expect_value(t, cmp.changes[2].keyword, "properties")
+			testing.expect_value(t, cmp.changes[2].effect, schema.Effect.Narrows)
+		}
+	}
 }

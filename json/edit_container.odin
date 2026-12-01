@@ -217,6 +217,8 @@ detect_json_layout :: proc(cx: ^Json_Compose_Cx, c_lo, c_hi: u64, items: []Json_
 		if bytes.index_byte(gap, '/') < 0 && bytes.index_byte(gap, '\n') < 0 && bytes.index_byte(gap, ',') >= 0 {
 			l.sep = string(gap)
 		}
+	} else if len(items) == 1 && !l.multiline && is_obj && l.colon == ":" {
+		l.sep = ","
 	}
 	l.trailing_comma = cx.trailing_comma && scan_for_comma(cx.src, items[len(items) - 1].hi, c_hi - 1, cx.spec == .Json5) >= 0
 	return l

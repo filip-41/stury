@@ -89,14 +89,20 @@ conjoin_verdict :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 	queued := make(map[rules.Node_Index]bool, 16, tables)
 	defer delete(order)
 	defer delete(queued)
+	queue_conj :: proc(b: ^Builder, d: ^rules.Description, order: ^[dynamic]rules.Node_Index, queued: ^map[rules.Node_Index]bool, a: rules.Node_Index) -> bool {
+		if a == rules.NONE || a in queued^ { return true }
+		if an := &d.nodes[a]; (len(an.all_of) == 0 && len(an.any_of) != 1 && len(an.one_of) != 1) || !conjoinable_node(an) { return true }
+		if block_key(nil, i32(a), b.scope) in b.conjoined { return true }
+		return push_checked(b, order, a) && put_checked(b, queued, a, true)
+	}
 	if !push_checked(b, &order, node) || !put_checked(b, &queued, node, true) { return rules.NONE }
 	for i := 0; i < len(order); i += 1 {
-		for a in d.nodes[order[i]].all_of {
-			if a == rules.NONE || a in queued { continue }
-			if an := &d.nodes[a]; len(an.all_of) == 0 || !conjoinable_node(an) { continue }
-			if block_key(nil, i32(a), b.scope) in b.conjoined { continue }
-			if !push_checked(b, &order, a) || !put_checked(b, &queued, a, true) { return rules.NONE }
+		cn := &d.nodes[order[i]]
+		for a in cn.all_of {
+			if !queue_conj(b, d, &order, &queued, a) { return rules.NONE }
 		}
+		if len(cn.any_of) == 1 && !queue_conj(b, d, &order, &queued, cn.any_of[0]) { return rules.NONE }
+		if len(cn.one_of) == 1 && !queue_conj(b, d, &order, &queued, cn.one_of[0]) { return rules.NONE }
 	}
 	for i := len(order) - 1; i > 0; i -= 1 {
 		_ = conjoin_node(b, d, arena, tables, order[i])
@@ -110,7 +116,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 	if cached, seen := b.conjoined[ck]; seen { return cached.node }
 	if !put_checked(b, &b.conjoined, ck, Conjoined{node = rules.NONE}) { return rules.NONE }
 	n := &d.nodes[node]
-	if len(n.all_of) == 0 && n.ref == nil && n.dynamic_ref == nil { return rules.NONE }
+	if len(n.all_of) == 0 && len(n.any_of) == 0 && len(n.one_of) == 0 && n.ref == nil && n.dynamic_ref == nil { return rules.NONE }
 	if !conjoinable_node(n) { return refuse_conjoin(b, ck) }
 	Stack_Item :: struct {
 		node:  rules.Node_Index,
@@ -159,6 +165,8 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		for a in cn.all_of {
 			if !push_checked(b, &stack, Stack_Item{a, it.scope}) { return rules.NONE }
 		}
+		if len(cn.any_of) == 1 && !push_checked(b, &stack, Stack_Item{cn.any_of[0], it.scope}) { return rules.NONE }
+		if len(cn.one_of) == 1 && !push_checked(b, &stack, Stack_Item{cn.one_of[0], it.scope}) { return rules.NONE }
 	}
 	if len(parts) <= 1 { return rules.NONE }
 	merged := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = n.resource}
@@ -202,7 +210,7 @@ refuse_conjoin :: proc(b: ^Builder, ck: Block_Key) -> rules.Node_Index {
 
 @(private = "file")
 conjoinable_node :: proc "contextless" (n: ^rules.Node) -> bool {
-	return len(n.any_of) == 0 && len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil && !n.rules.unique && !arm_operands(n)
+	return len(n.any_of) <= 1 && len(n.one_of) <= 1 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil && !n.rules.unique && !arm_operands(n)
 }
 
 @(private = "file")

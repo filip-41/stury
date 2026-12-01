@@ -64,3 +64,26 @@ anchor_names_follow_the_grammar_of_their_draft :: proc(t: ^testing.T) {
 		schema.error_destroy(&e)
 	}
 }
+
+@(test)
+relative_base_dot_dot_stays_relative :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	cases := [?]struct {
+		base, ref, want: string,
+	}{
+		{"sub/rel.json", "int.json", "sub/int.json"},
+		{"sub/up.json", "../int.json", "int.json"},
+		{"sub/a/up.json", "../../int.json", "int.json"},
+		{"sub/a/up.json", "../int.json", "sub/int.json"},
+		{"/sub/up.json", "../int.json", "/int.json"},
+	}
+	for tc in cases {
+		asked: Asked
+		text := strings.concatenate({`{"$ref": "`, tc.ref, `"}`}, context.temp_allocator)
+		c, err := schema.compile_text(transmute([]u8)text, {reader = reader(), base = tc.base, loader = {load_bytes = record_uri, data = &asked}})
+		if c != nil { schema.destroy(c) }
+		schema.error_destroy(&err)
+		testing.expectf(t, asked.uri == tc.want, "base=%q ref=%q resolved to %q, want %q", tc.base, tc.ref, asked.uri, tc.want)
+	}
+}

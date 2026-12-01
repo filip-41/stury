@@ -425,7 +425,7 @@ timestamp_kind :: proc "contextless" (s: string) -> tape.Date_Kind #no_bounds_ch
 	if at == len(s) { return .Local_Datetime }
 	zone := at
 	blanks(s, &at)
-	if !at_byte(s, &at, 'Z') {
+	if !at_byte(s, &at, 'Z') && !at_byte(s, &at, 'z') {
 		at = zone
 		if !at_byte(s, &at, '+') && !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || at_byte(s, &at, ':') && !run(s, &at, 2, 2) { return .None }
 	}

@@ -334,3 +334,43 @@ test_verdict_memo_disabled_with_depth_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_deep.err.kind, check.Error_Kind.Exceeded)
 	check.result_destroy(&r_deep)
 }
+
+// Deep 1-arm `anyOf` and `oneOf` chains (> `MAX_SUB_LEVEL`) conjoin into a single verdict node and pass both with and without a sink.
+@(test)
+test_deep_single_arm_any_of_and_one_of_chains :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for is_one in ([2]bool{false, true}) {
+		b := mock.db_init()
+		cur := mock.db_node(&b, mock.make_node({.Integer}))
+		for _ in 0 ..< 260 {
+			n := mock.make_node(rules.EVERY_KIND)
+			if is_one {
+				n.one_of = mock.db_ids(&b, cur)
+			} else {
+				n.any_of = mock.db_ids(&b, cur)
+			}
+			cur = mock.db_node(&b, n)
+		}
+		b.d.root = cur
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		for with_sink in ([2]bool{false, true}) {
+			sink: check.Sink
+			defer check.sink_destroy(&sink)
+			r_ok := mock.check_text(`1`, &plan, sink = &sink if with_sink else nil)
+			testing.expectf(t, r_ok.valid && r_ok.err.kind == .None, "is_one=%v sink=%v valid input failed: %v", is_one, with_sink, r_ok.err.kind)
+			check.result_destroy(&r_ok)
+
+			sink2: check.Sink
+			defer check.sink_destroy(&sink2)
+			r_bad := mock.check_text(`"x"`, &plan, sink = &sink2 if with_sink else nil)
+			want_kind := check.Error_Kind.No_Arm if with_sink else check.Error_Kind.Wrong_Kind
+			testing.expectf(t, !r_bad.valid && r_bad.err.kind == want_kind, "is_one=%v sink=%v invalid input: valid=%v kind=%v", is_one, with_sink, r_bad.valid, r_bad.err.kind)
+			if with_sink {
+				testing.expectf(t, len(sink2.entries) > 0, "is_one=%v expected sink entry", is_one)
+			}
+			check.result_destroy(&r_bad)
+		}
+	}
+}

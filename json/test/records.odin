@@ -1344,3 +1344,26 @@ records_whole_lines_fast_path_edge_cases :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+records_concat_comment_and_ws_only_jsonc_json5 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]struct {
+		spec: json.Spec,
+		src:  string,
+	}{
+		{.Jsonc, "// only"},
+		{.Json5, "/**/"},
+		{.Jsonc, "\n// a\n/* b */ // c\n"},
+		{.Jsonc, "/* only */"},
+		{.Json5, "\x0b\u00a0\u2028\ufeff"},
+		{.Json5, "  \n"},
+	}
+	for c in cases {
+		r := json.records_open(transmute([]u8)c.src, .Concatenated, c.spec)
+		defer tape.destroy_records(&r)
+		out: [4]tape.Record
+		n := json.records_validate(&r, out[:])
+		testing.expectf(t, n == 0 && r.err == nil, "spec=%v src=%q: n=%d err=%v", c.spec, c.src, n, r.err)
+	}
+}

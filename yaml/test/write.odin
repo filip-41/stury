@@ -389,6 +389,33 @@ token_writer_and_marshal_round_trips :: proc(t: ^testing.T) {
 	testing.expect_value(t, tf.count, 0)
 }
 
+@(test)
+write_ascii_escaping_and_toml_timestamps :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// `Write_Options.ascii = true` escapes non-ASCII and control bytes with double-quoted YAML escapes.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string("[\"\\u00e9\\u0001\"]"))
+		testing.expect_value(t, jerr, nil)
+		defer json.destroy(&jdoc)
+		out, _, werr := yaml.write(&jdoc, .Yaml_1_2, {indent = 2, ascii = true}, context.temp_allocator)
+		testing.expectf(t, werr == nil, "yaml write ascii: %v", werr)
+		testing.expect_value(t, string(out), "- \"\\xe9\\x01\"\n")
+	}
+
+	// TOML datetimes (including lowercase `z` UTC and local dates) emit `!!timestamp` in YAML.
+	{
+		tsrc := transmute([]u8)string("a = 1979-05-27T07:32:00Z\nb = 1979-05-27\nc = 1979-05-27T07:32:00z\n")
+		tdoc, terr := toml.build(tsrc)
+		testing.expect_value(t, terr, nil)
+		defer toml.destroy(&tdoc)
+		out, dropped, werr := yaml.write(&tdoc, .Yaml_1_2, PRETTY, context.temp_allocator)
+		testing.expectf(t, werr == nil && dropped == {}, "toml->yaml write: err=%v dropped=%v", werr, dropped)
+		testing.expect_value(t, string(out), "a: !!timestamp 1979-05-27T07:32:00Z\nb: !!timestamp 1979-05-27\nc: !!timestamp 1979-05-27T07:32:00z\n")
+	}
+}
+
 @(private = "file")
 json_escape :: proc(s: string) -> string {
 	b := strings.builder_make(context.temp_allocator)

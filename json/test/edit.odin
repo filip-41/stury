@@ -1075,3 +1075,51 @@ edit_fast_bulk_replace_large_object_dups :: proc(t: ^testing.T) {
 	testing.expect_value(t, p0, tape.Presence.Found)
 	testing.expect_value(t, string(tape.span_bytes(&chk2, chk2.nodes[n0].lo, chk2.nodes[n0].n)), "999")
 }
+
+@(test)
+json_edit_preserves_untargeted_escapes_and_compact_single_member_sep :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Untargeted sibling string escapes (`\u00e9\/`) and scientific notation (`1e2`) stay byte-for-byte verbatim.
+	{
+		src := transmute([]u8)string("// lead\n{\"b\":1, \"a\":\"\\u00e9\\/\", \"n\":1e2}\n")
+		doc, berr := json.build(src, .Jsonc, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("b")}, edit.val_int(2))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expectf(t, cerr == nil, "commit jsonc failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "// lead\n{\"b\":2, \"a\":\"\\u00e9\\/\", \"n\":1e2}\n")
+	}
+
+	// Single-member compact object uses `,` (no space) and preserves `.Base_Ref` raw escape spelling verbatim.
+	{
+		src := transmute([]u8)string(`{"a":"x\u00e9y"}`)
+		doc, berr := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		an, ap := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		testing.expect_value(t, ap, tape.Presence.Found)
+		root_h, rerr := edit.ensure_root(&ov)
+		testing.expect_value(t, rerr, nil)
+		_, serr := edit.set_member(&ov, root_h, "b", edit.val_base_ref(an))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expectf(t, cerr == nil, "commit compact single-member failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{"a":"x\u00e9y","b":"x\u00e9y"}`)
+	}
+}

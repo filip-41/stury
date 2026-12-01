@@ -10,15 +10,16 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private = "file")
-Walk_Op_Kind :: enum u8 { Visit, Push_Step, Pop_Step, Unvisit }
+Walk_Op_Kind :: enum u8 { Visit, Push_Step, Pop_Step, Unvisit, Object_Shared, Object_Removed, Object_Added, Object_Tail }
 
 // A `Push_Step` or `Pop_Step` with no `step` enters or leaves an arm, which names itself in `via`.
 @(private = "file")
 Walk_Op :: struct {
-	kind: Walk_Op_Kind,
-	x, y: rules.Node_Index,
-	step: Maybe(tape.Step),
-	via:  string,
+	kind:       Walk_Op_Kind,
+	x, y:       rules.Node_Index,
+	idx, other: i32,
+	step:       Maybe(tape.Step),
+	via:        string,
 }
 
 @(private = "file")
@@ -73,6 +74,50 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			delete_key(&w.visited, [2]rules.Node_Index{op.x, op.y})
 		case .Visit:
 			visit_nodes(&w, op.x, op.y)
+		case .Object_Shared:
+			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			m, n := a.members[op.idx], b.members[op.other]
+			append(&w.path, tape.Name(m.name))
+			if m.required != n.required {
+				emit(&w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
+			}
+			rules_changed(&w, m.rules, n.rules)
+			pop(&w.path)
+			append(&w.ops, Walk_Op{kind = .Pop_Step, step = tape.Name(m.name)})
+			append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
+			append(&w.ops, Walk_Op{kind = .Push_Step, step = tape.Name(m.name)})
+		case .Object_Removed:
+			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			m := a.members[op.idx]
+			append(&w.path, tape.Name(m.name))
+			effect := relation(&w, nodes_or_none(m.node if !m.only_required else a.additional, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
+			emit(&w, "properties", "defined", "", effect)
+			if m.required { emit(&w, "required", "required", "", .Widens) }
+			pop(&w.path)
+		case .Object_Added:
+			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			n := b.members[op.idx]
+			append(&w.path, tape.Name(n.name))
+			effect := relation(&w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node if !n.only_required else b.additional, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
+			emit(&w, "properties", "", "defined", effect)
+			if n.required { emit(&w, "required", "", "required", .Narrows) }
+			pop(&w.path)
+		case .Object_Tail:
+			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			if a.keys != b.keys {
+				emit(&w, "propertyNames", "set" if a.keys != rules.NONE else "", "set" if b.keys != rules.NONE else "", relation(&w, nodes_or_none(a.keys, w.scratch), nodes_or_none(b.keys, w.scratch)))
+			}
+			ba, bb: [24]u8 = ---, ---
+			if len(a.patterns) + len(b.patterns) > 0 && !same_object(&w.forward, a, b) {
+				emit_numbers(&w, "patternProperties", strconv.write_int(ba[:], i64(len(a.patterns)), 10), strconv.write_int(bb[:], i64(len(b.patterns)), 10), .Unknown)
+			}
+			if len(a.dependents) + len(b.dependents) > 0 && !same_object(&w.forward, a, b) {
+				a_req, b_req, a_sch, b_sch := 0, 0, 0, 0
+				for d in a.dependents { if d.node != nil { a_sch += 1 } else { a_req += 1 } }
+				for d in b.dependents { if d.node != nil { b_sch += 1 } else { b_req += 1 } }
+				if a_req + b_req > 0 { emit_numbers(&w, "dependentRequired", strconv.write_int(ba[:], i64(a_req), 10), strconv.write_int(bb[:], i64(b_req), 10), .Unknown) }
+				if a_sch + b_sch > 0 { emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), .Unknown) }
+			}
 		}
 	}
 	return w.out[:], w.truncated || w.forward.exhausted || w.backward.exhausted
@@ -383,45 +428,18 @@ object_changed :: proc(w: ^Walk, x, y: i32) {
 	a, b := &w.old.d.objects[x], &w.new.d.objects[y]
 	in_a := member_names(a.members, w.scratch)
 	in_b := member_names(b.members, w.scratch)
-	for m in a.members {
-		append(&w.path, tape.Name(m.name))
+	for m, mi in a.members {
 		if k := first_named(&in_b, m.name); k >= 0 {
-			n := b.members[k]
-			if m.required != n.required {
-				emit(w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
-			}
-			rules_changed(w, m.rules, n.rules)
-			pop(&w.path)
-			queue_step(w, tape.Name(m.name), m.node, n.node)
+			append(&w.ops, Walk_Op{kind = .Object_Shared, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi), other = i32(k)})
 		} else {
-			effect := relation(w, nodes_or_none(m.node if !m.only_required else a.additional, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
-			emit(w, "properties", "defined", "", effect)
-			if m.required { emit(w, "required", "required", "", .Widens) }
-			pop(&w.path)
+			append(&w.ops, Walk_Op{kind = .Object_Removed, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi)})
 		}
 	}
-	for n in b.members {
+	for n, ni in b.members {
 		if first_named(&in_a, n.name) < 0 {
-			append(&w.path, tape.Name(n.name))
-			effect := relation(w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node if !n.only_required else b.additional, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
-			emit(w, "properties", "", "defined", effect)
-			if n.required { emit(w, "required", "", "required", .Narrows) }
-			pop(&w.path)
+			append(&w.ops, Walk_Op{kind = .Object_Added, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(ni)})
 		}
 	}
 	queue_step(w, tape.All{}, a.additional, b.additional, "additionalProperties")
-	if a.keys != b.keys {
-		emit(w, "propertyNames", "set" if a.keys != rules.NONE else "", "set" if b.keys != rules.NONE else "", relation(w, nodes_or_none(a.keys, w.scratch), nodes_or_none(b.keys, w.scratch)))
-	}
-	ba, bb: [24]u8 = ---, ---
-	if len(a.patterns) + len(b.patterns) > 0 && !same_object(&w.forward, a, b) {
-		emit_numbers(w, "patternProperties", strconv.write_int(ba[:], i64(len(a.patterns)), 10), strconv.write_int(bb[:], i64(len(b.patterns)), 10), .Unknown)
-	}
-	if len(a.dependents) + len(b.dependents) > 0 && !same_object(&w.forward, a, b) {
-		a_req, b_req, a_sch, b_sch := 0, 0, 0, 0
-		for d in a.dependents { if d.node != nil { a_sch += 1 } else { a_req += 1 } }
-		for d in b.dependents { if d.node != nil { b_sch += 1 } else { b_req += 1 } }
-		if a_req + b_req > 0 { emit_numbers(w, "dependentRequired", strconv.write_int(ba[:], i64(a_req), 10), strconv.write_int(bb[:], i64(b_req), 10), .Unknown) }
-		if a_sch + b_sch > 0 { emit_numbers(w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), .Unknown) }
-	}
+	append(&w.ops, Walk_Op{kind = .Object_Tail, x = rules.Node_Index(x), y = rules.Node_Index(y)})
 }

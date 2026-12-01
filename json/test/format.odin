@@ -542,3 +542,51 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	testing.expect_value(t, end_err, nil)
 	testing.expect_value(t, string(tok_text), `{"ok":"good"}`)
 }
+
+// DEL (0x7f) is escaped as `\u007f` consistently across `json.marshal`, `json.write` (from non-JSON documents),
+// and `json.Writer` across short, mid, long, UTF-8 mixed, and `ascii = true` paths.
+@(test)
+write_escapes_del_0x7f_consistently :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]struct {
+		raw:        string,
+		want_utf8:  string,
+		want_ascii: string,
+	}{
+		{"\x01\x7f", `"\u0001\u007f"`, `"\u0001\u007f"`},
+		{"short\x7fend", `"short\u007fend"`, `"short\u007fend"`},
+		{"0123456789abcdef\x7fxyz", `"0123456789abcdef\u007fxyz"`, `"0123456789abcdef\u007fxyz"`},
+		{"0123456789abcdef0123456789abcdef\x7ftail", `"0123456789abcdef0123456789abcdef\u007ftail"`, `"0123456789abcdef0123456789abcdef\u007ftail"`},
+		{"é\x7f😀", "\"é\\u007f😀\"", `"\u00e9\u007f\ud83d\ude00"`},
+	}
+	for c in cases {
+		for ascii in ([2]bool{false, true}) {
+			want := c.want_ascii if ascii else c.want_utf8
+			s := c.raw
+
+			// 1. `json.marshal`
+			mbuf, merr := json.marshal(&s, {ascii = ascii})
+			defer delete(mbuf)
+			testing.expectf(t, merr == nil && string(mbuf) == want, "marshal ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(mbuf), want, merr)
+
+			// 2. `json.Writer` (`json.token`)
+			w: json.Writer
+			testing.expect_value(t, json.writer_start(&w, {ascii = ascii}), nil)
+			testing.expect_value(t, json.token(&w, .String, s), nil)
+			tbuf, terr := json.writer_end(&w)
+			defer delete(tbuf)
+			testing.expectf(t, terr == nil && string(tbuf) == want, "token ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(tbuf), want, terr)
+
+			// 3. `json.write` on a non-JSON `write.Token_Tape` document (exercises `put_text_of` -> `put_string`)
+			tt: write.Token_Tape
+			testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+			defer write.token_tape_drop(&tt)
+			testing.expect_value(t, write.token_tape_take(&tt, .String, s), nil)
+			doc, derr := write.token_tape_document(&tt)
+			testing.expect_value(t, derr, nil)
+			wbuf, _, werr := json.write(&doc, .Json, {ascii = ascii})
+			defer delete(wbuf)
+			testing.expectf(t, werr == nil && string(wbuf) == want, "write ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(wbuf), want, werr)
+		}
+	}
+}
