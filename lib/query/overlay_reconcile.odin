@@ -81,6 +81,13 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 		defer release(h, cur.val)
 		if is_same_provenance(ov, cur.val, cur.target, cur.base_node) { continue }
 		cur_kind, val_type := edit.node_kind(ov, cur.target), type_of(cur.val)
+		if (cur_kind == .Object && val_type == .Object) || (cur_kind == .Array && val_type == .Array) {
+			if cur.val.kind == .Overlay {
+				if ob, eh, src_n, valid := resolve_overlay(cur.val); valid && len(src_n.facts) > 0 && (ob.ov != ov || eh != cur.target) {
+					copy_overlay_node_facts(ov, cur.target, src_n) or_return
+				}
+			}
+		}
 
 		if cur_kind == .Object && val_type == .Object {
 			eff, owned_keys, merr := edit.effective_members(ov, cur.target, alloc)

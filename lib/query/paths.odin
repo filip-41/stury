@@ -624,7 +624,11 @@ del_sorted :: proc(h: ^Heap, v: Value, paths: []Value) -> (res: Value, status: S
 			continue
 		}
 		sub := get(h, f.out, key) or_return
-		if t := type_of(sub); t == .Null || t == .Absent {
+		next_is_fact := len(items_of(f.paths[f.i])) == f.depth + 2
+		if next_is_fact {
+			_, _, next_is_fact = fact_step(h, items_of(f.paths[f.i])[f.depth + 1])
+		}
+		if t := type_of(sub); t == .Absent || (t == .Null && !(next_is_fact && (sub.kind == .Overlay || sub.kind == .Node || f.out.kind == .Overlay))) {
 			release(h, sub)
 			f.i = j
 			continue
