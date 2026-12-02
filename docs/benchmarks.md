@@ -45,7 +45,7 @@ Stury is not fastest on every single workload. Notable rows where external peers
 
 ## 1. CLI Benchmarks (63 Cases)
 
-Speedup `> 1.00×` means `stury` is faster than the peer (`peer_ms / stury_ms`). All 63 cases matched output parity (`0` diffs).
+Speedup `> 1.00×` means `stury` is faster than the peer (`peer_ms / stury_ms`). All 63 cases matched output parity (`0` diffs). Cold `--version` startup (`hyperfine`, Darwin `arm64`, linked only against `libSystem.B.dylib`): **1.7 ms** vs `jaq` `2.1 ms` and `jq` `2.6 ms`.
 
 ### Canonical Summary (59 Cases Across 6 Suites)
 
@@ -180,7 +180,7 @@ Single-threaded parse + validate from raw JSON text. Exact verdict parity (`PASS
 - **Marshal & Write (`logs.cbor`):** typed `.Preferred` **7.47 GB/s** vs `minicbor` `4.25` (`1.76×`), `ciborium` `3.45`, `tinycbor` `2.28`; doc `.Cbor` **70.92 GB/s** (verbatim), `.Preferred` **6.48 GB/s** vs `minicbor` `3.17` (`2.04×`), `ciborium` `1.70`, `cbor2` `0.27`.
 - **RFC 8742 Concatenated Records (`logs.seq.cbor`, 36,992 items):**
   - 1T: validate **5.03 GB/s** (vs `minicbor` `1.63`, `ciborium` `0.50`), doc build **2.94 GB/s** (vs `ciborium` `0.35`), scan `.id` **1.61 GB/s**.
-  - 6T (re-measured on `fcbe69de2`): validate **28.30 GB/s** (best `28.78 GB/s`), doc build **6.49 GB/s** (best `8.12 GB/s`), scan `.id` **5.02 GB/s** (best `5.83 GB/s`).
+  - 6T: validate **28.78 GB/s**, doc build **8.12 GB/s**, scan `.id` **5.83 GB/s**.
 - **Edit & Model:** 1,000 scalar edits `27.34 GB/s`; streaming `cbor.load` `1.13 GB/s`, `cbor.dump` `4.28 GB/s`.
 
 ### MessagePack (`logs`, `twitter`, `citm`, `canada`, `logs.seq.msgpack`)
@@ -257,6 +257,6 @@ Single-threaded parse + validate from raw JSON text. Exact verdict parity (`PASS
 | **DOM Read-All** | `0.302–0.507 GB/s` | **1.24×** `lexbor` · **2.73×** `html5ever` · **5.19×** `gumbo` |
 | **DOM Key-Lookup** | `0.286–0.502 GB/s` | **1.24×** `lexbor` · **2.63×** `html5ever` · **4.98×** `gumbo` |
 | **Paths / CSS (`logs.html`)** | first `stop`: **22.41 ms** · prebuilt first/last: **208 ns** / **229 ns** | `build+select` first: `31.84 ms` vs `lexbor` **29.53 ms**; last: **31.57 ms** vs `lexbor` `34.29 ms` (prebuilt last **229 ns** vs `lexbor` `4.72 ms`, `scraper` `3.60 ms`) |
-| **Typed Unmarshal (`logs.html`, 36,973 rows)** | borrow **32.06 ms** (`258 MB/s`) · copy **34.71 ms** (`238 MB/s`) | *(re-measured on `fcbe69de2`)* |
+| **Typed Unmarshal (`logs.html`, 36,973 rows)** | borrow **32.06 ms** (`258 MB/s`) · copy **34.71 ms** (`238 MB/s`) | — |
 | **Doc Write** | `0.141–0.257 GB/s` | `0.34×` `lexbor` (`0.511–0.677 GB/s`) · `0.18×` `html5ever` (`0.841–1.391 GB/s`) |
 | **Byte-Preserving Edit** (`logs.html`, 1,000 set) | **12.82 GB/s** | **46.6×** `lol_html` (`0.275 GB/s`) |

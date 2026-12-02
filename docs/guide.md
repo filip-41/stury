@@ -12,7 +12,7 @@ odin build . -collection:stury=vendor/stury -o:speed
 ```
 
 - **Toolchain:** Odin `master` (LLVM 22).
-- **Targets:** 64-bit little-endian (`amd64` and `arm64` on macOS, Linux, and Windows) plus freestanding `wasm32` (with `+tail-call`). On `amd64`, AVX2 and AVX-512BW kernels are selected at runtime.
+- **Targets:** 64-bit little-endian (`amd64` and `arm64` on macOS, Linux, and Windows) plus freestanding `wasm32` (with `+tail-call`). On `amd64`, AVX2 (+ BMI/PCLMULQDQ) kernels are selected at runtime over an x86-64-v2 floor.
 
 You can import either:
 
@@ -98,6 +98,7 @@ main :: proc() {
 | `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
 | `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
 | `stury:lib/schema/schema` | JSON Schema (Drafts 4–2020-12): compile, infer, sample, compare, Basic reports |
+| `stury:lib/schema/ddl` | SQL `CREATE TABLE` DDL compiler producing compiled schema plans (`stury.schema_compile_ddl`) |
 | `stury:lib/schema/model` | Typed Odin models: validation rules, defaults, carriers, load/dump, redaction, RFC 9457 problems, Odin codegen |
 | `stury:lib/ops/{edit,diff,write,typed,css}` | Low-level overlay editing, structural diff/RFC 6902 patch, streaming token writers, typed read plans, CSS selectors |
 
@@ -109,7 +110,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | --- | --- |
 | `stury:json` | `.Json` (RFC 8259), `.Jsonc`, `.Json5` |
 | `stury:dsv` | `.Csv`, `.Tsv`, `.Plain` |
-| `stury:toml` | `.Toml_1_0`, `.Toml_1_1` |
+| `stury:toml` | `.Toml_1_0`, `.Toml_1_1` (default) |
 | `stury:yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
 | `stury:xml` | `.Xml` |
 | `stury:html` | `.Html`, `.Fragment` |
@@ -118,7 +119,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 
 Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options`). Passing options belonging to another format family returns `tape.Bad_Option`.
 
-`stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`).
+`stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:toml` package default, `stury:engine`, and the CLI).
 
 ## Errors
 
@@ -254,7 +255,7 @@ defer stury.destroy_commit_result(&res)
 // `res.bytes` holds the updated JSONC bytes with untouched comments preserved.
 ```
 
-Use `stury.commit_document(&ov)` when you also want an incrementally spliced `tape.Document` back without re-parsing untouched spans. For low-level container mutations (`remove_path`, `set_fact`, `insert`, etc.), import `stury:lib/ops/edit` directly.
+Use `stury.commit_document(&ov)` when you also want an incrementally spliced `tape.Document` back without re-parsing untouched spans. For low-level container mutations (`del_path`, `set_fact`, `insert_member`, `insert_element`, etc.), import `stury:lib/ops/edit` directly.
 
 ## Typed `unmarshal` and `marshal`
 
@@ -325,8 +326,8 @@ import "stury:json"
 import "stury:stury"
 
 prog, errs := stury.jq_compile(".items[] | select(.n > 5) | .name")
-if len(errs) > 0 { return }
 defer stury.jq_destroy(prog)
+if len(errs) > 0 { return }
 
 emit :: proc(ctx: rawptr, out_json: []u8) -> bool {
 	fmt.println(string(out_json))
@@ -421,7 +422,7 @@ Use `model.Registry` to register naming conventions, default values, factories, 
 
 ## Table and Markdown rendering (`stury:render`)
 
-`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders any `tape.Document` or slice of documents into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, automatically right-aligning numeric columns:
+`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders any `tape.Document` — or a slice of documents via `render.write_table_docs` / `render.write_markdown_docs` — into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, automatically right-aligning numeric columns:
 
 ```odin
 import "core:fmt"

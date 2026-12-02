@@ -42,7 +42,7 @@
 
 Lowers static Selectors Level 4 into flat contiguous arrays (`complexes`, `compounds`, `tests`, `text`) indexed by 8-byte `Run{lo, n}`, with 32-byte `Test` entries (`payload: match{name, value} | nth{a, b}`, `list: Run`, `kind`, `op`, `flags: {.Fold, .Last, .Of_Type}`):
 
-- **Supported subset:** Comma lists, combinators (descendant, `>`, `+`, `~`), `*`/type, `#id`/`[id=v]`, `.class`/`[class~=v]`, all 7 attribute operators with `i`/`s`, `:is`/`:where`/`:not`/`:has` (nested `:has` refused), `:root`, `:empty`, `:nth-[last-](child|of-type)` (`An+B`, `odd`/`even`, `of S`), and `:first-*`/`:last-*`/`:only-*`.
+- **Supported subset:** Comma lists, combinators (descendant, `>`, `+`, `~`), `*`/type, `#id`/`[id=v]`, `.class`/`[class~=v]`, all 7 attribute operators with `i`/`s`, `:is`/`:where`/`:not`/`:has` (nested `:has` refused), `:root`, `:empty`, `:nth-child`, `:nth-last-child`, `:nth-of-type`, `:nth-last-of-type` (`An+B`, `odd`/`even`, `of S`), and `:first-*`/`:last-*`/`:only-*`.
 - **Bounds & escapes:** `scan_escape` decodes up to 6 hex digits + optional whitespace (`0`/surrogates/`> U+10FFFF` -> `U+FFFD`). Compile enforces `MAX_NESTING` (32) and cumulative `MAX_COMPOUNDS` (256), bounding matcher depth at compile time.
 
 ### Iterative Matcher (`select.odin`)

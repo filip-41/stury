@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C++11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema 2020-12 streaming validation, jq queries, and RFC 9535 JSONPath queries across all 19 registered format specs.
+`capi/stury.h` exposes a C99/C11/C++11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, and RFC 9535 JSONPath queries across all 19 registered format specs.
 
 ## Building `libstury`
 
@@ -29,7 +29,7 @@ python3 tools/test_capi.py
 
 ### Version
 
-`capi/stury.h` defines `STURY_VERSION_STRING` (`"0.3.0"`) and exports:
+`capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`3`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.3.0"`), and exports:
 
 ```c
 const char *stury_version(void); /* returns static NUL-terminated "0.3.0" */
@@ -161,7 +161,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Arena**: `stury_arena_new`, `stury_arena_reset`, `stury_arena_free`
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
 - **Documents & conversion**: `stury_validate`, `stury_build`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_convert`
-- **JSON Schema 2020-12**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`
+- **JSON Schema (Drafts 4–2020-12, defaulting to 2020-12)**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`
 - **Lossless overlay editing (RFC 6901 JSON Pointer paths)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_raw`, `stury_overlay_set_string`, `stury_overlay_set_int`, `stury_overlay_del_path`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format)
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`
 - **RFC 9535 JSONPath**: `stury_jsonpath_compile`, `stury_jsonpath_free`, `stury_jsonpath_eval`

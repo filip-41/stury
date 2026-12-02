@@ -4,7 +4,7 @@ stury \- multi\-format data processor for JSON, YAML, TOML, XML, HTML,
 CSV/TSV, CBOR, and MessagePack
 .SH SYNOPSIS
 .B stury
-[\-bcCMnRrsSaej0V] [\-\-tab|\-\-indent
+[\-bcCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
 .IR n ]
 [\-\-unbuffered] [\-\-arg
 .IR name " " value ]
@@ -102,6 +102,7 @@ CSV/TSV, CBOR, and MessagePack
 .B stury diff
 \-\-shape [\-\-from
 .IR format ]
+[\-\-compat backward|forward|full] [\-\-json] [\-\-ranges]
 .I old new
 .br
 .B stury diff
@@ -117,11 +118,31 @@ CSV/TSV, CBOR, and MessagePack
 .I file
 \-\-new\-schema
 .I file
-[\-\-compat backward|forward|full] [\-\-json]
+[\-\-compat backward|forward|full] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-\-json]
 .br
 .B stury diff
-\-\-schema
-.I file data
+\-\-old\-schema
+.I file
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert]
+.I data
+.br
+.B stury diff
+.I data
+\-\-new\-schema
+.I file
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert]
 .br
 .B stury schema infer
 [\-\-from
@@ -130,6 +151,9 @@ CSV/TSV, CBOR, and MessagePack
 .IR format ]
 [\-\-infer] [\-\-ranges] [\-\-threads
 .IR n ]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S]
 [\fIfile\fR...]
 .br
 .B stury schema sample
@@ -145,6 +169,9 @@ CSV/TSV, CBOR, and MessagePack
 .IR dir ]
 [\-\-schema\-draft
 .IR d ]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S]
 .I schema
 .br
 .B stury schema odin|gen
@@ -170,8 +197,9 @@ JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML
 (1.0 and 1.1, defaulting to 1.1), YAML 1.2, XML 1.0, HTML5, CBOR, and
 MessagePack.
 It accepts jq 1.8.2's standard command\-line options (excluding
-\-\-run\-tests, \-\-debug\-dump\-disasm, and \-\-debug\-trace) and follows
-jq's exit codes.
+\-\-argfile, \-\-run\-tests, \-\-debug\-dump\-disasm, and \-\-debug\-trace)
+and follows jq's exit codes (with \-\-indent defaulting to 2, or \-1 for
+tabs).
 The jq filter language is described in
 .BR jq (1).
 This page covers stury's subcommands, options, formats, and differences
@@ -230,9 +258,9 @@ different).
 compares two schemas for backward/forward inclusion with counterexample
 witnesses; \fB\-\-compat backward|forward|full\fR selects the exit
 condition.
-\fB\-\-schema\fR \fIschema data\fR (or one schema plus one data file)
-validates data and reports properties present in the data that are not
-described by the schema.
+\fB\-\-old\-schema\fR \fIschema data\fR (or \fIdata\fR
+\fB\-\-new\-schema\fR \fIschema\fR) validates data and reports properties
+present in the data that are not described by the schema.
 .TP
 .B schema infer
 Infers a Draft 2020\-12 JSON Schema from one or more inputs.
@@ -253,7 +281,10 @@ Exits 1 if the schema uses a keyword that cannot be represented in Odin
 types.
 .TP
 .B schema check \fR/ \fBschema diff
-Aliases for \fBstury check\fR and \fBstury diff\fR.
+\fBschema check\fR is an alias for \fBstury check\fR.
+\fBschema diff\fR is an alias for \fBstury diff \-\-schema\fR (implies
+\fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
+compares two schemas directly).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
 \fB\-\-opt=value\fR.
@@ -269,9 +300,10 @@ Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
 \fByaml:merge\fR, \fBxml\fR (\fBxml1.0\fR), \fBhtml\fR (\fBhtm\fR,
 \fBhtml5\fR), \fBhtml:fragment\fR, \fBcbor\fR, \fBcbor:preferred\fR,
 \fBcbor:deterministic\fR, \fBcbor:length_first\fR, \fBmsgpack\fR
-(\fBmpk\fR), and \fBmsgpack:compact\fR.
+(\fBmpk\fR, \fBmsgpk\fR), and \fBmsgpack:compact\fR (\fBmpk:compact\fR).
 Without \fB\-\-from\fR, each named file's extension picks the format
-(\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR, \fB.ndjson\fR/\fB.jsonl\fR,
+(\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR,
+\fB.ndjson\fR/\fB.jsonl\fR/\fB.ldjson\fR/\fB.jsonlines\fR,
 \fB.jsonseq\fR, \fB.csv\fR, \fB.tsv\fR/\fB.tab\fR, \fB.dsv\fR,
 \fB.toml\fR, \fB.yaml\fR/\fB.yml\fR,
 \fB.xml\fR/\fB.xhtml\fR/\fB.svg\fR/\fB.rss\fR/\fB.atom\fR/\fB.plist\fR,
@@ -285,7 +317,8 @@ Accepts all \fB\-\-from\fR formats plus two output\-only renderers:
 for numeric columns) and \fBmarkdown\fR (alias \fBmd\fR,
 GitHub\-Flavored Markdown pipe tables).
 Binary output (\fBcbor*\fR, \fBmsgpack*\fR) is refused with exit 2 when
-stdout is a terminal.
+stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
+\fB\-\-indent\fR values greater than 0.
 .TP
 .B \-\-seq
 Read and write RFC 7464 JSON text sequences (0x1E\-delimited records).
@@ -361,13 +394,14 @@ Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
 suppresses the header row of \fB\-\-to table\fR).
 .TP
 \fB\-\-yaml\-schema\fR \fIcore|json|failsafe\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
-YAML 1.2 schema dialect (default \fBcore\fR), \fB<<\fR merge key expansion,
-and alias byte\-expansion cap.
+YAML 1.2 schema dialect for YAML input or output (\fB\-\-to yaml\fR,
+default \fBcore\fR), \fB<<\fR merge key expansion, and alias
+byte\-expansion cap (default max(8 MiB, 100 * input_bytes)).
 .TP
 \fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-expansion\-limit\fR \fIn\fR, \fB\-\-unread\-entities\fR
 XML repeated\-element array normalization (\fBschema\fR requires
-\fB\-\-schema\fR), internal DTD entity expansion cap, and undeclared entity
-handling.
+\fB\-\-schema\fR), internal DTD entity expansion cap (default
+max(8 MiB, 100 * input_bytes)), and undeclared entity handling.
 .SS Editing, Formatting, Diff, and Schema Options
 .TP
 .B \-i\fR, \fB\-\-in\-place
@@ -391,6 +425,11 @@ Options for \fBdiff\fR (\fB\-\-facts\fR also reports dropped facts in
 .TP
 \fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem\fR
 JSON Schema and SQL DDL validation, comparison, and reporting options.
+.TP
+\fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
+Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
+\fBschema sample\fR (\fB\-\-count\fR, \fB\-\-seed\fR, \fB\-\-invalid\fR,
+\fB\-\-comments\fR), and \fBschema odin\fR/\fBgen\fR (\fB\-\-package\fR).
 .SS Parallelism and Budgets
 .TP
 .BI \-\-threads " n"
@@ -399,8 +438,9 @@ Defaults to scaling with available cores on large inputs and multi\-file
 runs; \fB\-\-threads 1\fR disables worker threads.
 .TP
 \fB\-\-max\-depth\fR \fIn\fR, \fB\-\-max\-memory\fR \fIn\fR, \fB\-\-max\-steps\fR \fIn\fR, \fB\-\-max\-nodes\fR \fIn\fR
-Resource budgets for container nesting depth, query heap bytes, evaluator
-steps, and document tape nodes.
+Resource budgets for container nesting depth (default 10000), query heap
+bytes, evaluator steps, and document tape nodes (all three unlimited by
+default).
 .SH EXIT STATUS
 .TP
 .B 0
@@ -430,7 +470,63 @@ skipped bad records under \fB\-\-skip\-bad\fR.
 .TP
 .I N
 Explicit exit code passed to \fBhalt_error(\fIN\fB)\fR.
+.SH EXAMPLES
+Query a JSON document with a jq filter:
+.PP
+.RS
+.EX
+stury '.services[] | select(.enabled) | .name' config.json
+.EE
+.RE
+.PP
+Evaluate an RFC 9535 JSONPath query with source provenance:
+.PP
+.RS
+.EX
+stury \-\-jsonpath \-\-where '$.items[?@.ok].id' data.yaml
+.EE
+.RE
+.PP
+Validate a YAML file against a JSON Schema with RFC 9457 Problem Details
+output:
+.PP
+.RS
+.EX
+stury check \-\-schema schema.json \-\-report problem \-\-redact /auth/token config.yaml
+.EE
+.RE
+.PP
+Convert TOML to a GitHub\-Flavored Markdown table:
+.PP
+.RS
+.EX
+stury fmt \-\-to markdown config.toml
+.EE
+.RE
+.PP
+Edit a TOML or JSONC file in place while preserving comments and untouched
+layout:
+.PP
+.RS
+.EX
+stury edit \-i '.server.port = 9090' config.toml
+.EE
+.RE
+.PP
+Compare two files by element key or check backward schema compatibility:
+.PP
+.RS
+.EX
+stury diff \-\-key .users=id old.yaml new.yaml
+stury schema diff \-\-compat backward v1.schema.json v2.schema.json
+.EE
+.RE
 .SH ENVIRONMENT
+.TP
+.B HOME
+Home directory used to locate the user's default jq library file
+(\fI~/.jq\fR).
+Falls back to \fBUSERPROFILE\fR on Windows.
 .TP
 .B NO_COLOR
 When set to a non\-empty value, disables automatic color output on terminals
@@ -446,7 +542,8 @@ surrogates, invalid UTF\-8, and \fBNaN\fR in \fBfromjson\fR).
 Use \fB\-\-from jsonc\fR or \fB\-\-from json5\fR for relaxed JSON.
 .IP \(bu 2
 Integers are exact past 2^53 while non\-integer decimals are IEEE 754
-doubles (no decNumber; \fBhave_decnum\fR is \fBfalse\fR).
+doubles (no decNumber; \fBhave_decnum\fR is \fBfalse\fR), and \fB\-0.0\fR
+renders as \fB0\fR.
 .IP \(bu 2
 Binary strings from CBOR, MessagePack, and YAML \fB!!binary\fR have native
 \fBtype == "bytes"\fR and serialize to JSON as base64.
@@ -454,17 +551,23 @@ Binary strings from CBOR, MessagePack, and YAML \fB!!binary\fR have native
 Path steps \fB{"fact": "..."}\fR (shorthand \fB.@comment\fR, \fB.&attr\fR)
 read and edit node metadata facts.
 .IP \(bu 2
+\fBlimit\fR and \fBskip\fR validate that their count is numeric eagerly,
+and update bodies destructuring with \fB?//\fR evaluate cleanly.
+.IP \(bu 2
 \fBstrftime\fR follows glibc C\-locale formatting on all platforms,
 \fBgamma\fR is always log\-gamma, \fBgmtime\fR does not overflow past year
-2^31, and \fBsort\fR preserves input order on \fBnan\fR keys.
+2^31, \fBsort\fR preserves input order on \fBnan\fR keys, and
+\fBerf\fR/\fBerfc\fR/\fBjn\fR/\fByn\fR use pure\-Odin implementations
+(bit\-exact across platforms; may differ by 1 ULP from platform libm).
 .IP \(bu 2
 Regular expressions use stury's Oniguruma\-compatible engine with Unicode
 17.0 properties and linear\-time handling of ambiguous loops.
 .IP \(bu 2
-\fB\-\-run\-tests\fR, \fB\-\-debug\-dump\-disasm\fR, and \fB\-\-debug\-trace\fR
-are not supported.
+\fB\-\-argfile\fR, \fB\-\-run\-tests\fR, \fB\-\-debug\-dump\-disasm\fR, and
+\fB\-\-debug\-trace\fR are not supported.
 .SH SEE ALSO
 .BR jq (1),
-\fIdocs/cli.md\fR,
-\fIdocs/guide.md\fR,
-\fIdocs/capi.md\fR
+.UR https://github.com/filip\-41/stury
+stury repository and documentation
+.UE
+(\fIdocs/cli.md\fR, \fIdocs/guide.md\fR, \fIdocs/capi.md\fR)

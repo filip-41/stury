@@ -39,8 +39,8 @@
   normalized-path provenance via `--where`, and deterministic query plan pinning via `--plan-out` and `--plan-file`.
 - Tabular rendering via `--to table` and `--to markdown` (alias `--to md`).
 - Schema and diff additions: `check --report lines|basic|problem` (RFC 9457 Problem Details), `schema check`,
-  `schema diff`, `schema odin` (alias `schema gen`), and `diff --shape`, `--patch` (RFC 6902), `--json`, `--facts`,
-  `--key`, `--set`, and `--position`.
+  `schema diff` (implies `--schema`), `schema odin` (alias `schema gen`), and `diff --shape`, `--patch` (RFC 6902),
+  `--json`, `--facts`, `--key`, `--set`, and `--position`.
 - Overlay-backed `edit` adds `--reflow` alongside `--diff`, `--check`, and `--in-place`, and supports XML and HTML
   element reordering, YAML anchored node edits when aliases are updated or removed, and multi-section TOML removals.
 - Additional format and safety controls: `--xml-arrays auto|always|schema`, `--yaml-schema core|json|failsafe`,

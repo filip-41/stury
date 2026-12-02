@@ -13,7 +13,7 @@ On top of filter execution, `stury` provides five subcommands:
 The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
 
 ```sh
-stury [-c] [-r] [-j] [-0|--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
+stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
       [-n] [-R] [-s] [-e] [-f FILE] [-L DIR] [--seq] [--stream|--stream-errors]
       [--jsonpath|--path] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
       [--with NAME=[FORMAT:]PATH]... [--each] [--no-filename]
@@ -37,11 +37,13 @@ stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [-i|--in-place|--check|--dif
 
 stury diff [--from FORMAT] [--patch] [--set|--position] [--key [PATH=]MEMBER]...
            [--facts] [--json] OLD NEW
-stury diff --shape [--from FORMAT] OLD NEW
+stury diff --shape [--from FORMAT] [--compat backward|forward|full] [--json] [--ranges] OLD NEW
 stury diff --schema [--compat backward|forward|full] [--schema-ref DIR] [--schema-draft D]
            [--format-assert] [--json] OLD NEW
-stury diff --old-schema FILE --new-schema FILE [--compat backward|forward|full] [--json]
-stury diff --schema FILE DATA | stury diff --old-schema FILE DATA | stury diff DATA --new-schema FILE
+stury diff --old-schema FILE --new-schema FILE [--compat backward|forward|full]
+           [--schema-ref DIR] [--schema-draft D] [--format-assert] [--json]
+stury diff --old-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] DATA
+stury diff DATA --new-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
 
 stury schema infer [--from FORMAT] [--to FORMAT] [--infer] [--ranges] [--threads N] [LAYOUT] [FILE...]
 stury schema sample [--from FORMAT] [--to FORMAT] [--count N] [--seed N] [--invalid] [--comments]
@@ -70,7 +72,7 @@ printf '{"foo": 01}' | stury check
 
 # Convert TOML to an aligned terminal table or Markdown pipe table
 stury fmt --to table config.toml
-stury --from csv '.[] | select(.score | tonumber >= 90)' --to markdown scores.csv
+stury --from csv 'select(.score | tonumber >= 90)' --to markdown scores.csv
 
 # Edit a JSONC or YAML file in place while keeping comments and untouched layout
 stury edit -i '.version = "0.3.0"' config.jsonc
@@ -99,11 +101,11 @@ Long options taking a single argument accept both `--opt VALUE` and `--opt=VALUE
 
 ### jq-compatible options
 
-`stury` accepts jq 1.8.2's standard options (`-c`/`--compact-output`, `-r`/`--raw-output`, `-j`/`--join-output`, `-0`/`--raw-output0`, `-a`/`--ascii-output`, `-S`/`--sort-keys`, `-C`/`--color-output`, `-M`/`--monochrome-output`, `--tab`, `--indent N` for `-1..7`, `--unbuffered`, `-b`/`--binary`, `-n`/`--null-input`, `-R`/`--raw-input`, `-s`/`--slurp`, `-e`/`--exit-status`, `-f`/`--from-file`, `-L`/`--library-path`, `--seq`, `--stream`, `--stream-errors`, `--arg`, `--argjson`, `--rawfile`, `--slurpfile`, `--args`, `--jsonargs`, `-h`/`--help`, `-V`/`--version`, `--build-configuration`).
+`stury` accepts jq 1.8.2's standard options (`-c`/`--compact-output`, `-r`/`--raw-output`, `-j`/`--join-output`, `--raw-output0`, `-a`/`--ascii-output`, `-S`/`--sort-keys`, `-C`/`--color-output`, `-M`/`--monochrome-output`, `--tab`, `--indent N` for `-1..7` with default `2` and `-1` for tabs, `--unbuffered`, `-b`/`--binary`, `-n`/`--null-input`, `-R`/`--raw-input`, `-s`/`--slurp`, `-e`/`--exit-status`, `-f`/`--from-file`, `-L`/`--library-path`, `--seq`, `--stream`, `--stream-errors`, `--arg`, `--argjson`, `--rawfile`, `--slurpfile`, `--args`, `--jsonargs`, `-h`/`--help`, `-V`/`--version`, `--build-configuration`).
 
 Color output is automatic when stdout is a terminal and `-r` is not set, unless `NO_COLOR` is set to a non-empty value or `-M` is given. `$JQ_COLORS` is parsed with jq's colon-separated SGR format.
 
-jq's internal test/debug flags (`--run-tests`, `--debug-dump-disasm`, `--debug-trace`) are not implemented and return exit `2`.
+jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `--debug-dump-disasm`, `--debug-trace`) are not implemented and return exit `2`.
 
 ### Formats and framing
 
@@ -142,7 +144,7 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
 | Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
 
-Binary output (`--to cbor*`, `--to msgpack*`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets.
+Binary output (`--to cbor*`, `--to msgpack*`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets, and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
 
 #### Table and Markdown output (`--to table`, `--to markdown`)
 
@@ -154,7 +156,7 @@ Both renderers collect output values into a grid, auto-aligning numeric columns 
 
 #### Format-specific options
 
-Passing a format-specific input option with an incompatible `--from` format or file extension is a usage error (exit `2`).
+Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--seq` with an incompatible format or file extension is a usage error (exit `2`).
 
 | Option | Applies to | Behaviour |
 | --- | --- | --- |
@@ -169,11 +171,11 @@ Passing a format-specific input option with an incompatible `--from` format or f
 | `--out-no-header` | CSV / TSV / Plain / `table` output | Omit the header row. |
 | `--crlf` | CSV / TSV / Plain output | Write `\r\n` line endings. |
 | `--grow-header` | CSV / TSV / Plain output | Buffer rows and write a header containing the union of all keys seen (sorted under `-S`). |
-| `--yaml-schema MODE` | YAML input/output | YAML 1.2 schema dialect: `core` (default), `json`, or `failsafe`. |
+| `--yaml-schema MODE` | YAML input or output (`--to yaml`) | YAML 1.2 schema dialect: `core` (default), `json`, or `failsafe`. Valid whenever input or output is YAML. |
 | `--merge-keys` | YAML input | Enable `<<` YAML merge keys (upgrades `yaml` to `yaml:merge`). |
-| `--alias-limit N` | YAML input | Cap total expanded bytes from YAML aliases (positive integer). |
+| `--alias-limit N` | YAML input | Cap total expanded bytes from YAML aliases (positive integer; default `max(8 MiB, 100 * input_bytes)`). |
 | `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema FILE` to wrap elements declared as arrays even when only one appears). |
-| `--expansion-limit N` | XML input | Cap total expanded bytes from internal-subset DTD entities. |
+| `--expansion-limit N` | XML input | Cap total expanded bytes from internal-subset DTD entities (default `max(8 MiB, 100 * input_bytes)`). |
 | `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
 
 ### Query modes and diagnostics
@@ -197,12 +199,12 @@ Passing a format-specific input option with an incompatible `--from` format or f
 | Option | Behaviour |
 | --- | --- |
 | `--threads N` | Worker thread count (`N >= 1`). Default scales automatically up to available cores on large inputs and multi-file runs; `--threads 1` runs purely on the calling thread. Output order and exit status are identical at every `N`. |
-| `--max-depth N` | Maximum container nesting depth (positive 32-bit integer). |
-| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation. |
-| `--max-steps N` | Maximum VM step budget for query evaluation. |
-| `--max-nodes N` | Maximum tape node count per document. |
+| `--max-depth N` | Maximum container nesting depth (positive 32-bit integer; default `10000`). |
+| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation (unlimited by default). |
+| `--max-steps N` | Maximum VM step budget for query evaluation (unlimited by default). |
+| `--max-nodes N` | Maximum tape node count per document (unlimited by default). |
 
-### Multi-source joins (`--with`)
+### Multi-source joins
 
 Passing one or more `--with NAME=[FORMAT:]PATH` flags binds each file to `$NAME` and automatically makes seven join helpers available in the jq filter:
 
@@ -269,14 +271,15 @@ Four modes:
 2. **Shape diff** (`stury diff --shape OLD NEW`): infers schemas for both inputs and compares their structure.
 3. **Schema compatibility diff** (`stury diff --schema OLD NEW` or `--old-schema OLD --new-schema NEW`): reports keyword changes and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails.
    - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
-4. **Schema drift against data** (`stury diff --schema SCHEMA DATA`, `--old-schema SCHEMA DATA`, or `DATA --new-schema SCHEMA`): validates `DATA` against `SCHEMA` and reports properties present in `DATA` that are not described by `SCHEMA`.
+4. **Schema drift against data** (`stury diff --old-schema SCHEMA DATA` or `stury diff DATA --new-schema SCHEMA`): validates `DATA` against `SCHEMA` and reports properties present in `DATA` that are not described by `SCHEMA`.
 
 ### `schema`
 
 - `stury schema infer [FILE...]`: infers a JSON Schema (Draft 2020-12) from one or more inputs. `--ranges` records observed numeric min/max and string/array length bounds; `--infer` types CSV/TSV/XML/HTML scalars; `--to` writes the inferred schema in any supported format.
 - `stury schema sample SCHEMA`: generates `--count N` (default `1`) deterministic values seeded by `--seed N` (default `0`). `--invalid` generates values that fail the schema; `--comments` writes schema `description` fields as comments when the `--to` format supports comments (`jsonc`, `json5`, `yaml`, `toml`, `xml`, `html`, or DSV with `--out-comment`). Exits `1` if no satisfying (or failing) sample can be constructed.
 - `stury schema odin SCHEMA` (alias `stury schema gen SCHEMA`): generates Odin struct definitions and a `stury:lib/schema/model` registration procedure. `--package NAME` sets the package name (default: snake_case stem of the schema filename). Exits `1` if the schema uses a keyword that cannot be represented in Odin types.
-- `stury schema check ...` and `stury schema diff ...`: aliases for `stury check` and `stury diff`.
+- `stury schema check ...`: alias for `stury check`.
+- `stury schema diff ...`: alias for `stury diff --schema` (implies `--schema`, so `stury schema diff [--compat ...] OLD NEW` compares two schemas directly).
 
 ## Builtins beyond jq 1.8.2
 
@@ -309,12 +312,13 @@ Four modes:
 `stury` tracks jq 1.8.2 closely (see `jq/divergences.tsv` for the per-test catalog). The intentional differences are:
 
 - **Strict RFC 8259 JSON**: `stury` rejects what jq repairs or extends — leading zeros (`01`), lone UTF-16 surrogate escapes (`\uD800`), `NaN` literals in `fromjson`, and invalid UTF-8. Use `--from jsonc` or `--from json5` when reading relaxed JSON.
-- **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`).
+- **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`), and `-0.0` renders as `0`.
 - **Native `bytes` type**: Binary byte strings from CBOR, MessagePack, and YAML `!!binary` have `type == "bytes"`, `length` equal to byte count, native lexicographic ordering distinct from strings, and serialize to JSON as RFC 4648 base64.
 - **Format-aware paths and facts**: `{"fact": "..."}` path steps address node facts rather than failing as "cannot index with object", and `builtins` includes stury's extensions above.
-- **Cross-platform consistency**: `strftime` follows glibc C-locale behaviour across all OSes, `gamma` is always log-gamma (`lgamma`), `gmtime` handles years past 2^31 without 32-bit overflow, `strptime` computes weekday/yearday from the date, and `sort`/`sort_by`/`group_by`/`unique_by` preserve input order when keys are `nan`.
+- **Evaluator refinements**: `limit(n; expr)` and `skip(n; expr)` check that `n` is numeric eagerly (before consuming from `expr`), and update operators whose right-hand side destructures with `?//` evaluate cleanly instead of failing with a path error.
+- **Cross-platform consistency and pure-Odin math**: `strftime` follows glibc C-locale behaviour across all OSes, `gamma` is always log-gamma (`lgamma`), `gmtime` handles years past 2^31 without 32-bit overflow, `strptime` computes weekday/yearday from the date, `sort`/`sort_by`/`group_by`/`unique_by` preserve input order when keys are `nan`, and `erf`/`erfc`/`jn`/`yn` use pure-Odin implementations that are bit-exact across platforms (and may differ in the last ULP from platform `libm`).
 - **Regular expressions**: Uses stury's own Oniguruma-compatible engine with Unicode 17.0 properties (vs jq 1.8.2's Unicode 16.0) and linear-time handling of ambiguous loops. JSON Schema `pattern` uses ECMA-262 `u`-mode semantics.
-- **Omitted jq debug flags**: `--run-tests`, `--debug-dump-disasm`, and `--debug-trace` are not supported.
+- **Omitted jq flags**: `--argfile` (deprecated in jq; use `--slurpfile`), `--run-tests`, `--debug-dump-disasm`, and `--debug-trace` are not supported.
 
 ## See also
 

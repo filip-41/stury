@@ -10,8 +10,9 @@ library, a C ABI, and a freestanding WebAssembly core.
   CBOR sequences, and MessagePack — plus `--to table` and `--to markdown` rendering.
 - **Two query languages and multi-source joins:** full jq 1.8.2 language (tested against jq's own corpus, plus builtins
   for statistics, sets, digests, URLs, IP addresses, Oniguruma regex, and CSS selectors) and RFC 9535 JSONPath
-  (`--jsonpath`), plus multi-source joins (`--with NAME=[FORMAT:]PATH`), RFC 6901 field redaction (`--redact`),
-  source-location provenance (`--where`), and deterministic query plan pinning (`--plan-out` / `--plan-file`).
+  (`--jsonpath`), plus multi-source joins (`--with NAME=[FORMAT:]PATH`), RFC 6901 field redaction in `check --report problem`
+  and `--quarantine` diagnostics (`--redact`), source-location provenance (`--where`), and deterministic query plan
+  pinning (`--plan-out` / `--plan-file`).
 - **Lossless editing and cross-format conversion:** `stury edit` replaces only what a filter changes and copies
   untargeted bytes verbatim — comments, spacing, key order, quoting, and number spellings survive, so a diff shows only
   the edit. Format facts (comments, YAML tags/anchors/styles, TOML datetimes, XML/HTML attributes and namespaces, CBOR
@@ -21,11 +22,9 @@ library, a C ABI, and a freestanding WebAssembly core.
   proves backward and forward schema compatibility with counterexamples; `diff` compares values structurally, by key
   (`--key`), as sets (`--set`), by shape (`--shape`), including facts (`--facts`), or as RFC 6902 JSON Patch
   (`--patch`).
-- **Odin library, C99/C11/C++11 ABI, and WebAssembly:** `stury:stury` unified facade plus dead-strippable per-format
-  packages (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`,
-  `stury:msgpack`, `stury:jq`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`); zero-global-state
-  `libstury` (`capi/stury.h`) usable from C, C++, and Python `ctypes`; freestanding `wasm32` (SIMD128 + tail-call) core
-  and format libraries.
+- **Odin library, C99/C11/C++11 ABI, and WebAssembly:** `stury:stury` unified facade plus individually dead-strippable
+  format, query, and schema packages (see [Odin library](#odin-library)); zero-global-state `libstury` (`capi/stury.h`)
+  usable from C, C++, and Python `ctypes`; freestanding `wasm32` (SIMD128 + tail-call) core and format libraries.
 - **Speed:** single-pass SIMD walks, demand-driven path scans, and parallel multi-threaded record and DOM pipelines,
   with 1.7 ms cold `--version` startup.
 
@@ -55,9 +54,9 @@ before timing. Full tables, versions, methodology, and honest gaps are in [docs/
 | JSON compact doc write (8 shapes) | 16.2–44.4 GB/s | **7.99×** `yyjson` · **21.6×** `simdjson` · **8.09×** `sonic-rs` |
 | JSON Schema (18 schemas) | up to 3.20 GB/s (sweeps 18/18) | Verdict: **2.68×** `Blaze` · **3.57×** `jsonschema-rs` · **6.05×** `boon`; All-errors: **6.30×** `Blaze` |
 | NDJSON validate (`logs.ndjson`) | 5.27 GB/s (1T) · 24.1 GB/s (6T) | **6.86×** `simdjson` `parse_many` (threaded) |
-| CBOR DOM build | 2.4–5.3 GB/s (12.2 GB/s 6T `logs`) | **4.09×** `minicbor` · **3.73×** `QCBOR` · **10.9×** `ciborium` |
+| CBOR DOM build | 2.4–5.3 GB/s (12.2 GB/s 6T `logs`) | **4.09×** `minicbor` · **3.73×** `QCBOR` (no DOM, no UTF-8) · **10.9×** `ciborium` |
 | MessagePack DOM build | 2.8–6.5 GB/s (13.1 GB/s 6T `logs`) | **6.42×** `rmpv` · **8.30×** `msgspec.msgpack` |
-| TOML DOM build / edit | 1.3–2.4 GB/s build · 31.4 GB/s edit | Build: **7.28×** Rust `toml` · **15.9×** `toml++`; Edit: **41.3×** `toml_edit` |
+| TOML DOM build / edit | 1.3–2.4 GB/s build · 13.8–34.8 GB/s edit (31.4 GB/s `logs.toml`) | Build: **7.28×** Rust `toml` · **15.9×** `toml++`; Edit: **41.3×** `toml_edit` |
 | YAML DOM build | 0.44–0.75 GB/s | **1.86×** `rapidyaml` · **6.59×** `libfyaml` · **6.43×** `libyaml` |
 | XML validate / HTML build & edit | 2.0–2.3 GB/s XML · 12.8 GB/s HTML edit | XML: **6.26×** `expat` · **3.90×** `libxml2`; HTML: **1.08×** `lexbor` · **46.6×** `lol_html` |
 
@@ -76,7 +75,7 @@ Each [GitHub Release](https://github.com/filip-41/stury/releases) also provides 
 
 ### Build from source
 
-Requires [Odin](https://odin-lang.org/docs/install/) `dev-2026-11` or later:
+Requires [Odin](https://odin-lang.org/docs/install/) master (commit `31ce7c0a5` or later, built with LLVM 22):
 
 ```sh
 make build-cli                      # writes build/stury (-o:speed)
@@ -136,15 +135,15 @@ printf '{"items":[{"id":1,"ok":true},{"id":2,"ok":false}]}' \
   | stury --jsonpath '$.items[?@.ok].id'
 
 # Multi-source join (--with NAME=[FORMAT:]PATH)
-stury --with owners=csv:owners.csv '.[] | . + {owner: $owners[.team]}' services.yaml
+stury --with owners=csv:owners.csv '($owners | index_by(.team)) as $idx | .[] | . + {owner: lookup($idx; .team).owner}' services.yaml
 
-# Redact fields by RFC 6901 JSON Pointer, or print source line:col provenance with --where
-stury --redact /auth/token '.' config.json
+# Redact field values by RFC 6901 JSON Pointer in problem/quarantine diagnostics, or print provenance with --where
+stury check --schema schema.json --report problem --redact /auth/token config.json
 stury --where '.services[].port' config.yaml
 
 # Pin and replay a deterministic query plan
-stury --plan-out query.plan '.logs[] | select(.status >= 500) | .id' logs.ndjson
-stury --plan-file query.plan '.logs[] | select(.status >= 500) | .id' logs.ndjson
+stury --plan-out query.plan 'select(.status >= 500) | .id' logs.ndjson
+stury --plan-file query.plan 'select(.status >= 500) | .id' logs.ndjson
 ```
 
 ### Lossless editing

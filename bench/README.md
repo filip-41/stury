@@ -49,13 +49,17 @@ Useful `stury-bench ab` flags:
 | `--affected` / `--all` | — | Select probes whose imports differ between sides, or all committed probes |
 | `--a REV` / `--b REV` | `HEAD` / `worktree` | Baseline and candidate: git rev, `worktree`, directory path, or `cmd:PROG ARGS` |
 | `--range BASE..HEAD` | — | Measure every distinct commit in a range and attribute moved cases |
+| `--probe-src MODE` | `current` | Probe source per side: `current` (checkout's probe), `each` (each side's own), or `a=PATH,b=PATH` |
+| `--odin PATH` | `$ODIN` or `odin` | Path to the Odin compiler binary |
 | `--only GLOB[,GLOB]` | all cases | Filter probe cases by exact name or glob |
 | `--rounds N` | `7` | Number of interleaved wall rounds |
 | `--min-ms N` | `40` | Calibration target milliseconds per case |
 | `--target host,x86` | `host` | Comma-separated targets (`--tier N` forces x86 `-define:TIER=<n>`) |
 | `--opt speed\|minimal\|none` | `speed` | Odin optimization level (`--define K=V` adds `-define:K=V`) |
+| `--control MODE` | `builtin` | Control-loop normalization: `builtin` (harness loop), `none`, or an external command |
 | `--sym REGEX` / `--no-asm` | all symbols | Filter or skip disassembly diffing (`a.asm`, `b.asm`, `asm.diff`) |
 | `--profile` | off | Run a separate hotspot sampling pass (`--profiler auto\|sample\|xctrace\|perf`) |
+| `--profile-seconds N` | `2` | Sampling duration in seconds per side when `--profile` is enabled |
 | `--out DIR` | `build/bench/runs/...` | Directory for `summary.md`, `result.json`, `parity.diff`, asm, and profiles |
 
 ### Measurements, counters, and verdicts
@@ -133,7 +137,7 @@ bench/
 │   ├── write/lane.toml           # Document write & struct marshal (compact, pretty, canonical)
 │   ├── records/lane.toml         # NDJSON, CSV/TSV, YAML streams, CBOR/MessagePack sequences (1T/6T)
 │   ├── edit/lane.toml            # Byte-preserving scalar and structural overlay commits
-│   ├── schema/lane.toml          # JSON Schema verdict & all-errors across 19 schemas
+│   ├── schema/lane.toml          # JSON Schema verdict & all-errors across 18 supported schemas (19 in corpus)
 │   ├── model/lane.toml           # Streaming validated model load (valid/invalid) & dump
 │   └── cli/lane.toml             # End-to-end CLI workflows via hyperfine
 └── runner/                       # Extended with `fetch`, `cross`, and `report` subcommands
@@ -200,12 +204,14 @@ tagged `_nv` in `lane.toml` and in generated tables.
   machine and archive per-commit instruction and cycle totals from `result.json`, alerting on creeping instruction
   regressions that stay below single-PR wall noise.
 
-### Phased implementation checklist
+### Rollout roadmap
 
-- [ ] **Phase 1 — Fixtures & CLI lane:** Add `bench/fixtures.toml`, seeded Python generators, `stury-bench fetch`, and
+The cross-tool harness lands in three stages:
+
+- **Fixtures and CLI lane:** `bench/fixtures.toml`, seeded Python generators, `stury-bench fetch`, and
   `bench/lanes/cli/lane.toml` with the SHA-256 parity gate and `hyperfine` runner.
-- [ ] **Phase 2 — JSON, Schema, and Model lanes:** Add `bench/peers/` (CMake + Cargo + `uv`), shared timing helpers,
+- **JSON, Schema, and Model lanes:** `bench/peers/` (CMake, Cargo, and `uv`), shared timing helpers,
   `stury-bench cross`, and the `doc`, `paths`, `typed`, `records`, `write`, `schema`, and `model` lanes for JSON.
-- [ ] **Phase 3 — Remaining 7 format lanes & reporting:** Add DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack rows
-  across `doc`, `paths`, `typed`, `records`, `write`, and `edit`; add `stury-bench report --write-docs`; and wire
-  nightly hardware-counter trend tracking.
+- **Remaining format lanes and reporting:** DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack rows across `doc`,
+  `paths`, `typed`, `records`, `write`, and `edit`, followed by `stury-bench report --write-docs` and nightly
+  hardware-counter trend tracking.
