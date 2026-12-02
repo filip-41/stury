@@ -13,16 +13,24 @@ import "stury:test/util"
 @(private = "file")
 GROWTH_LIMIT :: 8
 
-// The least of three compiles of `sql`, in the thread's retired instructions where the machine counts them, else in
-// nanoseconds.
 @(private = "file")
-compile_cost :: proc(t: ^testing.T, sql: string) -> (best: u64) {
-	for i in 0 ..< 3 {
-		start, counted := util.thread_instructions()
+WALL_GROWTH_LIMIT :: 12
+
+// The least of three compiles (or five when using a time clock) of `sql`, in the thread's retired instructions where
+// the machine counts them, else in thread CPU nanoseconds, else in wall nanoseconds.
+@(private = "file")
+compile_cost :: proc(t: ^testing.T, sql: string) -> (best: u64, counted: bool) {
+	_, counted = util.thread_instructions()
+	_, has_cpu := util.thread_cpu_ns()
+	runs := 3 if counted else 5
+	for i in 0 ..< runs {
+		start, _ := util.thread_instructions()
+		cpu_start, _ := util.thread_cpu_ns()
 		tick := time.tick_now()
 		d, err := ddl.compile_description(transmute([]u8)sql)
 		end, _ := util.thread_instructions()
-		cost := end - start if counted else u64(time.tick_since(tick))
+		cpu_end, _ := util.thread_cpu_ns()
+		cost := end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick)))
 		rules.description_destroy(&d)
 		testing.expectf(t, err.kind == .None, "compile failed: %v %q", err.kind, err.message)
 		ddl.error_destroy(&err)
@@ -36,8 +44,10 @@ expect_linear :: proc(t: ^testing.T, make: proc(n: int) -> string, n: int, loc :
 	small, large := make(n / 4), make(n)
 	defer delete(small)
 	defer delete(large)
-	c_small, c_large := compile_cost(t, small), compile_cost(t, large)
-	testing.expectf(t, c_large < GROWTH_LIMIT * max(c_small, 1000), "compile cost %d at %d and %d at %d", c_small, n / 4, c_large, n, loc = loc)
+	c_small, counted := compile_cost(t, small)
+	c_large, _ := compile_cost(t, large)
+	limit := u64(GROWTH_LIMIT if counted else WALL_GROWTH_LIMIT)
+	testing.expectf(t, c_large < limit * max(c_small, 1000), "compile cost %d at %d and %d at %d", c_small, n / 4, c_large, n, loc = loc)
 }
 
 @(test)

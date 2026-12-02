@@ -153,12 +153,10 @@ naming_renames_and_forbid_extra_and_roles :: proc(t: ^testing.T) {
 
 @(private = "file")
 Far_Member :: struct {
-	// Split across four 1 GiB arrays so `offset_of(Far_Member, x) == 1 << 32` without exceeding Windows COFF array limits.
-	pad0: [1 << 30]u8,
-	pad1: [1 << 30]u8,
-	pad2: [1 << 30]u8,
-	pad3: [1 << 30]u8,
-	x:    int,
+	// Nested 16-bit dimensions keep each array count under Windows Odin's single-digit BigInt limit (< 1<<28)
+	// while placing `x` at offset `1 << 32`.
+	pad: [1 << 16][1 << 16]u8,
+	x:   int,
 }
 
 // A member past the 32-bit offset of the stream record is refused, not truncated.

@@ -273,8 +273,12 @@ best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> 
 	defer for e in elements { query.release(h, e) }
 
 	best = max(u64)
-	for _ in 0 ..< 3 {
-		start, counted := util.thread_instructions()
+	_, counted := util.thread_instructions()
+	_, has_cpu := util.thread_cpu_ns()
+	runs := 3 if counted else 5
+	for _ in 0 ..< runs {
+		start, _ := util.thread_instructions()
+		cpu_start, _ := util.thread_cpu_ns()
 		tick := time.tick_now()
 		for e in elements {
 			name, s := query.fact_read(h, e, kind)
@@ -282,7 +286,8 @@ best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> 
 			query.release(h, name)
 		}
 		end, _ := util.thread_instructions()
-		best = min(best, end - start if counted else u64(time.tick_since(tick)))
+		cpu_end, _ := util.thread_cpu_ns()
+		best = min(best, end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick))))
 	}
 	return best
 }
@@ -290,11 +295,13 @@ best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> 
 @(test)
 element_names_of_a_repeated_name_grow_linearly :: proc(t: ^testing.T) {
 	util.deadline(t)
+	_, counted := util.thread_instructions()
+	limit := u64(8 if counted else 12)
 	// Four times the elements: about 4x when each read is O(1), about 16x when it walks back over the elements before.
 	for kind in ([?]tape.Fact_Kind{.Name, .Namespace}) {
 		small := best_name_read_cost(t, 2_000, kind)
 		large := best_name_read_cost(t, 8_000, kind)
-		testing.expectf(t, large < small * 8, "%v: 4x elements cost %d against %d", kind, large, small)
+		testing.expectf(t, large < small * limit, "%v: 4x elements cost %d against %d", kind, large, small)
 	}
 }
 

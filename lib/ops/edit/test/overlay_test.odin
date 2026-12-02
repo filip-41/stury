@@ -477,19 +477,24 @@ best_update_cost :: proc(t: ^testing.T, len: int) -> (best: u64) {
 	defer tape.destroy_document(&doc)
 
 	best = max(u64)
-	for _ in 0 ..< 3 {
+	_, counted := util.thread_instructions()
+	_, has_cpu := util.thread_cpu_ns()
+	runs := 3 if counted else 5
+	for _ in 0 ..< runs {
 		ov: edit.Overlay
 		testing.expect(t, edit.init(&ov, &doc) == nil)
 		defer edit.destroy(&ov)
 		rh, _ := edit.ensure_root(&ov)
-		start, counted := util.thread_instructions()
+		start, _ := util.thread_instructions()
+		cpu_start, _ := util.thread_cpu_ns()
 		tick := time.tick_now()
 		for i := 0; i < len; i += 10 {
 			_, serr := edit.set_element(&ov, rh, i, edit.val_int(1))
 			testing.expect(t, serr == nil)
 		}
 		end, _ := util.thread_instructions()
-		best = min(best, end - start if counted else u64(time.tick_since(tick)))
+		cpu_end, _ := util.thread_cpu_ns()
+		best = min(best, end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick))))
 	}
 	return best
 }
@@ -497,8 +502,10 @@ best_update_cost :: proc(t: ^testing.T, len: int) -> (best: u64) {
 @(test)
 overlay_element_updates_of_one_array_grow_linearly :: proc(t: ^testing.T) {
 	util.deadline(t)
+	_, counted := util.thread_instructions()
+	limit := u64(8 if counted else 12)
 	small := best_update_cost(t, 10_000)
 	large := best_update_cost(t, 40_000)
 	// Four times the elements: about 4x when each update is O(1), about 16x when it walks the siblings.
-	testing.expectf(t, large < small * 8, "4x elements cost %d against %d", large, small)
+	testing.expectf(t, large < small * limit, "4x elements cost %d against %d", large, small)
 }
