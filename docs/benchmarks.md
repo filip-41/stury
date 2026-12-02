@@ -16,18 +16,18 @@ cores on large parallelizable inputs `>= 4 MiB`, or `>= 128 KiB` for `check` NDJ
 single-document serial workloads) against each peer's default CLI invocation; library rows are strictly single-threaded
 (`1T`) unless marked `6T`.
 
-### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, wall time)
+### Real-World CLI Workloads (`hyperfine --warmup 2 --min-runs 5`, median wall time)
 
-| Job | Input | `stury` Threads | `stury` | Peer tools (default CLI) |
-| --- | --- | :--- | ---: | --- |
-| Extract field from NDJSON logs | 33 MiB | `auto` (multi-thread) | **7.3 ms** | `jaq` 237 ms (`1T`, `32×`) · `jq` 254 ms (`1T`, `35×`) · `gojq` 444 ms (`1T`, `61×`) |
-| Validate 33 MiB NDJSON | 33 MiB | `auto` (multi-thread) | **4.4 ms** | `jaq` 138 ms (`1T`, `31×`) · `gojq` 229 ms (`1T`, `52×`) · `jq` 244 ms (`1T`, `56×`) |
-| Filter rows from CSV table | 25 MiB | `auto` (multi-thread) | **4.6 ms** | `qsv` 36 ms (`7.8×`) · `mlr` 189 ms (`1T`, `41×`) · `jq` 232 ms (`1T`, `50×`) |
-| Query YAML config (`logs`) | 7.9 MiB | `auto` (`1T` single-doc) | **18.9 ms** | `dasel` 366 ms (`1T`, `19×`) |
-| Query TOML lockfile (`uv.lock`) | 3.1 MiB | `auto` (`1T`) | **4.5 ms** | `dasel` 42 ms (`1T`, `9.3×`) |
-| Count XML records | 11.3 MiB | `auto` (multi-thread) | **13.6 ms** | `xmllint` 67 ms (`1T`, `4.9×`) |
-| Select HTML table cell | 7.9 MiB | `auto` (`1T`) | **42.6 ms** | `htmlq` 136 ms (`1T`, `3.2×`) |
-| `--version` startup (warmed, `--warmup 2`) | — | `1T` | **1.7 ms** | `jaq` 2.1 ms (`1T`) · `jq` 2.6 ms (`1T`) |
+| Job | Input | `stury` `1T` | `stury` `6T` | `stury` `18T` | Peer tools (default CLI) |
+| --- | --- | ---: | ---: | ---: | --- |
+| Extract field from NDJSON logs | 32 MiB | **31.2 ms** | **9.4 ms** | **7.5 ms** | `jaq` 227 ms (`1T`) · `jq` 245 ms (`1T`) · `gojq` 409 ms (`1T`) |
+| Validate 32 MiB NDJSON | 32 MiB | **10.6 ms** | **4.2 ms** | **4.2 ms** | `jaq` 127 ms (`1T`) · `gojq` 210 ms (`1T`) · `jq` 229 ms (`1T`) |
+| Filter rows from CSV table | 16 MiB | **72.3 ms** | **5.9 ms** | **4.5 ms** | `qsv` 35.3 ms (default) · `mlr` 176 ms (`1T`) · `jq` 220 ms (`1T`) |
+| Query YAML config (`logs`) | 7.9 MiB | **19.4 ms** | — | — | `dasel` 361 ms (`1T`, `19×`) |
+| Query TOML lockfile (`uv.lock`) | 3.1 MiB | **5.3 ms** | — | — | `dasel` 40.8 ms (`1T`, `7.7×`) |
+| Count XML records (`logs.xml`) | 11.3 MiB | **13.7 ms** | — | — | `xmllint` 66.5 ms (`1T`, `4.8×`) |
+| Select HTML table cell | 7.9 MiB | **40.7 ms** | — | — | `htmlq` 130 ms (`1T`, `3.2×`) |
+| `--version` startup (warmed, `--warmup 2`) | — | **1.5 ms** | — | — | `jaq` 2.1 ms (`1T`) · `jq` 2.3 ms (`1T`) |
 
 ### In-Process Library Highlights (`1T` unless noted)
 
@@ -99,7 +99,7 @@ Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables
 | `mlr` (`1T`) | `auto` (not `--threads 1`) | 4 | **34.69×** | 16.67× | 50.70× | 0 |
 | `qsv` (default) | `auto` (not `--threads 1`) | 3 | **7.70×** | 7.22× | 8.10× | 0 |
 | `dasel` (`1T`) | `auto` (`1T` single-doc YAML/TOML) | 13 | **10.96×** | 4.51× | 25.58× | 0 |
-| `xmllint` (`1T`) | `auto` (multi-thread `>= 4 MiB`, `1T` `< 4 MiB`) | 6 | **3.93×** | 2.76× | 4.91× | 0 |
+| `xmllint` (`1T`) | `auto` (`1T` single-doc XML) | 6 | **3.93×** | 2.76× | 4.91× | 0 |
 | `htmlq` (`1T`) | `auto` (`1T` HTML) | 2 | **3.18×** | 3.17× | 3.19× | 0 |
 
 ### Representative Case Timings (ms, lower is better)
@@ -118,7 +118,7 @@ Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables
 | `csv` | `cols_raw` | `auto` | **4.31** | `qsv` 34.89 (8.10×) · `mlr` 180.38 (41.89×) · `jq` 577.12 (134.02×) |
 | `csv` | `filter_raw` | `auto` | **4.61** | `qsv` 35.92 (7.79×) · `mlr` 188.62 (40.92×) · `jq` 231.90 (50.31×) |
 | `csv` | `to_json` | `auto` | **5.59** | `mlr` 283.42 (50.70×) |
-| `xml` | `xml_count` | `auto` | **13.58** | `xmllint` 66.65 (4.91×) |
+| `xml` | `xml_count` | `auto (1T)` | **13.58** | `xmllint` 66.65 (4.91×) |
 | `xml` | `xml_osm_user_raw` | `auto (1T)` | **3.81** | `xmllint` 10.51 (2.76×) |
 | `yaml` | `yaml_logs_id` | `auto (1T)` | **18.89** | `dasel` 365.86 (19.36×) |
 | `yaml` | `yaml_stripe_paths` | `auto (1T)` | **14.79** | `dasel` 203.54 (13.76×) |
