@@ -1,15 +1,13 @@
-// Random markup that an HTML fragment and an XML document read alike, every element closed by its end tag and named
-// as no HTML element is, must build one document shape in both formats, facts included, and compare as one value.
+// Random markup that HTML fragment and XML read alike must produce identical shape and equal values (including facts).
 package html_tests
 
 import "core:fmt"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
-import core "../../core"
-import html ".."
-import xml "../../xml"
-import testkit "../../testkit"
+import "stury:html"
+import "stury:testkit"
+import "stury:xml"
 
 @(private = "file")
 NAMES := [?]string{"r", "x", "y", "z", "item", "note", "k-v"}
@@ -32,13 +30,13 @@ random_element :: proc(b: ^strings.Builder, depth: int) {
 	fmt.sbprintf(b, "<%s", name)
 	used: [len(ATTRIBUTES)]bool
 	for _ in 0 ..< rand.int_max(3) {
-		i := rand.int_max(len(ATTRIBUTES))
-		if used[i] {
+		idx := rand.int_max(len(ATTRIBUTES))
+		if used[idx] {
 			continue
 		}
-		used[i] = true
+		used[idx] = true
 		quote := "\"" if rand.int_max(2) == 0 else "'"
-		fmt.sbprintf(b, "%s%s=%s", " " if rand.int_max(4) > 0 else "\n  ", ATTRIBUTES[i], quote)
+		fmt.sbprintf(b, "%s%s=%s", " " if rand.int_max(4) > 0 else "\n  ", ATTRIBUTES[idx], quote)
 		for _ in 0 ..< rand.int_max(3) {
 			strings.write_string(b, rand.choice(VALUES[:]))
 		}
@@ -64,12 +62,14 @@ random_element :: proc(b: ^strings.Builder, depth: int) {
 
 @(test)
 random_markup_builds_the_shape_xml_builds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	// `core.equal` decodes a key that needs it in the context allocator.
-	context.allocator = context.temp_allocator
 	state := rand.create(1)
 	context.random_generator = rand.default_random_generator(&state)
-	for _ in 0 ..< 1000 {
+	for round in 0 ..< 1000 {
+		if round % 64 == 63 {
+			free_all(context.temp_allocator)
+		}
 		b := strings.builder_make(context.temp_allocator)
 		if rand.int_max(2) == 0 {
 			strings.write_string(&b, rand.choice(AROUND[:2]))
@@ -80,15 +80,13 @@ random_markup_builds_the_shape_xml_builds :: proc(t: ^testing.T) {
 		}
 		src := transmute([]u8)strings.to_string(b)
 		for infer in ([2]bool{false, true}) {
-			doc, err := html.build(src, .Fragment, {infer = infer})
-			same, xerr := xml.build(src, .Xml, {infer = infer})
+			hdoc, err := html.build(src, .Fragment, {format = html.Xml_Options{infer = infer}}, context.temp_allocator)
+			xdoc, xerr := xml.build(src, .Xml, {format = xml.Xml_Options{infer = infer}}, context.temp_allocator)
 			if testing.expectf(t, err == nil && xerr == nil, "%q: %v, %v", src, err, xerr) {
-				got, want := testkit.markup_shape(&doc), testkit.markup_shape(&same)
+				got, want := markup_shape(&hdoc), markup_shape(&xdoc)
 				testing.expectf(t, got == want, "%q\n html %s\n xml  %s", src, got, want)
-				testing.expectf(t, core.equal(core.Node_Ref{&doc, core.ROOT}, core.Node_Ref{&same, core.ROOT}), "%q: unequal", src)
+				testkit.values_agree(t, &hdoc, html.ROOT, &xdoc, xml.ROOT, {facts = {.Attribute, .Comment, .Instruction, .Instruction_Foot}}, "html vs xml")
 			}
-			core.destroy(&doc)
-			core.destroy(&same)
 		}
 	}
 }

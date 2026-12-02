@@ -1,12 +1,14 @@
 package yaml
 
-import core "../core"
+import "base:runtime"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 
-// Where the parser sends a token. It returns false when the walk must stop.
+// YAML 1.2 Parser state, UTF-8/character checks, scalar Core Schema & tag resolution, anchor log, and token emission.
+
 @(private)
-Token_Sink :: proc "contextless" (data: rawptr, t: core.Token) -> bool
+Token_Sink :: proc "contextless" (data: rawptr, t: tape.Token) -> bool
 
-// A comment held until the node it belongs to is known. `col` is the column of its `#`.
 @(private)
 Comment :: struct {
 	lo:  u64,
@@ -14,36 +16,31 @@ Comment :: struct {
 	col: u32,
 }
 
-// An anchor the walk has met. `size` is the bytes a replay of its node reads once it is complete: the node's from `lo`
-// and those its own aliases replayed, which `Parser.expanded` held `base` of when the node began. `log` is the range of
-// the node's tokens in `Parser.log`.
 @(private)
 Anchor :: struct {
-	name_lo: u64,
-	name_n:  u32,
-	lo:      u64,
-	size:    u64,
-	base:    u64,
-	log_lo:  int,
-	log_hi:  int,
-	open:    bool,
+	name_lo:   u64,
+	name_n:    u32,
+	lo:        u64,
+	size:      u64,
+	base:      u64,
+	log_lo:    int,
+	log_hi:    int,
+	rel_depth: u32,
+	open:      bool,
 }
 
-// A container an anchor was set on, which completes the anchor at its `End`.
 @(private)
 Open_Anchor :: struct {
 	anchor: int,
 	depth:  u32,
+	peak:   u32,
 }
 
-// A tag handle a `%TAG` directive declared, and its prefix, as views of the text or of a copy a cursor keeps once the
-// directive's bytes may leave its window.
 @(private)
-Handle :: struct {
+Tag_Handle :: struct {
 	handle, prefix: string,
 }
 
-// What the next content line is, as `peek_next` finds it.
 @(private)
 Line_Kind :: enum u8 {
 	Content,
@@ -56,74 +53,131 @@ Line :: struct {
 	kind: Line_Kind,
 	ind:  int,
 	pos:  u64,
-	tab:  bool, // a tab stands in the indentation
+	tab:  bool,
 }
 
-// The parser's place, which a saved walk copies whole, and the arrays it keeps beside it.
+@(private)
+INLINE_BLOCKS :: 16
+@(private)
+INLINE_FLOWS :: 8
+
 @(private)
 Parser :: struct {
 	using state: Parser_State,
-	stage:      [dynamic]core.Token,
-	pending:    [dynamic]Comment,
-	anchors:    [dynamic]Anchor,
-	names:      map[string]int, // the last anchor of each name among the first `indexed`, once many anchors are declared
-	indexed:    int,
-	log:        [dynamic]core.Token,
-	open:       [dynamic]Open_Anchor,
-	handles:    [dynamic]Handle,
-	merges:     [dynamic]core.Token,
-	blocks:     [dynamic]Block,
-	flows:      [dynamic]Flow,
-	keys:       Key_Table,
+	stage:       [dynamic]tape.Token,
+	pending:     [dynamic]Comment,
+	anchors:     [dynamic]Anchor,
+	names:       map[string]int,
+	indexed:     int,
+	log:         [dynamic]tape.Token,
+	open:        [dynamic]Open_Anchor,
+	handles:     [dynamic]Tag_Handle,
+	merges:      [dynamic]tape.Token,
+	merge_runs:  [dynamic]Merge_Run,
+	blocks:      [^]Block,
+	blocks_n:    int,
+	blocks_held: int,
+	flows:       [^]Flow,
+	flows_n:     int,
+	flows_held:  int,
+	keys:        Key_Table,
 }
 
 @(private)
 Parser_State :: struct {
-	src:        []u8,
-	pos:        u64,
-	ls:         u64, // the first byte of the line `pos` is on
-	depth:      u32,
-	max_depth:  u32,
-	fail:       u64,
-	sink:       Token_Sink,
-	data:       rawptr,
-	staging:    bool,
-	pend_anch:  int, // the anchor the next node token takes, or -1
-	tdepth:     u32,
-	expanded:   u64, // the bytes the document's replays have read
-	limit:      u64, // the most bytes they may read
-	last_end:   u64,
-	nl:         Line,
-	nl_valid:   bool,
-	has_yaml:   bool, // the document's `%YAML` directive was seen
-	sep_tab:    bool, // the white space before the node being read holds a tab
-	directives: bool, // the document has directives
-	replaying:  bool, // an alias is sending the tokens of its node
-	tag:        Prop, // the tag the next node takes
-	merge_keys: bool,
-	holding:    bool, // the tokens of a `<<` value are being held
-	hold_depth: u32,
-	next:       Next,
-	flow_n:     int, // the indentation the outermost flow collection open was read at
-	flow_step:  Flow_Step, // the step a paused flow walk takes next
-	flow_then:  Flow_Then,
-	// A hook stopped a walk that saves a cursor: the walk returns at the next place `read_blocks` can resume from.
-	pause:      bool,
-	typed:      bool, // a key of the text resolves to no string
-	masks:      Masks,
-	by_scan:    bool, // aliases look their anchor up by a scan: a saved walk drops and moves anchors
-	far:        []u8, // the bytes a stream's cursor copied out of its window, which offsets from `FAR` name
+	src:                []u8,
+	pos:                u64,
+	ls:                 u64,
+	start:              u64,
+	depth:              u32,
+	max_depth:          u32,
+	tdepth:             u32,
+	fail:               hook.Walk_Result,
+	sink:               Token_Sink,
+	sink_data:          rawptr,
+	scratch:            runtime.Allocator,
+	staging:            bool,
+	pend_anch:          int,
+	expanded:           u64,
+	limit:              u64,
+	last_end:           u64,
+	root_close:         u64,
+	open_roots:         u64,
+	saw_node:           bool,
+	nl:                 Line,
+	nl_valid:           bool,
+	has_yaml:           bool,
+	sep_tab:            bool,
+	directives:         bool,
+	replaying:          bool,
+	needs_log:          bool,
+	resolve_scalars:    bool,
+	skip_mode:          u8, // 0 normal, 1 skip next value scalar, 2 muted inside skipped container / .Rest
+	emit_slow:          bool, // true when merge_keys || replaying || tag.n != 0 || pend_anch >= 0 || len(open) > 0
+	dialect:            tape.Yaml_Dialect,
+	merge_keys:         bool,
+	allow_complex_keys: bool,
+	holding:            bool,
+	hold_depth:         u32,
+	hold_open_n:        int,
+	hold_anch_lo:       int,
+	hold_log_lo:        int,
+	tag:                Prop,
+	next:               Next,
+	flow_n:             int,
+	flow_step:          Flow_Step,
+	flow_then:          Flow_Then,
+	masks:              Masks,
 }
 
 @(private)
-parser_init :: proc(p: ^Parser, src: []u8, opts: Options, sink: Token_Sink, data: rawptr) {
+parser_init :: proc(
+	p: ^Parser,
+	src: []u8,
+	depth: u32,
+	expansion: u64,
+	merge_keys: bool,
+	allow_complex_keys: bool,
+	needs_log: bool,
+	resolve_scalars: bool,
+	dialect: tape.Yaml_Dialect,
+	scratch: runtime.Allocator,
+	sink: Token_Sink,
+	sink_data: rawptr,
+	inline_blocks: [^]Block,
+	inline_flows: [^]Flow,
+) {
 	p.src = src
 	p.masks.at = NO_BLOCK
-	p.max_depth = opts.max_depth if opts.max_depth != 0 else core.MAX_DEPTH
-	p.sink, p.data = sink, data
+	p.max_depth = depth if depth != 0 else tape.DEFAULT_DEPTH
+	p.limit = expansion if expansion != 0 else tape.default_expansion(u64(len(src)))
+	p.merge_keys = merge_keys
+	p.emit_slow = merge_keys
+	p.allow_complex_keys = allow_complex_keys
+	p.needs_log = needs_log
+	p.resolve_scalars = resolve_scalars
+	p.dialect = dialect
+	p.scratch = scratch
+	p.sink = sink
+	p.sink_data = sink_data
 	p.pend_anch = -1
-	p.limit = opts.alias_limit if opts.alias_limit != 0 else max(ALIAS_FLOOR, ALIAS_RATIO * u64(len(src)))
-	p.merge_keys = opts.merge_keys
+
+	p.stage.allocator = scratch
+	p.pending.allocator = scratch
+	p.anchors.allocator = scratch
+	p.names.allocator = scratch
+	p.log.allocator = scratch
+	p.open.allocator = scratch
+	p.handles.allocator = scratch
+	p.merges.allocator = scratch
+	p.merge_runs.allocator = scratch
+	p.blocks = inline_blocks
+	p.blocks_n = 0
+	p.blocks_held = INLINE_BLOCKS
+	p.flows = inline_flows
+	p.flows_n = 0
+	p.flows_held = INLINE_FLOWS
+	keys_init(&p.keys, scratch)
 }
 
 @(private)
@@ -135,21 +189,61 @@ parser_destroy :: proc(p: ^Parser) {
 	delete(p.log)
 	delete(p.open)
 	delete(p.handles)
-	delete(p.blocks)
-	delete(p.flows)
+	hook.free_stack(p.blocks, p.blocks_held, INLINE_BLOCKS, p.scratch)
+	hook.free_stack(p.flows, p.flows_held, INLINE_FLOWS, p.scratch)
 	keys_destroy(&p.keys)
+	delete(p.merge_runs)
 	delete(p.merges)
 }
 
-// The detail of a result with no fault when a walk paused, at the place the cursor's resume continues from.
 @(private)
-PAUSED :: 2
+push_block :: #force_inline proc(p: ^Parser, blk: Block, at_pos: u64) -> bool #no_bounds_check {
+	if p.blocks_n == p.blocks_held {
+		if err := hook.grow_stack(&p.blocks, &p.blocks_held, INLINE_BLOCKS, p.scratch); err != nil {
+			return oom_fault(p, at_pos)
+		}
+	}
+	p.blocks[p.blocks_n] = blk
+	p.blocks_n += 1
+	return true
+}
 
-// Records the fault and returns false.
 @(private)
-fault :: proc "contextless" (p: ^Parser, at: u64, kind: core.Fault_Kind, detail: Detail = .None) -> bool {
-	p.fail = core.fault_at(at, kind, u8(detail))
+push_flow :: #force_inline proc(p: ^Parser, fl: Flow) -> bool #no_bounds_check {
+	if p.flows_n == p.flows_held {
+		if err := hook.grow_stack(&p.flows, &p.flows_held, INLINE_FLOWS, p.scratch); err != nil {
+			return oom_fault(p, fl.lo)
+		}
+	}
+	p.flows[p.flows_n] = fl
+	p.flows_n += 1
+	return true
+}
+
+@(private)
+fault :: #force_inline proc "contextless" (p: ^Parser, offset: u64, kind: tape.Fault_Kind, detail: Detail = .None) -> bool {
+	p.fail = hook.walk_result(offset, u8(kind), u8(detail))
 	return false
+}
+
+@(private)
+depth_fault :: #force_inline proc "contextless" (p: ^Parser, offset: u64) -> bool {
+	p.fail = hook.walk_result(offset, hook.WALK_TOO_DEEP)
+	return false
+}
+
+@(private)
+oom_fault :: #force_inline proc "contextless" (p: ^Parser, offset: u64) -> bool {
+	p.fail = hook.walk_result(offset, hook.WALK_NO_MEMORY)
+	return false
+}
+
+@(private)
+push_comment :: #force_inline proc(p: ^Parser, c: Comment) -> bool {
+	if _, err := append(&p.pending, c); err != nil {
+		return oom_fault(p, c.lo)
+	}
+	return true
 }
 
 @(private)
@@ -167,15 +261,13 @@ is_flow_indicator :: #force_inline proc "contextless" (b: u8) -> bool {
 	return b == ',' || b == '[' || b == ']' || b == '{' || b == '}'
 }
 
-// The byte at `i`, or 0 past the end. A zero byte in the text is a fault wherever it is read, so 0 stands for the end.
 @(private)
-at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u8 {
+at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u8 #no_bounds_check {
 	return p.src[i] if i < u64(len(p.src)) else 0
 }
 
-// Whether the byte at `i` ends a token: white space, a line break or the end.
 @(private)
-is_space_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> bool {
+is_space_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> bool #no_bounds_check {
 	return i >= u64(len(p.src)) || is_white(p.src[i]) || is_break(p.src[i])
 }
 
@@ -185,20 +277,19 @@ at_eof :: #force_inline proc "contextless" (p: ^Parser) -> bool {
 }
 
 @(private)
-at_eol :: #force_inline proc "contextless" (p: ^Parser) -> bool {
+at_eol :: #force_inline proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	return p.pos >= u64(len(p.src)) || is_break(p.src[p.pos])
 }
 
 @(private)
-skip_ws :: #force_inline proc "contextless" (p: ^Parser) {
+skip_ws :: #force_inline proc "contextless" (p: ^Parser) #no_bounds_check {
 	for p.pos < u64(len(p.src)) && is_white(p.src[p.pos]) {
 		p.pos += 1
 	}
 }
 
-// Moves past the line break at `pos` and starts the next line.
 @(private)
-consume_break :: #force_inline proc "contextless" (p: ^Parser) {
+consume_break :: #force_inline proc "contextless" (p: ^Parser) #no_bounds_check {
 	if p.src[p.pos] == '\r' && p.pos + 1 < u64(len(p.src)) && p.src[p.pos + 1] == '\n' {
 		p.pos += 1
 	}
@@ -206,9 +297,8 @@ consume_break :: #force_inline proc "contextless" (p: ^Parser) {
 	p.ls = p.pos
 }
 
-// Returns the end of the line break at `i`, or `i` when none starts there.
 @(private)
-break_end :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u64 {
+break_end :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u64 #no_bounds_check {
 	if i >= u64(len(p.src)) {
 		return i
 	}
@@ -221,10 +311,8 @@ break_end :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> u64 {
 	return i
 }
 
-// Judges the character at `i` and returns the byte after it. A fault is recorded and `ok` is false. A line break, a
-// tab and a printable ASCII byte take the fast path.
 @(private)
-step :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) {
+step :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) #no_bounds_check {
 	b := p.src[i]
 	if b >= 0x20 && b < 0x7f || b == '\t' || b == '\n' || b == '\r' {
 		return i + 1, true
@@ -233,7 +321,7 @@ step :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok:
 }
 
 @(private)
-step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) {
+step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) #no_bounds_check {
 	src := p.src
 	b := src[i]
 	if b < 0x80 {
@@ -265,7 +353,6 @@ step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) {
 	if cp < min_cp || cp > 0x10ffff || cp >= 0xd800 && cp <= 0xdfff {
 		return i, fault(p, i, .Bad_Char, .Invalid_Utf8)
 	}
-	// c-printable, and no byte order mark inside a text.
 	printable := cp == 0x85 || cp >= 0xa0 && cp <= 0xd7ff || cp >= 0xe000 && cp <= 0xfffd && cp != 0xfeff || cp >= 0x10000
 	if !printable {
 		return i, fault(p, i, .Bad_Char, .Control_Char)
@@ -273,35 +360,31 @@ step_wide :: proc "contextless" (p: ^Parser, i: u64) -> (next: u64, ok: bool) {
 	return i + n, true
 }
 
-// Returns the column of `i` on the line that starts at `ls`.
 @(private)
 col_of :: #force_inline proc "contextless" (ls, i: u64) -> int {
 	return int(i - ls)
 }
 
-// Whether `-`, `?` or `:` at `i` is an indicator, which a space, a break or the end follows.
 @(private)
 indicator_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> bool {
 	return is_space_at(p, i + 1)
 }
 
-// Sends the first `count` pending comments as head comments of the node that follows.
 @(private)
 flush_pending :: proc(p: ^Parser, count: int) -> bool {
 	for c in p.pending[:count] {
-		emit_raw(p, core.Token{c.lo, c.n, .Plain, .Comment, core.comment_spelling(1, 0)}) or_return
+		emit_raw(p, tape.Token{c.lo, c.n, .Plain, .Comment, tape.HASH_COMMENT}) or_return
 	}
 	remove_range(&p.pending, 0, count)
 	return true
 }
 
-// Sends the pending comments at column `col` or more as foot comments of the container that closes.
 @(private)
 flush_foot :: proc(p: ^Parser, col: int) -> bool {
 	kept := 0
 	for c, i in p.pending {
 		if int(c.col) >= col {
-			if !emit_raw(p, core.Token{c.lo, c.n, .Plain, .Comment_Foot, core.comment_spelling(1, 0)}) {
+			if !emit_raw(p, tape.Token{c.lo, c.n, .Plain, .Comment_Foot, tape.HASH_COMMENT}) {
 				return false
 			}
 		} else {
@@ -313,38 +396,186 @@ flush_foot :: proc(p: ^Parser, col: int) -> bool {
 	return true
 }
 
-// Sends a token, or holds it while a possible implicit key is read.
 @(private)
-emit :: proc(p: ^Parser, t: core.Token) -> bool {
+emit :: proc(p: ^Parser, t: tape.Token) -> bool {
 	if p.staging {
-		append(&p.stage, t)
+		if _, err := append(&p.stage, t); err != nil {
+			return oom_fault(p, t.lo)
+		}
 		return true
 	}
 	return emit_now(p, t)
 }
 
 @(private)
-emit_now :: proc(p: ^Parser, t: core.Token) -> bool {
+emit_now :: proc(p: ^Parser, t: tape.Token) -> bool {
 	if len(p.pending) > 0 && t.role != .Comment_Inline && t.role != .Comment_Foot && t.kind != .End {
 		flush_pending(p, len(p.pending)) or_return
 	}
 	return emit_raw(p, t)
 }
 
-// Sends a token past the pending comments, keeping the anchors and the token log. A comment, a directive and an anchor
-// fact are not counted or logged, since an alias does not read them back.
+@(private = "file")
+scalar_tail :: #force_inline proc "contextless" (t: tape.Token) -> u64 {
+	if t.kind > .Plain {
+		return 0
+	}
+	if t.kind == .Number {
+		return u64(number_is_quoted(Number_Spelling(t.spelling & tape.NUMBER_KIND)))
+	}
+	return u64(t.spelling & tape.SPELLING_QUOTED != 0)
+}
+
 @(private)
-emit_raw :: proc(p: ^Parser, t: core.Token) -> bool {
+sync_emit_slow :: #force_inline proc "contextless" (p: ^Parser) {
+	p.emit_slow = p.merge_keys || p.replaying || p.tag.n != 0 || p.pend_anch >= 0 || len(p.open) > 0
+}
+
+@(private)
+emit_raw :: proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	if tok_in.role <= .Key && tok_in.kind <= .Plain && !p.emit_slow {
+		end := tok_in.lo + u64(tok_in.n) + u64((tok_in.spelling & tape.SPELLING_QUOTED) >> 1)
+		p.last_end = end
+		if p.open_roots == 0 {
+			p.saw_node = true
+			p.root_close = end
+		}
+		if p.sink == nil {
+			return true
+		}
+		if p.skip_mode != 0 {
+			if p.skip_mode == 1 {
+				p.skip_mode = 0
+			}
+			return true
+		}
+		return emit_raw_deliver(p, tok_in)
+	}
+	return emit_raw_slow(p, tok_in)
+}
+
+@(private = "file")
+emit_raw_deliver :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	t := tok_in
+	if p.resolve_scalars && t.kind == .Plain {
+		if t.spelling & tape.SPELLING_DECODE != 0 {
+			return emit_raw_slow(p, tok_in)
+		}
+		if p.dialect == .Core {
+			if t.n == 0 {
+				t.kind = .Null
+				if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+			} else {
+				lead := RESOLVABLE_LEAD[p.src[t.lo]]
+				if lead == 0 {
+					t.kind = .String
+				} else if lead == 1 {
+					c := word_class_alpha(p.src[t.lo:][:t.n])
+					if c == .Text {
+						t.kind = .String
+					} else {
+						t.kind = .Null if c == .Null else (.True if c == .True else .False)
+						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+					}
+				} else if lead == 2 {
+					if t.n == 1 {
+						t.kind = .Null
+						if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+					} else {
+						t.kind = .String
+					}
+				} else {
+					t.kind, t.spelling = resolve_plain_number(p.src[t.lo:][:t.n], t.spelling)
+				}
+			}
+		} else if p.dialect == .Json {
+			t.kind, t.spelling = resolve_plain_json(p.src[t.lo:][:t.n], t.spelling)
+			if t.role == .Key && t.kind <= .True { t.spelling |= tape.SPELLING_DECODE }
+		} else {
+			t.kind = .String
+		}
+	}
+	return sink_give(p, t)
+}
+
+@(private = "file")
+emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #no_bounds_check {
+	defer sync_emit_slow(p)
+	t := tok_in
 	#partial switch t.role {
 	case .Comment, .Comment_Inline, .Comment_Foot, .Directive:
 		return call_sink(p, t)
 	case .Anchor:
 		p.pend_anch = len(p.anchors)
-		append(&p.anchors, Anchor{name_lo = t.lo + 1, name_n = t.n - 1, lo = t.lo + u64(t.n), base = p.expanded, log_lo = len(p.log), open = true})
+		a := Anchor {
+			name_lo = t.lo + 1,
+			name_n  = t.n - 1,
+			lo      = t.lo + u64(t.n),
+			base    = p.expanded,
+			log_lo  = len(p.log),
+			open    = true,
+		}
+		if _, err := append(&p.anchors, a); err != nil {
+			return oom_fault(p, t.lo)
+		}
 		return call_sink(p, t)
 	}
-	if p.sink != nil && (p.pend_anch >= 0 || len(p.open) > 0) {
-		append(&p.log, t)
+	if !p.allow_complex_keys && t.role == .Key && (t.kind == .Array || t.kind == .Object) {
+		return fault(p, t.lo, .Bad_Char, .Complex_Key)
+	}
+	if !p.replaying && t.role <= .Key {
+		if p.resolve_scalars {
+			if p.tag.n == 0 && t.spelling & tape.SPELLING_DECODE == 0 {
+				if t.kind == .Plain {
+					if p.dialect == .Core {
+						if t.n == 0 || RESOLVABLE_LEAD[p.src[t.lo]] != 0 {
+							t = resolve_plain_fast(p, t)
+						} else {
+							t.kind = .String
+						}
+					} else if p.dialect == .Json {
+						t = resolve_plain_json_fast(p, t)
+					} else {
+						t.kind = .String
+					}
+				}
+			} else if t.kind == .Plain || t.kind == .String {
+				if p.dialect == .Failsafe {
+					p.tag.n = 0
+					t.kind = .String
+				} else {
+					resolved, ok := resolve_emitted_scalar(p, t)
+					if !ok {
+						return false
+					}
+					t = resolved
+				}
+			}
+		} else if p.tag.n != 0 && (t.kind == .Plain || t.kind == .String) {
+			if p.dialect == .Failsafe {
+				p.tag.n = 0
+			} else {
+				resolved, ok := resolve_emitted_scalar(p, t)
+				if !ok {
+					return false
+				}
+				t = resolved
+			}
+		}
+	}
+	if t.role == .Key && merge_starts(p, t) {
+		if !p.replaying {
+			p.last_end = t.lo + u64(t.n) + scalar_tail(t)
+		}
+		return merge_hold(p, t)
+	}
+	if p.needs_log && t.kind != .End {
+		log_this := (p.pend_anch >= 0 || len(p.open) > 0) if !p.holding else (p.pend_anch >= p.hold_anch_lo || len(p.open) > p.hold_open_n)
+		if log_this {
+			if _, err := append(&p.log, t); err != nil {
+				return oom_fault(p, t.lo)
+			}
+		}
 	}
 	if t.role == .Tag || t.role == .Alias {
 		if t.role == .Tag {
@@ -354,109 +585,83 @@ emit_raw :: proc(p: ^Parser, t: core.Token) -> bool {
 	}
 	switch t.kind {
 	case .Array, .Object:
+		p.saw_node = true
 		p.tag.n = 0
-		if p.merge_keys {
-			keys_open(&p.keys, t.kind == .Object)
+		if p.tdepth >= p.max_depth {
+			return depth_fault(p, t.lo)
+		}
+		p.open_roots += 1
+		if p.merge_keys && !p.holding {
+			if !keys_open(&p.keys, t.kind == .Object, u32(len(p.merge_runs))) {
+				return oom_fault(p, t.lo)
+			}
 		}
 		p.tdepth += 1
+		if len(p.open) > 0 && p.tdepth > p.open[len(p.open) - 1].peak {
+			p.open[len(p.open) - 1].peak = p.tdepth
+		}
 		if p.pend_anch >= 0 {
-			append(&p.open, Open_Anchor{p.pend_anch, p.tdepth})
+			if _, err := append(&p.open, Open_Anchor{p.pend_anch, p.tdepth, p.tdepth}); err != nil {
+				return oom_fault(p, t.lo)
+			}
 			p.pend_anch = -1
 		}
 	case .End:
-		if p.merge_keys {
-			if f := p.keys.frames[len(p.keys.frames) - 1]; f.merge_hi > f.merge_lo {
+		if p.merge_keys && !p.holding {
+			if f := p.keys.frames[len(p.keys.frames) - 1]; f.runs_hi > f.runs_lo {
 				merge_apply(p, f) or_return
 			}
 			keys_close(&p.keys)
 		}
-		if len(p.open) > 0 && p.open[len(p.open) - 1].depth == p.tdepth {
-			complete_anchor(p, pop(&p.open).anchor)
-		}
-		p.tdepth -= 1
-	case .Null, .False, .True, .Number, .Bytes, .String, .Plain:
-		if p.tag.n != 0 {
-			ct := check_tag(p, t) or_return
-			if t.role == .Key {
-				return emit_key(p, t, key_tag_bits(ct))
+		if p.needs_log {
+			log_end := (len(p.open) > 0) if !p.holding else (len(p.open) > p.hold_open_n)
+			if log_end {
+				if _, err := append(&p.log, t); err != nil {
+					return oom_fault(p, t.lo)
+				}
 			}
 		}
-		if t.role == .Key && p.merge_keys {
-			key_enter(&p.keys, t, p.src)
+		if len(p.open) > 0 && p.open[len(p.open) - 1].depth == p.tdepth {
+			oa := pop(&p.open)
+			if len(p.open) > 0 && oa.peak > p.open[len(p.open) - 1].peak {
+				p.open[len(p.open) - 1].peak = oa.peak
+			}
+			p.anchors[oa.anchor].rel_depth = oa.peak - (oa.depth - 1)
+			complete_anchor(p, oa.anchor)
+		}
+		p.tdepth -= 1
+		p.open_roots -= 1
+		if p.open_roots == 0 && !p.replaying {
+			p.root_close = t.lo + u64(t.n)
+		}
+	case .Null, .False, .True, .Number, .Bytes, .String, .Plain:
+		p.saw_node = true
+		if t.role == .Key && p.merge_keys && !p.holding {
+			if _, ok := key_enter(&p.keys, t, p.src); !ok {
+				return oom_fault(p, t.lo)
+			}
 		}
 		if p.pend_anch >= 0 {
 			complete_anchor(p, p.pend_anch)
 			p.pend_anch = -1
 		}
+		if p.open_roots == 0 && !p.replaying {
+			p.root_close = t.lo + u64(t.n) + scalar_tail(t)
+		}
 	}
-	p.last_end = t.lo + u64(t.n)
-	if t.role == .Key && merge_starts(p, t) {
-		merge_hold(p, t)
-		return true
+	if !p.replaying {
+		p.last_end = t.lo + u64(t.n) + scalar_tail(t)
 	}
 	return call_sink(p, t)
 }
 
-// Sends key `t` again with `bits` in its tag bits, noting a key that resolves to no string in `Parser.typed`.
 @(private)
-emit_key :: #force_no_inline proc(p: ^Parser, t: core.Token, bits: u16) -> bool {
-	if p.sink != nil && (p.pend_anch >= 0 || len(p.open) > 0) {
-		pop(&p.log)
-	}
-	t := t
-	t.spelling = t.spelling &~ KEY_TAGS | bits
-	p.typed ||= bits > u16(Key_Tag.Text) << KEY_TAG_SHIFT
-	return emit_raw(p, t)
-}
-
-// Judges scalar `t` against the core type its tag names, under the document's `%TAG` directives, and returns that type:
-// a text the type does not hold is a fault.
-@(private)
-check_tag :: proc(p: ^Parser, t: core.Token) -> (ct: Core_Type, ok: bool) {
-	tag_at, tag_src := far_token(p, {lo = p.tag.lo, n = p.tag.n})
-	tag := string(tag_src[tag_at.lo:tag_at.lo + u64(tag_at.n)])
-	p.tag.n = 0
-	handle, suffix := tag_parts(tag)
-	head := tag_head(handle)
-	for h in p.handles {
-		if h.handle == handle {
-			head = h.prefix
-		}
-	}
-	ct = core_type(head, suffix)
-	if ct == .None || ct == .Str {
-		return ct, true
-	}
-	stack: [64]u8 = ---
-	at, src := far_token(p, t)
-	text := transmute([]u8)scalar_text(src, at, stack[:])
-	class, _, integer, _ := classify_number(text)
-	if !holds(ct, class, integer) {
-		return ct, fault(p, t.lo, .Bad_Char, .Tag_Mismatch)
-	}
-	return ct, true
-}
-
-// Token `t` over the text it names: `p.src`, or for an offset from `FAR` on the copy a stream's cursor keeps.
-@(private)
-far_token :: #force_inline proc "contextless" (p: ^Parser, t: core.Token) -> (core.Token, []u8) {
-	if t.lo < FAR {
-		return t, p.src
-	}
-	t := t
-	t.lo -= FAR
-	return t, p.far
-}
-
-// The name of anchor `a`, in the text or in the copy a stream's cursor keeps.
-@(private)
-anchor_name :: #force_inline proc "contextless" (p: ^Parser, a: Anchor) -> string {
-	at, src := far_token(p, {lo = a.name_lo, n = a.name_n})
-	return string(src[at.lo:at.lo + u64(at.n)])
+anchor_name :: #force_inline proc "contextless" (p: ^Parser, a: Anchor) -> string #no_bounds_check {
+	return string(p.src[a.name_lo:][:a.name_n])
 }
 
 @(private)
-complete_anchor :: proc(p: ^Parser, i: int) {
+complete_anchor :: proc "contextless" (p: ^Parser, i: int) #no_bounds_check {
 	a := &p.anchors[i]
 	a.open = false
 	a.size = max(p.pos, a.lo) - a.lo + p.expanded - a.base
@@ -464,35 +669,32 @@ complete_anchor :: proc(p: ^Parser, i: int) {
 }
 
 @(private)
-call_sink :: #force_inline proc(p: ^Parser, t: core.Token) -> bool {
-	if p.holding {
-		merge_take(p, t)
-		return true
-	}
-	if p.sink != nil && !p.sink(p.data, t) {
-		p.fail = core.fault_at(t.lo + u64(t.n), .None, core.STOPPED)
+sink_give :: #force_inline proc(p: ^Parser, t: tape.Token) -> bool {
+	if p.sink != nil && !p.sink(p.sink_data, t) {
+		if u8(p.fail) == 0 {
+			p.fail = hook.walk_result(t.lo + u64(t.n), hook.WALK_STOPPED)
+		}
 		return false
 	}
 	return true
 }
 
-// Sends the held tokens, giving the one at `key` the role `Key` when `key` is not negative, and else the first the
-// role `role`.
 @(private)
-flush_stage :: proc(p: ^Parser, key: int, role := core.Role.Value) -> bool {
+call_sink :: #force_inline proc(p: ^Parser, t: tape.Token) -> bool {
+	if p.holding {
+		return merge_take(p, t)
+	}
+	return sink_give(p, t)
+}
+
+@(private)
+flush_stage :: proc(p: ^Parser, key: int, role := tape.Role.Value) -> bool {
 	p.staging = false
 	patched := key < 0 && role == .Value
 	for t, i in p.stage {
 		x := t
 		if !patched && i >= max(key, 0) && x.role <= .Key {
 			x.role = .Key if key >= 0 else role
-			if x.kind == .Plain && x.role == .Key {
-				if x.lo < FAR {
-					x = plain_token(p, x.lo, x.n, .Key, at(p, x.lo), x.spelling)
-				} else {
-					x = far_plain_key(p, x)
-				}
-			}
 			patched = true
 		}
 		emit_now(p, x) or_return

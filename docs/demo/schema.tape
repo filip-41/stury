@@ -1,24 +1,18 @@
 Output docs/demo/schema.gif
-Set Height 508
+Set Height 530
 Source docs/demo/setup.tape
 
 Type `stury check --schema user.schema.json users.ndjson`
-Sleep 400ms
+Sleep 350ms
 Enter
-Sleep 2s
-
-Type `stury check -c --filter '.nmae' --schema user.schema.json`
-Sleep 400ms
-Enter
-Sleep 2s
+Sleep 2000ms
 
 Type `stury schema sample --count 2 --seed 1 user.schema.json`
-Sleep 400ms
+Sleep 350ms
 Enter
-Sleep 2s
+Sleep 1600ms
 
-Type `stury schema gen user.schema.json | sed -n '/^Root/,/^}/p'`
-Sleep 400ms
+Type `stury diff old.json new.json`
+Sleep 350ms
 Enter
-Sleep 2s
-Sleep 2s
+Sleep 2500ms

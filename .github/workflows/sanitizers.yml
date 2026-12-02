@@ -1,0 +1,83 @@
+name: sanitizers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.odin"
+      - "!bench/**"
+      - "test/**"
+      - ".github/workflows/sanitizers.yml"
+      - ".github/actions/setup-odin/**"
+  pull_request:
+    paths:
+      - "**/*.odin"
+      - "!bench/**"
+      - "test/**"
+      - ".github/workflows/sanitizers.yml"
+      - ".github/actions/setup-odin/**"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  asan:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, shard: 1/2 }
+          - { os: ubuntu-24.04, shard: 2/2 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --asan --force --shard ${{ matrix.shard }}
+
+  # macOS ASan runs on main pushes, nightly schedule, and manual dispatch to avoid starving GitHub's macOS runner pool on PRs.
+  asan-macos:
+    if: github.event_name != 'pull_request'
+    timeout-minutes: 60
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --asan --force
+
+  tsan:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      # On pull requests, HEAD^1 is the base commit of the merge commit; on workflow_dispatch, test all threaded packages.
+      - run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --changed-since HEAD^1 --force --shard ${{ matrix.shard }}
+          else
+            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --force --shard ${{ matrix.shard }}
+          fi

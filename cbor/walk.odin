@@ -1,397 +1,133 @@
-// The walk of a CBOR data item (RFC 8949). One loop reads the item and every item inside it, judges each byte it
-// reads and sends tokens to the hook. A tag is a fact before its content, and tags 2 to 5 are folded into the one
-// number they spell.
 package cbor
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:io"
-import spell "../core/spell"
-import kernel "../core/kernel"
-import core "../core"
-import rules "../core/rules"
-import typed "../core/typed"
+import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 
-// The rules an item is read and written by. `.Cbor` reads every well-formed item of RFC 8949. `.Preferred` refuses an
-// item not in preferred serialization (section 4.1): a head argument wider than its value needs, a float that a
-// narrower float holds exactly, an indefinite length, and a bignum that fits an integer. `.Deterministic` adds the
-// sorted keys of section 4.2.1, with every key distinct and the one NaN `f97e00`, and `.Length_First` sorts the keys by
-// length first, as section 4.2.3 does. A write writes what its spec reads. A sequence of items (RFC 8742) is a
-// framing, not a spec.
-Spec :: enum u8 {
-	Cbor,
-	Preferred,
-	Deterministic,
-	Length_First,
-}
+// The walk of a CBOR data item (RFC 8949). One loop reads the item and every item inside it, judges each byte it reads
+// and gives tokens to the hook. A tag is a fact before its content, and tags 2 to 5 are folded into the one number they
+// spell.
 
-// `Options` holds a walk's run-time options. The zero value is the default.
-Options :: struct {
-	// The deepest nesting an item may have, 0 and any larger value for `MAX_DEPTH`. A tag counts as a level.
-	max_depth: u32,
-	// The rules an item may break, each with a fixed reading. `.Invalid_Utf8` reads an ill-formed text string with
-	// each maximal subpart as U+FFFD.
-	tolerate:  bit_set[core.Tolerance; u8],
-	// How a typed write writes a struct. A typed read takes either form.
-	structs:   Struct_Form,
-}
+// Open levels a read keeps in its frame. A deeper item moves them to memory from the read's allocator, so a `validate`
+// within this depth allocates nothing.
+WALK_LEVELS :: 1024
 
-// `Detail` holds CBOR's detail for a `core.Fault_Kind`, in `core.Fault.detail`.
-Detail :: enum u8 {
-	None,
-	Reserved_Info, // `Bad_Char`: additional information 28 to 30, or 31 on an item that cannot be indefinite
-	Bad_Simple, // `Bad_Char`: the two-byte simple value `f8` with a value below 32
-	Bad_Break, // `Bad_Char`: a break outside an indefinite item, or where a map's value is due
-	Bad_Chunk, // `Bad_Char`: a chunk of an indefinite string that is not a definite string of its major type
-	Invalid_Utf8, // `Bad_Char`: a text string that is not UTF-8
-	Bad_Key, // `Bad_Char`: a map key that is not an integer, a text string or a byte string
-	Bad_Tag_Content, // `Bad_Char`: the content of a tag whose meaning the content does not fit
-	Count_Too_Large, // `Truncated`: a count that the bytes left cannot hold, at its head
-	Trailing, // `Bad_Char`: bytes after the item
-	No_Item, // `Truncated`: no item
-	Not_Preferred, // `Bad_Char`: an item not in preferred serialization
-	Key_Order, // `Bad_Char`: a key that does not follow the one before it
-	Bad_Nan, // `Bad_Char`: a NaN other than `f97e00`
-}
-
-// CBOR's rules, indexed by `Detail`. Every fault the walk returns points to this table.
-@(rodata)
-RULES := core.Rules{"cbor", {
-	{},
-	{"reserved_info", "Reserved additional information"},
-	{"bad_simple", "Two-byte simple value below 32"},
-	{"bad_break", "Break outside an indefinite item"},
-	{"bad_chunk", "Chunk of an indefinite string is no definite string of its type"},
-	{"invalid_utf8", "Text string is not UTF-8"},
-	{"bad_key", "Map key is no integer, text string or byte string"},
-	{"bad_tag_content", "Tag content does not fit the tag"},
-	{"count_too_large", "Count larger than the bytes left"},
-	{"trailing", "Bytes after the item"},
-	{"no_item", "No data item"},
-	{"not_preferred", "Item is not in preferred serialization"},
-	{"key_order", "Map key out of order"},
-	{"bad_nan", "NaN other than f97e00"},
-}}
-
-// CBOR is binary, so its writer takes no text option but `sort_keys`. An input is an RFC 8742 sequence: a whole build refuses the
-// bytes after its first item, and a text with none.
-CAPABILITIES :: core.Capabilities {
-	writes = {.Sort_Keys},
-	framings = {.Concatenated, .Entries},
-	specs = Spec,
-	follows = proc "contextless" (f: core.Fault) -> bool {return f.rules == &RULES && (f.detail == u8(Detail.Trailing) || f.detail == u8(Detail.No_Item))},
-}
-
-// The handle of a CBOR item of `spec` read or written with `opts`, which reaches every service of the format.
-as :: proc "contextless" (spec: Spec, opts := Options{}) -> core.As {
-	return as_of(&HANDLE if spec <= max(Spec) else nil, spec, opts)
-}
-
-// The walk's verdict on `src`, which is exactly one item, judged as `spec` says. Returns the fault, or nil. It links
-// the walk alone, and `core.validate` with `as(spec, opts)` links every service of the format. The same holds for the
-// other entry points of the package. A document an entry point builds holds no services, so `query`, `edit_list_init`
-// and `write` of this package serve it where the same names of `core` serve a handle's.
-validate :: proc "contextless" (src: []u8, $S: Spec, opts := Options{}) -> core.Error {
-	return core.error_of(validate_text(src, rules_of(S, opts)))
-}
-
-// Reads the one item in `src` into a document, as `core.build` does with `as(spec, opts)`.
-build :: proc(src: []u8, $S: Spec, opts := Options{}, dups := core.Duplicates.Last, allocator := context.allocator) -> (core.Document, core.Error) {
-	doc, err := build_item(src, bound_as(S, opts), dups == .Refuse, allocator)
-	return doc, core.error_of(err)
-}
-
-// Writes node `node` of `doc` as one CBOR item of `spec`, as `core.write` does with `as(spec)`.
-write :: proc(doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (text: []u8, dropped: int, err: core.Error) {
-	return core.write(doc, write, as(S), node, allocator)
-}
-
-// Reads `src` as spec `S` and writes it back as `write` says, as `core.format` does with `as(spec, opts)`.
-format :: proc(src: []u8, $S: Spec, opts := Options{}, write := core.Write_Options{}, allocator := context.allocator) -> ([]u8, core.Error) {
-	return core.format(src, as(S, opts), write, allocator)
-}
-
-// Writes node `node` of `doc` as spec `S` to `w`, as `core.write_stream` does with `as(spec)`.
-write_stream :: proc(w: io.Stream, doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (dropped: int, err: core.Error) {
-	return core.write_stream(w, doc, write, as(S), node, allocator)
-}
-
-// Reads the item at `lo` of spec `S` through the hook. Returns one past the item, or the fault. A hook that stops the
-// walk ends the read with no fault, and `hi` is one past the token it stopped on. `regs` is passed to the first token
-// and holds what the hook returned last, and a nil `regs` starts from zero registers and keeps none. A `lo` at the end
-// of `src` reads no item and returns `hi` equal to it. With a `cursor`, a stop saves where the walk stood there for
-// `walk_resume`.
-walk :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor = nil) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if cursor != nil {
-		cursor_destroy(cursor)
-		cursor.src, cursor.n = raw_data(src), u64(len(src))
-	}
-	zero: core.Hook_Regs
-	r := regs if regs != nil else &zero
-	return cursor_result(run(src, lo, rules_of(S, opts), h, r, on, S != .Cbor, cursor), cursor)
-}
-
-// `Cursor` holds where a walk a hook stopped stands, for `walk_resume` to continue it: the text's address and length,
-// and on the default heap the walk's frames, the place it stopped at and the hook's registers. The bytes past the stop
-// are judged as the resumed walk reads them. A walk that ends frees what its cursor holds, and `cursor_destroy` frees
-// a cursor no resume ended.
-Cursor :: struct {
-	src:       [^]u8,
-	n:         u64,
-	held:      ^Held,
-	// What `held` lives under, the default heap when it is nil.
-	allocator: runtime.Allocator,
-}
-
-// What a cursor holds past a stop: the frames and, for a strict spec, the last key of each map, the place, and the
-// hook's registers.
+// Open levels a walk read again keeps in its frame, which is small as it borrows the walk it runs in.
 @(private)
-Held :: struct {
-	stack: [core.MAX_DEPTH]u64,
-	prevs: [core.MAX_DEPTH][2]u64,
-	place: Place,
-	regs:  core.Hook_Regs,
-}
+REWALK_LEVELS :: 64
 
-// Where a stopped walk stands: `i` is past the token it stopped on, and the item at `start` waits for what `phase`
-// names. Whether that item is a key follows from `top`, which no scalar changes and no container or tag leaves due.
-// `start` is kept for a spec that orders keys alone.
+// The most levels a walk holds, whose bytes an `int` counts.
 @(private)
-Place :: struct {
-	fold:  core.Token,
-	top:   u64,
-	i:     int,
-	start: int,
-	d:     int,
-	phase: Phase,
-}
+MAX_LEVELS :: u64(max(int) / size_of(Level(.Length_First)))
 
-// What follows a stop: the next item, the end of the item at `start` with its key order checked when it is a key, or
-// the folded number `fold` of a tag 2 to 5 whose tag token the walk stopped on.
+// The bytes of a walk's frame, its open levels and its state, which stay under `READ_STACK` with room for the reads'
+// own calls. A replay's frame holds `REWALK_LEVELS` levels and no state.
+#assert(size_of(Walk(.Length_First, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(Level(.Length_First)) <= 32 * 1024)
+
+// The stack each read needs below its caller's frame, from its entry to its deepest call, with room for an allocator's
+// calls. A thread with less faults on its guard page, as a read first reads this much of it a page at a time.
+READ_STACK :: 48 * 1024
+
+// The frame of an open item: the items it still waits for in the low 56 bits, and flags. A map waits for two items per
+// pair, so its key is due while the count is even. An indefinite item holds `INDEF_COUNT` and its break ends it. A tag
+// waits for its one content item. In a spec that orders keys, `prev` is the span of the map's last key, zero before
+// its first.
 @(private)
-Phase :: enum u8 {
-	Next,
-	Ended,
-	Fold,
+Level :: struct($S: Spec) {
+	frame: u64,
+	prev:  [int(S >= .Deterministic)][2]u64,
 }
 
-// Whether `cursor` holds a stop that `walk_resume` continues, false once the walk it fills ended.
-can_resume :: #force_inline proc "contextless" (cursor: ^Cursor) -> bool {
-	return cursor.held != nil
-}
+// The kinds a token is cast from a head's bits: a boolean is the `Kind` its initial byte less 0xf3 names, and a map
+// follows an array.
+#assert(tape.Kind.False == tape.Kind(1) && tape.Kind.True == tape.Kind(2))
+#assert(tape.Kind.Object == tape.Kind(u8(tape.Kind.Array) + 1))
 
-// Continues the walk `cursor` holds a stop of, over the same `src`, from the token after the one it stopped on.
-// `regs` is passed to the first token in place of the registers the stop saved, unless it is nil. The results are
-// `walk`'s. A cursor that holds no stop, or that a walk of another text filled, is refused with `.Bad_Option`.
-walk_resume :: proc "contextless" (src: []u8, cursor: ^Cursor, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if cursor.held == nil || cursor.src != raw_data(src) || cursor.n != u64(len(src)) {
-		return 0, core.Fault{rules = &RULES, kind = .Bad_Option}
-	}
-	r := regs if regs != nil else &cursor.held.regs
-	return cursor_result(run(src, 0, rules_of(S, opts), h, r, on, S != .Cbor, cursor), cursor)
-}
-
-// Frees what `cursor` holds, a stop no resume ended. It is a member of `destroy`.
-@(private)
-cursor_destroy :: proc "contextless" (cursor: ^Cursor) {
-	if cursor.held != nil {
-		context = core.cursor_context(cursor.allocator)
-		free(cursor.held)
-		cursor.held = nil
-	}
-}
-
-// The results of a walk's result word, freeing what `cursor` holds unless the walk stopped.
-@(private)
-cursor_result :: proc "contextless" (word: u64, cursor: ^Cursor) -> (hi: u64, fault: Maybe(core.Fault)) {
-	stopped: bool
-	hi, fault, stopped = core.result_of(word, &RULES)
-	if !stopped && cursor != nil {
-		cursor_destroy(cursor)
-	}
-	return
-}
-
-// Saves a stop at `at` in `cursor`, with the open frames and the last key of each open map, and returns `halt`, the
-// stop's result word. A nil `cursor` saves nothing.
-// The test of `cursor` is inline, so a walk with no cursor keeps no stop's frames live.
-@(private)
-hold :: #force_inline proc "contextless" (cursor: ^Cursor, halt: u64, at: Place, stack: []u64, prevs: [][2]u64, regs: core.Hook_Regs) -> u64 {
-	return halt if cursor == nil else hold_saved(cursor, halt, at, stack, prevs, regs)
-}
-
-@(private)
-hold_saved :: #force_no_inline proc "contextless" (cursor: ^Cursor, halt: u64, at: Place, stack: []u64, prevs: [][2]u64, regs: core.Hook_Regs) -> u64 {
-	if cursor.held == nil {
-		context = core.cursor_context(cursor.allocator)
-		if cursor.held = new(Held); cursor.held == nil {
-			return fault(0, .No_Memory)
-		}
-	}
-	s := cursor.held
-	s.place, s.regs = at, regs
-	copy(s.stack[:], stack)
-	copy(s.prevs[:], prevs)
-	return halt
-}
-
-// CBOR's `Readers.text`, exported so a caller that knows the format calls it without the table: the text of a string
-// token or of a key, a text string, a byte string's payload, or an integer key's decimal digits. Returns the span as it
-// stands for a string that needs no decode, else decodes it into `buf`, which `core.text_room` sizes. A container and
-// a number return false.
-token_text :: proc(v: ^core.Token_View, t: core.Token, buf: []u8) -> (s: string, ok: bool) {
-	return decode(v.src, t, buf)
-}
-
-// The frame of an open item, one `u64` per level: the number of items it still waits for in the low 56 bits, and flags.
-// A map waits for two items per pair, so its key is due while the count is even. An indefinite item holds
-// `INDEF_COUNT` and the break byte ends it. A tag waits for its one content item.
 @(private)
 FLAG_OBJECT :: u64(1) << 62
 @(private)
 FLAG_INDEF :: u64(1) << 61
 @(private)
 FLAG_TAG :: u64(1) << 60
+// The count of items a frame waits for, and `INDEF_COUNT` for an indefinite item, which no count reaches.
 @(private)
 COUNT_MASK :: u64(1) << 56 - 1
 @(private)
 INDEF_COUNT :: u64(1) << 55
+#assert(FLAG_OBJECT & FLAG_INDEF == 0 && FLAG_INDEF & FLAG_TAG == 0)
+#assert((FLAG_OBJECT | FLAG_INDEF | FLAG_TAG) & COUNT_MASK == 0)
+#assert(INDEF_COUNT & COUNT_MASK == INDEF_COUNT)
 
-// A string token's `spelling`: bit 0 `SPELLING_DECODE` when the text is not the span as it stands, bit 2 `SPELLING_LAX`
-// for a tolerated ill-formed sequence, bit 3 `STR_INDEF` for a span that is the chunks of an indefinite string, bits 4 to 7
-// the length of the string's head, bit 8 `INT_KEY` for a key that is an integer, whose text is its decimal digits, and bit 10
-// `BYTES_KEY` for a key that is a byte string, whose text is its base64.
+// The frame of an array or map of `arg` items or pairs, `pair` for a map: it waits for `arg` items, or twice that, and
+// an empty one for the one item its count supplies at once.
 @(private)
-STR_INDEF :: u16(8)
-@(private)
-HEAD_SHIFT :: 4
-@(private)
-INT_KEY :: u16(1 << 8)
-@(private)
-BYTES_KEY :: u16(1 << 10)
-// The bits a byte string key adds to its spelling, as the `String` key whose text is its base64. The walk sets them in
-// line, since a call there changes how the hot loop compiles.
-@(private)
-BYTES_KEY_SPELLING :: core.SPELLING_DECODE | core.SPELLING_LAX | BYTES_KEY
-
-// A number token's kind in `spelling`, above `core.NUMBER_DECIMAL`, so every CBOR number reads through `number`. `FRACTION`
-// marks a number that is not spelled as an integer, a float, a decimal fraction and a bigfloat, in the bits
-// `core.number_shape` reads as a fraction's, so a typed read takes it into no integer. `NEGATIVE` marks a bignum of tag
-// 3, below those bits, so a negative bignum is an integer still.
-@(private)
-CN_INT :: u16(4)
-@(private)
-CN_FLOAT :: u16(6)
-@(private)
-CN_BIG :: u16(8)
-@(private)
-CN_DEC :: u16(10)
-@(private)
-CN_BIGFLOAT :: u16(12)
-@(private)
-FRACTION :: u16(1 << 9)
-@(private)
-NEGATIVE :: u16(1 << 4)
-
-// The spelling of a simple value that is no boolean and no null, a `Null` token: the value plus one, shifted past bit 0.
-@(private)
-simple_spelling :: #force_inline proc "contextless" (v: u8) -> u16 {
-	return (u16(v) + 1) << 1
+frame_of :: #force_inline proc "contextless" (arg, pair: u64) -> u64 {
+	return max(arg << pair, 1) | pair << 62
 }
 
+// The frame of an indefinite array or map.
 @(private)
-fault :: #force_inline proc "contextless" (at: int, kind: spell.Fault_Kind, detail: Detail = .None) -> u64 {
-	return core.fault_at(u64(at), kind, u8(detail))
+indefinite_frame :: #force_inline proc "contextless" (pair: u64) -> u64 {
+	return FLAG_INDEF | INDEF_COUNT | pair << 62
 }
 
-// Reads the head argument of an item whose first byte has additional information `ai` of at most 27. Returns false when
-// the item is cut short.
+// Whether the item that frame `top` waits for is a key of a map.
 @(private)
-read_head :: #force_inline proc "contextless" (src: []u8, i: int, ai: u8) -> (arg: u64, hl: int, ok: bool) {
-	if ai < 24 {
-		return u64(ai), 1, true
-	}
-	hl = 1 + 1 << (ai - 24)
-	if i + hl > len(src) {
-		return 0, 0, false
-	}
-	for b in src[i + 1:i + hl] {
-		arg = arg << 8 | u64(b)
-	}
-	return arg, hl, true
+key_is_due :: #force_inline proc "contextless" (top: u64) -> bool {
+	return top & (FLAG_OBJECT | 1) == FLAG_OBJECT
 }
 
-// Whether `arg` is the shortest argument additional information `ai` can carry.
+// Whether a break may not end frame `top`: it holds no indefinite item, or a map's key has no value yet. A break ends
+// an indefinite item where its next item could start, which in a map is before a key.
 @(private)
-shortest :: #force_inline proc "contextless" (ai: u8, arg: u64) -> bool {
-	switch ai {
-	case 24:
-		return arg >= 24
-	case 25:
-		return arg > 0xff
-	case 26:
-		return arg > 0xffff
-	case 27:
-		return arg > 0xffff_ffff
-	}
-	return true
+break_refused :: #force_inline proc "contextless" (top: u64) -> bool {
+	return top & FLAG_INDEF == 0 || top & (FLAG_OBJECT | 1) == FLAG_OBJECT | 1
 }
 
-// A walk's output state: the hook's registers, and the part of the item a `Skip` passes without tokens.
+// A walk's state outside its loop, for hook type `H` of capabilities `C`, its protocol's. A walk with `LAX` counts its
+// containers within `Budget.steps`, and one without counts nothing, with no count in its code. Every walk takes the
+// rules of `tolerate`, which it tests only at a byte it would refuse.
 @(private)
-Sending :: struct {
-	regs:       core.Hook_Regs,
-	mute_at:    int,
-	muted:      bool,
-	skip_value: bool,
+Walk :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
+	src:       []u8,
+	// The length of the text `src` is the start of, for a walk of a part that ends before the text does, else 0.
+	whole:     u64,
+	hooks:     ^H,
+	// The address one past the hook's room for nodes, for a hook with `.Rooms`.
+	rooms:     uintptr,
+	stack:     [^]Level(S),
+	allocator: runtime.Allocator, // what `stack` grows in past the frame's levels
+	ctx:       ^runtime.Context, // the caller's, for the calls of `allocator`, nil only when the frame's levels suffice
+	depth:     u64, // levels `stack` and the hook hold
+	limit:     u64, // `Budget.depth`
+	room:      u64, // levels `stack` holds
+	owned:     bool, // `stack` is the allocator's
+	lax_utf8:  bool, // `.Invalid_Utf8` is tolerated
+	refuse:    bool, // `Options.dups` is `.Refuse`, which a key that repeats the one before it is a fault of
+	tolerated: bool, // the walk took a rule of the tolerances
+	// With `LAX`, one more than the containers the walk may still open within `Budget.steps`, 0 once it opened one past
+	// it.
+	steps:     [int(LAX)]u64,
+	// With `LAX`, the text in pieces whose window the walk reads, nil for a whole text.
+	piece:     [1]^Piece,
 }
 
-// Gives token `t` to the hook unless a `Skip` mutes it, and applies the hook's action. `depth` is the depth a container
-// `t` opens. Returns whether the hook stopped the walk.
+// Sets up walk `w` of `src` for hook `h`, with its levels in `stack`, which holds `room` of them, within `limit` levels
+// and the rules of `opts`. The caller sets what the walk's kind adds, and its depth.
 @(private)
-send :: #force_inline proc "contextless" (o: ^Sending, h: ^$H, t: core.Token, depth: int, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> bool {
-	// A read that refuses repeats notes the keys of what it skips.
-	when intrinsics.type_has_field(H, "open_keys") {
-		if o.muted || o.skip_value {
-			typed.keys_token(&h.open_keys, t)
-		}
-	}
-	if o.muted {
-		return false
-	}
-	if o.skip_value {
-		if t.role == .Tag {
-			return false
-		}
-		o.skip_value = false
-		if t.kind == .Array || t.kind == .Object {
-			o.muted, o.mute_at = true, depth
-		}
-		return false
-	}
-	a: core.Action
-	o.regs, a = on(h, o.regs, t)
-	switch a {
-	case .Next, .Keep:
-	case .Skip:
-		if t.kind == .Array || t.kind == .Object {
-			o.muted, o.mute_at = true, depth
-		} else if t.role == .Key {
-			o.skip_value = true
-		}
-	case .Stop:
-		return true
-	}
-	return false
+walk_init :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, h: ^H, stack: [^]Level(S), limit, room: u64, opts: Options) {
+	w.src, w.hooks, w.stack, w.limit, w.room = src, h, stack, limit, room
+	w.lax_utf8, w.refuse = .Invalid_Utf8 in opts.tolerate, opts.dups == .Refuse
 }
 
+// The capability a walk of a text in windows adds to its hook's.
 @(private)
-stopped :: #force_inline proc "contextless" (t: core.Token) -> u64 {
-	return core.fault_at(t.lo + u64(t.n), .None, core.STOPPED)
-}
+WINDOWS :: hook.Capabilities{.Windows}
 
 // What an initial byte starts. `Reserved` is additional information 28 to 30, and 31 on a major type that has no
-// indefinite form.
+// indefinite form. Exactly 16 variants so `u8(CLASS[b]) & 15` needs no range check.
 @(private)
 Class :: enum u8 {
 	Int,
@@ -411,6 +147,8 @@ Class :: enum u8 {
 	Break,
 	Reserved,
 }
+
+#assert(len(Class) == 16)
 
 @(private, rodata)
 CLASS := [256]Class {
@@ -450,774 +188,540 @@ HEAD_LEN := [32]u8{0 ..= 23 = 1, 24 = 2, 25 = 3, 26 = 5, 27 = 9}
 @(private, rodata)
 ARG_SHIFT := [32]u8{24 = 56, 25 = 48, 26 = 32, 27 = 0}
 
-// `read_head`. An argument the initial byte holds returns at once, and a wider one is one unaligned load with no
-// branch on its width while 9 bytes remain at `i`.
+// The head argument of the item at `i` whose initial byte has additional information `ai` in `24..=27`.
 @(private)
-head :: #force_inline proc "contextless" (src: []u8, i: int, ai: u8) -> (arg: u64, hl: int, ok: bool) #no_bounds_check {
-	// `ai` is at most 27, which every caller's class says.
+read_head_wide :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (arg: u64, hl: u64, ok: bool) #no_bounds_check {
+	hl = u64(HEAD_LEN[ai])
+	if i + 9 <= u64(len(src)) {
+		w := u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))
+		return w >> ARG_SHIFT[ai], hl, true
+	}
+	if i + hl > u64(len(src)) {
+		return 0, 0, false
+	}
+	for b in src[i + 1:i + hl] {
+		arg = arg << 8 | u64(b)
+	}
+	return arg, hl, true
+}
+
+// The head argument of the item at `i` whose initial byte has additional information `ai` of at most 27, and the
+// head's length, false when the head is cut short.
+@(private)
+read_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8) -> (arg: u64, hl: u64, ok: bool) #no_bounds_check {
 	if ai < 24 {
 		return u64(ai), 1, true
 	}
-	if i + 9 <= len(src) {
-		w := intrinsics.byte_swap(intrinsics.unaligned_load((^u64)(raw_data(src)[i + 1:])))
-		return w >> ARG_SHIFT[ai], int(HEAD_LEN[ai]), true
-	}
-	return read_head(src, i, ai)
+	return read_head_wide(src, i, ai)
 }
 
-// Returns where the text string key at `i` ends when it is the one `regs.b` points to, and moves `regs.b` to the next
-// record, and 0 otherwise. The record holds a valid name and its shortest head, so a key that matches it is judged.
 @(private)
-expected_key :: #force_inline proc "contextless" (src: []u8, i: int, regs: ^core.Hook_Regs, $H: typeid) -> int #no_bounds_check {
-	if i + 16 > len(src) {
-		return 0
-	}
-	e := (^core.Expected_Key)(uintptr(regs.b))
-	p := raw_data(src)[i:]
-	w0 := u64(intrinsics.unaligned_load((^u64le)(p)))
-	w1 := u64(intrinsics.unaligned_load((^u64le)(p[8:])))
-	if (w0 ~ e.word[0]) & e.mask[0] | (w1 ~ e.word[1]) & e.mask[1] != 0 {
-		return 0
-	}
-	if e.n > 16 {
-		if i + int(e.n) > len(src) {
-			return 0
+fault :: #force_inline proc "contextless" (at: u64, kind: tape.Fault_Kind, detail := Detail.None) -> hook.Walk_Result {
+	return hook.walk_result(at, u8(kind), u8(detail))
+}
+
+// Gives the hook token `t`, growing the hook's room first for a node it has no place for. With `LAX` the walk takes a
+// step of `Budget.steps` per container, and stops at the first past it with no token. `.Stop` when the room cannot
+// grow.
+@(private)
+give :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Action {
+	when .Rooms in C {
+		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, t.lo) {
+			return .Stop
 		}
-		for k in 0 ..< int(e.n) - 16 {
-			if p[16 + k] != e.rest[k] {
-				return 0
+	}
+	when LAX {
+		if t.kind > .Plain && t.kind != .End {
+			w.steps[0] -= 1
+			if w.steps[0] == 0 {
+				return .Stop
 			}
 		}
 	}
-	regs.b += u64(size_of(intrinsics.type_elem_type(intrinsics.type_field_type(H, "expect"))))
-	return i + int(e.n)
-}
-
-// Whether the `n` bytes at `q`, at most 16, are ASCII by one 16-byte load, which needs 16 bytes left at `q`. A false is
-// no fault: `text_fault` then judges them.
-@(private)
-ascii_16 :: #force_inline proc "contextless" (src: []u8, q: int, n: u64) -> bool #no_bounds_check {
-	if n > 16 || q + 16 > len(src) {
-		return false
+	when .Windows in C {
+		if w.piece[0] != nil && !piece_track(w, w.piece[0], t) {
+			return .Stop
+		}
 	}
-	v := kernel.load16(raw_data(src)[q:])
-	return kernel.is_ascii16(v & kernel.live16(int(n)))
-}
-
-// What of a handle a walk reads, so an option only a write takes does not reach it.
-@(private)
-Walk_Rules :: struct {
-	max_depth: u32,
-	tolerate:  bit_set[core.Tolerance; u8],
-	spec:      Spec,
-}
-
-@(private)
-rules_of :: #force_inline proc "contextless" (spec: Spec, opts: Options) -> Walk_Rules {
-	return {opts.max_depth, opts.tolerate, spec}
-}
-
-// Reads the one item at `lo` and sends its tokens to `on`, with `STRICT` compiling in the encoding rules of `opts.spec`.
-// Returns the result word of `core.result_of`: the end of the item, or the fault. The initial byte's class picks the
-// item's case, and every case but a tag's sends its token with no call. An item that finishes counts down the frames
-// it completes. A `cursor` that holds a stop resumes it in place of reading at `lo`, and a stop saves in a `cursor`.
-// A stop leaves the loop once its case has moved past its token and opened its frame, so `Place` holds where the walk
-// stands.
-@(private)
-run :: proc "contextless" (src: []u8, lo: u64, opts: Walk_Rules, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $STRICT: bool, cursor: ^Cursor = nil) -> u64 #no_bounds_check {
-	n := len(src)
-	resuming := cursor != nil && cursor.held != nil
-	if lo >= u64(n) && !resuming {
-		return u64(n) << 16
-	}
-	o := Sending{regs = regs^}
-	defer regs^ = o.regs
-	limit := int(opts.max_depth) if 0 < opts.max_depth && opts.max_depth < core.MAX_DEPTH else core.MAX_DEPTH
-	tolerate := .Invalid_Utf8 in opts.tolerate
-	enc := opts.spec if STRICT else .Cbor
-	// `stack[k]` holds the frame of depth k while a deeper item is open. Depth 0's frame is 0, so no key is due there
-	// and a break there faults. `d` stays below `limit`, so every slot read was written.
-	stack: [core.MAX_DEPTH]u64 = ---
-	when STRICT {
-		prevs: [core.MAX_DEPTH][2]u64 = ---
-		kept := prevs[:]
+	// A walk with no hook keeps its registers as they are, which the optimizer cannot see from the call alone.
+	when H == hook.No_Hooks {
+		return .Next
 	} else {
-		kept: [][2]u64
+		a: hook.Action
+		hs^, a = on(w.hooks, hs^, t)
+		return a
 	}
-	top: u64
-	d := 0
-	i := int(lo)
-	start: int
-	fold: core.Token
-	halt: u64
-	phase := Phase.Ended
-	if resuming {
-		s := cursor.held
-		top, i, start, d, phase, fold = s.place.top, s.place.i, s.place.start, s.place.d, s.place.phase, s.place.fold
-		intrinsics.mem_copy_non_overlapping(&stack, &s.stack, d * size_of(u64))
-		when STRICT {
-			intrinsics.mem_copy_non_overlapping(&prevs, &s.prevs, d * size_of([2]u64))
+}
+
+// `grow_room_cold` on a copy of the registers, so that the walk's own stay in machine registers.
+@(private)
+grow_room :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
+	r := hs^
+	ok := grow_room_cold(w, &r, at)
+	hs^ = r
+	return ok
+}
+
+@(private, cold)
+grow_room_cold :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
+	when .Rooms in C {
+		if !hook.rooms_grow(w.hooks, hs, at) {
+			return false
 		}
-		if phase == .Fold {
-			phase = .Ended
-			if send(&o, h, fold, d, on) {
-				return hold(cursor, stopped(fold), {fold, top, i, start if STRICT else 0, d, phase}, stack[:d], kept[:d] if STRICT else nil, o.regs)
-			}
-		}
-		if phase == .Ended {
-			when STRICT {
-				key_due := top & (FLAG_OBJECT | 1) == FLAG_OBJECT
-				if key_due && enc >= .Deterministic && !keys_ordered(src, &prevs[d - 1], start, i, enc) {
-					return fault(start, .Bad_Char, .Key_Order)
-				}
-			}
-			switch close_frames(&o, h, i, &d, &top, &stack, on) {
-			case .Open:
-			case .Done:
-				return u64(i) << 16
-			case .Stopped:
-				return hold(cursor, stopped(core.Token{lo = u64(i), kind = .End}), {fold, top, i, start if STRICT else 0, d, phase}, stack[:d], kept[:d] if STRICT else nil, o.regs)
-			}
-		}
-		phase = .Ended
+		w.rooms = hook.rooms_end(w.hooks)
 	}
-	walk: for {
+	return true
+}
+
+// Reads the item at `lo` and every item inside it, in the levels `d0` deep whose innermost frame is `top0`, and gives
+// their tokens to `on` from registers `regs`, which hold the hook's last registers when it returns. The result's offset
+// is one past the root item, with no look at what follows it, or the fault's or the stop's. A fresh item starts with
+// `d0` and `top0` 0, where no key is due and a break faults. With `passing` the hook skipped the key before `lo`, whose
+// value's tags are still given. In a window of a text in pieces that more bytes follow, an item the window does not
+// hold whole ends the walk before it, as `piece_cut` says.
+@(private)
+run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), passing0 := false) -> hook.Walk_Result #no_bounds_check {
+	STRICT :: S != .Cbor
+	src := w.src
+	n := u64(len(src))
+	hs := regs^
+	defer regs^ = hs
+	i, d, top := lo, d0, top0
+	// The hook skipped the key whose value starts at `i`: its tags are given, and the value is judged with no token.
+	passing := passing0
+	for {
 		if i >= n {
-			return fault(n, .Truncated)
+			return short(w, i, d, top, passing)
 		}
-		start = i
+		start := i
 		b := src[i]
 		ai := b & 31
-		key_due := top & (FLAG_OBJECT | 1) == FLAG_OBJECT
-		role := core.Role.Key if key_due else .Value
+		key_due := key_is_due(top)
+		role := tape.Role.Key if key_due else .Value
+		val_role := tape.Role.Value when .Expects in C else role
+		// What the hook answered a scalar, which on a key may be `Skip`.
+		a := hook.Action.Next
+		// A key is an integer, a byte string or a text string, or the break that ends an indefinite map, which is 0xff.
 		if key_due && b - 0x80 < 0x7f {
 			return fault(i, .Bad_Char, .Bad_Key)
 		}
-		switch CLASS[b] {
-		case .Int:
-			arg, hl, ok := head(src, i, ai)
-			if !ok {
-				return fault(n, .Truncated)
+		when .Skips in C {
+			if passing && CLASS[b] != .Tag {
+				passing = false
+				r := judge_item(w, i, d, 0, 0)
+				if u8(r) != 0 {
+					return nested(w, r, .Pass, i, d, top)
+				}
+				i = u64(r) >> 16
+				if end := count_down(w, &hs, i, &d, &top, on); end != 0 {
+					return end
+				}
+				continue
 			}
-			if enc != .Cbor && !shortest(ai, arg) {
+		}
+		// `Class` has 16 values, which the mask tells the optimizer, so the jump table has no range test.
+		switch Class(u8(CLASS[b]) & 15) {
+		case .Int:
+			arg, hl, ok := read_head(src, i, ai)
+			if !ok {
+				return short(w, start, d, top, passing)
+			}
+			if STRICT && !shortest(ai, arg) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
-			t := core.Token{lo = u64(i), n = u32(hl), kind = .Number, role = role, spelling = CN_INT}
-			if key_due {
-				t.kind, t.spelling = .String, core.SPELLING_DECODE | core.SPELLING_LAX | INT_KEY
-			}
 			i += hl
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			if a = give(w, &hs, {lo = start, n = u32(hl), kind = .Number, role = role, spelling = NUMBER_INT}, on); a == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Text:
-			when intrinsics.type_has_field(H, "expect") {
-				if key_due && !o.muted {
-					if r := expected_key(src, i, &o.regs, H); r != 0 {
-						when intrinsics.type_has_field(H, "open_keys") {
-							// A record holds the key's shortest head, and a name with nothing to decode.
-							arg, hl, _ := head(src, i, ai)
-							typed.key_met(&h.open_keys, {lo = u64(i + hl), n = u32(arg), kind = .String, role = .Key, spelling = u16(hl) << HEAD_SHIFT})
-						}
-						i = r
+			when .Expects in C {
+				if key_due && ai <= 16 {
+					arg := u64(ai)
+					q := i + 1
+					if arg <= n - q && expected_text(hs.b, src, q, arg) {
+						hs.b += hook.EXPECTED_STRIDE
+						i = q + arg
 						break
 					}
 				}
 			}
-			arg, hl, ok := head(src, i, ai)
-			if !ok || arg > u64(n - i - hl) {
-				return fault(n, .Truncated)
+			arg, hl, ok := read_head(src, i, ai)
+			if !ok || arg > n - i - hl {
+				return short(w, start, d, top, passing)
 			}
 			if arg > u64(max(u32)) {
 				return fault(i, .Too_Wide)
 			}
 			q := i + hl
-			t := core.Token{lo = u64(q), n = u32(arg), kind = .String, role = role, spelling = u16(hl) << HEAD_SHIFT}
+			t := tape.Token{lo = q, n = u32(arg), kind = .String, role = role, spelling = head_spelling(hl)}
 			if !ascii_16(src, q, arg) {
-				bad, lax := text_fault(src, q, int(arg), tolerate)
+				bad, lax := text_scan(src, q, arg, w.lax_utf8)
 				if bad >= 0 {
-					return fault(q + bad, .Bad_Char, .Invalid_Utf8)
+					return fault(q + u64(bad), .Bad_Char, .Invalid_Utf8)
 				}
 				if lax {
-					t.spelling |= core.SPELLING_DECODE | core.SPELLING_LAX
+					w.tolerated = true
+					t.spelling |= tape.SPELLING_DECODE | tape.SPELLING_LAX
 				}
 			}
-			if enc != .Cbor && !shortest(ai, arg) {
+			if STRICT && !shortest(ai, arg) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
-			i = q + int(arg)
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			i = q + arg
+			if a = give(w, &hs, t, on); a == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Bytes:
-			arg, hl, ok := head(src, i, ai)
-			if !ok || arg > u64(n - i - hl) {
-				return fault(n, .Truncated)
+			arg, hl, ok := read_head(src, i, ai)
+			if !ok || arg > n - i - hl {
+				return short(w, start, d, top, passing)
 			}
 			if arg > u64(max(u32)) {
 				return fault(i, .Too_Wide)
 			}
-			if enc != .Cbor && !shortest(ai, arg) {
+			if STRICT && !shortest(ai, arg) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			q := i + hl
-			t := core.Token{lo = u64(q), n = u32(arg), kind = .Bytes, role = role, spelling = u16(hl) << HEAD_SHIFT}
-			if key_due {
-				t.kind, t.spelling = .String, t.spelling | BYTES_KEY_SPELLING
-			}
-			i = q + int(arg)
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			// A byte string key reads as the base64 of its payload.
+			spelling := head_spelling(hl) | (tape.SPELLING_DECODE if key_due else 0)
+			i = q + arg
+			if a = give(w, &hs, {lo = q, n = u32(arg), kind = .Bytes, role = role, spelling = spelling}, on); a == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Array, .Map:
-			if d >= limit {
-				return fault(i, .Too_Deep)
-			}
-			arg, hl, ok := head(src, i, ai)
+			arg, hl, ok := read_head(src, i, ai)
 			if !ok {
-				return fault(n, .Truncated)
+				return short(w, start, d, top, passing)
 			}
-			if enc != .Cbor && !shortest(ai, arg) {
+			// The depth limit is judged before the head and its count.
+			if d >= w.depth {
+				if k := deepen(w, &hs, i); k != 0 {
+					return hook.walk_result(i, k)
+				}
+			}
+			if STRICT && !shortest(ai, arg) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			// A map's count is of pairs, two items each, and every item takes at least a byte.
 			pair := u64(b >> 5) & 1
-			if arg > u64(n - i - hl) >> pair {
-				return fault(i, .Truncated, .Count_Too_Large)
+			if arg > (n - i - hl) >> pair {
+				if k := count_short(w, i, hl, arg, pair); k != 0 {
+					return k
+				}
 			}
-			t := core.Token{lo = u64(i), n = u32(hl), kind = core.Kind(u8(core.Kind.Array) + u8(pair)), role = role}
-			stop := send(&o, h, t, d + 1, on)
-			stack[d] = top
-			d += 1
-			when STRICT {
-				prevs[d - 1] = {}
-			}
+			t := tape.Token{lo = i, n = u32(hl), kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = val_role}
 			i += hl
 			// An empty container waits for one item, which the count below supplies at once.
-			top = max(arg << pair, 1) | pair << 62
-			if stop {
-				halt = stopped(t)
-				phase = .Next if arg != 0 else .Ended
-				break walk
+			frame := frame_of(arg, pair)
+			if a = give(w, &hs, t, on); a != .Next {
+				end, done := opened(w, &hs, a, start, i, d, top, on)
+				if done {
+					return nested(w, end, nest_of(a), start, d, top)
+				}
+				i = u64(end) >> 16
+				break
 			}
+			w.stack[d] = {frame = top}
+			d += 1
+			top = frame
 			if arg != 0 {
 				continue
 			}
 		case .False, .True, .Null:
-			t := core.Token{lo = u64(i), n = 1, kind = .Null if b == 0xf6 else core.Kind(b - 0xf3), role = role}
 			i += 1
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			when .Expects in C {
+				if b == 0xf6 {
+					if give(w, &hs, {lo = start, n = 1, kind = .Null, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				} else if b == 0xf5 {
+					if give(w, &hs, {lo = start, n = 1, kind = .True, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				} else {
+					if give(w, &hs, {lo = start, n = 1, kind = .False, role = .Value}, on) == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+				}
+			} else {
+				if give(w, &hs, {lo = start, n = 1, kind = .Null if b == 0xf6 else tape.Kind(b - 0xf3), role = role}, on) == .Stop {
+					return hook.walk_result(i, hook.WALK_STOPPED)
+				}
 			}
 		case .Float:
-			w := 1 << (ai - 24)
-			if i + 1 + w > n {
-				return fault(n, .Truncated)
+			wide := u64(1) << (ai - 24)
+			if i + 1 + wide > n {
+				return short(w, start, d, top, passing)
 			}
-			if enc != .Cbor {
-				if f := float_fault(src[i + 1:i + 1 + w], enc); f != .None {
+			if STRICT {
+				if f := float_fault(src[i + 1:i + 1 + wide], S); f != .None {
 					return fault(i, .Bad_Char, f)
 				}
 			}
-			t := core.Token{lo = u64(i), n = u32(1 + w), kind = .Number, role = role, spelling = CN_FLOAT | FRACTION}
-			i += 1 + w
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			i += 1 + wide
+			if give(w, &hs, {lo = start, n = u32(1 + wide), kind = .Number, role = val_role, spelling = NUMBER_FLOAT}, on) == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Simple:
-			t := core.Token{lo = u64(i), n = 1, kind = .Null, role = role, spelling = simple_spelling(ai)}
 			i += 1
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			if give(w, &hs, {lo = start, n = 1, kind = .Null, role = val_role, spelling = simple_spelling(ai)}, on) == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Simple_8:
 			if i + 1 >= n {
-				return fault(n, .Truncated)
+				return short(w, start, d, top, passing)
 			}
 			if src[i + 1] < 32 {
 				return fault(i, .Bad_Char, .Bad_Simple)
 			}
-			t := core.Token{lo = u64(i), n = 2, kind = .Null, role = role, spelling = simple_spelling(src[i + 1])}
 			i += 2
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			if give(w, &hs, {lo = start, n = 2, kind = .Null, role = val_role, spelling = simple_spelling(src[start + 1])}, on) == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Tag:
 			tag, hl, ok := read_head(src, i, ai)
 			if !ok {
-				return fault(n, .Truncated)
+				return short(w, start, d, top, passing)
 			}
-			if enc != .Cbor && !shortest(ai, tag) {
+			if STRICT && !shortest(ai, tag) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
-			if i + hl >= n {
-				return fault(n, .Truncated)
+			if i + hl >= n || tag == 0 && date_short(w, i + hl) {
+				return short(w, start, d, top, passing)
 			}
-			t := core.Token{lo = u64(i), n = u32(hl), kind = .Number, role = .Tag}
+			t := tape.Token{lo = i, n = u32(hl), kind = .Number, role = .Tag_Number}
 			i += hl
-			switch tag {
-			case 2, 3, 4, 5:
-				r := resolved(src, i, tag, enc != .Cbor)
+			if tag >= 2 && tag <= 5 {
+				r := folded(src, i, tag, STRICT)
 				if r.fault != 0 {
-					return r.fault
+					return short_fault(w, r.fault, start, d, top, passing)
 				}
-				v := core.Token{lo = u64(i), n = u32(r.end - i), kind = .Number, role = role, spelling = r.spelling}
+				v := tape.Token{lo = i, n = u32(r.end - i), kind = .Number, role = val_role, spelling = r.spelling}
 				i = r.end
-				if send(&o, h, t, d, on) {
-					halt, phase, fold = stopped(t), .Fold, v
-					break walk
+				if give(w, &hs, t, on) == .Stop {
+					return hook.walk_result(v.lo, hook.WALK_STOPPED)
 				}
-				if send(&o, h, v, d, on) {
-					halt = stopped(v)
-					break walk
+				when .Skips in C {
+					if passing {
+						passing = false
+						break
+					}
 				}
-			case:
-				if at := tag_content_fault(src, i, tag); at >= 0 {
-					return fault(at, .Bad_Char, .Bad_Tag_Content)
+				if give(w, &hs, v, on) == .Stop {
+					return hook.walk_result(i, hook.WALK_STOPPED)
 				}
-				if d >= limit {
-					return fault(start, .Too_Deep)
-				}
-				stack[d] = top
-				d += 1
-				top = FLAG_TAG | 1
-				if send(&o, h, t, d, on) {
-					halt, phase = stopped(t), .Next
-					break walk
-				}
-				continue
+				break
 			}
+			if at := tag_content_fault(src, i, tag); at != NO_FAULT {
+				// An indefinite content is refused at its head, which comes first.
+				if STRICT && src[i] & 31 == 31 && src[i] >> 5 >= 2 && src[i] >> 5 <= 5 {
+					return fault(i, .Bad_Char, .Not_Preferred)
+				}
+				return fault(at, .Bad_Char, .Bad_Tag_Content)
+			}
+			if d >= w.depth {
+				if k := deepen(w, &hs, start); k != 0 {
+					return hook.walk_result(start, k)
+				}
+			}
+			w.stack[d] = {frame = top}
+			d += 1
+			top = FLAG_TAG | 1
+			if give(w, &hs, t, on) == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
+			}
+			continue
 		case .Indefinite_String:
 			major := b >> 5
-			s := string_item(src, i, major, tolerate)
-			if s.fault != 0 {
-				return s.fault
+			when !STRICT {
+				if end := one_chunk(src, i, major); end != 0 {
+					t := tape.Token{lo = i + 1, n = u32(end - i - 2), kind = .Bytes if major == 2 else .String, role = role, spelling = tape.SPELLING_DECODE | STR_INDEF | head_spelling(1)}
+					i = end
+					if a = give(w, &hs, t, on); a == .Stop {
+						return hook.walk_result(i, hook.WALK_STOPPED)
+					}
+					break
+				}
 			}
-			if enc != .Cbor {
+			from, lax := i + 1, false
+			when .Windows in C {
+				if p := w.piece[0]; p != nil && p.chunks.at == i && p.chunks.read > i {
+					from, lax = p.chunks.read, p.chunks.lax
+				}
+			}
+			s := string_item(src, i, major, w.lax_utf8, from, lax)
+			if s.fault != 0 {
+				when .Windows in C {
+					if p := w.piece[0]; p != nil && p.more {
+						p.chunks = {i, s.resume, s.lax}
+					}
+				}
+				return short_fault(w, s.fault, start, d, top, passing)
+			}
+			if STRICT {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
-			t := core.Token{lo = s.lo, n = u32(s.n), kind = .Bytes if major == 2 else .String, role = role, spelling = s.spelling}
-			if key_due && major == 2 {
-				t.kind, t.spelling = .String, t.spelling | BYTES_KEY_SPELLING
+			spelling := s.spelling
+			if s.spelling & tape.SPELLING_LAX != 0 {
+				w.tolerated = true
+			}
+			if major == 2 && key_due {
+				spelling |= tape.SPELLING_DECODE
 			}
 			i = s.end
-			if send(&o, h, t, d, on) {
-				halt = stopped(t)
-				break walk
+			if a = give(w, &hs, {lo = s.lo, n = u32(s.n), kind = .Bytes if major == 2 else .String, role = role, spelling = spelling}, on); a == .Stop {
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		case .Indefinite_Container:
-			if d >= limit {
-				return fault(i, .Too_Deep)
+			if d >= w.depth {
+				if k := deepen(w, &hs, i); k != 0 {
+					return hook.walk_result(i, k)
+				}
 			}
-			if enc != .Cbor {
+			if STRICT {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			pair := u64(b >> 5) & 1
-			t := core.Token{lo = u64(i), n = 1, kind = core.Kind(u8(core.Kind.Array) + u8(pair)), role = role}
-			stop := send(&o, h, t, d + 1, on)
-			stack[d] = top
-			d += 1
-			when STRICT {
-				prevs[d - 1] = {}
-			}
+			t := tape.Token{lo = i, n = 1, kind = tape.Kind(u8(tape.Kind.Array) + u8(pair)), role = val_role, spelling = STYLE_INDEFINITE}
 			i += 1
-			top = FLAG_INDEF | INDEF_COUNT | pair << 62
-			if stop {
-				halt, phase = stopped(t), .Next
-				break walk
+			if a = give(w, &hs, t, on); a != .Next {
+				end, done := opened(w, &hs, a, start, i, d, top, on)
+				if done {
+					return nested(w, end, nest_of(a), start, d, top)
+				}
+				i = u64(end) >> 16
+				break
 			}
+			w.stack[d] = {frame = top}
+			d += 1
+			top = indefinite_frame(pair)
 			continue
 		case .Break:
-			// A break ends an indefinite item where its next item could start, which in a map is before a key.
-			if top & FLAG_INDEF == 0 || top & (FLAG_OBJECT | 1) == FLAG_OBJECT | 1 {
+			if break_refused(top) {
 				return fault(i, .Bad_Char, .Bad_Break)
 			}
 			i += 1
 			top = top & ~COUNT_MASK | 1
 		case .Reserved:
-			if (b >> 5 == 4 || b >> 5 == 5) && d >= limit {
-				return fault(i, .Too_Deep)
+			if (b >> 5 == 4 || b >> 5 == 5) && d >= w.limit {
+				return hook.walk_result(i, hook.WALK_TOO_DEEP)
 			}
 			return fault(i, .Bad_Char, .Reserved_Info)
 		}
-		when STRICT {
-			if key_due && enc >= .Deterministic && !keys_ordered(src, &prevs[d - 1], start, i, enc) {
-				return fault(start, .Bad_Char, .Key_Order)
+		when S >= .Deterministic {
+			if key_due && !keys_ordered(src, &w.stack[d - 1].prev[0], start, i, S) {
+				return key_fault(src, w.stack[d - 1].prev[0], start, i, w.refuse)
 			}
 		}
-		switch close_frames(&o, h, i, &d, &top, &stack, on) {
-		case .Open:
-		case .Done:
-			return u64(i) << 16
-		case .Stopped:
-			halt = stopped(core.Token{lo = u64(i), kind = .End})
-			break walk
+		when .Skips in C {
+			// The key leaves its pair's value due, so it completes no frame.
+			if a == .Skip && key_due {
+				top -= 1
+				passing = true
+				continue
+			}
+		}
+		if end := count_down(w, &hs, i, &d, &top, on); end != 0 {
+			return end
 		}
 	}
-	return hold(cursor, halt, {fold, top, i, start if STRICT else 0, d, phase}, stack[:d], kept[:d] if STRICT else nil, o.regs)
 }
 
-// What `close_frames` leaves: a frame still waiting for an item, the item read whole, or a stop on an `End`.
+// Counts down the frames that the item that ended at `i` completes, in the levels `d` deep whose innermost frame is
+// `top`, giving an `End` for each container it closes. Returns the walk's result once the root item ends or the hook
+// stops, and 0 while the walk goes on, as a result is never 0 past the first item. A bool beside it is not threaded by
+// the optimizer.
 @(private)
-Close :: enum u8 {
-	Open,
-	Done,
-	Stopped,
-}
-
-// Counts down the frames the item that ended at `i` completes, sending an `End` for each container it closes. A stop
-// on an `End` leaves the walk past the container it closes, as if that item had just ended.
-@(private)
-close_frames :: #force_inline proc "contextless" (o: ^Sending, h: ^$H, i: int, d: ^int, top: ^u64, stack: ^[core.MAX_DEPTH]u64, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> Close #no_bounds_check {
+count_down :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, i: u64, d, top: ^u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
 	for {
 		if d^ == 0 {
-			return .Done
+			return hook.walk_result(i, 0)
 		}
 		top^ -= 1
 		if top^ & COUNT_MASK != 0 {
-			return .Open
+			return 0
 		}
-		stop := false
 		if top^ & FLAG_TAG == 0 {
-			if o.muted {
-				when intrinsics.type_has_field(H, "open_keys") {
-					typed.keys_token(&h.open_keys, core.Token{lo = u64(i), kind = .End})
-				}
-				o.muted = o.mute_at != d^
-			} else {
-				stop = send(o, h, core.Token{lo = u64(i), kind = .End}, d^, on)
+			if give(w, hs, end_token(i, top^ & FLAG_INDEF != 0), on) == .Stop {
+				d^ -= 1
+				return hook.walk_result(i, hook.WALK_STOPPED)
 			}
 		}
 		d^ -= 1
-		top^ = stack[d^]
-		if stop {
-			return .Stopped
-		}
+		top^ = w.stack[d^].frame
 	}
 }
 
-// Whether the key at `src[start:i]` may follow `prev`, the last key of its map, which it then becomes.
+// The most nodes an item of `src` can make: every node is an item of at least one byte, plus 16 of slack.
 @(private)
-keys_ordered :: #force_inline proc "contextless" (src: []u8, prev: ^[2]u64, start, i: int, enc: Spec) -> bool {
-	if prev[0] != 0 && !key_before(src[prev[0]:prev[1]], src[start:i], enc) {
+node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
+	return u64(len(src)) + 16
+}
+
+// Walks `src` and returns the end of its item or the error, and whether the walk used a rule of `opts.tolerate`. Only
+// the one item may be in the text, and an empty text holds none.
+@(private)
+walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	if len(src) == 0 {
+		return 0, tape.Fault{rules = &RULES, kind = .Truncated, detail = u8(Detail.No_Item)}, false
+	}
+	r, took, _ := walk_item(src, 0, S, LAX, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, on)
+	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
+		r = fault(u64(r) >> 16, .Bad_Char, .Trailing)
+	}
+	at, e, _ := hook.walk_error(r, &RULES)
+	return at, e, took
+}
+
+// The result of walking the item at `lo` of `src` within `limit` levels and, with `LAX`, the count `steps` of
+// `tape.read_steps`, with the walk's levels in `allocator` past its frame, called in context `ctx`, whether it took a rule of
+// `opts.tolerate`, and the steps it leaves. A hook with `.Walk` is given the walk, which its replays borrow. Its offset
+// is where the item ends, unless the walk stopped or faulted.
+@(private)
+walk_item :: #force_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, $LAX: bool, opts: Options, limit, steps: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, tolerated: bool, left: u64) {
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	stack: [WALK_LEVELS]Level(S) = ---
+	w: Walk(S, H, LAX, C)
+	walk_init(&w, src, h, raw_data(stack[:]), min(limit, MAX_LEVELS), WALK_LEVELS, opts)
+	w.allocator, w.ctx = allocator, ctx
+	when LAX {
+		w.steps[0] = steps
+	}
+	w.depth = hook.held_depth(h, regs, min(w.limit, WALK_LEVELS))
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	when .Walk in C {
+		h.walk = &w
+	}
+	r = run(&w, lo, 0, 0, regs, on)
+	when .Walk in C {
+		h.walk = nil
+	}
+	when LAX {
+		r = hook.steps_result(r, w.steps[0])
+		left = w.steps[0]
+	} else {
+		left = steps
+	}
+	if w.owned {
+		hook.levels_free(&w)
+	}
+	return r, w.tolerated, left
+}
+
+// Whether the text string key of `n` bytes at `q` of `src` is the one a hook with `.Expects` expects at `b`.
+@(private)
+expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
+	e := (^hook.Expected_Key)(uintptr(b))
+	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
 		return false
 	}
-	prev^ = {u64(start), u64(i)}
-	return true
-}
-
-// Whether the encoded key `before` sorts before the encoded key `key` in a map of spec `enc`.
-@(private)
-key_before :: proc "contextless" (before, key: []u8, enc: Spec) -> bool {
-	if enc == .Length_First && len(before) != len(key) {
-		return len(before) < len(key)
+	p := raw_data(src)[q:]
+	if n <= 8 {
+		return (kernel.load8(p) ~ e.head) & e.tail == 0
 	}
-	c := runtime.memory_compare(raw_data(before), raw_data(key), min(len(before), len(key)))
-	return c < 0 || c == 0 && len(before) < len(key)
-}
-
-// The deterministic encoding's fault, if any, for the float `payload` of 2, 4 or 8 bytes: a NaN other than `f97e00` when
-// keys are sorted, and a float a narrower one holds exactly.
-@(private)
-float_fault :: proc "contextless" (payload: []u8, enc: Spec) -> Detail {
-	bits: u64
-	for b in payload {
-		bits = bits << 8 | u64(b)
-	}
-	switch len(payload) {
-	case 2:
-		if enc >= .Deterministic && bits & 0x7c00 == 0x7c00 && bits & 0x3ff != 0 && bits != 0x7e00 {
-			return .Bad_Nan
-		}
-	case 4:
-		if enc >= .Deterministic && bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x7f_ffff != 0 {
-			return .Bad_Nan
-		}
-		if single_fits_half(u32(bits)) {
-			return .Not_Preferred
-		}
-	case:
-		if enc >= .Deterministic && bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && bits & 0xf_ffff_ffff_ffff != 0 {
-			return .Bad_Nan
-		}
-		if double_fits_single(bits) {
-			return .Not_Preferred
-		}
-	}
-	return .None
-}
-
-@(private)
-single_fits_half :: proc "contextless" (bits: u32) -> bool {
-	if bits >> 23 & 0xff == 0xff {
-		return bits & 0x7f_ffff == 0 || bits & 0x1fff == 0
-	}
-	return transmute(u32)f32(f16(transmute(f32)bits)) == bits
-}
-
-@(private)
-double_fits_single :: proc "contextless" (bits: u64) -> bool {
-	if bits >> 52 & 0x7ff == 0x7ff {
-		return bits & 0xf_ffff_ffff_ffff == 0 || bits & 0x1fff_ffff == 0
-	}
-	return transmute(u64)f64(f32(transmute(f64)bits)) == bits
-}
-
-// A string item read: where it ends, its span, spelling and fault word.
-@(private)
-Str :: struct {
-	end:      int,
-	lo, n:    u64,
-	spelling: u16,
-	fault:    u64,
-}
-
-// Reads the byte or text string of `major` at `i`, definite or in chunks, and judges its text.
-@(private)
-string_item :: proc "contextless" (src: []u8, i: int, major: u8, tolerate: bool) -> (s: Str) {
-	n := len(src)
-	ai := src[i] & 31
-	if ai == 31 {
-		pos := i + 1
-		lax := false
-		for {
-			if pos >= n {
-				s.fault = fault(n, .Truncated)
-				return
-			}
-			if src[pos] == 0xff {
-				break
-			}
-			cai := src[pos] & 31
-			if src[pos] >> 5 != major || cai > 27 {
-				s.fault = fault(pos, .Bad_Char, .Bad_Chunk)
-				return
-			}
-			arg, hl, ok := read_head(src, pos, cai)
-			if !ok || arg > u64(n - pos - hl) {
-				s.fault = fault(n, .Truncated)
-				return
-			}
-			if major == 3 {
-				bad, tolerated := text_fault(src, pos + hl, int(arg), tolerate)
-				if bad >= 0 {
-					s.fault = fault(pos + hl + bad, .Bad_Char, .Invalid_Utf8)
-					return
-				}
-				lax ||= tolerated
-			}
-			pos += hl + int(arg)
-		}
-		if pos - (i + 1) > int(max(u32)) {
-			s.fault = fault(i, .Too_Wide)
-			return
-		}
-		s.lo, s.n, s.end = u64(i + 1), u64(pos - i - 1), pos + 1
-		s.spelling = core.SPELLING_DECODE | STR_INDEF | 1 << HEAD_SHIFT
-		if lax {
-			s.spelling |= core.SPELLING_LAX
-		}
-		return
-	}
-	if ai > 27 {
-		s.fault = fault(i, .Bad_Char, .Reserved_Info)
-		return
-	}
-	arg, hl, ok := read_head(src, i, ai)
-	if !ok || arg > u64(n - i - hl) {
-		s.fault = fault(n, .Truncated)
-		return
-	}
-	if arg > u64(max(u32)) {
-		s.fault = fault(i, .Too_Wide)
-		return
-	}
-	s.lo, s.n, s.end, s.spelling = u64(i + hl), arg, i + hl + int(arg), u16(hl) << HEAD_SHIFT
-	if major == 3 {
-		bad, lax := text_fault(src, int(s.lo), int(arg), tolerate)
-		if bad >= 0 {
-			s.fault = fault(i + hl + bad, .Bad_Char, .Invalid_Utf8)
-		} else if lax {
-			s.spelling |= core.SPELLING_DECODE | core.SPELLING_LAX
-		}
-	}
-	return
-}
-
-// Judges the `n` bytes of text at `q` as UTF-8. Returns the offset of the first ill-formed byte, or -1, and whether a
-// tolerated ill-formed sequence was passed. Only text the kernel refuses is read a sequence at a time, to find the fault.
-@(private)
-text_fault :: #force_no_inline proc "contextless" (src: []u8, q, n: int, tolerate: bool) -> (bad: int, lax: bool) #no_bounds_check {
-	// The caller has checked that `src` holds the `n` bytes at `q`.
-	text := src[q:q + n]
-	if kernel.utf8_valid(text) {
-		return -1, false
-	}
-	return utf8_fault(text, tolerate)
-}
-
-// Judges `text` as UTF-8 a sequence at a time, for `text_fault`.
-@(private)
-utf8_fault :: proc "contextless" (text: []u8, tolerate: bool) -> (bad: int, lax: bool) {
-	p := raw_data(text)
-	end := p[len(text):]
-	j := 0
-	for j < len(text) {
-		if text[j] < 0x80 {
-			j += 1
-			continue
-		}
-		q, kind := spell.utf8_char(p[j:], end)
-		if kind != .None {
-			if !tolerate {
-				return j, false
-			}
-			lax = true
-			q = spell.utf8_subpart(p[j:], end)
-		}
-		j = len(text) - int(uintptr(end) - uintptr(q))
-	}
-	return -1, lax
-}
-
-// A number folded from a tag.
-@(private)
-Resolved :: struct {
-	end:      int,
-	spelling: u16,
-	fault:    u64,
-}
-
-// Reads the content of tag 2 to 5 at `i`, a byte string or a pair of an exponent and a mantissa.
-@(private)
-resolved :: proc "contextless" (src: []u8, i: int, tag: u64, strict: bool) -> (r: Resolved) {
-	switch tag {
-	case 2, 3:
-		if src[i] >> 5 != 2 {
-			r.fault = fault(i, .Bad_Char, .Bad_Tag_Content)
-			return
-		}
-		s := string_item(src, i, 2, false)
-		if s.fault != 0 {
-			r.fault = s.fault
-			return
-		}
-		if strict && (s.spelling & STR_INDEF != 0 || s.n <= 8 || src[s.lo] == 0) {
-			r.fault = fault(i, .Bad_Char, .Not_Preferred)
-			return
-		}
-		r.end, r.spelling = s.end, CN_BIG | NEGATIVE if tag == 3 else CN_BIG
-	case:
-		r.end, r.spelling, r.fault = decimal_item(src, i, strict)
-		if tag == 5 && r.fault == 0 {
-			r.spelling += CN_BIGFLOAT - CN_DEC
-		}
-	}
-	return
-}
-
-// Reads the array of an exponent and a mantissa at `i` for tags 4 and 5.
-@(private)
-decimal_item :: proc "contextless" (src: []u8, i: int, strict: bool) -> (end: int, spelling: u16, f: u64) {
-	n := len(src)
-	b := src[i]
-	if b >> 5 != 4 || b & 31 > 27 && b & 31 != 31 {
-		return 0, 0, fault(i, .Bad_Char, .Bad_Tag_Content)
-	}
-	pos := i + 1
-	indefinite := b & 31 == 31
-	if !indefinite {
-		arg, hl, ok := read_head(src, i, b & 31)
-		if !ok {
-			return 0, 0, fault(n, .Truncated)
-		}
-		if arg != 2 {
-			return 0, 0, fault(i, .Bad_Char, .Bad_Tag_Content)
-		}
-		pos = i + hl
-	} else if strict {
-		return 0, 0, fault(i, .Bad_Char, .Not_Preferred)
-	}
-	spelling = CN_DEC | FRACTION
-	for part in 0 ..< 2 {
-		if pos >= n {
-			return 0, 0, fault(n, .Truncated)
-		}
-		c := src[pos]
-		mj := c >> 5
-		switch {
-		case mj <= 1 && c & 31 <= 27:
-			arg, hl, ok := read_head(src, pos, c & 31)
-			if !ok {
-				return 0, 0, fault(n, .Truncated)
-			}
-			if strict && !shortest(c & 31, arg) {
-				return 0, 0, fault(pos, .Bad_Char, .Not_Preferred)
-			}
-			pos += hl
-		case mj == 6 && part == 1 && c & 31 <= 27:
-			tag, hl, ok := read_head(src, pos, c & 31)
-			if !ok {
-				return 0, 0, fault(n, .Truncated)
-			}
-			if (tag != 2 && tag != 3) || pos + hl >= n {
-				return 0, 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
-			}
-			big := resolved(src, pos + hl, tag, strict)
-			if big.fault != 0 {
-				return 0, 0, big.fault
-			}
-			pos = big.end
-		case:
-			return 0, 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
-		}
-	}
-	if indefinite {
-		if pos >= n {
-			return 0, 0, fault(n, .Truncated)
-		}
-		if src[pos] != 0xff {
-			return 0, 0, fault(pos, .Bad_Char, .Bad_Tag_Content)
-		}
-		pos += 1
-	}
-	return pos, spelling, 0
-}
-
-// Judges the content of a tag that stays a frame, where the content is at `i`. Returns the offset of the first byte that
-// breaks the tag's meaning, or -1.
-@(private)
-tag_content_fault :: proc "contextless" (src: []u8, i: int, tag: u64) -> int {
-	b := src[i]
-	switch tag {
-	case 0:
-		if b >> 5 != 3 {
-			return i
-		}
-		if b & 31 > 27 {
-			return -1
-		}
-		arg, hl, ok := read_head(src, i, b & 31)
-		if ok && arg <= u64(len(src) - i - hl) {
-			if _, is_time := rules.date_time_of(string(src[i + hl:i + hl + int(arg)])); !is_time {
-				return i
-			}
-		}
-	case 1:
-		if b >> 5 > 1 && b != 0xf9 && b != 0xfa && b != 0xfb {
-			return i
-		}
-	case 24:
-		if b >> 5 != 2 {
-			return i
-		}
-	}
-	return -1
+	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail
 }

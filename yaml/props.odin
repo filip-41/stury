@@ -1,8 +1,10 @@
 package yaml
 
-import core "../core"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 
-// A node's tag and anchor, as the spans where the text wrote them.
+// YAML properties: tags, anchors, and alias replay.
+
 @(private)
 Prop :: struct {
 	lo: u64,
@@ -13,7 +15,7 @@ Prop :: struct {
 Props :: struct {
 	tag:    Prop,
 	anchor: Prop,
-	first:  core.Role, // the one written first, which `Tag` or `Anchor` names, or `Value` for none
+	first:  tape.Role,
 }
 
 @(private)
@@ -21,7 +23,6 @@ props_empty :: #force_inline proc "contextless" (pr: ^Props) -> bool {
 	return pr.tag.n == 0 && pr.anchor.n == 0
 }
 
-// Adds the properties of `from` to `to`, a fault where both hold the same one.
 @(private)
 props_merge :: proc "contextless" (p: ^Parser, to, from: ^Props) -> bool {
 	if from.tag.n != 0 {
@@ -42,7 +43,6 @@ props_merge :: proc "contextless" (p: ^Parser, to, from: ^Props) -> bool {
 	return true
 }
 
-// Reads the tags and anchors at the cursor, each followed by white space. Stops at the first byte that is neither.
 @(private)
 parse_props :: #force_inline proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 	if c := at(p, p.pos); c != '!' && c != '&' {
@@ -85,9 +85,8 @@ read_props :: proc(p: ^Parser, pr: ^Props, flow: bool) -> bool {
 	}
 }
 
-// Reads `&name` or `*name`: the marker and at least one character that is neither white space nor a flow indicator.
 @(private)
-read_name :: proc "contextless" (p: ^Parser) -> bool {
+read_name :: proc "contextless" (p: ^Parser) -> bool #no_bounds_check {
 	lo := p.pos
 	i := lo + 1
 	for i < u64(len(p.src)) && !is_space_at(p, i) && !is_flow_indicator(p.src[i]) {
@@ -100,10 +99,8 @@ read_name :: proc "contextless" (p: ^Parser) -> bool {
 	return true
 }
 
-// Reads a tag: `!`, `!suffix`, `!!suffix`, `!name!suffix` or `!<uri>`. The suffix is not empty after a handle with
-// two `!`, and a named handle is one a `%TAG` directive declared.
 @(private)
-read_tag :: proc "contextless" (p: ^Parser, flow: bool) -> bool {
+read_tag :: proc "contextless" (p: ^Parser, flow: bool) -> bool #no_bounds_check {
 	lo := p.pos
 	if at(p, lo + 1) == '<' {
 		i := lo + 2
@@ -151,55 +148,58 @@ read_tag :: proc "contextless" (p: ^Parser, flow: bool) -> bool {
 
 @(private)
 handle_declared :: proc "contextless" (p: ^Parser, lo, hi: u64) -> bool {
+	target := string(p.src[lo:hi])
 	for h in p.handles {
-		if h.handle == string(p.src[lo:hi]) {
+		if h.handle == target {
 			return true
 		}
 	}
 	return false
 }
 
-// Sends the properties as facts before the node they belong to.
 @(private)
 emit_props :: proc(p: ^Parser, pr: ^Props) -> bool {
 	if pr.anchor.n != 0 {
-		emit(p, core.Token{pr.anchor.lo, pr.anchor.n, .Plain, .Anchor, core.comment_spelling(1, 0)}) or_return
+		emit(p, tape.Token{pr.anchor.lo, pr.anchor.n, .Plain, .Anchor, tape.fact_spelling(1, 0)}) or_return
 	}
 	if pr.tag.n != 0 {
-		emit(p, core.Token{pr.tag.lo, pr.tag.n, .Plain, .Tag, 0}) or_return
+		emit(p, tape.Token{pr.tag.lo, pr.tag.n, .Plain, .Tag, 0}) or_return
 	}
 	return true
 }
 
-// The anchors a document declares before an alias is looked up through a map of their names.
 @(private)
 ANCHORS_SCANNED :: 32
 
-// The index of the latest anchor named `name`, or -1.
 @(private)
-find_anchor :: proc(p: ^Parser, name: string) -> int {
-	if p.by_scan || len(p.anchors) <= ANCHORS_SCANNED {
+find_anchor :: proc(p: ^Parser, name: string) -> (int, bool) {
+	if len(p.anchors) <= ANCHORS_SCANNED {
 		for k := len(p.anchors) - 1; k >= 0; k -= 1 {
 			if anchor_name(p, p.anchors[k]) == name {
-				return k
+				return k, true
 			}
 		}
-		return -1
+		return -1, true
 	}
 	for ; p.indexed < len(p.anchors); p.indexed += 1 {
-		p.names[anchor_name(p, p.anchors[p.indexed])] = p.indexed
+		key := anchor_name(p, p.anchors[p.indexed])
+		p.names[key] = p.indexed
+		if (p.names[key] or_else -1) != p.indexed {
+			return -1, false
+		}
 	}
-	return p.names[name] or_else -1
+	return p.names[name] or_else -1, true
 }
 
-// Reads an alias at the cursor and sends it as a fact followed by the tokens of the node it names. The node's first
-// token takes `role`.
 @(private)
-parse_alias :: proc(p: ^Parser, role: core.Role) -> bool {
+parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 	lo := p.pos
 	read_name(p) or_return
 	name := p.src[lo + 1:p.pos]
-	found := find_anchor(p, string(name))
+	found, lookup_ok := find_anchor(p, string(name))
+	if !lookup_ok {
+		return oom_fault(p, lo)
+	}
 	if found < 0 {
 		return fault(p, lo, .Bad_Char, .Undefined_Alias)
 	}
@@ -209,19 +209,36 @@ parse_alias :: proc(p: ^Parser, role: core.Role) -> bool {
 	}
 	p.expanded += a.size
 	if p.expanded > p.limit {
-		return fault(p, lo, .Too_Wide, .Alias_Limit)
+		p.fail = hook.walk_result(lo, hook.WALK_EXPANSION)
+		return false
 	}
-	emit(p, core.Token{lo, u32(p.pos - lo), .Plain, .Alias, core.comment_spelling(1, 0)}) or_return
-	if p.sink == nil {
+	if a.rel_depth > 0 {
+		if p.tdepth + a.rel_depth > p.max_depth {
+			return depth_fault(p, lo)
+		}
+		if len(p.open) > 0 && p.tdepth + a.rel_depth > p.open[len(p.open) - 1].peak {
+			p.open[len(p.open) - 1].peak = p.tdepth + a.rel_depth
+		}
+	}
+	emit(p, tape.Token{lo, u32(p.pos - lo), .Plain, .Alias, tape.fact_spelling(1, 0)}) or_return
+	if !p.needs_log {
 		return true
 	}
 	patched := false
 	p.replaying = true
-	defer p.replaying = false
+	p.emit_slow = true
+	defer { p.replaying = false; sync_emit_slow(p) }
 	for k in a.log_lo ..< a.log_hi {
 		t := p.log[k]
 		if !patched && t.role <= .Key {
 			t.role = role
+			if t.kind <= .True {
+				if role == .Key {
+					t.spelling |= tape.SPELLING_DECODE
+				} else {
+					t.spelling &~= tape.SPELLING_DECODE
+				}
+			}
 			patched = true
 		}
 		emit(p, t) or_return

@@ -1,487 +1,306 @@
-// `kernel` is used only in a generic procedure, which the unused-import check does not read.
-#+vet !unused-imports
-// The walk of a delimited text, in passes of 64-byte blocks (pass.odin). A block is reduced to masks of its delimiter,
-// LF, CR and quote bytes, `prefix_xor` of the quote mask marks the bytes inside quoted fields, and every later test is
-// a bit test on a mask, for quote placement, a CR that no LF follows, the delimiters and LFs that are the text's rather
-// than a cell's, and the delimiters between two LFs that count a record's cells for the width check. UTF-8 is judged a
-// block at a time, and only for a block that is not all ASCII.
-//
-// A hooked read turns the same masks into positions (records.odin). The block's separators in order, each ending a cell
-// or a record, give every token's span. `validate` compiles the pass with `$EMIT` false, which leaves out the position
-// code and the key buffer. The bytes the masks cannot judge are read one at a time in text.odin, on the blocks whose
-// masks say they are needed.
 package dsv
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:io"
-import kernel "../core/kernel"
-import core "../core"
-import compose "../core/compose"
-import engine "../core/build"
-import typed "../core/typed"
-import write "../core/write"
+import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
-// The grammar a text follows, chosen at compile time. Each spec instantiates its own pass, so a CSV build holds no TSV
-// code.
-Spec :: enum u8 {
-	Csv, // RFC 4180, a field whose first byte is a quote is quoted, and `""` inside it reads as `"`
-	Tsv, // a quote is text, and a backslash escapes `t`, `n`, `r`, `0` or `\\`
-	Plain, // no quotes and no escapes, a quote is text, and a cell cannot hold the delimiter, CR or LF
-}
+// The walk of a delimited text that every read runs: it picks the pass instance (pass.odin) for the options and the
+// CPU's tier, gives each row's cells the header's keys, and places the width fault of a validate's pass.
 
-// Run-time options for a walk. The zero value reads a header, uses the spec's delimiter and sets no comment byte.
-Options :: struct {
-	no_header: bool, // the first record is data, not column names
-	// The byte between cells, 0 for the spec's own, which is `,` for CSV and Plain and a tab for TSV. A walk whose
-	// spec cannot read the byte returns `.Bad_Option` before reading the text.
-	delimiter: byte,
-	// A line whose first byte is this is no record, 0 for none. At any other byte, or inside a quoted field, it is
-	// cell text. A byte the spec cannot read is refused as `.Bad_Option`, like the delimiter.
-	comment:   byte,
-	// The rules a text may break, each with a fixed reading. Empty by default.
-	tolerate:  bit_set[core.Tolerance; u8],
-	crlf:      bool, // a write ends each record with CR LF, where a read takes either
-	// A document's unquoted cell that is `true`, `false` or exactly a JSON number is True, False or Number, as `core.kind`
-	// and a JSON write read it. Off, every value cell is a String but an empty one, which is Null either way.
-	infer:     bool,
-}
-
-// The `core.Fault.detail` values a delimited text's faults use.
-Detail :: enum u8 {
-	None,
-	Too_Many, // `Bad_Width`, a record wider than the first, at the delimiter that starts its extra cell
-	Too_Few, // `Bad_Width`, a record narrower than the first, at its line end
-	Bare_Quote, // `Bad_Char`, a quote inside an unquoted CSV cell
-	Invalid_Utf8, // `Bad_Char`, at the lead byte of an ill-formed sequence
-	Lone_Cr, // `Bad_Char`, a CR with no LF after it
-	After_Quote, // `Bad_Char`, a byte after a closing quote that is not a quote, the delimiter or a line end
-	Open_Quote, // `Truncated`, at the opening quote of a quoted cell the text never closes
-	Cut_Utf8, // `Truncated`, at `len(src)`, where the text ends inside a UTF-8 sequence
-}
-
-// A delimited text's rules, indexed by `Detail`. Every fault the walk returns points to this table.
-@(rodata)
-RULES := core.Rules{"dsv", {{}, {"too_many_fields", "Record has more fields than the first record"}, {"too_few_fields", "Record has fewer fields than the first record"}, {"bare_quote", "Quote inside an unquoted field"}, {"invalid_utf8", "Invalid UTF-8"}, {"lone_cr", "Carriage return not before a line feed"}, {"after_quote", "Character after a closing quote"}, {"open_quote", "Unfinished quoted field"}, {"cut_utf8", "Unfinished UTF-8 sequence"}}}
-
-// The delimiter byte of `spec` when `delimiter` is 0: `,` for CSV and Plain and a tab for TSV. A walk reads it once
-// into a register and compares each block against it.
+// The most header keys a walk keeps in its frame. A wider header's keys come from the read's allocator. A delimited
+// walk does not recurse, so its frame is a pass and these keys, which the assert holds to 4 KiB.
 @(private)
-spec_delimiter :: #force_inline proc "contextless" (spec: Spec, delimiter: u8) -> u8 {
-	return delimiter if delimiter != 0 else '\t' if spec == .Tsv else ','
-}
+FRAME_KEYS :: 128
 
-// The `.Bad_Option` fault at byte 0 for options `S` cannot read, or nil. A delimiter is refused when it is CR, LF,
-// non-ASCII or, under CSV, a quote, and under TSV also a backslash or one of `t`, `n`, `r`, `0`. A comment byte is refused
-// when it is CR, LF, the delimiter, non-ASCII or, under CSV, a quote, and under TSV also a backslash.
+#assert(size_of(Pass(.Csv, build.Scanner, true, build.SCANNER_CAPS)) + FRAME_KEYS * size_of(tape.Token) <= 4 * 1024)
+
+// The header's cells as the keys given to each row's cells, and the most cells a record had.
 @(private)
-option_fault :: #force_inline proc "contextless" ($S: Spec, opts: Options) -> Maybe(core.Fault) {
-	delim, c := spec_delimiter(S, opts.delimiter), opts.comment
-	bad := delim == '\r' || delim == '\n' || delim >= 0x80 || c != 0 && (c == '\r' || c == '\n' || c == delim || c >= 0x80)
-	when S == .Csv {
-		bad ||= delim == '"' || c == '"'
-	} else when S == .Tsv {
-		bad ||= delim == '\\' || delim == 't' || delim == 'n' || delim == 'r' || delim == '0' || c == '\\'
-	}
-	if bad {
-		return core.Fault{rules = &RULES, kind = .Bad_Option}
-	}
-	return nil
+Head :: struct {
+	keys:   []tape.Token,
+	widest: int,
 }
 
-// Reads a text of spec `S` from `lo`, past one BOM at its first byte, with hook `on`. Returns `hi`, one past the last
-// byte read, or the fault. A BOM at a later byte is a cell byte. A `lo` past `len(src)` reads an empty text. When the
-// hook stops the walk, `hi` is one past the token it stopped on and the text past it is unread, so `hi` is no document
-// boundary.
-// The tokens are an `Array` for the text, then for each record an `Object` (an `Array` when `opts.no_header`), each cell as
-// its column's header cell (`Plain`, role `Key`) and the cell itself (`Plain`, role `Value`), and an `End` over the
-// record's line end, 1 byte for LF and 2 for CR LF. The text's `End` is at its end, with `n` 0. A cell's span keeps its
-// quotes and leaves out the CR of a CR LF. The header makes no tokens, and an empty line or a line holding only a CR is
-// no record. `regs` nil starts from zero registers and keeps none. `opts` is `Options{}` by default.
-// With a `cursor`, a stop on a record's `End` is saved there for `walk_resume`, and the header's cells are written to
-// `cursor.keys`. The two are separate procedures so that a walk without a cursor links no saving pass.
-walk :: proc {walk_plain, walk_saving}
-
+// Returns the buffer for `count` header keys: `room[:count]` when `count` fits `room`, else a block of `allocator`,
+// made under `ctx`. The caller frees that block when the result is longer than `room`.
 @(private)
-walk_plain :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	return walk_keys(src, lo, S, opts, h, regs, on, nil)
-}
-
-// `Cursor` holds where a walk a hook stopped on a record's `End` stands, for `walk_resume` to continue it from the next
-// record: that record's first byte, the first record's cell count the others are checked against, the hook's
-// registers, and the text's address and length. `keys` is the caller's storage for the header's cells, one token a
-// cell, which a resumed walk names its cells with. A walk refuses a header of more cells with `.No_Memory`. A stop on
-// any other token ends the walk for good.
-Cursor :: struct {
-	keys:  []core.Token,
-	src:   [^]u8,
-	n:     u64,
-	at:    u64,
-	width: int,
-	regs:  core.Hook_Regs,
-	held:  bool,
-}
-
-// Whether `cursor` holds a stop that `walk_resume` continues, false once the walk it fills ended, faulted or stopped
-// on a token that is no record's `End`.
-can_resume :: #force_inline proc "contextless" (cursor: ^Cursor) -> bool {
-	return cursor.held
-}
-
-// Continues the walk `cursor` holds a stop of, over the same `src`, from the record after the one it stopped at the
-// end of. `regs` is passed to the first token in place of the registers the stop saved, unless it is nil. The results
-// are `walk`'s. A cursor that holds no stop, or that a walk of another text filled, is refused with `.Bad_Option`.
-walk_resume :: proc "contextless" (src: []u8, cursor: ^Cursor, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if !cursor.held || cursor.src != raw_data(src) || cursor.n != u64(len(src)) {
-		return 0, core.Fault{rules = &RULES, kind = .Bad_Option}
+header_keys :: proc "contextless" (count: int, room: []tape.Token, allocator: runtime.Allocator, ctx: ^runtime.Context) -> ([]tape.Token, tape.Error) {
+	if count <= len(room) {
+		return room[:count], nil
 	}
-	if regs != nil {
-		cursor.regs = regs^
+	context = ctx^
+	keys, err := make([]tape.Token, count, allocator)
+	if e := hook.took(err, raw_data(keys), count); e != nil {
+		return nil, e
 	}
-	return resume_saving(src, S, opts, h, regs, on, cursor, true)
+	return keys, nil
 }
 
-// A walk that tracks the record depth of the tokens it passes on, so that a stop knows whether it is on a record's
-// `End`. `resumed` swallows the opening `Array` a walk from a record's first byte makes, which the stopped walk made.
+// Walks `src` as `S` for hook `h` from its registers `regs`, and returns where its root value ends or the error, and
+// whether the walk used a rule of `opts.tolerate`. `head`, when given, holds the buffer for the header's keys, sized by
+// `header_cells`, and is given the most cells a record had. Without it the keys are kept in the walk's frame, or past
+// `FRAME_KEYS` in `allocator`. `ctx` is the caller's context for that allocation, nil for a hook with no tokens. A stop
+// of the hook is no error, nor one of the hook's room, which the hook reports.
 @(private)
-Saving :: struct($H: typeid) {
-	h:       ^H,
-	cursor:  ^Cursor,
-	depth:   int,
-	resumed: bool,
-}
-
-@(private)
-walk_saving :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor) -> (hi: u64, fault: Maybe(core.Fault)) {
-	cursor.src, cursor.n, cursor.held = raw_data(src), u64(len(src)), false
-	if f, bad := option_fault(S, opts).?; bad {
-		return 0, f
-	}
-	start := int(core.text_start(src, min(lo, u64(len(src)))))
-	cursor.width = header_cells(src, start, S, opts)
-	if !opts.no_header && len(cursor.keys) < cursor.width {
-		return 0, core.Fault{rules = &RULES, kind = .No_Memory}
-	}
-	cursor.regs = regs^ if regs != nil else {}
-	cursor.at = lo
-	return resume_saving(src, S, opts, h, regs, on, cursor, false)
-}
-
-// Walks from `cursor.at` with the hook wrapped in `Saving`, and saves a stop on a record's `End`.
-@(private)
-resume_saving :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor, resumed: bool) -> (hi: u64, fault: Maybe(core.Fault)) {
-	saving_hook :: proc "contextless" (s: ^Saving(H), regs: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action) {
-		if s.resumed {
-			s.resumed = false
-			return regs, .Next
+walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, p: Pass_Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), head: ^Head, steps: u64 = 0) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	w: Pass(S, H, LAX, C)
+	pass_start(&w, len(src), h, p, steps)
+	w.in_header = !p.no_header
+	owned: []tape.Token
+	when H != hook.No_Hooks || LAX {
+		frame: [FRAME_KEYS]tape.Token = ---
+		if head != nil {
+			w.keys = head.keys
+		} else if !p.no_header {
+			e: tape.Error
+			if w.keys, e = header_keys(header_cells(src, S, p.delim, p.comment), frame[:], allocator, ctx); e != nil {
+				return 0, e, false
+			}
+			if len(w.keys) > FRAME_KEYS {
+				owned = w.keys
+			}
 		}
-		r, a := on(s.h, regs, t)
-		#partial switch t.kind {
-		case .Array, .Object:
-			s.depth += int(a != .Skip)
-		case .End:
-			s.depth -= 1
+	}
+	w.p = p
+	when .Walk in C {
+		h.walk = &w
+	}
+	when .Columns in C {
+		// A record of another width than the header's is a fault, unless `.Ragged` reads it. A record the hook replays
+		// has at most `hook.COLUMN_BITS` columns, as `column_bit` gives each its own bit only below that.
+		cells: [hook.COLUMN_BITS]tape.Token = ---
+		h.replay.fixed, h.replay.cells = .Ragged not_in p.tolerate, cells[:]
+	}
+	r: hook.Walk_Result
+	when .Columns in C && !LAX {
+		if h.alike && len(w.keys) >= MASKED_WIDTH {
+			// The same walk state read by the instance that takes the learnt columns by mask.
+			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(&w)
+			r = steps_ended(m, run(m, src, 0, p, regs, on))
+		} else {
+			r = steps_ended(&w, run(&w, src, 0, p, regs, on))
 		}
-		if a == .Stop {
-			s.cursor.held = t.kind == .End && s.depth == 1
-			s.cursor.at = t.lo + u64(t.n)
-		}
-		return r, a
-	}
-	cursor.held = false
-	w := Saving(H){h, cursor, 1 if resumed else 0, resumed}
-	width := cursor.width if resumed else 0
-	keys := cursor.keys[:cursor.width] if !opts.no_header else nil
-	r := run(src, min(cursor.at, u64(len(src))), S, opts, &w, &cursor.regs, saving_hook, true, keys, width)
-	if regs != nil {
-		regs^ = cursor.regs
-	}
-	hi, fault, _ = core.result_of(r, &RULES)
-	return
-}
-
-// The walk behind `build`: a caller that holds a buffer of one token per header cell passes it as `keys`, and the walk
-// writes the header's cells there and allocates none. With nil, the walk allocates the buffer.
-@(private)
-walk_keys :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), keys: []core.Token) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if f, bad := option_fault(S, opts).?; bad {
-		return 0, f
-	}
-	// The nil test runs once per walk, not per token.
-	zero: core.Hook_Regs
-	reg := regs
-	if reg == nil {
-		reg = &zero
-	}
-	// With no `keys` buffer and a header, allocates one 16-byte token per header cell for the walk to write the
-	// header's cells into. Data cells read their column's key from it by index. The buffer is scratch freed before
-	// the walk returns, so it comes from the default heap, which keeps the walk callable from a hook. If the
-	// allocation fails the walk returns `No_Memory` before reading a byte. `validate` allocates nothing.
-	from := min(lo, u64(len(src)))
-	key_buf := keys
-	owned: []core.Token
-	if key_buf == nil && !opts.no_header {
-		context = runtime.default_context()
-		err: runtime.Allocator_Error
-		key_buf, err = make([]core.Token, header_cells(src, int(core.text_start(src, from)), S, opts))
-		if err != nil {
-			return 0, core.Fault{rules = &RULES, kind = .No_Memory}
-		}
-		owned = key_buf
-	}
-	r := run(src, from, S, opts, h, reg, on, true, key_buf)
-	if owned != nil {
-		context = runtime.default_context()
-		delete(owned)
-	}
-	hi, fault, _ = core.result_of(r, &RULES)
-	return
-}
-
-// The walk's verdict on `src` for spec `S`, with no hook and after one leading BOM. Whether the first record is a
-// header changes the verdict only under `.Ragged`. A constant `spec` links the pass of that spec alone. A `spec`
-// chosen at run time is `core.validate` with `as(spec, opts)` and links every spec's pass. The same holds for the other
-// entry points below, and the forms that take a `Document` give it the readers of the spec.
-validate :: proc "contextless" (src: []u8, $S: Spec, opts := Options{}) -> core.Error {
-	return core.error_of(validate_spec(src, S, opts))
-}
-
-// Reads a delimited text as spec `spec` into a document, allocating its nodes with `allocator`. `opts.no_header` makes the
-// first record data. `.Refuse` returns an error at a header name that repeats another in the header row. The
-// document borrows `src`, which must outlive it, and `core.destroy` frees the document.
-build :: proc(src: []u8, $S: Spec, opts := Options{}, dups := core.Duplicates.Last, allocator := context.allocator) -> (core.Document, core.Error) {
-	doc, err := build_spec(src, S, readers_of(S), opts, dups == .Refuse, allocator)
-	return doc, core.error_of(err)
-}
-
-// The path reads of `core/build`. `scan`, `each_answer`, `find` and `set` take `spec` and `opts`.
-scan :: proc {scan_one, scan_many}
-
-@(private)
-scan_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (core.Document, core.Error) {
-	return scan_many(src, S, []core.Path{path}, opts, read, allocator)
-}
-
-@(private)
-scan_many :: proc(src: []u8, $S: Spec, paths: []core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (core.Document, core.Error) {
-	return engine.scan_with(src, bound_as(S, opts), paths, read, allocator,
-		proc(src: []u8, as: core.As, refuse: bool, allocator: runtime.Allocator) -> (core.Document, core.Document_Error) {return build_spec(src, S, as.readers, options_of(as), refuse, allocator)},
-		proc(src: []u8, as: core.As, paths: []core.Path, read: core.Path_Options, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, allocator: runtime.Allocator) -> (core.Document, core.Path_Error) {return scan_spec(src, S, as, paths, read, state, on, allocator)})
-}
-
-each_answer :: proc {each_answer_one, each_answer_many}
-
-@(private)
-each_answer_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> core.Error {
-	return each_answer_many(src, S, []core.Path{path}, state, on, opts, read, allocator)
-}
-
-@(private)
-each_answer_many :: proc(src: []u8, $S: Spec, paths: []core.Path, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> core.Error {
-	return engine.each_answer_with(src, bound_as(S, opts), paths, state, on, read, allocator,
-		proc(src: []u8, as: core.As, refuse: bool, allocator: runtime.Allocator) -> (core.Document, core.Document_Error) {return build_spec(src, S, as.readers, options_of(as), refuse, allocator)},
-		proc(src: []u8, as: core.As, paths: []core.Path, read: core.Path_Options, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, allocator: runtime.Allocator) -> (core.Document, core.Path_Error) {return scan_spec(src, S, as, paths, read, state, on, allocator)})
-}
-
-// The answers `each_answer` gives, as an iterator that `next` takes them from: `for a in dsv.next(&it)`. A loop that
-// ends before `next` returns false frees the read with `destroy(&it)`. `paths` is read at the first `next`.
-answers :: proc {answers_one, answers_many}
-
-@(private)
-answers_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> engine.Answer_Iter {
-	return engine.answers_of(src, bound_as(S, opts), nil, path, read, allocator, answers_fill(S))
-}
-
-@(private)
-answers_many :: #force_inline proc(src: []u8, $S: Spec, paths: []core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> engine.Answer_Iter {
-	return engine.answers_of(src, bound_as(S, opts), paths, {}, read, allocator, answers_fill(S))
-}
-
-find :: proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (doc: core.Document, answer: core.Answer, err: core.Error) {
-	doc, err = scan_one(src, S, engine.first_path(path), opts, read, allocator)
-	return doc, engine.first_answer(&doc), err
-}
-
-// Makes `v` the value at every answer of `path` over `src`, in one call, and returns the new text, which the caller frees
-// with `allocator`. A `typed.Raw` is the text of a value, a struct, a slice or a map is built by `plan`, and any other
-// value is spelled by the format. A `Name` the path ends in that its container lacks is inserted after the container's
-// last member. `read.dups` picks among a repeated key as `query` does, and sets each repeat under `.All`.
-set :: proc(src: []u8, $S: Spec, path: core.Path, v: any, plan: ^typed.Plan = nil, opts := Options{}, read := core.Query_Options{}, allocator := context.allocator) -> (out: []u8, err: core.Error) {
-	return write.set_with(src, bound_as(S, opts), proc(src: []u8, as: core.As, refuse: bool, allocator: runtime.Allocator) -> (core.Document, core.Document_Error) {return build_spec(src, S, as.readers, options_of(as), refuse, allocator)}, edit_of(S), path, v, plan, read, allocator)
-}
-
-// Returns an edit list over `doc`. A document read as a constant spec holds no edit services, so the list takes the
-// spec's.
-edit_list_init :: proc(doc: ^core.Document, $S: Spec, allocator := context.allocator) -> core.Edit_List {
-	list := core.edit_list_init(doc, allocator)
-	list.edit = edit_of(S)
-	return list
-}
-
-// Returns the source bytes `list`'s edits make, as `compose.commit` does, in the document's own spec or in `spec`. A
-// program that names a spec links every spec's passes.
-commit :: proc {commit_own, commit_as}
-
-@(private)
-commit_own :: proc(list: ^core.Edit_List, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, nil, allocator)
-}
-
-@(private)
-commit_as :: proc(list: ^core.Edit_List, spec: Spec, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, as(spec), allocator)
-}
-
-// Writes node `node` of `doc` as spec `spec`, as `core.write` does with `as(spec)`.
-write :: proc(doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (text: []u8, dropped: int, err: core.Error) {
-	return core.write(doc, write, as(S), node, allocator)
-}
-
-// Reads `src` as spec `S` and writes it back as `write` says, as `core.format` does with `as(spec, opts)`.
-format :: proc(src: []u8, $S: Spec, opts := Options{}, write := core.Write_Options{}, allocator := context.allocator) -> ([]u8, core.Error) {
-	return core.format(src, as(S, opts), write, allocator)
-}
-
-// Writes node `node` of `doc` as spec `S` to `w`, as `core.write_stream` does with `as(spec)`.
-write_stream :: proc(w: io.Stream, doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (dropped: int, err: core.Error) {
-	return core.write_stream(w, doc, write, as(S), node, allocator)
-}
-
-@(private)
-validate_spec :: proc "contextless" (src: []u8, $S: Spec, opts: Options, lo: u64 = 0, width := 0) -> Maybe(core.Fault) {
-	if f, bad := option_fault(S, opts).?; bad {
-		return f
-	}
-	_, fault, _ := core.result_of(judge(src, lo, S, opts, width), &RULES)
-	return fault
-}
-
-// The walk's verdict on the text from `lo`, with no hook, checking records against `width` when it is above 0. A cell can exceed `Token.n` only in a text longer than
-// `max(u32)` bytes, and only the hooked lane checks cell width, so such a text runs with `$EMIT` true and
-// `core.no_hook`. A shorter text runs with `$EMIT` false. `field_count_fault` then places a width fault.
-@(private)
-judge :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, width := 0) -> u64 {
-	h: core.No_Hooks
-	regs: core.Hook_Regs
-	r: u64
-	if u64(len(src)) - lo > u64(max(u32)) {
-		r = run(src, lo, S, opts, &h, &regs, core.no_hook, true, nil, width)
 	} else {
-		r = run(src, lo, S, opts, &h, &regs, core.no_hook, false, nil, width)
+		r = steps_ended(&w, run(&w, src, 0, p, regs, on))
 	}
-	return field_count_fault(src, lo, S, opts, r, width)
+	when .Walk in C {
+		h.walk = nil
+	}
+	when .Columns in C {
+		h.replay.cells = nil
+	}
+	if owned != nil {
+		context = ctx^
+		delete(owned, allocator)
+	}
+	if head != nil {
+		head.widest = w.widest
+	}
+	root_close, err, _ = hook.walk_error(r, &RULES)
+	return root_close, err, w.tolerated
 }
 
-// The position of a width fault is the delimiter that opens the cell past the width in a wide record, or the line end's
-// first byte in a narrow one. A width fault at or before a byte fault wins. A walk with no fault returns `r` unchanged,
-// and a faulting one rescans the records with `scan_record`. A `width` above 0 is the width a walk from a row start
-// checked rows against, and 0 reads it from the first record. `.Ragged` has no width fault to place.
+// Walks the record at `lo` of `w`'s text a second time for its hook, after the walk passed and checked it. Gives the
+// record's tokens as its own walk gave them, its cells keyed by the header's, up to its `End`. No byte past the `End`
+// is read.
+@(private)
+walk_record_again :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	v: Pass(S, H, LAX, C)
+	v.n, v.h, v.delim, v.tolerate, v.start, v.line, v.width, v.keys, v.p = len(src), w.h, w.delim, w.tolerate, 1, 1, w.width, w.keys, w.p
+	v.opened, v.unclosed, v.again = true, true, true
+	v.steps[0] = max(u64)
+	p := w.p
+	p.limit = max(u64)
+	return run_pass(&v, src, lo, p, regs, on, true)
+}
+
+// Runs the pass instance for `p` over `src` from `lo`: the instance that folds in the defaults when `p` is the default
+// options, else the one with the comment code, which a pass with no comment byte runs too. A validate whose walk counts no steps and whose text
+// fits `Token.n` runs the instance with no tokens, then places its width fault.
+@(private)
+run :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	when H == Record_Run {
+		when LAX {
+			if w.piece[0] != nil {
+				r := run_pass(w, src, lo, p, regs, on, false)
+				return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
+			}
+		}
+		width := w.width
+		r := run_pass(w, src, lo, p, regs, on, false)
+		return field_count_fault(src, record_run_from(w.h, src, lo, r), S, p, r, width)
+	} else when H == hook.No_Hooks {
+		if u64(len(src)) - lo <= u64(max(u32)) && p.limit >= RECORD_DEPTH && counts_cells(w) {
+			when LAX {
+				if w.piece[0] != nil {
+					// A window holds the open record's first byte but not the text before it, so a width fault is
+					// placed from there, against the width the pass has by now.
+					r := run_pass(w, src, lo, p, regs, on, false)
+					return field_count_fault(src, u64(w.rec_lo), S, p, r, w.width)
+				}
+			}
+			width := w.width
+			r := run_pass(w, src, lo, p, regs, on, false)
+			return field_count_fault(src, lo, S, p, r, width)
+		}
+	}
+	return run_pass(w, src, lo, p, regs, on, true)
+}
+
+// Whether a validate's walk counts the cells of its records instead of giving tokens: every walk of a whole text, and a
+// walk of a window of a text in pieces once the header, whose keys it gives, has ended or been read.
+@(private)
+counts_cells :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C)) -> bool {
+	when LAX {
+		return w.piece[0] == nil || !w.in_header || w.piece[0].keyed
+	} else {
+		return true
+	}
+}
+
+@(private)
+run_pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
+	when !EMIT {
+		if w.steps[0] == max(u64) && is_default(S, p) {
+			when LAX {
+				if w.piece[0] != nil {
+					return pass_default_floor((^Pass(S, H, false, (C - MASK_COLUMNS) + PIECE_WINDOW))(w), src, lo, regs, on, false)
+				}
+			}
+			return pass_default((^Pass(S, H, false, C - MASK_COLUMNS))(w), src, lo, regs, on, false)
+		}
+	} else when !LAX {
+		if is_default(S, p) {
+			return pass_default(w, src, lo, regs, on, EMIT)
+		}
+	}
+	// Non-default options, pieces and step-budgeted walks share one `pass_with` instance per `(S, H, C - MASK_COLUMNS)`.
+	return pass_with(as_lax(w), src, lo, p, regs, on, EMIT)
+}
+
+// The floor tier of the pass. On x86-64 the pass is also built for the CPU's `.V3` where it has one, whose 32-byte
+// registers halve the mask code of a block. Each tier is a separate out-of-line instance (`pass_default_v3` and
+// `pass_with_v3` in tier_amd64.odin), since a procedure has only its own target features.
+@(private)
+PASS_FLOOR :: kernel.Tier(0)
+
+@(private)
+PASS_FLOOR_FEATURES :: kernel.FEATURES[PASS_FLOOR]
+
+// The pass with literal default options, which fold the option tests out of its code.
+@(private)
+pass_default :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
+	when ODIN_ARCH == .amd64 {
+		if kernel.tier() == .V3 {
+			return pass_default_v3(w, src, lo, regs, on, EMIT)
+		}
+	}
+	return pass_default_floor(w, src, lo, regs, on, EMIT)
+}
+
+@(private)
+pass_with :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
+	when ODIN_ARCH == .amd64 {
+		if kernel.tier() == .V3 {
+			return pass_with_v3(w, src, lo, p, regs, on, EMIT)
+		}
+	}
+	return pass_with_floor(w, src, lo, p, regs, on, EMIT)
+}
+
+@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+pass_default_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
+	hs := regs^
+	defer regs^ = hs
+	return pass(w, src, lo, default_options(S), &hs, on, EMIT, false, PASS_FLOOR)
+}
+
+@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+pass_with_floor :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $EMIT: bool) -> hook.Walk_Result {
+	hs := regs^
+	defer regs^ = hs
+	return pass(w, src, lo, p, &hs, on, EMIT, true, PASS_FLOOR)
+}
+
+// Returns the verdict on the text from `lo`, run without tokens, for a hooked walk whose hook passed over the text or
+// the rest of it. `lo` is the first byte of a record or of the text. `width` above 0 is the width the records are
+// checked against, and 0 has the first record set it. The tolerances this run took count as the walk's. It reads under
+// the walk's own tolerances, which `p` of an instance that folds the defaults leaves out.
 @(private, cold)
-field_count_fault :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, r: u64, width := 0) -> u64 {
-	_, fault, _ := core.result_of(r, &RULES)
-	f, faulted := fault.?
-	if !faulted || .Ragged in opts.tolerate {
+judge_from :: #force_no_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, p: Pass_Options, width: int) -> hook.Walk_Result {
+	v: Pass(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS + C & ONE_RECORD)
+	q := p
+	q.tolerate, q.limit = w.tolerate, max(u64)
+	pass_start(&v, len(src), nil, q, 0)
+	v.width, v.in_header = width, !p.no_header && width == 0
+	regs: hook.Regs
+	r := run(&v, src, lo, q, &regs, hook.no_hook)
+	w.tolerated ||= v.tolerated
+	return r
+}
+
+// Places the width fault of a validate's pass at its byte: the delimiter that opens the cell past the width in a wide
+// record, or the line end's first byte in a narrow one. A width fault at or before a byte fault wins. Returns `r`
+// unchanged for a walk with no fault. A faulting walk has its records rescanned with `scan_record`. A `width` above 0
+// is the width a pass from a record's first byte checked records against, and 0 reads it from the first record.
+@(private, cold)
+field_count_fault :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, p: Pass_Options, r: hook.Walk_Result, width: int) -> hook.Walk_Result {
+	kind := u8(r)
+	if kind == 0 || kind >= hook.WALK_MORE || .Ragged in p.tolerate {
 		return r
 	}
-	width_fault := f.detail == u8(Detail.Too_Many) || f.detail == u8(Detail.Too_Few)
+	at := u64(r) >> 16
+	detail := Detail(u64(r) >> 8 & 0xFF)
+	width_fault := detail == .Too_Many || detail == .Too_Few
 	end := len(src)
-	pos := record_start(src, int(core.text_start(src, min(lo, u64(end)))), opts.comment)
+	pos := record_start(src, int(text_start(src, min(lo, u64(end)))), p.comment)
 	if pos >= end {
 		return r
 	}
-	delim := spec_delimiter(S, opts.delimiter)
 	width := width
 	if width == 0 {
-		width = header_cells(src, pos, S, opts) if !opts.no_header else scan_record(src, pos, 0, S, delim).cells
+		width = scan_record(src, pos, 0, S, p.delim).cells
 	}
 	for pos < end {
-		if f.at < u64(pos) {
+		if at < u64(pos) {
 			return r
 		}
-		s := scan_record(src, pos, width, S, delim)
-		if f.at <= u64(s.line_end) {
-			if s.fault_at >= 0 {
-				if width_fault || u64(s.fault_at) < f.at {
-					return core.fault_at(u64(s.fault_at), .Bad_Width, u8(Detail.Too_Many))
+		s := scan_record(src, pos, width, S, p.delim)
+		if at <= u64(s.line_end) {
+			if s.wide_at >= 0 {
+				if width_fault || u64(s.wide_at) < at {
+					return fault_at(u64(s.wide_at), .Bad_Width, .Too_Many)
 				}
 			} else if width_fault && s.cells < width {
-				return core.fault_at(u64(s.line_end_lo), .Bad_Width, u8(Detail.Too_Few))
+				return fault_at(u64(s.line_end_lo), .Bad_Width, .Too_Few)
 			}
 			return r
 		}
-		pos = record_start(src, s.line_end + 1, opts.comment)
+		pos = record_start(src, s.line_end + 1, p.comment)
 	}
 	return r
 }
 
-// Runs the pass for the CPU's vector tier (`kernel.tier()`), or for the tier `-define:TIER=<n>` forces in a test
-// build. A text with no comment byte runs the pass instance with `$COMMENTS` false, which holds no comment code.
-@(private)
-run :: #force_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, keys: []core.Token, width := 0) -> u64 {
-	// A document build or a record batch with the default options runs its own pass instance with literal options,
-	// which fold the option tests and leave the instance for other options out of its registers.
-	when H == engine.Builder || H == Batch || intrinsics.type_is_specialization_of(H, Cells_Of) {
-		if opts == {} {
-			return run_tier(src, lo, S, opts, h, regs, on, EMIT, false, true, keys, width)
-		}
+// Walks `src` as `S` for hook `h` from its registers `regs`, as the reads above do. Returns where its root value ends
+// or the error, and whether the walk used a rule of `opts.tolerate`. A stop of the hook is no error. The hook follows
+// the protocol `hook.check` checks and has no `.Walk`, since only the reads above read a record again.
+walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
+	p, refused := pass_options(S, opts)
+	if refused != nil {
+		return 0, refused, false
 	}
-	if opts.comment != 0 {
-		return run_tier(src, lo, S, opts, h, regs, on, EMIT, true, false, keys, width)
+	ctx := context
+	if opts.pieces != nil {
+		return piece_read(src, S, opts, h, regs, &ctx, on, nil)
 	}
-	return run_tier(src, lo, S, opts, h, regs, on, EMIT, false, false, keys, width)
-}
-
-@(private)
-run_tier :: #force_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, $COMMENTS: bool, $DEFAULT: bool, keys: []core.Token, width: int) -> u64 {
-	when ODIN_ARCH == .amd64 {
-		switch kernel.tier() {
-		case .V4:
-			return pass_v4(src, lo, S, opts, h, regs, on, EMIT, COMMENTS, DEFAULT, keys, width)
-		case .V3:
-			return pass_v3(src, lo, S, opts, h, regs, on, EMIT, COMMENTS, DEFAULT, keys, width)
-		case .V2:
-		}
-		return pass_v2(src, lo, S, opts, h, regs, on, EMIT, COMMENTS, DEFAULT, keys, width)
-	} else {
-		return pass_base(src, lo, S, opts, h, regs, on, EMIT, COMMENTS, DEFAULT, keys, width)
+	if opts.budget.steps != 0 {
+		return walk_text(src, S, true, p, h, regs, allocator, &ctx, on, nil, opts.budget.steps)
 	}
-}
-
-// A pass procedure per vector tier, each with its tier's target features and its own copy of the loop, as kernel.md
-// asks. A loop that calls a kernel generic over `$T` is instantiated per tier, so a v4 build holds v4 compares and a v2
-// build holds SSE ones. `#force_no_inline` keeps each a separate procedure.
-when ODIN_ARCH == .amd64 {
-	@(private, enable_target_feature = kernel.FEATURES[.V2])
-	pass_v2 :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, $COMMENTS: bool, $DEFAULT: bool, keys: []core.Token, width: int) -> u64 {
-		return pass(.V2, S, EMIT, COMMENTS, src, lo, Options{} when DEFAULT else opts, h, regs, on, keys, width)
-	}
-	@(private, enable_target_feature = kernel.FEATURES[.V3])
-	pass_v3 :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, $COMMENTS: bool, $DEFAULT: bool, keys: []core.Token, width: int) -> u64 {
-		return pass(.V3, S, EMIT, COMMENTS, src, lo, Options{} when DEFAULT else opts, h, regs, on, keys, width)
-	}
-	@(private, enable_target_feature = kernel.FEATURES[.V4])
-	pass_v4 :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, $COMMENTS: bool, $DEFAULT: bool, keys: []core.Token, width: int) -> u64 {
-		return pass(.V4, S, EMIT, COMMENTS, src, lo, Options{} when DEFAULT else opts, h, regs, on, keys, width)
-	}
-} else {
-	@(private)
-	pass_base :: #force_no_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), $EMIT: bool, $COMMENTS: bool, $DEFAULT: bool, keys: []core.Token, width: int) -> u64 {
-		return pass(.Base, S, EMIT, COMMENTS, src, lo, Options{} when DEFAULT else opts, h, regs, on, keys, width)
-	}
-}
-
-// Passes a token to the hook and stores the returned registers in `hs`. The token is built here from the call's words,
-// so a call site gives no `Token` an address or a second copy.
-@(private)
-emit :: #force_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, lo: u64, n: u32, kind: core.Kind, role: core.Role, spelling: u16) -> core.Action {
-	a: core.Action
-	hs^, a = on(h, hs^, core.Token{lo, n, kind, role, spelling})
-	return a
-}
-
-// The walk's result when the hook stopped on the token at `lo` of `n` bytes. Its position is `lo + n`, its kind 0, and
-// its detail `STOPPED`.
-@(private)
-stopped :: #force_inline proc "contextless" (lo: u64, n: u32) -> u64 {
-	return core.fault_at(lo + u64(n), .None, core.STOPPED)
+	return walk_text(src, S, false, p, h, regs, allocator, &ctx, on, nil)
 }

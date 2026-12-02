@@ -1,22 +1,23 @@
 package xml
 
 import "base:intrinsics"
-import spell "../core/spell"
-import kernel "../core/kernel"
-import core "../core"
+import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
+import "stury:lib/core/hook"
 
 // What stands around the root element: the XML declaration, comments, processing instructions, the document type
 // declaration, and after the root the comments and instructions that end the text.
 
-// Reads the prolog of the document in `src` from `lo`, gives the XML declaration as a `Directive`, the `Doctype`, the
+// Reads the prolog of the document in `src` from `lo`, past a BOM at the text's first byte, gives the XML declaration as a `Directive`, the `Doctype`, the
 // prolog's comments and instructions, and the document's `Object`, then reads the root element and the epilog.
 // Returns the walk's result.
 @(private)
-prolog :: proc "contextless" (w: ^Walk($H), src: []u8, lo: u64, s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> u64 {
-	hs := core.Hook_Regs{s0, s1, s2}
+prolog :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, lo: u64, s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> u64 {
+	hs := hook.Regs{s0, s1, s2}
 	p := raw_data(src)
 	end := p[len(src):]
-	q := p[core.text_start(src, lo):]
+	q := p[text_start(src, lo):]
 	if q < end && (q[0] == 0xfe || q[0] == 0xff || q[0] == 0 || q[0] == '<' && intrinsics.ptr_sub(end, q) >= 2 && q[1] == 0) {
 		return fault(w, hs, q, .Bad_Char, .Encoding)
 	}
@@ -43,7 +44,11 @@ prolog :: proc "contextless" (w: ^Walk($H), src: []u8, lo: u64, s0, s1, s2: u64,
 		if kind != .None {
 			return fault(w, hs, at_, kind, detail)
 		}
-		w.tag_dtd = w.dtd != nil && .Defaults in w.dtd.head.flags
+		if w.dtd_only {
+			return 0
+		}
+		w.tag_dtd = w.dtd != nil && .Defaults in w.dtd.flags
+		w.attr_dtd = w.dtd != nil && .Tokenized in w.dtd.flags
 		if x := emit(w, on, &hs, .Plain, .Doctype, at(w, q), intrinsics.ptr_sub(r, q)); x != .Next {
 			return refused(w, hs, x, r)
 		}
@@ -64,13 +69,16 @@ prolog :: proc "contextless" (w: ^Walk($H), src: []u8, lo: u64, s0, s1, s2: u64,
 	if q[1] == '/' || q[1] == '!' || q[1] == '?' {
 		return fault(w, hs, q, .Bad_Char, .Doctype if intrinsics.ptr_sub(end, q) >= 9 && string(q[:9]) == "<!DOCTYPE" else .Prolog)
 	}
-	if x := emit(w, on, &hs, .Object, .Value, at(w, q), 0, 0, max(u64)); x != .Next {
+	if w.dtd_only {
+		return 0
+	}
+	if x := emit(w, on, &hs, .Object, .Value, at(w, q), 0, 0, DOCUMENT); x != .Next {
 		return refused(w, hs, x, q)
 	}
 	if x, at_ := give_misc(w, on, &hs, lead, q, end, false, .Comment); x != .Next {
 		return refused(w, hs, x, at_)
 	}
-	return st_start(q, end, 0, w, hs.a, hs.b, hs.c, on)
+	return enter_start(q, end, 0, w, hs.a, hs.b, hs.c, on)
 }
 
 // Whether the text at `q` opens with an XML declaration: `<?xml` and then a byte that does not continue the target.
@@ -85,14 +93,14 @@ declares :: #force_inline proc "contextless" (q, end: [^]u8) -> bool #no_bounds_
 // blank line or instruction, are the root element's, which the caller gives after the document's `Object`. Returns where the run
 // ends, or the walk's result as `fault`.
 @(private)
-prolog_misc :: proc "contextless" (w: ^Walk($H), $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, p, end: [^]u8) -> (q, lead: [^]u8, result: u64, ok: bool) {
+prolog_misc :: proc "contextless" (w: ^Walk($H, $LAX), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, end: [^]u8) -> (q, lead: [^]u8, result: u64, ok: bool) {
 	r: Run
 	q, r = misc_run(w, p, end)
 	if r.kind != .None {
 		return q, q, run_fault(w, hs^, r), false
 	}
 	lead = q
-	when H != core.No_Hooks {
+	when H != hook.No_Hooks {
 		if intrinsics.ptr_sub(end, q) < 9 || string(q[:9]) != "<!DOCTYPE" {
 			lead = blank_line_end(w, p, q)
 		}
@@ -106,7 +114,7 @@ prolog_misc :: proc "contextless" (w: ^Walk($H), $on: proc "contextless" (h: ^H,
 // One past the last blank line or instruction in the run from `p` to `q` that `misc_run` has read, or `p` when it has
 // neither. An instruction is the document's, as the comments before it are.
 @(private)
-blank_line_end :: proc "contextless" (w: ^Walk($H), p, q: [^]u8) -> [^]u8 #no_bounds_check {
+blank_line_end :: proc "contextless" (w: ^Walk($H, $LAX), p, q: [^]u8) -> [^]u8 #no_bounds_check {
 	lead := p
 	breaks := 0
 	for x := p; x < q; {
@@ -131,10 +139,16 @@ blank_line_end :: proc "contextless" (w: ^Walk($H), p, q: [^]u8) -> [^]u8 #no_bo
 // where the root ends is its inline comment, and the rest are comments of the document's end. `p` is one past the
 // root's end tag. A state of its own, so the check of an open entity stays out of `st_closed`.
 @(private, enable_target_feature = STATE_FEATURES)
-st_epilog :: #force_no_inline proc "contextless" (p, end: [^]u8, e: u64, w: ^Walk($H), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> u64 {
-	hs := core.Hook_Regs{s0, s1, s2}
+st_epilog :: #force_no_inline proc "preserve/none" (p, end: [^]u8, e: u64, w: ^Walk($H, $LAX), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> u64 {
+	hs := hook.Regs{s0, s1, s2}
 	if w.dtd != nil && w.dtd.depth > 0 {
 		return fault(w, hs, w.dtd.stack[w.dtd.depth - 1].at, .Bad_Char, .Entity_Boundary)
+	}
+	when LAX {
+		// The epilog ends where the text does, so a text in pieces reads it whole in its last window.
+		if w.pause != nil && w.pause.more && end == w.pause.end {
+			return paused(w, hs, .Epilog, p, e)
+		}
 	}
 	q, r := misc_run(w, p, end)
 	if r.kind != .None {
@@ -146,17 +160,17 @@ st_epilog :: #force_no_inline proc "contextless" (p, end: [^]u8, e: u64, w: ^Wal
 	if q < end {
 		return fault(w, hs, q, .Bad_Char, .Junk_After_Root)
 	}
-	if x := emit(w, on, &hs, .End, .Value, at(w, end), 0); x != .Next {
+	if x := emit_close(w, on, &hs, DOCUMENT, at(w, end), 0); x != .Next {
 		return refused(w, hs, x, end)
 	}
 	w.regs^ = hs
-	return core.fault_at(at(w, end), .None)
+	return fault_at(at(w, end), .None)
 }
 
 // Reads whitespace, comments and processing instructions from `p`, judging each. Returns where they end: the first byte
 // that begins none, or the text's end. The fault is in the `Run`.
 @(private)
-misc_run :: proc "contextless" (w: ^Walk($H), p, end: [^]u8) -> (q: [^]u8, r: Run) #no_bounds_check {
+misc_run :: proc "contextless" (w: ^Walk($H, $LAX), p, end: [^]u8) -> (q: [^]u8, r: Run) #no_bounds_check {
 	q = p
 	for {
 		q = kernel.skip_ws(q, end)
@@ -194,37 +208,29 @@ misc_run :: proc "contextless" (w: ^Walk($H), p, end: [^]u8) -> (q: [^]u8, r: Ru
 
 // Reads the processing instruction at `q`, where `q[0:2]` is `<?`. Returns one past its `?>`.
 @(private)
-instruction :: proc "contextless" (w: ^Walk($H), q, end: [^]u8) -> (next: [^]u8, r: Run) #no_bounds_check {
+instruction :: proc "contextless" (w: ^Walk($H, $LAX), q, end: [^]u8) -> (next: [^]u8, r: Run) #no_bounds_check {
 	t, nf := name_end(q[2:], end)
-	switch nf {
-	case .Truncated:
-		return q, Run{q = end, kind = .Truncated}
-	case .Not_Name:
-		return q, Run{q = q[2:], kind = .Bad_Char, detail = .Instruction}
-	case .Bad_Utf8:
-		return q, Run{q = t, kind = .Bad_Char, detail = .Invalid_Utf8}
-	case .None:
+	if f := name_dtd_fault(q[2:], t, end, nf, .Instruction); f.kind != .None {
+		return q, {q = f.at, kind = f.kind, detail = f.detail}
 	}
-	if intrinsics.ptr_sub(t, q[2:]) == 3 && q[2] | 0x20 == 'x' && q[3] | 0x20 == 'm' && q[4] | 0x20 == 'l' {
-		return q, Run{q = q[2:], kind = .Bad_Char, detail = .Reserved_Target}
+	n := intrinsics.ptr_sub(t, q[2:])
+	if n == 3 && q[2] | 0x20 == 'x' && q[3] | 0x20 == 'm' && q[4] | 0x20 == 'l' {
+		return q, {q = q[2:], kind = .Bad_Char, detail = .Reserved_Target}
 	}
-	if has_colon(q[2:], intrinsics.ptr_sub(t, q[2:])) {
-		return q, Run{q = q[2:], kind = .Bad_Char, detail = .Qualified_Name}
+	if has_colon(q[2:], n) {
+		return q, {q = q[2:], kind = .Bad_Char, detail = .Qualified_Name}
 	}
-	if t >= end {
-		return q, Run{q = end, kind = .Truncated}
+	if t >= end || t[0] == '?' && intrinsics.ptr_sub(end, t) < 2 {
+		return q, {q = end, kind = .Truncated}
 	}
 	if t[0] == '?' {
-		if intrinsics.ptr_sub(end, t) < 2 {
-			return q, Run{q = end, kind = .Truncated}
-		}
 		if t[1] != '>' {
-			return q, Run{q = t, kind = .Bad_Char, detail = .Instruction}
+			return q, {q = t, kind = .Bad_Char, detail = .Instruction}
 		}
 		return t[2:], {}
 	}
 	if !kernel.is_ws(t[0]) {
-		return q, Run{q = t, kind = .Bad_Char, detail = .Instruction}
+		return q, {q = t, kind = .Bad_Char, detail = .Instruction}
 	}
 	d := run(w, t, end, .Pi, 0)
 	if d.kind != .None {
@@ -234,11 +240,12 @@ instruction :: proc "contextless" (w: ^Walk($H), q, end: [^]u8) -> (next: [^]u8,
 }
 
 // Gives the comments and instructions in the run from `p` to `q`, which `misc_run` has read whole. With `inline`, a
-// comment on the run's first line is a `Comment_Inline`, and the others get role `rest`. Returns the refusal of
+// comment on the run's first line is a `Comment_Inline`, and the others get role `rest`, an instruction its foot when
+// `rest` is a comment's foot. Returns the refusal of
 // `emit` and the byte it stopped at.
 @(private)
-give_misc :: proc "contextless" (w: ^Walk($H), $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, p, q, end: [^]u8, inline: bool, rest: core.Role) -> (Emitted, [^]u8) {
-	when H == core.No_Hooks {
+give_misc :: proc "contextless" (w: ^Walk($H, $LAX), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), hs: ^hook.Regs, p, q, end: [^]u8, inline: bool, rest: tape.Role) -> (Emitted, [^]u8) {
+	when H == hook.No_Hooks {
 		return .Next, p
 	} else {
 		x := p
@@ -250,16 +257,16 @@ give_misc :: proc "contextless" (w: ^Walk($H), $on: proc "contextless" (h: ^H, s
 				continue
 			}
 			e: [^]u8
-			role: core.Role
+			role: tape.Role
 			spelling: u16
 			if x[1] == '!' {
 				e = run(w, x[4:], q, .Comment, 0).q[3:]
 				role = rest if next_line else .Comment_Inline
-				spelling = core.comment_spelling(4, 3)
+				spelling = tape.fact_spelling(4, 3)
 			} else {
 				e, _ = instruction(w, x, q)
-				role = .Instruction
-				spelling = core.comment_spelling(2, 2)
+				role = .Instruction_Foot if rest == .Comment_Foot else .Instruction
+				spelling = tape.fact_spelling(2, 2)
 			}
 			if r := emit(w, on, hs, .Plain, role, at(w, x), intrinsics.ptr_sub(e, x), spelling); r != .Next {
 				return r, e
@@ -281,7 +288,7 @@ give_misc :: proc "contextless" (w: ^Walk($H), $on: proc "contextless" (h: ^H, s
 // Reads the XML declaration at `q`, where the text starts with `<?xml` and a byte that does not continue the target.
 // Returns one past its `?>`, or the byte the fault names, and whether it says the document is standalone.
 @(private)
-declaration :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8, kind: core.Fault_Kind, detail: Detail, standalone: bool) {
+declaration :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail, standalone: bool) {
 	p := q[5:]
 	version, after, ok := pseudo_attribute(p, end, "version")
 	if !ok {
@@ -368,7 +375,7 @@ pseudo_attribute :: proc "contextless" (p, end: [^]u8, name: string) -> (value: 
 // the walk's DTD, which a declaration with an external identifier or a subset has. Returns one past its `>`, or the
 // byte the fault names.
 @(private)
-doctype :: proc "contextless" (w: ^Walk($H), src: []u8, q, end: [^]u8, standalone: bool) -> (next, at_: [^]u8, kind: core.Fault_Kind, detail: Detail) #no_bounds_check {
+doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, standalone: bool) -> (next, at_: [^]u8, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
 	p := q[9:]
 	s := kernel.skip_ws(p, end)
 	if s >= end {
@@ -378,14 +385,8 @@ doctype :: proc "contextless" (w: ^Walk($H), src: []u8, q, end: [^]u8, standalon
 		return q, p, .Bad_Char, .Doctype
 	}
 	n, nf := name_end(s, end)
-	switch nf {
-	case .Truncated:
-		return q, end, .Truncated, .None
-	case .Not_Name:
-		return q, s, .Bad_Char, .Doctype
-	case .Bad_Utf8:
-		return q, n, .Bad_Char, .Invalid_Utf8
-	case .None:
+	if f := name_dtd_fault(s, n, end, nf, .Doctype); f.kind != .None {
+		return q, f.at, f.kind, f.detail
 	}
 	p = kernel.skip_ws(n, end)
 	if p >= end {
@@ -393,34 +394,15 @@ doctype :: proc "contextless" (w: ^Walk($H), src: []u8, q, end: [^]u8, standalon
 	}
 	external := false
 	public: []u8
-	room := intrinsics.ptr_sub(end, p)
-	for word in ([]string{"SYSTEM", "PUBLIC"}) {
-		if room >= len(word) && string(p[:len(word)]) == word {
-			if p == n {
-				return q, p, .Bad_Char, .Doctype
-			}
-			external = true
-			is_public := word == "PUBLIC"
-			p = p[len(word):]
-			passes := 2 if is_public else 1
-			for pass in 0 ..< passes {
-				l := kernel.skip_ws(p, end)
-				if l >= end {
-					return q, end, .Truncated, .None
-				}
-				if l == p {
-					return q, p, .Bad_Char, .Doctype
-				}
-				e, k, bad_at := literal(l, end, is_public && pass == 0)
-				if k != .None {
-					return q, bad_at, k, .Doctype if k == .Bad_Char else .None
-				}
-				if is_public && pass == 0 {
-					public = l[1:][:intrinsics.ptr_sub(e, l) - 2]
-				}
-				p = e
-			}
-			break
+	if keyword(p, end, "SYSTEM") || keyword(p, end, "PUBLIC") {
+		if p == n {
+			return q, p, .Bad_Char, .Doctype
+		}
+		external = true
+		ef: Dtd_Fault
+		p, public, ef = external_id(p, end, .Doctype)
+		if ef.kind != .None {
+			return q, ef.at, ef.kind, ef.detail
 		}
 	}
 	p = kernel.skip_ws(p, end)
@@ -433,34 +415,30 @@ doctype :: proc "contextless" (w: ^Walk($H), src: []u8, q, end: [^]u8, standalon
 	if !external && p[0] == '>' {
 		return p[1:], nil, .None, .None
 	}
-	d := dtd_make(src, w.opts)
+	d := dtd_make(src, w.unread, w.expansion, walk_grab(w))
 	if d == nil {
-		return q, p, .No_Memory, .None
+		return q, p, NO_MEMORY, .None
 	}
 	w.dtd = d
 	if !external {
-		d.built.flags += {.Complete}
+		d.flags += {.Complete}
 	}
 	if standalone {
-		d.built.flags += {.Standalone}
+		d.flags += {.Standalone}
 	}
 	for id in HTML_PUBLIC_IDS {
 		if string(public) == id {
-			d.built.flags += {.Html}
+			d.flags += {.Html}
 		}
 	}
 	if p[0] == '[' {
-		d.built.subset_lo = u64(intrinsics.ptr_sub(p[1:], raw_data(src)))
-		rw := Walk(core.No_Hooks) {
-			base = w.base,
-			tier = w.tier,
-			dtd  = d,
-		}
+		d.subset_lo = u64(intrinsics.ptr_sub(p[1:], raw_data(src)))
+		rw := Walk(hook.No_Hooks, false){base = w.base, tier = w.tier, dtd = d}
 		close, f := declarations(d, &rw, p[1:], end, true, false, 0)
 		if f.kind != .None {
 			return q, f.at if f.at != nil else p, f.kind, f.detail
 		}
-		d.built.subset_hi = u64(intrinsics.ptr_sub(close, raw_data(src)))
+		d.subset_hi = u64(intrinsics.ptr_sub(close, raw_data(src)))
 		p = kernel.skip_ws(close[1:], end)
 		if p >= end {
 			return q, end, .Truncated, .None
@@ -469,32 +447,29 @@ doctype :: proc "contextless" (w: ^Walk($H), src: []u8, q, end: [^]u8, standalon
 			return q, p, .Bad_Char, .Doctype
 		}
 	}
-	if !dtd_seal(d) {
-		return q, p, .No_Memory, .None
-	}
+	d.sealed = true
 	return p[1:], nil, .None, .None
 }
 
 // Reads the quoted literal at `p` of an external identifier. A public identifier takes only `PubidChar`, a system
 // identifier any `Char`. Returns one past the closing quote.
 @(private)
-literal :: proc "contextless" (p, end: [^]u8, pubid: bool) -> (next: [^]u8, kind: core.Fault_Kind, at_: [^]u8) #no_bounds_check {
+literal :: proc "contextless" (p, end: [^]u8, pubid: bool) -> (next: [^]u8, kind: tape.Fault_Kind, at_: [^]u8) #no_bounds_check {
 	quote := p[0]
 	if quote != '"' && quote != '\'' {
 		return p, .Bad_Char, p
 	}
-	q := p[1:]
-	for q < end {
+	for q := p[1:]; q < end; {
 		c := q[0]
 		if c == quote {
 			return q[1:], .None, nil
 		}
 		if c >= 0x80 {
-			r, k := spell.utf8_char(q, end)
+			r, k, _ := xml_utf8_step(q, end)
 			if k == .Truncated {
 				return end, .Truncated, end
 			}
-			if k != .None || pubid || c == 0xef && non_char(q, end) {
+			if k != .None || pubid {
 				return q, .Bad_Char, q
 			}
 			q = r
@@ -515,10 +490,100 @@ literal :: proc "contextless" (p, end: [^]u8, pubid: bool) -> (next: [^]u8, kind
 // Whether the first `n` bytes at `p` are the first `n` bytes of `word`, where `n` is at most `len(word)`.
 @(private)
 prefix_of :: #force_inline proc "contextless" (p: [^]u8, n: int, word: string) -> bool #no_bounds_check {
-	for i in 0 ..< n {
-		if p[i] != word[i] {
-			return false
+	return string(p[:n]) == word[:n]
+}
+
+// Where the document of `src` read from `lo` starts: past a BOM at the text's first byte.
+@(private)
+text_start :: #force_inline proc "contextless" (src: []u8, lo: u64) -> u64 {
+	return u64(spell.bom_length(src)) if lo == 0 else min(lo, u64(len(src)))
+}
+
+// Classification of any `<!DOCTYPE` declaration in the prolog of `src`.
+@(private)
+Doctype_Kind :: enum u8 {
+	None,          // no `<!DOCTYPE` before the root element
+	External_Only, // bare `<!DOCTYPE name>` or `<!DOCTYPE name SYSTEM "...">` with no internal `[...]` subset
+	Full,          // internal `[...]` subset, `PUBLIC` identifier, or malformed/truncated prolog
+}
+
+// Skips an external-only `<!DOCTYPE name [SYSTEM "..."]>` starting at `q` (`<!DOCTYPE`), returning one past `>` and
+// `true` when it has no `PUBLIC` identifier and no `[...]` internal subset.
+@(private)
+skip_external_only_doctype :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8, ok: bool) #no_bounds_check {
+	if intrinsics.ptr_sub(end, q) < 10 || string(q[:9]) != "<!DOCTYPE" {
+		return q, false
+	}
+	p := kernel.skip_ws(q[9:], end)
+	if p == q[9:] || p >= end {
+		return q, false
+	}
+	n, nf := name_end(p, end)
+	if nf != .None {
+		return q, false
+	}
+	p = kernel.skip_ws(n, end)
+	if p >= end {
+		return q, false
+	}
+	if keyword(p, end, "SYSTEM") {
+		if p == n {
+			return q, false
+		}
+		p = kernel.skip_ws(p[6:], end)
+		if p >= end || (p[0] != '"' && p[0] != '\'') {
+			return q, false
+		}
+		quote := p[0]
+		p = p[1:]
+		for p < end && p[0] != quote {
+			p = p[1:]
+		}
+		if p >= end {
+			return q, false
+		}
+		p = kernel.skip_ws(p[1:], end)
+	}
+	if p >= end || p[0] != '>' {
+		return q, false
+	}
+	return p[1:], true
+}
+
+// Classifies any `<!DOCTYPE` declaration in the prolog of `src`.
+@(private)
+prolog_doctype_kind :: proc "contextless" (src: []u8) -> Doctype_Kind #no_bounds_check {
+	p := raw_data(src)
+	end := p[len(src):]
+	q := p[text_start(src, 0):]
+	seen := Doctype_Kind.None
+	for {
+		q = kernel.skip_ws(q, end)
+		if intrinsics.ptr_sub(end, q) < 2 || q[0] != '<' {
+			return .Full
+		}
+		if q[1] != '?' && q[1] != '!' {
+			return seen
+		}
+		if seen == .None && intrinsics.ptr_sub(end, q) >= 10 && string(q[:9]) == "<!DOCTYPE" {
+			next, ext_only := skip_external_only_doctype(q, end)
+			if !ext_only {
+				return .Full
+			}
+			seen = .External_Only
+			q = next
+			continue
+		}
+		closed: bool
+		if q, closed = markup_end(q, end); !closed {
+			return .Full
 		}
 	}
-	return true
+}
+
+// Whether the prolog of `src` may hold an internal-subset or `PUBLIC` document type declaration that can expand
+// entities or default attributes.
+@(private)
+prolog_doctype :: #force_inline proc "contextless" (src: []u8) -> bool {
+	return prolog_doctype_kind(src) == .Full
 }

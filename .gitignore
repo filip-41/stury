@@ -11,6 +11,8 @@
 # Benchmark inputs: `bench fixtures` writes the synthetic ones and fetches the downloaded ones.
 /bench/fixtures/
 /bench/.venv/
+/test/.venv/
+/tools/.venv/
 # A driver built in place with cargo, without CARGO_TARGET_DIR.
 /bench/target/
 /bench/lanes/schema/rust/target/
@@ -20,9 +22,10 @@ __pycache__/
 *.log
 *.out
 *.bin
-!/core/regex/tables/*.bin
-!/core/rules/tables/*.bin
-!/core/spell/entities/*.bin
+!/lib/base/regex/tables/*.bin
+!/lib/base/spell/entities/*.bin
+!/lib/base/spell/zmij/*.bin
+!/lib/schema/rules/tables/*.bin
 *.dmp
 
 # Editor and OS droppings

@@ -1,336 +1,354 @@
-#+private
 package jq
 
-// jq's builtin functions. Those that need their arguments as filters, or that generate, are natives (`natives.odin`).
-// The rest take their arguments' values (every combination of them, the first argument varying slowest) and give one
-// value. What jq itself defines in jq is defined so here too, in `PRELUDE`.
-//
-// Where builtin X lives, by the `Builtin` field the table below fills:
-//	native     (`Native`)     takes its arguments as filters: natives.odin (select, path, limit, the type
-//	                          selectors), regex_natives.odin (sub/gsub)
-//	gen        (`Generator`)  takes values, may give several: natives.odin (getpath, range, halt_error),
-//	                          regex_natives.odin (match, capture)
-//	fn         (`Function`)   takes values, gives one: natives.odin (setpath), regex_natives.odin (test,
-//	                          split/2), math_time.odin (time and number functions), functions.odin and
-//	                          sort.odin (the rest)
-//	math1/math2               libm functions of one or two numbers
-//	PRELUDE                   everything jq writes in jq itself
+import "stury:lib/query"
 
-import "core:c/libc"
-import "core:fmt"
-import "core:math"
-import "core:slice"
-import "core:strings"
-import "core:unicode/utf8"
-import core_pkg "../core"
-import "../core/rules"
+// jq's builtins: the names a program calls, each bound to an engine operation. A value builtin takes its arguments'
+// values, every combination of them with the first varying slowest, and gives one value. The others take their
+// arguments as filters and run in the evaluator (`Builtin_Op`). What jq writes in jq itself is `PRELUDE`.
 
-Native :: proc(ip: ^Interp, n: ^Node, input: Item, env: ^Env, track: bool, out: ^Sink) -> Signal
-Generator :: proc(ip: ^Interp, input: Item, args: []core_pkg.Value, track: bool, out: ^Sink) -> Signal
-Function :: proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal)
+@(private)
+Builtin_Kind :: enum u8 {
+	Value, // one output for each combination of its arguments' values
+	Single, // at most one output, whatever its arguments
+	Single_Args, // single when its arguments are
+	Breaks, // single unless the program has `?//`, which outputs again after the break it makes
+	Generator, // any number of outputs
+}
 
+// The builtins the evaluator runs itself, as they take filters or generate.
+@(private)
+Builtin_Op :: enum u8 {
+	None,
+	Empty,
+	Select,
+	Kind_Filter, // values, nulls, booleans, ...: the input when its type is in `types`
+	Error,
+	Path,
+	Getpath,
+	Limit,
+	Skip,
+	First,
+	Last,
+	Isempty,
+	Range,
+	Input,
+	Inputs,
+	Debug,
+	Stderr,
+	Halt,
+	Halt_Error,
+	Css,
+}
+
+@(private)
+Value_Fn :: #type proc(x: ^Machine, b: ^Builtin, input: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status)
+
+@(private)
 Builtin :: struct {
-	native: Native,
-	gen:    Generator,
-	fn:     Function,
-	math1:  proc "c" (x: f64) -> f64, // of the input
-	math2:  proc "c" (x, y: f64) -> f64, // of the two arguments
-	// One jq 1.8.2 writes in jq, where its arguments are subfunctions, which `check` reads them as.
-	in_jq:  bool,
-	// What the typing (types.odin) knows of a call: the kinds of input it takes, none for any, the kinds its first
-	// argument takes, none for any, and its outputs, which `typed` makes of the kinds `gives`.
-	takes, arg_takes, gives: rules.Kinds,
-	typed:  Typed,
+	name:        string,
+	arity:       u8,
+	kind:        Builtin_Kind,
+	op:          Builtin_Op,
+	native:      bool, // the native evaluator runs it: a value builtin, or a filter one it knows
+	takes_input: bool, // consumes `input` by move (preserving `rc == 1` for in-place COW mutation)
+	fn:          Value_Fn,
+	types:       bit_set[query.Type], // a kind filter's
 }
 
-// How the typing makes a builtin's outputs of its `gives`: values of those kinds (none for no output), the input's
-// values of them, or arrays of them. One the table leaves `Unknown` is typed by types_builtins.odin or is not known.
-Typed :: enum u8 {
-	Unknown,
-	Kinds,
-	Kept,
-	Array,
-}
-
-MAX_ARITY :: 4
-
-// The builtins by name and arity. A compile makes the table, which its program reads while it runs.
-Builtins :: map[string][MAX_ARITY]Builtin
-
-builtin :: proc(table: ^Builtins, name: string, arity: int) -> (Builtin, bool) {
-	if arity >= MAX_ARITY {
-		return {}, false
-	}
-	row, has := table[name]
-	if !has {
-		return {}, false
-	}
-	b := row[arity]
-	return b, b != {}
-}
-
-// `b` under each of `names`, separated by spaces, at each of `arities`.
-@(private = "file")
-put :: proc(t: ^Builtins, names: string, arities: bit_set[0 ..< MAX_ARITY], b: Builtin) {
-	names := names
-	for name in strings.fields_iterator(&names) {
-		_, row, _, _ := map_entry(t, name)
-		for a in arities {
-			row[a] = b
+// The builtin `name/arity`, nil for none.
+@(private)
+find_builtin :: proc(name: string, arity: int) -> ^Builtin {
+	for &b in BUILTINS {
+		if int(b.arity) == arity && b.name == name {
+			return &b
 		}
 	}
+	return nil
 }
 
-builtin_table :: proc(allocator := context.allocator) -> ^Builtins {
-	t := new(Builtins, allocator)
-	// Room for 256 names at once, so the table never grows.
-	t^ = make(Builtins, 256, allocator)
-	put(t, "empty", {0}, {native = native_empty, typed = .Kinds})
-	put(t, "select", {1}, {native = native_select})
-	put(t, "values", {0}, {native = kept_by_kind(~{.Null}), gives = rules.EVERY_KIND - {.Null}, typed = .Kept})
-	put(t, "nulls", {0}, {native = kept_by_kind({.Null}), gives = {.Null}, typed = .Kept})
-	put(t, "booleans", {0}, {native = kept_by_kind({.False, .True}), gives = {.Bool}, typed = .Kept})
-	put(t, "numbers", {0}, {native = kept_by_kind({.Number}), gives = {.Integer, .Number}, typed = .Kept})
-	put(t, "strings", {0}, {native = kept_by_kind({.String}), gives = {.String}, typed = .Kept})
-	put(t, "arrays", {0}, {native = kept_by_kind({.Array}), gives = {.Array}, typed = .Kept})
-	put(t, "objects", {0}, {native = kept_by_kind({.Object}), gives = {.Object}, typed = .Kept})
-	put(t, "iterables", {0}, {native = kept_by_kind({.Array, .Object}), gives = {.Array, .Object}, typed = .Kept})
-	put(t, "scalars", {0}, {native = kept_by_kind(~{.Array, .Object}), gives = rules.EVERY_KIND - {.Array, .Object}, typed = .Kept})
-	put(t, "error", {0}, {native = native_error, typed = .Kinds})
-	put(t, "error", {1}, {gen = proc(ip: ^Interp, input: Item, args: []core_pkg.Value, track: bool, out: ^Sink) -> Signal {
-			ip.err = args[0]
-			ip.raised += 1
-			return .Fail
-		}, in_jq = true, typed = .Kinds})
-	put(t, "path", {1}, {native = native_path})
-	put(t, "getpath", {1}, {gen = gen_getpath})
-	put(t, "tostream", {0}, {gen = gen_tostream})
-	put(t, "setpath", {2}, {fn = fn_setpath})
-	put(t, "_fact_step", {1}, {fn = fn_fact_step})
-	put(t, "_attribute_step", {1}, {fn = fn_attribute_step})
-	put(t, "delpaths", {1}, {fn = fn_delpaths})
-	put(t, "limit skip", {2}, {native = native_count})
-	put(t, "first", {1}, {native = native_first})
-	put(t, "last", {1}, {native = native_last})
-	put(t, "isempty", {1}, {native = native_isempty, gives = {.Bool}, typed = .Kinds})
-	put(t, "range", {1, 2, 3}, {gen = gen_range, in_jq = true})
-	put(t, "recurse", {0}, {native = native_recurse})
-	put(t, "recurse", {1}, {native = native_recurse_f})
-	put(t, "input", {0}, {native = native_input})
-	put(t, "inputs", {0}, {native = native_inputs})
-	put(t, "debug", {0}, {native = native_debug, gives = rules.EVERY_KIND, typed = .Kept})
-	put(t, "stderr", {0}, {native = native_stderr, gives = rules.EVERY_KIND, typed = .Kept})
-	put(t, "halt", {0}, {native = native_halt, typed = .Kinds})
-	put(t, "halt_error", {1}, {gen = gen_halt_error, typed = .Kinds})
-	put(t, "sub gsub", {2, 3}, {native = native_sub, takes = {.String}})
-	put(t, "match", {1, 2}, {gen = each_match(false), in_jq = true, takes = {.String}, arg_takes = {.String, .Array}, gives = {.Object}, typed = .Kinds})
-	put(t, "capture", {1, 2}, {gen = each_match(true), in_jq = true, takes = {.String}, arg_takes = {.String, .Array}, gives = {.Object}, typed = .Kinds})
-	put(t, "scan", {1, 2}, {gen = each_scan, in_jq = true, takes = {.String}, gives = {.String, .Array}, typed = .Kinds})
-	put(t, "splits", {1, 2}, {gen = each_splits, in_jq = true, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "test", {1, 2}, {fn = fn_test, in_jq = true, takes = {.String}, arg_takes = {.String, .Array}, gives = {.Bool}, typed = .Kinds})
-	put(t, "split", {2}, {fn = fn_split_regex, in_jq = true, takes = {.String}, gives = {.String}, typed = .Array})
+@(private)
+NOT_NULL :: bit_set[query.Type]{.False, .True, .Number, .String, .Bytes, .Array, .Object}
 
-	put(t, "input_filename", {0}, {fn = fn_input_position, gives = {.String, .Null}, typed = .Kinds})
-	put(t, "input_line_number", {0}, {fn = fn_input_position, gives = {.Integer}, typed = .Kinds})
-	put(t, "env", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return env_value(ip)}})
-	put(t, "builtins", {0}, {fn = fn_builtins, gives = {.String}, typed = .Array})
-	put(t, "now", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {
-			if ip.hooks.now == nil {
-				return nil, fail(ip, "now/0 not implemented on this platform")
-			}
-			return num(ip.hooks.now(ip.hooks.data)), .Go
-		}, gives = {.Number}, typed = .Kinds})
-	put(t, "have_literal_numbers have_decnum", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return true, .Go}, gives = {.Bool}, typed = .Kinds})
-	put(t, "get_search_list", {0}, {fn = fn_origin, gives = {.String}, typed = .Array})
-	put(t, "get_jq_origin get_prog_origin", {0}, {fn = fn_origin, gives = {.String, .Null}, typed = .Kinds})
-	put(t, "modulemeta", {0}, {fn = fn_modulemeta})
-	put(t, "infinite", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return num(math.inf_f64(1)), .Go}, gives = {.Number}, typed = .Kinds})
-	put(t, "nan", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return num(math.nan_f64()), .Go}, gives = {.Number, .Null}, typed = .Kinds})
-	put(t, "not", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return !truthy(v), .Go}, gives = {.Bool}, typed = .Kinds})
-	put(t, "type", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return type_name(v), .Go}})
-	put(t, "length", {0}, {fn = fn_length})
-	put(t, "utf8bytelength", {0}, {fn = fn_utf8bytelength, takes = {.String}, gives = {.Integer}, typed = .Kinds})
-	put(t, "keys", {0}, {fn = fn_keys, takes = {.Object, .Array}, gives = {.String, .Integer}, typed = .Array})
-	put(t, "keys_unsorted", {0}, {fn = fn_keys_unsorted, takes = {.Object, .Array}, gives = {.String, .Integer}, typed = .Array})
-	put(t, "has", {1}, {fn = fn_has, takes = {.Object, .Array}, gives = {.Bool}, typed = .Kinds})
-	put(t, "contains", {1}, {fn = fn_contains, gives = {.Bool}, typed = .Kinds})
-	put(t, "tostring", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {
-			if kind(v) == .String {
-				return v, .Go
-			}
-			return to_json(v), .Go
-		}, gives = {.String}, typed = .Kinds})
-	put(t, "tojson", {0}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {return to_json(v), .Go}, gives = {.String}, typed = .Kinds})
-	put(t, "tonumber", {0}, {fn = fn_tonumber, takes = {.Number, .String}, gives = {.Number, .Null}, typed = .Kinds})
-	put(t, "fromjson", {0}, {fn = fn_fromjson, takes = {.String}})
-	put(t, "ascii_downcase ascii_upcase", {0}, {fn = fn_ascii_case, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "explode", {0}, {fn = fn_explode, takes = {.String}, gives = {.Integer}, typed = .Array})
-	put(t, "implode", {0}, {fn = fn_implode, takes = {.Array}, gives = {.String}, typed = .Kinds})
-	put(t, "ltrimstr rtrimstr", {1}, {fn = fn_affix, in_jq = true, takes = {.String}, arg_takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "startswith endswith", {1}, {fn = fn_affix, takes = {.String}, arg_takes = {.String}, gives = {.Bool}, typed = .Kinds})
-	put(t, "trim ltrim rtrim", {0}, {fn = fn_trim, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "split", {1}, {fn = fn_split, takes = {.String}, arg_takes = {.String}, gives = {.String}, typed = .Array})
-	put(t, "join", {1}, {fn = fn_join, in_jq = true, takes = {.Array, .Object}, arg_takes = {.String, .Null}, gives = {.String}, typed = .Kinds})
-	put(t, "sort unique", {0}, {fn = fn_sort, takes = {.Array}})
-	put(t, "sort_by", {1}, {native = sort_by(.Sorted), takes = {.Array}})
-	put(t, "group_by", {1}, {native = sort_by(.Grouped), takes = {.Array}})
-	put(t, "unique_by", {1}, {native = sort_by(.Unique), takes = {.Array}})
-	put(t, "min_by", {1}, {native = extreme_by(false), takes = {.Array}})
-	put(t, "max_by", {1}, {native = extreme_by(true), takes = {.Array}})
-	put(t, "min max", {0}, {fn = fn_extreme, takes = {.Array}})
-	put(t, "reverse", {0}, {fn = fn_reverse, takes = rules.EVERY_KIND - {.Bool}})
-	put(t, "flatten", {0, 1}, {fn = fn_flatten, in_jq = true, takes = {.Array, .Object}, gives = {.Array}, typed = .Kinds})
-	put(t, "_strindices", {1}, {fn = fn_strindices, takes = {.String}, gives = {.Integer}, typed = .Array})
-	put(t, "add", {0}, {fn = fn_add, takes = {.Array, .Object}})
-	put(t, "to_entries", {0}, {fn = fn_to_entries, takes = {.Object, .Array}})
-	put(t, "format", {1}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {
-			f, ok := string_of(args[0])
-			if !ok {
-				return nil, fail(ip, "%s (%s) is not a valid format", type_name(args[0]), brief(ip, args[0]))
-			}
-			return format(ip, f, v)
-		}, gives = {.String}, typed = .Kinds})
-	put(t, "bsearch", {1}, {fn = fn_bsearch, takes = {.Array}, gives = {.Integer}, typed = .Kinds})
-	put(t, "isinfinite isnan isnormal", {0}, {fn = fn_float_class, takes = {.Number}, gives = {.Bool}, typed = .Kinds})
-	put(t, "gmtime localtime", {0}, {fn = fn_gmtime, takes = {.Number}, gives = {.Number}, typed = .Array})
-	put(t, "mktime", {0}, {fn = fn_mktime, takes = {.Array}, gives = {.Number}, typed = .Kinds})
-	put(t, "strftime strflocaltime", {1}, {fn = fn_strftime, takes = {.Number, .Array}, gives = {.String}, typed = .Kinds})
-	put(t, "strptime", {1}, {fn = fn_strptime, takes = {.String}, gives = {.Number}, typed = .Array})
-	put(t, "frexp modf lgamma_r", {0}, {fn = fn_number_pair, takes = {.Number}, gives = {.Number}, typed = .Array})
-
-	// libm, as jq calls it, so results agree to the last digit.
-	math1 := [?]struct {
-		name: string,
-		f:    proc "c" (x: f64) -> f64,
-	} {
-		{"floor", libc.floor}, {"ceil", libc.ceil}, {"round", libc.round}, {"trunc", libc.trunc}, {"rint", libc.rint},
-		{"nearbyint", libc.nearbyint}, {"fabs", libc.fabs}, {"sqrt", libc.sqrt}, {"cbrt", libc.cbrt},
-		{"exp", libc.exp}, {"exp2", libc.exp2}, {"expm1", libc.expm1}, {"log", libc.log}, {"log2", libc.log2},
-		{"log10", libc.log10}, {"log1p", libc.log1p}, {"logb", libc.logb}, {"tgamma", libc.tgamma},
-		{"sin", libc.sin}, {"cos", libc.cos}, {"tan", libc.tan}, {"asin", libc.asin}, {"acos", libc.acos}, {"atan", libc.atan},
-		{"sinh", libc.sinh}, {"cosh", libc.cosh}, {"tanh", libc.tanh}, {"asinh", libc.asinh}, {"acosh", libc.acosh},
-		{"atanh", libc.atanh}, {"erf", libc.erf}, {"erfc", libc.erfc},
-		{"j0", bessel_j0}, {"j1", bessel_j1}, {"y0", bessel_y0}, {"y1", bessel_y1},
-		// libm's `gamma` is log-gamma (glibc, jq on Linux).
-		{"gamma", libc.lgamma}, {"lgamma", libc.lgamma},
-		{"exp10", proc "c" (x: f64) -> f64 {return libc.pow(10, x)}},
-		{"significand", proc "c" (x: f64) -> f64 {return libc.scalbn(x, -libc.ilogb(x)) if x != 0 && !math.is_inf(x) else x}},
-	}
-	for m in math1 {
-		// A result that is not a number, as `nan`, is written null.
-		put(t, m.name, {0}, {math1 = m.f, takes = {.Number}, gives = {.Number, .Null}, typed = .Kinds})
-	}
-	math2 := [?]struct {
-		name: string,
-		f:    proc "c" (x, y: f64) -> f64,
-	} {
-		{"pow", libc.pow}, {"atan2", libc.atan2}, {"fmod", libc.fmod}, {"fmin", libc.fmin}, {"fmax", libc.fmax},
-		{"hypot", libc.hypot}, {"copysign", libc.copysign}, {"nextafter", libc.nextafter}, {"nexttoward", libc.nextafter},
-		{"remainder", libc.remainder}, {"drem", libc.remainder}, {"fdim", libc.fdim},
-		{"ldexp", proc "c" (x, y: f64) -> f64 {return libc.ldexp(x, i32(y))}},
-		// As jq's libm scalb: the exponent is cut toward zero, so 2.5 scales by 4.
-		{"scalb", proc "c" (x, y: f64) -> f64 {return y if math.is_nan(y) else libc.scalbln(x, scale_exponent(y))}},
-		{"scalbln", proc "c" (x, y: f64) -> f64 {return libc.scalbln(x, scale_exponent(y))}},
-		// The order is C's, converted as C converts a double to int.
-		{"jn", proc "c" (x, y: f64) -> f64 {return bessel_jn(i32(x), y)}},
-		{"yn", proc "c" (x, y: f64) -> f64 {return bessel_yn(i32(x), y)}},
-	}
-	for m in math2 {
-		put(t, m.name, {2}, {math2 = m.f, gives = {.Number, .Null}, typed = .Kinds})
-	}
-	put(t, "fma", {3}, {fn = proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (result: core_pkg.Value, sig: Signal) {
-			xs: [3]f64
-			for a, i in args {
-				n := number_arg(ip, a) or_return
-				xs[i] = n.f
-			}
-			return num(libc.fma(xs[0], xs[1], xs[2])), .Go
-		}, gives = {.Number, .Null}, typed = .Kinds})
-
-	// Beyond jq: digest.odin, parse_text.odin, ip.odin and math_time.odin.
-	put(t, "fromrfc3339", {0}, {fn = fn_fromrfc3339, takes = {.String}, gives = {.Number}, typed = .Kinds})
-	put(t, "torfc3339", {0}, {fn = fn_torfc3339, takes = {.Number}, gives = {.String}, typed = .Kinds})
-	put(t, "numfmt", {1}, {fn = fn_numfmt, takes = {.Number}, arg_takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "sha1 sha256 sha512 md5", {0}, {fn = fn_digest, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "hmac_sha256 hmac_sha512", {1}, {fn = fn_hmac, takes = {.String}, arg_takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "crc32", {0}, {fn = fn_crc32, takes = {.String}, gives = {.Integer}, typed = .Kinds})
-	put(t, "hex_encode hex_decode base64url_encode base64url_decode", {0}, {fn = fn_text_encoding, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "uuid_v4 uuid_v7", {0}, {fn = fn_uuid, gives = {.String}, typed = .Kinds})
-	put(t, "parse_url", {0}, {fn = fn_parse_url, takes = {.String}, gives = {.Object}, typed = .Kinds})
-	put(t, "parse_query_string", {0}, {fn = fn_parse_query_string, takes = {.String}, gives = {.Object}, typed = .Kinds})
-	put(t, "parse_logfmt", {0}, {fn = fn_parse_logfmt, takes = {.String}, gives = {.Object}, typed = .Kinds})
-	put(t, "json_pointer", {1}, {fn = fn_json_pointer, arg_takes = {.String}})
-	put(t, "ip_valid", {0}, {fn = fn_ip_valid, gives = {.Bool}, typed = .Kinds})
-	put(t, "ip_class ip_canonical", {0}, {fn = fn_ip_text, takes = {.String}, gives = {.String}, typed = .Kinds})
-	put(t, "ip_in_cidr", {1}, {fn = fn_ip_in_cidr, takes = {.String}, arg_takes = {.String}, gives = {.Bool}, typed = .Kinds})
-	put(t, "css", {1}, {gen = gen_css, arg_takes = {.String}})
-	return t
+@(private, rodata)
+BUILTINS := [?]Builtin {
+	{name = "empty", kind = .Single, op = .Empty, native = true},
+	{name = "select", arity = 1, kind = .Single_Args, op = .Select, native = true},
+	{name = "values", kind = .Single, op = .Kind_Filter, native = true, types = NOT_NULL},
+	{name = "nulls", kind = .Single, op = .Kind_Filter, native = true, types = {.Null, .Absent}},
+	{name = "booleans", kind = .Single, op = .Kind_Filter, native = true, types = {.False, .True}},
+	{name = "numbers", kind = .Single, op = .Kind_Filter, native = true, types = {.Number}},
+	{name = "strings", kind = .Single, op = .Kind_Filter, native = true, types = {.String}},
+	{name = "arrays", kind = .Single, op = .Kind_Filter, native = true, types = {.Array}},
+	{name = "objects", kind = .Single, op = .Kind_Filter, native = true, types = {.Object}},
+	{name = "iterables", kind = .Single, op = .Kind_Filter, native = true, types = {.Array, .Object}},
+	{name = "scalars", kind = .Single, op = .Kind_Filter, native = true, types = {.Absent, .Null, .False, .True, .Number, .String, .Bytes}},
+	{name = "error", kind = .Single, op = .Error, native = true},
+	{name = "error", arity = 1, kind = .Single, op = .Error, native = true},
+	{name = "path", arity = 1, kind = .Single_Args, op = .Path},
+	{name = "getpath", arity = 1, kind = .Single_Args, op = .Getpath},
+	{name = "limit", arity = 2, kind = .Generator, op = .Limit},
+	{name = "skip", arity = 2, kind = .Generator, op = .Skip},
+	{name = "first", arity = 1, kind = .Breaks, op = .First},
+	{name = "last", arity = 1, kind = .Single, op = .Last},
+	{name = "isempty", arity = 1, kind = .Breaks, op = .Isempty},
+	{name = "range", arity = 1, kind = .Generator, op = .Range},
+	{name = "range", arity = 2, kind = .Generator, op = .Range},
+	{name = "range", arity = 3, kind = .Generator, op = .Range},
+	{name = "input", kind = .Single, op = .Input},
+	{name = "inputs", kind = .Generator, op = .Inputs},
+	{name = "debug", kind = .Single, op = .Debug},
+	{name = "stderr", kind = .Single, op = .Stderr},
+	{name = "halt", kind = .Single, op = .Halt},
+	{name = "halt_error", arity = 1, kind = .Single, op = .Halt_Error},
+	{name = "not", arity = 0, kind = .Value, native = true, fn = v_not},
+	{name = "type", arity = 0, kind = .Value, native = true, fn = v_type},
+	{name = "add", arity = 0, kind = .Value, native = true, fn = v_add},
+	{name = "length", arity = 0, kind = .Value, native = true, fn = v_length},
+	{name = "utf8bytelength", arity = 0, kind = .Value, native = true, fn = v_utf8bytelength},
+	{name = "graphemes", arity = 0, kind = .Value, native = true, fn = v_grapheme},
+	{name = "grapheme_length", arity = 0, kind = .Value, native = true, fn = v_grapheme},
+	{name = "grapheme_slice", arity = 1, kind = .Value, native = true, fn = v_grapheme},
+	{name = "grapheme_slice", arity = 2, kind = .Value, native = true, fn = v_grapheme},
+	{name = "keys", arity = 0, kind = .Value, native = true, fn = v_keys},
+	{name = "keys_unsorted", arity = 0, kind = .Value, native = true, fn = v_keys},
+	{name = "tostring", arity = 0, kind = .Value, native = true, fn = v_tostring},
+	{name = "tojson", arity = 0, kind = .Value, native = true, fn = v_tojson},
+	{name = "tonumber", arity = 0, kind = .Value, native = true, fn = v_tonumber},
+	{name = "fromjson", arity = 0, kind = .Value, native = true, fn = v_fromjson},
+	{name = "ascii_downcase", arity = 0, kind = .Value, native = true, fn = v_ascii_case},
+	{name = "ascii_upcase", arity = 0, kind = .Value, native = true, fn = v_ascii_case},
+	{name = "explode", arity = 0, kind = .Value, native = true, fn = v_explode},
+	{name = "implode", arity = 0, kind = .Value, native = true, fn = v_implode},
+	{name = "trim", arity = 0, kind = .Value, native = true, fn = v_trim},
+	{name = "ltrim", arity = 0, kind = .Value, native = true, fn = v_trim},
+	{name = "rtrim", arity = 0, kind = .Value, native = true, fn = v_trim},
+	{name = "sort", arity = 0, kind = .Value, native = true, takes_input = true, fn = v_sort},
+	{name = "unique", arity = 0, kind = .Value, native = true, takes_input = true, fn = v_by},
+	{name = "min", arity = 0, kind = .Value, native = true, fn = v_by},
+	{name = "max", arity = 0, kind = .Value, native = true, fn = v_by},
+	{name = "isinfinite", arity = 0, kind = .Value, native = true, fn = v_number_class},
+	{name = "isnan", arity = 0, kind = .Value, native = true, fn = v_number_class},
+	{name = "isnormal", arity = 0, kind = .Value, native = true, fn = v_number_class},
+	{name = "gmtime", arity = 0, kind = .Value, native = true, fn = v_time},
+	{name = "localtime", arity = 0, kind = .Value, native = true, fn = v_time},
+	{name = "mktime", arity = 0, kind = .Value, native = true, fn = v_time},
+	{name = "frexp", arity = 0, kind = .Value, native = true, fn = v_frexp},
+	{name = "modf", arity = 0, kind = .Value, native = true, fn = v_frexp},
+	{name = "lgamma_r", arity = 0, kind = .Value, native = true, fn = v_frexp},
+	{name = "input_filename", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "input_line_number", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "where", arity = 0, kind = .Value, native = true, fn = v_where},
+	{name = "builtins", arity = 0, kind = .Value, native = true, fn = v_builtins},
+	{name = "now", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "have_literal_numbers", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "have_decnum", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "get_search_list", arity = 0, kind = .Value, native = true, fn = v_module_info},
+	{name = "get_jq_origin", arity = 0, kind = .Value, native = true, fn = v_module_info},
+	{name = "get_prog_origin", arity = 0, kind = .Value, native = true, fn = v_module_info},
+	{name = "modulemeta", arity = 0, kind = .Value, native = true, fn = v_modulemeta},
+	{name = "infinite", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "nan", arity = 0, kind = .Value, native = true, fn = v_constant},
+	{name = "floor", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "ceil", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "round", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "trunc", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "rint", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "nearbyint", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "fabs", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "sqrt", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "cbrt", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "exp", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "exp2", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "exp10", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "expm1", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "log", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "log2", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "log10", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "log1p", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "logb", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "tgamma", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "lgamma", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "gamma", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "sin", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "cos", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "tan", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "asin", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "acos", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "atan", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "sinh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "cosh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "tanh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "asinh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "acosh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "atanh", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "erf", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "erfc", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "j0", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "j1", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "y0", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "y1", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "significand", arity = 0, kind = .Value, native = true, fn = v_math},
+	{name = "has", arity = 1, kind = .Value, native = true, fn = v_has},
+	{name = "contains", arity = 1, kind = .Value, native = true, fn = v_contains},
+	{name = "startswith", arity = 1, kind = .Value, native = true, fn = v_affix},
+	{name = "endswith", arity = 1, kind = .Value, native = true, fn = v_affix},
+	{name = "split", arity = 1, kind = .Value, native = true, fn = v_split},
+	{name = "_strindices", arity = 1, kind = .Value, native = true, fn = v_strindices},
+	{name = "format", arity = 1, kind = .Value, native = true, fn = v_format},
+	{name = "bsearch", arity = 1, kind = .Value, native = true, fn = v_bsearch},
+	{name = "strftime", arity = 1, kind = .Value, native = true, fn = v_time},
+	{name = "strflocaltime", arity = 1, kind = .Value, native = true, fn = v_time},
+	{name = "strptime", arity = 1, kind = .Value, native = true, fn = v_time},
+	{name = "delpaths", arity = 1, kind = .Value, native = true, takes_input = true, fn = v_delpaths},
+	{name = "setpath", arity = 2, kind = .Value, native = true, takes_input = true, fn = v_setpath},
+	{name = "pow", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "atan2", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "fmod", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "fmin", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "fmax", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "hypot", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "copysign", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "nextafter", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "nexttoward", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "remainder", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "drem", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "fdim", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "ldexp", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "scalb", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "scalbln", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "jn", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "yn", arity = 2, kind = .Value, native = true, fn = v_math},
+	{name = "fma", arity = 3, kind = .Value, native = true, fn = v_math},
+	{name = "fromrfc3339", kind = .Value, native = true, fn = v_time},
+	{name = "torfc3339", kind = .Value, native = true, fn = v_time},
+	{name = "_sort_by_impl", arity = 1, kind = .Value, native = true, takes_input = true, fn = v_by},
+	{name = "_group_by_impl", arity = 1, kind = .Value, native = true, takes_input = true, fn = v_by},
+	{name = "_unique_by_impl", arity = 1, kind = .Value, native = true, takes_input = true, fn = v_by},
+	{name = "_min_by_impl", arity = 1, kind = .Value, native = true, fn = v_by},
+	{name = "_max_by_impl", arity = 1, kind = .Value, native = true, fn = v_by},
+	{name = "_flatten", arity = 1, kind = .Value, native = true, fn = v_flatten},
+	{name = "_match_impl", arity = 3, kind = .Value, native = true, fn = v_match_impl},
+	{name = "avg", kind = .Value, native = true, fn = v_statistic},
+	{name = "variance", kind = .Value, native = true, fn = v_statistic},
+	{name = "stddev", kind = .Value, native = true, fn = v_statistic},
+	{name = "median", kind = .Value, native = true, fn = v_statistic},
+	{name = "quantile", arity = 1, kind = .Value, native = true, fn = v_statistic},
+	{name = "frequency", kind = .Value, native = true, fn = v_statistic},
+	{name = "union", arity = 1, kind = .Value, native = true, fn = v_set},
+	{name = "intersect", arity = 1, kind = .Value, native = true, fn = v_set},
+	{name = "except", arity = 1, kind = .Value, native = true, fn = v_set},
+	{name = "fill_forward", kind = .Value, native = true, fn = v_reshape},
+	{name = "melt", arity = 1, kind = .Value, native = true, fn = v_reshape},
+	{name = "melt", arity = 3, kind = .Value, native = true, fn = v_reshape},
+	{name = "pivot", arity = 3, kind = .Value, native = true, fn = v_reshape},
+	{name = "sha1", kind = .Value, native = true, fn = v_digest},
+	{name = "sha256", kind = .Value, native = true, fn = v_digest},
+	{name = "sha512", kind = .Value, native = true, fn = v_digest},
+	{name = "md5", kind = .Value, native = true, fn = v_digest},
+	{name = "crc32", kind = .Value, native = true, fn = v_digest},
+	{name = "hmac_sha256", arity = 1, kind = .Value, native = true, fn = v_hmac},
+	{name = "hmac_sha512", arity = 1, kind = .Value, native = true, fn = v_hmac},
+	{name = "hex_encode", kind = .Value, native = true, fn = v_text_code},
+	{name = "hex_decode", kind = .Value, native = true, fn = v_text_code},
+	{name = "base64url_encode", kind = .Value, native = true, fn = v_text_code},
+	{name = "base64url_decode", kind = .Value, native = true, fn = v_text_code},
+	{name = "uuid_v4", kind = .Value, native = true, fn = v_uuid},
+	{name = "uuid_v7", kind = .Value, native = true, fn = v_uuid},
+	{name = "parse_url", kind = .Value, native = true, fn = v_parse_text},
+	{name = "parse_query_string", kind = .Value, native = true, fn = v_parse_text},
+	{name = "parse_logfmt", kind = .Value, native = true, fn = v_parse_text},
+	{name = "numfmt", arity = 1, kind = .Value, native = true, fn = v_numfmt},
+	{name = "ip_valid", kind = .Value, native = true, fn = v_address},
+	{name = "ip_class", kind = .Value, native = true, fn = v_address},
+	{name = "ip_canonical", kind = .Value, native = true, fn = v_address},
+	{name = "ip_in_cidr", arity = 1, kind = .Value, native = true, fn = v_address},
+	{name = "_pointer_tokens", arity = 1, kind = .Value, native = true, fn = v_pointer},
+	{name = "_pointer_index", kind = .Value, native = true, fn = v_pointer},
+	{name = "_fact_step", arity = 1, kind = .Value, native = true, fn = v_fact_step},
+	{name = "_attribute_step", arity = 1, kind = .Value, native = true, fn = v_attribute_step},
+	{name = "css", arity = 1, kind = .Generator, op = .Css},
 }
 
-when ODIN_OS == .Darwin {
-	foreign import libm "system:System"
-} else when ODIN_OS == .Windows {
-	foreign import libm "system:libucrt.lib"
-} else {
-	foreign import libm "system:m"
-}
-
-// The UCRT names them with a leading underscore.
-@(private = "file")
-BESSEL :: "_" when ODIN_OS == .Windows else ""
-
-// libm's Bessel functions (POSIX, not C), which core:c/libc does not bind.
-@(private = "file", default_calling_convention = "c")
-foreign libm {
-	@(link_name = BESSEL + "j0")
-	bessel_j0 :: proc(x: f64) -> f64 ---
-	@(link_name = BESSEL + "j1")
-	bessel_j1 :: proc(x: f64) -> f64 ---
-	@(link_name = BESSEL + "jn")
-	bessel_jn :: proc(n: i32, x: f64) -> f64 ---
-	@(link_name = BESSEL + "y0")
-	bessel_y0 :: proc(x: f64) -> f64 ---
-	@(link_name = BESSEL + "y1")
-	bessel_y1 :: proc(x: f64) -> f64 ---
-	@(link_name = BESSEL + "yn")
-	bessel_yn :: proc(n: i32, x: f64) -> f64 ---
-}
-
-// scalb's exponent as a long, held inside ±2^20 first: past it every finite result is already 0 or an
-// infinity, and an out-of-range double converts to LONG_MIN on x86-64 where arm64 saturates.
-@(private = "file")
-scale_exponent :: proc "contextless" (y: f64) -> libc.long {
-	return libc.long(clamp(y, -1 << 20, 1 << 20))
-}
-
-// jq's attributes for its module paths (modules.odin): the library directories, the directory of argv[0],
-// and where the program came from.
-@(private = "file")
-fn_origin :: proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {
-	switch name {
-	case "get_search_list":
-		return lib_dirs(ip), .Go
-	case "get_jq_origin":
-		return jq_origin(ip), .Go
-	}
-	return program_origin(ip), .Go
-}
-
-// jq's own definitions of the builtins it writes in jq. A definition sees only those before it, and each
-// starts a line of its own, where `prelude_defs` cuts them apart.
+// What jq 1.8.2 writes in jq itself (src/builtin.jq), each definition reached only when a program calls it.
+@(private)
 PRELUDE :: `
 def map(f): [.[] | f];
+def recurse(f): def r: ., (f | r); r;
+def recurse: recurse(.[]?);
+def env: $ENV;
+def sort_by(f): _sort_by_impl(map([f]));
+def group_by(f): _group_by_impl(map([f]));
+def unique_by(f): _unique_by_impl(map([f]));
+def max_by(f): _max_by_impl(map([f]));
+def min_by(f): _min_by_impl(map([f]));
+def to_entries: [keys_unsorted[] as $k | {key: $k, value: .[$k]}];
+def reverse: [.[length - 1 - range(0; length)]];
+def join($x): reduce .[] as $i (null;
+            (if .==null then "" else .+$x end) |
+            . + ($i | if type=="boolean" or type=="number" then tostring end)
+        ) // "";
+def _flatten_any($x): reduce .[] as $i ([]; if $i | type == "array" and $x != 0 then . + ($i | _flatten_any($x - 1)) else . + [$i] end);
+def flatten($x): if $x < 0 then error("flatten depth must not be negative") elif ($x | type) == "number" then _flatten($x) else _flatten_any($x) end;
+def flatten: _flatten(-1);
+def ltrimstr($left): if startswith($left) then .[$left | length:] end;
+def rtrimstr($right): if endswith($right) then .[:length - ($right | length)] end;
+def match(re; mode): _match_impl(re; mode; false)|.[];
+def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null)
+   elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then match($val[0]; null)
+   else error( $vt + " not a string or array") end;
+def test(re; mode): _match_impl(re; mode; true);
+def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null)
+   elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then test($val[0]; null)
+   else error( $vt + " not a string or array") end;
+def capture(re; mods): match(re; mods) | reduce ( .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair ({}; . + $pair);
+def capture($val): ($val|type) as $vt | if $vt == "string" then capture($val; null)
+   elif $vt == "array" and ($val | length) > 1 then capture($val[0]; $val[1])
+   elif $vt == "array" and ($val | length) > 0 then capture($val[0]; null)
+   else error( $vt + " not a string or array") end;
+def scan($re; $flags):
+  match($re; "g" + $flags)
+    | if (.captures|length > 0)
+      then [ .captures | .[] | .string ]
+      else .string
+      end;
+def scan($re): scan($re; null);
+def splits($re; $flags):
+  .[foreach (match($re; $flags+"g"), null) as {$offset, $length}
+      (null; {start: .next, end: $offset, next: ($offset+$length)})];
+def splits($re): splits($re; null);
+def split($re; $flags): [ splits($re; $flags) ];
+def sub($re; s; $flags):
+   . as $in
+   | (reduce match($re; $flags) as $edit
+        ({result: [], previous: 0};
+            $in[ .previous: ($edit | .offset) ] as $gap
+            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
+                 ({}; . + $pair) | s ] as $inserts
+            | reduce range(0; $inserts|length) as $ix (.; .result[$ix] += $gap + $inserts[$ix])
+            | .previous = ($edit | .offset + .length ) )
+          | .result[] + $in[.previous:] )
+      // $in;
+def sub($re; s): sub($re; s; "");
+def gsub($re; s; flags): sub($re; s; flags + "g");
+def gsub($re; s): sub($re; s; "g");
+def tostream:
+  path(def r: (.[]?|r), .; r) as $p |
+  getpath($p) |
+  reduce path(.[]?) as $q ([$p, .]; [$p+$q]);
 def map_values(f): .[] |= f;
 def recurse(f; cond): def r: ., (f | select(cond) | r); r;
 def finites: select(type == "number" and (isinfinite | not));
 def normals: select(isnormal);
 def add(f): reduce f as $x (null; . + $x);
+
 def del(f): delpaths([path(f)]);
-def paths: path(..) | select(length > 0);
-def paths(node_filter): path(..|select(node_filter)) | select(length > 0);
+def paths: path(recurse) | select(length > 0);
+def paths(node_filter): path(recurse | select(node_filter)) | select(length > 0);
 def pick(pathexps): . as $top | reduce path(pathexps) as $p (null; setpath($p; $top | getpath($p)));
-def from_entries: map({ (.key // .Key // .name // .Name):
-  if has("value") then .value else .Value end }) | add // {};
+def from_entries: add(.[] | { ((.key // .Key // .name // .Name) | if type == "string" then . else error("Cannot use \(type) (\(tojson)) as object key") end):
+  if has("value") then .value else .Value end }) // {};
 def with_entries(f): to_entries | map(f) | from_entries;
 def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;
 def any(generator; condition): isempty(generator | condition or empty) | not;
@@ -382,241 +400,12 @@ def fromstream(f): { x: null, e: false } as $init
       if .e then .x else empty end);
 def truncate_stream(stream): . as $n | null | stream | . as $input
   | if (.[0] | length) > $n then setpath([0]; .[0][$n:]) else empty end;
-def _numbers(f): [.[] | f | if type == "number" then . else error("\(type) (\(tojson)) cannot be summarized") end];
-def avg(f): _numbers(f) | if length == 0 then null else add / length end;
-def avg: avg(.);
-def variance(f): _numbers(f) | if length == 0 then null else (add / length) as $m | (map(. - $m | . * .) | add) / length end;
-def variance: variance(.);
-def stddev(f): variance(f) | if . == null then null else sqrt end;
-def stddev: stddev(.);
-def quantile($p; f): if ($p | type) == "number" and $p >= 0 and $p <= 1 then
-      _numbers(f) | sort | if length == 0 then null
-      else ((length - 1) * $p) as $i | ($i | floor) as $lo | .[$lo] + (.[$i | ceil] - .[$lo]) * ($i - $lo) end
-    else error("quantile \($p | tojson) must be a number from 0 to 1") end;
-def quantile($p): quantile($p; .);
-def median(f): quantile(0.5; f);
-def median: median(.);
-def frequency(f): [.[] | f] | group_by(.) | map({value: .[0], count: length}) | sort_by(-.count);
-def frequency: frequency(.);
-def union($b): . + $b | unique;
-def intersect($b): unique as $a | $a - ($a - $b);
-def except($b): unique - $b;
-def fill_forward: [foreach .[] as $x ({v: null, m: {}};
-    if $x | type == "object" then
-      .m as $m | .out = ($x | with_entries(.value = (if .value == null then $m[.key] else .value end)))
-        | .m += ($x | with_entries(select(.value != null)))
-    else .out = (if $x == null then .v else $x end) | .v = .out end; .out)];
-def melt($ids; $var; $val): [.[] | . as $r | ($r | with_entries(select(.key | IN($ids[])))) as $id
-    | $r | to_entries[] | select(.key | IN($ids[]) | not) | $id + {($var): .key, ($val): .value}];
-def melt($ids): melt($ids; "variable"; "value");
-def pivot($ids; $var; $val): ([.[][$var]] | unique) as $cols
-    | group_by(with_entries(select(.key | IN($ids[]))))
-    | map(. as $g | ($g[0] | with_entries(select(.key | IN($ids[]))))
-        + (reduce $cols[] as $c ({}; .[$c] = ([$g[] | select(.[$var] == $c)] | last | .[$val]))));
+def avg(f): map(f) | avg;
+def variance(f): map(f) | variance;
+def stddev(f): map(f) | stddev;
+def median(f): map(f) | median;
+def quantile($p; f): map(f) | quantile($p);
+def frequency(f): map(f) | frequency;
+def _pointer_walk($t; $i): if $i == ($t | length) then . else (if type == "array" then ($t[$i] | _pointer_index) as $k | if $k == null then null else .[$k] end else .[$t[$i]] end | _pointer_walk($t; $i + 1)) end;
+def json_pointer($p): _pointer_walk(_pointer_tokens($p); 0);
 `
-
-// Make the prelude's definitions that `calls` reach, by name, through the definitions they call in turn:
-// newest first in `scope`, and as `check` resolves names in them in `names`.
-load_prelude :: proc(builtins: ^Builtins, calls: []string) -> (scope: ^Env, names: ^Scope) {
-	defs := prelude_defs()
-	wanted := make(map[string]bool, context.temp_allocator)
-	for c in calls {
-		wanted[c] = true
-	}
-	// A definition calls only those before it, so one pass from the newest finds them all. Every word of a
-	// wanted definition is taken as a call, which may only make a few more. `b` stays in `context.allocator`,
-	// as `parse` borrows slices of its text into the prelude's AST.
-	b := strings.builder_make()
-	keep := make([]bool, len(defs), context.temp_allocator)
-	for i := len(defs) - 1; i >= 0; i -= 1 {
-		d := defs[i]
-		name, _ := def_signature(d)
-		if !wanted[name] {
-			continue
-		}
-		keep[i] = true
-		for w := 0; w < len(d); {
-			if !ident_byte(d[w]) {
-				w += 1
-				continue
-			}
-			start := w
-			for w < len(d) && ident_byte(d[w]) {
-				w += 1
-			}
-			wanted[d[start:w]] = true
-		}
-	}
-	for d, i in defs {
-		if keep[i] {
-			strings.write_string(&b, d)
-		}
-	}
-	strings.write_byte(&b, '.')
-	prog, errors := parse(strings.to_string(b))
-	if len(errors) > 0 {
-		panic(errors[0].msg)
-	}
-	for n := prog.body; n.kind == .Def; n = n.a {
-		e := new(Env)
-		e^ = {parent = scope, kind = .Func, name = n.fn.name, arity = len(n.fn.params), fn = n.fn, in_prelude = true}
-		scope = e
-		names = bind_prelude_def(builtins, e, names)
-	}
-	return scope, names
-}
-
-// Each definition of the prelude, oldest first, as its own text from its `def` to the next one's.
-@(private = "file")
-prelude_defs :: proc() -> []string {
-	defs := make([dynamic]string, context.temp_allocator)
-	rest := PRELUDE[1:]
-	for len(rest) > 0 {
-		end := strings.index(rest[1:], "\ndef ")
-		end = len(rest) if end < 0 else end + 2
-		append(&defs, rest[:end])
-		rest = rest[end:]
-	}
-	return defs[:]
-}
-
-// The name and arity a prelude definition `def` defines.
-@(private = "file")
-def_signature :: proc(def: string) -> (name: string, arity: int) {
-	s := def[len("def "):]
-	end := strings.index_any(s, "(:")
-	if s[end] == '(' {
-		arity = strings.count(s[:strings.index_byte(s, ')')], ";") + 1
-	}
-	return s[:end], arity
-}
-
-@(private = "file")
-fn_builtins :: proc(ip: ^Interp, name: string, v: core_pkg.Value, args: []core_pkg.Value) -> (core_pkg.Value, Signal) {
-	names: [dynamic]string
-	for fname, row in ip.builtins {
-		if fname[0] == '_' {
-			continue
-		}
-		for b, arity in row {
-			if b != {} {
-				append(&names, fmt.aprintf("%s/%d", fname, arity))
-			}
-		}
-	}
-	for d in prelude_defs() {
-		def_name, arity := def_signature(d)
-		if def_name[0] == '_' {
-			continue
-		}
-		append(&names, fmt.aprintf("%s/%d", def_name, arity))
-	}
-	slice.sort(names[:]) // the table is a map: sorted, every run lists the same order
-	a := core_pkg.new_array(len(names))
-	for n in names {
-		append(&a.items, n)
-	}
-	return a, .Go
-}
-
-// ---- Calling
-
-call_builtin :: proc(ip: ^Interp, b: Builtin, n: ^Node, input: Item, env: ^Env, track: bool, out: ^Sink) -> Signal {
-	if b.native != nil {
-		return b.native(ip, n, input, env, track, out)
-	}
-	b := b
-	return eval_args(ip, n, &b, input, env, track, out)
-}
-
-// The builtin `x.b` on one combination of its arguments' values.
-apply_builtin :: #force_no_inline proc(x: ^Args_Sink) -> Signal {
-	b := x.b^
-	switch {
-	case b.gen != nil:
-		return b.gen(x.ip, x.input, x.vals, x.track, x.out)
-	case b.math1 != nil:
-		n := number_arg(x.ip, x.input.v) or_return
-		return emit_made(x.out, x.input, num(b.math1(n.f)), x.track)
-	case b.math2 != nil:
-		a, aok := number_of(x.vals[0])
-		c, cok := number_of(x.vals[1])
-		if !aok || !cok {
-			bad := x.vals[0] if !aok else x.vals[1]
-			return fail(x.ip, "%s (%s) number required", type_name(bad), brief(x.ip, bad))
-		}
-		return emit_made(x.out, x.input, num(b.math2(a.f, c.f)), x.track)
-	}
-	if x.track {
-		if sig, done := defined_path(x); done {
-			return sig
-		}
-	}
-	// A function computes a new value from its input's and arguments' data: it carries no comments.
-	for &a in x.vals {
-		if c, is_commented := a.(^core_pkg.Commented); is_commented {
-			a = c.v
-		}
-	}
-	v, sig := b.fn(x.ip, x.n.name, core_pkg.plain(x.input.v), x.vals)
-	if sig != .Go {
-		return sig
-	}
-	return emit_made(x.out, x.input, v, x.track)
-}
-
-// Natives jq defines in jq, as a path expression steps through them: a trimmed ltrimstr or rtrimstr is a slice,
-// ascii_downcase maps an array explode made, and `add`, `join` and `flatten` iterate their input and `reverse`
-// indexes it, which fails on a value no path leads to.
-@(private = "file")
-defined_path :: proc(x: ^Args_Sink) -> (sig: Signal, done: bool) {
-	t := x.input
-	switch {
-	case x.b.fn == fn_ascii_case:
-		codes, esig := fn_explode(x.ip, "explode", t.v, nil)
-		if esig != .Go {
-			return esig, true
-		}
-		return fail(x.ip, "Invalid path expression near attempt to iterate through %s", brief(x.ip, codes)), true
-	case x.n.name == "ltrimstr" || x.n.name == "rtrimstr":
-		s, sok := string_of(t.v)
-		cut, cok := string_of(x.vals[0])
-		left := x.n.name == "ltrimstr"
-		if !sok || !cok || !(strings.has_prefix(s, cut) if left else strings.has_suffix(s, cut)) {
-			return .Go, false
-		}
-		key := core_pkg.new_object()
-		kept := num(f64(utf8.rune_count(s) - utf8.rune_count(cut)))
-		core_pkg.object_put(key, "start", num(f64(utf8.rune_count(cut))) if left else nil)
-		core_pkg.object_put(key, "end", nil if left else kept)
-		return index_and_emit(x.ip, t, key, true, x.out), true
-	case !pathless(t.path):
-	case x.b.fn == fn_add, x.b.fn == fn_join, x.b.fn == fn_flatten && (len(x.vals) == 0 || compare(&x.ip.too_deep, x.vals[0], num(0)) >= 0):
-		return fail(x.ip, "Invalid path expression near attempt to iterate through %s", brief(x.ip, t.v)), true
-	case x.b.fn == fn_reverse:
-		n, lsig := fn_length(x.ip, "reverse", t.v, nil)
-		if lsig != .Go {
-			return lsig, true
-		}
-		if l, _ := number_of(n); l.f > 0 {
-			return index_and_emit(x.ip, t, num(l.f - 1), true, x.out), true
-		}
-	}
-	return .Go, false
-}
-
-elements :: proc(value: core_pkg.Value) -> []core_pkg.Value {
-	v := core_pkg.plain(value)
-	if a, is_arr := v.(^core_pkg.Array); is_arr {
-		return a.items[:]
-	}
-	if p, is_path := v.(core_pkg.Trail); is_path {
-		return path_array((^core_pkg.Trail_Step)(p)).items[:]
-	}
-	out := make([dynamic]core_pkg.Value, 0, length_of(v))
-	it := iterate(v)
-	for _, m in next_member(&it) {
-		append(&out, m)
-	}
-	return out[:]
-}

@@ -1,289 +1,450 @@
-// XML edits: an element's content set between its tags, a text run, the root element, a rename of both tags, members
-// placed and removed with the white space before them, comment and attribute facts, and the edits XML refuses.
 package xml_tests
 
+import "base:runtime"
+import "core:strings"
 import "core:testing"
-import core "../../core"
-import compose "../../core/compose"
-import typed "../../core/typed"
-import write "../../core/write"
-import xml ".."
-import testkit "../../testkit"
-
-member :: testkit.member
-
-// The value of the root element.
-@(private = "file")
-root :: proc(doc: ^core.Document) -> core.Node_Index {
-	return core.ROOT + 2
-}
-
-// The text `src` becomes when `edits` records its edits and the list is committed.
-@(private = "file")
-edited :: proc(src: string, edits: testkit.Edits) -> (string, core.Error) {
-	return testkit.markup_edited(src, xml.as(.Xml), edits)
-}
-
-@(private = "file")
-SRC :: "<?xml version=\"1.0\"?>\n<!-- head -->\n<r a=\"1\">\n  <x k=\"v\">t</x>\n  <y/>\n</r>\n"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
+import "stury:testkit"
+import "stury:xml"
 
 @(test)
-set_writes_the_content_and_keeps_the_tags :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, member(d, root(d), "x"), typed.Raw("new &amp; <b>more</b>")) or_return
-		return write.set_node(l, member(d, root(d), "y"), 5)
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<?xml version=\"1.0\"?>\n<!-- head -->\n<r a=\"1\">\n  <x k=\"v\">new &amp; <b>more</b></x>\n  <y>5</y>\n</r>\n")
-}
+xml_edit_preserves_attrs_pi_cdata_and_edits_attrs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`<?pi keep?><!-- lead --><root><a B='1' c="2">old</a><keep><![CDATA[raw <tag>]]></keep></root>`)
+	doc, err := xml.build(src, .Xml, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
 
-@(test)
-set_escapes_a_string_and_writes_an_object_as_elements :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, member(d, root(d), "x"), "a<b & c") or_return
-		return write.set_node(l, member(d, root(d), "y"), testkit.from_json(`{"p": 1, "q": null, "#text": "t", "s": [true, "u"]}`))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<?xml version=\"1.0\"?>\n<!-- head -->\n<r a=\"1\">\n  <x k=\"v\">a&lt;b &amp; c</x>\n  <y><p>1</p><q/>t<s>true</s><s>u</s></y>\n</r>\n")
+	ov: xml.Overlay
+	testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+	defer xml.edit_destroy(&ov)
+
+	// Edit `<a>` text, update attribute `B` (preserving single quotes & case!), add `id`, delete `c`.
+	ha, e1 := edit.set_path(&ov, {tape.Name("root"), tape.Name("a")}, edit.val_string("new & safe"))
+	testing.expect(t, e1 == nil)
+	testing.expect(t, edit.set_fact(&ov, ha, .Attribute, {"99"}, "B") == nil)
+	testing.expect(t, edit.set_fact(&ov, ha, .Attribute, {"x1"}, "id") == nil)
+	testing.expect(t, edit.del_fact(&ov, ha, .Attribute, "c") == nil)
+
+	res, cerr := xml.commit(&ov, nil, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer edit.destroy_commit_result(&res)
+
+	got := string(res.bytes)
+	testing.expect(t, strings.has_prefix(got, `<?pi keep?><!-- lead --><root>`))
+	testing.expect(t, strings.contains(got, `<a B='99' id="x1">new &amp; safe</a>`))
+	testing.expect(t, strings.contains(got, `<keep><![CDATA[raw <tag>]]></keep>`))
 }
 
 @(test)
-set_writes_an_array_as_elements_of_the_name :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "x"), testkit.from_json(`[1, null, {"p": 2}]`))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<?xml version=\"1.0\"?>\n<!-- head -->\n<r a=\"1\">\n  <x k=\"v\">1</x>\n  <x/>\n  <x><p>2</p></x>\n  <y/>\n</r>\n")
-}
+xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
 
-@(test)
-set_of_the_document_writes_the_root_element :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, core.ROOT, testkit.from_json(`{"n": {"m": 1}}`))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<?xml version=\"1.0\"?>\n<!-- head -->\n<n><m>1</m></n>\n")
-}
+	// Reorder child elements & expand self-closing element.
+	{
+		src := transmute([]u8)string(`<root><a/><b>2</b><c>3</c></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
 
-@(test)
-set_of_text_writes_the_run :: proc(t: ^testing.T) {
-	src := "<r><a/> hi <b/></r>"
-	out, err := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "#text"), "yo")
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r><a/>yo<b/></r>")
-	_, err = edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "#text"), testkit.from_json(`{"c": 1}`))
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Frozen)
-}
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
 
-@(test)
-set_through_a_path_moves_a_value_of_the_document :: proc(t: ^testing.T) {
-	src := "<r><x><p>1</p></x><y>2</y></r>"
-	out, err := xml.set(transmute([]u8)src, .Xml, core.Path{steps = {core.Name("r"), core.Name("y")}}, typed.Raw("<q/>"), allocator = context.temp_allocator)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, string(out), "<r><x><p>1</p></x><y><q/></y></r>")
-	moved, merr := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "y"), core.Node_Ref{d, member(d, root(d), "x")})
-	})
-	testkit.expect_nil(t, merr)
-	testing.expect_value(t, moved, "<r><x><p>1</p></x><y><p>1</p></y></r>")
-}
+		_, e1 := edit.set_path(&ov, {tape.Name("root"), tape.Name("a")}, edit.val_string("1"))
+		testing.expect(t, e1 == nil)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect(t, edit.reorder(&ov, rh, {2, 1, 0}) == nil)
 
-// Each element of a repeated name and each run of `#text` is a member of its own, which a set, an insert, a removal and
-// a rename reach without moving the members around it.
-@(test)
-edits_reach_each_element_of_a_repeated_name :: proc(t: ^testing.T) {
-	SRC :: "<r>hello <b k=\"1\">bold</b> tail<b>x</b><c>y</c></r>"
-	cases := [?]struct {
-		edits: testkit.Edits,
-		want:  string,
-	} {
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, root(d), "b", 1), "y")}, "<r>hello <b k=\"1\">bold</b> tail<b>y</b><c>y</c></r>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, root(d), "b", 0), "B")}, "<r>hello <b k=\"1\">B</b> tail<b>x</b><c>y</c></r>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, root(d), "#text", 1), " T")}, "<r>hello <b k=\"1\">bold</b> T<b>x</b><c>y</c></r>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, root(d), 4, "b", "n")}, "<r>hello <b k=\"1\">bold</b> tail<b>x</b><b>n</b><c>y</c></r>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.remove(l, testkit.nth(d, root(d), "b", 0))}, "<r>hello  tail<b>x</b><c>y</c></r>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, root(d), "b", 1) - 1, "z")}, "<r>hello <b k=\"1\">bold</b> tail<z>x</z><c>y</c></r>"},
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<root><c>3</c><b>2</b><a>1</a></root>`)
 	}
-	for c in cases {
-		out, err := edited(SRC, c.edits)
-		testkit.expect_nil(t, err)
-		testing.expect_value(t, out, c.want)
+
+	// Group 1 refusals (must stay refused even under `reflow = true`!):
+	// 1. XML comment containing `--`
+	// 2. Invalid XML attribute/element name
+	// 3. Array as document root
+	// 4. Empty array on element
+	{
+		src := transmute([]u8)string(`<root><a>1</a></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		// `--` in comment
+		ov1: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov1, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov1)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+		an, _ := tape.member(tape.Reader{doc = &doc}, rn, "a")
+		ha1, _ := edit.handle_for_base(&ov1, an)
+		_ = edit.set_fact(&ov1, ha1, .Comment, {"bad -- comment"})
+		_, ec := xml.commit(&ov1, nil, {reflow = true}, alloc)
+		rc, okc := ec.(edit.Refusal)
+		testing.expect(t, okc && rc.kind == .Bad_Xml_Comment && rc.group == .Format_Impossible)
+
+		// Invalid XML attribute name
+		ov2: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov2, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov2)
+		ha2, _ := edit.handle_for_base(&ov2, an)
+		_ = edit.set_fact(&ov2, ha2, .Attribute, {"v"}, "1bad")
+		_, en := xml.commit(&ov2, nil, {reflow = true}, alloc)
+		rn2, okn := en.(edit.Refusal)
+		testing.expect(t, okn && rn2.kind == .Bad_Name && rn2.group == .Format_Impossible)
+
+		// Array as document root
+		ov3: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov3, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov3)
+		rh3, _ := edit.ensure_root(&ov3)
+		_ = edit.set(&ov3, rh3, edit.val_array())
+		_, er := xml.commit(&ov3, nil, {reflow = true}, alloc)
+		rr3, okr := er.(edit.Refusal)
+		testing.expect(t, okr && rr3.kind == .Root_Shape && rr3.group == .Format_Impossible)
+
+		// Empty array on element
+		ov4: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov4, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov4)
+		ha4, _ := edit.handle_for_base(&ov4, an)
+		_ = edit.set(&ov4, ha4, edit.val_array())
+		_, ea := xml.commit(&ov4, nil, {reflow = true}, alloc)
+		ra4, oka := ea.(edit.Refusal)
+		testing.expect(t, oka && ra4.kind == .Empty_Markup_Array && ra4.group == .Format_Impossible)
 	}
-	out, err := edited("<entry>pre <b>old</b> post</entry>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "b"), "B")
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<entry>pre <b>B</b> post</entry>")
 }
 
 @(test)
-rename_respells_both_tags :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, member(d, root(d), "x") - 1, "zed") or_return
-		return write.set_node(l, member(d, root(d), "y") - 1, "w")
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<?xml version=\"1.0\"?>\n<!-- head -->\n<r a=\"1\">\n  <zed k=\"v\">t</zed>\n  <w/>\n</r>\n")
-	_, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "x") - 1, "a:b")
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Frozen)
+xml_edit_qnames_dtd_attlist_root_foot_multi_insert_and_escapes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. QNames with `:` (`xmlns:ns`, `xml:lang`, `ns:item`), root `.Comment_Foot` after `</root>`, and `\r` / attr escapes.
+	{
+		src := transmute([]u8)string(`<root xmlns:ns="urn:test"><ns:item xml:lang="en">hi</ns:item></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+
+		ha, e1 := edit.set_path(&ov, {tape.Name("root"), tape.Name("ns:item")}, edit.val_string("line1\rline2"))
+		testing.expect(t, e1 == nil)
+		testing.expect(t, edit.set_fact(&ov, ha, .Attribute, {"a\tb\nc\rd"}, "ns:attr") == nil)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment_Foot, {"epilogue"}, padded = true) == nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, `ns:attr="a&#9;b&#10;c&#13;d"`))
+		testing.expect(t, strings.contains(got, `line1&#13;line2`))
+		testing.expect(t, strings.has_suffix(got, `</root><!-- epilogue -->`))
+	}
+
+	// 2. DTD `<!ATTLIST>` defaulted attribute does NOT corrupt the DTD when setting that attribute explicitly on the element!
+	{
+		src := transmute([]u8)string(`<!DOCTYPE root [<!ATTLIST a role CDATA "def">]><root><a id="1">hi</a></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+		an, _ := tape.member(tape.Reader{doc = &doc}, rn, "a")
+		ah, _ := edit.handle_for_base(&ov, an)
+		testing.expect(t, edit.set_fact(&ov, ah, .Attribute, {"custom"}, "role") == nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.contains(got, `<!ATTLIST a role CDATA "def">`))
+		testing.expect(t, strings.contains(got, `<a id="1" role="custom">hi</a>`))
+	}
+
+	// 3. Multi-child replacement of self-closing `<p/>` expands `<p/>` ONCE cleanly!
+	{
+		src := transmute([]u8)string(`<root><p/></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		ha, _ := edit.new_node(&ov, edit.val_string("1"))
+		hb, _ := edit.new_node(&ov, edit.val_string("2"))
+		entries := [2]edit.Object_Entry{{key = "a", value = ha}, {key = "b", value = hb}}
+		_, e1 := edit.set_path(&ov, {tape.Name("root"), tape.Name("p")}, edit.val_object(entries[:]))
+		testing.expect(t, e1 == nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<root><p><a>1</a><b>2</b></p></root>`)
+	}
 }
 
 @(test)
-insert_lays_out_a_member_as_its_neighbour :: proc(t: ^testing.T) {
-	src := "<r>\n  <a>1</a>\n  <b>2</b><!-- note -->\n</r>"
-	out, err := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.insert(l, root(d), 0, "z", 0) or_return
-		return write.insert(l, root(d), 2, "c", testkit.from_json(`{"#text": "t", "d": "e"}`))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r>\n  <z>0</z>\n  <a>1</a>\n  <b>2</b><!-- note -->\n  <c>t<d>e</d></c>\n</r>")
-	path := core.Path{steps = {core.Name("r"), core.Name("c")}}
-	set, serr := xml.set(transmute([]u8)src, .Xml, path, "x", allocator = context.temp_allocator)
-	testkit.expect_nil(t, serr)
-	testing.expect_value(t, string(set), "<r>\n  <a>1</a>\n  <b>2</b><!-- note -->\n  <c>x</c>\n</r>")
+xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. DTD `<!ATTLIST>` default attribute + `In_Place` entity before/after shrinking element via `commit_document`:
+	//    must NOT underflow `u64` offsets on nodes/facts sitting BEFORE a shrinking splice!
+	{
+		src := transmute([]u8)string(`<!DOCTYPE root [<!ATTLIST b role CDATA "def"><!ENTITY e "long-expanded">]><root><a id="1">hi</a><b>&e;</b><c>after</c></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("root"), tape.Name("a")}, edit.val_string("x"))
+		_, _ = edit.set_path(&ov, {tape.Name("root"), tape.Name("c")}, edit.val_string("much-longer-after"))
+
+		spliced, res, cerr := xml.commit_document(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+
+		fresh, ferr := xml.build(res.bytes, .Xml, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+		for i in 0 ..< len(fresh.nodes) {
+			testing.expect_value(t, spliced.nodes[i].lo, fresh.nodes[i].lo)
+		}
+	}
+
+	// 2. Equal-count delete + insert attribute edit on element with `Markup_Ext.uris` (`xmlns:ns="urn:&amp;1"`):
+	//    `xml.namespace(&spliced, ...)` must stay accurate!
+	{
+		src := transmute([]u8)string(`<root xmlns:ns="urn:&amp;1"><ns:a old="drop" keep="yes">hi</ns:a></root>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+		an, _ := tape.member(tape.Reader{doc = &doc}, rn, "ns:a")
+		ah, _ := edit.handle_for_base(&ov, an)
+		testing.expect(t, edit.del_fact(&ov, ah, .Attribute, "old") == nil)
+		testing.expect(t, edit.set_fact(&ov, ah, .Attribute, {"x1"}, "id") == nil)
+
+		spliced, res, cerr := xml.commit_document(&ov, nil, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+
+		srn, _ := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "root")
+		san, _ := tape.member(tape.Reader{doc = &spliced}, srn, "ns:a")
+		uri, pres := xml.namespace(&spliced, san)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:&1")
+	}
+
+	// 3. Delete + insert at index 0 with leading whitespace (`[lead, hi)` merged with `[lo, lo)`) -> no overlap!
+	{
+		src := transmute([]u8)string("<root>\n  <a>1</a>\n  <b>2</b>\n</root>")
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "root")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect(t, edit.del_member(&ov, rh, "a") == nil)
+		_, _ = edit.insert_member(&ov, rh, 0, "c", edit.val_string("3"))
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expectf(t, cerr == nil, "XML del+ins at 0 failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, strings.contains(string(res.bytes), "<c>3</c>"))
+		testing.expect(t, !strings.contains(string(res.bytes), "<a>1</a>"))
+		chk, berr := xml.build(res.bytes, .Xml, {}, alloc)
+		testing.expect(t, berr == nil)
+		tape.destroy_document(&chk)
+	}
+
+	// 4. XML element with `#text` runs reordered: refuses with `reflow = false`, succeeds and sets `rewritten` with `reflow = true`!
+	{
+		src := transmute([]u8)string(`<r>hello<a>1</a>world<b>2</b></r>`)
+		doc, err := xml.build(src, .Xml, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect(t, xml.edit_init(&ov, &doc, alloc) == nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect(t, edit.reorder(&ov, rh, {1, 0, 3, 2}) == nil)
+
+		res0, cerr0 := xml.commit(&ov, nil, {reflow = false}, alloc)
+		edit.destroy_commit_result(&res0)
+		ref, is_ref := cerr0.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Layout_Reflow_Needed)
+
+		res1, cerr1 := xml.commit(&ov, nil, {reflow = true}, alloc)
+		testing.expectf(t, cerr1 == nil, "XML reflow reorder failed: %v", cerr1)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, string(res1.bytes), `<r><a>1</a>hello<b>2</b>world</r>`)
+		testing.expect(t, len(res1.rewritten) > 0)
+	}
 }
 
 @(test)
-remove_takes_the_white_space_before_an_element :: proc(t: ^testing.T) {
-	out, err := edited("<r>\n  <a>1</a>\n  <b>2</b>\n</r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove(l, member(d, root(d), "a"))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r>\n  <b>2</b>\n</r>")
-	out, err = edited("<r><a/>hi<b/></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove(l, member(d, root(d), "#text"))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r><a/><b/></r>")
-}
+xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
 
-// An element whose children are all removed reads as null, so the white space laid out between them goes too.
-@(test)
-remove_of_every_child_leaves_an_empty_element :: proc(t: ^testing.T) {
-	out, err := edited("<r><a><b>1</b></a><c>2</c></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove(l, member(d, member(d, root(d), "a"), "b"))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r><a></a><c>2</c></r>")
-	out, err = edited("<r>\n  <a>\n    <!-- k -->\n    <b>1</b>\n    <b>2</b>\n  </a>\n</r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		a := member(d, root(d), "a")
-		core.remove(l, testkit.nth(d, a, "b", 0)) or_return
-		return core.remove(l, testkit.nth(d, a, "b", 1))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r>\n  <a><!-- k --></a>\n</r>")
-	out, err = edited("<r><a>t<b>1</b></a></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove(l, member(d, member(d, root(d), "a"), "b"))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r><a>t</a></r>")
-}
+	// 1. Deleting the 3rd `<book>` interleaved after `<mag>` keeps `<book id="c" lang="en">` in place with its attributes.
+	{
+		src := `<lib><book id="a" lang="en-GB" class="new old"><title>A</title><note/></book><mag id="b"/><book id="c" lang="en"><title>C</title></book><book id="d" lang="fr" data-x="a b"/></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
 
-@(test)
-comment_facts_stand_where_xml_reads_them :: proc(t: ^testing.T) {
-	out, err := edited("<r><a>1</a><b>2</b></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		core.set_fact(l, member(d, root(d), "a"), .Comment_Inline, " after a ") or_return
-		core.set_fact(l, root(d), .Comment, " head ") or_return
-		return core.set_fact(l, core.ROOT, .Comment, " prolog ")
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<!-- prolog -->\n\n<!-- head --><r><a>1</a><!-- after a --><b>2</b></r>")
-	out, err = edited("<!-- p --><r><a>1</a><!-- one --></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		core.set_fact(l, member(d, root(d), "a"), .Comment_Inline, "two") or_return
-		return core.remove_fact(l, root(d), .Comment)
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r><a>1</a><!--two--></r>")
-	_, err = edited("<r/>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.set_fact(l, core.ROOT, .Comment, "a -- b")
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Frozen)
-}
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
 
-@(test)
-attribute_facts_replace_the_attributes_of_an_element :: proc(t: ^testing.T) {
-	out, err := edited("<r x=\"0\" y='1'><a>1</a></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		core.set_facts(l, member(d, root(d), "a"), .Attribute, {`k="1"`, `m='2'`}) or_return
-		return core.set_fact(l, root(d), .Attribute, `z="&amp;"`)
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r z=\"&amp;\"><a k=\"1\" m='2'>1</a></r>")
-	out, err = edited("<r x=\"0\" y='1'/>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove_fact(l, root(d), .Attribute)
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r/>")
-	out, err = edited("<r x = '\"'  y=\"&#65;\"/>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		context.allocator = context.temp_allocator
-		bodies, _ := core.comments(core.Node_Ref{d, root(d)}, .Attribute)
-		return core.set_facts(l, root(d), .Attribute, {bodies[1], bodies[0], `z="1"`})
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r y=\"&#65;\" x='\"' z=\"1\"/>")
-}
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		books: [dynamic]tape.Node_Index
+		defer delete(books)
+		for {
+			_, vn, p := tape.next_child(tape.Reader{doc = &doc}, &c)
+			if p != .Found { break }
+			append(&books, vn)
+		}
+		testing.expect_value(t, len(books), 3)
 
-@(test)
-edits_xml_cannot_hold_are_refused :: proc(t: ^testing.T) {
-	_, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "x"), typed.Raw("<p>"))
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Bad_Value)
-	_, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "x"), "")
-	})
-	testkit.expect_kind(t, err, core.Typed_Error_Kind.Unwritable)
-	_, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.insert(l, core.ROOT, 1, "s", 1)
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Bad_Result)
-	_, err = edited("<!DOCTYPE r [<!ENTITY e \"<p>1</p>\">]><r>&e;</r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, member(d, root(d), "p"), 2)
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Frozen)
-}
+		b0_h, _ := edit.handle_for_base(&ov, books[0])
+		ref0, _ := edit.new_node(&ov, edit.val_base_ref(books[0]))
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(books[1]))
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref0, ref1})), nil)
 
-// A reorder moves each element with its attributes and the comment above it, and the white space between the places
-// stays. An element that holds text keeps its order.
-@(test)
-a_reorder_moves_the_elements :: proc(t: ^testing.T) {
-	out, err := edited("<r>\n  <!-- x -->\n  <x k=\"v\">t</x>\n  <y/>\n  <x>u</x>\n</r>\n", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.reorder(l, root(d), {2, 1, 0})
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<r>\n  <x>u</x>\n  <y/>\n  <!-- x -->\n  <x k=\"v\">t</x>\n</r>\n")
-	_, err = edited("<r>a<x>t</x>b<y/></r>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.reorder(l, root(d), {0, 3, 2, 1})
-	})
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Frozen)
-}
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><book id="a" lang="en-GB" class="new old"><title>A</title><note/></book><mag id="b"/><book id="c" lang="en"><title>C</title></book></lib>`)
+	}
 
-// A set of the first element of a repeated name is a region its path reads under `.First`, and a set of a later one is
-// read back whole. Both read back.
-@(test)
-a_set_through_the_first_of_a_name_is_a_region :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	context.allocator = context.temp_allocator
-	src := "<r><b>1</b><b>2</b></r>"
-	rows := []struct {
-		node: core.Node_Index,
-		fits: bool,
-		want: string,
-	}{{4, true, "<r><b>x</b><b>2</b></r>"}, {6, false, "<r><b>1</b><b>x</b></r>"}}
-	for row in rows {
-		doc, berr := xml.build(transmute([]u8)src, .Xml)
-		testkit.expect_nil(t, berr)
-		list := xml.edit_list_init(&doc, .Xml)
-		testkit.expect_nil(t, write.set_node(&list, row.node, "x"))
-		regions, known, fits := core.edited_regions(&list)
-		testing.expectf(t, known && fits == row.fits && (!fits || len(regions) == 1), "node %d: %d regions, known %v, fits %v", row.node, len(regions), known, fits)
-		out, _, err := compose.commit(&list)
-		testkit.expect_nil(t, err)
-		testing.expect_value(t, string(out), row.want)
+	// 2. Deleting the 1st `<book>` and editing an attribute on `<book id="c">` preserves `<mag>` and untargeted bytes.
+	{
+		src := `<lib><book id="a"/><mag id="b"/><book id="c" lang="en"><title>C</title></book></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		_, b0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		_, b1, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+
+		b0_h, _ := edit.handle_for_base(&ov, b0)
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(b1))
+		testing.expect_value(t, edit.set_fact(&ov, ref1, .Attribute, {"de"}, "lang"), nil)
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1})), nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><mag id="b"/><book id="c" lang="de"><title>C</title></book></lib>`)
+	}
+
+	// 3. Reversing `[book1, book0]` preserves all attributes on moved `Base_Ref` elements.
+	{
+		src := `<lib><book id="a" k="1">A</book><mag id="m"/><book id="c" lang="en"><title>C</title></book></lib>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+
+		lib_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "lib")
+		c, _ := tape.named(tape.Reader{doc = &doc}, lib_n, "book")
+		defer tape.destroy_children(&c)
+		_, b0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		_, b1, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+
+		b0_h, _ := edit.handle_for_base(&ov, b0)
+		ref1, _ := edit.new_node(&ov, edit.val_base_ref(b1))
+		ref0, _ := edit.new_node(&ov, edit.val_base_ref(b0))
+		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1, ref0})), nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<lib><book id="c" lang="en"><title>C</title></book><book id="a" k="1">A</book><mag id="m"/></lib>`)
+	}
+
+	// 4. Attribute update + delete on self-closing element and combined child + attribute + delete edits on object element.
+	{
+		src := "<r\n a = 'one'\n b=\"2\"/>\n"
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"3"}, "b"), nil)
+		testing.expect_value(t, edit.del_fact(&ov, rh, .Attribute, "a"), nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "<r\n b=\"3\"/>\n")
+	}
+	{
+		src := `<r k="v"><c/><d/></r>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		_, _ = edit.set_member(&ov, rh, "c", edit.val_string("C"))
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"w"}, "k"), nil)
+		testing.expect_value(t, edit.del_member(&ov, rh, "d"), nil)
+
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r k="w"><c>C</c></r>`)
 	}
 }

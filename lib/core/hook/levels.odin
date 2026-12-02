@@ -1,0 +1,141 @@
+package hook
+
+import "base:intrinsics"
+import "base:runtime"
+
+// Open-container stack management for walks that begin on a stack-allocated frame and spill to `w.allocator` when
+// nesting exceeds it. Walk type `W` must provide fields `stack` (level pointer), `depth`, `limit`, `room`, `owned`,
+// `allocator`, `ctx`, `hooks`, and `rooms`.
+
+// Returns how many additional open levels the hook can accept right now, capped at `room`.
+held_depth :: #force_inline proc "contextless" (h: ^$H, regs: ^Regs, room: u64) -> u64 {
+	when .Levels in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0) {
+		avail := u64(max(levels_held(h), 0))
+		return min(room, avail - min(avail, regs.c))
+	} else {
+		return room
+	}
+}
+
+// Doubles the level capacity of walk `w` and its hook (capped at `w.limit`), passing registers `hs` and byte offset
+// `at`. Ensures the hook holds at least `held + new_depth` levels: walks with a 1:1 level mapping pass `open - depth`,
+// while walks with extra non-hook levels (such as CBOR tags) pass `open`. Moves `w.stack` to `w.allocator` only once
+// `want` exceeds `w.room`. Returns 0 on success, `WALK_TOO_DEEP` at `w.limit`, or `WALK_NO_MEMORY` on OOM.
+@(cold)
+deepen :: #force_no_inline proc "contextless" (w: ^$W, hs: ^Regs, held: int, at: u64) -> u8 {
+	if w.depth >= w.limit {
+		return WALK_TOO_DEEP
+	}
+	want := w.limit if w.depth >= w.limit / 2 else 2 * w.depth + 1
+	if want > u64(max(int) - max(held, 0)) || !levels_need(w, held + int(want), hs, at) || want > w.room && !levels_room(w, want) {
+		return WALK_NO_MEMORY
+	}
+	w.depth = want
+	return 0
+}
+
+// Ensures `w.hooks` can hold at least `want` open levels at offset `at` and refreshes `w.rooms` in case growing the
+// level stack relocated a shared node buffer. Returns false on allocation failure.
+levels_need :: #force_inline proc "contextless" (w: ^$W, want: int, hs: ^Regs, at: u64) -> bool {
+	H :: intrinsics.type_elem_type(intrinsics.type_field_type(W, "hooks"))
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, PROTOCOL_FIELD), 0)
+	when .Levels in C {
+		if levels_held(w.hooks) < want && !levels_grow(w.hooks, want, hs, at) {
+			return false
+		}
+		when .Rooms in C {
+			w.rooms = rooms_end(w.hooks)
+		}
+	}
+	return true
+}
+
+// Snapshot of walk `W`'s level stack state saved across `levels_scope` / `levels_leave`.
+@(private = "file")
+Levels_Saved :: struct($Stack: typeid) {
+	stack:              Stack,
+	depth, limit, room: u64,
+	owned:              bool,
+}
+
+// Re-bases `w` onto the slice of its own stack starting at `skip` for an inner walk, returning the saved outer state
+// for `levels_leave`.
+levels_scope :: #force_inline proc "contextless" (w: ^$W, skip: u64) -> Levels_Saved(intrinsics.type_field_type(W, "stack")) {
+	saved := Levels_Saved(intrinsics.type_field_type(W, "stack")){w.stack, w.depth, w.limit, w.room, w.owned}
+	w.stack, w.depth, w.limit, w.room, w.owned = w.stack[skip:], w.depth - skip, w.limit - skip, w.room - skip, false
+	return saved
+}
+
+// Restores `w` to `saved` after an inner walk, freeing any heap stack grown since `levels_scope`.
+levels_leave :: #force_inline proc "contextless" (w: ^$W, saved: Levels_Saved($Stack)) {
+	if w.owned {
+		levels_free(w)
+	}
+	w.stack, w.depth, w.limit, w.room, w.owned = saved.stack, saved.depth, saved.limit, saved.room, saved.owned
+}
+
+// Allocates or resizes `w.stack` on `w.allocator` to hold `want` levels, returning false on overflow or OOM.
+@(cold)
+levels_room :: #force_no_inline proc "contextless" (w: ^$W, want: u64) -> bool {
+	Level :: type_of(w.stack[0])
+	if w.ctx == nil || want > u64(max(int) / size_of(Level)) {
+		return false
+	}
+	block := levels_block(w.stack, w.owned, int(w.room) * size_of(Level), int(want) * size_of(Level), align_of(Level), int(w.depth) * size_of(Level), w.allocator, w.ctx)
+	if block == nil {
+		return false
+	}
+	w.stack, w.owned, w.room = ([^]Level)(block), true, want
+	return true
+}
+
+// Frees `w`'s heap-allocated level stack back to `w.allocator`.
+@(cold)
+levels_free :: #force_no_inline proc "contextless" (w: ^$W) {
+	levels_release(w.stack, int(w.room) * size_of(type_of(w.stack[0])), w.allocator, w.ctx)
+}
+
+// Non-generic allocator helpers kept inlineable into cold `#force_no_inline` `levels_room`/`levels_free` to avoid
+// 8-argument call overhead. Resizes `old` when `owned`, otherwise allocates `size` bytes and copies `min(copy, size)`
+// bytes from the stack frame. Returns nil on error or nil allocator.
+@(private = "file")
+levels_block :: proc "contextless" (old: rawptr, owned: bool, old_size, size, align, copy: int, allocator: runtime.Allocator, ctx: ^runtime.Context) -> rawptr {
+	context = ctx^
+	block: []u8
+	err: runtime.Allocator_Error
+	if owned {
+		block, err = runtime.non_zero_mem_resize(old, old_size, size, align, allocator)
+	} else {
+		block, err = runtime.mem_alloc_non_zeroed(size, align, allocator)
+	}
+	if err != nil || block == nil {
+		return nil
+	}
+	if !owned {
+		intrinsics.mem_copy_non_overlapping(raw_data(block), old, min(copy, size))
+	}
+	return raw_data(block)
+}
+
+@(private = "file")
+levels_release :: proc "contextless" (stack: rawptr, size: int, allocator: runtime.Allocator, ctx: ^runtime.Context) {
+	context = ctx^
+	runtime.mem_free_with_size(stack, size, allocator)
+}
+
+// Stack guard page step: 16 KiB on macOS arm64, 4 KiB elsewhere.
+@(private = "file")
+STACK_PAGE :: 16 * 1024 when ODIN_OS == .Darwin && ODIN_ARCH == .arm64 else 4 * 1024
+
+// Touches stack pages top-down for `BYTES` below the stack pointer so small-stack threads hit the guard page cleanly
+// instead of jumping over it. No-op on WebAssembly, whose shadow stack traps directly at its base.
+@(no_sanitize_address)
+probe_stack :: #force_no_inline proc "contextless" ($BYTES: uintptr) {
+	#assert(BYTES % STACK_PAGE == 0)
+	when ODIN_ARCH != .wasm32 && ODIN_ARCH != .wasm64p32 {
+		sp := uintptr(intrinsics.stack_pointer())
+		for k := uintptr(STACK_PAGE); k <= BYTES; k += STACK_PAGE {
+			_ = intrinsics.volatile_load((^u8)(sp - k))
+		}
+	}
+}

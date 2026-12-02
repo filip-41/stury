@@ -1,142 +1,110 @@
-#+private
 package jq
 
-// jq 1.8.2's parser: bison's LALR driver running jq's own tables (grammar_tables.odin), so a program
-// parses, fails, and recovers from its errors as it does in jq, with jq's messages at jq's locations.
-// lex.odin is jq's lexer (src/lexer.l) and actions.odin the rule actions of jq's parser.y.
+// jq 1.8.2's parser: bison's LALR driver running jq's own tables (grammar_tables.odin).
 
+import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
-import "../core/kernel"
-import core_pkg "../core"
+import "stury:lib/base/kernel"
+import "stury:lib/query"
 
-// A span of the program, in bytes.
-Loc :: struct {
-	start, end: int,
-}
+@(private)
+Loc :: struct { start, end: int }
+
+Compile_Error_Kind :: enum u8 { Located, Unlocated, Raw }
 
 Compile_Error :: struct {
-	msg: string,
-	loc: Loc,
-	// The module it is in, by its path and text, "" for the program.
-	file, src: string,
+	msg, file, src: string,
+	loc:            Loc,
+	kind:           Compile_Error_Kind,
+	uncounted:      bool,
 }
 
-// A parsed program: its body, nil when it only defines functions. Those definitions, a chain of `Def` nodes ending in
-// nil, when it is only definitions. Its `module` directive's metadata, nil without one, and what it imports, each as
-// jq's linker and `modulemeta` see it: the directive's metadata with `as` (an import's name), `is_data` and `relpath`
-// set over it.
+@(private)
 Parsed :: struct {
-	body: ^Node,
-	defs: ^Node,
-	meta: core_pkg.Value,
-	deps: []core_pkg.Value,
+	body, defs: ^Node,
+	meta:       query.Value,
+	deps:       []query.Value,
 }
 
-// bison's YYMAXDEPTH: a parse this deep is "memory exhausted".
-@(private = "file")
-MAX_PARSE_DEPTH :: 10000
+@(private)
+Mode :: enum u8 { Paren, Bracket, Brace, Interp, Fact, String }
 
-// A tree nested deeper is "memory exhausted" too: past the longest operator chain jq 1.8.2 compiles, and within what
-// the recursive passes over the tree fit in a thread's stack.
-@(private = "file")
-MAX_NEST :: 2 * MAX_PARSE_DEPTH
+@(private)
+Computed_Step :: enum u8 { None, Fact, Attribute }
 
-// The lexer's start conditions, innermost last: inside (), [], {}, an interpolation, or a string.
-Mode :: enum u8 {
-	Paren,
-	Bracket,
-	Brace,
-	Interp,
-	String,
-	Fact, // the parentheses of `.@(name)`, which close as a bracket does
-}
-
-// The two spellings of a fact step with a computed name, `.@(name)` and `.&[name]`, found by where their bracket opens.
-Dynamic_Step :: enum u8 {
-	None,
-	Fact,
-	Attribute,
-}
-
-// A symbol's semantic value: what a token carries, or what a rule built.
+@(private)
 Sem :: struct {
 	node:    ^Node,
-	text:    string, // a name, a field, a format, a keyword, or an import path
-	value:   core_pkg.Value, // a number or a string's text
+	text:    string,
+	value:   query.Value,
 	fn:      ^Func,
 	pat:     ^Pattern,
-	nodes:   [dynamic]^Node, // a string's parts, a call's arguments, or an object's keys and values
-	names:   [dynamic]string, // parameters
-	pats:    [dynamic]^Pattern, // alternatives, or an array pattern's elements
+	nodes:   [dynamic]^Node,
+	names:   [dynamic]string,
+	pats:    [dynamic]^Pattern,
 	members: [dynamic]Pattern_Member,
 }
 
+@(private)
 Parser :: struct {
-	src:    string,
-	pos:    int,
-	modes:  [dynamic]Mode,
-	last:   Loc, // the span the lexer matched last, where the end of the program is reported
-	errors: [dynamic]Compile_Error,
-	prog:   Parsed,
-	computed: map[int]Dynamic_Step,
-	file:   string, // the module's path, "" for the program
-	ip:     Interp, // folds constants
+	src, file: string,
+	pos:       int,
+	modes:     [dynamic]Mode,
+	last:      Loc,
+	errors:    ^[dynamic]Compile_Error,
+	prog:      Parsed,
+	unit:      ^Unit,
+	max_depth: int,
+	computed:  map[int]Computed_Step,
 }
 
-// `src` as a program, or as the module at path `file`, and the errors jq reports for it (none if it
-// parsed). The nodes are allocated with the context allocator and live as long as it.
-parse :: proc(src: string, file := "") -> (Parsed, []Compile_Error) {
-	p := Parser{src = src, file = file}
+@(private)
+Unit :: struct {
+	arena:     mem.Dynamic_Arena,
+	allocator: runtime.Allocator,
+	heap:      query.Heap,
+	order:     [dynamic]^Node,
+}
+
+@(private)
+unit_init :: proc(u: ^Unit, allocator: runtime.Allocator) {
+	mem.dynamic_arena_init(&u.arena, allocator, allocator)
+	u.allocator = mem.dynamic_arena_allocator(&u.arena)
+	query.heap_init(&u.heap, u.allocator)
+	u.order = make([dynamic]^Node, 0, 64, u.allocator)
+}
+
+@(private)
+unit_destroy :: proc(u: ^Unit) {
+	mem.dynamic_arena_destroy(&u.arena)
+	u^ = {}
+}
+
+@(private)
+parse :: proc(u: ^Unit, src: string, errors: ^[dynamic]Compile_Error, max_depth: int, file := "") -> Parsed {
+	context.allocator = u.allocator
+	p := Parser{src = src, file = file, unit = u, errors = errors, max_depth = max_depth, prog = {meta = query.ABSENT}}
+	start := len(errors)
 	run(&p)
-	if len(p.errors) == 0 {
-		for n in ([]^Node{p.prog.defs, p.prog.body}) {
-			if at := past_depth(n, MAX_NEST); at != nil {
-				report(&p, at.loc, "memory exhausted")
-				break
-			}
-		}
-	}
-	for &e in p.errors {
+	for &e in errors[start:] {
 		e.file, e.src = file, src
 	}
-	return p.prog, p.errors[:]
+	return p.prog
 }
 
-// A node of `n` nested deeper than `room` levels, definitions' bodies counted, or nil. A chain of left-associative
-// operators or postfix steps parses in a few states but nests one level per step, and the passes over the tree recurse.
-@(private = "file")
-past_depth :: proc(n: ^Node, room: int) -> ^Node {
-	if n == nil || room == 0 {
-		return n
+locate :: proc(e: Compile_Error, allocator := context.allocator) -> string {
+	if e.kind != .Located {
+		return strings.clone(e.msg, allocator)
 	}
-	at: ^Node
-	if n.kind == .Def {
-		at = past_depth(n.fn.body, room - 1)
-	}
-	Nest :: struct {
-		room: int,
-		at:   ^^Node,
-	}
-	if at == nil {
-		any_child(n, Nest{room - 1, &at}, proc(sub: ^^Node, d: Nest) -> bool {
-			d.at^ = past_depth(sub^, d.room)
-			return d.at^ != nil
-		})
-	}
-	return at
-}
-
-// `e` as jq reports it (locfile_locate): the message, its line and column, the line, and carets under
-// the span (cut at the end of the line).
-locate :: proc(src: string, e: Compile_Error) -> string {
-	src := e.src if e.file != "" else src
-	start := e.loc.start
+	src := e.src
+	start := min(e.loc.start, len(src))
 	offset := strings.last_index_byte(src[:start], '\n') + 1
 	line_end := strings.index_byte(src[offset:], '\n')
 	line_end = len(src) if line_end < 0 else offset + line_end
 	end := min(e.loc.end, max(line_end, start + 1))
-	b := strings.builder_make()
+	b := strings.builder_make(allocator)
 	fmt.sbprintf(&b, "%s at %s, line %d, column %d:\n    %s\n    ", e.msg, e.file if e.file != "" else "<top-level>", kernel.count_byte(transmute([]u8)src[:start], '\n') + 1, start - offset + 1, src[offset:line_end])
 	carets := max(end - start, 0)
 	for _ in 0 ..< max(end - offset - carets, 0) {
@@ -148,8 +116,6 @@ locate :: proc(src: string, e: Compile_Error) -> string {
 	return strings.to_string(b)
 }
 
-// ---- The parser: bison's yyparse
-
 @(private = "file")
 run :: proc(p: ^Parser) {
 	states := make([dynamic]int, 0, 64)
@@ -160,12 +126,11 @@ run :: proc(p: ^Parser) {
 	append(&locs, Loc{})
 	tok: Sym
 	tok_sem: Sem
-	tok_loc: Loc // the last token read, which a syntax error is reported at
-	have := false // whether `tok` is the lookahead
-	recovering := 0 // bison's yyerrstatus: tokens to shift before another syntax error is reported
+	tok_loc: Loc
+	have, recovering := false, 0
 	for {
 		state := states[len(states) - 1]
-		if len(states) >= MAX_PARSE_DEPTH {
+		if len(states) >= p.max_depth {
 			report(p, tok_loc, "memory exhausted")
 			return
 		}
@@ -181,23 +146,19 @@ run :: proc(p: ^Parser) {
 			n += int(tok)
 			if n >= 0 && n <= LAST && int(CHECK[n]) == int(tok) {
 				if t := int(TABLE[n]); t > 0 {
-					recovering = max(recovering - 1, 0)
+					recovering, have = max(recovering - 1, 0), false
 					append(&states, t)
 					append(&sems, tok_sem)
 					append(&locs, tok_loc)
-					have = false
 					continue
-				} else {
-					rule = 0 if t == TABLE_NINF else -t
 				}
+				rule = 0 if TABLE[n] == TABLE_NINF else -int(TABLE[n])
 			}
 		}
 		if rule != 0 {
 			reduce(p, rule, &states, &sems, &locs)
 			continue
 		}
-		// A syntax error: report it unless just recovering from one, drop the lookahead if it already
-		// failed once, then pop states until one shifts `error`.
 		if recovering == 0 {
 			report(p, tok_loc, syntax_message(state, tok, have))
 		}
@@ -225,7 +186,6 @@ run :: proc(p: ^Parser) {
 	}
 }
 
-// The state `error` shifts to from `state`, or 0.
 @(private = "file")
 error_target :: proc(state: int) -> int {
 	n := int(PACT[state])
@@ -233,21 +193,16 @@ error_target :: proc(state: int) -> int {
 		return 0
 	}
 	n += int(Sym.Error)
-	if n < 0 || n > LAST || int(CHECK[n]) != int(Sym.Error) {
-		return 0
-	}
-	return max(int(TABLE[n]), 0)
+	return max(int(TABLE[n]), 0) if n >= 0 && n <= LAST && int(CHECK[n]) == int(Sym.Error) else 0
 }
 
-// bison's verbose message: the unexpected token, and what `state` expects if that is four tokens or fewer.
 @(private = "file")
 syntax_message :: proc(state: int, tok: Sym, have: bool) -> string {
 	if !have {
 		return "syntax error"
 	}
 	expected: [4]Sym
-	count := 0
-	listed := true
+	count, listed := 0, true
 	if n := int(PACT[state]); n != PACT_NINF {
 		for x in max(0, -n) ..< min(LAST - n + 1, NTOKENS) {
 			if int(CHECK[x + n]) == x && x != int(Sym.Error) && int(TABLE[x + n]) != TABLE_NINF {
@@ -270,24 +225,31 @@ syntax_message :: proc(state: int, tok: Sym, have: bool) -> string {
 	return strings.to_string(b)
 }
 
+@(private)
+frozen :: proc(p: ^Parser, v: query.Value, at: Loc) -> query.Value {
+	out, st := query.freeze(&p.unit.heap, v)
+	if st != .Ok {
+		report(p, at, "out of memory")
+	}
+	return out
+}
+
+@(private)
 report :: proc(p: ^Parser, loc: Loc, msg: string) {
-	append(&p.errors, Compile_Error{msg = msg, loc = loc})
+	append(p.errors, Compile_Error{msg = msg, loc = loc})
 }
 
 @(private = "file")
 reduce :: proc(p: ^Parser, rule: int, states: ^[dynamic]int, sems: ^[dynamic]Sem, locs: ^[dynamic]Loc) {
-	n := int(RULE_LEN[rule])
-	top := len(states) - 1
+	n, top := int(RULE_LEN[rule]), len(states) - 1
 	at := Loc{locs[top - n + 1].start, locs[top].end} if n > 0 else Loc{locs[top].end, locs[top].end}
 	r := act(p, rule, sems^[top - n:], locs^[top - n:], at)
 	resize(states, len(states) - n)
 	resize(sems, len(sems) - n)
 	resize(locs, len(locs) - n)
-	lhs := int(RULE_LHS[rule])
-	s := states[len(states) - 1]
+	lhs, s := int(RULE_LHS[rule]), states[len(states) - 1]
 	i := int(PGOTO[lhs]) + s
 	append(states, int(TABLE[i]) if i >= 0 && i <= LAST && int(CHECK[i]) == s else int(DEFGOTO[lhs]))
 	append(sems, r)
 	append(locs, at)
 }
-

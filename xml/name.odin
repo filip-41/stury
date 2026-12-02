@@ -1,7 +1,7 @@
 package xml
 
 import "base:intrinsics"
-import spell "../core/spell"
+import "stury:lib/base/spell"
 
 // XML 1.0 Fifth Edition names. A byte below 0x80 is classed by `NAME_BYTE`, and a character past it by the ranges of
 // `name_start_rune` and `name_rune`.

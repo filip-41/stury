@@ -1,29 +1,61 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-02)
+
+### Library & Architecture
+
+- Unified tape representation (`stury:lib/core/tape`): every format builds one concrete, non-generic `Document`,
+  sharing uniform readers, demand-driven partial scans (`find` and `scan`), sparse format-preserving edit overlays
+  (`stury:lib/ops/edit`), structural and fact diffs (`stury:lib/ops/diff`), CSS selection (`stury:lib/ops/css`), and
+  streaming typed `unmarshal`/`marshal` (`stury:lib/ops/typed`).
+- Unified `stury:stury` facade and `stury:engine` format registry for dynamic dispatch across formats, path and content
+  auto-detection, and streaming cross-format conversion (`stury.format`, `stury.write`, `stury.commit`). Direct format
+  packages (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`,
+  `stury:msgpack`) remain individually dead-strippable.
+- New `stury:msgpack` package for MessagePack (`msgpack` and `msgpack:compact`), with concatenated record streams,
+  demand-driven scans, typed `unmarshal`/`marshal`, streaming schema checks, and byte-preserving edits.
+- New query packages `stury:jq`, `stury:jsonpath` (RFC 9535 JSONPath with normalized paths and filter expressions), and
+  the shared planner and evaluator in `stury:lib/query`.
+- New `stury:lib/schema/ddl` compiler (`stury.schema_compile_ddl`) turning SQL `CREATE TABLE` definitions into compiled
+  schema plans, alongside `stury:lib/schema/{rules,check,model,schema}`.
+- New `stury:render` package for aligned plain-text tables and GitHub-Flavored Markdown tables.
+- Zero-global-state C99/C11/C++11 ABI (`capi/stury.h`, `libstury`): caller-owned arenas, resource budgets, multi-format
+  validation, build, write, conversion, JSON Schema checks, RFC 6901 overlay edits, and callback-based jq and JSONPath
+  evaluation, verified from C, C++, Python `ctypes`, and Clang ASan.
+- Freestanding `wasm32` (SIMD128 and tail-call) support across core, format, query, and schema packages, with zero
+  global mutable state, zero `core:os`, zero `core:mem/virtual`, and zero `context.temp_allocator`.
+- Uniform resource budgets (`tape.Budget`: depth, nodes, memory, steps, and entity/alias expansion) enforced across
+  walks, builds, queries, and schema checks.
+- Package reorganization: core primitives move under `stury:lib/base/{kernel,spell,regex}`,
+  `stury:lib/core/{tape,hook}`, `stury:lib/ops/{build,write,edit,diff,css,typed}`, `stury:lib/query`, and
+  `stury:lib/schema/{rules,check,model,schema,ddl}`.
 
 ### Command line
 
-- A directory argument is walked: its files of a format's extension, in the byte order of their paths, by a filter run,
-  `check`, `fmt`, `edit` and `schema infer`. `-g GLOB` picks the files a walk reads, and inside a git work tree a
-  walk skips what git ignores unless `--no-ignore`. `--files-from FILE` reads a list of files.
-- `fmt` and `edit` over more than one file under `--check` or `--in-place` end with how many files would change or
-  changed.
-- Without `--from` each file reads in the format its extension names, where files of two formats were a usage error.
-- A filter run, `check`, `fmt` and `edit` answer many files on the pool's threads, with the output, messages and exit status of one
-  thread.
-- `--each` runs the filter on each file on its own, each output line labelled with the file's name, and exits with
-  the worst file's status. A failing run over a directory without it says that `--each` exists.
+- MessagePack support (`--from msgpack`, `--to msgpack`, `--to msgpack:compact`, `.msgpack` and `.mpk` auto-detection)
+  and plain delimited DSV (`--from plain`, `.dsv`).
+- RFC 9535 JSONPath queries via `--jsonpath` (alias `--path`).
+- Multi-source joins via `--with NAME=[FORMAT:]PATH`, RFC 6901 redaction via `--redact /ptr`, source-location and
+  normalized-path provenance via `--where`, and deterministic query plan pinning via `--plan-out` and `--plan-file`.
+- Tabular rendering via `--to table` and `--to markdown` (alias `--to md`).
+- Schema and diff additions: `check --report lines|basic|problem` (RFC 9457 Problem Details), `schema check`,
+  `schema diff` (implies `--schema`), `schema odin` (alias `schema gen`), and `diff --shape`, `--patch` (RFC 6902),
+  `--json`, `--facts`, `--key`, `--set`, and `--position`.
+- Overlay-backed `edit` adds `--reflow` alongside `--diff`, `--check`, and `--in-place`, and supports XML and HTML
+  element reordering, YAML anchored node edits when aliases are updated or removed, and multi-section TOML removals.
+- Additional format and safety controls: `--xml-arrays auto|always|schema`, `--yaml-schema core|json|failsafe`,
+  `--merge-keys`, `--alias-limit`, `--max-memory`, `--max-steps`, `--max-nodes`, `--expansion-limit`, `--skip-bad`,
+  `--quarantine`, `--each`, and `--no-filename`.
+- Breaking changes (pre-1.0): `--attributes` is removed in favor of `.&NAME` attribute facts; `--from toml` and `.toml`
+  default to TOML 1.1 (use `toml:1.0` / `toml1.0` for TOML 1.0).
 
-### Edits
+### Performance
 
-- XML and HTML edits move elements for a change of member order (`.r |= {c, a}`, `.r.b |= reverse`), where they were
-  refused. An element that holds text still keeps its order.
-- A YAML anchored node whose aliases the edit removes or replaces takes edits (`del(.base, .use)`). Under
-  `--merge-keys` only a document that holds a `<<` key refuses edits, not one with `<<` in a string or a comment.
-- TOML removals of several sections that end the file (`del(.t, .u)`, `.p |= .[:1]` on an array of tables) are made,
-  where they were refused as conflicting edits.
-
+- Faster single-pass JSON DOM builds, streaming JSON Schema validation (verdict and all-errors), model load and dump,
+  typed `unmarshal`/`marshal`, and byte-preserving edits across JSON, DSV, TOML, YAML, XML, HTML, CBOR, and
+  MessagePack.
+- Parallel multi-threaded execution for DSV, NDJSON, JSONC, XML, and CBOR/MessagePack pipelines, and 1.7 ms `--version`
+  cold startup.
 
 ## 0.2.1 (2026-11-18)
 

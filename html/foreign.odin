@@ -15,13 +15,13 @@ Attribute_Namespace :: enum u8 {
 
 @(private)
 Foreign_Kind :: enum u8 {
-	Svg_Element, // an SVG element name the standard writes in mixed case
-	Svg_Attribute, // an SVG attribute name the standard writes in mixed case
-	Math_Attribute, // a MathML attribute name the standard writes in mixed case
-	Foreign_Attribute, // an attribute of SVG and MathML elements in the XLink, XML or XMLNS namespace
-	Math_Text, // a MathML text integration point
-	Math_Annotation, // `annotation-xml`, an HTML integration point when its `encoding` is HTML
-	Svg_Integration, // an SVG HTML integration point
+	Svg_Element,
+	Svg_Attribute,
+	Math_Attribute,
+	Foreign_Attribute,
+	Math_Text,
+	Math_Annotation,
+	Svg_Integration,
 }
 
 // A name foreign content adjusts or treats by name: `key` its ASCII lowercase, `name` the local name it reads as, and
@@ -45,7 +45,6 @@ BOUNDARY :: Node_Flags{.Integration, .Text_Integration, .Annotation}
 @(private)
 name_key :: #force_inline proc "contextless" (p: [^]u8, n: u32) -> u64 #no_bounds_check {
 	w: u64
-	// The caller holds `n` bytes at `p`.
 	for i in 0 ..< min(n, 8) {
 		w |= u64(p[i] | 0x20) << (8 * i)
 	}
@@ -60,7 +59,6 @@ foreign_of :: proc "contextless" (p: [^]u8, n: u32) -> int #no_bounds_check {
 	}
 	h := (name_key(p, n) * FOREIGN_MUL) >> (64 - FOREIGN_BITS)
 	for {
-		// A slot is below 1 << FOREIGN_BITS and holds an index of FOREIGN_NAMES.
 		i := int(FOREIGN_SLOTS[h])
 		if i == 0 {
 			return 0
@@ -82,8 +80,7 @@ foreign_name :: proc "contextless" (src: []u8, s: Span) -> ^Foreign_Name {
 	return &FOREIGN_NAMES[foreign_of(raw_data(src)[s.lo:], s.n)]
 }
 
-// The flags of an element of namespace `ns` named by FOREIGN_NAMES entry `f`. An `annotation-xml` element is an HTML
-// integration point when `html` says its `encoding` names HTML.
+// The flags of an element of namespace `ns` named by FOREIGN_NAMES entry `f`.
 @(private)
 foreign_flags :: proc "contextless" (f: ^Foreign_Name, ns: Namespace, html: bool) -> (flags: Node_Flags) {
 	switch ns {
@@ -118,8 +115,7 @@ in_foreign_content :: #force_inline proc(t: ^Html_Tree) -> bool {
 	return len(t.stack) > 0 && adjusted_current(t).ns != .Html
 }
 
-// Whether the tree construction dispatcher reads `tok` by the rules of foreign content rather than the insertion mode,
-// once the adjusted current node is outside the HTML namespace.
+// Whether the tree construction dispatcher reads `tok` by the rules of foreign content rather than the insertion mode.
 @(private)
 foreign_token :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	n := adjusted_current(t)
@@ -143,10 +139,10 @@ foreign_token :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 
 // Inserts a foreign element of namespace `ns` for start tag `tok` and pushes it.
 @(private)
-insert_foreign :: proc(t: ^Html_Tree, tok: ^Html_Token, ns: Namespace) {
+insert_foreign :: proc(t: ^Html_Tree, tok: ^Html_Token, ns: Namespace) -> bool {
 	n := element_for(t, tok, t.tag, ns)
 	if t.oom {
-		return
+		return false
 	}
 	f := foreign_name(t.src, tok.name)
 	html := false
@@ -157,17 +153,18 @@ insert_foreign :: proc(t: ^Html_Tree, tok: ^Html_Token, ns: Namespace) {
 		}
 	}
 	tree_node(t, n).flags += foreign_flags(f, ns, html)
-	insert_node(t, n)
+	if !insert_node(t, n) {
+		return false
+	}
 	t.foreign_open += 1
+	return true
 }
 
-// The rules for parsing tokens in foreign content. Returns whether the token is to be read again in the insertion
-// mode, as a tag that breaks out of foreign content is.
+// The rules for parsing tokens in foreign content.
 @(private)
 foreign_rules :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
-	switch tok.kind {
+	#partial switch tok.kind {
 	case .Text:
-		// Foreign content keeps U+0000 as U+FFFD, in text and in a CDATA section.
 		s := tok.data
 		if s.mode == .Text {
 			s.mode = .Rcdata
@@ -186,8 +183,7 @@ foreign_rules :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 			pop_to_html(t)
 			return true
 		}
-		insert_foreign(t, tok, adjusted_current(t).ns)
-		if .Self_Closing in tok.flags {
+		if insert_foreign(t, tok, adjusted_current(t).ns) && .Self_Closing in tok.flags {
 			pop_current(t)
 			acknowledge(t)
 		}
@@ -226,8 +222,7 @@ pop_to_html :: proc(t: ^Html_Tree) {
 	}
 }
 
-// An end tag in foreign content closes the nearest open element of its name, ASCII case folded, that no HTML element
-// stands above. Returns whether the token is to be read in the insertion mode, at the first HTML element.
+// An end tag in foreign content closes the nearest open element of its name, ASCII case folded.
 @(private)
 foreign_end_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 	i := len(t.stack) - 1
@@ -250,5 +245,5 @@ foreign_end_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 // Whether element `n`'s name is tag `tok`'s, ASCII case folded.
 @(private)
 same_name :: #force_inline proc(t: ^Html_Tree, n: ^Tree_Node, tok: ^Html_Token) -> bool {
-	return n.tag == t.tag && (t.tag != .Other || names_equal(raw_data(t.src), n.name, tok.name))
+	return n.tag == t.tag && (t.tag != .Other || names_equal_tree(t, node_name(n), tok.name))
 }

@@ -1,81 +1,280 @@
 package cbor
 
-// The typed plans of CBOR: a member's key is its text string head and its name, which a plan stores whole.
+import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
-import "base:runtime"
-import core "../core"
-import typed "../core/typed"
-import write "../core/write"
-
-// How a typed write writes a struct: `.Map` as a map of its members by name, `.Array` as an array of its members in
-// their order, with no keys. An array is for data the same program reads back, since a member added in the middle moves
-// the ones after it. A member a model's write leaves out is null in an array, and `omitempty` leaves no member out of
-// one.
-Struct_Form :: enum u8 {
-	Map,
-	Array,
-}
-
-// Returns the typed reads of `spec`, which `plan_make` takes to read a plan made from a type. Every spec shares them,
-// since a plan's handle holds its spec.
-reads :: proc "contextless" ($S: Spec) -> ^typed.Format_Reads {
-	return &READS
-}
-
-// Returns the checks of `spec` read and written with `opts`, which `model.compile` and `schema.bind` take: the reads
-// of a plan made from a model or a description, and the handle its plans read by.
-checks :: proc "contextless" ($S: Spec, opts := Options{}) -> typed.Format_Checks {
-	return {&CHECKS, bound_as(S, opts)}
-}
-
-// Builds the plan of `T` for CBOR of `spec` read and written with `opts`, as `typed.plan_make` does. The plan reads only
-// with `reads`, and with none it reads through `unmarshal`.
-plan_make :: proc(T: typeid, spec := Spec.Cbor, opts := Options{}, plan := typed.Plan_Options{}, reads: ^typed.Format_Reads = nil, allocator := context.allocator) -> (typed.Plan, core.Error) {
-	made, refusal := plan_bound(T, spec, opts, plan, reads, allocator)
-	return made, core.error_of(refusal)
-}
+// Parallel work-partition planning over CBOR headers (`plan_parts`) for multi-threaded `validate`, `build`, and `unmarshal`.
 
 @(private)
-plan_bound :: proc(T: typeid, spec: Spec, opts: Options, plan: typed.Plan_Options, reads: ^typed.Format_Reads, allocator: runtime.Allocator) -> (typed.Plan, core.Typed_Refusal) {
-	made, refusal := typed.plan_build(T, plan_handle(spec, opts), plan, allocator)
-	plan_bind(&made, reads)
-	return made, refusal
+SEAM_LEVELS :: WALK_LEVELS - 1
+
+@(private)
+Part_Plan :: build.Binary_Plan
+
+@(private)
+Pass_End :: build.Binary_Pass_End
+
+@(private)
+Pass :: struct($S: Spec, $RELATIVE: bool) {
+	i, d, top: u64,
+	c:         int,
+	stack:     [SEAM_LEVELS]Level(S),
+	counts:    [int(RELATIVE)]build.Part,
+	runs:      [int(RELATIVE) * (SEAM_LEVELS + 1)]u64,
+	breaks:    [int(RELATIVE)]int,
+	// In a spec that orders keys, the spans of the last two items completed in the virtual level since its last break.
+	tail:      [int(RELATIVE && S >= .Deterministic)][2][2]u64,
 }
 
-// The handle a plan holds: the plan's readers, which carry no `close_end` and no services, its spec and the option bytes.
-@(private)
-plan_handle :: proc "contextless" (spec: Spec, opts: Options) -> core.As {
-	return as_of(&PLAN_READERS, spec, opts)
-}
+#assert(size_of(Pass(.Length_First, false)) <= 32 * 1024)
 
-// Gives a plan CBOR's writer, the check of a `Raw` member's bytes and the token writer, and the reads `reads` holds.
 @(private)
-plan_bind :: proc(p: ^typed.Plan, reads: ^typed.Format_Reads) {
-	p.marshal, p.raw, p.tokens = marshal_text, raw_check, &TOKENS
-	p.value_text = write.value_text
-	typed.plan_reads(p, reads)
-}
+VIRTUAL :: FLAG_INDEF | INDEF_COUNT
 
-// The handle's `plans`.
 @(private)
-plan_as :: proc(T: typeid, as: core.As, opts: typed.Plan_Options, allocator: runtime.Allocator) -> (typed.Plan, core.Typed_Refusal) {
-	p, err := typed.plan_build(T, as, opts, allocator)
-	p.marshal, p.raw, p.value_text = marshal_text, raw_check, write.value_text
-	return p, err
-}
-
-// A plan's check of a `Raw` member's bytes: exactly one item of the plan's spec, nested no deeper than the view says.
-@(private)
-raw_check :: proc(v: ^core.Token_View, src: []u8, _: runtime.Allocator) -> core.Document_Error {
-	if f, bad := validate_text(src, handle_rules(v.as)).?; bad {
-		return {kind = .Bad_Value, inner = f}
+pass_start :: proc "contextless" (st: ^Pass($S, $RELATIVE), i: u64) {
+	st.i, st.d, st.c = i, 0, 0
+	when RELATIVE {
+		st.top = VIRTUAL
+		st.counts[0] = {}
+		st.breaks[0] = 0
+		when S >= .Deterministic {
+			st.tail[0] = {}
+		}
+	} else {
+		st.top = 0
 	}
-	return {}
 }
 
-// The readers' `key_bytes`: the text string head of `name` and its bytes.
 @(private)
-key_bytes :: proc(name: string, buf: []u8) -> []u8 {
-	n := write.put_head(raw_data(buf), u64(len(name)), TREE, .Text)
-	return buf[:n + copy(buf[n:], name)]
+plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), stop: u64, plan: ^Part_Plan) -> Pass_End #no_bounds_check {
+	STRICT :: S != .Cbor
+	n := u64(len(src))
+	i, d, top, c := st.i, st.d, st.top, st.c
+	defer st.i, st.d, st.top, st.c = i, d, top, c
+	stack := &st.stack
+	part: ^build.Part
+	when RELATIVE {
+		part = &st.counts[0]
+	} else {
+		scratch_part: build.Part
+		part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
+		cut := build.binary_seam_cut(plan, n)
+	}
+	for i < stop {
+		when !RELATIVE {
+			if i >= cut && d > 0 && top & FLAG_TAG == 0 && top & (FLAG_OBJECT | 1) != FLAG_OBJECT | 1 && src[i] != 0xff {
+				part.to = int(i)
+				if !build.binary_plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, FLAG_TAG) {
+					return .Failed
+				}
+				part = &plan.parts[len(plan.parts) - 1]
+				cut = build.binary_seam_cut(plan, n)
+			}
+		}
+		when S >= .Deterministic {
+			start := i
+		}
+		b := src[i]
+		ai := b & 31
+		key_due := key_is_due(top)
+		if key_due && b - 0x80 < 0x7f {
+			return .Ended
+		}
+		switch Class(u8(CLASS[b]) & 15) {
+		case .Int:
+			_, hl, read := read_head(src, i, ai)
+			if !read {
+				return .Ended
+			}
+			i += hl
+			part.nodes += 1
+		case .Bytes, .Text:
+			arg, hl, read := read_head(src, i, ai)
+			if !read || arg > n - i - hl {
+				return .Ended
+			}
+			i += hl + arg
+			part.nodes += 1
+		case .Array, .Map, .Indefinite_Container:
+			if d == SEAM_LEVELS {
+				return .Failed
+			}
+			pair := u64(b >> 5) & 1
+			frame := indefinite_frame(pair)
+			waits := true
+			if ai == 31 {
+				i += 1
+			} else {
+				arg, hl, read := read_head(src, i, ai)
+				if !read || arg > (n - i - hl) >> pair {
+					return .Ended
+				}
+				i += hl
+				frame = frame_of(arg, pair)
+				waits = arg != 0
+			}
+			part.nodes += 1
+			c += 1
+			part.levels = max(part.levels, c)
+			stack[d] = {frame = top}
+			d += 1
+			top = frame
+			if waits {
+				continue
+			}
+		case .False, .True, .Null, .Simple:
+			i += 1
+			part.nodes += 1
+		case .Simple_8:
+			if i + 2 > n {
+				return .Ended
+			}
+			i += 2
+			part.nodes += 1
+		case .Float:
+			if i + 1 + u64(1) << (ai - 24) > n {
+				return .Ended
+			}
+			i += 1 + u64(1) << (ai - 24)
+			part.nodes += 1
+		case .Tag:
+			tag, hl, read := read_head(src, i, ai)
+			if !read || i + hl >= n {
+				return .Ended
+			}
+			i += hl
+			part.comments += 1
+			if tag >= 2 && tag <= 5 {
+				r := folded(src, i, tag, STRICT)
+				if r.fault != 0 {
+					return .Ended
+				}
+				i = r.end
+				part.nodes += 1
+				break
+			}
+			if d == SEAM_LEVELS {
+				return .Failed
+			}
+			stack[d] = {frame = top}
+			d += 1
+			top = FLAG_TAG | 1
+			continue
+		case .Indefinite_String:
+			for i += 1; i >= n || src[i] != 0xff; {
+				if i >= n {
+					return .Ended
+				}
+				arg, hl, read := read_head(src, i, src[i] & 31)
+				if src[i] >> 5 != b >> 5 || src[i] & 31 > 27 || !read || arg > n - i - hl {
+					return .Ended
+				}
+				i += hl + arg
+			}
+			i += 1
+			part.nodes += 1
+		case .Break:
+			when RELATIVE {
+				if d == 0 {
+					k := st.breaks[0]
+					if k == len(st.runs) {
+						return .Ended
+					}
+					st.runs[k] = INDEF_COUNT - (top & COUNT_MASK)
+					st.breaks[0] += 1
+					when S >= .Deterministic {
+						st.tail[0] = {}
+					}
+					top = VIRTUAL
+					i += 1
+					continue
+				}
+			}
+			if break_refused(top) {
+				return .Ended
+			}
+			i += 1
+			top = top & ~COUNT_MASK | 1
+		case .Reserved:
+			return .Ended
+		}
+		when S >= .Deterministic {
+			if key_due && !keys_ordered(src, &stack[d - 1].prev[0], start, i, S) {
+				return .Ended
+			}
+		}
+		when RELATIVE && S >= .Deterministic {
+			scalar := d == 0
+		}
+		for d > 0 {
+			top -= 1
+			if top & COUNT_MASK != 0 {
+				break
+			}
+			c -= int(top & FLAG_TAG == 0)
+			d -= 1
+			top = stack[d].frame
+		}
+		if d == 0 {
+			when RELATIVE {
+				top -= 1
+				when S >= .Deterministic {
+					st.tail[0][0] = st.tail[0][1]
+					st.tail[0][1] = {start, i} if scalar else {}
+				}
+			} else {
+				return .Ended
+			}
+		}
+	}
+	return .Stopped
+}
+
+@(private)
+plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
+	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
+	breaks := sm.breaks[0]
+	for k in 0 ..= breaks {
+		got := build.binary_pass_complete(st, sm.runs[k] if k < breaks else INDEF_COUNT - (virtual & COUNT_MASK), COUNT_MASK, FLAG_TAG)
+		if got.closed {
+			return true
+		}
+		if k < breaks {
+			if break_refused(st.top) {
+				return true
+			}
+			st.top = st.top & ~COUNT_MASK | 1
+			if build.binary_pass_complete(st, 1, COUNT_MASK, FLAG_TAG).closed {
+				return true
+			}
+		} else {
+			when S >= .Deterministic {
+				if st.d > 0 && st.top & FLAG_OBJECT != 0 {
+					for j := got.items; j > 0 && j + 2 > got.items; j -= 1 {
+						at := j + u64(got.child)
+						span := sm.tail[0][1 - (got.items - j)]
+						if (got.wait0 - (at - 1)) & 1 == 0 {
+							if span != {} {
+								st.stack[st.d - 1].prev[0] = span
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+plan_parts :: proc(src: []u8, $S: Spec, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
+	start_rel :: proc "contextless" (st: ^Pass(S, true), i: u64) { pass_start(st, i) }
+	start_abs :: proc "contextless" (st: ^Pass(S, false), i: u64) { pass_start(st, i) }
+	run_rel :: proc(src: []u8, st: ^Pass(S, true), stop: u64) -> Pass_End { return plan_run(src, S, true, st, stop, nil) }
+	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, S, false, st, stop, plan) }
+	is_container :: proc "contextless" (b: u8) -> bool { return b >> 5 | 1 == 5 }
+	carry :: proc(st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool { return plan_carry(S, st, sm) }
+	return build.binary_plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container, start_rel, start_abs, run_rel, run_abs, carry)
 }

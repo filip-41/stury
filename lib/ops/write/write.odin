@@ -1,0 +1,439 @@
+package write
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:io"
+import "stury:lib/core/tape"
+
+// Shared writer primitives: `Out` buffered/sink output, `Tree` document walk, scalar text/number/base64 spelling,
+// and streaming `Sequence` / `Token_Tape` helpers. Formats provide layout and scalar spelling over these.
+
+Options :: struct {
+	header:      []string,          // delimited column order (nil = first row's keys); invalid with `grow_header` or duplicate names
+	node:        tape.Node_Index,   // root value node to write; key nodes are `Bad_Option{"node"}`
+	format:      tape.Format_Options, // format-specific options (`Dsv_Options` or `Yaml_Options`); foreign family is `Bad_Option{"format"}`
+	indent:      u8,                // spaces per level (0 with `!tab` = compact); `tab` wins over `indent` except in YAML
+	tab:         bool,              // indent with tabs instead of `indent` spaces
+	sort_keys:   bool,              // sort object members (and table columns) by decoded key bytes
+	ascii:       bool,              // escape non-ASCII code points in JSON, YAML, XML, and HTML
+	framing:     Record_Framing,    // record framing for root values (`.Lines` = NDJSON, `.Seq` = RFC 7464)
+	grow_header: bool,              // buffer streaming delimited rows to emit the union of all keys as header at end
+}
+
+when size_of(int) == 8 {
+	#assert(size_of(Options) == 32)
+}
+
+Record_Framing :: enum u8 {
+	None,
+	Lines,
+	Seq,
+}
+
+Refusal :: enum u8 {
+	No_Spelling, // target cannot represent the value (non-finite in JSON, container key, wide number without decimal, unspellable cell)
+	Not_A_Table, // delimited target requires an array of scalar-valued object or array rows
+	Row_Keys,    // streaming row keys differ from header, or headerless array row width mismatches
+	Partial,     // container kept partially by path scan or truncated by cut input
+	Malformed,   // out-of-order token or nesting past `max_depth`; `Refused.node` is the token index
+}
+
+Refused :: struct {
+	node: tape.Node_Index,
+	why:  Refusal,
+}
+
+// Write error; on sink failure (`io.Error`) a prefix may already be written.
+Error :: union {
+	Refused,
+	runtime.Allocator_Error,
+	io.Error,
+	tape.Bad_Option,
+}
+
+// Maps a `tape.Error` from `typed.marshal*` into `Error`; unexpected read/budget variants become `Refused{0, .Malformed}`.
+@(require_results)
+typed_error :: proc "contextless" (err: tape.Error) -> Error {
+	switch e in err {
+	case nil:
+		return nil
+	case runtime.Allocator_Error:
+		return e
+	case tape.Bad_Option:
+		return e
+	case tape.Fault, tape.Exceeded, tape.Piece_Gap:
+		return Refused{0, .Malformed}
+	}
+	return nil
+}
+
+@(require_results)
+compact :: #force_inline proc "contextless" (opts: Options) -> bool {
+	return opts.indent == 0 && !opts.tab
+}
+
+// Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
+@(private, require_results)
+size_hint :: proc "contextless" (doc: ^tape.Document, opts: Options) -> int {
+	if len(doc.nodes) == 0 || u64(opts.node) >= u64(len(doc.nodes)) {
+		return 0
+	}
+	src := u64(len(doc.src))
+	nodes := u64(len(doc.nodes))
+	if opts.node != tape.ROOT {
+		t := doc.nodes[opts.node]
+		nodes = u64(tape.node_after(doc, opts.node) - opts.node)
+		if t.kind < .Array {
+			src = u64(t.n)
+		} else {
+			last := doc.nodes[opts.node + tape.Node_Index(nodes) - 1]
+			tail := u64(last.n) if last.kind < .Array else 0
+			if .Held not_in doc.flags && last.lo >= t.lo && last.lo + tail <= u64(len(doc.src)) {
+				src = last.lo + tail - t.lo
+			} else {
+				src = min(src, nodes * 16)
+			}
+		}
+	}
+	est := src + ROOM_MAX
+	if !compact(opts) {
+		unit := u64(1) if opts.tab else min(u64(opts.indent), 8)
+		est += nodes * (3 + 8 * unit)
+	}
+	return int(min(est, u64(max(int) / 2)))
+}
+
+// Maximum bytes a single `room` call may reserve; larger writes go through `put`.
+ROOM_MAX :: 4096
+
+// Buffer size flushed to `Out.sink` on refill.
+SINK_BYTES :: 64 * 1024
+
+#assert(ROOM_MAX > 0 && SINK_BYTES >= ROOM_MAX)
+
+// Buffered or sink output. Must be started with `out_start` and not copied afterward.
+// After an error, `room` normally returns `buf` as scratch so writers only check `err` at safe stopping points;
+// if a short-returning resize loses the buffer (`buf == nil && size == 0`), `put`/`put_byte`/`line_indent` become no-ops.
+Out :: struct {
+	buf:       [^]u8,
+	size:      int,
+	cursor:    int,
+	sink:      io.Writer, // nil procedure selects buffer mode
+	allocator: runtime.Allocator,
+	err:       Error,     // first failure, sticky
+}
+
+when size_of(int) == 8 {
+	#assert(size_of(Out) == 80)
+}
+
+@(private)
+Write_Out :: #type proc(out: ^Out, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator) -> (tape.Facts, Error)
+
+// Runs `write_out` into a newly allocated buffer owned by the caller; returns `(nil, {}, err)` on failure.
+// Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic arrays for non-markup targets.
+@(require_results)
+to_buffer :: proc(doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	return run_out_grouped({}, doc, spec, opts, allocator, write_out)
+}
+
+// Runs `write_out` into `sink` via a `SINK_BYTES` buffer. Nil sink returns `Bad_Option{"sink"}`.
+// Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic arrays for non-markup targets.
+@(require_results)
+to_sink :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (dropped: tape.Facts, err: Error) {
+	if sink.procedure == nil {
+		return {}, tape.Bad_Option{"sink"}
+	}
+	_, dropped, err = run_out_grouped(sink, doc, spec, opts, allocator, write_out)
+	return
+}
+
+// Like `to_buffer`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+@(require_results)
+to_buffer_raw :: proc(doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	return run_out({}, doc, spec, opts, allocator, write_out)
+}
+
+// Like `to_sink`, without grouping `.Group` documents — for markup targets (XML, HTML) that preserve sibling order natively.
+@(require_results)
+to_sink_raw :: proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (dropped: tape.Facts, err: Error) {
+	if sink.procedure == nil {
+		return {}, tape.Bad_Option{"sink"}
+	}
+	_, dropped, err = run_out(sink, doc, spec, opts, allocator, write_out)
+	return
+}
+
+@(private = "file", require_results)
+run_out :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	out: Out
+	hint := 0 if sink.procedure != nil else size_hint(doc, opts)
+	if e := out_start(&out, allocator, sink, hint); e != nil {
+		return nil, {}, e
+	}
+	if dropped, err = write_out(&out, doc, spec, opts, allocator); err != nil {
+		out_drop(&out)
+		return nil, {}, err
+	}
+	if text, err = out_finish(&out); err != nil {
+		dropped = {}
+	}
+	return
+}
+
+@(private = "file", require_results)
+run_out_grouped :: #force_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	if doc != nil && doc.format != nil && doc.format.dups == .Group && doc.partial == nil && .Cut not_in doc.flags && u64(opts.node) < u64(len(doc.nodes)) && doc.nodes[opts.node].role == .Value && doc.nodes[opts.node].kind >= .Array {
+		return run_out_with_group(sink, doc, spec, opts, allocator, write_out)
+	}
+	return run_out(sink, doc, spec, opts, allocator, write_out)
+}
+
+@(private = "file", cold, require_results)
+run_out_with_group :: #force_no_inline proc(sink: io.Writer, doc: ^tape.Document, spec: u8, opts: Options, allocator: runtime.Allocator, write_out: Write_Out) -> (text: []u8, dropped: tape.Facts, err: Error) {
+	grouped: Grouped_Doc
+	eff_doc, eff_opts := doc, opts
+	has_dups, gerr := group_doc_subtree(&grouped, doc, opts.node, allocator)
+	if gerr != nil {
+		return nil, {}, gerr
+	}
+	defer destroy_grouped_doc(&grouped, allocator)
+	if has_dups {
+		eff_doc = &grouped.doc
+		eff_opts.node = tape.ROOT
+	}
+	text, dropped, err = run_out(sink, eff_doc, spec, eff_opts, allocator, write_out)
+	if err != nil && grouped.active {
+		if r, ok := err.(Refused); ok && u64(r.node) < u64(len(grouped.new_to_old)) {
+			r.node = grouped.new_to_old[r.node]
+			err = r
+		}
+	}
+	return
+}
+
+// Initializes `out` with a buffer of at least `max(hint, ROOM_MAX)` bytes (or `SINK_BYTES` for a sink).
+@(require_results)
+out_start :: proc(out: ^Out, allocator: runtime.Allocator, sink: io.Writer, hint: int) -> runtime.Allocator_Error {
+	out^ = {sink = sink, allocator = allocator}
+	size := SINK_BYTES if sink.procedure != nil else max(hint, ROOM_MAX)
+	raw := tape.alloc_exact(size, 1, allocator) or_return
+	out.buf, out.size = raw_data(raw), size
+	return nil
+}
+
+// Reserves at least `n` bytes (`n <= ROOM_MAX`) at the cursor. Invariant: `out.buf != nil && out.size >= ROOM_MAX`.
+room :: #force_inline proc(out: ^Out, n: int) -> [^]u8 #no_bounds_check {
+	if out.size - out.cursor < n {
+		return refill(out, n)
+	}
+	return out.buf[out.cursor:]
+}
+
+put :: #force_inline proc(out: ^Out, b: []u8) {
+	if len(b) <= ROOM_MAX {
+		if len(b) == 0 {
+			return
+		}
+		if out.size - out.cursor >= len(b) {
+			intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(b), len(b))
+			out.cursor += len(b)
+			return
+		}
+		if p := refill(out, len(b)); p != nil {
+			intrinsics.mem_copy_non_overlapping(p, raw_data(b), len(b))
+			out.cursor += len(b)
+		}
+		return
+	}
+	put_long(out, b)
+}
+
+// Invariant: `at < out.size` or non-nil `refill(out, 1)` guarantees 1 writable byte.
+put_byte :: #force_inline proc(out: ^Out, c: u8) #no_bounds_check {
+	at := out.cursor
+	if at < out.size {
+		out.buf[at] = c
+		out.cursor = at + 1
+		return
+	}
+	if p := refill(out, 1); p != nil {
+		p[0] = c
+		out.cursor += 1
+	}
+}
+
+// Writes `'\n'` plus `level * width` bytes from repeated-byte word `fill`.
+// Invariant: `n <= out.size - at - 8` keeps the newline and trailing 8-byte store inside `out.buf[:out.size]`.
+line_indent :: #force_inline proc(out: ^Out, width: int, fill: u64, level: int) #no_bounds_check {
+	n := level * width
+	at := out.cursor
+	if n >= 0 && n <= out.size - at - 8 {
+		p := out.buf[at:]
+		p[0] = '\n'
+		for k := 0; k < n; k += 8 {
+			intrinsics.unaligned_store((^u64)(p[1 + k:]), fill)
+		}
+		out.cursor = at + n + 1
+		return
+	}
+	line_indent_long(out, fill, n)
+}
+
+@(private = "file", cold)
+line_indent_long :: #force_no_inline proc(out: ^Out, fill: u64, n: int) {
+	put_byte(out, '\n')
+	for left := n; left > 0 && out.err == nil; {
+		k := min(left, ROOM_MAX - 8)
+		p := room(out, k + 8)
+		if p == nil {
+			return
+		}
+		for i := 0; i < k; i += 8 {
+			intrinsics.unaligned_store((^u64)(p[i:]), fill)
+		}
+		out.cursor += k
+		left -= k
+	}
+}
+
+// Flushes buffered bytes to `out.sink` immediately; no-op in buffer mode.
+drain :: proc(out: ^Out) {
+	if out.sink.procedure != nil && out.err == nil && out.cursor > 0 {
+		flush(out)
+	}
+}
+
+// Finishes and zeroes `out`. Buffer mode returns caller-owned bytes (or `nil, nil` when empty; backing capacity may
+// exceed `len(text)`); sink mode flushes and returns `nil`.
+@(require_results)
+out_finish :: proc(out: ^Out) -> (text: []u8, err: Error) {
+	drain(out)
+	if out.sink.procedure == nil && out.err == nil && out.cursor > 0 {
+		text = out.buf[:out.cursor]
+		out^ = {}
+		return text, nil
+	}
+	err = out.err
+	out_drop(out)
+	return nil, err
+}
+
+// Aborts and frees `out` without flushing.
+out_drop :: proc(out: ^Out) {
+	if out.buf != nil {
+		runtime.mem_free_with_size(out.buf, out.size, out.allocator)
+	}
+	out^ = {}
+}
+
+@(private = "file", cold)
+put_long :: #force_no_inline proc(out: ^Out, b: []u8) {
+	if out.err != nil {
+		return
+	}
+	if out.size - out.cursor >= len(b) {
+		intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(b), len(b))
+		out.cursor += len(b)
+		return
+	}
+	if out.sink.procedure == nil {
+		if !grow_buf(out, len(b)) {
+			return
+		}
+		intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(b), len(b))
+		out.cursor += len(b)
+		return
+	}
+	if out.cursor > 0 {
+		flush(out)
+		if out.err != nil {
+			return
+		}
+	}
+	for left := b; len(left) > 0 && out.err == nil; {
+		if len(left) < SINK_BYTES {
+			intrinsics.mem_copy_non_overlapping(out.buf, raw_data(left), len(left))
+			out.cursor = len(left)
+			return
+		}
+		flush_slice(out, left[:SINK_BYTES])
+		left = left[SINK_BYTES:]
+	}
+}
+
+// Grows buffer mode to hold `n` bytes past `cursor`; on OOM records `out.err` and resets `cursor` to 0 for scratch reuse.
+@(private = "file")
+grow_buf :: proc(out: ^Out, n: int) -> bool {
+	if n > max(int) - out.cursor {
+		out.err = .Out_Of_Memory
+		out.cursor = 0
+		return false
+	}
+	need := out.cursor + n
+	size := max(2 * out.size, need) if out.size <= max(int) / 2 else need
+	raw, err := runtime.non_zero_mem_resize(out.buf, out.size, size, 1, out.allocator)
+	if err == nil && (raw_data(raw) == nil || len(raw) < size) {
+		if raw_data(raw) != nil {
+			if len(raw) >= ROOM_MAX {
+				out.buf, out.size = raw_data(raw), len(raw)
+			} else {
+				// Resize succeeded with a block too small for `ROOM_MAX` (replacing/freeing old `out.buf`); release it and drop `out.buf`.
+				runtime.mem_free_with_size(raw_data(raw), len(raw), out.allocator)
+				out.buf, out.size = nil, 0
+			}
+		}
+		err = .Out_Of_Memory
+	}
+	if err != nil {
+		out.err = err
+		out.cursor = 0
+		return false
+	}
+	out.buf, out.size = raw_data(raw), size
+	return true
+}
+
+@(private = "file", cold)
+refill :: #force_no_inline proc(out: ^Out, n: int) -> [^]u8 {
+	assert(n <= ROOM_MAX, "room asked for more than ROOM_MAX")
+	if out.err != nil {
+		out.cursor = 0
+		return out.buf
+	}
+	if out.sink.procedure != nil {
+		flush(out)
+		return out.buf
+	}
+	if !grow_buf(out, n) {
+		return out.buf
+	}
+	return out.buf[out.cursor:]
+}
+
+@(private = "file")
+flush :: proc(out: ^Out) {
+	left := out.buf[:out.cursor]
+	out.cursor = 0
+	flush_slice(out, left)
+}
+
+// Writes all of `data` to `out.sink`, recording `.Short_Write` or `.Invalid_Write` on non-progressing/over-reporting sinks.
+@(private = "file")
+flush_slice :: proc(out: ^Out, data: []u8) {
+	left := data
+	for len(left) > 0 {
+		wrote, err := io.write(out.sink, left)
+		if err == .None && wrote <= 0 {
+			err = .Short_Write
+		}
+		if err == .None && wrote > len(left) {
+			err = .Invalid_Write
+		}
+		if err != .None {
+			out.err = err
+			return
+		}
+		left = left[wrote:]
+	}
+}

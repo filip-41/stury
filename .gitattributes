@@ -1,7 +1,11 @@
-# `git archive` ships the library (core/, json/, dsv/, host/), the command line (cmd/stury) with its test assets, the
-# examples, the test suites, the tools, the benchmark harness, the docs, the Makefile and the licences. From it
-# `make lint test` and `make build-cli` run.
+# `git archive` ships the format and query packages (`json/`, `yaml/`, `toml/`, `dsv/`, `xml/`, `html/`, `cbor/`,
+# `msgpack/`, `jq/`, `jsonpath/`), shared libraries and entry points (`lib/`, `engine/`, `stury/`, `capi/`, `cli/`,
+# `render/`, `host/`), the test runner and suites (`test/`, `testkit/`), the benchmark harness (`bench/`), the
+# generators and packaging tools (`tools/`), the docs (`docs/`), the `Makefile`, and the licences. From it `make lint`
+# and `make test` run.
 /.github/ export-ignore
+# Generated lookup tables are raw binary blobs (`#load`); never convert line endings on checkout.
+*.bin binary
 # Conformance cases and test vectors are compared byte for byte, so a checkout keeps their line ends as committed.
 /json/test/conformance/** -text
 /toml/test/conformance/** -text
@@ -10,7 +14,5 @@
 /cbor/test/vectors/** -text
 /html/test/conformance/html5lib/** -text
 /html/test/conformance/wpt/** -text
-# The entity and encoding tables, and the sources whose digests are checked, are read as bytes, so a checkout keeps
-# them as committed.
-/core/spell/entities/* -text
-/html/encodings/encodings.json -text
+/jq/test/cases/** -text
+/tools/generators/data/entities.json -text

@@ -1,31 +1,25 @@
 package html
 
-import spell "../core/spell"
-import core "../core"
+import "stury:lib/core/tape"
 
-// The encoding sniffing of the standard's section 13.2.3: a byte order mark, else a `meta` that the prescan finds in
-// the first 1024 bytes, else the first `meta` the tree inserts that names one. The tree reads UTF-8, so a text in
-// another encoding faults where it names it, unless every byte of the text reads as UTF-8 reads it, as an ASCII text
-// does in an encoding that extends ASCII.
+// Encoding sniffing of section 13.2.3: a byte order mark, else a `meta` in the first 1024 bytes, else the first `meta`
+// the tree inserts. Texts read as UTF-8, so another encoding faults unless every byte matches UTF-8.
 
-// The bytes the prescan reads.
 @(private)
 PRESCAN_BYTES :: 1024
 
-// Where a document's characters start, past a UTF-8 byte order mark, the encoding the mark or the prescan names and
-// whether one does, or the fault at the mark or the label of an encoding that reads the text otherwise than UTF-8.
+// Where a document's characters start past a UTF-8 BOM, its encoding and whether one was named, or a fault.
 @(private)
-sniff :: proc "contextless" (src: []u8) -> (from: u64, enc: Encoding, found: bool, fault: Maybe(core.Fault)) {
+sniff :: proc "contextless" (src: []u8) -> (from: u64, enc: Encoding, found: bool, fault: tape.Error) {
 	at: u64
 	enc, at, from, found = sniffed(src)
 	if found && !reads_as_utf8(src[from:], enc) {
-		return 0, enc, found, core.Fault{at = at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)}
+		return 0, enc, found, tape.Fault{at = at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)}
 	}
 	return
 }
 
-// The encoding a byte order mark or the prescan names, where the mark or the label starts, and where the characters
-// start.
+// The encoding a BOM or prescan names, where the mark or label starts, and where characters start.
 @(private)
 sniffed :: proc "contextless" (src: []u8) -> (enc: Encoding, at, from: u64, found: bool) {
 	switch {
@@ -40,9 +34,7 @@ sniffed :: proc "contextless" (src: []u8) -> (enc: Encoding, at, from: u64, foun
 	return
 }
 
-// A `meta` start tag the tree reads while the encoding is tentative, no mark or prescan having named one, changes the
-// encoding to the one it names. Sets `t.misread`, with `t.at` at the label, when that encoding reads the text otherwise
-// than UTF-8.
+// A `meta` start tag the tree reads while tentative changes the encoding.
 @(private)
 meta_changes_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) {
 	enc, at, found := meta_encoding(t, attrs)
@@ -51,18 +43,44 @@ meta_changes_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) {
 	}
 	t.tentative = false
 	t.encoding = meta_named(enc)
-	if !reads_as_utf8(t.src, t.encoding) {
+	t.enc_at = at
+	if !encoding_ok_seen(t.encoding, t.seen_high, t.seen_esc) || !reads_as_utf8(t.src[t.src_from:], t.encoding) {
 		t.misread = true
 		t.at = at
 	}
 }
 
-// The encoding a `meta` element's attributes name: its `charset`, else its `content` when its `http-equiv` is
-// `content-type`. Returns where the label starts, the value's start when the value holds a character reference.
+@(private)
+encoding_ok_seen :: proc "contextless" (enc: Encoding, seen_high, seen_esc: bool) -> bool {
+	#partial switch enc {
+	case .Utf_8:
+		return true
+	case .Replacement, .Utf_16be, .Utf_16le:
+		return false
+	case .Iso_2022_Jp:
+		return !seen_high && !seen_esc
+	}
+	return !seen_high
+}
+
+@(private)
+scan_encoding_bytes :: proc "contextless" (b: []u8, seen_high, seen_esc: ^bool) {
+	if seen_high^ && seen_esc^ {
+		return
+	}
+	for c in b {
+		if c >= 0x80 {
+			seen_high^ = true
+		} else if c == 0x0E || c == 0x0F || c == 0x1B {
+			seen_esc^ = true
+		}
+	}
+}
+
 @(private)
 meta_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) -> (enc: Encoding, at: u64, found: bool) {
 	label_at :: proc(a: ^Attribute, i: u64) -> u64 {
-		return a.value.lo + i if a.value.flags & ~{.Missing} == {} else a.value.lo
+		return a.value.lo + i if a.value.flags & ~{.Missing, .Owned} == {} else a.value.lo
 	}
 	if a := attribute_of(t, attrs, "charset"); a != nil {
 		v := transmute([]u8)decoded(t, a.value, 0)
@@ -81,8 +99,6 @@ meta_encoding :: proc(t: ^Html_Tree, attrs: []Attribute) -> (enc: Encoding, at: 
 	return
 }
 
-// The encoding a `meta` naming `enc` sets: UTF-8 for UTF-16, which no `meta` can name, and windows-1252 for
-// x-user-defined.
 @(private)
 meta_named :: proc "contextless" (enc: Encoding) -> Encoding {
 	#partial switch enc {
@@ -94,7 +110,6 @@ meta_named :: proc "contextless" (enc: Encoding) -> Encoding {
 	return enc
 }
 
-// Whether `enc` reads every byte of `src` as UTF-8 does.
 @(private)
 reads_as_utf8 :: proc "contextless" (src: []u8, enc: Encoding) -> bool {
 	#partial switch enc {
@@ -103,7 +118,6 @@ reads_as_utf8 :: proc "contextless" (src: []u8, enc: Encoding) -> bool {
 	case .Replacement, .Utf_16be, .Utf_16le:
 		return false
 	case .Iso_2022_Jp:
-		// Its escape sequences and shifts are ASCII bytes.
 		for b in src {
 			if b >= 0x80 || b == 0x0E || b == 0x0F || b == 0x1B {
 				return false
@@ -119,7 +133,6 @@ reads_as_utf8 :: proc "contextless" (src: []u8, enc: Encoding) -> bool {
 	return true
 }
 
-// The prescan: the encoding the first `meta` naming one names, and where its label starts.
 @(private)
 prescan :: proc "contextless" (b: []u8) -> (enc: Encoding, at: u64, found: bool) {
 	n := len(b)
@@ -129,7 +142,6 @@ prescan :: proc "contextless" (b: []u8) -> (enc: Encoding, at: u64, found: bool)
 		}
 		switch {
 		case i + 4 <= n && string(b[i:][:4]) == "<!--":
-			// The `>` of the first `-->` from the comment's own `--`, so `<!-->` is a comment.
 			j := i + 2
 			for j + 2 < n && !(b[j] == '-' && b[j + 1] == '-' && b[j + 2] == '>') {
 				j += 1
@@ -173,14 +185,11 @@ prescan :: proc "contextless" (b: []u8) -> (enc: Encoding, at: u64, found: bool)
 	return
 }
 
-// An attribute the prescan reads: its name and value, ASCII case folded when compared, as byte ranges.
 @(private)
 Prescan_Attribute :: struct {
 	name_lo, name_hi, value_lo, value_hi: int,
 }
 
-// The attributes of a `meta` whose name `i` is past, up to its `>`. Returns the encoding they name with the pragma
-// they need, where its label starts, whether they name one, and whether the bytes ran out first.
 @(private)
 meta :: proc "contextless" (b: []u8, i: ^int) -> (enc: Encoding, at: u64, ok, ended: bool) {
 	Pragma :: enum u8 {
@@ -208,12 +217,12 @@ meta :: proc "contextless" (b: []u8, i: ^int) -> (enc: Encoding, at: u64, ok, en
 		name := b[attr.name_lo:attr.name_hi]
 		value := b[attr.value_lo:attr.value_hi]
 		switch {
-		case spell.ascii_fold_equal(string(name), "http-equiv"):
+		case ascii_fold_equal(string(name), "http-equiv"):
 			if .Http_Equiv not_in seen {
 				seen += {.Http_Equiv}
-				got_pragma ||= spell.ascii_fold_equal(string(value), "content-type")
+				got_pragma ||= ascii_fold_equal(string(value), "content-type")
 			}
-		case spell.ascii_fold_equal(string(name), "content"):
+		case ascii_fold_equal(string(name), "content"):
 			if .Content not_in seen {
 				seen += {.Content}
 				if !charset_set {
@@ -224,7 +233,7 @@ meta :: proc "contextless" (b: []u8, i: ^int) -> (enc: Encoding, at: u64, ok, en
 					}
 				}
 			}
-		case spell.ascii_fold_equal(string(name), "charset"):
+		case ascii_fold_equal(string(name), "charset"):
 			if .Charset not_in seen {
 				seen += {.Charset}
 				e, a, found := encoding_of(b, attr.value_lo, attr.value_hi)
@@ -240,8 +249,22 @@ meta :: proc "contextless" (b: []u8, i: ^int) -> (enc: Encoding, at: u64, ok, en
 	return meta_named(enc), at, true, false
 }
 
-// The prescan's "get an attribute" from `i`. Returns the attribute, whether there was one before a `>`, and whether
-// the bytes ran out first. `i` is left at the byte after the attribute.
+@(private)
+ascii_fold_equal :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		ca, cb := a[i], b[i]
+		if ca != cb {
+			if ca | 0x20 != cb | 0x20 || (ca | 0x20) - 'a' >= 26 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 @(private)
 get_attribute :: proc "contextless" (b: []u8, i: ^int) -> (attr: Prescan_Attribute, ok, ended: bool) {
 	n := len(b)
@@ -323,7 +346,6 @@ get_attribute :: proc "contextless" (b: []u8, i: ^int) -> (attr: Prescan_Attribu
 	return attr, true, false
 }
 
-// The encoding a `content` attribute's value `b[lo:hi]` names after `charset=`.
 @(private)
 content_charset :: proc "contextless" (b: []u8, lo, hi: int) -> (enc: Encoding, at: u64, ok: bool) {
 	p := lo
@@ -364,7 +386,6 @@ content_charset :: proc "contextless" (b: []u8, lo, hi: int) -> (enc: Encoding, 
 	return encoding_of(b, p, e)
 }
 
-// The encoding label `b[lo:hi]` names, ASCII whitespace trimmed and case folded, and where the label starts.
 @(private)
 encoding_of :: proc "contextless" (b: []u8, lo, hi: int) -> (enc: Encoding, at: u64, ok: bool) {
 	lo, hi := lo, hi
@@ -391,7 +412,6 @@ encoding_of :: proc "contextless" (b: []u8, lo, hi: int) -> (enc: Encoding, at: 
 	return {}, u64(lo), false
 }
 
-// Orders `s`, ASCII lowered, against lowercase `label`.
 @(private)
 compare_label :: proc "contextless" (s: []u8, label: string) -> int {
 	for i in 0 ..< min(len(s), len(label)) {
@@ -403,7 +423,6 @@ compare_label :: proc "contextless" (s: []u8, label: string) -> int {
 	return len(s) - len(label)
 }
 
-// ASCII whitespace as the prescan reads it: tab, line feed, form feed, carriage return and space.
 @(private)
 is_space :: #force_inline proc "contextless" (c: u8) -> bool {
 	return CLASS[c] & C_WS != 0

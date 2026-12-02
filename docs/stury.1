@@ -1,251 +1,573 @@
-.TH STURY 1 "2026-11-18" "stury 0.2.1" "General Commands Manual"
+.TH STURY 1 "2026-12-02" "stury 0.3.0" "General Commands Manual"
 .SH NAME
-stury \- JSON, YAML, TOML, XML, HTML, CSV and CBOR codec with a jq 1.8.2\-compatible command line
+stury \- multi\-format data processor for JSON, YAML, TOML, XML, HTML,
+CSV/TSV, CBOR, and MessagePack
 .SH SYNOPSIS
 .B stury
-[\-bcCMnRrsSaejV] [\-\-tab|\-\-indent n] [\-\-arg name value] [\-\-argjson name value] [\-\-slurpfile name file] [\-\-rawfile name file] [\-f file] [\-L dir] [\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-from format] [\-\-to format] [\-\-grow\-header] [\-\-attributes] [csv options] [\-\-max\-depth n] [\-\-threads n] [\-\-follow] [\-\-skip\-bad] [\-\-quarantine file] [\-\-explain] [yaml and xml options] [stury options] <jq filter> [file...]
+[\-bcCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
+.IR n ]
+[\-\-unbuffered] [\-\-arg
+.IR name " " value ]
+[\-\-argjson
+.IR name " " json ]
+[\-\-rawfile
+.IR name " " file ]
+[\-\-slurpfile
+.IR name " " file ]
+[\-f
+.IR file ]
+[\-L
+.IR dir ]
+[\-\-seq] [\-\-stream|\-\-stream\-errors] [\-\-jsonpath|\-\-path]
+[\-\-from
+.IR format ]
+[\-\-to
+.IR format ]
+[\-\-dups
+.IR policy ]
+[\-\-where] [\-\-with
+.IR name=[format:]path ]
+[\-\-each] [\-\-no\-filename] [\-\-skip\-bad] [\-\-quarantine
+.IR file ]
+[\-\-explain] [\-\-plan\-out
+.IR file ]
+[\-\-plan\-file
+.IR file ]
+[\-\-threads
+.IR n ]
+[\fIformat options\fR] [\fIbudget options\fR]
+[\fIfilter\fR] [\fIfile\fR...] [\-\-args
+.IR string ...|\-\-jsonargs
+.IR json ...]
 .br
-.B stury
-.B check
-[\-\-from format|\-\-seq] [\-\-max\-depth n] [\-\-threads n] [file...]
+.B stury check
+[\-\-from
+.IR format |\-\-seq]
+[\-\-xml\-arrays auto|always|schema] [\-\-dups
+.IR policy ]
+[\-\-schema
+.IR file
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-\-max\-errors
+.IR n ]
+[\-\-report lines|basic|problem] [\-\-redact
+.IR /ptr ]]
+[\-\-skip\-bad] [\-\-quarantine
+.IR file ]
+[\-\-threads
+.IR n ]
+[\fIfile\fR...]
 .br
-.B stury
-.B check
-\-\-schema file [\-\-schema\-ref dir] [\-\-schema\-draft d] [\-\-format\-assert] [\-\-max\-errors n] [\-\-report lines|basic|problem] [file...]
+.B stury fmt
+[\-\-from
+.IR format ]
+[\-\-to
+.IR format ]
+[\-\-xml\-arrays auto|always|schema] [\-\-dups
+.IR policy ]
+[\-\-schema
+.IR file ]
+[\-i|\-\-in\-place|\-\-check] [\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S] [\-a] [\-\-facts] [\-\-threads
+.IR n ]
+[\fIfile\fR...]
 .br
-.B stury
-.B check
-\-\-filter <jq filter> \-\-schema file [\-\-from format] [\-nsR] [\-\-arg name value] [\-c]
+.B stury edit
+[\-\-from
+.IR format |\-\-seq|\-R]
+[\-s] [\-\-reflow] [\-i|\-\-in\-place|\-\-check|\-\-diff]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S] [\-a] [\-e] [\-f
+.IR file ]
+[\-L
+.IR dir ]
+[\-\-threads
+.IR n ]
+.I filter
+[\fIfile\fR...]
 .br
-.B stury
-fmt
-[\-\-from format] [\-\-to format] [\-\-in\-place|\-\-check] [\-c|\-\-indent n|\-\-tab] [\-\-max\-depth n] [\-\-threads n] [file...]
+.B stury diff
+[\-\-from
+.IR format ]
+[\-\-patch] [\-\-set|\-\-position] [\-\-key
+.IR [path=]member ]
+[\-\-facts] [\-\-json]
+.I old new
 .br
-.B stury
-fmt
-\-\-schema file [\-\-to format] [\-\-schema\-ref dir] [\-\-schema\-draft d] [\-\-max\-errors n] [\-\-format\-assert] [file...]
+.B stury diff
+\-\-shape [\-\-from
+.IR format ]
+[\-\-compat backward|forward|full] [\-\-json] [\-\-ranges]
+.I old new
 .br
-.B stury
-edit
-[\-\-from format|\-\-seq|\-R] [\-s] [\-\-in\-place|\-\-check|\-\-diff] [\-\-max\-depth n] [\-\-threads n] [\-f file] [\-L dir] [\-\-arg name value] <jq filter> [file...]
+.B stury diff
+\-\-schema [\-\-compat backward|forward|full] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-\-json]
+.I old new
 .br
-.B stury
-diff
-[\-\-from format] [\-\-set|\-\-position] [\-\-key [path=]member] [\-\-facts] [\-\-json] old new
+.B stury diff
+\-\-old\-schema
+.I file
+\-\-new\-schema
+.I file
+[\-\-compat backward|forward|full] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-\-json]
 .br
-.B stury
-diff
-\-\-old\-schema file \-\-new\-schema file [\-\-compat backward|forward|full] [\-\-json]
+.B stury diff
+\-\-old\-schema
+.I file
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert]
+.I data
 .br
-.B stury
-diff
-\-\-shape [\-\-from format] old new
+.B stury diff
+.I data
+\-\-new\-schema
+.I file
+[\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert]
 .br
-.B stury
-schema infer
-[\-\-from format] [\-\-to format] [\-\-infer] [\-\-ranges] [\-\-threads n] [layout options] [file...]
+.B stury schema infer
+[\-\-from
+.IR format ]
+[\-\-to
+.IR format ]
+[\-\-infer] [\-\-ranges] [\-\-threads
+.IR n ]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S]
+[\fIfile\fR...]
 .br
-.B stury
-schema sample
-[\-\-to format] [\-\-count n] [\-\-seed n] [\-\-invalid] [\-\-comments] [\-\-schema\-ref dir] [\-\-schema\-draft d] [layout options] schema
+.B stury schema sample
+[\-\-from
+.IR format ]
+[\-\-to
+.IR format ]
+[\-\-count
+.IR n ]
+[\-\-seed
+.IR n ]
+[\-\-invalid] [\-\-comments] [\-\-format\-assert] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-c|\-\-indent
+.IR n |\-\-tab]
+[\-S]
+.I schema
 .br
-.B stury
-schema gen
-[\-\-package name] [\-\-format\-assert] [\-\-schema\-ref dir] [\-\-schema\-draft d] schema
+.B stury schema odin|gen
+[\-\-from
+.IR format ]
+[\-\-package
+.IR name ]
+[\-\-format\-assert] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+.I schema
+.br
+.B stury schema check|diff
+[\fIoptions\fR...]
 .br
 .B stury
 \-h | \-V | \-\-build\-configuration
 .SH DESCRIPTION
-stury applies a jq 1.8 filter to JSON, YAML, TOML, XML, HTML, CSV and CBOR inputs and gives jq's results and exit codes. Its messages start with stury: and are worded its own way. It accepts all of jq 1.8's options except \-\-run\-tests, \-\-debug\-dump\-disasm and \-\-debug\-trace, a test\-file runner and bytecode listings it does not have. The filter language and those options are described in
+.B stury
+evaluates jq 1.8.2 filters and RFC 9535 JSONPath queries over JSON, JSONC,
+JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML
+(1.0 and 1.1, defaulting to 1.1), YAML 1.2, XML 1.0, HTML5, CBOR, and
+MessagePack.
+It accepts jq 1.8.2's standard command\-line options (excluding
+\-\-argfile, \-\-run\-tests, \-\-debug\-dump\-disasm, and \-\-debug\-trace)
+and follows jq's exit codes (with \-\-indent defaulting to 2, or \-1 for
+tabs).
+The jq filter language is described in
 .BR jq (1).
-This page covers stury's own options and how its input handling differs from jq's.
+This page covers stury's subcommands, options, formats, and differences
+from jq.
 .PP
-.B stury check
-(or
-.BR validate )
-validates its inputs, accepting any input that
-.B stury .
-reads without error, and prints nothing when they are valid. Every file is judged, and each file's first fault is reported. It requires at least one JSON text: an empty or whitespace-only input is "No JSON text" and exits 5, except under \-\-seq, where it is no records and passes. It refuses the options fmt refuses, and \-\-indent and \-\-tab. It is the subcommand when it is the first argument that is not an option. With no file on a terminal it prints the short usage and exits 2. \fBstury check \-\-help\fR lists its options.
-.PP
-With \fB\-\-schema\fR \fIfile\fR, check also judges each input against the JSON Schema in \fIfile\fR (drafts 4 to 2020\-12) and tells every failure as file:line:col: message at path, on stderr, exiting 1 when an input parses and fails the schema. \fB\-\-schema\-ref\fR \fIdir\fR sets the directory a file reference may read, \fB\-\-schema\-draft\fR \fId\fR names the draft of a schema with no $schema (4, 6, 7, 2019\-09 or 2020\-12, the default; diff and schema sample and gen take it and \-\-schema\-ref too), \fB\-\-format\-assert\fR makes format fail, \fB\-\-max\-errors\fR \fIn\fR keeps at most n failures of an input, and \fB\-\-report\fR \fIlines|basic|problem\fR writes the JSON Schema basic output or an RFC 9457 problem document on standard output instead. NDJSON and \-\-seq records are checked one by one, and for csv and tsv the schema describes the table, an array of rows. docs/cli.md has the details.
-.PP
-With \fB\-\-filter\fR \fIfilter\fR, check types the jq filter against the schema of its inputs and reads no input. It refuses each step no input the schema describes can take, a member no object of the schema describes among them, as a compile error is told, and writes the JSON Schema every output of the filter passes on standard output. It exits 1 after a refusal, else 0. \-n, \-s, \-R, \-\-from csv or tsv and the variables shape what the filter is typed on. docs/cli.md has the details.
-.PP
-.B stury fmt
-writes each input back in the printer's layout, or in another format: it runs no filter, reads each file as
-\-\-from and writes it as \-\-to (the same format by default). JSON and JSONC are laid out as stury prints them, comments kept; ndjson is
-one compact value per line. Between these formats only the layout changes: each number, string and key is written
-as it was, and every member of an object is kept, a repeated key included. csv and tsv are a header and one record
-per row, re-spelled by the cell writer, each file a table of its own. A leading byte order mark is not written. A JSON text whose root is an array is
-written to csv or tsv as a list of rows. Every file is formatted, and each file's first fault is reported. The run is
-idempotent, and a file already in that layout comes back byte for byte. Comments, tags and attributes the output format cannot hold are dropped, and fmt warns on stderr with the count for every target, JSON included. A filter run warns the same for a node written as YAML, TOML, XML, HTML or CBOR, but drops them without a warning when it writes JSON, JSONC, JSON5 or NDJSON, except the attributes of an XML or HTML node. \-c is \-\-indent 0. \fBstury fmt \-\-help\fR lists its options.
-.PP
-With \fB\-\-schema\fR \fIfile\fR, fmt judges each file against the JSON Schema as check \-\-schema does (a csv or tsv cell by \-\-infer, never by the schema) and formats a file that passes as plain fmt does. A file that fails is told as check \-\-schema tells it, with at most \-\-max\-errors n failures, is not written, and makes the exit 1. A table written is judged again as it reads back, under \-\-infer when the input is no table, which quotes a text that reads as a number, true or false, and a failure there is told against \fIname\fR (output). \-\-in\-place and \-\-check leave a file with a failure as it is.
-.PP
-.B stury diff
-tells what differs between two inputs read as one format, a line each: + for an added member or element, \- for a removed one, ~ for a changed value, with its path, and exits 1 when something differs. Objects match by member name, numbers by value and arrays as sequences; \-\-set, \-\-position and \-\-key member change how elements match, \-\-facts also tells changes of comments, attributes, tags and anchors, and \-\-json writes one record a line. \-\-shape compares the shapes the two inputs infer to. With \-\-old\-schema and \-\-new\-schema, diff compares two schemas: each change names the keyword and whether it widens or narrows what the schema takes, and backward and forward tell whether the new schema takes what the old one does and the reverse, each yes, no with a value that shows it, or unknown. \-\-compat backward|forward|full exits 1 unless that direction is proven. A schema and one data file judge the data by the schema and tell the members the schema does not describe. \fBstury diff \-\-help\fR lists its options.
-.PP
-.B stury schema infer
-writes the JSON Schema every record of its inputs passes: the kinds met at each position, a member required where every object had it, an empty csv cell a null. \-\-ranges also keeps the least and greatest number and length. An input that does not parse, an empty one, and one whose schema would nest past the depth a JSON text may have exit 5. The schema is written in the format \-\-to names, JSON by default, and not as csv or tsv.
-.PP
-.B stury schema sample
-writes \-\-count n values (default 1) that pass the schema, chosen by \-\-seed n, a text a line in the format \-\-to names; \-\-invalid writes values that fail it, \-\-comments writes descriptions as comments where the format has them, and under \-\-to csv or tsv \-\-infer reads the sample's cells as check \-\-infer does. A schema for which no passing value is found, or under \-\-invalid no failing one, exits 1 with the file named. A schema file is read in the format its extension names, and as JSON under any other name; \-\-from names it for sample and gen.
-.PP
-.B stury schema gen
-writes the Odin source of the types a model reads the schema's values with, and a register procedure for the rules no tag holds; \-\-package names the package. A keyword no Odin type spells exits 1, told with the path of the node that holds it.
-.PP
-.B stury edit
-runs the filter on each input and splices its outputs into the input's own bytes: every byte the edit does not touch
-stays, and the identity run is byte for byte. A value taken from the input keeps its spelling, a built one is written
-by jq's writer, and a new member or element follows its container's line, indent and spacing. Members and elements take
-the output's order, a moved one keeping its bytes and comments. Each input is written back in its own format: JSON,
-JSONC and JSON5 as one text, which takes exactly one output (exit 5 otherwise); CSV and TSV, NDJSON, \-\-seq and \-R
-lines record by record, where a record with no output is dropped, each output past the first is a new record after
-it, and a table's column order, new and dropped columns change the header and every row. \-s runs the filter once on
-the array of the records. A dropped member takes its comments, and of a repeated key the last member is edited.
-Every file is edited, and each file's first fault is reported. \-a, \-S, \-\-indent and \-\-tab write built values; not
-with \-\-to, \-n, \-\-stream, \-\-stream\-errors, \-\-follow, \-r, \-j, \-\-raw\-output0 or \-C.
-\fBstury edit \-\-help\fR lists its options.
+A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
+\fBdiff\fR, or \fBschema\fR) is recognized when it is the first non\-option
+argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
+With no
+.I file
+arguments (or \-), input is read from standard input.
+With no
+.I filter
+and both standard input and standard output connected to a terminal, short
+usage is printed to standard error and stury exits 2.
+.SH SUBCOMMANDS
+.TP
+.B check \fR(alias \fBvalidate\fR)
+Validates every input without running a filter and prints nothing on
+success.
+An empty or whitespace\-only JSON input exits 5 (\fBNo JSON text\fR),
+except under \-\-seq where zero records pass.
+With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
+(Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML) or
+SQL DDL (\fB.sql\fR/\fB.ddl\fR).
+Syntax errors exit 5; valid syntax failing the schema exits 1; schema
+load/compile errors exit 2.
+.TP
+.B fmt
+Reformats inputs or transcodes them with \fB\-\-to\fR.
+Without \fB\-\-to\fR, writes each file back in its own format.
+With \fB\-\-schema\fR \fIfile\fR, validates every input or record before
+writing any output.
+Single\-document targets (\fBtoml\fR, \fBxml\fR, \fBhtml\fR) refuse
+multiple documents on stdout; use \fB\-i\fR/\fB\-\-in\-place\fR to format
+multiple files.
+.TP
+.B edit
+Applies a jq filter to each input and splices changes back into the
+original bytes, preserving untouched formatting, key/number spellings, and
+comments.
+Single\-document formats require exactly one output; framed formats
+(NDJSON, \-\-seq, CSV/TSV, \-R lines, multi\-doc YAML, CBOR/MessagePack)
+edit record by record (\fBempty\fR drops a record, multiple outputs insert
+records, \fB\-s\fR passes the record array).
+Pass \fB\-\-reflow\fR to allow reformatting containers when an edit
+conflicts with the original layout.
+\fB\-\-to\fR cannot be combined with \fBedit\fR.
+.TP
+.B diff
+Compares two documents structurally (exiting 0 if identical, 1 if
+different).
+\fB\-\-patch\fR emits an RFC 6902 JSON Patch array.
+\fB\-\-shape\fR infers schemas from both files and compares their structure.
+\fB\-\-schema\fR \fIold new\fR (or \fB\-\-old\-schema\fR/\fB\-\-new\-schema\fR)
+compares two schemas for backward/forward inclusion with counterexample
+witnesses; \fB\-\-compat backward|forward|full\fR selects the exit
+condition.
+\fB\-\-old\-schema\fR \fIschema data\fR (or \fIdata\fR
+\fB\-\-new\-schema\fR \fIschema\fR) validates data and reports properties
+present in the data that are not described by the schema.
+.TP
+.B schema infer
+Infers a Draft 2020\-12 JSON Schema from one or more inputs.
+\fB\-\-ranges\fR records observed numeric and length bounds.
+.TP
+.B schema sample
+Generates \fB\-\-count\fR \fIn\fR (default 1) deterministic values seeded
+by \fB\-\-seed\fR \fIn\fR (default 0) from \fIschema\fR.
+\fB\-\-invalid\fR generates failing values; \fB\-\-comments\fR emits schema
+descriptions as comments when the \fB\-\-to\fR format supports comments.
+Exits 1 if no sample can be constructed.
+.TP
+.B schema odin \fR(alias \fBschema gen\fR)
+Generates Odin struct types and a \fBstury:lib/schema/model\fR registration
+procedure from \fIschema\fR.
+\fB\-\-package\fR \fIname\fR sets the Odin package name.
+Exits 1 if the schema uses a keyword that cannot be represented in Odin
+types.
+.TP
+.B schema check \fR/ \fBschema diff
+\fBschema check\fR is an alias for \fBstury check\fR.
+\fBschema diff\fR is an alias for \fBstury diff \-\-schema\fR (implies
+\fB\-\-schema\fR, so \fBstury schema diff [\-\-compat ...] \fIold new\fR
+compares two schemas directly).
 .SH OPTIONS
+Single\-argument long options accept both \fB\-\-opt value\fR and
+\fB\-\-opt=value\fR.
+.SS Formats and Framing
 .TP
-.BI \-\-from " format"
-Read json (the default), jsonc, json5, ndjson, csv, tsv, toml, yaml, xml, cbor or html. toml, yaml, xml, html and cbor take a spec after a colon: toml:1.0 or toml:1.1 (the default), yaml:1.2, xml:xml, html:document (the default) or html:fragment, and cbor:cbor (any serialization, the default), cbor:preferred, cbor:deterministic or cbor:length_first, which refuse an item in another. With check, judge the input as that format is read. Without \-\-from, the extension of the named files picks the format (.json, .jsonc, .json5, .ndjson or .jsonl, .csv, .tsv, .toml, .yaml or .yml, .xml, .cbor, .html or .htm), any other extension, and the standard input when no file is named, read as json, and each file reads in the format its extension names. \-R and \-\-seq read json whatever the extension.
+.BI "\-\-from " format ", \-\-in " format
+Select input format (case\-insensitive).
+Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
+\fBndjson\fR (\fBjsonl\fR, \fBldjson\fR, \fBjsonlines\fR),
+\fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR), \fBcsv\fR, \fBtsv\fR,
+\fBplain\fR (\fBdsv\fR), \fBtoml\fR (\fBtoml:1.1\fR, the default),
+\fBtoml:1.0\fR (\fBtoml1.0\fR), \fByaml\fR (\fByml\fR, \fByaml:1.2\fR),
+\fByaml:merge\fR, \fBxml\fR (\fBxml1.0\fR), \fBhtml\fR (\fBhtm\fR,
+\fBhtml5\fR), \fBhtml:fragment\fR, \fBcbor\fR, \fBcbor:preferred\fR,
+\fBcbor:deterministic\fR, \fBcbor:length_first\fR, \fBmsgpack\fR
+(\fBmpk\fR, \fBmsgpk\fR), and \fBmsgpack:compact\fR (\fBmpk:compact\fR).
+Without \fB\-\-from\fR, each named file's extension picks the format
+(\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR,
+\fB.ndjson\fR/\fB.jsonl\fR/\fB.ldjson\fR/\fB.jsonlines\fR,
+\fB.jsonseq\fR, \fB.csv\fR, \fB.tsv\fR/\fB.tab\fR, \fB.dsv\fR,
+\fB.toml\fR, \fB.yaml\fR/\fB.yml\fR,
+\fB.xml\fR/\fB.xhtml\fR/\fB.svg\fR/\fB.rss\fR/\fB.atom\fR/\fB.plist\fR,
+\fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR); stdin and
+unrecognized extensions default to \fBjson\fR.
 .TP
-.BI \-\-to " format"
-Write json (the default), jsonc, json5, ndjson (as \-c), csv, tsv, toml, yaml, xml, cbor or html. toml, yaml and xml write each output as a text of the format, which a node of a toml or yaml input, and an xml document written whole, keeps its comments and spellings in, and cbor each output as one item in preferred serialization with nothing between the items, refused when standard output is a terminal. A spec after a colon names another: toml:1.0 (the default) or toml:1.1, cbor:deterministic or cbor:length_first for sorted keys. toml takes an object only, and \-a and \-S; yaml takes \-c (flow style), \-\-indent, \-a and \-S. xml takes an object of one member, the root element, and \-c, \-\-indent, \-\-tab and \-a, as html does. html takes an object, one of one html member a document and any other a fragment, and writes it by the WHATWG serialization. A member is an element, an array repeats it, and #text is text. csv and tsv write each output as one record. An object is a row under a header of the first object's keys (sorted under \-S). A missing key is an empty cell, and an extra key ends the run with exit 5. An array or a scalar is a row with no header, and the two kinds do not mix. A string is its text, a number is spelled as it was written, and null is an empty cell. csv writes "" as a quoted empty cell; tsv cannot tell the two apart. An array or object in a cell ends the run (tojson makes text of it). Not with \-r, \-j, \-a, \-C, \-c, \-\-indent, \-\-tab, \-\-seq or \-\-raw\-output0, and not with check.
+.BI "\-\-to " format ", \-\-out " format
+Select output format.
+Accepts all \fB\-\-from\fR formats plus two output\-only renderers:
+\fBtable\fR (aligned plain\-text columns with automatic right\-alignment
+for numeric columns) and \fBmarkdown\fR (alias \fBmd\fR,
+GitHub\-Flavored Markdown pipe tables).
+Binary output (\fBcbor*\fR, \fBmsgpack*\fR) is refused with exit 2 when
+stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
+\fB\-\-indent\fR values greater than 0.
 .TP
-.B \-\-grow\-header
-With \-\-to csv or tsv, hold the output and write a header of every key in the order first seen (byte order under \-S). Memory holds all the output.
+.B \-\-seq
+Read and write RFC 7464 JSON text sequences (0x1E\-delimited records).
+Applies to JSON inputs only.
 .TP
-.B \-\-attributes
-With \-\-from or \-\-to xml or html, read each attribute of an element as its member @NAME, an element of text as an object with #text, and write a member @NAME holding a string, number or boolean as an attribute. Not with \-\-stream or edit.
+.BI \-\-dups " policy"
+Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
+\fBall\fR, or \fBrefuse\fR.
+.SS Query Modes, Joins, and Diagnostics
 .TP
-.BI \-\-from " ndjson"
-Read one JSON text per line, not with \-R or \-\-seq. \-\-to ndjson prints compact, one value per line, so \-\-indent, \-\-tab and \-\-seq are refused with it.
+.B \-\-jsonpath\fR, \fB\-\-path
+Evaluate an RFC 9535 JSONPath query (default \fB$\fR) instead of a jq
+filter.
+Cannot combine with \fB\-\-with\fR.
 .TP
-.BI \-\-from " jsonc"
-Read JSONC (comments and trailing commas), also for \-\-argjson, \-\-jsonargs, \-\-slurpfile (one document per file) and fromjson. Values print with their comments. Not with \-R, and \-\-to jsonc not with \-\-seq.
+.BI \-\-with " name=[format:]path"
+Load an auxiliary file into jq variable \fB$name\fR and bring relational
+join helpers (\fBindex_by\fR, \fBgroup_by_key\fR, \fBlookup\fR,
+\fBhash_join\fR, \fBleft_join\fR, \fBsemi_join\fR, \fBanti_join\fR) into
+scope.
+May be repeated.
 .TP
-.BI \-\-from " json5"
-Read JSON5 1.0.0: one text after another, read as written (comments kept), and numbers print in JSON's spelling. Infinity and NaN end the run, having no JSON value. \-\-to json5 writes each value with its comments, and fmt keeps a JSON5 text's spelling. \-\-argjson, \-\-slurpfile, \-\-jsonargs and fromjson read JSON5. Not with \-R.
-.TP
-.BI \-\-from " toml"
-Read TOML 1.1, one document per input (an empty input is {}). A datetime is a string that .@tag names, and .@style tells a string's quoting and a number's form. Not with \-R, \-\-seq or \-\-follow.
-.TP
-.BI \-\-from " yaml"
-Read YAML 1.2 with the core schema, each document of a stream one input. An alias to no anchor and a collection as a key are parse errors. .@tag, .@anchor, .@alias and .@style read a node's properties. edit edits each document as a record. Not with \-R or \-\-seq.
-.TP
-.BI \-\-from " xml"
-Read XML 1.0 with its internal subset, one document per input: an element is a member named as written, its text a string (\-\-infer types it) or a #text member. .&name reads an attribute by its name as written, and .@attrs, .@name, .@namespace, .@content, .@pi and .@doctype the element's attributes, name, namespace and text and the document's instructions and doctype. A name an element repeats is an array of its elements. edit keeps every byte the output does not change. Not with \-R, \-\-seq or \-\-follow.
-.TP
-.BI \-\-from " html"
-Read HTML as a browser builds its tree, one document per input, in the shape \-\-from xml reads, every element with a .@namespace. check tells the first parse error. \-\-to html and fmt write it by the WHATWG serialization, the doctype, comments and attributes kept. edit keeps every byte it does not change and refuses an edit of what the tree construction made. Not with \-R, \-\-seq or \-\-follow.
-.TP
-.BI \-\-from " cbor"
-Read CBOR (RFC 8949), each item of an RFC 8742 sequence one input, in any serialization. A byte string reads as its base64, a byte string key as its bytes, an integer key as its decimal text and a tag as its content, whose number .@tag reads. edit edits each item as a record. Not with \-R or \-\-seq.
-.TP
-.BI \-\-alias\-limit " n"
-With \-\-from yaml, refuse aliases that read more than n bytes again (default ten times the text, at least 1 MiB).
-.TP
-.B \-\-merge\-keys
-With \-\-from yaml, read a << member as a merge key.
-.TP
-.BI \-\-expansion\-limit " n"
-With \-\-from xml, refuse entity references that expand to more than n bytes in all.
-.TP
-.B \-\-unread\-entities
-With \-\-from xml, read a reference to an entity no declaration stury read names as its own text.
-.TP
-.BI \-\-from " csv"
-Read CSV (RFC 4180). The first record of each file names the fields. Each later record is one input, an object of those names with each cell's text as a string, never a number. An empty cell with no quotes is null and a quoted "" is ""; every empty tsv cell is null. A repeated header name, a record of another width and a fault in the text end the file with NAME:LINE:COLUMN: FAULT and exit 5. A regular file is read whole and a pipe a window at a time, a window holding the longest record. A record of another width is told at the byte where its width is wrong, as having more or fewer fields than the first record. A filter that is only columns (.name, .a, .b, or [.a, .b] under \-c) is printed from the cells in pieces on every core. With \-s the records are one array. Not with \-R or \-\-seq.
-.TP
-.BI \-\-from " tsv"
-Read tab\-separated values as \-\-from csv does, with no quoting and the escapes \\t, \\n, \\r, \\0 and \\\\ that jq's @tsv writes.
-.TP
-.B \-\-in\-place
-With \fBfmt\fR or \fBedit\fR, rewrite each file through a temporary file in its directory and a rename. Mode (and owner and group where permitted) are kept; other hard links keep the old bytes. Only when \-\-to is \-\-from; refused with \-\-check, with standard input, and on a non\-regular file (exit 2).
-.TP
-.B \-\-check
-With \fBfmt\fR or \fBedit\fR, write nothing to stdout: name each file whose formatted or edited bytes differ from
-its bytes on stderr and exit 1, or 0 when none would change. A fault exits 5. Over more than one file a line \fBstury: N of M files would change\fR follows, and under \-\-in\-place \fBstury: N of M files changed\fR.
-.TP
-.BI \-\-max\-depth " n"
-Refuse nesting past n levels (default 1024; jq's is 10000).
-.TP
-.BI \-\-threads " n"
-With a filter run, check, fmt, edit or schema infer, share a long input, or many files, among n threads, the calling one counted (default one per core). \-\-threads 1 starts no other thread, and no run starts more threads than it has files or pieces to share. The output is the same at every n.
+.B \-\-where
+Prefix each output value with its source provenance (\fIfile:line:col: \fR
+for text formats, \fIfile:byte N: \fR for binary formats, plus the
+normalized path under \fB\-\-jsonpath\fR).
 .TP
 .B \-\-each
-Run the filter on each file as a run of its own: \-s, \-n, input and input_filename see one file, a file that does not parse ends only its own run, and the exit status is the worst file's (2, then 5, then 4, then 1). When more than one file is read, each line of a file's output opens with its name and a colon, or each output under \-j, \-\-raw\-output0 and \-\-seq. Not with \-\-follow, nor with \-\-to cbor without \-\-no\-filename.
+Run the query independently on each file and prefix each output line with
+\fIfile:\fR.
 .TP
 .B \-\-no\-filename
-With \-\-each, write no file names. Not without \-\-each.
-.TP
-.BI "\-g, \-\-glob" " glob"
-A directory among the files is walked: its files of a format's extension (the \-\-from format's, when given), in the byte order of their paths, joined with / on every system, hidden ones too, never a symlink or a .git, .hg, .svn or .jj directory. A glob in gitignore's syntax, matched against the path below the directory, reads the files it matches whatever their extension, and with ! before it skips the files and directories it matches. The last glob that matches decides. Not with diff.
-.TP
-.B \-\-no\-ignore
-Inside a git work tree a walk skips what git ignores: the .gitignore of every directory, the repository's info/exclude and the user's excludes file (core.excludesFile of ~/.gitconfig, else $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore). Read those files too.
-.TP
-.BI \-\-files\-from " file"
-Read the files the file lists, after the file arguments: one a line, or the names between NULs when it holds one. \- reads the list from standard input, which then holds no input.
-.TP
-.BI \-\-delimiter " c"
-With \-\-from csv or tsv, split cells at c, one ASCII character (\et for a tab).
-.TP
-.B \-\-no\-header
-With \-\-from csv or tsv, read the first record as data: each record is an array of its cells.
-.TP
-.BI \-\-comment " c"
-With \-\-from csv or tsv, a line whose first byte is c is no record.
-.TP
-.B \-\-infer
-With \-\-from csv or tsv, an unquoted cell that is exactly a JSON number, true or false reads as that value. A quoted cell stays a string. With \-\-from xml or html, a text value reads the same way.
-.TP
-.B \-\-ragged
-With \-\-from csv or tsv, read records of any width: a narrower one lacks its missing columns, and a wider one's extra cells are named by their position from 1.
-.TP
-.B \-\-lazy\-quotes
-With \-\-from csv, a quote inside an unquoted cell is text.
-.TP
-.BI \-\-out\-delimiter " c"
-With \-\-to csv or tsv, split written cells at c. A table written as the format read keeps the read's delimiter by default.
-.TP
-.BI \-\-out\-comment " c"
-With \-\-to csv or tsv, start written comment lines with c. A table written from a table keeps the read's comment character by default, and fmt of a table into a table keeps its comment lines when the output has one.
-.TP
-.B \-\-out\-no\-header
-With \-\-to csv or tsv, write no header line.
-.TP
-.B \-\-crlf
-With \-\-to csv or tsv, end each written record with CR LF.
-.TP
-.B \-\-follow
-With one named file, answer each record as it is appended, like tail \-f FILE | stury FILTER without the pipe. It reads NDJSON, \-\-seq, \-R, jq's texts per file, CSV, TSV, YAML streams and CBOR sequences. A record cut short waits for its delimiter, the output is written after each record, and a file that shrinks is read again from its start with a note on stderr. SIGINT and SIGTERM end the run once the answers so far are written, by the signal, as they end jq. Not with standard input, several files, \-s, \-n, \-\-stream, JSONC, JSON5, TOML, XML, HTML, check or fmt.
-.TP
-.B \-\-skip\-bad
-With a filter run or check, tell an input record whose text does not read as \fBstury: ignoring parse error: FILE:LINE:COL: SENTENCE\fR with its source line, go on at the next record, and exit 5 at the end after \fBstury: N bad records skipped\fR. A record is the next text of a stream of texts, the next line of NDJSON, the next \-\-seq record, the next row of CSV or TSV and the next document of a YAML stream, and a stream of texts goes on at the line after the fault. A fault where the format has no next record (a root array or object, TOML, XML, HTML, a CBOR sequence, a CSV header) ends that file as a parse error and the run goes on with the next file, exit 5. A record that parses but fails a schema or a filter is no bad record. Many files and long inputs are read on the pool's threads, and their messages come in the order of the input. With \-\-follow it is on. Not with \-\-stream\-errors, fmt or edit.
-.TP
-.BI \-\-quarantine " file"
-As \-\-skip\-bad, and write each record that does not read to \fIfile\fR as a line of JSON, {"record":N,"at":"FILE:LINE:COL","text":"...","problem":{...}}, N counting the file's records from 1 and problem being an RFC 9457 document with an errors array. With check \-\-schema, the records that fail the schema go there too, with the failures as the problem's errors, and each valid record goes to standard output as its own bytes and a line, so the valid records, in input order, are what check writes. /dev/stdout and /dev/stderr name the run's own streams. Not with a csv or tsv table under \-\-schema.
+Omit the \fIfile:\fR prefix of \fB\-\-each\fR (required with binary
+\fB\-\-to\fR).
 .TP
 .B \-\-explain
-Write how the filter runs and what the run did to stderr, as lines \fBstury: explain: KEY: SENTENCE\fR, and run the filter as without it. Before the run: filter, input, plan (reading only a path, reading only named columns, or building each input), because (each reason an input is built), decides (what the speed and memory follow). After it: ran (inputs read by path and built), threads, fallback (the first input a path plan built after all, and why), time and used (peak memory, bytes read and written). The keys and reasons are listed in docs/cli.md. Not with check or fmt.
+Print resolved format, framing, demand analysis, execution route, active
+hint, and routing reasons to stderr, then run normally.
 .TP
-.B \-V
-Print stury\- and the version it was built with: a release version, or the short commit hash from a source build (dev outside a checkout).
-.SH INPUT DIFFERENCES FROM JQ
-A number prints as it was written (1E2 stays 1E2), where jq prints 1E+2. A file of 1 MiB or more is answered on every core when the filter works one record or entry at a time, with the output of a serial run.
-.PP
-stury reads strict RFC 8259 JSON. It rejects, with exit 5, these inputs that jq accepts: 01, 1., NaN, nan, Infinity, invalid UTF\-8 in a string, a lone low surrogate escape, a NUL after a value, and nesting past \-\-max\-depth. A parse error names the fault and the position of the byte where it was found. Each file ends its texts, except under \-\-seq. The full list is in docs/cli.md, "Differences from jq".
-.SH BUILTINS BEYOND JQ
-Besides jq 1.8.2's: fromrfc3339, torfc3339, sha1, sha256, sha512, md5, hmac_sha256(key), hmac_sha512(key), crc32, hex_encode, hex_decode, base64url_encode, base64url_decode, uuid_v4, uuid_v7, parse_url, parse_query_string, parse_logfmt, numfmt(spec), ip_valid, ip_class, ip_canonical, ip_in_cidr(cidr) and json_pointer(ptr).
-.PP
-Statistics over an array, or over f of each element: avg, median, quantile(p), variance and stddev (population), each with an f form, null for no numbers, an error for a value that is not a number. frequency(f) gives [{value, count}], the largest count first. union(b), intersect(b) and except(b) give sorted sets. fill_forward replaces a null by the last value before it that was not null, per member for objects. melt($ids; $var; $val) turns wide rows to long and pivot($ids; $var; $val) long to wide. docs/cli.md describes each.
-.PP
-css(selector) gives each element of an XML or HTML input that a CSS selector matches, in document order, and is a path expression, so path(css("a")), css("a").&href |= ..., del(css(".ad")) and stury edit reach the matched elements alone. Another input, and a selector out of the static part of Selectors Level 4, are errors. See docs/cli.md, "Builtins beyond jq".
+.BI \-\-plan\-out " file"
+Write the chosen execution plan pin as compact JSON (\fBroute\fR,
+\fBframing\fR, \fBparallel\fR, \fBhint\fR, \fBdemand_kind\fR,
+\fBformat\fR) to \fIfile\fR.
+.TP
+.BI \-\-plan\-file " file"
+Verify that the chosen execution plan matches the JSON pin in \fIfile\fR;
+exit 1 on mismatch without executing.
+.TP
+.B \-\-skip\-bad
+In filter runs and \fBcheck\fR, report and skip bad records, continue
+processing, print a summary count to stderr, and exit 5 if any record
+failed.
+Cannot combine with \fB\-\-stream\-errors\fR.
+.TP
+.BI \-\-quarantine " file"
+Implies \fB\-\-skip\-bad\fR.
+Writes each rejected record (parse or schema failure) as a JSONL object to
+\fIfile\fR.
+In \fBcheck \-\-schema \-\-quarantine\fR, valid records pass through to
+stdout.
+.TP
+.BI \-\-redact " /ptr"
+Repeatable RFC 6901 JSON Pointer redacting offending values at or below
+\fI/ptr\fR in \fB\-\-report problem\fR and \fB\-\-quarantine\fR messages.
+.SS Format\-Specific Options
+.TP
+\fB\-\-delimiter\fR \fIc\fR, \fB\-\-comment\fR \fIc\fR, \fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-ragged\fR, \fB\-\-lazy\-quotes\fR
+Input options for CSV, TSV, and plain DSV (\fB\-\-infer\fR also types
+unescaped scalar text in XML and HTML).
+.TP
+\fB\-\-out\-delimiter\fR \fIc\fR, \fB\-\-out\-comment\fR \fIc\fR, \fB\-\-out\-no\-header\fR, \fB\-\-crlf\fR, \fB\-\-grow\-header\fR
+Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
+suppresses the header row of \fB\-\-to table\fR).
+.TP
+\fB\-\-yaml\-schema\fR \fIcore|json|failsafe\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
+YAML 1.2 schema dialect for YAML input or output (\fB\-\-to yaml\fR,
+default \fBcore\fR), \fB<<\fR merge key expansion, and alias
+byte\-expansion cap (default max(8 MiB, 100 * input_bytes)).
+.TP
+\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-expansion\-limit\fR \fIn\fR, \fB\-\-unread\-entities\fR
+XML repeated\-element array normalization (\fBschema\fR requires
+\fB\-\-schema\fR), internal DTD entity expansion cap (default
+max(8 MiB, 100 * input_bytes)), and undeclared entity handling.
+.SS Editing, Formatting, Diff, and Schema Options
+.TP
+.B \-i\fR, \fB\-\-in\-place
+In \fBfmt\fR and \fBedit\fR, atomically rewrite each regular file via a
+temp file and rename.
+Refuses symlinks, special files, stdin (\fB\-\fR), and cross\-format
+\fB\-\-to\fR.
+.TP
+.B \-\-check
+In \fBfmt\fR and \fBedit\fR, write nothing to stdout, name files that would
+change on stderr, and exit 1 if any would change.
+.TP
+.B \-\-reflow\fR, \fB\-\-diff
+In \fBedit\fR: \fB\-\-reflow\fR permits container reformatting on layout
+conflicts; \fB\-\-diff\fR previews structural changes without writing the
+edited document.
+.TP
+\fB\-\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
+Options for \fBdiff\fR (\fB\-\-facts\fR also reports dropped facts in
+\fBfmt\fR).
+.TP
+\fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem\fR
+JSON Schema and SQL DDL validation, comparison, and reporting options.
+.TP
+\fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
+Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
+\fBschema sample\fR (\fB\-\-count\fR, \fB\-\-seed\fR, \fB\-\-invalid\fR,
+\fB\-\-comments\fR), and \fBschema odin\fR/\fBgen\fR (\fB\-\-package\fR).
+.SS Parallelism and Budgets
+.TP
+.BI \-\-threads " n"
+Worker thread count (\fIn\fR >= 1).
+Defaults to scaling with available cores on large inputs and multi\-file
+runs; \fB\-\-threads 1\fR disables worker threads.
+.TP
+\fB\-\-max\-depth\fR \fIn\fR, \fB\-\-max\-memory\fR \fIn\fR, \fB\-\-max\-steps\fR \fIn\fR, \fB\-\-max\-nodes\fR \fIn\fR
+Resource budgets for container nesting depth (default 10000), query heap
+bytes, evaluator steps, and document tape nodes (all three unlimited by
+default).
 .SH EXIT STATUS
-As jq: 1 under \-e when the last output is false or null, 2 for a usage or file error or output that cannot be written (a closed stdout included, except under check, fmt \-\-check and fmt \-\-in\-place), 3 for a filter that does not compile, 4 under \-e when there is no output, 5 for invalid input or an error on the last input. \fBfmt \-\-check\fR and \fBedit \-\-check\fR exit 1 when a file would change, and \fBdiff\fR when the inputs differ or compatibility is not proven. \fBcheck \-\-schema\fR and \fBfmt \-\-schema\fR exit 1 when an input parses and fails the schema, and 5 when one does not parse; \fBcheck \-\-filter\fR exits 1 after a refusal. \fBschema sample\fR and \fBschema gen\fR exit 1 for a schema they cannot answer, and \fBschema infer\fR 5 for an input it cannot describe. A schema that does not compile is exit 2.
+.TP
+.B 0
+Success (valid input, no diff, matching plan, or truthy last output under
+\fB\-e\fR).
+.TP
+.B 1
+Falsy (\fBfalse\fR or \fBnull\fR) last output under \fB\-e\fR; schema
+validation failure; formatting or edit needed under \fB\-\-check\fR;
+differences or failed \fB\-\-compat\fR in \fBdiff\fR; plan mismatch under
+\fB\-\-plan\-file\fR; unsatisfiable \fBschema sample\fR or unrepresentable
+\fBschema odin\fR.
+.TP
+.B 2
+Usage error, invalid option combination, unreadable file, schema compile
+failure, binary output to a terminal, or I/O write error.
+.TP
+.B 3
+jq or JSONPath compile error.
+.TP
+.B 4
+No output produced under \fB\-e\fR.
+.TP
+.B 5
+Parse error, runtime filter error, edit refusal, budget exceeded, or
+skipped bad records under \fB\-\-skip\-bad\fR.
+.TP
+.I N
+Explicit exit code passed to \fBhalt_error(\fIN\fB)\fR.
+.SH EXAMPLES
+Query a JSON document with a jq filter:
+.PP
+.RS
+.EX
+stury '.services[] | select(.enabled) | .name' config.json
+.EE
+.RE
+.PP
+Evaluate an RFC 9535 JSONPath query with source provenance:
+.PP
+.RS
+.EX
+stury \-\-jsonpath \-\-where '$.items[?@.ok].id' data.yaml
+.EE
+.RE
+.PP
+Validate a YAML file against a JSON Schema with RFC 9457 Problem Details
+output:
+.PP
+.RS
+.EX
+stury check \-\-schema schema.json \-\-report problem \-\-redact /auth/token config.yaml
+.EE
+.RE
+.PP
+Convert TOML to a GitHub\-Flavored Markdown table:
+.PP
+.RS
+.EX
+stury fmt \-\-to markdown config.toml
+.EE
+.RE
+.PP
+Edit a TOML or JSONC file in place while preserving comments and untouched
+layout:
+.PP
+.RS
+.EX
+stury edit \-i '.server.port = 9090' config.toml
+.EE
+.RE
+.PP
+Compare two files by element key or check backward schema compatibility:
+.PP
+.RS
+.EX
+stury diff \-\-key .users=id old.yaml new.yaml
+stury schema diff \-\-compat backward v1.schema.json v2.schema.json
+.EE
+.RE
+.SH ENVIRONMENT
+.TP
+.B HOME
+Home directory used to locate the user's default jq library file
+(\fI~/.jq\fR).
+Falls back to \fBUSERPROFILE\fR on Windows.
+.TP
+.B NO_COLOR
+When set to a non\-empty value, disables automatic color output on terminals
+(unless overridden by \fB\-C\fR).
+.TP
+.B JQ_COLORS
+Colon\-separated ANSI SGR codes overriding default syntax highlight colors
+(same format as jq).
+.SH DIFFERENCES FROM JQ 1.8.2
+.IP \(bu 2
+JSON input is strict RFC 8259 (rejects leading zeros, lone UTF\-16
+surrogates, invalid UTF\-8, and \fBNaN\fR in \fBfromjson\fR).
+Use \fB\-\-from jsonc\fR or \fB\-\-from json5\fR for relaxed JSON.
+.IP \(bu 2
+Integers are exact past 2^53 while non\-integer decimals are IEEE 754
+doubles (no decNumber; \fBhave_decnum\fR is \fBfalse\fR), and \fB\-0.0\fR
+renders as \fB0\fR.
+.IP \(bu 2
+Binary strings from CBOR, MessagePack, and YAML \fB!!binary\fR have native
+\fBtype == "bytes"\fR and serialize to JSON as base64.
+.IP \(bu 2
+Path steps \fB{"fact": "..."}\fR (shorthand \fB.@comment\fR, \fB.&attr\fR)
+read and edit node metadata facts.
+.IP \(bu 2
+\fBlimit\fR and \fBskip\fR validate that their count is numeric eagerly,
+and update bodies destructuring with \fB?//\fR evaluate cleanly.
+.IP \(bu 2
+\fBstrftime\fR follows glibc C\-locale formatting on all platforms,
+\fBgamma\fR is always log\-gamma, \fBgmtime\fR does not overflow past year
+2^31, \fBsort\fR preserves input order on \fBnan\fR keys, and
+\fBerf\fR/\fBerfc\fR/\fBjn\fR/\fByn\fR use pure\-Odin implementations
+(bit\-exact across platforms; may differ by 1 ULP from platform libm).
+.IP \(bu 2
+Regular expressions use stury's Oniguruma\-compatible engine with Unicode
+17.0 properties and linear\-time handling of ambiguous loops.
+.IP \(bu 2
+\fB\-\-argfile\fR, \fB\-\-run\-tests\fR, \fB\-\-debug\-dump\-disasm\fR, and
+\fB\-\-debug\-trace\fR are not supported.
 .SH SEE ALSO
 .BR jq (1),
-docs/cli.md in stury's source.
+.UR https://github.com/filip\-41/stury
+stury repository and documentation
+.UE
+(\fIdocs/cli.md\fR, \fIdocs/guide.md\fR, \fIdocs/capi.md\fR)

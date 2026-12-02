@@ -1,112 +1,205 @@
-// The records of HTML and the answers iterator: a text is one record, from the reader's position to the input's end,
-// and the iterator gives the answers `each_answer` gives.
+// HTML5 records framing: `.Concatenated` (whole text record) and `.Members` (container members in document order, including path navigation and pieces).
 package html_tests
 
 import "core:fmt"
 import "core:strings"
 import "core:testing"
-import core "../../core"
-import records "../../core/records"
-import html ".."
-import testkit "../../testkit"
+import "stury:html"
+import "stury:lib/core/tape"
+import "stury:testkit"
 
 @(private = "file")
 RECORD_TEXT :: "<!doctype html><!-- lead --><p>1<p>2</p><table><td>x</table>\n<!-- tail -->"
 
-// Every record form frames and judges the text as one record, a reader that gets `record_docs` builds and scans it,
-// a record read from a byte past the first starts there, and a stream is one record once its input has ended.
+@(test)
+every_record_form_reads_a_text :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := transmute([]u8)string(RECORD_TEXT)
+	r := html.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [2]tape.Record
+	testing.expect_value(t, html.records_validate(&r, out[:]), 0)
+	testing.expect_value(t, r.index, 1)
+	testing.expect_value(t, r.err, nil)
+
+	path := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
+	f := html.records_open(src)
+	defer tape.destroy_records(&f)
+	answers: [2]tape.Span_Answer
+	testing.expect_value(t, html.records_find(&f, path, out[:], answers[:]), 1)
+	testing.expect_value(t, out[0].err, nil)
+	testing.expect_value(t, out[0].lo, 0)
+	testing.expect_value(t, out[0].hi, u64(len(src)))
+	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "x")
+	whole, _ := html.find(src, path)
+	testing.expect_value(t, answers[0], whole)
+
+	demand, _ := html.demand_of({path}, allocator = context.temp_allocator)
+	s := html.records_open(src)
+	defer tape.destroy_records(&s)
+	docs: [2]tape.Document
+	testing.expect_value(t, html.records_scan(&s, &demand, out[:], docs[:], {}, context.temp_allocator), 1)
+	at, p, _ := html.answer({doc = &docs[0]}, 0, 0)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&docs[0], at), "x")
+	testing.expect_value(t, s.err, nil)
+
+	chosen, err := html.reads(.Html).records(html.as(.Html), src, .Concatenated, {}, nil, context.allocator)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_records(chosen)
+	testing.expect_value(t, tape.records_validate(chosen, out[:]), 0)
+	testing.expect_value(t, chosen.index, 1)
+	testing.expect_value(t, chosen.err, nil)
+}
+
 @(test)
 a_record_is_the_rest_of_the_input :: proc(t: ^testing.T) {
-	src := transmute([]u8)string(RECORD_TEXT)
-	faults, err := html.records_validate(src, .Document)
-	testing.expect(t, err == nil && len(faults) == 0)
-	delete(faults)
-	it := html.records_open(src, .Document)
-	defer html.records_close(&it)
-	it.docs = html.record_docs(.Document)
-	n := 0
-	for rec in html.records_next(&it) {
-		testing.expect_value(t, string(rec.text), RECORD_TEXT)
-		doc, derr := html.records_build(&it, rec)
-		testkit.expect_nil(t, derr)
-		_, found := testkit.member_at(t, &doc, ".html.body.table.tbody.tr.td")
-		testing.expect(t, found)
-		html.destroy(&doc)
-		n += 1
-	}
-	testing.expect_value(t, n, 1)
-
-	each := 0
-	testkit.expect_nil(t, html.records_each(src, .Document, .Concatenated, testkit.count_records, &each))
-	testing.expect_value(t, each, 1)
-
-	testkit.expect_record_is_the_rest(t, RECORD_TEXT, 28, html.as(.Fragment))
-
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	b: strings.Builder
-	strings.builder_init(&b, context.temp_allocator)
-	for i in 0 ..< 20000 {
-		fmt.sbprintf(&b, "<li id=%d>t", i)
+	out: [2]tape.Record
+	empty := html.records_open(nil)
+	defer tape.destroy_records(&empty)
+	testing.expect_value(t, html.records_validate(&empty, out[:]), 0)
+	testing.expect_value(t, empty.index, 0)
+	testing.expect_value(t, empty.err, nil)
+
+	src := transmute([]u8)string("<p>1</p><div>2</div>")
+	r := html.records_open(src, .Concatenated, .Fragment)
+	defer tape.destroy_records(&r)
+	r.pos = 8
+	answers: [2]tape.Span_Answer
+	testing.expect_value(t, html.records_find(&r, {tape.Name("div")}, out[:], answers[:]), 1)
+	testing.expect_value(t, out[0].lo, 8)
+	testing.expect_value(t, out[0].hi, u64(len(src)))
+	testing.expect_value(t, out[0].err, nil)
+	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "2")
+
+	// Encoding fault shows up on validate.
+	bad := transmute([]u8)string("<meta charset=latin2><p>caf\xe9")
+	b := html.records_open(bad)
+	defer tape.destroy_records(&b)
+	testing.expect_value(t, html.records_validate(&b, out[:]), 1)
+	f, faulted := out[0].err.(tape.Fault)
+	testing.expect_value(t, faulted, true)
+	testing.expect_value(t, testkit.code_of(out[0].err), "encoding")
+	testing.expect_value(t, f.at, 14)
+
+	big := strings.builder_make(context.temp_allocator)
+	strings.write_string(&big, "<!DOCTYPE html><ul>")
+	for i in 0 ..< 10000 {
+		fmt.sbprintf(&big, "<li id=%d>t", i)
 	}
-	whole := strings.to_string(b)
-	testkit.expect_stream_is_one_record(t, whole, html.as(.Fragment))
+	strings.write_string(&big, "</ul>")
+	whole := transmute([]u8)strings.to_string(big)
+	w := html.records_open(whole)
+	defer tape.destroy_records(&w)
+	testing.expect_value(t, html.records_validate(&w, out[:]), 0)
+	testing.expect_value(t, w.index, 1)
+	testing.expect_value(t, w.err, nil)
 }
 
-// The iterator gives the answers `each_answer` gives and ends with its error, whatever its largest batch, for each
-// duplicate policy.
 @(test)
-answers_agree_with_each_answer :: proc(t: ^testing.T) {
-	run := testkit.Answer_Run {
-		each = proc(src: []u8, paths: []core.Path, variant: int, early: bool, out: ^[dynamic]core.Token_Answer) -> core.Error {
-			return html.each_answer(src, .Document, paths, out, testkit.collect_answer, {}, {dups = .Refuse if variant == 1 else .Last, stop_early = early})
-		},
-		iter = proc(src: []u8, paths: []core.Path, variant: int, early: bool, batch: int, out: ^[dynamic]core.Token_Answer) -> core.Error {
-			it := html.answers(src, .Document, paths, {}, {dups = .Refuse if variant == 1 else .Last, stop_early = early})
-			it.max_batch = batch
-			return testkit.drain_answers(&it, out)
-		},
+records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("<a/>")
+	out: [1]tape.Record
+	for framing in ([]tape.Framing{.Lines, .Seq, .Elements}) {
+		r := html.records_open(src, framing)
+		testing.expect(t, html.records_validate(&r, out[:]) == 0 && r.err == tape.Error(tape.Bad_Option{"framing"}))
 	}
-	testkit.expect_answers_agree(t, {RECORD_TEXT}, {".html.body.p", ".html.body[]", "..", ".html.body.table.tbody.tr.td", ".z"}, 2, run)
-}
-
-// `.Entries` gives the members of the element a path of names reaches, each read from the whole tree, with the ends
-// of its elements, and a fault ends the records at the byte `validate` gives.
-@(test)
-entries_are_the_members_of_a_container :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	src := "<ul><li>a<li>b <i>c</i><li><p>d</ul>"
-	LI :: "8 li \"a\"\n9 li {\"#text\":\"b \",\"i\":\"c\"}\n23 li {\"p\":\"d\"}\nend"
-	testkit.expect_entries(t, src, html.as(.Fragment), {"ul"}, LI)
-	testkit.expect_framings(t, html.CAPABILITIES, html.as(.Fragment))
-	it := html.records_open(transmute([]u8)src, .Fragment, framing = .Entries, entries = {"ul"})
-	testing.expect_value(t, testkit.entries_lines(&it), LI)
-	numbers := "<ul><li>&#55;<li>&#45;8<li>9</ul>"
-	testing.expect_value(t, testkit.entries_read(numbers, html.as(.Fragment), {"ul"}, int), "7\n-8\n9\nend")
+	for path in ([][]tape.Step{{tape.Name("a"), tape.All{}}}) {
+		at := html.records_open(src, .Members, .Fragment, {}, path)
+		testing.expect(t, html.records_validate(&at, out[:]) == 0 && at.err == tape.Error(tape.Bad_Option{"path"}))
+	}
+	whole := html.records_open(src, .Concatenated, .Fragment, {}, {tape.Name("a")})
+	testing.expect(t, html.records_validate(&whole, out[:]) == 0 && whole.err == tape.Error(tape.Bad_Option{"path"}))
+	p := tape.Pieces{last = true}
+	pieces_members := html.records_open(src, .Members, .Fragment, {pieces = &p})
+	testing.expect(t, html.records_validate(&pieces_members, out[:]) == 0 && pieces_members.err == tape.Error(tape.Bad_Option{"pieces"}))
 }
 
 @(private = "file")
-Record_Page :: struct {
-	html: struct {
-		body: struct {
-			p: string,
-		},
-	},
+member_lines :: proc(src: string, spec := html.Spec.Fragment, opts := html.Options{}, path: []tape.Step = nil) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	whole, _ := html.demand_of({{}}, nil, nil, true, context.temp_allocator)
+	r := html.records_open(transmute([]u8)src, .Members, spec, opts, path)
+	defer tape.destroy_records(&r)
+	out: [2]tape.Record
+	docs: [2]tape.Document
+	for {
+		n := html.records_scan(&r, &whole, out[:], docs[:], {}, context.temp_allocator)
+		for rec, k in out[:n] {
+			key := "#text" if rec.key.n == 0 else src[rec.key.lo:][:rec.key.n]
+			fmt.sbprintf(&b, "%d-%d %s %s%s\n", rec.lo, rec.hi, key, testkit.render_doc(&docs[k]), testkit.code_of(rec.err))
+		}
+		if n < len(out) {
+			break
+		}
+	}
+	fmt.sbprintf(&b, "end %s", testkit.code_of(r.err))
+	return strings.to_string(b)
 }
 
-// A text read into a value under `.Concatenated` is what `unmarshal` reads, and a read past the one record gives none.
 @(test)
-a_record_reads_into_a_value :: proc(t: ^testing.T) {
+members_are_container_records :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	context.allocator = context.temp_allocator
-	plan, perr := html.plan_make(Record_Page, .Document)
-	testkit.expect_nil(t, perr)
-	it := records.open(transmute([]u8)string("<!doctype html><title>t</title><p>hello"), html.as(.Document), .Concatenated)
-	defer records.close(&it)
-	v: Record_Page
-	err, more := records.read(&it, &v, &plan)
-	testkit.expect_nil(t, err)
-	testing.expect(t, more)
-	testing.expect_value(t, v.html.body.p, "hello")
-	_, more = records.read(&it, &v, &plan)
-	testing.expect(t, !more && it.fault == nil)
+	src := "<ul><li>a<li>b <i>c</i><li><p>d</ul>"
+	testing.expect_value(
+		t,
+		member_lines(src, .Fragment, {}, {tape.Name("ul")}),
+		"8-9 li a\n9-23 li {:b ,i:c}\n23-31 li {p:d}\nend ",
+	)
+	testing.expect_value(
+		t,
+		member_lines("<div><a>1</a>tail<b>2</b></div>", .Fragment, {}, {tape.Name("div")}),
+		"8-9 a 1\n13-17 #text tail\n20-21 b 2\nend ",
+	)
+	testing.expect_value(t, member_lines("<div>only text</div>", .Fragment, {}, {tape.Name("div")}), "5-14 #text only text\nend ")
+	testing.expect_value(t, member_lines("<div></div>", .Fragment, {}, {tape.Name("div")}), "end ")
+	testing.expect_value(t, member_lines("<div></div>", .Fragment, {}, {tape.Name("none")}), "end ")
+	// Whole document records yield `html`, or navigate down `.html.body.ul`.
+	testing.expect_value(
+		t,
+		member_lines("<!doctype html><ul><li>a<li>b</ul>", .Html, {}, {tape.Name("html"), tape.Name("body"), tape.Name("ul")}),
+		"23-24 li a\n28-29 li b\nend ",
+	)
+}
+
+@(test)
+members_budget_memory_lives_across_batches :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := transmute([]u8)string("<ul><li>one</li><li>two</li><li>three</li><li>four</li><li>five</li></ul>")
+	demand, derr := html.demand_of({{}}, nil, nil, false, context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+
+	// Open `.Members` with explicit `budget.memory` and read in multiple batches so `r.held.allocator` outlives batch calls.
+	r := html.records_open(src, .Members, .Fragment, {budget = {memory = 1 << 20}}, {tape.Name("ul")})
+	defer tape.destroy_records(&r)
+
+	total := 0
+	for {
+		out: [2]tape.Record
+		docs: [2]tape.Document
+		n := html.records_scan(&r, &demand, out[:], docs[:], {}, context.temp_allocator)
+		for k in 0 ..< n {
+			testing.expect_value(t, out[k].err, nil)
+			total += 1
+		}
+		if n < len(out) {
+			break
+		}
+	}
+	testing.expect_value(t, r.err, nil)
+	testing.expect_value(t, total, 5)
+
+	// Tight memory budget in `.Members` returns `Exceeded{.Memory}` cleanly without panicking.
+	tight := html.records_open(src, .Members, .Fragment, {budget = {memory = 128}}, {tape.Name("ul")})
+	defer tape.destroy_records(&tight)
+	tout: [2]tape.Record
+	testing.expect_value(t, html.records_validate(&tight, tout[:]), 0)
+	te, is_ex := tight.err.(tape.Exceeded)
+	testing.expect(t, is_ex && te.kind == .Memory)
 }

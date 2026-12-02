@@ -1,0 +1,205 @@
+// The entries a failed `oneOf` or `anyOf` gives with a sink, over factored and held arms.
+package check_test
+
+import "core:slice"
+import "core:strings"
+import "core:testing"
+import "stury:lib/core/tape"
+import "stury:lib/schema/check"
+import "stury:test/mock"
+import "stury:test/util"
+
+// Roots: 0 is a `oneOf` beside a member `k`, 5 is that `oneOf` under `wrap` beside `n`, 7 is an `anyOf` over the `oneOf`
+// and an object needing `c`, 9 is an `anyOf` beside `k`. The first arm holds an object `o` needing `d`. `@` takes the text that holds the choice nodes unfactored.
+@(private = "file")
+CHOICES_IR :: `{"root":ROOT,"uri":"",
+"nodes":[{"k":"o","one_of":[2,4],"object":2,"resource":0@},
+{"k":"s","resource":0},
+{"k":"nbifsao","object":0,"resource":0},
+{"k":"i","resource":0},
+{"k":"nbifsao","object":1,"resource":0},
+{"k":"o","object":3,"resource":0},
+{"k":"o","one_of":[2,4],"resource":0@},
+{"k":"o","any_of":[6,8],"resource":0@},
+{"k":"nbifsao","object":4,"resource":0},
+{"k":"o","any_of":[2,4],"object":2,"resource":0@},
+{"k":"o","object":5,"resource":0}],
+"arrays":[],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":3,"required":true},{"name":"o","node":10}]},
+{"additional":-1,"keys":-1,"members":[{"name":"b","node":1,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"k","node":1}]},
+{"additional":-1,"keys":-1,"members":[{"name":"wrap","node":6},{"name":"n","node":3}]},
+{"additional":-1,"keys":-1,"members":[{"name":"c","node":3,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"d","node":3,"required":true}]}],
+"anchors":[],"names":[],"bases":[]}`
+
+@(private = "file")
+Want_Entry :: struct {
+	kind:     check.Error_Kind,
+	instance: string,
+	keyword:  string,
+}
+
+@(private = "file")
+choices_plan :: proc(t: ^testing.T, root: string, held: bool, loc := #caller_location) -> check.Plan {
+	text, _ := strings.replace_all(CHOICES_IR, "ROOT", root, context.temp_allocator)
+	text, _ = strings.replace_all(text, "@", `,"unique":true` if held else "", context.temp_allocator)
+	return mock.ir_compile(t, text, loc = loc)
+}
+
+// The entries of `input` checked streamed or built with a sink.
+@(private = "file")
+entries_of :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, on_doc: bool, loc := #caller_location) -> []Want_Entry {
+	sink: check.Sink
+	check.sink_init(&sink)
+	defer check.sink_destroy(&sink)
+	r: check.Result
+	if on_doc {
+		doc, berr := mock.build_text(input)
+		testing.expectf(t, berr == nil, "build of %q: %v", input, berr, loc = loc)
+		defer tape.destroy(&doc)
+		r = check.check_document(&doc, plan, opts, &sink)
+	} else {
+		r = mock.check_text(input, plan, opts = opts, sink = &sink)
+	}
+	defer check.result_destroy(&r)
+	testing.expectf(t, !r.valid, "%q (doc %v) passed", input, on_doc, loc = loc)
+	got := make([]Want_Entry, len(sink.entries), context.temp_allocator)
+	for e, i in sink.entries {
+		inst, _ := strings.clone(e.instance_location, context.temp_allocator)
+		kw, _ := strings.clone(e.keyword_location, context.temp_allocator)
+		got[i] = {e.kind, inst, kw}
+	}
+	return got
+}
+
+// Checks `input` streamed and built with a sink and expects exactly `want`, in order.
+@(private = "file")
+expect_entries :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, want: []Want_Entry, loc := #caller_location) {
+	for on_doc in ([?]bool{false, true}) {
+		got := entries_of(t, plan, input, opts, on_doc, loc)
+		testing.expectf(t, slice.equal(got, want), "%q (doc %v):\n  got  %v\n  want %v", input, on_doc, got, want, loc = loc)
+	}
+}
+
+// Without `arm_errors` a failed choice is one entry at its keyword, beside every failure outside it, whether its arms
+// are factored or held.
+@(test)
+test_failed_choice_is_named_once :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for held in ([?]bool{false, true}) {
+		one_of := choices_plan(t, "0", held)
+		defer check.plan_destroy(&one_of)
+		expect_entries(t, &one_of, `{"k":1}`, {}, {{.No_Arm, "", "/oneOf"}, {.Wrong_Kind, "/k", "/properties/k/type"}})
+		expect_entries(t, &one_of, `{"a":"x"}`, {}, {{.No_Arm, "", "/oneOf"}})
+		expect_entries(t, &one_of, `{"a":1,"b":"x"}`, {}, {{.Many_Arms, "", "/oneOf"}})
+		expect_entries(t, &one_of, `{"o":{},"k":1}`, {}, {{.No_Arm, "", "/oneOf"}, {.Wrong_Kind, "/k", "/properties/k/type"}})
+
+		any_of := choices_plan(t, "9", held)
+		defer check.plan_destroy(&any_of)
+		expect_entries(t, &any_of, `{"k":1}`, {}, {{.No_Arm, "", "/anyOf"}, {.Wrong_Kind, "/k", "/properties/k/type"}})
+		expect_entries(t, &any_of, `{"b":2}`, {}, {{.No_Arm, "", "/anyOf"}})
+
+		wrapped := choices_plan(t, "5", held)
+		defer check.plan_destroy(&wrapped)
+		expect_entries(t, &wrapped, `{"wrap":{"a":"x"},"n":"s"}`, {}, {{.No_Arm, "/wrap", "/properties/wrap/oneOf"}, {.Wrong_Kind, "/n", "/properties/n/type"}})
+
+		nested := choices_plan(t, "7", held)
+		defer check.plan_destroy(&nested)
+		expect_check(t, &nested, `{"c":1}`, true)
+		expect_entries(t, &nested, `{"c":"x"}`, {}, {{.No_Arm, "", "/anyOf"}})
+		expect_entries(t, &nested, `{"a":1,"b":"x","c":"x"}`, {}, {{.No_Arm, "", "/anyOf"}})
+	}
+}
+
+// With `arm_errors` a failed choice adds the errors of each failed arm, and factored and held arms give the same
+// entries in both modes.
+@(test)
+test_arm_errors_name_each_failed_arm :: proc(t: ^testing.T) {
+	util.deadline(t)
+	one_of := choices_plan(t, "0", false)
+	defer check.plan_destroy(&one_of)
+	expect_entries(t, &one_of, `{"a":"x"}`, {arm_errors = true}, {{.No_Arm, "", "/oneOf"}, {.Missing_Field, "", "/oneOf/1/required"}, {.Wrong_Kind, "/a", "/oneOf/0/properties/a/type"}})
+	expect_entries(t, &one_of, `{"a":1,"b":"x"}`, {arm_errors = true}, {{.Many_Arms, "", "/oneOf"}})
+	expect_entries(t, &one_of, `{"o":{}}`, {arm_errors = true}, {
+		{.No_Arm, "", "/oneOf"}, {.Missing_Field, "", "/oneOf/0/required"}, {.Missing_Field, "", "/oneOf/1/required"},
+		{.Missing_Field, "/o", "/oneOf/0/properties/o/required"},
+	})
+	nested := choices_plan(t, "7", false)
+	defer check.plan_destroy(&nested)
+	expect_entries(t, &nested, `{"c":"x"}`, {arm_errors = true}, {
+		{.No_Arm, "", "/anyOf"}, {.No_Arm, "", "/anyOf/0/oneOf"}, {.Missing_Field, "", "/anyOf/0/oneOf/0/required"},
+		{.Missing_Field, "", "/anyOf/0/oneOf/1/required"}, {.Wrong_Kind, "/c", "/anyOf/1/properties/c/type"},
+	})
+
+	cases := [?][2]string{
+		{"0", `{"k":1}`}, {"0", `{"a":"x"}`}, {"0", `{"a":1,"b":"x","k":[]}`}, {"0", `{"o":{},"k":1}`}, {"0", `{"a":1,"o":{"d":"x"},"b":3}`},
+		{"9", `{"k":1}`}, {"9", `{"b":2}`},
+		{"5", `{"wrap":{"a":"x"},"n":"s"}`}, {"5", `{"wrap":{"a":1,"b":"x"}}`},
+		{"7", `{"c":"x"}`}, {"7", `{"a":1,"b":"x","c":"x"}`}, {"7", `{"a":"x","c":null}`},
+	}
+	for c in cases {
+		factored, held := choices_plan(t, c[0], false), choices_plan(t, c[0], true)
+		defer check.plan_destroy(&factored)
+		defer check.plan_destroy(&held)
+		expect_check(t, &factored, c[1], false)
+		expect_check(t, &held, c[1], false)
+		for arm_errors in ([?]bool{false, true}) {
+			for on_doc in ([?]bool{false, true}) {
+				a := entries_of(t, &factored, c[1], {arm_errors = arm_errors}, on_doc)
+				b := entries_of(t, &held, c[1], {arm_errors = arm_errors}, on_doc)
+				testing.expectf(t, slice.equal(a, b), "root %s %q (arm_errors %v, doc %v):\n  factored %v\n  held     %v", c[0], c[1], arm_errors, on_doc, a, b)
+			}
+		}
+	}
+}
+
+// A root object with `a` an integer, `if` it holds `k` `then` (or `else`, by COND) `b` is a string and `c.d` a string,
+// and `not` a string `z`.
+@(private = "file")
+IF_NOT_IR :: `{"root":0,"uri":"",
+"nodes":[{"k":"o","object":0,"cond":COND,"not":3,"resource":0},
+{"k":"nbifsao","object":1,"resource":0},
+{"k":"nbifsao","object":2,"resource":0},
+{"k":"nbifsao","object":3,"resource":0},
+{"k":"i","resource":0},
+{"k":"s","resource":0},
+{"k":"nbifsao","resource":0},
+{"k":"nbifsao","object":4,"resource":0}],
+"arrays":[],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":4}]},
+{"additional":-1,"keys":-1,"members":[{"name":"k","node":6,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"b","node":5},{"name":"c","node":7}]},
+{"additional":-1,"keys":-1,"members":[{"name":"z","node":5,"required":true}]},
+{"additional":-1,"keys":-1,"members":[{"name":"d","node":5}]}],
+"anchors":[],"names":[],"bases":[]}`
+
+// Without `arm_errors`, a factored value under `not` and `if` names a failed `not` once and keeps the errors of the
+// branch its condition picks.
+@(test)
+test_basic_errors_under_not_and_if :: proc(t: ^testing.T) {
+	util.deadline(t)
+	for cond in ([?]string{"[1,2,-1]", "[1,-1,2]"}) {
+		text, _ := strings.replace_all(IF_NOT_IR, "COND", cond, context.temp_allocator)
+		plan := mock.ir_compile(t, text)
+		defer check.plan_destroy(&plan)
+		testing.expectf(t, .Factored in plan.records[0].flags, "cond %s: root not factored", cond)
+		then := cond == "[1,2,-1]"
+		expect_check(t, &plan, `{"k":1,"a":"x","b":2,"c":{"d":3}}`, false)
+		expect_check(t, &plan, `{"k":1,"b":2,"c":{"d":3}}`, !then)
+		expect_check(t, &plan, `{"a":"x","b":2,"c":{"d":3}}`, false)
+		expect_check(t, &plan, `{"z":"q","b":2}`, false)
+		expect_check(t, &plan, `{"k":1,"z":"q","b":2}`, false)
+		expect_check(t, &plan, `{"z":1,"b":"s","c":{"d":"x"}}`, true)
+		expect_check(t, &plan, `{"k":1,"a":2}`, true)
+	}
+	text, _ := strings.replace_all(IF_NOT_IR, "COND", "[1,2,-1]", context.temp_allocator)
+	plan := mock.ir_compile(t, text)
+	defer check.plan_destroy(&plan)
+	expect_entries(t, &plan, `{"k":1,"a":"x","b":2,"c":{"d":3},"z":"q"}`, {}, {
+		{.Not_Allowed, "", "/not"},
+		{.Wrong_Kind, "/a", "/properties/a/type"},
+		{.Wrong_Kind, "/b", "/then/properties/b/type"},
+		{.Wrong_Kind, "/c/d", "/then/properties/c/properties/d/type"},
+	})
+}

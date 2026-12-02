@@ -1,49 +1,212 @@
 package dsv_tests
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:math/rand"
-import "core:strconv"
+import "core:slice"
 import "core:strings"
-import "core:sync"
 import "core:testing"
-import core "../../core"
-import host "../../host"
-import typed "../../core/typed"
-import write "../../core/write"
-import records "../../core/records"
-import dsv ".."
-import testkit "../../testkit"
+import "stury:dsv"
+import "stury:lib/core/tape"
+import "stury:testkit"
 
-// The row reader against a model: a plain framer that honours quotes, then `validate` of the whole text, whose fault
-// ends the rows before the first whose line end is not before it.
+// The records of `src` with their errors, as a find with no path gives every record, read in batches of three, once
+// a validate is checked to keep of them, in order, those that do not read, to count them all and to end alike.
+@(private = "file")
+records_every :: proc(t: ^testing.T, src: []u8, spec := dsv.Spec.Csv, opts := dsv.Options{}, loc := #caller_location) -> (recs: []dsv.Record, end: tape.Error) {
+	got := make([dynamic]dsv.Record, context.temp_allocator)
+	out: [3]dsv.Record
+	answers: [3]dsv.Span_Answer
+	r := dsv.records_open(src, .Lines, spec, opts)
+	defer tape.destroy_records(&r)
+	for {
+		n := dsv.records_find(&r, nil, out[:], answers[:])
+		append(&got, ..out[:n])
+		if n < len(out) {
+			break
+		}
+	}
+	v := dsv.records_open(src, .Lines, spec, opts)
+	defer tape.destroy_records(&v)
+	k := 0
+	for {
+		n := dsv.records_validate(&v, out[:])
+		for rec in out[:n] {
+			for k < len(got) && got[k].err == nil {
+				k += 1
+			}
+			testing.expectf(t, k < len(got) && got[k] == rec, "%q: validate keeps %v, a find %v", src, rec, got[k] if k < len(got) else dsv.Record{}, loc = loc)
+			k += 1
+		}
+		if n < len(out) {
+			break
+		}
+	}
+	for k < len(got) && got[k].err == nil {
+		k += 1
+	}
+	testing.expectf(t, k == len(got) && v.err == r.err && v.index == r.index, "%q: validate ends after %d records with %v, a find after %d with %v", src, v.index, v.err, r.index, r.err, loc = loc)
+	return got[:], r.err
+}
+
+// The records of a text are its rows past the header, each read alone with the header's keys. A row that faults ends
+// at its line end, and the records go on at the next.
+@(test)
+records_read_each_row :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := transmute([]u8)string("a,b\n1,2\n3\n\"x\ny\",4\r\n\n5,6")
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [8]dsv.Record
+	every, end := records_every(t, src)
+	n := copy(out[:], every)
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, end, nil)
+	spans := []string{"1,2", "3", "\"x\ny\",4", "5,6"}
+	for i in 0 ..< min(n, 4) {
+		testing.expectf(t, string(src[out[i].lo:out[i].hi]) == spans[i], "record %d: %q", i, src[out[i].lo:out[i].hi])
+		testing.expectf(t, (out[i].err == nil) == (i != 1), "record %d: %v", i, out[i].err)
+	}
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	answers: [8]dsv.Span_Answer
+	n = dsv.records_find(&r, []tape.Step{tape.Name("b")}, out[:], answers[:])
+	testing.expect_value(t, n, 4)
+	testing.expect(t, answers[0].outcome == .Found && string(src[answers[0].lo:answers[0].hi]) == "2")
+	testing.expect(t, answers[2].outcome == .Found && string(src[answers[2].lo:answers[2].hi]) == "4")
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	demand, _ := tape.demand_of([][]tape.Step{{}}, allocator = context.temp_allocator)
+	docs: [8]dsv.Document
+	n = dsv.records_scan(&r, &demand, out[:], docs[:])
+	testing.expect_value(t, n, 4)
+	testing.expectf(t, render(&docs[3]) == `{"a":"5","b":"6"}`, "%s", render(&docs[3]))
+	for &d in docs[:n] {
+		dsv.destroy(&d)
+	}
+}
+
+// A step budget no record reaches changes no record's verdict, whichever way the text is generated.
+@(test)
+records_validate_agrees_with_a_counting_walk :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	for _ in 0 ..< 300 {
+		src, spec, opts := random_text()
+		counted := opts
+		counted.budget.steps = 1 << 40
+		plain := dsv.records_open(src, .Lines, spec, opts)
+		defer tape.destroy_records(&plain)
+		steps := dsv.records_open(src, .Lines, spec, counted)
+		defer tape.destroy_records(&steps)
+		a, b: [16]dsv.Record
+		n := dsv.records_validate(&plain, a[:])
+		m := dsv.records_validate(&steps, b[:])
+		if !testing.expectf(t, n == m && plain.err == steps.err, "%q: %d records %v, counted %d %v", src, n, plain.err, m, steps.err) {
+			continue
+		}
+		for i in 0 ..< n {
+			testing.expectf(t, a[i] == b[i], "%q: record %d is %v, counted %v", src, i, a[i], b[i])
+		}
+	}
+}
+
+
+// A user of the records reads a record's cell by its column's name with `records_find`, and every cell by place with a
+// `records_scan` of the path `.[]`, whose k-th answer is the k-th cell. Neither takes a document per record from the
+// caller or a loop over the record's members, and a quoted cell reads decoded.
+
+@(private = "file")
+ROWS :: "name,qty,note\nbolt,12,\"a,\"\"b\"\"\"\n\"nut\",3,\nwasher,7,x\n"
+
+@(test)
+a_records_user_reads_a_cell_by_column_name :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(ROWS)
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [8]dsv.Record
+	answers: [8]dsv.Span_Answer
+	n := dsv.records_find(&r, []dsv.Step{dsv.Name("note")}, out[:], answers[:])
+	testing.expect_value(t, n, 3)
+	want := [3]string{`a,"b"`, "", "x"}
+	buf: [16]u8
+	for i in 0 ..< n {
+		text, _ := dsv.node_text(dsv.as(.Csv), src, dsv.answer_node(answers[i]), buf[:])
+		testing.expectf(t, answers[i].outcome == .Found && text == want[i], "record %d: %v %q", i, answers[i].outcome, text)
+	}
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	n = dsv.records_find(&r, []dsv.Step{dsv.Name("price")}, out[:], answers[:])
+	testing.expect_value(t, n, 3)
+	testing.expect(t, answers[0].outcome == .Missing)
+}
+
+@(test)
+a_records_user_reads_a_cell_by_place :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(ROWS)
+	demand, derr := dsv.demand_of({{dsv.All{}}})
+	defer dsv.destroy(&demand)
+	testing.expect_value(t, derr, nil)
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [8]dsv.Record
+	docs: [8]dsv.Document
+	n := dsv.records_scan(&r, &demand, out[:], docs[:])
+	defer for &d in docs[:n] {
+		dsv.destroy(&d)
+	}
+	testing.expect_value(t, n, 3)
+	want := [3][3]string{{"bolt", "12", `a,"b"`}, {"nut", "3", ""}, {"washer", "7", "x"}}
+	buf: [16]u8
+	for i in 0 ..< n {
+		for j in 0 ..< 3 {
+			at, p, ok := dsv.answer({&docs[i], nil}, 0, j)
+			text, _ := dsv.node_text(&docs[i], at, buf[:])
+			testing.expectf(t, ok && p == .Found && text == want[i][j], "record %d cell %d: %v %q", i, j, p, text)
+		}
+		_, _, past := dsv.answer({&docs[i], nil}, 0, 3)
+		testing.expect(t, !past)
+	}
+}
+
+// Under `no_header` a record is an array, and a path of its place names the cell.
+@(test)
+a_records_user_reads_a_cell_of_a_row_without_a_header_by_place :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a,b\nc,d\n")
+	r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{no_header = true}})
+	defer tape.destroy_records(&r)
+	out: [4]dsv.Record
+	answers: [4]dsv.Span_Answer
+	n := dsv.records_find(&r, []dsv.Step{dsv.Index(1)}, out[:], answers[:])
+	testing.expect_value(t, n, 2)
+	buf: [4]u8
+	want := [2]string{"b", "d"}
+	for i in 0 ..< n {
+		text, _ := dsv.node_text(dsv.as(.Csv), src, dsv.answer_node(answers[i]), buf[:])
+		testing.expectf(t, text == want[i], "record %d: %q", i, text)
+	}
+}
 
 @(private = "file")
 Model_Row :: struct {
 	at, hi: u64,
 }
 
+// Frames `src` byte by byte, honouring quotes, until the whole text's fault. Gives the rows past the header.
 @(private = "file")
-validate_as :: proc(src: string, spec: dsv.Spec, opts: dsv.Options) -> Maybe(core.Fault) {
-	switch spec {
-	case .Csv:   return testkit.fault_of(dsv.validate(transmute([]u8)src, .Csv, opts))
-	case .Tsv:   return testkit.fault_of(dsv.validate(transmute([]u8)src, .Tsv, opts))
-	case .Plain: return testkit.fault_of(dsv.validate(transmute([]u8)src, .Plain, opts))
-	}
-	return nil
-}
-
-// Frames `src` byte by byte. Returns the rows, the end of the header's line, and the whole text's fault.
-@(private = "file")
-model_rows :: proc(src: string, spec: dsv.Spec, opts: dsv.Options) -> (out: [dynamic]Model_Row, header_end: int, fault: Maybe(core.Fault)) {
-	out = make([dynamic]Model_Row, context.temp_allocator)
-	fault = validate_as(src, spec, opts)
+model_rows :: proc(src: string, spec: dsv.Spec, opts: dsv.Options) -> (rows: [dynamic]Model_Row, fault: tape.Error) {
+	rows = make([dynamic]Model_Row, context.temp_allocator)
+	fault = dsv.validate(transmute([]u8)src, spec, opts)
 	delim: u8 = '\t' if spec == .Tsv else ','
-	header := !opts.no_header
+	d, _ := opts.format.(dsv.Dsv_Options)
+	header := !d.no_header
 	i := 3 if strings.has_prefix(src, "\xef\xbb\xbf") else 0
 	for i < len(src) {
-		if src[i] == '\n' || strings.has_prefix(src[i:], "\r\n") || opts.comment != 0 && src[i] == opts.comment {
+		if src[i] == '\n' || strings.has_prefix(src[i:], "\r\n") || d.comment != 0 && src[i] == d.comment {
 			for i < len(src) && src[i] != '\n' {
 				i += 1
 			}
@@ -72,95 +235,77 @@ model_rows :: proc(src: string, spec: dsv.Spec, opts: dsv.Options) -> (out: [dyn
 		if hi > i && src[hi - 1] == '\r' {
 			hi -= 1
 		}
-		if f, bad := fault.?; bad && u64(hi) >= f.at {
+		if f, bad := fault.(tape.Fault); bad && u64(hi) >= f.at {
 			return
 		}
 		if header {
-			header, header_end = false, j + 1
+			header = false
 		} else {
-			append(&out, Model_Row{u64(i), u64(hi)})
+			append(&rows, Model_Row{u64(i), u64(hi)})
 		}
 		i = j + 1
 	}
 	return
 }
 
-// Checks `records.next` and `records.validate` on `src` against the model.
-@(private = "file")
-expect_rows :: proc(t: ^testing.T, src: string, spec: dsv.Spec, opts: dsv.Options) -> bool {
-	want, _, fault := model_rows(src, spec, opts)
-	it := records.open(transmute([]u8)src, dsv.as(spec, opts))
-	defer records.close(&it)
-	n := 0
-	for rec in records.next(&it) {
-		if n >= len(want) || rec.at != want[n].at || u64(len(rec.text)) != want[n].hi - want[n].at {
-			testing.expectf(t, false, "%v %v %q: row %d at %d %q, want %v", spec, opts, src, n, rec.at, rec.text, want[n] if n < len(want) else Model_Row{})
-			return false
-		}
-		n += 1
-	}
-	if !testing.expectf(t, n == len(want) && it.fault == fault, "%v %v %q: %d rows, fault %v, want %d, %v", spec, opts, src, n, it.fault, len(want), fault) {
-		return false
-	}
-	faults, err := records.validate(transmute([]u8)src, dsv.as(spec, opts), .Lines, context.temp_allocator)
-	testing.expect_value(t, err, nil)
-	f, bad := fault.?
-	return testing.expectf(t, len(faults) == int(bad) && (!bad || faults[0] == f), "%v %q: check gave %v, want %v", spec, src, faults, fault)
-}
-
 @(private = "file", rodata)
 CELLS := []string{"a", "12", "", "\"q,x\"", "\"l\nm\"", "\"d\"\"q\"", "é", "b\\tc", "\"\"", " s ", "-3.5", "true"}
 
+// A seeded table of `rows` rows of three cells with blank lines, comment lines, ragged rows, CR LF line ends and a byte
+// order mark among them, in the quoting the spec reads.
 @(private = "file")
-seeded_rows :: proc(gen: rand.Generator, spec: dsv.Spec, rows: int, header := "") -> string {
+seeded_rows :: proc(spec: dsv.Spec, rows: int) -> string {
 	b := strings.builder_make(context.temp_allocator)
-	if rand.int_max(4, gen) == 0 {
+	if rand.int_max(4) == 0 {
 		strings.write_string(&b, "\xef\xbb\xbf")
 	}
 	delim: u8 = '\t' if spec == .Tsv else ','
-	width := 3
-	if header != "" {
-		strings.write_string(&b, header)
-		strings.write_byte(&b, '\n')
-	}
 	for r in 0 ..< rows {
-		switch rand.int_max(16, gen) {
-		case 0: strings.write_string(&b, "\n")
-		case 1: strings.write_string(&b, "#c\n")
+		switch rand.int_max(16) {
+		case 0:
+			strings.write_string(&b, "\n")
+		case 1:
+			strings.write_string(&b, "#c\n")
 		}
-		// A ragged row now and then.
-		n := width + (rand.int_max(3, gen) - 1 if rand.int_max(12, gen) == 0 else 0)
+		n := 3 + (rand.int_max(3) - 1 if rand.int_max(12) == 0 else 0)
 		for c in 0 ..< max(n, 1) {
 			if c > 0 {
 				strings.write_byte(&b, delim)
 			}
-			cell := rand.choice(CELLS, gen)
+			cell := rand.choice(CELLS)
 			if spec != .Csv && strings.contains_any(cell, "\"\n") {
 				cell = "w"
 			}
 			strings.write_string(&b, cell)
 		}
-		if r < rows - 1 || rand.int_max(2, gen) == 0 {
-			strings.write_string(&b, "\r\n" if rand.int_max(4, gen) == 0 else "\n")
+		if r < rows - 1 || rand.int_max(2) == 0 {
+			strings.write_string(&b, "\r\n" if rand.int_max(4) == 0 else "\n")
 		}
 	}
 	return strings.to_string(b)
 }
 
 @(private = "file")
-LAYOUTS := []dsv.Options{{}, {no_header = true}, {comment = '#'}, {no_header = true, comment = '#'}, {tolerate = {.Invalid_Utf8, .Ragged, .Bare_Quote}}}
+LAYOUTS := []dsv.Options {
+	{},
+	{format = dsv.Dsv_Options{no_header = true}},
+	{format = dsv.Dsv_Options{comment = '#'}},
+	{format = dsv.Dsv_Options{no_header = true, comment = '#'}},
+	{tolerate = {.Invalid_Utf8, .Ragged, .Bare_Quote}},
+}
 
+// The records of a text frame as a plain framer that honours quotes does, up to the byte the whole text's verdict
+// refuses. Every byte of seeded texts in turn becomes one that breaks or ends a row.
 @(test)
-rows_follow_the_model :: proc(t: ^testing.T) {
+records_frame_the_rows_a_model_frames :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x5c)
 	defer free_all(context.temp_allocator)
-	testkit.expect_framings(t, dsv.CAPABILITIES, dsv.as(.Csv))
-	state := rand.create(5)
-	gen := rand.default_random_generator(&state)
-	// Each byte of a text in turn becomes a byte that breaks or ends a row.
 	breakers := "\",\t\n\r\\x#\xff\xc3"
-	for round in 0 ..< 120 {
+	for round in 0 ..< testkit.rounds(30) {
 		spec := dsv.Spec(round % 3)
-		src := seeded_rows(gen, spec, 1 + rand.int_max(6, gen))
+		src := seeded_rows(spec, 1 + rand.int_max(6))
 		buf := make([]u8, len(src), context.temp_allocator)
 		for i in -1 ..< len(src) {
 			for c in transmute([]u8)breakers {
@@ -169,7 +314,7 @@ rows_follow_the_model :: proc(t: ^testing.T) {
 					buf[i] = c
 				}
 				for opts in LAYOUTS {
-					if !expect_rows(t, string(buf), spec, opts) {
+					if !records_match_model(t, string(buf), spec, opts) {
 						return
 					}
 				}
@@ -182,869 +327,719 @@ rows_follow_the_model :: proc(t: ^testing.T) {
 	}
 }
 
-// Texts of more rows than a batch holds, and of rows too wide for its buffer, restart the walk between rows.
+@(private = "file")
+records_match_model :: proc(t: ^testing.T, src: string, spec: dsv.Spec, opts: dsv.Options) -> bool {
+	want, fault := model_rows(src, spec, opts)
+	out, end := records_every(t, transmute([]u8)src, spec, opts)
+	n := len(out)
+	for i in 0 ..< min(n, len(want)) {
+		if !testing.expectf(t, out[i].lo == want[i].at && out[i].hi == want[i].hi && out[i].err == nil, "%v %v %q: row %d is %v, want %v", spec, opts, src, i, out[i], want[i]) {
+			return false
+		}
+	}
+	if fault == nil {
+		return testing.expectf(t, n == len(want) && end == nil, "%v %v %q: %d rows %v, want %d", spec, opts, src, n, end, len(want))
+	}
+	return testing.expectf(t, n >= len(want), "%v %v %q: %d rows, want the %d before the fault %v", spec, opts, src, n, len(want), fault)
+}
+
+// Under `infer` an unquoted number, `true` or `false` of a record's cell is that kind, a quoted one is a string, and an
+// empty one is null.
 @(test)
-rows_across_batches :: proc(t: ^testing.T) {
+record_cells_take_the_inferred_kinds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a,b,c,d,e\n1,\"2\",true,\"false\",\n")
+	r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	defer tape.destroy_records(&r)
+	out: [2]dsv.Record
+	docs: [2]dsv.Document
+	demand, _ := dsv.demand_of({{tape.All{}}})
+	defer dsv.destroy(&demand)
+	n := dsv.records_scan(&r, &demand, out[:], docs[:])
+	defer for &d in docs[:n] {
+		dsv.destroy(&d)
+	}
+	testing.expect_value(t, n, 1)
+	kinds := [5]tape.Kind{.Number, .String, .True, .String, .Null}
+	texts := [5]string{"1", "2", "true", "false", ""}
+	for want, i in kinds {
+		node, p, _ := dsv.answer({&docs[0], nil}, 0, i)
+		text, _ := text_of(&docs[0], node)
+		testing.expectf(t, p == .Found && docs[0].nodes[node].kind == want && text == texts[i], "cell %d: %v %v %q", i, p, docs[0].nodes[node].kind, text)
+	}
+}
+
+// Under `.Ragged` a record wider than the header names its cells past the header's last by position, and a header cell
+// of that name takes the same path, which reads the record's last cell of it.
+@(test)
+records_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("3,b\n1,2\n4,5,6,7\n")
+	opts := dsv.Options {
+		tolerate = {.Ragged},
+	}
+	out: [4]dsv.Record
+	answers: [4]dsv.Span_Answer
+	for c in ([]struct {
+			name: string,
+			want: [2]string,
+		}{{"4", {"", "7"}}, {"3", {"1", "6"}}, {"b", {"2", "5"}}}) {
+		r := dsv.records_open(src, .Lines, .Csv, opts)
+		defer tape.destroy_records(&r)
+		n := dsv.records_find(&r, []tape.Step{tape.Name(c.name)}, out[:], answers[:])
+		testing.expect_value(t, n, 2)
+		for i in 0 ..< min(n, 2) {
+			text := string(src[answers[i].lo:answers[i].hi]) if answers[i].outcome == .Found else ""
+			testing.expectf(t, text == c.want[i], "name %q record %d: %q", c.name, i, text)
+		}
+	}
+}
+
+// A text of more records than a batch holds, and one record of 50000 cells, read in batches of three, frame as a
+// quote-honouring framer does.
+@(test)
+records_across_batches_frame_as_a_model_does :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x3b)
 	defer free_all(context.temp_allocator)
-	state := rand.create(6)
-	gen := rand.default_random_generator(&state)
-	breakers := "\",\n\r\xff"
-	for round in 0 ..< 12 {
+	for round in 0 ..< testkit.rounds(6) {
 		spec := dsv.Spec(round % 3)
-		src := seeded_rows(gen, spec, 700)
-		buf := make([]u8, len(src), context.temp_allocator)
-		for k in -1 ..< 40 {
-			copy(buf, src)
-			if k >= 0 {
-				buf[rand.int_max(len(buf), gen)] = breakers[rand.int_max(len(breakers), gen)]
-			}
-			for opts in LAYOUTS {
-				if !expect_rows(t, string(buf), spec, opts) {
-					return
-				}
+		src := seeded_rows(spec, 700)
+		for opts in LAYOUTS {
+			if !records_match_model(t, src, spec, opts) {
+				return
 			}
 		}
 		free_all(context.temp_allocator)
 	}
 	wide := strings.builder_make(context.temp_allocator)
-	for r in 0 ..< 3 {
+	for _ in 0 ..< 3 {
 		for c in 0 ..< 50_000 {
 			strings.write_string(&wide, "," if c > 0 else "")
 			strings.write_string(&wide, "\"x\"" if c % 7 == 0 else "1")
 		}
 		strings.write_byte(&wide, '\n')
-		if r == 0 {
-			// Rows of 100 cells, which end batches early by the buffer, not the row count.
-			for _ in 0 ..< 400 {
-				strings.write_string(&wide, strings.repeat("a,", 49_999, context.temp_allocator)[:99 * 2 - 1])
-				strings.write_byte(&wide, '\n')
-			}
-		}
 	}
-	expect_rows(t, strings.to_string(wide), .Csv, {no_header = true})
+	records_match_model(t, strings.to_string(wide), .Csv, {format = dsv.Dsv_Options{no_header = true}})
 }
 
-// A text read in pieces on threads against the same text read on one, and `records.validate_parallel` against `validate`: the
-// same faults at the same bytes, at every width. The tests build pieces of one byte, so every byte is a cut, inside
-// quoted cells and CRLF pairs among them.
+// A quoted header name, a byte order mark, CR LF line ends, a blank line and a quoted line end in a cell: each record is
+// its line, a column is found by its decoded name, and a cell reads decoded.
 @(test)
-records_validate_on_threads :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	pools: [4]host.Pool
-	for w, i in ([4]int{1, 2, 6, 18}) {
-		host.pool_init(&pools[i], w)
-	}
-	defer for &p in pools {
-		host.pool_destroy(&p)
-	}
-	state := rand.create(7)
-	gen := rand.default_random_generator(&state)
-	breakers := "\",\n\r\xff"
-	for round in 0 ..< 24 {
-		spec := dsv.Spec(round % 3)
-		src := seeded_rows(gen, spec, 12)
-		buf := make([]u8, len(src), context.temp_allocator)
-		for i in -1 ..< len(src) {
-			copy(buf, src)
-			if i >= 0 {
-				buf[i] = breakers[rand.int_max(len(breakers), gen)]
-			}
-			for opts in LAYOUTS {
-				if !testkit.expect_chain_law(t, pools[:], buf, dsv.as(spec, opts), .Lines) {
-					return
-				}
-			}
-		}
-		free_all(context.temp_allocator)
-	}
-	// Past a bare quote, quoted cells hold text that a piece cut inside them reads as rows.
-	cells := strings.repeat("2,\"a\n7,8\n9,10\nb\"\n", 4, context.temp_allocator)
-	testkit.expect_chain_law(t, pools[:], transmute([]u8)strings.concatenate({"h,k\n0,ok\n1,x\"y\n", cells}, context.temp_allocator), dsv.as(.Csv), .Lines)
-}
-
-@(private = "file")
-expect_build_law :: proc(t: ^testing.T, pools: []host.Pool, src: string, spec: dsv.Spec, opts: dsv.Options, refuse, joined: bool) -> bool {
-	return testkit.expect_build_law(t, pools, src, dsv.as(spec, opts), refuse, joined)
-}
-
-@(test)
-records_build_a_table_on_threads :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	pools: [4]host.Pool
-	for w, i in ([4]int{1, 2, 6, 18}) {
-		host.pool_init(&pools[i], w)
-	}
-	defer for &p in pools {
-		host.pool_destroy(&p)
-	}
-	rows := 4 * testkit.RECORDS_SLICE / 6 + 40
-	Case :: struct {
-		spec:   dsv.Spec,
-		head:   string,
-		row:    string,
-		opts:   dsv.Options,
-		joined: bool,
-	}
-	cases := []Case {
-		{.Csv, "h,k\n", "1,x\n", {}, true},
-		// Quoted line ends, so a piece cut by bytes alone starts inside a cell.
-		{.Csv, "h,k\n", "1,\"a\nb,\"\"c\"\n", {}, true},
-		{.Csv, "h,k\r\n", "1,2\r\n", {}, true},
-		{.Csv, "\xef\xbb\xbfh,k\n", "1,2\n", {}, true},
-		{.Tsv, "h\tk\n", "1\tx y\n", {}, true},
-		{.Plain, "h,k\n", "1,x\n", {}, true},
-		{.Csv, "", "1,2\n", {no_header = true}, true},
-		{.Csv, "h,k\n", "1,true\n", {infer = true}, true},
-		{.Csv, "h,h\n", "1,2\n", {}, true},
-		// Ragged rows widen the header, and a comment byte reads lines the row splitter does not judge.
-		{.Csv, "h,k\n", "1,2\n3\n4,5,6\n", {tolerate = {.Ragged}}, false},
-		{.Csv, "h,k\n", "1,2\n#c\n", {comment = '#'}, false},
-	}
-	for c in cases {
-		body := strings.repeat(c.row, rows, context.temp_allocator)
-		src := strings.concatenate({c.head, body}, context.temp_allocator)
-		for refuse in ([]bool{false, true}) {
-			if !expect_build_law(t, pools[:], src, c.spec, c.opts, refuse, c.joined && !(refuse && c.head == "h,h\n")) {
-				return
-			}
-		}
-		// A header alone, one row, and the text cut short and with a byte broken near either end and through the middle:
-		// of a short text at each byte, of the long one at one.
-		expect_build_law(t, pools[:], c.head, c.spec, c.opts, false, false)
-		expect_build_law(t, pools[:], strings.concatenate({c.head, c.row}, context.temp_allocator), c.spec, c.opts, false, false)
-		short := strings.concatenate({c.head, strings.repeat(c.row, 40, context.temp_allocator)}, context.temp_allocator)
-		for text, n in ([]string{short, src}) {
-			bytes_at := []string{"\"", ",", "\r", "\xff", "\n"} if n == 0 else []string{"\""}
-			for at in ([]int{1, len(c.head) + 2, len(text) / 2, len(text) - 3, len(text) - 1}) {
-				for b in bytes_at {
-					broken := strings.concatenate({text[:at], b, text[at + 1:]}, context.temp_allocator)
-					if !expect_build_law(t, pools[:], broken, c.spec, c.opts, false, false) || !expect_build_law(t, pools[:], text[:at], c.spec, c.opts, false, false) {
-						return
-					}
-				}
-			}
-		}
-		free_all(context.temp_allocator)
-	}
-	// Seeded tables with blank lines, comments, ragged rows and CRLF among them, under every layout.
-	state := rand.create(11)
-	gen := rand.default_random_generator(&state)
-	for round in 0 ..< 24 {
-		spec := dsv.Spec(round % 3)
-		src := seeded_rows(gen, spec, 40 + rand.int_max(40, gen))
-		for opts in LAYOUTS {
-			if !expect_build_law(t, pools[:], src, spec, opts, round % 2 == 0, false) {
-				return
-			}
-		}
-		free_all(context.temp_allocator)
-	}
-}
-
-// Under `.Ragged` a wide row's cells past the header's last are columns named by position, in memory, on a stream and in
-// a check on threads. A header cell of that name is the column `column` finds, and a built row takes the last of the two.
-@(test)
-rows_name_wide_cells_by_position :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	src := "3,b\n1,2\n4,5,6,7\n"
-	as := dsv.as(.Csv, {tolerate = {.Ragged}})
-	pool: host.Pool
-	host.pool_init(&pool, 2)
-	defer host.pool_destroy(&pool)
-	faults, _ := records.validate(transmute([]u8)src, as, .Lines, context.temp_allocator, &pool.runner)
-	testing.expect_value(t, len(faults), 0)
-	testing.expect_value(t, records.validate_parallel(transmute([]u8)src, as, &pool.runner), nil)
-	path, _ := core.parse_path(`.["4"]`, context.temp_allocator)
-	same, _ := core.parse_path(`.["3"]`, context.temp_allocator)
-	for stream in ([]bool{false, true}) {
-		c := testkit.Chunked{src = transmute([]u8)src, sizes = {1}}
-		it := records.open_stream(testkit.chunked(&c), as) if stream else records.open(transmute([]u8)src, as)
-		testing.expect_value(t, records.column(&it, "3"), 0)
-		testing.expect_value(t, records.column(&it, "4"), 3)
-		testing.expect_value(t, records.column(&it, "2"), -1)
-		buf: [8]u8
-		_, _ = records.next(&it)
-		rec, ok := records.next(&it)
-		testing.expect(t, ok && string(rec.text) == "4,5,6,7")
-		s, got := records.cell(&it, rec, 3, buf[:])
-		testing.expect(t, got && s == "7")
-		doc, err := records.build(&it, rec, context.temp_allocator)
-		testkit.expect_nil(t, err)
-		want := []string{"7", "6"}
-		for p, i in ([]core.Path{path, same}) {
-			answers, _ := dsv.query(&doc, p, allocator = context.temp_allocator)
-			text: string
-			if len(answers) == 1 {
-				text, _ = core.text(&doc, answers[0].node, buf[:])
-			}
-			testing.expectf(t, text == want[i], "stream %v, path %d: %q", stream, i, text)
-		}
-		records.close(&it)
-	}
-}
-
-@(test)
-rows_give_all_their_cells :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	src := "a,b,c,d\n,\"\",x,\"p\"\"q\"\n1,2,3,4\n"
-	for stream in ([]bool{false, true}) {
-		c := testkit.Chunked{src = transmute([]u8)src, sizes = {1}}
-		as := dsv.as(.Csv)
-		it := records.open_stream(testkit.chunked(&c), as) if stream else records.open(transmute([]u8)src, as)
-		buf: [8]u8
-		rec, _ := records.next(&it)
-		// A row split short of its end gives the cells past the split when they are asked for.
-		cells, ok := records.cells(&it, rec, buf[:], 2)
-		testing.expectf(t, ok && fmt.tprint(cells) == `[nil, ""]`, "stream %v: %v", stream, cells)
-		s, got := records.cell(&it, rec, 3, buf[:])
-		testing.expectf(t, got && s == `p"q`, "stream %v: %q", stream, s)
-		cells, ok = records.cells(&it, rec, buf[:])
-		testing.expectf(t, ok && fmt.tprint(cells) == `[nil, "", "x", "p\"q"]`, "stream %v: %v", stream, cells)
-		cells, ok = records.cells(&it, rec, buf[:], 9)
-		testing.expectf(t, ok && len(cells) == 4, "stream %v: %v", stream, cells)
-		_, ok = records.cells(&it, rec, buf[:2])
-		testing.expect(t, !ok)
-		first := rec
-		rec, _ = records.next(&it)
-		_, ok = records.cells(&it, first, buf[:])
-		testing.expect(t, !ok)
-		cells, ok = records.cells(&it, rec, nil)
-		testing.expectf(t, ok && fmt.tprint(cells) == `["1", "2", "3", "4"]`, "stream %v: %v", stream, cells)
-		records.close(&it)
-	}
-}
-
-// Under `infer` an unquoted number, `true` or `false` is that kind, and the writer writes the cells back as they read.
-@(test)
-cells_take_the_inferred_kinds :: proc(t: ^testing.T) {
-	src := "a,b,c,d,e\n1,\"2\",true,\"false\",\n"
-	as := dsv.as(.Csv, {infer = true})
-	it := records.open(transmute([]u8)src, as)
-	defer records.close(&it)
-	rec, _ := records.next(&it)
+records_read_a_quoted_header_name_and_a_blank_line :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n")
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [4]dsv.Record
+	every, end := records_every(t, src)
+	testing.expect_value(t, copy(out[:], every), 2)
+	testing.expect_value(t, end, nil)
+	testing.expect_value(t, string(src[out[0].lo:out[0].hi]), "1,\"2,5\",\"a\"\"b\"")
+	testing.expect_value(t, string(src[out[1].lo:out[1].hi]), "2,7,\"x\ny\"")
+	answers: [4]dsv.Span_Answer
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	n := dsv.records_find(&r, []tape.Step{tape.Name("pri\"ce")}, out[:], answers[:])
+	testing.expect_value(t, n, 2)
 	buf: [16]u8
-	cells, ok := records.cells(&it, rec, buf[:])
-	testing.expect(t, ok && len(cells) == 5)
-	testing.expect_value(t, fmt.tprint(cells[0]), fmt.tprint(write.Scalar(write.Number_Literal{"1"})))
-	testing.expect_value(t, fmt.tprint(cells[1]), fmt.tprint(write.Scalar("2")))
-	testing.expect_value(t, fmt.tprint(cells[2]), fmt.tprint(write.Scalar(write.Tree_Part.True)))
-	testing.expect_value(t, fmt.tprint(cells[3]), fmt.tprint(write.Scalar("false")))
-	testing.expect(t, cells[4] == nil)
-	wr: records.Writer
-	records.writer_init(&wr, {}, as, allocator = context.temp_allocator)
-	records.write_cells(&wr, cells)
-	text, err := records.writer_end(&wr)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, string(text), "1,\"2\",true,\"false\",\n")
+	for want, i in ([]string{"2,5", "7"}) {
+		text, _ := dsv.node_text(dsv.as(.Csv), src, dsv.answer_node(answers[i]), buf[:])
+		testing.expectf(t, answers[i].outcome == .Found && text == want, "record %d: %v %q", i, answers[i].outcome, text)
+	}
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	n = dsv.records_find(&r, []tape.Step{tape.Name("nope")}, out[:], answers[:])
+	testing.expect(t, n == 2 && answers[0].outcome == .Missing)
 }
 
-// A refused allocation in `cells` ends the records with `.No_Memory`, which a short buffer does not.
+// A framing other than lines is none of a delimited text's, which every records read refuses before the first record.
 @(test)
-cells_under_failing_allocators :: proc(t: ^testing.T) {
-	src := "a,b\n\"x\"\"y\",z\n"
-	for at := 0;; at += 1 {
-		f := testkit.Failing_Alloc{inner = context.allocator, fail_at = at, fail_on = true}
-		it := records.open(transmute([]u8)src, dsv.as(.Csv), allocator = testkit.failing_allocator(&f))
-		buf: [8]u8
-		cells: []write.Scalar
-		rec, more := records.next(&it)
-		ok := more
-		if more {
-			cells, ok = records.cells(&it, rec, buf[:])
+records_refuse_a_framing_a_delimited_text_does_not_have :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a\n1\n")
+	for framing in tape.Framing {
+		if framing == .Lines {
+			continue
 		}
-		failed := f.n > at
-		if ok {
-			testing.expectf(t, fmt.tprint(cells) == `["x\"y", "z"]`, "allocation %d: %v", at, cells)
-		} else {
-			fault, faulted := it.fault.?
-			testing.expectf(t, failed && faulted && fault.kind == .No_Memory, "allocation %d: %v", at, it.fault)
-		}
-		records.close(&it)
-		if !failed {
-			break
-		}
+		r := dsv.records_open(src, framing)
+		defer tape.destroy_records(&r)
+		out: [2]dsv.Record
+		n := dsv.records_validate(&r, out[:])
+		_, refused := r.err.(tape.Bad_Option)
+		testing.expectf(t, n == 0 && refused, "%v: %d records, %v", framing, n, r.err)
 	}
 }
 
+// Reads the records of `src` as the text of each alone does, whole and in windows of several sizes, with the paths of a
+// record a text may have.
+@(private = "file")
+records_alone_in_windows :: proc(t: ^testing.T, src: []u8, spec: dsv.Spec, opts: dsv.Options, name: string) -> bool {
+	d, _ := opts.format.(dsv.Dsv_Options)
+	paths := [][]tape.Step{{tape.Name("a")}, {tape.Name("k0")}, {tape.Name("3")}, {tape.Name("zz")}, {tape.All{}}, {tape.Index(1)}, {tape.Index(-1)}, {tape.Slice{lo = 1}}}
+	for cuts in ([][]int{nil, {len(src) / 2}, {1, 2, 3}, testkit.cuts_by(len(src), 3), testkit.cuts_by(len(src), 17), testkit.cuts_by(len(src), 64)}) {
+		run := testkit.Piece_Run{src, dsv.reads(spec), dsv.as(spec), opts, cuts}
+		head := testkit.Alone_Head.First_Record if d.no_header else .Text_Before_First
+		testkit.records_alone_agree(t, run, {head = head, rows = true}, paths, name) or_return
+	}
+	return true
+}
+
+// Each record of a text answers as the text of the header and that record alone does, and under `no_header` as the text
+// of the first record and that record, whose width the others take: its verdict with the fault at the record's place, each path found with and without `stop_early`, and the
+// scan of them, whole and in windows, over the texts the tests read and generated ones.
 @(test)
-rows_columns_cells_and_documents :: proc(t: ^testing.T) {
+records_answer_as_their_own_text :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x6a)
 	defer free_all(context.temp_allocator)
-	src := "\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n"
-	it := records.open(transmute([]u8)src, dsv.as(.Csv))
-	defer records.close(&it)
-	price := records.column(&it, "pri\"ce")
-	testing.expect_value(t, price, 1)
-	testing.expect_value(t, records.column(&it, "nope"), -1)
-	buf: [8]u8
-	rec, ok := records.next(&it)
-	testing.expect(t, ok && string(rec.text) == "1,\"2,5\",\"a\"\"b\"")
-	s, got := records.cell(&it, rec, price, buf[:])
-	testing.expect(t, got && s == "2,5")
-	s, got = records.cell(&it, rec, 2, buf[:])
-	testing.expect(t, got && s == "a\"b")
-	_, got = records.cell(&it, rec, 3, buf[:])
-	testing.expect(t, !got)
-	_, got = records.cell(&it, rec, 2, buf[:1])
-	testing.expect(t, !got)
-
-	doc, err := records.build(&it, rec, context.temp_allocator)
-	testkit.expect_nil(t, err)
-	path, _ := core.parse_path(".note", context.temp_allocator)
-	answers, _ := dsv.query(&doc, path, allocator = context.temp_allocator)
-	testing.expect(t, len(answers) == 1)
-	text, _ := core.text(&doc, answers[0].node, buf[:])
-	testing.expect_value(t, text, "a\"b")
-
-	first := rec
-	rec, ok = records.next(&it)
-	testing.expect(t, ok && string(rec.text) == "2,7,\"x\ny\"")
-	_, got = records.cell(&it, first, 0, buf[:])
-	testing.expect(t, !got)
-	_, err = records.build(&it, first, context.temp_allocator)
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Bad_Index)
-	_, ok = records.next(&it)
-	testing.expect(t, !ok && it.fault == nil)
-
-	// With no header a row builds as a list, and no column has a name.
-	it2 := records.open(transmute([]u8)string("a,b\n"), dsv.as(.Csv, {no_header = true}))
-	defer records.close(&it2)
-	testing.expect_value(t, records.column(&it2, "a"), -1)
-	rec, _ = records.next(&it2)
-	doc, _ = records.build(&it2, rec, context.temp_allocator)
-	testing.expect(t, doc.nodes[0].kind == .Array && core.length(&doc, core.ROOT) == 2)
-
-	// Other framings are no dsv framing.
-	it3 := records.open(transmute([]u8)string("a\n1\n"), dsv.as(.Csv), .Seq)
-	_, ok = records.next(&it3)
-	testing.expect(t, !ok && it3.fault.?.kind == .Bad_Option)
-
-	// A framing dsv does not take is refused on a stream too.
-	r: bytes.Reader
-	it4 := records.open_stream(bytes.reader_init(&r, transmute([]u8)string("a\n1\n")), dsv.as(.Csv), .Seq)
-	defer records.close(&it4)
-	_, ok = records.next(&it4)
-	testing.expect(t, !ok && it4.fault.?.kind == .Bad_Option)
-}
-
-@(private = "file")
-Record_Row :: struct {
-	a: int,
-	b: string,
-	c: Maybe(f64),
-	d: Maybe(string) `csv:"4"`,
-}
-
-@(private = "file")
-Required_Record_Row :: struct {
-	a: int `csv:"a,required"`,
-	b: string,
-}
-
-// A typed error with the offsets past `from` moved by `by`, and its steps as text.
-@(private = "file")
-moved_error :: proc(err: core.Error, from, by: u64) -> string {
-	#partial switch e in err {
-	case core.Typed_Error:
-		moved := e
-		if moved.at >= from {
-			moved.at += by
+	for c in BUILT {
+		if !records_alone_in_windows(t, transmute([]u8)c.text, c.spec, {format = c.opts, tolerate = c.tol}, c.text) {
+			return
 		}
-		return fmt.tprint(moved)
-	case core.Fault:
-		moved := e
-		if moved.at >= from {
-			moved.at += by
-		}
-		return fmt.tprint(moved)
 	}
-	return fmt.tprint(err)
-}
-
-@(private = "file")
-unmarshal_as :: proc(src: string, spec: dsv.Spec, target: ^$T, plan: ^typed.Plan, read: typed.Read_Options, opts: dsv.Options) -> core.Error {
-	switch spec {
-	case .Csv:   return dsv.unmarshal(transmute([]u8)src, .Csv, target, plan, read = read, opts = opts, allocator = context.temp_allocator)
-	case .Tsv:   return dsv.unmarshal(transmute([]u8)src, .Tsv, target, plan, read = read, opts = opts, allocator = context.temp_allocator)
-	case .Plain: return dsv.unmarshal(transmute([]u8)src, .Plain, target, plan, read = read, opts = opts, allocator = context.temp_allocator)
+	for c in CSV_CASES {
+		if !records_alone_in_windows(t, transmute([]u8)c.text, .Csv, {}, c.text) {
+			return
+		}
 	}
-	return {}
-}
-
-// `records.read` against `dsv.unmarshal` of the text of the header and each row the model frames, or of the row alone
-// for a list row.
-@(private = "file")
-expect_read :: proc(t: ^testing.T, src: string, spec: dsv.Spec, opts: dsv.Options, read: typed.Read_Options, $T: typeid) -> bool {
-	plan, perr := dsv.plan_make(T, spec, allocator = context.temp_allocator)
-	if !testkit.expect_nil(t, perr) {
-		return false
-	}
-	want, header_end, fault := model_rows(src, spec, opts)
-	listed := T == []string
-	it := records.open(transmute([]u8)src, dsv.as(spec, opts))
-	defer records.close(&it)
-	got_sink, want_sink: typed.Sink
-	got_read, want_read := read, read
-	if read.sink != nil {
-		got_read.sink = &got_sink
-		want_read.sink = &want_sink
-	}
-	n := 0
-	for {
-		v: T
-		err, more := records.read(&it, &v, &plan, got_read, context.temp_allocator)
-		if !more {
-			break
-		}
-		if T == map[string]string && opts.no_header {
-			return testkit.expect_kind(t, err, core.Typed_Error_Kind.Unsupported)
-		}
-		if n >= len(want) {
-			return testing.expectf(t, false, "%v %q: row %d past the model's", spec, src, n)
-		}
-		r := want[n]
-		head := "" if listed || opts.no_header else src[:header_end]
-		one := strings.concatenate({head, src[r.at:r.hi]}, context.temp_allocator)
-		w: T
-		mark := len(want_sink.errors)
-		row_opts := opts
-		row_opts.no_header ||= listed
-		e := unmarshal_as(one, spec, &w, &plan, want_read, row_opts)
-		from, by := u64(len(head)), r.at - u64(len(head))
-		want_err := moved_error(e, from, by)
-		for &x in want_sink.errors[mark:] {
-			x.at += by if x.at >= from else 0
-		}
-		got_err := moved_error(err, 0, 0)
-		if !testing.expectf(t, got_err == want_err, "%v %v %v %q: row %d at %d: %s, want %s", spec, opts, read, src, n, r.at, got_err, want_err) {
-			return false
-		}
-		same := fmt.tprint(v) == fmt.tprint(w)
-		when T == map[string]string {
-			same = len(v) == len(w)
-			for k, x in v {
-				same &&= w[k] == x
-			}
-		}
-		if !testing.expectf(t, same, "%v %q: row %d read %v, want %v", spec, src, n, v, w) {
-			return false
-		}
-		n += 1
-	}
-	if !testing.expectf(t, n == len(want) && it.fault == fault, "%v %q: %d rows, fault %v, want %d, %v", spec, src, n, it.fault, len(want), fault) {
-		return false
-	}
-	return testing.expectf(t, fmt.tprint(got_sink.errors[:]) == fmt.tprint(want_sink.errors[:]), "%v %q: collected %v, want %v", spec, src, got_sink.errors[:], want_sink.errors[:])
-}
-
-@(test)
-rows_read_as_unmarshal :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	state := rand.create(7)
-	gen := rand.default_random_generator(&state)
-	headers := []string{"a,b,c", "b,a,x", "a,a,c", "c,b,\"a\"", "x,y,z", "4,a,b"}
-	breakers := "\",\n1x"
-	sink: typed.Sink
-	reads := []typed.Read_Options{{borrow_strings = true}, {sink = &sink}, {dups = .Refuse}, {unknown = .Refuse}}
-	for round in 0 ..< 30 {
-		spec := dsv.Spec(round % 3)
-		header := rand.choice(headers, gen)
-		if spec == .Tsv {
-			header, _ = strings.replace_all(header, ",", "\t", context.temp_allocator)
-		}
-		src := seeded_rows(gen, spec, 1 + rand.int_max(4, gen), header)
-		buf := make([]u8, len(src), context.temp_allocator)
-		for i in -1 ..< len(src) {
-			for c in transmute([]u8)breakers {
-				copy(buf, src)
-				if i >= 0 {
-					buf[i] = c
-				}
-				for opts in ([]dsv.Options{LAYOUTS[0], LAYOUTS[1], LAYOUTS[4]}) {
-					for read in reads {
-						ok := expect_read(t, string(buf), spec, opts, read, Record_Row) && expect_read(t, string(buf), spec, opts, read, Required_Record_Row) && expect_read(t, string(buf), spec, opts, read, []string) && expect_read(t, string(buf), spec, opts, read, map[string]string)
-						if !ok {
-							return
-						}
-					}
-				}
-				if i < 0 {
-					break
-				}
-			}
-		}
-		free_all(context.temp_allocator)
-	}
-}
-
-@(private = "file")
-Got :: struct {
-	rows:  [dynamic]string,
-	fault: Maybe(core.Fault),
-	held:  string,
-	at:    u64,
-}
-
-// Every row of `it` as its offset, text, cells, named column and built document's `b` answer, copied since a stream's
-// bytes are gone at the next call.
-@(private = "file")
-drain :: proc(it: ^records.Reader) -> (g: Got) {
-	g.rows = make([dynamic]string, context.temp_allocator)
-	path, _ := core.parse_path(".b", context.temp_allocator)
-	buf: [64]u8
-	col := records.column(it, "b")
-	for rec in records.next(it) {
-		cells := make([dynamic]string, context.temp_allocator)
-		for c in 0 ..< 5 {
-			s, ok := records.cell(it, rec, c, buf[:])
-			append(&cells, fmt.tprint(ok, s))
-		}
-		named: string
-		doc, err := records.build(it, rec, context.temp_allocator)
-		if answers, _ := dsv.query(&doc, path, allocator = context.temp_allocator); len(answers) == 1 {
-			named, _ = core.text(&doc, answers[0].node, buf[:])
-		}
-		append(&g.rows, fmt.tprint(rec.at, string(rec.text), col, cells[:], err == nil, named))
-	}
-	g.fault, g.held, g.at = it.fault, strings.clone(string(it.held), context.temp_allocator), it.held_at
-	return
-}
-
-// A stream of `src` read in chunks gives the rows and fault `src` in memory gives, but for a last row the input ends
-// inside, which it holds.
-@(private = "file")
-expect_stream :: proc(t: ^testing.T, src: string, spec: dsv.Spec, opts: dsv.Options, sizes: []int, gen: rand.Generator) -> bool {
-	mem := records.open(transmute([]u8)src, dsv.as(spec, opts))
-	defer records.close(&mem)
-	want := drain(&mem)
-	c := testkit.Chunked{src = transmute([]u8)src, sizes = sizes, gen = gen}
-	st := records.open_stream(testkit.chunked(&c), dsv.as(spec, opts))
-	defer records.close(&st)
-	got := drain(&st)
-	n := len(got.rows)
-	same := n <= len(want.rows)
-	for i in 0 ..< min(n, len(want.rows)) {
-		same &&= got.rows[i] == want.rows[i]
-	}
-	if len(got.held) == 0 {
-		same &&= n == len(want.rows) && got.fault == want.fault
-	} else {
-		same &&= got.fault == nil && got.at + u64(len(got.held)) == u64(len(src)) && src[got.at:] == got.held
-		f, bad := want.fault.?
-		same &&= bad && f.kind == .Truncated && f.at == u64(len(src)) && n == len(want.rows)
-	}
-	return testing.expectf(t, same && st.cause == nil, "%v %v %v %q: stream %v %v held %q at %d, memory %v %v", spec, opts, sizes, src, got.rows[:], got.fault, got.held, got.at, want.rows[:], want.fault)
-}
-
-@(test)
-rows_stream_as_in_memory :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	state := rand.create(8)
-	gen := rand.default_random_generator(&state)
-	sizes := [][]int{{1}, {2}, {3}, {7}, {64}, {}}
-	breakers := "\",\n\r\xff\xc3x"
-	for round in 0 ..< 150 {
-		spec := dsv.Spec(round % 3)
-		// The longer texts cross a batch and several windows.
-		rows := 700 if round % 5 == 0 else 1 + rand.int_max(8, gen)
-		src := seeded_rows(gen, spec, rows, "a\tb\tc" if spec == .Tsv else "a,b,c")
-		buf := transmute([]u8)strings.clone(src, context.temp_allocator)
-		if round % 2 == 1 {
-			buf[rand.int_max(len(buf), gen)] = breakers[rand.int_max(len(breakers), gen)]
-		}
+	for text in ([]string{"a,b\n1,2\n3\n\"x\ny\",4\r\n\n5,6", "\xef\xbb\xbfid,\"pri\"\"ce\",note\r\n1,\"2,5\",\"a\"\"b\"\n\n2,7,\"x\ny\"\n", "a,b\n#c\n1,2\n#d\n3,4\n"}) {
 		for opts in LAYOUTS {
-			for s in sizes {
-				if !expect_stream(t, string(buf), spec, opts, s, gen) {
-					return
-				}
+			if !records_alone_in_windows(t, transmute([]u8)text, .Csv, opts, text) {
+				return
+			}
+		}
+	}
+	for _ in 0 ..< testkit.rounds(40) {
+		text, spec, opts := random_text()
+		if !records_alone_in_windows(t, text, spec, opts, "generated") {
+			return
+		}
+		free_all(context.temp_allocator)
+	}
+	for round in 0 ..< testkit.rounds(12) {
+		spec := dsv.Spec(round % 3)
+		text := seeded_rows(spec, 12)
+		for opts in LAYOUTS {
+			if !records_alone_in_windows(t, transmute([]u8)text, spec, opts, "seeded") {
+				return
 			}
 		}
 		free_all(context.temp_allocator)
 	}
 }
 
-// Every chunk size up to a text's length moves the window at a different byte, the header's line and quoted line ends
-// included. An input that ends at any byte of its last row holds that row or gives the fault memory gives, never a wrong
-// row, and a cut inside an encoded character is held.
+// A record narrower than the header, with a record after it, is refused by a find or a scan that stops at its answer, as the text of the header
+// and that record alone is, whose cell ends at the text's end.
 @(test)
-rows_stream_at_every_chunk_size_and_cut :: proc(t: ^testing.T) {
+records_stopped_at_an_answer_judge_the_width_of_a_record :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a,b\n1,2\n3\n4,5\n")
+	_, alone := dsv.find(transmute([]u8)string("a,b\n3"), []tape.Step{tape.Index(0), tape.Name("a")}, .Csv, {stop_early = true})
+	fault, faulted := alone.(tape.Fault)
+	testing.expectf(t, faulted && fault.kind == .Bad_Width, "find of the header and the record: %v", alone)
+	r := dsv.records_open(src)
+	defer tape.destroy_records(&r)
+	out: [4]dsv.Record
+	answers: [4]dsv.Span_Answer
+	n := dsv.records_find(&r, []tape.Step{tape.Name("a")}, out[:], answers[:], {stop_early = true})
+	testing.expect_value(t, n, 3)
+	_, find_fault := out[1].err.(tape.Fault)
+	testing.expectf(t, find_fault, "find of the record: %v", out[1].err)
+	demand, _ := dsv.demand_of({{tape.Name("a")}})
+	defer dsv.destroy(&demand)
+	tape.destroy_records(&r)
+	r = dsv.records_open(src)
+	docs: [4]dsv.Document
+	n = dsv.records_scan(&r, &demand, out[:], docs[:], {stop_early = true})
+	defer for &d in docs[:n] {
+		dsv.destroy(&d)
+	}
+	_, scan_fault := out[1].err.(tape.Fault)
+	testing.expectf(t, n == 3 && scan_fault, "scan of the record: %v", out[1].err)
+}
+
+// With no header the first record's width is the others', also when a find or a scan stopped at its answer in that
+// record, so a narrower record after it faults as the text of the first record and that record does.
+@(test)
+records_with_no_header_judge_the_width_of_a_first_record_read_to_its_answer :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	opts := dsv.Options {
+		format = dsv.Dsv_Options{no_header = true},
+	}
+	src := transmute([]u8)string("1,2\n3\n4,5\n")
+	_, alone := dsv.find(transmute([]u8)string("1,2\n3"), []tape.Step{tape.Index(1), tape.Index(1)}, .Csv, {stop_early = true}, opts)
+	fault, faulted := alone.(tape.Fault)
+	testing.expectf(t, faulted && fault.kind == .Bad_Width, "find of the first record and the record: %v", alone)
+	out: [4]dsv.Record
+	answers: [4]dsv.Span_Answer
+	r := dsv.records_open(src, .Lines, .Csv, opts)
+	defer tape.destroy_records(&r)
+	n := dsv.records_find(&r, []tape.Step{tape.Index(1)}, out[:], answers[:], {stop_early = true})
+	testing.expect_value(t, n, 3)
+	_, find_fault := out[1].err.(tape.Fault)
+	testing.expectf(t, find_fault && out[0].err == nil && out[2].err == nil, "find of the records: %v %v %v", out[0].err, out[1].err, out[2].err)
+	demand, _ := dsv.demand_of({{tape.Index(1)}})
+	defer dsv.destroy(&demand)
+	tape.destroy_records(&r)
+	r = dsv.records_open(src, .Lines, .Csv, opts)
+	docs: [4]dsv.Document
+	n = dsv.records_scan(&r, &demand, out[:], docs[:], {stop_early = true})
+	defer for &d in docs[:n] {
+		dsv.destroy(&d)
+	}
+	_, scan_fault := out[1].err.(tape.Fault)
+	testing.expectf(t, n == 3 && scan_fault, "scan of the records: %v", out[1].err)
+}
+
+// A text with a header of `columns` cells and one record, which is past the cells the records hold in their own state
+// when `columns` is past 128.
+@(private = "file")
+wide_header_text :: proc(columns: int) -> []u8 {
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< columns {
+		fmt.sbprintf(&b, "%sk%d", "," if i > 0 else "", i)
+	}
+	strings.write_string(&b, "\n1,2\n")
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+Wide_Run :: struct {
+	src:   []u8,
+	stuck: int, // the runs whose records ended with an error and still asked for a window
+}
+
+// The records of a wide header in pieces, read as far as they go or four batches of two, under the allocator `a`.
+@(private = "file")
+read_wide_records_in_pieces :: proc(data: rawptr, a: runtime.Allocator) {
+	run := (^Wide_Run)(data)
+	src := run.src
+	p := tape.Pieces {
+		allocator = a,
+		last      = true,
+	}
+	defer tape.destroy(&p)
+	rr, err := dsv.reads(.Csv).records(dsv.as(.Csv), src, .Lines, {pieces = &p}, nil, a)
+	if err != nil {
+		return
+	}
+	defer tape.destroy_records(rr)
+	out: [2]tape.Record
+	answers: [2]tape.Span_Answer
+	for _ in 0 ..< 4 {
+		n := tape.records_find(rr, []tape.Step{tape.Index(0)}, out[:], answers[:], {}, a)
+		if n < len(out) {
+			break
+		}
+	}
+	if rr.err != nil && p.more {
+		run.stuck += 1
+	}
+}
+
+// Records of a text in pieces whose allocation is refused at any point end with the error, give no record after it, and
+// leave the pieces with nothing more to read, instead of reading a state that was never made.
+@(test)
+records_in_pieces_end_when_an_allocation_is_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	state := rand.create(11)
-	gen := rand.default_random_generator(&state)
-	texts := []string{"a,b,c\r\n1,\"x\ny\",3\r\n4,5,6\r\n\"7\"\"\",8,9", "a,b\n1,2\n3\n4,5\n", "a\tb\n1\t2\n3\t4\n"}
-	for src, i in texts {
-		spec := dsv.Spec.Tsv if i == 2 else .Csv
-		for size in 1 ..= len(src) {
-			for opts in LAYOUTS {
-				if !expect_stream(t, src, spec, opts, {size}, gen) {
-					return
-				}
-			}
-		}
+	run := Wide_Run {
+		src = wide_header_text(150),
 	}
-	head := "a,b,c\n1,2,3\n"
-	cut := strings.concatenate({head, "\"q,\nx\",é,\"é\"\"\"\n"}, context.temp_allocator)
-	for k in len(head) + 1 ..< len(cut) {
-		for s in ([][]int{{1}, {3}, {}}) {
-			if !expect_stream(t, cut[:k], .Csv, {}, s, gen) {
-				return
-			}
-		}
-	}
-	c := testkit.Chunked{src = transmute([]u8)string("a,b\n1,\xc3"), sizes = {2}}
-	it := records.open_stream(testkit.chunked(&c), dsv.as(.Csv))
-	defer records.close(&it)
-	n := 0
-	for _ in records.next(&it) {
-		n += 1
-	}
-	testing.expectf(t, n == 0 && it.fault == nil && string(it.held) == "a,b\n1,\xc3", "%d rows, %v, held %q", n, it.fault, it.held)
+	s := testkit.sweep_failures(read_wide_records_in_pieces, &run)
+	testing.expectf(t, s.refused > 0 && s.bad == 0 && run.stuck == 0, "%v, %d stuck", s, run.stuck)
 }
 
-// A reader given a new plan in the place of a destroyed one binds the columns again, for another type or other options.
+// Records of a whole text take the allocator they are given, also for the header's keys past what their own state holds.
 @(test)
-rows_read_rebinds_a_new_plan :: proc(t: ^testing.T) {
-	A :: struct {
-		a, b: int,
-	}
-	B :: struct {
-		b, a: int,
-	}
-	Camel :: struct {
-		first_name: int,
-	}
-	it := records.open(transmute([]u8)string("a,b\n1,2\n3,4\n"), dsv.as(.Csv))
-	defer records.close(&it)
-	plan, _ := dsv.plan_make(A, .Csv)
-	x: A
-	err, _ := records.read(&it, &x, &plan)
-	testing.expect_value(t, x, A{1, 2})
-	typed.plan_destroy(&plan)
-	plan, _ = dsv.plan_make(B, .Csv)
-	y: B
-	err, _ = records.read(&it, &y, &plan)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, y, B{b = 4, a = 3})
-	typed.plan_destroy(&plan)
-
-	named := records.open(transmute([]u8)string("first_name,firstName\n1,2\n3,4\n"), dsv.as(.Csv))
-	defer records.close(&named)
-	plan, _ = dsv.plan_make(Camel, .Csv)
-	z: Camel
-	records.read(&named, &z, &plan)
-	testing.expect_value(t, z, Camel{1})
-	typed.plan_destroy(&plan)
-	plan, _ = dsv.plan_make(Camel, .Csv, plan = {rename = .Camel})
-	records.read(&named, &z, &plan)
-	testing.expect_value(t, z, Camel{4})
-	typed.plan_destroy(&plan)
-}
-
-// `records.read` on a stream gives what it gives in memory, with the same offsets in its errors.
-@(test)
-rows_stream_read_as_in_memory :: proc(t: ^testing.T) {
+records_allocate_from_the_allocator_they_are_given :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	state := rand.create(10)
-	gen := rand.default_random_generator(&state)
-	headers := []string{"a,b,c", "b,x,a", "a,a,c", "x,y,z", "4,a,b"}
-	for round in 0 ..< 60 {
-		spec := dsv.Spec(round % 2)
-		opts := LAYOUTS[4] if round % 3 == 0 else {}
-		header, _ := strings.replace_all(headers[round % 5], ",", "\t" if spec == .Tsv else ",", context.temp_allocator)
-		src := seeded_rows(gen, spec, 1 + rand.int_max(40, gen), header)
-		plan, _ := dsv.plan_make(Required_Record_Row, spec, allocator = context.temp_allocator)
-		mplan, _ := dsv.plan_make(map[string]string, spec, allocator = context.temp_allocator)
-		mem := records.open(transmute([]u8)src, dsv.as(spec, opts))
-		c := testkit.Chunked{src = transmute([]u8)src, sizes = {1 + round % 7}}
-		st := records.open_stream(testkit.chunked(&c), dsv.as(spec, opts))
-		ms, ss: typed.Sink
-		ms.errors = make([dynamic]core.Typed_Refusal, context.temp_allocator)
-		ss.errors = make([dynamic]core.Typed_Refusal, context.temp_allocator)
-		for {
-			v, w: Required_Record_Row
-			err, more := records.read(&st, &v, &plan, {sink = &ss, unknown = .Refuse}, context.temp_allocator)
-			werr, wmore := records.read(&mem, &w, &plan, {sink = &ms, unknown = .Refuse}, context.temp_allocator)
-			if !more {
-				break
-			}
-			if !testing.expectf(t, wmore && moved_error(err, 0, 0) == moved_error(werr, 0, 0) && fmt.tprint(v) == fmt.tprint(w), "%q: read %v %v, memory %v %v", src, v, err, w, werr) {
-				return
-			}
-			m, wm: map[string]string
-			merr, _ := records.read(&st, &m, &mplan, {}, context.temp_allocator)
-			wmerr, _ := records.read(&mem, &wm, &mplan, {}, context.temp_allocator)
-			if !testing.expectf(t, moved_error(merr, 0, 0) == moved_error(wmerr, 0, 0) && len(m) == len(wm), "%q: map %v %v, memory %v %v", src, m, merr, wm, wmerr) {
-				return
-			}
-		}
-		testing.expectf(t, fmt.tprint(ss.errors[:]) == fmt.tprint(ms.errors[:]), "%q: collected %v, memory %v", src, ss.errors[:], ms.errors[:])
-		records.close(&mem)
-		records.close(&st)
-		free_all(context.temp_allocator)
+	src := wide_header_text(200)
+	ambient := testkit.Failing {
+		backing = context.allocator,
+		fail_at = -1,
 	}
+	given := testkit.Failing {
+		backing = context.allocator,
+		fail_at = -1,
+	}
+	{
+		context.allocator = testkit.failing_allocator(&ambient)
+		rr, err := dsv.reads(.Csv).records(dsv.as(.Csv), src, .Lines, {}, nil, testkit.failing_allocator(&given))
+		defer tape.destroy_records(rr)
+		testing.expect_value(t, err, nil)
+		out: [2]tape.Record
+		testing.expect_value(t, tape.records_validate(rr, out[:], testkit.failing_allocator(&given)), 1)
+	}
+	testing.expect_value(t, ambient.count, 0)
+	testing.expect(t, given.count > 1)
 }
 
-// A reader's memory does not grow with the rows it reads: map and struct rows, refused rows, and wide rows.
+// The comment lines a read of records skips are judged as a whole read judges them: an ill-formed sequence in one ends
+// the records at the fault the text's verdict gives, after the records before it.
 @(test)
-rows_read_in_bounded_memory :: proc(t: ^testing.T) {
+records_judge_the_comment_lines_they_skip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	opts := dsv.Options {
+		format = dsv.Dsv_Options{comment = '#'},
+	}
+	for c in ([]struct {
+			src:     string,
+			records: int,
+		}{
+			{"a,b\r\n#z,\xff\r\n", 0},
+			{"a,b\n#\xff\n1,2\n", 0},
+			{"a,b\n1,2\n#\xe2\x82\xff\n3,4\n", 1},
+			{"a,b\n1,2\n# x\xe2\x82", 1},
+			{"a,b\n1,2\n\n# \xc3(\n3,4\n", 1},
+		}) {
+		want := dsv.validate(transmute([]u8)c.src, .Csv, opts)
+		fault, faulted := want.(tape.Fault)
+		testing.expectf(t, faulted && fault.detail != 0, "%q: validate gave %v", c.src, want)
+		r := dsv.records_open(transmute([]u8)c.src, .Lines, .Csv, opts)
+		defer tape.destroy_records(&r)
+		out: [4]dsv.Record
+		n := dsv.records_validate(&r, out[:])
+		testing.expectf(t, n == 0 && r.index == u64(c.records) && r.err == want, "%q: %d records, %d bad, %v, want %d and %v", c.src, r.index, n, r.err, c.records, want)
+	}
+}
+
+// A record that ends in a sequence its line end cuts is ill-formed when the text goes on past it, as the text's verdict
+// says, and cut only at the text's end.
+@(test)
+records_end_in_an_ill_formed_sequence_unless_the_text_ends :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for c in ([]struct {
+			src:     string,
+			kind:    tape.Fault_Kind,
+			at:      u64,
+		}{
+			{"a\nx\xc3\ny\n", .Bad_Char, 3},
+			{"a\r\nx\xe2\x82\r\ny\r\n", .Bad_Char, 4},
+			{"a\nx\xf0\x9f\x98\n", .Bad_Char, 3},
+			{"a\nx\xc3", .Truncated, 4},
+			{"a\nx\xe2\x82", .Truncated, 5},
+		}) {
+		src := transmute([]u8)c.src
+		want, _ := dsv.validate(src).(tape.Fault)
+		testing.expectf(t, want.kind == c.kind && want.at == c.at, "%q: validate gave %v", c.src, want)
+		r := dsv.records_open(src)
+		defer tape.destroy_records(&r)
+		out: [4]dsv.Record
+		n := dsv.records_validate(&r, out[:])
+		got, _ := out[0].err.(tape.Fault)
+		testing.expectf(t, n >= 1 && got.kind == want.kind && got.at == want.at && got.detail == want.detail, "%q: %v, validate %v", c.src, out[0].err, want)
+	}
+}
+
+// A quote the text never closes ends its record at the line it opened on, and the records go on at the next line, in a
+// whole text and in windows, while a whole read faults at the quote.
+@(test)
+records_resume_at_the_line_after_an_unclosed_quote :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for c in ([]struct {
+			src:   string,
+			spans: []string,
+			bad:   int,
+		}{
+			{"a,b\n1,2\n3,\"x\n4,5\n5,6", {"1,2", "3,\"x", "4,5", "5,6"}, 1},
+			{"a,b\r\n3,\"x\r\n4,5\r\n", {"3,\"x", "4,5"}, 0},
+			{"a,b\n\"p\nq\",\"x\n4,5\n", {"\"p\nq\",\"x", "4,5"}, 0},
+			{"a,b\n3,\"x", {"3,\"x"}, 0},
+		}) {
+		src := transmute([]u8)c.src
+		whole := dsv.validate(src)
+		fault, _ := whole.(tape.Fault)
+		testing.expectf(t, fault.kind == .Truncated, "%q: validate gave %v", c.src, whole)
+		out: [6]dsv.Record
+		every, end := records_every(t, src)
+		n := copy(out[:], every)
+		testing.expectf(t, n == len(c.spans) && end == nil, "%q: %d records, %v", c.src, n, end)
+		for i in 0 ..< min(n, len(c.spans)) {
+			testing.expectf(t, string(src[out[i].lo:out[i].hi]) == c.spans[i] && (out[i].err != nil) == (i == c.bad), "%q: record %d is %q, %v", c.src, i, src[out[i].lo:out[i].hi], out[i].err)
+		}
+		bad, _ := out[c.bad].err.(tape.Fault)
+		testing.expectf(t, bad.kind == .Truncated && bad.at == fault.at, "%q: record %d faults %v, validate %v", c.src, c.bad, out[c.bad].err, whole)
+	}
+}
+
+// A record with an unclosed quote faults at the quote whatever the text holds past its line, as a read of its own bytes
+// does, and the records past it are judged on their own.
+@(test)
+records_with_an_unclosed_quote_do_not_fault_at_later_lines :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a,b\n1,2\n3,\"x\n4,\xff\n5,6\n")
+	out: [6]dsv.Record
+	every, _ := records_every(t, src)
+	n := copy(out[:], every)
+	testing.expect_value(t, n, 4)
+	if n == 4 {
+		first, _ := out[1].err.(tape.Fault)
+		testing.expectf(t, first.kind == .Truncated && first.at == 10 && out[1].hi == 12, "%v", out[1])
+		second, _ := out[2].err.(tape.Fault)
+		testing.expectf(t, second.kind == .Bad_Char && second.at == 15, "%v", out[2])
+		testing.expect_value(t, out[3].err, nil)
+	}
+}
+
+// A UTF-8 sequence cut by the end of an unclosed quote's record is judged on that record's bytes alone.
+@(test)
+records_with_an_unclosed_quote_judge_a_cut_sequence_by_their_own_bytes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a\n\"#;\xc3\n")
+	r := dsv.records_open(src)
+	out: [3]dsv.Record
+	n := dsv.records_validate(&r, out[:])
+	testing.expect(t, n >= 1)
+	if n >= 1 {
+		f, _ := out[0].err.(tape.Fault)
+		testing.expectf(t, f.kind == .Truncated, "%v", out[0])
+	}
+}
+
+// A TSV backslash before a line feed escapes nothing, so the row ends there in the records as in every whole read.
+@(test)
+records_end_a_tsv_row_at_a_line_feed_after_a_backslash :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("a\tb\n1\\\n3\t4\n5\t6\n")
+	whole, err := dsv.build(src, .Tsv)
+	defer dsv.destroy(&whole)
+	fault, faulted := err.(tape.Fault)
+	testing.expectf(t, faulted && fault.at == 5, "build: %v", err)
+	out: [4]dsv.Record
+	every, _ := records_every(t, src, .Tsv)
+	n := copy(out[:], every)
+	testing.expect_value(t, n, 3)
+	spans := []string{"1\\", "3\t4", "5\t6"}
+	for i in 0 ..< min(n, 3) {
+		testing.expectf(t, string(src[out[i].lo:out[i].hi]) == spans[i] && (out[i].err != nil) == (i == 0), "record %d is %q, %v", i, src[out[i].lo:out[i].hi], out[i].err)
+	}
+}
+
+// A record's end is found 64 bytes at a time, so a quoted line feed, a doubled quote and the line end of a CR LF are
+// put at every offset of a block edge, and each record keeps the bytes the whole text gives it.
+@(test)
+records_frame_across_block_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for spec in dsv.Spec {
+		for pad in 0 ..< 140 {
+			body := strings.builder_make(context.temp_allocator)
+			strings.write_string(&body, "a,b\n")
+			for _ in 0 ..< pad {
+				strings.write_byte(&body, 'x')
+			}
+			if spec == .Csv {
+				strings.write_string(&body, ",\"q\"\"\n,\"\"z\n\"\r\nlast,1\n")
+			} else {
+				strings.write_string(&body, ",1\r\nlast,1\n")
+			}
+			src := transmute([]u8)strings.to_string(body)
+			whole, err := dsv.build(src, spec, {tolerate = {.Ragged}})
+			defer dsv.destroy(&whole)
+			out: [4]dsv.Record
+			every, _ := records_every(t, src, spec, {tolerate = {.Ragged}})
+			n := copy(out[:], every)
+			testing.expectf(t, err == nil && n == 2 && out[0].err == nil && out[1].err == nil, "%v pad %d: %v, %d records", spec, pad, err, n)
+			if n == 2 {
+				testing.expectf(t, string(src[out[1].lo:out[1].hi]) == "last,1", "%v pad %d: last record %q", spec, pad, src[out[1].lo:out[1].hi])
+			}
+		}
+	}
+}
+
+// The records of a text read in two windows cut at every byte, and in windows of every size, are judged, answer and scan
+// as the whole text's records do.
+@(test)
+records_in_pieces_agree_at_every_window_and_cut :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x7c)
 	defer free_all(context.temp_allocator)
-	Number_Row :: struct {
-		a: int,
-		b: string,
-	}
-	text :: proc(spec: dsv.Spec, body: string, n: int) -> []u8 {
-		s := strings.concatenate({"a,b,\"c\"\"d\"\n", strings.repeat(body, n, context.temp_allocator)}, context.temp_allocator)
-		if spec == .Tsv {
-			s, _ = strings.replace_all(s, ",", "\t", context.temp_allocator)
+	paths := [][]tape.Step{{tape.Name("k0")}, {tape.Index(1)}, {tape.All{}}}
+	demand, _ := tape.demand_of(paths)
+	defer tape.destroy_demand(&demand)
+	for _ in 0 ..< testkit.rounds(40) {
+		src, spec, opts := random_text()
+		run := testkit.Piece_Run{src, dsv.reads(spec), dsv.as(spec), opts, nil}
+		singles := make([]int, len(src) + 1, context.temp_allocator)
+		cuts_list := make([dynamic][]int, 0, 2 * len(src) + 1, context.temp_allocator)
+		for k in 0 ..= len(src) {
+			singles[k] = k
+			append(&cuts_list, singles[k:k + 1])
 		}
-		return transmute([]u8)s
-	}
-	for spec in ([]dsv.Spec{.Csv, .Tsv}) {
-		for opts in ([]dsv.Options{{}, {tolerate = {.Ragged}}}) {
-			body := "1,x,\"q\"\"r\"\ny,2,3\n4,5,6,7,8\n" if .Ragged in opts.tolerate else "1,x,\"q\"\"r\"\ny,2,3\n"
-			few, many, as := text(spec, body, 100), text(spec, body, 1000), dsv.as(spec, opts)
-			maps, _ := dsv.plan_make(map[string]string, spec, allocator = context.temp_allocator)
-			ints, _ := dsv.plan_make(map[string]int, spec, allocator = context.temp_allocator)
-			rows, _ := dsv.plan_make(Number_Row, spec, allocator = context.temp_allocator)
-			_ = testkit.expect_bounded_reads(t, few, many, as, &maps, map[string]string) &&
-			testkit.expect_bounded_reads(t, few, many, as, &ints, map[string]int) &&
-			testkit.expect_bounded_reads(t, few, many, as, &rows, Number_Row) &&
-			testkit.expect_bounded_reads(t, few, many, as, &rows, Number_Row, {unknown = .Refuse, dups = .Refuse})
+		for size in 1 ..< len(src) {
+			append(&cuts_list, testkit.cuts_by(len(src), size))
+		}
+		if !testkit.records_pieces_agree_cuts(t, run, cuts_list[:], .Lines, paths, &demand, string(src)) {
+			return
 		}
 	}
 }
 
-// How a reader's records are answered when the ways to read them are compared.
-@(private = "file")
-Way :: enum {
-	Build,
-	Read,
-	Scan,
-}
-
-// What `gather` keeps: each record's answer by the input offset it starts at. Pieces on threads add under `lock`.
-@(private = "file")
-Gathered :: struct {
-	way:   Way,
-	plan:  ^typed.Plan,
-	path:  core.Path,
-	name:  string,
-	lock:  sync.Mutex,
-	by_at: map[u64]string,
-}
-
-@(private = "file")
-fresh :: proc(way: Way, plan: ^typed.Plan, path: core.Path, name: string) -> Gathered {
-	return {way = way, plan = plan, path = path, name = name, by_at = make(map[u64]string, runtime.heap_allocator())}
-}
-
-// Adds every record of `it` to `g` as the column that names `g.name` and, by `g.way`, the value under that name: a
-// built document's, a map's, or a scanned path's. Returns false when the reader ends on a fault.
-@(private = "file")
-gather :: proc(g: ^Gathered, it: ^records.Reader, _: int) -> bool {
-	buf: [64]u8
-	col := records.column(it, g.name)
+// The records of a text in pieces are read a window at a time, a record the window's end cuts read in the next, each
+// keyed by the header, which the windows past it need not hold.
+@(test)
+records_in_pieces_read_a_window_at_a_time :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := transmute([]u8)string("a,b\n1,\"two\nlines\"\n3,4\n")
+	p := dsv.Pieces{allocator = context.allocator}
+	defer dsv.destroy(&p)
+	r := dsv.records_open(src[:5], .Lines, .Csv, {pieces = &p})
+	defer tape.destroy_records(&r)
+	got := make([dynamic]string, context.temp_allocator)
+	windows := 1
 	for {
-		rec: records.Record
-		text: string
-		switch g.way {
-		case .Build:
-			ok: bool
-			if rec, ok = records.next(it); !ok {
-				return it.fault == nil
-			}
-			doc, err := records.build(it, rec, context.temp_allocator)
-			if answers, _ := dsv.query(&doc, g.path, allocator = context.temp_allocator); err == nil && len(answers) == 1 {
-				text, _ = core.text(&doc, answers[0].node, buf[:])
-			}
-		case .Read:
-			m: map[string]string
-			_, more := records.read(it, &m, g.plan, {}, context.temp_allocator)
-			if !more {
-				return it.fault == nil
-			}
-			text = m[g.name]
-			// A read gives no offset, so the record is told by its `id` cell.
-			rec.at, _ = strconv.parse_u64(m["id"])
-		case .Scan:
-			more: bool
-			doc: core.Document
-			if rec, doc, _, more = records.scan(it, g.path); !more {
-				return it.fault == nil
-			}
-			if len(doc.answers) == 1 {
-				text, _ = core.text(&doc, doc.answers[0].node, buf[:])
-			}
+		out: [4]tape.Record
+		answers: [4]tape.Span_Answer
+		n := dsv.records_find(&r, {tape.Name("b")}, out[:], answers[:])
+		for a in answers[:n] {
+			append(&got, string(src[a.lo:a.hi]))
 		}
-		line := fmt.aprint(col, text, allocator = runtime.heap_allocator())
-		sync.guard(&g.lock)
-		g.by_at[rec.at] = line
+		if !p.more {
+			break
+		}
+		windows += 1
+		p.from = p.keep
+		end := min(p.at + 5, u64(len(src)))
+		p.last = end == u64(len(src))
+		testing.expect_value(t, tape.records_window(&r, src[p.from:end]), nil)
 	}
+	testing.expectf(t, r.err == nil && slice.equal(got[:], []string{"\"two\nlines\"", "4"}), "%v %q", r.err, got[:])
+	testing.expectf(t, windows > 2, "%v windows", windows)
 }
 
-@(private = "file")
-expect_same_answers :: proc(t: ^testing.T, what: string, got, want: map[u64]string) {
-	ok := len(got) == len(want)
-	for at, line in want {
-		ok &&= got[at] == line
-	}
-	testing.expectf(t, ok, "%s: %d records, want %d", what, len(got), len(want))
-}
-
-// Every way to read the records of a text gives each record the keys a read of the whole text on one thread gives it:
-// in pieces on threads, and on a stream whose windows hold a few records or many.
+// A header that faults ends the records of a text in pieces when a window holds its line: at open when the first window
+// does, as it ends a whole text's, else at the batch whose window first does.
 @(test)
-records_keep_their_keys_past_the_first_window :: proc(t: ^testing.T) {
-	pools: [3]host.Pool
-	for w, i in ([3]int{1, 2, 6}) {
-		host.pool_init(&pools[i], w)
+records_in_pieces_give_a_header_fault_where_the_header_ends :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("# note\na\xFF,b\n1,2\n")
+	opts := tape.Options{format = dsv.Dsv_Options{comment = '#'}}
+	whole := dsv.records_open(src, .Lines, .Csv, opts)
+	defer tape.destroy_records(&whole)
+	testing.expect(t, whole.err != nil)
+	for cut in ([]int{11, 12, 15}) {
+		p := dsv.Pieces{allocator = context.allocator}
+		defer dsv.destroy(&p)
+		o := opts
+		o.pieces = &p
+		r := dsv.records_open(src[:cut], .Lines, .Csv, o)
+		defer tape.destroy_records(&r)
+		holds := cut >= 12
+		testing.expectf(t, r.err == (whole.err if holds else nil), "cut %v: open %v, whole %v", cut, r.err, whole.err)
 	}
-	defer for &p in pools {
-		host.pool_destroy(&p)
+	p := dsv.Pieces{allocator = context.allocator}
+	defer dsv.destroy(&p)
+	o := opts
+	o.pieces = &p
+	r := dsv.records_open(src[:10], .Lines, .Csv, o)
+	defer tape.destroy_records(&r)
+	testing.expect_value(t, r.err, nil)
+	out: [2]tape.Record
+	n := dsv.records_validate(&r, out[:])
+	testing.expect(t, n == 0 && r.err == nil && p.more)
+	p.from, p.last = p.keep, true
+	testing.expect_value(t, tape.records_window(&r, src[p.from:]), nil)
+	n = dsv.records_validate(&r, out[:])
+	testing.expectf(t, n == 0 && r.err == whole.err, "%v %v, whole %v", n, r.err, whole.err)
+}
+
+@(test)
+dsv_records_quarantine_and_max_bytes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "a,b\n1,2\n3\n4,5\n"
+	q := make([dynamic]tape.Bad_Record)
+	defer delete(q)
+	r := dsv.records_open(transmute([]u8)src, .Lines, .Csv)
+	defer tape.destroy_records(&r)
+	r.quarantine = &q
+	out: [8]tape.Record
+	ans: [8]tape.Span_Answer
+	n := dsv.records_find(&r, {tape.Name("b")}, out[:], ans[:])
+	testing.expectf(t, n == 2 && len(q) == 1 && r.err == nil, "dsv quarantine: n=%d bad=%d err=%v", n, len(q), r.err)
+	testing.expectf(t, string(q[0].text) == "3" && q[0].err != nil, "dsv bad: %q %v", q[0].text, q[0].err)
+
+	// max_bytes on DSV
+	wide_src := "a,b\n1,2\n1234567890,abcdefghij\n3,4\n"
+	rm := dsv.records_open(transmute([]u8)wide_src, .Lines, .Csv)
+	defer tape.destroy_records(&rm)
+	rm.max_bytes = 8
+	nm := dsv.records_find(&rm, {tape.Name("a")}, out[:], ans[:])
+	f, is_f := rm.err.(tape.Fault)
+	testing.expectf(t, nm == 1 && is_f && f.kind == .Too_Wide && tape.fault_rule(f).code == "too_long", "dsv max_bytes: nm=%d err=%v", nm, rm.err)
+}
+
+@(test)
+records_scan_preserves_comment_facts_and_dups_refuse :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Headed CSV: comment lines before each row attach as `.Comment` facts on the scanned record.
+	{
+		src := transmute([]u8)string("a,b\n#row1 note\n1,2\n#row2a\n#row2b\n3,4\n")
+		r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{comment = '#'}})
+		defer tape.destroy_records(&r)
+		testing.expect_value(t, r.err, nil)
+
+		dem, derr := tape.demand_of({{}}, {.Whole}, nil, true)
+		defer tape.destroy_demand(&dem)
+		testing.expect_value(t, derr, nil)
+
+		out: [4]tape.Record
+		docs: [4]tape.Document
+		n := dsv.records_scan(&r, &dem, out[:], docs[:])
+		testing.expect_value(t, n, 2)
+		testing.expect_value(t, r.err, nil)
+
+		f0 := tape.facts_of(&docs[0], tape.ROOT)
+		f1 := tape.facts_of(&docs[1], tape.ROOT)
+		testing.expect_value(t, len(f0), 1)
+		testing.expect_value(t, len(f1), 2)
+		testing.expect(t, f0[0].kind == .Comment && string(tape.span_bytes(&docs[0], f0[0].lo, f0[0].n)) == "#row1 note")
+		testing.expect(t, f1[0].kind == .Comment && string(tape.span_bytes(&docs[1], f1[0].lo, f1[0].n)) == "#row2a")
+		testing.expect(t, f1[1].kind == .Comment && string(tape.span_bytes(&docs[1], f1[1].lo, f1[1].n)) == "#row2b")
 	}
-	heap := runtime.heap_allocator()
-	for spec in ([]dsv.Spec{.Csv, .Tsv}) {
-		delim := "\t" if spec == .Tsv else ","
-		for opts in ([]dsv.Options{{}, {no_header = true}}) {
-			b := strings.builder_make(heap)
-			defer strings.builder_destroy(&b)
-			if !opts.no_header {
-				strings.write_string(&b, strings.join({"id", "b", "c\n"}, delim, heap))
-			}
-			for i in 0 ..< 20_000 {
-				// A CSV cell with a delimiter and a line end, so cuts fall inside quoted cells.
-				cell := fmt.aprintf("\"q,%d\nz\"" if spec == .Csv && i % 3 == 0 else "v%d", i, allocator = heap)
-				strings.write_string(&b, fmt.aprintf("%d%s%s%sc\n", i, delim, cell, delim, allocator = heap))
-			}
-			src, as := transmute([]u8)strings.to_string(b), dsv.as(spec, opts)
-			plan, _ := dsv.plan_make(map[string]string, spec, allocator = heap)
-			name, path_text := "b", ".b"
-			if opts.no_header {
-				name, path_text = "", ".[1]"
-			}
-			path, _ := core.parse_path(path_text, heap)
-			for way in Way {
-				if way == .Read && opts.no_header {
-					continue
-				}
-				want := fresh(way, &plan, path, name)
-				it := records.open(src, as, allocator = heap)
-				gather(&want, &it, 0)
-				records.close(&it)
-				testing.expectf(t, len(want.by_at) == 20_000, "%v %v %v: %d records in memory", spec, opts, way, len(want.by_at))
-				for &pool in pools {
-					got := fresh(way, &plan, path, name)
-					records.each(src, as, .Lines, gather, &got, &pool.runner)
-					expect_same_answers(t, fmt.tprint(spec, opts, way, "width", pool.runner.threads + 1), got.by_at, want.by_at)
-				}
-				for size in ([]int{1, 700, 1 << 20}) {
-					got := fresh(way, &plan, path, name)
-					c := testkit.Chunked{src = src, sizes = {size}}
-					st := records.open_stream(testkit.chunked(&c), as, allocator = heap)
-					gather(&got, &st, 0)
-					records.close(&st)
-					expect_same_answers(t, fmt.tprint(spec, opts, way, "stream of", size), got.by_at, want.by_at)
-				}
-			}
-		}
+
+	// Headerless CSV (`no_header = true`): leading comments attach to record 0 and subsequent records.
+	{
+		src := transmute([]u8)string("#first\n1,2\n#second\n3,4\n")
+		r := dsv.records_open(src, .Lines, .Csv, {format = dsv.Dsv_Options{comment = '#', no_header = true}})
+		defer tape.destroy_records(&r)
+		testing.expect_value(t, r.err, nil)
+
+		dem, derr := tape.demand_of({{}}, {.Exists}, nil, true)
+		defer tape.destroy_demand(&dem)
+		testing.expect_value(t, derr, nil)
+
+		out: [4]tape.Record
+		docs: [4]tape.Document
+		n := dsv.records_scan(&r, &dem, out[:], docs[:])
+		testing.expect_value(t, n, 2)
+		f0 := tape.facts_of(&docs[0], tape.ROOT)
+		f1 := tape.facts_of(&docs[1], tape.ROOT)
+		testing.expect_value(t, len(f0), 1)
+		testing.expect_value(t, len(f1), 1)
+		testing.expect(t, f0[0].kind == .Comment && string(tape.span_bytes(&docs[0], f0[0].lo, f0[0].n)) == "#first")
+		testing.expect(t, f1[0].kind == .Comment && string(tape.span_bytes(&docs[1], f1[0].lo, f1[0].n)) == "#second")
+	}
+
+	// Duplicate headers under `dups = .Refuse` fail `records_open`, whereas `.Default`/`.Last` and `.First` succeed.
+	{
+		dup_src := transmute([]u8)string("a,a\n1,2\n")
+		rr := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Refuse})
+		defer tape.destroy_records(&rr)
+		f, ok := rr.err.(tape.Fault)
+		testing.expectf(t, ok && f.kind == .Duplicate_Key, "expected Duplicate_Key, got %v", rr.err)
+
+		rl := dsv.records_open(dup_src, .Lines, .Csv, {dups = .Default})
+		defer tape.destroy_records(&rl)
+		testing.expect_value(t, rl.err, nil)
+
+		rf := dsv.records_open(dup_src, .Lines, .Csv, {dups = .First})
+		defer tape.destroy_records(&rf)
+		testing.expect_value(t, rf.err, nil)
 	}
 }

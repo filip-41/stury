@@ -1,18 +1,10 @@
 package yaml
 
 import "base:intrinsics"
-import kernel "../core/kernel"
+import "stury:lib/base/kernel"
 
-// The walk sorts the text's bytes into classes 64 at a time, once per block, and its readers find where a run ends from
-// the block's masks. A reader judges every byte it passes: the bytes of a block that `judge` marks go through `step`,
-// which judges the characters past ASCII and refuses a control byte, and every other byte is allowed.
+// Classifies the text's bytes 64 at a time via `stury:lib/base/kernel` and locates token boundaries.
 
-@(private)
-RUN_TIER :: kernel.Tier(0)
-@(private)
-RUN_FEATURES :: kernel.FEATURES[RUN_TIER]
-
-// The classes of the 64 bytes of the text from `at`, a multiple of 64, one bit per byte.
 @(private)
 Masks :: struct {
 	at:    u64,
@@ -30,7 +22,7 @@ Masks :: struct {
 @(private)
 NO_BLOCK :: max(u64)
 
-// Returns the masks of the block that holds byte `i`, which is inside the text.
+// Returns the masks of the 64-byte block holding byte `i`.
 @(private)
 masks_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> ^Masks {
 	if p.masks.at != i &~ 63 {
@@ -39,8 +31,21 @@ masks_at :: #force_inline proc "contextless" (p: ^Parser, i: u64) -> ^Masks {
 	return &p.masks
 }
 
-@(private, enable_target_feature = RUN_FEATURES)
-classify_block :: proc "contextless" (p: ^Parser, at: u64) #no_bounds_check {
+@(private)
+classify_block :: proc "contextless" (p: ^Parser, at: u64) {
+	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+		if kernel.tier() == .V3 {
+			classify_block_v3(p, at, .V3)
+		} else {
+			classify_block_v2(p, at, .V2)
+		}
+	} else {
+		classify_block_body(p, at)
+	}
+}
+
+@(private = "file")
+classify_block_body :: #force_inline proc "contextless" (p: ^Parser, at: u64) #no_bounds_check {
 	src := p.src
 	n := u64(len(src))
 	b: kernel.Block
@@ -48,7 +53,8 @@ classify_block :: proc "contextless" (p: ^Parser, at: u64) #no_bounds_check {
 	if at + 64 <= n {
 		b = kernel.load(raw_data(src)[at:])
 	} else {
-		b, end = kernel.load_padded(RUN_TIER, src, int(at)), max(u64) << (n - at)
+		b = kernel.load_padded(src, int(at))
+		end = max(u64) << (n - at)
 	}
 	eq :: kernel.eq
 	or :: kernel.either
@@ -74,23 +80,54 @@ classify_block :: proc "contextless" (p: ^Parser, at: u64) #no_bounds_check {
 	}
 }
 
-// The line breaks, with the lanes past the text's end, and the colons of the 64 bytes from `at`, leaving the block the
-// readers hold in place.
-@(private, enable_target_feature = RUN_FEATURES)
-breaks_and_colons :: proc "contextless" (src: []u8, at: u64) -> (brk, colon: u64) #no_bounds_check {
+// Line breaks (plus past-end lanes) and colons in the 64-byte block starting at `at`.
+@(private)
+breaks_and_colons :: proc "contextless" (src: []u8, at: u64) -> (brk, colon: u64) {
+	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+		if kernel.tier() == .V3 {
+			return breaks_and_colons_v3(src, at, .V3)
+		}
+		return breaks_and_colons_v2(src, at, .V2)
+	} else {
+		return breaks_and_colons_body(src, at)
+	}
+}
+
+@(private = "file")
+breaks_and_colons_body :: #force_inline proc "contextless" (src: []u8, at: u64) -> (brk, colon: u64) #no_bounds_check {
 	n := u64(len(src))
 	b: kernel.Block
 	end: u64
 	if at + 64 <= n {
 		b = kernel.load(raw_data(src)[at:])
 	} else {
-		b, end = kernel.load_padded(RUN_TIER, src, int(at)), max(u64) << (n - at)
+		b = kernel.load_padded(src, int(at))
+		end = max(u64) << (n - at)
 	}
 	m := kernel.pack_n([2]kernel.Block{kernel.either(kernel.eq(b, '\n'), kernel.eq(b, '\r')), kernel.eq(b, ':')})
 	return m[0] | end, m[1] &~ end
 }
 
-// The lanes before the lowest set bit of `m`, all of them when `m` is 0.
+when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
+	@(private, enable_target_feature = kernel.FEATURES[.V2])
+	classify_block_v2 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64, $T: kernel.Tier) {
+		classify_block_body(p, at)
+	}
+	@(private, enable_target_feature = kernel.FEATURES[.V3])
+	classify_block_v3 :: #force_no_inline proc "contextless" (p: ^Parser, at: u64, $T: kernel.Tier) {
+		classify_block_body(p, at)
+	}
+	@(private, enable_target_feature = kernel.FEATURES[.V2])
+	breaks_and_colons_v2 :: #force_no_inline proc "contextless" (src: []u8, at: u64, $T: kernel.Tier) -> (u64, u64) {
+		return breaks_and_colons_body(src, at)
+	}
+	@(private, enable_target_feature = kernel.FEATURES[.V3])
+	breaks_and_colons_v3 :: #force_no_inline proc "contextless" (src: []u8, at: u64, $T: kernel.Tier) -> (u64, u64) {
+		return breaks_and_colons_body(src, at)
+	}
+}
+
+// Lanes before the lowest set bit of `m`, or all bits when `m` is 0.
 @(private)
 before_first :: #force_inline proc "contextless" (m: u64) -> u64 {
 	return (m & (~m + 1)) - 1
@@ -101,50 +138,51 @@ lane :: #force_inline proc "contextless" (m: u64) -> u64 {
 	return u64(intrinsics.count_trailing_zeros(m))
 }
 
-// Returns the first byte at or after `i` in one of the classes `stops` picks from a block's masks, or the text's end,
-// having judged every byte before it.
+// Returns the first byte at or after `i` in one of `stops(m)`, or `len(p.src)`, validating any `judge` bytes passed,
+// and whether every passed byte before the stop is ASCII (< 0x80).
 @(private)
-run_to :: #force_inline proc "contextless" (p: ^Parser, i: u64, $stops: proc "contextless" (m: ^Masks) -> u64) -> (at: u64, ok: bool) #no_bounds_check {
+run_to :: #force_inline proc "contextless" (p: ^Parser, i: u64, $stops: proc "contextless" (m: ^Masks) -> u64) -> (at: u64, ascii, ok: bool) #no_bounds_check {
 	n := u64(len(p.src))
 	i := i
+	ascii = true
 	for i < n {
 		base := i &~ 63
 		m := masks_at(p, i)
 		live := ~u64(0) << (i - base)
 		s := (stops(m) | m.end) & live
 		if judge := m.judge & live & before_first(s); judge != 0 {
+			ascii = false
 			i = step(p, base + lane(judge)) or_return
 			continue
 		}
 		if s != 0 {
-			return min(base + lane(s), n), true
+			return min(base + lane(s), n), ascii, true
 		}
 		i = base + 64
 	}
-	return n, true
+	return n, ascii, true
 }
 
-// Returns the first byte at or after `i` that is a line break, or the text's end, having judged every byte before it.
 @(private)
 line_end :: proc "contextless" (p: ^Parser, i: u64) -> (u64, bool) {
-	return run_to(p, i, proc "contextless" (m: ^Masks) -> u64 {return m.brk})
+	at, _, ok := run_to(p, i, proc "contextless" (m: ^Masks) -> u64 {return m.brk})
+	return at, ok
 }
 
-// Returns the first byte at or after `i` that is a quote, a backslash or a line break, or the text's end, having
-// judged every byte before it.
 @(private)
-quote_end :: proc "contextless" (p: ^Parser, i: u64) -> (u64, bool) {
+quote_end :: proc "contextless" (p: ^Parser, i: u64) -> (u64, bool, bool) {
 	return run_to(p, i, proc "contextless" (m: ^Masks) -> u64 {return m.quote | m.brk})
 }
 
-// Moves past the character at `i` in a quoted scalar and the bytes after it up to a quote, a backslash or a line break.
 @(private)
-past_quoted :: proc "contextless" (p: ^Parser, i: u64) -> (at: u64, ok: bool) {
+past_quoted :: proc "contextless" (p: ^Parser, i: u64) -> (at: u64, ascii, ok: bool) #no_bounds_check {
+	lead_ascii := p.src[i] < 0x80
 	j := step(p, i) or_return
-	return quote_end(p, j)
+	tail_ascii: bool
+	at, tail_ascii, ok = quote_end(p, j)
+	return at, lead_ascii && tail_ascii, ok
 }
 
-// Returns the first byte at or after `i` that is not a space.
 @(private)
 skip_spaces :: proc "contextless" (p: ^Parser, i: u64) -> u64 #no_bounds_check {
 	n := u64(len(p.src))
@@ -160,9 +198,6 @@ skip_spaces :: proc "contextless" (p: ^Parser, i: u64) -> u64 #no_bounds_check {
 	return min(i, n)
 }
 
-// Moves over the printable ASCII bytes from `from` other than white space and returns where a plain scalar of them ends:
-// a line break, the end, a `:` before white space, and in `flow` a flow indicator or a `:` before one. `ends` is false
-// where the scalar may go on past a byte the run does not take.
 @(private)
 plain_word :: #force_inline proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (at: u64, eol, ends: bool) #no_bounds_check {
 	src := p.src
@@ -188,18 +223,18 @@ plain_word :: #force_inline proc "contextless" (p: ^Parser, from: u64, flow: boo
 	return n, true, true
 }
 
-// Scans the rest of a plain scalar's line from `from`. Returns where it stopped, the end of its last character and
-// whether it stopped at the line end. A `:` stops it before white space, a line break or the end, and before a flow
-// indicator in `flow`, a `#` after white space it passed, and a flow indicator in `flow`.
 @(private)
-scan_plain_line :: proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (stop, last: u64, eol: bool, ok: bool) #no_bounds_check {
+scan_plain_line :: proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (stop, last: u64, eol, ascii, ok: bool) #no_bounds_check {
+	i := from
+	last = from
 	if at, at_eol, ends := plain_word(p, from, flow); ends {
-		return at, at, at_eol, true
+		return at, at, at_eol, true, true
+	} else if at > from {
+		i, last = at, at
 	}
 	src := p.src
 	n := u64(len(src))
-	i := from
-	last = from
+	ascii = true
 	for i < n {
 		base := i &~ 63
 		m := masks_at(p, i)
@@ -224,6 +259,7 @@ scan_plain_line :: proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (st
 		s := (m.brk | m.end | m.colon & after | m.hash & passed | (m.flow if flow else 0)) & live
 		before := before_first(s)
 		if judge := m.judge & live & before; judge != 0 {
+			ascii = false
 			k := base + lane(judge)
 			if text := ~white & live & (u64(1) << (k - base) - 1); text != 0 {
 				last = base + 64 - u64(intrinsics.count_leading_zeros(text))
@@ -238,11 +274,11 @@ scan_plain_line :: proc "contextless" (p: ^Parser, from: u64, flow: bool) -> (st
 		if s != 0 {
 			at := base + lane(s)
 			if at >= n {
-				return n, last, true, true
+				return n, last, true, ascii, true
 			}
-			return at, last, m.brk >> (at - base) & 1 != 0, true
+			return at, last, m.brk >> (at - base) & 1 != 0, ascii, true
 		}
 		i = base + 64
 	}
-	return n, last, true, true
+	return n, last, true, ascii, true
 }

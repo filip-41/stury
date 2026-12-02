@@ -26,8 +26,10 @@ jobs:
           ci=none
           for id in $runs; do
             # A docs-only run skipped the suites, so it does not count.
-            short=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion != "success")] | length')
-            if [ "$short" = 0 ]; then ci=$id; break; fi
+            counts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '"\(.jobs | length) \([.jobs[] | select(.conclusion != "success")] | length)"')
+            total=${counts%% *}
+            short=${counts#* }
+            if [ "${total:-0}" -gt 0 ] && [ "$short" = 0 ]; then ci=$id; break; fi
           done
           echo "ci=$ci" | tee -a "$GITHUB_OUTPUT"
 
@@ -54,7 +56,7 @@ jobs:
             name: darwin-arm64
           - os: macos-15
             name: darwin-amd64
-            opt: -o:speed -target:darwin_amd64
+            target_flags: -target:darwin_amd64
           - os: windows-2025
             name: windows-amd64
     runs-on: ${{ matrix.os }}
@@ -70,46 +72,78 @@ jobs:
       - uses: ./.github/actions/setup-odin
       - name: Build
         env:
-          TARGET_OPT: ${{ matrix.opt }}
+          TARGET_FLAGS: ${{ matrix.target_flags }}
         run: |
+          set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then
-            # The Makefile's link flags are POSIX's: Windows takes its own from platform_windows.odin.
             mkdir -p build
-            odin build cmd/stury -o:speed -resource:cmd/stury/stury.rc -define:STURY_VERSION="'${VERSION#v}'" -out:build/stury.exe
-          elif [ -n "$TARGET_OPT" ]; then
-            make build-cli STURY_VERSION="${VERSION#v}" OPT="$TARGET_OPT"
+            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'${VERSION#v}'" -out:build/stury.exe
           else
-            make build-cli STURY_VERSION="${VERSION#v}"
+            make build-cli STURY_VERSION="${VERSION#v}" TARGET_FLAGS="$TARGET_FLAGS"
           fi
-      - name: Check
-        run: |
-          set -e
-          run=""
-          if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
-            # Under pipefail, grep -q stopping early would fail `file`.
-            file build/stury | grep x86_64 > /dev/null
-            run="arch -x86_64"
-          fi
-          [ "$($run build/stury"$EXE" --version)" = "stury-${VERSION#v}" ]
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Smoke the release binary
-        env:
-          PYTHONUTF8: "1"
         run: |
-          bin=build/stury$EXE
+          set -euo pipefail
+          run_bin() {
+            if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
+              arch -x86_64 "./build/stury" "$@"
+            else
+              "./build/stury$EXE" "$@"
+            fi
+          }
           if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
-            # The smoke tests take the binary as one word: wrap the Intel one.
-            printf '#!/bin/sh\nexec arch -x86_64 "%s/build/stury" "$@"\n' "$PWD" > build/stury-rosetta
-            chmod +x build/stury-rosetta
-            bin=build/stury-rosetta
+            file build/stury | grep x86_64 > /dev/null
           fi
-          uv run --frozen --directory tools/tests pytest -n auto --stury="$PWD/$bin" cli/test_smoke.py
+
+          # Version
+          [ "$(run_bin --version | tr -d '\r')" = "stury-${VERSION#v}" ]
+
+          # JSON + jq
+          [ "$(printf '{"a":1,"b":[2,3]}' | run_bin '.b | add' | tr -d '\r')" = "5" ]
+
+          # RFC 9535 JSONPath
+          [ "$(printf '{"items":[{"v":7},{"v":9}]}' | run_bin --jsonpath '$.items[*].v' | tr -d '\r' | paste -sd, -)" = "7,9" ]
+
+          # YAML -> JSON
+          [ "$(printf 'name: ada\nage: 36\n' | run_bin --from yaml -c '.' | tr -d '\r')" = '{"name":"ada","age":36}' ]
+
+          # TOML -> JSON
+          [ "$(printf 'a = 10\nb = "hi"\n' | run_bin --from toml -c '.' | tr -d '\r')" = '{"a":10,"b":"hi"}' ]
+
+          # CSV -> JSON
+          csv_out=$(printf 'k,v\na,1\nb,2\n' | run_bin --from csv -c '.' | tr -d '\r')
+          printf '%s' "$csv_out" | grep -q '"a"'
+          printf '%s' "$csv_out" | grep -q '"b"'
+
+          # CBOR round-trip
+          cbor_rt=$(printf '{"k":42}' | run_bin --to cbor '.' | run_bin --from cbor -c '.' | tr -d '\r')
+          [ "$cbor_rt" = '{"k":42}' ]
+
+          # MessagePack round-trip
+          mp_rt=$(printf '{"k":42}' | run_bin --to msgpack '.' | run_bin --from msgpack -c '.' | tr -d '\r')
+          [ "$mp_rt" = '{"k":42}' ]
+
+          # Lossless edit preserving comment
+          edited=$(printf '// keep\n{"a":1}\n' | run_bin edit --from jsonc '.a = 2' | tr -d '\r')
+          printf '%s\n' "$edited" | grep -q '// keep'
+          printf '%s\n' "$edited" | grep -q '"a":2'
+
+          # Syntax check + schema check
+          printf '{"a":1}\n' | run_bin check --from json
+          ! printf '{"a":}\n' | run_bin check --from json 2>/dev/null
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          printf '{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}\n' > "$tmp_dir/schema.json"
+          printf '{"a":1}\n' | run_bin check --from json --schema "$tmp_dir/schema.json"
+          ! printf '{"a":"bad"}\n' | run_bin check --from json --schema "$tmp_dir/schema.json" 2>/dev/null
       - name: Package
         run: |
+          set -euo pipefail
           d="stury-${VERSION#v}-${{ matrix.name }}"
-          mkdir "$d"
+          mkdir -p "$d/capi"
           cp "build/stury$EXE" LICENSE THIRD_PARTY_NOTICES README.md CHANGELOG.md "$d/"
           cp -R docs "$d/"
+          cp capi/stury.h "$d/capi/"
           # Links to repository files the archive does not carry point at the tag on GitHub.
           # Windows' python3 is a stub that opens the Store.
           py=python3
@@ -117,6 +151,13 @@ jobs:
           $py - "$d" "https://github.com/${{ github.repository }}/blob/$VERSION" <<'PY'
           import os, re, sys
           root, base = sys.argv[1], sys.argv[2]
+          token_re = re.compile(
+              r"^[ \t]*(`{3,})[^`\n]*\n[\s\S]*?(?:^[ \t]*\1`*[ \t]*$|\Z)"
+              r"|^[ \t]*(~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*$|\Z)"
+              r"|(`+)(?!`)(?:(?!\n\n)[\s\S])*?(?<!`)\3(?!`)"
+              r"|\]\((?!https?:|#|mailto:)([^)#\s]+)(#[^)\s]*)?\)",
+              re.M,
+          )
           for dirpath, _, names in os.walk(root):
               for name in names:
                   if not name.endswith(".md"):
@@ -124,12 +165,16 @@ jobs:
                   path = os.path.join(dirpath, name)
                   rel_dir = os.path.relpath(dirpath, root)
                   def fix(m):
-                      target, anchor = m.group(1), m.group(2) or ""
+                      target = m.group(4)
+                      if target is None:
+                          return m.group(0)
+                      anchor = m.group(5) or ""
                       if os.path.exists(os.path.join(dirpath, target)):
                           return m.group(0)
-                      return f"]({base}/{os.path.normpath(os.path.join(rel_dir, target))}{anchor})"
+                      norm = os.path.normpath(os.path.join(rel_dir, target)).replace(os.sep, "/")
+                      return f"]({base}/{norm}{anchor})"
                   text = open(path, encoding="utf-8").read()
-                  text = re.sub(r"\]\((?!https?:|#|mailto:)([^)#\s]+)(#[^)\s]*)?\)", fix, text)
+                  text = token_re.sub(fix, text)
                   open(path, "w", encoding="utf-8").write(text)
           PY
           if [ "$RUNNER_OS" = Windows ]; then

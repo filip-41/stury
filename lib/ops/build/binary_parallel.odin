@@ -1,0 +1,480 @@
+package build
+
+import "base:intrinsics"
+import "base:runtime"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+
+// Shared parallel planning and multi-threaded validate/build/unmarshal-seam helpers for binary formats (CBOR and MessagePack).
+
+@(private = "file")
+BINARY_WARM_BYTES  :: 256
+@(private = "file")
+BINARY_WARM_TRIES  :: 8
+@(private = "file")
+BINARY_GUESS_BYTES :: 4096
+
+// Where a binary parallel part starts: `d` walk levels stored as 64-bit words at `Binary_Plan.levels[at:]` and innermost frame `top`.
+@(private = "file")
+Binary_Seam :: struct {
+	d, top: u64,
+	at:     int,
+}
+
+// Planned parallel parts of a binary text, where each starts, and the container kinds open at each seam.
+Binary_Plan :: struct {
+	want:   int,
+	parts:  [dynamic]Part,
+	seams:  [dynamic]Binary_Seam,
+	levels: [dynamic]u64,
+	kinds:  [dynamic]tape.Kind,
+}
+
+// Outcome of a binary header pass: reached its stop, ended at an item boundary/refusal, or failed (OOM / nest limit).
+Binary_Pass_End :: enum u8 {
+	Stopped,
+	Ended,
+	Failed,
+}
+
+// What the innermost level of an absolute header pass took of the items completed in a relative chunk.
+@(private = "file")
+Binary_Receipt :: struct {
+	wait0:  u64,
+	items:  u64,
+	closed: bool,
+	child:  bool,
+}
+
+#assert(size_of(Binary_Receipt) == 24)
+
+// Next seam byte offset for an absolute binary header pass (`max(u64)` when `plan == nil` or all parts are placed).
+binary_seam_cut :: #force_inline proc "contextless" (plan: ^Binary_Plan, n: u64) -> u64 {
+	return max(u64) if plan == nil || len(plan.parts) >= plan.want else n / u64(plan.want) * u64(len(plan.parts))
+}
+
+// Releases the arrays held by `plan`.
+@(private = "file")
+binary_plan_destroy :: proc(plan: ^Binary_Plan) {
+	delete(plan.parts)
+	delete(plan.seams)
+	delete(plan.levels)
+	delete(plan.kinds)
+}
+
+// Initializes `plan`'s arrays under `opts`'s memory budget and runs `plan_parts_fn` to split `src` into at most `want` parts.
+@(private = "file")
+binary_plan_parallel :: proc(
+	src: []u8,
+	want: int,
+	opts: tape.Options,
+	backing: runtime.Allocator,
+	plan: ^Binary_Plan,
+	m: ^hook.Read_Budget,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Binary_Plan, runner: ^tape.Runner) -> bool,
+) -> (allocator: runtime.Allocator, ok: bool) {
+	if want < 2 || backing.procedure == nil {
+		return {}, false
+	}
+	allocator = hook.read_budget(m, opts, backing)
+	plan^ = {
+		parts  = make([dynamic]Part, allocator),
+		seams  = make([dynamic]Binary_Seam, allocator),
+		levels = make([dynamic]u64, allocator),
+		kinds  = make([dynamic]tape.Kind, allocator),
+	}
+	if !plan_parts_fn(src, want, plan, opts.runner) || len(plan.parts) < 2 {
+		binary_plan_destroy(plan)
+		return allocator, false
+	}
+	return allocator, true
+}
+
+// Guesses a synchronized start byte in `src[cut:stop]` for a relative binary header pass.
+@(private = "file")
+binary_guess_start :: proc(
+	src: []u8,
+	sm: ^$Rel_Pass,
+	cut, stop: u64,
+	$is_container: proc "contextless" (b: u8) -> bool,
+	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
+	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64) -> Binary_Pass_End,
+) -> u64 {
+	end := min(cut + BINARY_GUESS_BYTES, stop)
+	tries := 0
+	for at in cut ..< end {
+		if is_container(src[at]) {
+			start_rel(sm, at)
+			if run_rel(src, sm, min(at + BINARY_WARM_BYTES, stop)) == .Stopped {
+				return sm.i
+			}
+			tries += 1
+			if tries == BINARY_WARM_TRIES {
+				break
+			}
+		}
+	}
+	tries_left := min(u64(BINARY_WARM_TRIES), stop - cut) if stop > cut else u64(0)
+	for t in 0 ..< tries_left {
+		start_rel(sm, cut + t)
+		if run_rel(src, sm, min(cut + t + BINARY_WARM_BYTES, stop)) == .Stopped {
+			return sm.i
+		}
+	}
+	return 0
+}
+
+// Gives `m` completed items to the innermost level of absolute pass `st`, closing each exhausted frame.
+binary_pass_complete :: proc "contextless" (st: ^$Abs_Pass, m: u64, $COUNT_MASK: u64, $FLAG_TAG: u64) -> (r: Binary_Receipt) {
+	rem := m
+	for rem > 0 {
+		if st.d == 0 {
+			r.closed = true
+			return
+		}
+		waits := st.top & COUNT_MASK
+		if rem < waits {
+			st.top -= rem
+			r.wait0, r.items = waits, rem - u64(r.child)
+			return
+		}
+		rem -= waits
+		when FLAG_TAG != 0 {
+			st.c -= int(st.top & FLAG_TAG == 0)
+		} else {
+			st.c -= 1
+		}
+		st.d -= 1
+		st.top = st.stack[st.d].frame
+		rem += 1
+		r.child = true
+	}
+	return
+}
+
+// Runs parallel relative header passes over `want` chunks of `src`, reconciles seams with one absolute pass, and
+// closes the final part and open-kind slices.
+binary_plan_chunks :: proc(
+	src: []u8,
+	want: int,
+	plan: ^Binary_Plan,
+	runner: ^tape.Runner,
+	$Rel_Pass: typeid,
+	$Abs_Pass: typeid,
+	$SEAM_LEVELS: u64,
+	$FLAG_TAG: u64,
+	$is_container: proc "contextless" (b: u8) -> bool,
+	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
+	$start_abs: proc "contextless" (st: ^Abs_Pass, i: u64),
+	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64) -> Binary_Pass_End,
+	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, plan: ^Binary_Plan) -> Binary_Pass_End,
+	$carry: proc(st: ^Abs_Pass, sm: ^Rel_Pass) -> bool,
+) -> bool {
+	plan.want = want
+	if try_append(&plan.parts, Part{}) != nil || try_append(&plan.seams, Binary_Seam{}) != nil {
+		return false
+	}
+	Job :: struct {
+		src:    []u8,
+		want:   int,
+		sums:   []Rel_Pass,
+		starts: []u64,
+		ends:   []Binary_Pass_End,
+	}
+	n := len(src)
+	allocator := plan.parts.allocator
+	sums, serr := try_make(Rel_Pass, want, allocator, zero = false)
+	starts, terr := try_make(u64, want, allocator)
+	ends, eerr := try_make(Binary_Pass_End, want, allocator, zero = false)
+	defer {
+		delete(sums, allocator)
+		delete(starts, allocator)
+		delete(ends, allocator)
+	}
+	if serr != nil || terr != nil || eerr != nil {
+		return false
+	}
+	job := Job{src = src, want = want, sums = sums, starts = starts, ends = ends}
+	fan_job(runner, want, &job, proc(j: ^Job, k: int) {
+		cut := u64(len(j.src) / j.want * k)
+		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
+		sm := &j.sums[k]
+		if k > 0 {
+			j.starts[k] = binary_guess_start(j.src, sm, cut, stop, is_container, start_rel, run_rel)
+			if j.starts[k] == 0 {
+				return
+			}
+		}
+		start_rel(sm, j.starts[k])
+		j.ends[k] = run_rel(j.src, sm, stop)
+	})
+	st: Abs_Pass = ---
+	start_abs(&st, 0)
+	chunks: for k := 0; k < want; k += 1 {
+		if k == 0 || starts[k] != 0 {
+			if st.i < starts[k] {
+				switch run_abs(src, &st, starts[k], plan) {
+				case .Failed:
+					return false
+				case .Ended:
+					break chunks
+				case .Stopped:
+				}
+			}
+			if st.i == starts[k] {
+				if ends[k] == .Failed {
+					return false
+				}
+				sm := &sums[k]
+				part := &plan.parts[len(plan.parts) - 1]
+				part.nodes += sm.counts[0].nodes
+				part.comments += sm.counts[0].comments
+				part.levels = max(part.levels, st.c + sm.counts[0].levels)
+				if carry(&st, sm) {
+					break chunks
+				}
+				for j in 0 ..< sm.d {
+					if st.d == SEAM_LEVELS {
+						return false
+					}
+					frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
+					lv := sm.stack[j]
+					lv.frame = st.top
+					st.stack[st.d] = lv
+					st.d += 1
+					st.top = frame
+					when FLAG_TAG != 0 {
+						st.c += int(frame & FLAG_TAG == 0)
+					} else {
+						st.c += 1
+					}
+				}
+				st.i = sm.i
+				if ends[k] == .Ended {
+					break chunks
+				}
+				continue
+			}
+		}
+		stop := u64(n / want * (k + 1)) if k + 1 < want else u64(n)
+		if st.i < stop {
+			switch run_abs(src, &st, stop, plan) {
+			case .Failed:
+				return false
+			case .Ended:
+				break chunks
+			case .Stopped:
+			}
+		}
+	}
+	plan.parts[len(plan.parts) - 1].to = len(src)
+	parts_opens(plan.parts[:], plan.kinds[:])
+	return true
+}
+
+// Appends a seam at byte `i` with open levels `stack` and innermost frame `top` into `plan`.
+binary_plan_seam :: proc(
+	plan: ^Binary_Plan,
+	i, top: u64,
+	c: int,
+	stack: []$Level,
+	$FLAG_OBJECT: u64,
+	$FLAG_TAG: u64,
+) -> bool {
+	#assert(size_of(Level) % size_of(u64) == 0 && align_of(Level) <= align_of(u64))
+	words := len(stack) * (size_of(Level) / size_of(u64))
+	at := len(plan.levels)
+	if non_zero_resize(&plan.levels, at + words) != nil || len(plan.levels) < at + words {
+		return false
+	}
+	if words > 0 {
+		intrinsics.mem_copy_non_overlapping(&plan.levels[at], raw_data(stack), words * size_of(u64))
+	}
+	kinds := len(plan.kinds)
+	for m in 1 ..= len(stack) {
+		frame := stack[m].frame if m < len(stack) else top
+		when FLAG_TAG != 0 {
+			if frame & FLAG_TAG != 0 {
+				continue
+			}
+		}
+		if try_append(&plan.kinds, tape.Kind.Object if frame & FLAG_OBJECT != 0 else .Array) != nil {
+			return false
+		}
+	}
+	if try_append(&plan.seams, Binary_Seam{d = u64(len(stack)), top = top, at = at}) != nil {
+		return false
+	}
+	return try_append(&plan.parts, Part{from = int(i), opens_at = kinds, opens_n = len(plan.kinds) - kinds, levels = c}) == nil
+}
+
+// Plans seams and collects depth-1 element parts into `out` for parallel root-array unmarshal.
+binary_depth1_parts :: proc(
+	src: []u8,
+	want: int,
+	opts: tape.Options,
+	backing: runtime.Allocator,
+	head_len: u64,
+	out: []$Part_T,
+	$Level: typeid,
+	$Abs_Pass: typeid,
+	$FLAG_SKIP: u64,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Binary_Plan, runner: ^tape.Runner) -> bool,
+	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, plan: ^Binary_Plan) -> Binary_Pass_End,
+) -> (n_parts: int, last_top: u64, ok: bool) {
+	m: hook.Read_Budget
+	plan: Binary_Plan
+	if _, pok := binary_plan_parallel(src, want, opts, backing, &plan, &m, plan_parts_fn); !pok {
+		return 0, 0, false
+	}
+	defer binary_plan_destroy(&plan)
+	cur := int(head_len)
+	for k in 1 ..< len(plan.parts) {
+		s := plan.seams[k]
+		pos := u64(plan.parts[k].from)
+		top := s.top
+		if s.d > 1 {
+			st: Abs_Pass
+			st.i, st.d, st.top = pos, s.d, s.top
+			intrinsics.mem_copy_non_overlapping(&st.stack[0], raw_data(plan.levels[s.at:]), int(s.d) * size_of(Level))
+			for st.d > 1 && st.i < u64(len(src)) {
+				if run_abs(src, &st, st.i + 1, nil) != .Stopped {
+					st.d = 0
+					break
+				}
+			}
+			if st.d != 1 || st.i >= u64(len(src)) {
+				continue
+			}
+			pos, top = st.i, st.top
+		}
+		if s.d == 0 || top & FLAG_SKIP != 0 {
+			continue
+		}
+		if int(pos) > cur && int(pos) < len(src) && n_parts + 1 < len(out) {
+			out[n_parts] = {from = cur, to = int(pos)}
+			n_parts += 1
+			cur = int(pos)
+			last_top = top
+		}
+	}
+	if n_parts < 1 || cur >= len(src) {
+		return 0, 0, false
+	}
+	out[n_parts] = {from = cur, to = len(src)}
+	return n_parts + 1, last_top, true
+}
+
+// Converts a parallel typed-part walk result into `(err, astray)` for root-array parallel unmarshal.
+binary_typed_part_verdict :: proc "contextless" (
+	r: hook.Walk_Result,
+	src_len: u64,
+	to: int,
+	end: bool,
+	sp: int,
+	rules: ^tape.Rules,
+	trailing_detail: u8,
+) -> (err: tape.Error, astray: bool) {
+	r := r
+	if end && u8(r) == 0 && u64(r) >> 16 < src_len {
+		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), trailing_detail)
+	}
+	_, err, _ = hook.walk_error(r, rules)
+	if !end {
+		if f, is_fault := err.(tape.Fault); is_fault && f.kind == .Truncated && f.at == u64(to) {
+			return nil, false
+		}
+		if err == nil {
+			return nil, true
+		}
+	} else if err == nil && (u64(r) >> 16 != u64(to) || sp != 1) {
+		return nil, true
+	}
+	return err, false
+}
+
+@(private = "file")
+Binary_Part_Ctx :: struct {
+	plan:  ^Binary_Plan,
+	rules: ^tape.Rules,
+}
+
+@(private = "file")
+binary_part_settle :: #force_inline proc "contextless" (p: ^Part, k, total_parts, src_len: int, r: hook.Walk_Result, tolerated: bool, rules: ^tape.Rules, $trailing_detail: u8) {
+	res := r
+	if k == total_parts - 1 && u8(res) == 0 && u64(res) >> 16 < u64(src_len) {
+		res = hook.walk_result(u64(res) >> 16, u8(tape.Fault_Kind.Bad_Char), trailing_detail)
+	}
+	p.close, p.err, _ = hook.walk_error(res, rules)
+	p.tolerated = tolerated
+	if k < total_parts - 1 {
+		part_cut_short(p)
+	}
+}
+
+// Validates `src` in parallel over `plan_parts_fn`'s parts, falling back to `fallback_fn` on one thread.
+binary_validate_parallel :: proc(
+	src: []u8,
+	opts: tape.Options,
+	rules: ^tape.Rules,
+	caller: runtime.Allocator,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Binary_Plan, runner: ^tape.Runner) -> bool,
+	$walk_fn: proc "contextless" (src: []u8, from, to: int, opts: tape.Options, plan: ^Binary_Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool),
+	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> tape.Error,
+	$trailing_detail: u8,
+) -> tape.Error {
+	m: hook.Read_Budget
+	plan: Binary_Plan
+	if _, ok := binary_plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
+		defer binary_plan_destroy(&plan)
+		part_walk :: proc(src: []u8, parts: []Part, k: int, opts: tape.Options, data: rawptr) {
+			c := (^Binary_Part_Ctx)(data)
+			p := &parts[k]
+			h: hook.No_Hooks
+			regs: hook.Regs
+			r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
+			binary_part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, trailing_detail)
+		}
+		ctx := Binary_Part_Ctx{plan = &plan, rules = rules}
+		if err, done := parts_validate(src, plan.parts[:], opts, &ctx, part_walk); done {
+			return err
+		}
+	}
+	one := opts
+	one.runner = nil
+	return fallback_fn(src, one, caller)
+}
+
+// Builds `src` in parallel over `plan_parts_fn`'s parts, falling back to `fallback_fn` on one thread.
+binary_build_parallel :: proc(
+	src: []u8,
+	f: ^tape.Format,
+	rules: ^tape.Rules,
+	opts: tape.Options,
+	caller: runtime.Allocator,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Binary_Plan, runner: ^tape.Runner) -> bool,
+	$walk_fn: proc "contextless" (src: []u8, from, to: int, opts: tape.Options, plan: ^Binary_Plan, k: int, h: ^Builder, regs: ^hook.Regs) -> (hook.Walk_Result, bool),
+	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> (tape.Document, tape.Error),
+	$trailing_detail: u8,
+) -> (tape.Document, tape.Error) {
+	if opts.budget.steps == 0 {
+		m: hook.Read_Budget
+		plan: Binary_Plan
+		if allocator, ok := binary_plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
+			defer binary_plan_destroy(&plan)
+			part_walk :: proc(src: []u8, parts: []Part, k: int, s: ^Segment, opts: tape.Options, data: rawptr) {
+				c := (^Binary_Part_Ctx)(data)
+				p := &parts[k]
+				r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &s.b, &s.regs)
+				binary_part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, trailing_detail)
+			}
+			ctx := Binary_Part_Ctx{plan = &plan, rules = rules}
+			if doc, err, built := parts_build(src, f, rules, plan.parts[:], opts, 0, allocator, caller, part_walk, nil, &ctx); built {
+				return doc, err
+			}
+		}
+	}
+	one := opts
+	one.runner = nil
+	return fallback_fn(src, one, caller)
+}

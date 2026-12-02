@@ -1,40 +1,27 @@
-// Helpers the CBOR tests share: hex input, a neutral dump of a document, and a recorder for the tokens of a walk.
 package cbor_tests
 
-import "base:runtime"
 import "core:fmt"
 import "core:strings"
-import spell "../../core/spell"
-import core "../../core"
+import "stury:cbor"
+import "stury:lib/core/tape"
+import "stury:testkit"
 
-// The bytes of hex text, ignoring spaces, in the temporary allocator.
-@(private)
-hex :: proc(text: string) -> []u8 {
-	out := make([dynamic]u8, 0, len(text) / 2, context.temp_allocator)
-	high := -1
-	for c in transmute([]u8)text {
-		v := int(spell.HEX_NIBBLE[c])
-		if v == 0xFF {
-			continue
-		}
-		if high < 0 {
-			high = v
-		} else {
-			append(&out, u8(high << 4 | v))
-			high = -1
-		}
-	}
-	return out[:]
+// Helpers the CBOR tests share: a neutral dump of a document.
+
+// The text of node `at` of `doc`, read with a buffer `text_room` sizes.
+text_of :: proc(doc: ^tape.Document, at: tape.Node_Index) -> (string, bool) {
+	buf := make([]u8, max(tape.text_room(doc, at), int(doc.nodes[at].n)), context.temp_allocator)
+	return cbor.node_text(doc, at, buf)
 }
 
-// Writes node `i` of `doc` as text both the document and the stock decoder's value can be written to: integers as
-// `i:<value>`, floats as `f:<bits>` or `nan`, strings quoted, byte strings as `h:<hex>`, a simple value as `simple(n)`,
-// and a key as its text, a byte string key as its base64.
-@(private)
-dump :: proc(b: ^strings.Builder, doc: ^core.Document, i: core.Node_Index) {
-	switch core.kind(doc, i) {
+// Writes node `i` of `doc` and returns the node after it: integers as `i:<value>`, floats as `f:<bits>` or `nan`,
+// strings quoted, byte strings as `h:<hex>` of their payload, a simple value as `simple(n)`, a key as its
+// text, and a value past every 64-bit one as `wide`.
+dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index) -> tape.Node_Index {
+	node := doc.nodes[i]
+	switch node.kind {
 	case .Null:
-		if s := doc.nodes[i].spelling; s != 0 {
+		if s := node.spelling; s != 0 {
 			fmt.sbprintf(b, "simple(%d)", int(s >> 1) - 1)
 		} else {
 			strings.write_string(b, "null")
@@ -44,7 +31,12 @@ dump :: proc(b: ^strings.Builder, doc: ^core.Document, i: core.Node_Index) {
 	case .True:
 		strings.write_string(b, "true")
 	case .Number:
-		n, _ := core.number(doc, i)
+		if node.role == .Key {
+			s, _ := text_of(doc, i)
+			fmt.sbprintf(b, "%q", s)
+			break
+		}
+		n, _ := cbor.node_number(doc, i)
 		switch n.kind {
 		case .Int:
 			fmt.sbprintf(b, "i:%d", i64(n.bits))
@@ -58,89 +50,54 @@ dump :: proc(b: ^strings.Builder, doc: ^core.Document, i: core.Node_Index) {
 				fmt.sbprintf(b, "f:%016x", n.bits)
 			}
 		case .Wide:
-			buf: [4096]u8
-			s, _ := core.doc_number_text(doc, i, buf[:])
-			fmt.sbprintf(b, "i:%s", s)
+			strings.write_string(b, "wide")
 		}
 	case .Bytes:
-		buf: [4096]u8
-		p, _ := core.doc_bytes(doc, i, buf[:])
-		hex_text(b, p)
-	case .String, .Plain:
-		buf: [4096]u8
-		s, _ := core.text(doc, i, buf[:])
-		fmt.sbprintf(b, "%q", s)
-	case .Array:
-		strings.write_byte(b, '[')
-		it := core.children(doc, i)
-		first := true
-		for v in core.child_next(&it) {
-			if !first {
-				strings.write_byte(b, ',')
-			}
-			first = false
-			dump(b, doc, v)
-		}
-		strings.write_byte(b, ']')
-	case .Object:
-		strings.write_byte(b, '{')
-		it := core.pairs(doc, i)
-		first := true
-		for k, v in core.pair_next(&it) {
-			if !first {
-				strings.write_byte(b, ',')
-			}
-			first = false
-			buf: [4096]u8
-			s, _ := core.text(doc, k, buf[:])
+		if node.role == .Key {
+			s, _ := text_of(doc, i)
 			fmt.sbprintf(b, "%q", s)
-			strings.write_byte(b, ':')
-			dump(b, doc, v)
+			break
 		}
-		strings.write_byte(b, '}')
+		strings.write_string(b, "h:")
+		payload := cbor.span_bytes(doc, node.lo, node.n)
+		if node.spelling & tape.SPELLING_DECODE != 0 {
+			s, _ := doc.format.decode(doc.src, node, make([]u8, node.n, context.temp_allocator), nil)
+			payload = transmute([]u8)s
+		}
+		for c in payload {
+			fmt.sbprintf(b, "%02x", c)
+		}
+	case .String, .Plain:
+		s, _ := text_of(doc, i)
+		fmt.sbprintf(b, "%q", s)
+	case .Array, .Object:
+		strings.write_byte(b, '[' if node.kind == .Array else '{')
+		end := i + tape.Node_Index(node.n)
+		k := i + 1
+		for first := true; k < end; first = false {
+			if !first {
+				strings.write_byte(b, ',')
+			}
+			if node.kind == .Object {
+				k = dump(b, doc, k)
+				strings.write_byte(b, ':')
+			}
+			k = dump(b, doc, k)
+		}
+		strings.write_byte(b, ']' if node.kind == .Array else '}')
+		return end
 	case .End:
 	}
+	return i + 1
 }
 
-// The tokens a walk passed, as `Kind` or `Role` names, with what a hook does at a token.
-@(private)
-Recorder :: struct {
-	out:    strings.Builder,
-	skip:   core.Kind, // the kind of token the hook skips, `.End` for none
-	skip_key: bool, // skip the value of the first key
-	stop:   int, // the number of tokens after which the hook stops, 0 for never
-	tokens: int,
-}
-
-@(private)
-record :: proc "contextless" (r: ^Recorder, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action) {
-	context = runtime.default_context()
-	name: string
-	switch t.role {
-	case .Value:
-		name = fmt.tprint(t.kind)
-	case .Key:
-		name = "Key"
-	case .Tag:
-		name = "Tag"
-	case .Comment, .Comment_Inline, .Comment_Foot, .Anchor, .Alias, .Instruction, .Doctype, .Directive, .Attribute, .Partial:
-		name = "Other"
+// The dump of the whole document of `src` read as `spec`, or its error's code.
+dumped :: proc(src: []u8, spec := cbor.Spec.Cbor, opts := cbor.Options{}) -> string {
+	doc, err := cbor.build(src, spec, opts, context.temp_allocator)
+	if err != nil {
+		return testkit.code_of(err)
 	}
-	fmt.sbprintf(&r.out, "%s ", name)
-	r.tokens += 1
-	if r.stop != 0 && r.tokens >= r.stop {
-		return s, .Stop
-	}
-	if t.role == .Value && t.kind == r.skip || t.role == .Key && r.skip_key {
-		return s, .Skip
-	}
-	return s, .Next
-}
-
-@(private)
-hex_text :: proc(b: ^strings.Builder, p: []u8) {
-	strings.write_string(b, "h:")
-	for c in p {
-		fmt.sbprintf(b, "%02x", c)
-	}
+	b := strings.builder_make(context.temp_allocator)
+	dump(&b, &doc, cbor.ROOT)
+	return strings.to_string(b)
 }

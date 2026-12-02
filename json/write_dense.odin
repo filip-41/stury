@@ -1,129 +1,155 @@
 package json
 
 import "base:intrinsics"
-import "core:simd"
-import "core:strings"
-import "core:sys/info"
-import kernel "../core/kernel"
-import core "../core"
-import write "../core/write"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 
-// The compact write of a strict JSON source that runs over the source's bytes in place of its rows: each 64-byte block
-// drops the blanks outside strings and stores the rest. It serves a source of dense tokens, which has more rows than a
-// block has bytes to spare. The text is the one `rows` makes, since a strict source holds only a token, a blank or a
-// punctuation byte outside a string.
+// The compact write of a strict JSON document read whole, which runs over the source's bytes in place of its nodes:
+// each 64-byte block drops the blanks outside strings and stores the rest. A strict source holds only a token, a blank
+// or a punctuation byte outside a string, so the text is the source without them: a string's escapes are copied as
+// written, as the walk does.
 
 // A source with fewer bytes than this per node is written by `write_dense` when its first blocks hold hardly any blank
-// outside a string, see `dense_sample`. Past it the rows copy each token.
+// outside a string, see `dense_sample`. Past it the walk copies each token.
 @(private)
-DENSE_BYTES_PER_NODE :: 26
+DENSE_BYTES_PER_NODE :: 128
 
-// The same bound for a source whose first blocks also hold no backslash. A long string that holds escapes goes to the
-// rows, which copy the runs between them.
-@(private)
-DENSE_BYTES_PER_NODE_PLAIN :: 128
-
-// The same bound for a source with more blanks, where a block pays a compress for them.
+// A source with fewer bytes than this per node is written by `write_dense` whatever its blanks, which a block drops with
+// one compress, as the walk's tokens cost more.
 @(private)
 DENSE_BYTES_PER_NODE_BLANK :: 11
 
 // The source bytes `write_dense` reserves output for at a time, a whole number of blocks.
 @(private)
 DENSE_SEGMENT :: 2048
+
 #assert(DENSE_SEGMENT % 64 == 0 && DENSE_SEGMENT + 64 <= write.ROOM_MAX)
 
 // The segments `write_dense` skips looking for a stretch without a space after one that has a space.
 @(private)
 DENSE_PROBE_GAP :: 64
 
-// How `dense_run` reads a block: `Plain` takes the quotes it sees, `Escapes` also the backslashes that escape them, and
-// `Blind` neither, stopping before the first block that holds a space.
+// How `dense_run` reads a block: `Escapes` takes the quotes no backslash escapes, `Plain` every quote, stopping before
+// the first block that holds a backslash, `Blind` none, stopping before the first block that holds a space, `Sample`
+// counts dropped blanks without storing bytes, and `State` updates string/escape carry state without storing bytes.
 @(private)
 Dense_Mode :: enum {
-	Plain,
 	Escapes,
+	Plain,
 	Blind,
+	Sample,
+	State,
 }
 
 // What a block carries to the next: whether the block ended inside a string, as all ones or zero, and whether it ended
-// in an odd run of backslashes. `escapes` is nonzero when the last run met a backslash, so the next takes the mask.
+// in an odd run of backslashes.
 @(private)
 Dense_State :: struct {
-	in_string, odd, escapes: u64,
+	in_string, odd: u64,
 }
 
-// Whether `src`, the text of `nodes` nodes of `doc`, is written by `write_dense` under `opts`. The source must be strict
-// JSON that the document read in full under no tolerance, and the options must not spell anything again.
+// The source `write_dense` writes when the compact write of `doc` under `opts` is its, else nil: a strict JSON document
+// of a whole text, whose nodes hold every value of its container root, written whole. Its text is the same in each
+// JSON spec.
 @(private)
-dense_route :: #force_inline proc "contextless" (doc: ^core.Document, opts: core.Write_Options, src: []u8, nodes: int) -> bool {
-	return !opts.pretty && write.copies_raw(opts) &&
-		len(src) < DENSE_BYTES_PER_NODE_PLAIN * nodes &&
-		Spec(doc.as.spec) == .Json && doc.as.tolerate == {} && doc.readers.format == rules_of &&
-		(len(src) < DENSE_BYTES_PER_NODE_BLANK * nodes || dense_sample(src, nodes))
+dense_route :: proc "contextless" (doc: ^tape.Document, opts: Write_Options) -> []u8 {
+	if !write.compact(opts) || opts.node != 0 || opts.sort_keys || opts.ascii || doc.format != &FORMATS[.Json] || doc.partial != nil || doc.flags & {.Stopped, .Tolerated, .Cut, .Held, .Dropped} != {} || len(doc.nodes) == 0 {
+		return nil
+	}
+	root := doc.nodes[0]
+	if root.kind < .Array || int(root.n) != len(doc.nodes) || doc.root_close > u64(len(doc.src)) || root.lo >= doc.root_close {
+		return nil
+	}
+	src := doc.src[root.lo:doc.root_close]
+	nodes := len(doc.nodes)
+	if len(src) < DENSE_BYTES_PER_NODE * nodes && (len(src) < DENSE_BYTES_PER_NODE_BLANK * nodes || dense_sample(src)) {
+		return src
+	}
+	return nil
 }
 
-// Whether the blanks outside strings in the first `DENSE_SEGMENT` bytes of `src` are under a sixteenth of them, counted
-// by running `dense_run` over them, and, in a source of `DENSE_BYTES_PER_NODE` bytes per node or more, hold no backslash.
-// A source that fits in the sample is dense whatever it holds.
+// Whether the blanks outside strings in the first `DENSE_SEGMENT` bytes of `src` are under a sixteenth of them. A source
+// that fits in the sample is dense whatever it holds.
 @(private)
-dense_sample :: proc "contextless" (src: []u8, nodes: int) -> bool {
+dense_sample :: proc "contextless" (src: []u8) -> bool {
 	if len(src) <= DENSE_SEGMENT {
 		return true
 	}
-	scratch: [DENSE_SEGMENT + 64]u8 = ---
 	state: Dense_State
-	hi := min(len(src), DENSE_SEGMENT)
-	kept, _ := dense_run_tier(kernel.tier(), false, raw_data(scratch[:]), src, 0, hi, &state, .Escapes)
-	return (hi - kept) * 16 < hi && (len(src) < DENSE_BYTES_PER_NODE * nodes || state.escapes == 0)
+	dropped, _, _ := dense_run_tier(kernel.tier(), nil, src, 0, DENSE_SEGMENT, &state, .Sample)
+	return dropped * 16 < DENSE_SEGMENT
 }
 
-// Stores the blocks of `src` from `lo` to `hi` without their blanks outside strings, at `out`, which has room for
-// `hi - lo + 64` bytes. Returns the count of bytes stored and where the run stopped. `hi` is a whole number of blocks
-// past `lo`, or `len(src)`, where the last block is the source's tail, padded with zeros that fall after the value and
-// so are dropped. A block's string mask comes from its quotes that no backslash escapes. Inside a string a byte below
-// 0x21 can only be a space, which the mask keeps. `Plain` skips the escape mask and stops before the first block that
-// holds a backslash, and must start with `s.odd` clear. `Blind` reads no string mask and leaves `s` as it was: a block
-// with no space drops every byte below 0x21, since only a space can be inside a string, and so its string state is
-// owed to whoever runs the next block with a space.
+// Stores the blocks of `src` from `lo` to `hi` without their blanks outside strings, at `out`, which has room for `hi -
+// lo + 64` bytes. Returns the count of bytes stored (or dropped blanks under `.Sample`), where the run stopped and the
+// backslashes it met. `hi` is a whole number of blocks past `lo`, or `len(src)`, where the last block is the source's
+// tail, padded with zeros that fall after the value and so are dropped. A block's string mask comes from its quotes
+// that no backslash escapes. Inside a string a byte below 0x21 can only be a space, which the mask keeps. `Blind` reads
+// no string mask and leaves `s` as it was: a block with no space drops every byte below 0x21, since only a space can be
+// inside a string, and so its string state is owed to whoever runs the next block with a space.
 @(private)
-dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $MODE: Dense_Mode, $VB: bool) -> (w, i: int) {
-	in_string, odd, escapes := s.in_string, s.odd, u64(0)
+dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $MODE: Dense_Mode) -> (w, i: int, escapes: u64) #no_bounds_check {
+	in_string, odd := s.in_string, s.odd
 	for i = lo; i < hi; i += 64 {
-		b := kernel.load_block(T, src, i)
-		drop: u64
-		when MODE == .Blind {
-			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, ' '), kernel.below(b, ' ' + 1)})
-			if m[0] != 0 {
-				break
-			}
-			drop = m[1]
-		} else {
-			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+		b := kernel.load_block(src, i)
+		when MODE == .State {
+			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\')})
 			escapes |= m[1]
-			if MODE == .Plain && escapes != 0 {
-				break
-			}
-			quotes := m[0] &~ (kernel.escaped(m[1], &odd) if MODE == .Escapes else 0)
+			quotes := m[0] &~ kernel.escaped(m[1], &odd)
 			inside := kernel.prefix_xor(T, quotes) ~ in_string
 			in_string = u64(i64(inside) >> 63)
-			drop = m[2] &~ inside
-		}
-		if drop == 0 {
-			intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
-			w += 64
+			continue
+		} else when MODE == .Sample {
+			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+			quotes := m[0] &~ kernel.escaped(m[1], &odd)
+			inside := kernel.prefix_xor(T, quotes) ~ in_string
+			in_string = u64(i64(inside) >> 63)
+			w += int(intrinsics.count_ones(m[2] &~ inside))
+			continue
 		} else {
-			when VB {
-				simd.masked_compress_store((^u8)(out[w:]), transmute(#simd[64]u8)b, lanes_of(~drop))
-				w += int(intrinsics.count_ones(~drop))
+			drop: u64
+			when MODE == .Blind {
+				// A block with no blank, nearly every block of a dense text, is stored with one test and no mask: a space is
+				// a blank.
+				blank := kernel.below(b, ' ' + 1)
+				if !kernel.any_lane(blank) {
+					intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
+					w += 64
+					continue
+				}
+				m := kernel.pack_n([2]kernel.Block{kernel.eq(b, ' '), blank})
+				if m[0] != 0 {
+					break
+				}
+				drop = m[1]
+			} else {
+				m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, ' ' + 1)})
+				escapes |= m[1]
+				when MODE == .Plain {
+					if escapes != 0 {
+						break
+					}
+					quotes := m[0]
+				} else {
+					quotes := m[0] &~ kernel.escaped(m[1], &odd)
+				}
+				inside := kernel.prefix_xor(T, quotes) ~ in_string
+				in_string = u64(i64(inside) >> 63)
+				drop = m[2] &~ inside
+			}
+			if drop == 0 {
+				intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
+				w += 64
 			} else {
 				w += kernel.compress(b, ~drop, out[w:])
 			}
 		}
 	}
 	when MODE != .Blind {
-		s^ = {in_string, odd, escapes}
+		s^ = {in_string, odd}
 	} else {
-		_, _, _ = in_string, odd, escapes
+		_, _ = in_string, odd
 	}
 	return
 }
@@ -132,43 +158,26 @@ dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src:
 // the tier's registers.
 when ODIN_ARCH == .amd64 {
 	@(private, enable_target_feature = kernel.FEATURES[.V2])
-	dense_run_v2 :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
-		return dense_run(.V2, out, src, lo, hi, s, E, false)
+	dense_run_v2 :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int, u64) {
+		return dense_run(.V2, out, src, lo, hi, s, E)
 	}
 	@(private, enable_target_feature = kernel.FEATURES[.V3])
-	dense_run_v3 :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
-		return dense_run(.V3, out, src, lo, hi, s, E, false)
+	dense_run_v3 :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int, u64) {
+		return dense_run(.V3, out, src, lo, hi, s, E)
 	}
-	@(private, enable_target_feature = kernel.FEATURES[.V4])
-	dense_run_v4 :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
-		return dense_run(.V4, out, src, lo, hi, s, E, false)
-	}
-	@(private, enable_target_feature = kernel.FEATURES[.V4] + ",avx512vbmi2")
-	dense_run_v4b :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
-		return dense_run(.V4, out, src, lo, hi, s, E, true)
-	}
-
 } else {
-	@(private)
-	dense_run_base :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
-		return dense_run(.Base, out, src, lo, hi, s, E, false)
+	@(private, enable_target_feature = kernel.FEATURES[.Base])
+	dense_run_base :: #force_no_inline proc "contextless" (out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int, u64) {
+		return dense_run(.Base, out, src, lo, hi, s, E)
 	}
 }
 
+// `dense_run` under the kernel tier `tier`.
 @(private)
-dense_run_tier :: #force_inline proc "contextless" (tier: kernel.Tier, store: bool, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int) {
+dense_run_tier :: #force_inline proc "contextless" (tier: kernel.Tier, out: [^]u8, src: []u8, lo, hi: int, s: ^Dense_State, $E: Dense_Mode) -> (int, int, u64) {
 	when ODIN_ARCH == .amd64 {
-		switch tier {
-		case .V4:
-			// With `store`, `vpcompressb` stores each block. Else the V3 loop runs: the V4 loop's 128-bit shuffles in
-			// `kernel.compress` lose a port to its 512-bit compares on Intel cores, and run slower than the V3 loop's.
-			if store {
-				return dense_run_v4b(out, src, lo, hi, s, E)
-			}
+		if tier == .V3 {
 			return dense_run_v3(out, src, lo, hi, s, E)
-		case .V3:
-			return dense_run_v3(out, src, lo, hi, s, E)
-		case .V2:
 		}
 		return dense_run_v2(out, src, lo, hi, s, E)
 	} else {
@@ -176,66 +185,49 @@ dense_run_tier :: #force_inline proc "contextless" (tier: kernel.Tier, store: bo
 	}
 }
 
-// Writes the compact text of `src`, a strict JSON document, into `out`. A leading byte order mark is left out. Blocks
-// with no space are written blind, and the string state over them, owed from `owed`, is made up when the next block
-// with a space needs it. After such a block the next `DENSE_PROBE_GAP` segments are written with the mask, since a text
-// with spaces has them in most segments.
+// Writes the compact text of `src`, a strict JSON value, into `out`. Blocks with no space are written blind, and the
+// string state over them, owed from `owed`, is made up when the next block that has one needs it. After such a block
+// the next `DENSE_PROBE_GAP` segments are written with the mask, since a text with spaces has them in most segments.
 @(private)
-write_dense :: proc(out: ^write.Out, src: []u8) {
+write_dense :: proc(out: ^write.Out, src: []u8) #no_bounds_check {
 	tier := kernel.tier()
-	store := dense_store()
 	state: Dense_State
-	i := int(core.text_start(src, 0))
-	owed, gap := i, 0
+	i, owed, gap := 0, 0, 0
+	// Whether a block with a backslash was read, after which every block takes the escape mask.
+	escaped := false
 	for i < len(src) {
+		if out.err != nil {
+			break
+		}
 		hi := min(i + DENSE_SEGMENT, len(src))
-		at, w := write.room(out, hi - i + 64), 0
+		at := write.room(out, hi - i + 64)
+		if at == nil || out.err != nil {
+			break
+		}
+		w := 0
 		if gap > 0 {
 			gap -= 1
 		} else {
-			w, i = dense_run_tier(tier, store, at, src, i, hi, &state, .Blind)
+			w, i, _ = dense_run_tier(tier, at, src, i, hi, &state, .Blind)
 			gap = DENSE_PROBE_GAP if i < hi else 0
 		}
 		if i < hi {
-			scratch: [DENSE_SEGMENT + 64]u8 = ---
-			for ; owed < i; owed += DENSE_SEGMENT {
-				dense_run_tier(tier, store, raw_data(scratch[:]), src, owed, min(owed + DENSE_SEGMENT, i), &state, .Escapes)
+			if owed < i {
+				_, _, e := dense_run_tier(tier, nil, src, owed, i, &state, .State)
+				escaped ||= e != 0
 			}
-			if state.escapes == 0 {
-				n, j := dense_run_tier(tier, store, at[w:], src, i, hi, &state, .Plain)
-				w, i = w + n, j
+			if !escaped {
+				k, j, e := dense_run_tier(tier, at[w:], src, i, hi, &state, .Plain)
+				w, i, escaped = w + k, j, e != 0
 			}
-			n, _ := dense_run_tier(tier, store, at[w:], src, i, hi, &state, .Escapes)
-			w, owed = w + n, hi
+			if i < hi {
+				k, _, _ := dense_run_tier(tier, at[w:], src, i, hi, &state, .Escapes)
+				w += k
+			}
+			owed = hi
 		}
 		out.cursor += w
 		i = hi
 	}
 }
 
-// Whether `vpcompressb` stores a dense block: on an Intel CPU with VBMI2, named by the brand string `core:sys/info`
-// read at start-up. Its store form is slow on AMD's, which take the V3 loop.
-@(private)
-dense_store :: proc() -> bool {
-	when ODIN_ARCH == .amd64 {
-		vbmi2 := .avx512vbmi2 in info.cpu_features()
-	} else {
-		vbmi2 := false
-	}
-	return vbmi2 && strings.contains(info.cpu_name(), "Intel")
-}
-
-// 0xFF in lane i where bit i of `m` is set. LLVM folds it to one `kmovq` when a masked operation takes it.
-@(private)
-lanes_of :: #force_inline proc "contextless" (m: u64) -> #simd[64]u8 {
-	BIT :: #simd[64]u8{
-		0 = 1, 1 = 2, 2 = 4, 3 = 8, 4 = 16, 5 = 32, 6 = 64, 7 = 128, 8 = 1, 9 = 2, 10 = 4, 11 = 8, 12 = 16, 13 = 32, 14 = 64, 15 = 128,
-		16 = 1, 17 = 2, 18 = 4, 19 = 8, 20 = 16, 21 = 32, 22 = 64, 23 = 128, 24 = 1, 25 = 2, 26 = 4, 27 = 8, 28 = 16, 29 = 32, 30 = 64, 31 = 128,
-		32 = 1, 33 = 2, 34 = 4, 35 = 8, 36 = 16, 37 = 32, 38 = 64, 39 = 128, 40 = 1, 41 = 2, 42 = 4, 43 = 8, 44 = 16, 45 = 32, 46 = 64, 47 = 128,
-		48 = 1, 49 = 2, 50 = 4, 51 = 8, 52 = 16, 53 = 32, 54 = 64, 55 = 128, 56 = 1, 57 = 2, 58 = 4, 59 = 8, 60 = 16, 61 = 32, 62 = 64, 63 = 128,
-	}
-	q := transmute(#simd[64]u8)(#simd[8]u64)(m)
-	v := simd.shuffle(q, q, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
-		4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7)
-	return simd.lanes_ne(simd.bit_and(v, BIT), (#simd[64]u8)(0))
-}

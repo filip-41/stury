@@ -1,4 +1,0 @@
-2:9: Expected ',' or '}' after an object member
-{
-	"a": 2 // one
-}

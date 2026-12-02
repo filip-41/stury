@@ -1,434 +1,931 @@
-// `runtime` is used only in a generic procedure, which the unused-import check does not read.
-#+vet !unused-imports
-// The walk of a TOML text. A text names a member where it is written and a table's members may be written apart, so the
-// walk reads the whole text into a table tree (tree.odin, parse.odin), which judges every byte and the rules on keys
-// and tables, and then replays the tree to the hook in document order. The tokens are the same for `validate`, which
-// stops after the tree. A walk allocates the tree on the default heap.
 package toml
 
+import "base:intrinsics"
 import "base:runtime"
-import core "../core"
-import engine "../core/build"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/build"
+import "stury:lib/ops/typed"
 
-// The version of the language a text is read as. 1.1 adds forms and removes none, so a text of 1.0 reads alike under both.
-// The additions are the `\e` and `\xHH` escapes, optional seconds in a time, and line ends, comments and a trailing comma
-// inside an inline table.
-Spec :: enum u8 {
-	Toml_1_0,
-	Toml_1_1,
-}
+// The walk of a TOML text. A text names a member where it is written and a table's members may be written apart, so
+// the walk reads statements into a table tree (tree.odin, parse.odin), which judges every byte and the rules on keys
+// and tables, and gives the hook the tree's nodes in document order: a table's members in the order the text first
+// names them. A walk for a hook that may stop reads statements only as far as the members it gives need, and any other
+// reads the whole text first.
+//
+// The tokens: an `Object` for the text, then for each member its head comments, a `Key` (`String`, role `Key`) and its
+// value, and the comment on the line the value ends on, and before each container's `End` its foot comments. A table
+// is an `Object` and an array an `Array`, each with its `tape.CONTAINER_STYLE`. A string's or quoted key's span leaves
+// its quotes out, a date-time is a `String` of its text whose spelling names its type, a number a `Number` of its text,
+// and a comment a `Plain` fact of its span from its `#`.
 
-// Run-time options for a walk.
-Options :: struct {
-	// The deepest nesting a text may have, 0 for `MAX_DEPTH`. Tables a header names count as nested, as do arrays and
-	// inline tables.
-	max_depth: u32,
-}
-
-// The `core.Fault.detail` values a TOML text's faults use.
-Detail :: enum u8 {
-	None,
-	Cut_Utf8, // `Truncated`, where the text ends inside a UTF-8 sequence
-	Invalid_Utf8, // `Bad_Char`, at the lead byte of an ill-formed sequence
-	Control_Char, // `Bad_Char`, a control character other than a tab in a string or comment
-	Lone_Cr, // `Bad_Char`, a carriage return no line feed follows
-	Open_String, // `Truncated`, a string the text never closes
-	Line_End_In_String, // `Bad_Char`, a line end inside a string on one line
-	Bad_Quotes, // `Bad_Char`, more than two quotes before the close of a multi-line string
-	Bad_Codepoint, // `Bad_Escape`, an escape of a surrogate or a value past U+10FFFF
-	Leading_Zero, // `Bad_Number`, a zero before more digits
-	Bad_Underscore, // `Bad_Number`, an underscore not between two digits
-	Out_Of_Range, // `Bad_Number`, an integer outside 64 bits
-	Bad_Datetime, // `Bad_Char`, a date or time of a field out of range or a missing part
-	Expected_Key, // `Bad_Char`, a key was expected
-	Expected_Equals, // `Bad_Char`, `=` was expected after a key
-	Expected_Value, // `Bad_Char`, a value was expected
-	Expected_Line_End, // `Bad_Char`, text after a statement
-	After_Value, // `Bad_Char`, text right after a value
-	Expected_Comma, // `Bad_Char`, a comma or the close of an array or inline table
-	Expected_Close, // `Bad_Char`, a closing bracket was expected
-	Trailing_Comma, // `Bad_Char`, a comma before the close of an inline table, which 1.0 refuses
-	Redefined_Table, // `Bad_Char`, a table defined twice, or a header over a table a dotted key made
-	Duplicate_Key, // `Bad_Char`, a key written twice
-	Extends_Inline, // `Bad_Char`, a key or header into an inline table
-	Extends_Array, // `Bad_Char`, a header into an array that no header made
-	Not_Table, // `Bad_Char`, a header through a value that is no table
-}
-
-// A TOML text's rules, indexed by `Detail`. Every fault the walk returns points to this table.
-@(rodata)
-RULES := core.Rules{"toml", {
-	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
-	{"control_char", "Control character"},
-	{"lone_cr", "Carriage return not before a line feed"},
-	{"open_string", "Unfinished string"},
-	{"line_end_in_string", "Line end inside a string"},
-	{"bad_quotes", "Too many quotes before the end of a multi-line string"},
-	{"bad_codepoint", "Escape of a value that is no Unicode scalar"},
-	{"leading_zero", "Leading zero in a number"},
-	{"bad_underscore", "Underscore not between two digits"},
-	{"out_of_range", "Integer does not fit 64 bits"},
-	{"bad_datetime", "Invalid date or time"},
-	{"expected_key", "Expected a key"},
-	{"expected_equals", "Expected ="},
-	{"expected_value", "Expected a value"},
-	{"expected_line_end", "Expected the end of the line"},
-	{"after_value", "Unexpected text after a value"},
-	{"expected_comma", "Expected a comma or a close"},
-	{"expected_close", "Expected a closing bracket"},
-	{"trailing_comma", "Trailing comma in an inline table"},
-	{"redefined_table", "Table defined twice"},
-	{"duplicate_key", "Key defined twice"},
-	{"extends_inline", "Inline table cannot be extended"},
-	{"extends_array", "Array cannot be extended by a header"},
-	{"not_table", "Header through a value that is no table"},
-}}
-
-@(private)
-depth_limit :: #force_inline proc "contextless" (opts: Options) -> u32 {
-	return opts.max_depth if opts.max_depth != 0 else core.MAX_DEPTH
-}
-
-// Reads a text of spec `S` from `lo`, past one BOM at its first byte, with hook `on`. Returns `hi`, one past the last
-// byte read, or the fault. When the hook stops the walk, `hi` is one past the token it stopped on.
-// The tokens are an `Object` for the text, then for each member a `Key` (`String`, role `Key`, its span with its quotes)
-// and its value, in the order the text first names them, and an `End` at the text's end with `n` 0. A table is an
-// `Object` token at its header, its first key or its brace, an array an `Array`, and each closes with an `End`. A
-// string is a `String` whose span holds its quotes, a datetime a `String` whose span is its text and whose spelling
-// names its type, a number a `Number` of its text, and `true` and `false` their kinds. A comment is a `Plain` of its
-// span with the role the position gives it. A `lo` past `len(src)` reads an empty text. `regs` nil starts from zero
-// registers and keeps none. With a `cursor`, a stop saves where the walk stood there for `walk_resume`.
-walk :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor = nil) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if cursor != nil {
-		cursor_destroy(cursor)
-		cursor.src, cursor.n = raw_data(src), u64(len(src))
-	}
-	held: Held
-	p := &held.parser
-	if !parser_init(p, src, S == .Toml_1_1, depth_limit(opts)) {
-		parser_destroy(p)
-		return 0, core.Fault{rules = &RULES, kind = .No_Memory}
-	}
-	if !parse(p, lo) {
-		parser_destroy(p)
-		hi, fault, _ = core.result_of(p.fail, &RULES)
-		return
-	}
-	if regs != nil {
-		held.regs = regs^
-	}
-	return held_run(cursor, &held, h, regs, on)
-}
-
-// `Cursor` holds where a walk a hook stopped stands, for `walk_resume` to continue it: the text's address and length,
-// and on the default heap the walk's table tree and the place its replay stopped at. The text is judged whole before
-// the first token, so a cursor resumes after any token and no fault comes after one. A walk that ends frees what its
-// cursor holds, and `cursor_destroy` frees a cursor no resume ended.
-Cursor :: struct {
-	src:  [^]u8,
-	n:    u64,
-	held: ^Held,
-}
-
-// What a cursor holds past a stop: the parsed text, the replay's place and the hook's registers.
-@(private)
-Held :: struct {
-	parser: Parser,
-	replay: Replay,
-	regs:   core.Hook_Regs,
-}
-
-// Whether `cursor` holds a stop that `walk_resume` continues, false once the walk it fills ended.
-can_resume :: #force_inline proc "contextless" (cursor: ^Cursor) -> bool {
-	return cursor.held != nil
-}
-
-// Continues the walk `cursor` holds a stop of, over the same `src`, from the token after the one it stopped on.
-// `regs` is passed to the first token in place of the registers the stop saved, unless it is nil. The results are
-// `walk`'s. A cursor that holds no stop, or that a walk of another text filled, is refused with `.Bad_Option`.
-walk_resume :: proc "contextless" (src: []u8, cursor: ^Cursor, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	held := cursor.held
-	if held == nil || cursor.src != raw_data(src) || cursor.n != u64(len(src)) {
-		return 0, core.Fault{rules = &RULES, kind = .Bad_Option}
-	}
-	if regs != nil {
-		held.regs = regs^
-	}
-	return held_run(cursor, held, h, regs, on)
-}
-
-// Frees what `cursor` holds, a stop no resume ended. It is a member of `destroy`.
-@(private)
-cursor_destroy :: proc "contextless" (cursor: ^Cursor) {
-	if cursor.held != nil {
-		held_free(cursor, cursor.held)
-	}
-}
-
-// Replays the tree `held` holds from where it stands. A stop with a `cursor` saves the walk there, and any other end
-// frees it.
-@(private)
-held_run :: proc "contextless" (cursor: ^Cursor, held: ^Held, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	verdict := replay(&held.parser, &held.replay, h, &held.regs, on)
-	if regs != nil {
-		regs^ = held.regs
-	}
-	stopped: bool
-	hi, fault, stopped = core.result_of(verdict, &RULES)
-	if !stopped || cursor == nil {
-		held_free(cursor, held)
-		return
-	}
-	if cursor.held == nil {
-		context = runtime.default_context()
-		if cursor.held = new_clone(held^); cursor.held == nil {
-			held_free(cursor, held)
-			return 0, core.Fault{rules = &RULES, kind = .No_Memory}
-		}
-	}
-	return
-}
-
-// Frees the walk `held` holds, and `cursor`'s copy of it.
-@(private)
-held_free :: proc "contextless" (cursor: ^Cursor, held: ^Held) {
-	context = runtime.default_context()
-	parser_destroy(&held.parser)
-	delete(held.replay.frames)
-	if cursor != nil && cursor.held == held {
-		free(held)
-		cursor.held = nil
-	}
-}
-
-// The walk's verdict on `src` for `spec`, after one leading BOM: nil for a text that reads, else its fault. It reads the
-// text into a tree on the default heap, as `walk` does, and makes no tokens. It links the walk alone, and `core.validate`
-// with `as(spec, opts)` links every service of the format. The same holds for the other entry points below. A document
-// an entry point builds holds no services, so `query`, `edit_list_init` and `write` of this package serve it where the
-// same names of `core` serve a handle's.
-validate :: proc "contextless" (src: []u8, $S: Spec, opts := Options{}) -> core.Error {
-	return core.error_of(validate_text(src, S, opts))
-}
-
-@(private)
-validate_text :: proc "contextless" (src: []u8, spec: Spec, opts: Options) -> Maybe(core.Fault) {
-	p: Parser
-	if !parser_init(&p, src, spec == .Toml_1_1, depth_limit(opts)) {
-		parser_destroy(&p)
-		return core.Fault{rules = &RULES, kind = .No_Memory}
-	}
-	defer parser_destroy(&p)
-	if !parse(&p, 0) {
-		_, fault, _ := core.result_of(p.fail, &RULES)
-		return fault
-	}
-	return nil
-}
-
-// An open container of a replay and the member it gave last, `NIL` before its first.
+// An open container of a walk: its node, the member it gave last, `NIL` before its first, and where the value of that
+// member ends, the container's own offset before its first, and `max(u64)` once a member passed unread left the end
+// for the close to take from the tree. A table no bracket closes ends there.
 @(private)
 Frame :: struct {
 	node, last: u32,
-}
-
-// The next token a replay gives: the text's head comments and `Object`, a member's comments, key, value and the comment
-// on its line, and a container's foot comments, `End` and the comment on the line it closes.
-@(private)
-Phase :: enum u8 {
-	Open,
-	Pick, // the next member of the open container, or its close
-	Head,
-	Key,
-	Value,
-	Inline,
-	Foot,
-	End,
-	Done,
-}
-
-// Where a replay stands: the open containers, the member or container `id` the phase is at, and the comments of its
-// run given so far. A zero `Replay` starts at the text's `Object`.
-@(private)
-Replay :: struct {
-	frames: [dynamic]Frame,
-	id:     u32,
-	k:      u32,
-	phase:  Phase,
+	end:        u64,
+	// No later statement can add a member to the container: it is written whole where it stands (an inline table or an
+	// array of values), or lies in an element of an array of tables that a later element follows, as a header reaches
+	// only the last element.
+	sealed:     bool,
+	tables:     bool, // the container or one it lies in is an element of an array
 }
 
 @(private)
-Run :: struct {
-	stopped: bool,
-	at:      u64,
+INLINE_WALK_FRAMES :: 64
+
+// Hybrid inline/heap stack of `Frame`s: uses a stack `[64]Frame` buffer for whole-text walks and member walks,
+// falling back to heap allocation only past 64 nesting levels, or wraps a persistent `[dynamic]Frame` in `pieces.odin`.
+@(private)
+Frame_Stack :: struct {
+	data:  [^]Frame,
+	len:   int,
+	cap:   int,
+	heap:  bool,
+	dyn:   ^[dynamic]Frame,
+	alloc: runtime.Allocator,
 }
 
 @(private)
-emit :: #force_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, r: ^Run, t: core.Token) -> core.Action {
-	a: core.Action
-	hs^, a = on(h, hs^, t)
-	if a == .Stop {
-		r.stopped, r.at = true, t.lo + u64(t.n)
+frame_stack_inline :: #force_inline proc "contextless" (buf: []Frame, alloc: runtime.Allocator) -> Frame_Stack {
+	return {data = raw_data(buf), len = 0, cap = len(buf), alloc = alloc}
+}
+
+@(private)
+frame_stack_dyn :: #force_inline proc "contextless" (dyn: ^[dynamic]Frame) -> Frame_Stack {
+	return {data = raw_data(dyn^), len = len(dyn^), cap = cap(dyn^), dyn = dyn}
+}
+
+@(private)
+frame_stack_sync_dyn :: #force_inline proc "contextless" (fs: ^Frame_Stack) {
+	if fs.dyn != nil {
+		(^runtime.Raw_Dynamic_Array)(fs.dyn).len = fs.len
 	}
-	return a
 }
 
 @(private)
-comment_token :: #force_inline proc "contextless" (c: Comment, role: core.Role) -> core.Token {
-	return {c.lo, c.n, .Plain, role, core.comment_spelling(1, 0)}
+frame_stack_destroy :: proc(fs: ^Frame_Stack) {
+	if fs.heap {
+		delete(fs.data[:fs.cap], fs.alloc)
+	}
 }
 
-// Passes the tree to the hook in document order, from where `s` stands: a table's members in the order the text first
-// names them. A stop leaves `s` at the token after the one the hook stopped on, and the result is the stop's. Over a
-// text `p` has not read to its end, a container whose members are all given reads statements until it gains one or no
-// later statement can add one, and the result is the first fault those statements meet.
 @(private)
-replay :: proc "contextless" (p: ^Parser, s: ^Replay, h: ^$H, hs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> u64 {
-	context = runtime.default_context()
-	nodes := p.tree.nodes[:]
-	r: Run
-	for {
-		switch s.phase {
-		case .Open:
-			if x := notes_of(&p.tree, 0); s.k < x.heads {
-				s.k += 1
-				emit(h, on, hs, &r, comment_token(p.tree.comments[x.head + s.k - 1], .Comment))
-				break
-			}
-			if _, e := append(&s.frames, Frame{0, NIL}); e != nil {
-				return core.fault_at(0, .No_Memory)
-			}
-			s.phase = .Pick
-			emit(h, on, hs, &r, core.Token{0, 0, .Object, .Value, 0})
-		case .Pick:
-			if len(s.frames) == 0 {
-				s.phase = .Done
-				continue
-			}
-			f := &s.frames[len(s.frames) - 1]
-			s.k = 0
-			next := nodes[f.node].first if f.last == NIL else nodes[f.last].next
-			if next != NIL {
-				s.id, s.phase = next, .Head
-				f.last = next
-			} else if p.done || sealed(&p.tree, f.node) {
-				s.id, s.phase = f.node, .Foot
-				pop(&s.frames)
-			} else {
-				if !statement(p) {
-					return p.fail
+frame_push :: #force_inline proc(fs: ^Frame_Stack, f: Frame) -> bool #no_bounds_check {
+	if intrinsics.expect(fs.len < fs.cap, true) {
+		fs.data[fs.len] = f
+		fs.len += 1
+		return true
+	}
+	return frame_push_grow(fs, f)
+}
+
+@(private, cold)
+frame_push_grow :: #force_no_inline proc(fs: ^Frame_Stack, f: Frame) -> bool #no_bounds_check {
+	if fs.dyn != nil {
+		(^runtime.Raw_Dynamic_Array)(fs.dyn).len = fs.len
+		if _, err := append(fs.dyn, f); err != nil {
+			return false
+		}
+		fs.data, fs.len, fs.cap = raw_data(fs.dyn^), len(fs.dyn^), cap(fs.dyn^)
+		return true
+	}
+	new_cap := max(fs.cap * 2, 128)
+	grown, err := make([]Frame, new_cap, fs.alloc)
+	if err != nil {
+		return false
+	}
+	intrinsics.mem_copy_non_overlapping(raw_data(grown), fs.data, fs.len * size_of(Frame))
+	if fs.heap {
+		delete(fs.data[:fs.cap], fs.alloc)
+	}
+	fs.data, fs.cap, fs.heap = raw_data(grown), new_cap, true
+	fs.data[fs.len] = f
+	fs.len += 1
+	return true
+}
+
+// The frame of container node `id` opened in the container of frame `up`, its token at `lo`.
+@(private)
+frame_in :: #force_inline proc "contextless" (t: ^Table_Tree, up: Frame, id: u32, lo: u64) -> Frame #no_bounds_check {
+	n := &t.nodes[id]
+	parent := &t.nodes[n.parent]
+	element := parent.meta.kind == .Array
+	sealed := up.sealed || n.meta.inline || (n.meta.kind == .Array && !n.meta.tables) || (element && parent.last != id)
+	return {node = id, last = NIL, end = lo, sealed = sealed, tables = up.tables || element}
+}
+
+// Seals the open containers that lie in an element of the array of tables `t.extended`, which a new element now
+// follows.
+@(private)
+seal_frames :: proc "contextless" (t: ^Table_Tree, frames: []Frame) #no_bounds_check {
+	a := t.extended
+	t.extended = NIL
+	if len(frames) == 0 {
+		return
+	}
+	d := int(t.nodes[a].depth) - int(t.nodes[frames[0].node].depth)
+	if d < 0 || d + 1 >= len(frames) || frames[d].node != a || frames[d + 1].node == t.nodes[a].last {
+		return
+	}
+	for &f in frames[d + 1:] {
+		if f.sealed {
+			break
+		}
+		f.sealed = true
+	}
+}
+
+// A walk's state, for hook type `H` of capabilities `C`, its protocol's. A walk with `LAX` counts its containers within
+// `Budget.steps`, and one without counts nothing. Its frames hold the containers open, whatever way the walk is
+// nested: a hook's `Skip`, `Keep` or `Rest` of a container sets `nest` and `floor`, the frame the nest ends with.
+@(private)
+Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
+	p:        ^Parser,
+	hooks:    ^H,
+	// The address one past the hook's room for nodes, for a hook with `.Rooms`.
+	rooms:    uintptr,
+	frames:   ^Frame_Stack,
+	// The most levels the hook needs, its open containers before the walk and the levels of the text.
+	levels:   int,
+	floor:    int,
+	nest:     hook.Nest,
+	failed:   bool, // a level of the hook or of the walk could not be had
+	// With `LAX`, one more than the containers the walk may still give within `Budget.steps`, 0 once it reached one
+	// past it.
+	steps:    [int(LAX)]u64,
+	// With `LAX`, the text in pieces whose window the walk reads, nil for a whole text.
+	piece:    [int(LAX)]^Piece,
+	// For a builder, whether any date-time value was given, which `spelled_into` records in `doc.present`. A scan,
+	// which keeps only some of the nodes given, inspects its document instead.
+	has_date: bool,
+}
+
+// Reads `src` as `S` and gives its tokens to `on` from registers `regs`, which hold the hook's last registers when it
+// returns. Returns the end of the text, or the error, and whether the walk took a rule of `opts.tolerate`, which TOML
+// has none of. The tree and the walk's levels come from `hook.scratch(opts, allocator)`, called in `ctx`.
+@(private)
+walk_text :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	hook.check(H)
+	context = ctx^
+	context.allocator = allocator
+	local: hook.Memory_Budget
+	tree_allocator := hook.scratch(opts, allocator, &local)
+	r := walk_tree(src, S == .Toml_1_1, LAX, opts, h, regs, tree_allocator, on)
+	if u8(r) == 0 {
+		return u64(len(src)), nil, false
+	}
+	at: u64
+	at, err, _ = hook.walk_error(r, &RULES)
+	return at, hook.memory_budget_error(&local, err), false
+}
+
+@(private)
+walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, tree_allocator: runtime.Allocator, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	VALIDATE :: H == hook.No_Hooks && !LAX
+	p: Parser
+	defer parser_destroy(&p)
+	whole := reads_whole_text(h, LAX, C)
+	init_cap := VALIDATE_INIT_NODES when VALIDATE else (0 if whole else SMALL_INIT_NODES)
+	if !parser_init(&p, src, v11, tape.read_depth(opts), init_cap, tree_allocator) {
+		return hook.walk_result(0, hook.WALK_NO_MEMORY)
+	}
+	p.pos = text_start(src, 0)
+	when VALIDATE {
+		if !parse_rest(&p, true) {
+			return p.fail
+		}
+		return 0
+	}
+	if whole && !parse_rest(&p, false) {
+		return p.fail
+	}
+	if !p.done && !statement(&p, false, true) {
+		return p.fail
+	}
+	frames_buf: [INLINE_WALK_FRAMES]Frame = ---
+	frames := frame_stack_inline(frames_buf[:], tree_allocator)
+	defer frame_stack_destroy(&frames)
+	w := Walk(H, LAX, C) {
+		p      = &p,
+		hooks  = h,
+		frames = &frames,
+	}
+	when LAX {
+		w.steps[0] = tape.read_steps(opts)
+	}
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	hs := regs^
+	defer regs^ = hs
+	r := walk_root(&w, &hs, on)
+	spelled_into(&w)
+	return walk_end(&w, r)
+}
+
+// Whether a whole-text walk reads the entire text before emitting tokens:
+// - Any non-skipping hook (`Builder`, `No_Hooks`, `Checker`)
+// - Under `!LAX`: `typed.Text_Reader` (`unmarshal`), non-`stop_early` `Finder`, and non-`stop_early` `Scanner`
+//   (parsing the whole buffer before walking while preserving early stop).
+@(private)
+reads_whole_text :: #force_inline proc "contextless" (h: ^$H, $LAX: bool, $C: hook.Capabilities) -> bool {
+	when .Skips not_in C {
+		return true
+	} else when !LAX && H == typed.Text_Reader {
+		return true
+	} else when !LAX && H == build.Scanner {
+		return h.facts || .Stop not_in h.flags
+	} else when !LAX && H == build.Finder {
+		return !h.stop
+	} else when H == build.Scanner {
+		return h.facts
+	} else {
+		return false
+	}
+}
+
+// Piece-mode `reads_whole` (used by `pieces.odin` so incremental window `keep` behavior stays unchanged).
+@(private)
+reads_whole :: #force_inline proc "contextless" (h: ^$H, $C: hook.Capabilities) -> bool {
+	when .Skips not_in C {
+		return true
+	} else when H == build.Scanner {
+		return h.facts
+	} else {
+		return false
+	}
+}
+
+// The result of a walk that ended in `r`, which says a stop for the step budget or for a level the hook could not hold.
+@(private)
+walk_end :: proc "contextless" (w: ^Walk($H, $LAX, $C), r: hook.Walk_Result) -> hook.Walk_Result {
+	r := r
+	when LAX {
+		r = hook.steps_result(r, w.steps[0])
+	}
+	if u8(r) == hook.WALK_STOPPED && w.failed {
+		return hook.walk_result(u64(r) >> 16, hook.WALK_NO_MEMORY)
+	}
+	return r
+}
+
+@(private = "file")
+Emit_Frame :: struct {
+	node:  u32,
+	next:  u32,
+	keyed: bool,
+}
+
+// Dedicated zero-overhead tree emitter for `build.Builder` when the entire text is parsed (`p.done && !LAX`),
+// room and levels are pre-grown to hold the entire tree, and `has_notes` is hoisted out of the hot loop.
+@(private = "file")
+emit_builder :: proc(
+	w: ^Walk(build.Builder, false, build.BUILDER_CAPS),
+	hs: ^hook.Regs,
+	$HAS_NOTES: bool,
+	$on: proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+) -> hook.Walk_Result #no_bounds_check {
+	p := w.p
+	h := w.hooks
+	nodes := raw_data(p.tree.nodes)
+	when HAS_NOTES {
+		notes := raw_data(p.tree.notes)
+		comments := raw_data(p.tree.comments)
+	}
+	s := hs^
+	defer hs^ = s
+
+	when HAS_NOTES {
+		if rn := nodes[0].notes; rn != 0 {
+			x := notes[rn - 1]
+			for k in 0 ..< x.heads {
+				c := comments[x.head + k]
+				a: hook.Action
+				s, a = on(h, s, comment_token(c, .Comment))
+				if a == .Stop {
+					return stopped(c.lo + u64(c.n))
 				}
-				nodes = p.tree.nodes[:]
+			}
+		}
+	}
+	s, _ = on(h, s, tape.Token{kind = .Object})
+
+	inline_ef: [INLINE_WALK_FRAMES]Emit_Frame = ---
+	ef := raw_data(inline_ef[:])
+	ef_cap := INLINE_WALK_FRAMES
+	ef_heap := false
+	defer if ef_heap {
+		delete(ef[:ef_cap], p.tree.allocator)
+	}
+	ef[0] = {node = 0, next = nodes[0].first, keyed = true}
+	sp := 1
+
+	for {
+		f := &ef[sp - 1]
+		child := f.next
+		if child == NIL {
+			id := f.node
+			when HAS_NOTES {
+				id_notes := nodes[id].notes
+				if id_notes != 0 {
+					x := notes[id_notes - 1]
+					for k in 0 ..< x.foots {
+						c := comments[x.foot + k]
+						a: hook.Action
+						s, a = on(h, s, comment_token(c, .Comment_Foot))
+						if a == .Stop {
+							return stopped(c.lo + u64(c.n))
+						}
+					}
+				}
+			}
+			close_tok: tape.Token
+			if id == 0 {
+				close_tok = {lo = u64(len(p.src)), kind = .End}
+			} else {
+				n := &nodes[id]
+				spelling := n.value.spelling
+				if n.meta.kind == .Table && !n.meta.header && !n.meta.dotted && !n.meta.inline && !n.meta.tables {
+					spelling = STYLE_IMPLICIT
+				}
+				close_tok = {kind = .End, spelling = spelling}
+			}
+			s, _ = on(h, s, close_tok)
+			sp -= 1
+			if sp == 0 {
+				w.has_date = p.tree.has_date
+				return 0
+			}
+			when HAS_NOTES {
+				if id_notes != 0 {
+					ic := notes[id_notes - 1].inline
+					if ic.n != 0 {
+						a: hook.Action
+						s, a = on(h, s, comment_token(ic, .Comment_Inline))
+						if a == .Stop {
+							return stopped(ic.lo + u64(ic.n))
+						}
+					}
+				}
 			}
 			continue
-		case .Head:
-			x := notes_of(&p.tree, s.id)
-			if s.k == x.heads {
-				s.phase = .Key
-				continue
-			}
-			s.k += 1
-			emit(h, on, hs, &r, comment_token(p.tree.comments[x.head + s.k - 1], .Comment))
-		case .Key:
-			x := &nodes[s.id]
-			s.phase = .Value
-			if nodes[x.parent].kind != .Table {
-				continue
-			}
-			if emit(h, on, hs, &r, x.key) == .Skip {
-				s.phase = .Inline
-			}
-		case .Value:
-			x := &nodes[s.id]
-			s.phase = .Inline
-			if x.kind == .Scalar {
-				emit(h, on, hs, &r, x.value)
-			} else if emit(h, on, hs, &r, core.Token{x.value.lo, 0, .Object if x.kind == .Table else .Array, .Value, 0}) != .Skip {
-				if _, e := append(&s.frames, Frame{s.id, NIL}); e != nil {
-					return core.fault_at(x.value.lo, .No_Memory)
-				}
-				s.phase = .Pick
-			}
-		case .Inline:
-			s.phase = .Pick
-			if c := notes_of(&p.tree, s.id).inline; c.n != 0 {
-				emit(h, on, hs, &r, comment_token(c, .Comment_Inline))
-			}
-		case .Foot:
-			x := notes_of(&p.tree, s.id)
-			if s.k == x.foots {
-				s.phase = .End
-				continue
-			}
-			s.k += 1
-			emit(h, on, hs, &r, comment_token(p.tree.comments[x.foot + s.k - 1], .Comment_Foot))
-		case .End:
-			s.phase = .Inline if s.id != 0 else .Pick
-			emit(h, on, hs, &r, core.Token{u64(len(p.src)) if s.id == 0 else 0, 0, .End, .Value, 0})
-		case .Done:
-			return core.fault_at(u64(len(p.src)), .None)
 		}
-		if r.stopped {
-			return core.fault_at(r.at, .None, core.STOPPED)
+		m := &nodes[child]
+		f.next = m.next
+		when HAS_NOTES {
+			m_notes := m.notes
+			if m_notes != 0 {
+				x := notes[m_notes - 1]
+				for k in 0 ..< x.heads {
+					c := comments[x.head + k]
+					a: hook.Action
+					s, a = on(h, s, comment_token(c, .Comment))
+					if a == .Stop {
+						return stopped(c.lo + u64(c.n))
+					}
+				}
+			}
+		}
+		if f.keyed {
+			s, _ = on(h, s, key_token(m))
+		}
+		if m.meta.kind == .Scalar {
+			s, _ = on(h, s, m.value)
+			when HAS_NOTES {
+				if m_notes != 0 {
+					ic := notes[m_notes - 1].inline
+					if ic.n != 0 {
+						a: hook.Action
+						s, a = on(h, s, comment_token(ic, .Comment_Inline))
+						if a == .Stop {
+							return stopped(ic.lo + u64(ic.n))
+						}
+					}
+				}
+			}
+			continue
+		}
+		s, _ = on(h, s, tape.Token{lo = m.value.lo, kind = m.value.kind, spelling = m.value.spelling})
+		if intrinsics.expect(sp == ef_cap, false) {
+			new_cap := ef_cap * 2
+			grown, err := make([]Emit_Frame, new_cap, p.tree.allocator)
+			if err != nil {
+				w.failed = true
+				return stopped(m.value.lo)
+			}
+			intrinsics.mem_copy_non_overlapping(raw_data(grown), ef, sp * size_of(Emit_Frame))
+			if ef_heap {
+				delete(ef[:ef_cap], p.tree.allocator)
+			}
+			ef, ef_cap, ef_heap = raw_data(grown), new_cap, true
+		}
+		ef[sp] = {node = child, next = m.first, keyed = m.meta.kind == .Table}
+		sp += 1
+	}
+}
+
+// Gives the text's head comments and its root table, and runs the walk to the root's `End`.
+@(private)
+walk_root :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result #no_bounds_check {
+	p := w.p
+	w.levels = int(hs.c) + int(p.tree.deepest) + 1
+	when H == build.Builder {
+		// A document of the whole tree holds a node for each node of the tree and one for each key.
+		if p.done {
+			total_nodes := len(p.tree.nodes) + p.tree.keyed
+			hs^ = build.builder_room(w.hooks, hs^, total_nodes)
+			when .Rooms in C {
+				w.rooms = hook.rooms_end(w.hooks)
+			}
+			when !LAX {
+				if len(w.hooks.stack) < w.levels {
+					_ = deepen(w, hs, 0)
+				}
+				have_nodes := int((uintptr(w.hooks.end) - uintptr(hs.a)) / size_of(tape.Node))
+				if have_nodes >= total_nodes && len(w.hooks.stack) >= w.levels && w.hooks.err == nil {
+					if len(p.tree.notes) == 0 {
+						return emit_builder(w, hs, false, on)
+					}
+					return emit_builder(w, hs, true, on)
+				}
+			}
+		}
+	}
+	x := notes_of(&p.tree, 0)
+	if r, stop := give_comments(w, hs, x.head, x.heads, .Comment, on); stop {
+		return r
+	}
+	t := tape.Token{kind = .Object}
+	a := give(w, hs, t, on)
+	if !frame_push(w.frames, Frame{node = 0, last = NIL}) {
+		return hook.walk_result(0, hook.WALK_NO_MEMORY)
+	}
+	if a != .Next {
+		if r, done := enter(w, hs, a, t, false, on); done {
+			return r
+		}
+	}
+	return drive(w, hs, on)
+}
+
+// Runs the walk on from where it is: finishes the skip or keep it is inside, then gives the members of the open
+// containers and their `End`s, to the end of the text.
+@(private)
+drive :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	if w.nest != .None {
+		if r, done := nested(w, hs, on); done {
+			return r
+		}
+	}
+	r, _ := run(w, 0, hs, on)
+	return r
+}
+
+// Marks whether value `v` given is a date-time.
+@(private)
+spelled_value :: #force_inline proc "contextless" (w: ^Walk($H, $LAX, $C), v: tape.Token) {
+	if v.kind == .String && v.spelling & tape.TEXT_STYLE == tape.STYLE_DATED {
+		w.has_date = true
+	}
+}
+
+// Marks `.Styles` and `.Dates` on the document a builder builds, and sets `.Style` and `.Tag` in `doc.present`.
+@(private)
+spelled_into :: #force_inline proc "contextless" (w: ^Walk($H, $LAX, $C)) {
+	when H == build.Builder {
+		w.hooks.doc.flags += {.Styles, .Dates}
+		if len(w.hooks.doc.nodes) > 0 {
+			w.hooks.doc.present += {.Style}
+		}
+		if w.has_date {
+			w.hooks.doc.present += {.Tag}
 		}
 	}
 }
 
-// Reads a text as spec `spec` into a document, allocating its nodes with `allocator`. The document borrows `src`, which
-// must outlive it, and `destroy` frees it. A table is one `Object` whose members are in the order the text first names
-// them, wherever the text writes them. `dups` has no effect, since a repeated key is a fault.
-build :: proc(src: []u8, $S: Spec, opts := Options{}, dups := core.Duplicates.Last, allocator := context.allocator) -> (core.Document, core.Error) {
-	doc, err := build_text(src, bound_as(S, opts), allocator)
-	return doc, core.error_of(err)
+@(private)
+stopped :: #force_inline proc "contextless" (at: u64) -> hook.Walk_Result {
+	return hook.walk_result(at, hook.WALK_STOPPED)
 }
 
-// The path reads of `core/build`. `scan`, `each_answer`, `find` and `set` take `spec` and `opts`. A scan of one path
-// under `stop_early` parses statements only as far as its answer needs. Any other read builds the whole document and
-// answers from it, since a table's members may be written apart.
-scan :: proc {scan_one, scan_many}
-
+// Gives the `n` comments of the tree from `from` as facts of `role`. True with the stop once the hook stops.
 @(private)
-scan_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (core.Document, core.Error) {
-	return scan_many(src, S, []core.Path{path}, opts, read, allocator)
-}
-
-@(private)
-scan_many :: proc(src: []u8, $S: Spec, paths: []core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (core.Document, core.Error) {
-	doc, err := scan_text(src, bound_as(S, opts), paths, read, nil, nil, allocator)
-	return doc, core.error_of(err)
-}
-
-each_answer :: proc {each_answer_one, each_answer_many}
-
-@(private)
-each_answer_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> core.Error {
-	return each_answer_many(src, S, []core.Path{path}, state, on, opts, read, allocator)
+give_comments :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, from, n: u32, role: tape.Role, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) #no_bounds_check {
+	for k in 0 ..< n {
+		c := w.p.tree.comments[from + k]
+		if give(w, hs, comment_token(c, role), on) == .Stop {
+			return stopped(c.lo + u64(c.n)), true
+		}
+	}
+	return 0, false
 }
 
 @(private)
-each_answer_many :: proc(src: []u8, $S: Spec, paths: []core.Path, state: rawptr, on: proc(state: rawptr, a: core.Token_Answer) -> bool, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> core.Error {
-	doc, err := scan_text(src, bound_as(S, opts), paths, read, state, on, allocator)
-	core.destroy(&doc)
-	return core.error_of(err)
-}
-
-// The answers `each_answer` gives, as an iterator that `next` takes them from: `for a in toml.next(&it)`. A loop that
-// ends before `next` returns false frees the read with `destroy(&it)`. `paths` is read at the first `next`, which
-// builds the whole text, as every path read of TOML does.
-answers :: proc {answers_one, answers_many}
-
-@(private)
-answers_one :: #force_inline proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> engine.Answer_Iter {
-	return engine.answers_of(src, bound_as(S, opts), nil, path, read, allocator, engine.answers_whole(build_handle))
+comment_token :: #force_inline proc "contextless" (c: Comment, role: tape.Role) -> tape.Token {
+	return {c.lo, c.n, .Plain, role, tape.HASH_COMMENT}
 }
 
 @(private)
-answers_many :: #force_inline proc(src: []u8, $S: Spec, paths: []core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> engine.Answer_Iter {
-	return engine.answers_of(src, bound_as(S, opts), paths, {}, read, allocator, engine.answers_whole(build_handle))
+give_inline :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, c: Comment, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
+	if c.n != 0 && give(w, hs, comment_token(c, .Comment_Inline), on) == .Stop {
+		return stopped(c.lo + u64(c.n)), true
+	}
+	return 0, false
 }
 
-find :: proc(src: []u8, $S: Spec, path: core.Path, opts := Options{}, read := core.Path_Options{}, allocator := context.allocator) -> (doc: core.Document, answer: core.Answer, err: core.Error) {
-	doc, err = scan_one(src, S, engine.first_path(path), opts, read, allocator)
-	return doc, engine.first_answer(&doc), err
+// The `End` of the container the frame `f` holds: at its close for one in brackets or braces, at the text's end for
+// the root, and where its last member's value ends for any other.
+@(private)
+end_token :: #force_inline proc "contextless" (p: ^Parser, f: Frame) -> tape.Token #no_bounds_check {
+	if f.node == 0 {
+		return {lo = u64(len(p.src)), kind = .End}
+	}
+	n := &p.tree.nodes[f.node]
+	v := n.value
+	if v.spelling == STYLE_INLINE {
+		return {lo = v.lo + u64(v.n), n = 1, kind = .End, spelling = STYLE_INLINE}
+	}
+	// A member passed unread left its end for the close to take from the tree. A table closes once no statement can add
+	// to it, so whether a header defined it is known by its `End`.
+	spelling := v.spelling
+	if n.meta.kind == .Table && !n.meta.header && !n.meta.dotted && !n.meta.inline && !n.meta.tables {
+		spelling = STYLE_IMPLICIT
+	}
+	return {lo = end_of(&p.tree, p.src, f.node) if f.end == max(u64) else f.end, kind = .End, spelling = spelling}
+}
+
+// Gives the hook token `t`, growing the hook's room first for a node it has no place for, and its levels for a
+// container it has no level for. With `LAX` the walk takes a step of `Budget.steps` per container, and stops at the
+// first past it with no token. `.Stop` when the room or the levels cannot grow.
+@(private)
+give :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Action {
+	when .Rooms in C {
+		if t.kind != .End && t.role <= .Key && uintptr(hs.a) == w.rooms && !grow_room(w, hs, t.lo) {
+			return .Stop
+		}
+	}
+	if t.kind > .Plain && t.kind != .End {
+		when .Levels in C {
+			if hook.levels_held(w.hooks) <= int(hs.c) && !deepen(w, hs, t.lo) {
+				return .Stop
+			}
+		}
+		when LAX {
+			w.steps[0] -= 1
+			if w.steps[0] == 0 {
+				return .Stop
+			}
+		}
+	}
+	when H == hook.No_Hooks {
+		return .Next
+	} else {
+		a: hook.Action
+		hs^, a = on(w.hooks, hs^, t)
+		return a
+	}
+}
+
+@(private, cold)
+grow_room :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
+	when .Rooms in C {
+		if !hook.rooms_grow(w.hooks, hs, at) {
+			return false
+		}
+		w.rooms = hook.rooms_end(w.hooks)
+	}
+	return true
+}
+
+// Doubles the levels the hook holds, up to the levels it can need, for the container at `at`.
+@(private, cold)
+deepen :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, at: u64) -> bool {
+	want := min(max(2 * hook.levels_held(w.hooks), int(hs.c) + 1), max(w.levels, int(hs.c) + 1))
+	if !hook.levels_need(w, want, hs, at) {
+		w.failed = true
+		return false
+	}
+	return true
+}
+
+// Reads the next statement into the tree, which the walk needs for the container it is in. The walk is done with the
+// text's window, and returns its result with false, when the statement lies in a window to come or is at fault.
+@(private)
+read_on :: #force_inline proc(w: ^Walk($H, $LAX, $C)) -> (r: hook.Walk_Result, ok: bool) #no_bounds_check {
+	p := w.p
+	when LAX {
+		if s := w.piece[0]; s != nil {
+			if !p.final && !statement_ends(s, p) {
+				return hook.walk_result(u64(p.pos), hook.WALK_MORE), false
+			}
+			if !statement(p, false, false) {
+				return p.fail, false
+			}
+			if p.tree.extended != NIL {
+				seal_frames(&p.tree, w.frames.data[:w.frames.len])
+			}
+			return 0, true
+		}
+	}
+	if !statement(p, false, true) {
+		return p.fail, false
+	}
+	if p.tree.extended != NIL {
+		seal_frames(&p.tree, w.frames.data[:w.frames.len])
+	}
+	return 0, true
+}
+
+// Gives the members of the containers `w.frames` holds above `floor` and their `End`s, reading statements as the
+// innermost needs them, until the container at `floor` closes. Returns the walk's result, and the `End` of the
+// container at `floor` once it closed, whose offset the result holds.
+@(private)
+run :: proc(w: ^Walk($H, $LAX, $C), floor: int, hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, close: tape.Token) #no_bounds_check {
+	p := w.p
+	fs := w.frames
+	for {
+		f := &fs.data[fs.len - 1]
+		next := p.tree.nodes[f.node].first if f.last == NIL else p.tree.nodes[f.last].next
+		if next == NIL {
+			if !p.done && !f.sealed {
+				for {
+					if res, ok := read_on(w); !ok {
+						return res, {}
+					}
+					if p.done || f.sealed || (p.tree.nodes[f.node].first if f.last == NIL else p.tree.nodes[f.last].next) != NIL {
+						break
+					}
+				}
+				continue
+			}
+			id := f.node
+			id_notes := p.tree.nodes[id].notes
+			if id_notes != 0 {
+				x := p.tree.notes[id_notes - 1]
+				if res, stop := give_comments(w, hs, x.foot, x.foots, .Comment_Foot, on); stop {
+					return res, {}
+				}
+			}
+			close = end_token(p, f^)
+			fs.len -= 1
+			if give(w, hs, close, on) == .Stop {
+				return stopped(close.lo + u64(close.n)), close
+			}
+			if fs.len == floor {
+				return hook.walk_result(close.lo + u64(close.n), 0), close
+			}
+			fs.data[fs.len - 1].end = close.lo + u64(close.n)
+			if id_notes != 0 {
+				if res, stop := give_inline(w, hs, p.tree.notes[id_notes - 1].inline, on); stop {
+					return res, {}
+				}
+			}
+			continue
+		}
+		f.last = next
+		keyed := p.tree.nodes[f.node].meta.kind == .Table
+		m := &p.tree.nodes[next]
+		if intrinsics.expect(m.notes != 0, false) {
+			x := p.tree.notes[m.notes - 1]
+			if res, stop := give_comments(w, hs, x.head, x.heads, .Comment, on); stop {
+				return res, {}
+			}
+		}
+		// The hook passes the value of a member whose key it answered `Skip` for, which is judged and given no token.
+		pass := false
+		if keyed {
+			if !p.done && m.meta.kind == .Table && !m.meta.header && !m.meta.dotted && !m.meta.inline && !m.meta.tables && !m.meta.given {
+				m.meta.given = true
+			}
+			kt := key_token(m)
+			switch give(w, hs, kt, on) {
+			case .Stop: return stopped(kt.lo + u64(kt.n)), {}
+			case .Skip: pass = true
+			case .Next, .Rest, .Keep, .Keep_Stubs, .Grow:
+			}
+		}
+		if m.meta.kind == .Scalar {
+			if !pass {
+				if give(w, hs, m.value, on) == .Stop {
+					return stopped(m.value.lo + u64(m.value.n)), {}
+				}
+				when H == build.Builder {
+					spelled_value(w, m.value)
+				}
+			}
+			tail := u64(0)
+			if m.value.kind == .String && m.value.spelling & tape.SPELLING_QUOTED != 0 {
+				tail = 3 if style_of(m.value.spelling) >= .Multiline_Double else 1
+			}
+			f.end = m.value.lo + u64(m.value.n) + tail
+			if intrinsics.expect(m.notes != 0, false) {
+				if res, stop := give_inline(w, hs, p.tree.notes[m.notes - 1].inline, on); stop {
+					return res, {}
+				}
+			}
+			continue
+		}
+		t := tape.Token{lo = m.value.lo, kind = m.value.kind, spelling = m.value.spelling}
+		a := hook.Action.Skip
+		if pass {
+			when LAX {
+				// The container is not given, but it takes its step.
+				w.steps[0] -= 1
+				if w.steps[0] == 0 {
+					return stopped(t.lo), {}
+				}
+			} else {
+				// A walk that counts no steps closes the container unread. Its `End` is given to no hook, so the parent
+				// takes its end from the tree, and the statements that later add to it are read when the walk needs the
+				// next member of the parent.
+				f.end = max(u64)
+				if intrinsics.expect(m.notes != 0, false) {
+					if res, stop := give_inline(w, hs, p.tree.notes[m.notes - 1].inline, on); stop {
+						return res, {}
+					}
+				}
+				continue
+			}
+		} else {
+			a = give(w, hs, t, on)
+		}
+		// Once the text is read whole no walk asks whether a frame is sealed.
+		frame := Frame{node = next, last = NIL, end = t.lo}
+		if !p.done {
+			frame = frame_in(&p.tree, f^, next, t.lo)
+		}
+		if !frame_push(fs, frame) {
+			w.failed = true
+			return stopped(t.lo), {}
+		}
+		if a == .Next {
+			continue
+		}
+		if res, done := enter(w, hs, a, t, pass, on); done {
+			return res, {}
+		}
+	}
+}
+
+// Starts the nest the hook's answer `a` other than `Next` to container `t` asks for, whose frame the walk holds last,
+// and runs it, as the value of a key the hook skipped when `pass`. Returns the walk's result with `done`, or else the
+// walk is past the container, its `End` given if the hook took the container's token.
+@(private)
+enter :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, a: hook.Action, t: tape.Token, pass: bool, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) {
+	when .Skips in C {
+		w.floor = w.frames.len - 1
+		#partial switch a {
+		case .Skip:       w.nest = .Pass if pass else .Skip
+		case .Rest:       w.nest = .Rest
+		case .Keep:       w.nest = .Keep
+		case .Keep_Stubs: w.nest = .Keep_Stubs
+		case:             return stopped(t.lo), true
+		}
+		when .Keeps in C {
+			if w.nest == .Keep {
+				if r, _, done = keep_in(w, hs, t, false, true); done {
+					return
+				}
+			} else if w.nest == .Keep_Stubs {
+				if r, _, done = keep_in(w, hs, t, true, true); done {
+					return
+				}
+			}
+		} else {
+			if w.nest == .Keep || w.nest == .Keep_Stubs {
+				return stopped(t.lo), true
+			}
+		}
+		return nested(w, hs, on)
+	} else {
+		return stopped(t.lo), true
+	}
+}
+
+// Runs the nest `w.nest` the walk is in to the close of the container at `w.floor`, or to the end of the text for
+// `Rest`, which a hook with `.Skips` and no tokens passes. Gives the container's `End` to the hook unless the container
+// was the value of a key the hook skipped, and moves the walk past it. Returns the walk's result with `done`, which a
+// window's end, a fault, a stop and the end of the text set.
+@(private)
+nested :: proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, done: bool) #no_bounds_check {
+	when .Skips in C {
+		// A walk's hooks are behind a pointer, so a walk with `No_Hooks` has the same layout.
+		#assert(size_of(Walk(H, LAX, C)) == size_of(Walk(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)))
+		none := (^Walk(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w)
+		nest := w.nest
+		// A rest has no container of its own to close.
+		node := w.frames.data[w.floor].node if nest != .Rest else NIL
+		close: tape.Token
+		regs := hs^
+		#partial switch nest {
+		case .Skip, .Pass:
+			// Only a walk that counts steps nests a `Pass`, as `run` closes the value of a skipped key in any other.
+			when LAX {
+				r, close = run(none, w.floor, &regs, hook.no_hook)
+			} else {
+				r, close = skip_whole(none)
+			}
+		case .Rest:
+			r, close = run(none, 0, &regs, hook.no_hook)
+			if u8(r) == 0 {
+				w.nest = .None
+			}
+			return r, true
+		case .Keep, .Keep_Stubs:
+			when .Keeps in C {
+				if nest == .Keep {
+					r, close, _ = keep_in(w, hs, {}, false, false)
+				} else {
+					r, close, _ = keep_in(w, hs, {}, true, false)
+				}
+			}
+		}
+		if u8(r) != 0 {
+			return r, true
+		}
+		w.nest = .None
+		if nest != .Pass && give(w, hs, close, on) == .Stop {
+			return stopped(close.lo + u64(close.n)), true
+		}
+		if w.frames.len == 0 {
+			return hook.walk_result(close.lo + u64(close.n), 0), true
+		}
+		w.frames.data[w.frames.len - 1].end = close.lo + u64(close.n)
+		return give_inline(w, hs, notes_of(&w.p.tree, node).inline, on)
+	} else {
+		return stopped(0), true
+	}
+}
+
+// Passes the container whose frame the walk holds last, which no step budget counts into: reads statements until no
+// later one can add to it, and closes it where the tree says its last member ends.
+@(private)
+skip_whole :: proc(w: ^Walk($H, false, $C)) -> (r: hook.Walk_Result, close: tape.Token) #no_bounds_check {
+	p := w.p
+	f := &w.frames.data[w.frames.len - 1]
+	// Only a new element of an array of tables can seal what is open, so with none above the container the rest of the
+	// text is read, and else statements until one does.
+	if !p.done && !f.sealed && !f.tables && !parse_rest(p, false) {
+		return p.fail, {}
+	}
+	for !p.done && !f.sealed {
+		if res, ok := read_on(w); !ok {
+			return res, {}
+		}
+	}
+	f.end = end_of(&p.tree, p.src, f.node)
+	close = end_token(p, f^)
+	w.frames.len -= 1
+	return hook.walk_result(close.lo + u64(close.n), 0), close
+}
+
+// Walks a keep through the inner hook of the hook's `Keeps`, through its `Stubs` under `STUBS` and else its `Whole`:
+// under `FIRST` gives it the container `t`, whose frame the walk holds last, and else runs the walk on to the close of
+// the container at `w.floor`. `done` is set once the first token stops the walk.
+@(private)
+keep_in :: #force_inline proc(w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, t: tape.Token, $STUBS, $FIRST: bool) -> (r: hook.Walk_Result, close: tape.Token, done: bool) {
+	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+	when STUBS {
+		return keep_walk(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 3), FIRST, w, hs, t)
+	} else {
+		return keep_walk(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 2), FIRST, w, hs, t)
+	}
+}
+
+// The inner walk reads the inner hook's room when it starts, and the walk the hook's room when it ends, as a hook with
+// `.Rooms` is given a node only while its room has place for it, in every walk.
+@(private)
+keep_walk :: proc($Inner: typeid, $of: proc "contextless" (h: rawptr) -> rawptr, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $FIRST: bool, w: ^Walk($H, $LAX, $C), hs: ^hook.Regs, t: tape.Token) -> (r: hook.Walk_Result, close: tape.Token, done: bool) {
+	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
+	#assert(size_of(Walk(H, LAX, C)) == size_of(Walk(Inner, LAX, IC)))
+	on :: #force_inline proc "contextless" (h: ^Inner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+		return keep(h, s, t)
+	}
+	inner := (^Walk(Inner, LAX, IC))(w)
+	hooks := w.hooks
+	inner.hooks = (^Inner)(of(hooks))
+	when .Rooms in IC {
+		inner.rooms = hook.rooms_end(inner.hooks)
+	}
+	when FIRST {
+		// The container's step, taken again as its token is given again.
+		when LAX {
+			w.steps[0] += 1
+		}
+		if give(inner, hs, t, on) == .Stop {
+			r, done = stopped(t.lo), true
+		}
+	} else {
+		r, close = run(inner, w.floor, hs, on)
+	}
+	w.hooks = hooks
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(hooks)
+	}
+	return
 }

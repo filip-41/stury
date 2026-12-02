@@ -1,458 +1,485 @@
 package cbor
 
-// CBOR's edit services. An item is a tree of heads with no separator between its items, and a container's head holds
-// its count, so the format commits its edits itself instead of through `core/compose`: the commit writes the item again
-// from the root, copies the bytes of every item no edit reaches, and writes a container an edit reaches as its head,
-// with the count of members it ends with, its members in their new order, and an indefinite container's break. A
-// changed count keeps the width of its head where it fits under `.Cbor`, and takes the shortest head under the specs
-// that require one. A deterministic spec writes the members of a map an edit reaches in the order of their encoded
-// keys, which a reorder does not change. A tag is a fact of the item it stands before, so a set keeps the item's tags,
-// and a tag edit replaces them, but the tag a bignum, a decimal fraction or a bigfloat is spelled with is its number's.
-// The result is read again by the walk, so an edit that breaks a rule of the spec is `.Bad_Result`.
-
 import "base:runtime"
-import "core:encoding/endian"
-import "core:slice"
-import core "../core"
-import compose "../core/compose"
-import typed "../core/typed"
-import write "../core/write"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
+import ops_write "stury:lib/ops/write"
 
-// CBOR's edit services, the same table for every spec. A CBOR item keeps its bytes anywhere but its outer tags, which
-// are its node's facts.
-@(private, rodata)
-EDIT := core.Edit_Services {
-	value    = edit_value,
-	key_text = edit_key_text,
-	validate = validate_handle,
-	build    = build_item,
-	scan     = scan_item,
-	spell    = edit_spell,
-	relocate = edit_relocate,
-	commit   = edit_commit,
-}
+// Byte-preserving CBOR editing over `edit.Overlay`, reusing `cbor.write` for modified/upgraded
+// leaves and untouched base subtrees (binary16 subnormals, bignums, canonical heads, sorted maps,
+// child tags) and `walk_fragment` incremental splicing.
 
-// Returns an edit list over `doc`. A document read as a constant spec holds no edit services, so the list takes CBOR's.
-edit_list_init :: proc(doc: ^core.Document, $S: Spec, allocator := context.allocator) -> core.Edit_List {
-	list := core.edit_list_init(doc, allocator)
-	list.edit = &EDIT
-	return list
-}
+Overlay :: edit.Overlay
+Handle :: edit.Handle
+Edit_Value :: edit.Edit_Value
+Edit_Options :: edit.Options
+Edit_Error :: edit.Error
+Commit_Result :: edit.Commit_Result
 
-// Returns the source bytes `list`'s edits make, as `compose.commit` does, in the document's own spec or in `spec`. A
-// program that names a spec links every spec's passes.
-commit :: proc {commit_own, commit_as}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
-@(private)
-commit_own :: proc(list: ^core.Edit_List, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, nil, allocator)
-}
-
-@(private)
-commit_as :: proc(list: ^core.Edit_List, spec: Spec, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, as(spec), allocator)
-}
-
-// Makes `v` the value at every answer of `path` over `src`, in one call, and returns the new item, which the caller
-// frees with `allocator`, keeping every byte the edit does not reach. A `typed.Raw` is the bytes of a CBOR item, a
-// struct, a slice or a map is built by `plan`, and any other value is written as a CBOR item. A `Name` the path ends in
-// that its map lacks is inserted after the map's last member.
-set :: proc(src: []u8, $S: Spec, path: core.Path, v: any, plan: ^typed.Plan = nil, opts := Options{}, read := core.Query_Options{}, allocator := context.allocator) -> (out: []u8, err: core.Error) {
-	return write.set_with(src, bound_as(S, opts), build_item, &EDIT, path, v, plan, read, allocator)
-}
-
-// Checks `src` as exactly one item of the document's spec.
-@(private)
-edit_value :: proc(v: ^core.Token_View, src: []u8, _: runtime.Allocator) -> core.Document_Error {
-	if f, bad := validate_text(src, handle_rules(v.as)).?; bad {
-		return {kind = .Bad_Value, inner = f}
+commit :: proc(
+	ov: ^Overlay,
+	spec: Maybe(Spec) = nil,
+	opts := Edit_Options{},
+	allocator := context.allocator,
+) -> (
+	res: Commit_Result,
+	err: Edit_Error,
+) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
+	ctx := Cbor_Edit_Ctx{
+		spec        = resolved,
+		verbatim_ok = same_family && (resolved == .Cbor || ov.base.format == as(resolved)),
+		allocator   = allocator,
 	}
-	return {}
-}
-
-// A member's name as a text string.
-@(private)
-edit_key_text :: proc(_: ^core.Document, name: []u8, text: ^[dynamic]u8) -> bool {
-	at := len(text)
-	if resize(text, at + 9 + len(name)) != nil {
-		return false
+	flags: edit.Binary_Flags
+	if same_family {
+		flags += {.Same_Family}
 	}
-	resize(text, at + len(key_bytes(string(name), text[at:])))
-	return true
+	if resolved != .Cbor {
+		flags += {.Strict}
+	}
+	if resolved == .Deterministic || resolved == .Length_First {
+		flags += {.Sorted_Maps}
+	}
+	if resolved == .Length_First {
+		flags += {.Length_First}
+	}
+	bspec := edit.Binary_Spec{
+		target         = as(resolved),
+		flags          = flags,
+		head_len       = cbor_head_len,
+		is_indefinite  = cbor_is_indefinite,
+		put_indefinite = cbor_put_indefinite,
+		put_break      = cbor_put_break,
+		put_head       = cbor_put_container_head,
+		put_key        = cbor_put_key_dyn,
+		put_base_key   = cbor_put_base_key,
+		emit_tags      = cbor_emit_tags,
+		spell_value    = cbor_spell_value,
+		validate       = cbor_edit_validate,
+		data           = &ctx,
+	}
+	return edit.commit_binary(ov, &bspec, opts, allocator)
 }
 
-// A value an edit writes, as one CBOR item of the document's spec.
+commit_document :: proc(
+	ov: ^Overlay,
+	spec: Maybe(Spec) = nil,
+	opts := Edit_Options{},
+	allocator := context.allocator,
+) -> (
+	doc: tape.Document,
+	res: Commit_Result,
+	err: Edit_Error,
+) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	r := commit(ov, resolved, opts, allocator) or_return
+	ctx := Cbor_Edit_Ctx{spec = resolved, allocator = allocator}
+	eff_opts := opts
+	eff_opts.target = as(resolved)
+	d, serr := edit.splice_document(ov.base, &r, eff_opts, cbor_walk_fragment_cb, &ctx, cbor_full_build_cb, &ctx, allocator)
+	if serr != nil {
+		edit.destroy_commit_result(&r)
+		return {}, {}, serr
+	}
+	return d, r, nil
+}
+
+// Walks ONLY `src[range.lo:range.hi]` as one CBOR item and shifts every token/fact/count offset by `range.lo`.
 @(private)
-edit_spell :: proc(doc: ^core.Document, v: core.Value, opts: core.Write_Options, _: string, _: bool, _: u64, allocator: runtime.Allocator) -> ([]u8, core.Error) {
-	text, err := write.write_laid(v, doc.as, opts, "", &TOKENS, allocator)
-	return text, core.error_of(err)
+walk_fragment :: proc(
+	src: []u8,
+	range: edit.Byte_Range,
+	ctx: edit.Fragment_Context,
+	spec := Spec.Cbor,
+	allocator := context.allocator,
+) -> (
+	ft: edit.Fragment_Tape,
+	err: tape.Error,
+) {
+	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
+	if ctx.base_depth > eff_depth {
+		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
+	}
+	avail := max(u32(1), eff_depth - ctx.base_depth)
+	d := build(src[range.lo:range.hi], spec, {budget = {depth = avail}}, allocator) or_return
+	sft, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
+	if aerr != nil {
+		return {}, aerr
+	}
+	return sft, nil
 }
 
-// The item node `node` was read from, without the tags that are its facts.
-@(private)
-edit_relocate :: proc(doc: ^core.Document, node: core.Node_Index, _: core.Site, allocator: runtime.Allocator) -> ([]u8, bool) {
-	_, lo, hi := item_span(doc, node)
-	text, failed := slice.clone(doc.src[lo:hi], allocator)
-	return text, failed == nil
-}
-
-// A commit's state. `order` holds each edit as its node in the high half and its index in the low, sorted, so the
-// edits of a subtree are one run of it.
 @(private = "file")
-Commit :: struct {
-	doc:     ^core.Document,
-	edits:   []core.Edit,
-	order:   []u64,
-	spec:    Spec,
-	a:       runtime.Allocator,
-	dropped: int,
-	err:     core.Document_Error,
+Cbor_Edit_Ctx :: struct {
+	spec:        Spec,
+	verbatim_ok: bool,
+	allocator:   runtime.Allocator,
 }
 
-// A member of a container: an object's key and value, or an array's element with no key.
 @(private = "file")
-Member :: struct {
-	key, value: core.Node_Index,
+cbor_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f != nil && f.id >= ID && f.id <= ID + tape.Format_Id(max(Spec)) {
+		return Spec(f.id - ID), true
+	}
+	return .Cbor, false
 }
 
-// A member written for a sorted map: where its key, its value and its end lie in the map's buffer, and its key's bytes.
+@(private = "file", require_results)
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Cbor, tape.Bad_Option{"spec"}
+	}
+	if opts.target != nil {
+		s, ok := cbor_spec_of(opts.target)
+		if !ok {
+			return .Cbor, tape.Bad_Option{"target"}
+		}
+		return s, nil
+	}
+	if s, ok := spec.?; ok {
+		return s, nil
+	}
+	if ov != nil && ov.base != nil {
+		if s, ok := cbor_spec_of(ov.base.format); ok {
+			return s, nil
+		}
+	}
+	return .Cbor, nil
+}
+
 @(private = "file")
-Written :: struct {
-	lo, mid, hi: int,
-	key:         []u8,
+cbor_walk_fragment_cb :: proc(
+	data: rawptr,
+	src: []u8,
+	range: edit.Byte_Range,
+	ctx: edit.Fragment_Context,
+	allocator: runtime.Allocator,
+) -> (edit.Fragment_Tape, tape.Error) {
+	cc := (^Cbor_Edit_Ctx)(data)
+	return walk_fragment(src, range, ctx, cc.spec, allocator)
 }
 
-// CBOR's commit: the item `list`'s edits make, written as spec `spec`.
-@(private)
-edit_commit :: proc(list: ^core.Edit_List, spec: u8, allocator: runtime.Allocator) -> (out: []u8, dropped: int, err: core.Document_Error) {
-	doc := list.doc
-	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = 64 * 1024}
-	defer runtime.arena_destroy(&arena)
-	c := Commit{doc = doc, edits = list.edits[:], spec = Spec(spec), a = runtime.arena_allocator(&arena), err = {kind = .No_Memory}}
-	order, failed := make([]u64, len(list.edits), c.a)
-	if failed != nil {
-		return nil, 0, c.err
-	}
-	for e, i in list.edits {
-		order[i] = u64(e.node) << 32 | u64(i)
-	}
-	slice.sort(order)
-	c.order = order
-	made, _ := make([dynamic]u8, 0, len(doc.src), c.a)
-	if !put_item(&c, &made, core.ROOT) {
-		return nil, 0, c.err
-	}
-	if out, failed = slice.clone(made[:], allocator); failed != nil {
-		return nil, 0, {kind = .No_Memory}
-	}
-	return out, c.dropped, {}
-}
-
-// The first entry of `c.order` whose node is `node` or after it.
 @(private = "file")
-first_at :: proc(c: ^Commit, node: core.Node_Index) -> int {
-	lo, hi := 0, len(c.order)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if c.order[mid] >> 32 < u64(node) {
-			lo = mid + 1
+cbor_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+	cc := (^Cbor_Edit_Ctx)(data)
+	return build(src, cc.spec, {}, allocator)
+}
+
+@(private = "file")
+cbor_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	return validate(src, cc.spec, {}, allocator)
+}
+
+@(private = "file")
+cbor_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
+	if at >= u64(len(src)) {
+		return 0
+	}
+	switch src[at] & 31 {
+	case 24: return 2
+	case 25: return 3
+	case 26: return 5
+	case 27: return 9
+	}
+	return 1
+}
+
+@(private = "file")
+cbor_is_indefinite :: proc "contextless" (src: []u8, at: u64) -> bool {
+	return at < u64(len(src)) && (src[at] & 31) == 31
+}
+
+@(private = "file")
+cbor_put_indefinite :: proc(_: rawptr, is_obj: bool, out: ^[dynamic]u8) -> edit.Error {
+	major := u8(5) if is_obj else u8(4)
+	append(out, (major << 5) | 31) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_break :: proc(_: rawptr, out: ^[dynamic]u8) -> edit.Error {
+	append(out, 0xFF) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_head_raw :: proc(major: u8, arg: u64, out: ^[dynamic]u8) -> edit.Error {
+	b: [9]u8 = ---
+	n := cbor_put_head(&b[0], major, arg)
+	append(out, ..b[:n]) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_container_head :: proc(_: rawptr, is_obj: bool, count: u64, out: ^[dynamic]u8) -> edit.Error {
+	return cbor_put_head_raw(5 if is_obj else 4, count, out)
+}
+
+@(private = "file")
+cbor_put_key_dyn :: proc(_: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+	_ = node
+	cbor_put_head_raw(3, u64(len(key)), out) or_return
+	append(out, key) or_return
+	return nil
+}
+
+@(private = "file")
+cbor_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	bnode := doc.nodes[base_key]
+	for f in tape.facts_of(doc, base_key) {
+		if f.kind == .Tag_Number {
+			if num, ok := tape.fact_number(doc, f); ok && ((num.kind == .Int && i64(num.bits) >= 0) || num.kind == .Uint) {
+				cbor_put_head_raw(6, num.bits, out) or_return
+			} else {
+				dropped^ += {.Tag_Number}
+			}
 		} else {
-			hi = mid
+			dropped^ += {f.kind}
 		}
 	}
-	return lo
-}
-
-@(private = "file")
-conflict :: proc(c: ^Commit, at: u64) -> bool {
-	c.err = {kind = .Conflicting_Edits, at = at}
-	return false
-}
-
-// Writes node `i`'s item with its tags: its bytes as they are when no edit reaches it, else its edits' text.
-@(private = "file")
-put_item :: proc(c: ^Commit, out: ^[dynamic]u8, i: core.Node_Index) -> bool {
-	doc := c.doc
-	tags, lo, hi := item_span(doc, i)
-	own, inside, end := first_at(c, i), first_at(c, i + 1), first_at(c, i + core.Node_Index(core.subtree_size(doc, i)))
-	set, tag := -1, -1
-	shaped := false
-	for k in own ..< inside {
-		at := int(u32(c.order[k]))
-		e := c.edits[at]
-		switch e.op {
-		case .Set:
-			if set >= 0 {
-				return conflict(c, lo)
-			}
-			set = at
-		case .Set_Fact, .Remove_Fact:
-			if e.role != .Tag {
-				c.dropped += 1
-				continue
-			}
-			if tag >= 0 {
-				return conflict(c, tags)
-			}
-			tag = at
-		case .Insert, .Reorder:
-			shaped = true
-		case .Remove:
-		}
-	}
-	if tag >= 0 {
-		put_tags(c, out, c.edits[tag]) or_return
-	} else {
-		compose.push_all(out, doc.src[tags:lo]) or_return
-	}
-	if set >= 0 {
-		if shaped || inside < end {
-			return conflict(c, lo)
-		}
-		e := c.edits[set]
-		if e.role == .Key {
-			return edit_key_text(doc, e.text, out)
-		}
-		return compose.push_all(out, e.text)
-	}
-	if !shaped && inside == end {
-		return compose.push_all(out, doc.src[lo:hi])
-	}
-	return put_container(c, out, i, lo, hi)
-}
-
-// Writes the tag a tag edit sets, whose body is its decimal digits, in place of every tag of its node.
-@(private = "file")
-put_tags :: proc(c: ^Commit, out: ^[dynamic]u8, e: core.Edit) -> bool {
-	if e.op == .Remove_Fact {
-		return true
-	}
-	tag, ok := tag_number(e.text)
-	if !ok {
-		c.err = {kind = .Bad_Fact}
-		return false
-	}
-	head: [9]u8
-	return compose.push_all(out, head[:write.put_head(raw_data(head[:]), tag, TREE, .Tag)])
-}
-
-// The number decimal `digits` spell, when they are one to twenty digits that fit a u64.
-@(private = "file")
-tag_number :: proc(digits: []u8) -> (n: u64, ok: bool) {
-	if len(digits) == 0 || len(digits) > 20 {
-		return 0, false
-	}
-	for d in digits {
-		if d < '0' || d > '9' || n > (max(u64) - u64(d - '0')) / 10 {
-			return 0, false
-		}
-		n = n * 10 + u64(d - '0')
-	}
-	return n, true
-}
-
-// Writes container `i`, whose item lies at `lo ..< hi`, with the inserts, removals and reorder its edits make.
-@(private = "file")
-put_container :: proc(c: ^Commit, out: ^[dynamic]u8, i: core.Node_Index, lo, hi: u64) -> bool {
-	doc := c.doc
-	object := doc.nodes[i].kind == .Object
-	members, _ := make([dynamic]Member, 0, core.length(doc, i), c.a)
-	if object {
-		it := core.pairs(doc, i)
-		for key, value in core.pair_next(&it) {
-			compose.push(&members, Member{key, value}) or_return
-		}
-	} else {
-		it := core.children(doc, i)
-		for value in core.child_next(&it) {
-			compose.push(&members, Member{core.NO_NODE, value}) or_return
-		}
-	}
-	removed := removals(c, members[:]) or_return
-	inserts := inserts_of(c, i) or_return
-	order, reordered := reorder_of(c, i, lo) or_return
-	n := len(members)
-	entries, _ := make([dynamic]int, 0, n + len(inserts), c.a)
-	if reordered {
-		if e := compose.order_check(order, removed, len(inserts), c.a); e.kind != .None {
-			c.err = e
-			return false
-		}
-		for k in 0 ..< len(order) / 4 {
-			compose.push(&entries, int(endian.unchecked_get_u32le(order[4 * k:]))) or_return
-		}
-	} else {
-		next := 0
-		for m in 0 ..= n {
-			for ; next < len(inserts) && int(c.edits[inserts[next]].at) <= m; next += 1 {
-				compose.push(&entries, n + next) or_return
-			}
-			if m < n && !removed[m] {
-				compose.push(&entries, m) or_return
-			}
-		}
-	}
-	src := doc.src
-	b := src[lo]
-	ai := b & 31
-	head_hi := lo + 1
-	if ai != 31 {
-		_, width, _ := read_head(src, int(lo), ai)
-		head_hi = lo + u64(width)
-	}
-	if ai == 31 || len(entries) == n {
-		compose.push_all(out, src[lo:head_hi]) or_return
-	} else {
-		put_count(out, b >> 5, len(entries), ai if c.spec == .Cbor else 0) or_return
-	}
-	if object && c.spec >= .Deterministic {
-		put_sorted(c, out, members[:], inserts, entries[:]) or_return
-	} else {
-		for k in entries {
-			put_member(c, out, members[:], inserts, k) or_return
-		}
-	}
-	return ai != 31 || compose.push_all(out, src[hi - 1:hi])
-}
-
-// Member `k` of a container, its own when `k` is below the count of `members`, else insert `k - len(members)`.
-@(private = "file")
-put_member :: proc(c: ^Commit, out: ^[dynamic]u8, members: []Member, inserts: []int, k: int) -> bool {
-	if k < len(members) {
-		m := members[k]
-		if m.key != core.NO_NODE {
-			put_item(c, out, m.key) or_return
-		}
-		return put_item(c, out, m.value)
-	}
-	e := c.edits[inserts[k - len(members)]]
-	if e.role == .Key && !edit_key_text(c.doc, e.key, out) {
-		return false
-	}
-	return compose.push_all(out, e.text)
-}
-
-// Writes the members `entries` names in the order of their encoded keys, as the commit's spec sorts them.
-@(private = "file")
-put_sorted :: proc(c: ^Commit, out: ^[dynamic]u8, members: []Member, inserts: []int, entries: []int) -> bool {
-	buf, _ := make([dynamic]u8, 0, 64, c.a)
-	spans, failed := make([]Written, len(entries), c.a)
-	if failed != nil {
-		return false
-	}
-	for k, j in entries {
-		spans[j].lo = len(buf)
-		if k < len(members) {
-			put_item(c, &buf, members[k].key) or_return
-		} else if !edit_key_text(c.doc, c.edits[inserts[k - len(members)]].key, &buf) {
-			return false
-		}
-		spans[j].mid = len(buf)
-		if k < len(members) {
-			put_item(c, &buf, members[k].value) or_return
-		} else {
-			compose.push_all(&buf, c.edits[inserts[k - len(members)]].text) or_return
-		}
-		spans[j].hi = len(buf)
-	}
-	for &s in spans {
-		s.key = buf[s.lo:s.mid]
-	}
-	if c.spec == .Length_First {
-		slice.sort_by(spans, proc(a, b: Written) -> bool {return key_before(a.key, b.key, .Length_First)})
-	} else {
-		slice.sort_by(spans, proc(a, b: Written) -> bool {return key_before(a.key, b.key, .Deterministic)})
-	}
-	for s in spans {
-		compose.push_all(out, buf[s.lo:s.hi]) or_return
-	}
-	return true
-}
-
-// Which of `members` a removal names. A removal of a member another edit reaches inside, other than the member's own
-// tag edits, or a second removal of one member, is a conflict.
-@(private = "file")
-removals :: proc(c: ^Commit, members: []Member) -> ([]bool, bool) {
-	removed, failed := make([]bool, len(members), c.a)
-	if failed != nil {
-		return nil, false
-	}
-	for m, k in members {
-		first := m.key if m.key != core.NO_NODE else m.value
-		_, lo, _ := item_span(c.doc, first)
-		own, inside := first_at(c, m.value), first_at(c, m.value + 1)
-		for j in own ..< inside {
-			if c.edits[u32(c.order[j])].op == .Remove {
-				if removed[k] {
-					return nil, conflict(c, lo)
+	#partial switch bnode.kind {
+	case .Null:
+		append(out, 0xF6) or_return
+		return nil
+	case .False:
+		append(out, 0xF4) or_return
+		return nil
+	case .True:
+		append(out, 0xF5) or_return
+		return nil
+	case .Bytes:
+		span := tape.span_bytes(doc, bnode.lo, bnode.n)
+		cbor_put_head_raw(2, u64(len(span)), out) or_return
+		append(out, ..span) or_return
+		return nil
+	case .String, .Plain:
+		tk := edit.decode_node_text_tmp(doc, base_key, cc.allocator) or_return
+		defer edit.free_tmp_text(tk, cc.allocator)
+		cbor_put_head_raw(3, u64(len(tk.text)), out) or_return
+		append(out, tk.text) or_return
+		return nil
+	case .Number:
+		if num, ok := tape.node_number(doc, base_key); ok {
+			switch num.kind {
+			case .Int:
+				if i64(num.bits) < 0 {
+					return cbor_put_head_raw(1, ~num.bits, out)
 				}
-				removed[k] = true
-			}
-		}
-		if !removed[k] {
-			continue
-		}
-		if first_at(c, first) < own || first_at(c, m.value + core.Node_Index(core.subtree_size(c.doc, m.value))) > inside {
-			return nil, conflict(c, lo)
-		}
-		for j in own ..< inside {
-			if op := c.edits[u32(c.order[j])].op; op != .Remove && op != .Set_Fact && op != .Remove_Fact {
-				return nil, conflict(c, lo)
+				return cbor_put_head_raw(0, num.bits, out)
+			case .Uint:
+				return cbor_put_head_raw(0, num.bits, out)
+			case .Float:
+				b: [9]u8 = ---
+				n := cbor_put_f64(&b[0], transmute(f64)num.bits)
+				append(out, ..b[:n]) or_return
+				return nil
+			case .Wide:
 			}
 		}
 	}
-	return removed, true
+	return edit.refuse(.Unspellable_Value, "unsupported CBOR map key kind", base_key)
 }
 
-// The inserts into container `i`, in the order of their `at` and then of their recording.
 @(private = "file")
-inserts_of :: proc(c: ^Commit, i: core.Node_Index) -> (inserts: []int, ok: bool) {
-	// Each insert as its position in the high half and its index in the low.
-	keyed, _ := make([dynamic]u64, 0, 4, c.a)
-	for k in first_at(c, i) ..< first_at(c, i + 1) {
-		if at := u32(c.order[k]); c.edits[at].op == .Insert {
-			compose.push(&keyed, u64(c.edits[at].at) << 32 | u64(at)) or_return
+cbor_emit_base_tags :: proc(doc: ^tape.Document, base_node: tape.Node_Index, strict: bool, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+	if doc == nil || base_node == tape.NO_NODE || doc.format == nil {
+		return nil
+	}
+	if read_as_cbor(doc) && !strict && .Held not_in doc.flags {
+		tlo, ilo, _ := edit.binary_item_span(doc, base_node)
+		if tlo < ilo {
+			append(out, ..doc.src[tlo:ilo]) or_return
 		}
+		return nil
 	}
-	slice.sort(keyed[:])
-	failed: runtime.Allocator_Error
-	if inserts, failed = make([]int, len(keyed), c.a); failed != nil {
-		return nil, false
-	}
-	for k, j in keyed {
-		inserts[j] = int(u32(k))
-	}
-	return inserts, true
-}
-
-// The positions container `i`'s reorder holds, and whether it has one. A second reorder is a conflict.
-@(private = "file")
-reorder_of :: proc(c: ^Commit, i: core.Node_Index, lo: u64) -> (order: []u8, found: bool, ok: bool) {
-	for k in first_at(c, i) ..< first_at(c, i + 1) {
-		if e := c.edits[u32(c.order[k])]; e.op == .Reorder {
-			if found {
-				return nil, false, conflict(c, lo)
+	for f in tape.facts_of(doc, base_node) {
+		if f.kind == .Tag_Number {
+			if num, ok := tape.fact_number(doc, f); ok && ((num.kind == .Int && i64(num.bits) >= 0) || num.kind == .Uint) {
+				cbor_put_head_raw(6, num.bits, out) or_return
+			} else {
+				dropped^ += {.Tag_Number}
 			}
-			order, found = e.text, true
 		}
 	}
-	return order, found, true
+	return nil
 }
 
-// Appends the head of a container of `major` holding `count` members, as wide as the head `ai` names when that holds
-// `count`, else the shortest.
 @(private = "file")
-put_count :: proc(out: ^[dynamic]u8, major: u8, count: int, ai: u8) -> bool {
-	n := u64(count)
-	need := u8(n) if n < 24 else 24 if n <= 0xff else 25 if n <= 0xffff else 26 if n <= 0xffff_ffff else 27
-	if ai >= 24 && ai <= 27 && ai > need {
-		need = ai
+cbor_emit_tags :: proc(
+	data: rawptr,
+	doc: ^tape.Document,
+	n: ^edit.Edit_Node,
+	base_c: tape.Node_Index,
+	tags_lo, item_lo: u64,
+	dropped: ^tape.Facts,
+	out: ^[dynamic]u8,
+) -> edit.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	has_tag_override := false
+	tag_fo: edit.Fact_Override
+	for f in n.facts {
+		if f.kind == .Tag_Number {
+			has_tag_override = true
+			tag_fo = f
+		} else if !f.deleted {
+			dropped^ += {f.kind}
+		}
 	}
-	width := 0 if need < 24 else 1 << (need - 24)
-	head: [9]u8
-	head[0] = major << 5 | need
-	for k in 0 ..< width {
-		head[1 + k] = u8(n >> (8 * uint(width - 1 - k)))
+	if !has_tag_override {
+		if base_c != tape.NO_NODE {
+			return cbor_emit_base_tags(doc, base_c, cc.spec != .Cbor, dropped, out)
+		}
+		if doc != nil && .Held not_in doc.flags && tags_lo != tape.NO_BYTE && tags_lo < item_lo {
+			if cc.spec == .Cbor {
+				append(out, ..doc.src[tags_lo:item_lo]) or_return
+			} else if n.base != tape.NO_NODE {
+				return cbor_emit_base_tags(doc, n.base, true, dropped, out)
+			}
+		}
+		return nil
 	}
-	return compose.push_all(out, head[:1 + width])
+	if tag_fo.deleted {
+		return nil
+	}
+	if tag_fo.number < 0 {
+		err_at := tags_lo if n.base != tape.NO_NODE else tape.NO_BYTE
+		return edit.refuse(.Fact_No_Place, "CBOR tag must be a non-negative integer", n.base, err_at)
+	}
+	return cbor_put_head_raw(6, u64(tag_fo.number), out)
+}
+
+@(private = "file")
+write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, out: ^[dynamic]u8) -> edit.Error {
+	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
+	if werr != nil {
+		return cbor_write_err(werr)
+	}
+	defer delete(encoded, allocator)
+	dropped^ += wdrop
+	append(out, ..encoded) or_return
+	return nil
+}
+
+// Reuses `cbor.write` directly for untouched base subtrees (preserving descendant tags, non-string keys,
+// and folded bignums) and via `edit.materialize_subtree` for edited scalar leaves.
+@(private = "file")
+cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+	cc := (^Cbor_Edit_Ctx)(data)
+	doc := ov.base
+	if h == edit.NO_HANDLE {
+		return write_base_subtree(doc, cc.spec, base_node, dropped, cc.allocator, out)
+	}
+	n, ok := edit.get_node(ov, h)
+	if !ok {
+		return edit.refuse(.Bad_Handle, "invalid overlay handle")
+	}
+	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
+		return write_base_subtree(doc, cc.spec, n.base, dropped, cc.allocator, out)
+	}
+	if n.state == .Replaced && n.val.kind == .Raw {
+		append(out, n.val.text) or_return
+		return nil
+	}
+	if n.state == .Replaced && n.val.kind == .Base_Ref {
+		ref_bn := n.val.base_ref
+		has_tag_override := false
+		for f in n.facts {
+			if f.kind == .Tag_Number {
+				has_tag_override = true
+			}
+		}
+		if !has_tag_override {
+			for f in n.facts {
+				if !f.deleted {
+					dropped^ += {f.kind}
+				}
+			}
+			if cc.verbatim_ok && .Held not_in doc.flags {
+				tlo, _, ihi := edit.binary_item_span(doc, ref_bn)
+				append(out, ..doc.src[tlo:ihi]) or_return
+				return nil
+			}
+			return write_base_subtree(doc, cc.spec, ref_bn, dropped, cc.allocator, out)
+		}
+		tlo, ilo, ihi := edit.binary_item_span(doc, ref_bn)
+		cbor_emit_tags(data, doc, n, ref_bn, tlo, ilo, dropped, out) or_return
+		if cc.verbatim_ok && .Held not_in doc.flags {
+			append(out, ..doc.src[ilo:ihi]) or_return
+			return nil
+		}
+		tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
+		defer tape.destroy_document(&tmp_doc)
+		return write_base_subtree(&tmp_doc, cc.spec, tape.ROOT, dropped, cc.allocator, out)
+	}
+
+	tag_base := base_node if base_node != tape.NO_NODE else n.base
+	tlo, ilo: u64 = tape.NO_BYTE, tape.NO_BYTE
+	if tag_base != tape.NO_NODE {
+		tlo, ilo, _ = edit.binary_item_span(doc, tag_base)
+	}
+	cbor_emit_tags(data, doc, n, tag_base, tlo, ilo, dropped, out) or_return
+
+	// Direct zero-allocation spelling for replaced scalar leaves.
+	if n.state == .Replaced {
+		#partial switch n.val.kind {
+		case .Null:
+			append(out, 0xF6) or_return
+			return nil
+		case .False:
+			append(out, 0xF4) or_return
+			return nil
+		case .True:
+			append(out, 0xF5) or_return
+			return nil
+		case .Int:
+			if n.val.i < 0 {
+				return cbor_put_head_raw(1, ~u64(n.val.i), out)
+			}
+			return cbor_put_head_raw(0, u64(n.val.i), out)
+		case .Uint:
+			return cbor_put_head_raw(0, n.val.u, out)
+		case .Float:
+			b: [9]u8 = ---
+			cnt := cbor_put_f64(&b[0], n.val.f)
+			append(out, ..b[:cnt]) or_return
+			return nil
+		case .String:
+			if _, vok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !vok {
+				return edit.refuse(.Unspellable_Value, "invalid UTF-8 in CBOR string", tag_base)
+			}
+			cbor_put_head_raw(3, u64(len(n.val.text)), out) or_return
+			append(out, n.val.text) or_return
+			return nil
+		case .Bytes:
+			cbor_put_head_raw(2, u64(len(n.val.raw)), out) or_return
+			append(out, ..n.val.raw) or_return
+			return nil
+		}
+	}
+
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
+	defer tape.destroy_document(&tmp_doc)
+	return write_base_subtree(&tmp_doc, cc.spec, tape.ROOT, dropped, cc.allocator, out)
+}
+
+@(private = "file")
+cbor_write_err :: proc "contextless" (err: Write_Error) -> edit.Error {
+	#partial switch e in err {
+	case runtime.Allocator_Error:
+		return e
+	case ops_write.Refused:
+		return edit.refuse(.Unspellable_Value, "value cannot be encoded in target CBOR spec", e.node)
+	case tape.Bad_Option:
+		return e
+	case:
+		return edit.refuse(.Unspellable_Value, "CBOR write failed")
+	}
 }

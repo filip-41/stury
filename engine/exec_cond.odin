@@ -1,0 +1,379 @@
+package engine
+
+import "stury:lib/core/tape"
+import "stury:lib/query"
+
+// Hint 3: `.Conditional_Whole` scans only predicate demand first, building/emitting the whole
+// record/document only when the predicate matches.
+@(private)
+exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
+	cw := &plan.hints.conditional
+	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !opts.direct_num_pred.active) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+		return exec_whole(dec, src, opts) if dec.framing == .Single else exec_records(plan, dec, src, opts, dec.parallel)
+	}
+	dem, dem_owned, derr := prepare_demand(&cw.pred_demand, keep_facts = false, alloc = opts.allocator)
+	if derr != nil {
+		return {err = .No_Memory, read_err = derr}
+	}
+	defer if dem_owned {
+		tape.destroy_demand(&dem)
+	}
+
+	pred_heap: query.Heap
+	pred_heap_ready := false
+	defer if pred_heap_ready {
+		query.heap_destroy(&pred_heap)
+	}
+
+	tf, framed := to_tape_framing(dec.framing)
+	if !framed {
+		pdoc, serr := scan(src, &dem, dec.spec, {}, build_tape_opts(opts, allow_parallel = false), opts.allocator)
+		if serr != nil {
+			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
+		}
+		meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
+		matched, wrong, perr := eval_predicate_doc(&pdoc, cw, meta, opts, &pred_heap, &pred_heap_ready)
+		tape.destroy(&pdoc)
+		if wrong || perr == .Tainted {
+			if perr == .Tainted && !opts.rerun_whole_on_taint && !dec.rerun_safe {
+				return {err = .Tainted, tainted = true}
+			}
+			if opts.eval == nil {
+				return {err = .Failed}
+			}
+			wres := exec_whole(dec, src, opts)
+			wres.reran_whole ||= perr == .Tainted
+			return wres
+		}
+		if perr != .None {
+			return {err = perr}
+		}
+		return exec_whole(dec, src, opts) if matched else {}
+	}
+
+	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
+	if dec.parallel && dec.entry.family == .Dsv && tf == .Lines && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		if cres, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, &dem, opts); handled {
+			return cres
+		}
+	}
+	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
+	if !open_ok {
+		return open_err_res
+	}
+	defer tape.destroy_records(recs)
+
+	whole_dem: tape.Demand
+	has_whole_dem := false
+	defer if has_whole_dem {
+		tape.destroy_demand(&whole_dem)
+	}
+	dsv_header_end := dsv_header_end_of(dec, ro, recs)
+	dsv_row_buf: [dynamic]u8
+	dsv_row_buf.allocator = opts.allocator
+	defer delete(dsv_row_buf)
+
+	out_recs: [RECORD_BATCH_SIZE]tape.Record
+	docs: [RECORD_BATCH_SIZE]tape.Document
+	res: Exec_Result
+	for {
+		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
+		if n == 0 {
+			break
+		}
+		for i in 0 ..< n {
+			r_info := out_recs[i]
+			if r_info.err != nil {
+				if !handle_bad_record(opts, src, r_info, &res) {
+					return res
+				}
+				continue
+			}
+			raw := record_slice(src, r_info)
+			meta := make_record_meta(opts, res.records, r_info, raw)
+			res.records += 1
+			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
+			is_tainted := perr == .Tainted
+			if wrong || is_tainted {
+				if is_tainted && (res.emitted > 0 || (!opts.rerun_whole_on_taint && !dec.rerun_safe)) {
+					res.err = .Tainted
+					res.tainted = true
+					return res
+				}
+				if opts.eval == nil {
+					res.err = .Failed
+					return res
+				}
+			} else if perr != .None {
+				res.err = perr
+				return res
+			} else if !matched {
+				continue
+			}
+
+			if dec.entry.family == .Dsv && !has_whole_dem {
+				wd, _, werr := prepare_demand(nil, dec.keep_facts, opts.allocator)
+				if werr != nil {
+					res.err = .No_Memory
+					res.read_err = werr
+					return res
+				}
+				whole_dem = wd
+				has_whole_dem = true
+			}
+			sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, opts, &whole_dem if has_whole_dem else nil)
+			if !ok {
+				res.err = .Failed if (wrong || is_tainted) else .Unsupported
+				return res
+			}
+			merge_result(&res, sub)
+			if is_tainted {
+				res.reran_whole = true
+			}
+			if sub.err != .None {
+				return res
+			}
+		}
+	}
+	if recs.err != nil {
+		res.err = .No_Memory if is_alloc_err(recs.err) else .Read_Error
+		res.read_err = recs.err
+	}
+	return res
+}
+
+@(private)
+eval_predicate_doc :: proc(
+	doc: ^tape.Document,
+	cw: ^query.Conditional_Whole,
+	meta: Record_Meta,
+	opts: ^Exec_Options,
+	pred_heap: ^query.Heap,
+	pred_heap_ready: ^bool,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	if cw.cmp.op == .None {
+		if opts.pred_eval == nil {
+			return false, false, .Unsupported
+		}
+		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
+		return m, false, e
+	}
+	if m, w, e, handled := eval_simple_compare_fast(doc, cw.cmp, opts.read.dups); handled {
+		return m, w, e
+	}
+	if !pred_heap_ready^ {
+		query.heap_init(pred_heap, opts.allocator)
+		pred_heap_ready^ = true
+	}
+	return eval_simple_compare(pred_heap, doc, cw.cmp)
+}
+
+// Allocation-free fast path for `Simple_Compare` over non-binary scalar nodes on `tape.Document`.
+@(private = "file")
+eval_simple_compare_fast :: proc(
+	doc: ^tape.Document,
+	cmp: query.Simple_Compare,
+	dups: tape.Duplicates = .Default,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
+	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps {
+		return false, false, .None, false
+	}
+	r := tape.Reader{doc = doc}
+	cur := tape.ROOT
+	is_null := false
+	for step in cmp.path {
+		if is_null {
+			break
+		}
+		k := doc.nodes[cur].kind
+		if k == .Null {
+			is_null = true
+			break
+		}
+		next: tape.Node_Index
+		p: tape.Presence
+		switch s in step {
+		case tape.Name:
+			if k != .Object {
+				return false, true, .None, true
+			}
+			next, p = tape.member(r, cur, string(s), dups)
+		case tape.Index:
+			if k != .Array {
+				return false, true, .None, true
+			}
+			next, p = tape.element(r, cur, int(s))
+		case tape.All, tape.Slice, tape.Descend:
+			return false, true, .None, true
+		}
+		switch p {
+		case .Found:
+			cur = next
+		case .Missing:
+			is_null = true
+		case .Wrong_Kind:
+			return false, true, .None, true
+		case .Not_Loaded:
+			return false, false, .Tainted, true
+		}
+	}
+
+	lit_type := query.type_of(cmp.literal)
+	if is_null || doc.nodes[cur].kind == .Null {
+		if cmp.op == .Eq || cmp.op == .Ne {
+			eq := lit_type == .Null
+			return eq if cmp.op == .Eq else !eq, false, .None, true
+		}
+		return false, false, .None, false
+	}
+
+	t := doc.nodes[cur]
+	if cmp.op == .Eq || cmp.op == .Ne {
+		#partial switch t.kind {
+		case .True:
+			eq := lit_type == .True
+			return eq if cmp.op == .Eq else !eq, false, .None, true
+		case .False:
+			eq := lit_type == .False
+			return eq if cmp.op == .Eq else !eq, false, .None, true
+		case .String, .Plain:
+			if lit_type != .String {
+				return cmp.op == .Ne, false, .None, true
+			}
+			if t.spelling & tape.SPELLING_DECODE == 0 {
+				eq := string(tape.span_bytes(doc, t.lo, t.n)) == query.text_of(cmp.literal)
+				return eq if cmp.op == .Eq else !eq, false, .None, true
+			}
+		case .Number:
+			if lit_type != .Number {
+				return cmp.op == .Ne, false, .None, true
+			}
+			if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit && doc.format.number != nil {
+				num := doc.format.number(doc.src, t)
+				if num.kind == .Int {
+					eq := i64(num.bits) == lit_i
+					return eq if cmp.op == .Eq else !eq, false, .None, true
+				}
+				if num.kind == .Uint {
+					eq := lit_i >= 0 && num.bits == u64(lit_i)
+					return eq if cmp.op == .Eq else !eq, false, .None, true
+				}
+			}
+		}
+		return false, false, .None, false
+	}
+
+	// Numeric ordering fast path (`<`, `<=`, `>`, `>=`) for signed/unsigned integers.
+	if t.kind == .Number && lit_type == .Number && doc.format.number != nil {
+		if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
+			num := doc.format.number(doc.src, t)
+			if num.kind == .Int {
+				v := i64(num.bits)
+				#partial switch cmp.op {
+				case .Lt: return v < lit_i, false, .None, true
+				case .Le: return v <= lit_i, false, .None, true
+				case .Gt: return v > lit_i, false, .None, true
+				case .Ge: return v >= lit_i, false, .None, true
+				}
+			}
+			if num.kind == .Uint && lit_i >= 0 {
+				v, lv := num.bits, u64(lit_i)
+				#partial switch cmp.op {
+				case .Lt: return v < lv, false, .None, true
+				case .Le: return v <= lv, false, .None, true
+				case .Gt: return v > lv, false, .None, true
+				case .Ge: return v >= lv, false, .None, true
+				}
+			}
+		}
+	}
+	return false, false, .None, false
+}
+
+@(private = "file")
+eval_simple_compare :: proc(
+	h: ^query.Heap,
+	doc: ^tape.Document,
+	cmp: query.Simple_Compare,
+) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
+	h.tainted = false
+	query.clear_error(h)
+
+	cur, st := query.document_value(h, doc^, owned = false)
+	if st != .Ok {
+		return false, false, .Failed
+	}
+	defer query.release(h, cur)
+	if h.tainted {
+		return false, false, .Tainted
+	}
+
+	for step in cmp.path {
+		tt := query.type_of(cur)
+		if tt == .Null || tt == .Absent {
+			query.release(h, cur)
+			cur = query.NULL
+			break
+		}
+		next: query.Value
+		nst: query.Status
+		switch s in step {
+		case tape.Name:
+			if tt != .Object {
+				return false, true, .None
+			}
+			next, nst = query.member(h, cur, string(s))
+		case tape.Index:
+			if tt != .Array {
+				return false, true, .None
+			}
+			next, nst = query.element(h, cur, int(s))
+		case tape.All, tape.Slice, tape.Descend:
+			return false, true, .None
+		}
+		query.release(h, cur)
+		cur = next
+		if h.tainted {
+			return false, false, .Tainted
+		}
+		if nst != .Ok {
+			query.clear_error(h)
+			return false, true, .None
+		}
+		if cur.kind == .Absent {
+			query.release(h, cur)
+			cur = query.NULL
+			break
+		}
+	}
+
+	switch cmp.op {
+	case .Eq, .Ne:
+		eq, est := query.equal(h, cur, cmp.literal)
+		if h.tainted {
+			return false, false, .Tainted
+		}
+		if est != .Ok {
+			query.clear_error(h)
+			return false, false, .Failed
+		}
+		return eq if cmp.op == .Eq else !eq, false, .None
+	case .Lt, .Le, .Gt, .Ge:
+		c, cst := query.compare(h, cur, cmp.literal, query.JSON_ORDER)
+		if h.tainted {
+			return false, false, .Tainted
+		}
+		if cst != .Ok {
+			query.clear_error(h)
+			return false, false, .Failed
+		}
+		#partial switch cmp.op {
+		case .Lt: return c < 0, false, .None
+		case .Le: return c <= 0, false, .None
+		case .Gt: return c > 0, false, .None
+		case .Ge: return c >= 0, false, .None
+		}
+	case .None:
+	}
+	return false, false, .Unsupported
+}

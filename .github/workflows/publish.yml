@@ -28,6 +28,7 @@ jobs:
           venv/bin/pip install -q wheels/*-manylinux_*_x86_64.whl
           [ "$(venv/bin/stury --version)" = "stury-${TAG#v}" ]
           [ "$(echo '{"a":2}' | venv/bin/stury .a)" = 2 ]
+          [ "$(echo '{"a":2}' | venv/bin/stury --jsonpath '$.a')" = 2 ]
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels

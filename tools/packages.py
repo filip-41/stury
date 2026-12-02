@@ -17,14 +17,25 @@ import tarfile
 import zipfile
 
 REPOSITORY = "filip-41/stury"
-SUMMARY = "A query engine and a lossless editing tool for jq filters across eleven formats"
-# Homebrew refuses a description that opens on an article.
-DESC = "Query engine and lossless editing tool for jq filters across eleven formats"
+SUMMARY = (
+    "A fast multi-format query, conversion, schema, and lossless editing engine "
+    "(jq + JSONPath across 12+ formats including JSON, YAML, TOML, XML, HTML, CSV, CBOR, and MessagePack)"
+)
+# Homebrew refuses a description that opens on an article or exceeds 80 characters.
+DESC = "Query, schema, and lossless edit tool for 12+ formats (jq + JSONPath)"
 ARCHIVE = re.compile(r"stury-(\d+\.\d+\.\d+)-(darwin|linux|windows)-(amd64|arm64)\.(tar\.gz|zip)")
 MACHINE = {"amd64": "x86_64", "arm64": "aarch64"}
 MACOS_ARCH = {"amd64": "x86_64", "arm64": "arm64"}
 # The release Homebrew names each macOS major by, for `depends_on macos:`.
-MACOS_NAMES = {11: "big_sur", 12: "monterey", 13: "ventura", 14: "sonoma", 15: "sequoia", 26: "tahoe"}
+# Apple moved from macOS 15 (sequoia) to year-based numbering at 26 (tahoe).
+MACOS_NAMES = {
+    11: "big_sur",
+    12: "monterey",
+    13: "ventura",
+    14: "sonoma",
+    15: "sequoia",
+    26: "tahoe",
+}
 LC_BUILD_VERSION = 0x32
 # Every entry of a wheel takes one time, so the same archive writes the same wheel.
 EPOCH = (1980, 1, 1, 0, 0, 0)
@@ -78,7 +89,7 @@ def archives(dist):
 
 
 def macos_floor(binary):
-    """The macOS major a Mach-O binary's LC_BUILD_VERSION names as its least."""
+    """The macOS major and minor a Mach-O binary's LC_BUILD_VERSION names as its least."""
     magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", binary)
     if magic != 0xFEEDFACF:
         raise ValueError("not a 64-bit little-endian Mach-O binary")
@@ -90,6 +101,17 @@ def macos_floor(binary):
             return minos >> 16, (minos >> 8) & 0xFF
         at += size
     raise ValueError("the binary names no LC_BUILD_VERSION")
+
+
+def macos_formula_name(major):
+    """Maps a Mach-O macOS major version to its Homebrew `depends_on macos:` symbol name."""
+    name = MACOS_NAMES.get(major)
+    if name is not None:
+        return name
+    if major in (27, 28):
+        # Fall back to the newest assigned Homebrew symbol until Homebrew names macOS 27/28.
+        return MACOS_NAMES[26]
+    raise SystemExit(f"no Homebrew name for macOS {major}; add it to MACOS_NAMES in tools/packages.py")
 
 
 def glibc_floor(binary):
@@ -118,7 +140,11 @@ def description(readme, version):
     raw = f"https://raw.githubusercontent.com/{REPOSITORY}/v{version}/"
     blob = f"https://github.com/{REPOSITORY}/blob/v{version}/"
     text = re.sub(r"(!\[[^\]]*\]\()(?!https?:)([^)\s]+)\)", lambda m: f"{m.group(1)}{raw}{m.group(2)})", readme)
-    return re.sub(r"(?<!!)(\[[^\]]*\]\()(?!https?:|#|mailto:)([^)\s]+)\)", lambda m: f"{m.group(1)}{blob}{m.group(2)})", text)
+    return re.sub(
+        r"(?<!!)(\[[^\]]*\]\()(?!https?:|#|mailto:)([^)\s]+)\)",
+        lambda m: f"{m.group(1)}{blob}{m.group(2)})",
+        text,
+    )
 
 
 def metadata(a):
@@ -174,9 +200,7 @@ def formula(found):
     if missing:
         raise SystemExit(f"the formula needs the archives of {', '.join(missing)}")
     floors = {macos_floor(by["darwin", c].files["stury"])[0] for c in ("arm64", "amd64")}
-    floor = MACOS_NAMES.get(max(floors))
-    if floor is None:
-        raise SystemExit(f"no Homebrew name for macOS {max(floors)}")
+    floor = macos_formula_name(max(floors))
 
     def source(o, c, indent):
         a = by[o, c]
@@ -210,6 +234,7 @@ def formula(found):
         "  test do\n"
         '    assert_equal "stury-#{version}", shell_output("#{bin}/stury --version").strip\n'
         '    assert_equal "2", pipe_output("#{bin}/stury .a", \'{"a":2}\').strip\n'
+        '    assert_equal "2", pipe_output("#{bin}/stury --jsonpath \'$.a\'", \'{"a":2}\').strip\n'
         "  end\n"
         "end\n"
     )

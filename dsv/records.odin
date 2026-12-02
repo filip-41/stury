@@ -1,513 +1,618 @@
 package dsv
 
 import "base:intrinsics"
-import core "../core"
+import "base:runtime"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
-// Counts the cells and records that a block's separators end, for `validate`. The delimiters between two LFs are
-// counted with `count_ones`, so the work is per record, not per cell. `done` is true when a width fault ends the walk
-// or a record batch fills, with `r` set.
-@(private)
-read_cells :: #force_inline proc "contextless" ($COMMENTS: bool, w: ^Pass($S, $H), base: [^]u8, pos: int, seps, lfs, clfs, ill: u64, ill_back: int, lax_on: bool) -> (r: u64, done: bool) {
-	rec_lo, cells, width := w.rec_lo, w.cells, w.width
-	// On a batch, `ill_carry` is whether the line open at the block's start holds an ill-formed sequence, as `carry`
-	// is for a cell's backslash. `lax_on` is whether `.Invalid_Utf8` is tolerated.
-	when H == Batch {
-		ill_carry := lax_on && (w.open_ill || ill_back >= rec_lo)
-		clean := !lax_on || ill == 0 && !ill_carry
-	}
-	seps, m := seps, lfs
-	for m != 0 {
-		k := u64(intrinsics.count_trailing_zeros(m))
-		m &= m - 1
-		before := u64(1) << k - 1
-		cells += int(intrinsics.count_ones(seps & before))
-		seps &= ~before
-		seps &= seps - 1
-		at := pos + int(k)
-		// An empty line, a line holding only a CR, and a comment line are no records, they set no width and do not
-		// break one.
-		comment := false
-		when COMMENTS {
-			comment = clfs & (u64(1) << k) != 0
-		}
-		if !comment && at != rec_lo && !(at == rec_lo + 1 && base[rec_lo] == '\r') {
-			when H == Batch {
-				header := width == 0 && !w.no_header
-			}
-			if fault, wide := record_width(w, cells + 1, &width); fault {
-				w.rec_lo, w.cells, w.width = rec_lo, cells, width
-				return core.fault_at(u64(rec_lo), .Bad_Width, u8(Detail.Too_Many if wide else Detail.Too_Few)), true
-			}
-			when H == Batch {
-				// A record batch stops past the row that fills it, with the width the next frame checks rows against.
-				if frame_row(w.h, rec_lo, at - int(base[at - 1] == '\r'), header, width, !clean && span_esc(ill, pos, rec_lo, at, ill_carry)) {
-					return stopped(u64(at), 1), true
-				}
-			}
-		}
-		rec_lo, cells = at + 1, 0
-	}
-	w.rec_lo, w.cells, w.width = rec_lo, cells + int(intrinsics.count_ones(seps)), width
-	when H == Batch {
-		w.open_ill = !clean && span_esc(ill, pos, rec_lo, pos + 64, ill_carry)
-		// The open cell starts past the block's last separator, for the cell width check of a long text.
-		if seps != 0 {
-			w.field_lo = pos + 64 - int(intrinsics.count_leading_zeros(seps))
-		} else if lfs != 0 {
-			w.field_lo = rec_lo
-		}
-	}
-	return 0, false
+// Each record past the header is framed to its line end outside a quoted cell, since a quoted cell may hold a line end.
+// A record reads as an object of cells keyed by the header, or under `no_header` as an array of cells, checked against
+// the header's width or the first record's. A record that faults ends at its line end, and the records go on at the
+// next.
+
+// The records of a text of a delimited spec, which `records_open` makes and each call of `records_validate`,
+// `records_find` or `records_scan` reads in batches, as `tape.Records` says.
+Records :: struct {
+	using records: tape.Records,
+	spec:          Spec,
+	p:             Pass_Options,
+	width:         int, // the cells every record has, 0 until the first record of a text with no header
+	count:         int, // the header's cells, kept in `keys` when they fit
+	refuse:        bool, // the records were opened under `.Refuse`, which their header judges and their reads take as `.Default`
+	fold:          bool, // the pass finds each record's end as it reads it, which a CSV text with no pieces, comments, tolerances or step budget allows
+	clip:          u64, // the end of a record a fold's walk read past, an unclosed quote having moved it to its line, which the record's walk alone ends at
+	comment_lo:    int, // 1-based byte offset of skipped comment lines before the current record, 0 for none
+	skip_lo:       int, // 1-based byte offset of comment lines skipped across windows before the next record
+	held:          []tape.Token, // the header's keys the batch being read gives each record's cells
+	keys:          [FRAME_KEYS]tape.Token,
+	// What the header's keys index: the text, or in a text in pieces a copy of the header's bytes, from `head_lo`.
+	head:          []u8,
+	head_lo:       u64,
+	// In a text in pieces, where the framing stopped at the last window's end: `open` once the record at `pos` has
+	// begun, with what `scan` has read of it so far, and `started` once the text's opening is read.
+	frame:         Frame_At,
+	scan:          Record_Scan,
+	open:          bool,
+	started:       bool,
+	// In a text in pieces, the run of records stopped at the last window's end with its pass in `Piece.memo`.
+	carried:       bool,
 }
 
-// Sets `width` from the first record. A later record of `cells` cells that differs from `width` faults unless `.Ragged`
-// is tolerated, and `fault` is then true. `wide` is true when `cells` is above `width`, whose fault is at the delimiter
-// past the width.
-@(private)
-record_width :: #force_inline proc "contextless" (w: ^Pass($S, $H), cells: int, width: ^int) -> (fault: bool, wide: bool) {
-	if width^ == 0 {
-		width^ = cells
-		return
+// Opens the records of `src`, a text of `spec`, each record read under `opts`. Only `.Lines` frames a delimited text,
+// a record per line outside a quoted cell, so a `path` is refused, as a table's rows are its only container of
+// records. The budget's limits hold for each record. A refused option, or a header that faults, ends the records
+// before any is read. A text in pieces opens with its first window, as `tape.Records` says,
+// and its header is read once a window holds its line: at open, as for a whole text, when the first window does.
+records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
+	if spec > max(Spec) {
+		panic("dsv: spec out of range")
 	}
-	if cells != width^ && .Ragged not_in w.tolerate {
-		return true, cells > width^
+	r.src, r.framing, r.spec, r.opts = src, framing, spec, opts
+	if r.opts.dups == .Refuse {
+		r.refuse, r.opts.dups = true, .Default
+	}
+	err: tape.Error
+	switch spec {
+	case .Csv:   err = records_start(&r, .Csv)
+	case .Tsv:   err = records_start(&r, .Tsv)
+	case .Plain: err = records_start(&r, .Plain)
+	}
+	if err == nil && framing != .Lines {
+		err = tape.Bad_Option{"framing"}
+	}
+	if err == nil {
+		err = tape.records_path_refused(&FORMATS[spec], framing, path, opts)
+	}
+	if err != nil {
+		r.err, r.at = err, .Done
 	}
 	return
 }
 
-// Emits a column's header cell as the `Key` token its cell names it by, and returns the hook's action with the span of
-// the record's cell from `field_lo` to `hi`, which the key names and a `Stop` at the key reports. A `Stop` ends the walk. With `$PAST` a cell may lie past the header's last, which only `.Ragged` reads, and is
-// named by `column_key`. Without it the caller has proven the cell below the header's width.
+// Reads the options and the header of `r`, and places it at its first record.
 @(private)
-put_key :: #force_inline proc "contextless" ($PAST: bool, h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, keys: []core.Token, cells: int, field_lo, hi: int) -> (a: core.Action, lo: u64, n: u32) {
-	k := column_key(keys, cells) when PAST else key_at(keys, cells)
-	// A `Key` is always a `Plain` of role `Key`. Both are passed as constants, so a hook that tells tokens apart by
-	// kind or role folds its whole call away for a header cell.
-	return emit(h, on, hs, k.lo, k.n, .Plain, .Key, k.spelling), u64(field_lo), u32(hi - field_lo)
-}
-
-// Emits a cell as a `Plain` value token with its spelling, and returns the action with the token's span.
-@(private)
-put_value :: #force_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, base: [^]u8, field_lo, hi: int, esc, lax: bool, $S: Spec) -> (a: core.Action, lo: u64, n: u32) {
-	return emit(h, on, hs, u64(field_lo), u32(hi - field_lo), .Plain, .Value, spelling(base, field_lo, hi, esc, lax, S)), u64(field_lo), u32(hi - field_lo)
-}
-
-// Stores the header cell from `field_lo` to `hi` at `keys[cells]` as a `Plain` token of role `Key`, when `cells` is
-// below `len(keys)`. A buffer sized from `header_cells` holds every header cell.
-@(private)
-put_header_key :: #force_inline proc "contextless" (keys: []core.Token, cells: int, base: [^]u8, field_lo, hi: int, esc, lax: bool, $S: Spec) {
-	if cells < len(keys) {
-		keys[cells] = {u64(field_lo), u32(hi - field_lo), .Plain, .Key, spelling(base, field_lo, hi, esc, lax, S)}
+records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
+	r.p = pass_options(S, r.opts) or_return
+	if r.opts.pieces != nil {
+		r.src = tape.piece_src(r.src, r.opts.pieces.from)
+		return records_header_window(r, S)
 	}
-}
-
-// A cell's `Token.spelling`. Bit 0 (`SPELLING_DECODE`) says the reader passes the cell to `cell_text`, bit 1
-// (`SPELLING_QUOTED`) that it is a quoted CSV cell. A quoted cell's first byte is a quote, and an unquoted cell's never
-// is, since a quote at a cell's first byte opens a quoted field and one anywhere else is refused or, under
-// `.Bare_Quote`, a cell byte. Every quoted CSV cell sets both bits, and `cell_text` and `spelling_key_equals` cut
-// it to its inner span without decoding when `plain_quoted` holds, which is when the span holds no `""` and is
-// well-formed UTF-8. A TSV cell sets bit 0 when its span holds a backslash, which the pass's block mask answers. On a
-// walk for `Cells` the mask holds a quoted cell's `""`, and `esc` sets `SPELLING_DOUBLED`. `lax` says the span holds
-// an ill-formed sequence `.Invalid_Utf8` tolerated, which sets bits 0 and 2 (`SPELLING_LAX`), since its decode may
-// grow past its span. The pass's mask of the block's ill-formed leads answers it.
-@(private)
-spelling :: #force_inline proc "contextless" (base: [^]u8, field_lo, hi: int, esc, lax: bool, $S: Spec) -> u16 {
-	when S == .Csv {
-		plain := core.SPELLING_DECODE | core.SPELLING_LAX if lax else 0
-		if hi == field_lo {
-			return plain
+	r.head = r.src
+	r.fold = S == .Csv && r.p.comment == 0 && r.p.tolerate == {} && r.opts.budget.steps == 0
+	r.pos = text_start(r.src, 0)
+	if r.p.no_header {
+		return nil
+	}
+	r.count = header_cells(r.src, S, r.p.delim, r.p.comment)
+	if r.count == 0 {
+		if r.p.comment != 0 && !skipped_judged(r, int(r.pos), false, len(r.src)) {
+			return r.err
 		}
-		// With no branch on the first byte, since a text's quoted cells fall in no pattern.
-		quoted := -u16(base[field_lo] == '"')
-		return plain | quoted & (core.SPELLING_DECODE | core.SPELLING_QUOTED | (SPELLING_DOUBLED if esc else 0))
-	} else {
-		return core.text_spelling(esc, lax)
+		r.at = .Done
+		return nil
 	}
+	ctx := context
+	keys := header_keys(r.count, r.keys[:], context.allocator, &ctx) or_return
+	defer if len(keys) > FRAME_KEYS {
+		delete(keys)
+	}
+	err: tape.Error
+	r.pos, r.width, err = read_header(r.src, S, r.p, keys)
+	if err == nil && r.refuse {
+		err = repeat_fault(r.src, S, keys, context.allocator)
+	}
+	return err
 }
 
-// The bits of a block mask for the byte offsets `[lo, hi)`, with `lo` and `hi` from 0 to 64. Returns 0 when `lo >= hi`.
-@(private)
-bits_between :: #force_inline proc "contextless" (lo, hi: int) -> u64 {
-	if lo >= hi {
-		return 0
+@(private, cold)
+records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
+	p := r.opts.pieces
+	more := !p.last
+	if more && len(r.src) < 3 {
+		return nil
 	}
-	all := ~u64(0)
-	hi_bits: u64
-	if hi < 64 {
-		hi_bits = all << u64(hi)
+	if !r.started {
+		r.frame.i, r.started = int(text_start(r.src, 0)), true
+		r.pos = u64(r.frame.i)
 	}
-	return (all << u64(lo)) & ~hi_bits
+	if r.p.no_header {
+		r.at = .Open
+		return nil
+	}
+	lo, _, ok := frame_window(r, S, more, false)
+	if !ok {
+		return nil
+	}
+	r.at = .Open
+	hi := min(r.scan.line_end + 1, len(r.src))
+	r.count, r.width = r.scan.cells, r.scan.cells
+	s, lists := piece_open_state(p) or_return
+	keys := r.keys[:min(r.count, FRAME_KEYS)]
+	if r.count > FRAME_KEYS {
+		resize(&s.keys, r.count) or_return
+		keys = s.keys[:]
+	}
+	err := walk_header(r.src[:hi], S, r.p, keys)
+	append(&s.head, ..r.src[lo:hi]) or_return
+	r.head, r.head_lo = tape.piece_src(s.head[:], lo), lo
+	if err == nil && r.refuse {
+		err = repeat_fault(r.head, S, keys, lists)
+	}
+	return err
 }
 
-// Whether the cell from `field_lo` to `hi` holds a backslash, read from the block's mask `bs`. `carry` covers the part
-// of a cell that opened in an earlier block. With `bs` 0 the answer is `carry` for a cell that opened before `pos`.
-@(private)
-span_esc :: #force_inline proc "contextless" (bs: u64, pos, field_lo, hi: int, carry: bool) -> bool {
-	if bs == 0 {
-		return carry && field_lo < pos
+@(private, cold)
+frame_window :: proc(r: ^Records, $S: Spec, more: bool, $CLIP: bool) -> (lo, cut: u64, ok: bool) {
+	f := &r.frame
+	n := len(r.src)
+	if !r.open {
+		from := f.i
+		found := record_start_on(r.src, f, r.p.comment, true) if more else record_start_on(r.src, f, r.p.comment, false)
+		if r.p.comment != 0 && !skipped_judged(r, from - f.pending, more) {
+			return
+		}
+		when CLIP {
+			if r.p.comment != 0 && r.skip_lo == 0 && (f.i > from || f.comment) {
+				r.skip_lo = from + 1
+			}
+		}
+		r.pos = u64(f.i - f.pending)
+		if !found {
+			if !more {
+				r.skip_lo = 0
+				r.at = .Done
+			}
+			return
+		}
+		r.open, r.scan, f.quoted, f.first = true, {cells = 1, wide_at = -1}, false, true
 	}
-	lo := field_lo - pos
-	if lo < 0 {
-		return carry || bs & bits_between(0, hi - pos) != 0
+	ended := scan_record_on(r.src, int(r.pos), 0, S, r.p.delim, &r.scan, f, true, CLIP) if more else scan_record_on(r.src, int(r.pos), 0, S, r.p.delim, &r.scan, f, false, CLIP)
+	if !ended {
+		return
 	}
-	return bs & bits_between(lo, hi - pos) != 0
+	lo = r.pos
+	f.i = min(r.scan.line_end + 1, n)
+	r.open, r.pos = false, u64(f.i)
+	when CLIP {
+		r.comment_lo, r.skip_lo = r.skip_lo, 0
+	}
+	return lo, u64(r.scan.line_end_lo), true
 }
 
-// `keys[i]` with no bounds check, for a caller that has proven `i < len(keys)`.
+// A hook that stops at the first token past the text's opening, once the walk has read the header's keys.
 @(private)
-key_at :: #force_inline proc "contextless" (keys: []core.Token, i: int) -> core.Token #no_bounds_check {
-	return keys[i]
+Header_Stop :: struct {
+	seen:     bool,
+	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-// Emits a cell's column key (unless `no_header`) and then the cell's value. Used for the last cell of a record, whose
-// key index is the record's cell count.
 @(private)
-put_cell :: #force_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, base: [^]u8, keys: []core.Token, no_header: bool, cells: int, field_lo, hi: int, esc, lax: bool, $S: Spec) -> (a: core.Action, lo: u64, n: u32) {
-	if !no_header {
-		// A key the hook passed over takes its cell's value with it.
-		if k, klo, kn := put_key(true, h, on, hs, keys, cells, field_lo, hi); k == .Skip || k == .Stop {
-			return k, klo, kn
+header_stop :: proc "contextless" (h: ^Header_Stop, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	if h.seen {
+		return s, .Stop
+	}
+	h.seen = true
+	return s, .Next
+}
+
+// Reads the header of `src` into `keys`, which hold its cells, and returns the byte past it, where the first record may
+// start, and its width, or the fault in it.
+@(private)
+read_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) -> (hi: u64, width: int, err: tape.Error) {
+	at := record_start(src, int(text_start(src, 0)), p.comment)
+	s := scan_record(src, at, 0, S, p.delim)
+	hi = u64(min(s.line_end + 1, len(src)))
+	return hi, s.cells, walk_header(src[:hi], S, p, keys)
+}
+
+// Walks `src`, a text up to its header's end, for the header's keys into `keys`, which hold its cells, and returns the
+// fault in it.
+@(private)
+walk_header :: proc(src: []u8, $S: Spec, p: Pass_Options, keys: []tape.Token) -> tape.Error {
+	h: Header_Stop
+	regs: hook.Regs
+	head := Head{keys = keys}
+	ctx := context
+	// The depth budget is judged by the records' walks, not by the header's.
+	hp := p
+	hp.limit = max(u64)
+	_, err, _ := walk_text(src, S, false, hp, &h, &regs, context.allocator, &ctx, header_stop, &head)
+	return err
+}
+
+// Holds the header's keys for a batch of `r` in `held`: its own, or for a header past `FRAME_KEYS` cells a block of
+// `allocator` read again from the text, which `records_release` frees, or the keys of the text's pieces, which it does
+// not. In pieces it first reads the header from the first window. False, with the records ended, when the block is
+// refused or the header is. A path read refuses the policies a build alone takes before any header fault, which a text
+// in pieces may not have read yet.
+@(private)
+records_hold :: proc(r: ^Records, $S: Spec, allocator: runtime.Allocator, path_read := false) -> bool {
+	fail :: proc(r: ^Records, err: tape.Error) -> bool {
+		r.err, r.at = err, .Done
+		tape.records_window_end(r)
+		return false
+	}
+	if path_read && !tape.path_dups(nil, r.opts) {
+		return fail(r, tape.Bad_Option{"dups"})
+	}
+	if r.err != nil {
+		return fail(r, r.err)
+	}
+	if r.at == .Start && r.opts.pieces != nil {
+		if err := records_header_window(r, S); err != nil {
+			return fail(r, err)
 		}
 	}
-	return put_value(h, on, hs, base, field_lo, hi, esc, lax, S)
-}
-
-// Opens a record at `rec_lo`, with the `Array` or `Object` its hook tests, and reads the hook's action. Returns true when
-// the hook stopped the walk, and sets `muted` when it passed the record over.
-@(private)
-open_record :: #force_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, rec_lo: u64, no_header: bool, muted: ^bool) -> bool {
-	switch emit(h, on, hs, rec_lo, 0, no_header ? .Array : .Object, .Value, 0) {
-	case .Next, .Keep:
-	case .Skip:
-		muted^ = true
-	case .Stop:
+	if p := r.opts.pieces; p != nil && r.count > FRAME_KEYS {
+		r.held = (^Piece)(p.state).keys[:]
 		return true
 	}
+	ctx := context
+	keys, err := header_keys(r.count, r.keys[:], allocator, &ctx)
+	if err == nil && len(keys) > FRAME_KEYS {
+		if _, _, err = read_header(r.head, S, r.p, keys); err != nil {
+			delete(keys, allocator)
+		}
+	}
+	if err != nil {
+		return fail(r, err)
+	}
+	r.held = keys
+	return true
+}
+
+@(private)
+records_release :: proc(r: ^Records, allocator: runtime.Allocator) {
+	if r.count > FRAME_KEYS && r.opts.pieces == nil {
+		delete(r.held, allocator)
+	}
+	r.held = nil
+}
+
+// Reads the next records of `r`, judges each and keeps in `out` those that do not read. Returns how many it filled.
+// Fewer than `len(out)` means the records have ended, and `err` says why, nil at the text's end.
+@(require_results)
+records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
+	switch r.spec {
+	case .Csv:   return records_validate_as(r, out, .Csv, allocator)
+	case .Tsv:   return records_validate_as(r, out, .Tsv, allocator)
+	case .Plain: return records_validate_as(r, out, .Plain, allocator)
+	}
+	return 0
+}
+
+// Reads the next records of `r` into `out`, and for each the first value `path` reaches in it into the same place of
+// `answers`. Returns how many it filled, as `records_validate` does.
+@(require_results)
+records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+	switch r.spec {
+	case .Csv:   return records_find_as(r, path, out, answers, .Csv, read, allocator)
+	case .Tsv:   return records_find_as(r, path, out, answers, .Tsv, read, allocator)
+	case .Plain: return records_find_as(r, path, out, answers, .Plain, read, allocator)
+	}
+	return 0
+}
+
+// Reads the next records of `r` into `out`, and for each the document of its nodes the paths of `demand` reach into the
+// same place of `docs`. Returns how many it filled, as `records_validate` does. The documents are in the records'
+// block, valid until the next call or `tape.destroy_records`, as `tape.Record_Block` says.
+@(require_results)
+records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+	switch r.spec {
+	case .Csv:   return records_scan_as(r, demand, out, docs, .Csv, read, allocator)
+	case .Tsv:   return records_scan_as(r, demand, out, docs, .Tsv, read, allocator)
+	case .Plain: return records_scan_as(r, demand, out, docs, .Plain, read, allocator)
+	}
+	return 0
+}
+
+// The line ends a run of records keeps, more than the records of the two blocks a fault is found past its byte within.
+@(private)
+RUN_ENDS :: 256
+
+// The records a validate's walk of a run of them has read, `n` of them, and the line ends of the last `RUN_ENDS`, that
+// of record `k` at `ends[k % RUN_ENDS]`, so that those a fault found late in the pass are judged again alone.
+@(private)
+Record_Run :: struct {
+	ends:     ^[RUN_ENDS]u64,
+	n:        int,
+	protocol: hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
+}
+
+// Keeps the line end `at` of the record of the text at `base` from `lo`, as the run goes on to its fault or its end.
+// A line holding only a CR is no record, so the byte before a record's line end is its own, which a CR of its CR LF is.
+@(private)
+record_run_add :: #force_inline proc "contextless" (h: ^Record_Run, base: [^]u8, lo, at: int) #no_bounds_check {
+	_ = lo
+	h.ends[h.n & (RUN_ENDS - 1)] = u64(at - int(base[at - 1] == '\r'))
+	h.n += 1
+}
+
+// The first byte past the latest record of the run `h` over `src` that ended before the fault of `r`, else `lo`, the
+// run's start. The fault's place is found again from there, so no record before it is read twice.
+@(private)
+record_run_from :: proc "contextless" (h: ^Record_Run, src: []u8, lo: u64, r: hook.Walk_Result) -> u64 #no_bounds_check {
+	if u8(r) == 0 || u8(r) >= hook.WALK_MORE {
+		return lo
+	}
+	at := u64(r) >> 16
+	for k := h.n; k > 0 && h.n - k < RUN_ENDS; k -= 1 {
+		// A record's end is its line's LF or the CR before it, which the text holds.
+		if end := h.ends[(k - 1) & (RUN_ENDS - 1)]; end < at {
+			return end + 1 + u64(src[end] == '\r')
+		}
+	}
+	return lo
+}
+
+@(private)
+record_run_hook :: proc "contextless" (h: ^Record_Run, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	return s, .Next
+}
+
+// Judges the next records of `r` in one walk that keeps each record's span, into `out`, and returns how many. The walk
+// stops once it holds `len(out)`, and the records end with the text. A walk that faults keeps the records before the
+// one it faulted in, which the caller judges alone, so that its fault and its end are the ones a record's own walk
+// gives. A record holds one container, so no step budget stops its walk, and a walk that counts cells judges no header
+// and infers no kind, so it runs the instance of the default options for those. In a text in pieces `window_end` says
+// the walk read the window to its end: its pass is kept in the read's state, and the next window's walk reads on from
+// the block it stopped before, so no byte is read twice.
+@(private)
+records_run :: proc(r: ^Records, $S: Spec) -> (window_end: bool) {
+	// The line ends are read only where the run wrote them, so they are left unset, which an array local is.
+	ends: [RUN_ENDS]u64 = ---
+	h := Record_Run{ends = &ends}
+	p := r.p
+	p.limit += 1
+	p.no_header, p.infer = false, false
+	regs: hook.Regs
+	pieces := r.opts.pieces
+	if pieces == nil {
+		w: Pass(S, Record_Run, false, {})
+		records_run_start(&w, r, &h)
+		res := run(&w, r.src, r.pos, p, &regs, record_run_hook)
+		records_ran(r, &w, &h, res)
+		return false
+	}
+	W :: Pass(S, Record_Run, true, {})
+	s, lists, err := piece_open_state(pieces)
+	if err == nil && s.memo == nil {
+		_, err = piece_memo_alloc(s, W, lists)
+	}
+	if err != nil {
+		r.err, r.at = err, .Done
+		return false
+	}
+	w := (^W)(s.memo)
+	if !r.carried {
+		w^ = {}
+		records_run_start(w, r, (^Record_Run)(nil))
+		w.piece[0] = s
+	}
+	w.n, w.h, w.keys = len(r.src), &h, r.held
+	defer w.h = nil
+	s.started, s.more = r.carried, !pieces.last
+	res := run(w, r.src, r.pos, p, &regs, record_run_hook)
+	records_ran(r, w, &h, res)
+	r.carried = u8(res) == hook.WALK_MORE
+	if r.carried {
+		// The record the window's end cut is framed from its first byte if the next window finds it faults.
+		r.pos = u64(w.rec_lo)
+	}
+	r.frame = {i = int(r.pos)}
+	return r.carried
+}
+
+// Starts the pass `w` of the run of records of `r` at `pos`, inside the root array of a text of records.
+@(private)
+records_run_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), r: ^Records, h: ^H) {
+	pass_start(w, len(r.src), h, r.p, 0)
+	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
+}
+
+// Takes the `n` records the run's pass `w` kept in `out`, which ended with `res`, as `records_run` says, and returns
+// how many the run read.
+@(private)
+records_ran :: proc(r: ^Records, w: ^Pass($S, $H, $LAX, $C), h: ^Record_Run, res: hook.Walk_Result) #no_bounds_check {
+	n, kept := h.n, h.n
+	if u8(res) != 0 && u8(res) < hook.WALK_MORE {
+		// A record whose line end may be at or past the fault is left to the record's own walk. The pass finds a
+		// fault at most two blocks past its byte, which hold fewer than `RUN_ENDS` records.
+		fault := u64(res) >> 16
+		for n > 0 && kept - n < RUN_ENDS && h.ends[(n - 1) & (RUN_ENDS - 1)] + 1 >= fault {
+			n -= 1
+		}
+	}
+	r.index += u64(n)
+	if n > 0 {
+		// Past the last record's LF, which follows its CR when it has one.
+		end := h.ends[(n - 1) & (RUN_ENDS - 1)]
+		r.pos = end + 1 + u64(r.src[end] == '\r')
+	}
+	if u8(res) == 0 {
+		// The text's last record, which no LF ends, unless its last line is a comment line.
+		if w.rec_lo < len(r.src) && w.in_comment == 0 {
+			r.index += 1
+			n += 1
+		}
+		r.pos, r.at = u64(len(r.src)), .Done
+	}
+	if r.width == 0 && n > 0 {
+		r.width = w.width
+	}
+}
+
+// Sets the pieces of the records `r` of a text in pieces for the next window once a batch ends, as
+// `tape.records_window_end` does, keeping from the record the window's end cut and the bytes before the block the
+// run's pass reads next, where a UTF-8 sequence that runs into it may begin.
+@(private)
+records_run_window_end :: proc "contextless" (r: ^Records) {
+	tape.records_window_end(r)
+	if p := r.opts.pieces; p != nil && r.carried {
+		pos := (^Piece)(p.state).pos
+		p.keep = min(p.keep, pos - min(pos, 3))
+	}
+}
+
+// The next record's first byte and its end, its line end less a CR, past which the walk does not read. False once the
+// records have ended.
+@(private)
+record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
+	if r.at == .Done {
+		return
+	}
+	if p := r.opts.pieces; p != nil {
+		if r.at == .Start {
+			return
+		}
+		return frame_window(r, S, !p.last, true)
+	}
+	prev := int(r.pos)
+	lo = u64(record_start(r.src, prev, r.p.comment))
+	if lo != r.pos && r.p.comment != 0 {
+		if !skipped_judged(r, prev, false, int(lo)) {
+			return
+		}
+		r.comment_lo = prev + 1
+	} else {
+		r.comment_lo = 0
+	}
+	if lo >= u64(len(r.src)) {
+		r.at = .Done
+		return
+	}
+	if r.fold {
+		// The walk reads the record to its end and places `pos` there.
+		return lo, u64(len(r.src)), true
+	}
+	end, end_lo := frame_line(r.src, int(lo), S, r.p.delim)
+	r.pos = u64(min(end + 1, len(r.src)))
+	return lo, u64(end_lo), true
+}
+
+// Places `pos` past the record from `lo` that its walk's result `res` ended, and returns the record's end, its line end
+// less a CR. A walk that read to the line end says where it is. A walk that faulted or stopped did not, and its
+// record's line end is found as the record is framed.
+@(private)
+record_closed :: #force_inline proc(r: ^Records, $S: Spec, res: hook.Walk_Result, lo: u64) -> u64 {
+	n := len(r.src)
+	if u8(res) == 0 {
+		end := int(u64(res) >> 16)
+		r.pos = u64(end)
+		if end == 0 || r.src[end - 1] != '\n' {
+			return u64(end)
+		}
+		if end - 1 > int(lo) && r.src[end - 2] == '\r' {
+			return u64(end - 2)
+		}
+		return u64(end - 1)
+	}
+	line_end, line_end_lo := frame_line(r.src, int(lo), S, r.p.delim)
+	r.pos = u64(min(line_end + 1, n))
+	return u64(line_end_lo)
+}
+
+// Judges the UTF-8 of the lines `record_frame` skipped from `from`, as a walk of the whole text judges a comment line's
+// bytes. False, with the records ended by the fault, when one is ill-formed. In a window whose text goes on, a sequence
+// the window cuts is judged by the next window, which holds its first bytes since `Frame_At.pending` counts them.
+@(private, cold)
+skipped_judged :: proc(r: ^Records, from: int, more: bool, to := -1) -> bool {
+	f := &r.frame
+	to := to if to >= 0 else f.i
+	f.pending = 0
+	at, k := first_ill_formed(raw_data(r.src), from, to, len(r.src))
+	switch {
+	case k == .None:
+		return true
+	case k == .Truncated && more && to == len(r.src):
+		f.pending = to - at
+		return true
+	case k == .Truncated:
+		at = len(r.src)
+	}
+	detail := Detail.Cut_Utf8 if k == .Truncated else .Invalid_Utf8
+	r.err, r.at = tape.Fault{at = u64(at), rules = &RULES, kind = .Truncated if k == .Truncated else .Bad_Char, detail = u8(detail)}, .Done
 	return false
 }
 
-// Drops the record that ended from the block's masks: its `d` delimiters, then the LF that ends it.
-@(private)
-drop_line :: #force_inline proc "contextless" (m, lf: ^u64, d: u64) {
-	m^ &= ~d
-	m^ &= m^ - 1
-	lf^ &= lf^ - 1
-}
-
-// The width fault of the record at `lo`, at the byte `scan_record` finds its first cell past `width`. A record that makes
-// no tokens keeps no position for the fault, so the scan reads its separators.
+// A record walk's fault `res` that ends in a cut UTF-8 sequence becomes an ill-formed one when the text goes on past
+// the record, as the walk of the whole text finds the sequence's lead out of place.
 @(private, cold)
-wide_fault :: #force_no_inline proc "contextless" (base: []u8, lo, width: int, $S: Spec, delim: u8) -> u64 {
-	return core.fault_at(u64(scan_record(base, lo, width, S, delim).fault_at), .Bad_Width, u8(Detail.Too_Many))
-}
-
-// Emits the cells of a record wider than `width` up to the one that ends at `width`'s delimiter, then returns the fault
-// at that delimiter. Such a record does not reach the returning caller. With `$KEYS` set the record is headed, so each
-// cell has a `Key` before it, else each cell is a `Plain` value. A caller with no header passes `keys` nil.
-@(private, cold)
-read_wide :: #force_no_inline proc "contextless" ($KEYS: bool, h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, base: [^]u8, keys: []core.Token, pos: int, d: u64, cells, field_lo, width: int, bs: u64, carry: bool, ill: u64, ill_carry: bool, $S: Spec) -> u64 {
-	// `last` is the delimiter that ends the cell numbered `width - 1`, the first cell past the width's delimiters.
-	last := d
-	for _ in 1 ..< width - cells {
-		last &= last - 1
+cut_sequence_judged :: #force_no_inline proc(r: ^Records, res: hook.Walk_Result, lo, cut: u64) -> hook.Walk_Result {
+	if Detail(u64(res) >> 8) == .Cut_Utf8 && cut < u64(len(r.src)) {
+		return fault_at(u64(sequence_lead(raw_data(r.src), int(lo), int(cut))), .Bad_Char, .Invalid_Utf8)
 	}
-	last &= -last
-	_, _, r, done := values_run(true, KEYS, false, h, on, hs, base, keys, pos, d & (last | (last - 1)), field_lo, cells, bs, carry, ill, ill_carry, S)
-	if done {
-		return r
-	}
-	return core.fault_at(u64(pos + int(intrinsics.count_trailing_zeros(last))), .Bad_Width, u8(Detail.Too_Many))
+	return res
 }
 
-// Emits a run of a headed record's cells under `.Ragged` once it reaches the header's width, each after its column's key.
-@(private, cold)
-read_ragged :: #force_no_inline proc "contextless" (h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, base: [^]u8, keys: []core.Token, pos: int, d: u64, field_lo, cells: int, bs: u64, carry: bool, ill: u64, ill_carry: bool, $S: Spec) -> (field_lo2, cells2: int, r: u64, done: bool) {
-	return values_run(true, true, true, h, on, hs, base, keys, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-}
-
-// The `Key` token of column `c`: its header cell, or past the header's last, which only `.Ragged` reads, a key named by
-// its 1-based position. That key holds no bytes: `n` is the position, which `cell_text` writes out, and `lo` the
-// header's first byte, so the span stays inside the text, which holds the header's line and the `c` delimiters before
-// the cell.
+// `record_walked` as a one-record pass when the records' `fold` holds, and as a pass of the record's own bytes when
+// `alone`.
 @(private)
-column_key :: #force_inline proc "contextless" (keys: []core.Token, c: int) -> core.Token {
-	if c < len(keys) {
-		return key_at(keys, c)
+record_walked_by :: #force_inline proc(r: ^Records, $S: Spec, lo, cut: u64, alone: bool, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> build.Record_Walk {
+	when S == .Csv {
+		if r.fold && !alone {
+			return record_walked(r, S, false, true, lo, cut, h, regs, allocator, ctx, on)
+		}
 	}
-	return {keys[0].lo if len(keys) > 0 else 0, u32(c + 1), .Plain, .Key, core.SPELLING_DECODE | SPELLING_COLUMN}
+	cut := r.clip if alone else cut
+	if r.opts.budget.steps != 0 {
+		return record_walked(r, S, true, false, lo, cut, h, regs, allocator, ctx, on)
+	}
+	return record_walked(r, S, false, false, lo, cut, h, regs, allocator, ctx, on)
 }
 
-// Emits a run of a record's cells as `Plain` values. `$ESC` compiles the TSV backslash test and the ill-formed UTF-8
-// test in or out, chosen per block by `plain_block`. With `$KEYS` the record is headed, so each cell's column key
-// precedes its value and the cell's own count is that key's index, which the run keeps no other counter for. `$PAST`
-// lets that index pass the header's last cell, for `.Ragged`.
+// Walks the record from `lo` to `cut` as the root of a text of its bytes, its cells keyed by the header's, and keeps
+// the width the first record sets. With `ONE` the walk reads the record to its line end in the whole text, `cut` being
+// the text's end, and places `pos` past it.
 @(private)
-values_run :: #force_inline proc "contextless" ($ESC, $KEYS, $PAST: bool, h: ^$H, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), hs: ^core.Hook_Regs, base: [^]u8, keys: []core.Token, pos: int, d: u64, field_lo, cells: int, bs: u64, carry: bool, ill: u64, ill_carry: bool, $S: Spec) -> (field_lo2, cells2: int, r: u64, done: bool) {
-	dm := d
-	field_lo2, cells2 = field_lo, cells
-	for dm != 0 {
-		kk := intrinsics.count_trailing_zeros(dm)
-		at := pos + int(kk)
-		dm &= dm - 1
-		esc, lax := false, false
-		when ESC {
-			when S == .Tsv || intrinsics.type_is_specialization_of(H, Cells_Of) {
-				esc = span_esc(bs, pos, field_lo2, at, carry)
-			}
-			lax = span_esc(ill, pos, field_lo2, at, ill_carry)
-		}
-		when KEYS {
-			if k, klo, kn := put_key(PAST, h, on, hs, keys, cells2, field_lo2, at); k == .Stop {
-				return field_lo2, cells2, stopped(klo, kn), true
-			} else if k != .Skip {
-				if a, lo, n := put_value(h, on, hs, base, field_lo2, at, esc, lax, S); a == .Stop {
-					return field_lo2, cells2, stopped(lo, n), true
-				}
-			}
-		} else {
-			if a, lo, n := put_value(h, on, hs, base, field_lo2, at, esc, lax, S); a == .Stop {
-				return field_lo2, cells2, stopped(lo, n), true
-			}
-		}
-		cells2 += 1
-		field_lo2 = at + 1
+record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo, cut: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (walked: build.Record_Walk) {
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	when ONE {
+		w: Pass(S, H, LAX, C + ONE_RECORD)
+	} else {
+		w: Pass(S, H, LAX, C)
 	}
-	return
-}
-
-// Emits the tokens a block's separators end. The delimiters before the block's next LF are the open record's cells and
-// run through a loop of their own, which holds no LF test, no CR, no width check and no `End`, and chooses the record's
-// state once per run. The record's last cell and its `End` are the outer loop's work, once per record.
-// `$LAX` compiles in the spelling of the cells that hold an ill-formed sequence `.Invalid_Utf8` tolerated, whose leads
-// are the mask `ill`.
-@(private)
-read_tokens :: #force_inline proc "contextless" ($LAX, $COMMENTS: bool, w: ^Pass($S, $H), base: [^]u8, pos: int, seps, lfs, clfs, bs, ill: u64, ill_back: int, hs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (r: u64, done: bool) {
-	// The open record's state is copied into locals for the block, since a field read per cell is a load per cell.
-	// `carry` is whether the cell open at the block's start holds a backslash from an earlier block.
-	rec_lo, field_lo, cells := w.rec_lo, w.field_lo, w.cells
-	width := w.width
-	h, keys := w.h, w.keys
-	header, no_header, muted, open := w.in_header, w.no_header, w.muted, w.open
-	carry := w.field_esc
-	// `ill_carry` is whether the cell open at the block's start holds an ill-formed sequence, from the blocks before or
-	// from the lead `ill_back` this block's check found.
-	ill_carry := false
-	when LAX {
-		ill_carry = w.open_ill || ill_back >= field_lo
-	}
-	// A block with no backslash mask, no ill-formed lead and no carry has no cell that starts in it with an escape or
-	// an ill-formed sequence, which is almost every block, so the runs below take `$ESC` false and the range work is a
-	// branch per block, not per cell.
-	plain_block := bs | ill == 0 && !(carry || ill_carry)
-	m, lf := seps, lfs
-	for m != 0 {
-		// `k` is the block's next LF, or 64 when the rest of the block holds none. The separators below `k` are
-		// delimiters of the open record.
-		k := u64(64)
-		if lf != 0 {
-			k = intrinsics.count_trailing_zeros(lf)
-		}
-		d := m
-		if k < 64 {
-			// The parentheses matter, `&` binds tighter than `-`, so `m & (1 << k) - 1` would be a different mask.
-			d = m & ((u64(1) << k) - 1)
-		}
-		if !open && d != 0 {
-			open = true
-			if !muted && !header {
-				if open_record(h, on, hs, u64(rec_lo), no_header, &muted) {
-					return stopped(u64(rec_lo), 0), true
-				}
-			}
-		}
-		// `dd` says a run of cells ended the walk with the result `rr`.
-		rr: u64
-		dd: bool
-		if header {
-			// The header record's cells are written as the `Key` tokens its columns' cells name them by.
-			dm := d
-			for dm != 0 {
-				kk := intrinsics.count_trailing_zeros(dm)
-				at := pos + int(kk)
-				dm &= dm - 1
-				esc, lax := false, false
-				if !plain_block {
-					when S == .Tsv || intrinsics.type_is_specialization_of(H, Cells_Of) {
-						esc = span_esc(bs, pos, field_lo, at, carry)
-					}
-					lax = span_esc(ill, pos, field_lo, at, ill_carry)
-				}
-				put_header_key(keys, cells, base, field_lo, at, esc, lax, S)
-				cells += 1
-				field_lo = at + 1
-			}
-		} else if muted {
-			// The hook passed this record over, so its cells are counted and its bytes judged, but make no tokens.
-			if d != 0 {
-				if width != 0 && .Ragged not_in w.tolerate && cells + int(intrinsics.count_ones(d)) >= width {
-					return wide_fault(base[:w.n], rec_lo, width, S, w.delim), true
-				}
-				cells += int(intrinsics.count_ones(d))
-				field_lo = pos + 64 - int(intrinsics.count_leading_zeros(d))
-			}
-		} else if no_header {
-			// No header, so every cell is a `Plain` value and no key is emitted.
-			if width != 0 && .Ragged not_in w.tolerate && cells + int(intrinsics.count_ones(d)) >= width {
-				return read_wide(false, h, on, hs, base, nil, pos, d, cells, field_lo, width, bs, carry, ill, ill_carry, S), true
-			}
-			if plain_block {
-				field_lo, cells, rr, dd = values_run(false, false, false, h, on, hs, base, nil, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-			} else {
-				field_lo, cells, rr, dd = values_run(true, false, false, h, on, hs, base, nil, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-			}
-		} else if cells + int(intrinsics.count_ones(d)) >= width {
-			if .Ragged not_in w.tolerate {
-				return read_wide(true, h, on, hs, base, keys, pos, d, cells, field_lo, width, bs, carry, ill, ill_carry, S), true
-			}
-			field_lo, cells, rr, dd = read_ragged(h, on, hs, base, keys, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-		} else if plain_block {
-			// A data record's run of cells, each after its column's key. The cell's own count is the key's index, and
-			// the run advances that count only.
-			field_lo, cells, rr, dd = values_run(false, true, false, h, on, hs, base, keys, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-		} else {
-			field_lo, cells, rr, dd = values_run(true, true, false, h, on, hs, base, keys, pos, d, field_lo, cells, bs, carry, ill, ill_carry, S)
-		}
-		if dd {
-			return rr, true
-		}
-		if k == 64 {
-			break
-		}
-		// The LF that ends the record, and the cell it ends. The CR of a CR LF belongs to the line end, so it leaves
-		// the cell's span and becomes the second byte of the record's `End`.
-		at := pos + int(k)
-		hi := at
-		if at > field_lo && base[at - 1] == '\r' {
-			hi = at - 1
-		}
-		comment := false
-		when COMMENTS {
-			comment = clfs & (u64(1) << k) != 0
-		}
-		if comment {
-			// A comment line is no record, it makes only its own `Comment` token, sets no width, and the line after it
-			// starts fresh. Its span leaves out the CR of a CR LF, which belongs to the line end.
-			end := at
-			if at > rec_lo && base[at - 1] == '\r' {
-				end = at - 1
-			}
-			if emit(h, on, hs, u64(rec_lo), u32(end - rec_lo), .Plain, .Comment, core.comment_spelling(1, 0)) == .Stop {
-				return stopped(u64(rec_lo), u32(end - rec_lo)), true
-			}
-			rec_lo, field_lo = at + 1, at + 1
-			drop_line(&m, &lf, d)
-			continue
-		}
-		if !open {
-			// An empty line, or a line holding only a CR, is no record, it makes no token and sets no width.
-			if hi == rec_lo {
-				rec_lo, field_lo = at + 1, at + 1
-				drop_line(&m, &lf, d)
-				continue
-			}
-			open = true
-			if !muted && !header {
-				if open_record(h, on, hs, u64(rec_lo), no_header, &muted) {
-					return stopped(u64(rec_lo), 0), true
-				}
-			}
-		}
-		esc, lax := false, false
-		if !plain_block {
-			when S == .Tsv || intrinsics.type_is_specialization_of(H, Cells_Of) {
-				esc = span_esc(bs, pos, field_lo, at, carry)
-			}
-			lax = span_esc(ill, pos, field_lo, at, ill_carry)
-		}
-		if header {
-			put_header_key(keys, cells, base, field_lo, hi, esc, lax, S)
-		} else if !muted {
-			a, lo, n := put_cell(h, on, hs, base, keys, no_header, cells, field_lo, hi, esc, lax, S)
-			if a == .Stop {
-				return stopped(lo, n), true
-			}
-		}
-		cells += 1
-		field_lo = at + 1
-		if fault, wide := record_width(w, cells, &width); fault {
-			if wide {
-				return wide_fault(base[:w.n], rec_lo, width, S, w.delim), true
-			}
-			return core.fault_at(u64(hi), .Bad_Width, u8(Detail.Too_Few)), true
-		}
-		if !muted && !header {
-			if emit(h, on, hs, u64(hi), u32(at + 1 - hi), .End, .Value, 0) == .Stop {
-				return stopped(u64(hi), u32(at + 1 - hi)), true
-			}
-		}
-		rec_lo, cells, open, muted = at + 1, 0, false, false
-		header = false
-		// Clears the delimiters of the record that ended, and its LF, from the masks.
-		drop_line(&m, &lf, d)
-	}
-	w.rec_lo, w.field_lo, w.cells, w.width = rec_lo, field_lo, cells, width
-	w.in_header, w.muted, w.open = header, muted, open
-	// The cell still open at the block's end carries its backslash state into the next block, as `field_esc`.
-	w.field_esc = false
-	when LAX {
-		w.open_ill = false
-	}
-	if !plain_block {
-		when S == .Tsv || intrinsics.type_is_specialization_of(H, Cells_Of) {
-			w.field_esc = span_esc(bs, pos, field_lo, pos + 64, carry)
-		}
-		when LAX {
-			w.open_ill = span_esc(ill, pos, field_lo, pos + 64, ill_carry)
+	pass_start(&w, int(cut), h, r.p, r.opts.budget.steps)
+	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
+	when H == build.Scanner {
+		if r.p.comment != 0 && r.comment_lo != 0 {
+			w.held = r.comment_lo
 		}
 	}
-	return 0, false
-}
-
-// `read_tokens` on a block that holds an ill-formed sequence `.Invalid_Utf8` tolerated, or that a cell holding one is
-// open across.
-@(private, cold)
-read_lax_tokens :: #force_no_inline proc "contextless" ($COMMENTS: bool, w: ^Pass($S, $H), base: [^]u8, pos: int, seps, lfs, clfs, bs, ill: u64, ill_back: int, hs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (r: u64, done: bool) {
-	return read_tokens(true, COMMENTS, w, base, pos, seps, lfs, clfs, bs, ill, ill_back, hs, on)
-}
-
-// Emits the tokens of the record the text ends in, which no LF ends. It emits its opening token, its open cell, and an
-// `End` of `n` 0 at the text's end.
-@(private)
-read_last_tokens :: #force_inline proc "contextless" (w: ^Pass($S, $H), base: [^]u8, hs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (r: u64, done: bool) {
-	// A trailing CR is a fault already reported, so this record holds a cell. A last record wider than `width` returns
-	// the fault from `scan_record` before any token. A short one emits its tokens, then faults at the text's end.
-	if !w.in_header && w.width != 0 && w.cells + 1 > w.width && .Ragged not_in w.tolerate {
-		return wide_fault(base[:w.n], w.rec_lo, w.width, S, w.delim), true
-	}
-	hi := w.n
-	esc := w.field_esc
-	if w.in_header {
-		put_header_key(w.keys, w.cells, base, w.field_lo, hi, esc, w.open_ill, S)
-		return 0, false
-	}
-	if !w.muted && !w.open {
-		w.open = true
-		if open_record(w.h, on, hs, u64(w.rec_lo), w.no_header, &w.muted) {
-			return stopped(u64(w.rec_lo), 0), true
+	if r.opts.pieces != nil {
+		when H == build.Finder {
+			h.key_text = r.head
+		} else when H == build.Scanner {
+			h.key_text, h.head = r.head, {r.head_lo, u64(len(r.head))}
 		}
 	}
-	if !w.muted {
-		if a, lo, n := put_cell(w.h, on, hs, base, w.keys, w.no_header, w.cells, w.field_lo, hi, esc, w.open_ill, S); a == .Stop {
-			return stopped(lo, n), true
+	// The record is the root, one level above where it lies in a text.
+	p := r.p
+	p.limit += 1
+	res := steps_ended(&w, run(&w, r.src[:cut], lo, p, regs, on))
+	if u8(res) == u8(tape.Fault_Kind.Truncated) {
+		res = cut_sequence_judged(r, res, lo, cut)
+	}
+	if r.width == 0 {
+		if u8(res) == 0 {
+			r.width = w.width
+		} else if u8(res) == hook.WALK_STOPPED {
+			// A walk stopped at its answer did not count the record's cells.
+			r.width = scan_record_clipped(r.src, int(lo), 0, S, r.p.delim).cells
 		}
 	}
-	if fault, _ := record_width(w, w.cells + 1, &w.width); fault {
-		return core.fault_at(u64(hi), .Bad_Width, u8(Detail.Too_Few)), true
-	}
-	if !w.muted {
-		if emit(w.h, on, hs, u64(hi), 0, .End, .Value, 0) == .Stop {
-			return stopped(u64(hi), 0), true
+	hi := cut
+	again := false
+	when ONE {
+		hi = record_closed(r, S, res, lo)
+		if u8(res) == 0 {
+			res = hook.walk_result(hi, 0)
+		} else if u8(res) < hook.WALK_MORE && u64(res) >> 16 + 4 > hi {
+			// A fault past the record's end, which an unclosed quote moved to the line of its opening, is not the
+			// record's, nor is one a byte past the end completes (a UTF-8 sequence).
+			r.clip, again = hi, true
 		}
 	}
-	return 0, false
+	return {res = res, hi = hi, again = again, tolerated = w.tolerated, ok = true}
 }

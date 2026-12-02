@@ -1,320 +1,324 @@
 package yaml
 
-import "core:math"
-import spell "../core/spell"
-import core "../core"
+import "base:intrinsics"
+import "base:runtime"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 
-// What a plain scalar's text is under the YAML core schema.
+// YAML 1.2 Core Schema resolution, tag handle matching, `!!binary` base64 validation, and number parsing.
+
 @(private)
 Class :: enum u8 {
 	Text,
 	Null,
 	False,
 	True,
-	Decimal, // an integer or a float, in the forms `spell.number_loose` reads
+	Decimal,
 	Hex,
 	Octal,
 	Inf,
 	Nan,
 }
 
+// Lead-byte class for Core Schema plain scalar resolution:
+// 0 = always string, 1 = keyword lead (null/true/false), 2 = '~' (null if len 1), 3 = number/.inf/.nan.
+@(private, rodata)
+RESOLVABLE_LEAD := [256]u8 {
+	'n' = 1, 'N' = 1,
+	't' = 1, 'T' = 1,
+	'f' = 1, 'F' = 1,
+	'~' = 2,
+	'0' ..= '9' = 3,
+	'+' = 3, '-' = 3, '.' = 3,
+}
+
 @(private)
-classify :: proc(text: []u8) -> Class {
-	class, _, _, _ := classify_number(text)
+classify :: proc "contextless" (text: []u8) -> Class {
+	class, _, _, _, _, _, _ := classify_number_lexical(text)
 	return class
 }
 
-// `classify`, with a `Decimal` text's value, whether it is a plain integer and whether the strict grammar reads it,
-// as `spell.number_loose` gives them.
 @(private)
-classify_number :: proc(text: []u8) -> (class: Class, num: core.Number, integer, strict: bool) {
-	if len(text) == 0 {
-		return .Null, {}, false, false
-	}
-	switch text[0] {
-	case '0' ..= '9':
-		// No word of the schema starts with a digit.
-		if len(text) > 2 && text[0] == '0' {
-			switch text[1] {
-			case 'x':
-				return .Hex if all_digits(text[2:], 16) else .Text, {}, false, false
-			case 'o':
-				return .Octal if all_digits(text[2:], 8) else .Text, {}, false, false
-			}
-		}
-		return decimal(text)
-	case '~':
-		if len(text) == 1 {
-			return .Null, {}, false, false
-		}
-		return .Text, {}, false, false
-	case 'n', 'N', 't', 'T', 'f', 'F':
-		return word(text), {}, false, false
-	case '+', '-', '.':
-		if w := word(text); w != .Text {
-			return w, {}, false, false
-		}
-		return decimal(text)
-	}
-	return .Text, {}, false, false
-
-	decimal :: proc(text: []u8) -> (class: Class, num: core.Number, integer, strict: bool) {
-		ok: bool
-		num, integer, strict, ok = spell.number_loose(text, 0, u64(len(text)))
-		return .Decimal if ok else .Text, num, integer, strict
-	}
-
-	// The class of a text that may be a word of the schema, every one of which has three to five bytes.
-	word :: proc(text: []u8) -> Class {
-		if len(text) < 3 || len(text) > 5 {
-			return .Text
-		}
-		switch string(text) {
-		case "null", "Null", "NULL":
-			return .Null
-		case "true", "True", "TRUE":
-			return .True
-		case "false", "False", "FALSE":
-			return .False
-		case ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF":
-			return .Inf
-		case ".nan", ".NaN", ".NAN":
-			return .Nan
+word_class_alpha :: #force_inline proc "contextless" (text: []u8) -> Class #no_bounds_check {
+	n := len(text)
+	if n == 4 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		switch w {
+		case 0x6c6c756e, 0x6c6c754e, 0x4c4c554e: return .Null // "null", "Null", "NULL"
+		case 0x65757274, 0x65757254, 0x45555254: return .True // "true", "True", "TRUE"
 		}
 		return .Text
 	}
+	if n == 5 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		last := text[4]
+		if (w == 0x736c6166 || w == 0x736c6146) && last == 'e' || w == 0x534c4146 && last == 'E' {
+			return .False // "false", "False", "FALSE"
+		}
+	}
+	return .Text
+}
+
+@(private = "file")
+word_class_sign :: #force_inline proc "contextless" (text: []u8) -> Class #no_bounds_check {
+	n := len(text)
+	if n == 4 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		switch w {
+		case 0x666e692e, 0x666e492e, 0x464e492e: return .Inf // ".inf", ".Inf", ".INF"
+		case 0x6e616e2e, 0x4e614e2e, 0x4e414e2e: return .Nan // ".nan", ".NaN", ".NAN"
+		}
+		return .Text
+	}
+	if n == 5 {
+		w := intrinsics.unaligned_load((^u32le)(raw_data(text)))
+		last := text[4]
+		switch w {
+		case 0x6e692e2b, 0x6e492e2b, 0x6e692e2d, 0x6e492e2d:
+			if last == 'f' { return .Inf } // "+.inf", "+.Inf", "-.inf", "-.Inf"
+		case 0x4e492e2b, 0x4e492e2d:
+			if last == 'F' { return .Inf } // "+.INF", "-.INF"
+		}
+	}
+	return .Text
+}
+
+@(private)
+resolve_plain_number :: #force_no_inline proc "contextless" (text: []u8, orig_spelling: u16) -> (tape.Kind, u16) #no_bounds_check {
+	n := len(text)
+	b0 := text[0]
+	if b0 >= '0' && b0 <= '9' {
+		if n > 2 && b0 == '0' {
+			if text[1] == 'x' {
+				if all_digits(text[2:], 16) { return .Number, u16(Number_Spelling.Hex) }
+				return .String, orig_spelling
+			}
+			if text[1] == 'o' {
+				if all_digits(text[2:], 8) { return .Number, u16(Number_Spelling.Octal) }
+				return .String, orig_spelling
+			}
+		}
+	} else {
+		if w := word_class_sign(text); w != .Text {
+			return .Number, u16(Number_Spelling.Inf if w == .Inf else Number_Spelling.Nan)
+		}
+	}
+	d := scan_decimal(text)
+	if !d.ok { return .String, orig_spelling }
+	has_point := d.has_dot && d.frac_digits == 0
+	strict := !d.has_plus && d.int_digits > 0 && !(d.int_digits > 1 && text[d.int_start] == '0') && !has_point
+	nk := Number_Spelling.Plain if strict else .Decimal
+	sp := tape.number_spelling(u16(nk), u64(d.int_digits), u64(d.frac_digits))
+	if d.has_e { sp |= tape.NUMBER_EXP }
+	if has_point { sp |= tape.NUMBER_POINT }
+	return .Number, sp
+}
+
+@(private = "file")
+Dec_Scan :: struct {
+	int_start, int_digits, frac_digits: int,
+	neg, has_plus, has_dot, has_e, ok:  bool,
+}
+
+// Single shared scanner for YAML 1.2 Core decimal grammar `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`.
+@(private = "file")
+scan_decimal :: #force_inline proc "contextless" (text: []u8) -> (d: Dec_Scan) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return }
+	i := 0
+	if text[0] == '+' || text[0] == '-' {
+		d.neg, d.has_plus, i = text[0] == '-', text[0] == '+', 1
+		if i >= n { return }
+	}
+	d.int_start = i
+	for i < n && text[i] >= '0' && text[i] <= '9' { i += 1 }
+	d.int_digits = i - d.int_start
+	if i < n && text[i] == '.' {
+		d.has_dot = true
+		i += 1
+		fs := i
+		for i < n && text[i] >= '0' && text[i] <= '9' { i += 1 }
+		d.frac_digits = i - fs
+	}
+	if d.int_digits + d.frac_digits == 0 { return }
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		d.has_e = true
+		i += 1
+		if i < n && (text[i] == '+' || text[i] == '-') { i += 1 }
+		es := i
+		for i < n && text[i] >= '0' && text[i] <= '9' { i += 1 }
+		if i == es { return }
+	}
+	d.ok = i == n
+	return
+}
+
+@(private)
+classify_number_lexical :: proc "contextless" (text: []u8) -> (class: Class, integer, strict: bool, int_d, frac_d: u64, has_exp, has_point: bool) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return .Null, false, false, 0, 0, false, false }
+	switch text[0] {
+	case '0' ..= '9':
+		if n > 2 && text[0] == '0' {
+			if text[1] == 'x' { return .Hex if all_digits(text[2:], 16) else .Text, false, false, 0, 0, false, false }
+			if text[1] == 'o' { return .Octal if all_digits(text[2:], 8) else .Text, false, false, 0, 0, false, false }
+		}
+	case '~':                         return .Null if n == 1 else .Text, false, false, 0, 0, false, false
+	case 'n', 'N', 't', 'T', 'f', 'F': return word_class_alpha(text), false, false, 0, 0, false, false
+	case '+', '-', '.':
+		if w := word_class_sign(text); w != .Text { return w, false, false, 0, 0, false, false }
+	case:
+		return .Text, false, false, 0, 0, false, false
+	}
+	d := scan_decimal(text)
+	if !d.ok { return .Text, false, false, 0, 0, false, false }
+	integer = !d.has_dot && !d.has_e
+	has_point = d.has_dot && d.frac_digits == 0
+	strict = !d.has_plus && d.int_digits > 0 && !(d.int_digits > 1 && text[d.int_start] == '0') && !has_point
+	return .Decimal, integer, strict, u64(d.int_digits), u64(d.frac_digits), d.has_e, has_point
+}
+
+@(private)
+resolve_plain_json :: #force_no_inline proc "contextless" (text: []u8, orig_spelling: u16) -> (tape.Kind, u16) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return .String, orig_spelling }
+	switch text[0] {
+	case 'n':
+		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x6c6c756e { return .Null, orig_spelling }
+		return .String, orig_spelling
+	case 't':
+		if n == 4 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x65757274 { return .True, orig_spelling }
+		return .String, orig_spelling
+	case 'f':
+		if n == 5 && intrinsics.unaligned_load((^u32le)(raw_data(text))) == 0x736c6166 && text[4] == 'e' { return .False, orig_spelling }
+		return .String, orig_spelling
+	case '-', '0' ..= '9':
+	case:
+		return .String, orig_spelling
+	}
+	d := scan_decimal(text)
+	if !d.ok || d.has_plus || d.int_digits == 0 || (d.int_digits > 1 && text[d.int_start] == '0') || (d.has_dot && d.frac_digits == 0) {
+		return .String, orig_spelling
+	}
+	sp := tape.number_spelling(u16(Number_Spelling.Plain), u64(d.int_digits), u64(d.frac_digits))
+	if d.has_e { sp |= tape.NUMBER_EXP }
+	return .Number, sp
+}
+
+@(private)
+classify_json_lexical :: proc "contextless" (text: []u8) -> (class: Class, integer: bool, int_d, frac_d: u64, has_exp: bool) #no_bounds_check {
+	n := len(text)
+	if n == 0 { return .Text, false, 0, 0, false }
+	switch text[0] {
+	case 'n': return .Null if n == 4 && string(text) == "null" else .Text, false, 0, 0, false
+	case 't': return .True if n == 4 && string(text) == "true" else .Text, false, 0, 0, false
+	case 'f': return .False if n == 5 && string(text) == "false" else .Text, false, 0, 0, false
+	case '-', '0' ..= '9':
+	case:     return .Text, false, 0, 0, false
+	}
+	d := scan_decimal(text)
+	if !d.ok || d.has_plus || d.int_digits == 0 || (d.int_digits > 1 && text[d.int_start] == '0') || (d.has_dot && d.frac_digits == 0) {
+		return .Text, false, 0, 0, false
+	}
+	return .Decimal, !d.has_dot && !d.has_e, u64(d.int_digits), u64(d.frac_digits), d.has_e
+}
+
+@(private)
+yaml_decimal :: proc "contextless" (text: []u8) -> (num: spell.Number, integer, ok: bool) #no_bounds_check {
+	d := scan_decimal(text)
+	if !d.ok { return }
+	n := len(text)
+	if !d.has_dot && !d.has_e {
+		k := d.int_start
+		for k < n && text[k] == '0' { k += 1 }
+		if k == n { return {0, .Int}, true, true }
+		sig := n - k
+		if sig <= 19 {
+			val: u64
+			for c in text[k:n] { val = val * 10 + u64(c - '0') }
+			if !d.neg && val <= u64(max(i64)) { return {val, .Int}, true, true }
+			if d.neg && val <= u64(1) << 63 { return {u64(0) - val, .Int}, true, true }
+		}
+		if sig > 4096 { return {0, .Wide}, true, true }
+		norm: [4104]u8 = ---
+		m := 0
+		if d.neg { norm[0] = '-'; m = 1 }
+		copy(norm[m:], text[k:n]); m += sig
+		snum, _ := spell.number_strict(norm[:m], 0, u64(m))
+		return snum, true, true
+	}
+	k := d.int_start
+	int_end := d.int_start + d.int_digits
+	for k < int_end && text[k] == '0' { k += 1 }
+	clean_int := int_end - k
+	rest_start := int_end + int(d.has_dot) + d.frac_digits
+	if 1 + max(clean_int, 1) + 1 + max(d.frac_digits, 1) + (n - rest_start) > 4200 { return {0, .Wide}, false, true }
+	norm: [4224]u8 = ---
+	m := 0
+	if d.neg { norm[m] = '-'; m += 1 }
+	if clean_int == 0 { norm[m] = '0'; m += 1 } else { copy(norm[m:], text[k:int_end]); m += clean_int }
+	if d.has_dot {
+		norm[m] = '.'; m += 1
+		if d.frac_digits == 0 { norm[m] = '0'; m += 1 } else { copy(norm[m:], text[int_end + 1:rest_start]); m += d.frac_digits }
+	}
+	if rest_start < n { copy(norm[m:], text[rest_start:n]); m += n - rest_start }
+	snum, _ := spell.number_strict(norm[:m], 0, u64(m))
+	if snum.kind == .Int || snum.kind == .Uint {
+		f := f64(i64(snum.bits)) if snum.kind == .Int else f64(snum.bits)
+		if d.neg && f == 0 { f = -0.0 }
+		return {transmute(u64)f, .Float}, false, true
+	}
+	return snum, false, true
 }
 
 @(private)
 all_digits :: proc "contextless" (s: []u8, base: u8) -> bool {
-	for b in s {
-		if spell.HEX_NIBBLE[b] >= base {
-			return false
-		}
-	}
+	if len(s) == 0 { return false }
+	for b in s { if spell.HEX_NIBBLE[b] >= base { return false } }
 	return true
 }
 
-// The core schema types a tag may name.
 @(private)
-Core_Type :: enum u8 {
-	None, // a tag of no core type: local, of another schema, or of a collection
-	Str,
-	Int,
-	Float,
-	Bool,
-	Null,
-}
+Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary }
 
-// Each core type's tag in full.
 @(private, rodata)
 CORE_TAGS := [Core_Type]string {
-	.None  = "",
-	.Str   = "tag:yaml.org,2002:str",
-	.Int   = "tag:yaml.org,2002:int",
-	.Float = "tag:yaml.org,2002:float",
-	.Bool  = "tag:yaml.org,2002:bool",
-	.Null  = "tag:yaml.org,2002:null",
+	.None   = "",
+	.Str    = "tag:yaml.org,2002:str",
+	.Int    = "tag:yaml.org,2002:int",
+	.Float  = "tag:yaml.org,2002:float",
+	.Bool   = "tag:yaml.org,2002:bool",
+	.Null   = "tag:yaml.org,2002:null",
+	.Binary = "tag:yaml.org,2002:binary",
 }
 
 @(private)
 CORE_PREFIX :: "tag:yaml.org,2002:"
 
-// A tag's handle and suffix: `!!int` is `!!` and `int`, `!x` is `!` and `x`, and `!<uri>` is no handle and the uri.
 @(private)
 tag_parts :: proc "contextless" (tag: string) -> (handle, suffix: string) {
-	if len(tag) > 1 && tag[1] == '<' {
-		return "", tag[2:len(tag) - 1]
-	}
+	if len(tag) > 1 && tag[1] == '<' { return "", tag[2:len(tag) - 1] }
 	for k := len(tag) - 1; k > 0; k -= 1 {
-		if tag[k] == '!' {
-			return tag[:k + 1], tag[k + 1:]
-		}
+		if tag[k] == '!' { return tag[:k + 1], tag[k + 1:] }
 	}
 	return tag[:1], tag[1:]
 }
 
-// What tag handle `handle` stands for with no `%TAG` directive: `!!` is `tag:yaml.org,2002:` and any other is itself.
 @(private)
 tag_head :: #force_inline proc "contextless" (handle: string) -> string {
 	return CORE_PREFIX if handle == "!!" else handle
 }
 
-// What tag handle `handle` stands for under the `%TAG` directives of `src`'s document.
-@(private)
-declared_head :: proc "contextless" (src: []u8, handle: string) -> string {
-	if handle != "" {
-		if prefix, declared := declared_prefix(src, handle); declared {
-			return prefix
-		}
-	}
-	return tag_head(handle)
-}
-
-// The core type of the tag whose handle stands for `head` and whose suffix is `suffix`.
 @(private)
 core_type :: proc "contextless" (head, suffix: string) -> Core_Type {
 	for name, ct in CORE_TAGS {
-		if ct != .None && is_named(head, suffix, name) {
+		if ct != .None && len(head) + len(suffix) == len(name) && name[:len(head)] == head && name[len(head):] == suffix {
 			return ct
 		}
 	}
 	return .None
 }
 
-// Whether a tag whose handle stands for `head` and whose suffix is `suffix` is the tag `name` in full.
-@(private)
-is_named :: #force_inline proc "contextless" (head, suffix, name: string) -> bool {
-	return len(head) + len(suffix) == len(name) && name[:len(head)] == head && name[len(head):] == suffix
-}
-
-// YAML's `Readers.tag_meaning`: `!!binary`, and `!!timestamp` on a scalar whose text is a timestamp, as its kind, under
-// the names the document's `%TAG` directives give.
-@(private)
-tag_meaning :: proc(doc: ^core.Document, i: core.Node_Index, tag: string) -> core.Tag_Meaning {
-	n := doc.nodes[i]
-	handle, suffix := tag_parts(tag)
-	if n.kind != .String && n.kind != .Plain || len(suffix) < 6 {
-		return .Own
-	}
-	head := declared_head(directive_source(doc), handle)
-	if is_named(head, suffix, CORE_PREFIX + "binary") {
-		return .Binary
-	}
-	if !is_named(head, suffix, CORE_PREFIX + "timestamp") {
-		return .Own
-	}
-	stack: [64]u8 = ---
-	return timestamp_kind(scalar_text(doc.src, n, stack[:]))
-}
-
-// The kind of timestamp `s` is by YAML 1.1's timestamp type: a date alone is `.Local_Date`, a date and a time
-// `.Local_Datetime`, and one with a zone `.Datetime`. A text of neither form is `.Own`.
-@(private)
-timestamp_kind :: proc "contextless" (s: string) -> core.Tag_Meaning {
-	at := 0
-	if !run(s, &at, 4, 4) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) {
-		return .Own
-	}
-	if at == len(s) {
-		return .Local_Date if at == 10 else .Own
-	}
-	if !at_byte(s, &at, 'T') && !at_byte(s, &at, 't') && blanks(s, &at) == 0 {
-		return .Own
-	}
-	if !run(s, &at, 1, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) {
-		return .Own
-	}
-	if at_byte(s, &at, '.') {
-		run(s, &at, 0, len(s))
-	}
-	if at == len(s) {
-		return .Local_Datetime
-	}
-	zone := at
-	blanks(s, &at)
-	if !at_byte(s, &at, 'Z') {
-		at = zone
-		if !at_byte(s, &at, '+') && !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || at_byte(s, &at, ':') && !run(s, &at, 2, 2) {
-			return .Own
-		}
-	}
-	return .Datetime if at == len(s) else .Own
-
-	run :: proc "contextless" (s: string, at: ^int, lo, hi: int) -> bool {
-		n := 0
-		for at^ < len(s) && n < hi && s[at^] >= '0' && s[at^] <= '9' {
-			at^ += 1
-			n += 1
-		}
-		return n >= lo
-	}
-	at_byte :: proc "contextless" (s: string, at: ^int, b: u8) -> bool {
-		if at^ < len(s) && s[at^] == b {
-			at^ += 1
-			return true
-		}
-		return false
-	}
-	blanks :: proc "contextless" (s: string, at: ^int) -> int {
-		from := at^
-		for at^ < len(s) && (s[at^] == ' ' || s[at^] == '\t') {
-			at^ += 1
-		}
-		return at^ - from
-	}
-}
-
-// The readers' `tag_fits`: a core schema tag, as written with no `%TAG` directive, stays on a value of its type, and any
-// other tag on any value.
-@(private)
-tag_fits :: proc(tag: string, v: core.Value) -> (string, bool) {
-	@(static, rodata)
-	kinds := [Core_Type]bit_set[core.Kind]{.None = ~{}, .Str = {.String}, .Int = {.Number}, .Float = {.Number}, .Bool = {.True, .False}, .Null = {.Null}}
-	handle, suffix := tag_parts(tag)
-	return tag, core.kind(v) in kinds[core_type(tag_head(handle), suffix)]
-}
-
-// The prefix the `%TAG` directive of `src`'s document gives `handle`. The directives are the lines starting with `%`
-// before the document's first other content line.
-@(private)
-declared_prefix :: proc "contextless" (src: []u8, handle: string) -> (prefix: string, found: bool) {
-	i := int(core.text_start(src, 0))
-	for i < len(src) {
-		e := i
-		for e < len(src) && src[e] != '\n' && src[e] != '\r' {
-			e += 1
-		}
-		line := string(src[i:e])
-		i = e + 1
-		word, rest := directive_word(line)
-		if word == "" || word[0] == '#' {
-			continue
-		}
-		if line[0] != '%' {
-			return
-		}
-		if word != "%TAG" {
-			continue
-		}
-		word, rest = directive_word(rest)
-		if word == handle {
-			prefix, _ = directive_word(rest)
-			return prefix, true
-		}
-	}
-	return
-}
-
-// The text whose `%TAG` directives `doc`'s tags resolve by: its state, the directives a stream's member keeps as
-// `directives_keep` writes them, or else the start of its text.
-@(private)
-directive_source :: #force_inline proc "contextless" (doc: ^core.Document) -> []u8 {
-	return doc.state if len(doc.state) > 0 else doc.src
-}
-
-// The first word of `s` past its white space, and the text after it.
-@(private)
-directive_word :: proc "contextless" (s: string) -> (word, rest: string) {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i += 1
-	}
-	j := i
-	for j < len(s) && s[j] != ' ' && s[j] != '\t' {
-		j += 1
-	}
-	return s[i:j], s[j:]
-}
-
-// The core type the tag `tag` names in the document of `src`.
-@(private)
-doc_core_type :: proc "contextless" (src: []u8, tag: string) -> Core_Type {
-	handle, suffix := tag_parts(tag)
-	return core_type(declared_head(src, handle), suffix)
-}
-
-// Whether a scalar of `class` has core type `type`. `integer` says a `Decimal` has no fraction or exponent.
 @(private)
 holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool {
 	switch ct {
@@ -323,179 +327,313 @@ holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool
 	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
 	case .Bool:       return class == .True || class == .False
 	case .Null:       return class == .Null
+	case .Binary:     return false
 	}
 	return false
 }
 
-// The text of scalar `t`: its span, or its decode in `stack` when that fits and else in the temp allocator.
 @(private)
-scalar_text :: proc(src: []u8, t: core.Token, stack: []u8) -> string {
-	span := src[t.lo:t.lo + u64(t.n)]
-	if t.spelling & core.SPELLING_DECODE == 0 {
-		return string(span)
+number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
+	nk := Number_Spelling(t.spelling & tape.NUMBER_KIND)
+	#partial switch nk {
+	case .Plain:
+		n, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+		return n
+	case .Inf, .Quoted_Inf:
+		return {0x7ff0_0000_0000_0000 | u64(t.n > 0 && src[t.lo] == '-') << 63, .Float}
+	case .Nan, .Quoted_Nan:
+		return {0x7ff8_0000_0000_0001, .Float}
 	}
-	if s, fits := decode(span, t.spelling, stack); fits {
-		return s
-	}
-	s, _ := decode(span, t.spelling, make([]u8, 3 * len(span) + 4, context.temp_allocator))
-	return s
-}
-
-// YAML's `Readers.text`, exported so a caller that knows the format calls it without the table. A plain scalar on one
-// line returns its span, and any other scalar is decoded into `buf`, which `core.text_room` sizes. A container returns
-// false.
-token_text :: proc(v: ^core.Token_View, t: core.Token, buf: []u8) -> (s: string, ok: bool) {
-	if t.kind > .Plain {
-		return "", false
-	}
-	span := v.src[t.lo:t.lo + u64(t.n)]
-	if t.spelling & core.SPELLING_DECODE == 0 {
-		return string(span), true
-	}
-	return decode(span, t.spelling, buf)
-}
-
-// YAML's `Readers.resolve`: the kind a plain scalar has under the core schema. A key is text. A core tag gives its
-// type, which the walk has checked the text holds, and any other tag makes the node text. A quoted scalar is `Plain`
-// only under a core tag other than `!!str`.
-@(private)
-spelling_resolve :: proc(doc: ^core.Document, i: core.Node_Index) -> core.Kind {
-	n := doc.nodes[i]
-	if n.role != .Value {
-		return .String
-	}
-	if len(doc.facts) != 0 {
-		if tag, tagged := core.fact_value(doc, i, .Tag); tagged {
-			#partial switch doc_core_type(directive_source(doc), tag.text) {
-			case .None, .Str:   return .String
-			case .Int, .Float:  return .Number
-			}
+	stack: [256]u8 = ---
+	text := src[t.lo:][:t.n]
+	if scalar_needs_decode(t) {
+		if t.n <= 256 {
+			s, ok := decode_number_scalar_bytes(src, t, stack[:])
+			if !ok { return {kind = .Wide} }
+			text = transmute([]u8)s
+		} else {
+			big: [4300]u8 = ---
+			s, ok := decode_number_scalar_bytes(src, t, big[:])
+			if !ok { return {kind = .Wide} }
+			text = transmute([]u8)s
 		}
 	}
-	stack: [64]u8 = ---
-	switch classify(transmute([]u8)scalar_text(doc.src, n, stack[:])) {
-	case .Text:                              return .String
-	case .Null:                              return .Null
-	case .False:                             return .False
-	case .True:                              return .True
-	case .Decimal, .Hex, .Octal, .Inf, .Nan: return .Number
-	}
-	return .String
-}
-
-// YAML's `Readers.number`, exported so a caller that knows the format calls it without the table: the value of a plain
-// scalar that resolves to a number, in every form the core schema has.
-token_number :: proc(v: ^core.Token_View, t: core.Token) -> (core.Number, bool) {
-	if t.kind != .Plain && t.kind != .Number || t.role != .Value {
-		return {}, false
-	}
-	stack: [64]u8 = ---
-	class, n, _ := scalar_value(transmute([]u8)scalar_text(v.src, t, stack[:]))
-	return n, class != .Text && class != .Null && class != .False && class != .True
-}
-
-// `classify` of `text`, with the value of a text that is a number and whether a `Decimal` is a plain integer.
-@(private)
-scalar_value :: proc(text: []u8) -> (class: Class, n: core.Number, integer: bool) {
-	class, n, integer, _ = classify_number(text)
+	class, _, strict, _, _, _, _ := classify_number_lexical(text)
 	switch class {
 	case .Decimal:
-		if integer && n.kind == .Float && n.bits == 1 << 63 {
-			n = {0, .Int}
-		}
-	case .Hex:
-		n = radix_number(text[2:], 16)
-	case .Octal:
-		n = radix_number(text[2:], 8)
-	case .Inf:
-		n = {transmute(u64)math.inf_f64(-1 if text[0] == '-' else 1), .Float}
-	case .Nan:
-		n = {transmute(u64)math.nan_f64(), .Float}
-	case .Text, .Null, .False, .True:
-		n = {}
-	}
-	return
-}
-
-// YAML's `Readers.number_text`: the JSON digits of a plain scalar that resolves to a number. A decimal JSON reads
-// returns its text, another decimal form, a hex and an octal integer are written into `buf`, and an infinity and a
-// NaN, which have no digits, return an empty text. A hex or octal integer is exact at any size.
-@(private)
-number_text :: proc(v: ^core.Token_View, t: core.Token, buf: []u8) -> (s: string, ok: bool) {
-	stack: [64]u8 = ---
-	text := scalar_text(v.src, t, stack[:])
-	class, _, _, strict := classify_number(transmute([]u8)text)
-	switch class {
-	case .Decimal:
-		if !strict {
-			return core.json_decimal(text, buf)
-		}
-		if t.spelling & core.SPELLING_DECODE == 0 {
-			return string(v.src[t.lo:t.lo + u64(t.n)]), true
-		}
-		if len(buf) < len(text) {
-			return "", false
-		}
-		return string(buf[:copy(buf, text)]), true
+		num: spell.Number
+		if strict { num, _ = spell.number_strict(text, 0, u64(len(text))) } else { num, _, _ = yaml_decimal(text) }
+		return force_float(num, len(text) > 0 && text[0] == '-') if number_is_forced_float(nk) else num
 	case .Hex, .Octal:
-		return core.prefixed_decimal(text, buf)
-	case .Inf, .Nan:
-		return "", true
+		r := radix_number(text[2:], 16 if class == .Hex else 8)
+		return force_float(r, false) if number_is_forced_float(nk) else r
+	case .Inf:
+		return {0x7ff0_0000_0000_0000 | u64(len(text) > 0 && text[0] == '-') << 63, .Float}
+	case .Nan:
+		return {0x7ff8_0000_0000_0001, .Float}
 	case .Text, .Null, .False, .True:
 	}
-	return "", true
+	return {}
 }
 
 @(private)
-radix_number :: proc "contextless" (digits: []u8, base: u64) -> core.Number {
+force_float :: #force_inline proc "contextless" (n: spell.Number, minus: bool) -> spell.Number {
+	switch n.kind {
+	case .Int:          return {u64(1) << 63, .Float} if n.bits == 0 && minus else {transmute(u64)f64(i64(n.bits)), .Float}
+	case .Uint:         return {transmute(u64)f64(n.bits), .Float}
+	case .Float, .Wide: return n
+	}
+	return n
+}
+
+@(private)
+radix_number :: proc "contextless" (digits: []u8, base: u64) -> spell.Number #no_bounds_check {
 	value, wide: u64
 	approx: f64
 	for b in digits {
 		d := u64(spell.HEX_NIBBLE[b])
 		approx = approx * f64(base) + f64(d)
-		if value > (max(u64) - d) / base {
-			wide = 1
-		}
+		if value > (max(u64) - d) / base { wide = 1 }
 		value = value * base + d
 	}
-	if wide != 0 {
-		return {transmute(u64)approx, .Float}
-	}
-	if value > u64(max(i64)) {
-		return {value, .Uint}
-	}
-	return {value, .Int}
+	if wide != 0 { return {transmute(u64)approx, .Float} }
+	return {value, .Uint if value > u64(max(i64)) else .Int}
 }
 
-// YAML's `Readers.fact`: `Style` names how a scalar or a collection is written, and for a plain hex or octal integer its
-// base, `hex` or `octal`, as TOML and JSON5 name it.
 @(private)
-spelling_fact :: proc(doc: ^core.Document, i: core.Node_Index, name: core.Fact_Kind) -> (core.Fact_Value, bool) {
-	if name != .Style {
-		return {}, false
+timestamp_kind :: proc "contextless" (s: string) -> tape.Date_Kind #no_bounds_check {
+	run :: proc "contextless" (s: string, at: ^int, lo, hi: int) -> bool #no_bounds_check {
+		n := 0
+		for at^ < len(s) && n < hi && s[at^] >= '0' && s[at^] <= '9' { at^ += 1; n += 1 }
+		return n >= lo
 	}
-	t := doc.nodes[i]
-	switch t.kind {
-	case .Array, .Object:
-		return {text = "flow" if is_flow(doc, t) else "block"}, true
-	case .Plain, .String, .Bytes, .Null, .False, .True, .Number:
-		style := style_of(t.spelling)
-		if style == .Block {
-			return {text = "folded" if doc.src[t.lo] == '>' else "literal"}, true
-		}
-		if style == .Plain && t.n > 2 && doc.src[t.lo] == '0' && (doc.src[t.lo + 1] == 'x' || doc.src[t.lo + 1] == 'o') && core.kind(doc, i) == .Number {
-			return {text = "hex" if doc.src[t.lo + 1] == 'x' else "octal"}, true
-		}
-		return {text = STYLE_NAMES[style]}, true
-	case .End:
+	at_byte :: proc "contextless" (s: string, at: ^int, b: u8) -> bool #no_bounds_check {
+		if at^ < len(s) && s[at^] == b { at^ += 1; return true }
+		return false
 	}
-	return {}, false
+	blanks :: proc "contextless" (s: string, at: ^int) -> int #no_bounds_check {
+		from := at^
+		for at^ < len(s) && (s[at^] == ' ' || s[at^] == '\t') { at^ += 1 }
+		return at^ - from
+	}
+	at := 0
+	if !run(s, &at, 4, 4) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || !at_byte(s, &at, '-') || !run(s, &at, 1, 2) { return .None }
+	if at == len(s) { return .Local_Date if at == 10 else .None }
+	if !at_byte(s, &at, 'T') && !at_byte(s, &at, 't') && blanks(s, &at) == 0 { return .None }
+	if !run(s, &at, 1, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) || !at_byte(s, &at, ':') || !run(s, &at, 2, 2) { return .None }
+	if at_byte(s, &at, '.') { run(s, &at, 0, len(s)) }
+	if at == len(s) { return .Local_Datetime }
+	zone := at
+	blanks(s, &at)
+	if !at_byte(s, &at, 'Z') && !at_byte(s, &at, 'z') {
+		at = zone
+		if !at_byte(s, &at, '+') && !at_byte(s, &at, '-') || !run(s, &at, 1, 2) || at_byte(s, &at, ':') && !run(s, &at, 2, 2) { return .None }
+	}
+	return .Datetime if at == len(s) else .None
 }
 
-@(private, rodata)
-STYLE_NAMES := [Style]string {
-	.Plain  = "plain",
-	.Single = "single",
-	.Double = "double",
-	.Block  = "block",
+@(private)
+resolve_plain_fast :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token) -> tape.Token #no_bounds_check {
+	return resolve_plain_lexical(p, t_in, false)
+}
+
+@(private)
+resolve_plain_json_fast :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token) -> tape.Token #no_bounds_check {
+	if t_in.n == 0 { t := t_in; t.kind = .String; return t }
+	return resolve_plain_lexical(p, t_in, true)
+}
+
+@(private = "file")
+resolve_plain_lexical :: #force_inline proc "contextless" (p: ^Parser, t_in: tape.Token, $JSON: bool) -> tape.Token #no_bounds_check {
+	t := t_in
+	span := p.src[t_in.lo:][:t_in.n]
+	class: Class
+	strict, has_exp, has_point: bool
+	int_d, frac_d: u64
+	when JSON {
+		class, _, int_d, frac_d, has_exp = classify_json_lexical(span)
+		strict = true
+	} else {
+		class, _, strict, int_d, frac_d, has_exp, has_point = classify_number_lexical(span)
+	}
+	#partial switch class {
+	case .Null, .True, .False:
+		t.kind = .Null if class == .Null else (.True if class == .True else .False)
+		if t.role == .Key { t.spelling |= tape.SPELLING_DECODE }
+	case .Inf:     t.kind, t.spelling = .Number, u16(Number_Spelling.Inf)
+	case .Nan:     t.kind, t.spelling = .Number, u16(Number_Spelling.Nan)
+	case .Hex:     t.kind, t.spelling = .Number, u16(Number_Spelling.Hex)
+	case .Octal:   t.kind, t.spelling = .Number, u16(Number_Spelling.Octal)
+	case .Decimal:
+		t.kind = .Number
+		nk := Number_Spelling.Plain if strict else .Decimal
+		sp := tape.number_spelling(u16(nk), int_d, frac_d)
+		if has_exp { sp |= tape.NUMBER_EXP }
+		if has_point { sp |= tape.NUMBER_POINT }
+		t.spelling = sp
+	case .Text:
+		t.kind = .String
+	}
+	return t
+}
+
+// Resolves scalar `t_in` (`.Plain` or `.String` before resolution) against any pending `p.tag` and the active YAML 1.2
+// schema dialect (`p.dialect`) into its final typed `tape.Token` (`.Null`, `.False`, `.True`, `.Number`, `.Bytes`, or
+// `.String`) and spelling.
+@(private)
+resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, ok: bool) #no_bounds_check {
+	t = t_in
+	if p.dialect == .Failsafe {
+		p.tag.n = 0
+		t.kind = .String
+		return t, true
+	}
+	ct := Core_Type.None
+	has_tag := p.tag.n != 0
+	if has_tag {
+		tag := string(p.src[p.tag.lo:][:p.tag.n])
+		p.tag.n = 0
+		handle, suffix := tag_parts(tag)
+		head := tag_head(handle)
+		for h in p.handles {
+			if h.handle == handle {
+				head = h.prefix
+			}
+		}
+		ct = core_type(head, suffix)
+	}
+	if t_in.kind == .String && (ct == .None || ct == .Str) {
+		t.kind = .String
+		return t, true
+	}
+
+	raw_head := u64(1 if (t_in.kind == .String && t_in.spelling & tape.SPELLING_QUOTED != 0) else 0)
+	fault_at := t_in.lo - raw_head
+
+	if ct == .Str {
+		t.kind = .String
+		return t, true
+	}
+
+	stack: [512]u8 = ---
+	text: []u8
+	heap_buf: []u8
+	defer if heap_buf != nil {
+		delete(heap_buf, p.scratch)
+	}
+	span := p.src[t_in.lo:][:t_in.n]
+	if t_in.spelling & tape.SPELLING_DECODE != 0 {
+		need := decode_room(p.src, t_in, nil)
+		if need <= len(stack) {
+			s, dok := decode_scalar_bytes(span, t_in.spelling, stack[:])
+			if !dok {
+				return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
+			}
+			text = transmute([]u8)s
+		} else {
+			mem, merr := runtime.mem_alloc_non_zeroed(need, 1, p.scratch)
+			if merr != nil {
+				return t, oom_fault(p, fault_at)
+			}
+			heap_buf = mem
+			s, dok := decode_scalar_bytes(span, t_in.spelling, heap_buf)
+			if !dok {
+				return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
+			}
+			text = transmute([]u8)s
+		}
+	} else {
+		text = span
+	}
+
+	if ct == .Binary {
+		if !spell.base64_valid(text) {
+			return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
+		}
+		t.kind = .Bytes
+		t.spelling |= tape.SPELLING_DECODE
+		return t, true
+	}
+
+	class: Class
+	integer, strict, has_exp, has_point: bool
+	int_d, frac_d: u64
+	if p.dialect == .Core {
+		class, integer, strict, int_d, frac_d, has_exp, has_point = classify_number_lexical(text)
+	} else {
+		class, integer, int_d, frac_d, has_exp = classify_json_lexical(text)
+		strict = true
+	}
+	if ct != .None {
+		if !holds(ct, class, integer) {
+			return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
+		}
+	}
+
+	st := text_style_of(t_in.spelling)
+	switch {
+	case ct == .Null || (!has_tag && ct == .None && t_in.kind == .Plain && class == .Null):
+		t.kind = .Null
+		if t.role == .Key {
+			t.spelling |= tape.SPELLING_DECODE
+		} else {
+			t.spelling &~= tape.SPELLING_DECODE
+		}
+		return t, true
+	case ct == .Bool || (!has_tag && ct == .None && t_in.kind == .Plain && (class == .True || class == .False)):
+		t.kind = .True if class == .True else .False
+		if t.role == .Key {
+			t.spelling |= tape.SPELLING_DECODE
+		} else {
+			t.spelling &~= tape.SPELLING_DECODE
+		}
+		return t, true
+	case ct == .Int || ct == .Float || (!has_tag && ct == .None && t_in.kind == .Plain && class >= .Decimal):
+		t.kind = .Number
+		forced := ct == .Float && (class == .Hex || class == .Octal || class == .Decimal && integer)
+		#partial switch st {
+		case .Literal, .Folded:
+			nk := Number_Spelling.Block_Forced_Float if forced else .Block_Num
+			t.spelling = u16(nk) | (t_in.spelling & (tape.TEXT_STYLE | BLOCK_INDENT_MASK))
+		case .Single, .Double:
+			nk: Number_Spelling
+			if forced {
+				nk = .Quoted_Forced_Float
+			} else {
+				#partial switch class {
+				case .Decimal: nk = .Quoted_Decimal
+				case .Hex:     nk = .Quoted_Hex
+				case .Octal:   nk = .Quoted_Octal
+				case .Inf:     nk = .Quoted_Inf
+				case .Nan:     nk = .Quoted_Nan
+				}
+			}
+			t.spelling = u16(nk) | (t_in.spelling & tape.TEXT_STYLE)
+		case .Plain:
+			#partial switch class {
+			case .Inf:
+				t.spelling = u16(Number_Spelling.Inf)
+			case .Nan:
+				t.spelling = u16(Number_Spelling.Nan)
+			case .Hex:
+				t.spelling = u16(Number_Spelling.Forced_Float if forced else Number_Spelling.Hex)
+			case .Octal:
+				t.spelling = u16(Number_Spelling.Forced_Float if forced else Number_Spelling.Octal)
+			case .Decimal:
+				nk := Number_Spelling.Forced_Float if forced else (.Plain if strict else .Decimal)
+				sp := tape.number_spelling(u16(nk), int_d, frac_d)
+				if has_exp {
+					sp |= tape.NUMBER_EXP
+				}
+				if has_point {
+					sp |= tape.NUMBER_POINT
+				}
+				t.spelling = sp
+			}
+		}
+		return t, true
+	}
+
+	t.kind = .String
+	return t, true
 }

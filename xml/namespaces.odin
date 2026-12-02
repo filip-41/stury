@@ -1,10 +1,9 @@
 package xml
 
 import "base:intrinsics"
-import "base:runtime"
-import spell "../core/spell"
-import kernel "../core/kernel"
-import core "../core"
+import "stury:lib/base/spell"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
 
 // Namespaces in XML 1.0: the declarations in scope while a walk reads, and the judgement of the names of a tag against
 // them. An element's prefix may be declared by an attribute that follows the name, so a tag is judged at its end.
@@ -16,30 +15,20 @@ XMLNS_URI :: "http://www.w3.org/2000/xmlns/"
 
 // A declaration in scope: `prefix` is empty for the default namespace. `depth` is the open count of the element that
 // declared it, which pops it when it closes. The `uri` is the attribute's normalized value: its source bytes, or a
-// decode on the default heap when `owned`, which the pop frees. A declaration a stream's window moved past is `moved`:
-// its `uri` and then its `prefix` are copied into one owned block.
+// decode in a block of `owned` bytes from the read's allocator, which the pop frees, 0 for none.
 @(private)
 Ns_Entry :: struct {
 	prefix: Name_Ref,
 	uri:    Name_Ref,
 	depth:  u64,
-	owned:  bool,
-	moved:  bool,
-}
-
-// The bytes of a namespace entry's own block: its URI, and its prefix when it moved there.
-@(private)
-ns_bytes :: #force_inline proc "contextless" (entry: Ns_Entry) -> int {
-	return int(entry.uri.n) + (int(entry.prefix.n) if entry.moved else 0)
+	owned:  int,
 }
 
 // Frees the blocks the namespace entries own.
 @(private)
-ns_release :: proc "contextless" (entries: []Ns_Entry) {
+ns_release :: proc "contextless" (w: ^Walk($H, $LAX), entries: []Ns_Entry) {
 	for entry in entries {
-		if entry.owned {
-			runtime.heap_free(entry.uri.p)
-		}
+		ungrab(walk_grab(w), entry.uri.p, entry.owned)
 	}
 }
 
@@ -56,35 +45,31 @@ plain_value :: proc "contextless" (value: []u8) -> bool {
 }
 
 // The normalized value of an `xmlns` attribute written as `value`, of a `tokenized` type when it is, for a value that
-// is not its own. The decode is on the default heap, and `ok` is false when memory runs out.
+// is not its own, in a block of `size` bytes from the read's allocator. `ok` is false when memory runs out.
 @(private, cold)
-bound_uri :: proc "contextless" (w: ^Walk($H), value: []u8, tokenized: bool) -> (uri: []u8, ok: bool) {
+bound_uri :: proc "contextless" (w: ^Walk($H, $LAX), value: []u8, tokenized: bool) -> (uri: []u8, size: int, ok: bool) {
 	view: ^Dtd_View
 	src: []u8
-	size := len(value)
+	room := len(value)
 	if w.dtd != nil {
 		view, src = &w.dtd.view, w.dtd.src
-		size = max(size, int(min(expansion_room(view, src, value, 0), u64(max(int)))))
+		room = max(room, int(min(expansion_room(view, src, value, 0), u64(max(int)))))
 	}
-	buf := ([^]u8)(runtime.heap_alloc(max(size, 1), false))
+	size = max(room, 1)
+	buf := ([^]u8)(grab(walk_grab(w), size))
 	if buf == nil {
-		return nil, false
+		return nil, 0, false
 	}
-	s, _ := attribute_text(value, buf[:size], view, src, tokenized)
+	s, _ := attribute_text(value, buf[:room], view, src, tokenized)
 	// A collapsed value may start past the buffer's first byte, which the pop frees.
 	copy(buf[:len(s)], s)
-	return buf[:len(s)], true
+	return buf[:len(s)], size, true
 }
 
 // Whether the `n` bytes at `p` hold a colon.
 @(private)
 has_colon :: #force_inline proc "contextless" (p: [^]u8, n: int) -> bool #no_bounds_check {
-	for i in 0 ..< n {
-		if p[i] == ':' {
-			return true
-		}
-	}
-	return false
+	return kernel.index_byte(p[:n], ':') >= 0
 }
 
 // Whether the attribute name at `p` declares a namespace: `xmlns`, or `xmlns:` and a prefix.
@@ -123,7 +108,7 @@ ncname_start :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
 
 // Finds the declaration of `prefix` in scope. The default namespace is the empty prefix.
 @(private)
-bound :: proc "contextless" (w: ^Walk($H), prefix: string) -> (uri: Name_Ref, found: bool) #no_bounds_check {
+bound :: proc "contextless" (w: ^Walk($H, $LAX), prefix: string) -> (uri: Name_Ref, found: bool) #no_bounds_check {
 	for i := int(w.ns_len) - 1; i >= 0; i -= 1 {
 		e := &w.ns[i]
 		if int(e.prefix.n) == len(prefix) && string(e.prefix.p[:e.prefix.n]) == prefix {
@@ -135,13 +120,13 @@ bound :: proc "contextless" (w: ^Walk($H), prefix: string) -> (uri: Name_Ref, fo
 
 // What the namespace rules make of the attribute at `name` of `n` bytes, whose value runs from `value` to `value_end`, in
 // the tag with `e` open elements and `colon` when the name holds one: a declaration is recorded, and either marks the tag
-// for the check of its names at its end. Returns the rule it breaks, or `.No_Memory`.
+// for the check of its names at its end. Returns the rule it breaks, or `NO_MEMORY`.
 @(private)
-attribute_scope :: #force_no_inline proc "contextless" (w: ^Walk($H), name: [^]u8, n: int, value, value_end: [^]u8, e: u64, colon: bool) -> (kind: core.Fault_Kind, detail: Detail) {
+attribute_scope :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: int, value, value_end: [^]u8, e: u64, colon: bool) -> (kind: tape.Fault_Kind, detail: Detail) {
 	if declares_ns(name, n) {
 		rule, no_memory := declare(w, name, n, value[:intrinsics.ptr_sub(value_end, value)], e)
 		if no_memory {
-			return .No_Memory, .None
+			return NO_MEMORY, .None
 		}
 		if rule != .None {
 			return .Bad_Char, rule
@@ -153,33 +138,42 @@ attribute_scope :: #force_no_inline proc "contextless" (w: ^Walk($H), name: [^]u
 	return .None, .None
 }
 
+// `ATTR_MARK_TOKENIZED` when the DTD declares the attribute `name` of `n` bytes, in the tag with `e` open elements, of
+// a type other than `CDATA`, else `{}`.
+@(private, cold)
+tokenized_bit :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), e: u64, name: [^]u8, n: int) -> tape.Fact_Marks {
+	f := w.stack[e - 1]
+	a := attr_decl(&w.dtd.view, f.tag[1:][:f.name_n], name[:n])
+	return ATTR_MARK_TOKENIZED if a != nil && a.tokenized else {}
+}
+
 // Records the declaration the attribute `name` of `n` bytes makes, valued `value`, in the tag with `e` open elements.
 // Returns the rule it breaks, and whether memory ran out.
 @(private)
-declare :: proc "contextless" (w: ^Walk($H), name: [^]u8, n: int, value: []u8, e: u64) -> (rule: Detail, no_memory: bool) {
+declare :: proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: int, value: []u8, e: u64) -> (rule: Detail, no_memory: bool) {
 	value := value
 	tokenized := false
 	if w.dtd != nil {
-		f := w.frames[e - 1]
+		f := w.stack[e - 1]
 		if a := attr_decl(&w.dtd.view, f.tag[1:][:f.name_n], name[:n]); a != nil {
 			tokenized = a.tokenized
 		}
 	}
-	owned := tokenized || !plain_value(value)
-	if owned {
-		decoded, ok := bound_uri(w, value, tokenized)
+	owned := 0
+	if tokenized || !plain_value(value) {
+		decoded, size, ok := bound_uri(w, value, tokenized)
 		if !ok {
 			return .None, true
 		}
-		value = decoded
+		value, owned = decoded, size
 	}
 	entry := Ns_Entry {
 		uri   = {raw_data(value), u64(len(value))},
 		depth = e,
 		owned = owned,
 	}
-	defer if owned && rule != .None {
-		runtime.heap_free(raw_data(value))
+	defer if rule != .None {
+		ungrab(walk_grab(w), raw_data(value), owned)
 	}
 	reserved := string(value) == XML_URI || string(value) == XMLNS_URI
 	if n == 5 {
@@ -207,11 +201,9 @@ declare :: proc "contextless" (w: ^Walk($H), name: [^]u8, n: int, value: []u8, e
 	}
 	if w.ns_len == w.ns_cap {
 		cap := max(8, 2 * w.ns_cap)
-		grown := runtime.heap_resize(w.ns, int(cap) * size_of(Ns_Entry))
+		grown := regrab(walk_grab(w), w.ns, int(w.ns_cap) * size_of(Ns_Entry), int(cap) * size_of(Ns_Entry))
 		if grown == nil {
-			if owned {
-				runtime.heap_free(raw_data(value))
-			}
+			ungrab(walk_grab(w), raw_data(value), owned)
 			return .None, true
 		}
 		w.ns, w.ns_cap = ([^]Ns_Entry)(grown), cap
@@ -231,7 +223,7 @@ Expanded :: struct {
 // scope: the element's prefix, each attribute's prefix, and that no two attributes share a namespace and a local
 // name. The defaults `dtd` gives the tag count as its attributes.
 @(private, cold)
-tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H), tag, tag_end: [^]u8, dtd: ^Dtd = nil) -> (kind: core.Fault_Kind, rule: Detail) {
+tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), tag, tag_end: [^]u8, dtd: ^Dtd = nil) -> (kind: tape.Fault_Kind, rule: Detail) {
 	q, _ := name_end(tag[1:], tag_end)
 	n := intrinsics.ptr_sub(q, tag[1:])
 	if k, ok := qname(tag[1:], n); !ok {
@@ -247,9 +239,7 @@ tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H), tag, tag_end: [^
 	}
 	seen := Expanded_Set{}
 	seen.list = seen.stack[:]
-	defer if seen.heap != nil {
-		runtime.heap_free(seen.heap)
-	}
+	defer ungrab(walk_grab(w), seen.heap, len(seen.list) * size_of(Expanded))
 	p := q
 	for {
 		p = kernel.skip_ws(p, tag_end)
@@ -274,7 +264,7 @@ tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H), tag, tag_end: [^
 	if dtd != nil {
 		for i := dtd_find(&dtd.view, .Element, tag[1:][:n]); i != NO_DECL; i = dtd.attrs[i].next {
 			a := dtd.attrs[i]
-			name_at := w.base[a.fact_lo:]
+			name_at := raw_data(dtd.bytes[a.name_lo:])
 			if !a.defaulted || tag_has(w, name_at, u64(a.name_n)) {
 				continue
 			}
@@ -286,7 +276,7 @@ tag_names :: #force_no_inline proc "contextless" (w: ^Walk($H), tag, tag_end: [^
 	return .None, .None
 }
 
-// The expanded names of a tag's attributes, in `stack` up to eight and then on the default heap.
+// The expanded names of a tag's attributes, in `stack` up to eight and then in a block of the read's allocator.
 @(private)
 Expanded_Set :: struct {
 	stack: [8]Expanded,
@@ -298,7 +288,7 @@ Expanded_Set :: struct {
 // Judges the attribute name of `an` bytes at `name_at`, which no declaration names: its prefix is bound, and its
 // expanded name is not in `seen`, which it joins.
 @(private)
-expanded_add :: proc "contextless" (w: ^Walk($H), seen: ^Expanded_Set, name_at: [^]u8, an: int) -> (kind: core.Fault_Kind, rule: Detail) {
+expanded_add :: proc "contextless" (w: ^Walk($H, $LAX), seen: ^Expanded_Set, name_at: [^]u8, an: int) -> (kind: tape.Fault_Kind, rule: Detail) {
 	if declares_ns(name_at, an) {
 		return .None, .None
 	}
@@ -320,14 +310,12 @@ expanded_add :: proc "contextless" (w: ^Walk($H), seen: ^Expanded_Set, name_at: 
 		}
 	}
 	if seen.count == len(seen.list) {
-		grown := ([^]Expanded)(runtime.heap_alloc(2 * len(seen.list) * size_of(Expanded), false))
+		grown := ([^]Expanded)(grab(walk_grab(w), 2 * len(seen.list) * size_of(Expanded)))
 		if grown == nil {
-			return .No_Memory, .None
+			return NO_MEMORY, .None
 		}
 		intrinsics.mem_copy_non_overlapping(grown, raw_data(seen.list), len(seen.list) * size_of(Expanded))
-		if seen.heap != nil {
-			runtime.heap_free(seen.heap)
-		}
+		ungrab(walk_grab(w), seen.heap, len(seen.list) * size_of(Expanded))
 		seen.heap, seen.list = grown, grown[:2 * len(seen.list)]
 	}
 	local := Name_Ref{name_at[k + 1:], u64(an - k - 1)}

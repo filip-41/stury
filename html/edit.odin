@@ -1,839 +1,844 @@
 package html
 
-// HTML's edit services. Edits are committed through `compose.markup_commit`, which holds the edits every markup format
-// shares, over the elements HTML spells. A new value is written by the serialization's rules, and a scalar is escaped as
-// the element it goes in reads it. An edit that writes at a node the tree construction made, which no bytes of the
-// source spell where it stands, is `.Frozen`.
-//
-// The result is read again, and one whose tree is not the edited tree is `.Bad_Result`. A node the edits leave must
-// read as it did, and the content an edit wrote must read in the full text as it reads alone in its element, as a
-// fragment.
-
 import "base:runtime"
+import "core:container/handle_map"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
-import core "../core"
-import compose "../core/compose"
-import typed "../core/typed"
-import write "../core/write"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 
-@(private, rodata)
-EDIT := core.Edit_Services {
-	key_text = compose.markup_key_text,
-	spell    = edit_spell,
-	relocate = edit_relocate,
-	frozen   = frozen,
-	commit   = edit_commit,
-}
+// Byte-preserving HTML5 editing over `edit.Overlay` and `edit.commit_markup`.
 
-// The byte `edit_spell` writes before a scalar's text. The content it goes in escapes it. The input stream reads U+0001
-// as a parse error, so a relocated content that opens with it is refused, since it would read as a scalar.
-@(private)
-SCALAR :: "\x01"
+Overlay :: edit.Overlay
+Handle :: edit.Handle
+Edit_Value :: edit.Edit_Value
+Edit_Options :: edit.Options
+Edit_Error :: edit.Error
+Commit_Result :: edit.Commit_Result
 
-// The byte `edit_spell` writes before an object's members. The commit reads them back in the element they go in, as a
-// fragment whose context is that element. A relocated content that opens with it is refused.
-@(private = "file")
-MEMBERS :: "\x02"
-
-// Returns an edit list over `doc`. A document an entry point reads holds no edit services, so the list takes HTML's.
-edit_list_init :: proc(doc: ^core.Document, $S: Spec, allocator := context.allocator) -> core.Edit_List {
-	list := core.edit_list_init(doc, allocator)
-	list.edit = &EDIT
-	return list
-}
-
-// Returns the source bytes `list`'s edits make, as `compose.commit` does, in the document's own spec or in `spec`. A
-// program that names a spec links every spec's passes.
-commit :: proc {commit_own, commit_as}
-
-@(private)
-commit_own :: proc(list: ^core.Edit_List, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, nil, allocator)
-}
-
-@(private)
-commit_as :: proc(list: ^core.Edit_List, spec: Spec, allocator := context.allocator) -> (out: []u8, dropped: int, err: core.Error) {
-	return compose.commit(list, as(spec), allocator)
-}
-
-// Makes `v` the value at every answer of `path` over `src` and returns the new text, which the caller frees with
-// `allocator`. Every byte the edit does not reach is kept. A `typed.Raw` is an element's content as HTML, a struct, a
-// slice or a map is built by `plan`, and any other value is written as an element's content. A `Name` the path ends in
-// that its element lacks is inserted as its last child.
-set :: proc(src: []u8, $S: Spec, path: core.Path, v: any, plan: ^typed.Plan = nil, opts := Options{}, read := core.Query_Options{}, allocator := context.allocator) -> (out: []u8, err: core.Error) {
-	return write.set_with(src, bound_as(S, opts), build_handle, &EDIT, path, v, plan, read, allocator)
-}
-
-// Spells a value an edit writes as an element's content: null as none, a scalar as `SCALAR` and its text, an object as
-// `MEMBERS` and its members written compact, and an array as `ITEM` before each item's content.
-@(private)
-edit_spell :: proc(_: ^core.Document, v: core.Value, opts: core.Write_Options, _: string, _: bool, _: u64, allocator: runtime.Allocator) -> ([]u8, core.Error) {
-	spill: [write.ROOM_MAX]u8 = ---
-	w := Writer{opts = opts}
-	w.opts.pretty = false
-	write.init(&w.out, &spill, allocator)
-	kind := put_content(&w, v, true)
-	text, err := write.finish(&w.out, {kind = kind})
-	return text, core.error_of(err)
-}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 @(private = "file")
-put_content :: proc(w: ^Writer, value: core.Value, top: bool) -> core.Typed_Error_Kind {
-	v := core.plain(value)
-	#partial switch core.kind(v) {
-	case .Null:
-		return .None
-	case .Array:
-		if !top {
-			return .Unwritable
-		}
-		n := 0
-		it := core.children(v)
-		for item in core.child_next(&it) {
-			write.put_byte(&w.out, compose.MARKUP_ITEM[0])
-			put_content(w, item, false) or_return
-			n += 1
-		}
-		return .None if n > 0 else .Unwritable
-	case .Object:
-		spill: [write.ROOM_MAX]u8 = ---
-		members := Writer{opts = w.opts}
-		write.init(&members.out, &spill, context.temp_allocator)
-		_, kind := put_members(&members, v, 0, false)
-		text, err := write.finish(&members.out, {kind = kind})
-		if err.kind != .None {
-			return err.kind
-		}
-		if len(text) == 0 {
-			return .Unwritable
-		}
-		write.put_byte(&w.out, MEMBERS[0])
-		write.put_text(&w.out, string(text))
-		return .None
-	}
-	write.put_byte(&w.out, SCALAR[0])
-	write.put_text(&w.out, write.value_scalar_text(v, w.buf[:], write.MARKUP_TREE) or_return)
-	return .None
-}
-
-// The content of node `node`, as `edit_spell` writes a value: an element's between its tags, a raw text's escaped, and
-// the root element for the document. Content that opens with `SCALAR` or `MEMBERS` is refused.
-@(private)
-edit_relocate :: proc(doc: ^core.Document, node: core.Node_Index, _: core.Site, allocator: runtime.Allocator) -> ([]u8, bool) {
-	context.allocator = context.temp_allocator
-	if node != core.ROOT && doc.nodes[node].kind != .Object && raw_text(core.node_string(doc, node - 1)) {
-		escaped, ok := escape(core.node_string(doc, node), allocator)
-		return transmute([]u8)escaped, ok
-	}
-	lo, hi := compose.markup_content(doc, &MARKUP, node)
-	if lo < hi && (doc.src[lo] == SCALAR[0] || doc.src[lo] == MEMBERS[0]) {
-		return nil, false
-	}
-	return slice.clone(doc.src[lo:hi], allocator), true
-}
-
-@(private, rodata)
-MARKUP := compose.Markup {
-	element = element_of,
-	is_name = proc(name: []u8) -> bool {
-		if len(name) == 0 || name[0] - 'a' >= 26 {
-			return false
-		}
-		for c in name {
-			if c - 'A' < 26 || is_space(c) || c == '/' || c == '>' || c == 0 {
-				return false
-			}
-		}
-		return true
-	},
-	fact = edit_fact,
-	content = edit_content,
-	rules = rules_of,
-	refusals = {
-		.Reordered = u8(Detail.Reordered),
-		.Not_Name = u8(Detail.Not_Name),
-		.Text_Markup = u8(Detail.Text_Markup),
-		.Nested_Array = u8(Detail.Nested_Array),
-		.Comment_Body = u8(Detail.Comment_Body),
-		.Attribute_Body = u8(Detail.Attribute_Body),
-		.No_Place = u8(Detail.No_Place),
-		.Void = u8(Detail.Void),
-	},
-}
-
-// Whether HTML element `name` reads its text as written, or with references only, so that it holds no element.
-@(private = "file")
-raw_text :: proc(name: string) -> bool {
-	return is_raw(name) || name == "title" || name == "textarea"
-}
-
-// Escapes `text` as the serialization escapes a text, into a buffer from `allocator`.
-@(private = "file")
-escape :: proc(text: string, allocator: runtime.Allocator) -> (string, bool) {
-	spill: [write.ROOM_MAX]u8 = ---
-	w := Writer{}
-	write.init(&w.out, &spill, allocator)
-	out, err := write.finish(&w.out, {kind = put_escaped(&w, text, false)})
-	return string(out), err.kind == .None
-}
-
-// The content `text` is written as in element `name`: a scalar's text escaped, or as it stands in a raw text element.
-// Markup stands as it is, and a void element or an element that holds only text refuses it.
-@(private = "file")
-edit_content :: proc(name, text: string, allocator: runtime.Allocator) -> (out: string, void: bool, refusal: Maybe(compose.Markup_Refusal)) {
-	scalar := strings.has_prefix(text, SCALAR)
-	body := text[1:] if scalar || strings.has_prefix(text, MEMBERS) else text
-	switch {
-	case is_void(name):
-		if len(body) > 0 {
-			return "", true, .Void
-		}
-		return "", true, nil
-	case scalar && is_raw(name):
-		out = body
-	case !scalar && raw_text(name) && strings.contains_any(body, "<&" if is_raw(name) else "<"):
-		return "", false, .Text_Markup
-	case scalar:
-		escaped, ok := escape(body, allocator)
-		if !ok {
-			return "", false, .Text_Markup
-		}
-		out = escaped
-	case:
-		out = body
-	}
-	// A read drops the line end that opens the text of `pre`, `listing` and `textarea`.
-	if scalar && keeps_space(name) && strings.has_prefix(body, "\n") {
-		out = strings.concatenate({"\n", out}, allocator)
-	}
-	return out, false, nil
-}
-
-// Whether `body` is a comment that HTML reads back as written, or with `.Attribute` a single attribute whose name has
-// no capitals, which HTML would fold.
-@(private = "file")
-edit_fact :: proc(role: core.Role, body: string) -> bool {
-	if role != .Attribute {
-		return holds_comment(body)
-	}
-	Tag_Read :: struct {
-		tags, attrs, errors: int,
-		hi:                  u64,
-		name:                Span,
-	}
-	on :: proc "contextless" (r: ^Tag_Read, t: ^Html_Token) -> Token_Action {
-		#partial switch t.kind {
-		case .Error:
-			r.errors += 1
-		case .Start_Tag:
-			r.tags, r.attrs, r.hi = r.tags + 1, len(t.attrs), t.hi
-			if len(t.attrs) > 0 {
-				r.name = t.attrs[0].name
-			}
-		case:
-			r.tags += 1
-		}
-		return .Next
-	}
-	tag := strings.concatenate({"<x ", body, ">"}, context.temp_allocator)
-	r: Tag_Read
-	_, fault, _ := tokenize(transmute([]u8)tag, &r, on, allocator = context.temp_allocator)
-	if fault != nil || r.errors != 0 || r.tags != 1 || r.attrs != 1 || r.hi != u64(len(tag)) {
-		return false
-	}
-	for c in tag[r.name.lo:][:r.name.n] {
-		if 'A' <= c && c <= 'Z' {
-			return false
-		}
-	}
-	return true
-}
+Edit_Build_Ctx :: struct { spec: Spec, opts: Options }
 
 @(private = "file")
-tag_end :: proc(src: []u8, lo: u64) -> u64 {
-	on :: proc "contextless" (hi: ^u64, t: ^Html_Token) -> Token_Action {
-		if t.kind != .Start_Tag && t.kind != .End_Tag {
-			return .Next
-		}
-		hi^ = t.hi
-		return .Stop
+edit_build_opts :: proc "contextless" (base: ^tape.Document, ov: ^Overlay = nil, min_extra := 0) -> Options {
+	opts: Options
+	need := u64(min_extra) + 64
+	if base != nil {
+		if doc_inferred(base) { opts.format = Xml_Options{infer = true} }
+		need += u64(len(base.nodes))
 	}
-	hi := u64(len(src))
-	tokenize(src, &hi, on, from = lo, allocator = context.temp_allocator)
-	return hi
+	if ov != nil { need += u64(edit.overlay_node_count(ov)) }
+	if need > tape.DEFAULT_DEPTH { opts.budget.depth = u32(min(need, u64(max(u32)))) }
+	return opts
 }
 
-@(private = "file")
-end_tag_at :: proc(src: []u8, at: u64, name: string) -> bool {
-	lo := at + 2
-	hi := lo + u64(len(name))
-	if hi >= u64(len(src)) || src[at] != '<' || src[at + 1] != '/' || !fold_name_equal(src[lo:hi], name) {
-		return false
-	}
-	return is_space(src[hi]) || src[hi] == '/' || src[hi] == '>'
-}
+commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	if ov == nil || ov.base == nil { return {}, edit.refuse(.No_Document, "commit requires an initialized overlay") }
+	eff_opts := opts
+	eff_opts.target = as(resolved)
 
-// The element of value `v`, the root element for the document, or the whole text for a fragment. An implied element has
-// no tags. Its start tag ends where the tokenizer ends it. An element with child elements has an end tag when the last
-// tag in it closes its name past its last child. One without child elements has one when the tag after its text and
-// comments does.
-@(private = "file")
-element_of :: proc(doc: ^core.Document, v: core.Node_Index) -> (e: compose.Markup_Element) {
-	src := doc.src
-	if v == core.ROOT {
-		if Spec(doc.as.spec) == .Fragment {
-			e.close, e.hi = u64(len(src)), u64(len(src))
-			return e
-		}
-		return element_of(doc, core.ROOT + 2)
-	}
-	k, n := doc.nodes[v - 1], doc.nodes[v]
-	name := core.node_string(doc, v - 1)
-	if k.n == 0 {
-		e.lo, e.name, e.open = k.lo, k.lo, k.lo
-	} else {
-		e.lo, e.name = k.lo - 1, k.lo + u64(k.n)
-		e.open = tag_end(src, e.lo)
-	}
-	if n.kind == .Object {
-		e.hi = close_end(doc, v)
-		e.close = e.hi
-		last := core.NO_NODE
-		it := core.pairs(doc, v)
-		for _, m in core.pair_next(&it) {
-			last = m
-		}
-		after := e.open
-		switch {
-		case last == core.NO_NODE:
-		case doc.nodes[last].kind == .Object:
-			after = close_end(doc, last)
-		case core.key_equals(doc, last - 1, core.MARKUP_TEXT):
-			after = doc.nodes[last].lo + u64(doc.nodes[last].n)
-		case:
-			after = element_of(doc, last).hi
-		}
-		for lt := e.hi; lt > after; lt -= 1 {
-			if src[lt - 1] == '<' {
-				if end_tag_at(src, lt - 1, name) && tag_end(src, lt - 1) == e.hi {
-					e.close, e.end_tag = lt - 1, true
-				}
-				break
-			}
-		}
-		return e
-	}
-	c := max(e.open, n.lo + u64(n.n))
-	if n.kind == .Plain && n.spelling & TEXT_PIECES != 0 {
-		c = max(e.open, min(c, text_before_read_on(doc, n.lo)))
-	}
-	for f in core.all_facts(doc, v) {
-		if (f.role == .Comment || f.role == .Instruction) && f.lo >= e.open {
-			c = max(c, f.lo + u64(f.n))
-		}
-	}
-	e.close, e.hi = c, c
-	if end_tag_at(src, c, name) {
-		e.hi, e.end_tag = tag_end(src, c), true
-	} else if k.n > 0 && Namespace(k.spelling >> KEY_NS_SHIFT & 3) != .Html && c == e.open && src[e.open - 2] == '/' {
-		e.open, e.close, e.empty = e.open - 2, e.open - 2, true
-	}
-	return e
-}
+	pre_check_overlay(ov) or_return
+	eb := Edit_Build_Ctx{spec = resolved, opts = edit_build_opts(ov.base, ov)}
 
-// The end of the text at `lo` before the white space the tree read into it past tokens it ignored, which the commit
-// treats as text past the element's span.
-@(private = "file")
-text_before_read_on :: proc(doc: ^core.Document, lo: u64) -> u64 {
-	pieces, _ := text_pieces(doc.state, lo)
-	k := len(pieces) - 1
-	for ; k > 0 && pieces[k].lo > pieces[k - 1].lo + u64(pieces[k - 1].n); k -= 1 {
-		for c in doc.src[pieces[k].lo:][:pieces[k].n] {
-			if !is_space(c) {
-				return pieces[k].lo + u64(pieces[k].n)
-			}
+	if ov.root != edit.NO_HANDLE {
+		if rn, ok := edit.get_node(ov, ov.root); ok && rn.state == .Replaced && rn.val.kind == .Raw {
+			return commit_raw_root(ov, rn, resolved, eb.opts, allocator)
 		}
 	}
-	return pieces[k].lo + u64(pieces[k].n) if k >= 0 else lo
-}
 
-@(private)
-edit_commit :: proc(list: ^core.Edit_List, spec: u8, allocator: runtime.Allocator) -> (out: []u8, dropped: int, err: core.Document_Error) {
-	for e in list.edits {
-		if at := written_at(list.doc, e); constructed(list.doc, at) || e.op == .Reorder && moves_constructed(list.doc, e.node) {
-			return nil, 0, {kind = .Frozen, at = u64(e.node), inner = {rules = &RULES, detail = u8(Detail.Constructed)}}
+	mspec := edit.Markup_Spec {
+		target         = as(resolved),
+		self_closing   = false,
+		case_fold      = true,
+		multi_root     = resolved == .Fragment,
+		element        = html_element_of,
+		is_name        = html_is_markup_name_bytes,
+		is_void        = is_void_ci,
+		comment_valid  = html_comment_valid_cb,
+		spell_content  = html_spell_content,
+		spell_attr_val = html_spell_attr_val,
+		data           = &eb,
+	}
+
+	read_ons := collect_read_ons(ov, ov.allocator) or_return
+	defer destroy_read_ons(&read_ons, ov.allocator)
+
+	if len(read_ons) == 0 {
+		res = edit.commit_markup(ov, &mspec, eff_opts, allocator) or_return
+		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, false); rerr != nil {
+			edit.destroy_commit_result(&res)
+			return {}, rerr
 		}
+		return res, nil
 	}
-	// The settled list shares the list's parents, which the list frees.
-	if core.parents_of(list) == nil {
-		return nil, 0, {kind = .No_Memory}
-	}
-	// The text past an element that a value keeps reads into it only while the edit leaves the tokens before that text
-	// ignored. An edit that ends the select or table they were ignored in makes them close elements, so the value is
-	// then written whole and the text cut.
+
 	for keep in ([?]bool{true, false}) {
-		edits, cut, kept := settle_read_on(list, keep)
-		defer delete(edits)
-		defer delete(cut)
-		settled := list^
-		settled.edits = edits
-		out, err = compose.markup_commit(&settled, &MARKUP, allocator, cut[:])
-		if err.kind != .None {
-			return nil, 0, err
-		}
-		if err = reread(&settled, out); err.kind != .None {
-			delete(out, allocator)
-			if kept && err.kind == .Bad_Result {
-				continue
+		if keep && !apply_keep_trim(read_ons[:]) { continue }
+		res, err = edit.commit_markup(ov, &mspec, eff_opts, allocator)
+		if keep { restore_keep_trim(read_ons[:]) }
+		if err != nil { return {}, err }
+		if !keep {
+			if cerr := apply_read_on_cuts(&res, read_ons[:], allocator); cerr != nil {
+				edit.destroy_commit_result(&res)
+				return {}, cerr
 			}
-			return nil, 0, err
 		}
-		return out, 0, {}
+		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, true); rerr != nil {
+			edit.destroy_commit_result(&res)
+			if keep { continue }
+			return {}, rerr
+		}
+		return res, nil
 	}
-	return nil, 0, err
+	return {}, err
 }
 
-// The member value whose bytes edit `e` writes at. For an insert it is the member the insert goes before, or the last
-// one it goes after. For a renamed key it is the key's value, and for any other edit the node the edit names.
-@(private = "file")
-written_at :: proc(doc: ^core.Document, e: core.Edit) -> core.Node_Index {
-	switch {
-	case e.op == .Insert:
-		at := core.NO_NODE
-		i := 0
-		it := core.pairs(doc, e.node)
-		for _, v in core.pair_next(&it) {
-			if i <= int(e.at) {
-				at = v
-			}
-			i += 1
-		}
-		return at
-	case e.op == .Set && e.role == .Key:
-		return e.node + 1
-	}
-	return e.node
+commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	res = commit(ov, resolved, opts, allocator) or_return
+	defer if err != nil { edit.destroy_commit_result(&res) }
+	eff_opts := opts
+	eff_opts.target = as(resolved)
+	eb := Edit_Build_Ctx{spec = resolved, opts = edit_build_opts(ov.base, ov, len(res.bytes))}
+	doc = edit.splice_document(ov.base, &res, eff_opts, html_walk_fragment_cb, &eb, html_full_build_cb, &eb, allocator) or_return
+	return doc, res, nil
 }
 
-// Whether a reorder of element `c` would move a member the tree construction made.
+@(private)
+walk_fragment :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec := Spec.Fragment, allocator := context.allocator) -> (edit.Fragment_Tape, tape.Error) {
+	return walk_fragment_with_opts(src, range, ctx, spec, edit_build_opts(ctx.base, nil, int(range.hi - range.lo)), allocator)
+}
+
 @(private = "file")
-moves_constructed :: proc(doc: ^core.Document, c: core.Node_Index) -> bool {
-	it := core.pairs(doc, c)
-	for _, v in core.pair_next(&it) {
-		if constructed(doc, v) {
-			return true
+walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+	if ctx.base != nil && ctx.base.ext != nil {
+		full := build(src, spec, opts, allocator) or_return
+		return edit.Fragment_Tape{full_doc = full, allocator = allocator}, nil
+	}
+	el_name, el_ns, el_owned := "div", Namespace.Html, false
+	if ctx.base != nil && ctx.base_node != tape.ROOT && int(ctx.base_node) > 0 && int(ctx.base_node) < len(ctx.base.nodes) {
+		el_name = scalar_name_of(ctx.base, ctx.base_node - 1, allocator)
+		el_ns = key_namespace(ctx.base.nodes[ctx.base_node - 1])
+		el_owned = true
+	}
+	defer if el_owned { delete(el_name, allocator) }
+	d := build_fragment(src[range.lo:range.hi], {context_name = el_name, context_namespace = el_ns}, opts, allocator) or_return
+	out_ft, merr := edit.shift_fragment_tape(&d, range.lo, 1, 0, allocator)
+	if merr != nil { return {}, merr }
+	return out_ft, nil
+}
+
+@(private = "file")
+html_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f == as(.Html) { return .Html, true }
+	if f == as(.Fragment) { return .Fragment, true }
+	return .Html, false
+}
+
+@(private = "file", require_results)
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Html, tape.Bad_Option{"spec"}
+	}
+	if opts.target != nil {
+		s, ok := html_spec_of(opts.target)
+		if !ok {
+			return .Html, tape.Bad_Option{"target"}
+		}
+		return s, nil
+	}
+	if s, ok := spec.?; ok {
+		return s, nil
+	}
+	if ov != nil && ov.base != nil {
+		if s, ok := html_spec_of(ov.base.format); ok {
+			return s, nil
+		}
+	}
+	return .Html, nil
+}
+
+@(private = "file")
+html_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
+	eb := (^Edit_Build_Ctx)(data)
+	return walk_fragment_with_opts(src, range, ctx, eb.spec, eb.opts, allocator)
+}
+
+@(private = "file")
+html_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
+	eb := (^Edit_Build_Ctx)(data)
+	return build(src, eb.spec, eb.opts, allocator)
+}
+
+@(private = "file")
+commit_raw_root :: proc(ov: ^Overlay, rn: ^edit.Edit_Node, spec: Spec, build_opts: Options, allocator: runtime.Allocator) -> (Commit_Result, Edit_Error) {
+	el := html_element_of(ov.base, tape.ROOT)
+	out_len := len(ov.base.src) - int(el.hi - el.lo) + len(rn.val.text)
+	bytes, err := runtime.mem_alloc_non_zeroed(out_len, 1, allocator)
+	if err != nil { return {}, err }
+	w := copy(bytes, ov.base.src[:el.lo])
+	w += copy(bytes[w:], rn.val.text)
+	copy(bytes[w:], ov.base.src[el.hi:])
+	splices, serr := make([]edit.Splice_Record, 1, allocator)
+	if serr != nil { delete(bytes, allocator); return {}, serr }
+	splices[0] = {base_node = tape.ROOT, src_lo = el.lo, src_hi = el.hi, dst_lo = el.lo, dst_hi = el.lo + u64(len(rn.val.text)), subtree_only = true, full_rewalk = true}
+	if rerr := reread_verify(ov, spec, build_opts, bytes, allocator, true); rerr != nil {
+		delete(bytes, allocator); delete(splices, allocator)
+		return {}, rerr
+	}
+	return Commit_Result{bytes = bytes, splices = splices, allocator = allocator}, nil
+}
+
+@(private = "file")
+pre_check_overlay :: proc(ov: ^Overlay) -> Edit_Error {
+	doc := ov.base
+	if ov.has_structural && ov.unlinked_parents { edit.ensure_linked(ov) or_return }
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in edit.dynamic_iter_next(&it) {
+		if !n.has_edits { continue }
+		v, bv := n.base, edit.node_base_container(n)
+		if v != tape.NO_NODE && (n.state == .Replaced || len(n.facts) > 0) {
+			if is_constructed_node(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit node implied, moved or copied by tree construction", v) }
+			if is_split_text(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit text split across tags", v) }
+		}
+		if bv != tape.NO_NODE && n.delta != nil { check_delta_edits(doc, bv, n.delta) or_return }
+		void_base := false
+		if bv != tape.NO_NODE && bv != tape.ROOT && int(bv) < len(doc.nodes) && key_namespace(doc.nodes[bv - 1]) == .Html {
+			vbuf: [64]u8 = ---
+			vname, v_owned := key_name_temp(doc, bv - 1, vbuf[:], ov.allocator)
+			void_base = is_void_ci(vname)
+			if v_owned { delete(vname, ov.allocator) }
+		}
+		for f in n.facts {
+			if f.deleted { continue }
+			err_node := bv if bv != tape.NO_NODE else v
+			#partial switch f.kind {
+			case .Comment, .Comment_Inline, .Comment_Foot:
+				if f.kind == .Comment_Foot && void_base { return edit.refuse(.Fact_No_Place, "void HTML element cannot hold foot comment", err_node) }
+				for b in f.values { if !holds_comment(b) { return edit.refuse(.Fact_No_Place, "invalid HTML comment body", err_node) } }
+			case .Attribute:
+				if !html_attr_name_ok(doc, bv, f.attr) { return edit.refuse(.Bad_Name, "invalid HTML attribute name", err_node) }
+			}
+		}
+		if n.state == .Replaced { check_replaced_subtree(ov, n) or_return }
+	}
+	return nil
+}
+
+@(private)
+Child_Pair :: struct { k, v: tape.Node_Index }
+
+@(private = "file")
+check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^edit.Container_Delta) -> Edit_Error {
+	children := collect_children_pairs(doc, container, doc.allocator) or_return
+	defer delete(children, doc.allocator)
+	if len(d.order) > 0 {
+		for ch in children {
+			if is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, "cannot reorder container with constructed element", container) }
+			if tape.is_text_key(doc.nodes[ch.k]) { return edit.refuse(.Layout_Reflow_Needed, "cannot reorder container holding #text", container) }
+		}
+	}
+	for ins in d.inserted_members {
+		if ins.key != tape.TEXT_KEY && !is_html_name(ins.key) { return edit.refuse(.Bad_Name, "invalid HTML element name", container) }
+		target := container if len(children) == 0 else children[ins.at if ins.at >= 0 && ins.at < len(children) else len(children) - 1].v
+		if is_constructed_node(doc, target) { return edit.refuse(.Invalid_Result, "cannot insert beside constructed element", container) }
+	}
+	buf: [256]u8 = ---
+	check_match :: proc(doc: ^tape.Document, children: []Child_Pair, want: string, buf: []u8, msg: string) -> Edit_Error {
+		for ch in children {
+			ck, owned := key_name_temp(doc, ch.k, buf, doc.allocator)
+			matched := ck == want
+			if owned { delete(ck, doc.allocator) }
+			if matched && is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, msg, ch.v) }
+		}
+		return nil
+	}
+	for dk in d.deleted_keys { check_match(doc, children, dk, buf[:], "cannot delete constructed element") or_return }
+	for r in d.renamed_members {
+		if r.new_key != tape.TEXT_KEY && !is_html_name(r.new_key) { return edit.refuse(.Bad_Name, "invalid HTML element name", container) }
+		check_match(doc, children, r.old_key, buf[:], "cannot rename constructed element") or_return
+	}
+	return nil
+}
+
+@(private = "file")
+check_replaced_subtree :: proc(ov: ^Overlay, root_n: ^edit.Edit_Node) -> Edit_Error {
+	stack := make([dynamic]Handle, 0, 8, ov.allocator) or_return
+	defer delete(stack)
+	append(&stack, root_n.handle) or_return
+	for len(stack) > 0 {
+		n, ok := edit.get_node(ov, pop(&stack))
+		if !ok || n.state != .Replaced { continue }
+		if n.val.kind == .Object {
+			for m in n.members {
+				if m.key != tape.TEXT_KEY && !is_html_name(m.key) { return edit.refuse(.Bad_Name, "invalid HTML element name", n.base) }
+				append(&stack, m.value) or_return
+			}
+		} else if n.val.kind == .Array {
+			append(&stack, ..n.elems[:]) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+is_constructed_node :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> bool {
+	if v == tape.ROOT || v == tape.NO_NODE || int(v) >= len(doc.nodes) { return false }
+	k, n := doc.nodes[v - 1], doc.nodes[v]
+	return (k.role == .Key && key_is_frozen(k)) || (n.kind == .Plain && n.spelling & TEXT_FROZEN != 0)
+}
+
+@(private = "file")
+is_split_text :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> bool {
+	if v == tape.NO_NODE || int(v) >= len(doc.nodes) { return false }
+	n := doc.nodes[v]
+	if n.kind != .Plain || n.spelling & TEXT_PIECES == 0 || doc.ext == nil { return false }
+	he, entry, ok := find_text_entry(&doc.ext.format, n.lo)
+	if !ok { return false }
+	for i in 1 ..< entry.count {
+		prev := he.pieces[entry.first + i - 1]
+		cur := he.pieces[entry.first + i]
+		end := prev.lo + u64(prev.n)
+		hi := max(cur.lo, end)
+		if hi > end && hi <= u64(len(doc.src)) {
+			gap := doc.src[end:hi]
+			for c, k in gap {
+				if c == '<' && k + 1 < len(gap) && ((gap[k + 1] | 0x20) - 'a' < 26) { return true }
+			}
 		}
 	}
 	return false
 }
 
-// Whether the tree construction implied, moved or copied member value `v`, or moved its text. No bytes of the source
-// then spell it where it stands.
+@(private)
+is_void_ci :: proc "contextless" (name: string) -> bool {
+	if len(name) < 2 || len(name) > 8 { return false }
+	lower: [8]u8 = ---
+	for i in 0 ..< len(name) { c := name[i]; lower[i] = c | 0x20 if c - 'A' < 26 else c }
+	return is_void_name(string(lower[:len(name)]))
+}
+
 @(private = "file")
-constructed :: proc(doc: ^core.Document, v: core.Node_Index) -> bool {
-	if v == core.ROOT || v == core.NO_NODE {
-		return false
+html_is_markup_name_bytes :: proc "contextless" (name: []u8) -> bool {
+	if len(name) == 0 { return false }
+	for c in name {
+		if is_space(c) || c == '/' || c == '>' || c == '=' || c == '"' || c == '\'' || c == '<' || c == 0 || c < 0x20 { return false }
+	}
+	return true
+}
+
+@(private = "file")
+html_attr_name_ok :: proc(doc: ^tape.Document, v: tape.Node_Index, attr: string) -> bool {
+	if len(attr) == 0 || !html_is_markup_name_bytes(transmute([]u8)attr) { return false }
+	if v != tape.NO_NODE && int(v) < len(doc.nodes) {
+		for bf in tape.facts_of(doc, v) {
+			if bf.kind == .Attribute {
+				kt, _ := tape.attribute(doc, bf)
+				if string(tape.span_bytes(doc, kt.lo, kt.n)) == attr { return true }
+			}
+		}
+		if v != tape.ROOT && doc.nodes[v - 1].role == .Key {
+			if ns := key_namespace(doc.nodes[v - 1]); ns != .Html {
+				fi := foreign_of(raw_data(attr), u32(len(attr)))
+				if fi > 0 && FOREIGN_NAMES[fi].name == attr {
+					kinds := FOREIGN_NAMES[fi].kinds
+					if .Foreign_Attribute in kinds || (.Svg_Attribute in kinds && ns == .Svg) || (.Math_Attribute in kinds && ns == .Math) { return true }
+				}
+			}
+		}
+	}
+	for c in transmute([]u8)attr { if 'A' <= c && c <= 'Z' { return false } }
+	return true
+}
+
+@(private = "file")
+spell_html_escaped :: proc(s: string, quote: u8, out: ^[dynamic]u8) -> edit.Error {
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		switch {
+		case c == '&':                                          append(out, "&amp;") or_return
+		case c == 0xC2 && i + 1 < len(s) && s[i + 1] == 0xA0:  append(out, "&nbsp;") or_return; i += 1
+		case quote == 0 && c == '<':                            append(out, "&lt;") or_return
+		case quote == 0 && c == '>':                            append(out, "&gt;") or_return
+		case quote == '"' && c == '"':                          append(out, "&quot;") or_return
+		case quote == '\'' && c == '\'':                        append(out, "&#39;") or_return
+		case:                                                   append(out, c) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+html_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8) -> edit.Error {
+	return spell_html_escaped(val, quote, out)
+}
+
+@(private = "file")
+spell_scalar_text_into :: proc(txt, ename: string, enclosing_raw, enclosing_keeps: bool, out: ^[dynamic]u8) -> edit.Error {
+	if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
+	if !enclosing_raw || ename == "title" || ename == "textarea" { return spell_html_escaped(txt, 0, out) }
+	append(out, txt) or_return
+	return nil
+}
+
+@(private = "file")
+html_comment_valid_cb :: proc(body: string, _: bool) -> bool {
+	return holds_comment(body)
+}
+
+@(private = "file")
+html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+	eb := (^Edit_Build_Ctx)(data)
+	build_opts := eb.opts if eb != nil else Options{}
+	if h == edit.NO_HANDLE && base_node == tape.NO_NODE { return nil }
+	n, has_n := edit.get_node(ov, h)
+	if h != edit.NO_HANDLE {
+		if !has_n || edit.node_kind(ov, h) == .Null { return nil }
+	} else if u64(base_node) >= u64(len(ov.base.nodes)) || ov.base.nodes[base_node].kind == .Null {
+		return nil
+	}
+
+	ename, ename_owned, enclosing_ns := "", false, Namespace.Html
+	enclosing_raw, enclosing_keeps := false, false
+	ebuf: [128]u8 = ---
+	bn_for_ctx := n.base if has_n else base_node
+	if bn_for_ctx != tape.NO_NODE && bn_for_ctx != tape.ROOT && int(bn_for_ctx) < len(ov.base.nodes) {
+		ename, ename_owned = key_name_temp(ov.base, bn_for_ctx - 1, ebuf[:], ov.allocator)
+		enclosing_ns = key_namespace(ov.base.nodes[bn_for_ctx - 1])
+		enclosing_raw = enclosing_ns == .Html && (is_raw_name(ename) || ename == "title" || ename == "textarea")
+		enclosing_keeps = enclosing_ns == .Html && keeps_space_name(ename)
+	}
+	defer if ename_owned { delete(ename, ov.allocator) }
+
+	if has_n && n.state == .Replaced {
+		if n.val.kind == .Raw {
+			if enclosing_raw && strings.contains_any(n.val.text, "<&" if is_raw_name(ename) else "<") {
+				return edit.refuse(.Text_Markup, "rawtext element cannot contain markup", n.base)
+			}
+			append(out, n.val.text) or_return
+			return nil
+		}
+		if n.val.kind < .Array {
+			buf: [64]u8 = ---
+			return spell_scalar_text_into(scalar_edit_val_str(&n.val, buf[:]), ename, enclosing_raw, enclosing_keeps, out)
+		}
+		if n.val.kind == .Base_Ref {
+			bn := n.val.base_ref
+			if bn != tape.NO_NODE && int(bn) < len(ov.base.nodes) && ov.base.nodes[bn].kind < .Array {
+				sc := make([dynamic]u8, 0, 64, ov.allocator) or_return
+				defer delete(sc)
+				return spell_scalar_text_into(scalar_string(ov.base, bn, &sc), ename, enclosing_raw, enclosing_keeps, out)
+			}
+		}
+	} else if !has_n && base_node != tape.NO_NODE && ov.base.nodes[base_node].kind < .Array {
+		sc := make([dynamic]u8, 0, 64, ov.allocator) or_return
+		defer delete(sc)
+		return spell_scalar_text_into(scalar_string(ov.base, base_node, &sc), ename, enclosing_raw, enclosing_keeps, out)
+	}
+
+	tmp_doc := edit.materialize_subtree(ov, h, base_node, {wrap_key = "_", flags = {.Attributes, .Skip_Root_Attributes}, target_format = as(.Html)}, ov.allocator) or_return
+	defer tape.destroy(&tmp_doc)
+	for nd, ni in tmp_doc.nodes {
+		if ni <= 1 || nd.role != .Key { continue }
+		kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
+		if string(kname) != tape.TEXT_KEY && !is_html_name(string(kname)) {
+			fi := foreign_of(raw_data(kname), u32(len(kname)))
+			if !(fi > 0 && FOREIGN_NAMES[fi].name == string(kname)) { return edit.refuse(.Bad_Name, "invalid HTML element name", n.base) }
+		}
+	}
+
+	encoded, werr := write_unverified(&tmp_doc, {}, ov.allocator)
+	if werr != nil {
+		#partial switch e in werr {
+		case runtime.Allocator_Error: return e
+		case tape.Bad_Option:        return e
+		}
+		return edit.refuse(.Unspellable_Value, "value cannot be serialized as HTML")
+	}
+	defer delete(encoded, ov.allocator)
+
+	s := string(encoded)
+	if strings.has_prefix(s, "<_>") && strings.has_suffix(s, "</_>") { s = s[3 : len(s) - 4] }
+	if ename != "" && len(s) > 0 {
+		frag, ferr := build_fragment(transmute([]u8)s, {context_name = ename, context_namespace = enclosing_ns}, build_opts, ov.allocator)
+		if ferr != nil { return edit.refuse(.Unspellable_Value, "value cannot read back in target HTML element", n.base) }
+		defer tape.destroy(&frag)
+		again, aerr := write_unverified(&frag, {}, ov.allocator)
+		if aerr != nil { return edit.refuse(.Unspellable_Value, "value does not round-trip in target HTML element", n.base) }
+		defer delete(again, ov.allocator)
+		if string(again) != s { return edit.refuse(.Unspellable_Value, "value reads back as different HTML elements in target context", n.base) }
+	}
+	append(out, s) or_return
+	return nil
+}
+
+@(private)
+scalar_edit_val_str :: proc(v: ^Edit_Value, buf: []u8) -> string {
+	#partial switch v.kind {
+	case .String, .Number_Text, .Raw: return v.text
+	case .True:                       return "true"
+	case .False:                      return "false"
+	case .Int:                        return strconv.write_int(buf, v.i, 10)
+	case .Uint:                       return strconv.write_uint(buf, v.u, 10)
+	case .Float:                      return strconv.write_float(buf, v.f, 'g', -1, 64, {})
+	}
+	return ""
+}
+
+@(private = "file")
+leaf_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: edit.Markup_Element) {
+	src := doc.src
+	k, n := doc.nodes[v - 1], doc.nodes[v]
+	if k.n == 0 {
+		e.lo, e.name, e.open = k.lo, k.lo, k.lo
+	} else {
+		e.lo, e.name = k.lo - 1, k.lo + u64(k.n)
+		e.open = html_tag_end(src, e.lo)
+	}
+	c := max(e.open, n.lo + u64(n.n))
+	if n.kind == .Plain && n.spelling & TEXT_PIECES != 0 { c = max(e.open, min(c, text_before_read_on(doc, n.lo))) }
+	for f in tape.facts_of(doc, v) {
+		if (f.kind == .Comment || f.kind == .Instruction) && f.lo >= e.open { c = max(c, f.lo + u64(f.n)) }
+	}
+	e.close, e.hi = c, c
+	if k.n > 0 && end_tag_matches_key(doc, k, c) {
+		e.hi, e.end_tag = html_tag_end(src, c), true
+	} else if k.n > 0 && key_namespace(k) != .Html && c == e.open && e.open >= 2 && src[e.open - 2] == '/' {
+		e.open, e.close, e.empty = e.open - 2, e.open - 2, true
+	}
+	return
+}
+
+@(private)
+html_element_of :: proc "contextless" (doc: ^tape.Document, v_in: tape.Node_Index) -> (e: edit.Markup_Element) {
+	src, v := doc.src, v_in
+	if v == tape.ROOT {
+		if doc.format == as(.Fragment) { e.close, e.hi = u64(len(src)), u64(len(src)); return }
+		if len(doc.nodes) <= 2 { return {} }
+		v = tape.ROOT + 2
 	}
 	k, n := doc.nodes[v - 1], doc.nodes[v]
-	return k.spelling & KEY_FROZEN != 0 || n.kind == .Plain && n.spelling & TEXT_FROZEN != 0
-}
-
-// What the commit's read of its output compares: the nodes whose content an edit wrote, the nodes whose name or
-// attributes an edit wrote, and where the first difference stands in the output.
-@(private = "file")
-Reread :: struct {
-	doc:       ^core.Document,
-	written:   [dynamic]Written,
-	// A bit per node of `doc`, set for each node `written` or `respelled` names, so the walk over the tree searches them
-	// at those nodes alone.
-	marked:    []u64,
-	respelled: [dynamic]core.Node_Index,
-	at:        Maybe(u64),
-}
-
-// An element whose content an edit wrote. When `counted`, its edits are inserts, removals and items of an array, and
-// they change its child elements by `delta`.
-@(private = "file")
-Written :: struct {
-	node:    core.Node_Index,
-	delta:   int,
-	counted: bool,
-}
-
-// Reads `out` as the document's spec and compares its tree with the tree the edits of `list` make, and its values with
-// the values the edits wrote. It is HTML's read back of a commit, so the commit reads the output once.
-@(private = "file")
-reread :: proc(list: ^core.Edit_List, out: []u8) -> core.Document_Error {
-	doc := list.doc
-	arena := runtime.Arena{backing_allocator = runtime.default_allocator()}
-	defer runtime.arena_destroy(&arena)
-	context.allocator = runtime.arena_allocator(&arena)
-	r := Reread{doc = doc}
-	parents := core.parents_of(list)
-	edits: for e in list.edits {
-		if kind := members_read_back(list, e); kind != .None {
-			return {kind = .No_Memory} if kind == .No_Memory else {kind = .Bad_Value, reason = .No_Spelling}
+	if n.kind != .Object { return leaf_element_of(doc, v) }
+	if k.n == 0 {
+		e.lo, e.name, e.open = k.lo, k.lo, k.lo
+	} else {
+		e.lo, e.name = k.lo - 1, k.lo + u64(k.n)
+		e.open = html_tag_end(src, e.lo)
+	}
+	e.hi, _ = close_end(doc, v)
+	e.close = e.hi
+	last := tape.NO_NODE
+	for ck, end := v + 1, tape.node_after(doc, v); ck < end; {
+		cv := tape.node_after(doc, ck)
+		last, ck = cv, tape.node_after(doc, cv)
+	}
+	after := e.open
+	if last != tape.NO_NODE {
+		if doc.nodes[last].kind == .Object {
+			after, _ = close_end(doc, last)
+		} else if tape.is_text_key(doc.nodes[last - 1]) {
+			ln := doc.nodes[last]
+			after = ln.lo + u64(ln.n)
+			if ln.kind == .Plain && ln.spelling & TEXT_PIECES != 0 { after = min(after, text_before_read_on(doc, ln.lo)) }
+		} else {
+			after = leaf_element_of(doc, last).hi
 		}
-		w := Written{node = e.node, counted = true}
-		array := len(e.text) > 0 && e.text[0] == compose.MARKUP_ITEM[0]
-		items := strings.count(string(e.text), compose.MARKUP_ITEM) if array else 1
-		run := e.node != core.ROOT && core.key_equals(doc, e.node - 1, core.MARKUP_TEXT)
-		#partial switch e.op {
-		case .Set:
-			switch {
-			case e.role == .Key:
-				append(&r.respelled, e.node + 1)
-				continue edits
-			case run:
-				w.node = parent_of(parents, e.node)
-			case array:
-				w.node, w.delta = parent_of(parents, e.node), items - 1
-			case:
-				w.counted = false
+	}
+	for lt := e.hi; lt > after; lt -= 1 {
+		if src[lt - 1] == '<' {
+			if end_tag_matches_key(doc, k, lt - 1) && html_tag_end(src, lt - 1) == e.hi { e.close, e.end_tag = lt - 1, true }
+			break
+		}
+	}
+	return
+}
+
+@(private = "file")
+text_before_read_on :: proc "contextless" (doc: ^tape.Document, lo: u64) -> u64 {
+	if doc.ext == nil { return lo }
+	he, entry, ok := find_text_entry(&doc.ext.format, lo)
+	if !ok || entry.count == 0 { return lo }
+	k := entry.count - 1
+	for k > 0 {
+		cur, prev := he.pieces[entry.first + k], he.pieces[entry.first + k - 1]
+		if cur.lo <= prev.lo + u64(prev.n) { break }
+		all_ws := true
+		if cur.lo + u64(cur.n) <= u64(len(doc.src)) {
+			for c in doc.src[cur.lo:][:cur.n] { if !is_space(c) { all_ws = false; break } }
+		}
+		if !all_ws { return cur.lo + u64(cur.n) }
+		k -= 1
+	}
+	last := he.pieces[entry.first + k]
+	return last.lo + u64(last.n)
+}
+
+@(private = "file")
+html_tag_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
+	quote: u8
+	for i := lo + 1; i < u64(len(src)); i += 1 {
+		c := src[i]
+		if quote != 0 { if c == quote { quote = 0 }; continue }
+		if c == '"' || c == '\'' { quote = c } else if c == '>' { return i + 1 }
+	}
+	return u64(len(src))
+}
+
+@(private = "file")
+end_tag_at :: proc "contextless" (src: []u8, at: u64, name: string) -> bool {
+	lo, hi := at + 2, at + 2 + u64(len(name))
+	if hi >= u64(len(src)) || src[at] != '<' || src[at + 1] != '/' || !fold_name_equal(src[lo:hi], name) { return false }
+	return is_space(src[hi]) || src[hi] == '/' || src[hi] == '>'
+}
+
+@(private = "file")
+end_tag_matches_key :: proc "contextless" (doc: ^tape.Document, k: tape.Token, at: u64) -> bool {
+	src := doc.src
+	if at + 2 >= u64(len(src)) || src[at] != '<' || src[at + 1] != '/' { return false }
+	if fx := table_key_text(src, k); len(fx) > 0 { return end_tag_at(src, at, fx) }
+	if k.n == 0 { return false }
+	if k.spelling & tape.SPELLING_DECODE == 0 && .Held not_in doc.flags { return end_tag_at(src, at, string(src[k.lo:][:k.n])) }
+	buf: [256]u8 = ---
+	if s, ok := tape.node_text(doc, k, buf[:]); ok { return end_tag_at(src, at, s) }
+	if .Held not_in doc.flags && k.lo + u64(k.n) <= u64(len(src)) {
+		sp, lax, pos := src[k.lo:][:k.n], k.spelling & tape.SPELLING_LAX != 0, at + 2
+		for c in sp {
+			if lax && c == 0 {
+				if pos + 3 > u64(len(src)) || src[pos] != 0xEF || src[pos + 1] != 0xBF || src[pos + 2] != 0xBD { return false }
+				pos += 3
+				continue
 			}
-		case .Insert:
-			w.delta = 0 if string(e.key) == core.MARKUP_TEXT else items
-		case .Remove:
-			w.node, w.delta = parent_of(parents, e.node), 0 if run else -1
-		case .Set_Fact, .Remove_Fact:
-			if e.role == .Attribute {
-				append(&r.respelled, e.node)
-			}
-			continue
+			if pos >= u64(len(src)) { return false }
+			sc := src[pos]
+			if (c | 0x20 if c - 'A' < 26 else c) != (sc | 0x20 if sc - 'A' < 26 else sc) { return false }
+			pos += 1
 		}
-		for &v in r.written {
-			if v.node == w.node {
-				v.delta, v.counted = v.delta + w.delta, v.counted && w.counted
-				continue edits
-			}
-		}
-		append(&r.written, w)
+		return pos < u64(len(src)) && (is_space(src[pos]) || src[pos] == '/' || src[pos] == '>')
 	}
-	bits, merr := make([]u64, (len(doc.nodes) + 63) / 64)
-	if merr != nil {
-		return {kind = .No_Memory}
-	}
-	r.marked = bits
-	for w in r.written {
-		mark(&r, w.node)
-	}
-	for v in r.respelled {
-		mark(&r, v)
-	}
-	// The edits change the source's nodes and facts by a few each, so the read sizes the output's document by them.
-	built, berr := build_spec(out, Spec(doc.as.spec), doc.as, false, context.allocator, len(doc.nodes) + 4 * len(list.edits) + 16, len(doc.facts) + 16)
-	if berr.kind != .None {
-		if berr.kind == .No_Memory {
-			return berr
-		}
-		return {kind = .Bad_Result, inner = berr.inner}
-	}
-	if !same(&r, doc, core.ROOT, &built, core.ROOT) {
-		return {kind = .Bad_Result, inner = core.Fault{at = r.at.? or_else 0, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Reread)}}
-	}
-	if reads, known := core.reads_as_edited(list, core.Node_Ref{&built, core.ROOT}); known && !reads {
-		return {kind = .Bad_Result, reason = .Reads_Back_Other}
-	}
-	return {}
+	return false
 }
 
-// Whether each object that edit `e` wrote, as `edit_spell` spells it, reads back as written in the element it goes in:
-// as a fragment whose context is that element, and for the document's `ROOT` as a document.
-@(private = "file")
-members_read_back :: proc(list: ^core.Edit_List, e: core.Edit) -> core.Typed_Error_Kind {
-	doc := list.doc
-	name, key := "", core.NO_NODE
-	switch {
-	case e.op == .Insert:
-		name = string(e.key)
-		key = e.node - 1 if e.node != core.ROOT else core.NO_NODE
-	case e.op == .Set && e.role == .Value && e.node != core.ROOT:
-		key = e.node - 1
-		name = core.node_string(doc, key)
-	case e.op != .Set || e.role != .Value:
-		return .None
-	}
-	as := doc.as
-	if name != "" {
-		read := options_of(doc.as)
-		opts := Options{max_depth = read.max_depth, infer = read.infer, scripting = read.scripting, context_name = name}
-		if key != core.NO_NODE {
-			opts.context_namespace = Namespace(doc.nodes[key].spelling >> KEY_NS_SHIFT & 3)
-		}
-		as = as_of(&READERS, .Fragment, opts)
-	}
-	compact := list.write
-	compact.pretty = false
-	items := string(e.text)
-	if strings.has_prefix(items, compose.MARKUP_ITEM) {
-		items = items[1:]
-	}
-	for item in strings.split_iterator(&items, compose.MARKUP_ITEM) {
-		if strings.has_prefix(item, MEMBERS) {
-			read_back(transmute([]u8)item[1:], name == "" && Spec(as.spec) == .Document, as, compact) or_return
-		}
-	}
-	return .None
-}
+// ---------- Read-on detection and two-pass trimming / excision ----------
 
-// The element that holds `v`, and `ROOT` for `ROOT`. An HTML document holds no arrays, so it is `v`'s container.
 @(private = "file")
-parent_of :: proc(parents: []core.Node_Index, v: core.Node_Index) -> core.Node_Index {
-	return parents[v] if v != core.ROOT else core.ROOT
-}
-
-// Whether node `b` of `y` holds the tree that node `a` of `x` holds: its kind, its attributes and its text or members.
-// Under `r`, a node whose content an edit wrote holds the tree that content reads as alone. A node whose name or
-// attributes an edit wrote keeps its members only.
-@(private = "file")
-same :: proc(r: ^Reread, x: ^core.Document, a: core.Node_Index, y: ^core.Document, b: core.Node_Index) -> (ok: bool) {
-	defer if !ok && r != nil && r.at == nil {
-		r.at = y.nodes[b].lo
-	}
-	hit := marked(r, a)
-	if hit {
-		for w in r.written {
-			if w.node == a {
-				return same_content(r.doc, y, b) && (!w.counted || elements(y, b) == elements(x, a) + w.delta)
-			}
-		}
-	}
-	na, nb := x.nodes[a], y.nodes[b]
-	if na.kind != nb.kind || !(hit && slice.contains(r.respelled[:], a)) && !same_attributes(x, a, y, b) {
-		return false
-	}
-	if na.kind != .Object {
-		return core.node_string(x, a) == core.node_string(y, b)
-	}
-	return same_members(r, x, a, y, b)
+Read_On_Edit :: struct {
+	node:       ^edit.Edit_Node,
+	tail:       []edit.Byte_Range,
+	joined:     int,
+	trimmed:    string,
+	can_trim:   bool,
+	old_val:    edit.Edit_Value,
+	old_inline: bool,
+	old_buf:    [16]u8,
 }
 
 @(private = "file")
-mark :: #force_inline proc "contextless" (r: ^Reread, v: core.Node_Index) {
-	r.marked[v >> 6] |= 1 << (u64(v) & 63)
-}
-
-@(private = "file")
-marked :: #force_inline proc "contextless" (r: ^Reread, v: core.Node_Index) -> bool {
-	return r != nil && r.marked[v >> 6] & (1 << (u64(v) & 63)) != 0
-}
-
-@(private = "file")
-same_members :: proc(r: ^Reread, x: ^core.Document, a: core.Node_Index, y: ^core.Document, b: core.Node_Index) -> bool {
-	ia, ib := core.pairs(x, a), core.pairs(y, b)
-	for {
-		ka, va, more := core.pair_next(&ia)
-		kb, vb, also := core.pair_next(&ib)
-		if more != also || !more {
-			return more == also
-		}
-		respelled := marked(r, va) && slice.contains(r.respelled[:], va)
-		if !respelled && !same_key(x, ka, y, kb) || !same(r, x, va, y, vb) {
-			return false
-		}
-	}
-}
-
-@(private = "file")
-elements :: proc(doc: ^core.Document, v: core.Node_Index) -> (n: int) {
-	if doc.nodes[v].kind != .Object {
-		return 0
-	}
-	it := core.pairs(doc, v)
-	for k in core.pair_next(&it) {
-		n += 0 if core.key_equals(doc, k, core.MARKUP_TEXT) else 1
-	}
-	return n
-}
-
-// Whether keys `ka` of `x` and `kb` of `y` name one element: the same name in the same namespace, both written or both
-// implied.
-@(private = "file")
-same_key :: proc(x: ^core.Document, ka: core.Node_Index, y: ^core.Document, kb: core.Node_Index) -> bool {
-	sa, sb := x.nodes[ka], y.nodes[kb]
-	return (sa.n == 0) == (sb.n == 0) && sa.spelling >> KEY_NS_SHIFT & 3 == sb.spelling >> KEY_NS_SHIFT & 3 && core.node_string(x, ka) == core.node_string(y, kb)
-}
-
-@(private = "file")
-same_attributes :: proc(x: ^core.Document, a: core.Node_Index, y: ^core.Document, b: core.Node_Index) -> bool {
-	fa, fb := core.all_facts(x, a), core.all_facts(y, b)
-	i, j := 0, 0
-	for {
-		for i < len(fa) && fa[i].role != .Attribute {
-			i += 1
-		}
-		for j < len(fb) && fb[j].role != .Attribute {
-			j += 1
-		}
-		if i == len(fa) || j == len(fb) {
-			return i == len(fa) && j == len(fb)
-		}
-		if string(x.src[fa[i].lo:][:fa[i].n]) != string(y.src[fb[j].lo:][:fb[j].n]) {
-			return false
-		}
-		i, j = i + 1, j + 1
-	}
-}
-
-// Whether the element of value `b` of `y` holds the tree its content reads as in a fragment whose context is the
-// element, read as `doc` was read. For the document it is the tree the root element reads as alone.
-@(private = "file")
-same_content :: proc(doc: ^core.Document, y: ^core.Document, b: core.Node_Index) -> bool {
-	e := element_of(y, b)
-	if b == core.ROOT {
-		alone, err := build_handle(y.src[e.lo:e.hi], doc.as, false, context.allocator)
-		return err.kind == .None && same_members(nil, y, b, &alone, core.ROOT)
-	}
-	name := core.node_string(y, b - 1)
-	ns := Namespace(y.nodes[b - 1].spelling >> KEY_NS_SHIFT & 3)
-	content := y.src[e.open:e.close]
-	// The line end a read drops after the start tag of `pre`, `listing` and `textarea` is no text of the element.
-	if ns == .Html && keeps_space(name) {
-		if strings.has_prefix(string(content), "\r\n") {
-			content = content[2:]
-		} else if len(content) > 0 && (content[0] == '\n' || content[0] == '\r') {
-			content = content[1:]
-		}
-	}
-	content = slice.concatenate([][]u8{content, read_on(y, b, e.close)})
-	read := options_of(doc.as)
-	opts := Options{max_depth = read.max_depth, infer = read.infer, scripting = read.scripting, context_name = name, context_namespace = ns}
-	frag, err := build_spec(content, .Fragment, as_of(&READERS, .Fragment, opts), false, context.allocator)
-	if err.kind != .None {
-		return false
-	}
-	if y.nodes[b].kind == .Object {
-		return same_members(nil, y, b, &frag, core.ROOT)
-	}
-	text := ""
-	it := core.pairs(&frag, core.ROOT)
-	for k, v in core.pair_next(&it) {
-		if !core.key_equals(&frag, k, core.MARKUP_TEXT) {
-			return false
-		}
-		text = core.node_string(&frag, v)
-	}
-	got := core.node_string(y, b)
-	return text == got || text == "" && strings.trim(got, " \t\n\r\f") == ""
-}
-
-// The text the tree gives element `b` of `y` past `close`, where its content ends: the white space that follows the
-// tokens the tree ignored there.
-@(private = "file")
-read_on :: proc(y: ^core.Document, b: core.Node_Index, close: u64) -> []u8 {
-	out: [dynamic]u8
-	for k in b ..< b + core.Node_Index(core.subtree_size(y, b)) {
-		if y.nodes[k].kind != .Plain || y.nodes[k].spelling & TEXT_PIECES == 0 {
-			continue
-		}
-		pieces, _ := text_pieces(y.state, y.nodes[k].lo)
-		for p in pieces {
-			if p.lo >= close {
-				append(&out, ..y.src[p.lo:][:p.n])
-			}
-		}
-	}
-	return out[:]
-}
-
-// The edits of `list`, and the splices that cut source bytes, for the text that reads into an element past its span
-// once a set makes the element a text: the element, which keeps no child, is then the current node across the tokens
-// the tree ignores past it. Under `keep`, a scalar set that ends with that text is written without it, which keeps the
-// source's, and `kept` says one was. Any other set cuts it, so that the element reads as the value.
-@(private = "file")
-settle_read_on :: proc(list: ^core.Edit_List, keep: bool) -> (edits: [dynamic]core.Edit, cut: [dynamic]compose.Splice, kept: bool) {
-	doc := list.doc
-	append(&edits, ..list.edits[:])
-	parents := core.parents_of(list)
-	for &e in edits {
-		if e.op != .Set || e.role != .Value || e.node == core.ROOT || core.key_equals(doc, e.node - 1, core.MARKUP_TEXT) {
-			continue
-		}
-		// The body's end tag leaves it the current node.
-		el := element_of(doc, e.node)
-		if el.end_tag && !core.key_equals(doc, e.node - 1, "body") || el.close >= u64(len(doc.src)) {
-			continue
-		}
-		tail := text_past(doc, parents, e.node, el.close)
-		if len(tail) == 0 {
-			continue
-		}
-		text := string(e.text)
+collect_read_ons :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> (out: [dynamic]Read_On_Edit, err: Edit_Error) {
+	out = make([dynamic]Read_On_Edit, 0, 2, allocator) or_return
+	doc := ov.base
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	ebuf: [128]u8 = ---
+	for n in edit.dynamic_iter_next(&it) {
+		if !n.has_edits || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT || tape.is_text_key(doc.nodes[n.base - 1]) { continue }
+		el := html_element_of(doc, n.base)
+		ename, ename_owned := key_name_temp(doc, n.base - 1, ebuf[:], allocator)
+		skip := (el.end_tag && ename != "body") || el.close >= u64(len(doc.src))
+		if ename_owned { delete(ename, allocator) }
+		if skip { continue }
+		if err := ensure_html_parents(ov); err != nil { destroy_read_ons(&out, allocator); return {}, err }
+		tail, terr := text_past(doc, ov.parents, n.base, el.close, allocator)
+		if terr != nil { destroy_read_ons(&out, allocator); return {}, terr }
+		if len(tail) == 0 { delete(tail); continue }
 		joined := 0
-		for t in tail {
-			joined += int(t.hi - t.lo)
+		for sp in tail { joined += int(sp.hi - sp.lo) }
+		ro := Read_On_Edit{node = n, tail = tail[:], joined = joined}
+		if n.val.kind != .Raw && n.val.kind < .Array {
+			buf: [64]u8 = ---
+			txt := scalar_edit_val_str(&n.val, buf[:])
+			if len(txt) >= joined && ends_with_byte_ranges(txt, doc.src, tail[:]) {
+				cloned, cerr := strings.clone(txt[:len(txt) - joined], allocator)
+				if cerr != nil { delete(ro.tail, allocator); destroy_read_ons(&out, allocator); return {}, cerr }
+				ro.can_trim = true
+				ro.trimmed = cloned
+			}
 		}
-		if keep && strings.has_prefix(text, SCALAR) && len(text) - 1 >= joined && ends_with_spans(text, doc.src, tail[:]) {
-			e.text = e.text[:len(e.text) - joined]
-			kept = true
-			continue
-		}
-		for t in tail {
-			append(&cut, compose.Splice{lo = t.lo, hi = t.hi, seq = len(cut)})
+		if _, aerr := append(&out, ro); aerr != nil {
+			delete(ro.tail, allocator); delete(ro.trimmed, allocator)
+			destroy_read_ons(&out, allocator)
+			return {}, aerr
 		}
 	}
-	return edits, cut, kept
+	return out, nil
 }
 
-// Whether `text` ends with the source bytes of `spans` in order.
 @(private = "file")
-ends_with_spans :: proc(text: string, src: []u8, spans: []compose.Splice) -> bool {
+destroy_read_ons :: proc(items: ^[dynamic]Read_On_Edit, allocator: runtime.Allocator) {
+	for &ro in items { delete(ro.tail, allocator); delete(ro.trimmed, allocator) }
+	delete(items^)
+}
+
+@(private = "file")
+apply_keep_trim :: proc(items: []Read_On_Edit) -> (kept: bool) {
+	for &ro in items {
+		if !ro.can_trim { continue }
+		n := ro.node
+		ro.old_val, ro.old_inline, ro.old_buf = n.val, n.val_inline, n.inline_buf
+		n.val, n.val_inline = edit.val_string(ro.trimmed), false
+		kept = true
+	}
+	return
+}
+
+@(private = "file")
+restore_keep_trim :: proc(items: []Read_On_Edit) {
+	for &ro in items {
+		if !ro.can_trim { continue }
+		ro.node.val, ro.node.val_inline, ro.node.inline_buf = ro.old_val, ro.old_inline, ro.old_buf
+	}
+}
+
+@(private = "file")
+ends_with_byte_ranges :: proc(text: string, src: []u8, spans: []edit.Byte_Range) -> bool {
 	at := len(text)
-	#reverse for t in spans {
-		n := int(t.hi - t.lo)
-		if string(src[t.lo:t.hi]) != text[at - n:at] {
-			return false
-		}
+	#reverse for sp in spans {
+		n := int(sp.hi - sp.lo)
+		if at < n || string(src[sp.lo:sp.hi]) != text[at - n:at] { return false }
 		at -= n
 	}
 	return true
 }
 
-// The texts from `close` up to the first token that ends element `v` as the current node: a start tag, a DOCTYPE, an
-// instruction, an end tag of an element `v` is in, or one that names `v`, which the tree ignored where `v` held its
-// children. The tree takes nothing from the other end tags, and after the body's and the document's end tags it puts
-// text in the current node.
 @(private = "file")
-text_past :: proc(doc: ^core.Document, parents: []core.Node_Index, v: core.Node_Index, close: u64) -> [dynamic]compose.Splice {
-	Past :: struct {
-		src:       []u8,
-		name:      string,
-		closes:    [dynamic]u64,
-		texts:     [dynamic]compose.Splice,
-		allocator: runtime.Allocator,
-	}
+text_past :: proc(doc: ^tape.Document, parents: []tape.Node_Index, v: tape.Node_Index, close: u64, allocator: runtime.Allocator) -> (res: [dynamic]edit.Byte_Range, err: runtime.Allocator_Error) {
+	Past :: struct { src: []u8, name: string, closes: [dynamic]u64, texts: [dynamic]edit.Byte_Range, allocator: runtime.Allocator, ctx: runtime.Context, oom: bool }
 	on :: proc "contextless" (p: ^Past, t: ^Html_Token) -> Token_Action {
-		context = runtime.default_context()
+		context = p.ctx
 		context.allocator = p.allocator
 		#partial switch t.kind {
 		case .Text:
-			append(&p.texts, compose.Splice{lo = t.lo, hi = t.hi})
+			if _, err := append(&p.texts, edit.Byte_Range{lo = t.lo, hi = t.hi}); err != nil { p.oom = true; return .Stop }
 		case .Comment, .Error:
 		case .End_Tag:
 			name := p.src[t.name.lo:][:t.name.n]
-			if fold_name_equal(name, "body") || fold_name_equal(name, "html") {
-				return .Next
-			}
-			if fold_name_equal(name, p.name) {
-				return .Stop
-			}
-			if slice.contains(p.closes[:], t.lo) {
-				return .Stop
-			}
-		case:
-			return .Stop
+			if fold_name_equal(name, "body") || fold_name_equal(name, "html") { return .Next }
+			if fold_name_equal(name, p.name) || slice.contains(p.closes[:], t.lo) { return .Stop }
+		case: return .Stop
 		}
 		return .Next
 	}
-	p := Past{src = doc.src, name = core.node_string(doc, v - 1), closes = make([dynamic]u64, context.temp_allocator), texts = make([dynamic]compose.Splice, context.temp_allocator), allocator = context.temp_allocator}
-	for a := parent_of(parents, v); a != core.ROOT; a = parent_of(parents, a) {
-		if doc.nodes[a].kind == .Object {
-			if el := element_of(doc, a); el.end_tag {
-				append(&p.closes, el.close)
+	nbuf: [128]u8 = ---
+	name, name_owned := key_name_temp(doc, v - 1, nbuf[:], allocator)
+	defer if name_owned { delete(name, allocator) }
+	closes := make([dynamic]u64, 0, 8, allocator) or_return
+	defer delete(closes)
+	texts := make([dynamic]edit.Byte_Range, 0, 4, allocator) or_return
+	p := Past{src = doc.src, name = name, closes = closes, texts = texts, allocator = allocator, ctx = context}
+	if parents != nil {
+		for a := parents[v]; a != tape.ROOT && a != tape.NO_NODE; a = parents[a] {
+			if doc.nodes[a].kind == .Object {
+				if el := html_element_of(doc, a); el.end_tag {
+					if _, aerr := append(&p.closes, el.close); aerr != nil {
+						delete(p.texts)
+						return nil, aerr
+					}
+				}
 			}
 		}
 	}
-	tokenize(doc.src, &p, on, from = close, allocator = context.temp_allocator)
-	return p.texts
+	_, _, _ = tokenize(doc.src, &p, on, from = close, allocator = allocator)
+	if p.oom {
+		delete(p.texts)
+		return nil, .Out_Of_Memory
+	}
+	return p.texts, nil
+}
+
+@(private = "file")
+apply_read_on_cuts :: proc(res: ^Commit_Result, items: []Read_On_Edit, allocator: runtime.Allocator) -> edit.Error {
+	Cut_Span :: struct { src_lo, src_hi, pre_lo, pre_hi: u64, base_node: tape.Node_Index }
+	cuts := make([dynamic]Cut_Span, 0, 4, allocator) or_return
+	defer delete(cuts)
+	for ro in items {
+		for sp in ro.tail {
+			covered, shift := false, i64(0)
+			for sr in res.splices {
+				if sp.lo >= sr.src_lo && sp.hi <= sr.src_hi { covered = true; break }
+				if sr.src_hi <= sp.lo { shift += i64(sr.dst_hi - sr.dst_lo) - i64(sr.src_hi - sr.src_lo) }
+			}
+			if covered { continue }
+			dst_lo, dst_hi := u64(i64(sp.lo) + shift), u64(i64(sp.hi) + shift)
+			if dst_hi <= u64(len(res.bytes)) && dst_lo < dst_hi {
+				append(&cuts, Cut_Span{sp.lo, sp.hi, dst_lo, dst_hi, ro.node.base}) or_return
+			}
+		}
+	}
+	if len(cuts) == 0 { return nil }
+	slice.sort_by(cuts[:], proc(a, b: Cut_Span) -> bool { return a.pre_lo < b.pre_lo if a.pre_lo != b.pre_lo else a.src_lo < b.src_lo })
+	merged := make([dynamic]Cut_Span, 0, len(cuts), allocator) or_return
+	defer delete(merged)
+	for c in cuts {
+		if len(merged) == 0 || c.pre_lo > merged[len(merged) - 1].pre_hi {
+			append(&merged, c) or_return
+		} else {
+			prev := &merged[len(merged) - 1]
+			has_boundary_sr := false
+			if c.pre_lo == prev.pre_hi && c.src_lo > prev.src_hi {
+				for sr in res.splices {
+					if sr.src_lo >= prev.src_hi && sr.src_hi <= c.src_lo { has_boundary_sr = true; break }
+				}
+			}
+			if has_boundary_sr {
+				append(&merged, c) or_return
+			} else {
+				prev.pre_hi = max(prev.pre_hi, c.pre_hi)
+				prev.src_hi = max(prev.src_hi, c.src_hi)
+				prev.src_lo = min(prev.src_lo, c.src_lo)
+			}
+		}
+	}
+	drop_len := 0
+	for c in merged { drop_len += int(c.pre_hi - c.pre_lo) }
+	new_bytes, err := runtime.mem_alloc_non_zeroed(len(res.bytes) - drop_len, 1, allocator)
+	if err != nil { return err }
+	new_splices, serr := make([]edit.Splice_Record, len(res.splices) + len(merged), allocator)
+	if serr != nil { delete(new_bytes, allocator); return serr }
+
+	pos, w := u64(0), 0
+	for c in merged {
+		if c.pre_lo > pos { w += copy(new_bytes[w:], res.bytes[pos:c.pre_lo]) }
+		pos = c.pre_hi
+	}
+	if pos < u64(len(res.bytes)) { copy(new_bytes[w:], res.bytes[pos:]) }
+
+	cut_before := proc "contextless" (merged: []Cut_Span, p, src_p: u64, check_src: bool) -> (acc: u64) {
+		for c in merged {
+			if c.pre_hi < p || (c.pre_hi == p && (!check_src || c.src_hi <= src_p)) { acc += c.pre_hi - c.pre_lo } else { break }
+		}
+		return
+	}
+	for &rw in res.rewritten { rw.lo -= cut_before(merged[:], rw.lo, 0, false); rw.hi -= cut_before(merged[:], rw.hi, 0, false) }
+	si := 0
+	for sr in res.splices {
+		drop := cut_before(merged[:], sr.dst_lo, sr.src_lo, true)
+		adj := sr
+		adj.dst_lo -= drop; adj.dst_hi -= drop; adj.full_rewalk = true
+		new_splices[si] = adj; si += 1
+	}
+	for c in merged {
+		adj_pos := c.pre_lo - cut_before(merged[:], c.pre_lo, c.src_lo, true)
+		new_splices[si] = {base_node = c.base_node, src_lo = c.src_lo, src_hi = c.src_hi, dst_lo = adj_pos, dst_hi = adj_pos, full_rewalk = true}
+		si += 1
+	}
+	slice.sort_by(new_splices, proc(a, b: edit.Splice_Record) -> bool {
+		if a.src_lo != b.src_lo { return a.src_lo < b.src_lo }
+		return a.dst_lo < b.dst_lo if a.dst_lo != b.dst_lo else a.src_hi < b.src_hi
+	})
+	delete(res.bytes, allocator); delete(res.splices, allocator)
+	res.bytes, res.splices = new_bytes, new_splices
+	return nil
 }

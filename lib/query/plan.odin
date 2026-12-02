@@ -1,0 +1,386 @@
+package query
+
+import "base:runtime"
+import "core:slice"
+import "core:strings"
+import "stury:lib/core/tape"
+
+// The query contract shared by every query frontend and the execution engine: per-source demand (what parts of
+// each input source a program reads), serial requirements, and three optional execution hints
+// (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole`).
+
+// Caps past which a demand degrades to `.Whole` so planning and scanning stay bounded.
+MAX_DEMAND_PATHS :: 1024
+MAX_DEMAND_NODES :: 4096
+
+// How much of an input source a program needs.
+Demand_Mode :: enum u8 {
+	None,    // source is unused
+	Partial, // `demand` holds the keep-set for a partial scan
+	Whole,   // the whole document is needed
+}
+
+// Why a source demand settled on `.Whole`.
+Whole_Reason :: enum u8 {
+	None,
+	Identity,       // reads the input whole
+	Dynamic_Step,   // dynamic index/slice/path cannot be bounded
+	Dynamic_Call,   // unknown/recursive/opaque operation
+	Analysis_Cap,   // demand exceeded path/depth/memo budget
+	All_Steps_Only, // demand has only unbounded `[]` steps; building whole is cheaper
+	Too_Wide,       // path or trie node cap, the shallow fanout cost rule, or an allocation failure
+	Stream_Mode,    // the program reads the input as a stream of events
+	Whole_Op,       // mutation or whole-value builtin
+}
+
+// One normalized demand path kept beside the compiled `tape.Demand` for cost decisions and plan listings.
+// String names in `Name` steps borrow the program's memory.
+Demand_Path :: struct {
+	steps: []tape.Step,
+	grain: tape.Grain,
+	limit: int, // 0 for all answers
+}
+
+// What a program reads of one input source.
+Source_Demand :: struct {
+	mode:      Demand_Mode,
+	demand:    tape.Demand,
+	paths:     []Demand_Path,
+	facts:     bool,
+	reason:    Whole_Reason,
+	allocator: runtime.Allocator,
+}
+
+// Hint 1: filter over the elements of an array reached by `prefix`.
+Split_Kind :: enum u8 {
+	None,
+	Stream,  // each element's answers, in order
+	Collect, // each element's answers collected into one array, then a tail
+	Length,  // the count of the elements, or of each element's answers
+	Reduce,  // the elements folded into one accumulator
+}
+
+Per_Element_Split :: struct {
+	kind:        Split_Kind,
+	prefix:      []tape.Step,
+	each_demand: Source_Demand,
+	has_each:    bool,
+	has_tail:    bool,
+}
+
+// Hint 2: output built purely from static demanded leaves.
+Projection_Shape :: enum u8 {
+	None,
+	Single, // one leaf
+	Stream, // the leaves as separate answers
+	Array,  // the leaves in one array
+	Object, // the leaves under keys
+}
+
+Projection_Field :: struct {
+	key:  string, // set for `.Object`
+	path: []tape.Step,
+}
+
+Projection_Template :: struct {
+	shape:       Projection_Shape,
+	omit_absent: bool, // omit missing leaves (JSONPath semantics) instead of emitting null (jq semantics)
+	fields:      []Projection_Field,
+}
+
+// Hint 3: a filter that evaluates its predicate on `pred_demand` first and builds the whole value only when selected.
+Compare_Op :: enum u8 {
+	None,
+	Eq,
+	Ne,
+	Lt,
+	Le,
+	Gt,
+	Ge,
+}
+
+Simple_Compare :: struct {
+	path:    []tape.Step,
+	op:      Compare_Op,
+	literal: Value, // borrowed constant from the program
+}
+
+Conditional_Whole :: struct {
+	active:      bool,
+	pred_demand: Source_Demand,
+	cmp:         Simple_Compare,
+}
+
+Hints :: struct {
+	split:       Per_Element_Split,
+	projection:  Projection_Template,
+	conditional: Conditional_Whole,
+}
+
+// What a program reads of one named auxiliary input source.
+Named_Demand :: struct {
+	name:   string,
+	demand: Source_Demand,
+}
+
+Plan :: struct {
+	main:       Source_Demand,
+	extra:      []Named_Demand, // other sources the plan listing names, borrowed: the frontend owns their demands and names
+	aux:        []Named_Demand, // external named sources; nil for single-source queries
+	serial_why: []string,       // names of the reasons the program must run on one thread with inputs in order; empty if none
+	hints:      Hints,
+	allocator:  runtime.Allocator,
+}
+
+// Returns the broader of grains `a` and `b` (`.Whole` > `.Keys` > `.Exists`).
+broader_grain :: #force_inline proc "contextless" (a, b: tape.Grain) -> tape.Grain {
+	return a if u8(a) < u8(b) else b
+}
+
+// Merges two path limits (0 = unlimited wins; otherwise the larger count).
+merge_limit :: #force_inline proc "contextless" (a, b: int) -> int {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	return max(a, b)
+}
+
+// A whole-document demand with `reason`.
+whole_demand :: proc "contextless" (facts: bool, reason: Whole_Reason) -> Source_Demand {
+	return {mode = .Whole, facts = facts, reason = reason}
+}
+
+// Normalizes `paths`, applies cost rules (root whole, all-`All` steps, width caps), and compiles the
+// `tape.Demand` trie in `allocator`. Copies step slices into `allocator` so the result outlives `paths`.
+finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: runtime.Allocator) -> Source_Demand {
+	if len(paths) == 0 {
+		return {mode = .None, facts = facts, allocator = allocator}
+	}
+	// Deduplicate identical paths and drop any path subsumed by an unlimited `.Whole` prefix.
+	kept, kerr := make([dynamic]Demand_Path, 0, len(paths), allocator)
+	if kerr != nil {
+		return whole_demand(facts, .Too_Wide)
+	}
+	defer delete(kept)
+	for p in paths {
+		if len(p.steps) == 0 && p.grain == .Whole && p.limit == 0 {
+			return whole_demand(facts, .Identity)
+		}
+		merged := false
+		for &k in kept {
+			if tape.steps_equal(k.steps, p.steps) {
+				k.grain = broader_grain(k.grain, p.grain)
+				k.limit = merge_limit(k.limit, p.limit)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			if _, aerr := append(&kept, p); aerr != nil {
+				return whole_demand(facts, .Too_Wide)
+			}
+		}
+	}
+	// Subsumption pass: drop paths whose strict prefix is already kept `.Whole` with no limit.
+	n := 0
+	outer: for i in 0 ..< len(kept) {
+		cand := kept[i]
+		for j in 0 ..< len(kept) {
+			if i == j {
+				continue
+			}
+			other := kept[j]
+			if other.grain == .Whole && other.limit == 0 && len(other.steps) < len(cand.steps) && tape.steps_prefix(other.steps, cand.steps) {
+				continue outer
+			}
+		}
+		kept[n] = cand
+		n += 1
+	}
+	norm := kept[:n]
+	if len(norm) == 0 {
+		return {mode = .None, facts = facts, allocator = allocator}
+	}
+	if len(norm) > MAX_DEMAND_PATHS {
+		return whole_demand(facts, .Too_Wide)
+	}
+	// Cost rule: if every path consists solely of unbounded `All` steps (e.g. `.[]`, `.[][]`), building whole is cheaper.
+	if all_steps_unbounded_all(norm) {
+		return whole_demand(facts, .All_Steps_Only)
+	}
+	// Cost rule: wide shallow fanout (>= 5 1-step leaves directly inside unbounded `[]` without deep pruning)
+	// retains most of every flat element plus scanner bookkeeping, so building whole is faster.
+	if shallow_all_too_wide(norm) {
+		return whole_demand(facts, .Too_Wide)
+	}
+	out_paths, err1 := make([]Demand_Path, len(norm), allocator)
+	raw_steps, err2 := make([][]tape.Step, len(norm), allocator)
+	grains, err3 := make([]tape.Grain, len(norm), allocator)
+	limits, err4 := make([]int, len(norm), allocator)
+	defer {
+		delete(raw_steps, allocator)
+		delete(grains, allocator)
+		delete(limits, allocator)
+	}
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		delete(out_paths, allocator)
+		return whole_demand(facts, .Too_Wide)
+	}
+	for p, i in norm {
+		cloned, cerr := slice.clone(p.steps, allocator)
+		if cerr != nil {
+			for j in 0 ..< i {
+				delete(out_paths[j].steps, allocator)
+			}
+			delete(out_paths, allocator)
+			return whole_demand(facts, .Too_Wide)
+		}
+		out_paths[i] = {steps = cloned, grain = p.grain, limit = p.limit}
+		raw_steps[i] = cloned
+		grains[i] = p.grain
+		limits[i] = p.limit
+	}
+	d, err := tape.demand_of(raw_steps, grains, limits, facts, allocator)
+	if err != nil || len(d.nodes) > MAX_DEMAND_NODES {
+		tape.destroy_demand(&d)
+		for p in out_paths {
+			delete(p.steps, allocator)
+		}
+		delete(out_paths, allocator)
+		return whole_demand(facts, .Too_Wide)
+	}
+	return {
+		mode      = .Partial,
+		demand    = d,
+		paths     = out_paths,
+		facts     = facts,
+		allocator = allocator,
+	}
+}
+
+destroy_source_demand :: proc(s: ^Source_Demand) {
+	if s.demand.nodes != nil {
+		tape.destroy_demand(&s.demand)
+	}
+	for p in s.paths {
+		delete(p.steps, s.allocator)
+	}
+	delete(s.paths, s.allocator)
+	s^ = {}
+}
+
+@(private = "file")
+destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
+	for &a in p.aux {
+		delete(a.name, alloc)
+		destroy_source_demand(&a.demand)
+	}
+	delete(p.aux, alloc)
+	p.aux = nil
+}
+
+destroy_plan :: proc(p: ^Plan) {
+	if p == nil {
+		return
+	}
+	destroy_source_demand(&p.main)
+	delete(p.extra, p.allocator)
+	delete(p.serial_why, p.allocator)
+	destroy_aux(p, p.allocator)
+	delete(p.hints.split.prefix, p.allocator)
+	destroy_source_demand(&p.hints.split.each_demand)
+	for f in p.hints.projection.fields {
+		delete(f.path, p.allocator)
+	}
+	delete(p.hints.projection.fields, p.allocator)
+	destroy_source_demand(&p.hints.conditional.pred_demand)
+	delete(p.hints.conditional.cmp.path, p.allocator)
+	p^ = {}
+}
+
+// Looks up the `Source_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
+aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand, bool) {
+	if p == nil || name == "" {
+		return nil, false
+	}
+	for &a in p.aux {
+		if a.name == name {
+			return &a.demand, true
+		}
+	}
+	return nil, false
+}
+
+// Installs `entries` into `p.aux` using `p.allocator`, which the caller sets first, freeing any previous `p.aux`.
+// The names are cloned and each demand is moved: on success the plan owns the demands, on failure the caller still does
+// and `p.aux` is nil.
+set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_Error {
+	if p == nil {
+		return nil
+	}
+	alloc := p.allocator
+	destroy_aux(p, alloc)
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]Named_Demand, len(entries), alloc) or_return
+	for e, i in entries {
+		name_copy, nerr := strings.clone(e.name, alloc)
+		if nerr != nil {
+			for j in 0 ..< i {
+				delete(out[j].name, alloc)
+			}
+			delete(out, alloc)
+			return nerr
+		}
+		out[i] = {name = name_copy, demand = e.demand}
+	}
+	p.aux = out
+	return nil
+}
+
+@(private = "file")
+all_steps_unbounded_all :: proc "contextless" (paths: []Demand_Path) -> bool {
+	for p in paths {
+		if len(p.steps) == 0 || p.limit > 0 {
+			return false
+		}
+		for s in p.steps {
+			all, is_all := s.(tape.All)
+			if !is_all || all.limit > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Whether every path visits all elements through an unbounded `All` and fans out across >= 5 shallow leaves at
+// depth <= 1 past the last `All`, with no `.Keys` subtree skipping, bounds, or descents.
+@(private = "file")
+shallow_all_too_wide :: proc "contextless" (paths: []Demand_Path) -> bool {
+	if len(paths) < 5 {
+		return false
+	}
+	for p in paths {
+		if p.limit > 0 || p.grain == .Keys {
+			return false
+		}
+		last_all := -1
+		for s, i in p.steps {
+			if _, is_descend := s.(tape.Descend); is_descend {
+				return false
+			}
+			if all, is_all := s.(tape.All); is_all {
+				if all.limit > 0 {
+					return false
+				}
+				last_all = i
+			}
+		}
+		if last_all < 0 || len(p.steps) - 1 - last_all > 1 {
+			return false
+		}
+	}
+	return true
+}

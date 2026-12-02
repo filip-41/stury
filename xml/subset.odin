@@ -1,10 +1,8 @@
 package xml
 
 import "base:intrinsics"
-import "base:runtime"
-import spell "../core/spell"
-import kernel "../core/kernel"
-import core "../core"
+import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
 
 // The internal subset: every `markupdecl` production is judged, and the entity and attribute-list declarations go
 // into the DTD. A parameter entity referenced between declarations is read as declarations. After a reference to one
@@ -19,7 +17,7 @@ MAX_NEST :: 64
 // to `end`, the end of a parameter entity's replacement text, copied out of the DTD's bytes when `stored`. `rw` reads
 // the runs of comments, instructions and attribute values.
 @(private)
-declarations :: proc "contextless" (d: ^Dtd, rw: ^Walk(core.No_Hooks), p, end: [^]u8, top, stored: bool, nest: int) -> ([^]u8, Dtd_Fault) #no_bounds_check {
+declarations :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, false), p, end: [^]u8, top, stored: bool, nest: int) -> ([^]u8, Dtd_Fault) #no_bounds_check {
 	q := p
 	for {
 		q = kernel.skip_ws(q, end)
@@ -123,28 +121,29 @@ gap :: proc "contextless" (q, end: [^]u8, detail: Detail) -> ([^]u8, Dtd_Fault) 
 	return s, {}
 }
 
-// Reads the name at `q` of a declaration. `colons` is the namespace rule it follows: a qualified name, or no colon at
-// all for an entity or a notation.
+@(private)
+name_dtd_fault :: #force_inline proc "contextless" (q, n, end: [^]u8, nf: Name_Fault, detail: Detail) -> Dtd_Fault {
+	switch nf {
+	case .Truncated: return {end, .Truncated, .None}
+	case .Not_Name:  return {q, .Bad_Char, detail}
+	case .Bad_Utf8:  return {n, .Bad_Char, .Invalid_Utf8}
+	case .None:
+	}
+	return {}
+}
+
+// Reads the name at `q` of a declaration. `no_colon` forbids any colon (entity or notation name).
 @(private)
 decl_name :: proc "contextless" (q, end: [^]u8, detail: Detail, no_colon := false) -> ([^]u8, Dtd_Fault) {
 	n, nf := name_end(q, end)
-	switch nf {
-	case .Truncated:
-		return n, {end, .Truncated, .None}
-	case .Not_Name:
-		return n, {q, .Bad_Char, decl_rule(q, end, detail)}
-	case .Bad_Utf8:
-		return n, {n, .Bad_Char, .Invalid_Utf8}
-	case .None:
+	if f := name_dtd_fault(q, n, end, nf, decl_rule(q, end, detail)); f.kind != .None {
+		return n, f
 	}
 	if n >= end {
 		return n, {end, .Truncated, .None}
 	}
 	count := intrinsics.ptr_sub(n, q)
-	if no_colon && has_colon(q, count) {
-		return n, {q, .Bad_Char, .Qualified_Name}
-	}
-	if _, ok := qname(q, count); !ok {
+	if _, ok := qname(q, count); !ok || no_colon && has_colon(q, count) {
 		return n, {q, .Bad_Char, .Qualified_Name}
 	}
 	if count > int(max(u16)) {
@@ -166,26 +165,36 @@ decl_close :: proc "contextless" (q, end: [^]u8, detail: Detail) -> ([^]u8, Dtd_
 	return s[1:], {}
 }
 
+// Reads `S Name S` (or without trailing `S` when `trailing` is false) at `p`, returning the name bytes and position after.
+@(private)
+decl_head :: proc "contextless" (p, end: [^]u8, detail: Detail, no_colon := false, trailing := true) -> (next: [^]u8, name: []u8, f: Dtd_Fault) #no_bounds_check {
+	q: [^]u8
+	q, f = gap(p, end, detail)
+	if f.kind != .None {
+		return q, nil, f
+	}
+	name_at := q
+	q, f = decl_name(q, end, detail, no_colon)
+	if f.kind != .None {
+		return q, nil, f
+	}
+	name = name_at[:intrinsics.ptr_sub(q, name_at)]
+	if trailing {
+		q, f = gap(q, end, detail)
+	}
+	return q, name, f
+}
+
 // `<!ELEMENT S Name S contentspec S? >`, from past the keyword.
 @(private)
 element_declaration :: proc "contextless" (p, end: [^]u8) -> ([^]u8, Dtd_Fault) #no_bounds_check {
-	q, f := gap(p, end, .Element_Declaration)
-	if f.kind != .None {
-		return q, f
-	}
-	q, f = decl_name(q, end, .Element_Declaration)
-	if f.kind != .None {
-		return q, f
-	}
-	q, f = gap(q, end, .Element_Declaration)
+	q, _, f := decl_head(p, end, .Element_Declaration)
 	if f.kind != .None {
 		return q, f
 	}
 	switch {
-	case keyword(q, end, "EMPTY"):
-		q = q[5:]
-	case keyword(q, end, "ANY"):
-		q = q[3:]
+	case keyword(q, end, "EMPTY"): q = q[5:]
+	case keyword(q, end, "ANY"):   q = q[3:]
 	case q[0] == '(':
 		s := kernel.skip_ws(q[1:], end)
 		if keyword(s, end, "#PCDATA") {
@@ -238,7 +247,7 @@ mixed :: proc "contextless" (p, end: [^]u8) -> ([^]u8, Dtd_Fault) #no_bounds_che
 @(private)
 content_group :: proc "contextless" (p, end: [^]u8, nest: int) -> ([^]u8, Dtd_Fault) #no_bounds_check {
 	if nest >= MAX_NEST {
-		return p, {p, .Too_Deep, .None}
+		return p, {p, TOO_DEEP, .None}
 	}
 	q, f := content_particle(kernel.skip_ws(p[1:], end), end, nest)
 	if f.kind != .None {
@@ -296,17 +305,11 @@ ATT_TYPES := [?]string{"CDATA", "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "
 // `<!ATTLIST S Name AttDef* S? >`, from past the keyword. Each attribute the element does not have yet is recorded.
 // A default read from a parameter entity's stored replacement text has no bytes of the text to span and is refused.
 @(private)
-attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(core.No_Hooks), p, end: [^]u8, stored: bool) -> ([^]u8, Dtd_Fault) #no_bounds_check {
-	q, f := gap(p, end, .Attribute_Declaration)
+attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, false), p, end: [^]u8, stored: bool) -> ([^]u8, Dtd_Fault) #no_bounds_check {
+	q, element_name, f := decl_head(p, end, .Attribute_Declaration, false, false)
 	if f.kind != .None {
 		return q, f
 	}
-	element := q
-	q, f = decl_name(q, end, .Attribute_Declaration)
-	if f.kind != .None {
-		return q, f
-	}
-	element_name := element[:intrinsics.ptr_sub(q, element)]
 	for {
 		s := kernel.skip_ws(q, end)
 		if s >= end {
@@ -363,16 +366,10 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(core.No_Hooks), p,
 		if f.kind != .None {
 			return q, f
 		}
-		a := Attr_Decl {
-			tokenized = tokenized,
-			qualified = has_colon(raw_data(name), len(name)),
-			next      = NO_DECL,
-		}
+		a := Attr_Decl{tokenized = tokenized, qualified = has_colon(raw_data(name), len(name)), next = NO_DECL}
 		switch {
-		case keyword(q, end, "#REQUIRED"):
-			q = q[9:]
-		case keyword(q, end, "#IMPLIED"):
-			q = q[8:]
+		case keyword(q, end, "#REQUIRED"): q = q[9:]
+		case keyword(q, end, "#IMPLIED"):  q = q[8:]
 		case:
 			if keyword(q, end, "#FIXED") {
 				q, f = gap(q[6:], end, .Attribute_Declaration)
@@ -382,28 +379,26 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(core.No_Hooks), p,
 			}
 			r: Run
 			switch q[0] {
-			case '"':
-				r = run(rw, q[1:], end, .Attr, '"')
-			case '\'':
-				r = run(rw, q[1:], end, .Attr, '\'')
-			case:
-				return q, {q, .Bad_Char, decl_rule(q, end, .Attribute_Declaration)}
+			case '"':  r = run(rw, q[1:], end, .Attr, '"')
+			case '\'': r = run(rw, q[1:], end, .Attr, '\'')
+			case:      return q, {q, .Bad_Char, decl_rule(q, end, .Attribute_Declaration)}
 			}
 			if r.kind != .None {
 				return r.q, {r.q, r.kind, r.detail}
 			}
 			value_end := r.q[1:]
+			val_span := q[1:][:intrinsics.ptr_sub(r.q, q[1:])]
 			a.defaulted = true
 			a.fact_lo = u64(intrinsics.ptr_sub(name_at, raw_data(d.src)))
 			a.fact_n = u32(intrinsics.ptr_sub(value_end, name_at))
-			a.lead = u8(min(intrinsics.ptr_sub(q[1:], name_at), core.ATTRIBUTE_LEAD_MAX))
+			a.lead = 1 if (r.decode || (tokenized && !collapsed(val_span))) else 0
 			a.size = expansion_room(&d.view, d.src, name_at[:a.fact_n])
-			if stored && .Stopped not_in d.built.flags {
+			if stored && .Stopped not_in d.flags {
 				return name_at, {name_at, .Bad_Char, .Entity_Respelled}
 			}
 			q = value_end
 		}
-		if .Stopped not_in d.built.flags {
+		if .Stopped not_in d.flags {
 			if fault := declare_attribute(d, element_name, name, a); fault.kind != .None {
 				return name_at, {name_at, fault.kind, fault.detail}
 			}
@@ -427,29 +422,22 @@ declare_attribute :: proc "contextless" (d: ^Dtd, element, name: []u8, a: Attr_D
 	if head != NO_DECL {
 		a.element_lo, a.element_n = d.attrs[head].element_lo, d.attrs[head].element_n
 	} else {
-		lo, ok := dtd_bytes(d, element)
-		if !ok {
-			return {kind = .No_Memory}
-		}
-		a.element_lo, a.element_n = u32(lo), u16(len(element))
+		elo, ok := dtd_bytes(d, element)
+		if !ok { return {kind = NO_MEMORY} }
+		a.element_lo, a.element_n = u32(elo), u16(len(element))
 	}
-	lo, ok := dtd_bytes(d, name)
-	if !ok {
-		return {kind = .No_Memory}
-	}
-	a.name_lo, a.name_n = u32(lo), u16(len(name))
-	i := dtd_push(d, &d.atts, &d.built.attrs, &d.att_cap, a)
-	if i == NO_DECL {
-		return {kind = .No_Memory}
-	}
+	nlo, ok := dtd_bytes(d, name)
+	if !ok { return {kind = NO_MEMORY} }
+	a.name_lo, a.name_n = u32(nlo), u16(len(name))
+	i := dtd_push(d, &d.attrs, &d.att_cap, a)
+	if i == NO_DECL { return {kind = NO_MEMORY} }
 	if last != NO_DECL {
 		d.attrs[last].next = i
 	} else if !dtd_put(d, .Element, i) {
-		return {kind = .No_Memory}
+		return {kind = NO_MEMORY}
 	}
-	if a.defaulted {
-		d.built.flags += {.Defaults}
-	}
+	if a.defaulted { d.flags += {.Defaults} }
+	if a.tokenized { d.flags += {.Tokenized} }
 	return {}
 }
 
@@ -492,11 +480,8 @@ nmtoken :: proc "contextless" (q, end: [^]u8) -> ([^]u8, Dtd_Fault) #no_bounds_c
 	if t < end && NAME_BYTE[t[0]] == .High {
 		nf: Name_Fault
 		t, nf = name_end_high(nil, t, end)
-		if nf == .Truncated {
-			return t, {end, .Truncated, .None}
-		}
-		if nf == .Bad_Utf8 {
-			return t, {t, .Bad_Char, .Invalid_Utf8}
+		if f := name_dtd_fault(q, t, end, nf, .Attribute_Declaration); f.kind != .None {
+			return t, f
 		}
 	}
 	if t >= end {
@@ -544,15 +529,7 @@ external_id :: proc "contextless" (p, end: [^]u8, detail: Detail, notation := fa
 // `<!NOTATION S Name S (ExternalID | PublicID) S? >`, from past the keyword.
 @(private)
 notation_declaration :: proc "contextless" (p, end: [^]u8) -> ([^]u8, Dtd_Fault) {
-	q, f := gap(p, end, .Notation_Declaration)
-	if f.kind != .None {
-		return q, f
-	}
-	q, f = decl_name(q, end, .Notation_Declaration, true)
-	if f.kind != .None {
-		return q, f
-	}
-	q, f = gap(q, end, .Notation_Declaration)
+	q, _, f := decl_head(p, end, .Notation_Declaration, true)
 	if f.kind != .None {
 		return q, f
 	}
@@ -622,16 +599,16 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 		}
 	}
 	q, f = decl_close(q, end, .Entity_Declaration)
-	if f.kind != .None || .Stopped in d.built.flags || dtd_find(&d.view, kind, name) != NO_DECL {
+	if f.kind != .None || .Stopped in d.flags || dtd_find(&d.view, kind, name) != NO_DECL {
 		return q, f
 	}
 	lo, ok := dtd_bytes(d, name)
 	if !ok {
-		return q, {kind = .No_Memory}
+		return q, {kind = NO_MEMORY}
 	}
 	e.name_lo, e.name_n = u32(lo), u16(len(name))
 	if .External not_in e.flags {
-		if len(value) > int(max(u32)) {
+		if u64(len(value)) > u64(max(u32)) {
 			return q, {name_at, .Too_Wide, .None}
 		}
 		e.lit_n = u32(len(value))
@@ -639,7 +616,7 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 			// The literal lies in a copy of a replacement text, which is freed once read.
 			e.lit_lo, ok = dtd_bytes(d, value)
 			if !ok {
-				return q, {kind = .No_Memory}
+				return q, {kind = NO_MEMORY}
 			}
 			e.flags += {.Lit_Stored, .Stored}
 		} else {
@@ -649,14 +626,14 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 		if refs {
 			e.text_lo, e.text_n, ok = replacement_text(d, value)
 			if !ok {
-				return q, {kind = .No_Memory}
+				return q, {kind = NO_MEMORY}
 			}
 			e.flags += {.Stored}
 		}
 	}
-	i := dtd_push(d, &d.ents, &d.built.entities, &d.ent_cap, e)
+	i := dtd_push(d, &d.entities, &d.ent_cap, e)
 	if i == NO_DECL || !dtd_put(d, kind, i) {
-		return q, {kind = .No_Memory}
+		return q, {kind = NO_MEMORY}
 	}
 	return q, {}
 }
@@ -699,15 +676,9 @@ entity_value :: proc "contextless" (p, end: [^]u8) -> (next: [^]u8, value: []u8,
 				return q, nil, false, {q, .Bad_Char, .Control_Char}
 			}
 			if c >= 0x80 {
-				r, kind := spell.utf8_char(q, end)
-				if kind == .Truncated {
-					return q, nil, false, {end, .Truncated, .None}
-				}
+				r, kind, detail := xml_utf8_step(q, end)
 				if kind != .None {
-					return q, nil, false, {q, .Bad_Char, .Invalid_Utf8}
-				}
-				if c == 0xef && non_char(q, end) {
-					return q, nil, false, {q, .Bad_Char, .Non_Char}
+					return q, nil, false, {r, kind, detail}
 				}
 				q = r
 				continue
@@ -725,14 +696,14 @@ replacement_text :: proc "contextless" (d: ^Dtd, value: []u8) -> (lo: u64, n: u3
 	if !ok {
 		return
 	}
-	out := d.arena[lo:]
+	out := d.bytes[lo:]
 	w, i := 0, 0
 	for i < len(value) {
 		c := value[i]
 		switch {
 		case c == '&' && value[i + 1] == '#':
 			k, r, _ := decode_reference(value[i:])
-			w += spell.rune_text(out[w:][:4], r)
+			w += rune_text(out[w:][:4], r)
 			i += k
 		case c == '\r':
 			out[w] = '\n'
@@ -744,66 +715,66 @@ replacement_text :: proc "contextless" (d: ^Dtd, value: []u8) -> (lo: u64, n: u3
 			i += 1
 		}
 	}
-	d.arena_n = lo + u64(w)
-	dtd_refresh(d)
+	d.bytes = d.bytes[:lo + u64(w)]
 	return lo, u32(w), true
 }
 
 // A parameter-entity reference at `q` between declarations: its replacement text is read as declarations, or, for an
 // entity that is not read, the DTD stops being processed.
 @(private)
-parameter_reference :: proc "contextless" (d: ^Dtd, rw: ^Walk(core.No_Hooks), q, end: [^]u8, stored: bool, nest: int) -> ([^]u8, Dtd_Fault) #no_bounds_check {
+parameter_reference :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, false), q, end: [^]u8, stored: bool, nest: int) -> ([^]u8, Dtd_Fault) #no_bounds_check {
 	n, nf := name_end(q[1:], end)
-	switch nf {
-	case .Truncated:
+	if nf == .Truncated || n >= end {
 		return n, {end, .Truncated, .None}
-	case .Not_Name, .Bad_Utf8:
-		return n, {q, .Bad_Char, .Reference}
-	case .None:
 	}
-	if n >= end {
-		return n, {end, .Truncated, .None}
+	if nf != .None {
+		return n, {q, .Bad_Char, .Reference}
 	}
 	if n[0] != ';' {
 		return n, {n, .Bad_Char, .Reference}
 	}
+	// No entity is declared with a colon in its name, so the reference is refused even where an unread part of the
+	// DTD could declare it.
+	if has_colon(q[1:], intrinsics.ptr_sub(n, q[1:])) {
+		return n, {q[1:], .Bad_Char, .Qualified_Name}
+	}
 	after := n[1:]
 	// Entity Declared binds a subset with a parameter-entity reference only when the document is standalone.
-	d.built.flags -= {.Complete}
+	d.flags -= {.Complete}
 	i := dtd_find(&d.view, .Parameter, q[1:][:intrinsics.ptr_sub(n, q[1:])])
 	if i == NO_DECL || .External in d.entities[i].flags {
-		if i == NO_DECL && .Standalone in d.built.flags {
+		if i == NO_DECL && .Standalone in d.flags {
 			return q, {q, .Bad_Char, .Undeclared_Entity}
 		}
-		d.built.flags += {.Stopped}
+		d.flags += {.Stopped}
 		return after, {}
 	}
 	if .Measuring in d.entities[i].flags {
 		return q, {q, .Bad_Char, .Recursion}
 	}
 	if nest >= MAX_NEST {
-		return q, {q, .Too_Deep, .None}
+		return q, {q, TOO_DEEP, .None}
 	}
-	d.ents[i].flags += {.Measuring}
+	d.entities[i].flags += {.Measuring}
 	e := d.entities[i]
 	text := entity_text(&d.view, d.src, &e)
 	f: Dtd_Fault
 	if .Stored in e.flags {
 		// The DTD's bytes grow while the text is read, so it is read from a copy.
-		copy_of := ([^]u8)(runtime.heap_alloc(max(len(text), 1), false))
+		copy_of := ([^]u8)(grab(d.grab, max(len(text), 1)))
 		if copy_of == nil {
-			return q, {kind = .No_Memory}
+			return q, {kind = NO_MEMORY}
 		}
 		intrinsics.mem_copy_non_overlapping(copy_of, raw_data(text), len(text))
 		_, f = declarations(d, rw, copy_of, copy_of[len(text):], false, true, nest + 1)
-		runtime.heap_free(copy_of)
-		if f.kind != .None && f.kind != .No_Memory && f.detail != .Entity_Respelled {
+		ungrab(d.grab, copy_of, max(len(text), 1))
+		if f.kind != .None && f.kind != NO_MEMORY && f.detail != .Entity_Respelled {
 			f = {q, f.kind, f.detail}
 		}
 	} else {
 		_, f = declarations(d, rw, raw_data(text), raw_data(text)[len(text):], false, stored, nest + 1)
 	}
-	d.ents[i].flags -= {.Measuring}
+	d.entities[i].flags -= {.Measuring}
 	if f.kind == .Truncated {
 		return q, {q, .Bad_Char, .Entity_Boundary}
 	}

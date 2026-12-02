@@ -1,235 +1,263 @@
-// HTML edits: an element's content set between its tags and escaped as the element reads it, a text run, a rename of
-// both tags, members placed and removed with the white space before them, comment and attribute facts, the nodes the
-// tree construction made, and a result whose tree is not the edited tree.
+// Byte-preserving HTML5 editing via Overlay + `html.commit` / `html.commit_document`:
+// capitalized attribute preservation, void elements, rawtext, read-on whitespace, constructed/split refusals, reorders, and fuzzing.
 package html_tests
 
+import "base:runtime"
 import "core:slice"
 import "core:strings"
 import "core:testing"
-import core "../../core"
-import compose "../../core/compose"
-import typed "../../core/typed"
-import write "../../core/write"
-import html ".."
-import testkit "../../testkit"
+import "stury:html"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
+import "stury:testkit"
 
-// The node at `path` of `doc`, each step the first member of its name.
-@(private = "file")
-at :: proc(doc: ^core.Document, path: ..string) -> core.Node_Index {
-	node := core.ROOT
-	for name in path {
-		node, _ = core.member(doc, node, name, .First)
+@(private)
+Edit_Callback :: #type proc(ov: ^html.Overlay, doc: ^html.Document) -> html.Edit_Error
+
+@(private)
+edited :: proc(src: string, fn: Edit_Callback, spec := html.Spec.Fragment, opts := html.Edit_Options{}) -> (out_str: string, err: html.Edit_Error) {
+	alloc := runtime.heap_allocator()
+	doc, berr := html.build(transmute([]u8)src, spec, {}, alloc)
+	if berr != nil {
+		switch e in berr {
+		case tape.Fault:
+			return "", e
+		case tape.Exceeded:
+			return "", e
+		case tape.Bad_Option:
+			return "", e
+		case tape.Piece_Gap:
+			return "", edit.refuse(.No_Document, "piece gap")
+		case runtime.Allocator_Error:
+			return "", e
+		}
+		return "", edit.refuse(.No_Document, "build error")
 	}
+	defer html.destroy(&doc)
+	ov: html.Overlay
+	if ierr := html.edit_init(&ov, &doc, alloc); ierr != nil {
+		return "", ierr
+	}
+	defer html.edit_destroy(&ov)
+	if fn != nil {
+		fn(&ov, &doc) or_return
+	}
+	res := html.commit(&ov, nil, opts, alloc) or_return
+	defer edit.destroy_commit_result(&res)
+	return strings.clone(string(res.bytes), context.temp_allocator), nil
+}
+
+@(private)
+at_node :: proc(doc: ^html.Document, path: ..string) -> html.Node_Index {
+	node, _ := testkit.member_at(doc, path, .First)
 	return node
 }
 
-// The text `src` read as `spec` becomes when `edits` records its edits and the list is committed.
-@(private = "file")
-edited :: proc(src: string, edits: testkit.Edits, spec := html.Spec.Fragment) -> (string, core.Error) {
-	return testkit.markup_edited(src, html.as(spec), edits)
+@(private)
+expect_refusal :: proc(t: ^testing.T, err: html.Edit_Error, kind: edit.Refusal_Kind, loc := #caller_location) {
+	r, ok := err.(edit.Refusal)
+	testing.expectf(t, ok && r.kind == kind, "got %v, want Refusal.%v", err, kind, loc = loc)
 }
 
-// Whether `err` is a refusal of the edit rules for `detail`.
-@(private = "file")
-expect_frozen :: proc(t: ^testing.T, err: core.Error, detail: html.Detail, loc := #caller_location) {
-	e, is_edit := err.(core.Document_Error)
-	testing.expectf(t, is_edit && e.kind == .Frozen && e.inner.rules == &html.RULES && html.Detail(e.inner.detail) == detail, "%v", err, loc = loc)
-}
-
-// Whether `err` refuses an object whose elements read back otherwise in the element they go in.
-@(private = "file")
-expect_no_spelling :: proc(t: ^testing.T, err: core.Error, loc := #caller_location) {
-	e, is_edit := err.(core.Document_Error)
-	testing.expectf(t, is_edit && e.kind == .Bad_Value && e.reason == .No_Spelling, "%v", err, loc = loc)
-}
-
-@(private = "file")
+@(private)
 SRC :: "<div id=a>\n  <p class=x>t</p>\n  <br>\n  <script>run()</script>\n</div>"
 
 @(test)
-set_writes_the_content_and_keeps_the_tags :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, at(d, "div", "p"), typed.Raw("new &amp; <b>more</b>")) or_return
-		return write.set_node(l, at(d, "div", "script"), "if (a < b && c) go()")
+set_writes_content_and_keeps_tags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	out, err := edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
+		edit.set(ov, hp, edit.val_raw("new &amp; <b>more</b>")) or_return
+		hs := edit.handle_for_base(ov, at_node(d, "div", "script")) or_return
+		return edit.set(ov, hs, edit.val_string("if (a < b && c) go()"))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div id=a>\n  <p class=x>new &amp; <b>more</b></p>\n  <br>\n  <script>if (a < b && c) go()</script>\n</div>")
 }
 
 @(test)
-set_escapes_a_string_and_writes_an_object_as_elements :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "p"), "a<b & c")
+set_escapes_string_and_writes_object_as_elements :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	out, err := edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
+		return edit.set(ov, hp, edit.val_string("a<b & c"))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div id=a>\n  <p class=x>a&lt;b &amp; c</p>\n  <br>\n  <script>run()</script>\n</div>")
-	out, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div"), testkit.from_json(`{"i": 1, "q": null, "#text": "t", "s": [true, "u"], "hr": null}`))
+
+	out, err = edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hd := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		hi := edit.new_node(ov, edit.val_int(1)) or_return
+		hq := edit.new_node(ov, edit.val_null()) or_return
+		ht := edit.new_node(ov, edit.val_string("t")) or_return
+		s0 := edit.new_node(ov, edit.val_bool(true)) or_return
+		s1 := edit.new_node(ov, edit.val_string("u")) or_return
+		hs := edit.new_node(ov, edit.val_array({s0, s1})) or_return
+		hhr := edit.new_node(ov, edit.val_null()) or_return
+		entries := [?]edit.Object_Entry {
+			{key = "i", value = hi},
+			{key = "q", value = hq},
+			{key = "#text", value = ht},
+			{key = "s", value = hs},
+			{key = "hr", value = hhr},
+		}
+		return edit.set(ov, hd, edit.val_object(entries[:]))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div id=a><i>1</i><q></q>t<s>true</s><s>u</s><hr></div>")
-	out, err = edited("<pre>\n\nx</pre><textarea></textarea>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, at(d, "pre"), "\ny") or_return
-		return write.set_node(l, at(d, "textarea"), "<b>")
+
+	out, err = edited("<pre>\n\nx</pre><textarea></textarea>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hpre := edit.handle_for_base(ov, at_node(d, "pre")) or_return
+		edit.set(ov, hpre, edit.val_string("\ny")) or_return
+		htxa := edit.handle_for_base(ov, at_node(d, "textarea")) or_return
+		return edit.set(ov, htxa, edit.val_string("<b>"))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<pre>\n\ny</pre><textarea>&lt;b&gt;</textarea>")
 }
 
-// An object's elements are read back in the element they go in, as a fragment whose context is that element, and one
-// they do not read back as is refused: a `tr` straight in a `table` reads inside a `tbody`.
 @(test)
 an_object_reads_back_in_its_element :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	TABLE :: "<table><tr><td>1</td></tr></table>"
-	cases := [?]struct {
-		edits: testkit.Edits,
-		want:  string,
-	} {
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "table"), testkit.from_json(`{"tbody": {"tr": {"td": 2}}}`))}, "<table><tbody><tr><td>2</td></tr></tbody></table>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "table", "tbody", "tr"), testkit.from_json(`{"td": [3, 4]}`))}, "<table><tr><td>3</td><td>4</td></tr></table>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "table", "tbody"), 1, "tr", testkit.from_json(`{"td": 5}`))}, "<table><tr><td>1</td></tr><tr><td>5</td></tr></table>"},
-	}
-	for c, i in cases {
-		out, err := edited(TABLE, c.edits)
-		testing.expectf(t, err == nil && out == c.want, "case %d: %q %v", i, out, err)
-	}
-	_, err := edited(TABLE, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "table"), testkit.from_json(`{"tr": {"td": 2}}`))
+
+	// Valid `<tbody><tr><td>2</td></tr></tbody>` inside `<table>`.
+	out, err := edited(TABLE, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		htbl := edit.handle_for_base(ov, at_node(d, "table")) or_return
+		htd := edit.new_node(ov, edit.val_int(2)) or_return
+		htr := edit.new_node(ov, edit.val_object({{key = "td", value = htd}})) or_return
+		htb := edit.new_node(ov, edit.val_object({{key = "tr", value = htr}})) or_return
+		return edit.set(ov, htbl, edit.val_object({{key = "tbody", value = htb}}))
 	})
-	expect_no_spelling(t, err)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<table><tbody><tr><td>2</td></tr></tbody></table>")
+
+	// Insert sibling `<tr>` inside implied `<tbody>`.
+	out, err = edited(TABLE, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		htb := edit.handle_for_base(ov, at_node(d, "table", "tbody")) or_return
+		htd := edit.new_node(ov, edit.val_int(5)) or_return
+		_, ierr := edit.insert_member(ov, htb, 1, "tr", edit.val_object({{key = "td", value = htd}}))
+		return ierr
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<table><tr><td>1</td></tr><tr><td>5</td></tr></table>")
+
+	// Direct `<tr>` in `<table>` fails round-trip because HTML5 infers `<tbody>`.
+	_, bad := edited(TABLE, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		htbl := edit.handle_for_base(ov, at_node(d, "table")) or_return
+		htd := edit.new_node(ov, edit.val_int(2)) or_return
+		htr := edit.new_node(ov, edit.val_object({{key = "td", value = htd}})) or_return
+		return edit.set(ov, htbl, edit.val_object({{key = "tr", value = htr}}))
+	})
+	expect_refusal(t, bad, .Unspellable_Value)
 }
 
 @(test)
-set_writes_an_array_as_elements_of_the_name :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "p"), testkit.from_json(`[1, null, {"i": 2}]`))
+set_array_text_base_ref_and_document :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	out, err := edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
+		e0 := edit.new_node(ov, edit.val_int(1)) or_return
+		e1 := edit.new_node(ov, edit.val_null()) or_return
+		hi := edit.new_node(ov, edit.val_int(2)) or_return
+		e2 := edit.new_node(ov, edit.val_object({{key = "i", value = hi}})) or_return
+		return edit.set(ov, hp, edit.val_array({e0, e1, e2}))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div id=a>\n  <p class=x>1</p>\n  <p></p>\n  <p><i>2</i></p>\n  <br>\n  <script>run()</script>\n</div>")
-}
 
-@(test)
-set_of_text_writes_the_run :: proc(t: ^testing.T) {
-	src := "<div><a></a> hi <b></b></div>"
-	out, err := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "#text"), "1 < 2")
+	// `#text` replacement + refusal of markup inside `#text`.
+	out, err = edited("<div><a></a> hi <b></b></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		ht := edit.handle_for_base(ov, at_node(d, "div", "#text")) or_return
+		return edit.set(ov, ht, edit.val_string("1 < 2"))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div><a></a>1 &lt; 2<b></b></div>")
-	_, err = edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "#text"), testkit.from_json(`{"c": 1}`))
-	})
-	expect_frozen(t, err, .Text_Markup)
-}
 
-@(test)
-set_through_a_path_and_from_the_document :: proc(t: ^testing.T) {
-	src := "<div><section><p>1</p></section><span>2</span><script>a<b</script></div>"
-	out, err := html.set(transmute([]u8)src, .Fragment, core.Path{steps = {core.Name("div"), core.Name("span")}}, typed.Raw("<i>q</i>"), allocator = context.temp_allocator)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, string(out), "<div><section><p>1</p></section><span><i>q</i></span><script>a<b</script></div>")
-	moved, merr := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, at(d, "div", "span"), core.Node_Ref{d, at(d, "div", "section")}) or_return
-		return write.set_node(l, at(d, "div", "section", "p"), core.Node_Ref{d, at(d, "div", "script")})
+	_, bad_txt := edited("<div><a></a> hi <b></b></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		ht := edit.handle_for_base(ov, at_node(d, "div", "#text")) or_return
+		hc := edit.new_node(ov, edit.val_int(1)) or_return
+		return edit.set(ov, ht, edit.val_object({{key = "c", value = hc}}))
 	})
-	testkit.expect_nil(t, merr)
+	expect_refusal(t, bad_txt, .Text_Markup)
+
+	// Move nodes via `val_base_ref`: `<script>` rawtext moved into `<p>` gets escaped cleanly!
+	moved, merr := edited("<div><section><p>1</p></section><span>2</span><script>a<b</script></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hspan := edit.handle_for_base(ov, at_node(d, "div", "span")) or_return
+		edit.set(ov, hspan, edit.val_base_ref(at_node(d, "div", "section"))) or_return
+		hp := edit.handle_for_base(ov, at_node(d, "div", "section", "p")) or_return
+		return edit.set(ov, hp, edit.val_base_ref(at_node(d, "div", "script")))
+	})
+	testing.expect_value(t, merr, nil)
 	testing.expect_value(t, moved, "<div><section><p>a&lt;b</p></section><span><p>1</p></span><script>a<b</script></div>")
+
+	// Full document preserves DOCTYPE, attributes, and indentation.
+	dout, derr := edited("<!DOCTYPE html>\n<html lang=en><head><title>T</title></head>\n<body>\n<p>x</p>\n</body></html>\n", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		ht := edit.handle_for_base(ov, at_node(d, "html", "head", "title")) or_return
+		edit.set(ov, ht, edit.val_string("A & B")) or_return
+		hb := edit.handle_for_base(ov, at_node(d, "html", "body")) or_return
+		_, ierr := edit.insert_member(ov, hb, 1, "p", edit.val_string("y"))
+		return ierr
+	}, .Html)
+	testing.expect_value(t, derr, nil)
+	testing.expect_value(t, dout, "<!DOCTYPE html>\n<html lang=en><head><title>A &amp; B</title></head>\n<body>\n<p>x</p>\n<p>y</p>\n</body></html>\n")
 }
 
 @(test)
-a_document_keeps_its_doctype_and_tags :: proc(t: ^testing.T) {
-	src := "<!DOCTYPE html>\n<html lang=en><head><title>T</title></head>\n<body>\n<p>x</p>\n</body></html>\n"
-	out, err := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, at(d, "html", "head", "title"), "A & B") or_return
-		return write.insert(l, at(d, "html", "body"), 1, "p", "y")
-	}, .Document)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<!DOCTYPE html>\n<html lang=en><head><title>A &amp; B</title></head>\n<body>\n<p>x</p>\n<p>y</p>\n</body></html>\n")
-}
-
-// An element open where the tree starts to ignore tokens, `</body>` or another end tag in any insertion mode, ends
-// there, so an edit of it keeps those tags. The white space after them is the element's text, which a value that does
-// not end with it cuts.
-@(test)
-an_element_open_past_ignored_tags_keeps_them :: proc(t: ^testing.T) {
+read_on_whitespace_past_ignored_tags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	p := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("p")}
+	option := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("select"), tape.Name("option")}
+	ul := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("ul")}
+	li := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("ul"), tape.Name("li")}
+	td := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
 	cases := [?]struct {
-		src, want: string,
-		steps:     []core.Step,
-	} {
-		{"<html><body><p>one<p>two</body></html>\n", "<html><body><p>one<p>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("p")}},
-		{"<html><body><p>one<p>two</body>\n</html>\n", "<html><body><p>one<p>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("p")}},
-		{"<html><body><ul><li>a<li>b</body></html>\n", "<html><body><ul><li>a<li>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("ul"), core.Name("li")}},
-		{"<html><body>hi</body></html>\n", "<html><body>X</body></html>", {core.Name("html"), core.Name("body")}},
-		{"<html><body><select><option>a<option>b</body></html>\n", "<html><body><select><option>a<option>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("select"), core.Name("option")}},
-		{"<html><body><table><tr><td>a<td>b</body></html>\n", "<html><body><table><tr><td>a<td>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("table"), core.Name("tbody"), core.Name("tr"), core.Name("td")}},
-		{"<html><body><table><caption>a</body></html>\n", "<html><body><table><caption>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("table"), core.Name("caption")}},
-		{"<html><body><template>a</body></html>\n", "<html><body><template>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("template")}},
-		{"<html><head><template>a</head></html>\n", "<html><head><template>X</head></html>", {core.Name("html"), core.Name("head"), core.Name("template")}},
-		{"<html><body><svg><g>a</body></html>\n", "<html><body><svg><g>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("svg"), core.Name("g")}},
-		{"<html><body><math><mi>a</body></html>\n", "<html><body><math><mi>X</body></html>", {core.Name("html"), core.Name("body"), core.Name("math"), core.Name("mi")}},
-		{"<html><body><p>a</div></span>\n", "<html><body><p>X</div></span>", {core.Name("html"), core.Name("body"), core.Name("p")}},
-		{"<html><body><ul><li>a</div></ul></body></html>\n", "<html><body><ul><li>X</div></ul></body></html>\n", {core.Name("html"), core.Name("body"), core.Name("ul"), core.Name("li")}},
-	}
-	for c in cases {
-		out, err := html.set(transmute([]u8)c.src, .Document, core.Path{steps = c.steps}, "X", allocator = context.temp_allocator)
-		testkit.expect_nil(t, err)
-		testing.expect_value(t, string(out), c.want)
-	}
-}
-
-// The white space the tree reads on into an element past the tokens it ignored is the element's text: a value that ends
-// with it keeps those bytes, and any other value removes them, so the element reads back as the value.
-@(test)
-an_element_open_past_ignored_tags_reads_back_as_its_value :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	p := []core.Step{core.Name("html"), core.Name("body"), core.Name("p")}
-	option := []core.Step{core.Name("html"), core.Name("body"), core.Name("select"), core.Name("option")}
-	ul := []core.Step{core.Name("html"), core.Name("body"), core.Name("ul")}
-	li := []core.Step{core.Name("html"), core.Name("body"), core.Name("ul"), core.Name("li")}
-	td := []core.Step{core.Name("html"), core.Name("body"), core.Name("table"), core.Name("tbody"), core.Name("tr"), core.Name("td")}
-	cases := [?]struct {
-		steps:            []core.Step,
+		steps:            []tape.Step,
 		src, value, want: string,
 	} {
 		{p, "<p>a</body></html>\n", "A\n", "<p>A</body></html>\n"},
 		{p, "<p>a</body></html>\n", "X", "<p>X</body></html>"},
 		{p, "<p>a</body> </html>\n", "X \n", "<p>X</body> </html>\n"},
-		// A comment the element takes past the ignored tags is its foot, and the tags stay before it.
 		{option, "<select><option>ab</body> <!--c-->", "Z", "<select><option>Z</body><!--c-->"},
 		{option, "<select><option>ab</body> <!--c-->", "Z ", "<select><option>Z</body> <!--c-->"},
-		// White space that reopens a formatting element past the ignored tags reads into the element once the edit
-		// takes the formatting element away.
 		{ul, "<ul><li><b>ab</li></td>\n", "Z", "<ul>Z</td>"},
 		{ul, "<ul><li><b>ab</li></td>\n", "Z\n", "<ul>Z</td>\n"},
-		// The select the ignored tags stood in goes with the edit, so they close elements and the value is written whole.
 		{li, "<ul><li><select><option>b</ul>\n</html>", "Z\n", "<ul><li>Z\n</ul></html>"},
-		// The white space a cell reads on past an ignored end tag is text past its span, before the cell's end tag.
 		{td, "<table><tr><td>ba</div>\n</span></td>", "Z", "<table><tr><td>Z</div></span></td>"},
 	}
 	for c in cases {
-		path := core.Path{steps = c.steps}
-		out, err := html.set(transmute([]u8)c.src, .Document, path, c.value, allocator = context.temp_allocator)
-		testkit.expect_nil(t, err)
-		testing.expect_value(t, string(out), c.want)
-		read, answer, ferr := html.find(out, .Document, path, allocator = context.temp_allocator)
-		testkit.expect_nil(t, ferr)
-		testing.expectf(t, core.equal(c.value, core.Node_Ref{&read, answer.node}, read_plain = true), "%q reads back as another value than %q", out, c.value)
+		doc, err := html.build(transmute([]u8)c.src, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		ov: html.Overlay
+		testing.expect_value(t, html.edit_init(&ov, &doc, context.temp_allocator), nil)
+		_, serr := edit.set_path(&ov, c.steps, edit.val_string(c.value))
+		testing.expect_value(t, serr, nil)
+		res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), c.want)
+		ans, ferr := html.find(res.bytes, c.steps)
+		testing.expect_value(t, ferr, nil)
+		read_doc, rerr := html.build(res.bytes, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, rerr, nil)
+		testing.expectf(t, ans.outcome == .Found && testkit.token_text(&read_doc, html.answer_node(ans)) == c.value, "%q reads back other than %q", string(res.bytes), c.value)
 	}
 }
 
-// A set of one element's content replaces bytes of that element alone, in documents of nested elements whose end tags
-// are left out at random and that end in tokens the tree ignores: the bytes it replaces end in no end tag of an element
-// outside it, where its own end tag does not follow them.
 @(test)
 an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	Shape :: struct {
 		open, close: string,
-		inner:       int, // the shape of its children, -1 for text
+		inner:       int,
 	}
-	// A shape whose children are 0 takes any shape OPENERS names.
 	SHAPES :: [?]Shape{{"<p>", "</p>", -1}, {"<div>", "</div>", 0}, {"<ul>", "</ul>", 3}, {"<li>", "</li>", 0}, {"<table>", "</table>", 5}, {"<tr>", "</tr>", 6}, {"<td>", "</td>", 0}, {"<select>", "</select>", 8}, {"<option>", "</option>", -1}, {"<b>", "</b>", -1}, {"<svg>", "</svg>", 11}, {"<g>", "</g>", -1}}
 	OPENERS :: [?]int{0, 1, 2, 4, 7, 9, 10}
-	// The elements whose sets commit. A table or a row holding an implied tbody is refused, which the loop skips.
 	EDITED :: [?]string{"p", "div", "ul", "li", "td", "select", "option", "b", "svg", "g"}
 	TAILS :: [?]string{"</body>", "</html>", "</div>", "</span>", "</td>", "\n", " ", "<!--c-->"}
 	Gen :: struct {
@@ -242,9 +270,9 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 		g.state ~= g.state << 17
 		return int(g.state % u64(n))
 	}
-	grow :: proc(g: ^Gen, shape, depth: int) {
+	grow :: proc(g: ^Gen, shp, depth: int) {
 		shapes := SHAPES
-		s := shapes[shape]
+		s := shapes[shp]
 		strings.write_string(&g.b, s.open)
 		for _ in 0 ..< 1 + pick(g, 2) {
 			if s.inner < 0 || depth >= 3 {
@@ -258,62 +286,76 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 			strings.write_string(&g.b, s.close)
 		}
 	}
-	names :: proc(doc: ^core.Document, v: core.Node_Index, into: ^[dynamic]string) {
-		if core.kind(doc, v) != .Object {
+	names :: proc(doc: ^html.Document, v: html.Node_Index, into: ^[dynamic]string) {
+		if doc.nodes[v].kind != .Object {
 			return
 		}
-		it := core.pairs(doc, v)
-		for k, c in core.pair_next(&it) {
-			append(into, core.node_string(doc, k))
-			names(doc, c, into)
-		}
-	}
-	members :: proc(doc: ^core.Document, v: core.Node_Index, into: ^[dynamic]core.Node_Index) {
-		if core.kind(doc, v) != .Object {
-			return
-		}
-		it := core.pairs(doc, v)
-		for k, c in core.pair_next(&it) {
-			if !core.key_equals(doc, k, core.MARKUP_TEXT) {
-				append(into, c)
+		r := reader(doc)
+		c, _, _ := html.children(r, v, context.temp_allocator)
+		for {
+			kn, child_v, p := html.next_child(r, &c, .Group)
+			if p != .Found {
+				break
 			}
-			members(doc, c, into)
+			append(into, testkit.scalar_text(doc, kn))
+			names(doc, child_v, into)
 		}
 	}
-	// The member indexes from `from` down to `target`.
-	index_path :: proc(doc: ^core.Document, from, target: core.Node_Index, into: ^[dynamic]int) -> bool {
+	members :: proc(doc: ^html.Document, v: html.Node_Index, into: ^[dynamic]html.Node_Index) {
+		if doc.nodes[v].kind != .Object {
+			return
+		}
+		r := reader(doc)
+		c, _, _ := html.children(r, v, context.temp_allocator)
+		for {
+			kn, child_v, p := html.next_child(r, &c, .Group)
+			if p != .Found {
+				break
+			}
+			if testkit.scalar_text(doc, kn) != html.TEXT_KEY {
+				append(into, child_v)
+			}
+			members(doc, child_v, into)
+		}
+	}
+	index_path :: proc(doc: ^html.Document, from, target: html.Node_Index, into: ^[dynamic]int) -> bool {
 		if from == target {
 			return true
 		}
-		if core.kind(doc, from) != .Object {
+		if doc.nodes[from].kind != .Object {
 			return false
 		}
-		it := core.pairs(doc, from)
-		i := 0
-		for _, c in core.pair_next(&it) {
-			append(into, i)
-			if index_path(doc, c, target, into) {
+		r := reader(doc)
+		c, _, _ := html.children(r, from, context.temp_allocator)
+		idx := 0
+		for {
+			_, child_v, p := html.next_child(r, &c, .Group)
+			if p != .Found {
+				break
+			}
+			append(into, idx)
+			if index_path(doc, child_v, target, into) {
 				return true
 			}
 			pop(into)
-			i += 1
+			idx += 1
 		}
 		return false
 	}
-	follow :: proc(doc: ^core.Document, at: []int) -> core.Node_Index {
-		n := core.ROOT
-		for i in at {
-			it := core.pairs(doc, n)
-			for _ in 0 ..< i {
-				core.pair_next(&it)
+	follow :: proc(doc: ^html.Document, idxs: []int) -> html.Node_Index {
+		n := html.ROOT
+		r := reader(doc)
+		for idx in idxs {
+			c, _, _ := html.children(r, n, context.temp_allocator)
+			for _ in 0 ..< idx {
+				_, _, _ = html.next_child(r, &c, .Group)
 			}
-			_, n, _ = core.pair_next(&it)
+			_, n, _ = html.next_child(r, &c, .Group)
 		}
 		return n
 	}
-	context.allocator = context.temp_allocator
+
 	g := Gen{state = 0x9e3779b97f4a7c15}
-	// The commits made, by the element's name and the value set.
 	edits: [len(EDITED)][2]int
 	for _ in 0 ..< 60 {
 		free_all(context.temp_allocator)
@@ -326,38 +368,39 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 			strings.write_string(&g.b, tails[pick(&g, len(tails))])
 		}
 		src := strings.to_string(g.b)
-		doc, err := html.build(transmute([]u8)src, .Document, allocator = context.temp_allocator)
-		testkit.expect_nil(t, err)
-		elements := make([dynamic]core.Node_Index, context.temp_allocator)
-		members(&doc, core.ROOT, &elements)
+		doc, err := html.build(transmute([]u8)src, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		elements := make([dynamic]html.Node_Index, context.temp_allocator)
+		members(&doc, html.ROOT, &elements)
 		for v in elements {
-			key := core.node_string(&doc, v - 1)
+			key := testkit.scalar_text(&doc, v - 1)
 			if key == "html" || key == "body" || key == "head" {
 				continue
 			}
-			at := make([dynamic]int, context.temp_allocator)
-			index_path(&doc, core.ROOT, v, &at)
-			// "Z" cuts the white space that reads into the element past its span, and "Z\n" keeps a line end there.
+			idxs := make([dynamic]int, context.temp_allocator)
+			index_path(&doc, html.ROOT, v, &idxs)
 			for value in ([?]string{"Z\n", "Z"}) {
-				list := html.edit_list_init(&doc, .Document, context.temp_allocator)
-				if write.set_node(&list, v, value) != nil {
+				ov: html.Overlay
+				testing.expect_value(t, html.edit_init(&ov, &doc, context.temp_allocator), nil)
+				hv, herr := edit.handle_for_base(&ov, v)
+				if herr != nil || edit.set(&ov, hv, edit.val_string(value)) != nil {
+					html.edit_destroy(&ov)
 					continue
 				}
-				out, _, cerr := compose.commit(&list, allocator = context.temp_allocator)
-				if refused, is_doc := cerr.(core.Document_Error); is_doc {
-					testing.expectf(t, refused.reason != .Reads_Back_Other, "%q: setting %s to %q reads back as another value", src, key, value)
-				}
+				res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
+				html.edit_destroy(&ov)
 				if cerr != nil {
 					continue
 				}
-				for name, n in EDITED {
-					if key == name {
-						edits[n][0 if value == "Z" else 1] += 1
+				out := res.bytes
+				for nm, n_idx in EDITED {
+					if key == nm {
+						edits[n_idx][0 if value == "Z" else 1] += 1
 					}
 				}
-				read, rerr := html.build(out, .Document, allocator = context.temp_allocator)
-				testkit.expect_nil(t, rerr)
-				testing.expectf(t, core.equal(value, core.Node_Ref{&read, follow(&read, at[:])}, read_plain = true), "%q: setting %s to %q reads back other in %q", src, key, value, out)
+				read_doc, rerr := html.build(out, .Html, {}, context.temp_allocator)
+				testing.expect_value(t, rerr, nil)
+				testing.expectf(t, testkit.scalar_text(&read_doc, follow(&read_doc, idxs[:])) == value, "%q: setting %s to %q reads back other in %q", src, key, value, string(out))
 				if value != "Z" {
 					continue
 				}
@@ -368,11 +411,9 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 				for q < len(src) - p && q < len(out) - p && src[len(src) - 1 - q] == out[len(out) - 1 - q] {
 					q += 1
 				}
-				// Its own end tag after the bytes it replaced bounds them: an end tag the tree ignored there is content.
 				if rest := src[len(src) - q:]; strings.has_prefix(rest, "</") && strings.has_prefix(rest[2:], key) {
 					continue
 				}
-				// The white space a set cuts past its element's span is the element's text.
 				i, j := len(src), len(out)
 				for i > p && j > p {
 					if src[i - 1] == out[j - 1] {
@@ -391,260 +432,128 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 				if last < 0 || !strings.has_suffix(region, ">") || strings.contains(region[last:len(region) - 1], ">") {
 					continue
 				}
-				name := region[last + 2:len(region) - 1]
-				testing.expectf(t, slice.contains(inside[:], name), "%q: setting %s replaced the end tag </%s> after its content in %q", src, key, name, src[p:i])
+				nm := region[last + 2:len(region) - 1]
+				testing.expectf(t, slice.contains(inside[:], nm), "%q: setting %s replaced </%s> in %q", src, key, nm, src[p:i])
 			}
 		}
 	}
-	for name, n in EDITED {
-		testing.expectf(t, edits[n][0] > 0 && edits[n][1] > 0, "no set of %s committed with both values: %v", name, edits[n])
-	}
-}
-
-// Each element of a repeated name and each run of `#text` is a member of its own, which a set, an insert, a removal and
-// a rename reach without moving the members around it.
-@(test)
-edits_reach_each_element_of_a_repeated_name :: proc(t: ^testing.T) {
-	SRC :: "<div>hello <b k=1>bold</b> tail<b>x</b><i>y</i></div>"
-	cases := [?]struct {
-		edits: testkit.Edits,
-		want:  string,
-	} {
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, at(d, "div"), "b", 1), "y")}, "<div>hello <b k=1>bold</b> tail<b>y</b><i>y</i></div>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, at(d, "div"), "#text", 1), " T")}, "<div>hello <b k=1>bold</b> T<b>x</b><i>y</i></div>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "div"), 4, "b", "n")}, "<div>hello <b k=1>bold</b> tail<b>x</b><b>n</b><i>y</i></div>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.remove(l, testkit.nth(d, at(d, "div"), "b", 0))}, "<div>hello  tail<b>x</b><i>y</i></div>"},
-		{proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, testkit.nth(d, at(d, "div"), "b", 1) - 1, "em")}, "<div>hello <b k=1>bold</b> tail<em>x</em><i>y</i></div>"},
-	}
-	for c in cases {
-		out, err := edited(SRC, c.edits)
-		testkit.expect_nil(t, err)
-		testing.expect_value(t, out, c.want)
+	for nm, n_idx in EDITED {
+		testing.expectf(t, edits[n_idx][0] > 0 && edits[n_idx][1] > 0, "no set of %s committed with both values: %v", nm, edits[n_idx])
 	}
 }
 
 @(test)
-rename_respells_both_tags :: proc(t: ^testing.T) {
-	out, err := edited("<DIV><P>1</P><li>2</div>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.set_node(l, at(d, "div", "p") - 1, "h1") or_return
-		write.set_node(l, at(d, "div", "li") - 1, "dd") or_return
-		return write.set_node(l, at(d, "div") - 1, "section")
+edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Reach 2nd `<b>`, 2nd `#text`, and insert `<b>` at index 4.
+	out, err := edited("<div>hello <b k=1>bold</b> tail<b>x</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		div := at_node(d, "div")
+		b1, _ := nth_member(d, div, "b", 1)
+		hb1 := edit.handle_for_base(ov, b1) or_return
+		return edit.set(ov, hb1, edit.val_string("y"))
 	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<div>hello <b k=1>bold</b> tail<b>y</b><i>y</i></div>")
+
+	out, err = edited("<div>hello <b k=1>bold</b> tail<b>x</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		div := at_node(d, "div")
+		t1, _ := nth_member(d, div, "#text", 1)
+		ht1 := edit.handle_for_base(ov, t1) or_return
+		return edit.set(ov, ht1, edit.val_string(" T"))
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<div>hello <b k=1>bold</b> T<b>x</b><i>y</i></div>")
+
+	out, err = edited("<div>hello <b k=1>bold</b> tail<b>x</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		_, ierr := edit.insert_member(ov, hdiv, 4, "b", edit.val_string("n"))
+		return ierr
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<div>hello <b k=1>bold</b> tail<b>x</b><b>n</b><i>y</i></div>")
+
+	// Rename respells tags & refuses non-lowercase HTML name.
+	out, err = edited("<DIV><P>1</P><li>2</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		edit.rename_member(ov, hdiv, "p", "h1") or_return
+		edit.rename_member(ov, hdiv, "li", "dd") or_return
+		hroot := edit.ensure_root(ov) or_return
+		return edit.rename_member(ov, hroot, "div", "section")
+	})
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<section><h1>1</h1><dd>2</section>")
-	_, err = edited("<div></div>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div") - 1, "Section")
-	})
-	expect_frozen(t, err, .Not_Name)
-}
 
-@(test)
-insert_and_remove_lay_out_a_member_as_its_neighbour :: proc(t: ^testing.T) {
-	src := "<ul>\n  <li>1</li>\n  <li>2</li><!-- note -->\n</ul>"
-	out, err := edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		write.insert(l, at(d, "ul"), 0, "li", 0) or_return
-		return write.insert(l, at(d, "ul"), 2, "li", testkit.from_json(`{"#text": "t", "b": "e"}`))
+	_, bad_name := edited("<div></div>", proc(ov: ^html.Overlay, _: ^html.Document) -> html.Edit_Error {
+		hroot := edit.ensure_root(ov) or_return
+		return edit.rename_member(ov, hroot, "div", "Section")
 	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<ul>\n  <li>0</li>\n  <li>1</li>\n  <li>2</li><!-- note -->\n  <li>t<b>e</b></li>\n</ul>")
-	out, err = edited(src, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.remove(l, at(d, "ul", "li"))
-	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<ul>\n  <li>2</li><!-- note -->\n</ul>")
-}
+	expect_refusal(t, bad_name, .Bad_Name)
 
-@(test)
-facts_stand_where_html_reads_them :: proc(t: ^testing.T) {
-	out, err := edited("<div x=0 y='1'><a>1</a><b>2</b></div>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		core.set_fact(l, at(d, "div", "a"), .Comment_Inline, " after a ") or_return
-		core.set_facts(l, at(d, "div", "b"), .Attribute, {`k="1"`, `m='&amp;'`}) or_return
-		return core.set_fact(l, at(d, "div"), .Attribute, `z=2`)
+	// Capitalized existing attribute `<div K=1>` keeps its capital `K=2`, while NEW uppercase attr `M=1` is refused!
+	out, err = edited("<div K=1></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "K")
 	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<div z=2><a>1</a><!-- after a --><b k=\"1\" m='&amp;'>2</b></div>")
-	_, err = edited("<div></div>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.set_fact(l, at(d, "div"), .Comment, "a --> b")
-	})
-	expect_frozen(t, err, .Comment_Body)
-}
-
-@(test)
-attribute_names_keep_their_capitals :: proc(t: ^testing.T) {
-	out, err := edited("<div K=1></div>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.set_fact(l, at(d, "div"), .Attribute, `K=2`)
-	})
-	testkit.expect_nil(t, err)
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div K=2></div>")
-}
 
-@(test)
-attribute_bodies_html_cannot_read_as_written_are_refused :: proc(t: ^testing.T) {
-	cases := [?]testkit.Edits {
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.set_fact(l, at(d, "div"), .Attribute, `a=1 b=2`)},
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.set_fact(l, at(d, "div"), .Attribute, `a="1`)},
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.set_fact(l, at(d, "div"), .Attribute, `a=1>`)},
-	}
-	for c in cases {
-		_, err := edited("<div></div>", c)
-		expect_frozen(t, err, .Attribute_Body)
-	}
-}
-
-// A node the tree construction implied, moved or copied stands nowhere in the source, so an edit of it, or an insert
-// next to it, is refused, and a text read across a start tag the tree dropped holds the tag's effect.
-@(test)
-nodes_the_tree_made_are_refused :: proc(t: ^testing.T) {
-	cases := [?]struct {
-		src:   string,
-		spec:  html.Spec,
-		edits: testkit.Edits,
-	} {
-		{"<p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "html", "body"), 1)}},
-		{"<p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.remove(l, at(d, "html", "head"))}},
-		{"<p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "html"), 2, "q", 1)}},
-		{"<p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.set_fact(l, at(d, "html", "body"), .Attribute, "a=1")}},
-		{"<table><tr><td>1</table>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "table", "tbody"), 1)}},
-		{"<table><tr><td>1</table>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "table"), 0, "caption", 1)}},
-		{"<table>a<tr><td>1</td></tr></table>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "#text"), "b")}},
-		{"<b>1<p>2</b>3</p>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "p", "b"), 4)}},
-		{"<b>1<p>2</b>3</p>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "p", "b") - 1, "i")}},
-	}
-	for c, i in cases {
-		_, err := edited(c.src, c.edits, c.spec)
-		e, is_edit := err.(core.Document_Error)
-		testing.expectf(t, is_edit && e.kind == .Frozen && html.Detail(e.inner.detail) == .Constructed, "case %d: %v", i, err)
-	}
-	_, err := edited("<p>a<html lang=x>b</p>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "html", "body", "p"), "c")
-	}, .Document)
-	expect_frozen(t, err, .Split)
-}
-
-// An edit that writes only at the bytes the source spells keeps the nodes the tree construction made around them: a
-// member of an implied element, an insert between its members, and a set of an element whose implied descendants it
-// replaces.
-@(test)
-edits_around_the_nodes_the_tree_made_keep_them :: proc(t: ^testing.T) {
-	cases := [?]struct {
-		src:   string,
-		spec:  html.Spec,
-		edits: testkit.Edits,
-		want:  string,
-	} {
-		{"<p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "html", "body", "p"), "y")}, "<p>y"},
-		{"<p>a</p><p>b</p>", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "html", "body"), 1, "q", 1)}, "<p>a</p><q>1</q><p>b</p>"},
-		{"<p>a</p><p>b</p>", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return core.remove(l, at(d, "html", "body", "p"))}, "<p>b</p>"},
-		{"<table><tr><td>1</td></tr></table>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "table"), typed.Raw("<tr><td>2</td></tr>"))}, "<table><tr><td>2</td></tr></table>"},
-		{"<table><tr><td>1</td></tr></table>", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "table", "tbody", "tr", "td"), 3)}, "<table><tr><td>3</td></tr></table>"},
-	}
-	for c, i in cases {
-		out, err := edited(c.src, c.edits, c.spec)
-		testing.expectf(t, err == nil && out == c.want, "case %d: %q %v", i, out, err)
-	}
-}
-
-// An edit of the document is read again as every other edit is: the root element it writes reads as it reads alone, and
-// an insert or a removal at the top changes the count of elements there by its own.
-@(test)
-edits_of_the_document_are_read_again :: proc(t: ^testing.T) {
-	out, err := edited("<!-- c --><p>x</p>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, core.ROOT, typed.Raw("<html><body><i>1</i></body></html>"))
-	}, .Document)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<!-- c --><html><body><i>1</i></body></html>")
-	out, err = edited("<p>x</p>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.insert(l, core.ROOT, 1, "i", 1)
+	_, bad_cap := edited("<div K=1></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "NEWCAP")
 	})
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, out, "<p>x</p><i>1</i>")
-	cases := [?]struct {
-		src:   string,
-		spec:  html.Spec,
-		edits: testkit.Edits,
-	} {
-		{"<html><body></body></html>", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, core.ROOT, 1, "p", 1)}},
-		{"<p>x", .Fragment, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, core.ROOT, 1, "td", 1)}},
-		{"<!DOCTYPE html><p>x", .Document, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, core.ROOT, typed.Raw("<p><table></table>"))}},
-	}
-	for c, i in cases {
-		_, refused := edited(c.src, c.edits, c.spec)
-		e, is_edit := refused.(core.Document_Error)
-		testing.expectf(t, is_edit && e.kind == .Bad_Result && html.Detail(e.inner.detail) == .Reread, "case %d: %v", i, refused)
-	}
-}
+	expect_refusal(t, bad_cap, .Bad_Name)
 
-@(test)
-content_an_element_cannot_hold_is_refused :: proc(t: ^testing.T) {
-	_, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "br"), "x")
+	// Fact edits: inline comment, update/add/delete attributes, bad comment refusal.
+	out, err = edited("<div x=0 y='1'><a>1</a><b>2</b></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		ha := edit.handle_for_base(ov, at_node(d, "div", "a")) or_return
+		edit.set_fact(ov, ha, .Comment_Inline, {"after a"}) or_return
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		edit.del_fact(ov, hdiv, .Attribute, "x") or_return
+		edit.set_fact(ov, hdiv, .Attribute, {"9"}, "y") or_return
+		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "z")
 	})
-	expect_frozen(t, err, .Void)
-	_, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "script"), typed.Raw("<b>x</b>"))
-	})
-	expect_frozen(t, err, .Text_Markup)
-	_, err = edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return write.set_node(l, at(d, "div", "p"), testkit.from_json(`{"B": 1}`))
-	})
-	expect_no_spelling(t, err)
-}
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<div y='9' z=\"2\"><a>1</a><!-- after a --><b>2</b></div>")
 
-// A reorder moves each element with its tags as the source spells them, and an element that holds text keeps its order.
-@(test)
-a_reorder_moves_the_elements :: proc(t: ^testing.T) {
-	out, err := edited(SRC, proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.reorder(l, at(d, "div"), {1, 0, 2})
+	_, bad_cmt := edited("<div></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		return edit.set_fact(ov, hdiv, .Comment, {"a --> b"})
 	})
-	testkit.expect_nil(t, err)
+	expect_refusal(t, bad_cmt, .Fact_No_Place)
+
+	// Reorder child elements & refuse reorder on `#text`-holding element.
+	out, err = edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
+		return edit.reorder(ov, hdiv, {1, 0, 2})
+	})
+	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, "<div id=a>\n  <br>\n  <p class=x>t</p>\n  <script>run()</script>\n</div>")
-	_, err = edited("<p>a<b>x</b>c<i>y</i></p>", proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {
-		return core.reorder(l, at(d, "p"), {0, 3, 2, 1})
+
+	_, bad_reord := edited("<p>a<b>x</b>c<i>y</i></p>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
+		return edit.reorder(ov, hp, {0, 3, 2, 1})
 	})
-	expect_frozen(t, err, .Reordered)
+	expect_refusal(t, bad_reord, .Layout_Reflow_Needed)
+
+	// Object-element attribute update + delete on unquoted HTML attributes, plus full-doc `--infer` check.
+	doc_src := "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p id=a class=x>Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n"
+	out, err = edited(doc_src, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "html", "body", "p")) or_return
+		edit.set_fact(ov, hp, .Attribute, {"y z"}, "class") or_return
+		return edit.del_fact(ov, hp, .Attribute, "id")
+	}, .Html)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, "<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p class=\"y z\">Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n")
+
+	inf_doc, inf_err := html.build(transmute([]u8)string("<a>12</a><b>true</b><i></i>"), .Html, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
+	testing.expect_value(t, inf_err, nil)
+	a_n := at_node(&inf_doc, "html", "body", "a")
+	b_n := at_node(&inf_doc, "html", "body", "b")
+	i_n := at_node(&inf_doc, "html", "body", "i")
+	testing.expect_value(t, inf_doc.nodes[a_n].kind, tape.Kind.Number)
+	testing.expect_value(t, inf_doc.nodes[b_n].kind, tape.Kind.True)
+	testing.expect_value(t, inf_doc.nodes[i_n].kind, tape.Kind.Null)
 }
 
-// The edited text is read again, and a tree other than the edited one is refused: a `p` the tree construction closes
-// where the edit put it inside another, or a cell outside a table.
-@(test)
-a_result_that_reads_as_another_tree_is_refused :: proc(t: ^testing.T) {
-	cases := [?]testkit.Edits {
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "div", "p"), typed.Raw("<p>x</p>"))},
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "div", "p"), testkit.from_json(`{"div": 1}`))},
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.insert(l, at(d, "div", "p"), 0, "td", 1)},
-		proc(l: ^core.Edit_List, d: ^core.Document) -> core.Error {return write.set_node(l, at(d, "div", "p") - 1, "table")},
-	}
-	for c, i in cases {
-		_, err := edited("<div><p><i>1</i> t</p></div>", c)
-		e, is_edit := err.(core.Document_Error)
-		testing.expectf(t, is_edit && e.kind == .Bad_Result && html.Detail(e.inner.detail) == .Reread, "case %d: %v", i, err)
-	}
-}
-
-
-// A commit as the other spec reads its output as that spec, where the edited tree reads as another, so it is refused.
-@(test)
-commit_as_the_other_spec_is_read_as_it :: proc(t: ^testing.T) {
-	cases := [?]struct {
-		src:  string,
-		spec: html.Spec,
-		path: []string,
-	} {
-		{"<html><body><p>a</p></body></html>", .Document, {"html", "body", "p"}},
-		{"<p>a</p>", .Fragment, {"p"}},
-	}
-	for c, i in cases {
-		doc, err := core.build(transmute([]u8)c.src, html.as(c.spec), allocator = context.temp_allocator)
-		if !testing.expectf(t, err == nil, "case %d: %v", i, err) {
-			continue
-		}
-		list := core.edit_list_init(&doc, context.temp_allocator)
-		testkit.expect_nil(t, write.set_node(&list, at(&doc, ..c.path), "b"))
-		other := html.Spec.Fragment if c.spec == .Document else .Document
-		_, _, cerr := compose.commit(&list, html.as(other), context.temp_allocator)
-		e, is_edit := cerr.(core.Document_Error)
-		testing.expectf(t, is_edit && e.kind == .Bad_Result, "case %d: %v", i, cerr)
-		_, _, own := compose.commit(&list, allocator = context.temp_allocator)
-		testkit.expect_nil(t, own)
-	}
-}

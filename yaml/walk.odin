@@ -1,468 +1,466 @@
-// The walk of a YAML text. A document is read by one pass that judges every byte and sends its tokens to the
-// hook as it goes, the way the other formats' walks do. An alias is not a token kind: the walk sends the alias as a
-// fact and then the tokens of the node it names, read back from a log of the anchored node's tokens.
 package yaml
 
+import "base:intrinsics"
 import "base:runtime"
-import core "../core"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 
-// The version of the language a text is read as. A `%YAML 1.1` directive is accepted and the text is read with the
-// 1.2 rules.
-Spec :: enum u8 {
-	Yaml_1_2,
+// Streaming YAML 1.2 walk driving `hook.Protocol` hooks (`Rooms`, `Levels`, `Skips`, `Keeps`, `Budget.{depth, steps,
+// expansion, memory}`) cleanly in a single pass with explicit heap parser stacks.
+
+@(private)
+Walk_Hook :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
+	hooks:      ^H,
+	regs:       hook.Regs,
+	rooms:      uintptr,
+	open_depth: u64,
+	mute:       u64,
+	keep_depth: u64,
+	steps:      [int(LAX)]u64,
+	last_at:    u64,
+	skip_value: bool,
+	mute_end:   bool,
+	keep_stubs: bool,
+	failed_mem: bool,
+	bad_hook:   bool,
+	stopped:    bool,
+	out_steps:  bool,
 }
 
-// Run-time options for a walk.
-Options :: struct {
-	// The deepest nesting a text may have, 0 for `MAX_DEPTH`.
-	max_depth:   u32,
-	// The most bytes the aliases of one document may read again, each alias its anchor's node with the aliases in it,
-	// 0 for the larger of 1 MiB and ten times the text's length.
-	alias_limit: u64,
-	// Applies `<<` merge keys: a `<<` member whose value is a mapping, an alias to one or a sequence of those adds their
-	// members the host mapping lacks, an earlier source before a later one. Without it `<<` is an ordinary key.
-	merge_keys:  bool,
+@(private)
+Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
+	p:  Parser,
+	wh: Walk_Hook(H, LAX, C),
 }
 
-// The alias limit of a text with no `alias_limit`, which a small text's limit does not fall below, and the multiple
-// of a larger text's length.
 @(private)
-ALIAS_FLOOR :: 1 << 20
-@(private)
-ALIAS_RATIO :: 10
-
-// The `core.Fault.detail` values a YAML text's faults use.
-Detail :: enum u8 {
-	None,
-	Cut_Utf8, // `Truncated`, where the text ends inside a UTF-8 sequence
-	Invalid_Utf8, // `Bad_Char`, at the lead byte of an ill-formed sequence
-	Control_Char, // `Bad_Char`, a character YAML does not allow in a text
-	Expected_Line_End, // `Bad_Char`, text after a node where the line must end
-	Duplicate_Directive, // `Bad_Char`, a second `%YAML` directive or a handle declared twice
-	Bad_Directive, // `Bad_Char`, a directive that does not follow its grammar
-	Bad_Version, // `Bad_Char`, a `%YAML` major version other than 1
-	Expected_Document_Start, // `Bad_Char`, directives without a `---` after them
-	Unexpected_Content, // `Bad_Char`, text after the document's node that is not a marker
-	Duplicate_Property, // `Bad_Char`, two tags or two anchors on one node
-	Bad_Tag, // `Bad_Char`, a tag that does not follow the grammar
-	Undeclared_Handle, // `Bad_Char`, a tag handle no `%TAG` directive declared
-	Bad_Anchor, // `Bad_Char`, an anchor or alias without a name
-	Undefined_Alias, // `Bad_Char`, an alias to a name no anchor holds
-	Alias_Cycle, // `Bad_Char`, an alias inside the node of its own anchor
-	Alias_Limit, // `Too_Wide`, aliases that add more tokens than the limit
-	Open_String, // `Truncated`, a quoted scalar the text never closes
-	Bad_Codepoint, // `Bad_Escape`, an escape of a surrogate or a value past U+10FFFF
-	Marker_In_Scalar, // `Bad_Char`, a document marker inside a quoted scalar or a flow collection
-	Bad_Indent, // `Bad_Char`, a line indented too little or too much
-	Tab_Indent, // `Bad_Char`, a tab in the indentation of a block
-	Bad_Block_Header, // `Bad_Char`, a block scalar header that does not follow the grammar
-	Block_In_Line, // `Bad_Char`, a block collection that starts on the line of a node that cannot hold one
-	Multiline_Key, // `Bad_Char`, an implicit key that spans lines
-	Key_Too_Long, // `Bad_Char`, an implicit key longer than 1024 bytes
-	Bad_Start, // `Bad_Char`, a character that cannot start a node
-	Expected_Colon, // `Bad_Char`, a mapping key without its `:`
-	Expected_Value, // `Bad_Char`, a flow collection entry that is empty
-	Expected_Comma, // `Bad_Char`, text where a comma or a close was expected
-	Open_Collection, // `Truncated`, a flow collection the text never closes
-	Alias_Property, // `Bad_Char`, a tag or an anchor on an alias
-	Extra_Document, // `Bad_Char`, a second document where a text is read as one
-	No_Document, // `Truncated`, a text with no document where one is wanted
-	Complex_Key, // `Bad_Char`, a key that is a collection, which a document does not hold
-	Tag_Mismatch, // `Bad_Char`, a scalar whose text is not of the core type its tag names
+walk_hook_init :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), h: ^H, regs: ^hook.Regs, steps: u64, at := u64(0)) {
+	wh.hooks = h
+	wh.regs = regs^ if regs != nil else {}
+	wh.last_at = at
+	when .Rooms in C { if h != nil { wh.rooms = hook.rooms_end(h) } }
+	when LAX { wh.steps[0] = steps }
 }
 
-// A YAML text's rules, indexed by `Detail`. Every fault the walk returns points to this table.
-@(rodata)
-RULES := core.Rules{"yaml", {
-	{},
-	{"cut_utf8", "Unfinished UTF-8 sequence"},
-	{"invalid_utf8", "Invalid UTF-8"},
-	{"control_char", "Character YAML does not allow"},
-	{"expected_line_end", "Expected the end of the line"},
-	{"duplicate_directive", "Directive given twice"},
-	{"bad_directive", "Invalid directive"},
-	{"bad_version", "Unsupported YAML version"},
-	{"expected_document_start", "Expected --- after directives"},
-	{"unexpected_content", "Unexpected text after the document"},
-	{"duplicate_property", "Two tags or two anchors on one node"},
-	{"bad_tag", "Invalid tag"},
-	{"undeclared_handle", "Tag handle not declared"},
-	{"bad_anchor", "Anchor or alias without a name"},
-	{"undefined_alias", "Alias to an anchor that is not defined"},
-	{"alias_cycle", "Alias inside its own anchor"},
-	{"alias_limit", "Aliases expand past the limit"},
-	{"open_string", "Unfinished quoted scalar"},
-	{"bad_codepoint", "Escape of a value that is no Unicode scalar"},
-	{"marker_in_scalar", "Document marker inside a scalar or collection"},
-	{"bad_indent", "Invalid indentation"},
-	{"tab_indent", "Tab in indentation"},
-	{"bad_block_header", "Invalid block scalar header"},
-	{"block_in_line", "Block collection cannot start on this line"},
-	{"multiline_key", "Implicit key spans lines"},
-	{"key_too_long", "Implicit key is longer than 1024 bytes"},
-	{"bad_start", "Character cannot start a node"},
-	{"expected_colon", "Expected : after a key"},
-	{"expected_value", "Expected a value"},
-	{"expected_comma", "Expected a comma or a close"},
-	{"open_collection", "Unfinished flow collection"},
-	{"alias_property", "Alias with a tag or an anchor"},
-	{"extra_document", "More than one document"},
-	{"no_document", "No document"},
-	{"complex_key", "A collection as a key is not supported"},
-	{"tag_mismatch", "Scalar is not of the type its tag names"},
-}}
-
-// The state of a walk with hook `H`: the hook's registers, where a `Skip` has the walk pass tokens, and the log that
-// takes every token first, nil for none.
 @(private)
-Walk_State :: struct($H: typeid) {
-	h:     ^H,
-	regs:  core.Hook_Regs,
-	mode:  u8, // 0 none, 1 passing the comments and properties before a skipped key's value, 2 passing a container
-	depth: u32,
-	log:   ^Token_Log,
-	held:  ^Held, // a cursor's walk, which a `Stop` holds instead of ending, nil for a walk with no cursor
+reset_document :: proc(p: ^Parser) {
+	clear(&p.handles); clear(&p.anchors); clear(&p.names); clear(&p.log); clear(&p.open)
+	keys_reset(&p.keys)
+	clear(&p.stage); p.blocks_n, p.flows_n = 0, 0; clear(&p.merge_runs); clear(&p.merges)
+	p.indexed, p.holding, p.hold_open_n, p.hold_anch_lo, p.hold_log_lo = 0, false, 0, 0, 0
+	p.next, p.staging, p.pend_anch, p.expanded = .After, false, -1, 0
+	p.depth, p.tdepth, p.open_roots, p.root_close = 0, 0, 0, 0
+	p.saw_node, p.has_yaml, p.directives, p.tag.n, p.skip_mode, p.emit_slow = false, false, false, 0, 0, p.merge_keys
 }
 
-// The tokens a walk sent, and where each container among them opens, in the order they were sent.
+// Reads the next YAML document from `p.pos`, returning `found = false` when only comments/blanks/`...` remain.
 @(private)
-Token_Log :: struct {
-	tokens: [dynamic]core.Token,
-	opens:  [dynamic]int,
-}
-
-// Returns the sink that gives tokens to hook `on` and applies its `Skip` and `Stop`.
-@(private)
-hook_sink :: proc "contextless" ($H: typeid, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> Token_Sink {
-	return proc "contextless" (data: rawptr, t: core.Token) -> bool {
-		w := (^Walk_State(H))(data)
-		container := t.kind == .Array || t.kind == .Object
-		if w.log != nil {
-			context = runtime.default_context()
-			if container {
-				append(&w.log.opens, len(w.log.tokens))
-			}
-			append(&w.log.tokens, t)
+read_document :: proc(p: ^Parser) -> (found: bool, ok: bool) #no_bounds_check {
+	for {
+		reset_document(p)
+		if p.pos + 3 <= u64(len(p.src)) && p.src[p.pos] == 0xef && p.src[p.pos + 1] == 0xbb && p.src[p.pos + 2] == 0xbf {
+			p.pos += 3
+			p.ls = p.pos
 		}
-		switch w.mode {
-		case 1:
-			if t.role > .Key {
-				return true
+		peek_next(p) or_return
+		for p.nl.kind == .Content && p.nl.ind == 0 && at(p, p.pos) == '%' {
+			if p.nl.tab { return false, fault(p, p.pos, .Bad_Char, .Tab_Indent) }
+			read_directive(p) or_return
+			peek_next(p) or_return
+		}
+		l := p.nl
+		switch {
+		case l.kind == .Eof:
+			if p.directives { return false, fault(p, p.pos, .Truncated, .Expected_Document_Start) }
+			clear(&p.pending)
+			return false, true
+		case l.kind == .Marker && at(p, p.pos) == '.':
+			if p.directives { return false, fault(p, p.pos, .Bad_Char, .Expected_Document_Start) }
+			p.pos += 3
+			finish_line(p, false) or_return
+			clear(&p.pending)
+			if !at_eof(p) { consume_break(p) }
+			continue
+		case l.kind == .Marker:
+			emit_now(p, tape.Token{p.pos, 3, .Plain, .Directive, 0}) or_return
+			p.pos += 3
+			parse_node(p, -1, false, false, .Value) or_return
+		case p.directives:
+			return false, fault(p, p.pos, .Bad_Char, .Expected_Document_Start)
+		case:
+			parse_block_at(p, l.ind, -1, .Value, &Props{}, false) or_return
+		}
+		read_blocks(p) or_return
+		break
+	}
+	return true, end_document(p)
+}
+
+@(private)
+end_document :: proc(p: ^Parser) -> bool {
+	peek_next(p) or_return
+	l := p.nl
+	if l.kind == .Content { return fault(p, p.pos, .Bad_Char, .Unexpected_Content) }
+	flush_foot(p, 0) or_return
+	if l.kind == .Marker && at(p, p.pos) == '.' {
+		emit_raw(p, tape.Token{p.pos, 3, .Plain, .Directive, 0}) or_return
+		p.pos += 3
+		finish_line(p, false) or_return
+		clear(&p.pending)
+		if !at_eof(p) { consume_break(p) }
+	}
+	return true
+}
+
+// Validates the entire YAML stream (`0` or more documents).
+@(private)
+validate_stream :: proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	return validate_stream_from(src, u64(spell_bom(src)), tape.read_steps(opts), S, LAX, opts, h, regs, allocator, ctx)
+}
+
+// Validates all remaining YAML documents starting at byte offset `lo` with carried step budget `steps`.
+@(private)
+validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec, $LAX: bool, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	context = ctx^ if ctx != nil else runtime.default_context()
+	local: hook.Memory_Budget
+	scratch := hook.scratch(opts, allocator, &local)
+	w: Walk(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)
+	walk_hook_init(&w.wh, h, regs, steps)
+	sink: Token_Sink = walk_sink(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS, hook.no_hook) when LAX else nil
+	sink_data: rawptr = &w when LAX else nil
+	inline_blocks: [INLINE_BLOCKS]Block = ---
+	inline_flows: [INLINE_FLOWS]Flow = ---
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	defer parser_destroy(&w.p)
+	w.p.pos = lo
+	w.p.ls, w.p.start = lo, lo
+	for w.p.pos < u64(len(src)) {
+		found, ok := read_document(&w.p)
+		if !ok {
+			r := w.p.fail
+			when LAX { r = hook.steps_result(r, w.wh.steps[0]) }
+			_, err, _ = hook.walk_error(r, &RULES)
+			return w.p.pos, hook.memory_budget_error(&local, err), false
+		}
+		if !found { break }
+	}
+	if regs != nil { regs^ = w.wh.regs }
+	return u64(len(src)), nil, false
+}
+
+// Checks whether one YAML document starting at `lo` in `src[:to]` is completely sealed before `to` (ended by an
+// explicit `...\n` line or a following `---` + whitespace/break marker strictly inside `< to`).
+@(private)
+probe_sealed_doc :: proc(
+	src: []u8,
+	lo: u64,
+	$S: Spec,
+	$LAX: bool,
+	opts: Options,
+	steps_in: u64,
+	allow_complex: bool,
+	allocator: runtime.Allocator,
+	ctx: ^runtime.Context,
+) -> (sealed, found: bool, end_pos, steps_out: u64) #no_bounds_check {
+	context = ctx^ if ctx != nil else runtime.default_context()
+	local: hook.Memory_Budget
+	scratch := hook.scratch(opts, allocator, &local)
+	w: Walk(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS)
+	walk_hook_init(&w.wh, nil, nil, steps_in)
+	sink: Token_Sink = walk_sink(hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS, hook.no_hook) when LAX else nil
+	sink_data: rawptr = &w when LAX else nil
+	inline_blocks: [INLINE_BLOCKS]Block = ---
+	inline_flows: [INLINE_FLOWS]Flow = ---
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	defer parser_destroy(&w.p)
+	w.p.pos, w.p.ls, w.p.start = lo, lo, lo
+	ok: bool
+	found, ok = read_document(&w.p)
+	if !ok { return false, false, lo, steps_in }
+	to := u64(len(src))
+	when LAX { steps_out = w.wh.steps[0] } else { steps_out = steps_in }
+	if !found {
+		// Bare `...` / comments only: sealed if terminated by `\n` (and no pending directives).
+		if !w.p.directives && w.p.pos > lo && w.p.pos <= to && src[w.p.pos - 1] == '\n' {
+			return true, false, w.p.pos, steps_out
+		}
+		return false, false, lo, steps_in
+	}
+	l := w.p.nl
+	if l.kind == .Marker {
+		b := src[l.pos]
+		if b == '.' && w.p.pos > lo && w.p.pos <= to && src[w.p.pos - 1] == '\n' {
+			return true, true, w.p.pos, steps_out
+		}
+		if b == '-' && l.pos + 3 < to {
+			return true, true, w.p.pos, steps_out
+		}
+	}
+	return false, true, lo, steps_in
+}
+
+// Runs `tail_fault` starting at `lo` on `src` (for single-document piece readers after document 1 has finished).
+@(private)
+check_tail_from :: proc(src: []u8, lo: u64, $S: Spec, opts: Options, allow_complex: bool, allocator: runtime.Allocator, ctx: ^runtime.Context) -> tape.Error {
+	if lo >= u64(len(src)) { return nil }
+	context = ctx^ if ctx != nil else runtime.default_context()
+	local: hook.Memory_Budget
+	scratch := hook.scratch(opts, allocator, &local)
+	p: Parser
+	inline_blocks: [INLINE_BLOCKS]Block = ---
+	inline_flows: [INLINE_FLOWS]Flow = ---
+	parser_init(&p, src, opts.budget.depth, opts.budget.expansion, false, allow_complex, false, false, dialect_of(opts), scratch, nil, nil, &inline_blocks[0], &inline_flows[0])
+	defer parser_destroy(&p)
+	if tf := tail_fault(&p, lo); tf != 0 {
+		_, werr, _ := hook.walk_error(tf, &RULES)
+		return hook.memory_budget_error(&local, werr)
+	}
+	return nil
+}
+
+// Walks a single YAML document starting at `lo`. Used by `build`, `find`, `scan`, `check`, `unmarshal`, and `yaml.walk`.
+@(private)
+walk_text :: proc "contextless" (
+	src: []u8,
+	$S: Spec,
+	$LAX: bool,
+	opts: Options,
+	h: ^$H,
+	regs: ^hook.Regs,
+	allocator: runtime.Allocator,
+	ctx: ^runtime.Context,
+	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
+	lo := u64(0),
+	allow_empty := false,
+	check_tail := true,
+	allow_complex := false,
+	end_pos: ^u64 = nil,
+	found_out: ^bool = nil,
+	stopped_out: ^bool = nil,
+) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	context = ctx^ if ctx != nil else runtime.default_context()
+	local: hook.Memory_Budget
+	scratch := hook.scratch(opts, allocator, &local)
+	w: Walk(H, LAX, C)
+	walk_hook_init(&w.wh, h, regs, tape.read_steps(opts))
+	sink: Token_Sink = walk_sink(H, LAX, C, on) if H != hook.No_Hooks else (walk_sink(H, LAX, C, on) when LAX else nil)
+	sink_data: rawptr = &w if sink != nil else nil
+	inline_blocks: [INLINE_BLOCKS]Block = ---
+	inline_flows: [INLINE_FLOWS]Flow = ---
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	defer parser_destroy(&w.p)
+	w.p.pos = u64(spell_bom(src)) if lo == 0 else lo
+	w.p.ls, w.p.start = w.p.pos, w.p.pos
+	found, ok := read_document(&w.p)
+	if end_pos != nil { end_pos^ = w.p.pos }
+	if found_out != nil { found_out^ = found }
+	if stopped_out != nil { stopped_out^ = w.wh.stopped }
+	if regs != nil { regs^ = w.wh.regs }
+	if !ok {
+		r := w.p.fail
+		when LAX { r = hook.steps_result(r, w.wh.steps[0]) }
+		if u8(r) == hook.WALK_STOPPED {
+			if w.wh.failed_mem { return w.p.pos, hook.memory_budget_error(&local, runtime.Allocator_Error.Out_Of_Memory), false }
+			if w.wh.bad_hook { return w.p.pos, tape.Bad_Option{"action"}, false }
+			return w.p.root_close, nil, false
+		}
+		at, werr, _ := hook.walk_error(r, &RULES)
+		return at, hook.memory_budget_error(&local, werr), false
+	}
+	if !found || !w.p.saw_node {
+		if allow_empty && !found { return u64(len(src)), nil, false }
+		if !allow_empty { return u64(len(src)), tape.Fault{at = u64(len(src)), rules = &RULES, kind = .Truncated, detail = u8(Detail.No_Document)}, false }
+	}
+	rc := w.p.root_close
+	if check_tail && w.p.pos < u64(len(src)) {
+		if tf := tail_fault(&w.p, w.p.pos); tf != 0 {
+			at, werr, _ := hook.walk_error(tf, &RULES)
+			return at, hook.memory_budget_error(&local, werr), false
+		}
+	}
+	return rc, nil, false
+}
+
+@(private)
+tail_fault :: proc(p: ^Parser, lo: u64) -> hook.Walk_Result {
+	reset_document(p)
+	clear(&p.pending)
+	p.sink, p.sink_data, p.needs_log = nil, nil, false
+	p.pos, p.ls, p.nl_valid = lo, lo, false
+	if !peek_next(p) { return p.fail }
+	start := p.nl.pos
+	found, ok := read_document(p)
+	if !ok { return p.fail }
+	return hook.walk_result(start, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Extra_Document)) if found else 0
+}
+
+@(private = "file")
+spell_bom :: #force_inline proc "contextless" (src: []u8) -> int #no_bounds_check {
+	return 3 if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf else 0
+}
+
+@(private)
+walk_sink :: proc "contextless" ($H: typeid, $LAX: bool, $C: hook.Capabilities, $ON: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> Token_Sink {
+	return proc "contextless" (data: rawptr, t: tape.Token) -> bool {
+		w := (^Walk(H, LAX, C))(data)
+		when .Skips in C {
+			if w.p.skip_mode == 0 { w.wh.skip_value = false }
+		}
+		if walk_hook_deliver(&w.wh, t, ON) {
+			when .Skips in C {
+				w.p.skip_mode = 2 if w.wh.mute != 0 else (1 if w.wh.skip_value else 0)
 			}
-			w.mode = 2 if container else 0
-			w.depth = 1
 			return true
-		case 2:
-			if container {
-				w.depth += 1
-			} else if t.kind == .End {
-				w.depth -= 1
-				if w.depth == 0 {
-					w.mode = 0
+		}
+		when LAX {
+			if w.wh.out_steps { w.p.fail = hook.walk_result(t.lo, hook.WALK_STEPS) }
+		}
+		return false
+	}
+}
+
+@(private = "file")
+step_budget :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), container: bool) -> bool {
+	when LAX {
+		if container {
+			wh.steps[0] -= 1
+			if wh.steps[0] == 0 { wh.out_steps = true; return false }
+		}
+	}
+	return true
+}
+
+@(private)
+walk_hook_deliver :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token, $ON: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
+	wh.last_at = t.lo
+	container := t.kind > .Plain && t.kind != .End
+	if container { wh.open_depth += 1 }
+	unmuted := false
+	when .Skips in C {
+		if wh.mute != 0 {
+			step_budget(wh, container) or_return
+			if t.kind == .End {
+				wh.open_depth -= 1
+				if wh.mute != max(u64) && wh.open_depth + 1 == wh.mute {
+					unmuted = !wh.mute_end
+					wh.mute, wh.mute_end = 0, false
 				}
 			}
+			if !unmuted { return true }
+		} else if wh.skip_value && t.role <= .Key {
+			wh.skip_value = false
+			if container {
+				step_budget(wh, true) or_return
+				wh.mute, wh.mute_end = wh.open_depth, true
+			}
 			return true
 		}
-		a: core.Action
-		w.regs, a = on(w.h, w.regs, t)
-		switch a {
-		case .Stop:
-			if w.held == nil {
-				return false
+	}
+	if !unmuted {
+		if t.kind == .End {
+			wh.open_depth -= 1
+			when .Keeps in C {
+				if wh.keep_depth != 0 && wh.open_depth + 1 == wh.keep_depth {
+					walk_hook_inner(wh, t) or_return
+					wh.keep_depth = 0
+					when .Rooms in C { wh.rooms = hook.rooms_end(wh.hooks) }
+				}
 			}
-			hold_from(w.held, t)
-		case .Skip:
-			if container {
-				w.mode, w.depth = 2, 1
-			} else if t.role == .Key {
-				w.mode = 1
-			}
-		case .Next, .Keep:
 		}
+		when .Keeps in C {
+			if wh.keep_depth != 0 {
+				step_budget(wh, container) or_return
+				return walk_hook_inner(wh, t)
+			}
+		}
+	}
+	return walk_hook_outer(wh, t, container, ON)
+}
+
+@(private = "file")
+walk_hook_outer :: #force_inline proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token, container: bool, $ON: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
+	when .Rooms in C {
+		if t.kind != .End && t.role <= .Key && uintptr(wh.regs.a) >= wh.rooms {
+			if !hook.rooms_grow(wh.hooks, &wh.regs, t.lo) { wh.failed_mem = true; return false }
+			wh.rooms = hook.rooms_end(wh.hooks)
+		}
+	}
+	if container {
+		when .Levels in C {
+			held := hook.levels_held(wh.hooks)
+			if held <= int(wh.regs.c) {
+				if !hook.levels_grow(wh.hooks, max(2 * held, int(wh.regs.c) + 1), &wh.regs, t.lo) { wh.failed_mem = true; return false }
+				when .Rooms in C { wh.rooms = hook.rooms_end(wh.hooks) }
+			}
+		}
+		step_budget(wh, true) or_return
+	}
+	when H == hook.No_Hooks {
 		return true
-	}
-}
-
-// Reads the document of a text that starts at `lo`, past one BOM at its first byte, with hook `on`. Returns `hi`, the
-// byte after the document: after its `...` line, or at the next document's `---`, or the text's end. A text with no
-// document, only comments and blank lines, has no tokens and `hi` is its end. When the hook stops the walk, `hi` is one
-// past the token it stopped on.
-//
-// A document's root is its node, with no token of its own. A block collection is an `Array` or `Object` whose `End`
-// has no bytes, a flow collection one that starts at its bracket and whose `End` is the closing bracket. A mapping's
-// entries are a key and a value. A scalar is a `Plain` or a `String` (quoted and block scalars) whose span is its
-// source bytes with their quotes or header. An empty node is a `Plain` of no bytes. A comment is a `Plain` of its span
-// with the role its position gives it. A tag, an anchor and an alias are `Plain` facts before their node, the alias
-// followed by the tokens of the node it names. `regs` nil starts from zero registers and keeps none. With a `cursor`,
-// a stop saves where the walk stood there for `walk_resume`.
-walk :: proc "contextless" (src: []u8, lo: u64, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor = nil) -> (hi: u64, fault: Maybe(core.Fault)) {
-	return walk_noting(src, lo, opts, h, regs, on, cursor, nil, nil)
-}
-
-// `walk`, which sets `typed^` when a key of the document resolves to no string.
-@(private)
-walk_noting :: proc "contextless" (src: []u8, lo: u64, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor, typed: ^bool, replayed: ^bool) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if cursor != nil {
-		hi, fault, _ = walk_saving(src, lo, opts, h, regs, on, cursor, nil)
-		return
-	}
-	context = runtime.default_context()
-	w := Walk_State(H){h = h}
-	if regs != nil {
-		w.regs = regs^
-	}
-	p: Parser
-	parser_init(&p, src, opts, hook_sink(H, on), &w)
-	defer parser_destroy(&p)
-	p.pos = core.text_start(src, lo)
-	p.ls = p.pos
-	if p.pos >= u64(len(src)) {
-		return u64(len(src)), nil
-	}
-	_, ok := read_document(&p)
-	if ok {
-		p.fail = core.fault_at(p.pos, .None)
-	}
-	if regs != nil {
-		regs^ = w.regs
-	}
-	if typed != nil {
-		typed^ = p.typed
-	}
-	if replayed != nil {
-		replayed^ = p.expanded > 0
-	}
-	hi, fault, _ = core.result_of(p.fail, &RULES)
-	return
-}
-
-// `Cursor` holds where a walk a hook stopped stands, for `walk_resume` to continue it: the text's address and length,
-// and the walk's state on the default heap. The walk reads on past the token it stopped on up to the next place its
-// state is whole, past a block node or before a flow entry or close, and holds the tokens it read on the way, which
-// the resume gives first. A stop inside an alias holds the rest of the node the alias names, and a stop in a
-// mapping's merged members holds the rest of them. A fault the walk met past the stop comes after the held tokens, so
-// a cursor resumes after any token. A walk that ends or faults frees what its cursor holds, and `cursor_destroy`
-// frees a cursor no resume ended.
-Cursor :: struct {
-	src:       [^]u8,
-	n:         u64,
-	held:      ^Held,
-	// What `held` and the walk it holds live under, the default heap when it is nil.
-	allocator: runtime.Allocator,
-	// Set once a run of the walk sent a node's tokens again for an alias.
-	replayed:  bool,
-}
-
-// What a cursor holds past a stop: the parser at the place the walk paused, the tokens read between the stop and the
-// pause, and the hook's registers. `ended` is set once the parser read past the document's end or faulted before a
-// pause, its result then in `parser.fail`.
-@(private)
-Held :: struct {
-	parser:  Parser,
-	queue:   [dynamic]core.Token,
-	regs:    core.Hook_Regs,
-	stop_at: u64, // one past the token the hook stopped on
-	stopped: bool,
-	ended:   bool,
-}
-
-// Whether `cursor` holds a stop that `walk_resume` continues, false once the walk it fills ended or faulted.
-can_resume :: #force_inline proc "contextless" (cursor: ^Cursor) -> bool {
-	return cursor.held != nil
-}
-
-// Continues the walk `cursor` holds a stop of, over the same `src`, from the token after the one it stopped on.
-// `regs` is passed to the first token in place of the registers the stop saved, unless it is nil. The results are
-// `walk`'s. A cursor that holds no stop, or that a walk of another text filled, is refused with `.Bad_Option`.
-walk_resume :: proc "contextless" (src: []u8, cursor: ^Cursor, $S: Spec, opts := Options{}, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action)) -> (hi: u64, fault: Maybe(core.Fault)) {
-	return resume_held(src, cursor, opts, h, regs, on, nil)
-}
-
-// Frees what `cursor` holds, a stop no resume ended. It is a member of `destroy`.
-@(private)
-cursor_destroy :: proc "contextless" (cursor: ^Cursor) {
-	if cursor.held != nil {
-		held_free(cursor, cursor.held)
-	}
-}
-
-// `walk` with a cursor, which also says whether the text held a document from `lo`. The tokens the hook takes go to
-// `log` too when it is not nil.
-@(private)
-walk_saving :: proc "contextless" (src: []u8, lo: u64, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), cursor: ^Cursor, log: ^Token_Log) -> (hi: u64, fault: Maybe(core.Fault), found: bool) {
-	cursor_destroy(cursor)
-	cursor.src, cursor.n = raw_data(src), u64(len(src))
-	start := core.text_start(src, lo)
-	if start >= u64(len(src)) {
-		return u64(len(src)), nil, false
-	}
-	context = core.cursor_context(cursor.allocator)
-	held: Held
-	held.queue = make([dynamic]core.Token)
-	w := Walk_State(H){h = h, log = log, held = &held}
-	if regs != nil {
-		w.regs = regs^
-	}
-	p := &held.parser
-	parser_init(p, src, opts, hook_sink(H, on), &w)
-	p.by_scan = true
-	p.pos = start
-	p.ls = start
-	ok: bool
-	if found, ok = read_document(p); ok {
-		p.fail = core.fault_at(p.pos, .None)
-	}
-	// A walk the hook stopped has sent a token, so the text holds a document.
-	found ||= held.stopped
-	hi, fault = held_end(cursor, &held, w.regs, regs)
-	return
-}
-
-// `walk_resume`, whose tokens the hook takes go to `log` too when it is not nil.
-@(private)
-resume_held :: proc "contextless" (src: []u8, cursor: ^Cursor, opts: Options, h: ^$H, regs: ^core.Hook_Regs, $on: proc "contextless" (h: ^H, s: core.Hook_Regs, t: core.Token) -> (core.Hook_Regs, core.Action), log: ^Token_Log) -> (hi: u64, fault: Maybe(core.Fault)) {
-	held := cursor.held
-	if held == nil || cursor.src != raw_data(src) || cursor.n != u64(len(src)) {
-		return 0, core.Fault{rules = &RULES, kind = .Bad_Option}
-	}
-	context = core.cursor_context(cursor.allocator)
-	w := Walk_State(H){h = h, regs = held.regs, log = log, held = held}
-	if regs != nil {
-		w.regs = regs^
-	}
-	sink := hook_sink(H, on)
-	given := 0
-	for given < len(held.queue) && !held.stopped {
-		sink(&w, held.queue[given])
-		given += 1
-	}
-	remove_range(&held.queue, 0, given)
-	if !held.stopped && !held.ended {
-		p := &held.parser
-		p.sink, p.data, p.pause, p.fail = sink, &w, false, 0
-		// Continues the document `read_document` paused in, from the state its parser holds.
-		if read_blocks(p) && end_document(p) {
-			p.fail = core.fault_at(p.pos, .None)
-		}
-		// The next resume points the parser at its own walk.
-		p.data = nil
-	}
-	return held_end(cursor, held, w.regs, regs)
-}
-
-// Ends a run of the walk `held` holds: saves it in `cursor` when the hook stopped it, and else frees it and gives the
-// walk's result. `regs` takes the hook's registers `last` unless it is nil.
-@(private)
-held_end :: proc(cursor: ^Cursor, held: ^Held, last: core.Hook_Regs, regs: ^core.Hook_Regs) -> (hi: u64, fault: Maybe(core.Fault)) {
-	if regs != nil {
-		regs^ = last
-	}
-	p := &held.parser
-	cursor.replayed ||= p.expanded > 0
-	if !held.stopped {
-		r := p.fail
-		held_free(cursor, held)
-		hi, fault, _ = core.result_of(r, &RULES)
-		return
-	}
-	held.stopped, held.regs = false, last
-	if !held.ended {
-		// A held token the queue could not take ended the parser as a stop would.
-		if p.fail & 0xffff == core.STOPPED << 8 {
-			p.fail = core.fault_at(p.fail >> 16, .No_Memory)
-		}
-		held.ended = p.fail & 0xffff != PAUSED << 8
-	}
-	if cursor.held == nil {
-		cursor.held = new_clone(held^)
-	}
-	return held.stop_at, nil
-}
-
-// Frees the walk `held` holds, and `cursor`'s copy of it.
-@(private)
-held_free :: proc "contextless" (cursor: ^Cursor, held: ^Held) {
-	context = core.cursor_context(cursor.allocator)
-	parser_destroy(&held.parser)
-	delete(held.queue)
-	if cursor.held == held {
-		free(held)
-		cursor.held = nil
-	}
-}
-
-// Holds the walk at the hook's stop on token `t`: the parser's tokens go to the queue up to its next pause.
-@(private)
-hold_from :: proc "contextless" (held: ^Held, t: core.Token) {
-	held.stopped, held.stop_at = true, t.lo + u64(t.n)
-	p := &held.parser
-	p.sink, p.data, p.pause = hold_sink, held, true
-}
-
-@(private)
-hold_sink :: proc "contextless" (data: rawptr, t: core.Token) -> bool {
-	context = runtime.default_context()
-	_, e := append(&(^Held)(data).queue, t)
-	return e == nil
-}
-
-// The walk's verdict on `src` for `spec`, after one leading BOM: every document of the stream is read and judged.
-validate :: proc "contextless" (src: []u8, $S: Spec, opts := Options{}) -> core.Error {
-	return core.error_of(validate_text(src, opts))
-}
-
-// The handle's `validate`.
-@(private)
-validate_as :: proc "contextless" (src: []u8, as: core.As) -> Maybe(core.Fault) {
-	return validate_text(src, options_of(as))
-}
-
-@(private)
-validate_text :: proc "contextless" (src: []u8, opts: Options) -> Maybe(core.Fault) {
-	context = runtime.default_context()
-	p: Parser
-	parser_init(&p, src, opts, nil, nil)
-	defer parser_destroy(&p)
-	p.pos = core.text_start(src, 0)
-	p.ls = p.pos
-	for p.pos < u64(len(src)) {
-		found, ok := read_document(&p)
-		if !ok {
-			_, fault, _ := core.result_of(p.fail, &RULES)
-			return fault
-		}
-		if !found {
-			break
+	} else {
+		act: hook.Action
+		wh.regs, act = ON(wh.hooks, wh.regs, t)
+		when .Skips not_in C && .Keeps not_in C {
+			if act == .Next { return true }
+			if act == .Stop { wh.stopped = true; return false }
+			wh.bad_hook = true
+			return false
+		} else {
+			#partial switch act {
+			case .Next: return true
+			case .Stop: wh.stopped = true; return false
+			case .Skip:
+				when .Skips in C {
+					if t.role == .Key { wh.skip_value = true } else if container { wh.mute, wh.mute_end = wh.open_depth, false }
+					return true
+				}
+			case .Rest:
+				when .Skips in C { wh.mute = max(u64); return true }
+			case .Keep, .Keep_Stubs:
+				when .Keeps in C {
+					if !container { wh.bad_hook = true; return false }
+					wh.keep_depth, wh.keep_stubs = wh.open_depth, act == .Keep_Stubs
+					return walk_hook_inner(wh, t)
+				}
+			}
+			wh.bad_hook = true
+			return false
 		}
 	}
-	return nil
 }
 
-// The fault of the text from `lo` on, when what came before it was to be the text's only document: the fault of a
-// later document the walk refuses, or `Extra_Document` at the start of one it reads.
-@(private)
-tail_fault :: proc "contextless" (src: []u8, lo: u64, opts: Options) -> Maybe(core.Fault) {
-	context = runtime.default_context()
-	p: Parser
-	parser_init(&p, src, opts, nil, nil)
-	defer parser_destroy(&p)
-	p.pos = lo
-	p.ls = lo
-	if lo >= u64(len(src)) {
-		return nil
+@(private = "file")
+walk_hook_inner :: proc "contextless" (wh: ^Walk_Hook($H, $LAX, $C), t: tape.Token) -> bool {
+	when .Keeps in C {
+		K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+		Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+		IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
+		inner := (^Inner)(hook.keeps_inner(wh.hooks))
+		container := t.kind > .Plain && t.kind != .End
+		when .Rooms in IC {
+			if t.kind != .End && t.role <= .Key && uintptr(wh.regs.a) >= hook.rooms_end(inner) {
+				if !hook.rooms_grow(inner, &wh.regs, t.lo) { wh.failed_mem = true; return false }
+			}
+		}
+		if container {
+			when .Levels in IC {
+				held := hook.levels_held(inner)
+				if held <= int(wh.regs.c) {
+					if !hook.levels_grow(inner, max(2 * held, int(wh.regs.c) + 1), &wh.regs, t.lo) { wh.failed_mem = true; return false }
+				}
+			}
+		}
+		act: hook.Action
+		if wh.keep_stubs {
+			wh.regs, act = hook.keeps_give(wh.hooks, wh.regs, t, true)
+		} else {
+			wh.regs, act = hook.keeps_give(wh.hooks, wh.regs, t, false)
+		}
+		if act == .Stop { wh.stopped = true; return false }
+		return true
+	} else {
+		return false
 	}
-	if !peek_next(&p) {
-		_, fault, _ := core.result_of(p.fail, &RULES)
-		return fault
-	}
-	start := p.nl.pos
-	found, ok := read_document(&p)
-	if !ok {
-		_, fault, _ := core.result_of(p.fail, &RULES)
-		return fault
-	}
-	if found {
-		return core.Fault{at = start, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Extra_Document)}
-	}
-	return nil
 }

@@ -1,21 +1,22 @@
-#+private
 package jq
 
-// The parsed program.
+import "stury:lib/query"
 
-import core_pkg "../core"
+// The parsed program. Nodes are made in the order the parser reduces them, so each node's children come before it in
+// `Program.order`: a pass that needs its children done first is one loop over it, and no pass recurses.
 
+@(private)
 Node_Kind :: enum u8 {
 	Identity, // .
-	Field, // a.name, and each of Field, Index, Slice and Iterate drops its own error when `opt` (`?`)
+	Field, // a.name; each of Field, Index, Slice and Iterate drops its own error when `.Opt`
 	Index, // a[b]
 	Slice, // a[b:c], either bound may be nil
 	Iterate, // a[]
 	Literal, // value
 	String, // interpolation: args are its parts, each a literal string or a Format
-	Format, // @name applied to ., or in a String to each output of a ("text" for a plain `\(a)`)
+	Format, // @name applied to ., or in a String to each output of a (`text` for a plain `\(a)`)
 	Array, // [a], a may be nil
-	Object, // {k: v, ...}: args are each entry's key and value in turn, a nil value `{"key"}`, the input's member
+	Object, // {k: v, ...}: args are each entry's key and value in turn
 	Neg, // -a
 	Pipe, // a | b
 	Comma, // a, b
@@ -23,8 +24,8 @@ Node_Kind :: enum u8 {
 	And, // a and b
 	Or, // a or b
 	Alt, // a // b
-	If, // if a then b else c end, with a nil c read as `.`
-	Try, // try a catch b, where b may be nil
+	If, // if a then b else c end, a nil c read as `.`
+	Try, // try a catch b, b may be nil
 	Reduce, // reduce a as patterns (b; c)
 	Foreach, // foreach a as patterns (b; c; d), d may be nil
 	Def, // def fn; a
@@ -36,6 +37,7 @@ Node_Kind :: enum u8 {
 	Update, // a op b: =, |=, +=, -=, *=, /=, %=, //=
 }
 
+@(private)
 Op :: enum u8 {
 	None,
 	Add,
@@ -54,40 +56,78 @@ Op :: enum u8 {
 	Alt, // //=
 }
 
+@(private)
+Node_Flag :: enum u8 {
+	Opt, // `?` after a step
+	Single, // at most one output, and nothing after it
+	Native, // single, no generator, no call of a jq function or filter argument, at most `NATIVE_HEIGHT` tall
+	Distinct_Keys, // `.Object` whose keys are compile-time distinct string literals
+}
+
+@(private)
+Node_Flags :: bit_set[Node_Flag; u8]
+
+// The tallest subtree the native evaluator runs, so its native depth is bounded by a constant, not by the program.
+@(private)
+NATIVE_HEIGHT :: 32
+
+@(private)
 Node :: struct {
-	kind:    Node_Kind,
-	op:      Op, // Binary's operator; Update's: Assign, Modify, Alt, or the arithmetic of `op=`
-	name:    string,
-	value:   core_pkg.Value,
+	kind:     Node_Kind,
+	op:       Op, // Binary's operator; Update's: Assign, Modify, Alt, or the arithmetic of `op=`
+	flags:    Node_Flags,
+	height:   u8, // saturated at 255
+	slots:    u16, // the slots of the scope a binding makes
+	// How many scopes up the variable, label, filter argument or function's definition is: `Ref` gives where.
+	ref:      Ref,
 	a, b, c, d: ^Node,
-	args:    []^Node,
-	// `as`'s patterns: one, or the alternatives of `?//`.
-	patterns: []^Pattern,
-	fn:      ^Func,
-	loc:     Loc, // where it is in the program, for messages
-	opt:     bool,
-	// At most one output, and nothing after it (single.odin): the evaluator may run it to its output and
-	// carry on outside its frames.
-	single:  bool,
-	// A call `check` bound before running: to the prelude definition it names, or to a builtin.
-	def:     ^Env,
-	native:  Maybe(Builtin),
-	// A call to a jq function `check` resolved: the function, or with `is_param` the function whose
-	// parameter `param` it names.
-	callee:   ^Func,
-	param:    int,
-	is_param: bool,
+	args:     []^Node,
+	name:     string,
+	value:    query.Value, // a literal, made once and held by the program
+	patterns: []^Pattern, // `as`'s: one, or the alternatives of `?//`
+	keys:     []^Node, // the key expressions of `patterns`, in order
+	fn:       ^Func, // Def's function
+	callee:   ^Func, // Call of a jq function
+	builtin:  ^Builtin, // Call of a builtin
+	loc:      Loc,
 }
 
+// Where a name a node uses is bound, counted in scopes from the node's: `hops` scopes up, slot `slot` of it. A
+// function's definition is no scope at run time: a call reaches the scope its body was defined in, `hops` up.
+@(private)
+Ref :: struct {
+	hops: u32,
+	slot: u16,
+	kind: Ref_Kind,
+}
+
+@(private)
+Ref_Kind :: enum u8 {
+	None,
+	Var, // a variable's value
+	Param, // a filter argument: the closure in the slot
+	Def, // a jq function: `hops` up is the scope its definition is in
+	Label,
+	Global, // a variable the program was compiled with: `slot` of `Program.globals`
+}
+
+@(private)
 Func :: struct {
-	name:   string,
-	params: []string, // a `$name` parameter binds a value; any other binds a filter
-	body:   ^Node,
-	// single.odin's results: the body's, and each parameter's (every argument passed to it is single).
-	single:        bool,
-	params_single: []bool,
+	name:     string,
+	params:   []string, // a `$name` parameter binds a value; any other binds a filter
+	body:     ^Node,
+	single:   bool, // the body has at most one output for any input
+	prelude:  bool, // defined by the prelude, not the program
+	inline:   Inline_State, // whether calls of it are replaced by its body, once known
+	// The scope its body runs in, made by a call: one slot per parameter, a `$name` one taking two (its filter and its
+	// value), none for a function with no parameter, whose call makes no scope.
+	slots:    u16,
+	loc:      Loc,
+	params_single: []bool, // each filter parameter single, as every argument any call passes it is
+	info:     rawptr, // binding's scratch
 }
 
+@(private)
 Pattern_Kind :: enum u8 {
 	Var,
 	Array,
@@ -95,75 +135,45 @@ Pattern_Kind :: enum u8 {
 }
 
 // A destructuring pattern: `$name`, `[p, ...]`, `{key: p, $name, ...}`.
+@(private)
 Pattern :: struct {
 	kind:    Pattern_Kind,
 	name:    string,
+	slot:    u16, // a Var's slot in the scope the binding makes
 	elems:   []^Pattern,
 	members: []Pattern_Member,
-	// Every key in it single (single.odin): it binds a value at most one way.
-	single:  bool,
 }
 
 // `{$name}` binds the member `name` to `$name`, `{$name: p}` also destructures it, `{key: p}` only destructures.
-// `key` yields the member's name.
+@(private)
 Pattern_Member :: struct {
 	key:     ^Node,
 	var:     string,
+	slot:    u16,
 	pattern: ^Pattern,
 }
 
-// Whether `visit` holds for a child of `n`, each given as the field that holds it: its operands, arguments and its
-// patterns' keys, but not a definition's body. The walk stops at the first that holds. A `visit` that never does sees
-// every child.
-any_child :: proc(n: ^Node, data: $T, visit: proc(child: ^^Node, data: T) -> bool) -> bool {
-	if visit(&n.a, data) || visit(&n.b, data) || visit(&n.c, data) || visit(&n.d, data) {
-		return true
-	}
-	for &a in n.args {
-		if visit(&a, data) {
-			return true
-		}
-	}
-	for p in n.patterns {
-		if any_key(p, data, visit) {
-			return true
-		}
-	}
-	return false
+// The children of `n`, in evaluation order: its operands, arguments and its patterns' key expressions, but not a
+// definition's body, which is its function's. `child(n, i)` for `i` below `child_count(n)`, nil for an absent operand.
+@(private)
+child_count :: #force_inline proc "contextless" (n: ^Node) -> int {
+	return 4 + len(n.args) + len(n.keys)
 }
 
-// Whether `visit` holds for a key of `p`, in the order `any_child` takes them.
-any_key :: proc(p: ^Pattern, data: $T, visit: proc(child: ^^Node, data: T) -> bool) -> bool {
-	for e in p.elems {
-		if any_key(e, data, visit) {
-			return true
-		}
+@(private)
+child :: #force_inline proc "contextless" (n: ^Node, i: int) -> ^Node #no_bounds_check {
+	switch i {
+	case 0:
+		return n.a
+	case 1:
+		return n.b
+	case 2:
+		return n.c
+	case 3:
+		return n.d
 	}
-	for &m in p.members {
-		if visit(&m.key, data) || m.pattern != nil && any_key(m.pattern, data, visit) {
-			return true
-		}
+	if i - 4 < len(n.args) {
+		return n.args[i - 4]
 	}
-	return false
-}
-
-// Each variable `pats` bind, in order, as often as each binds it.
-each_var :: proc(pats: []^Pattern, data: $T, visit: proc(name: string, data: T)) {
-	for p in pats {
-		switch p.kind {
-		case .Var:
-			visit(p.name, data)
-		case .Array:
-			each_var(p.elems, data, visit)
-		case .Object:
-			for m in p.members {
-				if m.var != "" {
-					visit(m.var, data)
-				}
-				if m.pattern != nil {
-					each_var([]^Pattern{m.pattern}, data, visit)
-				}
-			}
-		}
-	}
+	return n.keys[i - 4 - len(n.args)]
 }

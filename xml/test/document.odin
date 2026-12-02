@@ -1,265 +1,418 @@
 // The document an XML text builds and the reads over it: values, text, attributes, namespaces and paths.
 package xml_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
-import core "../../core"
-import json "../../json"
-import xml ".."
-import testkit "../../testkit"
-
-@(private)
-built :: proc(t: ^testing.T, text: string, opts := xml.Options{}) -> (doc: core.Document, ok: bool) {
-	d, err := xml.build(transmute([]u8)text, .Xml, opts)
-	testing.expectf(t, err == nil, "%v", err)
-	return d, err == nil
-}
+import "stury:lib/core/tape"
+import "stury:testkit"
+import "stury:xml"
 
 @(test)
 elements_build_values_by_their_name :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, `<?xml version="1.0"?><a><b>x &amp; y</b><c/><d><![CDATA[<z>]]></d><e>1<!--c-->2</e></a>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	s, k := testkit.text_at(t, &doc, ".a.b")
+	s, k := testkit.text_at(&doc, "a", "b")
 	testing.expect_value(t, s, "x & y")
-	testing.expect_value(t, k, core.Kind.String)
-	_, k = testkit.text_at(t, &doc, ".a.c")
-	testing.expect_value(t, k, core.Kind.Null)
-	s, _ = testkit.text_at(t, &doc, ".a.d")
+	testing.expect_value(t, k, tape.Kind.String)
+	_, k = testkit.text_at(&doc, "a", "c")
+	testing.expect_value(t, k, tape.Kind.Null)
+	s, _ = testkit.text_at(&doc, "a", "d")
 	testing.expect_value(t, s, "<z>")
-	s, _ = testkit.text_at(t, &doc, ".a.e")
+	s, _ = testkit.text_at(&doc, "a", "e")
 	testing.expect_value(t, s, "12")
 }
 
 @(test)
 line_ends_in_white_space_text_read_as_lf :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, "<r><a>\r\n</a><b> \r \r\n</b></r>")
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	s, _ := testkit.text_at(t, &doc, ".r.a")
+	s, _ := testkit.text_at(&doc, "r", "a")
 	testing.expect_value(t, s, "\n")
-	s, _ = testkit.text_at(t, &doc, ".r.b")
+	s, _ = testkit.text_at(&doc, "r", "b")
 	testing.expect_value(t, s, " \n \n")
 }
 
+// A repeated name reads as a group, which the default policy takes by its first member, and `.Last` by its last.
 @(test)
 text_between_children_is_the_text_member :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, "<r>t<c>x</c>u\r\nv</r>")
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	r, _ := core.member(&doc, core.ROOT, "r")
-	testing.expect_value(t, core.length(&doc, r), 3)
-	hash, found := core.member(&doc, r, "#text")
-	testing.expect(t, found)
-	testing.expect_value(t, testkit.node_text(t, &doc, hash), "u\nv")
-	hash, found = core.member(&doc, r, "#text", .First)
-	testing.expect_value(t, testkit.node_text(t, &doc, hash), "t")
+	r, _ := testkit.member_at(&doc, {"r"})
+	testing.expect_value(t, int(doc.nodes[r].spelling & tape.MAX_CHILDREN), 3)
+	n, p, err := tape.length(reader(&doc), r, context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, n, 2)
+	hash, found := xml.member(reader(&doc), r, xml.TEXT_KEY)
+	testing.expect_value(t, found, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, hash), "t")
+	hash, found = xml.member(reader(&doc), r, xml.TEXT_KEY, .First)
+	testing.expect_value(t, found, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, hash), "t")
+	hash, found = xml.member(reader(&doc), r, xml.TEXT_KEY, .Last)
+	testing.expect_value(t, found, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, hash), "u\nv")
+	c, _ := xml.named(reader(&doc), r, xml.TEXT_KEY)
+	runs := make([dynamic]string, context.temp_allocator)
+	for {
+		_, v, more := xml.next_child(reader(&doc), &c)
+		if more != .Found {
+			break
+		}
+		append(&runs, testkit.scalar_text(&doc, v))
+	}
+	testing.expect_value(t, len(runs), 2)
+	testing.expect(t, len(runs) == 2 && runs[0] == "t" && runs[1] == "u\nv")
 }
 
 @(test)
 inference_types_a_text_value_only_when_asked :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	text := `<a><n>12</n><t>true</t><s> 1</s><e><!--x--></e></a>`
 	plain, _ := built(t, text)
-	defer core.destroy(&plain)
-	_, k := testkit.text_at(t, &plain, ".a.n")
-	testing.expect_value(t, k, core.Kind.String)
-	_, k = testkit.text_at(t, &plain, ".a.e")
-	testing.expect_value(t, k, core.Kind.Null)
-	inferred, _ := built(t, text, {infer = true})
-	defer core.destroy(&inferred)
-	_, k = testkit.text_at(t, &inferred, ".a.n")
-	testing.expect_value(t, k, core.Kind.Number)
-	_, k = testkit.text_at(t, &inferred, ".a.t")
-	testing.expect_value(t, k, core.Kind.True)
-	_, k = testkit.text_at(t, &inferred, ".a.s")
-	testing.expect_value(t, k, core.Kind.String)
-	n, _ := core.member(&inferred, core.ROOT, "a")
-	n, _ = core.member(&inferred, n, "n")
-	v, num := core.int_value(&inferred, n)
-	testing.expect_value(t, num, true)
-	testing.expect_value(t, v, 12)
+	_, k := testkit.text_at(&plain, "a", "n")
+	testing.expect_value(t, k, tape.Kind.String)
+	_, k = testkit.text_at(&plain, "a", "e")
+	testing.expect_value(t, k, tape.Kind.Null)
+	inferred, _ := built(t, text, {format = xml.Xml_Options{infer = true}})
+	_, k = testkit.text_at(&inferred, "a", "n")
+	testing.expect_value(t, k, tape.Kind.Number)
+	_, k = testkit.text_at(&inferred, "a", "t")
+	testing.expect_value(t, k, tape.Kind.True)
+	_, k = testkit.text_at(&inferred, "a", "s")
+	testing.expect_value(t, k, tape.Kind.String)
+	n, _ := testkit.member_at(&inferred, {"a", "n"})
+	num, ok := xml.node_number(&inferred, n)
+	testing.expect_value(t, ok, true)
+	testing.expect_value(t, num, xml.Number{12, .Int})
 }
 
-// A number whose text is no one span, by a reference or markup inside it, is its decoded digits wherever a number is
-// read: its value, an order and a comparison.
+// A text that holds a reference or markup is not one span of digits, so an inferring read leaves it a string whose
+// decoded text is its digits.
 @(test)
-a_decoded_number_reads_by_its_digits :: proc(t: ^testing.T) {
+a_decoded_number_stays_a_string :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	text := strings.concatenate({"<a><d>&#49;2</d><p><?", strings.repeat("x", 200, context.temp_allocator), "?>7.5</p></a>"}, context.temp_allocator)
-	doc, ok := built(t, text, {infer = true})
+	doc, ok := built(t, text, {format = xml.Xml_Options{infer = true}})
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	plain, _ := built(t, "<a><d>12</d><p>7.5</p></a>", {infer = true})
-	defer core.destroy(&plain)
-	p, _ := testkit.member_at(t, &doc, ".a.p")
-	f, has := core.float_value(&doc, p)
-	testing.expect(t, has)
-	testing.expect_value(t, f, 7.5)
-	testing.expect(t, core.equal(core.Node_Ref{&doc, core.ROOT}, core.Node_Ref{&plain, core.ROOT}))
-	d, _ := testkit.member_at(t, &doc, ".a.d")
-	buf: [core.HEX_ROOM]u8
-	twelve, digits, read := core.double_of(core.Node_Ref{&doc, d}, buf[:])
-	testing.expect(t, read)
-	testing.expect_value(t, twelve, 12)
-	testing.expect_value(t, digits, "12")
+	s, k := testkit.text_at(&doc, "a", "d")
+	testing.expect_value(t, s, "12")
+	testing.expect_value(t, k, tape.Kind.String)
+	s, k = testkit.text_at(&doc, "a", "p")
+	testing.expect_value(t, s, "7.5")
+	testing.expect_value(t, k, tape.Kind.String)
+	plain, _ := built(t, "<a><d>12</d><p>7.5</p></a>", {format = xml.Xml_Options{infer = true}})
+	_, k = testkit.text_at(&plain, "a", "d")
+	testing.expect_value(t, k, tape.Kind.Number)
+	p, _ := testkit.member_at(&plain, {"a", "p"})
+	num, _ := xml.node_number(&plain, p)
+	testing.expect_value(t, num.kind, xml.Number_Kind.Float)
+	testing.expect_value(t, transmute(f64)num.bits, 7.5)
 }
 
 @(test)
 attributes_are_facts_of_the_element :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, `<a x="1 &amp; 2" y = 'b&#10;c&#xA;' z="t	u"><b k="v"/></a>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	a, _ := core.member(&doc, core.ROOT, "a")
-	testing.expect_value(t, core.length(&doc, a), 1)
-	it := core.attributes_of(&doc, a)
-	want := [?][2]string{{"x", "1 & 2"}, {"y", "b\nc\n"}, {"z", "t u"}}
-	for w in want {
-		name, value, found := testkit.attribute_texts(&it)
-		testing.expect(t, found)
-		testing.expect_value(t, name, w[0])
-		testing.expect_value(t, value, w[1])
+	a, _ := testkit.member_at(&doc, {"a"})
+	n, _, _ := tape.length(reader(&doc), a, context.temp_allocator)
+	testing.expect_value(t, n, 1)
+	got := testkit.attributes_of(&doc, a)
+	want := [?]testkit.Attribute{{"x", "1 & 2"}, {"y", "b\nc\n"}, {"z", "t u"}}
+	testing.expect_value(t, len(got), len(want))
+	for w, i in want {
+		testing.expectf(t, i < len(got) && got[i] == w, "attribute %d: %v, want %v", i, got, w)
 	}
-	_, _, found := testkit.attribute_texts(&it)
-	testing.expect_value(t, found, false)
-	v, has := testkit.attribute_text(&doc, a, "y")
+	v, has := testkit.attribute_value(&doc, a, "y")
 	testing.expect_value(t, has, true)
 	testing.expect_value(t, v, "b\nc\n")
-	_, has = testkit.attribute_text(&doc, a, "w")
+	_, has = testkit.attribute_value(&doc, a, "w")
 	testing.expect_value(t, has, false)
 }
 
 @(test)
 names_and_content_are_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, `<a xmlns="u" xmlns:p="v"><b>x<p:c>y</p:c>z</b></a>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	a, _ := core.member(&doc, core.ROOT, "a")
-	b, _ := core.member(&doc, a, "b")
-	name, _ := core.fact_value(&doc, b, .Name)
-	testing.expect_value(t, name.text, "b")
-	ns, has := core.fact_value(&doc, b, .Namespace)
-	testing.expect_value(t, has, true)
-	testing.expect_value(t, ns.text, "u")
-	content, _ := core.fact_value(&doc, b, .Content)
-	testing.expect_value(t, content.text, "xyz")
-	c, found := core.member(&doc, b, "p:c")
-	testing.expect_value(t, found, true)
-	ns, _ = core.fact_value(&doc, c, .Namespace)
-	testing.expect_value(t, ns.text, "v")
+	a, _ := testkit.member_at(&doc, {"a"})
+	b, _ := testkit.member_at(&doc, {"a", "b"})
+	testing.expect_value(t, testkit.scalar_text(&doc, b - 1), "b")
+	ns, p := xml.namespace(&doc, b)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, ns, "u")
+	content, cok := xml.content(&doc, b, context.temp_allocator)
+	testing.expect_value(t, cok, true)
+	testing.expect_value(t, content, "xyz")
+	c, found := xml.member(reader(&doc), b, "p:c")
+	testing.expect_value(t, found, tape.Presence.Found)
+	ns, _ = xml.namespace(&doc, c)
+	testing.expect_value(t, ns, "v")
+	ns, _ = xml.namespace(&doc, a)
+	testing.expect_value(t, ns, "u")
 }
 
+// A name steps by its spelling as written, a prefix included, and the namespace of an element is read from its place.
 @(test)
-an_expanded_name_matches_by_namespace_and_local_name :: proc(t: ^testing.T) {
+a_name_reads_as_written_and_its_namespace_by_place :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, `<feed xmlns="http://a" xmlns:x="http://x"><entry>1</entry><x:entry>2</x:entry><entry xmlns="">3</entry></feed>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	feed, _ := core.member(&doc, core.ROOT, "{http://a}feed")
-	got, found := core.member(&doc, feed, "{http://a}entry")
-	testing.expect_value(t, found, true)
-	testing.expect_value(t, testkit.node_text(t, &doc, got), "1")
-	got, found = core.member(&doc, feed, "{http://x}entry")
-	testing.expect_value(t, found, true)
-	testing.expect_value(t, testkit.node_text(t, &doc, got), "2")
-	got, found = core.member(&doc, feed, "{}entry")
-	testing.expect_value(t, found, true)
-	testing.expect_value(t, testkit.node_text(t, &doc, got), "3")
-	_, found = core.member(&doc, feed, "{http://b}entry")
-	testing.expect_value(t, found, false)
-	got, found = core.member(&doc, feed, "x:entry")
-	testing.expect_value(t, testkit.node_text(t, &doc, got), "2")
+	feed, _ := testkit.member_at(&doc, {"feed"})
+	r := reader(&doc)
+	got, found := xml.member(r, feed, "x:entry")
+	testing.expect_value(t, found, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, got), "2")
+	got, found = xml.member(r, feed, "{http://x}entry")
+	testing.expect_value(t, found, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, got), "2")
+	c, _ := xml.named(r, feed, "entry")
+	want := [?]struct {
+		text, uri: string,
+	}{{"1", "http://a"}, {"3", ""}}
+	for w in want {
+		_, v, p := xml.next_child(r, &c)
+		testing.expect_value(t, p, tape.Presence.Found)
+		uri, in_ns := xml.namespace(&doc, v)
+		testing.expect_value(t, testkit.scalar_text(&doc, v), w.text)
+		testing.expect_value(t, uri, w.uri)
+		testing.expect_value(t, in_ns, tape.Presence.Found if len(w.uri) > 0 else .Missing)
+	}
+	_, _, p := xml.next_child(r, &c)
+	testing.expect_value(t, p, tape.Presence.Missing)
+	x, _ := xml.member(r, feed, "x:entry")
+	uri, _ := xml.namespace(&doc, x)
+	testing.expect_value(t, uri, "http://x")
+}
+
+// A partial document reads the namespace of an element when its facts hold the declarations around it, and otherwise
+// says it did not keep them: a scan with no facts, and a member record for a prefix the root binds.
+@(test)
+a_partial_document_says_when_it_lacks_a_namespace :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`<r xmlns="d" xmlns:p="u"><a q="1"><p:b xmlns:s="w"><s:c/><e xmlns=""/></p:b></a></r>`)
+	Want :: struct {
+		a, b, c, e: tape.Presence,
+	}
+	found := Want{.Found, .Found, .Found, .Missing}
+	check :: proc(t: ^testing.T, doc: ^tape.Document, want: Want, member := false, loc := #caller_location) {
+		names := [?]string{"a", "p:b", "s:c", "e"}
+		uris := [?]string{"d", "u", "w", ""}
+		wants := [?]tape.Presence{want.a, want.b, want.c, want.e}
+		for name, i in names {
+			// A member's record holds its member as its root, with no key.
+			at := xml.ROOT if member && name == "a" else xml.NO_NODE
+			for n, k in doc.nodes {
+				if n.role == .Key && string(doc.src[n.lo:][:n.n]) == name {
+					at = xml.Node_Index(k + 1)
+				}
+			}
+			uri, p := xml.namespace(doc, at)
+			testing.expectf(t, p == wants[i], "%s: %v, want %v", name, p, wants[i], loc = loc)
+			testing.expect_value(t, uri, uris[i] if p == .Found else "", loc = loc)
+		}
+	}
+	doc, ok := built(t, string(src))
+	if !ok {
+		return
+	}
+	check(t, &doc, found)
+	for facts in ([]bool{false, true}) {
+		d, _ := xml.demand_of({{xml.Name("r"), xml.Name("a")}}, facts = facts, allocator = context.temp_allocator)
+		scanned, err := xml.scan(src, &d)
+		testing.expect_value(t, err, nil)
+		check(t, &scanned, found if facts else {.Not_Loaded, .Not_Loaded, .Not_Loaded, .Not_Loaded})
+		xml.destroy(&scanned)
+		pieces := tape.Pieces{last = true}
+		held, herr := xml.scan(src, &d, .Xml, {}, {pieces = &pieces})
+		testing.expect_value(t, herr, nil)
+		check(t, &held, found if facts else {.Not_Loaded, .Not_Loaded, .Not_Loaded, .Not_Loaded})
+		xml.destroy(&held)
+		tape.destroy(&pieces)
+	}
+	whole, _ := xml.demand_of({{}}, facts = true, allocator = context.temp_allocator)
+	for framing in ([]tape.Framing{.Concatenated, .Members}) {
+		r := xml.records_open(src, framing)
+		out: [1]xml.Record
+		docs: [1]xml.Document
+		testing.expect_value(t, xml.records_scan(&r, &whole, out[:], docs[:]), 1)
+		testing.expect_value(t, out[0].err, nil)
+		check(t, &docs[0], found if framing == .Concatenated else {.Not_Loaded, .Not_Loaded, .Found, .Missing}, framing == .Members)
+		xml.destroy(&docs[0])
+		tape.destroy_records(&r)
+	}
+}
+
+// A name in `{uri}local` form reads an element by its namespace and local name, through the readers of a document and
+// of a scan's document where its facts hold the declarations. A path read refuses it.
+@(test)
+an_expanded_name_reads_an_element_by_its_namespace :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text := `<!DOCTYPE r [<!ENTITY u "urn:&#x75;">]><r xmlns:p="urn:p" xmlns:q="urn&#x3A;p"><p:a>1</p:a><q:a>2</q:a><a>3</a><b xmlns="&u;"><a>4</a></b><p:a xmlns:p="urn:other">5</p:a></r>`
+	doc, ok := built(t, text)
+	if !ok {
+		return
+	}
+	rd := reader(&doc)
+	r, _ := testkit.member_at(&doc, {"r"})
+	b, _ := testkit.member_at(&doc, {"r", "b"})
+	Want :: struct {
+		at:   tape.Node_Index,
+		name: string,
+		text: string,
+	}
+	for w in ([]Want{{r, "{urn:p}a", "1"}, {r, "{}a", "3"}, {r, "{urn:other}a", "5"}, {b, "{urn:u}a", "4"}, {r, "{urn:u}b", ""}}) {
+		got, p := xml.member(rd, w.at, w.name)
+		ok_text := p == .Found && (w.text == "" && doc.nodes[got].kind > .Plain || doc.nodes[got].kind <= .Plain && testkit.scalar_text(&doc, got) == w.text)
+		testing.expectf(t, ok_text, "%s: %v", w.name, p)
+	}
+	_, p := xml.member(rd, r, "{urn:q}a")
+	testing.expect_value(t, p, tape.Presence.Missing)
+	_, p = xml.member(rd, r, "{urn:p}a}")
+	testing.expect_value(t, p, tape.Presence.Missing)
+	uri, bound := xml.namespace(&doc, b)
+	testing.expect_value(t, bound, tape.Presence.Found)
+	testing.expect_value(t, uri, "urn:u")
+	c, named := xml.named(rd, r, "{urn:p}a")
+	testing.expect_value(t, named, tape.Presence.Found)
+	texts: [dynamic]string
+	texts.allocator = context.temp_allocator
+	for {
+		_, v, vp := xml.next_child(rd, &c)
+		if vp != .Found {
+			break
+		}
+		append(&texts, testkit.scalar_text(&doc, v))
+	}
+	testing.expect_value(t, strings.join(texts[:], " ", context.temp_allocator), "1 2")
+	src := transmute([]u8)text
+	for facts in ([]bool{false, true}) {
+		d, _ := xml.demand_of({{xml.Name("r")}}, facts = facts, allocator = context.temp_allocator)
+		scanned, err := xml.scan(src, &d)
+		testing.expect_value(t, err, nil)
+		sr, _ := testkit.member_at(&scanned, {"r"})
+		got, sp := xml.member(reader(&scanned), sr, "{urn:p}a")
+		testing.expect_value(t, sp, tape.Presence.Found if facts else .Not_Loaded)
+		if facts {
+			testing.expect_value(t, testkit.scalar_text(&scanned, got), "1")
+		}
+		xml.destroy(&scanned)
+	}
+	path := []tape.Step{xml.Name("r"), xml.Name("{urn:p}a")}
+	_, ferr := xml.find(src, path)
+	testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"path"}))
+	d, _ := xml.demand_of({path}, allocator = context.temp_allocator)
+	_, serr := xml.scan(src, &d)
+	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"path"}))
+	records := xml.records_open(src)
+	defer tape.destroy_records(&records)
+	out: [1]xml.Record
+	answers: [1]tape.Span_Answer
+	testing.expect_value(t, xml.records_find(&records, path, out[:], answers[:]), 0)
+	testing.expect_value(t, records.err, tape.Error(tape.Bad_Option{"path"}))
 }
 
 @(test)
 a_container_ends_at_its_end_tag :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	text := "<a><b x='1'>t<c/>u<!--k--></b> <d><e/></d><!--z--></a><!--tail-->"
 	doc, ok := built(t, text)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	a, _ := core.member(&doc, core.ROOT, "a")
-	b, _ := core.member(&doc, a, "b")
-	d, _ := core.member(&doc, a, "d")
-	testing.expect_value(t, string(core.span(&doc, b)), "<b x='1'>t<c/>u<!--k--></b>")
-	testing.expect_value(t, string(core.span(&doc, d)), "<d><e/></d>")
-	testing.expect_value(t, string(core.span(&doc, a)), "<a><b x='1'>t<c/>u<!--k--></b> <d><e/></d><!--z--></a>")
+	a, _ := testkit.member_at(&doc, {"a"})
+	b, _ := testkit.member_at(&doc, {"a", "b"})
+	d, _ := testkit.member_at(&doc, {"a", "d"})
+	span :: proc(doc: ^tape.Document, at: tape.Node_Index) -> string {
+		end, ok := doc.format.close_end(doc, at)
+		return string(doc.src[doc.nodes[at].lo:end]) if ok else "?"
+	}
+	testing.expect_value(t, span(&doc, b), "<b x='1'>t<c/>u<!--k--></b>")
+	testing.expect_value(t, span(&doc, d), "<d><e/></d>")
+	testing.expect_value(t, span(&doc, a), "<a><b x='1'>t<c/>u<!--k--></b> <d><e/></d><!--z--></a>")
 }
 
 @(test)
 a_scan_answers_one_path_without_building_the_rest :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	text := `<a><b><c>1</c></b><b><c>2</c></b><d x="y">z</d></a>`
-	path, _ := core.parse_path(".a.d")
-	defer core.path_destroy(&path)
-	doc, answer, err := xml.find(transmute([]u8)text, .Xml, path)
-	testing.expect(t, err == nil)
-	defer core.destroy(&doc)
-	testing.expect_value(t, answer.outcome, core.Presence.Found)
-	testing.expect_value(t, testkit.node_text(t, &doc, answer.node), "z")
+	src := transmute([]u8)text
+	path := []tape.Step{tape.Name("a"), tape.Name("d")}
+	answer, err := xml.find(src, path)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, answer.outcome, tape.Presence.Found)
+	testing.expect_value(t, string(src[answer.lo + u64(answer.head):answer.hi - u64(answer.tail)]), "z")
+	demand, _ := xml.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
+	doc, serr := xml.scan(src, &demand, allocator = context.temp_allocator)
+	testing.expect_value(t, serr, nil)
+	at, p, _ := xml.answer({doc = &doc}, 0, 0)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, at), "z")
 	bad := `<a><d>z</d><e></f></a>`
-	_, _, err = xml.find(transmute([]u8)bad, .Xml, path)
-	f, walked := testkit.fault_in(err)
-	testing.expect(t, walked)
-	testing.expect_value(t, testkit.rule_code(f), "xml.mismatched_tag")
+	_, err = xml.find(transmute([]u8)bad, path)
+	testing.expect_value(t, testkit.code_of(err), "mismatched_tag")
 }
 
-@(test)
-an_expanded_path_step_answers_from_the_built_document :: proc(t: ^testing.T) {
-	text := `<f xmlns="u"><e>1</e></f>`
-	path, _ := core.parse_path(`.["{u}f"]["{u}e"]`)
-	defer core.path_destroy(&path)
-	doc, answer, err := xml.find(transmute([]u8)text, .Xml, path)
-	testing.expect(t, err == nil)
-	defer core.destroy(&doc)
-	testing.expect_value(t, answer.outcome, core.Presence.Found)
-	testing.expect_value(t, testkit.node_text(t, &doc, answer.node), "1")
-}
-
-// An attribute fact's body is its value as written, which core slices by the fact's lead and tail, and its name and
-// value are the tokens the format's `attribute` gives.
+// An attribute fact's span runs from its name through its closing quote, its body is its value as written, and its name
+// and value are the tokens `xml.attribute` gives.
 @(test)
 an_attribute_fact_holds_its_value_between_its_markers :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
+	testkit.deadline(t)
 	doc, ok := built(t, `<a x="1 &amp; 2" y = 'b'/>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	a, _ := core.member(&doc, core.ROOT, "a")
-	it := core.facts_of(&doc, a, .Attribute)
-	body, found := core.fact_next(&it)
-	testing.expect(t, found)
-	testing.expect_value(t, body, "1 &amp; 2")
-	body, _ = core.fact_next(&it)
-	testing.expect_value(t, body, "b")
-	attributes := core.attributes_of(&doc, a)
-	name, value, held := core.attribute_next(&attributes)
-	testing.expect(t, held)
-	testing.expect_value(t, name.role, core.Role.Key)
-	testing.expect_value(t, value.kind, core.Kind.Plain)
-	testing.expect(t, value.spelling & core.SPELLING_DECODE != 0)
-	testing.expect(t, core.key_equals(&doc, a - 1, "a"))
-	_, value, _ = core.attribute_next(&attributes)
-	testing.expect_value(t, value.spelling, 0)
-	testing.expect_value(t, string(doc.src[value.lo:value.lo + u64(value.n)]), "b")
+	a, _ := testkit.member_at(&doc, {"a"})
+	names := make([dynamic]string, context.temp_allocator)
+	values := make([dynamic]tape.Token, context.temp_allocator)
+	for f in xml.facts_of(&doc, a) {
+		if f.kind != .Attribute {
+			continue
+		}
+		name, value := xml.attribute(&doc, f)
+		testing.expect_value(t, name.role, tape.Role.Key)
+		testing.expect_value(t, value.kind, tape.Kind.String)
+		testing.expect_value(t, u32(f.spelling), name.n)
+		append(&names, string(doc.src[name.lo:name.lo + u64(name.n)]))
+		append(&values, value)
+	}
+	testing.expect_value(t, len(names), 2)
+	if len(names) != 2 {
+		return
+	}
+	testing.expect_value(t, names[0], "x")
+	testing.expect_value(t, names[1], "y")
+	testing.expect_value(t, string(doc.src[values[0].lo:values[0].lo + u64(values[0].n)]), "1 &amp; 2")
+	testing.expect_value(t, string(doc.src[values[1].lo:values[1].lo + u64(values[1].n)]), "b")
+	testing.expect(t, values[0].spelling & tape.SPELLING_DECODE != 0)
+	testing.expect_value(t, values[1].spelling, 0)
+	testing.expect_value(t, testkit.scalar_text(&doc, a - 1), "a")
 }
 
 // A value that starts more than 255 bytes past its name's first byte is past what the fact's lead holds.
 @(test)
 an_attribute_far_from_its_name_is_read :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	for width in ([]int{250, 251, 252, 253, 254, 255, 256, 300, 70000}) {
 		name := strings.repeat("n", width, context.temp_allocator)
@@ -272,13 +425,13 @@ an_attribute_far_from_its_name_is_read :: proc(t: ^testing.T) {
 			if !ok {
 				continue
 			}
-			defer core.destroy(&doc)
-			a, _ := core.member(&doc, core.ROOT, "a")
-			it := core.attributes_of(&doc, a)
-			got, value, found := testkit.attribute_texts(&it)
-			testing.expect(t, found)
-			testing.expect_value(t, len(got), width if text[3] == 'n' else 1)
-			testing.expect_value(t, value, "v\"w" if text[3] == 'n' else "v'w")
+			a, _ := testkit.member_at(&doc, {"a"})
+			got := testkit.attributes_of(&doc, a)
+			if !testing.expect_value(t, len(got), 1) {
+				continue
+			}
+			testing.expect_value(t, len(got[0].name), width if text[3] == 'n' else 1)
+			testing.expect_value(t, got[0].value, "v\"w" if text[3] == 'n' else "v'w")
 		}
 	}
 	long := strings.concatenate({"<!DOCTYPE a [<!ATTLIST a k (", strings.repeat("x|", 200, context.temp_allocator), "y) 'y'>]><a/>"}, context.temp_allocator)
@@ -286,64 +439,74 @@ an_attribute_far_from_its_name_is_read :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	a, _ := core.member(&doc, core.ROOT, "a")
-	v, has := testkit.attribute_text(&doc, a, "k")
+	a, _ := testkit.member_at(&doc, {"a"})
+	v, has := testkit.attribute_value(&doc, a, "k")
 	testing.expect(t, has)
 	testing.expect_value(t, v, "y")
 }
 
-// A copy of a document holds its own DTD, so it reads an entity's text after the document it was copied from is gone.
+// A name an element's members repeat is read as a group, each member in document order, and the document keeps a member
+// for each.
 @(test)
-a_clone_keeps_the_declarations :: proc(t: ^testing.T) {
-	doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e 'long replacement text'>]><a k='&e;'>&e;</a>")
-	if !ok {
-		return
-	}
-	copy, err := core.clone(&doc)
-	core.destroy(&doc)
-	testing.expect(t, err == nil)
-	defer core.destroy(&copy)
-	a, _ := core.member(&copy, core.ROOT, "a")
-	testing.expect_value(t, testkit.node_text(t, &copy, a), "long replacement text")
-	v, has := testkit.attribute_text(&copy, a, "k")
-	testing.expect(t, has)
-	testing.expect_value(t, v, "long replacement text")
-	it := core.attributes_of(&copy, a)
-	_, value, _ := testkit.attribute_texts(&it)
-	testing.expect_value(t, value, "long replacement text")
-}
-
-// A name an element's members repeat is one member of the node's value, an array of each element in document order,
-// as the readers, a built value and a write to JSON read it, while the document keeps a member for each.
-@(test)
-a_repeated_name_reads_as_an_array_of_its_elements :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
+a_repeated_name_reads_as_a_group_of_its_elements :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	doc, ok := built(t, `<r>hello <b k="1">bold</b> tail<b>x</b><c>y</c></r>`)
 	if !ok {
 		return
 	}
-	defer core.destroy(&doc)
-	r, _ := core.member(&doc, core.ROOT, "r")
-	ref := core.Node_Ref{&doc, r}
-	testing.expect_value(t, core.length(&doc, r), 5)
-	testing.expect_value(t, core.length(ref), 3)
-	b, found := core.member(ref, "b")
-	group, grouped := b.(^core.Array)
-	testing.expect(t, found && grouped && len(group.items) == 2)
-	c, _ := core.member(ref, "c")
-	_, single := c.(core.Node_Ref)
-	testing.expect(t, single)
-	text, _, err := core.write(&doc, {}, json.as(.Json), allocator = context.temp_allocator)
-	testkit.expect_nil(t, err)
-	want := `{"r":{"#text":["hello "," tail"],"b":["bold","x"],"c":"y"}}`
-	testing.expect_value(t, string(text), want)
-	same, jerr := json.build(transmute([]u8)want, .Json)
-	testkit.expect_nil(t, jerr)
-	defer core.destroy(&same)
-	root := core.Node_Ref{&same, core.ROOT}
-	testing.expect(t, core.equal(core.Node_Ref{&doc, core.ROOT}, root))
-	context.allocator = context.temp_allocator
-	testing.expect(t, core.equal(core.built_value(core.Node_Ref{&doc, core.ROOT}), root))
-	testing.expect(t, !core.equal(core.built_value(core.Node_Ref{&doc, core.ROOT}, .Last), root))
+	r, _ := testkit.member_at(&doc, {"r"})
+	reads := reader(&doc)
+	testing.expect_value(t, int(doc.nodes[r].spelling & tape.MAX_CHILDREN), 5)
+	n, _, _ := tape.length(reads, r, context.temp_allocator)
+	testing.expect_value(t, n, 3)
+	read_group :: proc(doc: ^tape.Document, r: tape.Node_Index, name: string) -> string {
+		c, _ := xml.named(reader(doc), r, name)
+		b := strings.builder_make(context.temp_allocator)
+		for {
+			_, v, p := xml.next_child(reader(doc), &c)
+			if p != .Found {
+				break
+			}
+			strings.write_string(&b, testkit.scalar_text(doc, v))
+			strings.write_byte(&b, '|')
+		}
+		return strings.to_string(b)
+	}
+	testing.expect_value(t, read_group(&doc, r, "b"), "bold|x|")
+	testing.expect_value(t, read_group(&doc, r, xml.TEXT_KEY), "hello | tail|")
+	testing.expect_value(t, read_group(&doc, r, "c"), "y|")
+	// Each distinct name is one member of the value, taken by its first element, and as written all five appear.
+	c, _, _ := xml.children(reads, r, context.temp_allocator)
+	defer xml.destroy(&c)
+	keys := make([dynamic]string, context.temp_allocator)
+	for {
+		k, _, p := xml.next_child(reads, &c)
+		if p != .Found {
+			break
+		}
+		append(&keys, testkit.scalar_text(&doc, k))
+	}
+	testing.expect_value(t, strings.join(keys[:], ",", context.temp_allocator), "#text,b,#text,b,c")
+	last, p := xml.member(reads, r, "b", .Last)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&doc, last), "x")
+}
+
+// An instruction after an element's last child is the element's foot, as a comment there is, one before an element
+// marks it, and one past the root element is the document's foot.
+@(test)
+an_instruction_after_the_last_child_is_its_elements_foot :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, ok := built(t, "<r><a><b>1</b><?p d?>\n<!--c--></a><?q e?><c/></r><?z?>")
+	if !ok {
+		return
+	}
+	a, _ := testkit.member_at(&doc, {"r", "a"})
+	c, _ := testkit.member_at(&doc, {"r", "c"})
+	b := strings.builder_make(context.temp_allocator)
+	for f in doc.facts {
+		node := "a" if f.node == a else "c" if f.node == c else "root" if f.node == xml.ROOT else "other"
+		fmt.sbprintf(&b, "%v@%s:%s ", f.kind, node, doc.src[f.lo:][:f.n])
+	}
+	testing.expect_value(t, strings.to_string(b), "Instruction_Foot@root:<?z?> Instruction_Foot@a:<?p d?> Comment_Foot@a:<!--c--> Instruction@c:<?q e?> ")
 }

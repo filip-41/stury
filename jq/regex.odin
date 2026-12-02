@@ -1,331 +1,412 @@
-#+private
 package jq
 
-// jq's regular expressions (`test`, `match`, `capture`, `scan`, `split/2`, `sub`, `gsub`) on core/regex,
-// which matches as Oniguruma does under jq's options. Offsets and lengths count characters as jq 1.8.2
-// counts them, which a global search makes odd: after an empty match it goes on one byte later, which may
-// be inside a character.
-
 import "base:runtime"
-import "core:mem/virtual"
-import "core:slice"
-import "core:strings"
-import "../core/regex"
-import core_pkg "../core"
+import "core:unicode/utf8"
+import "stury:lib/query"
 
-Regex :: struct {
-	re:     regex.Regex,
-	global: bool,
-}
+// jq's `_match_impl`, which the prelude's `match`, `test`, `capture`, `scan`, `splits`, `split/2`, `sub` and `gsub` are
+// written over: Oniguruma's patterns as jq's flags set them, and `match`'s objects.
 
-// A match's bounds: the whole match's at 0 and 1, then two per group, -1 for a group that did not take part.
-Match :: []int
-
-compile_regex :: proc(ip: ^Interp, pattern: string, flags: core_pkg.Value) -> (r: Regex, sig: Signal) {
-	opts: regex.Flags
-	if kind(flags) != .Null {
-		f, ok := string_of(flags)
-		if !ok {
-			return r, fail(ip, "%s (%s) is not a string", type_name(flags), brief(ip, flags))
-		}
-		for c in f {
-			switch c {
-			case 'g':
-				r.global = true
-			case 'i':
-				opts.fold = true
-			case 'x':
-				opts.extend = true
-			case 'n':
-				opts.not_empty = true
-			case 'm', 'p':
-				opts.dotall = true
-			case 'l':
-				opts.longest = true
-			case 's':
-			case:
-				return r, fail(ip, "%s is not a valid modifier string", f)
-			}
+@(private = "file")
+regex_flags :: proc(m: ^Machine, flags: query.Value) -> (opts: query.Regex_Flags, global: bool, status: query.Status) {
+	if query.type_of(flags) == .Null || flags.kind == .Absent {
+		return {}, false, .Ok
+	}
+	if !query.is_text(flags) {
+		return {}, false, raise_typed(m, flags, " is not a string")
+	}
+	text := query.text_of(flags)
+	for c in transmute([]u8)text {
+		switch c {
+		case 'g':
+			global = true
+		case 'i':
+			opts.fold = true
+		case 'x':
+			opts.extend = true
+		case 'n':
+			opts.not_empty = true
+		case 'p', 'm':
+			opts.dotall = true
+		case 'l':
+			opts.longest = true
+		case 's':
+		case:
+			return {}, false, raise_joined(m, text, " is not a valid modifier string")
 		}
 	}
-	err: string
-	if r.re, err = cached_compile(&ip.regexes, pattern, opts); err != "" {
-		return r, fail(ip, "Regex failure: %s", err)
-	}
-	return r, .Go
+	return opts, global, .Ok
 }
 
-// The regexes the thread compiled, kept for later calls since a filter compiles its patterns for every input. An
-// entry is never replaced, so a regex stays whole while a caller reads it. Past the caps, and for long patterns, a
-// regex is compiled for its call alone, without the automata, and so is one whose program would take the arena past
-// CACHED_BYTES, which its entry remembers.
-@(private = "file")
-CACHED_REGEXES :: 64
-@(private = "file")
-CACHED_PATTERN_BYTES :: 1024
-@(private = "file")
-CACHED_BYTES :: 64 << 20
-
-@(private = "file")
-Cached_Regex :: struct {
-	pattern: string,
-	opts:    regex.Flags,
-	re:      regex.Regex,
-	big:     bool,
-}
-
-// An interpreter's compiled regexes, and the matcher's stack and slots, kept for its next search and held in the
-// heap, which no input's arena frees. A caller that runs many short-lived copies of an interpreter on one thread may
-// hand each the thread's cache (`Interp.regexes`) and take it back, so a pattern compiles once per thread.
-Regex_Cache :: struct {
-	arena:   virtual.Arena,
-	ready:   bool,
-	entries: [dynamic]Cached_Regex,
-	scratch: regex.Scratch,
-}
-
-@(private = "file")
-cached_compile :: proc(c: ^Regex_Cache, pattern: string, opts: regex.Flags) -> (regex.Regex, string) {
-	for &e in c.entries {
-		if e.pattern == pattern && e.opts == opts {
-			if e.big {
-				return regex.compile(pattern, opts, automaton = false)
-			}
-			return e.re, ""
-		}
+@(private)
+v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
+	h := m.h
+	if !query.is_text(x) {
+		return query.NULL, raise_typed(m, x, " cannot be matched, as it is not a string")
 	}
-	if len(c.entries) >= CACHED_REGEXES || len(pattern) > CACHED_PATTERN_BYTES {
-		return regex.compile(pattern, opts, automaton = false)
+	if !query.is_text(args[0]) {
+		return query.NULL, raise_typed(m, args[0], " is not a string")
 	}
-	if !c.ready {
-		if virtual.arena_init_growing(&c.arena) != nil {
-			return regex.compile(pattern, opts, automaton = false)
-		}
-		c.ready = true
+	opts, global := regex_flags(m, args[1]) or_return
+	re := query.regex_compile(h, &m.regexes, args[0], .Oniguruma, opts) or_return
+	s := query.text_of(x)
+	if args[2].kind == .True {
+		hit := query.regex_search(h, &m.regexes, re, s, 0, nil) or_return
+		return query.bool_value(hit), .Ok
 	}
-	// A pattern that does not compile leaves nothing in the arena. Its message is the caller's.
-	caller := context.allocator
-	context.allocator = virtual.arena_allocator(&c.arena)
-	mark := virtual.arena_temp_begin(&c.arena)
-	re, err := regex.compile(pattern, opts, spans = true)
-	if err != "" {
-		err = strings.clone(err, caller)
-		virtual.arena_temp_end(mark)
-		return {}, err
+	found := make([]int, 2 * (query.regex_groups(re) + 1), h.allocator)
+	defer delete(found, h.allocator)
+	out := query.make_array(h, 1) or_return
+	defer if status != .Ok {
+		query.release(h, out)
 	}
-	if c.arena.total_used > CACHED_BYTES {
-		virtual.arena_temp_end(mark)
-		append(&c.entries, Cached_Regex{strings.clone(pattern), opts, {}, true})
-		context.allocator = caller
-		return regex.compile(pattern, opts, automaton = false)
-	}
-	virtual.arena_temp_ignore(mark)
-	append(&c.entries, Cached_Regex{strings.clone(pattern), opts, re, false})
-	return re, ""
-}
-
-// The cache's entries live in its arena.
-regex_cache_destroy :: proc(c: ^Regex_Cache) {
-	if c.ready {
-		virtual.arena_destroy(&c.arena)
-	}
-	regex.scratch_destroy(&c.scratch)
-}
-
-@(private = "file")
-search :: proc(c: ^Regex_Cache, re: ^regex.Regex, s: string, at: int, found: []int) -> (bool, string) {
-	context.allocator = runtime.heap_allocator()
-	return regex.search(re, s, at, found, &c.scratch)
-}
-
-// Every match of `r` in `s`, or the first when `r` is not global. Under `whether`, for a regex that is not global, the
-// first holds no bounds, only that there is one.
-matches :: proc(ip: ^Interp, r: ^Regex, s: string, whether := false) -> (out: []Match, sig: Signal) {
-	width := 0 if whether && !r.global else 2 * len(regex.group_names(&r.re))
-	buf: [16]int
-	found := buf[:width] if width <= len(buf) else make(Match, width, context.temp_allocator)
-	bounds: [dynamic]int
+	walk: query.Code_Walk
 	for at := 0; at <= len(s); {
-		ok, err := search(&ip.regexes, &r.re, s, at, found)
-		if err != "" {
-			delete(bounds)
-			return nil, fail(ip, "Regex failure: %s", err)
-		}
-		if !ok {
+		hit := query.regex_search(h, &m.regexes, re, s, at, found) or_return
+		if !hit {
 			break
 		}
-		if !r.global {
-			out = make([]Match, 1)
-			out[0] = slice.clone(found)
-			return out, .Go
+		query.append_owned(h, &out, match_object(h, re, s, found, &walk) or_return) or_return
+		if !global {
+			break
 		}
-		append(&bounds, ..found)
 		at = found[1] if found[1] > found[0] else found[1] + 1
 	}
-	if len(bounds) == 0 {
-		return nil, .Go
-	}
-	out = make([]Match, len(bounds) / width)
-	for &m, i in out {
-		m = bounds[i * width:][:width]
-	}
-	return out, .Go
+	return out, .Ok
 }
 
-// A walk along a string a character at a time, as jq walks it to turn bytes into character indices and back. It moves
-// from where it was last asked, so a string's matches in order cost one walk.
-Char_Walk :: struct {
-	pos, n: int, // n characters start before byte pos
-}
-
-// The characters that start before byte `pos`.
 @(private = "file")
-chars_before :: proc(w: ^Char_Walk, s: string, pos: int) -> int {
-	for i in pos ..< w.pos {
-		w.n -= int(s[i] & 0xC0 != 0x80)
+span :: proc(w: ^query.Code_Walk, s: string, lo, hi: int) -> (offset, length: int) {
+	if lo < len(s) && lo < hi && s[lo] & 0xC0 == 0x80 {
+		return 0, query.code_points_before(w, s, hi)
 	}
-	for i in w.pos ..< pos {
-		w.n += int(s[i] & 0xC0 != 0x80)
-	}
-	w.pos = pos
-	return w.n
+	offset = query.code_points_before(w, s, lo)
+	return offset, query.code_points_before(w, s, hi) - offset
 }
 
-// The byte where character `idx` starts, or the end.
 @(private = "file")
-char_start :: proc(w: ^Char_Walk, s: string, idx: int) -> int {
-	for w.pos > 0 && w.n > idx {
-		w.pos -= 1
-		w.n -= int(s[w.pos] & 0xC0 != 0x80)
+span_text :: proc(h: ^query.Heap, s: string, lo, hi: int) -> (query.Value, query.Status) {
+	inside :: #force_inline proc(s: string, at: int) -> bool { return at < len(s) && s[at] & 0xC0 == 0x80 }
+	text := s[lo:hi]
+	if inside(s, lo) || inside(s, hi) {
+		fixed := valid_utf8(text, h.allocator)
+		defer delete(fixed, h.allocator)
+		return query.text_value(h, fixed)
 	}
-	for w.pos < len(s) && (w.n < idx || s[w.pos] & 0xC0 == 0x80) {
-		w.n += int(s[w.pos] & 0xC0 != 0x80)
-		w.pos += 1
+	return query.text_value(h, text)
+}
+
+@(private = "file")
+put :: proc(h: ^query.Heap, o: ^query.Value, key: string, x: query.Value) -> query.Status {
+	return query.object_put(h, o, query.text_borrowed(key), x)
+}
+
+@(private = "file")
+match_object :: proc(h: ^query.Heap, re: ^query.Regex, s: string, found: []int, w: ^query.Code_Walk) -> (res: query.Value, status: query.Status) {
+	o := query.make_object(h, 4) or_return
+	defer if status != .Ok {
+		query.release(h, o)
 	}
-	return w.pos
+	off, length := span(w, s, found[0], found[1])
+	put(h, &o, "offset", query.int_value(i64(off))) or_return
+	put(h, &o, "length", query.int_value(i64(length))) or_return
+	put(h, &o, "string", span_text(h, s, found[0], found[1]) or_return) or_return
+	caps := query.make_array(h, query.regex_groups(re)) or_return
+	defer if status != .Ok {
+		query.release(h, caps)
+	}
+	for g in 1 ..= query.regex_groups(re) {
+		query.append_owned(h, &caps, capture_object(h, re, s, found, g, off, w) or_return) or_return
+	}
+	c := caps
+	caps = query.ABSENT
+	put(h, &o, "captures", c) or_return
+	return o, .Ok
 }
 
-// jq's `$s[from:to]` on character indices.
-char_slice :: proc(w: ^Char_Walk, s: string, from, to: int) -> string {
-	lo := char_start(w, s, max(from, 0))
-	return s[lo:char_start(w, s, max(from, to, 0))]
+@(private = "file")
+capture_object :: proc(h: ^query.Heap, re: ^query.Regex, s: string, found: []int, g, match_offset: int, w: ^query.Code_Walk) -> (res: query.Value, status: query.Status) {
+	c := query.make_object(h, 4) or_return
+	defer if status != .Ok {
+		query.release(h, c)
+	}
+	lo, hi := found[2 * g], found[2 * g + 1]
+	switch {
+	case lo < 0:
+		put(h, &c, "offset", query.int_value(-1)) or_return
+		put(h, &c, "string", query.NULL) or_return
+		put(h, &c, "length", query.int_value(0)) or_return
+	case lo == hi || found[0] == found[1]:
+		at := match_offset if found[0] == found[1] else query.code_points_before(w, s, lo)
+		put(h, &c, "offset", query.int_value(i64(at))) or_return
+		put(h, &c, "string", query.text_borrowed("")) or_return
+		put(h, &c, "length", query.int_value(0)) or_return
+	case:
+		at, n := span(w, s, lo, hi)
+		put(h, &c, "offset", query.int_value(i64(at))) or_return
+		put(h, &c, "length", query.int_value(i64(n))) or_return
+		put(h, &c, "string", span_text(h, s, lo, hi) or_return) or_return
+	}
+	name := query.NULL
+	if n := query.regex_group_name(re, g); n != "" {
+		name = query.text_value(h, n) or_return
+	}
+	put(h, &c, "name", name) or_return
+	return c, .Ok
 }
 
-// The text between matches as split and sub cut it: jq's `$s[prev:offset]` on character indices, where
-// prev is the last match's offset plus its length. When every match starts and ends between characters
-// (only the one-byte advance past an empty match lands inside one), that is the text between them.
-Cuts :: struct {
-	bytes:        bool,
-	prev:         int, // the last match's end, or with bytes false its offset plus length
-	spans, cuts:  Char_Walk,
+@(private = "file")
+node_uses_regex :: proc "contextless" (root: ^Node) -> bool {
+	if root == nil {
+		return false
+	}
+	stack: [64]^Node
+	sp := 1
+	stack[0] = root
+	for sp > 0 {
+		sp -= 1
+		cur := stack[sp]
+		if cur.kind == .Call && ((cur.builtin != nil && cur.builtin.fn == v_match_impl) || cur.ref.kind == .Def) {
+			return true
+		}
+		for i in 0 ..< child_count(cur) {
+			if c := child(cur, i); c != nil {
+				if sp >= len(stack) {
+					return true
+				}
+				stack[sp] = c
+				sp += 1
+			}
+		}
+	}
+	return false
 }
 
-on_boundaries :: proc(s: string, ms: []Match) -> bool {
-	for m in ms {
-		for b in m[:2] {
-			if b < len(s) && s[b] & 0xC0 == 0x80 {
+@(private = "file")
+eval_sub_arg :: proc(m: ^Machine, expr: ^Node, input: query.Value, env: ^Env) -> (val: query.Value, owned, ok: bool) {
+	if expr.kind == .Literal {
+		return expr.value, false, true
+	}
+	v, found, st := eval_native(m, expr, query.retain(input), env)
+	if st != .Ok || !found {
+		query.release(m.h, v)
+		return query.ABSENT, false, false
+	}
+	return v, true, true
+}
+
+// Fast native execution for prelude `sub`/`gsub` over text inputs with literal/native pattern and replacement.
+@(private)
+eval_sub_fast :: proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^Node) -> (ok: bool) {
+	if r.track || m.steps >= 0 || m.track_origin || !query.is_text(r.input) {
+		return false
+	}
+	is_gsub := fn.name == "gsub"
+	if !is_gsub && fn.name != "sub" {
+		return false
+	}
+	re_expr := n.args[0]
+	has_flags := len(n.args) == 3
+	flags_expr := n.args[2] if has_flags else nil
+	if re_expr == nil || (re_expr.kind != .Literal && .Native not_in re_expr.flags) {
+		return false
+	}
+	if has_flags && (flags_expr == nil || (flags_expr.kind != .Literal && .Native not_in flags_expr.flags)) {
+		return false
+	}
+	rep_node, rep_env := closure_target(n.args[1], r.env)
+	if rep_node == nil {
+		return false
+	}
+	rep_is_lit := rep_node.kind == .Literal
+	if (rep_is_lit && rep_node.value.kind != .String) || (!rep_is_lit && (.Native not_in rep_node.flags || node_uses_regex(rep_node))) {
+		return false
+	}
+
+	h := m.h
+	defer if !ok && !h.tainted {
+		query.clear_error(h)
+	}
+	re_val, re_owned, re_ok := eval_sub_arg(m, re_expr, r.input, r.env)
+	defer if re_owned {
+		query.release(h, re_val)
+	}
+	if !re_ok || !query.is_text(re_val) {
+		return false
+	}
+
+	opts: query.Regex_Flags
+	global := is_gsub
+	if has_flags {
+		fl_val, fl_owned, fl_ok := eval_sub_arg(m, flags_expr, r.input, r.env)
+		defer if fl_owned {
+			query.release(h, fl_val)
+		}
+		if !fl_ok {
+			return false
+		}
+		fopts, fglob, fst := regex_flags(m, fl_val)
+		if fst != .Ok {
+			return false
+		}
+		opts, global = fopts, true if is_gsub else fglob
+	}
+
+	re, rerr := query.regex_compile(h, &m.regexes, re_val, .Oniguruma, opts)
+	if rerr != .Ok {
+		return false
+	}
+
+	s := query.text_of(r.input)
+	groups := query.regex_groups(re)
+	width := 2 * (groups + 1)
+	found_stack: [32]int
+	found_heap: []int
+	found: []int
+	if width <= len(found_stack) {
+		found = found_stack[:width]
+	} else {
+		aerr: runtime.Allocator_Error
+		found_heap, aerr = make([]int, width, h.allocator)
+		if aerr != nil {
+			return false
+		}
+		found = found_heap
+	}
+	defer delete(found_heap, h.allocator)
+
+	is_rune_bound :: #force_inline proc "contextless" (s: string, at: int) -> bool #no_bounds_check {
+		return at <= len(s) && (at == len(s) || s[at] & 0xC0 != 0x80)
+	}
+
+	sb: [dynamic]u8
+	defer delete(sb)
+	cap_obj := query.ABSENT
+	defer query.release(h, cap_obj)
+	cap_ready, utf8_checked := false, false
+	named_groups := 0
+	if !rep_is_lit {
+		for g in 1 ..= groups {
+			named_groups += int(query.regex_group_name(re, g) != "")
+		}
+	}
+	lit_rep := query.text_of(rep_node.value) if rep_is_lit else ""
+
+	prev, at := 0, 0
+	matched_any := false
+	for at <= len(s) {
+		hit, hs := query.regex_search(h, &m.regexes, re, s, at, found)
+		if hs != .Ok {
+			return false
+		}
+		if !hit {
+			break
+		}
+		if !utf8_checked {
+			utf8_checked = true
+			for c in transmute([]u8)s {
+				if c >= 0x80 {
+					if !utf8.valid_string(s) {
+						return false
+					}
+					break
+				}
+			}
+			sberr: runtime.Allocator_Error
+			sb, sberr = make([dynamic]u8, 0, len(s) + 16, h.allocator)
+			if sberr != nil {
 				return false
 			}
 		}
+		if !is_rune_bound(s, found[0]) || !is_rune_bound(s, found[1]) {
+			return false
+		}
+		matched_any = true
+		if found[0] > prev {
+			if _, aerr := append(&sb, s[prev:found[0]]); aerr != nil {
+				return false
+			}
+		}
+		if rep_is_lit {
+			if len(lit_rep) > 0 {
+				if _, aerr := append(&sb, lit_rep); aerr != nil {
+					return false
+				}
+			}
+		} else {
+			if cap_obj.kind == .Absent || !query.unique(cap_obj) {
+				query.release(h, cap_obj)
+				cap_ready = false
+				cs: query.Status
+				cap_obj, cs = query.make_object(h, named_groups)
+				if cs != .Ok {
+					return false
+				}
+			}
+			if named_groups > 0 {
+				for g in 1 ..= groups {
+					gname := query.regex_group_name(re, g)
+					if gname == "" {
+						continue
+					}
+					lo, hi := found[2 * g], found[2 * g + 1]
+					val := query.NULL
+					if lo >= 0 {
+						if lo == hi || found[0] == found[1] {
+							val = query.text_borrowed("")
+						} else if !is_rune_bound(s, lo) || !is_rune_bound(s, hi) {
+							return false
+						} else {
+							val = query.text_borrowed(s[lo:hi])
+						}
+					}
+					k := query.text_borrowed(gname)
+					if !cap_ready {
+						ks: query.Status
+						k, ks = query.text_value(h, gname)
+						if ks != .Ok {
+							return false
+						}
+					}
+					if query.object_put(h, &cap_obj, k, val) != .Ok {
+						return false
+					}
+				}
+				cap_ready = true
+			}
+			rep, rep_found, rep_st := eval_native(m, rep_node, query.retain(cap_obj), rep_env)
+			defer query.release(h, rep)
+			if rep_st != .Ok || !rep_found || query.type_of(rep) != .String {
+				return false
+			}
+			if rt := query.text_of(rep); len(rt) > 0 {
+				if _, aerr := append(&sb, rt); aerr != nil {
+					return false
+				}
+			}
+		}
+		prev = found[1]
+		if !global {
+			break
+		}
+		at = found[1] if found[1] > found[0] else found[1] + 1
 	}
+
+	if !matched_any {
+		out := r.input
+		r.input = query.ABSENT
+		give(m, r, out)
+		return true
+	}
+	if prev < len(s) {
+		if _, aerr := append(&sb, s[prev:]); aerr != nil {
+			return false
+		}
+	}
+	out, os := query.text_value(h, string(sb[:]))
+	if os != .Ok {
+		return false
+	}
+	give(m, r, out)
 	return true
-}
-
-// The text before match `m`, after the one before it.
-cut_before :: proc(c: ^Cuts, s: string, m: Match) -> string {
-	if c.bytes {
-		gap := s[c.prev:m[0]]
-		c.prev = m[1]
-		return gap
-	}
-	off, length := span(&c.spans, s, m[0], m[1])
-	gap := char_slice(&c.cuts, s, c.prev, off)
-	c.prev = off + length
-	return gap
-}
-
-// The text after the last match.
-cut_rest :: proc(c: ^Cuts, s: string) -> string {
-	return s[c.prev:] if c.bytes else char_slice(&c.cuts, s, c.prev, len(s))
-}
-
-// The `offset` and `length` jq gives the bytes lo..hi of a match or group. jq walks the string a character at a time
-// from its start and counts. A bound inside a character is never met, so such a span has offset 0 and counts its
-// length from the start.
-span :: proc(w: ^Char_Walk, s: string, lo, hi: int) -> (offset, length: int) {
-	if lo < len(s) && lo < hi && s[lo] & 0xC0 == 0x80 {
-		return 0, chars_before(w, s, hi)
-	}
-	offset = chars_before(w, s, lo)
-	return offset, chars_before(w, s, hi) - offset
-}
-
-// The bytes lo..hi as jq makes a string of them: a bound inside a character leaves bytes no UTF-8 holds
-// alone, each run of which is one U+FFFD.
-span_text :: proc(s: string, lo, hi: int) -> string {
-	inside :: #force_inline proc(s: string, at: int) -> bool {
-		return at < len(s) && s[at] & 0xC0 == 0x80
-	}
-	text := s[lo:hi]
-	return valid_utf8(text) if inside(s, lo) || inside(s, hi) else text
-}
-
-// A match as jq's object: `offset`, `length`, `string`, `captures`. In an empty match, jq gives every group
-// that took part the match's offset and no text.
-match_object :: proc(r: ^Regex, s: string, m: Match, w: ^Char_Walk) -> core_pkg.Value {
-	o := core_pkg.new_object()
-	off, length := span(w, s, m[0], m[1])
-	core_pkg.object_put(o, "offset", num(f64(off)))
-	core_pkg.object_put(o, "length", num(f64(length)))
-	core_pkg.object_put(o, "string", span_text(s, m[0], m[1]))
-	caps := core_pkg.new_array()
-	for g in 1 ..< len(regex.group_names(&r.re)) {
-		c := core_pkg.new_object()
-		lo, hi := m[2 * g], m[2 * g + 1]
-		switch {
-		case lo < 0:
-			core_pkg.object_put(c, "offset", num(-1))
-			core_pkg.object_put(c, "string", nil)
-			core_pkg.object_put(c, "length", num(0))
-		case lo == hi || m[0] == m[1]: // jq's own key order for an empty capture
-			core_pkg.object_put(c, "offset", num(f64(off if m[0] == m[1] else chars_before(w, s, lo))))
-			core_pkg.object_put(c, "string", string(""))
-			core_pkg.object_put(c, "length", num(0))
-		case:
-			at, n := span(w, s, lo, hi)
-			core_pkg.object_put(c, "offset", num(f64(at)))
-			core_pkg.object_put(c, "length", num(f64(n)))
-			core_pkg.object_put(c, "string", span_text(s, lo, hi))
-		}
-		// The name lives in the compiled regex, which the interpreter's cache holds: an output gets its own copy.
-		name := regex.group_names(&r.re)[g]
-		core_pkg.object_put(c, "name", strings.clone(name) if name != "" else nil)
-		append(&caps.items, c)
-	}
-	core_pkg.object_put(o, "captures", caps)
-	return o
-}
-
-// The string `match` gives group `g` of match `m`: null for a group that did not take part.
-group_text :: proc(s: string, m: Match, g: int) -> core_pkg.Value {
-	lo, hi := m[2 * g], m[2 * g + 1]
-	switch {
-	case lo < 0:
-		return nil
-	case lo == hi || m[0] == m[1]:
-		return string("")
-	}
-	return span_text(s, lo, hi)
-}
-
-// A match's named groups as `capture` gives them, `{name: string}`, a later group of a name winning.
-capture_object :: proc(r: ^Regex, s: string, m: Match) -> ^core_pkg.Object {
-	o := core_pkg.new_object()
-	for name, g in regex.group_names(&r.re) {
-		if g == 0 || name == "" {
-			continue
-		}
-		core_pkg.object_put(o, strings.clone(name), group_text(s, m, g))
-	}
-	return o
 }

@@ -1,209 +1,346 @@
-// The records of XML and the answers iterator: a text is one record, from the reader's position to the input's end, and
-// the iterator gives the answers `each_answer` gives.
+// The records of XML: a text is one record, from the reader's position to the input's end, and under `.Members` each
+// member of the root.
 package xml_tests
 
 import "core:fmt"
+import "core:math/rand"
+import "core:slice"
 import "core:strings"
 import "core:testing"
-import core "../../core"
-import records "../../core/records"
-import xml ".."
-import testkit "../../testkit"
+import "stury:lib/core/tape"
+import "stury:testkit"
+import "stury:xml"
 
 @(private = "file")
 RECORD_TEXT :: "<?xml version=\"1.0\"?>\n<!-- lead -->\n<a><b>1</b><b>2</b><c x=\"y\"/></a>\n<?pi tail?>\n"
 
-// The record entry points of a constant spec and of a spec chosen at run time frame and judge the text as one record,
-// and a reader that gets `record_docs` builds and scans it.
+// The record forms of a constant spec and of the reads a chosen format opens frame and judge the text as one record,
+// and a find and a scan of it answer as a read of its bytes alone.
 @(test)
 every_record_form_reads_a_text :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	src := transmute([]u8)string(RECORD_TEXT)
-	faults, err := xml.records_validate(src, .Xml)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, len(faults), 0)
-	delete(faults)
-	it := xml.records_open(src, .Xml)
-	defer xml.records_close(&it)
-	it.docs = xml.record_docs(.Xml)
-	n := 0
-	for rec in xml.records_next(&it) {
-		testing.expect_value(t, string(rec.text), RECORD_TEXT)
-		doc, derr := xml.records_build(&it, rec)
-		testkit.expect_nil(t, derr)
-		testing.expect_value(t, core.length(core.Value(core.Node_Ref{&doc, core.ROOT})), 1)
-		xml.destroy(&doc)
-		n += 1
-	}
-	testing.expect_value(t, n, 1)
+	r := xml.records_open(src)
+	out: [2]tape.Record
+	testing.expect_value(t, xml.records_validate(&r, out[:]), 0)
+	testing.expect_value(t, r.index, 1)
+	testing.expect_value(t, r.err, nil)
 
-	path, perr := xml.parse_path(".a.b")
-	testkit.expect_nil(t, perr)
-	defer xml.destroy(&path)
-	scanned := records.open(src, xml.as(.Xml), .Concatenated)
-	defer xml.records_close(&scanned)
-	testkit.expect_records_scanned(t, &scanned, path, 1)
-	each := 0
-	testkit.expect_nil(t, xml.records_each(src, .Xml, .Concatenated, testkit.count_records, &each))
-	testing.expect_value(t, each, 1)
+	path := []tape.Step{tape.Name("a"), tape.Name("b")}
+	f := xml.records_open(src)
+	answers: [2]tape.Span_Answer
+	testing.expect_value(t, xml.records_find(&f, path, out[:], answers[:]), 1)
+	testing.expect_value(t, out[0].err, nil)
+	testing.expect_value(t, out[0].lo, 0)
+	testing.expect_value(t, out[0].hi, u64(len(src)))
+	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "1")
+	whole, _ := xml.find(src, path)
+	testing.expect_value(t, answers[0], whole)
+
+	demand, _ := xml.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
+	s := xml.records_open(src)
+	docs: [2]tape.Document
+	testing.expect_value(t, xml.records_scan(&s, &demand, out[:], docs[:], {}, context.temp_allocator), 1)
+	at, p, _ := xml.answer({doc = &docs[0]}, 0, 0)
+	testing.expect_value(t, p, tape.Presence.Found)
+	testing.expect_value(t, testkit.scalar_text(&docs[0], at), "1")
+	testing.expect_value(t, s.err, nil)
+
+	chosen, err := xml.reads(.Xml).records(xml.as(.Xml), src, .Concatenated, {}, nil, context.allocator)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_records(chosen)
+	testing.expect_value(t, tape.records_validate(chosen, out[:]), 0)
+	testing.expect_value(t, chosen.index, 1)
+	testing.expect_value(t, chosen.err, nil)
 }
 
-// An input of no bytes holds no record, a record read from a byte past the first starts there, a refused text is the
-// reader's fault at its byte in the input, and a stream is one record once its input has ended.
+// An input of no bytes holds no record, a record read from a byte past the first starts there, and a refused text is
+// the record's fault at its byte in the input.
 @(test)
 a_record_is_the_rest_of_the_input :: proc(t: ^testing.T) {
-	testkit.expect_record_is_the_rest(t, "<a/><b>1</b>", 4, xml.as(.Xml))
-	bad := transmute([]u8)string("<a><b></c></a>")
-	faults, err := xml.records_validate(bad, .Xml)
-	defer delete(faults)
-	testing.expectf(t, err == nil && len(faults) == 1 && faults[0].detail == u8(xml.Detail.Mismatched_Tag) && faults[0].at == 8, "%v", faults)
+	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	b: strings.Builder
-	strings.builder_init(&b, context.temp_allocator)
-	strings.write_string(&b, "<r>")
+	out: [2]tape.Record
+	empty := xml.records_open(nil)
+	testing.expect_value(t, xml.records_validate(&empty, out[:]), 0)
+	testing.expect_value(t, empty.index, 0)
+	testing.expect_value(t, empty.err, nil)
+
+	src := transmute([]u8)string("<a/><b>1</b>")
+	r := xml.records_open(src)
+	r.pos = 4
+	answers: [2]tape.Span_Answer
+	testing.expect_value(t, xml.records_find(&r, {}, out[:], answers[:]), 1)
+	testing.expect_value(t, out[0].lo, 4)
+	testing.expect_value(t, out[0].hi, u64(len(src)))
+	testing.expect_value(t, out[0].err, nil)
+
+	bad := transmute([]u8)string("<a><b></c></a>")
+	b := xml.records_open(bad)
+	testing.expect_value(t, xml.records_validate(&b, out[:]), 1)
+	f, faulted := out[0].err.(tape.Fault)
+	testing.expect_value(t, faulted, true)
+	testing.expect_value(t, testkit.code_of(out[0].err), "mismatched_tag")
+	testing.expect_value(t, f.at, 8)
+
+	big := strings.builder_make(context.temp_allocator)
+	strings.write_string(&big, "<r>")
 	for i in 0 ..< 20000 {
-		fmt.sbprintf(&b, "<e n=\"%d\">t</e>", i)
+		fmt.sbprintf(&big, "<e n=\"%d\">t</e>", i)
+	}
+	strings.write_string(&big, "</r>")
+	whole := transmute([]u8)strings.to_string(big)
+	w := xml.records_open(whole)
+	testing.expect_value(t, xml.records_validate(&w, out[:]), 0)
+	testing.expect_value(t, w.index, 1)
+	testing.expect_value(t, w.err, nil)
+}
+
+// The records refuse the options they cannot take before any is read.
+@(test)
+records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("<a/>")
+	out: [1]tape.Record
+	for framing in ([]tape.Framing{.Lines, .Elements}) {
+		r := xml.records_open(src, framing)
+		testing.expect(t, xml.records_validate(&r, out[:]) == 0 && r.err == tape.Error(tape.Bad_Option{"framing"}))
+	}
+	for path in ([][]tape.Step{{tape.Index(0)}, {tape.Name("{u}a")}, {tape.Name("a"), tape.All{}}}) {
+		at := xml.records_open(src, .Members, path = path)
+		testing.expect(t, xml.records_validate(&at, out[:]) == 0 && at.err == tape.Error(tape.Bad_Option{"path"}))
+	}
+	whole := xml.records_open(src, .Concatenated, path = {tape.Name("a")})
+	testing.expect(t, xml.records_validate(&whole, out[:]) == 0 && whole.err == tape.Error(tape.Bad_Option{"path"}))
+	all := xml.records_open(src, .Members, opts = {dups = .All}, path = {tape.Name("a")})
+	testing.expect(t, xml.records_validate(&all, out[:]) == 0 && all.err == tape.Error(tape.Bad_Option{"dups"}))
+}
+
+// The records of `src` under `.Members`, each as its offsets, key and document, and how they ended, one line each.
+@(private = "file")
+member_lines :: proc(src: string, opts := xml.Options{}, path: []tape.Step = nil) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	whole, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
+	r := xml.records_open(transmute([]u8)src, .Members, opts = opts, path = path)
+	defer tape.destroy_records(&r)
+	out: [2]tape.Record
+	docs: [2]tape.Document
+	for {
+		n := xml.records_scan(&r, &whole, out[:], docs[:], {}, context.temp_allocator)
+		for rec, k in out[:n] {
+			key := "#text" if rec.key.n == 0 else src[rec.key.lo:][:rec.key.n]
+			fmt.sbprintf(&b, "%d-%d %s %s%s\n", rec.lo, rec.hi, key, testkit.render_doc(&docs[k]), testkit.code_of(rec.err))
+		}
+		if n < len(out) {
+			break
+		}
+	}
+	fmt.sbprintf(&b, "end %s", testkit.code_of(r.err))
+	return strings.to_string(b)
+}
+
+// Each member of the root is a record keyed by its name, its child elements whole and its `#text` runs between them,
+// read in place under the namespaces and the DTD around it. Comments and instructions between members are passed, a
+// root with no child holds none, and a fault ends the records after every member before it.
+@(test)
+members_are_the_root_members :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	testing.expect_value(t, member_lines(`<r a="1"><b x="1">t</b><b/>text<!--c--><c><d>2</d></c> </r>`), "9-23 b t\n23-27 b \n27-39 #text text<!--c-->\n39-54 c {d:2}\nend ")
+	testing.expect_value(t, member_lines("<r>only text</r>"), "end ")
+	testing.expect_value(t, member_lines("<r/>"), "end ")
+	testing.expect_value(t, member_lines(`<r xmlns:n="u"><n:a>1</n:a><n:b k="2"/></r>`), "15-27 n:a 1\n27-39 n:b \nend ")
+	testing.expect_value(t, member_lines(`<!DOCTYPE r [<!ENTITY e "x"><!ATTLIST b d CDATA "v">]><r><b>&e;</b><b/></r>`), "57-67 b &e;\n67-71 b \nend ")
+	testing.expect_value(t, member_lines("<r><b>1</b><b>2</c></r>"), "3-11 b 1\nend mismatched_tag")
+	testing.expect_value(t, member_lines("<r><a>1</a></r>x"), "3-11 a 1\nend junk_after_root")
+	testing.expect_value(t, member_lines("<r><a>1</a>", {budget = {steps = 2}}), "3-11 a 1\nend truncated")
+	testing.expect_value(t, member_lines("<r><a><b/></a><c><d/></c></r>", {budget = {steps = 3}}), "3-14 a {b:}\nend exceeded Steps")
+	// A member the hook refuses is the record's refusal, and the records go on past it.
+	testing.expect_value(t, member_lines("<r><a><b/><c/><d/></a><e/></r>", {budget = {nodes = 4}}), "3-22 a exceeded Nodes\n22-26 e \nend ")
+}
+
+// Each record under `.Members` of a generated document is the member of the whole document's root at its place: its
+// key, its document whole, and its attributes. A text the build refuses gives the error `validate` gives.
+@(test)
+members_agree_with_the_whole_document :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x0a6)
+	whole_demand, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
+	for _ in 0 ..< testkit.rounds(40) {
+		src := random_document()
+		defer delete(src)
+		texts := [2][]u8{src, testkit.mutate(src, XML_MUTATE_ALPHABET)}
+		for text in texts {
+			doc, berr := xml.build(text, .Xml, {}, context.temp_allocator)
+			r := xml.records_open(text, .Members)
+			out: [64]tape.Record
+			docs: [64]tape.Document
+			n := xml.records_scan(&r, &whole_demand, out[:], docs[:], {}, context.temp_allocator)
+			tape.destroy_records(&r)
+			if berr != nil {
+				testing.expectf(t, r.err == berr, "%q: records end %v, build %v", text, r.err, berr)
+				continue
+			}
+			testing.expectf(t, r.err == nil, "%q: records end %v", text, r.err)
+			root, _ := testkit.member_at(&doc, {"r"})
+			k := 0
+			for at := int(root) + 1; doc.nodes[root].kind == .Object && at < int(root) + int(doc.nodes[root].n); k += 1 {
+				key := doc.nodes[at]
+				value := at + 1
+				next := value + (int(doc.nodes[value].n) if doc.nodes[value].kind > .Plain else 1)
+				if !testing.expectf(t, k < n, "%q: %d records, member %d", text, n, k) {
+					break
+				}
+				b := strings.builder_make(context.temp_allocator)
+				testkit.render_node(&b, &doc, value)
+				got := testkit.render_doc(&docs[k])
+				testing.expectf(t, got == strings.to_string(b) && out[k].key.lo == key.lo && out[k].key.n == key.n, "%q member %d: %s %v, whole %s %v", text, k, got, out[k].key, strings.to_string(b), key)
+				// Each fact of the member's nodes, at the same node of the record, which starts at the member's value.
+				facts := make([dynamic]tape.Fact, context.temp_allocator)
+				for f in doc.facts {
+					if int(f.node) >= value && int(f.node) < next {
+						placed := f
+						placed.node -= tape.Node_Index(value)
+						append(&facts, placed)
+					}
+				}
+				testing.expectf(t, slice.equal(docs[k].facts, facts[:]), "%q member %d: facts %v, whole %v", text, k, docs[k].facts, facts[:])
+				at = next
+			}
+			testing.expectf(t, k == n, "%q: %d records, %d members", text, n, k)
+		}
+	}
+}
+
+// The members of a long text read in pieces in small windows, each from the last one's `keep`, need no window much
+// longer than a member: the records keep no byte of the members they gave. A text with an internal subset keeps it,
+// as every read in pieces does.
+@(test)
+members_in_pieces_keep_only_the_member_being_read :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `<?xml version="1.0"?><!DOCTYPE r SYSTEM "r.dtd"><r xmlns:n="u">`)
+	for i in 0 ..< 2000 {
+		fmt.sbprintf(&b, `<n:m k="%d">&#65;%d</n:m> t`, i, i)
 	}
 	strings.write_string(&b, "</r>")
-	whole := strings.to_string(b)
-	testkit.expect_stream_is_one_record(t, whole, xml.as(.Xml))
-}
-
-// The iterator gives the answers `each_answer` gives and ends with its error, whatever its largest batch, for each
-// duplicate policy, and a loop that ends after the first answer frees the read with `destroy`.
-@(test)
-answers_agree_with_each_answer :: proc(t: ^testing.T) {
-	run := testkit.Answer_Run {
-		each = proc(src: []u8, paths: []core.Path, variant: int, early: bool, out: ^[dynamic]core.Token_Answer) -> core.Error {
-			return xml.each_answer(src, .Xml, paths, out, testkit.collect_answer, {}, {dups = .Refuse if variant == 1 else .Last, stop_early = early})
-		},
-		iter = proc(src: []u8, paths: []core.Path, variant: int, early: bool, batch: int, out: ^[dynamic]core.Token_Answer) -> core.Error {
-			it := xml.answers(src, .Xml, paths, {}, {dups = .Refuse if variant == 1 else .Last, stop_early = early})
-			it.max_batch = batch
-			return testkit.drain_answers(&it, out)
-		},
+	src := transmute([]u8)strings.to_string(b)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
+	WINDOW :: 64
+	end := WINDOW
+	r := xml.records_open(src[:end], .Members, opts = {pieces = &p})
+	defer tape.destroy_records(&r)
+	out: [8]tape.Record
+	answers: [8]tape.Span_Answer
+	read, longest := 0, 0
+	for {
+		for {
+			n := xml.records_find(&r, {tape.Name("#text")}, out[:], answers[:])
+			read += n
+			if n < len(out) {
+				break
+			}
+		}
+		if !p.more || p.last {
+			break
+		}
+		end = min(int(p.keep) + WINDOW, len(src))
+		for end <= int(p.at) {
+			end += 1
+		}
+		longest = max(longest, end - int(p.keep))
+		p.from, p.last = p.keep, end == len(src)
+		if !testing.expect_value(t, xml.records_window(&r, src[p.keep:end]), nil) {
+			return
+		}
 	}
-	srcs := [?]string{RECORD_TEXT, "<a>x<b>1</b>y<b>2</b></a>", "<a><b>1</b><b>2</b></a", "<a><b>1</b></a><a/>"}
-	testkit.expect_answers_agree(t, srcs[:], {".a.b", ".a[]", "..", ".a.c", ".a[\"#text\"]", ".z"}, 2, run)
-	path, _ := xml.parse_path(".a[]")
-	defer xml.destroy(&path)
-	src := transmute([]u8)string("<a><b>1</b><c>2</c></a>")
-	it := xml.answers(src, .Xml, path)
-	first: core.Token_Answer
-	for a in xml.next(&it) {
-		first = a
-		break
+	testing.expect_value(t, r.err, nil)
+	testing.expect_value(t, read, 4000)
+	testing.expectf(t, longest < 200, "a window of %d bytes", longest)
+}
+
+// The records at a path are the members of the element the path reaches below the root element, each keyed by its name
+// and read under the namespaces and the DTD of the text around it. Every element before it that the path does not take is
+// judged and passed, and the elements of its key that it takes follow one another in document order under `.Group`, the
+// first only under `.First`.
+@(test)
+members_at_a_path_are_the_members_of_the_element_it_reaches :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	a := []tape.Step{tape.Name("a")}
+	ab := []tape.Step{tape.Name("a"), tape.Name("b")}
+	text := `<r><x><b>1</b></x><a><c k="1">t</c>tail<d/></a><a><e/></a></r>`
+	testing.expect_value(t, member_lines(text, path = a), "21-35 c t\n35-39 #text tail\n39-43 d \n50-54 e \nend ")
+	testing.expect_value(t, member_lines(text, {dups = .First}, a), "21-35 c t\n35-39 #text tail\n39-43 d \nend ")
+	testing.expect_value(t, member_lines(text, {dups = .Last}, a), "21-35 c t\n35-39 #text tail\n39-43 d \nend duplicate_key")
+	testing.expect_value(t, member_lines("<r><a/><a><e/></a></r>", {dups = .Last}, a), "10-14 e \nend ")
+	testing.expect_value(t, member_lines(`<r><b/><a><b><n/></b><b>x<m/>y</b></a></r>`, path = ab), "13-17 n \n24-25 #text x\n25-29 m \n29-30 #text y\nend ")
+	// No element, or one with no child element, holds no member.
+	testing.expect_value(t, member_lines(text, path = {tape.Name("none")}), "end ")
+	testing.expect_value(t, member_lines("<r><a>text</a></r>", path = a), "end ")
+	testing.expect_value(t, member_lines("<r/>", path = a), "end ")
+	// A member reads under the namespaces declared around it, and a fault ends the records after every member before it.
+	testing.expect_value(t, member_lines(`<r xmlns:n="u"><a xmlns="d"><n:b>1</n:b><c/></a></r>`, path = a), "28-40 n:b 1\n40-44 c \nend ")
+	testing.expect_value(t, member_lines("<r><a><b>1</b><c></d></a></r>", path = a), "6-14 b 1\nend mismatched_tag")
+	testing.expect_value(t, member_lines("<r><x><y></x></r>", path = a), "end mismatched_tag")
+}
+
+// The records at a path read in pieces, in windows of any size, are those the whole text gives.
+@(test)
+members_at_a_path_agree_in_pieces :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	Case :: struct {
+		text: string,
+		path: []tape.Step,
 	}
-	testing.expectf(t, it.err == nil && first.outcome == .Found && string(src[first.lo:first.hi]) == "1", "%v %v", first, it.err)
-	xml.destroy(&it)
-}
-
-// `.Entries` gives the members of the element a path of names reaches as the walk reads them, each with its
-// attributes, and a fault ends the records at the byte `validate` gives, after the members before it.
-@(test)
-entries_are_the_members_of_a_container :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	src := "<r a=\"1\"><b x=\"1\">t</b><b/><c><d>2</d></c></r>"
-	testkit.expect_entries(t, src, xml.as(.Xml), {"r"}, "18 b \"t\"\n25 b null\n27 c {\"d\":\"2\"}\nend")
-	testkit.expect_entries(t, src, xml.as(.Xml), nil, "0 r {\"b\":[\"t\",null],\"c\":{\"d\":\"2\"}}\nend")
-	testkit.expect_framings(t, xml.CAPABILITIES, xml.as(.Xml))
-	bad := "<r><b>1</b><b>2</c></r>"
-	fault, _ := testkit.fault_in(xml.validate(transmute([]u8)string(bad), .Xml))
-	testkit.expect_entries(t, bad, xml.as(.Xml), {"r"}, fmt.tprintf("6 b \"1\"\nfault %d", fault.at))
-	it := xml.records_open(transmute([]u8)src, .Xml, framing = .Entries, entries = {"r"})
-	testing.expect_value(t, testkit.entries_lines(&it), "18 b \"t\"\n25 b null\n27 c {\"d\":\"2\"}\nend")
-}
-
-// A member under `.Entries` reads in its place, as the build of the whole text reads it: under the namespaces its
-// ancestors declare and the DTD's entities and attribute defaults, by a build and by a typed read.
-@(test)
-entries_read_in_their_place :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	ns := "<r xmlns:n=\"u\"><n:a>1</n:a><n:b k=\"2\"/></r>"
-	testkit.expect_entries(t, ns, xml.as(.Xml), {"r"}, "20 n:a \"1\"\n37 n:b null\nend")
-	dtd := "<!DOCTYPE r [<!ENTITY e \"x\"><!ATTLIST b d CDATA \"v\">]><r><b>&e;</b><b/></r>"
-	testkit.expect_entries(t, dtd, xml.as(.Xml), {"r"}, "60 b \"x\"\n69 b null\nend")
-	numbers := "<!DOCTYPE r [<!ENTITY e \"7\">]><r xmlns:n=\"u\"><n:b>&e;</n:b><n:b>8</n:b></r>"
-	testing.expect_value(t, testkit.entries_read(numbers, xml.as(.Xml), {"r"}, int), "7\n8\nend")
-}
-
-// Reading the records of an element with ten times as many children under `.Entries` holds no more of the reader's
-// memory at its peak: the walk pauses at each child's end and holds no tokens past it. From a stream too, under
-// namespaces an ancestor declares, and under a DTD that declares entities and attribute defaults: the window follows
-// the members and keeps no more than one past the last record, and the DTD.
-@(test)
-entries_hold_one_member :: proc(t: ^testing.T) {
-	testkit.expect_entries_bounded(t, xml.as(.Xml), {"r"}, "<r>", "<l id=\"7\"><t>a</t><t>b</t></l>\n", "</r>", false)
-	member := strings.concatenate({"<n:l id=\"7\"><t>", strings.repeat("0123456789", 70, context.temp_allocator), "</t></n:l>\n"}, context.temp_allocator)
-	testkit.expect_entries_bounded(t, xml.as(.Xml), {"r", "s"}, "<r xmlns:n=\"u\"><s xmlns=\"d\">", member, "</s></r>", true)
-	dtd := "<!DOCTYPE r [<!ENTITY e \"<t>x</t>\"><!ATTLIST l d CDATA \"v\">]><r><s>"
-	member = strings.concatenate({"<l>&e;<t>", strings.repeat("0123456789", 70, context.temp_allocator), "</t></l>\n"}, context.temp_allocator)
-	testkit.expect_entries_bounded(t, xml.as(.Xml), {"r", "s"}, dtd, member, "</s></r>", true)
-}
-
-// A member read from a stream whose window has moved past its ancestors' start tags, and past the members before it,
-// reads as it does in memory: under the namespaces the ancestors declare, and with the DTD's entities and attribute
-// defaults.
-@(test)
-entries_follow_the_window :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	cases := [?]string {
-		strings.concatenate({"<r xmlns:n=\"u\" xmlns:m=\"v\"><s xmlns=\"d\">", strings.repeat("<n:a m:k=\"1\">x</n:a><b><n:c/></b>", 12, context.temp_allocator), "</s></r>"}, context.temp_allocator),
-		strings.concatenate({"<!DOCTYPE r [<!ENTITY e \"x<i>y</i>\"><!ATTLIST b d CDATA \"v\">]><r><s>", strings.repeat("<b>&e;</b><b d=\"w\"/><c>&e;&e;</c>", 12, context.temp_allocator), "</s></r>"}, context.temp_allocator),
-		strings.concatenate({"<?xml version=\"1.0\"?><!DOCTYPE r [<!ELEMENT r ANY><!-- c -->]><r xmlns:n=\"u\"><s>", strings.repeat("<n:b>1</n:b><c/>", 12, context.temp_allocator), "</s></r>"}, context.temp_allocator),
+	cases := []Case {
+		{`<?xml version="1.0"?><r xmlns:n="u"><x k="1">skip<y>1</y></x><a><c k="1">t&#65;</c>tail<n:d/><!--c--></a>` +
+		`<x/><a><e>1</e>gap<f><g/></f></a></r>`, {tape.Name("a")}},
+		{`<r xmlns:n="u"><a><x><b>no</b></x><b k="1"><c>1</c>t<n:d/></b>between<b>q</b></a><a><b/><b>z</b></a></r>`, {tape.Name("a"), tape.Name("b")}},
+		{`<!DOCTYPE r [<!ENTITY e "v">]><r><a><b><c>&e;</c><c>x&e;</c></b></a><a><b><c/>&e;</b></a></r>`, {tape.Name("a"), tape.Name("b")}},
 	}
-	for src in cases {
-		it := records.open(transmute([]u8)src, xml.as(.Xml), .Entries, entries = {"r", "s"})
-		want := testkit.entries_lines(&it)
-		testing.expect(t, strings.has_suffix(want, "end"))
-		testkit.expect_entries(t, src, xml.as(.Xml), {"r", "s"}, want)
+	for c in cases {
+		src := transmute([]u8)c.text
+		want := member_lines(c.text, path = c.path)
+		testing.expectf(t, strings.count(want, "\n") >= 3, "%q holds no records: %q", c.text, want)
+		for window in ([]int{1, 2, 3, 5, 8, 13, 40}) {
+			b := strings.builder_make(context.temp_allocator)
+			whole, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
+			p := tape.Pieces{allocator = context.temp_allocator}
+			end := min(window, len(src))
+			p.last = end == len(src)
+			r := xml.records_open(src[:end], .Members, opts = {pieces = &p}, path = c.path)
+			out: [2]tape.Record
+			docs: [2]tape.Document
+			for {
+				for {
+					n := xml.records_scan(&r, &whole, out[:], docs[:], {}, context.temp_allocator)
+					for rec, k in out[:n] {
+						fmt.sbprintf(&b, "%d-%d %s %s%s\n", rec.lo, rec.hi, c.text[rec.key.lo:][:rec.key.n] if rec.key.n > 0 else "#text", testkit.render_doc(&docs[k]), testkit.code_of(rec.err))
+					}
+					if n < len(out) {
+						break
+					}
+				}
+				if !p.more || p.last || r.err != nil {
+					break
+				}
+				end = min(int(p.keep) + window, len(src))
+				for end <= int(p.at) {
+					end += 1
+				}
+				p.from, p.last = p.keep, end == len(src)
+				if !testing.expect_value(t, xml.records_window(&r, src[p.keep:end]), nil) {
+					return
+				}
+			}
+			fmt.sbprintf(&b, "end %s", testkit.code_of(r.err))
+			tape.destroy_records(&r)
+			got := strings.to_string(b)
+			testing.expectf(t, got == want, "%q window %d: %q, whole %q", c.text, window, got, want)
+		}
 	}
-}
-
-// A member given before the last builds once later members are read, in memory and while a stream's window holds it,
-// and is `.Bad_Index` once the window has moved past it.
-@(test)
-entries_build_after_later_members :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	testkit.expect_entries_built_later(t, "<r xmlns:n=\"u\"><n:a>1</n:a><b k=\"2\"/><c><d>3</d></c></r>", xml.as(.Xml), {"r"})
-	testkit.expect_entries_built_later(t, "<!DOCTYPE r [<!ENTITY e \"x\"><!ATTLIST b d CDATA \"v\">]><r><b>&e;</b><b/><c>&e;</c></r>", xml.as(.Xml), {"r"})
-	src := strings.concatenate({"<r>", strings.repeat("<b>0123456789</b>", 2000, context.temp_allocator), "</r>"}, context.temp_allocator)
-	trickle := testkit.Chunked{src = transmute([]u8)src, sizes = {1000}}
-	it := records.open_stream(testkit.chunked(&trickle), xml.as(.Xml), .Entries, {entries = {"r"}})
-	defer records.close(&it)
-	first, given := records.next(&it)
-	testing.expect(t, given)
-	for _ in records.next(&it) {
-	}
-	_, err := records.build(&it, first, context.temp_allocator)
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Bad_Index)
-}
-
-@(private = "file")
-Record_Item :: struct {
-	r: struct {
-		n: int,
-	},
-}
-
-// A text read into a value under `.Concatenated` is what `unmarshal` reads, a repeated element is refused under
-// `.Refuse`, and a read past the one record gives none.
-@(test)
-a_record_reads_into_a_value :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	context.allocator = context.temp_allocator
-	plan, perr := xml.plan_make(Record_Item)
-	testkit.expect_nil(t, perr)
-	it := records.open(transmute([]u8)string("<?xml version=\"1.0\"?><r><n>7</n></r>"), xml.as(.Xml), .Concatenated)
-	defer records.close(&it)
-	v: Record_Item
-	err, more := records.read(&it, &v, &plan)
-	testkit.expect_nil(t, err)
-	testing.expect(t, more)
-	testing.expect_value(t, v.r.n, 7)
-	_, more = records.read(&it, &v, &plan)
-	testing.expect(t, !more && it.fault == nil)
-	repeated := records.open(transmute([]u8)string("<r><n>1</n><n>2</n></r>"), xml.as(.Xml), .Concatenated)
-	defer records.close(&repeated)
-	err, more = records.read(&repeated, &v, &plan, {dups = .Refuse})
-	testing.expect(t, err != nil && more)
 }

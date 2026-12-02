@@ -2,13 +2,16 @@ package json
 
 import "base:intrinsics"
 import "core:simd"
-import kernel "../core/kernel"
-import core "../core"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
 
-// Reads whitespace, a `:`, and whitespace, and returns where the member's value starts. Returns `end` and
-// `Truncated` when the text ends first, or the byte that is no colon and `Bad_Char`.
+// The walk predicts each line's indent from the last one, as pretty printers indent a member one step deeper than its
+// container. `ind` holds the step in its high 32 bits, the current indent in bits 8 to 31 and the indent byte, a space
+// or a tab, in its low byte.
+
+// The start of the value after a key's colon, with white space allowed around the colon, or the fault.
 @(private)
-colon :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: core.Fault_Kind) {
+colon :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: tape.Fault_Kind) {
 	q = kernel.skip_ws(p, end)
 	if q >= end {
 		return end, .Truncated
@@ -19,30 +22,25 @@ colon :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: co
 	return kernel.skip_ws(q[1:], end), .None
 }
 
-// `Indent_At` names which token follows the whitespace, for `indent_fast`'s indent prediction. `Open` adds the indent
-// step, `Member` keeps the indent, and `Close` subtracts the step.
+// The place a line's indent is predicted at.
 @(private)
 Indent_At :: enum {
-	Open,
-	Member,
-	Close,
+	Open, // after an open bracket, one step deeper
+	Member, // between members, the same
+	Close, // before a close, one step shallower
 }
 
-// The widest indent `skip_indent` predicts, 32 bytes. `LEAD_MASK` holds 32 bytes of 0xff then 32 of 0, and
-// `indent_lead` starts its load at `LEAD_MAX - k` to mask the first `k` bytes.
+// The deepest indent the prediction compares.
 @(private)
 LEAD_MAX :: 32
 @(private, rodata)
 LEAD_MASK := [2 * LEAD_MAX]u8{0 ..< LEAD_MAX = 0xff}
 
-// `ind` holds the last indent's first byte in bits 0 to 7, its byte count in bits 8 to 31, and the step per level in
-// bits 32 and up. A prediction is that indent byte repeated, which is always whitespace, so a wrong one only misses.
-// `INDENT_START` predicts spaces.
 @(private)
 INDENT_START :: u64(' ')
 
-// Returns the byte after the whitespace at `p` when that is no whitespace, one space, or an LF or a CRLF and the indent
-// `at` predicts. Returns nil for any other run, which `skip_indent` then reads.
+// The first byte past the white space at `p` when it is none, one space, or a line break with the predicted indent,
+// or nil otherwise, for `skip_indent`.
 @(private)
 indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	if p < end {
@@ -55,8 +53,6 @@ indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 				return q
 			}
 		}
-		// A single space before the token, as a compact document writes after a comma or a pretty printer after a
-		// colon, is whitespace. Only a line end moves the indent.
 		if c == ' ' && intrinsics.ptr_sub(end, p) > 1 && p[1] > ' ' {
 			return p[1:]
 		}
@@ -69,9 +65,7 @@ indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 	return nil
 }
 
-// `skip_indent` is `skip_ws` that also predicts and records the indent after a line end, an LF or a CRLF. A missed
-// prediction counts the indent `n`, and `at` `.Open` sets the step to `n` minus the last indent. Returns the first byte past the
-// whitespace.
+// The first byte past the white space at `p`, learning the indent of the line it ends on.
 @(private)
 skip_indent :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	line: [^]u8
@@ -99,8 +93,7 @@ skip_indent :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 	return q
 }
 
-// Returns the token after the indent `at` predicts at `line`, the first byte of a line, or nil when the indent is
-// not that one. The caller guarantees that `LEAD_MAX` bytes at `line` are in the text.
+// The first byte of `line` past the predicted indent when the line has exactly that indent, else nil.
 @(private)
 indent_predicted :: #force_inline proc "contextless" (line: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	k := ind^ >> 8 & 0xff_ffff
@@ -118,8 +111,7 @@ indent_predicted :: #force_inline proc "contextless" (line: [^]u8, ind: ^u64, $a
 	return nil
 }
 
-// Whether the `k` bytes at `p` are all `b`. The caller guarantees `k < LEAD_MAX` and that `LEAD_MAX` bytes at `p` are
-// in the text.
+// Whether the first `k` bytes at `p` are all `b`.
 @(private)
 indent_lead :: #force_inline proc "contextless" (p: [^]u8, k: u64, b: u8) -> bool #no_bounds_check {
 	m := ([^]u8)(&LEAD_MASK[LEAD_MAX - k])

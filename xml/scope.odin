@@ -1,204 +1,50 @@
 package xml
 
+import "base:intrinsics"
 import "base:runtime"
-import kernel "../core/kernel"
-import core "../core"
+import "stury:lib/base/kernel"
+import "stury:lib/core/tape"
 
-// Reads of a built document that need an element's place in it: the namespace its prefix is bound to, an element's
-// string value, and where its end tag stands.
+// Namespace scope indexing, attribute format marks, and element closing-tag offsets for XML documents.
 
-// The length of the attribute name at `lo` of `src`, which the white space or the `=` after it ends: in a tag an `=`
-// follows the name, and in an attribute-list declaration its type.
+// Format-defined attribute `Fact_Marks` bits (bits 4..7, matching `tape.FACT_MARKS_FORMAT`), shifted left by 8 into
+// `Token.spelling` bits 12..15 by `tape.attribute`.
 @(private)
-name_length :: #force_inline proc "contextless" (src: []u8, lo: u64) -> int #no_bounds_check {
-	q := lo
-	for !kernel.is_ws(src[q]) && src[q] != '=' {
-		q += 1
-	}
-	return int(q - lo)
-}
-
-// The name and value of attribute fact `f`, as written between its quotes. The fact's lead runs through the opening
-// quote unless it saturated, and then the quote is the nearest byte before the closing one that equals it, since a
-// value holds no quote of its own kind.
+ATTR_BIT_DTD :: u8(1 << 4)
 @(private)
-attribute_parts :: proc "contextless" (src: []u8, f: core.Fact) -> (name, value: []u8) #no_bounds_check {
-	hi := f.lo + u64(f.n)
-	name = src[f.lo:f.lo + u64(name_length(src, f.lo))]
-	open := f.lo + core.comment_lead(f.spelling)
-	if core.comment_lead(f.spelling) == core.ATTRIBUTE_LEAD_MAX {
-		open = hi - 1
-		for src[open - 1] != src[hi - 1] {
-			open -= 1
-		}
-	}
-	return name, src[open:hi - 1]
-}
-
-// The index of the first colon of `name`, -1 for none.
+ATTR_BIT_NS :: u8(1 << 5)
 @(private)
-colon_of :: proc "contextless" (name: []u8) -> int {
-	for b, i in name {
-		if b == ':' {
-			return i
-		}
-	}
-	return -1
-}
-
-// Fills `chain` with the containers around node `target`, outermost first, and returns their number. A document nested
-// deeper than `chain` holds is cut at its outermost containers.
+ATTR_BIT_ATTRIBUTE :: u8(1 << 6)
 @(private)
-ancestors :: proc "contextless" (doc: ^core.Document, target: core.Node_Index, chain: []core.Node_Index) -> int #no_bounds_check {
-	n := 0
-	c := core.ROOT
-	for n < len(chain) {
-		chain[n] = c
-		n += 1
-		j := c + 1
-		end := c + core.Node_Index(doc.nodes[c].n)
-		descended := false
-		for j < end && j <= target {
-			t := doc.nodes[j]
-			size := core.Node_Index(t.n) if t.kind == .Object || t.kind == .Array else 1
-			if target < j + size {
-				if j != target {
-					c, descended = j, true
-				}
-				break
-			}
-			j += size
-		}
-		if !descended {
-			break
-		}
-	}
-	return n
-}
-
-// Returns the URI that `prefix` is bound to for the element whose value is node `v`, the declaration's normalized value,
-// and whether any declaration binds it. The default namespace is the empty prefix. A value that is not as written is
-// decoded into the temporary allocator.
-@(private)
-declared :: proc "contextless" (doc: ^core.Document, v: core.Node_Index, prefix: []u8) -> (uri: string, found: bool) {
-	if string(prefix) == "xml" {
-		return XML_URI, true
-	}
-	f: core.Fact
-	if f, found = declared_at(doc, v, prefix); !found {
-		chain: [core.MAX_DEPTH]core.Node_Index = ---
-		n := ancestors(doc, v, chain[:])
-		for k := n - 1; k >= 0 && !found; k -= 1 {
-			f, found = declared_at(doc, chain[k], prefix)
-		}
-		if !found {
-			return "", false
-		}
-	}
-	_, value := attribute_parts(doc.src, f)
-	dtd: Dtd_View
-	view := dtd_of(&doc.view, &dtd)
-	tokenized := fact_tokenized(doc, view, f)
-	if plain_value(value) && !tokenized {
-		return string(value), true
-	}
-	size := len(value)
-	if view != nil {
-		size = int(min(expansion_room(view, doc.src, value), u64(max(int))))
-	}
-	context = runtime.default_context()
-	uri, _ = attribute_text(value, make([]u8, size, context.temp_allocator), view, doc.src, tokenized)
-	return uri, true
-}
+ATTR_BIT_TOKENIZED :: u8(1 << 7)
 
 @(private)
-declared_at :: proc "contextless" (doc: ^core.Document, node: core.Node_Index, prefix: []u8) -> (decl: core.Fact, found: bool) {
-	context = runtime.default_context()
-	for f in core.all_facts(doc, node) {
-		if f.role != .Attribute {
-			continue
-		}
-		name, _ := attribute_parts(doc.src, f)
-		if len(prefix) == 0 && string(name) == "xmlns" || len(prefix) > 0 && len(name) == len(prefix) + 6 && string(name[:6]) == "xmlns:" && string(name[6:]) == string(prefix) {
-			return f, true
-		}
-	}
-	return {}, false
-}
-
-// Whether the DTD `v` of `doc` declares attribute fact `f` of a tokenized type.
+ATTR_MARK_DTD :: transmute(tape.Fact_Marks)ATTR_BIT_DTD
 @(private)
-fact_tokenized :: proc "contextless" (doc: ^core.Document, v: ^Dtd_View, f: core.Fact) -> bool {
-	if v == nil || f.node == 0 || int(f.node) > len(doc.nodes) {
-		return false
-	}
-	key := doc.nodes[f.node - 1]
-	a := attr_decl(v, doc.src[key.lo:key.lo + u64(key.n)], doc.src[f.lo:f.lo + u64(name_length(doc.src, f.lo))])
-	return a != nil && a.tokenized
-}
-
-// Splits an expanded name `{uri}local`. A name that is not one returns false.
+ATTR_MARK_NS :: transmute(tape.Fact_Marks)ATTR_BIT_NS
 @(private)
-expanded :: proc "contextless" (name: string) -> (uri, local: string, ok: bool) {
-	if len(name) == 0 || name[0] != '{' {
-		return
-	}
-	for i in 1 ..< len(name) {
-		if name[i] == '}' {
-			return name[1:i], name[i + 1:], true
-		}
-	}
-	return
-}
-
-// Whether the name `written`, a qualified name of an element when `element` or of an attribute, is the expanded name
-// `want` under the declarations in scope at node `v`.
+ATTR_MARK_ATTRIBUTE :: transmute(tape.Fact_Marks)ATTR_BIT_ATTRIBUTE
 @(private)
-name_is :: proc "contextless" (doc: ^core.Document, v: core.Node_Index, written: []u8, want_uri, want_local: string, element: bool) -> bool {
-	k := colon_of(written)
-	if string(written[k + 1:]) != want_local {
-		return false
-	}
-	if k < 0 && !element {
-		return want_uri == ""
-	}
-	uri, found := declared(doc, v, written[:max(k, 0)])
-	if !found {
-		return want_uri == ""
-	}
-	return uri == want_uri
-}
+ATTR_MARK_TOKENIZED :: transmute(tape.Fact_Marks)ATTR_BIT_TOKENIZED
 
-// The key at node `i` against `name`. A name in `{uri}local` form matches the element whose qualified name has that
-// namespace and local part, and any other name its qualified name as written.
-@(private)
-key_is :: proc "contextless" (doc: ^core.Document, i: core.Node_Index, name: string) -> bool {
-	t := doc.nodes[i]
-	if t.spelling & core.SPELLING_SYNTHETIC == core.SPELLING_SYNTHETIC {
-		return name == TEXT_KEY
-	}
-	written := doc.src[t.lo:t.lo + u64(t.n)]
-	uri, local, ok := expanded(name)
-	if !ok {
-		return string(written) == name
-	}
-	return int(i) + 1 < len(doc.nodes) && name_is(doc, i + 1, written, uri, local, true)
-}
+#assert(u16(ATTR_BIT_DTD) << 8 == SPELLING_DTD)
+#assert(u16(ATTR_BIT_ATTRIBUTE) << 8 == SPELLING_ATTRIBUTE)
+#assert(u16(ATTR_BIT_TOKENIZED) << 8 == SPELLING_TOKENIZED)
+#assert((ATTR_BIT_DTD | ATTR_BIT_NS | ATTR_BIT_ATTRIBUTE | ATTR_BIT_TOKENIZED) == tape.FACT_MARKS_FORMAT)
 
-// XML's `Readers.attribute`: the name of attribute fact `f` as a `Key` and its value as a `Plain`, the bytes between
-// its quotes, which have no kind as an element's text has none. A value with a reference, a tab or a line end, and one
-// of a declared type that is not `CDATA`, is decoded by `token_text`.
-@(private)
-spelling_attribute :: proc "contextless" (doc: ^core.Document, f: core.Fact) -> (name, value: core.Token) {
-	n, v := attribute_parts(doc.src, f)
-	name = {lo = f.lo, n = u32(len(n)), kind = .String, role = .Key}
-	value = {lo = f.lo + u64(f.n) - 1 - u64(len(v)), n = u32(len(v)), kind = .Plain}
-	dtd: Dtd_View
-	tokenized := fact_tokenized(doc, dtd_of(&doc.view, &dtd), f)
-	if !plain_value(v) || tokenized && !collapsed(v) {
-		value.spelling = core.SPELLING_DECODE | SPELLING_ATTRIBUTE | (SPELLING_TOKENIZED if tokenized else 0)
+// Extracts the unquoted default value from a DTD attribute default span (`name ... "val"` or `'val'`).
+@(private, require_results)
+default_attr_value :: proc "contextless" (span: []u8) -> []u8 #no_bounds_check {
+	if len(span) < 2 {
+		return nil
 	}
-	return
+	hi := len(span) - 1
+	q := span[hi]
+	open := hi - 1
+	for open > 0 && span[open] != q {
+		open -= 1
+	}
+	return span[open + 1:hi] if span[open] == q else nil
 }
 
 // Whether `value` is what `collapse` leaves of it: no space leads or ends it, and none follows another.
@@ -212,57 +58,192 @@ collapsed :: proc "contextless" (value: []u8) -> bool {
 	return true
 }
 
-// The facts XML names for node `i`, the value of an element or the document. The name is the key before the value.
+// The index of the first colon of `name`, -1 for none.
 @(private)
-spelling_fact :: proc(doc: ^core.Document, i: core.Node_Index, name: core.Fact_Kind) -> (core.Fact_Value, bool) {
-	#partial switch name {
-	case .Name, .Content:
-		return core.markup_fact(doc, i, name)
-	case .Namespace:
-		if i == core.ROOT || doc.nodes[i - 1].role != .Key || doc.nodes[i - 1].spelling & core.SPELLING_SYNTHETIC == core.SPELLING_SYNTHETIC {
-			return {}, false
-		}
-		t := doc.nodes[i - 1]
-		written := doc.src[t.lo:t.lo + u64(t.n)]
-		k := colon_of(written)
-		uri, found := declared(doc, i, written[:max(k, 0)])
-		if !found || len(uri) == 0 {
-			return {}, false
-		}
-		return {text = uri}, true
-	}
-	return {}, false
+colon_of :: #force_inline proc "contextless" (name: []u8) -> int {
+	return kernel.index_byte(name, ':')
 }
 
-// The byte just past the end of the element at container node `i`, or of the root element for the document's node.
-// The close of an element is found from its last descendant: a leaf element ends with its own end tag, and each
-// container around it with the end tag after its comments and instructions.
+// Builds a `tape.Doc_Ext` with namespace scopes and decoded URIs for `nodes`/`facts` (without mutating `doc`).
+// Returns `(nil, nil)` when there are no namespace declarations and `need_empty` is false.
 @(private)
-close_end :: proc(doc: ^core.Document, i: core.Node_Index) -> u64 {
-	dtd: Dtd_View
-	if v := dtd_of(&doc.view, &dtd); v != nil && .In_Place in v.head.flags {
-		return balanced_end(doc, i)
-	}
-	last := i + core.Node_Index(doc.nodes[i].n) - 1
-	t := doc.nodes[last]
-	src := doc.src
-	p := t.lo + u64(t.n)
-	if doc.nodes[last - 1].role == .Key && doc.nodes[last - 1].spelling & core.SPELLING_SYNTHETIC != core.SPELLING_SYNTHETIC {
-		if t.n == 0 && src[t.lo] == '/' {
-			p = t.lo + 2
-		} else {
-			p = end_tag_end(src, p)
+build_markup_ext :: proc(
+	doc: ^tape.Document,
+	nodes: []tape.Node,
+	facts: []tape.Fact,
+	whole, need_empty: bool,
+	dtd: tape.Markup_Dtd,
+	held: []tape.Held_Span,
+	origin: tape.Origin,
+	doc_alloc, scratch: runtime.Allocator,
+) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
+	first := len(facts)
+	for f, i in facts {
+		if f.kind == .Attribute && f.marks & ATTR_MARK_NS != {} {
+			first = i
+			break
 		}
 	}
-	// The containers from `i` down to the one that holds `last`.
+	n, m := 0, 0
+	last := tape.NO_NODE
+	for f in facts[first:] {
+		if f.kind == .Attribute && f.marks & ATTR_MARK_NS != {} {
+			if f.node != last {
+				n, last = n + 1, f.node
+			}
+			m += 1
+		}
+	}
+	if n == 0 && !need_empty {
+		return nil, nil
+	}
+	scopes := make([]tape.Markup_Scope, n, scratch) or_return
+	defer delete(scopes, scratch)
+	uris := make([]tape.Markup_Uri, m, scratch) or_return
+	defer delete(uris, scratch)
+	text := make([dynamic]u8, scratch)
+	defer delete(text)
+	k, d := 0, 0
+	last = tape.NO_NODE
+	for f, j in facts[first:] {
+		if f.kind != .Attribute || f.marks & ATTR_MARK_NS == {} {
+			continue
+		}
+		if _, value := tape.attribute(doc, f); value.spelling & tape.SPELLING_DECODE != 0 {
+			w := len(text)
+			resize(&text, w + tape.text_room(doc, value)) or_return
+			uri, decodes := tape.node_text(doc, value, text[w:])
+			at := intrinsics.ptr_sub(raw_data(uri), raw_data(text)) if decodes && len(uri) > 0 else 0
+			uris[d] = {fact = u32(first + j), n = u32(len(uri)) if decodes else 0, lo = u64(at)}
+			d += 1
+		}
+		if f.node == last {
+			continue
+		}
+		last = f.node
+		end := f.node + (tape.Node_Index(nodes[f.node].n) if nodes[f.node].kind == .Object else 1)
+		// The scopes before this one that hold it are its ancestors, the nearest last.
+		parent := u32(k) - 1 if k > 0 else tape.NO_SCOPE
+		for parent != tape.NO_SCOPE && scopes[parent].end <= f.node {
+			parent = scopes[parent].parent
+		}
+		scopes[k] = {node = f.node, end = end, parent = parent}
+		k += 1
+	}
+	kept := tape.Markup_Ext{scopes = scopes, uris = uris[:d], uri_text = text[:], dtd = dtd, whole = whole}
+	return tape.ext_make({held = held, origin = origin, format = kept}, doc_alloc)
+}
+
+// Lists the elements of `doc` that declare a namespace in its format data, which `tape.namespace` reads, beside the
+// DTD and the held spans it holds, with `whole` when the facts of `doc` hold every declaration around its nodes. Always
+// marks `.Namespace` present so expanded `{uri}local` lookups resolve on XML documents. A refusal of memory destroys
+// `doc`.
+@(private)
+keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
+	doc.present += {.Namespace}
+	need_empty := doc.partial != nil && whole
+	if .Attribute not_in doc.present && !need_empty {
+		return nil
+	}
+	defer if err != nil {
+		tape.destroy(doc)
+	}
+	held: []tape.Held_Span
+	origin: tape.Origin
+	dtd: tape.Markup_Dtd
+	if doc.ext != nil {
+		held, origin = doc.ext.held, doc.ext.origin
+		if m, ok := doc.ext.format.(tape.Markup_Ext); ok {
+			dtd = m.dtd
+		}
+	}
+	ext := build_markup_ext(doc, doc.nodes, doc.facts, whole, need_empty, dtd, held, origin, doc.allocator, doc.allocator) or_return
+	if ext != nil {
+		free(doc.ext, doc.allocator)
+		doc.ext = ext
+	}
+	return nil
+}
+
+// Whether a step of `path` is a name in `{uri}local` form.
+@(private)
+expanded_step :: proc "contextless" (path: []tape.Step) -> bool {
+	for step in path {
+		if name, ok := step.(tape.Name); ok && len(name) > 0 && name[0] == '{' {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether a step of a path of `d` is a name in `{uri}local` form.
+@(private)
+expanded_demand :: proc "contextless" (d: ^tape.Demand) -> bool {
+	for e in d.edges {
+		if name, ok := e.step.(tape.Name); ok && len(name) > 0 && name[0] == '{' {
+			return true
+		}
+	}
+	return false
+}
+
+// The byte just past the end of the element at container node `at`, or of the text for the document's node. The close
+// of an element is found from its last descendant: a leaf element ends with its own end tag, and each container around
+// it with the end tag after its comments and instructions. For normalized `.Array` wrappers or containers holding
+// `.Array` children (whose siblings may be reordered by non-adjacent grouping), resolves the true byte-last end.
+@(private)
+close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
+	if at == tape.ROOT {
+		return doc.root_close, true
+	}
+	if .Held in doc.flags {
+		return 0, false
+	}
+	src := doc.src
+	if doc.nodes[at].kind == .Array {
+		is_text_arr := at > tape.ROOT && tape.is_text_key(doc.nodes[at - 1])
+		end_idx := at + tape.Node_Index(doc.nodes[at].n)
+		max_end := u64(0)
+		for j := at + 1; j < end_idx; {
+			ch := doc.nodes[j]
+			elem_end: u64
+			if ch.kind == .Object {
+				elem_end = balanced_end(src, ch.lo)
+			} else if ch.kind <= .Plain {
+				if is_text_arr {
+					elem_end = ch.lo + u64(ch.n)
+				} else if ch.n == 0 && ch.lo < u64(len(src)) && src[ch.lo] == '/' {
+					elem_end = ch.lo + 2
+				} else {
+					elem_end = end_tag_end(src, ch.lo + u64(ch.n))
+				}
+			}
+			if elem_end > max_end {
+				max_end = elem_end
+			}
+			j += tape.Node_Index(ch.n) if ch.kind > .Plain else 1
+		}
+		return max_end, true
+	}
+	// A reference walked over its literal puts nodes in the internal subset, past the bytes of the element they are in.
+	if dtd, ok := dtd_of(&doc.ext.format if doc.ext != nil else nil); ok && .In_Place in dtd.flags {
+		return balanced_end(src, doc.nodes[at].lo), true
+	}
+	last := at + tape.Node_Index(doc.nodes[at].n) - 1
+	// Walk from `at` down to the container holding `last`; if any container along the path holds a normalized `.Array`
+	// child, sibling byte offsets may be non-monotonic, so match the true closing tag iteratively via `balanced_end`.
 	count := 0
-	c := i
+	c := at
 	for {
 		count += 1
 		next := c
-		for j := c + 1; j < c + core.Node_Index(doc.nodes[c].n); {
+		c_end := c + tape.Node_Index(doc.nodes[c].n)
+		for j := c + 1; j < c_end; {
 			child := doc.nodes[j]
-			size := core.Node_Index(child.n) if child.kind == .Object || child.kind == .Array else 1
+			if child.kind == .Array {
+				return balanced_end(src, doc.nodes[at].lo), true
+			}
+			size := tape.Node_Index(child.n) if child.kind == .Object else 1
 			if last < j + size {
 				if j != last {
 					next = j
@@ -276,22 +257,27 @@ close_end :: proc(doc: ^core.Document, i: core.Node_Index) -> u64 {
 		}
 		c = next
 	}
-	if i == core.ROOT {
-		count -= 1
+	t := doc.nodes[last]
+	p := t.lo + u64(t.n)
+	if k := doc.nodes[last - 1]; k.role == .Key && !tape.is_text_key(k) {
+		if t.n == 0 && src[t.lo] == '/' {
+			p = t.lo + 2
+		} else {
+			p = end_tag_end(src, p)
+		}
 	}
 	for _ in 0 ..< count {
 		p = end_tag_end(src, skip_misc(src, p))
 	}
-	return p
+	return p, true
 }
 
-// `close_end` for a document some of whose nodes were walked over an entity's literal, so a last descendant may lie
-// outside the element's bytes: the element's tags are matched from its start tag on. The text between them is
-// balanced, since a reference stands for content that closes what it opens.
+// `close_end` for a document some of whose nodes may lie in the internal subset, so a last descendant may lie outside
+// the element's bytes: the element's tags are matched from its start tag at `lo` on. The text between them is balanced,
+// since a reference stands for content that closes what it opens.
 @(private)
-balanced_end :: proc(doc: ^core.Document, i: core.Node_Index) -> u64 {
-	src := doc.src
-	p := doc.nodes[i].lo
+balanced_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
+	p := lo
 	open := 0
 	for {
 		for src[p] != '<' {
@@ -306,7 +292,8 @@ balanced_end :: proc(doc: ^core.Document, i: core.Node_Index) -> u64 {
 			}
 			continue
 		case '!', '?':
-			p = u64(uintptr(markup_end(raw_data(src)[p:], raw_data(src)[len(src):])) - uintptr(raw_data(src)))
+			past, _ := markup_end(raw_data(src)[p:], raw_data(src)[len(src):])
+			p = u64(intrinsics.ptr_sub(past, raw_data(src)))
 			continue
 		}
 		quote: u8
@@ -334,25 +321,15 @@ skip_misc :: proc "contextless" (src: []u8, p: u64) -> u64 {
 		for p < u64(len(src)) && kernel.is_ws(src[p]) {
 			p += 1
 		}
-		if p + 1 >= u64(len(src)) || src[p] != '<' {
+		// A CDATA section is content, which ends the run.
+		if p + 2 >= u64(len(src)) || src[p] != '<' || src[p + 1] != '?' && !(src[p + 1] == '!' && src[p + 2] == '-') {
 			return p
 		}
-		switch {
-		case src[p + 1] == '?':
-			p += 2
-			for !(src[p] == '?' && src[p + 1] == '>') {
-				p += 1
-			}
-			p += 2
-		case src[p + 1] == '!' && p + 3 < u64(len(src)) && src[p + 2] == '-':
-			p += 4
-			for !(src[p] == '-' && src[p + 1] == '-') {
-				p += 1
-			}
-			p += 3
-		case:
+		past, closed := markup_end(raw_data(src)[p:], raw_data(src)[len(src):])
+		if !closed {
 			return p
 		}
+		p = u64(intrinsics.ptr_sub(past, raw_data(src)))
 	}
 }
 

@@ -1,741 +1,1165 @@
+// `simd` is unused when `kernel.NO_SIMD` is true, where clean-prefix scans run 8-byte SWAR loops.
+#+vet !unused-imports
 package xml
-
-// Writes a node as XML. The node must be an object of one member, the root element, and that member is no array, since
-// an XML text has one root. A member is an element of its name, an array member is one element per item, and the member
-// `#text` is the text that stands there among its siblings. An object is an element's attributes and children, null an
-// empty element, and a scalar its text.
-//
-// The root of a document read as XML is written from its spans: attributes, namespace declarations and text as
-// written, and the doctype, comments and processing instructions where they stood. Every reference then keeps the
-// declaration it names. Any other node or document is escaped. Its comments are written before, after or at the end of
-// the value that holds them, a doctype that names only the root element is written, and its other facts are dropped
-// and counted.
-//
-// What XML cannot spell so that it reads back is `.Unwritable`: a key that is no XML name or that has a colon, a nested
-// or empty array, an empty string or object, an object of only text, and a character XML 1.0 does not allow. A text
-// that is not UTF-8 is `.Invalid_Utf8`. Pretty output indents an element whose children are all elements and lays no
-// white space into one that holds text. Members keep their order whatever `sort_keys` says, since the order is the
-// elements'.
 
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "core:simd"
-import "core:slice"
-import "core:strings"
 import "core:unicode/utf8"
-import kernel "../core/kernel"
-import core "../core"
-import write "../core/write"
+import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
+import "stury:lib/ops/write"
+
+// XML's writer, the inverse of the reader's model: a document is an object of one member, the root element. An
+// element is a member under its name, whose value is its text or null for none, or an object of its child elements and
+// its `#text` runs, with its attributes as facts of that value. An array under a name is that many elements of the name
+// in order, and an empty one has no element to stand for it, so it is refused, as is an array in an array. The text is
+// compact: an element has the whitespace its `#text` runs hold and no other.
+
+Write_Options :: write.Options
+Write_Error :: write.Error
+Token_Kind :: write.Token_Kind
+Record_Framing :: write.Record_Framing
+Refused :: write.Refused
+Refusal :: write.Refusal
+
+// Writes value `opts.node` of `doc`, a document of any format, as a text of `spec` in a buffer from `allocator` that
+// the caller owns. Returns the kinds of the facts `doc` holds that the text does not: none of an XML document, of
+// another every kind but comments and attributes. `indent` and `tab` put each element on a line of its own, but for
+// those that hold text of their own. `ascii` escapes non-ASCII code points in text and attribute values as lowercase
+// hexadecimal character references (`&#x...;`). A value with no XML spelling is `Refused` with its node: a root that is
+// no object of one member, a key that is no name, an empty or nested array, a number with no decimal text and a text
+// with a control character. `sort_keys` and `framing` are `Bad_Option`.
+write :: proc(doc: ^tape.Document, spec := Spec.Xml, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
+	return write.to_buffer_raw(doc, u8(spec), opts, allocator, write_out)
+}
+
+// `write` into `sink`, through a buffer of `write.SINK_BYTES` from `allocator`. A sink with no procedure is
+// `Bad_Option{"sink"}`. On a refusal or a failed sink the sink may hold a prefix of the text.
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Xml, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
+	return write.to_sink_raw(sink, doc, u8(spec), opts, allocator, write_out)
+}
+
+// An open container of the walk: the node whose key names its elements, what it is, and for an element the level its
+// tag stands at and whether its children go each on a line of their own.
+@(private)
+Open_Frame :: struct {
+	name:   tape.Node_Index,
+	level:  int,
+	array:  bool,
+	root:   bool,
+	pretty: bool,
+	text:   bool, // the element holds text, so a line end between its children is text
+}
+
+// The facts XML writes of a document of its own format, and of any other.
+@(private)
+HELD_XML :: tape.COMMENTS + {.Attribute, .Namespace, .Instruction, .Instruction_Foot, .Doctype, .Directive}
+@(private)
+HELD_OTHER :: tape.COMMENTS + {.Attribute}
+
+// Open-container stack levels kept inline before spilling to the write's allocator.
+@(private = "file")
+OPEN_INLINE :: 64
+#assert(OPEN_INLINE > 0)
+
+// The state of a write.
+@(private)
+Writing :: struct {
+	out:        ^write.Out,
+	w:          ^write.Tree,
+	doc:        ^tape.Document,
+	stack:      [^]Open_Frame,
+	stack_n:    int,
+	stack_held: int,
+	width:      int, // bytes of indent a level
+	fill:       u64, // eight bytes of indent
+	xml:        bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
+	raw_xml:    bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
+	has_misc:   bool, // `doc.present` holds comments or processing instructions
+	open:       bool, // a start tag is written but for its `>`
+	wrote:      bool,
+	pretty:     bool, // the text is indented
+}
 
 @(private)
-Writer :: struct {
-	out:   write.Out,
-	doc:   ^core.Document,
-	opts:  core.Write_Options,
-	own:   bool, // the root of an XML document, written from its spans
-	kept:  int, // the facts written
-	facts: []core.Fact, // with `own`, the comments, instructions and doctype by their place in the source
-	next:  int, // the first of `facts` not yet written
-	seek:  int, // where the facts of the elements not yet written start in the document's
-	ended: int, // the output's length after the line end that last ended an inline comment
-	buf:   [512]u8,
-}
-
-// How `flush` sets apart the facts it writes.
-@(private)
-Apart :: enum u8 {
-	None,
-	Indent, // each on a line of its own, at the depth's indent
-	After, // each followed by a line end
-	Foot, // on the line of the element before them, the first not inline one after a line end
-	Before, // each after a line end
-}
-
-// Writes node `node` of `doc` as XML, as `core.write` does with `as(spec)`. A document of another format is written too.
-write :: proc(doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (text: []u8, dropped: int, err: core.Error) {
-	return core.write(doc, write, as(S), node, allocator)
-}
-
-// Reads `src` as spec `S` and writes it back as `write` says, as `core.format` does with `as(spec, opts)`.
-format :: proc(src: []u8, $S: Spec, opts := Options{}, write := core.Write_Options{}, allocator := context.allocator) -> ([]u8, core.Error) {
-	return core.format(src, as(S, opts), write, allocator)
-}
-
-// Writes node `node` of `doc` as spec `S` to `w`, as `core.write_stream` does with `as(spec)`.
-write_stream :: proc(w: io.Stream, doc: ^core.Document, $S: Spec, write := core.Write_Options{}, node := core.ROOT, allocator := context.allocator) -> (dropped: int, err: core.Error) {
-	return core.write_stream(w, doc, write, as(S), node, allocator)
-}
-
-// The handle's `write`. The root of an XML document is written from its spans, any other node by the element write.
-@(private)
-document_write :: proc(doc: ^core.Document, opts: core.Write_Options, as: core.As, node: core.Node_Index, stream: io.Stream, allocator: runtime.Allocator) -> (text: []u8, kept: int, err: core.Typed_Refusal) {
-	if core.kind(doc, node) != .Object {
-		return nil, 0, {kind = .Unwritable, detail = {want = {text = "an XML document is one element, so its root is an object"}}}
+write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
+	if e := write_check(spec, opts); e != nil {
+		return {}, e
 	}
-	spill: [write.ROOM_MAX]u8 = ---
-	w := Writer{doc = doc, opts = opts, own = doc.readers.format == rules_of && node == core.ROOT}
-	if w.own {
-		write.init(&w.out, &spill, allocator, stream, len(doc.src) + write.ROOM_MAX)
-		text, err = write.finish(&w.out, {kind = put_own(&w)})
+	w: write.Tree
+	frames: write.Tree_Frames = ---
+	x := doc.format == &FORMATS[.Xml]
+	if e := write.tree_start(&w, doc, opts, HELD_XML if x else HELD_OTHER, allocator, frames[:]); e != nil {
+		return {}, e
+	}
+	if doc.nodes[opts.node].kind != .Object || tape.child_count(doc, opts.node, doc.nodes[opts.node]) != 1 {
+		w.err = write.Refused{opts.node, .No_Spelling}
 	} else {
-		write.init(&w.out, &spill, context.allocator if opts.pretty else allocator, {} if opts.pretty else stream)
-		e: Elements
-		elements_init(&e, &w.out, opts)
-		text, err = elements_finish(&e, put_document(&w, &e, node), opts, stream, allocator)
-	}
-	if err.kind != .None {
-		return nil, 0, err
-	}
-	return text, w.kept, err
-}
-
-@(private)
-value_write :: proc(v: core.Value, opts: core.Write_Options, stream: io.Stream, allocator: runtime.Allocator) -> ([]u8, core.Typed_Refusal) {
-	spill: [write.ROOM_MAX]u8 = ---
-	w := Writer{opts = opts}
-	write.init(&w.out, &spill, context.allocator if opts.pretty else allocator, {} if opts.pretty else stream)
-	e: Elements
-	elements_init(&e, &w.out, opts)
-	return elements_finish(&e, put_value(&w, &e, v), opts, stream, allocator)
-}
-
-@(private)
-put_own :: proc(w: ^Writer) -> core.Typed_Error_Kind {
-	facts := make([dynamic]core.Fact, 0, len(w.doc.facts), context.temp_allocator)
-	for f in w.doc.facts {
-		if f.role != .Attribute {
-			append(&facts, f)
+		width, fill := int(opts.indent), u64(0x2020202020202020)
+		if opts.tab {
+			width, fill = 1, 0x0909090909090909
+		}
+		inline_stack: [OPEN_INLINE]Open_Frame = ---
+		s := Writing{
+			out = out, w = &w, doc = doc,
+			stack = &inline_stack[0], stack_held = OPEN_INLINE,
+			width = width, fill = fill,
+			xml = x, raw_xml = x && !opts.ascii && doc.flags & {.Held, .Tolerated} == {},
+			has_misc = doc.present & (tape.COMMENTS + {.Instruction, .Instruction_Foot}) != {},
+			pretty = !write.compact(opts),
+		}
+		defer hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
+		facts, tables := write.tree_facts(&w), write.tree_tables(&w)
+		if opts.ascii || (!x && facts) {
+			write_steps_escaped(&s, facts, tables, s.pretty, opts.ascii)
+		} else if s.pretty {
+			write_steps_for(&s, facts, tables, true)
+		} else {
+			write_steps_for(&s, facts, tables, false)
 		}
 	}
-	slice.sort_by(facts[:], proc(a, b: core.Fact) -> bool {return a.lo < b.lo})
-	w.facts = facts[:]
-	it := core.pairs(w.doc, core.ROOT)
-	key, value, _ := core.pair_next(&it)
-	at := w.doc.nodes[key].lo
-	lead := at
-	for f in w.facts {
-		if f.lo < at && f.node != core.ROOT {
-			lead = f.lo
-			break
-		}
+	dropped := write.tree_end(&w)
+	if w.err == nil {
+		w.err = out.err
 	}
-	flush(w, lead, 0, .After) or_return
-	// A blank line ends the text's head comment, so the comments of the root element stay its own.
-	if w.next > 0 && w.facts[w.next - 1].role == .Comment {
-		write.put_byte(&w.out, '\n')
-	}
-	flush(w, at, 0, .After) or_return
-	put_element(w, key, value, 0, false) or_return
-	return flush(w, u64(len(w.doc.src)), 0, .Before)
+	return dropped, w.err
 }
 
-// Writes the element of key `key` and value `value`, with the facts before it. `laid` puts the element, and each fact
-// before it, on a line of its own.
-@(private)
-put_element :: proc(w: ^Writer, key, value: core.Node_Index, depth: int, laid: bool) -> core.Typed_Error_Kind {
-	name := core.span(w.doc, key)
-	at := w.doc.nodes[key].lo
-	flush(w, at, depth, .Indent if laid else .None) or_return
-	indent(w, laid, depth)
-	if put_leaf(w, name, value) {
-		return .None
+@(private = "file")
+write_steps_for :: proc(s: ^Writing, facts, tables: bool, $PRETTY: bool) {
+	switch {
+	case facts && tables: write_steps(s, true, true, PRETTY)
+	case facts:           write_steps(s, true, false, PRETTY)
+	case tables:          write_steps(s, false, true, PRETTY)
+	case:                 write_steps(s, false, false, PRETTY)
 	}
-	write.put_byte(&w.out, '<')
-	write.put_text(&w.out, string(name))
-	// An attribute that stands before the element's name is a default its doctype declares. A read of the written text
-	// supplies it again, so it is counted and not written.
-	for f in value_facts(w, value) {
-		if f.role == .Attribute {
-			w.kept += 1
-			if f.lo > at {
-				write.put_byte(&w.out, ' ')
-				write.put_text(&w.out, string(w.doc.src[f.lo:][:f.n]))
-			}
-		}
-	}
-	t := w.doc.nodes[value]
-	#partial switch core.kind(w.doc, value) {
-	case .Object:
-		write.put_byte(&w.out, '>')
-		inner, last_element := put_children(w, value, depth) or_return
-		// The end of the element is found only for facts that may stand inside it.
-		if w.next < len(w.facts) {
-			flush(w, t.lo + u64(len(core.span(w.doc, value))) - 1, depth + 1, .Indent if inner else .Foot if last_element else .None) or_return
-		}
-		indent(w, inner, depth)
-	case .Null:
-		if t.kind != .Plain || len(core.span(w.doc, value)) == 0 {
-			write.put_text(&w.out, "/>")
-			return .None
-		}
-		fallthrough
-	case:
-		write.put_byte(&w.out, '>')
-		put_own_text(w, value, false) or_return
-	}
-	put_close(&w.out, name)
-	return .None
 }
 
-// The facts of value node `value`. The elements come in node order, so the search starts where the last one's ended.
-@(private)
-value_facts :: #force_inline proc(w: ^Writer, value: core.Node_Index) -> []core.Fact {
-	all := w.doc.facts
-	i := w.seek
-	for i < len(all) && all[i].node < value {
-		i += 1
+@(private = "file")
+push_open :: #force_inline proc(s: ^Writing, frame: Open_Frame) -> bool #no_bounds_check {
+	if s.stack_n == s.stack_held {
+		if err := hook.grow_stack(&s.stack, &s.stack_held, OPEN_INLINE, s.w.allocator); err != nil {
+			s.w.err = err
+			return false
+		}
 	}
-	w.seek = i
-	j := i
-	for j < len(all) && all[j].node == value {
-		j += 1
-	}
-	return all[i:j]
-}
-
-// Writes the element of `name` and value node `value` whole when it is a text copied as it stands, has no attribute and
-// fits one room of the output, with one copy per part. Returns false, having written nothing, for any other element.
-@(private)
-put_leaf :: #force_inline proc(w: ^Writer, name: []u8, value: core.Node_Index) -> bool {
-	t := w.doc.nodes[value]
-	if t.kind != .Plain || !write.copies_raw(w.opts) || len(value_facts(w, value)) != 0 {
-		return false
-	}
-	span := core.span(w.doc, value)
-	n := len(name)
-	total := 2 * n + len(span) + 5
-	if len(span) == 0 || total > write.ROOM_MAX {
-		return false
-	}
-	hi := u64(uintptr(raw_data(span)) - uintptr(raw_data(w.doc.src))) + u64(len(span))
-	for ; w.next < len(w.facts) && w.facts[w.next].lo < hi; w.next += 1 {
-		w.kept += 1
-	}
-	p := write.room(&w.out, total)
-	p[0] = '<'
-	intrinsics.mem_copy_non_overlapping(p[1:], raw_data(name), n)
-	p[1 + n] = '>'
-	intrinsics.mem_copy_non_overlapping(p[2 + n:], raw_data(span), len(span))
-	q := p[2 + n + len(span):]
-	q[0], q[1] = '<', '/'
-	intrinsics.mem_copy_non_overlapping(q[2:], raw_data(name), n)
-	q[2 + n] = '>'
-	w.out.cursor += total
+	s.stack[s.stack_n] = frame
+	s.stack_n += 1
 	return true
 }
 
-// Writes the members of an element in order. Returns whether they stand on lines of their own, which only the members
-// of an element with no text do, and whether the last one is an element.
+// Refuses a `spec` XML does not have and the options XML writes no text under.
 @(private)
-put_children :: proc(w: ^Writer, value: core.Node_Index, depth: int) -> (laid, last_element: bool, kind: core.Typed_Error_Kind) {
-	laid = w.opts.pretty
-	it := core.pairs(w.doc, value)
-	for key in core.pair_next(&it) {
-		laid &&= !is_text(w, key)
+write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
+	if spec > u8(max(Spec)) {
+		return tape.Bad_Option{"spec"}
 	}
-	it = core.pairs(w.doc, value)
-	for key, child in core.pair_next(&it) {
-		last_element = !is_text(w, key)
-		if !last_element {
-			flush(w, w.doc.nodes[child].lo, depth + 1, .None) or_return
-			put_own_text(w, child, true) or_return
-		} else if w.doc.nodes[child].kind != .Array {
-			put_element(w, key, child, depth + 1, laid) or_return
-		} else {
-			items := core.children(w.doc, child)
-			for item in core.child_next(&items) {
-				put_element(w, key, item, depth + 1, laid) or_return
-			}
-		}
+	if opts.format != nil || opts.sort_keys || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
+		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
+		return tape.Bad_Option{opt}
 	}
-	return laid, last_element, .None
-}
-
-// Writes an element's text as it stands in the source, or escaped when the reader decoded it.
-@(private)
-put_own_text :: proc(w: ^Writer, node: core.Node_Index, among: bool) -> core.Typed_Error_Kind {
-	if w.doc.nodes[node].kind == .Plain && write.copies_raw(w.opts) {
-		put_raw(w, core.span(w.doc, node))
-		return .None
-	}
-	return put_text(&w.out, write.scalar_text(w.doc, node, w.buf[:]) or_return, among, w.opts.ascii)
-}
-
-// Writes the document of another format: its doctype, when it names only a root element, its head comments and a blank
-// line that ends them, the root, then its foot comments.
-@(private)
-put_document :: proc(w: ^Writer, e: ^Elements, node: core.Node_Index) -> core.Typed_Error_Kind {
-	facts := core.all_facts(w.doc, node)
-	for f in facts {
-		if f.role == .Doctype {
-			put_doctype(w, f)
-		}
-	}
-	before := w.kept
-	for f in facts {
-		if write.is_head(f.role) {
-			put_fact(w, f) or_return
-			write.put_byte(&w.out, '\n')
-		}
-	}
-	if w.kept > before {
-		write.put_byte(&w.out, '\n')
-	}
-	put_value(w, e, core.Node_Ref{w.doc, node}) or_return
-	for f in facts {
-		if f.role == .Comment_Inline || f.role == .Comment_Foot {
-			write.put_byte(&w.out, '\n')
-			put_fact(w, f) or_return
-		}
-	}
-	return .None
-}
-
-// Writes `value` through the element write, with the facts `lead` before its own and `tail` after them. A node of
-// another document brings the comments before it, its attributes and the comments after it. A value an update put in
-// place of an element brings the attributes and comments it reads, and a comment role written on a value stands for its
-// node's. The comments of the document's object belong to `put_document`, and an array's go to its items, where they
-// read back: the lead ones to the first and the rest to the last.
-@(private)
-put_value :: proc(w: ^Writer, e: ^Elements, value: core.Value, lead: []core.Fact = nil, tail: []core.Fact = nil) -> core.Typed_Error_Kind {
-	v := core.plain(value)
-	kind := core.kind(v)
-	facts: []core.Fact
-	if r, is_node := v.(core.Node_Ref); is_node && e.top > 0 {
-		w.doc, facts = r.doc, core.all_facts(r.doc, r.node)
-	}
-	if len(lead) + len(tail) > 0 {
-		facts = slice.concatenate([][]core.Fact{lead, facts, tail}, context.temp_allocator)
-	}
-	run_lead, run_tail: [dynamic]core.Fact
-	if kind == .Array {
-		run_lead.allocator, run_tail.allocator = context.temp_allocator, context.temp_allocator
-		for f in facts {
-			append(&run_lead if write.is_head(f.role) else &run_tail, f)
-		}
-		facts = nil
-	}
-	doc := w.doc
-	brought: [core.Role][]string
-	rebuilt: bit_set[core.Role]
-	if kind != .Array {
-		context.allocator = context.temp_allocator
-		for role in core.COMMENT_ROLES {
-			if bodies, is_rebuilt := core.rebuilt_comments(value, role); is_rebuilt {
-				brought[role] = bodies
-				rebuilt += {role}
-			}
-		}
-	}
-	for f in facts {
-		if write.is_head(f.role) && f.role not_in rebuilt {
-			put_fact(w, f) or_return
-			if e.top == 1 {
-				write.put_byte(&w.out, '\n')
-			}
-		}
-	}
-	for body in brought[.Comment] {
-		_ = put_comment(&w.out, body, true) or_return
-		if e.top == 1 {
-			write.put_byte(&w.out, '\n')
-		}
-	}
-	if kind != .Array {
-		context.allocator = context.temp_allocator
-		written, is_rebuilt := core.rebuilt_attributes(value)
-		rebuilt += {.Attribute} if is_rebuilt else {}
-		if written != nil {
-			for name, i in core.object_keys(written) {
-				el_attribute(e, name, core.object_vals(written)[i].(string) or_else "") or_return
-			}
-		}
-	}
-	for f in facts {
-		if f.role == .Attribute && .Attribute not_in rebuilt {
-			w.kept += 1
-			name_token, value_token := w.doc.readers.attribute(w.doc, f)
-			name, named := core.token_text(w.doc.readers, &w.doc.view, name_token, context.temp_allocator)
-			text, read := core.token_text(w.doc.readers, &w.doc.view, value_token, context.temp_allocator)
-			if !named || !read {
-				return .No_Memory
-			}
-			el_attribute(e, name, text) or_return
-		}
-	}
-	foot := kind == .Object || len(brought[.Comment_Foot]) > 0
-	for f in facts {
-		foot ||= f.role == .Comment_Foot && .Comment_Foot not_in rebuilt
-	}
-	#partial switch kind {
-	case .Object:
-		el_open(e, true) or_return
-		put_members(w, e, v) or_return
-	case .Array:
-		el_open(e, false) or_return
-		n := core.length(v)
-		items := core.children(v)
-		for i := 0; ; i += 1 {
-			item := core.child_next(&items) or_break
-			put_value(w, e, item, run_lead[:] if i == 0 else nil, run_tail[:] if i == n - 1 else nil) or_return
-		}
-		el_close(e) or_return
-	case .Null:
-		el_value(e, "", true, foot) or_return
-	case:
-		el_value(e, write.value_scalar_text(v, w.buf[:], write.MARKUP_TREE) or_return, false, foot) or_return
-	}
-	w.doc = doc
-	if foot {
-		for f in facts {
-			if f.role == .Comment_Foot && .Comment_Foot not_in rebuilt {
-				put_foot(w, kind)
-				put_fact(w, f) or_return
-			}
-		}
-		for body in brought[.Comment_Foot] {
-			put_foot(w, kind)
-			_ = put_comment(&w.out, body, true) or_return
-		}
-		el_close(e) or_return
-	}
-	// A comment is inline only while a line end follows it on the element's line.
-	for f in facts {
-		if f.role == .Comment_Inline && .Comment_Inline not_in rebuilt {
-			put_fact(w, f) or_return
-			end_inline(w)
-		}
-	}
-	for body in brought[.Comment_Inline] {
-		_ = put_comment(&w.out, body, true) or_return
-		end_inline(w)
-	}
-	return w.out.err
+	return nil
 }
 
 @(private)
-put_members :: proc(w: ^Writer, e: ^Elements, v: core.Value) -> core.Typed_Error_Kind {
-	context.allocator = context.temp_allocator
-	if r, is_node := v.(core.Node_Ref); is_node {
-		it := core.pairs(r.doc, r.node)
-		for key, child in core.pair_next(&it) {
-			el_key(e, core.node_string(r.doc, key)) or_return
-			put_value(w, e, core.Node_Ref{r.doc, child}) or_return
-		}
-		return .None
-	}
-	it := core.pairs(v)
-	for key, child in core.pair_next(&it) {
-		el_key(e, key) or_return
-		put_value(w, e, child) or_return
-	}
-	return .None
-}
-
-@(private)
-end_inline :: #force_inline proc(w: ^Writer) {
-	write.put_byte(&w.out, '\n')
-	w.ended = w.out.cursor + w.out.flushed
-}
-
-// Starts a foot comment of an element of `kind`. A comment on the line of the last child element would be that
-// element's, unless an inline comment's line end stands between them.
-@(private)
-put_foot :: #force_inline proc(w: ^Writer, kind: core.Kind) {
-	if kind == .Object && w.out.cursor + w.out.flushed != w.ended {
-		write.put_byte(&w.out, '\n')
+fail :: proc(w: ^write.Tree, at: tape.Node_Index) {
+	if w.err == nil {
+		w.err = write.Refused{at, .No_Spelling}
 	}
 }
 
-// Writes the facts of an XML document that were not written yet and stand before byte `upto`, set apart by `apart`.
+// Closes a start tag still open and, in indented text, starts a line at `level`.
 @(private)
-flush :: proc(w: ^Writer, upto: u64, depth: int, apart: Apart) -> core.Typed_Error_Kind {
-	footed := false
-	for ; w.next < len(w.facts) && w.facts[w.next].lo < upto; w.next += 1 {
-		inline := w.facts[w.next].role == .Comment_Inline
-		if apart == .Foot && !inline && !footed {
-			write.put_byte(&w.out, '\n')
-			footed = true
-		}
-		#partial switch apart {
-		case .Indent, .Before:
-			if inline {
-				// An inline comment stays on the line of the element before it.
-				write.put_byte(&w.out, ' ')
-			} else if apart == .Indent {
-				write.put_line(&w.out, w.opts, depth)
-			} else {
-				write.put_byte(&w.out, '\n')
-			}
-		}
-		put_fact(w, w.facts[w.next]) or_return
-		if apart == .After {
-			write.put_byte(&w.out, '\n')
+begin :: #force_inline proc(s: ^Writing, level: int, pretty: bool, $MAY_PRETTY: bool) {
+	if s.open {
+		write.put_byte(s.out, '>')
+		s.open = false
+	}
+	when MAY_PRETTY {
+		if pretty && s.wrote {
+			write.line_indent(s.out, s.width, s.fill, level)
 		}
 	}
-	return .None
+	s.wrote = true
 }
 
-// Writes an element's text as it stands. The comments and instructions inside it repeat the document's facts, so they
-// are counted and not written again.
 @(private)
-put_raw :: proc(w: ^Writer, span: []u8) {
-	hi := u64(uintptr(raw_data(span)) - uintptr(raw_data(w.doc.src))) + u64(len(span))
-	for ; w.next < len(w.facts) && w.facts[w.next].lo < hi; w.next += 1 {
-		w.kept += 1
+put_str :: #force_inline proc(out: ^write.Out, s: string) {
+	write.put(out, transmute([]u8)s)
+}
+
+@(private)
+emit_misc :: #force_inline proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: int, pretty, lead: bool, $FACTS: bool) {
+	when FACTS {
+		if len(facts) != 0 {
+			put_misc(s, facts, kinds, level, pretty, lead)
+		}
 	}
-	write.put_text(&w.out, string(span))
 }
 
+// Writes `</name>` in a single `room` reservation when `len(name) + 3 <= write.ROOM_MAX`.
 @(private)
-put_close :: #force_inline proc(out: ^write.Out, name: []u8) {
+put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: tape.Node_Index, cell := false) #no_bounds_check {
+	name: string
+	if cell {
+		name, _ = write.text_of_token(w, w.cell)
+	} else {
+		name, _ = write.text_of(w, name_node)
+	}
 	n := len(name)
-	if n + 3 > write.ROOM_MAX {
-		write.put_text(out, "</")
-		write.put_text(out, string(name))
-		write.put_byte(out, '>')
+	if n + 3 <= write.ROOM_MAX {
+		p := write.room(out, n + 3)
+		p[0], p[1] = '<', '/'
+		intrinsics.mem_copy_non_overlapping(p[2:], raw_data(name), n)
+		p[2 + n] = '>'
+		out.cursor += n + 3
 		return
 	}
-	p := write.room(out, n + 3)
-	p[0], p[1] = '<', '/'
-	intrinsics.mem_copy_non_overlapping(p[2:], raw_data(name), n)
-	p[2 + n] = '>'
-	out.cursor += n + 3
+	put_str(out, "</")
+	put_str(out, name)
+	write.put_byte(out, '>')
 }
 
-// Writes `s` as character data, `among` an element's children or not. An empty text is `.Unwritable`, since it reads
-// back as null. A text among children that is only white space is written as references, since a reader drops such a
-// run.
+// Writes the facts among `facts` of the kinds `kinds`, each on a line at `level` when `pretty`: a comment as XML spells
+// it and an instruction or declaration as it was written. A comment that follows a sibling in compact text would read
+// as the inline comment of that sibling, so `lead` puts it on a line of its own.
 @(private)
-put_text :: proc(out: ^write.Out, s: string, among, ascii: bool) -> core.Typed_Error_Kind {
-	if len(s) == 0 {
-		return .Unwritable
-	}
-	if among && only_whitespace(s) {
-		for c in transmute([]u8)s {
-			put_reference(out, rune(c))
+put_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: int, pretty, lead: bool) {
+	for f in facts {
+		if f.kind not_in kinds {
+			continue
 		}
-		return .None
+		verbatim := f.kind not_in tape.COMMENTS
+		if verbatim && !s.xml {
+			continue
+		}
+		body: []u8
+		if !verbatim {
+			body, _ = write.comment_body(s.doc, f)
+			if !comment_holds(body) {
+				s.w.dropped += {f.kind}
+				continue
+			}
+		}
+		begin(s, level, pretty, true)
+		if lead && !pretty {
+			write.put_byte(s.out, '\n')
+		}
+		if verbatim {
+			write.put(s.out, tape.span_bytes(s.doc, f.lo, f.n))
+		} else {
+			put_str(s.out, "<!--")
+			write.put(s.out, body)
+			put_str(s.out, "-->")
+		}
 	}
-	return put_escaped(out, s, false, ascii)
 }
 
-// Writes `s` as character data, or as an attribute value between double quotes when `attribute`. Every byte a reader
-// would read otherwise is written as a reference, and with `ascii` so is every rune past U+007F.
+// Whether `body` can stand in an XML comment: valid UTF-8, no U+FFFE/U+FFFF noncharacter, no `--`, no trailing `-`,
+// and no control character but tab and the line ends.
 @(private)
-put_escaped :: proc(out: ^write.Out, s: string, attribute, ascii: bool) -> core.Typed_Error_Kind {
-	run := 0
-	for i := plain_run(s); i < len(s); i += plain_run(s[i:]) {
-		c := s[i]
-		write.put_text(out, s[run:i])
-		r, size := rune(c), 1
+comment_holds :: proc "contextless" (body: []u8) -> bool #no_bounds_check {
+	prev := u8(0)
+	p := raw_data(body)
+	end := intrinsics.ptr_offset(p, len(body))
+	for i := 0; i < len(body); {
+		c := body[i]
 		if c >= 0x80 {
-			r, size = utf8.decode_rune_in_string(s[i:])
-			if r == utf8.RUNE_ERROR && size <= 1 {
-				return .Invalid_Utf8
+			q, kind := spell.utf8_char(p[i:], end)
+			if kind != .None || c == 0xef && non_char(p[i:], end) {
+				return false
 			}
-			if r == 0xfffe || r == 0xffff {
-				return .Unwritable
+			prev = 0
+			i = intrinsics.ptr_sub(q, p)
+			continue
+		}
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == '-' && prev == '-' {
+			return false
+		}
+		prev = c
+		i += 1
+	}
+	return prev != '-'
+}
+
+// Whether `facts` hold a comment or instruction that ends its element.
+@(private)
+has_foot :: proc "contextless" (facts: []tape.Fact) -> bool {
+	for f in facts {
+		if f.kind == .Comment_Foot || f.kind == .Instruction_Foot {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY: bool) {
+	w, out, doc := s.w, s.out, s.doc
+	for w.err == nil {
+		step := write.tree_next(w, FACTS, TABLES)
+		if step.kind == .Done {
+			when PRETTY {
+				if s.wrote && w.err == nil {
+					write.put_byte(out, '\n')
+				}
+			}
+			return
+		}
+		if step.kind == .Close {
+			s.stack_n -= 1
+			top := s.stack[s.stack_n]
+			if top.root {
+				if s.has_misc {
+					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, PRETTY, true, FACTS)
+				}
+				continue
+			}
+			if top.array {
+				continue
+			}
+			feet := (s.has_misc && has_foot(step.facts)) when FACTS else false
+			if s.open && !feet {
+				put_str(out, "/>")
+				s.open = false
+			} else {
+				if s.has_misc {
+					emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, top.pretty, false, FACTS)
+				}
+				begin(s, top.level, top.pretty, PRETTY)
+				put_close_tag(out, w, top.name)
+			}
+			if s.has_misc {
+				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+			}
+			continue
+		}
+		parent := s.stack[s.stack_n - 1] if s.stack_n > 0 else Open_Frame{}
+		name_node := step.key if step.key != tape.NO_NODE else parent.name
+		is_array := step.kind == .Open && w.nodes[step.node].kind == .Array
+		if s.stack_n == 0 {
+			emit_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, PRETTY, false, FACTS)
+			_ = push_open(s, Open_Frame{root = true, pretty = PRETTY, level = -1})
+			continue
+		}
+		if is_array {
+			if parent.array || parent.root || tape.child_count(doc, step.node, w.nodes[step.node]) <= 0 {
+				fail(w, step.node)
+				return
+			}
+			_ = push_open(s, Open_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level})
+			continue
+		}
+		is_cell := step.cell when TABLES else false
+		name: string
+		ok: bool
+		if is_cell {
+			name, ok = write.step_key_text(w, step, parent.name)
+		} else {
+			name, ok = write.text_of(w, name_node)
+		}
+		if !ok {
+			return
+		}
+		fail_node := step.node if is_cell else name_node
+		level := parent.level + 1
+		if s.has_misc {
+			emit_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty, !step.first && !parent.text, FACTS)
+		}
+		if name == TEXT_KEY {
+			if parent.root {
+				fail(w, fail_node)
+				return
+			}
+			begin(s, 0, false, false)
+			if step.kind == .Open || !put_text(s, step.node) {
+				fail(w, step.node)
+				return
+			}
+			continue
+		}
+		if !s.xml && !is_name(name) {
+			fail(w, fail_node)
+			return
+		}
+		begin(s, level, parent.pretty, PRETTY)
+		if step.kind == .Scalar && len(step.facts) == 0 && !write.in_scratch(w, name) && put_leaf(s, name, step.node) {
+			continue
+		}
+		if step.kind == .Scalar {
+			feet := (s.has_misc && has_foot(step.facts)) when FACTS else false
+			null := w.nodes[step.node].kind == .Null
+			if null && !feet {
+				when FACTS {
+					if s.xml && len(step.facts) > 0 {
+						put_open_and_attrs(s, name, step.facts, true)
+					} else {
+						put_empty_tag(out, name)
+					}
+				} else {
+					put_empty_tag(out, name)
+				}
+				s.wrote = true
+				if s.has_misc {
+					emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+				}
+				continue
+			}
+			when FACTS {
+				if s.xml && len(step.facts) > 0 {
+					put_open_and_attrs(s, name, step.facts, false)
+				} else {
+					write.put_byte(out, '<')
+					put_str(out, name)
+				}
+			} else {
+				write.put_byte(out, '<')
+				put_str(out, name)
+			}
+			write.put_byte(out, '>')
+			if !null && !put_text(s, step.node) {
+				fail(w, step.node)
+				return
+			}
+			if s.has_misc {
+				emit_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false, FACTS)
+			}
+			put_close_tag(out, w, name_node, is_cell)
+			if s.has_misc {
+				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
+			}
+			continue
+		}
+		when FACTS {
+			if s.xml && len(step.facts) > 0 {
+				put_open_and_attrs(s, name, step.facts, false)
+			} else {
+				write.put_byte(out, '<')
+				put_str(out, name)
+			}
+		} else {
+			write.put_byte(out, '<')
+			put_str(out, name)
+		}
+		text := false
+		when PRETTY || FACTS {
+			if parent.pretty || FACTS {
+				text = write.holds_text(w, step.node, s.xml)
+				if w.err != nil {
+					return
+				}
 			}
 		}
-		switch {
-		case c == '&':
-			write.put_text(out, "&amp;")
-		case c == '<':
-			write.put_text(out, "&lt;")
-		case c == '>':
-			write.put_text(out, "&gt;")
-		case c == '"' && attribute:
-			write.put_text(out, "&quot;")
-		case c == '\r' || attribute && (c == '\t' || c == '\n'):
-			put_reference(out, r)
-		case c < 0x20 && c != '\t' && c != '\n':
-			return .Unwritable
-		case c >= 0x80 && ascii:
-			put_reference(out, r)
+		if !push_open(s, Open_Frame{name = name_node, level = level, pretty = parent.pretty && !text, text = text}) {
+			return
+		}
+		s.open = true
+	}
+}
+
+// Writes `<name/>` in one room reservation when it fits.
+@(private = "file")
+put_empty_tag :: #force_inline proc(out: ^write.Out, name: string) #no_bounds_check {
+	n := len(name)
+	if n + 3 <= write.ROOM_MAX {
+		p := write.room(out, n + 3)
+		p[0] = '<'
+		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(name), n)
+		p[1 + n], p[2 + n] = '/', '>'
+		out.cursor += n + 3
+		return
+	}
+	write.put_byte(out, '<')
+	put_str(out, name)
+	put_str(out, "/>")
+}
+
+// Extracts `(name, value, quote)` for an XML `.Attribute` fact, avoiding `tape.attribute` and `index_byte` scans on
+// direct `name="value"` source spans.
+@(private = "file")
+attr_write_parts :: #force_inline proc "contextless" (doc: ^tape.Document, src: []u8, f: tape.Fact, raw_src: bool) -> (aname, avalue: []u8, quote: u8) #no_bounds_check {
+	quote = '"'
+	if raw_src {
+		span := src[f.lo:][:f.n]
+		sp := int(f.spelling)
+		if sp + 3 <= len(span) && span[sp] == '=' {
+			q := span[sp + 1]
+			if (q == '"' || q == '\'') && span[len(span) - 1] == q {
+				aname, avalue = span[:sp], span[sp + 2 : len(span) - 1]
+				if q == '\'' && kernel.index_byte(avalue, '"') >= 0 {
+					quote = '\''
+				}
+				return
+			}
+		}
+	}
+	name_tok, val_tok := tape.attribute(doc, f)
+	aname = tape.span_bytes(doc, name_tok.lo, name_tok.n)
+	avalue = tape.span_bytes(doc, val_tok.lo, val_tok.n)
+	if kernel.index_byte(avalue, '"') >= 0 {
+		quote = '\''
+	}
+	return
+}
+
+// Writes `<name` followed by every `.Attribute` fact in `facts` as ` attr="val"`, and `/>` when `self_close` is true,
+// batching output directly into `out.buf` to minimize per-attribute room checks and byte calls.
+@(private)
+put_open_and_attrs :: proc(s: ^Writing, name: string, facts: []tape.Fact, self_close: bool) #no_bounds_check {
+	out, doc := s.out, s.doc
+	raw_src, src := s.raw_xml, doc.src
+	if len(name) + 1 <= write.ROOM_MAX {
+		p := write.room(out, len(name) + 1)
+		p[0] = '<'
+		intrinsics.mem_copy_non_overlapping(p[1:], raw_data(name), len(name))
+		out.cursor += len(name) + 1
+	} else {
+		write.put_byte(out, '<')
+		put_str(out, name)
+	}
+	cur, cap_n, buf := out.cursor, out.size, out.buf
+	for f in facts {
+		if f.kind != .Attribute {
+			continue
+		}
+		aname, avalue, quote := attr_write_parts(doc, src, f, raw_src)
+		need := 4 + len(aname) + len(avalue)
+		if cur + need > cap_n {
+			out.cursor = cur
+			if need <= write.ROOM_MAX {
+				_ = write.room(out, need)
+				cur, cap_n, buf = out.cursor, out.size, out.buf
+			} else {
+				write.put_byte(out, ' ')
+				write.put(out, aname)
+				write.put_byte(out, '=')
+				write.put_byte(out, quote)
+				write.put(out, avalue)
+				write.put_byte(out, quote)
+				cur, cap_n, buf = out.cursor, out.size, out.buf
+				continue
+			}
+		}
+		dst := buf[cur:]
+		dst[0] = ' '
+		intrinsics.mem_copy_non_overlapping(dst[1:], raw_data(aname), len(aname))
+		off := 1 + len(aname)
+		dst[off], dst[off + 1] = '=', quote
+		intrinsics.mem_copy_non_overlapping(dst[off + 2:], raw_data(avalue), len(avalue))
+		dst[off + 2 + len(avalue)] = quote
+		cur += need
+	}
+	if self_close {
+		if cur + 2 <= cap_n {
+			buf[cur], buf[cur + 1] = '/', '>'
+			out.cursor = cur + 2
+			return
+		}
+		out.cursor = cur
+		put_str(out, "/>")
+		return
+	}
+	out.cursor = cur
+}
+
+@(private = "file", cold)
+put_xml_hex_ref :: #force_no_inline proc(out: ^write.Out, r: rune) #no_bounds_check {
+	buf: [12]u8 = ---
+	v := u32(r)
+	n := 0
+	for {
+		d := u8(v & 0xF)
+		buf[11 - n] = '0' + d if d < 10 else 'a' + (d - 10)
+		n += 1
+		v >>= 4
+		if v == 0 {
+			break
+		}
+	}
+	buf[11 - n] = 'x'; n += 1
+	buf[11 - n] = '#'; n += 1
+	buf[11 - n] = '&'; n += 1
+	p := write.room(out, n + 1)
+	if p != nil {
+		intrinsics.mem_copy_non_overlapping(p, &buf[12 - n], n)
+		p[n] = ';'
+		out.cursor += n + 1
+	}
+}
+
+@(private = "file", cold)
+put_xml_escaped :: #force_no_inline proc(out: ^write.Out, text: string, attr: bool, quote: u8, ascii: bool) -> bool {
+	b := transmute([]u8)text
+	run := 0
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c >= 0x80 {
+			r, size := utf8.decode_rune_in_string(text[i:])
+			if (r == utf8.RUNE_ERROR && size <= 1) || r == 0xFFFE || r == 0xFFFF {
+				return false
+			}
+			if ascii {
+				if i > run {
+					write.put(out, b[run:i])
+				}
+				put_xml_hex_ref(out, r)
+				i += size
+				run = i
+				continue
+			}
+			i += size
+			continue
+		}
+		ref: string
+		switch c {
+		case '&':
+			ref = "&amp;"
+		case '<':
+			ref = "&lt;"
+		case '>':
+			ref = "&gt;"
+		case '\r':
+			ref = "&#13;"
+		case '\t':
+			if attr {
+				ref = "&#9;"
+			} else {
+				i += 1
+				continue
+			}
+		case '\n':
+			if attr {
+				ref = "&#10;"
+			} else {
+				i += 1
+				continue
+			}
+		case '"':
+			if attr && quote == '"' {
+				ref = "&quot;"
+			} else {
+				i += 1
+				continue
+			}
+		case '\'':
+			if attr && quote == '\'' {
+				ref = "&apos;"
+			} else {
+				i += 1
+				continue
+			}
 		case:
-			write.put_text(out, s[i:i + size])
+			if c < 0x20 {
+				return false
+			}
+			i += 1
+			continue
 		}
-		i += size
+		if i > run {
+			write.put(out, b[run:i])
+		}
+		write.put(out, transmute([]u8)ref)
+		i += 1
 		run = i
 	}
-	write.put_text(out, s[run:])
-	return .None
+	if run < len(b) {
+		write.put(out, b[run:])
+	}
+	return true
 }
 
-// The length of the run at the start of `s` that `put_escaped` copies as it stands: the bytes from 0x20 to 0x7F but `&`,
-// `<`, `>` and `"`. It reads 16 bytes at a time.
-@(private)
-plain_run :: #force_inline proc "contextless" (s: string) -> int #no_bounds_check {
-	stops :: #force_inline proc "contextless" (v: #simd[16]u8) -> #simd[16]u8 {
-		return kernel.control_or_high16(v, false) | simd.lanes_eq(v, '&') | simd.lanes_eq(v, '<') | simd.lanes_eq(v, '>') | simd.lanes_eq(v, '"')
+@(private = "file")
+decode_attr_token :: proc(doc: ^tape.Document, tok: tape.Token, dst: []u8) -> (string, bool) {
+	if !tape.text_decodes(tok) && .Held not_in doc.flags {
+		return string(doc.src[tok.lo:][:tok.n]), true
 	}
-	src, n := raw_data(s), len(s)
+	return tape.node_text(doc, tok, dst)
+}
+
+@(private = "file", cold)
+write_steps_escaped :: #force_no_inline proc(s: ^Writing, facts, tables, pretty, ascii: bool) {
+	w, out, doc := s.w, s.out, s.doc
+	attr_buf: [dynamic]u8
+	attr_buf.allocator = w.allocator
+	defer delete(attr_buf)
+	for w.err == nil {
+		step: write.Step
+		if facts {
+			step = write.tree_next(w, true, true) if tables else write.tree_next(w, true, false)
+		} else {
+			step = write.tree_next(w, false, true) if tables else write.tree_next(w, false, false)
+		}
+		if step.kind == .Done {
+			if pretty && s.wrote && w.err == nil {
+				write.put_byte(out, '\n')
+			}
+			return
+		}
+		if step.kind == .Close {
+			s.stack_n -= 1
+			top := s.stack[s.stack_n]
+			if top.root {
+				if facts && s.has_misc && len(step.facts) != 0 {
+					put_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, pretty, true)
+				}
+				continue
+			}
+			if top.array {
+				continue
+			}
+			feet := facts && s.has_misc && has_foot(step.facts)
+			if s.open && !feet {
+				put_str(out, "/>")
+				s.open = false
+			} else {
+				if facts && s.has_misc && len(step.facts) != 0 {
+					put_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, top.level + 1, top.pretty, false)
+				}
+				begin(s, top.level, top.pretty, true)
+				put_close_tag(out, w, top.name)
+			}
+			if facts && s.has_misc && len(step.facts) != 0 {
+				put_misc(s, step.facts, {.Comment_Inline}, 0, false, false)
+			}
+			continue
+		}
+		parent := s.stack[s.stack_n - 1] if s.stack_n > 0 else Open_Frame{}
+		name_node := step.key if step.key != tape.NO_NODE else parent.name
+		is_array := step.kind == .Open && w.nodes[step.node].kind == .Array
+		if s.stack_n == 0 {
+			if facts && len(step.facts) != 0 {
+				put_misc(s, step.facts, {.Comment, .Instruction, .Directive, .Doctype}, 0, pretty, false)
+			}
+			_ = push_open(s, Open_Frame{root = true, pretty = pretty, level = -1})
+			continue
+		}
+		if is_array {
+			if parent.array || parent.root || tape.child_count(doc, step.node, w.nodes[step.node]) <= 0 {
+				fail(w, step.node)
+				return
+			}
+			_ = push_open(s, Open_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level})
+			continue
+		}
+		is_cell := tables && step.cell
+		name: string
+		ok: bool
+		if is_cell {
+			name, ok = write.step_key_text(w, step, parent.name)
+		} else {
+			name, ok = write.text_of(w, name_node)
+		}
+		if !ok {
+			return
+		}
+		fail_node := step.node if is_cell else name_node
+		level := parent.level + 1
+		if facts && s.has_misc && len(step.facts) != 0 {
+			put_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty, !step.first && !parent.text)
+		}
+		if name == TEXT_KEY {
+			if parent.root {
+				fail(w, fail_node)
+				return
+			}
+			begin(s, 0, false, false)
+			if step.kind == .Open || !put_text_escaped(s, step.node, ascii) {
+				fail(w, step.node)
+				return
+			}
+			continue
+		}
+		if !s.xml && !is_name(name) {
+			fail(w, fail_node)
+			return
+		}
+		begin(s, level, parent.pretty, true)
+		if step.kind == .Scalar {
+			feet := facts && s.has_misc && has_foot(step.facts)
+			null := w.nodes[step.node].kind == .Null
+			if null && !feet {
+				if facts && len(step.facts) > 0 {
+					if !put_open_and_attrs_escaped(s, &attr_buf, name, step.facts, true, ascii) {
+						fail(w, step.node)
+						return
+					}
+				} else {
+					put_empty_tag(out, name)
+				}
+				s.wrote = true
+				if facts && s.has_misc && len(step.facts) != 0 {
+					put_misc(s, step.facts, {.Comment_Inline}, 0, false, false)
+				}
+				continue
+			}
+			if facts && len(step.facts) > 0 {
+				if !put_open_and_attrs_escaped(s, &attr_buf, name, step.facts, false, ascii) {
+					fail(w, step.node)
+					return
+				}
+			} else {
+				write.put_byte(out, '<')
+				put_str(out, name)
+			}
+			write.put_byte(out, '>')
+			if !null && !put_text_escaped(s, step.node, ascii) {
+				fail(w, step.node)
+				return
+			}
+			if facts && s.has_misc && len(step.facts) != 0 {
+				put_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false)
+			}
+			put_close_tag(out, w, name_node, is_cell)
+			if facts && s.has_misc && len(step.facts) != 0 {
+				put_misc(s, step.facts, {.Comment_Inline}, 0, false, false)
+			}
+			continue
+		}
+		if facts && len(step.facts) > 0 {
+			if !put_open_and_attrs_escaped(s, &attr_buf, name, step.facts, false, ascii) {
+				fail(w, step.node)
+				return
+			}
+		} else {
+			write.put_byte(out, '<')
+			put_str(out, name)
+		}
+		text := false
+		if parent.pretty || facts {
+			text = write.holds_text(w, step.node, s.xml)
+			if w.err != nil {
+				return
+			}
+		}
+		if !push_open(s, Open_Frame{name = name_node, level = level, pretty = parent.pretty && !text, text = text}) {
+			return
+		}
+		s.open = true
+	}
+}
+
+@(private = "file", cold)
+put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, self_close, ascii: bool) -> bool {
+	out, doc := s.out, s.doc
+	write.put_byte(out, '<')
+	put_str(out, name)
+	for f in facts {
+		if f.kind != .Attribute {
+			continue
+		}
+		kt, vt := tape.attribute(doc, f)
+		nroom := max(tape.text_room(doc, kt), int(kt.n))
+		vroom := max(tape.text_room(doc, vt), int(vt.n))
+		if len(attr_buf^) < nroom + vroom {
+			if aerr := resize(attr_buf, max(nroom + vroom, 256)); aerr != nil {
+				s.w.err = aerr
+				return false
+			}
+		}
+		aname, nok := decode_attr_token(doc, kt, attr_buf[:nroom])
+		aval, vok := decode_attr_token(doc, vt, attr_buf[nroom:])
+		if !nok || !vok {
+			return false
+		}
+		if !s.xml && !is_name(aname) {
+			return false
+		}
+		write.put_byte(out, ' ')
+		put_str(out, aname)
+		put_str(out, `="`)
+		if !put_xml_escaped(out, aval, true, '"', ascii) {
+			return false
+		}
+		write.put_byte(out, '"')
+	}
+	if self_close {
+		put_str(out, "/>")
+	}
+	return true
+}
+
+@(private = "file", cold)
+put_text_escaped :: #force_no_inline proc(s: ^Writing, at: tape.Node_Index, ascii: bool) -> bool {
+	out, w := s.out, s.w
+	s.wrote = true
+	buf: [write.NUMBER_ROOM]u8 = ---
+	if w.nodes[at].kind == .Bytes {
+		encoded, ok := write.bytes_base64(w, at)
+		if !ok {
+			return false
+		}
+		write.put(out, transmute([]u8)encoded)
+		return true
+	}
+	text, ok := scalar_text(w, at, &buf)
+	if !ok {
+		return false
+	}
+	return put_xml_escaped(out, text, false, 0, ascii)
+}
+
+// The text of the scalar at `at` as the walk reads it, in `buf` or the walk's scratch. False for a scalar that is not
+// written as text of its own, and with `w.err` set when memory is refused.
+@(private)
+scalar_text :: #force_inline proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER_ROOM]u8) -> (s: string, ok: bool) {
+	#partial switch w.nodes[at].kind {
+	case .True:
+		return "true", true
+	case .False:
+		return "false", true
+	case .Number:
+		return write.number_text(w, at, buf)
+	case .String, .Plain:
+		return write.text_of(w, at)
+	}
+	return "", false
+}
+
+// Whether node `at` is an XML text node whose source bytes already passed XML validation with no decoding needed, so
+// they hold no `<`, `&`, CR, control byte, `]]>` or U+FFFE/U+FFFF noncharacter and can be copied verbatim.
+@(private)
+is_raw_xml_text :: #force_inline proc "contextless" (s: ^Writing, node: tape.Node) -> bool {
+	return s.raw_xml && node.kind == .String && node.spelling & tape.SPELLING_DECODE == 0
+}
+
+// Writes the element `<name>text</name>` whole when the scalar at `at` has a text with nothing to escape that fits one
+// room of the output, with one copy per part. Returns false, having written nothing, for any other.
+// Invariant: `total + 16 <= write.ROOM_MAX` guarantees `p` has room for `total` bytes.
+@(private)
+put_leaf :: #force_inline proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool #no_bounds_check {
+	buf: [write.NUMBER_ROOM]u8 = ---
+	text, ok := scalar_text(s.w, at, &buf)
+	n := len(name)
+	total := 2 * n + len(text) + 5
+	raw := is_raw_xml_text(s, s.w.nodes[at])
+	if !ok || total + 16 > write.ROOM_MAX {
+		return false
+	}
+	p := write.room(s.out, total + 16)
+	p[0] = '<'
+	intrinsics.mem_copy_non_overlapping(p[1:], raw_data(name), n)
+	p[1 + n] = '>'
+	if raw {
+		intrinsics.mem_copy_non_overlapping(p[2 + n:], raw_data(text), len(text))
+	} else if !xml_copy_clean(p[2 + n:], transmute([]u8)text) {
+		return false
+	}
+	q := p[2 + n + len(text):]
+	q[0], q[1] = '<', '/'
+	intrinsics.mem_copy_non_overlapping(q[2:], raw_data(name), n)
+	q[2 + n] = '>'
+	s.out.cursor += total
+	s.wrote = true
+	return true
+}
+
+// Writes the text of the scalar at `at`, `&`, `<`, `>` and a carriage return as references. False for a number with no
+// text, a control character or U+FFFE/U+FFFF noncharacter that XML forbids, or with `w.err` set when memory is refused.
+@(private)
+put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
+	out, w := s.out, s.w
+	s.wrote = true
+	buf: [write.NUMBER_ROOM]u8 = ---
+	node := w.nodes[at]
+	if node.kind == .Bytes {
+		encoded, ok := write.bytes_base64(w, at)
+		if !ok {
+			return false
+		}
+		write.put(out, transmute([]u8)encoded)
+		return true
+	}
+	text, ok := scalar_text(w, at, &buf)
+	if !ok {
+		return false
+	}
+	if is_raw_xml_text(s, node) {
+		write.put(out, transmute([]u8)text)
+		return true
+	}
+	b := transmute([]u8)text
+	for len(b) > 0 {
+		clean := xml_clean_prefix(b)
+		write.put(out, b[:clean])
+		if clean == len(b) {
+			break
+		}
+		c := b[clean]
+		if c == 0xef {
+			if non_char(raw_data(b[clean:]), intrinsics.ptr_offset(raw_data(b), len(b))) {
+				return false
+			}
+			write.put_byte(out, c)
+			b = b[clean + 1:]
+			continue
+		}
+		ref: string
+		switch c {
+		case '&': ref = "&amp;"
+		case '<': ref = "&lt;"
+		case '>': ref = "&gt;"
+		case '\r': ref = "&#13;"
+		case:
+			return false
+		}
+		write.put(out, transmute([]u8)ref)
+		b = b[clean + 1:]
+	}
+	return true
+}
+
+// XML text escape table: `&`, `<`, `>`, `0xEF` (U+FFFE/U+FFFF lead), and control bytes other than `\t` and `\n`.
+@(private = "file", rodata)
+XML_ESCAPED := [256]bool{0 ..< 9 = true, 11 ..< 32 = true, '&' = true, '<' = true, '>' = true, 0xEF = true}
+
+// Conservative 8-byte SWAR check for XML-escaped bytes (also flags `\t`/`\n`, refined by scalar tail).
+@(private = "file")
+xml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
+	ONES :: u64(0x0101010101010101)
+	HIGH :: u64(0x8080808080808080)
+	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
+		return (x - ONES) & ~x & HIGH
+	}
+	small := (x - 0x20 * ONES) & ~x & HIGH
+	return small | has_zero(x ~ '&' * ONES) | has_zero(x ~ '<' * ONES) | has_zero(x ~ '>' * ONES) | has_zero(x ~ 0xEF * ONES) != 0
+}
+
+when !kernel.NO_SIMD {
+	@(private = "file")
+	Xml_Lanes16 :: #simd[16]u8
+
+	@(private = "file")
+	xml_hits :: #force_inline proc "contextless" (v: Xml_Lanes16) -> bool {
+		control := simd.lanes_lt(v, Xml_Lanes16(0x20))
+		plain := simd.lanes_eq(v, Xml_Lanes16('\t')) | simd.lanes_eq(v, Xml_Lanes16('\n'))
+		return kernel.any_lane16(simd.bit_and_not(control, plain) | simd.lanes_eq(v, Xml_Lanes16('&')) | simd.lanes_eq(v, Xml_Lanes16('<')) | simd.lanes_eq(v, Xml_Lanes16('>')) | simd.lanes_eq(v, Xml_Lanes16(0xEF)))
+	}
+}
+
+// Longest prefix of `b` with no byte in `XML_ESCAPED`. Invariant: all loads stay within `b[0 ..< len(b)]`.
+@(private = "file", require_results)
+xml_clean_prefix :: proc "contextless" (b: []u8) -> int #no_bounds_check {
+	p := raw_data(b)
 	i := 0
-	for ; i + 16 <= n; i += 16 {
-		if m := stops(kernel.load16(src[i:])); kernel.any_lane16(m) {
-			return i + int(kernel.first_lane16(m))
+	when !kernel.NO_SIMD {
+		for ; i + 16 <= len(b); i += 16 {
+			if xml_hits(kernel.load16(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) {
+			if len(b) >= 16 {
+				if i + 16 > len(b) && !xml_hits(kernel.load16(p[len(b) - 16:])) {
+					return len(b)
+				}
+			} else if len(b) >= 8 {
+				if !xml_word_hits(kernel.load8(p)) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
+					return len(b)
+				}
+			}
+		}
+	} else {
+		for ; i + 8 <= len(b); i += 8 {
+			if xml_word_hits(kernel.load8(p[i:])) {
+				break
+			}
+		}
+		if i < len(b) && len(b) >= 8 && i + 8 > len(b) && !xml_word_hits(kernel.load8(p[len(b) - 8:])) {
+			return len(b)
 		}
 	}
-	if i == n {
-		return n
-	}
-	if v, live, ok := kernel.head16(src[i:], n - i); ok {
-		return min(n, i + int(kernel.first_lane16(stops(v) & live)))
-	}
-	for i < n && src[i] >= 0x20 && src[i] < 0x80 && src[i] != '&' && src[i] != '<' && src[i] != '>' && src[i] != '"' {
-		i += 1
+	for ; i < len(b); i += 1 {
+		if XML_ESCAPED[p[i]] {
+			break
+		}
 	}
 	return i
 }
 
-@(private)
-put_reference :: proc(out: ^write.Out, r: rune) {
-	digits := 1
-	for v := u32(r) >> 4; v > 0; v >>= 4 {
-		digits += 1
-	}
-	write.put_hex(out, "&#x", u32(r), digits)
-	write.put_byte(out, ';')
-}
-
-// Writes a comment, an instruction, the doctype or the declaration. An XML document's own is written as it stands.
-// Another document's comment is written as an XML comment, unless its body holds `--` or ends in `-` with no space after
-// it, which no XML comment can. Then it is dropped, as is another document's instruction.
-@(private)
-put_fact :: proc(w: ^Writer, f: core.Fact) -> core.Typed_Error_Kind {
-	if w.own {
-		w.kept += int(f.role != .Directive)
-		write.put_text(&w.out, string(w.doc.src[f.lo:][:f.n]))
-		return .None
-	}
-	if f.role == .Instruction {
-		return .None
-	}
-	body, padded := string(w.doc.src[f.lo:][:f.n]), false
-	if f.kind == .Plain {
-		body, padded = core.comment_text(w.doc, f)
-	}
-	written := put_comment(&w.out, body, padded) or_return
-	w.kept += int(written)
-	return .None
-}
-
-// Writes comment `body`, set apart from its markers by a space when `padded`, unless it holds `--` or, unpadded, ends in
-// `-`, which no XML comment can.
-@(private)
-put_comment :: proc(out: ^write.Out, body: string, padded: bool) -> (written: bool, kind: core.Typed_Error_Kind) {
-	for i in 0 ..< len(body) {
-		if body[i] == '-' && (i + 1 == len(body) && !padded || i + 1 < len(body) && body[i + 1] == '-') {
-			return false, .None
+// Copies `b` into `dst[0 ..< len(b)]` and returns whether it holds no byte in `XML_ESCAPED`. Invariant: `dst` fits `len(b)`.
+@(private = "file", require_results)
+xml_copy_clean :: proc "contextless" (dst: [^]u8, b: []u8) -> bool #no_bounds_check {
+	p := raw_data(b)
+	n := len(b)
+	when !kernel.NO_SIMD {
+		if n >= 16 {
+			i := 0
+			for ; i + 16 <= n; i += 16 {
+				v := kernel.load16(p[i:])
+				kernel.store16(dst[i:], v)
+				if xml_hits(v) {
+					return false
+				}
+			}
+			if i < n {
+				v := kernel.load16(p[n - 16:])
+				kernel.store16(dst[n - 16:], v)
+				if xml_hits(v) {
+					return false
+				}
+			}
+			return true
 		}
+		if n >= 8 {
+			a, z := kernel.load8(p), kernel.load8(p[n - 8:])
+			intrinsics.unaligned_store((^u64le)(dst), u64le(a))
+			intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(z))
+			if !xml_word_hits(a) && !xml_word_hits(z) {
+				return true
+			}
+		}
+		for i in 0 ..< n {
+			if XML_ESCAPED[p[i]] {
+				return false
+			}
+			dst[i] = p[i]
+		}
+		return true
+	} else {
+		i := 0
+		if n >= 8 {
+			hit := false
+			for ; i + 8 <= n; i += 8 {
+				w := kernel.load8(p[i:])
+				intrinsics.unaligned_store((^u64le)(dst[i:]), u64le(w))
+				if xml_word_hits(w) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				if i == n {
+					return true
+				}
+				w := kernel.load8(p[n - 8:])
+				intrinsics.unaligned_store((^u64le)(dst[n - 8:]), u64le(w))
+				if !xml_word_hits(w) {
+					return true
+				}
+			}
+		}
+		for ; i < n; i += 1 {
+			if XML_ESCAPED[p[i]] {
+				return false
+			}
+			dst[i] = p[i]
+		}
+		return true
 	}
-	write.put_text(out, "<!-- " if padded else "<!--")
-	put_escaped_comment(out, body) or_return
-	write.put_text(out, " -->" if padded else "-->")
-	return true, .None
 }
 
-// Writes the doctype `f` of another format's document as `<!DOCTYPE name>` when it names an XML name and no more, as
-// HTML's does. One with an external identifier, which HTML spells otherwise than XML, is dropped.
+// Whether `s` is an XML NCName that a non-XML key can spell (valid XML 1.0 Name with no colons/unbound prefixes).
 @(private)
-put_doctype :: proc(w: ^Writer, f: core.Fact) {
-	span := string(w.doc.src[f.lo:][:f.n])
-	if len(span) < len("<!DOCTYPE>") || !strings.equal_fold(span[:len("<!DOCTYPE")], "<!DOCTYPE") || span[len(span) - 1] != '>' {
-		return
-	}
-	name := strings.trim_space(span[len("<!DOCTYPE"):len(span) - 1])
-	if !is_name(transmute([]u8)name) {
-		return
-	}
-	write.put_text(&w.out, "<!DOCTYPE ")
-	write.put_text(&w.out, name)
-	write.put_text(&w.out, ">\n")
-	w.kept += 1
-}
-
-// Writes a comment's body. XML reads it with no references, so a byte XML 1.0 does not allow is `.Unwritable`.
-@(private)
-put_escaped_comment :: proc(out: ^write.Out, body: string) -> core.Typed_Error_Kind {
-	for i := 0; i < len(body); {
-		c := body[i]
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			return .Unwritable
-		}
-		if c < 0x80 {
-			i += 1
-			continue
-		}
-		r, size := utf8.decode_rune_in_string(body[i:])
-		if r == utf8.RUNE_ERROR && size <= 1 {
-			return .Invalid_Utf8
-		}
-		if r == 0xfffe || r == 0xffff {
-			return .Unwritable
-		}
-		i += size
-	}
-	write.put_text(out, body)
-	return .None
-}
-
-@(private)
-is_text :: #force_inline proc(w: ^Writer, key: core.Node_Index) -> bool {
-	return w.doc.nodes[key].spelling & core.SPELLING_SYNTHETIC == core.SPELLING_SYNTHETIC
-}
-
-// Whether `s` is an XML name with no colon, which a reader with namespaces takes with no declaration.
-@(private)
-is_name :: proc(s: []u8) -> bool {
+is_name :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 {
 		return false
 	}
 	p := raw_data(s)
-	q, fault, colon := name_end_colon(p, p[len(s):])
-	return fault == .None && !colon && q == p[len(s):]
-}
-
-// Splits `s`, an XML name with one colon between two names, into its prefix and local name.
-@(private)
-split_qname :: proc(s: string) -> (prefix, local: string, ok: bool) {
-	i := strings.index_byte(s, ':')
-	if i <= 0 || i == len(s) - 1 {
-		return
-	}
-	prefix, local = s[:i], s[i + 1:]
-	return prefix, local, is_name(transmute([]u8)prefix) && is_name(transmute([]u8)local)
-}
-
-// Whether `s` is an element's name with a prefix, which any prefix but `xmlns` may be.
-@(private)
-is_element_qname :: proc(s: string) -> bool {
-	prefix, _, ok := split_qname(s)
-	return ok && prefix != "xmlns"
-}
-
-@(private)
-UNBOUND_PREFIX :: "a name with a prefix, which no declaration of an enclosing element binds"
-
-@(private)
-BAD_BINDING :: "a namespace declaration that binds an empty name, the prefix xmlns, or xml or its name wrongly"
-
-@(private)
-XML_NAMESPACE :: "http://www.w3.org/XML/1998/namespace"
-
-@(private)
-only_whitespace :: proc(s: string) -> bool {
-	for c in transmute([]u8)s {
-		if !kernel.is_ws(c) {
-			return false
-		}
-	}
-	return true
-}
-
-@(private)
-indent :: #force_inline proc(w: ^Writer, laid: bool, depth: int) {
-	if laid {
-		write.put_line(&w.out, w.opts, depth)
-	}
+	end := intrinsics.ptr_offset(p, len(s))
+	q, fault, colon := name_end_colon(p, end)
+	return fault == .None && q == end && !colon
 }

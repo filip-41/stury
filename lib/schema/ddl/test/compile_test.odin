@@ -1,0 +1,304 @@
+// Tests of what a compiled table admits: SQL types, the compile options, `CHECK` expressions under SQL's three-valued
+// logic, tables as arrays of rows, and rows read by other formats.
+package ddl_test
+
+import "core:fmt"
+import "core:testing"
+import "stury:lib/core/tape"
+import "stury:lib/schema/check"
+import "stury:lib/schema/ddl"
+import "stury:lib/schema/rules"
+import "stury:test/mock"
+import "stury:test/util"
+
+@(private = "file")
+TYPES :: `
+CREATE TABLE records (
+	id UUID PRIMARY KEY,
+	tiny TINYINT NOT NULL,
+	utiny TINYINT UNSIGNED NOT NULL,
+	small SMALLINT NOT NULL,
+	whole INTEGER NOT NULL,
+	big BIGINT NOT NULL,
+	ratio DOUBLE PRECISION,
+	price DECIMAL(6, 2) NOT NULL,
+	active BOOLEAN NOT NULL DEFAULT TRUE,
+	country CHAR(2) NOT NULL,
+	nick VARCHAR(8),
+	created_date DATE NOT NULL,
+	alarm_time TIME,
+	updated_at TIMESTAMPTZ NOT NULL,
+	payload JSONB,
+	raw BYTEA,
+	role ENUM('admin', 'editor', 'viewer') NOT NULL,
+	opt_role ENUM('a', 'b'),
+	tags TEXT[]
+);
+`
+
+// A row of `TYPES` with every required column, `field` set to `value` when it is not empty.
+@(private = "file")
+types_row :: proc(field := "", value := "") -> string {
+	columns := [?][2]string{
+		{"id", `"550e8400-e29b-41d4-a716-446655440000"`},
+		{"tiny", "0"}, {"utiny", "0"}, {"small", "0"}, {"whole", "0"}, {"big", "0"}, {"price", "1.00"},
+		{"active", ""}, {"country", `"US"`}, {"nick", ""}, {"created_date", `"2026-11-26"`},
+		{"updated_at", `"2026-11-26T18:00:00Z"`}, {"role", `"admin"`}, {"extra", ""},
+	}
+	out := "{"
+	for &kv in columns {
+		if kv[0] == field { kv[1] = value }
+		if kv[1] == "" { continue }
+		out = fmt.tprintf(`%s%s"%s":%s`, out, "" if out == "{" else ",", kv[0], kv[1])
+	}
+	return fmt.tprintf("%s}", out)
+}
+
+@(test)
+test_sql_types_options_and_formats :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, TYPES)
+	defer destroy(c)
+
+	expect_row(t, c, `{
+		"id": "550e8400-e29b-41d4-a716-446655440000",
+		"tiny": -128, "utiny": 255, "small": 32767, "whole": 100000, "big": 9007199254740991,
+		"ratio": 3.14159, "price": 9999.99, "country": "US", "nick": "filip",
+		"created_date": "2026-11-26", "alarm_time": "08:30:00Z", "updated_at": "2026-11-26T18:00:00Z",
+		"payload": {"nested": [1, true, "x"]}, "raw": "aGVsbG8=", "role": "admin", "opt_role": null,
+		"tags": ["sql", "ddl"]
+	}`, true)
+	expect_row(t, c, types_row(), true)
+	expect_row(t, c, types_row("tiny", "128"), false)
+	expect_row(t, c, types_row("utiny", "-1"), false)
+	expect_row(t, c, types_row("small", "40000"), false)
+	expect_row(t, c, types_row("price", "10000.00"), false)
+	expect_row(t, c, types_row("price", "1.001"), false)
+	// `CHAR(2)` and `VARCHAR(8)` hold at most two and eight characters: a shorter `CHAR` value is padded.
+	expect_row(t, c, types_row("country", `"U"`), true)
+	expect_row(t, c, types_row("country", `"USA"`), false)
+	expect_row(t, c, types_row("nick", `"123456789"`), false)
+	// UUID, DATE and TIMESTAMPTZ assert their formats.
+	expect_row(t, c, types_row("id", `"not-a-uuid"`), false)
+	expect_row(t, c, types_row("created_date", `"2026-99-99"`), false)
+	expect_row(t, c, types_row("updated_at", `"not-a-timestamp"`), false)
+	// Columns are closed by default.
+	expect_row(t, c, types_row("extra", "1"), false)
+
+	open := must_compile(t, TYPES, {strict_columns = false, default_optional = false, assert_format = false})
+	defer destroy(open)
+	// `active` has a default, which no longer makes it optional.
+	expect_row(t, open, types_row(), false)
+	expect_row(t, open, types_row("active", "false"), true)
+	expect_row(t, open, types_row("extra", `123,"active":false`), true)
+	expect_row(t, open, types_row("id", `"not-a-uuid","active":false`), true)
+}
+
+@(private = "file")
+PRODUCTS :: `
+CREATE TABLE products (
+	sku VARCHAR(32) NOT NULL CHECK (LENGTH(sku) >= 3 AND LENGTH(sku) <= 16 AND sku <> '' AND sku LIKE 'PRD_%'),
+	name TEXT NOT NULL CHECK (name != '' AND CHAR_LENGTH(name) >= 2),
+	tier TEXT NOT NULL CHECK (tier IN ('free', 'pro', 'enterprise')),
+	region CHAR(2) NOT NULL CHECK (region = 'EU'),
+	rating INT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+	discount INT CHECK (discount > 0 AND 100 >= discount),
+	band INT CHECK (band < 0 OR band > 10),
+	code INT NOT NULL CHECK (NOT (code BETWEEN 10 AND 20) AND code <> 0),
+	opt_tag TEXT CHECK (opt_tag IN ('alpha', 'beta')),
+	kind TEXT NOT NULL,
+	url TEXT,
+	start_day INT NOT NULL,
+	end_day INT NOT NULL,
+	CHECK (kind = 'local' OR url IS NOT NULL),
+	CHECK (end_day >= start_day)
+);
+`
+
+@(private = "file")
+PRODUCT :: `"sku":"PRD_100","name":"Widget","tier":"pro","region":"EU","rating":3,"code":1,"kind":"local","start_day":1,"end_day":2`
+
+@(test)
+test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, PRODUCTS)
+	defer destroy(c)
+	// The cross-column `CHECK (end_day >= start_day)` is counted, not compiled.
+	testing.expect_value(t, c.meta.uncompiled_checks, 1)
+
+	// A `CHECK` that is unknown on a null column passes.
+	expect_row(t, c, `{"sku":"PRD_100","name":"Widget","tier":"pro","region":"EU","rating":5,"discount":null,"band":null,"code":25,"opt_tag":null,"kind":"local","start_day":1,"end_day":2}`, true)
+	expect_row(t, c, `{"sku":"PRD_99","name":"Gadget","tier":"free","region":"EU","rating":1,"discount":50,"band":-5,"code":5,"opt_tag":"alpha","kind":"remote","url":"https://example.com","start_day":1,"end_day":5}`, true)
+	expect_row(t, c, fmt.tprintf("{{%s}}", PRODUCT), true)
+
+	fails := [?]string{
+		`"sku":"ABC_100"`,
+		`"name":""`,
+		`"name":"A"`,
+		`"tier":"vip"`,
+		`"region":"US"`,
+		`"rating":6`,
+		`"discount":0`,
+		`"discount":101`,
+		`"band":5`,
+		`"code":15`,
+		`"code":0`,
+		`"kind":"remote"`,
+		`"kind":"remote","url":null`,
+	}
+	for f in fails {
+		expect_row(t, c, fmt.tprintf("{{%s,%s}}", PRODUCT, f), false)
+	}
+
+	strict := compile_error(t, PRODUCTS, {strict_checks = true})
+	testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
+	testing.expect_value(t, strict.table, "products")
+	ddl.error_destroy(&strict)
+}
+
+@(private = "file")
+EMPLOYEES :: `
+CREATE TABLE employees (
+	id INT PRIMARY KEY,
+	name VARCHAR(32) NOT NULL CHECK (name <> ''),
+	age SMALLINT NOT NULL CHECK (age >= 18 AND age <= 120),
+	active BOOLEAN NOT NULL
+);
+`
+
+@(test)
+test_rows_of_other_formats_and_tables_as_arrays :: proc(t: ^testing.T) {
+	util.deadline(t)
+	row := must_compile(t, EMPLOYEES)
+	defer destroy(row)
+	for f in ([?]^tape.Format{&mock.FMT, &mock.GROUP_FMT, &mock.BINARY_FMT, &mock.NAMES_FMT}) {
+		expect_row(t, row, `{"id":1,"name":"Ada","age":36,"active":true}`, true, f)
+		expect_row(t, row, `{"id":1,"name":"Ada","age":12,"active":true}`, false, f)
+		expect_row(t, row, `{"id":2,"name":"","age":45,"active":false}`, false, f)
+	}
+
+	// A table read as an array of rows, whose primary key makes the rows unique.
+	rows := must_compile(t, EMPLOYEES, {as_array = true})
+	defer destroy(rows)
+	expect_row(t, rows, `[{"id":1,"name":"Ada","age":36,"active":true},{"id":2,"name":"Bob","age":29,"active":false}]`, true)
+	expect_row(t, rows, `[{"id":1,"name":"Ada","age":36,"active":true},{"id":1,"name":"Ada","age":36,"active":true}]`, false)
+
+	doc, berr := mock.build_text(`[{"id":1,"name":"Ada","age":36,"active":true},{"id":2,"name":"Kid","age":15,"active":true}]`)
+	testing.expect(t, berr == nil)
+	defer tape.destroy(&doc)
+	res := check.check_document(&doc, &rows.plan)
+	defer check.result_destroy(&res)
+	testing.expect(t, !res.valid)
+	testing.expect_value(t, res.err.kind, rules.Error_Kind.Below_Minimum)
+}
+
+@(test)
+test_check_regressions :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// A partial `AND` under `NOT` keeps its unsupported conjunct instead of rejecting more.
+	{
+		c := must_compile(t, `
+		CREATE TABLE t (
+			a INT NOT NULL CHECK (NOT (a > 10 AND a + 1 < 20)),
+			b INT NOT NULL,
+			CHECK (NOT (a = 1 AND a < b))
+		);`)
+		defer destroy(c)
+		testing.expect_value(t, c.meta.uncompiled_checks, 2)
+		expect_row(t, c, `{"a": 50, "b": 100}`, true)
+		expect_row(t, c, `{"a": 1, "b": 0}`, true)
+	}
+
+	// Nullable columns: `FALSE OR UNKNOWN` is unknown and passes, `y IS NOT NULL AND y IN (1, 2)` keeps no null in
+	// the enum.
+	{
+		c := must_compile(t, `
+		CREATE TABLE three_vl (
+			a INT NOT NULL,
+			b INT,
+			x INT CHECK (x IS NOT NULL OR x > 0),
+			y INT CHECK (y IS NOT NULL AND y IN (1, 2)),
+			CHECK (a = 1 OR b > 0)
+		);`)
+		defer destroy(c)
+		expect_row(t, c, `{"a": 2, "b": null, "x": null, "y": 1}`, true)
+		expect_row(t, c, `{"a": 2, "x": -5, "y": 2}`, true)
+		expect_row(t, c, `{"a": 1, "b": -5, "y": 1}`, true)
+		expect_row(t, c, `{"a": 2, "b": 5, "y": 1}`, true)
+		expect_row(t, c, `{"a": 2, "b": -5, "y": 1}`, false)
+		expect_row(t, c, `{"a": 1, "y": null}`, false)
+		expect_row(t, c, `{"a": 1, "y": 3}`, false)
+		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
+		testing.expect_value(t, len(c.description.nodes[row_obj.members[3].node].enum_of), 2)
+	}
+	{
+		c := must_compile(t, "CREATE TABLE t_neg (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b > 0)));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": 1, "b": null}`, true)
+		expect_row(t, c, `{"a": 1}`, true)
+		expect_row(t, c, `{"a": 1, "b": -5}`, true)
+		expect_row(t, c, `{"a": 2, "b": 5}`, true)
+		expect_row(t, c, `{"a": 1, "b": 5}`, false)
+	}
+	{
+		c := must_compile(t, "CREATE TABLE t_neg_in (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b NOT IN (1, 2))));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": 1, "b": null}`, true)
+		expect_row(t, c, `{"a": 1, "b": 1}`, true)
+		expect_row(t, c, `{"a": 1, "b": 3}`, false)
+	}
+	{
+		c := must_compile(t, "CREATE TABLE t_neg_ne (a INT NOT NULL, b TEXT, CHECK (NOT (a = 1 AND b <> 'admin')));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": 1, "b": null}`, true)
+		expect_row(t, c, `{"a": 1, "b": "admin"}`, true)
+		expect_row(t, c, `{"a": 1, "b": "guest"}`, false)
+	}
+
+	// `LIKE` matches newlines and escapes regex metacharacters, and `E'...'` decodes its escapes.
+	{
+		c := must_compile(t, `
+		CREATE TABLE text_rules (
+			bio TEXT NOT NULL CHECK (bio LIKE 'a.b%c_d'),
+			quote TEXT NOT NULL CHECK (quote = E'it\'s\nline\\2\tend')
+		);`)
+		defer destroy(c)
+		expect_row(t, c, `{"bio": "a.b\nmulti\nline\nc\nd", "quote": "it's\nline\\2\tend"}`, true)
+		expect_row(t, c, `{"bio": "aXb\nc\nd", "quote": "it's\nline\\2\tend"}`, false)
+		expect_row(t, c, `{"bio": "a.bcXd", "quote": "wrong"}`, false)
+	}
+
+	// An unsigned `BIGINT` default past `i64` is kept, and a check qualified by another table is not applied.
+	{
+		c := must_compile(t, `
+		CREATE TABLE edge_t (
+			big BIGINT UNSIGNED NOT NULL DEFAULT 18446744073709551615,
+			val INT NOT NULL CHECK (edge_t.val >= 0),
+			CHECK (other.val >= 100)
+		);`)
+		defer destroy(c)
+		testing.expect_value(t, c.meta.uncompiled_checks, 1)
+		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
+		testing.expect(t, c.description.nodes[row_obj.members[0].node].default_of != nil)
+		expect_row(t, c, `{"val": 5}`, true)
+		expect_row(t, c, `{"val": -1}`, false)
+	}
+
+	// MySQL strings preceded by an identifier ending in `E` (`LIKE'a\%'`, `LIKE'a\01'`, `ELSE'a\0b'`) still use
+	// MySQL backslash escapes rather than PG `E'...'`, and `N'a\'b'` respects MySQL backslash escapes.
+	{
+		c := must_compile(t, "CREATE TABLE `mysql_esc` (\n"+
+			"  `a` TEXT NOT NULL CHECK (`a` LIKE'a\\%' ESCAPE '\\\\'),\n"+
+			"  `b` TEXT NOT NULL CHECK (`b` LIKE'a\\01'),\n"+
+			"  `c` TEXT NOT NULL CHECK (`c` = N'a\\'b')\n"+
+			");")
+		defer destroy(c)
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u00001\", \"c\": \"a'b\"}", true)
+		// If `LIKE'a\%'` were misread as PG `E'a\%'`, `"a%"` would treat `%` as wildcard and wrongly admit `"ax"`.
+		expect_row(t, c, "{\"a\": \"ax\", \"b\": \"a\\u00001\", \"c\": \"a'b\"}", false)
+		// If `LIKE'a\01'` were misread as PG octal `E'a\01'`, `\01` would decode to U+0001 instead of NUL + `'1'`.
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u0001\", \"c\": \"a'b\"}", false)
+		expect_row(t, c, "{\"a\": \"a%\", \"b\": \"a\\u00001\", \"c\": \"wrong\"}", false)
+	}
+}

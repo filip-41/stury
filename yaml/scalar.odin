@@ -1,72 +1,32 @@
 package yaml
 
-import spell "../core/spell"
-import core "../core"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 
-// A scalar token's `spelling`: bit 0 (`core.SPELLING_DECODE`) says the text needs `text`, bit 2 (`core.SPELLING_LAX`) that
-// a double-quoted scalar holds a `\L` or `\P`, which decode to three bytes from two. Bits 3 and 4 are the style, bit 5
-// says a block scalar's indentation indicator is explicit, bits 6 and 7 hold a key's tag (`KEY_TAG_SHIFT`), and bits 8
-// to 15 hold a block scalar's indentation.
-@(private)
-STYLE_SHIFT :: 3
-@(private)
-STYLE_MASK :: u16(3) << STYLE_SHIFT
-@(private)
-STYLE_EXPLICIT :: u16(1) << 5
-@(private)
-INDENT_SHIFT :: 8
+// YAML scalar lexers: plain, single-quoted, double-quoted, and block (`|`, `>`).
+// Quoted scalars compute zero-copy `SPELLING_DECODE` / `SPELLING_ASCII` precisely so single-line strings without escapes
+// or folded breaks need no decoding.
 
-// Whether the collection node `n` is written in brackets. A block collection starts at a `-`, a `?`, a `:` or a scalar,
-// and a block mapping that starts with a bracketed key is refused by a document.
+// Reads exactly `digits` hexadecimal characters from `s[at:]`, returning the codepoint and `true` iff all digits are valid.
 @(private)
-is_flow :: #force_inline proc "contextless" (doc: ^core.Document, n: core.Node) -> bool {
-	return doc.src[n.lo] == '[' || doc.src[n.lo] == '{'
+yaml_hex_run :: proc "contextless" (s: []u8, at, digits: int) -> (cp: u32, ok: bool) #no_bounds_check {
+	if at < 0 || digits < 0 || at + digits > len(s) {
+		return 0, false
+	}
+	for k in 0 ..< digits {
+		d := spell.HEX_NIBBLE[s[at + k]]
+		if d > 15 {
+			return 0, false
+		}
+		cp = (cp << 4) | u32(d)
+	}
+	return cp, true
 }
 
-@(private)
-Style :: enum u8 {
-	Plain,
-	Single,
-	Double,
-	Block,
-}
-
-@(private)
-style_of :: #force_inline proc "contextless" (spelling: u16) -> Style {
-	return Style((spelling & STYLE_MASK) >> STYLE_SHIFT)
-}
-
-@(private)
-style_bits :: #force_inline proc "contextless" (s: Style) -> u16 {
-	return u16(s) << STYLE_SHIFT
-}
-
-// The longest an implicit key may be, in bytes.
+// Maximum byte length of an implicit YAML key.
 @(private)
 KEY_MAX :: 1024
 
-// The byte past the closing quote of the quoted scalar whose opening quote is at `from`, or the end of `text`. A double
-// quote skips the byte after a backslash, and a single quote reads two of them as one.
-@(private)
-quoted_end :: proc "contextless" (text: string, from: int) -> int {
-	quote := text[from]
-	for at := from + 1; at < len(text); {
-		switch {
-		case quote == '"' && text[at] == '\\':
-			at += 2
-		case text[at] != quote:
-			at += 1
-		case quote == '\'' && at + 1 < len(text) && text[at + 1] == '\'':
-			at += 2
-		case:
-			return at + 1
-		}
-	}
-	return len(text)
-}
-
-// Whether the scalar may start with the byte at the cursor. A `?`, `:` or `-` starts one only before a character a
-// plain scalar may hold.
 @(private)
 plain_first :: proc "contextless" (p: ^Parser, flow: bool) -> bool {
 	b := at(p, p.pos)
@@ -80,11 +40,11 @@ plain_first :: proc "contextless" (p: ^Parser, flow: bool) -> bool {
 	return true
 }
 
-// Reads a plain scalar at the cursor, which `plain_first` has judged. In `multiline` it continues over following lines
-// that are indented past `n`. Returns whether it spans lines. The cursor is left at its end.
 @(private)
-scan_plain :: proc "contextless" (p: ^Parser, n: int, flow, multiline: bool) -> (lines: bool, ok: bool) {
-	i, last, eol := scan_plain_line(p, step(p, p.pos) or_return, flow) or_return
+scan_plain :: proc "contextless" (p: ^Parser, n: int, flow, multiline: bool) -> (lines, ascii, ok: bool) #no_bounds_check {
+	ascii = p.src[p.pos] < 0x80
+	i, last, eol, line_ascii := scan_plain_line(p, step(p, p.pos) or_return, flow) or_return
+	ascii &&= line_ascii
 	for eol && multiline && i < u64(len(p.src)) {
 		line, m, w := blank_lines_end(p, break_end(p, i))
 		ind := int(m - line)
@@ -96,17 +56,16 @@ scan_plain :: proc "contextless" (p: ^Parser, n: int, flow, multiline: bool) -> 
 			break
 		}
 		p.ls = line
-		i, last, eol = scan_plain_line(p, w, flow) or_return
+		i, last, eol, line_ascii = scan_plain_line(p, w, flow) or_return
+		ascii &&= line_ascii
 		lines = true
 	}
 	p.pos = last
-	return lines, true
+	return lines, ascii, true
 }
 
-// Moves from the start of a line past the lines of white space alone. Returns the start of the first line with text, the
-// first byte of it that is no space, and the first that is no white space, which is the text's end when none is left.
 @(private)
-blank_lines_end :: proc "contextless" (p: ^Parser, line: u64) -> (start, m, w: u64) {
+blank_lines_end :: proc "contextless" (p: ^Parser, line: u64) -> (start, m, w: u64) #no_bounds_check {
 	start = line
 	for {
 		m = skip_spaces(p, start)
@@ -122,13 +81,13 @@ blank_lines_end :: proc "contextless" (p: ^Parser, line: u64) -> (start, m, w: u
 	}
 }
 
-// Reads a double-quoted scalar at the cursor, judging its escapes and the indentation of its lines past `n`. Returns
-// the token's `spelling`.
 @(private)
-scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
+scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_check {
 	start := p.pos
 	i := start + 1
+	needs_decode := false
 	lax := false
+	ascii := true
 	for {
 		if i >= u64(len(p.src)) {
 			return 0, fault(p, start, .Truncated, .Open_String)
@@ -137,8 +96,18 @@ scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bo
 		switch {
 		case b == '"':
 			p.pos = i + 1
-			return core.SPELLING_DECODE | style_bits(.Double) | (core.SPELLING_LAX if lax else 0), true
+			sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Double)
+			if needs_decode {
+				sp |= tape.SPELLING_DECODE
+				if lax {
+					sp |= tape.SPELLING_LAX
+				}
+			} else if ascii {
+				sp |= tape.SPELLING_ASCII
+			}
+			return sp, true
 		case b == '\\':
+			needs_decode = true
 			c := at(p, i + 1)
 			switch c {
 			case '0', 'a', 'b', 't', '\t', 'n', 'v', 'f', 'r', 'e', ' ', '"', '/', '\\', 'N', '_':
@@ -148,7 +117,7 @@ scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bo
 				i += 2
 			case 'x', 'u', 'U':
 				digits := u64(2 if c == 'x' else 4 if c == 'u' else 8)
-				cp, _, hex := spell.hex_run(p.src, int(i) + 2, int(digits))
+				cp, hex := yaml_hex_run(p.src, int(i) + 2, int(digits))
 				if !hex {
 					return 0, fault(p, i, .Bad_Escape)
 				}
@@ -163,17 +132,18 @@ scan_double :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bo
 				return 0, fault(p, i, .Bad_Escape)
 			}
 		case is_break(b):
+			needs_decode = true
 			i = fold_to_next_line(p, i, n) or_return
 		case:
-			i = past_quoted(p, i) or_return
+			next, pq_ascii := past_quoted(p, i) or_return
+			ascii &&= pq_ascii
+			i = next
 		}
 	}
 }
 
-// Moves from the line break at `i` to the first character of the next line that is not blank, judging the document
-// markers and the indentation, and starts that line.
 @(private)
-fold_to_next_line :: proc "contextless" (p: ^Parser, i: u64, n: int) -> (u64, bool) {
+fold_to_next_line :: proc "contextless" (p: ^Parser, i: u64, n: int) -> (u64, bool) #no_bounds_check {
 	line, m, w := blank_lines_end(p, break_end(p, i))
 	if w >= u64(len(p.src)) {
 		return w, fault(p, i, .Truncated, .Open_String)
@@ -188,11 +158,12 @@ fold_to_next_line :: proc "contextless" (p: ^Parser, i: u64, n: int) -> (u64, bo
 	return w, true
 }
 
-// Reads a single-quoted scalar at the cursor. Returns the token's `spelling`.
 @(private)
-scan_single :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
+scan_single :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_check {
 	start := p.pos
 	i := start + 1
+	needs_decode := false
+	ascii := true
 	for {
 		if i >= u64(len(p.src)) {
 			return 0, fault(p, start, .Truncated, .Open_String)
@@ -201,22 +172,31 @@ scan_single :: proc "contextless" (p: ^Parser, n: int) -> (spelling: u16, ok: bo
 		switch {
 		case b == '\'':
 			if at(p, i + 1) == '\'' {
+				needs_decode = true
 				i += 2
 				continue
 			}
 			p.pos = i + 1
-			return core.SPELLING_DECODE | style_bits(.Single), true
+			sp := tape.SPELLING_QUOTED | tape.text_style_bits(.Single)
+			if needs_decode {
+				sp |= tape.SPELLING_DECODE
+			} else if ascii {
+				sp |= tape.SPELLING_ASCII
+			}
+			return sp, true
 		case is_break(b):
+			needs_decode = true
 			i = fold_to_next_line(p, i, n) or_return
 		case:
-			i = past_quoted(p, i) or_return
+			next, pq_ascii := past_quoted(p, i) or_return
+			ascii &&= pq_ascii
+			i = next
 		}
 	}
 }
 
-// Whether the line whose first non-space byte is at `m` holds only white space and begins with a tab.
 @(private)
-tab_only_line :: proc "contextless" (p: ^Parser, m: u64) -> bool {
+tab_only_line :: proc "contextless" (p: ^Parser, m: u64) -> bool #no_bounds_check {
 	if p.src[m] != '\t' {
 		return false
 	}
@@ -227,10 +207,8 @@ tab_only_line :: proc "contextless" (p: ^Parser, m: u64) -> bool {
 	return j >= u64(len(p.src)) || is_break(p.src[j])
 }
 
-// Reads a block scalar at the cursor, whose `|` or `>` starts the token. `n` is the indentation of the node the
-// scalar belongs to. The cursor is left at the start of the line after the scalar.
 @(private)
-scan_block :: proc(p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
+scan_block :: proc(p: ^Parser, n: int) -> (spelling: u16, ok: bool) #no_bounds_check {
 	start := p.pos
 	i := start + 1
 	keep, strip := false, false
@@ -263,10 +241,11 @@ scan_block :: proc(p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
 			return 0, fault(p, p.pos, .Bad_Char, .Bad_Block_Header)
 		}
 		c := read_comment(p) or_return
-		append(&p.pending, c)
+		push_comment(p, c) or_return
 	}
 	header_end := p.pos
-	spelling = core.SPELLING_DECODE | style_bits(.Block)
+	bstyle := tape.Style.Folded if p.src[start] == '>' else .Literal
+	spelling = tape.SPELLING_DECODE | tape.text_style_bits(bstyle)
 	if at_eof(p) {
 		return spelling, true
 	}
@@ -274,11 +253,11 @@ scan_block :: proc(p: ^Parser, n: int) -> (spelling: u16, ok: bool) {
 	consume_break(p)
 	ci := -1
 	if explicit != 0 {
-		ci = max(n, -1) + explicit
-		if ci > 255 {
+		ci = max(n, 0) + explicit
+		if ci > MAX_BLOCK_INDENT {
 			return 0, fault(p, start, .Too_Wide, .Bad_Indent)
 		}
-		spelling |= STYLE_EXPLICIT | u16(ci) << INDENT_SHIFT
+		spelling |= block_indent_bits(ci)
 	}
 	content_end, trail_end := header_end, header_end
 	lead_blank := 0

@@ -1,18 +1,18 @@
 package html
 
-import core "../core"
+import "stury:lib/core/tape"
 
-// The tokenizer, the tree and the edit rule, for html/test's conformance tests and for a build with
-// `-define:STURY_HTML_INTERNALS=true`. They are no part of the surface.
+// Internal tokenizer, tree, and decoder access for HTML5 conformance suites
+// (`-define:STURY_HTML_INTERNALS=true` exposes them outside tests). Not part of the public API.
 
 @(private)
 INTERNALS :: #config(STURY_HTML_INTERNALS, false)
 
-// The block below is the import's only user. A build without it has none.
-_ :: core
+_ :: tape
 
 when ODIN_TEST || INTERNALS {
 	Internal_Token :: Html_Token
+	Internal_Token_Kind :: Html_Token_Kind
 	Internal_Span :: Span
 	Internal_Action :: Token_Action
 	Internal_Content :: Content
@@ -21,7 +21,18 @@ when ODIN_TEST || INTERNALS {
 	Internal_Attribute_Namespace :: Attribute_Namespace
 	Internal_Parse_Error :: Parse_Error
 
-	internal_tokenize :: proc(src: []u8, h: ^$H, $on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action, start := Content.Data, last_start_tag := "", allocator := context.allocator) -> (hi: u64, fault: Maybe(core.Fault), stopped: bool) {
+	internal_tokenize :: proc(
+		src: []u8,
+		h: ^$H,
+		$on: proc "contextless" (h: ^H, t: ^Html_Token) -> Token_Action,
+		start := Content.Data,
+		last_start_tag := "",
+		allocator := context.allocator,
+	) -> (
+		hi: u64,
+		err: tape.Error,
+		stopped: bool,
+	) {
 		return tokenize(src, h, on, start, last_start_tag, allocator = allocator)
 	}
 
@@ -37,8 +48,18 @@ when ODIN_TEST || INTERNALS {
 		return decode_room(s)
 	}
 
-	internal_build :: proc(src: []u8, spec := Spec.Document, opts := Options{}, allocator := context.allocator) -> (Html_Tree, Maybe(core.Fault)) {
-		return build_tree(src, spec, read_of(opts), allocator = allocator)
+	internal_build :: proc(
+		src: []u8,
+		spec := Spec.Html,
+		fopts := Fragment_Options{},
+		opts := Options{},
+		allocator := context.allocator,
+	) -> (
+		Html_Tree,
+		tape.Error,
+	) {
+		tspec := Tree_Spec.Fragment if spec == .Fragment else .Document
+		return build_tree(src, tspec, opts, fopts, 0, allocator)
 	}
 
 	// The name of the encoding a byte order mark or the prescan finds, as the Encoding Standard names it.
@@ -68,19 +89,25 @@ when ODIN_TEST || INTERNALS {
 
 	// The local name an element reads as, ASCII lowered and with SVG's mixed case restored.
 	internal_element_name :: proc(t: ^Html_Tree, n: ^Tree_Node) -> string {
+		name := node_name(n)
 		if n.ns == .Svg {
-			if f := foreign_name(t.src, n.name); .Svg_Element in f.kinds {
+			f := foreign_name(t.src, name)
+			if .Svg_Element in f.kinds {
 				return f.name
 			}
 		}
-		return TAG_NAMES[n.tag] if n.tag != .Other else decoded(t, n.name, 0)
+		return TAG_NAMES[n.tag] if n.tag != .Other else decoded(t, name, 0)
+	}
+
+	internal_node_name :: proc "contextless" (n: ^Tree_Node) -> Span {
+		return node_name(n)
 	}
 
 	// The namespace and local name attribute `a` of element `n` reads as, adjusted for SVG and MathML.
 	internal_attribute_name :: proc(t: ^Html_Tree, n: ^Tree_Node, a: ^Attribute) -> (ns: Attribute_Namespace, name: string) {
 		if n.ns != .Html {
 			f := foreign_name(t.src, a.name)
-			if .Foreign_Attribute in f.kinds || .Svg_Attribute in f.kinds && n.ns == .Svg || .Math_Attribute in f.kinds && n.ns == .Math {
+			if .Foreign_Attribute in f.kinds || (.Svg_Attribute in f.kinds && n.ns == .Svg) || (.Math_Attribute in f.kinds && n.ns == .Math) {
 				return f.ns, f.name
 			}
 		}

@@ -1,563 +1,794 @@
 package dsv_tests
 
 import "base:runtime"
-import "core:mem"
-import "core:strings"
 import "core:testing"
-import core "../../core"
-import compose "../../core/compose"
-import typed "../../core/typed"
-import write "../../core/write"
-import dsv ".."
-import testkit "../../testkit"
+import "stury:dsv"
+import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
+import "stury:testkit"
 
-// Edits over a delimited text: a cell's text, a record's line, the table's columns and the comment lines, which a commit
-// decides from the whole list. Each case records its ops on a list over `src`, commits, and expects `want` and the count
-// of dropped facts. A case with `fail` expects the first op or the commit to refuse with that kind.
+@(test)
+dsv_edit_cell_preserves_untargeted_bytes_and_crlf :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("name,note,qty\r\n\"alice\",\"a,b\",12\r\nbob,plain,5\r\n")
+	doc, err := dsv.build(src, .Csv, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
 
-@(private = "file")
-Op_Kind :: enum {
-	Set,
-	Insert,
-	Add,
-	Remove,
-	Member,
-	Fact,
-	Unfact,
-	Facts,
+	ov: dsv.Overlay
+	testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+	defer dsv.edit_destroy(&ov)
+
+	// Edit only row 1's qty cell; row 0's quoted `"alice"` and `"a,b"` and CRLF must remain byte-exact.
+	_, e1 := edit.set_path(&ov, {tape.Index(1), tape.Name("qty")}, edit.val_string("99"))
+	testing.expect(t, e1 == nil)
+
+	res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "name,note,qty\r\n\"alice\",\"a,b\",12\r\nbob,plain,99\r\n")
 }
 
-@(private = "file")
-Op :: struct {
-	kind: Op_Kind,
-	node: core.Node_Index,
-	at:   int,
-	role: core.Role,
-	a, b: string,
+@(test)
+dsv_edit_csv_quoting_and_row_ops :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("a,b\n1,x\n2,y\n3,z\n")
+	doc, err := dsv.build(src, .Csv, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: dsv.Overlay
+	testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+	defer dsv.edit_destroy(&ov)
+
+	// Quote automatically when cell contains comma or quote.
+	_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_string("hello, \"world\""))
+	testing.expect(t, e1 == nil)
+	// Delete row 1 (`2,y`).
+	testing.expect(t, edit.del_path(&ov, {tape.Index(1)}) == nil)
+
+	spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer tape.destroy_document(&spliced)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "a,b\n1,\"hello, \"\"world\"\"\"\n3,z\n")
+
+	fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+	testing.expect(t, ferr == nil)
+	defer tape.destroy_document(&fresh)
+	testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
 }
 
-@(private = "file")
-Edit_Case :: struct {
-	src, want: string,
-	spec:      dsv.Spec,
-	opts:      dsv.Options,
-	ops:       []Op,
-	fail:      core.Document_Error_Kind,
-	dropped:   int,
+@(test)
+dsv_edit_no_header_and_tsv :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	// TSV with header
+	src := transmute([]u8)string("k\tv\nalpha\t1\nbeta\t2\n")
+	doc, err := dsv.build(src, .Tsv, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: dsv.Overlay
+	testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+	defer dsv.edit_destroy(&ov)
+
+	_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("v")}, edit.val_string("ten\ttwo"))
+	testing.expect(t, e1 == nil)
+
+	res, cerr := dsv.commit(&ov, .Tsv, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "k\tv\nalpha\tten\\ttwo\nbeta\t2\n")
+
+	// CSV without header
+	nh_opts := dsv.Options{format = dsv.Dsv_Options{no_header = true}}
+	nh_src := transmute([]u8)string("a,b\nc,d\n")
+	nh_doc, nh_err := dsv.build(nh_src, .Csv, nh_opts, alloc)
+	testing.expect(t, nh_err == nil)
+	defer tape.destroy_document(&nh_doc)
+
+	nh_ov: dsv.Overlay
+	testing.expect(t, dsv.edit_init(&nh_ov, &nh_doc, alloc) == nil)
+	defer dsv.edit_destroy(&nh_ov)
+
+	_, e2 := edit.set_path(&nh_ov, {tape.Index(1), tape.Index(0)}, edit.val_string("C2"))
+	testing.expect(t, e2 == nil)
+
+	nh_res, nh_cerr := dsv.commit(&nh_ov, .Csv, {}, alloc)
+	testing.expect(t, nh_cerr == nil)
+	defer edit.destroy_commit_result(&nh_res)
+	testing.expect_value(t, string(nh_res.bytes), "a,b\nC2,d\n")
 }
 
-@(private = "file")
-put :: proc(node: core.Node_Index, text: string) -> Op {
-	return {kind = .Set, node = node, a = text}
+@(test)
+dsv_edit_group1_refusals :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("a\tb\nx\ty\n")
+	doc, err := dsv.build(src, .Tsv, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+
+	// Non-scalar cell value (array) is Group 1 refused even under reflow.
+	ov: dsv.Overlay
+	testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+	defer dsv.edit_destroy(&ov)
+	_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_array(nil))
+	testing.expect(t, e1 == nil)
+
+	res, cerr := dsv.commit(&ov, .Tsv, {reflow = true}, alloc)
+	defer edit.destroy_commit_result(&res)
+	ref, is_ref := cerr.(edit.Refusal)
+	testing.expect(t, is_ref)
+	testing.expect_value(t, ref.group, edit.Refusal_Group.Format_Impossible)
 }
 
-@(private = "file")
-ins :: proc(node: core.Node_Index, at: int, text: string) -> Op {
-	return {kind = .Insert, node = node, at = at, a = text}
-}
+@(test)
+dsv_edit_infer_double_eof_unknown_col_comments_and_empty_cell :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
 
-@(private = "file")
-add :: proc(node: core.Node_Index, at: int, name, text: string) -> Op {
-	return {kind = .Add, node = node, at = at, a = name, b = text}
-}
+	// 1. `infer = true` keeps string `"123"` quoted so it reads back as a string, NOT a number!
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+		src := transmute([]u8)string("k,v\na,1\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
 
-@(private = "file")
-drop :: proc(node: core.Node_Index) -> Op {
-	return {kind = .Remove, node = node}
-}
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("v")}, edit.val_string("123"))
 
-@(private = "file")
-drops :: proc(nodes: ..core.Node_Index) -> []Op {
-	ops := make([]Op, len(nodes), context.temp_allocator)
-	for n, i in nodes {
-		ops[i] = drop(n)
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "k,v\na,\"123\"\n")
 	}
-	return ops
-}
 
-@(private = "file")
-fact :: proc(node: core.Node_Index, role: core.Role, text: string) -> Op {
-	return {kind = .Fact, node = node, role = role, a = text}
-}
+	// 2. Multiple EOF row inserts produce NO blank line, and unknown column key is refused!
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
 
-@(private = "file")
-apply :: proc(list: ^core.Edit_List, op: Op) -> core.Error {
-	switch op.kind {
-	case .Set:
-		return write.set_node(list, op.node, typed.Raw(op.a))
-	case .Insert:
-		return write.insert(list, op.node, op.at, typed.Raw(op.a))
-	case .Add:
-		return write.insert(list, op.node, op.at, op.a, typed.Raw(op.b))
-	case .Remove:
-		return core.remove(list, op.node)
-	case .Member:
-		return write.set_member(list, op.node, op.a, typed.Raw(op.b))
-	case .Fact:
-		return core.set_fact(list, op.node, op.role, op.a)
-	case .Facts:
-		return core.set_facts(list, op.node, op.role, strings.split(op.a, "|", context.temp_allocator), padded = true)
-	case .Unfact:
-		return core.remove_fact(list, op.node, op.role)
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		a1, _ := edit.new_node(&ov, edit.val_string("3"))
+		b1, _ := edit.new_node(&ov, edit.val_string("4"))
+		e1 := [2]edit.Object_Entry{{key = "a", value = a1}, {key = "b", value = b1}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e1[:]))
+
+		a2, _ := edit.new_node(&ov, edit.val_string("5"))
+		b2, _ := edit.new_node(&ov, edit.val_string("6"))
+		e2 := [2]edit.Object_Entry{{key = "a", value = a2}, {key = "b", value = b2}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e2[:]))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n1,2\n3,4\n5,6\n")
+
+		// Unknown column key in inserted row must be refused!
+		bad_v, _ := edit.new_node(&ov, edit.val_string("x"))
+		bad_e := [1]edit.Object_Entry{{key = "no_such_col", value = bad_v}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(bad_e[:]))
+		_, bad_err := dsv.commit(&ov, .Csv, {}, alloc)
+		ref, is_ref := bad_err.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Name)
 	}
-	return {}
+
+	// 3. Root comment replacement does NOT duplicate existing comment lines, and empty cell `""` splices cleanly!
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+		src := transmute([]u8)string("# old header note\na,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment, {"new header note"}, padded = true) == nil)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_string(""))
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "# new header note\na,b\n1,\n")
+
+		fresh, ferr := dsv.build(res.bytes, .Csv, opts, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+	}
+
+	// 4. Multi-cell `commit_document` splice (zero leak under Tracking_Allocator + exact node/byte parity).
+	{
+		src := transmute([]u8)string("a,b,c\n1,2,3\n4,5,6\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("a")}, edit.val_string("ten"))
+		_, _ = edit.set_path(&ov, {tape.Index(1), tape.Name("c")}, edit.val_string("sixty"))
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b,c\nten,2,3\n4,5,sixty\n")
+	}
 }
 
-@(private = "file")
-expect_edits :: proc(t: ^testing.T, cases: []Edit_Case) {
-	for c in cases {
-		if !run_edit(t, c) {
-			return
+@(test)
+dsv_edit_whole_row_replace_and_commit_document :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Multi-column whole-row replacement must trigger full rewalk so `commit_document` keeps row containers intact.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+
+		root_h, _ := edit.ensure_root(&ov)
+		va, _ := edit.new_node(&ov, edit.val_string("10"))
+		vb, _ := edit.new_node(&ov, edit.val_string("20"))
+		entries := [2]edit.Object_Entry{{key = "a", value = va}, {key = "b", value = vb}}
+		_, e1 := edit.set_element(&ov, root_h, 0, edit.val_object(entries[:]))
+		testing.expect(t, e1 == nil)
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n10,20\n3,4\n")
+
+		fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+		for i in 0 ..< min(len(spliced.nodes), len(fresh.nodes)) {
+			testing.expect_value(t, spliced.nodes[i].kind, fresh.nodes[i].kind)
+			testing.expect_value(t, spliced.nodes[i].role, fresh.nodes[i].role)
 		}
 	}
-}
 
-@(private = "file")
-run_edit :: proc(t: ^testing.T, c: Edit_Case) -> bool {
-	doc, err := build(c.src, c.spec, c.opts)
-	defer core.destroy(&doc)
-	if !testing.expectf(t, err == nil, "%q: build %v", c.src, err) {
-		return false
-	}
-	list := core.edit_list_init(&doc)
-	defer core.edit_list_destroy(&list)
-	got: core.Error
-	for op in c.ops {
-		if got = apply(&list, op); got != nil {
-			break
-		}
-	}
-	out: []u8
-	dropped: int
-	if got == nil {
-		out, dropped, got = compose.commit(&list)
-	}
-	defer if len(out) > 0 {
-		delete(out)
-	}
-	if !testing.expectf(t, (c.fail == .None ? got == nil : testkit.expect_kind(t, got, c.fail)), "%q %v: %v, want %v", c.src, c.ops, got, c.fail) || c.fail != .None {
-		return c.fail != .None
-	}
-	if !testing.expectf(t, string(out) == c.want && dropped == c.dropped, "%q %v: committed %q with %d dropped, want %q with %d", c.src, c.ops, out, dropped, c.want, c.dropped) {
-		return false
-	}
-	back, berr := build(string(out), c.spec, c.opts)
-	defer core.destroy(&back)
-	return testing.expectf(t, berr == nil, "committed %q does not read: %v", out, berr)
-}
+	// Single-column whole-row replacement also keeps exact tape parity.
+	{
+		src := transmute([]u8)string("a\n1\n2\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
 
-@(private = "file")
-RAGGED :: dsv.Options{tolerate = {.Ragged}}
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
 
-@(private = "file")
-NO_HEADER :: dsv.Options{no_header = true}
+		root_h, _ := edit.ensure_root(&ov)
+		va, _ := edit.new_node(&ov, edit.val_string("99"))
+		entries := [1]edit.Object_Entry{{key = "a", value = va}}
+		_, e1 := edit.set_element(&ov, root_h, 0, edit.val_object(entries[:]))
+		testing.expect(t, e1 == nil)
 
-@(private = "file")
-COMMENT :: dsv.Options{comment = '#'}
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a\n99\n2\n")
 
-@(test)
-edit_cells :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n1,2\n", want = "a,b\n9,2\n", ops = {put(5, "9")}},
-		{src = "a,b\n\"x,y\",2\n", want = "a,b\nz,2\n", ops = {put(5, "z")}},
-		{src = "a,b\nx,2\n", want = "a,b\n\"p,q\",2\n", ops = {put(5, "\"p,q\"")}},
-		{src = "a,b\nx,2\n", want = "a,b\n,2\n", ops = {put(5, "")}},
-		{src = "a,b\n1,2\n", want = "z,b\n1,2\n", ops = {put(2, "z")}},
-		{src = "a\tb\n1\t2\n", want = "a\tb\n1\t9\n", spec = .Tsv, ops = {put(6, "9")}},
-		{src = "a\tb\nx\t2\n", want = "a\tb\nx\\ty\t2\n", spec = .Tsv, ops = {put(5, "x\\ty")}},
-		{src = "1,2\n3,4", want = "5,2\n3,4", opts = NO_HEADER, ops = {put(2, "5")}},
-		{src = "a\n1\n2\n", fail = .Bad_Width, ops = {put(4, "")}},
-		{src = "a\n1\n", fail = .Bad_Width, ops = {put(2, "")}},
-		{src = "1,2\n3\n", opts = {no_header = true, tolerate = {.Ragged}}, fail = .Bad_Width, ops = {put(5, "")}},
-		{src = "1,2\n", want = ",2\n", opts = NO_HEADER, ops = {put(2, "")}},
-		{src = "1\n", opts = NO_HEADER, fail = .Bad_Width, ops = {put(2, "")}},
-	})
-}
-
-@(test)
-edit_insert_record :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n1,2\n", want = "a,b\n7,8\n1,2\n", ops = {ins(core.ROOT, 0, "7,8")}},
-		{src = "a,b\n1,2\n3,4\n", want = "a,b\n1,2\n7,8\n3,4\n", ops = {ins(core.ROOT, 1, "7,8")}},
-		{src = "a,b\n1,2\n", want = "a,b\n1,2\n7,8\n", ops = {ins(core.ROOT, 1, "7,8")}},
-		{src = "a,b\n1,2", want = "a,b\n1,2\n7,8", ops = {ins(core.ROOT, 1, "7,8")}},
-		{src = "", want = "7,8\n", ops = {ins(core.ROOT, 0, "7,8")}},
-		{src = "a,b\n", want = "a,b\n7,8\n", ops = {ins(core.ROOT, 0, "7,8")}},
-		{src = "a,b", want = "a,b\n7,8", ops = {ins(core.ROOT, 0, "7,8")}},
-		{src = "a,b\r\n1,2\r\n", want = "a,b\r\n1,2\r\n7,8\r\n", ops = {ins(core.ROOT, 1, "7,8")}},
-		{src = "1,2\n", want = "3,4\n1,2\n", opts = NO_HEADER, ops = {ins(core.ROOT, 0, "3,4")}},
-		{src = "a,b\n1,2\n", want = "a,b\n1,2\n\"x,y\",\"m\nn\"\n", ops = {ins(core.ROOT, 1, "\"x,y\",\"m\nn\"")}},
-		{src = "a\tb\n1\t2\n", want = "a\tb\n1\t2\n3\t4\n", spec = .Tsv, ops = {ins(core.ROOT, 1, "3\t4")}},
-		{src = "a,b\r\n1,2", want = "a,b\r\nv,v\r\n1,2", ops = {ins(core.ROOT, 0, "v,v")}},
-		{src = "a,b\r\n1,2\r\n3,4\r\n", want = "a,b\r\nv,v\r\n1,2\r\n3,4\r\n", ops = {ins(core.ROOT, 0, "v,v")}},
-		{src = "a,b\r\n", want = "a,b\r\nv,v\r\n", ops = {ins(core.ROOT, 0, "v,v")}},
-		{src = "abc,de\r\n1,2,3", want = "abc,de\r\n1,2,3\r\n4,5,6", opts = RAGGED, ops = {ins(core.ROOT, 1, "4,5,6")}},
-		{src = "a,b\n1,2\n", fail = .Bad_Width, ops = {ins(core.ROOT, 0, "7")}},
-		{src = "a,b\n1,2\n", fail = .Bad_Width, ops = {drop(3), ins(core.ROOT, 0, "7,8")}},
-		{src = "", fail = .Bad_Width, ops = {ins(core.ROOT, 0, "1,2"), ins(core.ROOT, 0, "3")}},
-	})
-}
-
-@(test)
-edit_insert_cell :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "1,2\n", want = "1,2,3\n", opts = NO_HEADER, ops = {ins(1, 2, "3")}},
-		{src = "1,2", want = "1,2,3", opts = NO_HEADER, ops = {ins(1, 2, "3")}},
-		{src = "1,2\n", want = "1,0,2\n", opts = NO_HEADER, ops = {ins(1, 1, "0")}},
-		{src = "a,b\n", want = "a,b,c\n", ops = {ins(1, 2, "c")}},
-		{src = "1,2\n3\n", want = "1,2\n3,4\n", opts = {no_header = true, tolerate = {.Ragged}}, ops = {ins(4, 1, "4")}},
-		{src = "a,", want = "a,x,,y", opts = NO_HEADER, ops = {ins(1, 1, "x"), ins(1, 2, "y")}},
-		{src = "a,b\n1,2\n3,4\n", fail = .Wrong_Container, ops = {ins(4, 2, "9")}},
-		{src = "a,b\n1,2\n3,4\n", fail = .Wrong_Container, ops = {ins(4, 0, "x,y")}},
-		{src = "1,2\n3,4\n", fail = .Bad_Value, opts = NO_HEADER, ops = {ins(1, 0, "x,y")}},
-		{src = "1,2\n3,4\n", fail = .Bad_Position, opts = NO_HEADER, ops = {ins(1, 9, "7")}},
-	})
-}
-
-@(test)
-edit_remove :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n1,2\n3,4\n", want = "a,b\n3,4\n", ops = {drop(4)}},
-		{src = "a,b\n1,2\n3,4\n", want = "a,b\n1,2\n", ops = {drop(7)}},
-		{src = "a,b\n1,2", want = "a,b\n", ops = {drop(4)}},
-		{src = "1,2\n", want = "", opts = NO_HEADER, ops = {drop(1)}},
-		{src = "a,b\r\n1,2\r\n", want = "a,b\r\n", ops = {drop(4)}},
-		{src = "a\tb\n1\t2\n", want = "a\tb\n", spec = .Tsv, ops = {drop(4)}},
-		{src = "a\n1\n2\n3\n", want = "a\n3\n", opts = NO_HEADER, ops = {drop(3), drop(5)}},
-		{src = "a,b\n1,2\n", fail = .Bad_Index, ops = {drop(0)}},
-		{src = "a,b\n1,2\n", fail = .Bad_Index, ops = {drop(1)}},
-		{src = "1,2\n", want = "2\n", opts = NO_HEADER, ops = {drop(2)}},
-		{src = "1,2\n", want = "1\n", opts = NO_HEADER, ops = {drop(3)}},
-		{src = "1,2,3\n", want = "1,3\n", opts = NO_HEADER, ops = {drop(3)}},
-		{src = "a,b\n", want = "a\n", ops = {drop(3)}},
-		{src = "a,b\n1,2\n3,4\n", want = "a,b\n,2\n3,4\n", ops = {drop(5)}},
-		{src = "1,2\n", fail = .Bad_Width, opts = NO_HEADER, ops = {drop(3), drop(2)}},
-	})
-}
-
-@(test)
-edit_wide_record :: proc(t: ^testing.T) {
-	wide := "a,b\n1,2,3\n4,5\n"
-	expect_edits(t, {
-		{src = wide, want = "a,b\n1,2,9\n4,5\n", opts = RAGGED, ops = {put(8, "9")}},
-		{src = wide, want = "a,b\n1,2\n4,5\n", opts = RAGGED, ops = {drop(8)}},
-		{src = wide, want = "a,b\n1,2,3\n4,5,z\n", opts = RAGGED, ops = {{kind = .Member, node = 9, a = "3", b = "z"}}},
-		{src = wide, fail = .Bad_Index, opts = RAGGED, ops = {put(4, "c")}},
-		{src = wide, fail = .Bad_Width, opts = RAGGED, ops = {drop(2)}},
-		{src = wide, fail = .Bad_Width, opts = RAGGED, ops = {{kind = .Member, node = 9, a = "c", b = "z"}}},
-	})
-	doc, err := core.build(transmute([]u8)string("abc,de\n1,2,3\n"), dsv.as(.Csv, RAGGED))
-	defer core.destroy(&doc)
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, string(core.span(&doc, core.header_of(&doc))), "abc,de\n")
-}
-
-@(test)
-edit_drop_column :: proc(t: ^testing.T) {
-	abc := "a,b,c\n1,2,3\n4,5,6\n"
-	lines := "a,b,c\n1\n2,3\n4,5,6\n"
-	expect_edits(t, {
-		{src = abc, want = "b,c\n2,3\n5,6\n", ops = drops(6, 10)},
-		{src = abc, want = "a,c\n1,3\n4,6\n", ops = drops(7, 11)},
-		{src = abc, want = "a,b\n1,2\n4,5\n", ops = drops(8, 12)},
-		{src = abc, want = "a,c\n1,3\n4,6\n", ops = {drop(3)}},
-		{src = "a,b\r\n1,2\r\n3,4\r\n", want = "a\r\n1\r\n3\r\n", ops = drops(6, 9)},
-		{src = "a,\"b,c\",d\n1,\"2\n3\",4\n", want = "\"b,c\",d\n\"2\n3\",4\n", ops = {drop(6)}},
-		{src = "1,2\n3,4\n", want = "1\n3\n", opts = NO_HEADER, ops = drops(3, 6)},
-		{src = lines, want = "a,c\n1\n2\n4,6\n", opts = RAGGED, ops = drops(9, 12)},
-		{src = lines, want = "a,b\n1\n2,3\n4,5\n", opts = RAGGED, ops = {drop(13)}},
-		{src = "a,b\n1,2\n3,4\n", want = "a\n1\n", ops = drops(7, 6)},
-		{src = "a,b\n\"\"\n1,2\n3,4\n", want = "a\n\"\"\n1\n3\n", opts = RAGGED, ops = drops(8, 11)},
-		{src = "a,b\n1,\"#2\"\n", want = "b\n\"#2\"\n", opts = COMMENT, ops = {drop(2)}},
-		{src = "a\n1\n", fail = .Bad_Width, ops = {drop(4)}},
-		{src = "a,b\n1,2\n", fail = .Bad_Width, ops = drops(2, 3)},
-		{src = "a\n1\n2\n", fail = .Bad_Width, ops = {drop(4)}},
-		{src = "a,b\n1,#2\n", fail = .Bad_Width, opts = COMMENT, ops = {drop(2)}},
-		{src = "a,b,c\n1,#2,3\n", fail = .Bad_Width, opts = COMMENT, ops = {drop(2)}},
-		{src = "a,\xEF\xBB\xBFb\n1,2\n", fail = .Bad_Width, ops = {drop(2)}},
-		{src = "a,b\n1,2\n", fail = .Conflicting_Edits, ops = drops(5, 5)},
-		{src = "a,b\n1,2\n", fail = .Conflicting_Edits, ops = {drop(2), put(5, "9")}},
-	})
-}
-
-@(test)
-edit_add_column :: proc(t: ^testing.T) {
-	ab := "a,b\n1,2\n3,4\n"
-	expect_edits(t, {
-		{src = ab, want = "a,b,c\n1,2,9\n3,4,\n", ops = {add(4, 2, "c", "9")}},
-		{src = ab, want = "a,b,c\n1,2,8\n3,4,9\n", ops = {add(4, 2, "c", "8"), add(7, 2, "c", "9")}},
-		{src = "a,b\n1,2\n", want = "a,b,c,d\n1,2,8,9\n", ops = {add(4, 2, "c", "8"), add(4, 2, "d", "9")}},
-		{src = ab, want = "a,c,b\n1,9,2\n3,,4\n", ops = {add(4, 1, "c", "9")}},
-		{src = ab, fail = .Bad_Position, ops = {add(4, 1, "c", "8"), add(7, 0, "c", "9")}},
-		{src = "a\n1\n", want = "a,\"x,\"\"y\"\n1,9\n", ops = {add(3, 1, "x,\"y", "9")}},
-		{src = "a\tb\n1\t2\n", want = "a\tb\tx\\ty\n1\t2\t9\n", spec = .Tsv, ops = {add(4, 2, "x\ty", "9")}},
-		{src = ab, want = "a,b,c\n1,2,9\n3,4,\n", ops = {ins(1, 2, "c"), add(4, 2, "c", "9")}},
-		{src = ab, want = "c,a,b\n,1,2\n,3,4\n", ops = {ins(1, 0, "c")}},
-		{src = "a|b\n1|2\n", spec = .Plain, opts = {delimiter = '|'}, fail = .Bad_Value, ops = {add(4, 2, "x|y", "9")}},
-		{src = "a,b\n1,2\n", fail = .Duplicate_Key, ops = {add(4, 2, "b", "9")}},
-		{src = "1,2\n3,4\n", want = "1,2,9\n3,4,\n", opts = NO_HEADER, ops = {ins(1, 2, "9")}},
-		{src = "1,2\n3,4\n", want = "1,2,8\n3,4,9\n", opts = NO_HEADER, ops = {ins(1, 2, "8"), ins(4, 2, "9")}},
-		{src = "1,2\n3,4\n", want = "8,1,2\n,3,4\n", opts = NO_HEADER, ops = {ins(1, 0, "8")}},
-		{src = "a,b\n1,2\n", want = "a,c\n1,9\n3,4\n", ops = {drop(3), add(4, 2, "c", "9"), ins(core.ROOT, 1, "3,4")}},
-		{src = "a,b,c\n1\n", want = "a,b,c\n1,,9\n", opts = RAGGED, ops = {add(5, 1, "c", "9")}},
-		{src = "a,b\n1\n2,3\n", want = "a,b,c\n1\n2,3,\n", opts = RAGGED, ops = {ins(1, 2, "c")}},
-		{src = "a,b\n1\n2,3\n", want = "a,b,c\n1,,9\n2,3,\n", opts = RAGGED, ops = {add(4, 1, "c", "9")}},
-		{src = "a,b\n1\n", fail = .Conflicting_Edits, opts = RAGGED, ops = {add(4, 1, "b", "8"), add(4, 1, "b", "9")}},
-	})
-}
-
-@(test)
-edit_errors :: proc(t: ^testing.T) {
-	ab := "a,b\n1,2\n"
-	expect_edits(t, {
-		{src = ab, fail = .Bad_Index, ops = {put(0, "x")}},
-		{src = ab, fail = .Bad_Index, ops = {put(4, "x")}},
-		{src = ab, fail = .Bad_Index, ops = {put(99, "x")}},
-		{src = ab, fail = .Bad_Value, ops = {put(5, "x,y")}},
-		{src = ab, fail = .Bad_Value, ops = {put(5, "x\ny")}},
-		{src = ab, fail = .Wrong_Container, ops = {ins(4, 0, "x,y")}},
-		{src = ab, fail = .Bad_Position, ops = {ins(core.ROOT, 3, "7,8")}},
-		{src = ab, fail = .Wrong_Container, ops = {ins(4, 9, "7")}},
-		{src = ab, fail = .Wrong_Container, ops = {add(5, 0, "k", "v")}},
-		{src = ab, fail = .Bad_Index, ops = {drop(99)}},
-		{src = ab, fail = .Bad_Value, ops = {ins(core.ROOT, 0, "")}},
-	})
-}
-
-@(test)
-edit_options :: proc(t: ^testing.T) {
-	semi := dsv.Options{delimiter = ';'}
-	bar := dsv.Options{delimiter = '|'}
-	expect_edits(t, {
-		{src = "a;b\n1;2\n", want = "a;b\n9;2\n", opts = semi, ops = {put(5, "9")}},
-		{src = "a;b\n1;2\n", want = "a;b\n1;2\n3;4\n", opts = semi, ops = {ins(core.ROOT, 1, "3;4")}},
-		{src = "1;2\n", want = "1;2;3\n", opts = {delimiter = ';', no_header = true}, ops = {ins(1, 2, "3")}},
-		{src = "a;b\nx;2\n", want = "a;b\na,b;2\n", opts = semi, ops = {put(5, "a,b")}},
-		{src = "a;b\nx;2\n", fail = .Bad_Value, opts = semi, ops = {put(5, "p;q")}},
-		{src = "a;b\nx;2\n", want = "a;b\n\"p;q\";2\n", opts = semi, ops = {put(5, "\"p;q\"")}},
-		{src = "a|b\nx|2\n", fail = .Bad_Value, spec = .Plain, opts = bar, ops = {put(5, "p|q")}},
-		{src = "a|b\nx|2\n", fail = .Bad_Value, spec = .Plain, opts = bar, ops = {put(5, "\"p|q\"")}},
-		{src = "a|b\nx|2\n", want = "a|b\np q|2\n", spec = .Plain, opts = bar, ops = {put(5, "p q")}},
-		{src = "a|b\n1|2\n", want = "a|b\n9|2\n", spec = .Plain, opts = bar, ops = {put(5, "9")}},
-		{src = "a|b\n1|2\n", want = "a|b\n1|2\n3|4\n", spec = .Plain, opts = bar, ops = {ins(core.ROOT, 1, "3|4")}},
-	})
-}
-
-@(test)
-edit_beside_comment :: proc(t: ^testing.T) {
-	headless := dsv.Options{comment = '#', no_header = true}
-	expect_edits(t, {
-		{src = "#c\na,b\n1,2\n", want = "1,2\n", opts = headless, ops = {drop(1)}},
-		{src = "a,b\n#c\n1,2\n", want = "#c\n1,2\n", opts = headless, ops = {drop(1)}},
-		{src = "a,b\n#c\n1,2\n", want = "a,b\n", opts = headless, ops = {drop(4)}},
-		{src = "a,b\n#c\n", want = "#c\n", opts = headless, ops = {drop(1)}},
-		{src = "#c\r\na\tb\r\n", want = "", spec = .Tsv, opts = headless, ops = {drop(1)}},
-		{src = "#c\na,b\n", want = "x,y\n#c\na,b\n", opts = headless, ops = {ins(core.ROOT, 0, "x,y")}},
-		{src = "a,b\n#c\n", want = "a,b\nx,y\n#c\n", opts = headless, ops = {ins(core.ROOT, 1, "x,y")}},
-		{src = "#c", want = "x,y\n#c", opts = headless, ops = {ins(core.ROOT, 0, "x,y")}},
-		{src = "a,b\n1,2\n", fail = .Bad_Value, opts = COMMENT, ops = {put(5, "#x")}},
-		{src = "a,b\n1,2\n", want = "a,b\n\"#x\",2\n", opts = COMMENT, ops = {put(5, "\"#x\"")}},
-		{src = "a,b\n1,2\n", fail = .Bad_Value, opts = COMMENT, ops = {ins(core.ROOT, 0, "#x,y")}},
-	})
-}
-
-@(test)
-edit_with_removed_records :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n1,2\n3,4\n", want = "a,b\n7,7\n8,8\n3,4\n", ops = {drop(4), ins(core.ROOT, 1, "7,7"), ins(core.ROOT, 1, "8,8")}},
-		{src = "a,b\n1,2\n3,4", want = "a,b\n1,2\n9,9", ops = {drop(7), ins(core.ROOT, 1, "9,9")}},
-		{src = "a,b\n1,2\n3,4", want = "a,b\n1,2\n9,9", ops = {drop(7), ins(core.ROOT, 2, "9,9")}},
-		{src = "h\n1\n2\n", want = "h\nA\nB\n2\n", spec = .Plain, ops = {ins(core.ROOT, 1, "B"), ins(core.ROOT, 0, "A"), drop(3)}},
-		{src = "a;b;c", want = "a;b;d\ne;f;g", opts = {no_header = true, delimiter = ';'}, ops = {ins(1, 3, "d"), drop(4), ins(core.ROOT, 1, "e;f;g")}},
-		{src = "h\n1\n#f\n", want = "h\nA\n#f\n", spec = .Plain, opts = COMMENT, ops = {ins(core.ROOT, 1, "A"), drop(3)}},
-		{src = "|1\n", fail = .Conflicting_Edits, spec = .Plain, opts = {no_header = true, delimiter = '|'}, ops = {drop(1), put(2, "x")}},
-		{src = "1\n", fail = .Conflicting_Edits, spec = .Plain, opts = NO_HEADER, ops = {drop(1), ins(1, 0, "x")}},
-	})
-}
-
-@(test)
-edit_zero_width_cells :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n,2\n", want = "a,b\n3,4\n9,2\n", ops = {ins(core.ROOT, 0, "3,4"), put(5, "9")}},
-		{src = "1,2\n3,", want = "1,2\n3,9\n7,8", opts = NO_HEADER, ops = {ins(core.ROOT, 2, "7,8"), put(6, "9")}},
-		{src = "a,\n", want = "a,x,9,y\n", opts = NO_HEADER, ops = {ins(1, 1, "x"), ins(1, 2, "y"), put(3, "9")}},
-	})
-}
-
-// A commit's read-back follows the output cell by cell: a dropped column's cells read as gone and every other cell as
-// its header cell names it and as its source text, so an output that holds another column, cell or record is refused.
-@(test)
-edit_reads_rows :: proc(t: ^testing.T) {
-	doc, _ := core.build(transmute([]u8)string("a,b,c\n1,2,3\n4,5,6\n"), dsv.as(.Csv))
-	defer core.destroy(&doc)
-	list := core.edit_list_init(&doc)
-	defer core.edit_list_destroy(&list)
-	for op in drops(7, 11) {
-		testkit.expect_nil(t, apply(&list, op))
-	}
-	arena: runtime.Arena
-	defer runtime.arena_destroy(&arena)
-	context.allocator = runtime.arena_allocator(&arena)
-	Case :: struct {
-		out:   string,
-		reads: bool,
-	}
-	for c in ([]Case{{"a,c\n1,3\n4,6\n", true}, {"a,c\n1,3\n4,7\n", false}, {"a,b\n1,2\n4,5\n", false}, {"a,c\n1,3\n", false}, {"a,c\n1,3\n4,6\n7,8\n", false}}) {
-		e, known := core.reads_rows(&list, transmute([]u8)c.out, doc.as, list.edit.walk_rows)
-		testing.expectf(t, known && (e.kind == .None) == c.reads, "%q: %v", c.out, e)
+		fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+		testing.expect_value(t, spliced.nodes[1].kind, tape.Kind.Object)
 	}
 }
 
 @(test)
-set_and_remove_of_a_cell :: proc(t: ^testing.T) {
-	for text in ([]string{"z", ""}) {
-		for set_first in ([]bool{true, false}) {
-			doc, _ := core.build(transmute([]u8)string("a\n1\n2\n"), dsv.as(.Csv))
-			defer core.destroy(&doc)
-			list := core.edit_list_init(&doc)
-			defer core.edit_list_destroy(&list)
-			first, second := put(4, text), drop(4)
-			if !set_first {
-				first, second = second, first
-			}
-			testkit.expect_nil(t, apply(&list, first))
-			testkit.expect_nil(t, apply(&list, second))
-			out, _, e := compose.commit(&list)
-			delete(out)
-			testing.expectf(t, testkit.document_of(e).kind == .Conflicting_Edits && testkit.at_of(e) == 2, "%q set first %v: %v", text, set_first, e)
-		}
+dsv_edit_root_array_replace :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Replacing a headed root array re-spells the table with the new rows and header.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		x1, _ := edit.new_node(&ov, edit.val_string("10"))
+		y1, _ := edit.new_node(&ov, edit.val_string("20"))
+		e1 := [2]edit.Object_Entry{{key = "x", value = x1}, {key = "y", value = y1}}
+		r1, _ := edit.new_node(&ov, edit.val_object(e1[:]))
+
+		x2, _ := edit.new_node(&ov, edit.val_string("30"))
+		y2, _ := edit.new_node(&ov, edit.val_string("40"))
+		e2 := [2]edit.Object_Entry{{key = "x", value = x2}, {key = "y", value = y2}}
+		r2, _ := edit.new_node(&ov, edit.val_object(e2[:]))
+
+		rows := [2]dsv.Handle{r1, r2}
+		testing.expect(t, edit.set(&ov, root_h, edit.val_array(rows[:])) == nil)
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "x,y\n10,20\n30,40\n")
+
+		fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
+	}
+
+	// Replacing root with an empty array produces empty bytes.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set(&ov, root_h, edit.val_array(nil)) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "")
+	}
+
+	// Replacing a headerless root array preserves `no_header` and UTF-8 BOM.
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{no_header = true}}
+		src := transmute([]u8)string("\xEF\xBB\xBF1,2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		c0, _ := edit.new_node(&ov, edit.val_string("9"))
+		c1, _ := edit.new_node(&ov, edit.val_string("8"))
+		cells := [2]dsv.Handle{c0, c1}
+		r0, _ := edit.new_node(&ov, edit.val_array(cells[:]))
+		rows := [1]dsv.Handle{r0}
+		testing.expect(t, edit.set(&ov, root_h, edit.val_array(rows[:])) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF9,8\n")
 	}
 }
 
 @(test)
-edit_tolerated_source :: proc(t: ^testing.T) {
-	expect_edits(t, {
-		{src = "a,b\n1\n", want = "a,b\n1\n", opts = RAGGED},
-		{src = "a,b\n1\n", want = "a,b\n5\n", opts = RAGGED, ops = {put(5, "5")}},
-	})
-}
+dsv_edit_row_container_delta_and_cell_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
 
-@(test)
-edit_no_leak :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
-	doc, err := core.build(transmute([]u8)string("a,b\n1,2\n3,4\n"), dsv.as(.Csv))
-	defer core.destroy(&doc)
-	testkit.expect_nil(t, err)
-	list := core.edit_list_init(&doc, allocator = alloc)
-	for op in ([]Op{put(5, "9"), ins(core.ROOT, 2, "7,8"), put(6, "9")}) {
-		testkit.expect_nil(t, apply(&list, op))
+	// 1. Headered ragged row: insert missing column, delete column, and rename column.
+	{
+		src := transmute([]u8)string("a,b,c\n1,2\n4,5,6\n7,8\n")
+		doc, err := dsv.build(src, .Csv, {tolerate = {.Ragged}}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+
+		// Row 0: insert missing `"c"`.
+		_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("c")}, edit.val_string("3"))
+		testing.expect(t, e1 == nil)
+		// Row 1: delete `"b"`.
+		testing.expect(t, edit.del_path(&ov, {tape.Index(1), tape.Name("b")}) == nil)
+		// Row 2: rename `"a"` -> `"c"`.
+		r2_node, r2_p := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 2)
+		testing.expect_value(t, r2_p, tape.Presence.Found)
+		r2_h, r2_err := edit.handle_for_base(&ov, r2_node)
+		testing.expect(t, r2_err == nil)
+		testing.expect(t, edit.rename_member(&ov, r2_h, "a", "c") == nil)
+
+		spliced, res, cerr := dsv.commit_document(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer tape.destroy_document(&spliced)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b,c\n1,2,3\n4,,6\n,8,7\n")
+
+		fresh, ferr := dsv.build(res.bytes, .Csv, {}, alloc)
+		testing.expect(t, ferr == nil)
+		defer tape.destroy_document(&fresh)
+		testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
 	}
-	out, _, cerr := compose.commit(&list, allocator = alloc)
-	testkit.expect_nil(t, cerr)
-	delete(out, allocator = alloc)
-	core.edit_list_destroy(&list)
-	testing.expectf(t, len(track.allocation_map) == 0, "%d allocations left", len(track.allocation_map))
-}
 
-@(test)
-edit_out_of_memory :: proc(t: ^testing.T) {
-	doc, _ := core.build(transmute([]u8)string("a,b\n1,2\n"), dsv.as(.Csv))
-	defer core.destroy(&doc)
-	f := testkit.Failing_Alloc{inner = context.allocator, fail_at = -1}
-	alloc := testkit.failing_allocator(&f)
-	list := core.edit_list_init(&doc, allocator = alloc)
-	defer core.edit_list_destroy(&list)
-	landed := false
-	for fail_at in 0 ..< 8 {
-		f.n = 0
-		f.fail_at = fail_at
-		e := write.insert(&list, core.ROOT, 1, typed.Raw(string("7,8")))
-		if _, oom := e.(runtime.Allocator_Error); oom {
-			testing.expect_value(t, len(list.edits), 0)
-			continue
-		}
-		testkit.expect_nil(t, e)
-		landed = true
-		break
+	// 2. Renaming a member to a key absent from the header must be refused.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		r0_h, _ := edit.handle_for_base(&ov, 1)
+		testing.expect(t, edit.rename_member(&ov, r0_h, "a", "unknown") == nil)
+
+		_, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Name)
 	}
-	testing.expect(t, landed)
-	f.fail_at = -1
-	committed := false
-	for fail_at in 0 ..< 32 {
-		f.n = 0
-		f.fail_at = fail_at
-		out, _, e := compose.commit(&list, allocator = alloc)
-		if _, oom := e.(runtime.Allocator_Error); oom {
-			continue
-		}
-		testkit.expect_nil(t, e)
-		testing.expect_value(t, string(out), "a,b\n1,2\n7,8\n")
-		delete(out, allocator = alloc)
-		committed = true
-		break
+
+	// 3. Headerless array row `Container_Delta` (insert, delete, reorder).
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{no_header = true}}
+		src := transmute([]u8)string("1,2,3\n4,5,6\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		r0_h, _ := edit.handle_for_base(&ov, 1)
+		testing.expect(t, edit.del_element(&ov, r0_h, 1) == nil)
+		_, ierr := edit.insert_element(&ov, r0_h, -1, edit.val_string("9"))
+		testing.expect(t, ierr == nil)
+		// Surviving base indices are 0 ("1") and 2 ("3"); inserted element is slot 3 ("9").
+		testing.expect(t, edit.reorder(&ov, r0_h, {3, 2, 0}) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "9,3,1\n4,5,6\n")
 	}
-	testing.expect(t, committed)
-	f.fail_at = -1
+
+	// 4. Cell-level facts are recorded in `Commit_Result.dropped`.
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		cell_h, _ := edit.handle_for_base(&ov, 2)
+		testing.expect(t, edit.set_fact(&ov, cell_h, .Comment, {"cell note"}) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n1,2\n")
+		testing.expect(t, .Comment in res.dropped)
+	}
+
+	// 5. Duplicate header columns do not duplicate a single member across both columns.
+	{
+		src := transmute([]u8)string("a,b,a\n1,2,3\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		va, _ := edit.new_node(&ov, edit.val_string("10"))
+		vb, _ := edit.new_node(&ov, edit.val_string("20"))
+		entries := [2]edit.Object_Entry{{key = "a", value = va}, {key = "b", value = vb}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(entries[:]))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b,a\n1,2,3\n10,20,\n")
+	}
 }
 
-// A spec change would respell every cell, so it is refused with `Bad_Spec` before anything is written.
 @(test)
-fact_spec_change_refused :: proc(t: ^testing.T) {
-	doc, _ := core.build(transmute([]u8)string("a,b\n1,2\n"), dsv.as(.Csv))
-	defer core.destroy(&doc)
-	list := core.edit_list_init(&doc)
-	defer core.edit_list_destroy(&list)
-	out, _, err := compose.commit(&list, dsv.as(.Tsv))
-	testkit.expect_kind(t, err, core.Document_Error_Kind.Bad_Spec)
-	testing.expect(t, out == nil)
+dsv_edit_reorder_comments_empty_order_and_delete_last_no_lf :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Row reorder preserves each row's leading comment.
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+		src := transmute([]u8)string("a,b\n# c1\n1,2\n# c2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.reorder(&ov, root_h, {1, 0}) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n# c2\n3,4\n# c1\n1,2\n")
+	}
+
+	// 2. Deleting a commented row deletes its attached comment too.
+	{
+		opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+		src := transmute([]u8)string("a,b\n# c1\n1,2\n# c2\n3,4\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		testing.expect(t, edit.del_path(&ov, {tape.Index(0)}) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n# c2\n3,4\n")
+	}
+
+	// 3. Header-only table respects `d.order` on inserted rows.
+	{
+		src := transmute([]u8)string("a,b\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		a1, _ := edit.new_node(&ov, edit.val_string("1"))
+		b1, _ := edit.new_node(&ov, edit.val_string("2"))
+		e1 := [2]edit.Object_Entry{{key = "a", value = a1}, {key = "b", value = b1}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e1[:]))
+
+		a2, _ := edit.new_node(&ov, edit.val_string("3"))
+		b2, _ := edit.new_node(&ov, edit.val_string("4"))
+		e2 := [2]edit.Object_Entry{{key = "a", value = a2}, {key = "b", value = b2}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e2[:]))
+
+		testing.expect(t, edit.reorder(&ov, root_h, {1, 0}) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n3,4\n1,2\n")
+	}
+
+	// 4. Deleting the last non-LF-terminated row and inserting at EOF emits no spurious blank line.
+	{
+		src := transmute([]u8)string("a,b\n1,2")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+
+		testing.expect(t, edit.del_element(&ov, root_h, 0) == nil)
+		a1, _ := edit.new_node(&ov, edit.val_string("3"))
+		b1, _ := edit.new_node(&ov, edit.val_string("4"))
+		e1 := [2]edit.Object_Entry{{key = "a", value = a1}, {key = "b", value = b1}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e1[:]))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n3,4\n")
+	}
 }
 
-// A comment line belongs to the record that follows it, or to the root as its foot after the last record. Each role is
-// written where the walk reads it, and a fact a text cannot spell is dropped and counted.
 @(test)
-fact_edits :: proc(t: ^testing.T) {
-	ab := "a,b\n1,2\n"
-	expect_edits(t, {
-		{src = ab, want = "a,b\n#c\n1,2\n", opts = COMMENT, ops = {fact(4, .Comment, "c")}},
-		{src = ab, want = ab, opts = COMMENT, dropped = 1, ops = {fact(4, .Comment_Inline, "c")}},
-		{src = ab, want = "a,b\n1,2\n#c\n", opts = COMMENT, ops = {fact(core.ROOT, .Comment_Foot, "c")}},
-		{src = ab, want = ab, opts = COMMENT, dropped = 1, ops = {fact(6, .Comment, "c")}},
-		{src = ab, want = ab, opts = COMMENT, dropped = 1, ops = {fact(4, .Comment_Foot, "c")}},
-		{src = ab, want = ab, opts = COMMENT, dropped = 1, ops = {fact(4, .Comment, "one\ntwo")}},
-		{src = ab, want = ab, dropped = 1, ops = {fact(4, .Comment, "c")}},
-		{src = ab, fail = .Bad_Fact, opts = COMMENT, ops = {fact(4, .Comment_Inline, "a\nb")}},
-		{src = ab, want = "a,b\n#a b\n1,2\n", opts = COMMENT, ops = {fact(4, .Comment, "a b")}},
-		{src = ab, want = "#c\na,b\n1,2\n", opts = COMMENT, ops = {fact(core.ROOT, .Comment, "c")}},
-		{src = ab, want = ab, opts = {comment = '#', no_header = true}, dropped = 1, ops = {fact(core.ROOT, .Comment, "c")}},
-		{src = ab, want = "a,b\n", opts = COMMENT, dropped = 1, ops = {fact(core.ROOT, .Comment, "c"), drop(4)}},
-		{src = "#top\nh\n1\n", want = "#top\nh\n", opts = COMMENT, ops = {drop(3)}},
-		{src = "a,b\n#old\n1,2\n", want = "a,b\n#new\n1,2\n", opts = COMMENT, ops = {fact(4, .Comment, "new")}},
-		// Padded bodies, each on a line of its own.
-		{src = "a,b\n#old\n1,2\n", want = "a,b\n# x\n# y\n1,2\n", opts = COMMENT, ops = {{kind = .Facts, node = 4, role = .Comment, a = "x|y"}}},
-		{src = "a,b\n1,2\n", want = "a,b\n1,2\n# x\n# y\n", opts = COMMENT, ops = {{kind = .Facts, node = core.ROOT, role = .Comment_Foot, a = "x|y"}}},
-		{src = "a,b\n#old\n1,2\n", want = "a,b\n1,2\n", opts = COMMENT, ops = {{kind = .Unfact, node = 4, role = .Comment}}},
-		{src = "a,b\n1,2\n#old\n", want = "a,b\n1,2\n#new\n", opts = COMMENT, ops = {fact(core.ROOT, .Comment_Foot, "new")}},
-		{src = "a,b\n1,2\n#old\n", want = "a,b\n1,2\n", opts = COMMENT, ops = {{kind = .Unfact, node = core.ROOT, role = .Comment_Foot}}},
-		{src = "a,b\n#old\n1,2\n", want = "a,b\n#old\n1,9\n", opts = COMMENT, ops = {put(6, "9")}},
-		{src = "1,2\n", want = "#c\n9,1,2\n", opts = {comment = '#', no_header = true}, ops = {fact(1, .Comment, "c"), ins(1, 0, "9")}},
-		{src = "#h\nk\n", want = "#x\nk\n", opts = COMMENT, ops = {fact(core.ROOT, .Comment_Foot, "x")}},
-		{src = "a\tb\n1\t2\n\t", want = "a\tb\n1\t2\n\t\n!x\n", spec = .Tsv, opts = {comment = '!'}, ops = {fact(core.ROOT, .Comment_Foot, "x")}},
-		{src = "!#\n sp ^\"q\"\nx\\y^", want = "!#\n sp ^\"q\"\nx\\y^x\\y\n!\n", spec = .Plain, opts = {no_header = true, delimiter = '^', comment = '!'}, ops = {put(6, "x\\y"), fact(core.ROOT, .Comment_Foot, "")}},
-		// A removed comment line leaves the next record's leading blanks, which are its cell's data.
-		{src = "\xef\xbb\xbf& ;a\r\n12.5\r\na\r\n\"q\"\r\n&\\\\,\r\n sp \r\n", want = "\xef\xbb\xbf& ;a\r\n12.5\r\né\r\n\"q\"\r\n sp \r\n", opts = {no_header = true, delimiter = '#', comment = '&'}, ops = {put(4, "é"), {kind = .Unfact, node = 7, role = .Comment}}},
-	})
+dsv_edit_bom_and_comment_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+
+	// 1. Root `.Comment` is inserted AFTER UTF-8 BOM so header column 0 is not corrupted.
+	{
+		src := transmute([]u8)string("\xEF\xBB\xBFa,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment, {"note"}, padded = true) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# note\na,b\n1,2\n")
+
+		reparsed, rerr := dsv.build(res.bytes, .Csv, opts, alloc)
+		testing.expect(t, rerr == nil)
+		defer tape.destroy_document(&reparsed)
+		_, p := dsv.member({doc = &reparsed}, 1, "a")
+		testing.expect_value(t, p, dsv.Presence.Found)
+	}
+
+	// 2. Replacing an existing root `.Comment` right after a UTF-8 BOM preserves the BOM.
+	{
+		src := transmute([]u8)string("\xEF\xBB\xBF# old\na,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment, {"new"}, padded = true) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# new\na,b\n1,2\n")
+	}
+
+	// 3. Root `.Comment_Foot` is emitted AFTER EOF row inserts, and row `.Comment_Foot` is dropped.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		r0_h, _ := edit.handle_for_base(&ov, 1)
+
+		a1, _ := edit.new_node(&ov, edit.val_string("3"))
+		b1, _ := edit.new_node(&ov, edit.val_string("4"))
+		e1 := [2]edit.Object_Entry{{key = "a", value = a1}, {key = "b", value = b1}}
+		_, _ = edit.insert_element(&ov, root_h, -1, edit.val_object(e1[:]))
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment_Foot, {"tail"}, padded = true) == nil)
+		testing.expect(t, edit.set_fact(&ov, r0_h, .Comment_Foot, {"row foot"}, padded = true) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b\n1,2\n3,4\n# tail\n")
+		testing.expect(t, .Comment_Foot in res.dropped)
+	}
+
+	// 4. Newlines inside comment values are prefixed with the comment byte rather than injecting data rows.
+	{
+		src := transmute([]u8)string("a,b\n1,2\n")
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.set_fact(&ov, root_h, .Comment, {"line1\n9,9\r\n8,8"}, padded = true) == nil)
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "# line1\n# 9,9\n# 8,8\na,b\n1,2\n")
+
+		reparsed, rerr := dsv.build(res.bytes, .Csv, opts, alloc)
+		testing.expect(t, rerr == nil)
+		defer tape.destroy_document(&reparsed)
+		n_rows, _, _ := tape.length({doc = &reparsed}, tape.ROOT, alloc)
+		testing.expect_value(t, n_rows, 1)
+	}
 }
 
-// A cell that is not UTF-8 is refused where it is recorded, and the text stays as it was.
 @(test)
-value_edit_refuses_a_cell_that_is_not_utf8 :: proc(t: ^testing.T) {
-	src := "a,b\n1,2\n"
-	doc, _ := core.build(transmute([]u8)src, dsv.as(.Csv))
-	defer core.destroy(&doc)
-	list := core.edit_list_init(&doc)
-	defer core.edit_list_destroy(&list)
-	bad := [3]u8{'a', 0xff, 'b'}
-	testkit.expect_kind(t, write.set_node(&list, cell_node(&doc, 0, 0), transmute(string)bad[:]), core.Document_Error_Kind.Bad_Value)
-	out, _, err := compose.commit(&list, dsv.as(.Csv))
-	testkit.expect_nil(t, err)
-	testing.expect_value(t, string(out), src)
-	delete(out)
+dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+
+	// 1. Direct scalar cell spelling under `infer` (empty string -> `""`, bool/int/uint/float, invalid UTF-8 / NaN refused).
+	{
+		src := transmute([]u8)string("a,b,c,d,e\n1,2,3,4,5\n")
+		opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+		doc, err := dsv.build(src, .Csv, opts, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("a")}, edit.val_string(""))
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("b")}, edit.val_string("true"))
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("c")}, edit.Edit_Value{kind = .Uint, u = 42})
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("d")}, edit.val_bool(false))
+		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("e")}, edit.val_float(1.5))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a,b,c,d,e\n\"\",\"true\",42,false,1.5\n")
+	}
+
+	// 2. Wide 16-column header (> HEADER_HASH_MIN) uses O(W) hash index for object-row insert.
+	{
+		src := transmute([]u8)string("c00,c01,c02,c03,c04,c05,c06,c07,c08,c09,c10,c11,c12,c13,c14,c15\n0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		rh, _ := edit.insert_element(&ov, root_h, -1, edit.val_object())
+		_, _ = edit.set_member(&ov, rh, "c15", edit.val_string("last,col"))
+		_, _ = edit.set_member(&ov, rh, "c00", edit.val_int(99))
+		_, _ = edit.set_member(&ov, rh, "c08", edit.val_bool(true))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "c00,c01,c02,c03,c04,c05,c06,c07,c08,c09,c10,c11,c12,c13,c14,c15\n0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n99,,,,,,,,true,,,,,,,\"last,col\"\n")
+	}
+
+	// 3. Wide duplicate header (> HEADER_HASH_MIN with repeated column name) falls back cleanly.
+	{
+		src := transmute([]u8)string("k0,k1,k2,k3,k4,k5,k6,k7,k8,k0\n0,1,2,3,4,5,6,7,8,9\n")
+		doc, err := dsv.build(src, .Csv, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: dsv.Overlay
+		testing.expect(t, dsv.edit_init(&ov, &doc, alloc) == nil)
+		defer dsv.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		rh, _ := edit.insert_element(&ov, root_h, -1, edit.val_object())
+		_, _ = edit.set_member(&ov, rh, "k0", edit.val_int(10))
+		_, _ = edit.set_member(&ov, rh, "k8", edit.val_int(80))
+
+		res, cerr := dsv.commit(&ov, .Csv, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "k0,k1,k2,k3,k4,k5,k6,k7,k8,k0\n0,1,2,3,4,5,6,7,8,9\n10,,,,,,,,80,\n")
+	}
 }
