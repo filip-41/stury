@@ -60,6 +60,7 @@ Run_Options :: struct {
 // Prepares a run of `prog` over heap `h`, its variables `globals` by slot of `Program.globals`, a missing one null.
 // The run borrows the globals, the hooks, the cancel flag and the program.
 // `steps` bounds the evaluations of each `run_value`, 0 for no bound.
+@(private)
 run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks = nil, steps := 0, cancel: ^u32 = nil) {
 	run.m = {h = h, prog = prog, hooks = hooks, empty = prog.empty, budget = steps, cancel = cancel}
 	g := make([]query.Value, len(prog.globals), h.allocator)
@@ -69,10 +70,12 @@ run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []que
 	run.m.globals = g
 }
 
+@(private)
 run_init_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, opts: Run_Options) {
 	run_init_steps(run, prog, h, globals, opts.hooks, opts.steps, opts.cancel)
 }
 
+@(private)
 run_init_hooks_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks, opts: Run_Options) {
 	run_init_steps(run, prog, h, globals, hooks if hooks != nil else opts.hooks, opts.steps, opts.cancel)
 }

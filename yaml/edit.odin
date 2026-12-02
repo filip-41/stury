@@ -111,13 +111,6 @@ commit :: proc(
 	return Commit_Result{bytes = out, dropped = cx.dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
 }
 
-commit_as :: proc(ov: ^Overlay, spec: Spec, opts := Edit_Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (Commit_Result, Edit_Error) {
-	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
-	o := opts
-	o.target = as(spec)
-	return commit(ov, spec, o, allocator, yaml_opts)
-}
-
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
@@ -136,13 +129,7 @@ commit_document :: proc(
 	return doc, res, nil
 }
 
-commit_document_as :: proc(ov: ^Overlay, spec: Spec, opts := Edit_Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (tape.Document, Commit_Result, Edit_Error) {
-	if spec > max(Spec) { return {}, {}, tape.Bad_Option{"spec"} }
-	o := opts
-	o.target = as(spec)
-	return commit_document(ov, spec, o, allocator, yaml_opts)
-}
-
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,

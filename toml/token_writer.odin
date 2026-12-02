@@ -17,7 +17,7 @@ Writer :: struct {
 // procedure, which `writer_end` returns. `opts.node`, `opts.framing` and `opts.format` are `Bad_Option`, and so are
 // options `write` refuses.
 @(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Toml_1_0, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
+writer_start :: proc(w: ^Writer, spec := Spec.Toml_1_1, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
 	write_check(u8(spec), opts) or_return
 	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
 }

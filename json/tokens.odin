@@ -15,7 +15,7 @@ Writer :: struct {
 	opts: Write_Options,
 }
 
-// Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
+// Starts `w` to write a JSON text under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
 // procedure, which `writer_end` returns. `opts.framing` makes each root value a record and lets there be any number of
 // them. `opts.node`, `opts.sort_keys` and `opts.format` have no meaning for tokens, and `opts.format` is
 // `Bad_Option{"format"}`.

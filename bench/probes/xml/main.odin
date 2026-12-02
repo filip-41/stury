@@ -510,7 +510,7 @@ Edit_Case :: struct {
 
 bench_edit :: proc(c: ^Edit_Case) -> u64 {
 	if c.do_splice {
-		spliced, res, err := xml.commit_document(&c.ov, c.opts, context.allocator)
+		spliced, res, err := xml.commit_document(&c.ov, nil, c.opts, context.allocator)
 		if err != nil {
 			probe_fail("xml probe: commit_document failed: %v", err)
 		}
@@ -518,7 +518,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
-	res, err := xml.commit(&c.ov, c.opts, context.allocator)
+	res, err := xml.commit(&c.ov, nil, c.opts, context.allocator)
 	if err != nil {
 		probe_fail("xml probe: commit failed: %v", err)
 	}
@@ -528,7 +528,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 
 parity_edit :: proc(c: ^Edit_Case) -> string {
 	if c.do_splice {
-		spliced, res, err := xml.commit_document(&c.ov, c.opts, context.allocator)
+		spliced, res, err := xml.commit_document(&c.ov, nil, c.opts, context.allocator)
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
@@ -536,7 +536,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
-	res, err := xml.commit(&c.ov, c.opts, context.allocator)
+	res, err := xml.commit(&c.ov, nil, c.opts, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}

@@ -27,13 +27,13 @@ import "stury:lib/ops/write"
 // caller owns. `plan` is the plan of `T` that `plan_make` made, which a call that writes many values of one type makes
 // once, else nil. A `Raw` member or a `time.Time` outside years 0 to 9999 is `Bad_Option` naming it, and a value with no
 // TOML spelling, a null or a non-finite float, is `Refused`.
-marshal :: proc(value: ^$T, spec := Spec.Toml_1_0, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
+marshal :: proc(value: ^$T, spec := Spec.Toml_1_1, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
 	return marshal_run({}, value, T, spec, opts, plan, allocator)
 }
 
 // `marshal` into `sink`, through a buffer of `write.SINK_BYTES` from `allocator`. On a refusal or a failed sink the
 // sink may hold a prefix of the text.
-marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Toml_1_0, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
+marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Toml_1_1, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
 		return Bad_Option{"sink"}
 	}

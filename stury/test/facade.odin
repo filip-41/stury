@@ -722,3 +722,166 @@ universal_marshal_and_unmarshal_all_formats :: proc(t: ^testing.T) {
 	_, nil_merr := stury.marshal(&want, nil)
 	testing.expect_value(t, nil_merr, stury.Write_Error(tape.Bad_Option{"to"}))
 }
+
+@(test)
+facade_unified_destroy_overlay_helpers_and_emit_types :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Exported emit proc types and unified `stury.destroy` across query, schema, diff, and overlay handles.
+	jq_fn: stury.Jq_Emit_Proc = proc(_: rawptr, _: []u8) -> bool { return true }
+	jp_fn: stury.Jsonpath_Emit_Proc = proc(_: rawptr, _: []u8, _: string) -> bool { return true }
+
+	jqp, jq_errs := stury.jq_compile(".")
+	testing.expect_value(t, len(jq_errs), 0)
+	defer stury.destroy(jqp)
+	jq_res := stury.jq_run(jqp, transmute([]u8)string(`{"a":1}`), json.Spec.Json, jq_fn)
+	defer stury.destroy(&jq_res)
+	testing.expect_value(t, jq_res.err, stury.Query_Error.None)
+
+	jpp, jp_err := stury.jsonpath_compile("$.a")
+	testing.expect(t, jp_err.kind == .None && jpp != nil)
+	defer stury.destroy(jpp)
+	jp_res := stury.jsonpath_eval(jpp, transmute([]u8)string(`{"a":1}`), json.Spec.Json, jp_fn)
+	testing.expect_value(t, jp_res.err, stury.Query_Error.None)
+
+	sc, sc_err := stury.schema_compile(transmute([]u8)string(`{"type":"object"}`))
+	testing.expect_value(t, sc_err.kind, .None)
+	defer stury.destroy(sc)
+	chk := stury.check_schema(transmute([]u8)string(`{"a":1}`), json.Spec.Json, sc)
+	defer stury.destroy(&chk)
+	testing.expect(t, chk.valid)
+
+	bad_sc, bad_err := stury.schema_compile(transmute([]u8)string(`{bad`))
+	testing.expect(t, bad_sc == nil && bad_err.kind != .None)
+	stury.destroy(&bad_err)
+
+	dres, derr := stury.diff(transmute([]u8)string(`{"a":1}`), json.Spec.Json, transmute([]u8)string(`{"a":2}`), json.Spec.Json)
+	testing.expect_value(t, derr, nil)
+	defer stury.destroy(&dres)
+	testing.expect_value(t, len(dres.changes), 1)
+
+	// Overlay `val_*` helpers + `del_path` + unified `stury.destroy`.
+	doc, berr := stury.build(transmute([]u8)string(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"drop":9}`), json.Spec.Json)
+	testing.expect_value(t, berr, nil)
+	defer stury.destroy(&doc)
+
+	ov: stury.Overlay
+	testing.expect_value(t, stury.edit_init(&ov, &doc), nil)
+	defer stury.destroy(&ov)
+	_, e1 := stury.set_path(&ov, {tape.Name("a")}, stury.val_null())
+	_, e2 := stury.set_path(&ov, {tape.Name("b")}, stury.val_bool(true))
+	_, e3 := stury.set_path(&ov, {tape.Name("c")}, stury.val_uint(42))
+	_, e4 := stury.set_path(&ov, {tape.Name("d")}, stury.val_float(1.5))
+	_, e5 := stury.set_path(&ov, {tape.Name("e")}, stury.val_raw("[1,2]"))
+	_, e6 := stury.set_path(&ov, {tape.Name("f")}, stury.val_array())
+	_, e7 := stury.set_path(&ov, {tape.Name("g")}, stury.val_object())
+	e8 := stury.del_path(&ov, {tape.Name("drop")})
+	testing.expect(t, e1 == nil && e2 == nil && e3 == nil && e4 == nil && e5 == nil && e6 == nil && e7 == nil && e8 == nil)
+
+	cres, cerr := stury.commit(&ov)
+	testing.expect_value(t, cerr, nil)
+	defer stury.destroy(&cres)
+	got := string(cres.bytes)
+	testing.expect(t, strings.contains(got, `"a":null`) && strings.contains(got, `"c":42`) && !strings.contains(got, `"drop"`))
+}
+
+@(test)
+out_of_range_spec_and_foreign_edit_targets_return_bad_option :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	want_spec := tape.Error(tape.Bad_Option{"spec"})
+	want_edit_spec := dsv.Edit_Error(tape.Bad_Option{"spec"})
+	want_edit_target := dsv.Edit_Error(tape.Bad_Option{"target"})
+	steps := []tape.Step{tape.Name("a")}
+	paths := [?][]tape.Step{steps}
+	dem, dem_err := tape.demand_of(paths[:])
+	testing.expect_value(t, dem_err, nil)
+	defer tape.destroy(&dem)
+
+	// dsv out-of-range Spec
+	dsv_src := transmute([]u8)string("a,b\n1,2\n")
+	testing.expect_value(t, dsv.validate(dsv_src, dsv.Spec(99)), want_spec)
+	_, e_db := dsv.build(dsv_src, dsv.Spec(99))
+	testing.expect_value(t, e_db, want_spec)
+	_, e_df := dsv.find(dsv_src, steps, dsv.Spec(99))
+	testing.expect_value(t, e_df, want_spec)
+	_, e_ds := dsv.scan(dsv_src, &dem, dsv.Spec(99))
+	testing.expect_value(t, e_ds, want_spec)
+
+	dsv_doc, dsv_berr := dsv.build(dsv_src, .Csv)
+	testing.expect_value(t, dsv_berr, nil)
+	defer tape.destroy(&dsv_doc)
+	dsv_ov: dsv.Overlay
+	testing.expect_value(t, dsv.edit_init(&dsv_ov, &dsv_doc), nil)
+	defer dsv.edit_destroy(&dsv_ov)
+	_, dsv_es := dsv.commit(&dsv_ov, dsv.Spec(99))
+	testing.expect_value(t, dsv_es, want_edit_spec)
+	_, dsv_et := dsv.commit(&dsv_ov, nil, {target = json.as(.Json)})
+	testing.expect_value(t, dsv_et, want_edit_target)
+
+	// xml out-of-range Spec & commit(ov, spec)
+	xml_src := transmute([]u8)string("<r><a>1</a></r>")
+	testing.expect_value(t, xml.validate(xml_src, xml.Spec(99)), want_spec)
+	_, e_xb := xml.build(xml_src, xml.Spec(99))
+	testing.expect_value(t, e_xb, want_spec)
+	_, e_xf := xml.find(xml_src, steps, xml.Spec(99))
+	testing.expect_value(t, e_xf, want_spec)
+	_, e_xs := xml.scan(xml_src, &dem, xml.Spec(99))
+	testing.expect_value(t, e_xs, want_spec)
+
+	xml_doc, xml_berr := xml.build(xml_src, .Xml)
+	testing.expect_value(t, xml_berr, nil)
+	defer tape.destroy(&xml_doc)
+	xml_ov: xml.Overlay
+	testing.expect_value(t, xml.edit_init(&xml_ov, &xml_doc), nil)
+	defer xml.edit_destroy(&xml_ov)
+	_, xml_es := xml.commit(&xml_ov, xml.Spec(99))
+	testing.expect_value(t, xml_es, want_edit_spec)
+	_, xml_et := xml.commit(&xml_ov, nil, {target = json.as(.Json)})
+	testing.expect_value(t, xml_et, want_edit_target)
+
+	// html out-of-range Spec & commit(ov, .Fragment)
+	html_src := transmute([]u8)string("<div><p>1</p></div>")
+	testing.expect_value(t, html.validate(html_src, html.Spec(99)), want_spec)
+	_, e_hb := html.build(html_src, html.Spec(99))
+	testing.expect_value(t, e_hb, want_spec)
+	_, e_hf := html.find(html_src, steps, html.Spec(99))
+	testing.expect_value(t, e_hf, want_spec)
+	_, e_hs := html.scan(html_src, &dem, html.Spec(99))
+	testing.expect_value(t, e_hs, want_spec)
+
+	html_doc, html_berr := html.build(html_src, .Fragment)
+	testing.expect_value(t, html_berr, nil)
+	defer tape.destroy(&html_doc)
+	html_ov: html.Overlay
+	testing.expect_value(t, html.edit_init(&html_ov, &html_doc), nil)
+	defer html.edit_destroy(&html_ov)
+	_, html_es := html.commit(&html_ov, html.Spec(99))
+	testing.expect_value(t, html_es, want_edit_spec)
+	_, html_et := html.commit(&html_ov, nil, {target = json.as(.Json)})
+	testing.expect_value(t, html_et, want_edit_target)
+	hres, html_ok := html.commit(&html_ov, .Fragment)
+	testing.expect_value(t, html_ok, nil)
+	stury.destroy(&hres)
+
+	// cbor out-of-range Spec & foreign target
+	cbor_src := []u8{0xA1, 0x61, 'a', 0x01}
+	testing.expect_value(t, cbor.validate(cbor_src, cbor.Spec(99)), want_spec)
+	_, e_cb := cbor.build(cbor_src, cbor.Spec(99))
+	testing.expect_value(t, e_cb, want_spec)
+	_, e_cf := cbor.find(cbor_src, steps, cbor.Spec(99))
+	testing.expect_value(t, e_cf, want_spec)
+	_, e_cs := cbor.scan(cbor_src, &dem, cbor.Spec(99))
+	testing.expect_value(t, e_cs, want_spec)
+
+	cbor_doc, cbor_berr := cbor.build(cbor_src, .Cbor)
+	testing.expect_value(t, cbor_berr, nil)
+	defer tape.destroy(&cbor_doc)
+	cbor_ov: cbor.Overlay
+	testing.expect_value(t, cbor.edit_init(&cbor_ov, &cbor_doc), nil)
+	defer cbor.edit_destroy(&cbor_ov)
+	_, cbor_es := cbor.commit(&cbor_ov, cbor.Spec(99))
+	testing.expect_value(t, cbor_es, want_edit_spec)
+	_, cbor_et := cbor.commit(&cbor_ov, nil, {target = json.as(.Json)})
+	testing.expect_value(t, cbor_et, want_edit_target)
+}

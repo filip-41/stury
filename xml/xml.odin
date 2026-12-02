@@ -61,7 +61,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, a
 		}
 		return validate_as(src, .Xml, false, opts, allocator)
 	}
-	runtime.panic_contextless("xml: spec out of range")
+	return tape.Bad_Option{"spec"}
 }
 
 // Builds a document of `src`, with its comments, instructions, declarations and attributes as facts. Its nodes point
@@ -97,7 +97,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 		}
 		return doc, err
 	}
-	panic("xml: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // The first value `path` reaches in `src`, read with no document, or why none was reached. A name step matches an
@@ -123,7 +123,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Xml, read 
 		}
 		return find_as(src, path, .Xml, false, read, opts, allocator)
 	}
-	panic("xml: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // Builds a document of the nodes of `src` that the paths of `demand` reach, as `json.scan` does, with `Demand.facts`
@@ -147,7 +147,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Xml, re
 		}
 		return scan_as(src, demand, .Xml, false, read, opts, allocator)
 	}
-	panic("xml: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // Walks `src` as `S` for hook `h` from its registers `regs`, the walk the reads above run. Returns where the text ends

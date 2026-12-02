@@ -34,7 +34,7 @@ Records :: struct {
 // not take and a text in pieces under `.Members` or `.Elements` end the records with `tape.Bad_Option` before any is
 // read. Under `.Concatenated` a text in pieces holds one record, the whole text, so no batch gives it before the last
 // window, which must hold the text from its first byte.
-records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Toml_1_0, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
+records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Toml_1_1, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
 	r.src, r.framing, r.spec, r.opts, r.member, r.release, r.allocator, r.path = src, framing, spec, opts, NIL, records_close, context.allocator, path
 	if spec > max(Spec) {
 		r.err, r.at = tape.Bad_Option{"spec"}, .Done

@@ -1937,7 +1937,7 @@ exec_dsv_fast_json_parallel :: proc(
 			slot.records += 1
 			slot.emitted += 1
 
-			// Zero-escape single-reserve fast path when all cells are plain unquoted ASCII/UTF-8 (100% of `table.csv`).
+			// Zero-escape single-reserve fast path when all cells are plain unquoted ASCII/UTF-8.
 			if !had_quoted && !needs_esc {
 				extra := leads_total + (row_hi - row_lo) + width * 4 + 4
 				if aerr := buf_ensure(&slot.buf, extra); aerr != nil {

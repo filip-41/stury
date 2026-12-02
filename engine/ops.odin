@@ -376,11 +376,11 @@ edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{
 	switch s in resolved {
 	case json.Spec:    return json.commit(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit(ov, s, eff_opts, allocator)
-	case xml.Spec:     return xml.commit(ov, eff_opts, allocator)
+	case xml.Spec:     return xml.commit(ov, s, eff_opts, allocator)
 	case dsv.Spec:     return dsv.commit(ov, s, eff_opts, allocator)
 	case cbor.Spec:    return cbor.commit(ov, s, eff_opts, allocator)
 	case yaml.Spec:    return yaml.commit(ov, s, eff_opts, allocator, yaml_opts)
-	case html.Spec:    return html.commit(ov, eff_opts, allocator)
+	case html.Spec:    return html.commit(ov, s, eff_opts, allocator)
 	case msgpack.Spec: return msgpack.commit(ov, s, eff_opts, allocator)
 	case nil:
 	}
@@ -399,11 +399,11 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 	switch s in resolved {
 	case json.Spec:    return json.commit_document(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit_document(ov, s, eff_opts, allocator)
-	case xml.Spec:     return xml.commit_document(ov, eff_opts, allocator)
+	case xml.Spec:     return xml.commit_document(ov, s, eff_opts, allocator)
 	case dsv.Spec:     return dsv.commit_document(ov, s, eff_opts, allocator)
 	case cbor.Spec:    return cbor.commit_document(ov, s, eff_opts, allocator)
 	case yaml.Spec:    return yaml.commit_document(ov, s, eff_opts, allocator, yaml_opts)
-	case html.Spec:    return html.commit_document(ov, eff_opts, allocator)
+	case html.Spec:    return html.commit_document(ov, s, eff_opts, allocator)
 	case msgpack.Spec: return msgpack.commit_document(ov, s, eff_opts, allocator)
 	case nil:
 	}

@@ -40,13 +40,13 @@ WRITE_SLOP :: 512
 // decimal text, a key that is a container, a duplicate key, and a root that is no object. `indent` and `tab` indent
 // each level of table by that much, `sort_keys` writes the members of each table in the order of their keys' texts,
 // and `ascii` escapes non-ASCII code points in strings and keys. `framing` has no meaning and is `Bad_Option`.
-write :: proc(doc: ^tape.Document, spec := Spec.Toml_1_0, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
+write :: proc(doc: ^tape.Document, spec := Spec.Toml_1_1, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
 }
 
 // `write` into `sink`, through a buffer of `write.SINK_BYTES` from `allocator`. A sink with no procedure is
 // `Bad_Option{"sink"}`. On a refusal or a failed sink the sink may hold a prefix of the text.
-write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Toml_1_0, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Toml_1_1, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
 }
 

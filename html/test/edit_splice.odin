@@ -115,7 +115,7 @@ commit_document_splices_accurately :: proc(t: ^testing.T) {
 	hdiv, _ := edit.handle_for_base(&ov, at_node(&base, "html", "body", "div"))
 	testing.expect_value(t, edit.set_fact(&ov, hdiv, .Attribute, {"9"}, "K"), nil)
 
-	new_doc, res, cerr := html.commit_document(&ov, {own_src = false}, alloc)
+	new_doc, res, cerr := html.commit_document(&ov, nil, {own_src = false}, alloc)
 	testing.expect_value(t, cerr, nil)
 	defer edit.destroy_commit_result(&res)
 	defer html.destroy(&new_doc)
@@ -180,7 +180,7 @@ deep_tree_and_long_tag_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, hperr, nil)
 	testing.expect_value(t, edit.set(&ov, hp, edit.val_base_ref(sec_node)), nil)
 
-	res, cerr := html.commit(&ov, {}, alloc)
+	res, cerr := html.commit(&ov, nil, {}, alloc)
 	testing.expect_value(t, cerr, nil)
 	edit.destroy_commit_result(&res)
 
@@ -199,7 +199,7 @@ deep_tree_and_long_tag_edits :: proc(t: ^testing.T) {
 	_, lse2 := edit.set_path(&lov, {tape.Name(strings.repeat("z", 270, context.temp_allocator)), tape.Name("p")}, edit.val_string("ok"))
 	testing.expect(t, lse1 == nil && lse2 == nil)
 
-	lnew, lres, lcerr := html.commit_document(&lov, {}, alloc)
+	lnew, lres, lcerr := html.commit_document(&lov, nil, {}, alloc)
 	testing.expect_value(t, lcerr, nil)
 	defer edit.destroy_commit_result(&lres)
 	defer html.destroy(&lnew)
@@ -262,7 +262,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		_, ierr := edit.insert_member(&ov, hp, -1, "c", edit.val_bool(false))
 		testing.expect(t, serr == nil && ierr == nil)
 
-		new_doc, res, cerr := html.commit_document(&ov, {}, alloc)
+		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		defer html.destroy(&new_doc)
@@ -308,7 +308,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		hp, _ := edit.handle_for_base(&ov, p_n)
 		testing.expect_value(t, edit.set(&ov, hp, edit.val_string("after")), nil)
 
-		new_doc, res, cerr := html.commit_document(&ov, {}, alloc)
+		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		defer html.destroy(&new_doc)
@@ -339,7 +339,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr, nil)
 
 		// Verify `text_past` inherits caller `context` cleanly when `temp_allocator` rejects.
-		new_doc, res, cerr := html.commit_document(&ov, {}, alloc)
+		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		defer html.destroy(&new_doc)
@@ -365,7 +365,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		s2a := edit.set(&ov2, h0, edit.val_string("X"))
 		s2b := edit.set(&ov2, h1, edit.val_string("ZZZ"))
 		testing.expect(t, s2a == nil && s2b == nil)
-		nd2, res2, c2 := html.commit_document(&ov2, {}, alloc)
+		nd2, res2, c2 := html.commit_document(&ov2, nil, {}, alloc)
 		testing.expect_value(t, c2, nil)
 		defer edit.destroy_commit_result(&res2)
 		defer html.destroy(&nd2)
@@ -410,7 +410,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.set_fact(&ov, copy_h, .Attribute, {"9"}, "k"), nil)
 		_ = hdiv
 
-		nd, res, cerr := html.commit_document(&ov, {}, alloc)
+		nd, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		defer html.destroy(&nd)
@@ -430,7 +430,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		vr, _ := edit.ensure_root(&vov)
 		ih, _ := edit.insert_member(&vov, vr, -1, "img", edit.val_base_ref(at_node(&vdoc, "div", "img")))
 		testing.expect_value(t, edit.set_fact(&vov, ih, .Comment_Foot, {"bad"}), nil)
-		_, bad_void_ref := html.commit(&vov, {}, alloc)
+		_, bad_void_ref := html.commit(&vov, nil, {}, alloc)
 		expect_refusal(t, bad_void_ref, .Fact_No_Place)
 
 		// `.Base_Ref` on `<svg>` allows SVG mixed-case attribute `viewBox` via `node_base_container`.
@@ -443,7 +443,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		sr, _ := edit.ensure_root(&sov)
 		svgh, _ := edit.insert_member(&sov, sr, -1, "svg", edit.val_base_ref(at_node(&sdoc, "svg")))
 		testing.expect_value(t, edit.set_fact(&sov, svgh, .Attribute, {"0 0 2 2"}, "viewBox"), nil)
-		sres, scerr := html.commit(&sov, {}, alloc)
+		sres, scerr := html.commit(&sov, nil, {}, alloc)
 		testing.expect_value(t, scerr, nil)
 		edit.destroy_commit_result(&sres)
 	}

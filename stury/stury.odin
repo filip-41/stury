@@ -102,8 +102,17 @@ edit_init :: ops_edit.init
 edit_destroy :: ops_edit.destroy
 destroy_commit_result :: ops_edit.destroy_commit_result
 set_path :: ops_edit.set_path
+del_path :: ops_edit.del_path
+val_null :: ops_edit.val_null
+val_bool :: ops_edit.val_bool
 val_int :: ops_edit.val_int
+@(require_results)
+val_uint :: proc "contextless" (u: u64) -> ops_edit.Edit_Value { return {kind = .Uint, u = u} }
+val_float :: ops_edit.val_float
 val_string :: ops_edit.val_string
+val_raw :: ops_edit.val_raw
+val_array :: ops_edit.val_array
+val_object :: ops_edit.val_object
 
 // Lifecycle and schema helpers.
 destroy :: proc {
@@ -115,6 +124,15 @@ destroy :: proc {
 	tape.destroy_records,
 	ops_css.destroy_found,
 	destroy_attributes_impl,
+	destroy_diff,
+	destroy_commit_result,
+	destroy_check_result,
+	edit_destroy,
+	schema_destroy,
+	schema_error_destroy,
+	jq_destroy,
+	jq_run_result_destroy,
+	jsonpath_destroy,
 }
 destroy_diff :: ops_diff.destroy_result
 

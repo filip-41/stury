@@ -17,11 +17,8 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
 
-edit_init :: proc(ov: ^Overlay, doc: ^tape.Document, allocator := context.allocator) -> Edit_Error {
-	return edit.init(ov, doc, allocator)
-}
-
-edit_destroy :: proc(ov: ^Overlay) { edit.destroy(ov) }
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 @(private = "file")
 Edit_Build_Ctx :: struct { spec: Spec, opts: Options }
@@ -39,27 +36,26 @@ edit_build_opts :: proc "contextless" (base: ^tape.Document, ov: ^Overlay = nil,
 	return opts
 }
 
-commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
+commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	if ov == nil || ov.base == nil { return {}, edit.refuse(.No_Document, "commit requires an initialized overlay") }
-	if opts.target != nil && opts.target != as(.Html) && opts.target != as(.Fragment) { return {}, tape.Bad_Option{"target"} }
-	spec := spec_of_target(ov.base, opts.target)
 	eff_opts := opts
-	eff_opts.target = as(spec)
+	eff_opts.target = as(resolved)
 
 	pre_check_overlay(ov) or_return
-	eb := Edit_Build_Ctx{spec = spec, opts = edit_build_opts(ov.base, ov)}
+	eb := Edit_Build_Ctx{spec = resolved, opts = edit_build_opts(ov.base, ov)}
 
 	if ov.root != edit.NO_HANDLE {
 		if rn, ok := edit.get_node(ov, ov.root); ok && rn.state == .Replaced && rn.val.kind == .Raw {
-			return commit_raw_root(ov, rn, spec, eb.opts, allocator)
+			return commit_raw_root(ov, rn, resolved, eb.opts, allocator)
 		}
 	}
 
 	mspec := edit.Markup_Spec {
-		target         = as(spec),
+		target         = as(resolved),
 		self_closing   = false,
 		case_fold      = true,
-		multi_root     = spec == .Fragment,
+		multi_root     = resolved == .Fragment,
 		element        = html_element_of,
 		is_name        = html_is_markup_name_bytes,
 		is_void        = is_void_ci,
@@ -74,7 +70,7 @@ commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.alloca
 
 	if len(read_ons) == 0 {
 		res = edit.commit_markup(ov, &mspec, eff_opts, allocator) or_return
-		if rerr := reread_verify(ov, spec, eb.opts, res.bytes, allocator, false); rerr != nil {
+		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, false); rerr != nil {
 			edit.destroy_commit_result(&res)
 			return {}, rerr
 		}
@@ -92,7 +88,7 @@ commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.alloca
 				return {}, cerr
 			}
 		}
-		if rerr := reread_verify(ov, spec, eb.opts, res.bytes, allocator, true); rerr != nil {
+		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, true); rerr != nil {
 			edit.destroy_commit_result(&res)
 			if keep { continue }
 			return {}, rerr
@@ -102,17 +98,18 @@ commit :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.alloca
 	return {}, err
 }
 
-commit_document :: proc(ov: ^Overlay, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
-	res = commit(ov, opts, allocator) or_return
+commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	res = commit(ov, resolved, opts, allocator) or_return
 	defer if err != nil { edit.destroy_commit_result(&res) }
-	spec := spec_of_target(ov.base, opts.target)
 	eff_opts := opts
-	eff_opts.target = as(spec)
-	eb := Edit_Build_Ctx{spec = spec, opts = edit_build_opts(ov.base, ov, len(res.bytes))}
+	eff_opts.target = as(resolved)
+	eb := Edit_Build_Ctx{spec = resolved, opts = edit_build_opts(ov.base, ov, len(res.bytes))}
 	doc = edit.splice_document(ov.base, &res, eff_opts, html_walk_fragment_cb, &eb, html_full_build_cb, &eb, allocator) or_return
 	return doc, res, nil
 }
 
+@(private)
 walk_fragment :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec := Spec.Fragment, allocator := context.allocator) -> (edit.Fragment_Tape, tape.Error) {
 	return walk_fragment_with_opts(src, range, ctx, spec, edit_build_opts(ctx.base, nil, int(range.hi - range.lo)), allocator)
 }
@@ -137,10 +134,33 @@ walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fra
 }
 
 @(private = "file")
-spec_of_target :: #force_inline proc "contextless" (base: ^tape.Document, target: ^tape.Format) -> Spec {
-	if target == as(.Fragment) { return .Fragment }
-	if target == as(.Html) { return .Html }
-	return .Fragment if base != nil && base.format == as(.Fragment) else .Html
+html_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f == as(.Html) { return .Html, true }
+	if f == as(.Fragment) { return .Fragment, true }
+	return .Html, false
+}
+
+@(private = "file", require_results)
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Html, tape.Bad_Option{"spec"}
+	}
+	if opts.target != nil {
+		s, ok := html_spec_of(opts.target)
+		if !ok {
+			return .Html, tape.Bad_Option{"target"}
+		}
+		return s, nil
+	}
+	if s, ok := spec.?; ok {
+		return s, nil
+	}
+	if ov != nil && ov.base != nil {
+		if s, ok := html_spec_of(ov.base.format); ok {
+			return s, nil
+		}
+	}
+	return .Html, nil
 }
 
 @(private = "file")

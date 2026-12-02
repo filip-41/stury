@@ -30,7 +30,7 @@ plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context
 
 // Reads `src`, a text of `spec`, into `target`, as `typed.read` reads. A key is never repeated, as a repeat is a fault.
 @(require_results)
-unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Toml_1_0, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
+unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Toml_1_1, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 

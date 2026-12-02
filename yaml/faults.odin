@@ -43,7 +43,7 @@ Detail :: enum u8 {
 }
 
 // A YAML text's rules, indexed by `Detail`. Every fault the walk returns points to this table.
-@(rodata)
+@(private, rodata)
 RULES := tape.Rules {
 	"yaml",
 	{

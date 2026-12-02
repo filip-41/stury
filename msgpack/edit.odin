@@ -85,6 +85,7 @@ commit_document :: proc(
 }
 
 // Walks ONLY `src[range.lo:range.hi]` as one MessagePack item and shifts offsets by `range.lo`.
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,

@@ -5,7 +5,7 @@ import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Streaming YAML 1.2 walk driving v2 `hook.Protocol` hooks (`Rooms`, `Levels`, `Skips`, `Keeps`, `Budget.{depth, steps,
+// Streaming YAML 1.2 walk driving `hook.Protocol` hooks (`Rooms`, `Levels`, `Skips`, `Keeps`, `Budget.{depth, steps,
 // expansion, memory}`) cleanly in a single pass with explicit heap parser stacks.
 
 @(private)

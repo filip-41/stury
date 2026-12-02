@@ -80,7 +80,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, 
 	case .Length_First:
 		return validate_as(src, .Length_First, true, opts, allocator) if lax else validate_as(src, .Length_First, false, opts, allocator)
 	}
-	runtime.panic_contextless("cbor: spec out of range")
+	return tape.Bad_Option{"spec"}
 }
 
 // Builds a document of every item in `src` read as `spec`, with keys as written and tags as facts, and the members of
@@ -123,7 +123,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, all
 		if lax { return build_as(src, .Length_First, true, opts, allocator) }
 		return build_as(src, .Length_First, false, opts, allocator)
 	}
-	panic("cbor: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // The first value `path` reaches in `src`, an item of `spec`, read with no document, or why none was reached. Allocates
@@ -147,7 +147,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Cbor, read
 		if lax { return find_as(src, path, .Length_First, true, read, opts, allocator) }
 		return find_as(src, path, .Length_First, false, read, opts, allocator)
 	}
-	panic("cbor: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // Builds a document of the nodes of `src` that the paths of `demand` reach, read as `spec`, with `Demand.facts` the
@@ -171,7 +171,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Cbor, r
 		if lax { return scan_as(src, demand, .Length_First, true, read, opts, allocator) }
 		return scan_as(src, demand, .Length_First, false, read, opts, allocator)
 	}
-	panic("cbor: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // Walks `src` as `S` for hook `h` from its registers `regs`, the walk the reads above run. Returns where its item ends

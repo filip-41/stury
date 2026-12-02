@@ -42,7 +42,7 @@ edited :: proc(src: string, fn: Edit_Callback, spec := html.Spec.Fragment, opts 
 	if fn != nil {
 		fn(&ov, &doc) or_return
 	}
-	res := html.commit(&ov, opts, alloc) or_return
+	res := html.commit(&ov, nil, opts, alloc) or_return
 	defer edit.destroy_commit_result(&res)
 	return strings.clone(string(res.bytes), context.temp_allocator), nil
 }
@@ -237,7 +237,7 @@ read_on_whitespace_past_ignored_tags :: proc(t: ^testing.T) {
 		testing.expect_value(t, html.edit_init(&ov, &doc, context.temp_allocator), nil)
 		_, serr := edit.set_path(&ov, c.steps, edit.val_string(c.value))
 		testing.expect_value(t, serr, nil)
-		res, cerr := html.commit(&ov, {}, context.temp_allocator)
+		res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
 		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, string(res.bytes), c.want)
 		ans, ferr := html.find(res.bytes, c.steps)
@@ -387,7 +387,7 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 					html.edit_destroy(&ov)
 					continue
 				}
-				res, cerr := html.commit(&ov, {}, context.temp_allocator)
+				res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
 				html.edit_destroy(&ov)
 				if cerr != nil {
 					continue

@@ -38,6 +38,7 @@ Compile_Error :: struct {
 }
 
 // RFC 9535 §2.4 expression types.
+@(private)
 Expr_Type :: enum u8 {
 	Value,
 	Logical,
@@ -45,11 +46,13 @@ Expr_Type :: enum u8 {
 }
 
 // Segment kinds (child vs descendant).
+@(private)
 Segment_Kind :: enum u8 {
 	Child,
 	Descendant,
 }
 
+@(private)
 Segment :: struct {
 	kind:              Segment_Kind,
 	selectors:         []Selector,
@@ -60,6 +63,7 @@ Segment :: struct {
 	shorthand:         bool,
 }
 
+@(private)
 Selector_Kind :: enum u8 {
 	Name,
 	Wildcard,
@@ -68,6 +72,7 @@ Selector_Kind :: enum u8 {
 	Filter,
 }
 
+@(private)
 Selector :: struct {
 	kind:      Selector_Kind,
 	name:      string, // `.Name`
@@ -82,17 +87,20 @@ Selector :: struct {
 }
 
 // A query (either root `$` or relative `@` inside a filter expression).
+@(private)
 Query_Kind :: enum u8 {
 	Root,
 	Relative,
 }
 
+@(private)
 Query :: struct {
 	kind:        Query_Kind,
 	segments:    []Segment,
 	is_singular: bool,
 }
 
+@(private)
 Compare_Op :: enum u8 {
 	Eq,
 	Ne,
@@ -102,6 +110,7 @@ Compare_Op :: enum u8 {
 	Ge,
 }
 
+@(private)
 Func_Kind :: enum u8 {
 	Length,
 	Count,
@@ -110,6 +119,7 @@ Func_Kind :: enum u8 {
 	Value,
 }
 
+@(private)
 Expr_Kind :: enum u8 {
 	Literal,
 	Query,
@@ -122,12 +132,14 @@ Expr_Kind :: enum u8 {
 }
 
 // Precompiled literal I-Regexp state for `match(s, "lit")` and `search(s, "lit")`.
+@(private)
 Compiled_Pattern_State :: enum u8 {
 	Dynamic, // pattern argument is not a string literal
 	Valid,   // statically compiled into `compiled_re`
 	Invalid, // literal is invalid I-Regexp (RFC 9535: evaluates to LogicalFalse)
 }
 
+@(private)
 Expr :: struct {
 	kind:        Expr_Kind,
 	type:        Expr_Type,
@@ -168,6 +180,7 @@ destroy_program :: proc(prog: ^Program) {
 }
 
 // RFC 9535 §2.3.3.1 maximum safe integer magnitude: (2^53) - 1.
+@(private)
 MAX_SAFE_INT :: i64(9007199254740991)
 
 // Returns the effective max depth for compilation.

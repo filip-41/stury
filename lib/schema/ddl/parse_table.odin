@@ -466,7 +466,7 @@ Type_Spec :: struct {
 	flags: bit_set[Type_Flag],
 }
 
-@(private = "file")
+@(private = "file", rodata)
 SQL_TYPES := [?]Type_Spec{
 	{"TINYINT",     .TinyInt,     {.Params, .Signed}},
 	{"SMALLINT",    .SmallInt,    {.Params, .Signed}},

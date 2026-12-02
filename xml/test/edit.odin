@@ -28,7 +28,7 @@ xml_edit_preserves_attrs_pi_cdata_and_edits_attrs :: proc(t: ^testing.T) {
 	testing.expect(t, edit.set_fact(&ov, ha, .Attribute, {"x1"}, "id") == nil)
 	testing.expect(t, edit.del_fact(&ov, ha, .Attribute, "c") == nil)
 
-	res, cerr := xml.commit(&ov, {}, alloc)
+	res, cerr := xml.commit(&ov, nil, {}, alloc)
 	testing.expect(t, cerr == nil)
 	defer edit.destroy_commit_result(&res)
 
@@ -60,7 +60,7 @@ xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
 		rh, _ := edit.handle_for_base(&ov, rn)
 		testing.expect(t, edit.reorder(&ov, rh, {2, 1, 0}) == nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<root><c>3</c><b>2</b><a>1</a></root>`)
@@ -85,7 +85,7 @@ xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
 		an, _ := tape.member(tape.Reader{doc = &doc}, rn, "a")
 		ha1, _ := edit.handle_for_base(&ov1, an)
 		_ = edit.set_fact(&ov1, ha1, .Comment, {"bad -- comment"})
-		_, ec := xml.commit(&ov1, {reflow = true}, alloc)
+		_, ec := xml.commit(&ov1, nil, {reflow = true}, alloc)
 		rc, okc := ec.(edit.Refusal)
 		testing.expect(t, okc && rc.kind == .Bad_Xml_Comment && rc.group == .Format_Impossible)
 
@@ -95,7 +95,7 @@ xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
 		defer xml.edit_destroy(&ov2)
 		ha2, _ := edit.handle_for_base(&ov2, an)
 		_ = edit.set_fact(&ov2, ha2, .Attribute, {"v"}, "1bad")
-		_, en := xml.commit(&ov2, {reflow = true}, alloc)
+		_, en := xml.commit(&ov2, nil, {reflow = true}, alloc)
 		rn2, okn := en.(edit.Refusal)
 		testing.expect(t, okn && rn2.kind == .Bad_Name && rn2.group == .Format_Impossible)
 
@@ -105,7 +105,7 @@ xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
 		defer xml.edit_destroy(&ov3)
 		rh3, _ := edit.ensure_root(&ov3)
 		_ = edit.set(&ov3, rh3, edit.val_array())
-		_, er := xml.commit(&ov3, {reflow = true}, alloc)
+		_, er := xml.commit(&ov3, nil, {reflow = true}, alloc)
 		rr3, okr := er.(edit.Refusal)
 		testing.expect(t, okr && rr3.kind == .Root_Shape && rr3.group == .Format_Impossible)
 
@@ -115,7 +115,7 @@ xml_edit_reorder_self_closing_and_group1_refusals :: proc(t: ^testing.T) {
 		defer xml.edit_destroy(&ov4)
 		ha4, _ := edit.handle_for_base(&ov4, an)
 		_ = edit.set(&ov4, ha4, edit.val_array())
-		_, ea := xml.commit(&ov4, {reflow = true}, alloc)
+		_, ea := xml.commit(&ov4, nil, {reflow = true}, alloc)
 		ra4, oka := ea.(edit.Refusal)
 		testing.expect(t, oka && ra4.kind == .Empty_Markup_Array && ra4.group == .Format_Impossible)
 	}
@@ -143,7 +143,7 @@ xml_edit_qnames_dtd_attlist_root_foot_multi_insert_and_escapes :: proc(t: ^testi
 		root_h, _ := edit.ensure_root(&ov)
 		testing.expect(t, edit.set_fact(&ov, root_h, .Comment_Foot, {"epilogue"}, padded = true) == nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		got := string(res.bytes)
@@ -167,7 +167,7 @@ xml_edit_qnames_dtd_attlist_root_foot_multi_insert_and_escapes :: proc(t: ^testi
 		ah, _ := edit.handle_for_base(&ov, an)
 		testing.expect(t, edit.set_fact(&ov, ah, .Attribute, {"custom"}, "role") == nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		got := string(res.bytes)
@@ -191,7 +191,7 @@ xml_edit_qnames_dtd_attlist_root_foot_multi_insert_and_escapes :: proc(t: ^testi
 		_, e1 := edit.set_path(&ov, {tape.Name("root"), tape.Name("p")}, edit.val_object(entries[:]))
 		testing.expect(t, e1 == nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<root><p><a>1</a><b>2</b></p></root>`)
@@ -217,7 +217,7 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 		_, _ = edit.set_path(&ov, {tape.Name("root"), tape.Name("a")}, edit.val_string("x"))
 		_, _ = edit.set_path(&ov, {tape.Name("root"), tape.Name("c")}, edit.val_string("much-longer-after"))
 
-		spliced, res, cerr := xml.commit_document(&ov, {}, alloc)
+		spliced, res, cerr := xml.commit_document(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer tape.destroy_document(&spliced)
 		defer edit.destroy_commit_result(&res)
@@ -248,7 +248,7 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 		testing.expect(t, edit.del_fact(&ov, ah, .Attribute, "old") == nil)
 		testing.expect(t, edit.set_fact(&ov, ah, .Attribute, {"x1"}, "id") == nil)
 
-		spliced, res, cerr := xml.commit_document(&ov, {}, alloc)
+		spliced, res, cerr := xml.commit_document(&ov, nil, {}, alloc)
 		testing.expect(t, cerr == nil)
 		defer tape.destroy_document(&spliced)
 		defer edit.destroy_commit_result(&res)
@@ -275,7 +275,7 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 		testing.expect(t, edit.del_member(&ov, rh, "a") == nil)
 		_, _ = edit.insert_member(&ov, rh, 0, "c", edit.val_string("3"))
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expectf(t, cerr == nil, "XML del+ins at 0 failed: %v", cerr)
 		defer edit.destroy_commit_result(&res)
 		testing.expect(t, strings.contains(string(res.bytes), "<c>3</c>"))
@@ -299,12 +299,12 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 		rh, _ := edit.handle_for_base(&ov, rn)
 		testing.expect(t, edit.reorder(&ov, rh, {1, 0, 3, 2}) == nil)
 
-		res0, cerr0 := xml.commit(&ov, {reflow = false}, alloc)
+		res0, cerr0 := xml.commit(&ov, nil, {reflow = false}, alloc)
 		edit.destroy_commit_result(&res0)
 		ref, is_ref := cerr0.(edit.Refusal)
 		testing.expect(t, is_ref && ref.kind == .Layout_Reflow_Needed)
 
-		res1, cerr1 := xml.commit(&ov, {reflow = true}, alloc)
+		res1, cerr1 := xml.commit(&ov, nil, {reflow = true}, alloc)
 		testing.expectf(t, cerr1 == nil, "XML reflow reorder failed: %v", cerr1)
 		defer edit.destroy_commit_result(&res1)
 		testing.expect_value(t, string(res1.bytes), `<r><a>1</a>hello<b>2</b>world</r>`)
@@ -345,7 +345,7 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		ref1, _ := edit.new_node(&ov, edit.val_base_ref(books[1]))
 		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref0, ref1})), nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<lib><book id="a" lang="en-GB" class="new old"><title>A</title><note/></book><mag id="b"/><book id="c" lang="en"><title>C</title></book></lib>`)
@@ -373,7 +373,7 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.set_fact(&ov, ref1, .Attribute, {"de"}, "lang"), nil)
 		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1})), nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<lib><mag id="b"/><book id="c" lang="de"><title>C</title></book></lib>`)
@@ -401,7 +401,7 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		ref0, _ := edit.new_node(&ov, edit.val_base_ref(b0))
 		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_array({ref1, ref0})), nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<lib><book id="c" lang="en"><title>C</title></book><book id="a" k="1">A</book><mag id="m"/></lib>`)
@@ -422,7 +422,7 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"3"}, "b"), nil)
 		testing.expect_value(t, edit.del_fact(&ov, rh, .Attribute, "a"), nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "<r\n b=\"3\"/>\n")
@@ -442,7 +442,7 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"w"}, "k"), nil)
 		testing.expect_value(t, edit.del_member(&ov, rh, "d"), nil)
 
-		res, cerr := xml.commit(&ov, {}, alloc)
+		res, cerr := xml.commit(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `<r k="w"><c>C</c></r>`)

@@ -4,7 +4,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 
-// The names an HTML user calls beside the reads, so a caller reading HTML needs no direct `core/tape` import.
+// The names an HTML user calls beside the reads, so a caller reading HTML needs no direct `lib/core/tape` import.
 
 Document :: tape.Document
 Doc_Flag :: tape.Doc_Flag

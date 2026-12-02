@@ -4,7 +4,7 @@ import "base:runtime"
 import "stury:lib/core/tape"
 
 // Open mapping key table used during `.Yaml_Merge` (`<<` merge keys) to deduplicate host vs merged member keys using
-// v2 `tape.same_keys` and `key_hash`.
+// `tape.same_keys` and `key_hash`.
 
 @(private)
 Key_Table :: struct {

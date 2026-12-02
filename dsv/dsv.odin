@@ -52,7 +52,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Csv, opts := Options{}, a
 	case .Tsv:   return validate_as(src, .Tsv, opts, allocator)
 	case .Plain: return validate_as(src, .Plain, opts, allocator)
 	}
-	runtime.panic_contextless("dsv: spec out of range")
+	return tape.Bad_Option{"spec"}
 }
 
 // Builds a document of every record in `src` read as `spec`, as a table: each record is an object of its cells, whose
@@ -69,7 +69,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Csv, opts := Options{}, allo
 	case .Tsv:   return build_as(src, .Tsv, opts, allocator)
 	case .Plain: return build_as(src, .Plain, opts, allocator)
 	}
-	panic("dsv: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // The first value `path` reaches in `src`, a text of `spec`, read with no document, or why none was reached. A record
@@ -81,7 +81,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Csv, read 
 	case .Tsv:   return find_as(src, path, .Tsv, read, opts, allocator)
 	case .Plain: return find_as(src, path, .Plain, read, opts, allocator)
 	}
-	panic("dsv: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 // Builds a document of the nodes of `src` that the paths of `demand` reach, read as `spec`, with each path's answers in
@@ -95,7 +95,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Csv, re
 	case .Tsv:   return scan_as(src, demand, .Tsv, read, opts, allocator)
 	case .Plain: return scan_as(src, demand, .Plain, read, opts, allocator)
 	}
-	panic("dsv: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 @(private)

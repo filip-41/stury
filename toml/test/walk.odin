@@ -137,7 +137,7 @@ faults_name_their_byte_and_rule :: proc(t: ^testing.T) {
 		if testing.expectf(t, refused, "%q: %v", c.text, err) {
 			testing.expectf(t, f.at == c.at && f.kind == c.kind && testkit.code_of(err) == c.code, "%q: got %d %v %q, want %d %v %q", c.text, f.at, f.kind, testkit.code_of(err), c.at, c.kind, c.code)
 		}
-		testing.expectf(t, testkit.same_refusal(toml.validate(transmute([]u8)c.text), err), "%q: validate gives %v", c.text, toml.validate(transmute([]u8)c.text))
+		testing.expectf(t, testkit.same_refusal(toml.validate(transmute([]u8)c.text, .Toml_1_0), err), "%q: validate gives %v", c.text, toml.validate(transmute([]u8)c.text, .Toml_1_0))
 	}
 }
 

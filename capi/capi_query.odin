@@ -35,12 +35,31 @@ stury_schema_compile :: proc "c" (
 	compiled, serr := stury.schema_compile(bytes, {}, runtime.default_allocator())
 	if serr.kind != .None {
 		defer schema_pkg.error_destroy(&serr)
-		if serr.kind == .No_Memory {
+		if serr.kind == .No_Memory || (serr.kind == .Compile && serr.compile_err.kind == .No_Memory) {
 			return err_static(.No_Memory, "out of memory")
 		}
-		code := Err_Code.Invalid_Arg if serr.kind == .Bad_Option else .Syntax
 		msg := serr.message if len(serr.message) > 0 else serr.keyword
-		return {code = code, at = serr.at, message = arena_cstring(a, msg, "schema compile error")}
+		if exc, is_exc := serr.tape_err.(tape.Exceeded); is_exc {
+			return {code = .Budget, at = exc.at, message = arena_cstring(a, msg, "budget exceeded")}
+		}
+		if serr.kind == .Compile && serr.compile_err.kind == .Exceeded {
+			return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, msg, "budget exceeded")}
+		}
+		if serr.kind == .Unsupported || (serr.kind == .Compile && serr.compile_err.kind == .Unsupported) {
+			return {code = .Unsupported, at = tape.NO_BYTE, message = arena_cstring(a, msg, "unsupported schema feature")}
+		}
+		if serr.kind == .Bad_Option || (serr.kind == .Compile && serr.compile_err.kind == .Bad_Option) {
+			return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, msg, "invalid schema option")}
+		}
+		at := tape.NO_BYTE
+		if serr.kind == .Parse || serr.kind == .Bad_Schema {
+			if f, is_f := serr.tape_err.(tape.Fault); is_f {
+				at = f.at
+			} else if serr.tape_err == nil {
+				at = serr.at
+			}
+		}
+		return {code = .Syntax, at = at, message = arena_cstring(a, msg, "schema compile error")}
 	}
 	out^ = compiled
 	return err_ok()
@@ -141,13 +160,15 @@ stury_jq_compile :: proc "c" (
 	}
 	alloc := runtime.default_allocator()
 	prog, errs := stury.jq_compile(text, {}, alloc)
-	if len(errs) > 0 {
+	if prog == nil || len(errs) > 0 {
+		defer stury.jq_destroy(prog)
+		if prog == nil || (errs[0].kind == .Unlocated && errs[0].msg == "out of memory") {
+			return err_static(.No_Memory, "out of memory")
+		}
 		msg := stury.jq_compile_error_message(errs, alloc)
 		defer delete(msg, alloc)
-		at := u64(errs[0].loc.start) if errs[0].loc.start >= 0 else tape.NO_BYTE
-		res_err := Err{code = .Syntax, at = at, message = arena_cstring(a, msg, "jq compile error")}
-		stury.jq_destroy(prog)
-		return res_err
+		at := u64(errs[0].loc.start) if (errs[0].kind == .Located && errs[0].loc.start >= 0) else tape.NO_BYTE
+		return Err{code = .Syntax, at = at, message = arena_cstring(a, msg, "jq compile error")}
 	}
 	out^ = prog
 	return err_ok()
@@ -263,6 +284,7 @@ stury_jsonpath_compile :: proc "c" (
 	prog, cerr := stury.jsonpath_compile(text, {}, runtime.default_allocator())
 	if cerr.kind != .None {
 		code := Err_Code.Syntax
+		at := u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE
 		switch cerr.kind {
 		case .None:
 		case .Syntax, .Type:
@@ -271,8 +293,8 @@ stury_jsonpath_compile :: proc "c" (
 			code = .Budget
 		case .Memory:
 			code = .No_Memory
+			at = tape.NO_BYTE
 		}
-		at := u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE
 		return {code = code, at = at, message = arena_cstring(a, cerr.message, "JSONPath compile error")}
 	}
 	out^ = prog

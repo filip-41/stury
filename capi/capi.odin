@@ -13,9 +13,29 @@ import ops_write "stury:lib/ops/write"
 // Zero global mutable state, caller-arena-owned outputs and diagnostics, NULL/length-checked at every entry point,
 // and never panics across FFI boundaries.
 
+@(private = "file")
 VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
-STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') else VERSION_DEFINE
+STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && ((VERSION_DEFINE[0] == '"' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '"') || (VERSION_DEFINE[0] == '\'' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '\'')) else VERSION_DEFINE
 
+STURY_FORMAT_JSON               :: u32(0)
+STURY_FORMAT_JSONC              :: u32(1)
+STURY_FORMAT_JSON5              :: u32(2)
+STURY_FORMAT_TOML_1_0           :: u32(3)
+STURY_FORMAT_TOML_1_1           :: u32(4)
+STURY_FORMAT_XML                :: u32(5)
+STURY_FORMAT_CSV                :: u32(6)
+STURY_FORMAT_TSV                :: u32(7)
+STURY_FORMAT_PLAIN              :: u32(8)
+STURY_FORMAT_CBOR               :: u32(9)
+STURY_FORMAT_CBOR_PREFERRED     :: u32(10)
+STURY_FORMAT_CBOR_DETERMINISTIC :: u32(11)
+STURY_FORMAT_CBOR_LENGTH_FIRST  :: u32(12)
+STURY_FORMAT_YAML               :: u32(13)
+STURY_FORMAT_YAML_MERGE         :: u32(14)
+STURY_FORMAT_HTML               :: u32(15)
+STURY_FORMAT_HTML_FRAGMENT      :: u32(16)
+STURY_FORMAT_MSGPACK            :: u32(17)
+STURY_FORMAT_MSGPACK_COMPACT    :: u32(18)
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -81,6 +101,25 @@ Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
 #assert(len(engine.Format_Id) == 19)
+#assert(STURY_FORMAT_JSON == u32(engine.Format_Id.Json))
+#assert(STURY_FORMAT_JSONC == u32(engine.Format_Id.Jsonc))
+#assert(STURY_FORMAT_JSON5 == u32(engine.Format_Id.Json5))
+#assert(STURY_FORMAT_TOML_1_0 == u32(engine.Format_Id.Toml_1_0))
+#assert(STURY_FORMAT_TOML_1_1 == u32(engine.Format_Id.Toml_1_1))
+#assert(STURY_FORMAT_XML == u32(engine.Format_Id.Xml))
+#assert(STURY_FORMAT_CSV == u32(engine.Format_Id.Csv))
+#assert(STURY_FORMAT_TSV == u32(engine.Format_Id.Tsv))
+#assert(STURY_FORMAT_PLAIN == u32(engine.Format_Id.Plain))
+#assert(STURY_FORMAT_CBOR == u32(engine.Format_Id.Cbor))
+#assert(STURY_FORMAT_CBOR_PREFERRED == u32(engine.Format_Id.Cbor_Preferred))
+#assert(STURY_FORMAT_CBOR_DETERMINISTIC == u32(engine.Format_Id.Cbor_Deterministic))
+#assert(STURY_FORMAT_CBOR_LENGTH_FIRST == u32(engine.Format_Id.Cbor_Length_First))
+#assert(STURY_FORMAT_YAML == u32(engine.Format_Id.Yaml))
+#assert(STURY_FORMAT_YAML_MERGE == u32(engine.Format_Id.Yaml_Merge))
+#assert(STURY_FORMAT_HTML == u32(engine.Format_Id.Html))
+#assert(STURY_FORMAT_HTML_FRAGMENT == u32(engine.Format_Id.Html_Fragment))
+#assert(STURY_FORMAT_MSGPACK == u32(engine.Format_Id.Msgpack))
+#assert(STURY_FORMAT_MSGPACK_COMPACT == u32(engine.Format_Id.Msgpack_Compact))
 #assert(size_of(tape.Caps) == size_of(u32))
 #assert(len(tape.Cap) == 5)
 #assert(STURY_CAP_REWALK == u32(1) << u32(tape.Cap.Rewalk))
@@ -112,10 +151,12 @@ Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
 
 #assert(size_of(Budget) == size_of(tape.Budget))
-#assert(size_of(Err) == 24)
-#assert(offset_of(Err, code) == 0)
-#assert(offset_of(Err, at) == 8)
-#assert(offset_of(Err, message) == 16)
+when size_of(rawptr) == 8 {
+	#assert(size_of(Err) == 24)
+	#assert(offset_of(Err, code) == 0)
+	#assert(offset_of(Err, at) == 8)
+	#assert(offset_of(Err, message) == 16)
+}
 
 // Rejects signed-negative-to-size_t wraparound and lengths that cannot fit safely in Odin `int`.
 @(private)

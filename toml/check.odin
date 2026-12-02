@@ -13,7 +13,7 @@ READ_STACK :: 48 * 1024
 // directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
 // Preserves per-spec dead-stripping. Duplicate keys are natively refused by the TOML walk.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Toml_1_0, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Toml_1_1, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
 	lax := opts.budget.steps != 0
 	switch spec {

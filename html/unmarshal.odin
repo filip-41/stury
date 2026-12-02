@@ -10,6 +10,7 @@ import "stury:lib/ops/typed"
 // Iterative zero-recursion HTML5 typed unmarshaler (`unmarshal` / `unmarshal_fragment`).
 
 Unmarshal_Options :: typed.Unmarshal_Options
+Raw :: typed.Raw
 Typed_Refusal :: typed.Typed_Refusal
 
 @(require_results)

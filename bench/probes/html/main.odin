@@ -611,7 +611,7 @@ Edit_Case :: struct {
 
 bench_edit :: proc(c: ^Edit_Case) -> u64 {
 	if c.do_splice {
-		spliced, res, err := html.commit_document(&c.ov, {}, context.allocator)
+		spliced, res, err := html.commit_document(&c.ov, nil, {}, context.allocator)
 		if err != nil {
 			probe_fail("html probe: commit_document failed: %v", err)
 		}
@@ -619,7 +619,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
-	res, err := html.commit(&c.ov, {}, context.allocator)
+	res, err := html.commit(&c.ov, nil, {}, context.allocator)
 	if err != nil {
 		probe_fail("html probe: commit failed: %v", err)
 	}
@@ -629,7 +629,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 
 parity_edit :: proc(c: ^Edit_Case) -> string {
 	if c.do_splice {
-		spliced, res, err := html.commit_document(&c.ov, {}, context.allocator)
+		spliced, res, err := html.commit_document(&c.ov, nil, {}, context.allocator)
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
@@ -637,7 +637,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
-	res, err := html.commit(&c.ov, {}, context.allocator)
+	res, err := html.commit(&c.ov, nil, {}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}

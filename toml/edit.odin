@@ -66,11 +66,12 @@ Toml_Spec_Budget :: struct {
 
 // Walks `src[range.lo:range.hi]` as a single TOML value via a 2-byte `v=` wrapper and shifts
 // every node, fact, and count offset to match `range.lo`.
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,
 	ctx: edit.Fragment_Context,
-	spec := Spec.Toml_1_0,
+	spec := Spec.Toml_1_1,
 	allocator := context.allocator,
 ) -> (
 	ft: edit.Fragment_Tape,
@@ -130,7 +131,7 @@ resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: 
 			return s, nil
 		}
 	}
-	return .Toml_1_0, nil
+	return .Toml_1_1, nil
 }
 
 @(private = "file")

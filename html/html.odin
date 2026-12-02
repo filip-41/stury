@@ -17,7 +17,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, 
 	case .Html:     return validate_pieces(src, .Html, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Html, tape.read_lax(opts), opts, {}, allocator)
 	case .Fragment: return validate_pieces(src, .Fragment, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Fragment, tape.read_lax(opts), opts, {}, allocator)
 	}
-	runtime.panic_contextless("html: spec out of range")
+	return tape.Bad_Option{"spec"}
 }
 
 @(require_results)
@@ -29,7 +29,7 @@ validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Option
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	if spec > max(Spec) { panic("html: spec out of range") }
+	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	if opts.pieces != nil {
 		if spec == .Html { return build_pieces(src, .Html, opts, {}, allocator) }
 		return build_pieces(src, .Fragment, opts, {}, allocator)
@@ -58,7 +58,7 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Html, read
 		if lax { return find_as(src, path, .Fragment, true, read, opts, {}, allocator) }
 		return find_as(src, path, .Fragment, false, read, opts, {}, allocator)
 	}
-	panic("html: spec out of range")
+	return {}, tape.Bad_Option{"spec"}
 }
 
 @(require_results)
@@ -72,7 +72,7 @@ find_fragment :: proc(src: []u8, path: []tape.Step, fopts := Fragment_Options{},
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
-	if spec > max(Spec) { panic("html: spec out of range") }
+	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	if opts.pieces != nil {
 		if spec == .Html { return scan_pieces(src, demand, .Html, read, opts, {}, allocator) }
 		return scan_pieces(src, demand, .Fragment, read, opts, {}, allocator)

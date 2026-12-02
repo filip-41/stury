@@ -21,12 +21,12 @@ select :: proc {
 	select_from,
 }
 
-@(require_results)
+@(private, require_results)
 select_doc :: proc(doc: ^tape.Document, sel: ^Selector, from := tape.ROOT, allocator := context.allocator) -> (Found, tape.Error) {
 	return css.select(doc, from, sel, {fold = true}, allocator)
 }
 
-@(require_results)
+@(private, require_results)
 select_from :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, allocator := context.allocator) -> (Found, tape.Error) {
 	return css.select(doc, from, sel, {fold = true}, allocator)
 }

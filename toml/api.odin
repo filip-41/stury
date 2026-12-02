@@ -62,7 +62,7 @@ Bad_Record :: tape.Bad_Record
 
 // Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
 error_message :: proc "contextless" (buf: []u8, err: Error, src: []u8) -> string {
-	return tape.error_message(buf, err, src, as(.Toml_1_0))
+	return tape.error_message(buf, err, src, as(.Toml_1_1))
 }
 
 // The readers over a document, or over the text a `find` answer or a record's key was read in.

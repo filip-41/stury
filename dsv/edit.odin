@@ -17,25 +17,20 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
 
-edit_init :: proc(ov: ^Overlay, doc: ^tape.Document, allocator := context.allocator) -> Edit_Error {
-	return edit.init(ov, doc, allocator)
-}
-
-edit_destroy :: proc(ov: ^Overlay) {
-	edit.destroy(ov)
-}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 // Commits edits in `ov` into fresh bytes in `allocator`, preserving untargeted rows, cells, and line endings.
 @(require_results)
 commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	return commit_dsv(ov, resolved, opts, allocator)
 }
 
 // Commits edits in `ov` and returns both the spliced `tape.Document` and the `Commit_Result`.
 @(require_results)
 commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	r := commit(ov, resolved, opts, allocator) or_return
 	ctx := Dsv_Edit_Ctx{spec = resolved, dopts = dsv_options_of(ov.base, resolved)}
 	eff_opts := opts
@@ -49,7 +44,7 @@ commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Opti
 }
 
 // Walks `src[range.lo:range.hi]` as a single DSV cell (including an empty cell) for incremental tape splicing.
-@(require_results)
+@(private, require_results)
 walk_fragment :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec := Spec.Csv, dopts := tape.Dsv_Options{}, allocator := context.allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
 	_ = ctx
 	sub := src[range.lo:range.hi]
@@ -71,18 +66,35 @@ Dsv_Edit_Ctx :: struct {
 	dopts: tape.Dsv_Options,
 }
 
+@(private = "file")
+dsv_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f != nil && f.id >= FIRST_ID && f.id <= FIRST_ID + tape.Format_Id(max(Spec)) {
+		return Spec(f.id - FIRST_ID), true
+	}
+	return .Csv, false
+}
+
 @(private = "file", require_results)
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> Spec {
-	dsv_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
-		return Spec(f.id - FIRST_ID) if f != nil && f.id >= FIRST_ID && f.id <= FIRST_ID + 2 else .Csv
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Csv, tape.Bad_Option{"spec"}
 	}
 	if opts.target != nil {
-		return dsv_spec_of(opts.target)
+		s, ok := dsv_spec_of(opts.target)
+		if !ok {
+			return .Csv, tape.Bad_Option{"target"}
+		}
+		return s, nil
 	}
 	if s, ok := spec.?; ok {
-		return s
+		return s, nil
 	}
-	return dsv_spec_of(ov.base.format) if ov != nil && ov.base != nil else .Csv
+	if ov != nil && ov.base != nil {
+		if s, ok := dsv_spec_of(ov.base.format); ok {
+			return s, nil
+		}
+	}
+	return .Csv, nil
 }
 
 @(private, require_results)

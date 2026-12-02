@@ -241,6 +241,14 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 	e5 := capi.stury_schema_compile(a, bsp, bsn, &bad_sc)
 	testing.expect_value(t, e5.code, capi.Err_Code.Syntax)
 	testing.expect(t, bad_sc == nil)
+
+	// Unsupported schema feature (>200-digit multipleOf divisor) maps to `.Unsupported` with `tape.NO_BYTE`.
+	unsup_sc: ^schema_pkg.Compiled
+	usp, usn := c_slice(`{"type":"number","multipleOf":111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111}`)
+	e6 := capi.stury_schema_compile(a, usp, usn, &unsup_sc)
+	testing.expect_value(t, e6.code, capi.Err_Code.Unsupported)
+	testing.expect_value(t, e6.at, tape.NO_BYTE)
+	testing.expect(t, unsup_sc == nil && e6.message != nil)
 }
 
 @(test)
@@ -371,12 +379,19 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testing.expect_value(t, e2.code, capi.Err_Code.Stopped)
 	testing.expect_value(t, len(stop_col.values), 1)
 
-	// jq compile error yields `.Syntax` with arena message.
+	// jq compile error yields `.Syntax` with arena message; unlocated compile error yields `tape.NO_BYTE`.
 	bad_jqp: ^stury.Jq_Program
 	bqp, bqn := c_slice(".a +")
 	be := capi.stury_jq_compile(a, bqp, bqn, &bad_jqp)
 	testing.expect_value(t, be.code, capi.Err_Code.Syntax)
-	testing.expect(t, bad_jqp == nil && be.message != nil)
+	testing.expect(t, bad_jqp == nil && be.message != nil && be.at != tape.NO_BYTE)
+
+	unloc_jqp: ^stury.Jq_Program
+	uqp, uqn := c_slice(`import "nonexistent_mod" as m; .`)
+	ue := capi.stury_jq_compile(a, uqp, uqn, &unloc_jqp)
+	testing.expect_value(t, ue.code, capi.Err_Code.Syntax)
+	testing.expect_value(t, ue.at, tape.NO_BYTE)
+	testing.expect(t, unloc_jqp == nil && ue.message != nil)
 
 	// JSONPath compile + eval with normalized paths over TOML.
 	jp_src := "$.items[*]"

@@ -17,13 +17,8 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
 
-edit_init :: proc(ov: ^Overlay, doc: ^tape.Document, allocator := context.allocator) -> Edit_Error {
-	return edit.init(ov, doc, allocator)
-}
-
-edit_destroy :: proc(ov: ^Overlay) {
-	edit.destroy(ov)
-}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 commit :: proc(
 	ov: ^Overlay,
@@ -34,7 +29,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
 	ctx := Cbor_Edit_Ctx{
 		spec        = resolved,
@@ -82,7 +77,7 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts)
+	resolved := resolve_edit_spec(ov, spec, opts) or_return
 	r := commit(ov, resolved, opts, allocator) or_return
 	ctx := Cbor_Edit_Ctx{spec = resolved, allocator = allocator}
 	eff_opts := opts
@@ -96,6 +91,7 @@ commit_document :: proc(
 }
 
 // Walks ONLY `src[range.lo:range.hi]` as one CBOR item and shifts every token/fact/count offset by `range.lo`.
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,
@@ -127,23 +123,34 @@ Cbor_Edit_Ctx :: struct {
 }
 
 @(private = "file")
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> Spec {
-	cbor_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> Spec {
-		if f != nil && f.id >= ID && f.id <= ID + 3 {
-			return Spec(f.id - ID)
-		}
-		return .Cbor
+cbor_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
+	if f != nil && f.id >= ID && f.id <= ID + tape.Format_Id(max(Spec)) {
+		return Spec(f.id - ID), true
+	}
+	return .Cbor, false
+}
+
+@(private = "file", require_results)
+resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Cbor, tape.Bad_Option{"spec"}
 	}
 	if opts.target != nil {
-		return cbor_spec_of(opts.target)
+		s, ok := cbor_spec_of(opts.target)
+		if !ok {
+			return .Cbor, tape.Bad_Option{"target"}
+		}
+		return s, nil
 	}
 	if s, ok := spec.?; ok {
-		return s
+		return s, nil
 	}
 	if ov != nil && ov.base != nil {
-		return cbor_spec_of(ov.base.format)
+		if s, ok := cbor_spec_of(ov.base.format); ok {
+			return s, nil
+		}
 	}
-	return .Cbor
+	return .Cbor, nil
 }
 
 @(private = "file")

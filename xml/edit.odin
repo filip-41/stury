@@ -17,24 +17,21 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Commit_Result :: edit.Commit_Result
 
-edit_init :: proc(ov: ^Overlay, doc: ^tape.Document, allocator := context.allocator) -> Edit_Error {
-	return edit.init(ov, doc, allocator)
-}
-
-edit_destroy :: proc(ov: ^Overlay) {
-	edit.destroy(ov)
-}
+edit_init :: edit.init
+edit_destroy :: edit.destroy
 
 commit :: proc(
 	ov: ^Overlay,
+	spec: Maybe(Spec) = nil,
 	opts := Edit_Options{},
 	allocator := context.allocator,
 ) -> (
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
+	resolved := resolve_edit_spec(spec, opts) or_return
 	mspec := edit.Markup_Spec {
-		target         = as(.Xml),
+		target         = as(resolved),
 		self_closing   = true,
 		element        = xml_element_of,
 		is_name        = xml_is_name_bytes,
@@ -50,6 +47,7 @@ commit :: proc(
 
 commit_document :: proc(
 	ov: ^Overlay,
+	spec: Maybe(Spec) = nil,
 	opts := Edit_Options{},
 	allocator := context.allocator,
 ) -> (
@@ -57,9 +55,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	r := commit(ov, opts, allocator) or_return
+	resolved := resolve_edit_spec(spec, opts) or_return
+	r := commit(ov, resolved, opts, allocator) or_return
 	eff_opts := opts
-	eff_opts.target = as(.Xml)
+	eff_opts.target = as(resolved)
 	d, serr := edit.splice_document(ov.base, &r, eff_opts, xml_walk_fragment_cb, nil, xml_full_build_cb, nil, allocator)
 	if serr != nil {
 		edit.destroy_commit_result(&r)
@@ -68,9 +67,21 @@ commit_document :: proc(
 	return d, r, nil
 }
 
+@(private = "file", require_results)
+resolve_edit_spec :: proc "contextless" (spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
+	if s, ok := spec.?; ok && s > max(Spec) {
+		return .Xml, tape.Bad_Option{"spec"}
+	}
+	if opts.target != nil && opts.target != as(.Xml) {
+		return .Xml, tape.Bad_Option{"target"}
+	}
+	return .Xml, nil
+}
+
 // Walks ONLY `src[range.lo:range.hi]` (element content) inside a minimal `<_>...</_>` wrapper, rebases
 // all node/fact/count offsets cleanly via `shift_fragment_tape`, and preserves the enclosing element's `Node.lo`
 // when replacing an `.Object` container's children!
+@(private)
 walk_fragment :: proc(
 	src: []u8,
 	range: edit.Byte_Range,

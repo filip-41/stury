@@ -72,10 +72,8 @@ Jsonpath_Eval_Result :: struct {
 	read_err: tape.Error,
 }
 
-@(private = "file")
 Jq_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 
-@(private = "file")
 Jsonpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8, norm_path: string) -> bool
 
 @(private = "file")
