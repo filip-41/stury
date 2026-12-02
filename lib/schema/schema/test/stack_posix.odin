@@ -18,7 +18,46 @@ import "stury:test/util"
 STACK :: uint(1 << 20)
 
 @(private = "file")
+BUILD_STACK :: uint(64 << 20) when ODIN_SANITIZER_FLAGS != {} else uint(16 << 20)
+
+@(private = "file")
 SANITIZER_STACK :: uint(32 * 1024) when ODIN_SANITIZER_FLAGS != {} else uint(0)
+
+@(private = "file")
+Build_Job :: struct {
+	ctx:  runtime.Context,
+	t:    ^testing.T,
+	text: string,
+	opts: tape.Options,
+	doc:  tape.Document,
+}
+
+@(private = "file")
+build_job :: proc "c" (arg: rawptr) -> rawptr {
+	job := (^Build_Job)(arg)
+	context = job.ctx
+	job.doc = built(job.t, job.text, nil, job.opts)
+	return nil
+}
+
+// Builds `text` via the recursive mock reader on an 8 MiB stack so macOS's 512 KiB pthread worker default does not
+// overflow while preparing deep inputs; the schema operation under test still runs on `STACK` (1 MiB).
+@(private = "file")
+built_deep :: proc(t: ^testing.T, text: string, opts: tape.Options, loc := #caller_location) -> tape.Document {
+	size := BUILD_STACK + SANITIZER_STACK
+	if least := posix.sysconf(._THREAD_STACK_MIN); least > 0 {
+		size = max(size, uint(least))
+	}
+	attr: posix.pthread_attr_t
+	posix.pthread_attr_init(&attr)
+	defer posix.pthread_attr_destroy(&attr)
+	testing.expect_value(t, posix.pthread_attr_setstacksize(&attr, size), posix.Errno.NONE, loc = loc)
+	job := Build_Job{ctx = context, t = t, text = text, opts = opts}
+	thread: posix.pthread_t
+	testing.expect_value(t, posix.pthread_create(&thread, &attr, build_job, &job), posix.Errno.NONE, loc = loc)
+	posix.pthread_join(thread, nil)
+	return job.doc
+}
 
 @(private = "file")
 Stack_Job :: struct {
@@ -83,7 +122,7 @@ infer_10000_levels_in_one_mib_stack :: proc(t: ^testing.T) {
 	for _ in 0 ..< DEPTH {
 		strings.write_byte(&ba, ']')
 	}
-	arrays := built(t, strings.to_string(ba), nil, {budget = {depth = 10_016}})
+	arrays := built_deep(t, strings.to_string(ba), {budget = {depth = 10_016}})
 	defer tape.destroy_document(&arrays)
 	expect_on_thread(t, &arrays, "infer 10k arrays", run_deep_infer)
 
@@ -97,7 +136,7 @@ infer_10000_levels_in_one_mib_stack :: proc(t: ^testing.T) {
 	for _ in 0 ..< DEPTH {
 		strings.write_byte(&bo, '}')
 	}
-	objects := built(t, strings.to_string(bo), nil, {budget = {depth = 10_016}})
+	objects := built_deep(t, strings.to_string(bo), {budget = {depth = 10_016}})
 	defer tape.destroy_document(&objects)
 	expect_on_thread(t, &objects, "infer 10k objects", run_deep_infer)
 }
@@ -112,7 +151,7 @@ deep_schema :: proc(t: ^testing.T, b: ^strings.Builder) -> tape.Document {
 	for _ in 0 ..< DEPTH {
 		strings.write_string(b, `}}`)
 	}
-	return built(t, strings.to_string(b^), nil, {budget = {depth = 5000}})
+	return built_deep(t, strings.to_string(b^), {budget = {depth = 5000}})
 }
 
 @(private = "file")

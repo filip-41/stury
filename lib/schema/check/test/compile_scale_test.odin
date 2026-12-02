@@ -6,17 +6,21 @@ import "core:time"
 import "stury:lib/schema/check"
 import "stury:test/util"
 
-// The least of three compiles (or five when falling back to wall clock) of `s`, which must succeed, in the thread's
-// retired instructions where the machine counts them, as another thread's work does not move those, else in nanoseconds.
+// The least of three compiles (or five when using a time clock) of `s`, which must succeed, in the thread's
+// retired instructions where the machine counts them, else in thread CPU nanoseconds (unaffected by preemption from
+// sibling test threads), else in wall nanoseconds.
 compile_cost :: proc(t: ^testing.T, s: ^Shape, loc := #caller_location) -> (best: u64, counted: bool) {
 	_, counted = util.thread_instructions()
+	_, has_cpu := util.thread_cpu_ns()
 	runs := 3 if counted else 5
 	for i in 0 ..< runs {
 		start, _ := util.thread_instructions()
+		cpu_start, _ := util.thread_cpu_ns()
 		tick := time.tick_now()
 		plan, err := check.compile(&s.b.d)
 		end, _ := util.thread_instructions()
-		cost := end - start if counted else u64(time.tick_since(tick))
+		cpu_end, _ := util.thread_cpu_ns()
+		cost := end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick)))
 		check.plan_destroy(&plan)
 		testing.expectf(t, err.kind == .None, "compile failed: %v %q", err.kind, err.keyword, loc = loc)
 		if i == 0 || cost < best { best = cost }

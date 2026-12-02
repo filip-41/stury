@@ -22,3 +22,10 @@ thread_instructions :: proc() -> (u64, bool) {
 	read, err := linux.read(counter.fd, ([^]u8)(&n)[:size_of(n)])
 	return n, err == nil && read == size_of(n)
 }
+
+// The calling thread's CPU time in nanoseconds, unaffected by preemption from other threads.
+thread_cpu_ns :: proc() -> (u64, bool) {
+	ts, err := linux.clock_gettime(.THREAD_CPUTIME_ID)
+	if err != .NONE { return 0, false }
+	return u64(ts.time_sec) * 1_000_000_000 + u64(ts.time_nsec), true
+}
