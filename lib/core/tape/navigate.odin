@@ -40,13 +40,13 @@ answer :: proc "contextless" (r: Reader, path, k: int) -> (node: Node_Index, p: 
 }
 
 // Looks up object member `name` at node `at` under `dups`.
-// Returns `.Missing` for `NO_NODE`, null, or absent keys, and `.Wrong_Kind` for other non-objects.
+// Returns `.Missing` for `NO_NODE`, out-of-range node indices, null, or absent keys, and `.Wrong_Kind` for other non-objects.
 @(require_results)
 member :: proc(r: Reader, at: Node_Index, name: string, dups := Duplicates.Default) -> (Node_Index, Presence) #no_bounds_check {
-	if at == NO_NODE {
+	doc := r.doc
+	if intrinsics.expect(uint(at) >= uint(len(doc.nodes)), false) {
 		return NO_NODE, .Missing
 	}
-	doc := r.doc
 	nodes := raw_data(doc.nodes)
 	node := nodes[at]
 	if node.kind != .Object {
@@ -294,10 +294,10 @@ member_partial_finish :: #force_no_inline proc "contextless" (doc: ^Document, at
 // path stays a zero-frame leaf procedure.
 @(require_results)
 element :: proc(r: Reader, at: Node_Index, index: int) -> (Node_Index, Presence) #no_bounds_check {
-	if at == NO_NODE {
+	doc := r.doc
+	if intrinsics.expect(uint(at) >= uint(len(doc.nodes)), false) {
 		return NO_NODE, .Missing
 	}
-	doc := r.doc
 	node := doc.nodes[at]
 	if node.kind != .Array {
 		return NO_NODE, step_refused(node.kind)

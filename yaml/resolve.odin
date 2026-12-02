@@ -279,7 +279,7 @@ all_digits :: proc "contextless" (s: []u8, base: u8) -> bool {
 }
 
 @(private)
-Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary }
+Core_Type :: enum u8 { None, Str, Int, Float, Bool, Null, Binary, Seq, Map }
 
 @(private, rodata)
 CORE_TAGS := [Core_Type]string {
@@ -290,6 +290,8 @@ CORE_TAGS := [Core_Type]string {
 	.Bool   = "tag:yaml.org,2002:bool",
 	.Null   = "tag:yaml.org,2002:null",
 	.Binary = "tag:yaml.org,2002:binary",
+	.Seq    = "tag:yaml.org,2002:seq",
+	.Map    = "tag:yaml.org,2002:map",
 }
 
 @(private)
@@ -327,9 +329,44 @@ holds :: proc "contextless" (ct: Core_Type, class: Class, integer: bool) -> bool
 	case .Float:      return class == .Decimal || class == .Inf || class == .Nan
 	case .Bool:       return class == .True || class == .False
 	case .Null:       return class == .Null
-	case .Binary:     return false
+	case .Binary, .Seq, .Map: return false
 	}
 	return false
+}
+
+// Consumes `p.tag` (if present) and resolves it through `p.handles` to its YAML 1.2 core type.
+@(private)
+pending_core_type :: proc "contextless" (p: ^Parser) -> (ct: Core_Type, has_tag: bool) #no_bounds_check {
+	if p.tag.n == 0 {
+		return .None, false
+	}
+	tag := string(p.src[p.tag.lo:][:p.tag.n])
+	p.tag.n = 0
+	handle, suffix := tag_parts(tag)
+	head := tag_head(handle)
+	for h in p.handles {
+		if h.handle == handle {
+			head = h.prefix
+		}
+	}
+	return core_type(head, suffix), true
+}
+
+// Validates an explicit core tag applied to a sequence (`.Array`) or mapping (`.Object`) container.
+@(private)
+check_container_tag :: proc(p: ^Parser, kind: tape.Kind, at: u64) -> bool #no_bounds_check {
+	if p.tag.n == 0 {
+		return true
+	}
+	if p.dialect == .Failsafe {
+		p.tag.n = 0
+		return true
+	}
+	ct, _ := pending_core_type(p)
+	if ct == .None || (kind == .Array && ct == .Seq) || (kind == .Object && ct == .Map) {
+		return true
+	}
+	return fault(p, at, .Bad_Char, .Tag_Mismatch)
 }
 
 @(private)
@@ -488,20 +525,7 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 		t.kind = .String
 		return t, true
 	}
-	ct := Core_Type.None
-	has_tag := p.tag.n != 0
-	if has_tag {
-		tag := string(p.src[p.tag.lo:][:p.tag.n])
-		p.tag.n = 0
-		handle, suffix := tag_parts(tag)
-		head := tag_head(handle)
-		for h in p.handles {
-			if h.handle == handle {
-				head = h.prefix
-			}
-		}
-		ct = core_type(head, suffix)
-	}
+	ct, has_tag := pending_core_type(p)
 	if t_in.kind == .String && (ct == .None || ct == .Str) {
 		t.kind = .String
 		return t, true
@@ -513,6 +537,9 @@ resolve_emitted_scalar :: proc(p: ^Parser, t_in: tape.Token) -> (t: tape.Token, 
 	if ct == .Str {
 		t.kind = .String
 		return t, true
+	}
+	if ct == .Seq || ct == .Map {
+		return t, fault(p, fault_at, .Bad_Char, .Tag_Mismatch)
 	}
 
 	stack: [512]u8 = ---

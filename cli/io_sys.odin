@@ -290,20 +290,21 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner) -> tape
 	return ro
 }
 
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0) {
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0) {
 	if stderr_w.procedure == nil {
 		return
 	}
 	pl := tape.offset_place(src, nil, min(off, u64(len(src))))
 	line := i64(pl.line) + line_offset
+	col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
 	if !binary && len(src) > 0 {
 		snip_buf: [1024]u8
 		if snip, has_snip := tape.error_snippet(snip_buf[:], src, min(off, u64(len(src)))); has_snip {
-			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, pl.col, msg, snip)
+			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
 			return
 		}
 	}
-	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, line, pl.col, msg)
+	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, line, col, msg)
 }
 
 tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^[512]u8, note_buf: ^[1024]u8) -> (at: u64, msg, note: string, has_place: bool) {
@@ -369,6 +370,7 @@ print_tape_error :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> int {
 	if stderr_w.procedure == nil {
 		return EXIT_RUNTIME
@@ -385,7 +387,7 @@ print_tape_error :: proc(
 		at, sent = ex.at, exceeded_sentence(ex.kind)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset)
+		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset)
 		return EXIT_RUNTIME
 	}
 	msg := tape.error_message(err_buf[:], err, msg_src, e.format)
@@ -444,6 +446,7 @@ atomic_write_impl :: proc(path: string, data: []u8, preserve_mode: bool, tmp_pre
 	}
 	if close_err := os.close(f); err == nil && close_err != nil { err = close_err }
 	if err == nil { err = os.rename(tmp, path) }
+	if err == nil { sync_parent_dir(dir, alloc) }
 	if err != nil { _ = os.remove(tmp) }
 	return err
 }
@@ -547,8 +550,26 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 			fmt.wprintf(stderr_w, "stury: error: %s: not a regular file (refusing --in-place on symlink or special file)\n", p)
 			return false
 		}
+		sp, _ := detect_file_spec(o, p)
+		e, _ := engine.entry_of_spec(sp)
+		_, path_comp := engine.strip_compression_suffix(p)
+		if path_comp != .None {
+			fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files\n", p)
+			return false
+		}
+		if !e.binary {
+			if f, ferr := open_input_path(p, alloc); ferr == nil {
+				hdr: [16]u8
+				n, _ := os.read(f, hdr[:])
+				os.close(f)
+				if n > 0 && engine.detect_compression(hdr[:n]) != .None {
+					fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files\n", p)
+					return false
+				}
+			}
+		}
 		if check_same_to && o.has_to {
-			if sp, _ := detect_file_spec(o, p); o.to_spec != sp {
+			if o.to_render != .None || o.to_spec != sp {
 				fmt.wprintf(stderr_w, "stury: --in-place cannot combine with --to %s on %s\n", o.to_name, p)
 				return false
 			}

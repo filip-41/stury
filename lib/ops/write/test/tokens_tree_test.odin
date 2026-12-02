@@ -883,6 +883,21 @@ tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 	testing.expect(t, .Comment_Foot not_in dropped)
 }
 
+@(private = "file")
+push_attribute :: proc(tt: ^write.Token_Tape, name, value: string) -> write.Error {
+	lo := u64(len(tt.texts))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		append(&tt.texts, part) or_return
+	}
+	f, ok := tape.attribute_fact(tape.Node_Index(len(tt.nodes)), lo, u32(len(name)), u64(len(tt.texts)))
+	if !ok {
+		return tape.Bad_Option{"fact"}
+	}
+	append(&tt.facts, f) or_return
+	tt.present += {.Attribute}
+	return nil
+}
+
 // A token tape holds the facts given before a token on that token's node, and its document reads each back with no
 // format of its own: a comment, a tag text, a tag number and an attribute, which a write for a target that holds
 // comments alone drops.
@@ -892,7 +907,7 @@ token_tape_holds_facts :: proc(t: ^testing.T) {
 	tt: write.Token_Tape
 	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
 	defer write.token_tape_drop(&tt)
-	testing.expect_value(t, write.token_tape_attribute(&tt, "id", "r<1>"), nil)
+	testing.expect_value(t, push_attribute(&tt, "id", "r<1>"), nil)
 	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
 	testing.expect_value(t, write.token_tape_fact(&tt, .Comment, "the name"), nil)
 	testing.expect_value(t, write.token_tape_take(&tt, .Key, "name"), nil)
@@ -961,7 +976,7 @@ token_tape_attribute_round_trips_special_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
 	defer write.token_tape_drop(&tt)
 	for c in cases {
-		testing.expect_value(t, write.token_tape_attribute(&tt, c.name, c.value), nil)
+		testing.expect_value(t, push_attribute(&tt, c.name, c.value), nil)
 	}
 	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
 	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)

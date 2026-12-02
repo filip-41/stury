@@ -236,68 +236,35 @@ run_fast_path_mode :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: 
 		return .Tainted if h.tainted else status_to_end(h)
 	}
 	is_obj := vtype == .Object
+	if run.fast_shape == .Wildcard_Chain {
+		return run_fast_chain_loop(run, h, root, &cur, is_obj, suffix, nil, emit, data, WANT_PATHS, false)
+	}
+	return run_fast_chain_loop(run, h, root, &cur, is_obj, suffix, segs[run.split_idx].selectors[0].filter, emit, data, WANT_PATHS, true)
+}
+
+@(private = "file")
+run_fast_chain_loop :: #force_inline proc(
+	run: ^Run,
+	h: ^query.Heap,
+	root: query.Value,
+	cur: ^query.Cursor,
+	is_obj: bool,
+	suffix: []Segment,
+	pred: ^Expr,
+	emit: Emit_Proc,
+	data: rawptr,
+	$WANT_PATHS: bool,
+	$IS_FILTER: bool,
+) -> Run_End {
 	when WANT_PATHS {
 		base_len := len(run.path_buf.buf)
 		elem_idx: i64 = 0
 	}
-
-	if run.fast_shape == .Wildcard_Chain {
-		for {
-			key, child, more, cst := query.cursor_next(h, &cur)
-			if h.tainted || cst != .Ok {
-				if is_obj {
-					query.release(h, key)
-				}
-				query.release(h, child)
-				return .Tainted if h.tainted else status_to_end(h)
-			}
-			if !more {
-				return .Tainted if h.tainted else .Done
-			}
-			when WANT_PATHS {
-				non_zero_resize(&run.path_buf.buf, base_len)
-				aerr := append_norm_name(&run.path_buf, query.text_of(key)) if is_obj else append_norm_index(&run.path_buf, elem_idx)
-				elem_idx += 1
-				if is_obj {
-					query.release(h, key)
-				}
-				if aerr != nil {
-					query.release(h, child)
-					return .Exceeded
-				}
-			} else {
-				if is_obj {
-					query.release(h, key)
-				}
-			}
-			leaf := child
-			if len(suffix) > 0 {
-				found: bool
-				end: Run_End
-				when WANT_PATHS {
-					leaf, found, end = eval_static_chain_path(h, child, suffix, true, &run.path_buf)
-				} else {
-					leaf, found, end = eval_static_chain_fast(h, child, suffix, true)
-				}
-				if end != .Done {
-					return end
-				}
-				if !found {
-					continue
-				}
-			}
-			path_str := strings.to_string(run.path_buf) when WANT_PATHS else ""
-			if end := fast_emit(h, leaf, path_str, emit, data); end != .Done {
-				return end
-			}
-		}
+	when IS_FILTER {
+		m := Machine{run = run, h = h, root = root}
 	}
-
-	// `.Filter_Chain`
-	pred := segs[run.split_idx].selectors[0].filter
-	m := Machine{run = run, h = h, root = root}
 	for {
-		key, child, more, cst := query.cursor_next(h, &cur)
+		key, child, more, cst := query.cursor_next(h, cur)
 		if h.tainted || cst != .Ok {
 			if is_obj {
 				query.release(h, key)
@@ -312,20 +279,22 @@ run_fast_path_mode :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: 
 			cur_idx := elem_idx
 			elem_idx += 1
 		}
-		hit, ok := eval_simple_bool(&m, pred, child)
-		if !ok {
-			if is_obj {
-				query.release(h, key)
+		when IS_FILTER {
+			hit, ok := eval_simple_bool(&m, pred, child)
+			if !ok {
+				if is_obj {
+					query.release(h, key)
+				}
+				query.release(h, child)
+				return m.end
 			}
-			query.release(h, child)
-			return m.end
-		}
-		if !hit {
-			if is_obj {
-				query.release(h, key)
+			if !hit {
+				if is_obj {
+					query.release(h, key)
+				}
+				query.release(h, child)
+				continue
 			}
-			query.release(h, child)
-			continue
 		}
 		when WANT_PATHS {
 			non_zero_resize(&run.path_buf.buf, base_len)

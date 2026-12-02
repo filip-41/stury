@@ -89,28 +89,12 @@ JSON_PRETTY_SLOP :: JSON_PRETTY_CLOSE_ROOM
 #assert(JSON_COMPACT_SLOP <= write.ROOM_MAX)
 #assert(JSON_PRETTY_SLOP <= write.ROOM_MAX)
 
-// Compact 24-byte sorted map key (`dec_len == 0` => `text.s`, `1..=20` => `dec.buf[:dec_len]`).
-@(private = "file")
-Json_Sort_Key :: struct #raw_union {
-	text: struct {
-		s:       string,
-		pad:     [23 - size_of(string)]u8,
-		dec_len: u8,
-	},
-	dec:  struct {
-		buf:     [23]u8,
-		dec_len: u8,
-	},
-}
-#assert(size_of(Json_Sort_Key) == 24)
-
 @(private)
 Fast_Json :: struct {
-	out:         write.Out,
-	line_fill:   JSON_V,
-	fill:        u64,
-	width:       int,
-	oom_scratch: [^]u8,
+	using fast: write.Fast_Out,
+	line_fill:  JSON_V,
+	fill:       u64,
+	width:      int,
 }
 
 @(private)
@@ -264,9 +248,8 @@ marshal_mode :: #force_no_inline proc(
 		}
 		return buf, json_put_key_after(p, PRETTY), limit, true
 	}
-	put_sort_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Json_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		kstr := k.text.s if k.text.dec_len == 0 else string(k.dec.buf[:k.dec.dec_len])
-		return put_member_key(fj, {}, buf, p, limit, aux, depth, kstr, 0)
+	put_sort_key :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^typed.Text_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		return put_member_key(fj, {}, buf, p, limit, aux, depth, typed.text_sort_key_str(k), 0)
 	}
 	noop_prep :: #force_inline proc(_: ^Fast_Json, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
 		return {}, nil, nil
@@ -278,14 +261,14 @@ marshal_mode :: #force_no_inline proc(
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fj,
-		SLOP, ORDER, false, true, false,
+		SLOP, ORDER, false, true, false, false,
 		fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
-		json_put_null, json_put_bool, json_put_i64, json_put_f64, json_put_rare,
+		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_f64, json_put_rare,
 		fast_put_string_inline, put_string_sync,
 		json_open_container, close_container, put_sep, put_key_lead, put_key_after,
 		put_fast_key, put_member_key,
 		noop_prep, noop_unprep, noop_order,
-		json_make_sort_key, json_sort_key_less, put_sort_key,
+		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = typed.quoted_key,
 	)
@@ -300,37 +283,6 @@ json_put_key_after :: #force_inline proc "contextless" (p: [^]u8, $PRETTY: bool)
 		p[0] = ':'
 		return p[1:]
 	}
-}
-
-// Invariant: caller guarantees >= 4 writable bytes at `p`.
-@(private)
-json_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
-	intrinsics.unaligned_store((^u32le)(p), NULL_TEXT)
-	return p[4:]
-}
-
-// Invariant: caller guarantees >= 8 writable bytes at `p` (the `false` branch writes 8 bytes via `u64le` and advances 5).
-@(private)
-json_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	if b {
-		intrinsics.unaligned_store((^u32le)(p), TRUE_TEXT)
-		return p[4:]
-	}
-	intrinsics.unaligned_store((^u64le)(p), FALSE_TEXT)
-	return p[5:]
-}
-
-// Invariant: caller guarantees >= 24 writable bytes at `p`.
-@(private)
-json_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_i64(p, v):]
-}
-
-// Invariant: caller guarantees >= 32 writable bytes at `p`.
-@(private = "file")
-json_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-	n, ok := spell.put_f64(p, f)
-	return p[n:], ok
 }
 
 // Invariant: caller guarantees >= JSON_LEAF_ROOM (64) writable bytes at `p`.
@@ -380,90 +332,24 @@ json_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool,
 	return p[1:], 0
 }
 
-@(private = "file")
-json_make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (k: Json_Sort_Key, ok: bool) #no_bounds_check {
-	switch dk.kind {
-	case .Text:
-		k.text.s = dk.text
-		k.text.dec_len = 0
-	case .Int:
-		tmp: [24]u8 = ---
-		n := spell.put_i64(&tmp[0], i64(dk.raw))
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	case .Uint:
-		tmp: [24]u8 = ---
-		n := spell.put_u64(&tmp[0], dk.raw)
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	}
-	return k, true
-}
-
-@(private = "file", require_results)
-json_str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	na, nb := len(a), len(b)
-	n := min(na, nb)
-	pa, pb := raw_data(a), raw_data(b)
-	if n >= 8 {
-		for i := 0; i + 8 < n; i += 8 {
-			wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
-			wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
-			if wa != wb {
-				return wa < wb
-			}
-		}
-		wa := u64(intrinsics.unaligned_load((^u64be)(pa[n - 8:])))
-		wb := u64(intrinsics.unaligned_load((^u64be)(pb[n - 8:])))
-		if wa != wb {
-			return wa < wb
-		}
-		return na < nb
-	}
-	for i in 0 ..< n {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
-		}
-	}
-	return na < nb
-}
-
-@(private = "file")
-json_sort_key_less :: #force_inline proc "contextless" (a, b: ^Json_Sort_Key) -> bool #no_bounds_check {
-	if (a.text.dec_len | b.text.dec_len) == 0 {
-		return json_str_less(a.text.s, b.text.s)
-	}
-	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
-	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
-	return json_str_less(sa, sb)
-}
-
 @(private)
 fast_buf_state :: #force_inline proc "contextless" (fj: ^Fast_Json, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	out := &fj.out
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
+	return write.fast_buf_state(&fj.fast, slop)
 }
 
 @(private)
 fast_sync_cursor :: #force_inline proc "contextless" (fj: ^Fast_Json, buf, p: [^]u8) {
-	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.fast_sync_cursor(&fj.fast, buf, p)
 }
 
 @(private, cold)
-fast_grow :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&fj.out, need)
-	out := &fj.out
-	if intrinsics.expect(q == nil, false) {
-		s := fj.oom_scratch
-		return s, s, s
-	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
+fast_grow :: #force_inline proc(fj: ^Fast_Json, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return write.fast_grow(&fj.fast, buf, p, need, slop)
 }
 
 @(private)
 fast_has_err :: #force_inline proc "contextless" (fj: ^Fast_Json) -> bool {
-	return fj.out.err != nil
+	return write.fast_has_err(&fj.fast)
 }
 
 // Writes `'\n'` + `depth * fj.width` indent bytes inline when `<= JSON_LINE_MAX`, else delegates to `fast_put_line_long`.
@@ -489,39 +375,13 @@ fast_put_line :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8, depth,
 @(private, cold)
 fast_put_line_long :: #force_no_inline proc(fj: ^Fast_Json, buf, p: [^]u8, n, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	write.line_indent(&fj.out, 1, fj.fill, n)
-	q := write.room(&fj.out, slop)
-	out := &fj.out
-	if intrinsics.expect(q == nil, false) {
+	if !write.fast_ensure_heap(&fj.fast, n + slop + 16) {
 		s := fj.oom_scratch
 		return s, s, s
 	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
-}
-
-@(private, require_results)
-fast_resync_fail :: #force_inline proc "contextless" (fj: ^Fast_Json) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fj.out
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := fj.oom_scratch
-		return sc, sc, sc, false
-	}
-	return out.buf, out.buf[out.cursor:], out.buf, false
-}
-
-@(private, require_results)
-fast_resync_room :: #force_inline proc(fj: ^Fast_Json, slop: int, check_room: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fj.out
-	if check_room && out.size - out.cursor < slop {
-		if out.err == nil {
-			_ = write.room(out, slop)
-		}
-		if intrinsics.expect(out.buf == nil, false) {
-			sc := fj.oom_scratch
-			return sc, sc, sc, true
-		}
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+	write.line_indent(&fj.out, 1, fj.fill, n)
+	nb, np, nl, _ := write.fast_resync_room(&fj.fast, slop)
+	return nb, np, nl
 }
 
 @(private)
@@ -535,10 +395,19 @@ fast_put_string_sync :: #force_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u8,
 		}
 	}
 	fj.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	if !put_string_long_fast(&fj.out, s, ASCII, true) {
-		return fast_resync_fail(fj)
+	if fj.on_stack {
+		avail := fj.out.size - fj.out.cursor
+		if len(s) > JSON_SEGMENT || 6 * len(s) + 116 + slop > avail {
+			if !write.fast_spill_to_heap(&fj.fast, max(len(s) + 18 + slop, write.ROOM_MAX)) {
+				sc := fj.oom_scratch
+				return sc, sc, sc, true
+			}
+		}
 	}
-	return fast_resync_room(fj, slop, true)
+	if !put_string_long_fast(&fj.out, s, ASCII, true) {
+		return write.fast_resync_fail(&fj.fast)
+	}
+	return write.fast_resync_room(&fj.fast, slop)
 }
 
 @(private)

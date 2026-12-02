@@ -29,7 +29,7 @@ Archives (`darwin`/`linux` `amd64`/`arm64`, `windows-amd64`) are on [GitHub Rele
 <summary><b>Build from source, Odin library, or C ABI</b></summary>
 
 #### From source
-Requires [Odin](https://odin-lang.org/docs/install/) master (commit `31ce7c0a5` or later, built with LLVM 22):
+Requires [Odin](https://odin-lang.org/docs/install/) built with LLVM 22 at the pinned commit `31ce7c0a5` (`31ce7c0a5e2ca6662405bbdabdfff2251afeda98`, matching `.github/actions/setup-odin/action.yml`; newer Odin `master` commits removed `Type_Info_Struct.usings` and added `Lzip`):
 
 ```sh
 make build-cli                      # writes build/stury (-o:speed)
@@ -134,21 +134,21 @@ stury --plan-file query.plan 'select(.status >= 500) | .id' logs.ndjson
 
 ## Performance
 
-Built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines — with `1.7 ms` cold startup on macOS.
+Built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines — with `1.7 ms` `--version` startup on macOS (`hyperfine --warmup 2`, warm cache).
 
-Concrete workloads on an Apple M5 Max (strict validation, 0 parity diffs across all tools):
+Concrete workloads on an Apple M5 Max (strict validation, 0 parity diffs across all tools; CLI rows run stury with default automatic thread scaling rather than `--threads 1`, while library rows are strictly `1T` vs `1T`):
 
 | Task | stury | Against peers |
 | --- | --- | --- |
-| Query 33 MiB NDJSON logs (CLI) | **7.3 ms** | `32×` faster than `jaq` (`237 ms`) · `35×` faster than `jq` (`254 ms`) |
-| Filter 25 MiB CSV table (CLI) | **4.6 ms** | `7.8×` faster than `qsv` (`36 ms`) · `41×` faster than `mlr` (`189 ms`) |
-| Query YAML / XML / HTML files (CLI) | **3.8–19 ms** | `3–16×` faster than `dasel`, `xmllint`, and `htmlq` |
-| Parse JSON to a DOM (1T library) | **1.4–25 GB/s** | `2.2–2.4×` faster than `simdjson`, `yyjson`, and `sonic-rs` (11 shapes) |
-| Validate JSON Schema (1T library) | **up to 3.2 GB/s** | `2.7×` faster than `Blaze` · `3.6×` faster than `jsonschema-rs` (18/18 schemas) |
-| Lossless config / HTML edit (1T library) | **13–35 GB/s** | `41×` faster than `toml_edit` · `47×` faster than `lol_html` |
+| Query 33 MiB NDJSON logs (CLI, auto threads) | **7.3 ms** | `32×` faster than `jaq` (`237 ms`, `1T`) · `35×` faster than `jq` (`254 ms`, `1T`) |
+| Filter 25 MiB CSV table (CLI, auto threads) | **4.6 ms** | `7.8×` faster than `qsv` (`36 ms`, default) · `41×` faster than `mlr` (`189 ms`, `1T`) |
+| Query YAML / XML / HTML files (CLI, auto / `1T`) | **3.8–42.6 ms** | `3–19×` faster than `dasel` (`1T`), `xmllint` (`1T`), and `htmlq` (`1T`) |
+| Parse JSON to a DOM (`1T` library) | **1.4–25 GB/s** | `2.2–2.4×` faster than `simdjson`, `yyjson`, and `sonic-rs` (11 shapes) |
+| Validate JSON Schema (`1T` library) | **up to 3.2 GB/s** | `2.7×` faster than `Blaze` · `3.6×` faster than `jsonschema-rs` (18/18 schemas) |
+| Lossless config / HTML edit (`1T` library) | **13–35 GB/s** | `41×` faster than `toml_edit` · `47×` faster than `lol_html` |
 
 > [!NOTE]
-> stury isn't fastest on every row — `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, methodology, and trade-offs are in [docs/benchmarks.md](docs/benchmarks.md).
+> CLI speedups on large NDJSON, CSV, and XML files reflect stury's default automatic multi-threading against mostly single-threaded peers (use `--threads 1` for single-threaded CLI execution); single-document YAML and HTML run `1T`. stury isn't fastest on every row — `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, thread labels, methodology, and trade-offs are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -242,7 +242,7 @@ int main(void) {
 | [docs/benchmarks.md](docs/benchmarks.md) | Full benchmark figures, methodology, peer versions, and trade-offs |
 | [docs/internals/README.md](docs/internals/README.md) | Tape architecture, SIMD kernels, writers, overlays, query VM, and schema engine |
 | [docs/releasing.md](docs/releasing.md) | Release process, packaging, and binary distribution |
-| [bench/README.md](bench/README.md) | A/B benchmark harness, probes, and cross-tool benchmark suite plan |
+| [bench/README.md](bench/README.md) | Deterministic A/B benchmark harness (`stury-bench`) and 29 committed probes |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ---

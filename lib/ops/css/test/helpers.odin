@@ -4,6 +4,7 @@ import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
+import mt "stury:test/mock_tape"
 
 // Self-contained format-free mock markup format and document builder for `lib/ops/css` root tests (zero format imports).
 
@@ -12,55 +13,11 @@ MOCK_MARKUP_FMT := tape.Format {
 	name      = "mock_markup",
 	dups      = .Group,
 	facts     = {.Attribute},
-	bounds    = mock_bounds,
-	decode    = mock_decode,
-	room      = mock_room,
-	same_text = mock_same_text,
-	key_hash  = mock_key_hash,
-}
-
-mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) {
-	return 0, 0
-}
-
-mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	if tape.is_text_key(t) {
-		return len(tape.TEXT_KEY)
-	}
-	return int(t.n)
-}
-
-mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	if tape.is_text_key(t) {
-		if len(buf) < len(tape.TEXT_KEY) {
-			return "", false
-		}
-		copy(buf, tape.TEXT_KEY)
-		return string(buf[:len(tape.TEXT_KEY)]), true
-	}
-	raw := src[t.lo:][:t.n]
-	if len(buf) < len(raw) {
-		return "", false
-	}
-	copy(buf, raw)
-	return string(buf[:len(raw)]), true
-}
-
-mock_same_text :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-	if tape.is_text_key(a) != tape.is_text_key(b) {
-		return false
-	}
-	if tape.is_text_key(a) {
-		return true
-	}
-	return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
-}
-
-mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	if tape.is_text_key(t) {
-		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY))
-	}
-	return tape.text_hash(src[t.lo:][:t.n])
+	bounds    = mt.bounds_none,
+	decode    = mt.decode_markup,
+	room      = mt.room_markup,
+	same_text = mt.same_text_markup,
+	key_hash  = mt.key_hash_markup,
 }
 
 MOCK_OPTIONS :: css.Options{}

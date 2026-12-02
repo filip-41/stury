@@ -1,16 +1,9 @@
 package wasm_toml_probe
 
-import "base:runtime"
-import "core:mem"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import wu "stury:test/wasmutil"
 import "stury:toml"
-
-@(private = "file")
-heap_buf: [2 * 1024 * 1024]u8
-
-@(private = "file")
-temp_buf: [512 * 1024]u8
 
 @(private = "file")
 Sample :: struct {
@@ -24,103 +17,25 @@ Sample :: struct {
 // under both `tail-call` and `tail-call,simd128`. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	context = runtime.default_context()
-	heap_arena: mem.Arena
-	temp_arena: mem.Arena
-	mem.arena_init(&heap_arena, heap_buf[:])
-	mem.arena_init(&temp_arena, temp_buf[:])
-	context.allocator = mem.arena_allocator(&heap_arena)
-	context.temp_allocator = mem.arena_allocator(&temp_arena)
-
-	if rc := check_validate(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_build(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_find(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_scan(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_unmarshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_write(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_marshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_edit(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_records(); rc != 0 {
-		return rc
-	}
-	return 0
-}
-
-@(private = "file")
-bytes_eq :: proc "contextless" (a, b: []u8) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-bytes_contains :: proc "contextless" (hay, needle: []u8) -> bool {
-	if len(needle) == 0 {
-		return true
-	}
-	if len(needle) > len(hay) {
-		return false
-	}
-	for i in 0 ..= len(hay) - len(needle) {
-		if bytes_eq(hay[i:i + len(needle)], needle) {
-			return true
-		}
-	}
-	return false
+	return wu.run_checks(
+		check_validate,
+		check_build,
+		check_find,
+		check_scan,
+		check_unmarshal,
+		check_write,
+		check_marshal,
+		check_edit,
+		check_records,
+	)
 }
 
 @(private = "file")
 check_validate :: proc() -> i32 {
-	src_10 := transmute([]u8)string("name = \"stury\"\nn = 42\nflag = true\nvals = [1, 2, 3]\ndt = 1979-05-27T07:32:00Z\n")
-	src_11 := transmute([]u8)string("esc = \"\\e\\x41\"\nt = 07:32\ninl = {\n  a = 1,\n  b = 2,\n}\n")
-	bad_dup := transmute([]u8)string("a = 1\na = 2\n")
-	bad_open := transmute([]u8)string("vals = [1, 2\n")
+	src_10 := wu.bytes("name = \"stury\"\nn = 42\nflag = true\nvals = [1, 2, 3]\ndt = 1979-05-27T07:32:00Z\n")
+	src_11 := wu.bytes("esc = \"\\e\\x41\"\nt = 07:32\ninl = {\n  a = 1,\n  b = 2,\n}\n")
+	bad_dup := wu.bytes("a = 1\na = 2\n")
+	bad_open := wu.bytes("vals = [1, 2\n")
 
 	if toml.validate(src_10, .Toml_1_0) != nil {
 		return 10
@@ -145,7 +60,7 @@ check_validate :: proc() -> i32 {
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src := transmute([]u8)string("# head\n\nname = 'stury'\nn = 0x2A\ndt = 1979-05-27T07:32:00Z\nday = 1979-05-27\n[tbl]\nk = [1, 2]\n")
+	src := wu.bytes("# head\n\nname = 'stury'\nn = 0x2A\ndt = 1979-05-27T07:32:00Z\nday = 1979-05-27\n[tbl]\nk = [1, 2]\n")
 	doc, err := toml.build(src, .Toml_1_0)
 	if err != nil {
 		return 20
@@ -157,8 +72,7 @@ check_build :: proc() -> i32 {
 	if pres != .Found {
 		return 21
 	}
-	num, nok := tape.node_number(&doc, n_idx)
-	if !nok || num.kind != .Int || num.bits != 42 || toml.style(&doc, n_idx) != .Hex {
+	if !wu.node_int_eq(&doc, n_idx, 42) || toml.style(&doc, n_idx) != .Hex {
 		return 22
 	}
 
@@ -166,9 +80,7 @@ check_build :: proc() -> i32 {
 	if npres != .Found || toml.style(&doc, name_idx) != .Single {
 		return 23
 	}
-	buf: [32]u8
-	s, sok := tape.node_text(&doc, name_idx, buf[:])
-	if !sok || s != "stury" {
+	if !wu.node_text_eq(&doc, name_idx, "stury") {
 		return 24
 	}
 
@@ -188,16 +100,16 @@ check_build :: proc() -> i32 {
 
 @(private = "file")
 check_find :: proc() -> i32 {
-	src := transmute([]u8)string("[[items]]\nname = \"a\"\nvals = [10, 20, 30]\n[[items]]\nname = \"b\"\nvals = [40, 50]\n")
+	src := wu.bytes("[[items]]\nname = \"a\"\nvals = [10, 20, 30]\n[[items]]\nname = \"b\"\nvals = [40, 50]\n")
 	path := [?]tape.Step{tape.Name("items"), tape.Index(0), tape.Name("vals"), tape.Index(1)}
 	missing := [?]tape.Step{tape.Name("absent")}
 
 	a1, e1 := toml.find(src, path[:], .Toml_1_0)
-	if e1 != nil || a1.outcome != .Found || !bytes_eq(src[a1.lo:a1.hi], transmute([]u8)string("20")) {
+	if e1 != nil || !wu.span_eq(src, a1, "20") {
 		return 30
 	}
 	a2, e2 := toml.find(src, path[:], .Toml_1_0, {stop_early = true}, {dups = .First})
-	if e2 != nil || a2.outcome != .Found || !bytes_eq(src[a2.lo:a2.hi], transmute([]u8)string("20")) {
+	if e2 != nil || !wu.span_eq(src, a2, "20") {
 		return 31
 	}
 	am, em := toml.find(src, missing[:], .Toml_1_0)
@@ -209,35 +121,28 @@ check_find :: proc() -> i32 {
 
 @(private = "file")
 check_scan :: proc() -> i32 {
-	path := [?]tape.Step{tape.Name("vals"), tape.Index(2)}
-	paths := [1][]tape.Step{path[:]}
-	demand, derr := tape.demand_of(paths[:])
+	demand, derr := wu.demand_for(tape.Name("vals"), tape.Index(2))
 	if derr != nil {
 		return 40
 	}
 	defer tape.destroy(&demand)
 
-	src := transmute([]u8)string("skip = { deep = [1, 2, 3] }\nvals = [10, 20, 30]\n")
+	src := wu.bytes("skip = { deep = [1, 2, 3] }\nvals = [10, 20, 30]\n")
 	doc, err := toml.scan(src, &demand, .Toml_1_0)
 	if err != nil {
 		return 41
 	}
 	defer tape.destroy(&doc)
 
-	ni, pres, _ := tape.answer(tape.Reader{doc = &doc}, 0, 0)
-	if pres != .Found {
+	if !wu.answer_int_eq(&doc, 0, 0, 30) {
 		return 42
-	}
-	num, nok := tape.node_number(&doc, ni)
-	if !nok || num.kind != .Int || num.bits != 30 {
-		return 43
 	}
 	return 0
 }
 
 @(private = "file")
 check_unmarshal :: proc() -> i32 {
-	src := transmute([]u8)string("name = \"stury\"\nn = 42\nflag = true\nvals = [1, 2, 3]\n")
+	src := wu.bytes("name = \"stury\"\nn = 42\nflag = true\nvals = [1, 2, 3]\n")
 	s: Sample
 	if toml.unmarshal(src, &s, .Toml_1_0) != nil {
 		return 50
@@ -250,7 +155,7 @@ check_unmarshal :: proc() -> i32 {
 
 @(private = "file")
 check_write :: proc() -> i32 {
-	src := transmute([]u8)string("# keep\n\na = 1\ndt = 1979-05-27T07:32:00Z\n\n[tbl]\nb = [true, \"hi\"]\n")
+	src := wu.bytes("# keep\n\na = 1\ndt = 1979-05-27T07:32:00Z\n\n[tbl]\nb = [true, \"hi\"]\n")
 	doc, err := toml.build(src, .Toml_1_0)
 	if err != nil {
 		return 60
@@ -258,19 +163,19 @@ check_write :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	out, dropped, werr := toml.write(&doc, .Toml_1_0)
-	if werr != nil || dropped != {} || !bytes_eq(out, src) {
+	if werr != nil || dropped != {} || !wu.eq(out, src) {
 		return 61
 	}
 
 	// TOML 1.1 no-seconds time upgrades cleanly to TOML 1.0
-	src11 := transmute([]u8)string("t = 07:32\n")
+	src11 := wu.bytes("t = 07:32\n")
 	doc11, err11 := toml.build(src11, .Toml_1_1)
 	if err11 != nil {
 		return 62
 	}
 	defer tape.destroy(&doc11)
 	out10, _, werr10 := toml.write(&doc11, .Toml_1_0)
-	if werr10 != nil || !bytes_eq(out10, transmute([]u8)string("t = 07:32:00\n")) {
+	if werr10 != nil || !wu.eq(out10, "t = 07:32:00\n") {
 		return 63
 	}
 	return 0
@@ -303,7 +208,7 @@ check_marshal :: proc() -> i32 {
 check_edit :: proc() -> i32 {
 	// Byte-preserving scalar edit + splice
 	{
-		src := transmute([]u8)string("# keep\nname = 'lit'\n[server]\nport = 8080\n")
+		src := wu.bytes("# keep\nname = 'lit'\n[server]\nport = 8080\n")
 		doc, err := toml.build(src, .Toml_1_0)
 		if err != nil {
 			return 80
@@ -324,26 +229,17 @@ check_edit :: proc() -> i32 {
 		}
 		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
-		if !bytes_contains(res.bytes, transmute([]u8)string("# keep")) || !bytes_contains(res.bytes, transmute([]u8)string("port = 9090")) {
+		if !wu.contains(res.bytes, "# keep") || !wu.contains(res.bytes, "port = 9090") {
 			return 84
 		}
-		srv, sp := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "server")
-		if sp != .Found {
+		if !wu.path_int_eq(&spliced, 9090, tape.Name("server"), tape.Name("port")) {
 			return 85
-		}
-		pn, pp := tape.member(tape.Reader{doc = &spliced}, srv, "port")
-		if pp != .Found {
-			return 86
-		}
-		pnum, pok := tape.node_number(&spliced, pn)
-		if !pok || pnum.kind != .Int || pnum.bits != 9090 {
-			return 87
 		}
 	}
 
 	// Full reflow preserves datetimes
 	{
-		src := transmute([]u8)string("dt = 1979-05-27T07:32:00Z\n[tbl]\nx = 1\n")
+		src := wu.bytes("dt = 1979-05-27T07:32:00Z\n[tbl]\nx = 1\n")
 		doc, err := toml.build(src, .Toml_1_0)
 		if err != nil {
 			return 88
@@ -363,7 +259,7 @@ check_edit :: proc() -> i32 {
 			return 91
 		}
 		defer edit.destroy_commit_result(&res)
-		if !bytes_contains(res.bytes, transmute([]u8)string("dt = 1979-05-27T07:32:00Z")) || !bytes_contains(res.bytes, transmute([]u8)string("tbl = 7")) {
+		if !wu.contains(res.bytes, "dt = 1979-05-27T07:32:00Z") || !wu.contains(res.bytes, "tbl = 7") {
 			return 92
 		}
 	}
@@ -372,7 +268,7 @@ check_edit :: proc() -> i32 {
 
 @(private = "file")
 check_records :: proc() -> i32 {
-	src := transmute([]u8)string("[[items]]\nid = 1\n[[items]]\nid = 2\n[[items]]\nid = 3\n")
+	src := wu.bytes("[[items]]\nid = 1\n[[items]]\nid = 2\n[[items]]\nid = 3\n")
 	path := [1]tape.Step{tape.Name("items")}
 	r := toml.records_open(src, .Elements, .Toml_1_0, {}, path[:])
 	defer tape.destroy(&r)

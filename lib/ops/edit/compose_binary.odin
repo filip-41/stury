@@ -501,30 +501,11 @@ emit_binary_node :: proc(
 				flags       = {.Is_Obj} if is_obj else {},
 			}
 			push_binary_frame(cx, stack, sort_frame, fr, count) or_return
-			if n.base != tape.NO_NODE && !in_sorted {
-				// `dst_hi = dst_start` is a placeholder: `full_rewalk = true` causes `splice_document` to rebuild.
-				append(recs, Splice_Record{
-					src_lo      = rec_tags_lo,
-					src_hi      = rec_item_hi,
-					dst_lo      = dst_start,
-					dst_hi      = dst_start,
-					base_node   = n.base,
-					full_rewalk = true,
-				}) or_return
-			}
+			record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
 			return nil
 		}
 		cx.spec.spell_value(cx.spec.data, cx.ov, h, tape.NO_NODE, &cx.dropped, dst) or_return
-		if n.base != tape.NO_NODE && !in_sorted {
-			append(recs, Splice_Record{
-				src_lo       = rec_tags_lo,
-				src_hi       = rec_item_hi,
-				dst_lo       = dst_start,
-				dst_hi       = u64(len(dst)),
-				base_node    = n.base,
-				subtree_only = true,
-			}) or_return
-		}
+		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
 		return nil
 	}
 
@@ -542,16 +523,7 @@ emit_binary_node :: proc(
 			emit_binary_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
 			append(dst, ..cx.src[base_item_lo:base_item_hi]) or_return
 		}
-		if n.base != tape.NO_NODE && !in_sorted {
-			append(recs, Splice_Record{
-				src_lo       = rec_tags_lo,
-				src_hi       = rec_item_hi,
-				dst_lo       = dst_start,
-				dst_hi       = u64(len(dst)),
-				base_node    = n.base,
-				subtree_only = true,
-			}) or_return
-		}
+		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
 		return nil
 	}
 
@@ -607,20 +579,28 @@ emit_binary_node :: proc(
 	}
 	sorting := is_obj && .Sorted_Maps in cx.spec.flags && count > 1
 	// Any structural edit, tag edit on container, sorting, head size change, or cross-spec upgrade forces `full_rewalk`.
-	if n.base != tape.NO_NODE && !in_sorted && (n.state == .Container_Delta || n.base_ref != tape.NO_NODE || sorting || len(n.facts) > 0 || head_changed || !cx.verbatim_ok) {
-		append(recs, Splice_Record{
-			src_lo      = rec_tags_lo,
-			src_hi      = rec_item_hi,
-			dst_lo      = dst_start,
-			dst_hi      = dst_start,
-			base_node   = n.base,
-			full_rewalk = true,
-		}) or_return
+	if n.state == .Container_Delta || n.base_ref != tape.NO_NODE || sorting || len(n.facts) > 0 || head_changed || !cx.verbatim_ok {
+		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
 	}
 
 	push_binary_frame(cx, stack, sort_frame, fr, count) or_return
 	ok_push = true
 	return nil
+}
+
+@(private = "file")
+record_binary_splice :: proc(
+	recs: ^[dynamic]Splice_Record, base: tape.Node_Index, in_sorted: bool,
+	src_lo, src_hi, dst_lo: u64, dst: ^[dynamic]u8, full_rewalk: bool,
+) -> runtime.Allocator_Error {
+	if base == tape.NO_NODE || in_sorted { return nil }
+	// When `full_rewalk`, `dst_hi = dst_lo` is a placeholder; `splice_document` rebuilds the document.
+	_, err := append(recs, Splice_Record{
+		src_lo = src_lo, src_hi = src_hi, dst_lo = dst_lo,
+		dst_hi = dst_lo if full_rewalk else u64(len(dst)),
+		base_node = base, full_rewalk = full_rewalk, subtree_only = !full_rewalk,
+	})
+	return err
 }
 
 // Iterative binary serializer over `cx.ov`: copies untouched compatible subtrees verbatim and delegates

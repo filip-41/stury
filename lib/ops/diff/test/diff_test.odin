@@ -340,10 +340,50 @@ diff_bytes_vs_string_and_number_edges :: proc(t: ^testing.T) {
 	expect_num_eq(t, "100000000000000000000", 0, "1e20", 0, true)
 	expect_num_eq(t, "+100000000000000000001", MOCK_NUM_DECODED, "100000000000000000001", 0, true)
 	expect_num_eq(t, "+100000000000000000001", MOCK_NUM_DECODED, "+100000000000000000002", MOCK_NUM_DECODED, false)
-	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "-Inf", 0, true)
+	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "-1e400", 0, true)
+	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "-Inf", 0, false)
 	expect_num_eq(t, "|\n  -1e400\n", MOCK_NUM_DECODED, "+Inf", 0, false)
 	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_a", MOCK_NUM_FAIL, true)
 	expect_num_eq(t, "raw_a", MOCK_NUM_FAIL, "raw_b", MOCK_NUM_FAIL, false)
+
+	// Canonical decimal equality across spellings, high precision, and f64-overflowing exponents.
+	expect_num_eq(t, "100000000000000000000000000000", 0, "1e29", 0, true)
+	expect_num_eq(t, "1e-5", 0, "0.00001", 0, true)
+	expect_num_eq(t, "0.0", 0, "-0.0", 0, true)
+	expect_num_eq(t, "12.340", 0, "0.01234e3", 0, true)
+	expect_num_eq(t, "1.8446744073709551615e19", 0, "18446744073709551615", 0, true)
+	expect_num_eq(t, "0.1", 0, "0.10000000000000000001", 0, false)
+	expect_num_eq(t, "1e400", 0, "2e400", 0, false)
+	expect_num_eq(t, "1e400", 0, "10e399", 0, true)
+	expect_num_eq(t, "1e400", 0, "0.1e401", 0, true)
+	expect_num_eq(t, "1e999999999999999999999", 0, "10e999999999999999999998", 0, true)
+	expect_num_eq(t, "1e999999999999999999999", 0, "1e999999999999999999998", 0, false)
+
+	// Verify canonical hashing agrees with equality in set-mode array diffs (where elements are matched by hash).
+	{
+		sa, sb: Doc_Store
+		ra := doc_open(&sa, .Array)
+		doc_num(&sa, "100000000000000000000000000000")
+		doc_num(&sa, "0.00001")
+		doc_num(&sa, "10e399")
+		doc_num(&sa, "-0.0")
+		doc_close(&sa, ra, 4, .Array)
+		doc_finalize(&sa)
+		defer doc_store_destroy(&sa)
+
+		rb := doc_open(&sb, .Array)
+		doc_num(&sb, "0")
+		doc_num(&sb, "1e400")
+		doc_num(&sb, "1e-5")
+		doc_num(&sb, "1e29")
+		doc_close(&sb, rb, 4, .Array)
+		doc_finalize(&sb)
+		defer doc_store_destroy(&sb)
+
+		sr, serr := diff.diff_documents(&sa.doc, &sb.doc, {arrays = .Set}, context.allocator)
+		defer diff.destroy_result(&sr)
+		testing.expectf(t, serr == nil && len(sr.changes) == 0, "set-mode canonical decimal match failed: %d changes", len(sr.changes))
+	}
 
 	// Same bytes compare equal without decoding, while spellings of one value still compare by value.
 	expect_num_eq(t, "1", 0, "1", 0, true)

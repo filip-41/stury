@@ -170,8 +170,10 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 		switch m.err_kind {
 		case .None, .Stopped:
 		case .Halted:
-			if m.halt_msg != "" && stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, m.halt_msg) }
-			return m.halt_code
+			sync.mutex_unlock(&sh.merge_lock)
+			code := emit_halt_outcome(sh, sh.serial_worker, osink, stderr_w)
+			sync.mutex_lock(&sh.merge_lock)
+			return code
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported, .No_Memory:
 			if m.err_msg != "" && stderr_w.procedure != nil {
 				prefix := "stury" if (sh.is_jp || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
@@ -196,9 +198,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	case .None, .Stopped:
 		return finalize_shared_status(o, sh, sh.osink, stderr_w)
 	case .Halted:
-		sync.mutex_guard(&sh.merge_lock)
-		if sh.merge.halt_msg != "" && stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, sh.merge.halt_msg) }
-		return sh.merge.halt_code
+		return emit_halt_outcome(sh, sh.serial_worker, sh.osink, stderr_w)
 	case .Read_Error:
 		return print_tape_error(stderr_w, file, res.read_err, src, sp)
 	case .Write_Error:
@@ -246,7 +246,7 @@ run_query :: proc(
 		sort_keys    = o.sort_keys,
 		ascii        = o.ascii,
 		seq          = o.seq,
-		no_fast_json = o.dups == .All,
+		no_fast_json = o.dups != .Default && o.dups != .Last,
 		color        = o.color_mode == .Always && !(o.has_to && (o.to_render != .None || to_e.id != .Json)),
 		colors       = DEFAULT_COLORS,
 		to_spec      = o.to_spec,
@@ -402,12 +402,22 @@ run_query :: proc(
 	seen_non_empty_json := false
 	bad_ctx: Quarantine_Bad_Ctx
 	for p, fidx in paths {
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc)
-		if !rok { has_open_err = true; continue }
-		b := v.data
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
 		fe, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = fe.binary)
+		if !rok {
+			if v.data_err {
+				has_exec_err = true
+				if o.jsonpath || !o.skip_bad {
+					return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else EXIT_RUNTIME, false)
+				}
+			} else {
+				has_open_err = true
+			}
+			continue
+		}
+		b := v.data
 		if fe.id == .Json && len(b) > 0 {
 			if seen_non_empty_json && has_utf8_bom(b) {
 				_ = out_stream_flush(&osink)

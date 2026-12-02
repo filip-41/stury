@@ -231,7 +231,7 @@ format_halt_text :: proc(h: ^query.Heap, hs: jq.Halt_State, alloc: runtime.Alloc
 	if query.type_of(hs.value) == .String {
 		append(&buf, query.text_of(hs.value))
 	} else {
-		_ = query.write_json(h, &buf, hs.value, {double = jq_double, too_deep = TOO_DEEP_TEXT})
+		_ = query.write_json(h, &buf, hs.value, {double = jq.jq_double, too_deep = TOO_DEEP_TEXT})
 	}
 	append(&buf, '\n')
 	return strings.clone(string(buf[:]), alloc)
@@ -242,6 +242,43 @@ format_halt_message :: proc(w: ^Query_Worker, hs: jq.Halt_State) {
 	if msg == "" { return }
 	if w.halt_msg != "" { delete(w.halt_msg, w.alloc) }
 	w.halt_msg = msg
+}
+
+// Flushes stdout, writes any pending halt_error message to stderr once, and returns the halt exit code.
+@(private)
+emit_halt_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
+	if osink != nil { _ = out_stream_flush(osink) }
+	code := 0
+	if sh != nil {
+		sync.mutex_guard(&sh.merge_lock)
+		m := &sh.merge
+		if m.halt_msg != "" {
+			if stderr_w.procedure != nil {
+				sync.mutex_guard(&sh.stderr_lock)
+				_, _ = io.write_string(stderr_w, m.halt_msg)
+			}
+			delete(m.halt_msg, sh.locked_alloc)
+			m.halt_msg = ""
+		} else if w != nil && w.halt_msg != "" {
+			if stderr_w.procedure != nil {
+				sync.mutex_guard(&sh.stderr_lock)
+				_, _ = io.write_string(stderr_w, w.halt_msg)
+			}
+		}
+		if w != nil && w.halt_msg != "" {
+			delete(w.halt_msg, w.alloc)
+			w.halt_msg = ""
+		}
+		code = m.halt_code if (m.has_err && m.err_kind == .Halted) else (w.halt_code if (w != nil && w.has_halt) else m.halt_code)
+	} else if w != nil {
+		if w.halt_msg != "" {
+			if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, w.halt_msg) }
+			delete(w.halt_msg, w.alloc)
+			w.halt_msg = ""
+		}
+		code = w.halt_code
+	}
+	return code
 }
 
 // Unified value emitter shared by both jq and JSONPath evaluation callbacks.
@@ -482,19 +519,39 @@ finish_direct_tab_if_active :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worke
 }
 
 @(private = "file")
+record_error_line_no :: proc(cur_w: ^Query_Worker, meta: engine.Record_Meta) -> i64 {
+	if cur_w.has_pipe_line {
+		return cur_w.hook_ctx.line_number if cur_w.hook_ctx.line_number > 0 else i64(meta.record_index) + 1
+	}
+	if len(cur_w.cur_src) > 0 {
+		lo := min(meta.lo, u64(len(cur_w.cur_src)))
+		return 1 + count_newlines(cur_w.cur_src[:lo])
+	}
+	if cur_w.hook_ctx.line_number > 0 {
+		return cur_w.hook_ctx.line_number
+	}
+	return i64(meta.record_index) + 1
+}
+
+@(private)
 report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta: engine.Record_Meta, count_e: bool) {
 	sync.atomic_store(&sh.had_any_err, 1)
 	fdisp := meta.file_path if meta.file_path != "" else cur_w.file_name
 	if fdisp == "" { fdisp = "<stdin>" }
 	msg := cur_w.err_msg if cur_w.err_msg != "" else "execution failed"
+	loc_num := record_error_line_no(cur_w, meta)
 	if cur_w == sh.serial_worker {
 		if sh.osink != nil { _ = out_stream_flush(sh.osink) }
 		if sh.stderr_w.procedure != nil {
 			sync.mutex_guard(&sh.stderr_lock)
-			fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
+			if fdisp != "<null>" && loc_num > 0 {
+				fmt.wprintf(sh.stderr_w, "jq: error (at %s:%d): %s\n", fdisp, loc_num, msg)
+			} else {
+				fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
+			}
 		}
 	} else {
-		line := fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
+		line := fmt.aprintf("jq: error (at %s:%d): %s\n", fdisp, loc_num, msg, allocator = sh.locked_alloc) if (fdisp != "<null>" && loc_num > 0) else fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
 		sync.mutex_lock(&sh.merge_lock)
 		if sh.merge.deferred_errs.allocator.procedure == nil { sh.merge.deferred_errs.allocator = sh.locked_alloc }
 		append(&sh.merge.deferred_errs, Deferred_Err{key = order_key_of(meta), msg = line})
@@ -565,21 +622,8 @@ eval_jq_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta,
 }
 
 @(private)
-eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	w := (^Query_Worker)(ctx)
-	if w == nil { return .No_Memory }
-	sh := w.shared
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return perr }
-	defer if acquired { release_worker(sh, cur_w) }
-	if perr != .None {
-		merge_worker_outcome(sh, cur_w, order_key_of(meta), perr, true)
-		return perr
-	}
-	inp, st := query.document_value(&cur_w.h, doc^, owned = false)
-	if st != .Ok { return .Failed }
-	defer query.release(&cur_w.h, inp)
-
+eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	sh := cur_w.shared
 	was_unwritten := sh.direct_tab_active && cur_w == sh.serial_worker && sh.osink.total_written == sh.direct_tab_bytes
 	cur_w.jp_bridge = {w = cur_w, meta = meta, emit = emit}
 	defer cur_w.jp_bridge = {}
@@ -607,6 +651,24 @@ eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, 
 	finish_direct_tab_if_active(sh, cur_w, was_unwritten, &ret)
 	merge_worker_outcome(sh, cur_w, order_key_of(meta), ret, true)
 	return ret
+}
+
+@(private)
+eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	w := (^Query_Worker)(ctx)
+	if w == nil { return .No_Memory }
+	sh := w.shared
+	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
+	if cur_w == nil { return perr }
+	defer if acquired { release_worker(sh, cur_w) }
+	if perr != .None {
+		merge_worker_outcome(sh, cur_w, order_key_of(meta), perr, true)
+		return perr
+	}
+	inp, st := query.document_value(&cur_w.h, doc^, owned = false)
+	if st != .Ok { return .Failed }
+	defer query.release(&cur_w.h, inp)
+	return eval_jp_value(cur_w, inp, meta, emit)
 }
 
 @(private)

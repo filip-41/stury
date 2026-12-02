@@ -853,51 +853,261 @@ append_dsv_cell_as_raw :: #force_inline proc(
 	return nil
 }
 
-// Formats a single CSV/TSV header line from `names` into `hdr_buf`.
+// ---- Shared parallel DSV worker, JSON-row, and wave-runner helpers ----
+
 @(private = "file")
-emit_dsv_header_names :: proc(
-	need_header: bool,
-	header_emitted: ^bool,
-	hdr_buf: ^[dynamic]u8,
-	names: []string,
-	mode: Direct_Output,
-	append_nl: bool,
-	emit: Emitter,
-	emitted: ^u64,
-) -> (ok: bool, werr: write.Error) {
-	if !need_header || header_emitted^ {
-		return true, nil
+dsv_prepare_chunk_slot :: #force_inline proc(
+	src: []u8,
+	c: tape.Record_Chunk,
+	slot: ^Dsv_Slot,
+	want_cap: int,
+	width: int,
+	stack_cells: []Dsv_Cell,
+	lalloc: runtime.Allocator,
+) -> (cells: []Dsv_Cell, heap_cells: []Dsv_Cell, ok: bool) {
+	if !dsv_chunk_valid_utf8(src[c.lo:c.hi]) {
+		slot.astray = true
+		return nil, nil, false
 	}
-	delim := u8('\t') if mode == .Tsv else u8(',')
-	clear(hdr_buf)
-	n_cols := len(names)
-	for name, i in names {
-		if i > 0 {
-			if _, err := append(hdr_buf, delim); err != nil {
-				return false, err
+	if slot.buf.allocator.procedure == nil {
+		slot.buf.allocator = lalloc
+	}
+	if slot.scratch.allocator.procedure == nil {
+		slot.scratch.allocator = lalloc
+	}
+	if cap(slot.buf) < want_cap {
+		if aerr := reserve(&slot.buf, want_cap); aerr != nil {
+			slot.err, slot.rerr = .No_Memory, aerr
+			return nil, nil, false
+		}
+	}
+	cerr: runtime.Allocator_Error
+	cells, heap_cells, cerr = stack_or_heap_slice(stack_cells, width, lalloc)
+	if cerr != nil {
+		slot.err, slot.rerr = .No_Memory, cerr
+		return nil, nil, false
+	}
+	return cells, heap_cells, true
+}
+
+@(private = "file")
+append_dsv_row_as_json_obj :: #force_inline proc(
+	slot: ^Dsv_Slot,
+	src: []u8,
+	dspec: dsv.Spec,
+	leads: [][]u8,
+	leads_total: int,
+	pretty: bool,
+	row_lo, row_hi: int,
+	had_quoted, needs_esc: bool,
+	cells: []Dsv_Cell,
+	stack_dec: []u8,
+) -> bool #no_bounds_check {
+	width := len(cells)
+	if !had_quoted && !needs_esc {
+		extra := leads_total + (row_hi - row_lo) + width * 4 + 4
+		if aerr := buf_ensure(&slot.buf, extra); aerr != nil {
+			slot.err, slot.rerr = .No_Memory, aerr
+			return false
+		}
+		dst := raw_data(slot.buf)
+		cur := len(slot.buf)
+		raw_src := raw_data(src)
+		for ci in 0 ..< width {
+			lead := leads[ci]
+			ln := len(lead)
+			intrinsics.mem_copy_non_overlapping(&dst[cur], raw_data(lead), ln)
+			cur += ln
+			cell := cells[ci]
+			clen := cell.hi - cell.lo
+			if clen == 0 {
+				intrinsics.unaligned_store((^u32le)(&dst[cur]), 0x6c6c756e) // "null"
+				cur += 4
+			} else {
+				dst[cur] = '"'
+				cur += 1
+				intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
+				cur += clen
+				dst[cur] = '"'
+				cur += 1
 			}
 		}
-		flags := Dsv_Cell_Flags{.Is_Hdr} | ({.At_Start} if i == 0 else {}) | ({.Single_Col} if n_cols <= 1 else {})
-		if err := append_dsv_text_cell(hdr_buf, name, delim, flags, tape.NO_NODE); err != nil {
-			return false, err
+		if pretty {
+			dst[cur], dst[cur + 1], dst[cur + 2] = '\n', '}', '\n'
+			cur += 3
+		} else {
+			dst[cur], dst[cur + 1] = '}', '\n'
+			cur += 2
+		}
+		(^runtime.Raw_Dynamic_Array)(&slot.buf).len = cur
+		return true
+	}
+	close_tail := "\n}\n" if pretty else "}\n"
+	for ci in 0 ..< width {
+		if _, aerr := append(&slot.buf, ..leads[ci]); aerr != nil {
+			slot.err, slot.rerr = .No_Memory, aerr
+			return false
+		}
+		if aerr := append_dsv_cell_as_json(&slot.buf, src, dspec, cells[ci], stack_dec, &slot.scratch); aerr != nil {
+			slot.err, slot.rerr = .No_Memory, aerr
+			return false
 		}
 	}
-	if append_nl {
-		if _, err := append(hdr_buf, '\n'); err != nil {
-			return false, err
+	if _, aerr := append(&slot.buf, close_tail); aerr != nil {
+		slot.err, slot.rerr = .No_Memory, aerr
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+Dsv_Wave_State :: struct {
+	win_lo:   u64,
+	first_nc: int,
+	wave_idx: int,
+}
+
+@(private = "file")
+dsv_next_wave :: proc(
+	ws: ^Dsv_Wave_State,
+	src: []u8,
+	dspec: dsv.Spec,
+	runner: ^tape.Runner,
+	chunks: []tape.Record_Chunk,
+) -> (wave_n: int, ok: bool) {
+	if ws.wave_idx == 0 {
+		return ws.first_nc, true
+	}
+	win_hi := next_delim_wave(src, ws.win_lo, '\n', DSV_WAVE_BYTES)
+	wave_n = plan_dsv_coarse_chunks(src, ws.win_lo, win_hi, dspec, runner, chunks, win_hi < u64(len(src)))
+	return wave_n, wave_n > 0
+}
+
+@(private = "file")
+Dsv_Wave_Ctx :: struct($J: typeid) {
+	job:    ^J,
+	chunks: []tape.Record_Chunk,
+	slots:  []Dsv_Slot,
+}
+
+@(private = "file")
+run_dsv_slot_waves :: proc(
+	src: []u8,
+	data_start: u64,
+	dspec: dsv.Spec,
+	runner: ^tape.Runner,
+	opts: ^Exec_Options,
+	job: ^$J,
+	$WORKER: proc(arg: rawptr, k: int),
+	need_header: bool,
+	pr: ^query.Projection_Template,
+	hdr_names: []string,
+) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
+	first_hi := next_delim_wave(src, data_start, '\n', DSV_WAVE_BYTES)
+	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
+	nc := plan_dsv_coarse_chunks(src, data_start, first_hi, dspec, runner, chunks[:], first_hi < u64(len(src)))
+	if nc < 2 {
+		return {}, 0, false
+	}
+
+	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
+	slots, serr := make([]Dsv_Slot, max_slots, opts.allocator)
+	if serr != nil {
+		return {err = .No_Memory, read_err = serr}, 0, true
+	}
+	defer {
+		for &s in slots { dsv_slot_destroy(&s) }
+		delete(slots, opts.allocator)
+	}
+
+	hdr_buf: [dynamic]u8
+	hdr_buf.allocator = opts.allocator
+	defer delete(hdr_buf)
+	header_emitted := false
+
+	ctx := Dsv_Wave_Ctx(J){job = job, slots = slots}
+	ws := Dsv_Wave_State{win_lo = data_start, first_nc = nc}
+	for ws.win_lo < u64(len(src)) {
+		wave_n, ok := dsv_next_wave(&ws, src, dspec, runner, chunks[:])
+		if !ok {
+			if res.emitted == 0 {
+				return {}, 0, false
+			}
+			return res, ws.win_lo, true
 		}
+		if ws.wave_idx > 0 {
+			for k in 0 ..< wave_n {
+				dsv_slot_reset(&slots[k])
+			}
+		}
+		ctx.chunks = chunks[:wave_n]
+		tape.fan_each(runner, wave_n, WORKER, &ctx)
+
+		if res.emitted == 0 {
+			for k in 0 ..< wave_n {
+				if slots[k].astray {
+					return {}, 0, false
+				}
+			}
+		}
+		for k in 0 ..< wave_n {
+			slot := &slots[k]
+			if slot.astray || (slot.first_bom && res.emitted == 0 && !header_emitted) {
+				if res.emitted == 0 {
+					return {}, 0, false
+				}
+				return res, chunks[k].lo, true
+			}
+			if slot.err != .None {
+				res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
+				return res, 0, true
+			}
+			if len(slot.buf) > 0 {
+				if need_header && !header_emitted {
+					hok, herr := emit_direct_header(need_header, &header_emitted, &hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted, hdr_names)
+					if !hok {
+						finish_projected_error(&res, herr, false)
+						return res, 0, true
+					}
+				}
+				if !emit_bytes(opts.emit, slot.buf[:]) {
+					res.err = .Stopped
+					return res, 0, true
+				}
+				res.emitted += slot.emitted
+				if slot.has_last {
+					res.has_last = true
+					res.last_falsy = slot.last_falsy
+				}
+			}
+			res.records += slot.records
+		}
+		ws.win_lo = chunks[wave_n - 1].hi
+		ws.wave_idx += 1
 	}
-	if !emit_bytes(emit, hdr_buf[:]) {
-		return false, nil
-	}
-	emitted^ += 1
-	header_emitted^ = true
-	return true, nil
+	return res, 0, true
 }
 
 // ============================================================================
 // 1. Parallel Coarse DSV `Projection_Direct` (`cols_raw`, `cols_quoted_raw`, etc.)
 // ============================================================================
+
+@(private = "file")
+append_dsv_mapped_cell_json :: #force_inline proc(
+	buf: ^[dynamic]u8,
+	src: []u8,
+	dspec: dsv.Spec,
+	ci: int,
+	cells: []Dsv_Cell,
+	stack_dec: []u8,
+	scratch: ^[dynamic]u8,
+) -> runtime.Allocator_Error #no_bounds_check {
+	if ci >= 0 {
+		return append_dsv_cell_as_json(buf, src, dspec, cells[ci], stack_dec, scratch)
+	}
+	_, err := append(buf, "null")
+	return err
+}
 
 @(private)
 exec_dsv_projection_direct_parallel :: proc(
@@ -907,41 +1117,41 @@ exec_dsv_projection_direct_parallel :: proc(
 	pr: ^query.Projection_Template,
 	need_header: bool,
 	opts: ^Exec_Options,
-) -> (res: Exec_Result, handled: bool) {
+) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
 	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts) || !opts.coalesce_emit || !opts.direct_append_nl {
-		return {}, false
+		return {}, 0, false
 	}
 	// Every projected field must be a single top-level column `tape.Name` (DSV rows are flat objects).
 	n_fields := len(pr.fields)
 	if n_fields == 0 {
-		return {}, false
+		return {}, 0, false
 	}
 	for f in pr.fields {
 		if len(f.path) != 1 {
-			return {}, false
+			return {}, 0, false
 		}
 		if _, is_name := f.path[0].(tape.Name); !is_name {
-			return {}, false
+			return {}, 0, false
 		}
 	}
 
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
 	if !hdr_ok {
 		if hdr_err.err != .None {
-			return hdr_err, true
+			return hdr_err, 0, true
 		}
-		return {}, false
+		return {}, 0, false
 	}
 	if empty_done {
-		return {}, true
+		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
 
 	// Map each projected field to its column index (first-wins under `.First`, last-wins otherwise, -1 if missing).
 	col_map, cm_err := make([]int, n_fields, opts.allocator)
 	if cm_err != nil {
-		return {err = .No_Memory, read_err = cm_err}, true
+		return {err = .No_Memory, read_err = cm_err}, 0, true
 	}
 	defer delete(col_map, opts.allocator)
 	keep_first := ro.dups == .First
@@ -960,64 +1170,18 @@ exec_dsv_projection_direct_parallel :: proc(
 	}
 
 	// Precompute JSON member leads when projecting to compact JSON object `{k1:.c1, k2:.c2}`.
-	json_leads: []string
+	json_leads_buf: [dynamic]u8
+	json_leads: [][]u8
 	if opts.direct_out == .Json && pr.shape == .Object {
 		l_err: runtime.Allocator_Error
-		json_leads, l_err = make([]string, n_fields, opts.allocator)
+		json_leads_buf, json_leads, l_err = build_json_obj_leads(nil, pr.fields, false, opts.allocator)
 		if l_err != nil {
-			return {err = .No_Memory, read_err = l_err}, true
+			return {err = .No_Memory, read_err = l_err}, 0, true
 		}
-		lb: [dynamic]u8
-		lb.allocator = opts.allocator
-		defer delete(lb)
-		for f, i in pr.fields {
-			clear(&lb)
-			if _, e1 := append(&lb, '{' if i == 0 else ','); e1 != nil {
-				for j in 0 ..< i { delete(json_leads[j], opts.allocator) }
-				delete(json_leads, opts.allocator)
-				return {err = .No_Memory, read_err = e1}, true
-			}
-			if e2 := append_json_string(&lb, f.key); e2 != nil {
-				for j in 0 ..< i { delete(json_leads[j], opts.allocator) }
-				delete(json_leads, opts.allocator)
-				return {err = .No_Memory, read_err = e2}, true
-			}
-			if _, e3 := append(&lb, ':'); e3 != nil {
-				for j in 0 ..< i { delete(json_leads[j], opts.allocator) }
-				delete(json_leads, opts.allocator)
-				return {err = .No_Memory, read_err = e3}, true
-			}
-			dup, e4 := make([]u8, len(lb), opts.allocator)
-			if e4 != nil {
-				for j in 0 ..< i { delete(json_leads[j], opts.allocator) }
-				delete(json_leads, opts.allocator)
-				return {err = .No_Memory, read_err = e4}, true
-			}
-			copy(dup, lb[:])
-			json_leads[i] = string(dup)
-		}
-	}
-	defer if len(json_leads) > 0 {
-		for s in json_leads { delete(s, opts.allocator) }
-		delete(json_leads, opts.allocator)
-	}
-
-	// Plan first wave of chunks; fall back if input too small for >= 2 chunks.
-	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)))
-	if nc < 2 {
-		return {}, false
-	}
-
-	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
-	slots, serr := make([]Dsv_Slot, max_slots, opts.allocator)
-	if serr != nil {
-		return {err = .No_Memory, read_err = serr}, true
 	}
 	defer {
-		for &s in slots { dsv_slot_destroy(&s) }
-		delete(slots, opts.allocator)
+		delete(json_leads, opts.allocator)
+		delete(json_leads_buf)
 	}
 
 	Proj_Job :: struct {
@@ -1027,11 +1191,9 @@ exec_dsv_projection_direct_parallel :: proc(
 		width:       int,
 		pr:          ^query.Projection_Template,
 		col_map:     []int,
-		json_leads:  []string,
+		json_leads:  [][]u8,
 		out_mode:    Direct_Output,
 		need_header: bool,
-		chunks:      []tape.Record_Chunk,
-		slots:       []Dsv_Slot,
 		alloc_wrap:  hook.Locked_Allocator,
 	}
 
@@ -1045,53 +1207,172 @@ exec_dsv_projection_direct_parallel :: proc(
 		json_leads  = json_leads,
 		out_mode    = opts.direct_out,
 		need_header = need_header,
-		chunks      = chunks[:nc],
-		slots       = slots,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
-	run_proj_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
-		j := (^Proj_Job)(arg)
-		lalloc := hook.locked_allocator(&j.alloc_wrap)
-		slot := &j.slots[k]
-		c := j.chunks[k]
-		if !dsv_chunk_valid_utf8(j.src[c.lo:c.hi]) {
+	emit_proj_row_dsv :: #force_inline proc(
+		$IS_TSV: bool,
+		j: ^Proj_Job,
+		slot: ^Dsv_Slot,
+		row_lo, row_hi: int,
+		had_quoted: bool,
+		cells: []Dsv_Cell,
+		stack_dec: []u8,
+	) -> bool #no_bounds_check {
+		n_fields := len(j.col_map)
+		if j.pr.shape == .Stream {
+			for fi in 0 ..< n_fields {
+				ci := j.col_map[fi]
+				if dsv_cell_is_null(ci, cells) || (IS_TSV && dsv_cell_is_empty_str(ci, cells)) {
+					slot.astray = true
+					return false
+				}
+				if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[ci]) {
+					slot.first_bom = true
+				}
+				when IS_TSV {
+					aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec, &slot.scratch)
+				} else {
+					aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec, &slot.scratch, true)
+				}
+				if aerr != nil {
+					slot.err, slot.rerr = .No_Memory, aerr
+					return false
+				}
+				if _, nl_err := append(&slot.buf, '\n'); nl_err != nil {
+					slot.err, slot.rerr = .No_Memory, nl_err
+					return false
+				}
+				slot.emitted += 1
+			}
+			slot.has_last, slot.last_falsy = true, false
+			return true
+		}
+		if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
 			slot.astray = true
+			return false
+		}
+		if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) {
+			if c0 := j.col_map[0]; c0 >= 0 && dsv_cell_starts_with_bom(j.src, cells[c0]) {
+				slot.first_bom = true
+			}
+		}
+		when !IS_TSV {
+			// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
+			if j.dspec == .Csv && j.delim == ',' && !had_quoted {
+				if aerr := buf_ensure(&slot.buf, (row_hi - row_lo) + n_fields + 2); aerr != nil {
+					slot.err, slot.rerr = .No_Memory, aerr
+					return false
+				}
+				dst := raw_data(slot.buf)
+				cur := len(slot.buf)
+				raw_src := raw_data(j.src)
+				for fi in 0 ..< n_fields {
+					if fi > 0 {
+						dst[cur] = ','
+						cur += 1
+					}
+					ci := j.col_map[fi]
+					if ci >= 0 {
+						cell := cells[ci]
+						clen := cell.hi - cell.lo
+						if clen > 0 {
+							intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
+							cur += clen
+						}
+					}
+				}
+				dst[cur] = '\n'
+				(^runtime.Raw_Dynamic_Array)(&slot.buf).len = cur + 1
+				slot.emitted += 1
+				slot.has_last, slot.last_falsy = true, false
+				return true
+			}
+		}
+		out_delim := u8('\t') when IS_TSV else u8(',')
+		for fi in 0 ..< n_fields {
+			if fi > 0 {
+				if _, aerr := append(&slot.buf, out_delim); aerr != nil {
+					slot.err, slot.rerr = .No_Memory, aerr
+					return false
+				}
+			}
+			ci := j.col_map[fi]
+			when IS_TSV {
+				if dsv_cell_is_empty_str(ci, cells) {
+					slot.astray = true
+					return false
+				}
+			}
+			if ci >= 0 {
+				when IS_TSV {
+					aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec, &slot.scratch)
+				} else {
+					aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec, &slot.scratch, true)
+				}
+				if aerr != nil {
+					slot.err, slot.rerr = .No_Memory, aerr
+					return false
+				}
+			}
+		}
+		if _, aerr := append(&slot.buf, '\n'); aerr != nil {
+			slot.err, slot.rerr = .No_Memory, aerr
+			return false
+		}
+		slot.emitted += 1
+		slot.has_last, slot.last_falsy = true, false
+		return true
+	}
+
+	emit_proj_row_lines :: #force_inline proc(
+		$IS_RAW: bool,
+		j: ^Proj_Job,
+		slot: ^Dsv_Slot,
+		cells: []Dsv_Cell,
+		stack_dec: []u8,
+	) -> bool #no_bounds_check {
+		n_fields := len(j.col_map)
+		for fi in 0 ..< n_fields {
+			ci := j.col_map[fi]
+			aerr: runtime.Allocator_Error
+			when IS_RAW {
+				if ci >= 0 {
+					aerr = append_dsv_cell_as_raw(&slot.buf, j.src, j.dspec, cells[ci], stack_dec, &slot.scratch)
+				} else {
+					_, aerr = append(&slot.buf, "null")
+				}
+			} else {
+				aerr = append_dsv_mapped_cell_json(&slot.buf, j.src, j.dspec, ci, cells, stack_dec, &slot.scratch)
+			}
+			if aerr != nil {
+				slot.err, slot.rerr = .No_Memory, aerr
+				return false
+			}
+			if _, nl_err := append(&slot.buf, '\n'); nl_err != nil {
+				slot.err, slot.rerr = .No_Memory, nl_err
+				return false
+			}
+		}
+		slot.emitted += u64(n_fields)
+		slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
+		return true
+	}
+
+	run_proj_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
+		w := (^Dsv_Wave_Ctx(Proj_Job))(arg)
+		j := w.job
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		slot := &w.slots[k]
+		c := w.chunks[k]
+		chunk_bytes := int(c.hi - c.lo)
+		want_cap := max(chunk_bytes * 2, 1024) if j.out_mode == .Json else max(chunk_bytes * (len(j.col_map) + 1) / max(j.width, 1) + 4096, 1024)
+		stack_cells: [64]Dsv_Cell = ---
+		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		if !prep_ok {
 			return
 		}
-		if slot.buf.allocator.procedure == nil {
-			slot.buf.allocator = lalloc
-		}
-		if slot.scratch.allocator.procedure == nil {
-			slot.scratch.allocator = lalloc
-		}
-		chunk_bytes := int(c.hi - c.lo)
-		want_cap := max(chunk_bytes * (len(j.col_map) + 1) / max(j.width, 1) + 4096, 1024)
-		if j.out_mode == .Json {
-			want_cap = max(chunk_bytes * 2, 1024)
-		}
-		if cap(slot.buf) < want_cap {
-			if aerr := reserve(&slot.buf, want_cap); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return
-			}
-		}
-
-		stack_cells: [64]Dsv_Cell = ---
-		cells: []Dsv_Cell
-		heap_cells := false
-		if j.width <= len(stack_cells) {
-			cells = stack_cells[:j.width]
-		} else {
-			cerr: runtime.Allocator_Error
-			cells, cerr = make([]Dsv_Cell, j.width, lalloc)
-			if cerr != nil {
-				slot.err, slot.rerr = .No_Memory, cerr
-				return
-			}
-			heap_cells = true
-		}
-		defer if heap_cells { delete(cells, lalloc) }
+		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 
 		stack_dec: [256]u8 = ---
 		pos := int(c.lo)
@@ -1113,190 +1394,23 @@ exec_dsv_projection_direct_parallel :: proc(
 
 			switch out_mode {
 			case .Csv:
-				if shape == .Stream {
-					for fi in 0 ..< n_fields {
-						ci := j.col_map[fi]
-						if dsv_cell_is_null(ci, cells) {
-							slot.astray = true
-							return
-						}
-						if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[ci]) {
-							slot.first_bom = true
-						}
-						if aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch, true); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-						if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-						slot.emitted += 1
-					}
-					slot.has_last, slot.last_falsy = true, false
-					break
-				}
-				if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
-					slot.astray = true
+				if !emit_proj_row_dsv(false, j, slot, row_lo, row_hi, had_quoted, cells, stack_dec[:]) {
 					return
 				}
-				if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) {
-					if c0 := j.col_map[0]; c0 >= 0 && dsv_cell_starts_with_bom(j.src, cells[c0]) {
-						slot.first_bom = true
-					}
-				}
-				// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
-				if j.dspec == .Csv && j.delim == ',' && !had_quoted {
-					if aerr := buf_ensure(&slot.buf, (row_hi - row_lo) + n_fields + 2); aerr != nil {
-						slot.err, slot.rerr = .No_Memory, aerr
-						return
-					}
-					dst := raw_data(slot.buf)
-					cur := len(slot.buf)
-					raw_src := raw_data(j.src)
-					for fi in 0 ..< n_fields {
-						if fi > 0 {
-							dst[cur] = ','
-							cur += 1
-						}
-						ci := j.col_map[fi]
-						if ci >= 0 {
-							cell := cells[ci]
-							clen := cell.hi - cell.lo
-							if clen > 0 {
-								intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
-								cur += clen
-							}
-						}
-					}
-					dst[cur] = '\n'
-					(^runtime.Raw_Dynamic_Array)(&slot.buf).len = cur + 1
-					slot.emitted += 1
-				} else {
-					for fi in 0 ..< n_fields {
-						if fi > 0 {
-							if _, aerr := append(&slot.buf, ','); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						}
-						ci := j.col_map[fi]
-						if ci >= 0 {
-							if aerr := append_dsv_cell_as_csv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch, true); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						}
-					}
-					if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-						slot.err, slot.rerr = .No_Memory, aerr
-						return
-					}
-					slot.emitted += 1
-				}
-				slot.has_last, slot.last_falsy = true, false
 			case .Tsv:
-				if shape == .Stream {
-					for fi in 0 ..< n_fields {
-						ci := j.col_map[fi]
-						if dsv_cell_is_null(ci, cells) || dsv_cell_is_empty_str(ci, cells) {
-							slot.astray = true
-							return
-						}
-						if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[ci]) {
-							slot.first_bom = true
-						}
-						if aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-						if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-						slot.emitted += 1
-					}
-					slot.has_last, slot.last_falsy = true, false
-					break
-				}
-				if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
-					slot.astray = true
+				if !emit_proj_row_dsv(true, j, slot, row_lo, row_hi, had_quoted, cells, stack_dec[:]) {
 					return
 				}
-				if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) {
-					if c0 := j.col_map[0]; c0 >= 0 && dsv_cell_starts_with_bom(j.src, cells[c0]) {
-						slot.first_bom = true
-					}
-				}
-				for fi in 0 ..< n_fields {
-					if fi > 0 {
-						if _, aerr := append(&slot.buf, '\t'); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-					}
-					ci := j.col_map[fi]
-					if dsv_cell_is_empty_str(ci, cells) {
-						slot.astray = true
-						return
-					}
-					if ci >= 0 {
-						if aerr := append_dsv_cell_as_tsv(&slot.buf, j.src, j.dspec, j.delim, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-					}
-				}
-				if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-					slot.err, slot.rerr = .No_Memory, aerr
-					return
-				}
-				slot.emitted += 1
-				slot.has_last, slot.last_falsy = true, false
 			case .Raw:
-				for fi in 0 ..< n_fields {
-					ci := j.col_map[fi]
-					if ci >= 0 {
-						if aerr := append_dsv_cell_as_raw(&slot.buf, j.src, j.dspec, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-					} else {
-						if _, aerr := append(&slot.buf, "null"); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
-					}
-					if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-						slot.err, slot.rerr = .No_Memory, aerr
-						return
-					}
+				if !emit_proj_row_lines(true, j, slot, cells, stack_dec[:]) {
+					return
 				}
-				slot.emitted += u64(n_fields)
-				slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
 			case .Json:
 				switch shape {
 				case .Single, .Stream:
-					for fi in 0 ..< n_fields {
-						ci := j.col_map[fi]
-						if ci >= 0 {
-							if aerr := append_dsv_cell_as_json(&slot.buf, j.src, j.dspec, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						} else {
-							if _, aerr := append(&slot.buf, "null"); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						}
-						if _, aerr := append(&slot.buf, '\n'); aerr != nil {
-							slot.err, slot.rerr = .No_Memory, aerr
-							return
-						}
+					if !emit_proj_row_lines(false, j, slot, cells, stack_dec[:]) {
+						return
 					}
-					slot.emitted += u64(n_fields)
-					slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
 				case .Array:
 					if _, aerr := append(&slot.buf, '['); aerr != nil {
 						slot.err, slot.rerr = .No_Memory, aerr
@@ -1309,17 +1423,9 @@ exec_dsv_projection_direct_parallel :: proc(
 								return
 							}
 						}
-						ci := j.col_map[fi]
-						if ci >= 0 {
-							if aerr := append_dsv_cell_as_json(&slot.buf, j.src, j.dspec, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						} else {
-							if _, aerr := append(&slot.buf, "null"); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
+						if aerr := append_dsv_mapped_cell_json(&slot.buf, j.src, j.dspec, j.col_map[fi], cells, stack_dec[:], &slot.scratch); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
 						}
 					}
 					if _, aerr := append(&slot.buf, "]\n"); aerr != nil {
@@ -1330,21 +1436,13 @@ exec_dsv_projection_direct_parallel :: proc(
 					slot.has_last, slot.last_falsy = true, false
 				case .Object:
 					for fi in 0 ..< n_fields {
-						if _, aerr := append(&slot.buf, j.json_leads[fi]); aerr != nil {
+						if _, aerr := append(&slot.buf, ..j.json_leads[fi]); aerr != nil {
 							slot.err, slot.rerr = .No_Memory, aerr
 							return
 						}
-						ci := j.col_map[fi]
-						if ci >= 0 {
-							if aerr := append_dsv_cell_as_json(&slot.buf, j.src, j.dspec, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
-						} else {
-							if _, aerr := append(&slot.buf, "null"); aerr != nil {
-								slot.err, slot.rerr = .No_Memory, aerr
-								return
-							}
+						if aerr := append_dsv_mapped_cell_json(&slot.buf, j.src, j.dspec, j.col_map[fi], cells, stack_dec[:], &slot.scratch); aerr != nil {
+							slot.err, slot.rerr = .No_Memory, aerr
+							return
 						}
 					}
 					if _, aerr := append(&slot.buf, "}\n"); aerr != nil {
@@ -1361,171 +1459,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		}
 	}
 
-	hdr_buf: [dynamic]u8
-	hdr_buf.allocator = opts.allocator
-	defer delete(hdr_buf)
-	header_emitted := false
-
-	win_lo := hdr.data_start
-	win_hi := first_hi
-	wave_idx := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
-		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, '\n', DSV_WAVE_BYTES)
-			wave_n = plan_dsv_coarse_chunks(src, win_lo, win_hi, dspec, ro.runner, chunks[:], win_hi < u64(len(src)))
-			if wave_n == 0 {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				return finish_dsv_proj_serial_tail(dec, src, dspec, win_lo, ro, pr, need_header, &header_emitted, &hdr_buf, opts, &res), true
-			}
-			for k in 0 ..< wave_n {
-				dsv_slot_reset(&slots[k])
-			}
-		}
-		job.chunks = chunks[:wave_n]
-		tape.fan_each(ro.runner, wave_n, run_proj_chunk, &job)
-
-		if res.emitted == 0 {
-			for k in 0 ..< wave_n {
-				if slots[k].astray {
-					return {}, false
-				}
-			}
-		}
-
-		for k in 0 ..< wave_n {
-			slot := &slots[k]
-			if slot.astray || (slot.first_bom && res.emitted == 0 && !header_emitted) {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				return finish_dsv_proj_serial_tail(dec, src, dspec, chunks[k].lo, ro, pr, need_header, &header_emitted, &hdr_buf, opts, &res), true
-			}
-			if slot.err != .None {
-				res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
-				return res, true
-			}
-			if len(slot.buf) > 0 {
-				hok, herr := emit_direct_header(need_header, &header_emitted, &hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted)
-				if !hok {
-					finish_projected_error(&res, herr, false)
-					return res, true
-				}
-				if !emit_bytes(opts.emit, slot.buf[:]) {
-					res.err = .Stopped
-					return res, true
-				}
-				res.emitted += slot.emitted
-				if slot.has_last {
-					res.has_last = true
-					res.last_falsy = slot.last_falsy
-				}
-			}
-			res.records += slot.records
-		}
-		win_lo = chunks[wave_n - 1].hi
-		wave_idx += 1
-	}
-	return res, true
-}
-
-@(private = "file")
-finish_dsv_proj_serial_tail :: proc(
-	dec: ^Decision,
-	src: []u8,
-	dspec: dsv.Spec,
-	start_pos: u64,
-	ro: tape.Options,
-	pr: ^query.Projection_Template,
-	need_header: bool,
-	header_emitted: ^bool,
-	hdr_buf: ^[dynamic]u8,
-	opts: ^Exec_Options,
-	res: ^Exec_Result,
-) -> Exec_Result {
-	field_paths, fp_err := make([][]tape.Step, len(pr.fields), opts.allocator)
-	if fp_err != nil {
-		res.err, res.read_err = .No_Memory, fp_err
-		return res^
-	}
-	defer delete(field_paths, opts.allocator)
-	for f, i in pr.fields {
-		field_paths[i] = f.path
-	}
-	dem, derr := tape.demand_of(field_paths, nil, nil, false, opts.allocator)
-	if derr != nil {
-		res.err, res.read_err = .No_Memory, derr
-		return res^
-	}
-	defer tape.destroy_demand(&dem)
-
-	tail_ro := ro
-	tail_ro.runner = nil
-	r := dsv.records_open(src, .Lines, dspec, tail_ro)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-		return res^
-	}
-	r.skip_bad = opts.skip_bad
-	r.max_bytes = opts.max_bytes
-	if start_pos > r.pos {
-		r.pos, r.at = start_pos, .Open
-	}
-
-	row_buf, scratch: [dynamic]u8
-	row_buf.allocator, scratch.allocator = opts.allocator, opts.allocator
-	defer { delete(row_buf); delete(scratch) }
-	emit_state := Direct_Emit_State{
-		cfg = {
-			pr        = pr,
-			mode      = opts.direct_out,
-			dups      = ro.dups,
-			append_nl = opts.direct_append_nl,
-			alloc     = opts.allocator,
-		},
-		need_header    = need_header,
-		header_emitted = header_emitted,
-		hdr_buf        = hdr_buf,
-		buf            = &row_buf,
-		scratch        = &scratch,
-		emit           = opts.emit,
-		emitted        = &res.emitted,
-		has_last       = &res.has_last,
-		last_falsy     = &res.last_falsy,
-	}
-
-	out_recs: [RECORD_BATCH_SIZE]tape.Record
-	docs: [RECORD_BATCH_SIZE]tape.Document
-	for {
-		n := dsv.records_scan(&r, &dem, out_recs[:], docs[:], {}, opts.allocator)
-		if n == 0 {
-			break
-		}
-		for i in 0 ..< n {
-			r_info := out_recs[i]
-			if r_info.err != nil {
-				if !handle_bad_record(opts, src, r_info, res) {
-					return res^
-				}
-				continue
-			}
-			res.records += 1
-			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
-			if !ok {
-				finish_projected_error(res, werr, wrong)
-				return res^
-			}
-		}
-	}
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-	}
-	return res^
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_proj_chunk, need_header, pr, nil)
 }
 
 // ============================================================================
@@ -1540,32 +1474,32 @@ exec_dsv_records_coarse_parallel :: proc(
 	dem: ^tape.Demand,
 	clear_partial: bool,
 	opts: ^Exec_Options,
-) -> (res: Exec_Result, handled: bool) {
+) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
 	if !is_dsv || ro.runner == nil || ro.runner.threads <= 0 || ro.pieces != nil || ro.dups == .All {
-		return {}, false
+		return {}, 0, false
 	}
 
 	// Fast path 2a: direct CSV/TSV -> compact/pretty2 JSON for identity `.` (`to_json`).
 	if opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && dsv_fast_eligible(dspec, ro, opts) {
-		if fres, ok := exec_dsv_fast_json_parallel(dec, src, dspec, ro, opts); ok {
-			return fres, true
+		if fres, ftail, ok := exec_dsv_fast_json_parallel(src, dspec, ro, opts); ok {
+			return fres, ftail, true
 		}
 	}
 
 	// General path 2b: coarse parallel DSV chunks with per-chunk `dsv.records_scan` + per-chunk worker.
 	if !dsv_fast_eligible(dspec, ro, opts) || opts.need_record_index {
-		return {}, false
+		return {}, 0, false
 	}
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
 	if !hdr_ok {
 		if hdr_err.err != .None {
-			return hdr_err, true
+			return hdr_err, 0, true
 		}
-		return {}, false
+		return {}, 0, false
 	}
 	if empty_done {
-		return {}, true
+		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
 
@@ -1573,13 +1507,13 @@ exec_dsv_records_coarse_parallel :: proc(
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
 	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)))
 	if nc < 2 {
-		return {}, false
+		return {}, 0, false
 	}
 
 	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
 	slots, serr := make([]Coarse_Chunk_Slot, max_slots, opts.allocator)
 	if serr != nil {
-		return {err = .No_Memory, read_err = serr}, true
+		return {err = .No_Memory, read_err = serr}, 0, true
 	}
 	defer {
 		for &s in slots { coarse_chunk_slot_destroy(&s) }
@@ -1587,7 +1521,6 @@ exec_dsv_records_coarse_parallel :: proc(
 	}
 
 	Dsv_Gen_Job :: struct {
-		dec:            ^Decision,
 		src:            []u8,
 		dspec:          dsv.Spec,
 		ro:             tape.Options,
@@ -1603,7 +1536,6 @@ exec_dsv_records_coarse_parallel :: proc(
 	}
 
 	job := Dsv_Gen_Job{
-		dec           = dec,
 		src           = src,
 		dspec         = dspec,
 		ro            = ro,
@@ -1717,25 +1649,19 @@ exec_dsv_records_coarse_parallel :: proc(
 		}
 	}
 
-	win_lo := hdr.data_start
-	win_hi := first_hi
-	wave_idx := 0
+	ws := Dsv_Wave_State{win_lo = hdr.data_start, first_nc = nc}
 	wave_base := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
-		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, '\n', DSV_WAVE_BYTES)
-			wave_n = plan_dsv_coarse_chunks(src, win_lo, win_hi, dspec, ro.runner, chunks[:], win_hi < u64(len(src)))
-			if wave_n == 0 {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				return finish_dsv_records_serial_tail(dec, src, dspec, win_lo, hdr.data_start, ro, dem, clear_partial, opts, &res), true
+	for ws.win_lo < u64(len(src)) {
+		wave_n, ok := dsv_next_wave(&ws, src, dspec, ro.runner, chunks[:])
+		if !ok {
+			if res.emitted == 0 {
+				return {}, 0, false
 			}
+			return res, ws.win_lo, true
+		}
+		if ws.wave_idx > 0 {
 			for k in 0 ..< wave_n {
-				s := &slots[k]
-				clear(&s.out_buf); clear(&s.offs); clear(&s.lens)
-				s.records, s.emitted_items, s.err, s.read_err, s.write_err, s.read_err_fallback = 0, 0, .None, nil, nil, false
+				coarse_chunk_slot_reset(&slots[k])
 			}
 		}
 		job.chunks = chunks[:wave_n]
@@ -1745,114 +1671,65 @@ exec_dsv_records_coarse_parallel :: proc(
 		if res.emitted == 0 {
 			for k in 0 ..< wave_n {
 				if slots[k].read_err_fallback {
-					return {}, false
+					return {}, 0, false
 				}
 			}
 		}
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
 			if slot.read_err_fallback {
-				return finish_dsv_records_serial_tail(dec, src, dspec, chunks[k].lo, hdr.data_start, ro, dem, clear_partial, opts, &res), true
+				return res, chunks[k].lo, true
 			}
 			if slot.err == .No_Memory {
 				res.err, res.read_err = .No_Memory, slot.read_err
-				return res, true
+				return res, 0, true
 			}
-			if opts.coalesce_emit {
-				if len(slot.out_buf) > 0 {
-					if !emit_bytes(opts.emit, slot.out_buf[:]) {
-						res.err = .Stopped
-						return res, true
-					}
-					res.emitted += slot.emitted_items
-				}
-			} else {
-				for idx in 0 ..< len(slot.offs) {
-					if !emit_bytes(opts.emit, slot.out_buf[slot.offs[idx]:][:slot.lens[idx]]) {
-						res.err = .Stopped
-						return res, true
-					}
-					res.emitted += 1
-				}
+			if !emit_coarse_slot_buf(slot, opts.coalesce_emit, opts.emit, &res) {
+				return res, 0, true
 			}
 			res.records += slot.records
 			if slot.err != .None {
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
-				return res, true
+				return res, 0, true
 			}
 		}
-		win_lo = chunks[wave_n - 1].hi
+		ws.win_lo = chunks[wave_n - 1].hi
 		wave_base += wave_n
-		wave_idx += 1
+		ws.wave_idx += 1
 	}
-	return res, true
+	return res, 0, true
 }
 
 @(private = "file")
 exec_dsv_fast_json_parallel :: proc(
-	dec: ^Decision,
 	src: []u8,
 	dspec: dsv.Spec,
 	ro: tape.Options,
 	opts: ^Exec_Options,
-) -> (res: Exec_Result, handled: bool) {
+) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
 	if !hdr_ok {
 		if hdr_err.err != .None {
-			return hdr_err, true
+			return hdr_err, 0, true
 		}
-		return {}, false
+		return {}, 0, false
 	}
 	if empty_done {
-		return {}, true
+		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
 	if hdr.has_dups {
-		return {}, false
+		return {}, 0, false
 	}
 
 	pretty := opts.fast_json == .Pretty2
-	leads, lerr := make([]string, hdr.width, opts.allocator)
+	leads_buf, leads, lerr := build_json_obj_leads(hdr.keys, nil, pretty, opts.allocator)
 	if lerr != nil {
-		return {err = .No_Memory, read_err = lerr}, true
+		return {err = .No_Memory, read_err = lerr}, 0, true
 	}
 	defer {
-		for s in leads { delete(s, opts.allocator) }
 		delete(leads, opts.allocator)
-	}
-	lb: [dynamic]u8
-	lb.allocator = opts.allocator
-	defer delete(lb)
-	leads_total := 0
-	for k, i in hdr.keys {
-		clear(&lb)
-		prefix := ("{\n  " if i == 0 else ",\n  ") if pretty else ("{" if i == 0 else ",")
-		suffix := ": " if pretty else ":"
-		if _, e1 := append(&lb, prefix); e1 != nil { return {err = .No_Memory, read_err = e1}, true }
-		if e2 := append_json_string(&lb, k); e2 != nil { return {err = .No_Memory, read_err = e2}, true }
-		if _, e3 := append(&lb, suffix); e3 != nil { return {err = .No_Memory, read_err = e3}, true }
-		dup, e4 := make([]u8, len(lb), opts.allocator)
-		if e4 != nil { return {err = .No_Memory, read_err = e4}, true }
-		copy(dup, lb[:])
-		leads[i] = string(dup)
-		leads_total += len(dup)
-	}
-
-	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)))
-	if nc < 2 {
-		return {}, false
-	}
-
-	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
-	slots, serr := make([]Dsv_Slot, max_slots, opts.allocator)
-	if serr != nil {
-		return {err = .No_Memory, read_err = serr}, true
-	}
-	defer {
-		for &s in slots { dsv_slot_destroy(&s) }
-		delete(slots, opts.allocator)
+		delete(leads_buf)
 	}
 
 	Fast_Json_Job :: struct {
@@ -1860,11 +1737,9 @@ exec_dsv_fast_json_parallel :: proc(
 		dspec:       dsv.Spec,
 		delim:       u8,
 		width:       int,
-		leads:       []string,
+		leads:       [][]u8,
 		leads_total: int,
 		pretty:      bool,
-		chunks:      []tape.Record_Chunk,
-		slots:       []Dsv_Slot,
 		alloc_wrap:  hook.Locked_Allocator,
 	}
 
@@ -1874,57 +1749,29 @@ exec_dsv_fast_json_parallel :: proc(
 		delim       = hdr.delim,
 		width       = hdr.width,
 		leads       = leads,
-		leads_total = leads_total,
+		leads_total = len(leads_buf),
 		pretty      = pretty,
-		chunks      = chunks[:nc],
-		slots       = slots,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
 	run_json_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
-		j := (^Fast_Json_Job)(arg)
+		w := (^Dsv_Wave_Ctx(Fast_Json_Job))(arg)
+		j := w.job
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
-		slot := &j.slots[k]
-		c := j.chunks[k]
-		if !dsv_chunk_valid_utf8(j.src[c.lo:c.hi]) {
-			slot.astray = true
-			return
-		}
-		if slot.buf.allocator.procedure == nil { slot.buf.allocator = lalloc }
-		if slot.scratch.allocator.procedure == nil { slot.scratch.allocator = lalloc }
+		slot := &w.slots[k]
+		c := w.chunks[k]
 		chunk_bytes := int(c.hi - c.lo)
 		want_cap := max(chunk_bytes * 4 if j.pretty else chunk_bytes * 5 / 2, 1024)
-		if cap(slot.buf) < want_cap {
-			if aerr := reserve(&slot.buf, want_cap); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return
-			}
-		}
-
 		stack_cells: [64]Dsv_Cell = ---
-		cells: []Dsv_Cell
-		heap_cells := false
-		if j.width <= len(stack_cells) {
-			cells = stack_cells[:j.width]
-		} else {
-			cerr: runtime.Allocator_Error
-			cells, cerr = make([]Dsv_Cell, j.width, lalloc)
-			if cerr != nil {
-				slot.err, slot.rerr = .No_Memory, cerr
-				return
-			}
-			heap_cells = true
+		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		if !prep_ok {
+			return
 		}
-		defer if heap_cells { delete(cells, lalloc) }
+		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 
 		stack_dec: [256]u8 = ---
 		pos := int(c.lo)
 		end := int(c.hi)
-		width := j.width
-		leads := j.leads
-		leads_total := j.leads_total
-		close_tail := "\n}\n" if j.pretty else "}\n"
-
 		for pos < end {
 			row_lo, row_hi, had_quoted, needs_esc, ok, astray := scan_dsv_row_fast(j.src, &pos, end, j.dspec, j.delim, cells)
 			if astray {
@@ -1936,176 +1783,13 @@ exec_dsv_fast_json_parallel :: proc(
 			}
 			slot.records += 1
 			slot.emitted += 1
-
-			// Zero-escape single-reserve fast path when all cells are plain unquoted ASCII/UTF-8.
-			if !had_quoted && !needs_esc {
-				extra := leads_total + (row_hi - row_lo) + width * 4 + 4
-				if aerr := buf_ensure(&slot.buf, extra); aerr != nil {
-					slot.err, slot.rerr = .No_Memory, aerr
-					return
-				}
-				dst := raw_data(slot.buf)
-				cur := len(slot.buf)
-				raw_src := raw_data(j.src)
-				for ci in 0 ..< width {
-					lead := leads[ci]
-					ln := len(lead)
-					intrinsics.mem_copy_non_overlapping(&dst[cur], raw_data(lead), ln)
-					cur += ln
-					cell := cells[ci]
-					clen := cell.hi - cell.lo
-					if clen == 0 {
-						intrinsics.unaligned_store((^u32le)(&dst[cur]), 0x6c6c756e) // "null"
-						cur += 4
-					} else {
-						dst[cur] = '"'
-						cur += 1
-						intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
-						cur += clen
-						dst[cur] = '"'
-						cur += 1
-					}
-				}
-				if j.pretty {
-					dst[cur] = '\n'
-					dst[cur + 1] = '}'
-					dst[cur + 2] = '\n'
-					cur += 3
-				} else {
-					dst[cur] = '}'
-					dst[cur + 1] = '\n'
-					cur += 2
-				}
-				(^runtime.Raw_Dynamic_Array)(&slot.buf).len = cur
-				continue
-			}
-
-			for ci in 0 ..< width {
-				if _, aerr := append(&slot.buf, leads[ci]); aerr != nil {
-					slot.err, slot.rerr = .No_Memory, aerr
-					return
-				}
-				if aerr := append_dsv_cell_as_json(&slot.buf, j.src, j.dspec, cells[ci], stack_dec[:], &slot.scratch); aerr != nil {
-					slot.err, slot.rerr = .No_Memory, aerr
-					return
-				}
-			}
-			if _, aerr := append(&slot.buf, close_tail); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
+			if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row_lo, row_hi, had_quoted, needs_esc, cells, stack_dec[:]) {
 				return
 			}
 		}
 	}
 
-	win_lo := hdr.data_start
-	win_hi := first_hi
-	wave_idx := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
-		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, '\n', DSV_WAVE_BYTES)
-			wave_n = plan_dsv_coarse_chunks(src, win_lo, win_hi, dspec, ro.runner, chunks[:], win_hi < u64(len(src)))
-			if wave_n == 0 {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				wd, _, werr := prepare_demand(nil, false, opts.allocator)
-				if werr != nil {
-					res.err, res.read_err = .No_Memory, werr
-					return res, true
-				}
-				defer tape.destroy_demand(&wd)
-				return finish_dsv_records_serial_tail(dec, src, dspec, win_lo, hdr.data_start, ro, &wd, true, opts, &res), true
-			}
-			for k in 0 ..< wave_n {
-				dsv_slot_reset(&slots[k])
-			}
-		}
-		job.chunks = chunks[:wave_n]
-		tape.fan_each(ro.runner, wave_n, run_json_chunk, &job)
-
-		if res.emitted == 0 {
-			for k in 0 ..< wave_n {
-				if slots[k].astray {
-					return {}, false
-				}
-			}
-		}
-		for k in 0 ..< wave_n {
-			slot := &slots[k]
-			if slot.astray {
-				wd, _, werr := prepare_demand(nil, false, opts.allocator)
-				if werr != nil {
-					res.err, res.read_err = .No_Memory, werr
-					return res, true
-				}
-				defer tape.destroy_demand(&wd)
-				return finish_dsv_records_serial_tail(dec, src, dspec, chunks[k].lo, hdr.data_start, ro, &wd, true, opts, &res), true
-			}
-			if slot.err != .None {
-				res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
-				return res, true
-			}
-			if len(slot.buf) > 0 {
-				if !emit_bytes(opts.emit, slot.buf[:]) {
-					res.err = .Stopped
-					return res, true
-				}
-				res.emitted += slot.emitted
-			}
-			res.records += slot.records
-		}
-		win_lo = chunks[wave_n - 1].hi
-		wave_idx += 1
-	}
-	return res, true
-}
-
-@(private = "file")
-finish_dsv_records_serial_tail :: proc(
-	dec: ^Decision,
-	src: []u8,
-	dspec: dsv.Spec,
-	start_pos, dsv_header_end: u64,
-	ro: tape.Options,
-	dem: ^tape.Demand,
-	clear_partial: bool,
-	opts: ^Exec_Options,
-	res: ^Exec_Result,
-) -> Exec_Result {
-	tail_ro := ro
-	tail_ro.runner = nil
-	r := dsv.records_open(src, .Lines, dspec, tail_ro)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-		return res^
-	}
-	r.skip_bad = opts.skip_bad
-	r.max_bytes = opts.max_bytes
-	if start_pos > r.pos {
-		r.pos, r.at = start_pos, .Open
-	}
-	dsv_row_buf, fast_buf: [dynamic]u8
-	dsv_row_buf.allocator, fast_buf.allocator = opts.allocator, opts.allocator
-	defer { delete(dsv_row_buf); delete(fast_buf) }
-	out_recs: [RECORD_BATCH_SIZE]tape.Record
-	docs: [RECORD_BATCH_SIZE]tape.Document
-	for {
-		n := dsv.records_scan(&r, dem, out_recs[:], docs[:], {}, opts.allocator)
-		if n == 0 {
-			break
-		}
-		if !eval_serial_batch(dec, src, out_recs[:n], docs[:n], clear_partial, 0, dsv_header_end, false, &dsv_row_buf, &fast_buf, opts, res) {
-			return res^
-		}
-	}
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-	}
-	return res^
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_json_chunk, false, nil, nil)
 }
 
 // ============================================================================
@@ -2149,10 +1833,10 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 				if neg {
 					val = -val
 				}
-				return compare_i64_op(val, pred.rhs_i64, pred.op), false
+				return compare_ord_op(val, pred.rhs_i64, pred.op), false
 			}
 		} else if c0 == '0' && i + 1 == n {
-			return compare_i64_op(0, pred.rhs_i64, pred.op), false
+			return compare_ord_op(i64(0), pred.rhs_i64, pred.op), false
 		}
 	}
 
@@ -2165,9 +1849,9 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 	case .Int:
 		v := i64(num.bits)
 		if pred.rhs_is_int {
-			return compare_i64_op(v, pred.rhs_i64, pred.op), false
+			return compare_ord_op(v, pred.rhs_i64, pred.op), false
 		}
-		return compare_f64_op(f64(v), pred.rhs_f64, pred.op), false
+		return compare_ord_op(f64(v), pred.rhs_f64, pred.op), false
 	case .Uint:
 		if pred.rhs_is_int {
 			if pred.rhs_i64 < 0 {
@@ -2176,12 +1860,12 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 				case .Ne, .Gt, .Ge: return true, false
 				}
 			}
-			return compare_u64_op(num.bits, u64(pred.rhs_i64), pred.op), false
+			return compare_ord_op(num.bits, u64(pred.rhs_i64), pred.op), false
 		}
-		return compare_f64_op(f64(num.bits), pred.rhs_f64, pred.op), false
+		return compare_ord_op(f64(num.bits), pred.rhs_f64, pred.op), false
 	case .Float:
 		v := transmute(f64)num.bits
-		return compare_f64_op(v, pred.rhs_f64, pred.op), false
+		return compare_ord_op(v, pred.rhs_f64, pred.op), false
 	case .Wide:
 		return false, true
 	}
@@ -2189,33 +1873,7 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 }
 
 @(private = "file")
-compare_i64_op :: #force_inline proc "contextless" (a, b: i64, op: query.Compare_Op) -> bool {
-	#partial switch op {
-	case .Eq: return a == b
-	case .Ne: return a != b
-	case .Lt: return a < b
-	case .Le: return a <= b
-	case .Gt: return a > b
-	case .Ge: return a >= b
-	}
-	return false
-}
-
-@(private = "file")
-compare_u64_op :: #force_inline proc "contextless" (a, b: u64, op: query.Compare_Op) -> bool {
-	#partial switch op {
-	case .Eq: return a == b
-	case .Ne: return a != b
-	case .Lt: return a < b
-	case .Le: return a <= b
-	case .Gt: return a > b
-	case .Ge: return a >= b
-	}
-	return false
-}
-
-@(private = "file")
-compare_f64_op :: #force_inline proc "contextless" (a, b: f64, op: query.Compare_Op) -> bool {
+compare_ord_op :: #force_inline proc "contextless" (a, b: $T, op: query.Compare_Op) -> bool {
 	#partial switch op {
 	case .Eq: return a == b
 	case .Ne: return a != b
@@ -2262,13 +1920,7 @@ eval_dsv_cmp_cell :: proc(
 		if derr != nil {
 			return false, false, derr
 		}
-		lit := query.text_of(cmp.literal)
-		#partial switch cmp.op {
-		case .Lt: return text < lit, false, nil
-		case .Le: return text <= lit, false, nil
-		case .Gt: return text > lit, false, nil
-		case .Ge: return text >= lit, false, nil
-		}
+		return compare_ord_op(text, query.text_of(cmp.literal), cmp.op), false, nil
 	}
 	return false, true, nil
 }
@@ -2322,22 +1974,21 @@ exec_dsv_conditional_parallel :: proc(
 	src: []u8,
 	ro: tape.Options,
 	cw: ^query.Conditional_Whole,
-	dem: ^tape.Demand,
 	opts: ^Exec_Options,
-) -> (res: Exec_Result, handled: bool) {
+) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
 	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts) || ro.runner == nil || ro.runner.threads <= 0 {
-		return {}, false
+		return {}, 0, false
 	}
 	if !opts.coalesce_emit {
-		return {}, false
+		return {}, 0, false
 	}
 
 	// Determine whether we can emit matching rows directly as CSV/TSV or compact/pretty2 JSON.
 	direct_tab := opts.direct_tabular_cond && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && opts.direct_append_nl
 	direct_json := !direct_tab && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins
 	if !direct_tab && !direct_json {
-		return {}, false
+		return {}, 0, false
 	}
 
 	// Only single-output direct predicates (`Numeric` `tonumber` compare or `Simple_Cmp`) may bypass `eval`
@@ -2359,100 +2010,49 @@ exec_dsv_conditional_parallel :: proc(
 		}
 	}
 	if pmode == .None {
-		return {}, false
+		return {}, 0, false
 	}
 
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
 	if !hdr_ok {
 		if hdr_err.err != .None {
-			return hdr_err, true
+			return hdr_err, 0, true
 		}
-		return {}, false
+		return {}, 0, false
 	}
 	if empty_done {
-		return {}, true
+		return {}, 0, true
 	}
 	defer destroy_dsv_header(&hdr, opts.allocator)
 	if hdr.has_dups {
-		return {}, false
+		return {}, 0, false
 	}
 
 	pred_col := -1
-	if pmode == .Numeric || pmode == .Simple_Cmp {
-		for k, ci in hdr.keys {
-			if k == pred_col_name {
-				pred_col = ci
-			}
+	for k, ci in hdr.keys {
+		if k == pred_col_name {
+			pred_col = ci
 		}
-		// If column is missing under `tonumber`, `null | tonumber` raises a jq error -> fall back to serial.
-		if pmode == .Numeric && pred_col < 0 {
-			return {}, false
-		}
+	}
+	// If column is missing under `tonumber`, `null | tonumber` raises a jq error -> fall back to serial.
+	if pmode == .Numeric && pred_col < 0 {
+		return {}, 0, false
 	}
 
 	// Precompute JSON leads if emitting matching rows as direct JSON.
 	pretty := opts.fast_json == .Pretty2
-	leads: []string
-	leads_total := 0
+	leads_buf: [dynamic]u8
+	leads: [][]u8
 	if direct_json {
 		lerr: runtime.Allocator_Error
-		leads, lerr = make([]string, hdr.width, opts.allocator)
+		leads_buf, leads, lerr = build_json_obj_leads(hdr.keys, nil, pretty, opts.allocator)
 		if lerr != nil {
-			return {err = .No_Memory, read_err = lerr}, true
+			return {err = .No_Memory, read_err = lerr}, 0, true
 		}
-		lb: [dynamic]u8
-		lb.allocator = opts.allocator
-		defer delete(lb)
-		for k, i in hdr.keys {
-			clear(&lb)
-			prefix := ("{\n  " if i == 0 else ",\n  ") if pretty else ("{" if i == 0 else ",")
-			suffix := ": " if pretty else ":"
-			if _, e1 := append(&lb, prefix); e1 != nil {
-				for j in 0 ..< i { delete(leads[j], opts.allocator) }
-				delete(leads, opts.allocator)
-				return {err = .No_Memory, read_err = e1}, true
-			}
-			if e2 := append_json_string(&lb, k); e2 != nil {
-				for j in 0 ..< i { delete(leads[j], opts.allocator) }
-				delete(leads, opts.allocator)
-				return {err = .No_Memory, read_err = e2}, true
-			}
-			if _, e3 := append(&lb, suffix); e3 != nil {
-				for j in 0 ..< i { delete(leads[j], opts.allocator) }
-				delete(leads, opts.allocator)
-				return {err = .No_Memory, read_err = e3}, true
-			}
-			dup, e4 := make([]u8, len(lb), opts.allocator)
-			if e4 != nil {
-				for j in 0 ..< i { delete(leads[j], opts.allocator) }
-				delete(leads, opts.allocator)
-				return {err = .No_Memory, read_err = e4}, true
-			}
-			copy(dup, lb[:])
-			leads[i] = string(dup)
-			leads_total += len(dup)
-		}
-	}
-	defer if len(leads) > 0 {
-		for s in leads { delete(s, opts.allocator) }
-		delete(leads, opts.allocator)
-	}
-
-	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)))
-	if nc < 2 {
-		return {}, false
-	}
-
-	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
-	slots, serr := make([]Dsv_Slot, max_slots, opts.allocator)
-	if serr != nil {
-		return {err = .No_Memory, read_err = serr}, true
 	}
 	defer {
-		for &s in slots { dsv_slot_destroy(&s) }
-		delete(slots, opts.allocator)
+		delete(leads, opts.allocator)
+		delete(leads_buf)
 	}
 
 	need_header := direct_tab && opts.direct_csv_header
@@ -2469,11 +2069,9 @@ exec_dsv_conditional_parallel :: proc(
 		direct_tab:  bool,
 		need_header: bool,
 		out_mode:    Direct_Output,
-		leads:       []string,
+		leads:       [][]u8,
 		leads_total: int,
 		pretty:      bool,
-		chunks:      []tape.Record_Chunk,
-		slots:       []Dsv_Slot,
 		alloc_wrap:  hook.Locked_Allocator,
 	}
 
@@ -2490,10 +2088,8 @@ exec_dsv_conditional_parallel :: proc(
 		need_header = need_header,
 		out_mode    = opts.direct_out,
 		leads       = leads,
-		leads_total = leads_total,
+		leads_total = len(leads_buf),
 		pretty      = pretty,
-		chunks      = chunks[:nc],
-		slots       = slots,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
@@ -2529,58 +2125,7 @@ exec_dsv_conditional_parallel :: proc(
 			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
-		if !had_quoted && !needs_esc {
-			extra := j.leads_total + (row_hi - row_lo) + j.width * 4 + 4
-			if aerr := buf_ensure(&slot.buf, extra); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return false
-			}
-			dst := raw_data(slot.buf)
-			cur := len(slot.buf)
-			raw_src := raw_data(j.src)
-			for ci in 0 ..< j.width {
-				lead := j.leads[ci]
-				ln := len(lead)
-				intrinsics.mem_copy_non_overlapping(&dst[cur], raw_data(lead), ln)
-				cur += ln
-				cell := cells[ci]
-				clen := cell.hi - cell.lo
-				if clen == 0 {
-					intrinsics.unaligned_store((^u32le)(&dst[cur]), 0x6c6c756e)
-					cur += 4
-				} else {
-					dst[cur] = '"'
-					cur += 1
-					intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
-					cur += clen
-					dst[cur] = '"'
-					cur += 1
-				}
-			}
-			if j.pretty {
-				dst[cur] = '\n'; dst[cur + 1] = '}'; dst[cur + 2] = '\n'
-				cur += 3
-			} else {
-				dst[cur] = '}'; dst[cur + 1] = '\n'
-				cur += 2
-			}
-			(^runtime.Raw_Dynamic_Array)(&slot.buf).len = cur
-			slot.emitted += 1
-			return true
-		}
-		close_tail := "\n}\n" if j.pretty else "}\n"
-		for ci in 0 ..< j.width {
-			if _, aerr := append(&slot.buf, j.leads[ci]); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return false
-			}
-			if aerr := append_dsv_cell_as_json(&slot.buf, j.src, j.dspec, cells[ci], stack_dec, &slot.scratch); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return false
-			}
-		}
-		if _, aerr := append(&slot.buf, close_tail); aerr != nil {
-			slot.err, slot.rerr = .No_Memory, aerr
+		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row_lo, row_hi, had_quoted, needs_esc, cells, stack_dec) {
 			return false
 		}
 		slot.emitted += 1
@@ -2588,39 +2133,18 @@ exec_dsv_conditional_parallel :: proc(
 	}
 
 	run_cond_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
-		j := (^Cond_Job)(arg)
+		w := (^Dsv_Wave_Ctx(Cond_Job))(arg)
+		j := w.job
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
-		slot := &j.slots[k]
-		c := j.chunks[k]
-		if !dsv_chunk_valid_utf8(j.src[c.lo:c.hi]) {
-			slot.astray = true
+		slot := &w.slots[k]
+		c := w.chunks[k]
+		want_cap := max(int(c.hi - c.lo) / 4, 256)
+		stack_cells: [64]Dsv_Cell = ---
+		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		if !prep_ok {
 			return
 		}
-		if slot.buf.allocator.procedure == nil { slot.buf.allocator = lalloc }
-		if slot.scratch.allocator.procedure == nil { slot.scratch.allocator = lalloc }
-		want_cap := max(int(c.hi - c.lo) / 4, 256)
-		if cap(slot.buf) < want_cap {
-			if aerr := reserve(&slot.buf, want_cap); aerr != nil {
-				slot.err, slot.rerr = .No_Memory, aerr
-				return
-			}
-		}
-
-		stack_cells: [64]Dsv_Cell = ---
-		cells: []Dsv_Cell
-		heap_cells := false
-		if j.width <= len(stack_cells) {
-			cells = stack_cells[:j.width]
-		} else {
-			cerr: runtime.Allocator_Error
-			cells, cerr = make([]Dsv_Cell, j.width, lalloc)
-			if cerr != nil {
-				slot.err, slot.rerr = .No_Memory, cerr
-				return
-			}
-			heap_cells = true
-		}
-		defer if heap_cells { delete(cells, lalloc) }
+		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 		stack_dec: [256]u8 = ---
 
 		// Zero-VM fast loop for `Numeric` (`tonumber` compare) and `Simple_Cmp` (`.col <op> <lit>`).
@@ -2687,178 +2211,5 @@ exec_dsv_conditional_parallel :: proc(
 		}
 	}
 
-	hdr_buf: [dynamic]u8
-	hdr_buf.allocator = opts.allocator
-	defer delete(hdr_buf)
-	header_emitted := false
-
-	win_lo := hdr.data_start
-	win_hi := first_hi
-	wave_idx := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
-		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, '\n', DSV_WAVE_BYTES)
-			wave_n = plan_dsv_coarse_chunks(src, win_lo, win_hi, dspec, ro.runner, chunks[:], win_hi < u64(len(src)))
-			if wave_n == 0 {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				return finish_dsv_cond_serial_tail(dec, src, dspec, win_lo, hdr.data_start, ro, cw, dem, opts, &res), true
-			}
-			for k in 0 ..< wave_n {
-				dsv_slot_reset(&slots[k])
-			}
-		}
-		job.chunks = chunks[:wave_n]
-		tape.fan_each(ro.runner, wave_n, run_cond_chunk, &job)
-
-		if res.emitted == 0 {
-			for k in 0 ..< wave_n {
-				if slots[k].astray {
-					return {}, false
-				}
-			}
-		}
-		for k in 0 ..< wave_n {
-			slot := &slots[k]
-			if slot.astray || (direct_tab && slot.first_bom && res.emitted == 0 && !header_emitted) {
-				if res.emitted == 0 {
-					return {}, false
-				}
-				return finish_dsv_cond_serial_tail(dec, src, dspec, chunks[k].lo, hdr.data_start, ro, cw, dem, opts, &res), true
-			}
-			if slot.err != .None {
-				res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
-				return res, true
-			}
-			if len(slot.buf) > 0 {
-				if direct_tab {
-					hok, herr := emit_dsv_header_names(need_header, &header_emitted, &hdr_buf, hdr.keys, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted)
-					if !hok {
-						finish_projected_error(&res, herr, false)
-						return res, true
-					}
-				}
-				if !emit_bytes(opts.emit, slot.buf[:]) {
-					res.err = .Stopped
-					return res, true
-				}
-				res.emitted += slot.emitted
-				if slot.has_last {
-					res.has_last = true
-					res.last_falsy = slot.last_falsy
-				}
-			}
-			res.records += slot.records
-		}
-		win_lo = chunks[wave_n - 1].hi
-		wave_idx += 1
-	}
-	return res, true
-}
-
-@(private = "file")
-finish_dsv_cond_serial_tail :: proc(
-	dec: ^Decision,
-	src: []u8,
-	dspec: dsv.Spec,
-	start_pos, dsv_header_end: u64,
-	ro: tape.Options,
-	cw: ^query.Conditional_Whole,
-	dem: ^tape.Demand,
-	opts: ^Exec_Options,
-	res: ^Exec_Result,
-) -> Exec_Result {
-	tail_ro := ro
-	tail_ro.runner = nil
-	r := dsv.records_open(src, .Lines, dspec, tail_ro)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-		return res^
-	}
-	r.skip_bad = opts.skip_bad
-	r.max_bytes = opts.max_bytes
-	if start_pos > r.pos {
-		r.pos, r.at = start_pos, .Open
-	}
-
-	pred_heap: query.Heap
-	pred_heap_ready := false
-	defer if pred_heap_ready { query.heap_destroy(&pred_heap) }
-
-	whole_dem: tape.Demand
-	has_whole_dem := false
-	defer if has_whole_dem { tape.destroy_demand(&whole_dem) }
-
-	dsv_row_buf: [dynamic]u8
-	dsv_row_buf.allocator = opts.allocator
-	defer delete(dsv_row_buf)
-
-	out_recs: [RECORD_BATCH_SIZE]tape.Record
-	docs: [RECORD_BATCH_SIZE]tape.Document
-	for {
-		n := dsv.records_scan(&r, dem, out_recs[:], docs[:], {}, opts.allocator)
-		if n == 0 {
-			break
-		}
-		for i in 0 ..< n {
-			r_info := out_recs[i]
-			if r_info.err != nil {
-				if !handle_bad_record(opts, src, r_info, res) {
-					return res^
-				}
-				continue
-			}
-			raw := record_slice(src, r_info)
-			meta := make_record_meta(opts, res.records, r_info, raw)
-			res.records += 1
-			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
-			is_tainted := perr == .Tainted
-			if wrong || is_tainted {
-				if is_tainted && (res.emitted > 0 || (!opts.rerun_whole_on_taint && !dec.rerun_safe)) {
-					res.err, res.tainted = .Tainted, true
-					return res^
-				}
-				if opts.eval == nil {
-					res.err = .Failed
-					return res^
-				}
-			} else if perr != .None {
-				res.err = perr
-				return res^
-			} else if !matched {
-				continue
-			}
-
-			if !has_whole_dem {
-				wd, _, werr := prepare_demand(nil, dec.keep_facts, opts.allocator)
-				if werr != nil {
-					res.err, res.read_err = .No_Memory, werr
-					return res^
-				}
-				whole_dem = wd
-				has_whole_dem = true
-			}
-			sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, opts, &whole_dem)
-			if !ok {
-				res.err = .Failed if (wrong || is_tainted) else .Unsupported
-				return res^
-			}
-			merge_result(res, sub)
-			if is_tainted {
-				res.reran_whole = true
-			}
-			if sub.err != .None {
-				return res^
-			}
-		}
-	}
-	if r.err != nil {
-		res.err = .No_Memory if is_alloc_err(r.err) else .Read_Error
-		res.read_err = r.err
-	}
-	return res^
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)
 }

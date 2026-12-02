@@ -7,6 +7,7 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:xml"
@@ -436,4 +437,37 @@ entity_close_tag_near_src_end_does_not_overread :: proc(t: ^testing.T) {
 	defer delete(buf)
 	copy(buf, lit)
 	testing.expect(t, xml.validate(buf) != nil)
+}
+
+@(test)
+attlist_entity_bomb_is_refused_in_linear_time :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Bomb :: struct {
+		base:   string,
+		fanout: int,
+		levels: int,
+		root:   string,
+	}
+	for c in ([]Bomb {
+			{base = "lol", fanout = 10, levels = 9, root = "<a/>"},
+			{base = "lol", fanout = 2, levels = 30, root = "<a/>"},
+			{base = "", fanout = 2, levels = 30, root = "<a/>"},
+			{base = "lol", fanout = 2, levels = 30, root = "<unused/>"},
+		}) {
+		b := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&b, "<!DOCTYPE a [<!ENTITY l0 '%s'>", c.base)
+		for i in 1 ..= c.levels {
+			fmt.sbprintf(&b, "<!ENTITY l%d '", i)
+			for _ in 0 ..< c.fanout {
+				fmt.sbprintf(&b, "&l%d;", i - 1)
+			}
+			strings.write_string(&b, "'>")
+		}
+		fmt.sbprintf(&b, "<!ATTLIST a x CDATA '&l%d;'>]>%s", c.levels, c.root)
+		start := time.tick_now()
+		err := xml.validate(b.buf[:], .Xml)
+		elapsed := time.tick_since(start)
+		testing.expect_value(t, testkit.code_of(err), "exceeded Expansion")
+		testing.expectf(t, elapsed < 10 * time.Millisecond, "ATTLIST bomb (%dx%d, %q) took %v", c.fanout, c.levels, c.base, elapsed)
+	}
 }

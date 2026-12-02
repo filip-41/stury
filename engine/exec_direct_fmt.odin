@@ -636,22 +636,7 @@ append_dsv_escaped :: proc(buf: ^[dynamic]u8, s: string, delim: u8) -> runtime.A
 		append(buf, ..b) or_return
 		return nil
 	}
-	append(buf, '"') or_return
-	pos := 0
-	for pos < len(b) {
-		rel := kernel.index_byte(b[pos:], '"')
-		if rel < 0 {
-			append(buf, ..b[pos:]) or_return
-			break
-		}
-		if rel > 0 {
-			append(buf, ..b[pos : pos + rel]) or_return
-		}
-		append(buf, "\"\"") or_return
-		pos += rel + 1
-	}
-	append(buf, '"') or_return
-	return nil
+	return append_csv_quoted(buf, b)
 }
 
 @(private)

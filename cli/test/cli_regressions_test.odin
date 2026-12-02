@@ -296,7 +296,7 @@ regression_jq_parity_errors_inputs_flags_and_format_details :: proc(t: ^testing.
 
 	rseqb := invoke_str({"check", "--seq", "--schema", jsch, "--report", "basic"}, ""); defer run_out_destroy(&rseqb)
 	testing.expect_value(t, rseqb.code, 0)
-	testing.expect_value(t, rseqb.stdout, "{\"file\":\"<stdin>\",\"valid\":true}\n")
+	testing.expect_value(t, rseqb.stdout, "{\"valid\":true}\n")
 
 	rcmt := invoke_str({"--from", "yaml", "--to", "jsonc", "."}, "# keep me\na: 1\n"); defer run_out_destroy(&rcmt)
 	testing.expect_value(t, rcmt.code, 0)

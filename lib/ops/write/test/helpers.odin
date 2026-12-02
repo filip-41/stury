@@ -6,6 +6,7 @@ import "core:math"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
+import mt "stury:test/mock_tape"
 
 // Format-free mock formats, document builder, custom io.Writer sinks, and short-return allocator for `lib/ops/write` tests.
 
@@ -21,8 +22,7 @@ UNSPELLABLE :: u16(1 << 15)
 
 // Mock escape convention when `SPELLING_DECODE` is set: `~n` -> `\n`, `~t` -> `\t`, `~~` -> `~`, `~c` -> `c`.
 // For `.Bytes` with `SPELLING_DECODE`, each byte is XORed with `0x55` into `buf`.
-mock_text_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	_ = src
+mock_text_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	if t.spelling & UNSPELLABLE != 0 {
 		return -1
 	}
@@ -61,43 +61,26 @@ mock_text_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^
 }
 
 mock_text_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	raw := src[t.lo:][:t.n]
-	s := string(raw)
+	s := string(src[t.lo:][:t.n])
+	if num, ok := mt.parse_special_float(s); ok {
+		return num
+	}
 	switch s {
-	case "NaN":       return {kind = .Float, bits = transmute(u64)math.nan_f64()}
-	case "Infinity":  return {kind = .Float, bits = transmute(u64)math.inf_f64(1)}
-	case "-Infinity": return {kind = .Float, bits = transmute(u64)math.inf_f64(-1)}
 	case "wide_num":  return {kind = .Wide}
 	case "oct_10":    return {kind = .Int, bits = transmute(u64)i64(8)}
 	case "u64_max":   return {kind = .Uint, bits = max(u64)}
 	case "f64_whole": return {kind = .Float, bits = transmute(u64)f64(2.0)}
 	case "f64_frac":  return {kind = .Float, bits = transmute(u64)f64(1.25)}
 	}
-	if n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n)); ok {
-		return n
-	}
-	return {kind = .Wide}
-}
-
-mock_decode_buf :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8) -> []u8 {
-	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return src[t.lo:][:t.n]
-	}
-	s, ok := mock_text_decode(src, t, buf, nil)
-	return transmute([]u8)s if ok else nil
+	return mt.number_strict(src, t)
 }
 
 mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	ba: [256]u8 = ---
-	bb: [256]u8 = ---
-	a := mock_decode_buf(src, t, ba[:])
-	b := mock_decode_buf(other, o, bb[:])
-	return len(a) == len(b) && string(a) == string(b)
+	return mt.same_text_with(src, t, other, o, mock_text_decode, raw_if_undecoded = true, fallback_raw = false)
 }
 
 mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	buf: [256]u8 = ---
-	return tape.text_hash(mock_decode_buf(src, t, buf[:]))
+	return mt.key_hash_with(src, t, mock_text_decode, raw_if_undecoded = true)
 }
 
 @(rodata)
@@ -148,8 +131,7 @@ MOCK_TAG_FMT := tape.Format {
 
 // Writes decoded text into the TAIL of `buf` (past byte 0) and overwrites the leading bytes with `'!'`
 // so any caller checking `raw_data(s) == raw_data(w.scratch)` instead of range containment suffers overwrite/UAF.
-tail_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	_ = src
+tail_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	return int(t.n) + 16
 }
 
@@ -201,8 +183,7 @@ mock_bin_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ex
 		if t.n == 0 {
 			return 0
 		}
-		tag := src[t.lo]
-		switch tag {
+		switch src[t.lo] {
 		case 'I', 'U', 'F': return write.NUMBER_ROOM
 		case 'N', 'P', 'M': return 0
 		case 'W':           return -1
@@ -238,21 +219,7 @@ mock_bin_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^t
 		if t.n < 2 {
 			return "", false
 		}
-		n := mock_bin_number(src, t)
-		if len(buf) < write.NUMBER_ROOM {
-			return "", false
-		}
-		switch n.kind {
-		case .Int:
-			return string(buf[:spell.put_i64(&buf[0], i64(n.bits))]), true
-		case .Uint:
-			return string(buf[:spell.put_u64(&buf[0], n.bits)]), true
-		case .Float:
-			k, ok := spell.put_f64(&buf[0], transmute(f64)n.bits)
-			return string(buf[:k]), ok
-		case .Wide:
-			return "", false
-		}
+		return mt.format_number(mock_bin_number(src, t), buf, write.NUMBER_ROOM)
 	}
 	return mock_text_decode(src, t, buf, nil)
 }
@@ -272,104 +239,33 @@ MOCK_BIN_FMT := tape.Format {
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic Document builder (zero format imports)
+// Synthetic Document builder (thin wrappers over `test/mock_tape`)
 // ---------------------------------------------------------------------------
 
-Doc_Builder :: struct {
-	src:     [dynamic]u8,
-	nodes:   [dynamic]tape.Node,
-	facts:   [dynamic]tape.Fact,
-	counts:  [dynamic]tape.Child_Count,
-	present: tape.Facts,
-	flags:   tape.Doc_Flags,
-	format:  ^tape.Format,
-	ext:     ^tape.Doc_Ext,
-	alloc:   runtime.Allocator,
-}
+Doc_Builder  :: mt.Doc_Builder
+db_destroy   :: mt.destroy
+db_put_bytes :: mt.put_bytes
+db_put_str   :: mt.put_str
+db_scalar    :: mt.scalar
+db_bytes     :: mt.bytes
+db_fact      :: mt.fact
 
 db_init :: proc(b: ^Doc_Builder, fmt: ^tape.Format = nil, allocator := context.allocator) {
-	b^ = {format = fmt if fmt != nil else &MOCK_TEXT_FMT, alloc = allocator}
-	b.src.allocator = allocator
-	b.nodes.allocator = allocator
-	b.facts.allocator = allocator
-	b.counts.allocator = allocator
-}
-
-db_destroy :: proc(b: ^Doc_Builder) {
-	delete(b.src)
-	delete(b.nodes)
-	delete(b.facts)
-	delete(b.counts)
-	if b.ext != nil {
-		free(b.ext, b.alloc)
-	}
-	b^ = {}
+	mt.init(b, fmt if fmt != nil else &MOCK_TEXT_FMT, {}, allocator)
 }
 
 db_doc :: proc(b: ^Doc_Builder) -> tape.Document {
-	return {
-		src       = b.src[:],
-		nodes     = b.nodes[:],
-		facts     = b.facts[:],
-		counts    = b.counts[:],
-		present   = b.present,
-		flags     = b.flags,
-		format    = b.format,
-		ext       = b.ext,
-		allocator = b.alloc,
-	}
-}
-
-db_put_bytes :: proc(b: ^Doc_Builder, raw: []u8) -> (lo: u64, n: u32) {
-	lo = u64(len(b.src))
-	append(&b.src, ..raw)
-	return lo, u32(len(raw))
-}
-
-db_put_str :: proc(b: ^Doc_Builder, s: string) -> (lo: u64, n: u32) {
-	return db_put_bytes(b, transmute([]u8)s)
-}
-
-db_scalar :: proc(b: ^Doc_Builder, kind: tape.Kind, raw: string, role := tape.Role.Value, spelling := u16(0)) -> tape.Node_Index {
-	lo, n := db_put_str(b, raw)
-	idx := tape.Node_Index(len(b.nodes))
-	append(&b.nodes, tape.Node{lo = lo, n = n, kind = kind, role = role, spelling = spelling})
-	return idx
-}
-
-db_bytes :: proc(b: ^Doc_Builder, raw: []u8, role := tape.Role.Value, spelling := u16(0)) -> tape.Node_Index {
-	lo, n := db_put_bytes(b, raw)
-	idx := tape.Node_Index(len(b.nodes))
-	append(&b.nodes, tape.Node{lo = lo, n = n, kind = .Bytes, role = role, spelling = spelling})
-	return idx
+	return mt.doc(b)
 }
 
 db_open :: proc(b: ^Doc_Builder, kind: tape.Kind, role := tape.Role.Value, extra_spelling := u16(0)) -> tape.Node_Index {
-	idx := tape.Node_Index(len(b.nodes))
-	append(&b.nodes, tape.Node{lo = u64(len(b.src)), n = 1, kind = kind, role = role, spelling = extra_spelling})
-	return idx
+	return mt.open(b, kind, role, extra_spelling)
 }
 
 db_close :: proc(b: ^Doc_Builder, open_at: tape.Node_Index, children: int) {
-	b.nodes[open_at].n = u32(len(b.nodes)) - u32(open_at)
-	flags := b.nodes[open_at].spelling &~ tape.MAX_CHILDREN
-	b.nodes[open_at].spelling = flags | u16(min(children, int(tape.MAX_CHILDREN)))
-	if children >= int(tape.MAX_CHILDREN) {
-		append(&b.counts, tape.Child_Count{node = open_at, count = u32(children)})
-	}
+	mt.close(b, open_at, children)
 }
 
-db_fact :: proc(b: ^Doc_Builder, node: tape.Node_Index, kind: tape.Fact_Kind, raw: string, spelling := u16(0)) {
-	lo, n := db_put_str(b, raw)
-	f := tape.Fact{lo = lo, node = node, n = n, spelling = spelling, kind = kind}
-	if kind == .Tag_Number {
-		f = tape.tag_number_fact(b.src[:], b.format, f)
-	}
-	append(&b.facts, f)
-	b.present += {kind}
-}
-
-// Builds a tabular document (single table at `ROOT`) with given header keys, rows of string/number cells, and duplicate policy.
 db_build_table :: proc(
 	b: ^Doc_Builder,
 	headers: []string,
@@ -379,34 +275,13 @@ db_build_table :: proc(
 	header_spelling := u16(0),
 	cell_kind := tape.Kind.Plain,
 ) {
-	root := db_open(b, .Array)
-	for row in rows {
-		r := db_open(b, .Object)
-		for cell in row {
-			db_scalar(b, cell_kind, cell)
-		}
-		db_close(b, r, len(row))
-	}
-	db_close(b, root, len(rows))
-
-	keys := make([]tape.Node, len(headers), b.alloc)
-	defer delete(keys, b.alloc)
-	for h, i in headers {
-		lo, n := db_put_str(b, h)
-		keys[i] = tape.Node{lo = lo, n = n, kind = .Plain, role = .Key, spelling = header_spelling}
-	}
-	tables := [1]tape.Table{
-		{
-			node        = root,
-			keys_lo     = 0,
-			keys_n      = u32(len(keys)),
-			first_row   = root + 1,
-			unique_keys = b32(unique_keys),
-		},
-	}
-	ext, err := tape.ext_make({format = tape.Tabular_Ext{tables = tables[:], keys = keys, dups = dups}}, b.alloc)
-	assert(err == nil)
-	b.ext = ext
+	mt.build_table(b, headers, rows, {
+		dups            = dups,
+		unique_keys     = unique_keys,
+		header_spelling = header_spelling,
+		key_kind        = .Plain,
+		cell_kind       = cell_kind,
+	})
 }
 
 // ---------------------------------------------------------------------------

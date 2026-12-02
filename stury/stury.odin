@@ -28,6 +28,7 @@ Document :: tape.Document
 Error :: tape.Error
 Write_Error :: ops_write.Error
 Overlay :: ops_edit.Overlay
+Edit_Handle :: ops_edit.Handle
 Edit_Error :: ops_edit.Error
 
 // Universal operations dispatched over `Spec`.
@@ -52,6 +53,8 @@ diff :: proc {
 }
 commit :: engine.edit_commit
 commit_document :: engine.edit_commit_document
+reconcile_edit :: engine.reconcile_edit
+reconcile_edit_document :: engine.reconcile_edit_document
 namespace :: tape.namespace
 
 // Streaming schema validation accepting `^schema_check.Plan` or compiled `^schema.Compiled`.
@@ -101,6 +104,8 @@ check_document_compiled :: proc(
 edit_init :: ops_edit.init
 edit_destroy :: ops_edit.destroy
 destroy_commit_result :: ops_edit.destroy_commit_result
+ensure_root :: ops_edit.ensure_root
+rename_member :: ops_edit.rename_member
 set_path :: ops_edit.set_path
 del_path :: ops_edit.del_path
 val_null :: ops_edit.val_null
@@ -125,16 +130,32 @@ destroy :: proc {
 	ops_css.destroy_found,
 	destroy_attributes_impl,
 	destroy_diff,
+	destroy_diff_patch,
 	destroy_commit_result,
 	destroy_check_result,
+	destroy_plan_pin,
 	edit_destroy,
 	schema_destroy,
 	schema_error_destroy,
+	table_meta_destroy,
+	ddl_error_destroy,
 	jq_destroy,
 	jq_run_result_destroy,
 	jsonpath_destroy,
+	destroy_aux_set,
+	hash_index_destroy,
+	migration_plan_destroy,
+	schema_compat_destroy,
+	validator_registry_destroy,
+	schema_validators_destroy,
+	model_registry_destroy,
+	model_error_destroy,
+	destroy_model_impl,
 }
 destroy_diff :: ops_diff.destroy_result
+Table_Meta :: ddl_pkg.Table_Meta
+table_meta_destroy :: ddl_pkg.table_meta_destroy
+ddl_error_destroy :: ddl_pkg.error_destroy
 
 // Compiles JSON Schema text, read as JSON unless `opts.reader` names another format.
 schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, schema_pkg.Error) {
@@ -145,13 +166,22 @@ schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := con
 	return schema_pkg.compile_text(src, o, allocator)
 }
 
-schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
+@(private = "file")
+schema_compile_ddl_inner :: proc(
+	src: []u8,
+	opts: ddl_pkg.Compile_Options,
+	allocator: runtime.Allocator,
+	meta: ^Table_Meta,
+) -> (
+	^schema_pkg.Compiled,
+	ddl_pkg.Error,
+) {
 	d, err := new(rules.Description, allocator)
 	if err != nil {
 		return nil, {kind = .No_Memory}
 	}
 	derr: ddl_pkg.Error
-	if d^, derr = ddl_pkg.compile_description(src, opts, allocator); derr.kind != .None {
+	if d^, derr = ddl_pkg.compile_description(src, opts, allocator, meta); derr.kind != .None {
 		free(d, allocator)
 		return nil, derr
 	}
@@ -160,10 +190,31 @@ schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocat
 		schema_pkg.error_destroy(&cerr)
 		rules.description_destroy(d)
 		free(d, allocator)
+		if meta != nil {
+			ddl_pkg.table_meta_destroy(meta)
+		}
 		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check}
 	}
 	c.owns_description = true
 	return c, {}
+}
+
+schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
+	return schema_compile_ddl_inner(src, opts, allocator, nil)
+}
+
+@(require_results)
+schema_compile_ddl_with_meta :: proc(
+	src: []u8,
+	opts := ddl_pkg.Compile_Options{},
+	allocator := context.allocator,
+) -> (
+	compiled: ^schema_pkg.Compiled,
+	meta: Table_Meta,
+	err: ddl_pkg.Error,
+) {
+	compiled, err = schema_compile_ddl_inner(src, opts, allocator, &meta)
+	return compiled, meta, err
 }
 schema_destroy :: schema_pkg.destroy
 schema_error_destroy :: schema_pkg.error_destroy

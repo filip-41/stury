@@ -7,6 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
@@ -112,12 +113,13 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc)
-		if !rok { return EXIT_USAGE }
+		sp, _ := detect_file_spec(o, o.files[0])
+		e_f, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = e_f.binary)
+		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
 		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
-		sp, _ := detect_file_spec(o, o.files[0])
 		chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc)
 		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
@@ -169,16 +171,18 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: diff takes two files, OLD and NEW"); return EXIT_USAGE }
 	if o.files[0] == "-" && o.files[1] == "-" { fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice"); return EXIT_USAGE }
 
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc)
-	if !ok_a { return EXIT_USAGE }
+	sp_a, fr_a := detect_file_spec(o, o.files[0])
+	sp_b, fr_b := detect_file_spec(o, o.files[1])
+	ea, _ := engine.entry_of_spec(sp_a)
+	eb, _ := engine.entry_of_spec(sp_b)
+	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = ea.binary)
+	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc)
-	if !ok_b { return EXIT_USAGE }
+	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = eb.binary)
+	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 
-	sp_a, fr_a := detect_file_spec(o, o.files[0])
-	sp_b, fr_b := detect_file_spec(o, o.files[1])
 	da, build_a := build_diff_document(o, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(o, sp_a, runner), stderr_w, alloc)
 	if !build_a { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&da) }
@@ -194,6 +198,48 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if patch.too_deep { fmt.wprintln(stderr_w, "stury: error: value nests past --max-depth"); return EXIT_RUNTIME }
 		if !print_rfc6902_patch(&osink, &patch, alloc) || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 		return EXIT_FALSY if len(patch.ops) > 0 else EXIT_OK
+	}
+	if o.diff_merge_patch {
+		h: query.Heap
+		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+		defer query.heap_destroy(&h)
+		va_val, sa := query.document_value(&h, da.doc, owned = false)
+		vb_val, sb := query.document_value(&h, db.doc, owned = false)
+		if sa != .Ok || sb != .Ok {
+			query.release(&h, va_val)
+			query.release(&h, vb_val)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		defer query.release(&h, va_val)
+		defer query.release(&h, vb_val)
+		mp, mps := query.diff_merge_patch(&h, va_val, vb_val)
+		if mps != .Ok {
+			e := query.take_error(&h)
+			msg := e.detail if e.detail != "" else "cannot compute merge patch"
+			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
+			query.destroy_error(&h, &e)
+			return EXIT_RUNTIME
+		}
+		defer query.release(&h, mp)
+		eq, eqs := query.equal(&h, va_val, vb_val)
+		if eqs != .Ok {
+			fmt.wprintln(stderr_w, "stury: error: diff comparison failed")
+			return EXIT_RUNTIME
+		}
+		buf := make([dynamic]u8, 0, 128, alloc)
+		defer delete(buf)
+		wopts := make_write_opts(o, engine.spec_of_id(.Json), 0 if o.compact else o.indent)
+		ok_w, emsg := write_value_as_format(&h, mp, engine.spec_of_id(.Json), wopts, &buf, {}, int(o.budget.depth), alloc)
+		if !ok_w {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)
+			delete(emsg, alloc)
+			return EXIT_RUNTIME
+		}
+		if !out_stream_bytes_nl(&osink, buf[:]) || !out_stream_flush(&osink) {
+			return report_stdout_error(stderr_w, osink.io_err)
+		}
+		return EXIT_OK if eq else EXIT_FALSY
 	}
 
 	res, derr := engine.diff_documents(&da.doc, &db.doc, dopts, alloc)
@@ -422,15 +468,14 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 
 @(private = "file")
 infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	v, rok := read_input_view(path, stdin_override, stderr_w, alloc)
-	if !rok { return EXIT_USAGE }
-	defer input_view_release(&v)
-	src := v.data
-
 	display := "<stdin>" if path == "-" else path
 	sp, fr := detect_file_spec(o, path)
 	ro := read_opts_of(o, sp, runner)
 	se, ok_e := engine.entry_of_spec(sp)
+	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = se.binary)
+	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
+	defer input_view_release(&v)
+	src := v.data
 	eff_fr := engine.Framing.Concatenated if (ok_e && fr == .Single && (se.family == .Json || se.family == .Yaml || se.family == .Cbor || se.family == .Msgpack)) else fr
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc)
@@ -458,7 +503,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 @(private = "file")
 emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, json_opts: engine.Write_Options, ind: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
 	if o.to_render != .None {
-		ft, werr := write_doc_render(doc, o.to_render, o.sort_keys, o.compact, o.dsv_out.no_header, tape.ROOT, alloc)
+		ft, werr := write_doc_render(doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
 		if werr != nil { return false, true }
 		defer delete(ft, alloc)
 		return true, out_stream_bytes_nl(osink, ft)

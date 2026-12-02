@@ -116,6 +116,7 @@ token_escape :: proc "contextless" (buf: []u8, token: string) -> (w: int) {
 
 // Writes the token pointer token `raw` names into `buf`, which holds at least `len(raw)` bytes, and returns the bytes
 // written. Every `~` in `raw` is followed by `0` or `1`, as `pointer_split` checks.
+@(private)
 token_unescape :: proc "contextless" (buf: []u8, raw: string) -> (w: int) {
 	for j := 0; j < len(raw); j += 1 {
 		if raw[j] == '~' {

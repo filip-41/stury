@@ -29,7 +29,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
 	ctx := Cbor_Edit_Ctx{
 		spec        = resolved,
@@ -77,42 +77,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
-	r := commit(ov, resolved, opts, allocator) or_return
-	ctx := Cbor_Edit_Ctx{spec = resolved, allocator = allocator}
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, cbor_walk_fragment_cb, &ctx, cbor_full_build_cb, &ctx, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-// Walks ONLY `src[range.lo:range.hi]` as one CBOR item and shifts every token/fact/count offset by `range.lo`.
-@(private)
-walk_fragment :: proc(
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	spec := Spec.Cbor,
-	allocator := context.allocator,
-) -> (
-	ft: edit.Fragment_Tape,
-	err: tape.Error,
-) {
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
-	avail := max(u32(1), eff_depth - ctx.base_depth)
-	d := build(src[range.lo:range.hi], spec, {budget = {depth = avail}}, allocator) or_return
-	sft, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
-	if aerr != nil {
-		return {}, aerr
-	}
-	return sft, nil
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
+	res = commit(ov, resolved, opts, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}) or_return
+	return doc, res, nil
 }
 
 @(private = "file")
@@ -120,55 +88,6 @@ Cbor_Edit_Ctx :: struct {
 	spec:        Spec,
 	verbatim_ok: bool,
 	allocator:   runtime.Allocator,
-}
-
-@(private = "file")
-cbor_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f != nil && f.id >= ID && f.id <= ID + tape.Format_Id(max(Spec)) {
-		return Spec(f.id - ID), true
-	}
-	return .Cbor, false
-}
-
-@(private = "file", require_results)
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Cbor, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := cbor_spec_of(opts.target)
-		if !ok {
-			return .Cbor, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := cbor_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Cbor, nil
-}
-
-@(private = "file")
-cbor_walk_fragment_cb :: proc(
-	data: rawptr,
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	allocator: runtime.Allocator,
-) -> (edit.Fragment_Tape, tape.Error) {
-	cc := (^Cbor_Edit_Ctx)(data)
-	return walk_fragment(src, range, ctx, cc.spec, allocator)
-}
-
-@(private = "file")
-cbor_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	cc := (^Cbor_Edit_Ctx)(data)
-	return build(src, cc.spec, {}, allocator)
 }
 
 @(private = "file")
@@ -360,7 +279,7 @@ cbor_emit_tags :: proc(
 write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, out: ^[dynamic]u8) -> edit.Error {
 	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
 	if werr != nil {
-		return cbor_write_err(werr)
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be encoded in target CBOR spec", "CBOR write failed")
 	}
 	defer delete(encoded, allocator)
 	dropped^ += wdrop
@@ -468,18 +387,4 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 	tmp_doc := edit.materialize_subtree(ov, h, base_node, {flags = {.Skip_Root_Tags}}, cc.allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
 	return write_base_subtree(&tmp_doc, cc.spec, tape.ROOT, dropped, cc.allocator, out)
-}
-
-@(private = "file")
-cbor_write_err :: proc "contextless" (err: Write_Error) -> edit.Error {
-	#partial switch e in err {
-	case runtime.Allocator_Error:
-		return e
-	case ops_write.Refused:
-		return edit.refuse(.Unspellable_Value, "value cannot be encoded in target CBOR spec", e.node)
-	case tape.Bad_Option:
-		return e
-	case:
-		return edit.refuse(.Unspellable_Value, "CBOR write failed")
-	}
 }

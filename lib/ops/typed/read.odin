@@ -473,6 +473,11 @@ dead_regs :: #force_inline proc "contextless" () -> hook.Regs {
 // text fails as the format's `validate` fails it, which is then the error. Each string and list is an allocation of its
 // own from `caller`, so an arena gives the speed of one block, and under `uopts.borrow_strings` a string with nothing to
 // decode is a span of `src`.
+//
+// Error ownership: on any non-nil error, internal reader scratch is freed before return, while `target` is NOT rolled
+// back — any fields, strings, slices, maps, or pointers already written into `target` remain structurally valid and are
+// owned by `caller`. Callers using a general-purpose allocator must free partial allocations in `target` on error, or
+// pass an arena that can be reset or destroyed wholesale.
 @(require_results)
 read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options, caller: runtime.Allocator, $H: typeid, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> tape.Error {
 	if uopts.path != nil {

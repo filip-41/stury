@@ -69,7 +69,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, shard: 1/2, cli_capi: true }
           - { os: ubuntu-24.04, shard: 2/2, cli_capi: false }
-          - { os: ubuntu-24.04-arm, shard: 1/1, cli_capi: false }
+          - { os: ubuntu-24.04-arm, shard: 1/1, cli_capi: true }
           - { os: macos-15, shard: 1/1, cli_capi: true }
           - { os: windows-2025, shard: 1/1, cli_capi: true }
     runs-on: ${{ matrix.os }}
@@ -122,6 +122,27 @@ jobs:
           [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
       - name: Run C API smoke tests
-        if: matrix.cli_capi && runner.os != 'Windows'
+        if: matrix.cli_capi
         shell: bash
-        run: python3 tools/test_capi.py
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mkdir -p build/capi
+            odin build capi -build-mode:shared -collection:stury=. -o:minimal -out:build/capi/stury.dll
+            python tools/capi_smoke/test_pystury.py --lib "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
+          else
+            python3 tools/test_capi.py
+          fi
+      # `tools/gates/test` (bounded-RSS, 100k-deep, and `oracle_invariants_test.odin`) already runs inside `runner.cli test` above.
+      # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches when available on the runner.
+      - name: Run jq differential oracle
+        if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq_ver=$(jq --version 2>/dev/null || true)
+          if [ "$jq_ver" = "jq-1.8.2" ]; then
+            python3 tools/jq_oracle.py --only corpus --only ported
+          else
+            echo "skipping jq_oracle.py: requires jq-1.8.2 (found '${jq_ver:-none}')"
+          fi

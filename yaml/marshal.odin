@@ -44,20 +44,6 @@ yaml_key :: proc "contextless" (name: string, dst: []u8) -> int #no_bounds_check
 }
 
 @(private = "file")
-Yaml_Sort_Key :: struct #raw_union {
-	text: struct {
-		s:       string,
-		pad:     [23 - size_of(string)]u8,
-		dec_len: u8,
-	},
-	dec:  struct {
-		buf:     [23]u8,
-		dec_len: u8,
-	},
-}
-#assert(size_of(Yaml_Sort_Key) == 24)
-
-@(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
 	if err = write_check(u8(spec), opts); err != nil {
 		return nil, err
@@ -235,9 +221,8 @@ marshal_mode_dialect :: #force_no_inline proc(
 		_ = member_id
 		return fast_put_member_key(fy, buf, p, limit, aux, depth, name, SLOP, PRETTY, ASCII)
 	}
-	put_sort_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Yaml_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		kstr := k.text.s if k.text.dec_len == 0 else string(k.dec.buf[:k.dec.dec_len])
-		return fast_put_member_key(fy, buf, p, limit, aux, depth, kstr, SLOP, PRETTY, ASCII)
+	put_sort_key :: #force_inline proc(fy: ^Fast_Yaml, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^typed.Text_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		return fast_put_member_key(fy, buf, p, limit, aux, depth, typed.text_sort_key_str(k), SLOP, PRETTY, ASCII)
 	}
 	noop_prep :: #force_inline proc(_: ^Fast_Yaml, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
 		return {}, nil, nil
@@ -249,14 +234,14 @@ marshal_mode_dialect :: #force_no_inline proc(
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fy,
-		SLOP, ORDER, false, true, false,
+		SLOP, ORDER, false, true, false, false,
 		fast_buf_state, fast_sync_cursor, grow, fast_has_err,
-		yaml_put_null, yaml_put_bool, yaml_put_i64, put_f64, put_rare,
+		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, put_f64, put_rare,
 		put_string_inline, put_string_sync,
 		open_container, close_container, put_sep, put_key_lead, put_key_after,
 		put_fast_key, put_member_key,
 		noop_prep, noop_unprep, noop_order,
-		yaml_make_sort_key, yaml_sort_key_less, put_sort_key,
+		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = yaml_key,
 	)
@@ -318,31 +303,4 @@ yaml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 		return p[n + 2:], true
 	}
 	return p, false
-}
-
-@(private = "file")
-yaml_make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (k: Yaml_Sort_Key, ok: bool) #no_bounds_check {
-	switch dk.kind {
-	case .Text:
-		k.text.s = dk.text
-		k.text.dec_len = 0
-	case .Int:
-		tmp: [24]u8 = ---
-		n := spell.put_i64(&tmp[0], i64(dk.raw))
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	case .Uint:
-		tmp: [24]u8 = ---
-		n := spell.put_u64(&tmp[0], dk.raw)
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	}
-	return k, true
-}
-
-@(private = "file")
-yaml_sort_key_less :: #force_inline proc "contextless" (a, b: ^Yaml_Sort_Key) -> bool #no_bounds_check {
-	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
-	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
-	return sa < sb
 }

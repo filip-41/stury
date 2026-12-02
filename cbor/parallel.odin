@@ -29,30 +29,7 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 }
 
 @(private = "file")
-VAL_LEVELS :: 128
-
-@(private = "file")
-Val_Pass :: struct($S: Spec, $RELATIVE: bool) {
-	i, d, top: u64,
-	max_d:     u64,
-	stack:     [VAL_LEVELS]Level(S),
-	runs:      [int(RELATIVE) * (VAL_LEVELS + 1)]u64,
-	breaks:    [int(RELATIVE)]int,
-}
-
-@(private = "file")
-val_pass_start :: proc "contextless" (st: ^Val_Pass($S, $RELATIVE), i: u64) {
-	st.i, st.d, st.max_d = i, 0, 0
-	when RELATIVE {
-		st.top = VIRTUAL
-		st.breaks[0] = 0
-	} else {
-		st.top = 0
-	}
-}
-
-@(private = "file")
-val_guess_start :: proc(src: []u8, sm: ^Val_Pass($S, true), cut, stop: u64, lax_utf8: bool) -> u64 #no_bounds_check {
+val_guess_start :: proc(src: []u8, sm: ^Pass($S, true, true), cut, stop: u64, lax_utf8: bool) -> u64 #no_bounds_check {
 	WARM_BYTES :: 256
 	WARM_TRIES :: 8
 	GUESS_BYTES :: 4096
@@ -60,10 +37,10 @@ val_guess_start :: proc(src: []u8, sm: ^Val_Pass($S, true), cut, stop: u64, lax_
 	tries := 0
 	for at in cut ..< end {
 		if src[at] >> 5 | 1 == 5 {
-			val_pass_start(sm, at)
-			if val_pass_run(src, S, true, sm, min(at + WARM_BYTES, stop), lax_utf8) == .Stopped {
+			pass_start(sm, at)
+			if pass_run(src, S, true, true, sm, min(at + WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
 				if sm.d > 0 {
-					_ = val_pass_run(src, S, true, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8, 1)
+					_ = pass_run(src, S, true, true, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8 = lax_utf8, stop_below_d = 1)
 				}
 				return sm.i
 			}
@@ -75,218 +52,20 @@ val_guess_start :: proc(src: []u8, sm: ^Val_Pass($S, true), cut, stop: u64, lax_
 	}
 	tries_left := min(u64(WARM_TRIES), stop - cut) if stop > cut else u64(0)
 	for t in 0 ..< tries_left {
-		val_pass_start(sm, cut + t)
-		if val_pass_run(src, S, true, sm, min(cut + t + WARM_BYTES, stop), lax_utf8) == .Stopped {
+		pass_start(sm, cut + t)
+		if pass_run(src, S, true, true, sm, min(cut + t + WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
 			return sm.i
 		}
 	}
 	return 0
 }
 
-// Single-pass CBOR validator over `src[st.i:stop]` for relative chunks or absolute reconciliation.
-// When `!RELATIVE` and `stop_below_d != 0`, stops as soon as `d < stop_below_d` (closing one straddling level).
-@(private = "file")
-val_pass_run :: proc "contextless" (src: []u8, $S: Spec, $RELATIVE: bool, st: ^Val_Pass(S, RELATIVE), stop: u64, lax_utf8: bool, stop_below_d: u64 = 0) -> Pass_End #no_bounds_check {
-	STRICT :: S != .Cbor
-	n := u64(len(src))
-	i, d, top, max_d := st.i, st.d, st.top, st.max_d
-	defer st.i, st.d, st.top, st.max_d = i, d, top, max_d
-	stack := &st.stack
-	for i < stop {
-		when S >= .Deterministic {
-			start := i
-		}
-		b := src[i]
-		ai := b & 31
-		key_due := key_is_due(top)
-		if key_due && b - 0x80 < 0x7f {
-			return .Ended
-		}
-		switch Class(u8(CLASS[b]) & 15) {
-		case .Int:
-			if ai < 24 {
-				i += 1
-			} else {
-				arg, hl, ok := read_head_wide(src, i, ai)
-				if !ok || (STRICT && !shortest(ai, arg)) {
-					return .Ended
-				}
-				i += hl
-			}
-		case .Text:
-			arg, hl: u64
-			if ai < 24 {
-				arg, hl = u64(ai), 1
-			} else {
-				ok: bool
-				arg, hl, ok = read_head_wide(src, i, ai)
-				if !ok || (STRICT && !shortest(ai, arg)) {
-					return .Ended
-				}
-			}
-			if arg > n - i - hl || arg > u64(max(u32)) {
-				return .Ended
-			}
-			q := i + hl
-			if !ascii_16(src, q, arg) {
-				if bad, _ := text_scan(src, q, arg, lax_utf8); bad >= 0 {
-					return .Ended
-				}
-			}
-			i = q + arg
-		case .Bytes:
-			arg, hl, ok := read_head(src, i, ai)
-			if !ok || arg > n - i - hl || arg > u64(max(u32)) || (STRICT && ai >= 24 && !shortest(ai, arg)) {
-				return .Ended
-			}
-			i += hl + arg
-		case .Array, .Map:
-			if d == VAL_LEVELS {
-				return .Failed
-			}
-			arg, hl: u64
-			if ai < 24 {
-				arg, hl = u64(ai), 1
-			} else {
-				ok: bool
-				arg, hl, ok = read_head_wide(src, i, ai)
-				if !ok || (STRICT && !shortest(ai, arg)) {
-					return .Ended
-				}
-			}
-			pair := u64(b >> 5) & 1
-			if arg > (n - i - hl) >> pair {
-				return .Ended
-			}
-			i += hl
-			stack[d] = {frame = top}
-			d += 1
-			max_d = max(max_d, d)
-			top = frame_of(arg, pair)
-			if arg != 0 {
-				continue
-			}
-		case .Indefinite_Container:
-			if STRICT {
-				return .Ended
-			}
-			if d == VAL_LEVELS {
-				return .Failed
-			}
-			pair := u64(b >> 5) & 1
-			i += 1
-			stack[d] = {frame = top}
-			d += 1
-			max_d = max(max_d, d)
-			top = indefinite_frame(pair)
-			continue
-		case .False, .True, .Null, .Simple:
-			i += 1
-		case .Simple_8:
-			if i + 2 > n || src[i + 1] < 32 {
-				return .Ended
-			}
-			i += 2
-		case .Float:
-			wide := u64(1) << (ai - 24)
-			if i + 1 + wide > n {
-				return .Ended
-			}
-			if STRICT {
-				if float_fault(src[i + 1:i + 1 + wide], S) != .None {
-					return .Ended
-				}
-			}
-			i += 1 + wide
-		case .Tag:
-			tag, hl, ok := read_head(src, i, ai)
-			if !ok || (STRICT && !shortest(ai, tag)) || i + hl >= n {
-				return .Ended
-			}
-			i += hl
-			if tag >= 2 && tag <= 5 {
-				r := folded(src, i, tag, STRICT)
-				if r.fault != 0 {
-					return .Ended
-				}
-				i = r.end
-				break
-			}
-			if tag_content_fault(src, i, tag) != NO_FAULT {
-				return .Ended
-			}
-			if d == VAL_LEVELS {
-				return .Failed
-			}
-			stack[d] = {frame = top}
-			d += 1
-			max_d = max(max_d, d)
-			top = FLAG_TAG | 1
-			continue
-		case .Indefinite_String:
-			if STRICT {
-				return .Ended
-			}
-			s := string_item(src, i, b >> 5, lax_utf8)
-			if s.fault != 0 {
-				return .Ended
-			}
-			i = s.end
-		case .Break:
-			when RELATIVE {
-				if d == 0 {
-					k := st.breaks[0]
-					if k == len(st.runs) {
-						return .Ended
-					}
-					st.runs[k] = INDEF_COUNT - (top & COUNT_MASK)
-					st.breaks[0] += 1
-					top = VIRTUAL
-					i += 1
-					continue
-				}
-			}
-			if break_refused(top) {
-				return .Ended
-			}
-			i += 1
-			top = top & ~COUNT_MASK | 1
-		case .Reserved:
-			return .Ended
-		}
-		when S >= .Deterministic {
-			if key_due && !keys_ordered(src, &stack[d - 1].prev[0], start, i, S) {
-				return .Ended
-			}
-		}
-		for d > 0 {
-			top -= 1
-			if top & COUNT_MASK != 0 {
-				break
-			}
-			d -= 1
-			top = stack[d].frame
-		}
-		if d == 0 {
-			when RELATIVE {
-				top -= 1
-			} else {
-				return .Ended
-			}
-		}
-		if stop_below_d != 0 && d < stop_below_d {
-			return .Stopped
-		}
-	}
-	return .Stopped
-}
-
 // Reconciles a validated relative chunk `sm` into absolute state `st`. If `st` enters `sm` inside a definite map or
 // tag (when `sm` has no virtual-level breaks), closes the straddling level(s) in `st` so key/tag rules are verified
 // exactly, then retires the remaining virtual items in O(1).
 @(private = "file")
-val_carry_safe :: proc "contextless" (src: []u8, st: ^Val_Pass($S, false), sm: ^Val_Pass(S, true), limit: u64, lax_utf8: bool) -> (ok, closed: bool) #no_bounds_check {
-	complete_safe :: #force_inline proc "contextless" (st: ^Val_Pass(S, false), m: u64, from_child: bool) -> (ok, closed: bool) #no_bounds_check {
+val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true, true), limit: u64, lax_utf8: bool) -> (ok, closed: bool) #no_bounds_check {
+	complete_safe :: #force_inline proc "contextless" (st: ^Pass(S, false, true), m: u64, from_child: bool) -> (ok, closed: bool) #no_bounds_check {
 		rem := m
 		child := from_child
 		for rem > 0 {
@@ -326,8 +105,8 @@ val_carry_safe :: proc "contextless" (src: []u8, st: ^Val_Pass($S, false), sm: ^
 				return false, false
 			}
 			stop_d := st.d
-			res := val_pass_run(src, S, false, st, sm.i, lax_utf8, stop_d)
-			if st.max_d > limit {
+			res := pass_run(src, S, false, true, st, sm.i, lax_utf8 = lax_utf8, stop_below_d = stop_d)
+			if u64(st.c) > limit {
 				return false, false
 			}
 			rem -= waits
@@ -398,16 +177,16 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 	alloc := opts.scratch if opts.scratch.procedure != nil else caller
 
-	st0: Val_Pass(S, false) = ---
-	sums_raw, serr := runtime.mem_alloc_non_zeroed(want * size_of(Val_Pass(S, true)), align_of(Val_Pass(S, true)), alloc)
-	if serr != nil || len(sums_raw) < want * size_of(Val_Pass(S, true)) {
+	st0: Pass(S, false, true) = ---
+	sums_raw, serr := runtime.mem_alloc_non_zeroed(want * size_of(Pass(S, true, true)), align_of(Pass(S, true, true)), alloc)
+	if serr != nil || len(sums_raw) < want * size_of(Pass(S, true, true)) {
 		if sums_raw != nil {
 			runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
 		}
 		return false
 	}
 	defer runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
-	sums := ([^]Val_Pass(S, true))(raw_data(sums_raw))[:want]
+	sums := ([^]Pass(S, true, true))(raw_data(sums_raw))[:want]
 
 	starts_buf: [INLINE_META]u64 = ---
 	ends_buf: [INLINE_META]Pass_End = ---
@@ -444,8 +223,8 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 		src:      []u8,
 		want:     int,
 		lax_utf8: bool,
-		st0:      ^Val_Pass(S, false),
-		sums:     []Val_Pass(S, true),
+		st0:      ^Pass(S, false, true),
+		sums:     []Pass(S, true, true),
 		starts:   []u64,
 		ends:     []Pass_End,
 	}
@@ -463,8 +242,8 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 		cut := u64(len(j.src) / j.want * k)
 		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
 		if k == 0 {
-			val_pass_start(j.st0, 0)
-			j.ends[0] = val_pass_run(j.src, S, false, j.st0, stop, j.lax_utf8)
+			pass_start(j.st0, 0)
+			j.ends[0] = pass_run(j.src, S, false, true, j.st0, stop, lax_utf8 = j.lax_utf8)
 			return
 		}
 		sm := &j.sums[k]
@@ -474,11 +253,11 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 			j.ends[k] = .Failed
 			return
 		}
-		val_pass_start(sm, start)
-		j.ends[k] = val_pass_run(j.src, S, true, sm, stop, j.lax_utf8)
+		pass_start(sm, start)
+		j.ends[k] = pass_run(j.src, S, true, true, sm, stop, lax_utf8 = j.lax_utf8)
 	})
 
-	if st0.max_d > limit {
+	if u64(st0.c) > limit {
 		return false
 	}
 	if ends[0] != .Stopped {
@@ -490,7 +269,7 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 			return false
 		}
 		if st0.i < starts[k] {
-			if val_pass_run(src, S, false, &st0, starts[k], lax_utf8) != .Stopped || st0.max_d > limit {
+			if pass_run(src, S, false, true, &st0, starts[k], lax_utf8 = lax_utf8) != .Stopped || u64(st0.c) > limit {
 				return false
 			}
 		}
@@ -498,7 +277,7 @@ validate_single_pass :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options
 			return false
 		}
 		sm := &sums[k]
-		if st0.d + sm.max_d > limit {
+		if st0.d + u64(sm.c) > limit {
 			return false
 		}
 		ok, closed := val_carry_safe(src, &st0, sm, limit, lax_utf8)
@@ -582,7 +361,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		return plan_parts(src, S, want, plan, runner)
 	}
 	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End {
-		return plan_run(src, S, false, st, stop, plan)
+		return pass_run(src, S, false, false, st, stop, plan)
 	}
 	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part
 	n_parts, last_top, dok := build.binary_depth1_parts(src, want, opts, scratch, head_len, parts[:], Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, plan_fn, run_abs)

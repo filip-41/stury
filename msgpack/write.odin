@@ -188,6 +188,51 @@ bin_head_len :: #force_inline proc "contextless" (n: u32) -> int {
 	return 5
 }
 
+@(private = "file")
+preorder_copy :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
+	if n <= 64 {
+		preorder_copy_short(dst, src, n)
+	} else {
+		intrinsics.mem_copy_non_overlapping(dst, src, n)
+	}
+}
+
+@(private = "file")
+preorder_put_span :: #force_inline proc(
+	out: ^write.Out, doc: ^tape.Document, src: [^]u8, j: tape.Node_Index, n: tape.Node,
+	clean, can_copy: bool, buf0, p0, limit0: [^]u8, scratch: ^[]u8, allocator: runtime.Allocator,
+	$IS_MSGPACK, $IS_BYTES: bool,
+) -> (buf, p, limit: [^]u8, err: write.Error) #no_bounds_check {
+	buf, p, limit = buf0, p0, limit0
+	if intrinsics.expect(clean && int(n.n) <= PREORDER_SLOP - 5, true) {
+		when IS_MSGPACK {
+			head := int(head_of_spelling(n.spelling))
+			expected := bin_head_len(n.n) when IS_BYTES else str_head_len(n.n)
+			if intrinsics.expect(head > 0 && (can_copy || head == expected) && n.lo >= u64(head), true) {
+				whole := head + int(n.n)
+				preorder_copy(p, src[n.lo - u64(head):], whole)
+				return buf, p[whole:], limit, nil
+			}
+		} else {
+			_ = can_copy
+		}
+		hl := encode_bin_head(p, n.n) when IS_BYTES else encode_str_head(p, n.n)
+		if n.n > 0 {
+			preorder_copy(p[hl:], src[n.lo:], int(n.n))
+		}
+		return buf, p[hl + int(n.n):], limit, nil
+	}
+	out.cursor = int(intrinsics.ptr_sub(p, buf))
+	if cerr := preorder_put_text_cold(out, doc, j, n, clean, IS_BYTES, scratch, allocator); cerr != nil {
+		return buf, p, limit, cerr
+	}
+	if out.err != nil {
+		return buf, p, limit, out.err
+	}
+	nb := out.buf
+	return nb, nb[out.cursor:], nb[max(out.size - PREORDER_SLOP, 0):], nil
+}
+
 // Flat preorder MessagePack writer for unsorted, non-tabular, non-held documents.
 // Keeps `(buf, p, limit)` in registers and avoids `write.Tree` frame push/pop and `.Close` steps.
 @(private)
@@ -203,9 +248,7 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 		delete(scratch, allocator)
 	}
 	dropped := (doc.present - {.Tag, .Tag_Number}) if root == tape.ROOT else tape.Facts{}
-	when IS_MSGPACK {
-		can_copy := !strict || doc.format == as(.Compact)
-	}
+	can_copy := (!strict || doc.format == as(.Compact)) when IS_MSGPACK else false
 	when HAS_FACTS {
 		facts := doc.facts
 		fact_idx := 0
@@ -263,78 +306,18 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 		#partial switch n.kind {
 		case .String, .Plain:
 			clean := n.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 when IS_MSGPACK else n.spelling & tape.SPELLING_DECODE == 0
-			if intrinsics.expect(clean && int(n.n) <= PREORDER_SLOP - 5, true) {
-				when IS_MSGPACK {
-					head := int(head_of_spelling(n.spelling))
-					if intrinsics.expect(head > 0 && (can_copy || head == str_head_len(n.n)) && n.lo >= u64(head), true) {
-						whole := head + int(n.n)
-						if whole <= 64 {
-							preorder_copy_short(p, src[n.lo - u64(head):], whole)
-						} else {
-							intrinsics.mem_copy_non_overlapping(p, src[n.lo - u64(head):], whole)
-						}
-						p = p[whole:]
-						continue
-					}
-				}
-				hl := encode_str_head(p, n.n)
-				if n.n > 0 {
-					if int(n.n) <= 64 {
-						preorder_copy_short(p[hl:], src[n.lo:], int(n.n))
-					} else {
-						intrinsics.mem_copy_non_overlapping(p[hl:], src[n.lo:], int(n.n))
-					}
-				}
-				p = p[hl + int(n.n):]
-				continue
-			}
-			out.cursor = int(intrinsics.ptr_sub(p, buf))
-			if err := preorder_put_text_cold(out, doc, j, n, clean, false, &scratch, allocator); err != nil {
+			err: write.Error
+			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, allocator, IS_MSGPACK, false)
+			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
-			if out.err != nil {
-				return dropped, out.err
-			}
-			buf = out.buf
-			p = buf[out.cursor:]
-			limit = buf[max(out.size - PREORDER_SLOP, 0):]
 		case .Bytes:
 			clean := true when IS_MSGPACK else (n.role == .Key || n.spelling & tape.SPELLING_DECODE == 0)
-			if intrinsics.expect(clean && int(n.n) <= PREORDER_SLOP - 5, true) {
-				when IS_MSGPACK {
-					head := int(head_of_spelling(n.spelling))
-					if intrinsics.expect(head > 0 && (can_copy || head == bin_head_len(n.n)) && n.lo >= u64(head), true) {
-						whole := head + int(n.n)
-						if whole <= 64 {
-							preorder_copy_short(p, src[n.lo - u64(head):], whole)
-						} else {
-							intrinsics.mem_copy_non_overlapping(p, src[n.lo - u64(head):], whole)
-						}
-						p = p[whole:]
-						continue
-					}
-				}
-				hl := encode_bin_head(p, n.n)
-				if n.n > 0 {
-					if int(n.n) <= 64 {
-						preorder_copy_short(p[hl:], src[n.lo:], int(n.n))
-					} else {
-						intrinsics.mem_copy_non_overlapping(p[hl:], src[n.lo:], int(n.n))
-					}
-				}
-				p = p[hl + int(n.n):]
-				continue
-			}
-			out.cursor = int(intrinsics.ptr_sub(p, buf))
-			if err := preorder_put_text_cold(out, doc, j, n, clean, true, &scratch, allocator); err != nil {
+			err: write.Error
+			buf, p, limit, err = preorder_put_span(out, doc, src, j, n, clean, can_copy, buf, p, limit, &scratch, allocator, IS_MSGPACK, true)
+			if intrinsics.expect(err != nil, false) {
 				return dropped, err
 			}
-			if out.err != nil {
-				return dropped, out.err
-			}
-			buf = out.buf
-			p = buf[out.cursor:]
-			limit = buf[max(out.size - PREORDER_SLOP, 0):]
 		case .Number:
 			when IS_MSGPACK {
 				if can_copy {
@@ -412,26 +395,12 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 				return dropped, write.Refused{j, .No_Spelling}
 			}
 			p = p[encode_container_head(p, n.kind == .Object, u32(count)):]
-		case .Null:
+		case .Null, .False, .True:
 			if intrinsics.expect(n.role == .Key, false) {
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
 				return dropped, write.Refused{j, .No_Spelling}
 			}
-			p[0] = 0xc0
-			p = p[1:]
-		case .False:
-			if intrinsics.expect(n.role == .Key, false) {
-				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				return dropped, write.Refused{j, .No_Spelling}
-			}
-			p[0] = 0xc2
-			p = p[1:]
-		case .True:
-			if intrinsics.expect(n.role == .Key, false) {
-				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				return dropped, write.Refused{j, .No_Spelling}
-			}
-			p[0] = 0xc3
+			p[0] = 0xc0 if n.kind == .Null else 0xc2 if n.kind == .False else 0xc3
 			p = p[1:]
 		}
 	}
@@ -446,6 +415,50 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 }
 
 @(private = "file")
+mp_ext_fact :: #force_inline proc(doc: ^tape.Document, j: tape.Node_Index, node_facts: []tape.Fact, dropped: ^tape.Facts) -> (tag_fact: tape.Fact, ext_type: i8, found: bool, err: write.Error) {
+	for f in node_facts {
+		if f.kind == .Tag_Number {
+			tag_fact = f
+			found = true
+		} else if f.kind == .Tag {
+			dropped^ += {.Tag}
+		}
+	}
+	if !found {
+		return {}, 0, false, nil
+	}
+	num, nok := tape.fact_number(doc, tag_fact)
+	if !nok || num.kind != .Int {
+		return {}, 0, true, write.Refused{j, .No_Spelling}
+	}
+	ext_val := i64(num.bits)
+	if ext_val < -128 || ext_val > 127 {
+		return {}, 0, true, write.Refused{j, .No_Spelling}
+	}
+	return tag_fact, i8(ext_val), true, nil
+}
+
+@(private = "file")
+put_mp_ext_out :: proc(out: ^write.Out, doc: ^tape.Document, j: tape.Node_Index, n: tape.Node, tag_fact: tape.Fact, ext_type: i8, can_copy: bool) -> write.Error {
+	payload := tape.span_bytes(doc, n.lo, n.n)
+	if can_copy && tag_fact.n > 0 {
+		write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
+		write.put(out, payload)
+		return out.err
+	}
+	if ext_type == -1 {
+		sec, nsec, ts_ok := timestamp_decode(payload)
+		if !ts_ok {
+			return write.Refused{j, .No_Spelling}
+		}
+		put_timestamp(out, sec, nsec)
+		return out.err
+	}
+	put_ext(out, ext_type, payload)
+	return out.err
+}
+
+@(private = "file")
 preorder_put_mp_facts :: #force_inline proc(
 	out: ^write.Out, doc: ^tape.Document,
 	buf0, p0, limit0: [^]u8,
@@ -453,46 +466,22 @@ preorder_put_mp_facts :: #force_inline proc(
 	can_copy: bool, dropped: ^tape.Facts,
 ) -> (buf, p, limit: [^]u8, handled: bool, err: write.Error) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
-	tag_fact: tape.Fact
-	has_tag := false
-	for f in node_facts {
-		if f.kind == .Tag_Number {
-			tag_fact = f
-			has_tag = true
-		} else if f.kind == .Tag {
-			dropped^ += {.Tag}
-		}
-	}
-	if !has_tag {
+	tag_fact, ext_type, found, ferr := mp_ext_fact(doc, j, node_facts, dropped)
+	if !found {
 		return buf, p, limit, false, nil
 	}
-	num, nok := tape.fact_number(doc, tag_fact)
-	if !nok || num.kind != .Int {
+	if ferr != nil {
 		out.cursor = int(intrinsics.ptr_sub(p, buf))
-		return buf, p, limit, true, write.Refused{j, .No_Spelling}
+		return buf, p, limit, true, ferr
 	}
-	ext_val := i64(num.bits)
-	if ext_val < -128 || ext_val > 127 {
-		out.cursor = int(intrinsics.ptr_sub(p, buf))
-		return buf, p, limit, true, write.Refused{j, .No_Spelling}
-	}
-	ext_type := i8(ext_val)
 	payload := tape.span_bytes(doc, n.lo, n.n)
-	if ext_type == -1 {
-		if can_copy && tag_fact.n > 0 {
-			total := int(tag_fact.n) + int(n.n)
-			if intrinsics.expect(total <= 64 && tag_fact.lo + u64(tag_fact.n) == n.lo, true) {
-				preorder_copy_short(p, raw_data(doc.src)[tag_fact.lo:], total)
-				return buf, p[total:], limit, true, nil
-			}
-			out.cursor = int(intrinsics.ptr_sub(p, buf))
-			write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
-			write.put(out, payload)
-			if out.err != nil {
-				return buf, p, limit, true, out.err
-			}
-			return out.buf, out.buf[out.cursor:], out.buf[max(out.size - PREORDER_SLOP, 0):], true, nil
+	if can_copy && tag_fact.n > 0 {
+		total := int(tag_fact.n) + int(n.n)
+		if intrinsics.expect(total <= PREORDER_SLOP && tag_fact.lo + u64(tag_fact.n) == n.lo, true) {
+			preorder_copy(p, raw_data(doc.src)[tag_fact.lo:], total)
+			return buf, p[total:], limit, true, nil
 		}
+	} else if ext_type == -1 {
 		sec, nsec, ts_ok := timestamp_decode(payload)
 		if !ts_ok {
 			out.cursor = int(intrinsics.ptr_sub(p, buf))
@@ -500,40 +489,16 @@ preorder_put_mp_facts :: #force_inline proc(
 		}
 		total, _ := encode_timestamp(p, sec, nsec)
 		return buf, p[total:], limit, true, nil
-	}
-	if can_copy && tag_fact.n > 0 {
-		total := int(tag_fact.n) + int(n.n)
-		if total <= PREORDER_SLOP && tag_fact.lo + u64(tag_fact.n) == n.lo {
-			if total <= 64 {
-				preorder_copy_short(p, raw_data(doc.src)[tag_fact.lo:], total)
-			} else {
-				intrinsics.mem_copy_non_overlapping(p, raw_data(doc.src)[tag_fact.lo:], total)
-			}
-			return buf, p[total:], limit, true, nil
-		}
-		out.cursor = int(intrinsics.ptr_sub(p, buf))
-		write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
-		write.put(out, payload)
-		if out.err != nil {
-			return buf, p, limit, true, out.err
-		}
-		return out.buf, out.buf[out.cursor:], out.buf[max(out.size - PREORDER_SLOP, 0):], true, nil
-	}
-	if int(n.n) <= PREORDER_SLOP - 6 {
+	} else if int(n.n) <= PREORDER_SLOP - 6 {
 		hl := encode_ext_head(p, ext_type, n.n)
 		if n.n > 0 {
-			if int(n.n) <= 64 {
-				preorder_copy_short(p[hl:], raw_data(payload), int(n.n))
-			} else {
-				intrinsics.mem_copy_non_overlapping(p[hl:], raw_data(payload), int(n.n))
-			}
+			preorder_copy(p[hl:], raw_data(payload), int(n.n))
 		}
 		return buf, p[hl + int(n.n):], limit, true, nil
 	}
 	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	put_ext(out, ext_type, payload)
-	if out.err != nil {
-		return buf, p, limit, true, out.err
+	if perr := put_mp_ext_out(out, doc, j, n, tag_fact, ext_type, can_copy); perr != nil {
+		return buf, p, limit, true, perr
 	}
 	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - PREORDER_SLOP, 0):], true, nil
 }
@@ -554,16 +519,8 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 		return write.Refused{at, .No_Spelling}
 	}
 	if need > len(scratch^) {
-		if allocator.procedure == nil {
-			return runtime.Allocator_Error.Out_Of_Memory
-		}
-		nbuf, aerr := make([]u8, max(need, len(scratch^) * 2, 256), allocator)
-		if aerr != nil || len(nbuf) < need || raw_data(nbuf) == nil {
-			return aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
-		}
-		if len(scratch^) > 0 {
-			delete(scratch^, allocator)
-		}
+		nbuf := tape.alloc_exact(max(need, len(scratch^) * 2, 256), 1, allocator) or_return
+		delete(scratch^, allocator)
 		scratch^ = nbuf
 	}
 	s, ok := tape.node_text(doc, at, scratch^)
@@ -653,50 +610,17 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 	doc := w.doc
 	t := w.nodes[s.node]
 	if is_msgpack {
-		tag_fact: tape.Fact
-		has_tag := false
-		for f in s.facts {
-			if f.kind == .Tag_Number {
-				tag_fact = f
-				has_tag = true
-			} else if f.kind == .Tag {
-				lost^ += {.Tag}
-			}
-		}
-		if !has_tag {
+		tag_fact, ext_type, found, err := mp_ext_fact(doc, s.node, s.facts, lost)
+		if !found {
 			return false, true
 		}
-		num, nok := tape.fact_number(doc, tag_fact)
-		if !nok || num.kind != .Int {
-			w.err = write.Refused{s.node, .No_Spelling}
+		if err != nil {
+			w.err = err
 			return true, false
 		}
-		ext_val := i64(num.bits)
-		if ext_val < -128 || ext_val > 127 {
-			w.err = write.Refused{s.node, .No_Spelling}
+		if perr := put_mp_ext_out(out, doc, s.node, t, tag_fact, ext_type, !strict); perr != nil {
+			w.err = perr
 			return true, false
-		}
-		ext_type := i8(ext_val)
-		payload := tape.span_bytes(doc, t.lo, t.n)
-		if ext_type == -1 {
-			if !strict && tag_fact.n > 0 {
-				write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
-				write.put(out, payload)
-			} else {
-				sec, nsec, ts_ok := timestamp_decode(payload)
-				if !ts_ok {
-					w.err = write.Refused{s.node, .No_Spelling}
-					return true, false
-				}
-				put_timestamp(out, sec, nsec)
-			}
-			return true, true
-		}
-		if !strict && tag_fact.n > 0 {
-			write.put(out, tape.span_bytes(doc, tag_fact.lo, tag_fact.n))
-			write.put(out, payload)
-		} else {
-			put_ext(out, ext_type, payload)
 		}
 		return true, true
 	}

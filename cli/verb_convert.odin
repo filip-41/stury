@@ -15,136 +15,45 @@ import "stury:lib/schema/schema"
 // ---- `stury fmt` ----
 
 @(private = "file")
-write_json_zero_indent :: proc(
-	dst_w: io.Writer,
-	doc: ^tape.Document,
-	root: tape.Node_Index,
-	sort_keys: bool,
-	ascii: bool,
-	alloc: runtime.Allocator,
-) -> engine.Write_Error {
-	if int(root) >= len(doc.nodes) { return nil }
-	Frame :: struct {
-		idx:    tape.Node_Index,
-		is_obj: bool,
-		key:    tape.Node_Index,
-		close:  u8,
-		sep:    bool,
-	}
-	stack := make([dynamic]Frame, 0, 16, alloc)
-	defer delete(stack)
-	ch := make([dynamic]Frame, 0, 16, alloc)
-	defer delete(ch)
-	append(&stack, Frame{idx = root, key = tape.NO_NODE})
+Zero_Indent_Writer :: struct {
+	dst:           io.Writer,
+	at_line_start: bool,
+}
 
-	write_str :: proc(w: io.Writer, s: string) -> engine.Write_Error {
-		_, err := io.write_string(w, s)
-		if err != .None { return err }
-		return nil
-	}
-	write_key :: proc(w: io.Writer, doc: ^tape.Document, idx: tape.Node_Index, ascii: bool, alloc: runtime.Allocator) -> engine.Write_Error {
-		nd := doc.nodes[idx]
-		if !ascii && doc.format != nil && doc.format.name == "json" && nd.lo + u64(nd.n) <= u64(len(doc.src)) && nd.n >= 2 && doc.src[nd.lo] == '"' {
-			_, ierr := io.write(w, doc.src[nd.lo:nd.lo + u64(nd.n)])
-			if ierr != .None { return ierr }
-			return nil
-		}
-		room := tape.text_room(doc, idx)
-		tbuf := make([]u8, max(room, 1), alloc)
-		defer delete(tbuf, alloc)
-		s, ok := tape.node_text(doc, idx, tbuf)
-		if !ok { s = "" }
-		h: query.Heap
-		query.heap_init(&h, alloc)
-		defer query.heap_destroy(&h)
-		out := make([dynamic]u8, 0, len(s) + 4, alloc)
-		defer delete(out)
-		_ = query.write_text(&h, &out, s, ascii = ascii)
-		_, ierr := io.write(w, out[:])
-		if ierr != .None { return ierr }
-		return nil
-	}
-	write_scalar :: proc(w: io.Writer, doc: ^tape.Document, idx: tape.Node_Index, ascii: bool, alloc: runtime.Allocator) -> engine.Write_Error {
-		txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = idx, ascii = ascii}, alloc)
-		if werr != nil { return werr }
-		defer delete(txt, alloc)
-		_, ierr := io.write(w, txt)
-		if ierr != .None { return ierr }
-		return nil
-	}
-
-	for len(stack) > 0 {
-		f := pop(&stack)
-		if f.close != 0 {
-			write_str(dst_w, "\n]" if f.close == ']' else "\n}") or_return
-			continue
-		}
-		if f.sep {
-			write_str(dst_w, ",\n") or_return
-		}
-		if f.key != tape.NO_NODE {
-			write_key(dst_w, doc, f.key, ascii, alloc) or_return
-			write_str(dst_w, ": ") or_return
-		}
-		nd := doc.nodes[f.idx]
-		#partial switch nd.kind {
-		case .Array, .Object:
-			is_obj := nd.kind == .Object
-			clear(&ch)
-			r := tape.Reader{doc = doc}
-			if is_obj {
-				it, _, _ := tape.children(r, f.idx, alloc)
-				defer tape.destroy_children(&it)
-				for {
-					k, v, p := tape.next_child(r, &it, .All)
-					if p != .Found { break }
-					append(&ch, Frame{idx = v, key = k})
+// Strips leading indentation spaces after every newline from strict JSON pretty output (`indent = 1`)
+// to produce jq-compatible `--indent 0` formatting without a separate JSON tree walker.
+@(private = "file")
+zero_indent_writer :: proc(zw: ^Zero_Indent_Writer) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		z := (^Zero_Indent_Writer)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			for rem := p; len(rem) > 0; {
+				if z.at_line_start {
+					i := 0
+					for i < len(rem) && rem[i] == ' ' { i += 1 }
+					rem = rem[i:]
+					if len(rem) == 0 { break }
+					z.at_line_start = false
 				}
-				if sort_keys && len(ch) > 1 {
-					keys := make([]string, len(ch), alloc)
-					defer {
-						for ks in keys { delete(ks, alloc) }
-						delete(keys)
-					}
-					for item, i in ch {
-						if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = item.key}, alloc); werr == nil {
-							keys[i] = string(txt)
-						}
-					}
-					for i := 1; i < len(ch); i += 1 {
-						j := i
-						for j > 0 && keys[j - 1] > keys[j] {
-							keys[j - 1], keys[j] = keys[j], keys[j - 1]
-							ch[j - 1], ch[j] = ch[j], ch[j - 1]
-							j -= 1
-						}
-					}
+				nl := bytes.index_byte(rem, '\n')
+				seg := rem[:nl + 1] if nl >= 0 else rem
+				for left := seg; len(left) > 0; {
+					wrote, err := io.write(z.dst, left)
+					if err != .None { return 0, err }
+					if wrote <= 0 { return 0, .Short_Write }
+					left = left[wrote:]
 				}
-			} else {
-				it, _, _ := tape.children(r, f.idx, alloc)
-				defer tape.destroy_children(&it)
-				for {
-					_, elem, p := tape.next_child(r, &it, .All)
-					if p != .Found { break }
-					append(&ch, Frame{idx = elem, key = tape.NO_NODE})
-				}
+				if nl >= 0 { z.at_line_start = true }
+				rem = rem[len(seg):]
 			}
-			if len(ch) == 0 {
-				write_str(dst_w, "{}" if is_obj else "[]") or_return
-			} else {
-				write_str(dst_w, "{\n" if is_obj else "[\n") or_return
-				append(&stack, Frame{close = '}' if is_obj else ']'})
-				#reverse for item, i in ch {
-					it2 := item
-					it2.sep = i > 0
-					append(&stack, it2)
-				}
-			}
-		case:
-			write_scalar(dst_w, doc, f.idx, ascii, alloc) or_return
+			return i64(len(p)), .None
 		}
+		return 0, .Empty
 	}
-	return nil
+	return {procedure = stream_proc, data = zw}
 }
 
 @(private = "file")
@@ -161,8 +70,13 @@ format_single_doc_to :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	to_e, _ := engine.entry_of_spec(to_sp)
 	need_xml_schema := e.family == .Xml && o.xml_arrays == .Schema && sc != nil
-	zero_ind := o.to_render == .None && !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json
-	if o.to_render != .None || need_xml_schema || zero_ind {
+	zw := Zero_Indent_Writer{dst = dst_w}
+	eff_w, eff_wopts := dst_w, wopts
+	if o.to_render == .None && !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json {
+		eff_w = zero_indent_writer(&zw)
+		eff_wopts.indent = 1
+	}
+	if o.to_render != .None || need_xml_schema {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
 		defer tape.destroy_document(&doc)
@@ -172,27 +86,58 @@ format_single_doc_to :: proc(
 			}
 		}
 		if o.to_render != .None {
-			if werr := write_doc_render_to(dst_w, &doc, o.to_render, o.sort_keys, o.compact, o.dsv_out.no_header, tape.ROOT, alloc); werr != nil {
+			if werr := write_doc_render_to(dst_w, &doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc); werr != nil {
 				return {}, werr
 			}
 			return {}, nil
 		}
-		if zero_ind {
-			if werr := write_json_zero_indent(dst_w, &doc, tape.ROOT, o.sort_keys, o.ascii, alloc); werr != nil {
-				return {}, werr
-			}
-			return {}, nil
-		}
-		wdr, werr := engine.write_to(dst_w, &doc, to_sp, wopts, alloc)
+		wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc)
 		if werr != nil { return wdr, werr }
 		return wdr, nil
 	}
-	return engine.format_to(dst_w, src, sp, to_sp, ro, wopts, alloc)
+	return engine.format_to(eff_w, src, sp, to_sp, ro, eff_wopts, alloc)
+}
+
+@(private = "file")
+write_dropped_facts_note :: proc(stderr_w: io.Writer, disp: string, dropped: tape.Facts) {
+	if stderr_w.procedure == nil || dropped == {} { return }
+	Group :: struct {
+		mask:  tape.Facts,
+		label: string,
+	}
+	groups := [?]Group{
+		{{.Comment, .Comment_Inline, .Comment_Foot}, "comments"},
+		{{.Tag, .Tag_Number}, "tags"},
+		{{.Anchor}, "anchors"},
+		{{.Alias}, "aliases"},
+		{{.Instruction, .Instruction_Foot}, "processing instructions"},
+		{{.Doctype}, "doctype"},
+		{{.Directive}, "directives"},
+		{{.Attribute}, "attributes"},
+		{{.Namespace}, "namespaces"},
+		{{.Style}, "styles"},
+		{{.Name}, "names"},
+		{{.Content}, "content"},
+		{{.Absent}, "missing fields"},
+	}
+	buf: [256]u8
+	sb := strings.builder_from_bytes(buf[:])
+	first := true
+	for g in groups {
+		if (dropped & g.mask) != {} {
+			if !first { strings.write_string(&sb, ", ") }
+			strings.write_string(&sb, g.label)
+			first = false
+		}
+	}
+	if first { return }
+	fmt.wprintf(stderr_w, "stury: note (%s): dropped %s\n", disp, strings.to_string(sb))
 }
 
 @(private = "file")
 fmt_docs_to_tabular :: proc(
 	docs: []tape.Document,
+	fr: engine.Framing,
 	o: ^Options,
 	to_sp: engine.Spec,
 	wopts: engine.Write_Options,
@@ -201,12 +146,25 @@ fmt_docs_to_tabular :: proc(
 	buf: bytes.Buffer
 	bytes.buffer_init_allocator(&buf, 0, 256, alloc)
 	defer bytes.buffer_destroy(&buf)
+	tw_opts := wopts
+	tw_opts.framing = .Lines
 	tw: engine.Dsv_Writer
-	if serr := engine.dsv_writer_start(&tw, to_sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
+	if serr := engine.dsv_writer_start(&tw, to_sp, tw_opts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
 		return nil, serr
 	}
 	for &d in docs {
+		unwrap_array := false
 		if len(d.nodes) > 0 && d.nodes[0].kind == .Array {
+			if fr == .Single {
+				unwrap_array = true
+			} else if len(docs) == 1 {
+				r := tape.Reader{doc = &d}
+				if first, p := tape.element(r, tape.ROOT, 0); p != .Found || d.nodes[first].kind == .Object || d.nodes[first].kind == .Array {
+					unwrap_array = true
+				}
+			}
+		}
+		if unwrap_array {
 			r := tape.Reader{doc = &d}
 			it, _, _ := tape.children(r, tape.ROOT, alloc)
 			defer tape.destroy_children(&it)
@@ -247,14 +205,13 @@ fmt_one_file :: proc(
 	alloc: runtime.Allocator,
 	skip_release := false,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
-	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place)
-	if !rok { return EXIT_OK, true, false }
-	defer if !skip_release { input_view_release(&v) }
-	src := v.data
-
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
+	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
+	defer if !skip_release { input_view_release(&v) }
+	src := v.data
 	ro := read_opts_of(o, sp, runner)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
@@ -320,9 +277,9 @@ fmt_one_file :: proc(
 			wtxt: []u8
 			werr: engine.Write_Error
 			if to_e.tabular {
-				wtxt, werr = fmt_docs_to_tabular(docs[:], o, to_sp, wopts, alloc)
+				wtxt, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
 			} else if len(docs) == 1 {
-				wtxt, werr = write_doc_render(&docs[0], o.to_render, o.sort_keys, o.compact, o.dsv_out.no_header, tape.ROOT, alloc)
+				wtxt, werr = write_doc_render(&docs[0], o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
 			} else {
 				ropts := engine.Render_Options{sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}
 				if o.to_render == .Table {
@@ -342,16 +299,10 @@ fmt_one_file :: proc(
 
 		// Stream directly to stdout when not `--check`/`--in-place`, so partial output flushes before a later parse error (`cli.tsv:2003, 2005`).
 		stream_direct := !o.check && !o.in_place
-		fb_out: [dynamic]u8
-		if !stream_direct {
-			ferr0: runtime.Allocator_Error
-			fb_out, ferr0 = make([dynamic]u8, 0, len(src), alloc)
-			if ferr0 != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME, false, false
-			}
-		}
-		defer if !stream_direct { delete(fb_out) }
+		fb_buf: bytes.Buffer
+		if !stream_direct { bytes.buffer_init_allocator(&fb_buf, 0, len(src), alloc) }
+		defer if !stream_direct { bytes.buffer_destroy(&fb_buf) }
+		dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&fb_buf)
 		dropped: tape.Facts
 		rec_emitted := 0
 		for rec, rinfo, err in rec_loop_next(&it) {
@@ -365,61 +316,40 @@ fmt_one_file :: proc(
 				fmt.wprintf(stderr_w, "stury: error: --to %s writes one document: the input gave a second text; --in-place writes each file as its own\n", o.to_name)
 				return EXIT_RUNTIME, false, false
 			}
-			if stream_direct {
-				if o.to_framing == .Seq || eff_fr == .Seq {
-					rs := [1]u8{0x1e}
-					if !out_stream_write(osink, rs[:]) { return EXIT_USAGE, false, true }
-				} else if to_e.family == .Yaml && rec_emitted > 0 && !bytes.has_prefix(bytes.trim_left_space(rec), transmute([]u8)string("---")) {
-					if !out_stream_write(osink, transmute([]u8)string("---\n")) { return EXIT_USAGE, false, true }
-				}
-				before_bytes := osink.total_written
-				dr, ferr := format_single_doc_to(out_stream_writer(osink), o, sc, rec, sp, to_sp, ro, wopts, alloc)
-				if ferr != nil {
-					fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo)
-					return fcode, false, fcode == EXIT_USAGE
-				}
-				dropped += dr
-				if !to_e.binary && (osink.total_written == before_bytes || osink.last_byte != '\n') {
-					nl := [1]u8{'\n'}
-					if !out_stream_write(osink, nl[:]) { return EXIT_USAGE, false, true }
-				}
-				if osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
-			} else {
-				if o.to_framing == .Seq || eff_fr == .Seq {
-					if _, aerr := append(&fb_out, 0x1e); aerr != nil {
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false
-					}
-				} else if to_e.family == .Yaml && rec_emitted > 0 && !bytes.has_prefix(bytes.trim_left_space(rec), transmute([]u8)string("---")) {
-					if _, aerr := append(&fb_out, "---\n"); aerr != nil {
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false
-					}
-				}
-				buf: bytes.Buffer
-				bytes.buffer_init_allocator(&buf, 0, len(rec) + 16, alloc)
-				dr, ferr := format_single_doc_to(bytes.buffer_to_stream(&buf), o, sc, rec, sp, to_sp, ro, wopts, alloc)
-				if ferr != nil {
-					bytes.buffer_destroy(&buf)
-					_ = report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo)
-					return EXIT_RUNTIME, false, false
-				}
-				dropped += dr
-				part := bytes.buffer_to_bytes(&buf)
-				_, a1 := append(&fb_out, ..part)
-				need_nl := !to_e.binary && (len(part) == 0 || part[len(part) - 1] != '\n')
-				bytes.buffer_destroy(&buf)
-				if a1 != nil {
+			prefix: []u8
+			if o.to_framing == .Seq || eff_fr == .Seq {
+				rs := [1]u8{0x1e}
+				if !write_all_to(dst_w, rs[:]) {
+					if stream_direct { return EXIT_USAGE, false, true }
 					fmt.wprintln(stderr_w, "stury: error: out of memory")
 					return EXIT_RUNTIME, false, false
 				}
-				if need_nl {
-					if _, a2 := append(&fb_out, '\n'); a2 != nil {
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false
-					}
+			} else if to_e.family == .Yaml && rec_emitted > 0 && !bytes.has_prefix(bytes.trim_left_space(rec), transmute([]u8)string("---")) {
+				prefix = transmute([]u8)string("---\n")
+			}
+			if len(prefix) > 0 && !write_all_to(dst_w, prefix) {
+				if stream_direct { return EXIT_USAGE, false, true }
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME, false, false
+			}
+			before_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&fb_buf))
+			dr, ferr := format_single_doc_to(dst_w, o, sc, rec, sp, to_sp, ro, wopts, alloc)
+			if ferr != nil {
+				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo)
+				return fcode if stream_direct else EXIT_RUNTIME, false, stream_direct && fcode == EXIT_USAGE
+			}
+			dropped += dr
+			after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&fb_buf))
+			last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&fb_buf)[bytes.buffer_length(&fb_buf) - 1] if bytes.buffer_length(&fb_buf) > 0 else 0)
+			if !to_e.binary && (after_bytes == before_bytes || last_b != '\n') {
+				nl := [1]u8{'\n'}
+				if !write_all_to(dst_w, nl[:]) {
+					if stream_direct { return EXIT_USAGE, false, true }
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return EXIT_RUNTIME, false, false
 				}
 			}
+			if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
 			rec_emitted += 1
 			docs_written^ += 1
 		}
@@ -427,9 +357,9 @@ fmt_one_file :: proc(
 			if stream_direct { _ = out_stream_flush(osink) }
 			return EXIT_RUNTIME, false, false
 		}
-		if o.diff_facts && dropped != {} { fmt.wprintf(stderr_w, "stury: note (%s): dropped %v\n", disp, dropped) }
+		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 		if stream_direct { return EXIT_OK, false, false }
-		ccode := commit_file_output(o, p, disp, src, fb_out[:], "is not formatted", osink, stderr_w, alloc)
+		ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), "is not formatted", osink, stderr_w, alloc)
 		return ccode, false, ccode == EXIT_USAGE && osink.failed
 	}
 
@@ -444,36 +374,27 @@ fmt_one_file :: proc(
 		return EXIT_RUNTIME, false, false
 	}
 
-	if !o.check && !o.in_place {
-		before_bytes := osink.total_written
-		dropped, ferr := format_single_doc_to(out_stream_writer(osink), o, sc, src, sp, to_sp, ro, wopts, alloc)
-		if ferr != nil {
-			fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc)
-			return fcode, false, fcode == EXIT_USAGE
-		}
-		if !to_e.binary && (osink.total_written == before_bytes || osink.last_byte != '\n') {
-			nl := [1]u8{'\n'}
-			if !out_stream_write(osink, nl[:]) { return EXIT_USAGE, false, true }
-		}
-		if osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
-		if o.diff_facts && dropped != {} { fmt.wprintf(stderr_w, "stury: note (%s): dropped %v\n", disp, dropped) }
-		docs_written^ += 1
-		return EXIT_OK, false, false
-	}
-
+	stream_direct := !o.check && !o.in_place
 	buf: bytes.Buffer
-	bytes.buffer_init_allocator(&buf, 0, len(src), alloc)
-	defer bytes.buffer_destroy(&buf)
-	dropped, ferr := format_single_doc_to(bytes.buffer_to_stream(&buf), o, sc, src, sp, to_sp, ro, wopts, alloc)
+	if !stream_direct { bytes.buffer_init_allocator(&buf, 0, len(src), alloc) }
+	defer if !stream_direct { bytes.buffer_destroy(&buf) }
+	dst_w := out_stream_writer(osink) if stream_direct else bytes.buffer_to_stream(&buf)
+	before_bytes := osink.total_written if stream_direct else u64(0)
+	dropped, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc)
 	if ferr != nil {
 		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc)
 		return fcode, false, fcode == EXIT_USAGE
 	}
-	if !to_e.binary && (bytes.buffer_length(&buf) == 0 || bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] != '\n') {
-		bytes.buffer_write_byte(&buf, '\n')
+	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
+	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] if bytes.buffer_length(&buf) > 0 else 0)
+	if !to_e.binary && (after_bytes == before_bytes || last_b != '\n') {
+		nl := [1]u8{'\n'}
+		if !write_all_to(dst_w, nl[:]) && stream_direct { return EXIT_USAGE, false, true }
 	}
-	if o.diff_facts && dropped != {} { fmt.wprintf(stderr_w, "stury: note (%s): dropped %v\n", disp, dropped) }
+	if stream_direct && osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
+	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 	docs_written^ += 1
+	if stream_direct { return EXIT_OK, false, false }
 	ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), "is not formatted", osink, stderr_w, alloc)
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
@@ -522,6 +443,33 @@ Edit_Span :: struct { lo, end: u64 }
 Edit_Part :: struct { span_idx: int, bytes: []u8 }
 
 @(private = "file")
+Edit_Eval_Ctx :: struct {
+	h:     query.Heap,
+	globs: []query.Value,
+	alloc: runtime.Allocator,
+}
+
+@(private = "file")
+edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker, disp: string, alloc: runtime.Allocator) -> bool {
+	query.heap_init(&ev.h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+	globs, gok := build_globals_from_shared(&ev.h, sh.main_prog, sh, alloc)
+	if !gok {
+		query.heap_destroy(&ev.h)
+		return false
+	}
+	ev.globs, ev.alloc = globs, alloc
+	worker.hook_ctx.file_path = disp
+	return true
+}
+
+@(private = "file")
+edit_eval_ctx_destroy :: proc(ev: ^Edit_Eval_Ctx) {
+	for g in ev.globs { query.release(&ev.h, g) }
+	delete(ev.globs, ev.alloc)
+	query.heap_destroy(&ev.h)
+}
+
+@(private = "file")
 edit_run_doc :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -553,81 +501,45 @@ edit_run_doc :: proc(
 		_ = print_tape_error(stderr_w, display, berr, src, sp, false, place_src, place_off)
 		return parts, false, false, EXIT_RUNTIME
 	}
-	h: query.Heap
-	query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-	defer query.heap_destroy(&h)
-	inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
+	ev: Edit_Eval_Ctx
+	if !edit_eval_ctx_init(&ev, o, sh, worker, display, alloc) {
+		tape.destroy_document(&doc)
+		return parts, false, false, EXIT_RUNTIME
+	}
+	defer edit_eval_ctx_destroy(&ev)
+	inp, ov, ost := query.overlay_from_doc(&ev.h, doc, doc_owned = true)
 	if ost != .Ok {
 		tape.destroy_document(&doc)
 		return parts, false, false, EXIT_RUNTIME
 	}
 	_ = query.retain(inp)
-	defer { query.release(&h, inp); h.write_fact, h.write_fact_data = nil, nil }
+	defer { query.release(&ev.h, inp); ev.h.write_fact, ev.h.write_fact_data = nil, nil }
 
-	globs, gok := build_globals_from_shared(&h, sh.main_prog, sh, alloc)
-	if !gok { return parts, false, false, EXIT_RUNTIME }
+	outs := make([dynamic]query.Value, alloc)
 	defer {
-		for g in globs { query.release(&h, g) }
-		delete(globs, alloc)
+		for v in outs { query.release(&ev.h, v) }
+		delete(outs)
 	}
-
-	worker.hook_ctx.file_path = display
-	jrun: jq.Run
-	jq.run_init(&jrun, sh.main_prog, &h, globs, &worker.hooks, steps = int(o.budget.steps))
-	defer jq.run_destroy(&jrun)
-
-	Outs :: struct { vals: [dynamic]query.Value, oom: bool }
-	outs := Outs{vals = make([dynamic]query.Value, alloc)}
-	defer {
-		for v in outs.vals { query.release(&h, v) }
-		delete(outs.vals)
-	}
-	end := jq.run_value(&jrun, inp, proc(d: rawptr, v: query.Value, h_ptr: ^query.Heap) -> bool {
-		os_ptr := (^Outs)(d)
-		if _, aerr := append(&os_ptr.vals, v); aerr != nil {
-			query.release(h_ptr, v)
-			os_ptr.oom = true
-			return false
-		}
-		return true
-	}, &outs)
-	if outs.oom {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return parts, false, false, EXIT_RUNTIME
-	}
-	if end == .Halted {
-		hs := jq.run_halt(&jrun)
-		if msg := format_halt_text(&h, hs, alloc); msg != "" {
-			_, _ = io.write_string(stderr_w, msg)
-			delete(msg, alloc)
-		}
-		return parts, false, true, hs.code
-	}
-	if end != .Done {
-		e := query.take_error(&h)
-		msg := jq.error_message(&h, &e, alloc)
-		query.destroy_error(&h, &e)
-		fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
-		delete(msg, alloc)
-		return parts, false, false, EXIT_RUNTIME
+	if hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, inp, display, stderr_w, &outs, alloc); hlt || ec != EXIT_OK {
+		return parts, false, hlt, ec
 	}
 	if single_doc {
-		if len(outs.vals) == 0 {
+		if len(outs) == 0 {
 			fmt.wprintf(stderr_w, "stury: edit (%s): filter produced no output\n", display)
 			return parts, false, false, EXIT_RUNTIME
 		}
-		if len(outs.vals) > 1 {
-			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", display, len(outs.vals))
+		if len(outs) > 1 {
+			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", display, len(outs))
 			return parts, false, false, EXIT_RUNTIME
 		}
 	}
 	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
-	for v, i in outs.vals {
+	for v, i in outs {
 		vt := query.type_of(v)
 		last_falsy = (vt == .Null || vt == .False)
 		if i == 0 {
 			yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
-			cres, cerr := engine.reconcile_edit(&h, ov, v, sp, eopts, alloc, yopts)
+			cres, cerr := engine.reconcile_edit(&ev.h, ov, v, sp, eopts, alloc, yopts)
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
 				msg := edit_error_text(cerr, alloc)
@@ -654,7 +566,7 @@ edit_run_doc :: proc(
 			}
 			wopts := make_write_opts(o, sp, 0 if (o.compact || (!single_doc && !o.indent_set)) else o.indent)
 			if !single_doc { wopts.framing = .None }
-			ok, emsg := write_value_as_format(&h, v, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+			ok, emsg := write_value_as_format(&ev.h, v, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
 			if !ok {
 				delete(buf)
 				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", display, emsg)
@@ -791,32 +703,24 @@ edit_raw_file :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 ) -> (edited: []u8, halted: bool, code: int) {
-	h: query.Heap
-	query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-	defer query.heap_destroy(&h)
-
-	globs, gok := build_globals_from_shared(&h, sh.main_prog, sh, alloc)
-	if !gok { return nil, false, EXIT_RUNTIME }
-	defer {
-		for g in globs { query.release(&h, g) }
-		delete(globs, alloc)
-	}
-	worker.hook_ctx.file_path = disp
+	ev: Edit_Eval_Ctx
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
+	defer edit_eval_ctx_destroy(&ev)
 
 	out := make([dynamic]u8, 0, len(src), alloc)
 	keep := false
 	defer if !keep { delete(out) }
 
 	if o.slurp {
-		sv, sst := query.text_value(&h, string(src))
+		sv, sst := query.text_value(&ev.h, string(src))
 		if sst != .Ok { return nil, false, EXIT_RUNTIME }
-		defer query.release(&h, sv)
+		defer query.release(&ev.h, sv)
 		vals := make([dynamic]query.Value, alloc)
 		defer {
-			for v in vals { query.release(&h, v) }
+			for v in vals { query.release(&ev.h, v) }
 			delete(vals)
 		}
-		hlt, ec := edit_run_jq_on_value(o, sh, &h, globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
+		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
 		if hlt || ec != EXIT_OK { return nil, hlt, ec }
 		if len(vals) != 1 {
 			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
@@ -843,20 +747,20 @@ edit_raw_file :: proc(
 		line_str := string(src[pos:text_end])
 		pos = (line_end + 1) if had_nl else len(src)
 
-		sv, sst := query.text_value(&h, line_str)
+		sv, sst := query.text_value(&ev.h, line_str)
 		if sst != .Ok { return nil, false, EXIT_RUNTIME }
 		vals := make([dynamic]query.Value, alloc)
-		hlt, ec := edit_run_jq_on_value(o, sh, &h, globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
-		query.release(&h, sv)
+		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc)
+		query.release(&ev.h, sv)
 		if hlt || ec != EXIT_OK {
-			for v in vals { query.release(&h, v) }
+			for v in vals { query.release(&ev.h, v) }
 			delete(vals)
 			return nil, hlt, ec
 		}
 		for v in vals {
 			vt := query.type_of(v)
 			if vt != .String {
-				for rem in vals { query.release(&h, rem) }
+				for rem in vals { query.release(&ev.h, rem) }
 				delete(vals)
 				fmt.wprintf(stderr_w, "stury: edit (%s): -R edit expects string output, got %s\n", disp, edit_val_type_name(vt))
 				return nil, false, EXIT_RUNTIME
@@ -869,7 +773,7 @@ edit_raw_file :: proc(
 				append(&out, '\n')
 			}
 		}
-		for v in vals { query.release(&h, v) }
+		for v in vals { query.release(&ev.h, v) }
 		delete(vals)
 	}
 	keep = true
@@ -894,72 +798,38 @@ edit_tabular_file :: proc(
 		_ = print_tape_error(stderr_w, disp, berr, src, sp)
 		return nil, false, EXIT_RUNTIME
 	}
-	h: query.Heap
-	query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-	defer query.heap_destroy(&h)
-	inp, ds := query.document_value(&h, doc, owned = true)
-	if ds != .Ok {
+	ev: Edit_Eval_Ctx
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) {
 		tape.destroy_document(&doc)
 		return nil, false, EXIT_RUNTIME
 	}
-	defer query.release(&h, inp)
+	defer edit_eval_ctx_destroy(&ev)
+	h := &ev.h
+	globs := ev.globs
+	inp, ov, ost := query.overlay_from_doc(h, doc, doc_owned = true)
+	if ost != .Ok {
+		tape.destroy_document(&doc)
+		return nil, false, EXIT_RUNTIME
+	}
+	defer { query.release(h, inp); h.write_fact, h.write_fact_data = nil, nil }
+	// Evaluate over the immutable base `.Node` view sharing `ov.base` so row reorders
+	// (e.g. `sort_by(.b)`) never alias live overlay handles during `reconcile_overlay`,
+	// while unchanged rows/cells keep provenance (`&d.doc == ov.base`) and fact writes still work.
+	ob := (^query.Overlay_Block)(inp.p)
+	doc_inp := query.retain(query.Value{p = ob.doc_block, n = u32(tape.ROOT), kind = .Node, held = true})
+	defer query.release(h, doc_inp)
 
-	globs, gok := build_globals_from_shared(&h, sh.main_prog, sh, alloc)
-	if !gok { return nil, false, EXIT_RUNTIME }
-	defer {
-		for g in globs { query.release(&h, g) }
-		delete(globs, alloc)
-	}
+	result_val := query.ABSENT
+	defer if result_val.kind != .Absent { query.release(h, result_val) }
 
-	// Capture original header columns (when header is present) so `[.b, .a]` or empty outputs preserve them.
-	orig_header := make([dynamic]string, alloc)
-	defer {
-		for col in orig_header { delete(col, alloc) }
-		delete(orig_header)
-	}
-	in_rows := make([dynamic]query.Value, alloc)
-	defer {
-		for r in in_rows { query.release(&h, r) }
-		delete(in_rows)
-	}
-	if query.type_of(inp) == .Array {
-		if c, cs := query.cursor_open(&h, inp); cs == .Ok {
-			for {
-				ck, rv, more, ns := query.cursor_next(&h, &c)
-				if ns != .Ok || !more { break }
-				query.release(&h, ck)
-				append(&in_rows, rv)
-			}
-			query.cursor_close(&c)
-		}
-	}
-	if !o.dsv_in.no_header && len(in_rows) > 0 && query.type_of(in_rows[0]) == .Object {
-		if c, cs := query.cursor_open(&h, in_rows[0]); cs == .Ok {
-			for {
-				ck, cv, more, ns := query.cursor_next(&h, &c)
-				if ns != .Ok || !more { break }
-				append(&orig_header, strings.clone(query.text_of(ck), alloc))
-				query.release(&h, ck)
-				query.release(&h, cv)
-			}
-			query.cursor_close(&c)
-		}
-	}
-
-	out_rows := make([dynamic]query.Value, alloc)
-	defer {
-		for r in out_rows { query.release(&h, r) }
-		delete(out_rows)
-	}
-
-	worker.hook_ctx.file_path = disp
 	if o.slurp {
 		vals := make([dynamic]query.Value, alloc)
 		defer {
-			for v in vals { query.release(&h, v) }
+			for v in vals { query.release(h, v) }
 			delete(vals)
 		}
-		hlt, ec := edit_run_jq_on_value(o, sh, &h, globs, &worker.hooks, inp, disp, stderr_w, &vals, alloc)
+		_ = query.retain(doc_inp)
+		hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &worker.hooks, doc_inp, disp, stderr_w, &vals, alloc)
 		if hlt || ec != EXIT_OK { return nil, hlt, ec }
 		if len(vals) != 1 {
 			fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
@@ -972,16 +842,32 @@ edit_tabular_file :: proc(
 			return nil, false, EXIT_RUNTIME
 		}
 		any_out^, last_falsy^ = true, false
-		if c, cs := query.cursor_open(&h, v); cs == .Ok {
-			for {
-				ck, rv, more, ns := query.cursor_next(&h, &c)
-				if ns != .Ok || !more { break }
-				query.release(&h, ck)
-				append(&out_rows, rv)
-			}
-			query.cursor_close(&c)
-		}
+		result_val = query.retain(v)
 	} else {
+		in_rows := make([dynamic]query.Value, alloc)
+		defer {
+			for r in in_rows { query.release(h, r) }
+			delete(in_rows)
+		}
+		if query.type_of(doc_inp) == .Array {
+			if c, cs := query.cursor_open(h, doc_inp); cs == .Ok {
+				for {
+					ck, rv, more, ns := query.cursor_next(h, &c)
+					if ns != .Ok || !more { break }
+					query.release(h, ck)
+					append(&in_rows, rv)
+				}
+				query.cursor_close(&c)
+			}
+		}
+
+		out_rows, ast := query.make_array(h, len(in_rows))
+		if ast != .Ok {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false, EXIT_RUNTIME
+		}
+		result_val = out_rows
+
 		Row_Cursor :: struct {
 			rows: []query.Value,
 			idx:  int,
@@ -1006,119 +892,41 @@ edit_tabular_file :: proc(
 			return i64(c.idx + 1)
 		}
 		for rc.idx < len(in_rows) {
-			rv := in_rows[rc.idx]
+			rv := query.retain(in_rows[rc.idx])
 			rc.idx += 1
 			vals := make([dynamic]query.Value, alloc)
-			hlt, ec := edit_run_jq_on_value(o, sh, &h, globs, &row_hooks, rv, disp, stderr_w, &vals, alloc)
+			hlt, ec := edit_run_jq_on_value(o, sh, h, globs, &row_hooks, rv, disp, stderr_w, &vals, alloc)
 			if hlt || ec != EXIT_OK {
-				for v in vals { query.release(&h, v) }
+				for v in vals { query.release(h, v) }
 				delete(vals)
 				return nil, hlt, ec
 			}
-			for v in vals {
+			for v, vi in vals {
 				vt := query.type_of(v)
 				any_out^, last_falsy^ = true, (vt == .Null || vt == .False)
-				append(&out_rows, v)
+				if query.append_owned(h, &result_val, v) != .Ok {
+					for rem in vals[vi + 1:] { query.release(h, rem) }
+					delete(vals)
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return nil, false, EXIT_RUNTIME
+				}
 			}
 			delete(vals)
 		}
 	}
 
-	crlf := bytes.contains(src, transmute([]u8)string("\r\n"))
-	dopts := tape.Dsv_Options{
-		delimiter = o.dsv_in.delimiter,
-		no_header = o.dsv_in.no_header,
-		crlf      = crlf,
-		infer     = o.infer,
-		comment   = o.dsv_in.comment,
-	}
-	wopts := engine.Write_Options{
-		framing     = .Lines,
-		sort_keys   = o.sort_keys,
-		grow_header = true,
-		format      = dopts,
-	}
-	buf: bytes.Buffer
-	bytes.buffer_init_allocator(&buf, 0, len(src) + 32, alloc)
-	defer bytes.buffer_destroy(&buf)
-
-	if len(out_rows) == 0 {
-		if !o.dsv_in.no_header && len(orig_header) > 0 {
-			wopts.header = orig_header[:]
-			wopts.grow_header = false
-			tw: engine.Dsv_Writer
-			if serr := engine.dsv_writer_start(&tw, sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr == nil {
-				_, _ = engine.dsv_writer_end(&tw)
-			}
-		}
-	} else {
-		emit_array_header := !o.dsv_in.no_header && len(orig_header) > 0 && query.type_of(out_rows[0]) == .Array
-		if emit_array_header {
-			dopts.no_header = true
-			wopts.format = dopts
-			wopts.grow_header = false
-		}
-		tw: engine.Dsv_Writer
-		if serr := engine.dsv_writer_start(&tw, sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
-			msg := write_error_string(serr, alloc)
-			fmt.wprintf(stderr_w, "stury: error: %s: %s\n", disp, msg)
-			delete(msg, alloc)
-			return nil, false, EXIT_RUNTIME
-		}
-		if emit_array_header {
-			hdr_ok := engine.dsv_writer_token(&tw, .Array, "") == nil
-			for col in orig_header {
-				if !hdr_ok { break }
-				hdr_ok = engine.dsv_writer_token(&tw, .String, col) == nil
-			}
-			if hdr_ok { hdr_ok = engine.dsv_writer_token(&tw, .Close, "") == nil }
-			if !hdr_ok {
-				engine.dsv_writer_drop(&tw)
-				fmt.wprintf(stderr_w, "stury: error: %s: cannot write table header\n", disp)
-				return nil, false, EXIT_RUNTIME
-			}
-		}
-		for row in out_rows {
-			if ok, werr := write_table_row(&h, row, &tw); !ok {
-				engine.dsv_writer_drop(&tw)
-				msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
-				fmt.wprintf(stderr_w, "stury: error: %s: %s\n", disp, msg)
-				delete(msg, alloc)
-				return nil, false, EXIT_RUNTIME
-			}
-		}
-		if _, eerr := engine.dsv_writer_end(&tw); eerr != nil {
-			msg := write_error_string(eerr, alloc)
-			fmt.wprintf(stderr_w, "stury: error: %s: %s\n", disp, msg)
-			delete(msg, alloc)
-			return nil, false, EXIT_RUNTIME
-		}
-	}
-	res_bytes := bytes.buffer_to_bytes(&buf)
-	// For CSV/TSV with UTF-8 BOM in first header cell: CSV quotes the cell; TSV cannot hold leading BOM cleanly.
-	if has_utf8_bom(res_bytes) {
-		if sp == engine.spec_of_id(.Tsv) {
-			fmt.wprintf(stderr_w, "stury: error: %s: TSV cannot encode a UTF-8 BOM at the start of the first field\n", disp)
-			return nil, false, EXIT_RUNTIME
-		}
-		// Quote the first CSV header field so a BOM at byte 0 is data, not a file BOM.
-		delim_b := o.dsv_in.delimiter if o.dsv_in.delimiter != 0 else u8(',')
-		first_end := len(res_bytes)
-		for i := 0; i < len(res_bytes); i += 1 {
-			if res_bytes[i] == delim_b || res_bytes[i] == '\n' || res_bytes[i] == '\r' {
-				first_end = i
-				break
-			}
-		}
-		quoted := make([dynamic]u8, 0, len(res_bytes) + 2, alloc)
-		append(&quoted, '"')
-		append(&quoted, ..res_bytes[:first_end])
-		append(&quoted, '"')
-		append(&quoted, ..res_bytes[first_end:])
-		return quoted[:], false, EXIT_OK
-	}
-	cloned, cerr := slice.clone(res_bytes, alloc)
+	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	cres, cerr := engine.reconcile_edit(h, ov, result_val, sp, eopts, alloc)
 	if cerr != nil {
+		engine.destroy_commit_result(&cres)
+		msg := edit_error_text(cerr, alloc)
+		fmt.wprintf(stderr_w, "stury: edit refused (%s): %s\n", disp, msg)
+		delete(msg, alloc)
+		return nil, false, EXIT_RUNTIME
+	}
+	cloned, cl_err := slice.clone(cres.bytes, alloc)
+	engine.destroy_commit_result(&cres)
+	if cl_err != nil {
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return nil, false, EXIT_RUNTIME
 	}
@@ -1139,13 +947,14 @@ edit_slurp_records :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 ) -> (edited: []u8, halted: bool, code: int) {
-	h: query.Heap
-	query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-	defer query.heap_destroy(&h)
+	ev: Edit_Eval_Ctx
+	if !edit_eval_ctx_init(&ev, o, sh, worker, disp, alloc) { return nil, false, EXIT_RUNTIME }
+	defer edit_eval_ctx_destroy(&ev)
+	h := &ev.h
 
-	arr, ast := query.make_array(&h, 8)
+	arr, ast := query.make_array(h, 8)
 	if ast != .Ok { return nil, false, EXIT_RUNTIME }
-	defer query.release(&h, arr)
+	defer query.release(h, arr)
 
 	e, _ := engine.entry_of_spec(sp)
 	eff_fr := fr
@@ -1159,38 +968,30 @@ edit_slurp_records :: proc(
 		for rec, rinfo, err in rec_loop_next(&it) {
 			if err != nil { _ = print_tape_error(stderr_w, disp, err, src, sp); return nil, false, EXIT_RUNTIME }
 			rec_copy := slice.clone(rec, alloc)
-			dv, berr, bok := build_doc_val(&h, rec_copy, sp, ro, alloc, owns_src = true)
+			dv, berr, bok := build_doc_val(h, rec_copy, sp, ro, alloc, owns_src = true)
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
 				if berr != nil { _ = print_tape_error(stderr_w, disp, berr, rec, sp, false, src, rinfo.lo) }
 				return nil, false, EXIT_RUNTIME
 			}
-			_ = query.append_owned(&h, &arr, dv)
+			_ = query.append_owned(h, &arr, dv)
 		}
 		if it.tail_err != nil { return nil, false, EXIT_RUNTIME }
 	} else {
-		dv, berr, bok := build_doc_val(&h, src, sp, ro, alloc)
+		dv, berr, bok := build_doc_val(h, src, sp, ro, alloc)
 		if berr != nil || !bok {
 			if berr != nil { _ = print_tape_error(stderr_w, disp, berr, src, sp) }
 			return nil, false, EXIT_RUNTIME
 		}
-		_ = query.append_owned(&h, &arr, dv)
+		_ = query.append_owned(h, &arr, dv)
 	}
-
-	globs, gok := build_globals_from_shared(&h, sh.main_prog, sh, alloc)
-	if !gok { return nil, false, EXIT_RUNTIME }
-	defer {
-		for g in globs { query.release(&h, g) }
-		delete(globs, alloc)
-	}
-	worker.hook_ctx.file_path = disp
 
 	vals := make([dynamic]query.Value, alloc)
 	defer {
-		for v in vals { query.release(&h, v) }
+		for v in vals { query.release(h, v) }
 		delete(vals)
 	}
-	hlt, ec := edit_run_jq_on_value(o, sh, &h, globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc)
+	hlt, ec := edit_run_jq_on_value(o, sh, h, ev.globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc)
 	if hlt || ec != EXIT_OK { return nil, hlt, ec }
 	if len(vals) != 1 {
 		fmt.wprintf(stderr_w, "stury: edit (%s): filter must emit 1 output, got %d\n", disp, len(vals))
@@ -1211,17 +1012,17 @@ edit_slurp_records :: proc(
 	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
 	wopts.framing = .None
 	idx := 0
-	if c, cs := query.cursor_open(&h, v); cs == .Ok {
+	if c, cs := query.cursor_open(h, v); cs == .Ok {
 		defer query.cursor_close(&c)
 		for {
-			ck, elem, more, ns := query.cursor_next(&h, &c)
+			ck, elem, more, ns := query.cursor_next(h, &c)
 			if ns != .Ok || !more { break }
-			query.release(&h, ck)
+			query.release(h, ck)
 			if fr == .Seq { append(&out, 0x1e) }
 			if e.family == .Yaml && idx > 0 { append(&out, "---\n") }
 			buf := make([dynamic]u8, 0, 128, alloc)
-			ok, emsg := write_value_as_format(&h, elem, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
-			query.release(&h, elem)
+			ok, emsg := write_value_as_format(h, elem, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+			query.release(h, elem)
 			if !ok {
 				delete(buf)
 				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, emsg)
@@ -1254,30 +1055,29 @@ edit_one_file :: proc(
 	alloc: runtime.Allocator,
 	skip_release := false,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
-	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place)
-	if !rok { return EXIT_OK, true, false, false }
-	defer if !skip_release { input_view_release(&v) }
-	src := v.data
-
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
+	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
+	defer if !skip_release { input_view_release(&v) }
+	src := v.data
 	ro := read_opts_of(o, sp, runner)
 	edited: []u8
 	defer if !skip_release { delete(edited, alloc) }
 
-	if o.raw_input {
-		ed, hlt, ec := edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc)
-		if hlt { return ec, false, true, false }
-		if ec != EXIT_OK { return ec, false, false, false }
-		edited = ed
-	} else if e.tabular {
-		ed, hlt, ec := edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc)
-		if hlt { return ec, false, true, false }
-		if ec != EXIT_OK { return ec, false, false, false }
-		edited = ed
-	} else if o.slurp {
-		ed, hlt, ec := edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc)
+	need_single_doc := false
+	if o.raw_input || e.tabular || o.slurp {
+		ed: []u8
+		hlt: bool
+		ec: int
+		if o.raw_input {
+			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc)
+		} else if e.tabular {
+			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc)
+		} else {
+			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc)
+		}
 		if hlt { return ec, false, true, false }
 		if ec != EXIT_OK { return ec, false, false, false }
 		edited = ed
@@ -1385,14 +1185,7 @@ edit_one_file :: proc(
 		rec_loop_close(&it)
 		if tail_err != nil { return EXIT_RUNTIME, false, false, false }
 		if len(recs) <= 1 {
-			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc)
-			defer delete(parts)
-			if hlt { return ec, false, true, false }
-			if ec != EXIT_OK || len(parts) == 0 {
-				return ec if ec != EXIT_OK else EXIT_RUNTIME, false, false, false
-			}
-			any_out^, last_falsy^ = true, lf
-			edited = parts[0]
+			need_single_doc = true
 		} else {
 			out := make([dynamic]u8, 0, len(src), alloc)
 			keep := false
@@ -1420,6 +1213,9 @@ edit_one_file :: proc(
 			edited = out[:]
 		}
 	} else {
+		need_single_doc = true
+	}
+	if need_single_doc {
 		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc)
 		defer delete(parts)
 		if hlt { return ec, false, true, false }
@@ -1448,13 +1244,329 @@ edit_one_file :: proc(
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 
+@(private = "file")
+serialize_patched_value :: proc(
+	o: ^Options,
+	h: ^query.Heap,
+	val: query.Value,
+	to_sp: engine.Spec,
+	disp: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (out: []u8, ok: bool) {
+	if o.to_render != .None {
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, alloc)
+		defer bytes.buffer_destroy(&buf)
+		rtw: Render_Table_Writer
+		if !render_table_writer_start(&rtw, o.to_render, o, bytes.buffer_to_stream(&buf), alloc) {
+			fmt.wprintf(stderr_w, "stury: edit (%s): cannot render output\n", disp)
+			return nil, false
+		}
+		if !render_table_writer_value(&rtw, h, val) {
+			render_table_writer_drop(&rtw)
+			fmt.wprintf(stderr_w, "stury: edit (%s): cannot render patched value\n", disp)
+			return nil, false
+		}
+		if rerr := render_table_writer_end(&rtw); rerr != nil {
+			msg := write_error_string(rerr, alloc)
+			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		cloned, cerr := slice.clone(bytes.buffer_to_bytes(&buf), alloc)
+		if cerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false
+		}
+		return cloned, true
+	}
+
+	to_e, _ := engine.entry_of_spec(to_sp)
+	wopts := make_write_opts(o, to_sp, 0 if o.compact else o.indent)
+	if to_e.tabular {
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, alloc)
+		defer bytes.buffer_destroy(&buf)
+		tw: engine.Dsv_Writer
+		if serr := engine.dsv_writer_start(&tw, to_sp, wopts, bytes.buffer_to_stream(&buf), alloc); serr != nil {
+			msg := write_error_string(serr, alloc)
+			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		if query.type_of(val) == .Array {
+			if c, cs := query.cursor_open(h, val); cs == .Ok {
+				defer query.cursor_close(&c)
+				for {
+					ck, rv, more, ns := query.cursor_next(h, &c)
+					if ns != .Ok || !more { break }
+					query.release(h, ck)
+					wok, werr := write_table_row(h, rv, &tw)
+					query.release(h, rv)
+					if !wok {
+						engine.dsv_writer_drop(&tw)
+						msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
+						fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+						delete(msg, alloc)
+						return nil, false
+					}
+				}
+			}
+		} else if wok, werr := write_table_row(h, val, &tw); !wok {
+			engine.dsv_writer_drop(&tw)
+			msg := write_error_string(werr if werr != nil else engine.Write_Refused{why = .No_Spelling}, alloc)
+			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		if _, eerr := engine.dsv_writer_end(&tw); eerr != nil {
+			msg := write_error_string(eerr, alloc)
+			fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+			delete(msg, alloc)
+			return nil, false
+		}
+		cloned, cerr := slice.clone(bytes.buffer_to_bytes(&buf), alloc)
+		if cerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return nil, false
+		}
+		return cloned, true
+	}
+
+	buf, berr := make([dynamic]u8, 0, 256, alloc)
+	if berr != nil {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return nil, false
+	}
+	wok, emsg := write_value_as_format(h, val, to_sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+	if !wok {
+		delete(buf)
+		fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, emsg)
+		delete(emsg, alloc)
+		return nil, false
+	}
+	if !to_e.binary && (len(buf) == 0 || buf[len(buf) - 1] != '\n') {
+		append(&buf, '\n')
+	}
+	return buf[:], true
+}
+
+@(private = "file")
+run_edit_patch :: proc(
+	o: ^Options,
+	stdin_override: Maybe([]u8),
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc: runtime.Allocator,
+	fast_exit: bool,
+) -> int {
+	patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
+	is_merge := o.merge_patch_file != ""
+	fb := [1]string{"-"}
+	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	if patch_path == "-" {
+		for p in paths {
+			if p == "-" {
+				fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
+				return EXIT_USAGE
+			}
+		}
+	}
+
+	patch_sp := engine.spec_of_id(.Json)
+	if pe, _, pok := engine.format_of_path(patch_path); pok { patch_sp = pe.spec }
+	pe, _ := engine.entry_of_spec(patch_sp)
+	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = pe.binary)
+	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
+	defer if !fast_exit { input_view_release(&pv) }
+
+	patch_disp := "<stdin>" if patch_path == "-" else patch_path
+	patch_doc, pberr := engine.build(pv.data, patch_sp, {budget = o.budget, dups = o.dups}, alloc)
+	if pberr != nil {
+		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp)
+		return EXIT_RUNTIME
+	}
+	defer if !fast_exit { tape.destroy_document(&patch_doc) }
+
+	has_open_err, any_out, last_falsy := false, false, false
+	worst := EXIT_OK
+	multi_files := len(paths) > 1
+	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+
+	for p, pidx in paths {
+		disp := "<stdin>" if p == "-" else p
+		sp, fr := detect_file_spec(o, p)
+		e, _ := engine.entry_of_spec(sp)
+		ro := read_opts_of(o, sp, runner)
+		skip_rel := fast_exit && pidx == len(paths) - 1
+
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+		if !rok {
+			if v.data_err {
+				worst = max(worst, EXIT_RUNTIME)
+			} else {
+				has_open_err = true
+			}
+			continue
+		}
+		defer if !skip_rel { input_view_release(&v) }
+		src := v.data
+
+		doc, berr := engine.build(src, sp, ro, alloc)
+		if berr != nil {
+			_ = print_tape_error(stderr_w, disp, berr, src, sp)
+			worst = max(worst, EXIT_RUNTIME)
+			continue
+		}
+
+		h: query.Heap
+		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+		defer query.heap_destroy(&h)
+
+		patch_val, pv_st := query.document_value(&h, patch_doc, owned = false)
+		if pv_st != .Ok {
+			tape.destroy_document(&doc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		defer query.release(&h, patch_val)
+
+		same_fmt := !o.has_to || (o.to_render == .None && o.to_spec == sp)
+		edited: []u8
+		defer if !skip_rel { delete(edited, alloc) }
+
+		if same_fmt {
+			inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
+			if ost != .Ok {
+				tape.destroy_document(&doc)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			defer { query.release(&h, inp); h.write_fact, h.write_fact_data = nil, nil }
+			ob := (^query.Overlay_Block)(inp.p)
+			doc_inp := query.retain(query.Value{p = ob.doc_block, n = u32(tape.ROOT), kind = .Node, held = true})
+			defer query.release(&h, doc_inp)
+
+			patched: query.Value
+			pst: query.Status
+			if is_merge {
+				patched, pst = query.apply_merge_patch(&h, doc_inp, patch_val)
+			} else {
+				patched, pst = query.apply_patch(&h, doc_inp, patch_val)
+			}
+			if pst != .Ok {
+				err := query.take_error(&h)
+				msg := err.detail if err.detail != "" else "patch failed"
+				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+				query.destroy_error(&h, &err)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			defer query.release(&h, patched)
+			pt := query.type_of(patched)
+			any_out, last_falsy = true, (pt == .Null || pt == .False)
+
+			cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, eopts, alloc, yopts)
+			if cerr != nil {
+				engine.destroy_commit_result(&cres)
+				msg := edit_error_text(cerr, alloc)
+				fmt.wprintf(stderr_w, "stury: edit refused (%s): %s\n", disp, msg)
+				delete(msg, alloc)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			cloned, cl_err := slice.clone(cres.bytes, alloc)
+			engine.destroy_commit_result(&cres)
+			if cl_err != nil {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			edited = cloned
+		} else {
+			inp, ist := query.document_value(&h, doc, owned = true)
+			if ist != .Ok {
+				tape.destroy_document(&doc)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			defer query.release(&h, inp)
+
+			patched: query.Value
+			pst: query.Status
+			if is_merge {
+				patched, pst = query.apply_merge_patch(&h, inp, patch_val)
+			} else {
+				patched, pst = query.apply_patch(&h, inp, patch_val)
+			}
+			if pst != .Ok {
+				err := query.take_error(&h)
+				msg := err.detail if err.detail != "" else "patch failed"
+				fmt.wprintf(stderr_w, "stury: edit (%s): %s\n", disp, msg)
+				query.destroy_error(&h, &err)
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			defer query.release(&h, patched)
+			pt := query.type_of(patched)
+			any_out, last_falsy = true, (pt == .Null || pt == .False)
+
+			ser, sok := serialize_patched_value(o, &h, patched, o.to_spec, disp, stderr_w, alloc)
+			if !sok {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			edited = ser
+		}
+
+		if o.diff_preview && o.to_render == .None {
+			out_sp := sp if same_fmt else o.to_spec
+			out_fr := fr if same_fmt else o.to_framing
+			da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc)
+			defer if ok_da { diff_doc_destroy(&da) }
+			db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, read_opts_of(o, out_sp, runner), stderr_w, alloc)
+			defer if ok_db { diff_doc_destroy(&db) }
+			if ok_da && ok_db {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {max_depth = int(o.budget.depth)}, alloc); derr == nil {
+					defer engine.destroy_diff_result(&dr)
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+						return report_stdout_error(stderr_w, osink.io_err)
+					}
+				}
+			}
+		}
+
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc)
+		if out_code == EXIT_USAGE && osink.failed {
+			return report_stdout_error(stderr_w, osink.io_err)
+		}
+		worst = max(worst, out_code)
+	}
+
+	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if has_open_err { return EXIT_USAGE }
+	if worst == EXIT_OK && o.exit_status {
+		if !any_out { return EXIT_NO_OUTPUT }
+		if last_falsy { return EXIT_FALSY }
+	}
+	return worst
+}
+
 run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
-	if !preflight_in_place(o, false, stderr_w, alloc) { return EXIT_USAGE }
+	has_patch := o.patch_file != "" || o.merge_patch_file != ""
+	if !preflight_in_place(o, has_patch, stderr_w, alloc) { return EXIT_USAGE }
+	fast_exit := rctx_fast_exit(rctx)
+	if has_patch {
+		osink: Out_Stream
+		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+		return run_edit_patch(o, stdin_override, &osink, stderr_w, runner, alloc, fast_exit)
+	}
 	if o.filter == nil && !o.from_file {
 		fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
 		return EXIT_USAGE
 	}
-	fast_exit := rctx_fast_exit(rctx)
 	prog, cok, ccode := compile_jq_cmd(o, stderr_w, alloc)
 	if !cok { return ccode }
 	defer if !fast_exit { jq.destroy_program(prog) }

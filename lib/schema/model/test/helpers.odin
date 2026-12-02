@@ -145,13 +145,28 @@ Token_Spec :: struct {
 	tag_number: string,
 }
 
+@(private = "file")
+push_attribute :: proc(tt: ^write.Token_Tape, name, value: string) -> write.Error {
+	lo := u64(len(tt.texts))
+	for part in ([4]string{name, `="`, value, `"`}) {
+		append(&tt.texts, part) or_return
+	}
+	f, ok := tape.attribute_fact(tape.Node_Index(len(tt.nodes)), lo, u32(len(name)), u64(len(tt.texts)))
+	if !ok {
+		return tape.Bad_Option{"fact"}
+	}
+	append(&tt.facts, f) or_return
+	tt.present += {.Attribute}
+	return nil
+}
+
 // The document of `specs`, whose attributes and tag number go on the token they are listed with.
 token_doc :: proc(t: ^testing.T, specs: []Token_Spec, loc := #caller_location) -> tape.Document {
 	tt: write.Token_Tape
 	testing.expect_value(t, write.token_tape_start(&tt, false, tape.DEFAULT_DEPTH, context.allocator), nil, loc = loc)
 	for s in specs {
 		for a in s.attributes {
-			testing.expect_value(t, write.token_tape_attribute(&tt, a[0], a[1]), nil, loc = loc)
+			testing.expect_value(t, push_attribute(&tt, a[0], a[1]), nil, loc = loc)
 		}
 		if s.tag_number != "" {
 			testing.expect_value(t, write.token_tape_fact(&tt, .Tag_Number, s.tag_number), nil, loc = loc)

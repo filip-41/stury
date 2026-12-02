@@ -228,12 +228,26 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 	testing.expect_value(t, e3.code, capi.Err_Code.Ok)
 	testing.expect(t, valid)
 
-	// Invalid against schema -> `.Schema_Invalid`.
+	// Invalid against schema -> `.Schema_Invalid` with instance path + keyword + detail.
 	bad_p, bad_n := c_slice(`{"name":"ada","age":-5}`)
 	e4 := capi.stury_schema_check(a, sc, bad_p, bad_n, u32(engine.Format_Id.Json), nil, &valid)
 	testing.expect_value(t, e4.code, capi.Err_Code.Schema_Invalid)
 	testing.expect(t, !valid)
 	testing.expect(t, e4.message != nil)
+	if e4.message != nil {
+		msg4 := string(e4.message)
+		testing.expectf(t, strings.contains(msg4, "/age") && strings.contains(msg4, "minimum") && strings.contains(msg4, "at least 0"), "got %q", msg4)
+	}
+
+	// Missing required property includes root path + `required` keyword + property name detail.
+	miss_p, miss_n := c_slice(`{"name":"ada"}`)
+	e4m := capi.stury_schema_check(a, sc, miss_p, miss_n, u32(engine.Format_Id.Json), nil, &valid)
+	testing.expect_value(t, e4m.code, capi.Err_Code.Schema_Invalid)
+	testing.expect(t, !valid && e4m.message != nil)
+	if e4m.message != nil {
+		msg4m := string(e4m.message)
+		testing.expectf(t, strings.contains(msg4m, "/") && strings.contains(msg4m, "required") && strings.contains(msg4m, "age"), "got %q", msg4m)
+	}
 
 	// Malformed schema fails cleanly without leaks.
 	bad_sc: ^schema_pkg.Compiled
@@ -290,6 +304,19 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 	p5, n5 := c_slice("/drop")
 	testing.expect_value(t, capi.stury_overlay_del_path(a, ov, p5, n5).code, capi.Err_Code.Ok)
 
+	// RFC 6901 `-` array append segment (repeated appends + nested object creation).
+	p_app, n_app := c_slice("/items/-")
+	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, p_app, n_app, 40).code, capi.Err_Code.Ok)
+	v_app, vn_app := c_slice("tail")
+	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p_app, n_app, v_app, vn_app).code, capi.Err_Code.Ok)
+	p_nested, n_nested := c_slice("/items/-/tag")
+	v_nested, vn_nested := c_slice("ok")
+	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p_nested, n_nested, v_nested, vn_nested).code, capi.Err_Code.Ok)
+
+	// RFC 6901 `-` on an object is a literal member key `"-"`.
+	p_dash_key, n_dash_key := c_slice("/user/-")
+	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, p_dash_key, n_dash_key, 7).code, capi.Err_Code.Ok)
+
 	out_p: [^]u8
 	out_n: c.size_t
 	dropped: u32
@@ -302,6 +329,30 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(res_str, "[1,2]"))
 	testing.expect(t, strings.contains(res_str, `"escaped"`))
 	testing.expect(t, !strings.contains(res_str, `"drop"`))
+	testing.expect(t, strings.contains(res_str, "40"))
+	testing.expect(t, strings.contains(res_str, `"tail"`))
+	testing.expect(t, strings.contains(res_str, `"tag"`))
+	testing.expect(t, strings.contains(res_str, `"-"`))
+
+	// Wrong container kind & invalid `-` targets return `.Edit_Refused` with accurate messages.
+	p_arr_key, n_arr_key := c_slice("/items/foo")
+	e_arr_key := capi.stury_overlay_set_int(a, ov, p_arr_key, n_arr_key, 1)
+	testing.expect_value(t, e_arr_key.code, capi.Err_Code.Edit_Refused)
+	testing.expect(t, e_arr_key.message != nil && strings.contains(string(e_arr_key.message), "array"))
+
+	e_del_dash := capi.stury_overlay_del_path(a, ov, p_app, n_app)
+	testing.expect_value(t, e_del_dash.code, capi.Err_Code.Edit_Refused)
+	testing.expect(t, e_del_dash.message != nil && strings.contains(string(e_del_dash.message), "'-'"))
+
+	p_scalar_dash, n_scalar_dash := c_slice("/user/count/-")
+	e_scalar_dash := capi.stury_overlay_set_int(a, ov, p_scalar_dash, n_scalar_dash, 1)
+	testing.expect_value(t, e_scalar_dash.code, capi.Err_Code.Edit_Refused)
+	testing.expect(t, e_scalar_dash.message != nil && strings.contains(string(e_scalar_dash.message), "non-array"))
+
+	p_scalar_child, n_scalar_child := c_slice("/user/count/x")
+	e_scalar_child := capi.stury_overlay_set_int(a, ov, p_scalar_child, n_scalar_child, 1)
+	testing.expect_value(t, e_scalar_child.code, capi.Err_Code.Edit_Refused)
+	testing.expect(t, e_scalar_child.message != nil && strings.contains(string(e_scalar_child.message), "non-container"))
 
 	// Invalid JSON Pointer (missing leading '/') returns `.Invalid_Arg`.
 	bad_p, bad_n := c_slice("user/name")
@@ -535,7 +586,20 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp_all_p, jp_all_n, &jp_prog).code, capi.Err_Code.Ok)
 	defer capi.stury_jsonpath_free(jp_prog)
 	tiny_mem := capi.Budget{memory = 16}
-	testing.expect_value(t, capi.stury_jsonpath_eval(a, jp_prog, jp, jn, u32(engine.Format_Id.Json), &tiny_mem, false, nil, nil).code, capi.Err_Code.Budget)
+	jp_mem_err := capi.stury_jsonpath_eval(a, jp_prog, jp, jn, u32(engine.Format_Id.Json), &tiny_mem, false, nil, nil)
+	testing.expect_value(t, jp_mem_err.code, capi.Err_Code.Budget)
+	testing.expect(t, jp_mem_err.message != nil && strings.contains(string(jp_mem_err.message), "memory"))
+
+	// JSONPath step budget exhaustion preserves specific step-budget detail.
+	jp_desc_p, jp_desc_n := c_slice("$..*")
+	jp_desc_prog: ^stury.Jsonpath_Program
+	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp_desc_p, jp_desc_n, &jp_desc_prog).code, capi.Err_Code.Ok)
+	defer capi.stury_jsonpath_free(jp_desc_prog)
+	jp_steps := capi.Budget{steps = 1}
+	jp_wide_p, jp_wide_n := c_slice(`{"a":[1,2,3,4,5],"b":[6,7,8,9,10]}`)
+	jp_step_err := capi.stury_jsonpath_eval(a, jp_desc_prog, jp_wide_p, jp_wide_n, u32(engine.Format_Id.Json), &jp_steps, false, nil, nil)
+	testing.expect_value(t, jp_step_err.code, capi.Err_Code.Budget)
+	testing.expect(t, jp_step_err.message != nil && strings.contains(string(jp_step_err.message), "step"))
 
 	// `stury_schema_check` budget exhaustion returns `.Budget`.
 	sc_p, sc_n := c_slice(`{"type":"array"}`)

@@ -7,6 +7,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
+import mt "stury:test/mock_tape"
 
 // Format-free mock formats, JSON-like text walker, CSV/TSV tabular walker, and threaded `tape.Runner` for
 // `lib/ops/typed` tests (zero format-package imports).
@@ -23,45 +24,19 @@ MOCK_RULES := tape.Rules{
 // Mock text decoding: supports `\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX` (ASCII/BMP), and CSV `""` when `SPELLING_CSV` is set.
 SPELLING_CSV :: u16(1 << 12)
 
-mock_bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
-	_ = src
-	if t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
+mock_bounds  :: mt.bounds_quoted
+mock_hex_val :: mt.hex_val
 
-mock_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	_ = src
+mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	if t.kind == .Number {
 		return max(int(t.n), 32)
 	}
 	return int(t.n)
 }
 
-mock_hex_val :: proc "contextless" (c: u8) -> (u32, bool) {
-	switch c {
-	case '0' ..= '9': return u32(c - '0'), true
-	case 'a' ..= 'f': return u32(c - 'a' + 10), true
-	case 'A' ..= 'F': return u32(c - 'A' + 10), true
-	}
-	return 0, false
-}
-
 mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
 	if t.kind == .Number {
-		n := mock_number(src, t)
-		if len(buf) < 32 {
-			return "", false
-		}
-		switch n.kind {
-		case .Int:   return string(buf[:spell.put_i64(&buf[0], i64(n.bits))]), true
-		case .Uint:  return string(buf[:spell.put_u64(&buf[0], n.bits)]), true
-		case .Float:
-			k, ok := spell.put_f64(&buf[0], transmute(f64)n.bits)
-			return string(buf[:k]), ok
-		case .Wide:  return "", false
-		}
+		return mt.format_number(mock_number(src, t), buf)
 	}
 	raw := src[t.lo:][:t.n]
 	if len(buf) < len(raw) {
@@ -80,73 +55,15 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 		}
 		return string(buf[:out]), true
 	}
-	out := 0
-	for i := 0; i < len(raw); i += 1 {
-		if raw[i] == '\\' && i + 1 < len(raw) {
-			i += 1
-			switch raw[i] {
-			case 'n':  buf[out] = '\n'; out += 1
-			case 't':  buf[out] = '\t'; out += 1
-			case 'r':  buf[out] = '\r'; out += 1
-			case '"':  buf[out] = '"'; out += 1
-			case '\\': buf[out] = '\\'; out += 1
-			case 'u':
-				if i + 4 < len(raw) {
-					d0, ok0 := mock_hex_val(raw[i + 1])
-					d1, ok1 := mock_hex_val(raw[i + 2])
-					d2, ok2 := mock_hex_val(raw[i + 3])
-					d3, ok3 := mock_hex_val(raw[i + 4])
-					if ok0 && ok1 && ok2 && ok3 {
-						cp := (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
-						if cp < 0x80 {
-							buf[out] = u8(cp)
-							out += 1
-						} else if cp < 0x800 {
-							buf[out] = u8(0xC0 | (cp >> 6))
-							buf[out + 1] = u8(0x80 | (cp & 0x3F))
-							out += 2
-						} else {
-							buf[out] = u8(0xE0 | (cp >> 12))
-							buf[out + 1] = u8(0x80 | ((cp >> 6) & 0x3F))
-							buf[out + 2] = u8(0x80 | (cp & 0x3F))
-							out += 3
-						}
-						i += 4
-						continue
-					}
-				}
-				return "", false
-			case:
-				buf[out] = raw[i]
-				out += 1
-			}
-		} else {
-			buf[out] = raw[i]
-			out += 1
-		}
-	}
-	return string(buf[:out]), true
-}
-
-mock_decode_buf :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8) -> []u8 {
-	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return src[t.lo:][:t.n]
-	}
-	s, ok := mock_decode(src, t, buf, nil)
-	return transmute([]u8)s if ok else nil
+	return mt.unescape_json(raw, buf)
 }
 
 mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	ba: [256]u8 = ---
-	bb: [256]u8 = ---
-	a := mock_decode_buf(src, t, ba[:])
-	b := mock_decode_buf(other, o, bb[:])
-	return len(a) == len(b) && string(a) == string(b)
+	return mt.same_text_with(src, t, other, o, mock_decode, raw_if_undecoded = true, fallback_raw = false)
 }
 
 mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	buf: [256]u8 = ---
-	return tape.text_hash(mock_decode_buf(src, t, buf[:]))
+	return mt.key_hash_with(src, t, mock_decode, raw_if_undecoded = true)
 }
 
 // Parses decimal numbers via `spell.number_strict`, plus `0x`/`0X` hex integers (for JSON5 / YAML key tests).
@@ -159,7 +76,7 @@ mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 			return {kind = .Wide}
 		}
 		for c in digits {
-			d, ok := mock_hex_val(c)
+			d, ok := mt.hex_val(c)
 			if !ok {
 				return {kind = .Wide}
 			}
@@ -170,10 +87,7 @@ mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 		}
 		return {kind = .Uint, bits = v}
 	}
-	if n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n)); ok {
-		return n
-	}
-	return {kind = .Wide}
+	return mt.number_strict(src, t)
 }
 
 @(rodata)

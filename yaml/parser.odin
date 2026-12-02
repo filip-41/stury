@@ -586,7 +586,11 @@ emit_raw_slow :: #force_no_inline proc(p: ^Parser, tok_in: tape.Token) -> bool #
 	switch t.kind {
 	case .Array, .Object:
 		p.saw_node = true
-		p.tag.n = 0
+		if !p.replaying && p.tag.n != 0 {
+			check_container_tag(p, t.kind, t.lo) or_return
+		} else {
+			p.tag.n = 0
+		}
 		if p.tdepth >= p.max_depth {
 			return depth_fault(p, t.lo)
 		}

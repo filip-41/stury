@@ -3,7 +3,6 @@ package engine
 import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/base64"
-import "core:io"
 import "core:slice"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
@@ -282,42 +281,4 @@ value_to_document :: proc(
 is_binary_spec :: proc "contextless" (spec: Spec) -> bool {
 	e, ok := entry_of_spec(spec)
 	return ok && e.format != nil && .Binary in e.format.caps
-}
-
-// Writes `v` in target format `to`, emitting native `.Bytes` for binary formats (CBOR/MessagePack)
-// and RFC 4648 base64 strings for text formats.
-@(require_results)
-write_value :: proc(
-	h: ^query.Heap,
-	v: query.Value,
-	to: Spec,
-	opts := ops_write.Options{},
-	double_fmt: proc(buf: []u8, f: f64) -> string = nil,
-	allocator := context.allocator,
-) -> (
-	text: []u8,
-	err: ops_write.Error,
-) {
-	doc := value_to_document(h, v, preserve_bytes = is_binary_spec(to), double_fmt = double_fmt, allocator = allocator) or_return
-	defer tape.destroy_document(&doc)
-	text, _, err = write(&doc, to, opts, allocator)
-	return text, err
-}
-
-// Streams `v` in target format `to` into `sink`, emitting native `.Bytes` for binary formats
-// (CBOR/MessagePack) and RFC 4648 base64 strings for text formats.
-@(require_results)
-write_value_to :: proc(
-	sink: io.Writer,
-	h: ^query.Heap,
-	v: query.Value,
-	to: Spec,
-	opts := ops_write.Options{},
-	double_fmt: proc(buf: []u8, f: f64) -> string = nil,
-	allocator := context.allocator,
-) -> ops_write.Error {
-	doc := value_to_document(h, v, preserve_bytes = is_binary_spec(to), double_fmt = double_fmt, allocator = allocator) or_return
-	defer tape.destroy_document(&doc)
-	_, err := write_to(sink, &doc, to, opts, allocator)
-	return err
 }

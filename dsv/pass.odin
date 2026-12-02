@@ -142,6 +142,75 @@ cr_fault :: #force_inline proc "contextless" (last, cr, nl: u64) -> (bad: u64, c
 	return cr & ~(nl >> 1) & ~(u64(1) << 63), last & ~nl != 0
 }
 
+// Checks CR-without-LF faults for a block and returns the fault offset (or -1) plus the carried CR bit for the next block.
+@(private = "file")
+check_cr_fault :: #force_inline proc "contextless" (last_cr, crm, nl: u64, pos: int) -> (fault: int, next_cr: u64) {
+	bad, carried := cr_fault(last_cr, crm, nl)
+	fault = -1
+	if carried {
+		fault = pos - 1
+	} else if bad != 0 {
+		fault = pos + int(intrinsics.count_trailing_zeros(bad))
+	}
+	return fault, crm >> 63
+}
+
+// Evaluates an unquoted CSV block's separators, CR faults, and carry bits.
+@(private = "file")
+csv_unquoted_block :: #force_inline proc "contextless" (d, nl, crm, last_cr: u64, pos: int) -> (seps, lfs, start, next_cr: u64, fault: int) {
+	seps = d | nl
+	lfs = nl
+	fault, next_cr = check_cr_fault(last_cr, crm, nl, pos)
+	start = seps >> 63
+	return
+}
+
+// Evaluates a quoted CSV block via `prefix_xor`, handling `.Bare_Quote` tolerance, CR faults, and carry masks.
+@(private = "file")
+csv_quoted_block :: #force_inline proc "contextless" (
+	$T: kernel.Tier, $EMIT: bool,
+	q0, d, nl, crm, valid, in_quote0, start0, close0, last_cr0: u64,
+	pos: int, tolerate: tape.Tolerances, tolerated: ^bool,
+) -> (seps, lfs, cr, bs, in_quote, start, close, last_cr: u64, fault: int) {
+	q := q0
+	instr, closing, bad, bare: u64
+	carried: bool
+	for {
+		instr = kernel.prefix_xor(T, q) ~ in_quote0
+		open := q & instr
+		closing = q & ~instr
+		seps = (d | nl) & ~instr
+		lfs = nl & ~instr
+		cr = crm & ~instr
+		after := closing << 1 | close0
+		bare = open & ~(seps << 1 | start0 | after)
+		bad = bare | after & ~(q | d | nl | crm | ~valid)
+		cr_bad, c := cr_fault(last_cr0, cr, nl)
+		bad |= cr_bad
+		carried = c
+		first := bad & -bad
+		if bare & first == 0 || .Bare_Quote not_in tolerate {
+			break
+		}
+		q &~= first
+		tolerated^ = true
+	}
+	when EMIT {
+		bs = (closing << 1 | close0) & q
+	}
+	fault = -1
+	if carried {
+		fault = pos - 1
+	} else if bad != 0 {
+		fault = pos + int(intrinsics.count_trailing_zeros(bad))
+	}
+	in_quote = u64(0) - (instr >> 63)
+	start = seps >> 63
+	close = closing >> 63
+	last_cr = cr >> 63
+	return
+}
+
 // Returns the masks of a CSV block's quotes `q` and separators `seps`: the bytes inside quoted cells, the closing
 // quotes, the separators outside quoted cells, and the bare quotes. A quote opens a cell only at a cell's first byte,
 // and one that opens a run anywhere else is bare. `in_quote` is all ones when the block starts inside a quoted cell,
@@ -294,99 +363,30 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 							m := kernel.pack_n([4]kernel.Block{q_blk, kernel.eq(b, delim), kernel.eq(b, '\n'), cr_blk})
 							q, d, nl, crm := m[0], m[1], m[2], m[3]
 							if q == 0 {
-								seps = d | nl
-								lfs = nl
 								when PIECE && H == hook.No_Hooks {
 									blk_cr = crm
 								}
-								bad, carried := cr_fault(last_cr, crm, nl)
-								if carried {
-									fault = pos - 1
-								} else if bad != 0 {
-									fault = pos + int(intrinsics.count_trailing_zeros(bad))
-								}
-								start = seps >> 63
-								last_cr = crm >> 63
+								seps, lfs, start, last_cr, fault = csv_unquoted_block(d, nl, crm, last_cr, pos)
 							} else {
 								quoted = true
-								instr, closing, cr, bad, bare: u64
-								carried: bool
-								for {
-									instr = kernel.prefix_xor(T, q) ~ in_quote
-									open := q & instr
-									closing = q & ~instr
-									seps = (d | nl) & ~instr
-									lfs = nl & ~instr
-									cr = crm & ~instr
-									after := closing << 1 | close
-									bare = open & ~(seps << 1 | start | after)
-									bad = bare | after & ~(q | d | nl | crm | ~valid)
-									cr_bad, c := cr_fault(last_cr, cr, nl)
-									bad |= cr_bad
-									carried = c
-									first := bad & -bad
-									if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
-										break
-									}
-									q &~= first
-									w.tolerated = true
-								}
-								when EMIT {
-									bs = (closing << 1 | close) & q
-								}
-								if carried {
-									fault = pos - 1
-								} else if bad != 0 {
-									fault = pos + int(intrinsics.count_trailing_zeros(bad))
-								}
-								in_quote = u64(0) - (instr >> 63)
-								start = seps >> 63
-								close = closing >> 63
-								last_cr = cr >> 63
+								cr: u64
+								seps, lfs, cr, bs, in_quote, start, close, last_cr, fault = csv_quoted_block(T, EMIT, q, d, nl, crm, valid, in_quote, start, close, last_cr, pos, opts.tolerate, &w.tolerated)
 								when PIECE && H == hook.No_Hooks {
 									blk_cr = cr
+								} else {
+									_ = cr
 								}
 							}
 						}
 					} else {
 						m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, delim), kernel.eq(b, '\n'), kernel.eq(b, '\r')})
 						q, d, nl, crm := m[0], m[1], m[2], m[3]
-						instr, closing, cr, bad, bare: u64
-						carried: bool
-						for {
-							instr = kernel.prefix_xor(T, q) ~ in_quote
-							open := q & instr
-							closing = q & ~instr
-							seps = (d | nl) & ~instr
-							lfs = nl & ~instr
-							cr = crm & ~instr
-							after := closing << 1 | close
-							bare = open & ~(seps << 1 | start | after)
-							bad = bare | after & ~(q | d | nl | crm | ~valid)
-							cr_bad, c := cr_fault(last_cr, cr, nl)
-							bad |= cr_bad
-							carried = c
-							first := bad & -bad
-							if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
-								break
-							}
-							q &~= first
-							w.tolerated = true
-						}
-						when EMIT {
-							bs = (closing << 1 | close) & q
-						}
-						if carried {
-							fault = pos - 1
-						} else if bad != 0 {
-							fault = pos + int(intrinsics.count_trailing_zeros(bad))
-						}
-						in_quote = u64(0) - (instr >> 63)
-						start = seps >> 63
-						close = closing >> 63
-						last_cr = cr >> 63
+						cr: u64
+						seps, lfs, cr, bs, in_quote, start, close, last_cr, fault = csv_quoted_block(T, EMIT, q, d, nl, crm, valid, in_quote, start, close, last_cr, pos, opts.tolerate, &w.tolerated)
 						when PIECE && H == hook.No_Hooks {
 							blk_cr = cr
+						} else {
+							_ = cr
 						}
 					}
 				} else {
@@ -434,57 +434,18 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 						w.line = nl >> 63
 					}
 					if !quoted && q == 0 {
-						seps = d | nl
-						lfs = nl
 						when PIECE && H == hook.No_Hooks {
 							blk_cr = crm
 						}
-						bad, carried := cr_fault(last_cr, crm, nl)
-						if carried {
-							fault = pos - 1
-						} else if bad != 0 {
-							fault = pos + int(intrinsics.count_trailing_zeros(bad))
-						}
-						start = seps >> 63
-						last_cr = crm >> 63
+						seps, lfs, start, last_cr, fault = csv_unquoted_block(d, nl, crm, last_cr, pos)
 					} else {
 						quoted = true
-						instr, closing, cr, bad, bare: u64
-						carried: bool
-						for {
-							instr = kernel.prefix_xor(T, q) ~ in_quote
-							open := q & instr
-							closing = q & ~instr
-							seps = (d | nl) & ~instr
-							lfs = nl & ~instr
-							cr = crm & ~instr
-							after := closing << 1 | close
-							bare = open & ~(seps << 1 | start | after)
-							bad = bare | after & ~(q | d | nl | crm | ~valid)
-							cr_bad, c := cr_fault(last_cr, cr, nl)
-							bad |= cr_bad
-							carried = c
-							first := bad & -bad
-							if bare & first == 0 || .Bare_Quote not_in opts.tolerate {
-								break
-							}
-							q &~= first
-							w.tolerated = true
-						}
-						when EMIT {
-							bs = (closing << 1 | close) & q
-						}
-						if carried {
-							fault = pos - 1
-						} else if bad != 0 {
-							fault = pos + int(intrinsics.count_trailing_zeros(bad))
-						}
-						in_quote = u64(0) - (instr >> 63)
-						start = seps >> 63
-						close = closing >> 63
-						last_cr = cr >> 63
+						cr: u64
+						seps, lfs, cr, bs, in_quote, start, close, last_cr, fault = csv_quoted_block(T, EMIT, q, d, nl, crm, valid, in_quote, start, close, last_cr, pos, opts.tolerate, &w.tolerated)
 						when PIECE && H == hook.No_Hooks {
 							blk_cr = cr
+						} else {
+							_ = cr
 						}
 					}
 				}
@@ -525,13 +486,7 @@ pass :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8,
 					when PIECE && H == hook.No_Hooks {
 						blk_cr = crm
 					}
-					bad, carried := cr_fault(last_cr, crm, nl)
-					if carried {
-						fault = pos - 1
-					} else if bad != 0 {
-						fault = pos + int(intrinsics.count_trailing_zeros(bad))
-					}
-					last_cr = crm >> 63
+					fault, last_cr = check_cr_fault(last_cr, crm, nl, pos)
 				}
 				when S == .Tsv {
 					// A backslash must open one of the five escapes. Any other byte after it is a `.Bad_Escape` fault

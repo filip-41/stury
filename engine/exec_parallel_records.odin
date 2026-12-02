@@ -68,10 +68,12 @@ slot_push_slice :: proc(slot: ^Coarse_Chunk_Slot, off, sz: int) -> bool {
 	return true
 }
 
-@(private = "file")
-reset_rec_slot :: proc(s: ^Coarse_Chunk_Slot, base_idx: u64) {
+@(private)
+coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	s.base_idx = base_idx
 	clear(&s.out_buf)
+	clear(&s.offs)
+	clear(&s.lens)
 	clear(&s.events)
 	s.records = 0
 	s.emitted_items = 0
@@ -81,6 +83,48 @@ reset_rec_slot :: proc(s: ^Coarse_Chunk_Slot, base_idx: u64) {
 	s.write_err = nil
 	s.tainted = false
 	s.read_err_fallback = false
+}
+
+@(private)
+emit_coarse_slot_buf :: proc(slot: ^Coarse_Chunk_Slot, coalesce: bool, emit: Emitter, res: ^Exec_Result) -> bool {
+	if coalesce {
+		if len(slot.out_buf) > 0 {
+			if !emit_bytes(emit, slot.out_buf[:]) {
+				res.err = .Stopped
+				return false
+			}
+			res.emitted += slot.emitted_items
+		}
+		return true
+	}
+	for m in 0 ..< len(slot.offs) {
+		if !emit_bytes(emit, slot.out_buf[slot.offs[m]:][:slot.lens[m]]) {
+			res.err = .Stopped
+			return false
+		}
+		res.emitted += 1
+	}
+	return true
+}
+
+@(private)
+stack_or_heap_slice :: #force_inline proc(stack: []$T, n: int, alloc: runtime.Allocator) -> (s: []T, heap: []T, err: runtime.Allocator_Error) {
+	if n <= len(stack) {
+		return stack[:n], nil, nil
+	}
+	heap, err = make([]T, n, alloc)
+	return heap, heap, err
+}
+
+@(private)
+next_delim_wave_chunks :: proc(src: []u8, win_lo: u64, delim: u8, runner: ^tape.Runner, chunks: []tape.Record_Chunk) -> (win_hi: u64, wave_n: int) {
+	win_hi = next_delim_wave(src, win_lo, delim, COARSE_WAVE_BYTES)
+	wave_n = tape.cut_delim_chunks(src[:win_hi], win_lo, delim, runner, chunks)
+	if wave_n < 2 {
+		chunks[0] = {lo = win_lo, hi = win_hi, end_pos = win_hi}
+		wave_n = 1
+	}
+	return
 }
 
 @(private = "file")
@@ -428,12 +472,7 @@ exec_records_coarse_parallel :: proc(
 	for win_lo < u64(len(src)) {
 		wave_n := nc
 		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, delim, COARSE_WAVE_BYTES)
-			wave_n = tape.cut_delim_chunks(src[:win_hi], win_lo, delim, ro.runner, chunks[:])
-			if wave_n < 2 {
-				chunks[0] = {lo = win_lo, hi = win_hi, end_pos = win_hi}
-				wave_n = 1
-			}
+			win_hi, wave_n = next_delim_wave_chunks(src, win_lo, delim, ro.runner, chunks[:])
 		}
 		if opts.need_record_index {
 			cjob := Count_Rec_Job{src = src, tf = tf, chunks = chunks[:wave_n], counts = base_indices[:wave_n]}
@@ -449,7 +488,7 @@ exec_records_coarse_parallel :: proc(
 			}
 		}
 		for k in 0 ..< wave_n {
-			reset_rec_slot(&slots[k], base_indices[k] if opts.need_record_index else 0)
+			coarse_chunk_slot_reset(&slots[k], base_indices[k] if opts.need_record_index else 0)
 		}
 		job.chunks = chunks[:wave_n]
 		job.wave_base = wave_chunk_base

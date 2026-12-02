@@ -30,7 +30,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, tape.FORMAT_ID_JSON) or_return
 	return commit_json(ov, resolved, opts, allocator)
 }
 
@@ -45,98 +45,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
-	r := commit(ov, resolved, opts, allocator) or_return
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	cb_ctx := Json_Spec_Budget{spec = resolved, budget = opts.budget}
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, json_walk_fragment_cb, &cb_ctx, json_full_build_cb, &cb_ctx, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-@(private = "file")
-Json_Spec_Budget :: struct {
-	spec:   Spec,
-	budget: tape.Budget,
-}
-
-// Walks `src[range.lo:range.hi]` as a standalone JSON/JSONC/JSON5 value and shifts all offsets by `range.lo`.
-@(private)
-walk_fragment :: proc(
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	spec := Spec.Json,
-	allocator := context.allocator,
-) -> (
-	ft: edit.Fragment_Tape,
-	err: tape.Error,
-) {
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
-	b := ctx.budget
-	b.depth = max(u32(1), eff_depth - ctx.base_depth)
-	d := build(src[range.lo:range.hi], spec, {budget = b}, allocator) or_return
-	sft, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
-	if aerr != nil {
-		return {}, aerr
-	}
-	return sft, nil
-}
-
-@(private = "file")
-json_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f != nil && f.id >= tape.FORMAT_ID_JSON && f.id <= tape.FORMAT_ID_JSON + tape.Format_Id(max(Spec)) {
-		return Spec(f.id - tape.FORMAT_ID_JSON), true
-	}
-	return .Json, false
-}
-
-@(private = "file")
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Json, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := json_spec_of(opts.target)
-		if !ok {
-			return .Json, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := json_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Json, nil
-}
-
-@(private = "file")
-json_walk_fragment_cb :: proc(
-	data: rawptr,
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	allocator: runtime.Allocator,
-) -> (edit.Fragment_Tape, tape.Error) {
-	sb := (^Json_Spec_Budget)(data)^
-	return walk_fragment(src, range, ctx, sb.spec, allocator)
-}
-
-@(private = "file")
-json_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	sb := (^Json_Spec_Budget)(data)^
-	return build(src, sb.spec, {budget = sb.budget}, allocator)
+	resolved := edit.resolve_spec(ov, spec, opts, tape.FORMAT_ID_JSON) or_return
+	res = commit_json(ov, resolved, opts, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}) or_return
+	return doc, res, nil
 }
 
 @(private)
@@ -271,13 +183,7 @@ json_spell_value :: proc(
 	}
 	encoded, _, werr := write(&tmp_doc, spec, wopts, ov.allocator)
 	if werr != nil {
-		#partial switch e in werr {
-		case runtime.Allocator_Error:
-			return e
-		case ops_write.Refused:
-			return edit.refuse(.Unspellable_Value, "value cannot be spelled in target JSON spec", e.node)
-		}
-		return edit.refuse(.Unspellable_Value, "JSON write failed")
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in target JSON spec", "JSON write failed")
 	}
 	defer delete(encoded, ov.allocator)
 

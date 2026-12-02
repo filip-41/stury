@@ -15,17 +15,6 @@ reconcile_overlay :: proc(h: ^Heap, ov: ^edit.Overlay, result: Value) -> edit.Er
 
 @(private)
 is_same_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value, target_h: edit.Handle, base_node: tape.Node_Index) -> bool {
-	if xv.kind == .Node && base_node != tape.NO_NODE && &(^Doc_Block)(xv.p).doc == ov.base && tape.Node_Index(xv.n) == base_node {
-		return !edit.base_subtree_has_edits(ov, base_node)
-	}
-	if (xv.kind == .String || xv.kind == .Bytes) && xv.held && base_node != tape.NO_NODE {
-		sb := (^Str_Block)(block_of(xv))
-		if sb != nil && sb.flags & BLOCK_HAS_DOC != 0 {
-			if d := str_doc_slot(sb)^; d != nil && &d.doc == ov.base && tape.Node_Index(sb.node) == base_node {
-				return !edit.base_subtree_has_edits(ov, base_node)
-			}
-		}
-	}
 	if xv.kind == .Overlay {
 		if ob, _, en, ok := resolve_overlay(xv); ok && ob.ov == ov {
 			if target_h != edit.NO_HANDLE && xv.n == target_h.idx { return true }
@@ -37,6 +26,12 @@ is_same_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value, target_h
 			if base_node != tape.NO_NODE && en.base == base_node && en.state == .Ancestor && !en.has_edits && len(en.facts) == 0 {
 				return !edit.base_subtree_has_edits(ov, base_node)
 			}
+		}
+		return false
+	}
+	if base_node != tape.NO_NODE {
+		if d, at, from_doc := value_doc_origin(xv, allow_synthetic = true); from_doc && d != nil && &d.doc == ov.base && at == base_node {
+			return !edit.base_subtree_has_edits(ov, base_node)
 		}
 	}
 	return false

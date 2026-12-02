@@ -2,27 +2,19 @@ package wasm_kernel_probe
 
 import "base:intrinsics"
 import k "stury:lib/base/kernel"
+import wu "stury:test/wasmutil"
 
 // Freestanding WebAssembly runtime probe exercising `lib/base/kernel` under both `NO_SIMD` (scalar) and `simd128`.
 // Returns 0 on pass or a non-zero step code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	if rc := check_utf8(); rc != 0 {
-		return rc
-	}
-	if rc := check_scans(); rc != 0 {
-		return rc
-	}
-	if rc := check_byte_set(); rc != 0 {
-		return rc
-	}
-	if rc := check_blocks_and_compress(); rc != 0 {
-		return rc
-	}
-	if rc := check_copy_short(); rc != 0 {
-		return rc
-	}
-	return 0
+	return wu.run_contextless(
+		check_utf8,
+		check_scans,
+		check_byte_set,
+		check_blocks_and_compress,
+		check_copy_short,
+	)
 }
 
 @(private = "file")

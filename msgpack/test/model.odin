@@ -3,8 +3,6 @@
 package msgpack_tests
 
 import "base:runtime"
-import "core:bytes"
-import "core:encoding/uuid"
 import "core:io"
 import "core:math"
 import "core:mem"
@@ -12,6 +10,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:msgpack"
@@ -27,256 +26,54 @@ expect_mp_dump_parity :: proc(
 	wopts := msgpack.Write_Options{},
 	loc := #caller_location,
 ) {
-	ref_doc, rderr := model.dump_document(m, v, opts, nil, context.allocator)
-	testing.expectf(t, rderr == nil, "ref dump_document failed: %v", rderr, loc = loc)
-	if rderr != nil {
-		return
+	s := spec
+	fmt_ops := testkit.Model_Parity_Format{
+		name        = "msgpack",
+		ctx         = &s,
+		exact_bytes = wopts.sort_keys || wopts.node != tape.ROOT,
+		write_doc   = proc(ctx: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
+			return msgpack.write(doc, (^msgpack.Spec)(ctx)^, wo, a)
+		},
+		validate = proc(ctx: rawptr, src: []u8) -> tape.Error {
+			return msgpack.validate(src, (^msgpack.Spec)(ctx)^)
+		},
+		build_doc = proc(ctx: rawptr, src: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			return msgpack.build(src, (^msgpack.Spec)(ctx)^, {}, a)
+		},
 	}
-	defer tape.destroy(&ref_doc)
-
-	ref_bytes, _, rwerr := msgpack.write(&ref_doc, spec, wopts, context.allocator)
-	testing.expectf(t, rwerr == nil, "ref msgpack.write failed: %v", rwerr, loc = loc)
-	if rwerr != nil {
-		return
+	dump_fn :: proc(ctx: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+		return msgpack.dump(m, v, (^msgpack.Spec)(ctx)^, o, wo, nil, a)
 	}
-	defer delete(ref_bytes)
-
-	got, derr := msgpack.dump(m, v, spec, opts, wopts, nil, context.allocator)
-	testing.expectf(t, derr == nil, "msgpack.dump failed (spec=%v wopts=%v): %v", spec, wopts, derr, loc = loc)
-	if derr != nil {
-		return
+	dump_to_fn :: proc(ctx: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+		return msgpack.dump_to(w, m, v, (^msgpack.Spec)(ctx)^, o, wo, nil, a)
 	}
-	defer delete(got)
-	testing.expectf(t, msgpack.validate(got, spec) == nil, "msgpack.dump invalid under %v: %v", spec, msgpack.validate(got, spec), loc = loc)
-
-	sink: bytes.Buffer
-	bytes.buffer_init_allocator(&sink, 0, 0, context.allocator)
-	defer bytes.buffer_destroy(&sink)
-	serr := msgpack.dump_to(bytes.buffer_to_stream(&sink), m, v, spec, opts, wopts, nil, context.allocator)
-	testing.expectf(t, serr == nil, "msgpack.dump_to failed (spec=%v wopts=%v): %v", spec, wopts, serr, loc = loc)
-	stream_bytes := bytes.buffer_to_bytes(&sink)
-	testing.expectf(t, bytes.equal(got, stream_bytes), "msgpack.dump vs dump_to mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
-
-	if wopts.sort_keys || wopts.node != tape.ROOT {
-		testing.expectf(t, bytes.equal(got, ref_bytes), "msgpack.dump byte mismatch (spec=%v wopts=%v)", spec, wopts, loc = loc)
-		return
-	}
-
-	got_doc, gerr := msgpack.build(got, spec, {}, context.allocator)
-	testing.expectf(t, gerr == nil, "msgpack.build(got) failed: %v", gerr, loc = loc)
-	if gerr != nil {
-		return
-	}
-	defer tape.destroy(&got_doc)
-
-	ref_mp_doc, rberr := msgpack.build(ref_bytes, spec, {}, context.allocator)
-	testing.expectf(t, rberr == nil, "msgpack.build(ref) failed: %v", rberr, loc = loc)
-	if rberr != nil {
-		return
-	}
-	defer tape.destroy(&ref_mp_doc)
-
-	mp_docs_agree(t, &ref_mp_doc, tape.ROOT, &got_doc, tape.ROOT, loc)
-}
-
-// Structural equality between two MessagePack documents where `model.dump_document` strips `.0` on whole floats
-// (encoding them as integers) while direct `msgpack.dump` keeps `f64`/`f32` values as floats (matching `msgpack.marshal`).
-@(private = "file")
-mp_docs_agree :: proc(t: ^testing.T, x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, loc := #caller_location) {
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	p, q := x.nodes[a], y.nodes[b]
-	if !testing.expectf(t, p.kind == q.kind, "kind mismatch: ref %v vs got %v", p.kind, q.kind, loc = loc) {
-		return
-	}
-	#partial switch p.kind {
-	case .Null, .False, .True:
-		return
-	case .Number:
-		m, mok := tape.node_number(x, a)
-		n, nok := tape.node_number(y, b)
-		if !testing.expectf(t, mok == nok, "number ok mismatch: %v vs %v", mok, nok, loc = loc) {
-			return
-		}
-		if m == n || (m.kind == .Wide && n.kind == .Wide) {
-			return
-		}
-		if m.kind == .Int && n.kind == .Float && f64(i64(m.bits)) == transmute(f64)n.bits {
-			return
-		}
-		if m.kind == .Uint && n.kind == .Float && f64(m.bits) == transmute(f64)n.bits {
-			return
-		}
-		testing.expectf(t, false, "number mismatch: ref %v vs got %v", m, n, loc = loc)
-		return
-	case .String, .Plain, .Bytes:
-		ba := make([]u8, max(tape.text_room(x, a), 1), context.temp_allocator)
-		bb := make([]u8, max(tape.text_room(y, b), 1), context.temp_allocator)
-		sa, oka := tape.node_text(x, a, ba)
-		sb, okb := tape.node_text(y, b, bb)
-		testing.expectf(t, oka && okb && sa == sb, "text mismatch: %q vs %q", sa, sb, loc = loc)
-		return
-	}
-	rx, ry := tape.Reader{doc = x}, tape.Reader{doc = y}
-	cx, _, _ := tape.children(rx, a, context.temp_allocator)
-	cy, _, _ := tape.children(ry, b, context.temp_allocator)
-	defer tape.destroy_children(&cx)
-	defer tape.destroy_children(&cy)
-	for {
-		ka, va, pa := tape.next_child(rx, &cx, .Group)
-		kb, vb, pb := tape.next_child(ry, &cy, .Group)
-		if !testing.expectf(t, pa == pb, "child presence mismatch: %v vs %v", pa, pb, loc = loc) || pa != .Found {
-			return
-		}
-		if p.kind == .Object {
-			ba := make([]u8, max(tape.text_room(x, ka), 1), context.temp_allocator)
-			bb := make([]u8, max(tape.text_room(y, kb), 1), context.temp_allocator)
-			ska, _ := tape.node_text(x, ka, ba)
-			skb, _ := tape.node_text(y, kb, bb)
-			testing.expectf(t, ska == skb, "key mismatch: %q vs %q", ska, skb, loc = loc)
-		}
-		mp_docs_agree(t, x, va, y, vb, loc)
-	}
+	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
 }
 
 @(test)
 msgpack_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Role :: enum u8 {
-		User,
-		Admin = 5,
-		Bot,
-	}
-	Perm :: enum u8 {
-		Read,
-		Write,
-		Exec,
-	}
-	Perms :: bit_set[Perm]
-	Cat :: struct {
-		meows: i32,
-	}
-	Dog :: struct {
-		barks: string,
-	}
-	Pet :: union {
-		Cat,
-		Dog,
-	}
-	Leaf :: struct {
-		label:  string `model:"len>=1"`,
-		weight: f64,
-	}
-	Record :: struct {
-		id:         i64              `model:"read_only"`,
-		title:      string           `model:"len>=2"`,
-		long_utf8:  string,
-		secret_tok: string           `model:"secret"`,
-		write_only: string           `model:"write_only,optional"`,
-		flag:       bool,
-		whole_f64:  f64,
-		neg_zero:   f64,
-		frac_f32:   f32,
-		small_u:    u64,
-		role:       Role,
-		perms:      Perms,
-		nick:       Maybe(string)    `model:"optional"`,
-		opt_count:  int              `model:"optional"`,
-		omit_empty: string           `stury:",omitempty"`,
-		omit_unset: Maybe(i64)       `stury:",omitunset"`,
-		leaf_ptr:   ^Leaf,
-		nil_ptr:    ^Leaf,
-		pet:        Pet,
-		tags:       []string,
-		nums:       [3]i32,
-		scores:     map[string]i64,
-		by_int:     map[int]string,
-		created_at: time.Time,
-		uid:        uuid.Identifier,
-		raw_bytes:  []u8,
-		hex_data:   model.Hex,
-		dyn_val:    rules.Value,
-		set:        model.Fields_Set,
-	}
-
-	reg: model.Registry
-	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Record, "opt_count", 7), nil)
-	testing.expect_value(t, model.register_union(&reg, model.Union_Rule{type = Pet, mode = .Tag, tag = "kind"}), runtime.Allocator_Error.None)
-
-	m, cerr := model.compile(&reg, Record)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	leaf := Leaf{label = "oak", weight = 12.5}
 	nested_bytes := testkit.hex("81 a6 6e6573746564 93 01 c3 c0", context.allocator) // {"nested": [1, true, nil]}
 	defer delete(nested_bytes)
 	ref_doc, berr := msgpack.build(nested_bytes)
 	defer msgpack.destroy(&ref_doc)
 	testing.expect_value(t, berr, nil)
 
-	scores := make(map[string]i64)
-	defer delete(scores)
-	scores["zeta"] = 1
-	scores["alpha"] = 2
+	fix: testkit.Model_Complex_Fixture
+	testkit.model_complex_fixture_init(t, &fix, rules.Node_Ref{&ref_doc, tape.ROOT}, num_text = "123456")
+	defer testkit.model_complex_fixture_destroy(&fix)
 
-	by_int := make(map[int]string)
-	defer delete(by_int)
-	by_int[10] = "ten"
-	by_int[2] = "two"
-
-	rep := strings.repeat("abcdef", 10)
-	defer delete(rep)
-	long_utf8 := strings.concatenate({"Théâtre café — 日本語 🚀 ", rep})
-	defer delete(long_utf8)
-
-	rec := Record {
-		id         = 42,
-		title      = "hello",
-		long_utf8  = long_utf8,
-		secret_tok = "s3cr3t-token",
-		write_only = "must-not-dump",
-		flag       = true,
-		whole_f64  = 396.0,
-		neg_zero   = math.copy_sign_f64(0.0, -1.0),
-		frac_f32   = 1.25,
-		small_u    = max(u64),
-		role       = .Admin,
-		perms      = {.Read, .Exec},
-		nick       = nil,
-		opt_count  = 7,
-		omit_empty = "",
-		omit_unset = nil,
-		leaf_ptr   = &leaf,
-		nil_ptr    = nil,
-		pet        = Dog{barks = "woof!"},
-		tags       = []string{"a", "b\nc", "é"},
-		nums       = {1, 0, -2},
-		scores     = scores,
-		by_int     = by_int,
-		created_at = time.unix(1_700_000_000, 123_000_000),
-		uid        = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10},
-		raw_bytes  = []u8{0xDE, 0xAD, 0xBE, 0xEF},
-		hex_data   = model.Hex([]u8{0x0A, 0xFF}),
-		dyn_val    = rules.Node_Ref{&ref_doc, tape.ROOT},
-	}
-
-	dopts_cases := [?]model.Dump_Opts{
-		{},
-		{exclude_none = true},
-		{exclude_defaults = true},
-		{exclude_unset = true},
-		{redact = true},
-		{redact = true, redact_mask = "<MASK>"},
-		{redact_paths = []string{"/leaf_ptr/label", "/tags/1"}, redact_mask = "X"},
-		{check = true},
-	}
 	for spec in msgpack.Spec {
-		for dopts in dopts_cases {
-			expect_mp_dump_parity(t, &m, &rec, spec, dopts, {})
-			expect_mp_dump_parity(t, &m, &rec, spec, dopts, {sort_keys = true})
+		for dopts in testkit.model_dump_opts_cases() {
+			expect_mp_dump_parity(t, &fix.m, &fix.rec, spec, dopts, {})
+			expect_mp_dump_parity(t, &fix.m, &fix.rec, spec, dopts, {sort_keys = true})
 		}
 	}
+
+	testkit.model_expect_redaction(t, &fix, proc(m: ^model.Model(testkit.Model_Record), v: ^testkit.Model_Record, opts: model.Dump_Opts) -> ([]u8, model.Error) {
+		return msgpack.dump(m, v, .Msgpack, opts)
+	})
 
 	// Stream load round-trip on a simpler loadable model (including defaults, constraints, timestamps, and `Fields_Set`).
 	Item :: struct {
@@ -295,7 +92,7 @@ msgpack_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
 	defer model.destroy(&im)
 	testing.expect_value(t, icerr, nil)
 
-	src_item := Item {
+	src_item := Item{
 		name       = "widget",
 		count      = 42,
 		score      = 3.5,
@@ -398,12 +195,8 @@ msgpack_model_specs_dups_diagnostics_and_errors :: proc(t: ^testing.T) {
 	_, d4 := msgpack.dump(&m, &v, .Msgpack, {}, {indent = 2})
 	testing.expect(t, d4 != nil)
 
+	fail_sink := testkit.eof_sink()
 	testing.expect(t, msgpack.dump_to({}, &m, &v) != nil)
-	fail_sink := io.Writer {
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
 	testing.expect(t, msgpack.dump_to(fail_sink, &m, &v) != nil)
 	testing.expect(t, msgpack.dump_to(fail_sink, (^model.Model(Simple))(nil), &v) != nil)
 	testing.expect(t, msgpack.dump_to(fail_sink, &m, (^Simple)(nil)) != nil)
@@ -482,7 +275,7 @@ msgpack_model_direct_dump_spill_capture_keys_and_temp_zero :: proc(t: ^testing.T
 	extra["k2"] = "captured-value"
 	extra["k3"] = true
 
-	big := Big {
+	big := Big{
 		long_field_name_exceeding_thirty_one_bytes_fixstr_limit = "long-key-ok",
 		utf8_key_field                                          = -99999,
 		items                                                   = items,

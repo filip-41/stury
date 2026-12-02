@@ -700,7 +700,7 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, mp_doc.nodes[mp_p].kind, tape.Kind.Bytes)
 	testing.expect(t, bytes.equal(tape.span_bytes(&mp_doc, mp_doc.nodes[mp_p].lo, mp_doc.nodes[mp_p].n), raw_want[:]))
 
-	// Through `query.Value` -> `engine.write_value`: binary targets emit native `.Bytes`, text targets emit RFC 4648 base64!
+	// Through `query.Value` -> `engine.value_to_document` + `engine.write`: binary targets emit native `.Bytes`, text targets emit RFC 4648 base64!
 	h: query.Heap
 	query.heap_init(&h, context.allocator)
 	defer query.heap_destroy(&h)
@@ -709,7 +709,10 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 	defer query.release(&h, qv)
 
 	// Write `query.Value` back to CBOR and verify native `.Bytes`.
-	cbor_out, cwerr := engine.write_value(&h, qv, cbor.Spec.Cbor)
+	cbor_vdoc, cverr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(cbor.Spec.Cbor))
+	testing.expect_value(t, cverr, write.Error(nil))
+	defer tape.destroy(&cbor_vdoc)
+	cbor_out, _, cwerr := engine.write(&cbor_vdoc, cbor.Spec.Cbor)
 	testing.expect_value(t, cwerr, write.Error(nil))
 	defer delete(cbor_out)
 	cdoc, cberr := engine.build(cbor_out, cbor.Spec.Cbor)
@@ -721,7 +724,10 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(tape.span_bytes(&cdoc, cdoc.nodes[cp].lo, cdoc.nodes[cp].n), raw_want[:]))
 
 	// Write `query.Value` back to MessagePack and verify native `.Bytes`.
-	mp_out, mwerr := engine.write_value(&h, qv, msgpack.Spec.Compact)
+	mp_vdoc, mverr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(msgpack.Spec.Compact))
+	testing.expect_value(t, mverr, write.Error(nil))
+	defer tape.destroy(&mp_vdoc)
+	mp_out, _, mwerr := engine.write(&mp_vdoc, msgpack.Spec.Compact)
 	testing.expect_value(t, mwerr, write.Error(nil))
 	defer delete(mp_out)
 	mdoc2, mberr2 := engine.build(mp_out, msgpack.Spec.Msgpack)
@@ -734,8 +740,11 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 
 	// Text targets emit RFC 4648 base64 (`"3q2+7w=="`).
 	for text_spec in ([?]engine.Spec{json.Spec.Json, yaml.Spec.Yaml_1_2, toml.Spec.Toml_1_0}) {
-		tout, twerr := engine.write_value(&h, qv, text_spec)
-		testing.expectf(t, twerr == nil, "write_value %v err: %v", text_spec, twerr)
+		tvdoc, tverr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(text_spec))
+		testing.expectf(t, tverr == nil, "value_to_document %v err: %v", text_spec, tverr)
+		defer tape.destroy(&tvdoc)
+		tout, _, twerr := engine.write(&tvdoc, text_spec)
+		testing.expectf(t, twerr == nil, "write %v err: %v", text_spec, twerr)
 		defer delete(tout)
 		testing.expectf(t, strings.contains(string(tout), "3q2+7w=="), "%v got %q", text_spec, string(tout))
 	}

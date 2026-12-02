@@ -1,7 +1,6 @@
 package yaml
 
 import "base:intrinsics"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -28,12 +27,6 @@ YAML_BLOCK_SLOP :: 1024
 #assert(1 + YAML_LINE_MAX + 16 + (YAML_FAST_KEY_MAX + 2) + 16 + (YAML_INLINE_STR_MAX + 2) + 16 <= YAML_BLOCK_SLOP)
 
 @(private)
-YAML_NULL_TEXT :: u32le('n') | u32le('u') << 8 | u32le('l') << 16 | u32le('l') << 24
-@(private)
-YAML_TRUE_TEXT :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
-@(private)
-YAML_FALSE_TEXT :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
-@(private)
 YAML_NAN_TEXT :: u32le('.') | u32le('n') << 8 | u32le('a') << 16 | u32le('n') << 24
 @(private)
 YAML_INF_TEXT :: u32le('.') | u32le('i') << 8 | u32le('n') << 16 | u32le('f') << 24
@@ -49,8 +42,7 @@ YAML_PENDING_DASH :: u8(2)
 
 @(private)
 Fast_Yaml :: struct {
-	out:          write.Out,
-	oom_scratch:  [^]u8,
+	using fast:   write.Fast_Out,
 	indents:      [tape.DEFAULT_DEPTH + 4]int,
 	step:         int,
 	val_ind:      int,
@@ -70,32 +62,6 @@ fast_yaml_init :: #force_inline proc "contextless" (fy: ^Fast_Yaml, opts: Write_
 	fy.indents[0] = 0
 	fy.indents[1] = 0
 	fy.json_dialect = write_dialect(opts) == .Json
-}
-
-@(private)
-yaml_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
-	intrinsics.unaligned_store((^u32le)(p), YAML_NULL_TEXT)
-	return p[4:]
-}
-
-@(private)
-yaml_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	if b {
-		intrinsics.unaligned_store((^u32le)(p), YAML_TRUE_TEXT)
-		return p[4:]
-	}
-	intrinsics.unaligned_store((^u64le)(p), YAML_FALSE_TEXT)
-	return p[5:]
-}
-
-@(private)
-yaml_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_i64(p, v):]
-}
-
-@(private)
-yaml_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_u64(p, v):]
 }
 
 // Inline single-pass emitter for short ASCII single-line YAML strings (`<= YAML_INLINE_STR_MAX` B, no `'`).
@@ -346,7 +312,16 @@ fast_put_member_key_slow :: #force_no_inline proc(
 	explicit := len(name) > KEY_MAX
 	shape, valid := shape_of(name, Place{flow = !PRETTY, key = true, ascii = ASCII})
 	if !valid {
-		return fast_resync_fail(fy)
+		return write.fast_resync_fail(&fy.fast)
+	}
+	if fy.on_stack {
+		need := 6 * len(name) + fy.key_ind + 32 + slop
+		if explicit || len(name) > 512 || !write.fast_ensure_heap(&fy.fast, need) {
+			if fy.on_stack && !write.fast_spill_to_heap(&fy.fast, max(len(name) + fy.key_ind + 64 + slop, write.ROOM_MAX)) {
+				sc := fy.oom_scratch
+				return sc, sc, sc, true
+			}
+		}
 	}
 	if explicit {
 		put_str(&fy.out, "? ")
@@ -366,7 +341,7 @@ fast_put_member_key_slow :: #force_no_inline proc(
 	} else {
 		put_str(&fy.out, ": ")
 	}
-	return fast_resync_room(fy, slop, true)
+	return write.fast_resync_room(&fy.fast, slop)
 }
 
 @(private)
@@ -383,7 +358,7 @@ fast_put_string_sync :: #force_no_inline proc(
 		explicit := len(s) > KEY_MAX
 		shape, valid := shape_of(s, Place{flow = !PRETTY, key = true, ascii = ASCII})
 		if !valid {
-			return fast_resync_fail(fy)
+			return write.fast_resync_fail(&fy.fast)
 		}
 		if explicit {
 			put_str(&fy.out, "? ")
@@ -400,50 +375,51 @@ fast_put_string_sync :: #force_no_inline proc(
 				write.put_byte(&fy.out, ' ')
 			}
 		}
-		return fast_resync_room(fy, slop, true)
+		return write.fast_resync_room(&fy.fast, slop)
 	}
 	fy.held_space = false
 	shape, valid := shape_of(s, Place{flow = !PRETTY, key = false, block = PRETTY, ascii = ASCII})
 	if !valid {
-		return fast_resync_fail(fy)
+		return write.fast_resync_fail(&fy.fast)
+	}
+	if fy.on_stack {
+		// Spill conservatively whenever the encoded scalar or block indentation could exceed the stack buffer.
+		if shape == .Literal || shape == .Folded || len(s) > 512 || 6 * len(s) + 32 + slop > fy.out.size - fy.out.cursor {
+			if !write.fast_spill_to_heap(&fy.fast, max(len(s) + 64 + slop, write.ROOM_MAX)) {
+				sc := fy.oom_scratch
+				return sc, sc, sc, true
+			}
+		}
 	}
 	when PRETTY {
 		if shape == .Literal || shape == .Folded {
 			put_block(&fy.out, s, shape, fy.val_ind if fy.val_ind > 0 else fy.step)
 			fy.ended_nl = true
-			return fast_resync_room(fy, slop, true)
+			return write.fast_resync_room(&fy.fast, slop)
 		}
 	}
 	put_scalar(&fy.out, s, shape, ASCII)
-	return fast_resync_room(fy, slop, true)
+	return write.fast_resync_room(&fy.fast, slop)
 }
 
 @(private)
 fast_buf_state :: #force_inline proc "contextless" (fy: ^Fast_Yaml, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	out := &fy.out
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
+	return write.fast_buf_state(&fy.fast, slop)
 }
 
 @(private)
 fast_sync_cursor :: #force_inline proc "contextless" (fy: ^Fast_Yaml, buf, p: [^]u8) {
-	fy.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.fast_sync_cursor(&fy.fast, buf, p)
 }
 
 @(private)
 fast_has_err :: #force_inline proc "contextless" (fy: ^Fast_Yaml) -> bool {
-	return fy.out.err != nil
+	return write.fast_has_err(&fy.fast)
 }
 
 @(private, cold)
-fast_grow_flow :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	fy.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&fy.out, need)
-	out := &fy.out
-	if intrinsics.expect(q == nil, false) {
-		s := fy.oom_scratch
-		return s, s, s
-	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
+fast_grow_flow :: #force_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return write.fast_grow(&fy.fast, buf, p, need, slop)
 }
 
 @(private, cold)
@@ -453,56 +429,24 @@ fast_grow_block :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, need, sl
 	if hold {
 		cur -= 1
 	}
-	fy.out.cursor = cur
-	q := write.room(&fy.out, max(need, slop) + 1)
-	out := &fy.out
-	if intrinsics.expect(q == nil, false) {
-		s := fy.oom_scratch
-		return s, s, s
-	}
-	if hold {
-		q[0] = ' '
-		q = q[1:]
-		out.cursor += 1
+	nb, np, nl := write.fast_grow(&fy.fast, buf, buf[cur:], max(need, slop) + 1, slop)
+	if hold && fy.out.err == nil {
+		np[0] = ' '
+		np = np[1:]
+		fy.out.cursor += 1
 		fy.held_space = true
 	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
+	return nb, np, nl
 }
 
 @(private, cold)
 fast_put_spaces_long :: #force_no_inline proc(fy: ^Fast_Yaml, buf, p: [^]u8, n, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	fy.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	put_run(&fy.out, n, ' ')
-	q := write.room(&fy.out, slop)
-	out := &fy.out
-	if intrinsics.expect(q == nil, false) {
+	if !write.fast_ensure_heap(&fy.fast, n + slop + 16) {
 		s := fy.oom_scratch
 		return s, s, s
 	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
-}
-
-@(private, require_results)
-fast_resync_fail :: #force_inline proc "contextless" (fy: ^Fast_Yaml) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fy.out
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := fy.oom_scratch
-		return sc, sc, sc, false
-	}
-	return out.buf, out.buf[out.cursor:], out.buf, false
-}
-
-@(private, require_results)
-fast_resync_room :: #force_inline proc(fy: ^Fast_Yaml, slop: int, check_room: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fy.out
-	if check_room && out.size - out.cursor < slop {
-		if out.err == nil {
-			_ = write.room(out, slop)
-		}
-		if intrinsics.expect(out.buf == nil, false) {
-			sc := fy.oom_scratch
-			return sc, sc, sc, true
-		}
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+	put_run(&fy.out, n, ' ')
+	nb, np, nl, _ := write.fast_resync_room(&fy.fast, slop)
+	return nb, np, nl
 }

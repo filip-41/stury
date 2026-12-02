@@ -34,7 +34,7 @@ Run :: struct {
 	frames:     [dynamic]Eval_Frame,
 	path_segs:  [dynamic]Path_Seg,
 	path_buf:   strings.Builder,
-	re_cache:   Dyn_Regex_Cache,
+	re_cache:   query.Regex_Cache,
 }
 
 run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, opts := Eval_Options{}) {
@@ -61,7 +61,7 @@ run_destroy :: proc(run: ^Run) {
 		delete(run.frames)
 		delete(run.path_segs)
 		strings.builder_destroy(&run.path_buf)
-		dyn_regex_destroy(&run.re_cache)
+		query.regex_cache_destroy(&run.re_cache)
 	}
 	run^ = {}
 }

@@ -18,11 +18,13 @@ REGEX_CACHED :: 64 // the patterns `regex_cache_trim` keeps, past which it start
 
 @(private)
 Cached_Regex :: struct {
-	pattern: string, // in the cache's arena
-	dialect: Regex_Dialect,
-	flags:   Regex_Flags,
-	re:      ^Regex, // in the cache's arena, nil for a pattern that did not compile
-	failure: string, // the matcher's message for such a pattern, in the cache's arena
+	pattern:   string, // in the cache's arena
+	dialect:   Regex_Dialect,
+	flags:     Regex_Flags,
+	automaton: bool,
+	spans:     bool,
+	re:        ^Regex, // in the cache's arena, nil for a pattern that did not compile
+	failure:   string, // the matcher's message for such a pattern, in the cache's arena
 }
 
 // The patterns a run compiled, the ones that did not compile among them, and the matcher's working memory, which live
@@ -39,10 +41,10 @@ Regex_Cache :: struct {
 // The compiled `pattern` under `dialect` and `flags`, from the cache or compiled now. A pattern that does not compile
 // fails with `.Pattern`, `.Match`, `a` the pattern and `detail` the matcher's message, which lives until the cache's
 // next failure. The failure is cached as the pattern is.
-regex_compile :: proc(h: ^Heap, c: ^Regex_Cache, pattern: Value, dialect: Regex_Dialect, flags: Regex_Flags) -> (re: ^Regex, status: Status) {
+regex_compile :: proc(h: ^Heap, c: ^Regex_Cache, pattern: Value, dialect: Regex_Dialect, flags: Regex_Flags, automaton := false, spans := true) -> (re: ^Regex, status: Status) {
 	text := text_of(pattern)
 	for &e in c.entries {
-		if e.pattern == text && e.dialect == dialect && e.flags == flags {
+		if e.pattern == text && e.dialect == dialect && e.flags == flags && e.automaton == automaton && e.spans == spans {
 			if e.re == nil {
 				return nil, regex_failed_with(h, c, e.failure, pattern)
 			}
@@ -56,11 +58,11 @@ regex_compile :: proc(h: ^Heap, c: ^Regex_Cache, pattern: Value, dialect: Regex_
 		c.ready = true
 	}
 	arena := mem.dynamic_arena_allocator(&c.arena)
-	compiled, err := regex.compile(text, dialect, flags, arena, heap_allocator(h), spans = true)
+	compiled, err := regex.compile(text, dialect, flags, arena, heap_allocator(h), automaton = automaton, spans = spans)
 	if err.kind == .Memory {
 		return nil, fail_memory(h)
 	}
-	entry := Cached_Regex{dialect = dialect, flags = flags}
+	entry := Cached_Regex{dialect = dialect, flags = flags, automaton = automaton, spans = spans}
 	kept: runtime.Allocator_Error
 	entry.pattern, kept = strings.clone(text, arena)
 	if kept == nil {

@@ -532,3 +532,40 @@ element_key_guards_root_no_node_and_oob :: proc(t: ^testing.T) {
 	vk, vok := tape.element_key(&doc, tape.Node_Index(2))
 	testing.expect(t, vok && vk == tape.Node_Index(1))
 }
+
+@(test)
+member_element_and_node_text_guard_oob_indices :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [16]u8
+
+	empty := tape.Document{format = &TWICE}
+	er := tape.Reader{&empty, nil}
+	for at in ([?]tape.Node_Index{tape.ROOT, tape.Node_Index(1), tape.Node_Index(42), tape.NO_NODE}) {
+		m, mp := tape.member(er, at, "a")
+		testing.expect(t, m == tape.NO_NODE && mp == .Missing)
+		e, ep := tape.element(er, at, 0)
+		testing.expect(t, e == tape.NO_NODE && ep == .Missing)
+		s, ok := tape.node_text(&empty, at, buf[:])
+		testing.expect(t, !ok && s == "")
+	}
+
+	nodes := [3]tape.Node{
+		container(0, 3, 1, .Object),
+		scalar(0, 1, .String, .Key),
+		scalar(1, 1, .String),
+	}
+	doc := tape.Document{src = transmute([]u8)string("ab"), nodes = nodes[:], format = &TWICE}
+	r := tape.Reader{&doc, nil}
+	for at in ([?]tape.Node_Index{tape.Node_Index(len(nodes)), tape.Node_Index(100), tape.Node_Index(max(u32) - 1), tape.NO_NODE}) {
+		m, mp := tape.member(r, at, "a")
+		testing.expect(t, m == tape.NO_NODE && mp == .Missing)
+		e, ep := tape.element(r, at, 0)
+		testing.expect(t, e == tape.NO_NODE && ep == .Missing)
+		s, ok := tape.node_text(&doc, at, buf[:])
+		testing.expect(t, !ok && s == "")
+	}
+	v, vp := tape.member(r, tape.ROOT, "a")
+	testing.expect(t, v == 2 && vp == .Found)
+	s, ok := tape.node_text(&doc, v, buf[:])
+	testing.expect(t, ok && s == "b")
+}

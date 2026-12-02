@@ -1,14 +1,13 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:math"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "stury:engine"
+import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -114,7 +113,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Json:
 		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if (o.to_framing == .Lines && (o.compact || strings.equal_fold(o.to_name, "ndjson"))) else .None)
 		return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, framing = fr}
-	case .Toml:    return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Toml:    return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Xml:     return {indent = ind, tab = tab, ascii = o.ascii}
 	case .Dsv:     return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = o.dsv_out if o.dsv_out_set else nil}
 	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
@@ -124,8 +123,21 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	return {}
 }
 
-write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, sort_keys, compact, no_header: bool, node: tape.Node_Index, alloc: runtime.Allocator) -> engine.Write_Error {
-	opts := engine.Render_Options{node = node, sort_keys = sort_keys, compact = compact, no_header = no_header}
+@(private)
+dyn_bytes_writer :: proc(out: ^[dynamic]u8) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		#partial switch mode {
+		case .Query: return io.query_utility({.Write})
+		case .Write:
+			if _, err := append((^[dynamic]u8)(data), ..p); err != nil { return 0, .Short_Write }
+			return i64(len(p)), .None
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = out}
+}
+
+write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> engine.Write_Error {
 	switch kind {
 	case .Table:    return engine.write_table_to(sink_w, doc, opts, alloc)
 	case .Markdown: return engine.write_markdown_to(sink_w, doc, opts, alloc)
@@ -134,14 +146,13 @@ write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output
 	return tape.Bad_Option{"to"}
 }
 
-write_doc_render :: proc(doc: ^tape.Document, kind: Output_Render, sort_keys, compact, no_header: bool, node: tape.Node_Index, alloc: runtime.Allocator) -> ([]u8, engine.Write_Error) {
-	opts := engine.Render_Options{node = node, sort_keys = sort_keys, compact = compact, no_header = no_header}
-	switch kind {
-	case .Table:    return engine.write_table(doc, opts, alloc)
-	case .Markdown: return engine.write_markdown(doc, opts, alloc)
-	case .None:
+write_doc_render :: proc(doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> ([]u8, engine.Write_Error) {
+	out := make([dynamic]u8, alloc)
+	if err := write_doc_render_to(dyn_bytes_writer(&out), doc, kind, opts, alloc); err != nil {
+		delete(out)
+		return nil, err
 	}
-	return nil, tape.Bad_Option{"to"}
+	return out[:], nil
 }
 
 // Parses `$JQ_COLORS` as jq's `jq_set_colors`.
@@ -197,75 +208,6 @@ append_colored :: proc(out: ^[dynamic]u8, cfg: ^Render_Config, slot: int, text: 
 	color_wrap(out, cfg, slot, false)
 }
 
-jq_double :: proc(buf: []u8, f: f64) -> string {
-	if math.is_nan(f) { return "null" }
-	x := clamp(f, -max(f64), max(f64))
-	n := 0
-	if x < 0 || (x == 0 && (transmute(u64)x >> 63) != 0) {
-		if x != 0 { buf[0] = '-'; n = 1 }
-		x = -x
-	}
-	if x == 0 {
-		buf[n] = '0'
-		return string(buf[:n + 1])
-	}
-	ebuf: [32]u8
-	s := strconv.write_float(ebuf[:], x, 'e', -1, 64, {})
-	digits: [17]u8
-	count, e_idx := 0, 0
-	for c, k in transmute([]u8)s {
-		if c == 'e' {
-			e_idx = k
-			break
-		}
-		if c != '.' {
-			digits[count] = c
-			count += 1
-		}
-	}
-	exp, _ := strconv.parse_int(s[e_idx + 1:], 10)
-	for count > 1 && digits[count - 1] == '0' {
-		count -= 1
-	}
-	point := exp + 1
-	if point <= -4 || point > count + 15 {
-		buf[n] = digits[0]
-		n += 1
-		if count > 1 {
-			buf[n] = '.'
-			copy(buf[n + 1:], digits[1:count])
-			n += count
-		}
-		e := point - 1
-		buf[n], buf[n + 1] = 'e', '-' if e < 0 else '+'
-		n += 2
-		ea := abs(e)
-		if ea < 10 { buf[n] = '0'; n += 1 }
-		tmp: [8]u8
-		es := strconv.write_int(tmp[:], i64(ea), 10)
-		copy(buf[n:], es)
-		return string(buf[:n + len(es)])
-	}
-	if point <= 0 {
-		buf[n], buf[n + 1] = '0', '.'
-		n += 2
-		for _ in 0 ..< -point { buf[n] = '0'; n += 1 }
-		copy(buf[n:], digits[:count])
-		return string(buf[:n + count])
-	}
-	if point >= count {
-		copy(buf[n:], digits[:count])
-		n += count
-		for _ in 0 ..< point - count { buf[n] = '0'; n += 1 }
-		return string(buf[:n])
-	}
-	copy(buf[n:], digits[:point])
-	n += point
-	buf[n] = '.'
-	copy(buf[n + 1:], digits[point:count])
-	return string(buf[:n + 1 + count - point])
-}
-
 @(private = "file")
 append_bulk_spaces :: #force_inline proc(out: ^[dynamic]u8, n: int) {
 	for rem := n; rem > 0; {
@@ -296,149 +238,6 @@ append_indent_nl :: #force_inline proc(out: ^[dynamic]u8, cfg: ^Render_Config, d
 }
 
 @(private = "file")
-has_noncanonical_escapes :: proc "contextless" (raw: []u8) -> bool {
-	for pos := 0; pos < len(raw); {
-		rel := bytes.index_byte(raw[pos:], '\\')
-		if rel < 0 { return false }
-		esc := pos + rel + 1
-		if esc >= len(raw) || raw[esc] == 'u' || raw[esc] == '/' {
-			return true
-		}
-		pos = esc + 1
-	}
-	return false
-}
-
-@(private = "file")
-is_canonical_json_str :: #force_inline proc "contextless" (raw: []u8, spelling: u16) -> bool {
-	if bytes.index_byte(raw, 0x7f) >= 0 {
-		return false
-	}
-	if spelling & tape.SPELLING_DECODE != 0 {
-		return !has_noncanonical_escapes(raw)
-	}
-	return true
-}
-
-@(private = "file")
-Fast_Node_Frame :: struct {
-	end_idx:    int,
-	is_obj:     bool,
-	need_comma: bool,
-	expect_val: bool,
-}
-
-// Single-pass strict JSON serializer for `.Node` subtrees. Checks non-canonical escapes (`\/`, `\uXXXX`)
-// only on string/key nodes flagged with `tape.SPELLING_DECODE`, and falls back when any object contains
-// duplicate keys; restores `buf` and returns false on fallback.
-@(private = "file")
-append_fast_json_node :: proc(buf: ^[dynamic]u8, db: ^query.Doc_Block, root_idx: int, pretty: bool, alloc: runtime.Allocator) -> bool #no_bounds_check {
-	if db == nil { return false }
-	doc := &db.doc
-	if doc.format == nil || doc.format.id != tape.FORMAT_ID_JSON || doc.partial != nil ||
-	   doc.flags & {.Tolerated, .Held, .Stopped, .Cut} != {} {
-		return false
-	}
-	nodes := doc.nodes
-	if root_idx < 0 || root_idx >= len(nodes) { return false }
-	root := nodes[root_idx]
-	if root.role != .Value { return false }
-	end_idx := root_idx + int(root.n)
-	if end_idx > len(nodes) || end_idx <= root_idx { return false }
-
-	saved := len(buf)
-	src := doc.src
-	reader := tape.Reader{doc = doc, index = &db.index}
-	frames: [64]Fast_Node_Frame = ---
-	depth := 0
-	for idx := root_idx; idx < end_idx; idx += 1 {
-		for depth > 0 && idx >= frames[depth - 1].end_idx {
-			depth -= 1
-			f := &frames[depth]
-			if pretty {
-				if _, aerr := append(buf, '\n'); aerr != nil { resize(buf, saved); return false }
-				append_bulk_spaces(buf, depth * 2)
-			}
-			if _, aerr := append(buf, '}' if f.is_obj else ']'); aerr != nil { resize(buf, saved); return false }
-		}
-		if depth > 0 {
-			top := &frames[depth - 1]
-			if top.expect_val {
-				top.expect_val = false
-			} else {
-				if top.need_comma {
-					if _, aerr := append(buf, ','); aerr != nil { resize(buf, saved); return false }
-				}
-				top.need_comma = true
-				if pretty {
-					if _, aerr := append(buf, '\n'); aerr != nil { resize(buf, saved); return false }
-					append_bulk_spaces(buf, depth * 2)
-				}
-			}
-		}
-
-		t := nodes[idx]
-		if t.role == .Key {
-			if depth <= 0 || !frames[depth - 1].is_obj { resize(buf, saved); return false }
-			raw := src[t.lo:][:t.n]
-			if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
-			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, ..raw); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, "\": " if pretty else "\":"); aerr != nil { resize(buf, saved); return false }
-			frames[depth - 1].expect_val = true
-			continue
-		}
-		if t.role != .Value { resize(buf, saved); return false }
-		#partial switch t.kind {
-		case .Null:
-			if _, aerr := append(buf, "null"); aerr != nil { resize(buf, saved); return false }
-		case .False:
-			if _, aerr := append(buf, "false"); aerr != nil { resize(buf, saved); return false }
-		case .True:
-			if _, aerr := append(buf, "true"); aerr != nil { resize(buf, saved); return false }
-		case .Number:
-			if t.spelling & (tape.SPELLING_DECODE | tape.NUMBER_KIND) != 0 { resize(buf, saved); return false }
-			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
-		case .String:
-			raw := src[t.lo:][:t.n]
-			if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
-			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, ..raw); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
-		case .Array, .Object:
-			is_obj := t.kind == .Object
-			if t.n <= 1 {
-				if _, aerr := append(buf, "{}" if is_obj else "[]"); aerr != nil { resize(buf, saved); return false }
-				continue
-			}
-			if is_obj && (t.spelling & tape.MAX_CHILDREN) != 1 {
-				c, p, cerr := tape.children(reader, tape.Node_Index(idx), alloc)
-				unique := cerr == nil && p == .Found && c.once && c.keys_n == 0
-				tape.destroy_children(&c)
-				if !unique { resize(buf, saved); return false }
-			}
-			if depth >= len(frames) { resize(buf, saved); return false }
-			if _, aerr := append(buf, '{' if is_obj else '['); aerr != nil { resize(buf, saved); return false }
-			frames[depth] = {end_idx = idx + int(t.n), is_obj = is_obj}
-			depth += 1
-		case:
-			resize(buf, saved)
-			return false
-		}
-	}
-	for depth > 0 {
-		depth -= 1
-		f := &frames[depth]
-		if pretty {
-			if _, aerr := append(buf, '\n'); aerr != nil { resize(buf, saved); return false }
-			append_bulk_spaces(buf, depth * 2)
-		}
-		if _, aerr := append(buf, '}' if f.is_obj else ']'); aerr != nil { resize(buf, saved); return false }
-	}
-	return true
-}
-
-@(private = "file")
 write_json_scalar :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, cfg: ^Render_Config) -> query.Status {
 	#partial switch query.type_of(v) {
 	case .Absent, .Null: append_colored(out, cfg, 0, "null")
@@ -460,7 +259,7 @@ write_json_scalar :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value, cfg
 			return .Ok
 		}
 		color_wrap(out, cfg, 3, true)
-		st := query.write_json(h, out, v, {double = jq_double})
+		st := query.write_json(h, out, v, {double = jq.jq_double})
 		color_wrap(out, cfg, 3, false)
 		return st
 	}
@@ -495,8 +294,8 @@ render_value_to_emitter :: proc(
 		if cfg.seq { append(scratch, 0x1e) }
 		if t := query.type_of(v); t != .Array && t != .Object {
 			if st = write_json_scalar(h, scratch, v, cfg); st != .Ok { return st, false }
-		} else if v.kind == .Node && !cfg.no_fast_json && !cfg.sort_keys && !cfg.ascii && !cfg.color && (cfg.compact || (!cfg.tab && cfg.indent == 2)) &&
-		          append_fast_json_node(scratch, (^query.Doc_Block)(v.p), int(v.n), !cfg.compact, h.allocator) {
+		} else if v.kind == .Node && v.p != nil && !cfg.no_fast_json && !cfg.sort_keys && !cfg.ascii && !cfg.color && (cfg.compact || (!cfg.tab && cfg.indent == 2)) &&
+		          engine.append_fast_json_node(scratch, &(^query.Doc_Block)(v.p).doc, int(v.n), .Compact if cfg.compact else .Pretty2, false, &(^query.Doc_Block)(v.p).index, h.allocator) {
 			// Rendered directly from strict JSON tape in a single pass.
 		} else {
 			local_stack: [dynamic]Render_Frame

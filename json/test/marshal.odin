@@ -27,12 +27,6 @@ Mode :: enum u8 {
 Flags :: bit_set[Mode]
 
 @(private = "file")
-Inner :: struct {
-	a: int,
-	b: string,
-}
-
-@(private = "file")
 Either :: union {
 	int,
 	string,
@@ -52,42 +46,61 @@ Kitchen :: struct {
 	list:    []int,
 	dyn:     [dynamic]string,
 	fixed:   [3]u8,
-	inner:   Inner,
-	ptr:     ^Inner,
+	inner:   testkit.Marshal_Inner,
+	ptr:     ^testkit.Marshal_Inner,
 	maybe:   Maybe(int),
 	either:  Either,
 	table:   map[string]int,
 	by_int:  map[int]bool,
 	by_mode: map[Mode]string,
-	renamed: int `json:"other"`,
-	hidden:  int `json:"-"`,
-	empty:   string `json:",omitempty"`,
+	renamed: int        `json:"other"`,
+	hidden:  int        `json:"-"`,
+	empty:   string     `json:",omitempty"`,
 	unset:   Maybe(int) `json:",omitunset"`,
 	at:      time.Time,
-	nested:  [][]Inner,
+	nested:  [][]testkit.Marshal_Inner,
 }
 
 @(private = "file")
-Chain :: struct {
-	next: ^Chain,
+marshal_text :: proc(t: ^testing.T, value: ^$T, opts := json.Write_Options{}, plan: ^json.Plan = nil, loc := #caller_location) -> (text: string, ok: bool) {
+	raw, err := json.marshal(value, opts, plan, context.temp_allocator)
+	testing.expectf(t, err == nil, "marshal: %v", err, loc = loc)
+	return string(raw), err == nil
 }
 
 @(private = "file")
-marshal_text :: proc(t: ^testing.T, value: ^$T, opts := json.Write_Options{}, plan: ^json.Plan = nil) -> (text: string, ok: bool) {
-	bytes, err := json.marshal(value, opts, plan, context.temp_allocator)
-	testing.expectf(t, err == nil, "marshal: %v", err)
-	return string(bytes), err == nil
+expect_float_parity :: proc(t: ^testing.T, value: $F, $bit_size: int, label: string, loc := #caller_location) {
+	v := value
+	got, ok := marshal_text(t, &v, loc = loc)
+	if !ok {
+		return
+	}
+	buf: [64]u8
+	raw := strconv.write_float(buf[:62], f64(value), 'g', -1, bit_size, {})
+	has_dot := false
+	for c in transmute([]u8)raw {
+		if c == '.' || c == 'e' || c == 'E' {
+			has_dot = true
+			break
+		}
+	}
+	want := raw
+	if !has_dot {
+		buf[len(raw)], buf[len(raw) + 1] = '.', '0'
+		want = string(buf[:len(raw) + 2])
+	}
+	testing.expectf(t, got == want, "%s %v: got %q, want %q", label, value, got, want, loc = loc)
 }
 
 @(test)
 a_marshalled_value_reads_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	context.allocator = context.temp_allocator
-	extra := Inner{7, "x\ny"}
+	extra := testkit.Marshal_Inner{7, "x\ny"}
 	k := Kitchen{
 		name = "kitchen \"sink\"", count = -5, big = max(u64), neg = -128, ratio = 0.1, small = 1.5, ok = true, mode = .Auto, flags = {.Off, .Auto},
 		list = []int{1, 2, 3}, fixed = {9, 8, 7}, inner = {1, "in"}, ptr = &extra, maybe = 4, either = "s", renamed = 11, hidden = 99,
-		at = time.unix(1_700_000_000, 5_000_000), nested = [][]Inner{{{1, "a"}}, {}},
+		at = time.unix(1_700_000_000, 5_000_000), nested = [][]testkit.Marshal_Inner{{{1, "a"}}, {}},
 	}
 	append(&k.dyn, "p", "q")
 	k.table["one"], k.table["two"] = 1, 2
@@ -113,18 +126,8 @@ a_marshalled_value_reads_back :: proc(t: ^testing.T) {
 		testing.expectf(t, len(again) == len(text), "a second write differs in length:\n%s\n%s", text, again)
 	}
 	text, _ := marshal_text(t, &k)
-	testing.expectf(t, !contains(text, `"hidden"`) && !contains(text, `"empty"`) && !contains(text, `"unset"`) && contains(text, `"other":11`), "tags: %s", text)
-	testing.expectf(t, contains(text, `"flags":["Off","Auto"]`) && contains(text, `"mode":"Auto"`) && contains(text, `"by_int":{`), "enums: %s", text)
-}
-
-@(private = "file")
-contains :: proc(s, sub: string) -> bool {
-	for i in 0 ..= len(s) - len(sub) {
-		if s[i:][:len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	testing.expectf(t, !strings.contains(text, `"hidden"`) && !strings.contains(text, `"empty"`) && !strings.contains(text, `"unset"`) && strings.contains(text, `"other":11`), "tags: %s", text)
+	testing.expectf(t, strings.contains(text, `"flags":["Off","Auto"]`) && strings.contains(text, `"mode":"Auto"`) && strings.contains(text, `"by_int":{`), "enums: %s", text)
 }
 
 @(test)
@@ -145,23 +148,15 @@ enums_by_value_read_back :: proc(t: ^testing.T) {
 a_marshalled_chain_nests_without_recursion :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	context.allocator = context.temp_allocator
-	head: Chain
-	at := &head
-	for _ in 0 ..< 4000 {
-		at.next = new(Chain)
-		at = at.next
-	}
+	head: testkit.Marshal_Chain
+	testkit.marshal_fill_chain(&head, 4000)
 	text, ok := marshal_text(t, &head)
 	if !ok {
 		return
 	}
 	testing.expect_value(t, len(text), 4001 * len(`{"next":`) + len("null") + 4001)
-	deep: Chain
-	at = &deep
-	for _ in 0 ..< 20000 {
-		at.next = new(Chain)
-		at = at.next
-	}
+	deep: testkit.Marshal_Chain
+	testkit.marshal_fill_chain(&deep, 20000)
 	_, err := json.marshal(&deep, {}, nil, context.temp_allocator)
 	refused, is_refused := err.(write.Refused)
 	testing.expectf(t, is_refused && refused.why == .Malformed, "past the depth: %v", err)
@@ -203,7 +198,7 @@ marshal_edge_cases_plan_array_bits_enum_negzero :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 
 	// 1. Mismatched or zero Plan is refused with Bad_Option{"plan"}.
-	a := Inner{1, "x"}
+	a := testkit.Marshal_Inner{1, "x"}
 	wrong_plan, perr := json.plan_make(Kitchen)
 	testing.expect(t, perr == nil)
 	_, err := json.marshal(&a, {}, &wrong_plan)
@@ -276,35 +271,34 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 
 	// Valid strings with escapes, control chars, DEL (0x7f), 2/3/4-byte UTF-8 across short, mid, and long lengths.
 	Tricky_Strings :: struct {
-		empty:                      string,
-		short_esc:                  string,
-		short_utf8:                 string,
-		mid_clean_then_esc:         string,
-		mid_utf8_astral:            string,
-		long_with_utf8_and_escapes: string,
-		del_char:                   string,
+		empty:                              string,
+		short_esc:                          string,
+		short_utf8:                         string,
+		mid_clean_then_esc:                 string,
+		mid_utf8_astral:                    string,
+		long_with_utf8_and_escapes:         string,
+		del_char:                           string,
 		very_long_field_name_over_16_bytes: i64,
-		escaped_key:                i64 `json:"a\"b\nc"`,
-		utf8_key:                   i64 `json:"café"`,
+		escaped_key:                        i64 `json:"a\"b\nc"`,
+		utf8_key:                           i64 `json:"café"`,
 	}
 	ts := Tricky_Strings{
-		empty                      = "",
-		short_esc                  = "a\"b\\c\n\t\x01",
-		short_utf8                 = "é日😀",
-		mid_clean_then_esc         = "0123456789abcdef0123456789\"\\\r\n\x00\x1f",
-		mid_utf8_astral            = "prefix_0123456789_café_東京_🚀🎉_end",
-		long_with_utf8_and_escapes = strings.concatenate({strings.repeat("x", 4200), "\"\n", "é😀", strings.repeat("y", 100)}),
-		del_char                   = "before\x7fafter",
+		empty                              = "",
+		short_esc                          = "a\"b\\c\n\t\x01",
+		short_utf8                         = "é日😀",
+		mid_clean_then_esc                 = "0123456789abcdef0123456789\"\\\r\n\x00\x1f",
+		mid_utf8_astral                    = "prefix_0123456789_café_東京_🚀🎉_end",
+		long_with_utf8_and_escapes         = strings.concatenate({strings.repeat("x", 4200), "\"\n", "é😀", strings.repeat("y", 100)}),
+		del_char                           = "before\x7fafter",
 		very_long_field_name_over_16_bytes = 9_223_372_036_854_775_807,
-		escaped_key                = -9_223_372_036_854_775_808,
-		utf8_key                   = 42,
+		escaped_key                        = -9_223_372_036_854_775_808,
+		utf8_key                           = 42,
 	}
 	for opts in ([?]json.Write_Options{{}, {indent = 2}, {tab = true}, {ascii = true}, {indent = 2, ascii = true}}) {
 		text, ok := marshal_text(t, &ts, opts)
 		if !ok {
 			return
 		}
-		// Must round-trip identically through json.unmarshal AND match json.write of the parsed document.
 		back: Tricky_Strings
 		uerr := json.unmarshal(transmute([]u8)text, &back)
 		testing.expectf(t, uerr == nil && back == ts, "roundtrip opts=%v err=%v", opts, uerr)
@@ -322,26 +316,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 		1e-5, 1e20, math.F64_MAX, math.F64_MIN,
 	}
 	for fv in floats {
-		v := fv
-		got, ok := marshal_text(t, &v)
-		if !ok {
-			continue
-		}
-		buf: [64]u8
-		raw := strconv.write_float(buf[:62], fv, 'g', -1, 64, {})
-		has_dot := false
-		for c in transmute([]u8)raw {
-			if c == '.' || c == 'e' || c == 'E' {
-				has_dot = true
-				break
-			}
-		}
-		want := raw
-		if !has_dot {
-			buf[len(raw)], buf[len(raw) + 1] = '.', '0'
-			want = string(buf[:len(raw) + 2])
-		}
-		testing.expectf(t, got == want, "float %v: got %q, want %q", fv, got, want)
+		expect_float_parity(t, fv, 64, "float")
 	}
 	for bad_f in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
 		v := bad_f
@@ -355,7 +330,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	testing.expectf(t, f32ok && f32r.why == .No_Spelling, "non-finite f32: %v", f32err)
 
 	// Framing (.Lines, .Seq) and marshal_to sink.
-	item := Inner{7, "hi"}
+	item := testkit.Marshal_Inner{7, "hi"}
 	for framing in ([?]write.Record_Framing{.None, .Lines, .Seq}) {
 		got, ok := marshal_text(t, &item, {framing = framing})
 		if !ok {
@@ -370,12 +345,8 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	}
 
 	// Deep pretty indent (> 1024 spaces) exercises `fast_put_line_long`.
-	deep_head: Chain
-	at := &deep_head
-	for _ in 0 ..< 600 {
-		at.next = new(Chain)
-		at = at.next
-	}
+	deep_head: testkit.Marshal_Chain
+	testkit.marshal_fill_chain(&deep_head, 600)
 	deep_pretty, dpok := marshal_text(t, &deep_head, {indent = 2})
 	if dpok {
 		doc, berr := json.build(transmute([]u8)deep_pretty)
@@ -424,10 +395,6 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
 
-	Big_Enum :: enum u64 {
-		Low  = 1,
-		High = 1 << 63,
-	}
 	Sorted_Inner :: struct {
 		zeta:  []f64,
 		alpha: [3]i64,
@@ -436,10 +403,10 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 	Sorted_Doc :: struct {
 		z_field:                    i64,
 		a_field:                    string,
-		m_thirty_two_byte_key_name_:  [2]f64,
+		m_thirty_two_byte_key_name_: [2]f64,
 		b_inner:                    Sorted_Inner,
 		empty_all:                  struct {
-			x: string `json:",omitempty"`,
+			x: string     `json:",omitempty"`,
 			y: Maybe(int) `json:",omitunset"`,
 		},
 		nested_empty:               []struct {
@@ -447,15 +414,15 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 		},
 		dict_str:                   map[string]string,
 		dict_int:                   map[int]string,
-		dict_enum:                  map[Big_Enum]i64,
+		dict_enum:                  map[High_Enum]i64,
 	}
 
 	sd := Sorted_Doc{
-		z_field = -42,
-		a_field = "0123456789abcdef0123456789abcdef", // exact 32 B clean ASCII
+		z_field                     = -42,
+		a_field                     = "0123456789abcdef0123456789abcdef", // exact 32 B clean ASCII
 		m_thirty_two_byte_key_name_ = {-123.5, 45.0},
-		b_inner = {zeta = {1e-5, 0.25, -0.0, 999999.9999}, alpha = {10, -20, 30}},
-		nested_empty = {{}, {k = "live"}, {}},
+		b_inner                     = {zeta = {1e-5, 0.25, -0.0, 999999.9999}, alpha = {10, -20, 30}},
+		nested_empty                = {{}, {k = "live"}, {}},
 	}
 	sd.dict_str["b"] = "é"
 	sd.dict_str["aa"] = "clean_string_over_thirty_two_bytes_long!"
@@ -514,7 +481,6 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 			testing.expectf(t, sok && sr.why == .No_Spelling, "bad utf8 @%d opts=%v: %v", bad_off, opts, serr)
 		}
 	}
-	// Truncated lead byte at block boundary 15 followed by ASCII at 16, and exact 16-byte string ending in lead byte.
 	for lead_case in ([?]string{"0123456789abcde\xe3x", "0123456789abcde\xe3"}) {
 		lc := lead_case
 		_, lerr := json.marshal(&lc)
@@ -528,48 +494,10 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 		0.5, 0.25, 1e-1, 1e5, 999999.0, 999999.5, 999999.9999999999, 1000000.0, 1e6, 1e23, 1.7976931348623157e308,
 	}
 	for fv in f64_edges {
-		v := fv
-		got, gok := marshal_text(t, &v)
-		if !gok {
-			continue
-		}
-		buf: [64]u8
-		raw := strconv.write_float(buf[:62], fv, 'g', -1, 64, {})
-		has_dot := false
-		for c in transmute([]u8)raw {
-			if c == '.' || c == 'e' || c == 'E' {
-				has_dot = true
-				break
-			}
-		}
-		want := raw
-		if !has_dot {
-			buf[len(raw)], buf[len(raw) + 1] = '.', '0'
-			want = string(buf[:len(raw) + 2])
-		}
-		testing.expectf(t, got == want, "zmij f64 %v: got %q, want %q", fv, got, want)
+		expect_float_parity(t, fv, 64, "zmij f64")
 	}
 	for f32v in ([?]f32{0.0, -0.0, 1.40129846e-45, 1.1754942e-38, 1e-4, 9.999999e-5, 999999.5, 1e6, 3.4028235e38}) {
-		v := f32v
-		got, gok := marshal_text(t, &v)
-		if !gok {
-			continue
-		}
-		buf: [64]u8
-		raw := strconv.write_float(buf[:62], f64(f32v), 'g', -1, 32, {})
-		has_dot := false
-		for c in transmute([]u8)raw {
-			if c == '.' || c == 'e' || c == 'E' {
-				has_dot = true
-				break
-			}
-		}
-		want := raw
-		if !has_dot {
-			buf[len(raw)], buf[len(raw) + 1] = '.', '0'
-			want = string(buf[:len(raw) + 2])
-		}
-		testing.expectf(t, got == want, "zmij f32 %v: got %q, want %q", f32v, got, want)
+		expect_float_parity(t, f32v, 32, "zmij f32")
 	}
 
 	// Failing-allocator OOM sweep for `sort_keys = true` (covers both combined output+scratch and scratch-only failures).
@@ -637,11 +565,11 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 		m:   map[string]i64,
 	}
 	Box :: struct {
-		p:   Padded `json:",omitempty"`,
+		p:   Padded    `json:",omitempty"`,
 		sk:  Skip_Only `json:",omitempty"`,
-		v:   Views `json:",omitempty"`,
+		v:   Views     `json:",omitempty"`,
 		arr: [2]string `json:",omitempty"`,
-		nz:  f64 `json:",omitempty"`,
+		nz:  f64       `json:",omitempty"`,
 	}
 	bx: Box
 	mem.set(&bx.p, 0xFF, size_of(Padded))
@@ -661,27 +589,15 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 	text, ok := marshal_text(t, &bx)
 	testing.expectf(t, ok && text == `{"nz":-0.0}`, "got: %s", text)
 
-	// 3. `map[Long_Enum]string` into a failing sink exercises `put_string_sync` + sticky `out.err` without OOB.
-	Long_Enum :: enum i64 {
-		A                                              = 1,
-		Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_ = 2,
-	}
-	em := make(map[Long_Enum]string)
-	em[.A] = strings.repeat("x", write.SINK_BYTES + 256)
-	em[.Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_] = "tail"
-	fail_sink := io.Writer{
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
-	serr := json.marshal_to(fail_sink, &em)
-	io_err, is_io := serr.(io.Error)
-	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", serr)
+	// 3. `map[Marshal_Long_Enum]string` into a failing sink exercises `put_string_sync` + sticky `out.err` without OOB.
+	testkit.marshal_expect_long_enum_eof_sink(t, proc(w: io.Writer, m: ^map[testkit.Marshal_Long_Enum]string) -> write.Error {
+		return json.marshal_to(w, m)
+	})
 
 	// 4. `PRETTY` deeper than `JSON_LINE_MAX` (1024) containing a `[]i64` tight list, both succeeding and with failing sink.
 	Deep_List :: struct {
 		next: ^Deep_List `json:",omitempty"`,
-		nums: []i64 `json:",omitempty"`,
+		nums: []i64      `json:",omitempty"`,
 	}
 	head: Deep_List
 	cur := &head
@@ -697,15 +613,15 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 	testing.expectf(t, derr == nil && len(deep_bytes) > 100_000, "deep pretty: %v", derr)
 	back_deep: Deep_List
 	testing.expect(t, json.unmarshal(deep_bytes, &back_deep) == nil)
-	dserr := json.marshal_to(fail_sink, &head, {indent = 8})
+	dserr := json.marshal_to(testkit.eof_sink(), &head, {indent = 8})
 	dio, is_dio := dserr.(io.Error)
 	testing.expectf(t, is_dio && dio == .EOF, "deep pretty failing sink: %v", dserr)
 
 	// 5. `mem.nil_allocator()` and zero `runtime.Allocator{}` return `.Out_Of_Memory` cleanly under `sort_keys`.
-	pplan, pperr := json.plan_make(Inner, {}, heap_alloc)
+	pplan, pperr := json.plan_make(testkit.Marshal_Inner, {}, heap_alloc)
 	testing.expect(t, pperr == nil)
 	defer json.plan_destroy(&pplan)
-	in_v := Inner{a = 1, b = "x"}
+	in_v := testkit.Marshal_Inner{a = 1, b = "x"}
 	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
 		_, aerr := json.marshal(&in_v, {sort_keys = true}, &pplan, bad_alloc)
 		ae, is_ae := aerr.(runtime.Allocator_Error)
@@ -713,46 +629,19 @@ json_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 	}
 
 	// 6. Short-returning resize allocator forces `write.room` to drop `out.buf` to `nil`; must return `.Out_Of_Memory` without NULL deref.
-	Short_Marshal_Alloc :: struct {
-		backing: runtime.Allocator,
-		resizes: int,
-	}
-	make_short :: proc(s: ^Short_Marshal_Alloc) -> runtime.Allocator {
-		return {
-			data = s,
-			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-				s := (^Short_Marshal_Alloc)(data)
-				if mode == .Resize || mode == .Resize_Non_Zeroed {
-					s.resizes += 1
-					if old_memory != nil {
-						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
-					}
-					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
-				}
-				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
-			},
-		}
-	}
-	Row :: struct {
-		long_s: string,
-		utf8_s: string,
-		n:      i64,
-	}
-	rows := make([]Row, 200, heap_alloc)
+	rows := testkit.marshal_make_rows(
+		200,
+		"0123456789abcdef0123456789abcdef0123456789abcdef",
+		"café-🚀-quote\"-newline\n-0123456789abcdef",
+		heap_alloc,
+	)
 	defer delete(rows, heap_alloc)
-	for i in 0 ..< len(rows) {
-		rows[i] = {
-			long_s = "0123456789abcdef0123456789abcdef0123456789abcdef",
-			utf8_s = "café-🚀-quote\"-newline\n-0123456789abcdef",
-			n      = i64(i),
-		}
-	}
-	rplan, rperr := json.plan_make([]Row, {}, heap_alloc)
+	rplan, rperr := json.plan_make([]testkit.Marshal_Row, {}, heap_alloc)
 	testing.expect(t, rperr == nil)
 	defer json.plan_destroy(&rplan)
 	for opts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}, {indent = 2, ascii = true}, {sort_keys = true}}) {
-		sa := Short_Marshal_Alloc{backing = heap_alloc}
-		_, aerr := json.marshal(&rows, opts, &rplan, make_short(&sa))
+		sa := testkit.Short_Resize_Alloc{backing = heap_alloc}
+		_, aerr := json.marshal(&rows, opts, &rplan, testkit.short_resize_allocator(&sa))
 		ae, is_ae := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
 	}
@@ -763,116 +652,15 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	heap_alloc := context.allocator
 
-	// Single-buffer output allocator: only supports one live output buffer (alloc once, resize in place).
-	// Any transient scratch allocated from this allocator would either increment `allocs > 1` or overwrite the buffer.
-	Single_Buf_Alloc :: struct {
-		buf:     []u8,
-		allocs:  int,
-		resizes: int,
-		frees:   int,
-	}
-	single_buf_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		s := (^Single_Buf_Alloc)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			s.allocs += 1
-			if size > len(s.buf) {
-				return nil, .Out_Of_Memory
-			}
-			return s.buf[:size], nil
-		case .Resize, .Resize_Non_Zeroed:
-			s.resizes += 1
-			if size > len(s.buf) {
-				return nil, .Out_Of_Memory
-			}
-			return s.buf[:size], nil
-		case .Free:
-			s.frees += 1
-		}
-		return nil, nil
-	}
-
-	// Struct with > 64 fields in reverse alphabetical order so `Json_Sort_Prep` and `Direct_Sorted_Structs` spill past inline capacity.
-	Wide_Struct :: struct {
-		z01, z02, z03, z04, z05, z06, z07, z08, z09, z10: i64,
-		y01, y02, y03, y04, y05, y06, y07, y08, y09, y10: i64,
-		x01, x02, x03, x04, x05, x06, x07, x08, x09, x10: i64,
-		w01, w02, w03, w04, w05, w06, w07, w08, w09, w10: i64,
-		v01, v02, v03, v04, v05, v06, v07, v08, v09, v10: i64,
-		u01, u02, u03, u04, u05, u06, u07, u08, u09, u10: i64,
-		t01, t02, t03, t04, t05, t06, t07, t08, t09, t10: i64,
-		a_tail:                                            string,
-	}
-	Omit_Row :: struct {
-		zeta:  i64 `json:",omitempty"`,
-		alpha: string `json:",omitempty"`,
-		mid:   bool `json:",omitempty"`,
-	}
-	Big_Sorted :: struct {
-		z_wide:   Wide_Struct,
-		m_str:    map[string]string,
-		m_int:    map[string]i64,
-		m_struct: map[string]Inner,
-		a_rows:   []Omit_Row,
-	}
-
 	data_arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&data_arena, heap_alloc, heap_alloc, 64 * 1024)
 	defer mem.dynamic_arena_destroy(&data_arena)
 	da := mem.dynamic_arena_allocator(&data_arena)
 
-	bs: Big_Sorted
-	bs.z_wide.z01 = 1
-	bs.z_wide.t01 = 70
-	bs.z_wide.a_tail = "end"
-	bs.a_rows = make([]Omit_Row, 4, da)
-	bs.a_rows[0] = {zeta = 9, alpha = "first"}
-	bs.a_rows[1] = {}
-	bs.a_rows[2] = {mid = true}
-	bs.a_rows[3] = {zeta = 1, alpha = "last", mid = true}
+	bs: testkit.Marshal_Big_Sorted
+	testkit.marshal_big_sorted_init(&bs, da)
 
-	bs.m_str = make(map[string]string, 400, da)
-	bs.m_int = make(map[string]i64, 400, da)
-	bs.m_struct = make(map[string]Inner, 400, da)
-
-	// Populate >= 300 entries to exercise radix sort, shared >8-byte prefixes, exact 8-byte boundaries, and embedded NULs.
-	edge_keys := [?]string{
-		"",
-		"a",
-		"a\x00",
-		"a\x00a",
-		"a\x00b",
-		"1234567",
-		"1234567\x00x",
-		"1234567\x00y",
-		"12345678",
-		"12345678\x00",
-		"12345678\x00a",
-		"12345678\x00b",
-		"12345678\x00\x00\x00\x00\x00\x00\x00\x00a",
-		"12345678\x00\x00\x00\x00\x00\x00\x00\x00b",
-		"123456789",
-		"123456780",
-		"same_prefix_over_sixteen_bytes_001",
-		"same_prefix_over_sixteen_bytes_002",
-		"same_prefix_over_sixteen_bytes_000",
-	}
-	for ek, idx in edge_keys {
-		bs.m_str[ek] = ek
-		bs.m_int[ek] = i64(idx)
-		bs.m_struct[ek] = {a = idx, b = "e"}
-	}
-	for i in 0 ..< 320 {
-		nbuf: [32]u8
-		d := strconv.write_int(nbuf[:], i64(1000 + i), 10)
-		// Reverse insert order with shared 12-byte prefix to force multi-pass radix + equal-word sub-runs.
-		k := strings.concatenate({"shared_pfx_0", d}, da)
-		bs.m_str[k] = d
-		bs.m_int[k] = i64(i)
-		bs.m_struct[k] = {a = i, b = d}
-	}
-
-	plan, perr := json.plan_make(Big_Sorted, {}, heap_alloc)
+	plan, perr := json.plan_make(testkit.Marshal_Big_Sorted, {}, heap_alloc)
 	testing.expect(t, perr == nil)
 	defer json.plan_destroy(&plan)
 
@@ -884,79 +672,63 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	context.temp_allocator = testkit.failing_allocator(&tf)
 	defer context.temp_allocator = saved_temp
 
+	Run_Ctx :: struct {
+		bs:   ^testkit.Marshal_Big_Sorted,
+		plan: ^json.Plan,
+		opts: json.Write_Options,
+	}
 	for opts in ([?]json.Write_Options{{sort_keys = true}, {sort_keys = true, indent = 2}}) {
-		sba := Single_Buf_Alloc{buf = out_backing}
-		out_alloc := runtime.Allocator{single_buf_proc, &sba}
-
-		scratch_track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&scratch_track, heap_alloc)
-		defer mem.tracking_allocator_destroy(&scratch_track)
-
-		context.allocator = mem.tracking_allocator(&scratch_track)
-		text, merr := json.marshal(&bs, opts, &plan, out_alloc)
-		context.allocator = heap_alloc
-		testing.expectf(t, merr == nil && len(text) > 0, "single-buf sorted marshal opts=%v: %v", opts, merr)
-		// Output allocator must receive ONLY the single output buffer allocation and zero sort-scratch allocations.
-		testing.expectf(t, sba.allocs == 1 && sba.frees == 0, "output alloc got scratch opts=%v: allocs=%d resizes=%d frees=%d", opts, sba.allocs, sba.resizes, sba.frees)
-		// Scratch allocator must have served transient sort/prep allocations and freed all of them cleanly.
-		testing.expectf(t, scratch_track.total_allocation_count > 0 && len(scratch_track.allocation_map) == 0 && len(scratch_track.bad_free_array) == 0,
-			"scratch tracking opts=%v: total=%d leaked=%d bad_frees=%d", opts, scratch_track.total_allocation_count, len(scratch_track.allocation_map), len(scratch_track.bad_free_array))
-
-		// Output must parse cleanly and match `json.write(..., opts)` byte-for-byte.
-		doc, berr := json.build(text, .Json, {}, heap_alloc)
-		testing.expectf(t, berr == nil, "build sorted big opts=%v: %v", opts, berr)
-		defer json.destroy(&doc)
-		want, _, werr := json.write(&doc, .Json, opts, heap_alloc)
-		testing.expectf(t, werr == nil && string(want) == string(text), "sorted parity mismatch opts=%v: werr=%v len=%d/%d", opts, werr, len(text), len(want))
-		delete(want, heap_alloc)
+		rc := Run_Ctx{&bs, &plan, opts}
+		label := "sort_keys+indent" if opts.indent > 0 else "sort_keys"
+		testkit.marshal_expect_single_buf_sorted(
+			t,
+			out_backing,
+			heap_alloc,
+			label,
+			&rc,
+			proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
+				c := (^Run_Ctx)(ctx)
+				return json.marshal(c.bs, c.opts, c.plan, out_alloc)
+			},
+			proc(t: ^testing.T, ctx: rawptr, raw: []u8, a: runtime.Allocator, loc: runtime.Source_Code_Location) {
+				c := (^Run_Ctx)(ctx)
+				doc, berr := json.build(raw, .Json, {}, a)
+				testing.expectf(t, berr == nil, "build sorted big opts=%v: %v", c.opts, berr, loc = loc)
+				defer json.destroy(&doc)
+				want, _, werr := json.write(&doc, .Json, c.opts, a)
+				testing.expectf(t, werr == nil && string(want) == string(raw), "sorted parity mismatch opts=%v: werr=%v len=%d/%d", c.opts, werr, len(raw), len(want), loc = loc)
+				delete(want, a)
+			},
+		)
 	}
 	testing.expect_value(t, tf.count, 0)
 
 	// Zero `context.allocator = {}` falls back cleanly to the caller's output `allocator`.
-	{
-		saved := context.allocator
-		context.allocator = {}
-		text, merr := json.marshal(&bs, {sort_keys = true}, &plan, heap_alloc)
-		context.allocator = saved
-		testing.expectf(t, merr == nil && len(text) > 0, "zero context.allocator fallback: %v", merr)
-		delete(text, heap_alloc)
-	}
+	fb_ctx := Run_Ctx{&bs, &plan, {sort_keys = true}}
+	testkit.marshal_expect_zero_context_fallback(t, heap_alloc, &fb_ctx, proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
+		c := (^Run_Ctx)(ctx)
+		return json.marshal(c.bs, c.opts, c.plan, out_alloc)
+	})
 
 	// Sorted flat string maps: invalid UTF-8 key/value refusal and failing sink propagation.
-	{
-		bad_k := make(map[string]string, 4, da)
-		bad_k["ok"] = "v"
-		bad_k["bad\xff"] = "v"
-		_, err := json.marshal(&bad_k, {sort_keys = true}, nil, heap_alloc)
-		r, ok := err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad key: %v", err)
-
-		bad_v := make(map[string]string, 4, da)
-		bad_v["a"] = "ok"
-		bad_v["b"] = "bad\xfe"
-		_, err = json.marshal(&bad_v, {sort_keys = true}, nil, heap_alloc)
-		r, ok = err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad val: %v", err)
-
-		bad_ik := make(map[string]i64, 4, da)
-		bad_ik["bad\x80"] = 1
-		_, err = json.marshal(&bad_ik, {sort_keys = true}, nil, heap_alloc)
-		r, ok = err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]i64 bad key: %v", err)
-
-		fail_sink := io.Writer{
-			procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-				return 0, .EOF
-			},
-		}
-		serr := json.marshal_to(fail_sink, &bs.m_str, {sort_keys = true}, nil, heap_alloc)
-		io_err, is_io := serr.(io.Error)
-		testing.expectf(t, is_io && io_err == .EOF, "sorted flat map failing sink: %v", serr)
-	}
+	testkit.marshal_expect_sorted_bad_utf8_maps(
+		t,
+		da,
+		heap_alloc,
+		proc(m: ^map[string]string, a: runtime.Allocator) -> ([]u8, write.Error) {
+			return json.marshal(m, {sort_keys = true}, nil, a)
+		},
+		proc(m: ^map[string]i64, a: runtime.Allocator) -> ([]u8, write.Error) {
+			return json.marshal(m, {sort_keys = true}, nil, a)
+		},
+	)
+	serr := json.marshal_to(testkit.eof_sink(), &bs.m_str, {sort_keys = true}, nil, heap_alloc)
+	io_err, is_io := serr.(io.Error)
+	testing.expectf(t, is_io && io_err == .EOF, "sorted flat map failing sink: %v", serr)
 
 	// OOM sweep on the large spilled-struct + large-map document (both scratch-only and combined).
 	Big_Sweep :: struct {
-		bs:         ^Big_Sorted,
+		bs:         ^testkit.Marshal_Big_Sorted,
 		plan:       ^json.Plan,
 		out_alloc:  runtime.Allocator,
 		split_mode: bool,

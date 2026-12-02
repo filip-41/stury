@@ -331,6 +331,7 @@ records_scan_whole_chunks :: #force_no_inline proc(
 			want_min := clamp(most, 1, 64)
 			aligned_off := 0
 			aligned_ptr := uintptr(0)
+			room_nodes := 0
 			inplace := false
 			if rb.chunk != nil {
 				base_ptr := uintptr(raw_data(rb.chunk))
@@ -339,15 +340,9 @@ records_scan_whole_chunks :: #force_no_inline proc(
 				aligned_off = int(aligned_ptr - base_ptr)
 				avail := (len(rb.chunk) - aligned_off) / size_of(tape.Node) if aligned_off <= len(rb.chunk) else 0
 				if intrinsics.expect(avail >= want_min, true) {
-					room_nodes := min(avail, most, counts_cover)
+					room_nodes = min(avail, most, counts_cover)
 					rb.last = aligned_off
 					rb.used = aligned_off + room_nodes * size_of(tape.Node)
-					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
-					b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
-					b.most = u32(most)
-					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
-					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
-					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
 					inplace = true
 				}
 			}
@@ -357,30 +352,23 @@ records_scan_whole_chunks :: #force_no_inline proc(
 					fatal = aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
 					break
 				}
+				aligned_ptr = uintptr(raw_data(raw))
 				if raw_data(raw) == raw_data(rb.chunk) {
-					avail := len(rb.chunk) / size_of(tape.Node)
-					room_nodes := min(avail, most, counts_cover)
+					room_nodes = min(len(rb.chunk) / size_of(tape.Node), most, counts_cover)
 					aligned_off = 0
-					aligned_ptr = uintptr(raw_data(rb.chunk))
 					rb.last = 0
 					rb.used = room_nodes * size_of(tape.Node)
-					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
-					b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
-					b.most = u32(most)
-					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
-					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
-					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
 					inplace = true
 				} else {
-					aligned_ptr = uintptr(raw_data(raw))
-					b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:want_min]
-					b.end = u64(aligned_ptr) + u64(want_min * size_of(tape.Node))
-					b.most = u32(most)
-					b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
-					b.err, b.full, b.closed = nil, 0, tape.NO_NODE
-					b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
+					room_nodes = want_min
 				}
 			}
+			b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
+			b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
+			b.most = u32(most)
+			b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
+			b.err, b.full, b.closed = nil, 0, tape.NO_NODE
+			b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
 			regs := build.builder_regs(b)
 			w.rooms = uintptr(b.end)
 			w.depth = base_depth

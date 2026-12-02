@@ -1,5 +1,6 @@
 package stury
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "stury:engine"
@@ -9,12 +10,45 @@ import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Query frontend convenience wrappers (`jq` and RFC 9535 `jsonpath`) routed through `stury:engine`.
+// Query frontend convenience wrappers (`jq` and RFC 9535 `jsonpath`) and native multi-source joins routed through `stury:engine`.
 
 // jq frontend compile/destroy entry points.
 Jq_Program :: jq.Program
 jq_compile :: jq.compile
+jq_compile_with_joins :: jq.compile_with_joins
 jq_destroy :: jq.destroy_program
+
+// Native jq and query-heap relational hash-join helpers.
+Join_Index_Mode :: jq.Join_Index_Mode
+jq_join_index_build :: jq.join_index_build
+jq_join_lookup_object :: jq.join_lookup_object
+jq_join_hash_eval :: jq.join_hash_eval
+
+Join_Kind :: query.Join_Kind
+Join_Combine :: query.Join_Combine
+Hash_Index :: query.Hash_Index
+hash_index_destroy :: query.hash_index_destroy
+hash_join :: query.hash_join
+hash_join_fields :: query.hash_join_fields
+index_by :: query.index_by
+index_by_field :: query.index_by_field
+
+// Multi-source auxiliary loading and streaming join execution over any format spec.
+Aux_Source :: engine.Aux_Source
+Aux_Kind :: engine.Aux_Kind
+Aux_Member :: engine.Aux_Member
+Aux_Binding :: engine.Aux_Binding
+Aux_Set :: engine.Aux_Set
+Aux_Load_Result :: engine.Aux_Load_Result
+Join_Eval_Doc_Proc :: engine.Join_Eval_Doc_Proc
+Join_Pred_Doc_Proc :: engine.Join_Pred_Doc_Proc
+Join_Exec_Options :: engine.Join_Exec_Options
+load_aux_sources :: engine.load_aux_sources
+destroy_aux_set :: engine.destroy_aux_set
+aux_binding_for :: engine.aux_binding_for
+aux_binding_to_value :: engine.aux_binding_to_value
+aux_binding_hash_index :: engine.aux_binding_hash_index
+execute_with_sources :: engine.execute_with_sources
 
 // JSONPath frontend compile/destroy entry points.
 Jsonpath_Program :: jsonpath.Program
@@ -38,6 +72,7 @@ Jq_Run_Options :: struct {
 	read:    tape.Options,
 	budget:  tape.Budget,
 	framing: engine.Framing,
+	cancel:  ^u32, // optional external cancellation flag; non-zero aborts uncatchably (`err = .Stopped, cancelled = true`)
 }
 
 Jq_Run_Result :: struct {
@@ -46,6 +81,7 @@ Jq_Run_Result :: struct {
 	read_err:      tape.Error,
 	message:       string,
 	message_owned: bool,
+	cancelled:     bool,
 	allocator:     runtime.Allocator,
 }
 
@@ -76,7 +112,7 @@ Jq_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 
 Jsonpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8, norm_path: string) -> bool
 
-@(private = "file")
+@(private)
 merge_budget :: proc "contextless" (base, override: tape.Budget) -> tape.Budget {
 	b := base
 	if override.depth != 0 {
@@ -97,7 +133,7 @@ merge_budget :: proc "contextless" (base, override: tape.Budget) -> tape.Budget 
 	return b
 }
 
-@(private = "file")
+@(private)
 clamp_depth :: #force_inline proc "contextless" (d: u32) -> int {
 	return int(min(u64(d), u64(max(int))))
 }
@@ -201,6 +237,8 @@ finish_stopped :: proc(base: ^Query_Eval_Base, h: ^query.Heap) -> engine.Exec_Er
 Jq_Eval_State :: struct {
 	base:      Query_Eval_Base,
 	prog:      ^jq.Program,
+	cancel:    ^u32,
+	cancelled: bool,
 	err_msg:   string,
 	err_owned: bool,
 }
@@ -222,10 +260,21 @@ jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, 
 
 	hooks := jq.Hooks{markup = engine.markup_hook, parse_json = jq_parse_json_hook}
 	run: jq.Run
-	jq.run_init(&run, st.prog, &h, nil, &hooks, int(min(st.base.budget.steps, u64(max(int)))))
+	steps := int(min(st.base.budget.steps, u64(max(int))))
+	if st.cancel != nil {
+		jq.run_init(&run, st.prog, &h, nil, &hooks, jq.Run_Options{steps = steps, cancel = st.cancel})
+	} else {
+		jq.run_init(&run, st.prog, &h, nil, &hooks, steps)
+	}
 	defer jq.run_destroy(&run)
 
-	switch jq.run_value(&run, input, jq_value_sink, st) {
+	end := jq.run_value(&run, input, jq_value_sink, st)
+	if jq.run_cancelled(&run) {
+		st.cancelled = true
+		st.base.err_kind = .Stopped
+		return .Stopped
+	}
+	switch end {
 	case .Done:
 		return .None
 	case .Stopped:
@@ -279,16 +328,20 @@ jq_run :: proc(
 		res.err, res.message = .Bad_Option, "invalid format spec"
 		return res
 	}
+	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		res.err, res.cancelled = .Stopped, true
+		return res
+	}
 
 	plan := jq.analyze(prog, {}, allocator)
 	defer query.destroy_plan(&plan.contract)
 
 	eff_read, dec := query_route(&plan.contract, spec, opts.framing, opts.read, opts.budget, len(src))
-	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 {
+	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
 		downgrade_projection_direct(&dec)
 	}
 
-	st := Jq_Eval_State{base = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)}, prog = prog}
+	st := Jq_Eval_State{base = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)}, prog = prog, cancel = opts.cancel}
 	defer delete(st.base.buf)
 
 	eres := engine.execute(&plan.contract, &dec, src, {
@@ -299,7 +352,7 @@ jq_run :: proc(
 		rerun_whole_on_taint = true,
 		allocator            = allocator,
 	})
-	res.emitted, res.read_err, res.message, res.message_owned = eres.emitted, eres.read_err, st.err_msg, st.err_owned
+	res.emitted, res.read_err, res.message, res.message_owned, res.cancelled = eres.emitted, eres.read_err, st.err_msg, st.err_owned, st.cancelled
 	res.err = map_exec_error(eres, st.base.err_kind)
 	return res
 }

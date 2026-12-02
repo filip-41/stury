@@ -38,6 +38,9 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	if (cmd == .Diff || (cmd == .Schema && schema_verb == .Diff)) && flag == "--schema" {
 		return 0
 	}
+	if cmd == .Edit && (flag == "--patch" || flag == "--merge-patch") {
+		return 1
+	}
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--alias-limit", "--threads",
 	     "--from", "--in", "--to", "--out", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
@@ -140,7 +143,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 				} else {
 					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", a, allocator = allocator)
 				}
-			case (o.command == .Run || o.command == .Edit) && o.filter == nil:
+			case (o.command == .Run || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
 				o.filter = a
 			case rest_mode == .Args:
 				append(&o.positional, Pos_Spec{raw = a})
@@ -239,7 +242,28 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true
 	case "comments":            o.comments = true
-	case "patch":               o.diff_patch = true
+	case "patch":
+		if o.command == .Edit {
+			if val == "" { return strings.clone("--patch takes a file path", a) }
+			o.patch_file = val
+			if f, has_f := o.filter.?; has_f && !o.from_file && len(o.files) == 0 && (f == "-" || os.exists(f)) {
+				append(&o.files, f)
+				o.filter = nil
+			}
+		} else {
+			o.diff_patch = true
+		}
+	case "merge-patch":
+		if o.command == .Edit {
+			if val == "" { return strings.clone("--merge-patch takes a file path", a) }
+			o.merge_patch_file = val
+			if f, has_f := o.filter.?; has_f && !o.from_file && len(o.files) == 0 && (f == "-" || os.exists(f)) {
+				append(&o.files, f)
+				o.filter = nil
+			}
+		} else {
+			o.diff_merge_patch = true
+		}
 	case "json":                o.diff_json = true
 	case "facts":               o.diff_facts = true
 	case "shape":               o.diff_shape = true

@@ -31,7 +31,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Toml_1_1) or_return
 	return commit_section(ov, resolved, opts, allocator)
 }
 
@@ -45,105 +45,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
-	r := commit_section(ov, resolved, opts, allocator) or_return
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	cb_ctx := Toml_Spec_Budget{spec = resolved, budget = opts.budget}
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, toml_walk_fragment_cb, &cb_ctx, toml_full_build_cb, &cb_ctx, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-@(private = "file")
-Toml_Spec_Budget :: struct {
-	spec:   Spec,
-	budget: tape.Budget,
-}
-
-// Walks `src[range.lo:range.hi]` as a single TOML value via a 2-byte `v=` wrapper and shifts
-// every node, fact, and count offset to match `range.lo`.
-@(private)
-walk_fragment :: proc(
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	spec := Spec.Toml_1_1,
-	allocator := context.allocator,
-) -> (
-	ft: edit.Fragment_Tape,
-	err: tape.Error,
-) {
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
-	avail := max(u32(1), eff_depth - ctx.base_depth)
-	sub := src[range.lo:range.hi]
-	buf, aerr := make([]u8, 2 + len(sub), allocator)
-	if aerr != nil {
-		return {}, aerr
-	}
-	defer delete(buf, allocator)
-	buf[0] = 'v'
-	buf[1] = '='
-	copy(buf[2:], sub)
-
-	b := ctx.budget
-	b.depth = avail + 1
-	d := build(buf, spec, {budget = b}, allocator) or_return
-	// `d.nodes`: `[0]=root Object, [1]=Key("v"), [2..]=value subtree`.
-	sft, serr := edit.shift_fragment_tape(&d, range.lo, 2, 2, allocator)
-	if serr != nil {
-		return {}, serr
-	}
-	return sft, nil
-}
-
-@(private = "file")
-toml_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f != nil && f.id >= ID && f.id <= ID + tape.Format_Id(max(Spec)) {
-		return Spec(f.id - ID), true
-	}
-	return .Toml_1_0, false
-}
-
-@(private = "file")
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Toml_1_0, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := toml_spec_of(opts.target)
-		if !ok {
-			return .Toml_1_0, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := toml_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Toml_1_1, nil
-}
-
-@(private = "file")
-toml_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
-	sb := (^Toml_Spec_Budget)(data)^
-	return walk_fragment(src, range, ctx, sb.spec, allocator)
-}
-
-@(private = "file")
-toml_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	sb := (^Toml_Spec_Budget)(data)^
-	return build(src, sb.spec, {budget = sb.budget}, allocator)
+	resolved := edit.resolve_spec(ov, spec, opts, ID, Spec.Toml_1_1) or_return
+	res = commit_section(ov, resolved, opts, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}, wrap_prefix = "v=", strip_nodes = 2) or_return
+	return doc, res, nil
 }
 
 @(private)
@@ -173,7 +78,7 @@ toml_spell_document :: proc(spec: Spec, ov: ^Overlay, out: ^[dynamic]u8, scratch
 
 	encoded, _, werr := write(&tmp_doc, spec, {}, scratch)
 	if werr != nil {
-		return toml_write_err(werr)
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in TOML", "TOML write failed")
 	}
 	defer delete(encoded, scratch)
 	append(out, ..encoded) or_return
@@ -372,7 +277,7 @@ toml_spell_value :: proc(
 
 	encoded, _, werr := write(&tmp_doc, spec, {}, scratch)
 	if werr != nil {
-		return toml_write_err(werr)
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in TOML", "TOML write failed")
 	}
 	defer delete(encoded, scratch)
 
@@ -386,18 +291,4 @@ toml_spell_value :: proc(
 	}
 	append(out, ..val_bytes) or_return
 	return nil
-}
-
-@(private = "file")
-toml_write_err :: proc "contextless" (err: Write_Error) -> edit.Error {
-	#partial switch e in err {
-	case runtime.Allocator_Error:
-		return e
-	case ops_write.Refused:
-		return edit.refuse(.Unspellable_Value, "value cannot be spelled in TOML", e.node)
-	case tape.Bad_Option:
-		return e
-	case:
-		return edit.refuse(.Unspellable_Value, "TOML write failed")
-	}
 }

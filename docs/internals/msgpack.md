@@ -11,12 +11,15 @@ hook type `$H`, `$LAX` (step budgets and streaming pieces), hook capabilities `$
 open-container frames live on the stack and spill to `w.allocator` via `hook.deepen`; each `Level` packs remaining
 child/key slots in bits `0..55` and `FLAG_OBJECT` in bit `62`.
 
-- **Byte classification (`walk.odin`):** A 256-entry `CLASSES` table maps every MessagePack lead byte to its token
-  class (`Fixint`, `Fixmap`, `Fixarray`, `Fixstr`, `Nil`, `Reserved` `0xc1`, booleans, `Bin`, `Ext`/`Fixext`,
-  `Float`, `Uint`, `Int`, `Str`, `Array`, `Map`).
-- **UTF-8 and non-string keys:** `str` items validate UTF-8 via `kernel.utf8_valid_fast` unless `.Invalid_Utf8` is
+- **Byte classification (`walk.odin`):** A 256-entry `CLASS` table maps every MessagePack lead byte to its token
+  class (`Fixint`, `Fixmap`, `Fixarray`, `Fixstr`, `Nil`, `Reserved` `0xc1`, `False`, `True`, `Bin_N`, `Ext_N`,
+  `Float`, `Uint_N`, `Int_N`, `Fixext`, `Str_N`, `Container_N`), argument width, and `KEY_OK` bit.
+- **UTF-8 and map keys:** `str` items validate UTF-8 via `spell.ascii_16` / `spell.text_scan` unless `.Invalid_Utf8` is
   tolerated (in which case `SPELLING_LAX` marks the token so `text.odin` replaces invalid sequences with U+FFFD).
-  Map keys of any MessagePack type are accepted; non-string keys are normalized on demand through `text.odin`.
+  Only integer (`Fixint`, `Uint_N`, `Int_N`), string (`Fixstr`, `Str_N`), and binary (`Bin_N`) map keys are accepted
+  (`KEY_OK` in `CLASS`); `nil`, booleans, floats, `ext`/`fixext` (including timestamps), and array/map containers are
+  rejected with `.Bad_Char` (`.Bad_Key`), while reserved byte `0xc1` fails with `.Reserved_Type`. Accepted non-string
+  keys are normalized on demand through `text.odin` (decimal digits for integers, base64 for binary keys).
 - **Canonical `.Compact` checks (`compact.odin`):** Enforces shortest integer/string/bin/ext/array/map headers,
   shortest float32 when lossless (`double_fits_single`), and shortest timestamp representation (`ext -1` 32/64/96-bit).
 - **Timestamps and `ext` (`walk.odin`, `spelling.odin`, `msgpack.odin`):**
@@ -48,9 +51,9 @@ child/key slots in bits `0..55` and `FLAG_OBJECT` in bit `62`.
 
 - **Numbers and text (`numbers.odin`, `number_text.odin`, `text.odin`):** `number_in_place` decodes fixints,
   big-endian `int`/`uint` widths, and IEEE binary32/binary64 floats directly from wire bytes. `number_text.odin`
-  formats numeric/boolean/null/timestamp tokens on demand using `spell.put_i64`, `spell.put_u64`, `spell.put_f64`, and
-  `timestamp_text`. `text.odin` implements `decode`, `same_text`, and `key_hash_decoded` for strings, base64-encoded
-  `.Bytes` keys, numeric/literal keys, and timestamps.
+  formats integer/float number tokens and Timestamp `ext -1` payloads on demand using `spell.put_i64`, `spell.put_u64`,
+  `spell.float64_text`, and `timestamp_text`. `text.odin` implements `text_decoded`, `same_text`, and `key_hash` for
+  strings (including tolerated UTF-8), base64-encoded `.Bytes` keys, decimal integer keys, and timestamps.
 - **Document & token writers (`write.odin`, `token_writer.odin`):**
   - `write` / `write_to` copy untouched MessagePack documents verbatim when `.Compact` compatibility and flags allow,
     and otherwise walk `write.Tree` emitting canonical shortest headers, converting foreign `date_kind(.Datetime)` /

@@ -1,16 +1,9 @@
 package wasm_json_probe
 
-import "base:runtime"
-import "core:mem"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
-
-@(private = "file")
-heap_buf: [2 * 1024 * 1024]u8
-
-@(private = "file")
-temp_buf: [512 * 1024]u8
+import wu "stury:test/wasmutil"
 
 @(private = "file")
 TOLERANT :: json.Options{
@@ -36,89 +29,16 @@ Tolerant_Sample :: struct {
 // under both `tail-call` and `tail-call,simd128`. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	context = runtime.default_context()
-	heap_arena: mem.Arena
-	temp_arena: mem.Arena
-	mem.arena_init(&heap_arena, heap_buf[:])
-	mem.arena_init(&temp_arena, temp_buf[:])
-	context.allocator = mem.arena_allocator(&heap_arena)
-	context.temp_allocator = mem.arena_allocator(&temp_arena)
-
-	if rc := check_validate(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_build(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_find(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_scan(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_unmarshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_write(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_marshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_edit(); rc != 0 {
-		return rc
-	}
-	return 0
-}
-
-@(private = "file")
-bytes_eq :: proc "contextless" (a, b: []u8) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-bytes_contains :: proc "contextless" (hay, needle: []u8) -> bool {
-	if len(needle) == 0 {
-		return true
-	}
-	if len(needle) > len(hay) {
-		return false
-	}
-	for i in 0 ..= len(hay) - len(needle) {
-		if bytes_eq(hay[i:i + len(needle)], needle) {
-			return true
-		}
-	}
-	return false
+	return wu.run_checks(
+		check_validate,
+		check_build,
+		check_find,
+		check_scan,
+		check_unmarshal,
+		check_write,
+		check_marshal,
+		check_edit,
+	)
 }
 
 @(private = "file")
@@ -142,9 +62,9 @@ make_tolerant_src :: proc(dst: []u8) -> []u8 {
 
 @(private = "file")
 check_validate :: proc() -> i32 {
-	src_json := transmute([]u8)string(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`)
-	src_jsonc := transmute([]u8)string("{\n// comment\n\"name\": \"stury\", /* block */ \"n\": 42, \"flag\": true, \"vals\": [1, 2, 3,],\n}")
-	src_json5 := transmute([]u8)string("{/* j5 */ name: 'stury', n: 0x2A, flag: true, vals: [+1, 2, 3,],}")
+	src_json := wu.bytes(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`)
+	src_jsonc := wu.bytes("{\n// comment\n\"name\": \"stury\", /* block */ \"n\": 42, \"flag\": true, \"vals\": [1, 2, 3,],\n}")
+	src_json5 := wu.bytes("{/* j5 */ name: 'stury', n: 0x2A, flag: true, vals: [+1, 2, 3,],}")
 	tol_buf: [64]u8
 	src_tol := make_tolerant_src(tol_buf[:])
 
@@ -175,7 +95,7 @@ check_validate :: proc() -> i32 {
 	if json.validate(src_tol, .Json5, TOLERANT) != nil {
 		return 18
 	}
-	if json.validate(transmute([]u8)string(`{"unclosed": [1, 2`), .Json) == nil {
+	if json.validate(wu.bytes(`{"unclosed": [1, 2`), .Json) == nil {
 		return 19
 	}
 	return 0
@@ -183,9 +103,9 @@ check_validate :: proc() -> i32 {
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src_json := transmute([]u8)string(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`)
-	src_jsonc := transmute([]u8)string("{\n// keep\n\"name\": \"stury\",\n\"n\": 42,\n}")
-	src_json5 := transmute([]u8)string("{// j5\nname: 'stury', n: 0x2A,}")
+	src_json := wu.bytes(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`)
+	src_jsonc := wu.bytes("{\n// keep\n\"name\": \"stury\",\n\"n\": 42,\n}")
+	src_json5 := wu.bytes("{// j5\nname: 'stury', n: 0x2A,}")
 	tol_buf: [64]u8
 	src_tol := make_tolerant_src(tol_buf[:])
 
@@ -195,13 +115,8 @@ check_build :: proc() -> i32 {
 		return 20
 	}
 	defer tape.destroy(&doc)
-	n_idx, pres := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "n")
-	if pres != .Found {
+	if !wu.path_int_eq(&doc, 42, tape.Name("n")) {
 		return 21
-	}
-	num, nok := tape.node_number(&doc, n_idx)
-	if !nok || num.kind != .Int || num.bits != 42 {
-		return 22
 	}
 
 	// .Jsonc with comment fact
@@ -220,23 +135,11 @@ check_build :: proc() -> i32 {
 		return 25
 	}
 	defer tape.destroy(&doc5)
-	r5 := tape.Reader{doc = &doc5}
-	name5, pres5 := tape.member(r5, tape.ROOT, "name")
-	if pres5 != .Found {
+	if !wu.path_text_eq(&doc5, "stury", tape.Name("name")) {
 		return 26
 	}
-	buf: [32]u8
-	s5, sok5 := tape.node_text(&doc5, name5, buf[:])
-	if !sok5 || s5 != "stury" {
-		return 27
-	}
-	n5, npres5 := tape.member(r5, tape.ROOT, "n")
-	if npres5 != .Found {
+	if !wu.path_int_eq(&doc5, 42, tape.Name("n")) {
 		return 28
-	}
-	num5, n5ok := tape.node_number(&doc5, n5)
-	if !n5ok || num5.kind != .Int || num5.bits != 42 {
-		return 29
 	}
 
 	// Tolerant build
@@ -253,14 +156,14 @@ check_find :: proc() -> i32 {
 	path := [?]tape.Step{tape.Name("vals"), tape.Index(1)}
 	missing := [?]tape.Step{tape.Name("absent")}
 
-	src_json := transmute([]u8)string(`{"name":"stury","vals":[10,20,30]}`)
-	src_jsonc := transmute([]u8)string(`{/* c */ "vals": [10, /* mid */ 20, 30,]}`)
-	src_json5 := transmute([]u8)string(`{vals: [10, 0x14, 30,],}`)
+	src_json := wu.bytes(`{"name":"stury","vals":[10,20,30]}`)
+	src_jsonc := wu.bytes(`{/* c */ "vals": [10, /* mid */ 20, 30,]}`)
+	src_json5 := wu.bytes(`{vals: [10, 0x14, 30,],}`)
 	tol_buf: [64]u8
 	src_tol := make_tolerant_src(tol_buf[:])
 
 	a1, e1 := json.find(src_json, path[:], .Json)
-	if e1 != nil || a1.outcome != .Found || !bytes_eq(src_json[a1.lo:a1.hi], transmute([]u8)string("20")) {
+	if e1 != nil || !wu.span_eq(src_json, a1, "20") {
 		return 30
 	}
 	am, em := json.find(src_json, missing[:], .Json)
@@ -269,18 +172,18 @@ check_find :: proc() -> i32 {
 	}
 
 	a2, e2 := json.find(src_jsonc, path[:], .Jsonc)
-	if e2 != nil || a2.outcome != .Found || !bytes_eq(src_jsonc[a2.lo:a2.hi], transmute([]u8)string("20")) {
+	if e2 != nil || !wu.span_eq(src_jsonc, a2, "20") {
 		return 32
 	}
 
 	a3, e3 := json.find(src_json5, path[:], .Json5)
-	if e3 != nil || a3.outcome != .Found || !bytes_eq(src_json5[a3.lo:a3.hi], transmute([]u8)string("0x14")) {
+	if e3 != nil || !wu.span_eq(src_json5, a3, "0x14") {
 		return 33
 	}
 
 	tol_path := [?]tape.Step{tape.Name("x")}
 	a4, e4 := json.find(src_tol, tol_path[:], .Json, opts = TOLERANT)
-	if e4 != nil || a4.outcome != .Found || !bytes_eq(src_tol[a4.lo:a4.hi], transmute([]u8)string("NaN")) {
+	if e4 != nil || !wu.span_eq(src_tol, a4, "NaN") {
 		return 34
 	}
 	return 0
@@ -288,42 +191,33 @@ check_find :: proc() -> i32 {
 
 @(private = "file")
 check_scan :: proc() -> i32 {
-	path := [?]tape.Step{tape.Name("vals"), tape.Index(2)}
-	paths := [1][]tape.Step{path[:]}
-	demand, derr := tape.demand_of(paths[:])
+	demand, derr := wu.demand_for(tape.Name("vals"), tape.Index(2))
 	if derr != nil {
 		return 40
 	}
 	defer tape.destroy(&demand)
 
-	src_json := transmute([]u8)string(`{"skip":{"deep":[1,2,3]},"vals":[10,20,30]}`)
-	src_jsonc := transmute([]u8)string(`{/* skip */ "vals": [10, 20, 30,],}`)
-	src_json5 := transmute([]u8)string(`{skip: 'ignored', vals: [10, 20, 30,],}`)
-
 	specs := [3]json.Spec{.Json, .Jsonc, .Json5}
-	srcs := [3][]u8{src_json, src_jsonc, src_json5}
+	srcs := [3][]u8{
+		wu.bytes(`{"skip":{"deep":[1,2,3]},"vals":[10,20,30]}`),
+		wu.bytes(`{/* skip */ "vals": [10, 20, 30,],}`),
+		wu.bytes(`{skip: 'ignored', vals: [10, 20, 30,],}`),
+	}
 	for i in 0 ..< 3 {
 		doc, err := json.scan(srcs[i], &demand, specs[i])
 		if err != nil {
 			return i32(41 + i)
 		}
 		defer tape.destroy(&doc)
-		ni, pres, _ := tape.answer(tape.Reader{doc = &doc}, 0, 0)
-		if pres != .Found {
+		if !wu.answer_int_eq(&doc, 0, 0, 30) {
 			return i32(44 + i)
-		}
-		num, nok := tape.node_number(&doc, ni)
-		if !nok || num.kind != .Int || num.bits != 30 {
-			return i32(47 + i)
 		}
 	}
 
 	// Tolerant scan
 	tol_buf: [64]u8
 	src_tol := make_tolerant_src(tol_buf[:])
-	tol_path := [?]tape.Step{tape.Name("x")}
-	tol_paths := [1][]tape.Step{tol_path[:]}
-	td, tderr := tape.demand_of(tol_paths[:])
+	td, tderr := wu.demand_for(tape.Name("x"))
 	if tderr != nil {
 		return 49
 	}
@@ -342,12 +236,12 @@ check_scan :: proc() -> i32 {
 
 @(private = "file")
 check_unmarshal :: proc() -> i32 {
-	src_json := transmute([]u8)string(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`)
-	src_jsonc := transmute([]u8)string(`{/* hdr */ "name": "stury", "n": 42, "flag": true, "vals": [1, 2, 3,],}`)
-	src_json5 := transmute([]u8)string(`{name: 'stury', n: 0x2A, flag: true, vals: [+1, 2, 3,],}`)
-
 	specs := [3]json.Spec{.Json, .Jsonc, .Json5}
-	srcs := [3][]u8{src_json, src_jsonc, src_json5}
+	srcs := [3][]u8{
+		wu.bytes(`{"name":"stury","n":42,"flag":true,"vals":[1,2,3]}`),
+		wu.bytes(`{/* hdr */ "name": "stury", "n": 42, "flag": true, "vals": [1, 2, 3,],}`),
+		wu.bytes(`{name: 'stury', n: 0x2A, flag: true, vals: [+1, 2, 3,],}`),
+	}
 	for i in 0 ..< 3 {
 		s: Sample
 		if json.unmarshal(srcs[i], &s, specs[i]) != nil {
@@ -373,7 +267,7 @@ check_unmarshal :: proc() -> i32 {
 @(private = "file")
 check_write :: proc() -> i32 {
 	// .Json compact + pretty
-	src_json := transmute([]u8)string(`{"a":1,"b":[true,"hi"]}`)
+	src_json := wu.bytes(`{"a":1,"b":[true,"hi"]}`)
 	doc, err := json.build(src_json, .Json)
 	if err != nil {
 		return 60
@@ -381,7 +275,7 @@ check_write :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	out_j, _, werr := json.write(&doc, .Json)
-	if werr != nil || !bytes_eq(out_j, src_json) {
+	if werr != nil || !wu.eq(out_j, src_json) {
 		return 61
 	}
 	out_p, _, perr := json.write(&doc, .Json, {indent = 2})
@@ -390,26 +284,26 @@ check_write :: proc() -> i32 {
 	}
 
 	// .Jsonc preserves comment
-	src_jsonc := transmute([]u8)string("{\n  // keep\n  \"a\": 1\n}\n")
+	src_jsonc := wu.bytes("{\n  // keep\n  \"a\": 1\n}\n")
 	docc, cerr := json.build(src_jsonc, .Jsonc)
 	if cerr != nil {
 		return 63
 	}
 	defer tape.destroy(&docc)
 	out_c, _, wcerr := json.write(&docc, .Jsonc, {indent = 2})
-	if wcerr != nil || !bytes_contains(out_c, transmute([]u8)string("// keep")) || json.validate(out_c, .Jsonc) != nil {
+	if wcerr != nil || !wu.contains(out_c, "// keep") || json.validate(out_c, .Jsonc) != nil {
 		return 64
 	}
 
 	// .Json5 preserves comment and validates as JSON5
-	src_json5 := transmute([]u8)string("{\n  /* j5 */\n  a: 'hi'\n}\n")
+	src_json5 := wu.bytes("{\n  /* j5 */\n  a: 'hi'\n}\n")
 	doc5, err5 := json.build(src_json5, .Json5)
 	if err5 != nil {
 		return 65
 	}
 	defer tape.destroy(&doc5)
 	out_5, _, w5err := json.write(&doc5, .Json5, {indent = 2})
-	if w5err != nil || !bytes_contains(out_5, transmute([]u8)string("/* j5 */")) || json.validate(out_5, .Json5) != nil {
+	if w5err != nil || !wu.contains(out_5, "/* j5 */") || json.validate(out_5, .Json5) != nil {
 		return 66
 	}
 	return 0
@@ -428,8 +322,7 @@ check_marshal :: proc() -> i32 {
 	if err != nil {
 		return 70
 	}
-	expected := transmute([]u8)string(`{"name":"wasm","n":99,"flag":true,"vals":[7,8,9]}`)
-	if !bytes_eq(out, expected) {
+	if !wu.eq(out, `{"name":"wasm","n":99,"flag":true,"vals":[7,8,9]}`) {
 		return 71
 	}
 
@@ -451,7 +344,7 @@ check_marshal :: proc() -> i32 {
 check_edit :: proc() -> i32 {
 	// .Json: commit + commit_document
 	{
-		src := transmute([]u8)string(`{"a": 1, "b": 2}`)
+		src := wu.bytes(`{"a": 1, "b": 2}`)
 		doc, err := json.build(src, .Json)
 		if err != nil {
 			return 80
@@ -475,7 +368,7 @@ check_edit :: proc() -> i32 {
 			return 84
 		}
 		defer edit.destroy_commit_result(&res)
-		if !bytes_eq(res.bytes, transmute([]u8)string(`{"a": 1, "b": 20, "c": "ok"}`)) {
+		if !wu.eq(res.bytes, `{"a": 1, "b": 20, "c": "ok"}`) {
 			return 85
 		}
 
@@ -485,19 +378,14 @@ check_edit :: proc() -> i32 {
 		}
 		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res2)
-		bn, bpres := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "b")
-		if bpres != .Found {
+		if !wu.path_int_eq(&spliced, 20, tape.Name("b")) {
 			return 87
-		}
-		bnum, bnok := tape.node_number(&spliced, bn)
-		if !bnok || bnum.kind != .Int || bnum.bits != 20 {
-			return 88
 		}
 	}
 
 	// .Jsonc: comment preserved through commit
 	{
-		src := transmute([]u8)string("{\n  // stay\n  \"a\": 1,\n  \"b\": 2\n}\n")
+		src := wu.bytes("{\n  // stay\n  \"a\": 1,\n  \"b\": 2\n}\n")
 		doc, err := json.build(src, .Jsonc)
 		if err != nil {
 			return 89
@@ -518,7 +406,7 @@ check_edit :: proc() -> i32 {
 			return 92
 		}
 		defer edit.destroy_commit_result(&res)
-		if !bytes_contains(res.bytes, transmute([]u8)string("// stay")) || !bytes_contains(res.bytes, transmute([]u8)string(`"a": 9`)) {
+		if !wu.contains(res.bytes, "// stay") || !wu.contains(res.bytes, `"a": 9`) {
 			return 93
 		}
 		if json.validate(res.bytes, .Jsonc) != nil {
@@ -528,7 +416,7 @@ check_edit :: proc() -> i32 {
 
 	// .Json5: unquoted keys / single quotes preserved through commit_document
 	{
-		src := transmute([]u8)string(`{a: 'one', b: 2}`)
+		src := wu.bytes(`{a: 'one', b: 2}`)
 		doc, err := json.build(src, .Json5)
 		if err != nil {
 			return 95
@@ -550,16 +438,11 @@ check_edit :: proc() -> i32 {
 		}
 		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
-		if !bytes_eq(res.bytes, transmute([]u8)string(`{a: 'one', b: 22}`)) {
+		if !wu.eq(res.bytes, `{a: 'one', b: 22}`) {
 			return 99
 		}
-		bn, bpres := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "b")
-		if bpres != .Found {
+		if !wu.path_int_eq(&spliced, 22, tape.Name("b")) {
 			return 100
-		}
-		bnum, bnok := tape.node_number(&spliced, bn)
-		if !bnok || bnum.kind != .Int || bnum.bits != 22 {
-			return 101
 		}
 	}
 	return 0

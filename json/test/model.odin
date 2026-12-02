@@ -3,50 +3,15 @@
 package json_tests
 
 import "base:runtime"
-import "core:encoding/uuid"
 import "core:io"
-import "core:math"
-import "core:mem"
 import "core:strings"
 import "core:testing"
-import "core:time"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:testkit"
-
-// Allocator wrapper that returns a short block (< `write.ROOM_MAX`) on the Nth resize so `write.room`
-// drops `out.buf` to `nil` and returns `nil`, exercising every NULL-safe OOM bailout path.
-@(private = "file")
-Short_Resize_Alloc :: struct {
-	backing:    runtime.Allocator,
-	resizes:    int,
-	fail_after: int,
-}
-
-@(private = "file")
-short_resize_allocator :: proc(s: ^Short_Resize_Alloc) -> runtime.Allocator {
-	return {
-		data = s,
-		procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-			s := (^Short_Resize_Alloc)(data)
-			if mode == .Resize || mode == .Resize_Non_Zeroed {
-				s.resizes += 1
-				if s.resizes > s.fail_after {
-					// Free old memory and return a valid tiny block (< write.ROOM_MAX) with err == nil.
-					if old_memory != nil {
-						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
-					}
-					tiny, err := runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
-					return tiny, err
-				}
-			}
-			return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
-		},
-	}
-}
 
 @(private = "file")
 expect_dump_parity :: proc(
@@ -57,190 +22,35 @@ expect_dump_parity :: proc(
 	wopts := json.Write_Options{},
 	loc := #caller_location,
 ) {
-	ref_doc, rderr := model.dump_document(m, v, opts, nil, context.allocator)
-	testing.expectf(t, rderr == nil, "ref dump_document failed: %v", rderr, loc = loc)
-	if rderr != nil {
-		return
+	fmt_ops := testkit.Model_Parity_Format{
+		name        = "json",
+		exact_bytes = true,
+		write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
+			return json.write(doc, .Json, wo, a)
+		},
 	}
-	defer tape.destroy(&ref_doc)
-
-	ref_bytes, _, rwerr := json.write(&ref_doc, .Json, wopts, context.allocator)
-	testing.expectf(t, rwerr == nil, "ref json.write failed: %v", rwerr, loc = loc)
-	if rwerr != nil {
-		return
+	dump_fn :: proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+		return json.dump(m, v, o, wo, nil, a)
 	}
-	defer delete(ref_bytes)
-
-	got, derr := json.dump(m, v, opts, wopts, nil, context.allocator)
-	testing.expectf(t, derr == nil, "json.dump failed (wopts=%v): %v", wopts, derr, loc = loc)
-	if derr != nil {
-		return
+	dump_to_fn :: proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+		return json.dump_to(w, m, v, o, wo, nil, a)
 	}
-	defer delete(got)
-	testing.expectf(t, string(got) == string(ref_bytes), "json.dump mismatch (wopts=%v):\ngot:  %s\nwant: %s", wopts, string(got), string(ref_bytes), loc = loc)
-
-	sb: strings.Builder
-	strings.builder_init(&sb, context.allocator)
-	defer strings.builder_destroy(&sb)
-	serr := json.dump_to(strings.to_writer(&sb), m, v, opts, wopts, nil, context.allocator)
-	testing.expectf(t, serr == nil, "json.dump_to failed (wopts=%v): %v", wopts, serr, loc = loc)
-	testing.expectf(t, strings.to_string(sb) == string(ref_bytes), "json.dump_to mismatch (wopts=%v):\ngot:  %s\nwant: %s", wopts, strings.to_string(sb), string(ref_bytes), loc = loc)
+	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
 }
 
 @(test)
 json_dump_parity_complex_types_and_options :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Role :: enum u8 {
-		User,
-		Admin = 5,
-		Bot,
-	}
-	Perm :: enum u8 {
-		Read,
-		Write,
-		Exec,
-	}
-	Perms :: bit_set[Perm]
-
-	Cat :: struct {
-		meows: i32,
-	}
-	Dog :: struct {
-		barks: string,
-	}
-	Pet :: union {
-		Cat,
-		Dog,
-	}
-	Scalar_U :: union {
-		i64,
-		string,
-	}
-
-	Leaf :: struct {
-		label:  string `model:"len>=1"`,
-		weight: f64,
-	}
-	Record :: struct {
-		id:          i64                  `model:"read_only"`,
-		title:       string               `model:"len>=2"`,
-		long_utf8:   string,
-		escaped:     string,
-		secret_tok:  string               `model:"secret"`,
-		write_only:  string               `model:"write_only,optional"`,
-		flag:        bool,
-		whole_f64:   f64,
-		neg_zero:    f64,
-		frac_f32:    f32,
-		sci_f64:     f64,
-		small_u:     u64,
-		role:        Role,
-		perms:       Perms,
-		nick:        Maybe(string)        `model:"optional"`,
-		opt_count:   int                  `model:"optional"`,
-		omit_empty:  string               `stury:",omitempty"`,
-		omit_unset:  Maybe(i64)           `stury:",omitunset"`,
-		leaf_ptr:    ^Leaf,
-		nil_ptr:     ^Leaf,
-		pet:         Pet,
-		nil_pet:     Pet,
-		scalar_u:    Scalar_U,
-		tags:        []string,
-		nums:        [3]i32,
-		fixed_list:  [dynamic; 4]string,
-		scores:      map[string]i64,
-		by_int:      map[int]string,
-		created_at:  time.Time,
-		uid:         uuid.Identifier,
-		raw_bytes:   []u8,
-		hex_data:    model.Hex,
-		dec:         model.Decimal,
-		num_text:    model.Number_Text,
-		dyn_val:     rules.Value,
-		set:         model.Fields_Set,
-	}
-
-	reg: model.Registry
-	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Record, "opt_count", 7), nil)
-	testing.expect_value(t, model.register_union(&reg, model.Union_Rule{type = Pet, mode = .Tag, tag = "kind"}), runtime.Allocator_Error.None)
-
-	m, cerr := model.compile(&reg, Record)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	leaf := Leaf{label = "oak", weight = 12.5}
 	ref_src := transmute([]u8)string(`{"nested":[1,true,null,"hi"]}`)
 	ref_doc, berr := json.build(ref_src)
 	defer tape.destroy(&ref_doc)
 	testing.expect_value(t, berr, nil)
 
-	scores := make(map[string]i64)
-	defer delete(scores)
-	scores["zeta"] = 1
-	scores["alpha"] = 2
-	scores["mu"] = 3
+	fix: testkit.Model_Complex_Fixture
+	testkit.model_complex_fixture_init(t, &fix, rules.Node_Ref{&ref_doc, tape.ROOT})
+	defer testkit.model_complex_fixture_destroy(&fix)
 
-	by_int := make(map[int]string)
-	defer delete(by_int)
-	by_int[10] = "ten"
-	by_int[2] = "two"
-
-	rep_ab := strings.repeat("abcdef", 10)
-	defer delete(rep_ab)
-	long_utf8 := strings.concatenate({"Théâtre café — 日本語 🚀 ", rep_ab})
-	defer delete(long_utf8)
-
-	rec := Record{
-		id         = 42,
-		title      = "hello",
-		long_utf8  = long_utf8,
-		escaped    = "quote:\" slash:\\ nl:\n tab:\t ctrl:\x01\x1f end",
-		secret_tok = "s3cr3t-token",
-		write_only = "must-not-dump",
-		flag       = true,
-		whole_f64  = 396.0,
-		neg_zero   = math.copy_sign_f64(0.0, -1.0),
-		frac_f32   = 1.25,
-		sci_f64    = 1e+12,
-		small_u    = max(u64),
-		role       = .Admin,
-		perms      = {.Read, .Exec},
-		nick       = nil,
-		opt_count  = 7,
-		omit_empty = "",
-		omit_unset = nil,
-		leaf_ptr   = &leaf,
-		nil_ptr    = nil,
-		pet        = Dog{barks = "woof!"},
-		nil_pet    = nil,
-		scalar_u   = i64(-99),
-		tags       = []string{"a", "b\nc", "é"},
-		nums       = {1, 0, -2},
-		scores     = scores,
-		by_int     = by_int,
-		created_at = time.unix(1_700_000_000, 123_000_000),
-		uid        = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10},
-		raw_bytes  = []u8{0xDE, 0xAD, 0xBE, 0xEF},
-		hex_data   = model.Hex([]u8{0x0A, 0xFF}),
-		dec        = {text = "12345.67890"},
-		num_text   = {text = "999999999999999999999999999"},
-		dyn_val    = rules.Node_Ref{&ref_doc, tape.ROOT},
-	}
-	append(&rec.fixed_list, "one", "two")
-
-	// Mark only `title` and `flag` as set via `json.load` on a copy for `exclude_unset` parity.
-	dopts_cases := [?]model.Dump_Opts{
-		{},
-		{exclude_none = true},
-		{exclude_defaults = true},
-		{exclude_unset = true},
-		{redact = true},
-		{redact = true, redact_mask = "<MASK>"},
-		{redact_paths = []string{"/leaf_ptr/label", "/tags/1"}, redact_mask = "X"},
-		{check = true},
-	}
 	wopts_cases := [?]json.Write_Options{
 		{},
 		{indent = 2},
@@ -255,26 +65,23 @@ json_dump_parity_complex_types_and_options :: proc(t: ^testing.T) {
 		{framing = .Seq, indent = 2},
 	}
 
-	for dopts in dopts_cases {
-		expect_dump_parity(t, &m, &rec, dopts, {})
-		expect_dump_parity(t, &m, &rec, dopts, {indent = 2, ascii = true})
+	for dopts in testkit.model_dump_opts_cases() {
+		expect_dump_parity(t, &fix.m, &fix.rec, dopts, {})
+		expect_dump_parity(t, &fix.m, &fix.rec, dopts, {indent = 2, ascii = true})
 	}
 	for wopts in wopts_cases {
-		expect_dump_parity(t, &m, &rec, {}, wopts)
+		expect_dump_parity(t, &fix.m, &fix.rec, {}, wopts)
 	}
 
-	// Verify write_only never appears and secret is redacted when redact = true.
-	plain, perr := json.dump(&m, &rec)
+	testkit.model_expect_redaction(t, &fix, proc(m: ^model.Model(testkit.Model_Record), v: ^testkit.Model_Record, opts: model.Dump_Opts) -> ([]u8, model.Error) {
+		return json.dump(m, v, opts)
+	})
+
+	// Whole float strips `.0` in JSON model dump.
+	plain, perr := json.dump(&fix.m, &fix.rec)
 	defer delete(plain)
 	testing.expect_value(t, perr, nil)
-	testing.expect(t, !strings.contains(string(plain), "must-not-dump"))
 	testing.expect(t, strings.contains(string(plain), `"whole_f64":396,`))
-	testing.expect(t, strings.contains(string(plain), `"s3cr3t-token"`))
-
-	redacted, rerr := json.dump(&m, &rec, {redact = true})
-	defer delete(redacted)
-	testing.expect_value(t, rerr, nil)
-	testing.expect(t, !strings.contains(string(redacted), "s3cr3t-token"))
 }
 
 @(test)
@@ -282,114 +89,45 @@ json_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Deep nesting > 64 levels grows `Json_Dump` container stack cleanly and matches `model.dump_document`.
-	Node :: struct {
-		name: string,
-		next: ^Node `stury:",omitunset"`,
-	}
-	mn, cerr := model.compile(&model.Registry{}, Node)
+	mn, cerr := model.compile(&model.Registry{}, testkit.Model_Chain_Node)
 	defer model.destroy(&mn)
 	testing.expect_value(t, cerr, nil)
 
-	nodes := make([]Node, 90)
+	nodes := testkit.model_chain_make(90)
 	defer delete(nodes)
-	for i in 0 ..< len(nodes) {
-		nodes[i].name = "n"
-		if i + 1 < len(nodes) {
-			nodes[i].next = &nodes[i + 1]
-		}
-	}
 	expect_dump_parity(t, &mn, &nodes[0], {}, {})
 	expect_dump_parity(t, &mn, &nodes[0], {}, {indent = 2})
 
-	// 2. `check = true` failure reports `.Check_Failed` and populates sink.
-	Checked :: struct {
-		name: string `model:"len>=3"`,
-		num:  f64,
-		nt:   model.Number_Text,
-	}
-	mc, ccerr := model.compile(&model.Registry{}, Checked)
-	defer model.destroy(&mc)
-	testing.expect_value(t, ccerr, nil)
-
-	bad_chk := Checked{name = "x"}
-	chk_sink: model.Sink
-	model.sink_init(&chk_sink)
-	defer model.destroy(&chk_sink)
-	_, chk_err := json.dump(&mc, &bad_chk, {check = true}, {}, &chk_sink)
-	me, is_me := chk_err.(model.Model_Error)
-	testing.expectf(t, is_me && me.kind == .Check_Failed, "got %v, want Check_Failed", chk_err)
-	testing.expect(t, len(chk_sink.entries) > 0)
-
-	// 3. Non-finite float -> `.Non_Finite`.
-	bad_flt := Checked{name = "abc", num = math.nan_f64()}
-	_, ferr := json.dump(&mc, &bad_flt)
-	fme, is_fme := ferr.(model.Model_Error)
-	testing.expectf(t, is_fme && fme.kind == .Non_Finite, "got %v, want Non_Finite", ferr)
-
-	// 4. Invalid UTF-8 string -> `write.Refused{.No_Spelling}`.
-	bad_utf8_bytes := [3]u8{0xFF, 0xFE, 0xFD}
-	bad_utf8 := Checked{name = string(bad_utf8_bytes[:])}
-	_, uerr := json.dump(&mc, &bad_utf8)
-	uw, is_uw := uerr.(write.Error)
-	ur, is_ur := uw.(write.Refused)
-	testing.expectf(t, is_uw && is_ur && ur.why == .No_Spelling, "got %v, want Refused(.No_Spelling)", uerr)
-
-	// 5. Invalid `Number_Text` -> `write.Refused{.No_Spelling}`.
-	bad_nt := Checked{name = "abc", nt = {text = "not_a_number"}}
-	_, nterr := json.dump(&mc, &bad_nt)
-	ntw, is_ntw := nterr.(write.Error)
-	ntr, is_ntr := ntw.(write.Refused)
-	testing.expectf(t, is_ntw && is_ntr && ntr.why == .No_Spelling, "got %v, want Refused(.No_Spelling)", nterr)
-
-	// 6. Nil model / nil value / nil sink / bad write options.
-	_, nil_err := json.dump((^model.Model(Checked))(nil), &bad_chk)
-	nil_me, is_nil_me := nil_err.(model.Model_Error)
-	testing.expectf(t, is_nil_me && nil_me.kind == .Bad_Option, "nil model: %v", nil_err)
-
-	sink_err := json.dump_to(io.Writer{}, &mc, &bad_chk)
-	sw, is_sw := sink_err.(write.Error)
-	sbo, is_sbo := sw.(tape.Bad_Option)
-	testing.expectf(t, is_sw && is_sbo && sbo.option == "sink", "nil sink: %v", sink_err)
-
-	_, fmt_err := json.dump(&mc, &bad_chk, {}, {format = tape.Dsv_Options{}})
-	fw, is_fw := fmt_err.(write.Error)
-	fbo, is_fbo := fw.(tape.Bad_Option)
-	testing.expectf(t, is_fw && is_fbo && fbo.option == "format", "foreign format: %v", fmt_err)
-
-	// 7. Failing sink (`io.Error.EOF`).
-	Big :: struct {
-		items: []string,
-	}
-	mb, berr := model.compile(&model.Registry{}, Big)
-	defer model.destroy(&mb)
-	testing.expect_value(t, berr, nil)
-
-	big := Big{items = make([]string, 300)}
-	defer delete(big.items)
-	chunk := strings.repeat("hello-world-0123456789-", 20)
-	defer delete(chunk)
-	for i in 0 ..< len(big.items) {
-		big.items[i] = chunk
-	}
-	fail_sink := io.Writer{
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
+	// 2-6. Standard checked refusals, invalid UTF-8 / Number_Text, nil model/sink, foreign format.
+	testkit.model_expect_checked_refusals(
+		t,
+		proc(m: ^model.Model(testkit.Model_Checked), v: ^testkit.Model_Checked, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink) -> ([]u8, model.Error) {
+			return json.dump(m, v, opts, wopts, sink)
 		},
-	}
-	io_res := json.dump_to(fail_sink, &mb, &big)
-	iow, is_iow := io_res.(write.Error)
-	ioe, is_ioe := iow.(io.Error)
-	testing.expectf(t, is_iow && is_ioe && ioe == .EOF, "failing sink: %v", io_res)
+		proc(w: io.Writer, m: ^model.Model(testkit.Model_Checked), v: ^testkit.Model_Checked) -> model.Error {
+			return json.dump_to(w, m, v)
+		},
+	)
 
-	// 8. OOM via `mem.nil_allocator()`, zero allocator, and short-returning resize allocator (`write.room` returns `nil`).
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := json.dump(&mb, &big, {}, {}, nil, bad_alloc)
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom, "nil/zero alloc: %v", aerr)
-	}
+	// 7-8. Failing sink + OOM via nil/zero/short-resize allocators.
+	big_fix: testkit.Model_Big_Fixture
+	testkit.model_big_fixture_init(t, &big_fix)
+	defer testkit.model_big_fixture_destroy(&big_fix)
+
+	testkit.model_expect_big_io_and_oom(
+		t,
+		&big_fix,
+		proc(m: ^model.Model(testkit.Model_Big), v: ^testkit.Model_Big, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return json.dump(m, v, {}, {}, nil, a)
+		},
+		proc(w: io.Writer, m: ^model.Model(testkit.Model_Big), v: ^testkit.Model_Big) -> model.Error {
+			return json.dump_to(w, m, v)
+		},
+	)
+
 	for wopts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}}) {
-		sra := Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
-		_, aerr := json.dump(&mb, &big, {}, wopts, nil, short_resize_allocator(&sra))
+		sra := testkit.Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
+		_, aerr := json.dump(&big_fix.m, &big_fix.big, {}, wopts, nil, testkit.short_resize_allocator(&sra))
 		_, is_oom := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, is_oom && sra.resizes > 0, "short-resize dump wopts=%v: %v (resizes=%d)", wopts, aerr, sra.resizes)
 	}
@@ -398,38 +136,23 @@ json_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 @(test)
 json_load_specs_and_duplicate_policies :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Item :: struct {
-		a: i64,
-		b: string,
-	}
-	m, cerr := model.compile(&model.Registry{}, Item)
+	m, cerr := model.compile(&model.Registry{}, testkit.Model_Load_Item)
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
-	// Default policy is `.Refuse` on JSON.
 	dup_src := transmute([]u8)string(`{"a":1,"a":2,"b":"ok"}`)
-	v: Item
-	err := json.load(&m, dup_src, &v)
-	me, is_me := err.(model.Model_Error)
-	testing.expectf(t, is_me && me.kind == .Duplicate_Key, "default dups: %v", err)
-
-	// `.Last` and `.First` use the non-refusing walk.
-	v_last: Item
-	testing.expect_value(t, json.load(&m, dup_src, &v_last, .Json, nil, {dups = .Last}, context.temp_allocator), nil)
-	testing.expect_value(t, v_last, Item{a = 2, b = "ok"})
-
-	v_first: Item
-	testing.expect_value(t, json.load(&m, dup_src, &v_first, .Json, nil, {dups = .First}, context.temp_allocator), nil)
-	testing.expect_value(t, v_first, Item{a = 1, b = "ok"})
+	testkit.model_expect_load_dups(t, &m, dup_src, proc(m: ^model.Model(testkit.Model_Load_Item), src: []u8, out: ^testkit.Model_Load_Item, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
+		return json.load(m, src, out, .Json, nil, opts, a)
+	})
 
 	// JSONC and JSON5 specs with step budget (lax walk).
-	v_c: Item
+	v_c: testkit.Model_Load_Item
 	testing.expect_value(t, json.load(&m, transmute([]u8)string(`/* c */ {"a": 7, "b": "c",}`), &v_c, .Jsonc, nil, {budget = {steps = 100}}, context.temp_allocator), nil)
-	testing.expect_value(t, v_c, Item{a = 7, b = "c"})
+	testing.expect_value(t, v_c, testkit.Model_Load_Item{a = 7, b = "c"})
 
-	v_5: Item
+	v_5: testkit.Model_Load_Item
 	testing.expect_value(t, json.load(&m, transmute([]u8)string(`{a: 0x10, b: 'five',}`), &v_5, .Json5, nil, {}, context.temp_allocator), nil)
-	testing.expect_value(t, v_5, Item{a = 16, b = "five"})
+	testing.expect_value(t, v_5, testkit.Model_Load_Item{a = 16, b = "five"})
 
 	free_all(context.temp_allocator)
 }
@@ -438,56 +161,30 @@ json_load_specs_and_duplicate_policies :: proc(t: ^testing.T) {
 json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Stack-buffer spill boundary: sweep string lengths across compact and pretty slop boundaries
-	// with clean ASCII, escaped/UTF-8 text, framing, and tracking allocator (zero leaks, zero temp allocs).
-	Spill_Rec :: struct {
-		pad:     string,
-		tail:    string,
-		escaped: string,
-		num:     f64,
-		nt:      model.Number_Text,
-	}
-	ms, mserr := model.compile(nil, Spill_Rec)
+	// 1. Stack-buffer spill boundary: sweep string lengths across compact and pretty slop boundaries.
+	ms, mserr := model.compile(nil, testkit.Model_Spill_Rec)
 	defer model.destroy(&ms)
 	testing.expect_value(t, mserr, nil)
 
 	pad_src := strings.repeat("abcdefghij", 450)
 	defer delete(pad_src)
 
-	temp_track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&temp_track, context.temp_allocator)
-	defer mem.tracking_allocator_destroy(&temp_track)
-
-	out_track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&out_track, context.allocator)
-	defer mem.tracking_allocator_destroy(&out_track)
-	out_alloc := mem.tracking_allocator(&out_track)
-
-	{
-		context.temp_allocator = mem.tracking_allocator(&temp_track)
-		for n in ([]int{0, 16, 32, 33, 128, 1950, 2000, 2048, 3700, 3750, 3800, 4090, 4100, 4400}) {
-			rec := Spill_Rec{
-				pad     = pad_src[:n],
-				tail    = "end-tail",
-				escaped = "a\"b\ncé",
-				num     = 12.0,
-				nt      = {text = "12345678901234567890"},
-			}
-			for wopts in ([]json.Write_Options{{}, {indent = 2}, {ascii = true}, {framing = .Lines}, {framing = .Seq, indent = 2}}) {
-				got, derr := json.dump(&ms, &rec, {}, wopts, nil, out_alloc)
-				testing.expectf(t, derr == nil, "spill n=%d wopts=%v err=%v", n, wopts, derr)
-				if derr == nil {
-					delete(got, out_alloc)
-				}
-			}
-		}
-		testing.expect_value(t, temp_track.total_allocation_count, 0)
-	}
-	testing.expect_value(t, len(out_track.allocation_map), 0)
+	testkit.model_expect_spill_zero_temp(
+		t,
+		&ms,
+		pad_src,
+		[]int{0, 16, 32, 33, 128, 1950, 2000, 2048, 3700, 3750, 3800, 4090, 4100, 4400},
+		[]write.Options{{}, {indent = 2}, {ascii = true}, {framing = .Lines}, {framing = .Seq, indent = 2}},
+		12.0,
+		"12345678901234567890",
+		proc(m: ^model.Model(testkit.Model_Spill_Rec), v: ^testkit.Model_Spill_Rec, wopts: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return json.dump(m, v, {}, wopts, nil, a)
+		},
+	)
 
 	// Verify exact parity right across the 4096-byte stack spill boundary.
 	for n in ([]int{1980, 2020, 3740, 3770, 4080, 4120}) {
-		rec := Spill_Rec{
+		rec := testkit.Model_Spill_Rec{
 			pad     = pad_src[:n],
 			tail    = "tail-value-123456789012345678901234567890",
 			escaped = "quote:\" slash:\\ 日本語",
@@ -501,7 +198,7 @@ json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: 
 		expect_dump_parity(t, &ms, &rec, {}, {framing = .Seq})
 	}
 
-	// 2. Non-struct roots: slices, maps, scalars, unions, bit_set, rules.Value.
+	// 2. Non-struct roots: slices, maps, scalars, primitive list NaN pointer.
 	m_i64_slice, e1 := model.compile(nil, []i64)
 	defer model.destroy(&m_i64_slice)
 	testing.expect_value(t, e1, nil)
@@ -516,14 +213,9 @@ json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: 
 	expect_dump_parity(t, &m_f64_slice, &f64s, {}, {})
 	expect_dump_parity(t, &m_f64_slice, &f64s, {}, {indent = 2})
 
-	// Primitive list NaN reports exact index pointer into sink.
-	bad_f64s := []f64{1.0, 2.0, math.nan_f64(), 4.0}
-	nan_sink: model.Sink
-	defer model.destroy(&nan_sink)
-	_, nan_err := json.dump(&m_f64_slice, &bad_f64s, {}, {}, &nan_sink)
-	nan_me, is_nan_me := nan_err.(model.Model_Error)
-	testing.expectf(t, is_nan_me && nan_me.kind == .Non_Finite, "prim list nan: %v", nan_err)
-	testing.expect(t, len(nan_sink.entries) == 1 && nan_sink.entries[0].pointer == "/2")
+	testkit.model_expect_f64_nan_pointer(t, &m_f64_slice, proc(m: ^model.Model([]f64), v: ^[]f64, sink: ^model.Sink) -> ([]u8, model.Error) {
+		return json.dump(m, v, {}, {}, sink)
+	})
 
 	m_map, e3 := model.compile(nil, map[string]i64)
 	defer model.destroy(&m_map)
@@ -634,17 +326,7 @@ json_dump_stack_spill_non_struct_roots_capture_custom_and_temp_alloc :: proc(t: 
 	testing.expectf(t, is_cust_me && cust_me.kind == .Custom, "custom fail: %v", cust_err)
 	testing.expect(t, len(cust_sink.entries) == 1 && cust_sink.entries[0].pointer == "/custom")
 
-	// Cyclic pointer stops cleanly at `tape.DEFAULT_DEPTH`.
-	Cycle :: struct {
-		next: ^Cycle `model:"optional"`,
-	}
-	mcyc, cycerr := model.compile(nil, Cycle)
-	defer model.destroy(&mcyc)
-	testing.expect_value(t, cycerr, nil)
-	cyc: Cycle
-	cyc.next = &cyc
-	_, cderr := json.dump(&mcyc, &cyc)
-	cte, is_cte := cderr.(tape.Error)
-	cexc, is_cexc := cte.(tape.Exceeded)
-	testing.expectf(t, is_cte && is_cexc && cexc.kind == .Depth, "cycle dump: %v", cderr)
+	testkit.model_expect_cycle_depth(t, proc(m: ^model.Model(testkit.Model_Cycle), v: ^testkit.Model_Cycle) -> ([]u8, model.Error) {
+		return json.dump(m, v)
+	})
 }

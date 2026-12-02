@@ -11,6 +11,14 @@ import "stury:lib/schema/schema"
 import "stury:test/mock"
 import "stury:test/util"
 
+@(private)
+convert_to_2020_12 :: proc(doc: ^tape.Document, opts := schema.Options{}, allocator := context.allocator) -> (tape.Document, schema.Error) {
+	c, cerr := schema.compile_document(doc, tape.ROOT, opts, allocator)
+	if cerr.kind != .None { return {}, cerr }
+	defer schema.destroy(c)
+	return schema.write_schema(c.description, allocator)
+}
+
 @(test)
 draft4_keywords_and_rules :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -250,7 +258,7 @@ write_schema_convert_report_and_pieces :: proc(t: ^testing.T) {
 	d4_doc := built(t, d4)
 	defer tape.destroy_document(&d4_doc)
 
-	d20_doc, werr := schema.convert_to_2020_12(&d4_doc)
+	d20_doc, werr := convert_to_2020_12(&d4_doc)
 	defer schema.error_destroy(&werr)
 	testing.expect_value(t, werr.kind, schema.Error_Kind.None)
 	defer tape.destroy_document(&d20_doc)
@@ -301,23 +309,14 @@ write_schema_convert_report_and_pieces :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(rep_str, `"file":"data.json"`))
 	testing.expect(t, strings.contains(rep_str, `"instanceLocation":"/sub/age"`))
 	testing.expect(t, strings.contains(rep_str, `"absoluteKeywordLocation":"https://example.com/sub.json#/properties/age/minimum"`))
-
-	// `check_rows`
-	row_c := compile_or_fail(t, `{"type": "object", "required": ["id"]}`)
-	defer schema.destroy(row_c)
-	rows_doc := built(t, `[{"id":1},{"id":2}]`)
-	defer tape.destroy_document(&rows_doc)
-	rr := schema.check_rows(row_c, &rows_doc)
-	defer check.result_destroy(&rr)
-	testing.expect(t, rr.valid)
 }
 
 @(test)
-draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^testing.T) {
+draft2019_09_contains_conversion_lax_numbers_and_wide_object_edge_cases :: proc(t: ^testing.T) {
 	util.deadline(t)
 	defer free_all(context.temp_allocator)
 	// 1. Draft 2019-09 `contains` does NOT evaluate items for `unevaluatedItems: false`,
-	//    and `convert_to_2020_12` preserves that exact semantics in Draft 2020-12
+	//    and `read` + `write_schema` preserves that exact semantics in Draft 2020-12
 	d19_src := `{
 		"$schema": "https://json-schema.org/draft/2019-09/schema",
 		"type": "array",
@@ -330,7 +329,7 @@ draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^tes
 
 	d19_doc := built(t, d19_src)
 	defer tape.destroy_document(&d19_doc)
-	conv, cerr := schema.convert_to_2020_12(&d19_doc)
+	conv, cerr := convert_to_2020_12(&d19_doc)
 	defer schema.error_destroy(&cerr)
 	testing.expect_value(t, cerr.kind, schema.Error_Kind.None)
 	defer tape.destroy_document(&conv)
@@ -352,7 +351,7 @@ draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^tes
 	// 4. Lax number spellings (`.5`, `+5`) normalize to strict RFC 8259 numbers in the converted schema
 	lax_doc := built(t, `{"enum": [.5, +5]}`)
 	defer tape.destroy_document(&lax_doc)
-	lax_out, lax_err := schema.convert_to_2020_12(&lax_doc)
+	lax_out, lax_err := convert_to_2020_12(&lax_doc)
 	defer schema.error_destroy(&lax_err)
 	testing.expect_value(t, lax_err.kind, schema.Error_Kind.None)
 	defer tape.destroy_document(&lax_out)
@@ -367,30 +366,12 @@ draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^tes
 	expect_valid(t, c_lax, `5`, true)
 	expect_valid(t, c_lax, `2`, false)
 
-	// 5. `check_rows` with failing rows + sink AND a row with >= 8191 keys (child-count table)
+	// 5. An object with >= 8191 keys exercises `doc.counts` overflow during validation
 	row_c := compile_or_fail(t, `{"type": "object", "required": ["k0"]}`)
 	defer schema.destroy(row_c)
-	bad_rows := built(t, `[{"k0":1},{"x":2},{"y":3}]`)
-	defer tape.destroy_document(&bad_rows)
-	rsink: check.Sink
-	check.sink_init(&rsink)
-	defer check.sink_destroy(&rsink)
-	rfail := schema.check_rows(row_c, &bad_rows, &rsink)
-	defer check.result_destroy(&rfail)
-	testing.expect(t, !rfail.valid)
-	testing.expect_value(t, len(rsink.entries), 2)
-	testing.expect_value(t, rsink.entries[0].instance_location, "/1")
-	testing.expect_value(t, rsink.entries[1].instance_location, "/2")
-	testing.expect_value(t, len(rsink.entries[1].path), 1)
-	testing.expect_value(t, rfail.err.instance_location, "/1")
-	rfail_plain := schema.check_rows(row_c, &bad_rows)
-	defer check.result_destroy(&rfail_plain)
-	testing.expect_value(t, rfail_plain.err.instance_location, "/1")
-
-	// A row with 8200 keys exercises `doc.counts` overflow without slicing `doc.nodes`
 	wide_b := strings.builder_make(0, 8200 * 10 + 16)
 	defer strings.builder_destroy(&wide_b)
-	strings.write_string(&wide_b, `[{`)
+	strings.write_byte(&wide_b, '{')
 	for i in 0 ..< 8200 {
 		if i > 0 {
 			strings.write_byte(&wide_b, ',')
@@ -399,10 +380,10 @@ draft2019_09_contains_conversion_lax_numbers_and_rows_edge_cases :: proc(t: ^tes
 		strings.write_int(&wide_b, i)
 		strings.write_string(&wide_b, `":1`)
 	}
-	strings.write_string(&wide_b, `}]`)
+	strings.write_byte(&wide_b, '}')
 	wide_doc := built(t, strings.to_string(wide_b))
 	defer tape.destroy_document(&wide_doc)
-	wres := schema.check_rows(row_c, &wide_doc)
+	wres := schema.check_document(row_c, &wide_doc)
 	defer check.result_destroy(&wres)
 	testing.expect(t, wres.valid)
 }
@@ -509,7 +490,7 @@ partial_schema_document_is_refused_not_read_as_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
-compile_text_keeps_a_copy_and_rows_refuse_what_is_no_array :: proc(t: ^testing.T) {
+compile_text_keeps_a_copy :: proc(t: ^testing.T) {
 	util.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := make([]u8, len(`{"type": "integer"}`))
@@ -520,22 +501,6 @@ compile_text_keeps_a_copy_and_rows_refuse_what_is_no_array :: proc(t: ^testing.T
 	for &b in src { b = 'x' }
 	expect_valid(t, c, `1`, true)
 	expect_valid(t, c, `"s"`, false)
-
-	scalar := built(t, `1`)
-	defer tape.destroy_document(&scalar)
-	refused := schema.check_rows(c, &scalar)
-	defer check.result_destroy(&refused)
-	testing.expect(t, !refused.valid)
-	testing.expect_value(t, refused.err.kind, check.Error_Kind.Bad_Option)
-
-	partial_doc := built(t, `[1]`)
-	defer tape.destroy_document(&partial_doc)
-	partial: tape.Partial
-	partial_doc.partial = &partial
-	defer partial_doc.partial = nil
-	unsupported := schema.check_rows(c, &partial_doc)
-	defer check.result_destroy(&unsupported)
-	testing.expect_value(t, unsupported.err.kind, check.Error_Kind.Unsupported)
 }
 
 @(test)
@@ -543,7 +508,7 @@ convert_reports_a_missing_reader_for_a_vendored_meta_schema :: proc(t: ^testing.
 	util.deadline(t)
 	doc := built(t, `{"$ref": "https://json-schema.org/draft/2020-12/schema"}`)
 	defer tape.destroy_document(&doc)
-	_, err := schema.convert_to_2020_12(&doc)
+	_, err := convert_to_2020_12(&doc)
 	defer schema.error_destroy(&err)
 	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Option)
 }

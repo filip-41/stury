@@ -9,21 +9,24 @@ import "stury:lib/ops/build"
 SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
+VAL_LEVELS :: 128
+
+@(private)
 Part_Plan :: build.Binary_Plan
 
 @(private)
 Pass_End :: build.Binary_Pass_End
 
 @(private)
-Pass :: struct($S: Spec, $RELATIVE: bool) {
+Pass :: struct($S: Spec, $RELATIVE: bool, $VALIDATE: bool = false) {
 	i, d, top: u64,
-	c:         int,
-	stack:     [SEAM_LEVELS]Level(S),
-	counts:    [int(RELATIVE)]build.Part,
-	runs:      [int(RELATIVE) * (SEAM_LEVELS + 1)]u64,
+	c:         int, // Open container depth in plan mode; peak nesting depth in validate mode.
+	stack:     [VAL_LEVELS when VALIDATE else SEAM_LEVELS]Level(S),
+	counts:    [int(RELATIVE && !VALIDATE)]build.Part,
+	runs:      [int(RELATIVE) * ((VAL_LEVELS when VALIDATE else SEAM_LEVELS) + 1)]u64,
 	breaks:    [int(RELATIVE)]int,
 	// In a spec that orders keys, the spans of the last two items completed in the virtual level since its last break.
-	tail:      [int(RELATIVE && S >= .Deterministic)][2][2]u64,
+	tail:      [int(RELATIVE && !VALIDATE && S >= .Deterministic)][2][2]u64,
 }
 
 #assert(size_of(Pass(.Length_First, false)) <= 32 * 1024)
@@ -32,13 +35,15 @@ Pass :: struct($S: Spec, $RELATIVE: bool) {
 VIRTUAL :: FLAG_INDEF | INDEF_COUNT
 
 @(private)
-pass_start :: proc "contextless" (st: ^Pass($S, $RELATIVE), i: u64) {
+pass_start :: proc "contextless" (st: ^Pass($S, $RELATIVE, $VALIDATE), i: u64) {
 	st.i, st.d, st.c = i, 0, 0
 	when RELATIVE {
 		st.top = VIRTUAL
-		st.counts[0] = {}
+		when !VALIDATE {
+			st.counts[0] = {}
+		}
 		st.breaks[0] = 0
-		when S >= .Deterministic {
+		when !VALIDATE && S >= .Deterministic {
 			st.tail[0] = {}
 		}
 	} else {
@@ -46,23 +51,57 @@ pass_start :: proc "contextless" (st: ^Pass($S, $RELATIVE), i: u64) {
 	}
 }
 
+@(private = "file")
+pass_head :: #force_inline proc "contextless" (src: []u8, i: u64, ai: u8, $CHECK_SHORT: bool) -> (arg, hl: u64, ok: bool) #no_bounds_check {
+	if ai < 24 {
+		return u64(ai), 1, true
+	}
+	arg, hl, ok = read_head_wide(src, i, ai)
+	when CHECK_SHORT {
+		ok = ok && shortest(ai, arg)
+	}
+	return
+}
+
+// Comptime-specialized CBOR pass over `src[st.i:stop]` for either header planning (`!VALIDATE`) or single-pass
+// speculative validation (`VALIDATE`). When `VALIDATE && !RELATIVE` and `stop_below_d != 0`, stops once `d < stop_below_d`.
 @(private)
-plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), stop: u64, plan: ^Part_Plan) -> Pass_End #no_bounds_check {
+pass_run :: proc(
+	src: []u8,
+	$S: Spec,
+	$RELATIVE: bool,
+	$VALIDATE: bool,
+	st: ^Pass(S, RELATIVE, VALIDATE),
+	stop: u64,
+	plan: ^Part_Plan = nil,
+	lax_utf8 := false,
+	stop_below_d: u64 = 0,
+) -> Pass_End #no_bounds_check {
 	STRICT :: S != .Cbor
+	CHECK_SHORT :: VALIDATE && STRICT
+	MAX_D :: u64(VAL_LEVELS) when VALIDATE else u64(SEAM_LEVELS)
 	n := u64(len(src))
-	i, d, top, c := st.i, st.d, st.top, st.c
-	defer st.i, st.d, st.top, st.c = i, d, top, c
-	stack := &st.stack
-	part: ^build.Part
-	when RELATIVE {
-		part = &st.counts[0]
+	i, d, top := st.i, st.d, st.top
+	when VALIDATE {
+		max_d := u64(st.c)
+		defer st.i, st.d, st.top, st.c = i, d, top, int(max_d)
 	} else {
-		scratch_part: build.Part
-		part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
-		cut := build.binary_seam_cut(plan, n)
+		c := st.c
+		defer st.i, st.d, st.top, st.c = i, d, top, c
+	}
+	stack := &st.stack
+	when !VALIDATE {
+		part: ^build.Part
+		when RELATIVE {
+			part = &st.counts[0]
+		} else {
+			scratch_part: build.Part
+			part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
+			cut := build.binary_seam_cut(plan, n)
+		}
 	}
 	for i < stop {
-		when !RELATIVE {
+		when !VALIDATE && !RELATIVE {
 			if i >= cut && d > 0 && top & FLAG_TAG == 0 && top & (FLAG_OBJECT | 1) != FLAG_OBJECT | 1 && src[i] != 0xff {
 				part.to = int(i)
 				if !build.binary_plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, FLAG_TAG) {
@@ -83,97 +122,150 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 		}
 		switch Class(u8(CLASS[b]) & 15) {
 		case .Int:
-			_, hl, read := read_head(src, i, ai)
-			if !read {
+			_, hl, ok := pass_head(src, i, ai, CHECK_SHORT)
+			if !ok {
 				return .Ended
 			}
 			i += hl
-			part.nodes += 1
-		case .Bytes, .Text:
-			arg, hl, read := read_head(src, i, ai)
-			if !read || arg > n - i - hl {
+			when !VALIDATE { part.nodes += 1 }
+		case .Text:
+			arg, hl, ok := pass_head(src, i, ai, CHECK_SHORT)
+			if !ok || arg > n - i - hl || (VALIDATE && arg > u64(max(u32))) {
+				return .Ended
+			}
+			q := i + hl
+			when VALIDATE {
+				if !ascii_16(src, q, arg) {
+					if bad, _ := text_scan(src, q, arg, lax_utf8); bad >= 0 {
+						return .Ended
+					}
+				}
+			}
+			i = q + arg
+			when !VALIDATE { part.nodes += 1 }
+		case .Bytes:
+			arg, hl, ok := pass_head(src, i, ai, CHECK_SHORT)
+			if !ok || arg > n - i - hl || (VALIDATE && arg > u64(max(u32))) {
 				return .Ended
 			}
 			i += hl + arg
-			part.nodes += 1
-		case .Array, .Map, .Indefinite_Container:
-			if d == SEAM_LEVELS {
+			when !VALIDATE { part.nodes += 1 }
+		case .Array, .Map:
+			if d == MAX_D {
 				return .Failed
 			}
+			arg, hl, ok := pass_head(src, i, ai, CHECK_SHORT)
 			pair := u64(b >> 5) & 1
-			frame := indefinite_frame(pair)
-			waits := true
-			if ai == 31 {
-				i += 1
-			} else {
-				arg, hl, read := read_head(src, i, ai)
-				if !read || arg > (n - i - hl) >> pair {
-					return .Ended
-				}
-				i += hl
-				frame = frame_of(arg, pair)
-				waits = arg != 0
+			if !ok || arg > (n - i - hl) >> pair {
+				return .Ended
 			}
-			part.nodes += 1
-			c += 1
-			part.levels = max(part.levels, c)
+			i += hl
+			when !VALIDATE {
+				part.nodes += 1
+				c += 1
+				part.levels = max(part.levels, c)
+			}
 			stack[d] = {frame = top}
 			d += 1
-			top = frame
-			if waits {
+			when VALIDATE { max_d = max(max_d, d) }
+			top = frame_of(arg, pair)
+			if arg != 0 {
+				continue
+			}
+		case .Indefinite_Container:
+			when CHECK_SHORT {
+				return .Ended
+			} else {
+				if d == MAX_D {
+					return .Failed
+				}
+				i += 1
+				when !VALIDATE {
+					part.nodes += 1
+					c += 1
+					part.levels = max(part.levels, c)
+				}
+				stack[d] = {frame = top}
+				d += 1
+				when VALIDATE { max_d = max(max_d, d) }
+				top = indefinite_frame(u64(b >> 5) & 1)
 				continue
 			}
 		case .False, .True, .Null, .Simple:
 			i += 1
-			part.nodes += 1
+			when !VALIDATE { part.nodes += 1 }
 		case .Simple_8:
-			if i + 2 > n {
+			if i + 2 > n || (VALIDATE && src[i + 1] < 32) {
 				return .Ended
 			}
 			i += 2
-			part.nodes += 1
+			when !VALIDATE { part.nodes += 1 }
 		case .Float:
-			if i + 1 + u64(1) << (ai - 24) > n {
+			wide := u64(1) << (ai - 24)
+			if i + 1 + wide > n {
 				return .Ended
 			}
-			i += 1 + u64(1) << (ai - 24)
-			part.nodes += 1
+			when CHECK_SHORT {
+				if float_fault(src[i + 1:i + 1 + wide], S) != .None {
+					return .Ended
+				}
+			}
+			i += 1 + wide
+			when !VALIDATE { part.nodes += 1 }
 		case .Tag:
-			tag, hl, read := read_head(src, i, ai)
-			if !read || i + hl >= n {
+			tag, hl, ok := pass_head(src, i, ai, CHECK_SHORT)
+			if !ok || i + hl >= n {
 				return .Ended
 			}
 			i += hl
-			part.comments += 1
+			when !VALIDATE { part.comments += 1 }
 			if tag >= 2 && tag <= 5 {
 				r := folded(src, i, tag, STRICT)
 				if r.fault != 0 {
 					return .Ended
 				}
 				i = r.end
-				part.nodes += 1
+				when !VALIDATE { part.nodes += 1 }
 				break
 			}
-			if d == SEAM_LEVELS {
+			when VALIDATE {
+				if tag_content_fault(src, i, tag) != NO_FAULT {
+					return .Ended
+				}
+			}
+			if d == MAX_D {
 				return .Failed
 			}
 			stack[d] = {frame = top}
 			d += 1
+			when VALIDATE { max_d = max(max_d, d) }
 			top = FLAG_TAG | 1
 			continue
 		case .Indefinite_String:
-			for i += 1; i >= n || src[i] != 0xff; {
-				if i >= n {
+			when VALIDATE {
+				when STRICT {
 					return .Ended
+				} else {
+					s := string_item(src, i, b >> 5, lax_utf8)
+					if s.fault != 0 {
+						return .Ended
+					}
+					i = s.end
 				}
-				arg, hl, read := read_head(src, i, src[i] & 31)
-				if src[i] >> 5 != b >> 5 || src[i] & 31 > 27 || !read || arg > n - i - hl {
-					return .Ended
+			} else {
+				for i += 1; i >= n || src[i] != 0xff; {
+					if i >= n {
+						return .Ended
+					}
+					arg, hl, read := read_head(src, i, src[i] & 31)
+					if src[i] >> 5 != b >> 5 || src[i] & 31 > 27 || !read || arg > n - i - hl {
+						return .Ended
+					}
+					i += hl + arg
 				}
-				i += hl + arg
+				i += 1
+				part.nodes += 1
 			}
-			i += 1
-			part.nodes += 1
 		case .Break:
 			when RELATIVE {
 				if d == 0 {
@@ -183,7 +275,7 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 					}
 					st.runs[k] = INDEF_COUNT - (top & COUNT_MASK)
 					st.breaks[0] += 1
-					when S >= .Deterministic {
+					when !VALIDATE && S >= .Deterministic {
 						st.tail[0] = {}
 					}
 					top = VIRTUAL
@@ -204,7 +296,7 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 				return .Ended
 			}
 		}
-		when RELATIVE && S >= .Deterministic {
+		when !VALIDATE && RELATIVE && S >= .Deterministic {
 			scalar := d == 0
 		}
 		for d > 0 {
@@ -212,19 +304,24 @@ plan_run :: proc(src: []u8, $S: Spec, $RELATIVE: bool, st: ^Pass(S, RELATIVE), s
 			if top & COUNT_MASK != 0 {
 				break
 			}
-			c -= int(top & FLAG_TAG == 0)
+			when !VALIDATE { c -= int(top & FLAG_TAG == 0) }
 			d -= 1
 			top = stack[d].frame
 		}
 		if d == 0 {
 			when RELATIVE {
 				top -= 1
-				when S >= .Deterministic {
+				when !VALIDATE && S >= .Deterministic {
 					st.tail[0][0] = st.tail[0][1]
 					st.tail[0][1] = {start, i} if scalar else {}
 				}
 			} else {
 				return .Ended
+			}
+		}
+		when VALIDATE {
+			if stop_below_d != 0 && d < stop_below_d {
+				return .Stopped
 			}
 		}
 	}
@@ -272,8 +369,8 @@ plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
 plan_parts :: proc(src: []u8, $S: Spec, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
 	start_rel :: proc "contextless" (st: ^Pass(S, true), i: u64) { pass_start(st, i) }
 	start_abs :: proc "contextless" (st: ^Pass(S, false), i: u64) { pass_start(st, i) }
-	run_rel :: proc(src: []u8, st: ^Pass(S, true), stop: u64) -> Pass_End { return plan_run(src, S, true, st, stop, nil) }
-	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, S, false, st, stop, plan) }
+	run_rel :: proc(src: []u8, st: ^Pass(S, true), stop: u64) -> Pass_End { return pass_run(src, S, true, false, st, stop) }
+	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End { return pass_run(src, S, false, false, st, stop, plan) }
 	is_container :: proc "contextless" (b: u8) -> bool { return b >> 5 | 1 == 5 }
 	carry :: proc(st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool { return plan_carry(S, st, sm) }
 	return build.binary_plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container, start_rel, start_abs, run_rel, run_abs, carry)

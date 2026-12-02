@@ -395,6 +395,54 @@ run_check_plan :: proc(
 	return false
 }
 
+@(private = "file")
+emit_node_ref_counted :: proc(
+	t: ^write.Tree, $TABLES: bool, ctx: ^$W,
+	$take: proc(w: ^W, kind: write.Token_Kind, text: string, count: u64) -> write.Error,
+) -> write.Error {
+	for {
+		st := write.tree_next(t, false, TABLES)
+		if st.kind == .Done { break }
+		if st.kind == .Close { take(ctx, .Close, "", 0) or_return; continue }
+		if st.key != tape.NO_NODE || (TABLES && st.cell) {
+			ktext: string
+			kok: bool
+			if st.key != tape.NO_NODE {
+				ktext, kok = write.text_of(t, st.key)
+			} else {
+				ktext, kok = write.step_key_text(t, st)
+			}
+			if !kok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
+			take(ctx, .Key, ktext, 0) or_return
+		}
+		nd := t.nodes[st.node]
+		switch nd.kind {
+		case .Object, .Array:
+			cnt := write.tree_open_count(t, st.node, nd)
+			if cnt < 0 { return write.Refused{st.node, .Partial} }
+			take(ctx, .Object if nd.kind == .Object else .Array, "", u64(cnt)) or_return
+		case .Null:  take(ctx, .Null, "", 0) or_return
+		case .True:  take(ctx, .True, "", 0) or_return
+		case .False: take(ctx, .False, "", 0) or_return
+		case .Number:
+			nbuf: [write.NUMBER_ROOM]u8 = ---
+			ntext, nok := write.number_text(t, st.node, &nbuf)
+			if !nok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
+			take(ctx, .Number, ntext, 0) or_return
+		case .Bytes:
+			btext, bok := write.bytes_base64(t, st.node)
+			if !bok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
+			take(ctx, .String, btext, 0) or_return
+		case .String, .Plain:
+			stext, sok := write.text_of(t, st.node)
+			if !sok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
+			take(ctx, .String, stext, 0) or_return
+		case .End:
+		}
+	}
+	return t.err
+}
+
 @(private)
 emit_rules_value_tokens :: proc(
 	ctx: ^$W,
@@ -402,10 +450,22 @@ emit_rules_value_tokens :: proc(
 	v: rules.Value,
 	scratch: runtime.Allocator,
 ) -> Error {
+	wrap :: #force_inline proc(w: ^W, k: write.Token_Kind, t: string, _: u64) -> write.Error { return take(w, k, t) }
+	return emit_rules_value_tokens_counted(ctx, wrap, v, scratch, false)
+}
+
+@(private)
+emit_rules_value_tokens_counted :: proc(
+	ctx: ^$W,
+	$take: proc(w: ^W, kind: write.Token_Kind, text: string, count: u64) -> write.Error,
+	v: rules.Value,
+	scratch: runtime.Allocator,
+	$NEEDS_COUNT: bool,
+) -> Error {
 	Frame :: struct { kind: enum u8 { Val, Key, Close }, val: rules.Value, key: string }
 	stack := make([dynamic]Frame, 0, 16, scratch) or_return; defer delete(stack)
 	append(&stack, Frame{kind = .Val, val = v}) or_return
-	emit :: #force_inline proc(ctx: ^W, k: write.Token_Kind, t: string) -> Error { werr := take(ctx, k, t); return werr if werr != nil else nil }
+	emit :: #force_inline proc(ctx: ^W, k: write.Token_Kind, t: string, count: u64 = 0) -> Error { werr := take(ctx, k, t, count); return werr if werr != nil else nil }
 	buf: [128]u8 = ---
 	for len(stack) > 0 {
 		f := pop(&stack)
@@ -424,13 +484,27 @@ emit_rules_value_tokens :: proc(
 			emit(ctx, .Number, s) or_return
 		case string: emit(ctx, .String, x) or_return
 		case []rules.Value:
-			emit(ctx, .Array, "") or_return; append(&stack, Frame{kind = .Close}) or_return
+			emit(ctx, .Array, "", u64(len(x))) or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i]}) or_return }
 		case []rules.Member_Value:
-			emit(ctx, .Object, "") or_return; append(&stack, Frame{kind = .Close}) or_return
+			emit(ctx, .Object, "", u64(len(x))) or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i].value}, Frame{kind = .Key, key = x[i].key}) or_return }
 		case rules.Node_Ref:
-			if x.doc == nil || int(x.node) >= len(x.doc.nodes) { emit(ctx, .Null, "") or_return } else if werr := write.tokens_of(x.doc, x.node, ctx, take, scratch); werr != nil { return werr }
+			if x.doc == nil || int(x.node) >= len(x.doc.nodes) {
+				emit(ctx, .Null, "") or_return
+			} else {
+				when NEEDS_COUNT {
+					t: write.Tree
+					tframes: write.Tree_Frames = ---
+					if terr := write.tree_start(&t, x.doc, {node = x.node}, {}, scratch, tframes[:]); terr != nil { return terr }
+					defer write.tree_end(&t)
+					nerr := emit_node_ref_counted(&t, true, ctx, take) if write.tree_tables(&t) else emit_node_ref_counted(&t, false, ctx, take)
+					if nerr != nil { return nerr }
+				} else {
+					take3 :: #force_inline proc(w: ^W, k: write.Token_Kind, t: string) -> write.Error { return take(w, k, t, 0) }
+					if werr := write.tokens_of(x.doc, x.node, ctx, take3, scratch); werr != nil { return werr }
+				}
+			}
 		}
 	}
 	return nil

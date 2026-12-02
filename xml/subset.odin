@@ -392,7 +392,10 @@ attlist_declaration :: proc "contextless" (d: ^Dtd, rw: ^Walk(hook.No_Hooks, fal
 			a.fact_lo = u64(intrinsics.ptr_sub(name_at, raw_data(d.src)))
 			a.fact_n = u32(intrinsics.ptr_sub(value_end, name_at))
 			a.lead = 1 if (r.decode || (tokenized && !collapsed(val_span))) else 0
-			a.size = expansion_room(&d.view, d.src, name_at[:a.fact_n])
+			a.size = expansion_room(&d.view, d.src, name_at[:a.fact_n], 0, d.limit)
+			if a.size > d.limit && a.size > u64(a.fact_n) {
+				return name_at, {name_at, EXPANSION, .None}
+			}
 			if stored && .Stopped not_in d.flags {
 				return name_at, {name_at, .Bad_Char, .Entity_Respelled}
 			}
@@ -629,6 +632,14 @@ entity_declaration :: proc "contextless" (d: ^Dtd, p, end: [^]u8, stored: bool) 
 				return q, {kind = NO_MEMORY}
 			}
 			e.flags += {.Stored}
+		}
+	}
+	if kind == .General {
+		// Re-measure any entity measured earlier in the subset that saw an undeclared reference, now that a new entity exists.
+		for &prev in d.entities {
+			if .Undeclared_Ref in prev.flags {
+				prev.flags -= {.Measured} + REFERENCE_FLAGS
+			}
 		}
 	}
 	i := dtd_push(d, &d.entities, &d.ent_cap, e)

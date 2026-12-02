@@ -32,6 +32,7 @@ fields_set_set :: proc(s: ^Fields_Set, idx, total_fields: int, allocator: runtim
 	return nil
 }
 
+@(private)
 fields_set_destroy :: proc(s: ^Fields_Set, allocator := context.allocator) { if s != nil { delete(s.wide, allocator); s^ = {} } }
 
 Access :: enum u8 { Read_Write, Read_Only, Write_Only }
@@ -72,6 +73,7 @@ register :: proc {
 	register_enum, register_union, register_schema,
 }
 
+@(private)
 register_naming :: proc(reg: ^Registry, naming: Naming) -> runtime.Allocator_Error { ut := kept(reg, naming.union_tag) or_return; reg.naming = naming; reg.naming.union_tag = ut; return nil }
 register_type :: proc(reg: ^Registry, rule: Type_Rule) -> runtime.Allocator_Error { _, err := append(&reg.types, Type_Rule{rule.type, kept(reg, rule.tag) or_return}); return err }
 register_field :: proc(reg: ^Registry, rule: Field_Rule_Of) -> runtime.Allocator_Error { _, err := append(&reg.fields, Field_Rule_Of{rule.type, kept(reg, rule.field) or_return, kept(reg, rule.tag) or_return}); return err }
@@ -178,6 +180,7 @@ registry_destroy :: proc(reg: ^Registry) {
 	reg^ = {}
 }
 
+@(private)
 model_destroy :: proc(m: ^Model($T)) {
 	if m == nil { return }
 	judging_destroy(m.judging); type_plan_destroy(&m.plan)

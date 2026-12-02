@@ -877,45 +877,16 @@ position :: proc(m: ^Matcher, t: Test, f: i32) -> i64 {
 	}
 	parent := parent_node(m, at)
 	p := i64(1)
-	if last {
-		it := children_from(m.doc, parent, at.value)
-		index := at.index
-		prev_k, prev_v := at.key, at.value
-		for g in next_element(m.doc, &it) {
-			if !take_step(m) {
-				return 0
-			}
-			index += 1
-			sib := Frame{key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}
-			prev_k, prev_v = g.key, g.value
-			if of_type && !same_type(m, at.key, g.key) {
-				if m.err != nil {
-					return 0
-				}
-				continue
-			}
-			if t.list.n > 0 && !sibling_matches(m, t.list, sib) {
-				if m.err != nil {
-					return 0
-				}
-				continue
-			}
-			p += 1
-			if a <= 0 && p > b {
-				break
-			}
-		}
-		return p
-	}
-	it := children_at(m.doc, parent)
-	index := u32(0)
-	prev_k, prev_v := tape.NO_NODE, tape.NO_NODE
+	it := children_from(m.doc, parent, at.value) if last else children_at(m.doc, parent)
+	index := at.index if last else u32(0)
+	prev_k := at.key if last else tape.NO_NODE
+	prev_v := at.value if last else tape.NO_NODE
 	for g in next_element(m.doc, &it) {
 		if !take_step(m) {
 			return 0
 		}
 		index += 1
-		if index == at.index {
+		if !last && index == at.index {
 			break
 		}
 		sib := Frame{key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}

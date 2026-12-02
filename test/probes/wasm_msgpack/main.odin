@@ -1,18 +1,11 @@
 package wasm_msgpack_probe
 
-import "base:runtime"
-import "core:mem"
 import "core:time"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/model"
 import "stury:msgpack"
-
-@(private = "file")
-heap_buf: [2 * 1024 * 1024]u8
-
-@(private = "file")
-temp_buf: [512 * 1024]u8
+import wu "stury:test/wasmutil"
 
 @(private = "file")
 TOLERANT :: msgpack.Options {
@@ -22,10 +15,10 @@ TOLERANT :: msgpack.Options {
 
 @(private = "file")
 Sample :: struct {
-	name: string `msgpack:"name"`,
-	n:    i64 `msgpack:"n"`,
-	flag: bool `msgpack:"flag"`,
-	vals: []i64 `msgpack:"vals"`,
+	name:    string `msgpack:"name"`,
+	n:       i64 `msgpack:"n"`,
+	flag:    bool `msgpack:"flag"`,
+	vals:    []i64 `msgpack:"vals"`,
 	when_at: time.Time `msgpack:"when"`,
 }
 
@@ -65,65 +58,18 @@ TOLERANT_SRC := [?]u8 {
 // Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	context = runtime.default_context()
-	heap_arena: mem.Arena
-	temp_arena: mem.Arena
-	mem.arena_init(&heap_arena, heap_buf[:])
-	mem.arena_init(&temp_arena, temp_buf[:])
-	context.allocator = mem.arena_allocator(&heap_arena)
-	context.temp_allocator = mem.arena_allocator(&temp_arena)
-
-	if rc := check_validate(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_build(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_find(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_scan(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_unmarshal(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_write(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_marshal(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_edit(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_records(); rc != 0 { return rc }
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_model(); rc != 0 { return rc }
-	return 0
-}
-
-@(private = "file")
-bytes_eq :: proc "contextless" (a, b: []u8) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return wu.run_checks(
+		check_validate,
+		check_build,
+		check_find,
+		check_scan,
+		check_unmarshal,
+		check_write,
+		check_marshal,
+		check_edit,
+		check_records,
+		check_model,
+	)
 }
 
 @(private = "file")
@@ -153,17 +99,12 @@ check_build :: proc() -> i32 {
 	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 
-	r := tape.Reader{doc = &doc}
-	n_idx, pres := tape.member(r, tape.ROOT, "n")
-	if pres != .Found { return 21 }
-	num, nok := tape.node_number(&doc, n_idx)
-	if !nok || num.kind != .Int || num.bits != 42 { return 22 }
+	if !wu.path_int_eq(&doc, 42, tape.Name("n")) { return 21 }
 
+	r := tape.Reader{doc = &doc}
 	when_idx, wpres := tape.member(r, tape.ROOT, "when")
 	if wpres != .Found || .Dates not_in doc.flags || tape.date_kind(&doc, when_idx) != .Datetime { return 23 }
-	buf: [48]u8
-	ts_s, ts_ok := tape.node_text(&doc, when_idx, buf[:])
-	if !ts_ok || ts_s != "2013-03-21T20:04:00Z" { return 24 }
+	if !wu.node_text_eq(&doc, when_idx, "2013-03-21T20:04:00Z") { return 24 }
 
 	raw_idx, rpres := tape.member(r, tape.ROOT, "raw")
 	if rpres != .Found || len(tape.facts_of(&doc, raw_idx)) != 1 { return 25 }
@@ -184,19 +125,14 @@ check_find :: proc() -> i32 {
 	missing := [?]tape.Step{tape.Name("absent")}
 
 	a1, e1 := msgpack.find(src[:], path[:], .Compact)
-	if e1 != nil || a1.outcome != .Found { return 30 }
-	n1, nok := tape.node_number(msgpack.as(.Compact), src[:], tape.answer_node(a1))
-	if !nok || n1.kind != .Int || n1.bits != 2 { return 31 }
+	if e1 != nil || !wu.span_int_eq(msgpack.as(.Compact), src[:], a1, 2) { return 30 }
 
 	am, em := msgpack.find(src[:], missing[:], .Compact)
 	if em != nil || am.outcome != .Missing { return 32 }
 
 	ts_path := [?]tape.Step{tape.Name("when")}
 	a2, e2 := msgpack.find(src[:], ts_path[:], .Compact)
-	if e2 != nil || a2.outcome != .Found { return 33 }
-	buf: [48]u8
-	ts_s, ts_ok := tape.node_text(msgpack.as(.Compact), src[:], tape.answer_node(a2), buf[:])
-	if !ts_ok || ts_s != "2013-03-21T20:04:00Z" { return 34 }
+	if e2 != nil || !wu.span_text_eq(msgpack.as(.Compact), src[:], a2, "2013-03-21T20:04:00Z") { return 33 }
 	return 0
 }
 
@@ -214,10 +150,7 @@ check_scan :: proc() -> i32 {
 		doc, err := msgpack.scan(src[:], &demand, spec)
 		if err != nil { return i32(41 + i) }
 		defer tape.destroy(&doc)
-		ni, pres, _ := tape.answer(tape.Reader{doc = &doc}, 0, 0)
-		if pres != .Found { return i32(43 + i) }
-		num, nok := tape.node_number(&doc, ni)
-		if !nok || num.kind != .Int || num.bits != 3 { return i32(45 + i) }
+		if !wu.answer_int_eq(&doc, 0, 0, 3) { return i32(43 + i) }
 		ti, tpres, _ := tape.answer(tape.Reader{doc = &doc}, 1, 0)
 		if tpres != .Found || tape.date_kind(&doc, ti) != .Datetime { return i32(47 + i) }
 	}
@@ -250,7 +183,7 @@ check_write :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	out, dropped, werr := msgpack.write(&doc, .Compact)
-	if werr != nil || dropped != {} || !bytes_eq(out, src[:]) { return 61 }
+	if werr != nil || dropped != {} || !wu.eq(out, src[:]) { return 61 }
 
 	non := NON_COMPACT_SRC
 	ndoc, nerr := msgpack.build(non[:], .Msgpack)
@@ -321,13 +254,9 @@ check_edit :: proc() -> i32 {
 	defer edit.destroy_commit_result(&res)
 	if msgpack.validate(res.bytes, .Compact) != nil { return 86 }
 
-	r := tape.Reader{doc = &spliced}
-	nn, np := tape.member(r, tape.ROOT, "n")
-	if np != .Found { return 87 }
-	nv, nvok := tape.node_number(&spliced, nn)
-	if !nvok || nv.kind != .Int || nv.bits != 77 { return 88 }
+	if !wu.path_int_eq(&spliced, 77, tape.Name("n")) { return 87 }
 
-	en, ep := tape.member(r, tape.ROOT, "ext")
+	en, ep := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "ext")
 	if ep != .Found || len(tape.facts_of(&spliced, en)) != 1 { return 89 }
 	return 0
 }

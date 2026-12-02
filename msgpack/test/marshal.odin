@@ -5,7 +5,6 @@ import "core:bytes"
 import "core:io"
 import "core:math"
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -33,16 +32,11 @@ Choice :: union {
 }
 
 @(private = "file")
-Deep_Link :: struct {
-	next: ^Deep_Link,
-}
-
-@(private = "file")
 Kitchen :: struct {
 	z_str:       string,
 	a_empty:     string,
 	long_utf8:   string,
-	omit_str:    string `msgpack:",omitempty"`,
+	omit_str:    string     `msgpack:",omitempty"`,
 	omit_opt:    Maybe(i64) `msgpack:",omitunset"`,
 	flag:        bool,
 	nums_i64:    []i64,
@@ -69,7 +63,7 @@ msgpack_marshal_roundtrip_sort_keys_and_sinks :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	ptr_v := i64(777)
-	v := Kitchen {
+	v := Kitchen{
 		z_str       = "hello",
 		a_empty     = "",
 		long_utf8   = strings.concatenate({"café_東京_🚀_", strings.repeat("abc", 80)}),
@@ -103,7 +97,6 @@ msgpack_marshal_roundtrip_sort_keys_and_sinks :: proc(t: ^testing.T) {
 			testing.expectf(t, err == nil, "marshal %v sort=%v: %v", spec, sort_k, err)
 			testing.expectf(t, msgpack.validate(item, spec) == nil, "validate %v sort=%v: %v", spec, sort_k, msgpack.validate(item, spec))
 
-			// Verify parity with `msgpack.write(..., {sort_keys = sort_k})` when sorted.
 			if sort_k {
 				doc, berr := msgpack.build(item, spec, {}, context.temp_allocator)
 				testing.expectf(t, berr == nil, "build sorted %v: %v", spec, berr)
@@ -161,7 +154,7 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 	rb, rbok := rerr.(tape.Bad_Option)
 	testing.expectf(t, rbok && rb.option == "raw", "raw marshal: %v", rerr)
 
-	// Invalid spec / options / node / nil value / empty sink / mismatched plan
+	// Invalid spec / options / node / nil value / empty sink / mismatched plan.
 	good := i64(1)
 	_, bad_opt := msgpack.marshal(&good, .Msgpack, {indent = 2})
 	testing.expect(t, bad_opt != nil)
@@ -178,18 +171,14 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 	_, wrong_plan := msgpack.marshal(&good, .Msgpack, {}, &other_plan)
 	testing.expect(t, wrong_plan != nil)
 
-	// Deep nesting past DEFAULT_DEPTH refused without stack overflow
-	deep_head: Deep_Link
-	cur := &deep_head
-	for _ in 0 ..< tape.DEFAULT_DEPTH + 10 {
-		cur.next = new(Deep_Link)
-		cur = cur.next
-	}
+	// Deep nesting past DEFAULT_DEPTH refused without stack overflow.
+	deep_head: testkit.Marshal_Chain
+	testkit.marshal_fill_chain(&deep_head, tape.DEFAULT_DEPTH + 10)
 	_, derr := msgpack.marshal(&deep_head, .Compact)
 	dr, dok := derr.(msgpack.Refused)
 	testing.expectf(t, dok && dr.why == .Malformed, "deep: %v", derr)
 
-	// `msgpack.Raw` typed read preserves raw bytes and rejects malformed inner items
+	// `msgpack.Raw` typed read preserves raw bytes and rejects malformed inner items.
 	rsrc := testkit.hex("81 a3 726177 92 01 d6 ff 514b67b0")
 	rh: Raw_Holder
 	testing.expect_value(t, msgpack.unmarshal(rsrc, &rh, allocator = context.temp_allocator), nil)
@@ -200,23 +189,11 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 	testing.expect(t, msgpack.unmarshal(bad_raw, &rh_bad, allocator = context.temp_allocator) != nil)
 
 	// Failing sink with long enum map values exercises `mp_put_string_sync` + sticky `out.err` without OOB.
-	Long_Enum :: enum i64 {
-		A                                              = 1,
-		Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_ = 2,
-	}
-	em := make(map[Long_Enum]string)
-	em[.A] = strings.repeat("x", write.SINK_BYTES + 256)
-	em[.Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_] = "tail"
-	fail_sink := io.Writer {
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
-	serr := msgpack.marshal_to(fail_sink, &em)
-	io_err, is_io := serr.(io.Error)
-	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", serr)
+	testkit.marshal_expect_long_enum_eof_sink(t, proc(w: io.Writer, m: ^map[testkit.Marshal_Long_Enum]string) -> write.Error {
+		return msgpack.marshal_to(w, m)
+	})
 
-	// OOM sweep across marshal (with flat struct when `plan == nil` and with precompiled plan on `Kitchen`)
+	// OOM sweep across marshal (with flat struct when `plan == nil` and with precompiled plan on `Kitchen`).
 	context.allocator = heap_alloc
 	Flat_Record :: struct {
 		a, b, c, d, e, f, g, h: i64,
@@ -265,48 +242,16 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 	}
 
 	// Short-returning resize allocator forces `write.room` to drop `out.buf` to `nil`; must return `.Out_Of_Memory` without NULL deref.
-	Short_Marshal_Alloc :: struct {
-		backing: runtime.Allocator,
-		resizes: int,
-	}
-	make_short :: proc(s: ^Short_Marshal_Alloc) -> runtime.Allocator {
-		return {
-			data = s,
-			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-				s := (^Short_Marshal_Alloc)(data)
-				if mode == .Resize || mode == .Resize_Non_Zeroed {
-					s.resizes += 1
-					if old_memory != nil {
-						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
-					}
-					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
-				}
-				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
-			},
-		}
-	}
-	Row :: struct {
-		long_s: string,
-		utf8_s: string,
-		n:      i64,
-	}
-	rows := make([]Row, 200, heap_alloc)
-	defer delete(rows, heap_alloc)
 	long_240 := strings.repeat("0123456789abcdef", 15, heap_alloc)
 	defer delete(long_240, heap_alloc)
-	for i in 0 ..< len(rows) {
-		rows[i] = {
-			long_s = long_240,
-			utf8_s = "café-🚀-0123456789abcdef",
-			n      = i64(i),
-		}
-	}
-	rplan, rperr := msgpack.plan_make([]Row, {}, heap_alloc)
+	rows := testkit.marshal_make_rows(200, long_240, "café-🚀-0123456789abcdef", heap_alloc)
+	defer delete(rows, heap_alloc)
+	rplan, rperr := msgpack.plan_make([]testkit.Marshal_Row, {}, heap_alloc)
 	testing.expect(t, rperr == nil)
 	defer msgpack.plan_destroy(&rplan)
 	for opts in ([?]msgpack.Write_Options{{}, {sort_keys = true}}) {
-		sa := Short_Marshal_Alloc{backing = heap_alloc}
-		_, aerr := msgpack.marshal(&rows, .Compact, opts, &rplan, make_short(&sa))
+		sa := testkit.Short_Resize_Alloc{backing = heap_alloc}
+		_, aerr := msgpack.marshal(&rows, .Compact, opts, &rplan, testkit.short_resize_allocator(&sa))
 		ae, is_ae := aerr.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
 	}
@@ -317,120 +262,15 @@ msgpack_marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	heap_alloc := context.allocator
 
-	Single_Buf_Alloc :: struct {
-		buf:     []u8,
-		allocs:  int,
-		resizes: int,
-		frees:   int,
-	}
-	single_buf_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		s := (^Single_Buf_Alloc)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			s.allocs += 1
-			if size > len(s.buf) {
-				return nil, .Out_Of_Memory
-			}
-			return s.buf[:size], nil
-		case .Resize, .Resize_Non_Zeroed:
-			s.resizes += 1
-			if size > len(s.buf) {
-				return nil, .Out_Of_Memory
-			}
-			return s.buf[:size], nil
-		case .Free:
-			s.frees += 1
-		}
-		return nil, nil
-	}
-
-	Inner :: struct {
-		a: int,
-		b: string,
-	}
-	Wide_Struct :: struct {
-		z01, z02, z03, z04, z05, z06, z07, z08, z09, z10: i64,
-		y01, y02, y03, y04, y05, y06, y07, y08, y09, y10: i64,
-		x01, x02, x03, x04, x05, x06, x07, x08, x09, x10: i64,
-		w01, w02, w03, w04, w05, w06, w07, w08, w09, w10: i64,
-		v01, v02, v03, v04, v05, v06, v07, v08, v09, v10: i64,
-		u01, u02, u03, u04, u05, u06, u07, u08, u09, u10: i64,
-		t01, t02, t03, t04, t05, t06, t07, t08, t09, t10: i64,
-		a_tail:                                            string,
-	}
-	Omit_Row :: struct {
-		zeta:  i64 `msgpack:",omitempty"`,
-		alpha: string `msgpack:",omitempty"`,
-		mid:   bool `msgpack:",omitempty"`,
-	}
-	Big_Sorted :: struct {
-		z_wide:   Wide_Struct,
-		m_str:    map[string]string,
-		m_int:    map[string]i64,
-		m_struct: map[string]Inner,
-		m_i64k:   map[i64]string,
-		a_rows:   []Omit_Row,
-	}
-
 	data_arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&data_arena, heap_alloc, heap_alloc, 64 * 1024)
 	defer mem.dynamic_arena_destroy(&data_arena)
 	da := mem.dynamic_arena_allocator(&data_arena)
 
-	bs: Big_Sorted
-	bs.z_wide.z01 = 1
-	bs.z_wide.t01 = 70
-	bs.z_wide.a_tail = "end"
-	bs.a_rows = make([]Omit_Row, 4, da)
-	bs.a_rows[0] = {zeta = 9, alpha = "first"}
-	bs.a_rows[1] = {}
-	bs.a_rows[2] = {mid = true}
-	bs.a_rows[3] = {zeta = 1, alpha = "last", mid = true}
+	bs: testkit.Marshal_Big_Sorted
+	testkit.marshal_big_sorted_init(&bs, da)
 
-	bs.m_str = make(map[string]string, 400, da)
-	bs.m_int = make(map[string]i64, 400, da)
-	bs.m_struct = make(map[string]Inner, 400, da)
-	bs.m_i64k = make(map[i64]string, 64, da)
-
-	edge_keys := [?]string{
-		"",
-		"a",
-		"a\x00",
-		"a\x00a",
-		"a\x00b",
-		"1234567",
-		"1234567\x00x",
-		"1234567\x00y",
-		"12345678",
-		"12345678\x00",
-		"12345678\x00a",
-		"12345678\x00b",
-		"12345678\x00\x00\x00\x00\x00\x00\x00\x00a",
-		"12345678\x00\x00\x00\x00\x00\x00\x00\x00b",
-		"123456789",
-		"123456780",
-		"same_prefix_over_sixteen_bytes_001",
-		"same_prefix_over_sixteen_bytes_002",
-		"same_prefix_over_sixteen_bytes_000",
-	}
-	for ek, idx in edge_keys {
-		bs.m_str[ek] = ek
-		bs.m_int[ek] = i64(idx)
-		bs.m_struct[ek] = {a = idx, b = "e"}
-	}
-	for i in 0 ..< 320 {
-		nbuf: [32]u8
-		d := strconv.write_int(nbuf[:], i64(1000 + i), 10)
-		k := strings.concatenate({"shared_pfx_0", d}, da)
-		bs.m_str[k] = d
-		bs.m_int[k] = i64(i)
-		bs.m_struct[k] = {a = i, b = d}
-	}
-	for k in ([?]i64{min(i64), -100, -9, -1, 0, 1, 9, 10, 2, 100, max(i64)}) {
-		bs.m_i64k[k] = "v"
-	}
-
-	plan, perr := msgpack.plan_make(Big_Sorted, {}, heap_alloc)
+	plan, perr := msgpack.plan_make(testkit.Marshal_Big_Sorted, {}, heap_alloc)
 	testing.expect(t, perr == nil)
 	defer msgpack.plan_destroy(&plan)
 
@@ -442,70 +282,57 @@ msgpack_marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	context.temp_allocator = testkit.failing_allocator(&tf)
 	defer context.temp_allocator = saved_temp
 
+	Run_Ctx :: struct {
+		bs:   ^testkit.Marshal_Big_Sorted,
+		plan: ^msgpack.Plan,
+		spec: msgpack.Spec,
+	}
 	for spec in msgpack.Spec {
-		sba := Single_Buf_Alloc{buf = out_backing}
-		out_alloc := runtime.Allocator{single_buf_proc, &sba}
-
-		scratch_track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&scratch_track, heap_alloc)
-		defer mem.tracking_allocator_destroy(&scratch_track)
-
-		context.allocator = mem.tracking_allocator(&scratch_track)
-		raw, merr := msgpack.marshal(&bs, spec, {sort_keys = true}, &plan, out_alloc)
-		context.allocator = heap_alloc
-		testing.expectf(t, merr == nil && len(raw) > 0, "single-buf sorted marshal spec=%v: %v", spec, merr)
-		testing.expectf(t, sba.allocs == 1 && sba.frees == 0, "output alloc got scratch spec=%v: allocs=%d resizes=%d frees=%d", spec, sba.allocs, sba.resizes, sba.frees)
-		testing.expectf(t, scratch_track.total_allocation_count > 0 && len(scratch_track.allocation_map) == 0 && len(scratch_track.bad_free_array) == 0,
-			"scratch tracking spec=%v: total=%d leaked=%d bad_frees=%d", spec, scratch_track.total_allocation_count, len(scratch_track.allocation_map), len(scratch_track.bad_free_array))
-
-		doc, berr := msgpack.build(raw, spec, {}, heap_alloc)
-		testing.expectf(t, berr == nil, "build sorted big spec=%v: %v", spec, berr)
-		defer msgpack.destroy(&doc)
-		want, _, werr := msgpack.write(&doc, spec, {sort_keys = true}, heap_alloc)
-		testing.expectf(t, werr == nil && bytes.equal(want, raw), "sorted parity mismatch spec=%v: werr=%v len=%d/%d", spec, werr, len(raw), len(want))
-		delete(want, heap_alloc)
+		rc := Run_Ctx{&bs, &plan, spec}
+		label := "compact" if spec == .Compact else "msgpack"
+		testkit.marshal_expect_single_buf_sorted(
+			t,
+			out_backing,
+			heap_alloc,
+			label,
+			&rc,
+			proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
+				c := (^Run_Ctx)(ctx)
+				return msgpack.marshal(c.bs, c.spec, {sort_keys = true}, c.plan, out_alloc)
+			},
+			proc(t: ^testing.T, ctx: rawptr, raw: []u8, a: runtime.Allocator, loc: runtime.Source_Code_Location) {
+				c := (^Run_Ctx)(ctx)
+				doc, berr := msgpack.build(raw, c.spec, {}, a)
+				testing.expectf(t, berr == nil, "build sorted big spec=%v: %v", c.spec, berr, loc = loc)
+				defer msgpack.destroy(&doc)
+				want, _, werr := msgpack.write(&doc, c.spec, {sort_keys = true}, a)
+				testing.expectf(t, werr == nil && bytes.equal(want, raw), "sorted parity mismatch spec=%v: werr=%v len=%d/%d", c.spec, werr, len(raw), len(want), loc = loc)
+				delete(want, a)
+			},
+		)
 	}
 	testing.expect_value(t, tf.count, 0)
 
 	// Zero `context.allocator = {}` falls back cleanly to the caller's output `allocator`.
-	{
-		saved := context.allocator
-		context.allocator = {}
-		raw, merr := msgpack.marshal(&bs, .Compact, {sort_keys = true}, &plan, heap_alloc)
-		context.allocator = saved
-		testing.expectf(t, merr == nil && len(raw) > 0, "zero context.allocator fallback: %v", merr)
-		delete(raw, heap_alloc)
-	}
+	fb_ctx := Run_Ctx{&bs, &plan, .Compact}
+	testkit.marshal_expect_zero_context_fallback(t, heap_alloc, &fb_ctx, proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error) {
+		c := (^Run_Ctx)(ctx)
+		return msgpack.marshal(c.bs, c.spec, {sort_keys = true}, c.plan, out_alloc)
+	})
 
 	// Sorted flat string maps: invalid UTF-8 key/value refusal and failing sink propagation.
-	{
-		bad_k := make(map[string]string, 4, da)
-		bad_k["ok"] = "v"
-		bad_k["bad\xff"] = "v"
-		_, err := msgpack.marshal(&bad_k, .Msgpack, {sort_keys = true}, nil, heap_alloc)
-		r, ok := err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad key: %v", err)
-
-		bad_v := make(map[string]string, 4, da)
-		bad_v["a"] = "ok"
-		bad_v["b"] = "bad\xfe"
-		_, err = msgpack.marshal(&bad_v, .Msgpack, {sort_keys = true}, nil, heap_alloc)
-		r, ok = err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]string bad val: %v", err)
-
-		bad_ik := make(map[string]i64, 4, da)
-		bad_ik["bad\x80"] = 1
-		_, err = msgpack.marshal(&bad_ik, .Msgpack, {sort_keys = true}, nil, heap_alloc)
-		r, ok = err.(write.Refused)
-		testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]i64 bad key: %v", err)
-
-		fail_sink := io.Writer {
-			procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-				return 0, .EOF
-			},
-		}
-		serr := msgpack.marshal_to(fail_sink, &bs, .Compact, {sort_keys = true}, &plan, heap_alloc)
-		io_err, is_io := serr.(io.Error)
-		testing.expectf(t, is_io && io_err == .EOF, "sorted big failing sink: %v", serr)
-	}
+	testkit.marshal_expect_sorted_bad_utf8_maps(
+		t,
+		da,
+		heap_alloc,
+		proc(m: ^map[string]string, a: runtime.Allocator) -> ([]u8, write.Error) {
+			return msgpack.marshal(m, .Msgpack, {sort_keys = true}, nil, a)
+		},
+		proc(m: ^map[string]i64, a: runtime.Allocator) -> ([]u8, write.Error) {
+			return msgpack.marshal(m, .Msgpack, {sort_keys = true}, nil, a)
+		},
+	)
+	serr := msgpack.marshal_to(testkit.eof_sink(), &bs, .Compact, {sort_keys = true}, &plan, heap_alloc)
+	io_err, is_io := serr.(io.Error)
+	testing.expectf(t, is_io && io_err == .EOF, "sorted big failing sink: %v", serr)
 }

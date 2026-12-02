@@ -13,7 +13,7 @@ import "stury:lib/query"
 // raw strings (`-r`), CSV, or TSV rows straight to `opts.emit` with zero evaluator invocation.
 // Defers CSV/TSV header emission until after the first valid record/document succeeds formatting.
 @(private)
-exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
+exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	pr := &plan.hints.projection
 	if pr.shape == .None || len(pr.fields) == 0 || dups_needs_build(dec.entry, opts.read.dups) {
 		return exec_whole(dec, src, opts) if dec.framing == .Single else exec_records(plan, dec, src, opts, dec.parallel)
@@ -60,7 +60,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		delete(obj_prefix_buf)
 	}
 	if opts.direct_out == .Json && pr.shape == .Object && len(pr.fields) > 0 {
-		pb, ps, perr := build_direct_obj_prefixes(pr.fields, opts.allocator)
+		pb, ps, perr := build_json_obj_leads(nil, pr.fields, false, opts.allocator)
 		if perr != nil {
 			return {err = .No_Memory, read_err = perr}
 		}
@@ -106,23 +106,36 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opts.runner != nil && opts.runner.threads > 0)
-	if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+	cur_start := start_pos
+	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
 		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dsv_infer, dups, obj_prefixes, opts); handled {
 				return cres
 			}
 		} else if dec.entry.family == .Dsv && tf == .Lines && !pr.omit_absent {
-			if cres, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, opts); handled {
-				return cres
+			if cres, tail_pos, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, opts); handled {
+				if tail_pos == 0 {
+					return cres
+				}
+				res = cres
+				header_emitted = need_header && res.emitted > 0
+				cur_start = tail_pos
 			}
 		}
+	}
+	if cur_start > 0 {
+		ro.runner = nil
 	}
 
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
 	if !open_ok {
-		return open_err_res
+		merge_result(&res, open_err_res)
+		return res
 	}
 	defer tape.destroy_records(recs)
+	if cur_start > recs.pos {
+		recs.pos, recs.at = cur_start, .Open
+	}
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
@@ -188,6 +201,7 @@ emit_direct_header :: proc(
 	append_nl: bool,
 	emit: Emitter,
 	emitted: ^u64,
+	names: []string = nil,
 ) -> (ok: bool, werr: write.Error) {
 	if !need_header || header_emitted^ {
 		return true, nil
@@ -195,18 +209,24 @@ emit_direct_header :: proc(
 	delim := u8('\t') if mode == .Tsv else u8(',')
 	clear(hdr_buf)
 	idx_buf: [24]u8
-	n_cols := len(pr.fields)
-	for f, i in pr.fields {
+	n_cols := len(names) if len(names) > 0 else len(pr.fields)
+	for i in 0 ..< n_cols {
 		if i > 0 {
 			if _, err := append(hdr_buf, delim); err != nil {
 				return false, err
 			}
 		}
-		name := f.key
-		if len(name) == 0 && len(f.path) > 0 {
-			#partial switch step in f.path[len(f.path) - 1] {
-			case tape.Name:  name = string(step)
-			case tape.Index: name = strconv.write_int(idx_buf[:], i64(step), 10)
+		name: string
+		if len(names) > 0 {
+			name = names[i]
+		} else {
+			f := pr.fields[i]
+			name = f.key
+			if len(name) == 0 && len(f.path) > 0 {
+				#partial switch step in f.path[len(f.path) - 1] {
+				case tape.Name:  name = string(step)
+				case tape.Index: name = strconv.write_int(idx_buf[:], i64(step), 10)
+				}
 			}
 		}
 		flags := Dsv_Cell_Flags{.Is_Hdr} | ({.At_Start} if i == 0 else {}) | ({.Single_Col} if n_cols <= 1 else {})
@@ -501,12 +521,7 @@ exec_direct_coarse_parallel :: proc(
 	for win_lo < u64(len(src)) {
 		wave_n := nc
 		if wave_idx > 0 {
-			win_hi = next_delim_wave(src, win_lo, delim, COARSE_WAVE_BYTES)
-			wave_n = tape.cut_delim_chunks(src[:win_hi], win_lo, delim, ro.runner, chunks[:])
-			if wave_n < 2 {
-				chunks[0] = {lo = win_lo, hi = win_hi, end_pos = win_hi}
-				wave_n = 1
-			}
+			win_hi, wave_n = next_delim_wave_chunks(src, win_lo, delim, ro.runner, chunks[:])
 			for k in 0 ..< wave_n {
 				reset_direct_slot(&slots[k])
 			}
@@ -608,19 +623,44 @@ Direct_Row_Cfg :: struct {
 	obj_prefixes: [][]u8,
 }
 
-@(private = "file")
-build_direct_obj_prefixes :: proc(fields: []query.Projection_Field, alloc: runtime.Allocator) -> (buf: [dynamic]u8, slices: [][]u8, err: runtime.Allocator_Error) {
+@(private)
+build_json_obj_leads :: proc(
+	keys: []string,
+	fields: []query.Projection_Field,
+	pretty: bool,
+	alloc: runtime.Allocator,
+) -> (
+	buf: [dynamic]u8,
+	slices: [][]u8,
+	err: runtime.Allocator_Error,
+) {
+	n := len(keys) if len(keys) > 0 else len(fields)
 	buf.allocator = alloc
-	offs := make([][2]int, len(fields), alloc) or_return
+	offs := make([][2]int, n, alloc) or_return
 	defer delete(offs, alloc)
-	for f, i in fields {
+	for i in 0 ..< n {
 		lo := len(buf)
-		append(&buf, '{' if i == 0 else ',') or_return
-		append_json_string(&buf, f.key) or_return
-		append(&buf, ':') or_return
+		prefix := ("{\n  " if i == 0 else ",\n  ") if pretty else ("{" if i == 0 else ",")
+		key := keys[i] if len(keys) > 0 else fields[i].key
+		if _, e := append(&buf, prefix); e != nil {
+			delete(buf)
+			return {}, nil, e
+		}
+		if e := append_json_string(&buf, key); e != nil {
+			delete(buf)
+			return {}, nil, e
+		}
+		if _, e := append(&buf, ": " if pretty else ":"); e != nil {
+			delete(buf)
+			return {}, nil, e
+		}
 		offs[i] = {lo, len(buf)}
 	}
-	slices = make([][]u8, len(fields), alloc) or_return
+	slices, err = make([][]u8, n, alloc)
+	if err != nil {
+		delete(buf)
+		return {}, nil, err
+	}
 	for pair, i in offs {
 		slices[i] = buf[pair[0]:pair[1]]
 	}
@@ -725,10 +765,11 @@ format_projected_row :: proc(
 	}
 	if mode == .Csv || mode == .Tsv {
 		delim := u8('\t') if mode == .Tsv else u8(',')
-		if pr.shape == .Stream {
+		if pr.shape == .Single || pr.shape == .Stream {
 			base_flags := Dsv_Cell_Flags{.Single_Col} | ({.Infer} if cfg.dsv_infer else {})
+			count := 1 if pr.shape == .Single else n_fields
 			emitted_here := u64(0)
-			for i in 0 ..< n_fields {
+			for i in 0 ..< count {
 				node := nodes_buf[i] if use_cached else answer_node(r, i)
 				if pr.omit_absent && node == tape.NO_NODE {
 					continue
@@ -753,13 +794,6 @@ format_projected_row :: proc(
 			row_count^ = emitted_here
 			return false, nil
 		}
-		if pr.shape == .Single && pr.omit_absent {
-			node := nodes_buf[0] if use_cached else answer_node(r, 0)
-			if node == tape.NO_NODE {
-				row_count^ = 0
-				return false, nil
-			}
-		}
 		base_flags := ({.Infer} if cfg.dsv_infer else Dsv_Cell_Flags{}) | ({.Single_Col} if n_fields <= 1 else {})
 		for i in 0 ..< n_fields {
 			if i > 0 {
@@ -773,31 +807,16 @@ format_projected_row :: proc(
 			append(buf, '\n') or_return
 		}
 		row_count^ = 1
-		last_falsy^ = node_is_falsy(doc, nodes_buf[0] if use_cached else answer_node(r, 0)) if pr.shape == .Single else false
+		last_falsy^ = false
 		return false, nil
 	}
 
 	is_raw := mode == .Raw
 	switch pr.shape {
-	case .Single:
-		node := nodes_buf[0] if use_cached else answer_node(r, 0)
-		if pr.omit_absent && node == tape.NO_NODE {
-			row_count^ = 0
-			return false, nil
-		}
-		if is_raw {
-			append_node_raw(buf, doc, node, scratch, alloc, dups) or_return
-		} else {
-			append_node_compact_json(buf, doc, node, scratch, alloc, dups) or_return
-		}
-		if append_nl {
-			append(buf, '\n') or_return
-		}
-		row_count^ = 1
-		last_falsy^ = node_is_falsy(doc, node)
-	case .Stream:
+	case .Single, .Stream:
+		count := 1 if pr.shape == .Single else n_fields
 		emitted_here := u64(0)
-		for i in 0 ..< n_fields {
+		for i in 0 ..< count {
 			node := nodes_buf[i] if use_cached else answer_node(r, i)
 			if pr.omit_absent && node == tape.NO_NODE {
 				continue

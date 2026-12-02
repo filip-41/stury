@@ -73,27 +73,29 @@ unescape_pointer_seg :: proc(seg: string, alloc: runtime.Allocator) -> (out: str
 	return string(buf[:]), true, .Ok
 }
 
-// Parses an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b"`) into concrete `tape.Step`s,
-// resolving array indices vs object keys against `ov`'s current structure.
+// Parses an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b"`, `"/a/-"` for array append) into concrete
+// `tape.Step`s, resolving array indices, `-` append targets, and object keys against `ov`'s current structure.
 @(private = "file")
 resolve_pointer_steps :: proc(
 	ov: ^edit.Overlay,
 	pointer: string,
+	for_delete: bool,
 	alloc: runtime.Allocator,
 ) -> (
 	steps: []tape.Step,
 	owned_names: [dynamic]string,
 	err_code: Err_Code,
+	err_msg: cstring,
 ) {
 	if len(pointer) == 0 {
-		return nil, {}, .Ok
+		return nil, {}, .Ok, nil
 	}
 	if pointer[0] != '/' {
-		return nil, {}, .Invalid_Arg
+		return nil, {}, .Invalid_Arg, "invalid JSON Pointer"
 	}
 	out_steps, serr := make([dynamic]tape.Step, 0, 8, alloc)
 	if serr != nil {
-		return nil, {}, .No_Memory
+		return nil, {}, .No_Memory, "out of memory"
 	}
 	owned_names = make([dynamic]string, 0, 4, alloc)
 	defer if err_code != .Ok {
@@ -118,12 +120,12 @@ resolve_pointer_steps :: proc(
 		raw_seg := pointer[pos:end]
 		seg, owned, uerr := unescape_pointer_seg(raw_seg, alloc)
 		if uerr != .Ok {
-			return nil, owned_names, uerr
+			return nil, owned_names, uerr, "out of memory" if uerr == .No_Memory else "invalid JSON Pointer"
 		}
 		if owned {
 			if _, aerr := append(&owned_names, seg); aerr != nil {
 				delete(seg, alloc)
-				return nil, owned_names, .No_Memory
+				return nil, owned_names, .No_Memory, "out of memory"
 			}
 		}
 
@@ -131,47 +133,37 @@ resolve_pointer_steps :: proc(
 		if have_cur {
 			if cur_h != edit.NO_HANDLE {
 				cur_kind = edit.node_kind(ov, cur_h)
-			} else if cur_base != tape.NO_NODE && ov.base != nil && int(cur_base) < len(ov.base.nodes) {
+			} else if cur_base != tape.NO_NODE && ov.base != nil && uint(cur_base) < uint(len(ov.base.nodes)) {
 				cur_kind = ov.base.nodes[cur_base].kind
+			} else {
+				have_cur = false
 			}
 		}
 
-		if cur_kind == .Array {
-			if idx, is_idx := parse_pointer_index(seg); is_idx {
-				if _, aerr := append(&out_steps, tape.Step(tape.Index(idx))); aerr != nil {
-					return nil, owned_names, .No_Memory
+		if have_cur && cur_kind == .Array {
+			if seg == "-" {
+				if for_delete {
+					return nil, owned_names, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
 				}
-				if have_cur {
-					if cur_h != edit.NO_HANDLE {
-						nh, nb, found := edit.lookup_element(ov, cur_h, idx)
-						cur_h, cur_base, have_cur = nh, nb, found
-					} else if cur_base != tape.NO_NODE {
-						nb, p := tape.element(tape.Reader{doc = ov.base}, cur_base, idx)
-						if p == .Found {
-							cur_h = ov.by_base[nb] or_else edit.NO_HANDLE
-							cur_base = nb
-							have_cur = true
-						} else {
-							have_cur = false
-						}
-					}
+				arr_len := 0
+				if cur_h != edit.NO_HANDLE {
+					arr_len = edit.container_len(ov, cur_h)
+				} else if cur_base != tape.NO_NODE && ov.base != nil && uint(cur_base) < uint(len(ov.base.nodes)) {
+					arr_len = max(0, tape.child_count(ov.base, cur_base, ov.base.nodes[cur_base]))
 				}
-			} else {
-				if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
-					return nil, owned_names, .No_Memory
+				if _, aerr := append(&out_steps, tape.Step(tape.Index(arr_len))); aerr != nil {
+					return nil, owned_names, .No_Memory, "out of memory"
 				}
 				have_cur = false
-			}
-		} else {
-			if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
-				return nil, owned_names, .No_Memory
-			}
-			if have_cur && cur_kind == .Object {
+			} else if idx, is_idx := parse_pointer_index(seg); is_idx {
+				if _, aerr := append(&out_steps, tape.Step(tape.Index(idx))); aerr != nil {
+					return nil, owned_names, .No_Memory, "out of memory"
+				}
 				if cur_h != edit.NO_HANDLE {
-					nh, nb, found := edit.lookup_member(ov, cur_h, seg)
+					nh, nb, found := edit.lookup_element(ov, cur_h, idx)
 					cur_h, cur_base, have_cur = nh, nb, found
 				} else if cur_base != tape.NO_NODE {
-					nb, p := tape.member(tape.Reader{doc = ov.base}, cur_base, seg)
+					nb, p := tape.element(tape.Reader{doc = ov.base}, cur_base, idx)
 					if p == .Found {
 						cur_h = ov.by_base[nb] or_else edit.NO_HANDLE
 						cur_base = nb
@@ -181,7 +173,42 @@ resolve_pointer_steps :: proc(
 					}
 				}
 			} else {
-				have_cur = false
+				return nil, owned_names, .Edit_Refused, "array pointer segment must be a non-negative integer or '-'"
+			}
+		} else if have_cur && cur_kind == .Object {
+			if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
+				return nil, owned_names, .No_Memory, "out of memory"
+			}
+			if cur_h != edit.NO_HANDLE {
+				nh, nb, found := edit.lookup_member(ov, cur_h, seg)
+				cur_h, cur_base, have_cur = nh, nb, found
+			} else if cur_base != tape.NO_NODE {
+				nb, p := tape.member(tape.Reader{doc = ov.base}, cur_base, seg)
+				if p == .Found {
+					cur_h = ov.by_base[nb] or_else edit.NO_HANDLE
+					cur_base = nb
+					have_cur = true
+				} else {
+					have_cur = false
+				}
+			}
+		} else if have_cur {
+			if seg == "-" {
+				if for_delete {
+					return nil, owned_names, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
+				}
+				return nil, owned_names, .Edit_Refused, "cannot append with '-' to non-array"
+			}
+			return nil, owned_names, .Edit_Refused, "cannot traverse or edit child of non-container"
+		} else {
+			if seg == "-" && !for_delete {
+				if _, aerr := append(&out_steps, tape.Step(tape.Index(0))); aerr != nil {
+					return nil, owned_names, .No_Memory, "out of memory"
+				}
+			} else {
+				if _, aerr := append(&out_steps, tape.Step(tape.Name(seg))); aerr != nil {
+					return nil, owned_names, .No_Memory, "out of memory"
+				}
 			}
 		}
 
@@ -191,7 +218,7 @@ resolve_pointer_steps :: proc(
 		pos = end + 1
 	}
 
-	return out_steps[:], owned_names, .Ok
+	return out_steps[:], owned_names, .Ok, nil
 }
 
 @(private = "file")
@@ -257,9 +284,9 @@ overlay_set_value :: proc(
 		return err_static(.Invalid_Arg, "invalid pointer buffer or length")
 	}
 	alloc := runtime.default_allocator()
-	steps, owned, perr := resolve_pointer_steps(ov, ptr, alloc)
+	steps, owned, perr, pmsg := resolve_pointer_steps(ov, ptr, false, alloc)
 	if perr != .Ok {
-		return err_static(perr, "out of memory" if perr == .No_Memory else "invalid JSON Pointer")
+		return err_static(perr, pmsg)
 	}
 	defer free_pointer_steps(steps, &owned, alloc)
 
@@ -331,9 +358,9 @@ stury_overlay_del_path :: proc "c" (
 		return err_static(.Invalid_Arg, "invalid pointer buffer or length")
 	}
 	alloc := runtime.default_allocator()
-	steps, owned, perr := resolve_pointer_steps(ov, ptr, alloc)
+	steps, owned, perr, pmsg := resolve_pointer_steps(ov, ptr, true, alloc)
 	if perr != .Ok {
-		return err_static(perr, "out of memory" if perr == .No_Memory else "invalid JSON Pointer")
+		return err_static(perr, pmsg)
 	}
 	defer free_pointer_steps(steps, &owned, alloc)
 

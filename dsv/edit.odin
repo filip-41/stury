@@ -23,78 +23,25 @@ edit_destroy :: edit.destroy
 // Commits edits in `ov` into fresh bytes in `allocator`, preserving untargeted rows, cells, and line endings.
 @(require_results)
 commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, FIRST_ID) or_return
 	return commit_dsv(ov, resolved, opts, allocator)
 }
 
 // Commits edits in `ov` and returns both the spliced `tape.Document` and the `Commit_Result`.
 @(require_results)
 commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
-	r := commit(ov, resolved, opts, allocator) or_return
-	ctx := Dsv_Edit_Ctx{spec = resolved, dopts = dsv_options_of(ov.base, resolved)}
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, dsv_walk_fragment_cb, &ctx, dsv_full_build_cb, &ctx, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-// Walks `src[range.lo:range.hi]` as a single DSV cell (including an empty cell) for incremental tape splicing.
-@(private, require_results)
-walk_fragment :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec := Spec.Csv, dopts := tape.Dsv_Options{}, allocator := context.allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
-	_ = ctx
-	sub := src[range.lo:range.hi]
-	if len(sub) == 0 {
-		out_nodes := make([]tape.Node, 1, allocator) or_return
-		out_nodes[0] = tape.Node{lo = range.lo, kind = .Null if dopts.infer else .String, role = .Value}
-		return {nodes = out_nodes, allocator = allocator}, nil
-	}
-	cell_opts := dopts
-	cell_opts.no_header = true
-	d := build(sub, spec, {format = cell_opts}, allocator) or_return
-	ft = edit.shift_fragment_tape(&d, range.lo, 2, 0, allocator) or_return
-	return ft, nil
+	resolved := edit.resolve_spec(ov, spec, opts, FIRST_ID) or_return
+	res = commit_dsv(ov, resolved, opts, allocator) or_return
+	dopts := dsv_options_of(ov.base, resolved)
+	ctx := Dsv_Edit_Ctx{spec = resolved, dopts = dopts}
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {format = dopts}, custom_walker = dsv_walk_fragment_cb, custom_walker_data = &ctx) or_return
+	return doc, res, nil
 }
 
 @(private = "file")
 Dsv_Edit_Ctx :: struct {
 	spec:  Spec,
 	dopts: tape.Dsv_Options,
-}
-
-@(private = "file")
-dsv_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f != nil && f.id >= FIRST_ID && f.id <= FIRST_ID + tape.Format_Id(max(Spec)) {
-		return Spec(f.id - FIRST_ID), true
-	}
-	return .Csv, false
-}
-
-@(private = "file", require_results)
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Csv, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := dsv_spec_of(opts.target)
-		if !ok {
-			return .Csv, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := dsv_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Csv, nil
 }
 
 @(private, require_results)
@@ -111,16 +58,22 @@ dsv_options_of :: proc "contextless" (doc: ^tape.Document, spec: Spec) -> (d: ta
 	return
 }
 
+// Walks `src[range.lo:range.hi]` as a single DSV cell (including an empty cell) for incremental tape splicing.
 @(private = "file")
-dsv_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
+dsv_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+	_ = ctx
 	dc := (^Dsv_Edit_Ctx)(data)
-	return walk_fragment(src, range, ctx, dc.spec, dc.dopts, allocator)
-}
-
-@(private = "file")
-dsv_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	dc := (^Dsv_Edit_Ctx)(data)
-	return build(src, dc.spec, {format = dc.dopts}, allocator)
+	sub := src[range.lo:range.hi]
+	if len(sub) == 0 {
+		out_nodes := make([]tape.Node, 1, allocator) or_return
+		out_nodes[0] = tape.Node{lo = range.lo, kind = .Null if dc.dopts.infer else .String, role = .Value}
+		return {nodes = out_nodes, allocator = allocator}, nil
+	}
+	cell_opts := dc.dopts
+	cell_opts.no_header = true
+	d := build(sub, dc.spec, {format = cell_opts}, allocator) or_return
+	ft = edit.shift_fragment_tape(&d, range.lo, 2, 0, allocator) or_return
+	return ft, nil
 }
 
 // Appends scalar cell bytes `b` directly into `out` under `(cx.cells, cx.dopts, cx.tables)`, matching single-cell
@@ -238,13 +191,7 @@ dsv_spell_cell :: proc(cx: ^Dsv_Compose_Cx, h: Handle, out: ^[dynamic]u8) -> Edi
 	cell_opts.no_header, cell_opts.crlf = true, false
 	text, _, werr := write(&tmp_doc, cx.spec, {format = cell_opts}, cx.allocator)
 	if werr != nil {
-		#partial switch e in werr {
-		case runtime.Allocator_Error:
-			return e
-		case ops_write.Refused:
-			return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell", e.node)
-		}
-		return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV cell")
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled as a DSV cell")
 	}
 	defer delete(text, cx.allocator)
 	cell := text

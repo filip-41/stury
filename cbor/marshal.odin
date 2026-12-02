@@ -129,9 +129,8 @@ Cbor_Text_Sort_Key :: struct {
 
 @(private)
 Fast_Cbor :: struct {
-	out:         write.Out,
-	prep:        ^Cbor_Prep,
-	oom_scratch: [^]u8,
+	using fast: write.Fast_Out,
+	prep:       ^Cbor_Prep,
 }
 
 @(private)
@@ -151,7 +150,7 @@ marshal_out :: proc(fc: ^Fast_Cbor, value: rawptr, T: typeid, spec: Spec, opts: 
 		refusal, err = cbor_marshal_mode(fc, value, T, plan, false, .Text, allocator)
 	}
 	if fc.out.err != nil {
-		return fc.out.err
+		return write.fast_err(&fc.fast)
 	}
 	if err != nil {
 		return write.typed_error(err)
@@ -160,7 +159,7 @@ marshal_out :: proc(fc: ^Fast_Cbor, value: rawptr, T: typeid, spec: Spec, opts: 
 		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
 		return write.Refused{0, why}
 	}
-	return fc.out.err
+	return nil
 }
 
 @(private)
@@ -268,7 +267,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fc,
-		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, HAS_PREP,
+		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, HAS_PREP, false,
 		cbor_buf_state, cbor_sync_cursor, cbor_grow, cbor_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, cbor_put_f64_ptr, cbor_put_rare,
 		cbor_put_text_inline, cbor_put_string_sync,
@@ -584,32 +583,6 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [
 	return buf, p, limit, true
 }
 
-@(private = "file", require_results)
-inline_buf_grow :: proc(inline_buf: []$T, dyn: ^[dynamic]T, cur_len, need: int) -> ([]T, runtime.Allocator_Error) #no_bounds_check {
-	using_dyn := cap(dyn^) > 0
-	if !using_dyn && need <= len(inline_buf) {
-		return inline_buf, nil
-	}
-	if dyn.allocator.procedure == nil {
-		return nil, .Out_Of_Memory
-	}
-	if !using_dyn {
-		target := max(need * 2, len(inline_buf) * 2)
-		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
-			return nil, err if err != nil else .Out_Of_Memory
-		}
-		if cur_len > 0 {
-			intrinsics.mem_copy_non_overlapping(raw_data(dyn^), raw_data(inline_buf), cur_len * size_of(T))
-		}
-	} else if len(dyn^) < need {
-		target := max(need * 2, len(dyn^) * 2)
-		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
-			return nil, err if err != nil else .Out_Of_Memory
-		}
-	}
-	return dyn[:], nil
-}
-
 // Precomputes length-first sorted member indices for every struct in `plan` (used by `.Written` and `.Length_First`).
 // For CBOR text keys (major type 3), both RFC 8949 (`.Written`) and RFC 7049 (`.Length_First`) order identically by
 // byte length first, then lexicographically. Skips all work when `plan` has no structs.
@@ -644,13 +617,14 @@ cbor_prep_init :: proc(prep: ^Cbor_Prep, plan: ^Plan, allocator: runtime.Allocat
 }
 
 @(private = "file", require_results)
-cbor_prep_struct :: proc(prep: ^Cbor_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int) -> runtime.Allocator_Error #no_bounds_check {
+cbor_prep_struct :: proc(prep: ^Cbor_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int, ti: ^runtime.Type_Info) -> runtime.Allocator_Error #no_bounds_check {
+	_ = ti
 	if prep.order_base[struct_id] != max(u32) {
 		return nil
 	}
 	lo := prep.sidx_len
 	err: runtime.Allocator_Error
-	if prep.sidx_slice, err = inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
+	if prep.sidx_slice, err = write.inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
 		return err
 	}
 	sub := prep.sidx_slice[lo:lo + scount]
@@ -686,64 +660,33 @@ cbor_prep_destroy :: proc(prep: ^Cbor_Prep) {
 
 @(private)
 cbor_buf_state :: #force_inline proc "contextless" (fc: ^Fast_Cbor, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	out := &fc.out
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
+	return write.fast_buf_state(&fc.fast, slop)
 }
 
 @(private)
 cbor_sync_cursor :: #force_inline proc "contextless" (fc: ^Fast_Cbor, buf, p: [^]u8) {
-	fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	write.fast_sync_cursor(&fc.fast, buf, p)
 }
 
 @(private, cold)
-cbor_grow :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&fc.out, need)
-	out := &fc.out
-	if intrinsics.expect(q == nil, false) {
-		s := fc.oom_scratch
-		return s, s, s
-	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
+cbor_grow :: #force_inline proc(fc: ^Fast_Cbor, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return write.fast_grow(&fc.fast, buf, p, need, slop)
 }
 
 @(private)
 cbor_has_err :: #force_inline proc "contextless" (fc: ^Fast_Cbor) -> bool {
-	return fc.out.err != nil
-}
-
-@(private, require_results)
-cbor_resync_fail :: #force_inline proc "contextless" (fc: ^Fast_Cbor) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fc.out
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := fc.oom_scratch
-		return sc, sc, sc, false
-	}
-	return out.buf, out.buf[out.cursor:], out.buf, false
-}
-
-@(private, require_results)
-cbor_resync_room :: #force_inline proc(fc: ^Fast_Cbor, slop: int, check_room: bool) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fc.out
-	if check_room && out.size - out.cursor < slop {
-		if out.err == nil {
-			_ = write.room(out, slop)
-		}
-		if intrinsics.expect(out.buf == nil, false) {
-			sc := fc.oom_scratch
-			return sc, sc, sc, true
-		}
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+	return write.fast_has_err(&fc.fast)
 }
 
 @(private)
-cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	written := int(intrinsics.ptr_sub(p, buf))
-	fc.out.cursor = written
+cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	if intrinsics.expect(fc.out.err != nil, false) {
+		sc := fc.oom_scratch
+		return sc, sc, sc, true
+	}
 	n := len(s)
 	when !kernel.NO_SIMD && ODIN_ENDIAN == .Little {
-		if n >= 24 && n <= 255 && fc.out.err == nil && written + 2 + n + slop <= fc.out.size {
+		if n >= 24 && n <= 255 && uintptr(p) <= uintptr(limit) && uintptr(2 + n) <= uintptr(limit) - uintptr(p) {
 			src := raw_data(s)
 			dst := p[2:]
 			acc := kernel.load16(src)
@@ -758,18 +701,44 @@ cbor_put_string_sync :: #force_no_inline proc(fc: ^Fast_Cbor, buf, p, _limit: [^
 			kernel.store16(dst[n - 16:], tail)
 			if !kernel.is_ascii16(acc) {
 				if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
-					return cbor_resync_fail(fc)
+					return buf, p, limit, false
 				}
 			}
 			p[0], p[1] = 0x78, u8(n)
-			fc.out.cursor = written + 2 + n
-			return buf, p[2 + n:], buf[max(fc.out.size - slop, 0):], true
+			return buf, p[2 + n:], limit, true
 		}
 	}
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
-		return cbor_resync_fail(fc)
+		return buf, p, limit, false
+	}
+	if uintptr(p) <= uintptr(limit) && uintptr(9 + n) <= uintptr(limit) - uintptr(p) {
+		hl := cbor_put_head(p, 3, u64(n))
+		if n > 0 {
+			intrinsics.mem_copy_non_overlapping(p[hl:], raw_data(s), n)
+		}
+		return buf, p[hl + n:], limit, true
+	}
+	fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
+	if fc.on_stack {
+		avail := fc.out.size - fc.out.cursor
+		if n > max(int) - 9 - slop || 9 + n + slop > avail {
+			need := max(n + 9 + slop, write.ROOM_MAX) if n <= max(int) - 9 - slop else max(int)
+			if !write.fast_spill_to_heap(&fc.fast, need) {
+				sc := fc.oom_scratch
+				return sc, sc, sc, true
+			}
+		} else {
+			out := &fc.out
+			hl := cbor_put_head(out.buf[out.cursor:], 3, u64(n))
+			out.cursor += hl
+			if n > 0 {
+				intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(s), n)
+				out.cursor += n
+			}
+			return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+		}
 	}
 	put_head(&fc.out, 3, u64(n))
 	write.put(&fc.out, transmute([]u8)s)
-	return cbor_resync_room(fc, slop, true)
+	return write.fast_resync_room(&fc.fast, slop)
 }

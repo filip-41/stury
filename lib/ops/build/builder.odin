@@ -983,7 +983,7 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 }
 
 // Debug check, run after a whole read of a document whose `src` is its input, of the text invariant: a string or key node without `SPELLING_LAX` holds valid UTF-8, as bytes or decoded.
-@(cold)
+@(private, cold)
 builder_assert_text :: proc(doc: ^tape.Document) {
 	if .Held in doc.flags {
 		return

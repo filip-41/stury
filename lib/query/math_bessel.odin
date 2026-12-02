@@ -19,52 +19,88 @@ Order_Kind :: enum u8 {
 }
 
 @(private = "file")
+horner :: #force_inline proc "contextless" (z: f64, c: []f64) -> f64 {
+	acc := c[len(c) - 1]
+	for i := len(c) - 2; i >= 0; i -= 1 {
+		acc = c[i] + z * acc
+	}
+	return acc
+}
+
+@(private = "file")
+eval_rat :: #force_inline proc "contextless" (z: f64, num, den: []f64) -> f64 {
+	return horner(z, num) / (1.0 + z * horner(z, den))
+}
+
+@(private = "file")
+y_special :: #force_inline proc "contextless" (x: f64) -> (ix: u32, res: f64, special: bool) {
+	bits := transmute(u64)x
+	ix = u32(bits >> 32) & 0x7fffffff
+	if math.is_nan(x) {
+		return ix, x, true
+	}
+	if bits << 1 == 0 {
+		return ix, math.inf_f64(-1), true
+	}
+	if bits >> 63 != 0 {
+		return ix, math.nan_f64(), true
+	}
+	if ix >= 0x7ff00000 {
+		return ix, 0, true
+	}
+	return ix, 0, false
+}
+
+@(private = "file")
+asymptotic_quad :: proc(x: f64, q: int) -> f64 {
+	s, c := math.sin(x), math.cos(x)
+	temp: f64
+	switch q & 3 {
+	case 0:
+		temp = s - c
+	case 1:
+		temp = -s - c
+	case 2:
+		temp = c - s
+	case:
+		temp = c + s
+	}
+	return J0_INVSQRTPI * temp / math.sqrt(x)
+}
+
+@(private = "file")
 asymptotic :: proc(ix: u32, x: f64, kind: Order_Kind, negative: bool) -> f64 {
-	s, c, ss, cc, z: f64
-	switch kind {
-	case .J0, .Y0:
-		s, c = math.sin(x), math.cos(x)
-		if kind == .Y0 {
-			c = -c
+	order1 := kind == .J1 || kind == .Y1
+	s, c := math.sin(x), math.cos(x)
+	if kind == .Y0 {
+		c = -c
+	} else if kind == .Y1 {
+		s = -s
+	}
+	cc := s - c if order1 else s + c
+	if ix < 0x7fe00000 {
+		ss := -s - c if order1 else s - c
+		z := math.cos(2 * x) if order1 else -math.cos(2 * x)
+		if (s * c > 0) if order1 else (s * c < 0) {
+			cc = z / ss
+		} else {
+			ss = z / cc
 		}
-		cc = s + c
-		if ix < 0x7fe00000 {
-			ss = s - c
-			z = -math.cos(2 * x)
-			if s * c < 0 {
-				cc = z / ss
+		if ix < 0x48000000 {
+			if kind == .Y0 || kind == .Y1 {
+				ss = -ss
+			}
+			b := bessel_band(x)
+			z2 := 1.0 / (x * x)
+			if order1 {
+				cc = (1.0 + eval_rat(z2, J1_PR[b][:], J1_PS[b][:])) * cc - ((0.375 + eval_rat(z2, J1_QR[b][:], J1_QS[b][:])) / x) * ss
 			} else {
-				ss = z / cc
-			}
-			if ix < 0x48000000 {
-				if kind == .Y0 {
-					ss = -ss
-				}
-				cc = eval_p(x, &J0_PR, &J0_PS) * cc - eval_q(x, &J0_QR, &J0_QS, -0.125) * ss
+				cc = (1.0 + eval_rat(z2, J0_PR[b][:], J0_PS[b][:])) * cc - ((-0.125 + eval_rat(z2, J0_QR[b][:], J0_QS[b][:])) / x) * ss
 			}
 		}
-	case .J1, .Y1:
-		s = -math.sin(x) if kind == .Y1 else math.sin(x)
-		c = math.cos(x)
-		cc = s - c
-		if ix < 0x7fe00000 {
-			ss = -s - c
-			z = math.cos(2 * x)
-			if s * c > 0 {
-				cc = z / ss
-			} else {
-				ss = z / cc
-			}
-			if ix < 0x48000000 {
-				if kind == .Y1 {
-					ss = -ss
-				}
-				cc = eval_p(x, &J1_PR, &J1_PS) * cc - eval_q(x, &J1_QR, &J1_QS, 0.375) * ss
-			}
-		}
-		if negative {
-			cc = -cc
-		}
+	}
+	if negative {
+		cc = -cc
 	}
 	return J0_INVSQRTPI * cc / math.sqrt(x)
 }
@@ -81,26 +117,6 @@ bessel_band :: #force_inline proc "contextless" (x: f64) -> int {
 		return 2
 	}
 	return 3
-}
-
-@(private = "file")
-eval_p :: proc(x: f64, pr: ^[4][6]f64, ps: ^[4][5]f64) -> f64 {
-	b := bessel_band(x)
-	p, q := &pr[b], &ps[b]
-	z := 1.0 / (x * x)
-	r := p[0] + z * (p[1] + z * (p[2] + z * (p[3] + z * (p[4] + z * p[5]))))
-	s := 1.0 + z * (q[0] + z * (q[1] + z * (q[2] + z * (q[3] + z * q[4]))))
-	return 1.0 + r / s
-}
-
-@(private = "file")
-eval_q :: proc(x: f64, qr: ^[4][6]f64, qs: ^[4][6]f64, lead: f64) -> f64 {
-	b := bessel_band(x)
-	p, q := &qr[b], &qs[b]
-	z := 1.0 / (x * x)
-	r := p[0] + z * (p[1] + z * (p[2] + z * (p[3] + z * (p[4] + z * p[5]))))
-	s := 1.0 + z * (q[0] + z * (q[1] + z * (q[2] + z * (q[3] + z * (q[4] + z * q[5])))))
-	return (lead + r / s) / x
 }
 
 // The Bessel function of the first kind of order 0.
@@ -127,16 +143,9 @@ bessel_j0 :: proc(x: f64) -> f64 {
 
 // The Bessel function of the second kind of order 0.
 bessel_y0 :: proc(x: f64) -> f64 {
-	bits := transmute(u64)x
-	ix := u32(bits >> 32)
-	if bits << 1 == 0 {
-		return math.inf_f64(-1)
-	}
-	if ix >> 31 != 0 {
-		return math.nan_f64()
-	}
-	if ix >= 0x7ff00000 {
-		return 1 / x
+	ix, special_val, is_special := y_special(x)
+	if is_special {
+		return special_val
 	}
 	if ix >= 0x40000000 {
 		return asymptotic(ix, x, .Y0, false)
@@ -172,16 +181,9 @@ bessel_j1 :: proc(x: f64) -> f64 {
 
 // The Bessel function of the second kind of order 1.
 bessel_y1 :: proc(x: f64) -> f64 {
-	bits := transmute(u64)x
-	ix := u32(bits >> 32)
-	if bits << 1 == 0 {
-		return math.inf_f64(-1)
-	}
-	if ix >> 31 != 0 {
-		return math.nan_f64()
-	}
-	if ix >= 0x7ff00000 {
-		return 1 / x
+	ix, special_val, is_special := y_special(x)
+	if is_special {
+		return special_val
 	}
 	if ix >= 0x40000000 {
 		return asymptotic(ix, x, .Y1, false)
@@ -189,10 +191,7 @@ bessel_y1 :: proc(x: f64) -> f64 {
 	if ix < 0x3c900000 {
 		return -J0_TPI / x
 	}
-	z := x * x
-	u := J1_U0[0] + z * (J1_U0[1] + z * (J1_U0[2] + z * (J1_U0[3] + z * J1_U0[4])))
-	v := 1 + z * (J1_V0[0] + z * (J1_V0[1] + z * (J1_V0[2] + z * (J1_V0[3] + z * J1_V0[4]))))
-	return x * (u / v) + J0_TPI * (bessel_j1(x) * math.ln(x) - 1 / x)
+	return x * eval_rat(x * x, J1_U0[:], J1_V0[:]) + J0_TPI * (bessel_j1(x) * math.ln(x) - 1 / x)
 }
 
 // The Bessel function of the first kind of order `n`.
@@ -221,18 +220,7 @@ bessel_jn :: proc(n: int, xin: f64) -> f64 {
 		b = 0
 	case f64(nm1) < x:
 		if ix >= 0x52d00000 {
-			s, c := math.sin(x), math.cos(x)
-			switch nm1 & 3 {
-			case 0:
-				temp = -c + s
-			case 1:
-				temp = -c - s
-			case 2:
-				temp = c - s
-			case:
-				temp = c + s
-			}
-			b = J0_INVSQRTPI * temp / math.sqrt(x)
+			b = asymptotic_quad(x, nm1)
 		} else {
 			a, b = bessel_j0(x), bessel_j1(x)
 			for i in 1 ..= nm1 {
@@ -283,19 +271,9 @@ bessel_jn :: proc(n: int, xin: f64) -> f64 {
 
 // The Bessel function of the second kind of order `n`.
 bessel_yn :: proc(n: int, x: f64) -> f64 {
-	bits := transmute(u64)x
-	ix := u32(bits >> 32) & 0x7fffffff
-	if math.is_nan(x) {
-		return x
-	}
-	if bits << 1 == 0 {
-		return math.inf_f64(-1)
-	}
-	if bits >> 63 != 0 {
-		return math.nan_f64()
-	}
-	if ix == 0x7ff00000 {
-		return 0
+	ix, special_val, is_special := y_special(x)
+	if is_special {
+		return special_val
 	}
 	if n == 0 {
 		return bessel_y0(x)
@@ -307,19 +285,7 @@ bessel_yn :: proc(n: int, x: f64) -> f64 {
 	}
 	b: f64
 	if ix >= 0x52d00000 {
-		s, c := math.sin(x), math.cos(x)
-		temp: f64
-		switch nm1 & 3 {
-		case 0:
-			temp = -s - c
-		case 1:
-			temp = -s + c
-		case 2:
-			temp = s + c
-		case:
-			temp = s - c
-		}
-		b = J0_INVSQRTPI * temp / math.sqrt(x)
+		b = asymptotic_quad(x, nm1 + 1)
 	} else {
 		a := bessel_y0(x)
 		b = bessel_y1(x)

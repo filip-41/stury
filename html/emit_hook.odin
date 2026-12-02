@@ -127,6 +127,33 @@ emit_levels_grow :: #force_no_inline proc(
 	return true
 }
 
+// Delivers `tok` to `h`'s inner keep hook after ensuring its room capacity; returns `(action, no_memory)`.
+@(private)
+keeps_deliver :: #force_inline proc(
+	h: ^$H,
+	regs: ^hook.Regs,
+	tok: tape.Token,
+	keep_stubs: bool,
+) -> (act: hook.Action, no_memory: bool) {
+	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
+	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
+	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
+	when .Rooms in IC {
+		if tok.kind != .End && tok.role <= .Key {
+			inner := (^Inner)(hook.keeps_inner(h))
+			if uintptr(regs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, regs, tok.lo) {
+				return .Stop, true
+			}
+		}
+	}
+	if keep_stubs {
+		regs^, act = hook.keeps_give(h, regs^, tok, true)
+	} else {
+		regs^, act = hook.keeps_give(h, regs^, tok, false)
+	}
+	return act, false
+}
+
 @(private)
 give_fact :: #force_inline proc(
 	e: ^Emitter($H, $LAX),
@@ -194,24 +221,11 @@ give :: proc(
 				}
 				e.open_depth += 1
 			}
-			K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-			Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-			IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-			when .Rooms in IC {
-				if kind != .End && role <= .Key {
-					inner := (^Inner)(hook.keeps_inner(e.h))
-					if uintptr(e.regs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, &e.regs, lo) {
-						e.hi = lo
-						e.stopped = true
-						return .Stop
-					}
-				}
-			}
-			a: hook.Action
-			if e.keep_stubs {
-				e.regs, a = hook.keeps_give(e.h, e.regs, tok, true)
-			} else {
-				e.regs, a = hook.keeps_give(e.h, e.regs, tok, false)
+			a, oom := keeps_deliver(e.h, &e.regs, tok, e.keep_stubs)
+			if oom {
+				e.hi = lo
+				e.stopped = true
+				return .Stop
 			}
 			if a == .Stop {
 				e.stopped = true
@@ -268,23 +282,12 @@ give :: proc(
 					e.keep = open_tag
 					e.keep_stubs = a == .Keep_Stubs
 					// `open_depth` already accounted for the outer `.Object`; inner hook also receives this `.Object` as its root.
-					K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-					Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-					IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-					when .Rooms in IC {
-						inner := (^Inner)(hook.keeps_inner(e.h))
-						if uintptr(e.regs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, &e.regs, lo) {
-							e.hi = lo
-							e.no_memory = true
-							e.stopped = true
-							return .Stop
-						}
-					}
-					ia: hook.Action
-					if e.keep_stubs {
-						e.regs, ia = hook.keeps_give(e.h, e.regs, tok, true)
-					} else {
-						e.regs, ia = hook.keeps_give(e.h, e.regs, tok, false)
+					ia, oom := keeps_deliver(e.h, &e.regs, tok, e.keep_stubs)
+					if oom {
+						e.hi = lo
+						e.no_memory = true
+						e.stopped = true
+						return .Stop
 					}
 					if ia == .Stop {
 						e.stopped = true

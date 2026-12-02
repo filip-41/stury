@@ -615,6 +615,9 @@ audit_bucket_a_parity_tail_and_facts_regressions :: proc(t: ^testing.T) {
 			{`"a\u0000b" | @html`, `null`, `"a\\0b"`},
 			{`[range(20000)] | contains([range(20000)])`, `null`, `true`},
 			{`[range(20000)] | contains([range(19999), 99999])`, `null`, `false`},
+			{`[10, 20, 30] | [.[-0.5], .[-1.5], .[0.5], .[1.5], getpath([-0.5]), path(.[-0.5])]`, `null`, `[10,30,10,20,10,[-0.5]]`},
+			{`[10, 20, 30] | [(.[-0.5] = 99), (.[-1.5] = 99), setpath([-0.5]; 99), (.[-0.5] |= 99)]`, `null`, `[[99,20,30],[10,20,99],[99,20,30],[99,20,30]]`},
+			{`null | [(.[-0.5] = 99), setpath([-0.5]; 99)]`, `null`, `[[99],[99]]`},
 		}
 		for c in cases {
 			out, end, _ := eval_expr(t, c[0], c[1])

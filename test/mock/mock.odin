@@ -2,17 +2,16 @@ package mock
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
+import mt "stury:test/mock_tape"
 
 // Format-free mock formats over a JSON-like text, a walk that drives `check.Checker` and `build.Builder`, an IR loader
 // for `rules.Description`, and shared expectations.
@@ -88,132 +87,13 @@ NAMES_FMT := tape.Format {
 	key_hash  = key_hash,
 }
 
-bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
-	if t.kind == .String && t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
-
-room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	return int(t.n) + 4
-}
-
-decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	raw := src[t.lo:][:t.n]
-	if t.kind == .Number || t.spelling & tape.SPELLING_DECODE == 0 {
-		if len(buf) < len(raw) {
-			return "", false
-		}
-		return string(buf[:copy(buf, raw)]), true
-	}
-	w := 0
-	for i := 0; i < len(raw); i += 1 {
-		if w + 4 > len(buf) {
-			return "", false
-		}
-		c := raw[i]
-		if c != '\\' || i + 1 >= len(raw) {
-			buf[w] = c
-			w += 1
-			continue
-		}
-		i += 1
-		switch raw[i] {
-		case 'n': buf[w] = '\n'
-		case 't': buf[w] = '\t'
-		case 'r': buf[w] = '\r'
-		case 'b': buf[w] = '\b'
-		case 'f': buf[w] = '\f'
-		case 'u':
-			if i + 4 >= len(raw) {
-				return "", false
-			}
-			r: rune
-			for d in raw[i + 1:][:4] {
-				v, ok := hex_digit(d)
-				if !ok {
-					return "", false
-				}
-				r = r << 4 | rune(v)
-			}
-			i += 4
-			w += utf8_put(buf[w:], r)
-			continue
-		case: buf[w] = raw[i]
-		}
-		w += 1
-	}
-	return string(buf[:w]), true
-}
-
-@(private = "file")
-hex_digit :: proc "contextless" (c: u8) -> (u8, bool) {
-	switch c {
-	case '0' ..= '9': return c - '0', true
-	case 'a' ..= 'f': return c - 'a' + 10, true
-	case 'A' ..= 'F': return c - 'A' + 10, true
-	}
-	return 0, false
-}
-
-@(private = "file")
-utf8_put :: proc "contextless" (b: []u8, r: rune) -> int {
-	switch {
-	case r < 0x80:
-		b[0] = u8(r)
-		return 1
-	case r < 0x800:
-		b[0], b[1] = 0xC0 | u8(r >> 6), 0x80 | u8(r & 0x3F)
-		return 2
-	}
-	b[0], b[1], b[2] = 0xE0 | u8(r >> 12), 0x80 | u8(r >> 6 & 0x3F), 0x80 | u8(r & 0x3F)
-	return 3
-}
-
-number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	raw := string(src[t.lo:][:t.n])
-	switch raw {
-	case "NaN":              return {bits = transmute(u64)math.nan_f64(), kind = .Float}
-	case "Infinity":         return {bits = transmute(u64)math.inf_f64(1), kind = .Float}
-	case "-Infinity":        return {bits = transmute(u64)math.inf_f64(-1), kind = .Float}
-	}
-	buf: [64]u8 = ---
-	n := 0
-	for c, i in transmute([]u8)raw {
-		if c == '_' || (c == '+' && i == 0) { continue }
-		if n == len(buf) - 1 { return {kind = .Wide} }
-		if c == '.' && (n == 0 || buf[n - 1] == '-') {
-			buf[n] = '0'
-			n += 1
-		}
-		buf[n] = c
-		n += 1
-	}
-	if num, ok := spell.number_strict(buf[:n], 0, u64(n)); ok {
-		return num
-	}
-	return {kind = .Wide}
-}
-
-same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	ba, bb: [512]u8 = ---, ---
-	sa, oka := decode(src, t, ba[:], nil)
-	sb, okb := decode(other, o, bb[:], nil)
-	return oka && okb && sa == sb
-}
-
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	buf: [512]u8 = ---
-	if s, ok := decode(src, t, buf[:], nil); ok {
-		return tape.text_hash(transmute([]u8)s)
-	}
-	return tape.text_hash(src[t.lo:][:t.n])
-}
-
-bound :: proc "contextless" (src: []u8, _: u64) -> u64 {
-	return u64(len(src)) + 2
-}
+bounds    :: mt.bounds
+room      :: mt.room_json
+decode    :: mt.decode_json
+number    :: mt.number_lax
+same_text :: mt.same_text_json
+key_hash  :: mt.key_hash_json
+bound     :: mt.bound
 
 // ---------------------------------------------------------------------------
 // Walk

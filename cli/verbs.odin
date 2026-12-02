@@ -151,6 +151,7 @@ quarantine_write_bad :: proc(
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
+	col_offset: i64 = 0,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
 	e, _ := engine.entry_of_spec(sp)
@@ -162,7 +163,8 @@ quarantine_write_bad :: proc(
 		lidx := tape.Line_Index{allocator = alloc}
 		defer tape.destroy_line_index(&lidx)
 		pl := tape.offset_place(psrc, &lidx, min(place_off + f.at, u64(len(psrc))), 0, 1, alloc)
-		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, pl.col, allocator = alloc), true
+		col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
+		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, col, allocator = alloc), true
 	}
 	defer if at_owned { delete(at_str, alloc) }
 

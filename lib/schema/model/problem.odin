@@ -50,6 +50,7 @@ sink_init :: proc(s: ^Sink, allocator := context.allocator, max_errors := 0) {
 	_ = sink_ensure(s)
 }
 
+@(private)
 sink_destroy :: proc(s: ^Sink) {
 	if s == nil { return }
 	delete(s.entries); if s.arena_ready { mem.dynamic_arena_destroy(&s.arena) }; s^ = {}

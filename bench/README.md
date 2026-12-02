@@ -1,14 +1,23 @@
 # Benchmarks
 
-This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and the architecture plan for the
-versioned cross-tool benchmark suite. Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
+This directory holds stury's deterministic A/B benchmark harness (`stury-bench`) and its 29 committed Odin probes.
+Published cross-tool figures are in [docs/benchmarks.md](../docs/benchmarks.md).
 
 Run all commands from the repository root. `bench/` is a [uv](https://docs.astral.sh/uv/) project (`bench/pyproject.toml`,
-entry point `stury-bench`).
+entry point `stury-bench`, subcommands `ab` and `check`):
+
+```text
+bench/
+├── pyproject.toml   # uv project manifest (`stury-bench` entry point)
+├── uv.lock          # pinned Python lockfile
+├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
+├── probes/          # 29 committed Odin A/B probes
+└── runner/          # `stury-bench ab` and `stury-bench check` Python runner
+```
 
 ---
 
-## Part 1: Using the A/B Harness (`stury-bench ab`)
+## Using the A/B Harness (`stury-bench ab` and `stury-bench check`)
 
 The A/B runner compiles one or more probes across two (or more) revisions, executes interleaved rounds against a
 built-in control loop, reads hardware instruction/cycle counters and allocator stats, checks output parity, and diffs
@@ -115,103 +124,29 @@ make bench-ab PROBE=<name>
 
 ---
 
-## Part 2: Cross-Tool Benchmark Suite Plan (0.3.x)
+## Cross-Tool Comparisons
 
-The published cross-tool comparisons in [docs/benchmarks.md](../docs/benchmarks.md) currently run from external scripts.
-During 0.3.x, we will promote that suite into a self-contained, reproducible harness under `bench/` alongside the A/B
-runner.
+The cross-tool CLI and library comparison tables in [docs/benchmarks.md](../docs/benchmarks.md) were produced by
+external peer-driver scripts that are **not yet committed to this repository**. Right now, `bench/` ships only the
+deterministic Odin A/B harness (`stury-bench ab` and `stury-bench check`) and its 29 probes.
 
-### Architecture
+To run your own comparisons against external tools or checkouts today:
 
-```text
-bench/
-├── fixtures.toml                 # Pinned SHA-256 manifest for generated & downloaded inputs
-├── fixtures/                     # Gitignored cache populated by `stury-bench fetch`
-├── harness/                      # Existing Odin A/B harness + shared timing helper for C/Rust/Py
-├── probes/                       # Existing 29 A/B probes
-├── peers/                        # Pinned CMake (C/C++), Cargo (Rust), and uv (Python) drivers
-├── lanes/
-│   ├── doc/lane.toml             # Validate, DOM build, read-all, key-lookup (all formats)
-│   ├── paths/lane.toml           # Single-field find/stop-early, multi-match scan, prebuilt query
-│   ├── typed/lane.toml           # Struct unmarshal (borrow & copy)
-│   ├── write/lane.toml           # Document write & struct marshal (compact, pretty, canonical)
-│   ├── records/lane.toml         # NDJSON, CSV/TSV, YAML streams, CBOR/MessagePack sequences (1T/6T)
-│   ├── edit/lane.toml            # Byte-preserving scalar and structural overlay commits
-│   ├── schema/lane.toml          # JSON Schema verdict & all-errors across 18 supported schemas (19 in corpus)
-│   ├── model/lane.toml           # Streaming validated model load (valid/invalid) & dump
-│   └── cli/lane.toml             # End-to-end CLI workflows via hyperfine
-└── runner/                       # Extended with `fetch`, `cross`, and `report` subcommands
-```
+- **External binary against a stury probe:** pass `--a 'cmd:...'` (or another checkout path) to `stury-bench ab`:
 
-### 1. Pinned fixture manifest (`bench/fixtures.toml` + `stury-bench fetch`)
+  ```sh
+  uv run --frozen --project bench stury-bench ab json --a 'cmd:./other_bench --json' --b worktree
+  ```
 
-- **`[generated]` section:** Deterministic seeded Python generators for all synthetic shapes (`logs`, `wide`, `nested`,
-  `deep`, `escape`, `utf8`, `longtext`, `pretty`, `docs.ndjson`, `logs.ndjson`, `twitter.ndjson`, `table.csv`,
-  `table.tsv`, `text.csv`, `wide.csv`, `logs.{jsonc,json5,yaml,toml,xml,html,cbor,msgpack}`, `logs.seq.{cbor,msgpack}`,
-  `model/{logs,twitter}.{valid,invalid}.ndjson`, `schema/applicator.*`), each pinned by SHA-256. Cross-format copies are
-  written by pinned Python libraries, never by stury itself.
-- **`[[download]]` section:** Exact commit URLs or immutable `web.archive.org` snapshots plus SHA-256 digests for
-  external corpora (`twitter.json`, `citm_catalog.json`, `canada.json`, `sourcemeta-research/jsonschema-benchmark`
-  schemas and instances, Kubernetes YAML manifests, Stripe OpenAPI, Cargo/uv lockfiles, OpenStreetMap XML, WHATWG HTML,
-  and Wikipedia pages). External files are fetched on demand into gitignored `bench/fixtures/`, never committed.
-- **`stury-bench fetch [--check]`:** Downloads missing files, runs generators, verifies every SHA-256, and exits
-  non-zero on any mismatch.
+- **CLI comparisons with `hyperfine`:** build `build/stury` with `make build-cli` and compare directly against peer
+  CLIs. Note that `stury` enables automatic thread scaling on large parallelizable inputs (`>= 4 MiB`, or `>= 128 KiB`
+  for `check` NDJSON); pass `--threads 1` when you want a strictly single-threaded CLI comparison against single-threaded
+  peers:
 
-### 2. Unified lane definitions and peer build matrix
-
-Each `bench/lanes/<lane>/lane.toml` declaratively specifies its fixtures, rows, parity rule, and arm definitions. A
-single build matrix under `bench/peers/` compiles all external peers from pinned versions with host-native vector flags
-(`-march=native` / `-mcpu=native`, `-O3 -DNDEBUG`, Rust Fat LTO, `codegen-units = 1`), skipping any arm whose toolchain
-is absent with an explicit note:
-
-| Domain | External peers |
-| --- | --- |
-| JSON | `simdjson`, `yyjson`, `sonic-rs`, `serde_json` |
-| Schema & Model | `Blaze`, `jsonschema` (Rust), `boon`, `pydantic`, `msgspec`, `garde` |
-| DSV | `simd-csv`, Rust `csv`, Python `csv` |
-| TOML | `toml++`, `toml11`, Rust `toml`, `toml_edit`, `tomllib` / `tomli_w` |
-| YAML | `rapidyaml`, `libfyaml`, `libyaml`, `saphyr`, `serde_yaml_ng` |
-| XML | `pugixml` (`_nv`), `libxml2`, `expat`, `roxmltree`, `quick-xml` (`_nv`) |
-| HTML | `lexbor`, `gumbo`, `html5ever`, `scraper`, `lol_html` |
-| CBOR & MessagePack | `ciborium`, `minicbor`, `tinycbor`, `QCBOR` (`_nv`), `libcbor` (`_nv`), `rmp-serde` / `rmpv`, `msgspec` |
-| CLI | `jq`, `jaq`, `gojq`, `mlr`, `qsv`, `dasel`, `xmllint`, `htmlq` |
-
-Non-validating peers (such as `pugixml`, `quick-xml`, `QCBOR`, `libcbor`, or `simdjson::iterate_many`) are explicitly
-tagged `_nv` in `lane.toml` and in generated tables.
-
-### 3. Mandatory pre-timing parity gate
-
-- Every library driver outputs a canonical 64-bit FNV-1a checksum (`check=...`) over every decoded value, written byte,
-  record count, or schema verdict bitset.
-- Every CLI arm hashes canonicalized stdout and verifies exit status against `stury`.
-- `stury-bench cross` runs a parity pass for every row before any timing round begins and refuses to publish timings for
-  any row that disagrees. Rows with known formatting-only differences (for example exponent or escape spelling in
-  `write`) must declare `parity = "unchecked"` with a mandatory `reason` string in `lane.toml`.
-
-### 4. Interleaved execution (`stury-bench cross`), JSON schema, doc generation, and nightly trends
-
-- **Execution:** `stury-bench cross [lane...] [--rounds N] [--rows ...] [--arms ...]` acquires
-  `build/bench/timing.lock`, runs `N` interleaved rounds (each arm executes median-of-10 timed calls after 2 warm-ups;
-  CLI rows run `hyperfine --warmup 2 --min-runs 5 -N`), records best-of-rounds throughput/latency, and captures median
-  peak RSS via `wait4` (killing any child exceeding a configurable RSS ceiling).
-- **Result schema (`result.json`):** Stores `schema_version`, `date`, `git_sha`, `host` (CPU, cores, OS, arch),
-  `compiler` (Odin version and flags), `tool_versions`, and `lanes[].rows[]` with per-arm `gb_per_s`, `ns`, `rss_bytes`,
-  `parity`, and `ratio_vs_stury`.
-- **Automated `docs/benchmarks.md` generation:** `stury-bench report <result.json> --write-docs` renders the Markdown
-  tables, per-lane geometric means, and tool-version footnotes directly from `result.json` so published numbers stay
-  mechanically tied to measured artifacts.
-- **Nightly hardware-counter tracking:** Extend `.github/workflows/nightly.yml` to run the 29 A/B probes on a pinned
-  machine and archive per-commit instruction and cycle totals from `result.json`, alerting on creeping instruction
-  regressions that stay below single-PR wall noise.
-
-### Rollout roadmap
-
-The cross-tool harness lands in three stages:
-
-- **Fixtures and CLI lane:** `bench/fixtures.toml`, seeded Python generators, `stury-bench fetch`, and
-  `bench/lanes/cli/lane.toml` with the SHA-256 parity gate and `hyperfine` runner.
-- **JSON, Schema, and Model lanes:** `bench/peers/` (CMake, Cargo, and `uv`), shared timing helpers,
-  `stury-bench cross`, and the `doc`, `paths`, `typed`, `records`, `write`, `schema`, and `model` lanes for JSON.
-- **Remaining format lanes and reporting:** DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack rows across `doc`,
-  `paths`, `typed`, `records`, `write`, and `edit`, followed by `stury-bench report --write-docs` and nightly
-  hardware-counter trend tracking.
+  ```sh
+  make build-cli
+  hyperfine --warmup 2 --min-runs 5 -N \
+    './build/stury --threads 1 -r .id logs.ndjson' \
+    './build/stury -r .id logs.ndjson' \
+    'jq -r .id logs.ndjson'
+  ```

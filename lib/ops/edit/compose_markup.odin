@@ -51,7 +51,41 @@ Markup_Cx :: struct {
 	eol:       string,
 	splices:   ^[dynamic]Splice,
 	dropped:   tape.Facts,
+	allocator: runtime.Allocator, // always `run_text_commit`'s scratch arena; bulk-freed on return
+}
+
+@(private = "file")
+Markup_Array_Group :: struct {
+	name:    string,
+	first_h: Handle,
+	first_n: ^Edit_Node,
+	occ:     [dynamic]tape.Node_Index,
+}
+
+@(private = "file")
+markup_array_group_append :: proc(groups: []Markup_Array_Group, ename: string, vn: tape.Node_Index, case_fold: bool) -> (matched: bool, err: runtime.Allocator_Error) {
+	for &g in groups {
+		if markup_name_eq(g.name, ename, case_fold) {
+			append(&g.occ, vn) or_return
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+@(private = "file")
+markup_array_group_add :: proc(
+	groups: ^[dynamic]Markup_Array_Group,
+	ename: string,
+	vn: tape.Node_Index,
+	first_h: Handle,
+	first_n: ^Edit_Node,
 	allocator: runtime.Allocator,
+) -> runtime.Allocator_Error {
+	occ := make([dynamic]tape.Node_Index, 0, 4, allocator) or_return
+	append(&occ, vn) or_return
+	append(groups, Markup_Array_Group{name = ename, first_h = first_h, first_n = first_n, occ = occ}) or_return
+	return nil
 }
 
 @(private = "file")
@@ -265,7 +299,6 @@ append_markup_attr :: proc(cx: ^Markup_Cx, name, val: string, out: ^[dynamic]u8,
 @(private = "file")
 compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
 	stack := make([dynamic]Handle, 0, 32, cx.allocator) or_return
-	defer delete(stack)
 	append(&stack, root) or_return
 	for len(stack) > 0 {
 		h := pop(&stack)
@@ -289,21 +322,8 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
 			if cerr != nil {
 				return cerr
 			}
-			defer tape.destroy_children(&c)
 			if p == .Found {
-				Array_Group :: struct {
-					name:    string,
-					first_h: Handle,
-					first_n: ^Edit_Node,
-					occ:     [dynamic]tape.Node_Index,
-				}
-				groups := make([dynamic]Array_Group, 0, 2, cx.allocator) or_return
-				defer {
-					for g in groups {
-						delete(g.occ)
-					}
-					delete(groups)
-				}
+				groups := make([dynamic]Markup_Array_Group, 0, 2, cx.allocator) or_return
 				for {
 					kn, vn, np := tape.next_child(tape.Reader{doc = cx.doc}, &c, .Group)
 					if np != .Found {
@@ -312,29 +332,13 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: Handle) -> Error {
 					is_txt := is_text_run(cx.doc, vn)
 					ename := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
 					if !is_txt {
-						matched_g := -1
-						for g, gi in groups {
-							if markup_name_eq(g.name, ename, cx.spec.case_fold) {
-								matched_g = gi
-								break
-							}
-						}
-						if matched_g >= 0 {
-							append(&groups[matched_g].occ, vn) or_return
+						if markup_array_group_append(groups[:], ename, vn, cx.spec.case_fold) or_return {
 							continue
 						}
 					}
 					if ch, cn, ed := find_edited_child(cx.ov, vn); ed {
 						if cn.state == .Replaced && cn.val.kind == .Array && !is_txt {
-							occ := make([dynamic]tape.Node_Index, 0, 4, cx.allocator) or_return
-							if _, aerr := append(&occ, vn); aerr != nil {
-								delete(occ)
-								return aerr
-							}
-							if _, gerr := append(&groups, Array_Group{name = ename, first_h = ch, first_n = cn, occ = occ}); gerr != nil {
-								delete(occ)
-								return gerr
-							}
+							markup_array_group_add(&groups, ename, vn, ch, cn, cx.allocator) or_return
 							continue
 						}
 						append(&stack, ch) or_return
@@ -359,8 +363,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node) -> Error {
 		if node_kind(cx.ov, h) != .Object {
 			return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
 		}
-		ms, oks := effective_members(cx.ov, h, cx.allocator) or_return
-		defer destroy_effective_members(ms, oks, cx.allocator)
+		ms, _ := effective_members(cx.ov, h, cx.allocator) or_return
 		if !cx.spec.multi_root {
 			if len(ms) != 1 {
 				return refuse(.Root_Shape, "markup document root must have exactly one root element", v)
@@ -544,7 +547,6 @@ emit_markup_array_group :: proc(
 	}
 
 	elem_occ := make([]int, len(cn.elems), cx.allocator) or_return
-	defer delete(elem_occ, cx.allocator)
 	for eh, j in cn.elems {
 		elem_occ[j] = -1
 		en, ok := get_node(cx.ov, eh)
@@ -575,11 +577,8 @@ emit_markup_array_group :: proc(
 		ej, oi: int,
 	}
 	tails_val := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
-	defer delete(tails_val)
 	tails_j := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
-	defer delete(tails_j)
 	prev_j := make([]int, len(cn.elems), cx.allocator) or_return
-	defer delete(prev_j, cx.allocator)
 	for &p in prev_j {
 		p = -1
 	}
@@ -618,7 +617,6 @@ emit_markup_array_group :: proc(
 	}
 
 	matched := make([]Match_Pair, len(tails_j), cx.allocator) or_return
-	defer delete(matched, cx.allocator)
 	for cur, k := tails_j[len(tails_j) - 1], len(tails_j) - 1; k >= 0; k -= 1 {
 		matched[k] = {ej = cur, oi = elem_occ[cur]}
 		cur = prev_j[cur]
@@ -712,7 +710,6 @@ spell_markup_element_one :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, ba
 	}
 
 	content := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	defer delete(content)
 	cx.spec.spell_content(cx.spec.data, cx.ov, val_h, base_node, &content) or_return
 	void_el := cx.spec.is_void != nil && cx.spec.is_void(name)
 	if len(content) > 0 && void_el {
@@ -764,26 +761,15 @@ spell_markup_element_one :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, ba
 				}
 			}
 			if overridden {
-				free_tmp_text(an_tmp, cx.allocator)
 				continue
 			}
 			if .Decodes not_in bf.marks && .Name_Decodes not_in bf.marks {
-				free_tmp_text(an_tmp, cx.allocator)
 				append(out, ' ') or_return
 				append(out, ..tape.span_bytes(cx.doc, bf.lo, bf.n)) or_return
 				continue
 			}
-			av_tmp, averr := decode_token_text_tmp(cx.doc, vt, cx.allocator)
-			if averr != nil {
-				free_tmp_text(an_tmp, cx.allocator)
-				return averr
-			}
-			aerr := append_markup_attr(cx, an_tmp.text, av_tmp.text, out)
-			free_tmp_text(av_tmp, cx.allocator)
-			free_tmp_text(an_tmp, cx.allocator)
-			if aerr != nil {
-				return aerr
-			}
+			av_tmp := decode_token_text_tmp(cx.doc, vt, cx.allocator) or_return
+			append_markup_attr(cx, an_tmp.text, av_tmp.text, out) or_return
 		}
 	}
 	if vn != nil {
@@ -833,7 +819,6 @@ spell_markup_element :: proc(cx: ^Markup_Cx, name: string, val_h: Handle, out: ^
 	}
 	if node_kind(cx.ov, val_h) == .Array {
 		elems := effective_elements(cx.ov, val_h, cx.allocator) or_return
-		defer delete(elems, cx.allocator)
 		if len(elems) == 0 {
 			return refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array")
 		}
@@ -988,7 +973,6 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Marku
 @(private = "file")
 emit_markup_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Markup_Element, f: Fact_Override) -> Error {
 	existing := collect_base_facts(cx.doc, v, f.kind, cx.allocator) or_return
-	defer delete(existing)
 	if f.deleted || len(f.values) == 0 {
 		for bf in existing {
 			push_splice(cx.splices, bf.lo, bf.lo + u64(bf.n), base_node = v, full_rewalk = true) or_return
@@ -1057,7 +1041,6 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 	if cerr != nil {
 		return cerr
 	}
-	defer tape.destroy_children(&c)
 	has_text := false
 	if p == .Found {
 		for {
@@ -1091,19 +1074,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 	}
 
 	// Mark duplicate elements collapsed by array replacement before validating reorders or emitting renames.
-	Delta_Array_Group :: struct {
-		name:    string,
-		first_h: Handle,
-		first_n: ^Edit_Node,
-		occ:     [dynamic]tape.Node_Index,
-	}
-	array_groups := make([dynamic]Delta_Array_Group, 0, 2, cx.allocator) or_return
-	defer {
-		for g in array_groups {
-			delete(g.occ)
-		}
-		delete(array_groups)
-	}
+	array_groups := make([dynamic]Markup_Array_Group, 0, 2, cx.allocator) or_return
 	array_replaced := make([dynamic]string, 0, 2, cx.allocator) or_return
 	pending_children := make([dynamic]Handle, 0, 4, cx.allocator) or_return
 	for &it in items {
@@ -1111,15 +1082,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 			continue
 		}
 		if !it.is_text && len(d.order) == 0 && !it.renamed {
-			matched_g := -1
-			for g, gi in array_groups {
-				if markup_name_eq(g.name, it.name, cx.spec.case_fold) {
-					matched_g = gi
-					break
-				}
-			}
-			if matched_g >= 0 {
-				append(&array_groups[matched_g].occ, it.vn) or_return
+			if markup_array_group_append(array_groups[:], it.name, it.vn, cx.spec.case_fold) or_return {
 				continue
 			}
 		}
@@ -1130,15 +1093,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 		if ch, cn, ed := find_edited_child(cx.ov, it.vn); ed {
 			if cn.state == .Replaced && cn.val.kind == .Array && !it.is_text {
 				if len(d.order) == 0 && !it.renamed {
-					occ := make([dynamic]tape.Node_Index, 0, 4, cx.allocator) or_return
-					if _, aerr := append(&occ, it.vn); aerr != nil {
-						delete(occ)
-						return aerr
-					}
-					if _, gerr := append(&array_groups, Delta_Array_Group{name = it.name, first_h = ch, first_n = cn, occ = occ}); gerr != nil {
-						delete(occ)
-						return gerr
-					}
+					markup_array_group_add(&array_groups, it.name, it.vn, ch, cn, cx.allocator) or_return
 					continue
 				}
 				append(&array_replaced, it.name) or_return
@@ -1149,7 +1104,6 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: Handle, n: ^Edit_Node, st
 
 	if len(d.order) > 0 {
 		deleted_flags := make_deleted_flags(items[:], cx.allocator) or_return
-		defer delete(deleted_flags, cx.allocator)
 		validate_order(d.order[:], deleted_flags, len(d.inserted_members), cx.allocator) or_return
 		if has_text {
 			if !cx.opts.reflow {

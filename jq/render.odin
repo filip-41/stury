@@ -75,7 +75,6 @@ TOO_DEEP :: "<skipped: too deep>"
 
 // A double as jq 1.8.2 prints it: its shortest digits, in exponent form below 10^-4 or past 17 digits' worth, with a
 // two-digit exponent at least, an infinity as the largest double, and NaN as null.
-@(private)
 jq_double :: proc(buf: []u8, f: f64) -> string {
 	if f != f {
 		return "null"

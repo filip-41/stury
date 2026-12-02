@@ -112,6 +112,7 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 }
 
 // The length from which `ascii_prefix` reads 64 bytes per step before it reads 16.
+@(private)
 ASCII_BLOCKS_FROM :: 256
 
 // Returns the index of the first non-ASCII byte (>= 0x80) in `b`, or `len(b)` if all bytes are ASCII.

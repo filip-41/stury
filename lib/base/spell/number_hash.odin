@@ -1,6 +1,7 @@
 package spell
 
 // A number hashes by its residue modulo 2^61-1, so a double, a big integer and the decimal text of one value agree.
+@(private)
 RESIDUE_MOD :: u64((1 << 61) - 1)
 
 @(require_results)

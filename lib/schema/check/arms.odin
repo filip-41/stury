@@ -594,11 +594,35 @@ eval_held_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, 
 }
 
 @(private = "file")
-child_key_text :: proc(h: ^Checker, doc: ^tape.Document, r: tape.Reader, it: tape.Children, kn: tape.Node_Index) -> (string, bool, bool) {
-	kt := tape.cell_key(r, it) if (kn == tape.NO_NODE && it.keys_n != 0) else doc.nodes[kn]
-	ks, owned, ok := doc_token_text(doc, kt, h.scratch)
-	if !ok { h.fatal = .No_Memory }
-	return ks, owned, ok
+for_object_members :: #force_inline proc(
+	h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, emit: bool, extra: $E,
+	$visit: proc(h: ^Checker, doc: ^tape.Document, owner: ^Record, ap: ^Apply, emit: bool, extra: E, key_str: string, vn: tape.Node_Index) -> (ok, stop: bool),
+) -> bool {
+	r := tape.Reader{doc = doc}
+	it, p, cerr := tape.children(r, node, h.scratch, h.dups)
+	if cerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	defer tape.destroy_children(&it)
+	if p != .Found { return true }
+	ok := true
+	for {
+		kn, vn, cp := tape.next_child(r, &it, h.dups)
+		if cp != .Found { break }
+		if !charge_step_one(h) { return false }
+		kt := tape.cell_key(r, it) if (kn == tape.NO_NODE && it.keys_n != 0) else doc.nodes[kn]
+		key_str, key_owned, kok := doc_token_text(doc, kt, h.scratch)
+		if !kok {
+			h.fatal = .No_Memory
+			return false
+		}
+		res, stop := visit(h, doc, owner, ap, emit, extra, key_str, vn)
+		if key_owned { delete(key_str, h.scratch) }
+		if !res { ok = false }
+		if stop { return false }
+	}
+	return ok
 }
 
 @(private = "file")
@@ -669,74 +693,33 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		return ok
 	case .Patterns:
 		if k != .Object { return true }
-		ok := true
-		it, p, cerr := tape.children(r, node, h.scratch, h.dups)
-		if cerr != nil {
-			h.fatal = .No_Memory
-			return false
-		}
-		defer tape.destroy_children(&it)
-		if p != .Found { return true }
-		for {
-			kn, vn, cp := tape.next_child(r, &it, h.dups)
-			if cp != .Found { break }
-			if !charge_step_one(h) { return false }
-			key_str, key_owned, kok := child_key_text(h, doc, r, it, kn)
-			if !kok { return false }
-			matched := key_str in ap.named
+		return for_object_members(h, doc, node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
+			ok, matched := true, key_str in a.named
 			step := [1]tape.Step{tape.Name(key_str)}
-			stop := false
-			for pat in ap.patterns {
-				found, rok := run_regex_search(h, pat.regex, key_str)
-				if !rok {
-					stop = true
-					break
-				}
+			for pat in a.patterns {
+				found, rok := run_regex_search(ch, pat.regex, key_str)
+				if !rok { return false, true }
 				if found {
 					matched = true
-					if !subcheck_node(h, doc, vn, pat.record, step[:], owner, quiet = h.quiet) {
+					if !subcheck_node(ch, d, vn, pat.record, step[:], ow, quiet = ch.quiet) {
 						ok = false
-						if !emit {
-							stop = true
-							break
-						}
+						if !em { return false, true }
 					}
 				}
 			}
-			if !stop && !matched && ap.additional >= 0 {
-				if !subcheck_node(h, doc, vn, ap.additional, step[:], owner, quiet = h.quiet) {
-					ok = false
-					if !emit { stop = true }
+			if !matched && a.additional >= 0 {
+				if !subcheck_node(ch, d, vn, a.additional, step[:], ow, quiet = ch.quiet) {
+					return false, !em
 				}
 			}
-			if key_owned { delete(key_str, h.scratch) }
-			if stop { return false }
-		}
-		return ok
+			return ok, false
+		})
 	case .Names:
 		if k != .Object { return true }
-		ok := true
-		it, p, cerr := tape.children(r, node, h.scratch, h.dups)
-		if cerr != nil {
-			h.fatal = .No_Memory
-			return false
-		}
-		defer tape.destroy_children(&it)
-		if p != .Found { return true }
-		for {
-			kn, _, cp := tape.next_child(r, &it, h.dups)
-			if cp != .Found { break }
-			if !charge_step_one(h) { return false }
-			key_str, key_owned, kok := child_key_text(h, doc, r, it, kn)
-			if !kok { return false }
-			res := subcheck_key_string(h, key_str, doc, ap.record, owner, quiet = h.quiet)
-			if key_owned { delete(key_str, h.scratch) }
-			if !res {
-				ok = false
-				if !emit { return false }
-			}
-		}
-		return ok
+		return for_object_members(h, doc, node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, _: tape.Node_Index) -> (bool, bool) {
+			res := subcheck_key_string(ch, key_str, d, a.record, ow, quiet = ch.quiet)
+			return res, !res && !em
+		})
 	case .Contains:
 		if k != .Array { return true }
 		hits := u64(0)
@@ -1022,46 +1005,25 @@ eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, doc: ^tape.Doc
 		if h.fatal != .None { return false }
 		if c.all_eval { return true }
 	}
-	ok := true
-	r := tape.Reader{doc = doc}
-	it, p, cerr := tape.children(r, node, h.scratch, h.dups)
-	if cerr != nil {
-		h.fatal = .No_Memory
-		return false
-	}
-	defer tape.destroy_children(&it)
-	if p != .Found { return true }
-	for {
-		kn, vn, cp := tape.next_child(r, &it, h.dups)
-		if cp != .Found { break }
-		if !charge_step_one(h) { return false }
-		key_str, key_owned, kok := child_key_text(h, doc, r, it, kn)
-		if !kok { return false }
-		evaluated, re_ok := key_str in s.names, true
-		for st in c.statics {
+	return for_object_members(h, doc, node, owner, ap, emit, &c, proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, col: ^Eval_Collector, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
+		ev := a.evals
+		evaluated := key_str in ev.names
+		for st in col.statics {
 			if evaluated { break }
 			evaluated = key_str in st.names
 		}
-		for i := -1; i < len(c.statics) && !evaluated && re_ok; i += 1 {
-			for re in (s.patterns if i < 0 else c.statics[i].patterns) {
-				found, rok := run_regex_search(h, re, key_str)
-				re_ok, evaluated = rok, found
-				if evaluated || !re_ok { break }
+		for i := -1; i < len(col.statics) && !evaluated; i += 1 {
+			for re in (ev.patterns if i < 0 else col.statics[i].patterns) {
+				found, rok := run_regex_search(ch, re, key_str)
+				if !rok { return false, true }
+				if found { evaluated = true; break }
 			}
 		}
-		res := true
-		if re_ok && !evaluated {
-			step := [1]tape.Step{tape.Name(key_str)}
-			res = subcheck_node(h, doc, vn, ap.record, step[:], owner, quiet = h.quiet)
-		}
-		if key_owned { delete(key_str, h.scratch) }
-		if !re_ok { return false }
-		if !res {
-			ok = false
-			if !emit { return false }
-		}
-	}
-	return ok
+		if evaluated { return true, false }
+		step := [1]tape.Step{tape.Name(key_str)}
+		res := subcheck_node(ch, d, vn, a.record, step[:], ow, quiet = ch.quiet)
+		return res, !res && !em
+	})
 }
 
 @(private = "file")

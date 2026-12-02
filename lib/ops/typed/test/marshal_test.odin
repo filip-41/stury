@@ -457,7 +457,7 @@ run_mock_direct :: proc(
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	return typed.marshal_direct(
 		value, T, tag_key, plan, w,
-		MOCK_SLOP, ORDER, false, USE_PREENCODED, false,
+		MOCK_SLOP, ORDER, false, USE_PREENCODED, false, false,
 		mock_buf_state, mock_sync_cursor, mock_grow, mock_has_err,
 		mock_put_null, mock_put_bool, mock_put_i64, mock_put_f64, mock_put_rare,
 		mock_put_str_inline, mock_put_str_sync,
@@ -720,7 +720,7 @@ typed_direct_raw_time_and_len_first_map_sort :: proc(t: ^testing.T) {
 		}
 		ref, err := typed.marshal_direct(
 			value, T, "cbor", nil, &w,
-			MOCK_SLOP, ORDER, true, false, true,
+			MOCK_SLOP, ORDER, true, false, true, false,
 			mock_buf_state, mock_sync_cursor, mock_grow, mock_has_err,
 			mock_put_null, mock_put_bool, mock_put_i64, mock_put_f64, mock_put_rare,
 			mock_put_str_inline, mock_put_str_sync,

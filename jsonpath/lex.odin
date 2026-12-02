@@ -3,6 +3,7 @@ package jsonpath
 import "base:runtime"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // Strict RFC 9535 lexical helpers for whitespace, literals, strings, numbers, member shorthands, and index/slice selectors.
@@ -214,24 +215,28 @@ parse_string_literal :: proc(p: ^Parser) -> (out: string, ok: bool) {
 				}
 				_, aerr = append(&buf, ec)
 			case 'u':
-				u1, uok := parse_hex4(p)
+				if p.i + 4 > n {
+					return "", fail(p, .Syntax, esc_off, "invalid \\uXXXX escape sequence")
+				}
+				u1, uok := spell.hex4(raw_data(p.src[p.i:]))
 				if !uok {
 					return "", fail(p, .Syntax, esc_off, "invalid \\uXXXX escape sequence")
 				}
-				if u1 >= 0xDC00 && u1 <= 0xDFFF {
+				p.i += 4
+				if spell.low_surrogate(u1) {
 					return "", fail(p, .Syntax, esc_off, "unexpected lone low surrogate in string literal")
 				}
 				cp := rune(u1)
-				if u1 >= 0xD800 && u1 <= 0xDBFF {
+				if spell.high_surrogate(u1) {
 					if p.i + 6 > n || p.src[p.i] != '\\' || p.src[p.i + 1] != 'u' {
 						return "", fail(p, .Syntax, esc_off, "lone high surrogate without matching low surrogate")
 					}
-					p.i += 2
-					u2, u2ok := parse_hex4(p)
-					if !u2ok || u2 < 0xDC00 || u2 > 0xDFFF {
+					u2, u2ok := spell.hex4(raw_data(p.src[p.i + 2:]))
+					if !u2ok || !spell.low_surrogate(u2) {
 						return "", fail(p, .Syntax, esc_off, "invalid low surrogate after high surrogate")
 					}
-					cp = rune(0x10000 + ((u32(u1) - 0xD800) << 10) + (u32(u2) - 0xDC00))
+					p.i += 6
+					cp = spell.surrogate_pair(u1, u2)
 				}
 				bytes, w := utf8.encode_rune(cp)
 				_, aerr = append(&buf, ..bytes[:w])
@@ -260,25 +265,6 @@ parse_string_literal :: proc(p: ^Parser) -> (out: string, ok: bool) {
 		}
 	}
 	return "", fail(p, .Syntax, start, "unterminated string literal")
-}
-
-@(private = "file")
-parse_hex4 :: proc(p: ^Parser) -> (val: u16, ok: bool) {
-	if p.i + 4 > len(p.src) {
-		return 0, false
-	}
-	acc: u16
-	for k in 0 ..< 4 {
-		c := p.src[p.i + k]
-		switch c {
-		case '0' ..= '9': acc = (acc << 4) | u16(c - '0')
-		case 'a' ..= 'f': acc = (acc << 4) | u16(c - 'a' + 10)
-		case 'A' ..= 'F': acc = (acc << 4) | u16(c - 'A' + 10)
-		case: return 0, false
-		}
-	}
-	p.i += 4
-	return acc, true
 }
 
 @(private = "file")

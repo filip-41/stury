@@ -109,11 +109,6 @@ commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Opti
 	return doc, res, nil
 }
 
-@(private)
-walk_fragment :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec := Spec.Fragment, allocator := context.allocator) -> (edit.Fragment_Tape, tape.Error) {
-	return walk_fragment_with_opts(src, range, ctx, spec, edit_build_opts(ctx.base, nil, int(range.hi - range.lo)), allocator)
-}
-
 @(private = "file")
 walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
 	if ctx.base != nil && ctx.base.ext != nil {

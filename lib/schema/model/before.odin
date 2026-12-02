@@ -12,6 +12,7 @@ Before_Fn :: proc(value: rules.Value, r: ^Report) -> rules.Value
 Before_Of :: struct { type: typeid, field: string, fn: Before_Fn }
 
 // Registers `rewrite` for member `field` of `T`, replacing any earlier one. A nil `rewrite` is refused.
+@(private)
 register_before :: proc(reg: ^Registry, $T: typeid, field: string, rewrite: Before_Fn) -> runtime.Allocator_Error {
 	if rewrite == nil { return .Invalid_Argument }
 	return add_hook(reg, &reg.befores, Before_Of{T, field, rewrite}, true)

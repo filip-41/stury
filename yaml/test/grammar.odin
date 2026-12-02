@@ -101,9 +101,30 @@ tags_directives_and_properties :: proc(t: ^testing.T) {
 	bn, _ := yaml.node_number(&doc, b_idx)
 	testing.expect_value(t, bn, yaml.Number{12, .Int})
 
-	for bad_tag in ([?]string{"a: !!bool yes\n", "a: !!int 1.5\n", "a: !!null 0\n", "- !!float \"x\"\n"}) {
+	for bad_tag in ([?]string{
+		"a: !!bool yes\n",
+		"a: !!int 1.5\n",
+		"a: !!null 0\n",
+		"- !!float \"x\"\n",
+		"a: !!seq {}\n",
+		"a: !!map []\n",
+		"a: !!str []\n",
+		"a: !!str {}\n",
+		"a: !!int []\n",
+		"a: !!bool {}\n",
+		"a: !!seq scalar\n",
+		"a: !!seq \"scalar\"\n",
+		"a: !!map scalar\n",
+		"a: !!map \"scalar\"\n",
+		"a: !<tag:yaml.org,2002:seq> {}\n",
+		"a: !<tag:yaml.org,2002:map> []\n",
+		"a: !<tag:yaml.org,2002:str> []\n",
+	}) {
 		fault := yaml.validate(transmute([]u8)bad_tag)
 		testing.expectf(t, faults_with(fault, .Tag_Mismatch), "%q: %v", bad_tag, fault)
+	}
+	for ok_tag in ([?]string{"a: !!seq [1, 2]\n", "a: !!map {k: v}\n", "a: !custom []\n", "a: !custom {}\n"}) {
+		testing.expectf(t, yaml.validate(transmute([]u8)ok_tag) == nil, "%q should succeed", ok_tag)
 	}
 
 	tag_dir, derr := yaml.build(transmute([]u8)string("%TAG !! tag:example.com,2000:\n---\na: !!int x\n"))

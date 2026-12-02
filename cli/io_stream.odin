@@ -2,6 +2,8 @@ package cli
 
 import "base:runtime"
 import "core:bytes"
+import "core:compress"
+import "core:compress/deflate"
 import "core:fmt"
 import "core:io"
 import "core:os"
@@ -19,6 +21,8 @@ Input_Backing :: enum u8 {
 Input_View :: struct {
 	data:       []u8,
 	backing:    Input_Backing,
+	compressed: engine.Compression_Kind,
+	data_err:   bool,
 	map_handle: rawptr,
 	alloc:      runtime.Allocator,
 }
@@ -52,7 +56,11 @@ Rec_Loop :: struct {
 
 rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
-	recs, rerr := engine.records_open(src, sp, tf, ro, nil, alloc)
+	open_ro := ro
+	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.path_dups(e.format, open_ro) {
+		open_ro.dups = .Default
+	}
+	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
 	if rerr != nil {
 		if stderr_w.procedure != nil {
 			_ = print_tape_error(stderr_w, display, rerr, src, sp)
@@ -214,7 +222,7 @@ byte_stream_compact :: proc(bs: ^Byte_Stream, force := false) {
 	}
 }
 
-@(private = "file")
+@(private)
 byte_stream_consume :: proc(bs: ^Byte_Stream, n: int) {
 	if bs.file == nil {
 		bs.mem_off += n
@@ -223,7 +231,7 @@ byte_stream_consume :: proc(bs: ^Byte_Stream, n: int) {
 	bs.off += n
 }
 
-@(private = "file")
+@(private)
 byte_stream_fill :: proc(bs: ^Byte_Stream) -> bool {
 	if bs.eof || bs.file == nil { return false }
 	if bs.before_read_fn != nil {
@@ -270,9 +278,8 @@ byte_stream_strip_leading_bom :: proc(bs: ^Byte_Stream) -> os.Error {
 }
 
 // Reads one complete JSON value from a streaming byte source, returning its raw slice in `out`
-// and updating `line_num` (0-based newline count before the end of the value).
-@(private)
-byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before: ^i64) -> (has: bool, start_line: i64, err: os.Error) {
+// and updating `lines_before` (0-based newline count) and `col_before` (0-based column on the current line).
+byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before: ^i64, col_before: ^i64 = nil) -> (has: bool, start_line: i64, start_col: i64, err: os.Error) {
 	byte_stream_compact(bs)
 	clear(out)
 	// Skip leading JSON whitespace.
@@ -282,9 +289,11 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 		for ws < len(rem) {
 			c := rem[ws]
 			if c == ' ' || c == '\t' || c == '\r' {
+				if col_before != nil { col_before^ += 1 }
 				ws += 1
 			} else if c == '\n' {
 				lines_before^ += 1
+				if col_before != nil { col_before^ = 0 }
 				ws += 1
 			} else {
 				break
@@ -298,11 +307,12 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 			break
 		}
 		if !byte_stream_fill(bs) {
-			return false, lines_before^, bs.err
+			return false, lines_before^, col_before^ if col_before != nil else 0, bs.err
 		}
 	}
 
 	start_line = lines_before^
+	start_col = col_before^ if col_before != nil else 0
 	first := byte_stream_unread(bs)[0]
 	is_json_delim :: proc "contextless" (c: u8) -> bool {
 		return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
@@ -321,6 +331,9 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				scan_pos += 1
 				if c == '\n' {
 					lines_before^ += 1
+					if col_before != nil { col_before^ = 0 }
+				} else if col_before != nil {
+					col_before^ += 1
 				}
 				if in_str {
 					if esc {
@@ -340,26 +353,27 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 						depth -= 1
 						if depth == 0 {
 							if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-								return false, start_line, aerr
+								return false, start_line, start_col, aerr
 							}
 							byte_stream_consume(bs, scan_pos)
-							return true, start_line, nil
+							return true, start_line, start_col, nil
 						}
 					}
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, bs.err }
+				if bs.err != nil { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, aerr
+					return false, start_line, start_col, aerr
 				}
 				byte_stream_consume(bs, len(rem))
-				return true, start_line, nil
+				return true, start_line, start_col, nil
 			}
 		}
 	} else if first == '"' {
 		scan_pos = 1
+		if col_before != nil { col_before^ += 1 }
 		esc := false
 		for {
 			rem := byte_stream_unread(bs)
@@ -368,6 +382,9 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				scan_pos += 1
 				if c == '\n' {
 					lines_before^ += 1
+					if col_before != nil { col_before^ = 0 }
+				} else if col_before != nil {
+					col_before^ += 1
 				}
 				if esc {
 					esc = false
@@ -375,28 +392,29 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 					esc = true
 				} else if c == '"' {
 					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, aerr
+						return false, start_line, start_col, aerr
 					}
 					byte_stream_consume(bs, scan_pos)
-					return true, start_line, nil
+					return true, start_line, start_col, nil
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, bs.err }
+				if bs.err != nil { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, aerr
+					return false, start_line, start_col, aerr
 				}
 				byte_stream_consume(bs, len(rem))
-				return true, start_line, nil
+				return true, start_line, start_col, nil
 			}
 		}
 	} else if first == '}' || first == ']' || first == ':' || first == ',' {
 		if _, aerr := append(out, first); aerr != nil {
-			return false, start_line, aerr
+			return false, start_line, start_col, aerr
 		}
+		if col_before != nil { col_before^ += 1 }
 		byte_stream_consume(bs, 1)
-		return true, start_line, nil
+		return true, start_line, start_col, nil
 	} else {
 		// Primitive token (number, true, false, null, or invalid token): wait for delimiter or EOF.
 		scan_pos = 1
@@ -406,21 +424,23 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				c := rem[scan_pos]
 				if is_json_delim(c) {
 					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, aerr
+						return false, start_line, start_col, aerr
 					}
+					if col_before != nil { col_before^ += i64(scan_pos) }
 					byte_stream_consume(bs, scan_pos)
-					return true, start_line, nil
+					return true, start_line, start_col, nil
 				}
 				scan_pos += 1
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil { return false, start_line, bs.err }
+				if bs.err != nil { return false, start_line, start_col, bs.err }
 				rem = byte_stream_unread(bs)
 				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, aerr
+					return false, start_line, start_col, aerr
 				}
+				if col_before != nil { col_before^ += i64(len(rem)) }
 				byte_stream_consume(bs, len(rem))
-				return true, start_line, nil
+				return true, start_line, start_col, nil
 			}
 		}
 	}
@@ -614,33 +634,184 @@ read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer,
 	return read_open_file_heap(f, path, size_hint, stderr_w, alloc)
 }
 
+@(private = "file")
+compression_label :: proc "contextless" (k: engine.Compression_Kind) -> string {
+	switch k {
+	case .None:   return "none"
+	case .Gzip:   return "gzip"
+	case .Zstd:   return "zstd"
+	case .Zlib:   return "zlib"
+	case .Bzip2:  return "bzip2"
+	case .Xz:     return "xz"
+	case .Lz4:    return "lz4"
+	case .Brotli: return "brotli"
+	case .Lzma:   return "lzma"
+	}
+	return "unknown"
+}
+
+@(private = "file")
+decompress_gzip_dyn :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
+	buf = make([dynamic]u8, alloc)
+	copts: compress.Options
+	if max_memory > 0 {
+		lim := int(min(max_memory, u64(max(int))))
+		copts.max_output_size = lim
+		copts.max_memory = lim
+	}
+	derr := deflate.decompress_gzip_from_bytes(&buf, src, options = copts, allocator = alloc)
+	if derr != nil {
+		delete(buf)
+		if stderr_w.procedure != nil {
+			if ge, is_ge := derr.(compress.General_Error); is_ge && (ge == .Output_Too_Short || ge == .Memory_Limit_Exceeded) {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+			} else if _, is_ae := derr.(runtime.Allocator_Error); is_ae {
+				fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing gzip input\n", disp)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: %s: invalid gzip input (%v)\n", disp, derr)
+			}
+		}
+		return nil, false
+	}
+	return buf, true
+}
+
+@(private = "file")
+decompress_gzip_slice :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
+	buf, dok := decompress_gzip_dyn(src, disp, max_memory, stderr_w, alloc)
+	if !dok {
+		return nil, false
+	}
+	shrink(&buf)
+	return buf[:], true
+}
+
+@(private)
+byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_memory: u64, stderr_w: io.Writer, is_binary := false, path := "") -> (ok: bool, comp_err: bool) {
+	_, path_comp := engine.strip_compression_suffix(path)
+	if is_binary && path_comp == .None {
+		return true, false
+	}
+	for len(byte_stream_unread(bs)) < 8 && !bs.eof {
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return false, false
+	}
+	comp := engine.detect_compression(byte_stream_unread(bs))
+	if comp == .None {
+		return true, false
+	}
+	if comp != .Gzip {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
+		}
+		return false, true
+	}
+	for !bs.eof {
+		if max_memory > 0 && u64(len(byte_stream_unread(bs))) > max_memory {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+			}
+			return false, true
+		}
+		if !byte_stream_fill(bs) {
+			break
+		}
+	}
+	if bs.err != nil {
+		return false, false
+	}
+	raw := byte_stream_unread(bs)
+	decomp_buf, dok := decompress_gzip_dyn(raw, disp, max_memory, stderr_w, bs.alloc)
+	if !dok {
+		return false, true
+	}
+	if bs.close_file && bs.file != nil {
+		os.close(bs.file)
+		bs.close_file = false
+	}
+	bs.file = nil
+	delete(bs.buf)
+	bs.buf = decomp_buf
+	bs.mem_buf = decomp_buf[:]
+	bs.mem_off = 0
+	bs.off = 0
+	bs.eof = true
+	return true, false
+}
+
 // Reads `path` (or stdin for `"-"`) into an `Input_View`. Regular files >= `MMAP_MIN_BYTES` are
 // memory-mapped read-only when `allow_mmap` is true, falling back cleanly to heap reads for stdin,
-// pipes, small/empty files, `--in-place` targets, or non-mappable descriptors.
-read_input_view :: proc(path: string, stdin_override: Maybe([]u8), stderr_w: io.Writer, alloc: runtime.Allocator, allow_mmap := true) -> (view: Input_View, ok: bool) {
+// pipes, small/empty files, `--in-place` targets, compressed files, or non-mappable descriptors.
+read_input_view :: proc(
+	path: string,
+	stdin_override: Maybe([]u8),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	allow_mmap := true,
+	max_memory: u64 = 0,
+	allow_compressed := true,
+	is_binary := false,
+) -> (view: Input_View, ok: bool) {
+	_, path_comp := engine.strip_compression_suffix(path)
+	check_comp := allow_compressed && !(is_binary && path_comp == .None)
+	finish_view :: proc(v: ^Input_View, path: string, max_memory: u64, check_comp: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+		if !check_comp || len(v.data) == 0 {
+			return true
+		}
+		comp := engine.detect_compression(v.data)
+		if comp == .None {
+			return true
+		}
+		disp := "<stdin>" if path == "-" else path
+		if comp != .Gzip {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
+			}
+			input_view_release(v)
+			v.data_err = true
+			return false
+		}
+		decomp, dok := decompress_gzip_slice(v.data, disp, max_memory, stderr_w, alloc)
+		input_view_release(v)
+		if !dok {
+			v.data_err = true
+			return false
+		}
+		v^ = {data = decomp, backing = .Heap, compressed = .Gzip, alloc = alloc}
+		return true
+	}
+
 	if path == "-" {
 		if sb, has := stdin_override.?; has {
-			return {data = sb, backing = .Borrowed, alloc = alloc}, true
+			view = {data = sb, backing = .Borrowed, alloc = alloc}
+			if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+				return view, false
+			}
+			return view, true
 		}
 	}
 	f, close_f, size_hint, is_regular, fok := open_readable_file(path, true, stderr_w, alloc)
 	if !fok { return {}, false }
 	defer if close_f { os.close(f) }
 
-	if allow_mmap && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
+	if allow_mmap && path_comp == .None && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
 		if mapped, mh, mok := map_readonly_file(f, size_hint); mok {
-			return {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}, true
+			view = {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}
+			if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+				return view, false
+			}
+			return view, true
 		}
 	}
 	b, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc)
 	if !rok { return {}, false }
-	return {data = b, backing = .Heap, alloc = alloc}, true
-}
-
-read_input_bytes :: proc(path: string, stdin_override: Maybe([]u8), stderr_w: io.Writer, alloc: runtime.Allocator) -> (data: []u8, owned: bool, ok: bool) {
-	if path == "-" {
-		if sb, has := stdin_override.?; has { return sb, false, true }
+	view = {data = b, backing = .Heap, alloc = alloc}
+	if !finish_view(&view, path, max_memory, check_comp, stderr_w, alloc) {
+		return view, false
 	}
-	b, rok := read_path_or_stdin(path, true, stderr_w, alloc)
-	return b, rok, rok
+	return view, true
 }

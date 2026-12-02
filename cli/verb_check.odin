@@ -5,7 +5,6 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:strings"
-import "core:sync"
 import "stury:engine"
 import "stury:host"
 import "stury:lib/core/tape"
@@ -20,19 +19,6 @@ CHECK_PARALLEL_MIN_BYTES :: 64 * 1024
 CHECK_WAVE_BYTES :: 8 << 20
 @(private = "file")
 CHECK_MAX_CHUNKS :: 64
-
-@(private = "file")
-Check_Alloc_Guard :: struct {
-	lock:  sync.Mutex,
-	inner: runtime.Allocator,
-}
-
-@(private = "file")
-check_locked_alloc_fn :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	g := (^Check_Alloc_Guard)(data)
-	sync.mutex_guard(&g.lock)
-	return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-}
 
 @(private = "file")
 Check_Chunk_Slot :: struct {
@@ -77,6 +63,7 @@ check_lines_parallel :: proc(
 	stderr_w: io.Writer,
 	runner: ^tape.Runner,
 	alloc: runtime.Allocator,
+	include_file := false,
 	skip_release := false,
 ) -> (code: int, handled: bool) {
 	if runner == nil || runner.threads <= 0 || len(src) < CHECK_PARALLEL_MIN_BYTES {
@@ -94,8 +81,8 @@ check_lines_parallel :: proc(
 		return EXIT_OK, false
 	}
 
-	guard := Check_Alloc_Guard{inner = alloc}
-	lalloc := alloc if alloc.procedure == runtime.heap_allocator().procedure else runtime.Allocator{procedure = check_locked_alloc_fn, data = &guard}
+	guard: Locked_Allocator
+	lalloc := locked_allocator_of(&guard, alloc)
 
 	max_slots := min(CHECK_MAX_CHUNKS, max(nc, (runner.threads + 1) * 4))
 	slots, serr := make([]Check_Chunk_Slot, max_slots, lalloc)
@@ -115,28 +102,30 @@ check_lines_parallel :: proc(
 	}
 
 	Check_Job :: struct {
-		o:      ^Options,
-		sc:     ^schema.Compiled,
-		disp:   string,
-		src:    []u8,
-		sp:     engine.Spec,
-		ro:     tape.Options,
-		chunks: []tape.Record_Chunk,
-		slots:  []Check_Chunk_Slot,
-		lalloc: runtime.Allocator,
+		o:            ^Options,
+		sc:           ^schema.Compiled,
+		disp:         string,
+		src:          []u8,
+		sp:           engine.Spec,
+		ro:           tape.Options,
+		chunks:       []tape.Record_Chunk,
+		slots:        []Check_Chunk_Slot,
+		lalloc:       runtime.Allocator,
+		include_file: bool,
 	}
 
 	chunk_ro := ro
 	chunk_ro.runner = nil
 	job := Check_Job{
-		o      = o,
-		sc     = sc,
-		disp   = disp,
-		src    = src,
-		sp     = sp,
-		ro     = chunk_ro,
-		slots  = slots,
-		lalloc = lalloc,
+		o            = o,
+		sc           = sc,
+		disp         = disp,
+		src          = src,
+		sp           = sp,
+		ro           = chunk_ro,
+		slots        = slots,
+		lalloc       = lalloc,
+		include_file = include_file,
 	}
 
 	run_chunk :: proc(arg: rawptr, k: int) {
@@ -164,7 +153,7 @@ check_lines_parallel :: proc(
 				continue
 			}
 			if j.sc != nil {
-				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, 0, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo)
+				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, 0, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, include_file = j.include_file)
 				slot.worst = max(slot.worst, rc)
 				if slot_osink.failed {
 					slot.oom = true
@@ -250,14 +239,15 @@ check_one_file :: proc(
 	single_file := false,
 	skip_release := false,
 ) -> (code: int, open_err: bool) {
-	v, rok := read_input_view(p, stdin_override, stderr_w, alloc)
-	if !rok { return EXIT_OK, true }
+	sp, fr := detect_file_spec(o, p)
+	e, _ := engine.entry_of_spec(sp)
+	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = e.binary)
+	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
 
 	disp := "<stdin>" if p == "-" else p
-	sp, fr := detect_file_spec(o, p)
-	e, _ := engine.entry_of_spec(sp)
+	include_file := !single_file || (o.each && !o.no_filename)
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && !e.tabular && e.id == .Json && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && !o.unbuffered && !qw.active && !o.skip_bad {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
@@ -271,12 +261,12 @@ check_one_file :: proc(
 	eff_fr := fr
 	if !e.tabular && fr == .Single && (e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
 		eff_fr = .Concatenated
-	} else if e.tabular && o.skip_bad && sc == nil {
-		eff_fr = .Lines
+	} else if e.tabular && !(o.skip_bad && sc == nil) {
+		eff_fr = .Single
 	}
 	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
 		if !e.tabular && e.id == .Json && eff_fr == .Lines && !qw.active && !o.skip_bad && !o.unbuffered && cur_runner != nil && cur_runner.threads > 0 {
-			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, skip_release); handled {
+			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, skip_release); handled {
 				return pcode, false
 			}
 		}
@@ -298,7 +288,7 @@ check_one_file :: proc(
 				continue
 			}
 			if sc != nil {
-				rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted)
+				rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, include_file)
 				if rc == EXIT_OK && qw.active {
 					if !out_stream_bytes_nl(osink, rec) { return EXIT_USAGE, false }
 					if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
@@ -320,15 +310,15 @@ check_one_file :: proc(
 		}
 		if it.tail_err != nil { worst = max(worst, EXIT_RUNTIME) }
 		if rec_no == 0 && sc != nil && o.report == .Basic && worst == EXIT_OK {
-			if !write_basic_report_line(osink, sc, nil, {file = disp}, alloc) { return EXIT_USAGE, false }
+			if !write_basic_report_line(osink, sc, nil, {file = disp if include_file else ""}, alloc) { return EXIT_USAGE, false }
 		}
 		return worst, false
 	}
 	if sc != nil {
-		return check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc), false
+		return check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, include_file = include_file), false
 	}
 	err: tape.Error
-	if o.dups == .Refuse && e.format != nil && .Names_Ahead not_in e.format.caps {
+	if o.dups != .Default && (e.format == nil || !tape.validate_dups(e.format, ro)) {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		err = berr
 		tape.destroy_document(&doc)
@@ -408,6 +398,7 @@ check_bytes_schema :: proc(
 	place_off: u64 = 0,
 	errs_shown: ^int = nil,
 	max_errs_noted: ^bool = nil,
+	include_file := false,
 ) -> int {
 	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool) -> int {
 		if osink != nil { _ = out_stream_flush(osink) }
@@ -446,7 +437,7 @@ check_bytes_schema :: proc(
 		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad)
 	}
 	if res.valid {
-		if o.report == .Basic && !write_basic_report_line(osink, sc, nil, {file = display}, alloc) { return EXIT_USAGE }
+		if o.report == .Basic && !write_basic_report_line(osink, sc, nil, {file = display if include_file else ""}, alloc) { return EXIT_USAGE }
 		return EXIT_OK
 	}
 
@@ -492,7 +483,7 @@ check_bytes_schema :: proc(
 			fmt.wprintf(stderr_w, "%s: more failures past --max-errors %d\n", display, o.max_errors)
 		}
 	case .Basic:
-		if !write_basic_report_line(osink, sc, entries, {file = display, truncated = truncated}, alloc) { return EXIT_USAGE }
+		if !write_basic_report_line(osink, sc, entries, {file = display if include_file else "", truncated = truncated}, alloc) { return EXIT_USAGE }
 	case .Problem:
 		if !write_problem_report_line(osink, display, entries, truncated, o.redact_paths[:], alloc) {
 			if osink.failed { return EXIT_USAGE }
@@ -520,10 +511,23 @@ write_problem_report_line :: proc(
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
 	defer engine.token_tape_drop(&tt)
 	popts := model.Problem_Opts{redact_paths = redact_paths}
-	ok := engine.token_tape_take(&tt, .Object, "") == nil
-	if ok && display != "" { ok = tt_kv(&tt, "file", .String, display) }
-	ok = ok && tt_kv(&tt, "title", .String, "Invalid input") &&
+	detail_buf: [64]u8
+	detail: string
+	if len(me) == 0 {
+		detail = "input failed schema validation"
+	} else if truncated {
+		detail = fmt.bprintf(detail_buf[:], "at least %d validation error%s", len(me), "" if len(me) == 1 else "s")
+	} else {
+		detail = fmt.bprintf(detail_buf[:], "%d validation error%s", len(me), "" if len(me) == 1 else "s")
+	}
+	ok := engine.token_tape_take(&tt, .Object, "") == nil &&
+		tt_kv(&tt, "type", .String, "about:blank") &&
+		tt_kv(&tt, "title", .String, "Invalid input") &&
 		tt_kv(&tt, "status", .Number, "422") &&
+		tt_kv(&tt, "detail", .String, detail)
+	if ok && display != "" && display != "<stdin>" { ok = tt_kv(&tt, "instance", .String, display) }
+	if ok && display != "" { ok = tt_kv(&tt, "file", .String, display) }
+	ok = ok &&
 		engine.token_tape_take(&tt, .Key, "errors") == nil &&
 		engine.token_tape_take(&tt, .Array, "") == nil
 	for e, idx in me {

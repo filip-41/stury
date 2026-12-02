@@ -9,11 +9,6 @@ import "stury:lib/ops/edit"
 // Inline container editing (arrays and `{ ... }` inline tables), section header scanning, and line spelling helpers.
 
 @(private)
-section_in_span :: #force_inline proc "contextless" (sec: Toml_Section, lo, hi: u64) -> bool {
-	return sec.head_lo >= lo && sec.body_hi <= hi
-}
-
-@(private)
 path_matches_or_child :: proc "contextless" (sec_path, pref: string) -> bool {
 	return sec_path == pref || (len(sec_path) > len(pref) && sec_path[:len(pref)] == pref && sec_path[len(pref)] == '.')
 }

@@ -69,56 +69,9 @@ Dump_Scratch :: struct {
 // Format-agnostic direct model dumper. Walks `v` described by `mv` and emits wire bytes via compile-time
 // `$` emitter callbacks matching `typed.marshal_direct`'s buffer contract. Returns `true` on success;
 // on failure writes the error to `err_out^` and returns `false` (avoiding 88-byte `Error` copies on the hot path).
-// Pass `$NEEDS_COUNT: bool` after `$SPLIT_FAST` for definite-length binary formats (CBOR Preferred/Deterministic, MessagePack);
-// omitting `$NEEDS_COUNT` defaults to `false` with zero extra instructions.
-dump_direct_raw :: proc {
-	dump_direct_raw_default,
-	dump_direct_raw_counted,
-}
-
+// Pass `$NEEDS_COUNT = true` for definite-length binary formats (CBOR Preferred/Deterministic, MessagePack), `false` otherwise.
 @(require_results)
-dump_direct_raw_default :: #force_inline proc(
-	mv: Model_View,
-	v: rawptr,
-	opts: Dump_Opts,
-	sink: ^Sink,
-	allocator: runtime.Allocator,
-	w: ^$W,
-	err_out: ^Error,
-	$SLOP: int,
-	$USE_PREENCODED_KEYS: bool,
-	$SPLIT_FAST: bool,
-	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
-	$sync_cursor: proc "contextless" (w: ^W, buf, p: [^]u8),
-	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> (new_buf, new_p, new_limit: [^]u8),
-	$has_err: proc "contextless" (w: ^W) -> bool,
-	$put_null: proc "contextless" (p: [^]u8) -> [^]u8,
-	$put_bool: proc "contextless" (p: [^]u8, b: bool) -> [^]u8,
-	$put_i64: proc "contextless" (p: [^]u8, val: i64) -> [^]u8,
-	$put_u64: proc "contextless" (p: [^]u8, val: u64) -> [^]u8,
-	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
-	$put_f32: proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool),
-	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> (np: [^]u8, init_aux: u32),
-	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_member_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool),
-) -> bool {
-	return dump_direct_raw_counted(
-		mv, v, opts, sink, allocator, w, err_out,
-		SLOP, USE_PREENCODED_KEYS, SPLIT_FAST, false,
-		buf_state, sync_cursor, grow, has_err,
-		put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
-		put_string_inline, put_string_sync,
-		open_container, close_container, put_sep, put_fast_key, put_member_key,
-	)
-}
-
-@(require_results)
-dump_direct_raw_counted :: #force_inline proc(
+dump_direct_raw :: #force_inline proc(
 	mv: Model_View,
 	v: rawptr,
 	opts: Dump_Opts,
@@ -298,6 +251,17 @@ dump_direct_loop :: #force_inline proc(
 			dump_release_temps(scr, int(rels))
 		}
 	}
+	struct_open_count :: #force_inline proc(
+		plan: ^Type_Plan, si: ^Struct_Info, at: uintptr, opts: Dump_Opts,
+		exclude_opt, has_tag: bool, scr: ^^Dump_Scratch, allocator: runtime.Allocator,
+	) -> (u64, bool) #no_bounds_check {
+		when NEEDS_COUNT {
+			cnt := dump_count_struct_fields(plan, si, at, opts, exclude_opt, has_tag, scr, allocator) when HAS_FEATURES else u64(len(si.dump_fields) - 1) + (1 if has_tag else 0)
+			return cnt, cnt == 0
+		} else {
+			return 0, false
+		}
+	}
 
 	when USE_PREENCODED_KEYS {
 		keys := raw_data(plan.quoted_keys)
@@ -330,18 +294,11 @@ dump_direct_loop :: #force_inline proc(
 			return true
 		}
 		si := &structs[root_tn.struct_idx]
-		cnt := u64(0)
-		when NEEDS_COUNT {
-			when HAS_FEATURES {
-				cnt = dump_count_struct_fields(plan, si, uintptr(v), opts, exclude_opt, false, &scr, allocator)
-			} else {
-				cnt = u64(len(si.dump_fields) - 1)
-			}
-			if cnt == 0 {
-				p, _ = open_container(p, true, true, 0)
-				sync_cursor(w, buf, p)
-				return true
-			}
+		cnt, empty := struct_open_count(plan, si, uintptr(v), opts, exclude_opt, false, &scr, allocator)
+		if empty {
+			p, _ = open_container(p, true, true, 0)
+			sync_cursor(w, buf, p)
+			return true
 		}
 		p, cur = dump_struct_frame(si, uintptr(v), p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, open_container)
 	} else {
@@ -450,11 +407,8 @@ dump_direct_loop :: #force_inline proc(
 								buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top)
 								next_at := up.at
 								up.at += uintptr(up.stride)
-								cnt := u64(len(cur.si.dump_fields) - 1)
-								when HAS_FEATURES {
-									cnt = dump_count_struct_fields(plan, cur.si, next_at, opts, exclude_opt, false, &scr, allocator)
-								}
-								if cnt == 0 {
+								cnt, empty := struct_open_count(plan, cur.si, next_at, opts, exclude_opt, false, &scr, allocator)
+								if empty {
 									p, _ = open_container(p, true, true, 0)
 									if has_err(w) {
 										sync_cursor(w, buf, p)
@@ -616,29 +570,17 @@ dump_direct_loop :: #force_inline proc(
 			p = put_u64(p, u64((^u16)(va)^))
 			continue next
 		case .Struct:
-			si := &structs[nodes[vf_node].struct_idx]
-			cnt := u64(0)
-			when NEEDS_COUNT {
-				when HAS_FEATURES {
-					cnt = dump_count_struct_fields(plan, si, va, opts, exclude_opt, false, &scr, allocator)
-				} else {
-					cnt = u64(len(si.dump_fields) - 1)
-				}
-				if cnt == 0 {
-					if cur.mode != .Root && top + 1 >= DUMP_DEPTH_LIMIT {
-						return fail(w, buf, p, err_out, tape.Error(tape.Exceeded{kind = .Depth}))
-					}
-					p, _ = open_container(p, true, true, 0)
-					continue next
-				}
+			if cur.mode != .Root && top + 1 >= DUMP_DEPTH_LIMIT {
+				return fail(w, buf, p, err_out, tape.Error(tape.Exceeded{kind = .Depth}))
 			}
-			if cur.mode != .Root {
-				if top + 1 >= DUMP_DEPTH_LIMIT {
-					return fail(w, buf, p, err_out, tape.Error(tape.Exceeded{kind = .Depth}))
-				}
-				if !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
-					return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory)
-				}
+			si := &structs[nodes[vf_node].struct_idx]
+			cnt, empty := struct_open_count(plan, si, va, opts, exclude_opt, false, &scr, allocator)
+			if empty {
+				p, _ = open_container(p, true, true, 0)
+				continue next
+			}
+			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
+				return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory)
 			}
 			p, cur = dump_struct_frame(si, va, p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, open_container)
 			continue next
@@ -672,18 +614,11 @@ dump_direct_loop :: #force_inline proc(
 				return fail(w, buf, p, err_out, tape.Error(tape.Exceeded{kind = .Depth}), scr, int(pending_rels))
 			}
 			si := &structs[nodes[vf_node].struct_idx]
-			cnt := u64(0)
-			when NEEDS_COUNT {
-				when HAS_FEATURES {
-					cnt = dump_count_struct_fields(plan, si, va, opts, exclude_opt, pending_tag != nil, &scr, allocator)
-				} else {
-					cnt = u64(len(si.dump_fields) - 1) + (1 if pending_tag != nil else 0)
-				}
-				if cnt == 0 {
-					p, _ = open_container(p, true, true, 0)
-					release(scr, pending_rels)
-					continue next
-				}
+			cnt, empty := struct_open_count(plan, si, va, opts, exclude_opt, pending_tag != nil, &scr, allocator)
+			if empty {
+				p, _ = open_container(p, true, true, 0)
+				release(scr, pending_rels)
+				continue next
 			}
 			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 				return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory, scr, int(pending_rels))

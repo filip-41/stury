@@ -218,9 +218,37 @@ number_text :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8) -> (s: st
 	return integer_text(span, buf), true
 }
 
+// Whether the integer or bignum mantissa at `item` is identically zero (bounded by `BIGNUM_BYTES_MAX`).
+@(private)
+mantissa_is_zero :: proc "contextless" (item: []u8) -> bool {
+	if item[0] >> 5 != 6 {
+		m, marg, _ := head_of(item)
+		return m == 0 && marg == 0
+	}
+	_, tag, hl := head_of(item)
+	if tag != 2 {
+		// Tag 3 represents -1 - n <= -1, never zero.
+		return false
+	}
+	r := string_run(item[hl:])
+	read := 0
+	for chunk in text_next(&r) {
+		read += len(chunk)
+		if read > BIGNUM_BYTES_MAX {
+			return false
+		}
+		for b in chunk {
+			if b != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // The bytes that always hold `number_text` of number node `t` of `src`, and 0 for a number whose text is past what
 // `number_text` spells: a bignum, or a decimal fraction's or bigfloat's mantissa, of more than `BIGNUM_BYTES_MAX`
-// payload bytes, or a bigfloat's exponent past `EXPONENT_MAX`.
+// payload bytes, or a non-zero bigfloat's exponent past `EXPONENT_MAX`.
 @(private)
 number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 	span := src[t.lo:t.lo + u64(t.n)]
@@ -238,8 +266,9 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 	case NUMBER_DECIMAL, NUMBER_BIGFLOAT:
 		pos := array_body(span)
 		major, earg, ehl := head_of(span[pos:])
+		mantissa := span[pos + ehl:]
 		bytes := 0
-		if mantissa := span[pos + ehl:]; mantissa[0] >> 5 == 6 {
+		if mantissa[0] >> 5 == 6 {
 			_, _, hl := head_of(mantissa)
 			bytes = payload_size(mantissa[hl:])
 			if bytes > BIGNUM_BYTES_MAX {
@@ -254,7 +283,7 @@ number_room :: proc "contextless" (src: []u8, t: tape.Node) -> int {
 			return room
 		}
 		if earg > EXPONENT_MAX {
-			return 0
+			return 2 if mantissa_is_zero(mantissa) else 0
 		}
 		e := int(earg)
 		// Times two to the `e` adds fewer than `e * 0.31` digits, times five to the `e` fewer than `e * 0.7`.
@@ -285,6 +314,9 @@ fraction_text :: proc "contextless" (span: []u8, buf: []u8, limbs: []u32, binary
 	}
 	negative := mantissa_digits(span[pos + ehl:], &d) or_return
 	if binary {
+		if d.n == 0 {
+			return digits_text(&d, buf, false)
+		}
 		if earg > EXPONENT_MAX {
 			return
 		}

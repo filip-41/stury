@@ -123,18 +123,6 @@ digits :: proc "contextless" (s: string) -> int {
 }
 
 @(private, require_results)
-decimal_u64 :: proc "contextless" (s: string) -> (u64, bool) {
-	if len(s) == 0 { return 0, false }
-	n: u64
-	for c in transmute([]u8)s {
-		if c < '0' || c > '9' { return 0, false }
-		n = n * 10 + u64(c - '0')
-		if n > 1 << 40 { return 0, false }
-	}
-	return n, true
-}
-
-@(private, require_results)
 all_hex :: proc "contextless" (s: string) -> bool {
 	for c in transmute([]u8)s { if spell.HEX_NIBBLE[c] > 15 { return false } }
 	return s != ""

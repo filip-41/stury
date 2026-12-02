@@ -2,10 +2,7 @@
 package schema
 
 import "base:runtime"
-import "core:mem"
 import "core:slice"
-import "core:strconv"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -151,56 +148,6 @@ destroy :: proc(c: ^Compiled) {
 check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
 	if c == nil { return {valid = false, err = {kind = .Bad_Option, keyword = "compiled"}} }
 	return check.check_document(doc, &c.plan, c.opts, sink, allocator)
-}
-
-// Checks each element of the root array of `doc` against the plan. The sink gets every failing row's entries, and the
-// result is the first failing row's, or valid. Locations name the row: `/2/name` for member `name` of the third row.
-// A document that is no array is refused as `.Bad_Option`.
-@(require_results)
-check_rows :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
-	if c == nil || doc == nil { return {valid = false, err = {kind = .Bad_Option, keyword = "rows"}} }
-	if doc.partial != nil { return {valid = false, err = {kind = .Unsupported, keyword = "partial"}} }
-	if len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Array { return {valid = false, err = {kind = .Bad_Option, keyword = "rows"}} }
-	rd := tape.Reader{doc = doc}
-	it, p, err := tape.children(rd, tape.ROOT, allocator)
-	if err != nil { return {valid = false, err = {kind = .No_Memory}} }
-	defer tape.destroy_children(&it)
-	if p != .Found { return {valid = true} }
-	first_fail: check.Result
-	has_fail := false
-	for row := 0; ; row += 1 {
-		_, row_idx, cp := tape.next_child(rd, &it)
-		if cp != .Found { break }
-		before := len(sink.entries) if sink != nil else 0
-		r := check.check_document_node(doc, row_idx, &c.plan, c.opts, sink, allocator)
-		if !r.valid {
-			if sink != nil {
-				for &e in sink.entries[before:] { under_row(&e, row, mem.dynamic_arena_allocator(&sink.arena)) }
-				if before < len(sink.entries) { r.err = sink.entries[before] }
-			} else if r.arena != nil {
-				under_row(&r.err, row, mem.dynamic_arena_allocator(r.arena))
-			}
-		}
-		if !r.valid && !has_fail {
-			first_fail, has_fail = r, true
-		} else {
-			check.result_destroy(&r)
-		}
-		if has_fail && sink == nil { break }
-	}
-	return first_fail if has_fail else {valid = true}
-}
-
-// Puts the error of row number `row` under the row's place in the document, in `a`, which holds it.
-@(private = "file")
-under_row :: proc(e: ^check.Check_Error, row: int, a: runtime.Allocator) {
-	digits: [20]u8
-	e.instance_location, _ = strings.concatenate({"/", strconv.write_int(digits[:], i64(row), 10), e.instance_location}, a)
-	steps, err := make([]tape.Step, len(e.path) + 1, a)
-	if err != nil { return }
-	steps[0] = tape.Index(row)
-	copy(steps[1:], e.path)
-	e.path = steps
 }
 
 // A copy of `d` whose nodes and object members assert the formats their draft knows, when `on`. The plan clones what

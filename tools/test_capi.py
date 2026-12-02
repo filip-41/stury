@@ -31,13 +31,102 @@ def run(cmd: list[str], *, env: dict[str, str] | None = None, label: str) -> Non
         raise SystemExit(f"FAILED ({proc.returncode}): {' '.join(cmd)}")
 
 
-def shared_ext() -> str:
+def shared_names() -> tuple[str, str, str]:
+    """Returns (soname_file, link_file, soname_id) for libstury on the host OS."""
     sys_name = platform.system()
     if sys_name == "Darwin":
-        return ".dylib"
+        return "libstury.0.dylib", "libstury.dylib", "@rpath/libstury.0.dylib"
     if sys_name == "Windows":
-        return ".dll"
-    return ".so"
+        return "stury.dll", "stury.dll", "stury.dll"
+    return "libstury.so.0", "libstury.so", "libstury.so.0"
+
+
+def write_linux_version_script(path: pathlib.Path) -> None:
+    path.write_text("{\n  global:\n    stury_*;\n  local:\n    *;\n};\n", encoding="utf-8")
+
+
+def shared_linker_flags(tmp: pathlib.Path, soname_id: str, *, hide_internal: bool = True) -> list[str]:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        if hide_internal:
+            return [f"-extra-linker-flags:-Wl,-exported_symbol,_stury_* -Wl,-install_name,{soname_id}"]
+        return [f"-extra-linker-flags:-Wl,-install_name,{soname_id}"]
+    if sys_name == "Linux":
+        if hide_internal:
+            vscript = tmp / "libstury.map"
+            if not vscript.exists():
+                write_linux_version_script(vscript)
+            return [f"-extra-linker-flags:-Wl,--version-script={vscript} -Wl,-soname,{soname_id}"]
+        return [f"-extra-linker-flags:-Wl,-soname,{soname_id}"]
+    return []
+
+
+def verify_shared_library(lib_path: pathlib.Path, soname_id: str) -> int:
+    """Verifies SONAME/install_name and that libstury exports ONLY stury_* symbols."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        otool = shutil.which("otool")
+        if otool:
+            res = subprocess.run([otool, "-D", str(lib_path)], capture_output=True, text=True, check=True)
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if soname_id not in lines:
+                raise SystemExit(f"FAILED: expected install_name {soname_id!r}, got: {res.stdout!r}")
+        nm = shutil.which("nm")
+        if not nm:
+            raise SystemExit("FAILED: nm not found to verify exported symbols")
+        res = subprocess.run([nm, "-gU", str(lib_path)], capture_output=True, text=True, check=True)
+        exported: list[str] = []
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            sym = parts[-1]
+            name = sym[1:] if sym.startswith("_") else sym
+            exported.append(name)
+        bad = [s for s in exported if not s.startswith("stury_")]
+        if not exported or bad:
+            raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
+        print(f"== verified {lib_path.name}: {len(exported)} exported symbols (all stury_*), install_name={soname_id}")
+        return len(exported)
+    if sys_name == "Linux":
+        readelf = shutil.which("readelf")
+        if readelf:
+            res = subprocess.run([readelf, "-d", str(lib_path)], capture_output=True, text=True, check=True)
+            if f"[{soname_id}]" not in res.stdout:
+                raise SystemExit(f"FAILED: expected SONAME [{soname_id}] in {lib_path.name}")
+        nm = shutil.which("nm")
+        if not nm:
+            raise SystemExit("FAILED: nm not found to verify exported symbols")
+        res = subprocess.run([nm, "-D", "--defined-only", str(lib_path)], capture_output=True, text=True, check=True)
+        exported = []
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            sym = parts[-1].split("@", 1)[0]
+            exported.append(sym)
+        bad = [s for s in exported if not s.startswith("stury_")]
+        if not exported or bad:
+            raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
+        print(f"== verified {lib_path.name}: {len(exported)} exported symbols (all stury_*), SONAME={soname_id}")
+        return len(exported)
+    return 0
+
+
+def probe_lsan_supported(asan_cc: str, env: dict[str, str], tmp: pathlib.Path) -> bool:
+    """Checks whether the ASan runtime on this host supports LeakSanitizer (detect_leaks=1)."""
+    if platform.system() not in ("Darwin", "Linux"):
+        return False
+    probe_src = tmp / "lsan_probe.c"
+    probe_bin = tmp / "lsan_probe"
+    probe_src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    comp = subprocess.run([asan_cc, "-fsanitize=address", str(probe_src), "-o", str(probe_bin)], env=env, capture_output=True)
+    if comp.returncode != 0:
+        return False
+    probe_env = env.copy()
+    probe_env["ASAN_OPTIONS"] = "detect_leaks=1"
+    run_res = subprocess.run([str(probe_bin)], env=probe_env, capture_output=True)
+    return run_res.returncode == 0
 
 
 def find_asan_clang() -> tuple[str | None, str | None]:
@@ -60,14 +149,6 @@ def rpath_flags(lib_dir: pathlib.Path) -> list[str]:
     if platform.system() == "Windows":
         return []
     return [f"-Wl,-rpath,{lib_dir}"]
-
-
-def fix_darwin_install_name(lib_path: pathlib.Path) -> None:
-    if platform.system() != "Darwin":
-        return
-    tool = shutil.which("install_name_tool")
-    if tool:
-        subprocess.run([tool, "-id", str(lib_path), str(lib_path)], check=True)
 
 
 def run_py_extra_formats(lib_path: pathlib.Path) -> None:
@@ -169,15 +250,17 @@ def main() -> int:
     if not cc or not cxx:
         raise SystemExit("C/C++ compiler (clang/clang++ or cc/c++) not found in PATH")
 
-    ext = shared_ext()
+    soname_file, link_file, soname_id = shared_names()
     collection = f"-collection:stury={REPO_ROOT}"
     BUILD_CAPI_DIR.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=BUILD_CAPI_DIR, prefix="run-") as tmp_str:
         tmp = pathlib.Path(tmp_str)
-        lib_plain = tmp / f"libstury{ext}"
+        lib_plain = tmp / soname_file
+        lib_link = tmp / link_file
+        link_flags = shared_linker_flags(tmp, soname_id)
 
-        # 1. Build plain libstury shared library
+        # 1. Build plain libstury shared library with restricted stury_* visibility and SONAME/install_name
         run(
             [
                 odin,
@@ -187,11 +270,14 @@ def main() -> int:
                 "-no-entry-point",
                 collection,
                 "-o:minimal",
+                *link_flags,
                 f"-out:{lib_plain}",
             ],
             label="build libstury (shared)",
         )
-        fix_darwin_install_name(lib_plain)
+        if lib_link != lib_plain:
+            lib_link.symlink_to(lib_plain.name)
+        verify_shared_library(lib_plain, soname_id)
 
         # 2. C99 compile + link + run
         bin_c99 = tmp / "c_consumer_c99"
@@ -204,7 +290,7 @@ def main() -> int:
                 "-Werror",
                 "-pedantic",
                 str(C_TEST_SRC),
-                str(lib_plain),
+                str(lib_link),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_c99),
@@ -223,7 +309,7 @@ def main() -> int:
                 "-Wextra",
                 "-Werror",
                 str(C_TEST_SRC),
-                str(lib_plain),
+                str(lib_link),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_c11),
@@ -246,7 +332,7 @@ def main() -> int:
                 str(C_TEST_SRC),
                 "-x",
                 "none",
-                str(lib_plain),
+                str(lib_link),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_cxx11),
@@ -255,14 +341,14 @@ def main() -> int:
         )
         run([str(bin_cxx11)], label="run c_consumer_test (C++11)")
 
-        # 5. Python ctypes smoke test (all 8 formats)
+        # 5. Python ctypes smoke test (all formats)
         run(
             [sys.executable, str(PY_SMOKE), "--lib", str(lib_plain)],
             label="run test_pystury.py (Python ctypes)",
         )
         run_py_extra_formats(lib_plain)
 
-        # 6. Clang ASan cross-language FFI memory safety test
+        # 6. Clang ASan (+ LSan where supported) cross-language FFI memory safety test
         if not args.skip_asan:
             asan_cc, asan_bin_dir = find_asan_clang()
             if not asan_cc:
@@ -270,10 +356,18 @@ def main() -> int:
             asan_env = os.environ.copy()
             if asan_bin_dir:
                 asan_env["PATH"] = f"{asan_bin_dir}:{asan_env.get('PATH', '')}"
-            if platform.system() in ("Darwin", "Linux"):
+            if probe_lsan_supported(asan_cc, asan_env, tmp):
+                asan_env["ASAN_OPTIONS"] = "detect_leaks=1"
+                print("== LSan enabled (ASAN_OPTIONS=detect_leaks=1)")
+            elif platform.system() in ("Darwin", "Linux"):
                 asan_env["ASAN_OPTIONS"] = "detect_leaks=0"
+                print("== LSan unsupported by host clang runtime; falling back to ASAN_OPTIONS=detect_leaks=0")
 
-            lib_asan = tmp / f"libstury_asan{ext}"
+            asan_dir = tmp / "asan"
+            asan_dir.mkdir()
+            lib_asan = asan_dir / soname_file
+            lib_asan_link = asan_dir / link_file
+            asan_link_flags = shared_linker_flags(tmp, soname_id, hide_internal=False)
             run(
                 [
                     odin,
@@ -285,14 +379,16 @@ def main() -> int:
                     "-o:minimal",
                     "-debug",
                     "-sanitize:address",
+                    *asan_link_flags,
                     f"-out:{lib_asan}",
                 ],
                 env=asan_env,
-                label="build libstury_asan (shared + ASan)",
+                label="build libstury (shared + ASan)",
             )
-            fix_darwin_install_name(lib_asan)
+            if lib_asan_link != lib_asan:
+                lib_asan_link.symlink_to(lib_asan.name)
 
-            bin_asan = tmp / "c_consumer_asan"
+            bin_asan = asan_dir / "c_consumer_asan"
             run(
                 [
                     asan_cc,
@@ -303,8 +399,8 @@ def main() -> int:
                     "-g",
                     "-fsanitize=address",
                     str(C_TEST_SRC),
-                    str(lib_asan),
-                    *rpath_flags(tmp),
+                    str(lib_asan_link),
+                    *rpath_flags(asan_dir),
                     "-o",
                     str(bin_asan),
                 ],

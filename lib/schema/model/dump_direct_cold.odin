@@ -511,58 +511,42 @@ dump_put_cold_scalar :: #force_no_inline proc(
 			return buf, p, limit, tape.Error(tape.Exceeded{kind = .Depth})
 		}
 		bytes := ([^]u8)(ptr)[:tn.size]
-		cnt := u64(0)
-		when NEEDS_COUNT {
-			for bit in 0 ..< tn.count {
-				if (bytes[bit / 8] >> uint(bit % 8)) & 1 == 0 {
-					continue
-				}
-				if tn.enum_idx >= 0 {
-					val := tn.bit_lower + i64(bit)
-					ei := &plan.enums[tn.enum_idx]
-					found := false
-					for ev in ei.values {
-						if ev == val {
-							found = true
-							break
-						}
-					}
-					if !found {
-						continue
-					}
-				}
-				cnt += 1
-			}
-			if cnt == 0 {
-				p, _ = open_container(p, false, true, 0)
-				return buf, p, limit, nil
-			}
+		Bit_Item :: struct {
+			val:  i64,
+			slot: i32,
 		}
-		p, _ = open_container(p, false, false, cnt)
-		aux := u32(0)
-		for bit in 0 ..< tn.count {
+		items: [128]Bit_Item = ---
+		n := 0
+		ei := &plan.enums[tn.enum_idx] if tn.enum_idx >= 0 else nil
+		for bit in 0 ..< min(tn.count, len(items)) {
 			if (bytes[bit / 8] >> uint(bit % 8)) & 1 == 0 {
 				continue
 			}
 			val := tn.bit_lower + i64(bit)
-			name := ""
-			emit_name := false
-			if tn.enum_idx >= 0 {
-				ei := &plan.enums[tn.enum_idx]
-				found := false
+			slot := i32(-1)
+			if ei != nil {
 				for ev, i in ei.values {
 					if ev == val {
-						found = true
-						if ei.by_name {
-							name, emit_name = ei.names[i], true
-						}
+						slot = i32(i)
 						break
 					}
 				}
-				if !found {
+				if slot < 0 {
 					continue
 				}
 			}
+			items[n] = {val, slot}
+			n += 1
+		}
+		when NEEDS_COUNT {
+			if n == 0 {
+				p, _ = open_container(p, false, true, 0)
+				return buf, p, limit, nil
+			}
+		}
+		p, _ = open_container(p, false, false, u64(n))
+		aux := u32(0)
+		for it in items[:n] {
 			if uintptr(p) > uintptr(limit) {
 				buf, p, limit = grow(w, buf, p, slop, slop)
 				if has_err(w) {
@@ -570,14 +554,14 @@ dump_put_cold_scalar :: #force_no_inline proc(
 				}
 			}
 			buf, p, limit, _ = put_sep(w, buf, p, limit, &aux, depth + 1)
-			if emit_name {
+			if ei != nil && ei.by_name {
 				err: Error
-				buf, p, limit, err = emit_str(w, buf, p, limit, name, slop)
+				buf, p, limit, err = emit_str(w, buf, p, limit, ei.names[it.slot], slop)
 				if err != nil {
 					return buf, p, limit, err
 				}
 			} else {
-				p = put_i64(p, val)
+				p = put_i64(p, it.val)
 			}
 		}
 		buf, p, limit = close_container(w, buf, p, limit, false, aux, depth)
@@ -632,348 +616,99 @@ dump_rules_value :: #force_no_inline proc(
 	defer runtime.arena_temp_end(temp)
 	va_alloc := runtime.arena_allocator(vals)
 
-	when !NEEDS_COUNT {
-		Val_Level :: struct {
-			is_obj: bool,
-			aux:    u32,
+	Val_Level :: struct {
+		is_obj: bool,
+		empty:  bool,
+		aux:    u32,
+	}
+	Tok_Adapter :: struct {
+		w:           ^W,
+		buf, p, lim: [^]u8,
+		base_depth:  int,
+		slop:        int,
+		levels:      [dynamic]Val_Level,
+	}
+	take_tok :: proc(ad: ^Tok_Adapter, kind: write.Token_Kind, text: string, count: u64) -> write.Error {
+		if has_err(ad.w) {
+			return nil
 		}
-		Tok_Adapter :: struct {
-			w:           ^W,
-			buf, p, lim: [^]u8,
-			base_depth:  int,
-			slop:        int,
-			levels:      [dynamic]Val_Level,
-		}
-		take_tok :: proc(ad: ^Tok_Adapter, kind: write.Token_Kind, text: string) -> write.Error {
+		if uintptr(ad.p) > uintptr(ad.lim) {
+			ad.buf, ad.p, ad.lim = grow(ad.w, ad.buf, ad.p, ad.slop, ad.slop)
 			if has_err(ad.w) {
 				return nil
 			}
-			if uintptr(ad.p) > uintptr(ad.lim) {
-				ad.buf, ad.p, ad.lim = grow(ad.w, ad.buf, ad.p, ad.slop, ad.slop)
-				if has_err(ad.w) {
+		}
+		switch kind {
+		case .Key:
+			lvl := &ad.levels[len(ad.levels) - 1]
+			ok: bool
+			ad.buf, ad.p, ad.lim, ok = put_member_key(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels), text)
+			return nil if ok else write.Refused{0, .No_Spelling}
+		case .Close:
+			lvl := pop(&ad.levels)
+			when NEEDS_COUNT {
+				if lvl.empty {
 					return nil
 				}
 			}
-			switch kind {
-			case .Key:
-				lvl := &ad.levels[len(ad.levels) - 1]
-				ok: bool
-				ad.buf, ad.p, ad.lim, ok = put_member_key(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels), text)
-				return nil if ok else write.Refused{0, .No_Spelling}
-			case .Close:
-				lvl := pop(&ad.levels)
-				ad.buf, ad.p, ad.lim = close_container(ad.w, ad.buf, ad.p, ad.lim, lvl.is_obj, lvl.aux, ad.base_depth + len(ad.levels))
-				return nil
-			case .Object, .Array, .String, .Number, .True, .False, .Null:
-				if len(ad.levels) > 0 {
-					lvl := &ad.levels[len(ad.levels) - 1]
-					if !lvl.is_obj {
-						ad.buf, ad.p, ad.lim, _ = put_sep(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels))
-					}
-				}
-				switch kind {
-				case .Object, .Array:
-					is_obj := kind == .Object
-					init_aux: u32
-					ad.p, init_aux = open_container(ad.p, is_obj, false, 0)
-					if _, aerr := append(&ad.levels, Val_Level{is_obj = is_obj, aux = init_aux}); aerr != nil {
-						return aerr
-					}
-				case .String:
-					ok: bool
-					ad.buf, ad.p, ad.lim, ok = dump_put_str(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop, put_string_inline, put_string_sync)
-					return nil if ok else write.Refused{0, .No_Spelling}
-				case .Number:
-					ok: bool
-					ad.buf, ad.p, ad.lim, ok = put_raw_number(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop)
-					return nil if ok else write.Refused{0, .No_Spelling}
-				case .True:
-					ad.p = put_bool(ad.p, true)
-				case .False:
-					ad.p = put_bool(ad.p, false)
-				case .Null:
-					ad.p = put_null(ad.p)
-				case .Key, .Close:
-				}
-			}
+			ad.buf, ad.p, ad.lim = close_container(ad.w, ad.buf, ad.p, ad.lim, lvl.is_obj, lvl.aux, ad.base_depth + len(ad.levels))
 			return nil
-		}
-
-		ad := Tok_Adapter{
-			w          = w,
-			buf        = buf0,
-			p          = p0,
-			lim        = limit0,
-			base_depth = base_depth,
-			slop       = slop,
-		}
-		ad.levels.allocator = va_alloc
-
-		if eerr := emit_rules_value_tokens(&ad, take_tok, root_val, va_alloc); eerr != nil {
-			if me, is_me := eerr.(Model_Error); is_me && me.kind == .Non_Finite {
-				return ad.buf, ad.p, ad.lim, dump_fail(frames, cur, false, {}, sink, allocator, .Non_Finite)
-			}
-			if werr, is_werr := eerr.(write.Error); is_werr {
-				if aerr, is_oom := werr.(runtime.Allocator_Error); is_oom {
-					return ad.buf, ad.p, ad.lim, aerr
+		case .Object, .Array, .String, .Number, .True, .False, .Null:
+			if len(ad.levels) > 0 {
+				lvl := &ad.levels[len(ad.levels) - 1]
+				if !lvl.is_obj {
+					ad.buf, ad.p, ad.lim, _ = put_sep(ad.w, ad.buf, ad.p, ad.lim, &lvl.aux, ad.base_depth + len(ad.levels))
 				}
 			}
-			return ad.buf, ad.p, ad.lim, eerr
-		}
-		return ad.buf, ad.p, ad.lim, nil
-	} else {
-		Val_Level :: struct {
-			is_obj: bool,
-			empty:  bool,
-			aux:    u32,
-		}
-		RV_Frame :: struct {
-			kind: enum u8 { Val, Key, Close },
-			val:  rules.Value,
-			key:  string,
-		}
-		walk_node_ref :: proc(
-			t: ^write.Tree, $TABLES: bool,
-			base_depth: int, levels: ^[dynamic]Val_Level,
-			w: ^W, buf0, p0, limit0: [^]u8, slop: int,
-		) -> ([^]u8, [^]u8, [^]u8, Error) {
-			buf, p, limit := buf0, p0, limit0
-			first_step := true
-			for {
-				st := write.tree_next(t, false, TABLES)
-				if st.kind == .Done {
-					break
+			switch kind {
+			case .Object, .Array:
+				is_obj := kind == .Object
+				empty := count == 0 when NEEDS_COUNT else false
+				init_aux: u32
+				ad.p, init_aux = open_container(ad.p, is_obj, empty, count when NEEDS_COUNT else 0)
+				if _, aerr := append(&ad.levels, Val_Level{is_obj = is_obj, empty = empty, aux = init_aux}); aerr != nil {
+					return aerr
 				}
-				if has_err(w) {
-					return buf, p, limit, nil
-				}
-				if uintptr(p) > uintptr(limit) {
-					buf, p, limit = grow(w, buf, p, slop, slop)
-					if has_err(w) {
-						return buf, p, limit, nil
-					}
-				}
-				if st.kind == .Close {
-					lvl := pop(levels)
-					if !lvl.empty {
-						buf, p, limit = close_container(w, buf, p, limit, lvl.is_obj, lvl.aux, base_depth + len(levels))
-					}
-					continue
-				}
-				if st.key != tape.NO_NODE || (TABLES && st.cell) {
-					ktext: string
-					kok: bool
-					if st.key != tape.NO_NODE {
-						ktext, kok = write.text_of(t, st.key)
-					} else {
-						ktext, kok = write.step_key_text(t, st)
-					}
-					if !kok {
-						return buf, p, limit, t.err if t.err != nil else write.Error(write.Refused{st.node, .No_Spelling})
-					}
-					lvl := &levels[len(levels) - 1]
-					mk_ok: bool
-					buf, p, limit, mk_ok = put_member_key(w, buf, p, limit, &lvl.aux, base_depth + len(levels), ktext)
-					if !mk_ok {
-						return buf, p, limit, dump_no_spelling()
-					}
-				} else if !first_step && len(levels) > 0 && !levels[len(levels) - 1].is_obj {
-					lvl := &levels[len(levels) - 1]
-					buf, p, limit, _ = put_sep(w, buf, p, limit, &lvl.aux, base_depth + len(levels))
-				}
-				first_step = false
-				nd := t.nodes[st.node]
-				switch nd.kind {
-				case .Object, .Array:
-					is_obj := nd.kind == .Object
-					cnt := write.tree_open_count(t, st.node, nd)
-					if cnt < 0 {
-						return buf, p, limit, write.Error(write.Refused{st.node, .Partial})
-					}
-					init_aux: u32
-					p, init_aux = open_container(p, is_obj, cnt == 0, u64(cnt))
-					if _, aerr := append(levels, Val_Level{is_obj = is_obj, empty = cnt == 0, aux = init_aux}); aerr != nil {
-						return buf, p, limit, aerr
-					}
-				case .Null:
-					p = put_null(p)
-				case .True:
-					p = put_bool(p, true)
-				case .False:
-					p = put_bool(p, false)
-				case .Number:
-					nbuf: [write.NUMBER_ROOM]u8 = ---
-					ntext, nok := write.number_text(t, st.node, &nbuf)
-					if !nok {
-						return buf, p, limit, t.err if t.err != nil else write.Error(write.Refused{st.node, .No_Spelling})
-					}
-					rok: bool
-					buf, p, limit, rok = put_raw_number(w, buf, p, limit, ntext, slop)
-					if !rok {
-						return buf, p, limit, dump_no_spelling()
-					}
-				case .Bytes:
-					btext, bok := write.bytes_base64(t, st.node)
-					if !bok {
-						return buf, p, limit, t.err if t.err != nil else write.Error(write.Refused{st.node, .No_Spelling})
-					}
-					sok: bool
-					buf, p, limit, sok = dump_put_str(w, buf, p, limit, btext, slop, put_string_inline, put_string_sync)
-					if !sok {
-						return buf, p, limit, dump_no_spelling()
-					}
-				case .String, .Plain:
-					stext, sok0 := write.text_of(t, st.node)
-					if !sok0 {
-						return buf, p, limit, t.err if t.err != nil else write.Error(write.Refused{st.node, .No_Spelling})
-					}
-					sok: bool
-					buf, p, limit, sok = dump_put_str(w, buf, p, limit, stext, slop, put_string_inline, put_string_sync)
-					if !sok {
-						return buf, p, limit, dump_no_spelling()
-					}
-				case .End:
-				}
-			}
-			if t.err != nil {
-				return buf, p, limit, t.err
-			}
-			return buf, p, limit, nil
-		}
-
-		buf, p, limit := buf0, p0, limit0
-		levels, lerr := make([dynamic]Val_Level, 0, 8, va_alloc)
-		if lerr != nil {
-			return buf, p, limit, lerr
-		}
-		stack, sterr := make([dynamic]RV_Frame, 0, 16, va_alloc)
-		if sterr != nil {
-			return buf, p, limit, sterr
-		}
-		if _, aerr := append(&stack, RV_Frame{kind = .Val, val = root_val}); aerr != nil {
-			return buf, p, limit, aerr
-		}
-		nbuf: [128]u8 = ---
-		for len(stack) > 0 {
-			if has_err(w) {
-				return buf, p, limit, nil
-			}
-			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = grow(w, buf, p, slop, slop)
-				if has_err(w) {
-					return buf, p, limit, nil
-				}
-			}
-			f := pop(&stack)
-			switch f.kind {
-			case .Key:
-				lvl := &levels[len(levels) - 1]
+			case .String:
 				ok: bool
-				buf, p, limit, ok = put_member_key(w, buf, p, limit, &lvl.aux, base_depth + len(levels), f.key)
-				if !ok {
-					return buf, p, limit, dump_no_spelling()
-				}
-				continue
-			case .Close:
-				lvl := pop(&levels)
-				buf, p, limit = close_container(w, buf, p, limit, lvl.is_obj, lvl.aux, base_depth + len(levels))
-				continue
-			case .Val:
-			}
-			if len(levels) > 0 && !levels[len(levels) - 1].is_obj {
-				lvl := &levels[len(levels) - 1]
-				buf, p, limit, _ = put_sep(w, buf, p, limit, &lvl.aux, base_depth + len(levels))
-			}
-			switch x in f.val {
-			case rules.Null, nil:
-				p = put_null(p)
-			case bool:
-				p = put_bool(p, x)
-			case i64, u64, f64, rules.Number_Text:
-				if fv, is_f64 := x.(f64); is_f64 && ((transmute(u64)fv >> 52) & 0x7FF) == 0x7FF {
-					return buf, p, limit, dump_fail(frames, cur, false, {}, sink, allocator, .Non_Finite)
-				}
-				ntext, _, ok := rules.value_number_text(f.val, nbuf[:], va_alloc)
-				if !ok {
-					return buf, p, limit, dump_fail(frames, cur, false, {}, sink, allocator, .Non_Finite)
-				}
-				rok: bool
-				buf, p, limit, rok = put_raw_number(w, buf, p, limit, ntext, slop)
-				if !rok {
-					return buf, p, limit, dump_no_spelling()
-				}
-			case string:
-				sok: bool
-				buf, p, limit, sok = dump_put_str(w, buf, p, limit, x, slop, put_string_inline, put_string_sync)
-				if !sok {
-					return buf, p, limit, dump_no_spelling()
-				}
-			case []rules.Value:
-				if len(x) == 0 {
-					p, _ = open_container(p, false, true, 0)
-				} else {
-					init_aux: u32
-					p, init_aux = open_container(p, false, false, u64(len(x)))
-					if _, aerr := append(&levels, Val_Level{is_obj = false, aux = init_aux}); aerr != nil {
-						return buf, p, limit, aerr
-					}
-					if _, aerr := append(&stack, RV_Frame{kind = .Close}); aerr != nil {
-						return buf, p, limit, aerr
-					}
-					for i := len(x) - 1; i >= 0; i -= 1 {
-						if _, aerr := append(&stack, RV_Frame{kind = .Val, val = x[i]}); aerr != nil {
-							return buf, p, limit, aerr
-						}
-					}
-				}
-			case []rules.Member_Value:
-				if len(x) == 0 {
-					p, _ = open_container(p, true, true, 0)
-				} else {
-					init_aux: u32
-					p, init_aux = open_container(p, true, false, u64(len(x)))
-					if _, aerr := append(&levels, Val_Level{is_obj = true, aux = init_aux}); aerr != nil {
-						return buf, p, limit, aerr
-					}
-					if _, aerr := append(&stack, RV_Frame{kind = .Close}); aerr != nil {
-						return buf, p, limit, aerr
-					}
-					for i := len(x) - 1; i >= 0; i -= 1 {
-						if _, aerr := append(&stack, RV_Frame{kind = .Val, val = x[i].value}, RV_Frame{kind = .Key, key = x[i].key}); aerr != nil {
-							return buf, p, limit, aerr
-						}
-					}
-				}
-			case rules.Node_Ref:
-				if x.doc == nil || int(x.node) >= len(x.doc.nodes) {
-					p = put_null(p)
-				} else {
-					t: write.Tree
-					tframes: write.Tree_Frames = ---
-					if terr := write.tree_start(&t, x.doc, {node = x.node}, {}, va_alloc, tframes[:]); terr != nil {
-						if aerr, is_oom := terr.(runtime.Allocator_Error); is_oom {
-							return buf, p, limit, aerr
-						}
-						return buf, p, limit, terr
-					}
-					defer write.tree_end(&t)
-					nerr: Error
-					if write.tree_tables(&t) {
-						buf, p, limit, nerr = walk_node_ref(&t, true, base_depth, &levels, w, buf, p, limit, slop)
-					} else {
-						buf, p, limit, nerr = walk_node_ref(&t, false, base_depth, &levels, w, buf, p, limit, slop)
-					}
-					if nerr != nil {
-						if werr, is_werr := nerr.(write.Error); is_werr {
-							if aerr, is_oom := werr.(runtime.Allocator_Error); is_oom {
-								return buf, p, limit, aerr
-							}
-						}
-						return buf, p, limit, nerr
-					}
-				}
+				ad.buf, ad.p, ad.lim, ok = dump_put_str(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop, put_string_inline, put_string_sync)
+				return nil if ok else write.Refused{0, .No_Spelling}
+			case .Number:
+				ok: bool
+				ad.buf, ad.p, ad.lim, ok = put_raw_number(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop)
+				return nil if ok else write.Refused{0, .No_Spelling}
+			case .True:
+				ad.p = put_bool(ad.p, true)
+			case .False:
+				ad.p = put_bool(ad.p, false)
+			case .Null:
+				ad.p = put_null(ad.p)
+			case .Key, .Close:
 			}
 		}
-		return buf, p, limit, nil
+		return nil
 	}
+
+	ad := Tok_Adapter{
+		w          = w,
+		buf        = buf0,
+		p          = p0,
+		lim        = limit0,
+		base_depth = base_depth,
+		slop       = slop,
+	}
+	ad.levels.allocator = va_alloc
+
+	if eerr := emit_rules_value_tokens_counted(&ad, take_tok, root_val, va_alloc, NEEDS_COUNT); eerr != nil {
+		if me, is_me := eerr.(Model_Error); is_me && me.kind == .Non_Finite {
+			return ad.buf, ad.p, ad.lim, dump_fail(frames, cur, false, {}, sink, allocator, .Non_Finite)
+		}
+		if werr, is_werr := eerr.(write.Error); is_werr {
+			if aerr, is_oom := werr.(runtime.Allocator_Error); is_oom {
+				return ad.buf, ad.p, ad.lim, aerr
+			}
+		}
+		return ad.buf, ad.p, ad.lim, eerr
+	}
+	return ad.buf, ad.p, ad.lim, nil
 }

@@ -1,17 +1,10 @@
 package wasm_cbor_probe
 
-import "base:runtime"
-import "core:mem"
 import "stury:cbor"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/model"
-
-@(private = "file")
-heap_buf: [2 * 1024 * 1024]u8
-
-@(private = "file")
-temp_buf: [512 * 1024]u8
+import wu "stury:test/wasmutil"
 
 @(private = "file")
 TOLERANT :: cbor.Options{
@@ -31,79 +24,17 @@ Sample :: struct {
 // `.Length_First`, and tolerant mode. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	context = runtime.default_context()
-	heap_arena: mem.Arena
-	temp_arena: mem.Arena
-	mem.arena_init(&heap_arena, heap_buf[:])
-	mem.arena_init(&temp_arena, temp_buf[:])
-	context.allocator = mem.arena_allocator(&heap_arena)
-	context.temp_allocator = mem.arena_allocator(&temp_arena)
-
-	if rc := check_validate(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_build(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_find(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_scan(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_unmarshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_write(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_marshal(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_edit(); rc != 0 {
-		return rc
-	}
-	mem.arena_free_all(&heap_arena)
-	mem.arena_free_all(&temp_arena)
-
-	if rc := check_model(); rc != 0 {
-		return rc
-	}
-	return 0
-}
-
-@(private = "file")
-bytes_eq :: proc "contextless" (a, b: []u8) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i in 0 ..< len(a) {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return wu.run_checks(
+		check_validate,
+		check_build,
+		check_find,
+		check_scan,
+		check_unmarshal,
+		check_write,
+		check_marshal,
+		check_edit,
+		check_model,
+	)
 }
 
 @(private = "file")
@@ -177,14 +108,8 @@ check_build :: proc() -> i32 {
 	}
 	defer tape.destroy(&doc)
 
-	r := tape.Reader{doc = &doc}
-	n_idx, pres := tape.member(r, tape.ROOT, "n")
-	if pres != .Found {
+	if !wu.path_int_eq(&doc, 42, tape.Name("n")) {
 		return 22
-	}
-	num, nok := tape.node_number(&doc, n_idx)
-	if !nok || num.kind != .Int || num.bits != 42 {
-		return 23
 	}
 	if len(doc.facts) != 1 || doc.facts[0].kind != .Tag_Number {
 		return 24
@@ -208,12 +133,8 @@ check_find :: proc() -> i32 {
 	missing := [?]tape.Step{tape.Name("absent")}
 
 	a1, e1 := cbor.find(src[:], path[:], .Preferred)
-	if e1 != nil || a1.outcome != .Found {
+	if e1 != nil || !wu.span_int_eq(cbor.as(.Preferred), src[:], a1, 20) {
 		return 30
-	}
-	num, nok := tape.node_number(cbor.as(.Preferred), src[:], tape.answer_node(a1))
-	if !nok || num.kind != .Int || num.bits != 20 {
-		return 31
 	}
 	am, em := cbor.find(src[:], missing[:], .Preferred)
 	if em != nil || am.outcome != .Missing {
@@ -224,9 +145,7 @@ check_find :: proc() -> i32 {
 
 @(private = "file")
 check_scan :: proc() -> i32 {
-	path := [?]tape.Step{tape.Name("vals"), tape.Index(2)}
-	paths := [1][]tape.Step{path[:]}
-	demand, derr := tape.demand_of(paths[:])
+	demand, derr := wu.demand_for(tape.Name("vals"), tape.Index(2))
 	if derr != nil {
 		return 40
 	}
@@ -243,13 +162,8 @@ check_scan :: proc() -> i32 {
 		return 41
 	}
 	defer tape.destroy(&doc)
-	ni, pres, _ := tape.answer(tape.Reader{doc = &doc}, 0, 0)
-	if pres != .Found {
+	if !wu.answer_int_eq(&doc, 0, 0, 30) {
 		return 42
-	}
-	num, nok := tape.node_number(&doc, ni)
-	if !nok || num.kind != .Int || num.bits != 30 {
-		return 43
 	}
 	return 0
 }
@@ -286,7 +200,7 @@ check_write :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	out_c, _, werr := cbor.write(&doc, .Cbor)
-	if werr != nil || !bytes_eq(out_c, src[:]) {
+	if werr != nil || !wu.eq(out_c, src[:]) {
 		return 61
 	}
 	out_d, _, derr := cbor.write(&doc, .Deterministic)
@@ -294,7 +208,7 @@ check_write :: proc() -> i32 {
 		return 62
 	}
 	want_det := [?]u8{0xA2, 0x61, 'a', 0x82, 0xF5, 0x62, 'h', 'i', 0x62, 'b', 'b', 0x01}
-	if !bytes_eq(out_d, want_det[:]) {
+	if !wu.eq(out_d, want_det[:]) {
 		return 63
 	}
 	return 0
@@ -355,16 +269,11 @@ check_edit :: proc() -> i32 {
 	defer edit.destroy_commit_result(&res)
 
 	want := [?]u8{0xA2, 0x61, 'a', 0x14, 0x62, 'b', 'b', 0x01}
-	if !bytes_eq(res.bytes, want[:]) {
+	if !wu.eq(res.bytes, want[:]) {
 		return 94
 	}
-	an, apres := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "a")
-	if apres != .Found {
+	if !wu.path_int_eq(&spliced, 20, tape.Name("a")) {
 		return 95
-	}
-	anum, anok := tape.node_number(&spliced, an)
-	if !anok || anum.kind != .Int || anum.bits != 20 {
-		return 96
 	}
 	return 0
 }

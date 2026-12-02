@@ -156,7 +156,7 @@ deep_schema :: proc(t: ^testing.T, b: ^strings.Builder) -> tape.Document {
 
 @(private = "file")
 run_deep_write :: proc(doc: ^tape.Document) -> bool {
-	converted, werr := schema.convert_to_2020_12(doc)
+	converted, werr := convert_to_2020_12(doc)
 	if werr.kind != .None {
 		schema.error_destroy(&werr)
 		return false

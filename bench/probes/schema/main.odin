@@ -261,9 +261,16 @@ bench_write :: proc(c: ^Case) -> u64 {
 	return n
 }
 
+convert_to_2020_12 :: proc(doc: ^tape.Document) -> (tape.Document, schema.Error) {
+	comp, cerr := schema.compile_document(doc)
+	if cerr.kind != .None { return {}, cerr }
+	defer schema.destroy(comp)
+	return schema.write_schema(comp.description)
+}
+
 bench_convert :: proc(c: ^Case) -> u64 {
 	defer free_all(context.temp_allocator)
-	doc, err := schema.convert_to_2020_12(&c.lane.doc)
+	doc, err := convert_to_2020_12(&c.lane.doc)
 	n := u64(len(doc.nodes)) + u64(err.kind)
 	tape.destroy_document(&doc)
 	return n
@@ -346,7 +353,7 @@ main :: proc() {
 		} else {
 			skip("write", l, err.kind, err.keyword)
 		}
-		if cv, err := schema.convert_to_2020_12(&l.doc); err.kind == .None && len(cv.nodes) > 0 {
+		if cv, err := convert_to_2020_12(&l.doc); err.kind == .None && len(cv.nodes) > 0 {
 			tape.destroy_document(&cv)
 			add("convert", l, l.bytes, "ok", bench_convert)
 		} else {

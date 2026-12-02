@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:io"
 import "core:strings"
 import "stury:engine"
+import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -73,7 +74,7 @@ value_emit_tokens :: proc(
 			if take(sink, .String, query.text_of(b64)) != nil { return false }
 		case .Number:
 			clear(num_buf)
-			if query.write_json(h, num_buf, v, {double = jq_double}) != .Ok || take(sink, .Number, string(num_buf[:])) != nil {
+			if query.write_json(h, num_buf, v, {double = jq.jq_double}) != .Ok || take(sink, .Number, string(num_buf[:])) != nil {
 				return false
 			}
 		case .Array, .Object:
@@ -179,25 +180,19 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> engine.Write_Error
 		return engine.Write_Refused{tape.Node_Index(rtw.tokens.seq.taken), .Malformed}
 	}
 	doc := engine.token_tape_document(&rtw.tokens) or_return
-	return write_doc_render_to(rtw.sink, &doc, rtw.kind, rtw.sort_keys, rtw.compact, rtw.no_header, tape.Node_Index(1) if rtw.count == 1 else tape.ROOT, rtw.allocator)
+	return write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = tape.Node_Index(1) if rtw.count == 1 else tape.ROOT, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header}, rtw.allocator)
 }
 
 @(private = "file")
 emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Write_Options, out: ^[dynamic]u8, sink_w: io.Writer, alloc: runtime.Allocator) -> (ok, refused: bool, msg: string) {
-	if sink_w.procedure != nil {
-		_, werr := engine.write_to(sink_w, doc, to, wopts, alloc)
-		if werr == nil { return true, false, "" }
+	saved := len(out) if sink_w.procedure == nil else 0
+	dst := sink_w if sink_w.procedure != nil else dyn_bytes_writer(out)
+	if _, werr := engine.write_to(dst, doc, to, wopts, alloc); werr != nil {
+		if sink_w.procedure == nil { resize(out, saved) }
 		if _, is_r := werr.(engine.Write_Refused); is_r { return false, true, "" }
 		return false, false, write_error_string(werr, alloc)
 	}
-	text, _, werr := engine.write(doc, to, wopts, alloc)
-	if werr == nil {
-		defer delete(text, alloc)
-		append(out, ..text)
-		return true, false, ""
-	}
-	if _, is_r := werr.(engine.Write_Refused); is_r { return false, true, "" }
-	return false, false, write_error_string(werr, alloc)
+	return true, false, ""
 }
 
 write_value_as_format :: proc(
@@ -253,34 +248,19 @@ write_value_as_format :: proc(
 	}
 
 	preserve_bytes := rkind == .None && engine.is_binary_spec(to)
-	doc, derr := engine.value_to_document(h, v, preserve_bytes = preserve_bytes, max_depth = max_depth, double_fmt = jq_double, allocator = alloc)
+	doc, derr := engine.value_to_document(h, v, preserve_bytes = preserve_bytes, max_depth = max_depth, double_fmt = jq.jq_double, allocator = alloc)
 	if derr != nil {
 		return false, write_error_string(derr, alloc)
 	}
 	defer tape.destroy_document(&doc)
+	dst := sink_w if sink_w.procedure != nil else dyn_bytes_writer(out)
+	werr: engine.Write_Error
 	if rkind != .None {
-		if sink_w.procedure != nil {
-			if werr := write_doc_render_to(sink_w, &doc, rkind, wopts.sort_keys, wopts.indent == 0, wopts.grow_header, tape.ROOT, alloc); werr != nil {
-				return false, write_error_string(werr, alloc)
-			}
-			return true, ""
-		}
-		text, werr := write_doc_render(&doc, rkind, wopts.sort_keys, wopts.indent == 0, wopts.grow_header, tape.ROOT, alloc)
-		if werr != nil { return false, write_error_string(werr, alloc) }
-		defer delete(text, alloc)
-		append(out, ..text)
-		return true, ""
+		werr = write_doc_render_to(dst, &doc, rkind, {sort_keys = wopts.sort_keys, compact = wopts.indent == 0, no_header = wopts.grow_header}, alloc)
+	} else {
+		_, werr = engine.write_to(dst, &doc, to, wopts, alloc)
 	}
-	if sink_w.procedure != nil {
-		if _, werr := engine.write_to(sink_w, &doc, to, wopts, alloc); werr != nil {
-			return false, write_error_string(werr, alloc)
-		}
-		return true, ""
-	}
-	text, _, werr := engine.write(&doc, to, wopts, alloc)
 	if werr != nil { return false, write_error_string(werr, alloc) }
-	defer delete(text, alloc)
-	append(out, ..text)
 	return true, ""
 }
 

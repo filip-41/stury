@@ -71,33 +71,46 @@ append_spaces :: #force_inline proc(out: ^[dynamic]u8, n: int) -> runtime.Alloca
 	return nil
 }
 
-// Directly serializes a strict canonical JSON document (`Compact` or `Pretty2`) into `buf`
-// without `query.Heap` conversion. Returns false (restoring `len(buf)`) on partial/dup/OOM edge cases.
-@(private)
-append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_Json_Mode, append_nl: bool) -> bool #no_bounds_check {
-	if mode == .None || len(doc.nodes) == 0 {
-		return false
+@(private = "file")
+is_canonical_json_str :: #force_inline proc "contextless" (raw: []u8, spelling: u16) -> bool {
+	if spelling & tape.SPELLING_DECODE != 0 {
+		return !has_noncanonical_json_bytes(raw)
 	}
+	return kernel.index_byte(raw, 0x7f) < 0
+}
+
+@(private = "file")
+append_fast_json_impl :: #force_inline proc(
+	buf: ^[dynamic]u8,
+	doc: ^tape.Document,
+	start_idx, end_idx: int,
+	mode: Fast_Json_Mode,
+	append_nl: bool,
+	index: ^tape.Doc_Index,
+	alloc: runtime.Allocator,
+	$PRECHECKED: bool,
+) -> bool #no_bounds_check {
 	saved := len(buf)
-	est := int(doc.root_close - doc.nodes[0].lo) + (len(doc.nodes) * 4 if mode == .Pretty2 else 8)
-	if aerr := reserve(buf, saved + max(est, 16)); aerr != nil {
-		resize(buf, saved)
-		return false
-	}
 	frames: [64]Fast_Json_Frame = ---
 	depth := 0
-	obj_keys: [64]tape.Node = ---
-	key_count := 0
+	when PRECHECKED {
+		_ = index
+		_ = alloc
+		obj_keys: [64]tape.Node = ---
+		key_count := 0
+	} else {
+		reader := tape.Reader{doc = doc, index = index}
+	}
 
 	nodes := doc.nodes
 	src := doc.src
 	pretty := mode == .Pretty2
-	for idx := 0; idx < len(nodes); idx += 1 {
+	for idx := start_idx; idx < end_idx; idx += 1 {
 		for depth > 0 && idx >= frames[depth - 1].end_idx {
 			depth -= 1
 			f := &frames[depth]
-			if f.is_obj {
-				key_count = f.key_start
+			when PRECHECKED {
+				if f.is_obj { key_count = f.key_start }
 			}
 			if pretty {
 				if _, aerr := append(buf, '\n'); aerr != nil { resize(buf, saved); return false }
@@ -123,42 +136,39 @@ append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Docu
 
 		t := nodes[idx]
 		if t.role == .Key {
-			if depth <= 0 || !frames[depth - 1].is_obj {
-				resize(buf, saved)
-				return false
-			}
+			if depth <= 0 || !frames[depth - 1].is_obj { resize(buf, saved); return false }
 			top := &frames[depth - 1]
-			if intrinsics.expect(key_count >= len(obj_keys), false) {
-				resize(buf, saved)
-				return false
-			}
-			h := u32(t.n) * 0x9e3779b1
-			if t.n > 0 {
-				h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
-			}
-			bit := u64(1) << (h & 63)
-			if intrinsics.expect(top.key_bloom & bit != 0, false) {
-				kraw := src[t.lo:][:t.n]
-				for k in obj_keys[top.key_start:key_count] {
-					if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
-						resize(buf, saved)
-						return false
+			when PRECHECKED {
+				if intrinsics.expect(key_count >= len(obj_keys), false) { resize(buf, saved); return false }
+				h := u32(t.n) * 0x9e3779b1
+				if t.n > 0 {
+					h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
+				}
+				bit := u64(1) << (h & 63)
+				if intrinsics.expect(top.key_bloom & bit != 0, false) {
+					kraw := src[t.lo:][:t.n]
+					for k in obj_keys[top.key_start:key_count] {
+						if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
+							resize(buf, saved)
+							return false
+						}
 					}
 				}
+				top.key_bloom |= bit
+				obj_keys[key_count] = t
+				key_count += 1
+				raw := src[t.lo:][:t.n]
+			} else {
+				raw := src[t.lo:][:t.n]
+				if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
 			}
-			top.key_bloom |= bit
-			obj_keys[key_count] = t
-			key_count += 1
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
+			if _, aerr := append(buf, ..raw); aerr != nil { resize(buf, saved); return false }
 			if _, aerr := append(buf, "\": " if pretty else "\":"); aerr != nil { resize(buf, saved); return false }
 			top.expect_val = true
 			continue
 		}
-		if t.role != .Value {
-			resize(buf, saved)
-			return false
-		}
+		if t.role != .Value { resize(buf, saved); return false }
 		#partial switch t.kind {
 		case .Null:
 			if _, aerr := append(buf, "null"); aerr != nil { resize(buf, saved); return false }
@@ -167,26 +177,35 @@ append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Docu
 		case .True:
 			if _, aerr := append(buf, "true"); aerr != nil { resize(buf, saved); return false }
 		case .Number:
+			when !PRECHECKED {
+				if t.spelling & (tape.SPELLING_DECODE | tape.NUMBER_KIND) != 0 { resize(buf, saved); return false }
+			}
 			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
 		case .String:
+			raw := src[t.lo:][:t.n]
+			when !PRECHECKED {
+				if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
+			}
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
-			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
+			if _, aerr := append(buf, ..raw); aerr != nil { resize(buf, saved); return false }
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
 		case .Array, .Object:
-			if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-				resize(buf, saved)
-				return false
-			}
+			if t.spelling & tape.CONTAINER_PARTIAL != 0 { resize(buf, saved); return false }
 			is_obj := t.kind == .Object
 			if t.n <= 1 {
 				if _, aerr := append(buf, "{}" if is_obj else "[]"); aerr != nil { resize(buf, saved); return false }
 			} else {
-				if depth >= len(frames) {
-					resize(buf, saved)
-					return false
+				when !PRECHECKED {
+					if is_obj && (t.spelling & tape.MAX_CHILDREN) != 1 {
+						c, p, cerr := tape.children(reader, tape.Node_Index(idx), alloc)
+						unique := cerr == nil && p == .Found && c.once && c.keys_n == 0
+						tape.destroy_children(&c)
+						if !unique { resize(buf, saved); return false }
+					}
 				}
+				if depth >= len(frames) { resize(buf, saved); return false }
 				if _, aerr := append(buf, '{' if is_obj else '['); aerr != nil { resize(buf, saved); return false }
-				frames[depth] = {end_idx = idx + int(t.n), key_start = key_count, is_obj = is_obj}
+				frames[depth] = {end_idx = idx + int(t.n), key_start = key_count when PRECHECKED else 0, is_obj = is_obj}
 				depth += 1
 			}
 		case:
@@ -207,6 +226,47 @@ append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Docu
 		if _, aerr := append(buf, '\n'); aerr != nil { resize(buf, saved); return false }
 	}
 	return true
+}
+
+// Directly serializes a strict canonical JSON document (`Compact` or `Pretty2`) into `buf`
+// without `query.Heap` conversion. Returns false (restoring `len(buf)`) on partial/dup/OOM edge cases.
+@(private)
+append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, mode: Fast_Json_Mode, append_nl: bool) -> bool #no_bounds_check {
+	if mode == .None || len(doc.nodes) == 0 {
+		return false
+	}
+	est := int(doc.root_close - doc.nodes[0].lo) + (len(doc.nodes) * 4 if mode == .Pretty2 else 8)
+	if reserve(buf, len(buf) + max(est, 16)) != nil {
+		return false
+	}
+	return append_fast_json_impl(buf, doc, 0, len(doc.nodes), mode, append_nl, nil, {}, true)
+}
+
+// Single-pass strict JSON serializer for a document subtree (`Compact` or `Pretty2`) without
+// `query.Heap` conversion. Checks non-canonical escapes (`\/`, `\uXXXX`, DEL) per string/key node
+// and falls back when any object contains duplicate keys; restores `buf` and returns false on fallback.
+append_fast_json_node :: #force_no_inline proc(
+	buf: ^[dynamic]u8,
+	doc: ^tape.Document,
+	root_idx: int,
+	mode: Fast_Json_Mode,
+	append_nl := false,
+	index: ^tape.Doc_Index = nil,
+	alloc := context.allocator,
+) -> bool #no_bounds_check {
+	if mode == .None || doc == nil || doc.format == nil || doc.format.id != tape.FORMAT_ID_JSON || doc.partial != nil ||
+	   doc.flags & {.Tolerated, .Held, .Stopped, .Cut} != {} || root_idx < 0 || root_idx >= len(doc.nodes) {
+		return false
+	}
+	root := doc.nodes[root_idx]
+	if root.role != .Value {
+		return false
+	}
+	end_idx := root_idx + (int(root.n) if root.kind == .Array || root.kind == .Object else 1)
+	if end_idx > len(doc.nodes) || end_idx <= root_idx {
+		return false
+	}
+	return append_fast_json_impl(buf, doc, root_idx, end_idx, mode, append_nl, index, alloc, false)
 }
 
 @(private)
@@ -358,6 +418,7 @@ exec_records :: proc(
 	src: []u8,
 	opts: ^Exec_Options,
 	parallel: bool,
+	start_pos: u64 = 0,
 ) -> Exec_Result {
 	tf, framed := to_tape_framing(dec.framing)
 	if !framed {
@@ -388,25 +449,39 @@ exec_records :: proc(
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
-	if can_eval_par && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+	res: Exec_Result
+	cur_start := start_pos
+	if cur_start == 0 && can_eval_par && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
 		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
 			if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
 				return cres
 			}
 		} else if dec.entry.family == .Dsv && tf == .Lines {
-			if cres, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
-				return cres
+			if cres, tail_pos, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
+				if tail_pos == 0 {
+					return cres
+				}
+				res = cres
+				cur_start = tail_pos
 			}
 		}
+	}
+	if cur_start > 0 {
+		ro.runner = nil
+		can_eval_par = false
 	}
 
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
 	if !open_ok {
-		return open_err_res
+		merge_result(&res, open_err_res)
+		return res
 	}
 	defer tape.destroy_records(recs)
 
 	dsv_header_end := dsv_header_end_of(dec, ro, recs)
+	if cur_start > recs.pos {
+		recs.pos, recs.at = cur_start, .Open
+	}
 	dsv_row_buf: [dynamic]u8
 	dsv_row_buf.allocator = opts.allocator
 	defer delete(dsv_row_buf)
@@ -416,7 +491,6 @@ exec_records :: proc(
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
-	res: Exec_Result
 	for {
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if n == 0 {

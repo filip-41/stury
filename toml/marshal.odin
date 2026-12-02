@@ -64,11 +64,6 @@ TOML_MAX_DIRECT_DEPTH :: 24
 #assert(TOML_FAST_HDR_MAX + 16 <= TOML_SLOP)
 #assert(TOML_MAX_DIRECT_DEPTH * 2 + 4 < 64)
 
-@(private = "file")
-TRUE_TEXT :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
-@(private = "file")
-FALSE_TEXT :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
-
 // Pre-encodes a bare struct member key (`<= TOML_FAST_KEY_MAX` B) as `\n<name> = ` into `Plan.strings`.
 // Non-bare or long keys return 0 and go through `put_member_key`.
 @(private)
@@ -158,18 +153,16 @@ Toml_Prep :: struct {
 	hdr_slice:    []u8,
 	hdr_len:      int,
 	hdr_dyn:      [dynamic]u8,
-	// Scratch used only during `prep_init` to correlate `plan_for_each_struct` with `Type_Info_Struct`.
-	trace_list:   [dynamic]u32,          // index into `uniq_structs` for each `.Struct` record in `plan.records` order
-	uniq_structs: [dynamic]Trace_Struct, // unique struct types in `T`
-	trace_cursor: int,
+	// Unique struct types gathered directly from `typed.plan_for_each_struct`.
+	uniq_structs: [dynamic]Trace_Struct,
+	root_u:       u32,
 	allocator:    runtime.Allocator,
 }
 
 @(private = "file")
 Fast_Toml :: struct {
-	out:          write.Out,
+	using fast:   write.Fast_Out,
 	prep:         ^Toml_Prep,
-	oom_scratch:  [^]u8,
 	nodes:        [^]Toml_Node,
 	secs:         [^]Toml_Sec,
 	hdr_base:     [^]u8,
@@ -233,91 +226,6 @@ marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocato
 		return werr
 	}
 	return write.typed_error(err)
-}
-
-// Checks whether a tag string skips the field (`"-"`) or carries `omitempty`/`omitunset` or any invalid flag.
-@(private = "file")
-inspect_field_tag :: proc "contextless" (tag: string) -> (skip, has_omit, valid: bool) {
-	val, found := tag_lookup_value(tag, TAG)
-	if !found {
-		val, found = tag_lookup_value(tag, "stury")
-	}
-	if !found {
-		return false, false, true
-	}
-	if val == "-" {
-		return true, false, true
-	}
-	// Walk past name (respecting backslash escapes) to inspect comma-separated flags.
-	i := 0
-	for i < len(val) {
-		if val[i] == '\\' && i + 1 < len(val) {
-			i += 2
-			continue
-		}
-		if val[i] == ',' {
-			i += 1
-			break
-		}
-		i += 1
-	}
-	for i < len(val) {
-		start := i
-		for i < len(val) && val[i] != ',' {
-			i += 1
-		}
-		flag := val[start:i]
-		switch flag {
-		case "omitempty", "omitunset":
-			has_omit = true
-		case "required":
-		case:
-			return false, false, false
-		}
-		if i < len(val) && val[i] == ',' {
-			i += 1
-		}
-	}
-	return false, has_omit, true
-}
-
-// Extracts the quoted value for `key` from an Odin struct tag string (matching `reflect.struct_tag_lookup`).
-@(private = "file")
-tag_lookup_value :: proc "contextless" (tag, key: string) -> (value: string, ok: bool) #no_bounds_check {
-	i := 0
-	for i < len(tag) {
-		for i < len(tag) && tag[i] == ' ' {
-			i += 1
-		}
-		if i >= len(tag) {
-			break
-		}
-		name_lo := i
-		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
-			i += 1
-		}
-		if i == name_lo || i + 1 >= len(tag) || tag[i] != ':' || tag[i + 1] != '"' {
-			break
-		}
-		name := tag[name_lo:i]
-		i += 2
-		val_lo := i
-		for i < len(tag) && tag[i] != '"' {
-			if tag[i] == '\\' && i + 1 < len(tag) {
-				i += 2
-				continue
-			}
-			i += 1
-		}
-		if i >= len(tag) {
-			break
-		}
-		if name == key {
-			return tag[val_lo:i], true
-		}
-		i += 1
-	}
-	return "", false
 }
 
 // Whether `ti` is a scalar type supported directly by `marshal_direct` in TOML.
@@ -494,14 +402,14 @@ check_direct_struct :: proc(ti: ^runtime.Type_Info, val_ptr: rawptr, in_aot: boo
 		if st.names[i] == "_" {
 			continue
 		}
-		skip, omit, tag_ok := inspect_field_tag(st.tags[i])
+		tag_info, tag_ok := typed.tag_parse(st.tags[i], TAG)
 		if !tag_ok {
 			return false
 		}
-		if skip {
+		if tag_info.skip {
 			continue
 		}
-		if omit {
+		if tag_info.omit_empty || tag_info.omit_unset {
 			has_omit = true
 		}
 		field_ptr := rawptr(uintptr(val_ptr) + st.offsets[i]) if val_ptr != nil else nil
@@ -667,9 +575,9 @@ toml_marshal_mode :: #force_no_inline proc(
 
 	refusal, err := typed.marshal_direct(
 		value, T, TAG, plan, ft,
-		TOML_SLOP, ORDER, false, true, true,
+		TOML_SLOP, ORDER, false, true, true, false,
 		toml_buf_state, toml_sync_cursor, toml_grow, toml_has_err,
-		toml_put_null, toml_put_bool, toml_put_i64, toml_put_f64, toml_put_rare,
+		toml_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_f64, toml_put_rare,
 		toml_put_string_inline, toml_put_string_sync,
 		toml_open_container, close_container, put_sep, noop_lead, noop_after,
 		put_fast_key, put_member_key,
@@ -757,7 +665,7 @@ toml_put_long_hdr :: #force_no_inline proc(ft: ^Fast_Toml, buf, p: [^]u8, src: [
 	}
 	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	write.put(&ft.out, src[:size])
-	nbuf, np, nlimit, _ := toml_resync_room(ft, TOML_SLOP)
+	nbuf, np, nlimit, _ := write.fast_resync_room(&ft.fast, TOML_SLOP)
 	return nbuf, np, nlimit, true
 }
 
@@ -780,7 +688,7 @@ toml_put_slow_inline_key :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, limit:
 		ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 		write.put(&ft.out, transmute([]u8)name)
 		write.put(&ft.out, transmute([]u8)string(" = "))
-		return toml_resync_room(ft, TOML_SLOP)
+		return write.fast_resync_room(&ft.fast, TOML_SLOP)
 	}
 	if wrote := toml_put_string_inline(p, name); wrote > 0 {
 		p = p[wrote:]
@@ -817,30 +725,6 @@ toml_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool,
 @(private = "file")
 toml_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
 	return p
-}
-
-// Invariant: caller guarantees >= 8 writable bytes at `p`.
-@(private = "file")
-toml_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	if b {
-		intrinsics.unaligned_store((^u32le)(p), TRUE_TEXT)
-		return p[4:]
-	}
-	intrinsics.unaligned_store((^u64le)(p), FALSE_TEXT)
-	return p[5:]
-}
-
-// Invariant: caller guarantees >= 24 writable bytes at `p`.
-@(private = "file")
-toml_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_i64(p, v):]
-}
-
-// Invariant: caller guarantees >= 32 writable bytes at `p`.
-@(private = "file")
-toml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-	n, ok := spell.put_f64(p, f)
-	return p[n:], ok
 }
 
 // Invariant: caller guarantees >= 64 writable bytes at `p`.
@@ -1006,253 +890,35 @@ toml_put_string_sync :: #force_no_inline proc(ft: ^Fast_Toml, buf, p, _limit: [^
 	}
 	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
-		return toml_resync_fail(ft)
+		return write.fast_resync_fail(&ft.fast)
 	}
 	_ = spell_basic_out(&ft.out, nil, s, false, ft.ascii, true)
-	return toml_resync_room(ft, slop)
+	return write.fast_resync_room(&ft.fast, slop)
 }
 
 @(private = "file")
 toml_buf_state :: #force_inline proc "contextless" (ft: ^Fast_Toml, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	out := &ft.out
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
+	return write.fast_buf_state(&ft.fast, slop)
 }
 
 @(private = "file")
 toml_sync_cursor :: #force_inline proc "contextless" (ft: ^Fast_Toml, buf, p: [^]u8) {
-	if ft.out.err == nil {
-		ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	}
+	write.fast_sync_cursor(&ft.fast, buf, p)
 }
 
-@(private = "file", cold)
-toml_grow :: #force_no_inline proc(ft: ^Fast_Toml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	if intrinsics.expect(ft.out.err != nil, false) {
-		s := ft.oom_scratch
-		return s, s, s
-	}
-	ft.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&ft.out, need)
-	out := &ft.out
-	if intrinsics.expect(q == nil, false) {
-		s := ft.oom_scratch
-		return s, s, s
-	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
+@(private = "file")
+toml_grow :: #force_inline proc(ft: ^Fast_Toml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return write.fast_grow(&ft.fast, buf, p, need, slop)
 }
 
 @(private = "file")
 toml_has_err :: #force_inline proc "contextless" (ft: ^Fast_Toml) -> bool {
-	return ft.out.err != nil
-}
-
-@(private = "file", require_results)
-toml_resync_fail :: #force_inline proc "contextless" (ft: ^Fast_Toml) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &ft.out
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := ft.oom_scratch
-		return sc, sc, sc, false
-	}
-	return out.buf, out.buf[out.cursor:], out.buf, false
-}
-
-@(private = "file", require_results)
-toml_resync_room :: #force_inline proc(ft: ^Fast_Toml, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &ft.out
-	if out.size - out.cursor < slop {
-		if out.err == nil {
-			_ = write.room(out, slop)
-		}
-		if intrinsics.expect(out.buf == nil || out.err != nil, false) {
-			sc := ft.oom_scratch
-			return sc, sc, sc, true
-		}
-	}
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := ft.oom_scratch
-		return sc, sc, sc, true
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+	return write.fast_has_err(&ft.fast)
 }
 
 // ---------------------------------------------------------------------------
 // Struct Prep: inline-before-section ordering + path-specific header table
 // ---------------------------------------------------------------------------
-
-@(private = "file", require_results)
-toml_inline_grow :: proc(inline_buf: []$T, dyn: ^[dynamic]T, cur_len, need: int) -> ([]T, runtime.Allocator_Error) #no_bounds_check {
-	using_dyn := cap(dyn^) > 0
-	if !using_dyn && need <= len(inline_buf) {
-		return inline_buf, nil
-	}
-	if dyn.allocator.procedure == nil {
-		return nil, .Out_Of_Memory
-	}
-	if !using_dyn {
-		target := max(need * 2, len(inline_buf) * 2)
-		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
-			return nil, err if err != nil else .Out_Of_Memory
-		}
-		if cur_len > 0 {
-			intrinsics.mem_copy_non_overlapping(raw_data(dyn^), raw_data(inline_buf), cur_len * size_of(T))
-		}
-	} else if len(dyn^) < need {
-		target := max(need * 2, len(dyn^) * 2)
-		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
-			return nil, err if err != nil else .Out_Of_Memory
-		}
-	}
-	return dyn[:], nil
-}
-
-// Replays `typed.plan_make`'s exact block allocation order on `ti` so `prep.trace_list` aligns 1:1 with
-// `typed.plan_for_each_struct`.
-@(private = "file", require_results)
-trace_plan_structs :: proc(prep: ^Toml_Prep, root_ti: ^runtime.Type_Info, alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	Block_Recs :: [dynamic]u32
-	blocks: [dynamic]Block_Recs
-	blocks.allocator = alloc
-	defer {
-		for b in blocks {
-			delete(b)
-		}
-		delete(blocks)
-	}
-	seen_lists: [dynamic]typeid
-	seen_lists.allocator = alloc
-	defer delete(seen_lists)
-
-	find_or_add_struct :: proc(prep: ^Toml_Prep, ti: ^runtime.Type_Info) -> (idx: u32, is_new: bool, err: runtime.Allocator_Error) {
-		for &u, i in prep.uniq_structs {
-			if u.ti.id == ti.id {
-				return u32(i), false, nil
-			}
-		}
-		st, _ := as_direct_struct(ti)
-		idx = u32(len(prep.uniq_structs))
-		append(&prep.uniq_structs, Trace_Struct{ti = ti, st_info = st, struct_id = max(u32)}) or_return
-		return idx, true, nil
-	}
-
-	trace_struct :: proc(
-		prep: ^Toml_Prep,
-		ti: ^runtime.Type_Info,
-		blocks: ^[dynamic][dynamic]u32,
-		seen_lists: ^[dynamic]typeid,
-		alloc: runtime.Allocator,
-	) -> runtime.Allocator_Error {
-		st, _ := as_direct_struct(ti)
-		my_block := len(blocks^)
-		blk: [dynamic]u32
-		blk.allocator = alloc
-		append(blocks, blk) or_return
-
-		// Pass 1: record direct sub-struct fields in this block (matches `fill_struct` setting `records[r].kind = .Struct` in parent block).
-		for i in 0 ..< int(st.field_count) {
-			if st.names[i] == "_" {
-				continue
-			}
-			skip, _, _ := inspect_field_tag(st.tags[i])
-			if skip {
-				continue
-			}
-			if _, is_sub := as_direct_struct(st.types[i]); is_sub {
-				u_idx, _, err := find_or_add_struct(prep, st.types[i])
-				if err != nil {
-					return err
-				}
-				append(&blocks[my_block], u_idx) or_return
-			}
-		}
-		// Pass 2: recurse in field order to allocate child blocks in the exact order `plan.odin` allocates them.
-		for i in 0 ..< int(st.field_count) {
-			if st.names[i] == "_" {
-				continue
-			}
-			skip, _, _ := inspect_field_tag(st.tags[i])
-			if skip {
-				continue
-			}
-			fti := st.types[i]
-			if _, is_sub := as_direct_struct(fti); is_sub {
-				// Only allocate a block the first time this struct `typeid` is expanded.
-				already := false
-				for &u in prep.uniq_structs {
-					if u.ti.id == fti.id {
-						already = u.scount != 0 || u.sidx_lo != 0
-						if !already {
-							u.sidx_lo = 1 // mark expanded
-						}
-						break
-					}
-				}
-				if !already {
-					trace_struct(prep, fti, blocks, seen_lists, alloc) or_return
-				}
-				continue
-			}
-			// Check for list-of-struct (AoT): `fill_list` allocates a 1-record list block if `fti.id` is unseen.
-			elem_ti: ^runtime.Type_Info
-			base := runtime.type_info_base(fti)
-			#partial switch v in base.variant {
-			case ^runtime.Type_Info_Slice:            elem_ti = v.elem
-			case ^runtime.Type_Info_Dynamic_Array:    elem_ti = v.elem
-			case ^runtime.Type_Info_Array:            elem_ti = v.elem
-			case ^runtime.Type_Info_Enumerated_Array: elem_ti = v.elem
-			}
-			if elem_ti != nil {
-				if _, is_sub := as_direct_struct(elem_ti); is_sub {
-					list_seen := false
-					for lid in seen_lists^ {
-						if lid == fti.id {
-							list_seen = true
-							break
-						}
-					}
-					if !list_seen {
-						append(seen_lists, fti.id) or_return
-						u_idx, _, err := find_or_add_struct(prep, elem_ti)
-						if err != nil {
-							return err
-						}
-						lblk: [dynamic]u32
-						lblk.allocator = alloc
-						append(blocks, lblk) or_return
-						append(&blocks[len(blocks^) - 1], u_idx) or_return
-						already := prep.uniq_structs[u_idx].sidx_lo != 0
-						if !already {
-							prep.uniq_structs[u_idx].sidx_lo = 1
-							trace_struct(prep, elem_ti, blocks, seen_lists, alloc) or_return
-						}
-					}
-				}
-			}
-		}
-		return nil
-	}
-
-	root_idx, _, err := find_or_add_struct(prep, root_ti)
-	if err != nil {
-		return err
-	}
-	root_blk: [dynamic]u32
-	root_blk.allocator = alloc
-	append(&blocks, root_blk) or_return
-	append(&blocks[0], root_idx) or_return
-	prep.uniq_structs[root_idx].sidx_lo = 1
-	trace_struct(prep, root_ti, &blocks, &seen_lists, alloc) or_return
-
-	// Reset temporary `sidx_lo` expansion markers before `on_struct` fills real offsets.
-	for &u in prep.uniq_structs {
-		u.sidx_lo = 0
-	}
-	for b in blocks {
-		for u_idx in b {
-			append(&prep.trace_list, u_idx) or_return
-		}
-	}
-	return nil
-}
 
 // Returns the `Field_Class` of the `fi`-th non-skipped field in `st`.
 @(private = "file")
@@ -1262,8 +928,7 @@ struct_field_class :: proc "contextless" (st: ^runtime.Type_Info_Struct, target_
 		if st.names[i] == "_" {
 			continue
 		}
-		skip, _, _ := inspect_field_tag(st.tags[i])
-		if skip {
+		if tag_info, _ := typed.tag_parse(st.tags[i], TAG); tag_info.skip {
 			continue
 		}
 		if fi == target_fi {
@@ -1298,7 +963,6 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 	prep.nodes_dyn.allocator = allocator
 	prep.secs_dyn.allocator = allocator
 	prep.hdr_dyn.allocator = allocator
-	prep.trace_list.allocator = allocator
 	prep.uniq_structs.allocator = allocator
 
 	n_meta := typed.plan_meta_count(plan)
@@ -1322,9 +986,6 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 	prep.secs_slice = prep.inline_secs
 	prep.hdr_slice = prep.inline_hdr
 
-	if err := trace_plan_structs(prep, prep.root_ti, allocator); err != nil {
-		return nil, nil, err
-	}
 	if err := typed.plan_for_each_struct(plan, prep, toml_prep_struct); err != nil {
 		return nil, nil, err
 	}
@@ -1333,13 +994,13 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 	path_tmp: [dynamic]u8
 	path_tmp.allocator = allocator
 	defer delete(path_tmp)
-	if _, err := toml_build_node(prep, plan, 0, &path_tmp); err != nil {
+	if _, err := toml_build_node(prep, plan, prep.root_u, &path_tmp); err != nil {
 		return nil, nil, err
 	}
 	// Append 16-byte pad to `hdr_slice` so `typed.put_fast_bytes` can safely load 16 bytes from any header.
 	pad_end := prep.hdr_len + 16
 	perr: runtime.Allocator_Error
-	if prep.hdr_slice, perr = toml_inline_grow(prep.inline_hdr, &prep.hdr_dyn, prep.hdr_len, pad_end); perr != nil {
+	if prep.hdr_slice, perr = write.inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, prep.hdr_len, pad_end); perr != nil {
 		return nil, nil, perr
 	}
 	for i in prep.hdr_len ..< pad_end {
@@ -1355,20 +1016,15 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 }
 
 @(private = "file", require_results)
-toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int) -> runtime.Allocator_Error #no_bounds_check {
-	u_idx := prep.trace_list[prep.trace_cursor]
-	prep.trace_cursor += 1
+toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int, ti: ^runtime.Type_Info) -> runtime.Allocator_Error #no_bounds_check {
 	if prep.order_base[struct_id] != max(u32) {
 		return nil
 	}
-	u := &prep.uniq_structs[u_idx]
-	u.plan_st = st
-	u.struct_id = struct_id
-	u.scount = u32(scount)
+	st_info, _ := as_direct_struct(ti)
 
 	lo := prep.sidx_len
 	err: runtime.Allocator_Error
-	if prep.sidx_slice, err = toml_inline_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
+	if prep.sidx_slice, err = write.inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
 		return err
 	}
 	sub := prep.sidx_slice[lo:lo + scount]
@@ -1377,7 +1033,7 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	// Stable partition: inline fields first, section/AoT fields second.
 	inline_n := 0
 	for fi in 0 ..< scount {
-		cls, _ := struct_field_class(u.st_info, fi)
+		cls, _ := struct_field_class(st_info, fi)
 		if cls == .Inline {
 			sub[inline_n] = u32(fi)
 			inline_n += 1
@@ -1385,7 +1041,7 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 	}
 	sec_pos := inline_n
 	for fi in 0 ..< scount {
-		cls, _ := struct_field_class(u.st_info, fi)
+		cls, _ := struct_field_class(st_info, fi)
 		if cls != .Inline {
 			sub[sec_pos] = u32(fi)
 			sec_pos += 1
@@ -1412,8 +1068,18 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 		sort_group(plan, st, sub[:inline_n])
 		sort_group(plan, st, sub[inline_n:])
 	}
-	u.sidx_lo = u32(lo)
-	u.inline_cnt = u32(inline_n)
+	if ti.id == prep.root_ti.id {
+		prep.root_u = u32(len(prep.uniq_structs))
+	}
+	append(&prep.uniq_structs, Trace_Struct{
+		ti         = ti,
+		st_info    = st_info,
+		plan_st    = st,
+		struct_id  = struct_id,
+		sidx_lo    = u32(lo),
+		scount     = u32(scount),
+		inline_cnt = u32(inline_n),
+	}) or_return
 	prep.order_base[struct_id] = u32(lo)
 	return nil
 }
@@ -1436,13 +1102,13 @@ append_header_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool, bad_
 toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[dynamic]u8) -> (node_id: u32, err: runtime.Allocator_Error) #no_bounds_check {
 	u := prep.uniq_structs[u_idx]
 	node_id = u32(prep.nodes_len)
-	prep.nodes_slice = toml_inline_grow(prep.inline_nodes, &prep.nodes_dyn, prep.nodes_len, prep.nodes_len + 1) or_return
+	prep.nodes_slice = write.inline_buf_grow(prep.inline_nodes, &prep.nodes_dyn, prep.nodes_len, prep.nodes_len + 1) or_return
 	prep.nodes_len += 1
 
 	sec_count := int(u.scount - u.inline_cnt)
 	sec_lo := u32(prep.secs_len)
 	if sec_count > 0 {
-		prep.secs_slice = toml_inline_grow(prep.inline_secs, &prep.secs_dyn, prep.secs_len, prep.secs_len + sec_count) or_return
+		prep.secs_slice = write.inline_buf_grow(prep.inline_secs, &prep.secs_dyn, prep.secs_len, prep.secs_len + sec_count) or_return
 		prep.secs_len += sec_count
 	}
 	prep.nodes_slice[node_id] = Toml_Node{
@@ -1468,7 +1134,7 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 		brackets := 2 if is_aot else 1
 		hlen := 2 + brackets + len(path_tmp^) + brackets
 		hoff := prep.hdr_len
-		prep.hdr_slice = toml_inline_grow(prep.inline_hdr, &prep.hdr_dyn, hoff, hoff + hlen) or_return
+		prep.hdr_slice = write.inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, hoff, hoff + hlen) or_return
 		prep.hdr_len += hlen
 		hp := prep.hdr_slice[hoff:]
 		hp[0], hp[1] = '\n', '\n'
@@ -1516,6 +1182,5 @@ toml_prep_destroy :: proc(prep: ^Toml_Prep) {
 	delete(prep.nodes_dyn)
 	delete(prep.secs_dyn)
 	delete(prep.hdr_dyn)
-	delete(prep.trace_list)
 	delete(prep.uniq_structs)
 }

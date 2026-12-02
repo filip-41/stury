@@ -6,7 +6,7 @@ import "stury:lib/query"
 // Hint 3: `.Conditional_Whole` scans only predicate demand first, building/emitting the whole
 // record/document only when the predicate matches.
 @(private)
-exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
+exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	cw := &plan.hints.conditional
 	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !opts.direct_num_pred.active) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
 		return exec_whole(dec, src, opts) if dec.framing == .Single else exec_records(plan, dec, src, opts, dec.parallel)
@@ -52,14 +52,24 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
-	if dec.parallel && dec.entry.family == .Dsv && tf == .Lines && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		if cres, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, &dem, opts); handled {
-			return cres
+	res: Exec_Result
+	cur_start := start_pos
+	if cur_start == 0 && dec.parallel && dec.entry.family == .Dsv && tf == .Lines && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		if cres, tail_pos, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, opts); handled {
+			if tail_pos == 0 {
+				return cres
+			}
+			res = cres
+			cur_start = tail_pos
 		}
+	}
+	if cur_start > 0 {
+		ro.runner = nil
 	}
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, ro, nil, opts)
 	if !open_ok {
-		return open_err_res
+		merge_result(&res, open_err_res)
+		return res
 	}
 	defer tape.destroy_records(recs)
 
@@ -69,13 +79,15 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		tape.destroy_demand(&whole_dem)
 	}
 	dsv_header_end := dsv_header_end_of(dec, ro, recs)
+	if cur_start > recs.pos {
+		recs.pos, recs.at = cur_start, .Open
+	}
 	dsv_row_buf: [dynamic]u8
 	dsv_row_buf.allocator = opts.allocator
 	defer delete(dsv_row_buf)
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
-	res: Exec_Result
 	for {
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
 		if n == 0 {

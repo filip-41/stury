@@ -86,6 +86,7 @@ Options :: struct {
 	invalid:           bool,
 	comments:          bool,
 	diff_patch:        bool,
+	diff_merge_patch:  bool,
 	diff_json:         bool,
 	diff_facts:        bool,
 	diff_shape:        bool,
@@ -108,6 +109,8 @@ Options :: struct {
 	seed:              u64,
 	seed_set:          bool,
 	quarantine:        string,
+	patch_file:        string,
+	merge_patch_file:  string,
 	plan_out:          string,
 	plan_file:         string,
 	schema_file:       string,
@@ -250,84 +253,54 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 @(private)
 validate_options :: proc(o: ^Options) -> string {
 	a := o.allocator
-	if o.jsonpath && o.command != .Run {
-		return strings.clone("--jsonpath can only be used with query execution", a)
+	cmd, sv := o.command, o.schema_verb
+	is_sample := cmd == .Schema && sv == .Sample
+	is_diff := cmd == .Diff || (cmd == .Schema && sv == .Diff)
+	Rule :: struct { bad: bool, msg: string }
+	rules := [?]Rule{
+		{o.jsonpath && cmd != .Run, "--jsonpath can only be used with query execution"},
+		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
+		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
+		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
 	}
-	if len(o.with_sources) > 0 {
-		if o.command != .Run { return strings.clone("--with can only be used with query execution", a) }
-		if o.jsonpath { return strings.clone("--with cannot be combined with --jsonpath", a) }
-		if o.stream || o.stream_errors { return strings.clone("--with cannot be combined with --stream", a) }
-		for ws in o.with_sources {
-			if has_var_spec(o.vars[:], ws.name) {
-				return fmt.aprintf("--with variable %q conflicts with --arg/--argjson/--rawfile/--slurpfile", ws.name, allocator = a)
-			}
+	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
+	for ws in o.with_sources {
+		if has_var_spec(o.vars[:], ws.name) {
+			return fmt.aprintf("--with variable %q conflicts with --arg/--argjson/--rawfile/--slurpfile", ws.name, allocator = a)
 		}
 	}
-	if (o.plan_out != "" || o.plan_file != "") && o.command != .Run {
-		return strings.clone("--plan-out/--plan-file can only be used with query execution", a)
+	rules2 := [?]Rule{
+		{(o.plan_out != "" || o.plan_file != "") && cmd != .Run, "--plan-out/--plan-file can only be used with query execution"},
+		{len(o.redact_paths) > 0 && !(cmd == .Check || (cmd == .Schema && sv == .Check)), "--redact only applies to check (--report problem or --quarantine)"},
+		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
+		{o.check && cmd != .Fmt && cmd != .Edit, "--check only applies to fmt and edit"},
+		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
+		{o.diff_preview && cmd != .Edit, "--diff only applies to edit"},
+		{o.diff_patch && cmd != .Diff, "--patch only applies to diff"},
+		{o.diff_merge_patch && cmd != .Diff, "--merge-patch only applies to diff"},
+		{o.diff_patch && o.diff_merge_patch, "--patch and --merge-patch are mutually exclusive"},
+		{(o.patch_file != "" || o.merge_patch_file != "") && cmd != .Edit, "--patch/--merge-patch file only applies to edit"},
+		{o.patch_file != "" && o.merge_patch_file != "", "--patch and --merge-patch are mutually exclusive"},
+		{(o.patch_file != "" || o.merge_patch_file != "") && (o.filter != nil || o.from_file), "--patch/--merge-patch cannot be combined with a jq filter"},
+		{o.diff_arrays != .Sequence && cmd != .Diff, "--set only applies to diff" if o.diff_arrays == .Set else "--position only applies to diff"},
+		{len(o.diff_keys_raw) > 0 && cmd != .Diff, "--key only applies to diff"},
+		{o.diff_shape && !is_diff, "--shape only applies to diff"},
+		{o.compat != .None && !is_diff, "--compat only applies to diff and schema diff"},
+		{o.ranges && !(is_diff || (cmd == .Schema && sv == .Infer)), "--ranges only applies to schema infer and diff"},
+		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
+		{o.seed_set && !is_sample, "--seed only applies to schema sample"},
+		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
+		{o.schema_package_set && !(cmd == .Schema && sv == .Odin), "--package only applies to schema odin"},
+		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
+		{o.in_place && len(o.files) == 0, "--in-place requires at least one file"},
 	}
-	if len(o.redact_paths) > 0 && !(o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)) {
-		return strings.clone("--redact only applies to check (--report problem or --quarantine)", a)
-	}
-	if o.in_place && o.command != .Fmt && o.command != .Edit {
-		return strings.clone("--in-place only applies to fmt and edit", a)
-	}
-	if o.check && o.command != .Fmt && o.command != .Edit {
-		return strings.clone("--check only applies to fmt and edit", a)
-	}
-	if o.reflow && o.command != .Edit {
-		return strings.clone("--reflow only applies to edit", a)
-	}
-	if o.diff_preview && o.command != .Edit {
-		return strings.clone("--diff only applies to edit", a)
-	}
-	if o.diff_patch && o.command != .Diff {
-		return strings.clone("--patch only applies to diff", a)
-	}
-	if o.diff_arrays != .Sequence && o.command != .Diff {
-		return strings.clone("--set only applies to diff" if o.diff_arrays == .Set else "--position only applies to diff", a)
-	}
-	if len(o.diff_keys_raw) > 0 && o.command != .Diff {
-		return strings.clone("--key only applies to diff", a)
-	}
-	if o.diff_shape && !(o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) {
-		return strings.clone("--shape only applies to diff", a)
-	}
-	if o.compat != .None && !(o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) {
-		return strings.clone("--compat only applies to diff and schema diff", a)
-	}
-	if o.ranges && !(o.command == .Diff || (o.command == .Schema && (o.schema_verb == .Infer || o.schema_verb == .Diff))) {
-		return strings.clone("--ranges only applies to schema infer and diff", a)
-	}
-	if o.count > 0 && !(o.command == .Schema && o.schema_verb == .Sample) {
-		return strings.clone("--count only applies to schema sample", a)
-	}
-	if o.seed_set && !(o.command == .Schema && o.schema_verb == .Sample) {
-		return strings.clone("--seed only applies to schema sample", a)
-	}
-	if o.invalid && !(o.command == .Schema && o.schema_verb == .Sample) {
-		return strings.clone("--invalid only applies to schema sample", a)
-	}
-	if o.schema_package_set && !(o.command == .Schema && o.schema_verb == .Odin) {
-		return strings.clone("--package only applies to schema odin", a)
-	}
-	if (o.command == .Edit || o.command == .Fmt) && o.in_place && o.check {
-		return strings.clone("--in-place rewrites each file; --check only reads it", a)
-	}
-	if o.in_place && len(o.files) == 0 {
-		return strings.clone("--in-place requires at least one file", a)
-	}
+	for r in rules2 { if r.bad { return strings.clone(r.msg, a) } }
 	for p in o.files {
-		if o.in_place && p == "-" {
-			return strings.clone("--in-place cannot rewrite stdin (-)", a)
-		}
+		if o.in_place && p == "-" { return strings.clone("--in-place cannot rewrite stdin (-)", a) }
 	}
-	if o.command == .Edit && o.filter == nil && !o.from_file {
-		return strings.clone("edit needs a filter", a)
-	}
-	if o.no_filename && !o.each {
-		return strings.clone("--no-filename has no use without --each", a)
-	}
+	has_edit_patch := o.patch_file != "" || o.merge_patch_file != ""
+	if cmd == .Edit && !has_edit_patch && o.filter == nil && !o.from_file { return strings.clone("edit needs a filter", a) }
+	if o.no_filename && !o.each { return strings.clone("--no-filename has no use without --each", a) }
 	if o.each && !o.no_filename && o.has_to {
 		if te, ok := engine.entry_of_spec(o.to_spec); ok && te.binary {
 			return strings.clone("--each labels the lines of its output, and binary output writes none: add --no-filename", a)
@@ -339,72 +312,53 @@ validate_options :: proc(o: ^Options) -> string {
 		}
 	}
 	if o.xml_arrays_set {
-		#partial switch o.command {
-		case .Diff, .Edit, .Schema:
+		if cmd == .Diff || cmd == .Edit || cmd == .Schema {
 			return strings.clone("--xml-arrays cannot be used with diff, edit, or schema", a)
 		}
 		if o.xml_arrays == .Schema && o.schema_file == "" {
 			return strings.clone("--xml-arrays=schema requires --schema <file>", a)
 		}
-		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" {
-			return e
-		}
+		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
 	}
 	to_is_yaml := false
 	if o.has_to && o.to_render == .None {
-		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml {
-			to_is_yaml = true
-		}
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
 	}
 	if o.yaml_schema_set && !to_is_yaml {
-		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" {
-			return e
-		}
+		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
 	if o.merge_keys || o.alias_limit_set {
-		yflag := "--merge-keys" if o.merge_keys else "--alias-limit"
-		if e := validate_input_family(o, yflag, .Yaml, "YAML", "yaml", allow_null = false); e != "" {
-			return e
-		}
+		if e := validate_input_family(o, "--merge-keys" if o.merge_keys else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 		if o.has_from && o.merge_keys && o.from_spec == engine.spec_of_id(.Yaml) {
 			o.from_spec = engine.spec_of_id(.Yaml_Merge)
 		}
 	}
 	if o.comments {
-		if o.command != .Schema || o.schema_verb != .Sample {
-			return strings.clone("--comments only applies to schema sample", a)
-		}
-		if o.to_render != .None {
-			return fmt.aprintf("--comments writes a description as a comment, and %s holds no comment", o.to_name, allocator = a)
-		}
-		if te, tok := engine.entry_of_spec(o.to_spec); tok {
-			holds_comment := (.Comment in te.format.facts) if !te.tabular else (o.dsv_out.comment != 0)
-			if !holds_comment {
-				return fmt.aprintf("--comments writes a description as a comment, and %s holds no comment", o.to_name, allocator = a)
+		if !is_sample { return strings.clone("--comments only applies to schema sample", a) }
+		holds_comment := false
+		if o.to_render == .None {
+			if te, tok := engine.entry_of_spec(o.to_spec); tok {
+				holds_comment = (.Comment in te.format.facts) if !te.tabular else (o.dsv_out.comment != 0)
+			} else {
+				holds_comment = true
 			}
 		}
-	}
-	if o.quarantine != "" && o.stream_errors {
-		return strings.clone("--stream-errors tells a bad record as an event, so --quarantine cannot go with it", a)
-	}
-	if o.skip_bad && o.stream_errors {
-		return strings.clone("--stream-errors tells a bad record as an event, so --skip-bad cannot go with it", a)
-	}
-	if o.command == .Edit {
-		if o.has_to {
-			return strings.clone("edit rewrites each file in its own format, so --to cannot be used", a)
-		}
-		if o.raw || o.join || o.raw0 || o.color_mode == .Always || o.null_input || o.stream || o.stream_errors {
-			return strings.clone("invalid option combination with edit", a)
+		if !holds_comment {
+			return fmt.aprintf("--comments writes a description as a comment, and %s holds no comment", o.to_name, allocator = a)
 		}
 	}
+	tail_rules := [?]Rule{
+		{o.quarantine != "" && o.stream_errors, "--stream-errors tells a bad record as an event, so --quarantine cannot go with it"},
+		{o.skip_bad && o.stream_errors, "--stream-errors tells a bad record as an event, so --skip-bad cannot go with it"},
+		{cmd == .Edit && o.has_to && !has_edit_patch, "edit rewrites each file in its own format, so --to cannot be used"},
+		{cmd == .Edit && (o.raw || o.join || o.raw0 || o.color_mode == .Always || o.null_input || o.stream || o.stream_errors || (has_edit_patch && (o.raw_input || o.slurp))), "invalid option combination with edit"},
+	}
+	for r in tail_rules { if r.bad { return strings.clone(r.msg, a) } }
 	if o.has_to {
 		if o.to_render != .None {
 			if o.raw0 { return fmt.aprintf("--raw-output0 cannot be combined with --to %s", o.to_name, allocator = a) }
 		} else if te, tok := engine.entry_of_spec(o.to_spec); tok {
-			if o.raw0 && te.family != .Json {
-				return fmt.aprintf("--raw-output0 cannot be combined with --to %s", o.to_name, allocator = a)
-			}
+			if o.raw0 && te.family != .Json { return fmt.aprintf("--raw-output0 cannot be combined with --to %s", o.to_name, allocator = a) }
 			if te.tabular {
 				bad := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if o.color_mode == .Always else "--tab" if o.tab else "--indent" if o.indent_set else "-c" if o.compact else "--seq" if o.seq else ""
 				if bad != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad, o.to_name, allocator = a) }
@@ -466,6 +420,7 @@ Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --ind
          --schema file --explain --plan-out f --plan-file f --where --threads N
          --dups policy --skip-bad --quarantine f --max-depth N --max-memory N
          --max-steps N --max-nodes N --expansion-limit N --build-configuration -V -h --
+Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -477,6 +432,7 @@ Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
          --max-errors N --report lines|basic|problem --redact /ptr
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -493,7 +449,8 @@ Options: --from/--in fmt --to/--out fmt --seq --xml-arrays auto|always|schema --
 
 @(private = "file")
 HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
-Options: --from/--in fmt --seq -R -s -f -L dir
+       stury edit [options] --patch <file> | --merge-patch <file> [file...]
+Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
@@ -504,7 +461,7 @@ Options: --from/--in fmt --seq -R -s -f -L dir
 @(private = "file")
 HELP_DIFF :: `Usage: stury diff [options] <old> <new>
        stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema f --new-schema f
-Options: --patch --json --facts --set|--position --key [path=]member --shape --ranges
+Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
          --schema --old-schema f --new-schema f --compat backward|forward|full
          --schema-ref dir --schema-draft d --format-assert
          --from/--in fmt --seq --yaml-schema core|json|failsafe --merge-keys --alias-limit N
@@ -528,6 +485,7 @@ Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -553,6 +511,7 @@ Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
          --max-errors N --report lines|basic|problem --redact /ptr
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")

@@ -223,7 +223,10 @@ Html_Tree :: struct {
 	seen_esc:        bool,
 	oom:             bool,
 	too_deep:        bool,
+	too_many:        bool,
 	max_depth:       int,
+	max_nodes:       u32,
+	elem_count:      u32,
 	at:              u64,
 	enc_at:          u64,
 	body_end:        Span,
@@ -287,6 +290,7 @@ tree_init :: proc(
 	t.error_mode = error_mode
 	depth := tape.read_depth(opts)
 	t.max_depth = int(min(depth, u64(max(int))))
+	t.max_nodes = opts.budget.nodes
 	t.scripting = fopts.scripting
 	t.frameset_ok = true
 	estimate := min(len(src) / 32 + 16, 4096)
@@ -333,6 +337,8 @@ tree_finish :: proc(t: ^Html_Tree, end_at: u64, tok_err: tape.Error) -> tape.Err
 		t.tok = nil
 	}
 	switch {
+	case t.too_many:
+		err = tape.Exceeded{at = t.at, kind = .Nodes}
 	case t.oom:
 		err = runtime.Allocator_Error.Out_Of_Memory
 	case t.too_deep:
@@ -598,6 +604,20 @@ tree_node :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32) -> ^Tree_N
 
 @(private)
 new_node :: proc(t: ^Html_Tree, n: Tree_Node) -> u32 {
+	if t.oom || t.too_many {
+		return 0
+	}
+	if n.kind == .Element {
+		// Every emitted element produces 2 tape nodes (key + value); allow 3 setup/unlinked elements
+		// (fragment context, implied html, and at most one body replaced by frameset) so exact node
+		// budgets never false-positive while quadratic active-formatting clones abort immediately.
+		if t.max_nodes != 0 && u64(t.elem_count) >= u64(t.max_nodes) / 2 + 3 {
+			t.too_many = true
+			t.oom = true
+			return 0
+		}
+		t.elem_count += 1
+	}
 	i := t.count
 	m := u64(i) + (1 << CHUNK_SHIFT)
 	k := int(63 - intrinsics.count_leading_zeros(m) - CHUNK_SHIFT)
@@ -620,9 +640,13 @@ new_node :: proc(t: ^Html_Tree, n: Tree_Node) -> u32 {
 
 @(private)
 element_for :: proc(t: ^Html_Tree, tok: ^Html_Token, tag: Tag, ns := Namespace.Html) -> u32 {
+	if t.oom || t.too_many {
+		return 0
+	}
 	a := len(t.attrs)
 	if _, err := append(&t.attrs, ..tok.attrs); err != nil {
 		t.oom = true
+		return 0
 	}
 	return new_node(t, make_node(.Element, tok.lo, tok.hi, tok.name, ns = ns, tag = tag, a = u32(a), b = u32(len(tok.attrs))))
 }
@@ -634,6 +658,9 @@ implied :: proc(t: ^Html_Tree, tag: Tag) -> u32 {
 
 @(private)
 clone_node :: proc(t: ^Html_Tree, n: u32) -> u32 {
+	if t.oom || t.too_many || t.too_deep {
+		return 0
+	}
 	c := tree_node(t, n)^
 	c.parent, c.first, c.last, c.prev, c.next = 0, 0, 0, 0, 0
 	c.flags = c.flags - {.Open, .Moved, .Has_Elem} + {.Cloned}

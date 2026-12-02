@@ -71,27 +71,6 @@ msgpack_key :: proc "contextless" (name: string, dst: []u8) -> int #no_bounds_ch
 	return total
 }
 
-// Compact 24-byte sorted map key (`dec_len == 0` => `text.s`, `1..=20` => `dec.buf[:dec_len]`).
-@(private = "file")
-Msgpack_Sort_Key :: struct #raw_union {
-	text: struct {
-		s:       string,
-		pad:     [23 - size_of(string)]u8,
-		dec_len: u8,
-	},
-	dec:  struct {
-		buf:     [23]u8,
-		dec_len: u8,
-	},
-}
-#assert(size_of(Msgpack_Sort_Key) == 24)
-
-@(private)
-Fast_Msgpack :: struct {
-	out:         write.Out,
-	oom_scratch: [^]u8,
-}
-
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (item: []u8, err: Write_Error) {
 	if err = check_write_opts(u8(spec), opts); err != nil {
@@ -100,7 +79,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	if opts.node != tape.ROOT {
 		return nil, tape.Bad_Option{"node"}
 	}
-	fm: Fast_Msgpack
+	fm: write.Fast_Out
 	oom_buf: [MP_SLOP]u8 = ---
 	fm.oom_scratch = &oom_buf[0]
 	defer fm.oom_scratch = nil
@@ -119,7 +98,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 }
 
 @(private = "file")
-marshal_out :: proc(fm: ^Fast_Msgpack, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
+marshal_out :: proc(fm: ^write.Fast_Out, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
 	refusal: typed.Marshal_Refusal
 	err: tape.Error
 	if opts.sort_keys {
@@ -142,7 +121,7 @@ marshal_out :: proc(fm: ^Fast_Msgpack, value: rawptr, T: typeid, opts: Write_Opt
 
 @(private = "file")
 marshal_mode :: #force_no_inline proc(
-	fm: ^Fast_Msgpack,
+	fm: ^write.Fast_Out,
 	value: rawptr,
 	T: typeid,
 	plan: ^Plan,
@@ -151,32 +130,31 @@ marshal_mode :: #force_no_inline proc(
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
 
-	noop_close :: #force_inline proc(_: ^Fast_Msgpack, buf, p, limit: [^]u8, _: bool, _: u32, _: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	noop_close :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: bool, _: u32, _: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		return buf, p, limit
 	}
-	noop_sep :: #force_inline proc(_: ^Fast_Msgpack, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	noop_sep :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		return buf, p, limit, false
 	}
 	noop_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
 		return p
 	}
-	put_fast_key :: #force_inline proc(_: ^Fast_Msgpack, buf, p, limit: [^]u8, _: ^u32, _: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	put_fast_key :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: ^u32, _: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		return buf, p[typed.put_fast_bytes(p, src, size):], limit
 	}
-	put_member_key :: #force_inline proc(fm: ^Fast_Msgpack, _: struct{}, buf, p, limit: [^]u8, _: ^u32, _: int, name: string, _: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	put_member_key :: #force_inline proc(fm: ^write.Fast_Out, _: struct{}, buf, p, limit: [^]u8, _: ^u32, _: int, name: string, _: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		if wrote := mp_put_string_inline(p, name); wrote > 0 {
 			return buf, p[wrote:], limit, true
 		}
 		return mp_put_string_sync(fm, buf, p, limit, name, MP_SLOP)
 	}
-	put_sort_key :: #force_inline proc(fm: ^Fast_Msgpack, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Msgpack_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		kstr := k.text.s if k.text.dec_len == 0 else string(k.dec.buf[:k.dec.dec_len])
-		return put_member_key(fm, {}, buf, p, limit, aux, depth, kstr, 0)
+	put_sort_key :: #force_inline proc(fm: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^typed.Text_Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+		return put_member_key(fm, {}, buf, p, limit, aux, depth, typed.text_sort_key_str(k), 0)
 	}
-	noop_prep :: #force_inline proc(_: ^Fast_Msgpack, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
+	noop_prep :: #force_inline proc(_: ^write.Fast_Out, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
 		return {}, nil, nil
 	}
-	noop_unprep :: #force_inline proc(_: ^Fast_Msgpack) {}
+	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
 	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
 		return 0
 	}
@@ -184,36 +162,42 @@ marshal_mode :: #force_no_inline proc(
 	return typed.marshal_direct(
 		value, T, TAG, plan, fm,
 		MP_SLOP, ORDER, true, true, false, true,
-		mp_buf_state, mp_sync_cursor, mp_grow, mp_has_err,
+		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		mp_put_null, mp_put_bool, mp_put_i64, mp_put_f64, mp_put_rare,
 		mp_put_string_inline, mp_put_string_sync,
 		mp_open_container, noop_close, noop_sep, noop_sep, noop_key_after,
 		put_fast_key, put_member_key,
 		noop_prep, noop_unprep, noop_order,
-		mp_make_sort_key, mp_sort_key_less, put_sort_key,
+		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = msgpack_key,
 	)
 }
 
 // Invariant: caller guarantees >= 1 writable byte at `p`.
-@(private = "file")
+@(private)
 mp_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
 	p[0] = 0xc0
 	return p[1:]
 }
 
 // Invariant: caller guarantees >= 1 writable byte at `p`.
-@(private = "file")
+@(private)
 mp_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
 	p[0] = 0xc3 if b else 0xc2
 	return p[1:]
 }
 
 // Invariant: caller guarantees >= 9 writable bytes at `p`.
-@(private = "file")
+@(private)
 mp_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
 	return p[encode_i64(p, v):]
+}
+
+// Invariant: caller guarantees >= 9 writable bytes at `p`.
+@(private)
+mp_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_bounds_check {
+	return p[encode_u64(p, v):]
 }
 
 // Invariant: caller guarantees >= 9 writable bytes at `p`.
@@ -347,151 +331,47 @@ mp_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -
 	return 0
 }
 
-@(private = "file", cold)
-mp_put_string_sync :: #force_no_inline proc(fm: ^Fast_Msgpack, buf, p, _limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+@(private, cold)
+mp_put_string_sync :: #force_no_inline proc(fm: ^write.Fast_Out, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	if intrinsics.expect(fm.out.err != nil, false) {
 		sc := fm.oom_scratch
 		return sc, sc, sc, true
 	}
-	cur := int(intrinsics.ptr_sub(p, buf))
-	fm.out.cursor = cur
 	if u64(len(s)) > u64(max(u32)) {
-		return mp_resync_fail(fm)
+		return buf, p, limit, false
 	}
 	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
-		return mp_resync_fail(fm)
+		return buf, p, limit, false
 	}
 	n := len(s)
-	out := &fm.out
-	if n <= out.size - cur - slop - 5 {
+	if uintptr(p) <= uintptr(limit) && uintptr(5 + n) <= uintptr(limit) - uintptr(p) {
 		hl := encode_str_head(p, u32(n))
 		if n > 0 {
 			intrinsics.mem_copy_non_overlapping(p[hl:], raw_data(s), n)
 		}
-		return buf, p[hl + n:], buf[max(out.size - slop, 0):], true
-	}
-	put_str_head(out, u32(n))
-	write.put(out, transmute([]u8)s)
-	return mp_resync_room(fm, slop)
-}
-
-@(private = "file")
-mp_make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (k: Msgpack_Sort_Key, ok: bool) #no_bounds_check {
-	switch dk.kind {
-	case .Text:
-		k.text.s = dk.text
-		k.text.dec_len = 0
-	case .Int:
-		tmp: [24]u8 = ---
-		n := spell.put_i64(&tmp[0], i64(dk.raw))
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	case .Uint:
-		tmp: [24]u8 = ---
-		n := spell.put_u64(&tmp[0], dk.raw)
-		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
-		k.dec.dec_len = u8(n)
-	}
-	return k, true
-}
-
-@(private = "file", require_results)
-mp_str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	na, nb := len(a), len(b)
-	n := min(na, nb)
-	pa, pb := raw_data(a), raw_data(b)
-	if n >= 8 {
-		for i := 0; i + 8 < n; i += 8 {
-			wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
-			wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
-			if wa != wb {
-				return wa < wb
-			}
-		}
-		wa := u64(intrinsics.unaligned_load((^u64be)(pa[n - 8:])))
-		wb := u64(intrinsics.unaligned_load((^u64be)(pb[n - 8:])))
-		if wa != wb {
-			return wa < wb
-		}
-		return na < nb
-	}
-	for i in 0 ..< n {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
-		}
-	}
-	return na < nb
-}
-
-@(private = "file")
-mp_sort_key_less :: #force_inline proc "contextless" (a, b: ^Msgpack_Sort_Key) -> bool #no_bounds_check {
-	if (a.text.dec_len | b.text.dec_len) == 0 {
-		return mp_str_less(a.text.s, b.text.s)
-	}
-	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
-	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
-	return mp_str_less(sa, sb)
-}
-
-@(private)
-mp_buf_state :: #force_inline proc "contextless" (fm: ^Fast_Msgpack, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	out := &fm.out
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):]
-}
-
-@(private)
-mp_sync_cursor :: #force_inline proc "contextless" (fm: ^Fast_Msgpack, buf, p: [^]u8) {
-	if fm.out.err == nil {
-		fm.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	}
-}
-
-@(private, cold)
-mp_grow :: #force_no_inline proc(fm: ^Fast_Msgpack, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	if intrinsics.expect(fm.out.err != nil, false) {
-		s := fm.oom_scratch
-		return s, s, s
+		return buf, p[hl + n:], limit, true
 	}
 	fm.out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(&fm.out, need)
-	out := &fm.out
-	if intrinsics.expect(q == nil, false) {
-		s := fm.oom_scratch
-		return s, s, s
-	}
-	return out.buf, q, out.buf[max(out.size - slop, 0):]
-}
-
-@(private)
-mp_has_err :: #force_inline proc "contextless" (fm: ^Fast_Msgpack) -> bool {
-	return fm.out.err != nil
-}
-
-@(private, require_results)
-mp_resync_fail :: #force_inline proc "contextless" (fm: ^Fast_Msgpack) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fm.out
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := fm.oom_scratch
-		return sc, sc, sc, false
-	}
-	return out.buf, out.buf[out.cursor:], out.buf, false
-}
-
-@(private, require_results)
-mp_resync_room :: #force_inline proc(fm: ^Fast_Msgpack, slop: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	out := &fm.out
-	if out.size - out.cursor < slop {
-		if out.err == nil {
-			_ = write.room(out, slop)
-		}
-		if intrinsics.expect(out.buf == nil || out.err != nil, false) {
-			sc := fm.oom_scratch
-			return sc, sc, sc, true
+	if fm.on_stack {
+		avail := fm.out.size - fm.out.cursor
+		if n > max(int) - 5 - slop || 5 + n + slop > avail {
+			need := max(n + 5 + slop, write.ROOM_MAX) if n <= max(int) - 5 - slop else max(int)
+			if !write.fast_spill_to_heap(fm, need) {
+				sc := fm.oom_scratch
+				return sc, sc, sc, true
+			}
+		} else {
+			out := &fm.out
+			hl := encode_str_head(out.buf[out.cursor:], u32(n))
+			out.cursor += hl
+			if n > 0 {
+				intrinsics.mem_copy_non_overlapping(out.buf[out.cursor:], raw_data(s), n)
+				out.cursor += n
+			}
+			return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
 		}
 	}
-	if intrinsics.expect(out.buf == nil, false) {
-		sc := fm.oom_scratch
-		return sc, sc, sc, true
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - slop, 0):], true
+	put_str_head(&fm.out, u32(n))
+	write.put(&fm.out, transmute([]u8)s)
+	return write.fast_resync_room(fm, slop)
 }

@@ -4,7 +4,6 @@ package model
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
 import "core:mem"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
@@ -490,7 +489,7 @@ stream_loader_hook :: #force_inline proc "contextless" (
 			}
 		} else if sf.kind == .F64 {
 			n := number(h.base[:h.src_len], t); fv: f64
-			if n.kind == .Float { fv = transmute(f64)n.bits; if math.is_nan(fv) || math.is_inf(fv, 0) { return stream_number_cold(h, s, t, sf, dest) } } else if n.kind == .Int && (n.bits != 0 || t.n == 1) { fv = f64(i64(n.bits)) } else { return stream_number_cold(h, s, t, sf, dest) }
+			if n.kind == .Float { fv = transmute(f64)n.bits; if ((n.bits >> 52) & 0x7FF) == 0x7FF { return stream_number_cold(h, s, t, sf, dest) } } else if n.kind == .Int && (n.bits != 0 || t.n == 1) { fv = f64(i64(n.bits)) } else { return stream_number_cold(h, s, t, sf, dest) }
 			(^f64)(dest)^ = fv
 			if sf.rule_idx > 0 {
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
@@ -559,10 +558,6 @@ stream_alloc_str :: #force_inline proc "contextless" (h: ^Stream_Loader, dest: u
 	}
 	return stream_alloc_str_slow(h, dest, src, n)
 }
-
-
-@(private)
-stream_is_finite :: #force_inline proc "contextless" (fv: f64) -> bool { return !math.is_nan(fv) && !math.is_inf(fv, 0) }
 
 @(private)
 stream_string_regex_and_copy :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sf: ^Stream_Field, leaf: ^rules.Leaf, dest: uintptr, t: tape.Token) -> bool #no_bounds_check {

@@ -27,7 +27,7 @@ commit :: proc(
 	yaml_opts := tape.Yaml_Options{},
 ) -> (res: Commit_Result, err: Edit_Error) {
 	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return {}, tape.Bad_Option{"format"} }
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	ctx := Yaml_Edit_Ctx{spec = resolved, budget = edit_budget(ov, opts.budget), yaml_opts = yaml_opts}
 	fast, target, fast_res, gerr := edit.commit_guard(ov, as(resolved), opts, true, yaml_edit_validate, &ctx, allocator)
 	if gerr != nil { return {}, gerr }
@@ -119,37 +119,10 @@ commit_document :: proc(
 	yaml_opts := tape.Yaml_Options{},
 ) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
 	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return {}, {}, tape.Bad_Option{"format"} }
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	res = commit(ov, resolved, opts, allocator, yaml_opts) or_return
-	defer if err != nil { edit.destroy_commit_result(&res) }
-	ctx := Yaml_Edit_Ctx{spec = resolved, budget = edit_budget(ov, opts.budget), yaml_opts = yaml_opts}
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	doc = edit.splice_document(ov.base, &res, eff_opts, yaml_walk_fragment_cb, &ctx, yaml_full_build_cb, &ctx, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = edit_budget(ov, opts.budget), format = yaml_opts}, yaml_opts) or_return
 	return doc, res, nil
-}
-
-@(private)
-walk_fragment :: proc(
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	spec := Spec.Yaml_1_2,
-	allocator := context.allocator,
-	yaml_opts := tape.Yaml_Options{},
-) -> (ft: edit.Fragment_Tape, err: tape.Error) {
-	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
-	b := ctx.budget
-	b.depth = max(u32(1), eff_depth - ctx.base_depth)
-	d := build(src[range.lo:range.hi], spec, {budget = b, format = yaml_opts}, allocator) or_return
-	defer destroy(&d)
-	ft_out, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
-	if aerr != nil { return {}, aerr }
-	return ft_out, nil
 }
 
 // ---------- Internal Types & Helpers ----------
@@ -172,49 +145,6 @@ edit_budget :: proc "contextless" (ov: ^Overlay, b_in: tape.Budget) -> tape.Budg
 		}
 	}
 	return b
-}
-
-@(private)
-yaml_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f != nil && f.id >= ID && f.id <= ID + tape.Format_Id(max(Spec)) {
-		return Spec(f.id - ID), true
-	}
-	return .Yaml_1_2, false
-}
-
-@(private)
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Yaml_1_2, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := yaml_spec_of(opts.target)
-		if !ok {
-			return .Yaml_1_2, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := yaml_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Yaml_1_2, nil
-}
-
-@(private)
-yaml_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
-	yc := (^Yaml_Edit_Ctx)(data)
-	return walk_fragment(src, range, ctx, yc.spec, allocator, yc.yaml_opts)
-}
-
-@(private)
-yaml_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	yc := (^Yaml_Edit_Ctx)(data)
-	return build(src, yc.spec, {budget = yc.budget, format = yc.yaml_opts}, allocator)
 }
 
 @(private)

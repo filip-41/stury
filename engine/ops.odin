@@ -111,12 +111,18 @@ schema_reader :: proc "contextless" (id: Format_Id) -> schema.Schema_Reader {
 
 @(require_results)
 validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> tape.Error {
+	if s, is_html := spec.(html.Spec); is_html && s == .Fragment {
+		return html.validate_fragment(src, {}, opts, allocator)
+	}
 	e, ok := entry_of_spec(spec)
 	return e.reads.validate(e.format, src, opts, allocator) if ok else tape.Bad_Option{"spec"}
 }
 
 @(require_results)
 build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
+	if s, is_html := spec.(html.Spec); is_html && s == .Fragment {
+		return html.build_fragment(src, {}, opts, allocator)
+	}
 	e, ok := entry_of_spec(spec)
 	if !ok {
 		return {}, tape.Bad_Option{"spec"}
@@ -126,6 +132,9 @@ build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := contex
 
 @(require_results)
 find :: proc(src: []u8, path: []tape.Step, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
+	if s, is_html := spec.(html.Spec); is_html && s == .Fragment {
+		return html.find_fragment(src, path, {}, read, opts, allocator)
+	}
 	e, ok := entry_of_spec(spec)
 	if !ok {
 		return {}, tape.Bad_Option{"spec"}
@@ -135,6 +144,9 @@ find :: proc(src: []u8, path: []tape.Step, spec: Spec, read := tape.Read_Options
 
 @(require_results)
 scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
+	if s, is_html := spec.(html.Spec); is_html && s == .Fragment {
+		return html.scan_fragment(src, demand, {}, read, opts, allocator)
+	}
 	e, ok := entry_of_spec(spec)
 	if !ok {
 		return {}, tape.Bad_Option{"spec"}
@@ -213,7 +225,8 @@ unmarshal :: proc(
 	case dsv.Spec:     return dsv.unmarshal(src, target, s, read, opts, allocator)
 	case cbor.Spec:    return cbor.unmarshal(src, target, s, read, opts, allocator)
 	case yaml.Spec:    return yaml.unmarshal(src, target, s, read, opts, allocator)
-	case html.Spec:    return html.unmarshal(src, target, s, read, opts, allocator)
+	case html.Spec:
+		return html.unmarshal_fragment(src, target, {}, read, opts, allocator) if s == .Fragment else html.unmarshal(src, target, s, read, opts, allocator)
 	case msgpack.Spec: return msgpack.unmarshal(src, target, s, read, opts, allocator)
 	case nil:
 	}
@@ -301,7 +314,8 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case dsv.Spec:     return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
 	case cbor.Spec:    return cbor.check(src, plan, s, opts, sink, allocator)
 	case yaml.Spec:    return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)
-	case html.Spec:    return html.check(src, plan, s, opts, sink, allocator)
+	case html.Spec:
+		return html.check_fragment(src, plan, {}, opts, sink, allocator) if s == .Fragment else html.check(src, plan, s, opts, sink, allocator)
 	case msgpack.Spec: return msgpack.check(src, plan, s, opts, sink, allocator)
 	case nil:
 	}

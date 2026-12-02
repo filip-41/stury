@@ -2,30 +2,10 @@ package jsonpath
 
 import "core:math"
 import "core:mem"
-import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/query"
 
 // Filter expression evaluation, RFC 9535 §2.3.5.2.2 comparisons, and I-Regexp execution/cache.
-
-@(private)
-Dyn_Regex_Entry :: struct {
-	pattern:  string,
-	anchored: bool,
-	valid:    bool,
-	re:       ^regex.Regex,
-}
-
-@(private = "file")
-DYN_REGEX_CAP :: 64
-
-@(private)
-Dyn_Regex_Cache :: struct {
-	arena:   mem.Dynamic_Arena,
-	ready:   bool,
-	entries: [dynamic]Dyn_Regex_Entry,
-	scratch: regex.Scratch,
-}
 
 // ---- Non-Recursive Fast Path for Simple Filter Expressions ----
 
@@ -527,14 +507,6 @@ run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool,
 		return false, true
 	}
 	c := &m.run.re_cache
-	if c.scratch.held.gate == nil {
-		sc, err := regex.scratch_make(query.heap_allocator(m.h))
-		if err.kind != .None {
-			abort_run(m, .Exceeded)
-			return false, false
-		}
-		c.scratch = sc
-	}
 	bounded := m.has_steps && !m.steps_unlimited
 	steps := u64(0)
 	if bounded {
@@ -544,7 +516,7 @@ run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool,
 			return false, false
 		}
 	}
-	found, err := regex.search(re, query.text_of(str_val), 0, nil, &c.scratch, steps)
+	found, st := query.regex_search(m.h, c, re, query.text_of(str_val), 0, nil, steps)
 	if bounded {
 		spent := c.scratch.spent
 		if spent >= m.steps_left {
@@ -555,8 +527,10 @@ run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool,
 			m.steps_left -= spent
 		}
 	}
-	if err.kind != .None {
-		abort_run(m, .Exceeded if err.kind == .Steps || err.kind == .Memory else .Failed)
+	if st != .Ok {
+		end: Run_End = .Exceeded if m.h.err.kind == .Budget || m.h.err.kind == .Memory else .Failed
+		query.clear_error(m.h)
+		abort_run(m, end)
 		return false, false
 	}
 	return found, true
@@ -567,38 +541,17 @@ run_dynamic_regex :: proc(m: ^Machine, str_val, pat_val: query.Value, anchored: 
 	if query.type_of(str_val) != .String || query.type_of(pat_val) != .String {
 		return false, true
 	}
-	pat := query.text_of(pat_val)
-	c := &m.run.re_cache
-	for &e in c.entries {
-		if e.anchored == anchored && e.pattern == pat {
-			if !e.valid {
-				return false, true
-			}
-			return run_regex(m, e.re, str_val)
+	dialect: query.Regex_Dialect = .I_Regexp_Anchored if anchored else .I_Regexp
+	query.regex_cache_trim(&m.run.re_cache)
+	re, st := query.regex_compile(m.h, &m.run.re_cache, pat_val, dialect, {}, automaton = true, spans = false)
+	if st != .Ok {
+		kind := m.h.err.kind
+		query.clear_error(m.h)
+		if kind == .Pattern {
+			return false, true
 		}
-	}
-	counted := query.heap_allocator(m.h)
-	if !c.ready {
-		mem.dynamic_arena_init(&c.arena, counted, counted, block_size = 8 << 10, out_band_size = 2 << 10)
-		c.entries = make([dynamic]Dyn_Regex_Entry, 0, 8, counted)
-		c.ready = true
-	} else if len(c.entries) >= DYN_REGEX_CAP {
-		clear(&c.entries)
-		mem.dynamic_arena_reset(&c.arena)
-	}
-	arena_alloc := mem.dynamic_arena_allocator(&c.arena)
-	re, state, oom := compile_iregexp(pat, anchored, arena_alloc, counted)
-	pat_copy, serr := strings.clone(pat, arena_alloc)
-	if oom || serr != nil {
 		abort_run(m, .Exceeded)
 		return false, false
-	}
-	if _, aerr := append(&c.entries, Dyn_Regex_Entry{pattern = pat_copy, anchored = anchored, valid = state == .Valid, re = re}); aerr != nil {
-		abort_run(m, .Exceeded)
-		return false, false
-	}
-	if state != .Valid {
-		return false, true
 	}
 	return run_regex(m, re, str_val)
 }
@@ -615,14 +568,4 @@ compile_iregexp :: proc(pat: string, anchored: bool, allocator, scratch: mem.All
 		return nil, .Invalid, true
 	}
 	return ptr, .Valid, false
-}
-
-@(private)
-dyn_regex_destroy :: proc(c: ^Dyn_Regex_Cache) {
-	if c.ready {
-		delete(c.entries)
-		mem.dynamic_arena_destroy(&c.arena)
-	}
-	regex.scratch_destroy(&c.scratch)
-	c^ = {}
 }

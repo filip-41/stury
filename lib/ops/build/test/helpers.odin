@@ -6,6 +6,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import mt "stury:test/mock_tape"
 
 // Format-free mock format descriptors, a tiny JSON-like token walker (with optional fact syntax), and test helpers.
 //
@@ -31,35 +32,12 @@ MOCK_RULES := tape.Rules {
 	},
 }
 
-mock_bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
-	_ = src
-	if t.kind == .String && t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
-
-mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-}
-
-mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n])
-}
-
-mock_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	_ = src
-	return int(t.n)
-}
-
-mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	n := int(t.n)
-	if len(buf) < n {
-		return "", false
-	}
-	copy(buf[:n], src[t.lo:][:n])
-	return string(buf[:n]), true
-}
+mock_bounds    :: mt.bounds
+mock_same_text :: mt.same_text_raw
+mock_key_hash  :: mt.key_hash_raw
+mock_room      :: mt.room_raw
+mock_decode    :: mt.decode_raw
+mock_bound     :: mt.bound
 
 // A number's decimal digits, or a tag number's past its `#`.
 mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
@@ -112,11 +90,6 @@ MOCK_NAMES_AHEAD_FMT := tape.Format {
 	room      = mock_room,
 	same_text = mock_same_text,
 	key_hash  = mock_key_hash,
-}
-
-mock_bound :: proc "contextless" (src: []u8, depth: u64) -> u64 {
-	_ = depth
-	return u64(len(src)) + 2
 }
 
 mock_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {

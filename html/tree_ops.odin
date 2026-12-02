@@ -530,9 +530,9 @@ reconstruct :: proc(t: ^Html_Tree) {
 		i -= 1
 	}
 	taken_to := t.taken_to
-	for ; i < n && !t.oom && !t.too_deep; i += 1 {
+	for ; i < n && !t.oom && !t.too_many && !t.too_deep; i += 1 {
 		c := clone_node(t, t.active[i])
-		if !insert_node(t, c) {
+		if c == 0 || !insert_node(t, c) {
 			break
 		}
 		t.active[i] = c

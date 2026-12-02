@@ -40,13 +40,10 @@ direct_out_of :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Dir
 
 @(private = "file")
 projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, total_files: int) -> bool {
+	if o.dups == .First { return true }
 	if cfg.to_tabular { return !can_direct_tabular(o, cfg, cfg.to_spec) || total_files > 1 }
-	if cfg.color || o.color_mode == .Always || o.join || o.raw0 || o.sort_keys || o.ascii || o.exit_status || cfg.to_non_json || cfg.to_render != .None || o.seq || o.where_mode {
+	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true
-	}
-	if o.raw {
-		if o.compact { return false }
-		return plan == nil || (plan.hints.projection.shape != .Single && plan.hints.projection.shape != .Stream)
 	}
 	return !o.compact
 }
@@ -270,7 +267,7 @@ make_exec_opts :: proc(
 	sp_hint := &plan.hints.split if plan != nil else nil
 	has_count := sh.each_prog != nil && sp_hint != nil && sp_hint.kind == .Length && sp_hint.has_each
 	fast_each := sh.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
-	collect_compact := sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && !o.join && !o.raw0 && !o.sort_keys && !o.ascii && o.compact && !cfg.color && !o.seq && !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
+	collect_compact := sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && o.compact && is_plain_json_output(o, cfg)
 	need_idx := sh.need_record_index
 	fast_main := sh.fast_json if (sh.ident_main || sh.direct_num_pred.active || (plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None)) else .None
 	return {
@@ -318,6 +315,141 @@ select_direct_emit :: proc(sh: ^Shared_Query_State, cfg: ^Render_Config, osink: 
 		return {fn = direct_tab_nl_emit, data = &sh.direct_tab}
 	}
 	return base_emit
+}
+
+@(private = "file")
+exec_query_dups_first :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	osink: ^Out_Stream,
+	emit: engine.Emitter,
+	qw: ^Quarantine_Writer,
+	b: []u8,
+	disp: string,
+	sp: engine.Spec,
+	eff_fr: engine.Framing,
+	ro: tape.Options,
+	fidx: int,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> engine.Exec_Result {
+	if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+		return {err = .Write_Error}
+	}
+	e, _ := engine.entry_of_spec(sp)
+	skip_active := !sh.is_jp && (o.skip_bad || eff_fr == .Seq)
+	eval_one_doc :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		return eval_jp_doc(worker, doc, meta, emit) if sh.is_jp else eval_jq_doc(worker, doc, meta, emit)
+	}
+
+	if e.tabular {
+		doc, berr := engine.build(b, sp, ro, alloc)
+		if berr != nil {
+			return {err = .Read_Error, read_err = berr}
+		}
+		dv, ds := query.document_value(&worker.h, doc, owned = true)
+		if ds != .Ok {
+			tape.destroy_document(&doc)
+			return {err = .Failed}
+		}
+		defer query.release(&worker.h, dv)
+		res: engine.Exec_Result
+		if query.type_of(dv) != .Array {
+			return res
+		}
+		c, cs := query.cursor_open(&worker.h, dv)
+		if cs != .Ok { return {err = .Failed} }
+		defer query.cursor_close(&c)
+		rec_idx := u64(0)
+		for {
+			ck, row_v, more, ns := query.cursor_next(&worker.h, &c)
+			if ns != .Ok || !more { break }
+			query.release(&worker.h, ck)
+			meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = rec_idx}
+			worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = disp, disp, i64(rec_idx) + 2
+			ee: engine.Exec_Error
+			if sh.is_jp {
+				ee = eval_jp_value(worker, row_v, meta, emit)
+				query.release(&worker.h, row_v)
+			} else {
+				ee = run_prog_on_value(worker, &worker.run, row_v, meta, emit, cfg, true)
+				if ee == .Failed {
+					report_jq_record_error(sh, worker, meta, true)
+					ee = .None
+				} else {
+					merge_worker_outcome(sh, worker, order_key_of(meta), ee, true, rec_failed = false)
+				}
+			}
+			res.records += 1
+			rec_idx += 1
+			if ee != .None {
+				res.err = ee
+				return res
+			}
+		}
+		return res
+	}
+
+	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
+		it, ok := rec_loop_open(b, sp, eff_fr, ro, skip_active, disp, io.Writer{}, alloc)
+		if !ok {
+			return {err = .Read_Error, read_err = it.open_err}
+		}
+		defer rec_loop_close(&it)
+		res: engine.Exec_Result
+		rec_no := i64(0)
+		for rec, rinfo, rerr in rec_loop_next(&it) {
+			rec_no += 1
+			if rerr != nil {
+				res.bad_records += 1
+				if skip_active {
+					_ = out_stream_flush(osink)
+					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, rerr, rec, sp, alloc, b) }
+					continue
+				}
+				return {err = .Read_Error, read_err = rerr, bad_records = res.bad_records}
+			}
+			doc, berr := engine.build(rec, sp, ro, alloc)
+			if berr != nil {
+				res.bad_records += 1
+				if skip_active {
+					_ = out_stream_flush(osink)
+					_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = true, place_src = b, place_off = rinfo.lo)
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, b, rinfo.lo) }
+					continue
+				}
+				if f, is_f := berr.(tape.Fault); is_f && f.at != tape.NO_BYTE {
+					f.at += rinfo.lo
+					berr = f
+				}
+				return {err = .Read_Error, read_err = berr, bad_records = res.bad_records}
+			}
+			meta := engine.Record_Meta{file_index = fidx, file_path = disp, lo = rinfo.lo, hi = rinfo.hi, record_index = res.records, raw_bytes = rec}
+			ee := eval_one_doc(sh, worker, &doc, meta, emit)
+			tape.destroy_document(&doc)
+			res.records += 1
+			if ee != .None {
+				res.err = ee
+				return res
+			}
+		}
+		if it.tail_err != nil {
+			return {err = .Read_Error, read_err = it.tail_err, bad_records = res.bad_records}
+		}
+		return res
+	}
+
+	doc, berr := engine.build(b, sp, ro, alloc)
+	if berr != nil {
+		return {err = .Read_Error, read_err = berr}
+	}
+	defer tape.destroy_document(&doc)
+	meta := engine.Record_Meta{file_index = fidx, file_path = disp, lo = 0, hi = u64(len(b)), record_index = 0, raw_bytes = b}
+	ee := eval_one_doc(sh, worker, &doc, meta, emit)
+	return {err = ee, records = 1}
 }
 
 @(private)
@@ -379,6 +511,13 @@ exec_query_on_bytes :: proc(
 			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
 			pin_applied = true
 		}
+	}
+
+	if o.dups == .First {
+		if pin_active && !pin_applied {
+			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
+		}
+		return exec_query_dups_first(o, cfg, sh, worker, osink, emit, qw, b, disp, sp, eff_fr, ro, fidx, stderr_w, alloc), EXIT_OK
 	}
 
 	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && dec.parallel && can_direct_tabular_route(o, cfg, plan, sp, total_files))
@@ -562,7 +701,7 @@ try_run_files_parallel :: proc(
 		}
 	}
 	direct_guard := plan_ptr.hints.projection.shape != .None && projection_direct_blocked(o, cfg, plan_ptr, 1)
-	if !(same_spec && parallel_allowed && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc)) {
+	if !(same_spec && parallel_allowed && o.dups != .First && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc)) {
 		return EXIT_OK, false
 	}
 	finputs := make([]engine.File_Input, len(paths), alloc)
@@ -570,9 +709,10 @@ try_run_files_parallel :: proc(
 	loaded_n, open_failed := 0, false
 	seen_non_empty_json := false
 	for p, idx in paths {
-		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc)
-		if !rok { open_failed = true; break }
 		sp, fr := detect_file_spec(o, p)
+		fe_p, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(p, stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = fe_p.binary)
+		if !rok { open_failed = true; break }
 		if e, ok_e := engine.entry_of_spec(sp); ok_e && e.id == .Json && len(v.data) > 0 {
 			if seen_non_empty_json && has_utf8_bom(v.data) {
 				input_view_release(&v)

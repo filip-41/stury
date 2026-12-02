@@ -131,7 +131,7 @@ Shared_Query_State :: struct {
 	stderr_w:          io.Writer,
 	stderr_lock:       sync.Mutex,
 	alloc:             runtime.Allocator,
-	alloc_lock:        sync.Mutex,
+	alloc_guard:       Locked_Allocator,
 	locked_alloc:      runtime.Allocator,
 	pool_lock:         sync.Mutex,
 	free_workers:      [dynamic]^Query_Worker,
@@ -157,7 +157,13 @@ Hook_Ctx :: struct {
 	pending_raw_line:   i64,
 	pipe_json:          bool,
 	pipe_lines_prev:    i64,
+	pipe_col_prev:      i64,
 	pipe_buf:           [dynamic]u8,
+	slurp_inputs:       bool,
+	slurp_done:         bool,
+	quiet_parse_err:    bool,
+	has_data_err:       bool,
+	open_err_msg:       string,
 	json_streamer:      Json_Streamer,
 	json_streamer_open: bool,
 	osink:              ^Out_Stream,
@@ -248,65 +254,37 @@ Query_Worker :: struct {
 }
 
 @(private = "file")
+is_ident_char :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+@(private = "file")
 parse_select_tonumber_pred :: proc(o: ^Options, plan: ^query.Plan) -> engine.Numeric_Pred {
-	if o == nil || o.from_file || o.exit_status || o.where_mode || plan == nil || len(plan.serial_why) > 0 {
-		return {}
-	}
+	if o == nil || o.from_file || o.exit_status || o.where_mode || plan == nil || len(plan.serial_why) > 0 { return {} }
 	cw := &plan.hints.conditional
-	if !cw.active || cw.cmp.op != .None || len(cw.pred_demand.paths) != 1 || len(cw.pred_demand.paths[0].steps) != 1 {
-		return {}
-	}
+	if !cw.active || cw.cmp.op != .None || len(cw.pred_demand.paths) != 1 || len(cw.pred_demand.paths[0].steps) != 1 { return {} }
 	field_name, is_name := cw.pred_demand.paths[0].steps[0].(tape.Name)
-	if !is_name || len(field_name) == 0 {
-		return {}
-	}
 	ft, has_f := o.filter.?
-	if !has_f {
-		return {}
-	}
+	if !is_name || len(field_name) == 0 || !has_f { return {} }
 	s := strings.trim_space(ft)
-	if !strings.has_prefix(s, "select") {
-		return {}
-	}
+	if !strings.has_prefix(s, "select") { return {} }
 	s = strings.trim_space(s[len("select"):])
-	if len(s) < 2 || s[0] != '(' || s[len(s) - 1] != ')' {
-		return {}
-	}
+	if len(s) < 2 || s[0] != '(' || s[len(s) - 1] != ')' { return {} }
 	inner := strings.trim_space(s[1 : len(s) - 1])
-	wrapped := false
-	if len(inner) > 0 && inner[0] == '(' {
-		wrapped = true
-		inner = strings.trim_space(inner[1:])
-	}
-	if len(inner) == 0 || inner[0] != '.' {
-		return {}
-	}
-	inner = inner[1:]
-	if !strings.has_prefix(inner, string(field_name)) {
-		return {}
-	}
-	rest := inner[len(field_name):]
-	// Ensure field identifier ends here (not a prefix of a longer identifier).
-	if len(rest) > 0 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= '0' && rest[0] <= '9') || rest[0] == '_') {
-		return {}
-	}
+	wrapped := len(inner) > 0 && inner[0] == '('
+	if wrapped { inner = strings.trim_space(inner[1:]) }
+	if len(inner) == 0 || inner[0] != '.' || !strings.has_prefix(inner[1:], string(field_name)) { return {} }
+	rest := inner[1 + len(field_name):]
+	if len(rest) > 0 && is_ident_char(rest[0]) { return {} }
 	rest = strings.trim_space(rest)
-	if len(rest) == 0 || rest[0] != '|' {
-		return {}
-	}
+	if len(rest) == 0 || rest[0] != '|' { return {} }
 	rest = strings.trim_space(rest[1:])
-	if !strings.has_prefix(rest, "tonumber") {
-		return {}
-	}
+	if !strings.has_prefix(rest, "tonumber") { return {} }
 	rest = rest[len("tonumber"):]
-	if len(rest) > 0 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= '0' && rest[0] <= '9') || rest[0] == '_') {
-		return {}
-	}
+	if len(rest) > 0 && is_ident_char(rest[0]) { return {} }
 	rest = strings.trim_space(rest)
 	if wrapped {
-		if len(rest) == 0 || rest[0] != ')' {
-			return {}
-		}
+		if len(rest) == 0 || rest[0] != ')' { return {} }
 		rest = strings.trim_space(rest[1:])
 	}
 	op := query.Compare_Op.None
@@ -320,14 +298,9 @@ parse_select_tonumber_pred :: proc(o: ^Options, plan: ^query.Plan) -> engine.Num
 	case: return {}
 	}
 	num_s := strings.trim_space(rest)
-	if len(num_s) == 0 {
-		return {}
-	}
-	// Reject non-numeric trailing characters or hex/underscore literals.
+	if len(num_s) == 0 { return {} }
 	for c in transmute([]u8)num_s {
-		if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
-			return {}
-		}
+		if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') { return {} }
 	}
 	if !strings.contains_any(num_s, ".eE+") {
 		if iv, ok_i := strconv.parse_i64_of_base(num_s, 10); ok_i {
@@ -345,11 +318,28 @@ parse_json_for_jq :: proc(_: rawptr, src: []u8, budget: tape.Budget, alloc: runt
 	return engine.build(src, engine.spec_of_id(.Json), {budget = budget}, alloc)
 }
 
-@(private = "file")
-locked_alloc_fn :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	sh := (^Shared_Query_State)(data)
-	sync.mutex_guard(&sh.alloc_lock)
-	return sh.alloc.procedure(sh.alloc.data, mode, size, alignment, old_ptr, old_size, loc)
+@(private)
+Locked_Allocator :: struct {
+	lock:  sync.Mutex,
+	inner: runtime.Allocator,
+}
+
+@(private)
+locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator) -> runtime.Allocator {
+	l.inner = inner
+	if inner.procedure == runtime.heap_allocator().procedure { return inner }
+	alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		g := (^Locked_Allocator)(data)
+		sync.mutex_guard(&g.lock)
+		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+	}
+	return {procedure = alloc_proc, data = l}
+}
+
+@(private)
+is_plain_json_output :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> bool {
+	return !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq &&
+		!cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
 }
 
 @(private = "file")
@@ -386,7 +376,7 @@ shared_query_init_base :: proc(o: ^Options, cfg: ^Render_Config, osink: ^Out_Str
 		stderr_w    = stderr_w,
 		alloc       = alloc,
 	}
-	sh.locked_alloc = alloc if alloc.procedure == runtime.heap_allocator().procedure else runtime.Allocator{procedure = locked_alloc_fn, data = sh}
+	sh.locked_alloc = locked_allocator_of(&sh.alloc_guard, alloc)
 	sh.free_workers = make([dynamic]^Query_Worker, sh.locked_alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 	return sh
@@ -407,7 +397,7 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	sh.need_record_index = .Position in plan.serial
 	sh.serial_flags = plan.serial
 	sh.collect_each = plan.hints.split.kind == .Collect
-	if !o.raw && !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq && !cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status && !o.skip_bad && o.budget == {} {
+	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
 		sh.fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
 	}
 	clone_body :: proc(base: ^jq.Program, body: $T, a: runtime.Allocator) -> ^jq.Program {
@@ -565,13 +555,6 @@ load_shared_aux :: proc(sh: ^Shared_Query_State, o: ^Options, plan: ^query.Plan,
 	defer delete(aux_list, alloc)
 
 	for ws, i in o.with_sources {
-		v, rok := read_input_view(ws.path, nil, stderr_w, alloc, allow_mmap = true)
-		if !rok {
-			for k in 0 ..< i { input_view_release(&views[k]) }
-			delete(views, alloc)
-			return EXIT_USAGE
-		}
-		views[i] = v
 		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
 		if ws.has_fmt {
 			sp, fr = ws.spec, ws.framing
@@ -579,6 +562,14 @@ load_shared_aux :: proc(sh: ^Shared_Query_State, o: ^Options, plan: ^query.Plan,
 			sp, fr = fe.spec, ffr
 		}
 		if o.merge_keys && sp == engine.spec_of_id(.Yaml) { sp = engine.spec_of_id(.Yaml_Merge) }
+		w_entry, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(ws.path, nil, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = w_entry.binary)
+		if !rok {
+			for k in 0 ..< i { input_view_release(&views[k]) }
+			delete(views, alloc)
+			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
+		}
+		views[i] = v
 		aux_list[i] = {name = ws.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil), framing = fr}
 	}
 	sh.aux_views = views
@@ -748,12 +739,12 @@ hook_msg :: proc(sh: ^Shared_Query_State, v: query.Value, h: ^query.Heap, is_deb
 	defer delete(buf)
 	if is_debug {
 		append(&buf, "[\"DEBUG:\",")
-		_ = query.write_json(h, &buf, v, {double = jq_double, too_deep = TOO_DEEP_TEXT})
+		_ = query.write_json(h, &buf, v, {double = jq.jq_double, too_deep = TOO_DEEP_TEXT})
 		append(&buf, "]\n")
 	} else if query.type_of(v) == .String {
 		append(&buf, query.text_of(v))
 	} else {
-		_ = query.write_json(h, &buf, v, {double = jq_double, too_deep = TOO_DEEP_TEXT})
+		_ = query.write_json(h, &buf, v, {double = jq.jq_double, too_deep = TOO_DEEP_TEXT})
 	}
 	sync.mutex_guard(&sh.stderr_lock)
 	_, _ = io.write(sh.stderr_w, buf[:])

@@ -25,43 +25,11 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 @(private)
 number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
 	if intrinsics.expect(t.role != .Tag_Number, true) {
-		p := raw_data(src)[t.lo:]
-		b := p[0]
+		span := src[t.lo:t.lo + u64(t.n)]
 		if t.spelling & tape.NUMBER_KIND == NUMBER_INT {
-			if b < 0x80 {
-				return {u64(b), .Int}
-			}
-			if b >= 0xe0 {
-				return {u64(i64(i8(b))), .Int}
-			}
-			switch b {
-			case 0xcc:
-				return {u64(p[1]), .Int}
-			case 0xcd:
-				return {u64(intrinsics.unaligned_load((^u16be)(p[1:]))), .Int}
-			case 0xce:
-				return {u64(intrinsics.unaligned_load((^u32be)(p[1:]))), .Int}
-			case 0xcf:
-				u := u64(intrinsics.unaligned_load((^u64be)(p[1:])))
-				return {u, .Int if u <= u64(max(i64)) else .Uint}
-			case 0xd0:
-				return {u64(i64(i8(p[1]))), .Int}
-			case 0xd1:
-				return {u64(i64(i16(intrinsics.unaligned_load((^u16be)(p[1:]))))), .Int}
-			case 0xd2:
-				return {u64(i64(i32(intrinsics.unaligned_load((^u32be)(p[1:]))))), .Int}
-			case 0xd3:
-				return {u64(i64(intrinsics.unaligned_load((^u64be)(p[1:])))), .Int}
-			}
-		} else {
-			if b == 0xcb {
-				return {u64(intrinsics.unaligned_load((^u64be)(p[1:]))), .Float}
-			}
-			if b == 0xca {
-				u := u32(intrinsics.unaligned_load((^u32be)(p[1:])))
-				return {transmute(u64)f64(transmute(f32)u), .Float}
-			}
+			return integer_value(span)
 		}
+		return {float_bits(span), .Float}
 	}
 	return number_value(src, t)
 }

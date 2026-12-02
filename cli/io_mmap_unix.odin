@@ -94,6 +94,21 @@ write_stdout_direct :: proc(p: []u8) -> (handled: bool, err: os.Error) {
 	return true, nil
 }
 
+@(private)
+sync_parent_dir :: proc(dir: string, alloc: runtime.Allocator) {
+	cdir, cerr := strings.clone_to_cstring(dir, alloc)
+	if cerr != nil {
+		return
+	}
+	defer delete(cdir, alloc)
+	dfd := posix.open(cdir, {.DIRECTORY, .CLOEXEC})
+	if dfd < 0 {
+		return
+	}
+	_ = posix.fsync(dfd)
+	posix.close(dfd)
+}
+
 format_os_error :: proc(err: os.Error) -> string {
 	if pe, is_pe := err.(os.Platform_Error); is_pe {
 		if s := posix.strerror(posix.Errno(i32(pe))); s != nil {

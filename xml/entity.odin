@@ -197,7 +197,7 @@ measure :: proc "contextless" (d: ^Dtd, i: u32, nest: int) -> (size: u64, flags:
 				if k != .None {
 					return 0, {}, k, dt
 				}
-				size = saturating_add(size, s)
+				size = saturating_add(size, max(s, 1))
 				flags += f
 			}
 			e = &d.entities[i]
@@ -213,10 +213,8 @@ measure :: proc "contextless" (d: ^Dtd, i: u32, nest: int) -> (size: u64, flags:
 	if .Markup in flags && (.Lit_Stored in e.flags || .Stored in e.flags && respelled(raw_data(d.src)[e.lit_lo:][:e.lit_n])) {
 		flags += {.Respelled}
 	}
-	if d.sealed {
-		e.size = size
-		e.flags += flags + {.Measured}
-	}
+	e.size = size
+	e.flags += flags + {.Measured}
 	return
 }
 
@@ -319,10 +317,11 @@ respelled :: proc "contextless" (lit: []u8) -> bool #no_bounds_check {
 
 // The bytes that hold the decode of `span`, a run of `src` or of a replacement text that may refer to the entities of
 // `v`: its length, with each reference to an entity whose text is read counted at its replacement text's size.
+// Stops immediately once the accumulated size passes `limit`.
 @(private)
-expansion_room :: proc "contextless" (v: ^Dtd_View, src, span: []u8, nest := 0) -> u64 #no_bounds_check {
+expansion_room :: proc "contextless" (v: ^Dtd_View, src, span: []u8, nest := 0, limit := max(u64)) -> u64 #no_bounds_check {
 	room := u64(len(span))
-	if nest >= MAX_NEST {
+	if nest >= MAX_NEST || room > limit {
 		return room
 	}
 	for i := 0; i < len(span); i += 1 {
@@ -345,7 +344,10 @@ expansion_room :: proc "contextless" (v: ^Dtd_View, src, span: []u8, nest := 0) 
 		if j == NO_DECL {
 			if .Html in v.flags {
 				if value, ok := spell.entity_named(name); ok {
-					room += u64(len(value))
+					room = saturating_add(room, u64(len(value)))
+					if room > limit {
+						return room
+					}
 				}
 			}
 			continue
@@ -354,8 +356,11 @@ expansion_room :: proc "contextless" (v: ^Dtd_View, src, span: []u8, nest := 0) 
 		if e.flags & {.External, .Unparsed} != {} {
 			continue
 		}
-		size := e.size if .Measured in e.flags else expansion_room(v, src, entity_text(v, src, e), nest + 1)
+		size := e.size if .Measured in e.flags else expansion_room(v, src, entity_text(v, src, e), nest + 1, limit)
 		room = saturating_add(room, size)
+		if room > limit {
+			return room
+		}
 	}
 	return room
 }

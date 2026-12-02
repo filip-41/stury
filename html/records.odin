@@ -19,9 +19,6 @@ Records :: struct {
 	member_scan:     tape.Node_Index,
 	member_solo:     tape.Node_Index,
 	member_solo_val: tape.Node_Index,
-	members_remain:  u32,
-	dups:            tape.Duplicates,
-	given:           bool,
 }
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Html, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
@@ -230,19 +227,8 @@ held_send :: #force_inline proc(st: ^Held_Replay($H), tok: tape.Token, $on: proc
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when .Keeps in C {
 		if st.keep != 0 {
-			K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-			Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-			IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-			when .Rooms in IC {
-				if tok.kind != .End && tok.role <= .Key {
-					inner := (^Inner)(hook.keeps_inner(st.h))
-					if uintptr(st.regs.a) == hook.rooms_end(inner) && !hook.rooms_grow(inner, st.regs, tok.lo) {
-						return .Stop, hook.walk_result(tok.lo, hook.WALK_NO_MEMORY), true
-					}
-				}
-			}
-			ia: hook.Action
-			if st.keep_stubs { st.regs^, ia = hook.keeps_give(st.h, st.regs^, tok, true) } else { st.regs^, ia = hook.keeps_give(st.h, st.regs^, tok, false) }
+			ia, oom := keeps_deliver(st.h, st.regs, tok, st.keep_stubs)
+			if oom { return .Stop, hook.walk_result(tok.lo, hook.WALK_NO_MEMORY), true }
 			if ia == .Stop { return .Stop, hook.walk_result(tok.lo, hook.WALK_STOPPED), true }
 			return ia, 0, false
 		}

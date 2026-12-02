@@ -819,11 +819,68 @@ gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr,
 
 @(private = "file")
 is_skip_tag :: proc "contextless" (tag_key, tag: string) -> bool {
-	value, found := tag_lookup(tag, tag_key)
-	if !found && tag_key != SHARED_TAG {
+	value, found := tag_value(tag, tag_key)
+	return found && value == "-"
+}
+
+// Parsed struct-member tag metadata without allocation (escaped names keep raw `head` with `escaped = true`).
+Tag_Info :: struct {
+	head:       string,
+	skip:       bool,
+	escaped:    bool,
+	required:   bool,
+	omit_empty: bool,
+	omit_unset: bool,
+}
+
+// Looks up `tag_key` in struct tag `tag`, falling back to `"stury"` when `tag_key` is absent.
+@(require_results)
+tag_value :: proc "contextless" (tag, tag_key: string) -> (value: string, found: bool) {
+	if value, found = tag_lookup(tag, tag_key); !found && tag_key != SHARED_TAG {
 		value, found = tag_lookup(tag, SHARED_TAG)
 	}
-	return found && value == "-"
+	return
+}
+
+// Parses a member tag under `tag_key` (falling back to `"stury"`): `"-"` sets `skip`, otherwise splits
+// `head,flag,...` (honoring `\` escapes in `head`). Returns `ok = false` on any unrecognized flag.
+@(require_results)
+tag_parse :: proc "contextless" (tag, tag_key: string) -> (info: Tag_Info, ok: bool) {
+	value, found := tag_value(tag, tag_key)
+	if !found {
+		return {}, true
+	}
+	if value == "-" {
+		return {skip = true}, true
+	}
+	i := 0
+	for ; i < len(value) && value[i] != ','; i += 1 {
+		if value[i] == '\\' && i + 1 < len(value) {
+			info.escaped = true
+			i += 1
+		}
+	}
+	info.head = value[:i]
+	flags := value[min(i + 1, len(value)):]
+	for len(flags) > 0 {
+		k := 0
+		for k < len(flags) && flags[k] != ',' {
+			k += 1
+		}
+		switch flags[:k] {
+		case "":
+		case "omitempty":
+			info.omit_empty = true
+		case "omitunset":
+			info.omit_unset = true
+		case "required":
+			info.required = true
+		case:
+			return {}, false
+		}
+		flags = flags[min(k + 1, len(flags)):]
+	}
+	return info, true
 }
 
 @(private = "file")
@@ -843,31 +900,23 @@ Member_Tag :: struct {
 // write reads. False for any other flag (or OOM, with `b.err` set).
 @(private = "file")
 member_tag :: proc(b: ^Builder, name, tag: string) -> (t: Member_Tag, ok: bool) {
-	value, found := tag_lookup(tag, b.tag)
-	if !found && b.tag != SHARED_TAG {
-		value, found = tag_lookup(tag, SHARED_TAG)
+	info, pok := tag_parse(tag, b.tag)
+	if !pok {
+		return {}, false
 	}
-	if found && value == "-" {
+	if info.skip {
 		return {skip = true}, true
 	}
-	i := 0
-	escaped := false
-	for ; i < len(value) && value[i] != ','; i += 1 {
-		if value[i] == '\\' && i + 1 < len(value) {
-			escaped = true
-			i += 1
-		}
-	}
-	if i > 0 {
-		if !escaped {
-			t.name = value[:i]
+	if len(info.head) > 0 {
+		if !info.escaped {
+			t.name = info.head
 		} else {
 			t.lo, t.spelled = len(b.strings), true
-			for k := 0; k < i; k += 1 {
-				if value[k] == '\\' && k + 1 < i {
+			for k := 0; k < len(info.head); k += 1 {
+				if info.head[k] == '\\' && k + 1 < len(info.head) {
 					k += 1
 				}
-				if !b_push(b, &b.strings, value[k]) {
+				if !b_push(b, &b.strings, info.head[k]) {
 					return {}, false
 				}
 			}
@@ -883,25 +932,7 @@ member_tag :: proc(b: ^Builder, name, tag: string) -> (t: Member_Tag, ok: bool) 
 	} else {
 		t.name = name
 	}
-	flags := value[min(i + 1, len(value)):]
-	for len(flags) > 0 {
-		k := 0
-		for k < len(flags) && flags[k] != ',' {
-			k += 1
-		}
-		switch flags[:k] {
-		case "":
-		case "omitempty":
-			t.omit_empty = true
-		case "omitunset":
-			t.omit_unset = true
-		case "required":
-			t.required = true
-		case:
-			return {}, false
-		}
-		flags = flags[min(k + 1, len(flags)):]
-	}
+	t.required, t.omit_empty, t.omit_unset = info.required, info.omit_empty, info.omit_unset
 	return t, true
 }
 

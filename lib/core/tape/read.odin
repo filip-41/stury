@@ -35,11 +35,10 @@ needs_decode :: #force_inline proc "contextless" (f: ^Format, t: Token) -> bool 
 	return text_decodes(t) || t.kind == .Number && .Binary in f.caps
 }
 
-// `node_text_of` for node `at` of `doc`, false for `NO_NODE`.
-// Invariant: `at` is `NO_NODE` or a valid index in `doc.nodes`.
+// `node_text_of` for node `at` of `doc`, false for `NO_NODE` or an out-of-range index.
 @(private = "file", require_results)
 node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) -> (s: string, ok: bool) #no_bounds_check {
-	if at == NO_NODE {
+	if intrinsics.expect(uint(at) >= uint(len(doc.nodes)), false) {
 		return "", false
 	}
 	when ODIN_ENDIAN == .Little {

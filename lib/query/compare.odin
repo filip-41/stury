@@ -435,6 +435,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 		}
 		delete(st.dyn)
 	}
+	limit := depth_limit(h)
 	push_eq(h, &st, retain(a), retain(b)) or_return
 	for small_stack_len(&st) > 0 {
 		f := small_stack_top(&st)
@@ -446,7 +447,16 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 				continue
 			}
 			x = retain(items_of(f.a)[f.i]) if f.a.kind == .Array else (element(h, f.a, f.i) or_return)
-			y = retain(items_of(f.b)[f.i]) if f.b.kind == .Array else (element(h, f.b, f.i) or_return)
+			if f.b.kind == .Array {
+				y = retain(items_of(f.b)[f.i])
+			} else {
+				ys: Status
+				y, ys = element(h, f.b, f.i)
+				if ys != .Ok {
+					release(h, x)
+					return false, ys
+				}
+			}
 			f.i += 1
 		} else if f.a.kind == .Object {
 			if f.i >= f.n {
@@ -468,21 +478,26 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 				small_stack_pop(&st)
 				continue
 			}
-			y = member(h, f.b, text_of(k)) or_return
+			ys: Status
+			y, ys = member(h, f.b, text_of(k))
 			release(h, k)
+			if ys != .Ok {
+				release(h, vx)
+				return false, ys
+			}
 			if y.kind == .Absent {
 				release(h, vx)
 				return false, .Ok
 			}
 			x = vx
 		}
+		if small_stack_len(&st) > limit {
+			release(h, x)
+			release(h, y)
+			return false, fail(h, .Depth, .Equal)
+		}
 		same, open = equal_head(h, x, y)
 		if open {
-			if small_stack_len(&st) > depth_limit(h) {
-				release(h, x)
-				release(h, y)
-				return false, fail(h, .Depth, .Equal)
-			}
 			push_eq(h, &st, x, y) or_return
 			continue
 		}
@@ -511,10 +526,11 @@ equal_head :: proc(h: ^Heap, a, b: Value) -> (same, open: bool) {
 		if a.kind == b.kind && a.p == b.p && (a.kind != .Node || (a.n == b.n && (^Doc_Block)(a.p).doc.partial == nil)) && (a.kind != .Overlay || a.n == b.n) {
 			return true, false
 		}
-		if length_of(h, a) != length_of(h, b) {
+		na := length_of(h, a)
+		if na != length_of(h, b) {
 			return false, false
 		}
-		return true, true
+		return true, na > 0
 	}
 	return true, false
 }

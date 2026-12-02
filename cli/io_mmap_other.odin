@@ -27,6 +27,9 @@ write_stdout_direct :: proc(_: []u8) -> (bool, os.Error) {
 	return false, nil
 }
 
+@(private)
+sync_parent_dir :: proc(_: string, _: runtime.Allocator) {}
+
 format_os_error :: proc(err: os.Error) -> string {
 	if ge, is_ge := err.(os.General_Error); is_ge {
 		#partial switch ge {

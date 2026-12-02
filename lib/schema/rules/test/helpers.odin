@@ -1,8 +1,8 @@
 package rules_test
 
-import "core:math"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import mt "stury:test/mock_tape"
 
 // Format-free mock formats, lightweight JSON-like parser, and synthetic document builders
 // for `lib/schema/rules` root unit tests (zero format-package imports).
@@ -58,12 +58,7 @@ MOCK_FIRST_FMT := tape.Format {
 	key_hash  = mock_hash,
 }
 
-mock_bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (u8, u8) {
-	if t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
+mock_bounds :: mt.bounds_quoted
 
 mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	if t.kind == .Number {
@@ -97,8 +92,7 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 		if len(buf) < len(raw) {
 			return "", false
 		}
-		n := copy(buf, raw)
-		return string(buf[:n]), true
+		return string(buf[:copy(buf, raw)]), true
 	}
 	if t.spelling & MOCK_INTERIOR_KEY != 0 {
 		raw := src[t.lo:][:t.n]
@@ -111,20 +105,7 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 		return string(buf[at:]), true
 	}
 	if t.spelling & tape.SPELLING_PLACED != 0 {
-		if len(buf) < 24 {
-			return "", false
-		}
-		v := t.lo
-		at := len(buf)
-		for {
-			at -= 1
-			buf[at] = '0' + u8(v % 10)
-			v /= 10
-			if v == 0 {
-				break
-			}
-		}
-		return string(buf[at:]), true
+		return mt.decode_placed_decimal(t.lo, buf)
 	}
 	raw := src[t.lo:][:t.n]
 	if t.spelling & tape.SPELLING_DECODE == 0 {
@@ -133,48 +114,21 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 	if len(buf) < len(raw) {
 		return "", false
 	}
-	w := 0
-	for i := 0; i < len(raw); i += 1 {
-		if raw[i] == '\\' && i + 1 < len(raw) {
-			i += 1
-			switch raw[i] {
-			case 'n':  buf[w] = '\n'
-			case 't':  buf[w] = '\t'
-			case 'r':  buf[w] = '\r'
-			case '"':  buf[w] = '"'
-			case '\\': buf[w] = '\\'
-			case:      buf[w] = raw[i]
-			}
-		} else {
-			buf[w] = raw[i]
-		}
-		w += 1
-	}
-	return string(buf[:w]), true
+	return mt.unescape_json(raw, buf)
 }
 
 mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	raw := src[t.lo:][:t.n]
-	nk := t.spelling & tape.NUMBER_KIND
-	switch nk {
+	switch t.spelling & tape.NUMBER_KIND {
 	case MOCK_NUM_FAIL, MOCK_NUM_WIDE:
 		return {kind = .Wide}
 	case MOCK_NUM_INT, MOCK_NUM_UINT:
-		if n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n)); ok {
-			return n
-		}
-		return {kind = .Wide}
+		return mt.number_strict(src, t)
 	case MOCK_NUM_FLOAT_BIN:
-		s := string(raw)
-		switch s {
-		case "NaN":         return {bits = transmute(u64)math.nan_f64(), kind = .Float}
-		case "Inf", "+Inf": return {bits = transmute(u64)math.inf_f64(1), kind = .Float}
-		case "-Inf":        return {bits = transmute(u64)math.inf_f64(-1), kind = .Float}
+		if num, ok := mt.parse_special_float(string(raw)); ok {
+			return num
 		}
-		if n, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n)); ok {
-			return n
-		}
-		return {kind = .Wide}
+		return mt.number_strict(src, t)
 	}
 	lo, hi := t.lo, t.lo + u64(t.n)
 	s := string(raw)
@@ -183,10 +137,8 @@ mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 		lo += 1
 		hi -= 1
 	}
-	switch s {
-	case "NaN":         return {bits = transmute(u64)math.nan_f64(), kind = .Float}
-	case "Inf", "+Inf": return {bits = transmute(u64)math.inf_f64(1), kind = .Float}
-	case "-Inf":        return {bits = transmute(u64)math.inf_f64(-1), kind = .Float}
+	if num, ok := mt.parse_special_float(s); ok {
+		return num
 	}
 	if hi > lo && src[lo] == '+' {
 		lo += 1
@@ -198,331 +150,49 @@ mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 }
 
 mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	ba, bb: [256]u8 = ---, ---
-	sa, oka := mock_decode(src, t, ba[:], nil)
-	sb, okb := mock_decode(other, o, bb[:], nil)
-	if oka && okb {
-		return sa == sb
-	}
-	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+	return mt.same_text_with(src, t, other, o, mock_decode)
 }
 
 mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	buf: [256]u8 = ---
-	if s, ok := mock_decode(src, t, buf[:], nil); ok {
-		return tape.text_hash(transmute([]u8)s)
-	}
-	return tape.text_hash(src[t.lo:][:t.n])
+	return mt.key_hash_with(src, t, mock_decode)
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic document builder
+// Synthetic document builder & parser (thin wrappers over `test/mock_tape`)
 // ---------------------------------------------------------------------------
 
-Doc_Store :: struct {
-	src:    [dynamic]u8,
-	nodes:  [dynamic]tape.Node,
-	counts: [dynamic]tape.Child_Count,
-	ext:    ^tape.Doc_Ext,
-	doc:    tape.Document,
-}
-
-doc_store_destroy :: proc(ds: ^Doc_Store) {
-	if ds.ext != nil {
-		if tab, ok := ds.ext.format.(tape.Tabular_Ext); ok {
-			delete(tab.keys)
-			delete(tab.tables)
-		}
-		free(ds.ext)
-		ds.ext = nil
-	}
-	delete(ds.src)
-	delete(ds.nodes)
-	delete(ds.counts)
-}
+Doc_Store         :: mt.Doc_Builder
+doc_store_destroy :: mt.destroy
+doc_str           :: mt.str
+doc_plain         :: mt.plain
+doc_bytes         :: mt.bytes
+doc_num           :: mt.num
+doc_bool          :: mt.bool_val
+doc_null          :: mt.null_val
 
 doc_open :: proc(ds: ^Doc_Store, kind: tape.Kind) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, u8('{') if kind == .Object else u8('['))
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = 1, kind = kind, role = .Value})
-	return idx
+	return mt.open(ds, kind, write_delim = true)
 }
 
-doc_close :: proc(ds: ^Doc_Store, open_idx: tape.Node_Index, children: int, kind: tape.Kind) {
-	append(&ds.src, u8('}') if kind == .Object else u8(']'))
-	ds.nodes[open_idx].n = u32(len(ds.nodes)) - u32(open_idx)
-	ds.nodes[open_idx].spelling = u16(min(children, int(tape.MAX_CHILDREN)))
-	if children >= int(tape.MAX_CHILDREN) {
-		append(&ds.counts, tape.Child_Count{node = open_idx, count = u32(children)})
-	}
-}
-
-doc_str :: proc(ds: ^Doc_Store, role: tape.Role, text: string, extra_sp: u16 = 0) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, text)
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = u32(len(text)), kind = .String, role = role, spelling = extra_sp})
-	return idx
-}
-
-doc_plain :: proc(ds: ^Doc_Store, text: string) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, text)
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = u32(len(text)), kind = .Plain, role = .Value})
-	return idx
-}
-
-doc_bytes :: proc(ds: ^Doc_Store, raw: []u8) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, ..raw)
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = u32(len(raw)), kind = .Bytes, role = .Value})
-	return idx
-}
-
-doc_num :: proc(ds: ^Doc_Store, text: string, spelling: u16 = 0) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, text)
-	idx := tape.Node_Index(len(ds.nodes))
-	sp := spelling
-	if sp == 0 {
-		has_point, has_exp := false, false
-		for b in transmute([]u8)text {
-			if b == '.' { has_point = true } else if b == 'e' || b == 'E' { has_exp = true }
-		}
-		if has_point { sp |= tape.NUMBER_POINT }
-		if has_exp { sp |= tape.NUMBER_EXP }
-	}
-	append(&ds.nodes, tape.Node{lo = lo, n = u32(len(text)), kind = .Number, role = .Value, spelling = sp})
-	return idx
-}
-
-doc_bool :: proc(ds: ^Doc_Store, v: bool) -> tape.Node_Index {
-	s := "true" if v else "false"
-	lo := u64(len(ds.src))
-	append(&ds.src, s)
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = u32(len(s)), kind = .True if v else .False, role = .Value})
-	return idx
-}
-
-doc_null :: proc(ds: ^Doc_Store) -> tape.Node_Index {
-	lo := u64(len(ds.src))
-	append(&ds.src, "null")
-	idx := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = lo, n = 4, kind = .Null, role = .Value})
-	return idx
+doc_close :: proc(ds: ^Doc_Store, open_idx: tape.Node_Index, children: int, _: tape.Kind) {
+	mt.close(ds, open_idx, children, write_delim = true)
 }
 
 doc_finalize :: proc(ds: ^Doc_Store, format: ^tape.Format = nil) {
-	ds.doc = tape.Document {
-		src        = ds.src[:],
-		nodes      = ds.nodes[:],
-		counts     = ds.counts[:],
-		format     = format if format != nil else &MOCK_FMT,
-		ext        = ds.ext,
-		root_close = u64(len(ds.src)),
-	}
+	mt.finalize(ds, format if format != nil else &MOCK_FMT)
 }
 
-// ---------------------------------------------------------------------------
-// Lightweight mock JSON parser (zero format imports)
-// ---------------------------------------------------------------------------
-
-@(private = "file")
-Mock_Parser :: struct {
-	src: []u8,
-	p:   int,
-	ds:  ^Doc_Store,
-}
-
-@(private = "file")
-mp_skip_ws :: proc(mp: ^Mock_Parser) {
-	for mp.p < len(mp.src) {
-		switch mp.src[mp.p] {
-		case ' ', '\t', '\r', '\n':
-			mp.p += 1
-		case:
-			return
-		}
-	}
-}
-
-@(private = "file")
-mp_parse_string :: proc(mp: ^Mock_Parser, role: tape.Role) -> bool {
-	if mp.p >= len(mp.src) || mp.src[mp.p] != '"' { return false }
-	mp.p += 1
-	lo := u64(mp.p)
-	escaped := false
-	for mp.p < len(mp.src) && mp.src[mp.p] != '"' {
-		if mp.src[mp.p] == '\\' {
-			escaped = true
-			mp.p += 2
-			continue
-		}
-		mp.p += 1
-	}
-	if mp.p >= len(mp.src) { return false }
-	n := u32(u64(mp.p) - lo)
-	mp.p += 1
-	sp := tape.SPELLING_QUOTED | (tape.SPELLING_DECODE if escaped else u16(0))
-	append(&mp.ds.nodes, tape.Node{lo = lo, n = n, kind = .String, role = role, spelling = sp})
-	return true
-}
-
-@(private = "file")
-mp_parse_val :: proc(mp: ^Mock_Parser) -> bool {
-	mp_skip_ws(mp)
-	if mp.p >= len(mp.src) { return false }
-	switch mp.src[mp.p] {
-	case '{':
-		lo := u64(mp.p)
-		mp.p += 1
-		idx := tape.Node_Index(len(mp.ds.nodes))
-		append(&mp.ds.nodes, tape.Node{lo = lo, n = 1, kind = .Object, role = .Value})
-		count := 0
-		mp_skip_ws(mp)
-		if mp.p < len(mp.src) && mp.src[mp.p] == '}' {
-			mp.p += 1
-		} else {
-			for {
-				mp_skip_ws(mp)
-				if !mp_parse_string(mp, .Key) { return false }
-				mp_skip_ws(mp)
-				if mp.p >= len(mp.src) || mp.src[mp.p] != ':' { return false }
-				mp.p += 1
-				if !mp_parse_val(mp) { return false }
-				count += 1
-				mp_skip_ws(mp)
-				if mp.p < len(mp.src) && mp.src[mp.p] == ',' { mp.p += 1; continue }
-				if mp.p < len(mp.src) && mp.src[mp.p] == '}' { mp.p += 1; break }
-				return false
-			}
-		}
-		mp.ds.nodes[idx].n = u32(len(mp.ds.nodes)) - u32(idx)
-		mp.ds.nodes[idx].spelling = u16(min(count, int(tape.MAX_CHILDREN)))
-		if count >= int(tape.MAX_CHILDREN) {
-			append(&mp.ds.counts, tape.Child_Count{node = idx, count = u32(count)})
-		}
-		return true
-	case '[':
-		lo := u64(mp.p)
-		mp.p += 1
-		idx := tape.Node_Index(len(mp.ds.nodes))
-		append(&mp.ds.nodes, tape.Node{lo = lo, n = 1, kind = .Array, role = .Value})
-		count := 0
-		mp_skip_ws(mp)
-		if mp.p < len(mp.src) && mp.src[mp.p] == ']' {
-			mp.p += 1
-		} else {
-			for {
-				if !mp_parse_val(mp) { return false }
-				count += 1
-				mp_skip_ws(mp)
-				if mp.p < len(mp.src) && mp.src[mp.p] == ',' { mp.p += 1; continue }
-				if mp.p < len(mp.src) && mp.src[mp.p] == ']' { mp.p += 1; break }
-				return false
-			}
-		}
-		mp.ds.nodes[idx].n = u32(len(mp.ds.nodes)) - u32(idx)
-		mp.ds.nodes[idx].spelling = u16(min(count, int(tape.MAX_CHILDREN)))
-		if count >= int(tape.MAX_CHILDREN) {
-			append(&mp.ds.counts, tape.Child_Count{node = idx, count = u32(count)})
-		}
-		return true
-	case '"':
-		return mp_parse_string(mp, .Value)
-	case 't':
-		if mp.p + 4 <= len(mp.src) && string(mp.src[mp.p:mp.p + 4]) == "true" {
-			append(&mp.ds.nodes, tape.Node{lo = u64(mp.p), n = 4, kind = .True, role = .Value})
-			mp.p += 4
-			return true
-		}
-	case 'f':
-		if mp.p + 5 <= len(mp.src) && string(mp.src[mp.p:mp.p + 5]) == "false" {
-			append(&mp.ds.nodes, tape.Node{lo = u64(mp.p), n = 5, kind = .False, role = .Value})
-			mp.p += 5
-			return true
-		}
-	case 'n':
-		if mp.p + 4 <= len(mp.src) && string(mp.src[mp.p:mp.p + 4]) == "null" {
-			append(&mp.ds.nodes, tape.Node{lo = u64(mp.p), n = 4, kind = .Null, role = .Value})
-			mp.p += 4
-			return true
-		}
-	case:
-		lo := mp.p
-		has_point, has_exp := false, false
-		for mp.p < len(mp.src) {
-			c := mp.src[mp.p]
-			if c == ',' || c == ']' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n' { break }
-			if c == '.' { has_point = true }
-			if c == 'e' || c == 'E' { has_exp = true }
-			mp.p += 1
-		}
-		if mp.p == lo { return false }
-		sp: u16
-		if has_point { sp |= tape.NUMBER_POINT }
-		if has_exp { sp |= tape.NUMBER_EXP }
-		append(&mp.ds.nodes, tape.Node{lo = u64(lo), n = u32(mp.p - lo), kind = .Number, role = .Value, spelling = sp})
-		return true
-	}
-	return false
-}
-
-parse_mock_json :: proc(text: string, format: ^tape.Format = nil) -> (ds: Doc_Store, ok: bool) {
-	append(&ds.src, text)
-	mp := Mock_Parser{src = ds.src[:], ds = &ds}
-	if !mp_parse_val(&mp) {
-		doc_store_destroy(&ds)
-		return {}, false
-	}
-	doc_finalize(&ds, format)
-	return ds, true
+parse_mock_json :: proc(text: string, format: ^tape.Format = nil) -> (Doc_Store, bool) {
+	return mt.parse_json(text, format if format != nil else &MOCK_FMT)
 }
 
 build_tabular_doc :: proc(headers: []string, rows: [][]string) -> (ds: Doc_Store) {
-	ds.ext = new(tape.Doc_Ext)
-	max_cols := len(headers)
-	for row in rows { max_cols = max(max_cols, len(row)) }
-	keys := make([]tape.Token, max_cols)
-	for i in 0 ..< max_cols {
-		if i < len(headers) {
-			lo := u64(len(ds.src))
-			append(&ds.src, headers[i])
-			keys[i] = tape.Token{lo = lo, n = u32(len(headers[i])), kind = .String, role = .Key}
-		} else {
-			keys[i] = tape.Token{lo = u64(i + 1), n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_PLACED}
-		}
-	}
-	root := tape.Node_Index(len(ds.nodes))
-	append(&ds.nodes, tape.Node{lo = 0, n = 1, kind = .Array, role = .Value})
-	first_row := tape.Node_Index(len(ds.nodes))
-	for row in rows {
-		r_idx := tape.Node_Index(len(ds.nodes))
-		append(&ds.nodes, tape.Node{lo = u64(len(ds.src)), n = 1, kind = .Object, role = .Value})
-		for cell in row {
-			lo := u64(len(ds.src))
-			append(&ds.src, cell)
-			append(&ds.nodes, tape.Node{lo = lo, n = u32(len(cell)), kind = .String, role = .Value})
-		}
-		ds.nodes[r_idx].n = u32(len(ds.nodes)) - u32(r_idx)
-		ds.nodes[r_idx].spelling = u16(min(len(row), int(tape.MAX_CHILDREN)))
-	}
-	ds.nodes[root].n = u32(len(ds.nodes)) - u32(root)
-	ds.nodes[root].spelling = u16(min(len(rows), int(tape.MAX_CHILDREN)))
-
-	tables := make([]tape.Table, 1)
-	tables[0] = tape.Table {
-		node        = root,
-		first_row   = first_row,
-		keys_lo     = 0,
-		keys_n      = u32(max_cols),
-		unique_keys = true,
-	}
-	ds.ext.format = tape.Tabular_Ext{tables = tables, keys = keys}
+	mt.build_table(&ds, headers, rows, {
+		unique_keys   = true,
+		key_kind      = .String,
+		cell_kind     = .String,
+		placed_ragged = true,
+	})
 	doc_finalize(&ds)
 	return ds
 }

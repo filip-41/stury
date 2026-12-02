@@ -466,19 +466,3 @@ spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi
 	base := raw_data(src)
 	return kernel.skip_ws(base[lr.pos:], base[hi:]) == base[hi:]
 }
-
-@(private)
-reset_spine_slot :: proc(s: ^Coarse_Chunk_Slot) {
-	clear(&s.out_buf)
-	clear(&s.offs)
-	clear(&s.lens)
-	clear(&s.events)
-	s.records = 0
-	s.emitted_items = 0
-	s.item_count = 0
-	s.err = .None
-	s.read_err = nil
-	s.write_err = nil
-	s.tainted = false
-	s.read_err_fallback = false
-}

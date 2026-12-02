@@ -209,3 +209,30 @@ decimal_fraction_large_exponents_do_not_clamp :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && text == c.want, "%s: got %q (ok=%v), want %q", c.hex, text, ok, c.want)
 	}
 }
+
+@(test)
+bigfloat_exponent_bounds_and_zero_mantissa :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	buf: [64]u8
+
+	// Zero-mantissa bigfloats with exponents past EXPONENT_MAX spell as "0" in O(1) room.
+	for hex in ([]string {
+		"c5 82 1a 000f4240 00",          // 5([1_000_000, 0])
+		"c5 82 3a 000f4240 00",          // 5([-1_000_001, 0])
+		"c5 82 1a 000f4240 c2 42 00 00", // 5([1_000_000, 2(h'0000')])
+	}) {
+		doc, err := cbor.build(testkit.hex(hex), allocator = context.temp_allocator)
+		testing.expectf(t, err == nil, "%s: %v", hex, err)
+		testing.expect_value(t, cbor.text_room(&doc, cbor.ROOT), 2)
+		text, ok := cbor.node_text(&doc, cbor.ROOT, buf[:])
+		testing.expectf(t, ok && text == "0", "%s: got %q (ok=%v)", hex, text, ok)
+	}
+
+	// Non-zero bigfloat past EXPONENT_MAX (5001) refuses cleanly with room 0 instead of unbounded expansion.
+	doc, err := cbor.build(testkit.hex("c5 82 19 1389 01"), allocator = context.temp_allocator) // 5([5001, 1])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, cbor.text_room(&doc, cbor.ROOT), 0)
+	_, ok := cbor.node_text(&doc, cbor.ROOT, buf[:])
+	testing.expect(t, !ok)
+}

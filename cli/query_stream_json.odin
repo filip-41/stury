@@ -3,11 +3,11 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
-import "core:math"
-import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -119,71 +119,18 @@ json_streamer_destroy :: proc(js: ^Json_Streamer) {
 }
 
 @(private = "file")
-js_unread_len :: proc(js: ^Json_Streamer) -> int {
-	return len(js.bs.mem_buf) - js.bs.mem_off if js.bs.file == nil else len(js.bs.buf) - js.bs.off
-}
-
-@(private = "file")
-js_unread_slice :: proc(js: ^Json_Streamer) -> []u8 {
-	return js.bs.mem_buf[js.bs.mem_off:] if js.bs.file == nil else js.bs.buf[js.bs.off:]
-}
-
-@(private = "file")
-js_consume_bytes :: proc(js: ^Json_Streamer, n: int) {
-	if js.bs.file == nil {
-		js.bs.mem_off += n
-	} else {
-		js.bs.off += n
-	}
-}
-
-@(private = "file")
-js_refill :: proc(js: ^Json_Streamer) -> bool {
-	if js.bs.eof || js.bs.file == nil { return false }
-	if js.bs.before_read_fn != nil { js.bs.before_read_fn(js.bs.before_read_data) }
-	if js.bs.flush_before_read != nil && js.bs.flush_before_read.cursor > 0 {
-		_ = out_stream_flush(js.bs.flush_before_read)
-	}
-	if js.bs.off > 0 {
-		if js.bs.off == len(js.bs.buf) {
-			clear(&js.bs.buf)
-			js.bs.off = 0
-		} else {
-			rem := len(js.bs.buf) - js.bs.off
-			copy(js.bs.buf[:rem], js.bs.buf[js.bs.off:])
-			resize(&js.bs.buf, rem)
-			js.bs.off = 0
-		}
-	}
-	chunk: [65536]u8 = ---
-	n, err := os.read(js.bs.file, chunk[:])
-	if n > 0 {
-		if _, aerr := append(&js.bs.buf, ..chunk[:n]); aerr != nil {
-			js.bs.err = aerr
-			js.bs.eof = true
-			return false
-		}
-		return true
-	}
-	if err != nil && err != io.Error.EOF && err != os.General_Error.Broken_Pipe {
-		js.bs.err = err
-	}
-	js.bs.eof = true
-	return false
-}
-
-@(private = "file")
 js_next_byte :: proc(js: ^Json_Streamer) -> (b: u8, ok: bool) {
 	if js.has_pending {
 		js.has_pending = false
 		return js.pending_byte, true
 	}
-	for js_unread_len(js) == 0 {
-		if !js_refill(js) { return 0, false }
+	s := byte_stream_unread(&js.bs)
+	for len(s) == 0 {
+		if !byte_stream_fill(&js.bs) { return 0, false }
+		s = byte_stream_unread(&js.bs)
 	}
-	s := js_unread_slice(js)
 	b = s[0]
-	js_consume_bytes(js, 1)
+	byte_stream_consume(&js.bs, 1)
 	if b == '\n' {
 		js.line += 1
 		js.col = 0
@@ -482,7 +429,7 @@ js_is_delim :: proc "contextless" (c: u8) -> bool {
 }
 
 @(private = "file")
-js_parse_number :: proc(tok: []u8) -> (val: query.Value, ok: bool) {
+js_parse_number :: proc(h: ^query.Heap, tok: []u8, alloc: runtime.Allocator) -> (val: query.Value, ok: bool) {
 	if len(tok) == 0 { return query.NULL, false }
 	i := 0
 	if tok[i] == '-' {
@@ -513,19 +460,20 @@ js_parse_number :: proc(tok: []u8) -> (val: query.Value, ok: bool) {
 	}
 	if i != len(tok) { return query.NULL, false }
 	s := string(tok)
-	if !is_float {
-		if s == "-0" { return query.double_value(-0.0), true }
+	if !is_float && s != "-0" {
 		if iv, iok := strconv.parse_i64_of_base(s, 10); iok {
 			return query.int_value(iv), true
 		}
 	}
-	if fv, fok := strconv.parse_f64(s); fok {
-		if math.is_inf(fv, 0) {
-			return query.double_value(max(f64) if fv > 0 else -max(f64)), true
-		}
-		return query.double_value(fv), true
+	// Preserve exact big integers, `-0`, and decimal/exponent spelling via a JSON tape `.Node`.
+	tok_copy, cerr := slice.clone(tok, alloc)
+	if cerr != nil { return query.NULL, false }
+	dv, berr, mem_ok := build_doc_val(h, tok_copy, engine.spec_of_id(.Json), {}, alloc, owns_src = true)
+	if berr != nil || !mem_ok {
+		delete(tok_copy, alloc)
+		return query.NULL, false
 	}
-	return query.NULL, false
+	return dv, true
 }
 
 @(private = "file")
@@ -864,7 +812,7 @@ json_streamer_next :: proc(
 			case "true":  val, valid = query.TRUE, true
 			case "false": val, valid = query.FALSE, true
 			case:
-				if nv, nok := js_parse_number(js.tok_buf[:]); nok {
+				if nv, nok := js_parse_number(h, js.tok_buf[:], js.alloc); nok {
 					val, valid, is_num = nv, true, true
 				}
 			}

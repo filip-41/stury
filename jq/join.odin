@@ -1,6 +1,8 @@
 package jq
 
+import "core:math"
 import "core:strings"
+import "stury:lib/base/kernel"
 import "stury:lib/query"
 
 // Relational join helpers for jq:
@@ -152,39 +154,53 @@ join_index_build :: proc(h: ^query.Heap, right_collection: query.Value, key_prog
 	return query.hash_index_build(h, right_collection, extract, &fr)
 }
 
+@(private = "file")
+is_nan_value :: proc(h: ^query.Heap, v: query.Value) -> (nan: bool, status: query.Status) {
+	if query.type_of(v) != .Number || v.kind == .Int || v.kind == .Big {
+		return false, .Ok
+	}
+	if v.kind == .Double {
+		return math.is_nan(v.f), .Ok
+	}
+	num := query.number_of(h, v) or_return
+	defer query.release(h, num)
+	return num.kind == .Double && math.is_nan(num.f), .Ok
+}
+
 // Builds a key-indexed `query.Value` lookup object `{key_text: row}` (or `{key_text: [rows]}` under `.Group`).
 @(require_results)
 join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_prog: ^Program, mode := Join_Index_Mode.Last, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (res: query.Value, status: query.Status) {
 	if h == nil || key_prog == nil {
 		return query.NULL, .Error
 	}
-	if ct := query.type_of(right_collection); ct != .Array && ct != .Object {
-		return query.NULL, query.fail(h, .Types, .Iterate, right_collection)
-	}
-	Group_Bucket :: struct {
-		key, arr: query.Value,
-	}
-	n := query.length_of(h, right_collection)
-	obj := query.make_object(h, n) or_return
-	buckets: [dynamic]Group_Bucket
-	buckets.allocator = query.heap_allocator(h)
-	defer {
-		if status != .Ok || mode == .Group {
-			query.release(h, obj)
-		}
-		for &bk in buckets {
-			query.release(h, bk.key)
-			query.release(h, bk.arr)
-		}
-		delete(buckets)
-	}
-	if mode == .Group && n > 0 && reserve(&buckets, min(n, 64)) != nil {
-		return query.NULL, query.fail(h, .Memory, .None)
-	}
 	fr: First_Runner
 	run_init(&fr.run, key_prog, h, globals, hooks, steps)
 	defer run_destroy(&fr.run)
 
+	if mode != .First {
+		extract :: proc(raw_ctx: rawptr, hp: ^query.Heap, row: query.Value) -> (query.Value, bool, query.Status) {
+			v, found, ks := eval_first_runner((^First_Runner)(raw_ctx), row)
+			if ks != .Ok || !found || v.kind == .Absent {
+				query.release(hp, v)
+				return query.ABSENT, false, ks
+			}
+			nan, ns := is_nan_value(hp, v)
+			if ns != .Ok || nan {
+				query.release(hp, v)
+				return query.ABSENT, false, ns
+			}
+			return v, true, .Ok
+		}
+		return query.index_by(h, right_collection, extract, &fr, mode == .Group)
+	}
+
+	if ct := query.type_of(right_collection); ct != .Array && ct != .Object {
+		return query.NULL, query.fail(h, .Types, .Iterate, right_collection)
+	}
+	obj := query.make_object(h, query.length_of(h, right_collection)) or_return
+	defer if status != .Ok {
+		query.release(h, obj)
+	}
 	cur := query.cursor_open(h, right_collection) or_return
 	defer query.cursor_close(&cur)
 
@@ -212,59 +228,14 @@ join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_pr
 			}
 			continue
 		}
-		if mode != .Group {
-			if mode == .First && query.has_member(h, obj, query.text_of(kstr)) {
-				query.release(h, kstr)
-				query.release(h, row)
-				continue
-			}
-			query.object_put(h, &obj, kstr, row) or_return
-			continue
-		}
-		existing, es := query.member(h, obj, query.text_of(kstr))
-		if es != .Ok {
+		if query.has_member(h, obj, query.text_of(kstr)) {
 			query.release(h, kstr)
 			query.release(h, row)
-			return query.NULL, es
+			continue
 		}
-		if existing.kind == .Absent {
-			bucket, bs := query.make_array(h, 1)
-			if bs != .Ok {
-				query.release(h, kstr)
-				query.release(h, row)
-				return query.NULL, bs
-			}
-			if ps := query.append_owned(h, &bucket, row); ps != .Ok {
-				query.release(h, bucket)
-				query.release(h, kstr)
-				return query.NULL, ps
-			}
-			if _, aerr := append(&buckets, Group_Bucket{key = kstr, arr = bucket}); aerr != nil {
-				query.release(h, bucket)
-				query.release(h, kstr)
-				return query.NULL, query.fail(h, .Memory, .None)
-			}
-			query.object_put(h, &obj, query.retain(kstr), query.int_value(i64(len(buckets) - 1))) or_return
-		} else {
-			query.release(h, kstr)
-			query.append_owned(h, &buckets[int(existing.i)].arr, row) or_return
-		}
+		query.object_put(h, &obj, kstr, row) or_return
 	}
-	if mode != .Group {
-		return obj, .Ok
-	}
-	query.release(h, obj)
-	obj = query.ABSENT
-	out := query.make_object(h, len(buckets)) or_return
-	defer if status != .Ok {
-		query.release(h, out)
-	}
-	for &bk in buckets {
-		bk_key, bk_arr := bk.key, bk.arr
-		bk = {}
-		query.object_put(h, &out, bk_key, bk_arr) or_return
-	}
-	return out, .Ok
+	return obj, .Ok
 }
 
 // Performs an O(1)-per-row hash join probe over `left_collection` using pre-built `right_idx`.
@@ -381,12 +352,11 @@ skip_jq_comment :: proc "contextless" (src: string, start: int) -> int #no_bound
 skip_ws_and_comments :: proc "contextless" (s: string, start: int) -> int #no_bounds_check {
 	i := start
 	for i < len(s) {
-		switch s[i] {
-		case ' ', '\t', '\r', '\n':
+		if kernel.is_ws(s[i]) {
 			i += 1
-		case '#':
+		} else if s[i] == '#' {
 			i = skip_jq_comment(s, i)
-		case:
+		} else {
 			return i
 		}
 	}

@@ -33,7 +33,7 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 		sb := (^Str_Block)(block_of(v))
 		if sb != nil && sb.flags & BLOCK_HAS_DOC != 0 {
 			d = str_doc_slot(sb)^
-			if !allow_synthetic && d.flags & BLOCK_SYNTHETIC != 0 {
+			if d == nil || (!allow_synthetic && d.flags & BLOCK_SYNTHETIC != 0) {
 				return nil, tape.NO_NODE, false
 			}
 			return d, tape.Node_Index(sb.node), true

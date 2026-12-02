@@ -154,7 +154,7 @@ read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Ind
 	defer tape.destroy(&rebuilt)
 
 	if orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment] {
-		same, oom := same_tree_iter(orig_doc, orig_root, &rebuilt, tape.ROOT, allocator)
+		same, oom := same_html_tree(orig_doc, orig_root, &rebuilt, tape.ROOT, .All_Facts, true, false, allocator)
 		if oom { return runtime.Allocator_Error.Out_Of_Memory }
 		if same { return nil }
 	}
@@ -177,99 +177,175 @@ is_document_root :: proc(doc: ^tape.Document, root: tape.Node_Index) -> bool {
 }
 
 @(private)
-same_facts :: proc(a: ^tape.Document, fa: []tape.Fact, b: ^tape.Document, fb: []tape.Fact) -> bool {
-	if len(fa) != len(fb) { return false }
-	for f, i in fa {
-		g := fb[i]
-		if f.kind != g.kind { return false }
-		if f.kind == .Namespace {
-			if f.spelling != g.spelling { return false }
-			continue
-		}
-		if string(tape.span_bytes(a, f.lo, f.n)) != string(tape.span_bytes(b, g.lo, g.n)) { return false }
+Compare_Facts :: enum u8 {
+	None,
+	All_Attrs,
+	Child_Attrs,
+	All_Facts,
+}
+
+@(private = "file")
+facts_lower_bound :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index) -> int #no_bounds_check {
+	lo, hi := 0, len(facts)
+	for lo < hi {
+		mid := lo + (hi - lo) >> 1
+		if facts[mid].node < at { lo = mid + 1 } else { hi = mid }
 	}
-	return true
+	return lo
 }
 
 @(private)
-same_tree_iter :: proc(x: ^tape.Document, root_a: tape.Node_Index, y: ^tape.Document, root_b: tape.Node_Index, allocator: runtime.Allocator) -> (same, oom: bool) {
+same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, count: tape.Node_Index, attrs_only: bool) -> bool #no_bounds_check {
+	if attrs_only && .Attribute not_in x.present && .Attribute not_in y.present { return true }
+	end_a, end_b := a + count, b + count
+	fa, fb := x.facts, y.facts
+	fa_has := len(fa) > 0 && fa[0].node < end_a && fa[len(fa) - 1].node >= a
+	fb_has := len(fb) > 0 && fb[0].node < end_b && fb[len(fb) - 1].node >= b
+	if !fa_has && !fb_has { return true }
+	i := facts_lower_bound(fa, a) if fa_has else len(fa)
+	j := facts_lower_bound(fb, b) if fb_has else len(fb)
+	for {
+		if attrs_only {
+			for i < len(fa) && fa[i].node < end_a && fa[i].kind != .Attribute { i += 1 }
+			for j < len(fb) && fb[j].node < end_b && fb[j].kind != .Attribute { j += 1 }
+		}
+		in_a := i < len(fa) && fa[i].node < end_a
+		in_b := j < len(fb) && fb[j].node < end_b
+		if !in_a || !in_b { return in_a == in_b }
+		fx, fy := fa[i], fb[j]
+		if fx.node - a != fy.node - b || fx.kind != fy.kind { return false }
+		if fx.kind == .Namespace {
+			if fx.spelling != fy.spelling { return false }
+		} else if fx.n != fy.n || string(tape.span_bytes(x, fx.lo, fx.n)) != string(tape.span_bytes(y, fy.lo, fy.n)) {
+			return false
+		}
+		i, j = i + 1, j + 1
+	}
+}
+
+// Unified zero-recursion, flat-tape HTML subtree comparator shared by `write.read_back` and `edit_verify`.
+@(private)
+same_html_tree :: proc(
+	x: ^tape.Document,
+	a: tape.Node_Index,
+	y: ^tape.Document,
+	b: tape.Node_Index,
+	facts: Compare_Facts,
+	loose_scalar: bool,
+	check_key_ns: bool,
+	allocator: runtime.Allocator,
+) -> (same, oom: bool) {
 	if x.partial != nil || y.partial != nil { return false, false }
-	Compare_Frame :: struct { kx, end_x, ky, end_y: tape.Node_Index }
-	inline_stack: [64]Compare_Frame = ---
-	stack := inline_stack[:]
-	sp := 0
-	heap_stack: [dynamic]Compare_Frame
-	heap_stack.allocator = allocator
+	kinds_match :: #force_inline proc "contextless" (ka, kb: tape.Kind, loose: bool) -> bool {
+		return ka == kb || (loose && ka <= .Plain && ka != .Null && kb <= .Plain && kb != .Null)
+	}
+	na0, nb0 := x.nodes[a], y.nodes[b]
+	if na0.role != nb0.role || !kinds_match(na0.kind, nb0.kind, loose_scalar) { return false, false }
+	count := tape.Node_Index(1)
+	if na0.kind >= .Array {
+		if na0.n != nb0.n { return false, false }
+		count = tape.Node_Index(na0.n)
+	}
+	if int(a) + int(count) > len(x.nodes) || int(b) + int(count) > len(y.nodes) { return false, false }
+	switch facts {
+	case .None:
+	case .All_Attrs:
+		if !same_facts_range(x, a, y, b, count, true) { return false, false }
+	case .Child_Attrs:
+		if count > 1 && !same_facts_range(x, a + 1, y, b + 1, count - 1, true) { return false, false }
+	case .All_Facts:
+		if !same_facts_range(x, a, y, b, count, false) { return false, false }
+	}
 	buf_x, buf_y: [dynamic]u8
 	buf_x.allocator, buf_y.allocator = allocator, allocator
-	defer { delete(heap_stack); delete(buf_x); delete(buf_y) }
+	defer { delete(buf_x); delete(buf_y) }
 
-	push_frame :: proc(stack: ^[]Compare_Frame, sp: ^int, heap_stack: ^[dynamic]Compare_Frame, fr: Compare_Frame) -> bool {
-		if sp^ == len(stack^) {
-			if len(heap_stack^) == 0 {
-				if reserve(heap_stack, len(stack^) * 2) != nil { return false }
-				if _, err := append(heap_stack, ..stack^); err != nil { return false }
+	if count == 1 {
+		if na0.kind >= .Array || na0.kind == .Null { return true, false }
+		return same_scalar_buf(x, a, y, b, &buf_x, &buf_y)
+	}
+
+	no_held := .Held not_in x.flags && .Held not_in y.flags
+	x_nodes, y_nodes := x.nodes, y.nodes
+	x_src, y_src := x.src, y.src
+	#no_bounds_check for k := tape.Node_Index(1); k < count; k += 1 {
+		ia, ib := a + k, b + k
+		na, nb := x_nodes[ia], y_nodes[ib]
+		if na.role != nb.role || !kinds_match(na.kind, nb.kind, loose_scalar) { return false, false }
+		if na.role == .Key {
+			if check_key_ns && ((na.n == 0) != (nb.n == 0) || key_namespace(na) != key_namespace(nb)) { return false, false }
+			if no_held {
+				if na.spelling == nb.spelling && na.n == nb.n {
+					if na.n == 0 || string(x_src[na.lo:][:na.n]) == string(y_src[nb.lo:][:nb.n]) { continue }
+				}
+				if check_key_ns {
+					if !same_text(x_src, na, y_src, nb) { return false, false }
+					continue
+				}
 			}
-			if _, err := append(heap_stack, fr); err != nil { return false }
-			stack^ = heap_stack[:]
-			sp^ = len(heap_stack^)
-			return true
-		}
-		stack^[sp^] = fr
-		sp^ += 1
-		return true
-	}
-
-	compare_node :: #force_inline proc(x: ^tape.Document, ax: tape.Node_Index, y: ^tape.Document, ay: tape.Node_Index, buf_x, buf_y: ^[dynamic]u8) -> (ok, is_obj: bool) {
-		kx, ky := x.nodes[ax].kind, y.nodes[ay].kind
-		tkx := tape.Kind.String if kx <= .Plain && kx != .Null else kx
-		tky := tape.Kind.String if ky <= .Plain && ky != .Null else ky
-		if tkx != tky || !same_facts(x, tape.facts_of(x, ax), y, tape.facts_of(y, ay)) { return false, false }
-		if kx != .Object {
-			if kx == .Null || ky == .Null { return kx == ky, false }
-			return scalar_string(x, ax, buf_x) == scalar_string(y, ay, buf_y), false
-		}
-		return true, true
-	}
-
-	ok, is_obj := compare_node(x, root_a, y, root_b, &buf_x, &buf_y)
-	if !ok { return false, false }
-	if !is_obj { return true, false }
-	if !push_frame(&stack, &sp, &heap_stack, {root_a + 1, tape.node_after(x, root_a), root_b + 1, tape.node_after(y, root_b)}) {
-		return false, true
-	}
-	for sp > 0 {
-		top := &stack[sp - 1]
-		dx, dy := top.kx >= top.end_x, top.ky >= top.end_y
-		if dx != dy { return false, false }
-		if dx { sp -= 1; continue }
-		kx, ky := top.kx, top.ky
-		vx, vy := tape.node_after(x, kx), tape.node_after(y, ky)
-		top.kx = tape.node_after(x, vx)
-		top.ky = tape.node_after(y, vy)
-		if scalar_string(x, kx, &buf_x) != scalar_string(y, ky, &buf_y) { return false, false }
-		cok, cis_obj := compare_node(x, vx, y, vy, &buf_x, &buf_y)
-		if !cok { return false, false }
-		if cis_obj {
-			if !push_frame(&stack, &sp, &heap_stack, {vx + 1, top.kx, vy + 1, top.ky}) {
-				return false, true
+			eq, eoom := same_scalar_buf(x, ia, y, ib, &buf_x, &buf_y)
+			if eoom || !eq { return false, eoom }
+		} else if na.kind >= .Array {
+			if na.n != nb.n { return false, false }
+		} else {
+			if no_held && na.kind == nb.kind && (na.kind == .Plain || na.kind == .String) && !tape.text_decodes(na) && !tape.text_decodes(nb) {
+				if na.n != nb.n || string(x_src[na.lo:][:na.n]) != string(y_src[nb.lo:][:nb.n]) { return false, false }
+				continue
 			}
+			eq, eoom := same_scalar_buf(x, ia, y, ib, &buf_x, &buf_y)
+			if eoom || !eq { return false, eoom }
 		}
 	}
 	return true, false
 }
 
 @(private)
-scalar_string :: proc(doc: ^tape.Document, at: tape.Node_Index, scratch: ^[dynamic]u8) -> string {
+scalar_temp :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, buf: []u8 = nil) -> (string, bool) {
 	n := doc.nodes[at]
-	if n.kind == .True { return "true" }
-	if n.kind == .False { return "false" }
-	if n.kind == .Number && .Binary not_in doc.format.caps { return string(tape.span_bytes(doc, n.lo, n.n)) }
+	if n.kind == .True { return "true", true }
+	if n.kind == .False { return "false", true }
+	if n.kind == .Null { return "", true }
+	if n.kind == .Number && .Binary not_in doc.format.caps { return string(tape.span_bytes(doc, n.lo, n.n)), true }
 	if (n.kind == .String || n.kind == .Plain) && !tape.text_decodes(n) && .Held not_in doc.flags {
-		if n.role == .Key { if fx := table_key_text(doc.src, n); len(fx) > 0 { return fx } }
-		return string(doc.src[n.lo:][:n.n])
+		if n.role == .Key { if fx := table_key_text(doc.src, n); len(fx) > 0 { return fx, true } }
+		return string(doc.src[n.lo:][:n.n]), true
 	}
-	room := max(tape.text_room(doc, at), int(n.n), 64)
+	if len(buf) == 0 { return "", false }
+	return tape.node_text(doc, at, buf)
+}
+
+@(private)
+same_scalar_buf :: proc(x: ^tape.Document, ia: tape.Node_Index, y: ^tape.Document, ib: tape.Node_Index, buf_x, buf_y: ^[dynamic]u8) -> (same, oom: bool) {
+	na, nb := x.nodes[ia], y.nodes[ib]
+	if na.kind == nb.kind {
+		if na.kind == .Null || na.kind == .True || na.kind == .False { return true, false }
+		if na.role != .Key && nb.role != .Key && .Held not_in x.flags && .Held not_in y.flags {
+			if (na.kind == .Number && .Binary not_in x.format.caps && .Binary not_in y.format.caps) ||
+				((na.kind == .String || na.kind == .Plain) && !tape.text_decodes(na) && !tape.text_decodes(nb)) {
+				return na.n == nb.n && string(x.src[na.lo:][:na.n]) == string(y.src[nb.lo:][:nb.n]), false
+			}
+		}
+	}
+	sa_buf, sb_buf: [256]u8 = ---, ---
+	sa, ok_a := scalar_temp(x, ia, sa_buf[:])
+	sb, ok_b := scalar_temp(y, ib, sb_buf[:])
+	if !ok_a {
+		room := max(tape.text_room(x, ia), int(na.n), 64)
+		if len(buf_x^) < room && resize(buf_x, room) != nil { return false, true }
+		sa, _ = tape.node_text(x, ia, buf_x[:])
+	}
+	if !ok_b {
+		room := max(tape.text_room(y, ib), int(nb.n), 64)
+		if len(buf_y^) < room && resize(buf_y, room) != nil { return false, true }
+		sb, _ = tape.node_text(y, ib, buf_y[:])
+	}
+	return sa == sb, false
+}
+
+@(private)
+scalar_string :: proc(doc: ^tape.Document, at: tape.Node_Index, scratch: ^[dynamic]u8) -> string {
+	if s, ok := scalar_temp(doc, at); ok { return s }
+	room := max(tape.text_room(doc, at), int(doc.nodes[at].n), 64)
 	if len(scratch^) < room && resize(scratch, room) != nil { return "" }
 	s, ok := tape.node_text(doc, at, scratch[:])
 	return s if ok else ""

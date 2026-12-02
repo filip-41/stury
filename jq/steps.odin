@@ -1,5 +1,6 @@
 package jq
 
+import "core:math"
 import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -41,6 +42,27 @@ path_append :: proc(m: ^Machine, p: query.Value, key: query.Value) -> (res: quer
 	return out, .Ok
 }
 
+// Truncates a finite negative fractional number key toward zero to match jq 1.8.2's `(int)` array index conversion
+// (so `.[-0.5]` indexes 0 and `.[-1.5]` indexes -1 instead of flooring to -1 and -2).
+@(private = "file")
+trunc_index_key :: #force_inline proc(key: query.Value) -> (query.Value, bool) {
+	if query.type_of(key) != .Number {
+		return key, false
+	}
+	if _, ok := query.as_i64(key); ok {
+		return key, false
+	}
+	f := query.as_f64(key)
+	if math.is_nan(f) || f > 1e15 || f < -1e15 || f >= 0 {
+		return key, false
+	}
+	t := math.trunc(f)
+	if t == f {
+		return key, false
+	}
+	return query.int_value(i64(t)), true
+}
+
 // Applies step node `n`'s operation to target `t` with key `key` or bounds `from` and `to` (unused by `.[]`): the
 // value, or none for a failure of an optional step.
 @(private)
@@ -53,6 +75,9 @@ apply_step :: proc(m: ^Machine, n: ^Node, t, key, from, to: query.Value) -> (res
 	case .Index:
 		if query.type_of(t) == .Array && query.type_of(key) == .Array {
 			v, s = jq_places_of(m.h, t, key)
+		} else if query.type_of(t) == .Array {
+			k, _ := trunc_index_key(key)
+			v, s = query.get(m.h, t, k)
 		} else {
 			v, s = query.get(m.h, t, key)
 		}
@@ -187,7 +212,11 @@ jq_set_one :: proc(h: ^query.Heap, state, key, val: query.Value) -> (query.Value
 		}
 		return query.set_one(h, ov, key, val)
 	}
-	return query.set_one(h, state, key, val)
+	k := key
+	if tt := query.type_of(state); tt == .Array || tt == .Null {
+		k, _ = trunc_index_key(key)
+	}
+	return query.set_one(h, state, k, val)
 }
 
 @(private, require_results)
@@ -201,7 +230,77 @@ jq_set_one_key_owned :: proc(h: ^query.Heap, state, key, val: query.Value) -> (q
 		}
 		return query.set_one_key_owned(h, ov, key, val)
 	}
+	if tt := query.type_of(state); tt == .Array || tt == .Null {
+		if k, changed := trunc_index_key(key); changed {
+			query.release(h, key)
+			return query.set_one_key_owned(h, state, k, val)
+		}
+	}
 	return query.set_one_key_owned(h, state, key, val)
+}
+
+@(private = "file")
+path_has_neg_frac :: proc(h: ^query.Heap, path: query.Value) -> bool {
+	if path.kind == .Array {
+		for k in query.items_of(path) {
+			if _, changed := trunc_index_key(k); changed {
+				return true
+			}
+		}
+		return false
+	}
+	if (path.kind == .Node || path.kind == .Overlay) && query.type_of(path) == .Array {
+		n := query.length_of(h, path)
+		for i in 0 ..< n {
+			k, s := query.element(h, path, i)
+			if s != .Ok {
+				query.clear_error(h)
+				return false
+			}
+			_, changed := trunc_index_key(k)
+			query.release(h, k)
+			if changed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+normalize_set_path :: proc(h: ^query.Heap, state, path: query.Value) -> (res: query.Value, status: query.Status) {
+	keys := query.built(h, path) or_return
+	defer query.release(h, keys)
+	ks := query.items_of(keys)
+	out := query.make_array(h, len(ks)) or_return
+	defer if status != .Ok {
+		query.release(h, out)
+	}
+	cur := query.retain(state)
+	defer query.release(h, cur)
+	for k in ks {
+		step := k
+		ct := query.type_of(cur)
+		if ct == .Array || ct == .Null {
+			step, _ = trunc_index_key(k)
+		}
+		query.append_owned(h, &out, query.retain(step)) or_return
+		if ct == .Array || ct == .Object {
+			next, gs := query.get(h, cur, step)
+			if gs != .Ok {
+				query.clear_error(h)
+				query.release(h, cur)
+				cur = query.NULL
+			} else {
+				query.release(h, cur)
+				cur = next
+			}
+		} else {
+			query.release(h, cur)
+			cur = query.NULL
+		}
+	}
+	return out, .Ok
 }
 
 @(private, require_results)
@@ -213,6 +312,16 @@ jq_set_path :: proc(h: ^query.Heap, state, path, val: query.Value) -> (query.Val
 			return query.NULL, s
 		}
 		return query.set_path(h, ov, path, val)
+	}
+	if path_has_neg_frac(h, path) {
+		norm, ns := normalize_set_path(h, state, path)
+		if ns != .Ok {
+			query.release(h, state)
+			query.release(h, val)
+			return query.NULL, ns
+		}
+		defer query.release(h, norm)
+		return query.set_path(h, state, norm, val)
 	}
 	return query.set_path(h, state, path, val)
 }
@@ -289,7 +398,7 @@ jq_places_of :: proc(h: ^query.Heap, t, sub: query.Value) -> (res: query.Value, 
 	for i in 0 ..= len(xs) - len(ys) {
 		same := true
 		for y, j in ys {
-			if !(jq_equal(h, xs[i + j], y) or_return) {
+			if !(query.equal(h, xs[i + j], y) or_return) {
 				same = false
 				break
 			}
@@ -329,6 +438,9 @@ jq_get_path :: proc(h: ^query.Heap, v, path: query.Value) -> (res: query.Value, 
 		next: query.Value
 		if query.type_of(cur) == .Array && query.type_of(k) == .Array {
 			next = jq_places_of(h, cur, k) or_return
+		} else if query.type_of(cur) == .Array {
+			tk, _ := trunc_index_key(k)
+			next = query.get(h, cur, tk) or_return
 		} else {
 			next = query.get(h, cur, k) or_return
 		}

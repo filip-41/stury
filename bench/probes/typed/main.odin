@@ -803,7 +803,7 @@ bench_marshal_direct_compact :: proc(d: ^Probe_Data) -> u64 {
 	w := Fast_Out{data = d.out_buf, cursor = 0, alloc = context.allocator}
 	ref, err := typed.marshal_direct(
 		&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &w,
-		DIRECT_SLOP, .None, false, true, false,
+		DIRECT_SLOP, .None, false, true, false, false,
 		fo_buf_state, fo_sync_cursor, fo_grow, fo_has_err,
 		fo_put_null, fo_put_bool, fo_put_i64, fo_put_f64, fo_put_rare,
 		fo_put_str_inline, fo_put_str_sync,
@@ -825,7 +825,7 @@ bench_marshal_direct_sorted :: proc(d: ^Probe_Data) -> u64 {
 	w := Fast_Out{data = d.out_buf, cursor = 0, alloc = context.allocator}
 	ref, err := typed.marshal_direct(
 		&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &w,
-		DIRECT_SLOP, .Text, false, false, false,
+		DIRECT_SLOP, .Text, false, false, false, false,
 		fo_buf_state, fo_sync_cursor, fo_grow, fo_has_err,
 		fo_put_null, fo_put_bool, fo_put_i64, fo_put_f64, fo_put_rare,
 		fo_put_str_inline, fo_put_str_sync,
@@ -977,7 +977,7 @@ marshal_setup :: proc(d: ^Probe_Data) {
 	w_probe := Fast_Out{data = d.out_buf, cursor = 0, alloc = context.allocator}
 	ref, merr := typed.marshal_direct(
 		&d.marshal_entries, []Log_Entry, "json", &d.log_plan, &w_probe,
-		DIRECT_SLOP, .None, false, true, false,
+		DIRECT_SLOP, .None, false, true, false, false,
 		fo_buf_state, fo_sync_cursor, fo_grow, fo_has_err,
 		fo_put_null, fo_put_bool, fo_put_i64, fo_put_f64, fo_put_rare,
 		fo_put_str_inline, fo_put_str_sync,

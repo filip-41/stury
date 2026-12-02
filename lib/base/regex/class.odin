@@ -351,9 +351,7 @@ folds_out_of_ascii :: proc(cls: ^Class) -> bool {
 	return false
 }
 
-// Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices and linear bottom-up
-// run merging when the input consists of a few already-ascending runs (such as concatenated Unicode property ranges),
-// falling back to `slice.sort` on general inputs or if scratch allocation fails.
+// Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices, `slice.sort` otherwise.
 sort_runs :: proc(keys: []$T) {
 	n := len(keys)
 	if n <= 32 {
@@ -367,61 +365,7 @@ sort_runs :: proc(keys: []$T) {
 		}
 		return
 	}
-	MAX_RUNS :: 64
-	bounds: [MAX_RUNS + 1]int
-	runs := 0
-	for i := 1; i < n; i += 1 {
-		if keys[i] < keys[i - 1] {
-			runs += 1
-			if runs == MAX_RUNS {
-				slice.sort(keys)
-				return
-			}
-			bounds[runs] = i
-		}
-	}
-	if runs == 0 {
-		return
-	}
-	runs += 1
-	bounds[runs] = n
-	tmp, alloc_err := make([]T, n)
-	if alloc_err != nil || len(tmp) != n {
-		slice.sort(keys)
-		return
-	}
-	defer delete(tmp)
-	src, dst := keys, tmp
-	for runs > 1 {
-		next := 0
-		for r := 0; r < runs; r += 2 {
-			lo := bounds[r]
-			bounds[next] = lo
-			next += 1
-			if r + 1 == runs {
-				copy(dst[lo:n], src[lo:n])
-				break
-			}
-			mid, hi := bounds[r + 1], bounds[r + 2]
-			i, j, out := lo, mid, lo
-			for i < mid && j < hi {
-				if src[i] <= src[j] {
-					dst[out], i = src[i], i + 1
-				} else {
-					dst[out], j = src[j], j + 1
-				}
-				out += 1
-			}
-			out += copy(dst[out:], src[i:mid])
-			copy(dst[out:], src[j:hi])
-		}
-		bounds[next] = n
-		runs = next
-		src, dst = dst, src
-	}
-	if raw_data(src) != raw_data(keys) {
-		copy(keys, src)
-	}
+	slice.sort(keys)
 }
 
 // Sorts `runs` and joins the runs that overlap or touch, in place. Returns the shortened slice.

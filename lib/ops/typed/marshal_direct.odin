@@ -3,6 +3,7 @@ package typed
 import "base:intrinsics"
 import "base:runtime"
 import "core:time"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 #assert(size_of(time.Time) == size_of(i64) && offset_of(time.Time, _nsec) == 0)
@@ -77,22 +78,93 @@ plan_has_structs :: proc "contextless" (plan: ^Plan) -> bool {
 }
 
 // Visits every struct record in `plan`, calling `on_struct` with its opaque `Plan_Struct`, `struct_id`
-// (its `End` record's meta index, `< plan_meta_count(plan)`), and member count. Callers may deduplicate
-// repeated struct references by `struct_id`.
+// (its `End` record's meta index, `< plan_meta_count(plan)`), member count, and `^runtime.Type_Info`.
+// Callers may deduplicate repeated struct references by `struct_id`.
 // Invariant: struct records carry valid `first` and `meta` indices from `plan_make`.
 @(require_results)
-plan_for_each_struct :: proc(plan: ^Plan, ctx: ^$C, $on_struct: proc(ctx: ^C, plan: ^Plan, st: Plan_Struct, struct_id: u32, count: int) -> $E) -> E #no_bounds_check {
+plan_for_each_struct :: proc(plan: ^Plan, ctx: ^$C, $on_struct: proc(ctx: ^C, plan: ^Plan, st: Plan_Struct, struct_id: u32, count: int, ti: ^runtime.Type_Info) -> $E) -> E #no_bounds_check {
 	for &rec in plan.records {
 		if rec.kind != .Struct && rec.kind != .Required {
 			continue
 		}
 		scount := int(plan.meta[rec.meta].count)
 		struct_id := intrinsics.ptr_offset(rec.first, scount).meta
-		if err := on_struct(ctx, plan, Plan_Struct(rec.first), struct_id, scount); err != nil {
+		if err := on_struct(ctx, plan, Plan_Struct(rec.first), struct_id, scount, type_info_of(plan.meta[struct_id].type)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Compact 24-byte sorted map key for formats sorting map keys by decimal/text spelling (`json`, `yaml`, `msgpack`).
+// `dec_len == 0` selects `text.s`; `1..=20` selects `dec.buf[:dec_len]`.
+Text_Sort_Key :: struct #raw_union {
+	text: struct {
+		s:       string,
+		pad:     [23 - size_of(string)]u8,
+		dec_len: u8,
+	},
+	dec:  struct {
+		buf:     [23]u8,
+		dec_len: u8,
+	},
+}
+#assert(size_of(Text_Sort_Key) == 24)
+
+// Builds a `Text_Sort_Key` from `dk` (always succeeds).
+make_text_sort_key :: #force_inline proc "contextless" (dk: Direct_Key) -> (k: Text_Sort_Key, ok: bool) #no_bounds_check {
+	switch dk.kind {
+	case .Text:
+		k.text.s = dk.text
+		k.text.dec_len = 0
+	case .Int:
+		tmp: [24]u8 = ---
+		n := spell.put_i64(&tmp[0], i64(dk.raw))
+		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
+		k.dec.dec_len = u8(n)
+	case .Uint:
+		tmp: [24]u8 = ---
+		n := spell.put_u64(&tmp[0], dk.raw)
+		intrinsics.mem_copy_non_overlapping(&k.dec.buf[0], &tmp[0], n)
+		k.dec.dec_len = u8(n)
+	}
+	return k, true
+}
+
+// Returns the string view of `k` (valid while `k` and its underlying string remain live).
+@(require_results)
+text_sort_key_str :: #force_inline proc "contextless" (k: ^Text_Sort_Key) -> string #no_bounds_check {
+	return k.text.s if k.text.dec_len == 0 else string(k.dec.buf[:k.dec.dec_len])
+}
+
+// Byte-lexicographic comparator for `Text_Sort_Key` using 8-byte big-endian word loads on long keys.
+text_sort_key_less :: #force_inline proc "contextless" (a, b: ^Text_Sort_Key) -> bool #no_bounds_check {
+	sa := a.text.s if a.text.dec_len == 0 else string(a.dec.buf[:a.dec.dec_len])
+	sb := b.text.s if b.text.dec_len == 0 else string(b.dec.buf[:b.dec.dec_len])
+	na, nb := len(sa), len(sb)
+	n := min(na, nb)
+	pa, pb := raw_data(sa), raw_data(sb)
+	if n >= 8 {
+		for i := 0; i + 8 < n; i += 8 {
+			wa := u64(intrinsics.unaligned_load((^u64be)(pa[i:])))
+			wb := u64(intrinsics.unaligned_load((^u64be)(pb[i:])))
+			if wa != wb {
+				return wa < wb
+			}
+		}
+		wa := u64(intrinsics.unaligned_load((^u64be)(pa[n - 8:])))
+		wb := u64(intrinsics.unaligned_load((^u64be)(pb[n - 8:])))
+		if wa != wb {
+			return wa < wb
+		}
+		return na < nb
+	}
+	for i in 0 ..< n {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return na < nb
 }
 
 // Returns the metadata id and serialized key name of member `field_idx` (`0 <= field_idx < count`) in `st`.
@@ -191,60 +263,10 @@ Step_Result :: enum u8 {
 // - `HAS_STRUCT_PREP`: when true, `prep_plan`/`unprep_plan` precompute format-owned struct key state (`PV`) and,
 //   when `KEY_ORDER != .None`, per-struct sorted member index offsets returned by `struct_order_base(pv, struct_id)`
 //   indexing into `sidx`. When false and `KEY_ORDER == .Text`, struct blocks are insertion-sorted natively by name.
-// - `RAW_TIME`: optional compile-time flag (defaults to `false`). When true, `.Time` skips `format_time_utc` and
-//   hands `Direct_Scalar{kind = .Time, raw = u64(t._nsec)}` directly to `put_rare`.
-marshal_direct :: proc {
-	marshal_direct_std,
-	marshal_direct_raw_time,
-}
-
+// - `RAW_TIME`: compile-time flag. When true, `.Time` skips `format_time_utc` and hands
+//   `Direct_Scalar{kind = .Time, raw = u64(t._nsec)}` directly to `put_rare`.
 @(require_results)
-marshal_direct_std :: #force_inline proc(
-	value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W,
-	$SLOP: int, $KEY_ORDER: Key_Order, $NEEDS_COUNT, $USE_PREENCODED_KEYS, $HAS_STRUCT_PREP: bool,
-	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
-	$sync_cursor: proc "contextless" (w: ^W, buf, p: [^]u8),
-	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> (new_buf, new_p, new_limit: [^]u8),
-	$has_err: proc "contextless" (w: ^W) -> bool,
-	$put_null: proc "contextless" (p: [^]u8) -> [^]u8,
-	$put_bool: proc "contextless" (p: [^]u8, b: bool) -> [^]u8,
-	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
-	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
-	$put_rare: proc "contextless" (p: [^]u8, s: Direct_Scalar) -> ([^]u8, bool),
-	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
-	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$put_key_lead: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$put_key_after: proc "contextless" (p: [^]u8) -> [^]u8,
-	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_member_key: proc(w: ^W, pv: $PV, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool),
-	$prep_plan: proc(w: ^W, plan: ^Plan, allocator: runtime.Allocator) -> (pv: PV, sidx: [^]u32, err: runtime.Allocator_Error),
-	$unprep_plan: proc(w: ^W),
-	$struct_order_base: proc "contextless" (pv: PV, struct_id: u32) -> u32,
-	$make_sort_key: proc "contextless" (dk: Direct_Key) -> (key: $K, ok: bool),
-	$sort_key_less: proc "contextless" (a, b: ^K) -> bool,
-	$put_sort_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^K) -> ([^]u8, [^]u8, [^]u8, bool),
-	allocator := context.allocator,
-	keys: Key_Encoder = nil,
-) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
-	return marshal_direct_raw_time(
-		value, T, tag_key, plan, w,
-		SLOP, KEY_ORDER, NEEDS_COUNT, USE_PREENCODED_KEYS, HAS_STRUCT_PREP, false,
-		buf_state, sync_cursor, grow, has_err,
-		put_null, put_bool, put_i64, put_f64, put_rare,
-		put_string_inline, put_string_sync,
-		open_container, close_container, put_sep, put_key_lead, put_key_after,
-		put_fast_key, put_member_key,
-		prep_plan, unprep_plan, struct_order_base,
-		make_sort_key, sort_key_less, put_sort_key,
-		allocator, keys,
-	)
-}
-
-@(require_results)
-marshal_direct_raw_time :: proc(
+marshal_direct :: proc(
 	value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W,
 	$SLOP: int, $KEY_ORDER: Key_Order, $NEEDS_COUNT, $USE_PREENCODED_KEYS, $HAS_STRUCT_PREP, $RAW_TIME: bool,
 	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),

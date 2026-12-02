@@ -379,6 +379,25 @@ static void test_overlay_and_arena_reset(void) {
     CHECK_EQ_U64(stury_overlay_set_string(a, ov, "/x~0y", 5, "tilded", 6).code, STURY_OK);
     CHECK_EQ_U64(stury_overlay_del_path(a, ov, "/drop", 5).code, STURY_OK);
 
+    /* RFC 6901 '-' array append segment */
+    CHECK_EQ_U64(stury_overlay_set_int(a, ov, "/items/-", 8, 40).code, STURY_OK);
+    CHECK_EQ_U64(stury_overlay_set_string(a, ov, "/items/-", 8, "tail", 4).code, STURY_OK);
+
+    /* Wrong container kind & invalid '-' targets return STURY_ERR_EDIT_REFUSED with accurate messages */
+    {
+        stury_err_t e1 = stury_overlay_set_int(a, ov, "/items/foo", 10, 1);
+        CHECK_EQ_U64(e1.code, STURY_ERR_EDIT_REFUSED);
+        CHECK(e1.message != NULL && strstr(e1.message, "array") != NULL);
+
+        stury_err_t e2 = stury_overlay_del_path(a, ov, "/items/-", 8);
+        CHECK_EQ_U64(e2.code, STURY_ERR_EDIT_REFUSED);
+        CHECK(e2.message != NULL && strstr(e2.message, "'-'") != NULL);
+
+        stury_err_t e3 = stury_overlay_set_int(a, ov, "/user/count/-", 13, 1);
+        CHECK_EQ_U64(e3.code, STURY_ERR_EDIT_REFUSED);
+        CHECK(e3.message != NULL && strstr(e3.message, "non-array") != NULL);
+    }
+
     stury_arena_reset(a);
 
     uint8_t *out1 = NULL;
@@ -391,6 +410,8 @@ static void test_overlay_and_arena_reset(void) {
     CHECK(bytes_contains(out1, len1, "\"ada\""));
     CHECK(bytes_contains(out1, len1, "99"));
     CHECK(bytes_contains(out1, len1, "[1,2]"));
+    CHECK(bytes_contains(out1, len1, "40"));
+    CHECK(bytes_contains(out1, len1, "\"tail\""));
     CHECK(bytes_contains(out1, len1, "\"slash\""));
     CHECK(bytes_contains(out1, len1, "\"tilded\""));
     CHECK(!bytes_contains(out1, len1, "\"drop\""));
@@ -468,7 +489,7 @@ static void test_schema(void) {
         CHECK(valid);
     }
 
-    /* Schema violation -> STURY_ERR_SCHEMA_INVALID */
+    /* Schema violation -> STURY_ERR_SCHEMA_INVALID with instance path + keyword + detail */
     {
         const char *bad_age = "{\"name\":\"ada\",\"age\":-5}";
         valid = true;
@@ -476,6 +497,9 @@ static void test_schema(void) {
         CHECK_EQ_U64(e.code, STURY_ERR_SCHEMA_INVALID);
         CHECK(!valid);
         CHECK(e.message != NULL && e.message[0] != '\0');
+        CHECK(strstr(e.message, "/age") != NULL);
+        CHECK(strstr(e.message, "minimum") != NULL);
+        CHECK(strstr(e.message, "at least 0") != NULL);
     }
 
     /* Budget exhaustion -> STURY_ERR_BUDGET */
@@ -682,16 +706,16 @@ static void test_jq_and_jsonpath(void) {
         CHECK_EQ_U64(col.count, 2);
         CHECK(!col.saw_non_null_path);
 
-        /* Memory budget exhaustion -> STURY_ERR_BUDGET */
+        /* Memory budget exhaustion -> STURY_ERR_BUDGET with detailed message */
         {
             stury_budget_t tiny;
             memset(&tiny, 0, sizeof(tiny));
             tiny.memory = 16;
-            CHECK_EQ_U64(
-                stury_jsonpath_eval(
-                    a, jp, u8_ptr(in_toml), strlen(in_toml),
-                    STURY_FORMAT_TOML_1_0, &tiny, false, NULL, NULL).code,
-                STURY_ERR_BUDGET);
+            stury_err_t jpe = stury_jsonpath_eval(
+                a, jp, u8_ptr(in_toml), strlen(in_toml),
+                STURY_FORMAT_TOML_1_0, &tiny, false, NULL, NULL);
+            CHECK_EQ_U64(jpe.code, STURY_ERR_BUDGET);
+            CHECK(jpe.message != NULL && strstr(jpe.message, "memory") != NULL);
         }
 
         stury_jsonpath_free(jp);

@@ -3,7 +3,6 @@ package cbor
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:slice"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -476,9 +475,6 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 	pair_buf: [dynamic]Node_Pair
 	pair_buf.allocator = allocator
 	defer delete(pair_buf)
-	key_buf: [dynamic]u8
-	key_buf.allocator = allocator
-	defer delete(key_buf)
 
 	inline_frames: [64]Sorted_Frame = ---
 	frames := inline_frames[:]
@@ -586,8 +582,8 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 			continue
 		}
 		// `.Object`
-		p = p[cbor_put_head(p, 5, u64(count)):]
 		if count == 0 {
+			p = p[cbor_put_head(p, 5, 0):]
 			continue
 		}
 		if intrinsics.expect(count <= SORT_INLINE_MAX, true) {
@@ -640,6 +636,7 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 						}
 					}
 				}
+				p = p[cbor_put_head(p, 5, u64(count)):]
 				if all_scalars {
 					for idx in 0 ..< count {
 						pr := pairs[idx]
@@ -682,19 +679,13 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 				continue
 			}
 		}
-		lo_p, hi_p, cerr := sort_object_cold(doc, cur_node, count, ORDERED, &pair_buf, &key_buf, &scratch, allocator)
-		if cerr != nil {
-			out.cursor = int(intrinsics.ptr_sub(p, buf))
+		out.cursor = int(intrinsics.ptr_sub(p, buf))
+		if cerr := write_sorted_object_cold(out, doc, cur_node, STRICT, ORDERED, IS_CBOR, allocator); cerr != nil {
 			return dropped, cerr
 		}
-		if depth == len(frames) {
-			if err := grow_sorted_frames(&frames, &heap_frames, depth); err != nil {
-				out.cursor = int(intrinsics.ptr_sub(p, buf))
-				return dropped, err
-			}
-		}
-		frames[depth] = {is_obj = true, pairs_lo = lo_p, pairs_at = lo_p, pairs_hi = hi_p}
-		depth += 1
+		buf = out.buf
+		p = buf[out.cursor:]
+		limit = buf[max(out.size - PREORDER_SLOP, 0):]
 	}
 	out.cursor = int(intrinsics.ptr_sub(p, buf))
 	return dropped, out.err
@@ -773,104 +764,26 @@ sort_pairs_large :: #force_no_inline proc "contextless" (src: [^]u8, pairs: []So
 }
 
 @(private = "file", cold)
-sort_object_cold :: #force_no_inline proc(
-	doc: ^tape.Document, obj: tape.Node_Index, count: int, $ORDERED: bool,
-	pair_buf: ^[dynamic]Node_Pair, key_buf: ^[dynamic]u8, scratch: ^[]u8, allocator: runtime.Allocator,
-) -> (lo_p, hi_p: u32, err: write.Error) {
-	Cold_Entry :: struct {
-		key:    tape.Node_Index,
-		val:    tape.Node_Index,
-		name:   string,
-		buf_lo: int,
-		buf_n:  int,
+write_sorted_object_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, obj: tape.Node_Index, strict, ordered, is_cbor: bool, allocator: runtime.Allocator) -> write.Error {
+	w: write.Tree
+	frames: write.Tree_Frames = ---
+	write.tree_start(&w, doc, {node = obj, sort_keys = true}, {}, allocator, frames[:]) or_return
+	w.length_first, w.no_dups = ordered, ordered
+	lost: tape.Facts
+	write_steps(out, &w, strict, ordered, is_cbor, &lost, false, false)
+	_ = write.tree_end(&w)
+	return w.err if w.err != nil else out.err
+}
+
+@(private = "file")
+ensure_scratch :: proc(scratch: ^[]u8, need: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	if need <= len(scratch^) {
+		return nil
 	}
-	entries, aerr := make([]Cold_Entry, count, allocator)
-	if aerr != nil {
-		return 0, 0, aerr
-	}
-	defer delete(entries, allocator)
-	clear(key_buf)
-	has_buf := false
-	nodes := doc.nodes
-	k := obj + 1
-	for idx in 0 ..< count {
-		val := tape.node_after(doc, k)
-		kn := nodes[k]
-		if kn.kind > .Plain {
-			entries[idx] = {key = k, val = val, buf_lo = -1}
-		} else {
-			need := tape.text_room(doc, k)
-			if need < 0 {
-				return 0, 0, write.Refused{k, .No_Spelling}
-			}
-			if need > len(scratch^) {
-				nbuf, serr := make([]u8, max(need, len(scratch^) * 2, 256), allocator)
-				if serr != nil || len(nbuf) < need {
-					return 0, 0, serr if serr != nil else runtime.Allocator_Error.Out_Of_Memory
-				}
-				delete(scratch^, allocator)
-				scratch^ = nbuf
-			}
-			s, ok := tape.node_text(doc, k, scratch^)
-			if !ok {
-				return 0, 0, write.Refused{k, .No_Spelling}
-			}
-			in_scr := len(scratch^) > 0 && uintptr(raw_data(s)) >= uintptr(raw_data(scratch^)) && uintptr(raw_data(s)) < uintptr(raw_data(scratch^)) + uintptr(len(scratch^))
-			if in_scr {
-				blo := len(key_buf)
-				if _, berr := append(key_buf, s); berr != nil {
-					return 0, 0, berr
-				}
-				entries[idx] = {key = k, val = val, buf_lo = blo, buf_n = len(s)}
-				has_buf = true
-			} else {
-				entries[idx] = {key = k, val = val, name = s, buf_lo = -1}
-			}
-		}
-		k = tape.node_after(doc, val)
-	}
-	if has_buf {
-		for &e in entries {
-			if e.buf_lo >= 0 {
-				e.name = string(key_buf[e.buf_lo:][:e.buf_n])
-			}
-		}
-	}
-	when ORDERED {
-		slice.stable_sort_by(entries, proc(a, b: Cold_Entry) -> bool {
-			if len(a.name) != len(b.name) {
-				return len(a.name) < len(b.name)
-			}
-			return a.name < b.name
-		})
-		prev := -1
-		for e, idx in entries {
-			if nodes[e.key].kind > .Plain {
-				continue
-			}
-			if prev >= 0 && e.name == entries[prev].name {
-				return 0, 0, write.Refused{e.key, .No_Spelling}
-			}
-			prev = idx
-		}
-		for e in entries {
-			if nodes[e.key].kind != .String && nodes[e.key].kind != .Plain {
-				return 0, 0, write.Refused{e.key, .No_Spelling}
-			}
-		}
-	} else {
-		slice.stable_sort_by(entries, proc(a, b: Cold_Entry) -> bool {
-			return a.name < b.name
-		})
-	}
-	lo_p = u32(len(pair_buf))
-	if rerr := reserve(pair_buf, len(pair_buf) + count); rerr != nil {
-		return 0, 0, rerr
-	}
-	for e in entries {
-		append(pair_buf, Node_Pair{key = e.key, val = e.val})
-	}
-	return lo_p, lo_p + u32(count), nil
+	nbuf := tape.alloc_exact(max(need, len(scratch^) * 2, 256), 1, allocator) or_return
+	delete(scratch^, allocator)
+	scratch^ = nbuf
+	return nil
 }
 
 @(private = "file", cold)
@@ -885,19 +798,7 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 	if need < 0 {
 		return write.Refused{at, .No_Spelling}
 	}
-	if need > len(scratch^) {
-		if allocator.procedure == nil {
-			return runtime.Allocator_Error.Out_Of_Memory
-		}
-		nbuf, aerr := make([]u8, max(need, len(scratch^) * 2, 256), allocator)
-		if aerr != nil || len(nbuf) < need || raw_data(nbuf) == nil {
-			return aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
-		}
-		if len(scratch^) > 0 {
-			delete(scratch^, allocator)
-		}
-		scratch^ = nbuf
-	}
+	ensure_scratch(scratch, need, allocator) or_return
 	s, ok := tape.node_text(doc, at, scratch^)
 	if !ok {
 		return write.Refused{at, .No_Spelling}
@@ -916,19 +817,7 @@ preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Do
 	if need >= 0 && need <= len(buf) {
 		text, spelled = tape.node_text(doc, at, buf[:])
 	} else if need > 0 {
-		if need > len(scratch^) {
-			if allocator.procedure == nil {
-				return runtime.Allocator_Error.Out_Of_Memory
-			}
-			nbuf, aerr := make([]u8, max(need, len(scratch^) * 2, 256), allocator)
-			if aerr != nil || len(nbuf) < need || raw_data(nbuf) == nil {
-				return aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
-			}
-			if len(scratch^) > 0 {
-				delete(scratch^, allocator)
-			}
-			scratch^ = nbuf
-		}
+		ensure_scratch(scratch, need, allocator) or_return
 		text, spelled = tape.node_text(doc, at, scratch^)
 	}
 	if spelled && is_integer_text(text) && put_bignum(out, text) {

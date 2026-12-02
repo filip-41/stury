@@ -927,7 +927,7 @@ finish_choice_close :: proc(h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed:
 
 // Ends the choice `fo` has open: marks its parts failed when `failed`, records its error span, and reports whether the
 // factored circuit is now doomed.
-@(private = "file")
+@(private)
 settle_choice :: proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> (doomed: bool) {
 	if failed && fo.active_member != nil && fo.active_choice >= 0 {
 		fo.failed |= fo.active_member.choices[fo.active_choice].parts

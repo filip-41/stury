@@ -2,6 +2,7 @@ package capi
 
 import "base:runtime"
 import "core:c"
+import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
@@ -129,11 +130,40 @@ stury_schema_check :: proc "c" (
 		at := res.err.at if res.err.at != 0 else tape.NO_BYTE
 		return {code = .Budget, at = at, message = arena_cstring(a, res.err.expected, "budget exceeded")}
 	}
-	msg := res.err.expected
-	if len(msg) == 0 {
-		msg = res.err.keyword
+	return {code = .Schema_Invalid, at = res.err.at, message = schema_check_error_cstring(a, res.err, heap_alloc)}
+}
+
+@(private = "file")
+schema_check_error_cstring :: proc(a: ^Arena, e: schema_check.Check_Error, heap_alloc: runtime.Allocator) -> cstring {
+	if a == nil {
+		return "schema validation failed"
 	}
-	return {code = .Schema_Invalid, at = res.err.at, message = arena_cstring(a, msg, "schema validation failed")}
+	loc := e.instance_location if len(e.instance_location) > 0 else "/"
+	detail, derr := schema_pkg.error_message(e, heap_alloc)
+	defer if derr == nil {
+		delete(detail, heap_alloc)
+	}
+	eff_detail := detail if (derr == nil && len(detail) > 0) else e.expected
+	parts: [5]string
+	n := 0
+	parts[n] = loc
+	n += 1
+	if len(e.keyword) > 0 {
+		parts[n] = ": "
+		parts[n + 1] = e.keyword
+		n += 2
+	}
+	if len(eff_detail) > 0 {
+		parts[n] = ": "
+		parts[n + 1] = eff_detail
+		n += 2
+	}
+	formatted, ferr := strings.concatenate(parts[:n], heap_alloc)
+	if ferr != nil {
+		return arena_cstring(a, eff_detail if len(eff_detail) > 0 else e.keyword, "schema validation failed")
+	}
+	defer delete(formatted, heap_alloc)
+	return arena_cstring(a, formatted, "schema validation failed")
 }
 
 // =========================================================================
@@ -198,6 +228,42 @@ jq_c_emit :: proc(data: rawptr, bytes: []u8) -> bool {
 	return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)))
 }
 
+@(private = "file")
+err_from_query :: proc(
+	a: ^Arena,
+	err: stury.Query_Error,
+	read_err: tape.Error,
+	msg: string,
+	bytes: []u8,
+	id: engine.Format_Id,
+	halt_fallback, runtime_fallback: cstring,
+) -> Err {
+	switch err {
+	case .None:
+		return err_ok()
+	case .Stopped:
+		return err_static(.Stopped, "stopped by callback")
+	case .Read_Error:
+		return err_from_tape(a, read_err, bytes, engine.format_handle_of_id(id))
+	case .Exceeded:
+		if read_err != nil {
+			return err_from_tape(a, read_err, bytes, engine.format_handle_of_id(id))
+		}
+		return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, msg, "budget exceeded")}
+	case .No_Memory:
+		return err_static(.No_Memory, "out of memory")
+	case .Bad_Option:
+		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, msg, "invalid argument")}
+	case .Write_Error:
+		return {code = .Unspellable, at = tape.NO_BYTE, message = arena_cstring(a, msg, "failed to format query output")}
+	case .Halted:
+		return {code = .Halted, at = tape.NO_BYTE, message = arena_cstring(a, msg, halt_fallback)}
+	case .Failed, .Tainted:
+		return {code = .Query_Runtime, at = tape.NO_BYTE, message = arena_cstring(a, msg, runtime_fallback)}
+	}
+	return err_static(.Query_Runtime, runtime_fallback)
+}
+
 @(export)
 stury_jq_eval :: proc "c" (
 	a: ^Arena,
@@ -233,30 +299,7 @@ stury_jq_eval :: proc "c" (
 	)
 	defer stury.jq_run_result_destroy(&res)
 
-	switch res.err {
-	case .None:
-		return err_ok()
-	case .Stopped:
-		return err_static(.Stopped, "stopped by callback")
-	case .Read_Error:
-		return err_from_tape(a, res.read_err, bytes, engine.format_handle_of_id(id))
-	case .Exceeded:
-		if res.read_err != nil {
-			return err_from_tape(a, res.read_err, bytes, engine.format_handle_of_id(id))
-		}
-		return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, res.message, "budget exceeded")}
-	case .No_Memory:
-		return err_static(.No_Memory, "out of memory")
-	case .Bad_Option:
-		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, res.message, "invalid argument")}
-	case .Write_Error:
-		return err_static(.Unspellable, "failed to format query output")
-	case .Halted:
-		return err_static(.Halted, "jq program halted")
-	case .Failed, .Tainted:
-		return {code = .Query_Runtime, at = tape.NO_BYTE, message = arena_cstring(a, res.message, "jq runtime error")}
-	}
-	return err_static(.Query_Runtime, "jq runtime error")
+	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "jq program halted", "jq runtime error")
 }
 
 // =========================================================================
@@ -332,6 +375,35 @@ jsonpath_c_emit :: proc(data: rawptr, bytes: []u8, norm_path: string) -> bool {
 	return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)), np_ptr, np_len)
 }
 
+@(private = "file")
+jsonpath_eval_error_detail :: proc "contextless" (err: stury.Query_Error, b: tape.Budget) -> string {
+	#partial switch err {
+	case .Exceeded:
+		if b.memory > 0 && b.steps == 0 && b.depth == 0 {
+			return "JSONPath memory budget exceeded"
+		}
+		if b.steps > 0 && b.memory == 0 && b.depth == 0 {
+			return "JSONPath step budget exceeded"
+		}
+		if b.depth > 0 && b.memory == 0 && b.steps == 0 {
+			return "JSONPath depth budget exceeded"
+		}
+		if b.memory == 0 && b.steps == 0 && b.depth == 0 {
+			return "JSONPath depth budget exceeded"
+		}
+		return "JSONPath budget exceeded"
+	case .Tainted:
+		return "JSONPath partial-document read miss"
+	case .Write_Error:
+		return "JSONPath output formatting failed"
+	case .Bad_Option:
+		return "invalid JSONPath evaluation option"
+	case .Failed:
+		return "JSONPath runtime evaluation failed"
+	}
+	return ""
+}
+
 @(export)
 stury_jsonpath_eval :: proc "c" (
 	a: ^Arena,
@@ -356,6 +428,7 @@ stury_jsonpath_eval :: proc "c" (
 	if !fmt_ok {
 		return err_static(.Invalid_Arg, "unknown format id")
 	}
+	eff_budget := budget_from_c(budget)
 	bridge := Jsonpath_C_Bridge{fn = emit, ctx = emit_ctx, want_paths = want_paths}
 	res := stury.jsonpath_eval(
 		prog,
@@ -363,31 +436,9 @@ stury_jsonpath_eval :: proc "c" (
 		engine.spec_of_id(id),
 		jsonpath_c_emit,
 		&bridge,
-		{want_paths = want_paths, budget = budget_from_c(budget)},
+		{want_paths = want_paths, budget = eff_budget},
 		runtime.default_allocator(),
 	)
-	switch res.err {
-	case .None:
-		return err_ok()
-	case .Stopped:
-		return err_static(.Stopped, "stopped by callback")
-	case .Read_Error:
-		return err_from_tape(a, res.read_err, bytes, engine.format_handle_of_id(id))
-	case .Exceeded:
-		if res.read_err != nil {
-			return err_from_tape(a, res.read_err, bytes, engine.format_handle_of_id(id))
-		}
-		return err_static(.Budget, "budget exceeded")
-	case .No_Memory:
-		return err_static(.No_Memory, "out of memory")
-	case .Bad_Option:
-		return err_static(.Invalid_Arg, "invalid argument")
-	case .Write_Error:
-		return err_static(.Unspellable, "failed to format query output")
-	case .Halted:
-		return err_static(.Halted, "evaluation halted")
-	case .Failed, .Tainted:
-		return err_static(.Query_Runtime, "JSONPath evaluation error")
-	}
-	return err_static(.Query_Runtime, "JSONPath evaluation error")
+	detail := jsonpath_eval_error_detail(res.err, eff_budget)
+	return err_from_query(a, res.err, res.read_err, detail, bytes, id, "evaluation halted", "JSONPath evaluation error")
 }

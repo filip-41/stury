@@ -236,6 +236,7 @@ value_into :: proc(val: rules.Value, dst: rawptr, ti: ^runtime.Type_Info, r: ^Re
 	return
 }
 
+@(private)
 register_named_validator_typed :: proc(vr: ^Validator_Registry, name: string, $V: typeid, check_fn: proc(value: V, r: ^Report)) -> runtime.Allocator_Error {
 	if vr == nil || !valid_validator_name(name) || check_fn == nil { return .Invalid_Argument }
 	call :: proc(value: any, r: ^Report, data: rawptr) {
@@ -264,12 +265,15 @@ register_named_validator_typed :: proc(vr: ^Validator_Registry, name: string, $V
 	return register_named_validator_any(vr, name, call, rawptr(check_fn), vcall)
 }
 
+@(private)
 register_reg_named_validator_any :: proc(reg: ^Registry, name: string, fn: Named_Validator_Fn, data: rawptr = nil, vfn: Value_Validator_Fn = nil) -> runtime.Allocator_Error {
 	return .Invalid_Argument if reg == nil else register_named_validator_any(&reg.named_validators, name, fn, data, vfn)
 }
+@(private)
 register_reg_named_validator_value :: proc(reg: ^Registry, name: string, vfn: Value_Validator_Fn, data: rawptr = nil) -> runtime.Allocator_Error {
 	return .Invalid_Argument if reg == nil else register_named_validator_value(&reg.named_validators, name, vfn, data)
 }
+@(private)
 register_reg_named_validator_typed :: proc(reg: ^Registry, name: string, $V: typeid, check_fn: proc(value: V, r: ^Report)) -> runtime.Allocator_Error {
 	return .Invalid_Argument if reg == nil else register_named_validator_typed(&reg.named_validators, name, V, check_fn)
 }

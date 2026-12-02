@@ -75,7 +75,6 @@ WHY_TEXT := [Route_Why]string {
 
 route_kind_name :: proc "contextless" (kind: Route_Kind) -> string { return ROUTE_NAMES[kind] }
 route_why_text :: proc "contextless" (why: Route_Why) -> string { return WHY_TEXT[why] }
-demand_mode_name :: proc "contextless" (mode: query.Demand_Mode) -> string { return DEMAND_KIND_NAMES[mode] }
 
 explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) {
 	if decision == nil {

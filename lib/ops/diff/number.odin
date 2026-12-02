@@ -2,76 +2,296 @@ package diff
 
 import "base:runtime"
 import "core:math"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Exact mathematical number normalization, equality, and canonical hashing across all `tape.Document` formats.
+// All finite numbers normalize into three mutually disjoint canonical forms:
+//   - `.Int`     for exact integers in `[-2^63, 2^63 - 1]` (including `-0.0`, `1.0`, `1e2`)
+//   - `.Uint`    for exact integers in `[2^63, 2^64 - 1]`
+//   - `.Decimal` for all other finite values, represented uniquely as `(-1)^neg * (d_0 . d_1..d_{k-1}) * 10^exp`
+//                with no leading or trailing zero digits.
 
 @(private = "file")
-TWO_63 :: f64(1 << 63)
-@(private = "file")
-TWO_64 :: f64(1 << 64)
+EXP_INLINE_DIGITS :: 17 // exponents with <= 17 digits fit comfortably in i64 with room for `adj`
+
 @(private = "file")
 Num_Kind :: enum u8 {
 	Int,
 	Uint,
-	Float,
-	Wide_Int,
+	Decimal,
+	Pos_Inf,
+	Neg_Inf,
+	NaN,
 	Raw_Bytes, // unspellable binary number past format's decode limit (compared by exact raw bytes)
 }
 
 @(private = "file")
 Num_Val :: struct {
+	sig:     string, // significant digits (no leading/trailing '0', at most one '.'), or raw bytes for `.Raw_Bytes`
+	big_exp: string, // canonical signed decimal exponent when |exp| >= 10^17; empty otherwise
 	using _: struct #raw_union {
 		i:   i64,
 		u:   u64,
-		f:   f64,
-		dec: string,
+		exp: i64, // scientific exponent of leading digit when `big_exp == ""`
 	},
-	kind: Num_Kind,
-}
-
-when size_of(int) == 8 {
-	#assert(size_of(Num_Val) == 24)
-} else when size_of(int) == 4 {
-	#assert(size_of(Num_Val) == 16)
-}
-
-@(private = "file", require_results)
-float_num :: #force_inline proc "contextless" (f: f64) -> Num_Val {
-	if f == math.trunc(f) && !math.is_inf(f) {
-		if f >= -TWO_63 && f < TWO_63 {
-			return {kind = .Int, i = i64(f)}
-		}
-		if f >= TWO_63 && f < TWO_64 {
-			return {kind = .Uint, u = u64(f)}
-		}
-	}
-	return {kind = .Float, f = f}
-}
-
-@(private = "file", require_results)
-strip_plus :: #force_inline proc "contextless" (s: string) -> string {
-	return s[1:] if len(s) > 0 && s[0] == '+' else s
+	neg:     bool,
+	kind:    Num_Kind,
 }
 
 // Clones `s` into `alloc` only when `s` aliases the caller's stack `buf` (`owned == nil` and pointer inside `buf`).
 @(private = "file", require_results)
-persist_dec :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> Num_Val {
-	if owned == nil && len(s) > 0 {
+persist_slice :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> (string, bool) {
+	if owned == nil && len(s) > 0 && len(buf) > 0 {
 		ptr := uintptr(raw_data(s))
 		lo := uintptr(raw_data(buf))
 		if ptr >= lo && ptr < lo + uintptr(len(buf)) {
 			cloned, err := strings.clone(s, alloc)
 			if err != nil {
-				return {kind = .Raw_Bytes}
+				return "", false
 			}
-			return {kind = .Wide_Int, dec = cloned}
+			return cloned, true
 		}
 	}
-	return {kind = .Wide_Int, dec = s}
+	return s, true
+}
+
+// Adds signed `adj` (`|adj| < 10^17`) to a non-zero decimal exponent `(-1)^exp_neg * digits` (`len(digits) >= 18`,
+// no leading zeros). Returns an inline `i64` exponent if the adjusted magnitude drops below `10^17`, otherwise a
+// canonical signed decimal string allocated in `alloc`.
+@(private = "file", cold, require_results)
+adjust_big_exp :: proc(exp_neg: bool, digits: string, adj: i64, alloc: runtime.Allocator) -> (exp: i64, big: string, is_big: bool, ok: bool) #no_bounds_check {
+	n := len(digits)
+	same_sign := (adj >= 0) != exp_neg
+	delta := u64(adj) if adj >= 0 else u64(-adj)
+
+	// Allocate room for optional '-', optional carry digit, and `n` digits.
+	out, err := make([]u8, n + 2, alloc)
+	if err != nil {
+		return 0, "", false, false
+	}
+	w := n + 2
+	if same_sign {
+		carry := delta
+		for i := n - 1; i >= 0; i -= 1 {
+			v := u64(digits[i] - '0') + carry
+			w -= 1
+			out[w] = u8('0' + v % 10)
+			carry = v / 10
+		}
+		for carry > 0 {
+			w -= 1
+			out[w] = u8('0' + carry % 10)
+			carry /= 10
+		}
+	} else {
+		borrow := delta
+		for i := n - 1; i >= 0; i -= 1 {
+			d := u64(digits[i] - '0')
+			b := borrow % 10
+			borrow /= 10
+			if d < b {
+				d += 10
+				borrow += 1
+			}
+			w -= 1
+			out[w] = u8('0' + (d - b))
+		}
+		for w < len(out) && out[w] == '0' {
+			w += 1
+		}
+	}
+
+	res_digits := out[w:]
+	if len(res_digits) == 0 {
+		return 0, "", false, true
+	}
+	if len(res_digits) <= EXP_INLINE_DIGITS {
+		v: i64 = 0
+		for c in res_digits {
+			v = v * 10 + i64(c - '0')
+		}
+		return -v if exp_neg else v, "", false, true
+	}
+	if exp_neg {
+		w -= 1
+		out[w] = '-'
+	}
+	return 0, string(out[w:]), true, true
+}
+
+// Parses a finite decimal spelling `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?` into its canonical `Num_Val`.
+// Returns `false` for non-decimal spellings (e.g. `Inf`, `NaN`, hex/octal).
+@(private = "file", require_results)
+parse_decimal_val :: proc(s: string, owned: []u8, buf: []u8, alloc: runtime.Allocator) -> (Num_Val, bool) #no_bounds_check {
+	if len(s) == 0 {
+		return {}, false
+	}
+	neg := false
+	p := 0
+	if s[0] == '-' {
+		neg = true
+		p = 1
+	} else if s[0] == '+' {
+		p = 1
+	}
+
+	int_lo := p
+	for p < len(s) && s[p] >= '0' && s[p] <= '9' {
+		p += 1
+	}
+	int_hi := p
+
+	frac_lo, frac_hi := p, p
+	if p < len(s) && s[p] == '.' {
+		p += 1
+		frac_lo = p
+		for p < len(s) && s[p] >= '0' && s[p] <= '9' {
+			p += 1
+		}
+		frac_hi = p
+	}
+	if int_hi == int_lo && frac_hi == frac_lo {
+		return {}, false
+	}
+
+	exp_neg := false
+	exp_lo, exp_hi := 0, 0
+	if p < len(s) && (s[p] == 'e' || s[p] == 'E') {
+		p += 1
+		if p < len(s) && (s[p] == '-' || s[p] == '+') {
+			exp_neg = s[p] == '-'
+			p += 1
+		}
+		exp_lo = p
+		for p < len(s) && s[p] >= '0' && s[p] <= '9' {
+			p += 1
+		}
+		exp_hi = p
+		if exp_hi == exp_lo {
+			return {}, false
+		}
+	}
+	if p != len(s) {
+		return {}, false
+	}
+
+	// Locate first and last non-zero significant digits; all-zero spells normalize to `.Int{0}`.
+	first_nz := -1
+	adj: i64 = 0
+	for i := int_lo; i < int_hi; i += 1 {
+		if s[i] != '0' {
+			first_nz = i
+			adj = i64(int_hi - 1 - i)
+			break
+		}
+	}
+	if first_nz < 0 {
+		for i := frac_lo; i < frac_hi; i += 1 {
+			if s[i] != '0' {
+				first_nz = i
+				adj = -i64(i - frac_lo + 1)
+				break
+			}
+		}
+	}
+	if first_nz < 0 {
+		return {kind = .Int, i = 0}, true
+	}
+
+	last_nz := -1
+	for i := frac_hi - 1; i >= frac_lo; i -= 1 {
+		if s[i] != '0' {
+			last_nz = i
+			break
+		}
+	}
+	if last_nz < 0 {
+		for i := int_hi - 1; i >= int_lo; i -= 1 {
+			if s[i] != '0' {
+				last_nz = i
+				break
+			}
+		}
+	}
+
+	sig := s[first_nz:last_nz + 1]
+	has_dot := first_nz < int_hi && last_nz >= frac_lo
+	sig_len := len(sig) - (1 if has_dot else 0)
+
+	// Compute canonical exponent of the leading significant digit.
+	exp: i64 = adj
+	big_exp: string
+	is_big := false
+	if exp_hi > exp_lo {
+		ez := exp_lo
+		for ez < exp_hi && s[ez] == '0' {
+			ez += 1
+		}
+		edigits := s[ez:exp_hi]
+		if len(edigits) <= EXP_INLINE_DIGITS {
+			ev: i64 = 0
+			for i in 0 ..< len(edigits) {
+				ev = ev * 10 + i64(edigits[i] - '0')
+			}
+			exp = (-ev if exp_neg else ev) + adj
+		} else {
+			aok: bool
+			exp, big_exp, is_big, aok = adjust_big_exp(exp_neg, edigits, adj, alloc)
+			if !aok {
+				return {kind = .Raw_Bytes}, false
+			}
+		}
+	}
+
+	// Promote exact integers in `[-2^63, 2^64 - 1]` to `.Int` / `.Uint` so all spellings match native integers.
+	if !is_big && exp >= i64(sig_len - 1) && exp <= 19 {
+		mag: u64 = 0
+		over := false
+		for i in 0 ..< len(sig) {
+			c := sig[i]
+			if c == '.' {
+				continue
+			}
+			d := u64(c - '0')
+			if mag > (max(u64) - d) / 10 {
+				over = true
+				break
+			}
+			mag = mag * 10 + d
+		}
+		if !over {
+			zeros := exp - i64(sig_len - 1)
+			for _ in 0 ..< zeros {
+				if mag > max(u64) / 10 {
+					over = true
+					break
+				}
+				mag *= 10
+			}
+		}
+		if !over {
+			if !neg {
+				if mag <= u64(max(i64)) {
+					return {kind = .Int, i = i64(mag)}, true
+				}
+				return {kind = .Uint, u = mag}, true
+			}
+			if mag < u64(1 << 63) {
+				return {kind = .Int, i = -i64(mag)}, true
+			}
+			if mag == u64(1 << 63) {
+				return {kind = .Int, i = min(i64)}, true
+			}
+		}
+	}
+
+	psig, pok := persist_slice(sig, owned, buf, alloc)
+	if !pok {
+		return {kind = .Raw_Bytes}, false
+	}
+	return {kind = .Decimal, sig = psig, big_exp = big_exp, exp = 0 if is_big else exp, neg = neg}, true
 }
 
 // Decodes a `.Number` node through the format's canonical number decoder (forcing `role = .Key` so `tape.node_text`
@@ -87,94 +307,72 @@ decode_number_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Inde
 	return read_token_text(doc, tk, buf, alloc)
 }
 
-// Classifies a `.Float` node with `abs(f) >= TWO_63` (where non-plain integers like JSON/JSON5/YAML `+10^20+1` or
-// `min(i64) - 1` round to `f64` and must keep exact decimal precision).
+// Normalizes a `.Float` node by exact decimal text when available, falling back to IEEE `±Inf` / `NaN` or shortest
+// round-trip decimal for binary floats.
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", cold, require_results)
-node_num_float_large :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, f: f64, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, f: f64, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+	if math.is_nan(f) {
+		return {kind = .NaN}
+	}
 	form, _ := tape.number_form(doc, at)
 	if form.kind == 0 {
-		if form.frac_digits == 0 && !form.exponent && !form.point {
-			t := doc.nodes[at]
-			return {kind = .Wide_Int, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+		t := doc.nodes[at]
+		s := string(tape.span_bytes(doc, t.lo, t.n))
+		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
+			return v
 		}
-		return float_num(f)
-	}
-	buf: [256]u8 = ---
-	if s, owned, ok := decode_number_text(doc, at, buf[:], alloc); ok {
-		norm := strip_plus(s)
-		if spell.is_plain_int_dec(norm) {
-			return persist_dec(norm, owned, buf[:], alloc)
+	} else {
+		buf: [256]u8 = ---
+		if s, owned, ok := decode_number_text(doc, at, buf[:], alloc); ok {
+			if v, dok := parse_decimal_val(s, owned, buf[:], alloc); dok {
+				return v
+			}
 		}
 	}
-	return float_num(f)
+	if math.is_inf(f) {
+		return {kind = .Neg_Inf if math.sign_bit(f) else .Pos_Inf}
+	}
+	fbuf: [64]u8 = ---
+	if fs, ok := spell.float64_text(f, fbuf[:]); ok {
+		if cloned, cerr := strings.clone(fs, alloc); cerr == nil {
+			if v, dok := parse_decimal_val(cloned, nil, nil, alloc); dok {
+				return v
+			}
+		}
+	}
+	t := doc.nodes[at]
+	return {kind = .Raw_Bytes, sig = string(tape.span_bytes(doc, t.lo, t.n))}
 }
 
-// Decodes a `.Wide` number node uniformly through the format's canonical number decoder into `alloc` (`d.scratch`).
+// Decodes a `.Wide` number node uniformly into its canonical decimal (or `±Inf`/`NaN`/`.Raw_Bytes`) value.
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", cold, require_results)
 node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
 	t := doc.nodes[at]
 	form, _ := tape.number_form(doc, at)
-	if form.kind == 0 && form.frac_digits == 0 && !form.exponent && !form.point {
-		return {kind = .Wide_Int, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+	if form.kind == 0 {
+		s := string(tape.span_bytes(doc, t.lo, t.n))
+		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
+			return v
+		}
 	}
 	buf: [256]u8 = ---
 	s, owned, decoded := decode_number_text(doc, at, buf[:], alloc)
 	if !decoded {
-		return {kind = .Raw_Bytes, dec = string(tape.span_bytes(doc, t.lo, t.n))}
+		return {kind = .Raw_Bytes, sig = string(tape.span_bytes(doc, t.lo, t.n))}
 	}
-	norm := strip_plus(s)
-	sn, valid := spell.number_strict(transmute([]u8)norm, 0, u64(len(norm)))
-	if valid {
-		switch sn.kind {
-		case .Int:
-			return {kind = .Int, i = i64(sn.bits)}
-		case .Uint:
-			if sn.bits <= u64(max(i64)) {
-				return {kind = .Int, i = i64(sn.bits)}
-			}
-			return {kind = .Uint, u = sn.bits}
-		case .Float:
-			if spell.is_plain_int_dec(norm) {
-				return persist_dec(norm, owned, buf[:], alloc)
-			}
-			return float_num(transmute(f64)sn.bits)
-		case .Wide:
-			if spell.is_plain_int_dec(norm) {
-				return persist_dec(norm, owned, buf[:], alloc)
-			}
-		}
-	} else if spell.is_plain_int_dec(norm) {
-		// Leading-zero wide ints (e.g. YAML `!!int "001000..."`) rejected by `number_strict`.
-		neg, digits := spell.decimal_parts(norm)
-		if digits == "0" {
-			return {kind = .Int, i = 0}
-		}
-		if len(digits) <= 20 {
-			tmp: [24]u8 = ---
-			w := 0
-			if neg {
-				tmp[0] = '-'
-				w = 1
-			}
-			w += copy(tmp[w:], digits)
-			if cn, cok := spell.number_strict(tmp[:w], 0, u64(w)); cok {
-				switch cn.kind {
-				case .Int:
-					return {kind = .Int, i = i64(cn.bits)}
-				case .Uint:
-					if cn.bits <= u64(max(i64)) {
-						return {kind = .Int, i = i64(cn.bits)}
-					}
-					return {kind = .Uint, u = cn.bits}
-				case .Float, .Wide:
-				}
-			}
-		}
-		return persist_dec(norm, owned, buf[:], alloc)
+	if v, ok := parse_decimal_val(s, owned, buf[:], alloc); ok {
+		return v
 	}
-	return float_num(spell.wide_double(transmute([]u8)s))
+	f := spell.wide_double(transmute([]u8)s)
+	if math.is_nan(f) {
+		return {kind = .NaN}
+	}
+	if math.is_inf(f) {
+		return {kind = .Neg_Inf if math.sign_bit(f) else .Pos_Inf}
+	}
+	return {kind = .Raw_Bytes, sig = string(tape.span_bytes(doc, t.lo, t.n))}
 }
 
 // Extracts canonical mathematical representation of a number node. Any heap-decoded text lives in `alloc` (`d.scratch`).
@@ -191,22 +389,33 @@ node_num :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: 
 		}
 		return {kind = .Uint, u = n.bits}
 	case .Float:
-		f := transmute(f64)n.bits
-		if abs(f) >= TWO_63 && !math.is_inf(f) {
-			return node_num_float_large(doc, at, f, alloc)
-		}
-		return float_num(f)
+		return node_num_float(doc, at, transmute(f64)n.bits, alloc)
 	case .Wide:
 		return node_num_wide(doc, at, alloc)
 	}
 	return {kind = .Int, i = 0}
 }
 
+// Compares two significant-digit slices ignoring at most one embedded `'.'`.
 @(private = "file", require_results)
-decimal_equal :: proc "contextless" (a, b: string) -> bool {
-	an, ad := spell.decimal_parts(a)
-	bn, bd := spell.decimal_parts(b)
-	return an == bn && ad == bd
+dec_sig_equal :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	ia, ib := 0, 0
+	for {
+		if ia < len(a) && a[ia] == '.' {
+			ia += 1
+		}
+		if ib < len(b) && b[ib] == '.' {
+			ib += 1
+		}
+		if ia == len(a) || ib == len(b) {
+			return ia == len(a) && ib == len(b)
+		}
+		if a[ia] != b[ib] {
+			return false
+		}
+		ia += 1
+		ib += 1
+	}
 }
 
 // Whether number nodes `a` and `b` spell one digit-led value in the same bytes of one text format, so they are equal
@@ -230,49 +439,27 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
 	}
 	va := node_num(d.docs[0], a, d.scratch)
 	vb := node_num(d.docs[1], b, d.scratch)
-	if va.kind == .Float && math.is_nan(va.f) || vb.kind == .Float && math.is_nan(vb.f) {
+	if va.kind != vb.kind {
 		return false
 	}
-	if va.kind == vb.kind {
-		switch va.kind {
-		case .Int:
-			return va.i == vb.i
-		case .Uint:
-			return va.u == vb.u
-		case .Float:
-			return va.f == vb.f
-		case .Wide_Int:
-			return decimal_equal(va.dec, vb.dec)
-		case .Raw_Bytes:
-			return va.dec == vb.dec
-		}
-	}
-	// Cross-kind equality: `.Wide_Int` (strictly outside `[-2^63, 2^64-1]`) vs exact integer `.Float`.
-	if va.kind == .Float && vb.kind == .Wide_Int {
-		va, vb = vb, va
-	}
-	if va.kind == .Wide_Int && vb.kind == .Float {
-		return wide_int_equals_float(va.dec, vb.f)
+	switch va.kind {
+	case .Int:
+		return va.i == vb.i
+	case .Uint:
+		return va.u == vb.u
+	case .Decimal:
+		return va.neg == vb.neg && va.exp == vb.exp && va.big_exp == vb.big_exp && dec_sig_equal(va.sig, vb.sig)
+	case .Pos_Inf, .Neg_Inf:
+		return true
+	case .NaN:
+		return false
+	case .Raw_Bytes:
+		return va.sig == vb.sig
 	}
 	return false
 }
 
-@(private = "file", require_results)
-wide_int_equals_float :: proc(dec: string, f: f64) -> bool {
-	if math.is_nan(f) || math.is_inf(f) || f != math.trunc(f) {
-		return false
-	}
-	if abs(f) < TWO_63 {
-		return false
-	}
-	buf: [320]u8 = ---
-	fd := strconv.write_float(buf[:], f, 'f', 0, 64, {})
-	return decimal_equal(dec, fd)
-}
-
 // Canonical hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
-// Integers in `[-2^63, 2^63-1]` hash via `spell.mix64(u64(i))`; all integers outside `i64` (`.Uint`, `.Wide_Int`,
-// and integral `.Float`) hash via `hash_wide_int(neg, |n| mod (2^61 - 1))`.
 @(private, require_results)
 hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 {
 	v := node_num(doc, at, d.scratch)
@@ -281,21 +468,36 @@ hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64
 		return spell.mix64(u64(v.i))
 	case .Uint:
 		return spell.residue_hash(false, spell.residue(u128(v.u)))
-	case .Wide_Int:
-		return spell.decimal_hash(v.dec)
+	case .Decimal:
+		h := u64(14695981039346656037)
+		if v.neg {
+			h = (h ~ 1) * 1099511628211
+		}
+		if len(v.big_exp) > 0 {
+			h = (h ~ 0xff) * 1099511628211
+			for c in transmute([]u8)v.big_exp {
+				h = (h ~ u64(c)) * 1099511628211
+			}
+		} else {
+			h = (h ~ u64(v.exp)) * 1099511628211
+		}
+		h = (h ~ 0xfe) * 1099511628211
+		for c in transmute([]u8)v.sig {
+			if c == '.' {
+				continue
+			}
+			h = (h ~ u64(c)) * 1099511628211
+		}
+		return spell.mix64(h)
+	case .Pos_Inf:
+		return spell.mix64(0x7FF0000000000000)
+	case .Neg_Inf:
+		return spell.mix64(0xFFF0000000000000)
+	case .NaN:
+		d.has_nan = true
+		return spell.mix64(0x7FF8000000000000)
 	case .Raw_Bytes:
-		return hash_bytes(v.dec)
-	case .Float:
-		f := v.f
-		if math.is_nan(f) {
-			d.has_nan = true
-			return spell.mix64(0x7FF8000000000000)
-		}
-		if f == math.trunc(f) && !math.is_inf(f) {
-			// `float_num` already mapped every integer in `[-2^63, 2^64)` to `.Int`/`.Uint`.
-			return spell.integral_double_hash(f)
-		}
-		return spell.mix64(transmute(u64)f)
+		return hash_bytes(v.sig)
 	}
 	return 1
 }

@@ -1,5 +1,6 @@
 package testkit
 
+import "base:runtime"
 import "core:io"
 
 // A sink that takes at most `limit` bytes of each write, which a writer that streams must go on writing from where it
@@ -37,4 +38,76 @@ chunked_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64,
 		return io.query_utility({.Write, .Query})
 	}
 	return 0, .Empty
+}
+
+// A sink whose every call fails with `io.Error.EOF`.
+eof_sink :: proc() -> io.Writer {
+	return {
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return 0, .EOF
+		},
+	}
+}
+
+// Allocator wrapper that returns a short block (64 bytes, `< write.ROOM_MAX`) after `fail_after` resizes so
+// `write.room` drops `out.buf` to `nil` and returns `nil`, exercising NULL-safe OOM bailout paths.
+Short_Resize_Alloc :: struct {
+	backing:    runtime.Allocator,
+	resizes:    int,
+	fail_after: int,
+}
+
+short_resize_allocator :: proc(s: ^Short_Resize_Alloc) -> runtime.Allocator {
+	return {
+		data = s,
+		procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+			s := (^Short_Resize_Alloc)(data)
+			if mode == .Resize || mode == .Resize_Non_Zeroed {
+				s.resizes += 1
+				if s.resizes > s.fail_after {
+					if old_memory != nil {
+						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
+					}
+					tiny, err := runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
+					return tiny, err
+				}
+			}
+			return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+		},
+	}
+}
+
+// Single-buffer output allocator: only supports one live output buffer (alloc once, resize in place).
+// Any transient scratch allocated from this allocator increments `allocs > 1` or frees prematurely.
+Single_Buf_Alloc :: struct {
+	buf:     []u8,
+	allocs:  int,
+	resizes: int,
+	frees:   int,
+}
+
+single_buf_allocator :: proc(s: ^Single_Buf_Alloc) -> runtime.Allocator {
+	return {
+		data = s,
+		procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+			s := (^Single_Buf_Alloc)(data)
+			#partial switch mode {
+			case .Alloc, .Alloc_Non_Zeroed:
+				s.allocs += 1
+				if size > len(s.buf) {
+					return nil, .Out_Of_Memory
+				}
+				return s.buf[:size], nil
+			case .Resize, .Resize_Non_Zeroed:
+				s.resizes += 1
+				if size > len(s.buf) {
+					return nil, .Out_Of_Memory
+				}
+				return s.buf[:size], nil
+			case .Free:
+				s.frees += 1
+			}
+			return nil, nil
+		},
+	}
 }

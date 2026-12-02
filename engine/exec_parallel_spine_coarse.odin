@@ -1,7 +1,6 @@
 package engine
 
 import "base:intrinsics"
-import "base:runtime"
 import "stury:json"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
@@ -158,99 +157,28 @@ skip_block_comment_end :: #force_inline proc "contextless" (src: []u8, from: int
 	return n, false
 }
 
-@(private)
-spine_jsonc_scan_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary #no_bounds_check {
-	n := len(src)
-	state := entry
-	depth, low := 0, 0
-	pos := 0
-	for pos < n {
-		switch state {
-		case .Line:
-			ended: bool
-			pos, ended = skip_line_comment_end(src, pos)
-			if ended {
-				state = .Out
-			}
-		case .Block:
-			ended: bool
-			pos, ended = skip_block_comment_end(src, pos)
-			if ended {
-				state = .Out
-			}
-		case .Out, .Quoted:
-			odd := u64(0)
-			parity := ~u64(0) if state == .Quoted else u64(0)
-			for pos < n {
-				rem := min(64, n - pos)
-				valid := ~u64(0) if rem == 64 else (u64(1) << uint(rem)) - 1
-				b := kernel.load_block(src, pos)
-				m := kernel.pack_n([4]kernel.Block{
-					kernel.eq(b, '\\'),
-					kernel.eq(b, '"'),
-					kernel.either(kernel.eq(b, '['), kernel.eq(b, '{')),
-					kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}')),
-				})
-				slashes := kernel.pack(kernel.eq(b, '/')) & valid
-				esc := kernel.escaped(m[0] & valid, &odd)
-				q := (m[1] & valid) &~ esc
-				in_q := (kernel.prefix_xor(T, q) if q != 0 else 0) ~ parity
-				unquoted_slash := slashes & (~in_q & valid)
-				if unquoted_slash == 0 {
-					opens := m[2] & valid
-					closes := m[3] & valid
-					for ev := (opens | closes) & (~in_q & valid); ev != 0; ev &= ev - 1 {
-						bit := ev & (~ev + 1)
-						depth += 1 if (opens & bit) != 0 else -1
-						low = min(low, depth)
-					}
-					parity = ~u64(0) if ((in_q >> uint(rem - 1)) & 1) != 0 else 0
-					pos += rem
-					continue
-				}
-				first_sl := int(intrinsics.count_trailing_zeros(unquoted_slash))
-				before_mask := (u64(1) << uint(first_sl)) - 1
-				opens := m[2] & before_mask
-				closes := m[3] & before_mask
-				for ev := (opens | closes) & (~in_q & before_mask); ev != 0; ev &= ev - 1 {
-					bit := ev & (~ev + 1)
-					depth += 1 if (opens & bit) != 0 else -1
-					low = min(low, depth)
-				}
-				sl_pos := pos + first_sl
-				if sl_pos + 1 < n {
-					if src[sl_pos + 1] == '/' {
-						pos = sl_pos + 2
-						state = .Line
-						parity = 0
-						break
-					} else if src[sl_pos + 1] == '*' {
-						pos = sl_pos + 2
-						state = .Block
-						parity = 0
-						break
-					}
-				}
-				pos = sl_pos + 1
-				parity, odd = 0, 0
-			}
-			if state == .Out || state == .Quoted {
-				state = .Quoted if parity != 0 else .Out
-			}
-		}
-	}
-	return {end_state = state, depth = depth, low = low}
-}
-
-@(private)
-spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (first_comma: int, trailing_commas: u64) #no_bounds_check {
+@(private = "file")
+spine_jsonc_walk_impl :: #force_inline proc "contextless" (
+	$T: kernel.Tier,
+	$FIND_COMMAS: bool,
+	src: []u8,
+	entry: Spine_Lex_State,
+	entry_depth: int,
+) -> (
+	summary: Spine_Jsonc_Summary,
+	first_comma: int,
+	trailing_commas: u64,
+) #no_bounds_check {
 	first_comma = -1
 	n := len(src)
-	if n == 0 || entry_depth < 0 {
-		return
+	when FIND_COMMAS {
+		if n == 0 || entry_depth < 0 {
+			return
+		}
 	}
 	state := entry
 	depth := entry_depth
+	low := 0
 	pos := 0
 	for pos < n {
 		switch state {
@@ -280,15 +208,23 @@ spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, sr
 					kernel.either(kernel.eq(b, ']'), kernel.eq(b, '}')),
 				})
 				slashes := kernel.pack(kernel.eq(b, '/')) & valid
-				commas := kernel.pack(kernel.eq(b, ',')) & valid
+				when FIND_COMMAS {
+					commas := kernel.pack(kernel.eq(b, ',')) & valid
+				}
 				esc := kernel.escaped(m[0] & valid, &odd)
 				q := (m[1] & valid) &~ esc
 				in_q := (kernel.prefix_xor(T, q) if q != 0 else 0) ~ parity
 				unquoted_slash := slashes & (~in_q & valid)
-				if unquoted_slash == 0 {
-					opens := m[2] & valid
-					closes := m[3] & valid
-					for ev := (opens | closes | commas) & (~in_q & valid); ev != 0; ev &= ev - 1 {
+				first_sl := 0
+				mask := valid
+				if intrinsics.expect(unquoted_slash != 0, false) {
+					first_sl = int(intrinsics.count_trailing_zeros(unquoted_slash))
+					mask = (u64(1) << uint(first_sl)) - 1
+				}
+				opens := m[2] & mask
+				closes := m[3] & mask
+				when FIND_COMMAS {
+					for ev := (opens | closes | (commas & mask)) & (~in_q & mask); ev != 0; ev &= ev - 1 {
 						idx := int(intrinsics.count_trailing_zeros(ev))
 						bit := u64(1) << uint(idx)
 						if (opens & bit) != 0 {
@@ -306,32 +242,17 @@ spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, sr
 							}
 						}
 					}
+				} else {
+					for ev := (opens | closes) & (~in_q & mask); ev != 0; ev &= ev - 1 {
+						bit := ev & (~ev + 1)
+						depth += 1 if (opens & bit) != 0 else -1
+						low = min(low, depth)
+					}
+				}
+				if intrinsics.expect(unquoted_slash == 0, true) {
 					parity = ~u64(0) if ((in_q >> uint(rem - 1)) & 1) != 0 else 0
 					pos += rem
 					continue
-				}
-				first_sl := int(intrinsics.count_trailing_zeros(unquoted_slash))
-				before_mask := (u64(1) << uint(first_sl)) - 1
-				opens := m[2] & before_mask
-				closes := m[3] & before_mask
-				c_before := commas & before_mask
-				for ev := (opens | closes | c_before) & (~in_q & before_mask); ev != 0; ev &= ev - 1 {
-					idx := int(intrinsics.count_trailing_zeros(ev))
-					bit := u64(1) << uint(idx)
-					if (opens & bit) != 0 {
-						depth += 1
-					} else if (closes & bit) != 0 {
-						depth -= 1
-						if depth < 0 {
-							return
-						}
-					} else if depth == 0 {
-						if first_comma < 0 {
-							first_comma = pos + idx
-						} else {
-							trailing_commas += 1
-						}
-					}
 				}
 				sl_pos := pos + first_sl
 				if sl_pos + 1 < n {
@@ -355,7 +276,20 @@ spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, sr
 			}
 		}
 	}
+	summary = {end_state = state, depth = depth, low = low}
 	return
+}
+
+@(private)
+spine_jsonc_scan_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
+	summary, _, _ := spine_jsonc_walk_impl(T, false, src, entry, 0)
+	return summary
+}
+
+@(private)
+spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
+	_, first_comma, trailing_commas := spine_jsonc_walk_impl(T, true, src, entry, entry_depth)
+	return first_comma, trailing_commas
 }
 
 @(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
@@ -558,15 +492,9 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	}
 
 	stack_qchunks: [tape.MAX_RECORD_CHUNKS]Spine_Quote_Chunk
-	qchunks_heap: []Spine_Quote_Chunk
-	qchunks := stack_qchunks[:]
-	if want > len(stack_qchunks) {
-		qerr: runtime.Allocator_Error
-		qchunks_heap, qerr = make([]Spine_Quote_Chunk, want, opts.allocator)
-		if qerr != nil {
-			return {err = .No_Memory, read_err = qerr}, true
-		}
-		qchunks = qchunks_heap
+	qchunks, qchunks_heap, qerr := stack_or_heap_slice(stack_qchunks[:], want, opts.allocator)
+	if qerr != nil {
+		return {err = .No_Memory, read_err = qerr}, true
 	}
 	defer if qchunks_heap != nil {
 		delete(qchunks_heap, opts.allocator)
@@ -718,15 +646,9 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	}, &cjob)
 
 	stack_parts: [tape.MAX_RECORD_CHUNKS + 1]Spine_Part
-	parts_heap: []Spine_Part
-	parts := stack_parts[:]
-	if close_chunk + 2 > len(stack_parts) {
-		perr: runtime.Allocator_Error
-		parts_heap, perr = make([]Spine_Part, close_chunk + 2, opts.allocator)
-		if perr != nil {
-			return {err = .No_Memory, read_err = perr}, true
-		}
-		parts = parts_heap
+	parts, parts_heap, perr := stack_or_heap_slice(stack_parts[:], close_chunk + 2, opts.allocator)
+	if perr != nil {
+		return {err = .No_Memory, read_err = perr}, true
 	}
 	defer if parts_heap != nil {
 		delete(parts_heap, opts.allocator)
@@ -978,69 +900,38 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		}
 	}
 
-	if use_waves {
-		total_count := u64(0)
-		for wave_base := 0; wave_base < np; {
-			rem := np - wave_base
-			wave_n := rem if rem <= max_wave_parts else wave_parts
-			if wave_base > 0 {
-				for k in 0 ..< wave_n {
-					reset_spine_slot(&slots[k])
-				}
-			}
-			job.wave_base = wave_base
-			tape.fan_each(opts.runner, wave_n, run_part, &job)
-			wave_base += wave_n
-
+	wave_max := max_wave_parts if use_waves else np
+	wave_step := wave_parts if use_waves else np
+	total_count := u64(0)
+	total_items := 0
+	for wave_base := 0; wave_base < np; {
+		rem := np - wave_base
+		wave_n := rem if rem <= wave_max else wave_step
+		if wave_base > 0 {
 			for k in 0 ..< wave_n {
-				slot := &slots[k]
-				if slot.err == .No_Memory {
-					return {err = .No_Memory, read_err = slot.read_err}, true
-				}
-				if slot.read_err_fallback && res.emitted == 0 && !is_length {
-					return {}, false
-				}
-				if slot.read_err_fallback && is_length {
-					return {}, false
-				}
+				coarse_chunk_slot_reset(&slots[k])
 			}
+		}
+		job.wave_base = wave_base
+		tape.fan_each(opts.runner, wave_n, run_part, &job)
+		wave_base += wave_n
 
-			if is_length {
-				for k in 0 ..< wave_n {
-					slot := &slots[k]
-					res.records += slot.records
-					if slot.err != .None {
-						if slot.err == .Tainted && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-							return spine_fallback_whole(dec, src, opts, reran = true), true
-						}
-						res.err, res.tainted = slot.err, slot.tainted
-						return res, true
-					}
-					total_count += slot.item_count
-				}
-				continue
+		for k in 0 ..< wave_n {
+			slot := &slots[k]
+			if slot.err == .No_Memory {
+				return {err = .No_Memory, read_err = slot.read_err}, true
 			}
+			if slot.read_err_fallback && res.emitted == 0 {
+				return {}, false
+			}
+		}
 
-			// `.Stream`: emit wave chunks in deterministic order.
-			for k in 0 ..< wave_n {
-				slot := &slots[k]
-				res.records += slot.records
-				if opts.coalesce_emit {
-					if len(slot.out_buf) > 0 {
-						if !emit_bytes(opts.emit, slot.out_buf[:]) {
-							res.err = .Stopped
-							return res, true
-						}
-						res.emitted += slot.emitted_items
-					}
-				} else {
-					for m in 0 ..< len(slot.offs) {
-						if !emit_bytes(opts.emit, slot.out_buf[slot.offs[m]:][:slot.lens[m]]) {
-							res.err = .Stopped
-							return res, true
-						}
-						res.emitted += 1
-					}
+		for k in 0 ..< wave_n {
+			slot := &slots[k]
+			res.records += slot.records
+			if !is_length && !is_gather {
+				if !emit_coarse_slot_buf(slot, opts.coalesce_emit, opts.emit, &res) {
+					return res, true
 				}
 				if slot.read_err_fallback {
 					res.records += 1
@@ -1049,47 +940,29 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 					res.read_err = slot.read_err
 					return res, true
 				}
-				if slot.err != .None {
-					if slot.err == .Tainted && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-						return spine_fallback_whole(dec, src, opts, reran = true), true
-					}
-					res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
-					res.tainted ||= slot.tainted
-					return res, true
+			}
+			if slot.err != .None {
+				if slot.err == .Tainted && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+					return spine_fallback_whole(dec, src, opts, reran = true), true
 				}
+				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
+				res.tainted ||= slot.tainted
+				return res, true
+			}
+			if is_length {
+				total_count += slot.item_count
+			} else if is_gather && !collect_compact {
+				total_items += len(slot.offs)
 			}
 		}
-		if is_length {
-			finish_spine_length(total_count, opts, &res)
-		}
+	}
+
+	if is_length {
+		finish_spine_length(total_count, opts, &res)
 		return res, true
 	}
-
-	// `.Collect` / `.Reduce`: evaluate all parts then gather in deterministic order.
-	tape.fan_each(opts.runner, np, run_part, &job)
-
-	for &slot in slots {
-		if slot.err == .No_Memory {
-			return {err = .No_Memory, read_err = slot.read_err}, true
-		}
-		if slot.read_err_fallback {
-			return {}, false
-		}
-	}
-
-	total_items := 0
-	for &slot in slots {
-		res.records += slot.records
-		if slot.err != .None {
-			if slot.err == .Tainted && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-				return spine_fallback_whole(dec, src, opts, reran = true), true
-			}
-			res.err, res.tainted = slot.err, slot.tainted
-			return res, true
-		}
-		if !collect_compact {
-			total_items += len(slot.offs)
-		}
+	if !is_gather {
+		return res, true
 	}
 	if collect_compact {
 		open_b, comma_b, close_nl := [1]u8{'['}, [1]u8{','}, [2]u8{']', '\n'}

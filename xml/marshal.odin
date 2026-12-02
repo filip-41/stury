@@ -6,7 +6,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "core:simd"
-import "core:strings"
 import "core:time"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -99,8 +98,7 @@ Xml_Tag :: struct {
 
 @(private = "file")
 Fast_Xml :: struct {
-	out:          write.Out,
-	oom_scratch:  [^]u8,
+	using fast:   write.Fast_Out,
 	tag_stack:    [64]Xml_Tag,
 	leaf_tag:     Xml_Tag,
 	has_leaf_tag: bool,
@@ -115,9 +113,6 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	if opts.node != 0 {
 		return nil, tape.Bad_Option{"node"}
 	}
-	if opts.framing != .None {
-		return nil, tape.Bad_Option{"framing"}
-	}
 	if xml_can_direct(T, opts) {
 		fx: Fast_Xml
 		oom_buf: [XML_SLOP]u8 = ---
@@ -130,7 +125,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		if scratch.procedure == nil {
 			scratch = allocator
 		}
-		if err = marshal_direct_out(&fx, value, T, opts, plan, scratch); err != nil {
+		if err = marshal_direct_out(&fx, value, T, plan, scratch); err != nil {
 			write.out_drop(&fx.out)
 			return nil, err
 		}
@@ -193,34 +188,14 @@ xml_can_direct :: proc(T: typeid, opts: Write_Options) -> bool {
 
 @(private = "file")
 xml_tag_meta :: proc "contextless" (st: ^runtime.Type_Info_Struct, i: int) -> (name: string, skip, omit: bool) {
-	raw, has := typed.tag_lookup(st.tags[i], TAG)
-	if !has {
-		raw, has = typed.tag_lookup(st.tags[i], "stury")
+	info, ok := typed.tag_parse(st.tags[i], TAG)
+	if !ok || info.escaped {
+		return "", false, false
 	}
-	if !has {
-		return st.names[i], false, false
-	}
-	if raw == "-" {
+	if info.skip {
 		return "", true, false
 	}
-	comma := strings.index_byte(raw, ',')
-	head := raw[:comma] if comma >= 0 else raw
-	if comma >= 0 {
-		flags := raw[comma + 1:]
-		for len(flags) > 0 {
-			k := strings.index_byte(flags, ',')
-			part := flags[:k] if k >= 0 else flags
-			if part == "omitempty" {
-				omit = true
-				break
-			}
-			if k < 0 {
-				break
-			}
-			flags = flags[k + 1:]
-		}
-	}
-	return head if len(head) > 0 else st.names[i], false, omit
+	return info.head if len(info.head) > 0 else st.names[i], false, info.omit_empty || info.omit_unset
 }
 
 @(private = "file")
@@ -276,16 +251,10 @@ xml_type_direct_ok :: proc(ti: ^runtime.Type_Info, in_list: bool, depth: int) ->
 }
 
 @(private = "file")
-marshal_direct_out :: proc(fx: ^Fast_Xml, value: rawptr, T: typeid, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
-	refusal: typed.Marshal_Refusal
-	err: tape.Error
-	if opts.sort_keys {
-		refusal, err = marshal_direct_mode(fx, value, T, plan, true, allocator)
-	} else {
-		refusal, err = marshal_direct_mode(fx, value, T, plan, false, allocator)
-	}
+marshal_direct_out :: proc(fx: ^Fast_Xml, value: rawptr, T: typeid, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
+	refusal, err := marshal_direct_mode(fx, value, T, plan, allocator)
 	if fx.out.err != nil {
-		return fx.out.err
+		return write.fast_err(&fx.fast)
 	}
 	if err != nil {
 		return write.typed_error(err)
@@ -335,10 +304,8 @@ marshal_direct_mode :: #force_no_inline proc(
 	value: rawptr,
 	T: typeid,
 	plan: ^Plan,
-	$SORT_KEYS: bool,
 	allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
-	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
 
 	close_leaf :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		if !fx.has_leaf_tag {
@@ -445,89 +412,47 @@ marshal_direct_mode :: #force_no_inline proc(
 		return buf, p, limit, true
 	}
 
-	put_key_lead :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
-		_ = fx; _ = aux; _ = depth
-		return buf, p, limit, false
-	}
-	put_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
-		return p
-	}
-	prep_plan :: #force_inline proc(fx: ^Fast_Xml, plan: ^Plan, allocator: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
-		_ = fx; _ = plan; _ = allocator
-		return {}, nil, nil
-	}
-	unprep_plan :: #force_inline proc(fx: ^Fast_Xml) {
-		_ = fx
-	}
-	struct_order_base :: #force_inline proc "contextless" (pv: struct{}, struct_id: u32) -> u32 {
-		_ = pv; _ = struct_id
-		return 0
-	}
-	make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (struct{}, bool) {
-		_ = dk
-		return {}, false
-	}
-	sort_key_less :: #force_inline proc "contextless" (a, b: ^struct{}) -> bool {
-		_ = a; _ = b
-		return false
-	}
-	put_sort_key :: #force_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^struct{}) -> ([^]u8, [^]u8, [^]u8, bool) {
-		_ = fx; _ = aux; _ = depth; _ = k
-		return buf, p, limit, false
-	}
+	put_key_lead :: #force_inline proc(_: ^Fast_Xml, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) { return buf, p, limit, false }
+	put_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 { return p }
+	prep_plan :: #force_inline proc(_: ^Fast_Xml, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) { return {}, nil, nil }
+	unprep_plan :: #force_inline proc(_: ^Fast_Xml) {}
+	struct_order_base :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 { return 0 }
+	no_sort_key :: #force_inline proc "contextless" (_: typed.Direct_Key) -> (struct{}, bool) { return {}, false }
+	no_sort_less :: #force_inline proc "contextless" (_, _: ^struct{}) -> bool { return false }
+	no_put_sort_key :: #force_inline proc(_: ^Fast_Xml, buf, p, limit: [^]u8, _: ^u32, _: int, _: ^struct{}) -> ([^]u8, [^]u8, [^]u8, bool) { return buf, p, limit, false }
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fx,
-		XML_SLOP, ORDER, false, true, false,
+		XML_SLOP, .None, false, true, false, false,
 		xml_buf_state, xml_sync_cursor, xml_grow, xml_has_err,
-		xml_put_null, xml_put_bool, xml_put_i64, xml_put_f64, xml_put_rare,
+		xml_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_f64, xml_put_rare,
 		xml_put_string_inline, xml_put_string_sync,
 		open_container, close_container, put_sep, put_key_lead, put_key_after,
 		put_fast_key, put_member_key,
 		prep_plan, unprep_plan, struct_order_base,
-		make_sort_key, sort_key_less, put_sort_key,
+		no_sort_key, no_sort_less, no_put_sort_key,
 		allocator, xml_key,
 	)
 }
 
 @(private = "file")
 xml_buf_state :: #force_inline proc "contextless" (fx: ^Fast_Xml, slop: int) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	if fx.out.err != nil {
-		return fx.oom_scratch, fx.oom_scratch, fx.oom_scratch
-	}
-	buf = fx.out.buf
-	p = buf[fx.out.cursor:]
-	cap_n := fx.out.size
-	limit = buf[cap_n - slop:] if cap_n >= slop else buf
-	return
+	return write.fast_buf_state(&fx.fast, slop)
 }
 
 @(private = "file")
 xml_sync_cursor :: #force_inline proc "contextless" (fx: ^Fast_Xml, buf, p: [^]u8) {
-	if fx.out.err == nil {
-		fx.out.cursor = intrinsics.ptr_sub(p, buf)
-	}
+	write.fast_sync_cursor(&fx.fast, buf, p)
 }
 
-@(private = "file", cold)
-xml_grow :: #force_no_inline proc(fx: ^Fast_Xml, buf, p: [^]u8, need, slop: int) -> (new_buf, new_p, new_limit: [^]u8) #no_bounds_check {
-	if fx.out.err == nil {
-		fx.out.cursor = intrinsics.ptr_sub(p, buf)
-		_ = write.room(&fx.out, max(need, slop))
-	}
-	if fx.out.err != nil {
-		return fx.oom_scratch, fx.oom_scratch, fx.oom_scratch
-	}
-	new_buf = fx.out.buf
-	new_p = new_buf[fx.out.cursor:]
-	cap_n := fx.out.size
-	new_limit = new_buf[cap_n - slop:] if cap_n >= slop else new_buf
-	return
+@(private = "file")
+xml_grow :: #force_inline proc(fx: ^Fast_Xml, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	return write.fast_grow(&fx.fast, buf, p, need, slop)
 }
 
 @(private = "file")
 xml_has_err :: #force_inline proc "contextless" (fx: ^Fast_Xml) -> bool {
-	return fx.out.err != nil || fx.refused
+	return write.fast_has_err(&fx.fast) || fx.refused
 }
 
 // Rewrites the immediately preceding `<tag>` into `<tag/>` for a null value.
@@ -536,32 +461,6 @@ xml_put_null :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_
 	p[-1] = '/'
 	p[0] = '>'
 	return p[1:]
-}
-
-@(private = "file")
-XML_TRUE :: u32le('t') | u32le('r') << 8 | u32le('u') << 16 | u32le('e') << 24
-@(private = "file")
-XML_FALSE :: u64le('f') | u64le('a') << 8 | u64le('l') << 16 | u64le('s') << 24 | u64le('e') << 32
-
-@(private = "file")
-xml_put_bool :: #force_inline proc "contextless" (p: [^]u8, b: bool) -> [^]u8 #no_bounds_check {
-	if b {
-		intrinsics.unaligned_store((^u32le)(p), XML_TRUE)
-		return p[4:]
-	}
-	intrinsics.unaligned_store((^u64le)(p), XML_FALSE)
-	return p[5:]
-}
-
-@(private = "file")
-xml_put_i64 :: #force_inline proc "contextless" (p: [^]u8, v: i64) -> [^]u8 #no_bounds_check {
-	return p[spell.put_i64(p, v):]
-}
-
-@(private = "file")
-xml_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-	n, ok := spell.put_f64(p, f)
-	return p[n:], ok
 }
 
 @(private = "file", cold)
@@ -692,50 +591,7 @@ xml_put_string_sync :: #force_no_inline proc(fx: ^Fast_Xml, buf, p, limit: [^]u8
 		return buf, p, limit, true
 	}
 	xml_sync_cursor(fx, buf, p)
-	out := &fx.out
-	b := transmute([]u8)s
-	end := intrinsics.ptr_offset(raw_data(b), len(b))
-	i := 0
-	run_lo := 0
-	for i < len(b) {
-		c := b[i]
-		if c >= 0x80 {
-			q, k := spell.utf8_char(raw_data(b)[i:], end)
-			if k != .None || (c == 0xef && non_char(raw_data(b)[i:], end)) {
-				new_buf, new_p, new_limit = xml_buf_state(fx, slop)
-				return new_buf, new_p, new_limit, false
-			}
-			i = intrinsics.ptr_sub(q, raw_data(b))
-			continue
-		}
-		if c >= 0x20 && c != '&' && c != '<' && c != '>' {
-			i += 1
-			continue
-		}
-		if c == '\t' || c == '\n' {
-			i += 1
-			continue
-		}
-		if i > run_lo {
-			write.put(out, b[run_lo:i])
-		}
-		ref: string
-		switch c {
-		case '&':  ref = "&amp;"
-		case '<':  ref = "&lt;"
-		case '>':  ref = "&gt;"
-		case '\r': ref = "&#13;"
-		case:
-			new_buf, new_p, new_limit = xml_buf_state(fx, slop)
-			return new_buf, new_p, new_limit, false
-		}
-		write.put(out, transmute([]u8)ref)
-		i += 1
-		run_lo = i
-	}
-	if len(b) > run_lo {
-		write.put(out, b[run_lo:])
-	}
+	ok = put_xml_escaped(&fx.out, s, false, 0, false)
 	new_buf, new_p, new_limit = xml_buf_state(fx, slop)
-	return new_buf, new_p, new_limit, true
+	return new_buf, new_p, new_limit, ok
 }

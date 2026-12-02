@@ -31,7 +31,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	same_family := ov != nil && ov.base != nil && read_as_msgpack(ov.base)
 	ctx := Edit_Ctx {
 		spec        = resolved,
@@ -71,42 +71,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
-	r := commit(ov, resolved, opts, allocator) or_return
-	ctx := Edit_Ctx{spec = resolved, budget = opts.budget}
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, walk_fragment_cb, &ctx, full_build_cb, &ctx, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-// Walks ONLY `src[range.lo:range.hi]` as one MessagePack item and shifts offsets by `range.lo`.
-@(private)
-walk_fragment :: proc(
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	spec := Spec.Msgpack,
-	allocator := context.allocator,
-) -> (
-	ft: edit.Fragment_Tape,
-	err: tape.Error,
-) {
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
-	avail := max(u32(1), eff_depth - ctx.base_depth)
-	d := build(src[range.lo:range.hi], spec, {budget = {depth = avail}}, allocator) or_return
-	sft, aerr := edit.shift_fragment_tape(&d, range.lo, 0, 0, allocator)
-	if aerr != nil {
-		return {}, aerr
-	}
-	return sft, nil
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
+	res = commit(ov, resolved, opts, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, {budget = opts.budget}) or_return
+	return doc, res, nil
 }
 
 @(private = "file")
@@ -123,43 +91,6 @@ Tag_Edit :: enum u8 {
 	Delete,
 	Ext_Int,
 	Datetime,
-}
-
-@(private = "file")
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if opts.target != nil {
-		if opts.target.id >= ID && opts.target.id < ID + tape.Format_Id(len(Spec)) {
-			return Spec(opts.target.id - ID), nil
-		}
-		return .Msgpack, tape.Bad_Option{"target"}
-	}
-	if s, ok := spec.?; ok {
-		if s > max(Spec) {
-			return .Msgpack, tape.Bad_Option{"spec"}
-		}
-		return s, nil
-	}
-	if ov != nil && ov.base != nil && read_as_msgpack(ov.base) {
-		return Spec(ov.base.format.id - ID), nil
-	}
-	return .Msgpack, nil
-}
-
-@(private = "file")
-walk_fragment_cb :: proc(
-	data: rawptr,
-	src: []u8,
-	range: edit.Byte_Range,
-	ctx: edit.Fragment_Context,
-	allocator: runtime.Allocator,
-) -> (edit.Fragment_Tape, tape.Error) {
-	return walk_fragment(src, range, ctx, (^Edit_Ctx)(data).spec, allocator)
-}
-
-@(private = "file")
-full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	cc := (^Edit_Ctx)(data)
-	return build(src, cc.spec, {budget = cc.budget}, allocator)
 }
 
 @(private = "file")
@@ -424,26 +355,12 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 	}
 	encoded, wdrop, werr := write(doc, spec, {node = at}, allocator)
 	if werr != nil {
-		return map_write_err(werr)
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be encoded in MessagePack", "MessagePack write failed")
 	}
 	defer delete(encoded, allocator)
 	dropped^ += wdrop
 	append(dst, ..encoded) or_return
 	return nil
-}
-
-@(private = "file")
-map_write_err :: proc "contextless" (err: Write_Error) -> Edit_Error {
-	#partial switch e in err {
-	case runtime.Allocator_Error:
-		return e
-	case ops_write.Refused:
-		return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack", e.node)
-	case tape.Bad_Option:
-		return e
-	case:
-		return edit.refuse(.Unspellable_Value, "MessagePack write failed")
-	}
 }
 
 @(private = "file")

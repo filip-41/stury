@@ -113,7 +113,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 | --- | --- |
 | `--from FORMAT`, `--in FORMAT` | Input format (default `json`, or inferred from file extension). |
 | `--to FORMAT`, `--out FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `table` and `markdown` (`md`). |
-| `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input only. |
+| `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input only. Matching RFC 7464 and `jq --seq`, query mode warns and ignores malformed/abandoned records (exit `0`, or `4` under `-e` with no output), whereas `stury check --seq` strictly validates and exits `5`. |
 | `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. |
 
 #### Supported formats
@@ -158,12 +158,14 @@ Both renderers collect output values into a grid, auto-aligning numeric columns 
 
 Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--seq` with an incompatible format or file extension is a usage error (exit `2`).
 
+> **Note (CSV/TSV cell types):** CSV, TSV, and Plain DSV cells are read as **strings** by default (matching RFC 4180 and avoiding silent coercion of IDs or leading zeros). Pass `--infer` whenever you want numeric, boolean, or `null` typing for numeric filters/comparisons (e.g. `select(.population > 500000)`), `schema infer`, or validating CSV/TSV against numeric JSON Schemas.
+
 | Option | Applies to | Behaviour |
 | --- | --- | --- |
 | `--delimiter C` | CSV / TSV / Plain input | Single ASCII byte (`\t`, `\r`, `\n`, or literal byte) field delimiter. |
 | `--no-header` | CSV / TSV / Plain input | Read rows as arrays of cells instead of objects keyed by the first row. |
 | `--comment C` | CSV / TSV / Plain input | Skip lines beginning with ASCII byte `C`. |
-| `--infer` | CSV / TSV / Plain / XML / HTML input | Type unquoted cells or unescaped element text as booleans, numbers, or null instead of strings. |
+| `--infer` | CSV / TSV / Plain / XML / HTML input | Type unquoted cells or unescaped element text as booleans, numbers, or null instead of strings (CSV/TSV cells are strings by default). |
 | `--ragged` | CSV / TSV / Plain input | Tolerate rows with fewer or more fields than the header. |
 | `--lazy-quotes` | CSV / TSV / Plain input | Tolerate bare quotes inside unquoted fields. |
 | `--out-delimiter C` | CSV / TSV / Plain output | Output field delimiter byte. |
@@ -226,6 +228,7 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 
 - An empty or whitespace-only JSON input fails with `No JSON text` (exit `5`), except under `--seq` where zero records pass.
 - NDJSON, `--seq`, multi-document YAML, CBOR, and MessagePack streams are checked record by record. Large NDJSON files parallelize automatically across `--threads`.
+- CSV, TSV, and Plain DSV tables are validated as a whole document (an array of row objects, or an array of row arrays under `--no-header`). Pass `--infer` when validating against schemas with numeric or boolean cell types.
 - With `--schema FILE`, checks each input against a JSON Schema (Drafts 4, 6, 7, 2019-09, and 2020-12) or SQL DDL file (`.sql` / `.ddl`). Schema files themselves may be written in JSON, YAML, TOML, or SQL DDL.
   - `--schema-ref DIR` confines `$ref` file resolution to `DIR` (default: schema file's directory). Remote HTTP/HTTPS refs are not fetched.
   - `--schema-draft 4|6|7|2019-09|2020-12` sets the draft when `$schema` is omitted (default `2020-12`).
@@ -233,8 +236,8 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
   - `--max-errors N` stops reporting after `N` validation errors per file.
   - `--report lines|basic|problem` selects output format:
     - `lines` (default): `file:line:col: message at /pointer` with source snippets on stderr.
-    - `basic`: JSON Schema Basic output JSON on stdout (one JSON line per document/record).
-    - `problem`: RFC 9457 Problem Details JSON (`title`, `status: 422`, `errors[]`) on stdout, respecting `--redact /PTR`.
+    - `basic`: strict JSON Schema 2020-12 Basic output JSON (`{"valid":...,"errors":[...]}`) on stdout (one JSON line per document/record). Omits `"file"` on single-file or stdin input; includes `"file"` when checking multiple files or under `--each`.
+    - `problem`: RFC 9457 Problem Details JSON (`type`, `title`, `status: 422`, `detail`, `instance` when filename is known, `file`, `errors[]`) on stdout, respecting `--redact /PTR`.
   - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema itself fails to load or compile.
 
 ### `fmt`
@@ -242,6 +245,8 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 Reformats each input in canonical layout or transcodes to `--to FORMAT`.
 
 - Without `--to`, writes back in each input's own format.
+- TOML table keys are not indented by default; pass `--indent N` or `--tab` to indent keys under `[table]` headers.
+- YAML output preserves original plain keys during `fmt` and surgical `edit`, and quotes YAML 1.1 ambiguous words (such as `'y'`, `'yes'`, `'on'`) on synthesized or full-reflowed nodes for YAML 1.1 reader safety.
 - `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format).
 - `--check` writes nothing to stdout, reports each file that would change on stderr, and exits `1` if any file is not formatted.
 - `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.

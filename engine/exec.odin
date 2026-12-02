@@ -363,7 +363,7 @@ open_framed_records :: proc(
 	if r.err != nil {
 		r_err := r.err
 		tape.destroy_records(r)
-		return nil, {err = .Read_Error, read_err = r_err}, false
+		return nil, {err = .No_Memory if is_alloc_err(r_err) else .Read_Error, read_err = r_err}, false
 	}
 	return r, {}, true
 }

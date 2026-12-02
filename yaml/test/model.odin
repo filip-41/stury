@@ -1,9 +1,11 @@
 package yaml_tests
 
-import "core:bytes"
+import "base:runtime"
+import "core:io"
 import "core:math"
 import "core:testing"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:testkit"
 import "stury:yaml"
@@ -23,6 +25,31 @@ Model_Doc :: struct {
 	tags:    []string,
 	items:   []Model_Item,
 	meta:    map[string]int,
+}
+
+@(private = "file")
+expect_yaml_dump_parity :: proc(
+	t: ^testing.T,
+	m: ^model.Model($T),
+	v: ^T,
+	opts := model.Dump_Opts{},
+	wopts := yaml.Write_Options{},
+	loc := #caller_location,
+) {
+	fmt_ops := testkit.Model_Parity_Format{
+		name        = "yaml",
+		exact_bytes = true,
+		write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
+			return yaml.write(doc, .Yaml_1_2, wo, a)
+		},
+	}
+	dump_fn :: proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+		return yaml.dump(m, v, o, wo, nil, a)
+	}
+	dump_to_fn :: proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+		return yaml.dump_to(w, m, v, o, wo, nil, a)
+	}
+	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
 }
 
 @(test)
@@ -69,23 +96,10 @@ test_model_load_dump_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, got.items[1].name, "beta:v2")
 	testing.expect_value(t, got.meta["port"], 8080)
 
-	// Flow dump matches dump_to byte-for-byte.
-	flow_text, ferr := yaml.dump(&m, &src, wopts = {indent = 0})
-	testing.expectf(t, ferr == nil, "flow dump err: %v", ferr)
-	defer delete(flow_text)
-
-	buf: bytes.Buffer
-	bytes.buffer_init_allocator(&buf, 0, 256)
-	defer bytes.buffer_destroy(&buf)
-	terr := yaml.dump_to(bytes.buffer_to_stream(&buf), &m, &src, wopts = {indent = 0})
-	testing.expectf(t, terr == nil, "dump_to err: %v", terr)
-	testing.expect_value(t, string(bytes.buffer_to_bytes(&buf)), string(flow_text))
-
-	// Sort-keys fallback path also round-trips.
-	sorted_text, serr := yaml.dump(&m, &src, wopts = {indent = 2, sort_keys = true})
-	testing.expectf(t, serr == nil, "sorted dump err: %v", serr)
-	defer delete(sorted_text)
-	testing.expect(t, len(sorted_text) > 0)
+	// Flow, block, and sorted dumps match `model.dump_document` + `yaml.write` and `yaml.dump_to` byte-for-byte.
+	expect_yaml_dump_parity(t, &m, &src, {}, {indent = 0})
+	expect_yaml_dump_parity(t, &m, &src, {}, {indent = 2})
+	expect_yaml_dump_parity(t, &m, &src, {}, {indent = 2, sort_keys = true})
 }
 
 @(test)
@@ -130,5 +144,9 @@ test_model_dump_spill_and_errors :: proc(t: ^testing.T) {
 	_, berr := yaml.dump(&m, &big, wopts = {framing = .Lines})
 	_, is_bad := berr.(yaml.Write_Error)
 	testing.expect(t, is_bad)
-	_ = tape.ROOT
+
+	// Shared cycle-depth refusal check.
+	testkit.model_expect_cycle_depth(t, proc(m: ^model.Model(testkit.Model_Cycle), v: ^testkit.Model_Cycle) -> ([]u8, model.Error) {
+		return yaml.dump(m, v, wopts = {indent = 2})
+	})
 }

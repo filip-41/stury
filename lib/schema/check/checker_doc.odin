@@ -451,16 +451,7 @@ walk_document_node :: proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Nod
 							finish_choice_leaf_counts(h, fo, n.kind == .Object, u64(max(cnt_i, 0)), n.lo)
 							if h.fatal != .None { return true, false }
 						}
-						if !passed && fo.active_member != nil && fo.active_choice >= 0 {
-							fo.failed |= fo.active_member.choices[fo.active_choice].parts
-						}
-						if fo.collect_errors { record_choice_span(h, fo) }
-						fo.active_member, fo.active_choice = nil, -1
-						if can_doom_factored(h, fo.factor, fo.failed) {
-							fail_doomed_factored(h, fo)
-							return true, false
-						}
-						return false, false
+						return settle_choice(h, fo, !passed), false
 					}
 					count_keys := fm_has_count_leaves(h.plan, fo.active_member, n.kind == .Object)
 					if fo.collect_errors { choice_sink_enter_open(h, fo, fo_idx) }

@@ -135,6 +135,9 @@ piece_feed_tree :: proc(
 	if s.tree.misread {
 		return piece_fail(p, s, tape.Fault{at = s.tree.at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
 	}
+	if s.tree.too_many {
+		return piece_fail(p, s, tape.Exceeded{at = s.tree.at, kind = .Nodes})
+	}
 	if s.tree.oom {
 		return piece_fail(p, s, runtime.Allocator_Error.Out_Of_Memory)
 	}

@@ -2,6 +2,7 @@
 package html_tests
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:html"
@@ -174,4 +175,37 @@ walk_keep_stop_on_end_and_sparse_scan_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, sdoc.nodes[cnode].kind, tape.Kind.Number)
 	bend, has_end := sdoc.format.close_end(&sdoc, bnode)
 	testing.expect(t, has_end && bend == 35)
+}
+
+@(test)
+active_formatting_blowup_stops_at_node_and_memory_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 500 {
+		fmt.sbprintf(&b, "<p><b id=%d>x</p>", i)
+	}
+	src := b.buf[:]
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+
+	_, nerr := html.build(src, .Html, {budget = {nodes = 100}}, a)
+	ex_n, is_n := nerr.(tape.Exceeded)
+	testing.expectf(t, is_n && ex_n.kind == .Nodes, "expected Exceeded.Nodes, got %v", nerr)
+	testing.expectf(t, track.peak_memory_allocated < 128 * 1024, "peak memory too high: %d bytes", track.peak_memory_allocated)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+
+	_, merr := html.build(src, .Html, {budget = {memory = 64 * 1024}}, a)
+	ex_m, is_m := merr.(tape.Exceeded)
+	testing.expectf(t, is_m && ex_m.kind == .Memory, "expected Exceeded.Memory, got %v", merr)
+	testing.expect_value(t, track.current_memory_allocated, 0)
+
+	// Exact tight node budget for a small fragment must still succeed (3 tape nodes: root + p + "x").
+	doc, ok_err := html.build(transmute([]u8)string("<p>x</p>"), .Fragment, {budget = {nodes = 3}}, a)
+	defer html.destroy(&doc)
+	testing.expect_value(t, ok_err, nil)
+	testing.expect_value(t, len(doc.nodes), 3)
 }
