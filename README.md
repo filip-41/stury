@@ -1,68 +1,32 @@
 # stury
 
-**stury** is a multi-format query engine, schema validator, and lossless editing tool — one command line, an Odin
-library, a C ABI, and a freestanding WebAssembly core.
+**stury** is a multi-format query engine, schema validator, and lossless editing tool — one command line, a library,
+and a freestanding WebAssembly core.
+
+![stury editing YAML, selecting from HTML, and diffing two JSON Schemas](docs/demo/intro.gif)
 
 ## What it does
 
-- **12+ formats on one tape:** JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON sequences, CSV, TSV, plain delimited text,
-  TOML 1.0 and 1.1, YAML 1.2, XML 1.0 with namespaces, HTML5 (WHATWG tokenizer, tree builder, and serializer), CBOR and
-  CBOR sequences, and MessagePack — plus `--to table` and `--to markdown` rendering.
-- **Two query languages and multi-source joins:** full jq 1.8.2 language (tested against jq's own corpus, plus builtins
-  for statistics, sets, digests, URLs, IP addresses, Oniguruma regex, and CSS selectors) and RFC 9535 JSONPath
-  (`--jsonpath`), plus multi-source joins (`--with NAME=[FORMAT:]PATH`), RFC 6901 field redaction in `check --report problem`
-  and `--quarantine` diagnostics (`--redact`), source-location provenance (`--where`), and deterministic query plan
-  pinning (`--plan-out` / `--plan-file`).
-- **Lossless editing and cross-format conversion:** `stury edit` replaces only what a filter changes and copies
-  untargeted bytes verbatim — comments, spacing, key order, quoting, and number spellings survive, so a diff shows only
-  the edit. Format facts (comments, YAML tags/anchors/styles, TOML datetimes, XML/HTML attributes and namespaces, CBOR
-  tags) carry across formats wherever the target can hold them.
-- **JSON Schema (drafts 4–2020-12) and diff:** `check --schema` judges any format with `lines`, `basic`, or RFC 9457
-  `problem` reports; `schema infer|sample|gen|check|diff` infers schemas, samples instances, generates Odin types, and
-  proves backward and forward schema compatibility with counterexamples; `diff` compares values structurally, by key
-  (`--key`), as sets (`--set`), by shape (`--shape`), including facts (`--facts`), or as RFC 6902 JSON Patch
-  (`--patch`).
-- **Odin library, C99/C11/C++11 ABI, and WebAssembly:** `stury:stury` unified facade plus individually dead-strippable
-  format, query, and schema packages (see [Odin library](#odin-library)); zero-global-state `libstury` (`capi/stury.h`)
-  usable from C, C++, and Python `ctypes`; freestanding `wasm32` (SIMD128 + tail-call) core and format libraries.
-- **Speed:** single-pass SIMD walks, demand-driven path scans, and parallel multi-threaded record and DOM pipelines,
-  with 1.7 ms cold `--version` startup.
-
-## Benchmarks
-
-Measured on an Apple M5 Max (18 cores, macOS arm64, NEON) with strict validation and mandatory output/checksum parity
-before timing. Full tables, versions, methodology, and honest gaps are in [docs/benchmarks.md](docs/benchmarks.md).
-
-### Command line (59 canonical cases, `hyperfine`, 0 parity diffs)
-
-| Peer | Cases | Geomean (`peer / stury`) | Range |
-| --- | ---: | ---: | ---: |
-| `jq` 1.8.2 | 32 | **19.6×** | 3.5×–212× |
-| `jaq` 3.0.0 | 30 | **10.7×** | 1.7×–155× |
-| `gojq` 0.12.19 | 30 | **13.3×** | 2.8×–113× |
-| `qsv` 20.1.0 | 3 | **7.7×** | 7.2×–8.1× |
-| `mlr` 6.18.1 | 4 | **34.7×** | 16.7×–50.7× |
-| `dasel` 3.10.1 | 13 | **11.0×** | 4.5×–25.6× |
-| `xmllint` (libxml2) | 6 | **3.9×** | 2.8×–4.9× |
-| `htmlq` 0.4.0 | 2 | **3.2×** | 3.2×–3.2× |
-
-### Library highlights (1T unless noted)
-
-| Workload | stury | Against peers (geomean) |
-| --- | --- | --- |
-| JSON DOM build (11 shapes) | 1.4–25.0 GB/s (13.9 GB/s 6T `logs`) | **2.35×** `yyjson` · **2.16×** `simdjson` · **2.33×** `sonic-rs` |
-| JSON compact doc write (8 shapes) | 16.2–44.4 GB/s | **7.99×** `yyjson` · **21.6×** `simdjson` · **8.09×** `sonic-rs` |
-| JSON Schema (18 schemas) | up to 3.20 GB/s (sweeps 18/18) | Verdict: **2.68×** `Blaze` · **3.57×** `jsonschema-rs` · **6.05×** `boon`; All-errors: **6.30×** `Blaze` |
-| NDJSON validate (`logs.ndjson`) | 5.27 GB/s (1T) · 24.1 GB/s (6T) | **6.86×** `simdjson` `parse_many` (threaded) |
-| CBOR DOM build | 2.4–5.3 GB/s (12.2 GB/s 6T `logs`) | **4.09×** `minicbor` · **3.73×** `QCBOR` (no DOM, no UTF-8) · **10.9×** `ciborium` |
-| MessagePack DOM build | 2.8–6.5 GB/s (13.1 GB/s 6T `logs`) | **6.42×** `rmpv` · **8.30×** `msgspec.msgpack` |
-| TOML DOM build / edit | 1.3–2.4 GB/s build · 13.8–34.8 GB/s edit (31.4 GB/s `logs.toml`) | Build: **7.28×** Rust `toml` · **15.9×** `toml++`; Edit: **41.3×** `toml_edit` |
-| YAML DOM build | 0.44–0.75 GB/s | **1.86×** `rapidyaml` · **6.59×** `libfyaml` · **6.43×** `libyaml` |
-| XML validate / HTML build & edit | 2.0–2.3 GB/s XML · 12.8 GB/s HTML edit | XML: **6.26×** `expat` · **3.90×** `libxml2`; HTML: **1.08×** `lexbor` · **46.6×** `lol_html` |
+- **One tool across 12+ formats:** JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON sequences, CSV, TSV, plain delimited text,
+  TOML 1.0 and 1.1, YAML 1.2, XML 1.0 with namespaces, HTML5 (WHATWG), CBOR (and sequences), and MessagePack — plus
+  `--to table` and `--to markdown`.
+- **jq 1.8.2 and RFC 9535 JSONPath:** full jq filters, exit codes, and extra builtins (statistics, sets, digests, URLs,
+  IPs, regex, CSS selectors), plus `--jsonpath`, multi-source joins (`--with`), `--where` source provenance, and pinned
+  query plans (`--plan-out` / `--plan-file`).
+- **Lossless edits and format facts:** `stury edit` changes only what your filter modifies and copies the rest of the
+  file byte for byte — comments, spacing, key order, quoting, and number spellings survive. Comments, YAML
+  tags/anchors, TOML datetimes, XML/HTML attributes/namespaces, and CBOR tags carry across formats wherever supported.
+- **JSON Schema and structural diff:** `check --schema` validates any format against Drafts 4–2020-12 (`lines`,
+  `basic`, or RFC 9457 `problem` reports with `--redact`); `schema infer|sample|gen|diff` infers schemas, samples
+  instances, generates Odin types, and proves backward/forward compatibility with counterexamples; `diff` compares
+  values structurally, by key, as sets, by shape, or as RFC 6902 JSON Patch (`--patch`).
+- **Embeddable everywhere:** Odin facade (`stury:stury`) and individually dead-strippable format packages, a
+  zero-global-state C99/C11/C++11 ABI (`libstury`, `capi/stury.h`) usable from C, C++, and Python `ctypes`, and
+  freestanding `wasm32` (SIMD128 + tail-call) core and format libraries.
 
 ## Install
 
-The command line ships for macOS 15+, Linux (glibc 2.35+), and Windows:
+Prebuilt binaries for macOS 15+, Linux (glibc 2.35+), and Windows:
 
 ```sh
 brew install filip-41/tap/stury     # macOS and Linux, with the manual page
@@ -70,8 +34,8 @@ uv tool install stury               # or: pipx install stury
 uvx stury '.version' package.json   # run once without installing
 ```
 
-Each [GitHub Release](https://github.com/filip-41/stury/releases) also provides `stury-VERSION-OS-ARCH.tar.gz` for
-`darwin` and `linux` on `amd64` and `arm64`, and `stury-VERSION-windows-amd64.zip` (binary plus `docs/stury.1`).
+Each [GitHub Release](https://github.com/filip-41/stury/releases) also carries `stury-VERSION-OS-ARCH.tar.gz`
+(`darwin`/`linux`, `amd64`/`arm64`) and `stury-VERSION-windows-amd64.zip` (binary plus `docs/stury.1`).
 
 ### Build from source
 
@@ -103,74 +67,105 @@ library and run the C99/C11/C++11, Clang ASan, and Python `ctypes` checks with `
 
 ## Command line
 
-`stury` accepts jq filters and options, detects input format from file extensions (or `--from`), and writes any
-supported format with `--to`. Input is strict (`NaN`, leading zeros, and invalid UTF-8 are errors at their line and
-column). Every option and subcommand is documented in [docs/cli.md](docs/cli.md).
+`stury` takes jq's arguments, detects input format from file extensions (or `--from`), and writes any format with
+`--to`. Input is strict (`NaN`, leading zeros, and invalid UTF-8 are errors at their line and column). Every option and
+subcommand is documented in [docs/cli.md](docs/cli.md). Sample files from the demos below are in
+[docs/demo/files](docs/demo/files).
 
-### Formats, facts, CSS selectors, and tables
+<details open>
+<summary><b>Formats, tables, JSONPath, and facts</b></summary>
+
+A CSV row is an object keyed by the header; XML/HTML attributes are `.&name`, namespaces `.@namespace`, TOML/YAML/CBOR
+tags `.@tag`, and comments `.@comment`.
+
+![stury querying CSV to Markdown, converting TOML to YAML, and querying XML with jq and JSONPath](docs/demo/formats.gif)
 
 ```sh
-# Query CSV and render as a plain table or GitHub-Flavored Markdown
-printf 'city,country,pop\nOslo,NO,709037\nBergen,NO,289330\nLund,SE,95000\n' \
-  | stury --from csv --infer --to markdown 'select(.country == "NO")'
+# Query CSV and render as a Markdown table
+stury --to markdown 'select(.country == "NO") | {city, population}' cities.csv
 
 # Convert TOML to YAML, keeping comments and datetimes
-printf '# service config\nport = 8080\nstarted = 2026-12-01T08:00:00Z\n' \
-  | stury fmt --from toml --to yaml
+stury --to yaml . server.toml
 
-# Inspect XML/HTML attributes (.&attr) and query with CSS selectors
-printf '<html><body><a class="doc" href="/guide">Guide</a></body></html>' \
-  | stury --from html -r 'css("a.doc") | "\(.): \(.&href)"'
-
-# Round-trip binary formats (CBOR and MessagePack)
-printf '{"service":"api","retries":3}\n' \
-  | stury fmt --to msgpack | stury --from msgpack '.retries'
+# Read XML attributes/namespaces, or query with RFC 9535 JSONPath
+stury -c '.feed.entry | {id: .&id, ns: .@namespace, title}' feed.xml
+stury --jsonpath -r '$.feed.entry.title' feed.xml
 ```
 
-### jq, RFC 9535 JSONPath, joins, redaction, and pinned plans
+</details>
+
+<details>
+<summary><b>Lossless editing</b></summary>
+
+`stury edit FILTER FILE` replaces only the values the filter changes and copies every untargeted byte verbatim. Pass
+`-i` / `--in-place` to rewrite files, `--check` to test for changes, or `--diff` to preview them.
+
+![stury editing JSONC, HTML, and YAML while preserving comments and formatting](docs/demo/edit.gif)
 
 ```sh
-# RFC 9535 JSONPath over any format
-printf '{"items":[{"id":1,"ok":true},{"id":2,"ok":false}]}' \
-  | stury --jsonpath '$.items[?@.ok].id'
+stury edit '.port = 9090 | .hosts += ["c"]' config.jsonc
+stury edit '(css("a.ad") | .&href) = "/sale"' page.html
+stury edit --diff '.replicas = 5' deploy.yaml
+```
 
+</details>
+
+<details>
+<summary><b>Schema validation, sampling, and diff</b></summary>
+
+Validate any format against JSON Schema Drafts 4–2020-12, sample valid inputs, generate Odin types, or compare two
+files or two schemas.
+
+![stury validating NDJSON against a JSON Schema, sampling instances, and diffing JSON](docs/demo/schema.gif)
+
+```sh
+stury check --schema user.schema.json users.ndjson
+stury schema sample --count 2 --seed 1 user.schema.json
+stury schema diff --compat backward v1.schema.json v2.schema.json
+stury diff old.json new.json
+```
+
+</details>
+
+<details>
+<summary><b>Joins, redaction, binary formats, and pinned plans</b></summary>
+
+```sh
 # Multi-source join (--with NAME=[FORMAT:]PATH)
-stury --with owners=csv:owners.csv '($owners | index_by(.team)) as $idx | .[] | . + {owner: lookup($idx; .team).owner}' services.yaml
+stury --with owners=csv:owners.csv \
+  '($owners | index_by(.team)) as $idx | .[] | . + {owner: lookup($idx; .team).owner}' services.yaml
 
-# Redact field values by RFC 6901 JSON Pointer in problem/quarantine diagnostics, or print provenance with --where
+# RFC 9457 problem diagnostics with RFC 6901 field redaction, and source provenance
 stury check --schema schema.json --report problem --redact /auth/token config.json
 stury --where '.services[].port' config.yaml
 
-# Pin and replay a deterministic query plan
+# Round-trip MessagePack / CBOR, or pin and replay a deterministic execution plan
+printf '{"service":"api","retries":3}\n' | stury fmt --to msgpack | stury --from msgpack '.retries'
 stury --plan-out query.plan 'select(.status >= 500) | .id' logs.ndjson
 stury --plan-file query.plan 'select(.status >= 500) | .id' logs.ndjson
 ```
 
-### Lossless editing
+</details>
 
-```sh
-# Edit in place while preserving comments, formatting, key order, and number spellings
-stury edit --diff '.server.port = 9090 | .server.port.@comment_inline = "updated"' config.toml
-stury edit -i '.replicas = 4' deploy.yaml
-```
+## Performance
 
-### JSON Schema and diff
+stury is built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving
+edits, and multi-core record pipelines — with `1.7 ms` cold startup on macOS.
 
-```sh
-# Validate any format against JSON Schema (drafts 4–2020-12), with RFC 9457 problem output
-stury check --schema schema.json --report problem config.yaml
+A few concrete workloads on an Apple M5 Max (strict validation, 0 parity diffs across all tools):
 
-# Infer a schema, sample valid data, generate Odin types, and prove schema compatibility
-stury schema infer events.ndjson > schema.json
-stury schema sample --count 3 --seed 1 schema.json
-stury schema gen --package events schema.json > events.odin
-stury schema diff --compat backward v1.schema.json v2.schema.json
+| Task | stury | Against peers |
+| --- | --- | --- |
+| Query 33 MiB NDJSON logs (CLI) | **7.3 ms** | `32×` faster than `jaq` (`237 ms`), `35×` faster than `jq` (`254 ms`) |
+| Filter 25 MiB CSV table (CLI) | **4.6 ms** | `7.8×` faster than `qsv` (`36 ms`), `41×` faster than `mlr` (`189 ms`) |
+| Query YAML / XML / HTML files (CLI) | **3.8–19 ms** | `3–16×` faster than `dasel`, `xmllint`, and `htmlq` |
+| Parse JSON to a DOM (1T library) | **1.4–25 GB/s** | `2.2–2.4×` faster than `simdjson`, `yyjson`, and `sonic-rs` (11 shapes) |
+| Validate JSON Schema (1T library) | **up to 3.2 GB/s** | `2.7×` faster than `Blaze`, `3.6×` faster than `jsonschema-rs` (18/18 schemas) |
+| Lossless config/HTML edit (1T library) | **13–35 GB/s** | `41×` faster than `toml_edit`, `47×` faster than `lol_html` |
 
-# Structural, keyed, shape, and RFC 6902 patch diffs across any format
-stury diff --key .users=id old.yaml new.yaml
-stury diff --patch old.json new.json
-stury diff --shape expected.json actual.json
-```
+stury isn't fastest at every single row — for example, `html5ever` and `lexbor` serialize HTML faster, and
+non-validating `pugixml` builds some XML trees faster. Full numbers, methodology, and honest trade-offs are in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ## Library and C ABI
 
@@ -251,7 +246,7 @@ int main(void) {
 | [docs/cli.md](docs/cli.md) | command line options, subcommands, formats, facts, and differences from jq |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs by task and by format |
 | [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C++11 ABI, arena lifetime, and Python `ctypes` usage |
-| [docs/benchmarks.md](docs/benchmarks.md) | full benchmark figures, methodology, peer versions, and honest gaps |
+| [docs/benchmarks.md](docs/benchmarks.md) | full benchmark figures, methodology, peer versions, and honest trade-offs |
 | [docs/internals/README.md](docs/internals/README.md) | tape architecture, SIMD kernels, writers, overlays, query VM, and schema engine |
 | [docs/releasing.md](docs/releasing.md) | release process, packaging, and binary distribution |
 | [bench/README.md](bench/README.md) | A/B benchmark harness, probes, and cross-tool benchmark suite plan |
