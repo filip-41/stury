@@ -26,8 +26,10 @@ jobs:
           ci=none
           for id in $runs; do
             # A docs-only run skipped the suites, so it does not count.
-            short=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion != "success")] | length')
-            if [ "$short" = 0 ]; then ci=$id; break; fi
+            counts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '"\(.jobs | length) \([.jobs[] | select(.conclusion != "success")] | length)"')
+            total=${counts%% *}
+            short=${counts#* }
+            if [ "${total:-0}" -gt 0 ] && [ "$short" = 0 ]; then ci=$id; break; fi
           done
           echo "ci=$ci" | tee -a "$GITHUB_OUTPUT"
 
@@ -75,7 +77,7 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then
             mkdir -p build
-            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -define:STURY_VERSION="\"${VERSION#v}\"" -out:build/stury.exe
+            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -define:STURY_VERSION="'${VERSION#v}'" -out:build/stury.exe
           else
             make build-cli STURY_VERSION="${VERSION#v}" TARGET_FLAGS="$TARGET_FLAGS"
           fi
@@ -149,6 +151,13 @@ jobs:
           $py - "$d" "https://github.com/${{ github.repository }}/blob/$VERSION" <<'PY'
           import os, re, sys
           root, base = sys.argv[1], sys.argv[2]
+          token_re = re.compile(
+              r"^[ \t]*(`{3,})[^`\n]*\n[\s\S]*?(?:^[ \t]*\1`*[ \t]*$|\Z)"
+              r"|^[ \t]*(~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*$|\Z)"
+              r"|(`+)(?!`)(?:(?!\n\n)[\s\S])*?(?<!`)\3(?!`)"
+              r"|\]\((?!https?:|#|mailto:)([^)#\s]+)(#[^)\s]*)?\)",
+              re.M,
+          )
           for dirpath, _, names in os.walk(root):
               for name in names:
                   if not name.endswith(".md"):
@@ -156,13 +165,16 @@ jobs:
                   path = os.path.join(dirpath, name)
                   rel_dir = os.path.relpath(dirpath, root)
                   def fix(m):
-                      target, anchor = m.group(1), m.group(2) or ""
+                      target = m.group(4)
+                      if target is None:
+                          return m.group(0)
+                      anchor = m.group(5) or ""
                       if os.path.exists(os.path.join(dirpath, target)):
                           return m.group(0)
                       norm = os.path.normpath(os.path.join(rel_dir, target)).replace(os.sep, "/")
                       return f"]({base}/{norm}{anchor})"
                   text = open(path, encoding="utf-8").read()
-                  text = re.sub(r"\]\((?!https?:|#|mailto:)([^)#\s]+)(#[^)\s]*)?\)", fix, text)
+                  text = token_re.sub(fix, text)
                   open(path, "w", encoding="utf-8").write(text)
           PY
           if [ "$RUNNER_OS" = Windows ]; then

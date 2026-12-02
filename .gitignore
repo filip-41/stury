@@ -22,9 +22,6 @@ __pycache__/
 *.log
 *.out
 *.bin
-!/core/regex/tables/*.bin
-!/core/rules/tables/*.bin
-!/core/spell/entities/*.bin
 !/lib/base/regex/tables/*.bin
 !/lib/base/spell/entities/*.bin
 !/lib/base/spell/zmij/*.bin

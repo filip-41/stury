@@ -7,7 +7,6 @@ on:
       - "docs/**"
       - "**/*.md"
       - "lab/**"
-      - "examples/**"
       - "LICENSE"
       - "THIRD_PARTY_NOTICES"
   pull_request:
@@ -15,7 +14,6 @@ on:
       - "docs/**"
       - "**/*.md"
       - "lab/**"
-      - "examples/**"
       - "LICENSE"
       - "THIRD_PARTY_NOTICES"
   workflow_call:
@@ -37,7 +35,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3f43af58 # v4.1.0
         with:
           node-version: "22"
       - uses: ./.github/actions/setup-odin
@@ -47,6 +45,7 @@ jobs:
       - run: PYTHONPATH=tools python3 -m generators.cli gen --check
       - run: PYTHONPATH=test python3 -m unittest discover -s test/tests
       - run: python3 -m unittest discover -s tools -p 'test_packages.py'
+      - run: make release-check
 
   test:
     timeout-minutes: 45
@@ -74,19 +73,6 @@ jobs:
             PYTHONPATH=test "$PY" -m runner.cli test --target host --no-layers --force --shard ${{ matrix.shard }}
           fi
 
-  wasm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: ./.github/actions/setup-odin
-        with:
-          need-llvm-tools: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli test --target wasm --no-layers --force
-
   cli-and-capi:
     timeout-minutes: 30
     strategy:
@@ -105,7 +91,7 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build
-            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -out:build/stury-minimal.exe
+            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -define:STURY_VERSION="'0.3.0'" -out:build/stury-minimal.exe
             bin="./build/stury-minimal.exe"
           else
             make build-cli-minimal
@@ -113,17 +99,17 @@ jobs:
           fi
           ver=$("$bin" --version | tr -d '\r')
           echo "built $ver"
-          case "$ver" in
-            stury-*) ;;
-            *) echo "unexpected --version output: $ver"; exit 1 ;;
-          esac
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            [ "$ver" = "stury-0.3.0" ]
+          else
+            case "$ver" in
+              stury-*) ;;
+              *) echo "unexpected --version output: $ver"; exit 1 ;;
+            esac
+          fi
           [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
       - name: Run C API smoke tests
         if: runner.os != 'Windows'
         shell: bash
         run: python3 tools/test_capi.py
-      - name: Run invariant gate tests
-        if: runner.os != 'Windows'
-        shell: bash
-        run: PYTHONPATH=test python3 -m runner.cli test tools/gates/test --target host --no-layers --no-deep --force

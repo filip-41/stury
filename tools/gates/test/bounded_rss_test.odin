@@ -12,8 +12,11 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
-// Target NDJSON stream size in MiB (defaults to 64 MiB; override with `-define:RSS_GATE_MB=N`).
-RSS_GATE_MB: int : #config(RSS_GATE_MB, 64)
+@(private = "file")
+DEFAULT_RSS_GATE_MB :: 4 when ODIN_SANITIZER_FLAGS != {} else 64
+
+// Target NDJSON stream size in MiB (defaults to 64 MiB, or 4 MiB under sanitizers; override with `-define:RSS_GATE_MB=N`).
+RSS_GATE_MB: int : #config(RSS_GATE_MB, DEFAULT_RSS_GATE_MB)
 
 // Hard upper bound on peak heap and RSS delta for streaming evaluation over the full stream (< 11 MiB).
 @(private = "file")
@@ -26,7 +29,10 @@ RSS_BOUND_BYTES :: u64(11 << 20)
 CHECK_OS_MAXRSS :: #config(ODIN_TEST_THREADS, 0) == 1 && ODIN_SANITIZER_FLAGS == {}
 
 @(private = "file")
-FOREACH_MILESTONE :: u64(16_384)
+FOREACH_MILESTONE :: u64(1_024) when ODIN_SANITIZER_FLAGS != {} else u64(16_384)
+
+@(private = "file")
+FOREACH_FILTER :: `foreach inputs as $r ({n: 0, sum: 0}; .n += 1 | .sum += $r.val; if .n % 1024 == 0 then . else empty end)` when ODIN_SANITIZER_FLAGS != {} else `foreach inputs as $r ({n: 0, sum: 0}; .n += 1 | .sum += $r.val; if .n % 16384 == 0 then . else empty end)`
 
 @(private = "file")
 STREAM_WINDOW_BYTES :: 64 << 10
@@ -417,7 +423,7 @@ gate_bounded_rss_jq_foreach_inputs_64mb :: proc(t: ^testing.T) {
 	run_bounded_jq_stream(
 		t,
 		"jq_foreach_inputs",
-		`foreach inputs as $r ({n: 0, sum: 0}; .n += 1 | .sum += $r.val; if .n % 16384 == 0 then . else empty end)`,
+		FOREACH_FILTER,
 		target,
 		proc(s: ^Ndjson_Stream) -> int {
 			return int(s.emitted_records / FOREACH_MILESTONE)

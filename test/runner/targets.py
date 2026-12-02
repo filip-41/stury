@@ -15,7 +15,7 @@ CACHE_DIR = BUILD_DIR / "cache"
 
 # Tracked top-level Odin trees outside the root `stury:` library/test collection.
 # Ignored/local directories (`build/`, `lab/`, `tmp/`, `.venv/`, etc.) are skipped via `git ls-files --exclude-standard`.
-SEPARATE_TREES = frozenset({"next", "bench", "examples"})
+SEPARATE_TREES = frozenset({"bench"})
 
 VET_FLAGS: tuple[str, ...] = (
     "-vet-unused-variables",

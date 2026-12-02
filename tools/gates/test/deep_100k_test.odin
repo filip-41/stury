@@ -24,8 +24,16 @@ import "stury:yaml"
 @(private = "file")
 ONE_MIB :: uint(1 << 20)
 
+// Sanitizer builds inflate stack frames with per-local redzones on cross-cutting entry points
+// (schema, diff, edit, JSONPath, C API), and shadow memory scales with input depth.
+// Keep `DEEP` > 4 * `tape.DEFAULT_DEPTH` (40,000) under sanitizers so both default-depth rejection
+// (including JSONPath's 4x frame multiplier) and lifted-budget iterative traversal stay verified
+// without OOMing or blowing the worker stack.
 @(private = "file")
-DEEP :: 100_000
+WORKER_STACK :: ONE_MIB + (ONE_MIB when ODIN_SANITIZER_FLAGS != {} else 0)
+
+@(private = "file")
+DEEP :: 50_000 when ODIN_SANITIZER_FLAGS != {} else 100_000
 
 @(private = "file")
 DEEP_LIMIT :: DEEP + 16
@@ -297,11 +305,11 @@ gate_100k_json_all_entries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arr := make_nested_json_array(DEEP, "1")
 	defer delete(arr)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 4, arr, "json_array_100k", run_json_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, arr, "json_array_100k", run_json_100k)
 
 	obj := make_nested_json_object(DEEP, "1")
 	defer delete(obj)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 4, obj, "json_object_100k", run_json_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, obj, "json_object_100k", run_json_100k)
 }
 
 // Exercises cross-cutting CBOR entry points at 100k depth on a 1 MiB stack:
@@ -344,7 +352,7 @@ gate_100k_cbor_all_entries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	data := make_nested_cbor_array(DEEP)
 	defer delete(data)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, data, "cbor_array_100k", run_cbor_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, data, "cbor_array_100k", run_cbor_100k)
 }
 
 // Exercises cross-cutting TOML entry points (100k nested arrays and 100k dotted keys) on a 1 MiB stack:
@@ -410,15 +418,15 @@ gate_100k_toml_and_xml_all_entries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	toml_arr := make_nested_toml_arrays(DEEP)
 	defer delete(toml_arr)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, toml_arr, "toml_arrays_100k", run_toml_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, toml_arr, "toml_arrays_100k", run_toml_100k)
 
 	toml_dot := make_nested_toml_dotted(DEEP)
 	defer delete(toml_dot)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, toml_dot, "toml_dotted_100k", run_toml_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, toml_dot, "toml_dotted_100k", run_toml_100k)
 
 	xml_doc := make_nested_xml(DEEP)
 	defer delete(xml_doc)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, xml_doc, "xml_elements_100k", run_xml_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, xml_doc, "xml_elements_100k", run_xml_100k)
 }
 
 // Exercises cross-cutting YAML entry points (100k nested flow arrays) on a 1 MiB stack:
@@ -518,15 +526,15 @@ gate_100k_yaml_html_msgpack_all_entries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	yaml_flow := make_nested_yaml_flow(DEEP, "1")
 	defer delete(yaml_flow)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, yaml_flow, "yaml_flow_100k", run_yaml_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, yaml_flow, "yaml_flow_100k", run_yaml_100k)
 
 	html_doc := make_nested_html(DEEP)
 	defer delete(html_doc)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, html_doc, "html_elements_100k", run_html_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, html_doc, "html_elements_100k", run_html_100k)
 
 	mp_arr := make_nested_msgpack_array(DEEP)
 	defer delete(mp_arr)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 2, mp_arr, "msgpack_array_100k", run_msgpack_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, mp_arr, "msgpack_array_100k", run_msgpack_100k)
 }
 
 @(private = "file")
@@ -661,7 +669,7 @@ run_jsonpath_100k :: proc(op: int, _: []u8) -> bool {
 @(test)
 gate_100k_jsonpath_parse_and_eval :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 4, nil, "jsonpath_100k", run_jsonpath_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, nil, "jsonpath_100k", run_jsonpath_100k)
 }
 
 // Exercises recursive `$ref` schema checking (both streaming `check_schema` and `check_document`) at 100k depth:
@@ -715,7 +723,7 @@ gate_100k_schema_recursive_ref :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arr := make_nested_json_array(DEEP, "1")
 	defer delete(arr)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 4, arr, "schema_recursive_100k", run_schema_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, arr, "schema_recursive_100k", run_schema_100k)
 }
 
 // Exercises `stury` universal facade and `capi` (`stury_validate` / `stury_build`) at 100k depth on 1 MiB stack:
@@ -888,5 +896,5 @@ run_facade_and_capi_100k :: proc(op: int, _: []u8) -> bool {
 @(test)
 gate_100k_stury_facade_and_capi :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	testkit.expect_reads_on_thread(t, ONE_MIB, 7, nil, fmt.tprintf("facade_capi_%d", DEEP), run_facade_and_capi_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, 7, nil, fmt.tprintf("facade_capi_%d", DEEP), run_facade_and_capi_100k)
 }

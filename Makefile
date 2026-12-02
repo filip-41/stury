@@ -138,6 +138,15 @@ check("capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSI
 check("capi/stury.h", rf"#define\s+STURY_VERSION_MINOR\s+{minor}\b", f"STURY_VERSION_MINOR {minor}"); \
 check("capi/stury.h", rf"#define\s+STURY_VERSION_PATCH\s+{pat}\b", f"STURY_VERSION_PATCH {pat}"); \
 check("capi/stury.h", rf"#define\s+STURY_VERSION_STRING\s+\"{re.escape(ver)}\"", f"STURY_VERSION_STRING {ver}"); \
+check("capi/test/capi.odin", rf"capi\.STURY_VERSION,\s*\"{re.escape(ver)}\"", f"capi.STURY_VERSION {ver}"); \
+check("capi/test/capi.odin", rf"capi\.stury_version\(\)\),\s*\"{re.escape(ver)}\"", f"stury_version() {ver}"); \
+check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_MAJOR,\s*{maj}\)", f"STURY_VERSION_MAJOR {maj}"); \
+check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_MINOR,\s*{minor}\)", f"STURY_VERSION_MINOR {minor}"); \
+check("tools/capi_smoke/c_consumer_test.c", rf"CHECK_EQ_U64\(STURY_VERSION_PATCH,\s*{pat}\)", f"STURY_VERSION_PATCH {pat}"); \
+check("tools/capi_smoke/c_consumer_test.c", rf"strcmp\(STURY_VERSION_STRING,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION_STRING {ver}"); \
+check("tools/capi_smoke/test_pystury.py", rf"stury_version\(\)\s*==\s*b\"{re.escape(ver)}\"", f"stury_version() == b\"{ver}\""); \
+check("docs/capi.md", rf"`STURY_VERSION_STRING`\s*\(`\"{re.escape(ver)}\"`\)", f"STURY_VERSION_STRING {ver}"); \
+check("docs/capi.md", rf"stury_version\(void\).*\"{re.escape(ver)}\"", f"stury_version() {ver}"); \
 [check(f"{d}/pyproject.toml", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"version = {ver}") for d in ("test", "bench", "tools")]; \
 [check(f"{d}/uv.lock", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"locked version = {ver}") for d in ("test", "bench", "tools")]; \
 check("docs/stury.1", rf"^\.TH\s+STURY\s+1\s+.*\"stury[\s-]{re.escape(ver)}\"", f"manpage version stury {ver}"); \

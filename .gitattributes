@@ -1,6 +1,8 @@
-# `git archive` ships the library (`lib/`), the test runner and suites (`test/`), the benchmark harness (`bench/`),
-# the generators (`tools/`), the docs (`docs/`), the `Makefile` and the licences. From it `make lint` and `make test`
-# run.
+# `git archive` ships the format and query packages (`json/`, `yaml/`, `toml/`, `dsv/`, `xml/`, `html/`, `cbor/`,
+# `msgpack/`, `jq/`, `jsonpath/`), shared libraries and entry points (`lib/`, `engine/`, `stury/`, `capi/`, `cli/`,
+# `render/`, `host/`), the test runner and suites (`test/`, `testkit/`), the benchmark harness (`bench/`), the
+# generators and packaging tools (`tools/`), the docs (`docs/`), the `Makefile`, and the licences. From it `make lint`
+# and `make test` run.
 /.github/ export-ignore
 # Generated lookup tables are raw binary blobs (`#load`); never convert line endings on checkout.
 *.bin binary
@@ -12,4 +14,5 @@
 /cbor/test/vectors/** -text
 /html/test/conformance/html5lib/** -text
 /html/test/conformance/wpt/** -text
-/lib/base/spell/entities/* -text
+/jq/test/cases/** -text
+/tools/generators/data/entities.json -text
