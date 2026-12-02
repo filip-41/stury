@@ -215,8 +215,8 @@ entry_of_detect :: proc "contextless" (id: Format_Id, f: Framing) -> (Format_Ent
 
 @(private = "file")
 detect_toml :: proc(src: []u8, allocator: runtime.Allocator) -> (Format_Entry, Framing, bool) {
-	if toml.validate(src, .Toml_1_0, {}, allocator) == nil {
-		return entry_of_detect(.Toml_1_0, .Single)
+	if toml.validate(src, .Toml_1_1, {}, allocator) == nil {
+		return entry_of_detect(.Toml_1_1, .Single)
 	}
 	if toml.validate(src, .Toml_1_1, {}, allocator) == nil {
 		return entry_of_detect(.Toml_1_1, .Single)

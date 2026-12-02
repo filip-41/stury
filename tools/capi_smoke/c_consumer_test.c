@@ -121,7 +121,7 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_by_name("json", 4), STURY_FORMAT_JSON);
     CHECK_EQ_U64(stury_format_by_name("jsonc", 5), STURY_FORMAT_JSONC);
     CHECK_EQ_U64(stury_format_by_name("json5", 5), STURY_FORMAT_JSON5);
-    CHECK_EQ_U64(stury_format_by_name("TOML", 4), STURY_FORMAT_TOML_1_0);
+    CHECK_EQ_U64(stury_format_by_name("TOML", 4), STURY_FORMAT_TOML_1_1);
     CHECK_EQ_U64(stury_format_by_name("xml", 3), STURY_FORMAT_XML);
     CHECK_EQ_U64(stury_format_by_name("csv", 3), STURY_FORMAT_CSV);
     CHECK_EQ_U64(stury_format_by_name("tsv", 3), STURY_FORMAT_TSV);
@@ -133,7 +133,7 @@ static void test_arena_and_formats(void) {
 
     /* Format of path */
     CHECK_EQ_U64(stury_format_of_path("dir/config.json.gz", 18), STURY_FORMAT_JSON);
-    CHECK_EQ_U64(stury_format_of_path("settings.toml", 13), STURY_FORMAT_TOML_1_0);
+    CHECK_EQ_U64(stury_format_of_path("settings.toml", 13), STURY_FORMAT_TOML_1_1);
     CHECK_EQ_U64(stury_format_of_path("doc.xml", 7), STURY_FORMAT_XML);
     CHECK_EQ_U64(stury_format_of_path("rows.csv", 8), STURY_FORMAT_CSV);
     CHECK_EQ_U64(stury_format_of_path("blob.cbor", 9), STURY_FORMAT_CBOR);

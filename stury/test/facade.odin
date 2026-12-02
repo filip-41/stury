@@ -25,7 +25,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 		name: string,
 		id:   engine.Format_Id,
 	}{
-		{"json", .Json}, {"TOML", .Toml_1_0}, {"xml", .Xml}, {"csv", .Csv}, {"cbor", .Cbor},
+		{"json", .Json}, {"TOML", .Toml_1_1}, {"xml", .Xml}, {"csv", .Csv}, {"cbor", .Cbor},
 		{"yaml", .Yaml}, {"yaml:merge", .Yaml_Merge}, {"html", .Html}, {"html:fragment", .Html_Fragment},
 		{"msgpack", .Msgpack}, {"msgpack:compact", .Msgpack_Compact},
 	}) {
@@ -42,7 +42,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 		check_fr: bool,
 	}{
 		{"/tmp/data.json.gz", .Json, .Single, true}, {"logs.ndjson.zst", .Json, .Lines, true},
-		{"config.toml", .Toml_1_0, .Single, false}, {"feed.xml", .Xml, .Single, false},
+		{"config.toml", .Toml_1_1, .Single, false}, {"feed.xml", .Xml, .Single, false},
 		{"table.csv", .Csv, .Single, false}, {"blob.cbor", .Cbor, .Single, false},
 		{"service.yaml", .Yaml, .Single, false}, {"page.htm", .Html, .Single, false},
 		{"blob.mpk", .Msgpack, .Single, false},
@@ -59,7 +59,7 @@ lookup_and_detect_formats :: proc(t: ^testing.T) {
 		id:  engine.Format_Id,
 	}{
 		{transmute([]u8)string(`{"a":1}`), .Json},
-		{transmute([]u8)string("[user]\nname = \"ada\"\n"), .Toml_1_0},
+		{transmute([]u8)string("[user]\nname = \"ada\"\n"), .Toml_1_1},
 		{transmute([]u8)string(`<root><a>1</a></root>`), .Xml},
 		{transmute([]u8)string("id,name\n1,ada\n"), .Csv},
 		{cbor_bytes[:], .Cbor},

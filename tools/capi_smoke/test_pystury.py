@@ -215,7 +215,7 @@ def run_smoke(lib_path: str) -> None:
     try:
         # 2. Format lookup, path, detection, caps, 32-bit facts (all 8 formats)
         assert lib.stury_format_by_name(b"json", 4) == STURY_FORMAT_JSON
-        assert lib.stury_format_by_name(b"toml", 4) == STURY_FORMAT_TOML_1_0
+        assert lib.stury_format_by_name(b"toml", 4) == STURY_FORMAT_TOML_1_1
         assert lib.stury_format_by_name(b"xml", 3) == STURY_FORMAT_XML
         assert lib.stury_format_by_name(b"csv", 3) == STURY_FORMAT_CSV
         assert lib.stury_format_by_name(b"cbor", 4) == STURY_FORMAT_CBOR
@@ -228,7 +228,7 @@ def run_smoke(lib_path: str) -> None:
         assert lib.stury_format_by_name(b"nope", 4) == STURY_FORMAT_UNKNOWN
 
         assert lib.stury_format_of_path(b"data.json.gz", 12) == STURY_FORMAT_JSON
-        assert lib.stury_format_of_path(b"config.toml", 11) == STURY_FORMAT_TOML_1_0
+        assert lib.stury_format_of_path(b"config.toml", 11) == STURY_FORMAT_TOML_1_1
         assert lib.stury_format_of_path(b"compose.yml", 11) == STURY_FORMAT_YAML
         assert lib.stury_format_of_path(b"index.html", 10) == STURY_FORMAT_HTML
         assert lib.stury_format_of_path(b"payload.msgpack", 15) == STURY_FORMAT_MSGPACK

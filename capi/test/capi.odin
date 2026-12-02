@@ -30,7 +30,7 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	p, n := c_slice("json")
 	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Json))
 	p, n = c_slice("TOML")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Toml_1_0))
+	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Toml_1_1))
 	p, n = c_slice("xml")
 	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Xml))
 	p, n = c_slice("csv")
