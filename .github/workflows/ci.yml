@@ -31,8 +31,12 @@ concurrency:
 
 jobs:
   lint:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3f43af58 # v4.1.0
@@ -41,18 +45,20 @@ jobs:
       - uses: ./.github/actions/setup-odin
         with:
           need-llvm-tools: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli lint --force
-      - run: PYTHONPATH=tools python3 -m generators.cli gen --check
-      - run: PYTHONPATH=test python3 -m unittest discover -s test/tests
-      - run: python3 -m unittest discover -s tools -p 'test_packages.py'
-      - run: make release-check
+      - run: PYTHONPATH=test python3 -m runner.cli lint -j 2 --force --shard ${{ matrix.shard }}
+      - if: matrix.shard == '1/2'
+        run: |
+          PYTHONPATH=tools python3 -m generators.cli gen --check
+          PYTHONPATH=test python3 -m unittest discover -s test/tests
+          python3 -m unittest discover -s tools -p 'test_packages.py'
+          make release-check
 
   test:
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # `shard` is K/N for `--shard`: raise N (and add the K entries) where a leg's jobs grow with the ported packages.
+        # `shard` is K/N for `--shard`: raise N (and add the K entries) where a leg's jobs grow.
         include:
           - { os: ubuntu-24.04, shard: 1/2 }
           - { os: ubuntu-24.04, shard: 2/2 }
@@ -68,9 +74,9 @@ jobs:
         run: |
           PY=$(command -v python3 || command -v python)
           if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-            PYTHONPATH=test "$PY" -m runner.cli test --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+            PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
           else
-            PYTHONPATH=test "$PY" -m runner.cli test --target host --no-layers --force --shard ${{ matrix.shard }}
+            PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
           fi
 
   cli-and-capi:

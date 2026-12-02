@@ -44,5 +44,11 @@ write_stdout_direct :: proc(_: []u8) -> (bool, os.Error) {
 }
 
 format_os_error :: proc(err: os.Error) -> string {
+	if ge, is_ge := err.(os.General_Error); is_ge {
+		#partial switch ge {
+		case .Broken_Pipe:  return "Broken pipe"
+		case .Invalid_File: return "Bad file descriptor"
+		}
+	}
 	return os.error_string(err)
 }

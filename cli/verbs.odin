@@ -316,12 +316,33 @@ Ref_Ctx :: struct {
 }
 
 @(private = "file")
+path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
+	norm, was_alloc := strings.replace_all(ap, "\\", "/", alloc)
+	defer if was_alloc { delete(norm, alloc) }
+	if len(norm) > 0 && norm[0] == '/' {
+		return strings.concatenate({"file://", norm}, alloc)
+	}
+	return strings.concatenate({"file:///", norm}, alloc)
+}
+
+@(private = "file")
+file_uri_to_path :: proc(uri: string) -> string {
+	path := uri[len("file://"):] if strings.has_prefix(uri, "file://") else uri
+	when ODIN_OS == .Windows {
+		if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			return path[1:]
+		}
+	}
+	return path
+}
+
+@(private = "file")
 schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> ([]u8, bool, bool) {
 	rc := (^Ref_Ctx)(data)
-	path := uri[len("file://"):] if strings.has_prefix(uri, "file://") else uri
 	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
 		return nil, false, false
 	}
+	path := file_uri_to_path(uri)
 	cand, joined := path, ""
 	if !filepath.is_abs(path) && rc.dir != "" {
 		j, je := filepath.join({rc.dir, path}, alloc)
@@ -367,7 +388,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	base_uri_owned := false
 	if path != "" && path != "-" {
 		if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil {
-			base_uri = strings.concatenate({"file://", ap}, alloc)
+			base_uri = path_to_file_uri(ap, alloc)
 			delete(ap, alloc)
 			base_uri_owned = true
 		}

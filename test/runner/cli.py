@@ -560,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gate = sub.add_parser("gate", parents=[common], help="Stamped parallel gate: quick, merge, or full")
     p_gate.add_argument("tier", nargs="?", choices=("quick", "merge", "full"), default="merge")
 
-    for sharded in (p_test, p_gate):
+    for sharded in (p_lint, p_test, p_gate):
         sharded.add_argument("--shard", type=_parse_shard, metavar="K/N", help="Run only shard K of N, balanced by committed job costs")
 
     sub.add_parser("costs", parents=[common], help="Write local job timings to test/runner/costs.json for shard balancing")

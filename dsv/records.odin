@@ -377,14 +377,14 @@ records_run :: proc(r: ^Records, $S: Spec) -> (window_end: bool) {
 	}
 	W :: Pass(S, Record_Run, true, {})
 	s, lists, err := piece_open_state(pieces)
-	if err == nil && len(s.memo) == 0 {
-		s.memo, err = make([]u8, size_of(W), lists)
+	if err == nil && s.memo == nil {
+		_, err = piece_memo_alloc(s, W, lists)
 	}
 	if err != nil {
 		r.err, r.at = err, .Done
 		return false
 	}
-	w := (^W)(raw_data(s.memo))
+	w := (^W)(s.memo)
 	if !r.carried {
 		w^ = {}
 		records_run_start(w, r, (^Record_Run)(nil))

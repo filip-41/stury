@@ -46,6 +46,7 @@ def find_asan_clang() -> tuple[str | None, str | None]:
         os.environ.get("SAN_LLVM", ""),
         "/opt/homebrew/opt/llvm@22/bin",
         "/usr/local/opt/llvm@22/bin",
+        "/usr/lib/llvm-22/bin",
     ):
         if candidate:
             cpath = pathlib.Path(candidate) / "clang"
@@ -269,7 +270,7 @@ def main() -> int:
             asan_env = os.environ.copy()
             if asan_bin_dir:
                 asan_env["PATH"] = f"{asan_bin_dir}:{asan_env.get('PATH', '')}"
-            if platform.system() == "Darwin":
+            if platform.system() in ("Darwin", "Linux"):
                 asan_env["ASAN_OPTIONS"] = "detect_leaks=0"
 
             lib_asan = tmp / f"libstury_asan{ext}"

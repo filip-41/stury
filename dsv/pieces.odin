@@ -25,7 +25,8 @@ PIECE_AHEAD :: 64 + 3
 @(private)
 Piece :: struct {
 	using state: hook.Piece_State,
-	memo:        []u8, // the pass kept across pieces
+	memo:        rawptr, // the pass kept across pieces, allocated with `align_of(W)`
+	memo_free:   proc(rawptr, runtime.Allocator),
 	pos:         u64, // the first byte of the block the next window's walk reads
 	records:     u64, // the records opened so far
 	more:        bool, // bytes may follow the window being walked
@@ -66,11 +67,24 @@ piece_open_state :: proc(p: ^tape.Pieces) -> (s: ^Piece, lists: runtime.Allocato
 }
 
 @(private)
+piece_memo_alloc :: proc(s: ^Piece, $W: typeid, lists: runtime.Allocator) -> (w: ^W, err: runtime.Allocator_Error) {
+	w, err = new(W, lists)
+	if err = hook.took(err, w, size_of(W)); err != nil {
+		return nil, err
+	}
+	s.memo = w
+	s.memo_free = proc(m: rawptr, a: runtime.Allocator) { free((^W)(m), a) }
+	return w, nil
+}
+
+@(private)
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
 	delete(s.keys)
 	delete(s.head)
-	delete(s.memo, hook.piece_lists(p))
+	if s.memo != nil {
+		s.memo_free(s.memo, hook.piece_lists(p))
+	}
 	hook.piece_release(p)
 }
 
@@ -110,16 +124,14 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 				return 0, e, false
 			}
 		}
-		memo, e := make([]u8, size_of(W), lists)
-		if e = hook.took(e, raw_data(memo), size_of(W)); e != nil {
+		w, e := piece_memo_alloc(s, W, lists)
+		if e != nil {
 			return 0, e, false
 		}
-		s.memo = memo
-		w := (^W)(raw_data(memo))
 		pass_start(w, int(to), h, po, opts.budget.steps)
 		w.in_header = !po.no_header
 	}
-	w := (^W)(raw_data(s.memo))
+	w := (^W)(s.memo)
 	w.n, w.h, w.p, w.piece[0] = int(to), h, po, s
 	s.more = more
 	when .Rooms in C {

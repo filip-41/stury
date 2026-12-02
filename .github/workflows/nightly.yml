@@ -19,17 +19,25 @@ jobs:
   deep:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
-      - run: PYTHONPATH=test python3 -m runner.cli test --target host --opt minimal,speed --rounds 16 --no-layers --force
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --target host --opt minimal,speed --rounds 16 --no-layers --force --shard ${{ matrix.shard }}
 
   tsan:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
           need-sanitizers: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli test --tsan --force
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --force --shard ${{ matrix.shard }}
