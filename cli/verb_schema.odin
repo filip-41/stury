@@ -56,7 +56,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 	if berr == nil {
 		return {doc = bdoc}, true
 	}
-	// A15: Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
+	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
 	if fr == .Single && (e.family == .Yaml || e.family == .Cbor || e.family == .Json) {
 		it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc)
 		if iok {
@@ -484,6 +484,9 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	case .Check:
 		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
+		if !o.diff_shape && o.old_schema == "" && o.new_schema == "" {
+			o.schema_flag_set = true
+		}
 		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Infer:
 		inf := schema.Inferred{ranges = o.ranges}
@@ -509,7 +512,8 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	case .Sample, .Odin:
 		spath := o.files[0] if len(o.files) == 1 else o.schema_file
 		if spath == "" || len(o.files) > 1 {
-			fmt.wprintln(stderr_w, "stury: schema command takes one schema file")
+			verb_name := "sample" if o.schema_verb == .Sample else "odin"
+			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
 		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc)
@@ -526,7 +530,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 				osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml,
 				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact},
 			}
-			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert}
+			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
 			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
 				so := (^SOut)(user)
 				if so.osink.failed { return }
@@ -556,7 +560,13 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		if oerr != nil {
 			me, is_model := oerr.(model.Model_Error)
 			if is_model {
-				fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s %s\n", spath, me.operand, me.want.text)
+				if me.operand != "" && me.want.text != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s %s\n", spath, me.operand, me.want.text)
+				} else if me.operand != "" || me.want.text != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s\n", spath, me.operand if me.operand != "" else me.want.text)
+				} else {
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, me.kind)
+				}
 			} else {
 				fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, oerr)
 			}

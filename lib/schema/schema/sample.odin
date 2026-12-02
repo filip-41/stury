@@ -23,6 +23,7 @@ Sample_Options :: struct {
 	size:          int,
 	invalid:       bool,
 	format_assert: bool,
+	comments:      bool,
 }
 
 // Takes each sample, a document borrowed for the call: it does not own its source, which the sampler frees afterwards.
@@ -94,6 +95,7 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 		mem.dynamic_arena_reset(&arena)
 		mem.dynamic_arena_reset(&eval_arena)
 		if !draw_verified(&g, &plan, opts) { return no_sample_error(&g, .No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
+		if opts.comments { attach_comments(&g) }
 		sink(&g.doc, user)
 	}
 	return {}
@@ -799,4 +801,135 @@ clone_val :: proc(v: rules.Value, allocator: runtime.Allocator, depth := 0) -> r
 		return cp
 	}
 	return v
+}
+
+@(private = "file")
+node_description :: proc(d: ^rules.Description, at: rules.Node_Index, hops := 0) -> string {
+	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return "" }
+	n := &d.nodes[at]
+	if n.description != "" { return n.description }
+	if r, ok := n.ref.?; ok {
+		if s := node_description(d, r, hops + 1); s != "" { return s }
+	}
+	for a in n.all_of {
+		if s := node_description(d, a, hops + 1); s != "" { return s }
+	}
+	return ""
+}
+
+@(private = "file")
+member_schema :: proc(d: ^rules.Description, at: rules.Node_Index, key: string, hops := 0) -> rules.Node_Index {
+	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return rules.NONE }
+	n := &d.nodes[at]
+	if n.object >= 0 {
+		o := &d.objects[n.object]
+		for m in o.members {
+			if m.name == key && !m.only_required && m.node != rules.NONE { return m.node }
+		}
+		if o.additional != rules.NONE { return o.additional }
+	}
+	if r, ok := n.ref.?; ok {
+		if m := member_schema(d, r, key, hops + 1); m != rules.NONE { return m }
+	}
+	for a in n.all_of {
+		if m := member_schema(d, a, key, hops + 1); m != rules.NONE { return m }
+	}
+	return rules.NONE
+}
+
+@(private = "file")
+item_schema :: proc(d: ^rules.Description, at: rules.Node_Index, idx: int, hops := 0) -> rules.Node_Index {
+	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return rules.NONE }
+	n := &d.nodes[at]
+	if n.array >= 0 {
+		a := &d.arrays[n.array]
+		if idx < len(a.prefix) && a.prefix[idx] != rules.NONE { return a.prefix[idx] }
+		if a.items != rules.NONE { return a.items }
+	}
+	if r, ok := n.ref.?; ok {
+		if m := item_schema(d, r, idx, hops + 1); m != rules.NONE { return m }
+	}
+	for a in n.all_of {
+		if m := item_schema(d, a, idx, hops + 1); m != rules.NONE { return m }
+	}
+	return rules.NONE
+}
+
+@(private = "file")
+emit_comment_lines :: proc(tt: ^write.Token_Tape, desc: string, scratch: runtime.Allocator) -> bool {
+	rest := desc
+	for line in strings.split_lines_iterator(&rest) {
+		text := strings.concatenate({" ", line}, scratch) if len(line) > 0 else ""
+		if write.token_tape_fact(tt, .Comment, text) != nil { return false }
+	}
+	return true
+}
+
+@(private = "file")
+emit_commented_node :: proc(d: ^rules.Description, doc: ^tape.Document, at: tape.Node_Index, snode: rules.Node_Index, tt: ^write.Token_Tape, is_member_val: bool, scratch: runtime.Allocator) -> bool {
+	if !is_member_val {
+		if desc := node_description(d, snode); desc != "" {
+			if !emit_comment_lines(tt, desc, scratch) { return false }
+		}
+	}
+	t := doc.nodes[at]
+	#partial switch t.kind {
+	case .Object:
+		if write.token_tape_take(tt, .Object, "") != nil { return false }
+		end := at + tape.Node_Index(t.n)
+		for k := at + 1; k < end; {
+			kt := doc.nodes[k]
+			kstr := string(doc.src[kt.lo:][:kt.n])
+			v := k + 1
+			ms := member_schema(d, snode, kstr)
+			fact_lo := len(tt.facts)
+			if desc := node_description(d, ms); desc != "" {
+				if !emit_comment_lines(tt, desc, scratch) { return false }
+			}
+			if write.token_tape_take(tt, .Key, kstr) != nil { return false }
+			val_node := tape.Node_Index(len(tt.nodes))
+			for fi in fact_lo ..< len(tt.facts) {
+				tt.facts[fi].node = val_node
+			}
+			if !emit_commented_node(d, doc, v, ms, tt, true, scratch) { return false }
+			vt := doc.nodes[v]
+			k = v + (tape.Node_Index(vt.n) if vt.kind >= .Array else 1)
+		}
+		return write.token_tape_take(tt, .Close, "") == nil
+	case .Array:
+		if write.token_tape_take(tt, .Array, "") != nil { return false }
+		end := at + tape.Node_Index(t.n)
+		idx := 0
+		for e := at + 1; e < end; {
+			if !emit_commented_node(d, doc, e, item_schema(d, snode, idx), tt, false, scratch) { return false }
+			et := doc.nodes[e]
+			e += tape.Node_Index(et.n) if et.kind >= .Array else 1
+			idx += 1
+		}
+		return write.token_tape_take(tt, .Close, "") == nil
+	case:
+		return write.tokens_of(doc, at, tt, write.token_tape_take, scratch) == nil
+	}
+}
+
+@(private = "file")
+attach_comments :: proc(g: ^Gen) {
+	has_desc := false
+	for n in g.d.nodes {
+		if n.description != "" { has_desc = true; break }
+	}
+	if !has_desc { return }
+	a := g.eval_a if g.eval != nil else g.backing
+	tt: write.Token_Tape
+	if write.token_tape_start(&tt, false, 0, a) != nil { return }
+	if !emit_commented_node(g.d, &g.doc, tape.ROOT, g.d.root, &tt, false, g.scratch) {
+		write.token_tape_drop(&tt)
+		return
+	}
+	if doc, err := write.token_tape_document(&tt); err == nil {
+		g.tokens = tt
+		g.doc = doc
+	} else {
+		write.token_tape_drop(&tt)
+	}
 }

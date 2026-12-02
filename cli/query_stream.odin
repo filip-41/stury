@@ -707,7 +707,7 @@ stream_stdin_delim :: proc(
 			if ee == .Write_Error || ee == .No_Memory {
 				return true, bad_cnt > 0, EXIT_RUNTIME
 			}
-			// A21: on runtime error on record N, print error, clear merge error, continue to record N+1.
+			// On runtime error on record N, print error, clear merge error, continue to record N+1.
 			last_had_err = true
 			sync.mutex_lock(&worker.shared.merge_lock)
 			worker.shared.merge.has_err = false
@@ -881,7 +881,7 @@ emit_stream_err :: proc(w: ^Query_Worker, err: tape.Error, disp: string, src: []
 	}
 }
 
-// A22: Shared top-level + `input`/`inputs` stream loop when `!o.null_input && !o.slurp && (.Inputs in serial)`.
+// Shared top-level + `input`/`inputs` stream loop when `!o.null_input && !o.slurp && (.Inputs in serial)`.
 @(private)
 run_jq_inputs_loop :: proc(
 	o: ^Options,
@@ -1158,7 +1158,7 @@ run_jq_special :: proc(
 		e, _ := engine.entry_of_spec(sp)
 		ro := read_opts_of(o, sp, nil)
 
-		// A14: True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
+		// True incremental streaming parser for JSON / NDJSON / --seq under --stream / --stream-errors.
 		if o.stream && e.id == .Json && !(o.skip_bad && fr == .Lines) {
 			bs, ok := byte_stream_open(p, stdin_override, stderr_w, alloc)
 			if !ok { has_open_err = true; continue }

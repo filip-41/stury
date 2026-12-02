@@ -333,7 +333,7 @@ reaudit_verbs_comments_diff_edit_fixes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// `--comments` rejected on JSON schema sample (exit 2) and non-sample verbs (exit 2), accepted on `--to jsonc`.
+	// `--comments` rejected on JSON schema sample (exit 2) and non-sample verbs (exit 2), emits descriptions on `--to jsonc`/`yaml`.
 	{
 		sch := write_tmp_file(t, dir, "sc.json", transmute([]u8)string(`{"description":"count","const":4}`)); defer delete(sch)
 		rj := invoke({"schema", "sample", "--comments", sch}); defer run_out_destroy(&rj)
@@ -342,10 +342,39 @@ reaudit_verbs_comments_diff_edit_fixes :: proc(t: ^testing.T) {
 
 		rjc := invoke({"schema", "sample", "--to", "jsonc", "--comments", sch}); defer run_out_destroy(&rjc)
 		testing.expect_value(t, rjc.code, 0)
-		testing.expect_value(t, rjc.stdout, "4\n")
+		testing.expect_value(t, rjc.stdout, "// count\n4\n")
+
+		obj_sch := write_tmp_file(t, dir, "obj_sc.json", transmute([]u8)string(
+			`{"description":"user record","type":"object","required":["age"],"properties":{"age":{"description":"years old","const":30}}}`,
+		)); defer delete(obj_sch)
+		rjc_obj := invoke({"schema", "sample", "--to", "jsonc", "--indent", "2", "--comments", obj_sch}); defer run_out_destroy(&rjc_obj)
+		testing.expect_value(t, rjc_obj.code, 0)
+		testing.expect(t, strings.contains(rjc_obj.stdout, "// user record\n") && strings.contains(rjc_obj.stdout, "// years old\n"), rjc_obj.stdout)
+
+		ryml_obj := invoke({"schema", "sample", "--to", "yaml", "--comments", obj_sch}); defer run_out_destroy(&ryml_obj)
+		testing.expect_value(t, ryml_obj.code, 0)
+		testing.expect(t, strings.contains(ryml_obj.stdout, "# user record\n") && strings.contains(ryml_obj.stdout, "# years old\n"), ryml_obj.stdout)
 
 		rf := invoke_str({"fmt", "--comments"}, `{}`); defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 2)
+	}
+
+	// `stury schema diff` implies schema comparison without requiring `--schema` (and accepts `--schema` as 0-arg).
+	{
+		s_int := write_tmp_file(t, dir, "s_int.json", transmute([]u8)string(`{"type":"integer"}`)); defer delete(s_int)
+		s_num := write_tmp_file(t, dir, "s_num.json", transmute([]u8)string(`{"type":"number"}`)); defer delete(s_num)
+
+		rok := invoke({"schema", "diff", "--compat", "backward", s_int, s_num}); defer run_out_destroy(&rok)
+		testing.expect_value(t, rok.code, 0)
+		testing.expect(t, strings.contains(rok.stdout, "backward: Yes"), rok.stdout)
+
+		rbrk := invoke({"schema", "diff", "--compat", "backward", s_num, s_int}); defer run_out_destroy(&rbrk)
+		testing.expect_value(t, rbrk.code, 1)
+		testing.expect(t, strings.contains(rbrk.stdout, "backward: No"), rbrk.stdout)
+
+		rflag := invoke({"schema", "diff", "--schema", "--compat", "backward", s_int, s_num}); defer run_out_destroy(&rflag)
+		testing.expect_value(t, rflag.code, 0)
+		testing.expect(t, strings.contains(rflag.stdout, "backward: Yes"), rflag.stdout)
 	}
 
 	// Missing input files in `schema infer`, `diff --shape`, and `diff --schema` exit `2` (usage/open), not `5`.

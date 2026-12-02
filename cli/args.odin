@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 
 VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
-VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') else VERSION_DEFINE
+VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 BUILD_CONFIG :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
 
 @(private = "file")
@@ -106,12 +106,14 @@ Options :: struct {
 	max_errors:        int,
 	count:             int,
 	seed:              u64,
+	seed_set:          bool,
 	quarantine:        string,
 	plan_out:          string,
 	plan_file:         string,
 	schema_file:       string,
 	schema_ref:        string,
 	schema_package:    string,
+	schema_package_set: bool,
 	old_schema:        string,
 	new_schema:        string,
 	schema_draft:      Maybe(schema.Draft),
@@ -264,6 +266,51 @@ validate_options :: proc(o: ^Options) -> string {
 	if (o.plan_out != "" || o.plan_file != "") && o.command != .Run {
 		return strings.clone("--plan-out/--plan-file can only be used with query execution", a)
 	}
+	if len(o.redact_paths) > 0 && !(o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)) {
+		return strings.clone("--redact only applies to check (--report problem or --quarantine)", a)
+	}
+	if o.in_place && o.command != .Fmt && o.command != .Edit {
+		return strings.clone("--in-place only applies to fmt and edit", a)
+	}
+	if o.check && o.command != .Fmt && o.command != .Edit {
+		return strings.clone("--check only applies to fmt and edit", a)
+	}
+	if o.reflow && o.command != .Edit {
+		return strings.clone("--reflow only applies to edit", a)
+	}
+	if o.diff_preview && o.command != .Edit {
+		return strings.clone("--diff only applies to edit", a)
+	}
+	if o.diff_patch && o.command != .Diff {
+		return strings.clone("--patch only applies to diff", a)
+	}
+	if o.diff_arrays != .Sequence && o.command != .Diff {
+		return strings.clone("--set only applies to diff" if o.diff_arrays == .Set else "--position only applies to diff", a)
+	}
+	if len(o.diff_keys_raw) > 0 && o.command != .Diff {
+		return strings.clone("--key only applies to diff", a)
+	}
+	if o.diff_shape && !(o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) {
+		return strings.clone("--shape only applies to diff", a)
+	}
+	if o.compat != .None && !(o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) {
+		return strings.clone("--compat only applies to diff and schema diff", a)
+	}
+	if o.ranges && !(o.command == .Diff || (o.command == .Schema && (o.schema_verb == .Infer || o.schema_verb == .Diff))) {
+		return strings.clone("--ranges only applies to schema infer and diff", a)
+	}
+	if o.count > 0 && !(o.command == .Schema && o.schema_verb == .Sample) {
+		return strings.clone("--count only applies to schema sample", a)
+	}
+	if o.seed_set && !(o.command == .Schema && o.schema_verb == .Sample) {
+		return strings.clone("--seed only applies to schema sample", a)
+	}
+	if o.invalid && !(o.command == .Schema && o.schema_verb == .Sample) {
+		return strings.clone("--invalid only applies to schema sample", a)
+	}
+	if o.schema_package_set && !(o.command == .Schema && o.schema_verb == .Odin) {
+		return strings.clone("--package only applies to schema odin", a)
+	}
 	if (o.command == .Edit || o.command == .Fmt) && o.in_place && o.check {
 		return strings.clone("--in-place rewrites each file; --check only reads it", a)
 	}
@@ -303,8 +350,19 @@ validate_options :: proc(o: ^Options) -> string {
 			return e
 		}
 	}
-	if o.yaml_schema_set || o.merge_keys || o.alias_limit_set {
-		yflag := "--yaml-schema" if o.yaml_schema_set else "--merge-keys" if o.merge_keys else "--alias-limit"
+	to_is_yaml := false
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml {
+			to_is_yaml = true
+		}
+	}
+	if o.yaml_schema_set && !to_is_yaml {
+		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" {
+			return e
+		}
+	}
+	if o.merge_keys || o.alias_limit_set {
+		yflag := "--merge-keys" if o.merge_keys else "--alias-limit"
 		if e := validate_input_family(o, yflag, .Yaml, "YAML", "yaml", allow_null = false); e != "" {
 			return e
 		}
@@ -368,20 +426,28 @@ write_version :: proc(w: io.Writer) -> bool {
 	return err == .None
 }
 
-write_help :: proc(w: io.Writer, cmd: Command, short := false) -> bool {
-	err: io.Error
-	buf: [1024]u8
+write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None) -> bool {
 	if short {
-		_, err = io.write_string(w, fmt.bprintf(buf[:], "stury - data processor [%s]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help.\n", VERSION))
-		return err == .None
+		SHORT_HELP :: "stury - data processor [%s]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help.\n"
+		return fmt.wprintf(w, SHORT_HELP, VERSION) == len(SHORT_HELP) - 2 + len(VERSION)
 	}
+	err: io.Error
 	switch cmd {
-	case .Check:  _, err = io.write_string(w, "Usage: stury check [--from fmt|--seq] [--xml-arrays auto|always|schema] [--schema file] [--schema-ref dir] [--schema-draft d] [--format-assert] [--max-errors n] [--report lines|basic|problem] [--dups policy] [--skip-bad] [--quarantine file] [file...]\n")
-	case .Fmt:    _, err = io.write_string(w, "Usage: stury fmt [--from fmt] [--to fmt] [--xml-arrays auto|always|schema] [--indent n|--tab|-c|-S|-a] [-i|--in-place|--check] [--schema file] [file...]\n")
-	case .Edit:   _, err = io.write_string(w, "Usage: stury edit [--from fmt|--seq|-R] [--reflow] [-i|--in-place|--check|--diff] <jq filter> [file...]\n")
-	case .Diff:   _, err = io.write_string(w, "Usage: stury diff [--patch] [--json] [--facts] [--set|--position|--key K] [--from fmt] <old> <new>\n       stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema s --new-schema s\n")
-	case .Schema: _, err = io.write_string(w, "Usage: stury schema <infer|sample|odin|check|diff> [options] ...\n")
-	case .Run:    _, err = io.write_string(w, fmt.bprintf(buf[:], HELP_MAIN, VERSION))
+	case .Check:  _, err = io.write_string(w, HELP_CHECK)
+	case .Fmt:    _, err = io.write_string(w, HELP_FMT)
+	case .Edit:   _, err = io.write_string(w, HELP_EDIT)
+	case .Diff:   _, err = io.write_string(w, HELP_DIFF)
+	case .Schema:
+		switch schema_verb {
+		case .None:   _, err = io.write_string(w, HELP_SCHEMA)
+		case .Infer:  _, err = io.write_string(w, HELP_SCHEMA_INFER)
+		case .Sample: _, err = io.write_string(w, HELP_SCHEMA_SAMPLE)
+		case .Odin:   _, err = io.write_string(w, HELP_SCHEMA_ODIN)
+		case .Check:  _, err = io.write_string(w, HELP_SCHEMA_CHECK)
+		case .Diff:   _, err = io.write_string(w, HELP_SCHEMA_DIFF)
+		}
+	case .Run:
+		return fmt.wprintf(w, HELP_MAIN, VERSION) == len(HELP_MAIN) - 2 + len(VERSION)
 	}
 	return err == .None
 }
@@ -390,11 +456,110 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false) -> bool {
 HELP_MAIN :: `stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version %s]
 Usage:  stury [options] <jq filter> [file...] | stury --jsonpath [options] <jsonpath> [file...]
         stury check|fmt|edit|diff|schema [options] ...
-Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M --tab --indent N -e -f -L dir
+Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
-         --args --jsonargs --jsonpath/--path --seq --stream --stream-errors
-         --from fmt --to fmt --xml-arrays auto|always|schema
+         --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --each --no-filename
+         --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
-         --schema file --redact /ptr --explain --plan-out f --plan-file f
-         --where --threads N --dups policy --skip-bad --quarantine f -V -h --
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
+         --schema file --explain --plan-out f --plan-file f --where --threads N
+         --dups policy --skip-bad --quarantine f --max-depth N --max-memory N
+         --max-steps N --max-nodes N --expansion-limit N --build-configuration -V -h --
+`
+
+@(private = "file")
+HELP_CHECK :: `Usage: stury check [options] [file...]
+Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
+         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+         --max-errors N --report lines|basic|problem --redact /ptr
+         --dups policy --skip-bad --quarantine file --threads N
+         --max-depth N --max-memory N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_FMT :: `Usage: stury fmt [options] [file...]
+Options: --from/--in fmt --to/--out fmt --seq --xml-arrays auto|always|schema --unread-entities
+         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
+         --indent N|--tab|-c|-S|-a|-C|-M -i|--in-place|--check
+         --schema file --schema-ref dir --schema-draft d --format-assert
+         --dups policy --skip-bad --quarantine file --threads N
+         --max-depth N --max-memory N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
+Options: --from/--in fmt --seq -R -s -f -L dir
+         --arg k v --argjson k v --rawfile k f --slurpfile k f
+         --yaml-schema core|json|failsafe --merge-keys --alias-limit N --unread-entities
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|--diff
+         --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_DIFF :: `Usage: stury diff [options] <old> <new>
+       stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema f --new-schema f
+Options: --patch --json --facts --set|--position --key [path=]member --shape --ranges
+         --schema --old-schema f --new-schema f --compat backward|forward|full
+         --schema-ref dir --schema-draft d --format-assert
+         --from/--in fmt --seq --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_SCHEMA :: `Usage: stury schema <infer|sample|odin|gen|check|diff> [options] ...
+Subcommands:
+  infer   Infer a JSON Schema from input documents
+  sample  Generate valid (or --invalid) sample documents from a schema
+  odin    Generate Odin struct types from a schema (alias: gen)
+  check   Validate input documents against a schema
+  diff    Compare two schemas for compatibility
+Use stury schema <subcommand> --help for subcommand options.
+`
+
+@(private = "file")
+HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
+Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
+         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_SCHEMA_SAMPLE :: `Usage: stury schema sample [options] <schema>
+Options: --seed N --count N --invalid --comments
+         --from/--in fmt --to/--out fmt --indent N|--tab|-c|-S|-a
+         --yaml-schema core|json|failsafe --out-delimiter c --out-comment c --out-no-header --crlf
+         --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+`
+
+@(private = "file")
+HELP_SCHEMA_ODIN :: `Usage: stury schema odin|gen [options] <schema>
+Options: --package name --from/--in fmt
+         --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+`
+
+@(private = "file")
+HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
+Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
+         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
+         --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
+         --max-errors N --report lines|basic|problem --redact /ptr
+         --dups policy --skip-bad --quarantine file --threads N
+         --max-depth N --max-memory N --max-nodes N --expansion-limit N
+`
+
+@(private = "file")
+HELP_SCHEMA_DIFF :: `Usage: stury schema diff [options] <old> <new>
+       stury schema diff [options] --old-schema f --new-schema f
+Options: --compat backward|forward|full --json --shape --ranges --schema
+         --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
+         --from/--in fmt --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `

@@ -1098,7 +1098,7 @@ edit_tabular_file :: proc(
 	// For CSV/TSV with UTF-8 BOM in first header cell: CSV quotes the cell; TSV cannot hold leading BOM cleanly.
 	if has_utf8_bom(res_bytes) {
 		if sp == engine.spec_of_id(.Tsv) {
-			fmt.wprintf(stderr_w, "stury: error: %s: The edited text does not read\n", disp)
+			fmt.wprintf(stderr_w, "stury: error: %s: TSV cannot encode a UTF-8 BOM at the start of the first field\n", disp)
 			return nil, false, EXIT_RUNTIME
 		}
 		// Quote the first CSV header field so a BOM at byte 0 is data, not a file BOM.
@@ -1368,7 +1368,7 @@ edit_one_file :: proc(
 		}
 		edited = joined
 	} else if !e.tabular && fr == .Single && (e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
-		// A15: support multi-doc YAML (`---`) and multi-item CBOR/Msgpack in `edit`.
+		// Support multi-doc YAML (`---`) and multi-item CBOR/Msgpack in `edit`.
 		recs := make([dynamic]Edit_Span, alloc)
 		defer delete(recs)
 		it, ok := rec_loop_open(src, sp, .Concatenated, ro, false, disp, stderr_w, alloc)

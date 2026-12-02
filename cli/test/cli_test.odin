@@ -1834,3 +1834,91 @@ cli_cbor_bytes_to_msgpack_and_text_formats :: proc(t: ^testing.T) {
 	testing.expectf(t, rcsv2.code == 0, "csv eval err: %s", rcsv2.stderr)
 	testing.expect_value(t, rcsv2.stdout, "p,n\n3q2+7w==,4\n")
 }
+
+@(test)
+cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	dummy := write_tmp_file(t, dir, "d.json", transmute([]u8)string(`{"a":1}`)); defer delete(dummy)
+
+	// 1. `--yaml-schema` allowed when `--to` is YAML (even with `--from json`), while `--merge-keys` still requires YAML input.
+	{
+		r := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":"1","b":"true"}`); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "stderr=%q", r.stderr)
+		testing.expect_value(t, r.stdout, "a: '1'\nb: 'true'\n")
+
+		r_num := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":1}`); defer run_out_destroy(&r_num)
+		testing.expect_value(t, r_num.code, 5)
+
+		rm := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe", "--merge-keys"}, `{"a":"1"}`); defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 2)
+	}
+
+	// 2. `--redact` rejected outside `check` / `schema check`, and `-0` / `-r0` rejected as unknown short flags.
+	{
+		r1 := invoke_str({"--redact", "/a", "."}, `{"a":1}`); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 2)
+		testing.expect(t, strings.contains(r1.stderr, "--redact only applies to check"), r1.stderr)
+
+		r2 := invoke_str({"fmt", "--redact", "/a"}, `{"a":1}`); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 2)
+		testing.expect(t, strings.contains(r2.stderr, "--redact only applies to check"), r2.stderr)
+
+		r3 := invoke_str({"-r0", ".a"}, `{"a":"hi"}`); defer run_out_destroy(&r3)
+		testing.expect_value(t, r3.code, 2)
+		testing.expect(t, strings.contains(r3.stderr, "Unknown option -0"), r3.stderr)
+	}
+
+	// 3. Command-specific flags rejected on incompatible commands.
+	bad_combos := [][]string {
+		{"-i", ".", dummy},
+		{"check", "-i", dummy},
+		{"check", "--check", dummy},
+		{"--check", ".", dummy},
+		{"fmt", "--reflow", dummy},
+		{"fmt", "--diff", dummy},
+		{"fmt", "--patch", dummy},
+		{"fmt", "--set", dummy},
+		{"fmt", "--position", dummy},
+		{"fmt", "--key", "id", dummy},
+		{"fmt", "--shape", dummy},
+		{"fmt", "--compat", "backward", dummy},
+		{"fmt", "--ranges", dummy},
+		{"fmt", "--count", "2", dummy},
+		{"fmt", "--seed", "0", dummy},
+		{"fmt", "--invalid", dummy},
+		{"fmt", "--package", "foo", dummy},
+		{"schema", "infer", "--count", "2", dummy},
+		{"schema", "sample", "--package", "foo", dummy},
+		{"schema", "odin", "--seed", "1", dummy},
+	}
+	for bc in bad_combos {
+		r := invoke_str(bc, `{}`); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 2, "expected exit 2 for %v, got %d (stderr=%q)", bc, r.code, r.stderr)
+	}
+
+	// 4. Help parity: `--redact` moved from main `--help` to `check --help` / `schema check --help`; tailored `schema <verb> --help`.
+	{
+		rm := invoke({"--help"}); defer run_out_destroy(&rm)
+		testing.expect_value(t, rm.code, 0)
+		testing.expect(t, !strings.contains(rm.stdout, "--redact"), rm.stdout)
+		testing.expect(t, strings.contains(rm.stdout, "--each") && strings.contains(rm.stdout, "--build-configuration"), rm.stdout)
+
+		rc := invoke({"check", "--help"}); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+		testing.expect(t, strings.contains(rc.stdout, "--redact"), rc.stdout)
+
+		for pair in ([?][2]string{
+			{"infer", "--ranges"},
+			{"sample", "--comments"},
+			{"odin", "--package"},
+			{"gen", "--package"},
+			{"check", "--redact"},
+			{"diff", "--compat"},
+		}) {
+			rs := invoke({"schema", pair[0], "--help"}); defer run_out_destroy(&rs)
+			testing.expectf(t, rs.code == 0, "schema %s --help code=%d stderr=%q", pair[0], rs.code, rs.stderr)
+			testing.expectf(t, strings.contains(rs.stdout, pair[1]), "schema %s --help missing %s: %q", pair[0], pair[1], rs.stdout)
+		}
+	}
+}

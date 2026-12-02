@@ -34,8 +34,8 @@ is_option :: proc "contextless" (a: string) -> bool {
 }
 
 @(private = "file")
-opt_arity :: proc(flag: string, cmd := Command.Run) -> int {
-	if cmd == .Diff && flag == "--schema" {
+opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
+	if (cmd == .Diff || (cmd == .Schema && schema_verb == .Diff)) && flag == "--schema" {
 		return 0
 	}
 	switch flag {
@@ -52,9 +52,9 @@ opt_arity :: proc(flag: string, cmd := Command.Run) -> int {
 }
 
 @(private = "file")
-split_long_eq :: proc(a: string, cmd := Command.Run) -> (flag, val: string, has_eq: bool) {
+split_long_eq :: proc(a: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> (flag, val: string, has_eq: bool) {
 	if strings.has_prefix(a, "--") {
-		if eq := strings.index_byte(a, '='); eq > 2 && opt_arity(a[:eq], cmd) == 1 {
+		if eq := strings.index_byte(a, '='); eq > 2 && opt_arity(a[:eq], cmd, schema_verb) == 1 {
 			return a[:eq], a[eq + 1:], true
 		}
 	}
@@ -161,8 +161,8 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 			}
 			continue
 		}
-		flag, val, has_eq := split_long_eq(a, o.command)
-		arity := opt_arity(flag, o.command)
+		flag, val, has_eq := split_long_eq(a, o.command, o.schema_verb)
+		arity := opt_arity(flag, o.command, o.schema_verb)
 		if !has_eq && arity >= 1 {
 			if i + arity >= len(args) {
 				return o, fmt.aprintf("%s takes %d parameter%s", flag, arity, "" if arity == 1 else "s", allocator = allocator)
@@ -235,7 +235,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "schema":              o.schema_file, o.schema_flag_set = val, true
 	case "schema-ref":          o.schema_ref, o.schema_flag_set = val, true
 	case "format-assert":       o.format_assert = true
-	case "package":             o.schema_package = val
+	case "package":             o.schema_package, o.schema_package_set = val, true
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true
 	case "comments":            o.comments = true
@@ -344,7 +344,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "seed":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok { return strings.clone("--seed takes a non-negative integer", a) }
-		o.seed = n
+		o.seed, o.seed_set = n, true
 	case "report":
 		idx, ok := choice_idx(val, {"lines", "basic", "problem"})
 		if !ok { return fmt.aprintf("invalid --report %s", val, allocator = a) }
@@ -455,7 +455,6 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'V': o.show_version = true
 		case 'r': o.raw = true
 		case 'j': o.raw, o.join = true, true
-		case '0': o.raw, o.join, o.raw0 = true, true, true
 		case 'c': o.compact = true
 		case 'S': o.sort_keys = true
 		case 'a': o.ascii = true

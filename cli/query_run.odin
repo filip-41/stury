@@ -173,7 +173,10 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			if m.halt_msg != "" && stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, m.halt_msg) }
 			return m.halt_code
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported, .No_Memory:
-			if m.err_msg != "" && stderr_w.procedure != nil { fmt.wprintf(stderr_w, "jq: error: %s\n", m.err_msg) }
+			if m.err_msg != "" && stderr_w.procedure != nil {
+				prefix := "stury" if (sh.is_jp || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
+				fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
+			}
 			return EXIT_RUNTIME
 		}
 	}
