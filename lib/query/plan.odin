@@ -83,8 +83,9 @@ Projection_Field :: struct {
 }
 
 Projection_Template :: struct {
-	shape:  Projection_Shape,
-	fields: []Projection_Field,
+	shape:       Projection_Shape,
+	omit_absent: bool, // omit missing leaves (JSONPath semantics) instead of emitting null (jq semantics)
+	fields:      []Projection_Field,
 }
 
 // Hint 3: a filter that evaluates its predicate on `pred_demand` first and builds the whole value only when selected.

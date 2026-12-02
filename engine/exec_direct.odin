@@ -111,7 +111,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dsv_infer, dups, obj_prefixes, opts); handled {
 				return cres
 			}
-		} else if dec.entry.family == .Dsv && tf == .Lines {
+		} else if dec.entry.family == .Dsv && tf == .Lines && !pr.omit_absent {
 			if cres, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, opts); handled {
 				return cres
 			}
@@ -690,6 +690,10 @@ format_projected_row :: proc(
 			return true, nil
 		}
 		if !has || p != .Found {
+			if pr.omit_absent {
+				row_count^ = 0
+				return false, nil
+			}
 			append(buf, "null\n" if append_nl else "null") or_return
 			row_count^ = 1
 			last_falsy^ = true
@@ -725,9 +729,12 @@ format_projected_row :: proc(
 			base_flags := Dsv_Cell_Flags{.Single_Col} | ({.Infer} if cfg.dsv_infer else {})
 			emitted_here := u64(0)
 			for i in 0 ..< n_fields {
-				field_start := len(buf^)
 				node := nodes_buf[i] if use_cached else answer_node(r, i)
-				flags := base_flags | ({.At_Start} if (at_start && i == 0) else {})
+				if pr.omit_absent && node == tape.NO_NODE {
+					continue
+				}
+				field_start := len(buf^)
+				flags := base_flags | ({.At_Start} if (at_start && emitted_here == 0) else {})
 				if err := append_node_dsv_cell(buf, doc, node, delim, flags, scratch, alloc); err != nil {
 					resize(buf, field_start)
 					row_count^ = emitted_here
@@ -745,6 +752,13 @@ format_projected_row :: proc(
 			}
 			row_count^ = emitted_here
 			return false, nil
+		}
+		if pr.shape == .Single && pr.omit_absent {
+			node := nodes_buf[0] if use_cached else answer_node(r, 0)
+			if node == tape.NO_NODE {
+				row_count^ = 0
+				return false, nil
+			}
 		}
 		base_flags := ({.Infer} if cfg.dsv_infer else Dsv_Cell_Flags{}) | ({.Single_Col} if n_fields <= 1 else {})
 		for i in 0 ..< n_fields {
@@ -767,6 +781,10 @@ format_projected_row :: proc(
 	switch pr.shape {
 	case .Single:
 		node := nodes_buf[0] if use_cached else answer_node(r, 0)
+		if pr.omit_absent && node == tape.NO_NODE {
+			row_count^ = 0
+			return false, nil
+		}
 		if is_raw {
 			append_node_raw(buf, doc, node, scratch, alloc, dups) or_return
 		} else {
@@ -778,8 +796,12 @@ format_projected_row :: proc(
 		row_count^ = 1
 		last_falsy^ = node_is_falsy(doc, node)
 	case .Stream:
+		emitted_here := u64(0)
 		for i in 0 ..< n_fields {
 			node := nodes_buf[i] if use_cached else answer_node(r, i)
+			if pr.omit_absent && node == tape.NO_NODE {
+				continue
+			}
 			if is_raw {
 				append_node_raw(buf, doc, node, scratch, alloc, dups) or_return
 			} else {
@@ -788,9 +810,10 @@ format_projected_row :: proc(
 			if append_nl {
 				append(buf, '\n') or_return
 			}
+			emitted_here += 1
 			last_falsy^ = node_is_falsy(doc, node)
 		}
-		row_count^ = u64(n_fields)
+		row_count^ = emitted_here
 	case .Array, .Object:
 		is_obj := pr.shape == .Object
 		if is_obj && len(cfg.obj_prefixes) == n_fields {
@@ -845,8 +868,11 @@ emit_projected_doc :: proc(
 		delim := u8('\t') if mode == .Tsv else u8(',')
 		base_flags := Dsv_Cell_Flags{.Single_Col} | ({.Infer} if st.cfg.dsv_infer else {})
 		for i in 0 ..< n_fields {
-			clear(buf)
 			node := answer_node(r, i)
+			if pr.omit_absent && node == tape.NO_NODE {
+				continue
+			}
+			clear(buf)
 			if is_dsv {
 				flags := base_flags | ({.At_Start} if (st.emitted^ == 0 && !st.header_emitted^) else {})
 				append_node_dsv_cell(buf, doc, node, delim, flags, st.scratch, st.cfg.alloc) or_return
@@ -877,6 +903,9 @@ emit_projected_doc :: proc(
 	wrong, rerr := format_projected_row(&st.cfg, doc, at_start, buf, st.scratch, &row_cnt, &row_falsy)
 	if wrong || rerr != nil {
 		return false, wrong, rerr
+	}
+	if row_cnt == 0 {
+		return true, false, nil
 	}
 	if mode == .Csv || mode == .Tsv {
 		hok, herr := emit_direct_header(st.need_header, st.header_emitted, st.hdr_buf, pr, mode, st.cfg.append_nl, st.emit, st.emitted)

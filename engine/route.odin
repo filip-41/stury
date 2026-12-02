@@ -214,8 +214,8 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 	// 5. Evaluate hints from `query.Plan` when available and whole builds are not forced.
 	if plan != nil && !opts.force_whole && !dups_build {
-		// Hint 2: Direct leaf/column projection with zero evaluator overhead.
-		if can_use_projection_direct(plan, entry, opts) {
+	// Hint 2: Direct leaf/column projection with zero evaluator overhead.
+	if can_use_projection_direct(plan, entry, opts) && !(entry.family == .Xml && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
 			d.parallel = (framing == .Lines || framing == .Seq) &&
@@ -304,7 +304,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 
 	// 8. Single-document Scan vs Whole.
-	if !entry.supports_scan {
+	if !entry.supports_scan || (entry.family == .Xml && xml_demand_has_clark(main)) {
 		d.kind = .Whole
 		d.demand_mode = .Whole
 		d.primary_why = .Format_No_Scan
@@ -351,6 +351,19 @@ can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Forma
 		}
 	}
 	return true
+}
+
+// Reports whether any XML demand path uses Clark notation (`{uri}local`), which requires a built document for namespace resolution.
+@(private = "file")
+xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
+	for p in main.paths {
+		for s in p.steps {
+			if name, ok := s.(tape.Name); ok && len(name) > 0 && name[0] == '{' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file")

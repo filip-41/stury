@@ -306,7 +306,7 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 			return cerr
 		}
 		fields[0] = {path = cloned_prefix}
-		plan.hints.projection = {shape = .Single, fields = fields}
+		plan.hints.projection = {shape = .Single, omit_absent = true, fields = fields}
 		return nil
 	}
 	if split_idx == len(segs) - 1 && segs[split_idx].kind == .Child && len(segs[split_idx].selectors) > 1 {
@@ -333,7 +333,7 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 				p[len(prefix)], _ = static_selector_step(sel)
 				fields[k] = {path = p}
 			}
-			plan.hints.projection = {shape = .Stream, fields = fields}
+			plan.hints.projection = {shape = .Stream, omit_absent = true, fields = fields}
 			return nil
 		}
 	}

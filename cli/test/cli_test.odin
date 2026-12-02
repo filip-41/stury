@@ -869,32 +869,37 @@ reaudit_parallel_streaming_and_seq_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_gh.stdout, "a\n1\n")
 
 		// Single-doc `Projection_Direct` fallback (`null.x` triggers `.Wrong_Kind` -> `eval_jq_doc`).
-		r_f1 := invoke_str({"--to", "csv", "{x: .a.x}"}, `{"a":null}`); defer run_out_destroy(&r_f1)
+		// 1-column lone-null rows are refused by DSV (a blank line reads back as no record).
+		r_f1_null := invoke_str({"--to", "csv", "{x: .a.x}"}, `{"a":null}`); defer run_out_destroy(&r_f1_null)
+		testing.expect_value(t, r_f1_null.code, 5)
+		testing.expect_value(t, r_f1_null.stdout, "")
+
+		r_f1 := invoke_str({"--to", "csv", "{x: .a.x, y: .y}"}, `{"a":null,"y":1}`); defer run_out_destroy(&r_f1)
 		testing.expect_value(t, r_f1.code, 0)
-		testing.expect_value(t, r_f1.stdout, "x\n\n")
+		testing.expect_value(t, r_f1.stdout, "x,y\n,1\n")
 
 		r_f_err := invoke_str({"--to", "csv", "{x: .b.c}"}, `{"b":1}`); defer run_out_destroy(&r_f_err)
 		testing.expect_value(t, r_f_err.code, 5)
 		testing.expect(t, !strings.contains(r_f_err.stderr, "tabular output requires serial execution"), r_f_err.stderr)
 
 		// Mixed NDJSON records across direct -> fallback -> direct keep exact row order and single header.
-		r_fmix1 := invoke_str({"--to", "csv", "{x: .a.x}"}, "{\"a\":{\"x\":1}}\n{\"a\":null}\n{\"a\":{\"x\":2}}\n"); defer run_out_destroy(&r_fmix1)
+		r_fmix1 := invoke_str({"--to", "csv", "{x: .a.x, y: .y}"}, "{\"a\":{\"x\":1},\"y\":10}\n{\"a\":null,\"y\":20}\n{\"a\":{\"x\":2},\"y\":30}\n"); defer run_out_destroy(&r_fmix1)
 		testing.expect_value(t, r_fmix1.code, 0)
-		testing.expect_value(t, r_fmix1.stdout, "x\n1\n\n2\n")
+		testing.expect_value(t, r_fmix1.stdout, "x,y\n1,10\n,20\n2,30\n")
 
 		// Mixed NDJSON records starting with fallback -> direct suppress duplicate header cleanly.
-		r_fmix2 := invoke_str({"--to", "csv", "{x: .a.x}"}, "{\"a\":null}\n{\"a\":{\"x\":1}}\n"); defer run_out_destroy(&r_fmix2)
+		r_fmix2 := invoke_str({"--to", "csv", "{x: .a.x, y: .y}"}, "{\"a\":null,\"y\":20}\n{\"a\":{\"x\":1},\"y\":10}\n"); defer run_out_destroy(&r_fmix2)
 		testing.expect_value(t, r_fmix2.code, 0)
-		testing.expect_value(t, r_fmix2.stdout, "x\n\n1\n")
+		testing.expect_value(t, r_fmix2.stdout, "x,y\n,20\n1,10\n")
 
-		// JSONPath `--to csv` `Projection_Direct` fallback on `.Wrong_Kind` (`[1]` / `null`) + `--to tsv` fallback.
+		// JSONPath `--to csv` `Projection_Direct` omits non-matching records (`[1]` / `{"a":null}`) with no scalar header.
 		r_jpfb := invoke_str({"--jsonpath", "--to", "csv", "$.a.x"}, "{\"a\":{\"x\":1}}\n[1]\n{\"a\":null}\n{\"a\":{\"x\":2}}\n"); defer run_out_destroy(&r_jpfb)
 		testing.expect_value(t, r_jpfb.code, 0)
-		testing.expect_value(t, r_jpfb.stdout, "x\n1\n\n2\n")
+		testing.expect_value(t, r_jpfb.stdout, "1\n2\n")
 
-		r_tsv := invoke_str({"--to", "tsv", "{x: .a.x}"}, "{\"a\":null}\n{\"a\":{\"x\":\"hi\"}}\n"); defer run_out_destroy(&r_tsv)
+		r_tsv := invoke_str({"--to", "tsv", "{x: .a.x, y: .y}"}, "{\"a\":null,\"y\":\"a\"}\n{\"a\":{\"x\":\"hi\"},\"y\":\"b\"}\n"); defer run_out_destroy(&r_tsv)
 		testing.expect_value(t, r_tsv.code, 0)
-		testing.expect_value(t, r_tsv.stdout, "x\n\nhi\n")
+		testing.expect_value(t, r_tsv.stdout, "x\ty\n\ta\nhi\tb\n")
 
 		r_jpfb2 := invoke_str({"--jsonpath", "--to", "csv", "--out-no-header", "$.a.x"}, "[1]\n{\"a\":{\"x\":7}}\n"); defer run_out_destroy(&r_jpfb2)
 		testing.expect_value(t, r_jpfb2.code, 0)

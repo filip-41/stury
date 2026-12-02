@@ -445,11 +445,18 @@ exec_query_on_bytes :: proc(
 			final_direct = use_direct2
 		}
 	}
-	// If `Projection_Direct` emitted later record(s) without calling `eval_jq_doc`, clear stale `last_was_err`.
-	if (res.err == .None || res.err == .Stopped) && res.emitted > 0 && final_direct {
+	// If `Projection_Direct` emitted later record(s) without calling `eval_jq_doc`, update exit status and clear stale `last_was_err`.
+	if (res.err == .None || res.err == .Stopped) && final_direct {
 		sync.mutex_lock(&sh.merge_lock)
 		m := &sh.merge
-		if m.has_last_rec && m.last_was_err {
+		if res.emitted > 0 {
+			m.total_emitted += res.emitted
+		}
+		if res.has_last {
+			m.has_last = true
+			m.last_falsy = res.last_falsy
+		}
+		if res.emitted > 0 && m.has_last_rec && m.last_was_err {
 			if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && (m.last_rec_key.rec_idx + 1 < res.records || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(b)) && len(bytes.trim_space(b[m.last_rec_hi:])) > 0))) {
 				m.last_was_err = false
 			}
