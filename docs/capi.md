@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`capi/stury.h` exposes a C99/C11/C++11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, and RFC 9535 JSONPath queries across all 19 registered format specs.
+`capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` multi-format engine: validation, document building and inspection, cross-format conversion, lossless overlay editing, JSON Schema (Drafts 4–2020-12, defaulting to 2020-12) streaming validation, jq queries, and RFC 9535 JSONPath queries across all 19 registered format specs.
 
 ## Building `libstury`
 
@@ -19,7 +19,7 @@ odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed 
 
 For static linking, replace `-build-mode:shared` with `-build-mode:static` (`build/libstury.a` / `build/stury.lib`).
 
-Verify the full C99, C11, C++11, Python `ctypes`, and Clang ASan FFI suite end to end:
+Verify the full C99, C11, C\+\+11, Python `ctypes`, and Clang ASan FFI suite end to end:
 
 ```sh
 make test-capi
@@ -166,7 +166,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`
 - **RFC 9535 JSONPath**: `stury_jsonpath_compile`, `stury_jsonpath_free`, `stury_jsonpath_eval`
 
-## C99 / C++11 quickstart
+## C99 / C\+\+11 quickstart
 
 ```c
 #include "capi/stury.h"

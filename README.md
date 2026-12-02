@@ -4,12 +4,12 @@
 
 ![stury editing YAML, selecting from HTML, and diffing two JSON Schemas](docs/demo/intro.gif)
 
-| | |
+| Capability | Included |
 | --- | --- |
 | **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack · `--to table` / `markdown` |
 | **Query & edit** | jq 1.8.2 + RFC 9535 `--jsonpath`, CSS selectors, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
 | **Schema & diff** | JSON Schema Drafts 4–2020-12 (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
-| **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C++11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
+| **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C\+\+11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
 
 ---
 
@@ -46,13 +46,13 @@ odin build . -collection:stury=vendor/stury -o:speed
 Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:jq`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, and `stury:lib/schema/ddl`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
 
 #### C ABI (`libstury`)
-`capi/stury.h` exposes a C99/C11/C++11 ABI with caller-owned arenas and zero global mutable state, usable from C, C++, and Python `ctypes`. Run `make test-capi` to build and verify; see [docs/capi.md](docs/capi.md).
+`capi/stury.h` exposes a C99/C11/C\+\+11 ABI with caller-owned arenas and zero global mutable state, usable from C, C\+\+, and Python `ctypes`. Run `make test-capi` to build and verify; see [docs/capi.md](docs/capi.md).
 
 </details>
 
 ---
 
-## Demos
+## Using stury
 
 `stury` accepts jq filters and options, detects input formats from extensions (or `--from`), and writes any format with `--to`. Input is strict (`NaN`, leading zeros, and invalid UTF-8 fail with line and column). Sample files are in [docs/demo/files](docs/demo/files); full CLI reference in [docs/cli.md](docs/cli.md).
 
@@ -238,7 +238,7 @@ int main(void) {
 | --- | --- |
 | [docs/cli.md](docs/cli.md) | CLI options, subcommands, formats, facts, and differences from jq |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs by task and by format |
-| [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C++11 ABI, arena lifetime, and Python `ctypes` |
+| [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI, arena lifetime, and Python `ctypes` |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full benchmark figures, methodology, peer versions, and trade-offs |
 | [docs/internals/README.md](docs/internals/README.md) | Tape architecture, SIMD kernels, writers, overlays, query VM, and schema engine |
 | [docs/releasing.md](docs/releasing.md) | Release process, packaging, and binary distribution |
@@ -261,16 +261,6 @@ make test-gates             # bounded-RSS, 100k-deep, and oracle invariant gates
 make gate                   # full merge gate
 make bench-ab               # A/B affected probes across HEAD vs worktree
 ```
-
-## Roadmap
-
-stury is pre-1.0; flags, output, and library APIs can still change between minor releases. Planned:
-
-- Directory tree walking, globs, `.gitignore` filtering, and parallel multi-file processing
-- Streaming / incomplete input (e.g. partial JSON from LLMs) and transparent gzip/zstd decompression
-- Additional formats: Apache Arrow, Parquet, INI, dotenv, and Java `.properties`
-- Additional `schema gen` targets (TypeScript, Go, Rust, Python) and SchemaStore resolution
-- Language bindings over `libstury` (Python `pystury`, Node, Go, Rust) and SARIF / GitHub Actions output
 
 ## License
 

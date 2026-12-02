@@ -450,6 +450,6 @@ if merr == nil {
 ## See also
 
 - [CLI reference](cli.md) — `stury` command-line reference
-- [C API](capi.md) — `libstury` C99/C++11/Python embedding guide
+- [C API](capi.md) — `libstury` C99/C\+\+11/Python embedding guide
 - [Benchmarks](benchmarks.md) — throughput and memory measurements
 - Internal architecture notes: [tape and build](internals/tape-and-build.md), [typed I/O](internals/typed.md), [output](internals/output.md), [engine](internals/engine.md), [schema](internals/schema.md)

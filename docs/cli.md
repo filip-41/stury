@@ -323,7 +323,7 @@ Four modes:
 ## See also
 
 - [Library guide](guide.md) — using stury from Odin
-- [C API](capi.md) — embedding `libstury` from C, C++, and Python
+- [C API](capi.md) — embedding `libstury` from C, C\+\+, and Python
 - [Benchmarks](benchmarks.md) — performance measurements
 - [CLI internals](internals/cli.md) — internal architecture of the `cli` package
 - Man page: `man ./docs/stury.1`
