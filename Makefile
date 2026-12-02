@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test test-one test-wasm test-asan test-tsan test-deep gate bench-ab build-cli build-cli-minimal test-capi test-gates clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab build-cli build-cli-minimal test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -32,15 +32,17 @@ help:
 	@echo "make gate [GATE=quick|merge|full] full merge gate (default: merge)"
 	@echo "make bench-ab [PROBE=<p>...]      A/B probes (default: those the change reaches) across A (default HEAD)"
 	@echo "                                  and B (default worktree), or every commit of RANGE=BASE..HEAD; TARGET=host,x86"
-	@echo "make build-cli                    build optimized CLI binary at build/stury (-o:speed)"
+	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
 	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
+	@echo "make test-packages                run unit tests for release wheel and Homebrew formula packaging"
+	@echo "make release-check                verify STURY_VERSION ($(STURY_VERSION)) matches code, headers, docs, and CHANGELOG"
 	@echo "make clean                        remove build/cache/ (keeps build/bench/ and stamps)"
 	@echo "make clean-stamps                 remove build/cache/ and clear pass stamps"
 	@echo "make clean-all                    remove all of build/ (including build/bench/) and stamps"
 	@echo ""
-	@echo "Common knobs: ODIN=<path> J=<slots> FORCE=1 LIST=1 TEST_ARGS=<flags> BENCH_ARGS=<flags>"
+	@echo "Common knobs: ODIN=<path> J=<slots> FORCE=1 LIST=1 STURY_VERSION=<ver> OPT=<flag> TARGET_FLAGS=<flags>"
 
 check:
 	@$(RUNNER) check $(RUNNER_FLAGS) $(P)
@@ -87,6 +89,10 @@ TARGET ?= host
 bench-ab:
 	@$(BENCH) ab $(if $(PROBE),$(PROBE),--affected) $(if $(RANGE),--range $(RANGE),--a $(A) --b $(B)) --target $(TARGET) $(BENCH_ARGS)
 
+STURY_VERSION ?= 0.3.0
+OPT ?= -o:speed
+TARGET_FLAGS ?=
+
 ODIN_BIN := $(if $(ODIN),$(ODIN),odin)
 UNAME_S := $(shell uname -s)
 
@@ -100,20 +106,43 @@ endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury -o:speed -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION="\"$(STURY_VERSION)\"" -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 	@strip -x build/stury
 endif
 
 build-cli-minimal:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION="\"$(STURY_VERSION)\"" -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 
 test-capi:
 	@python3 tools/test_capi.py
 
 test-gates:
 	@$(RUNNER) test $(RUNNER_FLAGS) tools/gates/test --target host --no-layers --no-deep
+
+test-packages:
+	@python3 -m unittest discover -s tools -p 'test_packages.py'
+
+release-check:
+	@python3 -c 'import pathlib, re, sys; \
+ver = sys.argv[1]; \
+parts = ver.split("."); \
+assert len(parts) == 3 and all(p.isdigit() for p in parts), f"bad STURY_VERSION: {ver!r}"; \
+maj, minor, pat = parts; \
+errs = []; \
+check = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: expected {desc}") if not re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
+check("cli/args.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
+check("capi/capi.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
+check("capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSION_MAJOR {maj}"); \
+check("capi/stury.h", rf"#define\s+STURY_VERSION_MINOR\s+{minor}\b", f"STURY_VERSION_MINOR {minor}"); \
+check("capi/stury.h", rf"#define\s+STURY_VERSION_PATCH\s+{pat}\b", f"STURY_VERSION_PATCH {pat}"); \
+check("capi/stury.h", rf"#define\s+STURY_VERSION_STRING\s+\"{re.escape(ver)}\"", f"STURY_VERSION_STRING {ver}"); \
+[check(f"{d}/pyproject.toml", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"version = {ver}") for d in ("test", "bench", "tools")]; \
+[check(f"{d}/uv.lock", rf"^version\s*=\s*\"{re.escape(ver)}\"", f"locked version = {ver}") for d in ("test", "bench", "tools")]; \
+check("docs/stury.1", rf"^\.TH\s+STURY\s+1\s+.*\"stury[\s-]{re.escape(ver)}\"", f"manpage version stury {ver}"); \
+check("CHANGELOG.md", rf"^##\s+{re.escape(ver)}\b", f"## {ver} section"); \
+sys.exit("release-check FAILED:\n  " + "\n  ".join(errs)) if errs else print(f"release-check: all version references match {ver}")' "$(STURY_VERSION)"
 
 clean:
 	@$(RUNNER) clean

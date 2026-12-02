@@ -13,6 +13,9 @@ import ops_write "stury:lib/ops/write"
 // Zero global mutable state, caller-arena-owned outputs and diagnostics, NULL/length-checked at every entry point,
 // and never panics across FFI boundaries.
 
+VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
+STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') else VERSION_DEFINE
+
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -263,6 +266,15 @@ err_from_edit :: proc(a: ^Arena, e: edit.Error) -> Err {
 		return err_static(.No_Memory, "out of memory")
 	}
 	return err_static(.Edit_Refused, "edit refused")
+}
+
+// =========================================================================
+// Version
+// =========================================================================
+
+@(export)
+stury_version :: proc "c" () -> cstring {
+	return STURY_VERSION
 }
 
 // =========================================================================

@@ -38,6 +38,12 @@
 extern "C" {
 #endif
 
+/* Library version. */
+#define STURY_VERSION_MAJOR  0
+#define STURY_VERSION_MINOR  3
+#define STURY_VERSION_PATCH  0
+#define STURY_VERSION_STRING "0.3.0"
+
 /* Sentinel values matching stury's tape constants. */
 #define STURY_NO_BYTE UINT64_MAX
 #define STURY_ROOT    ((uint32_t)0)
@@ -162,6 +168,13 @@ typedef bool (*stury_jsonpath_emit_fn)(
     const char    *norm_path,
     size_t         norm_path_len
 );
+
+/* -------------------------------------------------------------------------
+ * Version
+ * ------------------------------------------------------------------------- */
+
+/* Returns the NUL-terminated library version string (e.g. "0.3.0"). */
+const char *stury_version(void);
 
 /* -------------------------------------------------------------------------
  * Arena lifecycle

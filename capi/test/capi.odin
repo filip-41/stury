@@ -21,6 +21,10 @@ c_slice :: #force_inline proc "contextless" (s: string) -> ([^]u8, c.size_t) {
 capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
+	// Library version.
+	testing.expect_value(t, capi.STURY_VERSION, "0.3.0")
+	testing.expect_value(t, string(capi.stury_version()), "0.3.0")
+
 	a := capi.stury_arena_new()
 	testing.expect(t, a != nil)
 	capi.stury_arena_reset(a)

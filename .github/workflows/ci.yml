@@ -7,7 +7,6 @@ on:
       - "docs/**"
       - "**/*.md"
       - "lab/**"
-      - "next/**"
       - "examples/**"
       - "LICENSE"
       - "THIRD_PARTY_NOTICES"
@@ -16,10 +15,10 @@ on:
       - "docs/**"
       - "**/*.md"
       - "lab/**"
-      - "next/**"
       - "examples/**"
       - "LICENSE"
       - "THIRD_PARTY_NOTICES"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -38,12 +37,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: ./.github/actions/setup-odin
         with:
           need-llvm-tools: "true"
       - run: PYTHONPATH=test python3 -m runner.cli lint --force
       - run: PYTHONPATH=tools python3 -m generators.cli gen --check
       - run: PYTHONPATH=test python3 -m unittest discover -s test/tests
+      - run: python3 -m unittest discover -s tools -p 'test_packages.py'
 
   test:
     timeout-minutes: 45
@@ -70,3 +73,57 @@ jobs:
           else
             PYTHONPATH=test "$PY" -m runner.cli test --target host --no-layers --force --shard ${{ matrix.shard }}
           fi
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-llvm-tools: "true"
+      - run: PYTHONPATH=test python3 -m runner.cli test --target wasm --no-layers --force
+
+  cli-and-capi:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: ${{ matrix.os != 'windows-2025' && 'true' || 'false' }}
+      - name: Build CLI and run smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mkdir -p build
+            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -out:build/stury-minimal.exe
+            bin="./build/stury-minimal.exe"
+          else
+            make build-cli-minimal
+            bin="./build/stury-minimal"
+          fi
+          ver=$("$bin" --version | tr -d '\r')
+          echo "built $ver"
+          case "$ver" in
+            stury-*) ;;
+            *) echo "unexpected --version output: $ver"; exit 1 ;;
+          esac
+          [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
+          [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
+      - name: Run C API smoke tests
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 tools/test_capi.py
+      - name: Run invariant gate tests
+        if: runner.os != 'Windows'
+        shell: bash
+        run: PYTHONPATH=test python3 -m runner.cli test tools/gates/test --target host --no-layers --no-deep --force

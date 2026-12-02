@@ -68,6 +68,13 @@ static bool bytes_contains(const uint8_t *buf, size_t len, const char *needle) {
  * 1. ABI layout and sentinel invariants
  * ------------------------------------------------------------------------- */
 static void test_abi_layout(void) {
+    CHECK_EQ_U64(STURY_VERSION_MAJOR, 0);
+    CHECK_EQ_U64(STURY_VERSION_MINOR, 3);
+    CHECK_EQ_U64(STURY_VERSION_PATCH, 0);
+    CHECK(strcmp(STURY_VERSION_STRING, "0.3.0") == 0);
+    CHECK(stury_version() != NULL);
+    CHECK(strcmp(stury_version(), STURY_VERSION_STRING) == 0);
+
     CHECK_EQ_U64(sizeof(stury_err_t), 24);
     CHECK_EQ_U64(offsetof(stury_err_t, code), 0);
     CHECK_EQ_U64(offsetof(stury_err_t, at), 8);

@@ -1,0 +1,207 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The tagged commit's full CI run on main, which the release takes in place of running the gate again. Tag after
+  # main's run has passed, or the gate runs here.
+  passed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      ci: ${{ steps.find.outputs.ci }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq '.workflow_runs[].id')
+          ci=none
+          for id in $runs; do
+            # A docs-only run skipped the suites, so it does not count.
+            short=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion != "success")] | length')
+            if [ "$short" = 0 ]; then ci=$id; break; fi
+          done
+          echo "ci=$ci" | tee -a "$GITHUB_OUTPUT"
+
+  gate:
+    needs: passed
+    if: needs.passed.outputs.ci == 'none'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [passed, gate]
+    if: >-
+      !cancelled() && needs.passed.result == 'success' &&
+      (needs.gate.result == 'success' || (needs.gate.result == 'skipped' && needs.passed.outputs.ci != 'none'))
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Ubuntu 22.04 sets the Linux binaries' glibc floor at 2.35.
+          - os: ubuntu-22.04
+            name: linux-amd64
+          - os: ubuntu-22.04-arm
+            name: linux-arm64
+          - os: macos-15
+            name: darwin-arm64
+          - os: macos-15
+            name: darwin-amd64
+            target_flags: -target:darwin_amd64
+          - os: windows-2025
+            name: windows-amd64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ github.ref_name }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+      - name: Build
+        env:
+          TARGET_FLAGS: ${{ matrix.target_flags }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            mkdir -p build
+            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -define:STURY_VERSION="\"${VERSION#v}\"" -out:build/stury.exe
+          else
+            make build-cli STURY_VERSION="${VERSION#v}" TARGET_FLAGS="$TARGET_FLAGS"
+          fi
+      - name: Smoke the release binary
+        run: |
+          set -euo pipefail
+          run_bin() {
+            if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
+              arch -x86_64 "./build/stury" "$@"
+            else
+              "./build/stury$EXE" "$@"
+            fi
+          }
+          if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
+            file build/stury | grep x86_64 > /dev/null
+          fi
+
+          # Version
+          [ "$(run_bin --version | tr -d '\r')" = "stury-${VERSION#v}" ]
+
+          # JSON + jq
+          [ "$(printf '{"a":1,"b":[2,3]}' | run_bin '.b | add' | tr -d '\r')" = "5" ]
+
+          # RFC 9535 JSONPath
+          [ "$(printf '{"items":[{"v":7},{"v":9}]}' | run_bin --jsonpath '$.items[*].v' | tr -d '\r' | paste -sd, -)" = "7,9" ]
+
+          # YAML -> JSON
+          [ "$(printf 'name: ada\nage: 36\n' | run_bin --from yaml -c '.' | tr -d '\r')" = '{"name":"ada","age":36}' ]
+
+          # TOML -> JSON
+          [ "$(printf 'a = 10\nb = "hi"\n' | run_bin --from toml -c '.' | tr -d '\r')" = '{"a":10,"b":"hi"}' ]
+
+          # CSV -> JSON
+          csv_out=$(printf 'k,v\na,1\nb,2\n' | run_bin --from csv -c '.' | tr -d '\r')
+          printf '%s' "$csv_out" | grep -q '"a"'
+          printf '%s' "$csv_out" | grep -q '"b"'
+
+          # CBOR round-trip
+          cbor_rt=$(printf '{"k":42}' | run_bin --to cbor '.' | run_bin --from cbor -c '.' | tr -d '\r')
+          [ "$cbor_rt" = '{"k":42}' ]
+
+          # MessagePack round-trip
+          mp_rt=$(printf '{"k":42}' | run_bin --to msgpack '.' | run_bin --from msgpack -c '.' | tr -d '\r')
+          [ "$mp_rt" = '{"k":42}' ]
+
+          # Lossless edit preserving comment
+          edited=$(printf '// keep\n{"a":1}\n' | run_bin edit --from jsonc '.a = 2' | tr -d '\r')
+          printf '%s\n' "$edited" | grep -q '// keep'
+          printf '%s\n' "$edited" | grep -q '"a":2'
+
+          # Syntax check + schema check
+          printf '{"a":1}\n' | run_bin check --from json
+          ! printf '{"a":}\n' | run_bin check --from json 2>/dev/null
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          printf '{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}\n' > "$tmp_dir/schema.json"
+          printf '{"a":1}\n' | run_bin check --from json --schema "$tmp_dir/schema.json"
+          ! printf '{"a":"bad"}\n' | run_bin check --from json --schema "$tmp_dir/schema.json" 2>/dev/null
+      - name: Package
+        run: |
+          set -euo pipefail
+          d="stury-${VERSION#v}-${{ matrix.name }}"
+          mkdir -p "$d/capi"
+          cp "build/stury$EXE" LICENSE THIRD_PARTY_NOTICES README.md CHANGELOG.md "$d/"
+          cp -R docs "$d/"
+          cp capi/stury.h "$d/capi/"
+          # Links to repository files the archive does not carry point at the tag on GitHub.
+          # Windows' python3 is a stub that opens the Store.
+          py=python3
+          [ "$RUNNER_OS" != Windows ] || py=python
+          $py - "$d" "https://github.com/${{ github.repository }}/blob/$VERSION" <<'PY'
+          import os, re, sys
+          root, base = sys.argv[1], sys.argv[2]
+          for dirpath, _, names in os.walk(root):
+              for name in names:
+                  if not name.endswith(".md"):
+                      continue
+                  path = os.path.join(dirpath, name)
+                  rel_dir = os.path.relpath(dirpath, root)
+                  def fix(m):
+                      target, anchor = m.group(1), m.group(2) or ""
+                      if os.path.exists(os.path.join(dirpath, target)):
+                          return m.group(0)
+                      norm = os.path.normpath(os.path.join(rel_dir, target)).replace(os.sep, "/")
+                      return f"]({base}/{norm}{anchor})"
+                  text = open(path, encoding="utf-8").read()
+                  text = re.sub(r"\]\((?!https?:|#|mailto:)([^)#\s]+)(#[^)\s]*)?\)", fix, text)
+                  open(path, "w", encoding="utf-8").write(text)
+          PY
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$d.zip"
+            7z a -tzip "$archive" "$d" > /dev/null
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            archive="$d.tar.gz"
+            tar -czf "$archive" "$d"
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            stury-*.tar.gz*
+            stury-*.zip*
+
+  release:
+    needs: build
+    # A skipped gate skips every job after it unless the job says otherwise.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Notes from the CHANGELOG
+        run: |
+          # The section under `## <version>`, up to the next `## ` heading; a tag without one is refused.
+          awk -v v="${VERSION#v}" '$1 == "##" { if (found) exit; found = ($2 == v) } found && !/^## /' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "CHANGELOG.md has no '## ${VERSION#v}' section"; exit 1; }
+      - name: Draft release
+        run: gh release create "$VERSION" dist/* --draft --title "stury ${VERSION#v}" --notes-file notes.md

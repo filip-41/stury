@@ -113,6 +113,10 @@ def bind_lib(path: str) -> ctypes.CDLL:
     cp = ctypes.c_char_p
     bp = ctypes.POINTER(SturyBudget)
 
+    # Version
+    lib.stury_version.argtypes = []
+    lib.stury_version.restype = cp
+
     # Arena lifecycle
     lib.stury_arena_new.argtypes = []
     lib.stury_arena_new.restype = vp
@@ -209,6 +213,8 @@ def run_smoke(lib_path: str) -> None:
     assert ctypes.sizeof(SturyBudget) == 32
 
     lib = bind_lib(lib_path)
+
+    assert lib.stury_version() == b"0.3.0", f"unexpected stury_version: {lib.stury_version()!r}"
 
     arena = lib.stury_arena_new()
     assert arena, "stury_arena_new returned NULL"
