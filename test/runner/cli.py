@@ -482,7 +482,7 @@ def _x86_tier_test_jobs(
 def _deep_stack_jobs(odin: str, cid: str, test_pkgs: tuple[str, ...]) -> list[Job]:
     jobs: list[Job] = []
     for pkg in test_pkgs:
-        names = discover_deep_tests(pkg)
+        names = discover_deep_tests(pkg, arch=HOST_ARCH, os_name=HOST_OS)
         if not names:
             continue
         for opt in ("none", "speed"):

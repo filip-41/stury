@@ -197,9 +197,10 @@ same_documents :: proc(a, b: tape.Document) -> bool {
 	same :: proc(x, y: []$T) -> bool {
 		return mem.compare(slice.to_bytes(x), slice.to_bytes(y)) == 0
 	}
-	// A read of a text in pieces may hold the bytes it keeps, whose text a whole read borrows.
-	held := tape.Doc_Flags{.Held, .Owns_Src}
-	if !same(a.nodes, b.nodes) || !same(a.facts, b.facts) || !same(a.counts, b.counts) || a.flags - held != b.flags - held {
+	// A read of a text in pieces may hold the bytes it keeps, whose text a whole read borrows;
+	// `.Mapped_Nodes` is a backing-storage flag (`nodes_reserve` vs heap) and not a document difference.
+	backing := tape.Doc_Flags{.Held, .Owns_Src, .Mapped_Nodes}
+	if !same(a.nodes, b.nodes) || !same(a.facts, b.facts) || !same(a.counts, b.counts) || a.flags - backing != b.flags - backing {
 		return false
 	}
 	if a.root_close != b.root_close || a.present != b.present {
@@ -247,7 +248,7 @@ same_documents :: proc(a, b: tape.Document) -> bool {
 // Whether two builds of one text gave the same document over the same bytes.
 @(private = "file")
 same_build :: proc(a, b: tape.Document) -> bool {
-	return same_documents(a, b) && a.flags == b.flags && a.partial == nil && b.partial == nil && raw_data(a.src) == raw_data(b.src)
+	return same_documents(a, b) && a.flags - {.Mapped_Nodes} == b.flags - {.Mapped_Nodes} && a.partial == nil && b.partial == nil && raw_data(a.src) == raw_data(b.src)
 }
 
 // Returns a copy of `src` with one random mutation: a byte replaced from `alphabet` (or random byte when empty),

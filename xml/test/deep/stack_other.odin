@@ -5,7 +5,12 @@
 #+build !netbsd
 package xml_deep
 
+import "core:testing"
 import "stury:testkit"
 
-// Reference testkit so the runner's -define:TEST_TIMEOUT_SECONDS is used on non-POSIX targets.
-_ :: testkit.deadline
+// Deep-stack tests require POSIX pthread stack sizing; keep a placeholder test so
+// `odin test` and `-define:TEST_TIMEOUT_SECONDS` succeed on non-POSIX targets.
+@(test)
+deep_stack_requires_posix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+}

@@ -124,10 +124,18 @@ def discover_packages(root: Path = REPO_ROOT) -> RepoPackages:
     return RepoPackages(lib=lib_pkgs, test=test_pkgs, probes=probe_pkgs, has_cli=has_cli, all_pkgs=all_sorted)
 
 
-def discover_deep_tests(pkg: str, root: Path = REPO_ROOT) -> str | None:
+def discover_deep_tests(
+    pkg: str,
+    root: Path = REPO_ROOT,
+    *,
+    arch: str | None = None,
+    os_name: str | None = None,
+) -> str | None:
     """Finds `@(test)` procs containing `_in_one_mib` in `pkg`, returning a comma-joined `ODIN_TEST_NAMES` list."""
     found: list[str] = []
     for path in sorted((root / pkg).glob("*.odin")):
+        if arch is not None and not builds_for(_read_text(path), arch, os_name):
+            continue
         stripped = _stripped_text(path)
         pm = PKG_DECL_RE.search(stripped)
         if not pm:

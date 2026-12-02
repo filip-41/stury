@@ -31,8 +31,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, shard: 1/2 }
           - { os: ubuntu-24.04, shard: 2/2 }
-          - { os: macos-15, shard: 1/2 }
-          - { os: macos-15, shard: 2/2 }
+          - { os: macos-15, shard: 1/1 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -45,6 +44,10 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -55,7 +58,7 @@ jobs:
       # On pull requests, HEAD^1 is the base commit of the merge commit; on workflow_dispatch, test all threaded packages.
       - run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --changed-since HEAD^1 --force
+            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --changed-since HEAD^1 --force --shard ${{ matrix.shard }}
           else
-            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --force
+            PYTHONPATH=test python3 -m runner.cli test -j 2 --tsan --needs-threads --force --shard ${{ matrix.shard }}
           fi
