@@ -1,6 +1,14 @@
 name: sanitizers
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.odin"
+      - "!bench/**"
+      - "test/**"
+      - ".github/workflows/sanitizers.yml"
+      - ".github/actions/setup-odin/**"
   pull_request:
     paths:
       - "**/*.odin"
@@ -31,7 +39,6 @@ jobs:
         include:
           - { os: ubuntu-24.04, shard: 1/2 }
           - { os: ubuntu-24.04, shard: 2/2 }
-          - { os: macos-15, shard: 1/1 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -39,6 +46,18 @@ jobs:
         with:
           need-sanitizers: "true"
       - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --asan --force --shard ${{ matrix.shard }}
+
+  # macOS ASan runs on main pushes, nightly schedule, and manual dispatch to avoid starving GitHub's macOS runner pool on PRs.
+  asan-macos:
+    if: github.event_name != 'pull_request'
+    timeout-minutes: 60
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - run: PYTHONPATH=test python3 -m runner.cli test -j 2 --asan --force
 
   tsan:
     if: github.event_name != 'schedule'

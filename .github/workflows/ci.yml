@@ -67,15 +67,17 @@ jobs:
       matrix:
         # `shard` is K/N for `--shard`: raise N (and add the K entries) where a leg's jobs grow.
         include:
-          - { os: ubuntu-24.04, shard: 1/2 }
-          - { os: ubuntu-24.04, shard: 2/2 }
-          - { os: ubuntu-24.04-arm, shard: 1/1 }
-          - { os: macos-15, shard: 1/1 }
-          - { os: windows-2025, shard: 1/1 }
+          - { os: ubuntu-24.04, shard: 1/2, cli_capi: true }
+          - { os: ubuntu-24.04, shard: 2/2, cli_capi: false }
+          - { os: ubuntu-24.04-arm, shard: 1/1, cli_capi: false }
+          - { os: macos-15, shard: 1/1, cli_capi: true }
+          - { os: windows-2025, shard: 1/1, cli_capi: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: ${{ matrix.cli_capi && matrix.os != 'windows-2025' && 'true' || 'false' }}
       - name: Run tests
         shell: bash
         run: |
@@ -94,20 +96,8 @@ jobs:
               PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
             fi
           fi
-
-  cli-and-capi:
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup-odin
-        with:
-          need-sanitizers: ${{ matrix.os != 'windows-2025' && 'true' || 'false' }}
       - name: Build CLI and run smoke check
+        if: matrix.cli_capi
         shell: bash
         run: |
           set -euo pipefail
@@ -132,6 +122,6 @@ jobs:
           [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
       - name: Run C API smoke tests
-        if: runner.os != 'Windows'
+        if: matrix.cli_capi && runner.os != 'Windows'
         shell: bash
         run: python3 tools/test_capi.py
