@@ -162,6 +162,9 @@ def _build_and_run_odin_test(
             cmd.append("-use-separate-modules")
         if sanitize:
             cmd.extend(["-debug", f"-sanitize:{sanitize}", "-thread-count:4"])
+        if HOST_OS == "windows" and not target:
+            # Match POSIX's 8 MiB thread stack reserve so deep corpus tests do not hit Windows' 1 MiB PE default.
+            cmd.append("-extra-linker-flags:/STACK:8388608")
         ok, err = _run_cmd(cmd, env=env)
         if not ok:
             tmp_path.unlink(missing_ok=True)

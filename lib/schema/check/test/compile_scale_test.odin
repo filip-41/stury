@@ -6,11 +6,13 @@ import "core:time"
 import "stury:lib/schema/check"
 import "stury:test/util"
 
-// The least of three compiles of `s`, which must succeed, in the thread's retired instructions where the machine
-// counts them, as another thread's work does not move those, else in nanoseconds.
-compile_cost :: proc(t: ^testing.T, s: ^Shape, loc := #caller_location) -> (best: u64) {
-	for i in 0 ..< 3 {
-		start, counted := util.thread_instructions()
+// The least of three compiles (or five when falling back to wall clock) of `s`, which must succeed, in the thread's
+// retired instructions where the machine counts them, as another thread's work does not move those, else in nanoseconds.
+compile_cost :: proc(t: ^testing.T, s: ^Shape, loc := #caller_location) -> (best: u64, counted: bool) {
+	_, counted = util.thread_instructions()
+	runs := 3 if counted else 5
+	for i in 0 ..< runs {
+		start, _ := util.thread_instructions()
 		tick := time.tick_now()
 		plan, err := check.compile(&s.b.d)
 		end, _ := util.thread_instructions()
@@ -22,15 +24,18 @@ compile_cost :: proc(t: ^testing.T, s: ^Shape, loc := #caller_location) -> (best
 	return
 }
 
-// Expects a compile of `make(n)` to cost under `GROWTH_LIMIT` times one of `make(n / 4)`, so a compile that grows
-// with the square of its schema fails, and expects the larger plan to give its two verdicts.
+// Expects a compile of `make(n)` to cost under `GROWTH_LIMIT` times one of `make(n / 4)` (or `WALL_GROWTH_LIMIT` when
+// hardware instruction counters are unavailable on virtualized CI hosts), so a compile that grows with the square of
+// its schema (`16x`) fails, and expects the larger plan to give its two verdicts.
 expect_compile_scales :: proc(t: ^testing.T, make: proc(n: int) -> Shape, n: int, loc := #caller_location) {
 	small := make(n / 4)
 	defer shape_destroy(&small)
 	large := make(n)
 	defer shape_destroy(&large)
-	c_small, c_large := compile_cost(t, &small, loc), compile_cost(t, &large, loc)
-	testing.expectf(t, c_large < GROWTH_LIMIT * max(c_small, 1000), "compile cost %d at %d and %d at %d", c_small, n / 4, c_large, n, loc = loc)
+	c_small, counted := compile_cost(t, &small, loc)
+	c_large, _ := compile_cost(t, &large, loc)
+	limit := u64(GROWTH_LIMIT if counted else WALL_GROWTH_LIMIT)
+	testing.expectf(t, c_large < limit * max(c_small, 1000), "compile cost %d at %d and %d at %d", c_small, n / 4, c_large, n, loc = loc)
 	if large.valid == "" { return }
 	plan, err := check.compile(&large.b.d)
 	defer check.plan_destroy(&plan)
@@ -39,7 +44,8 @@ expect_compile_scales :: proc(t: ^testing.T, make: proc(n: int) -> Shape, n: int
 	expect_verdict(t, &plan, large.invalid, false, loc)
 }
 
-GROWTH_LIMIT :: 8
+GROWTH_LIMIT      :: 8
+WALL_GROWTH_LIMIT :: 12
 
 @(test)
 test_compile_many_dependent_required_is_fast :: proc(t: ^testing.T) {

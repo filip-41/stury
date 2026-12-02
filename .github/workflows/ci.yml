@@ -97,7 +97,7 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build
-            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -define:STURY_VERSION="'0.3.0'" -out:build/stury-minimal.exe
+            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'0.3.0'" -out:build/stury-minimal.exe
             bin="./build/stury-minimal.exe"
           else
             make build-cli-minimal
