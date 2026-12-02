@@ -1,0 +1,454 @@
+# Library guide
+
+This guide covers using `stury` as an Odin library. Every format builds into one concrete, non-generic `tape.Document` with zero global mutable state, zero `context.temp_allocator` usage, and explicit allocator control.
+
+## Setup
+
+Clone `stury` into your project and point a `-collection:stury=` flag at its root:
+
+```sh
+git clone https://github.com/filip-41/stury vendor/stury
+odin build . -collection:stury=vendor/stury -o:speed
+```
+
+- **Toolchain:** Odin `master` (LLVM 22).
+- **Targets:** 64-bit little-endian (`amd64` and `arm64` on macOS, Linux, and Windows) plus freestanding `wasm32` (with `+tail-call`). On `amd64`, AVX2 and AVX-512BW kernels are selected at runtime.
+
+You can import either:
+
+- **Per-format packages** (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`): each re-exports the document, path, record, error, and typed types you need, and when passed a constant `Spec`, lets the linker dead-strip every other spec and format.
+- **The unified facade** (`stury:stury`): dynamically dispatches across all registered formats via `stury:engine`, adding format detection, cross-format conversion (`stury.format`), diffing, schema checking, CSS selection, table/Markdown rendering, and jq/JSONPath evaluation.
+
+## Quick start
+
+Using a single format package (`stury:json`):
+
+```odin
+package main
+
+import "core:fmt"
+import "stury:json"
+
+Person :: struct {
+	name: string `json:"name"`,
+	n:    i64    `json:"n"`,
+}
+
+main :: proc() {
+	src := transmute([]u8)string(`{"name":"ada","n":1}`)
+	if err := json.validate(src, .Json); err != nil {
+		buf: [256]u8
+		fmt.eprintln(json.error_message(buf[:], err, src, json.as(.Json)))
+		return
+	}
+
+	person: Person
+	if err := json.unmarshal(src, &person, .Json); err != nil {
+		return
+	}
+	defer delete(person.name)
+
+	out, werr := json.marshal(&person)
+	if werr != nil {
+		return
+	}
+	defer delete(out)
+	fmt.println(string(out)) // {"name":"ada","n":1}
+}
+```
+
+Using the unified facade (`stury:stury`) across formats:
+
+```odin
+package main
+
+import "core:fmt"
+import "stury:json"
+import "stury:stury"
+import "stury:toml"
+
+main :: proc() {
+	toml_src := transmute([]u8)string("[user]\nname = \"ada\"\nid = 7\n")
+	json_out, _, err := stury.format(toml_src, toml.Spec.Toml_1_1, json.Spec.Json)
+	if err != nil {
+		return
+	}
+	defer delete(json_out)
+	fmt.println(string(json_out)) // {"user":{"name":"ada","id":7}}
+}
+```
+
+## Packages
+
+| Package | Role |
+| --- | --- |
+| `stury:stury` | Unified facade over all formats: `validate`, `build`, `find`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `write_table`, `write_markdown`, `jq_run`, `jsonpath_eval` |
+| `stury:json` | JSON (RFC 8259), JSONC, and JSON5 |
+| `stury:dsv` | CSV (RFC 4180), TSV, and plain delimited text |
+| `stury:toml` | TOML 1.0 and TOML 1.1 |
+| `stury:yaml` | YAML 1.2 (`core`, `json`, `failsafe` dialects; optional `<<` merge keys; multi-document streams) |
+| `stury:xml` | XML 1.0 5th Ed. with namespaces, internal DTD subsets, and CSS selectors |
+| `stury:html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
+| `stury:cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
+| `stury:msgpack` | MessagePack and compact shortest-encoding MessagePack |
+| `stury:jq` | jq 1.8.2 compiler, demand analyzer, VM, and relational join helpers |
+| `stury:jsonpath` | RFC 9535 JSONPath compiler, demand analyzer, and evaluator |
+| `stury:engine` | Format registry, path/content detection, demand-driven execution routing, and `--explain` plan serialization |
+| `stury:host` | Adaptive worker thread pool (`host.Pool`) implementing `tape.Runner` |
+| `stury:render` | Aligned plain-text table and GFM Markdown pipe-table renderers |
+| `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
+| `stury:lib/schema/schema` | JSON Schema (Drafts 4–2020-12): compile, infer, sample, compare, Basic reports |
+| `stury:lib/schema/model` | Typed Odin models: validation rules, defaults, carriers, load/dump, redaction, RFC 9457 problems, Odin codegen |
+| `stury:lib/ops/{edit,diff,write,typed,css}` | Low-level overlay editing, structural diff/RFC 6902 patch, streaming token writers, typed read plans, CSS selectors |
+
+### Format specs
+
+Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine.Spec`):
+
+| Package | `Spec` values |
+| --- | --- |
+| `stury:json` | `.Json` (RFC 8259), `.Jsonc`, `.Json5` |
+| `stury:dsv` | `.Csv`, `.Tsv`, `.Plain` |
+| `stury:toml` | `.Toml_1_0`, `.Toml_1_1` |
+| `stury:yaml` | `.Yaml_1_2`, `.Yaml_Merge` |
+| `stury:xml` | `.Xml` |
+| `stury:html` | `.Html`, `.Fragment` |
+| `stury:cbor` | `.Cbor`, `.Preferred`, `.Deterministic`, `.Length_First` |
+| `stury:msgpack` | `.Msgpack`, `.Compact` |
+
+Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options`). Passing options belonging to another format family returns `tape.Bad_Option`.
+
+`stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`).
+
+## Errors
+
+Read operations return `tape.Error`, a union of:
+
+- `tape.Fault` — syntax or grammar failure (`at` byte offset, `kind`, format-specific `code`).
+- `runtime.Allocator_Error` — allocation failure.
+- `tape.Exceeded` — budget limit reached (`depth`, `nodes`, `memory`, `steps`, or `expansion`).
+- `tape.Piece_Gap` — streaming piece window could not advance.
+- `tape.Bad_Option` — invalid or incompatible option name.
+
+Format any `tape.Error` into a human-readable message with `tape.error_message(buf[:], err, src, format_handle)` (re-exported by each format package, e.g. `json.error_message`). Write operations return `write.Error` (`stury.Write_Error`), and overlay edits return `edit.Error` (`stury.Edit_Error`).
+
+## Documents and facts
+
+`build` produces a flat `tape.Document` whose nodes slice directly into `src` (so `src` must outlive the document unless `.Owns_Src` is set). Always free a document with `stury.destroy(&doc)` or `json.destroy(&doc)` (`tape.destroy(&doc)`).
+
+Navigate a document with `tape.Reader`, `root`, `member`, `element`, `children`/`next_child`, `node_text`, and `node_number`:
+
+```odin
+import "stury:json"
+import "stury:lib/core/tape"
+
+doc, err := json.build(src, .Json)
+if err != nil {
+	return
+}
+defer json.destroy(&doc)
+
+r := tape.Reader{doc = &doc}
+if user, p := tape.member(r, tape.ROOT, "user"); p == .Found {
+	if name, np := tape.member(r, user, "name"); np == .Found {
+		buf: [256]u8
+		if text, ok := tape.node_text(&doc, name, buf[:]); ok {
+			// `text` borrows from `src` when unescaped, or from `buf` when decoded.
+			_ = text
+		}
+	}
+}
+```
+
+### Document facts
+
+Metadata that belongs to source syntax — comments (`.Comment`, `.Comment_Inline`, `.Comment_Foot`), YAML/TOML/CBOR/MessagePack tags (`.Tag`, `.Tag_Number`), anchors/aliases (`.Anchor`, `.Alias`), XML/HTML attributes (`.Attribute`), namespaces (`.Namespace`), processing instructions, doctypes, directives, and scalar/container styles (`.Style`) — is stored as `tape.Fact` records attached to document nodes.
+
+The `stury:stury` facade provides uniform fact inspection across any format:
+
+```odin
+import "stury:stury"
+import "stury:xml"
+
+doc, err := stury.build(xml_src, xml.Spec.Xml)
+if err != nil { return }
+defer stury.destroy(&doc)
+
+// Inspect which fact kinds are present in the document.
+present := stury.doc_facts(&doc)
+
+// Read all comments in source order (works on JSONC, JSON5, TOML, YAML, XML, HTML).
+cs, _ := stury.comments(&doc)
+defer delete(cs)
+
+// Select markup elements with CSS selectors and inspect decoded attributes & namespaces.
+if hits, ok := stury.css(&doc, "book.featured"); ok {
+	defer stury.destroy(&hits)
+	for m in hits.matches {
+		attrs, _ := stury.attributes(&doc, m.value)
+		defer stury.destroy(attrs)
+		ns, _ := stury.namespace(&doc, m.value)
+		_ = ns
+	}
+}
+```
+
+For XML documents, `tape.member(r, node, "{urn:ns}local")` also resolves Clark-notation expanded names directly via namespace scopes.
+
+## Paths and scans
+
+When you only need a subset of fields from a large document, avoid building the entire tape:
+
+- **`find`**: extracts the first value reached by a single `[]tape.Step` path (`Name`, `Index`, `All`, `Slice`, `Descend`) with minimal or zero allocation.
+- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions.
+
+```odin
+import "stury:json"
+import "stury:lib/core/tape"
+
+p0 := [?]tape.Step{tape.Name("user"), tape.Name("name")}
+p1 := [?]tape.Step{tape.Name("items"), tape.All{}, tape.Name("id")}
+paths := [?][]tape.Step{p0[:], p1[:]}
+
+dem, derr := tape.demand_of(paths[:])
+if derr != nil { return }
+defer tape.destroy(&dem)
+
+doc, err := json.scan(src, &dem, .Json)
+if err != nil { return }
+defer json.destroy(&doc)
+
+r := tape.Reader{doc = &doc}
+for k := 0; ; k += 1 {
+	node, pres, has := tape.answer(r, 1, k)
+	if !has { break }
+	if pres == .Found {
+		_ = node
+	}
+}
+```
+
+## Lossless edits
+
+`stury:lib/ops/edit` (forwarded through `stury:stury` and every format package's `commit`/`commit_document`) edits a built `Document` through an `Overlay` and splices only modified regions back into the original byte slice — keeping comments, key ordering, number spellings, and untouched formatting intact:
+
+```odin
+import "stury:json"
+import "stury:lib/core/tape"
+import "stury:stury"
+
+doc, err := stury.build(src, json.Spec.Jsonc)
+if err != nil { return }
+defer stury.destroy(&doc)
+
+ov: stury.Overlay
+if stury.edit_init(&ov, &doc) != nil { return }
+defer stury.edit_destroy(&ov)
+
+path := [?]tape.Step{tape.Name("version")}
+if _, e := stury.set_path(&ov, path[:], stury.val_string("0.3.0")); e != nil { return }
+
+res, cerr := stury.commit(&ov)
+if cerr != nil { return }
+defer stury.destroy_commit_result(&res)
+// `res.bytes` holds the updated JSONC bytes with untouched comments preserved.
+```
+
+Use `stury.commit_document(&ov)` when you also want an incrementally spliced `tape.Document` back without re-parsing untouched spans. For low-level container mutations (`remove_path`, `set_fact`, `insert`, etc.), import `stury:lib/ops/edit` directly.
+
+## Typed `unmarshal` and `marshal`
+
+Every format package provides streaming typed `unmarshal` (reading directly into Odin structs, slices, maps, unions, enums, pointers, `bit_set`, `time.Time`, and `typed.Raw` during the walk without building a `Document`) and `marshal` / `marshal_to`:
+
+```odin
+import "stury:json"
+
+Config :: struct {
+	host: string `json:"host"`,
+	port: u16    `json:"port"`,
+	tags: []string `json:"tags,omitempty"`,
+}
+
+cfg: Config
+err := json.unmarshal(src, &cfg, .Json)
+```
+
+- Struct tags check the format's tag key first (`json`, `toml`, `yaml`, `xml`, `csv`/`dsv`, `cbor`, `msgpack`), falling back to `stury:"..."`.
+- When decoding or encoding many values of the same type `T`, precompile a `Plan` once with `plan, err := json.plan_make(Config)` (`defer json.plan_destroy(&plan)`) and pass it in `Unmarshal_Options{plan = &plan}` or as `plan = &plan` to `marshal` / `marshal_to`.
+- Cross-format typed I/O is also available via `stury.unmarshal(src, &cfg, spec)` and `stury.marshal(&cfg, spec)`.
+
+## Records and `host.Pool`
+
+Framed inputs (`.Lines` for NDJSON/DSV, `.Seq` for RFC 7464, `.Concatenated` for multi-doc YAML/CBOR/MessagePack/JSON, `.Elements` and `.Members` for container slicing) iterate in batches with `records_open`, `records_validate`, `records_find`, and `records_scan`:
+
+```odin
+import "stury:host"
+import "stury:json"
+import "stury:lib/core/tape"
+
+pool: host.Pool
+if host.pool_init(&pool) != nil { return }
+defer host.pool_destroy(&pool)
+
+r := json.records_open(ndjson_src, .Lines, .Json, {runner = &pool.runner})
+defer json.destroy(&r)
+
+path := [?]tape.Step{tape.Name("id")}
+recs: [64]tape.Record
+ans:  [64]tape.Span_Answer
+for {
+	n := json.records_find(&r, path[:], recs[:], ans[:])
+	if n == 0 { break }
+	for i in 0 ..< n {
+		if ans[i].outcome == .Found {
+			_ = recs[i]
+		}
+	}
+}
+```
+
+Rules for `host.Pool`:
+
+- `pool_init(&pool, workers = 0)` defaults to one worker per CPU core and spawns helper threads lazily on the first parallel call.
+- Do not move `pool` in memory between `pool_init` and `pool_destroy`.
+- A pool runs one parallel call at a time; pass `&pool.runner` in `Options.runner` to parallelize large single-document `validate`/`build`/`unmarshal` calls as well as record batches.
+
+## Query frontends (`stury:jq` and `stury:jsonpath`)
+
+### High-level execution via `stury:stury`
+
+`stury.jq_compile` + `stury.jq_run` and `stury.jsonpath_compile` + `stury.jsonpath_eval` route queries through `stury:engine` (automatically applying demand analysis, partial scanning, and fast paths) over any format spec:
+
+```odin
+import "core:fmt"
+import "stury:json"
+import "stury:stury"
+
+prog, errs := stury.jq_compile(".items[] | select(.n > 5) | .name")
+if len(errs) > 0 { return }
+defer stury.jq_destroy(prog)
+
+emit :: proc(ctx: rawptr, out_json: []u8) -> bool {
+	fmt.println(string(out_json))
+	return true
+}
+
+res := stury.jq_run(prog, src, json.Spec.Json, emit)
+defer stury.jq_run_result_destroy(&res)
+```
+
+For RFC 9535 JSONPath with optional normalized paths:
+
+```odin
+jp, cerr := stury.jsonpath_compile("$.items[?@.n > 5].name")
+if cerr.kind != .None { return }
+defer stury.jsonpath_destroy(jp)
+
+emit_jp :: proc(ctx: rawptr, out_json: []u8, norm_path: string) -> bool {
+	fmt.printf("%s => %s\n", norm_path, string(out_json))
+	return true
+}
+
+jres := stury.jsonpath_eval(jp, src, json.Spec.Json, emit_jp, opts = {want_paths = true})
+```
+
+### Direct low-level execution
+
+For zero-serialization `query.Value` evaluation, custom variables/hooks, cancellation flags, or reusing `jq.Run` / `jsonpath.Run` across inputs:
+
+- Import `stury:jq` and `stury:lib/query`: compile once into an immutable `^jq.Program` (safe to share across threads), initialize a per-thread `query.Heap` and `jq.Run` with `jq.run_init`, and call `jq.run_value`.
+- Import `stury:jsonpath` and `stury:lib/query`: compile once into an immutable `^jsonpath.Program`, then call `jsonpath.eval` or reuse `jsonpath.Run` via `jsonpath.run_init` / `jsonpath.run_value` / `jsonpath.run_destroy`.
+
+## Schemas and models
+
+### JSON Schema and SQL DDL (`stury:lib/schema/schema` & `stury:stury`)
+
+Compile a JSON Schema (Drafts 4, 6, 7, 2019-09, 2020-12) or SQL DDL once and validate any format in streaming mode (zero DOM allocation) or against a built `Document`:
+
+```odin
+import "stury:cbor"
+import "stury:json"
+import "stury:stury"
+import "stury:toml"
+
+sc, serr := stury.schema_compile(schema_json)
+if serr.kind != .None {
+	stury.schema_error_destroy(&serr)
+	return
+}
+defer stury.schema_destroy(sc)
+
+r1 := stury.check_schema(json_bytes, json.Spec.Json, sc)
+defer stury.destroy_check_result(&r1)
+
+r2 := stury.check_schema(toml_bytes, toml.Spec.Toml_1_1, sc)
+defer stury.destroy_check_result(&r2)
+
+r3 := stury.check_schema(cbor_bytes, cbor.Spec.Cbor, sc)
+defer stury.destroy_check_result(&r3)
+```
+
+For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
+
+### Typed models (`stury:lib/schema/model`)
+
+`stury:lib/schema/model` compiles validation rules, field constraints, defaults, custom carriers, redaction rules, and RFC 9457 problem reporting onto an Odin struct type `T`:
+
+```odin
+import "stury:json"
+import "stury:lib/schema/model"
+
+User :: struct {
+	name:  string `stury:"minLength=1"`,
+	email: string `stury:"format=email"`,
+	age:   int    `stury:"minimum=0,maximum=150"`,
+}
+
+m, merr := model.compile(nil, User)
+if merr != nil { return }
+defer model.destroy(&m)
+
+user: User
+sink: model.Sink
+defer model.destroy(&sink)
+if err := model.load(&m, src, json.as(.Json), json.reads(.Json), &user, &sink); err != nil {
+	// `sink.entries` holds every validation failure with JSON Pointer and byte offset.
+	return
+}
+```
+
+Use `model.Registry` to register naming conventions, default values, factories, extra-field policies, and named validators before calling `model.compile(&reg, T)`. `model.dump` / `model.dump_document` serialize `T` with optional `exclude_unset`, `exclude_none`, `exclude_defaults`, and `redact_paths` support.
+
+## Table and Markdown rendering (`stury:render`)
+
+`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders any `tape.Document` or slice of documents into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, automatically right-aligning numeric columns:
+
+```odin
+import "core:fmt"
+import "stury:json"
+import "stury:render"
+import "stury:stury"
+
+doc, err := stury.build(src, json.Spec.Json)
+if err != nil { return }
+defer stury.destroy(&doc)
+
+tbl, terr := render.write_table(&doc, {sort_keys = true})
+if terr == nil {
+	defer delete(tbl)
+	fmt.print(string(tbl))
+}
+
+md, merr := render.write_markdown(&doc, {compact = true})
+if merr == nil {
+	defer delete(md)
+	fmt.print(string(md))
+}
+```
+
+## See also
+
+- [CLI reference](cli.md) — `stury` command-line reference
+- [C API](capi.md) — `libstury` C99/C++11/Python embedding guide
+- [Benchmarks](benchmarks.md) — throughput and memory measurements
+- Internal architecture notes: [tape and build](internals/tape-and-build.md), [typed I/O](internals/typed.md), [output](internals/output.md), [engine](internals/engine.md), [schema](internals/schema.md)

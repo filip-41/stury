@@ -1,0 +1,325 @@
+# stury command line
+
+`stury` runs jq 1.8.2 filters and RFC 9535 JSONPath queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
+
+On top of filter execution, `stury` provides five subcommands:
+
+- **`stury check`** (alias `validate`): validates syntax, duplicate-key policy, and optional JSON Schema or SQL DDL schemas, with `lines`, `basic`, or RFC 9457 `problem` reports.
+- **`stury fmt`**: reformats or transcodes inputs across formats, optionally validating against a schema first, with `--in-place` and `--check`.
+- **`stury edit`**: applies a jq filter and splices changes back into the input's own bytes, preserving untouched formatting and comments.
+- **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
+- **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin` / `gen`), or runs `check` and `diff`.
+
+The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `make build-cli`.
+
+```sh
+stury [-c] [-r] [-j] [-0|--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
+      [-n] [-R] [-s] [-e] [-f FILE] [-L DIR] [--seq] [--stream|--stream-errors]
+      [--jsonpath|--path] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
+      [--with NAME=[FORMAT:]PATH]... [--each] [--no-filename]
+      [--skip-bad] [--quarantine FILE] [--explain] [--plan-out FILE] [--plan-file FILE]
+      [--threads N] [--max-depth N] [--max-memory N] [--max-steps N] [--max-nodes N]
+      [FORMAT OPTIONS] [--arg NAME VALUE] [--argjson NAME JSON] [--rawfile NAME FILE]
+      [--slurpfile NAME FILE] [FILTER] [FILE...] [--args STRING...|--jsonargs JSON...]
+
+stury check [--from FORMAT|--seq] [--xml-arrays auto|always|schema] [--dups POLICY]
+            [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
+             [--max-errors N] [--report lines|basic|problem] [--redact /PTR]...]
+            [--skip-bad] [--quarantine FILE] [--threads N] [BUDGET OPTIONS] [FILE...]
+
+stury fmt [--from FORMAT] [--to FORMAT] [--xml-arrays auto|always|schema] [--dups POLICY]
+          [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] [--max-errors N]]
+          [-i|--in-place|--check] [-c|--indent N|--tab] [-S] [-a] [--facts] [--threads N] [FILE...]
+
+stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [-i|--in-place|--check|--diff]
+           [-c|--indent N|--tab] [-S] [-a] [-e] [-f FILE] [-L DIR] [--arg...]
+           [--threads N] [BUDGET OPTIONS] FILTER [FILE...]
+
+stury diff [--from FORMAT] [--patch] [--set|--position] [--key [PATH=]MEMBER]...
+           [--facts] [--json] OLD NEW
+stury diff --shape [--from FORMAT] OLD NEW
+stury diff --schema [--compat backward|forward|full] [--schema-ref DIR] [--schema-draft D]
+           [--format-assert] [--json] OLD NEW
+stury diff --old-schema FILE --new-schema FILE [--compat backward|forward|full] [--json]
+stury diff --schema FILE DATA | stury diff --old-schema FILE DATA | stury diff DATA --new-schema FILE
+
+stury schema infer [--from FORMAT] [--to FORMAT] [--infer] [--ranges] [--threads N] [LAYOUT] [FILE...]
+stury schema sample [--from FORMAT] [--to FORMAT] [--count N] [--seed N] [--invalid] [--comments]
+                    [--format-assert] [--schema-ref DIR] [--schema-draft D] [LAYOUT] SCHEMA
+stury schema odin|gen [--from FORMAT] [--package NAME] [--format-assert]
+                      [--schema-ref DIR] [--schema-draft D] SCHEMA
+stury schema check [CHECK OPTIONS] [FILE...]
+stury schema diff [DIFF OPTIONS] ...
+
+stury -h | -V | --build-configuration
+```
+
+## Quick examples
+
+```sh
+# Query JSON with jq
+echo '{"a": {"b": [1, 2, 3]}}' | stury '.a.b[]'
+
+# Query with RFC 9535 JSONPath
+echo '{"items": [{"name": "a", "n": 2}, {"name": "b", "n": 8}]}' \
+  | stury --jsonpath '$.items[?@.n > 5].name'
+
+# Validate strict RFC 8259 JSON
+printf '{"foo": 01}' | stury check
+# stury: parse error: <stdin>:1:10: Leading zero in a number
+
+# Convert TOML to an aligned terminal table or Markdown pipe table
+stury fmt --to table config.toml
+stury --from csv '.[] | select(.score | tonumber >= 90)' --to markdown scores.csv
+
+# Edit a JSONC or YAML file in place while keeping comments and untouched layout
+stury edit -i '.version = "0.3.0"' config.jsonc
+
+# Join a CSV table against a JSON lookup file
+stury --with users=users.json 'left_join($users; .user_id; .id)' events.csv
+```
+
+## Positional arguments and subcommands
+
+Subcommands (`check`, `validate`, `fmt`, `edit`, `diff`, `schema`) are recognized when one is the first non-option argument before `--` (unless `-f` / `--from-file` appeared earlier, in which case that argument is the filter file).
+
+For filter execution:
+
+| Given | Behaviour |
+| --- | --- |
+| no `FILE` (or `-`) | reads standard input |
+| no `FILTER` | runs `.` (or `$` under `--jsonpath`) |
+| no `FILTER` and both stdin and stdout are terminals | prints short usage to stderr and exits `2` |
+
+`stury check` with no `FILE` and both stdin and stdout attached to a terminal prints `check` usage to stderr and exits `2`.
+
+Long options taking a single argument accept both `--opt VALUE` and `--opt=VALUE`.
+
+## Options
+
+### jq-compatible options
+
+`stury` accepts jq 1.8.2's standard options (`-c`/`--compact-output`, `-r`/`--raw-output`, `-j`/`--join-output`, `-0`/`--raw-output0`, `-a`/`--ascii-output`, `-S`/`--sort-keys`, `-C`/`--color-output`, `-M`/`--monochrome-output`, `--tab`, `--indent N` for `-1..7`, `--unbuffered`, `-b`/`--binary`, `-n`/`--null-input`, `-R`/`--raw-input`, `-s`/`--slurp`, `-e`/`--exit-status`, `-f`/`--from-file`, `-L`/`--library-path`, `--seq`, `--stream`, `--stream-errors`, `--arg`, `--argjson`, `--rawfile`, `--slurpfile`, `--args`, `--jsonargs`, `-h`/`--help`, `-V`/`--version`, `--build-configuration`).
+
+Color output is automatic when stdout is a terminal and `-r` is not set, unless `NO_COLOR` is set to a non-empty value or `-M` is given. `$JQ_COLORS` is parsed with jq's colon-separated SGR format.
+
+jq's internal test/debug flags (`--run-tests`, `--debug-dump-disasm`, `--debug-trace`) are not implemented and return exit `2`.
+
+### Formats and framing
+
+| Option | Behaviour |
+| --- | --- |
+| `--from FORMAT`, `--in FORMAT` | Input format (default `json`, or inferred from file extension). |
+| `--to FORMAT`, `--out FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `table` and `markdown` (`md`). |
+| `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input only. |
+| `--dups POLICY` | Duplicate object/map key handling: `default` (format default), `last`, `first`, `all`, or `refuse`. |
+
+#### Supported formats
+
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.zlib` for path matching — note the CLI reads raw bytes and does not transparently decompress). Unknown extensions and stdin default to `json`.
+
+| Format | `--from` / `--to` names & aliases | Extensions | Notes |
+| --- | --- | --- | --- |
+| JSON | `json` | `.json` | Strict RFC 8259. |
+| NDJSON | `ndjson`, `jsonl`, `ldjson`, `jsonlines` | `.ndjson`, `.jsonl`, `.ldjson`, `.jsonlines` | Line-delimited JSON records. |
+| JSON-seq | `json-seq`, `jsonseq`, `rfc7464` | `.jsonseq` | RFC 7464 `0x1E`-framed JSON records. |
+| JSONC | `jsonc`, `json-c`, `json_c`, `json+comments` | `.jsonc` | JSON with `//` and `/* */` comments and trailing commas. |
+| JSON5 | `json5`, `json-5`, `json_5` | `.json5` | JSON5 grammar (unquoted keys, single quotes, hex/Inf/NaN, comments, trailing commas). |
+| TOML 1.1 | `toml`, `toml:1.1`, `toml1.1`, `toml-1.1`, `toml_1_1` | `.toml` | Default TOML spec is **1.1**. Top-level value must be an object/table. |
+| TOML 1.0 | `toml1.0`, `toml:1.0`, `toml-1.0`, `toml_1_0` | — | Strict TOML 1.0 grammar. |
+| YAML 1.2 | `yaml`, `yml`, `yaml:1.2`, `yaml1.2`, `yaml-1.2`, `yaml_1_2` | `.yaml`, `.yml` | YAML 1.2 with multi-document (`---`) support. Default schema is `core`. |
+| YAML 1.2 (merge) | `yaml:merge`, `yaml-merge`, `yaml_merge` | — | YAML 1.2 with `<<` merge keys enabled (equivalent to `--from yaml --merge-keys`). |
+| CSV | `csv` | `.csv` | RFC 4180 comma-separated table (header row by default). |
+| TSV | `tsv` | `.tsv`, `.tab` | Tab-separated table. |
+| Plain DSV | `plain`, `dsv`, `dsv:plain`, `dsv_plain` | `.dsv` | Unquoted delimited text (`--delimiter` sets separator). |
+| XML 1.0 | `xml`, `xml1.0`, `xml-1.0` | `.xml`, `.xhtml`, `.svg`, `.rss`, `.atom`, `.plist` | XML 1.0 5th Ed. with namespaces and internal DTD subset (no external entities). |
+| HTML5 | `html`, `htm`, `html5` | `.html`, `.htm` | WHATWG HTML document parser/serializer. |
+| HTML5 fragment | `html:fragment`, `html-fragment`, `html_fragment` | — | WHATWG HTML fragment mode. |
+| CBOR | `cbor` | `.cbor` | RFC 8949 binary sequence (concatenated items). |
+| CBOR strict specs | `cbor:preferred`, `cbor:deterministic`, `cbor:length_first` (also `-`/`_`) | — | Enforce preferred, RFC 8949 deterministic, or length-first canonical encoding. |
+| MessagePack | `msgpack`, `mpk`, `msgpk` | `.msgpack`, `.mpk` | MessagePack binary sequence (concatenated items). |
+| MessagePack compact | `msgpack:compact`, `msgpack-compact`, `msgpack_compact`, `mpk:compact` | — | Shortest-encoding MessagePack spec. |
+| Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
+| Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
+
+Binary output (`--to cbor*`, `--to msgpack*`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets.
+
+#### Table and Markdown output (`--to table`, `--to markdown`)
+
+Both renderers collect output values into a grid, auto-aligning numeric columns to the right:
+
+- `-S` sorts column headers alphabetically.
+- `-c` omits the dashed header divider in `--to table` and removes cell padding in `--to markdown`.
+- `--out-no-header` suppresses the header row in `--to table` (ignored by `--to markdown`, since GFM tables require a header).
+
+#### Format-specific options
+
+Passing a format-specific input option with an incompatible `--from` format or file extension is a usage error (exit `2`).
+
+| Option | Applies to | Behaviour |
+| --- | --- | --- |
+| `--delimiter C` | CSV / TSV / Plain input | Single ASCII byte (`\t`, `\r`, `\n`, or literal byte) field delimiter. |
+| `--no-header` | CSV / TSV / Plain input | Read rows as arrays of cells instead of objects keyed by the first row. |
+| `--comment C` | CSV / TSV / Plain input | Skip lines beginning with ASCII byte `C`. |
+| `--infer` | CSV / TSV / Plain / XML / HTML input | Type unquoted cells or unescaped element text as booleans, numbers, or null instead of strings. |
+| `--ragged` | CSV / TSV / Plain input | Tolerate rows with fewer or more fields than the header. |
+| `--lazy-quotes` | CSV / TSV / Plain input | Tolerate bare quotes inside unquoted fields. |
+| `--out-delimiter C` | CSV / TSV / Plain output | Output field delimiter byte. |
+| `--out-comment C` | CSV / TSV / Plain output | Comment prefix byte (also enables `--comments` in `schema sample`). |
+| `--out-no-header` | CSV / TSV / Plain / `table` output | Omit the header row. |
+| `--crlf` | CSV / TSV / Plain output | Write `\r\n` line endings. |
+| `--grow-header` | CSV / TSV / Plain output | Buffer rows and write a header containing the union of all keys seen (sorted under `-S`). |
+| `--yaml-schema MODE` | YAML input/output | YAML 1.2 schema dialect: `core` (default), `json`, or `failsafe`. |
+| `--merge-keys` | YAML input | Enable `<<` YAML merge keys (upgrades `yaml` to `yaml:merge`). |
+| `--alias-limit N` | YAML input | Cap total expanded bytes from YAML aliases (positive integer). |
+| `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema FILE` to wrap elements declared as arrays even when only one appears). |
+| `--expansion-limit N` | XML input | Cap total expanded bytes from internal-subset DTD entities. |
+| `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
+
+### Query modes and diagnostics
+
+| Option | Behaviour |
+| --- | --- |
+| `--jsonpath`, `--path` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`. |
+| `--with NAME=[FORMAT:]PATH` | Load an auxiliary data file into jq variable `$NAME` and bring the relational join library into scope ([Multi-source joins](#multi-source-joins)). Repeatable for multiple sources. |
+| `--where` | Prefix each output value with its source provenance (`file:line:col: ` for text formats, `file:byte N: ` for binary formats; under `--jsonpath`, also includes the RFC 9535 normalized path `$[...]`). |
+| `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). |
+| `--no-filename` | Suppress the `FILE:` prefix of `--each` (required when combining `--each` with binary `--to`). |
+| `--explain` | Print the resolved format, framing, demand analysis, chosen execution route, active optimization hint, and routing reasons to stderr, then run normally. |
+| `--plan-out FILE` | Write the chosen execution plan pin (`route`, `framing`, `parallel`, `hint`, `demand_kind`, `format`) as compact JSON to `FILE` (atomically, or `/dev/stdout` / `/dev/stderr`). |
+| `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. |
+| `--skip-bad` | In filter runs and `check`: report bad records to stderr, skip them, continue processing, print a summary count to stderr, and exit `5` if any record was bad. Cannot combine with `--stream-errors`. |
+| `--quarantine FILE` | Implies `--skip-bad`. Write each rejected record (parse error or schema validation failure) as one JSONL object (`{"record":N,"at":"...","text":"...","problem":{...}}`) to `FILE`. In `check --schema --quarantine FILE`, valid records are passed through to stdout. |
+| `--redact /PTR` | Repeatable RFC 6901 JSON Pointer. Redacts offending values at or beneath `/PTR` in `--report problem` and `--quarantine` error messages. |
+
+### Parallelism and resource budgets
+
+| Option | Behaviour |
+| --- | --- |
+| `--threads N` | Worker thread count (`N >= 1`). Default scales automatically up to available cores on large inputs and multi-file runs; `--threads 1` runs purely on the calling thread. Output order and exit status are identical at every `N`. |
+| `--max-depth N` | Maximum container nesting depth (positive 32-bit integer). |
+| `--max-memory N` | Maximum heap memory budget in bytes for query evaluation. |
+| `--max-steps N` | Maximum VM step budget for query evaluation. |
+| `--max-nodes N` | Maximum tape node count per document. |
+
+### Multi-source joins (`--with`)
+
+Passing one or more `--with NAME=[FORMAT:]PATH` flags binds each file to `$NAME` and automatically makes seven join helpers available in the jq filter:
+
+- `index_by(f)` — builds a lookup object keyed by `f` (last row wins).
+- `group_by_key(f)` — builds a lookup object mapping each key `f` to an array of matching rows.
+- `lookup($idx; $key)` — looks up `$key` in an index built by `index_by`/`group_by_key` (or a plain object/array).
+- `hash_join($right; left_key; right_key)` — inner join emitting `[left, right]` pairs.
+- `left_join($right; left_key; right_key)` — left outer join emitting `[left, right]` or `[left, null]`.
+- `semi_join($right; left_key; right_key)` — keeps left rows that have at least one match in `$right`.
+- `anti_join($right; left_key; right_key)` — keeps left rows with no match in `$right`.
+
+The format prefix in `NAME=[FORMAT:]PATH` is optional (e.g. `--with cfg=yaml:merge:config.yaml` or `--with users=users.csv`). Without a prefix, the extension selects the format. Single-value inputs load as their value; framed inputs (`ndjson`, `csv`, `tsv`, `cbor`, `msgpack`, etc.) load as an array of records. Demand analysis also scans `--with` sources partially when only specific fields are referenced.
+
+## Subcommands
+
+### `check` (alias `validate`)
+
+Validates every named file (or stdin) without running a filter. Prints nothing on success and exits `0`.
+
+- An empty or whitespace-only JSON input fails with `No JSON text` (exit `5`), except under `--seq` where zero records pass.
+- NDJSON, `--seq`, multi-document YAML, CBOR, and MessagePack streams are checked record by record. Large NDJSON files parallelize automatically across `--threads`.
+- With `--schema FILE`, checks each input against a JSON Schema (Drafts 4, 6, 7, 2019-09, and 2020-12) or SQL DDL file (`.sql` / `.ddl`). Schema files themselves may be written in JSON, YAML, TOML, or SQL DDL.
+  - `--schema-ref DIR` confines `$ref` file resolution to `DIR` (default: schema file's directory). Remote HTTP/HTTPS refs are not fetched.
+  - `--schema-draft 4|6|7|2019-09|2020-12` sets the draft when `$schema` is omitted (default `2020-12`).
+  - `--format-assert` enforces `format` annotations as assertions.
+  - `--max-errors N` stops reporting after `N` validation errors per file.
+  - `--report lines|basic|problem` selects output format:
+    - `lines` (default): `file:line:col: message at /pointer` with source snippets on stderr.
+    - `basic`: JSON Schema Basic output JSON on stdout (one JSON line per document/record).
+    - `problem`: RFC 9457 Problem Details JSON (`title`, `status: 422`, `errors[]`) on stdout, respecting `--redact /PTR`.
+  - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema itself fails to load or compile.
+
+### `fmt`
+
+Reformats each input in canonical layout or transcodes to `--to FORMAT`.
+
+- Without `--to`, writes back in each input's own format.
+- `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format).
+- `--check` writes nothing to stdout, reports each file that would change on stderr, and exits `1` if any file is not formatted.
+- `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.
+- `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON).
+- Single-document target formats (`toml`, `xml`, `html`) refuse multiple documents on stdout (use `--in-place` to format multiple files independently).
+
+### `edit`
+
+Applies a jq filter to each input and reconciles the result back onto the original bytes:
+
+- Untouched bytes, comments, key/number spellings, and indentation are preserved; identity `.` is byte-for-byte identical.
+- Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
+- Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
+- `--reflow` allows reformatting a container when an edit conflicts with the original layout (without `--reflow`, layout conflicts are refused with a hint to pass `--reflow`).
+- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural changes without modifying files.
+- `--to` cannot be combined with `edit` (each file is written in its own format).
+
+### `diff`
+
+Four modes:
+
+1. **Value diff** (`stury diff OLD NEW`): prints human-readable `+`, `-`, `~` lines (or NDJSON with `--json`), exiting `0` if identical and `1` if differences exist.
+   - `--patch` emits an RFC 6902 JSON Patch array (`add`, `remove`, `replace`).
+   - `--set` compares arrays as unordered sets; `--position` compares strictly by index (mutually exclusive; default is sequence LCS).
+   - `--key [PATH=]MEMBER` (repeatable) matches array elements by object member `MEMBER` (optionally scoped to `PATH`, e.g. `--key .users=id`). Exits `2` if a `--key` rule matches no array element.
+   - `--facts` includes metadata fact differences (such as comments, tags, or attributes).
+2. **Shape diff** (`stury diff --shape OLD NEW`): infers schemas for both inputs and compares their structure.
+3. **Schema compatibility diff** (`stury diff --schema OLD NEW` or `--old-schema OLD --new-schema NEW`): reports keyword changes and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails.
+   - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
+4. **Schema drift against data** (`stury diff --schema SCHEMA DATA`, `--old-schema SCHEMA DATA`, or `DATA --new-schema SCHEMA`): validates `DATA` against `SCHEMA` and reports properties present in `DATA` that are not described by `SCHEMA`.
+
+### `schema`
+
+- `stury schema infer [FILE...]`: infers a JSON Schema (Draft 2020-12) from one or more inputs. `--ranges` records observed numeric min/max and string/array length bounds; `--infer` types CSV/TSV/XML/HTML scalars; `--to` writes the inferred schema in any supported format.
+- `stury schema sample SCHEMA`: generates `--count N` (default `1`) deterministic values seeded by `--seed N` (default `0`). `--invalid` generates values that fail the schema; `--comments` writes schema `description` fields as comments when the `--to` format supports comments (`jsonc`, `json5`, `yaml`, `toml`, `xml`, `html`, or DSV with `--out-comment`). Exits `1` if no satisfying (or failing) sample can be constructed.
+- `stury schema odin SCHEMA` (alias `stury schema gen SCHEMA`): generates Odin struct definitions and a `stury:lib/schema/model` registration procedure. `--package NAME` sets the package name (default: snake_case stem of the schema filename). Exits `1` if the schema uses a keyword that cannot be represented in Odin types.
+- `stury schema check ...` and `stury schema diff ...`: aliases for `stury check` and `stury diff`.
+
+## Builtins beyond jq 1.8.2
+
+`stury`'s jq evaluator supports jq 1.8.2's standard library (modules, `import`/`include`, `-L`, `~/.jq`, Oniguruma regexes, streaming, `halt`/`halt_error`) and adds:
+
+- **Facts and markup attributes**: `.@comment` (alias `.@comment_head`), `.@comment_inline`, `.@comment_foot`, `.@tag`, `.@anchor`, `.@alias`, `.@style`, `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, dynamic `.@(expr)`, and XML/HTML attribute steps `.&attr` / `.&[expr]`. In path arrays these are represented as `{"fact": "..."}` or `{"fact": "attribute", "name": "..."}` as the final step.
+- **CSS selectors**: `css($selector)` selects matching elements in XML and HTML documents.
+- **Provenance**: `where` returns the input value's source location object (`file`, `line`, `column` for text inputs; `file`, `offset` for binary inputs) or `null` for synthesized values.
+- **Statistics**: `avg`, `avg(f)`, `variance`, `variance(f)`, `stddev`, `stddev(f)`, `median`, `median(f)`, `quantile($p)`, `quantile($p; f)`, `frequency`, `frequency(f)`.
+- **Set operations**: `union($b)`, `intersect($b)`, `except($b)`.
+- **Table reshaping**: `fill_forward`, `melt($id_cols)`, `melt($id_cols; $var; $val)`, `pivot($row; $col; $val)`.
+- **Hashing, encoding, and IDs**: `md5`, `sha1`, `sha256`, `sha512`, `crc32`, `hmac_sha256($key)`, `hmac_sha512($key)`, `hex_encode`, `hex_decode`, `base64url_encode`, `base64url_decode`, `@base32`, `@base32d`, `uuid_v4`, `uuid_v7`.
+- **Text, URL, IP, and pointers**: `parse_url`, `parse_query_string`, `parse_logfmt`, `numfmt($spec)`, `fromrfc3339`, `torfc3339`, `json_pointer($ptr)`, `ip_valid`, `ip_class`, `ip_canonical`, `ip_in_cidr($cidr)`, `graphemes`, `grapheme_length`, `grapheme_slice($start)`, `grapheme_slice($start; $end)`.
+- **Join helpers** (in scope whenever `--with` is passed): `index_by(f)`, `group_by_key(f)`, `lookup($idx; $key)`, `hash_join`, `left_join`, `semi_join`, `anti_join`.
+
+## Errors and exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (valid input, no diff, matching plan, or truthy last output under `-e`). |
+| `1` | Falsy (`false` or `null`) last output under `-e`; schema validation failure in `check`; formatting/edit needed under `--check`; differences or failed `--compat` in `diff`; plan mismatch under `--plan-file`; unsatisfiable `schema sample` or unrepresentable `schema odin`. |
+| `2` | Usage error, invalid option or flag combination, missing/unreadable file, failed schema compilation, binary output to a terminal, or I/O write error on stdout/quarantine. |
+| `3` | jq or JSONPath compile error. |
+| `4` | No output produced under `-e`. |
+| `5` | Parse error, runtime filter error, edit refusal, budget exceeded, or skipped bad records under `--skip-bad`. |
+| `N` | Explicit exit code passed to `halt_error(N)`. |
+
+## Differences from jq 1.8.2
+
+`stury` tracks jq 1.8.2 closely (see `jq/divergences.tsv` for the per-test catalog). The intentional differences are:
+
+- **Strict RFC 8259 JSON**: `stury` rejects what jq repairs or extends — leading zeros (`01`), lone UTF-16 surrogate escapes (`\uD800`), `NaN` literals in `fromjson`, and invalid UTF-8. Use `--from jsonc` or `--from json5` when reading relaxed JSON.
+- **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`).
+- **Native `bytes` type**: Binary byte strings from CBOR, MessagePack, and YAML `!!binary` have `type == "bytes"`, `length` equal to byte count, native lexicographic ordering distinct from strings, and serialize to JSON as RFC 4648 base64.
+- **Format-aware paths and facts**: `{"fact": "..."}` path steps address node facts rather than failing as "cannot index with object", and `builtins` includes stury's extensions above.
+- **Cross-platform consistency**: `strftime` follows glibc C-locale behaviour across all OSes, `gamma` is always log-gamma (`lgamma`), `gmtime` handles years past 2^31 without 32-bit overflow, `strptime` computes weekday/yearday from the date, and `sort`/`sort_by`/`group_by`/`unique_by` preserve input order when keys are `nan`.
+- **Regular expressions**: Uses stury's own Oniguruma-compatible engine with Unicode 17.0 properties (vs jq 1.8.2's Unicode 16.0) and linear-time handling of ambiguous loops. JSON Schema `pattern` uses ECMA-262 `u`-mode semantics.
+- **Omitted jq debug flags**: `--run-tests`, `--debug-dump-disasm`, and `--debug-trace` are not supported.
+
+## See also
+
+- [Library guide](guide.md) — using stury from Odin
+- [C API](capi.md) — embedding `libstury` from C, C++, and Python
+- [Benchmarks](benchmarks.md) — performance measurements
+- [CLI internals](internals/cli.md) — internal architecture of the `cli` package
+- Man page: `man ./docs/stury.1`
