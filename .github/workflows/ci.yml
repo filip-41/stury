@@ -39,13 +39,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - if: github.event_name != 'pull_request'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - uses: ./.github/actions/setup-odin
         with:
-          need-llvm-tools: "true"
-      - run: PYTHONPATH=test python3 -m runner.cli lint -j 2 --force --shard ${{ matrix.shard }}
+          need-llvm-tools: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
+      # PRs skip slow -o:speed tier-isolation and Wasm probe compiles; push to main, releases, and nightly run the full lint.
+      - run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PYTHONPATH=test python3 -m runner.cli lint --layers --vet --bench -j 2 --force --shard ${{ matrix.shard }}
+          else
+            PYTHONPATH=test python3 -m runner.cli lint -j 2 --force --shard ${{ matrix.shard }}
+          fi
       - if: matrix.shard == '1/2'
         run: |
           PYTHONPATH=tools python3 -m generators.cli gen --check
@@ -73,10 +80,19 @@ jobs:
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
-          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
-            PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+          # PRs run all host tests and x86 SIMD tiers at -o:minimal; push to main, releases, and nightly add -o:speed x86 tiers and deep-stack sweeps.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal --no-layers --no-deep --force --shard ${{ matrix.shard }}
+            else
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --no-deep --force --shard ${{ matrix.shard }}
+            fi
           else
-            PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
+            if [ "${{ runner.os }}" = "Linux" ] && [ "${{ runner.arch }}" = "X64" ]; then
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host,x86 --x86-opts minimal,speed --no-layers --force --shard ${{ matrix.shard }}
+            else
+              PYTHONPATH=test "$PY" -m runner.cli test -j 2 --target host --no-layers --force --shard ${{ matrix.shard }}
+            fi
           fi
 
   cli-and-capi:
