@@ -16,7 +16,7 @@
 
 - **Main demand (`plan.main`)**: collects `query.Demand_Path` entries with minimal grains (`.Whole` for output leaves and non-ordered container equality, `.Keys` for `length()`, negative indices, and slices, `.Exists` for existence tests and scalar comparisons). Root `$` and root descendants (`$..x`) fall back to `.Whole`; scoped descendants (`$.sub..x`) keep only the prefix `.Whole`.
 - **Hint 1 (`hints.split`)**: detects `prefix[*].rest` and `prefix[?pred].rest` when neither `pred` nor `rest` references `$`, emitting a `.Stream` `Per_Element_Split` with per-element `each_demand`.
-- **Hint 2 (`hints.projection`)**: detects static single-path (`$.a.b[0].c` -> `.Single`) and static multi-selector (`$.user['id', 'name']` -> `.Stream`) projections.
+- **Hint 2 (`hints.projection`)**: detects static single-path (`$.a.b[0].c` -> `.Single`) and static multi-selector (`$.user['id', 'name']` -> `.Stream`) projections, setting `omit_absent = true` so `engine`'s direct projector omits absent leaves under JSONPath semantics rather than emitting `null`.
 
 ## Evaluation and fast paths
 

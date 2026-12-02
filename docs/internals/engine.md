@@ -8,10 +8,11 @@ frontends (`jq`, `jsonpath`) and user shells (`stury`, `capi`, `cli`).
 ## Format Registry and Detection
 
 - **Registry (`registry.odin`)**: maps between `Format_Id`, `Family`, tagged `Spec`, `tape.Format_Id`, canonical
-  names/aliases, file extensions, default `Framing`, runtime `^tape.Format` descriptors, and `^tape.Reads` tables.
+  names/aliases (defaulting `"toml"` and `.toml` to `.Toml_1_1`, with `"toml-1.0"` selecting `.Toml_1_0`), file
+  extensions, default `Framing`, runtime `^tape.Format` descriptors, and `^tape.Reads` tables.
 - **Detection (`detect.odin`)**: identifies compression containers (`detect_compression`, `strip_compression_suffix`),
   maps file paths to `(Format_Entry, Framing)` (`format_of_path`), and inspects raw byte payloads (`detect_format`)
-  using BOM/binary heuristics, magic prefixes, and format validators.
+  using BOM/binary heuristics, magic prefixes, and format validators (validating TOML candidates as `.Toml_1_1`).
 - **Universal Operations (`ops.odin`)**: dynamically dispatches `validate`, `build`, `find`, `scan`, `records_open`,
   `write`/`write_to`, `unmarshal`, `marshal`/`marshal_to`, `format`/`format_to`, `check_schema`/`check_document`,
   `diff_documents`/`diff_bytes`, `edit_commit`/`edit_commit_document`, `reconcile_edit`, `markup_hook`, and
@@ -49,15 +50,21 @@ frontends (`jq`, `jsonpath`) and user shells (`stury`, `capi`, `cli`).
     emitted (`emitted == 0`) and `rerun_whole_on_taint` or `dec.rerun_safe` is set; once any byte is emitted, a taint
     aborts cleanly with `.Tainted`.
 - **Direct Projection (`exec_direct.odin`, `exec_direct_fmt.odin`)**: scans only demanded leaf paths, validates field
-  presence, formats compact JSON, raw (`-r`), CSV, or TSV rows directly into reusable buffers using stack-first
-  decoding and SIMD byte-run escaping, defers CSV/TSV headers until the first valid record succeeds, and falls back
-  per record to the evaluator on `.Wrong_Kind`. Strict JSON `.Lines`/`.Seq` streams parallelize in bounded waves.
-- **Parallel Execution (`exec_parallel.odin`, `exec_parallel_records.odin`, `exec_parallel_spine.odin`,
-  `exec_parallel_spine_coarse.odin`, `tier_amd64.odin`)**:
+  presence (honoring `Projection_Template.omit_absent` so JSONPath omits absent leaves while jq emits `null`), formats
+  compact JSON, raw (`-r`), CSV, or TSV rows directly into reusable buffers using stack-first decoding and SIMD byte-run
+  escaping, defers CSV/TSV headers until the first valid record succeeds, and falls back per record to the evaluator on
+  `.Wrong_Kind`. Strict JSON `.Lines`/`.Seq` and DSV `.Lines` streams parallelize in bounded waves.
+- **Parallel Execution (`exec_parallel.odin`, `exec_parallel_records.odin`, `exec_parallel_dsv.odin`,
+  `exec_parallel_spine.odin`, `exec_parallel_spine_coarse.odin`, `tier_amd64.odin`)**:
   - **Wave-Bounded Streaming & Deterministic Order**: coarse parallel executors (`exec_direct_coarse_parallel`,
-    `exec_records_coarse_parallel`, and `.Stream`/`.Length` in `exec_spine_coarse_parallel`) partition large inputs into
-    byte-bounded waves (`COARSE_WAVE_BYTES`) with full per-wave chunk parallelism, reusing slot buffers across waves and
-    draining ordered results to the sink per wave so peak RSS stays bounded and early stops skip later waves.
+    `exec_records_coarse_parallel`, `exec_parallel_dsv.odin`, and `.Stream`/`.Length` in `exec_spine_coarse_parallel`)
+    partition large inputs into byte-bounded waves (`COARSE_WAVE_BYTES` / `DSV_WAVE_BYTES`) with full per-wave chunk
+    parallelism, reusing slot buffers across waves and draining ordered results to the sink per wave so peak RSS stays
+    bounded and early stops skip later waves.
+  - **Coarse Parallel DSV Routing (`exec_parallel_dsv.odin`)**: plans quote-parity-safe SIMD chunk seams (never
+    splitting multi-line quoted CSV cells) and runs wave-bounded parallel `.Projection_Direct`, `.Records_Parallel`
+    (direct JSON for `.` and coarse per-chunk `dsv.records_scan` for general filters), and `.Conditional_Whole`
+    (inline scalar/`tonumber` predicates or per-chunk worker predicates with direct CSV/TSV/JSON emission).
   - **Optional Record-Index Pass**: `exec_records_coarse_parallel` skips the pass-1 `count_json_records_chunk` scan
     unless `Exec_Options.need_record_index` is set; taint reruns compute exact global record indices at drain time.
   - **Allocator Safety**: custom non-heap allocators and scratch allocators are guarded with `hook.Locked_Allocator`

@@ -31,8 +31,13 @@ streaming windows), and hook capability set `$C`. Open containers and tags live 
 - **Parallel (`plan.odin`, `parallel.odin`):** Splits long definite/indefinite root arrays and maps across `Runner` worker
   threads by scanning item boundaries in `plan.odin` and merging built segments via `build.segments_join`. Root-array
   typed reads parallelize through `typed.read_parallel_spine`.
-- **Records (`records.odin`):** Supports RFC 8742 concatenated CBOR sequences (`.Concatenated`) and container elements/members
-  (`.Elements`/`.Members`) for `records_validate`, `records_scan`, and `records_skip`.
+- **Records (`records.odin`, `records_parallel.odin`):** Supports RFC 8742 concatenated CBOR sequences (`.Concatenated`)
+  and container elements/members (`.Elements`/`.Members`) for `records_validate`, `records_find`, `records_scan`, and
+  `records_skip`. Non-LAX `.Concatenated` streams reuse one `Walk` and level stack (`records_validate_concat`) and run
+  whole-root scans into shared `Record_Block` chunks (`records_scan_whole_chunks`). When `Options.runner` is set above
+  `tape.PARALLEL_RECORDS_FROM`, `records_parallel.odin` speculatively probes item seams across cache-line-isolated
+  worker slots for parallel `records_validate`, `records_find`, and `records_scan`, verifying seam alignment and falling
+  back serially on stray chunks so errors, counts, and budgets match serial execution identically.
 
 ## Reading, Writing, Marshaling, and Direct Model Support
 
@@ -71,7 +76,8 @@ encode non-negative tag heads while refusing negative tag numbers with `.Fact_No
 - **Public entry & metadata:** `api.odin`, `cbor.odin`, `format.odin`, `faults.odin`, `spelling.odin`.
 - **Walk & decoders:** `walk.odin`, `protocol.odin`, `preferred.odin`, `tags.odin`, `strings.odin`, `text.odin`,
   `text_tags.odin`, `numbers.odin`, `number_text.odin`.
-- **Streaming, parallel, records:** `pieces.odin`, `piece_reads.odin`, `plan.odin`, `parallel.odin`, `records.odin`.
+- **Streaming, parallel, records:** `pieces.odin`, `piece_reads.odin`, `plan.odin`, `parallel.odin`, `records.odin`,
+  `records_parallel.odin`.
 - **Write, typed, schema, model, edit:** `write.odin`, `tokens.odin`, `unmarshal.odin`, `marshal.odin`, `check.odin`,
   `model.odin`, `edit.odin`.
 - **Tests & probes:** `cbor/test/` (RFC 8949 Appendix A vectors in `cbor/test/vectors/`, agreement laws, numbers, keys,

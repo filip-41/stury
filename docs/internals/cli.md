@@ -28,7 +28,7 @@ dispatch, execution routing, and rendering go through `engine`.
   - `atomic_write_file` performs atomic temp-file create, `fchmod`, `sync`, `close`, and `rename` for `--in-place`
     and `--plan-out`.
   - `Zone_Cache` caches cross-platform local timezone lookups (`localtime_r` / `_localtime64_s`).
-- **Query Execution (`query_run.odin`, `query_state.odin`, `query_eval.odin`, `query_stream.odin`, `query_fast.odin`)**:
+- **Query Execution (`query_run.odin`, `query_state.odin`, `query_eval.odin`, `query_stream.odin`, `query_stream_json.odin`, `query_fast.odin`)**:
   - `query_run.odin` compiles jq filters lazily—resolving executable and working directories only when `-L`
     or module/origin builtins are present—and orchestrates sequential, streaming, and multi-file execution.
   - `query_state.odin` holds immutable per-run `Shared_Query_State` (compiled programs, preloaded `--arg`/`--argjson`/
@@ -41,9 +41,11 @@ dispatch, execution routing, and rendering go through `engine`.
   - `query_eval.odin` bridges `engine` callbacks (`eval_jq_doc`, `eval_jq_each`, `eval_jp_doc`, `eval_jq_each_count`,
     `emit_jq_spine_length`, `eval_jq_pred`, `eval_spine_collect`) to `query.Heap` and `Render_Config`, preserving
     deterministic exit status and first-error ordering via `(file_index, byte_offset, record_index)`.
-  - `query_stream.odin` handles `input`/`inputs` hooks, bounded-memory stdin NDJSON/RFC 7464 streaming
-    (`stream_stdin_delim`, using partial `engine.scan` demand with taint fallback on NDJSON), `--null-input`,
-    `--raw-input`, `--slurp`, `--stream`/`--stream-errors`, and `--each`.
+  - `query_stream.odin` & `query_stream_json.odin` handle `input`/`inputs` hooks, bounded-memory stdin NDJSON/RFC 7464
+    streaming (`stream_stdin_delim`, using partial `engine.scan` demand with taint fallback on NDJSON), `--null-input`,
+    `--raw-input`, `--slurp`, `--each`, and `Json_Streamer`: a true incremental O(depth)-memory JSON parser for
+    `--stream` / `--stream-errors` that emits `[path, value]` leaf and `[path]` close events directly from
+    `Byte_Stream`, preserves duplicate keys, tracks physical line/column numbers, and supports `--seq` resync.
 - **Rendering (`render.odin`, `render_formats.odin`)**:
   - `render.odin`: iterative JSON serializer with reusable `Render_Scratch` frame/token stacks, bulk-space/tab
     indentation, single-pass `append_fast_json_node` (checking non-canonical escapes only on `SPELLING_DECODE`
@@ -62,3 +64,8 @@ dispatch, execution routing, and rendering go through `engine`.
     (format-preserving overlay edits with `--reflow`/`--diff`/`--in-place`).
   - `verb_schema.odin`: `stury diff` (structural diff, RFC 6902 patch, `--shape`, and schema compatibility checks)
     and `stury schema` (`infer`, `sample`, `odin`, `check`, `diff`).
+
+## Build & Linking
+
+`Makefile` links the release binary (`build-cli`) with dead-stripping enabled: `-Wl,-dead_strip_dylibs -Wl,-dead_strip
+-Wl,-no_exported_symbols` followed by `strip -x` on Darwin, and `-Wl,--as-needed -Wl,--gc-sections` on Linux.

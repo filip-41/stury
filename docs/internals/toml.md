@@ -1,9 +1,9 @@
 # TOML 1.0 and 1.1 (`toml`)
 
 `toml` implements TOML 1.0 (`.Toml_1_0`) and TOML 1.1 (`.Toml_1_1`, adding `\e`/`\xHH` escapes, optional seconds in
-times, and multiline/trailing-comma inline tables) on the shared `tape`/`hook` interface. It imports only layers below
-`lib/query`, keeps no global or thread state, builds for freestanding `wasm32` (with `tail-call`), and provides SWAR
-fallbacks whenever `kernel.NO_SIMD` is set.
+times, and multiline/trailing-comma inline tables) on the shared `tape`/`hook` interface (`engine`, `stury`, and `capi`
+default `"toml"` and `.toml` to `.Toml_1_1`). It imports only layers below `lib/query`, keeps no global or thread state,
+builds for freestanding `wasm32` (with `tail-call`), and provides SWAR fallbacks whenever `kernel.NO_SIMD` is set.
 
 ## Parsing & Table Tree (`parse.odin`, `tree.odin`, `strings.odin`, `numbers.odin`, `datetime.odin`)
 
@@ -55,7 +55,10 @@ and key is first named).
   `tape.DATE_NAMES` (materialized reflow docs and cross-format docs), upgrading TOML 1.1 no-seconds times with `:00`
   when targeting `.Toml_1_0`. `spell_basic_out` centralizes SIMD/SWAR basic-string escaping for both `write` and `edit`.
 - **`token_writer.odin` & `marshal.odin`:** `Writer` buffers tokens via `write.Tape_Writer` so keys and subtables
-  lay out in valid TOML section order at `writer_end`. `marshal`/`marshal_to` stream through `typed.marshal`.
+  lay out in valid TOML section order at `writer_end`. `marshal` / `marshal_to` stream structs of scalars, inline
+  scalar arrays, sub-structs, and non-empty arrays-of-tables directly into `write.Out` via `typed.marshal_direct` with
+  pre-encoded `\n<name> = ` keys (`toml_key`) and single-pass SIMD/SWAR string emission (`toml_put_string_inline`),
+  falling back to `Writer` for maps, unions, pointers, empty AoT slices, or indented output.
 - **`unmarshal.odin` & `check.odin`:** `#force_inline` spec switches preserve per-spec dead-stripping; `unmarshal`
   enables `optional_seconds` for `.Toml_1_1` and decodes offset date-times into `time.Time`. `check` streams directly
   into `schema_check.Checker` with zero intermediate `tape.Document`.

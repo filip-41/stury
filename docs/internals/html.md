@@ -69,9 +69,10 @@ imports only layers below `lib/query`, keeps no global or thread state, builds f
   attributes, namespaces, and processing instructions.
 - **`unmarshal.odin`, `unmarshal_scalar.odin`, `check.odin`:** Iterative zero-recursion unmarshaler backed by cached
   per-struct field plans (`Struct_Plan`, open-addressed hash table past 8 fields, bitmask `,required` checks, shared
-  flat list pool, and direct scalar/slice filling) supporting structs (mapping attributes, child elements, and
-  `#text`), slices, dynamic/fixed arrays, maps, pointers, unions, `typed.Raw`, and `time.Time` (RFC 3339 strings and
-  Unix epoch numbers). `check.odin` streams directly into `schema_check.Checker`.
+  flat `group_pool` using exponential `reserve_grow` sizing and LIFO truncation/reclaim on frame exit and rollback so
+  large tables stay linear in memory, and direct scalar/slice filling) supporting structs (mapping attributes, child
+  elements, and `#text`), slices, dynamic/fixed arrays, maps, pointers, unions, `typed.Raw`, and `time.Time` (RFC 3339
+  strings and Unix epoch numbers). `check.odin` streams directly into `schema_check.Checker`.
 - **`edit.odin` & `edit_verify.odin`:** Byte-preserving edits via `edit.commit_markup` and `edit.splice_document`,
   handling implied/constructed-node refusals, read-on text trimming/cuts, and iterative reread verification.
 

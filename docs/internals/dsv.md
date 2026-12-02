@@ -38,7 +38,9 @@ compile time over `$S: Spec`, hook type `$H`, `$LAX` (step budgets and streaming
   `records_validate`, `records_find`, and `records_scan` (whole text and streaming pieces). `records_parallel.odin`
   captures chunk invariants by value in `Chunk_Context` and drives `build.Validate_Worker`, `build.Find_Worker`, and
   `build.Scan_Worker` with worker-local `Records` reuse, always syncing `block^ = lr.block` on exit (including CSV
-  quote-fault `astray` fallbacks).
+  quote-fault `astray` fallbacks). At the query engine layer, `engine/exec_parallel_dsv.odin` adds wave-bounded,
+  quote-parity-safe coarse parallel routing over DSV `.Lines` streams for `.Projection_Direct`, `.Records_Parallel`,
+  and `.Conditional_Whole`.
 
 ## Document Writing, Token Streaming, and Typed Marshaling
 

@@ -10,7 +10,8 @@ panics across the FFI boundary.
 - **Core ABI & Format Registry (`capi.odin`)**: C-compatible struct definitions (`Err`, `Budget`, `Arena`), bitmask
   constants with compile-time `#assert` layout checks against `tape.Caps`, `tape.Facts`, and `engine.Format_Id`,
   internal argument/error conversion helpers, arena lifecycle (`stury_arena_*`), and format lookup/detection
-  (`stury_format_*`).
+  (`stury_format_*`, where `"toml"`, `.toml`, and content detection default to `STURY_FORMAT_TOML_1_1` while
+  `"toml-1.0"` selects `STURY_FORMAT_TOML_1_0`).
 - **Documents & Transcoding (`capi_doc.odin`)**: `stury_validate`, `stury_build`, `stury_doc_free`, `stury_doc_facts`,
   `stury_doc_node_count`, `stury_write`, and `stury_convert`.
 - **Format-Preserving Editing (`capi_edit.odin`)**: RFC 6901 JSON Pointer parsing and unescaping (`~0` -> `~`, `~1` ->

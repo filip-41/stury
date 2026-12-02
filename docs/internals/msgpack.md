@@ -39,9 +39,10 @@ child/key slots in bits `0..55` and `FLAG_OBJECT` in bit `62`.
   `plan.odin` scans top-level containers to partition large arrays/maps into independent byte slices, builds segments
   in parallel across `opts.runner` threads, and joins them via `build.segments_join`. `unmarshal_parallel` splits
   top-level arrays through `typed.read_parallel_spine`.
-- **Records (`records.odin`):** Supports `.Concatenated` streams of back-to-back MessagePack items and `.Elements` /
-  `.Members` iteration over a root container, with `records_validate`, `records_build`, `records_find`,
-  `records_scan`, and `records_skip`.
+- **Records (`records.odin`, `records_parallel.odin`):** Supports `.Concatenated` streams of back-to-back MessagePack
+  items and `.Elements` / `.Members` iteration over a root container, with `records_validate`, `records_build`,
+  `records_find`, `records_scan`, and `records_skip`. Above `tape.PARALLEL_RECORDS_FROM`, `records_parallel.odin`
+  speculatively probes item boundaries across `Options.runner` workers and falls back serially on any `astray` chunk.
 
 ## Reading, Writing, Direct Marshaling, and Model
 
@@ -64,9 +65,11 @@ child/key slots in bits `0..55` and `FLAG_OBJECT` in bit `62`.
     fallback (`oom_scratch`), SIMD/SWAR single-pass inline ASCII copy (`MP_INLINE_STR_MAX = 192`), and `put_rare` for
     `u64`, `f32`, `time.Time` (`ext -1`), and integer map keys.
 - **Schema & model (`check.odin`, `model.odin`):** `check` validates a stream directly against a compiled schema
-  (`rules.check_stream`). `load` streams tokens directly into a compiled `model.Model` via `model.load_stream_raw`
-  with zero intermediate `tape.Document`; `dump` / `dump_to` serialize models through `model.dump` / `model.dump_stream`
-  using `msgpack.write` / `msgpack.write_to`.
+  (`schema_check.check_stream`). `load` streams tokens directly into a compiled `model.Model` via
+  `model.load_stream_raw` with zero intermediate `tape.Document`. Without `sort_keys` and at `tape.ROOT`, `dump` /
+  `dump_to` write canonical shortest MessagePack directly into the output buffer via `dump_raw` /
+  `model.dump_direct_raw`; `sort_keys` and non-root nodes delegate to `model.dump` / `model.dump_stream` with
+  `msgpack.write` / `msgpack.write_to`.
 
 ## Byte-Preserving Edits (`edit.odin`)
 
@@ -80,7 +83,7 @@ definite-length headers only along modified ancestor containers. Supports `.Tag_
 - **Public entry & metadata:** `api.odin`, `msgpack.odin`, `format.odin`, `spelling.odin`, `faults.odin`.
 - **Walk & wire codecs:** `walk.odin`, `compact.odin`, `numbers.odin`, `number_text.odin`, `text.odin`.
 - **Streaming, parallel, records:** `pieces.odin`, `piece_reads.odin`, `protocol.odin`, `plan.odin`, `parallel.odin`,
-  `records.odin`.
+  `records.odin`, `records_parallel.odin`.
 - **Write, typed, schema, edit:** `write.odin`, `token_writer.odin`, `marshal.odin`, `unmarshal.odin`, `check.odin`,
   `model.odin`, `edit.odin`.
 - **Tests & probes:** `msgpack/test/` (agreement laws, wire/compact rules, UTF-8, keys, pieces, parallel, records,
