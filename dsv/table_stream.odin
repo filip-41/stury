@@ -214,6 +214,7 @@ table_batch_write :: proc(w: ^Table_Writer) -> write.Error {
 	_, err := table_run(&t, &doc, {}, w.opts, w.opts.sort_keys && !w.stream.known, w.allocator)
 	w.stream.started = t.started
 	if refused, ok := err.(write.Refused); ok {
+		write.drain(&w.out)
 		if refused.node > 0 {
 			idx := w.base + u64(refused.node - 1)
 			refused.node = tape.Node_Index(min(idx, u64(max(u32))))

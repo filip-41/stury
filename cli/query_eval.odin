@@ -285,6 +285,10 @@ emit_rendered_value :: proc(
 			}
 		}
 		if ok, werr := write_table_row(&w.h, v, w.tw, &w.render_scratch); !ok {
+			ta := w.tw_alloc if w.tw_alloc.procedure != nil else w.alloc
+			_, _ = engine.dsv_writer_end(w.tw)
+			free(w.tw, ta)
+			w.tw, w.tw_alloc = nil, {}
 			err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
 			if ioe, is_io := err.(io.Error); is_io {
 				sh.osink.failed, sh.osink.io_err = true, ioe
@@ -478,6 +482,28 @@ finish_direct_tab_if_active :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worke
 }
 
 @(private = "file")
+report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta: engine.Record_Meta, count_e: bool) {
+	sync.atomic_store(&sh.had_any_err, 1)
+	fdisp := meta.file_path if meta.file_path != "" else cur_w.file_name
+	if fdisp == "" { fdisp = "<stdin>" }
+	msg := cur_w.err_msg if cur_w.err_msg != "" else "execution failed"
+	if cur_w == sh.serial_worker {
+		if sh.osink != nil { _ = out_stream_flush(sh.osink) }
+		if sh.stderr_w.procedure != nil {
+			sync.mutex_guard(&sh.stderr_lock)
+			fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
+		}
+	} else {
+		line := fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
+		sync.mutex_lock(&sh.merge_lock)
+		if sh.merge.deferred_errs.allocator.procedure == nil { sh.merge.deferred_errs.allocator = sh.locked_alloc }
+		append(&sh.merge.deferred_errs, Deferred_Err{key = order_key_of(meta), msg = line})
+		sync.mutex_unlock(&sh.merge_lock)
+	}
+	merge_worker_outcome(sh, cur_w, order_key_of(meta), .None, count_e, rec_failed = true, rec_hi = meta.hi)
+}
+
+@(private = "file")
 eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	sh := w.shared
 	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
@@ -509,26 +535,9 @@ eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta
 		ee = run_prog_on_value(cur_w, run_ptr, inp, meta, emit, cfg, count_e)
 	}
 	finish_direct_tab_if_active(sh, cur_w, was_unwritten, &ee)
-	// A21: on jq runtime error (.Failed) for record N, report the error and continue to record N+1.
+	// On jq runtime error (.Failed) for record N, report the error and continue to record N+1.
 	if ee == .Failed && !use_each && !sh.is_jp {
-		sync.atomic_store(&sh.had_any_err, 1)
-		fdisp := meta.file_path if meta.file_path != "" else cur_w.file_name
-		if fdisp == "" { fdisp = "<stdin>" }
-		msg := cur_w.err_msg if cur_w.err_msg != "" else "execution failed"
-		if cur_w == sh.serial_worker {
-			if sh.osink != nil { _ = out_stream_flush(sh.osink) }
-			if sh.stderr_w.procedure != nil {
-				sync.mutex_guard(&sh.stderr_lock)
-				fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
-			}
-		} else {
-			line := fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
-			sync.mutex_lock(&sh.merge_lock)
-			if sh.merge.deferred_errs.allocator.procedure == nil { sh.merge.deferred_errs.allocator = sh.locked_alloc }
-			append(&sh.merge.deferred_errs, Deferred_Err{key = order_key_of(meta), msg = line})
-			sync.mutex_unlock(&sh.merge_lock)
-		}
-		merge_worker_outcome(sh, cur_w, order_key_of(meta), .None, count_e, rec_failed = true, rec_hi = meta.hi)
+		report_jq_record_error(sh, cur_w, meta, count_e)
 		return .None
 	}
 	if ee == .None && count_e {
@@ -669,7 +678,16 @@ eval_jq_pred :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta)
 		return !p.matched
 	}, &ps)
 	ee := finish_jq_end(w, &w.pred_run, end)
-	if ee == .None || ee == .Stopped { return ps.matched, .None }
+	if ee == .None || ee == .Stopped {
+		if sync.atomic_load(&sh.had_any_err) != 0 {
+			merge_worker_outcome(sh, w, order_key_of(meta), .None, true, rec_failed = false, rec_hi = meta.hi)
+		}
+		return ps.matched, .None
+	}
+	if ee == .Failed && !sh.is_jp {
+		report_jq_record_error(sh, w, meta, true)
+		return false, .None
+	}
 	merge_worker_outcome(sh, w, order_key_of(meta), ee, false)
 	return false, ee
 }
