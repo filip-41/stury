@@ -28,8 +28,8 @@ CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Toml_1_0 = {name = "toml", id = ID + tape.Format_Id(Spec.Toml_1_0), facts = FACTS, caps = CAPS, dups = .Last, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
-	.Toml_1_1 = {name = "toml-1.1", id = ID + tape.Format_Id(Spec.Toml_1_1), facts = FACTS, caps = CAPS, dups = .Last, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Toml_1_0 = {name = "toml", id = ID + tape.Format_Id(Spec.Toml_1_0), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
+	.Toml_1_1 = {name = "toml-1.1", id = ID + tape.Format_Id(Spec.Toml_1_1), facts = FACTS, caps = CAPS, dups = .Last, refuses = {.Invalid_Utf8}, bounds = bounds, decode = text_decoded, number = number_value, same_text = same_text, key_hash = key_hash, room = decode_room, close_end = close_end},
 }
 
 // The facts a TOML text holds: its comments, and in its nodes' spellings a date-time's type and how a value is written,

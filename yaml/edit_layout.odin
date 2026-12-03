@@ -1,7 +1,7 @@
 package yaml
 
 import "core:bytes"
-import "core:container/xar"
+import "core:container/handle_map"
 import "core:slice"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
@@ -402,9 +402,9 @@ mark_frozen :: proc(cx: ^Cx) -> Edit_Error {
 	gone := make([]bool, len(nodes), cx.a) or_return
 	writes_alias := false
 	ov := cx.ov
-	for idx in 0 ..< xar.len(ov.nodes.items) {
-		en := xar.get_ptr_unsafe(&ov.nodes.items, idx)
-		if en.handle.idx == 0 || !en.has_edits { continue }
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for en in edit.dynamic_iter_next(&it) {
+		if !en.has_edits { continue }
 		for fo in en.facts {
 			if !fo.deleted && fo.kind == .Alias { writes_alias = true }
 		}

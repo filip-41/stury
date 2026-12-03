@@ -466,11 +466,16 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 			}
 			e := entries_of(f.a)[f.i]
 			f.i += 1
-			y = member(h, f.b, text_of(e.key)) or_return
-			if y.kind == .Absent {
-				return false, .Ok
+			if f.b.kind == .Object && f.a.p == f.b.p {
+				x = retain(e.value)
+				y = retain(e.value)
+			} else {
+				y = member(h, f.b, text_of(e.key)) or_return
+				if y.kind == .Absent {
+					return false, .Ok
+				}
+				x = retain(e.value)
 			}
-			x = retain(e.value)
 		} else {
 			k, vx, more := cursor_next(h, &f.c) or_return
 			if !more {
@@ -523,8 +528,30 @@ equal_head :: proc(h: ^Heap, a, b: Value) -> (same, open: bool) {
 		x, y := bytes_of(a), bytes_of(b)
 		return len(x) == len(y) && (len(x) == 0 || runtime.memory_compare(raw_data(x), raw_data(y), len(x)) == 0), false
 	case .Array, .Object:
-		if a.kind == b.kind && a.p == b.p && (a.kind != .Node || (a.n == b.n && (^Doc_Block)(a.p).doc.partial == nil)) && (a.kind != .Overlay || a.n == b.n) {
-			return true, false
+		if a.kind == b.kind && a.p == b.p {
+			if a.kind == .Array {
+				ba := (^Array_Block)(a.p)
+				if ba.flags & BLOCK_HAS_CONTAINER == 0 {
+					for x in array_items(ba) {
+						if x.kind == .Double && x.f != x.f {
+							return false, false
+						}
+					}
+					return true, false
+				}
+				return true, ba.len > 0
+			} else if a.kind == .Object {
+				ba := (^Object_Block)(a.p)
+				if ba.flags & BLOCK_HAS_CONTAINER == 0 {
+					for e in object_entries(ba) {
+						if e.value.kind == .Double && e.value.f != e.value.f {
+							return false, false
+						}
+					}
+					return true, false
+				}
+				return true, ba.len > 0
+			}
 		}
 		na := length_of(h, a)
 		if na != length_of(h, b) {

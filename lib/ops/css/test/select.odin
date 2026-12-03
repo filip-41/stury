@@ -692,3 +692,148 @@ type_selectors_compare_names_of_every_length :: proc(t: ^testing.T) {
 	testing.expect_value(t, matched(t, "<ab/>", "ab"), "ab")
 	testing.expect_value(t, matched(t, "<ab/>", "abc"), "")
 }
+
+// Container keys (`[1, 2]` / `{"k": 3}`) inside an `.Object` must advance past their subtree in both
+// `next_element` and `ancestors_have_partial` without misinterpreting key children as element values.
+@(test)
+container_keys_do_not_corrupt_select_or_partial_ancestors :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	src := transmute([]u8)string("12divinsidek3skipphit")
+	nodes := [?]tape.Node{
+		{lo = 0, n = 13, kind = .Object, role = .Value, spelling = 3},
+		// Member 0: container key `[1, 2]` -> value `{div: "inside"}`
+		{lo = 0, n = 3, kind = .Array, role = .Key, spelling = 2},
+		{lo = 0, n = 1, kind = .Number, role = .Value},
+		{lo = 1, n = 1, kind = .Number, role = .Value},
+		{lo = 2, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 2, n = 3, kind = .String, role = .Key},
+		{lo = 5, n = 6, kind = .String, role = .Value},
+		// Member 1: container key `{"k": 3}` -> value `"skip"`
+		{lo = 11, n = 3, kind = .Object, role = .Key, spelling = 1},
+		{lo = 11, n = 1, kind = .String, role = .Key},
+		{lo = 12, n = 1, kind = .Number, role = .Value},
+		{lo = 13, n = 4, kind = .String, role = .Value},
+		// Member 2: scalar key `"p"` (index 11) -> value `"hit"` (index 12)
+		{lo = 17, n = 1, kind = .String, role = .Key},
+		{lo = 18, n = 3, kind = .String, role = .Value},
+	}
+	doc := tape.Document{src = src, nodes = nodes[:], format = &MOCK_MARKUP_FMT}
+
+	sel_p, ep := css.compile("p")
+	testing.expect_value(t, ep, nil)
+	defer css.destroy(&sel_p)
+	found_p, err_p := css.select(&doc, tape.ROOT, &sel_p, MOCK_OPTIONS)
+	testing.expect_value(t, err_p, nil)
+	defer css.destroy_found(&found_p)
+	testing.expect_value(t, len(found_p.matches), 1)
+	if len(found_p.matches) == 1 {
+		testing.expect_value(t, found_p.matches[0].value, tape.Node_Index(12))
+	}
+
+	sel_all, ea := css.compile("*")
+	testing.expect_value(t, ea, nil)
+	defer css.destroy(&sel_all)
+	found_all, err_all := css.select(&doc, tape.ROOT, &sel_all, MOCK_OPTIONS)
+	testing.expect_value(t, err_all, nil)
+	defer css.destroy_found(&found_all)
+	testing.expect_value(t, len(found_all.matches), 1)
+	if len(found_all.matches) == 1 {
+		testing.expect_value(t, found_all.matches[0].value, tape.Node_Index(12))
+	}
+
+	// Borrowed partial doc with `CONTAINER_PARTIAL` on an enclosing container after container keys:
+	// `ancestors_have_partial` must step past container keys cleanly to detect partial ancestors of `from`.
+	pinfo: tape.Partial
+	pdoc := doc
+	pdoc.partial = &pinfo
+	pdoc.flags += {.Borrowed}
+	// Mark member 0's value (`{div: "inside"}`, index 4) as partial, then select from node 6 (`"inside"`).
+	pnodes := nodes
+	pnodes[4].spelling |= tape.CONTAINER_PARTIAL
+	pdoc.nodes = pnodes[:]
+	found_part, err_part := css.select(&pdoc, tape.Node_Index(6), &sel_all, MOCK_OPTIONS)
+	testing.expect_value(t, err_part, nil)
+	defer css.destroy_found(&found_part)
+	testing.expect(t, found_part.partial)
+}
+
+// `record()` must charge `take_step` for every emitted ancestor path step (even when cached in `m.runs`),
+// preventing O(N^2) path recording on deep chains matching `*` from bypassing `opts.budget.steps`.
+@(test)
+deep_chain_record_enforces_step_budget :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	DEPTH :: 200
+	b := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< DEPTH {
+		strings.write_string(&b, "<a>")
+	}
+	for _ in 0 ..< DEPTH {
+		strings.write_string(&b, "</a>")
+	}
+	md := mock_parse(strings.to_string(b))
+	defer mock_doc_destroy(&md)
+
+	sel, err := css.compile("*")
+	testing.expect_value(t, err, nil)
+	defer css.destroy(&sel)
+
+	// With paths enabled, 200-deep chain needs 200*201/2 = 20,100 recorded steps -> must trip budget=500.
+	opts := MOCK_OPTIONS
+	opts.budget.steps = 500
+	found, serr := css.select(&md.doc, tape.ROOT, &sel, opts)
+	defer css.destroy_found(&found)
+	exc, is_exc := serr.(tape.Exceeded)
+	testing.expectf(t, is_exc && exc.kind == .Steps, "expected Steps exceeded on deep chain, got %v", serr)
+
+	// With `no_paths = true`, only 200 match steps are taken -> succeeds within budget=500.
+	opts.no_paths = true
+	found_np, err_np := css.select(&md.doc, tape.ROOT, &sel, opts)
+	defer css.destroy_found(&found_np)
+	testing.expect_value(t, err_np, nil)
+	testing.expect_value(t, len(found_np.matches), DEPTH)
+}
+
+// OOM while decoding a >256-byte escaped attribute/text into `m.scratch` returns `""` and sets `m.err`;
+// `select` must propagate `.Out_Of_Memory` and NEVER record a false match for `[attr=""]` or `:empty`.
+@(test)
+oom_in_node_string_never_produces_false_match :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	long_val := strings.repeat("x&amp;", 60, context.temp_allocator) // 360 bytes (> 256-byte stack buf)
+	xml := strings.concatenate({"<item data=\"", long_val, "\">", long_val, "</item>"}, context.temp_allocator)
+	md := mock_parse(xml)
+	defer mock_doc_destroy(&md)
+
+	for sel_text in ([?]string{`[data=""]`, `:empty`}) {
+		sel, cerr := css.compile(sel_text)
+		testing.expect_value(t, cerr, nil)
+		defer css.destroy(&sel)
+
+		// Under normal allocator, neither selector matches the non-empty element.
+		ok_found, ok_err := css.select(&md.doc, tape.ROOT, &sel, MOCK_OPTIONS)
+		testing.expect_value(t, ok_err, nil)
+		testing.expect_value(t, len(ok_found.matches), 0)
+		css.destroy_found(&ok_found)
+
+		// Under failing allocator at every allocation point, must NEVER return `(matches > 0, nil)`.
+		saw_oom := false
+		for fail_at in 0 ..< 16 {
+			f := util.Failing{backing = context.allocator, fail_at = fail_at}
+			fa := util.failing_allocator(&f)
+			got, gerr := css.select(&md.doc, tape.ROOT, &sel, MOCK_OPTIONS, fa)
+			if gerr != nil {
+				testing.expect_value(t, gerr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+				testing.expect_value(t, len(got.matches), 0)
+				saw_oom = true
+			} else {
+				testing.expectf(t, len(got.matches) == 0, "%s falsely matched on OOM at fail_at=%d", sel_text, fail_at)
+			}
+			css.destroy_found(&got)
+		}
+		testing.expectf(t, saw_oom, "%s: expected at least one OOM failure", sel_text)
+	}
+}

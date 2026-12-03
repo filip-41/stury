@@ -97,9 +97,16 @@ walk :: proc(
 	if err = tape.options_refused(&FORMATS[S], opts); err != nil { return }
 	ctx := context
 	if opts.pieces != nil { return piece_read(src, S, opts, fopts, h, regs, allocator, &ctx, on) }
+	m: hook.Read_Budget
+	a := hook.read_budget(&m, opts, allocator)
 	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
-	if tape.read_lax(opts) { return walk_tree_text(src, tree_spec, opts, fopts, 0, true, h, regs, allocator, &ctx, on) }
-	return walk_tree_text(src, tree_spec, opts, fopts, 0, false, h, regs, allocator, &ctx, on)
+	if tape.read_lax(opts) {
+		root_close, err, tolerated = walk_tree_text(src, tree_spec, opts, fopts, 0, true, h, regs, a, &ctx, on)
+	} else {
+		root_close, err, tolerated = walk_tree_text(src, tree_spec, opts, fopts, 0, false, h, regs, a, &ctx, on)
+	}
+	err = hook.memory_budget_error(&m.main, err)
+	return
 }
 
 @(private)
@@ -185,7 +192,7 @@ build_as_inner :: proc(src: []u8, spec: Spec, opts: Options, fopts: Fragment_Opt
 		steps := tape.read_steps(opts)
 		r := emit_tree_walk(&t, tree_spec, opts, h, regs, steps, &bctx.kept, true, build.builder_hook_facts) if tape.read_lax(opts) else emit_tree_walk(&t, tree_spec, opts, h, regs, steps, &bctx.kept, false, build.builder_hook_facts)
 		root_close, werr, _ := hook.walk_error(hook.Walk_Result(r), &RULES)
-		return root_close, werr, false
+		return root_close, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
 	}
 	return build.read_build(src, &FORMATS[spec], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = false)
 }
@@ -234,7 +241,7 @@ build_scan_once :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read: tape.
 		steps := tape.read_steps(opts)
 		r := emit_tree_walk(&t, tree_spec, opts, h, regs, steps, &sctx.kept, true, build.scanner_key_skip_hook) if tape.read_lax(opts) else emit_tree_walk(&t, tree_spec, opts, h, regs, steps, &sctx.kept, false, build.scanner_key_skip_hook)
 		root_close, werr, _ := hook.walk_error(hook.Walk_Result(r), &RULES)
-		return root_close, werr, false
+		return root_close, hook.memory_budget_error(&sctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
 	}
 	doc, err := build.read_scan(src, demand, &FORMATS[spec], read, opts, caller, nil, node_bound, walk)
 	if err == nil && !seal_state(&doc, &sctx.kept, doc.allocator) {
@@ -260,6 +267,7 @@ walk_tree_res :: proc "contextless" (
 	scratch_local: hook.Memory_Budget
 	t, terr := build_tree(src, tree_spec, opts, fopts, lo, hook.scratch(opts, allocator, &scratch_local), .None)
 	if terr != nil {
+		if scratch_local.refused && scratch_local.peer != nil { scratch_local.peer.refused = true }
 		#partial switch ev in hook.memory_budget_error(&scratch_local, terr) {
 		case tape.Exceeded:
 			#partial switch ev.kind {
@@ -273,7 +281,9 @@ walk_tree_res :: proc "contextless" (
 		return hook.walk_result(lo, hook.WALK_NO_MEMORY), false
 	}
 	defer tree_destroy(&t)
-	return hook.Walk_Result(emit_tree_walk(&t, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, LAX, on)), false
+	r := hook.Walk_Result(emit_tree_walk(&t, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, LAX, on))
+	if scratch_local.refused && scratch_local.peer != nil { scratch_local.peer.refused = true }
+	return r, false
 }
 
 @(private)
@@ -282,7 +292,14 @@ walk_tree_text :: proc "contextless" (
 	h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), keep_state: ^Kept = nil,
 ) -> (u64, tape.Error, bool) {
-	r, tol := walk_tree_res(src, tree_spec, opts, fopts, lo, LAX, h, regs, allocator, ctx, on, keep_state)
-	at, walk_err, _ := hook.walk_error(r, &RULES)
-	return at, walk_err, tol
+	context = ctx^
+	scratch_local: hook.Memory_Budget
+	t, terr := build_tree(src, tree_spec, opts, fopts, lo, hook.scratch(opts, allocator, &scratch_local), .None)
+	if terr != nil {
+		return 0, hook.memory_budget_error(&scratch_local, terr), false
+	}
+	defer tree_destroy(&t)
+	r := emit_tree_walk(&t, tree_spec, opts, h, regs, tape.read_steps(opts), keep_state, LAX, on)
+	at, walk_err, _ := hook.walk_error(hook.Walk_Result(r), &RULES)
+	return at, hook.memory_budget_error(&scratch_local, walk_err), false
 }

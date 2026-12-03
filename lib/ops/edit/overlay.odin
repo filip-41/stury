@@ -120,7 +120,7 @@ init :: proc(ov: ^Overlay, base: ^tape.Document, allocator := context.allocator,
 	if base == nil || len(base.nodes) == 0 {
 		return refuse(.No_Document, "overlay requires a built document")
 	}
-	if base.partial != nil {
+	if base.partial != nil || .Cut in base.flags {
 		return refuse(.Partial_Document, "cannot edit a partial document")
 	}
 	ov^ = {base = base, index = index, allocator = allocator, present = base.present}

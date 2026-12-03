@@ -364,6 +364,9 @@ min_length :: proc(n: ^Node) -> (least: int, sure: bool) {
 }
 
 @(private = "file")
+FIXED_WORK_LIMIT :: 1 << 18
+
+@(private = "file")
 Fixed_Kind :: enum u8 { Cat, Alt, Group, Repeat, Backref }
 
 @(private = "file")
@@ -374,6 +377,24 @@ Fixed_Frame :: struct {
 	untuned:  bool,
 	index:    int,
 	acc:      int,
+	dep:      int, // shallowest positive dynamic open depth hit in this subtree, 0 for none
+}
+
+@(private = "file")
+Fixed_Cache :: struct {
+	mask: u8, // bit (int(referred) << 1 | int(untuned)) set when cached
+	val:  [4]int,
+}
+
+@(private = "file")
+merge_dep :: #force_inline proc "contextless" (a, b: int) -> int {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
 }
 
 // Returns the number of runes `root` always matches, as a look-behind needs it, and whether that is fixed. A group that a
@@ -386,26 +407,44 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 	stack_init(&st)
 	defer stack_destroy(&st)
 
-	open_inline: [1]u64
-	open_heap: []u64
+	// Per-group open depth: 0 not open, -1 in `c.open` (fixed for this call), > 0 dynamic nesting depth on `st`.
+	open_inline: [32]int
+	open_heap: []int
 	defer delete(open_heap)
-	open_bits := open_inline[:]
-	if len(c.groups) > 64 {
+	open_depth := open_inline[:len(c.groups)] if len(c.groups) <= len(open_inline) else nil
+	if open_depth == nil {
 		ok: bool
-		if open_heap, ok = gate_make([]u64, (len(c.groups) + 63) / 64); !ok {
+		if open_heap, ok = gate_make([]int, len(c.groups)); !ok {
 			return 0, false
 		}
-		open_bits = open_heap
+		open_depth = open_heap
 	}
 	for g in c.open {
-		add_bit(open_bits, g)
+		open_depth[g] = -1
+	}
+
+	// Memoized per-group results keyed by `(referred, untuned)` when independent of dynamically opened groups.
+	cache_inline: [32]Fixed_Cache
+	cache_heap: []Fixed_Cache
+	defer delete(cache_heap)
+	cache := cache_inline[:len(c.groups)] if len(c.groups) <= len(cache_inline) else nil
+	if cache == nil {
+		ok: bool
+		if cache_heap, ok = gate_make([]Fixed_Cache, len(c.groups)); !ok {
+			return 0, false
+		}
+		cache = cache_heap
 	}
 
 	cur, referred, untuned := root, start_referred, start_untuned
+	g_depth, steps := 0, 0
 
 	descend: for {
-		val: int
+		val, val_dep := 0, 0
 		for {
+			if steps += 1; steps > FIXED_WORK_LIMIT {
+				return 0, false
+			}
 			switch cur.kind {
 			case .Empty, .Keep:
 				val = 0
@@ -423,7 +462,7 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 				if len(cur.kids) == 0 {
 					val = 0 if is_cat else -1
 				} else {
-					f := Fixed_Frame{cur, .Cat if is_cat else .Alt, referred, untuned, 1, 0 if is_cat else -1}
+					f := Fixed_Frame{cur, .Cat if is_cat else .Alt, referred, untuned, 1, 0 if is_cat else -1, 0}
 					if !stack_push(&st, f) {
 						return 0, false
 					}
@@ -431,12 +470,33 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 					continue
 				}
 			case .Group:
-				if !stack_push(&st, Fixed_Frame{node = cur, kind = .Group}) {
-					return 0, false
+				g := cur.group
+				prev := open_depth[g]
+				key := (int(referred) << 1) | int(untuned)
+				if prev == 0 && (cache[g].mask & (1 << uint(key))) != 0 {
+					val = cache[g].val[key]
+				} else {
+					my_depth := 0
+					if prev == 0 {
+						g_depth += 1
+						my_depth = g_depth
+						open_depth[g] = my_depth
+					}
+					f := Fixed_Frame{
+						node     = cur,
+						kind     = .Group,
+						referred = referred,
+						untuned  = untuned,
+						index    = prev,
+						acc      = my_depth,
+						dep      = prev if prev > 0 else 0,
+					}
+					if !stack_push(&st, f) {
+						return 0, false
+					}
+					cur = cur.kids[0]
+					continue
 				}
-				add_bit(open_bits, cur.group)
-				cur = cur.kids[0]
-				continue
 			case .Repeat:
 				// Oniguruma measures a repeat from its least to its most count, so it has a fixed length only when they are
 				// equal or the body has length 0. A repeat with no maximum has none, whatever its body.
@@ -465,16 +525,24 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 				val = 0
 			case .Backref:
 				in_self := false
+				self_dep := 0
 				for g in cur.refs {
-					if has_bit(open_bits, g) {
+					if d := open_depth[g]; d != 0 {
 						// Oniguruma takes a backreference inside its own group as matching nothing. This also ends the
 						// measuring of a group that refers to itself.
 						in_self = true
-						break
+						if d < 0 {
+							self_dep = -1
+							break
+						}
+						if d > self_dep {
+							self_dep = d
+						}
 					}
 				}
 				if in_self {
 					val = 0
+					val_dep = 0 if self_dep < 0 else self_dep
 				} else if len(cur.refs) == 0 {
 					val = -1
 				} else {
@@ -487,7 +555,7 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 				}
 			case .Call:
 				g := cur.target.group
-				if has_bit(open_bits, g) {
+				if open_depth[g] != 0 {
 					return 0, false // a call inside its own group: Oniguruma measures it as unbounded
 				}
 				cur, untuned = cur.target, untuned || g > c.tuned
@@ -502,7 +570,26 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 			top := stack_top(&st)
 			switch top.kind {
 			case .Group:
-				clear_bit(open_bits, top.node.group)
+				g := top.node.group
+				prev := top.index
+				d := merge_dep(top.dep, val_dep)
+				if prev == 0 {
+					open_depth[g] = 0
+					g_depth -= 1
+					my_depth := top.acc
+					if d == 0 || d > my_depth {
+						key := (int(top.referred) << 1) | int(top.untuned)
+						cache[g].mask |= 1 << uint(key)
+						cache[g].val[key] = val
+						val_dep = 0
+					} else if d == my_depth {
+						val_dep = 0
+					} else {
+						val_dep = d
+					}
+				} else {
+					val_dep = d
+				}
 			case .Repeat:
 				rep := top.node
 				if rep.max <= 0 || (val != 0 && (rep.min != rep.max || rep.min > int(max(i32)) / val)) {
@@ -514,17 +601,19 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 					return 0, false
 				}
 				top.acc += val
+				top.dep = merge_dep(top.dep, val_dep)
 				if top.index < len(top.node.kids) {
 					cur, referred, untuned = top.node.kids[top.index], top.referred, top.untuned
 					top.index += 1
 					continue descend
 				}
-				val = top.acc
+				val, val_dep = top.acc, top.dep
 			case .Alt, .Backref:
 				if top.acc >= 0 && val != top.acc {
 					return 0, false
 				}
 				top.acc = val
+				top.dep = merge_dep(top.dep, val_dep)
 				if top.kind == .Alt {
 					if top.index < len(top.node.kids) {
 						cur, referred, untuned = top.node.kids[top.index], top.referred, top.untuned
@@ -537,7 +626,7 @@ fixed_length :: proc(c: ^Compiler, root: ^Node, start_referred := false, start_u
 					top.index += 1
 					continue descend
 				}
-				val = top.acc
+				val, val_dep = top.acc, top.dep
 			}
 			stack_pop(&st)
 		}

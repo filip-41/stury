@@ -648,3 +648,90 @@ render_container_keys_unicode_and_wide_regressions :: proc(t: ^testing.T) {
 	defer delete(wide_tbl)
 	testing.expect(t, wterr == nil && strings.has_prefix(string(wide_tbl), "k00  k01  k02") && strings.contains(string(wide_tbl), " 69"))
 }
+
+// A short-returning resize allocator forces `write.Out` to drop `out.buf` to `nil` (`write.room` returns `nil`);
+// `render`'s `put_repeat_byte` must check `out.err != nil || p == nil` before `runtime.memset` and return `.Out_Of_Memory`
+// cleanly without segfaulting or leaking.
+@(test)
+render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Wide first row (~5000 chars) + multiple short rows with a second column forces `put_repeat_byte` to emit
+	// >20 KiB of dashes and padding spaces, exceeding `write.Out`'s `2 * len(text_buf)` hint in both table and markdown.
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `[{"col":"`)
+	for _ in 0 ..< 5000 {
+		strings.write_byte(&sb, 'a')
+	}
+	strings.write_string(&sb, `","tail":"1"}`)
+	for _ in 0 ..< 6 {
+		strings.write_string(&sb, `,{"col":"x","tail":"2"}`)
+	}
+	strings.write_byte(&sb, ']')
+	doc, berr := json.build(transmute([]u8)strings.to_string(sb))
+	testing.expect_value(t, berr, nil)
+	defer json.destroy(&doc)
+
+	Short_Alloc :: struct {
+		backing: runtime.Allocator,
+		resizes: int,
+	}
+	short_alloc :: proc(s: ^Short_Alloc) -> runtime.Allocator {
+		return {
+			data = s,
+			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+				s := (^Short_Alloc)(data)
+				if (mode == .Resize || mode == .Resize_Non_Zeroed) && old_size >= write.ROOM_MAX {
+					s.resizes += 1
+					if old_memory != nil {
+						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
+					}
+					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
+				}
+				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+			},
+		}
+	}
+
+	// 1. Table render under short-returning resize allocator.
+	{
+		sa := Short_Alloc{backing = context.allocator}
+		out, err := render.write_table(&doc, {}, short_alloc(&sa))
+		delete(out, context.allocator)
+		testing.expect(t, sa.resizes > 0)
+		testing.expect_value(t, err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 2. Markdown render under short-returning resize allocator.
+	{
+		sa := Short_Alloc{backing = context.allocator}
+		out, err := render.write_markdown(&doc, {}, short_alloc(&sa))
+		delete(out, context.allocator)
+		testing.expect(t, sa.resizes > 0)
+		testing.expect_value(t, err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 3. Progressive failing-allocator sweep on both table and markdown.
+	for fail_at in 0 ..< 48 {
+		f1 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		a1 := testkit.failing_allocator(&f1)
+		out1, err1 := render.write_table(&doc, {}, a1)
+		if err1 == nil {
+			delete(out1, a1)
+			break
+		}
+		testing.expect_value(t, err1, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+	for fail_at in 0 ..< 48 {
+		f2 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		a2 := testkit.failing_allocator(&f2)
+		out2, err2 := render.write_markdown(&doc, {}, a2)
+		if err2 == nil {
+			delete(out2, a2)
+			break
+		}
+		testing.expect_value(t, err2, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+}

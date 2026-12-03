@@ -218,8 +218,8 @@ detect_toml :: proc(src: []u8, allocator: runtime.Allocator) -> (Format_Entry, F
 	if toml.validate(src, .Toml_1_1, {}, allocator) == nil {
 		return entry_of_detect(.Toml_1_1, .Single)
 	}
-	if toml.validate(src, .Toml_1_1, {}, allocator) == nil {
-		return entry_of_detect(.Toml_1_1, .Single)
+	if toml.validate(src, .Toml_1_0, {}, allocator) == nil {
+		return entry_of_detect(.Toml_1_0, .Single)
 	}
 	return {}, .Single, false
 }

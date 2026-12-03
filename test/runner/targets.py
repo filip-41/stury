@@ -117,6 +117,19 @@ TIER_SPECS: dict[str, TierSpec] = {
     "json/test": TierSpec("json/test", require="json::string_span_v3:", run_x86_tests=False),
     "html/test": TierSpec("html/test", require="::stop_at_v3", run_x86_tests=False),
     "yaml/test": TierSpec("yaml/test", require="yaml::classify_block_v3:", run_x86_tests=False),
+    "engine/test": TierSpec(
+        "engine/test",
+        require="::spine_quote_run_v3",
+        separate_speed=True,
+        # Under `-use-separate-modules`, polymorphic `json` wrappers cannot inline across CUs into `count_lines_records_loop`
+        # or shared `go_after` trampolines (`json/test` checks all `json::*_v3` procs in single-module `-o:speed`).
+        inlined_skips=(
+            "json::count_lines_records_v3:",
+            "json::st_string_escaped_utf8_v3:",
+            "json::st_skip_string_escaped_utf8_v3:",
+        ),
+        run_x86_tests=False,
+    ),
 }
 
 HOST_OS = platform.system().lower()

@@ -397,6 +397,9 @@ put_repeat_byte :: proc(out: ^write.Out, ch: u8, n: int) {
 	for left := n; left > 0 && out.err == nil; {
 		k := min(left, write.ROOM_MAX)
 		p := write.room(out, k)
+		if out.err != nil || p == nil {
+			return
+		}
 		runtime.memset(p, i32(ch), k)
 		out.cursor += k
 		left -= k

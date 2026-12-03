@@ -43,6 +43,7 @@ Write_Frame :: struct {
 	name_owned, array, root, pretty, text, in_foreign, keeps, void, raw, closing: bool,
 	level:      int,
 	ending:     Ending,
+	ns:         Namespace,
 }
 
 @(private = "file")
@@ -65,7 +66,7 @@ Writing :: struct {
 	attr_buf:   [dynamic]u8,
 	width:      int,
 	fill:       u64,
-	html, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
+	html, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
 	allocator:  runtime.Allocator,
 }
 
@@ -115,14 +116,14 @@ serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Opt
 	w: ops_write.Tree
 	frames: ops_write.Tree_Frames = ---
 	is_own := doc.format == &FORMATS[.Html] || doc.format == &FORMATS[.Fragment]
-	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML if is_own else (tape.COMMENTS + {.Attribute}), allocator, frames[:]); e != nil { return {}, e }
+	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML, allocator, frames[:]); e != nil { return {}, e }
 	inline_stack: [OPEN_INLINE]Write_Frame = ---
 	s := Writing {
 		out = out, w = &w, doc = doc,
 		stack = &inline_stack[0], stack_held = OPEN_INLINE,
 		width = 1 if opts.tab else int(opts.indent),
 		fill = u64(0x0909090909090909) if opts.tab else u64(0x2020202020202020),
-		html = is_own, pretty = !ops_write.compact(opts), ascii = opts.ascii, allocator = allocator,
+		html = is_own, is_doc = is_document_root(doc, opts.node), pretty = !ops_write.compact(opts), ascii = opts.ascii, allocator = allocator,
 	}
 	s.attr_buf.allocator = allocator
 	defer {
@@ -367,14 +368,29 @@ write_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: in
 	first_lead := lead
 	for f in facts {
 		if f.kind not_in kinds { continue }
-		is_markup_only := f.kind == .Doctype || f.kind == .Instruction || f.kind == .Instruction_Foot
-		if is_markup_only && !s.html { s.w.dropped += {f.kind}; continue }
-		if is_markup_only || (s.html && f.n > 0) {
+		if f.kind == .Doctype {
+			span := tape.span_bytes(s.doc, f.lo, f.n)
+			if !s.is_doc || (!s.html && !holds_html_doctype(span)) { s.w.dropped += {.Doctype}; continue }
+			begin_line(s, level, pretty)
+			if first_lead && !pretty { ops_write.put_byte(s.out, '\n'); first_lead = false }
+			ops_write.put(s.out, span)
+			s.tail_elem = false
+			continue
+		}
+		if f.kind == .Instruction || f.kind == .Instruction_Foot {
+			span := tape.span_bytes(s.doc, f.lo, f.n)
+			if !s.html && !holds_html_instruction(span) { s.w.dropped += {f.kind}; continue }
+			begin_line(s, level, pretty)
+			if first_lead && !pretty { ops_write.put_byte(s.out, '\n'); first_lead = false }
+			ops_write.put(s.out, span)
+			s.tail_elem, wrote_non_doctype = false, true
+			continue
+		}
+		if s.html && f.n > 0 {
 			begin_line(s, level, pretty)
 			if first_lead && !pretty { ops_write.put_byte(s.out, '\n'); first_lead = false }
 			ops_write.put(s.out, tape.span_bytes(s.doc, f.lo, f.n))
-			s.tail_elem = false
-			if f.kind != .Doctype { wrote_non_doctype = true }
+			s.tail_elem, wrote_non_doctype = false, true
 			continue
 		}
 		body, is_line := ops_write.comment_body(s.doc, f)
@@ -388,6 +404,84 @@ write_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: in
 		s.tail_elem, wrote_non_doctype = false, true
 	}
 	return
+}
+
+@(private)
+valid_html_bytes :: proc "contextless" (b: []u8) -> bool #no_bounds_check {
+	p, end := raw_data(b), intrinsics.ptr_offset(raw_data(b), len(b))
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c == 0 { return false }
+		if c < 0x80 { i += 1; continue }
+		q, kind := spell.utf8_char(p[i:], end)
+		if kind != .None { return false }
+		i = intrinsics.ptr_sub(q, p)
+	}
+	return true
+}
+
+@(private)
+holds_html_doctype :: proc "contextless" (span: []u8) -> bool #no_bounds_check {
+	if len(span) < 10 || span[0] != '<' || span[1] != '!' || span[len(span) - 1] != '>' { return false }
+	if !fold_equal(raw_data(span)[2:], transmute([]u8)string("doctype")) { return false }
+	if !valid_html_bytes(span) { return false }
+	body := span[:len(span) - 1]
+	for c in body { if c == '>' { return false } }
+	i := 9
+	if i >= len(body) || !is_space(body[i]) { return false }
+	for i < len(body) && is_space(body[i]) { i += 1 }
+	name_lo := i
+	for i < len(body) && !is_space(body[i]) { i += 1 }
+	if i == name_lo { return false }
+	for i < len(body) && is_space(body[i]) { i += 1 }
+	if i == len(body) { return true }
+	if len(body) - i < 6 { return false }
+	is_public := fold_equal(raw_data(body)[i:], transmute([]u8)string("public"))
+	is_system := !is_public && fold_equal(raw_data(body)[i:], transmute([]u8)string("system"))
+	if !is_public && !is_system { return false }
+	i += 6
+	if i >= len(body) || !is_space(body[i]) { return false }
+	for i < len(body) && is_space(body[i]) { i += 1 }
+	if i >= len(body) || (body[i] != '"' && body[i] != '\'') { return false }
+	q := body[i]
+	i += 1
+	for i < len(body) && body[i] != q { i += 1 }
+	if i >= len(body) { return false }
+	i += 1
+	ws := false
+	for i < len(body) && is_space(body[i]) { ws = true; i += 1 }
+	if i == len(body) { return true }
+	if !is_public || !ws || (body[i] != '"' && body[i] != '\'') { return false }
+	q = body[i]
+	i += 1
+	for i < len(body) && body[i] != q { i += 1 }
+	if i >= len(body) { return false }
+	i += 1
+	for i < len(body) && is_space(body[i]) { i += 1 }
+	return i == len(body)
+}
+
+@(private)
+holds_html_instruction :: proc "contextless" (span: []u8) -> bool #no_bounds_check {
+	if len(span) < 4 || span[0] != '<' || span[1] != '?' || span[len(span) - 1] != '>' { return false }
+	if !valid_html_bytes(span) { return false }
+	if CLASS[span[2]] & C_ALPHA == 0 && span[2] != '_' { return false }
+	i := 3
+	for i < len(span) && (CLASS[span[i]] & C_ALNUM != 0 || span[i] == '-' || span[i] == '_') { i += 1 }
+	target := span[2:i]
+	if (len(target) == 3 && fold_equal(raw_data(target), transmute([]u8)string("xml"))) ||
+		(len(target) == 14 && fold_equal(raw_data(target), transmute([]u8)string("xml-stylesheet"))) {
+		return false
+	}
+	if i >= len(span) { return false }
+	if span[i] == '?' { return i + 2 == len(span) && span[i + 1] == '>' }
+	if span[i] == '>' { return i + 1 == len(span) }
+	if !is_space(span[i]) { return false }
+	for j := i + 1; j < len(span); j += 1 {
+		if span[j] == '>' { return j + 1 == len(span) }
+		if span[j] == '?' && j + 1 < len(span) && span[j + 1] == '>' { return j + 2 == len(span) }
+	}
+	return false
 }
 
 @(private)
@@ -480,12 +574,12 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			when FACTS {
 				if len(step.facts) != 0 {
 					for f in step.facts { if f.kind == .Attribute { w.dropped += {.Attribute} } }
-					if write_misc(s, step.facts, {.Doctype, .Comment, .Instruction}, 0, s.pretty, false) {
+					if write_misc(s, step.facts, {.Doctype, .Comment, .Instruction}, 0, s.pretty, false) && s.is_doc {
 						ops_write.put(out, transmute([]u8)string("\n\n")); s.wrote = false
 					}
 				}
 			}
-			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.pretty && is_document_root(doc, step.node) else .None})
+			_ = push_write_frame(s, Write_Frame{root = true, pretty = s.pretty, level = -1, ending = .Chain if s.pretty && s.is_doc else .None})
 			continue
 		}
 		parent_fr := &s.stack[s.stack_n - 1]
@@ -499,8 +593,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			arr_ok: bool
 			if is_cell { arr_name_raw, arr_ok = ops_write.text_of_token(w, w.cell) } else { arr_name_raw, arr_ok = ops_write.text_of(w, name_node) }
 			if !arr_ok { return }
-			if !s.html && !is_html_name(arr_name_raw) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
-			fr := Write_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level, in_foreign = parent.in_foreign}
+			if !s.html && !is_html_name(arr_name_raw, parent.in_foreign) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
+			fr := Write_Frame{name = name_node, array = true, pretty = parent.pretty, level = parent.level, in_foreign = parent.in_foreign, ns = parent.ns}
 			if len(arr_name_raw) <= len(fr.name_buf) {
 				copy(fr.name_buf[:len(arr_name_raw)], arr_name_raw)
 				fr.name_len = u8(len(arr_name_raw))
@@ -559,8 +653,15 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		}
 		defer if name_owned { delete(open_name, s.allocator) }
 
-		if !s.html && !is_html_name(name) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
+		ns := elem_ns(parent.ns, name)
+		elem_foreign := ns != .Html
+		if !s.html && !is_html_name(name, elem_foreign) { fail_node(w, name_node if name_node != tape.NO_NODE else step.node); return }
 		when FACTS {
+			if !s.html && .Namespace in doc.present {
+				want := tape.KNOWN_NAMESPACES[tape.Known_Namespace(ns)]
+				if got, p := tape.namespace(doc, step.node); p == .Found && got != want { w.dropped += {.Namespace} }
+				for f in step.facts { if f.kind == .Namespace && f.spelling != u16(ns) { w.dropped += {.Namespace} } }
+			}
 			if len(step.facts) != 0 {
 				for f in step.facts { if f.kind == .Doctype { w.dropped += {.Doctype} } }
 				_ = write_misc(s, step.facts, {.Comment, .Instruction}, level, parent.pretty && !parent.keeps, !step.first && !parent.text && !parent.keeps)
@@ -569,7 +670,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 
 		begin_line(s, level, parent.pretty && !parent.keeps)
 		ops_write.put_byte(out, '<'); ops_write.put(out, transmute([]u8)name)
-		when FACTS { if len(step.facts) != 0 && !put_attributes(s, step.facts) { fail_node(w, step.node); return } }
+		when FACTS { if len(step.facts) != 0 && !put_attributes(s, step.facts, elem_foreign) { fail_node(w, step.node); return } }
 		ops_write.put_byte(out, '>')
 		s.wrote, s.tail_elem = true, false
 
@@ -586,11 +687,13 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			if parent.ending == .Chain && is_last {
 				if name == "html" { child_ending = .Chain } else if name == "body" { child_ending = .Text }
 			}
+			next_ns := child_ns(ns, name)
 			frame := Write_Frame{
 				name = name_node, level = level,
 				pretty = parent.pretty && !has_txt && !keeps, text = has_txt,
-				in_foreign = parent.in_foreign || is_foreign_root(name), keeps = keeps,
+				in_foreign = next_ns != .Html, keeps = keeps,
 				raw = !parent.in_foreign && is_raw_name(name), closing = parent.pretty && !has_txt && !keeps, ending = child_ending,
+				ns = next_ns,
 			}
 			if !name_owned && len(name) <= len(frame.name_buf) {
 				copy(frame.name_buf[:len(name)], name)
@@ -632,7 +735,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 }
 
 @(private)
-put_attributes :: proc(s: ^Writing, facts: []tape.Fact) -> bool {
+put_attributes :: proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> bool {
 	out, doc := s.out, s.doc
 	for f in facts {
 		if f.kind != .Attribute { continue }
@@ -644,7 +747,7 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact) -> bool {
 		}
 		aname := decode_token_into(doc, kt, s.attr_buf[:nroom])
 		aval := decode_token_into(doc, vt, s.attr_buf[nroom:])
-		if !s.html && !is_attr_name_lower(aname) { return false }
+		if !s.html && !is_attr_name(aname, is_foreign) { return false }
 		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname); ops_write.put(out, transmute([]u8)string(`="`))
 		if !put_escaped(out, aval, true, s.ascii) { return false }
 		ops_write.put_byte(out, '"')
@@ -711,19 +814,42 @@ has_html_special :: #force_inline proc "contextless" (x: u64) -> bool {
 }
 
 @(private)
-is_html_name :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 || s[0] - 'a' >= 26 { return false }
-	for c in transmute([]u8)s { if c - 'A' < 26 || is_space(c) || c == '/' || c == '>' || c == 0 || c < 0x20 { return false } }
+is_html_name :: proc "contextless" (s: string, is_foreign := false) -> bool {
+	if len(s) == 0 { return false }
+	if is_foreign {
+		if (s[0] | 0x20) - 'a' >= 26 { return false }
+	} else if s[0] - 'a' >= 26 {
+		return false
+	}
+	for c in transmute([]u8)s {
+		if (!is_foreign && c - 'A' < 26) || is_space(c) || c == '/' || c == '>' || c == 0 || c < 0x20 { return false }
+	}
 	return true
 }
 
 @(private)
-is_attr_name_lower :: proc "contextless" (s: string) -> bool {
+is_attr_name :: proc "contextless" (s: string, is_foreign: bool) -> bool {
 	if len(s) == 0 { return false }
 	for c in transmute([]u8)s {
-		if c - 'A' < 26 || is_space(c) || c == 0 || c == '"' || c == '\'' || c == '>' || c == '/' || c == '=' || c == '<' || c < 0x20 { return false }
+		if (!is_foreign && c - 'A' < 26) || is_space(c) || c == 0 || c == '"' || c == '\'' || c == '>' || c == '/' || c == '=' || c == '<' || c < 0x20 { return false }
 	}
 	return true
+}
+
+@(private)
+elem_ns :: #force_inline proc "contextless" (parent_ns: Namespace, name: string) -> Namespace {
+	if parent_ns == .Html {
+		if name == "svg" { return .Svg }
+		if name == "math" { return .Math }
+	}
+	return parent_ns
+}
+
+@(private)
+child_ns :: #force_inline proc "contextless" (ns: Namespace, name: string) -> Namespace {
+	if ns == .Svg && (name == "foreignObject" || name == "desc" || name == "title") { return .Html }
+	if ns == .Math && (name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext") { return .Html }
+	return ns
 }
 
 @(private)

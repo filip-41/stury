@@ -100,6 +100,27 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 		base := runtime.type_info_base(f.ti)
 		#partial switch v in base.variant {
 		case ^runtime.Type_Info_String:
+			if v.encoding != .UTF_8 {
+				switch op {
+				case .Copy: return false, .Invalid_Argument
+				case .Equal:
+					if v.is_cstring {
+						x, y := (^cstring16)(f.a)^, (^cstring16)(f.b)^
+						if (x == nil) != (y == nil) { return false, nil }
+						if x != nil && x != y {
+							px, py := ([^]u16)(x), ([^]u16)(y)
+							for i := 0; ; i += 1 {
+								if px[i] != py[i] { return false, nil }
+								if px[i] == 0 { break }
+							}
+						}
+					} else if (^string16)(f.a)^ != (^string16)(f.b)^ {
+						return false, nil
+					}
+				case .Free, .Rebind:
+				}
+				continue
+			}
 			if v.is_cstring {
 				x, y := (^cstring)(f.a), (^cstring)(f.b)
 				switch op {

@@ -625,14 +625,28 @@ fill_struct_attributes :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v:
 @(private = "file")
 fill_attr_value :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawptr, ti: ^runtime.Type_Info) -> tape.Error {
 	cur_dst, cur_ti := dst, ti
+	seen: [32]^runtime.Type_Info = ---
+	nseen := 0
 	for {
 		base := runtime.type_info_base(cur_ti)
 		if u, is_u := base.variant.(^runtime.Type_Info_Union); is_u && len(u.variants) == 1 && !u.no_nil {
+			for s in seen[:nseen] {
+				if s == base { return tape.Bad_Option{"type"} }
+			}
+			if nseen >= len(seen) { return tape.Bad_Option{"type"} }
+			seen[nseen] = base
+			nseen += 1
 			set_union_tag(cur_dst, u, cur_ti.size, 1)
 			cur_ti = u.variants[0]
 			continue
 		}
 		if ptr, is_p := base.variant.(^runtime.Type_Info_Pointer); is_p && ptr.elem != nil {
+			for s in seen[:nseen] {
+				if s == base { return tape.Bad_Option{"type"} }
+			}
+			if nseen >= len(seen) { return tape.Bad_Option{"type"} }
+			seen[nseen] = base
+			nseen += 1
 			p := (^rawptr)(cur_dst)^
 			if p == nil {
 				bytes := alloc_tracked(cx, ptr.elem.size, ptr.elem.align) or_return
@@ -1456,18 +1470,37 @@ clone_token :: proc(cx: ^Doc_Cx, tok: tape.Token) -> (cloned: string, err: runti
 
 @(private = "file")
 can_be_list :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
-	work: [16]^runtime.Type_Info
+	work: [32]^runtime.Type_Info = ---
+	seen: [32]^runtime.Type_Info = ---
 	work[0] = ti
-	n := 1
+	n, nseen := 1, 0
 	for n > 0 {
 		n -= 1
-		#partial switch v in runtime.type_info_base(work[n]).variant {
+		base := runtime.type_info_base(work[n])
+		#partial switch v in base.variant {
 		case ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Slice, ^runtime.Type_Info_Array, ^runtime.Type_Info_Enumerated_Array, ^runtime.Type_Info_Bit_Set:
 			return true
 		case ^runtime.Type_Info_Pointer:
-			if v.elem != nil && n < len(work) { work[n] = v.elem; n += 1 }
+			if v.elem == nil { continue }
+			dup := false
+			for s in seen[:nseen] {
+				if s == base { dup = true; break }
+			}
+			if dup || nseen >= len(seen) { continue }
+			seen[nseen] = base
+			nseen += 1
+			if n < len(work) { work[n] = v.elem; n += 1 }
 		case ^runtime.Type_Info_Union:
-			for arm in v.variants { if n < len(work) { work[n] = arm; n += 1 } }
+			dup := false
+			for s in seen[:nseen] {
+				if s == base { dup = true; break }
+			}
+			if dup || nseen >= len(seen) { continue }
+			seen[nseen] = base
+			nseen += 1
+			for arm in v.variants {
+				if n < len(work) { work[n] = arm; n += 1 }
+			}
 		}
 	}
 	return false

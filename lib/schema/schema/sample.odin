@@ -230,24 +230,61 @@ spend :: proc(g: ^Gen, n: int) -> bool { g.room -= n; return g.room >= 0 }
 takes :: proc "contextless" (k: rules.Kinds, of: rules.Kind) -> bool { return of in k || (of == .Integer && .Number in k) }
 
 @(private = "file")
-flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, p: Part, hops: int) -> bool {
-	if p.node == rules.NONE { return true }
-	if hops > 32 { return false }
-	append(out, p)
-	n := &g.d.nodes[p.node]
-	if r, ok := n.ref.?; ok && !flatten_parts(g, out, {node = r}, hops + 1) { return false }
-	if r, ok := n.dynamic_ref.?; ok && !flatten_parts(g, out, {node = r}, hops + 1) { return false }
-	for a in n.all_of { if !flatten_parts(g, out, {node = a}, hops + 1) { return false } }
-	for arms in ([2][]rules.Node_Index{n.any_of, n.one_of}) {
-		if len(arms) > 0 && !flatten_parts(g, out, {node = arms[below(g, len(arms))]}, hops + 1) { return false }
+Flatten_Seen :: struct {
+	inline_buf: [16]rules.Node_Index,
+	inline_n:   int,
+	overflow:   map[rules.Node_Index]struct{},
+}
+
+@(private = "file")
+flatten_seen_add :: proc(seen: ^Flatten_Seen, node: rules.Node_Index, a: runtime.Allocator) -> bool {
+	if seen.overflow.allocator.procedure == nil {
+		for x in seen.inline_buf[:seen.inline_n] {
+			if x == node { return false }
+		}
+		if seen.inline_n < len(seen.inline_buf) {
+			seen.inline_buf[seen.inline_n] = node
+			seen.inline_n += 1
+			return true
+		}
+		seen.overflow = make(map[rules.Node_Index]struct{}, 32, a)
+		for x in seen.inline_buf { seen.overflow[x] = {} }
 	}
-	if test, ok := n.cond.test.?; ok {
-		then, has_then := n.cond.then.?
-		other, has_other := n.cond.other.?
-		if below(g, 2) == 0 {
-			if !flatten_parts(g, out, {node = test}, hops + 1) || (has_then && !flatten_parts(g, out, {node = then}, hops + 1)) { return false }
-		} else if has_other && !flatten_parts(g, out, {node = other}, hops + 1) {
-			return false
+	if node in seen.overflow { return false }
+	seen.overflow[node] = {}
+	return true
+}
+
+@(private = "file")
+flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^Flatten_Seen, start: rules.Node_Index) -> bool {
+	if start == rules.NONE { return true }
+	stack := make([dynamic]rules.Node_Index, 0, 16, g.scratch)
+	children := make([dynamic]rules.Node_Index, 0, 8, g.scratch)
+	append(&stack, start)
+	for len(stack) > 0 {
+		cur := pop(&stack)
+		if cur == rules.NONE || !flatten_seen_add(seen, cur, g.scratch) { continue }
+		append(out, Part{node = cur})
+		n := &g.d.nodes[cur]
+		clear(&children)
+		if r, ok := n.ref.?; ok { append(&children, r) }
+		if r, ok := n.dynamic_ref.?; ok { append(&children, r) }
+		for a in n.all_of { append(&children, a) }
+		for arms in ([2][]rules.Node_Index{n.any_of, n.one_of}) {
+			if len(arms) > 0 { append(&children, arms[below(g, len(arms))]) }
+		}
+		if test, ok := n.cond.test.?; ok {
+			then, has_then := n.cond.then.?
+			other, has_other := n.cond.other.?
+			if below(g, 2) == 0 {
+				append(&children, test)
+				if has_then { append(&children, then) }
+			} else if has_other {
+				append(&children, other)
+			}
+		}
+		for i := len(children) - 1; i >= 0; i -= 1 {
+			append(&stack, children[i])
 		}
 	}
 	return true
@@ -260,9 +297,10 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 	}
 	if depth < -6 || !spend(g, 1) { return }
 	all := make([dynamic]Part, g.scratch)
+	seen: Flatten_Seen
 	for p in given {
-		if p.extra != nil { append(&all, p) }
-		if !flatten_parts(g, &all, p, 0) { return }
+		if p.extra != nil { append(&all, Part{node = rules.NONE, extra = p.extra}) }
+		if !flatten_parts(g, &all, &seen, p.node) { return }
 	}
 	for p in all {
 		if p.node == rules.NONE { continue }
@@ -629,7 +667,8 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 				if dn, has_dn := dep.node.?; has_dn && !seen_deps[dn] {
 					seen_deps[dn] = true
 					dep_parts := make([dynamic]Part, g.scratch)
-					if flatten_parts(g, &dep_parts, {node = dn}, 0) {
+					dep_seen: Flatten_Seen
+					if flatten_parts(g, &dep_parts, &dep_seen, dn) {
 						for dp in dep_parts {
 							if dp.node == rules.NONE { continue }
 							if !takes(g.d.nodes[dp.node].kinds, .Object) { g.culprit = dp.node; return }

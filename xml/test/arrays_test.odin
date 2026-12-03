@@ -401,6 +401,21 @@ xml_arrays_refuses_partial_and_non_xml_docs :: proc(t: ^testing.T) {
 		ndoc.nodes[0] = {n = 1, kind = .Object, role = .Value}
 		testing.expect_value(t, xml.normalize_arrays(&ndoc, .Always), tape.Error(tape.Bad_Option{"format"}))
 	}
+
+	// Non-XML format sharing `Options_Family.Xml` (such as HTML) must be refused cleanly without corrupting `Html_Ext`.
+	{
+		html_fmt := tape.Format{name = "html", id = tape.FORMAT_ID_HTML, options = .Xml}
+		hdoc := tape.Document{
+			format = &html_fmt,
+			nodes  = make([]tape.Node, 3),
+		}
+		defer delete(hdoc.nodes)
+		hdoc.nodes[0] = {n = 3, kind = .Object, role = .Value}
+		hdoc.nodes[1] = {n = 1, kind = .String, role = .Key}
+		hdoc.nodes[2] = {n = 1, kind = .Null, role = .Value}
+		testing.expect_value(t, xml.normalize_arrays(&hdoc, .Always), tape.Error(tape.Bad_Option{"format"}))
+		testing.expect_value(t, len(hdoc.nodes), 3)
+	}
 }
 
 @(test)

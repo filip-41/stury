@@ -90,6 +90,7 @@ Css_Frame :: struct {
 	using frame: Frame,
 	doc:         query.Value,
 	mat:         query.Value,
+	db:          ^query.Doc_Block, // pinned snapshot/base Doc_Block that `found` indexes into, kept alive by `mat` or `doc`
 	path:        query.Value,
 	found:       css.Found,
 	i:           int,
@@ -172,7 +173,7 @@ start_css :: proc(m: ^Machine, r: ^Regs, sel_val: query.Value) {
 	if f == nil {
 		return
 	}
-	f.doc, f.mat, f.path, f.found, f.i = r.input, mat_val, r.path, found, 0
+	f.doc, f.mat, f.db, f.path, f.found, f.i = r.input, mat_val, d, r.path, found, 0
 	moved_mat, moved_found = true, true
 	r.input, r.path = query.ABSENT, query.ABSENT
 	env_release(m, r.env)
@@ -191,14 +192,7 @@ resume_css :: proc(m: ^Machine, r: ^Regs, f: ^Css_Frame) {
 	}
 	match := f.found.matches[f.i]
 	f.i += 1
-	d: ^query.Doc_Block
-	if f.mat.kind == .Node {
-		d = (^query.Doc_Block)(f.mat.p)
-	} else if f.doc.kind == .Overlay {
-		_, d, _, _, _ = query.overlay_css_origin(h, f.doc)
-	} else {
-		d = (^query.Doc_Block)(f.doc.p)
-	}
+	d := f.db
 	v, s := query.node_at(h, d, match.value)
 	vp := query.ABSENT
 	if s == .Ok && f.track {

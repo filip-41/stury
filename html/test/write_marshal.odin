@@ -84,8 +84,9 @@ an_html_document_is_written_as_xml_with_its_doctype :: proc(t: ^testing.T) {
 	text, dropped, werr := xml.write(&doc, .Xml)
 	defer delete(text)
 	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, dropped, tape.Facts{.Doctype, .Namespace})
-	testing.expect_value(t, string(text), "<!--h--><html><head/><body><p>x</p></body></html>")
+	testing.expect_value(t, dropped, tape.Facts{})
+	testing.expect_value(t, string(text), `<!DOCTYPE html><!--h--><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>x</p></body></html>`)
+	testing.expect_value(t, xml.validate(text), nil)
 }
 
 @(test)
@@ -985,8 +986,9 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 		xtxt, dropped, xerr := xml.write(&hdoc, .Xml)
 		defer delete(xtxt)
 		testing.expect_value(t, xerr, nil)
-		testing.expect_value(t, dropped, tape.Facts{.Namespace})
-		testing.expect_value(t, string(xtxt), `<html><head/><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled=""/></body></html>`)
+		testing.expect_value(t, dropped, tape.Facts{})
+		testing.expect_value(t, string(xtxt), `<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled=""/></body></html>`)
+		testing.expect_value(t, xml.validate(xtxt), nil)
 	}
 
 	// 2. XML -> HTML preserves attributes and comments.
@@ -1026,5 +1028,71 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 		defer delete(jtxt)
 		testing.expect_value(t, werr, nil)
 		testing.expect_value(t, string(jtxt), `{"div":{"#text":["hello "," tail"],"b":["1","2"]}}`)
+	}
+}
+
+@(test)
+xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. XML -> HTML preserves DOCTYPE, PIs (leading, inner, foot), and XHTML/SVG/MathML namespaces + foreign camelCase attrs.
+	{
+		src := `<!DOCTYPE html><?pi head?><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><?pi inner?><p>hi</p><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle r="1"/></svg><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math><?pi foot?></body></html>`
+		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, xerr, nil)
+
+		htxt, dropped, herr := html.write(&xdoc, .Html)
+		defer delete(htxt)
+		testing.expectf(t, herr == nil && dropped == {}, "xml->html: err=%v dropped=%v out=%q", herr, dropped, string(htxt))
+		testing.expect(t, strings.contains(string(htxt), "<!DOCTYPE html>"))
+		testing.expect(t, strings.contains(string(htxt), "<?pi head?>"))
+		testing.expect(t, strings.contains(string(htxt), "<?pi inner?>"))
+		testing.expect(t, strings.contains(string(htxt), "<?pi foot?>"))
+		testing.expect(t, strings.contains(string(htxt), `viewBox="0 0 10 10"`))
+
+		hdoc, hberr := html.build(htxt, .Html)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, hberr, nil)
+		testing.expect(t, .Doctype in hdoc.present)
+		testing.expect(t, .Instruction in hdoc.present)
+		testing.expect(t, .Instruction_Foot in hdoc.present)
+		svg_n, svg_ok := testkit.member_at(&hdoc, {"html", "body", "svg"})
+		testing.expect(t, svg_ok)
+		svg_ns, svg_p := tape.namespace(&hdoc, svg_n)
+		testing.expectf(t, svg_p == .Found && svg_ns == tape.KNOWN_NAMESPACES[.Svg], "svg ns: %v %q", svg_p, svg_ns)
+		math_n, math_ok := testkit.member_at(&hdoc, {"html", "body", "math"})
+		testing.expect(t, math_ok)
+		math_ns, math_p := tape.namespace(&hdoc, math_n)
+		testing.expectf(t, math_p == .Found && math_ns == tape.KNOWN_NAMESPACES[.Mathml], "math ns: %v %q", math_p, math_ns)
+	}
+
+	// 2. XML -> HTML fragment preserves valid PIs and cleanly drops XML-only DTD internal subset, xml-stylesheet PI, and custom namespaces.
+	{
+		src := `<!DOCTYPE html [<!ENTITY x "1">]><?xml-stylesheet type="text/css"?><?ok yes?><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><div xmlns="http://example.com/custom">v</div></body></html>`
+		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, xerr, nil)
+
+		htxt, dropped, herr := html.write(&xdoc, .Html)
+		defer delete(htxt)
+		testing.expectf(t, herr == nil, "xml->html drop: err=%v", herr)
+		testing.expect_value(t, dropped, tape.Facts{.Doctype, .Instruction, .Namespace})
+		testing.expect(t, !strings.contains(string(htxt), "<!ENTITY"))
+		testing.expect(t, !strings.contains(string(htxt), "xml-stylesheet"))
+		testing.expect(t, strings.contains(string(htxt), "<?ok yes?>"))
+	}
+
+	// 3. XML fragment (non-html root) drops DOCTYPE (HTML fragment parser ignores it) but preserves valid PI without spurious blank line.
+	{
+		src := `<!DOCTYPE r><?ok frag?><r><p>x</p></r>`
+		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, xerr, nil)
+
+		htxt, dropped, herr := html.write(&xdoc, .Fragment)
+		defer delete(htxt)
+		testing.expectf(t, herr == nil && dropped == {.Doctype}, "xml frag->html: err=%v dropped=%v out=%q", herr, dropped, string(htxt))
+		testing.expect_value(t, string(htxt), `<?ok frag?><r><p>x</p></r>`)
 	}
 }

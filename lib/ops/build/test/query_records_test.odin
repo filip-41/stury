@@ -968,3 +968,76 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect(t, okb && pb == .Found && node_text_raw(&qb, nb) == "2")
 	}
 }
+
+// `query_emit_all_loop` on an object containing container keys (`[1, 2]` and `{"k": 3}`) must advance past
+// each container key with its subtree size instead of `k + 1`.
+@(test)
+query_all_on_object_with_container_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := transmute([]u8)string("12firstk3secondsthird")
+	nodes := [?]tape.Node{
+		{lo = 0, n = 12, kind = .Object, role = .Value, spelling = 3},
+		// Member 0: key `[1, 2]` (3 nodes) -> value `"first"` (at index 4)
+		{lo = 0, n = 3, kind = .Array, role = .Key, spelling = 2},
+		{lo = 0, n = 1, kind = .Number, role = .Value},
+		{lo = 1, n = 1, kind = .Number, role = .Value},
+		{lo = 2, n = 5, kind = .String, role = .Value},
+		// Member 1: key `{"k": 3}` (3 nodes) -> value `"second"` (at index 8)
+		{lo = 7, n = 3, kind = .Object, role = .Key, spelling = 1},
+		{lo = 7, n = 1, kind = .String, role = .Key},
+		{lo = 8, n = 1, kind = .Number, role = .Value},
+		{lo = 9, n = 6, kind = .String, role = .Value},
+		// Member 2: scalar key `"s"` -> value `"third"` (at index 11)
+		{lo = 15, n = 1, kind = .String, role = .Key},
+		{lo = 16, n = 5, kind = .String, role = .Value},
+	}
+	// Fix root node count to actual len(nodes) == 11.
+	doc_nodes := nodes
+	doc_nodes[0].n = u32(len(doc_nodes))
+	doc := tape.Document{src = src, nodes = doc_nodes[:], format = &MOCK_FMT}
+
+	// 1. Single-path SIMPLE fast path (`All{}`).
+	{
+		p_all := []tape.Step{tape.All{}}
+		dm, derr := tape.demand_of([][]tape.Step{p_all})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dm)
+
+		qdoc, qerr := build.query({&doc, nil}, &dm)
+		testing.expect_value(t, qerr, nil)
+		defer tape.destroy(&qdoc)
+
+		want := [?]string{"first", "second", "third"}
+		for w, idx in want {
+			n, pr, ok := tape.answer({&qdoc, nil}, 0, idx)
+			testing.expectf(t, ok && pr == .Found && node_text_raw(&qdoc, n) == w, "simple All[%d]: got %q want %q", idx, node_text_raw(&qdoc, n), w)
+		}
+		_, _, extra := tape.answer({&qdoc, nil}, 0, len(want))
+		testing.expect(t, !extra)
+	}
+
+	// 2. Multi-path non-SIMPLE `query_emit_all_loop` (empty root path `{}` alongside `{All{}}`).
+	{
+		p_root := []tape.Step{}
+		p_all := []tape.Step{tape.All{}}
+		dm, derr := tape.demand_of([][]tape.Step{p_root, p_all})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dm)
+
+		qdoc, qerr := build.query({&doc, nil}, &dm)
+		testing.expect_value(t, qerr, nil)
+		defer tape.destroy(&qdoc)
+
+		nr, pr, okr := tape.answer({&qdoc, nil}, 0, 0)
+		testing.expect(t, okr && pr == .Found && nr == tape.ROOT)
+
+		want := [?]string{"first", "second", "third"}
+		for w, idx in want {
+			n, p, ok := tape.answer({&qdoc, nil}, 1, idx)
+			testing.expectf(t, ok && p == .Found && node_text_raw(&qdoc, n) == w, "multi All[%d]: got %q want %q", idx, node_text_raw(&qdoc, n), w)
+		}
+		_, _, extra := tape.answer({&qdoc, nil}, 1, len(want))
+		testing.expect(t, !extra)
+	}
+}

@@ -222,7 +222,8 @@ out_start :: proc(out: ^Out, allocator: runtime.Allocator, sink: io.Writer, hint
 	return nil
 }
 
-// Reserves at least `n` bytes (`n <= ROOM_MAX`) at the cursor. Invariant: `out.buf != nil && out.size >= ROOM_MAX`.
+// Reserves at least `n` bytes (`n <= ROOM_MAX`) at the cursor. Returns `nil` if a failed short resize dropped `out.buf`;
+// callers writing through the returned pointer should check `out.err != nil || p == nil`.
 room :: #force_inline proc(out: ^Out, n: int) -> [^]u8 #no_bounds_check {
 	if out.size - out.cursor < n {
 		return refill(out, n)

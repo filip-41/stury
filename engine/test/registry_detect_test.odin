@@ -305,6 +305,7 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 		{"toml kv", transmute([]u8)string("# header\ntitle = \"hello\"\ncount = 42\n"), .Toml_1_1, .Single, true},
 		{"toml bare dashes", transmute([]u8)string("--- = 1\n"), .Toml_1_1, .Single, true},
 		{"toml 1.1", transmute([]u8)string("a = {\n  x = 1,\n  y = 2,\n}\n"), .Toml_1_1, .Single, true},
+		{"toml invalid", transmute([]u8)string("[bad\nx = 1\n"), .Json, .Single, false},
 		{"xml", transmute([]u8)string(`<?xml version="1.0"?><root id="1"><item>v</item></root>`), .Xml, .Single, true},
 		{"html5", transmute([]u8)string("<!DOCTYPE html><html><body><p>hi</p></body></html>"), .Html, .Single, true},
 		{"yaml doc", transmute([]u8)string("---\nname: stury\n"), .Yaml, .Single, true},

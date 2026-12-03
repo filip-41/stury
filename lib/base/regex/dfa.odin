@@ -89,8 +89,8 @@ matched_row :: #force_inline proc(d: ^Dfa) -> uintptr {
 }
 
 // Whether `d`'s program matches in `s` at or after byte `start`. `judged` is false when the text holds a byte that does
-// not begin a valid UTF-8 character there, or `start` is inside a character. The backtracker's steps decide then.
-dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: bool, judged: bool) {
+// not begin a valid UTF-8 character there, or `start` is inside a character, or `budget` ran out during skipping.
+dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) -> (found: bool, judged: bool) {
 	if start > len(s) {
 		return false, true
 	}
@@ -102,9 +102,9 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: b
 	st: uintptr
 	read: bool
 	if d.start_end > 0 {
-		st, read = scan_whether(d, s, d.starts[before], start, end, true)
+		st, read = scan_whether(d, s, d.starts[before], start, end, true, budget)
 	} else {
-		st, read = scan_whether(d, s, d.starts[before], start, end, false)
+		st, read = scan_whether(d, s, d.starts[before], start, end, false, nil)
 	}
 	if !read {
 		return false, false
@@ -120,7 +120,7 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: b
 // match is left or a match is found. With `$SKIP` it jumps from a start row to the next place a match can start.
 // `judged` is false as in `dfa_search`.
 @(private = "file")
-scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP: bool) -> (row: uintptr, judged: bool) {
+scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
 	stop := lanes_stop(i, end)
@@ -128,7 +128,10 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 		for st > matched && i < stop {
 			when SKIP {
 				if st < d.start_end {
-					if i = skip_to_lead(d, s, i); i < 0 {
+					if i = skip_to_lead(d, s, i, budget); i < 0 {
+						if budget != nil && budget.exceeded {
+							return st, false
+						}
 						return dead_row(d.table), true
 					}
 					before, valid := class_before(d, s, i)
@@ -177,7 +180,7 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 // search visits. `first` is the earliest place the match that ends at `end` can start: the place a skip last landed on
 // before that end, since the starts before it were skipped over and over invalid UTF-8 may lie inside a character.
 // `judged` is false as in `dfa_search`.
-dfa_first :: proc(d: ^Dfa, s: string, start: int) -> (end, reach, first: int, judged: bool) {
+dfa_first :: proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) -> (end, reach, first: int, judged: bool) {
 	end, first = -1, start
 	landing := start
 	if start > len(s) {
@@ -194,7 +197,10 @@ dfa_first :: proc(d: ^Dfa, s: string, start: int) -> (end, reach, first: int, ju
 	i := start
 	for st != dead && i < last {
 		if st < d.first_end {
-			if i = skip_to_lead(d, s, i); i < 0 {
+			if i = skip_to_lead(d, s, i, budget); i < 0 {
+				if budget != nil && budget.exceeded {
+					return -1, start, start, false
+				}
 				return -1, start, start, true
 			}
 			here, valid := class_before(d, s, i)
@@ -284,17 +290,17 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 	return start, start >= 0
 }
 
-// Returns the next place from `i` where a match can start, or -1 for none. Only a program with a known head enters a
-// start row (`start_end` / `first_end` is 0 otherwise).
+// Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
+// known head enters a start row (`start_end` / `first_end` is 0 otherwise).
 @(private = "file")
-skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int) -> int {
+skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, budget: ^Step_Budget) -> int {
 	h := d.head
 	if d.anchored {
 		lead := h.exact[0] == s[i] if h.kind == .Exact else has_bit(h.set[:], int(s[i]))
 		return i if lead else -1
 	}
 	if h.kind == .Exact {
-		k := skip_exact(s[i:], h.exact)
+		k := skip_exact_budget(s[i:], h.exact, budget)
 		return i + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, i)

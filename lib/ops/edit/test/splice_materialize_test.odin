@@ -1034,3 +1034,154 @@ materialize_decodes_name_decodes_attribute :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found)
 }
+
+// `materialize_subtree` on an untouched object containing container keys (`[1, 2]` and `{"k": 3}`) must advance
+// past each container key with `node_after` and emit the container key subtree cleanly before its value.
+@(test)
+materialize_object_with_container_keys :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	src := transmute([]u8)string("12valk3in4a10")
+	nodes := [?]tape.Node{
+		{lo = 0, n = 13, kind = .Object, role = .Value, spelling = 3},
+		// Member 0: key `[1, 2]` -> value `"val"`
+		{lo = 0, n = 3, kind = .Array, role = .Key, spelling = 2},
+		{lo = 0, n = 1, kind = .Number, role = .Value},
+		{lo = 1, n = 1, kind = .Number, role = .Value},
+		{lo = 2, n = 3, kind = .String, role = .Value},
+		// Member 1: key `{"k": 3}` -> value `{"in": 4}`
+		{lo = 5, n = 3, kind = .Object, role = .Key, spelling = 1},
+		{lo = 5, n = 1, kind = .String, role = .Key},
+		{lo = 6, n = 1, kind = .Number, role = .Value},
+		{lo = 7, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 7, n = 2, kind = .String, role = .Key},
+		{lo = 9, n = 1, kind = .Number, role = .Value},
+		// Member 2: scalar key `"a"` -> value `10`
+		{lo = 10, n = 1, kind = .String, role = .Key},
+		{lo = 11, n = 2, kind = .Number, role = .Value},
+	}
+	doc := tape.Document{src = src, nodes = nodes[:], format = &MOCK_JSON_FMT}
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+	defer edit.destroy(&ov)
+	rh, rerr := edit.ensure_root(&ov)
+	testing.expect_value(t, rerr, nil)
+
+	mat, merr := edit.materialize_subtree(&ov, rh, tape.ROOT, {}, alloc)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy_document(&mat)
+
+	testing.expect_value(t, len(mat.nodes), len(nodes))
+	testing.expect_value(t, mat.nodes[0].n, u32(len(nodes)))
+	testing.expect_value(t, tape.child_count(&mat, tape.ROOT, mat.nodes[0]), 3)
+	// Member 0: container key `[1, 2]` (indices 1..3), value `"val"` (index 4)
+	testing.expect(t, mat.nodes[1].kind == .Array && mat.nodes[1].role == .Key && mat.nodes[1].n == 3)
+	testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[4].lo, mat.nodes[4].n)), "val")
+	// Member 1: container key `{"k": 3}` (indices 5..7), value `{"in": 4}` (indices 8..10)
+	testing.expect(t, mat.nodes[5].kind == .Object && mat.nodes[5].role == .Key && mat.nodes[5].n == 3)
+	testing.expect(t, mat.nodes[8].kind == .Object && mat.nodes[8].role == .Value && mat.nodes[8].n == 3)
+	testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[9].lo, mat.nodes[9].n)), "in")
+	testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[10].lo, mat.nodes[10].n)), "4")
+	// Member 2: scalar key `"a"` (index 11), value `10` (index 12)
+	testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[11].lo, mat.nodes[11].n)), "a")
+	testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[12].lo, mat.nodes[12].n)), "10")
+}
+
+// `splice_document` must reject `.Cut` documents, compute `root_close` using only splices at or before `base.root_close`,
+// and preserve spanless (`f.n == 0`) facts like `.Style` and `.Namespace` attached to `m.old_start`.
+@(test)
+splice_document_cut_root_close_and_spanless_facts :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. `.Cut` document is refused cleanly.
+	{
+		doc, derr := mj_build(transmute([]u8)string(`{"a": 1}`), alloc)
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy_document(&doc)
+		doc.flags += {.Cut}
+		res := edit.Commit_Result{bytes = doc.src}
+		_, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		ref, is_ref := serr.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Partial_Document)
+	}
+
+	// 2. Splicing bytes AFTER `base.root_close` (e.g. a trailing foot comment) must NOT shift `root_close`,
+	//    while splicing BEFORE `base.root_close` DOES shift `root_close`.
+	{
+		src := transmute([]u8)string("{\"a\": 1, \"b\": 2} // old\n")
+		doc, derr := mj_build(src, alloc)
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy_document(&doc)
+		testing.expect_value(t, doc.root_close, u64(16))
+
+		a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		b_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
+
+		// Splice 0 edits `"a"` inside root (`1` -> `1234`, delta +3).
+		// Splice 1 edits trailing comment `[17, 23)` past `base.root_close = 16` (`// old` -> `// much longer foot`, delta +13).
+		splices := [2]edit.Splice{
+			{lo = alo, hi = ahi, text = transmute([]u8)string("1234"), seq = 0, base_node = a_n, flags = {.Subtree_Only}},
+			{lo = 17, hi = 23, text = transmute([]u8)string("// much longer foot"), seq = 1, base_node = b_n, flags = {.Subtree_Only}},
+		}
+		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+		testing.expect_value(t, aerr, nil)
+		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		defer edit.destroy_commit_result(&res)
+
+		// Custom fragment walker: walks normal JSON slice for splice 0, keeps original `b_n` scalar for trailing-comment splice 1.
+		trailing_walk :: proc(_: rawptr, new_src: []u8, dst: edit.Byte_Range, ctx: edit.Fragment_Context, a: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
+			if new_src[dst.lo] == '/' {
+				ns := make([]tape.Node, 1, a)
+				ns[0] = ctx.base.nodes[ctx.base_node]
+				ns[0].lo += 3 // shifted by splice 0
+				return edit.Fragment_Tape{nodes = ns, allocator = a}, nil
+			}
+			return mj_walk_fragment(nil, new_src, dst, ctx, a)
+		}
+		spliced, serr := edit.splice_document(&doc, &res, {}, trailing_walk, nil, mj_full_build, nil, alloc)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy_document(&spliced)
+		// `root_close` must shift ONLY by +3 (16 -> 19), NOT by +3 + 13 = +16 (32)!
+		testing.expect_value(t, spliced.root_close, u64(19))
+	}
+
+	// 3. Spanless facts (`f.n == 0`: `.Style` and `.Namespace`) attached to `m.old_start` must survive clean splice.
+	{
+		src := transmute([]u8)string(`{"a": 1, "b": 2}`)
+		doc, derr := mj_build(src, alloc)
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy_document(&doc)
+
+		a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
+		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
+
+		facts := make([]tape.Fact, 2, alloc)
+		facts[0] = {node = a_n, lo = alo, n = 0, kind = .Namespace, spelling = u16(tape.Known_Namespace.Svg)}
+		facts[1] = {node = a_n, lo = alo, n = 0, kind = .Style, value_at = u32(tape.Style.Hex)}
+		doc.facts = facts
+		doc.present += {.Namespace, .Style}
+
+		splices := [1]edit.Splice{
+			{lo = alo, hi = ahi, text = transmute([]u8)string("42"), seq = 0, base_node = a_n, flags = {.Subtree_Only}},
+		}
+		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+		testing.expect_value(t, aerr, nil)
+		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		defer edit.destroy_commit_result(&res)
+
+		spliced, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy_document(&spliced)
+
+		testing.expect(t, .Namespace in spliced.present && .Style in spliced.present)
+		testing.expect_value(t, len(spliced.facts), 2)
+		if len(spliced.facts) == 2 {
+			testing.expect(t, spliced.facts[0].kind == .Namespace && spliced.facts[0].node == a_n && spliced.facts[0].n == 0 && spliced.facts[0].lo == alo)
+			testing.expect(t, spliced.facts[1].kind == .Style && spliced.facts[1].node == a_n && spliced.facts[1].n == 0 && spliced.facts[1].lo == alo)
+		}
+	}
+}

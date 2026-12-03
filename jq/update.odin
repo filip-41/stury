@@ -250,7 +250,7 @@ update_next :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 			f.state, s = jq_set_path(h, f.state, p, query.retain(f.x))
 		} else {
 			cur: query.Value
-			cur, s = query.get_path(h, f.state, p)
+			cur, s = jq_get_path(h, f.state, p)
 			if s == .Ok && (n.op == .Modify || n.op == .Add) && f.i + 1 == len(paths) {
 				s = take_container(h, f, p, cur)
 			}
@@ -329,7 +329,7 @@ take_container :: proc(h: ^query.Heap, f: ^Update_Frame, p, cur: query.Value) ->
 		}
 	}
 	s: query.Status
-	f.state, s = query.set_path(h, f.state, p, query.NULL)
+	f.state, s = jq_set_path(h, f.state, p, query.NULL)
 	if s != .Ok {
 		query.release(h, cur)
 	}

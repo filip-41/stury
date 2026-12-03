@@ -2,6 +2,8 @@
 // formats, patterns, bounded integers, invalid single-rule samples, and `.No_Sample`.
 package schema_test
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
@@ -233,4 +235,31 @@ sample_uri_template_prefix_contains_multipleof_minprops :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, saw_dep, "expected Error.path to traverse dependentSchemas, got %v", nerr.path)
 	}
+}
+
+@(test)
+sample_allof_ref_diamond_dag_runs_in_linear_time :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 32-level allOf/$ref diamond DAG has 2^32 paths without visited-node memoization.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{`)
+	for i in 0 ..< 32 {
+		fmt.sbprintf(&b, `"d%d":{{"allOf":[{{"$ref":"#/$defs/d%d"}},{{"$ref":"#/$defs/d%d"}}]}},`, i, i + 1, i + 1)
+	}
+	strings.write_string(&b, `"d32":{"type":"integer","minimum":7,"maximum":7}},"$ref":"#/$defs/d0"}`)
+
+	c := compile_or_fail(t, strings.to_string(b))
+	defer schema.destroy(c)
+
+	out, err := schema.sample(c.description, {seed = 1, count = 3})
+	defer schema.error_destroy(&err)
+	testing.expectf(t, err.kind == .None, "diamond sample failed: %v (%s)", err.kind, err.message)
+	defer samples_destroy(out)
+	testing.expect_value(t, len(out), 3)
+	for &d in out {
+		testing.expect_value(t, written(t, &d), "7")
+	}
+	expect_samples_valid(t, c, out)
 }

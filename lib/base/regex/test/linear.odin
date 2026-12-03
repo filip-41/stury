@@ -177,3 +177,170 @@ test_empty_stack_rep_and_linebreak_respect_steps :: proc(t: ^testing.T) {
 		testing.expectf(t, spent <= 6, "%q spent %d of 5", pattern, spent)
 	}
 }
+
+// Backref and subexpression-call DAGs in look-behind fixed-length analysis compile in linear time rather than O(2^n).
+@(test)
+test_fixed_length_dag_memoized :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. 30-level backref doubling DAG: `(a)(\1\1)(\2\2)...(\29\29)(?<=\30)` has fixed length 2^29.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)")
+		for i in 1 ..= 29 {
+			strings.write_string(&b, "(\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, "\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ")")
+		}
+		strings.write_string(&b, "(?<=\\30)")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "")
+	}
+	// 2. 32-level backref doubling DAG overflows i32 (2^31) and is rejected cleanly in linear time.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)")
+		for i in 1 ..= 31 {
+			strings.write_string(&b, "(\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, "\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ")")
+		}
+		strings.write_string(&b, "(?<=\\32)")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "invalid pattern in look-behind")
+	}
+	// 3. 40-level zero-length backref DAG (never overflows i32) compiles and matches cleanly.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "()")
+		for i in 1 ..= 40 {
+			strings.write_string(&b, "(\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, "\\")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ")")
+		}
+		strings.write_string(&b, "(?<=\\41)x")
+		got := search(strings.to_string(b), "x", flags = {})
+		testing.expectf(t, got.err == "" && got.lo == 0 && got.hi == 1, "got %v", got)
+	}
+	// 4. 30-level call doubling DAG inside look-behind compiles in linear time.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)")
+		for i in 1 ..= 29 {
+			strings.write_string(&b, "(\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">)")
+		}
+		strings.write_string(&b, "(?<=\\g<30>)")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "")
+	}
+	// 5. Mutual backref cycle is not mis-cached across differing open-group sets.
+	testing.expect_value(t, compile_message(`(?<g1>a|\2)(?<g2>\1)(?<=\2\1)`, {}), "invalid pattern in look-behind")
+}
+
+// Call DAGs in `check_calls` / `recursion_of` compile or reject in linear time rather than O(2^n).
+@(test)
+test_recursion_check_dag_memoized :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. Non-recursive 30-level call doubling DAG: `(a)(\g<1>\g<1>)...(\g<30>\g<30>)\g<30>`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a)")
+		for i in 1 ..= 30 {
+			strings.write_string(&b, "(\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">)")
+		}
+		strings.write_string(&b, "\\g<31>")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "")
+	}
+	// 2. Terminating recursive 30-level call DAG compiles cleanly in linear time.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a\\g<31>|b)")
+		for i in 1 ..= 30 {
+			strings.write_string(&b, "(\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">)")
+		}
+		strings.write_string(&b, "\\g<31>")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "")
+	}
+	// 3. Left-recursive 30-level call DAG is rejected as endless recursion in linear time.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "(a?\\g<31>|b)")
+		for i in 1 ..= 30 {
+			strings.write_string(&b, "(\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">\\g<")
+			strings.write_int(&b, i)
+			strings.write_string(&b, ">)")
+		}
+		strings.write_string(&b, "\\g<31>")
+		testing.expect_value(t, compile_message(strings.to_string(b), {}), "never ending recursion")
+	}
+	// 4. Mutual call cycle: evaluating g2 while g2 is open must not cache g1={} for a later direct call to g1.
+	testing.expect_value(
+		t,
+		compile_message(`(?<g1>\g<g2>)(?<g2>\g<g1>\g<g0>)(?<g0>a(?:\g<g2>|b)\g<g1>)\g<g0>`, {}),
+		"never ending recursion",
+	)
+}
+
+// Chained counted literals cap `literal_prefix` across `.Cat`, and `skip_exact` charges work against `steps` in both
+// DFA and matcher paths.
+@(test)
+test_literal_prefix_cap_and_skip_exact_steps :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. Chained counted literal repeats in `.Cat` must not blow up compile memory or time.
+	{
+		pat := strings.repeat("a{50000}", 32, context.temp_allocator)
+		arena: virtual.Arena
+		alloc := growing(&arena)
+		re, err := regex.compile(pat, .Oniguruma, {}, alloc, context.allocator)
+		testing.expect_value(t, err, regex.Error{})
+		scratch := scratch_of(context.allocator)
+		defer regex.scratch_destroy(&scratch)
+		hit, serr := regex.search(&re, "aaa", 0, nil, &scratch, 100)
+		testing.expect(t, !hit && serr == {})
+	}
+	// 2. Adversarial near-miss prefix charged against `steps` on DFA (`whether=true`), spans (`whether=false`), and
+	// backtracker (`skip_head` with backref).
+	text := strings.repeat("a", 200_000, context.temp_allocator)
+	for whether in ([?]bool{true, false}) {
+		for flags in ([?]Mode{{ecma = true}, {}}) {
+			err, spent := steps_of(`a{127}ba{128}`, text, flags, 100, whether = whether)
+			testing.expectf(
+				t,
+				err.kind == .Steps && spent >= 100,
+				"dfa/spans whether=%v flags=%v: err=%v spent=%d",
+				whether,
+				flags,
+				err,
+				spent,
+			)
+		}
+	}
+	{
+		// Backref keeps search off the DFA so it exercises `search.odin:skip_head`.
+		err, spent := steps_of(`a{127}ba{128}(c)\1`, text, {}, 100, whether = false)
+		testing.expectf(t, err.kind == .Steps && spent >= 100, "skip_head: err=%v spent=%d", err, spent)
+	}
+	// 3. Normal matching with a long exact prefix still finds the right span.
+	hay := strings.concatenate(
+		{strings.repeat("a", 500, context.temp_allocator), "b", strings.repeat("a", 128, context.temp_allocator)},
+		context.temp_allocator,
+	)
+	got := search(`a{127}ba{128}`, hay, flags = {})
+	testing.expectf(t, got.err == "" && got.lo == 500 - 127 && got.hi == len(hay), "got %v", got)
+}

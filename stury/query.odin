@@ -5,7 +5,6 @@ import "base:runtime"
 import "core:strings"
 import "stury:engine"
 import "stury:jq"
-import "stury:json"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -187,7 +186,7 @@ classify_write_fail :: proc(h: ^query.Heap, budget: tape.Budget) -> (Query_Error
 
 @(private = "file")
 jq_parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return json.build(src, .Json, {budget = budget}, allocator)
+	return engine.build(src, engine.spec_of_id(.Json), {budget = budget}, allocator)
 }
 
 @(private = "file")
@@ -334,7 +333,7 @@ jq_run :: proc(
 	}
 
 	plan := jq.analyze(prog, {}, allocator)
-	defer query.destroy_plan(&plan.contract)
+	defer jq.destroy_plan(&plan)
 
 	eff_read, dec := query_route(&plan.contract, spec, opts.framing, opts.read, opts.budget, len(src))
 	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
@@ -436,8 +435,10 @@ jsonpath_eval :: proc(
 	}
 
 	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(src))
-	// RFC 9535 omits absent nodes (unlike jq's null projection) and may request normalized paths.
-	downgrade_projection_direct(&dec)
+	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
+	if opts.want_paths || eff_read.budget.steps > 0 || eff_read.budget.memory > 0 {
+		downgrade_projection_direct(&dec)
+	}
 
 	st := Jsonpath_Eval_State {
 		base       = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},

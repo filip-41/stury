@@ -170,7 +170,7 @@ container_head_len :: #force_inline proc "contextless" (b: u8) -> u8 {
 read_arg :: #force_inline proc "contextless" (src: []u8, i: u64, wlen: u8) -> (arg: u64, ok: bool) #no_bounds_check {
 	w := u64(wlen)
 	if i + 9 <= u64(len(src)) {
-		val := intrinsics.byte_swap(intrinsics.unaligned_load((^u64)(raw_data(src)[i + 1:])))
+		val := u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))
 		return val >> (64 - (w << 3)), true
 	}
 	if w > u64(len(src)) - i - 1 {
@@ -540,7 +540,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return short(w, start, d, top, false)
 			}
 			if STRICT && b == 0xcb {
-				bits := intrinsics.byte_swap(intrinsics.unaligned_load((^u64)(raw_data(src)[i + 1:])))
+				bits := u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))
 				if double_fits_single(bits) {
 					return fault(i, .Bad_Char, .Not_Preferred)
 				}

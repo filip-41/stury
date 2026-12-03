@@ -304,50 +304,123 @@ normalize_set_path :: proc(h: ^query.Heap, state, path: query.Value) -> (res: qu
 }
 
 @(private, require_results)
+jq_get_one :: proc(h: ^query.Heap, v, key: query.Value) -> (query.Value, query.Status) {
+	if query.type_of(v) == .Array {
+		k, _ := trunc_index_key(key)
+		return query.get(h, v, k)
+	}
+	return query.get(h, v, key)
+}
+
+@(private = "file")
+paths_have_neg_frac :: proc(h: ^query.Heap, dels: query.Value) -> bool {
+	if dels.kind == .Array {
+		for p in query.items_of(dels) {
+			if path_has_neg_frac(h, p) {
+				return true
+			}
+		}
+		return false
+	}
+	if (dels.kind == .Node || dels.kind == .Overlay) && query.type_of(dels) == .Array {
+		n := query.length_of(h, dels)
+		for i in 0 ..< n {
+			p, s := query.element(h, dels, i)
+			if s != .Ok {
+				query.clear_error(h)
+				return false
+			}
+			has := path_has_neg_frac(h, p)
+			query.release(h, p)
+			if has {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+normalize_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (res: query.Value, status: query.Status) {
+	built := query.built(h, dels) or_return
+	defer query.release(h, built)
+	ps := query.items_of(built)
+	out := query.make_array(h, len(ps)) or_return
+	defer if status != .Ok {
+		query.release(h, out)
+	}
+	for p in ps {
+		if path_has_neg_frac(h, p) {
+			norm := normalize_set_path(h, state, p) or_return
+			query.append_owned(h, &out, norm) or_return
+		} else {
+			query.append_owned(h, &out, query.retain(p)) or_return
+		}
+	}
+	return out, .Ok
+}
+
+@(private, require_results)
 jq_set_path :: proc(h: ^query.Heap, state, path, val: query.Value) -> (query.Value, query.Status) {
-	if needs_overlay_wrap(h, state) && path_ends_in_fact(h, path) {
-		ov, s := wrap_in_overlay(h, state)
+	cur := state
+	if needs_overlay_wrap(h, cur) && path_ends_in_fact(h, path) {
+		ov, s := wrap_in_overlay(h, cur)
 		if s != .Ok {
 			query.release(h, val)
 			return query.NULL, s
 		}
-		return query.set_path(h, ov, path, val)
+		cur = ov
 	}
 	if path_has_neg_frac(h, path) {
-		norm, ns := normalize_set_path(h, state, path)
+		norm, ns := normalize_set_path(h, cur, path)
 		if ns != .Ok {
-			query.release(h, state)
+			query.release(h, cur)
 			query.release(h, val)
 			return query.NULL, ns
 		}
 		defer query.release(h, norm)
-		return query.set_path(h, state, norm, val)
+		return query.set_path(h, cur, norm, val)
 	}
-	return query.set_path(h, state, path, val)
+	return query.set_path(h, cur, path, val)
 }
 
 @(private, require_results)
 jq_del_one :: proc(h: ^query.Heap, state, key: query.Value) -> (query.Value, query.Status) {
-	if needs_overlay_wrap(h, state) && is_fact_step_key(h, key) {
-		ov, s := wrap_in_overlay(h, state)
+	cur := state
+	if needs_overlay_wrap(h, cur) && is_fact_step_key(h, key) {
+		ov, s := wrap_in_overlay(h, cur)
 		if s != .Ok {
 			return query.NULL, s
 		}
-		return query.del_one(h, ov, key)
+		cur = ov
 	}
-	return query.del_one(h, state, key)
+	k := key
+	if query.type_of(cur) == .Array {
+		k, _ = trunc_index_key(key)
+	}
+	return query.del_one(h, cur, k)
 }
 
 @(private, require_results)
 jq_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (query.Value, query.Status) {
-	if needs_overlay_wrap(h, state) && paths_have_fact(h, dels) {
-		ov, s := wrap_in_overlay(h, state)
+	cur := state
+	if needs_overlay_wrap(h, cur) && paths_have_fact(h, dels) {
+		ov, s := wrap_in_overlay(h, cur)
 		if s != .Ok {
 			return query.NULL, s
 		}
-		return query.del_paths(h, ov, dels)
+		cur = ov
 	}
-	return query.del_paths(h, state, dels)
+	if paths_have_neg_frac(h, dels) {
+		norm, ns := normalize_del_paths(h, cur, dels)
+		if ns != .Ok {
+			query.release(h, cur)
+			return query.NULL, ns
+		}
+		defer query.release(h, norm)
+		return query.del_paths(h, cur, norm)
+	}
+	return query.del_paths(h, cur, dels)
 }
 
 // `_fact_step(name)`: builds the fact path step `{"fact": ...}` for `.@(expr)`.

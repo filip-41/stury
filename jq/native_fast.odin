@@ -134,9 +134,9 @@ native_update_general :: #force_no_inline proc(m: ^Machine, n: ^Node, input: que
 	cur: query.Value
 	s: query.Status
 	if depth == 1 {
-		cur, s = query.get(h, input, keys[0])
+		cur, s = jq_get_one(h, input, keys[0])
 	} else {
-		cur, s = query.get_path(h, input, path_arr)
+		cur, s = jq_get_path(h, input, path_arr)
 	}
 	if s != .Ok || h.tainted {
 		query.release(h, cur)

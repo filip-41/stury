@@ -2,7 +2,6 @@ package yaml
 
 import "base:runtime"
 import "core:bytes"
-import "core:container/xar"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -51,7 +50,7 @@ commit :: proc(
 		step      = -1,
 		seq_off   = -1,
 	}
-	cx.splices = make([dynamic]edit.Splice, 0, max(8, xar.len(ov.nodes.items)), scratch) or_return
+	cx.splices = make([dynamic]edit.Splice, 0, max(8, edit.overlay_node_count(ov)), scratch) or_return
 	cx.seen = make(map[u64]struct{}, 16, scratch) or_return
 	cx.items = make(map[u32][]Item, 8, scratch) or_return
 	cx.reflowed = make(map[u32]struct{}, 4, scratch) or_return

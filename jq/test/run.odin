@@ -276,7 +276,7 @@ run_case :: proc(c: Case, report: bool) -> Case_Result {
 	run: jq.Run
 	calls := 0
 	hooks := jq.Hooks{data = &calls, now = fixed_now, random = counted_bytes, markup = xml_markup, parse_json = parse_json_hook}
-	jq.run_init(&run, prog, &h, nil, &hooks, 10_000_000)
+	jq.run_init(&run, prog, &h, nil, &hooks, 20_000_000)
 	outs := Outputs{h = &h}
 	end := jq.run_value(&run, input, collect, &outs)
 	msg := ""

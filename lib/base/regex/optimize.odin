@@ -609,19 +609,29 @@ first_bytes :: proc(n: ^Node, set: ^[4]u64) -> (empty: bool, ok: bool) {
 	return false, false
 }
 
-// Appends to `out` the literal every match of `n` starts with. Returns whether `n` is wholly that literal.
+// Appends to `out` the literal every match of `n` starts with, capped at `PREFIX_MAXLEN` bytes total.
+// Returns whether `n` is wholly that literal (and fit within the cap).
 literal_prefix :: proc(n: ^Node, out: ^[dynamic]byte) -> bool {
+	if len(out) >= PREFIX_MAXLEN {
+		return false
+	}
 	#partial switch n.kind {
 	case .Char, .Str:
 		if !literal(n) {
 			return false
 		}
 		buf: [4]byte
-		append(out, literal_text(n, &buf))
+		text := literal_text(n, &buf)
+		rem := PREFIX_MAXLEN - len(out)
+		if len(text) > rem {
+			append(out, text[:rem])
+			return false
+		}
+		append(out, text)
 		return true
 	case .Cat:
 		for k in n.kids {
-			if !literal_prefix(k, out) {
+			if !literal_prefix(k, out) || len(out) >= PREFIX_MAXLEN {
 				return false
 			}
 		}
@@ -629,20 +639,31 @@ literal_prefix :: proc(n: ^Node, out: ^[dynamic]byte) -> bool {
 	case .Group:
 		return literal_prefix(n.kids[0], out)
 	case .Repeat:
-		// A counted literal is searched as the text it spells, so that a long run does not retry at each start.
-		one: [dynamic]byte
-		defer delete(one)
-		if n.min == 0 || !literal_prefix(n.kids[0], &one) || len(one) == 0 || len(one) > PREFIX_MAXLEN / n.min {
+		// A counted literal is searched as the text it spells, bounded so total prefix length never blows up.
+		if n.min == 0 {
 			return false
 		}
-		for _ in 0 ..< n.min {
+		one: [dynamic]byte
+		defer delete(one)
+		whole := literal_prefix(n.kids[0], &one)
+		if len(one) == 0 {
+			return false
+		}
+		rem := PREFIX_MAXLEN - len(out)
+		if !whole {
+			take := min(len(one), rem)
+			append(out, ..one[:take])
+			return false
+		}
+		reps := min(n.min, rem / len(one))
+		for _ in 0 ..< reps {
 			append(out, ..one[:])
 		}
-		return n.max == n.min
+		return reps == n.min && n.max == n.min
 	}
 	return false
 }
 
-// The most bytes of a literal prefix built from a counted repeat.
+// The most bytes of a literal prefix kept for exact-prefix prefiltering.
 @(private = "file")
-PREFIX_MAXLEN :: 1 << 16
+PREFIX_MAXLEN :: 256

@@ -2,9 +2,11 @@ package yaml
 
 import "base:runtime"
 import "core:io"
+import "core:math"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -19,7 +21,7 @@ Refused :: write.Refused
 Refusal :: write.Refusal
 
 @(private)
-HELD :: FACTS
+HELD :: FACTS + {.Tag_Number}
 
 write :: proc(doc: ^tape.Document, spec := Spec.Yaml_1_2, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer(doc, u8(spec), opts, allocator, write_out)
@@ -50,7 +52,12 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 Member :: struct { key, value: tape.Node_Index, name: string }
 
 @(private)
-Properties :: struct { tag, anchor, alias: string, spelled: bool }
+Properties :: struct {
+	tag, anchor, alias: string,
+	spelled:            bool,
+	epoch_ts:           [32]u8,
+	epoch_ts_len:       u8,
+}
 
 @(private)
 Context :: enum u8 { Root, Key, Dash }
@@ -123,7 +130,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	}
 	l.commented = len(doc.facts) > 0
 	l.styled = .Style in doc.present
-	l.tagged = !l.own && (.Tag in doc.present || .Dates in doc.flags)
+	l.tagged = doc.present & {.Tag, .Tag_Number, .Anchor, .Alias, .Directive} != {} || .Dates in doc.flags
 
 	put_root(&l, opts.node)
 	l.w.fact = len(l.w.facts)
@@ -157,8 +164,7 @@ put_root :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	before := l.out.cursor
 	put_comments(l, node, .Comment, 0)
 	wrote_comment := l.out.cursor != before
-	directives := l.own && node == tape.ROOT && put_directives(l)
-	if !l.own && .Directive in l.w.doc.present && node == tape.ROOT { l.skipped += {.Directive} }
+	directives := node == tape.ROOT && put_directives(l)
 	n := l.w.nodes[node]
 	if n.kind >= .Array && n.spelling & tape.CONTAINER_PARTIAL != 0 { return refuse(l, node, .Partial) }
 	non_empty := (n.kind == .Object || n.kind == .Array) && container_non_empty(l, node, n)
@@ -170,7 +176,7 @@ put_root :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	} else {
 		put_node(l, node, .Root, 0) or_return
 	}
-	if l.own && node == tape.ROOT && ends_explicitly(l) { put_str(l.out, "...\n" if l.pretty else "\n...") }
+	if node == tape.ROOT && ends_explicitly(l) { put_str(l.out, "...\n" if l.pretty else "\n...") }
 	return true
 }
 
@@ -185,8 +191,20 @@ put_directives :: proc(l: ^Layout) -> bool {
 	for f in tape.facts_of(l.w.doc, tape.ROOT) {
 		if f.kind != .Directive { continue }
 		body := string(tape.span_bytes(l.w.doc, f.lo, f.n))
-		if len(body) > 0 && body[0] == '%' { put_str(l.out, body); write.put_byte(l.out, '\n') }
-		start ||= len(body) > 0 && body[0] != '.'
+		if l.own {
+			if len(body) > 0 && body[0] == '%' { put_str(l.out, body); write.put_byte(l.out, '\n') }
+			start ||= len(body) > 0 && body[0] != '.'
+			continue
+		}
+		if body == "..." { continue }
+		if body == "---" { start = true; continue }
+		if yaml_directive_valid(body) {
+			put_str(l.out, body)
+			write.put_byte(l.out, '\n')
+			start = true
+		} else {
+			l.skipped += {.Directive}
+		}
 	}
 	if start { put_str(l.out, "---") }
 	return start
@@ -196,7 +214,12 @@ put_directives :: proc(l: ^Layout) -> bool {
 ends_explicitly :: proc(l: ^Layout) -> bool {
 	for f in tape.facts_of(l.w.doc, tape.ROOT) {
 		if f.kind == .Directive {
-			if body := tape.span_bytes(l.w.doc, f.lo, f.n); len(body) > 0 && body[0] == '.' { return true }
+			body := string(tape.span_bytes(l.w.doc, f.lo, f.n))
+			if l.own {
+				if len(body) > 0 && body[0] == '.' { return true }
+			} else if body == "..." {
+				return true
+			}
 		}
 	}
 	return false
@@ -204,44 +227,228 @@ ends_explicitly :: proc(l: ^Layout) -> bool {
 
 @(private)
 props_of :: #force_inline proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bool) {
-	if !l.tagged && !(l.own && l.commented) { return {}, true }
+	if !l.tagged { return {}, true }
 	return props_read(l, node)
 }
 
 @(private)
 props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bool) {
 	doc := l.w.doc
-	if !l.own {
-		if .Tag not_in doc.present && .Dates not_in doc.flags { return pr, true }
-		if dk := tape.date_kind(doc, node); dk != .None {
-			if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
-				s := write.text_of(&l.w, node) or_return
-				if dt := timestamp_tag_kind(s, dk); dt != "" { return {tag = dt, spelled = true}, true }
+	dated := false
+	if dk := tape.date_kind(doc, node); dk != .None {
+		if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
+			s := write.text_of(&l.w, node) or_return
+			if dt := timestamp_tag_kind(s, dk); dt != "" {
+				pr.tag, pr.spelled, dated = dt, true, true
 			}
-			l.skipped += {.Tag}
-			return pr, true
 		}
-		for f in tape.facts_of(doc, node) {
-			if f.kind != .Tag { continue }
-			span := tape.span_bytes(doc, f.lo, f.n)
-			if len(span) > 0 && (l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain) {
-				s := write.text_of(&l.w, node) or_return
-				if dt := timestamp_tag(s, string(span)); dt != "" { return {tag = dt, spelled = true}, true }
-			}
-			if len(span) > 0 && span[0] == '!' && .Binary not_in doc.format.caps { pr.tag = string(span) } else { l.skipped += {.Tag} }
-			break
-		}
-		return pr, true
+		if !dated { l.skipped += {.Tag} }
 	}
 	for f in tape.facts_of(doc, node) {
 		body := tape.span_bytes(doc, f.lo, f.n)
 		#partial switch f.kind {
-		case .Tag:    if pr.tag == "" { pr.tag = string(body) }
-		case .Anchor: if pr.anchor == "" { pr.anchor = string(body[1:]) if len(body) > 0 && body[0] == '&' else string(body) }
-		case .Alias:  if pr.alias == "" { pr.alias = string(body[1:]) if len(body) > 0 && body[0] == '*' else string(body) }
+		case .Tag:
+			if pr.tag != "" {
+				if !l.own { l.skipped += {.Tag} }
+				continue
+			}
+			if l.own {
+				pr.tag = string(body)
+				continue
+			}
+			if len(body) > 0 && (l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain) {
+				s := write.text_of(&l.w, node) or_return
+				if dt := timestamp_tag(s, string(body)); dt != "" {
+					pr.tag, pr.spelled = dt, true
+					continue
+				}
+			}
+			if yaml_tag_valid(doc, body) { pr.tag = string(body) } else { l.skipped += {.Tag} }
+		case .Tag_Number:
+			num, fok := tape.fact_number(doc, f)
+			if !fok {
+				l.skipped += {.Tag_Number}
+				continue
+			}
+			if dated && num.kind == .Int && i64(num.bits) == -1 {
+				continue
+			}
+			if pr.tag != "" || (num.kind != .Uint && (num.kind != .Int || i64(num.bits) < 0)) {
+				l.skipped += {.Tag_Number}
+				continue
+			}
+			switch num.bits {
+			case 0:
+				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
+					s := write.text_of(&l.w, node) or_return
+					if _, _, dt_ok := spell.date_time_utc(s); dt_ok && timestamp_kind(s) == .Datetime {
+						pr.tag, pr.spelled = "!!timestamp", true
+						continue
+					}
+				}
+			case 1004:
+				if l.w.nodes[node].kind == .String || l.w.nodes[node].kind == .Plain {
+					s := write.text_of(&l.w, node) or_return
+					if timestamp_kind(s) == .Local_Date && spell.is_full_date(s) {
+						pr.tag, pr.spelled = "!!timestamp", true
+						continue
+					}
+				}
+			case 1:
+				if l.w.nodes[node].kind == .Number {
+					if nv, nok := tape.node_number(doc, node); nok {
+						if sec, nsec, eok := epoch_to_timestamp(nv); eok {
+							if n, fok2 := spell.put_rfc3339_utc_sec(pr.epoch_ts[:], sec, nsec); fok2 {
+								pr.tag, pr.spelled, pr.epoch_ts_len = "!!timestamp", true, u8(n)
+								continue
+							}
+						}
+					}
+				}
+			}
+			l.skipped += {.Tag_Number}
+		case .Anchor:
+			name := string(body[1:]) if len(body) > 0 && body[0] == '&' else string(body)
+			if pr.anchor == "" && (l.own || anchor_name_valid(name)) {
+				pr.anchor = name
+			} else if !l.own {
+				l.skipped += {.Anchor}
+			}
+		case .Alias:
+			name := string(body[1:]) if len(body) > 0 && body[0] == '*' else string(body)
+			if pr.alias == "" && (l.own || anchor_name_valid(name)) {
+				pr.alias = name
+			} else if !l.own {
+				l.skipped += {.Alias}
+			}
+		case .Directive:
+			if node != tape.ROOT || l.opts.node != tape.ROOT {
+				l.skipped += {.Directive}
+			}
 		}
 	}
 	return pr, true
+}
+
+@(private = "file")
+yaml_directive_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if len(s) < 2 || s[0] != '%' || s[1] <= ' ' || s[1] == 0x7f { return false }
+	high: u8 = 0
+	for c in transmute([]u8)s {
+		high |= c
+		if (c < 0x20 && c != '\t') || c == 0x7f { return false }
+	}
+	return high < 0x80 || utf8.valid_string(s)
+}
+
+@(private = "file")
+uri_char_step :: proc "contextless" (b: []u8, i: ^int) -> bool #no_bounds_check {
+	c := b[i^]
+	if c == '%' {
+		if i^ + 2 >= len(b) || spell.HEX_NIBBLE[b[i^ + 1]] | spell.HEX_NIBBLE[b[i^ + 2]] >= 16 { return false }
+		i^ += 3
+		return true
+	}
+	if is_word(c) {
+		i^ += 1
+		return true
+	}
+	switch c {
+	case '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']':
+		i^ += 1
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+tag_handle_declared :: proc "contextless" (doc: ^tape.Document, handle: string) -> bool {
+	for f in tape.facts_of(doc, tape.ROOT) {
+		if f.kind != .Directive { continue }
+		body := string(tape.span_bytes(doc, f.lo, f.n))
+		if len(body) < 4 || body[:4] != "%TAG" { continue }
+		i := 4
+		if i >= len(body) || (body[i] != ' ' && body[i] != '\t') { continue }
+		for i < len(body) && (body[i] == ' ' || body[i] == '\t') { i += 1 }
+		lo := i
+		for i < len(body) && body[i] != ' ' && body[i] != '\t' { i += 1 }
+		if body[lo:i] == handle { return true }
+	}
+	return false
+}
+
+@(private = "file")
+yaml_tag_valid :: proc "contextless" (doc: ^tape.Document, b: []u8) -> bool #no_bounds_check {
+	if len(b) == 0 || b[0] != '!' { return false }
+	if len(b) >= 2 && b[1] == '<' {
+		if len(b) < 4 || b[len(b) - 1] != '>' { return false }
+		for i := 2; i < len(b) - 1; {
+			if !uri_char_step(b, &i) { return false }
+		}
+		return true
+	}
+	bang := 0
+	for i := 1; i < len(b); {
+		if b[i] == '!' {
+			if bang != 0 { return false }
+			bang = i
+			i += 1
+		} else if is_flow_indicator(b[i]) || !uri_char_step(b, &i) {
+			return false
+		}
+	}
+	if bang != 0 {
+		if bang + 1 >= len(b) { return false }
+		for k in 1 ..< bang {
+			if !is_word(b[k]) { return false }
+		}
+		if bang > 1 && !tag_handle_declared(doc, string(b[:bang + 1])) { return false }
+	}
+	return true
+}
+
+@(private = "file")
+anchor_name_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
+	if len(s) == 0 { return false }
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			if c <= ' ' || c == 0x7f || is_flow_indicator(c) { return false }
+			i += 1
+		} else {
+			r, w := utf8.decode_rune_in_string(s[i:])
+			if (r == utf8.RUNE_ERROR && w <= 1) || r == 0x85 || r == 0x2028 || r == 0x2029 || r == 0xfeff { return false }
+			i += w
+		}
+	}
+	return true
+}
+
+@(private = "file")
+epoch_to_timestamp :: proc "contextless" (n: spell.Number) -> (sec: i64, nsec: u32, ok: bool) {
+	#partial switch n.kind {
+	case .Int:
+		return i64(n.bits), 0, true
+	case .Uint:
+		if n.bits <= u64(max(i64)) { return i64(n.bits), 0, true }
+		return 0, 0, false
+	case .Float:
+		f := transmute(f64)n.bits
+		if math.is_nan(f) || math.is_inf(f) || f < -62_167_219_201.0 || f > 253_402_300_800.0 { return 0, 0, false }
+		whole := math.floor(f)
+		frac := f - whole
+		ns := i64(math.round(frac * 1e9))
+		s := i64(whole)
+		if ns >= 1_000_000_000 {
+			s += 1
+			ns -= 1_000_000_000
+		} else if ns < 0 {
+			s -= 1
+			ns += 1_000_000_000
+		}
+		return s, u32(ns), true
+	}
+	return 0, 0, false
 }
 
 @(private)
@@ -377,12 +584,15 @@ put_node :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int) -> b
 put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int) -> bool {
 	pr := props_of(l, node) or_return
 	space := ctx != .Root
-	if pr.alias != "" && !l.sort && (pr.alias in l.defined) {
-		put_token(l, &space, "*")
-		put_str(l.out, pr.alias)
-		put_inline_comment(l, node)
-		put_line_end(l)
-		return true
+	if pr.alias != "" {
+		if !l.sort && (pr.alias in l.defined) {
+			put_token(l, &space, "*")
+			put_str(l.out, pr.alias)
+			put_inline_comment(l, node)
+			put_line_end(l)
+			return true
+		}
+		if !l.own { l.skipped += {.Alias} }
 	}
 	n := l.w.nodes[node]
 	k := n.kind
@@ -407,7 +617,11 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	}
 	put_props(l, &space, pr) or_return
 	if space { write.put_byte(l.out, ' ') }
-	if put_leaf(l, node, k, false, false, ind, pr.tag != "") or_return { return true }
+	if pr.epoch_ts_len > 0 {
+		put_str(l.out, string(pr.epoch_ts[:pr.epoch_ts_len]))
+	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "") or_return {
+		return true
+	}
 	if ctx == .Root { put_flow_inline(l, node) }
 	put_inline_comment(l, node)
 	put_line_end(l)
@@ -442,6 +656,9 @@ put_block_next :: proc(l: ^Layout) -> bool {
 		if !more { return put_block_close(l) }
 		if !(o.first && o.compact) { put_comments(l, m.value, .Comment, ind); put_run(l.out, ind, ' ') }
 		o.first = false
+		if !l.own && l.commented {
+			for f in tape.facts_of(l.w.doc, m.key) { if f.kind != .Style { l.skipped += {f.kind} } }
+		}
 		if put_key(l, m.key, false) or_return { write.put_byte(l.out, '\n'); put_run(l.out, ind, ' ') }
 		write.put_byte(l.out, ':')
 		return put_node_start(l, m.value, .Key, ind + l.step)
@@ -511,6 +728,9 @@ put_flow_next :: proc(l: ^Layout) -> bool {
 		if !o.first { put_str(l.out, ", ") }
 		o.first = false
 		put_flow_comments(l, m.value, .Comment)
+		if !l.own && l.commented {
+			for f in tape.facts_of(l.w.doc, m.key) { if f.kind != .Style { l.skipped += {f.kind} } }
+		}
 		explicit := put_key(l, m.key, true) or_return
 		put_str(l.out, " : " if explicit else ": ")
 		return put_flow_start(l, m.value)
@@ -538,17 +758,24 @@ put_flow_close :: proc(l: ^Layout) -> bool {
 @(private)
 put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	pr := props_of(l, node) or_return
-	if pr.alias != "" && !l.sort && (pr.alias in l.defined) {
-		write.put_byte(l.out, '*')
-		put_str(l.out, pr.alias)
-		return true
+	if pr.alias != "" {
+		if !l.sort && (pr.alias in l.defined) {
+			write.put_byte(l.out, '*')
+			put_str(l.out, pr.alias)
+			return true
+		}
+		if !l.own { l.skipped += {.Alias} }
 	}
 	space := false
 	put_props(l, &space, pr) or_return
 	if space { write.put_byte(l.out, ' ') }
 	k := l.w.nodes[node].kind
 	if k == .Object || k == .Array { return put_flow_open(l, node, false) }
-	put_leaf(l, node, k, true, false, 0, pr.tag != "") or_return
+	if pr.epoch_ts_len > 0 {
+		put_str(l.out, string(pr.epoch_ts[:pr.epoch_ts_len]))
+	} else {
+		put_leaf(l, node, k, true, false, 0, pr.tag != "") or_return
+	}
 	put_flow_inline(l, node)
 	return true
 }

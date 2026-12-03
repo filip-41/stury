@@ -43,6 +43,13 @@ overlay_init_refusals_and_nil_guards :: proc(t: ^testing.T) {
 	ref_part, is_ref_part := err_part.(edit.Refusal)
 	testing.expect(t, is_ref_part && ref_part.kind == .Partial_Document && ref_part.group == .Format_Impossible)
 
+	// Cut (streaming truncated) document -> Group 1 `.Partial_Document`.
+	doc.flags += {.Cut}
+	err_cut := edit.init(&ov, &doc, alloc)
+	doc.flags -= {.Cut}
+	ref_cut, is_ref_cut := err_cut.(edit.Refusal)
+	testing.expect(t, is_ref_cut && ref_cut.kind == .Partial_Document && ref_cut.group == .Format_Impossible)
+
 	// `init` with `nil_allocator` fails cleanly with `.Out_Of_Memory`.
 	err_oom := edit.init(&ov, &doc, runtime.nil_allocator())
 	testing.expect(t, err_oom == .Out_Of_Memory)

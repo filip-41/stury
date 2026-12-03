@@ -7,6 +7,7 @@ import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
@@ -466,4 +467,213 @@ test_hot_leaves_match_cold_path :: proc(t: ^testing.T) {
 	testing.expect(t, err != nil)
 	err = mock_json_unmarshal(transmute([]u8)string(`{"retry":4294967296}`), &rec)
 	testing.expect(t, err != nil)
+}
+
+@(private = "file")
+unspellable_room :: proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int {
+	return 0
+}
+
+@(private = "file")
+unspellable_decode :: proc "contextless" (_: []u8, _: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+	return "", false
+}
+
+@(private = "file")
+unspellable_wide_number :: proc "contextless" (_: []u8, _: tape.Node) -> spell.Number {
+	return {0, .Wide}
+}
+
+@(private = "file")
+walk_single_binary_number :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+	s := regs^
+	tok := tape.Token{lo = 0, n = u32(len(src)), kind = .Number, role = .Value}
+	a: hook.Action
+	s, a = typed.text_hook(h, s, tok, unspellable_wide_number)
+	regs^ = s
+	if a == .Stop {
+		return 0, nil, true
+	}
+	return u64(len(src)), nil, false
+}
+
+@(private = "file")
+walk_array_binary_number :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+	s := regs^
+	toks := [3]tape.Token{
+		{lo = 0, n = 0, kind = .Array, role = .Value},
+		{lo = 0, n = u32(len(src)), kind = .Number, role = .Value},
+		{lo = u64(len(src)), n = 0, kind = .End, role = .Value},
+	}
+	for tok in toks {
+		a: hook.Action
+		s, a = typed.text_hook(h, s, tok, unspellable_wide_number)
+		if a == .Stop {
+			regs^ = s
+			return tok.lo, nil, true
+		}
+	}
+	regs^ = s
+	return u64(len(src)), nil, false
+}
+
+// CBOR tag byte `0xC3` (negative bignum) must only classify `.Unspellable` numbers as `.Below_Minimum` for CBOR formats,
+// never for other `.Binary` formats (e.g. MsgPack where `0xC3` is unrelated).
+@(test)
+test_unspellable_binary_sign_is_cbor_only :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	cbor_fmt := tape.Format{
+		name   = "mock_cbor",
+		id     = tape.FORMAT_ID_CBOR,
+		caps   = {.Binary},
+		dups   = .Last,
+		bounds = mock_bounds,
+		decode = unspellable_decode,
+		room   = unspellable_room,
+		number = unspellable_wide_number,
+	}
+	msgpack_fmt := tape.Format{
+		name   = "mock_msgpack",
+		id     = tape.FORMAT_ID_MSGPACK,
+		caps   = {.Binary},
+		dups   = .Last,
+		bounds = mock_bounds,
+		decode = unspellable_decode,
+		room   = unspellable_room,
+		number = unspellable_wide_number,
+	}
+
+	raw_c3 := []u8{0xC3, 0x01}
+	raw_c2 := []u8{0xC2, 0x01}
+
+	// Scalar path (`number_cold`)
+	v: i64
+	e_cbor_neg := typed.read(raw_c3, &v, i64, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
+	f_cn, ok_cn := e_cbor_neg.(tape.Fault)
+	testing.expectf(t, ok_cn && typed.Typed_Refusal(f_cn.detail) == .Below_Minimum, "CBOR 0xC3 scalar: got %v", e_cbor_neg)
+
+	e_cbor_pos := typed.read(raw_c2, &v, i64, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
+	f_cp, ok_cp := e_cbor_pos.(tape.Fault)
+	testing.expectf(t, ok_cp && typed.Typed_Refusal(f_cp.detail) == .Above_Maximum, "CBOR 0xC2 scalar: got %v", e_cbor_pos)
+
+	e_mp_c3 := typed.read(raw_c3, &v, i64, &msgpack_fmt, "msgpack", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
+	f_mp, ok_mp := e_mp_c3.(tape.Fault)
+	testing.expectf(t, ok_mp && typed.Typed_Refusal(f_mp.detail) == .Above_Maximum, "MsgPack 0xC3 scalar must not be Below_Minimum: got %v", e_mp_c3)
+
+	// Bit-set path (`store_bit`)
+	Bits :: bit_set[0 ..= 7]
+	bs: Bits
+	eb_cbor_neg := typed.read(raw_c3, &bs, Bits, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_array_binary_number)
+	fb_cn, okb_cn := eb_cbor_neg.(tape.Fault)
+	testing.expectf(t, okb_cn && typed.Typed_Refusal(fb_cn.detail) == .Below_Minimum, "CBOR 0xC3 bit_set: got %v", eb_cbor_neg)
+
+	eb_mp_c3 := typed.read(raw_c3, &bs, Bits, &msgpack_fmt, "msgpack", {}, {}, context.allocator, typed.Text_Reader, walk_array_binary_number)
+	fb_mp, okb_mp := eb_mp_c3.(tape.Fault)
+	testing.expectf(t, okb_mp && typed.Typed_Refusal(fb_mp.detail) == .Above_Maximum, "MsgPack 0xC3 bit_set must not be Below_Minimum: got %v", eb_mp_c3)
+}
+
+// Cyclic pointer/union types must terminate cleanly in `can_be_list` and `fill_attr_value` during `unmarshal_document`.
+@(test)
+test_doc_unmarshal_cyclic_types_terminate :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Cyc_Union :: union { ^Cyc_Union, string }
+	Cyc_Maybe :: union { ^Cyc_Maybe }
+	Mut_A :: union { ^Mut_B }
+	Mut_B :: union { ^Mut_A }
+	Cyc_List_First :: union { []string, ^Cyc_List_First }
+
+	cfg := typed.Doc_Unmarshal_Config{tag = "xml", rules = &MOCK_RULES}
+
+	// 1. `can_be_list` on struct fields with cyclic pointer-union types (`U :: union { ^U }`, `Node :: union { ^Node, string }`, mutual cycle).
+	{
+		src := transmute([]u8)string("nameok")
+		nodes := [?]tape.Node{
+			{lo = 0, n = 3, kind = .Object, role = .Value, spelling = 1},
+			{lo = 0, n = 4, kind = .String, role = .Key},
+			{lo = 4, n = 2, kind = .String, role = .Value},
+		}
+		doc := tape.Document{src = src, format = &MOCK_JSON_FMT, nodes = nodes[:]}
+
+		S_Maybe :: struct { cyc: ^Cyc_Maybe `xml:"cyc"`, name: string `xml:"name"` }
+		sm: S_Maybe
+		err := typed.unmarshal_document(&doc, &sm, S_Maybe, {borrow_strings = true}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expectf(t, err == nil && sm.name == "ok", "S_Maybe failed: %v", err)
+
+		S_Union :: struct { node: Cyc_Union `xml:"node"`, name: string `xml:"name"` }
+		su: S_Union
+		err = typed.unmarshal_document(&doc, &su, S_Union, {borrow_strings = true}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expectf(t, err == nil && su.name == "ok", "S_Union failed: %v", err)
+
+		S_Mut :: struct { a: Mut_A `xml:"a"`, name: string `xml:"name"` }
+		smut: S_Mut
+		err = typed.unmarshal_document(&doc, &smut, S_Mut, {borrow_strings = true}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expectf(t, err == nil && smut.name == "ok", "S_Mut failed: %v", err)
+	}
+
+	// 2. `can_be_list` still discovers list arms past a cyclic union arm (`[]string` alongside `^Cyc_List_First`).
+	{
+		src := transmute([]u8)string("itemab")
+		nodes := [?]tape.Node{
+			{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2},
+			{lo = 0, n = 4, kind = .String, role = .Key},
+			{lo = 4, n = 1, kind = .String, role = .Value},
+			{lo = 0, n = 4, kind = .String, role = .Key},
+			{lo = 5, n = 1, kind = .String, role = .Value},
+		}
+		doc := tape.Document{src = src, format = &MOCK_JSON_FMT, nodes = nodes[:]}
+
+		// `can_be_list` pops arms LIFO, so `^Cyc_List_First` is explored first and `[]string` is found past the cycle.
+		S_List_First :: struct { item: Cyc_List_First `xml:"item"` }
+		slf: S_List_First
+		err := typed.unmarshal_document(&doc, &slf, S_List_First, {borrow_strings = true}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expectf(t, err == nil, "S_List_First failed: %v", err)
+		if items, ok := slf.item.([]string); ok {
+			testing.expect(t, len(items) == 2 && items[0] == "a" && items[1] == "b")
+			delete(items)
+		} else {
+			testing.expect(t, false, "expected []string variant")
+		}
+	}
+
+	// 3. `fill_attr_value` on cyclic nullable single-variant union/pointer attributes returns Bad_Option{"type"} without leaking.
+	{
+		src := transmute([]u8)string(`a="42"`)
+		nodes := [?]tape.Node{
+			{lo = 0, n = 1, kind = .Null, role = .Value},
+		}
+		facts := [?]tape.Fact{
+			{lo = 0, n = u32(len(src)), node = 0, kind = .Attribute, spelling = 1},
+		}
+		doc := tape.Document{src = src, format = &MOCK_JSON_FMT, nodes = nodes[:], facts = facts[:], present = {.Attribute}}
+
+		Attr_Ptr :: struct { a: ^Cyc_Maybe `xml:"a"` }
+		ap: Attr_Ptr
+		err := typed.unmarshal_document(&doc, &ap, Attr_Ptr, {}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"type"}))
+		testing.expect_value(t, ap.a, nil)
+
+		Attr_Maybe :: struct { a: Cyc_Maybe `xml:"a"` }
+		am: Attr_Maybe
+		err = typed.unmarshal_document(&doc, &am, Attr_Maybe, {}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"type"}))
+		testing.expect_value(t, am.a, nil)
+
+		Attr_Mut :: struct { a: Mut_A `xml:"a"` }
+		amut: Attr_Mut
+		err = typed.unmarshal_document(&doc, &amut, Attr_Mut, {}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"type"}))
+		testing.expect_value(t, amut.a, nil)
+
+		// Legitimate double pointer `^^int` still works cleanly.
+		Attr_Double :: struct { a: ^^int `xml:"a"` }
+		ad: Attr_Double
+		err = typed.unmarshal_document(&doc, &ad, Attr_Double, {}, {}, cfg, context.allocator, context.allocator, context.allocator)
+		testing.expectf(t, err == nil && ad.a != nil && ad.a^ != nil && ad.a^^ == 42, "Attr_Double failed: %v", err)
+		if ad.a != nil {
+			free(ad.a^)
+			free(ad.a)
+		}
+	}
 }

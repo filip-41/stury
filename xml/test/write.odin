@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "stury:dsv"
+import "stury:html"
 import "stury:json"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -477,4 +478,66 @@ synthetic_attribute_facts_on_non_xml_document_are_written :: proc(t: ^testing.T)
 	testing.expect_value(t, werr, nil)
 	testing.expect_value(t, dropped, tape.Facts{})
 	testing.expect_value(t, string(out), `<r x="1"/>`)
+}
+
+@(test)
+html_to_xml_preserves_doctype_pi_and_namespaces :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. HTML -> XML preserves lowercase doctype (normalized to XML uppercase DOCTYPE), HTML PIs (normalized to <?...?>),
+	// and XHTML / SVG / MathML / foreignObject namespaces via `xmlns` with zero dropped facts.
+	{
+		src := `<!doctype html><?lead one><html><head></head><body><?inner two><p>hi</p><svg><circle r="1"></circle><foreignObject><p>in</p></foreignObject></svg><math><mi>x</mi></math><?foot three></body></html>`
+		hdoc, herr := html.build(transmute([]u8)src, .Html)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, herr, nil)
+
+		xtxt, dropped, xwerr := xml.write(&hdoc, .Xml)
+		defer delete(xtxt)
+		testing.expectf(t, xwerr == nil && dropped == {}, "html->xml: err=%v dropped=%v out=%q", xwerr, dropped, string(xtxt))
+		testing.expectf(t, xml.validate(xtxt) == nil, "invalid xml: %v in %q", xml.validate(xtxt), string(xtxt))
+		testing.expect(t, strings.has_prefix(string(xtxt), "<!DOCTYPE html>"))
+		testing.expect(t, strings.contains(string(xtxt), "<?lead one?>"))
+		testing.expect(t, strings.contains(string(xtxt), "<?inner two?>"))
+		testing.expect(t, strings.contains(string(xtxt), "<?foot three?>"))
+
+		xdoc, xberr := xml.build(xtxt, .Xml)
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, xberr, nil)
+		testing.expect(t, .Doctype in xdoc.present)
+		testing.expect(t, .Instruction in xdoc.present)
+		testing.expect(t, .Instruction_Foot in xdoc.present)
+
+		html_n, h_ok := testkit.member_at(&xdoc, {"html"})
+		svg_n, s_ok := testkit.member_at(&xdoc, {"html", "body", "svg"})
+		circ_n, c_ok := testkit.member_at(&xdoc, {"html", "body", "svg", "circle"})
+		fo_p_n, fp_ok := testkit.member_at(&xdoc, {"html", "body", "svg", "foreignObject", "p"})
+		math_n, m_ok := testkit.member_at(&xdoc, {"html", "body", "math"})
+		testing.expect(t, h_ok && s_ok && c_ok && fp_ok && m_ok)
+
+		h_ns, _ := tape.namespace(&xdoc, html_n)
+		s_ns, _ := tape.namespace(&xdoc, svg_n)
+		c_ns, _ := tape.namespace(&xdoc, circ_n)
+		fp_ns, _ := tape.namespace(&xdoc, fo_p_n)
+		m_ns, _ := tape.namespace(&xdoc, math_n)
+		testing.expect_value(t, h_ns, tape.KNOWN_NAMESPACES[.Html])
+		testing.expect_value(t, s_ns, tape.KNOWN_NAMESPACES[.Svg])
+		testing.expect_value(t, c_ns, tape.KNOWN_NAMESPACES[.Svg])
+		testing.expect_value(t, fp_ns, tape.KNOWN_NAMESPACES[.Html])
+		testing.expect_value(t, m_ns, tape.KNOWN_NAMESPACES[.Mathml])
+	}
+
+	// 2. HTML with invalid XML doctype (PUBLIC without SYSTEM) or conflicting explicit `xmlns` drops those facts cleanly and still emits valid XML.
+	{
+		src := `<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN"><html xmlns="http://example.com/alt"><head></head><body><p>ok</p></body></html>`
+		hdoc, herr := html.build(transmute([]u8)src, .Html)
+		defer html.destroy(&hdoc)
+		testing.expect_value(t, herr, nil)
+
+		xtxt, dropped, xwerr := xml.write(&hdoc, .Xml)
+		defer delete(xtxt)
+		testing.expectf(t, xwerr == nil, "html->xml invalid doctype: %v", xwerr)
+		testing.expect_value(t, dropped, tape.Facts{.Doctype, .Namespace})
+		testing.expectf(t, xml.validate(xtxt) == nil, "invalid xml: %v in %q", xml.validate(xtxt), string(xtxt))
+	}
 }

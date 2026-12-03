@@ -38,6 +38,45 @@ regex_flags :: proc(m: ^Machine, flags: query.Value) -> (opts: query.Regex_Flags
 	return opts, global, .Ok
 }
 
+// Runs `query.regex_search` bounded by the machine's remaining step budget, deducting spent steps.
+@(private = "file")
+jq_regex_search :: proc(m: ^Machine, re: ^query.Regex, s: string, start: int, found: []int) -> (hit: bool, status: query.Status) {
+	bounded := m.budget > 0
+	steps := u64(0)
+	if bounded {
+		rem := max(m.steps, 0) + max(m.steps_rem, 0)
+		if rem <= 0 {
+			return false, fail_budget(m)
+		}
+		steps = u64(rem)
+	}
+	hit, status = query.regex_search(m.h, &m.regexes, re, s, start, found, steps)
+	if bounded {
+		spent := m.regexes.scratch.spent
+		cur := u64(max(m.steps, 0))
+		if spent >= cur {
+			rem_spent := spent - cur
+			m.steps = 0
+			rem_left := u64(max(m.steps_rem, 0))
+			m.steps_rem = 0 if rem_spent >= rem_left else int(rem_left - rem_spent)
+		} else {
+			m.steps -= int(spent)
+		}
+		if status != .Ok && m.h.err.kind == .Budget {
+			if spent < steps {
+				// Oniguruma's per-start retry limit fired while the caller's step budget still has room;
+				// surface it as a catchable regex failure rather than an uncatchable budget abort.
+				query.clear_error(m.h)
+				return false, query.fail(m.h, .Pattern, .Match, detail = "retry-limit-in-match over")
+			}
+			query.release(m.h, m.halt.value)
+			m.halt = {}
+			m.over = true
+		}
+	}
+	return hit, status
+}
+
 @(private)
 v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	h := m.h
@@ -51,7 +90,7 @@ v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 	re := query.regex_compile(h, &m.regexes, args[0], .Oniguruma, opts) or_return
 	s := query.text_of(x)
 	if args[2].kind == .True {
-		hit := query.regex_search(h, &m.regexes, re, s, 0, nil) or_return
+		hit := jq_regex_search(m, re, s, 0, nil) or_return
 		return query.bool_value(hit), .Ok
 	}
 	found := make([]int, 2 * (query.regex_groups(re) + 1), h.allocator)
@@ -62,7 +101,10 @@ v_match_impl :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 	}
 	walk: query.Code_Walk
 	for at := 0; at <= len(s); {
-		hit := query.regex_search(h, &m.regexes, re, s, at, found) or_return
+		if !step_tick(m) {
+			return query.NULL, .Error
+		}
+		hit := jq_regex_search(m, re, s, at, found) or_return
 		if !hit {
 			break
 		}
@@ -295,7 +337,7 @@ eval_sub_fast :: proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^Node) -> (ok: bool) 
 	prev, at := 0, 0
 	matched_any := false
 	for at <= len(s) {
-		hit, hs := query.regex_search(h, &m.regexes, re, s, at, found)
+		hit, hs := jq_regex_search(m, re, s, at, found)
 		if hs != .Ok {
 			return false
 		}

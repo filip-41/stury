@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -71,6 +72,7 @@ Reader :: struct {
 	err:       Error,
 	// The read's own allocations: one it refused may have left a list short, so the read fails then.
 	noted:     ^Noted,
+	budget:    ^hook.Memory_Budget,
 }
 
 @(private)
@@ -90,10 +92,21 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	res.documents.allocator, res.texts.allocator = res.allocator, res.allocator
 
 	// Held on the heap: the description returned must not hold the address of a local.
+	budget_at: ^hook.Memory_Budget
+	backing := allocator
+	if limit := res.opts.budget.memory; limit > 0 {
+		b, berr := new(hook.Memory_Budget, allocator)
+		if berr != nil { return {}, {kind = .No_Memory} }
+		b^ = {backing = allocator, limit = limit}
+		budget_at = b
+		backing = hook.memory_budget(b)
+	}
+	defer if budget_at != nil { free(budget_at, allocator) }
+
 	noted_at, nerr := new(Noted, allocator)
 	if nerr != nil { return {}, {kind = .No_Memory} }
 	defer free(noted_at, allocator)
-	noted_at.backing = allocator
+	noted_at.backing = backing
 	noted := runtime.Allocator{noted_proc, noted_at}
 	d := rules.Description {
 		nodes     = make([dynamic]rules.Node, noted),
@@ -105,8 +118,13 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 		bases     = make([dynamic]rules.Base, noted),
 		allocator = noted,
 	}
-	r := Reader{d = &d, res = res, err_alloc = allocator, noted = noted_at}
-	mem.dynamic_arena_init(&r.arena, noted, noted)
+	r := Reader{d = &d, res = res, err_alloc = allocator, noted = noted_at, budget = budget_at}
+	if limit := res.opts.budget.memory; limit > 0 {
+		arena_block := int(min(u64(64 * 1024), max(limit / 2, 256)))
+		mem.dynamic_arena_init(&r.arena, noted, noted, block_size = arena_block, out_band_size = max(arena_block / 4, 64))
+	} else {
+		mem.dynamic_arena_init(&r.arena, noted, noted)
+	}
 	defer mem.dynamic_arena_destroy(&r.arena)
 	r.scratch = mem.dynamic_arena_allocator(&r.arena)
 
@@ -119,12 +137,12 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 
 	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
-	if _, aerr := append(&r.sources, doc); aerr != nil {
+	if _, aerr := append(&r.sources, doc); aerr != nil || r.noted.refused {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
 		return {}, r.err
 	}
-	if _, uerr := append(&r.source_uris, ""); uerr != nil {
+	if _, uerr := append(&r.source_uris, ""); uerr != nil || r.noted.refused {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
 		return {}, r.err
@@ -1021,6 +1039,11 @@ fail_budget :: proc(r: ^Reader, site: Site, kind: tape.Budget_Kind) {
 
 @(private)
 fail_memory :: proc(r: ^Reader, site: Site, keyword: string) {
+	if r.budget != nil && r.budget.refused {
+		if r.err.kind == .Bad_Schema { error_destroy(&r.err) }
+		fail_budget(r, site, .Memory)
+		return
+	}
 	if r.err.kind == .Bad_Schema {
 		if keyword == "" && r.err.keyword != "" {
 			old := r.err

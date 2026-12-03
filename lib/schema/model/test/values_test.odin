@@ -225,3 +225,95 @@ patch_capture_map_copy_oom_no_leak :: proc(t: ^testing.T) {
 		if !f.failed { break }
 	}
 }
+
+@(test)
+utf16_strings_rejected_cleanly_in_plan_validators_and_values :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	With_S16 :: struct { s: string16 }
+	With_C16 :: struct { s: cstring16 }
+	Distinct_S16 :: distinct string16
+
+	// 1. Plan compilation rejects `string16`, `cstring16`, and distinct `string16` as `.Unsupported`.
+	for ti_case in ([?]struct { name: string, err: model.Error }{
+		{"string16",  func_compile_s16()},
+		{"cstring16", func_compile_c16()},
+		{"distinct string16", func_compile_ds16()},
+	}) {
+		me, is_me := ti_case.err.(model.Model_Error)
+		testing.expectf(t, is_me && me.kind == .Unsupported, "%s: want Model_Error.Unsupported, got %v", ti_case.name, ti_case.err)
+	}
+
+	// 2. Named `string` validator rejects `string16` (type mismatch) instead of reading UTF-16 bytes as UTF-8.
+	vr: model.Validator_Registry
+	model.validator_registry_init(&vr)
+	defer model.validator_registry_destroy(&vr)
+	check_str :: proc(v: string, r: ^model.Report) {
+		if len(v) == 0 { model.fail(r, "empty") }
+	}
+	testing.expect_value(t, model.register_named_validator(&vr, "is_str", string, check_str), nil)
+	entry := vr.entries["is_str"]
+	s16_val := string16("hi")
+	rep := model.Report{allocator = context.allocator}
+	rep.failures.allocator = context.allocator
+	defer delete(rep.failures)
+	entry.fn(s16_val, &rep, entry.data)
+	testing.expectf(t, rep.failed && len(rep.failures) == 1 && rep.failures[0].message == "validator type mismatch", "expected type mismatch, got %v", rep.failures)
+
+	// And `register_named_validator` for `string16` must NOT attach a UTF-8 `vfn` scalar extractor.
+	check_s16 :: proc(v: string16, r: ^model.Report) { _ = v; _ = r }
+	testing.expect_value(t, model.register_named_validator(&vr, "s16_v", string16, check_s16), nil)
+	testing.expect(t, vr.entries["s16_v"].vfn == nil)
+
+	// 3. `values`: `free_value` on structs holding `string16`/`cstring16` (e.g. skipped fields) is a safe no-op without
+	// freeing UTF-16 literals as UTF-8, and `register_default` (`copy_value`) rejects `string16` cleanly.
+	a16 := With_S16{s = string16("ab")}
+	model.free_value(&a16, type_info_of(With_S16), context.allocator)
+
+	u1 := [3]u16{'o', 'k', 0}
+	ca := With_C16{s = cstring16(&u1[0])}
+	model.free_value(&ca, type_info_of(With_C16), context.allocator)
+
+	With_Skipped_S16 :: struct {
+		keep: string,
+		skip: string16 `stury:"-"`,
+	}
+	m_skip, merr := model.compile(nil, With_Skipped_S16)
+	defer model.destroy(&m_skip)
+	testing.expect_value(t, merr, nil)
+	doc := built(t, `{"keep":"ok"}`)
+	defer tape.destroy(&doc)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tracked := mem.tracking_allocator(&track)
+
+	loaded: With_Skipped_S16
+	testing.expect_value(t, model.load_document(&m_skip, &doc, &loaded, allocator = tracked), nil)
+	testing.expect_value(t, loaded.keep, "ok")
+	loaded.skip = string16("stay")
+	model.free_value(&loaded, type_info_of(With_Skipped_S16), tracked)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+
+	reg: model.Registry
+	defer model.destroy(&reg)
+	def_s16 := string16("def")
+	testing.expect_value(t, model.register_default(&reg, With_S16, "s", def_s16), runtime.Allocator_Error.Invalid_Argument)
+
+	func_compile_s16 :: proc() -> model.Error {
+		m, err := model.compile(nil, With_S16)
+		if err == nil { model.destroy(&m) }
+		return err
+	}
+	func_compile_c16 :: proc() -> model.Error {
+		m, err := model.compile(nil, With_C16)
+		if err == nil { model.destroy(&m) }
+		return err
+	}
+	func_compile_ds16 :: proc() -> model.Error {
+		m, err := model.compile(nil, Distinct_S16)
+		if err == nil { model.destroy(&m) }
+		return err
+	}
+}

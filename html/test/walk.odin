@@ -209,3 +209,89 @@ active_formatting_blowup_stops_at_node_and_memory_budget :: proc(t: ^testing.T) 
 	testing.expect_value(t, ok_err, nil)
 	testing.expect_value(t, len(doc.nodes), 3)
 }
+
+@(test)
+find_scan_walk_build_preserve_exceeded_nodes_and_memory :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<html><body>")
+	for i in 0 ..< 250 {
+		fmt.sbprintf(&b, "<p id=p%d>val%d</p>", i, i)
+	}
+	strings.write_string(&b, "</body></html>")
+	src := b.buf[:]
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+
+	// 1. `html.find` preserves `Exceeded{.Nodes}` and `Exceeded{.Memory}` (never maps them to raw `Out_Of_Memory`).
+	path := [?]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("p")}
+	{
+		_, ferr := html.find(src, path[:], .Html, {}, {budget = {nodes = 20}}, a)
+		ex, is_ex := ferr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Nodes, "find nodes: want Exceeded.Nodes, got %v", ferr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+	{
+		_, ferr := html.find(src, path[:], .Html, {}, {budget = {memory = 4096}}, a)
+		ex, is_ex := ferr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "find memory: want Exceeded.Memory, got %v", ferr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+
+	// 2. `html.walk` preserves `Exceeded{.Nodes}` and `Exceeded{.Memory}`.
+	{
+		h: hook.No_Hooks
+		regs: hook.Regs
+		_, werr, _ := html.walk(src, .Html, {budget = {nodes = 20}}, &h, &regs, hook.no_hook, a)
+		ex, is_ex := werr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Nodes, "walk nodes: want Exceeded.Nodes, got %v", werr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+	{
+		h: hook.No_Hooks
+		regs: hook.Regs
+		_, werr, _ := html.walk(src, .Html, {budget = {memory = 4096}}, &h, &regs, hook.no_hook, a)
+		ex, is_ex := werr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "walk memory: want Exceeded.Memory, got %v", werr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+
+	// 3. `html.scan` preserves `Exceeded{.Nodes}` and `Exceeded{.Memory}`.
+	demand, derr := html.demand_of({path[:]}, allocator = context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+	{
+		sdoc, serr := html.scan(src, &demand, .Html, {}, {budget = {nodes = 20}}, a)
+		if serr == nil { html.destroy(&sdoc) }
+		ex, is_ex := serr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Nodes, "scan nodes: want Exceeded.Nodes, got %v", serr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+	{
+		sdoc, serr := html.scan(src, &demand, .Html, {}, {budget = {memory = 4096}}, a)
+		if serr == nil { html.destroy(&sdoc) }
+		ex, is_ex := serr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "scan memory: want Exceeded.Memory, got %v", serr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+
+	// 4. `html.build` preserves `Exceeded{.Nodes}` and `Exceeded{.Memory}`.
+	{
+		bdoc, berr := html.build(src, .Html, {budget = {nodes = 20}}, a)
+		if berr == nil { html.destroy(&bdoc) }
+		ex, is_ex := berr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Nodes, "build nodes: want Exceeded.Nodes, got %v", berr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+	{
+		bdoc, berr := html.build(src, .Html, {budget = {memory = 4096}}, a)
+		if berr == nil { html.destroy(&bdoc) }
+		ex, is_ex := berr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "build memory: want Exceeded.Memory, got %v", berr)
+		testing.expect_value(t, track.current_memory_allocated, 0)
+	}
+}

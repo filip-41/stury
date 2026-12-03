@@ -9,6 +9,7 @@ import "core:time"
 import "stury:cbor"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:msgpack"
 import "stury:testkit"
 
 // The CBOR writer: a document of any format is written as an item that reads back as the same values, in preferred
@@ -554,4 +555,70 @@ tabular_documents_write_header_keys_to_cbor :: proc(t: ^testing.T) {
 	dup_json, _, djerr := json.write(&dup_back)
 	defer delete(dup_json)
 	testing.expectf(t, djerr == nil && string(dup_json) == `[{"a":"2","b":"3"}]`, "dup csv -> cbor: %s (%v)", dup_json, djerr)
+}
+
+@(test)
+msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. MsgPack `ext -1` timestamp -> CBOR Tag 0 RFC 3339 with zero dropped facts.
+	{
+		mw: msgpack.Writer
+		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "t32"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "t64"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 500_000_000), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
+		mbytes, merr := msgpack.writer_end(&mw)
+		defer delete(mbytes)
+		testing.expect_value(t, merr, nil)
+
+		mdoc, mberr := msgpack.build(mbytes, .Compact)
+		defer msgpack.destroy(&mdoc)
+		testing.expect_value(t, mberr, nil)
+
+		cbytes, drop, cwerr := cbor.write(&mdoc, .Preferred)
+		defer delete(cbytes)
+		testing.expectf(t, cwerr == nil && drop == {}, "msgpack ts->cbor: err=%v drop=%v", cwerr, drop)
+		testing.expect_value(t, cbor.validate(cbytes, .Preferred), nil)
+
+		cdoc, cberr := cbor.build(cbytes, .Preferred)
+		defer cbor.destroy(&cdoc)
+		testing.expect_value(t, cberr, nil)
+		t32_n, ok32 := testkit.member_at(&cdoc, {"t32"})
+		t64_n, ok64 := testkit.member_at(&cdoc, {"t64"})
+		testing.expect(t, ok32 && ok64)
+		testing.expect_value(t, testkit.scalar_text(&cdoc, t32_n), "2023-11-14T22:13:20Z")
+		testing.expect_value(t, testkit.scalar_text(&cdoc, t64_n), "2023-11-14T22:13:20.5Z")
+		f32 := tape.facts_of(&cdoc, t32_n)
+		testing.expect(t, len(f32) == 1 && f32[0].kind == .Tag_Number)
+		n32, n32_ok := tape.fact_number(&cdoc, f32[0])
+		testing.expect(t, n32_ok && n32.bits == 0)
+	}
+
+	// 2. MsgPack doc with `ext -1` timestamp AND negative custom `ext -5` DOES report `.Tag_Number` for `ext -5`.
+	{
+		mw: msgpack.Writer
+		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "neg"), nil)
+		testing.expect_value(t, msgpack.ext(&mw, -5, {0xaa}), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
+		mbytes, merr := msgpack.writer_end(&mw)
+		defer delete(mbytes)
+		testing.expect_value(t, merr, nil)
+
+		mdoc, mberr := msgpack.build(mbytes, .Compact)
+		defer msgpack.destroy(&mdoc)
+		testing.expect_value(t, mberr, nil)
+
+		cbytes, drop, cwerr := cbor.write(&mdoc, .Preferred)
+		defer delete(cbytes)
+		testing.expectf(t, cwerr == nil && drop == {.Tag_Number}, "msgpack ext-5->cbor: err=%v drop=%v", cwerr, drop)
+		testing.expect_value(t, cbor.validate(cbytes, .Preferred), nil)
+	}
 }

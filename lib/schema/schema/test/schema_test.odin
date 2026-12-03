@@ -3,6 +3,8 @@
 package schema_test
 
 import "base:runtime"
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -597,6 +599,49 @@ schema_read_keeps_to_the_budget_of_its_options :: proc(t: ^testing.T) {
 	defer schema.error_destroy(&nodes)
 	_, nodes_exceeded := nodes.tape_err.(tape.Exceeded)
 	testing.expectf(t, nodes_exceeded, "schema text past the node budget gave %v", nodes.kind)
+
+	// `budget.memory` is enforced on both `compile_document` and `compile_text` with zero leaks.
+	big := strings.builder_make(context.temp_allocator)
+	strings.write_string(&big, `{"type":"object","properties":{`)
+	for i in 0 ..< 128 {
+		if i > 0 { strings.write_byte(&big, ',') }
+		fmt.sbprintf(&big, `"p%d":{{"type":"string","minLength":1,"maxLength":32}}`, i)
+	}
+	strings.write_string(&big, `}}`)
+	big_text := strings.to_string(big)
+	big_doc := built(t, big_text)
+	defer tape.destroy_document(&big_doc)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+
+	for limit in ([?]u64{256, 2048}) {
+		mc, merr := schema.compile_document(&big_doc, opts = {budget = {memory = limit}}, allocator = a)
+		if mc != nil { schema.destroy(mc) }
+		ex, is_ex := merr.tape_err.(tape.Exceeded)
+		testing.expectf(t, merr.kind == .Parse && is_ex && ex.kind == .Memory, "compile_document memory=%d: got kind=%v tape_err=%v", limit, merr.kind, merr.tape_err)
+		schema.error_destroy(&merr)
+		testing.expectf(t, len(track.allocation_map) == 0, "compile_document memory=%d leaked %d allocations", limit, len(track.allocation_map))
+	}
+
+	{
+		mc, merr := schema.compile_text(transmute([]u8)big_text, opts = {reader = reader(), budget = {memory = 2048}}, allocator = a)
+		if mc != nil { schema.destroy(mc) }
+		ex, is_ex := merr.tape_err.(tape.Exceeded)
+		testing.expectf(t, merr.kind == .Parse && is_ex && ex.kind == .Memory, "compile_text memory: got kind=%v tape_err=%v", merr.kind, merr.tape_err)
+		schema.error_destroy(&merr)
+		testing.expectf(t, len(track.allocation_map) == 0, "compile_text memory leaked %d allocations", len(track.allocation_map))
+	}
+
+	{
+		ok_c, ok_err := schema.compile_document(&big_doc, opts = {budget = {memory = 512 * 1024}}, allocator = a)
+		testing.expectf(t, ok_err.kind == .None, "generous memory budget failed: %v %v", ok_err.kind, ok_err.tape_err)
+		schema.error_destroy(&ok_err)
+		if ok_c != nil { schema.destroy(ok_c) }
+		testing.expectf(t, len(track.allocation_map) == 0, "generous memory budget leaked %d allocations", len(track.allocation_map))
+	}
 }
 
 // A handle compiled on this frame from a document that the frame built and gave away.

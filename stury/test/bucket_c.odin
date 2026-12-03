@@ -88,7 +88,7 @@ explain_route_and_compression_detection :: proc(t: ^testing.T) {
 	defer stury.destroy(prog)
 
 	plan := jq.analyze(prog, {}, context.allocator)
-	defer query.destroy_plan(&plan.contract)
+	defer jq.destroy_plan(&plan)
 
 	dec: stury.Decision = stury.decide(&plan.contract, json.Spec.Json, .Single, stury.Route_Options{input_bytes = 256})
 	testing.expect(t, len(stury.route_kind_name(dec.kind)) > 0)

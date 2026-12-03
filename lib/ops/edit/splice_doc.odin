@@ -148,7 +148,7 @@ splice_document :: proc(
 	if base == nil || len(base.nodes) == 0 {
 		return {}, refuse(.No_Document, "splice_document requires a built base document")
 	}
-	if base.partial != nil {
+	if base.partial != nil || .Cut in base.flags {
 		return {}, refuse(.Partial_Document, "cannot splice a partial document")
 	}
 	new_src := res.bytes
@@ -348,7 +348,7 @@ assemble_spliced_document :: proc(
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, need_full: bool, err: Error) {
 	old_nodes := base.nodes
-	total_node_delta, total_byte_delta: i64
+	total_node_delta: i64
 	any_node_delta := false
 	for sp, i in splices {
 		bn := old_nodes[sp.base_node]
@@ -357,7 +357,6 @@ assemble_spliced_document :: proc(
 		if nd != 0 {
 			any_node_delta = true
 		}
-		total_byte_delta += i64(sp.dst_hi - sp.dst_lo) - i64(sp.src_hi - sp.src_lo)
 	}
 
 	total_nodes_i64 := i64(len(old_nodes)) + total_node_delta
@@ -453,7 +452,7 @@ assemble_spliced_document :: proc(
 		counts     = new_counts,
 		format     = opts.target if opts.target != nil else base.format,
 		ext        = new_ext,
-		root_close = u64(i64(base.root_close) + total_byte_delta),
+		root_close = shift_byte_offset(base.root_close, metas),
 		present    = present,
 		flags      = flags,
 		allocator  = allocator,
@@ -588,11 +587,11 @@ assemble_spliced_facts :: proc(
 		for fi < len(old_facts) && old_facts[fi].node < m.old_end {
 			f := old_facts[fi]
 			fi += 1
-			if f.node != m.old_start || (f.lo >= m.src_lo && f.lo < m.src_hi) {
+			if f.node != m.old_start || (f.n > 0 && f.lo >= m.src_lo && f.lo < m.src_hi) {
 				facts_spliced = true
 				continue
 			}
-			before := f.lo < m.src_lo
+			before := f.lo < m.src_lo || (f.n == 0 && f.lo == m.src_lo)
 			f.node = m.new_start
 			f.lo = shift_byte_offset(f.lo, metas)
 			if before {

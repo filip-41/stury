@@ -75,15 +75,28 @@ jobs:
           TARGET_FLAGS: ${{ matrix.target_flags }}
         run: |
           set -euo pipefail
+          ver="${VERSION#v}"
+          maj="${ver%%.*}"
+          mkdir -p build/capi
           if [ "$RUNNER_OS" = Windows ]; then
-            mkdir -p build
-            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'${VERSION#v}'" -out:build/stury.exe
+            odin build cli -collection:stury=. -o:speed -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'$ver'" -out:build/stury.exe
+            odin build capi -build-mode:shared -collection:stury=. -o:speed -strict-style -warnings-as-errors -define:STURY_VERSION="'$ver'" -out:build/capi/stury.dll
           else
-            make build-cli STURY_VERSION="${VERSION#v}" TARGET_FLAGS="$TARGET_FLAGS"
+            make build-cli STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
+            if [ "$RUNNER_OS" = macOS ]; then
+              odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="\"$ver\"" -extra-linker-flags:"-Wl,-exported_symbol,_stury_* -Wl,-install_name,@rpath/libstury.${maj}.dylib" -out:"build/capi/libstury.${maj}.dylib"
+              ln -sf "libstury.${maj}.dylib" build/capi/libstury.dylib
+            else
+              printf '{\n  global:\n    stury_*;\n  local:\n    *;\n};\n' > build/capi/libstury.map
+              odin build capi -build-mode:shared -no-entry-point -collection:stury=. -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="\"$ver\"" -extra-linker-flags:"-Wl,--version-script=build/capi/libstury.map -Wl,-soname,libstury.so.${maj}" -out:"build/capi/libstury.so.${maj}"
+              ln -sf "libstury.so.${maj}" build/capi/libstury.so
+            fi
           fi
       - name: Smoke the release binary
         run: |
           set -euo pipefail
+          ver="${VERSION#v}"
+          maj="${ver%%.*}"
           run_bin() {
             if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
               arch -x86_64 "./build/stury" "$@"
@@ -93,6 +106,18 @@ jobs:
           }
           if [ "${{ matrix.name }}" = "darwin-amd64" ]; then
             file build/stury | grep x86_64 > /dev/null
+            file "build/capi/libstury.${maj}.dylib" | grep x86_64 > /dev/null
+          else
+            py=python3
+            [ "$RUNNER_OS" != Windows ] || py=python
+            if [ "$RUNNER_OS" = Windows ]; then
+              capi_lib="$(cygpath -w "$(pwd)/build/capi/stury.dll")"
+            elif [ "$RUNNER_OS" = macOS ]; then
+              capi_lib="build/capi/libstury.${maj}.dylib"
+            else
+              capi_lib="build/capi/libstury.so.${maj}"
+            fi
+            "$py" -c 'import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); lib.stury_version.restype = ctypes.c_char_p; got = lib.stury_version().decode(); assert got == sys.argv[2], f"got {got!r}, want {sys.argv[2]!r}"' "$capi_lib" "$ver"
           fi
 
           # Version
@@ -139,11 +164,23 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          d="stury-${VERSION#v}-${{ matrix.name }}"
+          ver="${VERSION#v}"
+          maj="${ver%%.*}"
+          d="stury-${ver}-${{ matrix.name }}"
           mkdir -p "$d/capi"
           cp "build/stury$EXE" LICENSE THIRD_PARTY_NOTICES README.md CHANGELOG.md "$d/"
           cp -R docs "$d/"
           cp capi/stury.h "$d/capi/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp build/capi/stury.dll "$d/capi/"
+            if [ -f build/capi/stury.lib ]; then
+              cp build/capi/stury.lib "$d/capi/"
+            fi
+          elif [ "$RUNNER_OS" = macOS ]; then
+            cp -P "build/capi/libstury.${maj}.dylib" build/capi/libstury.dylib "$d/capi/"
+          else
+            cp -P "build/capi/libstury.so.${maj}" build/capi/libstury.so "$d/capi/"
+          fi
           # Links to repository files the archive does not carry point at the tag on GitHub.
           # Windows' python3 is a stub that opens the Store.
           py=python3

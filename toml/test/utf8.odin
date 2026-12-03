@@ -26,3 +26,27 @@ ill_formed_text_is_refused_or_flagged :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 	}
 }
+
+@(test)
+invalid_utf8_tolerance_is_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	valid := transmute([]u8)string("a = 1\n")
+	lax := toml.Options{tolerate = {.Invalid_Utf8}}
+	steps := [?]tape.Step{tape.Name("a")}
+	paths := [?][]tape.Step{steps[:]}
+	dem, derr := tape.demand_of(paths[:])
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_demand(&dem)
+
+	for spec in toml.Spec {
+		testing.expect_value(t, toml.validate(valid, spec, lax), tape.Error(tape.Bad_Option{"tolerate"}))
+		doc, berr := toml.build(valid, spec, lax)
+		testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"tolerate"}))
+		tape.destroy(&doc)
+		_, ferr := toml.find(valid, steps[:], spec, {}, lax)
+		testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"tolerate"}))
+		sdoc, serr := toml.scan(valid, &dem, spec, {}, lax)
+		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"tolerate"}))
+		tape.destroy(&sdoc)
+	}
+}

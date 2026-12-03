@@ -27,12 +27,13 @@ Refused :: write.Refused
 Refusal :: write.Refusal
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec` in a buffer from `allocator` that
-// the caller owns. Returns the kinds of the facts `doc` holds that the text does not: none of an XML document, of
-// another every kind but comments and attributes. `indent` and `tab` put each element on a line of its own, but for
-// those that hold text of their own. `ascii` escapes non-ASCII code points in text and attribute values as lowercase
-// hexadecimal character references (`&#x...;`). A value with no XML spelling is `Refused` with its node: a root that is
-// no object of one member, a key that is no name, an empty or nested array, a number with no decimal text and a text
-// with a control character. `sort_keys` and `framing` are `Bad_Option`.
+// the caller owns. Returns the kinds of the facts `doc` holds that the text does not: every markup fact present that
+// has an XML spelling (comments, attributes, namespaces, processing instructions, doctype, and XML declarations) is
+// preserved, and any other fact kind is reported in `dropped`. `indent` and `tab` put each element on a line of its
+// own, but for those that hold text of their own. `ascii` escapes non-ASCII code points in text and attribute values as
+// lowercase hexadecimal character references (`&#x...;`). A value with no XML spelling is `Refused` with its node: a root
+// that is no object of one member, a key that is no name, an empty or nested array, a number with no decimal text and a
+// text with a control character. `sort_keys` and `framing` are `Bad_Option`.
 write :: proc(doc: ^tape.Document, spec := Spec.Xml, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
 	return write.to_buffer_raw(doc, u8(spec), opts, allocator, write_out)
 }
@@ -55,11 +56,9 @@ Open_Frame :: struct {
 	text:   bool, // the element holds text, so a line end between its children is text
 }
 
-// The facts XML writes of a document of its own format, and of any other.
+// The facts XML writes of any document holding them.
 @(private)
-HELD_XML :: tape.COMMENTS + {.Attribute, .Namespace, .Instruction, .Instruction_Foot, .Doctype, .Directive}
-@(private)
-HELD_OTHER :: tape.COMMENTS + {.Attribute}
+HELD :: FACTS
 
 // Open-container stack levels kept inline before spilling to the write's allocator.
 @(private = "file")
@@ -69,21 +68,22 @@ OPEN_INLINE :: 64
 // The state of a write.
 @(private)
 Writing :: struct {
-	out:        ^write.Out,
-	w:          ^write.Tree,
-	doc:        ^tape.Document,
-	stack:      [^]Open_Frame,
-	stack_n:    int,
-	stack_held: int,
-	width:      int, // bytes of indent a level
-	fill:       u64, // eight bytes of indent
-	xml:        bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
-	raw_xml:    bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
-	has_misc:   bool, // `doc.present` holds comments or processing instructions
-	open:       bool, // a start tag is written but for its `>`
-	wrote:      bool,
-	pretty:     bool, // the text is indented
-	ascii:      bool, // escape non-ASCII code points as `&#x...;`
+	out:         ^write.Out,
+	w:           ^write.Tree,
+	doc:         ^tape.Document,
+	stack:       [^]Open_Frame,
+	stack_n:     int,
+	stack_held:  int,
+	width:       int, // bytes of indent a level
+	fill:        u64, // eight bytes of indent
+	xml:         bool, // the document is a real XML read, whose names/texts/attributes/instructions are XML's own
+	raw_xml:     bool, // `xml` and `doc.flags` has neither `.Held` nor `.Tolerated`, so decode-free strings copy verbatim
+	has_misc:    bool, // `doc.present` holds comments or processing instructions
+	has_doctype: bool, // a prolog `<!DOCTYPE ...>` has already been emitted
+	open:        bool, // a start tag is written but for its `>`
+	wrote:       bool,
+	pretty:      bool, // the text is indented
+	ascii:       bool, // escape non-ASCII code points as `&#x...;`
 }
 
 @(private)
@@ -94,7 +94,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	w: write.Tree
 	frames: write.Tree_Frames = ---
 	x := doc.format == &FORMATS[.Xml]
-	if e := write.tree_start(&w, doc, opts, HELD_XML if x else HELD_OTHER, allocator, frames[:]); e != nil {
+	if e := write.tree_start(&w, doc, opts, HELD, allocator, frames[:]); e != nil {
 		return {}, e
 	}
 	if doc.nodes[opts.node].kind != .Object || tape.child_count(doc, opts.node, doc.nodes[opts.node]) != 1 {
@@ -231,38 +231,256 @@ put_close_tag :: #force_inline proc(out: ^write.Out, w: ^write.Tree, name_node: 
 }
 
 // Writes the facts among `facts` of the kinds `kinds`, each on a line at `level` when `pretty`: a comment as XML spells
-// it and an instruction or declaration as it was written. A comment that follows a sibling in compact text would read
-// as the inline comment of that sibling, so `lead` puts it on a line of its own.
+// it and an instruction or declaration validated/normalized for XML 1.0 when not already read by XML. A comment that
+// follows a sibling in compact text would read as the inline comment of that sibling, so `lead` puts it on a line of
+// its own.
 @(private)
 put_misc :: proc(s: ^Writing, facts: []tape.Fact, kinds: tape.Facts, level: int, pretty, lead: bool) {
 	for f in facts {
 		if f.kind not_in kinds {
 			continue
 		}
-		verbatim := f.kind not_in tape.COMMENTS
-		if verbatim && !s.xml {
-			continue
-		}
-		body: []u8
-		if !verbatim {
-			body, _ = write.comment_body(s.doc, f)
+		if f.kind in tape.COMMENTS {
+			body, _ := write.comment_body(s.doc, f)
 			if !comment_holds(body) {
 				s.w.dropped += {f.kind}
 				continue
 			}
-		}
-		begin(s, level, pretty, true)
-		if lead && !pretty {
-			write.put_byte(s.out, '\n')
-		}
-		if verbatim {
-			write.put(s.out, tape.span_bytes(s.doc, f.lo, f.n))
-		} else {
+			begin(s, level, pretty, true)
+			if lead && !pretty {
+				write.put_byte(s.out, '\n')
+			}
 			put_str(s.out, "<!--")
 			write.put(s.out, body)
 			put_str(s.out, "-->")
+			continue
+		}
+		span := tape.span_bytes(s.doc, f.lo, f.n)
+		if s.xml {
+			begin(s, level, pretty, true)
+			if lead && !pretty {
+				write.put_byte(s.out, '\n')
+			}
+			write.put(s.out, span)
+			if f.kind == .Doctype {
+				s.has_doctype = true
+			}
+			continue
+		}
+		#partial switch f.kind {
+		case .Directive:
+			if s.wrote || !valid_xml_declaration(span) {
+				s.w.dropped += {.Directive}
+				continue
+			}
+			begin(s, level, pretty, true)
+			write.put(s.out, span)
+		case .Doctype:
+			if s.has_doctype {
+				s.w.dropped += {.Doctype}
+				continue
+			}
+			dt := parse_xml_doctype(s, span)
+			if !dt.ok {
+				s.w.dropped += {.Doctype}
+				continue
+			}
+			s.has_doctype = true
+			begin(s, level, pretty, true)
+			if lead && !pretty {
+				write.put_byte(s.out, '\n')
+			}
+			if len(dt.verbatim) > 0 {
+				write.put(s.out, dt.verbatim)
+			} else {
+				put_str(s.out, "<!DOCTYPE ")
+				write.put(s.out, dt.name)
+				if len(dt.kw) > 0 {
+					write.put_byte(s.out, ' ')
+					put_str(s.out, dt.kw)
+					write.put_byte(s.out, ' ')
+					write.put(s.out, dt.first)
+					if len(dt.second) > 0 {
+						write.put_byte(s.out, ' ')
+						write.put(s.out, dt.second)
+					}
+				}
+				write.put_byte(s.out, '>')
+			}
+		case .Instruction, .Instruction_Foot:
+			inner, ok := xml_pi_inner(span)
+			if !ok {
+				s.w.dropped += {f.kind}
+				continue
+			}
+			begin(s, level, pretty, true)
+			if lead && !pretty {
+				write.put_byte(s.out, '\n')
+			}
+			put_str(s.out, "<?")
+			write.put(s.out, inner)
+			put_str(s.out, "?>")
 		}
 	}
+}
+
+@(private = "file")
+valid_xml_declaration :: proc "contextless" (span: []u8) -> bool #no_bounds_check {
+	if len(span) < 7 {
+		return false
+	}
+	p := raw_data(span)
+	end := intrinsics.ptr_offset(p, len(span))
+	if !declares(p, end) {
+		return false
+	}
+	next, kind, _, _, _ := declaration(p, end)
+	return kind == .None && next == end
+}
+
+@(private = "file")
+ascii_eq_ci :: proc "contextless" (a: [^]u8, word: string) -> bool #no_bounds_check {
+	for i in 0 ..< len(word) {
+		if a[i] | 0x20 != word[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Xml_Doctype_Parts :: struct {
+	verbatim: []u8,
+	name:     []u8,
+	kw:       string,
+	first:    []u8,
+	second:   []u8,
+	ok:       bool,
+}
+
+@(private = "file")
+parse_xml_doctype :: proc(s: ^Writing, span: []u8) -> Xml_Doctype_Parts #no_bounds_check {
+	if len(span) < 11 || span[0] != '<' || span[1] != '!' || span[len(span) - 1] != '>' {
+		return {}
+	}
+	base := raw_data(span)
+	if !ascii_eq_ci(base[2:], "doctype") {
+		return {}
+	}
+	end := intrinsics.ptr_offset(base, len(span) - 1)
+	p := base[9:]
+	ws := kernel.skip_ws(p, end)
+	if ws == p || ws >= end {
+		return {}
+	}
+	n, nf := name_end(ws, end)
+	if nf != .None || n == ws {
+		return {}
+	}
+	name := ws[:intrinsics.ptr_sub(n, ws)]
+	q := kernel.skip_ws(n, end)
+	if q == end {
+		return {name = name, ok = true}
+	}
+	if q == n && q[0] != '[' {
+		return {}
+	}
+	rem := intrinsics.ptr_sub(end, q)
+	if rem >= 6 && (ascii_eq_ci(q, "system") || ascii_eq_ci(q, "public")) {
+		is_public := q[0] | 0x20 == 'p'
+		q2 := kernel.skip_ws(q[6:], end)
+		if q2 == q[6:] || q2 >= end {
+			return {}
+		}
+		after1, k1, _ := literal(q2, end, is_public)
+		if k1 != .None {
+			return {}
+		}
+		first := q2[:intrinsics.ptr_sub(after1, q2)]
+		if !is_public {
+			tail := kernel.skip_ws(after1, end)
+			if tail == end {
+				return {name = name, kw = "SYSTEM", first = first, ok = true}
+			}
+		} else {
+			q3 := kernel.skip_ws(after1, end)
+			if q3 == after1 || q3 >= end {
+				return {}
+			}
+			after2, k2, _ := literal(q3, end, false)
+			if k2 != .None {
+				return {}
+			}
+			second := q3[:intrinsics.ptr_sub(after2, q3)]
+			tail := kernel.skip_ws(after2, end)
+			if tail == end {
+				return {name = name, kw = "PUBLIC", first = first, second = second, ok = true}
+			}
+		}
+	}
+	// Fallback for DOCTYPE declarations carrying an XML internal subset (`[...]`).
+	if string(span[:9]) == "<!DOCTYPE" {
+		ctx := context
+		w := Walk(hook.No_Hooks, false){base = base, allocator = s.w.allocator, ctx = &ctx, unread = true, expansion = max(u64), dtd_only = true}
+		full_end := intrinsics.ptr_offset(base, len(span))
+		r, _, kind, _ := doctype(&w, span, base, full_end, false)
+		dtd_free(w.dtd)
+		if kind == .None && r == full_end {
+			return {verbatim = span, ok = true}
+		}
+	}
+	return {}
+}
+
+// Extracts and validates the `<target>[<ws><data>]` interior of a non-XML processing instruction (`<?...?>` or HTML `<?...>`).
+@(private = "file")
+xml_pi_inner :: proc "contextless" (span: []u8) -> (inner: []u8, ok: bool) #no_bounds_check {
+	if len(span) < 4 || span[0] != '<' || span[1] != '?' || span[len(span) - 1] != '>' {
+		return nil, false
+	}
+	body_end := len(span) - 2 if span[len(span) - 2] == '?' else len(span) - 1
+	inner = span[2:body_end]
+	if len(inner) == 0 {
+		return nil, false
+	}
+	p := raw_data(inner)
+	end := intrinsics.ptr_offset(p, len(inner))
+	t, nf, colon := name_end_colon(p, end)
+	if nf != .None || colon || t == p {
+		return nil, false
+	}
+	tlen := intrinsics.ptr_sub(t, p)
+	if tlen == 3 && p[0] | 0x20 == 'x' && p[1] | 0x20 == 'm' && p[2] | 0x20 == 'l' {
+		return nil, false
+	}
+	if t == end {
+		return inner, true
+	}
+	if !kernel.is_ws(t[0]) {
+		return nil, false
+	}
+	prev := u8(0)
+	for q := t; q < end; {
+		c := q[0]
+		if c >= 0x80 {
+			nq, k := spell.utf8_char(q, end)
+			if k != .None || (c == 0xef && non_char(q, end)) {
+				return nil, false
+			}
+			prev = 0
+			q = nq
+			continue
+		}
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			return nil, false
+		}
+		if prev == '?' && c == '>' {
+			return nil, false
+		}
+		prev = c
+		q = q[1:]
+	}
+	return inner, true
 }
 
 // Whether `body` can stand in an XML comment: valid UTF-8, no U+FFFE/U+FFFF noncharacter, no `--`, no trailing `-`,
@@ -707,13 +925,45 @@ decode_attr_token :: proc(doc: ^tape.Document, tok: tape.Token, dst: []u8) -> (s
 	return tape.node_text(doc, tok, dst)
 }
 
+@(private = "file")
+is_attr_name :: proc "contextless" (s: string) -> bool {
+	if is_name(s) {
+		return true
+	}
+	if len(s) > 4 && s[:4] == "xml:" {
+		return is_name(s[4:])
+	}
+	if len(s) > 6 && s[:6] == "xmlns:" {
+		return is_name(s[6:])
+	}
+	return false
+}
+
 @(private = "file", cold)
 put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, self_close, ascii: bool) -> bool {
 	out, doc := s.out, s.doc
 	write.put_byte(out, '<')
 	put_str(out, name)
+	has_xmlns := false
+	xmlns_known: Maybe(tape.Known_Namespace)
+	has_ns := false
+	ns_val: tape.Known_Namespace
 	for f in facts {
-		if f.kind != .Attribute {
+		#partial switch f.kind {
+		case .Namespace:
+			if f.spelling <= u16(max(tape.Known_Namespace)) {
+				has_ns = true
+				ns_val = tape.Known_Namespace(f.spelling)
+			} else {
+				s.w.dropped += {.Namespace}
+			}
+			continue
+		case .Doctype, .Directive:
+			// Prolog-only facts attached to a non-root element cannot be spelled in XML.
+			s.w.dropped += {f.kind}
+			continue
+		case .Attribute:
+		case:
 			continue
 		}
 		kt, vt := tape.attribute(doc, f)
@@ -730,8 +980,18 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 		if !nok || !vok {
 			return false
 		}
-		if !s.xml && !is_name(aname) {
+		if !s.xml && !is_attr_name(aname) {
 			return false
+		}
+		if aname == "xmlns" {
+			has_xmlns = true
+			xmlns_known = nil
+			for kn in tape.Known_Namespace {
+				if aval == tape.KNOWN_NAMESPACES[kn] {
+					xmlns_known = kn
+					break
+				}
+			}
 		}
 		write.put_byte(out, ' ')
 		put_str(out, aname)
@@ -740,6 +1000,15 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			return false
 		}
 		write.put_byte(out, '"')
+	}
+	if has_ns {
+		if !has_xmlns {
+			put_str(out, ` xmlns="`)
+			put_str(out, tape.KNOWN_NAMESPACES[ns_val])
+			write.put_byte(out, '"')
+		} else if kn, ok := xmlns_known.?; !ok || kn != ns_val {
+			s.w.dropped += {.Namespace}
+		}
 	}
 	if self_close {
 		put_str(out, "/>")

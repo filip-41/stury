@@ -199,6 +199,69 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 	return .None, false
 }
 
+// Converts a CBOR Tag 1 epoch number into UTC seconds and nanoseconds (`0..=999_999_999`).
+@(private = "file")
+epoch_to_timestamp :: proc "contextless" (n: spell.Number) -> (sec: i64, nsec: u32, ok: bool) {
+	#partial switch n.kind {
+	case .Int:
+		return i64(n.bits), 0, true
+	case .Uint:
+		if n.bits <= u64(max(i64)) {
+			return i64(n.bits), 0, true
+		}
+		return 0, 0, false
+	case .Float:
+		f := transmute(f64)n.bits
+		if math.is_nan(f) || math.is_inf(f) || f < -62_167_219_201.0 || f > 253_402_300_800.0 {
+			return 0, 0, false
+		}
+		whole := math.floor(f)
+		frac := f - whole
+		ns := i64(math.round(frac * 1e9))
+		s := i64(whole)
+		if ns >= 1_000_000_000 {
+			s += 1
+			ns -= 1_000_000_000
+		} else if ns < 0 {
+			s -= 1
+			ns += 1_000_000_000
+		}
+		return s, u32(ns), true
+	}
+	return 0, 0, false
+}
+
+// Emits a CBOR Tag 1 epoch number as a TOML UTC offset date-time (`YYYY-MM-DDTHH:MM:SS[.frac]Z`).
+@(private = "file")
+put_epoch_datetime :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
+	for f in tape.facts_of(t.w.doc, at) {
+		if f.kind != .Tag_Number {
+			continue
+		}
+		num, nok := tape.fact_number(t.w.doc, f)
+		if !nok || (num.kind != .Uint && (num.kind != .Int || i64(num.bits) < 0)) || num.bits != 1 {
+			continue
+		}
+		nv, vok := tape.node_number(t.w.doc, at)
+		if !vok {
+			return false
+		}
+		sec, nsec, eok := epoch_to_timestamp(nv)
+		if !eok {
+			return false
+		}
+		buf: [32]u8 = ---
+		n, fok := spell.put_rfc3339_utc_sec(buf[:], sec, nsec)
+		if !fok {
+			return false
+		}
+		t.tag_num_used += 1
+		put_datetime(t, buf[:n], .Datetime)
+		return true
+	}
+	return false
+}
+
 // Writes the scalar at `at`. False with `w.err` set when TOML has no spelling for it.
 @(private)
 put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
@@ -209,8 +272,11 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 	case .False:
 		write.put(t.out, transmute([]u8)string("false"))
 	case .Number:
-		if t.toml && (n.spelling & tape.NUMBER_KIND) == u16(Number_Spelling.Plain) && .Held not_in t.w.doc.flags {
+		if t.toml && (n.spelling & tape.NUMBER_KIND) == u16(Number_Spelling.Plain) && !t.has_fact_tags && .Held not_in t.w.doc.flags {
 			write.put(t.out, t.w.doc.src[n.lo:][:n.n])
+			return t.w.err == nil
+		}
+		if t.has_fact_tags && put_epoch_datetime(t, at) {
 			return t.w.err == nil
 		}
 		return put_number(t, at)
@@ -226,23 +292,34 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 			return t.w.err == nil
 		}
 		if dk := tape.date_kind(t.w.doc, at); dk != .None {
-			if n.spelling & tape.SPELLING_DECODE != 0 {
-				s, ok := write.text_of(&t.w, at)
-				if !ok {
-					return false
-				}
-				b := transmute([]u8)s
-				if datetime_starts(b, 0) {
-					end, got, v := scan_datetime(b, 0, true)
-					if v == 0 && end == len(b) {
-						put_datetime(t, b, got)
-						return true
-					}
-				}
-				return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
+			s, ok := write.text_of(&t.w, at)
+			if !ok {
+				return false
 			}
-			put_datetime(t, tape.span_bytes(t.w.doc, n.lo, n.n), dk)
-			return true
+			b := transmute([]u8)s
+			if t.toml {
+				put_datetime(t, b, dk)
+				return t.w.err == nil
+			}
+			if datetime_starts(b, 0) {
+				end, got, v := scan_datetime(b, 0, true)
+				if v == 0 && end == len(b) && got == dk {
+					if t.has_fact_tags {
+						for f in tape.facts_of(t.w.doc, at) {
+							if f.kind == .Tag_Number {
+								if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
+									t.tag_num_used += 1
+									break
+								}
+							}
+						}
+					}
+					put_datetime(t, b, dk)
+					return t.w.err == nil
+				}
+			}
+			t.skipped += {.Tag}
+			return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
 		}
 		s, ok := write.text_of(&t.w, at)
 		if !ok {

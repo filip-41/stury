@@ -28,6 +28,8 @@ TIER_ROOTS = (
     re.compile(r"html::(?:\[[^\]]+\]::)?stop_at_v3(?::|$)"),
     re.compile(r"yaml::(classify_block|breaks_and_colons)_v3:"),
     re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas|dsv_scan_csv_seam)_v3(?::|$)"),
+    # Odin stdlib `core:hash` CPUID-gated PCLMUL/AVX2 CRC-32 kernels (pulled in via `lib/query/digest.odin`).
+    re.compile(r"hash::\[crc32_amd64\.odin\]::crc32_(?:hw_(?:128|256)|fold_128|reduce_128)"),
 )
 BEYOND_V2 = re.compile(
     r"v\w+|(andn|bextr|blsi|blsmsk|blsr|bzhi|lzcnt|movbe|mulx|pdep|pext|rorx|sarx|shlx|shrx)[wlq]?|pclmul\w*"

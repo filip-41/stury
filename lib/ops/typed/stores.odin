@@ -224,6 +224,28 @@ store_raw :: proc "contextless" (h: ^Reader, lo, hi: u64, dest: uintptr) -> bool
 	return true
 }
 
+// Whether an unspellable number token `t` represents a negative value. Only CBOR uses lead byte `0xC3` (tag 3) for a
+// negative bignum; other binary formats must not inherit CBOR wire-byte assumptions.
+@(private = "file")
+unspellable_minus :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token, n: spell.Number) -> bool {
+	#partial switch n.kind {
+	case .Int:
+		return i64(n.bits) < 0
+	case .Float:
+		return n.bits >> 63 != 0
+	}
+	if t.n == 0 {
+		return false
+	}
+	if .Binary not_in h.format.caps {
+		return h.base[t.lo] == '-'
+	}
+	if h.format.id >= tape.FORMAT_ID_CBOR && h.format.id < tape.FORMAT_ID_CBOR + 4 {
+		return h.base[t.lo] == 0xC3
+	}
+	return false
+}
+
 // A number the hot store did not take: an integer past `i64` or out of the field's range, a decimal for an integer,
 // `-0` or `.Uint` into a float, a float `f32` may round twice, or a value past binary64.
 @(private, cold)
@@ -238,8 +260,7 @@ number_cold :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t:
 	}
 	detail: Typed_Refusal
 	if status == .Unspellable {
-		minus := t.n > 0 && (h.base[t.lo] == '-' if .Binary not_in h.format.caps else h.base[t.lo] == 0xC3)
-		detail = .Below_Minimum if minus else .Above_Maximum
+		detail = .Below_Minimum if unspellable_minus(h, t, n) else .Above_Maximum
 	} else {
 		if rec.kind <= .U64 {
 			detail = store_integer(n, true, text, rec.kind, dest)
@@ -547,8 +568,7 @@ store_bit :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uint
 				return .None, true
 			}
 			if status == .Unspellable {
-				minus := t.n > 0 && (h.base[t.lo] == '-' if .Binary not_in h.format.caps else h.base[t.lo] == 0xC3)
-				return .Below_Minimum if minus else .Above_Maximum, false
+				return .Below_Minimum if unspellable_minus(h, t, n) else .Above_Maximum, false
 			}
 			detail := store_integer(n, true, text, .I64, uintptr(&v))
 			free_block(h, held, h.scratch)

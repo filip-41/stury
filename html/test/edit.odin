@@ -3,6 +3,7 @@
 package html_tests
 
 import "base:runtime"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -609,5 +610,66 @@ void_element_attr_edit_preserves_following_whitespace :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, out, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/sale"><span>2</span></a></div>`)
+}
+
+@(test)
+deep_html_edit_verification_iterative_and_fast :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Build a deeply nested HTML fragment (500 levels) with a wide inner container (> 16 members)
+	// exercising iterative `verify_subtree_counts` + hash-backed deleted/renamed/array_rep maps.
+	DEPTH :: 500
+	b := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< DEPTH {
+		strings.write_string(&b, "<div>")
+	}
+	for i in 0 ..< 16 {
+		fmt.sbprintf(&b, "<e%d>v%d</e%d>", i, i, i)
+	}
+	for _ in 0 ..< DEPTH {
+		strings.write_string(&b, "</div>")
+	}
+	src := b.buf[:]
+
+	opts := html.Options{budget = {depth = DEPTH + 64}}
+	doc, berr := html.build(src, .Fragment, opts)
+	defer html.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	ov: html.Overlay
+	testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+	defer html.edit_destroy(&ov)
+
+	// Walk down to the innermost `<div>` container.
+	cur := html.ROOT
+	for _ in 0 ..< DEPTH {
+		next, p := html.member({&doc, nil}, cur, "div")
+		testing.expect_value(t, p, tape.Presence.Found)
+		cur = next
+	}
+
+	h_inner, herr := edit.handle_for_base(&ov, cur)
+	testing.expect_value(t, herr, nil)
+	// Delete 6 keys, rename 6 keys, insert a new member, and edit an attribute -> forces full reread verification.
+	for i in 0 ..< 6 {
+		testing.expect_value(t, edit.del_member(&ov, h_inner, fmt.tprintf("e%d", i)), nil)
+	}
+	for i in 6 ..< 12 {
+		testing.expect_value(t, edit.rename_member(&ov, h_inner, fmt.tprintf("e%d", i), fmt.tprintf("r%d", i)), nil)
+	}
+	_, ierr := edit.insert_member(&ov, h_inner, 16, "extra", edit.val_string("added"))
+	testing.expect_value(t, ierr, nil)
+	testing.expect_value(t, edit.set_fact(&ov, h_inner, .Attribute, {"deep"}, "data-k"), nil)
+
+	res, cerr := html.commit(&ov, .Fragment, {budget = {depth = DEPTH + 64}})
+	defer edit.destroy_commit_result(&res)
+	testing.expectf(t, cerr == nil, "deep html commit failed: %v", cerr)
+	testing.expect(t, strings.contains(string(res.bytes), `<div data-k="deep">`))
+	testing.expect(t, !strings.contains(string(res.bytes), "<e0>"))
+	testing.expect(t, strings.contains(string(res.bytes), "<r6>v6</r6>"))
+	testing.expect(t, strings.contains(string(res.bytes), "<r11>v11</r11>"))
+	testing.expect(t, strings.contains(string(res.bytes), "<e15>v15</e15>"))
+	testing.expect(t, strings.contains(string(res.bytes), "<extra>added</extra>"))
 }
 

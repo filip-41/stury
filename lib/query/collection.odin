@@ -343,6 +343,10 @@ flatten :: proc(h: ^Heap, v: Value, depth: int) -> (res: Value, status: Status) 
 			continue
 		}
 		if type_of(x) == .Array && top.depth != 0 {
+			if len(stack) > depth_limit(h) {
+				release(h, x)
+				return NULL, fail(h, .Depth, .Iterate)
+			}
 			push_level(h, &stack, x, top.depth - 1 if top.depth > 0 else -1) or_return
 			continue
 		}

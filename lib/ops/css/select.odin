@@ -167,6 +167,9 @@ select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts:
 				}
 				continue
 			}
+			if m.err != nil {
+				break
+			}
 			if opts.no_paths {
 				if _, aerr := append(&found.matches, Match{value = m.frames[f].value}); aerr != nil {
 					m.err = aerr
@@ -230,6 +233,9 @@ start :: proc(m: ^Matcher, from: tape.Node_Index) -> (base: i32) {
 record :: proc(m: ^Matcher, found: ^Found, f, base: i32) {
 	lo := len(found.steps)
 	for g := f; g != base; g = m.frames[g].parent {
+		if !take_step(m) {
+			return
+		}
 		idx := group_index(m, g)
 		if m.err != nil {
 			return
@@ -348,22 +354,24 @@ ancestors_have_partial :: proc "contextless" (doc: ^tape.Document, from: tape.No
 		child := at + 1
 		found := false
 		for child < end {
-			if t.kind == .Object && child + 1 < end {
-				val := child + 1
-				val_end := tape.node_after(doc, val)
-				if from >= val && from < val_end {
-					at, found = val, true
-					break
+			if t.kind == .Object {
+				val := tape.node_after(doc, child)
+				if val < end {
+					val_end := tape.node_after(doc, val)
+					if from >= val && from < val_end {
+						at, found = val, true
+						break
+					}
+					child = val_end
+					continue
 				}
-				child = val_end
-			} else {
-				val_end := tape.node_after(doc, child)
-				if from >= child && from < val_end {
-					at, found = child, true
-					break
-				}
-				child = val_end
 			}
+			val_end := tape.node_after(doc, child)
+			if from >= child && from < val_end {
+				at, found = child, true
+				break
+			}
+			child = val_end
 		}
 		if !found {
 			return false
@@ -428,9 +436,13 @@ children_from :: #force_inline proc "contextless" (doc: ^tape.Document, parent, 
 next_element :: #force_inline proc "contextless" (doc: ^tape.Document, r: ^Child_Range) -> (Frame, bool) #no_bounds_check {
 	for r.next + 1 < r.end {
 		key := r.next
-		value := key + 1
+		kn := doc.nodes[key]
+		value := key + (tape.Node_Index(kn.n) if kn.kind > .Plain else 1)
+		if value >= r.end {
+			break
+		}
 		r.next = tape.node_after(doc, value)
-		if is_element(doc, key) {
+		if kn.kind <= .Plain && is_element(doc, key) {
 			return {key = key, value = value}, true
 		}
 	}
@@ -510,7 +522,7 @@ walk_next :: proc(m: ^Matcher, base: int) -> (frame: i32, ok: bool) {
 match_list :: proc(m: ^Matcher, list: Run, f: i32, anchor: i32) -> bool {
 	for c in m.sel.complexes[list.lo:][:list.n] {
 		if match_at(m, c, int(c.compounds.n) - 1, f, anchor) {
-			return true
+			return m.err == nil
 		}
 		if m.err != nil {
 			return false
@@ -541,7 +553,7 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 		}
 		compound := m.sel.compounds[int(c.compounds.lo) + j]
 		for &t in m.sel.tests[compound.tests.lo:][:compound.tests.n] {
-			if !test(m, &t, f) {
+			if !test(m, &t, f) || m.err != nil {
 				return false
 			}
 		}
@@ -660,7 +672,8 @@ test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 			return type_named(m, t, tok, s)
 		}
 		buf: [64]u8 = ---
-		return names_equal(m.opts.fold, node_string(m, tok, buf[:]), text(m, t.payload.named.name))
+		s := node_string(m, tok, buf[:])
+		return m.err == nil && names_equal(m.opts.fold, s, text(m, t.payload.named.name))
 	}
 	at := m.frames[f]
 	#partial switch t.kind {
@@ -723,7 +736,8 @@ is_empty :: proc(m: ^Matcher, v: tape.Node) -> bool {
 			return v.n == 0
 		}
 		buf: [256]u8 = ---
-		return len(node_string(m, v, buf[:])) == 0
+		s := node_string(m, v, buf[:])
+		return m.err == nil && len(s) == 0
 	}
 	return false
 }
@@ -776,11 +790,11 @@ attribute :: proc(m: ^Matcher, t: Test, at: Frame) -> bool {
 		if !plain_n {
 			name_buf: [64]u8 = ---
 			name_s = node_string(m, name, name_buf[:])
-		}
-		if !names_equal(m.opts.fold, name_s, want) {
 			if m.err != nil {
 				return false
 			}
+		}
+		if !names_equal(m.opts.fold, name_s, want) {
 			continue
 		}
 		if t.op == .Exists {
@@ -790,6 +804,9 @@ attribute :: proc(m: ^Matcher, t: Test, at: Frame) -> bool {
 		if !plain_v {
 			value_buf: [256]u8 = ---
 			val_s = node_string(m, value, value_buf[:])
+			if m.err != nil {
+				return false
+			}
 		}
 		return value_matches(t, val_s, text(m, t.payload.match.value))
 	}

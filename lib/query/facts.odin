@@ -256,10 +256,18 @@ validate_path_facts :: proc(h: ^Heap, keys: []Value) -> Status {
 // Whether `v` may carry any document or overlay facts (fast O(1) guard for materializers).
 value_may_have_facts :: #force_inline proc "contextless" (v: Value) -> bool {
 	if v.kind == .Overlay {
-		return true
+		if ob := (^Overlay_Block)(v.p); ob != nil && ob.ov != nil {
+			if ob.ov.present != {} {
+				return true
+			}
+			if ob.ov.base != nil {
+				return ob.ov.base.present != {} || (ob.ov.base.flags & {.Styles, .Dates}) != {}
+			}
+		}
+		return false
 	}
 	if d, _, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
-		return d.doc.present != {}
+		return d.doc.present != {} || (d.doc.flags & {.Styles, .Dates}) != {}
 	}
 	return false
 }

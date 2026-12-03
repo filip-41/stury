@@ -32,7 +32,7 @@ normalize_arrays :: proc(
 	if mode > max(tape.Xml_Arrays) { return tape.Bad_Option{"format"} }
 	if mode == .Auto { return nil }
 	if doc == nil || .Borrowed in doc.flags || doc.partial != nil { return tape.Bad_Option{"document"} }
-	if doc.format == nil || doc.format.options != .Xml { return tape.Bad_Option{"format"} }
+	if doc.format == nil || doc.format.id != tape.FORMAT_ID_XML { return tape.Bad_Option{"format"} }
 	if len(doc.nodes) == 0 || doc.nodes[0].kind <= .Plain { return nil }
 
 	doc_alloc := doc.allocator if doc.allocator.procedure != nil else allocator

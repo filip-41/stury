@@ -905,3 +905,100 @@ write_node_json_direct_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
 	query.clear_error(h)
 }
+
+@(test)
+equal_on_identical_container_with_nan_is_false :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	nan := query.double_value(math.nan_f64())
+
+	// Flat array containing NaN: x == x must be false, while non-NaN x == x stays true.
+	arr_nan, s1 := query.make_array(h, 2)
+	testing.expect_value(t, s1, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_nan, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_nan, nan), query.Status.Ok)
+	defer query.release(h, arr_nan)
+	eq_arr, es1 := query.equal(h, arr_nan, arr_nan)
+	testing.expect(t, es1 == .Ok && !eq_arr)
+
+	arr_ok, s2 := query.make_array(h, 2)
+	testing.expect_value(t, s2, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_ok, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &arr_ok, query.double_value(2.5)), query.Status.Ok)
+	defer query.release(h, arr_ok)
+	eq_arr_ok, es2 := query.equal(h, arr_ok, arr_ok)
+	testing.expect(t, es2 == .Ok && eq_arr_ok)
+
+	// Flat object containing NaN: x == x must be false.
+	obj_nan, s3 := query.make_object(h, 1)
+	testing.expect_value(t, s3, query.Status.Ok)
+	testing.expect_value(t, query.object_put(h, &obj_nan, query.text_borrowed("a"), nan), query.Status.Ok)
+	defer query.release(h, obj_nan)
+	eq_obj, es3 := query.equal(h, obj_nan, obj_nan)
+	testing.expect(t, es3 == .Ok && !eq_obj)
+
+	// Nested containers holding NaN (array-in-array, array-in-object): x == x must be false.
+	nested_arr, s4 := query.make_array(h, 1)
+	testing.expect_value(t, s4, query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &nested_arr, query.retain(arr_nan)), query.Status.Ok)
+	defer query.release(h, nested_arr)
+	eq_nested_arr, es4 := query.equal(h, nested_arr, nested_arr)
+	testing.expect(t, es4 == .Ok && !eq_nested_arr)
+
+	nested_obj, s5 := query.make_object(h, 1)
+	testing.expect_value(t, s5, query.Status.Ok)
+	testing.expect_value(t, query.object_put(h, &nested_obj, query.text_borrowed("k"), query.retain(arr_nan)), query.Status.Ok)
+	defer query.release(h, nested_obj)
+	eq_nested_obj, es5 := query.equal(h, nested_obj, nested_obj)
+	testing.expect(t, es5 == .Ok && !eq_nested_obj)
+
+	// Overlay holding a NaN mutation: x == x must be false.
+	doc, berr := build_text(`{"a":1}`, allocator = h.allocator)
+	testing.expect(t, berr == nil)
+	ov, _, ovs := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, ovs, query.Status.Ok)
+	p_arr, ps := query.make_array(h, 1)
+	testing.expect_value(t, ps, query.Status.Ok)
+	defer query.release(h, p_arr)
+	testing.expect_value(t, query.append_owned(h, &p_arr, query.text_borrowed("a")), query.Status.Ok)
+	ov2, ss := query.set_path(h, ov, p_arr, nan)
+	testing.expect_value(t, ss, query.Status.Ok)
+	defer query.release(h, ov2)
+	eq_ov, es6 := query.equal(h, ov2, ov2)
+	testing.expect(t, es6 == .Ok && !eq_ov)
+}
+
+@(test)
+flatten_enforces_depth_limit :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	h.depth = 20
+
+	deep := query.int_value(1)
+	for _ in 0 ..< 50 {
+		a, s := query.make_array(h, 1)
+		testing.expect_value(t, s, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(h, &a, deep), query.Status.Ok)
+		deep = a
+	}
+	defer query.release(h, deep)
+
+	// Unbounded flatten (`depth = -1`) must fail cleanly with .Depth instead of walking past depth_limit(h).
+	_, fs := query.flatten(h, deep, -1)
+	testing.expect_value(t, fs, query.Status.Error)
+	e := query.take_error(h)
+	testing.expect_value(t, e.kind, query.Error_Kind.Depth)
+	query.destroy_error(h, &e)
+
+	// Bounded flatten within depth_limit(h) succeeds.
+	shallow, fs2 := query.flatten(h, deep, 5)
+	testing.expect_value(t, fs2, query.Status.Ok)
+	query.release(h, shallow)
+}

@@ -2,6 +2,7 @@ package jq_tests
 
 import "base:runtime"
 import "core:bytes"
+import "core:mem"
 import "core:testing"
 import "stury:cbor"
 import "stury:jq"
@@ -430,4 +431,94 @@ jq_overlay_same_ov_cow_facts_decode_css_and_reconcile_regressions :: proc(t: ^te
 			testing.expectf(t, got == c[1], "%s: got %s, want %s", c[0], got, c[1])
 		}
 	}
+}
+
+// Regression: mutating/dirtying an `.Overlay` mid-stream while `css(...)` is iterating must keep using the pinned
+// snapshot/base `Doc_Block` rather than re-materializing (leaking and indexing with mismatched node indices).
+@(test)
+css_over_overlay_dirtied_mid_iteration_is_safe_and_leak_free :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	{
+		src := `<r><a>1</a><a>2</a><a>3</a><b>keep</b></r>`
+		xdoc, err := mock_xml_build(transmute([]u8)src, alloc)
+		testing.expect(t, err == nil)
+
+		prog, perrs := jq.compile(`css("a")`)
+		testing.expect_value(t, len(perrs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+
+		inp, ov, st := query.overlay_from_doc(&h, xdoc, doc_owned = true)
+		testing.expect_value(t, st, query.Status.Ok)
+
+		rn, rok := tape.member(tape.Reader{doc = &xdoc}, tape.ROOT, "r")
+		testing.expect_value(t, rok, tape.Presence.Found)
+
+		Sink :: struct {
+			t:       ^testing.T,
+			ov:      ^edit.Overlay,
+			rn:      tape.Node_Index,
+			mutated: bool,
+			got:     [dynamic]string,
+		}
+		sink := Sink{t = t, ov = ov, rn = rn, got = make([dynamic]string, alloc)}
+		defer {
+			for s in sink.got {
+				delete(s, alloc)
+			}
+			delete(sink.got)
+		}
+
+		on_out :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+			s := (^Sink)(data)
+			defer query.release(h, v)
+			buf := make([dynamic]u8, h.allocator)
+			defer delete(buf)
+			testing.expect_value(s.t, query.write_json(h, &buf, v), query.Status.Ok)
+			cloned, cerr := make([]u8, len(buf), h.allocator)
+			testing.expect(s.t, cerr == nil)
+			copy(cloned, buf[:])
+			append(&s.got, string(cloned))
+			if !s.mutated {
+				// Dirty the overlay after the first match by deleting children from `<r>` so a re-materialized
+				// document would shrink past the base node indices held by `Css_Frame.found`.
+				s.mutated = true
+				rh, herr := edit.handle_for_base(s.ov, s.rn)
+				testing.expect(s.t, herr == nil)
+				testing.expect(s.t, edit.del_member(s.ov, rh, "b") == nil)
+				testing.expect(s.t, edit.del_member(s.ov, rh, "a") == nil)
+				testing.expect(s.t, s.ov.dirty)
+			}
+			return true
+		}
+
+		hooks := jq.Hooks{markup = xml_markup}
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil, &hooks)
+		defer jq.run_destroy(&run)
+		end := jq.run_value(&run, inp, on_out, &sink)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, len(sink.got), 3)
+		if len(sink.got) == 3 {
+			testing.expect_value(t, sink.got[0], `"1"`)
+			testing.expect_value(t, sink.got[1], `"2"`)
+			testing.expect_value(t, sink.got[2], `"3"`)
+		}
+	}
+
+	testing.expectf(
+		t,
+		len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+		"leaks=%d bad_frees=%d",
+		len(track.allocation_map),
+		len(track.bad_free_array),
+	)
 }

@@ -4,6 +4,7 @@ package jq_tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -757,5 +758,109 @@ audit_bucket_a_parity_tail_and_facts_regressions :: proc(t: ^testing.T) {
 		out_c3, end_c3, _ := eval_expr(t, `def f(n): if n == 0 then 0 else f(n-1) end; f(4000)`, "null", mem_limit = 2 << 20)
 		testing.expect_value(t, end_c3, jq.Run_End.Done)
 		testing.expect_value(t, out_c3, "0")
+	}
+}
+
+// Regression: jq regex builtins (`test`, `match`, `sub`, `gsub`) enforce `Run_Options.steps`, cannot be caught by
+// `try`, and propagate step budgets into `regex_search` (including exact-prefix skipping).
+@(test)
+regex_builtins_respect_step_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	bad_input := strings.concatenate({"\"", strings.repeat("a", 40, context.temp_allocator), "b\""}, context.temp_allocator)
+	for expr in ([?]string{
+		`test("^(a|a)*\\1$")`,
+		`match("^(a|a)*\\1$")`,
+		`sub("^(a|a)*\\1$"; "x")`,
+		`gsub("^(a|a)*\\1$"; "x")`,
+		`try test("^(a|a)*\\1$") catch "caught"`,
+	}) {
+		_, end, ek := eval_expr(t, expr, bad_input, steps = 200)
+		testing.expectf(t, end == .Failed && ek == .Budget, "%s: end=%v err_kind=%v", expr, end, ek)
+	}
+	// Global match loop ticks steps per match as well.
+	many_a := strings.concatenate({"\"", strings.repeat("a", 2000, context.temp_allocator), "\""}, context.temp_allocator)
+	_, end_g, ek_g := eval_expr(t, `match("a"; "g")`, many_a, steps = 200)
+	testing.expectf(t, end_g == .Failed && ek_g == .Budget, "global match: end=%v err_kind=%v", end_g, ek_g)
+
+	// Adversarial exact-prefix skip also obeys jq `Run_Options.steps`.
+	big_a := strings.concatenate({"\"", strings.repeat("a", 200_000, context.temp_allocator), "\""}, context.temp_allocator)
+	_, end_s, ek_s := eval_expr(t, `test("a{127}ba{128}")`, big_a, steps = 200)
+	testing.expectf(t, end_s == .Failed && ek_s == .Budget, "skip_exact: end=%v err_kind=%v", end_s, ek_s)
+}
+
+// Regression: `analyze_with_vars` does not leak `jq_plan.sources` when returning a standalone `query.Plan`.
+@(test)
+analyze_with_vars_does_not_leak_sources :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	Case :: struct {
+		expr: string,
+		opts: jq.Analyze_Options,
+	}
+	cases := [?]Case{
+		{`[inputs | .a] + [$users.x]`, {}},
+		{`[.[].a] + [$users.x]`, {slurp = true}},
+		{`. + $users.x`, {raw_input = true}},
+	}
+	for c in cases {
+		prog, errs := jq.compile(c.expr, {variables = {"users"}})
+		testing.expectf(t, len(errs) == 0, "%s: %v", c.expr, errs)
+		defer jq.destroy_program(prog)
+		plan, ok := jq.analyze_with_vars(prog, {"users"}, alloc, c.opts)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(plan.extra), 0)
+		query.destroy_plan(&plan)
+	}
+	testing.expectf(
+		t,
+		len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+		"leaks=%d bad_frees=%d",
+		len(track.allocation_map),
+		len(track.bad_free_array),
+	)
+}
+
+// Regression: negative fractional array indices truncate toward zero consistently across `|=`, `+=`, `del`, `delpaths`,
+// native fast update, multi-path update, and `take_container` (matching jq 1.8.2), and `$x == $x` on NaN containers is false.
+@(test)
+neg_frac_update_delete_and_nan_self_equality :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	cases := [?][3]string{
+		{`.[-0.5] |= . + 1`, `[10,20,30]`, `[11,20,30]`},
+		{`.[-1.5] |= . + 1`, `[10,20,30]`, `[10,20,31]`},
+		{`.[0][-0.5] |= . + 1`, `[[10,20],[30,40]]`, `[[11,20],[30,40]]`},
+		{`.[-0.5][-1.5] |= . + 1`, `[[10,20],[30,40]]`, `[[10,21],[30,40]]`},
+		{`.[-0.5] |= . + [9]`, `[[1],[2]]`, `[[1,9],[2]]`},
+		{`(.[-0.5] | .) |= . + [9]`, `[[1],[2]]`, `[[1,9],[2]]`},
+		{`(.[-0.5], .[-1.5]) |= . + 1`, `[10,20,30]`, `[11,20,31]`},
+		{`.[-0.5] += 5`, `[10,20,30]`, `[15,20,30]`},
+		{`del(.[-0.5])`, `[10,20,30]`, `[20,30]`},
+		{`del(.[-1.5])`, `[10,20,30]`, `[10,20]`},
+		{`.[-0.5] |= empty`, `[10,20,30]`, `[20,30]`},
+		{`.[-0.5][-0.5] |= empty`, `[[10,20],[30,40]]`, `[[20],[30,40]]`},
+		{`delpaths([[-0.5]])`, `[10,20,30]`, `[20,30]`},
+		{`delpaths([[-0.5, -1.5]])`, `[[10,20],[30,40]]`, `[[10],[30,40]]`},
+		{`[nan] | . as $x | $x == $x`, `null`, `false`},
+		{`{a: nan} | . as $x | $x == $x`, `null`, `false`},
+		{`[[nan]] | . as $x | $x == $x`, `null`, `false`},
+	}
+	for c in cases {
+		out, end, _ := eval_expr(t, c[0], c[1])
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expectf(t, out == c[2], "%s on %s: got %s, want %s", c[0], c[1], out, c[2])
 	}
 }

@@ -119,7 +119,7 @@ test-capi:
 	@python3 tools/test_capi.py
 
 test-gates:
-	@$(RUNNER) test $(RUNNER_FLAGS) tools/gates/test --target host --no-layers --no-deep
+	@$(ODIN_BIN) test tools/gates/test -collection:stury=. -o:minimal -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TEST_TIMEOUT_SECONDS=120 -define:ODIN_TEST_THREADS=1 $(if $(T),-define:ODIN_TEST_NAMES=$(T),) $(TEST_ARGS)
 
 test-packages:
 	@python3 -m unittest discover -s tools -p 'test_packages.py'

@@ -897,11 +897,14 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 		}
 		return text^
 	}
+	date_emitted := false
 	if d != .None {
 		if tt, ok := text_tag_of(tape.DATE_NAMES[d]); ok {
 			tarr := [1]Text_Tag{tt}
 			if put_text_tags(out, tarr[:], node_text_lazy(w, s.node, &text, &have_text)) < 1 {
 				lost^ += {.Tag}
+			} else {
+				date_emitted = true
 			}
 		} else {
 			lost^ += {.Tag}
@@ -930,7 +933,11 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 			switch num.kind {
 			case .Int:
 				if i64(num.bits) < 0 {
-					lost^ += {.Tag_Number}
+					if date_emitted && i64(num.bits) == -1 {
+						date_emitted = false
+					} else {
+						lost^ += {.Tag_Number}
+					}
 				} else {
 					put_head(out, 6, num.bits)
 				}

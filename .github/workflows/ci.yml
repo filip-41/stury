@@ -101,9 +101,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          expected_ver=$(awk '/^STURY_VERSION[[:space:]]*\?=/ { print $NF; exit }' Makefile | tr -d '\r')
+          [ -n "$expected_ver" ] || { echo "failed to read STURY_VERSION from Makefile"; exit 1; }
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build
-            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'0.3.0'" -out:build/stury-minimal.exe
+            odin build cli -collection:stury=. -o:minimal -strict-style -warnings-as-errors -resource:cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="'$expected_ver'" -out:build/stury-minimal.exe
             bin="./build/stury-minimal.exe"
           else
             make build-cli-minimal
@@ -111,14 +113,7 @@ jobs:
           fi
           ver=$("$bin" --version | tr -d '\r')
           echo "built $ver"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            [ "$ver" = "stury-0.3.0" ]
-          else
-            case "$ver" in
-              stury-*) ;;
-              *) echo "unexpected --version output: $ver"; exit 1 ;;
-            esac
-          fi
+          [ "$ver" = "stury-$expected_ver" ]
           [ "$(printf '{"a":2}' | "$bin" '.a' | tr -d '\r')" = "2" ]
           [ "$(printf '{"a":2}' | "$bin" --jsonpath '$.a' | tr -d '\r')" = "2" ]
       - name: Run C API smoke tests
@@ -133,8 +128,14 @@ jobs:
           else
             python3 tools/test_capi.py
           fi
-      # `tools/gates/test` (bounded-RSS, 100k-deep, and `oracle_invariants_test.odin`) already runs inside `runner.cli test` above.
-      # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches when available on the runner.
+      # `tools/gates/test` also runs multi-threaded inside `runner.cli test` above; running `make test-gates`
+      # single-threaded (`ODIN_TEST_THREADS=1`) activates the deterministic POSIX `ru_maxrss` (`CHECK_OS_MAXRSS`) gate.
+      - name: Run bounded-RSS OS maxrss gate
+        if: matrix.cli_capi && runner.os != 'Windows'
+        shell: bash
+        run: make test-gates
+      # Differential jq oracle runs against pinned jq 1.8.2 on main pushes, releases, and manual dispatches when available
+      # (Ubuntu 24.04 apt ships jq 1.7.1, so runners without jq 1.8.2 emit a warning annotation instead of failing CI).
       - name: Run jq differential oracle
         if: matrix.cli_capi && runner.os != 'Windows' && github.event_name != 'pull_request'
         shell: bash
@@ -144,5 +145,5 @@ jobs:
           if [ "$jq_ver" = "jq-1.8.2" ]; then
             python3 tools/jq_oracle.py --only corpus --only ported
           else
-            echo "skipping jq_oracle.py: requires jq-1.8.2 (found '${jq_ver:-none}')"
+            echo "::warning title=jq differential oracle skipped::tools/jq_oracle.py requires jq-1.8.2 (found '${jq_ver:-none}'); differential jq check did not run on ${{ matrix.os }}."
           fi

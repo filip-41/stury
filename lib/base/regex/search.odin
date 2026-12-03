@@ -6,12 +6,127 @@ package regex
 
 import "core:mem"
 import "core:slice"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 @(private)
 MAX_RETRIES :: 10_000_000 // ONIG_DEFAULT_RETRY_LIMIT_IN_MATCH
 @(private = "file")
 KEEP_BYTES :: 1 << 20 // scratch grown past this is freed after the search rather than kept
+@(private = "file")
+SKIP_BYTES_PER_STEP :: 64
+
+// Tracks byte-scanning / exact-prefix verification work against a caller-supplied step budget (`steps > 0`).
+@(private)
+Step_Budget :: struct {
+	limit:    int,
+	spent:    int,
+	sub:      int, // byte-work remainder in [0, SKIP_BYTES_PER_STEP)
+	exceeded: bool,
+}
+
+@(private = "file")
+charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_bytes: int) {
+	total := b.sub + work_bytes
+	b.spent += total / SKIP_BYTES_PER_STEP
+	b.sub = total % SKIP_BYTES_PER_STEP
+	if b.spent > b.limit {
+		b.exceeded = true
+	}
+}
+
+// Like `skip_exact`, but when `budget != nil` bounds scanned bytes and exact-prefix verification comparisons against
+// the caller's step limit (1 step per `SKIP_BYTES_PER_STEP` byte operations) and sets `budget.exceeded` on exhaustion.
+@(private)
+skip_exact_budget :: proc "contextless" (haystack, needle: string, budget: ^Step_Budget) -> int {
+	if budget == nil {
+		return skip_exact(haystack, needle)
+	}
+	nlen := len(needle)
+	if nlen == 0 {
+		return 0
+	}
+	if nlen > len(haystack) {
+		return -1
+	}
+	if budget.spent > budget.limit {
+		budget.exceeded = true
+		return -1
+	}
+	rem_steps := budget.limit - budget.spent
+	max_work := SKIP_BYTES_PER_STEP - budget.sub
+	if rem_steps > 0 {
+		step_bytes := max(int) if rem_steps > max(int) / SKIP_BYTES_PER_STEP else rem_steps * SKIP_BYTES_PER_STEP
+		max_work = max(int) if step_bytes > max(int) - max_work else step_bytes + max_work
+	}
+	if nlen == 1 {
+		scan_end := min(len(haystack), max_work)
+		k := skip_exact(haystack[:scan_end], needle)
+		if k >= 0 {
+			charge_skip_bytes(budget, k + 1)
+			return -1 if budget.exceeded else k
+		}
+		charge_skip_bytes(budget, scan_end)
+		if scan_end < len(haystack) {
+			budget.exceeded = true
+		}
+		return -1
+	}
+	first := needle[0]
+	last_off := nlen - 1
+	last := needle[last_off]
+	limit := len(haystack) - last_off
+	work_bytes := 0
+	i := 0
+	for i < limit {
+		rem := max_work - work_bytes
+		if rem <= 0 {
+			charge_skip_bytes(budget, work_bytes)
+			budget.exceeded = true
+			return -1
+		}
+		scan_end := min(limit, i + rem)
+		rel := kernel.index_byte(transmute([]u8)haystack[i:scan_end], first)
+		if rel < 0 {
+			work_bytes += scan_end - i
+			charge_skip_bytes(budget, work_bytes)
+			if scan_end < limit {
+				budget.exceeded = true
+			}
+			return -1
+		}
+		pos := i + rel
+		work_bytes += rel + 1
+		if haystack[pos + last_off] == last {
+			rem_cmp := max_work - work_bytes
+			stop := min(last_off, 1 + max(rem_cmp, 0))
+			k := 1
+			for k < stop && haystack[pos + k] == needle[k] {
+				k += 1
+			}
+			work_bytes += k
+			if k == last_off {
+				charge_skip_bytes(budget, work_bytes)
+				return -1 if budget.exceeded else pos
+			}
+			if work_bytes >= max_work {
+				charge_skip_bytes(budget, work_bytes)
+				budget.exceeded = true
+				return -1
+			}
+		} else {
+			work_bytes += 1
+		}
+		i = pos + 1
+		if work_bytes >= max_work && i < limit {
+			charge_skip_bytes(budget, work_bytes)
+			budget.exceeded = true
+			return -1
+		}
+	}
+	charge_skip_bytes(budget, work_bytes)
+	return -1
+}
 
 // What a `Scratch` keeps between searches.
 @(private = "file")
@@ -137,19 +252,21 @@ Matcher :: struct {
 	// Under `Regex.linear`, the sets hold the places from `lo` on, `width` places a row. `first_start` and `last_start`
 	// are the first and last start a match can have.
 	lo, width, first_start, last_start: int,
-	limited:     bool, // the caller gave `steps`
+	skip_budget: Step_Budget, // under `limited`, tracks exact-prefix skip work across starts
+	skip_total:  u64,         // total steps spent in `skip_head` across all starts
+	limited:     bool,        // the caller gave `steps`
 }
 
 // Finds the first match of `re` in `s` at or after byte `start`. `caps` receives the groups' byte bounds, 2 per group
 // with the whole match first, -1 for a group that did not take part, and holds at most the program's groups. With no
 // `caps` it only reports whether there is a match. `err` says why the search gave up, with Oniguruma's message.
 //
-// `steps` is the most work the search may do, counted in backtracks and in the set words of the counting automaton, and
-// `err.kind` is `.Steps` when it runs out, with the match undecided. A search that the automaton of dfa.odin answers
-// alone takes no steps. With `steps` 0 the search keeps to the engine's own limits instead: Oniguruma's retry limit at
-// each start, and the limits that `SEARCH_RESUMES` and `COUNTING_WORK` give. A caller with a `tape.Budget` refuses a
-// spent budget itself, as 0 here is not a spent one, and passes what is left. The memory limits are fixed.
-// `scratch.spent` is what the search took, for the caller to charge.
+// `steps` is the most work the search may do, counted in backtracks, exact-prefix skip work, and the set words of the
+// counting automaton, and `err.kind` is `.Steps` when it runs out, with the match undecided. With `steps` 0 the search
+// keeps to the engine's own limits instead: Oniguruma's retry limit at each start, and the limits that `SEARCH_RESUMES`
+// and `COUNTING_WORK` give. A caller with a `tape.Budget` refuses a spent budget itself, as 0 here is not a spent one,
+// and passes what is left. The memory limits are fixed. `scratch.spent` is what the search took, for the caller to
+// charge.
 search :: proc(
 	re: ^Regex,
 	s: string,
@@ -165,7 +282,7 @@ search :: proc(
 		"regex.search: caps hold 2 ints for at most each group",
 	)
 	scratch.spent = 0
-	if len(caps) == 0 && re.dfa != nil && re.ecma {
+	if steps == 0 && len(caps) == 0 && re.dfa != nil && re.ecma {
 		if hit, judged := dfa_search(re.dfa, s, start); judged {
 			return hit, {}
 		}
@@ -183,20 +300,38 @@ search_slow :: #force_no_inline proc(
 	steps: int,
 ) -> (found: bool, err: Error) {
 	limited := steps > 0
-	jq_automaton, from, ok := automaton_start(re, s, start, steps if limited else MAX_RETRIES, len(caps) > 0, limited)
+	budget := Step_Budget{limit = steps}
+	bp: ^Step_Budget = &budget if limited else nil
+	if len(caps) == 0 && re.dfa != nil && re.ecma {
+		if hit, judged := dfa_search(re.dfa, s, start, bp); judged {
+			scratch.spent = u64(budget.spent)
+			return hit, {}
+		}
+		if limited && budget.exceeded {
+			scratch.spent = u64(budget.spent)
+			return false, STEPS_OUT
+		}
+	}
+	jq_automaton, from, ok := automaton_start(re, s, start, min(steps, MAX_RETRIES) if limited else MAX_RETRIES, len(caps) > 0, limited)
 	if !ok {
 		return false, {}
 	}
 	if len(caps) == 0 && jq_automaton && from >= 0 {
-		if hit, judged := dfa_search(re.dfa, s, from); judged {
+		if hit, judged := dfa_search(re.dfa, s, from, bp); judged {
+			scratch.spent = u64(budget.spent)
 			return hit, {}
+		}
+		if limited && budget.exceeded {
+			scratch.spent = u64(budget.spent)
+			return false, STEPS_OUT
 		}
 	}
 	// The automata give where the match ends and starts and how far a search reads. The backtracker then runs only at
 	// that start, for the groups, and its visited set covers only that range.
 	lo, width, first_start, last_start := 0, len(s) + 1, 0, len(s)
 	if len(caps) > 0 && re.dfa != nil && re.dfa.first != nil && (jq_automaton || re.ecma) && from >= 0 {
-		if end, reach, thread, judged := dfa_first(re.dfa, s, from); judged {
+		if end, reach, thread, judged := dfa_first(re.dfa, s, from, bp); judged {
+			scratch.spent = u64(budget.spent)
 			if end < 0 {
 				return false, {}
 			}
@@ -208,12 +343,15 @@ search_slow :: #force_no_inline proc(
 				}
 				lo, width, first_start, last_start = begin, reach - begin + 1, begin, begin
 			}
+		} else if limited && budget.exceeded {
+			scratch.spent = u64(budget.spent)
+			return false, STEPS_OUT
 		}
 	}
 	gate := scratch.held.gate
 	gate.failed = false
 	context.allocator = gate_allocator(gate)
-	found, err = search_in(re, s, start, caps, scratch, steps, lo, width, first_start, last_start)
+	found, err = search_in(re, s, start, caps, scratch, steps, budget, lo, width, first_start, last_start)
 	if gate.failed {
 		return false, MEMORY_OUT
 	}
@@ -227,12 +365,19 @@ search_in :: proc(
 	start: int,
 	caps: []int,
 	scratch: ^Scratch,
-	steps, lo, width, first_start, last_start: int,
+	steps: int,
+	prior: Step_Budget,
+	lo, width, first_start, last_start: int,
 ) -> (found: bool, err: Error) {
 	limited := steps > 0
-	left := steps
+	used := prior.spent
+	left := steps - used if limited else 0
+	if limited && (prior.exceeded || left <= 0) {
+		scratch.spent = u64(used)
+		return false, STEPS_OUT
+	}
 	counted, decided, work := count_search(re, s, start, caps, scratch, false, left if limited else COUNTING_WORK)
-	used := work
+	used += work
 	scratch.spent = u64(used)
 	if decided {
 		return counted, {}
@@ -268,9 +413,10 @@ search_in :: proc(
 		width       = width,
 		first_start = first_start,
 		last_start  = last_start,
+		skip_budget = {sub = prior.sub},
 		limited     = limited,
 		allowed     = left,
-		retry_cap   = left if limited else MAX_RETRIES,
+		retry_cap   = min(left, MAX_RETRIES) if (limited && !re.ecma) else (left if limited else MAX_RETRIES),
 	}
 	if len(m.counts) > 0 {
 		slice.zero(m.counts)
@@ -300,14 +446,14 @@ search_in :: proc(
 		found = try_starts(&m, false, false)
 	}
 	err = m.err
-	scratch.spent = u64(used) + m.earlier + u64(m.retries)
+	scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
 	if !h.gate.failed && re.counting != nil && err.kind != .None && err.kind != .Callout {
 		// What the counting search may still read is what the backtracker left of the limit, none of it when spent.
-		remaining := left - int(m.earlier) - m.retries if limited else COUNTING_WORK
+		remaining := m.allowed - int(m.earlier) - m.retries if limited else COUNTING_WORK
 		if remaining > 0 {
 			counted, decided, work = count_search(re, s, start, caps, scratch, true, remaining)
 			used += work
-			scratch.spent = u64(used) + m.earlier + u64(m.retries)
+			scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
 			if decided {
 				return counted, {}
 			}
@@ -455,11 +601,11 @@ shrink :: proc(a: ^[dynamic]$T) {
 	}
 }
 
-// The next byte at or after `at` where a match of head `h` can start, or -1 for none.
+// The next byte at or after `at` where a match of head `h` can start, or -1 for none (or budget exhaustion).
 @(private)
-skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int) -> int {
+skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
 	if h.kind == .Exact {
-		k := skip_exact(s[at:], h.exact)
+		k := skip_exact_budget(s[at:], h.exact, budget)
 		return at + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, at) if h.kind == .Map else at
@@ -489,7 +635,35 @@ try_starts :: proc(m: ^Matcher, $EXT, $SET: bool) -> bool {
 			end = min(high, last)
 		}
 		for at <= end {
-			if at = skip_head(re.head, s, at); at < 0 {
+			if m.limited && re.head.kind == .Exact {
+				rem := m.allowed - int(m.earlier) - m.retries
+				if rem <= 0 {
+					m.err = STEPS_OUT
+					return false
+				}
+				m.skip_budget.limit = rem
+				m.skip_budget.spent = 0
+				m.skip_budget.exceeded = false
+				at = skip_head(re.head, s, at, &m.skip_budget)
+				delta := m.skip_budget.spent
+				m.skip_total += u64(delta)
+				if m.skip_budget.exceeded {
+					m.err = STEPS_OUT
+					return false
+				}
+				if delta > 0 {
+					m.allowed = max(m.allowed - delta, 0)
+					when SET {
+						m.budget = max(m.budget - delta, 0)
+					} else {
+						rem_after := max(m.allowed - int(m.earlier), 0)
+						m.retry_cap = min(m.retry_cap, rem_after)
+					}
+				}
+				if at < 0 {
+					break starts
+				}
+			} else if at = skip_head(re.head, s, at); at < 0 {
 				break starts
 			}
 			if at > end {

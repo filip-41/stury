@@ -2,7 +2,6 @@ package stury
 
 import "base:runtime"
 import "stury:engine"
-import "stury:json"
 import "stury:lib/core/tape"
 import ops_diff "stury:lib/ops/diff"
 import ops_write "stury:lib/ops/write"
@@ -61,7 +60,7 @@ resolve_patch_output_spec :: proc "contextless" (to: Spec, doc: ^Document) -> (S
 			return s, true
 		}
 	}
-	return json.Spec.Json, true
+	return engine.spec_of_id(.Json), true
 }
 
 @(private = "file")
@@ -122,7 +121,7 @@ patch_apply_bytes :: proc(
 	if spec == nil {
 		return nil, tape.Error(tape.Bad_Option{"spec"})
 	}
-	eff_patch_spec := patch_spec if patch_spec != nil else Spec(json.Spec.Json)
+	eff_patch_spec := patch_spec if patch_spec != nil else engine.spec_of_id(.Json)
 	eff_to := to if to != nil else spec
 
 	doc, rerr := engine.build(src, spec, read, allocator)
@@ -329,7 +328,7 @@ merge_patch_diff_bytes :: proc(
 		return nil, tape.Error(tape.Bad_Option{"spec_a"})
 	}
 	eff_spec_b := spec_b if spec_b != nil else spec_a
-	eff_to := to if to != nil else Spec(json.Spec.Json)
+	eff_to := to if to != nil else engine.spec_of_id(.Json)
 
 	doc_a, err_a := engine.build(src_a, spec_a, read_a, allocator)
 	if err_a != nil {
@@ -365,7 +364,7 @@ merge_patch_diff_document :: proc(
 	if doc_b == nil || len(doc_b.nodes) == 0 {
 		return nil, tape.Error(tape.Bad_Option{"doc_b"})
 	}
-	eff_to := to if to != nil else Spec(json.Spec.Json)
+	eff_to := to if to != nil else engine.spec_of_id(.Json)
 	if _, ok := engine.entry_of_spec(eff_to); !ok {
 		return nil, ops_write.Error(tape.Bad_Option{"to"})
 	}

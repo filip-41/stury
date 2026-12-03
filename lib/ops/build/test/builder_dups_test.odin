@@ -725,3 +725,77 @@ builder_dups_spills_past_inline_room_and_handles_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 	delete(owned_nodes, owned_alloc)
 }
+
+// Recomputing saturated object child count in `builder_dups` must count only `.Value` children, never `.Key` containers.
+@(test)
+builder_dups_saturated_object_with_container_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build an object with `MAX_CHILDREN + 1` members: `MAX_CHILDREN - 2` unique scalar keys, 2 container keys
+	// (`[1, 2]` and `{"x": 1}`), and 1 duplicate of `"k0"` so `builder_dups(.Last)` drops 1 member and recomputes
+	// the saturated child count.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	nodes := make([dynamic]tape.Node, 0, int(tape.MAX_CHILDREN) * 2 + 16)
+	defer delete(nodes)
+
+	append(&nodes, tape.Node{lo = 0, kind = .Object, role = .Value, spelling = tape.MAX_CHILDREN})
+
+	n_unique := int(tape.MAX_CHILDREN) - 2
+	for i in 0 ..< n_unique {
+		klo := u64(strings.builder_len(sb))
+		fmt.sbprintf(&sb, "k%d", i)
+		kn := u32(u64(strings.builder_len(sb)) - klo)
+		vlo := u64(strings.builder_len(sb))
+		strings.write_byte(&sb, '1')
+		append(&nodes, tape.Node{lo = klo, n = kn, kind = .String, role = .Key})
+		append(&nodes, tape.Node{lo = vlo, n = 1, kind = .Number, role = .Value})
+	}
+	// Container key 1: `[1, 2]` -> `"c1"`
+	{
+		lo1 := u64(strings.builder_len(sb))
+		strings.write_string(&sb, "12c1")
+		append(&nodes, tape.Node{lo = lo1, n = 3, kind = .Array, role = .Key, spelling = 2})
+		append(&nodes, tape.Node{lo = lo1, n = 1, kind = .Number, role = .Value})
+		append(&nodes, tape.Node{lo = lo1 + 1, n = 1, kind = .Number, role = .Value})
+		append(&nodes, tape.Node{lo = lo1 + 2, n = 2, kind = .String, role = .Value})
+	}
+	// Container key 2: `{"x": 1}` -> `"c2"`
+	{
+		lo2 := u64(strings.builder_len(sb))
+		strings.write_string(&sb, "x1c2")
+		append(&nodes, tape.Node{lo = lo2, n = 3, kind = .Object, role = .Key, spelling = 1})
+		append(&nodes, tape.Node{lo = lo2, n = 1, kind = .String, role = .Key})
+		append(&nodes, tape.Node{lo = lo2 + 1, n = 1, kind = .Number, role = .Value})
+		append(&nodes, tape.Node{lo = lo2 + 2, n = 2, kind = .String, role = .Value})
+	}
+	// Duplicate of `"k0"` -> `9`
+	{
+		dup_lo := u64(strings.builder_len(sb))
+		strings.write_string(&sb, "k09")
+		append(&nodes, tape.Node{lo = dup_lo, n = 2, kind = .String, role = .Key})
+		append(&nodes, tape.Node{lo = dup_lo + 2, n = 1, kind = .Number, role = .Value})
+	}
+
+	nodes[0].n = u32(len(nodes))
+	counts := make([]tape.Child_Count, 1)
+	counts[0] = {node = 0, count = u32(n_unique + 3)}
+	owned_nodes := make([]tape.Node, len(nodes))
+	copy(owned_nodes, nodes[:])
+
+	doc := tape.Document{
+		src       = transmute([]u8)strings.to_string(sb),
+		nodes     = owned_nodes,
+		counts    = counts,
+		format    = &MOCK_FMT,
+		allocator = context.allocator,
+	}
+	defer tape.destroy_document(&doc)
+
+	err := build.builder_dups(&doc, .Last, nil)
+	testing.expect_value(t, err, nil)
+	testing.expect(t, .Dropped in doc.flags)
+	// After dropping the earlier `"k0"`, `n_unique + 2 == MAX_CHILDREN` members remain (never counting the 2 container keys).
+	want_children := n_unique + 2
+	testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), want_children)
+}

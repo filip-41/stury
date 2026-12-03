@@ -268,7 +268,8 @@ compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 
 	base := runtime.type_info_base(ti); tn := &b.nodes[idx]
 	#partial switch v in base.variant {
-	case ^runtime.Type_Info_String:  tn.kind = .Cstring if v.is_cstring else .String
+	case ^runtime.Type_Info_String:
+		if v.encoding == .UTF_8 { tn.kind = .Cstring if v.is_cstring else .String }
 	case ^runtime.Type_Info_Boolean: tn.kind = .Bool if base.size == 1 else .Bool_Wide
 	case ^runtime.Type_Info_Integer:
 		if (v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)) && base.size <= 8 && (base.size & (base.size - 1)) == 0 {

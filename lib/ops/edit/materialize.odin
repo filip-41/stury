@@ -77,8 +77,8 @@ Materialize_Options :: struct {
 // `base_c == tape.NO_NODE`; `children` is owned only when `has_children == true`.
 @(private = "file")
 Mat_Frame :: struct {
-	node_idx, idx, child_n:     int,
-	is_obj, has_children:       bool,
+	node_idx, idx, child_n:          int,
+	is_obj, has_children, pending_val: bool,
 	elems:                      []Effective_Element,
 	members:                    []Effective_Member,
 	owned_keys:                 []string,
@@ -193,7 +193,7 @@ materialize_subtree :: proc(
 			continue
 		}
 
-		done := (fr.base_cur >= fr.base_end) if fr.base_c != tape.NO_NODE else (fr.idx >= (len(fr.members) if fr.is_obj else len(fr.elems)))
+		done := (!fr.pending_val && fr.base_cur >= fr.base_end) if fr.base_c != tape.NO_NODE else (fr.idx >= (len(fr.members) if fr.is_obj else len(fr.elems)))
 		if done {
 			finalize_mat_frame(&cx.nodes, &cx.counts, fr) or_return
 			if fr.base_c == tape.NO_NODE {
@@ -206,28 +206,44 @@ materialize_subtree :: proc(
 			pop(&cx.stack)
 			continue
 		}
-		fr.child_n += 1
 		if fr.base_c != tape.NO_NODE {
-			kn := fr.base_cur
-			vn := kn + 1 if fr.is_obj else kn
-			fr.base_cur = tape.node_after(ov.base, vn)
-			if fr.is_obj {
-				kt := decode_node_text_tmp(ov.base, kn, allocator) or_return
-				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
-				aerr := mat_append_node(&cx, kt.text, .String, .Key, ksp)
-				free_tmp_text(kt, allocator)
-				if aerr != nil {
-					return {}, aerr
+			if fr.pending_val {
+				vn := fr.base_cur
+				fr.base_cur = tape.node_after(ov.base, vn)
+				fr.pending_val = false
+				fr.child_n += 1
+				mat_emit_one(&cx, NO_HANDLE, vn, .Value, .None, false) or_return
+			} else {
+				kn := fr.base_cur
+				if fr.is_obj && ov.base.nodes[kn].kind >= .Array {
+					fr.base_cur = tape.node_after(ov.base, kn)
+					fr.pending_val = true
+					mat_emit_one(&cx, NO_HANDLE, kn, .Key, .None, false) or_return
+				} else {
+					fr.child_n += 1
+					vn := kn + 1 if fr.is_obj else kn
+					fr.base_cur = tape.node_after(ov.base, vn)
+					if fr.is_obj {
+						kt := decode_node_text_tmp(ov.base, kn, allocator) or_return
+						ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
+						aerr := mat_append_node(&cx, kt.text, .String, .Key, ksp)
+						free_tmp_text(kt, allocator)
+						if aerr != nil {
+							return {}, aerr
+						}
+					}
+					mat_emit_one(&cx, NO_HANDLE, vn, .Value, .None, false) or_return
 				}
 			}
-			mat_emit_one(&cx, NO_HANDLE, vn, .Value, .None, false) or_return
 		} else if fr.is_obj {
+			fr.child_n += 1
 			m := fr.members[fr.idx]
 			fr.idx += 1
 			ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && m.key == tape.TEXT_KEY) else u16(0)
 			mat_append_node(&cx, m.key, .String, .Key, ksp) or_return
 			mat_emit_one(&cx, m.handle, m.base_val, .Value, .None, false) or_return
 		} else {
+			fr.child_n += 1
 			e := fr.elems[fr.idx]
 			fr.idx += 1
 			mat_emit_one(&cx, e.handle, e.base, .Value, .None, false) or_return

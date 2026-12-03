@@ -129,9 +129,16 @@ is_identity :: proc "contextless" (prog: ^Program) -> bool {
 	return prog != nil && prog.body != nil && prog.body.kind == .Identity
 }
 
+// Analyzes `prog` with external named variables `ext_vars` and returns a standalone `query.Plan` (destroying jq-only
+// `owned_nodes` and `sources` and clearing the borrowed `contract.extra` slice so `query.destroy_plan` is leak-free).
 analyze_with_vars :: proc(prog: ^Program, ext_vars: []string, allocator := context.allocator, opts := Analyze_Options{}) -> (plan: query.Plan, ok: bool) {
 	jq_plan := analyze_plan_with_vars(prog, ext_vars, opts, allocator) or_return
 	destroy_jq_extras(&jq_plan)
+	for &s in jq_plan.sources {
+		query.destroy_source_demand(&s)
+	}
+	delete(jq_plan.contract.extra, jq_plan.contract.allocator)
+	jq_plan.contract.extra = nil
 	return jq_plan.contract, true
 }
 

@@ -5,10 +5,13 @@ import "core:fmt"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
+import "stury:cbor"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:msgpack"
 import "stury:testkit"
 import "stury:toml"
+import "stury:xml"
 import "stury:yaml"
 
 @(private = "file")
@@ -413,6 +416,125 @@ write_ascii_escaping_and_toml_timestamps :: proc(t: ^testing.T) {
 		out, dropped, werr := yaml.write(&tdoc, .Yaml_1_2, PRETTY, context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {}, "toml->yaml write: err=%v dropped=%v", werr, dropped)
 		testing.expect_value(t, string(out), "a: !!timestamp 1979-05-27T07:32:00Z\nb: !!timestamp 1979-05-27\nc: !!timestamp 1979-05-27T07:32:00z\n")
+	}
+}
+
+@(test)
+cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// 1. Cross-format YAML preserves `.Directive`, `.Tag`, `.Anchor`, `.Alias` without gating on `doc.format` or `.Binary`.
+	{
+		src := "%YAML 1.2\n---\na: &ref !custom hello\nb: *ref\n...\n"
+		ydoc, yerr := yaml.build(transmute([]u8)src)
+		testing.expect_value(t, yerr, nil)
+		defer yaml.destroy(&ydoc)
+
+		// Spoof a binary format on a shallow copy to prove YAML writer gates on present facts, not format identity.
+		foreign_doc := ydoc
+		foreign_doc.format = cbor.as(.Cbor)
+		out, dropped, werr := yaml.write(&foreign_doc, .Yaml_1_2, PRETTY)
+		defer delete(out)
+		testing.expectf(t, werr == nil && dropped == {}, "foreign yaml facts: err=%v dropped=%v out=%q", werr, dropped, string(out))
+		testing.expect(t, strings.has_prefix(string(out), "%YAML 1.2\n---"))
+		testing.expect(t, strings.contains(string(out), "!custom"))
+		testing.expect(t, strings.contains(string(out), "&ref"))
+		testing.expect(t, strings.contains(string(out), "*ref"))
+		testing.expect(t, strings.has_suffix(string(out), "...\n"))
+		testing.expect_value(t, yaml.validate(out), nil)
+	}
+
+	// 2. XML declaration `.Directive` (`<?xml ...?>`) is not a YAML directive and is cleanly dropped.
+	{
+		xdoc, xerr := xml.build(transmute([]u8)string(`<?xml version="1.0"?><r>1</r>`))
+		testing.expect_value(t, xerr, nil)
+		defer xml.destroy(&xdoc)
+		out, dropped, werr := yaml.write(&xdoc, .Yaml_1_2, PRETTY)
+		defer delete(out)
+		testing.expectf(t, werr == nil && .Directive in dropped, "xml->yaml directive: err=%v dropped=%v out=%q", werr, dropped, string(out))
+		testing.expect_value(t, yaml.validate(out), nil)
+	}
+
+	// 3. CBOR Tag 0 (RFC 3339), Tag 1 (int/neg/float epoch), and Tag 1004 (full-date) -> YAML `!!timestamp` with 0 dropped facts.
+	{
+		cw: cbor.Writer
+		testing.expect_value(t, cbor.writer_start(&cw), nil)
+		testing.expect_value(t, cbor.token(&cw, .Object), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "t0"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 0), nil)
+		testing.expect_value(t, cbor.token(&cw, .String, "2024-01-02T03:04:05Z"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "t1i"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "t1n"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "-86400"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "t1f"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000.5"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "d1004"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1004), nil)
+		testing.expect_value(t, cbor.token(&cw, .String, "2024-01-02"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Close), nil)
+		cbytes, cerr := cbor.writer_end(&cw)
+		defer delete(cbytes)
+		testing.expect_value(t, cerr, nil)
+
+		cdoc, cberr := cbor.build(cbytes)
+		defer cbor.destroy(&cdoc)
+		testing.expect_value(t, cberr, nil)
+
+		want_block := "t0: !!timestamp 2024-01-02T03:04:05Z\nt1i: !!timestamp 2023-11-14T22:13:20Z\nt1n: !!timestamp 1969-12-31T00:00:00Z\nt1f: !!timestamp 2023-11-14T22:13:20.5Z\nd1004: !!timestamp 2024-01-02\n"
+		out_b, drop_b, werr_b := yaml.write(&cdoc, .Yaml_1_2, PRETTY)
+		defer delete(out_b)
+		testing.expectf(t, werr_b == nil && drop_b == {} && string(out_b) == want_block, "cbor->yaml block: err=%v drop=%v out=%q", werr_b, drop_b, string(out_b))
+		testing.expect_value(t, yaml.validate(out_b), nil)
+
+		want_flow := "{t0: !!timestamp 2024-01-02T03:04:05Z, t1i: !!timestamp 2023-11-14T22:13:20Z, t1n: !!timestamp 1969-12-31T00:00:00Z, t1f: !!timestamp 2023-11-14T22:13:20.5Z, d1004: !!timestamp 2024-01-02}"
+		out_f, drop_f, werr_f := yaml.write(&cdoc, .Yaml_1_2, FLOW)
+		defer delete(out_f)
+		testing.expectf(t, werr_f == nil && drop_f == {} && string(out_f) == want_flow, "cbor->yaml flow: err=%v drop=%v out=%q", werr_f, drop_f, string(out_f))
+		testing.expect_value(t, yaml.validate(out_f), nil)
+	}
+
+	// 4. CBOR non-timestamp tag 32 and invalid Tag 1 (NaN) still report `.Tag_Number` in `dropped`.
+	{
+		// CBOR: {"uri": tag(32, "https://example.com"), "bad": tag(1, NaN)}
+		cbytes := []u8{
+			0xa2,
+			0x63, 'u', 'r', 'i', 0xd8, 0x20, 0x73, 'h', 't', 't', 'p', 's', ':', '/', '/', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+			0x63, 'b', 'a', 'd', 0xc1, 0xf9, 0x7e, 0x00,
+		}
+		cdoc, cberr := cbor.build(cbytes)
+		defer cbor.destroy(&cdoc)
+		testing.expect_value(t, cberr, nil)
+
+		out, drop, werr := yaml.write(&cdoc, .Yaml_1_2, PRETTY)
+		defer delete(out)
+		testing.expectf(t, werr == nil && .Tag_Number in drop, "cbor->yaml drop: err=%v drop=%v out=%q", werr, drop, string(out))
+		testing.expect_value(t, yaml.validate(out), nil)
+	}
+
+	// 5. MsgPack `ext -1` timestamp -> YAML `!!timestamp` with zero dropped facts (no false `.Tag_Number` drop),
+	// while an accompanying custom `ext 5` still reports `.Tag_Number`.
+	{
+		mw: msgpack.Writer
+		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 500_000_000), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
+		mbytes, merr := msgpack.writer_end(&mw)
+		defer delete(mbytes)
+		testing.expect_value(t, merr, nil)
+
+		mdoc, mberr := msgpack.build(mbytes, .Compact)
+		defer msgpack.destroy(&mdoc)
+		testing.expect_value(t, mberr, nil)
+		out, drop, werr := yaml.write(&mdoc, .Yaml_1_2, PRETTY)
+		defer delete(out)
+		testing.expectf(t, werr == nil && drop == {} && string(out) == "ts: !!timestamp 2023-11-14T22:13:20.5Z\n", "msgpack->yaml: err=%v drop=%v out=%q", werr, drop, string(out))
 	}
 }
 

@@ -504,8 +504,13 @@ quarantine_write_invalid :: proc(
 
 @(private)
 Ref_Ctx :: struct {
-	dir:   string,
-	alloc: runtime.Allocator,
+	dir:             string,
+	default_id:      engine.Format_Id,
+	dups:            tape.Duplicates,
+	budget:          tape.Budget,
+	yaml_schema:     tape.Yaml_Dialect,
+	yaml_schema_set: bool,
+	alloc:           runtime.Allocator,
 }
 
 @(private = "file")
@@ -530,32 +535,137 @@ file_uri_to_path :: proc(uri: string) -> string {
 }
 
 @(private = "file")
-schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> ([]u8, bool, bool) {
-	rc := (^Ref_Ctx)(data)
+canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
+	// Opening and fstat'ing resolves symlinks on macOS (`F_GETPATH`), Linux (`/proc/self/fd`),
+	// and Windows (`GetFinalPathNameByHandleW`), avoiding `os.get_absolute_path`'s lexical-only
+	// behavior on Windows.
+	if f, ferr := os.open(path, os.O_RDONLY); ferr == nil {
+		defer os.close(f)
+		if fi, serr := os.fstat(f, alloc); serr == nil {
+			if fi.fullpath != "" {
+				return fi.fullpath, true
+			}
+			os.file_info_delete(fi, alloc)
+		}
+	}
+	when ODIN_OS != .Windows {
+		// Fallback for e.g. execute-only Unix directories where `open(O_RDONLY)` fails with EACCES:
+		// `os.get_absolute_path` uses `posix.realpath` on macOS/BSD and `open`+`/proc/self/fd` on Linux.
+		if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
+			return ap, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+path_is_within :: proc(base_raw, target_raw: string) -> bool {
+	base := strings.trim_right(base_raw, "/\\")
+	target := strings.trim_right(target_raw, "/\\")
+	when ODIN_OS == .Windows {
+		if strings.equal_fold(target, base) {
+			return true
+		}
+		if len(target) > len(base) && (target[len(base)] == '/' || target[len(base)] == '\\') {
+			return strings.equal_fold(target[:len(base)], base)
+		}
+		return false
+	} else {
+		return target == base || (len(target) > len(base) && (target[len(base)] == '/' || target[len(base)] == '\\') && strings.has_prefix(target, base))
+	}
+}
+
+@(private = "file")
+schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator) -> (raw: []u8, ok: bool) {
 	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
-		return nil, false, false
+		return nil, false
 	}
 	path := file_uri_to_path(uri)
 	cand, joined := path, ""
 	if !filepath.is_abs(path) && rc.dir != "" {
 		j, je := filepath.join({rc.dir, path}, alloc)
-		if je != nil { return nil, false, false }
+		if je != nil { return nil, false }
 		joined, cand = j, j
 	}
 	defer if joined != "" { delete(joined, alloc) }
+
+	// Open once, verify regular file + canonical symlink-resolved containment on the open fd,
+	// then read directly from the open fd so symlinks cannot escape or be swapped (TOCTOU).
+	tf, terr := os.open(cand, os.O_RDONLY)
+	if terr != nil { return nil, false }
+	defer os.close(tf)
+	tfi, tferr := os.fstat(tf, alloc)
+	if tferr != nil { return nil, false }
+	defer os.file_info_delete(tfi, alloc)
+	if tfi.type != .Regular {
+		return nil, false
+	}
 	if rc.dir != "" {
-		ad, de := os.get_absolute_path(rc.dir, alloc)
-		ac, ce := os.get_absolute_path(cand, alloc)
-		defer if de == nil { delete(ad, alloc) }
-		defer if ce == nil { delete(ac, alloc) }
-		if de != nil || ce != nil { return nil, false, false }
-		base, target := strings.trim_right(ad, "/\\"), strings.trim_right(ac, "/\\")
-		if !(target == base || (len(target) > len(base) && (target[len(base)] == '/' || target[len(base)] == '\\') && strings.has_prefix(target, base))) {
-			return nil, false, false
+		base, bok := canonical_path_of(rc.dir, alloc)
+		if !bok { return nil, false }
+		defer delete(base, alloc)
+		if tfi.fullpath == "" || !path_is_within(base, tfi.fullpath) {
+			return nil, false
+		}
+		when ODIN_OS != .Windows {
+			if ap, aerr := os.get_absolute_path(cand, alloc); aerr == nil {
+				defer delete(ap, alloc)
+				if !path_is_within(base, ap) {
+					return nil, false
+				}
+			} else {
+				return nil, false
+			}
 		}
 	}
-	raw, rerr := os.read_entire_file_from_path(cand, alloc)
-	if rerr == nil { return raw, true, true }
+	return read_open_file_heap(tf, cand, int(tfi.size), {}, alloc)
+}
+
+@(private = "file")
+schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: schema.Error) {
+	rc := (^Ref_Ctx)(data)
+	if !strings.has_prefix(uri, "file://") && strings.contains(uri, "://") {
+		return {}, false, false, {}
+	}
+	path := file_uri_to_path(uri)
+	dsp, _, has_fmt := detect_path_format(path)
+	te, has_te := engine.entry_of_spec(dsp)
+	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && rc.yaml_schema_set)) {
+		return {}, false, false, {}
+	}
+	raw, rok := schema_vfs_read_contained(rc, uri, alloc)
+	if !rok {
+		return {}, false, false, {}
+	}
+	bo := tape.Options{budget = rc.budget, dups = rc.dups}
+	if te.family == .Yaml && rc.yaml_schema_set {
+		bo.format = tape.Yaml_Options{dialect = rc.yaml_schema}
+	}
+	built, berr := engine.build(raw, te.spec, bo, alloc)
+	if berr != nil {
+		delete(raw, alloc)
+		return {}, false, false, schema.Error{
+			kind      = .Parse,
+			keyword   = strings.clone("$ref", alloc),
+			message   = strings.clone("cannot read the text a loader gave", alloc),
+			tape_err  = berr,
+			owned     = true,
+			allocator = alloc,
+		}
+	}
+	if raw_data(built.src) == raw_data(raw) && .Owns_Src not_in built.flags {
+		built.flags += {.Owns_Src}
+	} else {
+		delete(raw, alloc)
+	}
+	return built, true, true, {}
+}
+
+@(private = "file")
+schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> ([]u8, bool, bool) {
+	rc := (^Ref_Ctx)(data)
+	raw, ok := schema_vfs_read_contained(rc, uri, alloc)
+	if ok { return raw, true, true }
 	return nil, false, false
 }
 
@@ -572,10 +682,25 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
-	rc := Ref_Ctx{dir = dir, alloc = alloc}
 	sp := o.from_spec if (o.command == .Schema && o.has_from) else engine.spec_of_id(.Json)
 	if !(o.command == .Schema && o.has_from) {
 		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }
+	}
+	se, _ := engine.entry_of_spec(sp)
+	schema_r := engine.schema_reader(se.id)
+	default_id := se.id
+	if schema_r.format == nil || schema_r.reads == nil || schema_r.reads.build == nil {
+		schema_r = engine.schema_reader(.Json)
+		default_id = .Json
+	}
+	rc := Ref_Ctx{
+		dir             = dir,
+		default_id      = default_id,
+		dups            = o.dups,
+		budget          = o.budget,
+		yaml_schema     = o.yaml_schema,
+		yaml_schema_set = o.yaml_schema_set,
+		alloc           = alloc,
 	}
 	base_uri := path
 	base_uri_owned := false
@@ -589,9 +714,10 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	defer if base_uri_owned { delete(base_uri, alloc) }
 	sopts := schema.Options{
 		format_assert = o.format_assert,
-		reader        = engine.schema_reader(.Json),
+		reader        = schema_r,
+		meta          = engine.schema_reader(.Json),
 		base          = base_uri,
-		loader        = {data = &rc, load_bytes = schema_vfs_load_bytes},
+		loader        = {data = &rc, load_doc = schema_vfs_load_doc, load_bytes = schema_vfs_load_bytes},
 		draft         = o.schema_draft,
 		dups          = o.dups,
 		budget        = o.budget,
@@ -626,7 +752,6 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		c.owns_description = true
 		return c, rc, true
 	}
-	se, _ := engine.entry_of_spec(sp)
 	c: ^schema.Compiled
 	cerr: schema.Error
 	if se.id == .Json {
@@ -658,11 +783,17 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		if len(cerr.file) > 0 && cerr.file != path {
 			err_path = cerr.file
 			err_data = nil
-			if rf, rerr := os.read_entire_file(cerr.file, alloc); rerr == nil {
+			err_fs_path := file_uri_to_path(cerr.file)
+			if rf, rok2 := schema_vfs_read_contained(&rc, cerr.file, alloc); rok2 {
 				ref_owned = rf
 				err_data = rf
+			} else if !strings.has_prefix(cerr.file, "file://") {
+				if rf2, rerr := os.read_entire_file(err_fs_path, alloc); rerr == nil {
+					ref_owned = rf2
+					err_data = rf2
+				}
 			}
-			if rsp, _, fmt_ok := detect_path_format(cerr.file); fmt_ok {
+			if rsp, _, fmt_ok := detect_path_format(err_fs_path); fmt_ok {
 				err_sp = rsp
 				if rse, ok2 := engine.entry_of_spec(rsp); ok2 {
 					err_binary = rse.binary

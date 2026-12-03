@@ -388,7 +388,12 @@ query_emit_all_loop :: #force_inline proc "contextless" (q: ^Query, at: tape.Nod
 		return nil
 	}
 	for k := at + 1; k < end; {
-		v := k + 1 when OBJ else k
+		when OBJ {
+			kn := nodes[k]
+			v := k + (tape.Node_Index(kn.n) if kn.kind > .Plain else 1)
+		} else {
+			v := k
+		}
 		when SIMPLE {
 			query_push(q, &q.simple, Query_Simple{v, .Found}) or_return
 		} else {

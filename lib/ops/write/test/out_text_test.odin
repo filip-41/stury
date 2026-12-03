@@ -641,3 +641,180 @@ typed_error_mapping :: proc(t: ^testing.T) {
 	testing.expect_value(t, write.typed_error(tape.Exceeded{at = 0, kind = .Depth}), write.Error(write.Refused{0, .Malformed}))
 	testing.expect_value(t, write.typed_error(tape.Piece_Gap{keep = 1, at = 2, from = 3, to = 4}), write.Error(write.Refused{0, .Malformed}))
 }
+
+// `group_doc_subtree` (via `write.to_buffer` on `.Group` documents with repeated sibling keys) must remap
+// `Markup_Ext.scopes`/`uris` and `Html_Ext.ends` to the grouped node/fact indices rather than aliasing `doc.ext`,
+// and release its owned `Doc_Ext` cleanly on both success and OOM.
+@(test)
+group_doc_subtree_remaps_markup_and_html_ext :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `Markup_Ext` with shifted scopes, reordered non-adjacent sibling scopes, and decoded `Markup_Ext.uris`.
+	// Layout mirrors:
+	//   <root>
+	//     <x>1</x><x>2</x><x>3</x>
+	//     <box xmlns:p="urn:outer~n1">
+	//       <p:item>a</p:item>
+	//       <p:mid xmlns:p="urn:inner">m</p:mid>
+	//       <p:item>b</p:item>
+	//     </box>
+	//   </root>
+	{
+		group_fmt := MOCK_TEXT_FMT
+		group_fmt.dups = .Group
+		group_fmt.facts = {.Attribute, .Namespace}
+
+		b: Doc_Builder
+		db_init(&b, &group_fmt)
+		defer db_destroy(&b)
+
+		doc_root := db_open(&b, .Object)
+		db_scalar(&b, .String, "root", .Key)
+		root_el := db_open(&b, .Object)
+		// 3 repeated `<x>` siblings (6 nodes -> grouped into 5 nodes: key, Array, 1, 2, 3), shifting `<box>` down by 1!
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "1")
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "2")
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "3")
+		db_scalar(&b, .String, "box", .Key)
+		box_el := db_open(&b, .Object)
+		// Fact 0: decoded `xmlns:p="urn:outer~n1"` on `box_el` (value decoded via `Markup_Ext.uris` -> `"urn:outer\n1"`).
+		db_fact(&b, box_el, .Attribute, `xmlns:p="urn:outer~n1"`, 7)
+		b.facts[len(b.facts) - 1].marks = {.Decodes}
+		db_scalar(&b, .String, "p:item", .Key)
+		db_scalar(&b, .String, "a")
+		db_scalar(&b, .String, "p:mid", .Key)
+		mid_el := db_scalar(&b, .String, "m")
+		// Fact 1: `xmlns:p="urn:inner"` on `mid_el` (will reorder AFTER both grouped `<p:item>` elements!).
+		db_fact(&b, mid_el, .Attribute, `xmlns:p="urn:inner"`, 7)
+		db_scalar(&b, .String, "p:item", .Key)
+		db_scalar(&b, .String, "b")
+		db_close(&b, box_el, 3)
+		db_close(&b, root_el, 4)
+		db_close(&b, doc_root, 1)
+
+		doc := db_doc(&b)
+		doc.present = {.Attribute, .Namespace}
+		uri_bytes := transmute([]u8)string("urn:outer\n1")
+		scopes := [2]tape.Markup_Scope{
+			{node = box_el, end = tape.node_after(&doc, box_el), parent = tape.NO_SCOPE},
+			{node = mid_el, end = tape.node_after(&doc, mid_el), parent = 0},
+		}
+		uris := [1]tape.Markup_Uri{
+			{fact = 0, lo = 0, n = u32(len(uri_bytes))},
+		}
+		ext, eerr := tape.ext_make(tape.Doc_Ext{
+			format = tape.Markup_Ext{
+				scopes   = scopes[:],
+				uris     = uris[:],
+				uri_text = uri_bytes,
+				whole    = true,
+			},
+		}, context.allocator)
+		testing.expect_value(t, eerr, nil)
+		defer free(ext, context.allocator)
+		doc.ext = ext
+
+		inspect_ns :: proc(out: ^write.Out, d: ^tape.Document, _: u8, _: write.Options, _: runtime.Allocator) -> (tape.Facts, write.Error) {
+			r := tape.Reader{doc = d}
+			root_v, _ := tape.member(r, tape.ROOT, "root")
+			box_v, _ := tape.member(r, root_v, "box")
+			items_arr, _ := tape.member(r, box_v, "p:item")
+			item0, _ := tape.element(r, items_arr, 0)
+			item1, _ := tape.element(r, items_arr, 1)
+			mid_v, _ := tape.member(r, box_v, "p:mid")
+
+			u0, p0 := tape.namespace(d, item0)
+			u1, p1 := tape.namespace(d, item1)
+			um, pm := tape.namespace(d, mid_v)
+			if p0 != .Found || p1 != .Found || pm != .Found {
+				return {}, write.Refused{0, .Malformed}
+			}
+			// Verify `Markup_Ext.scopes` has exact remapped nodes, sorted ascending, with valid parent links.
+			m, ok := d.ext.format.(tape.Markup_Ext)
+			if !ok || len(m.scopes) != 2 || m.scopes[0].node != box_v || m.scopes[0].parent != tape.NO_SCOPE ||
+				m.scopes[1].node != mid_v || m.scopes[1].parent != 0 {
+				return {}, write.Refused{0, .Malformed}
+			}
+			write.put(out, transmute([]u8)u0)
+			write.put_byte(out, '|')
+			write.put(out, transmute([]u8)u1)
+			write.put_byte(out, '|')
+			write.put(out, transmute([]u8)um)
+			return {}, nil
+		}
+
+		got, dropped, err := write.to_buffer(&doc, 0, {}, context.allocator, inspect_ns)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, dropped, tape.Facts{})
+		defer delete(got)
+		testing.expect_value(t, string(got), "urn:outer\n1|urn:outer\n1|urn:inner")
+
+		// Original `doc.ext` scopes must remain completely untouched.
+		orig_m := doc.ext.format.(tape.Markup_Ext)
+		testing.expect_value(t, orig_m.scopes[0].node, box_el)
+		testing.expect_value(t, orig_m.scopes[1].node, mid_el)
+
+		// Progressive OOM sweep across `to_buffer` (including `remap_grouped_ext`) must never leak.
+		for fail_at in 0 ..< 32 {
+			f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+			fa := testkit.failing_allocator(&f)
+			oom_out, _, oom_err := write.to_buffer(&doc, 0, {}, fa, inspect_ns)
+			if oom_err == nil {
+				delete(oom_out, fa)
+				break
+			}
+			testing.expect_value(t, oom_err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		}
+	}
+
+	// 2. `Html_Ext.ends` remapping when repeated sibling elements shift later container node indices.
+	{
+		html_fmt := MOCK_TEXT_FMT
+		html_fmt.dups = .Group
+
+		b: Doc_Builder
+		db_init(&b, &html_fmt)
+		defer db_destroy(&b)
+
+		doc_root := db_open(&b, .Object)
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "1")
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "2")
+		db_scalar(&b, .String, "x", .Key); db_scalar(&b, .String, "3")
+		db_scalar(&b, .String, "div", .Key)
+		div_el := db_open(&b, .Object)
+		db_scalar(&b, .String, "p", .Key); db_scalar(&b, .String, "hi")
+		db_close(&b, div_el, 1)
+		db_close(&b, doc_root, 4)
+
+		doc := db_doc(&b)
+		ends := [2]tape.Html_End{
+			{node = doc_root, end = 999},
+			{node = div_el, end = 555},
+		}
+		ext, eerr := tape.ext_make(tape.Doc_Ext{format = tape.Html_Ext{ends = ends[:], infer = true}}, context.allocator)
+		testing.expect_value(t, eerr, nil)
+		defer free(ext, context.allocator)
+		doc.ext = ext
+
+		inspect_html :: proc(out: ^write.Out, d: ^tape.Document, _: u8, _: write.Options, _: runtime.Allocator) -> (tape.Facts, write.Error) {
+			div_v, p := tape.member(tape.Reader{doc = d}, tape.ROOT, "div")
+			if p != .Found {
+				return {}, write.Refused{0, .Malformed}
+			}
+			he, ok := d.ext.format.(tape.Html_Ext)
+			if !ok || !he.infer || len(he.ends) != 2 ||
+				he.ends[0].node != tape.ROOT || he.ends[0].end != 999 ||
+				he.ends[1].node != div_v || he.ends[1].end != 555 {
+				return {}, write.Refused{0, .Malformed}
+			}
+			write.put(out, transmute([]u8)string("ok"))
+			return {}, nil
+		}
+
+		got, _, err := write.to_buffer(&doc, 0, {}, context.allocator, inspect_html)
+		testing.expect_value(t, err, nil)
+		defer delete(got)
+		testing.expect_value(t, string(got), "ok")
+		testing.expect_value(t, doc.ext.format.(tape.Html_Ext).ends[1].node, div_el)
+	}
+}

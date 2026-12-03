@@ -1,6 +1,8 @@
 package engine_tests
 
 import "core:bytes"
+import "core:math"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:cbor"
@@ -763,4 +765,220 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 	defer delete(got.item.name)
 	testing.expect_value(t, got.item.name, "widget")
 	testing.expect_value(t, got.item.count, 5)
+}
+
+@(test)
+value_to_document_preserves_non_finite_dates_and_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer {
+		testing.expect_value(t, len(ta.allocation_map), 0)
+		testing.expect_value(t, len(ta.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&ta)
+	}
+	alloc := mem.tracking_allocator(&ta)
+
+	h: query.Heap
+	query.heap_init(&h, alloc)
+	defer query.heap_destroy(&h)
+
+	// 1. Synthesized non-finite floats must NOT be destroyed by `jq.jq_double` (`NaN -> null`, `±Inf -> ±max(f64)`).
+	{
+		obj, os := query.make_object(&h, 4)
+		testing.expect_value(t, os, query.Status.Ok)
+		defer query.release(&h, obj)
+
+		testing.expect_value(t, query.object_put(&h, &obj, query.text_borrowed("nan"), query.double_value(math.nan_f64())), query.Status.Ok)
+		testing.expect_value(t, query.object_put(&h, &obj, query.text_borrowed("pinf"), query.double_value(math.inf_f64(1))), query.Status.Ok)
+		testing.expect_value(t, query.object_put(&h, &obj, query.text_borrowed("ninf"), query.double_value(math.inf_f64(-1))), query.Status.Ok)
+		testing.expect_value(t, query.object_put(&h, &obj, query.text_borrowed("fin"), query.double_value(1.5)), query.Status.Ok)
+
+		doc, derr := engine.value_to_document(&h, obj, preserve_bytes = true, double_fmt = jq.jq_double, allocator = alloc)
+		testing.expect_value(t, derr, write.Error(nil))
+		defer tape.destroy(&doc)
+
+		check_roundtrip :: proc(t: ^testing.T, doc: ^tape.Document, spec: engine.Spec, alloc: mem.Allocator) {
+			out, _, werr := engine.write(doc, spec, {}, alloc)
+			testing.expectf(t, werr == nil, "write %v err: %v", spec, werr)
+			defer delete(out, alloc)
+
+			back, berr := engine.build(out, spec, {}, alloc)
+			testing.expectf(t, berr == nil, "build %v err: %v (%q)", spec, berr, string(out))
+			defer tape.destroy(&back)
+
+			r := tape.Reader{doc = &back}
+			ni, np := tape.member(r, tape.ROOT, "nan")
+			pi, pp := tape.member(r, tape.ROOT, "pinf")
+			mi, mp := tape.member(r, tape.ROOT, "ninf")
+			fi, fp := tape.member(r, tape.ROOT, "fin")
+			testing.expect(t, np == .Found && pp == .Found && mp == .Found && fp == .Found)
+			nn, nok := tape.node_number(&back, ni)
+			pn, pok := tape.node_number(&back, pi)
+			mn, mok := tape.node_number(&back, mi)
+			fn, fok := tape.node_number(&back, fi)
+			testing.expectf(t, nok && nn.kind == .Float && math.is_nan(transmute(f64)nn.bits), "%v nan: %v", spec, nn)
+			testing.expectf(t, pok && pn.kind == .Float && math.is_inf(transmute(f64)pn.bits, 1), "%v +inf: %v", spec, pn)
+			testing.expectf(t, mok && mn.kind == .Float && math.is_inf(transmute(f64)mn.bits, -1), "%v -inf: %v", spec, mn)
+			testing.expectf(t, fok && fn.kind == .Float && transmute(f64)fn.bits == 1.5, "%v fin: %v", spec, fn)
+		}
+
+		for sp in ([?]engine.Spec{yaml.Spec.Yaml_1_2, toml.Spec.Toml_1_1, cbor.Spec.Cbor, msgpack.Spec.Compact}) {
+			check_roundtrip(t, &doc, sp, alloc)
+		}
+
+		// Strict JSON cannot spell NaN/Inf and must refuse with `.No_Spelling`.
+		_, _, jwerr := engine.write(&doc, json.Spec.Json, {}, alloc)
+		ref, is_ref := jwerr.(write.Refused)
+		testing.expectf(t, is_ref && ref.why == .No_Spelling, "strict json expected No_Spelling, got %v", jwerr)
+	}
+
+	// 2. `.Node` and `.Overlay` non-finite numbers and `tape.Date_Kind` + comments preserve across non-JSON writes.
+	{
+		toml_src := transmute([]u8)string("# header note\nwhen = 2024-01-02T03:04:05Z # ts inline\nday = 2024-01-02\ntod = 03:04:05\nscore = nan\npeak = inf\n")
+		tdoc, terr := engine.build(toml_src, toml.Spec.Toml_1_1, {}, alloc)
+		testing.expect_value(t, terr, tape.Error(nil))
+
+		tv, tvs := query.document_value(&h, tdoc, owned = true)
+		testing.expect_value(t, tvs, query.Status.Ok)
+		defer query.release(&h, tv)
+
+		vdoc, vderr := engine.value_to_document(&h, tv, preserve_bytes = false, double_fmt = jq.jq_double, allocator = alloc)
+		testing.expect_value(t, vderr, write.Error(nil))
+		defer tape.destroy(&vdoc)
+
+		r := tape.Reader{doc = &vdoc}
+		when_i, wp := tape.member(r, tape.ROOT, "when")
+		day_i, dp := tape.member(r, tape.ROOT, "day")
+		tod_i, tp := tape.member(r, tape.ROOT, "tod")
+		testing.expect(t, wp == .Found && dp == .Found && tp == .Found)
+		testing.expect_value(t, tape.date_kind(&vdoc, when_i), tape.Date_Kind.Datetime)
+		testing.expect_value(t, tape.date_kind(&vdoc, day_i), tape.Date_Kind.Local_Date)
+		testing.expect_value(t, tape.date_kind(&vdoc, tod_i), tape.Date_Kind.Local_Time)
+
+		tout, _, twerr := engine.write(&vdoc, toml.Spec.Toml_1_1, {}, alloc)
+		testing.expect_value(t, twerr, write.Error(nil))
+		defer delete(tout, alloc)
+		ts := string(tout)
+		testing.expectf(t, strings.contains(ts, "# header note"), "toml comment lost: %q", ts)
+		testing.expectf(t, strings.contains(ts, "# ts inline"), "toml inline comment lost: %q", ts)
+		testing.expectf(t, strings.contains(ts, "when = 2024-01-02T03:04:05Z"), "toml datetime quoted: %q", ts)
+		testing.expectf(t, strings.contains(ts, "day = 2024-01-02"), "toml local date quoted: %q", ts)
+		testing.expectf(t, strings.contains(ts, "tod = 03:04:05"), "toml local time quoted: %q", ts)
+		testing.expectf(t, strings.contains(ts, "score = nan"), "toml nan lost: %q", ts)
+		testing.expectf(t, strings.contains(ts, "peak = inf"), "toml inf lost: %q", ts)
+
+		// CBOR timestamp round-trip via `value_to_document` emits CBOR tag 0 (`Tag_Number == 0`).
+		cout, _, cwerr := engine.write(&vdoc, cbor.Spec.Cbor, {}, alloc)
+		testing.expect_value(t, cwerr, write.Error(nil))
+		defer delete(cout, alloc)
+		cdoc, cberr := engine.build(cout, cbor.Spec.Cbor, {}, alloc)
+		testing.expect_value(t, cberr, tape.Error(nil))
+		defer tape.destroy(&cdoc)
+		cwhen, cwp := tape.member(tape.Reader{doc = &cdoc}, tape.ROOT, "when")
+		testing.expect_value(t, cwp, tape.Presence.Found)
+		cbor_tag0 := false
+		for f in tape.facts_of(&cdoc, cwhen) {
+			if f.kind == .Tag_Number {
+				if num, nok := tape.fact_number(&cdoc, f); nok && num.kind == .Int && num.bits == 0 {
+					cbor_tag0 = true
+				}
+			}
+		}
+		testing.expect(t, cbor_tag0)
+
+		// MessagePack timestamp round-trip via `value_to_document` emits native Timestamp `ext -1`.
+		mout, _, mwerr := engine.write(&vdoc, msgpack.Spec.Compact, {}, alloc)
+		testing.expect_value(t, mwerr, write.Error(nil))
+		defer delete(mout, alloc)
+		mdoc, mberr := engine.build(mout, msgpack.Spec.Msgpack, {}, alloc)
+		testing.expect_value(t, mberr, tape.Error(nil))
+		defer tape.destroy(&mdoc)
+		mwhen, mwp := tape.member(tape.Reader{doc = &mdoc}, tape.ROOT, "when")
+		testing.expect_value(t, mwp, tape.Presence.Found)
+		testing.expect_value(t, tape.date_kind(&mdoc, mwhen), tape.Date_Kind.Datetime)
+
+		// Deleting `@tag` on an overlay datetime clears `tape.date_kind`.
+		tdoc2, terr2 := engine.build(toml_src, toml.Spec.Toml_1_1, {}, alloc)
+		testing.expect_value(t, terr2, tape.Error(nil))
+		ov_dt, _, ovdts := query.overlay_from_doc(&h, tdoc2, doc_owned = true)
+		testing.expect_value(t, ovdts, query.Status.Ok)
+		p_tag, pts := query.make_array(&h, 2)
+		testing.expect_value(t, pts, query.Status.Ok)
+		defer query.release(&h, p_tag)
+		tfk, tfks := query.fact_key(&h, .Tag)
+		testing.expect_value(t, tfks, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(&h, &p_tag, query.text_borrowed("when")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(&h, &p_tag, tfk), query.Status.Ok)
+		ov_dt2, dt2s := query.set_path(&h, ov_dt, p_tag, query.NULL)
+		testing.expect_value(t, dt2s, query.Status.Ok)
+		defer query.release(&h, ov_dt2)
+		vdoc2, vderr2 := engine.value_to_document(&h, ov_dt2, preserve_bytes = false, double_fmt = jq.jq_double, allocator = alloc)
+		testing.expect_value(t, vderr2, write.Error(nil))
+		defer tape.destroy(&vdoc2)
+		when2, wp2 := tape.member(tape.Reader{doc = &vdoc2}, tape.ROOT, "when")
+		testing.expect_value(t, wp2, tape.Presence.Found)
+		testing.expect_value(t, tape.date_kind(&vdoc2, when2), tape.Date_Kind.None)
+	}
+
+	// 3. `.Overlay` preserves comments, tags, and XML attributes (and edited facts) through `value_to_document`.
+	{
+		yaml_src := transmute([]u8)string("# lead note\na: !custom hello # inline note\nb: 1\n")
+		ydoc, yerr := engine.build(yaml_src, yaml.Spec.Yaml_1_2, {}, alloc)
+		testing.expect_value(t, yerr, tape.Error(nil))
+
+		ov_val, _, ovs := query.overlay_from_doc(&h, ydoc, doc_owned = true)
+		testing.expect_value(t, ovs, query.Status.Ok)
+
+		// Add an edited comment on `.b` via overlay fact write.
+		p_cmt, ps := query.make_array(&h, 2)
+		testing.expect_value(t, ps, query.Status.Ok)
+		defer query.release(&h, p_cmt)
+		kf, kfs := query.fact_key(&h, .Comment)
+		testing.expect_value(t, kfs, query.Status.Ok)
+		testing.expect_value(t, query.append_owned(&h, &p_cmt, query.text_borrowed("b")), query.Status.Ok)
+		testing.expect_value(t, query.append_owned(&h, &p_cmt, kf), query.Status.Ok)
+		nv, nvs := query.text_value(&h, "added via overlay")
+		testing.expect_value(t, nvs, query.Status.Ok)
+		edited, es := query.set_path(&h, ov_val, p_cmt, nv)
+		testing.expect_value(t, es, query.Status.Ok)
+		defer query.release(&h, edited)
+
+		vdoc, vderr := engine.value_to_document(&h, edited, preserve_bytes = false, double_fmt = jq.jq_double, allocator = alloc)
+		testing.expect_value(t, vderr, write.Error(nil))
+		defer tape.destroy(&vdoc)
+
+		yout, _, ywerr := engine.write(&vdoc, yaml.Spec.Yaml_1_2, {}, alloc)
+		testing.expect_value(t, ywerr, write.Error(nil))
+		defer delete(yout, alloc)
+		ys := string(yout)
+		testing.expectf(t, strings.contains(ys, "!custom"), "yaml tag lost: %q", ys)
+		testing.expectf(t, strings.contains(ys, "lead note"), "yaml lead comment lost: %q", ys)
+		testing.expectf(t, strings.contains(ys, "inline note"), "yaml inline comment lost: %q", ys)
+		testing.expectf(t, strings.contains(ys, "added via overlay"), "yaml overlay comment lost: %q", ys)
+	}
+
+	// 4. XML attributes and comments survive `.Node` / `.Overlay` -> `value_to_document` -> `xml.write`.
+	{
+		xml_src := transmute([]u8)string(`<root><!-- top --><item id="42">hello</item></root>`)
+		xdoc, xerr := engine.build(xml_src, xml.Spec.Xml, {}, alloc)
+		testing.expect_value(t, xerr, tape.Error(nil))
+
+		ov_val, _, ovs := query.overlay_from_doc(&h, xdoc, doc_owned = true)
+		testing.expect_value(t, ovs, query.Status.Ok)
+		defer query.release(&h, ov_val)
+
+		vdoc, vderr := engine.value_to_document(&h, ov_val, preserve_bytes = false, double_fmt = jq.jq_double, allocator = alloc)
+		testing.expect_value(t, vderr, write.Error(nil))
+		defer tape.destroy(&vdoc)
+
+		xout, _, xwerr := engine.write(&vdoc, xml.Spec.Xml, {}, alloc)
+		testing.expect_value(t, xwerr, write.Error(nil))
+		defer delete(xout, alloc)
+		xs := string(xout)
+		testing.expectf(t, strings.contains(xs, `id="42"`), "xml attribute lost: %q", xs)
+		testing.expectf(t, strings.contains(xs, `<!-- top -->`), "xml comment lost: %q", xs)
+		testing.expectf(t, strings.contains(xs, `hello`), "xml text lost: %q", xs)
+	}
 }

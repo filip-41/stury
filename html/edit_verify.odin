@@ -100,7 +100,18 @@ ensure_html_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
 }
 
 @(private = "file")
-Verify_Pair :: struct { a, b: tape.Node_Index, follow_ov: bool }
+Verify_Work_Kind :: enum u8 {
+	Pair,
+	Handle,
+}
+
+@(private = "file")
+Verify_Work :: struct {
+	kind:      Verify_Work_Kind,
+	a, b:      tape.Node_Index,
+	h:         Handle,
+	follow_ov: bool,
+}
 
 @(private = "file")
 edit_node_dirty :: #force_inline proc "contextless" (cn: ^edit.Edit_Node) -> bool {
@@ -144,114 +155,198 @@ has_dirty_in_range :: proc "contextless" (dirty: []tape.Node_Index, lo_node, hi_
 verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, build_opts: Options, sc: runtime.Allocator) -> bool {
 	unlinked_dirty, dirty_ok := collect_unlinked_dirty(ov, sc)
 	if !dirty_ok { return false }
-	stack, serr := make([dynamic]Verify_Pair, 0, 16, sc)
+	stack, serr := make([dynamic]Verify_Work, 0, 16, sc)
 	if serr != nil { return false }
-	if _, aerr := append(&stack, Verify_Pair{a, b, true}); aerr != nil { return false }
+	if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = a, b = b, follow_ov = true}); aerr != nil { return false }
+
 	for len(stack) > 0 {
-		pair := pop(&stack)
-		base_n, built_n := ov.base.nodes[pair.a], built.nodes[pair.b]
-		cn: ^edit.Edit_Node
-		has_cn := false
-		if pair.follow_ov {
-			if ch, has := ov.by_base[pair.a]; has { cn, has_cn = edit.get_node(ov, ch) }
-		}
-		if !(has_cn && edit_node_dirty(cn)) {
-			if !pair.follow_ov || !has_dirty_in_range(unlinked_dirty, pair.a, tape.node_after(ov.base, pair.a)) {
-				if !same_untouched_subtree(ov.base, pair.a, built, pair.b, sc) { return false }
-				continue
+		work := pop(&stack)
+		switch work.kind {
+		case .Pair:
+			base_n, built_n := ov.base.nodes[work.a], built.nodes[work.b]
+			cn: ^edit.Edit_Node
+			has_cn := false
+			if work.follow_ov {
+				if ch, has := ov.by_base[work.a]; has { cn, has_cn = edit.get_node(ov, ch) }
 			}
-		}
-		if has_cn && cn.has_edits && has_attr_fact(cn) {
-			if !verify_edited_attributes(ov.base, pair.a, cn, built, pair.b, sc) { return false }
-		} else if !same_attributes(ov.base, pair.a, built, pair.b) {
-			return false
-		}
-		if has_cn && cn.has_edits && cn.state == .Replaced {
-			if !verify_replaced_content(built, pair.b, build_opts, sc) || !verify_edit_handle(ov, cn.handle, built, pair.b, build_opts, sc) { return false }
-			continue
-		}
-		if has_cn && cn.has_edits && cn.state == .Container_Delta && cn.delta != nil {
-			if built_n.kind != .Object || !verify_container_delta(ov, built, pair.a, pair.b, cn.delta, &stack, build_opts, true, sc) { return false }
-			continue
-		}
-		if base_n.kind != built_n.kind {
-			if !(has_cn && len(cn.facts) > 0 && base_n.kind <= .Plain && base_n.kind != .Null && built_n.kind <= .Plain && built_n.kind != .Null) { return false }
-		}
-		if base_n.kind != .Object {
-			if !same_scalar(ov.base, pair.a, built, pair.b, sc) { return false }
-			continue
-		}
-		array_rep: [dynamic]string
-		ka, end_a := pair.a + 1, tape.node_after(ov.base, pair.a)
-		kb, end_b := pair.b + 1, tape.node_after(built, pair.b)
-		for ka < end_a {
-			va := tape.node_after(ov.base, ka)
-			next_ka := tape.node_after(ov.base, va)
-			is_txt := tape.is_text_key(ov.base.nodes[ka])
-			if !is_txt && len(array_rep) > 0 {
-				kbuf: [256]u8 = ---
-				kn, _ := key_name_temp(ov.base, ka, kbuf[:], sc)
-				if slice.contains(array_rep[:], kn) {
-					ka = next_ka
+			if !(has_cn && edit_node_dirty(cn)) {
+				if !work.follow_ov || !has_dirty_in_range(unlinked_dirty, work.a, tape.node_after(ov.base, work.a)) {
+					if !same_untouched_subtree(ov.base, work.a, built, work.b, sc) { return false }
 					continue
 				}
 			}
-			child_cn: ^edit.Edit_Node
-			child_has := false
-			if pair.follow_ov {
-				if ch, h_ok := ov.by_base[va]; h_ok { child_cn, child_has = edit.get_node(ov, ch) }
+			if has_cn && cn.has_edits && has_attr_fact(cn) {
+				if !verify_edited_attributes(ov.base, work.a, cn, built, work.b, sc) { return false }
+			} else if !same_attributes(ov.base, work.a, built, work.b) {
+				return false
 			}
-			if child_has && child_cn.has_edits && child_cn.state == .Replaced && child_cn.val.kind == .Array && !is_txt {
-				if array_rep.allocator.procedure == nil {
-					ar_err: runtime.Allocator_Error
-					array_rep, ar_err = make([dynamic]string, 0, 2, sc)
-					if ar_err != nil { return false }
-				}
-				if _, aerr := append(&array_rep, scalar_sc(ov.base, ka, sc)); aerr != nil { return false }
-				for eh in child_cn.elems {
-					if kb >= end_b { return false }
-					vb := tape.node_after(built, kb)
-					if !same_key(ov.base, ka, built, kb, sc) || !verify_edit_handle(ov, eh, built, vb, build_opts, sc) { return false }
-					kb = tape.node_after(built, vb)
-				}
-				ka = next_ka
+			if has_cn && cn.has_edits && cn.state == .Replaced {
+				if !verify_replaced_content(built, work.b, build_opts, sc) { return false }
+				if _, aerr := append(&stack, Verify_Work{kind = .Handle, h = cn.handle, b = work.b}); aerr != nil { return false }
 				continue
 			}
-			if kb >= end_b { return false }
-			vb := tape.node_after(built, kb)
-			if !same_key(ov.base, ka, built, kb, sc) { return false }
-			child_dirty := (child_has && edit_node_dirty(child_cn)) || (pair.follow_ov && has_dirty_in_range(unlinked_dirty, va, next_ka))
-			if !child_dirty {
-				if !same_untouched_subtree(ov.base, va, built, vb, sc) { return false }
-			} else {
-				if _, aerr := append(&stack, Verify_Pair{va, vb, pair.follow_ov}); aerr != nil { return false }
+			if has_cn && cn.has_edits && cn.state == .Container_Delta && cn.delta != nil {
+				if built_n.kind != .Object || !verify_container_delta(ov, built, work.a, work.b, cn.delta, &stack, unlinked_dirty, true, sc) { return false }
+				continue
 			}
-			ka = next_ka
-			kb = tape.node_after(built, vb)
+			if base_n.kind != built_n.kind {
+				if !(has_cn && len(cn.facts) > 0 && base_n.kind <= .Plain && base_n.kind != .Null && built_n.kind <= .Plain && built_n.kind != .Null) { return false }
+			}
+			if base_n.kind != .Object {
+				if !same_scalar(ov.base, work.a, built, work.b, sc) { return false }
+				continue
+			}
+			array_rep: map[string]struct{}
+			ka, end_a := work.a + 1, tape.node_after(ov.base, work.a)
+			kb, end_b := work.b + 1, tape.node_after(built, work.b)
+			for ka < end_a {
+				va := tape.node_after(ov.base, ka)
+				next_ka := tape.node_after(ov.base, va)
+				is_txt := tape.is_text_key(ov.base.nodes[ka])
+				if !is_txt && len(array_rep) > 0 {
+					kbuf: [256]u8 = ---
+					kn, _ := key_name_temp(ov.base, ka, kbuf[:], sc)
+					if kn in array_rep {
+						ka = next_ka
+						continue
+					}
+				}
+				child_cn: ^edit.Edit_Node
+				child_has := false
+				if work.follow_ov {
+					if ch, h_ok := ov.by_base[va]; h_ok { child_cn, child_has = edit.get_node(ov, ch) }
+				}
+				if child_has && child_cn.has_edits && child_cn.state == .Replaced && child_cn.val.kind == .Array && !is_txt {
+					if array_rep.allocator.procedure == nil {
+						ar_err: runtime.Allocator_Error
+						array_rep, ar_err = make(map[string]struct{}, 4, sc)
+						if ar_err != nil { return false }
+					}
+					if _, merr := map_insert(&array_rep, scalar_sc(ov.base, ka, sc), struct{}{}); merr != nil { return false }
+					for eh in child_cn.elems {
+						if kb >= end_b { return false }
+						vb := tape.node_after(built, kb)
+						if !same_key(ov.base, ka, built, kb, sc) { return false }
+						if _, aerr := append(&stack, Verify_Work{kind = .Handle, h = eh, b = vb}); aerr != nil { return false }
+						kb = tape.node_after(built, vb)
+					}
+					ka = next_ka
+					continue
+				}
+				if kb >= end_b { return false }
+				vb := tape.node_after(built, kb)
+				if !same_key(ov.base, ka, built, kb, sc) { return false }
+				child_dirty := (child_has && edit_node_dirty(child_cn)) || (work.follow_ov && has_dirty_in_range(unlinked_dirty, va, next_ka))
+				if !child_dirty {
+					if !same_untouched_subtree(ov.base, va, built, vb, sc) { return false }
+				} else {
+					if _, aerr := append(&stack, Verify_Work{kind = .Pair, a = va, b = vb, follow_ov = work.follow_ov}); aerr != nil { return false }
+				}
+				ka = next_ka
+				kb = tape.node_after(built, vb)
+			}
+			if kb != end_b { return false }
+
+		case .Handle:
+			if work.h == edit.NO_HANDLE { continue }
+			n, ok := edit.get_node(ov, work.h)
+			if !ok { continue }
+			nb := work.b
+			bn := built.nodes[nb]
+			if n.state == .Replaced {
+				#partial switch n.val.kind {
+				case .Null:
+					if !(bn.kind == .Null || (bn.kind == .Plain && bn.n == 0)) { return false }
+				case .Raw:
+					if !verify_replaced_content(built, nb, build_opts, sc) { return false }
+				case .Base_Ref:
+					if n.val.base_ref != tape.NO_NODE && int(n.val.base_ref) < len(ov.base.nodes) {
+						if len(n.facts) > 0 && has_attr_fact(n) && !verify_edited_attributes(ov.base, n.val.base_ref, n, built, nb, sc) { return false }
+						if !same_subtree(ov.base, n.val.base_ref, built, nb, false, true, sc) { return false }
+					}
+				case .Object:
+					if bn.kind != .Object { return false }
+					cb, cerr := collect_children_pairs(built, nb, sc)
+					if cerr != nil { return false }
+					bi := 0
+					for m in n.members {
+						if en, eok := edit.get_node(ov, m.value); eok && en.state == .Replaced && en.val.kind == .Array {
+							for eh in en.elems {
+								if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != m.key { return false }
+								if _, aerr := append(&stack, Verify_Work{kind = .Handle, h = eh, b = cb[bi].v}); aerr != nil { return false }
+								bi += 1
+							}
+							continue
+						}
+						if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != m.key { return false }
+						if _, aerr := append(&stack, Verify_Work{kind = .Handle, h = m.value, b = cb[bi].v}); aerr != nil { return false }
+						bi += 1
+					}
+					if bi != len(cb) { return false }
+				case .Array:
+				case:
+					if bn.kind == .Object { return false }
+					buf: [64]u8 = ---
+					want := scalar_edit_val_str(&n.val, buf[:])
+					if bn.kind == .Null { if want != "" { return false } } else if scalar_sc(built, nb, sc) != want { return false }
+				}
+			} else if n.state == .Container_Delta && n.delta != nil {
+				base_c := edit.node_base_container(n)
+				if base_c == tape.NO_NODE || bn.kind != .Object { return false }
+				if has_attr_fact(n) {
+					if !verify_edited_attributes(ov.base, base_c, n, built, nb, sc) { return false }
+				} else if !same_attributes(ov.base, base_c, built, nb) {
+					return false
+				}
+				if !verify_container_delta(ov, built, base_c, nb, n.delta, &stack, unlinked_dirty, n.base != tape.NO_NODE, sc) { return false }
+			}
 		}
-		if kb != end_b { return false }
 	}
 	return true
 }
 
 @(private = "file")
-verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, d: ^edit.Container_Delta, stack: ^[dynamic]Verify_Pair, build_opts: Options, follow_by_base: bool, sc: runtime.Allocator) -> bool {
+verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, d: ^edit.Container_Delta, stack: ^[dynamic]Verify_Work, unlinked_dirty: []tape.Node_Index, follow_by_base: bool, sc: runtime.Allocator) -> bool {
 	ca, err_a := collect_children_pairs(ov.base, a, sc)
 	cb, err_b := collect_children_pairs(built, b, sc)
 	if err_a != nil || err_b != nil { return false }
 	items, err_i := make([dynamic]Verify_Item, 0, len(ca) + len(d.inserted_members), sc)
 	base_items, err_bi := make([dynamic]Verify_Item, 0, len(ca), sc)
-	array_rep, err_ar := make([dynamic]string, 0, 2, sc)
-	if err_i != nil || err_bi != nil || err_ar != nil { return false }
+	if err_i != nil || err_bi != nil { return false }
+
+	del_map: map[string]struct{}
+	if len(d.deleted_keys) > 4 {
+		dm_err: runtime.Allocator_Error
+		del_map, dm_err = make(map[string]struct{}, len(d.deleted_keys), sc)
+		if dm_err != nil { return false }
+		for dk in d.deleted_keys { if _, merr := map_insert(&del_map, dk, struct{}{}); merr != nil { return false } }
+	}
+	ren_map: map[string]string
+	if len(d.renamed_members) > 4 {
+		rm_err: runtime.Allocator_Error
+		ren_map, rm_err = make(map[string]string, len(d.renamed_members), sc)
+		if rm_err != nil { return false }
+		for r in d.renamed_members {
+			if r.old_key not_in ren_map {
+				if _, merr := map_insert(&ren_map, r.old_key, r.new_key); merr != nil { return false }
+			}
+		}
+	}
+	array_rep: map[string]struct{}
 
 	kbuf: [256]u8 = ---
 	for cp, idx in ca {
 		is_txt := tape.is_text_key(ov.base.nodes[cp.k])
 		kname, _ := key_name_temp(ov.base, cp.k, kbuf[:], sc)
-		del := slice.contains(d.deleted_keys[:], kname) || (!is_txt && slice.contains(array_rep[:], kname))
+		del := (kname in del_map) if len(del_map) > 0 else slice.contains(d.deleted_keys[:], kname)
+		if !del && !is_txt && len(array_rep) > 0 { del = kname in array_rep }
 		eff_name, renamed := "", false
-		if !del {
-			for r in d.renamed_members { if r.old_key == kname { eff_name, renamed = r.new_key, true; break } }
+		if !del && len(d.renamed_members) > 0 {
+			if len(ren_map) > 0 {
+				eff_name, renamed = ren_map[kname]
+			} else {
+				for r in d.renamed_members { if r.old_key == kname { eff_name, renamed = r.new_key, true; break } }
+			}
 		}
 		it := Verify_Item{key_name = eff_name, renamed = renamed, is_text = is_txt, src_lo = ov.base.nodes[cp.v].lo, seq = idx * 2 + 1, base_k = tape.NO_NODE if del else cp.k, base_v = cp.v}
 		if !del && follow_by_base {
@@ -263,7 +358,12 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 						kn_saved, cl_err = strings.clone(kname, sc)
 						if cl_err != nil { return false }
 					}
-					if _, aerr := append(&array_rep, kn_saved); aerr != nil { return false }
+					if array_rep.allocator.procedure == nil {
+						ar_err: runtime.Allocator_Error
+						array_rep, ar_err = make(map[string]struct{}, 4, sc)
+						if ar_err != nil { return false }
+					}
+					if _, merr := map_insert(&array_rep, kn_saved, struct{}{}); merr != nil { return false }
 					it.key_name = eff_name if renamed else kn_saved
 					it.is_arr_rep, it.arr_elems = true, chn.elems[:]
 				}
@@ -304,14 +404,16 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 	for it in items {
 		if it.is_arr_rep {
 			for eh in it.arr_elems {
-				if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != it.key_name || !verify_edit_handle(ov, eh, built, cb[bi].v, build_opts, sc) { return false }
+				if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
+				if _, aerr := append(stack, Verify_Work{kind = .Handle, h = eh, b = cb[bi].v}); aerr != nil { return false }
 				bi += 1
 			}
 			continue
 		}
 		if bi >= len(cb) { return false }
 		if it.is_inserted {
-			if scalar_sc(built, cb[bi].k, sc) != it.key_name || !verify_edit_handle(ov, it.edit_h, built, cb[bi].v, build_opts, sc) { return false }
+			if scalar_sc(built, cb[bi].k, sc) != it.key_name { return false }
+			if _, aerr := append(stack, Verify_Work{kind = .Handle, h = it.edit_h, b = cb[bi].v}); aerr != nil { return false }
 			bi += 1
 			continue
 		}
@@ -320,92 +422,19 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 		} else if !same_key(ov.base, it.base_k, built, cb[bi].k, sc) {
 			return false
 		}
-		if follow_by_base && !ov.unlinked_parents && !has_edited_base_node(ov, it.base_v) {
-			if !same_untouched_subtree(ov.base, it.base_v, built, cb[bi].v, sc) { return false }
+		if !follow_by_base {
+			if !same_subtree(ov.base, it.base_v, built, cb[bi].v, false, true, sc) { return false }
 		} else {
-			if _, aerr := append(stack, Verify_Pair{it.base_v, cb[bi].v, follow_by_base}); aerr != nil { return false }
+			child_dirty := has_edited_base_node(ov, it.base_v) || has_dirty_in_range(unlinked_dirty, it.base_v, tape.node_after(ov.base, it.base_v))
+			if !child_dirty {
+				if !same_untouched_subtree(ov.base, it.base_v, built, cb[bi].v, sc) { return false }
+			} else {
+				if _, aerr := append(stack, Verify_Work{kind = .Pair, a = it.base_v, b = cb[bi].v, follow_ov = true}); aerr != nil { return false }
+			}
 		}
 		bi += 1
 	}
 	return bi == len(cb)
-}
-
-@(private = "file")
-verify_edit_handle :: proc(ov: ^Overlay, root_h: Handle, built: ^tape.Document, root_b: tape.Node_Index, build_opts: Options, sc: runtime.Allocator) -> bool {
-	Handle_Check :: struct { is_pair: bool, h: Handle, a, b: tape.Node_Index }
-	stack, serr := make([dynamic]Handle_Check, 0, 16, sc)
-	delta_pairs, derr := make([dynamic]Verify_Pair, 0, 8, sc)
-	if serr != nil || derr != nil { return false }
-	if _, aerr := append(&stack, Handle_Check{h = root_h, b = root_b}); aerr != nil { return false }
-
-	for len(stack) > 0 {
-		item := pop(&stack)
-		if item.is_pair {
-			if !verify_subtree_counts(ov, built, item.a, item.b, build_opts, sc) { return false }
-			continue
-		}
-		if item.h == edit.NO_HANDLE { continue }
-		n, ok := edit.get_node(ov, item.h)
-		if !ok { continue }
-		b := item.b
-		bn := built.nodes[b]
-		if n.state == .Replaced {
-			#partial switch n.val.kind {
-			case .Null:
-				if !(bn.kind == .Null || (bn.kind == .Plain && bn.n == 0)) { return false }
-			case .Raw:
-				if !verify_replaced_content(built, b, build_opts, sc) { return false }
-			case .Base_Ref:
-				if n.val.base_ref != tape.NO_NODE && int(n.val.base_ref) < len(ov.base.nodes) {
-					if len(n.facts) > 0 && has_attr_fact(n) && !verify_edited_attributes(ov.base, n.val.base_ref, n, built, b, sc) { return false }
-					if !same_subtree(ov.base, n.val.base_ref, built, b, false, true, sc) { return false }
-				}
-			case .Object:
-				if bn.kind != .Object { return false }
-				cb, cerr := collect_children_pairs(built, b, sc)
-				if cerr != nil { return false }
-				bi := 0
-				for m in n.members {
-					if en, eok := edit.get_node(ov, m.value); eok && en.state == .Replaced && en.val.kind == .Array {
-						for eh in en.elems {
-							if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != m.key { return false }
-							if _, aerr := append(&stack, Handle_Check{h = eh, b = cb[bi].v}); aerr != nil { return false }
-							bi += 1
-						}
-						continue
-					}
-					if bi >= len(cb) || scalar_sc(built, cb[bi].k, sc) != m.key { return false }
-					if _, aerr := append(&stack, Handle_Check{h = m.value, b = cb[bi].v}); aerr != nil { return false }
-					bi += 1
-				}
-				if bi != len(cb) { return false }
-			case .Array:
-			case:
-				if bn.kind == .Object { return false }
-				buf: [64]u8 = ---
-				want := scalar_edit_val_str(&n.val, buf[:])
-				if bn.kind == .Null { if want != "" { return false } } else if scalar_sc(built, b, sc) != want { return false }
-			}
-		} else if n.state == .Container_Delta && n.delta != nil {
-			base_c := edit.node_base_container(n)
-			if base_c == tape.NO_NODE || bn.kind != .Object { return false }
-			if has_attr_fact(n) {
-				if !verify_edited_attributes(ov.base, base_c, n, built, b, sc) { return false }
-			} else if !same_attributes(ov.base, base_c, built, b) {
-				return false
-			}
-			clear(&delta_pairs)
-			if !verify_container_delta(ov, built, base_c, b, n.delta, &delta_pairs, build_opts, n.base != tape.NO_NODE, sc) { return false }
-			for dp in delta_pairs {
-				if dp.follow_ov {
-					if _, aerr := append(&stack, Handle_Check{is_pair = true, a = dp.a, b = dp.b}); aerr != nil { return false }
-				} else if !same_subtree(ov.base, dp.a, built, dp.b, false, true, sc) {
-					return false
-				}
-			}
-		}
-	}
-	return true
 }
 
 @(private = "file")

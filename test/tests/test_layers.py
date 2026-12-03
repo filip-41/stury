@@ -19,14 +19,49 @@ class LayersTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def test_is_format_classifies_formats_and_excludes_non_formats(self) -> None:
-        for fmt in ("json", "dsv", "cbor", "msgpack", "toml", "xml", "html", "yaml", "render"):
+        for fmt in ("json", "dsv", "cbor", "msgpack", "toml", "xml", "html", "yaml"):
             self.assertTrue(is_format(fmt), fmt)
         for non_fmt in (
-            "host", "testkit", "test/util", "test/mock", "json/test",
+            "render", "unknown", "host", "testkit", "test/util", "test/mock", "json/test",
             "cli", "capi", "engine", "stury", "jq", "jsonpath",
             "lib/base/kernel", "lib/core/tape", "lib/ops/build", "lib/schema/model", "lib/query",
         ):
             self.assertFalse(is_format(non_fmt), non_fmt)
+
+    def test_render_and_facade_layer_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Allowed edges: render -> tape/write; engine -> render + formats; stury -> engine/jq/jsonpath; capi -> stury/engine/lib.
+            self._write(root, "render/ok.odin", 'package render\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/write"\n')
+            self._write(root, "engine/ok.odin", 'package engine\nimport "stury:render"\nimport "stury:json"\nimport "stury:yaml"\n')
+            self._write(root, "stury/ok.odin", 'package stury\nimport "stury:engine"\nimport "stury:jq"\nimport "stury:jsonpath"\n')
+            self._write(root, "capi/ok.odin", 'package capi\nimport "stury:stury"\nimport "stury:engine"\nimport "stury:lib/core/tape"\n')
+
+            # Disallowed edges: render importing formats/query/other ops; stury/capi importing formats/render/host; engine importing host.
+            self._write(root, "render/bad_fmt.odin", 'package render\nimport "stury:json"\n')
+            self._write(root, "render/bad_op.odin", 'package render\nimport "stury:lib/ops/edit"\n')
+            self._write(root, "stury/bad_fmt.odin", 'package stury\nimport "stury:json"\n')
+            self._write(root, "stury/bad_render.odin", 'package stury\nimport "stury:render"\n')
+            self._write(root, "stury/bad_host.odin", 'package stury\nimport "stury:host"\n')
+            self._write(root, "capi/bad_fmt.odin", 'package capi\nimport "stury:yaml"\n')
+            self._write(root, "capi/bad_render.odin", 'package capi\nimport "stury:render"\n')
+            self._write(root, "engine/bad_host.odin", 'package engine\nimport "stury:host"\n')
+            self._write(root, "mystery/bad.odin", 'package mystery\nimport "stury:lib/core/tape"\n')
+
+            errs = check_layers(root)
+            self.assertEqual(len(errs), 9, errs)
+            for want in (
+                "render/bad_fmt.odin: render may not import json",
+                "render/bad_op.odin: render may not import lib/ops/edit",
+                "stury/bad_fmt.odin: stury may not import json",
+                "stury/bad_render.odin: stury may not import render",
+                "stury/bad_host.odin: stury may not import host",
+                "capi/bad_fmt.odin: capi may not import yaml",
+                "capi/bad_render.odin: capi may not import render",
+                "engine/bad_host.odin: engine may not import host",
+                "mystery/bad.odin: mystery may not import lib/core/tape",
+            ):
+                self.assertTrue(any(want in e for e in errs), f"missing {want!r} in {errs}")
 
     def test_testkit_layer_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

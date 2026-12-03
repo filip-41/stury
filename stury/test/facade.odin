@@ -885,3 +885,23 @@ out_of_range_spec_and_foreign_edit_targets_return_bad_option :: proc(t: ^testing
 	_, cbor_et := cbor.commit(&cbor_ov, nil, {target = json.as(.Json)})
 	testing.expect_value(t, cbor_et, want_edit_target)
 }
+
+@(test)
+jq_plan_sources_and_jsonpath_projection_direct :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// `jq_run` frees `jq.Plan.sources` (allocated when a filter demands `inputs`) and routes `fromjson` via `engine`.
+	expect_jq(t, "[inputs | .a]", transmute([]u8)string(`{"a":1}`), json.Spec.Json, {"[]"})
+	expect_jq(t, "fromjson | .x", transmute([]u8)string(`"{\"x\":42}"`), json.Spec.Json, {"42"})
+
+	// `jsonpath_eval` uses `Projection_Direct` when `want_paths` is false while honoring RFC 9535 absent omission,
+	// wrong-kind root fallback, multi-selector streams, NDJSON framing, and normalized paths when requested.
+	obj := transmute([]u8)string(`{"a":1,"b":2,"user":{"name":"ada"}}`)
+	expect_jp(t, "$.user.name", obj, json.Spec.Json, {`"ada"`})
+	expect_jp(t, "$.user.missing", obj, json.Spec.Json, {})
+	expect_jp(t, "$.user.name", transmute([]u8)string(`[1,2]`), json.Spec.Json, {})
+	expect_jp(t, "$['a','missing','b']", obj, json.Spec.Json, {"1", "2"})
+	expect_jp(t, "$['a','b']", obj, json.Spec.Json, {"1", "2"}, {"$['a']", "$['b']"}, {want_paths = true})
+	ndjson := transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n{\"a\":3}\n")
+	expect_jp(t, "$.a", ndjson, json.Spec.Json, {"1", "3"}, nil, {framing = .Lines}, 0, .None, 2, true)
+}

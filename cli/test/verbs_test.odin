@@ -404,3 +404,117 @@ reaudit_verbs_comments_diff_edit_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, rlead.stdout, "\n\n{\"a\":2}\n")
 	}
 }
+
+@(test)
+schema_ref_symlink_escape_and_non_json_refs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Symlink inside `--schema-ref` pointing outside the containment dir (file or directory) must be refused;
+	// a symlink resolving inside the containment dir remains allowed.
+	{
+		sub := join_path(t, dir, "sub"); defer delete(sub)
+		out_dir := join_path(t, dir, "outside"); defer delete(out_dir)
+		testing.expect(t, os.make_directory(sub) == nil, "mkdir sub")
+		testing.expect(t, os.make_directory(out_dir) == nil, "mkdir outside")
+
+		secret := write_tmp_file(t, out_dir, "secret.json", transmute([]u8)string(`{"type":"integer","minimum":10}`)); defer delete(secret)
+		inside := write_tmp_file(t, sub, "inside.json", transmute([]u8)string(`{"type":"integer","minimum":5}`)); defer delete(inside)
+
+		link_escape := join_path(t, sub, "escape.json"); defer delete(link_escape)
+		if os.symlink(secret, link_escape) == nil {
+			top_esc := write_tmp_file(t, sub, "top_esc.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"escape.json"}}}`)); defer delete(top_esc)
+			resc := invoke_str({"check", "--schema", top_esc, "--schema-ref", sub}, `{"x":20}`); defer run_out_destroy(&resc)
+			testing.expect_value(t, resc.code, 2)
+		}
+
+		dir_escape := join_path(t, sub, "dir_escape"); defer delete(dir_escape)
+		if os.symlink(out_dir, dir_escape) == nil {
+			top_desc := write_tmp_file(t, sub, "top_desc.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"dir_escape/secret.json"}}}`)); defer delete(top_desc)
+			rdesc := invoke_str({"check", "--schema", top_desc, "--schema-ref", sub}, `{"x":20}`); defer run_out_destroy(&rdesc)
+			testing.expect_value(t, rdesc.code, 2)
+		}
+
+		link_ok := join_path(t, sub, "good_link.json"); defer delete(link_ok)
+		if os.symlink(inside, link_ok) == nil {
+			top_ok := write_tmp_file(t, sub, "top_ok.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"good_link.json"}}}`)); defer delete(top_ok)
+			rpass := invoke_str({"check", "--schema", top_ok, "--schema-ref", sub}, `{"x":7}`); defer run_out_destroy(&rpass)
+			testing.expect_value(t, rpass.code, 0)
+			rfail := invoke_str({"check", "--schema", top_ok, "--schema-ref", sub}, `{"x":2}`); defer run_out_destroy(&rfail)
+			testing.expect_value(t, rfail.code, 1)
+		}
+	}
+
+	// 2. YAML schema with vendored JSON meta-schema + external YAML `$ref` + cross-format JSON `$ref`.
+	{
+		ydir := join_path(t, dir, "yaml_refs"); defer delete(ydir)
+		testing.expect(t, os.make_directory(ydir) == nil, "mkdir yaml_refs")
+
+		defs_y := write_tmp_file(t, ydir, "defs.yaml", transmute([]u8)string("type: integer\nminimum: 5\n")); defer delete(defs_y)
+		common_j := write_tmp_file(t, ydir, "common.json", transmute([]u8)string(`{"type":"string","minLength":2}`)); defer delete(common_j)
+		top_y := write_tmp_file(t, ydir, "top.yaml", transmute([]u8)string(
+			"$schema: https://json-schema.org/draft/2020-12/schema\n" +
+			"type: object\n" +
+			"required:\n  - x\n  - name\n" +
+			"properties:\n" +
+			"  x:\n    $ref: defs.yaml\n" +
+			"  name:\n    $ref: common.json\n",
+		)); defer delete(top_y)
+
+		ry_ok := invoke_str({"check", "--schema", top_y}, `{"x":7,"name":"ok"}`); defer run_out_destroy(&ry_ok)
+		testing.expectf(t, ry_ok.code == 0, "yaml ref pass: code=%d stderr=%q", ry_ok.code, ry_ok.stderr)
+		ry_bad_x := invoke_str({"check", "--schema", top_y}, `{"x":2,"name":"ok"}`); defer run_out_destroy(&ry_bad_x)
+		testing.expect_value(t, ry_bad_x.code, 1)
+		ry_bad_n := invoke_str({"check", "--schema", top_y}, `{"x":7,"name":"a"}`); defer run_out_destroy(&ry_bad_n)
+		testing.expect_value(t, ry_bad_n.code, 1)
+
+		// YAML schema explicitly referencing a vendored JSON meta-schema (`sopts.meta` must remain JSON).
+		meta_y := write_tmp_file(t, ydir, "meta_ref.yaml", transmute([]u8)string(
+			"$schema: https://json-schema.org/draft/2020-12/schema\n" +
+			"$ref: https://json-schema.org/draft/2020-12/schema\n",
+		)); defer delete(meta_y)
+		rm_ok := invoke_str({"check", "--schema", meta_y}, `{"type":"string"}`); defer run_out_destroy(&rm_ok)
+		testing.expectf(t, rm_ok.code == 0, "yaml vendored meta-schema ref: code=%d stderr=%q", rm_ok.code, rm_ok.stderr)
+		rm_bad := invoke_str({"check", "--schema", meta_y}, `{"type":123}`); defer run_out_destroy(&rm_bad)
+		testing.expect_value(t, rm_bad.code, 1)
+	}
+
+	// 3. TOML schema with external TOML `$ref` and vendored JSON meta-schema.
+	{
+		tdir := join_path(t, dir, "toml_refs"); defer delete(tdir)
+		testing.expect(t, os.make_directory(tdir) == nil, "mkdir toml_refs")
+
+		defs_t := write_tmp_file(t, tdir, "defs.toml", transmute([]u8)string("type = \"integer\"\nminimum = 10\n")); defer delete(defs_t)
+		top_t := write_tmp_file(t, tdir, "top.toml", transmute([]u8)string(
+			"\"$schema\" = \"https://json-schema.org/draft/2020-12/schema\"\n" +
+			"type = \"object\"\n" +
+			"required = [\"n\"]\n" +
+			"[properties.n]\n" +
+			"\"$ref\" = \"defs.toml\"\n",
+		)); defer delete(top_t)
+
+		rt_ok := invoke_str({"check", "--schema", top_t}, `{"n":15}`); defer run_out_destroy(&rt_ok)
+		testing.expectf(t, rt_ok.code == 0, "toml ref pass: code=%d stderr=%q", rt_ok.code, rt_ok.stderr)
+		rt_bad := invoke_str({"check", "--schema", top_t}, `{"n":3}`); defer run_out_destroy(&rt_bad)
+		testing.expect_value(t, rt_bad.code, 1)
+	}
+
+	// 4. End-to-end CLI non-finite output: YAML/TOML preserve NaN/±Inf while JSON keeps jq 1.8.2 semantics.
+	{
+		ry := invoke_str({"-n", "--to", "yaml", `{a: nan, b: infinite, c: -infinite}`}, ""); defer run_out_destroy(&ry)
+		testing.expectf(t, ry.code == 0, "yaml non-finite: code=%d stderr=%q", ry.code, ry.stderr)
+		testing.expect(t, strings.contains(ry.stdout, ".nan") && strings.contains(ry.stdout, ".inf") && strings.contains(ry.stdout, "-.inf"), ry.stdout)
+
+		rt := invoke_str({"-n", "--to", "toml", `{a: nan, b: infinite, c: -infinite}`}, ""); defer run_out_destroy(&rt)
+		testing.expectf(t, rt.code == 0, "toml non-finite: code=%d stderr=%q", rt.code, rt.stderr)
+		testing.expect(t, strings.contains(rt.stdout, "nan") && strings.contains(rt.stdout, "inf") && strings.contains(rt.stdout, "-inf"), rt.stdout)
+
+		rj_nan := invoke_str({"-n", "-c", `nan`}, ""); defer run_out_destroy(&rj_nan)
+		testing.expect_value(t, rj_nan.code, 0)
+		testing.expect_value(t, rj_nan.stdout, "null\n")
+
+		rj_inf := invoke_str({"-n", "-c", `infinite`}, ""); defer run_out_destroy(&rj_inf)
+		testing.expect_value(t, rj_inf.code, 0)
+		testing.expect_value(t, rj_inf.stdout, "1.7976931348623157e+308\n")
+	}
+}

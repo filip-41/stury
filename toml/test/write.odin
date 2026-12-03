@@ -556,3 +556,104 @@ msgpack_timestamp_writes_valid_toml_datetime :: proc(t: ^testing.T) {
 	testing.expect_value(t, tp, tape.Presence.Found)
 	testing.expect_value(t, tape.date_kind(&chk, tn), tape.Date_Kind.Datetime)
 }
+
+@(test)
+cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. CBOR Tag 1 (int, negative int, fractional float epoch) -> TOML UTC offset datetimes with 0 dropped facts.
+	{
+		cw: cbor.Writer
+		testing.expect_value(t, cbor.writer_start(&cw), nil)
+		testing.expect_value(t, cbor.token(&cw, .Object), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "i"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "neg"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "-86400"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Key, "f"), nil)
+		testing.expect_value(t, cbor.tag(&cw, 1), nil)
+		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000.25"), nil)
+		testing.expect_value(t, cbor.token(&cw, .Close), nil)
+		cbytes, cerr := cbor.writer_end(&cw)
+		defer delete(cbytes)
+		testing.expect_value(t, cerr, nil)
+
+		cdoc, cberr := cbor.build(cbytes)
+		defer cbor.destroy(&cdoc)
+		testing.expect_value(t, cberr, nil)
+
+		out, drop, werr := toml.write(&cdoc)
+		defer delete(out)
+		want := "i = 2023-11-14T22:13:20Z\nneg = 1969-12-31T00:00:00Z\nf = 2023-11-14T22:13:20.25Z\n"
+		testing.expectf(t, werr == nil && drop == {} && string(out) == want, "cbor tag1->toml: err=%v drop=%v out=%q", werr, drop, string(out))
+		testing.expect_value(t, toml.validate(out), nil)
+	}
+
+	// 2. CBOR Tag 1 with NaN falls back to `nan` and reports `.Tag_Number` in `dropped`.
+	{
+		// CBOR: {"x": tag(1, NaN)}
+		cbytes := []u8{0xa1, 0x61, 'x', 0xc1, 0xf9, 0x7e, 0x00}
+		cdoc, cberr := cbor.build(cbytes)
+		defer cbor.destroy(&cdoc)
+		testing.expect_value(t, cberr, nil)
+
+		out, drop, werr := toml.write(&cdoc)
+		defer delete(out)
+		testing.expectf(t, werr == nil && .Tag_Number in drop && string(out) == "x = nan\n", "cbor tag1 nan->toml: err=%v drop=%v out=%q", werr, drop, string(out))
+	}
+
+	// 3. MsgPack `ext -1` timestamps (32-bit, 64-bit with nanos, 96-bit negative epoch) decode to valid TOML datetimes
+	// and do NOT falsely report `.Tag_Number` as dropped!
+	{
+		mw: msgpack.Writer
+		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "t32"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "t64"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 123_456_000), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "t96"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, -86400, 500_000_000), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
+		mbytes, merr := msgpack.writer_end(&mw)
+		defer delete(mbytes)
+		testing.expect_value(t, merr, nil)
+
+		mdoc, mberr := msgpack.build(mbytes, .Compact)
+		defer msgpack.destroy(&mdoc)
+		testing.expect_value(t, mberr, nil)
+
+		out, drop, werr := toml.write(&mdoc)
+		defer delete(out)
+		want := "t32 = 2023-11-14T22:13:20Z\nt64 = 2023-11-14T22:13:20.123456Z\nt96 = 1969-12-31T00:00:00.5Z\n"
+		testing.expectf(t, werr == nil && drop == {} && string(out) == want, "msgpack ts->toml: err=%v drop=%v out=%q", werr, drop, string(out))
+		testing.expect_value(t, toml.validate(out), nil)
+	}
+
+	// 4. MsgPack doc with BOTH `ext -1` timestamp and custom `ext 42` still reports `.Tag_Number` for `ext 42`.
+	{
+		mw: msgpack.Writer
+		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
+		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Key, "e"), nil)
+		testing.expect_value(t, msgpack.ext(&mw, 42, {0x01, 0x02}), nil)
+		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
+		mbytes, merr := msgpack.writer_end(&mw)
+		defer delete(mbytes)
+		testing.expect_value(t, merr, nil)
+
+		mdoc, mberr := msgpack.build(mbytes, .Compact)
+		defer msgpack.destroy(&mdoc)
+		testing.expect_value(t, mberr, nil)
+
+		out, drop, werr := toml.write(&mdoc)
+		defer delete(out)
+		testing.expectf(t, werr == nil && .Tag_Number in drop, "msgpack ext42->toml: err=%v drop=%v out=%q", werr, drop, string(out))
+		testing.expect(t, strings.contains(string(out), "ts = 2023-11-14T22:13:20Z"))
+		testing.expect_value(t, toml.validate(out), nil)
+	}
+}

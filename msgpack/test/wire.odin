@@ -269,3 +269,40 @@ wire_ext_and_timestamps :: proc(t: ^testing.T) {
 		testing.expectf(t, werr == nil && dropped == {} && string(out) == string(src), "%s roundtrip = %x", c.hex, out)
 	}
 }
+
+@(test)
+wire_big_endian_arg_and_float_paths :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Exercise `read_arg` fast path (`i + 9 <= len(src)`) across 1/2/4/8-byte big-endian widths inside an array
+	// followed by trailing elements, plus the `.Compact` float64 preferred-float check (`0xcb`).
+	arr := testkit.hex(
+		"96" + // 6-element fixarray
+		"cc ff" + // uint8 = 255
+		"cd 01 02" + // uint16 = 0x0102
+		"ce 01 02 03 04" + // uint32 = 0x01020304
+		"cf 01 02 03 04 05 06 07 08" + // uint64 = 0x0102030405060708
+		"cb 3f f0 00 00 00 00 00 01" + // float64 requiring 53-bit precision
+		"00", // trailing element so preceding items take the 8-byte unaligned load path
+	)
+	doc, err := msgpack.build(arr, .Compact, allocator = context.temp_allocator)
+	testing.expectf(t, err == nil, "compact array build failed: %v", err)
+	want_ints := [?]u64{0xff, 0x0102, 0x01020304, 0x0102030405060708}
+	for want, idx in want_ints {
+		el, p := msgpack.element({&doc, nil}, msgpack.ROOT, idx)
+		testing.expectf(t, p == .Found, "element %d missing", idx)
+		n, nok := msgpack.node_number(&doc, el)
+		testing.expectf(t, nok && n.bits == want, "element %d: got %x want %x", idx, n.bits, want)
+	}
+	f_el, fp := msgpack.element({&doc, nil}, msgpack.ROOT, 4)
+	testing.expect(t, fp == .Found)
+	fn, fnok := msgpack.node_number(&doc, f_el)
+	testing.expect(t, fnok && fn.kind == .Float && fn.bits == 0x3ff0_0000_0000_0001)
+
+	// A float64 whose exact value fits in float32 (1.5 = 0x3ff8000000000000) is accepted in `.Msgpack` and refused in `.Compact`.
+	f64_fits_f32 := testkit.hex("92 cb 3f f8 00 00 00 00 00 00 00")
+	testing.expect_value(t, msgpack.validate(f64_fits_f32, .Msgpack), nil)
+	compact_err := msgpack.validate(f64_fits_f32, .Compact)
+	testing.expectf(t, testkit.code_of(compact_err) == "not_preferred", "expected not_preferred, got %v", compact_err)
+}

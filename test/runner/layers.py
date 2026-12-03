@@ -7,10 +7,13 @@ from .graph import IMPORT_RE, iter_root_odin_files, stripped_text
 from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
+FORMATS = frozenset({"cbor", "dsv", "html", "json", "msgpack", "toml", "xml", "yaml"})
 QUERY_FRONTENDS = {"jq", "jsonpath"}
+RENDER = "render"
+RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
     "stury": {"engine", "jq", "jsonpath"},
-    "engine": set(),
+    "engine": {RENDER},
     "cli": {"engine", "host", "jq", "jsonpath"},
     "capi": {"stury", "engine"},
 }
@@ -38,13 +41,7 @@ def _is_test(rel: str) -> bool:
 
 
 def is_format(rel: str) -> bool:
-    return (
-        not _is_test(rel)
-        and _layer(rel) == len(LAYERS)
-        and rel != HOST
-        and rel not in TOP_EDGES
-        and rel not in QUERY_FRONTENDS
-    )
+    return rel in FORMATS
 
 
 def _allowed(src: str, dst: str) -> bool:
@@ -63,12 +60,18 @@ def _allowed(src: str, dst: str) -> bool:
         return d < s or (d == s and LAYERS[s] != "lib/ops")
     if src in QUERY_FRONTENDS:
         return d < len(LAYERS)
+    if src == RENDER:
+        return dst in RENDER_ALLOWED_LIB
     if src == "cli":
         return dst in TOP_EDGES["cli"] or dst in CLI_ALLOWED_LIB
+    if src == "engine":
+        return d < len(LAYERS) or dst in TOP_EDGES["engine"] or is_format(dst)
     if src in TOP_EDGES:
-        return d < len(LAYERS) or dst == HOST or dst in TOP_EDGES[src] or is_format(dst)
-    # Formats and host may only import layers below `lib/query`.
-    return d < len(LAYERS) - 1
+        return d < len(LAYERS) or dst in TOP_EDGES[src]
+    if is_format(src) or src == HOST:
+        # Formats and host may only import layers below `lib/query`.
+        return d < len(LAYERS) - 1
+    return False
 
 
 def check_layers(root: Path = REPO_ROOT) -> list[str]:

@@ -431,13 +431,8 @@ close_moved :: proc(nodes: []tape.Node, o: Open_Moved, w: int, counts: ^[dynamic
 child_count :: proc(nodes: []tape.Node) -> (count: u32) #no_bounds_check {
 	for j := 0; j < len(nodes); {
 		child := nodes[j]
-		if child.kind <= .Plain {
-			count += u32(child.role == .Value)
-			j += 1
-		} else {
-			count += 1
-			j += int(child.n)
-		}
+		count += u32(child.role == .Value)
+		j += 1 if child.kind <= .Plain else int(child.n)
 	}
 	return
 }
