@@ -1,6 +1,7 @@
-package query
+package jq
 
 import "core:strconv"
+import "stury:lib/query"
 
 // strftime in the C locale as glibc writes it.
 
@@ -22,27 +23,27 @@ Spec :: struct {
 @(private = "file")
 Flip :: enum u8 { None, Upper, Lower }
 
-format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (res: Value, status: Status) {
+format_time :: proc(h: ^query.Heap, tm, format: query.Value, zones: Zones, local: bool) -> (res: query.Value, status: query.Status) {
 	// glibc names the zone of a time timegm settles GMT.
 	lay := Layout{zone = {name = "GMT"}}
-	if is_number(tm) {
+	if query.is_number(tm) {
 		at := instant_of(h, tm, zones, local) or_return
 		lay = {civil = at.civil, zone = at.zone if local else lay.zone, secs = at.secs}
-	} else if type_of(tm) != .Array {
-		return NULL, fail_time(h, .Types, .Datetime, tm)
+	} else if query.type_of(tm) != .Array {
+		return query.NULL, fail_time(h, .Types, .Datetime, tm)
 	}
-	if !is_text(format) {
-		return NULL, fail_time(h, .Types, .Format, format)
+	if !query.is_text(format) {
+		return query.NULL, fail_time(h, .Types, .Format, format)
 	}
-	if !is_number(tm) {
+	if !query.is_number(tm) {
 		c, ok := civil_of_array(h, tm) or_return
 		if !ok {
-			return NULL, fail_time(h, .Types, .Datetime, tm)
+			return query.NULL, fail_time(h, .Types, .Datetime, tm)
 		}
 		if local {
 			t, z, found := local_instant(zones, c)
 			if !found {
-				return NULL, fail_time(h, .Types, .Datetime, tm)
+				return query.NULL, fail_time(h, .Types, .Datetime, tm)
 			}
 			lay.zone, lay.secs = z, t
 			lay.civil, _ = civil_of_seconds(t + z.offset)
@@ -55,17 +56,17 @@ format_time :: proc(h: ^Heap, tm, format: Value, zones: Zones, local: bool) -> (
 			}
 		}
 	}
-	f := time_c_str(text_of(format))
+	f := time_c_str(query.text_of(format))
 	lay.limit = len(f) + 100
-	out := make([dynamic]u8, heap_allocator(h))
+	out := make([dynamic]u8, query.heap_allocator(h))
 	defer delete(out)
 	if !write_conversions(&out, f, &lay) {
-		return NULL, fail_memory(h)
+		return query.NULL, query.fail_memory(h)
 	}
 	if (len(out) == 0 && len(f) > 0) || len(out) >= lay.limit {
-		return NULL, fail_time(h, .Range, .Failure, format)
+		return query.NULL, fail_time(h, .Range, .Failure, format)
 	}
-	return text_value(h, string(out[:]))
+	return query.text_value(h, string(out[:]))
 }
 
 @(private = "file")

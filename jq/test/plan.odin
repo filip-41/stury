@@ -673,6 +673,62 @@ plan_wide_75_field_projection_stays_partial :: proc(t: ^testing.T) {
 	testing.expect(t, has_path(s, {tape.Name("f74")}, .Whole))
 }
 
+@(test)
+plan_conditional_numeric_pred_from_ast :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: virtual.Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+
+	Case :: struct {
+		src:        string,
+		field:      string,
+		op:         query.Compare_Op,
+		rhs_is_int: bool,
+		rhs_i64:    i64,
+		rhs_f64:    f64,
+	}
+	hits := [?]Case {
+		{`select(.qty | tonumber >= 100)`, "qty", .Ge, true, 100, 100},
+		{`select((.qty | tonumber) < -5)`, "qty", .Lt, true, -5, -5},
+		{`# comment before filter` + "\n" + `select(.["unit price"] | tonumber > 9.5)`, "unit price", .Gt, false, 0, 9.5},
+		{`select(."total-usd" | tonumber == -0.25)`, "total-usd", .Eq, false, 0, -0.25},
+		{`select(100 <= (.qty | tonumber))`, "qty", .Ge, true, 100, 100},
+		{`select(.qty | 50 > tonumber)`, "qty", .Lt, true, 50, 50},
+	}
+	for c in hits {
+		prog, plan := analyze_src(t, c.src)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		cw := &plan.hints.conditional
+		testing.expectf(t, cw.active && cw.num_pred.active, "expected num_pred for %q", c.src)
+		testing.expect_value(t, cw.num_pred.field, c.field)
+		testing.expect_value(t, cw.num_pred.op, c.op)
+		testing.expect_value(t, cw.num_pred.rhs_is_int, c.rhs_is_int)
+		if c.rhs_is_int {
+			testing.expect_value(t, cw.num_pred.rhs_i64, c.rhs_i64)
+		} else {
+			testing.expect_value(t, cw.num_pred.rhs_f64, c.rhs_f64)
+		}
+	}
+
+	// Shadowed `tonumber`, optional `.qty?`, nested paths, and non-numeric literals must NOT activate `num_pred`.
+	misses := [?]string {
+		`def tonumber: 0; select(.qty | tonumber >= 100)`,
+		`select(.qty? | tonumber >= 100)`,
+		`select(.a.b | tonumber >= 100)`,
+		`select(.qty | tonumber == "100")`,
+		`select(.qty >= 100)`,
+	}
+	for src in misses {
+		prog, plan := analyze_src(t, src)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+		testing.expectf(t, !plan.hints.conditional.num_pred.active, "unexpected num_pred for %q", src)
+	}
+}
+
 @(private = "file")
 read_owned_json :: proc(h: ^query.Heap, text: string) -> (query.Value, bool) {
 	src := transmute([]u8)strings.clone(text)

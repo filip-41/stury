@@ -28,7 +28,7 @@ Hooks :: struct {
 	random:            proc(data: rawptr, bytes: []u8),
 	// The zone in force at an instant, in seconds since the Unix epoch, which `localtime`, `strflocaltime` and
 	// `strptime`'s `%s` read in. `ok` false when it cannot be had. Without it local time is UTC.
-	zone:              proc(data: rawptr, secs: i64) -> (zone: query.Zone, ok: bool),
+	zone:              proc(data: rawptr, secs: i64) -> (zone: Zone, ok: bool),
 	// How `css` reads a document of a markup format (e.g., whether names fold case). `ok` false for a document of no
 	// markup format. Without it `css` selects from nothing.
 	markup:            proc(data: rawptr, doc: ^tape.Document) -> (opts: css.Options, ok: bool),
@@ -52,17 +52,18 @@ Run_End :: enum u8 {
 }
 
 Run_Options :: struct {
-	hooks:  ^Hooks, // optional host callbacks
-	steps:  int,    // evaluations each `run_value` may take, 0 for no bound
-	cancel: ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
+	hooks:        ^Hooks, // optional host callbacks
+	steps:        int,    // evaluations each `run_value` may take, 0 for no bound
+	cancel:       ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
+	keep_origins: bool,   // preserve document-origin provenance on scalars (overlay edits)
 }
 
 // Prepares a run of `prog` over heap `h`, its variables `globals` by slot of `Program.globals`, a missing one null.
 // The run borrows the globals, the hooks, the cancel flag and the program.
 // `steps` bounds the evaluations of each `run_value`, 0 for no bound.
 @(private)
-run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks = nil, steps := 0, cancel: ^u32 = nil) {
-	run.m = {h = h, prog = prog, hooks = hooks, empty = prog.empty, budget = steps, cancel = cancel}
+run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks = nil, steps := 0, cancel: ^u32 = nil, keep_origins := false) {
+	run.m = {h = h, prog = prog, hooks = hooks, empty = prog.empty, budget = steps, cancel = cancel, keep_origins = keep_origins}
 	g := make([]query.Value, len(prog.globals), h.allocator)
 	for &x, i in g {
 		x = query.retain(globals[i]) if i < len(globals) else query.NULL
@@ -72,12 +73,12 @@ run_init_steps :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []que
 
 @(private)
 run_init_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, opts: Run_Options) {
-	run_init_steps(run, prog, h, globals, opts.hooks, opts.steps, opts.cancel)
+	run_init_steps(run, prog, h, globals, opts.hooks, opts.steps, opts.cancel, opts.keep_origins)
 }
 
 @(private)
 run_init_hooks_opts :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Value, hooks: ^Hooks, opts: Run_Options) {
-	run_init_steps(run, prog, h, globals, hooks if hooks != nil else opts.hooks, opts.steps, opts.cancel)
+	run_init_steps(run, prog, h, globals, hooks if hooks != nil else opts.hooks, opts.steps, opts.cancel, opts.keep_origins)
 }
 
 run_init :: proc {
@@ -137,7 +138,7 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 	}
 	m.track_origin = m.prog.uses_where || (m.hooks != nil && m.hooks.place != nil)
 	prev_detach := m.h.detach_scalars
-	m.h.detach_scalars = !m.track_origin && !m.prog.uses_facts && m.h.write_fact == nil
+	m.h.detach_scalars = !m.track_origin && !m.keep_origins && !m.prog.uses_facts && m.h.write_fact == nil && input.kind != .Overlay
 	if m.track_origin {
 		m.origin = query.retain(input) if query.has_doc_origin(input) else query.ABSENT
 	}

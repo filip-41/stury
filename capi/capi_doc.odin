@@ -19,8 +19,9 @@ stury_validate :: proc "c" (a: ^Arena, src: [^]u8, n: c.size_t, fmt_id: u32, bud
 		return err_static(.Invalid_Arg, "unknown format id")
 	}
 	spec := engine.spec_of_id(id)
-	opts := tape.Options{budget = budget_from_c(budget)}
-	rerr := engine.validate(bytes, spec, opts, runtime.default_allocator())
+	heap_alloc := runtime.default_allocator()
+	opts := tape.Options{budget = budget_from_c(budget), scratch = heap_alloc}
+	rerr := engine.validate(bytes, spec, opts, heap_alloc)
 	if rerr != nil {
 		return err_from_tape(a, rerr, bytes, engine.format_handle_of_id(id))
 	}
@@ -76,11 +77,8 @@ stury_doc_free :: proc "c" (doc: ^tape.Document) {
 		return
 	}
 	context = runtime.default_context()
-	alloc := doc.allocator
 	tape.destroy_document(doc)
-	if alloc.procedure != nil {
-		free(doc, alloc)
-	}
+	free(doc, runtime.default_allocator())
 }
 
 @(export)
@@ -131,12 +129,15 @@ stury_write :: proc "c" (
 	if !fmt_ok {
 		return err_static(.Invalid_Arg, "unknown target format id")
 	}
-	text, drop, werr := engine.write(doc, engine.spec_of_id(id), {}, arena_allocator(a))
+	heap_alloc := runtime.default_allocator()
+	text, drop, werr := engine.write(doc, engine.spec_of_id(id), {}, heap_alloc)
 	if werr != nil {
 		return err_from_write(a, werr)
 	}
-	out^ = raw_data(text)
-	out_len^ = c.size_t(len(text))
+	defer delete(text, heap_alloc)
+	if !copy_to_arena(a, text, out, out_len) {
+		return err_static(.No_Memory, "out of memory")
+	}
 	if dropped != nil {
 		dropped^ = facts_to_u32(drop)
 	}
@@ -184,18 +185,20 @@ stury_convert :: proc "c" (
 		return err_static(.Invalid_Arg, "unknown target format id")
 	}
 	heap_alloc := runtime.default_allocator()
-	doc, rerr := engine.build(bytes, engine.spec_of_id(from_id), {budget = budget_from_c(budget)}, heap_alloc)
+	doc, rerr := engine.build(bytes, engine.spec_of_id(from_id), {budget = budget_from_c(budget), scratch = heap_alloc}, heap_alloc)
 	if rerr != nil {
 		return err_from_tape(a, rerr, bytes, engine.format_handle_of_id(from_id))
 	}
 	defer tape.destroy_document(&doc)
 
-	text, drop, werr := engine.write(&doc, engine.spec_of_id(to_id), {}, arena_allocator(a))
+	text, drop, werr := engine.write(&doc, engine.spec_of_id(to_id), {}, heap_alloc)
 	if werr != nil {
 		return err_from_write(a, werr)
 	}
-	out^ = raw_data(text)
-	out_len^ = c.size_t(len(text))
+	defer delete(text, heap_alloc)
+	if !copy_to_arena(a, text, out, out_len) {
+		return err_static(.No_Memory, "out of memory")
+	}
 	if dropped != nil {
 		dropped^ = facts_to_u32(drop)
 	}

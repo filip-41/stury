@@ -3,6 +3,7 @@ package host_test
 import "base:intrinsics"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "stury:host"
 import "stury:lib/core/tape"
@@ -541,5 +542,234 @@ parse_proc_cgroup_paths_cases :: proc(t: ^testing.T) {
 		v2, v1 := host.parse_proc_cgroup_paths(c.input)
 		testing.expect_value(t, v2, c.v2)
 		testing.expect_value(t, v1, c.v1)
+	}
+}
+
+Nested_Ctx :: struct {
+	pool:  ^host.Pool,
+	outer: [8]int,
+	inner: [8][4]int,
+}
+
+// Re-entrant nested calls (from both caller and helper threads) and concurrent multi-thread callers sharing one
+// `host.Pool` fall back cleanly to serial execution on the calling thread instead of panicking or corrupting pool state.
+@(test)
+busy_pool_falls_back_serially_nested_and_concurrent :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 4), nil)
+	defer host.pool_destroy(&pool)
+
+	// 1. Nested `tape.fan_each` inside an active `tape.fan_each` on the same pool.
+	nested := Nested_Ctx{pool = &pool}
+	tape.fan_each(&pool.runner, len(nested.outer), proc(arg: rawptr, k: int) {
+		ctx := (^Nested_Ctx)(arg)
+		sync.atomic_add(&ctx.outer[k], 1)
+		Sub :: struct {
+			row: ^[4]int,
+		}
+		sub := Sub{row = &ctx.inner[k]}
+		tape.fan_each(&ctx.pool.runner, len(sub.row^), proc(sarg: rawptr, j: int) {
+			s := (^Sub)(sarg)
+			sync.atomic_add(&s.row[j], 1)
+		}, &sub)
+	}, &nested)
+	for k in 0 ..< len(nested.outer) {
+		testing.expect_value(t, nested.outer[k], 1)
+		for j in 0 ..< len(nested.inner[k]) {
+			testing.expect_value(t, nested.inner[k][j], 1)
+		}
+	}
+
+	// 2. Concurrent callers on 4 OS threads contending for the same `host.Pool`.
+	WORKERS :: 4
+	ITERS :: 30
+	ITEMS :: 16
+	Contend_Worker :: struct {
+		pool: ^host.Pool,
+		ok:   bool,
+	}
+	wdata: [WORKERS]Contend_Worker
+	threads: [WORKERS]^thread.Thread
+	for i in 0 ..< WORKERS {
+		wdata[i] = {pool = &pool}
+		th := thread.create(proc(th: ^thread.Thread) {
+			w := (^Contend_Worker)(th.data)
+			w.ok = true
+			for _ in 0 ..< ITERS {
+				hits: [ITEMS]int
+				tape.fan_each(&w.pool.runner, ITEMS, proc(arg: rawptr, k: int) {
+					sync.atomic_add(&((^[ITEMS]int)(arg))[k], 1)
+				}, &hits)
+				for h in hits {
+					if h != 1 {
+						w.ok = false
+					}
+				}
+			}
+		})
+		th.data = &wdata[i]
+		threads[i] = th
+		thread.start(th)
+	}
+	for i in 0 ..< WORKERS {
+		thread.destroy(threads[i])
+		testing.expect(t, wdata[i].ok)
+	}
+}
+
+// Distinct no-op task addresses to verify the 16-slot move-to-front LRU width cache.
+lru_t00 :: proc(arg: rawptr) { _ = arg }
+lru_t01 :: proc(arg: rawptr) { _ = arg }
+lru_t02 :: proc(arg: rawptr) { _ = arg }
+lru_t03 :: proc(arg: rawptr) { _ = arg }
+lru_t04 :: proc(arg: rawptr) { _ = arg }
+lru_t05 :: proc(arg: rawptr) { _ = arg }
+lru_t06 :: proc(arg: rawptr) { _ = arg }
+lru_t07 :: proc(arg: rawptr) { _ = arg }
+lru_t08 :: proc(arg: rawptr) { _ = arg }
+lru_t09 :: proc(arg: rawptr) { _ = arg }
+lru_t10 :: proc(arg: rawptr) { _ = arg }
+lru_t11 :: proc(arg: rawptr) { _ = arg }
+lru_t12 :: proc(arg: rawptr) { _ = arg }
+lru_t13 :: proc(arg: rawptr) { _ = arg }
+lru_t14 :: proc(arg: rawptr) { _ = arg }
+lru_t15 :: proc(arg: rawptr) { _ = arg }
+lru_t16 :: proc(arg: rawptr) { _ = arg }
+
+// The 16-slot width cache retains all 16 distinct tasks, promotes hits to slot 0 (MRU), and evicts the LRU entry.
+@(test)
+width_cache_holds_sixteen_lru_slots :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 3), nil)
+	defer host.pool_destroy(&pool)
+
+	tasks := [16]proc(arg: rawptr){
+		lru_t00, lru_t01, lru_t02, lru_t03,
+		lru_t04, lru_t05, lru_t06, lru_t07,
+		lru_t08, lru_t09, lru_t10, lru_t11,
+		lru_t12, lru_t13, lru_t14, lru_t15,
+	}
+	for task in tasks {
+		run(&pool.runner, 0, task, nil)
+	}
+	// All 16 slots are occupied; `lru_t15` is MRU at [0] and `lru_t00` is LRU at [15].
+	testing.expect_value(t, pool.widths[0].task, lru_t15)
+	testing.expect_value(t, pool.widths[15].task, lru_t00)
+
+	// Re-running `lru_t00` promotes it from slot 15 to slot 0 so `lru_t01` becomes LRU.
+	run(&pool.runner, 0, lru_t00, nil)
+	testing.expect_value(t, pool.widths[0].task, lru_t00)
+	testing.expect_value(t, pool.widths[15].task, lru_t01)
+
+	// Running a 17th task evicts `lru_t01` (LRU) while keeping `lru_t00`.
+	run(&pool.runner, 0, lru_t16, nil)
+	testing.expect_value(t, pool.widths[0].task, lru_t16)
+	has_t00 := false
+	has_t01 := false
+	for w in pool.widths {
+		if w.task == lru_t00 {
+			has_t00 = true
+		}
+		if w.task == lru_t01 {
+			has_t01 = true
+		}
+	}
+	testing.expect(t, has_t00)
+	testing.expect(t, !has_t01)
+}
+
+Temp_Check :: struct {
+	caller_id: int,
+	arrived:   int,
+	helper_p:  rawptr,
+}
+
+temp_check_task :: proc(arg: rawptr) {
+	c := (^Temp_Check)(arg)
+	if sync.current_thread_id() != c.caller_id {
+		buf := make([]u8, 64, context.temp_allocator)
+		buf[0] = 0x5A
+		c.helper_p = raw_data(buf)
+	}
+	sync.atomic_add(&c.arrived, 1)
+	began := time.tick_now()
+	for sync.atomic_load(&c.arrived) < 2 && time.tick_since(began) < 5 * time.Second {
+		intrinsics.cpu_relax()
+	}
+}
+
+// Helper threads clear `context.temp_allocator` after each task so temp allocations never accumulate across calls.
+@(test)
+helper_temp_allocator_is_freed_after_task :: proc(t: ^testing.T) {
+	util.deadline(t)
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 2), nil)
+	defer host.pool_destroy(&pool)
+
+	cid := sync.current_thread_id()
+	first_p: rawptr
+	for round in 0 ..< 8 {
+		pool.widths = {}
+		c := Temp_Check{caller_id = cid}
+		run(&pool.runner, pool.runner.threads, temp_check_task, &c)
+		testing.expect_value(t, sync.atomic_load(&c.arrived), 2)
+		testing.expect(t, c.helper_p != nil)
+		if round == 0 {
+			first_p = c.helper_p
+		} else {
+			testing.expect_value(t, c.helper_p, first_p)
+		}
+	}
+}
+
+when ODIN_TEST {
+	@(private = "file")
+	partial_spawn_calls: int
+
+	partial_spawn_two :: proc(procedure: thread.Thread_Proc) -> ^thread.Thread {
+		n := sync.atomic_add(&partial_spawn_calls, 1)
+		if n < 2 {
+			return thread.create(procedure)
+		}
+		return nil
+	}
+}
+
+// When `thread.create` fails partway through lazy spawn, `pool.runner.threads` shrinks to the live helper count
+// and dead slots are compacted out so subsequent calls hand work only to live helpers.
+@(test)
+partial_thread_create_failure_compacts_live_helpers :: proc(t: ^testing.T) {
+	util.deadline(t)
+	when ODIN_TEST {
+		sync.atomic_store(&partial_spawn_calls, 0)
+		pool: host.Pool
+		testing.expect_value(t, host.pool_init(&pool, 8), nil)
+		defer host.pool_destroy(&pool)
+		host.set_spawn_thread_for_test(&pool, partial_spawn_two)
+		defer host.set_spawn_thread_for_test(nil, nil)
+
+		// First call triggers lazy spawn; only 2 of the 7 helper slots succeed.
+		count: int
+		run(&pool.runner, pool.runner.threads, bump, &count)
+		began := time.tick_now()
+		for sync.atomic_load(&pool.settled) < 7 && time.tick_since(began) < 5 * time.Second {
+			time.sleep(50 * time.Microsecond)
+		}
+		testing.expect_value(t, sync.atomic_load(&pool.settled), 7)
+
+		// Next call triggers compaction (if it did not already settle before call #1's finish).
+		run(&pool.runner, pool.runner.threads, bump, &count)
+		testing.expect(t, pool.compacted)
+		testing.expect_value(t, pool.runner.threads, 2)
+
+		// Every barrier of caller + 2 live helpers must complete cleanly, proving dead slots are never handed work.
+		for _ in 0 ..< 10 {
+			pool.widths = {}
+			b := Barrier{target = 3}
+			run(&pool.runner, pool.runner.threads, meet_all_warm, &b)
+			testing.expect_value(t, sync.atomic_load(&b.arrived), 3)
+		}
 	}
 }

@@ -1,5 +1,6 @@
 package docbuf
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "stury:lib/base/spell"
@@ -58,15 +59,18 @@ present_of :: proc "contextless" (facts: []tape.Fact) -> (present: tape.Facts) {
 }
 
 // Drops trailing facts at or past `node_count` and recomputes `present^` if any were dropped.
-trim_trailing_facts :: proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
-	dropped := false
+trim_trailing_facts :: #force_inline proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
+	if intrinsics.expect(len(facts^) > 0 && int(facts[len(facts^) - 1].node) >= node_count, false) {
+		trim_trailing_facts_slow(facts, present, node_count)
+	}
+}
+
+@(private = "file", cold)
+trim_trailing_facts_slow :: #force_no_inline proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
 	for len(facts^) > 0 && int(facts[len(facts^) - 1].node) >= node_count {
 		pop(facts)
-		dropped = true
 	}
-	if dropped {
-		present^ = present_of(facts[:])
-	}
+	present^ = present_of(facts[:])
 }
 
 // Attaches `numbers` as `ext^.tag_numbers`, cloning any existing `ext^` fields into one `tape.Doc_Ext` allocation.

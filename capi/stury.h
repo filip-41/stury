@@ -38,7 +38,8 @@
 extern "C" {
 #endif
 
-/* Library version. */
+/* Library and ABI version. */
+#define STURY_ABI_VERSION    1u
 #define STURY_VERSION_MAJOR  0
 #define STURY_VERSION_MINOR  3
 #define STURY_VERSION_PATCH  0
@@ -57,7 +58,7 @@ typedef struct stury_schema   stury_schema_t;   /* Compiled JSON Schema 2020-12 
 typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
 typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
 
-/* Format + specification identifier (exact match to engine.Format_Id). */
+/* Format + specification identifier (stable ABI constants mapped explicitly to engine.Format_Id). */
 typedef uint32_t stury_format_t;
 enum {
     STURY_FORMAT_JSON               = 0,
@@ -82,7 +83,7 @@ enum {
     STURY_FORMAT_UNKNOWN            = 255
 };
 
-/* Format capability bitmask (exact layout of tape.Caps / bit_set[tape.Cap; u32]). */
+/* Format capability bitmask (stable ABI bits mapped explicitly from tape.Caps). */
 typedef uint32_t stury_caps_t;
 enum {
     STURY_CAP_REWALK       = 1u << 0,
@@ -92,7 +93,7 @@ enum {
     STURY_CAP_WALKS_ALONE  = 1u << 4
 };
 
-/* Document/format fact bitmask (exact layout of tape.Facts / bit_set[tape.Fact_Kind; u32]). */
+/* Document/format fact bitmask (stable ABI bits mapped explicitly from tape.Facts). */
 typedef uint32_t stury_facts_t;
 enum {
     STURY_FACT_COMMENT          = 1u << 0,
@@ -175,6 +176,9 @@ typedef bool (*stury_jsonpath_emit_fn)(
 
 /* Returns the NUL-terminated library version string (e.g. "0.3.0"). */
 const char *stury_version(void);
+
+/* Returns the C ABI version number (STURY_ABI_VERSION). */
+uint32_t    stury_abi_version(void);
 
 /* -------------------------------------------------------------------------
  * Arena lifecycle

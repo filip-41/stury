@@ -151,7 +151,7 @@ append_attribute :: proc(b: ^Buffer, node: tape.Node_Index, name: string, val: [
 
 // Closes container `open` up to `end_node` (defaults to `len(nodes)`), saturating its count and recording overflow in `counts`.
 @(require_results)
-close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape.Child_Count, open: tape.Node_Index, child_count: u32, end_node := tape.NO_NODE) -> runtime.Allocator_Error {
+close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape.Child_Count, open: tape.Node_Index, child_count: u32, end_node := tape.NO_NODE, preserve_flags := true) -> runtime.Allocator_Error {
 	if intrinsics.expect(child_count >= u32(tape.MAX_CHILDREN), false) {
 		if n, err := append(counts, tape.Child_Count{node = open, count = child_count}); err != nil {
 			return err
@@ -162,13 +162,23 @@ close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape
 	end := len(nodes) if end_node == tape.NO_NODE else int(end_node)
 	node := &nodes[open]
 	node.n = u32(end - int(open))
-	node.spelling = (node.spelling & (tape.CONTAINER_STYLE | tape.CONTAINER_PARTIAL)) | u16(min(child_count, u32(tape.MAX_CHILDREN)))
+	if preserve_flags {
+		node.spelling = (node.spelling & (tape.CONTAINER_STYLE | tape.CONTAINER_PARTIAL)) | u16(min(child_count, u32(tape.MAX_CHILDREN)))
+	} else {
+		node.spelling = u16(min(child_count, u32(tape.MAX_CHILDREN)))
+	}
 	return nil
 }
 
 // Sorts `counts` ascending by node index only when out of order.
-@(cold)
-sort_counts :: #force_no_inline proc(counts: []tape.Child_Count) {
+sort_counts :: #force_inline proc(counts: []tape.Child_Count) {
+	if intrinsics.expect(len(counts) > 1, false) {
+		sort_counts_slow(counts)
+	}
+}
+
+@(private = "file", cold)
+sort_counts_slow :: #force_no_inline proc(counts: []tape.Child_Count) {
 	for i in 1 ..< len(counts) {
 		if counts[i].node < counts[i - 1].node {
 			slice.sort_by(counts, proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })

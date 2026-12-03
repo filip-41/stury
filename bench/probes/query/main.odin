@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:unicode/utf8"
 import bench "bench:harness"
+import "stury:jq"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -484,7 +485,7 @@ case_time :: proc(d: ^Data) -> u64 {
 	return each(d, d.logs, proc(d: ^Data, x: query.Value) -> u64 {
 		ts := member(d, x, "ts")
 		defer query.release(&d.h, ts)
-		secs, s := query.rfc3339_seconds(&d.h, ts)
+		secs, s := jq.rfc3339_seconds(&d.h, ts)
 		check(s, "fromdateiso8601")
 		defer query.release(&d.h, secs)
 		return u64(query.trunc_i64(secs))
@@ -509,7 +510,7 @@ case_sha256 :: proc(d: ^Data) -> u64 {
 	return each(d, d.logs, proc(d: ^Data, x: query.Value) -> u64 {
 		id := member(d, x, "id")
 		defer query.release(&d.h, id)
-		hex, s := query.digest_hex(&d.h, query.text_of(id), .Sha256)
+		hex, s := jq.digest_hex(&d.h, query.text_of(id), .Sha256)
 		check(s, "@sha256")
 		n := u64(len(query.text_of(hex)))
 		query.release(&d.h, hex)
@@ -573,10 +574,10 @@ case_join :: proc(d: ^Data) -> u64 {
 
 // `[.[].duration_ms] | (add / length), median`.
 case_stats :: proc(d: ^Data) -> u64 {
-	mean, ms := query.mean(&d.h, d.durs)
+	mean, ms := jq.mean(&d.h, d.durs)
 	check(ms, "mean")
 	defer query.release(&d.h, mean)
-	median, ds := query.median(&d.h, d.durs)
+	median, ds := jq.median(&d.h, d.durs)
 	check(ds, "median")
 	defer query.release(&d.h, median)
 	return u64(query.as_f64(mean) + query.as_f64(median))

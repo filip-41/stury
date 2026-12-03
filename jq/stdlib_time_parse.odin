@@ -1,6 +1,7 @@
-package query
+package jq
 
 import "core:math"
+import "stury:lib/query"
 
 // strptime in the C locale as glibc reads it.
 
@@ -71,26 +72,26 @@ name :: proc(r: ^Reading, names: []string) -> (int, bool) {
 	return 0, false
 }
 
-parse_time :: proc(h: ^Heap, text, format: Value, zones: Zones) -> (res: Value, status: Status) {
-	if !is_text(text) || !is_text(format) {
-		return NULL, fail_time(h, .Types, .Strings, text, format)
+parse_time :: proc(h: ^query.Heap, text, format: query.Value, zones: Zones) -> (res: query.Value, status: query.Status) {
+	if !query.is_text(text) || !query.is_text(format) {
+		return query.NULL, fail_time(h, .Types, .Strings, text, format)
 	}
 	r := Reading{
-		zones = zones, text = time_c_str(text_of(text)),
+		zones = zones, text = time_c_str(query.text_of(text)),
 		civil = {year = 1900, wday = 8, yday = 367},
 		week_no = -1, century = -1, year2 = -1, pm = -1,
 	}
-	if !conversions(&r, time_c_str(text_of(format))) || (r.at < len(r.text) && !is_blank(r.text[r.at])) {
-		return NULL, fail_time(h, .Parse, .Mismatch, text, format)
+	if !conversions(&r, time_c_str(query.text_of(format))) || (r.at < len(r.text) && !is_blank(r.text[r.at])) {
+		return query.NULL, fail_time(h, .Parse, .Mismatch, text, format)
 	}
 	finish(&r)
 	out := civil_value(h, r.civil, 0) or_return
 	defer if status != .Ok {
-		release(h, out)
+		query.release(h, out)
 	}
 	if rest := r.text[r.at:]; rest != "" {
-		t := text_value(h, rest) or_return
-		append_owned(h, &out, t) or_return
+		t := query.text_value(h, rest) or_return
+		query.append_owned(h, &out, t) or_return
 	}
 	return out, .Ok
 }

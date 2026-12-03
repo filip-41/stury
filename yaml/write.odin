@@ -1,5 +1,6 @@
 package yaml
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "core:math"
@@ -88,7 +89,7 @@ Layout :: struct {
 	out:       ^write.Out,
 	opts:      Write_Options,
 	dialect:   tape.Yaml_Dialect,
-	pretty, own, whole, commented, styled, tagged, sort: bool,
+	pretty, own, whole, commented, styled, tagged, sort, foreign_key_facts: bool,
 	step:      int,
 	skipped:   tape.Facts,
 	members:   [dynamic]Member,
@@ -127,6 +128,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	l.commented = len(doc.facts) > 0
 	l.styled = .Style in doc.present
 	l.tagged = doc.present & {.Tag, .Tag_Number, .Anchor, .Alias, .Directive} != {} || .Dates in doc.flags
+	l.foreign_key_facts = !l.own && l.commented
 
 	put_root(&l, opts.node)
 	l.w.fact = len(l.w.facts)
@@ -613,7 +615,7 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	}
 	put_props(l, &space, pr) or_return
 	if space { write.put_byte(l.out, ' ') }
-	if pr.epoch_ts_len > 0 {
+	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "") or_return {
 		return true
@@ -643,6 +645,13 @@ put_block_open :: proc(l: ^Layout, node: tape.Node_Index, pr: Properties, ctx: C
 	return open_container(l, node, false, ind, compact, false)
 }
 
+@(private = "file", cold)
+skip_foreign_key_facts :: #force_no_inline proc(l: ^Layout, key: tape.Node_Index) {
+	for f in tape.facts_of(l.w.doc, key) {
+		if f.kind != .Style { l.skipped += {f.kind} }
+	}
+}
+
 @(private)
 put_block_next :: proc(l: ^Layout) -> bool {
 	o := open_top(l)
@@ -652,9 +661,7 @@ put_block_next :: proc(l: ^Layout) -> bool {
 		if !more { return put_block_close(l) }
 		if !(o.first && o.compact) { put_comments(l, m.value, .Comment, ind); put_run(l.out, ind, ' ') }
 		o.first = false
-		if !l.own && l.commented {
-			for f in tape.facts_of(l.w.doc, m.key) { if f.kind != .Style { l.skipped += {f.kind} } }
-		}
+		if intrinsics.expect(l.foreign_key_facts, false) { skip_foreign_key_facts(l, m.key) }
 		if put_key(l, m.key, false) or_return { write.put_byte(l.out, '\n'); put_run(l.out, ind, ' ') }
 		write.put_byte(l.out, ':')
 		return put_node_start(l, m.value, .Key, ind + l.step)
@@ -724,9 +731,7 @@ put_flow_next :: proc(l: ^Layout) -> bool {
 		if !o.first { put_str(l.out, ", ") }
 		o.first = false
 		put_flow_comments(l, m.value, .Comment)
-		if !l.own && l.commented {
-			for f in tape.facts_of(l.w.doc, m.key) { if f.kind != .Style { l.skipped += {f.kind} } }
-		}
+		if intrinsics.expect(l.foreign_key_facts, false) { skip_foreign_key_facts(l, m.key) }
 		explicit := put_key(l, m.key, true) or_return
 		put_str(l.out, " : " if explicit else ": ")
 		return put_flow_start(l, m.value)
@@ -767,7 +772,7 @@ put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	if space { write.put_byte(l.out, ' ') }
 	k := l.w.nodes[node].kind
 	if k == .Object || k == .Array { return put_flow_open(l, node, false) }
-	if pr.epoch_ts_len > 0 {
+	if intrinsics.expect(l.tagged && pr.epoch_ts_len > 0, false) {
 		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else {
 		put_leaf(l, node, k, true, false, 0, pr.tag != "") or_return

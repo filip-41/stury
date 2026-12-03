@@ -73,14 +73,7 @@ Direct_Output :: enum u8 {
 }
 
 // Direct numeric comparison predicate for `.Conditional_Whole` over tabular text cells (`select(.col | tonumber <op> <num>)`).
-Numeric_Pred :: struct {
-	active:     bool,
-	field:      string,
-	op:         query.Compare_Op,
-	rhs_i64:    i64,
-	rhs_f64:    f64,
-	rhs_is_int: bool,
-}
+Numeric_Pred :: query.Numeric_Pred
 
 File_Input :: struct {
 	path:    string,
@@ -148,6 +141,9 @@ execute :: proc(
 ) -> Exec_Result {
 	eff := opts
 	eff.allocator = opts.allocator if opts.allocator.procedure != nil else context.allocator
+	if decision.kind != .Conditional_Whole && plan != nil && plan.hints.conditional.active {
+		eff.fast_json = .None
+	}
 	switch decision.kind {
 	case .Whole:             return exec_whole(decision, src, &eff)
 	case .Scan:              return exec_scan(plan, decision, src, &eff)

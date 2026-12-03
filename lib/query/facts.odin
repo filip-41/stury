@@ -363,12 +363,20 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 	}
 	if err_msg == "" {
 		if v.kind == .Overlay {
-			return overlay_write_fact(v.p, h, v, kind, attr, is_attr, nv, overlay_depth)
+			return overlay_write_fact(h, v, kind, attr, is_attr, nv, overlay_depth)
 		}
 		if h.write_fact != nil {
 			return h.write_fact(h.write_fact_data, h, v, kind, attr, is_attr, nv)
 		}
-		err_msg = "fact writes require an overlay"
+		if d, at, from_doc := value_doc_origin(v, true); from_doc && d != nil {
+			ov_v, ov_s := overlay_from_doc_origin(h, d, at, v)
+			if ov_s != .Ok {
+				release(h, nv)
+				return NULL, ov_s
+			}
+			return overlay_write_fact(h, ov_v, kind, attr, is_attr, nv, 0)
+		}
+		err_msg = "cannot write fact on a value with no overlay node"
 	}
 	release(h, v)
 	release(h, nv)

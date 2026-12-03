@@ -63,7 +63,7 @@ Error :: struct {
 	kind:   Error_Kind,
 	op:     Op,
 	budget: tape.Budget_Kind,
+	sub:    u8, // frontend-specific fault sub-code (e.g. jq `Time_Fault` when `op == .Time`)
 	a, b:   Value, // held
 	detail: string, // borrowed, rodata or the run's
-	time:   Time_Fault, // which time error `op` `.Time` is
 }

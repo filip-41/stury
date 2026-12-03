@@ -30,15 +30,15 @@ v_digest :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	}
 	switch b.name {
 	case "sha1":
-		return query.digest_hex(m.h, s, .Sha1)
+		return digest_hex(m.h, s, .Sha1)
 	case "sha256":
-		return query.digest_hex(m.h, s, .Sha256)
+		return digest_hex(m.h, s, .Sha256)
 	case "sha512":
-		return query.digest_hex(m.h, s, .Sha512)
+		return digest_hex(m.h, s, .Sha512)
 	case "md5":
-		return query.digest_hex(m.h, s, .Md5)
+		return digest_hex(m.h, s, .Md5)
 	}
-	return query.int_value(i64(query.crc32(s))), .Ok
+	return query.int_value(i64(crc32(s))), .Ok
 }
 
 // hmac_sha256(key) and hmac_sha512(key).
@@ -50,7 +50,7 @@ v_hmac :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	if !query.is_text(args[0]) {
 		return query.NULL, raise_joined(m, b.name, " key must be a string")
 	}
-	return query.hmac_hex(m.h, query.text_of(x), query.text_of(args[0]), .Sha256 if b.name == "hmac_sha256" else .Sha512)
+	return hmac_hex(m.h, query.text_of(x), query.text_of(args[0]), .Sha256 if b.name == "hmac_sha256" else .Sha512)
 }
 
 // hex_encode, hex_decode, base64url_encode and base64url_decode.
@@ -95,9 +95,9 @@ v_uuid :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	bytes: [16]u8
 	hooks.random(hooks.data, bytes[:])
 	if v7 {
-		return query.uuid_text(m.h, bytes, i64(hooks.now(hooks.data) * 1000))
+		return uuid_text(m.h, bytes, i64(hooks.now(hooks.data) * 1000))
 	}
-	return query.uuid_text(m.h, bytes)
+	return uuid_text(m.h, bytes)
 }
 
 // parse_url, parse_query_string and parse_logfmt.
@@ -114,11 +114,11 @@ v_parse_text :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 	}
 	switch b.name {
 	case "parse_url":
-		return query.parse_url(m.h, x)
+		return parse_url(m.h, x)
 	case "parse_query_string":
-		return query.parse_query_string(m.h, x)
+		return parse_query_string(m.h, x)
 	}
-	return query.parse_logfmt(m.h, x)
+	return parse_logfmt(m.h, x)
 }
 
 // numfmt(spec).
@@ -127,25 +127,25 @@ v_numfmt :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	if query.type_of(x) != .Number {
 		return query.NULL, raise_typed(m, x, " number required")
 	}
-	return query.number_format(m.h, x, args[0])
+	return number_format(m.h, x, args[0])
 }
 
 // ip_valid, ip_class, ip_canonical and ip_in_cidr(cidr).
 @(private)
 v_address :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	if b.name == "ip_valid" {
-		return query.bool_value(query.ip_valid(x)), .Ok
+		return query.bool_value(ip_valid(x)), .Ok
 	}
 	if !query.is_text(x) {
 		return query.NULL, raise_typed(m, x, " cannot be read as an IP address, only a string")
 	}
 	switch b.name {
 	case "ip_class":
-		return query.ip_class(m.h, x)
+		return ip_class(m.h, x)
 	case "ip_canonical":
-		return query.ip_canonical(m.h, x)
+		return ip_canonical(m.h, x)
 	}
-	in_network := query.ip_in_cidr(m.h, x, args[0]) or_return
+	in_network := ip_in_cidr(m.h, x, args[0]) or_return
 	return query.bool_value(in_network), .Ok
 }
 
@@ -153,9 +153,9 @@ v_address :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 @(private)
 v_pointer :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	if b.name == "_pointer_tokens" {
-		return query.pointer_tokens(m.h, args[0])
+		return pointer_tokens(m.h, args[0])
 	}
-	if i, ok := query.pointer_index(query.text_of(x)); ok {
+	if i, ok := pointer_index(query.text_of(x)); ok {
 		return query.int_value(i), .Ok
 	}
 	return query.NULL, .Ok

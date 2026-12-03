@@ -100,6 +100,9 @@ BLOCK_SYNTHETIC :: u8(16) // `Doc_Block` parsed from a synthetic string (e.g. `f
 @(private)
 BLOCK_GROUPS_NAMES :: u8(32) // `Doc_Block`'s format reads a repeated name as one member holding an array
 
+@(private)
+BLOCK_CAN_DETACH :: u8(64) // `Doc_Block` has no partial/facts/ext/style/date metadata; scalars may detach inline
+
 // The header of every block a value holds.
 Block :: struct {
 	rc:        u32,
@@ -640,10 +643,6 @@ free_one :: proc(h: ^Heap, kind: Kind, b: ^Block) {
 		free_block(h, b, size_of(Doc_Block))
 	case .Overlay:
 		ob := (^Overlay_Block)(b)
-		if h.write_fact_data == b {
-			h.write_fact = nil
-			h.write_fact_data = nil
-		}
 		if ob.owned && ob.ov != nil {
 			edit.destroy(ob.ov)
 			free(ob.ov, heap_allocator(h))
@@ -695,6 +694,9 @@ init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Documen
 	if doc.format != nil && doc.format.dups == .Group {
 		d.flags |= BLOCK_GROUPS_NAMES
 	}
+	if doc.partial == nil && doc.present == {} && doc.ext == nil && (doc.flags & {.Styles, .Dates}) == {} {
+		d.flags |= BLOCK_CAN_DETACH
+	}
 }
 
 // The bytes of the heap's blocks in use: what it took from its allocator, but its free lists.
@@ -715,7 +717,7 @@ fail :: proc(h: ^Heap, kind: Error_Kind, op: Op, a := ABSENT, b := ABSENT, detai
 	return .Error
 }
 
-@(private, cold)
+@(cold)
 fail_memory :: proc(h: ^Heap) -> Status {
 	clear_error(h)
 	h.err = {kind = .Memory}

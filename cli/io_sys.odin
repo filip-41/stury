@@ -10,8 +10,8 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
+import "stury:jq"
 import "stury:lib/core/tape"
-import "stury:lib/query"
 
 EXIT_OK :: 0
 EXIT_FALSY :: 1
@@ -691,7 +691,7 @@ when ODIN_OS == .Windows {
 	}
 }
 
-local_zone_at :: proc(data: rawptr, secs: i64) -> (query.Zone, bool) {
+local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 	zc := (^Zone_Cache)(data)
 	if zc == nil { return {offset = 0, name = "UTC"}, true }
 	sync.mutex_guard(&zc.lock)

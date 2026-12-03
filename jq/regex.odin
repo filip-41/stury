@@ -1,5 +1,6 @@
 package jq
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:unicode/utf8"
 import "stury:lib/query"
@@ -40,39 +41,41 @@ regex_flags :: proc(m: ^Machine, flags: query.Value) -> (opts: query.Regex_Flags
 
 // Runs `query.regex_search` bounded by the machine's remaining step budget, deducting spent steps.
 @(private = "file")
-jq_regex_search :: proc(m: ^Machine, re: ^query.Regex, s: string, start: int, found: []int) -> (hit: bool, status: query.Status) {
-	bounded := m.budget > 0
-	steps := u64(0)
-	if bounded {
-		rem := max(m.steps, 0) + max(m.steps_rem, 0)
-		if rem <= 0 {
-			return false, fail_budget(m)
-		}
-		steps = u64(rem)
+jq_regex_search :: #force_inline proc(m: ^Machine, re: ^query.Regex, s: string, start: int, found: []int) -> (hit: bool, status: query.Status) {
+	if intrinsics.expect(m.budget == 0, true) {
+		return query.regex_search(m.h, &m.regexes, re, s, start, found)
 	}
+	return jq_regex_search_bounded(m, re, s, start, found)
+}
+
+@(private = "file", cold)
+jq_regex_search_bounded :: #force_no_inline proc(m: ^Machine, re: ^query.Regex, s: string, start: int, found: []int) -> (hit: bool, status: query.Status) {
+	rem := max(m.steps, 0) + max(m.steps_rem, 0)
+	if rem <= 0 {
+		return false, fail_budget(m)
+	}
+	steps := u64(rem)
 	hit, status = query.regex_search(m.h, &m.regexes, re, s, start, found, steps)
-	if bounded {
-		spent := m.regexes.scratch.spent
-		cur := u64(max(m.steps, 0))
-		if spent >= cur {
-			rem_spent := spent - cur
-			m.steps = 0
-			rem_left := u64(max(m.steps_rem, 0))
-			m.steps_rem = 0 if rem_spent >= rem_left else int(rem_left - rem_spent)
-		} else {
-			m.steps -= int(spent)
+	spent := m.regexes.scratch.spent
+	cur := u64(max(m.steps, 0))
+	if spent >= cur {
+		rem_spent := spent - cur
+		m.steps = 0
+		rem_left := u64(max(m.steps_rem, 0))
+		m.steps_rem = 0 if rem_spent >= rem_left else int(rem_left - rem_spent)
+	} else {
+		m.steps -= int(spent)
+	}
+	if status != .Ok && m.h.err.kind == .Budget {
+		if spent < steps {
+			// Oniguruma's per-start retry limit fired while the caller's step budget still has room;
+			// surface it as a catchable regex failure rather than an uncatchable budget abort.
+			query.clear_error(m.h)
+			return false, query.fail(m.h, .Pattern, .Match, detail = "retry-limit-in-match over")
 		}
-		if status != .Ok && m.h.err.kind == .Budget {
-			if spent < steps {
-				// Oniguruma's per-start retry limit fired while the caller's step budget still has room;
-				// surface it as a catchable regex failure rather than an uncatchable budget abort.
-				query.clear_error(m.h)
-				return false, query.fail(m.h, .Pattern, .Match, detail = "retry-limit-in-match over")
-			}
-			query.release(m.h, m.halt.value)
-			m.halt = {}
-			m.over = true
-		}
+		query.release(m.h, m.halt.value)
+		m.halt = {}
+		m.over = true
 	}
 	return hit, status
 }

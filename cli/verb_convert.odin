@@ -574,7 +574,7 @@ edit_run_doc :: proc(
 		return parts, false, false, EXIT_RUNTIME
 	}
 	_ = query.retain(inp)
-	defer { query.release(&ev.h, inp); ev.h.write_fact, ev.h.write_fact_data = nil, nil }
+	defer query.release(&ev.h, inp)
 
 	outs := make([dynamic]query.Value, alloc)
 	defer {
@@ -702,7 +702,7 @@ edit_run_jq_on_value :: proc(
 	alloc: runtime.Allocator,
 ) -> (halted: bool, code: int) {
 	jrun: jq.Run
-	jq.run_init(&jrun, sh.main_prog, h, globs, hooks, steps = int(o.budget.steps))
+	jq.run_init(&jrun, sh.main_prog, h, globs, hooks, steps = int(o.budget.steps), keep_origins = true)
 	defer jq.run_destroy(&jrun)
 
 	Outs :: struct { vals: ^[dynamic]query.Value, oom: bool }
@@ -872,12 +872,11 @@ edit_tabular_file :: proc(
 		tape.destroy_document(&doc)
 		return nil, false, EXIT_RUNTIME
 	}
-	defer { query.release(h, inp); h.write_fact, h.write_fact_data = nil, nil }
+	defer query.release(h, inp)
 	// Evaluate over the immutable base `.Node` view sharing `ov.base` so row reorders
 	// (e.g. `sort_by(.b)`) never alias live overlay handles during `reconcile_overlay`,
 	// while unchanged rows/cells keep provenance (`&d.doc == ov.base`) and fact writes still work.
-	ob := (^query.Overlay_Block)(inp.p)
-	doc_inp := query.retain(query.Value{p = ob.doc_block, n = u32(tape.ROOT), kind = .Node, held = true})
+	doc_inp, _ := query.overlay_base_root(inp)
 	defer query.release(h, doc_inp)
 
 	result_val := query.ABSENT
@@ -1507,9 +1506,8 @@ run_edit_patch :: proc(
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return EXIT_RUNTIME
 			}
-			defer { query.release(&h, inp); h.write_fact, h.write_fact_data = nil, nil }
-			ob := (^query.Overlay_Block)(inp.p)
-			doc_inp := query.retain(query.Value{p = ob.doc_block, n = u32(tape.ROOT), kind = .Node, held = true})
+			defer query.release(&h, inp)
+			doc_inp, _ := query.overlay_base_root(inp)
 			defer query.release(&h, doc_inp)
 
 			patched: query.Value

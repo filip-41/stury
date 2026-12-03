@@ -1,8 +1,6 @@
 package jq
 
 import "core:math"
-import "core:slice"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // jq's path steps over the engine's containers: `.name`, `.[k]`, `.[a:b]` and `.[]`, and the paths a path expression
@@ -159,44 +157,6 @@ paths_have_fact :: proc(h: ^query.Heap, dels: query.Value) -> bool {
 	return false
 }
 
-// Wraps a non-overlay value (takes ownership) in a synthetic Overlay so fact writes work on newly constructed values.
-@(private = "file", require_results)
-wrap_in_overlay :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
-	alloc := h.allocator
-	nodes, nerr := make([]tape.Node, 1, alloc)
-	if nerr != nil {
-		query.release(h, v)
-		return query.NULL, query.fail(h, .Memory, .None)
-	}
-	src, serr := slice.clone(transmute([]u8)string("null"), alloc)
-	if serr != nil {
-		delete(nodes, alloc)
-		query.release(h, v)
-		return query.NULL, query.fail(h, .Memory, .None)
-	}
-	nodes[0] = tape.Node{kind = .Null, role = .Value, lo = 0, n = 4}
-	doc := tape.Document{
-		src        = src,
-		nodes      = nodes,
-		flags      = {.Owns_Src},
-		root_close = 4,
-		allocator  = alloc,
-	}
-	ov_val, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
-	if st != .Ok {
-		tape.destroy_document(&doc)
-		query.release(h, v)
-		return query.NULL, st
-	}
-	if rerr := query.reconcile_overlay(h, ov, v); rerr != nil {
-		query.release(h, ov_val)
-		query.release(h, v)
-		return query.NULL, query.fail_fact_msg(h, "cannot create overlay for fact write")
-	}
-	query.release(h, v)
-	return ov_val, .Ok
-}
-
 @(private)
 needs_overlay_wrap :: #force_inline proc "contextless" (h: ^query.Heap, state: query.Value) -> bool {
 	return state.kind != .Overlay && (h.write_fact == nil || state.kind != .Node)
@@ -205,7 +165,7 @@ needs_overlay_wrap :: #force_inline proc "contextless" (h: ^query.Heap, state: q
 @(private, require_results)
 jq_set_one :: proc(h: ^query.Heap, state, key, val: query.Value) -> (query.Value, query.Status) {
 	if needs_overlay_wrap(h, state) && is_fact_step_key(h, key) {
-		ov, s := wrap_in_overlay(h, state)
+		ov, s := query.overlay_wrap_value(h, state)
 		if s != .Ok {
 			query.release(h, val)
 			return query.NULL, s
@@ -222,7 +182,7 @@ jq_set_one :: proc(h: ^query.Heap, state, key, val: query.Value) -> (query.Value
 @(private, require_results)
 jq_set_one_key_owned :: proc(h: ^query.Heap, state, key, val: query.Value) -> (query.Value, query.Status) {
 	if is_fact_step_key(h, key) && needs_overlay_wrap(h, state) {
-		ov, s := wrap_in_overlay(h, state)
+		ov, s := query.overlay_wrap_value(h, state)
 		if s != .Ok {
 			query.release(h, key)
 			query.release(h, val)
@@ -364,7 +324,7 @@ normalize_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (res: q
 jq_set_path :: proc(h: ^query.Heap, state, path, val: query.Value) -> (query.Value, query.Status) {
 	cur := state
 	if needs_overlay_wrap(h, cur) && path_ends_in_fact(h, path) {
-		ov, s := wrap_in_overlay(h, cur)
+		ov, s := query.overlay_wrap_value(h, cur)
 		if s != .Ok {
 			query.release(h, val)
 			return query.NULL, s
@@ -388,7 +348,7 @@ jq_set_path :: proc(h: ^query.Heap, state, path, val: query.Value) -> (query.Val
 jq_del_one :: proc(h: ^query.Heap, state, key: query.Value) -> (query.Value, query.Status) {
 	cur := state
 	if needs_overlay_wrap(h, cur) && is_fact_step_key(h, key) {
-		ov, s := wrap_in_overlay(h, cur)
+		ov, s := query.overlay_wrap_value(h, cur)
 		if s != .Ok {
 			return query.NULL, s
 		}
@@ -405,7 +365,7 @@ jq_del_one :: proc(h: ^query.Heap, state, key: query.Value) -> (query.Value, que
 jq_del_paths :: proc(h: ^query.Heap, state, dels: query.Value) -> (query.Value, query.Status) {
 	cur := state
 	if needs_overlay_wrap(h, cur) && paths_have_fact(h, dels) {
-		ov, s := wrap_in_overlay(h, cur)
+		ov, s := query.overlay_wrap_value(h, cur)
 		if s != .Ok {
 			return query.NULL, s
 		}

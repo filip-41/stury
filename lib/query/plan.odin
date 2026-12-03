@@ -105,10 +105,21 @@ Simple_Compare :: struct {
 	literal: Value, // borrowed constant from the program
 }
 
+// Direct numeric comparison predicate over tabular text cells (`select(.col | tonumber <op> <num>)`).
+Numeric_Pred :: struct {
+	active:     bool,
+	field:      string, // borrowed from the program AST
+	op:         Compare_Op,
+	rhs_i64:    i64,
+	rhs_f64:    f64,
+	rhs_is_int: bool,
+}
+
 Conditional_Whole :: struct {
 	active:      bool,
 	pred_demand: Source_Demand,
 	cmp:         Simple_Compare,
+	num_pred:    Numeric_Pred,
 }
 
 Hints :: struct {

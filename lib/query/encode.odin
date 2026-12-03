@@ -100,7 +100,7 @@ has_bad_digit :: proc(s: string, base: Base) -> bool {
 }
 
 // A string of `bytes`, each ill-formed UTF-8 sequence one U+FFFD, as `utf8_sequence` reads them.
-@(private, require_results)
+@(require_results)
 text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 	if kernel.utf8_valid(bytes) {
 		return text_value(h, string(bytes))
@@ -188,36 +188,4 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 		}
 	}
 	return v, .Ok
-}
-
-// `s` with each `%XX` as its byte, `plus` reading `+` as a space, or false for a `%` not before two hex digits.
-@(require_results)
-percent_decode :: proc(h: ^Heap, s: string, plus: bool) -> (res: Value, ok: bool, status: Status) {
-	// The text never outgrows `s`, so the appends below never grow the array.
-	out, err := make([dynamic]u8, 0, len(s), h.allocator)
-	if err != nil {
-		return NULL, false, fail_memory(h)
-	}
-	defer delete(out)
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		switch {
-		case c == '%':
-			if i + 2 >= len(s) {
-				return NULL, false, .Ok
-			}
-			hi, lo := spell.HEX_NIBBLE[s[i + 1]], spell.HEX_NIBBLE[s[i + 2]]
-			if hi | lo > 15 {
-				return NULL, false, .Ok
-			}
-			append(&out, hi << 4 | lo)
-			i += 2
-		case c == '+' && plus:
-			append(&out, ' ')
-		case:
-			append(&out, c)
-		}
-	}
-	v := text_lossy(h, out[:]) or_return
-	return v, true, .Ok
 }

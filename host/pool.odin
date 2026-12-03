@@ -15,25 +15,30 @@ CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
 //
 //	- Helpers spin briefly after a call, when the calls come close together, then sleep.
 //	- The caller owns the pool. The first call starts the threads, so a pool that runs no call starts none, and
-//	  `pool_destroy` joins them. The pool must not move between `pool_init` and `pool_destroy`, and runs one call at a
-//	  time.
+//	  `pool_destroy` joins them. The pool must not move between `pool_init` and `pool_destroy`; if another call
+//	  arrives while one is already active (nested or concurrent), it falls back cleanly to running serially on the
+//	  calling thread without touching pool state.
 Pool :: struct {
 	runner:       tape.Runner,
 	helpers:      []Helper,
+	live:         []^Helper,
+	live_count:   int,
 	// The current call, and how many helpers it was handed to.
 	task:         proc(arg: rawptr),
 	arg:          rawptr,
 	handed:       int,
-	// How many helpers each recent task gets, and when the current call started.
-	widths:       [4]Width,
+	// How many helpers each recent task gets (16-slot move-to-front LRU), and when the current call started.
+	widths:       [16]Width,
 	current:      ^Width,
 	began:        time.Tick,
 	// When the last call finished, and flags: whether the first non-empty call started helpers, whether this call is
 	// the initial lazy-spawn call (skipped by `adapt_width`), whether idle helpers spin before they sleep (true on the
-	// first call and when a call starts within `SPIN` of the previous end), and single-flight active guard.
+	// first call and when a call starts within `SPIN` of the previous end), whether dead helper slots have been
+	// compacted out after lazy spawn settled, and single-flight active guard.
 	ended:        time.Tick,
 	spawned:      bool,
 	spawning:     bool,
+	compacted:    bool,
 	spin:         bool,
 	active:       bool,
 	// Handed helpers that have not returned or been taken back, isolated on its own cache line from read-mostly fields.
@@ -43,6 +48,29 @@ Pool :: struct {
 	_pad_settled: [CACHE_LINE]u8,
 	settled:      int,
 }
+
+when ODIN_TEST {
+	@(private = "file")
+	test_spawn_mu: sync.Mutex
+	@(private = "file")
+	test_spawn_pool: ^Pool
+	@(private = "file")
+	test_spawn_fn: proc(procedure: thread.Thread_Proc) -> ^thread.Thread
+
+	// Installs an optional per-pool thread-creation hook in tests to exercise partial `thread.create` failures.
+	set_spawn_thread_for_test :: proc(pool: ^Pool, fn: proc(procedure: thread.Thread_Proc) -> ^thread.Thread) {
+		sync.mutex_guard(&test_spawn_mu)
+		test_spawn_pool = pool
+		test_spawn_fn = fn
+	}
+}
+
+// Per-thread ownership bitstack for nested/concurrent `start`..`finish` pairs on a busy pool: a call that loses the
+// `pool.active` CAS records a 0 bit so its matching `finish` returns without touching `pool`.
+@(private = "file", thread_local)
+tl_owned_bits: u64
+@(private = "file", thread_local)
+tl_depth: int
 
 // A helper that has taken a task can lose its core to another process, and the caller then waits for it. On a loaded
 // host that wait can exceed what the extra helpers save. Each task's width shrinks by a quarter when the wait is over
@@ -100,9 +128,18 @@ pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
 		return .Out_Of_Memory
 	}
 	pool.helpers = make([]Helper, n, runtime.heap_allocator()) or_return
-	pool.runner.threads = len(pool.helpers)
+	live, live_err := make([]^Helper, n, runtime.heap_allocator())
+	if live_err != nil {
+		delete(pool.helpers, runtime.heap_allocator())
+		pool.helpers = nil
+		return live_err
+	}
+	pool.live = live
+	pool.live_count = n
+	pool.runner.threads = n
 	for &h, i in pool.helpers {
 		h = {pool = pool, index = i}
+		pool.live[i] = &h
 	}
 	return nil
 }
@@ -124,7 +161,14 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 	// The pool allocates from the heap, never from the caller's arena.
 	context.allocator = runtime.heap_allocator()
 	for &h in pool.helpers[min(2 * index + 2, len(pool.helpers)):min(2 * index + 4, len(pool.helpers))] {
-		h.thread = thread.create(helper_main)
+		when ODIN_TEST {
+			sync.mutex_lock(&test_spawn_mu)
+			fn := test_spawn_fn if test_spawn_pool == pool else nil
+			sync.mutex_unlock(&test_spawn_mu)
+			h.thread = fn(helper_main) if fn != nil else thread.create(helper_main)
+		} else {
+			h.thread = thread.create(helper_main)
+		}
 		if h.thread != nil {
 			h.thread.data = &h
 			thread.start(h.thread)
@@ -135,13 +179,39 @@ spawn_children :: proc(pool: ^Pool, index: int) {
 	}
 }
 
+// Once every lazy spawn attempt has settled, compacts `pool.live` to the actually spawned helpers and shrinks
+// `pool.runner.threads` and cached widths so refused slots are never handed work again.
+@(private = "file")
+compact_live_helpers :: proc(pool: ^Pool) {
+	if !pool.spawned || pool.compacted || sync.atomic_load(&pool.settled) < len(pool.helpers) {
+		return
+	}
+	alive := 0
+	for &h in pool.helpers {
+		if h.thread != nil {
+			pool.live[alive] = &h
+			alive += 1
+		}
+	}
+	if alive < pool.live_count {
+		pool.live_count = alive
+		pool.runner.threads = alive
+		for &w in pool.widths {
+			if w.task != nil && w.width > alive {
+				w.width = alive
+			}
+		}
+	}
+	pool.compacted = true
+}
+
 // Stops the helper threads and frees what `pool_init` allocated. Call it once, after the last call has returned. The
 // pool is not usable afterwards.
 pool_destroy :: proc(pool: ^Pool) {
 	if pool == nil {
 		return
 	}
-	assert(!sync.atomic_load(&pool.active), "host.Pool destroyed while a call is active")
+	assert(!intrinsics.atomic_load_explicit(&pool.active, .Acquire), "host.Pool destroyed while a call is active")
 	// Until every start has been tried, a helper's `thread` does not show whether it runs.
 	for pool.spawned && sync.atomic_load(&pool.settled) < len(pool.helpers) {
 		thread.yield()
@@ -159,16 +229,32 @@ pool_destroy :: proc(pool: ^Pool) {
 			thread.destroy(h.thread)
 		}
 	}
+	delete(pool.live, runtime.heap_allocator())
 	delete(pool.helpers, runtime.heap_allocator())
 	pool^ = {}
 }
 
 // Hands the task to the first `n` helpers, none for a negative `n` or a nil task, waking only helpers that have
-// transitioned to `SLEEPING` (skipping futex syscalls when helpers are still spinning).
+// transitioned to `SLEEPING` (skipping futex syscalls when helpers are still spinning). If another call is already
+// active on `pool` (nested or concurrent), falls back serially on the calling thread without touching `pool`.
 @(private = "file")
 start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	pool := (^Pool)(data)
-	assert(!sync.atomic_exchange(&pool.active, true), "host.Pool runs one call at a time")
+	owned := false
+	if tl_depth >= 0 && tl_depth < 64 {
+		_, owned = intrinsics.atomic_compare_exchange_strong_explicit(&pool.active, false, true, .Acquire, .Relaxed)
+		bit := u64(1) << uint(tl_depth)
+		if owned {
+			tl_owned_bits |= bit
+		} else {
+			tl_owned_bits &~= bit
+		}
+	}
+	tl_depth += 1
+	if !owned {
+		return
+	}
+	compact_live_helpers(pool)
 	pool.began = time.tick_now()
 	sync.atomic_store(&pool.spin, pool.ended == {} || time.tick_diff(pool.ended, pool.began) < SPIN)
 	pool.task, pool.arg = task, arg
@@ -183,13 +269,13 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	pool.spawning = !pool.spawned && pool.handed > 0
 	sync.atomic_store(&pool.pending, pool.handed)
 	if pool.spawning {
-		for &h in pool.helpers[:pool.handed] {
+		for h in pool.live[:pool.handed] {
 			sync.atomic_store(&h.ready, HANDED)
 		}
 		pool.spawned = true
 		spawn_children(pool, -1)
 	} else {
-		for &h in pool.helpers[:pool.handed] {
+		for h in pool.live[:pool.handed] {
 			if sync.atomic_exchange(&h.ready, HANDED) == SLEEPING {
 				sync.futex_signal(&h.ready)
 			}
@@ -202,9 +288,20 @@ start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
 @(private = "file")
 finish :: proc(data: rawptr) {
 	FINISH_SPINS :: 1024
+	assert(tl_depth > 0, "host.Pool finish without start")
+	tl_depth -= 1
+	owned := false
+	if tl_depth < 64 {
+		bit := u64(1) << uint(tl_depth)
+		owned = (tl_owned_bits & bit) != 0
+		tl_owned_bits &~= bit
+	}
+	if !owned {
+		return
+	}
 	pool := (^Pool)(data)
 	if sync.atomic_load(&pool.pending) > 0 {
-		for &h in pool.helpers[:pool.handed] {
+		for h in pool.live[:pool.handed] {
 			if sync.atomic_load(&h.ready) == HANDED {
 				if _, took := sync.atomic_compare_exchange_strong(&h.ready, HANDED, IDLE); took {
 					sync.atomic_sub(&pool.pending, 1)
@@ -221,12 +318,13 @@ finish :: proc(data: rawptr) {
 		}
 	}
 	now := time.tick_now()
+	compact_live_helpers(pool)
 	if pool.current != nil && !pool.spawning {
 		adapt_width(pool, time.tick_diff(pool.began, now), time.tick_diff(waited, now))
 	}
 	pool.spawning = false
 	pool.ended = now
-	assert(sync.atomic_exchange(&pool.active, false), "host.Pool finish without start")
+	intrinsics.atomic_store_explicit(&pool.active, false, .Release)
 }
 
 // Shrinks the current task's width when the call spent too long in `wait` of its `span`, and grows it after `CALM`
@@ -246,7 +344,7 @@ adapt_width :: proc(pool: ^Pool, span, wait: time.Duration) {
 	if wait * WAIT_HIGH > span && w^ > 0 {
 		w^ -= max(w^ / SHRINK, 1)
 		pool.current.calm = 0
-	} else if w^ < len(pool.helpers) && wait * WAIT_LOW < span {
+	} else if w^ < pool.live_count && wait * WAIT_LOW < span {
 		pool.current.calm += 1
 		if pool.current.calm >= CALM {
 			w^ += 1
@@ -255,16 +353,22 @@ adapt_width :: proc(pool: ^Pool, span, wait: time.Duration) {
 	}
 }
 
-// The width record of `task`, or a new one, all helpers wide, in place of the oldest of the four.
+// The width record of `task` (promoted to the front on hit), or a new one, all live helpers wide, in place of the
+// least recently used slot.
 @(private = "file")
 width_of :: proc(pool: ^Pool, task: proc(arg: rawptr)) -> ^Width {
-	for &w in pool.widths {
-		if w.task == task {
-			return &w
+	for i in 0 ..< len(pool.widths) {
+		if pool.widths[i].task == task {
+			if i > 0 {
+				hit := pool.widths[i]
+				copy(pool.widths[1:i + 1], pool.widths[:i])
+				pool.widths[0] = hit
+			}
+			return &pool.widths[0]
 		}
 	}
 	copy(pool.widths[1:], pool.widths[:len(pool.widths) - 1])
-	pool.widths[0] = {task = task, width = len(pool.helpers)}
+	pool.widths[0] = {task = task, width = pool.live_count}
 	return &pool.widths[0]
 }
 
@@ -284,6 +388,7 @@ helper_main :: proc(t: ^thread.Thread) {
 			return
 		}
 		pool.task(pool.arg)
+		free_all(context.temp_allocator)
 		// Set to idle before the helper counts as done, so the next `start` cannot hand it a task that this store
 		// overwrites.
 		sync.atomic_store(&h.ready, IDLE)

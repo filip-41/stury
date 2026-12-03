@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "core:strings"
 import "core:testing"
+import "core:thread"
 import "stury:capi"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -21,9 +22,11 @@ c_slice :: #force_inline proc "contextless" (s: string) -> ([^]u8, c.size_t) {
 capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Library version.
+	// Library and ABI version.
 	testing.expect_value(t, capi.STURY_VERSION, "0.3.0")
 	testing.expect_value(t, string(capi.stury_version()), "0.3.0")
+	testing.expect_value(t, capi.STURY_ABI_VERSION, u32(1))
+	testing.expect_value(t, capi.stury_abi_version(), capi.STURY_ABI_VERSION)
 
 	a := capi.stury_arena_new()
 	testing.expect(t, a != nil)
@@ -747,4 +750,157 @@ capi_overlay_commit_cross_format_and_missing_del_path :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out_p[:out_n]), `<root><item>new</item></root>`)
 		testing.expect_value(t, capi.stury_validate(a, out_p, out_n, u32(engine.Format_Id.Xml), nil).code, capi.Err_Code.Ok)
 	}
+}
+
+@(test)
+capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	doc_src := "{\n  // shared doc\n  \"name\": \"ada\",\n  \"items\": [10, 20, 30]\n}\n"
+	schema_src := `{"type":"object","required":["name","items"],"properties":{"name":{"type":"string"},"items":{"type":"array"}}}`
+	jq_src := `.items[] | . + 1`
+	jp_src := `$.items[*]`
+
+	doc: ^tape.Document
+	schema: ^schema_pkg.Compiled
+	jqp: ^stury.Jq_Program
+	jpp: ^stury.Jsonpath_Program
+
+	dp, dn := c_slice(doc_src)
+	testing.expect_value(t, capi.stury_build(nil, dp, dn, capi.STURY_FORMAT_JSONC, nil, &doc).code, capi.Err_Code.Ok)
+	defer capi.stury_doc_free(doc)
+
+	sp, sn := c_slice(schema_src)
+	testing.expect_value(t, capi.stury_schema_compile(nil, sp, sn, &schema).code, capi.Err_Code.Ok)
+	defer capi.stury_schema_free(schema)
+
+	qp, qn := c_slice(jq_src)
+	testing.expect_value(t, capi.stury_jq_compile(nil, qp, qn, &jqp).code, capi.Err_Code.Ok)
+	defer capi.stury_jq_free(jqp)
+
+	pp, pn := c_slice(jp_src)
+	testing.expect_value(t, capi.stury_jsonpath_compile(nil, pp, pn, &jpp).code, capi.Err_Code.Ok)
+	defer capi.stury_jsonpath_free(jpp)
+
+	Worker_Ctx :: struct {
+		doc:      ^tape.Document,
+		schema:   ^schema_pkg.Compiled,
+		jqp:      ^stury.Jq_Program,
+		jpp:      ^stury.Jsonpath_Program,
+		doc_src:  string,
+		failures: int,
+	}
+
+	Counter :: struct {
+		count: int,
+		ok:    bool,
+	}
+
+	jq_cb :: proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool {
+		c_st := (^Counter)(ctx)
+		if bytes == nil || n == 0 {
+			c_st.ok = false
+		}
+		c_st.count += 1
+		return true
+	}
+
+	jp_cb :: proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool {
+		c_st := (^Counter)(ctx)
+		if bytes == nil || n == 0 || norm_path == nil || norm_path_len == 0 {
+			c_st.ok = false
+		}
+		c_st.count += 1
+		return true
+	}
+
+	worker_fn :: proc(th: ^thread.Thread) {
+		w := (^Worker_Ctx)(th.data)
+		a := capi.stury_arena_new()
+		if a == nil {
+			w.failures += 1
+			return
+		}
+		defer capi.stury_arena_free(a)
+
+		in_p, in_n := c_slice(w.doc_src)
+		bad_json := `{"name": 123}`
+		bp, bn := c_slice(bad_json)
+		ptr_name, ptr_n := c_slice("/name")
+		new_name, new_n := c_slice("grace")
+
+		for _ in 0 ..< 25 {
+			capi.stury_arena_reset(a)
+
+			// 1. Shared doc: inspect + write + per-thread overlay commit.
+			if capi.stury_doc_node_count(w.doc) < 5 || (capi.stury_doc_facts(w.doc) & capi.STURY_FACT_COMMENT) == 0 {
+				w.failures += 1
+			}
+			out: [^]u8
+			out_len: c.size_t
+			dropped: u32
+			if capi.stury_write(a, w.doc, capi.STURY_FORMAT_JSON, &out, &out_len, &dropped).code != .Ok {
+				w.failures += 1
+			} else if string(out[:out_len]) != `{"name":"ada","items":[10,20,30]}` || (dropped & capi.STURY_FACT_COMMENT) == 0 {
+				w.failures += 1
+			}
+
+			ov: ^edit.Overlay
+			if capi.stury_overlay_new(a, w.doc, &ov).code != .Ok || ov == nil {
+				w.failures += 1
+			} else {
+				if capi.stury_overlay_set_string(a, ov, ptr_name, ptr_n, new_name, new_n).code != .Ok {
+					w.failures += 1
+				}
+				ov_out: [^]u8
+				ov_len: c.size_t
+				if capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &ov_out, &ov_len, nil).code != .Ok {
+					w.failures += 1
+				} else if !strings.contains(string(ov_out[:ov_len]), `"grace"`) || !strings.contains(string(ov_out[:ov_len]), "// shared doc") {
+					w.failures += 1
+				}
+				capi.stury_overlay_free(ov)
+			}
+
+			// 2. Shared schema: valid JSONC + invalid JSON.
+			valid := false
+			if capi.stury_schema_check(a, w.schema, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, &valid).code != .Ok || !valid {
+				w.failures += 1
+			}
+			valid = true
+			if capi.stury_schema_check(a, w.schema, bp, bn, capi.STURY_FORMAT_JSON, nil, &valid).code != .Schema_Invalid || valid {
+				w.failures += 1
+			}
+
+			// 3. Shared jq program.
+			jq_cnt := Counter{ok = true}
+			if capi.stury_jq_eval(a, w.jqp, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, jq_cb, &jq_cnt).code != .Ok || jq_cnt.count != 3 || !jq_cnt.ok {
+				w.failures += 1
+			}
+
+			// 4. Shared JSONPath program.
+			jp_cnt := Counter{ok = true}
+			if capi.stury_jsonpath_eval(a, w.jpp, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, true, jp_cb, &jp_cnt).code != .Ok || jp_cnt.count != 3 || !jp_cnt.ok {
+				w.failures += 1
+			}
+		}
+	}
+
+	THREADS :: 4
+	ctxs: [THREADS]Worker_Ctx
+	threads: [THREADS]^thread.Thread
+	for i in 0 ..< THREADS {
+		ctxs[i] = {doc = doc, schema = schema, jqp = jqp, jpp = jpp, doc_src = doc_src}
+		threads[i] = thread.create(worker_fn)
+		testing.expect(t, threads[i] != nil)
+		threads[i].data = &ctxs[i]
+		thread.start(threads[i])
+	}
+	total_failures := 0
+	for i in 0 ..< THREADS {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		total_failures += ctxs[i].failures
+	}
+	testing.expect_value(t, total_failures, 0)
 }

@@ -4,6 +4,7 @@ package regex
 // runs the matcher of match.odin from each start the program can match at. After ten million backtracks at one start
 // the matcher gives up with an error (ONIG_DEFAULT_RETRY_LIMIT_IN_MATCH) unless the caller gave `steps`.
 
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 import "stury:lib/base/kernel"
@@ -282,12 +283,15 @@ search :: proc(
 		"regex.search: caps hold 2 ints for at most each group",
 	)
 	scratch.spent = 0
-	if steps == 0 && len(caps) == 0 && re.dfa != nil && re.ecma {
-		if hit, judged := dfa_search(re.dfa, s, start); judged {
-			return hit, {}
+	if intrinsics.expect(steps == 0, true) {
+		if len(caps) == 0 && re.dfa != nil && re.ecma {
+			if hit, judged := dfa_search(re.dfa, s, start); judged {
+				return hit, {}
+			}
 		}
+		return search_slow(re, s, start, caps, scratch)
 	}
-	return search_slow(re, s, start, caps, scratch, int(min(steps, u64(max(int)))))
+	return search_limited(re, s, start, caps, scratch, int(min(steps, u64(max(int)))))
 }
 
 @(private = "file")
@@ -297,41 +301,81 @@ search_slow :: #force_no_inline proc(
 	start: int,
 	caps: []int,
 	scratch: ^Scratch,
+) -> (found: bool, err: Error) {
+	return search_body(re, s, start, caps, scratch, false, 0)
+}
+
+@(private = "file", cold)
+search_limited :: #force_no_inline proc(
+	re: ^Regex,
+	s: string,
+	start: int,
+	caps: []int,
+	scratch: ^Scratch,
 	steps: int,
 ) -> (found: bool, err: Error) {
-	limited := steps > 0
-	budget := Step_Budget{limit = steps}
-	bp: ^Step_Budget = &budget if limited else nil
-	if len(caps) == 0 && re.dfa != nil && re.ecma {
-		if hit, judged := dfa_search(re.dfa, s, start, bp); judged {
-			scratch.spent = u64(budget.spent)
-			return hit, {}
-		}
-		if limited && budget.exceeded {
-			scratch.spent = u64(budget.spent)
-			return false, STEPS_OUT
+	return search_body(re, s, start, caps, scratch, true, steps)
+}
+
+@(private = "file")
+search_body :: #force_inline proc(
+	re: ^Regex,
+	s: string,
+	start: int,
+	caps: []int,
+	scratch: ^Scratch,
+	$LIMITED: bool,
+	steps: int,
+) -> (found: bool, err: Error) {
+	when LIMITED {
+		budget := Step_Budget{limit = steps}
+		bp := &budget
+		if len(caps) == 0 && re.dfa != nil && re.ecma {
+			if hit, judged := dfa_search_budget(re.dfa, s, start, bp); judged {
+				scratch.spent = u64(budget.spent)
+				return hit, {}
+			}
+			if budget.exceeded {
+				scratch.spent = u64(budget.spent)
+				return false, STEPS_OUT
+			}
 		}
 	}
-	jq_automaton, from, ok := automaton_start(re, s, start, min(steps, MAX_RETRIES) if limited else MAX_RETRIES, len(caps) > 0, limited)
+	jq_automaton, from, ok := automaton_start(re, s, start, min(steps, MAX_RETRIES) if LIMITED else MAX_RETRIES, len(caps) > 0, LIMITED)
 	if !ok {
 		return false, {}
 	}
 	if len(caps) == 0 && jq_automaton && from >= 0 {
-		if hit, judged := dfa_search(re.dfa, s, from, bp); judged {
-			scratch.spent = u64(budget.spent)
-			return hit, {}
-		}
-		if limited && budget.exceeded {
-			scratch.spent = u64(budget.spent)
-			return false, STEPS_OUT
+		when LIMITED {
+			if hit, judged := dfa_search_budget(re.dfa, s, from, bp); judged {
+				scratch.spent = u64(budget.spent)
+				return hit, {}
+			}
+			if budget.exceeded {
+				scratch.spent = u64(budget.spent)
+				return false, STEPS_OUT
+			}
+		} else {
+			if hit, judged := dfa_search(re.dfa, s, from); judged {
+				return hit, {}
+			}
 		}
 	}
 	// The automata give where the match ends and starts and how far a search reads. The backtracker then runs only at
 	// that start, for the groups, and its visited set covers only that range.
 	lo, width, first_start, last_start := 0, len(s) + 1, 0, len(s)
 	if len(caps) > 0 && re.dfa != nil && re.dfa.first != nil && (jq_automaton || re.ecma) && from >= 0 {
-		if end, reach, thread, judged := dfa_first(re.dfa, s, from, bp); judged {
-			scratch.spent = u64(budget.spent)
+		end, reach, thread: int
+		judged: bool
+		when LIMITED {
+			end, reach, thread, judged = dfa_first_budget(re.dfa, s, from, bp)
+		} else {
+			end, reach, thread, judged = dfa_first(re.dfa, s, from)
+		}
+		if judged {
+			when LIMITED {
+				scratch.spent = u64(budget.spent)
+			}
 			if end < 0 {
 				return false, {}
 			}
@@ -343,15 +387,23 @@ search_slow :: #force_no_inline proc(
 				}
 				lo, width, first_start, last_start = begin, reach - begin + 1, begin, begin
 			}
-		} else if limited && budget.exceeded {
-			scratch.spent = u64(budget.spent)
-			return false, STEPS_OUT
+		} else {
+			when LIMITED {
+				if budget.exceeded {
+					scratch.spent = u64(budget.spent)
+					return false, STEPS_OUT
+				}
+			}
 		}
 	}
 	gate := scratch.held.gate
 	gate.failed = false
 	context.allocator = gate_allocator(gate)
-	found, err = search_in(re, s, start, caps, scratch, steps, budget, lo, width, first_start, last_start)
+	when LIMITED {
+		found, err = search_in(re, s, start, caps, scratch, true, steps, bp, lo, width, first_start, last_start)
+	} else {
+		found, err = search_in(re, s, start, caps, scratch, false, 0, nil, lo, width, first_start, last_start)
+	}
 	if gate.failed {
 		return false, MEMORY_OUT
 	}
@@ -365,24 +417,30 @@ search_in :: proc(
 	start: int,
 	caps: []int,
 	scratch: ^Scratch,
+	$LIMITED: bool,
 	steps: int,
-	prior: Step_Budget,
+	prior: ^Step_Budget,
 	lo, width, first_start, last_start: int,
 ) -> (found: bool, err: Error) {
-	limited := steps > 0
-	used := prior.spent
-	left := steps - used if limited else 0
-	if limited && (prior.exceeded || left <= 0) {
-		scratch.spent = u64(used)
-		return false, STEPS_OUT
+	used, left, skip_sub := 0, 0, 0
+	when LIMITED {
+		if prior != nil {
+			used = prior.spent
+			skip_sub = prior.sub
+		}
+		left = steps - used
+		if (prior != nil && prior.exceeded) || left <= 0 {
+			scratch.spent = u64(used)
+			return false, STEPS_OUT
+		}
 	}
-	counted, decided, work := count_search(re, s, start, caps, scratch, false, left if limited else COUNTING_WORK)
+	counted, decided, work := count_search(re, s, start, caps, scratch, false, left if LIMITED else COUNTING_WORK)
 	used += work
 	scratch.spent = u64(used)
 	if decided {
 		return counted, {}
 	}
-	if limited {
+	when LIMITED {
 		if left -= work; left <= 0 {
 			return false, STEPS_OUT
 		}
@@ -413,10 +471,10 @@ search_in :: proc(
 		width       = width,
 		first_start = first_start,
 		last_start  = last_start,
-		skip_sub    = prior.sub,
-		limited     = limited,
+		skip_sub    = skip_sub,
+		limited     = LIMITED,
 		allowed     = left,
-		retry_cap   = min(left, MAX_RETRIES) if (limited && !re.ecma) else (left if limited else MAX_RETRIES),
+		retry_cap   = min(left, MAX_RETRIES) if (LIMITED && !re.ecma) else (left if LIMITED else MAX_RETRIES),
 	}
 	if len(m.counts) > 0 {
 		slice.zero(m.counts)
@@ -426,7 +484,7 @@ search_in :: proc(
 	// without it, and so does a jq program whose set would pass the cap.
 	linear := re.linear && !re.longest && !re.not_empty
 	if linear {
-		fallback, hit, done := setup_visited(&m, scratch, &used, left, limited)
+		fallback, hit, done := setup_visited(&m, scratch, &used, left, LIMITED)
 		if done {
 			return hit, fallback
 		}
@@ -437,28 +495,49 @@ search_in :: proc(
 		shrink(&h.good)
 		shrink(&h.log)
 	}
-	switch {
-	case re.calls_or_limits:
-		found = try_starts(&m, true, false)
-	case linear:
-		found = try_starts(&m, false, true)
-	case:
-		found = try_starts(&m, false, false)
+	when LIMITED {
+		switch {
+		case re.calls_or_limits:
+			found = try_starts_limited(&m, true, false)
+		case linear:
+			found = try_starts_limited(&m, false, true)
+		case:
+			found = try_starts_limited(&m, false, false)
+		}
+	} else {
+		switch {
+		case re.calls_or_limits:
+			found = try_starts(&m, true, false)
+		case linear:
+			found = try_starts(&m, false, true)
+		case:
+			found = try_starts(&m, false, false)
+		}
 	}
 	err = m.err
-	scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
+	when LIMITED {
+		scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
+	} else {
+		scratch.spent = u64(used) + m.earlier + u64(m.retries)
+	}
 	if !h.gate.failed && re.counting != nil && err.kind != .None && err.kind != .Callout {
 		// What the counting search may still read is what the backtracker left of the limit, none of it when spent.
-		remaining := m.allowed - int(m.earlier) - m.retries if limited else COUNTING_WORK
+		remaining := m.allowed - int(m.earlier) - m.retries if LIMITED else COUNTING_WORK
 		if remaining > 0 {
 			counted, decided, work = count_search(re, s, start, caps, scratch, true, remaining)
 			used += work
-			scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
+			when LIMITED {
+				scratch.spent = u64(used) + m.skip_total + m.earlier + u64(m.retries)
+			} else {
+				scratch.spent = u64(used) + m.earlier + u64(m.retries)
+			}
 			if decided {
 				return counted, {}
 			}
-			if limited && work >= remaining {
-				return false, STEPS_OUT
+			when LIMITED {
+				if work >= remaining {
+					return false, STEPS_OUT
+				}
 			}
 		}
 	}
@@ -641,6 +720,16 @@ try_skip_limited :: #force_no_inline proc(m: ^Matcher, re: ^Regex, s: string, at
 
 @(private = "file")
 try_starts :: proc(m: ^Matcher, $EXT, $SET: bool) -> bool {
+	return try_starts_in(m, EXT, SET, false)
+}
+
+@(private = "file", cold)
+try_starts_limited :: #force_no_inline proc(m: ^Matcher, $EXT, $SET: bool) -> bool {
+	return try_starts_in(m, EXT, SET, true)
+}
+
+@(private = "file")
+try_starts_in :: #force_inline proc(m: ^Matcher, $EXT, $SET, $LIMITED: bool) -> bool {
 	re, s, start := m.re, m.s, m.start
 	first, last, limit, high := start, len(s), len(s), INFINITE_LEN
 	if re.narrowed {
@@ -663,16 +752,22 @@ try_starts :: proc(m: ^Matcher, $EXT, $SET: bool) -> bool {
 			end = min(high, last)
 		}
 		for at <= end {
-			if m.limited && re.head.kind == .Exact {
-				stop: bool
-				if at, stop = try_skip_limited(m, re, s, at, SET); stop {
-					if m.err.kind != .None {
-						return false
+			when LIMITED {
+				if re.head.kind == .Exact {
+					stop: bool
+					if at, stop = try_skip_limited(m, re, s, at, SET); stop {
+						if m.err.kind != .None {
+							return false
+						}
+						break starts
 					}
+				} else if at = skip_head(re.head, s, at); at < 0 {
 					break starts
 				}
-			} else if at = skip_head(re.head, s, at); at < 0 {
-				break starts
+			} else {
+				if at = skip_head(re.head, s, at); at < 0 {
+					break starts
+				}
 			}
 			if at > end {
 				break

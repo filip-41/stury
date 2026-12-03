@@ -8,8 +8,12 @@ import "stury:lib/query"
 @(private)
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	cw := &plan.hints.conditional
-	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !opts.direct_num_pred.active) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
-		return exec_whole(dec, src, opts) if dec.framing == .Single else exec_records(plan, dec, src, opts, dec.parallel)
+	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
+	can_dsv_num := num_pred.active && dec.entry.family == .Dsv && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
+	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+		fb := opts^
+		fb.fast_json = .None
+		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
 	}
 	dem, dem_owned, derr := prepare_demand(&cw.pred_demand, keep_facts = false, alloc = opts.allocator)
 	if derr != nil {
@@ -41,7 +45,9 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if opts.eval == nil {
 				return {err = .Failed}
 			}
-			wres := exec_whole(dec, src, opts)
+			fb := opts^
+			fb.fast_json = .None
+			wres := exec_whole(dec, src, &fb)
 			wres.reran_whole ||= perr == .Tainted
 			return wres
 		}
@@ -155,6 +161,9 @@ eval_predicate_doc :: proc(
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
 	if cw.cmp.op == .None {
 		if opts.pred_eval == nil {
+			if opts.direct_num_pred.active || cw.num_pred.active {
+				return false, true, .None
+			}
 			return false, false, .Unsupported
 		}
 		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)

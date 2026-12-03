@@ -180,8 +180,12 @@ Scratch_Arena :: struct {
 	block_size: int,
 }
 
-scratch_arena_init :: proc(a: ^Scratch_Arena, backing: mem.Allocator, block_size := 4096) {
+scratch_arena_init :: proc(a: ^Scratch_Arena, backing: mem.Allocator, block_size := 4096, initial: []byte = nil) {
 	a^ = {backing = backing, block_size = max(block_size, 256)}
+	if len(initial) > 0 {
+		a.pos = uintptr(raw_data(initial))
+		a.end = a.pos + uintptr(len(initial))
+	}
 }
 
 scratch_arena_allocator :: proc(a: ^Scratch_Arena) -> mem.Allocator {

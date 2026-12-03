@@ -591,7 +591,6 @@ eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta
 		_ = query.retain(inp)
 		ee = run_prog_on_value(cur_w, run_ptr, inp, meta, emit, cfg, count_e)
 		query.release(&cur_w.h, inp)
-		cur_w.h.write_fact, cur_w.h.write_fact_data = nil, nil
 	} else {
 		inp, st := query.document_value(&cur_w.h, doc^, owned = false)
 		if st != .Ok { return .Failed }

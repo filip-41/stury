@@ -8,6 +8,10 @@
  * and NULL-arena / NULL-pointer / SIZE_MAX overflow safety.
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "../../capi/stury.h"
 
 #include <stddef.h>
@@ -15,6 +19,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#endif
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -68,6 +79,8 @@ static bool bytes_contains(const uint8_t *buf, size_t len, const char *needle) {
  * 1. ABI layout and sentinel invariants
  * ------------------------------------------------------------------------- */
 static void test_abi_layout(void) {
+    CHECK_EQ_U64(STURY_ABI_VERSION, 1);
+    CHECK_EQ_U64(stury_abi_version(), STURY_ABI_VERSION);
     CHECK_EQ_U64(STURY_VERSION_MAJOR, 0);
     CHECK_EQ_U64(STURY_VERSION_MINOR, 3);
     CHECK_EQ_U64(STURY_VERSION_PATCH, 0);
@@ -982,6 +995,165 @@ static void test_yaml_html_msgpack(void) {
     stury_arena_free(a);
 }
 
+/* -------------------------------------------------------------------------
+ * 9. Multi-threaded concurrency over shared immutable handles (4 threads)
+ * ------------------------------------------------------------------------- */
+typedef struct mt_worker_arg {
+    const stury_doc_t      *doc;
+    const stury_schema_t   *schema;
+    const stury_jq_t       *jqp;
+    const stury_jsonpath_t *jpp;
+    const char             *doc_src;
+    size_t                  doc_len;
+    int                     failures;
+} mt_worker_arg_t;
+
+static void run_mt_worker(mt_worker_arg_t *w) {
+    stury_arena_t *a = stury_arena_new();
+    int iter;
+    if (a == NULL) {
+        w->failures += 1;
+        return;
+    }
+    for (iter = 0; iter < 25; iter += 1) {
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        stury_facts_t dropped = 0;
+        stury_overlay_t *ov = NULL;
+        bool valid = false;
+        emit_collector_t col;
+
+        stury_arena_reset(a);
+
+        /* Shared doc: inspect, write, and per-thread overlay commit */
+        if (stury_doc_node_count(w->doc) < 5 || (stury_doc_facts(w->doc) & STURY_FACT_COMMENT) == 0) {
+            w->failures += 1;
+        }
+        if (stury_write(a, w->doc, STURY_FORMAT_JSON, &out, &out_len, &dropped).code != STURY_OK ||
+            !bytes_eq(out, out_len, "{\"name\":\"ada\",\"items\":[10,20,30]}") ||
+            (dropped & STURY_FACT_COMMENT) == 0) {
+            w->failures += 1;
+        }
+        if (stury_overlay_new(a, w->doc, &ov).code != STURY_OK || ov == NULL) {
+            w->failures += 1;
+        } else {
+            uint8_t *ov_out = NULL;
+            size_t ov_len = 0;
+            if (stury_overlay_set_string(a, ov, "/name", 5, "grace", 5).code != STURY_OK ||
+                stury_overlay_commit(a, ov, STURY_FORMAT_UNKNOWN, false, &ov_out, &ov_len, NULL).code != STURY_OK ||
+                !bytes_contains(ov_out, ov_len, "\"grace\"") ||
+                !bytes_contains(ov_out, ov_len, "// mt doc")) {
+                w->failures += 1;
+            }
+            stury_overlay_free(ov);
+        }
+
+        /* Shared schema */
+        if (stury_schema_check(a, w->schema, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, &valid).code != STURY_OK || !valid) {
+            w->failures += 1;
+        }
+        valid = true;
+        if (stury_schema_check(a, w->schema, u8_ptr("{\"name\":7}"), 10, STURY_FORMAT_JSON, NULL, &valid).code != STURY_ERR_SCHEMA_INVALID || valid) {
+            w->failures += 1;
+        }
+
+        /* Shared jq program */
+        memset(&col, 0, sizeof(col));
+        if (stury_jq_eval(a, w->jqp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, jq_collect_cb, &col).code != STURY_OK ||
+            col.count != 3 || strcmp(col.values[0], "11") != 0 || strcmp(col.values[2], "31") != 0) {
+            w->failures += 1;
+        }
+
+        /* Shared JSONPath program */
+        memset(&col, 0, sizeof(col));
+        if (stury_jsonpath_eval(a, w->jpp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, true, jp_collect_cb, &col).code != STURY_OK ||
+            col.count != 3 || col.path_count != 3 || strcmp(col.paths[1], "$['items'][1]") != 0) {
+            w->failures += 1;
+        }
+    }
+    stury_arena_free(a);
+}
+
+#ifdef _WIN32
+static unsigned __stdcall mt_thread_entry(void *arg) {
+    run_mt_worker((mt_worker_arg_t *)arg);
+    return 0;
+}
+#else
+static void *mt_thread_entry(void *arg) {
+    run_mt_worker((mt_worker_arg_t *)arg);
+    return NULL;
+}
+#endif
+
+static void test_multithreaded_shared_handles(void) {
+    const char *doc_src = "{\n  // mt doc\n  \"name\": \"ada\",\n  \"items\": [10, 20, 30]\n}\n";
+    const char *schema_src = "{\"type\":\"object\",\"required\":[\"name\",\"items\"],\"properties\":{\"name\":{\"type\":\"string\"},\"items\":{\"type\":\"array\"}}}";
+    const char *jq_src = ".items[] | . + 1";
+    const char *jp_src = "$.items[*]";
+    stury_doc_t *doc = NULL;
+    stury_schema_t *schema = NULL;
+    stury_jq_t *jqp = NULL;
+    stury_jsonpath_t *jpp = NULL;
+    mt_worker_arg_t args[4];
+    int i;
+    int total_failures = 0;
+
+    CHECK_EQ_U64(stury_build(NULL, u8_ptr(doc_src), strlen(doc_src), STURY_FORMAT_JSONC, NULL, &doc).code, STURY_OK);
+    CHECK_EQ_U64(stury_schema_compile(NULL, u8_ptr(schema_src), strlen(schema_src), &schema).code, STURY_OK);
+    CHECK_EQ_U64(stury_jq_compile(NULL, jq_src, strlen(jq_src), &jqp).code, STURY_OK);
+    CHECK_EQ_U64(stury_jsonpath_compile(NULL, jp_src, strlen(jp_src), &jpp).code, STURY_OK);
+
+    for (i = 0; i < 4; i += 1) {
+        args[i].doc = doc;
+        args[i].schema = schema;
+        args[i].jqp = jqp;
+        args[i].jpp = jpp;
+        args[i].doc_src = doc_src;
+        args[i].doc_len = strlen(doc_src);
+        args[i].failures = 0;
+    }
+
+#ifdef _WIN32
+    {
+        HANDLE threads[4];
+        for (i = 0; i < 4; i += 1) {
+            threads[i] = (HANDLE)_beginthreadex(NULL, 0, mt_thread_entry, &args[i], 0, NULL);
+            CHECK(threads[i] != NULL);
+        }
+        for (i = 0; i < 4; i += 1) {
+            if (threads[i] != NULL) {
+                WaitForSingleObject(threads[i], INFINITE);
+                CloseHandle(threads[i]);
+            }
+            total_failures += args[i].failures;
+        }
+    }
+#else
+    {
+        pthread_t threads[4];
+        int started[4];
+        for (i = 0; i < 4; i += 1) {
+            started[i] = (pthread_create(&threads[i], NULL, mt_thread_entry, &args[i]) == 0);
+            CHECK(started[i] != 0);
+        }
+        for (i = 0; i < 4; i += 1) {
+            if (started[i]) {
+                CHECK_EQ_U64(pthread_join(threads[i], NULL), 0);
+            }
+            total_failures += args[i].failures;
+        }
+    }
+#endif
+
+    CHECK_EQ_U64(total_failures, 0);
+
+    stury_jsonpath_free(jpp);
+    stury_jq_free(jqp);
+    stury_schema_free(schema);
+    stury_doc_free(doc);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -991,6 +1163,7 @@ int main(void) {
     test_jq_and_jsonpath();
     test_null_and_overflow_safety();
     test_yaml_html_msgpack();
+    test_multithreaded_shared_handles();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

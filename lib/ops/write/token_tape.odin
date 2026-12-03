@@ -144,7 +144,7 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: string, spelling: u16, counts_child: bool) -> Error {
 	if kind == .Close {
 		closed := t.open[t.open_depth - 1]
-		docbuf.close_container(t.nodes[:], &t.counts, closed.at, closed.children) or_return
+		docbuf.close_container(t.nodes[:], &t.counts, closed.at, closed.children, preserve_flags = false) or_return
 		t.open_depth -= 1
 		return nil
 	}
@@ -256,7 +256,7 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 			t.nodes[0].spelling = tape.MAX_CHILDREN
 			t.counts[0].count = count
 		} else {
-			docbuf.close_container(t.nodes[:], &t.counts, 0, count) or_return
+			docbuf.close_container(t.nodes[:], &t.counts, 0, count, preserve_flags = false) or_return
 		}
 	}
 	docbuf.sort_counts(t.counts[:])

@@ -108,7 +108,7 @@ token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool 
 
 @(private = "file")
 doc_can_detach :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
-	return d.doc.partial == nil && d.doc.present == {} && d.doc.ext == nil
+	return d.flags & BLOCK_CAN_DETACH != 0
 }
 
 // Whether JSON decimal text `b` round-trips identically through `f` under shortest-digits formatting
@@ -236,6 +236,25 @@ node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value,
 				return decoded_text(h, d, at, false)
 			}
 			return decoded_bytes(h, d, at, keep_doc)
+		}
+	}
+	d.rc += 1
+	return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
+}
+
+// Like `node_value`, but always preserves document-origin provenance (used by overlay reads).
+@(private, cold, require_results)
+node_value_pinned :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
+	t := d.doc.nodes[at]
+	if !intrinsics.expect(token_is_direct_node(t), true) {
+		#partial switch t.kind {
+		case .String, .Plain:
+			return decoded_text(h, d, at, t.role != .Key)
+		case .Bytes:
+			if t.role == .Key {
+				return decoded_text(h, d, at, false)
+			}
+			return decoded_bytes(h, d, at, true)
 		}
 	}
 	d.rc += 1

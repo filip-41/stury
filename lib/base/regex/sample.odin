@@ -24,9 +24,11 @@ random_below :: proc(state: ^u64, n: int) -> int {
 
 @(private = "file")
 Sampler :: struct {
-	out:   strings.Builder,
-	state: ^u64,
-	extra: int,
+	out:            strings.Builder,
+	state:          ^u64,
+	extra:          int,
+	start_anchored: bool,
+	end_anchored:   bool,
 }
 
 // A text that the ECMA pattern `pattern` may match, drawn by the splitmix64 generator that `state` holds, which each
@@ -47,8 +49,9 @@ sample :: proc(
 		return "", MEMORY_OUT
 	}
 	spare: [SPARE_BYTES]byte = ---
+	stack: [8192]byte = ---
 	arena: Scratch_Arena
-	scratch_arena_init(&arena, scratch, block_size = 4096)
+	scratch_arena_init(&arena, scratch, block_size = 4096, initial = stack[:])
 	defer scratch_arena_destroy(&arena)
 	tmp := Gate{inner = scratch_arena_allocator(&arena), spare = spare[:]}
 	text, err = sample_in(pattern, state, extra, least, allocator, gate_allocator(&tmp))
@@ -82,8 +85,8 @@ sample_in :: proc(
 	raw := strings.to_string(s.out)
 	pad_len := max(least - utf8.rune_count_in_string(raw), 0)
 	off := 0
-	if pad_len > 0 && anchors(pat.root, last = true) {
-		off = 0 if anchors(pat.root, last = false) else pad_len
+	if pad_len > 0 && s.end_anchored {
+		off = 0 if s.start_anchored else pad_len
 		pad_len = off
 	}
 	if pad_len > max(int) - len(raw) || len(raw) + pad_len > 0 && allocator.procedure == nil {
@@ -100,48 +103,35 @@ sample_in :: proc(
 	return string(buf), {}
 }
 
-// Whether the first (or `last`) thing the pattern `n` matches is a start (or end) of the text.
-@(private = "file")
-anchors :: proc(root: ^Node, last: bool) -> bool {
-	n := root
-	for n != nil {
-		switch n.kind {
-		case .Cat:
-			if len(n.kids) == 0 {
-				return false
-			}
-			n = n.kids[len(n.kids) - 1 if last else 0]
-		case .Group:
-			n = n.kids[0]
-		case .Assert:
-			if last {
-				return n.assert == .End_Buf || n.assert == .Semi_End_Buf || n.assert == .End_Line
-			}
-			return n.assert == .Begin_Buf || n.assert == .Begin_Line
-		case .Empty, .Char, .Str, .Any, .Class, .Alt, .Repeat, .Look, .Backref, .Keep, .Cond, .Linebreak, .Grapheme,
-		     .Call, .Absent:
-			return false
-		}
-	}
-	return false
-}
-
 @(private = "file")
 walk :: proc(s: ^Sampler, n: ^Node) -> bool {
 	if n == nil || strings.builder_len(s.out) > SAMPLE_MAX {
 		return n == nil
 	}
 	switch n.kind {
-	case .Empty, .Assert, .Look, .Keep:
+	case .Empty, .Look, .Keep:
+	case .Assert:
+		if strings.builder_len(s.out) == 0 && (n.assert == .Begin_Buf || n.assert == .Begin_Line) {
+			s.start_anchored = true
+		}
+		if n.assert == .End_Buf || n.assert == .Semi_End_Buf || n.assert == .End_Line {
+			s.end_anchored = true
+		}
 	case .Char:
 		strings.write_rune(&s.out, n.r)
+		s.end_anchored = false
 	case .Str:
 		strings.write_string(&s.out, n.text)
+		if len(n.text) > 0 {
+			s.end_anchored = false
+		}
 	case .Any:
 		strings.write_byte(&s.out, u8('a' + random_below(s.state, 26)))
+		s.end_anchored = false
 	case .Class:
 		r, ok := class_rune(s, n.class)
 		strings.write_rune(&s.out, r)
+		s.end_anchored = false
 		return ok
 	case .Cat:
 		for k in n.kids {

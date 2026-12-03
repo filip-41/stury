@@ -305,4 +305,25 @@ regression_jq_parity_errors_inputs_flags_and_format_details :: proc(t: ^testing.
 	// A13: OS error formatting never yields "Unknown" for standard errors.
 	testing.expect_value(t, cli.format_os_error(.Broken_Pipe), "Broken pipe")
 	testing.expect_value(t, cli.format_os_error(.Invalid_File), "Bad file descriptor")
+
+	// Numeric_Pred from AST works with `-f`, comments, and quoted CSV column keys (`.["unit price"]`).
+	csv_path := write_tmp_file(t, dir, "prices.csv", transmute([]u8)string("name,unit price\napple,1.5\nsteak,25.0\nbread,4.0\n"))
+	defer delete(csv_path)
+	jq_path := write_tmp_file(t, dir, "filter.jq", transmute([]u8)string("# filter from file\nselect(.[\"unit price\"] | tonumber >= 4)\n"))
+	defer delete(jq_path)
+	rnum := invoke({"-c", "-f", jq_path, csv_path})
+	defer run_out_destroy(&rnum)
+	testing.expect_value(t, rnum.code, 0)
+	testing.expect_value(t, rnum.stdout, "{\"name\":\"steak\",\"unit price\":\"25.0\"}\n{\"name\":\"bread\",\"unit price\":\"4.0\"}\n")
+
+	rnum_csv := invoke({"--to", "csv", "-f", jq_path, csv_path})
+	defer run_out_destroy(&rnum_csv)
+	testing.expect_value(t, rnum_csv.code, 0)
+	testing.expect_value(t, rnum_csv.stdout, "name,unit price\nsteak,25.0\nbread,4.0\n")
+
+	// Shadowed `def tonumber` must NOT hijack the numeric fast path.
+	rshad := invoke({"-c", `def tonumber: 999; select(.["unit price"] | tonumber >= 4)`, csv_path})
+	defer run_out_destroy(&rshad)
+	testing.expect_value(t, rshad.code, 0)
+	testing.expect_value(t, rshad.stdout, "{\"name\":\"apple\",\"unit price\":\"1.5\"}\n{\"name\":\"steak\",\"unit price\":\"25.0\"}\n{\"name\":\"bread\",\"unit price\":\"4.0\"}\n")
 }

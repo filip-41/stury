@@ -200,102 +200,6 @@ exact_big_int_compare_hash_and_divide :: proc(t: ^testing.T) {
 }
 
 @(test)
-pivot_non_string_key_error_has_no_uaf_or_leak :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	rows := read_text(t, h, `[{"id":1,"k":123,"v":10}]`)
-	defer query.release(h, rows)
-	id_cols := read_text(t, h, `["id"]`)
-	defer query.release(h, id_cols)
-	_, s := query.pivot(h, rows, id_cols, query.text_borrowed("k"), query.text_borrowed("v"))
-	testing.expect_value(t, s, query.Status.Error)
-	e := query.take_error(h)
-	testing.expect_value(t, e.kind, query.Error_Kind.Types)
-	query.destroy_error(h, &e)
-}
-
-@(test)
-rfc3339_tiny_negative_and_urid_lossy_and_cidr_v4mapped :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	// -1e-70 | torfc3339 must not overflow buffer or emit ':'.
-	ts, ts_s := query.rfc3339_text(h, query.double_value(-1e-70))
-	testing.expect_value(t, ts_s, query.Status.Ok)
-	defer query.release(h, ts)
-	ts_str := query.text_of(ts)
-	testing.expect(t, len(ts_str) > 20)
-	testing.expect(t, ts_str[:20] == "1969-12-31T23:59:59.")
-	for c in transmute([]u8)ts_str[20:len(ts_str) - 1] {
-		testing.expect(t, c >= '0' && c <= '9')
-	}
-
-	// Non-number rejected cleanly before as_f64.
-	_, bad_ts := query.rfc3339_text(h, query.text_borrowed("nope"))
-	testing.expect_value(t, bad_ts, query.Status.Error)
-	query.clear_error(h)
-
-	// @urid turns invalid UTF-8 bytes into U+FFFD.
-	dec, ok, ds := query.percent_decode(h, "%ff", false)
-	testing.expect_value(t, ds, query.Status.Ok)
-	testing.expect(t, ok)
-	defer query.release(h, dec)
-	testing.expect_value(t, query.text_of(dec), "\uFFFD")
-
-	// ip_in_cidr with leading :: + 5 groups + dotted IPv4 tail.
-	in_net, cs := query.ip_in_cidr(h, query.text_borrowed("::1:2:3:4:5:1.2.3.4"), query.text_borrowed("::1:2:3:4:5:1.2.3.4/128"))
-	testing.expect_value(t, cs, query.Status.Ok)
-	testing.expect(t, in_net)
-}
-
-@(test)
-pure_odin_digests_and_hmac_vectors :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-
-	check_digest :: proc(t: ^testing.T, h: ^query.Heap, input: string, kind: query.Digest, want: string) {
-		v, s := query.digest_hex(h, input, kind)
-		testing.expect_value(t, s, query.Status.Ok)
-		defer query.release(h, v)
-		testing.expect_value(t, query.text_of(v), want)
-	}
-	check_digest(t, h, "abc", .Sha512, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
-
-	// RFC 4231 test case 2 (key = "Jefe", data = "what do ya want for nothing?")
-	hm512, s512 := query.hmac_hex(h, "what do ya want for nothing?", "Jefe", .Sha512)
-	testing.expect_value(t, s512, query.Status.Ok)
-	defer query.release(h, hm512)
-	testing.expect_value(t, query.text_of(hm512), "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
-
-	// Key longer than block size (131 bytes of 0xaa) — RFC 4231 test case 6.
-	long_key_bytes: [131]u8
-	for &b in long_key_bytes {
-		b = 0xaa
-	}
-	hm256_long, s256l := query.hmac_hex(h, "Test Using Larger Than Block-Size Key - Hash Key First", string(long_key_bytes[:]), .Sha256)
-	testing.expect_value(t, s256l, query.Status.Ok)
-	defer query.release(h, hm256_long)
-	testing.expect_value(t, query.text_of(hm256_long), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
-
-	for kind in ([]query.Digest{.Md5, .Sha1}) {
-		_, refused := query.hmac_hex(h, "data", "key", kind)
-		testing.expect_value(t, refused, query.Status.Error)
-		testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
-		query.clear_error(h)
-	}
-}
-
-@(test)
 radix_sort_array_without_and_batch_delete :: proc(t: ^testing.T) {
 	util.deadline(t)
 	x: Test_Heap
@@ -680,15 +584,8 @@ a_compare_after_an_earlier_memory_failure_succeeds :: proc(t: ^testing.T) {
 }
 
 @(test)
-compare_write_json_and_pointer_index_budget_and_bounds :: proc(t: ^testing.T) {
+compare_and_write_json_budget_and_bounds :: proc(t: ^testing.T) {
 	util.deadline(t)
-	// pointer_index boundary at 2^31.
-	idx_max, ok_max := query.pointer_index("2147483647")
-	testing.expect(t, ok_max)
-	testing.expect_value(t, idx_max, i64(2147483647))
-	_, ok_over := query.pointer_index("2147483648")
-	testing.expect(t, !ok_over)
-
 	x: Test_Heap
 	heap_start(&x)
 	defer heap_done(t, &x)

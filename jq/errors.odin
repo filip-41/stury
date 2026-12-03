@@ -226,7 +226,7 @@ typed :: proc(h: ^query.Heap, out: ^[dynamic]u8, v: query.Value) {
 @(private)
 write_time_error :: proc(out: ^[dynamic]u8, name: string, e: ^query.Error) {
 	arity1 := name == "strftime" || name == "strflocaltime" || name == "strptime"
-	#partial switch e.time {
+	#partial switch Time_Fault(e.sub) {
 	case .Number:
 		append_all_str(out, name, "() requires numeric inputs")
 	case .Array:

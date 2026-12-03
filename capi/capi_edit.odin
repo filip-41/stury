@@ -261,11 +261,8 @@ stury_overlay_free :: proc "c" (ov: ^edit.Overlay) {
 		return
 	}
 	context = runtime.default_context()
-	alloc := ov.allocator
 	edit.destroy(ov)
-	if alloc.procedure != nil {
-		free(ov, alloc)
-	}
+	free(ov, runtime.default_allocator())
 }
 
 @(private = "file")
@@ -413,14 +410,8 @@ stury_overlay_commit :: proc "c" (
 	}
 	defer edit.destroy_commit_result(&cres)
 
-	if len(cres.bytes) > 0 {
-		copied, aerr := make([]u8, len(cres.bytes), arena_allocator(a))
-		if aerr != nil {
-			return err_static(.No_Memory, "out of memory")
-		}
-		copy(copied, cres.bytes)
-		out^ = raw_data(copied)
-		out_len^ = c.size_t(len(copied))
+	if !copy_to_arena(a, cres.bytes, out, out_len) {
+		return err_static(.No_Memory, "out of memory")
 	}
 	if dropped != nil {
 		dropped^ = facts_to_u32(cres.dropped)

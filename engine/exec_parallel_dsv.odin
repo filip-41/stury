@@ -1625,9 +1625,10 @@ exec_dsv_conditional_parallel :: proc(
 	}
 	pmode := Pred_Mode.None
 	pred_col_name := ""
-	if opts.direct_num_pred.active && opts.direct_num_pred.op != .None && len(opts.direct_num_pred.field) > 0 {
+	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
+	if num_pred.active && num_pred.op != .None && len(num_pred.field) > 0 {
 		pmode = .Numeric
-		pred_col_name = opts.direct_num_pred.field
+		pred_col_name = num_pred.field
 	} else if cw.cmp.op != .None && len(cw.cmp.path) == 1 {
 		if nm, is_name := cw.cmp.path[0].(tape.Name); is_name {
 			pmode = .Simple_Cmp
@@ -1689,6 +1690,7 @@ exec_dsv_conditional_parallel :: proc(
 		width:       int,
 		opts:        ^Exec_Options,
 		cw:          ^query.Conditional_Whole,
+		num_pred:    Numeric_Pred,
 		pmode:       Pred_Mode,
 		pred_col:    int,
 		direct_tab:  bool,
@@ -1707,6 +1709,7 @@ exec_dsv_conditional_parallel :: proc(
 		width       = hdr.width,
 		opts        = opts,
 		cw          = cw,
+		num_pred    = num_pred,
 		pmode       = pmode,
 		pred_col    = pred_col,
 		direct_tab  = direct_tab,
@@ -1776,7 +1779,7 @@ exec_dsv_conditional_parallel :: proc(
 		end := int(c.hi)
 		stop_at := min(pos + w.serial_step, end) if w.serial else end
 		pred_col := j.pred_col
-		num_pred := j.opts.direct_num_pred
+		num_pred := j.num_pred
 		cmp := j.cw.cmp
 		cur := dsv.row_cursor_init()
 		for pos < stop_at {

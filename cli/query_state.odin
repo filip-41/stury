@@ -3,9 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
-import "core:math"
 import "core:os"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -108,7 +106,6 @@ Shared_Query_State :: struct {
 	used_globals:      []bool,
 	ident_main:        bool,
 	fast_json:         engine.Fast_Json_Mode,
-	direct_num_pred:   engine.Numeric_Pred,
 	compact_cfg:       Render_Config,
 	env_entries:       []string,
 	vars:              []Preloaded_Var,
@@ -255,66 +252,6 @@ Query_Worker :: struct {
 	nul_err:      bool,
 	is_exclusive: bool,
 	alloc:        runtime.Allocator,
-}
-
-@(private = "file")
-is_ident_char :: #force_inline proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
-@(private = "file")
-parse_select_tonumber_pred :: proc(o: ^Options, plan: ^query.Plan) -> engine.Numeric_Pred {
-	if o == nil || o.from_file || o.exit_status || o.where_mode || plan == nil || len(plan.serial_why) > 0 { return {} }
-	cw := &plan.hints.conditional
-	if !cw.active || cw.cmp.op != .None || len(cw.pred_demand.paths) != 1 || len(cw.pred_demand.paths[0].steps) != 1 { return {} }
-	field_name, is_name := cw.pred_demand.paths[0].steps[0].(tape.Name)
-	ft, has_f := o.filter.?
-	if !is_name || len(field_name) == 0 || !has_f { return {} }
-	s := strings.trim_space(ft)
-	if !strings.has_prefix(s, "select") { return {} }
-	s = strings.trim_space(s[len("select"):])
-	if len(s) < 2 || s[0] != '(' || s[len(s) - 1] != ')' { return {} }
-	inner := strings.trim_space(s[1 : len(s) - 1])
-	wrapped := len(inner) > 0 && inner[0] == '('
-	if wrapped { inner = strings.trim_space(inner[1:]) }
-	if len(inner) == 0 || inner[0] != '.' || !strings.has_prefix(inner[1:], string(field_name)) { return {} }
-	rest := inner[1 + len(field_name):]
-	if len(rest) > 0 && is_ident_char(rest[0]) { return {} }
-	rest = strings.trim_space(rest)
-	if len(rest) == 0 || rest[0] != '|' { return {} }
-	rest = strings.trim_space(rest[1:])
-	if !strings.has_prefix(rest, "tonumber") { return {} }
-	rest = rest[len("tonumber"):]
-	if len(rest) > 0 && is_ident_char(rest[0]) { return {} }
-	rest = strings.trim_space(rest)
-	if wrapped {
-		if len(rest) == 0 || rest[0] != ')' { return {} }
-		rest = strings.trim_space(rest[1:])
-	}
-	op := query.Compare_Op.None
-	switch {
-	case strings.has_prefix(rest, ">="): op = .Ge; rest = rest[2:]
-	case strings.has_prefix(rest, "<="): op = .Le; rest = rest[2:]
-	case strings.has_prefix(rest, "=="): op = .Eq; rest = rest[2:]
-	case strings.has_prefix(rest, "!="): op = .Ne; rest = rest[2:]
-	case strings.has_prefix(rest, ">"):  op = .Gt; rest = rest[1:]
-	case strings.has_prefix(rest, "<"):  op = .Lt; rest = rest[1:]
-	case: return {}
-	}
-	num_s := strings.trim_space(rest)
-	if len(num_s) == 0 { return {} }
-	for c in transmute([]u8)num_s {
-		if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') { return {} }
-	}
-	if !strings.contains_any(num_s, ".eE+") {
-		if iv, ok_i := strconv.parse_i64_of_base(num_s, 10); ok_i {
-			return {active = true, field = string(field_name), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true}
-		}
-	}
-	if fv, ok_f := strconv.parse_f64(num_s); ok_f && !math.is_nan(fv) && !math.is_inf(fv, 0) {
-		return {active = true, field = string(field_name), op = op, rhs_f64 = fv, rhs_is_int = false}
-	}
-	return {}
 }
 
 @(private)
@@ -504,7 +441,6 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 	}
 	if plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None && plan.pred_body != nil {
 		sh.pred_prog = clone_body(prog, plan.pred_body, alloc)
-		sh.direct_num_pred = parse_select_tonumber_pred(o, &plan.contract)
 	}
 	if len(sh.used_globals) == 0 || sh.used_globals[0] {
 		if ev, ev_err := os.environ(alloc); ev_err == nil { sh.env_entries = ev }
@@ -879,7 +815,7 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 			return query.text_value(h, fp)
 		},
 		input_line_number = proc(d: rawptr) -> i64 { return (^Query_Worker)(d).hook_ctx.line_number },
-		zone              = proc(d: rawptr, secs: i64) -> (query.Zone, bool) { return local_zone_at(&(^Query_Worker)(d).shared.zones, secs) },
+		zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&(^Query_Worker)(d).shared.zones, secs) },
 	}
 	jq.run_init(&w.run, sh.main_prog, &w.h, globs, &w.hooks, steps = int(sh.budget.steps))
 	if sh.each_prog != nil { jq.run_init(&w.each_run, sh.each_prog, &w.h, globs, &w.hooks, steps = int(sh.budget.steps)); w.has_each_run = true }

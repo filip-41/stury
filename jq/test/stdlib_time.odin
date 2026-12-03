@@ -1,34 +1,36 @@
-package query_test
+package jq_tests
 
 import "base:runtime"
 import "core:math"
 import "core:reflect"
 import "core:strings"
 import "core:testing"
+import "stury:jq"
 import "stury:lib/query"
 import "stury:test/util"
+import "stury:testkit"
 
 // The calendar: Unix seconds to broken-down time and back, strftime and strptime in the C locale, RFC 3339, and the
 // zone a caller names. No query language is involved.
 
 @(private = "file")
-broken_json :: proc(h: ^query.Heap, secs: f64, zones := query.Zones{}, local := false) -> string {
-	v, s := query.break_time(h, query.double_value(secs), zones, local)
+broken_json :: proc(h: ^query.Heap, secs: f64, zones := jq.Zones{}, local := false) -> string {
+	v, s := jq.break_time(h, query.double_value(secs), zones, local)
 	if s != .Ok {
 		query.clear_error(h)
 		return "<error>"
 	}
 	defer query.release(h, v)
-	return as_json(h, v)
+	return stdlib_as_json(h, v)
 }
 
 @(private = "file")
-formatted :: proc(h: ^query.Heap, tm: query.Value, format: string, zones := query.Zones{}, local := false) -> string {
-	v, s := query.format_time(h, tm, query.text_borrowed(format), zones, local)
+formatted :: proc(h: ^query.Heap, tm: query.Value, format: string, zones := jq.Zones{}, local := false) -> string {
+	v, s := jq.format_time(h, tm, query.text_borrowed(format), zones, local)
 	if s != .Ok {
 		e := query.take_error(h)
 		defer query.destroy_error(h, &e)
-		return reflect.enum_string(e.time)
+		return reflect.enum_string(jq.Time_Fault(e.sub))
 	}
 	defer query.release(h, v)
 	return query.text_of(v)
@@ -36,22 +38,22 @@ formatted :: proc(h: ^query.Heap, tm: query.Value, format: string, zones := quer
 
 @(private = "file")
 parsed :: proc(h: ^query.Heap, text, format: string) -> string {
-	v, s := query.parse_time(h, query.text_borrowed(text), query.text_borrowed(format), {})
+	v, s := jq.parse_time(h, query.text_borrowed(text), query.text_borrowed(format), {})
 	if s != .Ok {
 		e := query.take_error(h)
 		defer query.destroy_error(h, &e)
-		return reflect.enum_string(e.time)
+		return reflect.enum_string(jq.Time_Fault(e.sub))
 	}
 	defer query.release(h, v)
-	return as_json(h, v)
+	return stdlib_as_json(h, v)
 }
 
 @(test)
 seconds_break_down_on_the_gregorian_calendar :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	testing.expect_value(t, broken_json(h, 0), "[1970,0,1,0,0,0,4,0]")
 	testing.expect_value(t, broken_json(h, 1425599507), "[2015,2,5,23,51,47,4,63]")
@@ -66,27 +68,27 @@ seconds_break_down_on_the_gregorian_calendar :: proc(t: ^testing.T) {
 
 @(test)
 broken_down_time_names_its_instant_again :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	for secs := i64(-3_000_000_000); secs < 5_000_000_000; secs += 86_399 * 97 + 13 {
 		if secs == -1 || secs == -2 {
 			continue
 		}
-		tm, s := query.break_time(h, query.int_value(secs), {}, false)
+		tm, s := jq.break_time(h, query.int_value(secs), {}, false)
 		testing.expect(t, s == .Ok)
-		back, s2 := query.make_time(h, tm)
+		back, s2 := jq.make_time(h, tm)
 		testing.expect(t, s2 == .Ok)
 		testing.expectf(t, query.as_f64(back) == f64(secs), "%d came back as %v", secs, query.as_f64(back))
 		query.release(h, tm)
 		query.release(h, back)
 	}
 	// A time past its fields is normalized: the 32nd of month 13.
-	doc := read_text(t, h, "[2024,13,32,25,61,61]")
+	doc := stdlib_read_json(t, h, "[2024,13,32,25,61,61]")
 	defer query.release(h, doc)
-	secs, s := query.make_time(h, doc)
+	secs, s := jq.make_time(h, doc)
 	testing.expect(t, s == .Ok)
 	testing.expect_value(t, query.as_f64(secs), 1741140121)
 	testing.expect_value(t, formatted(h, doc, "%Y-%m-%d %H:%M:%S"), "2025-03-05 02:02:01")
@@ -94,14 +96,14 @@ broken_down_time_names_its_instant_again :: proc(t: ^testing.T) {
 
 @(test)
 instants_one_and_two_seconds_before_the_epoch_have_no_representation :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	for text, want in ([]string{"[1969,11,31,23,59,59]", "[1969,11,31,23,59,58]", "[1969,11,31,23,59,57]"}) {
-		doc := read_text(t, h, text)
-		secs, s := query.make_time(h, doc)
+		doc := stdlib_read_json(t, h, text)
+		secs, s := jq.make_time(h, doc)
 		if want < 2 {
 			testing.expect_value(t, s, query.Status.Error)
 			e := query.take_error(h)
@@ -117,10 +119,10 @@ instants_one_and_two_seconds_before_the_epoch_have_no_representation :: proc(t: 
 
 @(test)
 strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	at := query.int_value(1700000000)
 	testing.expect_value(t, formatted(h, at, "%j %a %A %b %B %h %U %W %V %G %g %u %w"), "318 Tue Tuesday Nov November Nov 46 46 46 2023 23 2 2")
@@ -147,10 +149,10 @@ strftime_writes_the_c_locale_conversions :: proc(t: ^testing.T) {
 
 @(test)
 strftime_writes_each_conversion_as_jq_does :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	// jq 1.8.2 on glibc (Linux) on 1425599621, each conversion alone.
 	Case :: struct { conversion, want: string }
@@ -170,30 +172,30 @@ strftime_writes_each_conversion_as_jq_does :: proc(t: ^testing.T) {
 
 @(test)
 strftime_refuses_what_is_no_time_or_no_format :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	text := query.text_borrowed("x")
 	testing.expect_value(t, formatted(h, text, "%Y"), "Datetime")
-	bad := read_text(t, h, `[1,2,"a"]`)
+	bad := stdlib_read_json(t, h, `[1,2,"a"]`)
 	defer query.release(h, bad)
 	testing.expect_value(t, formatted(h, bad, "%Y"), "Datetime")
-	v, s := query.format_time(h, query.int_value(0), query.int_value(1), {}, false)
+	v, s := jq.format_time(h, query.int_value(0), query.int_value(1), {}, false)
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
-	testing.expect_value(t, e.time, query.Time_Fault.Format)
+	testing.expect_value(t, jq.Time_Fault(e.sub), jq.Time_Fault.Format)
 	query.destroy_error(h, &e)
 	query.release(h, v)
 }
 
 @(test)
 strftime_stops_writing_at_the_output_limit :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	format, _ := strings.repeat("%99999Y", 2000)
 	defer delete(format)
@@ -203,10 +205,10 @@ strftime_stops_writing_at_the_output_limit :: proc(t: ^testing.T) {
 
 @(test)
 strptime_reads_the_c_locale_conversions :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Z", "%Y-%m-%dT%H:%M:%SZ"), "[2015,2,5,23,51,47,4,63]")
 	testing.expect_value(t, parsed(h, "2015-03-05T23:51:47Z abc", "%Y-%m-%dT%H:%M:%SZ"), `[2015,2,5,23,51,47,4,63," abc"]`)
@@ -238,14 +240,14 @@ strptime_reads_the_c_locale_conversions :: proc(t: ^testing.T) {
 
 @(test)
 a_zone_names_local_time :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	// A zone five and a half hours east, named "IST".
-	zones := query.Zones {
-		at = proc(data: rawptr, secs: i64) -> (query.Zone, bool) {
+	zones := jq.Zones {
+		at = proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 			return {offset = 5 * 3600 + 1800, name = "IST"}, true
 		},
 	}
@@ -253,7 +255,7 @@ a_zone_names_local_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, broken_json(h, 0, zones, false), "[1970,0,1,0,0,0,4,0]")
 	at := query.int_value(86400 * 365)
 	testing.expect_value(t, formatted(h, at, "%H:%M %Z %z %s", zones, true), "05:30 IST +0530 31536000")
-	wall := read_text(t, h, "[1971,0,1,5,30,0]")
+	wall := stdlib_read_json(t, h, "[1971,0,1,5,30,0]")
 	defer query.release(h, wall)
 	testing.expect_value(t, formatted(h, wall, "%s %Z", zones, true), "31536000 IST")
 	testing.expect_value(t, formatted(h, wall, "%s %Z", {}, true), "31555800 UTC")
@@ -261,22 +263,22 @@ a_zone_names_local_time :: proc(t: ^testing.T) {
 
 @(test)
 rfc3339_reads_and_writes_date_times :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	seconds :: proc(h: ^query.Heap, text: string) -> string {
-		v, s := query.rfc3339_seconds(h, query.text_borrowed(text))
+		v, s := jq.rfc3339_seconds(h, query.text_borrowed(text))
 		if s != .Ok {
 			query.clear_error(h)
 			return "<error>"
 		}
 		defer query.release(h, v)
-		return as_json(h, v)
+		return stdlib_as_json(h, v)
 	}
 	text :: proc(h: ^query.Heap, secs: f64) -> string {
-		v, s := query.rfc3339_text(h, query.double_value(secs))
+		v, s := jq.rfc3339_text(h, query.double_value(secs))
 		if s != .Ok {
 			query.clear_error(h)
 			return "<error>"
@@ -306,15 +308,15 @@ rfc3339_reads_and_writes_date_times :: proc(t: ^testing.T) {
 
 @(test)
 a_sorted_array_is_searched_by_halves :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
-	sorted := read_text(t, h, "[0,0,1,2,2,2,3,4,4,4,6,6,6]")
+	sorted := stdlib_read_json(t, h, "[0,0,1,2,2,2,3,4,4,4,6,6,6]")
 	defer query.release(h, sorted)
 	for target in ([]i64{-1, 0, 1, 5, 7}) {
-		at, s := query.search_sorted(h, sorted, query.int_value(target))
+		at, s := jq.search_sorted(h, sorted, query.int_value(target))
 		testing.expect(t, s == .Ok)
 		switch target {
 		case -1:
@@ -330,7 +332,7 @@ a_sorted_array_is_searched_by_halves :: proc(t: ^testing.T) {
 		}
 	}
 	text := query.text_borrowed("aa")
-	_, s := query.search_sorted(h, text, query.int_value(0))
+	_, s := jq.search_sorted(h, text, query.int_value(0))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, e.op, query.Op.Search)
@@ -339,20 +341,20 @@ a_sorted_array_is_searched_by_halves :: proc(t: ^testing.T) {
 
 @(test)
 infinite_seconds_have_no_calendar_date :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	nan, inf := math.nan_f64(), math.inf_f64(1)
 	testing.expect_value(t, broken_json(h, nan), "[1970,0,1,0,0,null,4,0]")
 	testing.expect_value(t, broken_json(h, inf), "<error>")
 	testing.expect_value(t, broken_json(h, -inf), "<error>")
-	r, s := query.rfc3339_text(h, query.double_value(nan))
+	r, s := jq.rfc3339_text(h, query.double_value(nan))
 	testing.expect_value(t, s, query.Status.Error)
 	query.clear_error(h)
 	query.release(h, r)
-	r, s = query.rfc3339_text(h, query.double_value(inf))
+	r, s = jq.rfc3339_text(h, query.double_value(inf))
 	testing.expect_value(t, s, query.Status.Error)
 	query.clear_error(h)
 	query.release(h, r)
@@ -360,14 +362,14 @@ infinite_seconds_have_no_calendar_date :: proc(t: ^testing.T) {
 
 @(test)
 zones_apply_by_instant_and_a_refusing_zone_fails :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	// Eight hours west, then one hour more west from instant 3600 on.
-	changing := query.Zones {
-		at = proc(data: rawptr, secs: i64) -> (query.Zone, bool) {
+	changing := jq.Zones {
+		at = proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 			if secs < 3600 {
 				return {offset = -8 * 3600, name = "PST"}, true
 			}
@@ -379,12 +381,12 @@ zones_apply_by_instant_and_a_refusing_zone_fails :: proc(t: ^testing.T) {
 	testing.expect_value(t, formatted(h, query.int_value(3599), "%H %Z %z", changing, true), "16 PST -0800")
 	testing.expect_value(t, formatted(h, query.int_value(3600), "%H %Z %z", changing, true), "18 PDT -0700")
 
-	refusing := query.Zones {
-		at = proc(data: rawptr, secs: i64) -> (query.Zone, bool) {
+	refusing := jq.Zones {
+		at = proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 			return {}, false
 		},
 	}
-	v, s := query.break_time(h, query.int_value(0), refusing, true)
+	v, s := jq.break_time(h, query.int_value(0), refusing, true)
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, e.op, query.Op.Time)
@@ -394,10 +396,10 @@ zones_apply_by_instant_and_a_refusing_zone_fails :: proc(t: ^testing.T) {
 
 @(test)
 strptime_reads_offsets_zone_names_and_epoch_seconds :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	testing.expect_value(t, parsed(h, "-0800", "%z"), "[1900,0,0,0,0,0,8,367]")
 	testing.expect_value(t, parsed(h, "+05:30", "%z"), "[1900,0,0,0,0,0,8,367]")
@@ -408,28 +410,28 @@ strptime_reads_offsets_zone_names_and_epoch_seconds :: proc(t: ^testing.T) {
 
 @(test)
 searching_an_empty_array_finds_the_slot_before_everything :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	testkit.deadline(t)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
-	empty := read_text(t, h, "[]")
+	empty := stdlib_read_json(t, h, "[]")
 	defer query.release(h, empty)
-	at, s := query.search_sorted(h, empty, query.int_value(1))
+	at, s := jq.search_sorted(h, empty, query.int_value(1))
 	testing.expect_value(t, s, query.Status.Ok)
 	testing.expect_value(t, at, -1)
 }
 
 @(test)
 strftime_fails_with_memory_error_under_budget_and_oom :: proc(t: ^testing.T) {
-	util.deadline(t)
+	testkit.deadline(t)
 	// Tight memory budget fails with .Memory rather than silently truncating output.
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
+	x: Stdlib_Heap
+	stdlib_heap_start(&x)
+	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	h.limit = h.used + 16
-	v, s := query.format_time(h, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
+	v, s := jq.format_time(h, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
 	testing.expect_value(t, s, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(h)
@@ -446,7 +448,7 @@ strftime_fails_with_memory_error_under_budget_and_oom :: proc(t: ^testing.T) {
 		hh: query.Heap
 		query.heap_init(&hh, alloc)
 		defer query.heap_destroy(&hh)
-		out, fs := query.format_time(&hh, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
+		out, fs := jq.format_time(&hh, query.int_value(1425599507), query.text_borrowed("%c %F %T %z"), {}, false)
 		if fs != .Ok {
 			if hh.err.kind != .Memory {
 				st.wrong += 1

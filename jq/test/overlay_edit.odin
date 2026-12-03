@@ -522,3 +522,183 @@ css_over_overlay_dirtied_mid_iteration_is_safe_and_leak_free :: proc(t: ^testing
 		len(track.bad_free_array),
 	)
 }
+
+@(test)
+multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	{
+		// 1. Two independent overlays live on one Heap (`$other` global + input `.`): reading and mutating
+		//    `$other` must never redirect or corrupt fact writes or commits on input `.`, and `h.write_fact_data`
+		//    must remain untouched.
+		in_src := transmute([]u8)string("{\n  // in note\n  \"a\": 1,\n  \"b\": 2\n}\n")
+		other_src := transmute([]u8)string("{\n  // other note\n  \"x\": 10,\n  \"y\": 20\n}\n")
+		in_doc, in_err := json.build(in_src, .Jsonc, {}, alloc)
+		testing.expect(t, in_err == nil)
+		other_doc, other_err := json.build(other_src, .Jsonc, {}, alloc)
+		testing.expect(t, other_err == nil)
+
+		prog, perrs := jq.compile(
+			`($other | .x = 99 | .x.@comment = "other edit") as $m | .a = $m.x | .a.@comment = "in edit" | .b = $other.y`,
+			{variables = {"other"}},
+			alloc,
+		)
+		defer jq.destroy_program(prog)
+		testing.expect_value(t, len(perrs), 0)
+
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+
+		in_val, _, in_st := query.overlay_from_doc(&h, in_doc, doc_owned = true)
+		testing.expect_value(t, in_st, query.Status.Ok)
+		other_val, other_ov, other_st := query.overlay_from_doc(&h, other_doc, doc_owned = true)
+		testing.expect_value(t, other_st, query.Status.Ok)
+		defer query.release(&h, other_val)
+		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
+
+		globals := [3]query.Value{query.NULL, query.NULL, other_val}
+		run: jq.Run
+		jq.run_init(&run, prog, &h, globals[:])
+		defer jq.run_destroy(&run)
+		outs := Outputs{h = &h}
+		defer delete(outs.vals)
+
+		end := jq.run_value(&run, in_val, collect, &outs)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, len(outs.vals), 1)
+		defer for v in outs.vals {
+			query.release(&h, v)
+		}
+		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
+		testing.expect(t, !other_ov.dirty)
+
+		out_ov, ok := query.value_overlay(outs.vals[0])
+		testing.expect(t, ok)
+		res, cerr := json.commit(out_ov, .Jsonc, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  // in edit\n  \"a\": 99,\n  \"b\": 20\n}\n")
+
+		// `$other` remained untouched with its original comment and value.
+		ox, oxs := query.member(&h, other_val, "x")
+		testing.expect_value(t, oxs, query.Status.Ok)
+		defer query.release(&h, ox)
+		oxc, oxcs := query.fact_read(&h, ox, .Comment)
+		testing.expect_value(t, oxcs, query.Status.Ok)
+		defer query.release(&h, oxc)
+		buf := make([dynamic]u8, alloc)
+		defer delete(buf)
+		testing.expect_value(t, query.write_json(&h, &buf, oxc), query.Status.Ok)
+		testing.expect_value(t, string(buf[:]), `["other note"]`)
+	}
+
+	{
+		// 2. Fact write on a constructed object (`{x: 1} | .@style = "flow"`) alongside an input overlay
+		//    must leave both values isolated with their own overlays and facts.
+		in_src := transmute([]u8)string("{\n  // keep me\n  \"a\": 1\n}\n")
+		in_doc, in_err := json.build(in_src, .Jsonc, {}, alloc)
+		testing.expect(t, in_err == nil)
+
+		prog, perrs := jq.compile(`[({x: 1} | .@style = "flow"), (.a.@comment = "updated")]`, {}, alloc)
+		defer jq.destroy_program(prog)
+		testing.expect_value(t, len(perrs), 0)
+
+		h: query.Heap
+		query.heap_init(&h, alloc)
+		defer query.heap_destroy(&h)
+
+		in_val, _, in_st := query.overlay_from_doc(&h, in_doc, doc_owned = true)
+		testing.expect_value(t, in_st, query.Status.Ok)
+
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		defer jq.run_destroy(&run)
+		outs := Outputs{h = &h}
+		defer delete(outs.vals)
+
+		end := jq.run_value(&run, in_val, collect, &outs)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, len(outs.vals), 1)
+		defer for v in outs.vals {
+			query.release(&h, v)
+		}
+		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
+
+		built_el, s0 := query.element(&h, outs.vals[0], 0)
+		testing.expect_value(t, s0, query.Status.Ok)
+		defer query.release(&h, built_el)
+		st_fact, sfs := query.fact_read(&h, built_el, .Style)
+		testing.expect_value(t, sfs, query.Status.Ok)
+		defer query.release(&h, st_fact)
+		testing.expect_value(t, query.text_of(st_fact), "flow")
+
+		in_el, s1 := query.element(&h, outs.vals[0], 1)
+		testing.expect_value(t, s1, query.Status.Ok)
+		defer query.release(&h, in_el)
+		out_ov, ok := query.value_overlay(in_el)
+		testing.expect(t, ok)
+		res, cerr := json.commit(out_ov, .Jsonc, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  // updated\n  \"a\": 1\n}\n")
+	}
+
+	{
+		// 3. Comment-free overlay edits (`reverse`, `del(.[0])`) with `h.write_fact == nil` must NOT detach
+		//    plain scalars: provenance stays intact for `reconcile_overlay` / `reconcile_array` in-place splices.
+		for c in ([?][2]string{
+			{`reverse`, "[\n  3,\n  2,\n  1\n]\n"},
+			{`del(.[0])`, "[\n  2,\n  3\n]\n"},
+		}) {
+			in_src := transmute([]u8)string("[\n  1,\n  2,\n  3\n]\n")
+			in_doc, in_err := json.build(in_src, .Json, {}, alloc)
+			testing.expect(t, in_err == nil)
+
+			prog, perrs := jq.compile(c[0], {}, alloc)
+			defer jq.destroy_program(prog)
+			testing.expect_value(t, len(perrs), 0)
+
+			h: query.Heap
+			query.heap_init(&h, alloc)
+			defer query.heap_destroy(&h)
+
+			in_val, ov, in_st := query.overlay_from_doc(&h, in_doc, doc_owned = true)
+			testing.expect_value(t, in_st, query.Status.Ok)
+			keep := query.retain(in_val)
+			defer query.release(&h, keep)
+
+			run: jq.Run
+			jq.run_init(&run, prog, &h, nil)
+			defer jq.run_destroy(&run)
+			outs := Outputs{h = &h}
+			defer delete(outs.vals)
+
+			end := jq.run_value(&run, in_val, collect, &outs)
+			testing.expect_value(t, end, jq.Run_End.Done)
+			testing.expect_value(t, len(outs.vals), 1)
+			defer for v in outs.vals {
+				query.release(&h, v)
+			}
+			testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
+			testing.expect(t, query.reconcile_overlay(&h, ov, outs.vals[0]) == nil)
+
+			res, cerr := json.commit(ov, .Json, {}, alloc)
+			testing.expect(t, cerr == nil)
+			defer edit.destroy_commit_result(&res)
+			testing.expectf(t, string(res.bytes) == c[1], "%s: got %q want %q", c[0], string(res.bytes), c[1])
+		}
+	}
+
+	testing.expectf(
+		t,
+		len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+		"leaks=%d bad_frees=%d",
+		len(track.allocation_map),
+		len(track.bad_free_array),
+	)
+}

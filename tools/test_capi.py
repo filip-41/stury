@@ -151,6 +151,12 @@ def rpath_flags(lib_dir: pathlib.Path) -> list[str]:
     return [f"-Wl,-rpath,{lib_dir}"]
 
 
+def pthread_flags() -> list[str]:
+    if platform.system() == "Windows":
+        return []
+    return ["-pthread"]
+
+
 def run_py_extra_formats(lib_path: pathlib.Path) -> None:
     """Verifies YAML, HTML, and MessagePack through libstury via Python ctypes."""
     print("== run Python ctypes smoke for YAML, HTML, and MessagePack")
@@ -291,6 +297,7 @@ def main() -> int:
                 "-pedantic",
                 str(C_TEST_SRC),
                 str(lib_link),
+                *pthread_flags(),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_c99),
@@ -310,6 +317,7 @@ def main() -> int:
                 "-Werror",
                 str(C_TEST_SRC),
                 str(lib_link),
+                *pthread_flags(),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_c11),
@@ -333,6 +341,7 @@ def main() -> int:
                 "-x",
                 "none",
                 str(lib_link),
+                *pthread_flags(),
                 *rpath_flags(tmp),
                 "-o",
                 str(bin_cxx11),
@@ -400,6 +409,7 @@ def main() -> int:
                     "-fsanitize=address",
                     str(C_TEST_SRC),
                     str(lib_asan_link),
+                    *pthread_flags(),
                     *rpath_flags(asan_dir),
                     "-o",
                     str(bin_asan),

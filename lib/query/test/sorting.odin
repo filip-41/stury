@@ -112,53 +112,6 @@ runs_by_many_equal_strings_groups_in_key_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, as_json(h, firsts), `[3,2,1,4,0]`)
 }
 
-// The quantiles of a long unsorted array of document numbers are those of the sorted array.
-@(test)
-quantile_by_selection_equals_the_sorted_array :: proc(t: ^testing.T) {
-	util.deadline(t)
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
-	text: strings.Builder
-	strings.builder_init(&text, context.temp_allocator)
-	strings.write_byte(&text, '[')
-	seed := u32(12345)
-	for i in 0 ..< 301 {
-		seed = seed * 1664525 + 1013904223
-		strings.write_string(&text, "," if i > 0 else "")
-		if seed % 3 == 0 {
-			fmt.sbprintf(&text, "%d.5", seed >> 20)
-		} else {
-			fmt.sbprintf(&text, "%d", seed >> 20)
-		}
-	}
-	strings.write_byte(&text, ']')
-	nums := read_text(t, h, strings.to_string(text))
-	defer query.release(h, nums)
-	sorted, ss := query.sort_by(h, nums)
-	testing.expect_value(t, ss, query.Status.Ok)
-	defer query.release(h, sorted)
-	items := query.items_of(sorted)
-	for p in ([?]f64{0, 0.1, 0.25, 0.5, 0.75, 0.9, 1}) {
-		got, s := query.quantile(h, nums, query.double_value(p))
-		testing.expect_value(t, s, query.Status.Ok)
-		at := f64(len(items) - 1) * p
-		lo := int(at)
-		want := query.as_f64(items[lo])
-		if f64(lo) < at {
-			want += (query.as_f64(items[lo + 1]) - want) * (at - f64(lo))
-		}
-		testing.expectf(t, abs(query.as_f64(got) - want) < 1e-9, "p=%v got %v want %v", p, query.as_f64(got), want)
-		query.release(h, got)
-	}
-	small := read_text(t, h, `[5,1,4,2]`)
-	defer query.release(h, small)
-	m, ms := query.median(h, small)
-	testing.expect_value(t, ms, query.Status.Ok)
-	testing.expect_value(t, as_json(h, m), `3`)
-}
-
 // Comparing or sorting a wide document big integer against a .Big integer propagates OOM cleanly instead of returning
 // .Ok with a corrupted sort order.
 @(test)

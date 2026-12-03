@@ -310,7 +310,7 @@ make_exec_opts :: proc(
 	fast_each := sh.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
 	collect_compact := sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && o.compact && is_plain_json_output(o, cfg)
 	need_idx := sh.need_record_index
-	fast_main := sh.fast_json if (sh.ident_main || sh.direct_num_pred.active || (plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None)) else .None
+	fast_main := sh.fast_json if (sh.ident_main || (plan != nil && plan.hints.conditional.active && (plan.hints.conditional.cmp.op != .None || plan.hints.conditional.num_pred.active))) else .None
 	return {
 		eval                  = eval_jq_doc,
 		eval_ctx              = worker,
@@ -320,7 +320,6 @@ make_exec_opts :: proc(
 		emit_spine_length     = emit_jq_spine_length if has_count else nil,
 		pred_eval             = eval_jq_pred if sh.pred_prog != nil else nil,
 		pred_ctx              = sh if sh.pred_prog != nil else nil,
-		direct_num_pred       = sh.direct_num_pred,
 		direct_tabular_cond   = direct_tab_cond,
 		spine_collect         = eval_spine_collect if sh.tail_prog != nil else nil,
 		on_bad_record         = bad_cb if skip_active else nil,

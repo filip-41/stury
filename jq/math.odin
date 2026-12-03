@@ -46,9 +46,9 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	case "sqrt": r = math.sqrt(a)
 	case "cbrt": r = math.cbrt(a)
 	case "exp": r = math.exp(a)
-	case "exp2": r = query.math_exp2(a)
+	case "exp2": r = math_exp2(a)
 	case "exp10": r = math.pow(10, a)
-	case "expm1": r = query.math_expm1(a)
+	case "expm1": r = math_expm1(a)
 	case "log": r = math.ln(a)
 	case "log2": r = math.log2(a)
 	case "log10": r = math.log10(a)
@@ -70,10 +70,10 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	case "atanh": r = math.atanh(a)
 	case "erf": r = math.erf(a)
 	case "erfc": r = math.erfc(a)
-	case "j0": r = query.bessel_j0(a)
-	case "j1": r = query.bessel_j1(a)
-	case "y0": r = query.bessel_y0(a)
-	case "y1": r = query.bessel_y1(a)
+	case "j0": r = bessel_j0(a)
+	case "j1": r = bessel_j1(a)
+	case "y0": r = bessel_y0(a)
+	case "y1": r = bessel_y1(a)
 	case "significand":
 		if a == 0 || math.is_inf(a) || math.is_nan(a) {
 			r = a
@@ -98,9 +98,9 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 		} else {
 			r = math.ldexp(a, int_of(c))
 		}
-	case "jn": r = query.bessel_jn(int_of(a), c)
-	case "yn": r = query.bessel_yn(int_of(a), c)
-	case "fma": r = query.math_fma(a, c, d)
+	case "jn": r = bessel_jn(int_of(a), c)
+	case "yn": r = bessel_yn(int_of(a), c)
+	case "fma": r = math_fma(a, c, d)
 	case:
 		return query.NULL, raise_text(m, "math function not available")
 	}

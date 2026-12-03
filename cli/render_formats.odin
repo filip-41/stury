@@ -212,19 +212,18 @@ write_value_as_format :: proc(
 	if rkind == .None {
 		entry, found := engine.entry_of_spec(to)
 		if found && !entry.tabular {
-			ov_ob := (^query.Overlay_Block)(v.p) if v.kind == .Overlay else (^query.Overlay_Block)(h.write_fact_data)
-			if ov_ob != nil && ov_ob.ov != nil && ov_ob.ov.base != nil {
-				if v.kind == .Overlay && !ov_ob.ov.dirty && ov_ob.doc_block != nil {
-					if en, ok := engine.edit_get_node_by_idx(ov_ob.ov, v.n); ok && en.base != tape.NO_NODE {
+			if ov, ov_h, is_ov := query.overlay_handle(v); is_ov && ov != nil && ov.base != nil {
+				if !ov.dirty {
+					if en, ok := engine.edit_get_node_by_idx(ov, ov_h.idx); ok && en.base != tape.NO_NODE {
 						lo := wopts
 						lo.node = en.base
-						if dok, ref, dmsg := emit_doc_direct(&ov_ob.doc_block.doc, to, lo, out, sink_w, alloc); dok || !ref {
+						if dok, ref, dmsg := emit_doc_direct(ov.base, to, lo, out, sink_w, alloc); dok || !ref {
 							return dok, dmsg
 						}
 					}
-				} else if !wopts.sort_keys && !wopts.ascii && entry.format == ov_ob.ov.base.format && (ov_ob.ov.dirty || v.kind == .Overlay) {
+				} else if !wopts.sort_keys && !wopts.ascii && entry.format == ov.base.format {
 					yopts, _ := wopts.format.(tape.Yaml_Options)
-					if cres, cerr := engine.reconcile_edit(h, ov_ob.ov, v, to, {indent = wopts.indent, tab = wopts.tab}, alloc, yopts); cerr == nil {
+					if cres, cerr := engine.reconcile_edit(h, ov, v, to, {indent = wopts.indent, tab = wopts.tab}, alloc, yopts); cerr == nil {
 						defer engine.destroy_commit_result(&cres)
 						if sink_w.procedure != nil {
 							if write_all_to(sink_w, cres.bytes) { return true, "" }

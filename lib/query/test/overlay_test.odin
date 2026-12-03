@@ -193,7 +193,8 @@ overlay_big_int_escaped_strings_patch_cow_and_lifetime :: proc(t: ^testing.T) {
 		// The overlay's document holds the exact big integer and the escaped string.
 		testing.expect_value(t, as_json(h, root), `{"s":"hi\n\"there\"","n":123456789012345678901234567890}`)
 
-		// Releasing `root` MUST clear `h.write_fact` / `h.write_fact_data`!
+		// Overlay creation and reads must never populate ambient `h.write_fact` / `h.write_fact_data`.
+		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
 		query.release(h, root)
 		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
 	}

@@ -1,7 +1,8 @@
-package query
+package jq
 
 import "core:math"
 import "core:strings"
+import "stury:lib/query"
 
 @(private, rodata)
 TIME_WEEKDAYS := [7]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
@@ -52,7 +53,7 @@ Zones :: struct {
 @(private)
 UTC :: Zone{name = "UTC"}
 
-// What a time operation's error says in `Error.time`, with `op` `.Time`.
+// What a time operation's error says in `Error.sub`, with `op` `.Time`.
 Time_Fault :: enum u8 {
 	None,
 	Number, // the input is no number
@@ -70,9 +71,9 @@ Time_Fault :: enum u8 {
 }
 
 @(private, cold)
-fail_time :: proc(h: ^Heap, kind: Error_Kind, fault: Time_Fault, a := ABSENT, b := ABSENT) -> Status {
-	status := fail(h, kind, .Time, a, b)
-	h.err.time = fault
+fail_time :: proc(h: ^query.Heap, kind: query.Error_Kind, fault: Time_Fault, a := query.ABSENT, b := query.ABSENT) -> query.Status {
+	status := query.fail(h, kind, .Time, a, b)
+	h.err.sub = u8(fault)
 	return status
 }
 
@@ -176,18 +177,18 @@ local_instant :: proc(zones: Zones, c: Civil) -> (t: i64, z: Zone, ok: bool) {
 
 // Broken-down time as its array value: the second carries `frac`, the fraction of the input.
 @(private)
-civil_value :: proc(h: ^Heap, c: Civil, frac: f64) -> (res: Value, status: Status) {
-	out := make_array(h, 8) or_return
+civil_value :: proc(h: ^query.Heap, c: Civil, frac: f64) -> (res: query.Value, status: query.Status) {
+	out := query.make_array(h, 8) or_return
 	defer if status != .Ok {
-		release(h, out)
+		query.release(h, out)
 	}
 	fields := [8]i64{c.year, c.mon, c.mday, c.hour, c.min, c.sec, c.wday, c.yday}
 	for n, i in fields {
-		x := int_value(n)
+		x := query.int_value(n)
 		if i == 5 && frac != 0 {
-			x = double_value(f64(n) + frac)
+			x = query.double_value(f64(n) + frac)
 		}
-		append_owned(h, &out, x) or_return
+		query.append_owned(h, &out, x) or_return
 	}
 	return out, .Ok
 }
@@ -204,12 +205,12 @@ Instant :: struct {
 // Number `v`, seconds since the epoch cut toward zero, as an instant in UTC or in the local zone. A number past what
 // a year can hold is a `.Range` error.
 @(private)
-instant_of :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (at: Instant, status: Status) {
-	if !is_number(v) {
+instant_of :: proc(h: ^query.Heap, v: query.Value, zones: Zones, local: bool) -> (at: Instant, status: query.Status) {
+	if !query.is_number(v) {
 		return {}, fail_time(h, .Types, .Number, v)
 	}
-	f := as_f64(v)
-	at.secs = trunc_i64(v)
+	f := query.as_f64(v)
+	at.secs = query.trunc_i64(v)
 	at.frac = f - math.floor(f)
 	at.zone = UTC
 	ok := true
@@ -230,7 +231,7 @@ instant_of :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (at: Instan
 
 // The broken-down time of number `v`, seconds since the epoch, in UTC or in the local zone, the fraction kept in
 // the seconds.
-break_time :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (res: Value, status: Status) {
+break_time :: proc(h: ^query.Heap, v: query.Value, zones: Zones, local: bool) -> (res: query.Value, status: query.Status) {
 	at := instant_of(h, v, zones, local) or_return
 	return civil_value(h, at.civil, at.frac)
 }
@@ -238,16 +239,16 @@ break_time :: proc(h: ^Heap, v: Value, zones: Zones, local: bool) -> (res: Value
 // The broken-down time in array `v`, each field a number cut toward zero into a C `int`, a missing one 0 (the year
 // 1900) and one past the eighth ignored; false when an element is not a number.
 @(private)
-civil_of_array :: proc(h: ^Heap, v: Value) -> (c: Civil, ok: bool, status: Status) {
+civil_of_array :: proc(h: ^query.Heap, v: query.Value) -> (c: Civil, ok: bool, status: query.Status) {
 	fields: [8]i64
-	for i in 0 ..< min(8, length_of(h, v)) {
-		x := element(h, v, i) or_return
-		defer release(h, x)
-		if !is_number(x) || math.is_nan(as_f64(x)) {
+	for i in 0 ..< min(8, query.length_of(h, v)) {
+		x := query.element(h, v, i) or_return
+		defer query.release(h, x)
+		if !query.is_number(x) || math.is_nan(query.as_f64(x)) {
 			return {}, false, .Ok
 		}
 		// The year is the C `int` that counts from 1900.
-		d := as_f64(x) - 1900 if i == 0 else as_f64(x)
+		d := query.as_f64(x) - 1900 if i == 0 else query.as_f64(x)
 		fields[i] = i64(clamp(d, f64(min(i32)), f64(max(i32))))
 	}
 	fields[0] += 1900
@@ -256,20 +257,20 @@ civil_of_array :: proc(h: ^Heap, v: Value) -> (c: Civil, ok: bool, status: Statu
 
 // The seconds since the epoch of broken-down time `v`, in UTC, as an integer. A time past a C `int` of years, and
 // the instants one and two seconds before the epoch, which timegm cannot tell from its error values, name no instant.
-make_time :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	if type_of(v) != .Array {
-		return NULL, fail_time(h, .Types, .Array, v)
+make_time :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
+	if query.type_of(v) != .Array {
+		return query.NULL, fail_time(h, .Types, .Array, v)
 	}
 	c, ok := civil_of_array(h, v) or_return
 	if !ok {
-		return NULL, fail_time(h, .Types, .Datetime, v)
+		return query.NULL, fail_time(h, .Types, .Datetime, v)
 	}
 	t, fits := civil_normalize(&c)
 	if !fits || t == -1 {
-		return NULL, fail_time(h, .Range, .Representation, v)
+		return query.NULL, fail_time(h, .Range, .Representation, v)
 	}
 	if t == -2 {
-		return NULL, fail_time(h, .Range, .Unsupported, v)
+		return query.NULL, fail_time(h, .Range, .Unsupported, v)
 	}
-	return int_value(t) if abs(t) <= 1 << 53 else double_value(f64(t)), .Ok
+	return query.int_value(t) if abs(t) <= 1 << 53 else query.double_value(f64(t)), .Ok
 }

@@ -36,18 +36,23 @@ Part :: struct {
 
 @(private = "file")
 Gen :: struct {
-	d:       ^rules.Description,
-	state:   u64,
-	extra:   int,
-	room:    int,
-	culprit: rules.Node_Index,
-	scratch: runtime.Allocator,
-	eval:    ^mem.Dynamic_Arena,
-	eval_a:  runtime.Allocator,
-	backing: runtime.Allocator,
+	d:          ^rules.Description,
+	state:      u64,
+	extra:      int,
+	room:       int,
+	culprit:    rules.Node_Index,
+	scratch:    runtime.Allocator,
+	eval:       ^mem.Dynamic_Arena,
+	eval_a:     runtime.Allocator,
+	backing:    runtime.Allocator,
+	// Lazily initialized when a schema samples strings with `pattern`.
+	re_arena:   mem.Dynamic_Arena,
+	re_init:    bool,
+	patterns:   rules.Programs,
+	re_scratch: regex.Scratch,
 	// The last sample `eval_sample` accepted, built on the eval arena, which holds it until the next evaluation.
-	tokens:  write.Token_Tape,
-	doc:     tape.Document,
+	tokens:     write.Token_Tape,
+	doc:        tape.Document,
 }
 
 @(private = "file")
@@ -88,6 +93,10 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 		eval    = &eval_arena,
 		eval_a  = mem.dynamic_arena_allocator(&eval_arena),
 		backing = allocator,
+	}
+	defer if g.re_init {
+		regex.scratch_destroy(&g.re_scratch)
+		mem.dynamic_arena_destroy(&g.re_arena)
 	}
 
 	for _ in 0 ..< max(opts.count, 1) {
@@ -272,10 +281,24 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 		for p in given { if p.node != rules.NONE { g.culprit = p.node } }
 	}
 	if depth < -6 || !spend(g, 1) { return }
-	all := make([dynamic]Part, g.scratch)
-	seen: map[rules.Node_Index]struct{}
-	for p in given {
-		if !flatten_parts(g, &all, &seen, p.node, 0) { return }
+	all: []Part
+	single_rule: [1]^rules.Rules
+	list: []^rules.Rules
+	if len(given) == 1 && given[0].node != rules.NONE {
+		n := &g.d.nodes[given[0].node]
+		if n.ref == nil && n.dynamic_ref == nil && len(n.all_of) == 0 && len(n.any_of) == 0 && len(n.one_of) == 0 && n.cond.test == nil {
+			all = given
+			single_rule[0] = &n.rules
+			list = single_rule[:]
+		}
+	}
+	if all == nil {
+		all_dyn := make([dynamic]Part, g.scratch)
+		seen: map[rules.Node_Index]struct{}
+		for p in given {
+			if !flatten_parts(g, &all_dyn, &seen, p.node, 0) { return }
+		}
+		all = all_dyn[:]
 	}
 	for p in all {
 		if p.node == rules.NONE { continue }
@@ -301,18 +324,26 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 			at -= 1
 		}
 	}
-	list := make([dynamic]^rules.Rules, g.scratch)
-	for &p in all {
-		if p.node != rules.NONE { append(&list, &g.d.nodes[p.node].rules) }
+	if list == nil {
+		if len(all) == 1 && all[0].node != rules.NONE {
+			single_rule[0] = &g.d.nodes[all[0].node].rules
+			list = single_rule[:]
+		} else {
+			list_dyn := make([dynamic]^rules.Rules, 0, len(all), g.scratch)
+			for p in all {
+				if p.node != rules.NONE { append(&list_dyn, &g.d.nodes[p.node].rules) }
+			}
+			list = list_dyn[:]
+		}
 	}
 	switch kind {
 	case .Null:            return rules.Null{}, true
 	case .Bool:            return below(g, 2) == 0, true
-	case .Integer, .Number: return draw_number(g, list[:], kind == .Integer)
-	case .String:          return draw_string(g, list[:])
+	case .Integer, .Number: return draw_number(g, list, kind == .Integer)
+	case .String:          return draw_string(g, list)
 	case .Bytes:           return rules.Bytes(nil), false
-	case .Array:           return draw_array(g, list[:], all[:], depth)
-	case .Object:          return draw_object(g, all[:], list[:], depth)
+	case .Array:           return draw_array(g, list, all, depth)
+	case .Object:          return draw_object(g, all, list, depth)
 	}
 	return
 }
@@ -470,6 +501,25 @@ draw_stepped :: proc(g: ^Gen, mantissa: u128, exp: int, lo, hi: f64, lo_txt, hi_
 }
 
 @(private = "file")
+sample_pattern_regex :: proc(g: ^Gen, pattern: string) -> ^regex.Regex {
+	if !g.re_init {
+		mem.dynamic_arena_init(&g.re_arena, g.backing, g.backing)
+		re_a := mem.dynamic_arena_allocator(&g.re_arena)
+		g.patterns = make(rules.Programs, 8, re_a)
+		sc, serr := regex.scratch_make(g.backing)
+		if serr.kind != .None {
+			mem.dynamic_arena_destroy(&g.re_arena)
+			return nil
+		}
+		g.re_scratch = sc
+		g.re_init = true
+	}
+	re, rerr := rules.program_of(&g.patterns, pattern, mem.dynamic_arena_allocator(&g.re_arena), g.backing, automaton = false)
+	if rerr.kind != .None { return nil }
+	return re
+}
+
+@(private = "file")
 draw_string :: proc(g: ^Gen, list: []^rules.Rules) -> (v: rules.Value, ok: bool) {
 	lo, hi, pattern, format := u64(0), max(u64), "", ""
 	for r in list {
@@ -478,13 +528,18 @@ draw_string :: proc(g: ^Gen, list: []^rules.Rules) -> (v: rules.Value, ok: bool)
 		if format == "" { format = r.format }
 	}
 	if lo > hi || lo > u64(max(g.room, 0)) { return }
-	for tries in 0 ..< 8 {
+	re := sample_pattern_regex(g, pattern) if pattern != "" else nil
+	max_tries := 16 if pattern != "" else 1
+	for tries in 0 ..< max_tries {
 		s := ""
 		if pattern != "" {
-			least := int(lo) + below(g, 1 + int(min(hi - lo, u64(4 + g.extra))))
-			sampled, rerr := regex.sample(pattern, &g.state, g.extra + tries, least, g.scratch, g.backing)
+			sampled, rerr := regex.sample(pattern, &g.state, g.extra + tries, int(lo), g.scratch, g.backing)
 			if rerr.kind != .None { return }
 			s = sampled
+			if re != nil {
+				hit, serr := regex.search(re, s, 0, nil, &g.re_scratch, 10_000)
+				if serr.kind != .None || !hit { continue }
+			}
 		} else {
 			if format != "" { s = format_text(g, format) }
 			if s == "" { s = rand_letters(g, max(int(lo), 1 if hi > 0 else 0) + below(g, 1 + int(min(hi - lo, u64(4 + g.extra))))) }

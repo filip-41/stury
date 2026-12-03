@@ -1,4 +1,4 @@
-package query
+package jq
 
 import "base:intrinsics"
 import "core:math"
@@ -300,23 +300,6 @@ math_exp2 :: proc(x: f64) -> f64 {
 	}
 	scale := transmute(f64)sbits
 	return scale + scale * tmp
-}
-
-// `x` times two to the power the exponent `fn`, as glibc's scalb: a non-integer exponent gives NaN.
-math_scalb :: proc(x, fn: f64) -> f64 {
-	switch {
-	case math.is_nan(x) || math.is_nan(fn):
-		return x * fn
-	case math.is_inf(fn):
-		return x * fn if fn > 0 else x / -fn
-	case math.floor(fn) != fn:
-		return math.nan_f64()
-	case fn > 65000:
-		return math.ldexp(x, 65000)
-	case fn < -65000:
-		return math.ldexp(x, -65000)
-	}
-	return math.ldexp(x, int(fn))
 }
 
 @(private = "file")

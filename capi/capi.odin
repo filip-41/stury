@@ -16,6 +16,7 @@ import ops_write "stury:lib/ops/write"
 @(private = "file")
 VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
 STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && ((VERSION_DEFINE[0] == '"' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '"') || (VERSION_DEFINE[0] == '\'' && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == '\'')) else VERSION_DEFINE
+STURY_ABI_VERSION :: u32(1)
 
 STURY_FORMAT_JSON               :: u32(0)
 STURY_FORMAT_JSONC              :: u32(1)
@@ -101,52 +102,8 @@ Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
 #assert(len(engine.Format_Id) == 19)
-#assert(STURY_FORMAT_JSON == u32(engine.Format_Id.Json))
-#assert(STURY_FORMAT_JSONC == u32(engine.Format_Id.Jsonc))
-#assert(STURY_FORMAT_JSON5 == u32(engine.Format_Id.Json5))
-#assert(STURY_FORMAT_TOML_1_0 == u32(engine.Format_Id.Toml_1_0))
-#assert(STURY_FORMAT_TOML_1_1 == u32(engine.Format_Id.Toml_1_1))
-#assert(STURY_FORMAT_XML == u32(engine.Format_Id.Xml))
-#assert(STURY_FORMAT_CSV == u32(engine.Format_Id.Csv))
-#assert(STURY_FORMAT_TSV == u32(engine.Format_Id.Tsv))
-#assert(STURY_FORMAT_PLAIN == u32(engine.Format_Id.Plain))
-#assert(STURY_FORMAT_CBOR == u32(engine.Format_Id.Cbor))
-#assert(STURY_FORMAT_CBOR_PREFERRED == u32(engine.Format_Id.Cbor_Preferred))
-#assert(STURY_FORMAT_CBOR_DETERMINISTIC == u32(engine.Format_Id.Cbor_Deterministic))
-#assert(STURY_FORMAT_CBOR_LENGTH_FIRST == u32(engine.Format_Id.Cbor_Length_First))
-#assert(STURY_FORMAT_YAML == u32(engine.Format_Id.Yaml))
-#assert(STURY_FORMAT_YAML_MERGE == u32(engine.Format_Id.Yaml_Merge))
-#assert(STURY_FORMAT_HTML == u32(engine.Format_Id.Html))
-#assert(STURY_FORMAT_HTML_FRAGMENT == u32(engine.Format_Id.Html_Fragment))
-#assert(STURY_FORMAT_MSGPACK == u32(engine.Format_Id.Msgpack))
-#assert(STURY_FORMAT_MSGPACK_COMPACT == u32(engine.Format_Id.Msgpack_Compact))
-#assert(size_of(tape.Caps) == size_of(u32))
 #assert(len(tape.Cap) == 5)
-#assert(STURY_CAP_REWALK == u32(1) << u32(tape.Cap.Rewalk))
-#assert(STURY_CAP_NAMES_AHEAD == u32(1) << u32(tape.Cap.Names_Ahead))
-#assert(STURY_CAP_BINARY == u32(1) << u32(tape.Cap.Binary))
-#assert(STURY_CAP_JSON_NUMBERS == u32(1) << u32(tape.Cap.Json_Numbers))
-#assert(STURY_CAP_WALKS_ALONE == u32(1) << u32(tape.Cap.Walks_Alone))
-
-#assert(size_of(tape.Facts) == size_of(u32))
 #assert(len(tape.Fact_Kind) == 17)
-#assert(STURY_FACT_COMMENT == u32(1) << u32(tape.Fact_Kind.Comment))
-#assert(STURY_FACT_COMMENT_INLINE == u32(1) << u32(tape.Fact_Kind.Comment_Inline))
-#assert(STURY_FACT_COMMENT_FOOT == u32(1) << u32(tape.Fact_Kind.Comment_Foot))
-#assert(STURY_FACT_TAG == u32(1) << u32(tape.Fact_Kind.Tag))
-#assert(STURY_FACT_TAG_NUMBER == u32(1) << u32(tape.Fact_Kind.Tag_Number))
-#assert(STURY_FACT_ANCHOR == u32(1) << u32(tape.Fact_Kind.Anchor))
-#assert(STURY_FACT_ALIAS == u32(1) << u32(tape.Fact_Kind.Alias))
-#assert(STURY_FACT_INSTRUCTION == u32(1) << u32(tape.Fact_Kind.Instruction))
-#assert(STURY_FACT_INSTRUCTION_FOOT == u32(1) << u32(tape.Fact_Kind.Instruction_Foot))
-#assert(STURY_FACT_DOCTYPE == u32(1) << u32(tape.Fact_Kind.Doctype))
-#assert(STURY_FACT_DIRECTIVE == u32(1) << u32(tape.Fact_Kind.Directive))
-#assert(STURY_FACT_ATTRIBUTE == u32(1) << u32(tape.Fact_Kind.Attribute))
-#assert(STURY_FACT_NAMESPACE == u32(1) << u32(tape.Fact_Kind.Namespace))
-#assert(STURY_FACT_STYLE == u32(1) << u32(tape.Fact_Kind.Style))
-#assert(STURY_FACT_NAME == u32(1) << u32(tape.Fact_Kind.Name))
-#assert(STURY_FACT_CONTENT == u32(1) << u32(tape.Fact_Kind.Content))
-#assert(STURY_FACT_ABSENT == u32(1) << u32(tape.Fact_Kind.Absent))
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
 
@@ -185,22 +142,105 @@ c_string :: proc "contextless" (p: [^]u8, n: c.size_t) -> (out: string, ok: bool
 	return string(b), true
 }
 
+// Explicit stable mappings between C ABI constants and internal Odin enums/bit_sets so
+// reordering internal Odin enum variants can never silently break the C ABI.
 @(private)
 format_id_from_c :: proc "contextless" (v: u32) -> (id: engine.Format_Id, ok: bool) {
-	if v >= u32(len(engine.Format_Id)) {
-		return {}, false
+	switch v {
+	case STURY_FORMAT_JSON:               return .Json, true
+	case STURY_FORMAT_JSONC:              return .Jsonc, true
+	case STURY_FORMAT_JSON5:              return .Json5, true
+	case STURY_FORMAT_TOML_1_0:           return .Toml_1_0, true
+	case STURY_FORMAT_TOML_1_1:           return .Toml_1_1, true
+	case STURY_FORMAT_XML:                return .Xml, true
+	case STURY_FORMAT_CSV:                return .Csv, true
+	case STURY_FORMAT_TSV:                return .Tsv, true
+	case STURY_FORMAT_PLAIN:              return .Plain, true
+	case STURY_FORMAT_CBOR:               return .Cbor, true
+	case STURY_FORMAT_CBOR_PREFERRED:     return .Cbor_Preferred, true
+	case STURY_FORMAT_CBOR_DETERMINISTIC: return .Cbor_Deterministic, true
+	case STURY_FORMAT_CBOR_LENGTH_FIRST:  return .Cbor_Length_First, true
+	case STURY_FORMAT_YAML:               return .Yaml, true
+	case STURY_FORMAT_YAML_MERGE:         return .Yaml_Merge, true
+	case STURY_FORMAT_HTML:               return .Html, true
+	case STURY_FORMAT_HTML_FRAGMENT:      return .Html_Fragment, true
+	case STURY_FORMAT_MSGPACK:            return .Msgpack, true
+	case STURY_FORMAT_MSGPACK_COMPACT:    return .Msgpack_Compact, true
 	}
-	return engine.Format_Id(v), true
+	return {}, false
 }
 
 @(private)
-facts_to_u32 :: #force_inline proc "contextless" (f: tape.Facts) -> u32 {
-	return transmute(u32)f
+format_id_to_c :: proc "contextless" (id: engine.Format_Id) -> u32 {
+	switch id {
+	case .Json:               return STURY_FORMAT_JSON
+	case .Jsonc:              return STURY_FORMAT_JSONC
+	case .Json5:              return STURY_FORMAT_JSON5
+	case .Toml_1_0:           return STURY_FORMAT_TOML_1_0
+	case .Toml_1_1:           return STURY_FORMAT_TOML_1_1
+	case .Xml:                return STURY_FORMAT_XML
+	case .Csv:                return STURY_FORMAT_CSV
+	case .Tsv:                return STURY_FORMAT_TSV
+	case .Plain:              return STURY_FORMAT_PLAIN
+	case .Cbor:               return STURY_FORMAT_CBOR
+	case .Cbor_Preferred:     return STURY_FORMAT_CBOR_PREFERRED
+	case .Cbor_Deterministic: return STURY_FORMAT_CBOR_DETERMINISTIC
+	case .Cbor_Length_First:  return STURY_FORMAT_CBOR_LENGTH_FIRST
+	case .Yaml:               return STURY_FORMAT_YAML
+	case .Yaml_Merge:         return STURY_FORMAT_YAML_MERGE
+	case .Html:               return STURY_FORMAT_HTML
+	case .Html_Fragment:      return STURY_FORMAT_HTML_FRAGMENT
+	case .Msgpack:            return STURY_FORMAT_MSGPACK
+	case .Msgpack_Compact:    return STURY_FORMAT_MSGPACK_COMPACT
+	}
+	return FORMAT_UNKNOWN
 }
 
 @(private)
-caps_to_u32 :: #force_inline proc "contextless" (c_val: tape.Caps) -> u32 {
-	return transmute(u32)c_val
+facts_to_u32 :: proc "contextless" (f: tape.Facts) -> (mask: u32) {
+	if .Comment          in f { mask |= STURY_FACT_COMMENT }
+	if .Comment_Inline   in f { mask |= STURY_FACT_COMMENT_INLINE }
+	if .Comment_Foot     in f { mask |= STURY_FACT_COMMENT_FOOT }
+	if .Tag              in f { mask |= STURY_FACT_TAG }
+	if .Tag_Number       in f { mask |= STURY_FACT_TAG_NUMBER }
+	if .Anchor           in f { mask |= STURY_FACT_ANCHOR }
+	if .Alias            in f { mask |= STURY_FACT_ALIAS }
+	if .Instruction      in f { mask |= STURY_FACT_INSTRUCTION }
+	if .Instruction_Foot in f { mask |= STURY_FACT_INSTRUCTION_FOOT }
+	if .Doctype          in f { mask |= STURY_FACT_DOCTYPE }
+	if .Directive        in f { mask |= STURY_FACT_DIRECTIVE }
+	if .Attribute        in f { mask |= STURY_FACT_ATTRIBUTE }
+	if .Namespace        in f { mask |= STURY_FACT_NAMESPACE }
+	if .Style            in f { mask |= STURY_FACT_STYLE }
+	if .Name             in f { mask |= STURY_FACT_NAME }
+	if .Content          in f { mask |= STURY_FACT_CONTENT }
+	if .Absent           in f { mask |= STURY_FACT_ABSENT }
+	return mask
+}
+
+@(private)
+caps_to_u32 :: proc "contextless" (c_val: tape.Caps) -> (mask: u32) {
+	if .Rewalk       in c_val { mask |= STURY_CAP_REWALK }
+	if .Names_Ahead  in c_val { mask |= STURY_CAP_NAMES_AHEAD }
+	if .Binary       in c_val { mask |= STURY_CAP_BINARY }
+	if .Json_Numbers in c_val { mask |= STURY_CAP_JSON_NUMBERS }
+	if .Walks_Alone  in c_val { mask |= STURY_CAP_WALKS_ALONE }
+	return mask
+}
+
+@(private)
+copy_to_arena :: proc(a: ^Arena, data: []u8, out: ^[^]u8, out_len: ^c.size_t) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	copied, aerr := make([]u8, len(data), arena_allocator(a))
+	if aerr != nil {
+		return false
+	}
+	copy(copied, data)
+	out^ = raw_data(copied)
+	out_len^ = c.size_t(len(copied))
+	return true
 }
 
 @(private)
@@ -318,6 +358,11 @@ stury_version :: proc "c" () -> cstring {
 	return STURY_VERSION
 }
 
+@(export)
+stury_abi_version :: proc "c" () -> u32 {
+	return STURY_ABI_VERSION
+}
+
 // =========================================================================
 // Arena lifecycle
 // =========================================================================
@@ -369,7 +414,7 @@ stury_format_by_name :: proc "c" (name: [^]u8, n: c.size_t) -> u32 {
 	if !found {
 		return FORMAT_UNKNOWN
 	}
-	return u32(entry.id)
+	return format_id_to_c(entry.id)
 }
 
 @(export)
@@ -382,7 +427,7 @@ stury_format_of_path :: proc "c" (path: [^]u8, n: c.size_t) -> u32 {
 	if !found {
 		return FORMAT_UNKNOWN
 	}
-	return u32(entry.id)
+	return format_id_to_c(entry.id)
 }
 
 @(export)
@@ -396,7 +441,7 @@ stury_format_detect :: proc "c" (src: [^]u8, n: c.size_t) -> u32 {
 	if !found {
 		return FORMAT_UNKNOWN
 	}
-	return u32(entry.id)
+	return format_id_to_c(entry.id)
 }
 
 @(export)

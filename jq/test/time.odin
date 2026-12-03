@@ -3,7 +3,6 @@ package jq_tests
 import "core:mem/virtual"
 import "core:testing"
 import "stury:jq"
-import "stury:lib/query"
 import "stury:testkit"
 
 // The local-time builtins under a zone the caller names through `Hooks.zone`: a zone with one daylight-time window.
@@ -15,7 +14,7 @@ DST_FROM :: 1_700_000_000
 DST_TO :: 1_710_000_000
 
 @(private = "file")
-test_zone :: proc(data: rawptr, secs: i64) -> (zone: query.Zone, ok: bool) {
+test_zone :: proc(data: rawptr, secs: i64) -> (zone: jq.Zone, ok: bool) {
 	if DST_FROM <= secs && secs < DST_TO {
 		return {offset = -4 * 3600, name = "EDT"}, true
 	}

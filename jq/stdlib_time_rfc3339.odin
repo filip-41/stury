@@ -1,27 +1,28 @@
-package query
+package jq
 
 import "core:math"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
+import "stury:lib/query"
 
 // RFC 3339 date-times: `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm|-hh:mm)` and seconds since the Unix epoch.
 
 // Seconds since the epoch of RFC 3339 date-time `text` with any offset, the fraction kept. The `T` and `Z` may be
 // lower case, a space for the `T` is not read, and second 60 is read only as the last second of a UTC day.
-rfc3339_seconds :: proc(h: ^Heap, text: Value) -> (res: Value, status: Status) {
-	if !is_text(text) {
-		return NULL, fail_time(h, .Types, .Strings, text)
+rfc3339_seconds :: proc(h: ^query.Heap, text: query.Value) -> (res: query.Value, status: query.Status) {
+	if !query.is_text(text) {
+		return query.NULL, fail_time(h, .Types, .Strings, text)
 	}
-	s := text_of(text)
+	s := query.text_of(text)
 	secs, fraction, ok := read_rfc3339(s)
 	if !ok {
-		return NULL, fail_time(h, .Parse, .Rfc3339, text)
+		return query.NULL, fail_time(h, .Parse, .Rfc3339, text)
 	}
 	if fraction == 0 {
-		return int_value(secs), .Ok
+		return query.int_value(secs), .Ok
 	}
-	return double_value(f64(secs) + fraction), .Ok
+	return query.double_value(f64(secs) + fraction), .Ok
 }
 
 @(private = "file")
@@ -42,16 +43,16 @@ read_rfc3339 :: proc(s: string) -> (secs: i64, fraction: f64, ok: bool) {
 
 // Number `v`, seconds since the epoch, as an RFC 3339 date-time in UTC, years 0000 to 9999: the fraction is written
 // only when there is one, in the digits of the number's shortest spelling.
-rfc3339_text :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	if !is_number(v) {
-		return NULL, fail_time(h, .Types, .Number, v)
+rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
+	if !query.is_number(v) {
+		return query.NULL, fail_time(h, .Types, .Number, v)
 	}
-	f := as_f64(v)
+	f := query.as_f64(v)
 	if math.is_nan(f) {
-		return NULL, fail_time(h, .Types, .Number, v)
+		return query.NULL, fail_time(h, .Types, .Number, v)
 	}
 	if f < -62167219200 || f >= 253402300800 {
-		return NULL, fail_time(h, .Range, .Years, v)
+		return query.NULL, fail_time(h, .Range, .Years, v)
 	}
 	spelled: [400]u8
 	text := strconv.write_float(spelled[:], abs(f), 'f', -1, 64, {})
@@ -108,5 +109,5 @@ rfc3339_text :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		strings.write_string(&out, fraction)
 	}
 	strings.write_byte(&out, 'Z')
-	return text_value(h, strings.to_string(out))
+	return query.text_value(h, strings.to_string(out))
 }

@@ -46,6 +46,7 @@ Machine :: struct {
 	css:          Selector_Cache, // the CSS selectors this run compiled
 	origin:       query.Value, // retained nearest document-origin value along active pipes (`track_origin` only)
 	track_origin: bool, // enabled only when the program calls `where` or `Hooks.place != nil`
+	keep_origins: bool, // preserve document-origin provenance on scalars (overlay edits)
 	count_mode:   bool, // when true, counts top-level outputs without retaining or materializing them
 	out_count:    u64,
 }

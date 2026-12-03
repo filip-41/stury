@@ -1,6 +1,7 @@
 package jq
 
 import "base:runtime"
+import "core:math"
 import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -486,6 +487,125 @@ collect_path_comma :: proc(a: ^Analyzer, root: ^Node, fields: ^[dynamic]query.Pr
 }
 
 @(private = "file")
+flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op {
+	#partial switch op {
+	case .Lt: return .Gt
+	case .Le: return .Ge
+	case .Gt: return .Lt
+	case .Ge: return .Le
+	}
+	return op
+}
+
+@(private = "file")
+is_tonumber_call :: proc "contextless" (n: ^Node) -> bool {
+	return n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.name == "tonumber" && n.builtin.arity == 0
+}
+
+@(private = "file")
+single_root_field :: proc "contextless" (n: ^Node) -> (name: string, ok: bool) {
+	if n == nil || (.Opt in n.flags) || n.a == nil || n.a.kind != .Identity {
+		return "", false
+	}
+	if n.kind == .Field && len(n.name) > 0 {
+		return n.name, true
+	}
+	if n.kind == .Index && n.b != nil && n.b.kind == .Literal && n.b.value.kind == .String {
+		s := query.text_of(n.b.value)
+		return s, len(s) > 0
+	}
+	return "", false
+}
+
+@(private = "file")
+extract_const_number :: proc "contextless" (n: ^Node) -> (iv: i64, fv: f64, is_int, ok: bool) {
+	if n == nil {
+		return
+	}
+	neg := false
+	lit := n
+	if n.kind == .Neg {
+		if n.a == nil || n.a.kind != .Literal {
+			return
+		}
+		neg = true
+		lit = n.a
+	} else if n.kind != .Literal {
+		return
+	}
+	#partial switch lit.value.kind {
+	case .Int:
+		v := lit.value.i
+		if neg {
+			if v == min(i64) {
+				return
+			}
+			v = -v
+		}
+		return v, f64(v), true, true
+	case .Double:
+		v := -lit.value.f if neg else lit.value.f
+		if math.is_nan(v) || math.is_inf(v, 0) {
+			return
+		}
+		return 0, v, false, true
+	}
+	return
+}
+
+// Recognizes `select(.field | tonumber <op> <num>)` and `select((.field | tonumber) <op> <num>)`
+// (including quoted field keys, comments, `-f` files, negative/float literals, and flipped operands).
+@(private = "file")
+extract_numeric_pred :: proc "contextless" (pred: ^Node) -> query.Numeric_Pred {
+	if pred == nil {
+		return {}
+	}
+	field := ""
+	cmp_op := query.Compare_Op.None
+	num_node: ^Node
+
+	if pred.kind == .Pipe && pred.b != nil && pred.b.kind == .Binary && pred.b.op >= .Eq && pred.b.op <= .Ge {
+		f, fok := single_root_field(pred.a)
+		if !fok {
+			return {}
+		}
+		op := query.Compare_Op(int(pred.b.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
+		if is_tonumber_call(pred.b.a) {
+			field, cmp_op, num_node = f, op, pred.b.b
+		} else if is_tonumber_call(pred.b.b) {
+			field, cmp_op, num_node = f, flip_compare_op(op), pred.b.a
+		}
+	} else if pred.kind == .Binary && pred.op >= .Eq && pred.op <= .Ge {
+		op := query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
+		if pred.a != nil && pred.a.kind == .Pipe && is_tonumber_call(pred.a.b) {
+			if f, fok := single_root_field(pred.a.a); fok {
+				field, cmp_op, num_node = f, op, pred.b
+			}
+		} else if pred.b != nil && pred.b.kind == .Pipe && is_tonumber_call(pred.b.b) {
+			if f, fok := single_root_field(pred.b.a); fok {
+				field, cmp_op, num_node = f, flip_compare_op(op), pred.a
+			}
+		}
+	}
+
+	if cmp_op == .None || num_node == nil {
+		return {}
+	}
+	iv, fv, is_int, nok := extract_const_number(num_node)
+	if !nok {
+		return {}
+	}
+	return {
+		active     = true,
+		field      = field,
+		op         = cmp_op,
+		rhs_i64    = iv,
+		rhs_f64    = fv,
+		rhs_is_int = is_int,
+	}
+}
+
+@(private = "file")
 extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
 	if body.kind != .Call || body.ref.kind != .None || body.builtin == nil || body.builtin.op != .Select || len(body.args) != 1 {
 		return
@@ -507,5 +627,8 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 				}
 			}
 		}
+	}
+	if plan.hints.conditional.cmp.op == .None {
+		plan.hints.conditional.num_pred = extract_numeric_pred(pred)
 	}
 }

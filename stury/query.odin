@@ -12,16 +12,94 @@ import "stury:lib/query"
 // Query frontend convenience wrappers (`jq` and RFC 9535 `jsonpath`) and native multi-source joins routed through `stury:engine`.
 
 // jq frontend compile/destroy entry points.
-Jq_Program :: jq.Program
-jq_compile :: jq.compile
-jq_compile_with_joins :: jq.compile_with_joins
-jq_destroy :: jq.destroy_program
+// Caches the analyzed `jq.Plan` at compile time so `jq_run` avoids re-analyzing the AST per invocation
+// and can safely share a single `^Jq_Program` concurrently across threads.
+Jq_Program :: struct {
+	prog:      ^jq.Program,
+	plan:      jq.Plan,
+	has_plan:  bool,
+	allocator: runtime.Allocator,
+}
+
+@(private = "file")
+wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocator: runtime.Allocator) -> (prog: ^Jq_Program, out_errors: []jq.Compile_Error) {
+	if inner == nil {
+		return nil, errors
+	}
+	w, err := new(Jq_Program, allocator)
+	if err != nil {
+		jq.destroy_program(inner)
+		return nil, nil
+	}
+	w.prog = inner
+	w.allocator = allocator
+	if len(errors) == 0 {
+		w.plan = jq.analyze(inner, {}, allocator)
+		w.has_plan = true
+	}
+	return w, errors
+}
+
+jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
+	inner, errs := jq.compile(src, opts, allocator)
+	return wrap_jq_program(inner, errs, allocator)
+}
+
+jq_compile_with_joins :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
+	inner, errs := jq.compile_with_joins(src, opts, allocator)
+	return wrap_jq_program(inner, errs, allocator)
+}
+
+jq_destroy :: proc(prog: ^Jq_Program) {
+	if prog == nil {
+		return
+	}
+	if prog.has_plan {
+		jq.destroy_plan(&prog.plan)
+	}
+	jq.destroy_program(prog.prog)
+	free(prog, prog.allocator)
+}
 
 // Native jq and query-heap relational hash-join helpers.
 Join_Index_Mode :: jq.Join_Index_Mode
-jq_join_index_build :: jq.join_index_build
-jq_join_lookup_object :: jq.join_lookup_object
-jq_join_hash_eval :: jq.join_hash_eval
+
+jq_join_index_build :: proc(
+	h: ^query.Heap,
+	right_collection: query.Value,
+	key_prog: ^Jq_Program,
+	hooks: ^jq.Hooks = nil,
+	globals: []query.Value = nil,
+	steps := 0,
+) -> (idx: query.Hash_Index, status: query.Status) {
+	return jq.join_index_build(h, right_collection, key_prog.prog if key_prog != nil else nil, hooks, globals, steps)
+}
+
+jq_join_lookup_object :: proc(
+	h: ^query.Heap,
+	right_collection: query.Value,
+	key_prog: ^Jq_Program,
+	mode := Join_Index_Mode.Last,
+	hooks: ^jq.Hooks = nil,
+	globals: []query.Value = nil,
+	steps := 0,
+) -> (res: query.Value, status: query.Status) {
+	return jq.join_lookup_object(h, right_collection, key_prog.prog if key_prog != nil else nil, mode, hooks, globals, steps)
+}
+
+jq_join_hash_eval :: proc(
+	h: ^query.Heap,
+	left_collection: query.Value,
+	right_idx: ^query.Hash_Index,
+	left_key_prog: ^Jq_Program,
+	kind := query.Join_Kind.Inner,
+	combine := query.Join_Combine.Pair,
+	hooks: ^jq.Hooks = nil,
+	globals: []query.Value = nil,
+	steps := 0,
+) -> (res: query.Value, status: query.Status) {
+	return jq.join_hash_eval(h, left_collection, right_idx, left_key_prog.prog if left_key_prog != nil else nil, kind, combine, hooks, globals, steps)
+}
 
 Join_Kind :: query.Join_Kind
 Join_Combine :: query.Join_Combine
@@ -211,9 +289,10 @@ emit_query_value :: proc(base: ^Query_Eval_Base, h: ^query.Heap, v: query.Value)
 }
 
 @(private = "file")
-open_eval_heap :: proc(base: ^Query_Eval_Base, h: ^query.Heap, doc: ^tape.Document, emit: engine.Emitter) -> (val: query.Value, err: engine.Exec_Error) {
+open_eval_doc :: proc(base: ^Query_Eval_Base, h: ^query.Heap, doc: ^tape.Document, emit: engine.Emitter) -> (val: query.Value, err: engine.Exec_Error) {
 	base.emit, base.write_fail, base.err_kind = emit, false, .None
-	query.heap_init(h, base.alloc, base.budget.memory, clamp_depth(base.budget.depth))
+	h.tainted = false
+	query.clear_error(h)
 	v, status := query.document_value(h, doc^, owned = false)
 	if status != .Ok {
 		base.err_kind = memory_err_kind(base.budget)
@@ -236,6 +315,10 @@ finish_stopped :: proc(base: ^Query_Eval_Base, h: ^query.Heap) -> engine.Exec_Er
 Jq_Eval_State :: struct {
 	base:      Query_Eval_Base,
 	prog:      ^jq.Program,
+	hooks:     jq.Hooks,
+	h:         query.Heap,
+	run:       jq.Run,
+	ready:     bool,
 	cancel:    ^u32,
 	cancelled: bool,
 	err_msg:   string,
@@ -250,25 +333,24 @@ jq_value_sink :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
 @(private = "file")
 jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	st := (^Jq_Eval_State)(ctx)
-	h: query.Heap
-	defer query.heap_destroy(&h)
-	input, open_err := open_eval_heap(&st.base, &h, doc, emit)
+	if !st.ready {
+		query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
+		st.hooks = jq.Hooks{markup = engine.markup_hook, parse_json = jq_parse_json_hook}
+		steps := int(min(st.base.budget.steps, u64(max(int))))
+		if st.cancel != nil {
+			jq.run_init(&st.run, st.prog, &st.h, nil, &st.hooks, jq.Run_Options{steps = steps, cancel = st.cancel})
+		} else {
+			jq.run_init(&st.run, st.prog, &st.h, nil, &st.hooks, steps)
+		}
+		st.ready = true
+	}
+	input, open_err := open_eval_doc(&st.base, &st.h, doc, emit)
 	if open_err != .None {
 		return open_err
 	}
 
-	hooks := jq.Hooks{markup = engine.markup_hook, parse_json = jq_parse_json_hook}
-	run: jq.Run
-	steps := int(min(st.base.budget.steps, u64(max(int))))
-	if st.cancel != nil {
-		jq.run_init(&run, st.prog, &h, nil, &hooks, jq.Run_Options{steps = steps, cancel = st.cancel})
-	} else {
-		jq.run_init(&run, st.prog, &h, nil, &hooks, steps)
-	}
-	defer jq.run_destroy(&run)
-
-	end := jq.run_value(&run, input, jq_value_sink, st)
-	if jq.run_cancelled(&run) {
+	end := jq.run_value(&st.run, input, jq_value_sink, st)
+	if jq.run_cancelled(&st.run) {
 		st.cancelled = true
 		st.base.err_kind = .Stopped
 		return .Stopped
@@ -277,15 +359,15 @@ jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, 
 	case .Done:
 		return .None
 	case .Stopped:
-		return finish_stopped(&st.base, &h)
+		return finish_stopped(&st.base, &st.h)
 	case .Halted:
 		st.base.err_kind = .Halted
 		return .Halted
 	case .Tainted:
 		return .Tainted
 	case .Failed:
-		e := query.take_error(&h)
-		defer query.destroy_error(&h, &e)
+		e := query.take_error(&st.h)
+		defer query.destroy_error(&st.h, &e)
 		switch e.kind {
 		case .Memory:
 			st.base.err_kind = memory_err_kind(st.base.budget)
@@ -298,7 +380,7 @@ jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, 
 			delete(st.err_msg, st.base.alloc)
 			st.err_msg, st.err_owned = "", false
 		}
-		if msg := jq.error_message(&h, &e, st.base.alloc); len(msg) > 0 {
+		if msg := jq.error_message(&st.h, &e, st.base.alloc); len(msg) > 0 {
 			st.err_msg, st.err_owned = msg, true
 		}
 		return .No_Memory if st.base.err_kind == .No_Memory else .Failed
@@ -319,7 +401,7 @@ jq_run :: proc(
 	allocator := context.allocator,
 ) -> (res: Jq_Run_Result) {
 	res.allocator = allocator
-	if prog == nil {
+	if prog == nil || prog.prog == nil || !prog.has_plan {
 		res.err, res.message = .Bad_Option, "nil jq program"
 		return res
 	}
@@ -332,18 +414,25 @@ jq_run :: proc(
 		return res
 	}
 
-	plan := jq.analyze(prog, {}, allocator)
-	defer jq.destroy_plan(&plan)
-
-	eff_read, dec := query_route(&plan.contract, spec, opts.framing, opts.read, opts.budget, len(src))
+	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(src))
 	if eff_read.budget.steps > 0 || eff_read.budget.memory > 0 || opts.cancel != nil {
 		downgrade_projection_direct(&dec)
 	}
 
-	st := Jq_Eval_State{base = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)}, prog = prog, cancel = opts.cancel}
-	defer delete(st.base.buf)
+	st := Jq_Eval_State {
+		base   = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
+		prog   = prog.prog,
+		cancel = opts.cancel,
+	}
+	defer {
+		if st.ready {
+			jq.run_destroy(&st.run)
+			query.heap_destroy(&st.h)
+		}
+		delete(st.base.buf)
+	}
 
-	eres := engine.execute(&plan.contract, &dec, src, {
+	eres := engine.execute(&prog.plan.contract, &dec, src, {
 		eval                 = jq_eval_doc_cb,
 		eval_ctx             = rawptr(&st),
 		emit                 = {fn = emit, data = emit_ctx},
@@ -360,11 +449,12 @@ jq_run :: proc(
 Jsonpath_Eval_State :: struct {
 	base:          Query_Eval_Base,
 	prog:          ^jsonpath.Program,
+	h:             query.Heap,
+	ready:         bool,
 	want_paths:    bool,
 	user_emit:     Jsonpath_Emit_Proc,
 	user_ctx:      rawptr,
 	cur_norm_path: string,
-	h:             ^query.Heap,
 }
 
 @(private = "file")
@@ -377,36 +467,36 @@ jsonpath_bridge_emit :: proc(data: rawptr, bytes: []u8) -> bool {
 jsonpath_value_sink :: proc(data: rawptr, v: query.Value, norm_path: string) -> bool {
 	st := (^Jsonpath_Eval_State)(data)
 	st.cur_norm_path = norm_path
-	return emit_query_value(&st.base, st.h, v)
+	return emit_query_value(&st.base, &st.h, v)
 }
 
 @(private = "file")
 jsonpath_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	st := (^Jsonpath_Eval_State)(ctx)
 	st.cur_norm_path = ""
-	h: query.Heap
-	defer query.heap_destroy(&h)
-	root, open_err := open_eval_heap(&st.base, &h, doc, emit)
+	if !st.ready {
+		query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
+		st.ready = true
+	}
+	root, open_err := open_eval_doc(&st.base, &st.h, doc, emit)
 	if open_err != .None {
 		return open_err
 	}
-	defer query.release(&h, root)
-	st.h = &h
-	defer st.h = nil
+	defer query.release(&st.h, root)
 
-	switch jsonpath.eval(st.prog, &h, root, jsonpath_value_sink, st, {want_paths = st.want_paths, budget = st.base.budget}) {
+	switch jsonpath.eval(st.prog, &st.h, root, jsonpath_value_sink, st, {want_paths = st.want_paths, budget = st.base.budget}) {
 	case .Done:
 		return .None
 	case .Stopped:
-		return finish_stopped(&st.base, &h)
+		return finish_stopped(&st.base, &st.h)
 	case .Tainted:
 		return .Tainted
 	case .Exceeded:
 		st.base.err_kind = .Exceeded
 		return .Failed
 	case .Failed:
-		e := query.take_error(&h)
-		defer query.destroy_error(&h, &e)
+		e := query.take_error(&st.h)
+		defer query.destroy_error(&st.h, &e)
 		if e.kind == .Memory {
 			st.base.err_kind = memory_err_kind(st.base.budget)
 			return .Failed if st.base.err_kind == .Exceeded else .No_Memory
@@ -447,7 +537,12 @@ jsonpath_eval :: proc(
 		user_emit  = emit,
 		user_ctx   = emit_ctx,
 	}
-	defer delete(st.base.buf)
+	defer {
+		if st.ready {
+			query.heap_destroy(&st.h)
+		}
+		delete(st.base.buf)
+	}
 
 	eres := engine.execute(&prog.plan, &dec, src, {
 		eval                 = jsonpath_eval_doc_cb,

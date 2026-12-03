@@ -905,3 +905,64 @@ integer_text :: proc(s: string) -> bool {
 	}
 	return true
 }
+
+// Exact decimal integer digits of `x` (truncating toward zero for doubles), with `owned` non-empty when heap-allocated.
+format_decimal_int :: proc(h: ^Heap, x: Value, buf: []u8, alloc: runtime.Allocator) -> (neg: bool, digits: string, owned: string, status: Status) {
+	#partial switch x.kind {
+	case .Int:
+		raw := strconv.write_int(buf, x.i, 10)
+		if raw[0] == '-' {
+			return true, raw[1:], "", .Ok
+		}
+		return false, raw, "", .Ok
+	case .Big:
+		s, err := big.int_itoa_string(&(^Big_Block)(x.p).value, 10, false, alloc)
+		if err != nil {
+			return false, "", "", fail_memory(h)
+		}
+		if len(s) > 0 && s[0] == '-' {
+			return s[1:] != "0", s[1:], s, .Ok
+		}
+		return false, s, s, .Ok
+	case .Double:
+		if math.is_nan(x.f) || math.is_inf(x.f) {
+			return false, "", "", fail(h, .Range, .Number_Format, x)
+		}
+		raw := strconv.write_float(buf, math.trunc(x.f), 'f', 0, 64)
+		d := raw[1:]
+		return raw[0] == '-' && d != "0", d, "", .Ok
+	case .Node, .Overlay:
+		if x.kind == .Node {
+			d, at := (^Doc_Block)(x.p), tape.Node_Index(x.n)
+			if n, ok := tape.node_number(&d.doc, at); ok {
+				#partial switch n.kind {
+				case .Int:
+					raw := strconv.write_int(buf, i64(n.bits), 10)
+					if raw[0] == '-' {
+						return true, raw[1:], "", .Ok
+					}
+					return false, raw, "", .Ok
+				case .Uint:
+					return false, strconv.write_uint(buf, n.bits, 10), "", .Ok
+				}
+			}
+		}
+		if u, is_uint, dec, is_big := node_big_int(x); is_big {
+			if is_uint {
+				return false, strconv.write_uint(buf, u, 10), "", .Ok
+			}
+			if len(dec) > 0 && dec[0] == '+' {
+				dec = dec[1:]
+			}
+			neg, digits = spell.decimal_parts(dec)
+			return neg, digits, "", .Ok
+		}
+		num, ns := number_of(h, x)
+		if ns != .Ok {
+			return false, "", "", ns
+		}
+		defer release(h, num)
+		return format_decimal_int(h, num, buf, alloc)
+	}
+	return false, "", "", fail(h, .Types, .Number_Format, x)
+}

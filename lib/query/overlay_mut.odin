@@ -11,7 +11,6 @@ import "stury:lib/ops/edit"
 overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool) -> (res: Value, status: Status) {
 	ob, eh, n, ok := resolve_overlay(v)
 	if !ok { return NULL, .Ok }
-	refresh_overlay_writer(h, ob)
 	bn := edit.node_base_container(n)
 
 	if is_attr {
@@ -89,50 +88,14 @@ tag_number_of :: proc(nv: Value) -> (number: i64, ok: bool) {
 	return 0, false
 }
 
-@(private)
-overlay_write_fact :: proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value, overlay_depth := 0) -> (res: Value, status: Status) {
+@(private, cold)
+overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value, overlay_depth := 0) -> (res: Value, status: Status) {
 	defer release(h, nv)
 	cur_v := v
 	defer if status != .Ok { release(h, cur_v) }
-	ob: ^Overlay_Block
-	eh: edit.Handle
-
-	if cur_v.kind == .Overlay {
-		cur_v = ensure_unique_overlay(h, cur_v, overlay_depth) or_return
-		ov_ob, ov_eh, _, ok := resolve_overlay(cur_v)
-		if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle for fact write") }
-		ob, eh = ov_ob, ov_eh
-		refresh_overlay_writer(h, ob)
-	} else {
-		ob = (^Overlay_Block)(data)
-		if ob == nil || ob.ov == nil { return NULL, fail_fact_msg(h, "fact writes require an overlay") }
-		d, at, from_doc := value_doc_origin(cur_v, true)
-		if !from_doc || &d.doc != ob.ov.base { return NULL, fail_fact_msg(h, "cannot write fact on a value with no overlay node") }
-		ov_val := ABSENT
-		if ob.rc > 0 {
-			root_h, rerr := edit.ensure_root(ob.ov)
-			if rerr != nil { return NULL, overlay_fail_edit(h, rerr) }
-			ov_val = cow_clone_overlay(h, overlay_child_ref(ob, root_h)) or_return
-			ob = (^Overlay_Block)(ov_val.p)
-		}
-		herr: edit.Error
-		if eh, herr = edit.handle_for_base(ob.ov, at); herr != nil {
-			release(h, ov_val)
-			return NULL, overlay_fail_edit(h, herr)
-		}
-		if en, eok := edit.get_node(ob.ov, eh); eok && en.state == .Replaced && en.val.kind == .Null && (cur_v.kind == .String || cur_v.kind == .Bytes) {
-			ev := edit.val_bytes(bytes_of(cur_v)) if cur_v.kind == .Bytes else edit.val_string(text_of(cur_v))
-			if serr := edit.set(ob.ov, eh, ev); serr != nil {
-				release(h, ov_val)
-				return NULL, overlay_fail_edit(h, serr)
-			}
-		}
-		if ov_val.kind == .Overlay {
-			release(h, cur_v)
-			cur_v = ov_val
-			cur_v.n = eh.idx
-		}
-	}
+	cur_v = ensure_unique_overlay(h, cur_v, overlay_depth) or_return
+	ob, eh, _, ok := resolve_overlay(cur_v)
+	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle for fact write") }
 
 	nt := type_of(nv)
 	edit_err: edit.Error
@@ -193,9 +156,7 @@ overlay_write_fact :: proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kin
 
 	if edit_err != nil { return NULL, overlay_fail_edit(h, edit_err) }
 	ensure_overlay_decoded_scalar(h, ob, eh) or_return
-	if cur_v.kind == .Overlay { return cur_v, .Ok }
-	release(h, cur_v)
-	return overlay_child_ref(ob, eh), .Ok
+	return cur_v, .Ok
 }
 
 @(private, require_results)
@@ -501,7 +462,6 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 	defer if status != .Ok { release(h, t) }
 	ob, eh, tn, ok := resolve_overlay(t)
 	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
-	refresh_overlay_writer(h, ob)
 	cur_h: edit.Handle
 	found: bool
 	if is_member {
@@ -570,7 +530,6 @@ overlay_del_members :: #force_no_inline proc(h: ^Heap, t: Value, keys: []Value) 
 	defer if status != .Ok { release(h, t) }
 	ob, eh, _, ok := resolve_overlay(t)
 	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
-	refresh_overlay_writer(h, ob)
 	for k in keys {
 		if type_of(k) != .String { return NULL, fail(h, .Types, .Delete_Paths, t, k, "field of object") }
 	}
@@ -585,7 +544,6 @@ overlay_del_elements :: #force_no_inline proc(h: ^Heap, t: Value, gone: []bool) 
 	defer if status != .Ok { release(h, t) }
 	ob, eh, _, ok := resolve_overlay(t)
 	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
-	refresh_overlay_writer(h, ob)
 	for i := len(gone) - 1; i >= 0; i -= 1 {
 		if gone[i] {
 			if derr := edit.del_element(ob.ov, eh, i); derr != nil { return NULL, overlay_fail_edit(h, derr) }

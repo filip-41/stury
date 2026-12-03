@@ -51,14 +51,26 @@ memory_budget_counts_what_it_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.held, 0)
 }
 
-// A read's error names the budget only when the budget made the last refusal: a block the budget refused, then a
-// smaller one the backing refused, ends in the backing's error.
+// A backing `.Out_Of_Memory` on an unrefused budget stays `.Out_Of_Memory`, whereas a latched budget refusal
+// (`m.refused == true`) is never cleared by a subsequent backing `.Out_Of_Memory`.
 @(test)
 memory_budget_names_the_last_refusal :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: mem.Arena
 	buffer: [64]u8
 	mem.arena_init(&arena, buffer[:])
+
+	// 1. Fresh budget: backing OOM (512 fits limit 1024, exceeds 64 B arena) reports backing `.Out_Of_Memory`.
+	fresh := hook.Memory_Budget {
+		backing = mem.arena_allocator(&arena),
+		limit   = 1024,
+	}
+	_, ferr := runtime.mem_alloc(512, 8, hook.memory_budget(&fresh))
+	testing.expect_value(t, ferr, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, !fresh.refused)
+	testing.expect(t, hook.memory_budget_error(&fresh, ferr) == tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// 2. Once budget refuses an allocation, `m.refused` stays latched across subsequent backing OOMs.
 	m := hook.Memory_Budget {
 		backing = mem.arena_allocator(&arena),
 		limit   = 1024,
@@ -69,7 +81,8 @@ memory_budget_names_the_last_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, hook.memory_budget_error(&m, err) == tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 	_, err = runtime.mem_alloc(512, 8, a)
 	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, hook.memory_budget_error(&m, err) == tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	testing.expect(t, m.refused)
+	testing.expect(t, hook.memory_budget_error(&m, err) == tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 }
 
 // Freeing everything leaves a budget holding nothing.
@@ -94,13 +107,13 @@ memory_budget_frees_all_at_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.held, 100)
 }
 
-// A budget with no backing allocator gives nothing and holds nothing.
+// A budget with no backing allocator refuses with `.Out_Of_Memory` and holds nothing.
 @(test)
 memory_budget_without_a_backing_gives_nothing :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	m := hook.Memory_Budget{limit = 100}
 	p, err := runtime.mem_alloc(8, 8, hook.memory_budget(&m))
-	testing.expect(t, p == nil && err == nil && m.held == 0)
+	testing.expect(t, p == nil && err == .Out_Of_Memory && m.held == 0 && !m.refused)
 }
 
 // Only an allocation the budget refused is a budget error.
@@ -619,7 +632,7 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 }
 
 // Sticky `m.refused` survives non-OOM errors during unwind/inspection (such as `.Free_All` or `.Query_Features`
-// returning `.Mode_Not_Implemented`), and clears only when `backing` itself fails with `.Out_Of_Memory`.
+// returning `.Mode_Not_Implemented`) as well as subsequent backing `.Out_Of_Memory` failures.
 @(test)
 memory_budget_keeps_refused_across_mode_not_implemented :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -660,11 +673,11 @@ memory_budget_keeps_refused_across_mode_not_implemented :: proc(t: ^testing.T) {
 	testing.expect(t, m.refused)
 	testing.expect_value(t, hook.memory_budget_error(&m, oom), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 
-	// 3. A real backing `.Out_Of_Memory` (48 B fits limit 64, exceeds 32 B arena) clears `m.refused`.
+	// 3. A subsequent backing `.Out_Of_Memory` (48 B fits limit 64, exceeds 32 B arena) must NOT clear latched `m.refused`.
 	_, backing_oom := runtime.mem_alloc(48, 8, a)
 	testing.expect_value(t, backing_oom, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, !m.refused)
-	testing.expect_value(t, hook.memory_budget_error(&m, backing_oom), tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	testing.expect(t, m.refused)
+	testing.expect_value(t, hook.memory_budget_error(&m, backing_oom), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 }
 
 // `hook.scratch_backing` returns explicit `opts.scratch` when set, otherwise the runtime default heap (or `fallback`
@@ -746,4 +759,78 @@ scratch_does_not_double_wrap_peered_budget :: proc(t: ^testing.T) {
 	main3 := hook.read_budget(&rb3, opts, arena_a)
 	sc3 := hook.scratch(opts, main3, &rb3.scratch)
 	testing.expect(t, sc3.data == &rb3.scratch && rb3.scratch.limit == 100 && rb3.scratch.backing == context.allocator)
+}
+
+// Concurrent threads sharing a `Memory_Budget` over a thread-safe heap allocator keep exact atomic `held` accounting
+// and latch `refused` without data races.
+@(test)
+memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	WORKERS :: 4
+	ITERS :: 128
+
+	m := hook.Memory_Budget {
+		backing = runtime.heap_allocator(),
+		limit   = 1024 * 1024,
+	}
+	tight := hook.Memory_Budget {
+		backing = runtime.heap_allocator(),
+		limit   = 64,
+	}
+
+	Worker_Data :: struct {
+		alloc: runtime.Allocator,
+		tight: runtime.Allocator,
+		ok:    bool,
+	}
+	wdata: [WORKERS]Worker_Data
+	threads: [WORKERS]^thread.Thread
+	for i in 0 ..< WORKERS {
+		wdata[i] = {
+			alloc = hook.memory_budget(&m),
+			tight = hook.memory_budget(&tight),
+		}
+		th := thread.create(proc(th: ^thread.Thread) {
+			w := (^Worker_Data)(th.data)
+			w.ok = true
+			for k in 0 ..< ITERS {
+				sz := 32 + (k & 7) * 16
+				p, err := runtime.mem_alloc_non_zeroed(sz, 8, w.alloc)
+				if err != nil {
+					w.ok = false
+					return
+				}
+				p2, err2 := runtime.non_zero_mem_resize(raw_data(p), sz, sz * 2, 8, w.alloc)
+				if err2 != nil {
+					_ = runtime.mem_free_with_size(raw_data(p), sz, w.alloc)
+					w.ok = false
+					return
+				}
+				p3, err3 := runtime.non_zero_mem_resize(raw_data(p2), sz * 2, sz, 8, w.alloc)
+				if err3 != nil {
+					_ = runtime.mem_free_with_size(raw_data(p2), sz * 2, w.alloc)
+					w.ok = false
+					return
+				}
+				_ = runtime.mem_free_with_size(raw_data(p3), sz, w.alloc)
+
+				if _, terr := runtime.mem_alloc(128, 8, w.tight); terr != .Out_Of_Memory {
+					w.ok = false
+					return
+				}
+			}
+		})
+		th.data = &wdata[i]
+		threads[i] = th
+		thread.start(th)
+	}
+	for i in 0 ..< WORKERS {
+		thread.destroy(threads[i])
+		testing.expect(t, wdata[i].ok)
+	}
+	testing.expect_value(t, m.held, u64(0))
+	testing.expect(t, !m.refused)
+	testing.expect_value(t, tight.held, u64(0))
+	testing.expect(t, tight.refused)
+	testing.expect_value(t, hook.memory_budget_error(&tight, runtime.Allocator_Error.Out_Of_Memory), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 }

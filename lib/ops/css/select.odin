@@ -426,8 +426,9 @@ children_from :: #force_inline proc "contextless" (doc: ^tape.Document, parent, 
 }
 
 @(private = "file", cold)
-next_after_container_key :: #force_no_inline proc "contextless" (doc: ^tape.Document, key, end: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
-	val := key + tape.Node_Index(doc.nodes[key].n)
+skip_non_scalar_key :: #force_no_inline proc "contextless" (doc: ^tape.Document, key, end: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
+	kn := doc.nodes[key]
+	val := key + (tape.Node_Index(kn.n) if kn.kind > .Plain else 1)
 	return tape.node_after(doc, val) if val < end else end
 }
 
@@ -438,16 +439,18 @@ next_element :: #force_inline proc "contextless" (doc: ^tape.Document, r: ^Child
 	for r.next + 1 < r.end {
 		key := r.next
 		kn := doc.nodes[key]
-		if intrinsics.expect(kn.kind > .Plain, false) {
-			r.next = next_after_container_key(doc, key, r.end)
+		// Combine `role == .Key` and `kind <= .Plain` into one range check (`0x0100..=0x0106`), keeping container keys
+		// and non-key tokens off the hot scalar element loop.
+		kr := u16(kn.kind) | (u16(kn.role) << 8)
+		if intrinsics.expect(kr - (u16(tape.Role.Key) << 8) <= u16(tape.Kind.Plain), true) {
+			value := key + 1
+			r.next = tape.node_after(doc, value)
+			if !tape.is_text_key(kn) {
+				return {key = key, value = value}, true
+			}
 			continue
 		}
-		ok := kn.role == .Key && !tape.is_text_key(kn)
-		value := key + 1
-		r.next = tape.node_after(doc, value)
-		if ok {
-			return {key = key, value = value}, true
-		}
+		r.next = skip_non_scalar_key(doc, key, r.end)
 	}
 	return {}, false
 }

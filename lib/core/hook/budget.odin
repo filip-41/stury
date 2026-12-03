@@ -115,19 +115,39 @@ locked_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alig
 }
 
 // Tracks bytes held by a read against `Budget.memory`. Allocations taken from `backing` through `memory_budget`
-// fail with `.Out_Of_Memory` once they would exceed `limit`. Unsized frees remain counted as held.
+// fail with `.Out_Of_Memory` once they would exceed `limit`. Unsized frees remain counted as held. `held` and `refused`
+// use atomic updates so peered or shared budgets are data-race-free across parallel workers.
 Memory_Budget :: struct {
 	backing: runtime.Allocator,
 	limit:   u64,
 	held:    u64,
 	peer:    ^Memory_Budget, // paired budget sharing the same `limit` over a second backing; adjacent to `held` for pair loads
-	refused: bool, // true when the last allocation failed due to this budget rather than `backing`; kept across `.Free` during unwind
+	refused: bool, // latched true once this budget refuses an allocation; never cleared by subsequent backing OOMs
 }
 
-// Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes.
+// Returns an allocator over `m.backing` that caps live allocations at `m.limit` bytes. Thread-safe backings
+// (runtime heap or `Locked_Allocator`) use atomic RMW accounting so concurrent workers share `m` without races;
+// non-thread-safe backings (single-threaded or externally mutex-guarded) use relaxed atomic loads/stores so peered
+// reads remain race-free with zero LL/SC or lock-prefix overhead.
 @(require_results)
 memory_budget :: proc "contextless" (m: ^Memory_Budget) -> runtime.Allocator {
-	return {memory_budget_proc, m}
+	when SINGLE_THREADED_WASM {
+		return {memory_budget_proc, m}
+	} else {
+		if m != nil && (is_thread_safe_heap(m.backing) || m.backing.procedure == locked_alloc_proc) {
+			return {memory_budget_atomic_proc, m}
+		}
+		return {memory_budget_proc, m}
+	}
+}
+
+@(private = "file")
+is_memory_budget_proc :: #force_inline proc "contextless" (p: runtime.Allocator_Proc) -> bool {
+	when SINGLE_THREADED_WASM {
+		return p == memory_budget_proc
+	} else {
+		return p == memory_budget_proc || p == memory_budget_atomic_proc
+	}
 }
 
 // Stack-owned pair of budgets for a read under `Budget.memory`: `main` accounts for retained output blocks and
@@ -167,7 +187,7 @@ scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator,
 	if opts.budget.memory == 0 {
 		return backing
 	}
-	m := (^Memory_Budget)(allocator.data) if allocator.procedure == memory_budget_proc else nil
+	m := (^Memory_Budget)(allocator.data) if is_memory_budget_proc(allocator.procedure) else nil
 	if m != nil && m.peer != nil {
 		reuse_peer := m.peer.peer == m && m.peer.backing == backing && m.peer.limit <= opts.budget.memory
 		if reuse_peer || (m.backing == backing && m.limit <= opts.budget.memory) {
@@ -204,6 +224,42 @@ resolve_scratch_backing :: #force_inline proc "contextless" (opts: tape.Options)
 	}
 }
 
+@(private = "file")
+budget_load_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
+	when SINGLE_THREADED_WASM {
+		return m.held
+	} else {
+		return intrinsics.atomic_load_explicit(&m.held, .Relaxed)
+	}
+}
+
+@(private = "file")
+budget_store_held :: #force_inline proc "contextless" (m: ^Memory_Budget, v: u64) {
+	when SINGLE_THREADED_WASM {
+		m.held = v
+	} else {
+		intrinsics.atomic_store_explicit(&m.held, v, .Relaxed)
+	}
+}
+
+@(private = "file")
+budget_load_refused :: #force_inline proc "contextless" (m: ^Memory_Budget) -> bool {
+	when SINGLE_THREADED_WASM {
+		return m.refused
+	} else {
+		return intrinsics.atomic_load_explicit(&m.refused, .Acquire)
+	}
+}
+
+@(private = "file")
+budget_latch_refused :: #force_inline proc "contextless" (m: ^Memory_Budget) {
+	when SINGLE_THREADED_WASM {
+		m.refused = true
+	} else {
+		intrinsics.atomic_store_explicit(&m.refused, true, .Release)
+	}
+}
+
 // Returns the remaining byte headroom in `m`, counting live bytes across its peer chain.
 @(require_results)
 memory_budget_left :: proc "contextless" (m: ^Memory_Budget) -> u64 {
@@ -214,66 +270,126 @@ memory_budget_left :: proc "contextless" (m: ^Memory_Budget) -> u64 {
 // Sums bytes held by `m` and up to two peer hops without cycling on a symmetric pair.
 @(private = "file")
 budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
-	held := m.held
+	held := budget_load_held(m)
 	if p := m.peer; p != nil {
-		held += p.held
+		held += budget_load_held(p)
 		if p.peer != nil && p.peer != m {
-			held += p.peer.held
+			held += budget_load_held(p.peer)
 		}
 	}
 	return held
 }
 
-// Translates `.Out_Of_Memory` to `tape.Exceeded{kind = .Memory}` when `m` or its 2-hop peer chain made the
-// refusal (matching `budget_held`); passes all other errors through unchanged.
+// Translates `.Out_Of_Memory` to `tape.Exceeded{kind = .Memory}` when `m` or its 2-hop peer chain made a refusal
+// (matching `budget_held`); passes all other errors through unchanged.
 @(require_results)
 memory_budget_error :: proc "contextless" (m: ^Memory_Budget, err: tape.Error) -> tape.Error {
 	if ae, ok := err.(runtime.Allocator_Error); ok && ae == .Out_Of_Memory {
 		p := m.peer
-		if m.refused || p != nil && (p.refused || p.peer != nil && p.peer.refused) {
+		if budget_load_refused(m) || p != nil && (budget_load_refused(p) || p.peer != nil && budget_load_refused(p.peer)) {
 			return tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
 		}
 	}
 	return err
 }
 
+// Non-RMW budget allocator for single-threaded or externally mutex-guarded backings: relaxed atomic load/store on
+// `m.held` keeps peer reads race-free without emitting LL/SC or lock-prefixed RMWs.
 @(private = "file")
 memory_budget_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 	m := (^Memory_Budget)(data)
 	if m.backing.procedure == nil {
-		return nil, nil
+		return nil, .Out_Of_Memory
 	}
-	size_u := u64(max(size, 0))
-	old_u := u64(max(old_size, 0))
-	grows: u64
+	sub_u, add_u: u64
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
-		grows = size_u
-	case .Resize, .Resize_Non_Zeroed:
-		if size_u > old_u {
-			grows = size_u - old_u
+		add_u = u64(max(size, 0))
+		if add_u > 0 && add_u > memory_budget_left(m) {
+			budget_latch_refused(m)
+			return nil, .Out_Of_Memory
 		}
-	}
-	if grows > 0 && grows > memory_budget_left(m) {
-		m.refused = true
-		return nil, .Out_Of_Memory
+	case .Resize, .Resize_Non_Zeroed:
+		add_u = u64(max(size, 0))
+		sub_u = u64(max(old_size, 0))
+		if add_u > sub_u && add_u - sub_u > memory_budget_left(m) {
+			budget_latch_refused(m)
+			return nil, .Out_Of_Memory
+		}
+	case .Free:
+		sub_u = u64(max(old_size, 0))
 	}
 	block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
 	if err != nil {
-		if err == .Out_Of_Memory {
-			m.refused = false
+		return block, err
+	}
+	if mode == .Free_All {
+		budget_store_held(m, 0)
+	} else if (sub_u | add_u) != 0 {
+		cur := budget_load_held(m)
+		budget_store_held(m, cur - min(cur, sub_u) + add_u)
+	}
+	return block, err
+}
+
+// Atomic RMW budget allocator for thread-safe backings (`heap_allocator`, `default_allocator`, `Locked_Allocator`)
+// shared concurrently across worker threads.
+when !SINGLE_THREADED_WASM {
+	@(private = "file")
+	memory_budget_atomic_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+		m := (^Memory_Budget)(data)
+		if m.backing.procedure == nil {
+			return nil, .Out_Of_Memory
+		}
+		size_u := u64(max(size, 0))
+		old_u := u64(max(old_size, 0))
+		grows: u64
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			grows = size_u
+		case .Resize, .Resize_Non_Zeroed:
+			if size_u > old_u {
+				grows = size_u - old_u
+			}
+		}
+		if grows > 0 && grows > memory_budget_left(m) {
+			budget_latch_refused(m)
+			return nil, .Out_Of_Memory
+		}
+		block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err != nil {
+			return block, err
+		}
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			if size_u > 0 {
+				intrinsics.atomic_add_explicit(&m.held, size_u, .Relaxed)
+			}
+		case .Resize, .Resize_Non_Zeroed:
+			if size_u >= old_u {
+				if delta := size_u - old_u; delta > 0 {
+					prev := intrinsics.atomic_add_explicit(&m.held, delta, .Relaxed)
+					if prev < old_u {
+						intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
+					}
+				}
+			} else {
+				shrink := old_u - size_u
+				prev := intrinsics.atomic_sub_explicit(&m.held, shrink, .Relaxed)
+				if prev < old_u {
+					intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
+				}
+			}
+		case .Free:
+			if old_u > 0 {
+				prev := intrinsics.atomic_sub_explicit(&m.held, old_u, .Relaxed)
+				if prev < old_u {
+					intrinsics.atomic_add_explicit(&m.held, old_u - prev, .Relaxed)
+				}
+			}
+		case .Free_All:
+			intrinsics.atomic_store_explicit(&m.held, 0, .Relaxed)
 		}
 		return block, err
 	}
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		m.held += size_u
-	case .Resize, .Resize_Non_Zeroed:
-		m.held = m.held - min(m.held, old_u) + size_u
-	case .Free:
-		m.held -= min(m.held, old_u)
-	case .Free_All:
-		m.held = 0
-	}
-	return block, err
 }

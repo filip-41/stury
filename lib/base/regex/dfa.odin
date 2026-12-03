@@ -89,8 +89,18 @@ matched_row :: #force_inline proc(d: ^Dfa) -> uintptr {
 }
 
 // Whether `d`'s program matches in `s` at or after byte `start`. `judged` is false when the text holds a byte that does
-// not begin a valid UTF-8 character there, or `start` is inside a character, or `budget` ran out during skipping.
-dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) -> (found: bool, judged: bool) {
+// not begin a valid UTF-8 character there, or `start` is inside a character. The backtracker's steps decide then.
+dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int) -> (found: bool, judged: bool) {
+	return dfa_search_in(d, s, start, false, nil)
+}
+
+@(cold)
+dfa_search_budget :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget) -> (found: bool, judged: bool) {
+	return dfa_search_in(d, s, start, true, budget)
+}
+
+@(private = "file")
+dfa_search_in :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (found: bool, judged: bool) {
 	if start > len(s) {
 		return false, true
 	}
@@ -102,9 +112,9 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Ste
 	st: uintptr
 	read: bool
 	if d.start_end > 0 {
-		st, read = scan_whether(d, s, d.starts[before], start, end, true, budget)
+		st, read = scan_whether(d, s, d.starts[before], start, end, true, BUDGET, budget)
 	} else {
-		st, read = scan_whether(d, s, d.starts[before], start, end, false, nil)
+		st, read = scan_whether(d, s, d.starts[before], start, end, false, false, nil)
 	}
 	if !read {
 		return false, false
@@ -120,7 +130,7 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Ste
 // match is left or a match is found. With `$SKIP` it jumps from a start row to the next place a match can start.
 // `judged` is false as in `dfa_search`.
 @(private = "file")
-scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
+scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
 	stop := lanes_stop(i, end)
@@ -128,11 +138,17 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 		for st > matched && i < stop {
 			when SKIP {
 				if st < d.start_end {
-					if i = skip_to_lead(d, s, i, budget); i < 0 {
-						if budget != nil && budget.exceeded {
-							return st, false
+					when BUDGET {
+						if i = skip_to_lead(d, s, i, budget); i < 0 {
+							if budget.exceeded {
+								return st, false
+							}
+							return dead_row(d.table), true
 						}
-						return dead_row(d.table), true
+					} else {
+						if i = skip_to_lead_unbounded(d, s, i); i < 0 {
+							return dead_row(d.table), true
+						}
 					}
 					before, valid := class_before(d, s, i)
 					if !valid {
@@ -180,15 +196,17 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 // search visits. `first` is the earliest place the match that ends at `end` can start: the place a skip last landed on
 // before that end, since the starts before it were skipped over and over invalid UTF-8 may lie inside a character.
 // `judged` is false as in `dfa_search`.
-dfa_first :: proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) -> (end, reach, first: int, judged: bool) {
-	if intrinsics.expect(budget == nil, true) {
-		return dfa_first_loop(d, s, start, false, nil)
-	}
+dfa_first :: proc(d: ^Dfa, s: string, start: int) -> (end, reach, first: int, judged: bool) {
+	return dfa_first_loop(d, s, start, false, nil)
+}
+
+@(cold)
+dfa_first_budget :: #force_no_inline proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
 	return dfa_first_loop(d, s, start, true, budget)
 }
 
 @(private = "file")
-dfa_first_loop :: proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
+dfa_first_loop :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
 	end, first = -1, start
 	landing := start
 	if start > len(s) {
