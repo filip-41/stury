@@ -107,8 +107,8 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opts.runner != nil && opts.runner.threads > 0)
 	cur_start := start_pos
-	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+	if cur_start == 0 && ro.pieces == nil {
+		if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) && dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dsv_infer, dups, obj_prefixes, opts); handled {
 				return cres
 			}

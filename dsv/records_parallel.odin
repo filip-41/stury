@@ -251,7 +251,10 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 						continue
 					}
 					chunk_records_prepare(&lr, d.ctx, chunk, &inited, S, w.scratch)
-					got := build.records_find(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, w.alloc, tape.number_respell, nil, frame, walk)
+					got, fb := records_find_fast(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, d.read, w.alloc)
+					if fb {
+						got += build.records_find(&lr, d.path, d.out[chunk.offset + got:][:chunk.limit - got], d.answers[chunk.offset + got:][:chunk.limit - got], &FORMATS[S], &RULES, d.read, w.alloc, tape.number_respell, nil, frame, walk)
+					}
 					when S == .Csv {
 						if has_quote_fault(d.out[chunk.offset:][:got]) {
 							chunk.astray = true
@@ -268,6 +271,11 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 				return n
 			}
 		}
+	}
+	fast_n, fb := records_find_fast(r, path, out[n:], answers[n:], S, read, caller)
+	n += fast_n
+	if !fb {
+		return n
 	}
 	return n + build.records_find(r, path, out[n:], answers[n:], &FORMATS[S], &RULES, read, caller, tape.number_respell, nil, frame, walk)
 }
@@ -321,7 +329,10 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 					if chunk_records_prepare(&lr, d.ctx, chunk, &inited, S, w.scratch) {
 						lr.block = block^
 					}
-					got := build.records_scan(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, d.read, block.backing, nil, node_bound, frame, walk, w.batch_alloc, true, &lent)
+					got, fb := records_scan_fast(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, d.read, block.backing, w.batch_alloc, true)
+					if fb {
+						got += build.records_scan(&lr, d.demand, d.out[chunk.offset + got:][:chunk.limit - got], d.docs[chunk.offset + got:][:chunk.limit - got], &FORMATS[S], &RULES, d.read, block.backing, nil, node_bound, frame, walk, w.batch_alloc, true, &lent)
+					}
 					if k == 0 && d.saved_width == 0 && got > 0 && d.out[chunk.offset].err != nil {
 						chunk.astray = true
 						return
@@ -344,7 +355,10 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 		}
 		r.width = saved_width
 	}
-	got := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
+	got, fb := records_scan_fast(r, demand, out, docs, S, read, caller, {}, false)
+	if fb {
+		got += build.records_scan(r, demand, out[got:], docs[got:], &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk, {}, got > 0)
+	}
 	if p := r.opts.pieces; p != nil && r.skip_lo != 0 && r.at != .Done {
 		p.keep = min(p.keep, u64(r.skip_lo - 1))
 	}

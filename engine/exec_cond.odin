@@ -54,7 +54,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
 	res: Exec_Result
 	cur_start := start_pos
-	if cur_start == 0 && dec.parallel && dec.entry.family == .Dsv && tf == .Lines && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+	if cur_start == 0 && dec.entry.family == .Dsv && tf == .Lines && ro.pieces == nil {
 		if cres, tail_pos, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, opts); handled {
 			if tail_pos == 0 {
 				return cres
@@ -73,18 +73,12 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 	defer tape.destroy_records(recs)
 
-	whole_dem: tape.Demand
-	has_whole_dem := false
-	defer if has_whole_dem {
-		tape.destroy_demand(&whole_dem)
-	}
 	dsv_header_end := dsv_header_end_of(dec, ro, recs)
 	if cur_start > recs.pos {
 		recs.pos, recs.at = cur_start, .Open
 	}
-	dsv_row_buf: [dynamic]u8
-	dsv_row_buf.allocator = opts.allocator
-	defer delete(dsv_row_buf)
+	dsv_reb: Dsv_Row_Rebuilder
+	defer dsv_row_rebuilder_destroy(&dsv_reb)
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
@@ -123,17 +117,13 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				continue
 			}
 
-			if dec.entry.family == .Dsv && !has_whole_dem {
-				wd, _, werr := prepare_demand(nil, dec.keep_facts, opts.allocator)
-				if werr != nil {
-					res.err = .No_Memory
-					res.read_err = werr
-					return res
-				}
-				whole_dem = wd
-				has_whole_dem = true
+			sub: Exec_Result
+			ok: bool
+			if dec.entry.family == .Dsv && len(raw) > 0 {
+				sub, ok = exec_single_dsv_row_reused(&dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
+			} else {
+				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, opts)
 			}
-			sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, opts, &whole_dem if has_whole_dem else nil)
 			if !ok {
 				res.err = .Failed if (wrong || is_tainted) else .Unsupported
 				return res

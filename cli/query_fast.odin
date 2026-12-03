@@ -241,6 +241,7 @@ make_exec_opts :: proc(
 	skip_active: bool,
 	fidx: int,
 	disp: string,
+	allow_direct_tab := true,
 ) -> engine.Exec_Options {
 	if sh.is_jp {
 		return {
@@ -261,7 +262,7 @@ make_exec_opts :: proc(
 			allocator            = sh.locked_alloc,
 		}
 	}
-	direct_tab_ok := cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
+	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
 	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
 	coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
 	sp_hint := &plan.hints.split if plan != nil else nil
@@ -520,7 +521,8 @@ exec_query_on_bytes :: proc(
 		return exec_query_dups_first(o, cfg, sh, worker, osink, emit, qw, b, disp, sp, eff_fr, ro, fidx, stderr_w, alloc), EXIT_OK
 	}
 
-	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && dec.parallel && can_direct_tabular_route(o, cfg, plan, sp, total_files))
+	direct_tab_ok := can_direct_tabular_route(o, cfg, plan, sp, total_files) && (worker.tw == nil || !engine.dsv_writer_headed(worker.tw))
+	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && direct_tab_ok)
 	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !engine.dsv_writer_headed(worker.tw) {
 		_ = finish_tab_writer(worker.tw, worker.tw_alloc, osink, stderr_w, alloc)
 		worker.tw, worker.tw_alloc = nil, {}
@@ -561,7 +563,7 @@ exec_query_on_bytes :: proc(
 		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stderr_w = stderr_w, alloc = alloc}
 	}
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
-	eopts := make_exec_opts(o, cfg, plan, sh, worker, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp)
+	eopts := make_exec_opts(o, cfg, plan, sh, worker, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok)
 	res = engine.execute(plan, &dec, b, eopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
 	final_direct := dec.kind == .Projection_Direct

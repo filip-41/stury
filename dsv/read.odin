@@ -60,6 +60,30 @@ decode_cell :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, $S: Spec)
 			}
 			return string(buf[:n]), true
 		}
+	} else when S == .Tsv {
+		// An escaped cell with no ill-formed sequence decodes as the runs between its `\x` escapes.
+		if t.spelling & (tape.SPELLING_LAX | tape.SPELLING_PLACED) == 0 {
+			p, end := int(t.lo), int(t.lo) + int(t.n)
+			for p < end {
+				k := kernel.index_byte(src[p:end], '\\')
+				if k < 0 {
+					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), end - p)
+					n += end - p
+					break
+				}
+				if k > 0 {
+					intrinsics.mem_copy_non_overlapping(raw_data(buf[n:]), raw_data(src[p:]), k)
+					n += k
+				}
+				if p + k + 1 >= end {
+					break
+				}
+				buf[n] = TSV_ESCAPED[src[p + k + 1]]
+				n += 1
+				p += k + 2
+			}
+			return string(buf[:n]), true
+		}
 	}
 	r := cell_reader(src, t, S)
 	for {

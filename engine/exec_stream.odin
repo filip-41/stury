@@ -451,18 +451,32 @@ exec_records :: proc(
 
 	res: Exec_Result
 	cur_start := start_pos
-	if cur_start == 0 && can_eval_par && ro.pieces == nil && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-		if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
-			if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
-				return cres
-			}
-		} else if dec.entry.family == .Dsv && tf == .Lines {
-			if cres, tail_pos, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
-				if tail_pos == 0 {
+	if cur_start == 0 && ro.pieces == nil {
+		if can_eval_par && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
+			if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+				if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
 					return cres
 				}
-				res = cres
-				cur_start = tail_pos
+			} else if dec.entry.family == .Dsv && tf == .Lines {
+				if cres, tail_pos, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
+					if tail_pos == 0 {
+						return cres
+					}
+					res = cres
+					cur_start = tail_pos
+				}
+			}
+		} else if dec.entry.family == .Dsv && tf == .Lines && !use_partial && opts.eval != nil && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && !opts.need_record_index {
+			if dspec, is_dsv := dec.spec.(dsv.Spec); is_dsv {
+				sro := ro
+				sro.runner = nil
+				if cres, tail_pos, handled := exec_dsv_fast_json_parallel(src, dspec, sro, opts); handled {
+					if tail_pos == 0 {
+						return cres
+					}
+					res = cres
+					cur_start = tail_pos
+				}
 			}
 		}
 	}
@@ -607,6 +621,80 @@ exec_single_record_whole :: proc(dec: ^Decision, raw: []u8, meta: Record_Meta, o
 	}
 	defer tape.destroy(&doc)
 	return eval_or_emit_doc(&doc, meta, opts)
+}
+
+// Reusable per-file DSV single-row rebuilder: opens `dsv.Records` once over `src` and scans matching rows
+// directly from `src[:r_info.hi]` at `pos = r_info.lo` (reusing its header keys and `Record_Block` without
+// copying `header + row` or re-parsing the header per match). Falls back to `buf` for `no_header` / `--facts`.
+@(private)
+Dsv_Row_Rebuilder :: struct {
+	recs:    dsv.Records,
+	dem:     tape.Demand,
+	buf:     [dynamic]u8,
+	ready:   bool,
+	use_src: bool,
+}
+
+@(private)
+dsv_row_rebuilder_destroy :: proc(reb: ^Dsv_Row_Rebuilder) {
+	if reb.use_src {
+		tape.destroy_records(&reb.recs)
+	}
+	if reb.ready {
+		tape.destroy_demand(&reb.dem)
+	}
+	delete(reb.buf)
+	reb^ = {}
+}
+
+@(private)
+exec_single_dsv_row_reused :: proc(
+	reb: ^Dsv_Row_Rebuilder,
+	dec: ^Decision,
+	src: []u8,
+	dsv_header_end: u64,
+	r_info: tape.Record,
+	raw: []u8,
+	meta: Record_Meta,
+	opts: ^Exec_Options,
+) -> Exec_Result {
+	if !reb.ready {
+		wd, _, werr := prepare_demand(nil, dec.keep_facts, opts.allocator)
+		if werr != nil {
+			return {err = .No_Memory, read_err = werr}
+		}
+		reb.dem = wd
+		reb.buf.allocator = opts.allocator
+		reb.ready = true
+		ro := build_tape_opts(opts, false)
+		if dsv_header_end > 0 && ro.pieces == nil && !dec.keep_facts && r_info.lo >= dsv_header_end && r_info.hi <= u64(len(src)) {
+			r := dsv.records_open(src, .Lines, dec.spec.(dsv.Spec), ro)
+			if r.err == nil && r.at != .Done {
+				reb.recs = r
+				reb.use_src = true
+			} else {
+				tape.destroy_records(&r)
+			}
+		}
+	}
+	if reb.use_src && r_info.lo >= dsv_header_end && r_info.hi <= u64(len(src)) {
+		reb.recs.src = src[:r_info.hi]
+		reb.recs.pos = r_info.lo
+		reb.recs.at = .Open
+		reb.recs.err = nil
+		reb.recs.index = 0
+		rec: [1]tape.Record
+		doc: [1]tape.Document
+		n := dsv.records_scan(&reb.recs, &reb.dem, rec[:], doc[:], {}, opts.allocator)
+		if n == 0 || rec[0].err != nil {
+			rerr := rec[0].err if n > 0 else reb.recs.err
+			return {err = .No_Memory if is_alloc_err(rerr) else .Read_Error, read_err = rerr}
+		}
+		row_doc := doc[0]
+		row_doc.partial = nil
+		return eval_or_emit_doc(&row_doc, meta, opts)
+	}
+	return exec_single_dsv_row_from_raw(dec, src, dsv_header_end, raw, &reb.buf, meta, opts, &reb.dem)
 }
 
 @(private)

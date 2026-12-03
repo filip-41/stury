@@ -1,10 +1,7 @@
-// `simd` is unused when `kernel.NO_SIMD` is true.
-#+vet !unused-imports
 package engine
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:simd"
 import "stury:dsv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -13,33 +10,17 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
-// Coarse chunk-level parallel execution for delimited tabular streams (`csv`, `tsv`, `plain`):
-//   1. Quote-parity-safe SIMD chunk planning (never splits a multi-line quoted CSV cell).
-//   2. Parallel `Projection_Direct` (CSV/TSV/JSON/raw output directly from scanned cells).
-//   3. Parallel `Records_Parallel` (fast direct JSON for `.`, plus coarse per-chunk `dsv.records_scan` for general filters).
-//   4. Parallel `Conditional_Whole` (direct `tonumber` / scalar compare / per-chunk worker predicate + direct CSV/TSV/JSON emit).
+// Coarse chunk-level (and bounded-chunk serial) direct execution for delimited tabular streams (`csv`, `tsv`, `plain`),
+// built on `dsv.plan_chunks`, `dsv.Row_Cursor`, and `dsv.cell_decode`:
+//   1. `Projection_Direct` (CSV/TSV/JSON/raw output directly from scanned cells).
+//   2. `Records_Parallel` (fast direct JSON for `.`, plus coarse per-chunk `dsv.records_scan` for general filters).
+//   3. `Conditional_Whole` (direct `tonumber` / scalar compare + direct CSV/TSV/JSON emit).
 
 @(private = "file")
 DSV_WAVE_BYTES :: 16 << 20
 
 @(private = "file")
-Dsv_Csv_Place :: enum u8 {
-	Line,
-	Quoted,
-}
-
-@(private = "file")
-Dsv_Seam_Reading :: struct {
-	seam:     int,
-	line_lo:  int,
-	in_quote: u64,
-}
-
-@(private)
-Dsv_Seam_Chunk :: struct {
-	lo, hi: int,
-	runs:   [Dsv_Csv_Place]Dsv_Seam_Reading,
-}
+DSV_SERIAL_CHUNK_BYTES :: 256 << 10
 
 @(private = "file")
 Dsv_Header_Info :: struct {
@@ -51,30 +32,27 @@ Dsv_Header_Info :: struct {
 }
 
 @(private = "file")
-Dsv_Cell :: struct {
-	lo, hi:  int,
-	quoted:  bool,
-	has_esc: bool,
-}
-
-@(private = "file")
 Dsv_Slot :: struct {
-	buf:        [dynamic]u8,
-	scratch:    [dynamic]u8,
-	records:    u64,
-	emitted:    u64,
-	astray:     bool,
-	first_bom:  bool,
-	has_last:   bool,
-	last_falsy: bool,
-	err:        Exec_Error,
-	rerr:       tape.Error,
-	werr:       write.Error,
+	buf:         [dynamic]u8,
+	scratch:     [dynamic]u8,
+	cells:       []dsv.Cell,
+	cells_alloc: runtime.Allocator,
+	end_pos:     u64,
+	records:     u64,
+	emitted:     u64,
+	astray:      bool,
+	first_bom:   bool,
+	has_last:    bool,
+	last_falsy:  bool,
+	err:         Exec_Error,
+	rerr:        tape.Error,
+	werr:        write.Error,
 }
 
 @(private = "file")
 dsv_slot_reset :: proc(s: ^Dsv_Slot) {
 	clear(&s.buf)
+	s.end_pos = 0
 	s.records = 0
 	s.emitted = 0
 	s.astray = false
@@ -87,17 +65,17 @@ dsv_slot_reset :: proc(s: ^Dsv_Slot) {
 }
 
 @(private = "file")
-dsv_cell_is_null :: #force_inline proc "contextless" (ci: int, cells: []Dsv_Cell) -> bool #no_bounds_check {
+dsv_cell_is_null :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell) -> bool #no_bounds_check {
 	return ci < 0 || (cells[ci].lo == cells[ci].hi && !cells[ci].quoted)
 }
 
 @(private = "file")
-dsv_cell_is_empty_str :: #force_inline proc "contextless" (ci: int, cells: []Dsv_Cell) -> bool #no_bounds_check {
+dsv_cell_is_empty_str :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell) -> bool #no_bounds_check {
 	return ci >= 0 && cells[ci].lo == cells[ci].hi && cells[ci].quoted
 }
 
 @(private = "file")
-dsv_cell_starts_with_bom :: #force_inline proc "contextless" (src: []u8, c: Dsv_Cell) -> bool #no_bounds_check {
+dsv_cell_starts_with_bom :: #force_inline proc "contextless" (src: []u8, c: dsv.Cell) -> bool #no_bounds_check {
 	return c.hi - c.lo >= 3 && src[c.lo] == 0xEF && src[c.lo + 1] == 0xBB && src[c.lo + 2] == 0xBF
 }
 
@@ -105,6 +83,9 @@ dsv_cell_starts_with_bom :: #force_inline proc "contextless" (src: []u8, c: Dsv_
 dsv_slot_destroy :: proc(s: ^Dsv_Slot) {
 	delete(s.buf)
 	delete(s.scratch)
+	if s.cells != nil {
+		delete(s.cells, s.cells_alloc)
+	}
 }
 
 @(private = "file")
@@ -125,113 +106,7 @@ dsv_fast_eligible :: proc "contextless" (dspec: dsv.Spec, ro: tape.Options, opts
 	return dspec == .Csv || dspec == .Tsv || dspec == .Plain
 }
 
-// ---- SIMD quote-parity CSV chunk planning ----
-
-@(private = "file")
-dsv_xor_block :: #force_inline proc "contextless" (a, b: kernel.Block) -> kernel.Block {
-	when ODIN_ARCH == .arm64 || ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
-		return {simd.bit_xor(a[0], b[0]), simd.bit_xor(a[1], b[1]), simd.bit_xor(a[2], b[2]), simd.bit_xor(a[3], b[3])}
-	} else {
-		W :: #simd[64]u8
-		return transmute(kernel.Block)simd.bit_xor(transmute(W)a, transmute(W)b)
-	}
-}
-
-@(private = "file")
-dsv_find_seam_bits :: #force_inline proc "contextless" (r: ^Dsv_Seam_Reading, src: []u8, base: int, lfs: u64) #no_bounds_check {
-	for m := lfs; m != 0; m &= m - 1 {
-		k := uint(intrinsics.count_trailing_zeros(m))
-		at := base + int(k)
-		lo := r.line_lo
-		r.line_lo = at + 1
-		if lo < 0 || (at > lo && !(at == lo + 1 && src[lo] == '\r')) {
-			r.seam = at + 1
-			return
-		}
-	}
-}
-
-@(private)
-dsv_scan_csv_seam_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, c: ^Dsv_Seam_Chunk, both: bool) #no_bounds_check {
-	r0 := Dsv_Seam_Reading{seam = -1, line_lo = c.lo, in_quote = 0}
-	r1 := Dsv_Seam_Reading{seam = -1, line_lo = -1, in_quote = ~u64(0)}
-	text := src[:c.hi]
-	raw := raw_data(src)
-	for base := c.lo; base < c.hi; base += 64 {
-		if r0.seam >= 0 && (!both || r1.seam >= 0) {
-			pos := base
-			p0, p1: kernel.Block
-			for ; pos + 256 <= c.hi; pos += 256 {
-				q0 := kernel.eq(kernel.load(raw[pos:]), '"')
-				q1 := kernel.eq(kernel.load(raw[pos + 64:]), '"')
-				q2 := kernel.eq(kernel.load(raw[pos + 128:]), '"')
-				q3 := kernel.eq(kernel.load(raw[pos + 192:]), '"')
-				p0 = dsv_xor_block(p0, dsv_xor_block(q0, q2))
-				p1 = dsv_xor_block(p1, dsv_xor_block(q1, q3))
-			}
-			p0 = dsv_xor_block(p0, p1)
-			for ; pos < c.hi; pos += 64 {
-				p0 = dsv_xor_block(p0, kernel.eq(kernel.load_block(text, pos), '"'))
-			}
-			flip := u64(0) - (intrinsics.count_ones(kernel.pack(p0)) & 1)
-			r0.in_quote ~= flip
-			if both {
-				r1.in_quote ~= flip
-			}
-			break
-		}
-		b := kernel.load_block(text, base)
-		m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\n')})
-		q, nl := m[0], m[1]
-		if intrinsics.expect(q == 0, true) {
-			if r0.in_quote == 0 && r0.seam < 0 && nl != 0 {
-				dsv_find_seam_bits(&r0, src, base, nl)
-			}
-			if both && r1.in_quote == 0 && r1.seam < 0 && nl != 0 {
-				dsv_find_seam_bits(&r1, src, base, nl)
-			}
-		} else {
-			px := kernel.prefix_xor(T, q)
-			out0 := ~(px ~ r0.in_quote)
-			r0.in_quote = u64(0) - (~out0 >> 63)
-			if r0.seam < 0 {
-				if lfs := nl & out0; lfs != 0 {
-					dsv_find_seam_bits(&r0, src, base, lfs)
-				}
-			}
-			if both {
-				out1 := ~(px ~ r1.in_quote)
-				r1.in_quote = u64(0) - (~out1 >> 63)
-				if r1.seam < 0 {
-					if lfs := nl & out1; lfs != 0 {
-						dsv_find_seam_bits(&r1, src, base, lfs)
-					}
-				}
-			}
-		}
-	}
-	c.runs[.Line] = r0
-	c.runs[.Quoted] = r1
-}
-
-@(private = "file")
-dsv_scan_csv_seam_base :: #force_no_inline proc "contextless" (src: []u8, c: ^Dsv_Seam_Chunk, both: bool) {
-	dsv_scan_csv_seam_impl(kernel.Tier(0), src, c, both)
-}
-
-@(private = "file")
-dsv_scan_csv_seam :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, c: ^Dsv_Seam_Chunk, both: bool) {
-	when ODIN_ARCH == .amd64 && !kernel.NO_SIMD {
-		if tier == .V3 {
-			dsv_scan_csv_seam_v3(src, c, both)
-			return
-		}
-	}
-	dsv_scan_csv_seam_base(src, c, both)
-}
-
-// Plans record-boundary chunks over `src[lo_start:hi_end]`. For CSV, tracks quote parity in parallel
-// so no chunk boundary ever splits a quoted cell containing embedded newlines.
+// Plans record-boundary chunks over `src[lo_start:hi_end]` via `dsv.plan_chunks`, capped at 4 chunks per worker.
 @(private = "file")
 plan_dsv_coarse_chunks :: proc(
 	src: []u8,
@@ -240,95 +115,13 @@ plan_dsv_coarse_chunks :: proc(
 	runner: ^tape.Runner,
 	chunks: []tape.Record_Chunk,
 	partial: bool,
+	alloc: runtime.Allocator,
 ) -> int {
-	if hi_end <= lo_start || runner == nil || runner.threads <= 0 {
+	if hi_end <= lo_start || runner == nil || runner.threads <= 0 || int(hi_end - lo_start) < max(RECORDS_PARALLEL_FROM, 4096) {
 		return 0
 	}
-	rem := int(hi_end - lo_start)
-	if rem < max(RECORDS_PARALLEL_FROM, 4096) {
-		return 0
-	}
-	if dspec != .Csv {
-		return tape.cut_delim_chunks(src[:hi_end], lo_start, '\n', runner, chunks)
-	}
-	want := min(len(chunks), max(tape.chunk_count(runner, rem), (runner.threads + 1) * 4))
-	want = min(want, max(rem / (32 * 1024), 2))
-	if want < 2 {
-		return 0
-	}
-
-	raw_buf: [tape.MAX_RECORD_CHUNKS]Dsv_Seam_Chunk = ---
-	raw := raw_buf[:want]
-	lo := int(lo_start)
-	end := int(hi_end)
-	for &c, k in raw {
-		hi := end
-		if k < want - 1 {
-			at := int(lo_start) + int(u64(rem) * u64(k + 1) / u64(want))
-			next := int(lo_start) + int(u64(rem) * u64(k + 2) / u64(want))
-			hi = lo
-			from := max(at - 1, lo)
-			if from < next {
-				if rel := kernel.index_byte(src[from:next], '\n'); rel >= 0 {
-					hi = from + rel + 1
-				}
-			}
-		}
-		c.lo, c.hi = lo, hi
-		lo = hi
-	}
-
-	Seam_Job :: struct {
-		src:  []u8,
-		raw:  []Dsv_Seam_Chunk,
-		tier: kernel.Tier,
-	}
-	sj := Seam_Job{src = src, raw = raw, tier = kernel.tier()}
-	tape.fan_each(runner, want, proc(arg: rawptr, idx: int) {
-		j := (^Seam_Job)(arg)
-		// Reverse order schedules dual-state chunks first for even worker completion.
-		k := len(j.raw) - 1 - idx
-		dsv_scan_csv_seam(j.tier, j.src, &j.raw[k], k > 0)
-	}, &sj)
-
-	nc := 0
-	cur_lo := lo_start
-	place := Dsv_Csv_Place.Line
-	for &c, k in raw {
-		r := &c.runs[place]
-		if k > 0 && r.seam > int(cur_lo) && r.seam < end && nc + 1 < len(chunks) {
-			chunks[nc] = {lo = cur_lo, hi = u64(r.seam), end_pos = u64(r.seam)}
-			nc += 1
-			cur_lo = u64(r.seam)
-		}
-		place = .Quoted if r.in_quote != 0 else .Line
-	}
-	if cur_lo < hi_end && nc < len(chunks) && (!partial || place == .Line) {
-		chunks[nc] = {lo = cur_lo, hi = hi_end, end_pos = hi_end}
-		nc += 1
-	}
-	return nc
-}
-
-// ---- Strict UTF-8 & cell decoding helpers ----
-
-@(private = "file")
-dsv_chunk_valid_utf8 :: proc "contextless" (b: []u8) -> bool #no_bounds_check {
-	n := len(b)
-	raw := raw_data(b)
-	i := 0
-	for i < n {
-		i += kernel.ascii_prefix(b[i:])
-		if i >= n {
-			return true
-		}
-		q, k := spell.utf8_char(raw[i:], raw[n:])
-		if k != .None {
-			return false
-		}
-		i = int(intrinsics.ptr_sub(q, raw))
-	}
-	return true
+	want := min(len(chunks), (runner.threads + 1) * 4)
+	return dsv.plan_chunks(src[:hi_end], lo_start, dspec, runner, chunks[:want], partial, {}, alloc)
 }
 
 @(private = "file")
@@ -344,18 +137,18 @@ buf_ensure :: #force_inline proc(buf: ^[dynamic]u8, extra: int) -> runtime.Alloc
 buf_push_bytes_unchecked :: #force_inline proc "contextless" (dst: [^]u8, cur: ^int, b: []u8) #no_bounds_check {
 	n := len(b)
 	if n > 0 {
-		intrinsics.mem_copy_non_overlapping(&dst[cur^], raw_data(b), n)
+		kernel.copy_short(&dst[cur^], raw_data(b), n)
 		cur^ += n
 	}
 }
 
+// Decodes cell `c` via `dsv.cell_decode` (zero-copy when `!c.has_esc`, else into `stack` or `scratch`).
 @(private = "file")
-decode_csv_cell_into :: proc(src: []u8, c: Dsv_Cell, stack: []u8, scratch: ^[dynamic]u8) -> (text: string, aerr: runtime.Allocator_Error) #no_bounds_check {
-	raw := src[c.lo:c.hi]
+decode_dsv_cell_into :: #force_inline proc(src: []u8, dspec: dsv.Spec, c: dsv.Cell, stack: []u8, scratch: ^[dynamic]u8) -> (text: string, aerr: runtime.Allocator_Error) #no_bounds_check {
 	if !c.has_esc {
-		return string(raw), nil
+		return string(src[c.lo:c.hi]), nil
 	}
-	need := len(raw)
+	need := c.hi - c.lo
 	out: []u8
 	if need <= len(stack) {
 		out = stack[:need]
@@ -366,260 +159,8 @@ decode_csv_cell_into :: proc(src: []u8, c: Dsv_Cell, stack: []u8, scratch: ^[dyn
 		resize(scratch, need) or_return
 		out = scratch[:need]
 	}
-	w := 0
-	for i := 0; i < len(raw); {
-		rel := kernel.index_byte(raw[i:], '"')
-		if rel < 0 {
-			rem := len(raw) - i
-			intrinsics.mem_copy_non_overlapping(&out[w], &raw[i], rem)
-			w += rem
-			break
-		}
-		if rel > 0 {
-			intrinsics.mem_copy_non_overlapping(&out[w], &raw[i], rel)
-			w += rel
-		}
-		out[w] = '"'
-		w += 1
-		i += rel + 2
-	}
-	return string(out[:w]), nil
-}
-
-@(private = "file")
-decode_tsv_cell_into :: proc(src: []u8, c: Dsv_Cell, stack: []u8, scratch: ^[dynamic]u8) -> (text: string, aerr: runtime.Allocator_Error) #no_bounds_check {
-	raw := src[c.lo:c.hi]
-	if !c.has_esc {
-		return string(raw), nil
-	}
-	need := len(raw)
-	out: []u8
-	if need <= len(stack) {
-		out = stack[:need]
-	} else {
-		if cap(scratch^) < need {
-			reserve(scratch, need) or_return
-		}
-		resize(scratch, need) or_return
-		out = scratch[:need]
-	}
-	w := 0
-	for i := 0; i < len(raw); {
-		rel := kernel.index_byte(raw[i:], '\\')
-		if rel < 0 {
-			rem := len(raw) - i
-			intrinsics.mem_copy_non_overlapping(&out[w], &raw[i], rem)
-			w += rem
-			break
-		}
-		if rel > 0 {
-			intrinsics.mem_copy_non_overlapping(&out[w], &raw[i], rel)
-			w += rel
-		}
-		i += rel + 1
-		if i >= len(raw) {
-			break
-		}
-		switch raw[i] {
-		case 't':  out[w] = '\t'
-		case 'n':  out[w] = '\n'
-		case 'r':  out[w] = '\r'
-		case '0':  out[w] = 0
-		case '\\': out[w] = '\\'
-		case:      out[w] = raw[i]
-		}
-		w += 1
-		i += 1
-	}
-	return string(out[:w]), nil
-}
-
-@(private = "file")
-decode_dsv_cell_into :: #force_inline proc(src: []u8, dspec: dsv.Spec, c: Dsv_Cell, stack: []u8, scratch: ^[dynamic]u8) -> (string, runtime.Allocator_Error) {
-	if dspec == .Csv {
-		return decode_csv_cell_into(src, c, stack, scratch)
-	}
-	if dspec == .Tsv {
-		return decode_tsv_cell_into(src, c, stack, scratch)
-	}
-	return string(src[c.lo:c.hi]), nil
-}
-
-// ---- Strict single-row DSV scanner ----
-
-// Scans the next non-empty DSV row in `src[pos^:end]`, filling `cells[:width]`.
-// Returns `ok = false` with `astray = false` at EOF; `astray = true` on any syntax/width fault.
-@(private = "file")
-scan_dsv_row_as :: #force_inline proc "contextless" (
-	src: []u8,
-	pos: ^int,
-	end: int,
-	$S: dsv.Spec,
-	delim: u8,
-	cells: []Dsv_Cell,
-) -> (row_lo, row_hi: int, had_quoted, needs_json_esc, ok, astray: bool) #no_bounds_check {
-	base := raw_data(src)
-	width := len(cells)
-	p := pos^
-	for p < end {
-		c := base[p]
-		if c == '\n' {
-			p += 1
-			continue
-		}
-		if c == '\r' && p + 1 < end && base[p + 1] == '\n' {
-			p += 2
-			continue
-		}
-		break
-	}
-	if p >= end {
-		pos^ = p
-		return 0, 0, false, false, false, false
-	}
-
-	row_lo = p
-	col := 0
-	row_loop: for {
-		when S == .Csv {
-			if p < end && base[p] == '"' {
-				had_quoted = true
-				content_lo := p + 1
-				p += 1
-				has_esc := false
-				for {
-					rel := kernel.index_byte(src[p:end], '"')
-					if rel < 0 {
-						return 0, 0, false, false, false, true
-					}
-					p += rel
-					if p + 1 < end && base[p + 1] == '"' {
-						has_esc = true
-						p += 2
-						continue
-					}
-					break
-				}
-				content_hi := p
-				p += 1 // past closing quote
-				cells[col] = {lo = content_lo, hi = content_hi, quoted = true, has_esc = has_esc}
-				col += 1
-				if p == end {
-					row_hi = p
-					break
-				}
-				c := base[p]
-				if c == delim {
-					p += 1
-					if col >= width {
-						return 0, 0, false, false, false, true
-					}
-					continue
-				}
-				if c == '\n' {
-					row_hi = p
-					p += 1
-					break
-				}
-				if c == '\r' && p + 1 < end && base[p + 1] == '\n' {
-					row_hi = p
-					p += 2
-					break
-				}
-				return 0, 0, false, false, false, true
-			}
-		}
-
-		// Unquoted cell (or TSV / Plain).
-		field_lo := p
-		has_esc := false
-		for p < end {
-			c := base[p]
-			if c == delim {
-				cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-				col += 1
-				p += 1
-				if col >= width {
-					return 0, 0, false, false, false, true
-				}
-				continue row_loop
-			}
-			if c == '\n' {
-				cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-				col += 1
-				row_hi = p
-				p += 1
-				break row_loop
-			}
-			if c == '\r' {
-				if p + 1 < end && base[p + 1] == '\n' {
-					cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-					col += 1
-					row_hi = p
-					p += 2
-					break row_loop
-				}
-				return 0, 0, false, false, false, true
-			}
-			when S == .Csv {
-				if c == '"' {
-					return 0, 0, false, false, false, true
-				}
-				if c < 0x20 || c == '\\' || c == 0x7f {
-					needs_json_esc = true
-				}
-			} else when S == .Tsv {
-				if c == '\\' {
-					if p + 1 >= end {
-						return 0, 0, false, false, false, true
-					}
-					nx := base[p + 1]
-					if nx != 't' && nx != 'n' && nx != 'r' && nx != '0' && nx != '\\' {
-						return 0, 0, false, false, false, true
-					}
-					has_esc = true
-					needs_json_esc = true
-					p += 2
-					continue
-				}
-				if c < 0x20 || c == '"' || c == 0x7f {
-					needs_json_esc = true
-				}
-			} else {
-				if c < 0x20 || c == '"' || c == '\\' || c == 0x7f {
-					needs_json_esc = true
-				}
-			}
-			p += 1
-		}
-		// Reached end of chunk without trailing LF.
-		cells[col] = {lo = field_lo, hi = p, quoted = false, has_esc = has_esc}
-		col += 1
-		row_hi = p
-		break
-	}
-	if col != width {
-		return 0, 0, false, false, false, true
-	}
-	pos^ = p
-	return row_lo, row_hi, had_quoted, needs_json_esc, true, false
-}
-
-@(private = "file")
-scan_dsv_row_fast :: #force_inline proc "contextless" (
-	src: []u8,
-	pos: ^int,
-	end: int,
-	dspec: dsv.Spec,
-	delim: u8,
-	cells: []Dsv_Cell,
-) -> (row_lo, row_hi: int, had_quoted, needs_json_esc, ok, astray: bool) #no_bounds_check {
-	switch dspec {
-	case .Csv:   return scan_dsv_row_as(src, pos, end, .Csv, delim, cells)
-	case .Tsv:   return scan_dsv_row_as(src, pos, end, .Tsv, delim, cells)
-	case .Plain: return scan_dsv_row_as(src, pos, end, .Plain, delim, cells)
-	}
-	return 0, 0, false, false, false, true
+	s, _ := dsv.cell_decode(src, dspec, c, out)
+	return s, nil
 }
 
 // ---- Header parsing & validation via `dsv.records_open` ----
@@ -647,14 +188,15 @@ parse_dsv_header :: proc(
 	width := r.width
 
 	// Scan the already-validated header row from `src[:r.pos]` to obtain exact cell spans for any header width.
-	cells, cerr := make([]Dsv_Cell, width, alloc)
+	cells, cerr := make([]dsv.Cell, width, alloc)
 	if cerr != nil {
 		return {}, {err = .No_Memory, read_err = cerr}, false, false
 	}
 	defer delete(cells, alloc)
 
 	p := spell.bom_length(src)
-	_, _, _, _, got, astray := scan_dsv_row_fast(src, &p, int(r.pos), dspec, delim, cells)
+	hdr_cur := dsv.row_cursor_init()
+	_, got, astray := dsv.row_cursor_next(&hdr_cur, src, &p, int(r.pos), dspec, delim, cells)
 	if !got || astray {
 		return {}, {}, false, false
 	}
@@ -736,7 +278,7 @@ append_dsv_cell_as_csv :: #force_inline proc(
 	src: []u8,
 	dspec: dsv.Spec,
 	in_delim: u8,
-	c: Dsv_Cell,
+	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 	quote_empty_string := false,
@@ -789,7 +331,7 @@ append_dsv_cell_as_tsv :: #force_inline proc(
 	src: []u8,
 	dspec: dsv.Spec,
 	in_delim: u8,
-	c: Dsv_Cell,
+	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
@@ -810,7 +352,7 @@ append_dsv_cell_as_json :: #force_inline proc(
 	buf: ^[dynamic]u8,
 	src: []u8,
 	dspec: dsv.Spec,
-	c: Dsv_Cell,
+	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
@@ -833,7 +375,7 @@ append_dsv_cell_as_raw :: #force_inline proc(
 	buf: ^[dynamic]u8,
 	src: []u8,
 	dspec: dsv.Spec,
-	c: Dsv_Cell,
+	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
@@ -857,18 +399,12 @@ append_dsv_cell_as_raw :: #force_inline proc(
 
 @(private = "file")
 dsv_prepare_chunk_slot :: #force_inline proc(
-	src: []u8,
-	c: tape.Record_Chunk,
 	slot: ^Dsv_Slot,
 	want_cap: int,
 	width: int,
-	stack_cells: []Dsv_Cell,
+	stack_cells: []dsv.Cell,
 	lalloc: runtime.Allocator,
-) -> (cells: []Dsv_Cell, heap_cells: []Dsv_Cell, ok: bool) {
-	if !dsv_chunk_valid_utf8(src[c.lo:c.hi]) {
-		slot.astray = true
-		return nil, nil, false
-	}
+) -> (cells: []dsv.Cell, ok: bool) {
 	if slot.buf.allocator.procedure == nil {
 		slot.buf.allocator = lalloc
 	}
@@ -878,16 +414,25 @@ dsv_prepare_chunk_slot :: #force_inline proc(
 	if cap(slot.buf) < want_cap {
 		if aerr := reserve(&slot.buf, want_cap); aerr != nil {
 			slot.err, slot.rerr = .No_Memory, aerr
-			return nil, nil, false
+			return nil, false
 		}
 	}
-	cerr: runtime.Allocator_Error
-	cells, heap_cells, cerr = stack_or_heap_slice(stack_cells, width, lalloc)
-	if cerr != nil {
-		slot.err, slot.rerr = .No_Memory, cerr
-		return nil, nil, false
+	if width <= len(stack_cells) {
+		return stack_cells[:width], true
 	}
-	return cells, heap_cells, true
+	if len(slot.cells) < width {
+		if slot.cells != nil {
+			delete(slot.cells, slot.cells_alloc)
+			slot.cells = nil
+		}
+		buf, cerr := make([]dsv.Cell, width, lalloc)
+		if cerr != nil {
+			slot.err, slot.rerr = .No_Memory, cerr
+			return nil, false
+		}
+		slot.cells, slot.cells_alloc = buf, lalloc
+	}
+	return slot.cells[:width], true
 }
 
 @(private = "file")
@@ -898,14 +443,13 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 	leads: [][]u8,
 	leads_total: int,
 	pretty: bool,
-	row_lo, row_hi: int,
-	had_quoted, needs_esc: bool,
-	cells: []Dsv_Cell,
+	row: dsv.Row,
+	cells: []dsv.Cell,
 	stack_dec: []u8,
 ) -> bool #no_bounds_check {
 	width := len(cells)
-	if !had_quoted && !needs_esc {
-		extra := leads_total + (row_hi - row_lo) + width * 4 + 4
+	if row.plain {
+		extra := leads_total + (row.hi - row.lo) + width * 4 + 4
 		if aerr := buf_ensure(&slot.buf, extra); aerr != nil {
 			slot.err, slot.rerr = .No_Memory, aerr
 			return false
@@ -916,7 +460,7 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 		for ci in 0 ..< width {
 			lead := leads[ci]
 			ln := len(lead)
-			intrinsics.mem_copy_non_overlapping(&dst[cur], raw_data(lead), ln)
+			kernel.copy_short(&dst[cur], raw_data(lead), ln)
 			cur += ln
 			cell := cells[ci]
 			clen := cell.hi - cell.lo
@@ -926,7 +470,7 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 			} else {
 				dst[cur] = '"'
 				cur += 1
-				intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
+				kernel.copy_short(&dst[cur], &raw_src[cell.lo], clen)
 				cur += clen
 				dst[cur] = '"'
 				cur += 1
@@ -974,20 +518,67 @@ dsv_next_wave :: proc(
 	dspec: dsv.Spec,
 	runner: ^tape.Runner,
 	chunks: []tape.Record_Chunk,
+	alloc: runtime.Allocator,
 ) -> (wave_n: int, ok: bool) {
 	if ws.wave_idx == 0 {
 		return ws.first_nc, true
 	}
 	win_hi := next_delim_wave(src, ws.win_lo, '\n', DSV_WAVE_BYTES)
-	wave_n = plan_dsv_coarse_chunks(src, ws.win_lo, win_hi, dspec, runner, chunks, win_hi < u64(len(src)))
+	wave_n = plan_dsv_coarse_chunks(src, ws.win_lo, win_hi, dspec, runner, chunks, win_hi < u64(len(src)), alloc)
 	return wave_n, wave_n > 0
 }
 
 @(private = "file")
 Dsv_Wave_Ctx :: struct($J: typeid) {
-	job:    ^J,
-	chunks: []tape.Record_Chunk,
-	slots:  []Dsv_Slot,
+	job:         ^J,
+	chunks:      []tape.Record_Chunk,
+	slots:       []Dsv_Slot,
+	serial:      bool,
+	serial_step: int,
+}
+
+@(private = "file")
+emit_dsv_slot :: #force_inline proc(
+	slot: ^Dsv_Slot,
+	chunk_lo: u64,
+	need_header: bool,
+	header_emitted: ^bool,
+	hdr_buf: ^[dynamic]u8,
+	pr: ^query.Projection_Template,
+	hdr_names: []string,
+	opts: ^Exec_Options,
+	res: ^Exec_Result,
+) -> (tail_pos: u64, handled: bool, done: bool) {
+	if slot.astray || (slot.first_bom && res.emitted == 0 && !header_emitted^) {
+		if res.emitted == 0 {
+			return 0, false, true
+		}
+		return chunk_lo, true, true
+	}
+	if slot.err != .None {
+		res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
+		return 0, true, true
+	}
+	if len(slot.buf) > 0 {
+		if need_header && !header_emitted^ {
+			hok, herr := emit_direct_header(need_header, header_emitted, hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted, hdr_names)
+			if !hok {
+				finish_projected_error(res, herr, false)
+				return 0, true, true
+			}
+		}
+		if !emit_bytes(opts.emit, slot.buf[:]) {
+			res.err = .Stopped
+			return 0, true, true
+		}
+		res.emitted += slot.emitted
+		if slot.has_last {
+			res.has_last = true
+			res.last_falsy = slot.last_falsy
+		}
+	}
+	res.records += slot.records
+	return 0, true, false
 }
 
 @(private = "file")
@@ -1003,11 +594,45 @@ run_dsv_slot_waves :: proc(
 	pr: ^query.Projection_Template,
 	hdr_names: []string,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
-	first_hi := next_delim_wave(src, data_start, '\n', DSV_WAVE_BYTES)
+	if data_start >= u64(len(src)) {
+		return {}, 0, true
+	}
+
+	hdr_buf: [dynamic]u8
+	hdr_buf.allocator = opts.allocator
+	defer delete(hdr_buf)
+	header_emitted := false
+
+	first_hi := u64(len(src))
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, data_start, first_hi, dspec, runner, chunks[:], first_hi < u64(len(src)))
+	nc := 0
+	if runner != nil && runner.threads > 0 && len(src) - int(data_start) >= max(RECORDS_PARALLEL_FROM, 4096) {
+		first_hi = next_delim_wave(src, data_start, '\n', DSV_WAVE_BYTES)
+		nc = plan_dsv_coarse_chunks(src, data_start, first_hi, dspec, runner, chunks[:], first_hi < u64(len(src)), opts.allocator)
+	}
 	if nc < 2 {
-		return {}, 0, false
+		slots_one: [1]Dsv_Slot
+		defer dsv_slot_destroy(&slots_one[0])
+		chunks[0] = {lo = data_start, hi = u64(len(src))}
+		ctx := Dsv_Wave_Ctx(J){
+			job         = job,
+			chunks      = chunks[:1],
+			slots       = slots_one[:],
+			serial      = true,
+			serial_step = DSV_SERIAL_CHUNK_BYTES,
+		}
+		for chunks[0].lo < u64(len(src)) {
+			dsv_slot_reset(&slots_one[0])
+			WORKER(&ctx, 0)
+			if tp, h, done := emit_dsv_slot(&slots_one[0], chunks[0].lo, need_header, &header_emitted, &hdr_buf, pr, hdr_names, opts, &res); done {
+				return res if h else {}, tp, h
+			}
+			if slots_one[0].end_pos <= chunks[0].lo {
+				break
+			}
+			chunks[0].lo = slots_one[0].end_pos
+		}
+		return res, 0, true
 	}
 
 	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
@@ -1020,15 +645,10 @@ run_dsv_slot_waves :: proc(
 		delete(slots, opts.allocator)
 	}
 
-	hdr_buf: [dynamic]u8
-	hdr_buf.allocator = opts.allocator
-	defer delete(hdr_buf)
-	header_emitted := false
-
 	ctx := Dsv_Wave_Ctx(J){job = job, slots = slots}
 	ws := Dsv_Wave_State{win_lo = data_start, first_nc = nc}
 	for ws.win_lo < u64(len(src)) {
-		wave_n, ok := dsv_next_wave(&ws, src, dspec, runner, chunks[:])
+		wave_n, ok := dsv_next_wave(&ws, src, dspec, runner, chunks[:], opts.allocator)
 		if !ok {
 			if res.emitted == 0 {
 				return {}, 0, false
@@ -1051,36 +671,9 @@ run_dsv_slot_waves :: proc(
 			}
 		}
 		for k in 0 ..< wave_n {
-			slot := &slots[k]
-			if slot.astray || (slot.first_bom && res.emitted == 0 && !header_emitted) {
-				if res.emitted == 0 {
-					return {}, 0, false
-				}
-				return res, chunks[k].lo, true
+			if tp, h, done := emit_dsv_slot(&slots[k], chunks[k].lo, need_header, &header_emitted, &hdr_buf, pr, hdr_names, opts, &res); done {
+				return res if h else {}, tp, h
 			}
-			if slot.err != .None {
-				res.err, res.read_err, res.write_err = slot.err, slot.rerr, slot.werr
-				return res, 0, true
-			}
-			if len(slot.buf) > 0 {
-				if need_header && !header_emitted {
-					hok, herr := emit_direct_header(need_header, &header_emitted, &hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted, hdr_names)
-					if !hok {
-						finish_projected_error(&res, herr, false)
-						return res, 0, true
-					}
-				}
-				if !emit_bytes(opts.emit, slot.buf[:]) {
-					res.err = .Stopped
-					return res, 0, true
-				}
-				res.emitted += slot.emitted
-				if slot.has_last {
-					res.has_last = true
-					res.last_falsy = slot.last_falsy
-				}
-			}
-			res.records += slot.records
 		}
 		ws.win_lo = chunks[wave_n - 1].hi
 		ws.wave_idx += 1
@@ -1098,7 +691,7 @@ append_dsv_mapped_cell_json :: #force_inline proc(
 	src: []u8,
 	dspec: dsv.Spec,
 	ci: int,
-	cells: []Dsv_Cell,
+	cells: []dsv.Cell,
 	stack_dec: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
@@ -1214,9 +807,8 @@ exec_dsv_projection_direct_parallel :: proc(
 		$IS_TSV: bool,
 		j: ^Proj_Job,
 		slot: ^Dsv_Slot,
-		row_lo, row_hi: int,
-		had_quoted: bool,
-		cells: []Dsv_Cell,
+		row: dsv.Row,
+		cells: []dsv.Cell,
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		n_fields := len(j.col_map)
@@ -1259,8 +851,8 @@ exec_dsv_projection_direct_parallel :: proc(
 		}
 		when !IS_TSV {
 			// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
-			if j.dspec == .Csv && j.delim == ',' && !had_quoted {
-				if aerr := buf_ensure(&slot.buf, (row_hi - row_lo) + n_fields + 2); aerr != nil {
+			if j.dspec == .Csv && j.delim == ',' && !row.had_quoted {
+				if aerr := buf_ensure(&slot.buf, (row.hi - row.lo) + n_fields + 2); aerr != nil {
 					slot.err, slot.rerr = .No_Memory, aerr
 					return false
 				}
@@ -1277,7 +869,7 @@ exec_dsv_projection_direct_parallel :: proc(
 						cell := cells[ci]
 						clen := cell.hi - cell.lo
 						if clen > 0 {
-							intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
+							kernel.copy_short(&dst[cur], &raw_src[cell.lo], clen)
 							cur += clen
 						}
 					}
@@ -1329,7 +921,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		$IS_RAW: bool,
 		j: ^Proj_Job,
 		slot: ^Dsv_Slot,
-		cells: []Dsv_Cell,
+		cells: []dsv.Cell,
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		n_fields := len(j.col_map)
@@ -1362,27 +954,28 @@ exec_dsv_projection_direct_parallel :: proc(
 	run_proj_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
 		w := (^Dsv_Wave_Ctx(Proj_Job))(arg)
 		j := w.job
-		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
-		chunk_bytes := int(c.hi - c.lo)
+		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes * 2, 1024) if j.out_mode == .Json else max(chunk_bytes * (len(j.col_map) + 1) / max(j.width, 1) + 4096, 1024)
-		stack_cells: [64]Dsv_Cell = ---
-		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		stack_cells: [64]dsv.Cell = ---
+		cells, prep_ok := dsv_prepare_chunk_slot(slot, want_cap, j.width, stack_cells[:], lalloc)
 		if !prep_ok {
 			return
 		}
-		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 
 		stack_dec: [256]u8 = ---
 		pos := int(c.lo)
 		end := int(c.hi)
+		stop_at := min(pos + w.serial_step, end) if w.serial else end
 		n_fields := len(j.col_map)
 		out_mode := j.out_mode
 		shape := j.pr.shape
+		cur := dsv.row_cursor_init()
 
-		for pos < end {
-			row_lo, row_hi, had_quoted, _, ok, astray := scan_dsv_row_fast(j.src, &pos, end, j.dspec, j.delim, cells)
+		for pos < stop_at {
+			row, ok, astray := dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
 			if astray {
 				slot.astray = true
 				return
@@ -1394,11 +987,11 @@ exec_dsv_projection_direct_parallel :: proc(
 
 			switch out_mode {
 			case .Csv:
-				if !emit_proj_row_dsv(false, j, slot, row_lo, row_hi, had_quoted, cells, stack_dec[:]) {
+				if !emit_proj_row_dsv(false, j, slot, row, cells, stack_dec[:]) {
 					return
 				}
 			case .Tsv:
-				if !emit_proj_row_dsv(true, j, slot, row_lo, row_hi, had_quoted, cells, stack_dec[:]) {
+				if !emit_proj_row_dsv(true, j, slot, row, cells, stack_dec[:]) {
 					return
 				}
 			case .Raw:
@@ -1457,9 +1050,13 @@ exec_dsv_projection_direct_parallel :: proc(
 				}
 			}
 		}
+		slot.end_pos = u64(pos)
+		if !dsv.row_cursor_valid_utf8(&cur, j.src[c.lo:pos]) {
+			slot.astray = true
+		}
 	}
 
-	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_proj_chunk, need_header, pr, nil)
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner if dec.parallel else nil, opts, &job, run_proj_chunk, need_header, pr, nil)
 }
 
 // ============================================================================
@@ -1505,7 +1102,7 @@ exec_dsv_records_coarse_parallel :: proc(
 
 	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)))
+	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)), opts.allocator)
 	if nc < 2 {
 		return {}, 0, false
 	}
@@ -1652,7 +1249,7 @@ exec_dsv_records_coarse_parallel :: proc(
 	ws := Dsv_Wave_State{win_lo = hdr.data_start, first_nc = nc}
 	wave_base := 0
 	for ws.win_lo < u64(len(src)) {
-		wave_n, ok := dsv_next_wave(&ws, src, dspec, ro.runner, chunks[:])
+		wave_n, ok := dsv_next_wave(&ws, src, dspec, ro.runner, chunks[:], opts.allocator)
 		if !ok {
 			if res.emitted == 0 {
 				return {}, 0, false
@@ -1700,13 +1297,16 @@ exec_dsv_records_coarse_parallel :: proc(
 	return res, 0, true
 }
 
-@(private = "file")
+@(private)
 exec_dsv_fast_json_parallel :: proc(
 	src: []u8,
 	dspec: dsv.Spec,
 	ro: tape.Options,
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
+	if !dsv_fast_eligible(dspec, ro, opts) || !opts.coalesce_emit || opts.fast_json == .None {
+		return {}, 0, false
+	}
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
 	if !hdr_ok {
 		if hdr_err.err != .None {
@@ -1757,23 +1357,24 @@ exec_dsv_fast_json_parallel :: proc(
 	run_json_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
 		w := (^Dsv_Wave_Ctx(Fast_Json_Job))(arg)
 		j := w.job
-		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
-		chunk_bytes := int(c.hi - c.lo)
+		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes * 4 if j.pretty else chunk_bytes * 5 / 2, 1024)
-		stack_cells: [64]Dsv_Cell = ---
-		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		stack_cells: [64]dsv.Cell = ---
+		cells, prep_ok := dsv_prepare_chunk_slot(slot, want_cap, j.width, stack_cells[:], lalloc)
 		if !prep_ok {
 			return
 		}
-		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 
 		stack_dec: [256]u8 = ---
 		pos := int(c.lo)
 		end := int(c.hi)
-		for pos < end {
-			row_lo, row_hi, had_quoted, needs_esc, ok, astray := scan_dsv_row_fast(j.src, &pos, end, j.dspec, j.delim, cells)
+		stop_at := min(pos + w.serial_step, end) if w.serial else end
+		cur := dsv.row_cursor_init()
+		for pos < stop_at {
+			row, ok, astray := dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
 			if astray {
 				slot.astray = true
 				return
@@ -1783,9 +1384,13 @@ exec_dsv_fast_json_parallel :: proc(
 			}
 			slot.records += 1
 			slot.emitted += 1
-			if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row_lo, row_hi, had_quoted, needs_esc, cells, stack_dec[:]) {
+			if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec[:]) {
 				return
 			}
+		}
+		slot.end_pos = u64(pos)
+		if !dsv.row_cursor_valid_utf8(&cur, j.src[c.lo:pos]) {
+			slot.astray = true
 		}
 	}
 
@@ -1890,7 +1495,7 @@ eval_dsv_cmp_cell :: proc(
 	src: []u8,
 	dspec: dsv.Spec,
 	has_col: bool,
-	c: Dsv_Cell,
+	c: dsv.Cell,
 	cmp: query.Simple_Compare,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
@@ -1932,20 +1537,19 @@ append_dsv_full_row_as_tabular :: #force_inline proc(
 	dspec: dsv.Spec,
 	in_delim: u8,
 	out_mode: Direct_Output,
-	row_lo, row_hi: int,
-	had_quoted: bool,
-	cells: []Dsv_Cell,
+	row: dsv.Row,
+	cells: []dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
 	// Zero-copy raw row shortcut: strict unquoted CSV->CSV or TSV->TSV row is already canonical!
-	if !had_quoted && ((dspec == .Csv && out_mode == .Csv && in_delim == ',') || (dspec == .Tsv && out_mode == .Tsv && in_delim == '\t')) {
-		row_len := row_hi - row_lo
+	if !row.had_quoted && ((dspec == .Csv && out_mode == .Csv && in_delim == ',') || (dspec == .Tsv && out_mode == .Tsv && in_delim == '\t')) {
+		row_len := row.hi - row.lo
 		buf_ensure(buf, row_len + 1) or_return
 		dst := raw_data(buf^)
 		cur := len(buf^)
 		if row_len > 0 {
-			intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_data(src)[row_lo], row_len)
+			kernel.copy_short(&dst[cur], &raw_data(src)[row.lo], row_len)
 			cur += row_len
 		}
 		dst[cur] = '\n'
@@ -1967,7 +1571,7 @@ append_dsv_full_row_as_tabular :: #force_inline proc(
 	return nil
 }
 
-// Parallel coarse DSV execution for `.Conditional_Whole` (`select(...)`).
+// Direct (serial 1T or parallel coarse) DSV execution for `.Conditional_Whole` (`select(...)`).
 @(private)
 exec_dsv_conditional_parallel :: proc(
 	dec: ^Decision,
@@ -1977,7 +1581,7 @@ exec_dsv_conditional_parallel :: proc(
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
 	dspec, is_dsv := dec.spec.(dsv.Spec)
-	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts) || ro.runner == nil || ro.runner.threads <= 0 {
+	if !is_dsv || !dsv_fast_eligible(dspec, ro, opts) {
 		return {}, 0, false
 	}
 	if !opts.coalesce_emit {
@@ -2096,9 +1700,8 @@ exec_dsv_conditional_parallel :: proc(
 	emit_matched_row :: proc(
 		j: ^Cond_Job,
 		slot: ^Dsv_Slot,
-		row_lo, row_hi: int,
-		had_quoted, needs_esc: bool,
-		cells: []Dsv_Cell,
+		row: dsv.Row,
+		cells: []dsv.Cell,
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		if j.direct_tab {
@@ -2106,7 +1709,7 @@ exec_dsv_conditional_parallel :: proc(
 				slot.astray = true
 				return false
 			}
-			if j.out_mode == .Tsv && had_quoted {
+			if j.out_mode == .Tsv && row.had_quoted {
 				for ci in 0 ..< j.width {
 					if dsv_cell_is_empty_str(ci, cells) {
 						slot.astray = true
@@ -2117,7 +1720,7 @@ exec_dsv_conditional_parallel :: proc(
 			if intrinsics.expect(slot.emitted == 0 && !j.need_header, false) && dsv_cell_starts_with_bom(j.src, cells[0]) {
 				slot.first_bom = true
 			}
-			if aerr := append_dsv_full_row_as_tabular(&slot.buf, j.src, j.dspec, j.delim, j.out_mode, row_lo, row_hi, had_quoted, cells, stack_dec, &slot.scratch); aerr != nil {
+			if aerr := append_dsv_full_row_as_tabular(&slot.buf, j.src, j.dspec, j.delim, j.out_mode, row, cells, stack_dec, &slot.scratch); aerr != nil {
 				slot.err, slot.rerr = .No_Memory, aerr
 				return false
 			}
@@ -2125,7 +1728,7 @@ exec_dsv_conditional_parallel :: proc(
 			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
-		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row_lo, row_hi, had_quoted, needs_esc, cells, stack_dec) {
+		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec) {
 			return false
 		}
 		slot.emitted += 1
@@ -2135,26 +1738,34 @@ exec_dsv_conditional_parallel :: proc(
 	run_cond_chunk :: proc(arg: rawptr, k: int) #no_bounds_check {
 		w := (^Dsv_Wave_Ctx(Cond_Job))(arg)
 		j := w.job
-		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
-		want_cap := max(int(c.hi - c.lo) / 4, 256)
-		stack_cells: [64]Dsv_Cell = ---
-		cells, heap_cells, prep_ok := dsv_prepare_chunk_slot(j.src, c, slot, want_cap, j.width, stack_cells[:], lalloc)
+		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
+		want_cap := max(chunk_bytes / 4, 256)
+		stack_cells: [64]dsv.Cell = ---
+		cells, prep_ok := dsv_prepare_chunk_slot(slot, want_cap, j.width, stack_cells[:], lalloc)
 		if !prep_ok {
 			return
 		}
-		defer if heap_cells != nil { delete(heap_cells, lalloc) }
 		stack_dec: [256]u8 = ---
 
 		// Zero-VM fast loop for `Numeric` (`tonumber` compare) and `Simple_Cmp` (`.col <op> <lit>`).
 		pos := int(c.lo)
 		end := int(c.hi)
+		stop_at := min(pos + w.serial_step, end) if w.serial else end
 		pred_col := j.pred_col
 		num_pred := j.opts.direct_num_pred
 		cmp := j.cw.cmp
-		for pos < end {
-			row_lo, row_hi, had_q, needs_e, ok, astray := scan_dsv_row_fast(j.src, &pos, end, j.dspec, j.delim, cells)
+		cur := dsv.row_cursor_init()
+		for pos < stop_at {
+			row: dsv.Row
+			ok, astray: bool
+			if j.direct_tab {
+				row, ok, astray = dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+			} else {
+				row, ok, astray = dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
+			}
 			if astray {
 				slot.astray = true
 				return
@@ -2189,7 +1800,7 @@ exec_dsv_conditional_parallel :: proc(
 				}
 				matched = m
 			} else {
-				cell := cells[pred_col] if pred_col >= 0 else Dsv_Cell{}
+				cell := cells[pred_col] if pred_col >= 0 else dsv.Cell{}
 				m, bad_cmp, derr := eval_dsv_cmp_cell(j.src, j.dspec, pred_col >= 0, cell, cmp, stack_dec[:], &slot.scratch)
 				if derr != nil {
 					slot.err, slot.rerr = .No_Memory, derr
@@ -2205,11 +1816,15 @@ exec_dsv_conditional_parallel :: proc(
 			if !matched {
 				continue
 			}
-			if !emit_matched_row(j, slot, row_lo, row_hi, had_q, needs_e, cells, stack_dec[:]) {
+			if !emit_matched_row(j, slot, row, cells, stack_dec[:]) {
 				return
 			}
 		}
+		slot.end_pos = u64(pos)
+		if !dsv.row_cursor_valid_utf8(&cur, j.src[c.lo:pos]) {
+			slot.astray = true
+		}
 	}
 
-	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner if dec.parallel else nil, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)
 }

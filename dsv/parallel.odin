@@ -236,6 +236,23 @@ plan_dsv_parts :: proc(src: []u8, start, head_end, header: int, $S: Spec, p: Pas
 	}
 }
 
+// Plans record-boundary chunks over `src[lo:]` on `runner` without splitting multi-line quoted CSV cells.
+// Returns the number of chunks written into `chunks` (< 2 means caller should process serially).
+// When `partial` is true (`src` is a prefix window of a larger input) and CSV ends inside a quoted cell,
+// omits the trailing open chunk so the next wave resumes cleanly from the last verified seam.
+@(require_results)
+plan_chunks :: proc(src: []u8, lo: u64, spec: Spec, runner: ^tape.Runner, chunks: []tape.Record_Chunk, partial := false, opts := Options{}, allocator := context.allocator) -> int {
+	if spec > max(Spec) || runner == nil || runner.threads <= 0 || lo >= u64(len(src)) || len(chunks) < 2 {
+		return 0
+	}
+	switch spec {
+	case .Csv:   return plan_dsv_records_chunks(src, lo, .Csv, options_resolved(.Csv, opts), runner, chunks, allocator, 0, partial)
+	case .Tsv:   return plan_dsv_records_chunks(src, lo, .Tsv, options_resolved(.Tsv, opts), runner, chunks, allocator, 0, partial)
+	case .Plain: return plan_dsv_records_chunks(src, lo, .Plain, options_resolved(.Plain, opts), runner, chunks, allocator, 0, partial)
+	}
+	return 0
+}
+
 // Plans record-boundary chunks for parallel `records_*` starting from `pos` (past the header). When `partial` is true
 // (`src` is a prefix window of a larger input) and CSV ends inside a quoted cell, stops at the last verified seam so
 // the trailing chunk never splits a multi-line quoted cell.

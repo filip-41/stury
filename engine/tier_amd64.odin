@@ -26,9 +26,4 @@ when !kernel.NO_SIMD {
 	spine_jsonc_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
 		return spine_jsonc_commas_impl(.V3, src, entry, entry_depth)
 	}
-
-	@(private, enable_target_feature = kernel.FEATURES[.V3])
-	dsv_scan_csv_seam_v3 :: #force_no_inline proc "contextless" (src: []u8, c: ^Dsv_Seam_Chunk, both: bool) {
-		dsv_scan_csv_seam_impl(.V3, src, c, both)
-	}
 }

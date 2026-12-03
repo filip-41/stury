@@ -84,6 +84,35 @@ demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
 	return true
 }
 
+// Reports whether every path in `d` is a single top-level `Name` step ending at a leaf with no limits,
+// `Descend`, or facts. When true, returns the number of distinct root `Name` edges.
+@(require_results)
+demand_flat_names_count :: proc "contextless" (d: ^Demand) -> (n: int, ok: bool) #no_bounds_check {
+	if d == nil || len(d.nodes) < 2 || len(d.paths) == 0 || d.limited || d.deep || d.facts {
+		return 0, false
+	}
+	root := d.nodes[0]
+	if root.n_ends != 0 || root.descend != 0 || root.n_edges == 0 || root.n_edges != root.names {
+		return 0, false
+	}
+	for e in d.edges[root.edges:][:root.n_edges] {
+		to := d.nodes[e.to]
+		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
+			return 0, false
+		}
+	}
+	return int(root.n_edges), true
+}
+
+// Returns the `i`th root `Name` step and its terminating path indices for a demand validated by
+// `demand_flat_names_count`. Invariant: `0 <= i < int(d.nodes[0].n_edges)`.
+@(require_results)
+demand_flat_name :: #force_inline proc "contextless" (d: ^Demand, i: int) -> (name: string, paths: []u32) #no_bounds_check {
+	e := d.edges[d.nodes[0].edges + u32(i)]
+	to := d.nodes[e.to]
+	return string(e.step.(Name)), d.ends[to.ends:][:to.n_ends]
+}
+
 // Compiles `paths` into a prefix trie `Demand`.
 // `grains[i]` controls retention depth for `paths[i]` (defaults to `.Whole` past `len(grains)`).
 // `limits[i]` caps answers per path in document order (`<= 0` or past `len(limits)` means unlimited).

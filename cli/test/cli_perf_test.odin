@@ -456,7 +456,7 @@ cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
 cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), 160 * 1024)
+	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), 320 * 1024)
 
 	// Build plain + quoted CSV fixtures with embedded newlines, doubled quotes, commas, UTF-8, and empty cells.
 	sb := strings.builder_make()
@@ -501,6 +501,16 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r1)
 		testing.expectf(t, r1.code == 0, "t=1 %v failed: %s", tc.args, r1.stderr)
 
+		// Compare 1T direct path against `--unbuffered` (non-coalesced serial oracle).
+		au := make([dynamic]string, 0, len(tc.args) + 3)
+		defer delete(au)
+		append(&au, "--threads", "1", "--unbuffered")
+		append(&au, ..tc.args)
+		ru := invoke_str(au[:], csv_doc)
+		defer run_out_destroy(&ru)
+		testing.expectf(t, ru.code == 0, "t=1 unbuf %v failed: %s", tc.args, ru.stderr)
+		testing.expectf(t, r1.stdout == ru.stdout, "1T direct vs unbuffered mismatch on %v", tc.args)
+
 		a4 := make([dynamic]string, 0, len(tc.args) + 3)
 		defer delete(a4)
 		append(&a4, "--threads", "4", "--explain")
@@ -526,4 +536,16 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rb4)
 	testing.expect(t, rb1.code != 0)
 	testing.expect_value(t, rb4.code, rb1.code)
+
+	// Multi-file `--threads 1 --from csv --to csv 'select(...)'` must emit only a single CSV header.
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+	f1 := write_tmp_file(t, dir, "a.csv", transmute([]u8)string("id,qty\n1,9500\n2,100\n"))
+	defer delete(f1)
+	f2 := write_tmp_file(t, dir, "b.csv", transmute([]u8)string("id,qty\n3,9800\n4,200\n"))
+	defer delete(f2)
+	rm := invoke({"--threads", "1", "--from", "csv", "--to", "csv", `select(.qty | tonumber >= 9000)`, f1, f2})
+	defer run_out_destroy(&rm)
+	testing.expect_value(t, rm.code, 0)
+	testing.expect_value(t, rm.stdout, "id,qty\n1,9500\n3,9800\n")
 }

@@ -2004,5 +2004,187 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 		})
 		testing.expect_value(t, r_zero.err, engine.Exec_Error.None)
 		testing.expect_value(t, len(out_zero.buf), 0)
+
+		// 4. Serial 1T direct DSV `Conditional_Whole` (CSV + compact JSON) matches parallel byte-for-byte.
+		dec_s := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
+		testing.expect_value(t, dec_s.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect(t, !dec_s.parallel)
+
+		out_s_hit: Byte_Sink
+		defer delete(out_s_hit.buf)
+		rs_hit := engine.execute(&plan.contract, &dec_s, csv_bytes, {
+			direct_out          = .Csv,
+			direct_csv_header   = true,
+			direct_append_nl    = true,
+			direct_tabular_cond = true,
+			coalesce_emit       = true,
+			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
+			emit                = {fn = byte_emit, data = &out_s_hit},
+		})
+		testing.expect_value(t, rs_hit.err, engine.Exec_Error.None)
+		testing.expect_value(t, rs_hit.records, u64(n_rows))
+		testing.expect_value(t, string(out_s_hit.buf[:]), string(out_hit.buf[:]))
+	}
+
+	// 5. Serial 1T multi-chunk (> 256 KiB) direct DSV projection, fast_json, and mid-stream error fallback match non-coalesced serial oracle.
+	{
+		big := strings.builder_make()
+		defer strings.builder_destroy(&big)
+		strings.write_string(&big, "id,qty,note\n")
+		for i := 0; strings.builder_len(big) < 320 * 1024; i += 1 {
+			if i % 4 == 0 {
+				fmt.sbprintf(&big, "%d,%d,\"multi\nline \"\"q\"\" %d\"\n", i, 8500 + (i * 19) % 1500, i)
+			} else {
+				fmt.sbprintf(&big, "%d,%d,plain_%d\n", i, 8500 + (i * 19) % 1500, i)
+			}
+		}
+		big_ok := transmute([]u8)strings.to_string(big)
+
+		// 5a. Projection_Direct 1T coalesced vs non-coalesced oracle.
+		p_proj, errs_p := jq.compile(`{id, note}`)
+		testing.expect_value(t, len(errs_p), 0)
+		defer jq.destroy_program(p_proj)
+		pl_proj := jq.analyze(p_proj)
+		defer jq.destroy_plan(&pl_proj)
+		dec_proj := engine.decide(&pl_proj.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(big_ok)})
+
+		out_ref, out_fast: Byte_Sink
+		defer { delete(out_ref.buf); delete(out_fast.buf) }
+		r_ref := engine.execute(&pl_proj.contract, &dec_proj, big_ok, {
+			direct_out        = .Csv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			coalesce_emit     = false,
+			emit              = {fn = byte_emit, data = &out_ref},
+		})
+		r_fast := engine.execute(&pl_proj.contract, &dec_proj, big_ok, {
+			direct_out        = .Csv,
+			direct_csv_header = true,
+			direct_append_nl  = true,
+			coalesce_emit     = true,
+			emit              = {fn = byte_emit, data = &out_fast},
+		})
+		testing.expect_value(t, r_ref.err, engine.Exec_Error.None)
+		testing.expect_value(t, r_fast.err, engine.Exec_Error.None)
+		testing.expect_value(t, r_fast.records, r_ref.records)
+		testing.expect_value(t, r_fast.emitted, r_ref.emitted)
+		testing.expect_value(t, string(out_fast.buf[:]), string(out_ref.buf[:]))
+
+		// 5b. Mid-stream invalid UTF-8 and ragged row after chunk 0 flushed: exact prefix + Read_Error parity.
+		for bad_tail in ([2]string{"999999,9000,bad_\xff_utf8\n", "999999,only_two_cols\n"}) {
+			bad_sb := strings.builder_make()
+			defer strings.builder_destroy(&bad_sb)
+			strings.write_bytes(&bad_sb, big_ok)
+			strings.write_string(&bad_sb, bad_tail)
+			bad_bytes := transmute([]u8)strings.to_string(bad_sb)
+
+			b_ref, b_fast: Byte_Sink
+			defer { delete(b_ref.buf); delete(b_fast.buf) }
+			er_ref := engine.execute(&pl_proj.contract, &dec_proj, bad_bytes, {
+				direct_out        = .Csv,
+				direct_csv_header = true,
+				direct_append_nl  = true,
+				coalesce_emit     = false,
+				emit              = {fn = byte_emit, data = &b_ref},
+			})
+			er_fast := engine.execute(&pl_proj.contract, &dec_proj, bad_bytes, {
+				direct_out        = .Csv,
+				direct_csv_header = true,
+				direct_append_nl  = true,
+				coalesce_emit     = true,
+				emit              = {fn = byte_emit, data = &b_fast},
+			})
+			testing.expect_value(t, er_ref.err, engine.Exec_Error.Read_Error)
+			testing.expect_value(t, er_fast.err, engine.Exec_Error.Read_Error)
+			testing.expect_value(t, er_fast.read_err, er_ref.read_err)
+			testing.expect_value(t, string(b_fast.buf[:]), string(b_ref.buf[:]))
+		}
+
+		// 5c. Serial 1T fast_json (`.`) matches non-fast jq eval byte-for-byte.
+		p_id, errs_id := jq.compile(`.`)
+		testing.expect_value(t, len(errs_id), 0)
+		defer jq.destroy_program(p_id)
+		pl_id := jq.analyze(p_id)
+		defer jq.destroy_plan(&pl_id)
+		st_id: Jq_Eval_State
+		eval_state_init(&st_id, p_id)
+		defer eval_state_destroy(&st_id)
+		dec_id := engine.decide(&pl_id.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(big_ok)})
+
+		lb_ref := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_ref)
+		j_fast: Byte_Sink
+		defer delete(j_fast.buf)
+		rj_ref := engine.execute(&pl_id.contract, &dec_id, big_ok, {
+			eval     = jq_doc_eval,
+			eval_ctx = &st_id,
+			emit     = {fn = lines_emit, data = &lb_ref},
+		})
+		rj_fast := engine.execute(&pl_id.contract, &dec_id, big_ok, {
+			eval          = jq_doc_eval,
+			eval_ctx      = &st_id,
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			emit          = {fn = byte_emit, data = &j_fast},
+		})
+		testing.expect_value(t, rj_ref.err, engine.Exec_Error.None)
+		testing.expect_value(t, rj_fast.err, engine.Exec_Error.None)
+		testing.expect_value(t, rj_fast.records, rj_ref.records)
+		exp_j := strings.builder_make()
+		defer strings.builder_destroy(&exp_j)
+		for line in lb_ref.lines {
+			strings.write_string(&exp_j, line)
+			strings.write_byte(&exp_j, '\n')
+		}
+		testing.expect_value(t, string(j_fast.buf[:]), strings.to_string(exp_j))
+
+		// 5d. Complex `Conditional_Whole` predicate exercises batched `dsv.records_scan` + `Dsv_Row_Rebuilder`
+		// across many matching rows and matches non-conditional `Records_Serial` line-for-line.
+		p_cpx, errs_cpx := jq.compile(`select((.id | tonumber) + (.qty | tonumber) > 10000)`)
+		testing.expect_value(t, len(errs_cpx), 0)
+		defer jq.destroy_program(p_cpx)
+		pl_cpx := jq.analyze(p_cpx)
+		defer jq.destroy_plan(&pl_cpx)
+		p_cpx_pred, errs_cp := jq.compile(`(.id | tonumber) + (.qty | tonumber) > 10000`)
+		testing.expect_value(t, len(errs_cp), 0)
+		defer jq.destroy_program(p_cpx_pred)
+
+		dec_cpx := engine.decide(&pl_cpx.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(big_ok)})
+		testing.expect_value(t, dec_cpx.kind, engine.Route_Kind.Conditional_Whole)
+
+		cpx_eval_st, cpx_pred_st, cpx_ref_st: Jq_Eval_State
+		eval_state_init(&cpx_eval_st, p_cpx)
+		defer eval_state_destroy(&cpx_eval_st)
+		eval_state_init(&cpx_pred_st, p_cpx_pred)
+		defer eval_state_destroy(&cpx_pred_st)
+		eval_state_init(&cpx_ref_st, p_cpx)
+		defer eval_state_destroy(&cpx_ref_st)
+
+		lb_cpx := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_cpx)
+		r_cpx := engine.execute(&pl_cpx.contract, &dec_cpx, big_ok, {
+			eval      = jq_doc_eval,
+			eval_ctx  = &cpx_eval_st,
+			pred_eval = jq_doc_pred,
+			pred_ctx  = &cpx_pred_st,
+			emit      = {fn = lines_emit, data = &lb_cpx},
+		})
+		testing.expect_value(t, r_cpx.err, engine.Exec_Error.None)
+
+		dec_cpx_ref := dec_cpx
+		dec_cpx_ref.kind = .Records_Serial
+		lb_cpx_ref := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_cpx_ref)
+		r_cpx_ref := engine.execute(&pl_cpx.contract, &dec_cpx_ref, big_ok, {
+			eval     = jq_doc_eval,
+			eval_ctx = &cpx_ref_st,
+			emit     = {fn = lines_emit, data = &lb_cpx_ref},
+		})
+		testing.expect_value(t, r_cpx_ref.err, engine.Exec_Error.None)
+		testing.expect(t, len(lb_cpx.lines) > 100)
+		testing.expect_value(t, len(lb_cpx.lines), len(lb_cpx_ref.lines))
+		for i in 0 ..< min(len(lb_cpx.lines), len(lb_cpx_ref.lines)) {
+			testing.expect_value(t, lb_cpx.lines[i], lb_cpx_ref.lines[i])
+		}
 	}
 }
