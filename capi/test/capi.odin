@@ -663,3 +663,88 @@ capi_doc_survives_arena_reset_across_overlay_commits :: proc(t: ^testing.T) {
 	capi.stury_arena_reset(a)
 	capi.stury_doc_free(doc)
 }
+
+@(test)
+capi_overlay_commit_cross_format_and_missing_del_path :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	defer capi.stury_arena_free(a)
+
+	// 1. TOML -> JSON cross-format overlay commit (preserves edits, converts bytes, reports dropped comments).
+	{
+		toml_src := "# header\na = 1\nb = \"hi\"\n"
+		tp, tn := c_slice(toml_src)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, tp, tn, u32(engine.Format_Id.Toml_1_1), nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+
+		pa, pan := c_slice("/a")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pa, pan, 42).code, capi.Err_Code.Ok)
+
+		// Deleting a missing path is an idempotent no-op returning STURY_OK.
+		pmiss, pmn := c_slice("/does/not/exist")
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, pmiss, pmn).code, capi.Err_Code.Ok)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		dropped: u32
+		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Json), false, &out_p, &out_n, &dropped)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out_p[:out_n]), `{"a":42,"b":"hi"}`)
+		testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
+	}
+
+	// 2. JSON -> TOML cross-format overlay commit.
+	{
+		json_src := `{"name":"ada","count":1}`
+		jp, jn := c_slice(json_src)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, jp, jn, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+
+		pc, pcn := c_slice("/count")
+		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pc, pcn, 99).code, capi.Err_Code.Ok)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Toml_1_1), false, &out_p, &out_n, nil)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		got := string(out_p[:out_n])
+		testing.expect(t, strings.contains(got, `name = "ada"`) && strings.contains(got, `count = 99`))
+		testing.expect_value(t, capi.stury_validate(a, out_p, out_n, u32(engine.Format_Id.Toml_1_1), nil).code, capi.Err_Code.Ok)
+	}
+
+	// 3. JSON -> XML cross-format overlay commit (and unspellable multi-root JSON -> XML fails cleanly).
+	{
+		json_src := `{"root":{"item":"old"}}`
+		jp, jn := c_slice(json_src)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, jp, jn, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+
+		ov: ^edit.Overlay
+		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		defer capi.stury_overlay_free(ov)
+
+		pi, pin := c_slice("/root/item")
+		vi, vin := c_slice("new")
+		testing.expect_value(t, capi.stury_overlay_set_string(a, ov, pi, pin, vi, vin).code, capi.Err_Code.Ok)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Xml), false, &out_p, &out_n, nil)
+		testing.expect_value(t, err.code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(out_p[:out_n]), `<root><item>new</item></root>`)
+		testing.expect_value(t, capi.stury_validate(a, out_p, out_n, u32(engine.Format_Id.Xml), nil).code, capi.Err_Code.Ok)
+	}
+}

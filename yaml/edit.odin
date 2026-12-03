@@ -279,8 +279,8 @@ reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_R
 
 
 @(private)
-add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index, subtree_only: bool) -> Edit_Error {
-	edit.push_splice(&cx.splices, lo, hi, text, base_node, subtree_only = subtree_only) or_return
+add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index, subtree_only: bool, end_insert := false) -> Edit_Error {
+	edit.push_splice(&cx.splices, lo, hi, text, base_node, subtree_only = subtree_only, end_insert = end_insert) or_return
 	return nil
 }
 
@@ -294,6 +294,9 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 			apply_single_comment_fact(cx, v, fo) or_return
 		case .Tag, .Anchor, .Alias:
 			apply_single_prop_fact(cx, v, fo) or_return
+		case .Tag_Number:
+			if fo.deleted { continue }
+			return edit.refuse(.Fact_No_Place, "YAML does not support numeric tag facts", n.base, cx.lo[v])
 		case .Style:
 			if fo.deleted || fo.style == .None || n.state == .Replaced { continue }
 			if (fo.style == .Flow || fo.style == .Block) && is_container(cx.doc.nodes[v].kind) {
@@ -391,7 +394,7 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 		if eof_no_nl { append(&b, cx.eol) or_return }
 		put_spaces_to(&b, col) or_return
 		put_comment_lines(cx, &b, lines, fo.padded, col, !eof_no_nl) or_return
-		return add_splice(cx, q, q, b[:], tape.Node_Index(v), false)
+		return add_splice(cx, q, q, b[:], tape.Node_Index(v), false, end_insert = true)
 	}
 	return nil
 }

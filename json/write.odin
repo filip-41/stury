@@ -561,6 +561,23 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 			write.put(out, transmute([]u8)s)
 			return true
 		}
+		when T == .Json5 {
+			if nv, nok := tape.node_number(w.doc, at); nok && nv.kind == .Float {
+				f := transmute(f64)nv.bits
+				if f != f {
+					write.put(out, transmute([]u8)string("NaN"))
+					return true
+				}
+				if f > 0 && f * 2 == f {
+					write.put(out, transmute([]u8)string("Infinity"))
+					return true
+				}
+				if f < 0 && f * 2 == f {
+					write.put(out, transmute([]u8)string("-Infinity"))
+					return true
+				}
+			}
+		}
 	}
 	if w.err == nil {
 		w.err = write.Refused{at, .No_Spelling}
@@ -589,7 +606,7 @@ put_line_comment :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layo
 lead_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) {
 	inline_comments(out, w, l, T, PRETTY)
 	for f in s.facts {
-		if f.kind == .Comment && !after_key(w, s, f) {
+		if f.kind == .Comment && !after_key(w, l, s, f) {
 			put_line_comment(out, w, l, f, s.depth, l.wrote, T, PRETTY)
 			l.wrote = true
 		}
@@ -601,7 +618,7 @@ lead_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step
 @(private)
 key_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step, $T: Spec, $PRETTY: bool) {
 	for f in s.facts {
-		if f.kind != .Comment || !after_key(w, s, f) {
+		if f.kind != .Comment || !after_key(w, l, s, f) {
 			continue
 		}
 		if put_comment(out, w, l, f, true, T, PRETTY) {
@@ -618,8 +635,8 @@ key_comments :: proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, s: write.Step,
 
 // Whether lead comment `f` of member `s` stands after its key in the text.
 @(private)
-after_key :: #force_inline proc(w: ^write.Tree, s: write.Step, f: tape.Fact) -> bool {
-	return s.key != tape.NO_NODE && f.lo > w.nodes[s.key].lo
+after_key :: #force_inline proc(w: ^write.Tree, l: ^Layout, s: write.Step, f: tape.Fact) -> bool {
+	return (l.copy_text || l.json5) && s.key != tape.NO_NODE && f.lo > w.nodes[s.key].lo
 }
 
 // Whether foot comment `f` of the root container stands after the root's close bracket in the text, so it follows the

@@ -174,7 +174,18 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			code := emit_halt_outcome(sh, sh.serial_worker, osink, stderr_w)
 			sync.mutex_lock(&sh.merge_lock)
 			return code
-		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported, .No_Memory:
+		case .No_Memory:
+			if stderr_w.procedure != nil {
+				if m.err_msg != "" {
+					fmt.wprintf(stderr_w, "stury: error: %s\n", m.err_msg)
+				} else if sync.atomic_load(&sh.budget_guard.exceeded) != 0 || o.budget.memory > 0 {
+					fmt.wprintln(stderr_w, "stury: error: Exceeds the memory limit")
+				} else {
+					fmt.wprintln(stderr_w, "stury: error: Out of memory")
+				}
+			}
+			return EXIT_RUNTIME
+		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
 			if m.err_msg != "" && stderr_w.procedure != nil {
 				prefix := "stury" if (sh.is_jp || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
 				fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
@@ -200,7 +211,18 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	case .Halted:
 		return emit_halt_outcome(sh, sh.serial_worker, sh.osink, stderr_w)
 	case .Read_Error:
-		return print_tape_error(stderr_w, file, res.read_err, src, sp)
+		rerr := res.read_err
+		if rerr == nil {
+			sync.mutex_lock(&sh.merge_lock)
+			rerr = sh.merge.read_err
+			sync.mutex_unlock(&sh.merge_lock)
+		}
+		if sync.atomic_load(&sh.budget_guard.exceeded) != 0 {
+			if _, is_ex := rerr.(tape.Exceeded); !is_ex {
+				rerr = tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
+			}
+		}
+		return print_tape_error(stderr_w, file, rerr, src, sp)
 	case .Write_Error:
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.merge.err_msg != "" {
@@ -211,7 +233,20 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 		fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
 		delete(msg, alloc)
 		return EXIT_RUNTIME
-	case .Failed, .Tainted, .Unsupported, .No_Memory:
+	case .No_Memory:
+		rerr := res.read_err
+		if sync.atomic_load(&sh.budget_guard.exceeded) != 0 || o.budget.memory > 0 {
+			if _, is_ex := rerr.(tape.Exceeded); !is_ex {
+				rerr = tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
+			}
+		} else if rerr == nil {
+			rerr = runtime.Allocator_Error.Out_Of_Memory
+		}
+		return print_tape_error(stderr_w, file, rerr, src, sp)
+	case .Failed, .Tainted, .Unsupported:
+		if sync.atomic_load(&sh.budget_guard.exceeded) != 0 {
+			return print_tape_error(stderr_w, file, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, src, sp)
+		}
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.is_jp {
 			if sh.merge.err_msg != "" { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: jsonpath runtime error (%s)\n", file) }
@@ -278,11 +313,31 @@ run_query :: proc(
 	sh: ^Shared_Query_State
 
 	if o.jsonpath {
-		jp_src := o.filter.? or_else "$"
+		ft, has_f := o.filter.?
+		jp_raw, jp_owned := ft if has_f else "$", false
+		jp_src := jp_raw
+		jp_disp := "<jsonpath>"
+		if o.from_file {
+			if !has_f {
+				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: -f/--from-file requires a filename") }
+				return EXIT_USAGE
+			}
+			fb, rok := read_path_or_stdin(ft, false, stderr_w, alloc)
+			if !rok { return EXIT_USAGE }
+			if bytes.index_byte(fb, 0) >= 0 {
+				delete(fb, alloc)
+				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: program file contains NUL bytes") }
+				return EXIT_USAGE
+			}
+			jp_raw, jp_owned = string(fb), true
+			jp_src = strings.trim_space(jp_raw)
+			jp_disp = ft
+		}
+		defer if jp_owned { delete(jp_raw, alloc) }
 		cerr: jsonpath.Compile_Error
 		jp_prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
 		if cerr.kind != .None {
-			print_located_error(stderr_w, "stury: jsonpath error", "<jsonpath>", transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
+			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
 			jsonpath.destroy_program(jp_prog)
 			return EXIT_COMPILE
 		}

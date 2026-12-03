@@ -41,6 +41,17 @@ Walk :: struct {
 @(private = "file")
 MAX_WALK :: 20_000
 
+@(private = "file")
+EMPTY_OBJECT := rules.Object{additional = rules.NONE, keys = rules.NONE}
+
+@(private = "file")
+EMPTY_ARRAY := rules.Array{items = rules.NONE}
+
+@(private = "file")
+object_at :: proc "contextless" (d: ^rules.Description, idx: rules.Node_Index) -> ^rules.Object {
+	return &d.objects[idx] if idx >= 0 else &EMPTY_OBJECT
+}
+
 @(private)
 changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocator) -> ([]Change, bool) {
 	w := Walk {
@@ -75,7 +86,7 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 		case .Visit:
 			visit_nodes(&w, op.x, op.y)
 		case .Object_Shared:
-			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
 			m, n := a.members[op.idx], b.members[op.other]
 			append(&w.path, tape.Name(m.name))
 			if m.required != n.required {
@@ -87,36 +98,47 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
 			append(&w.ops, Walk_Op{kind = .Push_Step, step = tape.Name(m.name)})
 		case .Object_Removed:
-			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
 			m := a.members[op.idx]
 			append(&w.path, tape.Name(m.name))
-			effect := relation(&w, nodes_or_none(m.node if !m.only_required else a.additional, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
-			emit(&w, "properties", "defined", "", effect)
+			if !m.only_required {
+				effect := relation(&w, nodes_or_none(m.node, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
+				emit(&w, "properties", "defined", "", effect)
+			}
 			if m.required { emit(&w, "required", "required", "", .Widens) }
 			pop(&w.path)
 		case .Object_Added:
-			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
 			n := b.members[op.idx]
 			append(&w.path, tape.Name(n.name))
-			effect := relation(&w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node if !n.only_required else b.additional, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
-			emit(&w, "properties", "", "defined", effect)
+			if !n.only_required {
+				effect := relation(&w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
+				emit(&w, "properties", "", "defined", effect)
+			}
 			if n.required { emit(&w, "required", "", "required", .Narrows) }
 			pop(&w.path)
 		case .Object_Tail:
-			a, b := &w.old.d.objects[op.x], &w.new.d.objects[op.y]
+			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
 			if a.keys != b.keys {
 				emit(&w, "propertyNames", "set" if a.keys != rules.NONE else "", "set" if b.keys != rules.NONE else "", relation(&w, nodes_or_none(a.keys, w.scratch), nodes_or_none(b.keys, w.scratch)))
 			}
 			ba, bb: [24]u8 = ---, ---
 			if len(a.patterns) + len(b.patterns) > 0 && !same_object(&w.forward, a, b) {
-				emit_numbers(&w, "patternProperties", strconv.write_int(ba[:], i64(len(a.patterns)), 10), strconv.write_int(bb[:], i64(len(b.patterns)), 10), .Unknown)
+				eff: Effect = .Narrows if len(a.patterns) == 0 else (.Widens if len(b.patterns) == 0 else .Unknown)
+				emit_numbers(&w, "patternProperties", strconv.write_int(ba[:], i64(len(a.patterns)), 10), strconv.write_int(bb[:], i64(len(b.patterns)), 10), eff)
 			}
 			if len(a.dependents) + len(b.dependents) > 0 && !same_object(&w.forward, a, b) {
 				a_req, b_req, a_sch, b_sch := 0, 0, 0, 0
 				for d in a.dependents { if d.node != nil { a_sch += 1 } else { a_req += 1 } }
 				for d in b.dependents { if d.node != nil { b_sch += 1 } else { b_req += 1 } }
-				if a_req + b_req > 0 { emit_numbers(&w, "dependentRequired", strconv.write_int(ba[:], i64(a_req), 10), strconv.write_int(bb[:], i64(b_req), 10), .Unknown) }
-				if a_sch + b_sch > 0 { emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), .Unknown) }
+				if a_req + b_req > 0 {
+					eff: Effect = .Narrows if a_req == 0 else (.Widens if b_req == 0 else .Unknown)
+					emit_numbers(&w, "dependentRequired", strconv.write_int(ba[:], i64(a_req), 10), strconv.write_int(bb[:], i64(b_req), 10), eff)
+				}
+				if a_sch + b_sch > 0 {
+					eff: Effect = .Narrows if a_sch == 0 else (.Widens if b_sch == 0 else .Unknown)
+					emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), eff)
+				}
 			}
 		}
 	}
@@ -240,12 +262,17 @@ kinds_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 }
 
 @(private = "file")
-bound_changed :: proc(w: ^Walk, keyword, x, y: string, strict_x, strict_y, lower: bool) {
+bound_changed :: proc(w: ^Walk, keyword, ex_keyword, x, y: string, strict_x, strict_y, lower: bool) {
 	if x == y && strict_x == strict_y { return }
-	if x == "" { emit_numbers(w, keyword, "", y, .Narrows); return }
-	if y == "" { emit_numbers(w, keyword, x, "", .Widens); return }
+	if x == "" { emit_numbers(w, ex_keyword if strict_y else keyword, "", y, .Narrows); return }
+	if y == "" { emit_numbers(w, ex_keyword if strict_x else keyword, x, "", .Widens); return }
+	if strict_x != strict_y {
+		emit_numbers(w, ex_keyword if strict_x else keyword, x, "", .Widens)
+		emit_numbers(w, ex_keyword if strict_y else keyword, "", y, .Narrows)
+		return
+	}
 	if order := rules.tighter(y, x, strict_y, strict_x, lower); order != 0 {
-		emit_numbers(w, keyword, x, y, .Narrows if order > 0 else .Widens)
+		emit_numbers(w, ex_keyword if strict_y else keyword, x, y, .Narrows if order > 0 else .Widens)
 	}
 }
 
@@ -276,8 +303,8 @@ text_changed :: proc(w: ^Walk, keyword, x, y: string, asserts := true) {
 
 @(private = "file")
 rules_changed :: proc(w: ^Walk, x, y: rules.Rules) {
-	bound_changed(w, "minimum", x.minimum, y.minimum, x.exclusive_minimum, y.exclusive_minimum, true)
-	bound_changed(w, "maximum", x.maximum, y.maximum, x.exclusive_maximum, y.exclusive_maximum, false)
+	bound_changed(w, "minimum", "exclusiveMinimum", x.minimum, y.minimum, x.exclusive_minimum, y.exclusive_minimum, true)
+	bound_changed(w, "maximum", "exclusiveMaximum", x.maximum, y.maximum, x.exclusive_maximum, y.exclusive_maximum, false)
 	if x.multiple_of != y.multiple_of && !(x.multiple_of != "" && y.multiple_of != "" && rules.decimal_compare(rules.decimal_of(x.multiple_of), rules.decimal_of(y.multiple_of)) == 0) {
 		effect := Effect.Unknown
 		if x.multiple_of == "" {
@@ -401,15 +428,19 @@ single_changed :: proc(w: ^Walk, keyword: string, x, y: Maybe(rules.Node_Index))
 
 @(private = "file")
 array_changed :: proc(w: ^Walk, x, y: i32) {
-	if x < 0 || y < 0 {
-		if x != y { emit(w, "items", "shaped" if x >= 0 else "", "shaped" if y >= 0 else "", .Narrows if y >= 0 else .Widens) }
-		return
-	}
-	a, b := &w.old.d.arrays[x], &w.new.d.arrays[y]
+	if x < 0 && y < 0 { return }
+	a := &w.old.d.arrays[x] if x >= 0 else &EMPTY_ARRAY
+	b := &w.new.d.arrays[y] if y >= 0 else &EMPTY_ARRAY
 	for i in 0 ..< max(len(a.prefix), len(b.prefix)) {
 		queue_step(w, tape.Index(i), a.prefix[i] if i < len(a.prefix) else a.items, b.prefix[i] if i < len(b.prefix) else b.items)
 	}
-	queue_step(w, tape.All{}, a.items, b.items)
+	if a.items == rules.NONE || b.items == rules.NONE {
+		if a.items != b.items {
+			emit(w, "items", "any" if a.items == rules.NONE else "restricted", "any" if b.items == rules.NONE else "restricted", relation(w, nodes_or_none(a.items, w.scratch), nodes_or_none(b.items, w.scratch)))
+		}
+	} else {
+		queue_step(w, tape.All{}, a.items, b.items)
+	}
 	if (a.contains == nil) != (b.contains == nil) {
 		emit(w, "contains", "" if a.contains == nil else "set", "" if b.contains == nil else "set", .Narrows if a.contains == nil else .Widens)
 	} else if a.contains != nil {
@@ -421,11 +452,9 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 
 @(private = "file")
 object_changed :: proc(w: ^Walk, x, y: i32) {
-	if x < 0 || y < 0 {
-		if x != y { emit(w, "properties", "shaped" if x >= 0 else "", "shaped" if y >= 0 else "", .Narrows if y >= 0 else .Widens) }
-		return
-	}
-	a, b := &w.old.d.objects[x], &w.new.d.objects[y]
+	if x < 0 && y < 0 { return }
+	a := &w.old.d.objects[x] if x >= 0 else &EMPTY_OBJECT
+	b := &w.new.d.objects[y] if y >= 0 else &EMPTY_OBJECT
 	in_a := member_names(a.members, w.scratch)
 	in_b := member_names(b.members, w.scratch)
 	for m, mi in a.members {

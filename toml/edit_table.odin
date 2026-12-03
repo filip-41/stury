@@ -526,7 +526,7 @@ emit_toml_table_inserts :: proc(
 			for ins in d.inserted_members {
 				if edit.node_kind(cx.ov, ins.value) == .Object {
 					line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
-					append_toml_line_splice(cx, impl_pos, line, base_c) or_return
+					append_toml_line_splice(cx, impl_pos, line, base_c, end_insert = true) or_return
 					continue
 				}
 				if len(scalar_batch) == 0 {
@@ -537,20 +537,28 @@ emit_toml_table_inserts :: proc(
 				delete(line, cx.allocator)
 			}
 			if len(scalar_batch) > 0 {
-				append_toml_line_splice(cx, impl_pos, scalar_batch[:], base_c) or_return
+				append_toml_line_splice(cx, impl_pos, scalar_batch[:], base_c, end_insert = true) or_return
 			} else {
 				delete(scalar_batch)
 			}
 			return nil
 		}
-		for ins in d.inserted_members {
-			is_obj_val := edit.node_kind(cx.ov, ins.value) == .Object
-			pos := fr.span_hi if is_obj_val else ins_pos
-			if ins.at >= 0 && ins.at < len(members) && len(members[ins.at].ranges) > 0 && is_obj_val == members[ins.at].is_section {
-				pos = members[ins.at].ranges[0].lo
+		for pass in 0 ..< 2 {
+			want_obj := pass == 1
+			for ins in d.inserted_members {
+				is_obj_val := edit.node_kind(cx.ov, ins.value) == .Object
+				if is_obj_val != want_obj {
+					continue
+				}
+				pos := fr.span_hi if is_obj_val else ins_pos
+				is_tail := true
+				if ins.at >= 0 && ins.at < len(members) && len(members[ins.at].ranges) > 0 && is_obj_val == members[ins.at].is_section {
+					pos = members[ins.at].ranges[0].lo
+					is_tail = false
+				}
+				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
+				append_toml_line_splice(cx, pos, line, base_c, end_insert = is_tail) or_return
 			}
-			line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
-			append_toml_line_splice(cx, pos, line, base_c) or_return
 		}
 		return nil
 	}
@@ -571,11 +579,13 @@ emit_toml_table_inserts :: proc(
 	}
 	for ins in d.inserted_members {
 		pos := dot_ins_pos
+		is_tail := true
 		if ins.at >= 0 && ins.at < len(members) && !members[ins.at].is_section && len(members[ins.at].ranges) > 0 {
 			pos = members[ins.at].ranges[0].lo
+			is_tail = false
 		}
 		line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, fr.dot_pref) or_return
-		append_toml_line_splice(cx, pos, line, base_c) or_return
+		append_toml_line_splice(cx, pos, line, base_c, end_insert = is_tail) or_return
 	}
 	return nil
 }
@@ -611,8 +621,10 @@ emit_toml_table_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_F
 		}
 	}
 
+	all_deleted := len(members) > 0
 	for m in members {
 		if !m.deleted {
+			all_deleted = false
 			continue
 		}
 		for r in m.ranges {
@@ -620,6 +632,30 @@ emit_toml_table_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_F
 		}
 	}
 	if len(d.inserted_members) == 0 {
+		if all_deleted && len(fr.path_pref) > 0 {
+			_, found_sec := toml_table_insert_pos_ex(cx, fr.path_pref, fr.span_lo, fr.span_hi, allow_array = allow_arr_owner)
+			if !found_sec {
+				impl_pos := toml_implicit_insert_pos(cx, fr.path_pref, fr.span_lo, fr.span_hi)
+				hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return
+				append_toml_header(&hb, fr.out_path_pref, false, cx.eol) or_return
+				need_nl := impl_pos > 0 && impl_pos <= u64(len(cx.src)) && cx.src[impl_pos - 1] != '\n'
+				if need_nl {
+					for m in members {
+						if !m.deleted { continue }
+						for r in m.ranges {
+							if r.hi == impl_pos && (r.lo == 0 || cx.src[r.lo - 1] == '\n') {
+								need_nl = false
+							}
+						}
+					}
+				}
+				if need_nl {
+					append_toml_line_splice(cx, impl_pos, hb[:], base_c, end_insert = true) or_return
+				} else {
+					edit.push_splice(cx.splices, impl_pos, impl_pos, hb[:], base_c, full_rewalk = true, end_insert = true) or_return
+				}
+			}
+		}
 		return nil
 	}
 	return emit_toml_table_inserts(cx, base_c, d, fr, members[:], allow_arr_owner)
@@ -718,12 +754,14 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 	}
 	for ins, i in d.inserted_elems {
 		pos := fr.span_hi
+		is_tail := true
 		if ins.at >= 0 && ins.at < len(aot_items) {
 			pos = aot_items[ins.at].lo
+			is_tail = false
 		} else if len(aot_items) > 0 {
 			pos = aot_items[len(aot_items) - 1].hi
 		}
-		append_toml_line_splice(cx, pos, ins_texts[i], n.base) or_return
+		append_toml_line_splice(cx, pos, ins_texts[i], n.base, end_insert = is_tail) or_return
 	}
 	return nil
 }

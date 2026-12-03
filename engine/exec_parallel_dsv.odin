@@ -94,12 +94,12 @@ dsv_spec_delim :: #force_inline proc "contextless" (spec: dsv.Spec, custom: u8) 
 }
 
 @(private = "file")
-dsv_fast_eligible :: proc "contextless" (dspec: dsv.Spec, ro: tape.Options, opts: ^Exec_Options) -> bool {
+dsv_fast_eligible :: proc "contextless" (dspec: dsv.Spec, ro: tape.Options, opts: ^Exec_Options, allow_infer := false) -> bool {
 	if ro.pieces != nil || ro.tolerate != {} || ro.budget != {} || ro.dups == .All || opts.max_bytes != 0 || opts.skip_bad {
 		return false
 	}
 	if dopts, has_d := ro.format.(tape.Dsv_Options); has_d {
-		if dopts.no_header || dopts.infer || dopts.comment != 0 {
+		if dopts.no_header || (!allow_infer && dopts.infer) || dopts.comment != 0 {
 			return false
 		}
 	}
@@ -355,6 +355,7 @@ append_dsv_cell_as_json :: #force_inline proc(
 	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
+	infer := false,
 ) -> runtime.Allocator_Error #no_bounds_check {
 	if c.lo == c.hi && !c.quoted {
 		buf_ensure(buf, 4) or_return
@@ -362,6 +363,16 @@ append_dsv_cell_as_json :: #force_inline proc(
 		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e) // "null"
 		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
 		return nil
+	}
+	if infer && !c.quoted && !c.has_esc {
+		clen := c.hi - c.lo
+		if tape.infer_token(raw_data(src), u64(c.lo), u32(clen)).kind != .String {
+			buf_ensure(buf, clen) or_return
+			cur := len(buf^)
+			buf_push_bytes_unchecked(raw_data(buf^), &cur, src[c.lo:c.hi])
+			(^runtime.Raw_Dynamic_Array)(buf).len = cur
+			return nil
+		}
 	}
 	if !c.has_esc {
 		return append_json_string(buf, string(src[c.lo:c.hi]))
@@ -446,6 +457,7 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 	row: dsv.Row,
 	cells: []dsv.Cell,
 	stack_dec: []u8,
+	infer := false,
 ) -> bool #no_bounds_check {
 	width := len(cells)
 	if row.plain {
@@ -467,6 +479,9 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 			if clen == 0 {
 				intrinsics.unaligned_store((^u32le)(&dst[cur]), 0x6c6c756e) // "null"
 				cur += 4
+			} else if infer && tape.infer_token(raw_src, u64(cell.lo), u32(clen)).kind != .String {
+				intrinsics.mem_copy_non_overlapping(&dst[cur], &raw_src[cell.lo], clen)
+				cur += clen
 			} else {
 				dst[cur] = '"'
 				cur += 1
@@ -492,7 +507,7 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 			slot.err, slot.rerr = .No_Memory, aerr
 			return false
 		}
-		if aerr := append_dsv_cell_as_json(&slot.buf, src, dspec, cells[ci], stack_dec, &slot.scratch); aerr != nil {
+		if aerr := append_dsv_cell_as_json(&slot.buf, src, dspec, cells[ci], stack_dec, &slot.scratch, infer); aerr != nil {
 			slot.err, slot.rerr = .No_Memory, aerr
 			return false
 		}
@@ -1077,15 +1092,15 @@ exec_dsv_records_coarse_parallel :: proc(
 		return {}, 0, false
 	}
 
-	// Fast path 2a: direct CSV/TSV -> compact/pretty2 JSON for identity `.` (`to_json`).
-	if opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && dsv_fast_eligible(dspec, ro, opts) {
+	// Fast path 2a: direct CSV/TSV -> compact/pretty2 JSON for identity `.` (`to_json`), with or without `--infer`.
+	if opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && dsv_fast_eligible(dspec, ro, opts, allow_infer = true) {
 		if fres, ftail, ok := exec_dsv_fast_json_parallel(src, dspec, ro, opts); ok {
 			return fres, ftail, true
 		}
 	}
 
 	// General path 2b: coarse parallel DSV chunks with per-chunk `dsv.records_scan` + per-chunk worker.
-	if !dsv_fast_eligible(dspec, ro, opts) || opts.need_record_index {
+	if !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) || opts.need_record_index {
 		return {}, 0, false
 	}
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
@@ -1304,7 +1319,7 @@ exec_dsv_fast_json_parallel :: proc(
 	ro: tape.Options,
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, tail_pos: u64, handled: bool) {
-	if !dsv_fast_eligible(dspec, ro, opts) || !opts.coalesce_emit || opts.fast_json == .None {
+	if !dsv_fast_eligible(dspec, ro, opts, allow_infer = true) || !opts.coalesce_emit || opts.fast_json == .None {
 		return {}, 0, false
 	}
 	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
@@ -1322,6 +1337,10 @@ exec_dsv_fast_json_parallel :: proc(
 		return {}, 0, false
 	}
 
+	infer := false
+	if dopts, has_d := ro.format.(tape.Dsv_Options); has_d {
+		infer = dopts.infer
+	}
 	pretty := opts.fast_json == .Pretty2
 	leads_buf, leads, lerr := build_json_obj_leads(hdr.keys, nil, pretty, opts.allocator)
 	if lerr != nil {
@@ -1340,6 +1359,7 @@ exec_dsv_fast_json_parallel :: proc(
 		leads:       [][]u8,
 		leads_total: int,
 		pretty:      bool,
+		infer:       bool,
 		alloc_wrap:  hook.Locked_Allocator,
 	}
 
@@ -1351,6 +1371,7 @@ exec_dsv_fast_json_parallel :: proc(
 		leads       = leads,
 		leads_total = len(leads_buf),
 		pretty      = pretty,
+		infer       = infer,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 
@@ -1384,7 +1405,7 @@ exec_dsv_fast_json_parallel :: proc(
 			}
 			slot.records += 1
 			slot.emitted += 1
-			if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec[:]) {
+			if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec[:], j.infer) {
 				return
 			}
 		}

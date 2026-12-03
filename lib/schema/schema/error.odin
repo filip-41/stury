@@ -14,6 +14,7 @@ Error :: struct {
 	at:          u64,
 	keyword:     string,
 	message:     string,
+	file:        string, // URI/path of the `$ref`'d schema document when the error occurred in a loaded document (empty for root)
 	path:        []tape.Step,
 	compile_err: check.Compile_Error,
 	tape_err:    tape.Error,
@@ -27,31 +28,36 @@ error_destroy :: proc(e: ^Error) {
 		a := e.allocator
 		delete(e.keyword, a)
 		delete(e.message, a)
+		delete(e.file, a)
 		for s in e.path { if nm, ok := s.(tape.Name); ok { delete(string(nm), a) } }
 		delete(e.path, a)
 	}
 	e^ = {}
 }
 
-// An error that owns copies of `keyword`, `message` and the names of `path`, since callers pass scratch strings. When
+// An error that owns copies of `keyword`, `message`, `file` and the names of `path`, since callers pass scratch strings. When
 // the copies fail it is a static out-of-memory error.
 @(private)
-make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path: []tape.Step = nil, allocator := context.allocator) -> Error {
+make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path: []tape.Step = nil, allocator := context.allocator, file := "") -> Error {
 	if kind == .None { return {} }
-	if allocator.procedure == nil { return {kind = kind, at = at, keyword = keyword, message = message} }
+	if allocator.procedure == nil { return {kind = kind, at = at, keyword = keyword, message = message, file = file} }
 	kw, kerr := strings.clone(keyword, allocator)
 	msg, merr := strings.clone(message, allocator)
-	if kerr != nil || merr != nil {
+	fl: string
+	ferr: runtime.Allocator_Error
+	if len(file) > 0 { fl, ferr = strings.clone(file, allocator) }
+	if kerr != nil || merr != nil || ferr != nil {
 		delete(kw, allocator)
 		delete(msg, allocator)
+		delete(fl, allocator)
 		return {kind = .No_Memory, at = at, message = "out of memory"}
 	}
-	return {kind = kind, at = at, keyword = kw, message = msg, path = steps_clone(path, allocator), owned = true, allocator = allocator}
+	return {kind = kind, at = at, keyword = kw, message = msg, file = fl, path = steps_clone(path, allocator), owned = true, allocator = allocator}
 }
 
 // The error of a failed read of schema text, keeping the reader's own error and its place.
 @(private)
-read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtime.Allocator) -> Error {
+read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtime.Allocator, file := "") -> Error {
 	kind := Error_Kind.Parse
 	at: u64
 	switch e in terr {
@@ -61,7 +67,7 @@ read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtim
 	case tape.Bad_Option:        kind = .Bad_Option
 	case tape.Piece_Gap:
 	}
-	err := make_error(kind, keyword, message, at, nil, allocator)
+	err := make_error(kind, keyword, message, at, nil, allocator, file)
 	err.tape_err = terr
 	return err
 }

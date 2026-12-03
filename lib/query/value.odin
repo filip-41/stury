@@ -208,6 +208,8 @@ Heap :: struct {
 	depth:     int,
 	// A read reached a value a partial document did not keep, which it read as absent.
 	tainted:         bool,
+	// When true, document scalar reads detach plain values instead of retaining `Doc_Block` for provenance/facts.
+	detach_scalars:  bool,
 	// Optional hook backing writes to fact paths.
 	write_fact:      Fact_Writer,
 	write_fact_data: rawptr,

@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import "stury:testkit"
 
@@ -589,4 +590,36 @@ write_escapes_del_0x7f_consistently :: proc(t: ^testing.T) {
 			testing.expectf(t, werr == nil && string(wbuf) == want, "write ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(wbuf), want, werr)
 		}
 	}
+}
+
+@(test)
+json5_writer_preserves_lead_comments_and_non_finite_from_non_json5_docs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Materialized document from JSON with a synthesized lead comment writes as a lead line comment in JSON5/JSONC,
+	// not as an after-key block comment.
+	base, berr := json.build(transmute([]u8)string(`{"a":1}`), .Json, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&base)
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &base, alloc), nil)
+	defer edit.destroy(&ov)
+	an, _ := tape.member(tape.Reader{doc = &base}, tape.ROOT, "a")
+	ah, _ := edit.handle_for_base(&ov, an)
+	testing.expect_value(t, edit.set_fact(&ov, ah, .Comment, {"note"}, padded = true), nil)
+	root_h, _ := edit.ensure_root(&ov)
+	_, _ = edit.set_member(&ov, root_h, "inf", edit.val_float(transmute(f64)u64(0x7FF0_0000_0000_0000)))
+	_, _ = edit.set_member(&ov, root_h, "nan", edit.val_float(transmute(f64)u64(0x7FF8_0000_0000_0000)))
+
+	mat, merr := edit.materialize_subtree(&ov, root_h, tape.ROOT, {flags = {.Include_Root_Comments}}, alloc)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy_document(&mat)
+
+	out5, drop5, w5err := json.write(&mat, .Json5, {indent = 2}, alloc)
+	testing.expect_value(t, w5err, nil)
+	defer delete(out5, alloc)
+	testing.expect_value(t, drop5, tape.Facts{})
+	testing.expect_value(t, string(out5), "{\n  // note\n  \"a\": 1,\n  \"inf\": Infinity,\n  \"nan\": NaN\n}")
 }

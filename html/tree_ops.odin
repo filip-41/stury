@@ -361,16 +361,32 @@ insert_misc :: proc(t: ^Html_Tree, tok: ^Html_Token, parent: u32 = 0) {
 
 @(private)
 merge_attrs :: proc(t: ^Html_Tree, n: u32, tok: ^Html_Token) {
+	if len(tok.attrs) == 0 {
+		return
+	}
+	node := tree_node(t, n)
+	need := len(t.attrs) + len(tok.attrs)
+	if int(node.a) + int(node.b) != len(t.attrs) {
+		need += int(node.b)
+	}
+	if err := reserve(&t.attrs, need); err != nil {
+		t.oom = true
+		return
+	}
 	for attr in tok.attrs {
-		node := tree_node(t, n)
+		node = tree_node(t, n)
 		if has_attr(t, node, attr.name) {
 			continue
 		}
-		if int(node.a + node.b) != len(t.attrs) {
+		if int(node.a) + int(node.b) != len(t.attrs) {
 			a := len(t.attrs)
-			if _, err := append(&t.attrs, ..t.attrs[node.a:][:node.b]); err != nil {
-				t.oom = true
-				return
+			old_a := int(node.a)
+			old_b := int(node.b)
+			for i in 0 ..< old_b {
+				if _, err := append(&t.attrs, t.attrs[old_a + i]); err != nil {
+					t.oom = true
+					return
+				}
 			}
 			tree_node(t, n).a = u32(a)
 		}

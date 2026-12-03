@@ -429,6 +429,7 @@ resume_try :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	h := m.h
 	n := f.n
+	tail := (^Frame)(f) == m.stack.top
 	l := r.v
 	r.v = query.ABSENT
 	query.release(h, r.vpath)
@@ -438,6 +439,21 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		query.release(h, l)
 		if n.kind == .And && !t || n.kind == .Or && t {
 			give_or_keep_path(m, r, f, query.bool_value(t))
+			if tail {
+				drop_frame(m, f)
+				pop_frame(m)
+			}
+			return
+		}
+		if tail {
+			f.kind = .Truth
+			penv := f.env
+			f.env = nil
+			pin := query.retain(f.input) if f.track else f.input
+			if !f.track {
+				f.input = query.ABSENT
+			}
+			r.n, r.input, r.path, r.env, r.k, r.track, r.mode = n.b, pin, query.ABSENT, penv, f, false, .Eval
 			return
 		}
 		g, s := push(m, Input_Frame, .Truth, f.k)
@@ -455,6 +471,10 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 		return
 	}
 	give_or_keep_path(m, r, f, v)
+	if tail {
+		drop_frame(m, f)
+		pop_frame(m)
+	}
 }
 
 @(private)

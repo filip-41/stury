@@ -77,8 +77,9 @@ stury --from csv 'select(.score | tonumber >= 90)' --to markdown scores.csv
 # Edit a JSONC or YAML file in place while keeping comments and untouched layout
 stury edit -i '.version = "0.3.0"' config.jsonc
 
-# Join a CSV table against a JSON lookup file
-stury --with users=users.json 'left_join($users; .user_id; .id)' events.csv
+# Join a CSV table against a JSON lookup file (--infer types CSV cells so
+# numeric user_id columns match integer JSON ids; CSV columns are strings by default)
+stury --infer --with users=users.json 'left_join($users; .user_id; .id)' events.csv
 ```
 
 ## Positional arguments and subcommands
@@ -118,11 +119,11 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 
 #### Supported formats
 
-Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.zlib` for path matching — note the CLI reads raw bytes and does not transparently decompress). Unknown extensions and stdin default to `json`.
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.zlib` for path matching — `.gz` gzip inputs are transparently decompressed, while other compression formats are rejected). Unknown extensions and stdin default to `json`.
 
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |
-| JSON | `json` | `.json` | Strict RFC 8259. |
+| JSON | `json` | `.json` | Strict RFC 8259 per document (concatenated multi-document streams accepted). |
 | NDJSON | `ndjson`, `jsonl`, `ldjson`, `jsonlines` | `.ndjson`, `.jsonl`, `.ldjson`, `.jsonlines` | Line-delimited JSON records. |
 | JSON-seq | `json-seq`, `jsonseq`, `rfc7464` | `.jsonseq` | RFC 7464 `0x1E`-framed JSON records. |
 | JSONC | `jsonc`, `json-c`, `json_c`, `json+comments` | `.jsonc` | JSON with `//` and `/* */` comments and trailing commas. |
@@ -150,7 +151,9 @@ Binary output (`--to cbor*`, `--to msgpack*`) is refused with exit `2` when stdo
 
 Both renderers collect output values into a grid, auto-aligning numeric columns to the right:
 
-- `-S` sorts column headers alphabetically.
+- A **single object** renders as a two-column `key` / `value` table (one row per member).
+- **Multiple objects** (an array of objects or a multi-document stream of objects) render as columns keyed by the union of member names, with one row per object. Arrays of arrays use 0-based column indices, and scalars or mixed values render in a single `value` column.
+- `-S` sorts column headers alphabetically (or member keys for a single object).
 - `-c` omits the dashed header divider in `--to table` and removes cell padding in `--to markdown`.
 - `--out-no-header` suppresses the header row in `--to table` (ignored by `--to markdown`, since GFM tables require a header).
 
@@ -226,6 +229,7 @@ The format prefix in `NAME=[FORMAT:]PATH` is optional (e.g. `--with cfg=yaml:mer
 
 Validates every named file (or stdin) without running a filter. Prints nothing on success and exits `0`.
 
+- Plain JSON input (`--from json`, `.json`, or stdin) validates each document strictly against RFC 8259; concatenated streams of multiple JSON values (e.g. `[][]`, `{"a":1} "x"`) are accepted as multi-document JSON streams.
 - An empty or whitespace-only JSON input fails with `No JSON text` (exit `5`), except under `--seq` where zero records pass.
 - NDJSON, `--seq`, multi-document YAML, CBOR, and MessagePack streams are checked record by record. Large NDJSON files parallelize automatically across `--threads`.
 - CSV, TSV, and Plain DSV tables are validated as a whole document (an array of row objects, or an array of row arrays under `--no-header`). Pass `--infer` when validating against schemas with numeric or boolean cell types.

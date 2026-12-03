@@ -336,7 +336,7 @@ plain_direct_body :: #force_inline proc(l: ^Layout, node: tape.Node_Index, flow:
 	ascii := (n.spelling & tape.SPELLING_ASCII) != 0
 	if l.opts.ascii && !ascii { return nil, false }
 	s := tape.span_bytes(l.w.doc, n.lo, n.n)
-	if s[0] == ' ' || s[len(s) - 1] == ' ' { return nil, false }
+	if s[0] == ' ' || s[len(s) - 1] == ' ' || s[0] == '!' { return nil, false }
 	if l.dialect != .Failsafe && RESOLVABLE_LEAD[s[0]] != 0 && classify(s) != .Text { return nil, false }
 	if len(s) >= 3 && (string(s[:3]) == "---" || string(s[:3]) == "...") { return nil, false }
 	for b, i in s {

@@ -173,7 +173,11 @@ Walk :: struct($H: typeid, $LAX: bool) {
 	// The walk reads the prolog only, to the DTD, as the decode of a node of no document does.
 	dtd_only:   bool,
 	// Walking a markup entity literal inside `subset` rather than `base`.
-	in_subset:  bool,
+	in_subset:      bool,
+	// Walking a respelled markup entity replacement text inside `dtd.bytes` rather than `base`.
+	in_stored:      bool,
+	// The XML declaration named an ASCII-compatible single-byte encoding (`ISO-8859-1` / `US-ASCII`).
+	ascii_encoding: bool,
 }
 
 
@@ -520,6 +524,9 @@ refused :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), hs: hook.Reg
 
 @(private)
 at :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), p: [^]u8) -> u64 {
+	if intrinsics.expect(w.in_stored, false) {
+		return w.dtd.stored_base + u64(intrinsics.ptr_sub(p, raw_data(w.dtd.bytes)))
+	}
 	when LAX {
 		if w.in_subset {
 			return u64(intrinsics.ptr_sub(p, w.subset)) + w.dtd.subset_lo
@@ -530,6 +537,9 @@ at :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), p: [^]u8) -> u64 {
 
 @(private)
 ptr_at :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), lo: u64) -> [^]u8 {
+	if intrinsics.expect(w.in_stored, false) {
+		return raw_data(w.dtd.bytes)[lo - w.dtd.stored_base:]
+	}
 	when LAX {
 		if w.in_subset {
 			return w.subset[lo - w.dtd.subset_lo:]
@@ -623,14 +633,18 @@ emit_text :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), $on: proc "co
 		kind = .Null
 	} else if !decode && w.infer && u64(n) <= u64(max(u32)) {
 		t: tape.Token
-		when LAX {
-			if w.in_subset {
-				t = tape.infer_token(w.subset, lo - w.dtd.subset_lo, u32(n))
+		if intrinsics.expect(w.in_stored, false) {
+			t = tape.infer_token(raw_data(w.dtd.bytes), lo - w.dtd.stored_base, u32(n))
+		} else {
+			when LAX {
+				if w.in_subset {
+					t = tape.infer_token(w.subset, lo - w.dtd.subset_lo, u32(n))
+				} else {
+					t = tape.infer_token(w.base, lo, u32(n))
+				}
 			} else {
 				t = tape.infer_token(w.base, lo, u32(n))
 			}
-		} else {
-			t = tape.infer_token(w.base, lo, u32(n))
 		}
 		kind, spelling = t.kind, t.spelling
 	} else {

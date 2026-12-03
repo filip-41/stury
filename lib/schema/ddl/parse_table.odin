@@ -68,6 +68,7 @@ parse_create_table :: proc(p: ^Parser) {
 		return
 	}
 	// Skip trailing table options (`ENGINE=InnoDB`, `WITHOUT ROWID`, `WITH (...)`, etc.) up to `;`, EOF, or next `CREATE`.
+	without_rowid := false
 	for depth := 0; p.cur.kind != .Eof && p.err.kind == .None; {
 		if p.cur.kind == .LParen {
 			depth += 1
@@ -82,11 +83,42 @@ parse_create_table :: proc(p: ^Parser) {
 			break
 		} else if depth == 0 && p_is_kw(p, "CREATE") {
 			break
+		} else if depth == 0 && p_eat_kw(p, "WITHOUT") {
+			if p_eat_kw(p, "ROWID") {
+				without_rowid = true
+			}
+			continue
 		}
 		p_advance(p)
 	}
 	if p.err.kind != .None {
 		return
+	}
+
+	// In SQLite, a non-composite `INTEGER PRIMARY KEY` (without `DESC`, `WITHOUT ROWID`, or explicit `NOT NULL`)
+	// is a rowid alias auto-generated when omitted.
+	if !without_rowid {
+		if len(tbl.primary_key) == 0 {
+			pk_idx, pk_count := -1, 0
+			for col, i in cols {
+				if col.primary_key {
+					pk_idx = i
+					pk_count += 1
+				}
+			}
+			if pk_count == 1 && cols[pk_idx].type.exact_integer && !cols[pk_idx].explicit_not_null && !cols[pk_idx].pk_desc {
+				cols[pk_idx].has_default = true
+			}
+		} else if len(tbl.primary_key) == 1 {
+			for &col in cols {
+				if ascii_eq_fold(col.name, tbl.primary_key[0]) {
+					if col.type.exact_integer && !col.explicit_not_null {
+						col.has_default = true
+					}
+					break
+				}
+			}
+		}
 	}
 
 	tbl.columns = cols[:]
@@ -357,6 +389,7 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 		if p_eat_kw(p, "NOT") {
 			if p_eat_kw(p, "NULL") {
 				col.not_null = true
+				col.explicit_not_null = true
 			} else if !p_eat_any_kw(p, "DEFERRABLE", "ENFORCED", "VALID") {
 				p_fail(p, .Syntax, "expected NULL after NOT in column constraint", p.cur, column = col.name)
 				return {}, false
@@ -373,7 +406,11 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 			col.primary_key = true
 			col.not_null = true
 			col.unique = true
-			_ = p_eat_any_kw(p, "ASC", "DESC")
+			if p_eat_kw(p, "DESC") {
+				col.pk_desc = true
+			} else {
+				_ = p_eat_kw(p, "ASC")
+			}
 			if p_eat_kw(p, "AUTOINCREMENT") {
 				col.has_default = true
 			}
@@ -598,6 +635,7 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 
 	if spec, found := lookup_sql_type(first_raw); found {
 		t.kind = spec.kind
+		t.exact_integer = spec.name == "INTEGER"
 		if .Double_Prec in spec.flags {
 			_ = p_eat_kw(p, "PRECISION")
 		}
@@ -651,6 +689,9 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		t.unsigned = true
 	}
 	parse_array_suffix(p, &t)
+	if t.has_len || t.unsigned || t.is_array {
+		t.exact_integer = false
+	}
 	return t, true
 }
 

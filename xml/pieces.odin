@@ -74,7 +74,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	w := &walk
 	defer {
 		w.hooks, w.regs, w.ctx, w.subset = nil, nil, nil, nil
-		w.in_subset = false
+		w.in_subset, w.in_stored = false, false
 		if w.dtd != nil {
 			w.dtd.grab.ctx = nil
 		}
@@ -98,9 +98,23 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	walk_bind(w, base, h, regs, ctx)
 	w.allocator, w.pause = lists, &s.pause
 	w.subset = raw_data(s.subset) if len(s.subset) > 0 else nil
-	w.in_subset = false
+	w.in_subset, w.in_stored = false, false
 	if w.dtd != nil {
 		w.dtd.src, w.dtd.grab.ctx = text, ctx
+	}
+	if w.ascii_encoding && len(src) > 0 && !bytes_all_ascii(raw_data(src), raw_data(src)[len(src):]) {
+		non_at := p.from
+		for b, i in src {
+			if b >= 0x80 {
+				non_at = p.from + u64(i)
+				break
+			}
+		}
+		r := u64(hook.steps_result(hook.Walk_Result(walk_end(w, fault_at(non_at, .Bad_Char, u8(Detail.Encoding)))), w.steps))
+		s.begun = false
+		p.more, p.open = false, nil
+		root_close, err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
+		return root_close, err, w.tolerated
 	}
 	s.pause.end, s.pause.more = base[to:], !p.last
 	if s.pause.place == .Prolog && !p.last {

@@ -323,8 +323,22 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, c.path, true)
 			fmt.sbprintf(&sb, ",\"op\":\"%s\"", DIFF_OP_NAMES[c.op])
-			if c.op != .Added { fmt.sbprintf(&sb, ",\"old\":%q" if c.op == .Fact else ",\"old\":%s", ot if (c.op == .Fact || ot != "") else "null") }
-			if c.op != .Removed { fmt.sbprintf(&sb, ",\"new\":%q" if c.op == .Fact else ",\"new\":%s", nt if (c.op == .Fact || nt != "") else "null") }
+			if c.op != .Added {
+				strings.write_string(&sb, `,"old":`)
+				if c.op == .Fact {
+					write_json_escaped_string(&sb, ot)
+				} else {
+					strings.write_string(&sb, ot if ot != "" else "null")
+				}
+			}
+			if c.op != .Removed {
+				strings.write_string(&sb, `,"new":`)
+				if c.op == .Fact {
+					write_json_escaped_string(&sb, nt)
+				} else {
+					strings.write_string(&sb, nt if nt != "" else "null")
+				}
+			}
 			strings.write_string(&sb, "}\n")
 		} else {
 			fmt.sbprintf(&sb, "%c ", '+' if c.op == .Added else '-' if c.op == .Removed else '~')
@@ -341,12 +355,42 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 }
 
 @(private = "file")
+write_json_escaped_string :: proc(sb: ^strings.Builder, s: string) {
+	hex := "0123456789abcdef"
+	strings.write_byte(sb, '"')
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		switch c {
+		case '"':  strings.write_string(sb, `\"`)
+		case '\\': strings.write_string(sb, `\\`)
+		case '\b': strings.write_string(sb, `\b`)
+		case '\f': strings.write_string(sb, `\f`)
+		case '\n': strings.write_string(sb, `\n`)
+		case '\r': strings.write_string(sb, `\r`)
+		case '\t': strings.write_string(sb, `\t`)
+		case:
+			if c < 0x20 {
+				buf := [6]u8{'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f]}
+				strings.write_bytes(sb, buf[:])
+			} else {
+				strings.write_byte(sb, c)
+			}
+		}
+	}
+	strings.write_byte(sb, '"')
+}
+
+@(private = "file")
 write_steps :: proc(sb: ^strings.Builder, steps: []tape.Step, as_json: bool) {
 	strings.write_byte(sb, '[' if as_json else '.')
 	for s, i in steps {
 		if as_json && i > 0 { strings.write_byte(sb, ',') }
 		if v, ok := s.(tape.Name); ok {
-			fmt.sbprintf(sb, "%q" if as_json else (".%s" if i > 0 else "%s"), string(v))
+			if as_json {
+				write_json_escaped_string(sb, string(v))
+			} else {
+				fmt.sbprintf(sb, ".%s" if i > 0 else "%s", string(v))
+			}
 		} else if iv, iok := s.(tape.Index); iok {
 			fmt.sbprintf(sb, "%d" if as_json else "[%d]", int(iv))
 		} else if as_json {
@@ -377,7 +421,8 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		if o.diff_json {
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, ch.path, true)
-			fmt.sbprintf(&sb, ",\"keyword\":%q", ch.keyword)
+			strings.write_string(&sb, `,"keyword":`)
+			write_json_escaped_string(&sb, ch.keyword)
 			if os_own { fmt.sbprintf(&sb, ",\"old\":%s", os_txt) }
 			if ns_own { fmt.sbprintf(&sb, ",\"new\":%s", ns_txt) }
 			fmt.sbprintf(&sb, ",\"effect\":\"%v\"}\n", ch.effect)
@@ -439,7 +484,10 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 	if as_json {
 		fmt.sbprintf(sb, "{{\"%s\":{{\"verdict\":\"%v\"", name, inc.verdict)
 		if has_witness { fmt.sbprintf(sb, ",\"witness\":%s", witness) }
-		if inc.reason != "" { fmt.sbprintf(sb, ",\"reason\":%q", inc.reason) }
+		if inc.reason != "" {
+			strings.write_string(sb, `,"reason":`)
+			write_json_escaped_string(sb, inc.reason)
+		}
 		strings.write_string(sb, "}}\n")
 	} else {
 		fmt.sbprintf(sb, "%s: %v", name, inc.verdict)

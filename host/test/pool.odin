@@ -1,7 +1,6 @@
 package host_test
 
 import "base:intrinsics"
-import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -119,7 +118,7 @@ no_call_runs_after_finish :: proc(t: ^testing.T) {
 @(test)
 non_positive_workers_uses_core_count :: proc(t: ^testing.T) {
 	util.deadline(t)
-	want := max(os.get_processor_core_count() - 1, 0)
+	want := max(host.effective_core_count() - 1, 0)
 	for workers in ([]int{0, -3}) {
 		pool: host.Pool
 		err := host.pool_init(&pool, workers)
@@ -432,5 +431,115 @@ sleep_wake_race_and_takeback_stress :: proc(t: ^testing.T) {
 			run(&pool.runner, pool.runner.threads, meet_all_warm, &b)
 			testing.expect_value(t, sync.atomic_load(&b.arrived), 6)
 		}
+	}
+}
+
+@(test)
+effective_core_count_is_positive :: proc(t: ^testing.T) {
+	util.deadline(t)
+	testing.expect(t, host.effective_core_count() >= 1)
+}
+
+@(test)
+parse_cgroup_v2_cpu_max_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Case :: struct {
+		input: string,
+		cores: int,
+		ok:    bool,
+	}
+	cases := [?]Case {
+		// Valid finite quotas (exact, fractional < 1, fractional > 1, whitespace variants).
+		{"100000 100000\n", 1, true},
+		{"200000 100000\n", 2, true},
+		{"50000 100000\n", 1, true},
+		{"1 100000\n", 1, true},
+		{"100001 100000\n", 2, true},
+		{"250000 100000\n", 3, true},
+		{"  400000\t100000 \r\n", 4, true},
+		{"800000 200000", 4, true},
+		{"+300000 100000\n", 3, true},
+		// Large quota near max(i64) must not overflow ceiling division.
+		{"9223372036854775807 100000\n", int((max(i64) - 1) / 100000 + 1), true},
+		// Unlimited or invalid inputs.
+		{"max 100000\n", 0, false},
+		{"max\n", 0, false},
+		{"0 100000\n", 0, false},
+		{"-100000 100000\n", 0, false},
+		{"200000 0\n", 0, false},
+		{"200000 -100000\n", 0, false},
+		{"200000\n", 0, false},
+		{"", 0, false},
+		{"   \t\n", 0, false},
+		{"abc 100000\n", 0, false},
+		{"200000 abc\n", 0, false},
+		{"200000 100000 extra\n", 0, false},
+		{"99999999999999999999999 100000\n", 0, false},
+	}
+	for c in cases {
+		cores, ok := host.parse_cgroup_v2_cpu_max(c.input)
+		testing.expect_value(t, ok, c.ok)
+		testing.expect_value(t, cores, c.cores)
+	}
+}
+
+@(test)
+parse_cgroup_v1_quota_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Case :: struct {
+		quota:  string,
+		period: string,
+		cores:  int,
+		ok:     bool,
+	}
+	cases := [?]Case {
+		{"50000\n", "100000\n", 1, true},
+		{"100000\n", "100000\n", 1, true},
+		{"100001\n", "100000\n", 2, true},
+		{"250000\n", "100000\n", 3, true},
+		{" 400000 \r\n", "\t100000\r\n", 4, true},
+		{"9223372036854775807\n", "100000\n", int((max(i64) - 1) / 100000 + 1), true},
+		// Unlimited (-1) and non-positive or malformed inputs.
+		{"-1\n", "100000\n", 0, false},
+		{"0\n", "100000\n", 0, false},
+		{"-50000\n", "100000\n", 0, false},
+		{"200000\n", "0\n", 0, false},
+		{"200000\n", "-100000\n", 0, false},
+		{"", "100000\n", 0, false},
+		{"200000\n", "", 0, false},
+		{"max\n", "100000\n", 0, false},
+		{"200000 100000\n", "100000\n", 0, false},
+	}
+	for c in cases {
+		cores, ok := host.parse_cgroup_v1_quota(c.quota, c.period)
+		testing.expect_value(t, ok, c.ok)
+		testing.expect_value(t, cores, c.cores)
+	}
+}
+
+@(test)
+parse_proc_cgroup_paths_cases :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Case :: struct {
+		input: string,
+		v2:    string,
+		v1:    string,
+	}
+	cases := [?]Case {
+		{"", "", ""},
+		{"0::/\n", "/", ""},
+		{"0::/kubepods.slice/kubepods-burstable.slice/pod123\n", "/kubepods.slice/kubepods-burstable.slice/pod123", ""},
+		{"4:cpu,cpuacct:/docker/abcdef\n2:memory:/docker/abcdef\n", "", "/docker/abcdef"},
+		{"5:cpuacct,cpu:/pod/1\n", "", "/pod/1"},
+		{"1:cpuset:/a\n2:cpuacct:/b\n3:cpu:/c\n", "", "/c"},
+		{"1:cpuset:/a\n2:cpuacct:/b\n", "", ""},
+		{"5:cpu,cpuacct:/docker/v1\n0::/docker/v2\n", "/docker/v2", "/docker/v1"},
+		{"0::/system.slice/svc:instance\n", "/system.slice/svc:instance", ""},
+		{"\r\ngarbage\r\n0:\r\n0::\r\n0::/foo\r\n7:cpu:/bar\r\n", "/foo", "/bar"},
+	}
+	for c in cases {
+		v2, v1 := host.parse_proc_cgroup_paths(c.input)
+		testing.expect_value(t, v2, c.v2)
+		testing.expect_value(t, v1, c.v1)
 	}
 }

@@ -12,6 +12,14 @@
   auto-detection, and streaming cross-format conversion (`stury.format`, `stury.write`, `stury.commit`). Direct format
   packages (`stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`,
   `stury:msgpack`) remain individually dead-strippable.
+- Expanded `stury:stury` facade surface: versioned model migrations (`Migration_Plan`, `migrate_document`,
+  `versioned_load_document`, `check_schema_compat`), declarative named schema validators (`x-stury-validators`,
+  `Validator_Registry`), RFC 6902 JSON Patch (`patch_apply`) and RFC 7396 JSON Merge Patch (`merge_patch_apply`,
+  `merge_patch_diff`), SQL DDL `Table_Meta` extraction (`schema_compile_ddl_with_meta`), overlay `rename_member` and
+  `reconcile_edit_document`, query routing `explain` and plan pins, cooperative jq cancellation
+  (`Jq_Run_Options.cancel`), and multi-source joins (`load_aux_sources`, `execute_with_sources`, `hash_join`).
+- Exact integer number model past 2^53: integers preserve exact precision in arithmetic while retaining verbatim input
+  number spellings across formats (non-integer decimals use IEEE 754 `f64`).
 - New `stury:msgpack` package for MessagePack (`msgpack` and `msgpack:compact`), with concatenated record streams,
   demand-driven scans, typed `unmarshal`/`marshal`, streaming schema checks, and byte-preserving edits.
 - New query packages `stury:jq`, `stury:jsonpath` (RFC 9535 JSONPath with normalized paths and filter expressions), and
@@ -19,8 +27,9 @@
 - New `stury:lib/schema/ddl` compiler (`stury.schema_compile_ddl`) turning SQL `CREATE TABLE` definitions into compiled
   schema plans, alongside `stury:lib/schema/{rules,check,model,schema}`.
 - New `stury:render` package for aligned plain-text tables and GitHub-Flavored Markdown tables.
-- Zero-global-state C99/C11/C++11 ABI (`capi/stury.h`, `libstury`): caller-owned arenas, resource budgets, multi-format
-  validation, build, write, conversion, JSON Schema checks, RFC 6901 overlay edits, and callback-based jq and JSONPath
+- Zero-global-state C99/C11/C++11 ABI (`capi/stury.h`, `libstury`): 32-symbol versioned SONAME / `install_name` export
+  surface (`stury_*` only), caller-owned arenas, resource budgets, multi-format validation, build, write, conversion,
+  JSON Schema checks, RFC 6901 overlay edits (including `/a/-` array append), and callback-based jq and JSONPath
   evaluation, verified from C, C++, Python `ctypes`, and Clang ASan.
 - Freestanding `wasm32` (SIMD128 and tail-call) support across core, format, query, and schema packages, with zero
   global mutable state, zero `core:os`, zero `core:mem/virtual`, and zero `context.temp_allocator`.
@@ -32,17 +41,19 @@
 
 ### Command line
 
-- MessagePack support (`--from msgpack`, `--to msgpack`, `--to msgpack:compact`, `.msgpack` and `.mpk` auto-detection)
-  and plain delimited DSV (`--from plain`, `.dsv`).
+- MessagePack support (`--from msgpack`, `--to msgpack`, `--to msgpack:compact`, `.msgpack` and `.mpk` auto-detection),
+  plain delimited DSV (`--from plain`, `.dsv`), and transparent `.gz` gzip input decompression (files and stdin,
+  including multi-member streams, bounded by `--max-memory`).
 - RFC 9535 JSONPath queries via `--jsonpath` (alias `--path`).
 - Multi-source joins via `--with NAME=[FORMAT:]PATH`, RFC 6901 redaction via `--redact /ptr`, source-location and
   normalized-path provenance via `--where`, and deterministic query plan pinning via `--plan-out` and `--plan-file`.
 - Tabular rendering via `--to table` and `--to markdown` (alias `--to md`).
 - Schema and diff additions: `check --report lines|basic|problem` (RFC 9457 Problem Details), `schema check`,
   `schema diff` (implies `--schema`), `schema odin` (alias `schema gen`), and `diff --shape`, `--patch` (RFC 6902),
-  `--json`, `--facts`, `--key`, `--set`, and `--position`.
-- Overlay-backed `edit` adds `--reflow` alongside `--diff`, `--check`, and `--in-place`, and supports XML and HTML
-  element reordering, YAML anchored node edits when aliases are updated or removed, and multi-section TOML removals.
+  `--merge-patch` (RFC 7396), `--json`, `--facts`, `--key`, `--set`, and `--position`.
+- Overlay-backed `edit` adds `--patch FILE` (RFC 6902), `--merge-patch FILE` (RFC 7396), and `--reflow` alongside
+  `--diff`, `--check`, and `--in-place`, and supports XML and HTML element reordering, YAML anchored node edits when
+  aliases are updated or removed, and multi-section TOML removals.
 - Additional format and safety controls: `--xml-arrays auto|always|schema`, `--yaml-schema core|json|failsafe`,
   `--merge-keys`, `--alias-limit`, `--max-memory`, `--max-steps`, `--max-nodes`, `--expansion-limit`, `--skip-bad`,
   `--quarantine`, `--each`, and `--no-filename`.
@@ -54,8 +65,9 @@
 - Faster single-pass JSON DOM builds, streaming JSON Schema validation (verdict and all-errors), model load and dump,
   typed `unmarshal`/`marshal`, and byte-preserving edits across JSON, DSV, TOML, YAML, XML, HTML, CBOR, and
   MessagePack.
-- Parallel multi-threaded execution for DSV, NDJSON, JSONC, XML, and CBOR/MessagePack pipelines, and 1.7 ms `--version`
-  cold startup.
+- Parallel multi-threaded execution for DSV, NDJSON, JSONC, XML, and CBOR/MessagePack pipelines, and 1.5 ms `--version`
+  startup (warmed).
+- Note: the v1 AVX-512 VBMI2 `vpcompressb` compact-write path introduced in 0.2.0 is not included in 0.3.0.
 
 ## 0.2.1 (2026-11-18)
 

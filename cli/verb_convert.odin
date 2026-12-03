@@ -76,7 +76,9 @@ format_single_doc_to :: proc(
 		eff_w = zero_indent_writer(&zw)
 		eff_wopts.indent = 1
 	}
-	if o.to_render != .None || need_xml_schema {
+	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
+	need_tabular_records := o.to_render == .None && e.tabular && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
 		defer tape.destroy_document(&doc)
@@ -90,6 +92,46 @@ format_single_doc_to :: proc(
 				return {}, werr
 			}
 			return {}, nil
+		}
+		if need_yaml_materialize {
+			tt: engine.Write_Token_Tape
+			if terr := engine.token_tape_start(&tt, false, int(o.budget.depth), alloc); terr != nil {
+				return {}, engine.Write_Error(terr)
+			}
+			defer engine.token_tape_drop(&tt)
+			if terr := engine.tokens_of(&doc, tape.ROOT, &tt, engine.token_tape_take, alloc); terr != nil {
+				return {}, terr
+			}
+			mdoc, derr := engine.token_tape_document(&tt)
+			if derr != nil { return {}, engine.Write_Error(derr) }
+			wdr, werr := engine.write_to(eff_w, &mdoc, to_sp, eff_wopts, alloc)
+			if werr != nil { return wdr, werr }
+			return wdr, nil
+		}
+		if need_tabular_records {
+			if len(doc.nodes) > 0 && doc.nodes[0].kind == .Array {
+				r := tape.Reader{doc = &doc}
+				it, _, cerr := tape.children(r, tape.ROOT, alloc)
+				if cerr != nil { return {}, engine.Write_Error(cerr) }
+				defer tape.destroy_children(&it)
+				row_wopts := eff_wopts
+				row_wopts.indent = 0
+				row_wopts.tab = false
+				row_wopts.framing = .Seq if o.to_framing == .Seq else .Lines
+				total_dr: tape.Facts
+				for {
+					_, elem, p := tape.next_child(r, &it, .All)
+					if p != .Found { break }
+					row_wopts.node = elem
+					wdr, werr := engine.write_to(eff_w, &doc, to_sp, row_wopts, alloc)
+					if werr != nil { return total_dr, werr }
+					total_dr += wdr
+				}
+				return total_dr, nil
+			}
+			wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc)
+			if werr != nil { return wdr, werr }
+			return wdr, nil
 		}
 		wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc)
 		if werr != nil { return wdr, werr }
@@ -215,7 +257,8 @@ fmt_one_file :: proc(
 	ro := read_opts_of(o, sp, runner)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
-	wopts := make_write_opts(o, to_sp, 0 if (!o.indent_set && (fr == .Lines || o.to_framing == .Lines)) else o.indent)
+	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
+	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
 
 	eff_fr := fr
 	if !e.tabular && fr == .Single && (e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
@@ -289,7 +332,7 @@ fmt_one_file :: proc(
 				}
 			}
 			if werr != nil {
-				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc)
+				fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro)
 				return fcode, false, fcode == EXIT_USAGE
 			}
 			defer delete(wtxt, alloc)
@@ -335,7 +378,7 @@ fmt_one_file :: proc(
 			before_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&fb_buf))
 			dr, ferr := format_single_doc_to(dst_w, o, sc, rec, sp, to_sp, ro, wopts, alloc)
 			if ferr != nil {
-				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo)
+				fcode := report_format_error(ferr, disp, rec, sp, osink, stderr_w, alloc, src, rinfo.lo, to_sp = to_sp, ro = ro)
 				return fcode if stream_direct else EXIT_RUNTIME, false, stream_direct && fcode == EXIT_USAGE
 			}
 			dropped += dr
@@ -382,12 +425,13 @@ fmt_one_file :: proc(
 	before_bytes := osink.total_written if stream_direct else u64(0)
 	dropped, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc)
 	if ferr != nil {
-		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc)
+		fcode := report_format_error(ferr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro)
 		return fcode, false, fcode == EXIT_USAGE
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
 	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] if bytes.buffer_length(&buf) > 0 else 0)
-	if !to_e.binary && (after_bytes == before_bytes || last_b != '\n') {
+	is_tabular_records := o.to_render == .None && e.tabular && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	if !to_e.binary && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
 		if !write_all_to(dst_w, nl[:]) && stream_direct { return EXIT_USAGE, false, true }
 	}
@@ -419,17 +463,34 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 
 	osink: Out_Stream
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	one_doc_buf: bytes.Buffer
+	one_doc_osink: Out_Stream
+	target_osink := &osink
+	if to_one_doc {
+		bytes.buffer_init_allocator(&one_doc_buf, 0, 256, alloc)
+		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, false)
+		target_osink = &one_doc_osink
+	}
+	defer if to_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 	fb := [1]string{"-"}
 	paths := o.files[:] if len(o.files) > 0 else fb[:]
 	has_open_err, worst := false, EXIT_OK
 	docs_written := 0
 
 	for p, pidx in paths {
-		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, &osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1)
-		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
+		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1)
+		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
 		if oerr { has_open_err = true; continue }
 		worst = max(worst, code)
 		if to_one_doc && code != EXIT_OK { break }
+	}
+	if to_one_doc {
+		if worst == EXIT_OK && !has_open_err {
+			if !out_stream_flush(&one_doc_osink) { return report_stdout_error(stderr_w, one_doc_osink.io_err) }
+			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&osink, bytes.buffer_to_bytes(&one_doc_buf)) {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
+		}
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	return EXIT_USAGE if has_open_err else worst
@@ -1199,7 +1260,8 @@ edit_one_file :: proc(
 				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
 				for pb in parts {
 					any_out^, last_falsy^ = true, lf
-					if e.family == .Yaml && emitted_docs > 0 && !bytes.has_prefix(bytes.trim_left_space(pb), transmute([]u8)string("---")) {
+					trimmed_pb := bytes.trim_left_space(pb)
+					if e.family == .Yaml && emitted_docs > 0 && !bytes.has_prefix(trimmed_pb, transmute([]u8)string("---")) && !(len(trimmed_pb) > 0 && trimmed_pb[0] == '%') {
 						append(&out, "---\n")
 					}
 					append(&out, ..pb)
@@ -1376,7 +1438,7 @@ run_edit_patch :: proc(
 	}
 
 	patch_sp := engine.spec_of_id(.Json)
-	if pe, _, pok := engine.format_of_path(patch_path); pok { patch_sp = pe.spec }
+	if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
 	pe, _ := engine.entry_of_spec(patch_sp)
 	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = pe.binary)
 	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }

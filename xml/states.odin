@@ -551,14 +551,13 @@ st_end :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Walk
 	if intrinsics.expect(w.dtd != nil && w.dtd.depth > 0 && d <= w.dtd.stack[w.dtd.depth - 1].depth, false) {
 		t := w.dtd
 		fr := t.stack[t.depth - 1]
+		w.in_stored = fr.in_stored
 		when LAX {
 			if w.subset != nil {
-				w.in_subset = t.depth > 1
-				if !w.in_subset {
-					dtd_bind_hook_src(w, t, false)
-				}
+				w.in_subset = t.depth > 1 && !w.in_stored
 			}
 		}
+		dtd_bind_hook_src(w, t)
 		return fault(w, hs, fr.at, .Bad_Char, .Entity_Boundary)
 	}
 	when H != hook.No_Hooks {

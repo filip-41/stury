@@ -369,13 +369,15 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 		needs_indent := n.val.kind == .Array || n.val.kind == .Object ||
 			(n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && cx.doc.nodes[n.val.base_ref].kind >= .Array) ||
 			(has_foot && cx.allows_comments)
+		pretty_doc := (has_foot && cx.allows_comments) || json_is_multiline_doc(cx.src)
+		use_indent := needs_indent && pretty_doc
 		eol := cx.eol
-		if needs_indent && len(eol) == 0 {
+		if use_indent && len(eol) == 0 {
 			eol = edit.detect_eol(cx.src)
 			cx.eol = eol
 		}
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if needs_indent else "", edit.default_indent_unit(cx.opts) if needs_indent else "", eol, style_override_of(n)) or_return
+		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style_override_of(n)) or_return
 		text = buf[:]
 	}
 	// Drop any pre-emitted comment-strip splices strictly inside the replaced span while preserving
@@ -388,6 +390,15 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 		emit_json_facts(cx, h, n, skip_foot = true, skip_span = {lo, hi}) or_return
 	}
 	return nil
+}
+
+@(private = "file")
+json_is_multiline_doc :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
+	hi := len(src)
+	for hi > 0 && (src[hi - 1] == '\n' || src[hi - 1] == '\r') {
+		hi -= 1
+	}
+	return bytes.index_byte(src[:hi], '\n') >= 0
 }
 
 @(private = "file")

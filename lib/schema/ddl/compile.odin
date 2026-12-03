@@ -591,10 +591,10 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 // A time or timestamp without a zone as exports spell it: RFC 3339 with or without the offset, a space for `T`, or a
 // date alone, which the database reads as midnight.
 @(private = "file")
-LOCAL_TIMESTAMP :: `^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`
+LOCAL_TIMESTAMP :: `^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
 
 @(private = "file")
-LOCAL_TIME :: `^\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`
+LOCAL_TIME :: `^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
 
 @(private = "file")
 Int_Bounds :: struct { smin, smax, umax: string }

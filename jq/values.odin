@@ -389,8 +389,10 @@ v_constant :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 		return query.double_value(math.inf_f64(1)), .Ok
 	case "nan":
 		return query.double_value(math.nan_f64()), .Ok
-	case "have_literal_numbers", "have_decnum":
+	case "have_literal_numbers":
 		return query.TRUE, .Ok
+	case "have_decnum":
+		return query.FALSE, .Ok
 	case "input_line_number":
 		return query.int_value(m.hooks.input_line_number(m.hooks.data) if m.hooks != nil && m.hooks.input_line_number != nil else 0), .Ok
 	case "input_filename":

@@ -298,8 +298,12 @@ conformance_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	total, failures := 0, 0
-	if !os.exists(strings.concatenate({SUITE_DIR, "files"}, context.temp_allocator)) {
-		log.info("the suite is not fetched: run python3 xml/test/conformance/fetch.py")
+	suite_files := strings.concatenate({SUITE_DIR, "files"}, context.temp_allocator)
+	if !os.exists(suite_files) {
+		log.infof(
+			"SKIP: external W3C XML Conformance Test Suite absent at %s (0 cases executed; run `python3 xml/test/conformance/fetch.py` to fetch)",
+			suite_files,
+		)
 		return
 	}
 	rest := CASES

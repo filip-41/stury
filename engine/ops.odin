@@ -1,5 +1,7 @@
 package engine
 
+import "base:runtime"
+import "core:container/handle_map"
 import "core:io"
 import "stury:cbor"
 import "stury:dsv"
@@ -378,15 +380,39 @@ resolve_edit_target :: proc "contextless" (ov: ^edit.Overlay, target: Spec, opts
 	return nil, eff_opts, false
 }
 
-@(require_results)
-edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (res: edit.Commit_Result, err: edit.Error) {
-	if ov == nil || ov.base == nil {
-		return {}, edit.refuse(.No_Document, "edit_commit requires an initialized overlay")
+@(private = "file")
+same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
+	switch b in base {
+	case json.Spec:    _, ok := target.(json.Spec); return ok
+	case toml.Spec:    _, ok := target.(toml.Spec); return ok
+	case xml.Spec:     _, ok := target.(xml.Spec); return ok
+	case cbor.Spec:    _, ok := target.(cbor.Spec); return ok
+	case yaml.Spec:    _, ok := target.(yaml.Spec); return ok
+	case msgpack.Spec: _, ok := target.(msgpack.Spec); return ok
+	case dsv.Spec:
+		t, ok := target.(dsv.Spec)
+		return ok && b == t
+	case html.Spec:
+		t, ok := target.(html.Spec)
+		return ok && b == t
+	case nil:
 	}
-	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
-	if !ok {
-		return {}, tape.Bad_Option{"target"}
+	return false
+}
+
+@(private = "file")
+overlay_has_raw :: proc "contextless" (ov: ^edit.Overlay) -> bool {
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in edit.dynamic_iter_next(&it) {
+		if n.state == .Replaced && n.val.kind == .Raw {
+			return true
+		}
 	}
+	return false
+}
+
+@(private = "file")
+commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
 	switch s in resolved {
 	case json.Spec:    return json.commit(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit(ov, s, eff_opts, allocator)
@@ -401,15 +427,8 @@ edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{
 	return {}, tape.Bad_Option{"target"}
 }
 
-@(require_results)
-edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
-	if ov == nil || ov.base == nil {
-		return {}, {}, edit.refuse(.No_Document, "edit_commit_document requires an initialized overlay")
-	}
-	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
-	if !ok {
-		return {}, {}, tape.Bad_Option{"target"}
-	}
+@(private = "file")
+commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	switch s in resolved {
 	case json.Spec:    return json.commit_document(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit_document(ov, s, eff_opts, allocator)
@@ -422,6 +441,91 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}
+}
+
+@(private = "file")
+commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
+	src_doc: ^tape.Document
+	mat_doc: tape.Document
+	base_doc: tape.Document
+	base_res: edit.Commit_Result
+	has_mat, has_base_doc := false, false
+	defer {
+		if has_mat { tape.destroy(&mat_doc) }
+		if has_base_doc {
+			tape.destroy(&base_doc)
+			edit.destroy_commit_result(&base_res)
+		}
+	}
+
+	base_dropped: tape.Facts
+	if !ov.dirty {
+		src_doc = ov.base
+	} else {
+		target_fmt := format_of(resolved)
+		use_mat := !has_base || (!overlay_has_raw(ov) && ov.base.format != nil && target_fmt != nil && (ov.present - ov.base.format.facts) & target_fmt.facts != {})
+		if use_mat {
+			root_h := edit.ensure_root(ov) or_return
+			mat_doc = edit.materialize_subtree(ov, root_h, tape.ROOT, {flags = {.Attributes, .Include_Root_Comments, .Include_Root_Foot}}, allocator) or_return
+			has_mat = true
+			src_doc = &mat_doc
+		} else {
+			base_opts := edit.Options{target = ov.base.format, reflow = true}
+			base_doc, base_res = commit_same_family_document(ov, base_spec, base_opts, allocator, yaml_opts) or_return
+			has_base_doc = true
+			base_dropped = base_res.dropped
+			src_doc = &base_doc
+		}
+	}
+
+	wopts := ops_write.Options{indent = eff_opts.indent, tab = eff_opts.tab}
+	bytes, wdropped, werr := write(src_doc, resolved, wopts, allocator)
+	if werr != nil {
+		return {}, edit.convert_write_error(werr, ops_write.Refused, "target format cannot spell edited document")
+	}
+	return edit.Commit_Result{
+		bytes     = bytes,
+		dropped   = base_dropped | wdropped,
+		allocator = allocator,
+	}, nil
+}
+
+@(require_results)
+edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (res: edit.Commit_Result, err: edit.Error) {
+	if ov == nil || ov.base == nil {
+		return {}, edit.refuse(.No_Document, "edit_commit requires an initialized overlay")
+	}
+	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
+	if !ok {
+		return {}, tape.Bad_Option{"target"}
+	}
+	base_spec, has_base := spec_of(ov.base.format)
+	if has_base && same_edit_family(base_spec, resolved) {
+		return commit_same_family(ov, resolved, eff_opts, allocator, yaml_opts)
+	}
+	return commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts)
+}
+
+@(require_results)
+edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	if ov == nil || ov.base == nil {
+		return {}, {}, edit.refuse(.No_Document, "edit_commit_document requires an initialized overlay")
+	}
+	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
+	if !ok {
+		return {}, {}, tape.Bad_Option{"target"}
+	}
+	base_spec, has_base := spec_of(ov.base.format)
+	if has_base && same_edit_family(base_spec, resolved) {
+		return commit_same_family_document(ov, resolved, eff_opts, allocator, yaml_opts)
+	}
+	res = commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts) or_return
+	d, berr := build(res.bytes, resolved, {}, allocator)
+	if berr != nil {
+		edit.destroy_commit_result(&res)
+		return {}, {}, edit.convert_tape_error(berr)
+	}
+	return d, res, nil
 }
 
 @(require_results)

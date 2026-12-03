@@ -105,6 +105,8 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		r.n, r.input, r.path, r.env, r.k, r.track = n, pin, ppath, penv, pk, ptrack
 		r.mode = .Eval
 	case .Neg:
+		tail := f == m.stack.top
+		fk, ftrack := f.k, f.track
 		query.release(h, r.vpath)
 		r.vpath = query.ABSENT
 		y, s := negate(h, r.v)
@@ -114,13 +116,31 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			r.sig, r.mode = .Fail, .Ret
 			return
 		}
-		give_value(m, r, f, y)
+		if tail {
+			drop_frame(m, f)
+			pop_frame(m)
+		}
+		r.vpath = not_path_marker(m, y) if ftrack else query.ABSENT
+		r.v, r.k, r.mode = y, fk, .Emit
 	case .Format:
 		emit_format(m, r, (^Input_Frame)(f))
 	case .Bin_R:
 		p := (^Input_Frame)(f)
 		query.release(h, r.vpath)
 		r.vpath = query.ABSENT
+		if f == m.stack.top {
+			p.kind = .Bin_L
+			p.v = r.v
+			r.v = query.ABSENT
+			penv := p.env
+			p.env = nil
+			pin := query.retain(p.input) if p.track else p.input
+			if !p.track {
+				p.input = query.ABSENT
+			}
+			r.n, r.input, r.path, r.env, r.k, r.track, r.mode = p.n.a, pin, query.ABSENT, penv, p, false, .Eval
+			return
+		}
 		g, s := push(m, Input_Frame, .Bin_L, p.k)
 		if s != .Ok {
 			query.release(h, r.v)
@@ -136,12 +156,17 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		emit_binary(m, r, (^Input_Frame)(f))
 	case .Truth:
 		p := (^Input_Frame)(f)
+		tail := f == m.stack.top
 		query.release(h, r.vpath)
 		r.vpath = query.ABSENT
 		t := truthy(r.v)
 		query.release(h, r.v)
 		r.v = query.ABSENT
 		give_or_keep_path(m, r, p, query.bool_value(t))
+		if tail {
+			drop_frame(m, f)
+			pop_frame(m)
+		}
 	case .Step:
 		p := (^Step_Frame)(f)
 		if p.n.kind == .Iterate && !p.track && m.steps < 0 &&
@@ -155,10 +180,20 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 				return
 			}
 		}
+		tail := f == m.stack.top
+		pn, pk, ptrack, pkey, pfrom, pto := p.n, p.k, p.track, p.key, p.from, p.to
+		if tail {
+			pop_frame(m)
+		}
 		t, tp := r.v, r.vpath
 		r.v, r.vpath = query.ABSENT, query.ABSENT
-		r.k, r.track = p.k, p.track
-		step_apply(m, r, p.n, t, tp, p.key, p.from, p.to)
+		r.k, r.track = pk, ptrack
+		step_apply(m, r, pn, t, tp, pkey, pfrom, pto)
+		if tail {
+			query.release(h, pkey)
+			query.release(h, pfrom)
+			query.release(h, pto)
+		}
 	case .Key:
 		emit_key(m, r, (^Input_Frame)(f))
 	case .Alt:
@@ -255,12 +290,21 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		r.sig, r.mode = .Go, .Ret
 	case .Select:
 		p := (^Input_Frame)(f)
+		tail := f == m.stack.top
 		t := truthy(r.v)
 		query.release(h, r.v)
 		query.release(h, r.vpath)
 		r.v, r.vpath = query.ABSENT, query.ABSENT
 		if !t {
 			r.sig, r.mode = .Go, .Ret
+			return
+		}
+		if tail {
+			pin, ppath, pk := p.input, p.path, p.k
+			p.input, p.path = query.ABSENT, query.ABSENT
+			drop_frame(m, f)
+			pop_frame(m)
+			r.v, r.vpath, r.k = pin, ppath, pk
 			return
 		}
 		r.v, r.vpath, r.k = query.retain(p.input), query.retain(p.path), p.k

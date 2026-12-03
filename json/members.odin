@@ -129,6 +129,12 @@ gaps_rows :: #force_inline proc "contextless" (m: u64) -> bool {
 	return m < 2 * GAP_ROWS * GAP_MEMBERS
 }
 
+// The child-row tag for gap slot `m` (masked to `GAP_DORMANT`, matching `len(Gaps.child)`).
+@(private, require_results)
+gap_child :: #force_inline proc "contextless" (g: ^Gaps, m: u64) -> u8 #no_bounds_check {
+	return g.child[m & (GAP_DORMANT - 1)]
+}
+
 // Makes the row of the objects in the value of slot `m`, of the table, and returns it. The row's slots stay
 // unzeroed until a third object opens at `m` (`gap_row_live`), as a row only one object reads is never learned into
 // or matched, as an object read once, such as a record's root or a wide object, has nothing to match.
@@ -164,14 +170,14 @@ gap_next :: #force_inline proc "contextless" (m: u64) -> u64 {
 // The start of the value after `p` when the text at `p` repeats slot `m`'s gap, with the key token the gap holds, else
 // nil.
 @(private)
-gap_match :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, m: u64) -> (r: [^]u8, key: tape.Token, nl: bool) #no_bounds_check {
+gap_match :: #force_inline proc "contextless" ($T: kernel.Tier, w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, m: u64) -> (r: [^]u8, key: tape.Token, nl: bool) #no_bounds_check {
 	if intrinsics.ptr_sub(end, p) <= GAP_MAX + 8 {
 		return nil, {}, false
 	}
 	s := &w.gaps.slots[m]
 	n := int(s.n)
 	e := w.base[u64(s.lo):]
-	r = gap_match_len(p, e, n)
+	r = gap_match_len(T, p, e, n)
 	if r == nil {
 		return nil, {}, false
 	}
@@ -239,12 +245,31 @@ expected_at :: #force_inline proc "contextless" (b: u64, p, end: [^]u8) -> [^]u8
 
 // One past the `n`-byte gap at `p` matching `e` followed by a value-start byte, or nil on mismatch. Both `p` and `e`
 // have over `GAP_MAX + 8` readable bytes ahead (`gap_match`).
-// On AMD64 (32 KB L1I), the 62-way jump table inlined across the 5 gap states blows out L1I (~31 KB -> ~6 KB with the
-// 4-bucket overlap compare). On ARM64 (192 KB L1I) and WASM32, exact-width jump-table dispatch avoids data-dependent
-// bucket branch mispredictions on mixed-length schemas (`citm`, `logs`, `pretty`).
+// On AMD64 `.V3` (AVX2), a single 32-byte masked compare covers all 3..32-byte gaps with zero length-bucket branches
+// and zero `%rcx` variable-shift clobber, and two overlapping 32-byte loads cover 33..64-byte gaps. On AMD64 `.V2`,
+// a 4-bucket overlap compare keeps L1I small (~6 KB vs ~31 KB). On ARM64 (192 KB L1I) and WASM32, exact-width
+// jump-table dispatch avoids data-dependent bucket branch mispredictions on mixed-length schemas (`citm`, `logs`, `pretty`).
 @(private)
-gap_match_len :: #force_inline proc "contextless" (p, e: [^]u8, n: int) -> [^]u8 #no_bounds_check {
-	when ODIN_ARCH == .amd64 {
+gap_match_len :: #force_inline proc "contextless" ($T: kernel.Tier, p, e: [^]u8, n: int) -> [^]u8 #no_bounds_check {
+	when ODIN_ARCH == .amd64 && T != STATE_TIER {
+		k := u64(n)
+		if k - 3 <= LEAD_MAX - 3 {
+			m := kernel.load32(([^]u8)(&LEAD_MASK[LEAD_MAX - k]))
+			if !kernel.all_zero(simd.bit_and(simd.bit_xor(kernel.load32(p), kernel.load32(e)), m)) || p[k] <= ' ' {
+				return nil
+			}
+			return p[k:]
+		}
+		if k > LEAD_MAX && k <= GAP_MAX {
+			a := simd.bit_xor(kernel.load32(p), kernel.load32(e))
+			b := simd.bit_xor(kernel.load32(p[k - 32:]), kernel.load32(e[k - 32:]))
+			if !kernel.all_zero(simd.bit_or(a, b)) || p[k] <= ' ' {
+				return nil
+			}
+			return p[k:]
+		}
+		return nil
+	} else when ODIN_ARCH == .amd64 {
 		when ODIN_ENDIAN != .Little {
 			#panic("json: gap_match_len requires a little-endian target")
 		}

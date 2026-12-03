@@ -466,7 +466,7 @@ exec_records :: proc(
 					cur_start = tail_pos
 				}
 			}
-		} else if dec.entry.family == .Dsv && tf == .Lines && !use_partial && opts.eval != nil && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && !opts.need_record_index {
+		} else if dec.entry.family == .Dsv && tf == .Lines && !use_partial && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && !opts.need_record_index && (plan == nil || len(plan.serial_why) == 0) {
 			if dspec, is_dsv := dec.spec.(dsv.Spec); is_dsv {
 				sro := ro
 				sro.runner = nil

@@ -630,10 +630,11 @@ stream_stdin_dsv :: proc(
 	defer delete(comb_buf)
 
 	lines_before := i64(0)
+	hdr_start_line := i64(0)
 	ro := read_opts_of(o, sp, nil)
 	if !o.dsv_in.no_header {
 		for {
-			has, _, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before)
+			has, hstart, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before)
 			if rerr != nil {
 				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
 				return true, false, EXIT_USAGE
@@ -642,9 +643,32 @@ stream_stdin_dsv :: proc(
 			if o.dsv_in.comment != 0 && len(row_buf) > 0 && row_buf[0] == o.dsv_in.comment {
 				continue
 			}
+			hdr_start_line = hstart
 			append(&hdr_buf, ..row_buf[:])
 			if len(hdr_buf) == 0 || hdr_buf[len(hdr_buf) - 1] != '\n' {
 				append(&hdr_buf, '\n')
+			}
+			if ro.dups == .Refuse {
+				hdoc, hberr := engine.build(hdr_buf[:], sp, ro, alloc)
+				if hberr != nil {
+					_ = out_stream_flush(osink)
+					err_buf: [512]u8
+					note_buf: [1024]u8
+					at, msg, snip, has_place := tape_error_parts(hdr_buf[:], hberr, sp, &err_buf, &note_buf)
+					if has_place {
+						pl := tape.offset_place(hdr_buf[:], nil, min(at, u64(len(hdr_buf))))
+						line_no := hdr_start_line + i64(pl.line)
+						if snip != "" {
+							fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n%s", line_no, pl.col, msg, snip)
+						} else {
+							fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n", line_no, pl.col, msg)
+						}
+					} else {
+						_ = print_tape_error(stderr_w, "<stdin>", hberr, hdr_buf[:], sp)
+					}
+					return true, false, EXIT_RUNTIME
+				}
+				tape.destroy_document(&hdoc)
 			}
 			break
 		}
@@ -669,21 +693,22 @@ stream_stdin_dsv :: proc(
 		doc, berr := engine.build(comb_buf[:], sp, ro, alloc)
 		if berr != nil {
 			_ = out_stream_flush(osink)
-			adj_err, _ := adjust_dsv_hdr_err(berr, u64(len(hdr_buf)))
-			row_slice := row_buf[:]
+			adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr_buf)))
+			err_slice := row_buf[:] if in_row else hdr_buf[:]
+			err_start := start_line if in_row else hdr_start_line
 			err_buf: [512]u8
 			note_buf: [1024]u8
-			at, msg, snip, has_place := tape_error_parts(row_slice, adj_err, sp, &err_buf, &note_buf)
+			at, msg, snip, has_place := tape_error_parts(err_slice, adj_err, sp, &err_buf, &note_buf)
 			if has_place {
-				pl := tape.offset_place(row_slice, nil, min(at, u64(len(row_slice))))
-				line_no := start_line + i64(pl.line)
+				pl := tape.offset_place(err_slice, nil, min(at, u64(len(err_slice))))
+				line_no := err_start + i64(pl.line)
 				if snip != "" {
 					fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n%s", line_no, pl.col, msg, snip)
 				} else {
 					fmt.wprintf(stderr_w, "stury: parse error: <stdin>:%d:%d: %s\n", line_no, pl.col, msg)
 				}
 			} else {
-				_ = print_tape_error(stderr_w, "<stdin>", adj_err, row_slice, sp)
+				_ = print_tape_error(stderr_w, "<stdin>", adj_err, err_slice, sp)
 			}
 			return true, false, EXIT_RUNTIME
 		}
@@ -743,15 +768,18 @@ stream_stdin_delim :: proc(
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
 	if !ok { return true, false, EXIT_USAGE }
 	defer byte_stream_close(&bs)
-	Tab_Flush_Ctx :: struct { w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator }
+	Tab_Flush_Ctx :: struct { w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, err_code: int }
 	tab_flush_ctx := Tab_Flush_Ctx{w = worker, osink = osink, stderr_w = stderr_w, alloc = alloc}
 	tab_flush_fn :: proc(d: rawptr) {
 		tc := (^Tab_Flush_Ctx)(d)
 		if tc.w.tw != nil && tc.w.pipe_tab_dirty {
-			_ = finish_tab_writer(tc.w.tw, tc.w.tw_alloc, tc.osink, tc.stderr_w, tc.alloc)
-			tc.w.tw, tc.w.tw_alloc = nil, {}
+			code := finish_tab_writer(tc.w, tc.osink, tc.stderr_w, tc.alloc)
 			tc.w.pipe_tab_dirty = false
-			tc.w.pipe_tab_headed = true
+			if code != EXIT_OK {
+				if tc.err_code == EXIT_OK { tc.err_code = code }
+			} else {
+				tc.w.pipe_tab_headed = true
+			}
 		}
 	}
 	if is_pipe {
@@ -824,6 +852,9 @@ stream_stdin_delim :: proc(
 			had_delim = true
 		} else {
 			has, had_delim, rerr = byte_stream_next_delim_span(&bs, delim, &span, &span_buf, false)
+		}
+		if tab_flush_ctx.err_code != EXIT_OK {
+			return true, bad_cnt > 0, tab_flush_ctx.err_code
 		}
 		if rerr != nil {
 			_ = out_stream_flush(osink)

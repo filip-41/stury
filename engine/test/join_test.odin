@@ -778,16 +778,18 @@ spine_parallel_collect_with_aux_and_workers :: proc(t: ^testing.T) {
 	// Regression #3b: `.Spine_Parallel` `.Collect` with `workers.init != nil` and `spine_collect != nil`.
 	// 65 elements exercises BOTH a 64-element parallel batch (`workers.init`) AND a 1-element trailing
 	// serial batch (`eval_spine_batch_serial`), AND `spine_collect` receives user's `eval_ctx` (never raw adapter).
-	pad_buf: [1024]u8
+	num_items :: 65
+	pad_len := max(1024, (int(engine.SPINE_PARALLEL_FROM) + num_items - 1) / num_items)
+	pad_buf := make([]u8, pad_len, context.allocator)
+	defer delete(pad_buf)
 	for &ch in pad_buf {
 		ch = 'x'
 	}
-	pad_str := string(pad_buf[:])
+	pad_str := string(pad_buf)
 
 	sb := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&sb)
 	strings.write_string(&sb, `{"items":[`)
-	num_items :: 65
 	for i in 0 ..< num_items {
 		if i > 0 {
 			strings.write_byte(&sb, ',')

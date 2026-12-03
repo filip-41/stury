@@ -34,27 +34,31 @@ Dtd_View :: tape.Markup_Dtd
 // around the reference, which the literal must close as it found.
 @(private)
 Entity_Frame :: struct {
-	resume: [^]u8,
-	end:    [^]u8,
-	at:     [^]u8,
-	depth:  u64,
-	tag:    [^]u8,
-	entity: u32,
+	resume:    [^]u8,
+	end:       [^]u8,
+	at:        [^]u8,
+	depth:     u64,
+	tag:       [^]u8,
+	entity:    u32,
+	in_stored: bool,
 }
 
 // The DTD a walk reads by. The tables of `view` grow in the arrays of `grab` while the internal subset is read, each
 // holding the records its slice names in an array of `*_cap` of them, and `sealed` once the subset is read.
 @(private)
 Dtd :: struct {
-	using view: Dtd_View,
-	src:        []u8,
+	using view:  Dtd_View,
+	src:         []u8,
 	// The internal subset's bytes in the text, where every node of an entity walked over its literal lies.
-	subset_lo:  u64,
-	subset_hi:  u64,
-	ent_cap:    u32,
-	att_cap:    u32,
-	bytes_cap:  u64,
-	sealed:     bool,
+	subset_lo:   u64,
+	subset_hi:   u64,
+	// Base offset in an owned extended `doc.src` where `bytes` begins when a respelled stored entity was walked.
+	stored_base: u64,
+	ent_cap:     u32,
+	att_cap:     u32,
+	bytes_cap:   u64,
+	sealed:      bool,
+	used_stored: bool,
 	// The expansion the references at the document's level have added, and the most it may reach.
 	total:      u64,
 	limit:      u64,

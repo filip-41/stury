@@ -333,3 +333,51 @@ a_name_of_the_fifth_edition_is_accepted :: proc(t: ^testing.T) {
 	testing.expect_value(t, refusal("<a\xc3\x97/>"), "space@2")
 	testing.expect_value(t, refusal("<:a/>"), "qualified_name@0")
 }
+
+@(test)
+ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Pure-ASCII inputs declaring `ISO-8859-1` or `US-ASCII` are byte-identical to UTF-8 and accepted.
+	for text in ([]string {
+			`<?xml version="1.0" encoding="ISO-8859-1"?><a k="1">hi</a>`,
+			`<?xml version='1.0' encoding='iso-8859-1'?><a/>`,
+			`<?xml version="1.0" encoding="US-ASCII"?><a/>`,
+			`<?xml version="1.0" encoding="us-ascii"?><a>&#xe9;</a>`,
+		}) {
+		testing.expect_value(t, refusal(text), "")
+		doc, ok := built(t, text)
+		testing.expect(t, ok)
+		if ok {
+			_, found := testkit.member_at(&doc, {"a"})
+			testing.expect(t, found)
+		}
+	}
+
+	// Non-ASCII bytes (raw Latin-1, UTF-8 multibyte, or UTF-8 BOM) under `ISO-8859-1` / `US-ASCII` fail cleanly.
+	for text in ([]string {
+			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>\xe9</a>",
+			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>é</a>",
+			"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
+			"<?xml version=\"1.0\" encoding=\"US-ASCII\"?><a>é</a>",
+		}) {
+		got := refusal(text)
+		testing.expectf(t, strings.has_prefix(got, "encoding@"), "%q -> %q, want encoding@...", text, got)
+	}
+
+	// Streaming pieces also reject non-ASCII bytes appearing in a later chunk under `ISO-8859-1`.
+	{
+		chunk1 := `<?xml version="1.0" encoding="ISO-8859-1"?><a>`
+		chunk2 := "ok\xe9</a>"
+		full := strings.concatenate({chunk1, chunk2}, context.temp_allocator)
+		p := tape.Pieces{}
+		defer tape.destroy(&p)
+		err1 := xml.validate(transmute([]u8)full[:len(chunk1)], .Xml, {pieces = &p})
+		testing.expect_value(t, err1, nil)
+		testing.expect(t, p.more)
+		p.last = true
+		p.from = p.keep
+		err2 := xml.validate(transmute([]u8)full[p.from:], .Xml, {pieces = &p})
+		testing.expect_value(t, testkit.code_of(err2), "encoding")
+	}
+}

@@ -19,6 +19,7 @@ Program :: struct {
 	empty:      query.Value, // an empty array, frozen
 	modules:    Modules, // what `get_search_list`, `modulemeta` and the linker were given
 	uses_where: bool, // true when any reachable node calls `where/0`
+	uses_facts: bool, // true when any reachable node may read/write document facts or dynamic path steps
 }
 
 Compile_Options :: struct {
@@ -459,9 +460,6 @@ mark :: proc(prog: ^Program) {
 		}
 	}
 	for n in order {
-		if n.kind == .Call && n.builtin != nil && n.builtin.fn == v_where {
-			prog.uses_where = true
-		}
 		h := 0
 		native := .Single in n.flags && native_kind(n)
 		for i in 0 ..< child_count(n) {
@@ -482,6 +480,55 @@ mark :: proc(prog: ^Program) {
 		n.height = u8(min(h + 1, 255))
 		if native && int(n.height) <= NATIVE_HEIGHT {
 			n.flags += {.Native}
+		}
+	}
+	mark_reachable_usage(prog)
+}
+
+@(private = "file")
+could_be_fact_key :: proc(n: ^Node) -> bool {
+	if n == nil {
+		return false
+	}
+	#partial switch n.kind {
+	case .Literal:
+		return query.type_of(n.value) == .Object
+	case .Neg, .String, .Format, .Array:
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+mark_reachable_usage :: proc(prog: ^Program) {
+	stack := make([dynamic]^Node, 0, 32)
+	defer delete(stack)
+	if prog.body != nil {
+		append(&stack, prog.body)
+	}
+	for fn in prog.funcs {
+		if fn.body != nil {
+			append(&stack, fn.body)
+		}
+	}
+	for len(stack) > 0 {
+		n := pop(&stack)
+		if n.kind == .Call && n.builtin != nil {
+			if n.builtin.fn == v_where {
+				prog.uses_where = true
+			}
+			if n.builtin.fn == v_fact_step || n.builtin.fn == v_attribute_step ||
+			   n.builtin.op == .Getpath || n.builtin.op == .Css ||
+			   n.builtin.fn == v_setpath || n.builtin.fn == v_delpaths {
+				prog.uses_facts = true
+			}
+		} else if n.kind == .Index && could_be_fact_key(n.b) {
+			prog.uses_facts = true
+		}
+		for i in 0 ..< child_count(n) {
+			if c := child(n, i); c != nil {
+				append(&stack, c)
+			}
 		}
 	}
 }

@@ -19,40 +19,46 @@ Site :: struct {
 
 @(private)
 Scope :: struct {
-	source:   u32,
-	base:     string,
-	draft:    Draft,
-	vocab:    Vocabs,
-	root:     tape.Node_Index,
-	resource: rules.Node_Index,
-	boolean:  bool,
+	source:        u32,
+	base:          string,
+	draft:         Draft,
+	vocab:         Vocabs,
+	root:          tape.Node_Index,
+	resource:      rules.Node_Index,
+	root_path_len: int,
+	boolean:       bool,
 }
 
 @(private)
 Anchor_Site :: struct {
-	site: Site,
-	late: bool,
+	site:   Site,
+	late:   bool,
+	base:   string,
+	target: []tape.Step,
 }
 
 @(private)
 Pending :: struct {
-	node:    rules.Node_Index,
-	uri:     string,
-	site:    Site,
-	keyword: string,
-	path:    []tape.Step,
-	late:    bool,
+	node:     rules.Node_Index,
+	uri:      string,
+	site:     Site,
+	keyword:  string,
+	path:     []tape.Step,
+	rel_path: []tape.Step,
+	owner:    string,
+	late:     bool,
 }
 
 @(private)
 Reader :: struct {
-	d:         ^rules.Description,
-	res:       ^Resolver,
-	arena:     mem.Dynamic_Arena,
-	scratch:   runtime.Allocator,
-	err_alloc: runtime.Allocator,
-	sources:   [dynamic]^tape.Document,
-	loaded:    map[string]int,
+	d:           ^rules.Description,
+	res:         ^Resolver,
+	arena:       mem.Dynamic_Arena,
+	scratch:     runtime.Allocator,
+	err_alloc:   runtime.Allocator,
+	sources:     [dynamic]^tape.Document,
+	source_uris: [dynamic]string,
+	loaded:      map[string]int,
 	memo:      map[Site]rules.Node_Index,
 	resources: map[string]Scope,
 	anchors:   map[string]Anchor_Site,
@@ -104,7 +110,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	defer mem.dynamic_arena_destroy(&r.arena)
 	r.scratch = mem.dynamic_arena_allocator(&r.arena)
 
-	r.sources.allocator, r.pending.allocator, r.path.allocator, r.frames.allocator = r.scratch, r.scratch, r.scratch, r.scratch
+	r.sources.allocator, r.source_uris.allocator, r.pending.allocator, r.path.allocator, r.frames.allocator = r.scratch, r.scratch, r.scratch, r.scratch, r.scratch
 	r.loaded = make(map[string]int, 8, r.scratch)
 	r.memo = make(map[Site]rules.Node_Index, 32, r.scratch)
 	r.resources = make(map[string]Scope, 8, r.scratch)
@@ -114,6 +120,11 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
 	if _, aerr := append(&r.sources, doc); aerr != nil {
+		fail_memory(&r, {}, "")
+		rules.description_destroy(&d)
+		return {}, r.err
+	}
+	if _, uerr := append(&r.source_uris, ""); uerr != nil {
 		fail_memory(&r, {}, "")
 		rules.description_destroy(&d)
 		return {}, r.err
@@ -133,7 +144,15 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 
 @(private)
 read_root :: proc(r: ^Reader, source: u32, at: tape.Node_Index, uri: string) {
-	sc := Scope{source = source, base = uri, draft = r.res.opts.draft.? or_else .D2020_12, vocab = ALL_VOCABS, root = at, resource = rules.Node_Index(len(r.d.nodes))}
+	sc := Scope{
+		source        = source,
+		base          = uri,
+		draft         = r.res.opts.draft.? or_else .D2020_12,
+		vocab         = ALL_VOCABS,
+		root          = at,
+		resource      = rules.Node_Index(len(r.d.nodes)),
+		root_path_len = len(r.path),
+	}
 	_ = read_schema(r, sc, at)
 	if r.err.kind == .None && uri != "" && uri not_in r.resources {
 		register_resource(r, sc, uri)
@@ -567,23 +586,53 @@ read_id :: proc(r: ^Reader, sc: ^Scope, at: tape.Node_Index, i: rules.Node_Index
 	resource, _, fragment := strings.partition(uri_resolve(sc.base, text, r.scratch), "#")
 	if fragment != "" && is_anchor(fragment, sc.draft) { register_anchor(r, sc^, {sc.source, at}, resource, fragment, name, false, i) }
 	if text != "" && text[0] != '#' {
-		sc.base, sc.root, sc.resource = resource, at, i
-		if sc.source == 0 && len(r.path) > 0 && !through_ref(r.path[:]) { add_base(r, resource) }
+		outer_owner := "" if (sc.source == 0 && sc.root == tape.ROOT) else sc.base
+		rel := r.path[sc.root_path_len:] if len(r.path) >= sc.root_path_len else nil
+		sc.base, sc.root, sc.resource, sc.root_path_len = resource, at, i, len(r.path)
+		if len(rel) > 0 && !through_ref(rel) { add_base(r, outer_owner, rel, resource) }
 	}
 }
 
-@(private)
-add_base :: proc(r: ^Reader, uri: string) {
-	steps, err := make([]tape.Step, len(r.path), r.d.allocator)
-	if err != nil { return }
-	for s, k in r.path {
+@(private = "file")
+clone_base_steps :: proc(r: ^Reader, src: []tape.Step) -> ([]tape.Step, runtime.Allocator_Error) {
+	if len(src) == 0 { return nil, nil }
+	steps, err := make([]tape.Step, len(src), r.d.allocator)
+	if err != nil { return nil, err }
+	for s, k in src {
 		if nm, is_name := s.(tape.Name); is_name {
 			steps[k] = tape.Name(keep(r, string(nm)))
 		} else {
 			steps[k] = s
 		}
 	}
-	if _, aerr := append(&r.d.bases, rules.Base{steps = steps, uri = keep(r, uri)}); aerr != nil { delete(steps, r.d.allocator) }
+	return steps, nil
+}
+
+@(private = "file")
+steps_equal :: proc "contextless" (a, b: []tape.Step) -> bool {
+	if len(a) != len(b) { return false }
+	for s, i in a { if s != b[i] { return false } }
+	return true
+}
+
+@(private)
+add_base :: proc(r: ^Reader, owner: string, path_steps: []tape.Step, uri: string, target_steps: []tape.Step = nil) {
+	if len(path_steps) == 0 || uri == "" { return }
+	for existing in r.d.bases {
+		if existing.owner == owner && steps_equal(existing.steps, path_steps) { return }
+	}
+	steps, err := clone_base_steps(r, path_steps)
+	if err != nil { return }
+	target, terr := clone_base_steps(r, target_steps)
+	if terr != nil {
+		delete(steps, r.d.allocator)
+		return
+	}
+	owner_s := keep(r, owner) if owner != "" else ""
+	if _, aerr := append(&r.d.bases, rules.Base{steps = steps, uri = keep(r, uri), owner = owner_s, target = target}); aerr != nil {
+		delete(steps, r.d.allocator)
+		delete(target, r.d.allocator)
+	}
 }
 
 @(private)
@@ -595,7 +644,13 @@ named :: proc(r: ^Reader, i: rules.Node_Index, name: string) {
 register_anchor :: proc(r: ^Reader, sc: Scope, site: Site, base, name, keyword: string, late: bool, i: rules.Node_Index) {
 	key := strings.concatenate({base, "#", name}, r.scratch)
 	if key in r.anchors { fail(r, site, keyword, "repeats an anchor of its resource"); return }
-	r.anchors[key] = {site, late}
+	end := len(r.path)
+	if end > sc.root_path_len {
+		if nm, ok := r.path[end - 1].(tape.Name); ok && string(nm) == keyword { end -= 1 }
+	}
+	rel := r.path[sc.root_path_len:end] if end >= sc.root_path_len else nil
+	target := slice.clone(rel, r.scratch) if len(rel) > 0 else nil
+	r.anchors[key] = {site = site, late = late, base = base, target = target}
 	named(r, i, name)
 	if late { append(&r.d.anchors, rules.Anchor{name = keep(r, name), resource = sc.resource, node = i}) }
 }
@@ -620,7 +675,7 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 	case .Schema, .Id, .Id_Draft_4:
 	case .Ref, .Dynamic_Ref:
 		if text, ok := string_of(r, doc, v); ok {
-			pend(r, i, site, name, uri_resolve(sc.base, text, r.scratch), kw == .Dynamic_Ref)
+			pend(r, sc, i, site, name, uri_resolve(sc.base, text, r.scratch), kw == .Dynamic_Ref)
 		} else { fail(r, site, name, "must be a string") }
 	case .Recursive_Ref:
 		if text, ok := string_of(r, doc, v); !ok || text != "#" {
@@ -628,7 +683,7 @@ read_keyword :: proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.Node_Index) {
 		} else {
 			anchor, has_a := doc_member(doc, sc.root, "$recursiveAnchor", dups_in(r, doc))
 			recursive := has_a && doc.nodes[anchor].kind == .True
-			pend(r, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive)
+			pend(r, sc, i, site, name, strings.concatenate({sc.base, "#", RECURSIVE if recursive else ""}, r.scratch), recursive)
 		}
 	case .Anchor, .Dynamic_Anchor:
 		if text, ok := string_of(r, doc, v); ok && is_anchor(text, sc.draft) {
@@ -969,7 +1024,7 @@ fail_memory :: proc(r: ^Reader, site: Site, keyword: string) {
 	if r.err.kind == .Bad_Schema {
 		if keyword == "" && r.err.keyword != "" {
 			old := r.err
-			r.err = make_error(.No_Memory, old.keyword, "out of memory", old.at, old.path, r.err_alloc)
+			r.err = make_error(.No_Memory, old.keyword, "out of memory", old.at, old.path, r.err_alloc, old.file)
 			error_destroy(&old)
 			return
 		}
@@ -982,5 +1037,6 @@ fail_memory :: proc(r: ^Reader, site: Site, keyword: string) {
 fail_kind :: proc(r: ^Reader, kind: Error_Kind, site: Site, keyword, why: string) {
 	if r.err.kind != .None { return }
 	at := r.sources[site.source].nodes[site.at].lo if (int(site.source) < len(r.sources) && int(site.at) < len(r.sources[site.source].nodes)) else u64(0)
-	r.err = make_error(kind, keyword, why, at, r.path[:], r.err_alloc)
+	file := r.source_uris[site.source] if int(site.source) < len(r.source_uris) else ""
+	r.err = make_error(kind, keyword, why, at, r.path[:], r.err_alloc, file)
 }

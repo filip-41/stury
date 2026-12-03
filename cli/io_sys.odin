@@ -248,6 +248,25 @@ report_stdout_os_error :: proc(stderr_w: io.Writer, err: os.Error) -> int {
 	return EXIT_USAGE
 }
 
+@(private)
+detect_path_format :: proc(path: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
+	if e, ffr, found := engine.format_of_path(path); found {
+		return e.spec, ffr, true
+	}
+	base_path, _ := engine.strip_compression_suffix(path)
+	base := base_path
+	for i := len(base_path) - 1; i >= 0; i -= 1 {
+		if base_path[i] == '/' || base_path[i] == '\\' {
+			base = base_path[i + 1:]
+			break
+		}
+	}
+	if strings.equal_fold(base, "uv.lock") || strings.equal_fold(base, "Cargo.lock") {
+		return engine.spec_of_id(.Toml_1_1), .Single, true
+	}
+	return nil, .Single, false
+}
+
 // Resolves input `(spec, framing)` without sniffing invalid JSON as CSV/JSON5.
 detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Framing) {
 	sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
@@ -257,8 +276,8 @@ detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Fram
 	} else if o.seq {
 		fr = .Seq
 	} else if path != "-" && path != "" {
-		if e, ffr, ok := engine.format_of_path(path); ok {
-			sp, fr = e.spec, ffr
+		if dsp, ffr, ok := detect_path_format(path); ok {
+			sp, fr = dsp, ffr
 		}
 	}
 	if o.merge_keys && sp == engine.spec_of_id(.Yaml) {
@@ -319,6 +338,9 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 	} else if bo, is_bo := err.(tape.Bad_Option); is_bo {
 		msg = fmt.bprintf(err_buf[:], "invalid option: %s", bo.option)
 		return
+	} else if _, is_oom := err.(runtime.Allocator_Error); is_oom {
+		msg = "Out of memory"
+		return
 	} else {
 		msg = "parse error"
 		return
@@ -336,7 +358,7 @@ exceeded_sentence :: proc "contextless" (kind: tape.Budget_Kind) -> string {
 	#partial switch kind {
 	case .Depth:     return "Value nests deeper than limit"
 	case .Nodes:     return "Too many nodes"
-	case .Memory:    return "Exceeds memory limit"
+	case .Memory:    return "Exceeds the memory limit"
 	case .Steps:     return "Exceeds step limit"
 	case .Expansion: return "Exceeds the expansion limit"
 	}

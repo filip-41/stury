@@ -420,3 +420,78 @@ compare_changes_in_arms_deep_members_contains_and_enums :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+compare_labels_dependent_required_contains_and_exclusive_bounds :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Adding `dependentRequired` to an unshaped object reports `dependentRequired`, not `properties: none -> "shaped"`.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "object"}`, `{"type": "object", "dependentRequired": {"a": ["b"]}}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
+		if len(cmp.changes) == 1 {
+			testing.expect_value(t, cmp.changes[0].keyword, "dependentRequired")
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Narrows)
+		}
+	}
+
+	// Adding `contains` to an unshaped array reports `contains`, not `items: none -> "shaped"`.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "array"}`, `{"type": "array", "contains": {"type": "integer"}}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
+		if len(cmp.changes) == 1 {
+			testing.expect_value(t, cmp.changes[0].keyword, "contains")
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Narrows)
+		}
+	}
+
+	// Switching `minimum: 1` to `exclusiveMinimum: 0` labels each bound with its actual keyword.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "integer", "minimum": 1}`, `{"type": "integer", "exclusiveMinimum": 0}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 2)
+		if len(cmp.changes) == 2 {
+			testing.expect_value(t, cmp.changes[0].keyword, "minimum")
+			testing.expect(t, cmp.changes[0].old != nil && cmp.changes[0].new == nil)
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Widens)
+			testing.expect_value(t, cmp.changes[1].keyword, "exclusiveMinimum")
+			testing.expect(t, cmp.changes[1].old == nil && cmp.changes[1].new != nil)
+			testing.expect_value(t, cmp.changes[1].effect, schema.Effect.Narrows)
+		}
+	}
+
+	// Changing `exclusiveMinimum: 0` to `exclusiveMinimum: 5` reports `exclusiveMinimum`, not `minimum`.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "number", "exclusiveMinimum": 0}`, `{"type": "number", "exclusiveMinimum": 5}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
+		if len(cmp.changes) == 1 {
+			testing.expect_value(t, cmp.changes[0].keyword, "exclusiveMinimum")
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Narrows)
+		}
+	}
+
+	// Adding `exclusiveMaximum: 10` reports `exclusiveMaximum`, not `maximum`.
+	{
+		c1, c2, cmp := changes_between(t, `{"type": "number"}`, `{"type": "number", "exclusiveMaximum": 10}`)
+		defer schema.destroy(c1)
+		defer schema.destroy(c2)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect_value(t, len(cmp.changes), 1)
+		if len(cmp.changes) == 1 {
+			testing.expect_value(t, cmp.changes[0].keyword, "exclusiveMaximum")
+			testing.expect_value(t, cmp.changes[0].effect, schema.Effect.Narrows)
+		}
+	}
+}

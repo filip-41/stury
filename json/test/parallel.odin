@@ -316,7 +316,9 @@ parts_join_with_no_second_build :: proc(t: ^testing.T) {
 			if ok, _ := testkit.threads_agree(t, json.reads(text.spec), json.as(text.spec), text.src, {dups = text.dups}, &r, fmt.tprintf("text %d", i)); !ok {
 				return
 			}
-			testing.expectf(t, starts >= 3, "text %d on %d threads: %d tasks", i, threads, starts)
+			if len(text.src) >= tape.PARALLEL_FROM {
+				testing.expectf(t, starts >= 3, "text %d on %d threads: %d tasks", i, threads, starts)
+			}
 		}
 	}
 	free_all(context.temp_allocator)
@@ -970,10 +972,10 @@ parallel_records_review_regressions :: proc(t: ^testing.T) {
 		fa := Fail_On_Slice{backing = mem.tracking_allocator(&track)}
 		f_alloc := runtime.Allocator{fail_proc, &fa}
 
-		// Wide records whose kept subtrees exceed the initial pre-carved slab estimate, forcing overflow adoption into `r.block.outgrown`.
+		// Wide records (> PARALLEL_RECORDS_FROM) whose kept subtrees exceed the initial pre-carved slab estimate, forcing overflow adoption into `r.block.outgrown`.
 		wb := strings.builder_make()
 		defer strings.builder_destroy(&wb)
-		for i in 0 ..< 600 {
+		for i in 0 ..< 1500 {
 			fmt.sbprintf(&wb, `{{"id":%d,"vals":[`, i)
 			for j in 0 ..< 32 {
 				if j > 0 {

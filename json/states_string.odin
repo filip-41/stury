@@ -1,6 +1,7 @@
 package json
 
 import "base:intrinsics"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -11,15 +12,20 @@ import "stury:lib/core/tape"
 // text holds them: that is the only way it is entered, a probe that is short of the text's end returns at once without
 // judging a byte.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_string(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_string :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, escape, ok, escaped := string_lean(p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '"')
+	q, escape, ok, escaped := string_lean(T, p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '"')
 	if !ok {
 		if escaped {
 			w.resume = escape
-			return #must_tail st_string_escaped(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+			return #must_tail go_string_escaped(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
-		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
@@ -29,31 +35,36 @@ st_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: 
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a value string whose first escape is at `w.resume`.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_string_escaped(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
 	ok, utf8_tail: bool
 	when S == .Json5 {
 		if w.refused < BLOCK_RETIRE {
-			q, ok, utf8_tail = string_escaped_scan(w.resume, end, '"', true)
+			q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
 		}
 	} else {
-		q, ok, utf8_tail = string_escaped_scan(w.resume, end, '"', true)
+		q, ok, utf8_tail = string_escaped_scan(T, w.resume, end, '"', true)
 	}
 	if !ok {
 		when !NO_SIMD {
 			if utf8_tail {
-				return #must_tail st_string_escaped_utf8(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+				return #must_tail go_string_escaped_utf8(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 			}
 		}
-		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
@@ -63,20 +74,25 @@ st_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u6
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a value string whose first 64-byte escaped block from `w.resume` had valid escapes and a closing quote
 // but failed `ctl` on non-ASCII bytes. Kept as a separate tail-called state so `st_string_escaped` stays 0-frame.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string_escaped_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string_escaped_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_string_escaped_utf8(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_string_escaped_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	when !NO_SIMD {
-		q, ok := string_escaped_utf8(w.resume)
+		q, ok := string_escaped_utf8(T, w.resume)
 		if !ok {
-			return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+			return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
 		if too_wide(p, q) {
 			return fault(w, hs, p, .Too_Wide)
@@ -86,36 +102,41 @@ st_string_escaped_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, 
 			return stopped(w, hs, q)
 		}
 		if grows(C, a) {
-			return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+			return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
-		return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	} else {
-		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 }
 
 // The state at a value string whose first byte past printable ASCII is no backslash, within 32 bytes.
 // Caller guarantees `ptr_sub(end, p) > 32` so `string_utf8` may load 32 bytes unchecked from `p[1:]`.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_string_utf8(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_string_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, ok := string_utf8(p)
+	q, ok := string_utf8(T, p)
 	if !ok {
-		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	a := emit_string(w, on, &hs, .Value, p, q, 0)
 	if a == .Stop {
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a value string past ASCII, or one the faster readers refused.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, spelling, kind := string_long(w, p, end)
 	if kind != .None {
@@ -129,23 +150,28 @@ st_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, 
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a key `string_probe` refused, longer than `PROBE_MAX` or past printable ASCII. It reads on past the
 // `PROBE_MAX` bytes the probe judged, as `st_string` does for `string_short`'s.
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_key_string(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_key_string :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, escape, ok, escaped := string_lean(p[PROBE_MAX:] if intrinsics.ptr_sub(end, p) > PROBE_MAX else p, end, '"')
+	q, escape, ok, escaped := string_lean(T, p[PROBE_MAX:] if intrinsics.ptr_sub(end, p) > PROBE_MAX else p, end, '"')
 	if !ok {
 		if escaped {
 			w.resume = escape
-			return #must_tail st_key_string_escaped(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+			return #must_tail go_key_string_escaped(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
-		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
@@ -155,29 +181,34 @@ st_key_string :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }
 
 // The state at a key whose first escape is at `w.resume`.
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_key_string_escaped(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_key_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, at, credit, ok := key_escaped_head(w.resume, end)
 	spelling := tape.SPELLING_DECODE
 	if !ok {
-		q, ok = string_escaped(at, end, '"')
+		q, ok = string_escaped(T, at, end, '"')
 	} else {
 		spelling = tape.credit_spelling(credit) if .Credits in C else tape.SPELLING_DECODE
 	}
 	if !ok {
-		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
@@ -187,14 +218,14 @@ st_key_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }
 
 // The state at a key whose first byte past printable ASCII is no backslash, within `PROBE_MAX` bytes.
@@ -202,30 +233,35 @@ st_key_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d
 // load 32 bytes unchecked from `p[1:]`.
 #assert(PROBE_MAX >= 32)
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_string_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_string_utf8 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	return #must_tail do_key_string_utf8(p, end, d, ind, w, s0, s1, s2, m, on, T)
+}
+
+@(private)
+do_key_string_utf8 :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, ok := string_utf8(p)
+	q, ok := string_utf8(T, p)
 	if !ok {
-		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	a := emit_string(w, on, &hs, .Key, p, q, 0)
 	if a == .Stop {
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }
 
 // The state at a key past ASCII, or one the faster readers refused.
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, spelling, kind := string_long(w, p, end)
 	if kind != .None {
@@ -239,12 +275,12 @@ st_key_string_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }

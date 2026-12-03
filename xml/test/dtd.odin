@@ -61,7 +61,8 @@ ill_formed_declarations_are_refused_at_their_byte :: proc(t: ^testing.T) {
 			{"<!DOCTYPE a [<!NOTATION n SYSTEM 'n'><!ENTITY u SYSTEM 'u' NDATA n>]><a>&u;</a>", "unparsed_entity@72"},
 			{"<!DOCTYPE a [<!ENTITY x SYSTEM 'x.xml'>]><a b='&x;'/>", "external_entity@47"},
 			{"<!DOCTYPE a [<!ENTITY e '<'>]><a b='&e;'/>", "attribute_lt@36"},
-			{"<!DOCTYPE a [<!ENTITY e '&#60;b/>'>]><a>&e;</a>", "entity_respelled@40"},
+			{"<!DOCTYPE a [<!ENTITY e '&#60;'>]><a b='&e;'/>", "attribute_lt@40"},
+			{"<!DOCTYPE a [<!ENTITY e '&#60;b>'>]><a>&e;</b></a>", "entity_boundary@39"},
 		}) {
 		testing.expect_value(t, refusal(c.text), c.fault)
 	}
@@ -469,5 +470,47 @@ attlist_entity_bomb_is_refused_in_linear_time :: proc(t: ^testing.T) {
 		elapsed := time.tick_since(start)
 		testing.expect_value(t, testkit.code_of(err), "exceeded Expansion")
 		testing.expectf(t, elapsed < 10 * time.Millisecond, "ATTLIST bomb (%dx%d, %q) took %v", c.fanout, c.levels, c.base, elapsed)
+	}
+}
+
+@(test)
+respelled_markup_entities_expand_per_xml_spec :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// XML 1.0 §4.4.5: character references like `&#60;` expand when parsing the entity declaration literal,
+	// producing literal `<` in the replacement text (valid markup when referenced in content).
+	{
+		doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e '&#60;b/>'>]><a>&e;</a>")
+		if ok {
+			_, found := testkit.member_at(&doc, {"a", "b"})
+			testing.expect(t, found)
+		}
+	}
+	{
+		doc, ok := built(t, `<!DOCTYPE a [<!ENTITY e '&#60;b k="v">hi&#60;/b>'>]><a>&e;<d>2</d></a>`)
+		if ok {
+			s, _ := testkit.text_at(&doc, "a", "b")
+			testing.expect_value(t, s, "hi")
+			b, bfound := testkit.member_at(&doc, {"a", "b"})
+			testing.expect(t, bfound)
+			v, has := testkit.attribute_value(&doc, b, "k")
+			testing.expect_value(t, has, true)
+			testing.expect_value(t, v, "v")
+			sd, _ := testkit.text_at(&doc, "a", "d")
+			testing.expect_value(t, sd, "2")
+		}
+	}
+	{
+		// Nested respelled entities and comment-only respelled entity.
+		doc, ok := built(t, `<!DOCTYPE a [<!ENTITY f '&#60;c>2&#60;/c>'><!ENTITY e '&#60;b>&f;&#60;/b>'>]><a>&e;</a>`)
+		if ok {
+			s, _ := testkit.text_at(&doc, "a", "b", "c")
+			testing.expect_value(t, s, "2")
+		}
+		doc2, ok2 := built(t, `<!DOCTYPE a [<!ENTITY e '&#60;!-- note -->hello'>]><a>&e;</a>`)
+		if ok2 {
+			s, _ := testkit.text_at(&doc2, "a")
+			testing.expect_value(t, s, "hello")
+		}
 	}
 }

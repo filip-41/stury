@@ -254,6 +254,13 @@ is_markup_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 // Kept inline so walk states avoid register spills. Requires `FEATURES[Tier(0)]` (or x86-64-v2 floor) on amd64.
 @(require_results)
 skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
+	return skip_ws_tier(Tier(0), p, end)
+}
+
+// Advances `p` past ASCII whitespace up to `end` using tier `T`'s register width.
+// Requires `FEATURES[T]` on amd64.
+@(require_results)
+skip_ws_tier :: #force_inline proc "contextless" ($T: Tier, p, end: [^]u8) -> [^]u8 {
 	q := p
 	when NO_SIMD {
 		for q < end && is_ws(q[0]) {
@@ -268,7 +275,7 @@ skip_ws :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 {
 			q = q[1:]
 		}
 		for intrinsics.ptr_sub(end, q) >= 64 {
-			other := ws_other(load(q))
+			other := ws_other(T, load(q))
 			if !all_zero(transmute(W)other) {
 				when IS_WASM {
 					// Per-register so Wasm folds i8x16.ne into i8x16.bitmask.
@@ -299,14 +306,17 @@ when !NO_SIMD {
 
 	// Returns 0 in ASCII whitespace lanes, as each whitespace byte has a unique low nibble.
 	@(private = "file")
-	ws_other :: #force_inline proc "contextless" (b: Block) -> Block {
-		r: Block
-		#unroll for i in 0 ..< 4 {
-			// On amd64 `pshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
-			index := b[i] if ODIN_ARCH == .amd64 else simd.bit_and(b[i], V(0x0f))
-			r[i] = simd.bit_xor(lookup(Tier(0), WS_BY_LOW, index), b[i])
+	ws_other :: #force_inline proc "contextless" ($T: Tier, b: Block) -> Block {
+		N :: VECTOR_BYTES[T]
+		U :: #simd[N]u8
+		w := transmute([64 / N]U)b
+		r: [64 / N]U
+		#unroll for i in 0 ..< 64 / N {
+			// On amd64 `pshufb`/`vpshufb` ignores bits 4..6 and zeroes bytes >= 0x80 (none of which are whitespace).
+			index := w[i] if ODIN_ARCH == .amd64 else simd.bit_and(w[i], U(0x0f))
+			r[i] = simd.bit_xor(lookup(T, WS_BY_LOW, index), w[i])
 		}
-		return r
+		return transmute(Block)r
 	}
 }
 

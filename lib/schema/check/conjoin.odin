@@ -171,6 +171,13 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 	if len(parts) <= 1 { return rules.NONE }
 	merged := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = n.resource}
 	merged.kinds = rules.kinds_of(d, parts[:])
+	if merged.kinds == {} {
+		has_false := false
+		for pid in parts {
+			if d.nodes[pid].kinds == {} { has_false = true; break }
+		}
+		if !has_false { return refuse_conjoin(b, ck) }
+	}
 	obj_parts := make([dynamic]i32, tables)
 	arr_parts := make([dynamic]i32, tables)
 	for pid in parts {

@@ -642,7 +642,8 @@ collect_read_ons :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> (out: [d
 		if !n.has_edits || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT || tape.is_text_key(doc.nodes[n.base - 1]) { continue }
 		el := html_element_of(doc, n.base)
 		ename, ename_owned := key_name_temp(doc, n.base - 1, ebuf[:], allocator)
-		skip := (el.end_tag && ename != "body") || el.close >= u64(len(doc.src))
+		is_void := key_namespace(doc.nodes[n.base - 1]) == .Html && is_void_ci(ename)
+		skip := (el.end_tag && ename != "body") || el.empty || is_void || el.close >= u64(len(doc.src))
 		if ename_owned { delete(ename, allocator) }
 		if skip { continue }
 		if err := ensure_html_parents(ov); err != nil { destroy_read_ons(&out, allocator); return {}, err }

@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:unicode"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -73,7 +74,7 @@ SPELLING_JSON5 :: u16(1 << 11)
 // The state at a JSON5 number that JSON's grammar refused, or that starts with `+`, `.`, `I` or `N`. In JSON and JSONC,
 // a walk that tolerates `.Non_Finite` reads JSON5's non-finite numbers here.
 @(private, enable_target_feature = STATE_FEATURES)
-st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	when S == .Json5 {
 		q, spelling, kind := number5(p, end)
@@ -104,9 +105,9 @@ st_number5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind:
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The end and spelling of JSON5's `Infinity` or `NaN` at `p`, with an optional sign, in a JSON or JSONC text read with
@@ -266,40 +267,40 @@ escape5 :: #force_inline proc "contextless" (e, end: [^]u8, tol: tape.Tolerances
 
 // The state at a single-quoted JSON5 string value.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
-	q, stop, ok, _ := string_short(p, end, '\'')
+	q, stop, ok, _ := string_short(STATE_TIER, p, end, '\'')
 	if !ok {
 		w.resume = stop
-		return #must_tail st_string5_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_string5_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	a := emit_string(w, on, &hs, .Value, p, q, tape.SPELLING_ASCII)
 	if a == .Stop {
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a single-quoted JSON5 string that `string_short` refused, at the first byte it stopped at, `w.resume`,
 // nil for none within 32 bytes.
 @(private, enable_target_feature = STATE_FEATURES)
-st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q: [^]u8
 	ok: bool
 	stop := w.resume
 	if stop == nil {
-		q, stop, ok, _ = string_lean(p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '\'')
+		q, stop, ok, _ = string_lean(STATE_TIER, p[32:] if intrinsics.ptr_sub(end, p) > 32 else p, end, '\'')
 	}
 	spelling := tape.SPELLING_ASCII
 	// The block readers take only JSON's escapes, so a first escape of JSON5's alone goes to `string_exact`.
 	escaped := stop != nil && stop[0] == '\\'
 	json_escape := !escaped || intrinsics.ptr_sub(end, stop) > 1 && (spell.ESCAPED[stop[1]] != 0 || stop[1] == 'u')
 	if !ok && escaped && json_escape {
-		q, ok = string_escaped(stop, end, '\'')
+		q, ok = string_escaped(STATE_TIER, stop, end, '\'')
 		spelling = tape.SPELLING_DECODE
 	}
 	if !ok && json_escape {
@@ -319,20 +320,20 @@ st_string5_long :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64,
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_value(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a JSON5 key that opens with no `"`. Reads a plain ASCII identifier through the colon to the value, and
 // passes any other key to `st_spec_key`. No gap is learned around an unquoted key, so a walk with gaps counts its
 // member as a miss.
 @(private, enable_target_feature = STATE_FEATURES)
-st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q := ident_ascii(p, end)
 	if q == nil {
-		return #must_tail st_spec_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_spec_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
@@ -342,33 +343,33 @@ st_key_ident :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, in
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if gaps_on(m) {
 		if gap_miss(w, p) {
 			when .Skips in C {
 				if a == .Skip {
 					stop_gaps(w, q, d)
-					return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on)
+					return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, GAP_OFF, on, T)
 				}
 			}
-			return #must_tail st_stop_gaps(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+			return #must_tail st_stop_gaps(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 		}
 	}
 	if r := colon_fast(q, end); r != nil {
 		when .Skips in C {
 			if a == .Skip {
-				return #must_tail st_skip_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+				return #must_tail go_skip_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 			}
 		}
-		return #must_tail st_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+		return #must_tail go_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }
 
 // One past the unquoted key at `p` when it is plain ASCII, a letter, `$` or `_` and then those or digits, and an ASCII
@@ -391,7 +392,7 @@ ident_ascii :: #force_inline proc "contextless" (p, end: [^]u8) -> [^]u8 #no_bou
 // The state at a JSON5 key that JSON refused, a single-quoted string or an ECMAScript 5.1 IdentifierName, which reads on
 // through the colon to the value. A byte that starts no key faults `Bad_Char`.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	quoted := p[0] == '\''
 	q: [^]u8
@@ -429,22 +430,22 @@ st_key5 :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: In
 		return stopped(w, hs, q)
 	}
 	if grows(C, a) {
-		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail st_grow_key(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
 	if r := colon_fast(q, end); r != nil {
 		when .Skips in C {
 			if a == .Skip {
-				return #must_tail st_skip_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+				return #must_tail go_skip_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 			}
 		}
-		return #must_tail st_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+		return #must_tail go_value(r, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 	}
 	when .Skips in C {
 		if a == .Skip {
-			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+			return #must_tail st_skip_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 		}
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, gap_next(m), on, T)
 }
 
 // The character of an identifier at `q` that is no ASCII identifier byte, a `\u` escape or a UTF-8 character, which

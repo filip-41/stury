@@ -148,13 +148,39 @@ ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, os
 	dopts := o.dsv_out
 	if force_no_header || w.pipe_tab_headed { dopts.no_header = true }
 	hdr: []string = w.pipe_tab_header[:] if (w.pipe_tab_headed && len(w.pipe_tab_header) > 0) else nil
-	tw := new(engine.Dsv_Writer, alloc)
-	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, header = hdr, format = dopts}, out_stream_writer(osink), alloc) != nil {
-		free(tw, alloc)
+	stage, serr := new([dynamic]u8, alloc)
+	if serr != nil || stage == nil { return false }
+	stage.allocator = alloc
+	tw, terr := new(engine.Dsv_Writer, alloc)
+	if terr != nil || tw == nil {
+		free(stage, alloc)
 		return false
 	}
-	w.tw, w.tw_alloc = tw, alloc
+	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header, header = hdr, format = dopts}, dyn_bytes_writer(stage), alloc) != nil {
+		free(tw, alloc)
+		delete(stage^)
+		free(stage, alloc)
+		return false
+	}
+	w.tw, w.tw_alloc, w.tw_stage = tw, alloc, stage
 	return true
+}
+
+@(private)
+drop_tab_writer :: proc(w: ^Query_Worker, fallback_alloc: runtime.Allocator) {
+	if w == nil { return }
+	ta := w.tw_alloc if w.tw_alloc.procedure != nil else fallback_alloc
+	if w.tw != nil {
+		engine.dsv_writer_drop(w.tw)
+		free(w.tw, ta)
+		w.tw = nil
+	}
+	if w.tw_stage != nil {
+		delete(w.tw_stage^)
+		free(w.tw_stage, ta)
+		w.tw_stage = nil
+	}
+	w.tw_alloc = {}
 }
 
 @(private)
@@ -183,20 +209,34 @@ report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stder
 }
 
 @(private)
-finish_tab_writer :: proc(tw: ^engine.Dsv_Writer, tw_alloc: runtime.Allocator, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	if tw == nil { return EXIT_OK }
-	ta := tw_alloc if tw_alloc.procedure != nil else alloc
+finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	if w == nil || w.tw == nil { return EXIT_OK }
+	ta := w.tw_alloc if w.tw_alloc.procedure != nil else alloc
+	tw := w.tw
+	stage := w.tw_stage
+	w.tw, w.tw_alloc, w.tw_stage = nil, {}, nil
 	_, err := engine.dsv_writer_end(tw)
 	free(tw, ta)
-	return report_writer_end_err(err, osink, stderr_w, alloc)
+	defer if stage != nil {
+		delete(stage^)
+		free(stage, ta)
+	}
+	if err != nil {
+		return report_writer_end_err(err, osink, stderr_w, alloc)
+	}
+	if stage != nil && len(stage^) > 0 {
+		if !out_stream_bytes(osink, stage[:]) {
+			return report_out_stream_error(osink, stderr_w)
+		}
+	}
+	return EXIT_OK
 }
 
 @(private)
 finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, flush_render := true) -> int {
 	code := EXIT_OK
 	if w.tw != nil {
-		code = finish_tab_writer(w.tw, w.tw_alloc, osink, stderr_w, alloc)
-		w.tw, w.tw_alloc = nil, {}
+		code = finish_tab_writer(w, osink, stderr_w, alloc)
 	}
 	if w.rtw != nil {
 		ra := w.rtw.allocator if w.rtw.allocator.procedure != nil else alloc
@@ -259,7 +299,7 @@ make_exec_opts :: proc(
 			need_record_index    = false,
 			file_index           = fidx,
 			file_path            = disp,
-			allocator            = sh.locked_alloc,
+			allocator            = sh.budget_alloc,
 		}
 	}
 	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
@@ -302,7 +342,7 @@ make_exec_opts :: proc(
 		need_record_index     = need_idx,
 		file_index            = fidx,
 		file_path             = disp,
-		allocator             = sh.locked_alloc,
+		allocator             = sh.budget_alloc,
 	}
 }
 
@@ -476,6 +516,7 @@ exec_query_on_bytes :: proc(
 	alloc: runtime.Allocator,
 ) -> (res: engine.Exec_Result, pin_code: int) {
 	ro := read_opts_of(o, sp, runner)
+	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	worker.file_name = disp
 	worker.cur_src = b
 	worker.cur_src_last_nl = bytes.last_index_byte(b, '\n') if sh.need_record_index else -1
@@ -524,8 +565,7 @@ exec_query_on_bytes :: proc(
 	direct_tab_ok := can_direct_tabular_route(o, cfg, plan, sp, total_files) && (worker.tw == nil || !engine.dsv_writer_headed(worker.tw))
 	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && direct_tab_ok)
 	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !engine.dsv_writer_headed(worker.tw) {
-		_ = finish_tab_writer(worker.tw, worker.tw_alloc, osink, stderr_w, alloc)
-		worker.tw, worker.tw_alloc = nil, {}
+		_ = finish_tab_writer(worker, osink, stderr_w, alloc)
 	}
 	if !use_direct && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return {err = .Write_Error}, EXIT_OK
@@ -745,6 +785,7 @@ try_run_files_parallel :: proc(
 		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
 	}
 	ro := read_opts_of(o, finputs[0].spec, runner)
+	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	f_eopts := make_exec_opts(o, cfg, plan_ptr, sh, worker, emit, ro, runner, nil, nil, false, 0, "")
 	res := engine.execute_files(plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc}, f_eopts)
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }

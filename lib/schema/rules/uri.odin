@@ -38,7 +38,7 @@ URI_BYTE := [256]u8 {
 	'&'         = UB_BASE | UB_TPL_LIT | UB_OP,
 	'+'         = UB_BASE | UB_TPL_LIT | UB_OP,
 	';'         = UB_BASE | UB_TPL_LIT | UB_OP,
-	'\''        = UB_BASE,
+	'\''        = UB_BASE | UB_TPL_LIT,
 	':'         = UB_COLON | UB_TPL_LIT,
 	'@'         = UB_AT | UB_TPL_LIT,
 	'/'         = UB_SLASH | UB_TPL_LIT | UB_OP,
@@ -154,7 +154,7 @@ uri_valid :: proc(s: string, iri, relative: bool) -> bool {
 		uri_part_valid(u.fragment, UB_COLON | UB_AT | UB_SLASH | UB_QUEST, iri, false, true)
 }
 
-// RFC 6570 §2.1 URI Template validator; ASCII literals exclude controls, SP, DEL, and `"'<>\\^`|}`.
+// RFC 6570 §2.1 URI Template validator; ASCII literals exclude controls, SP, DEL, and `"<>\\^`|}`.
 @(private, require_results)
 template_valid :: proc "contextless" (s: string) -> bool {
 	for i := 0; i < len(s); {

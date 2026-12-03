@@ -165,7 +165,7 @@ apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 		validate_raw_value(raw_text, cx.spec, cx.yaml_opts, cx.a) or_return
 	} else {
 		buf := make([dynamic]u8, 0, 64, cx.a) or_return
-		spell_overlay_value(cx, h, n, style, &buf) or_return
+		spell_overlay_value(cx, h, n, style, &buf, skip_root_tags = true) or_return
 		raw_text = buf[:]
 	}
 
@@ -209,14 +209,27 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	b := make([dynamic]u8, 0, len(t) + 16, cx.a) or_return
 	need_prefix_space := .After_Props in cx.flags[v] && sh.form != .Block
 	if p != NIL && (.Flow in cx.flags[p]) {
-		if need_prefix_space { append(&b, ' ') or_return }
+		need_colon := false
+		if cx.doc.nodes[p].kind == .Object && cx.doc.nodes[v].role == .Value && v > 0 {
+			colon := colon_after(src, cx.hi[v - 1])
+			if colon >= u64(len(src)) || src[colon] != ':' || colon >= lo {
+				need_colon = true
+			} else if !need_prefix_space && lo == hi && lo > 0 && src[lo - 1] == ':' {
+				need_prefix_space = true
+			}
+		}
+		if need_colon {
+			append(&b, ": ") or_return
+		} else if need_prefix_space {
+			append(&b, ' ') or_return
+		}
 		if pair, pok := pair_text(cx, v, t) or_return; pok {
 			append(&b, ..pair) or_return
 		} else {
 			ft := flow_text(cx, v, t, sh) or_return
 			append(&b, ..ft) or_return
 		}
-		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), subtree_only && !need_prefix_space)
+		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), subtree_only && !need_prefix_space && !need_colon)
 	}
 	if sh.form == .Block && (.Bracket in cx.flags[v]) && !(v in cx.reflowed) {
 		ft := flow_text(cx, v, t, sh) or_return
@@ -232,6 +245,9 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	placed_col := false
 	switch {
 	case p == NIL:
+		if sh.form == .Literal && has_trailing_hash_comment(src, lo, hi) {
+			return place_literal_with_comment(cx, &b, v, lo, hi, t, 0)
+		}
 		col := 0
 		if sh.form == .Block && first {
 			from = indent_end(src, lo)
@@ -248,6 +264,9 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 		if done { return nil }
 	case sh.form != .Block:
 		if lo > 0 && src[lo - 1] == '-' { append(&b, ' ') or_return; need_prefix_space = true }
+		if sh.form == .Literal && has_trailing_hash_comment(src, lo, hi) {
+			return place_literal_with_comment(cx, &b, v, lo, hi, t, column_of(src, cx.lo[p]))
+		}
 		put_lines(cx, &b, t, column_of(src, cx.lo[p])) or_return
 	case first:
 		from = indent_end(src, lo)
@@ -269,6 +288,36 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 	eol_added := hi > lo && src[hi - 1] == '\n'
 	if eol_added { append(&b, cx.eol) or_return }
 	return add_splice(cx, from, hi, b[:], tape.Node_Index(v), subtree_only && from == lo && !need_prefix_space && !placed_col && !eol_added)
+}
+
+@(private)
+has_trailing_hash_comment :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
+	return (hi == lo || src[hi - 1] != '\n') &&
+		hi < u64(len(src)) &&
+		rest_is_blank(src, hi) &&
+		bytes.index_byte(src[hi:content_end(src, hi)], '#') >= 0
+}
+
+@(private)
+place_literal_with_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, lo, hi: u64, t: []u8, col: int) -> Edit_Error {
+	src := cx.src
+	nl_in := bytes.index_byte(t, '\n')
+	if nl_in < 0 {
+		put_lines(cx, b, t, col) or_return
+		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), false)
+	}
+	hdr := trim_break(t[:nl_in + 1])
+	body := t[nl_in + 1:]
+	append(b, ..hdr) or_return
+	add_splice(cx, lo, hi, b[:], tape.Node_Index(v), false) or_return
+	nl := edit.next_line(src, hi)
+	lines := make([dynamic]u8, 0, len(body) + col + 4, cx.a) or_return
+	eof_no_nl := nl == u64(len(src)) && (nl == 0 || src[nl - 1] != '\n')
+	if eof_no_nl { append(&lines, cx.eol) or_return }
+	if len(body) > 0 && body[0] != '\n' && body[0] != '\r' { put_spaces_to(&lines, col) or_return }
+	put_lines(cx, &lines, body, col) or_return
+	if !eof_no_nl { append(&lines, cx.eol) or_return }
+	return add_splice(cx, nl, nl, lines[:], tape.Node_Index(v), false, end_insert = true)
 }
 
 @(private)
@@ -310,7 +359,7 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 			put_spaces_to(&lines, bcol) or_return
 			put_lines(cx, &lines, body, bcol) or_return
 			if nl < u64(len(src)) || src[nl - 1] == '\n' { append(&lines, cx.eol) or_return }
-			add_splice(cx, nl, nl, lines[:], tape.Node_Index(v), false) or_return
+			add_splice(cx, nl, nl, lines[:], tape.Node_Index(v), false, end_insert = true) or_return
 			return hi, true, true, nil
 		}
 		append_eol_indent(cx, b, bcol) or_return
@@ -320,6 +369,10 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 	if !is_block(cx, v) {
 		added_sp := lo == colon + 1
 		if added_sp { append(b, ' ') or_return }
+		if sh.form == .Literal && has_trailing_hash_comment(src, lo, hi) {
+			place_literal_with_comment(cx, b, v, lo, hi, t, kcol) or_return
+			return hi, true, true, nil
+		}
 		put_lines(cx, b, t, kcol) or_return
 		return lo, false, added_sp, nil
 	}

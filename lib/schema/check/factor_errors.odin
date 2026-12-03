@@ -76,7 +76,7 @@ append_kw_tail :: proc(h: ^Checker, dst: ^[dynamic]tape.Step, base, mid1, mid2: 
 	append_steps(h, dst, ..mid1)
 	append_steps(h, dst, ..mid2)
 	if len(extra_kw) > 0 { append_steps(h, dst, tape.Name(extra_kw)) }
-	if len(keyword) > 0 { append_steps(h, dst, tape.Name(keyword)) }
+	if len(keyword) > 0 && keyword != "false" { append_steps(h, dst, tape.Name(keyword)) }
 }
 
 @(private = "file")
@@ -155,7 +155,7 @@ emit_factored_errors :: proc(h: ^Checker, fo: ^Factored_Open, failed: u64, first
 	if !first_only && f.uneval_false {
 		_, active := eval_parts(f, failed, 0, true)
 		u_kw := "unevaluatedProperties" if is_obj else "unevaluatedItems"
-		emit_uneval_errors(h, fo, target, active, failed, outer_inst[:], outer_kw[:], {tape.Name(u_kw), tape.Name("type")})
+		emit_uneval_errors(h, fo, target, active, failed, outer_inst[:], outer_kw[:], {tape.Name(u_kw)})
 	}
 }
 
@@ -227,7 +227,8 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 		for kind in rules.judge_container(l, want) {
 			kw := keyword_of_kind(kind, l, is_obj)
 			exp := rules.operand_text(l, kind, is_obj, h.scratch)
-			emit_built_factored_err(h, fo, target, kind, fo.open_at, kw, exp, outer_inst, outer_kw, mid_site = pm.site, extra_step = tape.Name(kw))
+			step: Maybe(tape.Step) = nil if (kind == .Not_Allowed && kw == "false") else tape.Step(tape.Name(kw))
+			emit_built_factored_err(h, fo, target, kind, fo.open_at, kw, exp, outer_inst, outer_kw, mid_site = pm.site, extra_step = step)
 			if len(exp) > 0 { delete(exp, h.scratch) }
 			if first_only { break }
 		}
@@ -238,7 +239,7 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 			for cl in f.closings {
 				if cl.part == b {
 					_, active_cl := eval_parts(f, failed, cl.root_op, true)
-					emit_uneval_errors(h, fo, target, active_cl, failed, outer_inst, outer_kw, pm.site, append_type = true)
+					emit_uneval_errors(h, fo, target, active_cl, failed, outer_inst, outer_kw, pm.site)
 					break
 				}
 			}
@@ -328,7 +329,7 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 }
 
 @(private = "file")
-emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, active, failed: u64, outer_inst, outer_kw, u_site: []tape.Step, append_type := false) #no_bounds_check {
+emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, active, failed: u64, outer_inst, outer_kw, u_site: []tape.Step) #no_bounds_check {
 	f := fo.factor
 	kw_buf := make([dynamic]tape.Step, h.scratch)
 	inst_buf := make([dynamic]tape.Step, h.scratch)
@@ -338,7 +339,6 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 	}
 	append_steps(h, &kw_buf, ..outer_kw)
 	append_steps(h, &kw_buf, ..u_site)
-	if append_type { append_steps(h, &kw_buf, tape.Name("type")) }
 
 	if f.arr == nil {
 		if (active & f.eval_all) != 0 { return }
@@ -348,7 +348,7 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 			clear(&inst_buf)
 			append_steps(h, &inst_buf, ..outer_inst)
 			append_steps(h, &inst_buf, tape.Name(sp.name))
-			emit_built_factored_err(h, fo, target, .Wrong_Kind, sp.val_at, "type", "", inst_buf[:], kw_buf[:])
+			emit_built_factored_err(h, fo, target, .Not_Allowed, sp.val_at, "false", "", inst_buf[:], kw_buf[:])
 			if h.fatal != .None { return }
 		}
 		return
@@ -379,7 +379,7 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 		append_steps(h, &inst_buf, ..outer_inst)
 		append_steps(h, &inst_buf, tape.Index(i))
 		vat := st.elem_at[i] if (st != nil && i < len(st.elem_at)) else fo.open_at
-		emit_built_factored_err(h, fo, target, .Wrong_Kind, vat, "type", "", inst_buf[:], kw_buf[:])
+		emit_built_factored_err(h, fo, target, .Not_Allowed, vat, "false", "", inst_buf[:], kw_buf[:])
 		if h.fatal != .None { return }
 	}
 }

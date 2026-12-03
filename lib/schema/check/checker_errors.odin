@@ -206,7 +206,7 @@ record_error_to :: proc(h: ^Checker, target: ^Sink, kind: Error_Kind, at: u64, k
 	}
 	ok := append_current_instance_path(h, &inst_steps, owner) && append_current_keyword_path(h, &kw_steps, owner, alt_site, replace_top)
 	ok = ok && (len(extra_kw) == 0 || append_steps(h, &kw_steps, tape.Name(extra_kw)))
-	ok = ok && (len(keyword) == 0 || append_steps(h, &kw_steps, tape.Name(keyword)))
+	ok = ok && (len(keyword) == 0 || (kind == .Not_Allowed && keyword == "false") || append_steps(h, &kw_steps, tape.Name(keyword)))
 	if !ok {
 		h.fatal = .No_Memory
 		if target != nil { target.oom = true }

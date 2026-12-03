@@ -1377,7 +1377,9 @@ idna_context_bidi_and_uri_iri_template :: proc(t: ^testing.T) {
 	testing.expect(t, !rules.format_valid(.Uri_Template, "https://example.com/{var,}"))
 	testing.expect(t, !rules.format_valid(.Uri_Template, "https://example.com/{=reserved}"))
 	testing.expect(t, !rules.format_valid(.Uri_Template, "https://example.com/{a..b}"))
-	testing.expect(t, !rules.format_valid(.Uri_Template, "https://example.com/it's/{id}"))
+	testing.expect(t, rules.format_valid(.Uri_Template, "https://example.com/it's/{id}"))
+	testing.expect(t, rules.format_valid(.Uri_Template, "http://example.com/home/'"))
+	testing.expect(t, !rules.format_valid(.Uri_Template, "https://example.com/bad\"quote/{id}"))
 	testing.expect(t, !rules.format_valid(.Uri_Template, string(bad_iri[:])))
 
 	// uri_split: empty fragment/query flags vs absent

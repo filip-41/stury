@@ -83,9 +83,6 @@ entity_reference :: #force_no_inline proc "contextless" (d: ^Dtd, p, end: [^]u8,
 		if attr {
 			return n, .Bad_Char, .Attribute_Lt, 0
 		}
-		if .Respelled in refs {
-			return n, .Bad_Char, .Entity_Respelled, 0
-		}
 	} else if .Cdata_End in refs && !attr {
 		return n, .Bad_Char, .Cdata_End, 0
 	}
@@ -389,6 +386,12 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 		apply_run_flags(f, r, p, amp)
 		i := r.entity - 1
 		e := t.entities[i]
+		use_stored := .Stored in e.flags && .Respelled in e.flags
+		when H != hook.No_Hooks {
+			if use_stored && w.pause != nil {
+				return fault(w, hs, amp, .Bad_Char, .Entity_Respelled)
+			}
+		}
 		name_after, _ := name_end(amp[1:], end)
 		if t.depth == t.stack_cap {
 			cap := max(8, 2 * t.stack_cap)
@@ -398,10 +401,25 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 			}
 			t.stack, t.stack_cap = ([^]Entity_Frame)(grown), cap
 		}
-		t.stack[t.depth] = {name_after[1:], end, amp, d, f.tag, i}
+		t.stack[t.depth] = {name_after[1:], end, amp, d, f.tag, i, w.in_stored}
 		t.depth += 1
 		t.flags += {.In_Place}
-		lit := w.subset[e.lit_lo - t.subset_lo:] if w.subset != nil else w.base[e.lit_lo:]
+		lit: [^]u8
+		lit_n: u32
+		elem_text_lo: u64
+		if use_stored {
+			if !t.used_stored {
+				t.used_stored = true
+				t.stored_base = u64(len(t.src))
+			}
+			lit = raw_data(t.bytes)[e.text_lo:]
+			lit_n = e.text_n
+			elem_text_lo = t.stored_base + e.text_lo
+		} else {
+			lit = w.subset[e.lit_lo - t.subset_lo:] if w.subset != nil else w.base[e.lit_lo:]
+			lit_n = e.lit_n
+			elem_text_lo = e.lit_lo
+		}
 		if .Element in e.flags {
 			// The element's `Object` opens before its first child, whose start would deepen the walk, does.
 			if d >= w.depth {
@@ -412,29 +430,29 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 			if res, done := open_content(w, on, &hs, f, d, amp); done {
 				return res
 			}
-			f.text_lo = e.lit_lo
+			f.text_lo = elem_text_lo
 		} else {
 			f.flags += {.Decode, .Dtd}
 		}
+		w.in_stored = use_stored
 		when LAX {
 			if w.subset != nil {
-				w.in_subset = true
-				dtd_bind_hook_src(w, t, true)
+				w.in_subset = !use_stored
 			}
 		}
-		return #must_tail st_content(lit, lit[e.lit_n:], d, w, hs.a, hs.b, hs.c, on)
+		dtd_bind_hook_src(w, t)
+		return #must_tail st_content(lit, lit[lit_n:], d, w, hs.a, hs.b, hs.c, on)
 	}
 	if r.kind == .Truncated && r.q == end && t.depth > 0 {
 		fr := t.stack[t.depth - 1]
 		if d != fr.depth || f.tag != fr.tag {
+			w.in_stored = fr.in_stored
 			when LAX {
 				if w.subset != nil {
-					w.in_subset = t.depth > 1
-					if !w.in_subset {
-						dtd_bind_hook_src(w, t, false)
-					}
+					w.in_subset = t.depth > 1 && !w.in_stored
 				}
 			}
+			dtd_bind_hook_src(w, t)
 			return fault(w, hs, fr.at, .Bad_Char, .Entity_Boundary)
 		}
 		t.depth -= 1
@@ -445,14 +463,15 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 				return res
 			}
 		}
+		w.in_stored = fr.in_stored
 		when LAX {
 			if t.depth == 0 {
 				w.in_subset = false
-				if w.subset != nil {
-					dtd_bind_hook_src(w, t, false)
-				}
+			} else if w.subset != nil {
+				w.in_subset = !w.in_stored
 			}
 		}
+		dtd_bind_hook_src(w, t)
 		if has_elem {
 			f.text_lo = at(w, fr.resume)
 		}
@@ -461,12 +480,21 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 	return run_fault(w, hs, r)
 }
 
-// Points `Finder` / `Scanner` key/source slices at the copied DTD subset while walking a markup entity literal inside
-// `w.subset`, and restores them to `t.src` on exit.
+// Points `Finder` / `Scanner` key/source slices at the stored DTD bytes or copied DTD subset while walking a markup
+// entity replacement text, and restores them to `t.src` on exit.
 @(private)
-dtd_bind_hook_src :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), t: ^Dtd, in_subset: bool) {
+dtd_bind_hook_src :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), t: ^Dtd) {
 	when H == build.Finder || H == build.Scanner {
-		src := tape.piece_src(w.subset[:t.subset_hi - t.subset_lo], t.subset_lo) if in_subset else t.src
+		src := t.src
+		if w.in_stored {
+			src = tape.piece_src(t.bytes, t.stored_base)
+		} else {
+			when LAX {
+				if w.in_subset && w.subset != nil {
+					src = tape.piece_src(w.subset[:t.subset_hi - t.subset_lo], t.subset_lo)
+				}
+			}
+		}
 		when H == build.Finder {
 			w.hooks.src = src
 			w.hooks.key_text = src
@@ -483,19 +511,26 @@ dtd_end :: proc "contextless" (w: ^Walk($H, $LAX), r: u64) -> u64 {
 	t := w.dtd
 	r := r
 	if t.depth > 0 && tape.Fault_Kind(r & 0xff) == .Truncated {
+		fr := t.stack[t.depth - 1]
+		w.in_stored = fr.in_stored
 		when LAX {
 			if w.subset != nil {
-				w.in_subset = t.depth > 1
+				w.in_subset = t.depth > 1 && !w.in_stored
 			}
 		}
-		r = fault_at(at(w, t.stack[t.depth - 1].at), .Bad_Char, u8(Detail.Entity_Boundary))
+		r = fault_at(at(w, fr.at), .Bad_Char, u8(Detail.Entity_Boundary))
 	}
+	if t.depth > 0 && u8(r) != 0 && u8(r) != hook.WALK_STOPPED && (w.in_stored || (t.used_stored && (r >> 16) >= t.stored_base)) {
+		pos := u64(intrinsics.ptr_sub(t.stack[0].at, w.base))
+		r = fault_at(pos, tape.Fault_Kind(r & 0xff), u8((r >> 8) & 0xff))
+	}
+	w.in_stored = false
 	when LAX {
 		if w.in_subset {
 			w.in_subset = false
-			dtd_bind_hook_src(w, t, false)
 		}
 	}
+	dtd_bind_hook_src(w, t)
 	if (u8(r) == 0 || u8(r) == hook.WALK_STOPPED) && !dtd_give(t, w.base, w.hooks, w.ctx) {
 		r = fault_at(0, NO_MEMORY)
 	}
@@ -520,6 +555,19 @@ dtd_give :: proc "contextless" (d: ^Dtd, base: [^]u8, h: ^$H, ctx: ^runtime.Cont
 			doc := &h.doc
 		} else {
 			doc := &h.b.doc
+		}
+		if d.used_stored && .Owns_Src not_in doc.flags && .Held not_in doc.flags {
+			src_len := len(doc.src)
+			total := src_len + len(d.bytes)
+			context = ctx^ if ctx != nil else runtime.default_context()
+			owned, aerr := make([]u8, total, doc.allocator)
+			if aerr != nil {
+				return false
+			}
+			copy(owned[:src_len], doc.src)
+			copy(owned[src_len:], d.bytes)
+			doc.src = owned
+			doc.flags += {.Owns_Src}
 		}
 		if dtd_decodes(d) && doc.ext == nil {
 			doc.ext = dtd_keep(d, base, doc.allocator, ctx)

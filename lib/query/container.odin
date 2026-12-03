@@ -151,17 +151,18 @@ own_array :: proc(h: ^Heap, a: ^Value, more: int) -> Status {
 // Appends `x`, which moves into the array, to the built array `a^` the caller owns.
 @(require_results)
 append_owned :: proc(h: ^Heap, a: ^Value, x: Value) -> Status #no_bounds_check {
+	val := detach_sole_node_text(h, x)
 	b := (^Array_Block)(a.p)
 	if !(unique(a^) && b.len < b.cap) {
 		if s := own_array(h, a, 1); s != .Ok {
-			release(h, x)
+			release(h, val)
 			return s
 		}
 		b = (^Array_Block)(a.p)
 	}
-	([^]Value)(uintptr(b) + size_of(Array_Block))[b.len] = x
+	([^]Value)(uintptr(b) + size_of(Array_Block))[b.len] = val
 	b.len += 1
-	array_note_value(b, x)
+	array_note_value(b, val)
 	return .Ok
 }
 

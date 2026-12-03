@@ -677,3 +677,168 @@ reconcile_overlay_out_of_memory_sweep_gives_back_every_block :: proc(t: ^testing
 	testing.expect_value(t, sweep.bad, 0)
 	testing.expect_value(t, leaked, 0)
 }
+
+@(test)
+reconcile_array_preserves_provenance_on_delete_prepend_and_reorder :: proc(t: ^testing.T) {
+	util.deadline(t)
+	th: Test_Heap
+	heap_start(&th)
+	defer heap_done(t, &th)
+	h := &th.h
+
+	// Deleting index 0 of `["a", "b", "c"]` must issue `del_element(0)` and leave `"b"` and `"c"` untouched
+	// (preserving their comments instead of overwriting indices 0 and 1 and deleting index 2).
+	{
+		src :: "{\n  \"list\": [\n    /* first */ \"a\",\n    /* second */ \"b\",\n    /* third */ \"c\"\n  ]\n}\n"
+		doc, err := build_text(src, allocator = runtime.heap_allocator())
+		testing.expect_value(t, err, nil)
+		root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+		testing.expect_value(t, st, query.Status.Ok)
+		defer query.release(h, root)
+
+		list_val, ls := query.member(h, root, "list")
+		testing.expect_value(t, ls, query.Status.Ok)
+		defer query.release(h, list_val)
+		e1, _ := query.element(h, list_val, 1)
+		e2, _ := query.element(h, list_val, 2)
+		new_arr, _ := query.make_array(h, 2)
+		_ = query.append_owned(h, &new_arr, e1)
+		_ = query.append_owned(h, &new_arr, e2)
+		new_root, _ := query.make_object(h, 1)
+		k_list, _ := query.text_value(h, "list")
+		_ = query.object_put(h, &new_root, k_list, new_arr)
+		defer query.release(h, new_root)
+
+		testing.expect_value(t, query.reconcile_overlay(h, ov, new_root), edit.Error(nil))
+		testing.expect_value(t, as_json(h, root), `{"list":["b","c"]}`)
+
+		// Inspect overlay delta on `list`: only index 0 deleted, surviving base elements not replaced.
+		list_node, lp := tape.member(tape.Reader{doc = ov.base}, tape.ROOT, "list")
+		testing.expect_value(t, lp, tape.Presence.Found)
+		lh, has_lh := ov.by_base[list_node]
+		testing.expect(t, has_lh)
+		ln, lok := edit.get_node(ov, lh)
+		testing.expect(t, lok && ln.state == .Container_Delta && ln.delta != nil)
+		testing.expect_value(t, len(ln.delta.deleted_indices), 1)
+		testing.expect_value(t, ln.delta.deleted_indices[0], u32(0))
+		testing.expect_value(t, len(ln.delta.inserted_elems), 0)
+
+		// Verify comments stayed attached to `"b"` and `"c"`.
+		l_after, _ := query.member(h, root, "list")
+		defer query.release(h, l_after)
+		b_val, _ := query.element(h, l_after, 0)
+		defer query.release(h, b_val)
+		bc, _ := query.fact_read(h, b_val, .Comment)
+		defer query.release(h, bc)
+		bc0, _ := query.element(h, bc, 0)
+		defer query.release(h, bc0)
+		testing.expect_value(t, query.text_of(bc0), "second")
+
+		c_val, _ := query.element(h, l_after, 1)
+		defer query.release(h, c_val)
+		cc, _ := query.fact_read(h, c_val, .Comment)
+		defer query.release(h, cc)
+		cc0, _ := query.element(h, cc, 0)
+		defer query.release(h, cc0)
+		testing.expect_value(t, query.text_of(cc0), "third")
+	}
+
+	// Prepending `"z"` to `["a", "b"]` inserts at index 0 without replacing `"a"` or `"b"`.
+	{
+		doc, err := build_text(`["a", "b"]`, allocator = runtime.heap_allocator())
+		testing.expect_value(t, err, nil)
+		root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+		testing.expect_value(t, st, query.Status.Ok)
+		defer query.release(h, root)
+
+		e0, _ := query.element(h, root, 0)
+		e1, _ := query.element(h, root, 1)
+		z_val, _ := query.text_value(h, "z")
+		want, _ := query.make_array(h, 3)
+		_ = query.append_owned(h, &want, z_val)
+		_ = query.append_owned(h, &want, e0)
+		_ = query.append_owned(h, &want, e1)
+		defer query.release(h, want)
+
+		testing.expect_value(t, query.reconcile_overlay(h, ov, want), edit.Error(nil))
+		testing.expect_value(t, as_json(h, root), `["z","a","b"]`)
+		rn, rok := edit.get_node(ov, ov.root)
+		testing.expect(t, rok && rn.delta != nil && len(rn.delta.deleted_indices) == 0 && len(rn.delta.inserted_elems) == 1 && rn.delta.inserted_elems[0].at == 0)
+	}
+
+	// Pure permutation `["c", "a", "b"]` records a reorder without replacing elements.
+	{
+		doc, err := build_text(`["a", "b", "c"]`, allocator = runtime.heap_allocator())
+		testing.expect_value(t, err, nil)
+		root, ov, st := query.overlay_from_doc(h, doc, doc_owned = true)
+		testing.expect_value(t, st, query.Status.Ok)
+		defer query.release(h, root)
+
+		e0, _ := query.element(h, root, 0)
+		e1, _ := query.element(h, root, 1)
+		e2, _ := query.element(h, root, 2)
+		want, _ := query.make_array(h, 3)
+		_ = query.append_owned(h, &want, e2)
+		_ = query.append_owned(h, &want, e0)
+		_ = query.append_owned(h, &want, e1)
+		defer query.release(h, want)
+
+		testing.expect_value(t, query.reconcile_overlay(h, ov, want), edit.Error(nil))
+		testing.expect_value(t, as_json(h, root), `["c","a","b"]`)
+		rn, rok := edit.get_node(ov, ov.root)
+		testing.expect(t, rok && rn.delta != nil && len(rn.delta.order) == 3 && rn.delta.order[0] == 2 && rn.delta.order[1] == 0 && rn.delta.order[2] == 1)
+	}
+}
+
+@(test)
+overlay_grouped_container_preserves_facts :: proc(t: ^testing.T) {
+	util.deadline(t)
+	th: Test_Heap
+	heap_start(&th)
+	defer heap_done(t, &th)
+	h := &th.h
+
+	// Repeated grouped markup elements with child containers (simulating `<r><e><c>a</c></e><e><c>b</c></e></r>`).
+	doc, err := build_text(`{"r": {"e": {"c": "a"}, "e": {"c": "b"}}}`, &MOCK_MARKUP, allocator = runtime.heap_allocator())
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+
+	// Set `.r.e[1].&id = "3"` via `set_path` and verify the attribute survives `write_container_to_handle`.
+	attr_k, aks := query.attribute_key(h, "id")
+	testing.expect_value(t, aks, query.Status.Ok)
+	defer query.release(h, attr_k)
+
+	path, ps := query.make_array(h, 4)
+	testing.expect_value(t, ps, query.Status.Ok)
+	defer query.release(h, path)
+	testing.expect_value(t, query.append_owned(h, &path, query.text_borrowed("r")), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &path, query.text_borrowed("e")), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &path, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &path, query.retain(attr_k)), query.Status.Ok)
+
+	val3, v3s := query.text_value(h, "3")
+	testing.expect_value(t, v3s, query.Status.Ok)
+	updated, us := query.set_path(h, root, path, val3)
+	testing.expect_value(t, us, query.Status.Ok)
+	defer query.release(h, updated)
+
+	got_id, gs := query.get_path(h, updated, path)
+	testing.expect_value(t, gs, query.Status.Ok)
+	defer query.release(h, got_id)
+	testing.expect_value(t, as_json(h, got_id), `"3"`)
+
+	// Child content is intact too.
+	cpath, cps := query.make_array(h, 4)
+	testing.expect_value(t, cps, query.Status.Ok)
+	defer query.release(h, cpath)
+	testing.expect_value(t, query.append_owned(h, &cpath, query.text_borrowed("r")), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &cpath, query.text_borrowed("e")), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &cpath, query.int_value(1)), query.Status.Ok)
+	testing.expect_value(t, query.append_owned(h, &cpath, query.text_borrowed("c")), query.Status.Ok)
+
+	got_c, gcs := query.get_path(h, updated, cpath)
+	testing.expect_value(t, gcs, query.Status.Ok)
+	defer query.release(h, got_c)
+	testing.expect_value(t, as_json(h, got_c), `"b"`)
+}

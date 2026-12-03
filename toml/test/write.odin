@@ -7,6 +7,7 @@ import "core:testing"
 import "stury:cbor"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:msgpack"
 import "stury:testkit"
 import "stury:toml"
 import "stury:yaml"
@@ -533,4 +534,25 @@ yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
 	cbor_out, cbor_drop, cbor_werr := cbor.write(&tdoc)
 	defer delete(cbor_out)
 	testing.expectf(t, cbor_werr == nil && .Tag not_in cbor_drop && string(cbor_out) == "\xA2\x61a\xC0\x74" + "2013-03-21T20:04:00Z" + "\x61b\xD9\x03\xEC\x6A" + "2013-03-21", "%v %v % x", cbor_werr, cbor_drop, cbor_out)
+}
+
+@(test)
+msgpack_timestamp_writes_valid_toml_datetime :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Map `{"t": timestamp32(1704067200)}` -> `2024-01-01T00:00:00Z`.
+	mp := []u8{0x81, 0xa1, 't', 0xd6, 0xff, 0x65, 0x92, 0x00, 0x80}
+	doc, berr := msgpack.build(mp)
+	defer msgpack.destroy(&doc)
+	testing.expect_value(t, berr, nil)
+
+	out, _, werr := toml.write(&doc)
+	defer delete(out)
+	testing.expectf(t, werr == nil && string(out) == "t = 2024-01-01T00:00:00Z\n", "msgpack timestamp -> toml: err=%v out=%q", werr, out)
+
+	chk, chk_err := toml.build(out)
+	defer toml.destroy(&chk)
+	testing.expect_value(t, chk_err, nil)
+	tn, tp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "t")
+	testing.expect_value(t, tp, tape.Presence.Found)
+	testing.expect_value(t, tape.date_kind(&chk, tn), tape.Date_Kind.Datetime)
 }

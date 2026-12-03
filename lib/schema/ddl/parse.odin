@@ -26,17 +26,18 @@ Sql_Type_Kind :: enum u8 {
 
 @(private)
 Sql_Type :: struct {
-	kind:        Sql_Type_Kind,
-	has_len:     bool,
-	len:         u64,
-	has_scale:   bool,
-	scale:       u64,
-	unsigned:    bool,
-	is_array:    bool,
-	zoned:       bool, // a time or timestamp with its time zone
-	enum_values: []string,
-	named:       string,
-	named_schema: string,
+	kind:          Sql_Type_Kind,
+	has_len:       bool,
+	len:           u64,
+	has_scale:     bool,
+	scale:         u64,
+	unsigned:      bool,
+	is_array:      bool,
+	zoned:         bool, // a time or timestamp with its time zone
+	exact_integer: bool, // spelled `INTEGER` with no length, sign modifier, or array suffix (SQLite rowid alias)
+	enum_values:   []string,
+	named:         string,
+	named_schema:  string,
 }
 
 @(private)
@@ -92,17 +93,19 @@ Unique_Constraint :: struct {
 
 @(private)
 Column_Def :: struct {
-	name:            string,
-	type:            Sql_Type,
-	not_null:        bool,
-	primary_key:     bool,
-	unique:          bool,
-	has_default:     bool,
-	has_default_lit: bool,
-	default_lit:     Literal,
-	checks:          []Expr_Index,
-	references:      Maybe(Foreign_Key),
-	offset:          u64,
+	name:              string,
+	type:              Sql_Type,
+	not_null:          bool,
+	explicit_not_null: bool,
+	primary_key:       bool,
+	pk_desc:           bool,
+	unique:            bool,
+	has_default:       bool,
+	has_default_lit:   bool,
+	default_lit:       Literal,
+	checks:            []Expr_Index,
+	references:        Maybe(Foreign_Key),
+	offset:            u64,
 }
 
 @(private)

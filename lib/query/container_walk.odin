@@ -2,6 +2,7 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:math"
 import "stury:lib/core/tape"
 
 // Container reading, document-node access, cursor traversal, and materialization.
@@ -105,20 +106,136 @@ token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool 
 	return t.kind == .Number || t.kind >= .Array || (u8(t.kind) - u8(tape.Kind.Bytes) <= 2 && t.role != .Key && t.spelling & tape.SPELLING_DECODE == 0)
 }
 
-// The value of node `at` of document block `d`. A scalar keeps its document origin, so every fact of its node reads
-// from it.
+@(private = "file")
+doc_can_detach :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
+	return d.doc.partial == nil && d.doc.present == {} && d.doc.ext == nil
+}
+
+// Whether JSON decimal text `b` round-trips identically through `f` under shortest-digits formatting
+// (preserving `-0`, `-0.0`, `3.0`, `1.50`, exponents, and >15-digit literals as `.Node`).
+@(private = "file")
+is_canonical_json_double :: proc "contextless" (b: []u8, f: f64) -> bool #no_bounds_check {
+	n := len(b)
+	if n < 3 || n > 15 || b[n - 1] == '0' {
+		return false
+	}
+	if f == math.trunc(f) || math.is_nan(f) || math.is_inf(f) {
+		return false
+	}
+	af := abs(f)
+	if af < 0.0001 || af >= 1e15 {
+		return false
+	}
+	for c in b {
+		if c == 'e' || c == 'E' || c == '+' || c == '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// Materializes a plain scalar node (`null`, `bool`, canonical `i64`/`f64`) into an inline `Value` when
+// `h.detach_scalars` is enabled and `d` has no partial/facts/ext metadata, dropping `Doc_Block` retention.
+detach_scalar_node :: #force_inline proc "contextless" (h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, ok: bool) #no_bounds_check {
+	if !h.detach_scalars || !doc_can_detach(d) {
+		return {}, false
+	}
+	t := d.doc.nodes[at]
+	#partial switch t.kind {
+	case .Null:
+		return NULL, true
+	case .False:
+		return FALSE, true
+	case .True:
+		return TRUE, true
+	case .Number:
+		return detach_number_node(d, at, t)
+	}
+	return {}, false
+}
+
+@(private = "file")
+detach_number_node :: proc "contextless" (d: ^Doc_Block, at: tape.Node_Index, t: tape.Node) -> (res: Value, ok: bool) #no_bounds_check {
+	n, nok := tape.node_number(&d.doc, at)
+	if !nok {
+		return {}, false
+	}
+	is_bin := d.doc.format != nil && .Binary in d.doc.format.caps
+	#partial switch n.kind {
+	case .Int:
+		if n.bits == 0 && !is_bin {
+			if .Held in d.doc.flags || (t.n > 0 && d.doc.src[t.lo] == '-') {
+				return {}, false
+			}
+		}
+		return int_value(i64(n.bits)), true
+	case .Float:
+		f := transmute(f64)n.bits
+		if is_bin {
+			if abs(f) >= f64(u64(1) << 53) && f == math.trunc(f) {
+				return {}, false
+			}
+			return double_value(f), true
+		}
+		if .Held not_in d.doc.flags && is_canonical_json_double(d.doc.src[t.lo:][:t.n], f) {
+			return double_value(f), true
+		}
+	}
+	return {}, false
+}
+
+// If `x` is a sole-owner `.Node` string keeping an owned `Doc_Block` alive, copies it to a compact `Str_Block`
+// and frees the `Doc_Block` immediately. Leaves shared documents (`d.rc > 1`) zero-copy.
+@(private)
+detach_sole_node_text :: #force_inline proc(h: ^Heap, x: Value) -> Value {
+	if intrinsics.expect(h.detach_scalars && x.kind == .Node && x.held, false) {
+		return detach_sole_node_text_slow(h, x)
+	}
+	return x
+}
+
+@(private = "file", cold)
+detach_sole_node_text_slow :: #force_no_inline proc(h: ^Heap, x: Value) -> Value #no_bounds_check {
+	d := (^Doc_Block)(x.p)
+	if d.rc != 1 || !d.owned || !doc_can_detach(d) {
+		return x
+	}
+	t := d.doc.nodes[x.n]
+	if (t.kind != .String && t.kind != .Plain) || t.spelling & tape.SPELLING_DECODE != 0 {
+		return x
+	}
+	s := string(node_bytes(x))
+	doc_bytes := size_of(Doc_Block) + len(d.doc.nodes) * size_of(tape.Node) + (len(d.doc.src) if .Owns_Src in d.doc.flags else 0)
+	if len(s) + size_of(Str_Block) + 16 >= doc_bytes {
+		return x
+	}
+	tv, ts := text_value(h, s)
+	if ts != .Ok {
+		clear_error(h)
+		return x
+	}
+	release(h, x)
+	return tv
+}
+
+// The value of node `at` of document block `d`. A scalar keeps its document origin when `detach_scalars` is false,
+// so every fact and source location of its node reads from it.
 @(private, require_results)
 node_value :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (res: Value, status: Status) #no_bounds_check {
+	if dv, ok := detach_scalar_node(h, d, at); ok {
+		return dv, .Ok
+	}
 	t := d.doc.nodes[at]
 	if !intrinsics.expect(token_is_direct_node(t), true) {
+		keep_doc := !h.detach_scalars || !doc_can_detach(d)
 		#partial switch t.kind {
 		case .String, .Plain:
-			return decoded_text(h, d, at, t.role != .Key)
+			return decoded_text(h, d, at, t.role != .Key && keep_doc)
 		case .Bytes:
 			if t.role == .Key {
 				return decoded_text(h, d, at, false)
 			}
-			return decoded_bytes(h, d, at, true)
+			return decoded_bytes(h, d, at, keep_doc)
 		}
 	}
 	d.rc += 1
@@ -236,6 +353,9 @@ member :: proc(h: ^Heap, v: Value, key: string) -> (res: Value, status: Status) 
 	if p != .Found {
 		note_presence(h, p)
 		return ABSENT, .Ok
+	}
+	if dv, ok := detach_scalar_node(h, d, at); ok {
+		return dv, .Ok
 	}
 	if token_is_direct_node(d.doc.nodes[at]) {
 		d.rc += 1
@@ -362,6 +482,9 @@ cursor_next :: proc(h: ^Heap, c: ^Cursor) -> (key, value: Value, more: bool, s: 
 		elem := nodes[at]
 		c.children.next = at + (tape.Node_Index(elem.n) if elem.kind > .Plain else 1)
 		c.children.place += 1
+		if v, ok := detach_scalar_node(h, d, at); ok {
+			return ABSENT, v, true, .Ok
+		}
 		if token_is_direct_node(elem) {
 			d.rc += 1
 			return ABSENT, {p = d, n = u32(at), kind = .Node, held = true}, true, .Ok
@@ -379,9 +502,15 @@ cursor_next :: proc(h: ^Heap, c: ^Cursor) -> (key, value: Value, more: bool, s: 
 		val_at := at + 1
 		c.children.next = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
 		c.children.place += 1
-		if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 && token_is_direct_node(vt) {
-			d.rc += 2
-			return {p = d, n = u32(at), kind = .Node, held = true}, {p = d, n = u32(val_at), kind = .Node, held = true}, true, .Ok
+		if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
+			if vv, ok := detach_scalar_node(h, d, val_at); ok {
+				d.rc += 1
+				return {p = d, n = u32(at), kind = .Node, held = true}, vv, true, .Ok
+			}
+			if token_is_direct_node(vt) {
+				d.rc += 2
+				return {p = d, n = u32(at), kind = .Node, held = true}, {p = d, n = u32(val_at), kind = .Node, held = true}, true, .Ok
+			}
 		}
 		return cursor_next_object_slow(h, d, at)
 	}

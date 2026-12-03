@@ -414,9 +414,9 @@ record_arr_elem_pos_and_refuse :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Fac
 		factored_buf_err(h, fo, Factored_Err{
 			kind = .Direct,
 			no_emit_mask = f.no_emit_mask,
-			err_kind = .Wrong_Kind,
+			err_kind = .Not_Allowed,
 			at = val_at,
-			keyword = "type",
+			keyword = "false",
 			elem_idx = elem_idx,
 			has_member = true,
 			sites = fm.refuse_sites,
@@ -525,6 +525,9 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 	fa := f.arr
 
 	fo.failed |= fm.refuse
+	if !fo.collect_errors && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && factored_can_record_first(h, fo) {
+		record_first_factored_err(h, fo, .Not_Allowed, cur_doc.nodes[node].lo, "false", "", "", elem_idx, true, fm.refuse_sites)
+	}
 	if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm) || h.fatal != .None { return false, false }
 	fo = factored_at(h, fo_idx)
 

@@ -71,6 +71,11 @@ first_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return u64(intrinsics.count_trailing_zeros(u32(transmute(u16)simd.extract_msbs(m)) | 0x1_0000))
 }
 
+// Returns the index of the first set lane in 32-byte mask `m` (0x00 or 0xFF), or 32 if none.
+first_lane32 :: #force_inline proc "contextless" (m: #simd[32]u8) -> u64 {
+	return u64(intrinsics.count_trailing_zeros(transmute(u32)simd.extract_msbs(m)))
+}
+
 // Returns the index of the last set lane in `m` (0x00 or 0xFF), which needs at least one set lane.
 @(private)
 last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {

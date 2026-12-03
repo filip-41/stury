@@ -42,7 +42,7 @@ write_basic_report :: proc(
 			tw_open_object(&w)
 			tw_key(&w, "valid"); tw_bool(&w, false)
 			tw_key(&w, "keywordLocation"); tw_string(&w, e.keyword_location)
-			base, prefix, rest, owned_base, located := absolute_base(uri, bases, opts.schema, e.keyword_path, allocator)
+			base, prefix, rest, owned_base, owned_steps, located := absolute_base(uri, bases, opts.schema, e.keyword_path, allocator)
 			if located {
 				if abs, err := absolute_location(base, prefix, rest, allocator); err == nil {
 					tw_key(&w, "absoluteKeywordLocation"); tw_string(&w, abs)
@@ -52,6 +52,7 @@ write_basic_report :: proc(
 				}
 			}
 			delete(owned_base, allocator)
+			delete(owned_steps, allocator)
 			tw_key(&w, "instanceLocation"); tw_string(&w, e.instance_location)
 			if msg, err := error_message(e, allocator); err == nil {
 				tw_key(&w, "error"); tw_string(&w, msg)
@@ -111,6 +112,19 @@ MESSAGES := [check.Error_Kind]Message {
 // The message of `e`, owned by the caller.
 @(require_results)
 error_message :: proc(e: check.Check_Error, allocator := context.allocator) -> (string, runtime.Allocator_Error) {
+	if e.kind == .Not_Allowed && e.keyword == "false" {
+		if len(e.keyword_path) > 0 {
+			if last, ok := e.keyword_path[len(e.keyword_path) - 1].(tape.Name); ok {
+				switch string(last) {
+				case "additionalProperties":     return strings.clone("additional property not allowed", allocator)
+				case "items", "additionalItems": return strings.clone("item not allowed", allocator)
+				case "unevaluatedProperties":    return strings.clone("unevaluated property not allowed", allocator)
+				case "unevaluatedItems":         return strings.clone("unevaluated item not allowed", allocator)
+				}
+			}
+		}
+		return strings.clone("false schema", allocator)
+	}
 	m := MESSAGES[e.kind]
 	detail: string
 	switch m.detail {
@@ -125,16 +139,75 @@ error_message :: proc(e: check.Check_Error, allocator := context.allocator) -> (
 }
 
 // The document, the fragment so far and the steps below it that `steps` is located by, or false when it has no absolute
-// location. After a `$ref` it is the target's: the `$ref` is read from `schema` along `steps` and resolved against its
-// base, and `owned_base` then holds the text of `doc` and `fragment` for the caller to free. A second `$ref` below the
-// first, a target in another document and a target named by an anchor have none.
+// location. Follows embedded `$id`s and resolved `$ref` targets recorded in `bases` (including cross-document `$ref`s,
+// anchors, and chains), and falls back to reading `$ref` from `schema` when `bases` does not carry it.
 @(private = "file")
-absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, steps: []tape.Step, allocator: runtime.Allocator) -> (doc, fragment: string, rest: []tape.Step, owned_base: string, ok: bool) {
-	doc, rest = base_of(uri, bases, steps)
-	if doc == "" { return }
-	if !through_ref(steps) { return doc, "", rest, "", true }
-	doc, rest = "", nil
-	if schema == nil { return }
+absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, steps: []tape.Step, allocator: runtime.Allocator) -> (doc, fragment: string, rest: []tape.Step, owned_base: string, owned_steps: []tape.Step, ok: bool) {
+	root_doc, _, _ := strings.partition(uri, "#")
+	cur_doc := root_doc
+	in_root := true
+	cur_steps := steps
+	buf_a, buf_b: [dynamic]tape.Step
+	buf_a.allocator, buf_b.allocator = allocator, allocator
+	active_buf := 0
+	defer if !ok {
+		delete(buf_a)
+		delete(buf_b)
+	}
+
+	MAX_HOPS :: 64
+	for _ in 0 ..< MAX_HOPS {
+		best := -1
+		best_len := 0
+		for x, idx in bases {
+			if len(x.steps) == 0 || len(x.steps) > len(cur_steps) || len(x.steps) <= best_len { continue }
+			if !((x.owner == "" && in_root) || (x.owner != "" && x.owner == cur_doc)) { continue }
+			if uri == "" && strings.has_prefix(x.uri, "file://") { continue }
+			matched := true
+			for s, k in x.steps {
+				if s != cur_steps[k] { matched = false; break }
+			}
+			if matched {
+				best = idx
+				best_len = len(x.steps)
+			}
+		}
+		if best < 0 { break }
+		x := bases[best]
+		cur_doc = x.uri
+		in_root = root_doc != "" && cur_doc == root_doc
+		tail := cur_steps[len(x.steps):]
+		if len(x.target) == 0 {
+			cur_steps = tail
+		} else {
+			dst := &buf_b if active_buf == 1 else &buf_a
+			clear(dst)
+			if _, err := append(dst, ..x.target); err != nil { return }
+			if _, err := append(dst, ..tail); err != nil { return }
+			cur_steps = dst[:]
+			active_buf = 2 if active_buf == 1 else 1
+		}
+	}
+
+	if cur_doc != "" && !through_ref(cur_steps) {
+		switch active_buf {
+		case 1:
+			delete(buf_b)
+			owned_steps = buf_a[:]
+		case 2:
+			delete(buf_a)
+			owned_steps = buf_b[:]
+		case:
+			delete(buf_a)
+			delete(buf_b)
+		}
+		return cur_doc, "", cur_steps, "", owned_steps, true
+	}
+
+	// Fallback when `bases` did not record the `$ref` (e.g. a caller passed `bases = nil` with `opts.schema`).
+	delete(buf_a)
+	delete(buf_b)
+	if uri == "" || schema == nil { return }
 	at := tape.ROOT
 	for step, i in steps {
 		#partial switch v in step {
@@ -149,12 +222,11 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 			target := uri_resolve(here, text, allocator)
 			rest = steps[i + 1:]
 			whole, _, frag := strings.partition(target, "#")
-			root, _, _ := strings.partition(uri, "#")
-			if through_ref(rest) || whole != root || (frag != "" && frag[0] != '/') {
+			if through_ref(rest) || whole == "" || (frag != "" && frag[0] != '/') {
 				delete(target, allocator)
 				return
 			}
-			return whole, frag, rest, target, true
+			return whole, frag, rest, target, nil, true
 		case tape.Index:
 			node, found := tape.element({doc = schema}, at, int(v))
 			if found != .Found { return }
@@ -172,7 +244,7 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 base_of :: proc(uri: string, bases: []rules.Base, steps: []tape.Step) -> (base: string, rest: []tape.Step) {
 	base, rest = uri, steps
 	outer: for x in bases {
-		if len(x.steps) > len(steps) || len(x.steps) <= len(steps) - len(rest) { continue }
+		if x.owner != "" || len(x.steps) > len(steps) || len(x.steps) <= len(steps) - len(rest) { continue }
 		for s, k in x.steps { if s != steps[k] { continue outer } }
 		base, rest = x.uri, steps[len(x.steps):]
 	}

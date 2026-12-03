@@ -130,6 +130,12 @@ load16 :: #force_inline proc "contextless" (p: [^]u8) -> V {
 	return intrinsics.unaligned_load((^V)(p))
 }
 
+// Loads 32 unaligned bytes from `p` (caller guarantees 32 readable bytes).
+@(require_results)
+load32 :: #force_inline proc "contextless" (p: [^]u8) -> #simd[32]u8 {
+	return intrinsics.unaligned_load((^#simd[32]u8)(p))
+}
+
 // Loads 8 unaligned bytes from `p` as a little-endian u64 (caller guarantees 8 readable bytes).
 @(require_results)
 load8 :: #force_inline proc "contextless" (p: [^]u8) -> u64 {
@@ -190,6 +196,17 @@ control_or_high16 :: #force_inline proc "contextless" (v: V, $del: bool) -> V {
 	}
 }
 
+// Returns 0xFF in lanes of a 32-byte vector holding control bytes (< 0x20), bytes >= 0x80, and 0x7F when `del` is true.
+@(require_results)
+control_or_high32 :: #force_inline proc "contextless" (v: #simd[32]u8, $del: bool) -> #simd[32]u8 {
+	I :: #simd[32]i8
+	when del {
+		return simd.lanes_lt(transmute(I)(v + 1), I(0x21))
+	} else {
+		return simd.lanes_lt(transmute(I)v, I(0x20))
+	}
+}
+
 // Two 16-byte lookup tables classifying bytes into up to 8 bit-sets via `lo[b & 15] & hi[b >> 4]`.
 // Exact as long as all distinct non-empty (set, low-nibble-subset) buckets fit in 8 bits.
 Nibble_Table :: struct {
@@ -214,12 +231,16 @@ classes :: #force_inline proc "contextless" ($T: Tier, b: Block, t: Nibble_Table
 // Returns 0xFF in each lane of `c` sharing at least one bit with `bits`.
 @(require_results)
 has :: #force_inline proc "contextless" (c: Block, bits: u8) -> Block {
-	// Per-register so Wasm folds i8x16.ne into i8x16.bitmask and amd64 lowers any_lane(has(...)) to ptest/vptest.
-	b, z := V(bits), V(0)
-	return {
-		simd.lanes_ne(simd.bit_and(c[0], b), z),
-		simd.lanes_ne(simd.bit_and(c[1], b), z),
-		simd.lanes_ne(simd.bit_and(c[2], b), z),
-		simd.lanes_ne(simd.bit_and(c[3], b), z),
+	// 64-lane form lets amd64 `.V3` emit two 32-byte AVX2 ops; per-register on arm64 and Wasm (folds into bitmask).
+	when ODIN_ARCH == .amd64 {
+		return transmute(Block)simd.lanes_ne(simd.bit_and(transmute(W)c, W(bits)), W(0))
+	} else {
+		b, z := V(bits), V(0)
+		return {
+			simd.lanes_ne(simd.bit_and(c[0], b), z),
+			simd.lanes_ne(simd.bit_and(c[1], b), z),
+			simd.lanes_ne(simd.bit_and(c[2], b), z),
+			simd.lanes_ne(simd.bit_and(c[3], b), z),
+		}
 	}
 }

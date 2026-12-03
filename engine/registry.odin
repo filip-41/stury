@@ -101,84 +101,27 @@ Format_Meta :: struct {
 	groups_dups:     bool,
 }
 
-@(private = "file", rodata)
-JSON_ALIASES := [?]string{"ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq", "json-seq", "rfc7464"}
-@(private = "file", rodata)
-JSON_EXTS := [?]string{"json", "ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq"}
-@(private = "file", rodata)
-JSONC_ALIASES := [?]string{"json-c", "json_c", "json+comments"}
-@(private = "file", rodata)
-JSONC_EXTS := [?]string{"jsonc"}
-@(private = "file", rodata)
-JSON5_ALIASES := [?]string{"json-5", "json_5"}
-@(private = "file", rodata)
-JSON5_EXTS := [?]string{"json5"}
-@(private = "file", rodata)
-TOML10_ALIASES := [?]string{"toml1.0", "toml-1.0", "toml1_0", "toml:1.0", "toml_1_0"}
-@(private = "file", rodata)
-TOML11_EXTS := [?]string{"toml"}
-@(private = "file", rodata)
-TOML11_ALIASES := [?]string{"toml1.1", "toml-1.1", "toml1_1", "toml:1.1", "toml_1_1"}
-@(private = "file", rodata)
-XML_ALIASES := [?]string{"xml1.0", "xml-1.0"}
-@(private = "file", rodata)
-XML_EXTS := [?]string{"xml", "xhtml", "svg", "rss", "atom", "plist"}
-@(private = "file", rodata)
-CSV_EXTS := [?]string{"csv"}
-@(private = "file", rodata)
-TSV_EXTS := [?]string{"tsv", "tab"}
-@(private = "file", rodata)
-PLAIN_ALIASES := [?]string{"dsv", "dsv:plain", "dsv_plain"}
-@(private = "file", rodata)
-PLAIN_EXTS := [?]string{"dsv"}
-@(private = "file", rodata)
-CBOR_EXTS := [?]string{"cbor"}
-@(private = "file", rodata)
-CBOR_PREF_ALIASES := [?]string{"cbor:preferred", "cbor-preferred", "cbor_preferred"}
-@(private = "file", rodata)
-CBOR_DET_ALIASES := [?]string{"cbor:deterministic", "cbor-deterministic", "cbor_deterministic"}
-@(private = "file", rodata)
-CBOR_LF_ALIASES := [?]string{"cbor:length_first", "cbor:length-first", "cbor-length-first", "cbor_length_first"}
-@(private = "file", rodata)
-YAML_ALIASES := [?]string{"yml", "yaml:1.2", "yaml1.2", "yaml-1.2", "yaml_1_2"}
-@(private = "file", rodata)
-YAML_EXTS := [?]string{"yaml", "yml"}
-@(private = "file", rodata)
-YAML_MERGE_ALIASES := [?]string{"yaml-merge", "yaml_merge"}
-@(private = "file", rodata)
-HTML_ALIASES := [?]string{"htm", "html5"}
-@(private = "file", rodata)
-HTML_EXTS := [?]string{"html", "htm"}
-@(private = "file", rodata)
-HTML_FRAG_ALIASES := [?]string{"html-fragment", "html_fragment"}
-@(private = "file", rodata)
-MSGPACK_ALIASES := [?]string{"mpk", "msgpk"}
-@(private = "file", rodata)
-MSGPACK_EXTS := [?]string{"msgpack", "mpk"}
-@(private = "file", rodata)
-MSGPACK_COMPACT_ALIASES := [?]string{"msgpack-compact", "msgpack_compact", "mpk:compact"}
-
-@(private)
+@(private, rodata)
 FORMAT_META := [Format_Id]Format_Meta {
-	.Json               = {.Json, .Json, json.Spec.Json, tape.FORMAT_ID_JSON + 0, "json", "JSON", JSON_ALIASES[:], JSON_EXTS[:], .Single, true, false, false, false},
-	.Jsonc              = {.Jsonc, .Json, json.Spec.Jsonc, tape.FORMAT_ID_JSON + 1, "jsonc", "JSON with comments", JSONC_ALIASES[:], JSONC_EXTS[:], .Single, true, false, false, false},
-	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", JSON5_ALIASES[:], JSON5_EXTS[:], .Single, true, false, false, false},
-	.Toml_1_0           = {.Toml_1_0, .Toml, toml.Spec.Toml_1_0, tape.FORMAT_ID_TOML + 0, "toml1.0", "TOML 1.0", TOML10_ALIASES[:], nil, .Single, false, false, false, false},
-	.Toml_1_1           = {.Toml_1_1, .Toml, toml.Spec.Toml_1_1, tape.FORMAT_ID_TOML + 1, "toml", "TOML 1.1", TOML11_ALIASES[:], TOML11_EXTS[:], .Single, false, false, false, false},
-	.Xml                = {.Xml, .Xml, xml.Spec.Xml, tape.FORMAT_ID_XML, "xml", "XML", XML_ALIASES[:], XML_EXTS[:], .Single, true, false, false, true},
-	.Csv                = {.Csv, .Dsv, dsv.Spec.Csv, tape.FORMAT_ID_DSV + 0, "csv", "CSV", nil, CSV_EXTS[:], .Lines, true, false, true, false},
-	.Tsv                = {.Tsv, .Dsv, dsv.Spec.Tsv, tape.FORMAT_ID_DSV + 1, "tsv", "TSV", nil, TSV_EXTS[:], .Lines, true, false, true, false},
-	.Plain              = {.Plain, .Dsv, dsv.Spec.Plain, tape.FORMAT_ID_DSV + 2, "plain", "DSV (plain)", PLAIN_ALIASES[:], PLAIN_EXTS[:], .Lines, true, false, true, false},
-	.Cbor               = {.Cbor, .Cbor, cbor.Spec.Cbor, tape.FORMAT_ID_CBOR + 0, "cbor", "CBOR", nil, CBOR_EXTS[:], .Concatenated, true, true, false, false},
-	.Cbor_Preferred     = {.Cbor_Preferred, .Cbor, cbor.Spec.Preferred, tape.FORMAT_ID_CBOR + 1, "cbor:preferred", "CBOR (preferred)", CBOR_PREF_ALIASES[:], nil, .Concatenated, true, true, false, false},
-	.Cbor_Deterministic = {.Cbor_Deterministic, .Cbor, cbor.Spec.Deterministic, tape.FORMAT_ID_CBOR + 2, "cbor:deterministic", "CBOR (deterministic)", CBOR_DET_ALIASES[:], nil, .Concatenated, true, true, false, false},
-	.Cbor_Length_First  = {.Cbor_Length_First, .Cbor, cbor.Spec.Length_First, tape.FORMAT_ID_CBOR + 3, "cbor:length_first", "CBOR (length-first)", CBOR_LF_ALIASES[:], nil, .Concatenated, true, true, false, false},
-	.Yaml               = {.Yaml, .Yaml, yaml.Spec.Yaml_1_2, tape.FORMAT_ID_YAML + 0, "yaml", "YAML 1.2", YAML_ALIASES[:], YAML_EXTS[:], .Single, true, false, false, false},
-	.Yaml_Merge         = {.Yaml_Merge, .Yaml, yaml.Spec.Yaml_Merge, tape.FORMAT_ID_YAML + 1, "yaml:merge", "YAML 1.2 (merge)", YAML_MERGE_ALIASES[:], nil, .Single, true, false, false, false},
-	.Html               = {.Html, .Html, html.Spec.Html, tape.FORMAT_ID_HTML + 0, "html", "HTML5", HTML_ALIASES[:], HTML_EXTS[:], .Single, false, false, false, true},
-	.Html_Fragment      = {.Html_Fragment, .Html, html.Spec.Fragment, tape.FORMAT_ID_HTML + 1, "html:fragment", "HTML5 (fragment)", HTML_FRAG_ALIASES[:], nil, .Single, false, false, false, true},
-	.Msgpack            = {.Msgpack, .Msgpack, msgpack.Spec.Msgpack, tape.FORMAT_ID_MSGPACK + 0, "msgpack", "MessagePack", MSGPACK_ALIASES[:], MSGPACK_EXTS[:], .Concatenated, true, true, false, false},
-	.Msgpack_Compact    = {.Msgpack_Compact, .Msgpack, msgpack.Spec.Compact, tape.FORMAT_ID_MSGPACK + 1, "msgpack:compact", "MessagePack (compact)", MSGPACK_COMPACT_ALIASES[:], nil, .Concatenated, true, true, false, false},
+	.Json               = {.Json, .Json, json.Spec.Json, tape.FORMAT_ID_JSON + 0, "json", "JSON", {"ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq", "json-seq", "rfc7464"}, {"json", "ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq"}, .Single, true, false, false, false},
+	.Jsonc              = {.Jsonc, .Json, json.Spec.Jsonc, tape.FORMAT_ID_JSON + 1, "jsonc", "JSON with comments", {"json-c", "json_c", "json+comments"}, {"jsonc"}, .Single, true, false, false, false},
+	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", {"json-5", "json_5"}, {"json5"}, .Single, true, false, false, false},
+	.Toml_1_0           = {.Toml_1_0, .Toml, toml.Spec.Toml_1_0, tape.FORMAT_ID_TOML + 0, "toml1.0", "TOML 1.0", {"toml1.0", "toml-1.0", "toml1_0", "toml:1.0", "toml_1_0"}, nil, .Single, false, false, false, false},
+	.Toml_1_1           = {.Toml_1_1, .Toml, toml.Spec.Toml_1_1, tape.FORMAT_ID_TOML + 1, "toml", "TOML 1.1", {"toml1.1", "toml-1.1", "toml1_1", "toml:1.1", "toml_1_1"}, {"toml"}, .Single, false, false, false, false},
+	.Xml                = {.Xml, .Xml, xml.Spec.Xml, tape.FORMAT_ID_XML, "xml", "XML", {"xml1.0", "xml-1.0"}, {"xml", "xhtml", "svg", "rss", "atom", "plist"}, .Single, true, false, false, true},
+	.Csv                = {.Csv, .Dsv, dsv.Spec.Csv, tape.FORMAT_ID_DSV + 0, "csv", "CSV", nil, {"csv"}, .Lines, true, false, true, false},
+	.Tsv                = {.Tsv, .Dsv, dsv.Spec.Tsv, tape.FORMAT_ID_DSV + 1, "tsv", "TSV", nil, {"tsv", "tab"}, .Lines, true, false, true, false},
+	.Plain              = {.Plain, .Dsv, dsv.Spec.Plain, tape.FORMAT_ID_DSV + 2, "plain", "DSV (plain)", {"dsv", "dsv:plain", "dsv_plain"}, {"dsv"}, .Lines, true, false, true, false},
+	.Cbor               = {.Cbor, .Cbor, cbor.Spec.Cbor, tape.FORMAT_ID_CBOR + 0, "cbor", "CBOR", nil, {"cbor"}, .Concatenated, true, true, false, false},
+	.Cbor_Preferred     = {.Cbor_Preferred, .Cbor, cbor.Spec.Preferred, tape.FORMAT_ID_CBOR + 1, "cbor:preferred", "CBOR (preferred)", {"cbor:preferred", "cbor-preferred", "cbor_preferred"}, nil, .Concatenated, true, true, false, false},
+	.Cbor_Deterministic = {.Cbor_Deterministic, .Cbor, cbor.Spec.Deterministic, tape.FORMAT_ID_CBOR + 2, "cbor:deterministic", "CBOR (deterministic)", {"cbor:deterministic", "cbor-deterministic", "cbor_deterministic"}, nil, .Concatenated, true, true, false, false},
+	.Cbor_Length_First  = {.Cbor_Length_First, .Cbor, cbor.Spec.Length_First, tape.FORMAT_ID_CBOR + 3, "cbor:length_first", "CBOR (length-first)", {"cbor:length_first", "cbor:length-first", "cbor-length-first", "cbor_length_first"}, nil, .Concatenated, true, true, false, false},
+	.Yaml               = {.Yaml, .Yaml, yaml.Spec.Yaml_1_2, tape.FORMAT_ID_YAML + 0, "yaml", "YAML 1.2", {"yml", "yaml:1.2", "yaml1.2", "yaml-1.2", "yaml_1_2"}, {"yaml", "yml"}, .Single, true, false, false, false},
+	.Yaml_Merge         = {.Yaml_Merge, .Yaml, yaml.Spec.Yaml_Merge, tape.FORMAT_ID_YAML + 1, "yaml:merge", "YAML 1.2 (merge)", {"yaml-merge", "yaml_merge"}, nil, .Single, true, false, false, false},
+	.Html               = {.Html, .Html, html.Spec.Html, tape.FORMAT_ID_HTML + 0, "html", "HTML5", {"htm", "html5"}, {"html", "htm"}, .Single, false, false, false, true},
+	.Html_Fragment      = {.Html_Fragment, .Html, html.Spec.Fragment, tape.FORMAT_ID_HTML + 1, "html:fragment", "HTML5 (fragment)", {"html-fragment", "html_fragment"}, nil, .Single, false, false, false, true},
+	.Msgpack            = {.Msgpack, .Msgpack, msgpack.Spec.Msgpack, tape.FORMAT_ID_MSGPACK + 0, "msgpack", "MessagePack", {"mpk", "msgpk"}, {"msgpack", "mpk"}, .Concatenated, true, true, false, false},
+	.Msgpack_Compact    = {.Msgpack_Compact, .Msgpack, msgpack.Spec.Compact, tape.FORMAT_ID_MSGPACK + 1, "msgpack:compact", "MessagePack (compact)", {"msgpack-compact", "msgpack_compact", "mpk:compact"}, nil, .Concatenated, true, true, false, false},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {

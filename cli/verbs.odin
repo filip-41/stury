@@ -263,12 +263,175 @@ free_problem_entries :: proc(me: []model.Error_Entry, owned_ptrs: []bool, alloc:
 	delete(owned_ptrs, alloc)
 }
 
+@(private)
+pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
+	for pat in patterns {
+		if len(pat) == 0 { return true }
+		if pat[0] != '/' { continue }
+		if len(pointer) == 0 || pointer[0] != '/' { continue }
+		prest := pat[1:]
+		irest := pointer[1:]
+		ok := true
+		for {
+			pslash := strings.index_byte(prest, '/')
+			pseg := prest[:pslash] if pslash >= 0 else prest
+			islash := strings.index_byte(irest, '/')
+			iseg := irest[:islash] if islash >= 0 else irest
+			if pseg != "*" && pseg != iseg {
+				ok = false
+				break
+			}
+			if pslash < 0 { break }
+			if islash < 0 { ok = false; break }
+			prest = prest[pslash + 1:]
+			irest = irest[islash + 1:]
+		}
+		if ok { return true }
+	}
+	return false
+}
+
+@(private = "file")
+append_escaped_ptr_seg :: proc(sb: ^strings.Builder, seg: string) {
+	strings.write_byte(sb, '/')
+	for i := 0; i < len(seg); i += 1 {
+		switch seg[i] {
+		case '~': strings.write_string(sb, "~0")
+		case '/': strings.write_string(sb, "~1")
+		case:     strings.write_byte(sb, seg[i])
+		}
+	}
+}
+
+@(private = "file")
+redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool) {
+	if len(redact_paths) == 0 { return src, false }
+	doc, berr := engine.build(src, sp, ro, alloc)
+	if berr != nil { return src, false }
+	defer tape.destroy_document(&doc)
+	if len(doc.nodes) == 0 { return src, false }
+
+	tt: engine.Write_Token_Tape
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return src, false }
+	defer engine.token_tape_drop(&tt)
+
+	Redact_Frame :: struct {
+		it:      tape.Children,
+		is_obj:  bool,
+		idx:     int,
+		ptr_len: int,
+	}
+	stack := make([dynamic]Redact_Frame, 0, 8, alloc)
+	defer {
+		for &f in stack { tape.destroy_children(&f.it) }
+		delete(stack)
+	}
+	ptr_sb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&ptr_sb)
+	r := tape.Reader{doc = &doc}
+
+	emit_node :: proc(
+		doc: ^tape.Document,
+		r: tape.Reader,
+		node: tape.Node_Index,
+		saved_len: int,
+		ptr_sb: ^strings.Builder,
+		redact_paths: []string,
+		tt: ^engine.Write_Token_Tape,
+		stack: ^[dynamic]Redact_Frame,
+		alloc: runtime.Allocator,
+	) -> bool {
+		if pointer_matches_redact(strings.to_string(ptr_sb^), redact_paths) {
+			resize(&ptr_sb.buf, saved_len)
+			return engine.token_tape_take(tt, .String, model.DEFAULT_REDACT_MASK) == nil
+		}
+		nk := doc.nodes[node].kind
+		if nk == .Object || nk == .Array {
+			is_obj := nk == .Object
+			if engine.token_tape_take(tt, .Object if is_obj else .Array, "") != nil { return false }
+			it, _, cerr := tape.children(r, node, alloc)
+			if cerr != nil { return false }
+			append(stack, Redact_Frame{it = it, is_obj = is_obj, ptr_len = saved_len})
+			return true
+		}
+		resize(&ptr_sb.buf, saved_len)
+		return engine.tokens_of(doc, node, tt, engine.token_tape_take, alloc) == nil
+	}
+
+	if !emit_node(&doc, r, tape.ROOT, 0, &ptr_sb, redact_paths, &tt, &stack, alloc) {
+		return src, false
+	}
+	for len(stack) > 0 {
+		f := &stack[len(stack) - 1]
+		ck, cv, p := tape.next_child(r, &f.it, .All)
+		if p != .Found {
+			if engine.token_tape_take(&tt, .Close, "") != nil { return src, false }
+			restore := f.ptr_len
+			tape.destroy_children(&f.it)
+			pop(&stack)
+			resize(&ptr_sb.buf, restore)
+			continue
+		}
+		saved_len := strings.builder_len(ptr_sb)
+		if f.is_obj {
+			key_ok := false
+			if ck != tape.NO_NODE {
+				room := max(tape.text_room(&doc, ck), 1)
+				kbuf, kerr := make([]u8, room, alloc)
+				if kerr != nil { return src, false }
+				if ks, tok := tape.node_text(&doc, ck, kbuf); tok {
+					if engine.token_tape_take(&tt, .Key, ks) == nil {
+						append_escaped_ptr_seg(&ptr_sb, ks)
+						key_ok = true
+					}
+				}
+				delete(kbuf, alloc)
+			} else if f.it.keys_n != 0 {
+				kt := tape.cell_key(r, f.it)
+				room := max(tape.text_room(&doc, kt), 1)
+				kbuf, kerr := make([]u8, room, alloc)
+				if kerr != nil { return src, false }
+				if ks, tok := tape.node_text(&doc, kt, kbuf); tok {
+					if engine.token_tape_take(&tt, .Key, ks) == nil {
+						append_escaped_ptr_seg(&ptr_sb, ks)
+						key_ok = true
+					}
+				}
+				delete(kbuf, alloc)
+			}
+			if !key_ok { return src, false }
+		} else {
+			fmt.sbprintf(&ptr_sb, "/%d", f.idx)
+		}
+		f.idx += 1
+		if !emit_node(&doc, r, cv, saved_len, &ptr_sb, redact_paths, &tt, &stack, alloc) {
+			return src, false
+		}
+	}
+	rdoc, derr := engine.token_tape_document(&tt)
+	if derr != nil { return src, false }
+	e, ok_e := engine.entry_of_spec(sp)
+	out_sp := sp if (ok_e && !e.binary && !e.tabular) else engine.spec_of_id(.Json)
+	txt, _, werr := engine.write(&rdoc, out_sp, {}, alloc)
+	if werr != nil && out_sp != engine.spec_of_id(.Json) {
+		delete(txt, alloc)
+		txt, _, werr = engine.write(&rdoc, engine.spec_of_id(.Json), {}, alloc)
+	}
+	if werr != nil {
+		delete(txt, alloc)
+		return src, false
+	}
+	return txt, true
+}
+
 quarantine_write_invalid :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,
 	display: string,
 	entries: []engine.Check_Error,
 	src: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
@@ -294,15 +457,43 @@ quarantine_write_invalid :: proc(
 	}
 	defer free_problem_entries(me, owned_ptrs, alloc)
 
+	rec_text, rec_owned := redact_record_bytes(src, sp, ro, redact_paths, alloc)
+	defer if rec_owned { delete(rec_text, alloc) }
+
 	tt: engine.Write_Token_Tape
-	if !quarantine_begin_entry(&tt, rec_no, at_str, src, alloc) {
+	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, alloc) {
 		engine.token_tape_drop(&tt)
 		qw.write_failed = true
 		return false
 	}
 	defer engine.token_tape_drop(&tt)
 	popts := model.Problem_Opts{redact_paths = redact_paths}
-	if model.write_problem_tokens(&tt, me, "Invalid input", 422, "", false, alloc, popts) != nil {
+	ok := engine.token_tape_take(&tt, .Object, "") == nil &&
+		tt_kv(&tt, "title", .String, "Invalid input") &&
+		tt_kv(&tt, "status", .Number, "422") &&
+		engine.token_tape_take(&tt, .Key, "errors") == nil &&
+		engine.token_tape_take(&tt, .Array, "") == nil
+	for e, idx in me {
+		if !ok { break }
+		msg: string
+		if len(redact_paths) > 0 && pointer_matches_redact(e.pointer, redact_paths) {
+			msg, _ = model.entry_message(e, alloc, popts)
+		} else if idx < len(entries) {
+			msg, _ = schema.error_message(entries[idx], alloc)
+		} else {
+			msg, _ = model.entry_message(e, alloc, popts)
+		}
+		ok = engine.token_tape_take(&tt, .Object, "") == nil &&
+			tt_kv(&tt, "pointer", .String, e.pointer) &&
+			tt_kv(&tt, "code", .String, model.error_code(e.kind)) &&
+			tt_kv(&tt, "message", .String, msg) &&
+			engine.token_tape_take(&tt, .Close, "") == nil
+		delete(msg, alloc)
+	}
+	ok = ok &&
+		engine.token_tape_take(&tt, .Close, "") == nil &&
+		engine.token_tape_take(&tt, .Close, "") == nil
+	if !ok {
 		qw.write_failed = true
 		return false
 	}
@@ -384,7 +575,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	rc := Ref_Ctx{dir = dir, alloc = alloc}
 	sp := o.from_spec if (o.command == .Schema && o.has_from) else engine.spec_of_id(.Json)
 	if !(o.command == .Schema && o.has_from) {
-		if se, _, ok := engine.format_of_path(path); ok { sp = se.spec }
+		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }
 	}
 	base_uri := path
 	base_uri_owned := false
@@ -458,12 +649,32 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		}
 	}
 	if cerr.kind != .None {
+		err_path := path
+		err_data := data
+		err_sp := sp
+		err_binary := se.binary
+		ref_owned: []u8
+		defer delete(ref_owned, alloc)
+		if len(cerr.file) > 0 && cerr.file != path {
+			err_path = cerr.file
+			err_data = nil
+			if rf, rerr := os.read_entire_file(cerr.file, alloc); rerr == nil {
+				ref_owned = rf
+				err_data = rf
+			}
+			if rsp, _, fmt_ok := detect_path_format(cerr.file); fmt_ok {
+				err_sp = rsp
+				if rse, ok2 := engine.entry_of_spec(rsp); ok2 {
+					err_binary = rse.binary
+				}
+			}
+		}
 		if cerr.kind == .Parse && cerr.tape_err != nil {
-			_ = print_tape_error(stderr_w, path, cerr.tape_err, data, sp)
-		} else if cerr.at != tape.NO_BYTE && !se.binary && len(data) > 0 {
-			print_located_error(stderr_w, "stury: error: schema", path, data, cerr.at, cerr.message)
+			_ = print_tape_error(stderr_w, err_path, cerr.tape_err, err_data, err_sp)
+		} else if cerr.at != tape.NO_BYTE && !err_binary && len(err_data) > 0 {
+			print_located_error(stderr_w, "stury: error: schema", err_path, err_data, cerr.at, cerr.message)
 		} else {
-			fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", path, cerr.message)
+			fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", err_path, cerr.message)
 		}
 		schema.error_destroy(&cerr)
 		return nil, {}, false
@@ -503,6 +714,8 @@ report_format_error :: proc(
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	to_sp: engine.Spec = nil,
+	ro: tape.Options = {},
 ) -> int {
 	switch err in ferr {
 	case tape.Error:
@@ -512,7 +725,16 @@ report_format_error :: proc(
 			osink.failed, osink.io_err = true, ioe
 			return EXIT_USAGE
 		}
-		msg := write_error_string(err, alloc)
+		msg: string
+		if _, is_ref := err.(engine.Write_Refused); is_ref && sp != nil && len(src) > 0 {
+			if doc, berr := engine.build(src, sp, ro, alloc); berr == nil {
+				defer tape.destroy_document(&doc)
+				msg = write_error_string_ctx(err, &doc, to_sp, alloc)
+			}
+		}
+		if msg == "" {
+			msg = write_error_string_ctx(err, nil, to_sp, alloc)
+		}
 		fmt.wprintf(stderr_w, "stury: error (%s): %s\n", display, msg)
 		delete(msg, alloc)
 		return EXIT_RUNTIME

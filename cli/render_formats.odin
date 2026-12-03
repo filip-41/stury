@@ -190,7 +190,7 @@ emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Writ
 	if _, werr := engine.write_to(dst, doc, to, wopts, alloc); werr != nil {
 		if sink_w.procedure == nil { resize(out, saved) }
 		if _, is_r := werr.(engine.Write_Refused); is_r { return false, true, "" }
-		return false, false, write_error_string(werr, alloc)
+		return false, false, write_error_string_ctx(werr, doc, to, alloc)
 	}
 	return true, false, ""
 }
@@ -260,7 +260,7 @@ write_value_as_format :: proc(
 	} else {
 		_, werr = engine.write_to(dst, &doc, to, wopts, alloc)
 	}
-	if werr != nil { return false, write_error_string(werr, alloc) }
+	if werr != nil { return false, write_error_string_ctx(werr, &doc, to, alloc) }
 	return true, ""
 }
 
@@ -273,17 +273,156 @@ write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 	return true
 }
 
-write_error_string :: proc(werr: engine.Write_Error, alloc: runtime.Allocator) -> string {
+@(private = "file")
+append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) {
+	strings.write_byte(sb, '/')
+	for i := 0; i < len(seg); i += 1 {
+		switch seg[i] {
+		case '~': strings.write_string(sb, "~0")
+		case '/': strings.write_string(sb, "~1")
+		case:     strings.write_byte(sb, seg[i])
+		}
+	}
+}
+
+@(private = "file")
+append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Reader, it: ^tape.Children, ck: tape.Node_Index, alloc: runtime.Allocator) -> bool {
+	if ck != tape.NO_NODE {
+		room := max(tape.text_room(doc, ck), 1)
+		buf, aerr := make([]u8, room, alloc)
+		if aerr != nil { return false }
+		defer delete(buf, alloc)
+		txt, tok := tape.node_text(doc, ck, buf)
+		if !tok { return false }
+		append_pointer_seg(sb, txt)
+		return true
+	}
+	if it.keys_n != 0 {
+		kt := tape.cell_key(r, it^)
+		room := max(tape.text_room(doc, kt), 1)
+		buf, aerr := make([]u8, room, alloc)
+		if aerr != nil { return false }
+		defer delete(buf, alloc)
+		txt, tok := tape.node_text(doc, kt, buf)
+		if !tok { return false }
+		append_pointer_seg(sb, txt)
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: runtime.Allocator) -> (path: string, owned: bool) {
+	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) {
+		return "", false
+	}
+	if target == tape.ROOT {
+		return "/", false
+	}
+	sb := strings.builder_make(alloc)
+	r := tape.Reader{doc = doc}
+	cur := tape.ROOT
+	for cur != target && int(cur) < len(doc.nodes) {
+		n := doc.nodes[cur]
+		if n.kind != .Array && n.kind != .Object { break }
+		it, _, cerr := tape.children(r, cur, alloc)
+		if cerr != nil { break }
+		found := false
+		idx := 0
+		for {
+			ck, cv, p := tape.next_child(r, &it, .All)
+			if p != .Found { break }
+			if ck == target {
+				if n.kind == .Object {
+					_ = append_doc_key_seg(&sb, doc, r, &it, ck, alloc)
+				}
+				found = true
+				cur = target
+				break
+			}
+			after := tape.node_after(doc, cv)
+			if cv <= target && target < after {
+				if n.kind == .Object {
+					if !append_doc_key_seg(&sb, doc, r, &it, ck, alloc) {
+						fmt.sbprintf(&sb, "/%d", idx)
+					}
+				} else {
+					fmt.sbprintf(&sb, "/%d", idx)
+				}
+				cur = cv
+				found = true
+				break
+			}
+			idx += 1
+		}
+		tape.destroy_children(&it)
+		if !found { break }
+	}
+	if strings.builder_len(sb) == 0 {
+		strings.builder_destroy(&sb)
+		return "/", false
+	}
+	return strings.to_string(sb), true
+}
+
+@(private = "file")
+refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: engine.Spec) -> string {
+	msgs := [engine.Write_Refusal]string{
+		.No_Spelling = "value cannot be spelled in target format",
+		.Not_A_Table = "target format requires an array of table rows",
+		.Row_Keys    = "row keys do not match table header",
+		.Partial     = "cannot write partial value",
+		.Malformed   = "malformed output sequence",
+	}
+	has_node := doc != nil && e.node != tape.NO_NODE && int(e.node) < len(doc.nodes)
+	if e.why == .Not_A_Table && has_node {
+		nk := doc.nodes[e.node].kind
+		if e.node != tape.ROOT && (nk == .Array || nk == .Object) {
+			return "nested array or object cannot be spelled as a table cell"
+		}
+		return msgs[e.why]
+	}
+	if e.why != .No_Spelling || !has_node || to == nil {
+		return msgs[e.why]
+	}
+	te, ok := engine.entry_of_spec(to)
+	if !ok { return msgs[e.why] }
+	nk := doc.nodes[e.node].kind
+	switch te.family {
+	case .Toml:
+		if e.node == tape.ROOT && nk != .Object { return "TOML root must be an object" }
+		if nk == .Null { return "TOML does not support null values" }
+		if nk == .Number { return "number cannot be represented in TOML" }
+		if nk == .String { return "string cannot be represented in TOML" }
+	case .Xml:
+		if e.node == tape.ROOT && nk != .Object { return "XML requires a single-key root object" }
+		if nk == .Null { return "null cannot be spelled in XML" }
+		if nk == .String { return "invalid XML name or character" }
+	case .Html:
+		if e.node == tape.ROOT && nk != .Object { return "HTML requires a root object" }
+	case .Json:
+		if nk == .Number { return "non-finite number cannot be spelled in JSON" }
+		if nk == .String { return "invalid UTF-8 string cannot be spelled in JSON" }
+	case .Yaml:
+		if nk == .Number { return "number cannot be spelled in target YAML dialect" }
+		if nk == .True || nk == .False || nk == .Null { return "non-string scalar cannot be spelled in target YAML dialect" }
+	case .Dsv:
+		if nk == .Null { return "lone null cell cannot be spelled in delimited format" }
+		if nk == .String { return "cell contains characters unspellable in target delimited format" }
+	case .Cbor, .Msgpack:
+	}
+	return msgs[e.why]
+}
+
+write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator) -> string {
 	#partial switch e in werr {
 	case engine.Write_Refused:
-		msgs := [engine.Write_Refusal]string{
-			.No_Spelling = "value cannot be spelled in target format",
-			.Not_A_Table = "target format requires an array of table rows",
-			.Row_Keys    = "row keys do not match table header",
-			.Partial     = "cannot write partial value",
-			.Malformed   = "malformed output sequence",
+		reason := refusal_reason_text(e, doc, to)
+		if path, pown := node_pointer_path(doc, e.node, alloc); path != "" {
+			defer if pown { delete(path, alloc) }
+			return fmt.aprintf("%s at %s", reason, path, allocator = alloc)
 		}
-		return strings.clone(msgs[e.why], alloc)
+		return strings.clone(reason, alloc)
 	case tape.Bad_Option:
 		return fmt.aprintf("invalid option: %s", e.option, allocator = alloc)
 	case runtime.Allocator_Error:
@@ -292,4 +431,8 @@ write_error_string :: proc(werr: engine.Write_Error, alloc: runtime.Allocator) -
 		return fmt.aprintf("I/O error: %v", e, allocator = alloc)
 	}
 	return strings.clone("write failed", alloc)
+}
+
+write_error_string :: proc(werr: engine.Write_Error, alloc: runtime.Allocator) -> string {
+	return write_error_string_ctx(werr, nil, nil, alloc)
 }

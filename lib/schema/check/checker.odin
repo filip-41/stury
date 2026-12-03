@@ -480,6 +480,7 @@ scalar_passes_record :: proc(h: ^Checker, rec_idx: i32, t: tape.Token) -> bool {
 
 @(private)
 judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, text: string, t: tape.Token, plain_num: spell.Number, has_plain_num: bool) -> (fails: rules.Failures) {
+	if l.kinds == {} { return {.Not_Allowed} }
 	// A byte string is a JSON Schema string.
 	kind := .String if token_kind == .Bytes else token_kind
 	#partial switch kind {
@@ -637,6 +638,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 
 @(private)
 key_fails_leaf :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> rules.Failures {
+	if l.kinds == {} { return {.Not_Allowed} }
 	fails: rules.Failures
 	if .String not_in l.kinds {
 		fails += {.Wrong_Kind}

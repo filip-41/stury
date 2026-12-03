@@ -207,49 +207,49 @@ value_before_comma :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $
 // The state at a byte `st_value` refused, in a spec past RFC 8259: a run of comments or an array's close after a
 // trailing comma. Any other byte faults.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_spec_value :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_spec_value :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	if opens_run(p, end, S) {
 		// A run after an array's comma starts after the value before the comma, whose line it may share.
 		if v := value_before_comma(w, p); v != nil {
 			w.resume = p
-			return #must_tail st_comments_member(v, end, d, ind, w, s0, s1, s2, m, on)
+			return #must_tail st_comments_member(v, end, d, ind, w, s0, s1, s2, m, on, T)
 		}
-		return #must_tail st_comments_value(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_comments_value(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 	// An array's close where a value must start follows a comma, or comments after the open bracket.
 	if p[0] == ']' && d & 1 == 0 && d >= 2 {
-		return #must_tail st_close(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_close(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
-	return #must_tail st_bad_value(p, end, d, ind, w, s0, s1, s2, m, on)
+	return #must_tail st_bad_value(p, end, d, ind, w, s0, s1, s2, m, on, T)
 }
 
 // The state at a byte `st_key` refused, in a spec past RFC 8259: a run of comments, the object's close after a trailing
 // comma, or one of JSON5's own keys. Any other byte faults.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_spec_key :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_spec_key :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	if opens_run(p, end, S) {
 		if v := value_before_comma(w, p); v != nil {
 			w.resume = p
-			return #must_tail st_comments_member(v, end, d, ind, w, s0, s1, s2, m, on)
+			return #must_tail st_comments_member(v, end, d, ind, w, s0, s1, s2, m, on, T)
 		}
-		return #must_tail st_comments_key(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_comments_key(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 	if p[0] == '}' {
-		return #must_tail st_close(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_close(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 	when S == .Json5 {
-		return #must_tail st_key5(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_key5(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	} else {
-		return #must_tail st_bad_key(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_bad_key(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 }
 
 // The state at the byte past white space that `st_colon` refused after a key, in a spec past RFC 8259: a run of
 // comments before the colon. Any other byte faults.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_spec_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_spec_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	if opens_run(p, end, S) {
-		return #must_tail st_comments_colon(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_comments_colon(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 	kind := piece_short(w, p, end, .Bad_Char)
 	return fault(w, hook.Regs{s0, s1, s2}, p, kind, .Colon if kind == .Bad_Char else .None)
@@ -258,11 +258,11 @@ st_spec_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, i
 // The state after the value ending at `p` whose next byte past JSON white space the states after a value refused, in a
 // spec past RFC 8259: a run of comments. Any other byte faults.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_spec_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_spec_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	q := kernel.skip_ws(p, end)
 	if opens_run(q, end, S) {
 		w.resume = q
-		return #must_tail st_comments_after(p, end, d, ind, w, s0, s1, s2, m, on)
+		return #must_tail st_comments_after(p, end, d, ind, w, s0, s1, s2, m, on, T)
 	}
 	kind := piece_short(w, q, end, .Bad_Char)
 	return fault(w, hook.Regs{s0, s1, s2}, q, kind, after_detail(q, d) if kind == .Bad_Char else .None)
@@ -342,60 +342,60 @@ comments_before :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C),
 // The state at a comment where a value must start. Each comment of the run is a `Comment`, or the array's
 // `Comment_Foot` before its close. Then reads the value.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_comments_value :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_comments_value :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, done, result := comments_before(w, on, &hs, p, end, ']' if d & 1 == 0 && d >= 2 else 0, RUN_VALUE)
 	if done {
 		return result
 	}
-	return #must_tail st_value(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_value(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a comment where an object's key must start. Each comment of the run is a `Comment`, or the object's
 // `Comment_Foot` before its close. Then reads the key.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_comments_key :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_comments_key :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, done, result := comments_before(w, on, &hs, p, end, '}', RUN_KEY)
 	if done {
 		return result
 	}
-	return #must_tail st_key(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_key(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state at a comment between a key and its colon. Each comment of the run is a `Comment`. Then reads the colon.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_comments_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_comments_colon :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, done, result := comments_before(w, on, &hs, p, end, 0, RUN_COLON)
 	if done {
 		return result
 	}
-	return #must_tail st_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_colon(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // The state right after the value ending at `p`, where a run of comments starts at `w.resume`. Reads the run, and one
 // comma in it, then the next token.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_comments_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_comments_after :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, comma, done, result := comments_read(w, on, &hs, p, end, ']' | u8(d & 1) << 5, false, RUN_AFTER)
 	if done {
 		return result
 	}
 	if comma {
-		return #must_tail st_member_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+		return #must_tail go_member_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 	}
-	return #must_tail st_after_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_after_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }
 
 // `st_comments_after` where the run starts past the comma after the value.
 @(private, cold, enable_target_feature = STATE_FEATURES)
-st_comments_member :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+st_comments_member :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, _, done, result := comments_read(w, on, &hs, p, end, ']' | u8(d & 1) << 5, true, RUN_AFTER)
 	if done {
 		return result
 	}
-	return #must_tail st_member_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on)
+	return #must_tail go_member_ws(q, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
 }

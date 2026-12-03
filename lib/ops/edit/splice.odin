@@ -13,6 +13,7 @@ Splice_Flag :: enum u8 {
 	Subtree_Only,
 	Full_Rewalk,
 	Rewritten,
+	End_Insert,
 }
 
 Splice_Flags :: bit_set[Splice_Flag; u8]
@@ -128,6 +129,15 @@ sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
 		}
 		if a.hi != b.hi {
 			return a.hi < b.hi if !am else a.hi > b.hi
+		}
+		if !am && a.lo == a.hi {
+			ae, be := .End_Insert in a.flags, .End_Insert in b.flags
+			if ae != be {
+				return ae
+			}
+			if a.base_node != b.base_node && a.base_node != tape.NO_NODE && b.base_node != tape.NO_NODE {
+				return a.base_node > b.base_node if ae else a.base_node < b.base_node
+			}
 		}
 		return a.seq < b.seq
 	}, raw_data(splices))
@@ -600,6 +610,7 @@ push_splice :: proc(
 	full_rewalk := false,
 	rewritten := false,
 	moves: []Move = nil,
+	end_insert := false,
 ) -> runtime.Allocator_Error {
 	flags: Splice_Flags
 	if subtree_only {
@@ -610,6 +621,9 @@ push_splice :: proc(
 	}
 	if rewritten {
 		flags += {.Rewritten}
+	}
+	if end_insert {
+		flags += {.End_Insert}
 	}
 	_, err := append(splices, Splice{
 		lo        = lo,

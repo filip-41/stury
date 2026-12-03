@@ -299,6 +299,7 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 // scalars, so no container is a member.
 @(require_results)
 judge_container :: #force_inline proc "contextless" (l: ^Leaf, want: Kind) -> (fails: Failures) {
+	if l.kinds == {} { return {.Not_Allowed} }
 	if want not_in l.kinds { fails += {.Wrong_Kind} }
 	if l.has_enum { fails += {.Not_A_Member} }
 	return

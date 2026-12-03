@@ -557,3 +557,57 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 	testing.expect_value(t, inf_doc.nodes[i_n].kind, tape.Kind.Null)
 }
 
+@(test)
+void_element_attr_edit_preserves_following_whitespace :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Repro: editing an attribute on a void `<img>` (both `.Replaced` null+fact and `.Ancestor` fact-only)
+	// must NOT excise the following whitespace `#text` node before `<b>`.
+	out, err := edited(`<p><img src=a.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		himg := edit.handle_for_base(ov, at_node(d, "p", "img")) or_return
+		edit.set(ov, himg, edit.val_null()) or_return
+		return edit.set_fact(ov, himg, .Attribute, {"b.png"}, "src")
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, `<p><img src=b.png alt=""> <b>y</b></p>`)
+
+	out, err = edited(`<p><img src=a.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		himg := edit.handle_for_base(ov, at_node(d, "p", "img")) or_return
+		return edit.set_fact(ov, himg, .Attribute, {"b.png"}, "src")
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, `<p><img src=b.png alt=""> <b>y</b></p>`)
+
+	// Full document mode (`<!DOCTYPE html>...`) with `<br>` and foreign self-closing `<path/>`.
+	out, err = edited(`<!DOCTYPE html><html><body><p><br> <b>y</b></p></body></html>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hbr := edit.handle_for_base(ov, at_node(d, "html", "body", "p", "br")) or_return
+		edit.set(ov, hbr, edit.val_null()) or_return
+		return edit.set_fact(ov, hbr, .Attribute, {"sep"}, "class")
+	}, .Html)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, `<!DOCTYPE html><html><body><p><br class="sep"> <b>y</b></p></body></html>`)
+
+	out, err = edited(`<svg><path d="M0"/> <rect/></svg>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		hp := edit.handle_for_base(ov, at_node(d, "svg", "path")) or_return
+		edit.set(ov, hp, edit.val_null()) or_return
+		return edit.set_fact(ov, hp, .Attribute, {"M1"}, "d")
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, `<svg><path d="M1"/> <rect/></svg>`)
+
+	// Repeated HTML elements wrapping child elements: attribute update via grouped array `Base_Ref` splices cleanly.
+	out, err = edited(`<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/b"><span>2</span></a></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		div := at_node(d, "div")
+		a0, _ := nth_member(d, div, "a", 0)
+		a1, _ := nth_member(d, div, "a", 1)
+		ha0 := edit.handle_for_base(ov, a0) or_return
+		r0 := edit.new_node(ov, edit.val_base_ref(a0)) or_return
+		r1 := edit.new_node(ov, edit.val_base_ref(a1)) or_return
+		edit.set_fact(ov, r1, .Attribute, {"/sale"}, "href") or_return
+		return edit.set(ov, ha0, edit.val_array({r0, r1}))
+	})
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, out, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/sale"><span>2</span></a></div>`)
+}
+

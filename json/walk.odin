@@ -123,7 +123,8 @@ indent_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) ->
 	}
 }
 
-// The kernel tier the states are built for. The floor, as the walk's 16-byte reads gain nothing from a wider tier.
+// The kernel tier the floor states are built for. On `amd64`, whole-text (`!LAX`) walks dispatch into `.V3` hot states
+// once at entry when `w.tier == .V3`.
 @(private)
 STATE_TIER :: kernel.Tier(0)
 
@@ -312,29 +313,65 @@ when .Address in ODIN_SANITIZER_FLAGS {
 	}
 }
 
-@(private)
-enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+@(private = "file")
+enter_tier :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	when .Address in ODIN_SANITIZER_FLAGS {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-			return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
+			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
+				return st_value_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+			} else {
+				return st_value(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+			}
 		}
 		return call_state(thunk, p, end, 0, ind, w, s0, s1, s2, m)
 	} else {
-		return st_value(p, end, 0, ind, w, s0, s1, s2, m, on)
+		when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
+			return st_value_v3(p, end, 0, ind, w, s0, s1, s2, m, on, T)
+		} else {
+			return st_value(p, end, 0, ind, w, s0, s1, s2, m, on, T)
+		}
+	}
+}
+
+@(private)
+enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
+	when ODIN_ARCH == .amd64 && !LAX {
+		if w.tier == .V3 {
+			return enter_tier(p, end, ind, w, s0, s1, s2, m, on, .V3)
+		}
+	}
+	return enter_tier(p, end, ind, w, s0, s1, s2, m, on, STATE_TIER)
+}
+
+@(private = "file")
+enter_member_tier :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
+			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
+				return st_member_ws_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+			} else {
+				return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
+			}
+		}
+		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, m)
+	} else {
+		when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
+			return st_member_ws_v3(p, end, d, ind, w, s0, s1, s2, m, on, T)
+		} else {
+			return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on, T)
+		}
 	}
 }
 
 // `enter` past a comma in the container `d` names, as a walk of a seam starts.
 @(private)
 enter_member :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	when .Address in ODIN_SANITIZER_FLAGS {
-		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
-			return st_member_ws(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on)
+	when ODIN_ARCH == .amd64 && !LAX {
+		if w.tier == .V3 {
+			return enter_member_tier(p, end, d, ind, w, s0, s1, s2, m, on, .V3)
 		}
-		return call_state(thunk, p, end, d, ind, w, s0, s1, s2, m)
-	} else {
-		return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on)
 	}
+	return enter_member_tier(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER)
 }
 
 // Judges the value at `p`, opened in the level `d` names with gap slot `m`, with no hooks, as the root of the same

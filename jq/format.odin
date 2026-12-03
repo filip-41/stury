@@ -260,7 +260,7 @@ format_row :: proc(m: ^Machine, v: query.Value, csv: bool) -> (res: query.Value,
 			append(&out, "true")
 		case .Number:
 			if !math.is_nan(query.as_f64(x)) {
-				query.write_number(h, &out, x, jq_double) or_return
+				query.write_json(h, &out, x, {double = jq_double, too_deep = TOO_DEEP}) or_return
 			}
 		case .String:
 			s := query.text_of(x)

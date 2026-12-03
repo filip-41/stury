@@ -567,7 +567,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 }
 
 @(private)
-append_toml_line_splice :: proc(cx: ^Section_Cx, pos: u64, txt: []u8, base_node: tape.Node_Index) -> edit.Error {
+append_toml_line_splice :: proc(cx: ^Section_Cx, pos: u64, txt: []u8, base_node: tape.Node_Index, end_insert := false) -> edit.Error {
 	out_txt := txt
 	if pos > 0 && pos <= u64(len(cx.src)) && cx.src[pos - 1] != '\n' {
 		prefixed := make([dynamic]u8, 0, len(cx.eol) + len(txt), cx.allocator) or_return
@@ -576,7 +576,7 @@ append_toml_line_splice :: proc(cx: ^Section_Cx, pos: u64, txt: []u8, base_node:
 		delete(txt, cx.allocator)
 		out_txt = prefixed[:]
 	}
-	edit.push_splice(cx.splices, pos, pos, out_txt, base_node, full_rewalk = true) or_return
+	edit.push_splice(cx.splices, pos, pos, out_txt, base_node, full_rewalk = true, end_insert = end_insert) or_return
 	return nil
 }
 

@@ -101,28 +101,43 @@ holds_marker :: proc(src: []u8) -> bool {
 }
 
 @(private)
-spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.Style, out: ^[dynamic]u8) -> Edit_Error {
+spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.Style, out: ^[dynamic]u8, skip_root_tags := false) -> Edit_Error {
 	if n.val.kind == .Base_Ref && len(n.facts) == 0 && !cx.opts.reflow {
 		v := u32(n.val.base_ref)
 		if int(v) < len(cx.doc.nodes) {
-			basis := basis_of(cx, v)
-			src := cx.src[cx.lo[v]:cx.hi[v]]
-			pair := cx.doc.nodes[v].kind == .Object && (cx.flags[v] & {.Flow, .Bracket} == {.Flow})
-			if pair { append(out, '{') or_return }
-			for ls := 0; ls < len(src); {
-				nl := bytes.index_byte(src[ls:], '\n')
-				stop := len(src) if nl < 0 else ls + nl + 1
-				line := src[ls:stop]
-				if ls > 0 {
-					cut := 0
-					for cut < basis && cut < len(line) && line[cut] == ' ' { cut += 1 }
-					line = line[cut:]
+			tag_span: []u8
+			if !skip_root_tags {
+				for f in tape.facts_of(cx.doc, tape.Node_Index(v)) {
+					if f.kind == .Tag {
+						tag_span = tape.span_bytes(cx.doc, f.lo, f.n)
+						break
+					}
 				}
-				append(out, ..line) or_return
-				ls = stop
 			}
-			if pair { append(out, '}') or_return }
-			return nil
+			if len(tag_span) == 0 || !is_block(cx, v) {
+				basis := basis_of(cx, v)
+				src := cx.src[cx.lo[v]:cx.hi[v]]
+				if len(tag_span) > 0 {
+					append(out, ..tag_span) or_return
+					if len(src) > 0 { append(out, ' ') or_return }
+				}
+				pair := cx.doc.nodes[v].kind == .Object && (cx.flags[v] & {.Flow, .Bracket} == {.Flow})
+				if pair { append(out, '{') or_return }
+				for ls := 0; ls < len(src); {
+					nl := bytes.index_byte(src[ls:], '\n')
+					stop := len(src) if nl < 0 else ls + nl + 1
+					line := src[ls:stop]
+					if ls > 0 {
+						cut := 0
+						for cut < basis && cut < len(line) && line[cut] == ' ' { cut += 1 }
+						line = line[cut:]
+					}
+					append(out, ..line) or_return
+					ls = stop
+				}
+				if pair { append(out, '}') or_return }
+				return nil
+			}
 		}
 	}
 
@@ -193,7 +208,8 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 		}
 	}
 
-	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, {}, cx.a) or_return
+	mat_opts := edit.Materialize_Options{flags = {.Skip_Root_Tags}} if skip_root_tags else edit.Materialize_Options{}
+	tmp_doc := edit.materialize_subtree(cx.ov, h, tape.NO_NODE, mat_opts, cx.a) or_return
 	defer tape.destroy_document(&tmp_doc)
 	step_ind := u8(0) if style == .Flow else (u8(cx.opts.indent) if cx.opts.indent > 0 else 2)
 	encoded, _, werr := write(&tmp_doc, cx.spec, {indent = step_ind, format = cx.yaml_opts}, cx.a)

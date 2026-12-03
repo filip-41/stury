@@ -28,17 +28,33 @@ when !NO_SIMD {
 	}
 
 	@(private = "file", require_results)
-	string_stops_block :: #force_inline proc "contextless" (b: kernel.Block, $quote: u8) -> kernel.Block {
-		return {string_stops(b[0], quote), string_stops(b[1], quote), string_stops(b[2], quote), string_stops(b[3], quote)}
+	string_stops32 :: #force_inline proc "contextless" (v: #simd[32]u8, $quote: u8) -> #simd[32]u8 {
+		H :: #simd[32]u8
+		return simd.bit_or(simd.bit_or(simd.lanes_eq(v, H(quote)), simd.lanes_eq(v, H('\\'))), kernel.control_or_high32(v, false))
 	}
 
 	@(private = "file", require_results)
-	control_or_high_block :: #force_inline proc "contextless" (b: kernel.Block) -> kernel.Block {
-		return {
-			kernel.control_or_high16(b[0], false),
-			kernel.control_or_high16(b[1], false),
-			kernel.control_or_high16(b[2], false),
-			kernel.control_or_high16(b[3], false),
+	string_stops_block :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Block, $quote: u8) -> kernel.Block {
+		when ODIN_ARCH == .amd64 && T != STATE_TIER {
+			h := transmute([2]#simd[32]u8)b
+			return transmute(kernel.Block)[2]#simd[32]u8{string_stops32(h[0], quote), string_stops32(h[1], quote)}
+		} else {
+			return {string_stops(b[0], quote), string_stops(b[1], quote), string_stops(b[2], quote), string_stops(b[3], quote)}
+		}
+	}
+
+	@(private = "file", require_results)
+	control_or_high_block :: #force_inline proc "contextless" ($T: kernel.Tier, b: kernel.Block) -> kernel.Block {
+		when ODIN_ARCH == .amd64 && T != STATE_TIER {
+			h := transmute([2]#simd[32]u8)b
+			return transmute(kernel.Block)[2]#simd[32]u8{kernel.control_or_high32(h[0], false), kernel.control_or_high32(h[1], false)}
+		} else {
+			return {
+				kernel.control_or_high16(b[0], false),
+				kernel.control_or_high16(b[1], false),
+				kernel.control_or_high16(b[2], false),
+				kernel.control_or_high16(b[3], false),
+			}
 		}
 	}
 }
@@ -47,7 +63,7 @@ when !NO_SIMD {
 // printable ASCII (`ok == true`). Otherwise `escaped` tells whether a backslash came first, with `stop` at it, or else
 // `stop` is at the control or non-ASCII byte, or nil when no stop appeared within 32 bytes.
 @(private, require_results)
-string_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (q, stop: [^]u8, ok, escaped: bool) #no_bounds_check {
+string_short :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8, $quote: u8) -> (q, stop: [^]u8, ok, escaped: bool) #no_bounds_check {
 	if intrinsics.ptr_sub(end, p) <= 32 {
 		return nil, nil, false, false
 	}
@@ -71,6 +87,16 @@ string_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> 
 			}
 		}
 		return nil, nil, false, false
+	} else when ODIN_ARCH == .amd64 && T != STATE_TIER {
+		bits := transmute(u32)simd.extract_msbs(string_stops32(kernel.load32(p[1:]), quote))
+		if bits == 0 {
+			return nil, nil, false, false
+		}
+		k := u64(intrinsics.count_trailing_zeros(bits))
+		if p[1 + k] != quote {
+			return nil, p[1 + k:], false, p[1 + k] == '\\'
+		}
+		return p[2 + k:], nil, true, false
 	} else {
 		k := kernel.first_lane16(string_stops(kernel.load16(p[1:]), quote))
 		if k == 16 {
@@ -92,9 +118,26 @@ string_short :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> 
 // of `w0` is zero so one `utf8_window` catches any sequence truncated at `k - 1` (including `k = 13..15`); for
 // `16 <= k < 32`, `w1` holds zeros from `k - 16` on.
 @(private, require_results)
-string_utf8 :: #force_inline proc "contextless" (p: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
+string_utf8 :: #force_inline proc "contextless" ($T: kernel.Tier, p: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
 	when NO_SIMD {
 		return nil, false
+	} else when ODIN_ARCH == .amd64 && T != STATE_TIER {
+		H :: #simd[32]u8
+		v := kernel.load32(p[1:])
+		sv := simd.bit_or(simd.bit_or(simd.lanes_eq(v, H('"')), simd.lanes_eq(v, H('\\'))), simd.lanes_lt(v, H(0x20)))
+		bits := transmute(u32)simd.extract_msbs(sv)
+		if bits == 0 {
+			return nil, false
+		}
+		k := u64(intrinsics.count_trailing_zeros(bits))
+		if p[1 + k] != '"' {
+			return nil, false
+		}
+		w := simd.bit_and(v, simd.lanes_lt(simd.indices(H), H(u8(k))))
+		if !kernel.all_zero(kernel.utf8_window32(T, w)) {
+			return nil, false
+		}
+		return p[2 + k:], true
 	} else {
 		stops :: #force_inline proc "contextless" (v: V) -> V {
 			return simd.bit_or(simd.bit_or(simd.lanes_eq(v, V('"')), simd.lanes_eq(v, V('\\'))), simd.lanes_lt(v, V(0x20)))
@@ -132,29 +175,34 @@ PROBE_MAX :: 32
 #assert(PROBE_MAX >= 32)
 
 // One past the closing quote of the key at `p` when it closes within `PROBE_MAX` bytes as printable ASCII
-// (`ok == true`). Otherwise `escaped` and `stop` match `string_short`. Reads byte by byte, as keys are short and a
-// vector's mask waits on its reduction.
+// (`ok == true`). Otherwise `escaped` and `stop` match `string_short`. Reads byte by byte on 16-byte tiers (where a
+// vector mask waits on reduction), and uses a single 32-byte AVX2 probe on amd64 `.V3` (eliminating length-dependent
+// branch mispredictions and shrinking `st_key_v3` / `st_member_run_v3` for x86's 32 KB L1I).
 @(private, require_results)
-string_probe :: #force_inline proc "contextless" (p, end: [^]u8) -> (q, stop: [^]u8, ok, escaped: bool) #no_bounds_check {
-	if intrinsics.ptr_sub(end, p) <= PROBE_MAX {
-		return nil, nil, false, false
-	}
-	probe_offset :: #force_inline proc "contextless" (p: [^]u8) -> int #no_bounds_check {
-		#unroll for k in 1 ..= PROBE_MAX {
-			if intrinsics.expect(STOP[p[k]] != 0, false) {
-				return k
-			}
+string_probe :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8) -> (q, stop: [^]u8, ok, escaped: bool) #no_bounds_check {
+	when ODIN_ARCH == .amd64 && T != STATE_TIER {
+		return string_short(T, p, end, '"')
+	} else {
+		if intrinsics.ptr_sub(end, p) <= PROBE_MAX {
+			return nil, nil, false, false
 		}
-		return 0
+		probe_offset :: #force_inline proc "contextless" (p: [^]u8) -> int #no_bounds_check {
+			#unroll for k in 1 ..= PROBE_MAX {
+				if intrinsics.expect(STOP[p[k]] != 0, false) {
+					return k
+				}
+			}
+			return 0
+		}
+		k := probe_offset(p)
+		if k == 0 {
+			return nil, nil, false, false
+		}
+		if p[k] == '"' {
+			return p[k + 1:], nil, true, false
+		}
+		return nil, p[k:], false, p[k] == '\\'
 	}
-	k := probe_offset(p)
-	if k == 0 {
-		return nil, nil, false, false
-	}
-	if p[k] == '"' {
-		return p[k + 1:], nil, true, false
-	}
-	return nil, p[k:], false, p[k] == '\\'
 }
 
 // One past the closing quote of the key read on from the backslash at `bs`, within `PROBE_MAX` bytes (`ok == true`),
@@ -192,7 +240,7 @@ key_escaped_head :: #force_inline proc "contextless" (bs, end: [^]u8) -> (q, at:
 // One past the closing quote of the string at `p`, which closes at `quote`, when it is plain ASCII, read 64 bytes a
 // step while 64 remain (`ok == true`), otherwise `escaped == true` with `escape` at the backslash, or both false.
 @(private, require_results)
-string_lean :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (q, escape: [^]u8, ok, escaped: bool) #no_bounds_check {
+string_lean :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8, $quote: u8) -> (q, escape: [^]u8, ok, escaped: bool) #no_bounds_check {
 	bs := p[1:]
 	when NO_SIMD {
 		for bs < end {
@@ -223,7 +271,7 @@ string_lean :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (
 		return nil, nil, false, false
 	} else {
 		for intrinsics.ptr_sub(end, bs) >= 64 {
-			sv := string_stops_block(kernel.load(bs), quote)
+			sv := string_stops_block(T, kernel.load(bs), quote)
 			if !kernel.any_lane(sv) {
 				bs = bs[64:]
 				continue
@@ -244,8 +292,8 @@ string_lean :: #force_inline proc "contextless" (p, end: [^]u8, $quote: u8) -> (
 // One past the closing quote `quote` of the string read on from `bs`, while its bytes are ASCII and each escape is one
 // `escape_len` accepts within a block (`ok == true`). No escape may run into the first block.
 @(private, require_results)
-string_escaped :: #force_inline proc "contextless" (bs, end: [^]u8, $quote: u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
-	q, ok, _ = string_escaped_scan(bs, end, quote, false)
+string_escaped :: #force_inline proc "contextless" ($T: kernel.Tier, bs, end: [^]u8, $quote: u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
+	q, ok, _ = string_escaped_scan(T, bs, end, quote, false)
 	return
 }
 
@@ -254,7 +302,7 @@ string_escaped :: #force_inline proc "contextless" (bs, end: [^]u8, $quote: u8) 
 // the first block closes with valid escapes and failed only on `ctl` (so `st_string_escaped_utf8` can validate UTF-8
 // without rescanning from the opening quote).
 @(private, require_results)
-string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote: u8, first_slash: bool) -> (q: [^]u8, ok, utf8_tail: bool) #no_bounds_check {
+string_escaped_scan :: #force_inline proc "contextless" ($T: kernel.Tier, bs, end: [^]u8, $quote: u8, first_slash: bool) -> (q: [^]u8, ok, utf8_tail: bool) #no_bounds_check {
 	when NO_SIMD {
 		return nil, false, false
 	} else {
@@ -263,7 +311,7 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 		// 1 when an odd run of backslashes ends the previous block, escaping the first byte of this one.
 		odd: u64
 		if !first_slash {
-			for intrinsics.ptr_sub(end, bs) >= 64 && !kernel.any_lane(string_stops_block(kernel.load(bs), quote)) {
+			for intrinsics.ptr_sub(end, bs) >= 64 && !kernel.any_lane(string_stops_block(T, kernel.load(bs), quote)) {
 				bs = bs[64:]
 			}
 		}
@@ -271,10 +319,10 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 			b := kernel.load(bs)
 			// `ctl` holds both control bytes (< 0x20) and non-ASCII bytes (>= 0x80), so non-ASCII bytes after the closing
 			// quote are masked out instead of rejecting the whole block.
-			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, quote), kernel.eq(b, '\\'), control_or_high_block(b)})
+			m := kernel.pack_n([3]kernel.Block{kernel.eq(b, quote), kernel.eq(b, '\\'), control_or_high_block(T, b)})
 			quotes, slash, ctl := m[0], m[1], m[2]
 			escaped := kernel.escaped(slash, &odd)
-			c := kernel.classes(STATE_TIER, b, ESCAPE_CLASSES)
+			c := kernel.classes(T, b, ESCAPE_CLASSES)
 			n := kernel.pack_n([4]kernel.Block{kernel.has(c, ESC_LETTER | ESC_U), kernel.has(c, ESC_U), kernel.has(c, ESC_HEX), kernel.has(c, ESC_D)})
 			letter, u, hex, d := n[0], n[1], n[2], n[3]
 			u &= escaped
@@ -283,11 +331,17 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 			// `\u` is six lanes before its low half's. Every `\u` digit is checked against `hex` in `bad`, so among valid
 			// hex digits `(b | 0x20) >= '8'` selects 8..F and `(b | 0x20) > 'b'` selects C..F with no table load.
 			half := u & (d >> 1)
-			bl := kernel.Block{
-				simd.bit_or(b[0], V(0x20)),
-				simd.bit_or(b[1], V(0x20)),
-				simd.bit_or(b[2], V(0x20)),
-				simd.bit_or(b[3], V(0x20)),
+			bl: kernel.Block
+			when ODIN_ARCH == .amd64 && T != STATE_TIER {
+				W :: #simd[64]u8
+				bl = transmute(kernel.Block)simd.bit_or(transmute(W)b, W(0x20))
+			} else {
+				bl = kernel.Block{
+					simd.bit_or(b[0], V(0x20)),
+					simd.bit_or(b[1], V(0x20)),
+					simd.bit_or(b[2], V(0x20)),
+					simd.bit_or(b[3], V(0x20)),
+				}
 			}
 			h2 := kernel.pack_n([2]kernel.Block{kernel.below(bl, '8'), kernel.below(bl, 'c')})
 			surr_ge8, surr_low := ~h2[0], ~h2[1]
@@ -316,7 +370,7 @@ string_escaped_scan :: #force_inline proc "contextless" (bs, end: [^]u8, $quote:
 				}
 				bs = bs[64:]
 				if odd == 0 {
-					for intrinsics.ptr_sub(end, bs) >= 64 && !kernel.any_lane(string_stops_block(kernel.load(bs), quote)) {
+					for intrinsics.ptr_sub(end, bs) >= 64 && !kernel.any_lane(string_stops_block(T, kernel.load(bs), quote)) {
 						bs = bs[64:]
 					}
 				}
@@ -338,7 +392,7 @@ when !NO_SIMD {
 	// printable ASCII, and `string_escaped` already proved every escape before the closing quote is valid and every
 	// `\u` has 4 hex digits, so `quotes &~ escaped` finds the exact same closing quote index `k`).
 	@(private, require_results)
-	string_escaped_utf8 :: #force_inline proc "contextless" (bs: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
+	string_escaped_utf8 :: #force_inline proc "contextless" ($T: kernel.Tier, bs: [^]u8) -> (q: [^]u8, ok: bool) #no_bounds_check {
 		b := kernel.load(bs)
 		m := kernel.pack_n([3]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\\'), kernel.below(b, 0x20)})
 		odd: u64
@@ -348,7 +402,7 @@ when !NO_SIMD {
 			return nil, false
 		}
 		u: kernel.Utf8_State
-		if !kernel.utf8_stop(STATE_TIER, b, false, &u, false, k) {
+		if !kernel.utf8_stop(T, b, false, &u, false, k) {
 			return nil, false
 		}
 		return bs[k + 1:], true

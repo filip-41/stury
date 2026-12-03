@@ -206,6 +206,9 @@ token_is_direct_node :: #force_inline proc "contextless" (t: tape.Node) -> bool 
 
 @(private)
 fast_node_at :: #force_inline proc(h: ^query.Heap, d: ^query.Doc_Block, at: tape.Node_Index) -> (query.Value, query.Status) #no_bounds_check {
+	if dv, dok := query.detach_scalar_node(h, d, at); dok {
+		return dv, .Ok
+	}
 	if intrinsics.expect(token_is_direct_node(d.doc.nodes[at]), true) {
 		d.rc += 1
 		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok

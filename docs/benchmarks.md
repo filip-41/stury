@@ -22,7 +22,8 @@ single-document serial workloads) against each peer's default CLI invocation; li
 | --- | --- | ---: | ---: | ---: | --- |
 | Extract field from NDJSON logs | 32 MiB | **31.2 ms** | **9.4 ms** | **7.5 ms** | `jaq` 227 ms (`1T`) · `jq` 245 ms (`1T`) · `gojq` 409 ms (`1T`) |
 | Validate 32 MiB NDJSON | 32 MiB | **10.6 ms** | **4.2 ms** | **4.2 ms** | `jaq` 127 ms (`1T`) · `gojq` 210 ms (`1T`) · `jq` 229 ms (`1T`) |
-| Filter rows from CSV table | 16 MiB | **72.3 ms** | **5.9 ms** | **4.5 ms** | `qsv` 35.3 ms (default) · `mlr` 176 ms (`1T`) · `jq` 220 ms (`1T`) |
+| Filter rows from CSV table (whole-row / projected) | 16 MiB | **22.7 / 65.6 ms** | **7.7 / 15.1 ms** | **6.7 / 11.2 ms** | `qsv` 35.3 ms (default) · `mlr` 176 ms (`1T`) · `jq` 220 ms (`1T`) |
+| Convert CSV to JSON (`--infer` typed / untyped) | 16 MiB | **34.0 / 26.3 ms** | **10.7 / 9.5 ms** | **8.7 / 8.5 ms** | `mlr` 283 ms (`1T`, typed) |
 | Query YAML config (`logs`) | 7.9 MiB | **19.4 ms** | — | — | `dasel` 361 ms (`1T`, `19×`) |
 | Query TOML lockfile (`uv.lock`) | 3.1 MiB | **5.3 ms** | — | — | `dasel` 40.8 ms (`1T`, `7.7×`) |
 | Count XML records (`logs.xml`) | 11.3 MiB | **13.7 ms** | — | — | `xmllint` 66.5 ms (`1T`, `4.8×`) |
@@ -33,7 +34,7 @@ single-document serial workloads) against each peer's default CLI invocation; li
 
 | Workload | `stury` | Against peers (geomean) |
 | --- | --- | --- |
-| **JSON DOM build** (11 shapes) | `1.4–25.0 GB/s` (`13.9 GB/s` 6T `logs`) | `2.35×` `yyjson` · `2.16×` `simdjson` · `2.33×` `sonic-rs` |
+| **JSON DOM build** (11 shapes, `arm64` NEON, lazy strings) | `1.4–25.0 GB/s` (`13.9 GB/s` 6T `logs`) | `2.35×` `yyjson` · `2.16×` `simdjson` (NEON) · `2.33×` `sonic-rs` |
 | **JSON Schema** (18/18 supported schemas) | up to `3.20 GB/s` | `2.68×` `Blaze` (`6.30×` all-errors) · `3.57×` `jsonschema-rs` · `6.05×` `boon` |
 | **Streaming NDJSON validate** (`logs`) | `5.27 GB/s` (1T) · `24.1 GB/s` (6T) | `1.95×` 1T / `6.86×` 6T `simdjson parse_many` |
 | **TOML / YAML / XML / HTML DOM build** | `0.30–2.38 GB/s` | `7.3×` Rust `toml` · `1.9×` `rapidyaml` · `6.3×` `libxml2` · `1.08×` `lexbor` |
@@ -48,6 +49,7 @@ stury enforces strict validation and round-trip fidelity by default, and isn't f
 
 | Area | Faster peer | Why |
 | --- | --- | --- |
+| **JSON DOM build on AVX-512 x86-64** | `simdjson` (AVX-512 `zmm`) | The headline `2.16×` vs `simdjson` ratio is measured on Apple Silicon (`arm64` NEON) with stury's lazy string decoding. On x86-64, stury dispatches specialized 256-bit AVX2 walk states (`V3`) and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. |
 | **HTML serialization** (`write doc`) | `html5ever` (`0.84–1.39 GB/s`), `lexbor` (`0.51–0.68 GB/s`) vs stury (`0.14–0.26 GB/s`) | stury verifies round-trip equivalence while serializing HTML. |
 | **XML DOM build** (vs non-validating) | `pugixml` (`0.79×` geomean 1T) & `quick-xml` on `osm` write | `pugixml`/`quick-xml` skip XML name, attribute, entity, and namespace validation enforced by stury, `expat`, and `libxml2`. |
 | **Escape-heavy JSON read** (`escape.json`) | `yyjson` (`0.86` vs `0.73 GB/s`) | stury decodes escapes lazily on read; `yyjson` decodes eagerly during build. |
@@ -117,7 +119,7 @@ Speedup `> 1.00×` means `stury` is faster (`peer_ms / stury_ms`). In the tables
 | `jq` | `twitter_names` | `auto (1T)` | **2.48** | `jaq` 4.23 (1.70×) · `gojq` 7.00 (2.82×) · `jq` 8.61 (3.47×) |
 | `csv` | `cols_raw` | `auto` | **4.31** | `qsv` 34.89 (8.10×) · `mlr` 180.38 (41.89×) · `jq` 577.12 (134.02×) |
 | `csv` | `filter_raw` | `auto` | **4.61** | `qsv` 35.92 (7.79×) · `mlr` 188.62 (40.92×) · `jq` 231.90 (50.31×) |
-| `csv` | `to_json` | `auto` | **5.59** | `mlr` 283.42 (50.70×) |
+| `csv` | `to_json` (untyped vs `mlr` typed; `--infer` typed: 34.0/10.7/8.7 ms `1T/6T/18T`) | `auto` | **5.59** | `mlr` 283.42 (50.70× untyped; 8.3–33× with `--infer`) |
 | `xml` | `xml_count` | `auto (1T)` | **13.58** | `xmllint` 66.65 (4.91×) |
 | `xml` | `xml_osm_user_raw` | `auto (1T)` | **3.81** | `xmllint` 10.51 (2.76×) |
 | `yaml` | `yaml_logs_id` | `auto (1T)` | **18.89** | `dasel` 365.86 (19.36×) |

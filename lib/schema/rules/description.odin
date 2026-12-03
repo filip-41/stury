@@ -86,7 +86,7 @@ Object :: struct {
 
 Pattern :: struct { expression: string, node: Node_Index }
 Dependent :: struct { name: string, required: []string, node: Maybe(Node_Index) }
-Base :: struct { steps: []tape.Step, uri: string }
+Base :: struct { steps: []tape.Step, uri: string, owner: string, target: []tape.Step }
 Anchor :: struct { name: string, resource, node: Node_Index }
 
 Member :: struct {
@@ -138,7 +138,10 @@ description_destroy :: proc(d: ^Description) {
 		delete(o.dependents, a)
 	}
 	for t in d.texts { delete(t, a) }
-	for x in d.bases { delete(x.steps, a) }
+	for x in d.bases {
+		delete(x.steps, a)
+		delete(x.target, a)
+	}
 	delete(d.bases)
 	delete(d.nodes)
 	delete(d.arrays)

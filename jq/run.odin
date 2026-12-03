@@ -136,12 +136,15 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 		m.steps_rem = 0
 	}
 	m.track_origin = m.prog.uses_where || (m.hooks != nil && m.hooks.place != nil)
+	prev_detach := m.h.detach_scalars
+	m.h.detach_scalars = !m.track_origin && !m.prog.uses_facts && m.h.write_fact == nil
 	if m.track_origin {
 		m.origin = query.retain(input) if query.has_doc_origin(input) else query.ABSENT
 	}
 	defer {
 		m.out, m.out_data = nil, nil
 		m.count_mode = false
+		m.h.detach_scalars = prev_detach
 		if m.track_origin {
 			query.release(m.h, m.origin)
 			m.origin = query.ABSENT

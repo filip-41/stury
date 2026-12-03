@@ -143,7 +143,7 @@ release_worker :: proc(sh: ^Shared_Query_State, w: ^Query_Worker) {
 		w.has_ok_rec = false
 	}
 	reset_worker_errs(w)
-	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.rtw = "", "", nil, {}, nil
+	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.tw_stage, w.rtw = "", "", nil, {}, nil, nil
 	sync.mutex_guard(&sh.pool_lock)
 	append(&sh.free_workers, w)
 }
@@ -226,13 +226,12 @@ merge_worker_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, key: Ord
 
 format_halt_text :: proc(h: ^query.Heap, hs: jq.Halt_State, alloc: runtime.Allocator) -> string {
 	if hs.value.kind == .Absent || hs.value.kind == .Null { return "" }
+	if query.type_of(hs.value) == .String {
+		return strings.clone(query.text_of(hs.value), alloc)
+	}
 	buf := make([dynamic]u8, 0, 64, alloc)
 	defer delete(buf)
-	if query.type_of(hs.value) == .String {
-		append(&buf, query.text_of(hs.value))
-	} else {
-		_ = query.write_json(h, &buf, hs.value, {double = jq.jq_double, too_deep = TOO_DEEP_TEXT})
-	}
+	_ = query.write_json(h, &buf, hs.value, {double = jq.jq_double, too_deep = TOO_DEEP_TEXT})
 	append(&buf, '\n')
 	return strings.clone(string(buf[:]), alloc)
 }
@@ -322,10 +321,7 @@ emit_rendered_value :: proc(
 			}
 		}
 		if ok, werr := write_table_row(&w.h, v, w.tw, &w.render_scratch); !ok {
-			ta := w.tw_alloc if w.tw_alloc.procedure != nil else w.alloc
-			_, _ = engine.dsv_writer_end(w.tw)
-			free(w.tw, ta)
-			w.tw, w.tw_alloc = nil, {}
+			drop_tab_writer(w, w.alloc)
 			err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
 			if ioe, is_io := err.(io.Error); is_io {
 				sh.osink.failed, sh.osink.io_err = true, ioe
@@ -333,6 +329,13 @@ emit_rendered_value :: proc(
 			}
 			w.err_msg = write_error_string(err, w.alloc)
 			return .Write_Error
+		}
+		if w.tw_stage != nil && len(w.tw_stage^) > 0 {
+			if !out_stream_bytes(sh.osink, w.tw_stage[:]) {
+				drop_tab_writer(w, w.alloc)
+				return .Stopped
+			}
+			clear(w.tw_stage)
 		}
 		w.pipe_tab_dirty = true
 		return .None
@@ -440,6 +443,10 @@ finish_jq_end :: proc(w: ^Query_Worker, run_ptr: ^jq.Run, end: jq.Run_End) -> en
 		return .Halted
 	case .Failed:
 		e := query.take_error(&w.h)
+		if e.kind == .Memory || (w.shared != nil && sync.atomic_load(&w.shared.budget_guard.exceeded) != 0) {
+			query.destroy_error(&w.h, &e)
+			return .No_Memory
+		}
 		w.err_msg = jq.error_message(&w.h, &e, w.alloc)
 		query.destroy_error(&w.h, &e)
 		return .Failed
@@ -508,8 +515,7 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 @(private = "file")
 finish_direct_tab_if_active :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, was_unwritten: bool, ee: ^engine.Exec_Error) {
 	if sh.direct_tab_active && cur_w == sh.serial_worker && cur_w.tw != nil {
-		tcode := finish_tab_writer(cur_w.tw, cur_w.tw_alloc, sh.osink, sh.stderr_w, cur_w.alloc)
-		cur_w.tw, cur_w.tw_alloc = nil, {}
+		tcode := finish_tab_writer(cur_w, sh.osink, sh.stderr_w, cur_w.alloc)
 		if tcode != EXIT_OK && (ee^ == .None || ee^ == .Stopped) {
 			ee^ = .Stopped if sh.osink.failed else .Write_Error
 		} else if was_unwritten && sh.osink.total_written > sh.direct_tab_bytes && !sh.o.dsv_out.no_header {
@@ -759,25 +765,38 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 	pw := (^Query_Worker)(ctx)
 	if pw == nil || pw.shared == nil || pw.shared.tail_prog == nil { return .Failed }
 	sh := pw.shared
-	ab := strings.builder_make(sh.locked_alloc)
+	balloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else sh.locked_alloc
+	ab := strings.builder_make(balloc)
 	defer strings.builder_destroy(&ab)
-	strings.write_byte(&ab, '[')
+	if _, werr := strings.write_byte(&ab, '['); werr != .None { return .No_Memory }
 	for item, idx in item_outputs {
-		if idx > 0 { strings.write_byte(&ab, ',') }
-		strings.write_bytes(&ab, item)
+		if idx > 0 {
+			if _, werr := strings.write_byte(&ab, ','); werr != .None { return .No_Memory }
+		}
+		if _, werr := strings.write_bytes(&ab, item); werr != .None { return .No_Memory }
 	}
-	strings.write_byte(&ab, ']')
-	adoc, berr := engine.build(transmute([]u8)strings.to_string(ab), engine.spec_of_id(.Json), {budget = sh.budget}, sh.locked_alloc)
-	if berr != nil { return .Read_Error }
+	if _, werr := strings.write_byte(&ab, ']'); werr != .None { return .No_Memory }
+	ro := tape.Options{budget = sh.budget}
+	if sh.budget.memory > 0 { ro.scratch = balloc }
+	adoc, berr := engine.build(transmute([]u8)strings.to_string(ab), engine.spec_of_id(.Json), ro, balloc)
+	if berr != nil {
+		sync.mutex_lock(&sh.merge_lock)
+		if sh.merge.read_err == nil { sh.merge.read_err = berr }
+		sync.mutex_unlock(&sh.merge_lock)
+		if sync.atomic_load(&sh.budget_guard.exceeded) != 0 { return .No_Memory }
+		if _, is_a := berr.(runtime.Allocator_Error); is_a { return .No_Memory }
+		if ex, is_ex := berr.(tape.Exceeded); is_ex && ex.kind == .Memory { return .No_Memory }
+		return .Read_Error
+	}
 	defer tape.destroy_document(&adoc)
 
 	w, ok := acquire_worker(sh)
 	if !ok { return .No_Memory }
-	defer { w.tw, w.tw_alloc, w.rtw = nil, {}, nil; release_worker(sh, w) }
+	defer { w.tw, w.tw_alloc, w.tw_stage, w.rtw = nil, {}, nil, nil; release_worker(sh, w) }
 	w.file_name, w.hook_ctx.file_path = pw.file_name, pw.file_name
 	w.h.tainted = false
 	query.clear_error(&w.h)
-	w.tw, w.tw_alloc, w.rtw = pw.tw, pw.tw_alloc, pw.rtw
+	w.tw, w.tw_alloc, w.tw_stage, w.rtw = pw.tw, pw.tw_alloc, pw.tw_stage, pw.rtw
 
 	tail_run: jq.Run
 	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, steps = int(sh.budget.steps))

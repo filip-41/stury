@@ -236,46 +236,46 @@ r4_m6_halt_error_all_routes :: proc(t: ^testing.T) {
 	}
 
 	r_n := invoke({"-n", `"x" | halt_error`}); defer run_out_destroy(&r_n)
-	check_halt(t, "-n", r_n, 5, "", "x\n")
+	check_halt(t, "-n", r_n, 5, "", "x")
 
 	r_f := invoke({"halt_error", hf}); defer run_out_destroy(&r_f)
-	check_halt(t, "file", r_f, 5, "", "x\n")
+	check_halt(t, "file", r_f, 5, "", "x")
 
 	r_t4 := invoke({"--threads", "4", "halt_error", hf}); defer run_out_destroy(&r_t4)
-	check_halt(t, "threads 4", r_t4, 5, "", "x\n")
+	check_halt(t, "threads 4", r_t4, 5, "", "x")
 
 	r_s := invoke_str({"halt_error"}, "\"x\"\n"); defer run_out_destroy(&r_s)
-	check_halt(t, "stdin", r_s, 5, "", "x\n")
+	check_halt(t, "stdin", r_s, 5, "", "x")
 
 	r_rs := invoke_str({"-R", "halt_error"}, "x\n"); defer run_out_destroy(&r_rs)
-	check_halt(t, "-R stdin", r_rs, 5, "", "x\n")
+	check_halt(t, "-R stdin", r_rs, 5, "", "x")
 
 	r_rf := invoke({"-R", "halt_error", rf_txt}); defer run_out_destroy(&r_rf)
-	check_halt(t, "-R file", r_rf, 5, "", "x\n")
+	check_halt(t, "-R file", r_rf, 5, "", "x")
 
 	r_st := invoke_str({"--stream", `"x" | halt_error`}, "[1]\n"); defer run_out_destroy(&r_st)
-	check_halt(t, "--stream stdin", r_st, 5, "", "x\n")
+	check_halt(t, "--stream stdin", r_st, 5, "", "x")
 
 	r_stf := invoke({"--stream", `"x" | halt_error`, hf}); defer run_out_destroy(&r_stf)
-	check_halt(t, "--stream file", r_stf, 5, "", "x\n")
+	check_halt(t, "--stream file", r_stf, 5, "", "x")
 
 	r_csv := invoke_str({"--from", "csv", `"x" | halt_error`}, "a\n1\n"); defer run_out_destroy(&r_csv)
-	check_halt(t, "csv stdin", r_csv, 5, "", "x\n")
+	check_halt(t, "csv stdin", r_csv, 5, "", "x")
 
 	r_slurp := invoke_str({"-s", `"x" | halt_error`}, "1 2\n"); defer run_out_destroy(&r_slurp)
-	check_halt(t, "-s stdin", r_slurp, 5, "", "x\n")
+	check_halt(t, "-s stdin", r_slurp, 5, "", "x")
 
 	r_c7 := invoke_str({"halt_error(7)"}, "\"boom\"\n"); defer run_out_destroy(&r_c7)
-	check_halt(t, "halt_error(7)", r_c7, 7, "", "boom\n")
+	check_halt(t, "halt_error(7)", r_c7, 7, "", "boom")
 
 	r_c0 := invoke_str({"halt_error(0)"}, "\"ok\"\n"); defer run_out_destroy(&r_c0)
-	check_halt(t, "halt_error(0)", r_c0, 0, "", "ok\n")
+	check_halt(t, "halt_error(0)", r_c0, 0, "", "ok")
 
 	r_null := invoke_str({"null | halt_error"}, "1\n"); defer run_out_destroy(&r_null)
 	check_halt(t, "null | halt_error", r_null, 5, "", "")
 
 	r_flush := invoke_str({`1, ("err" | halt_error)`}, "0\n"); defer run_out_destroy(&r_flush)
-	check_halt(t, "stdout flushed before halt_error", r_flush, 5, "1\n", "err\n")
+	check_halt(t, "stdout flushed before halt_error", r_flush, 5, "1\n", "err")
 }
 
 // M7: `-r` on a file without `-c` pretty-prints containers, matching stdin and jq.
@@ -751,6 +751,6 @@ r4_route_matrix :: proc(t: ^testing.T) {
 	}) {
 		ro := r; defer run_out_destroy(&ro)
 		testing.expect_value(t, ro.code, 9)
-		testing.expect_value(t, ro.stderr, "stop\n")
+		testing.expect_value(t, ro.stderr, "stop")
 	}
 }

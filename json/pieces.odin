@@ -468,13 +468,13 @@ enter_place :: #force_no_inline proc "contextless" (place: u8, p, end: [^]u8, d:
 @(private = "file")
 enter_state :: #force_inline proc "contextless" ($P: u8, p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	dispatch :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk(S, H, LAX, C), s0, s1, s2, m: u64) -> hook.Walk_Result {
-		when P == PLACE_OPEN { return st_open(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else when P == PLACE_COLON { return st_colon(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else when P == PLACE_VALUE { return st_value(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else when P == PLACE_KEY { return st_key(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else when P == PLACE_MEMBER { return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else when P == PLACE_AFTER_WS { return st_after_ws(p, end, d, ind, w, s0, s1, s2, m, on) }
-		else { return st_after(p, end, d, ind, w, s0, s1, s2, m, on) }
+		when P == PLACE_OPEN { return st_open(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else when P == PLACE_COLON { return st_colon(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else when P == PLACE_VALUE { return st_value(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else when P == PLACE_KEY { return st_key(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else when P == PLACE_MEMBER { return st_member_ws(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else when P == PLACE_AFTER_WS { return st_after_ws(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
+		else { return st_after(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
 	}
 	when .Address in ODIN_SANITIZER_FLAGS {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {

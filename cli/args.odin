@@ -12,6 +12,10 @@ import "stury:lib/schema/schema"
 VERSION_DEFINE :: #config(STURY_VERSION, "0.3.0")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 BUILD_CONFIG :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
+@(private)
+VERSION_LINE :: "stury-" + VERSION + "\n"
+@(private)
+BUILD_CONFIG_LINE :: BUILD_CONFIG + "\n"
 
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
@@ -375,15 +379,15 @@ validate_options :: proc(o: ^Options) -> string {
 }
 
 write_version :: proc(w: io.Writer) -> bool {
-	buf: [128]u8
-	_, err := io.write_string(w, fmt.bprintf(buf[:], "stury-%s\n", VERSION))
+	_, err := io.write_string(w, VERSION_LINE)
 	return err == .None
 }
 
 write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None) -> bool {
 	if short {
-		SHORT_HELP :: "stury - data processor [%s]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help.\n"
-		return fmt.wprintf(w, SHORT_HELP, VERSION) == len(SHORT_HELP) - 2 + len(VERSION)
+		SHORT_HELP :: "stury - data processor [" + VERSION + "]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help.\n"
+		_, err := io.write_string(w, SHORT_HELP)
+		return err == .None
 	}
 	err: io.Error
 	switch cmd {
@@ -401,14 +405,14 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Diff:   _, err = io.write_string(w, HELP_SCHEMA_DIFF)
 		}
 	case .Run:
-		return fmt.wprintf(w, HELP_MAIN, VERSION) == len(HELP_MAIN) - 2 + len(VERSION)
+		_, err = io.write_string(w, HELP_MAIN)
 	}
 	return err == .None
 }
 
-@(private = "file")
-HELP_MAIN :: `stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version %s]
-Usage:  stury [options] <jq filter> [file...] | stury --jsonpath [options] <jsonpath> [file...]
+@(private)
+HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
+`Usage:  stury [options] <jq filter> [file...] | stury --jsonpath [options] <jsonpath> [file...]
         stury check|fmt|edit|diff|schema [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f

@@ -87,8 +87,15 @@ resolver_destroy :: proc(res: ^Resolver) {
 
 // Records a reference to resolve once the whole schema is read, since its target may come later.
 @(private)
-pend :: proc(r: ^Reader, node: rules.Node_Index, site: Site, keyword, uri: string, late: bool) {
-	append(&r.pending, Pending{node, uri, site, keyword, slice.clone(r.path[:], r.scratch), late})
+pend :: proc(r: ^Reader, sc: Scope, node: rules.Node_Index, site: Site, keyword, uri: string, late: bool) {
+	owner := "" if (sc.source == 0 && sc.root == tape.ROOT) else sc.base
+	rel := r.path[sc.root_path_len:] if len(r.path) >= sc.root_path_len else r.path[:]
+	append(&r.pending, Pending{
+		node = node, uri = uri, site = site, keyword = keyword,
+		path = slice.clone(r.path[:], r.scratch),
+		rel_path = slice.clone(rel, r.scratch),
+		owner = owner, late = late,
+	})
 }
 
 @(private)
@@ -97,12 +104,15 @@ resolve_all :: proc(r: ^Reader) {
 		p := r.pending[k]
 		resize(&r.path, 0)
 		append(&r.path, ..p.path)
-		target, late, why := target_of(r, p)
+		target, late, target_base, target_steps, why := target_of(r, p)
 		if why != "" { fail(r, p.site, p.keyword, why); return }
 		if r.err.kind != .None { return }
 		if !place_reference(&r.d.nodes[p.node], target, p.keyword, late) {
 			fail(r, p.site, p.keyword, "is a second reference of its kind beside another")
 			return
+		}
+		if !late && target_base != "" && rules.uri_split(target_base).has_scheme {
+			add_base(r, p.owner, p.rel_path, target_base, target_steps)
 		}
 	}
 	if r.err.kind != .None { return }
@@ -240,37 +250,67 @@ subschemas :: proc(d: ^rules.Description, node: rules.Node_Index, out: ^[dynamic
 }
 
 @(private)
-target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string) {
+target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []tape.Step, string) {
 	uri, _, raw := strings.partition(p.uri, "#")
 	fragment, _, decoded := percent_decode(raw, r.scratch)
-	if !decoded { return 0, false, "has a fragment with a broken escape" }
+	if !decoded { return 0, false, "", nil, "has a fragment with a broken escape" }
 	sc, found := fetch(r, uri)
-	if !found { return 0, false, strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch) }
-	if fragment == "" { return r.memo[{sc.source, sc.root}], false, "" }
+	if !found { return 0, false, "", nil, strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch) }
+	if fragment == "" { return r.memo[{sc.source, sc.root}], false, sc.base, nil, "" }
 	if fragment[0] == '/' {
 		parts, perr := spell.pointer_split(fragment, r.scratch)
-		if perr != .None { return 0, false, strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch) }
+		if perr != .None { return 0, false, "", nil, strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch) }
 		doc := r.sources[sc.source]
 		at, cur_sc, here := sc.root, sc, Position.Schema
 		rd := tape.Reader{doc = doc}
+		frag_steps := make([dynamic]tape.Step, 0, len(parts.tokens), r.scratch)
+		frag_start := 0
 		for name in parts.tokens {
-			if here == .Schema { cur_sc = enter(r, cur_sc, at) }
+			if here == .Schema {
+				next_sc := enter(r, cur_sc, at)
+				if next_sc.root != cur_sc.root || next_sc.source != cur_sc.source || next_sc.base != cur_sc.base {
+					cur_sc = next_sc
+					frag_start = len(frag_steps)
+				}
+			}
 			ok := false
 			if doc.nodes[at].kind == .Array {
 				if index, append_end, is_index := spell.array_index(name); is_index && !append_end {
-					if el, ep := tape.element(rd, at, index); ep == .Found { at, ok = el, true }
+					if el, ep := tape.element(rd, at, index); ep == .Found {
+						at, ok = el, true
+						append(&frag_steps, tape.Index(index))
+					}
 				}
 			} else if doc.nodes[at].kind == .Object {
-				at, ok = member_named(r, cur_sc.source, doc, at, name)
+				if el, mok := member_named(r, cur_sc.source, doc, at, name); mok {
+					at, ok = el, true
+					append(&frag_steps, tape.Name(name))
+				}
 			}
-			if !ok { return 0, false, "points at nothing" }
+			if !ok { return 0, false, "", nil, "points at nothing" }
 			here = position_below(here, name, doc, at)
 		}
-		return read_schema(r, cur_sc, at), false, ""
+		if here == .Schema {
+			next_sc := enter(r, cur_sc, at)
+			if next_sc.root != cur_sc.root || next_sc.source != cur_sc.source || next_sc.base != cur_sc.base {
+				cur_sc = next_sc
+				frag_start = len(frag_steps)
+			}
+		}
+		target_steps := frag_steps[frag_start:]
+		saved_path := len(r.path)
+		cur_sc.root_path_len = saved_path
+		append(&r.path, ..target_steps)
+		node := read_schema(r, cur_sc, at)
+		resize(&r.path, saved_path)
+		return node, false, cur_sc.base, target_steps, ""
 	}
-	anchor, named := r.anchors[strings.concatenate({uri, "#", fragment}, r.scratch)]
-	if !named { return 0, false, "names an anchor its resource does not have" }
-	return r.memo[anchor.site], anchor.late && p.late, ""
+	anchor, named := r.anchors[strings.concatenate({sc.base, "#", fragment}, r.scratch)]
+	if !named && sc.base != uri {
+		anchor, named = r.anchors[strings.concatenate({uri, "#", fragment}, r.scratch)]
+	}
+	if !named { return 0, false, "", nil, "names an anchor its resource does not have" }
+	return r.memo[anchor.site], anchor.late && p.late, anchor.base, anchor.target, ""
 }
 
 @(private)
@@ -374,6 +414,11 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 		fail_memory(r, {}, "$ref")
 		return 0, false
 	}
+	if _, uerr := append(&r.source_uris, uri); uerr != nil {
+		pop(&r.sources)
+		fail_memory(r, {}, "$ref")
+		return 0, false
+	}
 	idx := len(r.sources) - 1
 	r.loaded[uri] = idx
 	return idx, true
@@ -385,10 +430,10 @@ meta_reader :: proc(res: ^Resolver) -> Schema_Reader {
 	return res.opts.meta if res.opts.meta.reads != nil else res.opts.reader
 }
 
-// A failed text read of a `$ref` document, reported with its cause and place unless an earlier error holds the read.
+// A failed text read of a `$ref` document, reported with its cause, file and place unless an earlier error holds the read.
 @(private = "file")
-fail_read :: proc(r: ^Reader, message: string, terr: tape.Error) {
-	err := read_error("$ref", message, terr, r.err_alloc)
+fail_read :: proc(r: ^Reader, uri, message: string, terr: tape.Error) {
+	err := read_error("$ref", message, terr, r.err_alloc, uri)
 	if r.err.kind == .None { r.err = err } else { error_destroy(&err) }
 }
 
@@ -400,14 +445,30 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 		if m.uri != uri { continue }
 		// The text is rodata: the build borrows it and must not write to it.
 		built, terr := read_text(meta_reader(r.res), transmute([]u8)m.text, r.res.allocator)
-		if terr != nil { fail_read(r, "cannot read a vendored meta-schema: set Options.meta to a reader of JSON", terr); return 0, false }
+		if terr != nil { fail_read(r, uri, "cannot read a vendored meta-schema: set Options.meta to a reader of JSON", terr); return 0, false }
 		return register_loaded_doc(r, uri, built, true)
 	}
 	if opts.loader.load_doc != nil {
 		loaded_doc, owned, ok, lerr := opts.loader.load_doc(opts.loader.data, uri, r.res.allocator)
 		if lerr.kind != .None {
 			if owned { ld := loaded_doc; tape.destroy_document(&ld) }
-			if r.err.kind == .None { r.err = lerr } else { err_copy := lerr; error_destroy(&err_copy) }
+			if r.err.kind == .None {
+				if lerr.file == "" && uri != "" {
+					if lerr.owned && lerr.allocator.procedure != nil {
+						if fl, ferr := strings.clone(uri, lerr.allocator); ferr == nil {
+							lerr.file = fl
+						}
+					} else {
+						rebuilt := make_error(lerr.kind, lerr.keyword, lerr.message, lerr.at, lerr.path, r.err_alloc, uri)
+						rebuilt.compile_err, rebuilt.tape_err = lerr.compile_err, lerr.tape_err
+						lerr = rebuilt
+					}
+				}
+				r.err = lerr
+			} else {
+				err_copy := lerr
+				error_destroy(&err_copy)
+			}
 			return 0, false
 		}
 		if ok {
@@ -426,7 +487,7 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 				}
 			}
 			built, terr := read_text(opts.reader, bytes, r.res.allocator, opts^)
-			if terr != nil { fail_read(r, "cannot read the text a loader gave", terr); return 0, false }
+			if terr != nil { fail_read(r, uri, "cannot read the text a loader gave", terr); return 0, false }
 			return register_loaded_doc(r, uri, built, true)
 		}
 	}

@@ -518,7 +518,7 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 				append(&b, cx.eol) or_return
 			}
 		}
-		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false) or_return
+		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false, end_insert = true) or_return
 	}
 	for i in before_len ..< len(cx.splices) { cx.splices[i].flags += {.Rewritten} }
 	return nil
@@ -700,7 +700,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 			}
 			idx += 1
 		}
-		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false) or_return
+		add_splice(cx, pos, pos, b[:], tape.Node_Index(c), false, end_insert = at == num_items) or_return
 	}
 	return nil
 }

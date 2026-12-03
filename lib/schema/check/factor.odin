@@ -844,8 +844,8 @@ factored_begin_value :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member
 		nm, nm_owned, ok := clone_if(h, cur_key, cur_owned)
 		if !ok { return }
 		factored_buf_err(h, fo, Factored_Err{
-			kind = .Direct, no_emit_mask = f.no_emit_mask, err_kind = .Wrong_Kind, at = val_at,
-			keyword = "type", member_name = nm, member_owned = nm_owned, has_member = true, sites = fm.refuse_sites,
+			kind = .Direct, no_emit_mask = f.no_emit_mask, err_kind = .Not_Allowed, at = val_at,
+			keyword = "false", member_name = nm, member_owned = nm_owned, has_member = true, sites = fm.refuse_sites,
 		})
 	}
 }
@@ -865,7 +865,7 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 	cur_key, cur_owned, elem_idx := value_place(h, fo)
 	rec_first, probed := false, collect
 	if !collect && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-		record_first_factored_err(h, fo, .Wrong_Kind, t.lo, "type", "", cur_key, elem_idx, true, fm.refuse_sites)
+		record_first_factored_err(h, fo, .Not_Allowed, t.lo, "false", "", cur_key, elem_idx, true, fm.refuse_sites)
 		rec_first = !h.first_recorded
 	}
 
@@ -1034,7 +1034,7 @@ factored_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (c
 	cur_key, cur_owned, elem_idx := value_place(h, fo)
 	rec_first, probed := false, collect
 	if !collect && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-		record_first_factored_err(h, fo, .Wrong_Kind, t.lo, "type", "", cur_key, elem_idx, true, fm.refuse_sites)
+		record_first_factored_err(h, fo, .Not_Allowed, t.lo, "false", "", cur_key, elem_idx, true, fm.refuse_sites)
 		rec_first = !h.first_recorded
 	}
 

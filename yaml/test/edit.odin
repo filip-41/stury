@@ -530,3 +530,224 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "edit OOM sweep: %v", sw)
 	}
 }
+
+@(test)
+yaml_edit_regressions_splice_order_multiline_comment_flow_null_tags_aliases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. HIGH 1: appending to last nested block alongside sibling container keeps child under its block.
+	{
+		src := transmute([]u8)string("a:\n  x: 1\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("a"), tape.Name("y")}, edit.val_int(2))
+		testing.expect_value(t, e1, nil)
+		bh, e2 := edit.set_path(&ov, {tape.Name("b")}, edit.val_object())
+		testing.expect_value(t, e2, nil)
+		_, e3 := edit.set_member(&ov, bh, "z", edit.val_int(1))
+		testing.expect_value(t, e3, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "nested+sibling append: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a:\n  x: 1\n  'y': 2\nb:\n  z: 1\n")
+	}
+	{
+		// 3-level nested block appends at the same EOF offset sort deepest-first.
+		src := transmute([]u8)string("a:\n  b:\n    x: 1\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("d")}, edit.val_int(4))
+		_, _ = edit.set_path(&ov, {tape.Name("a"), tape.Name("c")}, edit.val_int(3))
+		_, _ = edit.set_path(&ov, {tape.Name("a"), tape.Name("b"), tape.Name("y")}, edit.val_int(2))
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "3-level append: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a:\n  b:\n    x: 1\n    'y': 2\n  c: 3\nd: 4\n")
+	}
+
+	// 2. HIGH 3: assigning multi-line string preserves trailing inline `#` comment on block header line.
+	{
+		src := transmute([]u8)string("x: foo  # c\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("x")}, edit.val_string("a\nb"))
+		testing.expect_value(t, e1, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "multiline string comment: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "x: |-  # c\n  a\n  b\n")
+
+		chk, ck_err := yaml.build(res.bytes, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, ck_err, nil)
+		defer tape.destroy_document(&chk)
+		xn, xp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "x")
+		testing.expect_value(t, xp, tape.Presence.Found)
+		xt, xerr := edit.decode_node_text_tmp(&chk, xn, alloc)
+		testing.expect_value(t, xerr, nil)
+		defer edit.free_tmp_text(xt, alloc)
+		testing.expect_value(t, xt.text, "a\nb")
+	}
+	{
+		// Nested mapping & block sequence multi-line string with trailing `#` comment.
+		src := transmute([]u8)string("p:\n  x: foo  # c\n  y: 1\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("p"), tape.Name("x")}, edit.val_string("a\nb"))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "p:\n  x: |-  # c\n    a\n    b\n  y: 1\n")
+	}
+
+	// 3. HIGH 6: valid alias-heavy YAML builds cleanly without hitting `len(src) + 16` OOM cap, and honors `budget.nodes`.
+	{
+		src := transmute([]u8)string("a: &a [1,2,3,4,5,6,7,8,9]\nb: [*a,*a,*a,*a,*a,*a,*a,*a]\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, berr == nil, "alias-heavy build failed: %v", berr)
+		defer tape.destroy_document(&doc)
+		testing.expect(t, len(doc.nodes) > len(src) + 16)
+
+		// Tight `--max-nodes` still refuses.
+		_, tight_err := yaml.build(src, .Yaml_1_2, {budget = {nodes = 50}}, alloc)
+		testing.expect(t, tight_err != nil)
+
+		// Sufficient `--max-nodes` succeeds.
+		doc2, berr2 := yaml.build(src, .Yaml_1_2, {budget = {nodes = 200}}, alloc)
+		testing.expectf(t, berr2 == nil, "alias-heavy budget.nodes=200 failed: %v", berr2)
+		defer tape.destroy_document(&doc2)
+	}
+
+	// 4. MEDIUM 2: flow mapping implicit-null key inserts `: ` instead of corrupting the key.
+	{
+		src := transmute([]u8)string("{a, b: 1}\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("X"))
+		testing.expect_value(t, e1, nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{a: X, b: 1}\n")
+	}
+
+	// 5. MEDIUM 3 (YAML package level): `%YAML 1.2` directive doc preserves verbatim on identity edit and records split cleanly.
+	{
+		stream := transmute([]u8)string("a: 1\n...\n%YAML 1.2\n---\nb: 2\n")
+		rec_r := yaml.records_open(stream, .Concatenated, .Yaml_1_2)
+		defer yaml.destroy(&rec_r)
+		recs: [4]tape.Record
+		ans: [4]yaml.Span_Answer
+		n := yaml.records_find(&rec_r, {yaml.Name("b")}, recs[:], ans[:], {}, alloc)
+		testing.expectf(t, n == 2 && rec_r.err == nil, "records_find n=%d err=%v", n, rec_r.err)
+		second := stream[recs[1].lo:recs[1].hi]
+		testing.expect_value(t, string(second), "%YAML 1.2\n---\nb: 2\n")
+
+		doc, berr := yaml.build(second, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "%YAML 1.2\n---\nb: 2\n")
+	}
+
+	// 6. Low YAML tags: re-assigning tag (with `.Tag_Number` deleted fact), quoting `!foo`, copying `!!str`, empty flow tagged scalar.
+	{
+		// Re-assigning tag with replaced value + deleted `.Tag_Number` does not double-tag or refuse.
+		src := transmute([]u8)string("r: !foo bar\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		rh, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set(&ov, rh, edit.val_string("bar")), nil)
+		testing.expect_value(t, edit.set_fact(&ov, rh, .Tag, {"!foo"}), nil)
+		testing.expect_value(t, edit.del_fact(&ov, rh, .Tag_Number), nil)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "tag re-assign failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "r: !foo bar\n")
+	}
+	{
+		// Setting scalar starting with `!` without tag quotes it cleanly.
+		src := transmute([]u8)string("x: 1\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("x")}, edit.val_string("!foo"))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "x: '!foo'\n")
+	}
+	{
+		// Copying tagged scalar via `.Base_Ref` preserves `!!str` tag.
+		src := transmute([]u8)string("a: 1\nb: !!str 123\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		bn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		root_h, _ := edit.ensure_root(&ov)
+		_, _ = edit.set_member(&ov, root_h, "c", edit.val_base_ref(bn))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a: 1\nb: !!str 123\nc: !!str 123\n")
+	}
+	{
+		// Empty tagged flow scalar `{a: !!str}` + `.a = "EDITED"` emits space after tag.
+		src := transmute([]u8)string("{a: !!str}\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_string("EDITED"))
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{a: !!str EDITED}\n")
+	}
+}

@@ -335,44 +335,29 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 				if !hok { return "Unfinished string" if heof else "Invalid escape", heof }
 				r := rune(cp)
 				if cp >= 0xD800 && cp <= 0xDBFF {
-					// Check for low surrogate pair `\uDC00..\uDFFF`.
+					// High surrogate MUST be paired with low surrogate `\uDC00..\uDFFF`.
 					c1, ok1 := js_next_byte(js)
-					if ok1 && c1 == '\\' {
-						c2, ok2 := js_next_byte(js)
-						if ok2 && c2 == 'u' {
-							cp2, hok2, heof2 := js_read_hex4(js)
-							if !hok2 { return "Unfinished string" if heof2 else "Invalid escape", heof2 }
-							if cp2 >= 0xDC00 && cp2 <= 0xDFFF {
-								r = rune(0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00))
-							} else {
-								// Lone high surrogate followed by non-low `\uXXXX`: emit U+FFFD then second rune.
-								b1, n1 := utf8.encode_rune(utf8.RUNE_ERROR)
-								append(&js.str_buf, ..b1[:n1])
-								r = utf8.RUNE_ERROR if (cp2 >= 0xD800 && cp2 <= 0xDFFF) else rune(cp2)
-							}
-						} else {
-							b1, n1 := utf8.encode_rune(utf8.RUNE_ERROR)
-							append(&js.str_buf, ..b1[:n1])
-							if !ok2 { return "Unfinished string", true }
-							switch c2 {
-							case '"':  append(&js.str_buf, '"')
-							case '\\': append(&js.str_buf, '\\')
-							case '/':  append(&js.str_buf, '/')
-							case 'b':  append(&js.str_buf, '\b')
-							case 'f':  append(&js.str_buf, '\f')
-							case 'n':  append(&js.str_buf, '\n')
-							case 'r':  append(&js.str_buf, '\r')
-							case 't':  append(&js.str_buf, '\t')
-							case: return "Invalid escape", false
-							}
-							continue
-						}
-					} else {
-						r = utf8.RUNE_ERROR
-						if ok1 { js_unread_byte(js, c1) }
+					if !ok1 { return "Unfinished string", true }
+					if js.seq && c1 == 0x1e { js_unread_byte(js, c1); return "Truncated value", false }
+					if c1 != '\\' {
+						if c1 == '\n' { js_unread_byte(js, c1) }
+						return "Invalid escape", false
 					}
+					c2, ok2 := js_next_byte(js)
+					if !ok2 { return "Unfinished string", true }
+					if js.seq && c2 == 0x1e { js_unread_byte(js, c2); return "Truncated value", false }
+					if c2 != 'u' {
+						if c2 == '\n' { js_unread_byte(js, c2) }
+						return "Invalid escape", false
+					}
+					cp2, hok2, heof2 := js_read_hex4(js)
+					if !hok2 { return "Unfinished string" if heof2 else "Invalid escape", heof2 }
+					if cp2 < 0xDC00 || cp2 > 0xDFFF {
+						return "Invalid escape", false
+					}
+					r = rune(0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00))
 				} else if cp >= 0xDC00 && cp <= 0xDFFF {
-					r = utf8.RUNE_ERROR
+					return "Invalid escape", false
 				}
 				eb, en := utf8.encode_rune(r)
 				append(&js.str_buf, ..eb[:en])
@@ -382,40 +367,31 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 			continue
 		}
 		if c >= 0x80 {
-			// Validate/read UTF-8 sequence.
+			// Strictly validate UTF-8 sequences (matching the non-stream JSON reader).
 			need := 0
 			switch {
-			case c & 0xE0 == 0xC0: need = 1
-			case c & 0xF0 == 0xE0: need = 2
-			case c & 0xF8 == 0xF0: need = 3
+			case c >= 0xC2 && c <= 0xDF: need = 1
+			case c >= 0xE0 && c <= 0xEF: need = 2
+			case c >= 0xF0 && c <= 0xF4: need = 3
 			case:
-				// Replace invalid UTF-8 lead byte with U+FFFD (jq behavior).
-				eb, en := utf8.encode_rune(utf8.RUNE_ERROR)
-				append(&js.str_buf, ..eb[:en])
-				continue
+				return "Invalid UTF-8", false
 			}
 			seq_b: [4]u8
 			seq_b[0] = c
-			got := 1
-			for got <= need {
+			for got := 1; got <= need; got += 1 {
 				nx, nok := js_next_byte(js)
 				if !nok { return "Unfinished string", true }
+				if js.seq && nx == 0x1e { js_unread_byte(js, nx); return "Truncated value", false }
 				if nx & 0xC0 != 0x80 {
-					js_unread_byte(js, nx)
-					break
+					if nx == '\n' { js_unread_byte(js, nx) }
+					return "Invalid UTF-8", false
 				}
 				seq_b[got] = nx
-				got += 1
 			}
-			if got == need + 1 {
-				r, rsz := utf8.decode_rune(seq_b[:got])
-				if r != utf8.RUNE_ERROR && rsz == got {
-					append(&js.str_buf, ..seq_b[:got])
-					continue
-				}
+			if !utf8.valid_string(string(seq_b[:need + 1])) {
+				return "Invalid UTF-8", false
 			}
-			eb, en := utf8.encode_rune(utf8.RUNE_ERROR)
-			append(&js.str_buf, ..eb[:en])
+			append(&js.str_buf, ..seq_b[:need + 1])
 			continue
 		}
 		append(&js.str_buf, c)

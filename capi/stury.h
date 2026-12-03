@@ -311,6 +311,7 @@ stury_err_t stury_overlay_set_int(
     int64_t          val
 );
 
+/* Deleting a missing path is an idempotent no-op and returns STURY_OK. */
 stury_err_t stury_overlay_del_path(
     stury_arena_t   *a,
     stury_overlay_t *ov,

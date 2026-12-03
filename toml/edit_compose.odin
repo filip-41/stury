@@ -609,6 +609,6 @@ emit_toml_foot_comment :: proc(cx: ^Section_Cx, f: edit.Fact_Override) -> edit.E
 		append(&buf, cx.eol) or_return
 	}
 	append_toml_comments(cx, f.values, f.padded, false, &buf, tape.ROOT, eof) or_return
-	edit.push_splice(cx.splices, eof, eof, buf[:], tape.ROOT, full_rewalk = true) or_return
+	edit.push_splice(cx.splices, eof, eof, buf[:], tape.ROOT, full_rewalk = true, end_insert = true) or_return
 	return nil
 }

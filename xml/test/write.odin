@@ -8,6 +8,7 @@ import "core:testing"
 import "stury:dsv"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import "stury:testkit"
 import "stury:xml"
@@ -450,4 +451,30 @@ xml_to_json_groups_repeated_elements_into_arrays :: proc(t: ^testing.T) {
 		testing.expect_value(t, werr, nil)
 		testing.expectf(t, string(jtxt) == c.want, "%q -> %q, want %q", c.src, string(jtxt), c.want)
 	}
+}
+
+@(test)
+synthetic_attribute_facts_on_non_xml_document_are_written :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	jdoc, jerr := json.build(transmute([]u8)string(`{"r":{}}`))
+	defer json.destroy(&jdoc)
+	testing.expect_value(t, jerr, nil)
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &jdoc), nil)
+	defer edit.destroy(&ov)
+	r_n, _ := tape.member(tape.Reader{doc = &jdoc}, tape.ROOT, "r")
+	rh, _ := edit.handle_for_base(&ov, r_n)
+	testing.expect_value(t, edit.set_fact(&ov, rh, .Attribute, {"1"}, "x"), nil)
+
+	root_h, _ := edit.ensure_root(&ov)
+	mat, merr := edit.materialize_subtree(&ov, root_h, tape.ROOT, {flags = {.Attributes, .Include_Root_Comments, .Include_Root_Foot}})
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy(&mat)
+
+	out, dropped, werr := xml.write(&mat)
+	defer delete(out)
+	testing.expect_value(t, werr, nil)
+	testing.expect_value(t, dropped, tape.Facts{})
+	testing.expect_value(t, string(out), `<r x="1"/>`)
 }

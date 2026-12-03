@@ -913,3 +913,102 @@ toml_edit_tag_kind_mismatch_style_validation_and_header_inline_comment :: proc(t
 		testing.expect_value(t, string(res.bytes), "[t] # hdr\nx = 1\n")
 	}
 }
+
+@(test)
+toml_edit_regressions_sibling_append_order_and_dotted_table_delete :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. HIGH 1: appending to last `[t]` table alongside new sibling `[u]` keeps `y = 2` under `[t]`.
+	{
+		src := transmute([]u8)string("[t]\nx = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("t"), tape.Name("y")}, edit.val_int(2))
+		testing.expect_value(t, e1, nil)
+		uh, e2 := edit.set_path(&ov, {tape.Name("u")}, edit.val_object())
+		testing.expect_value(t, e2, nil)
+		_, e3 := edit.set_member(&ov, uh, "z", edit.val_int(1))
+		testing.expect_value(t, e3, nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "table+sibling append: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[t]\nx = 1\ny = 2\n\n[u]\nz = 1\n")
+	}
+	{
+		// Root with no sections yet: inserting a table `[u]` and a root scalar `y = 2` places `y = 2` before `[u]`.
+		src := transmute([]u8)string("x = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		uh, _ := edit.set_path(&ov, {tape.Name("u")}, edit.val_object())
+		_, _ = edit.set_member(&ov, uh, "z", edit.val_int(1))
+		_, _ = edit.set_path(&ov, {tape.Name("y")}, edit.val_int(2))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "root scalar+table append: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		chk, ck_err := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, ck_err, nil)
+		defer tape.destroy_document(&chk)
+		_, py := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "y")
+		testing.expect_value(t, py, tape.Presence.Found)
+		un, pu := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "u")
+		testing.expect_value(t, pu, tape.Presence.Found)
+		_, pz := tape.member(tape.Reader{doc = &chk}, un, "z")
+		testing.expect_value(t, pz, tape.Presence.Found)
+	}
+
+	// 2. Low: deleting the only key of a dotted/implicit table `top.a = 1` keeps empty `[top]`.
+	{
+		src := transmute([]u8)string("top.a = 1\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("top"), tape.Name("a")}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "dotted table delete: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[top]\n")
+
+		chk, ck_err := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, ck_err, nil)
+		defer tape.destroy_document(&chk)
+		tn, pt := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "top")
+		testing.expect_value(t, pt, tape.Presence.Found)
+		testing.expect_value(t, chk.nodes[tn].kind, tape.Kind.Object)
+		testing.expect_value(t, tape.child_count(&chk, tn, chk.nodes[tn]), 0)
+	}
+	{
+		// Dotted subtable inside a section keeps sibling keys in `[sec]` and emits `[sec.sub]`.
+		src := transmute([]u8)string("[sec]\nsub.a = 1\nother = 2\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("sec"), tape.Name("sub"), tape.Name("a")}), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "nested dotted delete: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "[sec]\nother = 2\n[sec.sub]\n")
+	}
+}

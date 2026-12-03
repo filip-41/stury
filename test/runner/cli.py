@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,10 +55,24 @@ VALID_TARGETS = ("host", "x86", "wasm", "all")
 VALID_OPTS = ("none", "minimal", "speed")
 
 
+def _format_exit_status(returncode: int) -> str:
+    if returncode < 0:
+        sig = -returncode
+        try:
+            name = signal.Signals(sig).name
+            return f"killed by signal {name} ({returncode})"
+        except ValueError:
+            if os.name == "posix":
+                return f"killed by signal {sig} ({returncode})"
+    return f"exited with code {returncode}"
+
+
 def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[bool, str]:
     r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if r.returncode != 0:
-        return False, ((r.stdout or "") + (r.stderr or "")).strip()
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        status = _format_exit_status(r.returncode)
+        return False, f"{out}\n{status}" if out else status
     return True, ""
 
 

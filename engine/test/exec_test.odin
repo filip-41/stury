@@ -652,7 +652,7 @@ exec_records_serial_parallel_skip_bad_and_budget :: proc(t: ^testing.T) {
 		json.Spec.Json,
 		.Lines,
 		big_ndjson,
-		{runner = runner, input_bytes = len(big_ndjson)},
+		{runner = runner, input_bytes = max(len(big_ndjson), int(engine.RECORDS_PARALLEL_FROM))},
 		{runner = runner, workers = wh},
 	)
 	defer destroy_lines(&l_par)
@@ -729,12 +729,22 @@ exec_spine_parallel_hint1_parity :: proc(t: ^testing.T) {
 
 	sb := strings.builder_make()
 	defer strings.builder_destroy(&sb)
+	pad_each := (int(engine.SPINE_PARALLEL_FROM) + 39) / 40
+	pad_buf := make([]u8, pad_each)
+	defer delete(pad_buf)
+	for &ch in pad_buf {
+		ch = 'p'
+	}
 	strings.write_string(&sb, `{"items":[`)
 	for i in 0 ..< 40 {
 		if i > 0 {
 			strings.write_byte(&sb, ',')
 		}
-		fmt.sbprintf(&sb, "{{\"id\":%d,\"val\":%d}}", i, i + 10)
+		if pad_each > 0 {
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"val\":%d,\"p\":\"%s\"}}", i, i + 10, string(pad_buf))
+		} else {
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"val\":%d}}", i, i + 10)
+		}
 	}
 	strings.write_string(&sb, `]}`)
 	doc_bytes := transmute([]u8)strings.to_string(sb)
@@ -952,7 +962,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 
 	// 1. Small & large JSON (`reduce .items[] as $x (0; . + $x.id)`) route through `.Spine_Parallel` and match `.Whole`.
 	for input in ([?][]u8{small_bytes, big_bytes}) {
-		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(input)})
+		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = max(len(input), int(engine.SPINE_PARALLEL_FROM))})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
 		testing.expect_value(t, dec.active_hint, engine.Active_Hint.Spine_Split)
 
@@ -1017,7 +1027,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 	// 3. Empty array returns init (`0`), non-array matches `.Whole` error, and nil `spine_reduce` falls back cleanly.
 	{
 		empty_arr := transmute([]u8)string(`{"items":[]}`)
-		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(empty_arr)})
+		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = max(len(empty_arr), int(engine.SPINE_PARALLEL_FROM))})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
 
 		lb_empty := Lines_Buf{alloc = context.allocator}
@@ -1640,9 +1650,18 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 		defer strings.builder_destroy(&sb)
 		strings.write_byte(&sb, '[')
 		n_elems := 12_000
+		pad_spaces := max(0, (int(engine.SPINE_PARALLEL_FROM) + n_elems - 1) / n_elems)
+		sp_buf := make([]u8, pad_spaces)
+		defer delete(sp_buf)
+		for &ch in sp_buf {
+			ch = ' '
+		}
 		for i in 0 ..< n_elems {
 			if i > 0 {
 				strings.write_byte(&sb, ',')
+			}
+			if pad_spaces > 0 {
+				strings.write_bytes(&sb, sp_buf)
 			}
 			fmt.sbprintf(&sb, "%d", i)
 		}

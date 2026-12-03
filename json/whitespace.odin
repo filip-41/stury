@@ -11,15 +11,15 @@ import "stury:lib/core/tape"
 
 // The start of the value after a key's colon, with white space allowed around the colon, or the fault.
 @(private)
-colon :: #force_inline proc "contextless" (p, end: [^]u8) -> (q: [^]u8, kind: tape.Fault_Kind) {
-	q = kernel.skip_ws(p, end)
+colon :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8) -> (q: [^]u8, kind: tape.Fault_Kind) {
+	q = kernel.skip_ws_tier(T, p, end)
 	if q >= end {
 		return end, .Truncated
 	}
 	if q[0] != ':' {
 		return q, .Bad_Char
 	}
-	return kernel.skip_ws(q[1:], end), .None
+	return kernel.skip_ws_tier(T, q[1:], end), .None
 }
 
 // The place a line's indent is predicted at.
@@ -42,14 +42,14 @@ INDENT_START :: u64(' ')
 // The first byte past the white space at `p` when it is none, one space, or a line break with the predicted indent,
 // or nil otherwise, for `skip_indent`.
 @(private)
-indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
+indent_fast :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	if p < end {
 		c := p[0]
 		if c > ' ' {
 			return p
 		}
 		if intrinsics.ptr_sub(end, p) > LEAD_MAX && c == '\n' {
-			if q := indent_predicted(p[1:], ind, at); q != nil {
+			if q := indent_predicted(T, p[1:], ind, at); q != nil {
 				return q
 			}
 		}
@@ -57,7 +57,7 @@ indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 			return p[1:]
 		}
 		if c == '\r' && intrinsics.ptr_sub(end, p) > LEAD_MAX + 1 && p[1] == '\n' {
-			if q := indent_predicted(p[2:], ind, at); q != nil {
+			if q := indent_predicted(T, p[2:], ind, at); q != nil {
 				return q
 			}
 		}
@@ -67,7 +67,7 @@ indent_fast :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 
 // The first byte past the white space at `p`, learning the indent of the line it ends on.
 @(private)
-skip_indent :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
+skip_indent :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	line: [^]u8
 	room := intrinsics.ptr_sub(end, p)
 	if room > LEAD_MAX && p[0] == '\n' {
@@ -76,11 +76,11 @@ skip_indent :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 		line = p[2:]
 	}
 	if line != nil {
-		if q := indent_predicted(line, ind, at); q != nil {
+		if q := indent_predicted(T, line, ind, at); q != nil {
 			return q
 		}
 	}
-	q := kernel.skip_ws(p, end)
+	q := kernel.skip_ws_tier(T, p, end)
 	if line != nil {
 		n := u64(intrinsics.ptr_sub(q, line))
 		step := ind^ >> 32
@@ -95,14 +95,14 @@ skip_indent :: #force_inline proc "contextless" (p, end: [^]u8, ind: ^u64, $at: 
 
 // The first byte of `line` past the predicted indent when the line has exactly that indent, else nil.
 @(private)
-indent_predicted :: #force_inline proc "contextless" (line: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
+indent_predicted :: #force_inline proc "contextless" ($T: kernel.Tier, line: [^]u8, ind: ^u64, $at: Indent_At) -> [^]u8 #no_bounds_check {
 	k := ind^ >> 8 & 0xff_ffff
 	when at == .Open {
 		k += ind^ >> 32
 	} else when at == .Close {
 		k -= ind^ >> 32 // wraps past LEAD_MAX when the indent is under a step, so the run is counted
 	}
-	if k < LEAD_MAX && indent_lead(line, k, u8(ind^)) && line[k] > ' ' {
+	if k < LEAD_MAX && indent_lead(T, line, k, u8(ind^)) && line[k] > ' ' {
 		when at != .Member {
 			ind^ = ind^ &~ 0xffff_ff00 | k << 8
 		}
@@ -113,9 +113,14 @@ indent_predicted :: #force_inline proc "contextless" (line: [^]u8, ind: ^u64, $a
 
 // Whether the first `k` bytes at `p` are all `b`.
 @(private)
-indent_lead :: #force_inline proc "contextless" (p: [^]u8, k: u64, b: u8) -> bool #no_bounds_check {
+indent_lead :: #force_inline proc "contextless" ($T: kernel.Tier, p: [^]u8, k: u64, b: u8) -> bool #no_bounds_check {
 	m := ([^]u8)(&LEAD_MASK[LEAD_MAX - k])
-	x := simd.bit_and(simd.bit_xor(kernel.load16(p), V(b)), kernel.load16(m))
-	y := simd.bit_and(simd.bit_xor(kernel.load16(p[16:]), V(b)), kernel.load16(m[16:]))
-	return kernel.all_zero(simd.bit_or(x, y))
+	when ODIN_ARCH == .amd64 && T != STATE_TIER {
+		H :: #simd[32]u8
+		return kernel.all_zero(simd.bit_and(simd.bit_xor(kernel.load32(p), H(b)), kernel.load32(m)))
+	} else {
+		x := simd.bit_and(simd.bit_xor(kernel.load16(p), V(b)), kernel.load16(m))
+		y := simd.bit_and(simd.bit_xor(kernel.load16(p[16:]), V(b)), kernel.load16(m[16:]))
+		return kernel.all_zero(simd.bit_or(x, y))
+	}
 }

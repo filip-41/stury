@@ -2,6 +2,7 @@ package yaml
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:bytes"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -114,7 +115,11 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return spelled_present(build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, run, build.builder_finish_dups, 4))
+	has_alias := bytes.index_byte(src, '*') >= 0
+	if has_alias && (opts.budget.expansion > tape.default_expansion(u64(len(src))) || u64(opts.budget.nodes) > tape.default_expansion(u64(len(src)))) {
+		return spelled_present(build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound_expanded, run, build.builder_finish_dups, 4, reserve = false))
+	}
+	return spelled_present(build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, run, build.builder_finish_dups, 4, reserve = !has_alias))
 }
 
 @(private)
@@ -150,5 +155,14 @@ respell_number :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
 
 @(private)
 node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 {
-	return u64(len(src)) + 16
+	n := u64(len(src)) + 16
+	if bytes.index_byte(src, '*') >= 0 {
+		n += tape.default_expansion(u64(len(src)))
+	}
+	return n
+}
+
+@(private)
+node_bound_expanded :: #force_inline proc "contextless" (_: []u8, _: u64) -> u64 {
+	return u64(tape.NO_NODE) - 1
 }

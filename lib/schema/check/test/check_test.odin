@@ -1653,3 +1653,125 @@ test_factored_plain_scalar_discriminator_parity :: proc(t: ^testing.T) {
 		expect_doc_valid(t, &doc_two, &plan, true)
 	}
 }
+
+@(test)
+test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. additionalProperties: false (both scalar and container extra values)
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		false_n := mock.db_node(&b, mock.make_node({}))
+		plan := compile_root(t, &b, obj_node(&b, members = {{name = "a", node = int_n}}, additional = false_n))
+		defer check.plan_destroy(&plan)
+
+		for input in ([?]string{`{"a": 1, "extra": 2}`, `{"a": 1, "extra": {"nested": 1}}`}) {
+			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/extra")
+			s: check.Sink
+			check.sink_init(&s)
+			defer check.sink_destroy(&s)
+			r := mock.check_text(input, &plan, &mock.FMT, {}, &s)
+			defer check.result_destroy(&r)
+			testing.expect_value(t, len(s.entries), 1)
+			if len(s.entries) == 1 {
+				testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
+				testing.expect_value(t, s.entries[0].keyword, "false")
+				testing.expect_value(t, s.entries[0].keyword_location, "/additionalProperties")
+				testing.expect_value(t, s.entries[0].instance_location, "/extra")
+			}
+		}
+	}
+
+	// 2. items: false after prefixItems
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		false_n := mock.db_node(&b, mock.make_node({}))
+		plan := compile_root(t, &b, arr_node(&b, items = false_n, prefix = {int_n}))
+		defer check.plan_destroy(&plan)
+
+		for input in ([?]string{`[1, 2]`, `[1, [2]]`}) {
+			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/1")
+			s: check.Sink
+			check.sink_init(&s)
+			defer check.sink_destroy(&s)
+			r := mock.check_text(input, &plan, &mock.FMT, {}, &s)
+			defer check.result_destroy(&r)
+			testing.expect_value(t, len(s.entries), 1)
+			if len(s.entries) == 1 {
+				testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
+				testing.expect_value(t, s.entries[0].keyword, "false")
+				testing.expect_value(t, s.entries[0].keyword_location, "/items")
+				testing.expect_value(t, s.entries[0].instance_location, "/1")
+			}
+		}
+	}
+
+	// 3. unevaluatedProperties: false (both factored and unfactored paths)
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		false_n := mock.db_node(&b, mock.make_node({}))
+		part := obj_node(&b, members = {{name = "a", node = int_n}})
+		root := mock.make_node({.Object})
+		root.all_of = mock.db_ids(&b, part)
+		root.unevaluated_properties = false_n
+		plan := compile_root(t, &b, mock.db_node(&b, root))
+		defer check.plan_destroy(&plan)
+
+		expect_verdict_error_parity(t, &plan, `{"a": 1, "extra": 2}`, .Not_Allowed, "false", "/extra")
+		s: check.Sink
+		check.sink_init(&s)
+		defer check.sink_destroy(&s)
+		r := mock.check_text(`{"a": 1, "extra": 2}`, &plan, &mock.FMT, {}, &s)
+		defer check.result_destroy(&r)
+		testing.expect_value(t, len(s.entries), 1)
+		if len(s.entries) == 1 {
+			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
+			testing.expect_value(t, s.entries[0].keyword, "false")
+			testing.expect_value(t, s.entries[0].keyword_location, "/unevaluatedProperties")
+			testing.expect_value(t, s.entries[0].instance_location, "/extra")
+		}
+	}
+
+	// 4. unevaluatedItems: false
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		false_n := mock.db_node(&b, mock.make_node({}))
+		part := arr_node(&b, prefix = {int_n})
+		root := mock.make_node({.Array})
+		root.all_of = mock.db_ids(&b, part)
+		root.unevaluated_items = false_n
+		plan := compile_root(t, &b, mock.db_node(&b, root))
+		defer check.plan_destroy(&plan)
+
+		expect_verdict_error_parity(t, &plan, `[1, 2]`, .Not_Allowed, "false", "/1")
+		s: check.Sink
+		check.sink_init(&s)
+		defer check.sink_destroy(&s)
+		r := mock.check_text(`[1, 2]`, &plan, &mock.FMT, {}, &s)
+		defer check.result_destroy(&r)
+		testing.expect_value(t, len(s.entries), 1)
+		if len(s.entries) == 1 {
+			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
+			testing.expect_value(t, s.entries[0].keyword, "false")
+			testing.expect_value(t, s.entries[0].keyword_location, "/unevaluatedItems")
+			testing.expect_value(t, s.entries[0].instance_location, "/1")
+		}
+	}
+
+	// 5. Disjoint `allOf` types still report `.Wrong_Kind` at `/allOf/.../type` (not false schema).
+	{
+		b := mock.db_init()
+		str_n := mock.db_node(&b, mock.make_node({.String}))
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		root := mock.make_node()
+		root.all_of = mock.db_ids(&b, str_n, int_n)
+		plan := compile_root(t, &b, mock.db_node(&b, root))
+		defer check.plan_destroy(&plan)
+
+		expect_verdict_error_parity(t, &plan, `"hi"`, .Wrong_Kind, "type", "")
+	}
+}

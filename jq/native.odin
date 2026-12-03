@@ -64,6 +64,10 @@ native :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env) -> (res: qu
 				if intrinsics.expect(kind == .Object, true) {
 					next, p := tape.member(tape.Reader{doc = &d.doc, index = &d.index}, at, query.text_of(n.value))
 					if p == .Found {
+						if dv, dok := query.detach_scalar_node(h, d, next); dok {
+							query.release(h, t)
+							return dv, .Value
+						}
 						if token_is_direct_node(d.doc.nodes[next]) {
 							// Transfer `t`'s existing `d.rc` directly to the child node.
 							return {p = d, n = u32(next), kind = .Node, held = true}, .Value
@@ -460,6 +464,10 @@ native_field_chain :: proc(m: ^Machine, n: ^Node, input: query.Value, env: ^Env)
 				}
 				defer query.release(h, nv)
 				return step_got(apply_step(m, step, nv, query.ABSENT, query.ABSENT, query.ABSENT))
+			}
+			if dv, dok := query.detach_scalar_node(h, d, at); dok {
+				query.release(h, t)
+				return dv, .Value
 			}
 			if token_is_direct_node(d.doc.nodes[at]) {
 				return {p = d, n = u32(at), kind = .Node, held = true}, .Value

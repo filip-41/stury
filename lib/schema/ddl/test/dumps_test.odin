@@ -2,7 +2,10 @@
 // and table constraints that name their columns.
 package ddl_test
 
+import "core:strconv"
+import "core:strings"
 import "core:testing"
+import "stury:lib/base/regex"
 import "stury:lib/schema/ddl"
 import "stury:test/util"
 
@@ -293,4 +296,105 @@ test_backslash_percent_in_a_like :: proc(t: ^testing.T) {
 	pg := must_compile(t, "CREATE TABLE t (a text CHECK (a LIKE E'a\\%'));")
 	defer destroy(pg)
 	expect_row(t, pg, `{"a": "ab"}`, true)
+}
+
+@(test)
+test_zoneless_datetime_timestamp_and_time_reject_impossible_values :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := must_compile(t, `CREATE TABLE events (
+		dt DATETIME NOT NULL,
+		ts TIMESTAMP NOT NULL,
+		tm TIME NOT NULL
+	);`)
+	defer destroy(c)
+
+	// Valid calendar/clock values (with optional time, fractional seconds, and offset).
+	expect_row(t, c, `{"dt": "2026-03-15", "ts": "2026-12-31T23:59:59.125Z", "tm": "00:00"}`, true)
+	expect_row(t, c, `{"dt": "2026-01-01 08:30:05+02:00", "ts": "2026-06-30t12:00-0500", "tm": "23:59:59.5"}`, true)
+
+	// Impossible dates and clock times are rejected.
+	expect_row(t, c, `{"dt": "2026-14-35", "ts": "2026-01-01", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-00-10", "ts": "2026-01-01", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-00", "ts": "2026-01-01", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-32", "ts": "2026-01-01", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01T24:00:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01 12:60:00", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01 12:00:60", "tm": "12:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "31:13"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "24:00"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "12:60"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01", "tm": "12:00:60"}`, false)
+	expect_row(t, c, `{"dt": "2026-01-01", "ts": "2026-01-01T12:00+25:00", "tm": "12:00"}`, false)
+
+	// Sampling from the compiled patterns produces valid calendar/clock values across seeds.
+	root := c.description.nodes[c.description.root]
+	members := c.description.objects[root.object].members
+	state := u64(1)
+	for m in members {
+		pat := c.description.nodes[m.node].rules.pattern
+		testing.expect(t, pat != "")
+		for _ in 0 ..< 25 {
+			s, rerr := regex.sample(pat, &state, 0, 0, context.allocator, context.allocator)
+			testing.expect_value(t, rerr.kind, regex.Error_Kind.None)
+			if m.name == "tm" {
+				colon := strings.index_byte(s, ':')
+				testing.expectf(t, colon == 2, "bad sampled time %q", s)
+				hh, hok := strconv.parse_int(s[:2], 10)
+				mm, mok := strconv.parse_int(s[3:5], 10)
+				testing.expectf(t, hok && mok && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59, "impossible sampled time %q", s)
+			} else {
+				testing.expectf(t, len(s) >= 10 && s[4] == '-' && s[7] == '-', "bad sampled timestamp %q", s)
+				mo, mok := strconv.parse_int(s[5:7], 10)
+				dy, dok := strconv.parse_int(s[8:10], 10)
+				testing.expectf(t, mok && dok && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31, "impossible sampled date %q", s)
+			}
+			delete(s)
+		}
+	}
+}
+
+@(test)
+test_sqlite_integer_primary_key_not_required_unless_not_null_or_composite :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// SQLite `INTEGER PRIMARY KEY` is a rowid alias, auto-generated if omitted.
+	rowid := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+	defer destroy(rowid)
+	expect_row(t, rowid, `{"name": "Ada"}`, true)
+	expect_row(t, rowid, `{"id": 1, "name": "Ada"}`, true)
+	expect_row(t, rowid, `{"id": null, "name": "Ada"}`, false)
+
+	// Single-column table-level `PRIMARY KEY (id)` on `INTEGER` is also a rowid alias.
+	tbl_pk := must_compile(t, "CREATE TABLE t (id INTEGER, name TEXT NOT NULL, PRIMARY KEY (id));")
+	defer destroy(tbl_pk)
+	expect_row(t, tbl_pk, `{"name": "Ada"}`, true)
+	expect_row(t, tbl_pk, `{"id": 1, "name": "Ada"}`, true)
+
+	// Explicit `NOT NULL` (either order) keeps `id` required.
+	nn_before := must_compile(t, "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL);")
+	defer destroy(nn_before)
+	expect_row(t, nn_before, `{"name": "Ada"}`, false)
+	expect_row(t, nn_before, `{"id": 1, "name": "Ada"}`, true)
+
+	nn_after := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL);")
+	defer destroy(nn_after)
+	expect_row(t, nn_after, `{"name": "Ada"}`, false)
+	expect_row(t, nn_after, `{"id": 1, "name": "Ada"}`, true)
+
+	// Composite primary key keeps `id` required.
+	comp := must_compile(t, "CREATE TABLE t (id INTEGER, tenant INT, name TEXT NOT NULL, PRIMARY KEY (id, tenant));")
+	defer destroy(comp)
+	expect_row(t, comp, `{"tenant": 1, "name": "Ada"}`, false)
+	expect_row(t, comp, `{"id": 1, "tenant": 1, "name": "Ada"}`, true)
+
+	// `INT PRIMARY KEY` (not `INTEGER`) and `WITHOUT ROWID` keep `id` required.
+	int_pk := must_compile(t, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL);")
+	defer destroy(int_pk)
+	expect_row(t, int_pk, `{"name": "Ada"}`, false)
+	expect_row(t, int_pk, `{"id": 1, "name": "Ada"}`, true)
+
+	no_rowid := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;")
+	defer destroy(no_rowid)
+	expect_row(t, no_rowid, `{"name": "Ada"}`, false)
+	expect_row(t, no_rowid, `{"id": 1, "name": "Ada"}`, true)
 }

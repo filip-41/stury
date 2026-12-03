@@ -298,6 +298,15 @@ utf8_window :: #force_inline proc "contextless" (prev, v: V) -> V {
 	return errors(Tier(0), before(prev, v, 1), v, leads(before(prev, v, 2), before(prev, v, 3)))
 }
 
+// Validates 32 bytes `v` starting at a sequence boundary, returning non-zero lanes on error.
+// Zero lanes at the end of `v` catch any truncated sequence before them. Requires `FEATURES[T]` on amd64.
+@(require_results)
+utf8_window32 :: #force_inline proc "contextless" ($T: Tier, v: #simd[32]u8) -> #simd[32]u8 where VECTOR_BYTES[T] == 32 {
+	H :: #simd[32]u8
+	z := H(0)
+	return errors(T, before(z, v, 1), v, leads(before(z, v, 2), before(z, v, 3)))
+}
+
 @(private = "file", rodata)
 BEFORE_HIGH := V{2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73}
 @(private = "file", rodata)

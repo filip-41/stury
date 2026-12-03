@@ -23,9 +23,12 @@ prolog :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, lo: u64, s0, s1, s2
 	}
 	standalone := false
 	if declares(q, end) {
-		next, kind, detail, alone := declaration(q, end)
+		next, kind, detail, alone, ascii_enc := declaration(q, end, q != p)
 		if kind != .None {
 			return fault(w, hs, next, kind, detail)
+		}
+		if ascii_enc {
+			w.ascii_encoding = true
 		}
 		if x := emit(w, on, &hs, .Plain, .Directive, at(w, q), intrinsics.ptr_sub(next, q)); x != .Next {
 			return refused(w, hs, x, next)
@@ -286,55 +289,60 @@ give_misc :: proc "contextless" (w: ^Walk($H, $LAX), $on: proc "contextless" (h:
 }
 
 // Reads the XML declaration at `q`, where the text starts with `<?xml` and a byte that does not continue the target.
-// Returns one past its `?>`, or the byte the fault names, and whether it says the document is standalone.
+// Returns one past its `?>`, or the byte the fault names, whether it says the document is standalone, and whether it
+// declared a pure-ASCII compatible encoding (`ISO-8859-1` / `US-ASCII`).
 @(private)
-declaration :: proc "contextless" (q, end: [^]u8) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail, standalone: bool) {
+declaration :: proc "contextless" (q, end: [^]u8, has_bom := false) -> (next: [^]u8, kind: tape.Fault_Kind, detail: Detail, standalone, ascii_enc: bool) {
 	p := q[5:]
 	version, after, ok := pseudo_attribute(p, end, "version")
 	if !ok {
 		if after >= end {
-			return end, .Truncated, .None, false
+			return end, .Truncated, .None, false, false
 		}
-		return after, .Bad_Char, .Declaration, false
+		return after, .Bad_Char, .Declaration, false, false
 	}
 	if len(version) < 3 || version[:2] != "1." {
-		return p, .Bad_Char, .Declaration, false
+		return p, .Bad_Char, .Declaration, false, false
 	}
 	for i in 2 ..< len(version) {
 		if version[i] - '0' > 9 {
-			return p, .Bad_Char, .Declaration, false
+			return p, .Bad_Char, .Declaration, false, false
 		}
 	}
 	p = after
 	if encoding, after_encoding, found := pseudo_attribute(p, end, "encoding"); found {
 		if len(encoding) == 0 || !(encoding[0] | 0x20 >= 'a' && encoding[0] | 0x20 <= 'z') {
-			return p, .Bad_Char, .Declaration, false
+			return p, .Bad_Char, .Declaration, false, false
 		}
 		for i in 0 ..< len(encoding) {
 			c := encoding[i]
 			if !(c | 0x20 >= 'a' && c | 0x20 <= 'z' || c - '0' <= 9 || c == '.' || c == '_' || c == '-') {
-				return p, .Bad_Char, .Declaration, false
+				return p, .Bad_Char, .Declaration, false, false
 			}
 		}
 		if !utf8_label(encoding) {
-			return p, .Bad_Char, .Encoding, false
+			if !has_bom && ascii_compat_label(encoding) && bytes_all_ascii(after_encoding, end) {
+				ascii_enc = true
+			} else {
+				return p, .Bad_Char, .Encoding, false, false
+			}
 		}
 		p = after_encoding
 	}
 	if value, after_standalone, found := pseudo_attribute(p, end, "standalone"); found {
 		if value != "yes" && value != "no" {
-			return p, .Bad_Char, .Declaration, false
+			return p, .Bad_Char, .Declaration, false, false
 		}
 		p, standalone = after_standalone, value == "yes"
 	}
 	p = kernel.skip_ws(p, end)
 	if intrinsics.ptr_sub(end, p) < 2 {
-		return end, .Truncated, .None, false
+		return end, .Truncated, .None, false, false
 	}
 	if p[0] != '?' || p[1] != '>' {
-		return p, .Bad_Char, .Declaration, false
+		return p, .Bad_Char, .Declaration, false, false
 	}
-	return p[2:], .None, .None, standalone
+	return p[2:], .None, .None, standalone, ascii_enc
 }
 
 @(private)
@@ -343,6 +351,39 @@ utf8_label :: proc "contextless" (label: string) -> bool {
 		return false
 	}
 	return label[0] | 0x20 == 'u' && label[1] | 0x20 == 't' && label[2] | 0x20 == 'f' && label[3] == '-' && label[4] == '8'
+}
+
+@(private)
+ascii_compat_label :: proc "contextless" (label: string) -> bool {
+	if len(label) == 10 {
+		return label[0] | 0x20 == 'i' && label[1] | 0x20 == 's' && label[2] | 0x20 == 'o' &&
+			label[3] == '-' && label[4] == '8' && label[5] == '8' && label[6] == '5' && label[7] == '9' &&
+			label[8] == '-' && label[9] == '1'
+	}
+	if len(label) == 8 {
+		return label[0] | 0x20 == 'u' && label[1] | 0x20 == 's' && label[2] == '-' &&
+			label[3] | 0x20 == 'a' && label[4] | 0x20 == 's' && label[5] | 0x20 == 'c' &&
+			label[6] | 0x20 == 'i' && label[7] | 0x20 == 'i'
+	}
+	return false
+}
+
+@(private)
+bytes_all_ascii :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
+	q := p
+	for intrinsics.ptr_sub(end, q) >= 8 {
+		if kernel.load8(q) & 0x8080_8080_8080_8080 != 0 {
+			return false
+		}
+		q = q[8:]
+	}
+	for q < end {
+		if q[0] >= 0x80 {
+			return false
+		}
+		q = q[1:]
+	}
+	return true
 }
 
 // Reads whitespace, the name `name`, `=` and a quoted value at `p`, for the XML declaration. Returns the value and one

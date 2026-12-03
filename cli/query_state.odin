@@ -63,6 +63,7 @@ Merge_State :: struct {
 	has_err:       bool,
 	err_key:       Order_Key,
 	err_kind:      engine.Exec_Error,
+	read_err:      tape.Error,
 	halt_code:     int,
 	err_msg:       string,
 	halt_msg:      string,
@@ -133,6 +134,8 @@ Shared_Query_State :: struct {
 	alloc:             runtime.Allocator,
 	alloc_guard:       Locked_Allocator,
 	locked_alloc:      runtime.Allocator,
+	budget_guard:      Locked_Allocator,
+	budget_alloc:      runtime.Allocator,
 	pool_lock:         sync.Mutex,
 	free_workers:      [dynamic]^Query_Worker,
 	merge_lock:        sync.Mutex,
@@ -230,6 +233,7 @@ Query_Worker :: struct {
 	where_sb:       strings.Builder,
 	tw:              ^engine.Dsv_Writer,
 	tw_alloc:        runtime.Allocator,
+	tw_stage:        ^[dynamic]u8,
 	pipe_tab_header: [dynamic]string,
 	pipe_tab_headed: bool,
 	pipe_tab_dirty:  bool,
@@ -320,17 +324,96 @@ parse_json_for_jq :: proc(_: rawptr, src: []u8, budget: tape.Budget, alloc: runt
 
 @(private)
 Locked_Allocator :: struct {
-	lock:  sync.Mutex,
-	inner: runtime.Allocator,
+	lock:     sync.Mutex,
+	inner:    runtime.Allocator,
+	limit:    u64,
+	used:     u64,
+	exceeded: i32,
+	sizes:    map[rawptr]int,
 }
 
 @(private)
-locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator) -> runtime.Allocator {
+locked_allocator_destroy :: proc(l: ^Locked_Allocator) {
+	if l == nil { return }
+	delete(l.sizes)
+	l.sizes = nil
+}
+
+@(private)
+locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memory_limit: u64 = 0) -> runtime.Allocator {
 	l.inner = inner
-	if inner.procedure == runtime.heap_allocator().procedure { return inner }
+	l.limit = memory_limit
+	l.used = 0
+	l.exceeded = 0
+	if memory_limit == 0 && inner.procedure == runtime.heap_allocator().procedure { return inner }
+	if memory_limit > 0 {
+		l.sizes = make(map[rawptr]int, 64, inner)
+	}
 	alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
 		g := (^Locked_Allocator)(data)
 		sync.mutex_guard(&g.lock)
+		if g.limit == 0 {
+			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+		}
+		switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			req := u64(max(size, 0))
+			if req > 0 && (g.used > g.limit || req > g.limit - g.used) {
+				sync.atomic_store(&g.exceeded, 1)
+				return nil, .Out_Of_Memory
+			}
+			res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+			if err == nil && len(res) > 0 {
+				g.sizes[raw_data(res)] = len(res)
+				g.used += u64(len(res))
+			}
+			return res, err
+		case .Resize, .Resize_Non_Zeroed:
+			prev := u64(0)
+			if old_ptr != nil {
+				if sz, ok := g.sizes[old_ptr]; ok {
+					prev = u64(max(sz, 0))
+				} else if old_size > 0 {
+					prev = u64(old_size)
+				}
+			}
+			req := u64(max(size, 0))
+			if req > prev {
+				delta := req - prev
+				if g.used > g.limit || delta > g.limit - g.used {
+					sync.atomic_store(&g.exceeded, 1)
+					return nil, .Out_Of_Memory
+				}
+			}
+			res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+			if err == nil {
+				if old_ptr != nil {
+					if sz, ok := g.sizes[old_ptr]; ok {
+						delete_key(&g.sizes, old_ptr)
+						g.used -= min(g.used, u64(max(sz, 0)))
+					}
+				}
+				if len(res) > 0 {
+					g.sizes[raw_data(res)] = len(res)
+					g.used += u64(len(res))
+				}
+			}
+			return res, err
+		case .Free:
+			if old_ptr != nil {
+				if sz, ok := g.sizes[old_ptr]; ok {
+					delete_key(&g.sizes, old_ptr)
+					g.used -= min(g.used, u64(max(sz, 0)))
+				}
+			}
+			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+		case .Free_All:
+			clear(&g.sizes)
+			g.used = 0
+			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+		case .Query_Features, .Query_Info:
+			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+		}
 		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
 	}
 	return {procedure = alloc_proc, data = l}
@@ -377,6 +460,7 @@ shared_query_init_base :: proc(o: ^Options, cfg: ^Render_Config, osink: ^Out_Str
 		alloc       = alloc,
 	}
 	sh.locked_alloc = locked_allocator_of(&sh.alloc_guard, alloc)
+	sh.budget_alloc = locked_allocator_of(&sh.budget_guard, alloc, o.budget.memory) if o.budget.memory > 0 else sh.locked_alloc
 	sh.free_workers = make([dynamic]^Query_Worker, sh.locked_alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 	return sh
@@ -543,6 +627,8 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	jq.destroy_program(sh.ident_prog)
 	delete(sh.used_globals, a)
 	zone_cache_destroy(&sh.zones)
+	locked_allocator_destroy(&sh.budget_guard)
+	locked_allocator_destroy(&sh.alloc_guard)
 	free(sh, a)
 }
 
@@ -558,8 +644,8 @@ load_shared_aux :: proc(sh: ^Shared_Query_State, o: ^Options, plan: ^query.Plan,
 		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
 		if ws.has_fmt {
 			sp, fr = ws.spec, ws.framing
-		} else if fe, ffr, ok := engine.format_of_path(ws.path); ok {
-			sp, fr = fe.spec, ffr
+		} else if dsp, ffr, ok := detect_path_format(ws.path); ok {
+			sp, fr = dsp, ffr
 		}
 		if o.merge_keys && sp == engine.spec_of_id(.Yaml) { sp = engine.spec_of_id(.Yaml_Merge) }
 		w_entry, _ := engine.entry_of_spec(sp)
@@ -751,7 +837,8 @@ hook_msg :: proc(sh: ^Shared_Query_State, v: query.Value, h: ^query.Heap, is_deb
 }
 
 new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, exclusive: bool) -> (^Query_Worker, bool) {
-	w := new(Query_Worker, alloc)
+	w, werr := new(Query_Worker, alloc)
+	if werr != nil || w == nil { return nil, false }
 	w^ = {
 		shared       = sh,
 		scratch      = make([dynamic]u8, 0, 256, alloc),
@@ -760,7 +847,8 @@ new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, excl
 		alloc        = alloc,
 	}
 	render_scratch_init(&w.render_scratch, alloc)
-	query.heap_init(&w.h, alloc, memory_limit = sh.budget.memory, depth = int(sh.budget.depth))
+	heap_alloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else alloc
+	query.heap_init(&w.h, heap_alloc, memory_limit = sh.budget.memory, depth = int(sh.budget.depth))
 	if sh.is_jp {
 		jsonpath.run_init(&w.jp_run, sh.jp_prog, &w.h, {want_paths = sh.where_mode, budget = sh.budget})
 		return w, true
@@ -821,6 +909,12 @@ free_query_worker :: proc(w: ^Query_Worker) {
 		ta := w.tw_alloc if w.tw_alloc.procedure != nil else a
 		engine.dsv_writer_drop(w.tw)
 		free(w.tw, ta)
+	}
+	if w.tw_stage != nil {
+		ta := w.tw_alloc if w.tw_alloc.procedure != nil else a
+		delete(w.tw_stage^)
+		free(w.tw_stage, ta)
+		w.tw_stage = nil
 	}
 	for hname in w.pipe_tab_header { delete(hname, a) }
 	delete(w.pipe_tab_header)

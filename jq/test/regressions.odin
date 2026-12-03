@@ -3,6 +3,7 @@ package jq_tests
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -611,6 +612,8 @@ audit_bucket_a_parity_tail_and_facts_regressions :: proc(t: ^testing.T) {
 			{`"%ff" | try @urid catch .`, `null`, `"string (\"%ff\") is not a valid uri encoding"`},
 			{`"=a" | @base64d`, `null`, `""`},
 			{`[nan, 1, null] | [@csv, @tsv]`, `null`, `[",1,","\t1\t"]`},
+			{`[@csv, @tsv]`, `[-0, 3.0, -0.0]`, `["-0,3.0,-0.0","-0\t3.0\t-0.0"]`},
+			{`have_decnum`, `null`, `false`},
 			{`["a\u0000b"] | [@csv, @tsv, @sh]`, `null`, `["\"a\\0b\"","a\\0b","'a\\0b'"]`},
 			{`"a\u0000b" | @html`, `null`, `"a\\0b"`},
 			{`[range(20000)] | contains([range(20000)])`, `null`, `true`},
@@ -681,5 +684,78 @@ audit_bucket_a_parity_tail_and_facts_regressions :: proc(t: ^testing.T) {
 			testing.expect_value(t, end, jq.Run_End.Done)
 			testing.expectf(t, out == c[2], "%s: got %s, want %s", c[0], out, c[2])
 		}
+	}
+
+	// M11: Collecting scalar fields from many owned documents detaches scalars and drops Doc_Blocks promptly.
+	{
+		Stream_State :: struct {
+			i, n: int,
+		}
+		next_doc_input :: proc(data: rawptr, h: ^query.Heap) -> (v: query.Value, ok: bool, status: query.Status) {
+			st := (^Stream_State)(data)
+			if st.i >= st.n {
+				return query.ABSENT, false, .Ok
+			}
+			ha := query.heap_allocator(h)
+			line := fmt.aprintf(
+				`{{"id":%d,"score":1.5,"ok":true,"name":"u%d","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}`,
+				st.i,
+				st.i,
+				allocator = ha,
+			)
+			doc, err := json.build(transmute([]u8)line, .Json, {}, ha)
+			if err != nil {
+				delete(line, ha)
+				return query.ABSENT, false, .Error
+			}
+			doc.flags += {.Owns_Src}
+			st.i += 1
+			dv, ds := query.document_value(h, doc, owned = true)
+			if ds != .Ok {
+				tape.destroy_document(&doc)
+				return query.ABSENT, false, ds
+			}
+			return dv, true, .Ok
+		}
+
+		st1 := Stream_State{n = 10000}
+		hooks1 := jq.Hooks{data = &st1, input = next_doc_input}
+		// 10k records * 16 B array elem = 160 KiB; without detaching, 10k Doc_Blocks + nodes would exceed 4 MiB.
+		r1 := eval_jq(t, `[inputs | .id] | add`, {hooks = &hooks1, mem_limit = 2 << 20})
+		testing.expect_value(t, r1.end, jq.Run_End.Done)
+		testing.expect_value(t, r1.out, "49995000")
+
+		st2 := Stream_State{n = 10000}
+		hooks2 := jq.Hooks{data = &st2, input = next_doc_input}
+		r2 := eval_jq(t, `[inputs | .name] | length`, {hooks = &hooks2, mem_limit = 2 << 20})
+		testing.expect_value(t, r2.end, jq.Run_End.Done)
+		testing.expect_value(t, r2.out, "10000")
+
+		st3 := Stream_State{n = 10000}
+		hooks3 := jq.Hooks{data = &st3, input = next_doc_input}
+		r3 := eval_jq(t, `[inputs | .name] | .[-1]`, {hooks = &hooks3, mem_limit = 2 << 20})
+		testing.expect_value(t, r3.end, jq.Run_End.Done)
+		testing.expect_value(t, r3.out, `"u9999"`)
+
+		st4 := Stream_State{n = 10000}
+		hooks4 := jq.Hooks{data = &st4, input = next_doc_input}
+		r4 := eval_jq(t, `[inputs | .score] | add`, {hooks = &hooks4, mem_limit = 2 << 20})
+		testing.expect_value(t, r4.end, jq.Run_End.Done)
+		testing.expect_value(t, r4.out, "15000")
+	}
+
+	// M12: Recursion through a closure parameter uses linear O(depth) stack memory, not quadratic O(depth^2).
+	{
+		out_c1, end_c1, _ := eval_expr(t, `def f(n): if n == 0 then 0 else 1 + f(n-1) end; f(4000)`, "null", mem_limit = 4 << 20)
+		testing.expect_value(t, end_c1, jq.Run_End.Done)
+		testing.expect_value(t, out_c1, "4000")
+
+		out_c2, end_c2, _ := eval_expr(t, `def f(n): if 0 == n then 0 else 1 + f(n-1) end; f(4000)`, "null", mem_limit = 4 << 20)
+		testing.expect_value(t, end_c2, jq.Run_End.Done)
+		testing.expect_value(t, out_c2, "4000")
+
+		out_c3, end_c3, _ := eval_expr(t, `def f(n): if n == 0 then 0 else f(n-1) end; f(4000)`, "null", mem_limit = 2 << 20)
+		testing.expect_value(t, end_c3, jq.Run_End.Done)
+		testing.expect_value(t, out_c3, "0")
 	}
 }

@@ -1123,3 +1123,138 @@ json_edit_preserves_untargeted_escapes_and_compact_single_member_sep :: proc(t: 
 		testing.expect_value(t, string(res.bytes), `{"a":"x\u00e9y","b":"x\u00e9y"}`)
 	}
 }
+
+@(test)
+json_edit_regressions_compact_container_empty_indent_and_jsonc_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. HIGH 4: adding container to compact / NDJSON object spells compactly without newlines.
+	{
+		src := transmute([]u8)string(`{"a":1}`)
+		doc, berr := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		bh, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_array())
+		_, _ = edit.insert_element(&ov, bh, -1, edit.val_int(1))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{"a":1,"b":[1]}`)
+	}
+	{
+		// Replacing scalar with container in single-line JSON stays compact.
+		src := transmute([]u8)string("{\"a\":1}\n")
+		doc, berr := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		ah, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_array())
+		_, _ = edit.insert_element(&ov, ah, -1, edit.val_int(1))
+		_, _ = edit.insert_element(&ov, ah, -1, edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\"a\":[1,2]}\n")
+	}
+
+	// 2. Low: container inserted into empty `{}` stays compact on single-line `{}` and inherits parent indent on multiline `{\n  }`.
+	{
+		src := transmute([]u8)string("{\n  \"a\": {}\n}\n")
+		doc, berr := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		bh, _ := edit.set_path(&ov, {tape.Name("a"), tape.Name("b")}, edit.val_array())
+		_, _ = edit.insert_element(&ov, bh, -1, edit.val_int(1))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"a\": {\"b\": [1]}\n}\n")
+	}
+	{
+		src := transmute([]u8)string("{\n  \"a\": {\n  }\n}\n")
+		doc, berr := json.build(src, .Json, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		bh, _ := edit.set_path(&ov, {tape.Name("a"), tape.Name("b")}, edit.val_array())
+		_, _ = edit.insert_element(&ov, bh, -1, edit.val_int(1))
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"a\": {\n    \"b\": [\n      1\n    ]\n  }\n}\n")
+	}
+
+	// 3. Low JSONC: tail insert after `//` comment preserves space & comment ownership, and deleting+replacing all keys inserts no blank line after `{`.
+	{
+		src := transmute([]u8)string("{\n  \"a\": 1 // c\n}\n")
+		doc, berr := json.build(src, .Jsonc, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("b")}, edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"a\": 1, // c\n  \"b\": 2\n}\n")
+	}
+	{
+		src := transmute([]u8)string("{\n  \"a\": 1,\n  \"b\": 2\n}\n")
+		doc, berr := json.build(src, .Jsonc, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect_value(t, edit.del_member(&ov, root_h, "a"), nil)
+		testing.expect_value(t, edit.del_member(&ov, root_h, "b"), nil)
+		_, _ = edit.set_member(&ov, root_h, "A", edit.val_int(1))
+		_, _ = edit.set_member(&ov, root_h, "B", edit.val_int(2))
+
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"A\": 1,\n  \"B\": 2\n}\n")
+	}
+	{
+		// Deleting element 0 in multiline JSONC array deletes its inline comment cleanly and preserves neighbors.
+		src := transmute([]u8)string("{\n  \"list\": [\n    \"a\", // first\n    \"b\", // second\n    \"c\"  // third\n  ]\n}\n")
+		doc, berr := json.build(src, .Jsonc, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {tape.Name("list"), tape.Index(0)}), nil)
+
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  \"list\": [\n    \"b\", // second\n    \"c\"  // third\n  ]\n}\n")
+	}
+}

@@ -253,6 +253,17 @@ validate_path_facts :: proc(h: ^Heap, keys: []Value) -> Status {
 	return .Ok
 }
 
+// Whether `v` may carry any document or overlay facts (fast O(1) guard for materializers).
+value_may_have_facts :: #force_inline proc "contextless" (v: Value) -> bool {
+	if v.kind == .Overlay {
+		return true
+	}
+	if d, _, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
+		return d.doc.present != {}
+	}
+	return false
+}
+
 // Reads fact `kind` (or attribute `attr` when `is_attr`) on `v`.
 // Sets `h.tainted = true` if `v` belongs to a partial document scanned without facts (`!Partial.facts`).
 @(require_results)
@@ -385,7 +396,7 @@ valid_comment_value :: proc(h: ^Heap, v: Value) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 fact_body :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact) -> []u8 {
 	raw := tape.span_bytes(doc, f.lo, f.n)
 	lead := min(int(tape.fact_lead(f.spelling)), len(raw))

@@ -28,7 +28,7 @@ auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	if opts_threads > 0 || input_bytes <= 0 || input_bytes >= 24 << 20 {
 		return opts_threads
 	}
-	cores := os.get_processor_core_count()
+	cores := host.effective_core_count()
 	if cores <= 2 {
 		return opts_threads
 	}
@@ -105,9 +105,7 @@ run_with_options :: proc(
 		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_build_config {
-		buf: [256]u8
-		s := fmt.bprintf(buf[:], "%s\n", BUILD_CONFIG)
-		_, werr := io.write_string(stdout_w, s)
+		_, werr := io.write_string(stdout_w, BUILD_CONFIG_LINE)
 		return check_stdout_write(werr == .None, stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.command == .Run && opts.filter == nil && !opts.from_file && stdin_is_tty && stdout_is_tty {
@@ -184,16 +182,53 @@ run_cli :: proc(
 	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_is_tty, alloc)
 }
 
+// Write-only `io.Writer` over an `*os.File` that does not advertise `.Flush`,
+// preventing `core:fmt.wprintf` from invoking `fsync()` on stderr/pipes.
+stderr_file_writer :: proc(f: ^os.File) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		file := (^os.File)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			if file == nil { return 0, .Closed }
+			n, err := os.write(file, p)
+			if err != nil {
+				if ioe, is_io := err.(io.Error); is_io { return i64(n), ioe }
+				return i64(n), .Unknown
+			}
+			return i64(n), .None
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = f}
+}
+
+@(private = "file")
+write_stdout_fast :: proc(s: string) -> int {
+	data := transmute([]u8)s
+	for len(data) > 0 {
+		n, err := os.write(os.stdout, data)
+		if err != nil {
+			return report_stdout_os_error(stderr_file_writer(os.stderr), err)
+		}
+		if n <= 0 {
+			return report_stdout_error(stderr_file_writer(os.stderr), .Short_Write)
+		}
+		data = data[n:]
+	}
+	return EXIT_OK
+}
+
 @(private = "file")
 run_process :: proc() -> int {
 	cli_args := os.args[1:] if len(os.args) > 1 else nil
 	alloc := runtime.heap_allocator()
 	stdout_w := os.to_writer(os.stdout)
-	stderr_w := os.to_writer(os.stderr)
+	stderr_w := stderr_file_writer(os.stderr)
 	opts, perr := parse_args(cli_args, alloc)
 	if perr != "" {
 		fmt.wprintf(stderr_w, "stury: %s\n", perr)
-		_ = os.flush(os.stderr)
 		return EXIT_USAGE
 	}
 	check_closed := !(opts.show_help || (opts.command == .Check && opts.report == .Lines) || opts.in_place || opts.check) && !opts.show_build_config
@@ -208,10 +243,20 @@ run_process :: proc() -> int {
 			code = report_stdout_os_error(stderr_w, serr)
 		}
 	}
-	_ = os.flush(os.stderr)
 	return code
 }
 
 main :: proc() {
+	if len(os.args) == 2 {
+		switch os.args[1] {
+		case "--version", "-V":
+			os.exit(write_stdout_fast(VERSION_LINE))
+		case "--build-configuration":
+			os.exit(write_stdout_fast(BUILD_CONFIG_LINE))
+		case "--help", "-h":
+			_, _ = os.write_string(os.stdout, HELP_MAIN)
+			os.exit(EXIT_OK)
+		}
+	}
 	os.exit(run_process())
 }

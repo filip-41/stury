@@ -3,7 +3,6 @@ package host
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:os"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -94,7 +93,7 @@ pool_init :: proc(pool: ^Pool, workers := 0) -> runtime.Allocator_Error {
 		return .Invalid_Argument
 	}
 	pool^ = {runner = {data = pool, start = start, finish = finish}}
-	w := workers > 0 ? workers : os.get_processor_core_count()
+	w := workers > 0 ? workers : effective_core_count()
 	n := max(w - 1, 0)
 	// Reject counts whose byte size would overflow `int` inside `make` (also keeps `2*index + 4` in range).
 	if n > max(int) / size_of(Helper) {

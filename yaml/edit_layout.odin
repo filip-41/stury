@@ -261,7 +261,7 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 			if nd.lo >= last_lo { last_lo, last_node = nd.lo, u32(i) }
 			if nd.kind <= .Plain && nd.n == 0 {
 				if nd.role == .Key { props_end = key_props_end(cx.src, lo) }
-				if props_end > lo {
+				if props_end > 0 && props_end >= lo {
 					lo, hi = props_end, props_end
 					cx.flags[i] += {.After_Props}
 				} else if p != NIL && nodes[p].kind == .Object && nd.role == .Value && lo < cx.hi[i - 1] {

@@ -208,22 +208,7 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 			continue
 		}
 		if cur_kind == .Array && val_type == .Array {
-			eff := edit.effective_elements(ov, cur.target, alloc) or_return
-			defer delete(eff, alloc)
-			new_len := length_of(h, cur.val)
-			for i in 0 ..< min(len(eff), new_len) {
-				xv, xs := element(h, cur.val, i)
-				if xs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
-				reconcile_push_child(h, ov, &stack, cur.target, eff[i].handle, eff[i].base, xv) or_return
-			}
-			for i := len(eff) - 1; i >= new_len; i -= 1 { edit.del_element(ov, cur.target, i) or_return }
-			for i in len(eff) ..< new_len {
-				xv, xs := element(h, cur.val, i)
-				if xs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
-				defer release(h, xv)
-				ch := edit.insert_element(ov, cur.target, -1, edit.val_null()) or_return
-				write_value_to_handle(h, ov, ch, xv) or_return
-			}
+			reconcile_array(h, ov, &stack, cur.target, cur.val, alloc) or_return
 			continue
 		}
 		write_value_to_handle(h, ov, cur.target, cur.val) or_return
@@ -263,5 +248,260 @@ reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []strin
 		moved ||= k != eff[i].key
 	}
 	if moved { return edit.reorder(ov, target, order) }
+	return nil
+}
+
+// Extracts provenance keys for matching a query array element back to an `Effective_Element` of `ov`.
+@(private = "file")
+array_elem_provenance :: proc "contextless" (ov: ^edit.Overlay, xv: Value) -> (handle_idx: u32, base_node: tape.Node_Index) {
+	base_node = tape.NO_NODE
+	if xv.kind == .Overlay {
+		if ob, _, en, ok := resolve_overlay(xv); ok {
+			if ob.ov == ov {
+				handle_idx = xv.n
+				base_node = en.base
+			} else if ob.ov.base == ov.base {
+				base_node = en.base
+			}
+		}
+		return
+	}
+	if d, at, from_doc := value_doc_origin(xv, allow_synthetic = true); from_doc && d != nil && &d.doc == ov.base {
+		base_node = at
+	}
+	return
+}
+
+// Reconciles array `val` onto `target` by matching unchanged elements via provenance (LCS/LIS)
+// before falling back to positional updates, so deletions/insertions preserve neighbor comments.
+@(private = "file")
+reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_Pair, target: edit.Handle, val: Value, alloc: runtime.Allocator) -> edit.Error {
+	eff := edit.effective_elements(ov, target, alloc) or_return
+	defer delete(eff, alloc)
+	old_len := len(eff)
+	new_len := length_of(h, val)
+
+	if new_len == 0 {
+		for i := old_len - 1; i >= 0; i -= 1 {
+			edit.del_element(ov, target, i) or_return
+		}
+		return nil
+	}
+	if old_len == 0 {
+		for j in 0 ..< new_len {
+			xv, xs := element(h, val, j)
+			if xs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
+			defer release(h, xv)
+			ch := edit.insert_element(ov, target, -1, edit.val_null()) or_return
+			write_value_to_handle(h, ov, ch, xv) or_return
+		}
+		return nil
+	}
+
+	new_vals, nv_err := make([]Value, new_len, alloc)
+	if nv_err != nil { return nv_err }
+	defer {
+		for v in new_vals {
+			if v.kind != .Absent { release(h, v) }
+		}
+		delete(new_vals, alloc)
+	}
+	for j in 0 ..< new_len {
+		xv, xs := element(h, val, j)
+		if xs != .Ok { return runtime.Allocator_Error.Out_Of_Memory }
+		new_vals[j] = xv
+	}
+
+	match_old, mo_err := make([]int, new_len, alloc)
+	if mo_err != nil { return mo_err }
+	defer delete(match_old, alloc)
+	used_old, uo_err := make([]bool, old_len, alloc)
+	if uo_err != nil { return uo_err }
+	defer delete(used_old, alloc)
+
+	use_maps := old_len > 32
+	handle_map_eff: map[u32]int
+	base_map_eff: map[tape.Node_Index]int
+	defer {
+		delete(handle_map_eff)
+		delete(base_map_eff)
+	}
+	if use_maps {
+		hm_err: runtime.Allocator_Error
+		bm_err: runtime.Allocator_Error
+		handle_map_eff, hm_err = make(map[u32]int, old_len, alloc)
+		if hm_err != nil { return hm_err }
+		base_map_eff, bm_err = make(map[tape.Node_Index]int, old_len, alloc)
+		if bm_err != nil { return bm_err }
+		for e, i in eff {
+			if e.handle != edit.NO_HANDLE {
+				if _, ok := handle_map_eff[e.handle.idx]; !ok {
+					if _, merr := map_insert(&handle_map_eff, e.handle.idx, i); merr != nil { return merr }
+				}
+			}
+			if e.base != tape.NO_NODE {
+				if _, ok := base_map_eff[e.base]; !ok {
+					if _, merr := map_insert(&base_map_eff, e.base, i); merr != nil { return merr }
+				}
+			}
+		}
+	}
+
+	matched_count := 0
+	for j in 0 ..< new_len {
+		h_idx, b_node := array_elem_provenance(ov, new_vals[j])
+		found := -1
+		if h_idx != 0 || b_node != tape.NO_NODE {
+			if use_maps {
+				if h_idx != 0 {
+					if oi, ok := handle_map_eff[h_idx]; ok && !used_old[oi] { found = oi }
+				}
+				if found < 0 && b_node != tape.NO_NODE {
+					if oi, ok := base_map_eff[b_node]; ok && !used_old[oi] { found = oi }
+				}
+			} else {
+				if h_idx != 0 {
+					for e, i in eff {
+						if !used_old[i] && e.handle != edit.NO_HANDLE && e.handle.idx == h_idx {
+							found = i
+							break
+						}
+					}
+				}
+				if found < 0 && b_node != tape.NO_NODE {
+					for e, i in eff {
+						if !used_old[i] && e.base == b_node {
+							found = i
+							break
+						}
+					}
+				}
+			}
+		}
+		match_old[j] = found
+		if found >= 0 {
+			used_old[found] = true
+			matched_count += 1
+		}
+	}
+
+	// Pure permutation of all existing elements: reconcile any per-element edits and emit a reorder.
+	if new_len == old_len && matched_count == old_len {
+		moved := false
+		for j in 0 ..< new_len {
+			oi := match_old[j]
+			if oi != j { moved = true }
+			xv := new_vals[j]
+			new_vals[j] = ABSENT
+			reconcile_push_child(h, ov, stack, target, eff[oi].handle, eff[oi].base, xv) or_return
+		}
+		if moved {
+			n, _ := edit.get_node(ov, target)
+			n_base := 0
+			if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
+				n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
+			}
+			order, ord_err := make([]u32, new_len, alloc)
+			if ord_err != nil { return ord_err }
+			defer delete(order, alloc)
+			for j in 0 ..< new_len {
+				e := eff[match_old[j]]
+				order[j] = u32(n_base + e.insert_idx if e.is_inserted else e.base_idx)
+			}
+			edit.reorder(ov, target, order) or_return
+		}
+		return nil
+	}
+
+	// Compute LIS of matched old indices (O(n log n) patience sort) to keep maximal in-order anchors untouched.
+	Anchor :: struct { old_i, new_j: int }
+	anchors: [dynamic]Anchor
+	anchors.allocator = alloc
+	defer delete(anchors)
+
+	if matched_count > 0 {
+		tails, t_err := make([dynamic]int, 0, matched_count, alloc)
+		if t_err != nil { return t_err }
+		defer delete(tails)
+		prev_j, p_err := make([]int, new_len, alloc)
+		if p_err != nil { return p_err }
+		defer delete(prev_j, alloc)
+		for j in 0 ..< new_len {
+			prev_j[j] = -1
+			oi := match_old[j]
+			if oi < 0 { continue }
+			lo, hi := 0, len(tails)
+			for lo < hi {
+				mid := lo + (hi - lo) / 2
+				if match_old[tails[mid]] < oi {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo > 0 { prev_j[j] = tails[lo - 1] }
+			if lo == len(tails) {
+				append(&tails, j) or_return
+			} else {
+				tails[lo] = j
+			}
+		}
+		lis_len := len(tails)
+		if lis_len > 0 {
+			resize(&anchors, lis_len) or_return
+			cur_j := tails[lis_len - 1]
+			for k := lis_len - 1; k >= 0; k -= 1 {
+				anchors[k] = Anchor{old_i = match_old[cur_j], new_j = cur_j}
+				cur_j = prev_j[cur_j]
+			}
+		}
+	}
+
+	del_old, do_err := make([]bool, old_len, alloc)
+	if do_err != nil { return do_err }
+	defer delete(del_old, alloc)
+	ins_new, in_err := make([]bool, new_len, alloc)
+	if in_err != nil { return in_err }
+	defer delete(ins_new, alloc)
+
+	prev_old, prev_new := -1, -1
+	for a_idx in 0 ..= len(anchors) {
+		next_old := anchors[a_idx].old_i if a_idx < len(anchors) else old_len
+		next_new := anchors[a_idx].new_j if a_idx < len(anchors) else new_len
+
+		old_gap := next_old - prev_old - 1
+		new_gap := next_new - prev_new - 1
+		pair_n := min(old_gap, new_gap)
+		for k in 0 ..< pair_n {
+			oi := prev_old + 1 + k
+			nj := prev_new + 1 + k
+			xv := new_vals[nj]
+			new_vals[nj] = ABSENT
+			reconcile_push_child(h, ov, stack, target, eff[oi].handle, eff[oi].base, xv) or_return
+		}
+		for k in pair_n ..< old_gap {
+			del_old[prev_old + 1 + k] = true
+		}
+		for k in pair_n ..< new_gap {
+			ins_new[prev_new + 1 + k] = true
+		}
+		if a_idx < len(anchors) {
+			xv := new_vals[next_new]
+			new_vals[next_new] = ABSENT
+			reconcile_push_child(h, ov, stack, target, eff[next_old].handle, eff[next_old].base, xv) or_return
+		}
+		prev_old, prev_new = next_old, next_new
+	}
+
+	for i := old_len - 1; i >= 0; i -= 1 {
+		if del_old[i] {
+			edit.del_element(ov, target, i) or_return
+		}
+	}
+	for j in 0 ..< new_len {
+		if !ins_new[j] { continue }
+		ch := edit.insert_element(ov, target, j, edit.val_null()) or_return
+		write_value_to_handle(h, ov, ch, new_vals[j]) or_return
+	}
 	return nil
 }

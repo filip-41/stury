@@ -253,6 +253,89 @@ copy_overlay_node_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, src_n: ^edi
 	return nil
 }
 
+@(private = "file")
+copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^Doc_Block, at: tape.Node_Index) -> edit.Error {
+	if d == nil || at == tape.NO_NODE {
+		return nil
+	}
+	doc := &d.doc
+	if doc.present == {} || len(doc.facts) == 0 {
+		return nil
+	}
+	alloc := heap_allocator(h)
+	comment_kinds := [3]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot}
+	for ck in comment_kinds {
+		if ck not_in doc.present {
+			continue
+		}
+		lines := make([dynamic]string, 0, 2, alloc)
+		defer delete(lines)
+		for f in tape.facts_of(doc, at) {
+			if f.kind != ck {
+				continue
+			}
+			body := string(fact_body(doc, f))
+			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
+				body = body[1:]
+			}
+			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
+				body = body[:len(body) - 1]
+			}
+			if _, aerr := append(&lines, body); aerr != nil {
+				return aerr
+			}
+		}
+		if len(lines) > 0 {
+			edit.set_fact(ov, dst, ck, lines[:], padded = true) or_return
+		}
+	}
+	for f in tape.facts_of(doc, at) {
+		#partial switch f.kind {
+		case .Attribute:
+			kt, vt := tape.attribute(doc, f)
+			kv, ks := token_text_value(h, d, kt)
+			if ks != .Ok {
+				return runtime.Allocator_Error.Out_Of_Memory
+			}
+			defer release(h, kv)
+			vv, vs := token_text_value(h, d, vt)
+			if vs != .Ok {
+				return runtime.Allocator_Error.Out_Of_Memory
+			}
+			defer release(h, vv)
+			vals := [1]string{text_of(vv)}
+			edit.set_fact(ov, dst, .Attribute, vals[:], text_of(kv)) or_return
+		case .Tag_Number:
+			if num, ok := tape.fact_number(doc, f); ok && num.kind == .Int {
+				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
+			}
+		case .Tag, .Anchor, .Alias:
+			vals := [1]string{string(fact_body(doc, f))}
+			edit.set_fact(ov, dst, f.kind, vals[:]) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value) -> edit.Error {
+	if v.kind == .Overlay {
+		if ob, _, sn, sok := resolve_overlay(v); sok {
+			if bn := edit.node_base_container(sn); bn != tape.NO_NODE && ob.doc_block != nil {
+				copy_base_node_facts(h, ov, dst, ob.doc_block, bn) or_return
+			}
+			if len(sn.facts) > 0 {
+				copy_overlay_node_facts(ov, dst, sn) or_return
+			}
+		}
+		return nil
+	}
+	if d, at, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
+		return copy_base_node_facts(h, ov, dst, d, at)
+	}
+	return nil
+}
+
 @(private)
 try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value) -> (done: bool, err: edit.Error) {
 	if base, src_n, ok := overlay_same_base_ref(ov, v); ok {
@@ -348,6 +431,7 @@ write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Hand
 			val := edit.val_object(f.entries[:]) if f.is_obj else edit.val_array(f.elems[:])
 			nh := target
 			if is_root { edit.set(ov, target, val) or_return } else { nh = edit.new_node(ov, val) or_return }
+			copy_value_facts(h, ov, nh, f.v) or_return
 			pk, has_pk := f.key, f.has_key
 			f.has_key = false
 			drop_frame(h, alloc, f)

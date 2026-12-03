@@ -441,9 +441,64 @@ static void test_overlay_and_arena_reset(void) {
         stury_overlay_set_int(a, ov, "/bad~2esc", 9, 5).code,
         STURY_ERR_INVALID_ARG);
 
+    /* Deleting a missing path is an idempotent no-op returning STURY_OK */
+    CHECK_EQ_U64(
+        stury_overlay_del_path(a, ov, "/missing/path", 13).code,
+        STURY_OK);
+
     stury_overlay_free(ov);
     stury_arena_reset(a);
     stury_doc_free(doc);
+
+    /* Cross-format overlay commits: TOML -> JSON, JSON -> TOML, JSON -> XML */
+    {
+        const char *toml_src = "# note\na = 1\nb = \"hi\"\n";
+        stury_doc_t *tdoc = NULL;
+        stury_overlay_t *tov = NULL;
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        stury_facts_t dropped = 0;
+        CHECK_EQ_U64(stury_build(a, u8_ptr(toml_src), strlen(toml_src), STURY_FORMAT_TOML_1_1, NULL, &tdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, tdoc, &tov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_int(a, tov, "/a", 2, 42).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit(a, tov, STURY_FORMAT_JSON, false, &out, &out_len, &dropped).code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, "{\"a\":42,\"b\":\"hi\"}"));
+        CHECK((dropped & STURY_FACT_COMMENT) != 0);
+        stury_overlay_free(tov);
+        stury_doc_free(tdoc);
+    }
+    {
+        const char *json_src = "{\"name\":\"ada\",\"count\":1}";
+        stury_doc_t *jdoc = NULL;
+        stury_overlay_t *jov = NULL;
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        CHECK_EQ_U64(stury_build(a, u8_ptr(json_src), strlen(json_src), STURY_FORMAT_JSON, NULL, &jdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, jdoc, &jov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_int(a, jov, "/count", 6, 99).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit(a, jov, STURY_FORMAT_TOML_1_1, false, &out, &out_len, NULL).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "name = \"ada\""));
+        CHECK(bytes_contains(out, out_len, "count = 99"));
+        CHECK_EQ_U64(stury_validate(a, out, out_len, STURY_FORMAT_TOML_1_1, NULL).code, STURY_OK);
+        stury_overlay_free(jov);
+        stury_doc_free(jdoc);
+    }
+    {
+        const char *json_src = "{\"root\":{\"item\":\"old\"}}";
+        stury_doc_t *jdoc = NULL;
+        stury_overlay_t *jov = NULL;
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+        CHECK_EQ_U64(stury_build(a, u8_ptr(json_src), strlen(json_src), STURY_FORMAT_JSON, NULL, &jdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, jdoc, &jov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_string(a, jov, "/root/item", 10, "new", 3).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit(a, jov, STURY_FORMAT_XML, false, &out, &out_len, NULL).code, STURY_OK);
+        CHECK(bytes_eq(out, out_len, "<root><item>new</item></root>"));
+        CHECK_EQ_U64(stury_validate(a, out, out_len, STURY_FORMAT_XML, NULL).code, STURY_OK);
+        stury_overlay_free(jov);
+        stury_doc_free(jdoc);
+    }
+
     stury_arena_free(a);
 }
 

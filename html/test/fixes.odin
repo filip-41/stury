@@ -1,6 +1,8 @@
 // Regression tests for HTML format decoding, sparse namespaces, records fact marks, and typed unmarshaling.
 package html_tests
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:html"
@@ -168,4 +170,64 @@ unmarshal_time_and_required_tags :: proc(t: ^testing.T) {
 	berr := html.unmarshal(bad_time, &d4, .Fragment, {}, {}, context.temp_allocator)
 	bf, is_bf := berr.(tape.Fault)
 	testing.expectf(t, is_bf && bf.kind == .Refused && typed.Typed_Refusal(bf.detail) == .Bad_Date_Time, "got %v", berr)
+}
+
+@(test)
+merge_attrs_reallocation_does_not_use_after_free :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Minimal repro: `merge_attrs` relocates `<body>`'s attrs past `<a>`'s attr while reallocating `t.attrs`.
+	doc, ok := built(t, `<body a b c d><a a><body e f>`, .Html)
+	if !ok {
+		return
+	}
+	body, found := testkit.member_at(&doc, {"html", "body"})
+	testing.expect(t, found)
+	attrs := testkit.attributes_of(&doc, body)
+	testing.expect_value(t, len(attrs), 6)
+	want := [6]string{"a", "b", "c", "d", "e", "f"}
+	for w, i in want {
+		if i < len(attrs) {
+			testing.expect_value(t, attrs[i].name, w)
+		}
+	}
+
+	// Larger attribute counts forcing multiple dynamic array growths during `merge_attrs` on both `<html>` and `<body>`.
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "<html")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, " h%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><body")
+	for i in 0 ..< 32 {
+		fmt.sbprintf(&sb, " a%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><a x=\"1\" y=\"2\"></a><body")
+	for i in 0 ..< 32 {
+		fmt.sbprintf(&sb, " b%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, "><html")
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&sb, " g%d=\"%d\"", i, i)
+	}
+	strings.write_string(&sb, ">")
+
+	big, bok := built(t, strings.to_string(sb), .Html)
+	if !bok {
+		return
+	}
+	big_html, hfound := testkit.member_at(&big, {"html"})
+	testing.expect(t, hfound)
+	testing.expect_value(t, len(testkit.attributes_of(&big, big_html)), 48)
+	big_body, bfound := testkit.member_at(&big, {"html", "body"})
+	testing.expect(t, bfound)
+	big_attrs := testkit.attributes_of(&big, big_body)
+	testing.expect_value(t, len(big_attrs), 64)
+	if len(big_attrs) == 64 {
+		testing.expect_value(t, big_attrs[0].name, "a0")
+		testing.expect_value(t, big_attrs[31].name, "a31")
+		testing.expect_value(t, big_attrs[32].name, "b0")
+		testing.expect_value(t, big_attrs[63].name, "b31")
+	}
 }

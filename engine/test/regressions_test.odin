@@ -64,7 +64,7 @@ regression_parallel_unsync_ctx_and_shared_scratch_tsan :: proc(t: ^testing.T) {
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
 
-		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(ndjson)})
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = max(len(ndjson), int(engine.RECORDS_PARALLEL_FROM))})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Records_Parallel)
 
 		ctx: Stateful_Eval_Ctx
@@ -85,12 +85,22 @@ regression_parallel_unsync_ctx_and_shared_scratch_tsan :: proc(t: ^testing.T) {
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
+		pad_each := (int(engine.SPINE_PARALLEL_FROM) + 39) / 40
+		pad_buf := make([]u8, pad_each)
+		defer delete(pad_buf)
+		for &ch in pad_buf {
+			ch = 'x'
+		}
 		strings.write_string(&sb, `{"items":[`)
 		for i in 0 ..< 40 {
 			if i > 0 {
 				strings.write_byte(&sb, ',')
 			}
-			fmt.sbprintf(&sb, "{{\"id\":%d}}", i)
+			if pad_each > 0 {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"p\":\"%s\"}}", i, string(pad_buf))
+			} else {
+				fmt.sbprintf(&sb, "{{\"id\":%d}}", i)
+			}
 		}
 		strings.write_string(&sb, `]}`)
 		arr_json := transmute([]u8)strings.to_string(sb)
@@ -263,7 +273,18 @@ regression_taint_multibatch_and_collect :: proc(t: ^testing.T) {
 	// 2. Hint 1 `.Collect` mode: items 0..3 buffer without flushing downstream; item 4 taints;
 	// because 0 downstream outputs escaped, whole-doc fallback MUST recover cleanly when opted in!
 	{
-		arr_src := transmute([]u8)string(`{"items":[{"v":1,"s":10},{"v":2,"s":20},{"v":3,"s":30},{"v":4,"s":40}]}`)
+		sb_col := strings.builder_make()
+		defer strings.builder_destroy(&sb_col)
+		strings.write_string(&sb_col, `{"items":[{"v":1,"s":10},{"v":2,"s":20},{"v":3,"s":30},{"v":4,"s":40}]`)
+		if pad_n := int(engine.SPINE_PARALLEL_FROM); pad_n > 0 {
+			strings.write_string(&sb_col, `,"pad":"`)
+			for _ in 0 ..< pad_n {
+				strings.write_byte(&sb_col, 'p')
+			}
+			strings.write_byte(&sb_col, '"')
+		}
+		strings.write_byte(&sb_col, '}')
+		arr_src := transmute([]u8)strings.to_string(sb_col)
 		prog_col, _ := jq.compile(`[.items[] | .v] | add`)
 		defer jq.destroy_program(prog_col)
 		plan := jq.analyze(prog_col)
@@ -567,7 +588,7 @@ regression_exec_dups_all_and_refuse_framed :: proc(t: ^testing.T) {
 		runner := &pool.runner
 
 		par_ndjson := transmute([]u8)string("{\"a\":1,\"a\":2}\n{\"a\":3,\"a\":4}\n{\"a\":5,\"a\":6}\n")
-		dec_par := engine.decide(&plan.contract, json.Spec.Json, .Lines, {dups = .All, runner = runner, input_bytes = len(par_ndjson)})
+		dec_par := engine.decide(&plan.contract, json.Spec.Json, .Lines, {dups = .All, runner = runner, input_bytes = max(len(par_ndjson), int(engine.RECORDS_PARALLEL_FROM))})
 		testing.expect_value(t, dec_par.kind, engine.Route_Kind.Records_Parallel)
 
 		emit_doc_compact :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
@@ -1730,13 +1751,25 @@ regression_fast_paths_deduplicate_last :: proc(t: ^testing.T) {
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
+		pad_each := (int(engine.SPINE_PARALLEL_FROM) + 399) / 400
+		pad_buf := make([]u8, pad_each)
+		defer delete(pad_buf)
+		for &ch in pad_buf {
+			ch = 'z'
+		}
 		strings.write_byte(&sb, '[')
 		for i in 0 ..< 400 {
 			if i > 0 {
 				strings.write_byte(&sb, ',')
 			}
 			if i % 20 == 0 {
-				fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":1,\"k\":2,\"pad\":\"spine_payload_%d\"}}", i, i)
+				if pad_each > 0 && i > 0 {
+					fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":1,\"k\":2,\"pad\":\"spine_payload_%d_%s\"}}", i, i, string(pad_buf))
+				} else {
+					fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":1,\"k\":2,\"pad\":\"spine_payload_%d\"}}", i, i)
+				}
+			} else if pad_each > 0 {
+				fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":2,\"pad\":\"spine_payload_%d_%s\"}}", i, i, string(pad_buf))
 			} else {
 				fmt.sbprintf(&sb, "{{\"id\":%d,\"k\":2,\"pad\":\"spine_payload_%d\"}}", i, i)
 			}
@@ -2135,5 +2168,217 @@ regression_dsv_comments_infer_and_del_escape :: proc(t: ^testing.T) {
 			testing.expectf(t, res.err == .None && strings.has_prefix(string(sink.buf[:]), dups.p),
 				"dups=%v: err=%v prefix=%q", dups.d, res.err, string(sink.buf[:min(len(sink.buf), 32)]))
 		}
+	}
+}
+
+@(test)
+regression_dsv_1t_cond_infer_and_value_doc_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. M13: CSV conditional direct-emit fast path runs single-threaded (`runner = nil`) without invoking `eval`.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "id,qty,name\n")
+		for i in 0 ..< 1000 {
+			qty := 8500 + (i % 1000)
+			fmt.sbprintf(&sb, "%d,%d,item_%d\n", i, qty, i)
+		}
+		src := transmute([]u8)strings.to_string(sb)
+
+		p, _ := jq.compile(`select(.qty | tonumber >= 9000)`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+
+		dec_1t := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(src)})
+		testing.expect_value(t, dec_1t.kind, engine.Route_Kind.Conditional_Whole)
+
+		sink_1t := Byte_Sink{alloc = context.allocator}
+		defer delete(sink_1t.buf)
+		res_1t := engine.execute(&pl.contract, &dec_1t, src, {
+			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9000, rhs_f64 = 9000, rhs_is_int = true},
+			direct_tabular_cond = true,
+			direct_out          = .Csv,
+			direct_csv_header   = true,
+			direct_append_nl    = true,
+			coalesce_emit       = true,
+			emit                = {fn = byte_sink_emit, data = &sink_1t},
+		})
+		testing.expect_value(t, res_1t.err, engine.Exec_Error.None)
+		testing.expect_value(t, res_1t.records, u64(1000))
+		testing.expect(t, strings.has_prefix(string(sink_1t.buf[:]), "id,qty,name\n500,9000,item_500\n"))
+
+		dec_mt := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = max(len(src), int(engine.RECORDS_PARALLEL_FROM))})
+		sink_mt := Byte_Sink{alloc = context.allocator}
+		defer delete(sink_mt.buf)
+		res_mt := engine.execute(&pl.contract, &dec_mt, src, {
+			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9000, rhs_f64 = 9000, rhs_is_int = true},
+			direct_tabular_cond = true,
+			direct_out          = .Csv,
+			direct_csv_header   = true,
+			direct_append_nl    = true,
+			coalesce_emit       = true,
+			runner              = runner,
+			emit                = {fn = byte_sink_emit, data = &sink_mt},
+		})
+		testing.expect_value(t, res_mt.err, engine.Exec_Error.None)
+		testing.expect_value(t, string(sink_1t.buf[:]), string(sink_mt.buf[:]))
+	}
+
+	// 2. M14: CSV -> JSON with `--infer` handles numbers, bools, nulls, quoted strings, and leading zeros identically in 1T & MT.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "a,b,c,d,e\n")
+		for i in 0 ..< 2000 {
+			if i % 2 == 0 {
+				fmt.sbprintf(&sb, "%d,true,01,\"123\",\n", i)
+			} else {
+				fmt.sbprintf(&sb, "-0,false,3.0,\"true\",hello\n")
+			}
+		}
+		src := transmute([]u8)strings.to_string(sb)
+		p, _ := jq.compile(`.`)
+		defer jq.destroy_program(p)
+		pl := jq.analyze(p)
+		defer jq.destroy_plan(&pl)
+
+		dec_1t := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(src)})
+		sink_1t := Byte_Sink{alloc = context.allocator}
+		defer delete(sink_1t.buf)
+		res_1t := engine.execute(&pl.contract, &dec_1t, src, {
+			fast_json     = .Compact,
+			coalesce_emit = true,
+			read          = {format = tape.Dsv_Options{infer = true}},
+			emit          = {fn = byte_sink_emit, data = &sink_1t},
+		})
+		testing.expect_value(t, res_1t.err, engine.Exec_Error.None)
+		testing.expect_value(t, res_1t.records, u64(2000))
+		want_prefix := "{\"a\":0,\"b\":true,\"c\":\"01\",\"d\":\"123\",\"e\":null}\n{\"a\":-0,\"b\":false,\"c\":3.0,\"d\":\"true\",\"e\":\"hello\"}\n"
+		testing.expectf(t, strings.has_prefix(string(sink_1t.buf[:]), want_prefix), "1T infer prefix=%q", string(sink_1t.buf[:min(len(sink_1t.buf), len(want_prefix))]))
+
+		dec_mt := engine.decide(&pl.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = max(len(src), int(engine.RECORDS_PARALLEL_FROM))})
+		sink_mt := Byte_Sink{alloc = context.allocator}
+		defer delete(sink_mt.buf)
+		res_mt := engine.execute(&pl.contract, &dec_mt, src, {
+			eval                 = eval_doc_jq_compact,
+			eval_ctx             = p,
+			eval_ctx_thread_safe = true,
+			fast_json            = .Compact,
+			coalesce_emit        = true,
+			read                 = {format = tape.Dsv_Options{infer = true}},
+			runner               = runner,
+			emit                 = {fn = byte_sink_emit, data = &sink_mt},
+		})
+		testing.expect_value(t, res_mt.err, engine.Exec_Error.None)
+		testing.expect_value(t, string(sink_1t.buf[:]), string(sink_mt.buf[:]))
+	}
+
+	// 3. Repeated XML element attribute edit preserves both the new attribute and existing base attributes.
+	{
+		xsrc := transmute([]u8)string(`<r><e keep="a"><c>1</c></e><e keep="b"><c>2</c></e></r>`)
+		xdoc, xerr := xml.build(xsrc, .Xml, {}, context.allocator)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		prog, errs := jq.compile(`(.r.e[1].&id = "3") | [.r.e[1].&id, .r.e[1].&keep, .r.e[1].c]`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		ov_val, _, ost := query.overlay_from_doc(&h, xdoc, doc_owned = false)
+		testing.expect_value(t, ost, query.Status.Ok)
+
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		defer jq.run_destroy(&run)
+
+		out_buf := make([dynamic]u8, context.allocator)
+		defer delete(out_buf)
+		end := jq.run_value(&run, ov_val, proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+			buf := (^[dynamic]u8)(data)
+			_ = query.write_json(h, buf, v)
+			query.release(h, v)
+			return true
+		}, &out_buf)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, string(out_buf[:]), `["3","b","2"]`)
+	}
+
+	// 4. `value_to_document` preserves overlay facts (attributes -> XML, comments -> JSON5).
+	{
+		jsrc := transmute([]u8)string(`{"r":{"a":1}}`)
+		jdoc, jerr := json.build(jsrc, .Json, {}, context.allocator)
+		testing.expect(t, jerr == nil)
+		defer tape.destroy_document(&jdoc)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+
+		// Add attribute `.r.&x = "1"` and materialize to XML.
+		p_xml, e1 := jq.compile(`.r.&x = "1"`)
+		testing.expect_value(t, len(e1), 0)
+		defer jq.destroy_program(p_xml)
+		r_xml: jq.Run
+		jq.run_init(&r_xml, p_xml, &h, nil)
+		defer jq.run_destroy(&r_xml)
+
+		ov1, _, os1 := query.overlay_from_doc(&h, jdoc, doc_owned = false)
+		testing.expect_value(t, os1, query.Status.Ok)
+		Cap_Val :: struct {
+			v: query.Value,
+		}
+		cap1: Cap_Val
+		end1 := jq.run_value(&r_xml, ov1, proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+			_ = h
+			(^Cap_Val)(data).v = v
+			return true
+		}, &cap1)
+		testing.expect_value(t, end1, jq.Run_End.Done)
+		defer query.release(&h, cap1.v)
+
+		mat_xml, merr1 := engine.value_to_document(&h, cap1.v, false, 0, nil, context.allocator)
+		testing.expect(t, merr1 == nil)
+		defer tape.destroy_document(&mat_xml)
+		xml_bytes, _, xwerr := xml.write(&mat_xml, .Xml, {}, context.allocator)
+		testing.expect(t, xwerr == nil)
+		defer delete(xml_bytes)
+		testing.expect_value(t, string(xml_bytes), `<r x="1"><a>1</a></r>`)
+
+		// Add comment `.r.a.@comment = "hi"` and materialize to JSON5.
+		p_j5, e2 := jq.compile(`.r.a.@comment = "hi"`)
+		testing.expect_value(t, len(e2), 0)
+		defer jq.destroy_program(p_j5)
+		r_j5: jq.Run
+		jq.run_init(&r_j5, p_j5, &h, nil)
+		defer jq.run_destroy(&r_j5)
+
+		ov2, _, os2 := query.overlay_from_doc(&h, jdoc, doc_owned = false)
+		testing.expect_value(t, os2, query.Status.Ok)
+		cap2: Cap_Val
+		end2 := jq.run_value(&r_j5, ov2, proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+			_ = h
+			(^Cap_Val)(data).v = v
+			return true
+		}, &cap2)
+		testing.expect_value(t, end2, jq.Run_End.Done)
+		defer query.release(&h, cap2.v)
+
+		mat_j5, merr2 := engine.value_to_document(&h, cap2.v, false, 0, nil, context.allocator)
+		testing.expect(t, merr2 == nil)
+		defer tape.destroy_document(&mat_j5)
+		j5_bytes, _, jwerr := json.write(&mat_j5, .Json5, {indent = 2}, context.allocator)
+		testing.expect(t, jwerr == nil)
+		defer delete(j5_bytes)
+		testing.expectf(t, strings.contains(string(j5_bytes), "// hi"), "expected JSON5 comment, got %q", string(j5_bytes))
 	}
 }

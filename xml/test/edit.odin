@@ -448,3 +448,91 @@ xml_edit_grouped_array_preserves_order_and_attributes :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), `<r k="w"><c>C</c></r>`)
 	}
 }
+
+@(test)
+xml_edit_repeated_object_attrs_and_cdata_preservation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+
+	// 1. Attribute edit on repeated XML element wrapping child elements (both direct handle and grouped `Base_Ref`).
+	{
+		src := `<r><e id="1"><n>a</n></e><e id="2"><n>b</n></e></r>`
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		r_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		c, _ := tape.named(tape.Reader{doc = &doc}, r_n, "e")
+		defer tape.destroy_children(&c)
+		_, e0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		_, e1, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+
+		// Direct handle edit on 2nd `<e>`.
+		ov1: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov1, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov1)
+		h1, _ := edit.handle_for_base(&ov1, e1)
+		testing.expect_value(t, edit.set_fact(&ov1, h1, .Attribute, {"3"}, "id"), nil)
+		res1, cerr1 := xml.commit(&ov1, nil, {}, alloc)
+		testing.expect_value(t, cerr1, nil)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, string(res1.bytes), `<r><e id="1"><n>a</n></e><e id="3"><n>b</n></e></r>`)
+
+		// Grouped array replacement with `Base_Ref` + detached `Container_Delta` referencing `e1`.
+		ov2: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov2, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov2)
+		h0, _ := edit.handle_for_base(&ov2, e0)
+		ref0, _ := edit.new_node(&ov2, edit.val_base_ref(e0))
+		ref1, _ := edit.new_node(&ov2, edit.val_base_ref(e1))
+		testing.expect_value(t, edit.set_fact(&ov2, ref1, .Attribute, {"3"}, "id"), nil)
+		testing.expect_value(t, edit.set(&ov2, h0, edit.val_array({ref0, ref1})), nil)
+		res2, cerr2 := xml.commit(&ov2, nil, {}, alloc)
+		testing.expect_value(t, cerr2, nil)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, string(res2.bytes), `<r><e id="1"><n>a</n></e><e id="3"><n>b</n></e></r>`)
+	}
+
+	// 2. Editing a child inside a replaced repeated element preserves untouched sibling CDATA and formatting verbatim!
+	{
+		src := "<r>\n  <e>\n    <a>1</a>\n    <b><![CDATA[raw <tag>]]></b>\n  </e>\n  <e><a>2</a></e>\n</r>"
+		doc, err := xml.build(transmute([]u8)src, .Xml, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		r_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+		c, _ := tape.named(tape.Reader{doc = &doc}, r_n, "e")
+		defer tape.destroy_children(&c)
+		_, e0, _ := tape.next_child(tape.Reader{doc = &doc}, &c)
+		b_n, _ := tape.member(tape.Reader{doc = &doc}, e0, "b")
+
+		// In-place replaced `.Object` matching base child order preserves CDATA AND surrounding indentation.
+		ov1: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov1, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov1)
+		he0, _ := edit.handle_for_base(&ov1, e0)
+		ha_new, _ := edit.new_node(&ov1, edit.val_string("9"))
+		hb_ref, _ := edit.new_node(&ov1, edit.val_base_ref(b_n))
+		entries := [2]edit.Object_Entry{{key = "a", value = ha_new}, {key = "b", value = hb_ref}}
+		testing.expect_value(t, edit.set(&ov1, he0, edit.val_object(entries[:])), nil)
+		res1, cerr1 := xml.commit(&ov1, nil, {}, alloc)
+		testing.expect_value(t, cerr1, nil)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, string(res1.bytes), "<r>\n  <e>\n    <a>9</a>\n    <b><![CDATA[raw <tag>]]></b>\n  </e>\n  <e><a>2</a></e>\n</r>")
+
+		// Replaced `.Object` with an added child still preserves untouched `Base_Ref` CDATA verbatim.
+		ov2: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov2, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov2)
+		he0_2, _ := edit.handle_for_base(&ov2, e0)
+		ha2, _ := edit.new_node(&ov2, edit.val_string("9"))
+		hb2, _ := edit.new_node(&ov2, edit.val_base_ref(b_n))
+		hc2, _ := edit.new_node(&ov2, edit.val_string("3"))
+		entries2 := [3]edit.Object_Entry{{key = "a", value = ha2}, {key = "b", value = hb2}, {key = "c", value = hc2}}
+		testing.expect_value(t, edit.set(&ov2, he0_2, edit.val_object(entries2[:])), nil)
+		res2, cerr2 := xml.commit(&ov2, nil, {}, alloc)
+		testing.expect_value(t, cerr2, nil)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect(t, strings.contains(string(res2.bytes), `<a>9</a><b><![CDATA[raw <tag>]]></b><c>3</c>`))
+	}
+}

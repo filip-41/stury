@@ -310,3 +310,53 @@ dialect_embedded_cycle_fails_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Schema)
 	testing.expect(t, strings.contains(err.message, "more than four"), "expected depth-limit refusal message")
 }
+
+@(test)
+ref_parse_and_schema_errors_preserve_referenced_file_and_offset :: proc(t: ^testing.T) {
+	util.deadline(t)
+	vfs := Mem_Vfs{files = make(map[string]string)}
+	defer delete(vfs.files)
+
+	// 1. Parse error in a `$ref`'d file preserves the referenced URI in `err.file` and the byte offset inside it.
+	main_src := `{"$ref":"other.json"}`
+	bad_json := `{"type": "string", "minLength": }`
+	vfs.files["file:///work/other.json"] = bad_json
+	_, perr := schema.compile_text(transmute([]u8)main_src, {
+		reader = reader(),
+		base   = "file:///work/main.json",
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.error_destroy(&perr)
+	testing.expect_value(t, perr.kind, schema.Error_Kind.Parse)
+	testing.expect_value(t, perr.file, "file:///work/other.json")
+	fault, is_fault := perr.tape_err.(tape.Fault)
+	testing.expect(t, is_fault)
+	testing.expect_value(t, perr.at, fault.at)
+	testing.expectf(t, perr.at > u64(len(main_src)) && perr.at < u64(len(bad_json)), "offset %d should point into other.json (len=%d), past main.json (len=%d)", perr.at, len(bad_json), len(main_src))
+
+	// 2. Schema validation/compile error in a `$ref`'d file preserves `err.file` and exact byte offset in `other.json`.
+	bad_schema := `{"properties": {"x": {"type": "bogus"}}}`
+	vfs.files["file:///work/other.json"] = bad_schema
+	_, serr := schema.compile_text(transmute([]u8)main_src, {
+		reader = reader(),
+		base   = "file:///work/main.json",
+		loader = {load_bytes = vfs_load_bytes, data = &vfs},
+	})
+	defer schema.error_destroy(&serr)
+	testing.expect_value(t, serr.kind, schema.Error_Kind.Bad_Schema)
+	testing.expect_value(t, serr.file, "file:///work/other.json")
+	testing.expect_value(t, serr.keyword, "type")
+	want_off := u64(strings.index(bad_schema, "bogus"))
+	testing.expect_value(t, serr.at, want_off)
+
+	// 3. Error in the root schema itself leaves `err.file` empty and points into the root schema.
+	root_bad := `{"type": "bogus"}`
+	_, rerr := schema.compile_text(transmute([]u8)root_bad, {
+		reader = reader(),
+		base   = "file:///work/main.json",
+	})
+	defer schema.error_destroy(&rerr)
+	testing.expect_value(t, rerr.kind, schema.Error_Kind.Bad_Schema)
+	testing.expect_value(t, rerr.file, "")
+	testing.expect_value(t, rerr.at, u64(strings.index(root_bad, "bogus")))
+}

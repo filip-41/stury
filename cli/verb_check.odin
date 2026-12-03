@@ -83,6 +83,10 @@ check_lines_parallel :: proc(
 
 	guard: Locked_Allocator
 	lalloc := locked_allocator_of(&guard, alloc)
+	defer if !skip_release { locked_allocator_destroy(&guard) }
+	bguard: Locked_Allocator
+	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else lalloc
+	defer if !skip_release { locked_allocator_destroy(&bguard) }
 
 	max_slots := min(CHECK_MAX_CHUNKS, max(nc, (runner.threads + 1) * 4))
 	slots, serr := make([]Check_Chunk_Slot, max_slots, lalloc)
@@ -116,6 +120,7 @@ check_lines_parallel :: proc(
 
 	chunk_ro := ro
 	chunk_ro.runner = nil
+	if o.budget.memory > 0 { chunk_ro.scratch = balloc }
 	job := Check_Job{
 		o            = o,
 		sc           = sc,
@@ -124,7 +129,7 @@ check_lines_parallel :: proc(
 		sp           = sp,
 		ro           = chunk_ro,
 		slots        = slots,
-		lalloc       = lalloc,
+		lalloc       = balloc,
 		include_file = include_file,
 	}
 
@@ -443,7 +448,7 @@ check_bytes_schema :: proc(
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
-		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, alloc, place_src, place_off, o.redact_paths[:])
+		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil), alloc, place_src, place_off, o.redact_paths[:])
 	}
 	entries, truncated := sink.entries[:], false
 	if o.max_errors > 0 {
@@ -533,7 +538,9 @@ write_problem_report_line :: proc(
 	for e, idx in me {
 		if !ok { break }
 		msg: string
-		if len(redact_paths) == 0 && idx < len(entries) {
+		if len(redact_paths) > 0 && pointer_matches_redact(e.pointer, redact_paths) {
+			msg, _ = model.entry_message(e, alloc, popts)
+		} else if idx < len(entries) {
 			msg, _ = schema.error_message(entries[idx], alloc)
 		} else {
 			msg, _ = model.entry_message(e, alloc, popts)

@@ -226,6 +226,21 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 			return t.w.err == nil
 		}
 		if dk := tape.date_kind(t.w.doc, at); dk != .None {
+			if n.spelling & tape.SPELLING_DECODE != 0 {
+				s, ok := write.text_of(&t.w, at)
+				if !ok {
+					return false
+				}
+				b := transmute([]u8)s
+				if datetime_starts(b, 0) {
+					end, got, v := scan_datetime(b, 0, true)
+					if v == 0 && end == len(b) {
+						put_datetime(t, b, got)
+						return true
+					}
+				}
+				return put_string(t, s, tape.style(t.w.doc, at) if t.styled else .None)
+			}
 			put_datetime(t, tape.span_bytes(t.w.doc, n.lo, n.n), dk)
 			return true
 		}
