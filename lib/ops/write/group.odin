@@ -2,6 +2,7 @@ package write
 
 import "base:runtime"
 import "core:slice"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Groups repeated sibling keys of `.Group` documents (XML, HTML) into synthetic `.Array` nodes in document order
@@ -164,7 +165,7 @@ group_members :: proc(
 		f := &st.frames[len(st.frames) - 1]
 		if f.cur >= f.hi {
 			finished := pop(&st.frames)
-			gb_finish_container(&st, finished) or_return
+			docbuf.close_container(st.new_nodes[:], &st.sat_counts, finished.new_idx, finished.child_count) or_return
 			if finished.kind == .Object {
 				resize(&st.groups_pool, finished.groups_mark)
 				resize(&st.vals_pool, finished.vals_mark)
@@ -233,59 +234,12 @@ group_members :: proc(
 	}
 
 	// Remap facts inside `[root, root_end)` to their new node indices, preserving per-node source order.
-	new_facts: []tape.Fact
-	defer if !committed {
-		delete(new_facts, doc_alloc)
-	}
-	fact_entries: [dynamic]Remapped_Fact
+	fact_entries: [dynamic]docbuf.Remapped_Fact
 	fact_entries.allocator = scratch
 	defer delete(fact_entries)
-	present := doc.present
-	if root != tape.ROOT {
-		present = {}
-	}
-	if len(doc.facts) > 0 {
-		first_f := facts_from(doc.facts, root, 0)
-		reserve(&fact_entries, min(len(doc.facts) - first_f, 16)) or_return
-		needs_sort := false
-		prev_node := tape.Node_Index(0)
-		for k := first_f; k < len(doc.facts) && doc.facts[k].node < root_end; k += 1 {
-			f := doc.facts[k]
-			if root != tape.ROOT {
-				present += {f.kind}
-			}
-			mapped := old_to_new[f.node - root]
-			if mapped == tape.NO_NODE {
-				continue
-			}
-			nf := f
-			nf.node = mapped
-			if len(fact_entries) > 0 && mapped < prev_node {
-				needs_sort = true
-			}
-			prev_node = mapped
-			append(&fact_entries, Remapped_Fact{fact = nf, order = u32(k)}) or_return
-		}
-		if len(fact_entries) > 0 {
-			if needs_sort {
-				slice.sort_by(fact_entries[:], proc(a, b: Remapped_Fact) -> bool {
-					return a.fact.node < b.fact.node || (a.fact.node == b.fact.node && a.order < b.order)
-				})
-			}
-			nf_slice := make([]tape.Fact, len(fact_entries), doc_alloc) or_return
-			if raw_data(nf_slice) == nil {
-				return {}, runtime.Allocator_Error.Out_Of_Memory
-			}
-			for e, idx in fact_entries {
-				nf_slice[idx] = e.fact
-			}
-			new_facts = nf_slice
-		}
-	}
-	if root != tape.ROOT && doc.flags & {.Styles, .Dates} != {} {
-		for at := root; at < root_end; at += 1 {
-			present += tape.spelled_facts(doc, at) & doc.present
-		}
+	new_facts, present := docbuf.remap_facts(doc, root, root_end, old_to_new, &fact_entries, doc_alloc) or_return
+	defer if !committed {
+		delete(new_facts, doc_alloc)
 	}
 
 	new_counts: []tape.Child_Count
@@ -293,11 +247,9 @@ group_members :: proc(
 		delete(new_counts, doc_alloc)
 	}
 	if len(st.sat_counts) > 0 {
-		slice.sort_by(st.sat_counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
-		nc_slice := make([]tape.Child_Count, len(st.sat_counts), doc_alloc) or_return
-		if raw_data(nc_slice) == nil {
-			return {}, runtime.Allocator_Error.Out_Of_Memory
-		}
+		docbuf.sort_counts(st.sat_counts[:])
+		raw_counts := tape.alloc_exact(len(st.sat_counts) * size_of(tape.Child_Count), align_of(tape.Child_Count), doc_alloc) or_return
+		nc_slice := ([^]tape.Child_Count)(raw_data(raw_counts))[:len(st.sat_counts)]
 		copy(nc_slice, st.sat_counts[:])
 		new_counts = nc_slice
 	}
@@ -307,7 +259,7 @@ group_members :: proc(
 		free(new_ext, doc_alloc)
 	}
 	if opts.remap_ext && doc.ext != nil {
-		new_ext = remap_grouped_ext(doc, root, root_end, old_to_new, st.new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return
+		new_ext = docbuf.remap_ext(doc, root, root_end, old_to_new, st.new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return
 	}
 
 	res = Group_Result{
@@ -320,122 +272,6 @@ group_members :: proc(
 	}
 	committed = true
 	return res, nil
-}
-
-@(private = "file")
-Remapped_Fact :: struct {
-	fact:  tape.Fact,
-	order: u32,
-}
-
-// Rebuilds `doc.ext` when its format side tables index renumbered nodes or facts (`Markup_Ext.scopes`/`uris`,
-// `Html_Ext.ends`), returning `(nil, nil)` when `doc.ext` contains no node- or fact-indexed entries.
-@(private = "file", require_results)
-remap_grouped_ext :: proc(
-	doc: ^tape.Document,
-	root, root_end: tape.Node_Index,
-	old_to_new: []tape.Node_Index,
-	new_nodes: []tape.Node,
-	fact_entries: []Remapped_Fact,
-	doc_alloc, scratch: runtime.Allocator,
-) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
-	if doc.ext == nil {
-		return nil, nil
-	}
-	switch f in doc.ext.format {
-	case tape.Markup_Ext:
-		if len(f.scopes) == 0 && len(f.uris) == 0 {
-			return nil, nil
-		}
-		new_scopes := make([dynamic]tape.Markup_Scope, 0, len(f.scopes), scratch) or_return
-		defer delete(new_scopes)
-		for sc in f.scopes {
-			if sc.node < root || sc.node >= root_end {
-				continue
-			}
-			mapped := old_to_new[sc.node - root]
-			if mapped == tape.NO_NODE {
-				continue
-			}
-			end := mapped + (tape.Node_Index(new_nodes[mapped].n) if new_nodes[mapped].kind > .Plain else 1)
-			append(&new_scopes, tape.Markup_Scope{node = mapped, end = end, parent = tape.NO_SCOPE}) or_return
-		}
-		if len(new_scopes) > 1 {
-			slice.sort_by(new_scopes[:], proc(a, b: tape.Markup_Scope) -> bool {
-				return a.node < b.node
-			})
-		}
-		for &sc, k in new_scopes {
-			parent := u32(k) - 1 if k > 0 else tape.NO_SCOPE
-			for parent != tape.NO_SCOPE && new_scopes[parent].end <= sc.node {
-				parent = new_scopes[parent].parent
-			}
-			sc.parent = parent
-		}
-
-		new_uris := make([dynamic]tape.Markup_Uri, 0, len(f.uris), scratch) or_return
-		defer delete(new_uris)
-		if len(f.uris) > 0 && len(fact_entries) > 0 {
-			for e, new_fi in fact_entries {
-				lo, hi := 0, len(f.uris)
-				for lo < hi {
-					mid := lo + (hi - lo) / 2
-					if f.uris[mid].fact < e.order {
-						lo = mid + 1
-					} else {
-						hi = mid
-					}
-				}
-				if lo < len(f.uris) && f.uris[lo].fact == e.order {
-					u := f.uris[lo]
-					u.fact = u32(new_fi)
-					append(&new_uris, u) or_return
-				}
-			}
-		}
-
-		out_ext := doc.ext^
-		out_ext.format = tape.Markup_Ext{
-			scopes   = new_scopes[:],
-			uris     = new_uris[:],
-			uri_text = f.uri_text if len(new_uris) > 0 else nil,
-			dtd      = f.dtd,
-			whole    = f.whole && root == tape.ROOT,
-		}
-		return tape.ext_make(out_ext, doc_alloc)
-	case tape.Html_Ext:
-		if len(f.ends) == 0 {
-			return nil, nil
-		}
-		new_ends := make([dynamic]tape.Html_End, 0, len(f.ends), scratch) or_return
-		defer delete(new_ends)
-		for he in f.ends {
-			if he.node < root || he.node >= root_end {
-				continue
-			}
-			mapped := old_to_new[he.node - root]
-			if mapped == tape.NO_NODE {
-				continue
-			}
-			append(&new_ends, tape.Html_End{node = mapped, end = he.end}) or_return
-		}
-		if len(new_ends) > 1 {
-			slice.sort_by(new_ends[:], proc(a, b: tape.Html_End) -> bool {
-				return a.node < b.node
-			})
-		}
-		out_ext := doc.ext^
-		out_ext.format = tape.Html_Ext{
-			ends   = new_ends[:],
-			texts  = f.texts,
-			pieces = f.pieces,
-			infer  = f.infer,
-		}
-		return tape.ext_make(out_ext, doc_alloc)
-	case tape.Tabular_Ext, nil:
-		return nil, nil
-	}
-	return nil, nil
 }
 
 @(private = "file")
@@ -691,18 +527,6 @@ gb_materialize_path :: proc(path_text: []u8, path_spans: []Path_Span, out: ^[dyn
 	resize(out, len(path_spans)) or_return
 	for sp, i in path_spans {
 		out[i] = string(path_text[sp.lo:sp.hi])
-	}
-	return nil
-}
-
-@(private = "file")
-gb_finish_container :: proc(st: ^Group_Build, f: Group_Frame) -> runtime.Allocator_Error {
-	node := &st.new_nodes[f.new_idx]
-	node.n = u32(len(st.new_nodes) - int(f.new_idx))
-	style := node.spelling & (tape.CONTAINER_STYLE | tape.CONTAINER_PARTIAL)
-	node.spelling = style | u16(min(f.child_count, u32(tape.MAX_CHILDREN)))
-	if f.child_count >= u32(tape.MAX_CHILDREN) {
-		append(&st.sat_counts, tape.Child_Count{node = f.new_idx, count = f.child_count}) or_return
 	}
 	return nil
 }

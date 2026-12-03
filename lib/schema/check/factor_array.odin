@@ -69,10 +69,11 @@ Arr_Open_State :: struct {
 }
 
 @(private)
-array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, edge: rules.Rules) -> ^Factor {
+array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index) -> ^Factor {
 	if b.err.kind != .None || node == rules.NONE { return nil }
 	n := &d.nodes[node]
 	if .Array not_in n.kinds { return nil }
+	if n.array >= 0 && len(d.arrays[n.array].keys) > 0 { return nil }
 	uneval_false := false
 	if ui, has := n.unevaluated_items.?; has {
 		ui_end := resolve_end_ro(b, d, arena, ui)
@@ -83,11 +84,11 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	fb := new_factor_build(b, d, arena)
 	defer b.factor_lists = fb
 
-	root_op := gather_container(&fb, node, edge, 0, nil, true)
+	root_op := gather_container(&fb, node, 0, nil, true)
 	if !fb.ok || root_op < 0 || len(fb.parts) == 0 { return nil }
 
-	r_outer, clash := rules.merged(&d.nodes[node], edge)
-	has_spine := clash == "" && (r_outer.min_items > 0 || r_outer.max_items != nil)
+	r_outer := d.nodes[node].rules
+	has_spine := r_outer.min_items > 0 || r_outer.max_items != nil
 	has_const_part, has_inner_uniq := false, false
 	max_prefix := 0
 	for pt in fb.parts {

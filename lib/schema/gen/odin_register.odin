@@ -1,5 +1,5 @@
 // Odin code generation: schema fragment literals, struct tags, default values, and numeric rule spelling.
-package model
+package gen
 
 import "base:runtime"
 import "core:strconv"
@@ -116,6 +116,8 @@ rules_on :: proc "contextless" (r: rules.Rules, kind: rules.Kind) -> (out: rules
 		out.exclusive_minimum, out.exclusive_maximum = r.exclusive_minimum, r.exclusive_maximum
 	case .String:
 		out.min_length, out.max_length, out.pattern, out.format, out.assert_format = r.min_length, r.max_length, r.pattern, r.format, r.assert_format
+	case .Bytes:
+		out.min_length, out.max_length = r.min_length, r.max_length
 	case .Array:
 		out.min_items, out.max_items, out.unique = r.min_items, r.max_items, r.unique
 	case .Object:

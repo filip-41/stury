@@ -97,7 +97,7 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 	}
 	held := raw.allocator
 	raw.allocator = h.allocator
-	_, slot, inserted, err := runtime.__dynamic_map_entry(raw, m.map_info, &k, raw_data(h.zero))
+	_, slot, inserted, err := raw_map_entry(raw, m.map_info, &k, raw_data(h.zero))
 	raw.allocator = held
 	if err != nil || slot == nil {
 		free_block(h, owned, h.allocator)
@@ -298,7 +298,7 @@ close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s
 map_absent :: proc "contextless" (h: ^Reader, f: ^Frame) {
 	m := &h.plan.meta[frame_owner(f).meta]
 	key := h.key
-	if k, _, ok := runtime.map_erase_dynamic((^runtime.Raw_Map)(f.data), m.map_info, uintptr(&key)); ok {
+	if k, _, ok := raw_map_erase((^runtime.Raw_Map)(f.data), m.map_info, uintptr(&key)); ok {
 		first_remove(h, f, m.key_kind, key)
 		if m.key_kind == .String {
 			release_text(h, k)
@@ -502,7 +502,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 			break
 		}
 		// Hold pre-existing target map before `push` so OOM leaves `h.sp` matching `h.outer` for `refuse_memory`.
-		if len(h.before) > 0 && runtime.map_data((^runtime.Raw_Map)(dest)^) != 0 && !hold_map(h, dest, m.map_info) {
+		if len(h.before) > 0 && raw_map_data((^runtime.Raw_Map)(dest)^) != 0 && !hold_map(h, dest, m.map_info) {
 			return refuse_memory(h, s, t)
 		}
 		f, ok := push(h, s, rawptr(dest))

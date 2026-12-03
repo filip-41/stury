@@ -181,6 +181,14 @@ scan_whether :: #force_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int,
 // before that end, since the starts before it were skipped over and over invalid UTF-8 may lie inside a character.
 // `judged` is false as in `dfa_search`.
 dfa_first :: proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) -> (end, reach, first: int, judged: bool) {
+	if intrinsics.expect(budget == nil, true) {
+		return dfa_first_loop(d, s, start, false, nil)
+	}
+	return dfa_first_loop(d, s, start, true, budget)
+}
+
+@(private = "file")
+dfa_first_loop :: proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
 	end, first = -1, start
 	landing := start
 	if start > len(s) {
@@ -197,11 +205,17 @@ dfa_first :: proc(d: ^Dfa, s: string, start: int, budget: ^Step_Budget = nil) ->
 	i := start
 	for st != dead && i < last {
 		if st < d.first_end {
-			if i = skip_to_lead(d, s, i, budget); i < 0 {
-				if budget != nil && budget.exceeded {
-					return -1, start, start, false
+			when BUDGET {
+				if i = skip_to_lead(d, s, i, budget); i < 0 {
+					if budget.exceeded {
+						return -1, start, start, false
+					}
+					return -1, start, start, true
 				}
-				return -1, start, start, true
+			} else {
+				if i = skip_to_lead_unbounded(d, s, i); i < 0 {
+					return -1, start, start, true
+				}
 			}
 			here, valid := class_before(d, s, i)
 			if !valid {
@@ -293,6 +307,20 @@ dfa_start :: proc(d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bo
 // Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
 // known head enters a start row (`start_end` / `first_end` is 0 otherwise).
 @(private = "file")
+skip_to_lead_unbounded :: #force_inline proc(d: ^Dfa, s: string, i: int) -> int {
+	h := d.head
+	if d.anchored {
+		lead := h.exact[0] == s[i] if h.kind == .Exact else has_bit(h.set[:], int(s[i]))
+		return i if lead else -1
+	}
+	if h.kind == .Exact {
+		k := skip_exact(s[i:], h.exact)
+		return i + k if k >= 0 else -1
+	}
+	return next_head_byte(h, s, i)
+}
+
+@(private = "file")
 skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, budget: ^Step_Budget) -> int {
 	h := d.head
 	if d.anchored {
@@ -300,7 +328,7 @@ skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, budget: ^Step_Bud
 		return i if lead else -1
 	}
 	if h.kind == .Exact {
-		k := skip_exact_budget(s[i:], h.exact, budget)
+		k := skip_exact(s[i:], h.exact) if intrinsics.expect(budget == nil, true) else skip_exact_budget(s[i:], h.exact, budget)
 		return i + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, i)

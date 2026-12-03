@@ -2,7 +2,7 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -357,7 +357,7 @@ drop_members :: proc(doc: ^tape.Document, drops: []u64) -> (err: runtime.Allocat
 		close_moved(nodes, pop(&open), w, &counts) or_return
 	}
 	if len(counts) > 1 {
-		slice.sort_by(counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+		docbuf.sort_counts(counts[:])
 	}
 	if len(counts) > 0 {
 		_, _ = shrink(&counts)

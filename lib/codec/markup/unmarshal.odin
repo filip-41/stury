@@ -1,4 +1,4 @@
-package typed
+package markup
 
 import "base:intrinsics"
 import "base:runtime"
@@ -8,13 +8,17 @@ import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 
 // Iterative zero-recursion typed unmarshaler for document-backed markup formats (XML, HTML5).
 // WASM32-clean, zero `context.temp_allocator`, OOM-safe full destination/allocation rollback,
-// and full `Budget` + `Options.scratch` support. Reuses prebuilt `Unmarshal_Options.plan`
+// and full `Budget` + `Options.scratch` support. Reuses prebuilt `typed.Unmarshal_Options.plan`
 // (honoring `rename`, `using`, `Enum_Spelling.Int`) and falls back to struct tags (`cfg.tag`, `"stury"`).
 
-Doc_Unmarshal_Config :: struct {
+@(private = "file")
+BEFORE_ROOM :: 128
+
+Unmarshal_Config :: struct {
 	tag:               string,
 	rules:             ^tape.Rules,
 	ignore_attr_marks: tape.Fact_Marks,
@@ -27,7 +31,7 @@ Doc_Builder :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, c
 // `tape.Document` in scratch via `build_doc`, and unmarshals it into `target` with full rollback on error.
 unmarshal_doc :: proc(
 	src: []u8, target: rawptr, T: typeid, format: ^tape.Format,
-	read: Unmarshal_Options, opts: tape.Options, cfg: Doc_Unmarshal_Config,
+	read: typed.Unmarshal_Options, opts: tape.Options, cfg: Unmarshal_Config,
 	build_doc: Doc_Builder, build_ctx: rawptr, caller: runtime.Allocator,
 ) -> tape.Error {
 	if read.path != nil {
@@ -69,8 +73,8 @@ unmarshal_doc :: proc(
 
 // Unmarshals an already-built `doc` into `target` of type `T`.
 unmarshal_document :: proc(
-	doc: ^tape.Document, target: rawptr, T: typeid, read: Unmarshal_Options, opts: tape.Options,
-	cfg: Doc_Unmarshal_Config, caller, alloc, tmp: runtime.Allocator,
+	doc: ^tape.Document, target: rawptr, T: typeid, read: typed.Unmarshal_Options, opts: tape.Options,
+	cfg: Unmarshal_Config, caller, alloc, tmp: runtime.Allocator,
 ) -> (err: tape.Error) {
 	ti := type_info_of(T)
 	before_buf: [BEFORE_ROOM]u8 = ---
@@ -113,7 +117,7 @@ unmarshal_document :: proc(
 		step_err := step_doc(&cx, &fr, &stack)
 		if step_err != nil {
 			f, is_f := step_err.(tape.Fault)
-			can_retry := is_f && f.kind == .Refused && Typed_Refusal(f.detail) != .None && len(cx.trials) > 0
+			can_retry := is_f && f.kind == .Refused && typed.Typed_Refusal(f.detail) != .None && len(cx.trials) > 0
 			for can_retry && len(cx.trials) > 0 {
 				tr := &cx.trials[len(cx.trials) - 1]
 				if len(stack) > tr.stack_base { resize(&stack, tr.stack_base) }
@@ -216,9 +220,9 @@ Struct_Plan :: struct {
 @(private = "file")
 Doc_Cx :: struct {
 	doc:                ^tape.Document,
-	read:               Unmarshal_Options,
+	read:               typed.Unmarshal_Options,
 	opts:               tape.Options,
-	cfg:                Doc_Unmarshal_Config,
+	cfg:                Unmarshal_Config,
 	caller, alloc, tmp: runtime.Allocator,
 	last_plan_idx:      int,
 	buf:                [dynamic]u8,
@@ -334,7 +338,7 @@ has_attributes :: #force_inline proc "contextless" (doc: ^tape.Document, v: tape
 
 @(private = "file")
 step_doc :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, stack: ^[dynamic]Doc_Frame) -> tape.Error {
-	if fr.ti.id == Raw || fr.ti.id == time.Time {
+	if fr.ti.id == typed.Raw || fr.ti.id == time.Time {
 		v, ok := group_pick(cx, fr)
 		release_group(cx, fr)
 		return fill_scalar(cx, fr, v, fr.dst, fr.ti) if ok else nil
@@ -915,7 +919,7 @@ fill_doc_union :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Uni
 
 @(private = "file")
 classify_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> Scalar_Kind {
-	if ti.id == Raw { return .None }
+	if ti.id == typed.Raw { return .None }
 	if ti.id == time.Time { return .Other }
 	base := runtime.type_info_base(ti)
 	#partial switch info in base.variant {
@@ -940,7 +944,7 @@ classify_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> Scalar_Kind {
 @(private = "file")
 is_string_slice :: #force_inline proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	sl, ok := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Slice)
-	if !ok || sl.elem.id == Raw { return false }
+	if !ok || sl.elem.id == typed.Raw { return false }
 	sb, sok := runtime.type_info_base(sl.elem).variant.(^runtime.Type_Info_String)
 	return sok && !sb.is_cstring && sb.encoding == .UTF_8
 }
@@ -951,14 +955,6 @@ fnv1a_32 :: #force_inline proc "contextless" (s: string) -> u32 #no_bounds_check
 	b := raw_data(s)
 	for i in 0 ..< len(s) { h = (h ~ u32(b[i])) * 16777619 }
 	return h
-}
-
-@(private = "file")
-find_plan_struct :: proc "contextless" (plan: ^Plan, tid: typeid) -> (^Record, ^Meta) {
-	for &r in plan.records {
-		if (r.kind == .Struct || r.kind == .Required) && plan.meta[r.meta].type == tid { return &r, &plan.meta[r.meta] }
-	}
-	return nil, nil
 }
 
 @(private = "file")
@@ -991,15 +987,11 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 	sp := Struct_Plan{tid = ti.id, text_field = -1}
 	fields: []Field_Plan
 	count := 0
-	plan_rec: ^Record
-	plan_meta: ^Meta
-	if cx.read.plan != nil { plan_rec, plan_meta = find_plan_struct(cx.read.plan, ti.id) }
-	if plan_rec != nil {
-		n := int(plan_meta.count)
-		fields = make([]Field_Plan, n, cx.tmp) or_return
-		for &mr in ([^]Record)(plan_rec.first)[:n] {
-			mm := &cx.read.plan.meta[mr.meta]
-			add_field_plan(&sp, fields, &count, mm.name, uintptr(mr.offset), type_info_of(mm.type), .Must in mm.flags)
+	if cursor, found := typed.plan_find_struct(cx.read.plan, ti.id); found {
+		fields = make([]Field_Plan, cursor.count, cx.tmp) or_return
+		for i in 0 ..< cursor.count {
+			f := typed.plan_struct_field(cursor, i)
+			add_field_plan(&sp, fields, &count, f.name, f.offset, type_info_of(f.type), f.required)
 		}
 	} else {
 		n := int(info.field_count)
@@ -1062,6 +1054,16 @@ plan_find_field :: #force_inline proc "contextless" (sp: ^Struct_Plan, name: str
 // ---------------------------------------------------------------------------
 // Fast scalar decoders, bit sets, token readers, and rollback helpers
 // ---------------------------------------------------------------------------
+
+@(private = "file")
+write_size :: #force_inline proc "contextless" (at: uintptr, v: u64, size: int) {
+	switch size {
+	case 1: (^u8)(at)^ = u8(v)
+	case 2: (^u16)(at)^ = u16(v)
+	case 4: (^u32)(at)^ = u32(v)
+	case 8: (^u64)(at)^ = v
+	}
+}
 
 @(private = "file")
 parse_i64_fast :: #force_inline proc "contextless" (s: []u8) -> (i64, bool) #no_bounds_check {
@@ -1222,7 +1224,7 @@ fill_doc_bit_set :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_B
 @(private = "file")
 fill_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, v: tape.Node_Index, dst: rawptr, ti: ^runtime.Type_Info) -> tape.Error {
 	node := cx.doc.nodes[v]
-	if ti.id == Raw {
+	if ti.id == typed.Raw {
 		lo, hi := node.lo, node.lo + u64(node.n)
 		if node.kind > .Plain {
 			hi = lo
@@ -1248,7 +1250,7 @@ store_raw_span :: proc(cx: ^Doc_Cx, dst: rawptr, lo, hi: u64) -> tape.Error {
 
 @(private = "file")
 fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawptr, ti: ^runtime.Type_Info) -> tape.Error {
-	if ti.id == Raw { return store_raw_span(cx, dst, tok.lo, tok.lo + u64(tok.n)) }
+	if ti.id == typed.Raw { return store_raw_span(cx, dst, tok.lo, tok.lo + u64(tok.n)) }
 	if tok.kind == .Null { intrinsics.mem_zero(dst, ti.size); return nil }
 	if ti.id == time.Time {
 		#partial switch tok.kind {
@@ -1508,7 +1510,7 @@ can_be_list :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 
 @(private = "file")
 struct_field_name :: proc "contextless" (info: ^runtime.Type_Info_Struct, idx: int, tag_key: string) -> (name: string, required: bool, skip: bool) {
-	parsed, ok := tag_parse(info.tags[idx], tag_key)
+	parsed, ok := typed.tag_parse(info.tags[idx], tag_key)
 	if !ok { return info.names[idx], false, false }
 	if parsed.skip || parsed.head == "-" { return "", false, true }
 	return parsed.head if len(parsed.head) > 0 else info.names[idx], parsed.required, false
@@ -1578,7 +1580,7 @@ set_union_tag :: #force_inline proc "contextless" (dst: rawptr, info: ^runtime.T
 }
 
 @(private = "file")
-doc_refuse :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, at: u64, detail: Typed_Refusal, step: Maybe(tape.Step) = nil) -> tape.Error {
+doc_refuse :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, at: u64, detail: typed.Typed_Refusal, step: Maybe(tape.Step) = nil) -> tape.Error {
 	if s, ok := step.?; ok { fr.path_idx = push_path_node(cx, fr.path_idx, s) }
-	return tape.Fault{at = at, rules = &RULES, kind = .Refused, detail = u8(detail)}
+	return tape.Fault{at = at, rules = &typed.RULES, kind = .Refused, detail = u8(detail)}
 }

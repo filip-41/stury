@@ -140,7 +140,7 @@ dump_raw :: proc(
 	err_slot: model.Error
 	ok := model.dump_direct_raw(
 		mv, v, opts, sink, allocator, &fm, &err_slot,
-		MP_SLOP, true, true, true,
+		MP_SLOP, .Wire, true, true,
 		ops_write.fast_buf_state, ops_write.fast_sync_cursor, ops_write.fast_grow, ops_write.fast_has_err,
 		mp_put_null, mp_put_bool, mp_put_i64, mp_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		mp_put_string_inline, mp_put_string_sync,
@@ -188,17 +188,16 @@ dump_noop_sep :: #force_inline proc(fm: ^ops_write.Fast_Out, buf, p, limit: [^]u
 	return buf, p, limit, false
 }
 
-// `plan.quoted_keys` stores `"<name>":` (clean ASCII, `3 <= size <= 255`, with 16-byte tail pad).
+// Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).
 @(private = "file")
 dump_put_fast_key :: #force_inline proc(fm: ^ops_write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	_, _, _ = fm, aux, depth
-	n := size - 3
-	if n <= 31 {
-		p[0] = 0xa0 | u8(n)
-		return buf, p[1 + typed.put_fast_bytes(p[1:], src[1:], n):], limit
+	if size <= 31 {
+		p[0] = 0xa0 | u8(size)
+		return buf, p[1 + typed.put_fast_bytes(p[1:], src, size):], limit
 	}
-	p[0], p[1] = 0xd9, u8(n)
-	return buf, p[2 + typed.put_fast_bytes(p[2:], src[1:], n):], limit
+	p[0], p[1] = 0xd9, u8(size)
+	return buf, p[2 + typed.put_fast_bytes(p[2:], src, size):], limit
 }
 
 @(private = "file")

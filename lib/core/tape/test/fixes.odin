@@ -459,14 +459,13 @@ mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 }
 
 @(test)
-credit_attribute_and_partial_root_namespace :: proc(t: ^testing.T) {
+spelling_budget_attribute_and_partial_root_namespace :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// without_credit preserves non-credit spelling bits (e.g. YAML explicit block-scalar indent bits).
-	raw_indent := tape.SPELLING_DECODE | u16(3 << 6)
-	testing.expect_value(t, tape.without_credit(raw_indent), raw_indent)
-	with_cred := tape.credit_spelling(5)
-	testing.expect_value(t, tape.without_credit(with_cred), tape.SPELLING_DECODE)
+	// Bits 5..10 are reclaimed from `SPELLING_SHARED` (0x001F), keeping them free for formats (e.g. YAML block indent).
+	testing.expect_value(t, tape.SPELLING_SHARED, u16(0x001F))
+	testing.expect_value(t, u16(0x3F << 5) & tape.SPELLING_SHARED, u16(0))
+	testing.expect_value(t, size_of(tape.Token), 16)
 
 	// attribute propagates format bits to name when Name_Decodes is set, guards EOF unclosed quote, and handles DTD defaults.
 	src := transmute([]u8)string(`VIEWBOX="0 0" a="xy x CDATA "def"`)

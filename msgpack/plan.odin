@@ -1,5 +1,6 @@
 package msgpack
 
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -10,10 +11,10 @@ import "stury:lib/ops/build"
 SEAM_LEVELS :: WALK_LEVELS - 1
 
 @(private)
-Part_Plan :: build.Binary_Plan
+Part_Plan :: binary.Plan
 
 @(private)
-Pass_End :: build.Binary_Pass_End
+Pass_End :: binary.Pass_End
 
 @(private)
 Pass :: struct($RELATIVE: bool) {
@@ -53,17 +54,17 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 	} else {
 		scratch_part: build.Part
 		part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
-		cut := build.binary_seam_cut(plan, n)
+		cut := binary.seam_cut(plan, n)
 	}
 	for i < stop {
 		when !RELATIVE {
 			if i >= cut && d > 0 && top & (FLAG_OBJECT | 1) != FLAG_OBJECT | 1 {
 				part.to = int(i)
-				if !build.binary_plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, 0) {
+				if !binary.plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, 0) {
 					return .Failed
 				}
 				part = &plan.parts[len(plan.parts) - 1]
-				cut = build.binary_seam_cut(plan, n)
+				cut = binary.seam_cut(plan, n)
 			}
 		}
 		b := src[i]
@@ -180,7 +181,7 @@ plan_run :: proc(src: []u8, $RELATIVE: bool, st: ^Pass(RELATIVE), stop: u64, pla
 
 @(private)
 plan_carry :: proc(st: ^Pass(false), sm: ^Pass(true)) -> bool {
-	return build.binary_pass_complete(st, sm.closed[0], COUNT_MASK, 0).closed
+	return binary.pass_complete(st, sm.closed[0], COUNT_MASK, 0).closed
 }
 
 @(private)
@@ -190,5 +191,5 @@ plan_parts :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner)
 	run_rel :: proc(src: []u8, st: ^Pass(true), stop: u64) -> Pass_End { return plan_run(src, true, st, stop, nil) }
 	run_abs :: proc(src: []u8, st: ^Pass(false), stop: u64, plan: ^Part_Plan) -> Pass_End { return plan_run(src, false, st, stop, plan) }
 	is_container :: proc "contextless" (b: u8) -> bool { return (b >= 0x80 && b <= 0x9f) || (b >= 0xdc && b <= 0xdf) }
-	return build.binary_plan_chunks(src, want, plan, runner, Pass(true), Pass(false), SEAM_LEVELS, 0, is_container, start_rel, start_abs, run_rel, run_abs, plan_carry)
+	return binary.plan_chunks(src, want, plan, runner, Pass(true), Pass(false), SEAM_LEVELS, 0, is_container, start_rel, start_abs, run_rel, run_abs, plan_carry)
 }

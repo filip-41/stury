@@ -3,15 +3,22 @@
 // Backed by `mem.Dynamic_Arena` (WASM-clean).
 package model
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
+
+// Format-specific fast-key encoder for `dump_direct_raw`: appends the encoded wire key for `name`
+// into `dst` and returns its encoded byte length (`1..=255`), or `(0, nil)` if `name` requires
+// slow-path emission, or `(0, err)` on allocator failure.
+Key_Encoder :: proc(dst: ^[dynamic]u8, name: string) -> (size: u8, err: runtime.Allocator_Error)
 
 @(private)
 NO_KEY :: hook.NO_EXPECTED_KEY
@@ -112,6 +119,7 @@ Struct_Info :: struct {
 	slots:                                                             []u32,
 	stream_fields:                                                     []Stream_Field,
 	dump_fields:                                                       []Dump_Field,
+	encoded_fields:                                                    []Dump_Field,
 	req_mask0, def_mask0:                                              u64,
 	has_req_hi, has_def_hi, has_fields_set, forbid_extra:              bool,
 	has_dump_omit, has_optional, has_secret:                           bool,
@@ -129,21 +137,26 @@ Union_Info :: struct { type: typeid, mode: Union_Mode, tag_key: string, no_nil: 
 
 @(private)
 Type_Plan :: struct {
-	root:        i32,
-	nodes:       []Type_Node,
-	structs:     []Struct_Info,
-	enums:       []Enum_Info,
-	unions:      []Union_Info,
-	customs:     []Custom_Of,
-	rule_sets:   []rules.Rules,
-	leaves:      []rules.Leaf,
-	root_field:  Stream_Field,
-	elem_fields: []Stream_Field,
-	quoted_keys: []u8,
+	// Lazily built format-specific fast-key slab pointer (offset 0 so `ldar x, [plan]` needs no address add).
+	// `nil` = unbuilt or unavailable; non-nil (published with Release store) = ready (`&EMPTY_ENCODED_KEYS[0]` when empty).
+	encoded_keys_ptr: [^]u8,
+	root:             i32,
+	nodes:            []Type_Node,
+	structs:          []Struct_Info,
+	enums:            []Enum_Info,
+	unions:           []Union_Info,
+	customs:          []Custom_Of,
+	rule_sets:        []rules.Rules,
+	leaves:           []rules.Leaf,
+	root_field:       Stream_Field,
+	elem_fields:      []Stream_Field,
+	wire_keys:        []u8, // clean ASCII struct wire names (1..=252 bytes each, 16-byte tail pad for fast copies)
 	can_stream, has_validators, has_secrets, has_named_validators: bool,
 	has_capture, has_dump_omit, has_optional:                      bool,
-	arena:       mem.Dynamic_Arena,
-	arena_ready: bool,
+	arena:            mem.Dynamic_Arena,
+	arena_ready:      bool,
+	encoded_keys_mu:  sync.Mutex, // cold lock guarding lazy one-time `encoded_keys_ptr` build (off the hot cacheline)
+	encoded_keys_bad: bool,       // guarded by `encoded_keys_mu`: true once build failed so callers skip retry
 }
 
 @(private)
@@ -194,6 +207,9 @@ build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Defa
 @(private)
 compile_rule_leaf :: proc(b: ^Plan_Builder, r: rules.Rules, ti: ^runtime.Type_Info) -> i32 {
 	if r == {} { return 0 }
+	for existing, i in b.rule_sets {
+		if existing == r { return i32(i + 1) }
+	}
 	cloned, cerr := clone_rules(r, b.arena); if cerr != nil { b.err = cerr; return 0 }
 	dummy := rules.Node{kinds = rules.EVERY_KIND, rules = cloned, array = -1, object = -1}
 	leaf, refused, lerr := rules.leaf_of(&dummy, {}, b.arena, &b.programs, b.scratch)
@@ -269,19 +285,21 @@ compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 	base := runtime.type_info_base(ti); tn := &b.nodes[idx]
 	#partial switch v in base.variant {
 	case ^runtime.Type_Info_String:
-		if v.encoding == .UTF_8 { tn.kind = .Cstring if v.is_cstring else .String }
+		if typed.is_utf8_string(v) { tn.kind = .String } else if typed.is_utf8_cstring(v) { tn.kind = .Cstring }
 	case ^runtime.Type_Info_Boolean: tn.kind = .Bool if base.size == 1 else .Bool_Wide
 	case ^runtime.Type_Info_Integer:
-		if (v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)) && base.size <= 8 && (base.size & (base.size - 1)) == 0 {
+		if typed.is_platform_int(v) && base.size <= 8 && (base.size & (base.size - 1)) == 0 {
 			log2 := 0 if base.size == 1 else (1 if base.size == 2 else (2 if base.size == 4 else 3))
 			tn.kind = Type_Kind(int(Type_Kind.I8 if v.signed else Type_Kind.U8) + log2)
 		}
 	case ^runtime.Type_Info_Float:
-		if v.endianness == .Platform && (base.size == 4 || base.size == 8) { tn.kind = .F32 if base.size == 4 else .F64 }
+		if typed.is_platform_float(v) && (base.size == 4 || base.size == 8) { tn.kind = .F32 if base.size == 4 else .F64 }
 	case ^runtime.Type_Info_Slice:
 		if v.elem.id == u8 && base.id == []u8 { tn.kind = .Bytes } else { c := compile_type_node(b, v.elem); b.nodes[idx].kind, b.nodes[idx].child = .Slice, c }
 	case ^runtime.Type_Info_Dynamic_Array: c := compile_type_node(b, v.elem); b.nodes[idx].kind, b.nodes[idx].child = .Dynamic, c
 	case ^runtime.Type_Info_Array:         c := compile_type_node(b, v.elem); b.nodes[idx].kind, b.nodes[idx].child, b.nodes[idx].count = .Array, c, v.count
+	case ^runtime.Type_Info_Enumerated_Array:
+		if !v.is_sparse { c := compile_type_node(b, v.elem); b.nodes[idx].kind, b.nodes[idx].child, b.nodes[idx].count = .Array, c, v.count }
 	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
 		c := compile_type_node(b, v.elem); b.nodes[idx].kind, b.nodes[idx].child, b.nodes[idx].count, b.nodes[idx].len_offset = .Fixed_List, c, v.capacity, v.len_offset
 	case ^runtime.Type_Info_Pointer:
@@ -306,8 +324,8 @@ compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 			b.nodes[idx].kind, b.nodes[idx].union_idx, b.nodes[idx].no_nil, b.nodes[idx].tag_offset, b.nodes[idx].tag_size = .Union, uidx, v.no_nil, v.tag_offset, tag_sz
 		}
 	case ^runtime.Type_Info_Struct:
-		if v.soa_kind != .None || .raw_union in v.flags { b.err = Model_Error{kind = .Unsupported, want = {ti.id, "raw_union/soa"}}; return idx }
-		sidx := compile_struct(b, ti, v^); b.nodes[idx].kind, b.nodes[idx].struct_idx = .Struct, sidx
+		if !typed.is_plain_struct(v) { b.err = Model_Error{kind = .Unsupported, want = {ti.id, "raw_union/soa"}}; return idx }
+		sidx := compile_struct(b, ti, v); b.nodes[idx].kind, b.nodes[idx].struct_idx = .Struct, sidx
 	}
 	if b.nodes[idx].kind == .Invalid && b.err == nil { b.err = Model_Error{kind = .Unsupported, want = {ti.id, type_name_short(ti)}} }
 	return idx
@@ -355,7 +373,7 @@ compile_union :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type_
 }
 
 @(private)
-compile_struct :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type_Info_Struct) -> i32 {
+compile_struct :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Struct) -> i32 {
 	sidx := i32(len(b.structs))
 	sname := ""; if named, ok := ti.variant.(^runtime.Type_Info_Named); ok { sname = named.name }
 	if !b_push(b, &b.structs, Struct_Info{type = ti.id, name = sname, capture_idx = -1, capture_node = -1, forbid_extra = forbids_extra(b.reg, ti.id)}) { return -1 }
@@ -389,7 +407,7 @@ compile_struct :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type
 }
 
 @(private)
-collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info, v: runtime.Type_Info_Struct, base_offset: uintptr, fields_list: ^[dynamic]Field_Info, sidx: i32) {
+collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Struct, base_offset: uintptr, fields_list: ^[dynamic]Field_Info, sidx: i32) {
 	bad_tag :: proc(b: ^Plan_Builder, owner: typeid, ptr, item: string) { b.err = Model_Error{kind = .Bad_Tag, pointer = ptr, want = {owner, item}} }
 	for i in 0 ..< int(v.field_count) {
 		fname := v.names[i]; if fname == "_" { continue }
@@ -399,9 +417,9 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		if fmt_tag.refused != "" { bad_tag(b, owner_ti.id, fname, fmt_tag.refused); return }
 		if fmt_tag.skip { continue }
 
-		if v.usings[i] {
-			if emb, is_emb := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Struct); is_emb && emb.soa_kind == .None && .raw_union not_in emb.flags && builtin_carrier_kind(fti) == .Invalid {
-				collect_struct_fields(b, owner_ti, fti, emb^, foff, fields_list, sidx); if b.err != nil { return }; continue
+		if typed.struct_field_is_using(v, i) {
+			if emb, is_emb := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Struct); is_emb && typed.is_plain_struct(emb) && builtin_carrier_kind(fti) == .Invalid {
+				collect_struct_fields(b, owner_ti, fti, emb, foff, fields_list, sidx); if b.err != nil { return }; continue
 			}
 		}
 		if fti.id == Fields_Set {
@@ -471,11 +489,79 @@ find_struct_info :: proc "contextless" (plan: ^Type_Plan, S: typeid) -> ^Struct_
 	for &s in plan.structs { if s.type == S { return &s } }; return nil
 }
 
+// Whether `name` is a clean printable ASCII wire key (1..=252 bytes) safe to copy verbatim
+// into format-agnostic wire key emitters (CBOR, MessagePack).
+@(private = "file")
+clean_wire_key :: proc "contextless" (name: string) -> bool {
+	if len(name) == 0 || len(name) > 252 { return false }
+	for c in transmute([]u8)name {
+		if c < 0x20 || c >= 0x7f { return false }
+	}
+	return true
+}
+
+@(private = "file", rodata)
+EMPTY_ENCODED_KEYS := [16]u8{}
+
+// Lazily populates `p.encoded_keys_ptr` and `si.encoded_fields` into `p.arena` on first use by a format
+// providing `encode` (e.g. JSON `"name":`), thread-safely under `p.encoded_keys_mu`.
+@(private, cold)
+build_encoded_keys :: #force_no_inline proc(p: ^Type_Plan, encode: Key_Encoder) -> [^]u8 {
+	sync.mutex_guard(&p.encoded_keys_mu)
+	if ptr := intrinsics.atomic_load_explicit(&p.encoded_keys_ptr, .Acquire); ptr != nil {
+		return ptr
+	}
+	if p.encoded_keys_bad || encode == nil || !p.arena_ready {
+		p.encoded_keys_bad = true
+		return nil
+	}
+	arena := mem.dynamic_arena_allocator(&p.arena)
+	total_fields := 0
+	for &si in p.structs { total_fields += len(si.dump_fields) }
+	est := len(p.wire_keys) + total_fields * 4 + 16
+	ekeys, eerr := make([dynamic]u8, 0, est, arena)
+	ok := eerr == nil
+	if ok {
+		for &si in p.structs {
+			efs, ferr := make([]Dump_Field, len(si.dump_fields), arena)
+			if ferr != nil { ok = false; break }
+			copy(efs, si.dump_fields)
+			for &df in efs {
+				if df.kind == .Invalid { break }
+				df.key_off, df.key_size = 0, 0
+				if len(ekeys) > int(max(u16)) { continue }
+				off := len(ekeys)
+				sz, kerr := encode(&ekeys, si.fields[df.field_idx].name)
+				if kerr != nil { ok = false; break }
+				if sz > 0 {
+					df.key_off, df.key_size = u16(off), sz
+				} else {
+					resize(&ekeys, off)
+				}
+			}
+			if !ok { break }
+			si.encoded_fields = efs
+		}
+	}
+	if ok && len(ekeys) > 0 {
+		pad: [16]u8
+		if _, perr := append(&ekeys, ..pad[:]); perr != nil { ok = false }
+	}
+	if !ok {
+		for &si in p.structs { si.encoded_fields = nil }
+		p.encoded_keys_bad = true
+		return nil
+	}
+	ptr := raw_data(ekeys) if len(ekeys) > 0 else raw_data(EMPTY_ENCODED_KEYS[:])
+	intrinsics.atomic_store_explicit(&p.encoded_keys_ptr, ptr, .Release)
+	return ptr
+}
+
 @(private)
 finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -> runtime.Allocator_Error {
 	p.can_stream = true
 	elem_buf := make([dynamic]Stream_Field, 0, 16, scratch) or_return
-	qkeys := make([dynamic]u8, 0, 256, scratch) or_return
+	wkeys := make([dynamic]u8, 0, 256, scratch) or_return
 
 	for &tn in p.nodes {
 		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique { p.can_stream = false }
@@ -519,11 +605,11 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 				if .Read_Only in f.flags  { dflags += {.Read_Only} }
 
 				koff, ksize := u16(0), u8(0)
-				if enc_len := typed.quoted_key(f.name, nil); enc_len > 0 && enc_len <= int(max(u8)) && len(qkeys) <= int(max(u16)) {
-					off := len(qkeys)
-					non_zero_resize(&qkeys, off + enc_len) or_return
-					_ = typed.quoted_key(f.name, qkeys[off:off + enc_len])
-					koff, ksize = u16(off), u8(enc_len)
+				if clean_wire_key(f.name) && len(wkeys) <= int(max(u16)) {
+					off := len(wkeys)
+					non_zero_resize(&wkeys, off + len(f.name)) or_return
+					copy(wkeys[off:], f.name)
+					koff, ksize = u16(off), u8(len(f.name))
 				}
 				dfs[di] = Dump_Field{
 					offset    = u32(f.offset),
@@ -543,10 +629,10 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 		si.dump_fields = dfs
 	}
 
-	if len(qkeys) > 0 {
+	if len(wkeys) > 0 {
 		pad: [16]u8
-		append(&qkeys, ..pad[:]) or_return
-		p.quoted_keys = slice.clone(qkeys[:], arena) or_return
+		append(&wkeys, ..pad[:]) or_return
+		p.wire_keys = slice.clone(wkeys[:], arena) or_return
 	}
 	if len(elem_buf) > 0 { append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}) or_return }
 	p.elem_fields = slice.clone(elem_buf[:], arena) or_return

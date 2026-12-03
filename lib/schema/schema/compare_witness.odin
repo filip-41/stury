@@ -79,14 +79,14 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 		for w in found_at(&s, f) {
 			for i in -1 ..< min(len(whole), MAX_OUTER) {
 				outer: rules.Value = whole[i] if i >= 0 else rules.Null{}
-				if witness = placed(outer, f.path, w, scratch); confirmed(&s, {from.d.root}, {to.d.root}, witness) {
+				if witness = placed(outer, f.path, w, scratch); confirmed(&s, {from.d.root}, {to.d.root}, witness) && witness_spellable(&s, witness) {
 					return witness, true, false
 				}
 			}
 		}
 	}
 	for v in whole {
-		if confirmed(&s, {from.d.root}, {to.d.root}, v) {
+		if confirmed(&s, {from.d.root}, {to.d.root}, v) && witness_spellable(&s, v) {
 			return v, true, false
 		}
 	}
@@ -96,13 +96,19 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 @(private = "file")
 confirmed :: proc(s: ^Search, a, b: []rules.Node_Index, v: rules.Value) -> bool {
 	mem.dynamic_arena_reset(&s.eval)
+	taken, known := accepts_value(s.from, a, v, s.eval_a)
+	if !taken || !known { return false }
+	refused, judged := accepts_value(s.to, b, v, s.eval_a)
+	return !refused && judged
+}
+
+@(private = "file")
+witness_spellable :: proc(s: ^Search, v: rules.Value) -> bool {
+	mem.dynamic_arena_reset(&s.eval)
 	tt: write.Token_Tape
-	doc, ok := value_to_tape(v, &tt, s.eval_a)
-	if !ok { return false }
-	defer write.token_tape_drop(&tt)
-	taken, known := accepts_doc(s.from, a, &doc, s.eval_a)
-	refused, judged := accepts_doc(s.to, b, &doc, s.eval_a)
-	return taken && known && !refused && judged
+	_, ok := value_to_tape(v, &tt, s.eval_a)
+	if ok { write.token_tape_drop(&tt) }
+	return ok
 }
 
 @(private = "file")

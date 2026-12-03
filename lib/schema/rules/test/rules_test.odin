@@ -381,7 +381,7 @@ value_kind_string_and_number_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_true}), rules.Value_Kind.True)
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_str}), rules.Value_Kind.String)
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_plain}), rules.Value_Kind.String)
-	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_bytes}), rules.Value_Kind.String)
+	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_bytes}), rules.Value_Kind.Bytes)
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_json_num}), rules.Value_Kind.Number)
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, root}), rules.Value_Kind.Array)
 	testing.expect_value(t, rules.value_kind(rules.Node_Ref{&ds.doc, n_obj}), rules.Value_Kind.Object)
@@ -411,8 +411,12 @@ value_kind_string_and_number_text :: proc(t: ^testing.T) {
 
 	s, own, ok = rules.value_string(rules.Node_Ref{&ds.doc, n_plain}, buf[:])
 	testing.expect(t, ok && !own && s == "plain_text")
-	s, own, ok = rules.value_string(rules.Node_Ref{&ds.doc, n_bytes}, buf[:])
-	testing.expect(t, ok && !own && s == "raw_bytes")
+	_, _, ok = rules.value_string(rules.Node_Ref{&ds.doc, n_bytes}, buf[:])
+	testing.expect(t, !ok)
+	bs, bown, bok := rules.value_bytes(rules.Node_Ref{&ds.doc, n_bytes}, buf[:])
+	testing.expect(t, bok && !bown && string(bs) == "raw_bytes")
+	bs2, bown2, bok2 := rules.value_bytes(rules.Bytes(transmute([]u8)string("bin")), buf[:])
+	testing.expect(t, bok2 && !bown2 && string(bs2) == "bin")
 
 	// value_number_text: kind guards, small buf, all numeric node paths
 	_, _, ok = rules.value_number_text("42", buf[:])
@@ -1423,4 +1427,198 @@ test_leaf_pattern_judges_through_an_automaton :: proc(t: ^testing.T) {
 	testing.expect(t, bare.pattern != nil && bare.pattern.dfa == nil)
 	fails, _ = rules.judge_string(&bare, "abcdabcdab", &scratch, steps = 1)
 	testing.expect_value(t, fails, rules.Failures{.Pattern_Undecided})
+}
+
+// ---------------------------------------------------------------------------
+// 7. Kind.Bytes, Layered IR primitives, and canonical clone_value / graft / clone_description
+// ---------------------------------------------------------------------------
+
+@(test)
+test_bytes_kind_and_leaf :: proc(t: ^testing.T) {
+	util.deadline(t)
+	testing.expect(t, .Bytes in rules.EVERY_KIND)
+	testing.expect(t, .Bytes not_in rules.EVERY_JSON_KIND)
+	testing.expect_value(t, rules.EVERY_KIND - rules.EVERY_JSON_KIND, rules.Kinds{.Bytes})
+
+	b1 := rules.Bytes([]u8{0xde, 0xad, 0xbe, 0xef})
+	b2 := rules.Bytes([]u8{0xde, 0xad, 0xbe, 0xef})
+	b3 := rules.Bytes([]u8{0xde, 0xad})
+	testing.expect_value(t, rules.value_kind(b1), rules.Value_Kind.Bytes)
+
+	eq1, e1 := rules.value_equal(b1, b2)
+	testing.expect(t, e1 == nil && eq1)
+	eq2, e2 := rules.value_equal(b1, b3)
+	testing.expect(t, e2 == nil && !eq2)
+	// Bytes and String with identical underlying bytes are distinct kinds.
+	eq3, e3 := rules.value_equal(rules.Bytes(transmute([]u8)string("hi")), rules.Value("hi"))
+	testing.expect(t, e3 == nil && !eq3)
+
+	h1, he1 := rules.value_hash(b1)
+	h2, he2 := rules.value_hash(b2)
+	testing.expect(t, he1 == nil && he2 == nil && h1 == h2)
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	alloc := mem.dynamic_arena_allocator(&arena)
+
+	enum_vals := [2]rules.Value{b1, rules.Value("hi")}
+	n := rules.Node{
+		kinds    = {.Bytes, .String},
+		rules    = {min_length = 2, max_length = 4},
+		has_enum = true,
+		enum_of  = enum_vals[:],
+		array    = -1,
+		object   = -1,
+	}
+	l, refused, lerr := rules.leaf_of(&n, allocator = alloc)
+	testing.expect(t, refused == "" && lerr == nil)
+	testing.expect(t, rules.enum_has(&l, .Bytes, string(([]u8)(b1))))
+	testing.expect(t, !rules.enum_has(&l, .String, string(([]u8)(b1))))
+	testing.expect(t, rules.enum_has(&l, .String, "hi"))
+	testing.expect(t, !rules.enum_has(&l, .Bytes, "hi"))
+	testing.expect_value(t, rules.judge_bytes(&l, ([]u8)(b1)), rules.Failures{})
+	testing.expect_value(t, rules.judge_bytes(&l, []u8{1}), rules.Failures{.Too_Short})
+	testing.expect_value(t, rules.judge_bytes(&l, []u8{1, 2, 3, 4, 5}), rules.Failures{.Too_Long})
+}
+
+@(private = "file")
+Clone_Sweep :: struct {
+	val:  rules.Value,
+	desc: ^rules.Description,
+}
+
+@(private = "file")
+clone_value_sweep_fn :: proc(data: rawptr, a: runtime.Allocator) {
+	s := (^Clone_Sweep)(data)
+	cv, err := rules.clone_value(s.val, a, a)
+	if err == nil {
+		rules.value_destroy(&cv, a)
+	}
+}
+
+@(private = "file")
+clone_desc_sweep_fn :: proc(data: rawptr, a: runtime.Allocator) {
+	s := (^Clone_Sweep)(data)
+	cp, err := rules.clone_description(s.desc, a, a)
+	if err == nil {
+		rules.description_destroy(&cp)
+	}
+}
+
+@(test)
+test_clone_value_graft_and_clone_description :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// Build a grouped-duplicate document (XML `.Group` semantics) with Bytes and non-finite Number.
+	group_fmt := MOCK_FMT
+	group_fmt.dups = .Group
+	ds: Doc_Store
+	defer doc_store_destroy(&ds)
+	root := doc_open(&ds, .Object)
+	doc_str(&ds, .Key, "item")
+	doc_num(&ds, "1")
+	doc_str(&ds, .Key, "item")
+	doc_num(&ds, "2")
+	doc_str(&ds, .Key, "raw")
+	doc_bytes(&ds, transmute([]u8)string("bin"))
+	doc_str(&ds, .Key, "inf")
+	doc_num(&ds, "+Inf", MOCK_NUM_FLOAT_BIN)
+	doc_str(&ds, .Key, "nan")
+	doc_num(&ds, "NaN", MOCK_NUM_FLOAT_BIN)
+	doc_close(&ds, root, 10, .Object)
+	doc_finalize(&ds, &group_fmt)
+
+	ref_val := rules.Value(rules.Node_Ref{doc = &ds.doc, node = root})
+	cloned, cerr := rules.clone_value(ref_val, context.allocator, context.allocator)
+	testing.expect_value(t, cerr, nil)
+	defer rules.value_destroy(&cloned, context.allocator)
+
+	// Verify `.Group` turned repeated "item" keys into a 2-element array, `.Bytes` preserved as Bytes,
+	// and non-finite numbers preserved as f64.
+	mv, is_obj := cloned.([]rules.Member_Value)
+	testing.expect(t, is_obj && len(mv) == 4)
+	if is_obj && len(mv) == 4 {
+		testing.expect_value(t, mv[0].key, "item")
+		arr, is_arr := mv[0].value.([]rules.Value)
+		testing.expect(t, is_arr && len(arr) == 2)
+		testing.expect_value(t, mv[1].key, "raw")
+		_, is_bytes := mv[1].value.(rules.Bytes)
+		testing.expect(t, is_bytes)
+		testing.expect_value(t, mv[2].key, "inf")
+		inf_f, is_inf := mv[2].value.(f64)
+		testing.expect(t, is_inf && math.is_inf(inf_f, 1))
+		testing.expect_value(t, mv[3].key, "nan")
+		nan_f, is_nan := mv[3].value.(f64)
+		testing.expect(t, is_nan && math.is_nan(nan_f))
+	}
+
+	// Full Description with roots, keys, scalar metadata, bases, uri, ext, anchors, names, and nested Values.
+	src := rules.Description{
+		allocator = context.allocator,
+		root      = 0,
+		uri       = "https://example.test/schema",
+		ext       = rules.Sql_Table_Ext{schema_name = "app", table_name = "users"},
+	}
+	defer rules.description_destroy(&src)
+	key_cols, _ := slice.clone([]string{"id"}, context.allocator)
+	arr_keys, _ := slice.clone([]rules.Key_Constraint{{members = key_cols, primary = true}}, context.allocator)
+	append(&src.arrays, rules.Array{items = 1, keys = arr_keys})
+	members, _ := slice.clone([]rules.Member{{name = "id", node = 2, required = true}}, context.allocator)
+	append(&src.objects, rules.Object{members = members, additional = rules.NONE, keys = rules.NONE})
+	enum_slice, _ := slice.clone([]rules.Value{ref_val}, context.allocator)
+	append(&src.nodes, rules.Node{kinds = {.Array}, array = 0, object = -1, title = "users_list"})
+	append(&src.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0, title = "user"})
+	append(&src.nodes, rules.Node{
+		kinds    = {.Integer},
+		array    = -1,
+		object   = -1,
+		scalar   = {kind = .Int64},
+		has_enum = true,
+		enum_of  = enum_slice,
+		const_of = ref_val,
+	})
+	append(&src.anchors, rules.Anchor{name = "row", resource = 0, node = 1})
+	src.names = make(map[rules.Node_Index]string, 4, context.allocator)
+	src.names[1] = "user"
+	append(&src.roots, rules.Named_Root{name = "users", node = 0}, rules.Named_Root{name = "user", node = 1})
+	bsteps, _ := slice.clone([]tape.Step{tape.Name("properties"), tape.Name("id")}, context.allocator)
+	btarget, _ := slice.clone([]tape.Step{tape.Name("$defs"), tape.Name("id_t")}, context.allocator)
+	append(&src.bases, rules.Base{steps = bsteps, uri = "https://example.test/id", owner = "https://example.test/schema", target = btarget})
+
+	// Clone description into an independent Description; verify every field survived & zero leaks on destroy.
+	dup, derr := rules.clone_description(&src, context.allocator, context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer rules.description_destroy(&dup)
+
+	testing.expect_value(t, dup.root, rules.Node_Index(0))
+	testing.expect_value(t, dup.uri, "https://example.test/schema")
+	testing.expect_value(t, len(dup.nodes), 3)
+	testing.expect_value(t, dup.nodes[2].scalar.kind, rules.Scalar_Kind.Int64)
+	testing.expect_value(t, len(dup.arrays[0].keys), 1)
+	testing.expect(t, dup.arrays[0].keys[0].primary && len(dup.arrays[0].keys[0].members) == 1 && dup.arrays[0].keys[0].members[0] == "id")
+	testing.expect_value(t, len(dup.bases), 1)
+	testing.expect_value(t, dup.bases[0].uri, "https://example.test/id")
+	testing.expect_value(t, dup.bases[0].owner, "https://example.test/schema")
+	testing.expect_value(t, len(dup.bases[0].target), 2)
+	testing.expect_value(t, dup.bases[0].target[0], tape.Step(tape.Name("$defs")))
+	testing.expect_value(t, dup.bases[0].target[1], tape.Step(tape.Name("id_t")))
+	rnode, rfound := rules.find_root(&dup, "user")
+	testing.expect(t, rfound && rnode == 1)
+	ext_sql, is_sql := dup.ext.(rules.Sql_Table_Ext)
+	testing.expect(t, is_sql && ext_sql.schema_name == "app" && ext_sql.table_name == "users")
+
+	// Shallow clone & destroy.
+	sh, sh_err := rules.clone_description_shallow(&src, context.allocator)
+	testing.expect_value(t, sh_err, nil)
+	testing.expect_value(t, len(sh.nodes), 3)
+	testing.expect_value(t, sh.names[1], "user")
+	rules.description_destroy_shallow(&sh)
+
+	// OOM sweeps proving zero leaks on any allocation failure in clone_value and clone_description.
+	sw := Clone_Sweep{val = ref_val, desc = &src}
+	res_v := util.sweep_failures(clone_value_sweep_fn, &sw)
+	testing.expectf(t, res_v.bad == 0 && res_v.refused > 0, "clone_value OOM sweep: %v", res_v)
+	res_d := util.sweep_failures(clone_desc_sweep_fn, &sw)
+	testing.expectf(t, res_d.bad == 0 && res_d.refused > 0, "clone_description OOM sweep: %v", res_d)
 }

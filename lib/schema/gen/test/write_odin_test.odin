@@ -1,5 +1,5 @@
-// The Odin source `write_odin` generates for a model.
-package model_test
+// The Odin source `gen.write_odin` generates for a schema (plus `model.write_odin` compatibility shim).
+package gen_test
 
 import "base:runtime"
 import "core:mem"
@@ -9,6 +9,7 @@ import "core:strings"
 import "core:testing"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
+import "stury:lib/schema/gen"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
@@ -30,23 +31,23 @@ generated :: proc(t: ^testing.T, text: string, package_name := "gen", format_ass
 	c := schema_of(t, text, format_assert, loc)
 	if c == nil { return "" }
 	defer schema.destroy(c)
-	src, err := model.write_odin(c.description, package_name, format_assert, allocator)
+	src, err := gen.write_odin(c.description, package_name, format_assert, allocator)
 	testing.expectf(t, err == nil, "write_odin failed: %v", err, loc = loc)
-	model.error_destroy(err, allocator)
+	gen.error_destroy(err, allocator)
 	return src
 }
 
 // The refusal of generating package `package_name` from the schema of mock `text`.
 @(private = "file")
-refusal :: proc(t: ^testing.T, text, package_name: string, loc := #caller_location) -> model.Model_Error {
+refusal :: proc(t: ^testing.T, text, package_name: string, loc := #caller_location) -> gen.Gen_Error {
 	c := schema_of(t, text, loc = loc)
 	if c == nil { return {} }
 	defer schema.destroy(c)
-	src, err := model.write_odin(c.description, package_name)
+	src, err := gen.write_odin(c.description, package_name)
 	delete(src)
-	me, _ := err.(model.Model_Error)
-	testing.expectf(t, src == "" && me.kind != .None, "write_odin of %q did not refuse: %v", package_name, err, loc = loc)
-	return me
+	ge, _ := err.(gen.Gen_Error)
+	testing.expectf(t, src == "" && ge.kind != .None, "write_odin of %q did not refuse: %v", package_name, err, loc = loc)
+	return ge
 }
 
 @(private = "file")
@@ -150,23 +151,23 @@ odin_enums_unions_fragments_and_errors :: proc(t: ^testing.T) {
 	)
 
 	bad := refusal(t, text, "struct")
-	testing.expect_value(t, bad.kind, model.Error_Kind.Bad_Option)
+	testing.expect_value(t, bad.kind, gen.Error_Kind.Bad_Option)
 	testing.expect_value(t, bad.operand, "struct")
-	model.error_destroy(bad)
+	gen.error_destroy(bad)
 	bad = refusal(t, text, "schema")
-	testing.expect_value(t, bad.kind, model.Error_Kind.Bad_Option)
-	model.error_destroy(bad)
+	testing.expect_value(t, bad.kind, gen.Error_Kind.Bad_Option)
+	gen.error_destroy(bad)
 
 	unsupported := refusal(t, `false`, "demo_types")
-	testing.expect_value(t, unsupported.kind, model.Error_Kind.Unsupported)
+	testing.expect_value(t, unsupported.kind, gen.Error_Kind.Unsupported)
 	testing.expect_value(t, unsupported.operand, "false")
-	model.error_destroy(unsupported)
+	gen.error_destroy(unsupported)
 
 	placed := refusal(t, `{"type": "object", "properties": {"a": {"type": "object", "properties": {"b": {"type": "object", "properties": {"c": {"type": "string"}}, "minProperties": 1}}}}}`, "demo_types")
-	testing.expect_value(t, placed.kind, model.Error_Kind.Unsupported)
+	testing.expect_value(t, placed.kind, gen.Error_Kind.Unsupported)
 	testing.expect_value(t, placed.operand, "minProperties")
 	testing.expect_value(t, placed.pointer, "/a/b")
-	model.error_destroy(placed)
+	gen.error_destroy(placed)
 }
 
 @(test)
@@ -368,7 +369,7 @@ odin_tags_read_under_the_default_key :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	defer model.destroy(&m)
 	v: Tagged
-	lerr := both_load(t, &m, `{"userName": "ab", "other": 7}`, &v)
+	lerr := model.load(&m, transmute([]u8)string(`{"userName": "ab", "other": 7}`), &mock.FMT, &mock.READS, &v)
 	defer model.free_value(&v, type_info_of(Tagged), context.allocator)
 	testing.expectf(t, lerr == nil && v.user_name == "ab" && v.extra["other"] == 7, "%v %v", lerr, v)
 }
@@ -404,10 +405,10 @@ odin_out_of_memory_is_not_a_refusal :: proc(t: ^testing.T) {
 		run := Run{t, c.description}
 		sw := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
 			r := (^Run)(data)
-			src, err := model.write_odin(r.d, "gen", allocator = a)
-			me, refused := err.(model.Model_Error)
-			testing.expectf(r.t, !refused, "refused %q", me.operand)
-			if err == nil { delete(src, a) } else { model.error_destroy(err, a) }
+			src, err := gen.write_odin(r.d, "gen", allocator = a)
+			ge, refused := err.(gen.Gen_Error)
+			testing.expectf(r.t, !refused, "refused %q", ge.operand)
+			if err == nil { delete(src, a) } else { gen.error_destroy(err, a) }
 		}, &run)
 		testing.expectf(t, sw.refused > 0 && sw.bad == 0, "%d runs, %d refused, first leak at %d", sw.runs, sw.refused, sw.first_bad)
 	}
@@ -451,7 +452,7 @@ odin_package_names_of_linked_packages_are_refused :: proc(t: ^testing.T) {
 	for name in ([?]string{"edit", "encoding_hex", "typed", "check", "container_xar", "diff", "css", "model", "rules", "time", "uuid", "runtime"}) {
 		err := refusal(t, text, name)
 		testing.expectf(t, err.kind == .Bad_Option, "package %q gave %v", name, err.kind)
-		model.error_destroy(err)
+		gen.error_destroy(err)
 	}
 	src := generated(t, text, "my_types")
 	defer delete(src)
@@ -477,7 +478,7 @@ odin_source_is_utf8_for_any_bytes :: proc(t: ^testing.T) {
 			n.rules.pattern = "^\xe2\x28$"
 		}
 	}
-	src, err := model.write_odin(d, "bytes_pkg")
+	src, err := gen.write_odin(d, "bytes_pkg")
 	defer delete(src)
 	testing.expectf(t, err == nil, "write_odin failed: %v", err)
 	testing.expectf(t, utf8.valid_string(src), "the source is no UTF-8:\n%s", src)
@@ -571,7 +572,7 @@ instructions_of :: proc(t: ^testing.T, text: string) -> (u64, bool) {
 	if c == nil { return 0, false }
 	defer schema.destroy(c)
 	before, ok := util.thread_instructions()
-	src, err := model.write_odin(c.description, "joined")
+	src, err := gen.write_odin(c.description, "joined")
 	after, _ := util.thread_instructions()
 	testing.expectf(t, err == nil, "write_odin failed: %v", err)
 	delete(src)
@@ -607,13 +608,32 @@ write_odin_oom_no_hang_or_panic :: proc(t: ^testing.T) {
 	for fail_at in 0 ..< 200 {
 		f := util.Failing{backing = context.allocator, fail_at = fail_at}
 		fa := util.failing_allocator(&f)
-		src, err := model.write_odin(c.description, "oom_pkg", allocator = fa)
+		src, err := gen.write_odin(c.description, "oom_pkg", allocator = fa)
 		if err == nil {
 			delete(src, fa)
 			break
 		}
 		_, is_oom := err.(runtime.Allocator_Error)
 		testing.expectf(t, is_oom, "fail_at=%d expected Out_Of_Memory, got %v", fail_at, err)
-		model.error_destroy(err, fa)
+		gen.error_destroy(err, fa)
 	}
+}
+
+@(test)
+model_write_odin_compat_reexport :: proc(t: ^testing.T) {
+	util.deadline(t)
+	c := schema_of(t, `{"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}`)
+	if c == nil { return }
+	defer schema.destroy(c)
+
+	src, err := model.write_odin(c.description, "compat_pkg")
+	defer delete(src)
+	testing.expect_value(t, err, nil)
+	expect_contains(t, src, "package compat_pkg", "id: i64,")
+
+	bad_src, berr := model.write_odin(c.description, "struct")
+	defer delete(bad_src)
+	me, is_me := berr.(model.Model_Error)
+	testing.expectf(t, bad_src == "" && is_me && me.kind == .Bad_Option && me.operand == "struct", "got %v", berr)
+	model.error_destroy(berr)
 }

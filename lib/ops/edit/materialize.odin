@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:slice"
 import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Generic rodata `tape.Format` attached to materialized documents when no format-specific `target_format` is passed.
@@ -12,33 +13,14 @@ MATERIALIZED_FORMAT := tape.Format {
 	name      = "materialized",
 	facts     = tape.COMMENTS + MAT_TEXT_FACTS + {.Tag, .Tag_Number, .Style, .Attribute, .Namespace},
 	dups      = .All,
-	number    = mat_number,
-	same_text = proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-	},
-	key_hash  = proc "contextless" (src: []u8, t: tape.Token) -> u32 { return tape.text_hash(src[t.lo:][:t.n]) },
+	number    = docbuf.extended_number,
+	same_text = docbuf.plain_same_text,
+	key_hash  = docbuf.plain_key_hash,
 }
 
 // The fact kinds past comments a materialized document keeps as their text.
 @(private = "file")
 MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive}
-
-@(private = "file")
-mat_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	hi := t.lo + u64(t.n)
-	if n, ok := spell.number_strict(src, t.lo, hi); ok {
-		return n
-	}
-	switch string(src[t.lo:hi]) {
-	case "NaN":
-		return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
-	case "Infinity", "+Infinity":
-		return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
-	case "-Infinity":
-		return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
-	}
-	return {kind = .Wide}
-}
 
 @(private = "file")
 format_mat_float :: proc "contextless" (f: f64, buf: ^[64]u8) -> string {
@@ -88,17 +70,10 @@ Mat_Frame :: struct {
 
 @(private = "file")
 Mat_Cx :: struct {
+	using buf: docbuf.Buffer,
 	ov:        ^Overlay,
 	opts:      Materialize_Options,
-	src:       [dynamic]u8,
-	nodes:     [dynamic]tape.Node,
-	facts:     [dynamic]tape.Fact,
-	counts:    [dynamic]tape.Child_Count,
-	// The numbers of the `.Wide` tag numbers, which the document keeps in `Doc_Ext.tag_numbers`.
-	wide_tags: [dynamic]spell.Number,
-	present:   tape.Facts,
 	stack:     [dynamic]Mat_Frame,
-	allocator: runtime.Allocator,
 }
 
 // The text bytes a materialized node takes on average, which sizes the output's first allocation.
@@ -125,7 +100,12 @@ materialize_subtree :: proc(
 		}
 	}
 
-	cx := Mat_Cx{ov = ov, opts = opts, allocator = allocator}
+	cx := Mat_Cx{ov = ov, opts = opts}
+	nodes_hint := 32
+	if base_node != tape.NO_NODE && uint(base_node) < uint(len(ov.base.nodes)) && ov.base.nodes[base_node].kind >= .Array {
+		nodes_hint = max(nodes_hint, int(ov.base.nodes[base_node].n))
+	}
+	docbuf.init(&cx.buf, max(256, nodes_hint * MAT_BYTES_PER_NODE), nodes_hint, 8, 4, allocator) or_return
 	defer {
 		for &fr in cx.stack {
 			if fr.has_children {
@@ -135,27 +115,14 @@ materialize_subtree :: proc(
 			destroy_effective_members(fr.members, fr.owned_keys, allocator)
 		}
 		delete(cx.stack)
-		delete(cx.src)
-		delete(cx.nodes)
-		delete(cx.facts)
-		delete(cx.counts)
-		delete(cx.wide_tags)
+		docbuf.destroy(&cx.buf)
 	}
-	cx.wide_tags.allocator = allocator
-	nodes_hint := 32
-	if base_node != tape.NO_NODE && uint(base_node) < uint(len(ov.base.nodes)) && ov.base.nodes[base_node].kind >= .Array {
-		nodes_hint = max(nodes_hint, int(ov.base.nodes[base_node].n))
-	}
-	cx.src = make([dynamic]u8, 0, max(256, nodes_hint * MAT_BYTES_PER_NODE), allocator) or_return
-	cx.nodes = make([dynamic]tape.Node, 0, nodes_hint, allocator) or_return
-	cx.facts = make([dynamic]tape.Fact, 0, 8, allocator) or_return
-	cx.counts = make([dynamic]tape.Child_Count, 0, 4, allocator) or_return
 	cx.stack = make([dynamic]Mat_Frame, 0, 16, allocator) or_return
 
 	wrapped := len(opts.wrap_key) > 0
 	if wrapped {
 		append(&cx.nodes, tape.Node{kind = .Object, role = .Value}) or_return
-		mat_append_node(&cx, opts.wrap_key, .String, .Key) or_return
+		docbuf.append_text_node(&cx.buf, opts.wrap_key, .String, .Key) or_return
 	}
 	if opts.tracked_node != nil {
 		opts.tracked_node^ = tape.NO_NODE
@@ -168,7 +135,7 @@ materialize_subtree :: proc(
 		if fr.base_c != tape.NO_NODE && fr.has_children {
 			kn, vn, np := tape.next_child(base_reader(ov), &fr.children)
 			if np != .Found {
-				finalize_mat_frame(&cx.nodes, &cx.counts, fr) or_return
+				docbuf.close_container(cx.nodes[:], &cx.counts, tape.Node_Index(fr.node_idx), u32(fr.child_n)) or_return
 				tape.destroy_children(&fr.children)
 				fr.has_children = false
 				pop(&cx.stack)
@@ -183,7 +150,7 @@ materialize_subtree :: proc(
 					kt = decode_token_text_tmp(ov.base, tape.cell_key(base_reader(ov), fr.children), allocator) or_return
 				}
 				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && kn != tape.NO_NODE && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
-				aerr := mat_append_node(&cx, kt.text, .String, .Key, ksp)
+				aerr := docbuf.append_text_node(&cx.buf, kt.text, .String, .Key, ksp)
 				free_tmp_text(kt, allocator)
 				if aerr != nil {
 					return {}, aerr
@@ -195,7 +162,7 @@ materialize_subtree :: proc(
 
 		done := (!fr.pending_val && fr.base_cur >= fr.base_end) if fr.base_c != tape.NO_NODE else (fr.idx >= (len(fr.members) if fr.is_obj else len(fr.elems)))
 		if done {
-			finalize_mat_frame(&cx.nodes, &cx.counts, fr) or_return
+			docbuf.close_container(cx.nodes[:], &cx.counts, tape.Node_Index(fr.node_idx), u32(fr.child_n)) or_return
 			if fr.base_c == tape.NO_NODE {
 				if fr.is_obj {
 					destroy_effective_members(fr.members, fr.owned_keys, allocator)
@@ -226,7 +193,7 @@ materialize_subtree :: proc(
 					if fr.is_obj {
 						kt := decode_node_text_tmp(ov.base, kn, allocator) or_return
 						ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_text_key(ov.base.nodes[kn])) else u16(0)
-						aerr := mat_append_node(&cx, kt.text, .String, .Key, ksp)
+						aerr := docbuf.append_text_node(&cx.buf, kt.text, .String, .Key, ksp)
 						free_tmp_text(kt, allocator)
 						if aerr != nil {
 							return {}, aerr
@@ -240,7 +207,7 @@ materialize_subtree :: proc(
 			m := fr.members[fr.idx]
 			fr.idx += 1
 			ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && m.key == tape.TEXT_KEY) else u16(0)
-			mat_append_node(&cx, m.key, .String, .Key, ksp) or_return
+			docbuf.append_text_node(&cx.buf, m.key, .String, .Key, ksp) or_return
 			mat_emit_one(&cx, m.handle, m.base_val, .Value, .None, false) or_return
 		} else {
 			fr.child_n += 1
@@ -258,28 +225,6 @@ materialize_subtree :: proc(
 			opts.tracked_node^ = 2 if wrapped else 0
 		}
 	}
-	if len(cx.counts) > 1 {
-		slice.sort_by(cx.counts[:], proc(a, b: tape.Child_Count) -> bool {
-			return a.node < b.node
-		})
-	}
-
-	// Transfer ownership of non-empty dynamic buffers directly (`tape.destroy_document` frees each backing
-	// pointer via `free(p, allocator)`) and delete empty buffers so `nil` is stored.
-	take_buf :: proc(arr: ^[dynamic]$T) -> []T {
-		if len(arr^) == 0 {
-			delete(arr^)
-			arr^ = {}
-			return nil
-		}
-		out := arr[:]
-		arr^ = {}
-		return out
-	}
-	out_src := take_buf(&cx.src)
-	out_nodes := take_buf(&cx.nodes)
-	out_facts := take_buf(&cx.facts)
-	out_counts := take_buf(&cx.counts)
 
 	// Marking `.Tolerated` when `target_format != nil` prevents format writers (notably `xml.write`)
 	// from treating materialized decoded UTF-8 text as raw source bytes eligible for verbatim copying.
@@ -287,84 +232,17 @@ materialize_subtree :: proc(
 	if opts.target_format != nil {
 		flags += {.Tolerated}
 	}
-	ext: ^tape.Doc_Ext
-	if len(cx.wide_tags) > 0 {
-		aerr: runtime.Allocator_Error
-		if ext, aerr = tape.ext_make({tag_numbers = cx.wide_tags[:]}, allocator); aerr != nil {
-			delete(out_src, allocator)
-			delete(out_nodes, allocator)
-			delete(out_facts, allocator)
-			delete(out_counts, allocator)
-			return {}, aerr
-		}
-	}
-	return tape.Document{
-		src        = out_src,
-		nodes      = out_nodes,
-		facts      = out_facts,
-		counts     = out_counts,
-		format     = opts.target_format if opts.target_format != nil else &MATERIALIZED_FORMAT,
-		ext        = ext,
-		root_close = u64(len(out_src)),
-		present    = cx.present,
-		flags      = flags,
-		allocator  = allocator,
-	}, nil
-}
-
-@(private = "file")
-mat_append_node :: proc(cx: ^Mat_Cx, s: string, kind: tape.Kind, role: tape.Role, spelling: u16 = 0) -> runtime.Allocator_Error {
-	lo := u64(len(cx.src))
-	append(&cx.src, s) or_return
-	append(&cx.nodes, tape.Node{lo = lo, n = u32(len(s)), kind = kind, role = role, spelling = spelling}) or_return
-	return nil
-}
-
-@(private = "file")
-mat_append_fact :: proc(cx: ^Mat_Cx, out_node: tape.Node_Index, kind: tape.Fact_Kind, raw: []u8, spelling: u16 = 0) -> runtime.Allocator_Error {
-	lo := u64(len(cx.src))
-	append(&cx.src, ..raw) or_return
-	append(&cx.facts, tape.Fact{node = out_node, lo = lo, n = u32(len(raw)), kind = kind, spelling = spelling}) or_return
-	cx.present += {kind}
-	return nil
-}
-
-// Appends style `s`, which a materialized document keeps as a `.Style` fact.
-@(private = "file")
-mat_append_style :: proc(cx: ^Mat_Cx, out_node: tape.Node_Index, s: tape.Style) -> runtime.Allocator_Error {
-	append(&cx.facts, tape.Fact{node = out_node, lo = u64(len(cx.src)), kind = .Style, value_at = u32(s)}) or_return
-	cx.present += {.Style}
-	return nil
-}
-
-// Appends tag number `num`, with no span.
-@(private = "file")
-mat_append_tag_number :: proc(cx: ^Mat_Cx, out_node: tape.Node_Index, num: spell.Number) -> runtime.Allocator_Error {
-	at, marks := tape.tag_number_marks(num)
-	if .Wide in marks {
-		at = u32(len(cx.wide_tags))
-		append(&cx.wide_tags, num) or_return
-	}
-	append(&cx.facts, tape.Fact{node = out_node, lo = u64(len(cx.src)), kind = .Tag_Number, value_at = at, marks = marks}) or_return
-	cx.present += {.Tag_Number}
-	return nil
+	doc = docbuf.finish(&cx.buf, opts.target_format if opts.target_format != nil else &MATERIALIZED_FORMAT, flags) or_return
+	return doc, nil
 }
 
 // Appends attribute `name="value"` with its value as decoded text, which a materialized document reads as its bytes.
 @(private = "file")
 mat_append_attr :: proc(cx: ^Mat_Cx, out_node: tape.Node_Index, name: string, val: []u8) -> Error {
-	if u64(len(name)) > u64(tape.ATTRIBUTE_NAME_MAX) {
+	ok := docbuf.append_attribute(&cx.buf, out_node, name, val) or_return
+	if !ok {
 		return refuse(.Bad_Name, "attribute name too long")
 	}
-	lo := u64(len(cx.src))
-	append(&cx.src, name) or_return
-	append(&cx.src, `="`) or_return
-	append(&cx.src, ..val) or_return
-	append(&cx.src, '"') or_return
-	hi := u64(len(cx.src))
-	f, _ := tape.attribute_fact(out_node, lo, u32(len(name)), hi)
-	append(&cx.facts, f) or_return
-	cx.present += {.Attribute}
 	return nil
 }
 
@@ -416,19 +294,16 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 				continue
 			}
 			if bf.kind == .Tag && !replaced_val && !(is_root_val && .Skip_Root_Tags in opts.flags) {
-				mat_append_fact(cx, out_node, .Tag, tape.span_bytes(base, bf.lo, bf.n)) or_return
+				docbuf.append_fact(&cx.buf, out_node, .Tag, tape.span_bytes(base, bf.lo, bf.n)) or_return
 				emitted_tag = true
 			} else if bf.kind == .Tag_Number && !replaced_val && !(is_root_val && .Skip_Root_Tags in opts.flags) {
 				if num, ok := tape.fact_number(base, bf); ok {
-					mat_append_tag_number(cx, out_node, num) or_return
+					docbuf.append_tag_number(&cx.buf, out_node, num) or_return
 				}
 			} else if bf.kind == .Attribute && .Attributes in opts.flags && !(is_root_val && .Skip_Root_Attributes in opts.flags) {
 				if .Decodes not_in bf.marks && .Name_Decodes not_in bf.marks {
 					// A name and value read as their bytes keep their fact's span as written.
-					lo := u64(len(cx.src))
-					append(&cx.src, ..tape.span_bytes(base, bf.lo, bf.n)) or_return
-					append(&cx.facts, tape.Fact{node = out_node, lo = lo, n = bf.n, spelling = bf.spelling, kind = .Attribute}) or_return
-					cx.present += {.Attribute}
+					docbuf.append_fact(&cx.buf, out_node, .Attribute, tape.span_bytes(base, bf.lo, bf.n), bf.spelling) or_return
 					continue
 				}
 				kt, vt := tape.attribute(base, bf)
@@ -444,19 +319,19 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 				raw := tape.span_bytes(base, bf.lo, bf.n)
 				lead := min(int(tape.fact_lead(bf.spelling)), len(raw))
 				tail := min(int(tape.fact_tail(bf.spelling)), len(raw) - lead)
-				mat_append_fact(cx, out_node, bf.kind, raw[lead : len(raw) - tail]) or_return
+				docbuf.append_fact(&cx.buf, out_node, bf.kind, raw[lead : len(raw) - tail]) or_return
 			}
 		}
 
 		if !replaced_val {
 			if !has_style_override && extra_style == .None {
 				if st := tape.style(base, bn); st != .None {
-					mat_append_style(cx, out_node, st) or_return
+					docbuf.append_style(&cx.buf, out_node, st) or_return
 				}
 			}
 			if !emitted_tag && !has_tag_override && !(is_root_val && .Skip_Root_Tags in opts.flags) {
 				if date := tape.date_kind(base, bn); date != .None {
-					mat_append_fact(cx, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
+					docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
 				}
 			}
 		}
@@ -473,11 +348,11 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 					continue
 				}
 				if len(fo.values) > 0 {
-					mat_append_fact(cx, out_node, .Tag, transmute([]u8)fo.values[0]) or_return
+					docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)fo.values[0]) or_return
 				}
 			case .Tag_Number:
 				if !(is_root_val && .Skip_Root_Tags in opts.flags) {
-					mat_append_tag_number(cx, out_node, {bits = u64(fo.number), kind = .Int}) or_return
+					docbuf.append_tag_number(&cx.buf, out_node, {bits = u64(fo.number), kind = .Int}) or_return
 				}
 			case .Attribute:
 				if .Attributes in opts.flags && !(is_root_val && .Skip_Root_Attributes in opts.flags) && len(fo.values) > 0 {
@@ -507,17 +382,17 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 				}
 			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive:
 				if len(fo.values) > 0 {
-					mat_append_fact(cx, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
+					docbuf.append_fact(&cx.buf, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
 				}
 			case .Style:
 				if fo.style != .None && extra_style == .None {
-					mat_append_style(cx, out_node, fo.style) or_return
+					docbuf.append_style(&cx.buf, out_node, fo.style) or_return
 				}
 			}
 		}
 	}
 	if extra_style != .None {
-		mat_append_style(cx, out_node, extra_style) or_return
+		docbuf.append_style(&cx.buf, out_node, extra_style) or_return
 	}
 	return nil
 }
@@ -587,20 +462,20 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 				append(&cx.nodes, tape.Node{kind = .True, role = role}) or_return
 			case .Int:
 				ln := spell.put_i64(&nbuf[0], n.val.i)
-				mat_append_node(cx, string(nbuf[:ln]), .Number, role) or_return
+				docbuf.append_text_node(&cx.buf, string(nbuf[:ln]), .Number, role) or_return
 			case .Uint:
 				ln := spell.put_u64(&nbuf[0], n.val.u)
-				mat_append_node(cx, string(nbuf[:ln]), .Number, role) or_return
+				docbuf.append_text_node(&cx.buf, string(nbuf[:ln]), .Number, role) or_return
 			case .Float:
-				mat_append_node(cx, format_mat_float(n.val.f, &nbuf), .Number, role) or_return
+				docbuf.append_text_node(&cx.buf, format_mat_float(n.val.f, &nbuf), .Number, role) or_return
 			case .Number_Text:
-				mat_append_node(cx, n.val.text, .Number, role) or_return
+				docbuf.append_text_node(&cx.buf, n.val.text, .Number, role) or_return
 			case .String:
-				mat_append_node(cx, n.val.text, .String, role) or_return
+				docbuf.append_text_node(&cx.buf, n.val.text, .String, role) or_return
 			case .Raw:
-				mat_append_node(cx, n.val.text, .Plain, role) or_return
+				docbuf.append_text_node(&cx.buf, n.val.text, .Plain, role) or_return
 			case .Bytes:
-				mat_append_node(cx, string(n.val.raw), .Bytes, role) or_return
+				docbuf.append_text_node(&cx.buf, string(n.val.raw), .Bytes, role) or_return
 			case .Base_Ref:
 			case .Array, .Object:
 				return mat_push_overlay_container(cx, eff_h, n.val.kind == .Object, out_idx, role)
@@ -635,16 +510,16 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 			case .Float:
 				s = format_mat_float(transmute(f64)num.bits, &nbuf)
 			}
-			mat_append_node(cx, s, .Number, role) or_return
+			docbuf.append_text_node(&cx.buf, s, .Number, role) or_return
 		} else {
 			tk := decode_node_text_tmp(base, eff_bn, cx.allocator) or_return
 			defer free_tmp_text(tk, cx.allocator)
-			mat_append_node(cx, tk.text, .Number, role) or_return
+			docbuf.append_text_node(&cx.buf, tk.text, .Number, role) or_return
 		}
 	case .String, .Plain, .Bytes:
 		tk := decode_node_text_tmp(base, eff_bn, cx.allocator) or_return
 		defer free_tmp_text(tk, cx.allocator)
-		mat_append_node(cx, tk.text, .Bytes if bt.kind == .Bytes else .String, role) or_return
+		docbuf.append_text_node(&cx.buf, tk.text, .Bytes if bt.kind == .Bytes else .String, role) or_return
 	case .Array, .Object:
 		append(&cx.nodes, tape.Node{kind = bt.kind, role = role}) or_return
 		if bt.kind == .Object && base.ext != nil {
@@ -678,19 +553,6 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 			base_cur = eff_bn + 1,
 			base_end = eff_bn + tape.Node_Index(bt.n),
 		}) or_return
-	}
-	return nil
-}
-
-@(private = "file")
-finalize_mat_frame :: proc(nodes: ^[dynamic]tape.Node, counts: ^[dynamic]tape.Child_Count, fr: ^Mat_Frame) -> runtime.Allocator_Error {
-	idx := fr.node_idx
-	nodes[idx].n = u32(len(nodes) - idx)
-	if fr.child_n < int(tape.MAX_CHILDREN) {
-		nodes[idx].spelling = u16(fr.child_n)
-	} else {
-		nodes[idx].spelling = tape.MAX_CHILDREN
-		append(counts, tape.Child_Count{node = tape.Node_Index(idx), count = u32(fr.child_n)}) or_return
 	}
 	return nil
 }

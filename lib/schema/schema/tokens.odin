@@ -5,6 +5,7 @@ package schema
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -194,6 +195,17 @@ value_tokens :: proc(v: rules.Value, sink: ^$S, $take: proc(sink: ^S, kind: writ
 			terr := take(sink, .String, txt)
 			if owned { delete(txt, scratch) }
 			if terr != nil { return terr }
+		case .Bytes:
+			raw, owned, bok := rules.value_bytes(fr.val, buf[:], scratch)
+			if !bok { return write.Refused{} }
+			defer if owned { delete(raw, scratch) }
+			room, rok := spell.base64_room(len(raw))
+			if !rok { return write.Refused{} }
+			enc_buf, eerr := make([]u8, room, scratch)
+			if eerr != nil { return eerr }
+			defer delete(enc_buf, scratch)
+			enc := string(spell.base64_encode(enc_buf, raw))
+			take(sink, .String, enc) or_return
 		case .Array:
 			take(sink, .Array, "") or_return
 			append(stack, Frame{kind = .Close}) or_return

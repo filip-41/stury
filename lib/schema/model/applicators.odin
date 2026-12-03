@@ -6,7 +6,6 @@ import "base:runtime"
 import "core:math"
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -19,16 +18,16 @@ Schema_Of :: struct { type: typeid, fragment: rules.Description }
 @(private)
 init_desc :: proc(d: ^rules.Description, alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	d.allocator, d.nodes.allocator, d.arrays.allocator, d.objects.allocator = alloc, alloc, alloc, alloc
-	d.texts.allocator, d.anchors.allocator, d.bases.allocator = alloc, alloc, alloc
+	d.texts.allocator, d.anchors.allocator, d.roots.allocator, d.bases.allocator, d.owned_values.allocator = alloc, alloc, alloc, alloc, alloc
 	d.names = make(map[rules.Node_Index]string, 4, alloc) or_return
 	return nil
 }
 
 register_schema :: proc(reg: ^Registry, T: typeid, fragment: ^rules.Description) -> runtime.Allocator_Error {
 	if fragment == nil { return .Invalid_Argument }
+	arena := reg_arena(reg)
 	x := Schema_Of{type = T}
-	init_desc(&x.fragment, reg_arena(reg)) or_return
-	x.fragment.root = graft(&x.fragment, fragment, true) or_return
+	x.fragment = rules.clone_description(fragment, arena, arena) or_return
 	_, err := append(&reg.schemas, x)
 	return err
 }
@@ -53,132 +52,6 @@ register_fragment :: proc(reg: ^Registry, T: typeid, tokens: []Fragment_Token, f
 	defer jschema.destroy(c)
 	register_schema(reg, T, c.description) or_return
 	return nil
-}
-
-@(private)
-clone_rules_value :: proc(v: rules.Value, arena, scratch: runtime.Allocator) -> (res: rules.Value, err: runtime.Allocator_Error) {
-	Frame :: struct { src: rules.Value, dst: ^rules.Value }
-	stack := make([dynamic]Frame, 0, 16, scratch) or_return; defer delete(stack)
-	append(&stack, Frame{v, &res}) or_return
-	buf: [128]u8 = ---
-	for len(stack) > 0 {
-		f := pop(&stack)
-		switch x in f.src {
-		case rules.Null, bool, i64, u64, f64: f.dst^ = x
-		case nil:                             f.dst^ = rules.Null{}
-		case rules.Number_Text:               f.dst^ = rules.Number_Text{strings.clone(x.text, arena) or_return}
-		case string:                          f.dst^ = strings.clone(x, arena) or_return
-		case []rules.Value:
-			out := make([]rules.Value, len(x), arena) or_return; f.dst^ = out
-			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{x[i], &out[i]}) or_return }
-		case []rules.Member_Value:
-			out := make([]rules.Member_Value, len(x), arena) or_return; f.dst^ = out
-			for i := len(x) - 1; i >= 0; i -= 1 { out[i].key = strings.clone(x[i].key, arena) or_return; append(&stack, Frame{x[i].value, &out[i].value}) or_return }
-		case rules.Node_Ref:
-			if x.doc == nil || int(x.node) >= len(x.doc.nodes) { f.dst^ = rules.Null{}; continue }
-			switch rules.value_kind(x) {
-			case .Null:  f.dst^ = rules.Null{}
-			case .False: f.dst^ = false
-			case .True:  f.dst^ = true
-			case .String, .Number:
-				is_str := rules.value_kind(x) == .String
-				s: string; owned, ok: bool
-				if is_str { s, owned, ok = rules.value_string(x, buf[:], scratch) } else { s, owned, ok = rules.value_number_text(x, buf[:], scratch) }
-				defer if owned { delete(s, scratch) }
-				if !ok { if is_str { return nil, .Out_Of_Memory }; f.dst^ = rules.Null{}; continue }
-				c := strings.clone(s, arena) or_return
-				f.dst^ = rules.Value(c) if is_str else rules.Value(rules.Number_Text{c})
-			case .Array:
-				elems, aok := extract_array(x, scratch)
-				if !aok { return nil, .Out_Of_Memory }
-				out := make([]rules.Value, len(elems), arena) or_return; f.dst^ = out
-				for i := len(elems) - 1; i >= 0; i -= 1 { append(&stack, Frame{elems[i], &out[i]}) or_return }
-			case .Object:
-				r := tape.Reader{doc = x.doc}
-				ch, p, cerr := tape.children(r, x.node, scratch)
-				if cerr != nil { return nil, cerr }
-				defer tape.destroy_children(&ch)
-				if p != .Found { f.dst^ = rules.Null{}; continue }
-				list := make([dynamic]rules.Member_Value, arena)
-				for {
-					kn, vn, np := tape.next_child(r, &ch, .Last)
-					if np != .Found { break }
-					kc, kok := clone_token_text(x.doc, x.doc.nodes[kn] if kn != tape.NO_NODE else tape.cell_key(r, ch), arena)
-					if !kok { return nil, .Out_Of_Memory }
-					append(&list, rules.Member_Value{kc, rules.Node_Ref{x.doc, vn}}) or_return
-				}
-				out := list[:]; f.dst^ = out
-				for i := len(out) - 1; i >= 0; i -= 1 { append(&stack, Frame{out[i].value, &out[i].value}) or_return }
-			}
-		}
-	}
-	return res, nil
-}
-
-@(private)
-graft :: proc(into, from: ^rules.Description, own: bool) -> (root: rules.Node_Index, err: runtime.Allocator_Error) {
-	a := into.allocator
-	nb, ab, ob := rules.Node_Index(len(into.nodes)), i32(len(into.arrays)), i32(len(into.objects))
-	at :: proc(i, by: rules.Node_Index) -> rules.Node_Index { return i if i == rules.NONE else i + by }
-	mat :: proc(i: Maybe(rules.Node_Index), by: rules.Node_Index) -> Maybe(rules.Node_Index) { x, has := i.?; return x + by if has else nil }
-	lat :: proc(xs: []rules.Node_Index, by: rules.Node_Index, a: runtime.Allocator) -> (out: []rules.Node_Index, err: runtime.Allocator_Error) {
-		if len(xs) == 0 { return nil, nil }
-		out = make([]rules.Node_Index, len(xs), a) or_return
-		for x, i in xs { out[i] = at(x, by) }
-		return out, nil
-	}
-	tcopy :: proc(s: string, own: bool, a: runtime.Allocator) -> (string, runtime.Allocator_Error) { return strings.clone(s, a) if own && len(s) > 0 else s, nil }
-	rcopy :: proc(r: rules.Rules, own: bool, a: runtime.Allocator) -> (rules.Rules, runtime.Allocator_Error) { if own { return clone_rules(r, a) }; return r, nil }
-	vcopy :: proc(xs: []rules.Value, own: bool, a: runtime.Allocator) -> (out: []rules.Value, err: runtime.Allocator_Error) {
-		if len(xs) == 0 { return nil, nil }
-		out = make([]rules.Value, len(xs), a) or_return
-		for x, i in xs { out[i] = clone_rules_value(x, a, a) or_return if own else x }
-		return out, nil
-	}
-
-	for n in from.nodes {
-		x := n
-		x.array, x.object = n.array + ab if n.array >= 0 else -1, n.object + ob if n.object >= 0 else -1
-		x.any_of, x.all_of, x.one_of = lat(n.any_of, nb, a) or_return, lat(n.all_of, nb, a) or_return, lat(n.one_of, nb, a) or_return
-		x.enum_of, x.examples = vcopy(n.enum_of, own, a) or_return, vcopy(n.examples, own, a) or_return
-		x.not, x.ref, x.dynamic_ref, x.resource = mat(n.not, nb), mat(n.ref, nb), mat(n.dynamic_ref, nb), at(n.resource, nb)
-		x.cond = {mat(n.cond.test, nb), mat(n.cond.then, nb), mat(n.cond.other, nb)}
-		x.unevaluated_items, x.unevaluated_properties = mat(n.unevaluated_items, nb), mat(n.unevaluated_properties, nb)
-		x.rules = rcopy(n.rules, own, a) or_return
-		x.description, x.title = tcopy(n.description, own, a) or_return, tcopy(n.title, own, a) or_return
-		x.content_encoding, x.content_media_type = tcopy(n.content_encoding, own, a) or_return, tcopy(n.content_media_type, own, a) or_return
-		if c, has := n.const_of.?; has && own { x.const_of = clone_rules_value(c, a, a) or_return }
-		if d, has := n.default_of.?; has && own { x.default_of = clone_rules_value(d, a, a) or_return }
-		append(&into.nodes, x) or_return
-	}
-	for arr in from.arrays {
-		x := arr; x.prefix, x.items, x.contains = lat(arr.prefix, nb, a) or_return, at(arr.items, nb), mat(arr.contains, nb)
-		append(&into.arrays, x) or_return
-	}
-	for o in from.objects {
-		x := o; x.additional, x.keys, x.members, x.patterns, x.dependents = at(o.additional, nb), at(o.keys, nb), nil, nil, nil
-		if len(o.members) > 0 {
-			x.members = make([]rules.Member, len(o.members), a) or_return
-			for m, i in o.members { x.members[i] = m; x.members[i].name = tcopy(m.name, own, a) or_return; x.members[i].node = at(m.node, nb); x.members[i].rules = rcopy(m.rules, own, a) or_return }
-		}
-		if len(o.patterns) > 0 {
-			x.patterns = make([]rules.Pattern, len(o.patterns), a) or_return
-			for p, i in o.patterns { x.patterns[i] = {tcopy(p.expression, own, a) or_return, at(p.node, nb)} }
-		}
-		if len(o.dependents) > 0 {
-			x.dependents = make([]rules.Dependent, len(o.dependents), a) or_return
-			for dep, i in o.dependents {
-				reqs: []string
-				if len(dep.required) > 0 { reqs = make([]string, len(dep.required), a) or_return; for req, k in dep.required { reqs[k] = tcopy(req, own, a) or_return } }
-				x.dependents[i] = {tcopy(dep.name, own, a) or_return, reqs, mat(dep.node, nb)}
-			}
-		}
-		append(&into.objects, x) or_return
-	}
-	for anc in from.anchors { append(&into.anchors, rules.Anchor{tcopy(anc.name, own, a) or_return, at(anc.resource, nb), at(anc.node, nb)}) or_return }
-	if into.names == nil { into.names = make(map[rules.Node_Index]string, 4, a) or_return }
-	for k, v in from.names { map_insert(&into.names, at(k, nb), tcopy(v, own, a) or_return) or_return }
-	return at(from.root, nb), nil
 }
 
 @(private)
@@ -208,8 +81,7 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 		j.schemas = make([]Schema_Of, len(reg.schemas), allocator) or_return
 		for &x, i in reg.schemas {
 			j.schemas[i].type = x.type
-			init_desc(&j.schemas[i].fragment, kept_alloc) or_return
-			j.schemas[i].fragment.root = graft(&j.schemas[i].fragment, &x.fragment, true) or_return
+			j.schemas[i].fragment = rules.clone_description(&x.fragment, kept_alloc, scratch) or_return
 		}
 	}
 	for k in keys {
@@ -280,14 +152,15 @@ build_judged_description :: proc(j: ^Applied, plan: ^Type_Plan, k: Judged_Key, d
 		for &tn in plan.nodes {
 			if tn.type == k.type && tn.kind == .Union {
 				u := &plan.unions[tn.union_idx]
-				sub := Reading{plan = plan, d = d, direction = .Load, allocator = d.allocator, scratch = scratch, nodes = make(map[Desc_Use]rules.Node_Index, 16, scratch) or_return, shapes = make(map[i32]i32, 16, scratch) or_return}
+				sub: Reading
+				reading_init(&sub, plan, d, .Load, nil, d.allocator, scratch)
 				root.one_of = desc_arms_of(&sub, u, !u.no_nil)
 				if sub.failed { return runtime.Allocator_Error.Out_Of_Memory }
 				break
 			}
 		}
 	}
-	frags := fragments_of(j, d, k.type) or_return
+	frags := fragments_of(j, d, k.type, false, scratch) or_return
 	if len(frags) > 0 && (len(root.one_of) == 0 || len(d.nodes[frags[0]].one_of) == 0) {
 		first := d.nodes[frags[0]]
 		first.rules.unique ||= root.rules.unique
@@ -304,14 +177,25 @@ build_judged_description :: proc(j: ^Applied, plan: ^Type_Plan, k: Judged_Key, d
 }
 
 @(private)
-fragments_of :: proc(j: ^Applied, d: ^rules.Description, type: typeid) -> (roots: []rules.Node_Index, err: runtime.Allocator_Error) {
+fragments_of :: proc(j: ^Applied, d: ^rules.Description, type: typeid, own := false, scratch: runtime.Allocator = {}) -> (roots: []rules.Node_Index, err: runtime.Allocator_Error) {
 	if j == nil { return nil, nil }
 	count := 0
 	for x in j.schemas { if x.type == type { count += 1 } }
 	if count == 0 { return nil, nil }
 	roots = make([]rules.Node_Index, count, d.allocator) or_return
+	sc := scratch if scratch.procedure != nil else d.allocator
 	idx := 0
-	for &x in j.schemas { if x.type == type { roots[idx] = graft(d, &x.fragment, false) or_return; idx += 1 } }
+	for &x in j.schemas {
+		if x.type == type {
+			r, gerr := rules.graft(d, &x.fragment, own, sc)
+			if gerr != nil {
+				delete(roots, d.allocator)
+				return nil, gerr
+			}
+			roots[idx] = r
+			idx += 1
+		}
+	}
 	return roots, nil
 }
 
@@ -483,6 +367,10 @@ emit_rules_value_tokens_counted :: proc(
 			if !ok { return Model_Error{kind = .Non_Finite} }
 			emit(ctx, .Number, s) or_return
 		case string: emit(ctx, .String, x) or_return
+		case rules.Bytes:
+			b64 := encode_base64(([]u8)(x), scratch) or_return
+			defer delete(b64, scratch)
+			emit(ctx, .String, b64) or_return
 		case []rules.Value:
 			emit(ctx, .Array, "", u64(len(x))) or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i]}) or_return }

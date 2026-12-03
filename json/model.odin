@@ -242,12 +242,29 @@ dump_mode :: #force_no_inline proc(
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fj, err_out,
-		SLOP, true, SPLIT_FAST, false,
+		SLOP, .Encoded, SPLIT_FAST, false,
 		fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
 		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, dump_put_raw_number,
 		fast_put_string_inline, put_string_sync,
 		dump_open_container, close_container, put_sep, put_fast_key, put_member_key,
+		json_encode_fast_key,
 	)
+}
+
+// Encodes a printable ASCII JSON key as `"name":` into the model's lazy format-key slab.
+@(private = "file")
+json_encode_fast_key :: proc(dst: ^[dynamic]u8, name: string) -> (size: u8, err: runtime.Allocator_Error) {
+	if len(name) == 0 || len(name) + 3 > 255 { return 0, nil }
+	for c in transmute([]u8)name {
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' { return 0, nil }
+	}
+	off := len(dst)
+	non_zero_resize(dst, off + len(name) + 3) or_return
+	dst[off] = '"'
+	copy(dst[off + 1:], name)
+	dst[off + 1 + len(name)] = '"'
+	dst[off + 2 + len(name)] = ':'
+	return u8(len(name) + 3), nil
 }
 
 @(private = "file", cold)

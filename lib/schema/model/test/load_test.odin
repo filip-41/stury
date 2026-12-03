@@ -1530,3 +1530,82 @@ load_small_value_zero_heap_scratch_spill :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.port, 8080)
 	testing.expect_value(t, track.total_allocation_count, 0)
 }
+
+@(test)
+enumerated_array_and_endian_floats_parity :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	Axis :: enum u8 { X, Y, Z }
+	Sparse_Axis :: enum u8 { Low = 1, High = 5 }
+	Rec :: struct {
+		coords: [Axis]f64le,
+		labels: [Axis]string,
+		f32v:   f32le `model:"optional"`,
+		f64v:   f64le `model:"optional,>=0"`,
+	}
+
+	reg: model.Registry
+	defer model.destroy(&reg)
+	testing.expect_value(t, model.register(&reg, Rec, "f32v", f32le(1.5)), nil)
+	testing.expect_value(t, model.register(&reg, Rec, "f64v", f64le(2.25)), nil)
+	m, cerr := model.compile(&reg, Rec)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	// Load via both streaming and document paths, checking defaults, enumerated array strings, and endian floats.
+	v: Rec
+	defer model.free_value(&v, type_info_of(Rec), context.allocator)
+	lerr := both_load(t, &m, `{"coords":[1.25,-2.5,3.75],"labels":["x","y","z"]}`, &v)
+	testing.expect_value(t, lerr, nil)
+	testing.expect_value(t, v.coords[.X], f64le(1.25))
+	testing.expect_value(t, v.coords[.Y], f64le(-2.5))
+	testing.expect_value(t, v.coords[.Z], f64le(3.75))
+	testing.expect_value(t, v.labels[.X], "x")
+	testing.expect_value(t, v.labels[.Y], "y")
+	testing.expect_value(t, v.labels[.Z], "z")
+	testing.expect_value(t, v.f32v, f32le(1.5))
+	testing.expect_value(t, v.f64v, f64le(2.25))
+
+	// Validate, dump_document, and round-trip back.
+	testing.expect_value(t, model.validate(&m, &v), nil)
+	text, derr := dumped(&m, &v)
+	testing.expect_value(t, derr, nil)
+	v2: Rec
+	defer model.free_value(&v2, type_info_of(Rec), context.allocator)
+	testing.expect_value(t, both_load(t, &m, text, &v2), nil)
+	testing.expect_value(t, v2.coords, v.coords)
+	testing.expect_value(t, v2.labels, v.labels)
+	testing.expect_value(t, v2.f32v, v.f32v)
+	testing.expect_value(t, v2.f64v, v.f64v)
+
+	// Wrong length for enumerated array is refused on both paths.
+	v_short: Rec
+	defer model.free_value(&v_short, type_info_of(Rec), context.allocator)
+	serr := both_load(t, &m, `{"coords":[1,2],"labels":["a","b","c"]}`, &v_short)
+	sme, is_sme := serr.(model.Model_Error)
+	testing.expectf(t, is_sme && sme.kind == .Too_Few, "short enumerated array: %v", serr)
+	model.error_destroy(serr)
+
+	// Negative f64le violates `>=0`.
+	v_neg: Rec
+	defer model.free_value(&v_neg, type_info_of(Rec), context.allocator)
+	nerr := both_load(t, &m, `{"coords":[1,2,3],"labels":["a","b","c"],"f64v":-1.0}`, &v_neg)
+	nme, is_nme := nerr.(model.Model_Error)
+	testing.expectf(t, is_nme && nme.kind == .Below_Minimum, "negative f64le: %v", nerr)
+	model.error_destroy(nerr)
+
+	// Sparse enumerated array and foreign-endian floats are refused at compile time as `.Unsupported`.
+	Sparse_Rec :: struct { s: #sparse [Sparse_Axis]i32 }
+	ms, mserr := model.compile(nil, Sparse_Rec)
+	defer model.destroy(&ms)
+	msme, is_msme := mserr.(model.Model_Error)
+	testing.expectf(t, is_msme && msme.kind == .Unsupported, "sparse enum array: %v", mserr)
+
+	Foreign_Float :: struct { f: f64be }
+	when ODIN_ENDIAN == .Little {
+		mf, mferr := model.compile(nil, Foreign_Float)
+		defer model.destroy(&mf)
+		mfme, is_mfme := mferr.(model.Model_Error)
+		testing.expectf(t, is_mfme && mfme.kind == .Unsupported, "foreign endian float: %v", mferr)
+	}
+}

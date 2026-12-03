@@ -1,7 +1,7 @@
 package build
 
 import "base:runtime"
-import "core:slice"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -387,9 +387,7 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 		}
 		b = h.stack[c - 1]
 	}
-	if len(counts) > 1 {
-		slice.sort_by(counts, proc(x, y: tape.Child_Count) -> bool { return x.node < y.node })
-	}
+	docbuf.sort_counts(counts)
 
 	facts: []tape.Fact
 	present: tape.Facts
@@ -424,10 +422,10 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 		allocator  = allocator,
 	}
 	if len(doc.facts) > 0 {
-		builder_place_facts(&doc, count)
+		docbuf.place_facts(&doc, count)
 	}
 	if .Tag_Number in doc.present {
-		if werr := builder_wide_tags(&doc); werr != nil {
+		if werr := docbuf.resolve_doc_wide_tags(&doc); werr != nil {
 			tape.destroy(&doc)
 			return {}, werr
 		}

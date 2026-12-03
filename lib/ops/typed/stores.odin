@@ -617,14 +617,14 @@ epoch_time :: proc "contextless" (n: spell.Number) -> (time.Time, Typed_Refusal)
 		if past {
 			return {}, .Out_Of_Range
 		}
-		return {nsec}, .None
+		return make_time_from_nsec(nsec), .None
 	case .Float:
 		// Written so NaN fails it, and judged on the product, which may round up to 2^63, the float of `max(i64)`.
 		nsec := transmute(f64)n.bits * 1e9
 		if !(abs(nsec) < f64(max(i64))) {
 			return {}, .Out_Of_Range
 		}
-		return {i64(nsec)}, .None
+		return make_time_from_nsec(i64(nsec)), .None
 	}
 	return {}, .Out_Of_Range
 }
@@ -647,5 +647,5 @@ text_time :: proc "contextless" (h: ^Reader, t: tape.Token) -> (time.Time, Typed
 	if !in_range {
 		return {}, .Out_Of_Range, false
 	}
-	return {nsec}, .None, false
+	return make_time_from_nsec(nsec), .None, false
 }

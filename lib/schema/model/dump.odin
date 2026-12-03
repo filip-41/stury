@@ -64,7 +64,7 @@ dump :: proc(m: ^Model($T), v: ^T, format_write: Format_Write_Proc, opts := Dump
 	if format_write == nil { return nil, Model_Error{kind = .Bad_Option, want = {text = "format_write"}} }
 	doc := dump_document(m, v, opts, sink, allocator) or_return; defer tape.destroy(&doc)
 	bytes, _, werr := format_write(&doc, wopts, allocator)
-	return bytes, werr if werr != nil else nil
+	return bytes, lift_write_error(werr) if werr != nil else nil
 }
 
 // Builds the whole document before the writer streams its bytes.
@@ -73,7 +73,7 @@ dump_stream :: proc(w: io.Writer, m: ^Model($T), v: ^T, format_write_to: Format_
 	if format_write_to == nil { return Model_Error{kind = .Bad_Option, want = {text = "format_write_to"}} }
 	doc := dump_document(m, v, opts, sink, allocator) or_return; defer tape.destroy(&doc)
 	_, werr := format_write_to(w, &doc, wopts, allocator)
-	return werr if werr != nil else nil
+	return lift_write_error(werr) if werr != nil else nil
 }
 
 @(private)

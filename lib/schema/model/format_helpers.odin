@@ -1,5 +1,4 @@
-// Shared format-adapter helpers for streaming model loads and direct-buffer model dumps across
-// `json`, `yaml`, `cbor`, and `msgpack`.
+// Shared format-adapter helpers for model loads and direct-buffer model dumps across all formats.
 package model
 
 import "base:intrinsics"
@@ -42,6 +41,24 @@ load_stream_one :: proc(
 		return load_via_build_raw(mv.plan, mv.judging, src, out, mv.ti, sink, opts, walk_opts, policy, allocator, build_fallback)
 	}
 	return stream_walk_load(mv, src, format, out, sink, opts, walk_opts, allocator, policy, H, walk, build_fallback)
+}
+
+// Loads `src` into `out` by building a `tape.Document` via `build_doc` inside a budgeted scratch scope.
+// Used by formats whose model representation relies on document-level features (DSV tables/cell coercion,
+// XML/HTML `.Group` / attributes / `#text` / entity decoding).
+@(require_results)
+load_via_build :: proc(
+	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
+	$build_doc: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
+) -> Error {
+	if mv.plan == nil || format == nil || out == nil || mv.ti == nil || len(mv.plan.nodes) == 0 {
+		return Model_Error{kind = .Bad_Option, want = {text = "target"}}
+	}
+	policy, ok := resolve_dups(opts.dups, format)
+	if !ok {
+		return Model_Error{kind = .Bad_Option, want = {text = "dups"}}
+	}
+	return load_via_build_raw(mv.plan, mv.judging, src, out, mv.ti, sink, opts, walk_opts, policy, allocator, build_doc)
 }
 
 // Unwraps `runtime.Allocator_Error` from `write.Error` into `model.Error` so OOM surfaces directly.

@@ -207,6 +207,48 @@ plan_destroy :: proc(plan: ^Plan) {
 	plan^ = {}
 }
 
+// One struct member described by a compiled `Plan`.
+Plan_Field :: struct {
+	name:     string,
+	offset:   uintptr,
+	type:     typeid,
+	required: bool,
+}
+
+// Cursor over a struct's compiled fields inside a `Plan`.
+Plan_Struct_Cursor :: struct {
+	plan:  ^Plan,
+	first: int,
+	count: int,
+}
+
+// Locates a compiled struct type inside `plan`.
+plan_find_struct :: proc "contextless" (plan: ^Plan, tid: typeid) -> (cursor: Plan_Struct_Cursor, ok: bool) {
+	if plan == nil || len(plan.records) == 0 {
+		return {}, false
+	}
+	base := uintptr(raw_data(plan.records))
+	for &r in plan.records {
+		if (r.kind == .Struct || r.kind == .Required) && plan.meta[r.meta].type == tid {
+			first := int((uintptr(r.first) - base) / size_of(Record))
+			return {plan = plan, first = first, count = int(plan.meta[r.meta].count)}, true
+		}
+	}
+	return {}, false
+}
+
+// Returns the `idx`-th field of a struct cursor returned by `plan_find_struct`.
+plan_struct_field :: #force_inline proc "contextless" (c: Plan_Struct_Cursor, idx: int) -> Plan_Field {
+	mr := &c.plan.records[c.first + idx]
+	mm := &c.plan.meta[mr.meta]
+	return {
+		name     = mm.name,
+		offset   = uintptr(mr.offset),
+		type     = mm.type,
+		required = .Must in mm.flags,
+	}
+}
+
 // The plan of `T` for the formats whose struct tags are read under `tag`, allocated with `allocator`. A type the read
 // cannot take is `Bad_Option` naming the member, or the type, that it cannot take, with nothing allocated.
 @(require_results)
@@ -341,17 +383,17 @@ fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 	case ^runtime.Type_Info_Integer:
 		kind = int_kind(base)
 	case ^runtime.Type_Info_Float:
-		if v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big) {
+		if is_platform_float(v) {
 			kind = .F32 if base.size == 4 else .F64 if base.size == 8 else .End
 		}
 	case ^runtime.Type_Info_Boolean:
 		kind = .Bool if base.size == 1 else .Bool_Wide
 	case ^runtime.Type_Info_String:
-		if !v.is_cstring && v.encoding == .UTF_8 {
+		if is_utf8_string(v) {
 			kind = .String
 		}
 	case ^runtime.Type_Info_Struct:
-		if v.soa_kind == .None && .raw_union not_in v.flags {
+		if is_plain_struct(v) {
 			fill_struct(b, at, ti, v)
 			return
 		}
@@ -429,7 +471,7 @@ holds_block :: proc(ti: ^runtime.Type_Info) -> bool {
 @(private = "file")
 int_kind :: proc(ti: ^runtime.Type_Info) -> Read_Kind {
 	base := runtime.type_info_base(ti)
-	if v, ok := base.variant.(^runtime.Type_Info_Integer); ok && (v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)) {
+	if v, ok := base.variant.(^runtime.Type_Info_Integer); ok && is_platform_int(v) {
 		switch base.size {
 		case 1: return .I8 if v.signed else .U8
 		case 2: return .I16 if v.signed else .U16
@@ -622,7 +664,7 @@ fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_
 	key := runtime.type_info_base(v.key)
 	#partial switch k in key.variant {
 	case ^runtime.Type_Info_String:
-		if !k.is_cstring && k.encoding == .UTF_8 {
+		if is_utf8_string(k) {
 			m.key_kind = .String
 		}
 	case ^runtime.Type_Info_Integer:
@@ -785,8 +827,8 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr, out: ^[dynamic]Member) {
 	for i in 0 ..< int(v.field_count) {
 		name, tag, type, offset := v.names[i], v.tags[i], v.types[i], base + v.offsets[i]
-		if v.usings[i] {
-			if inner, ok := runtime.type_info_base(type).variant.(^runtime.Type_Info_Struct); ok && inner.soa_kind == .None && .raw_union not_in inner.flags && type.id != time.Time {
+		if struct_field_is_using(v, i) {
+			if inner, ok := runtime.type_info_base(type).variant.(^runtime.Type_Info_Struct); ok && is_plain_struct(inner) && type.id != time.Time {
 				if is_skip_tag(b.tag, tag) {
 					continue
 				}

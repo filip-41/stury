@@ -150,7 +150,7 @@ check_document :: proc(c: ^Compiled, doc: ^tape.Document, sink: ^check.Sink = ni
 	return check.check_document(doc, &c.plan, c.opts, sink, allocator)
 }
 
-// A copy of `d` whose nodes and object members assert the formats their draft knows, when `on`. The plan clones what
+// A copy of `d` whose nodes assert the formats their draft knows, when `on`. The plan clones what
 // it keeps, so the copy is destroyed after `check.compile`. When a copy fails the result has no nodes, which the
 // compile refuses, rather than a plan that skips the assertions.
 @(private)
@@ -161,26 +161,11 @@ asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator)
 	out.nodes, err = slice.clone_to_dynamic(d.nodes[:], allocator)
 	if err != nil { out.nodes = nil; return out }
 	for &n in out.nodes { n.rules.assert_format ||= !n.rules.format_foreign }
-	out.objects, err = slice.clone_to_dynamic(d.objects[:], allocator)
-	if err != nil { delete(out.nodes); out.nodes, out.objects = nil, nil; return out }
-	for &o in out.objects { o.members = nil }
-	for &o, i in out.objects {
-		if len(d.objects[i].members) == 0 { continue }
-		o.members, err = slice.clone(d.objects[i].members, allocator)
-		if err != nil {
-			asserting_destroy(&out, true, allocator)
-			out.nodes, out.objects = nil, nil
-			return out
-		}
-		for &m in o.members { m.rules.assert_format ||= !m.rules.format_foreign }
-	}
 	return out
 }
 
 @(private)
-asserting_destroy :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator) {
+asserting_destroy :: proc(d: ^rules.Description, on: bool, _: runtime.Allocator) {
 	if !on { return }
 	delete(d.nodes)
-	for o in d.objects { if len(o.members) > 0 { delete(o.members, allocator) } }
-	delete(d.objects)
 }

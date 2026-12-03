@@ -3,6 +3,7 @@ package xml
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -30,7 +31,7 @@ commit :: proc(
 	err: Edit_Error,
 ) {
 	resolved := resolve_edit_spec(spec, opts) or_return
-	mspec := edit.Markup_Spec {
+	mspec := markup.Compose_Spec {
 		target         = as(resolved),
 		self_closing   = true,
 		element        = xml_element_of,
@@ -42,7 +43,7 @@ commit :: proc(
 		validate       = xml_edit_validate,
 		data           = nil,
 	}
-	return edit.commit_markup(ov, &mspec, opts, allocator)
+	return markup.commit(ov, &mspec, opts, allocator)
 }
 
 commit_document :: proc(
@@ -160,7 +161,7 @@ xml_is_name_bytes :: proc "contextless" (name: []u8) -> bool {
 
 // Locates element tag offsets `(lo, name, open, close, hi, empty, end_tag)` for XML node `v`.
 @(private = "file")
-xml_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: edit.Markup_Element) {
+xml_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: markup.Element) {
 	v := v
 	if v == tape.ROOT {
 		if len(doc.nodes) > 2 {

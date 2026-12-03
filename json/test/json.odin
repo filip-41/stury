@@ -34,7 +34,7 @@ escaped_keys_carry_no_credit_in_documents :: proc(t: ^testing.T) {
 		for node in kept.nodes {
 			if node.role == .Key {
 				keys += 1
-				testing.expect_value(t, tape.without_credit(node.spelling), node.spelling)
+				testing.expect_value(t, node.spelling &~ tape.SPELLING_SHARED, u16(0))
 			}
 		}
 		testing.expect(t, keys > 0, "no keys")
@@ -49,6 +49,31 @@ escaped_keys_carry_no_credit_in_documents :: proc(t: ^testing.T) {
 		got := string(doc.src[a.lo:a.hi]) if a.outcome == .Found else ""
 		testing.expectf(t, got == c.value, "find %q gave %q, want %q", c.name, got, c.value)
 	}
+	// An exact-credit escaped key followed by an uncredited escaped key (longer than PROBE_MAX or near EOF) must not
+	// leak stale `h.credit` into the second key during either `find` or `scan`.
+	long_src := `{"a\n":1,"long_escaped_key_0123456789_0123456789\n":2,"x\n":3}`
+	long_key := "long_escaped_key_0123456789_0123456789\n"
+	for c in ([]Case{{long_key, "2"}, {"x\n", "3"}, {"a\n", "1"}}) {
+		a, ferr := json.find(transmute([]u8)long_src, {tape.Name(c.name)})
+		testing.expect_value(t, ferr, nil)
+		got := long_src[a.lo:a.hi] if a.outcome == .Found else ""
+		testing.expectf(t, got == c.value, "find after credited key %q gave %q, want %q", c.name, got, c.value)
+	}
+	dl, dlerr := tape.demand_of([][]tape.Step{{tape.Name(long_key)}, {tape.Name("x\n")}})
+	defer tape.destroy(&dl)
+	testing.expect_value(t, dlerr, nil)
+	sdoc, sdoc_err := json.scan(transmute([]u8)long_src, &dl)
+	defer tape.destroy(&sdoc)
+	testing.expect_value(t, sdoc_err, nil)
+	for node in sdoc.nodes {
+		if node.role == .Key {
+			testing.expect_value(t, node.spelling &~ tape.SPELLING_SHARED, u16(0))
+		}
+	}
+	n0, p0, ok0 := tape.answer({&sdoc, nil}, 0, 0)
+	n1, p1, ok1 := tape.answer({&sdoc, nil}, 1, 0)
+	testing.expect(t, ok0 && p0 == .Found && string(sdoc.src[sdoc.nodes[n0].lo:][:sdoc.nodes[n0].n]) == "2")
+	testing.expect(t, ok1 && p1 == .Found && string(sdoc.src[sdoc.nodes[n1].lo:][:sdoc.nodes[n1].n]) == "3")
 }
 
 // The suite's `y_` texts build and its `n_` texts are refused. `i_` texts may go either way.

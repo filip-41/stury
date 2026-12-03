@@ -1,9 +1,9 @@
 package cbor
 
 import "base:intrinsics"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Walk hook protocol: container skip, keep, keep-stubs, rest, rewalk, and stack deepening.
 
@@ -48,7 +48,7 @@ pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), st
 judge_item :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d, d0, top0: u64) -> hook.Walk_Result {
 	NW :: Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS)
 	go :: #force_inline proc "contextless" (w: ^NW, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, hook.no_hook) }
-	return build.binary_judge_item(w, (^NW)(w), lo, d, d0, top0, go)
+	return binary.judge_item(w, (^NW)(w), lo, d, d0, top0, go)
 }
 
 @(private)
@@ -68,7 +68,7 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	IW :: Walk(S, Inner, LAX, IC | C & WINDOWS)
 	on :: #force_inline proc "contextless" (h: ^Inner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) { return keep(h, s, t) }
 	go :: #force_inline proc "contextless" (w: ^IW, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
-	return build.binary_keep_through(w, (^IW)(w), Inner, LAX, C, IC, of, go, start, d, hs, d0, top0, again)
+	return binary.keep_through(w, (^IW)(w), Inner, LAX, C, IC, of, go, start, d, hs, d0, top0, again)
 }
 
 @(private)
@@ -83,7 +83,7 @@ walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64
 	_ = src
 	#assert(.Rooms not_in C)
 	go :: #force_inline proc "contextless" (w: ^Walk(S, H, LAX, C), i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
-	return build.binary_walk_again(w, Level(S), REWALK_LEVELS, MAX_LEVELS, lo, regs, go)
+	return binary.walk_again(w, Level(S), REWALK_LEVELS, MAX_LEVELS, lo, regs, go)
 }
 
 @(private)

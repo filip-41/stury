@@ -252,9 +252,9 @@ Matcher :: struct {
 	// Under `Regex.linear`, the sets hold the places from `lo` on, `width` places a row. `first_start` and `last_start`
 	// are the first and last start a match can have.
 	lo, width, first_start, last_start: int,
-	skip_budget: Step_Budget, // under `limited`, tracks exact-prefix skip work across starts
-	skip_total:  u64,         // total steps spent in `skip_head` across all starts
-	limited:     bool,        // the caller gave `steps`
+	skip_total:  u64,  // total steps spent in `skip_head` across all starts
+	skip_sub:    int,  // byte-work remainder in [0, SKIP_BYTES_PER_STEP)
+	limited:     bool, // the caller gave `steps`
 }
 
 // Finds the first match of `re` in `s` at or after byte `start`. `caps` receives the groups' byte bounds, 2 per group
@@ -413,7 +413,7 @@ search_in :: proc(
 		width       = width,
 		first_start = first_start,
 		last_start  = last_start,
-		skip_budget = {sub = prior.sub},
+		skip_sub    = prior.sub,
 		limited     = limited,
 		allowed     = left,
 		retry_cap   = min(left, MAX_RETRIES) if (limited && !re.ecma) else (left if limited else MAX_RETRIES),
@@ -605,10 +605,38 @@ shrink :: proc(a: ^[dynamic]$T) {
 @(private)
 skip_head :: #force_inline proc(h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
 	if h.kind == .Exact {
-		k := skip_exact_budget(s[at:], h.exact, budget)
+		k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
 		return at + k if k >= 0 else -1
 	}
 	return next_head_byte(h, s, at) if h.kind == .Map else at
+}
+
+@(private = "file", cold)
+try_skip_limited :: #force_no_inline proc(m: ^Matcher, re: ^Regex, s: string, at: int, is_set: bool) -> (next: int, stop: bool) {
+	rem := m.allowed - int(m.earlier) - m.retries
+	if rem <= 0 {
+		m.err = STEPS_OUT
+		return -1, true
+	}
+	sb := Step_Budget{limit = rem, sub = m.skip_sub}
+	next = skip_head(re.head, s, at, &sb)
+	m.skip_sub = sb.sub
+	delta := sb.spent
+	m.skip_total += u64(delta)
+	if sb.exceeded {
+		m.err = STEPS_OUT
+		return -1, true
+	}
+	if delta > 0 {
+		m.allowed = max(m.allowed - delta, 0)
+		if is_set {
+			m.budget = max(m.budget - delta, 0)
+		} else {
+			rem_after := max(m.allowed - int(m.earlier), 0)
+			m.retry_cap = min(m.retry_cap, rem_after)
+		}
+	}
+	return next, next < 0
 }
 
 @(private = "file")
@@ -636,31 +664,11 @@ try_starts :: proc(m: ^Matcher, $EXT, $SET: bool) -> bool {
 		}
 		for at <= end {
 			if m.limited && re.head.kind == .Exact {
-				rem := m.allowed - int(m.earlier) - m.retries
-				if rem <= 0 {
-					m.err = STEPS_OUT
-					return false
-				}
-				m.skip_budget.limit = rem
-				m.skip_budget.spent = 0
-				m.skip_budget.exceeded = false
-				at = skip_head(re.head, s, at, &m.skip_budget)
-				delta := m.skip_budget.spent
-				m.skip_total += u64(delta)
-				if m.skip_budget.exceeded {
-					m.err = STEPS_OUT
-					return false
-				}
-				if delta > 0 {
-					m.allowed = max(m.allowed - delta, 0)
-					when SET {
-						m.budget = max(m.budget - delta, 0)
-					} else {
-						rem_after := max(m.allowed - int(m.earlier), 0)
-						m.retry_cap = min(m.retry_cap, rem_after)
+				stop: bool
+				if at, stop = try_skip_limited(m, re, s, at, SET); stop {
+					if m.err.kind != .None {
+						return false
 					}
-				}
-				if at < 0 {
 					break starts
 				}
 			} else if at = skip_head(re.head, s, at); at < 0 {

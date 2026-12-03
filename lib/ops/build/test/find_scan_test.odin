@@ -8,6 +8,7 @@ import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import mt "stury:test/mock_tape"
 import testkit "stury:test/util"
 
 // `read_scan` single/multi-path queries, `.Whole`/`.Keys`/`.Exists` grains, answer limits, `stop_early`, and `nil_allocator` OOM.
@@ -730,4 +731,100 @@ scan_all_one_edge_cases :: proc(t: ^testing.T) {
 		defer tape.destroy(&doc_oom)
 		testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 	}
+}
+
+@(private = "file")
+credit_same_text_calls: int
+
+@(private = "file")
+counting_same_text_json :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
+	credit_same_text_calls += 1
+	return mt.same_text_json(src, t, other, o)
+}
+
+// Transient `h.credit` rejects wrong-length escaped keys without decoding or touching `Token.spelling`, and clears
+// cleanly so a subsequent uncredited escaped key (`h.credit == 0`) still falls back to `Format.same_text`.
+@(test)
+transient_hook_credit_find_and_scan :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	credit_fmt := MOCK_FMT
+	credit_fmt.decode = mt.decode_json
+	credit_fmt.room = mt.room_json
+	credit_fmt.same_text = counting_same_text_json
+	credit_fmt.key_hash = mt.key_hash_json
+
+	// Raw escaped keys: `a\nb` (4 raw -> 3 decoded, credit 1) and `ab\ncd` (6 raw -> 5 decoded, credit 0 / uncredited).
+	src := transmute([]u8)string(`{"a\nb":1,"ab\ncd":2}`)
+
+	find_walk :: proc "contextless" (s: []u8, _: tape.Options, h: ^build.Finder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+		st := regs^
+		st, _ = build.finder_hook(h, st, {lo = 0, n = 1, kind = .Object, role = .Value})
+		h.credit = 1
+		st, _ = build.finder_hook(h, st, {lo = 2, n = 4, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
+		h.credit = 0
+		st, _ = build.finder_hook(h, st, {lo = 8, n = 1, kind = .Number, role = .Value})
+		st, _ = build.finder_hook(h, st, {lo = 11, n = 6, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
+		st, _ = build.finder_hook(h, st, {lo = 19, n = 1, kind = .Number, role = .Value})
+		st, _ = build.finder_hook(h, st, {lo = u64(len(s) - 1), n = 1, kind = .End, role = .Value})
+		regs^ = st
+		return u64(len(s)), nil, false
+	}
+
+	scan_walk :: proc "contextless" (s: []u8, _: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+		st := regs^
+		st, _ = build.scanner_hook(h, st, {lo = 0, n = 1, kind = .Object, role = .Value})
+		h.credit = 1
+		st, _ = build.scanner_hook(h, st, {lo = 2, n = 4, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
+		h.credit = 0
+		st, _ = build.scanner_hook(h, st, {lo = 8, n = 1, kind = .Number, role = .Value})
+		st, _ = build.scanner_hook(h, st, {lo = 11, n = 6, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
+		st, _ = build.scanner_hook(h, st, {lo = 19, n = 1, kind = .Number, role = .Value})
+		st, _ = build.scanner_hook(h, st, {lo = u64(len(s) - 1), n = 1, kind = .End, role = .Value})
+		regs^ = st
+		return u64(len(s)), nil, false
+	}
+
+	// `find`: matches credited key (`a\nb` -> "1") and uncredited key (`ab\ncd` -> "2").
+	a1, e1 := build.read_find(src, {tape.Name("a\nb")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
+	testing.expect_value(t, e1, nil)
+	testing.expect(t, a1.outcome == .Found && string(src[a1.lo:a1.hi]) == "1")
+
+	credit_same_text_calls = 0
+	a2, e2 := build.read_find(src, {tape.Name("ab\ncd")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
+	testing.expect_value(t, e2, nil)
+	testing.expect(t, a2.outcome == .Found && string(src[a2.lo:a2.hi]) == "2")
+	// Credited `a\nb` (decoded len 3 != 5) was rejected inline without calling `same_text`; only uncredited `ab\ncd` decoded.
+	testing.expect_value(t, credit_same_text_calls, 1)
+
+	credit_same_text_calls = 0
+	a3, e3 := build.read_find(src, {tape.Name("xy")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
+	testing.expect_value(t, e3, nil)
+	testing.expect_value(t, a3.outcome, tape.Presence.Missing)
+	testing.expect_value(t, credit_same_text_calls, 1)
+
+	// `scan`: rejects credited wrong-length key without decoding and stores clean `Token.spelling` (bits 0..4 only).
+	credit_same_text_calls = 0
+	dm_uncred, duerr := tape.demand_of([][]tape.Step{{tape.Name("ab\ncd")}})
+	testing.expect_value(t, duerr, nil)
+	defer tape.destroy(&dm_uncred)
+	doc_u, suerr := build.read_scan(src, &dm_uncred, &credit_fmt, {}, {}, context.allocator, nil, mock_bound, scan_walk)
+	testing.expect_value(t, suerr, nil)
+	defer tape.destroy(&doc_u)
+	testing.expect_value(t, credit_same_text_calls, 1)
+
+	dm, derr := tape.demand_of([][]tape.Step{{tape.Name("a\nb")}, {tape.Name("ab\ncd")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dm)
+	doc, serr := build.read_scan(src, &dm, &credit_fmt, {}, {}, context.allocator, nil, mock_bound, scan_walk)
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&doc)
+	for node in doc.nodes {
+		if node.role == .Key {
+			testing.expect_value(t, node.spelling &~ tape.SPELLING_SHARED, u16(0))
+		}
+	}
+	n0, p0, ok0 := tape.answer({&doc, nil}, 0, 0)
+	n1, p1, ok1 := tape.answer({&doc, nil}, 1, 0)
+	testing.expect(t, ok0 && p0 == .Found && node_text_raw(&doc, n0) == "1")
+	testing.expect(t, ok1 && p1 == .Found && node_text_raw(&doc, n1) == "2")
 }

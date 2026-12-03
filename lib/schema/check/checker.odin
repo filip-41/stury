@@ -279,7 +279,7 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 	return f, true
 }
 
-@(private = "file")
+@(private)
 run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: rules.Failures, ok: bool) {
 	sc_ptr: ^regex.Scratch
 	room: [REGEX_STACK_ROOM]u8 = ---
@@ -478,11 +478,16 @@ scalar_passes_record :: proc(h: ^Checker, rec_idx: i32, t: tape.Token) -> bool {
 	return true if r.rule_set == 0 else scalar_passes_leaf(h, &h.plan.leaves[r.rule_set - 1], t)
 }
 
+@(private = "file", cold)
+judge_scalar_bytes :: #force_no_inline proc "contextless" (l: ^rules.Leaf, text: string) -> rules.Failures {
+	if .Bytes not_in l.kinds { return {.Wrong_Kind} }
+	return rules.judge_bytes(l, transmute([]u8)text)
+}
+
 @(private)
 judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, text: string, t: tape.Token, plain_num: spell.Number, has_plain_num: bool) -> (fails: rules.Failures) {
 	if l.kinds == {} { return {.Not_Allowed} }
-	// A byte string is a JSON Schema string.
-	kind := .String if token_kind == .Bytes else token_kind
+	kind := token_kind
 	#partial switch kind {
 	case .Null:
 		if .Null not_in l.kinds {
@@ -629,6 +634,8 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 			if !sok { return }
 			fails += sf
 		}
+	case .Bytes:
+		fails += judge_scalar_bytes(l, text)
 	}
 	if l.has_enum && !rules.enum_has(l, kind, text, h.scratch) {
 		fails += {.Not_A_Member}

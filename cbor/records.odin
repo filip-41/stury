@@ -2,6 +2,7 @@ package cbor
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -32,7 +33,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 		panic("cbor: spec out of range")
 	}
 	r.spec, r.steps = spec, tape.read_steps(opts)
-	build.binary_records_init(&r.records, &r.frame, src, framing, &FORMATS[spec], opts, path, records_release)
+	binary.records_init(&r.records, &r.frame, src, framing, &FORMATS[spec], opts, path, records_release)
 	return
 }
 
@@ -437,7 +438,7 @@ record_frame :: #force_inline proc(r: ^Records, $S: Spec, allocator: runtime.All
 		if lax { return walk_item(src, lo, S, true, opts, limit, steps, h, regs, a, ctx, hook.no_hook) }
 		return walk_item(src, lo, S, false, opts, limit, steps, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.binary_record_frame(r, &FORMATS[S], allocator, get_rules, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), open, child, walk_fn)
+	return binary.record_frame(r, &FORMATS[S], allocator, get_rules, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), open, child, walk_fn)
 }
 
 @(private)
@@ -472,7 +473,7 @@ frame_open :: proc "contextless" (r: ^Records, outer, lv: ^Path_Level, object: b
 			return .Other
 		}
 		if arg > (n - at - hl) >> (major - 4) {
-			if !lv.passing || !build.binary_window_more(&r.records) {
+			if !lv.passing || !binary.window_more(&r.records) {
 				return .Other
 			}
 			lv.head, lv.need = at, max(u64) if arg > (max(u64) - at - hl) >> (major - 4) else at + hl + (arg << (major - 4))
@@ -532,7 +533,7 @@ level_take :: #force_inline proc(r: ^Records, lv: ^Path_Level, next: ^Path_Level
 
 @(private, cold)
 item_refused :: proc "contextless" (r: ^Records, res: hook.Walk_Result) -> build.Frame_Step {
-	return build.binary_item_refused(&r.records, &r.frame, res, &RULES, u8(Detail.Count_Too_Large))
+	return binary.item_refused(&r.records, &r.frame, res, &RULES, u8(Detail.Count_Too_Large))
 }
 
 @(private)
@@ -567,13 +568,13 @@ key_hold :: proc(r: ^Records, lv: ^Path_Level, lo, hi: u64, $S: Spec) -> hook.Wa
 
 @(private)
 frame_key :: proc(r: ^Records, lv: ^Path_Level, $S: Spec) -> (u64, build.Frame_Step) {
-	h: build.Binary_Member_Key
+	h: binary.Member_Key
 	regs: hook.Regs
 	levels: [2]Level(S)
-	w: Walk(S, build.Binary_Member_Key, false, hook.NO_HOOKS_CAPS)
+	w: Walk(S, binary.Member_Key, false, hook.NO_HOOKS_CAPS)
 	walk_init(&w, r.src, &h, raw_data(levels[:]), 2, 2, r.opts)
 	w.depth = 2
-	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, build.binary_member_key_hook)
+	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, binary.member_key_hook)
 	if u8(res) != hook.WALK_STOPPED {
 		return 0, item_refused(r, res if u8(res) != 0 else fault(u64(res) >> 16, .Truncated))
 	}
@@ -625,7 +626,7 @@ record_walk :: #force_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo: u64, h:
 				walked.tolerated ||= took2
 			}
 			if intrinsics.expect(u8(end) != 0, false) {
-				_ = build.binary_item_refused(&r.records, &r.frame, end, &RULES, u8(Detail.Count_Too_Large))
+				_ = binary.item_refused(&r.records, &r.frame, end, &RULES, u8(Detail.Count_Too_Large))
 				return walked
 			}
 			walked.hi, walked.ok = u64(end) >> 16, true
@@ -648,5 +649,5 @@ record_walk_slow :: #force_no_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo:
 	take :: proc(r: ^Records) {
 		level_take(r, build.frame_level(&r.frame, len(r.path)), &r.next, S)
 	}
-	return build.binary_record_walk(r, lo, tagged, h, regs, allocator, ctx, &RULES, u8(Detail.Count_Too_Large), walk_h, walk_none, take)
+	return binary.record_walk(r, lo, tagged, h, regs, allocator, ctx, &RULES, u8(Detail.Count_Too_Large), walk_h, walk_none, take)
 }

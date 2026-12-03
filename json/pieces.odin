@@ -105,13 +105,6 @@ give_piece :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: 
 	}
 	when .Skips in C {
 		if pw.s.nest != .None {
-			// The inner hook of a kept container takes no credit.
-			t := t
-			when .Credits in C {
-				if t.role == .Key {
-					t.spelling = tape.without_credit(t.spelling)
-				}
-			}
 			return piece_nested(w, pw, on, hs, t)
 		}
 	}

@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 X_STURY_VALIDATORS_KEY :: "x-stury-validators"
@@ -141,10 +142,10 @@ Scalar :: enum u8 { None, String, Bool, Signed, Unsigned, Float }
 @(private)
 scalar_of :: proc(ti: ^runtime.Type_Info) -> Scalar {
 	#partial switch v in runtime.type_info_base(ti).variant {
-	case ^runtime.Type_Info_String:  return .None if v.is_cstring || v.encoding != .UTF_8 else .String
+	case ^runtime.Type_Info_String:  return .String if typed.is_utf8_string(v) else .None
 	case ^runtime.Type_Info_Boolean: return .Bool if ti.size == 1 else .None
-	case ^runtime.Type_Info_Integer: return (.Signed if v.signed else .Unsigned) if ti.size <= 8 else .None
-	case ^runtime.Type_Info_Float:   return .Float if ti.size == 4 || ti.size == 8 else .None
+	case ^runtime.Type_Info_Integer: return (.Signed if v.signed else .Unsigned) if typed.is_platform_int(v) && ti.size <= 8 else .None
+	case ^runtime.Type_Info_Float:   return .Float if typed.is_platform_float(v) && (ti.size == 4 || ti.size == 8) else .None
 	}
 	return .None
 }
@@ -245,7 +246,7 @@ register_named_validator_typed :: proc(vr: ^Validator_Registry, name: string, $V
 		if exact { fn((^V)(ptr)^, r); return }
 		if ti == nil { return }
 		when V == string {
-			if str_ti, is_str := runtime.type_info_base(ti).variant.(^runtime.Type_Info_String); is_str && !str_ti.is_cstring && str_ti.encoding == .UTF_8 {
+			if str_ti, is_str := runtime.type_info_base(ti).variant.(^runtime.Type_Info_String); is_str && typed.is_utf8_string(str_ti) {
 				fn((^string)(ptr)^, r); return
 			}
 		}

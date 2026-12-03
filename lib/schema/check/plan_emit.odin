@@ -73,172 +73,12 @@ clone_str :: proc(b: ^Builder, arena: runtime.Allocator, s: string) -> string {
 // Deep-clones a `rules.Value` (materializing any `Node_Ref` from a schema `tape.Document`) into `arena`.
 @(private)
 clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocator) -> rules.Value {
-	Work :: struct {
-		src: rules.Value,
-		dst: ^rules.Value,
+	out, err := rules.clone_value(v, arena, scratch)
+	if err != nil {
+		refuse_plan(b, .No_Memory)
+		return {}
 	}
-	Group_Slot :: struct {
-		key:  string,
-		vals: [dynamic]rules.Value,
-	}
-	root_out: rules.Value
-	stack := make([dynamic]Work, scratch)
-	if !push_checked(b, &stack, Work{src = v, dst = &root_out}) { return {} }
-	buf: [128]u8 = ---
-	for len(stack) > 0 && b.err.kind == .None {
-		w := pop(&stack)
-		switch rules.value_kind(w.src) {
-		case .Null:
-			w.dst^ = rules.Null{}
-		case .True:
-			w.dst^ = true
-		case .False:
-			w.dst^ = false
-		case .Number:
-			txt, owned, ok := rules.value_number_text(w.src, buf[:], scratch)
-			if !ok {
-				refuse_plan(b, .No_Memory)
-				return {}
-			}
-			w.dst^ = rules.Number_Text{text = clone_str(b, arena, txt)}
-			if owned { delete(txt, scratch) }
-		case .String:
-			txt, owned, ok := rules.value_string(w.src, buf[:], scratch)
-			if !ok {
-				refuse_plan(b, .No_Memory)
-				return {}
-			}
-			w.dst^ = clone_str(b, arena, txt)
-			if owned { delete(txt, scratch) }
-		case .Array:
-			#partial switch av in w.src {
-			case []rules.Value:
-				out, err := make([]rules.Value, len(av), arena)
-				if err != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				w.dst^ = out
-				for i := len(av) - 1; i >= 0; i -= 1 {
-					if !push_checked(b, &stack, Work{src = av[i], dst = &out[i]}) { return {} }
-				}
-			case rules.Node_Ref:
-				r := tape.Reader{doc = av.doc}
-				it, p, cerr := tape.children(r, av.node, scratch)
-				if cerr != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				children := make([dynamic]tape.Node_Index, scratch)
-				if p == .Found {
-					for {
-						_, ch, cp := tape.next_child(r, &it)
-						if cp != .Found { break }
-						if !push_checked(b, &children, ch) { break }
-						}
-						}
-						tape.destroy_children(&it)
-						if b.err.kind != .None { return {} }
-				out, err := make([]rules.Value, len(children), arena)
-				if err != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				w.dst^ = out
-				for i := len(children) - 1; i >= 0; i -= 1 {
-					if !push_checked(b, &stack, Work{src = rules.Node_Ref{doc = av.doc, node = children[i]}, dst = &out[i]}) { return {} }
-				}
-			case:
-				w.dst^ = nil
-			}
-		case .Object:
-			#partial switch ov in w.src {
-			case []rules.Member_Value:
-				out, err := make([]rules.Member_Value, len(ov), arena)
-				if err != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				w.dst^ = out
-				for i := len(ov) - 1; i >= 0; i -= 1 {
-					out[i].key = clone_str(b, arena, ov[i].key)
-					if !push_checked(b, &stack, Work{src = ov[i].value, dst = &out[i].value}) { return {} }
-					}
-			case rules.Node_Ref:
-				r := tape.Reader{doc = ov.doc}
-				it, p, cerr := tape.children(r, ov.node, scratch)
-				if cerr != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				is_group := ov.doc.format != nil && ov.doc.format.dups == .Group
-				grouped := make([dynamic]Group_Slot, scratch)
-				seen := make(map[string]int, 16, scratch)
-				if p == .Found {
-					for {
-						k, val, cp := tape.next_child(r, &it, .Group if is_group else .Default)
-						if cp != .Found { break }
-						if k == tape.NO_NODE && it.keys_n == 0 { continue }
-						kt := tape.cell_key(r, it) if (k == tape.NO_NODE && it.keys_n != 0) else ov.doc.nodes[k]
-						key_str, key_owned, kok := doc_token_text(ov.doc, kt, scratch)
-						if !kok {
-							refuse_plan(b, .No_Memory)
-							break
-						}
-						cloned_key := clone_str(b, arena, key_str)
-						if key_owned { delete(key_str, scratch) }
-						if b.err.kind != .None { break }
-						ref := rules.Value(rules.Node_Ref{doc = ov.doc, node = val})
-						if idx, dup := seen[cloned_key]; dup {
-							if is_group {
-								if !push_checked(b, &grouped[idx].vals, ref) { break }
-							} else {
-								grouped[idx].vals[0] = ref
-							}
-						} else {
-							vl, verr := make([dynamic]rules.Value, 0, 1, scratch)
-							if verr != nil {
-								refuse_plan(b, .No_Memory)
-								break
-							}
-							append(&vl, ref)
-							if !push_checked(b, &grouped, Group_Slot{key = cloned_key, vals = vl}) || !put_checked(b, &seen, cloned_key, len(grouped) - 1) { break }
-						}
-					}
-				}
-				tape.destroy_children(&it)
-				if b.err.kind != .None {
-					return {}
-				}
-				out, err := make([]rules.Member_Value, len(grouped), arena)
-				if err != nil {
-					refuse_plan(b, .No_Memory)
-					return {}
-				}
-				w.dst^ = out
-				for i := len(grouped) - 1; i >= 0; i -= 1 {
-					out[i].key = grouped[i].key
-					if len(grouped[i].vals) == 1 {
-						if !push_checked(b, &stack, Work{src = grouped[i].vals[0], dst = &out[i].value}) { return {} }
-					} else {
-						// XML `.Group` with 2+ repeated children -> virtual array of values.
-						arr_out, aerr := make([]rules.Value, len(grouped[i].vals), arena)
-						if aerr != nil {
-							refuse_plan(b, .No_Memory)
-							return {}
-						}
-						out[i].value = arr_out
-						for j := len(grouped[i].vals) - 1; j >= 0; j -= 1 {
-							if !push_checked(b, &stack, Work{src = grouped[i].vals[j], dst = &arr_out[j]}) { return {} }
-						}
-					}
-				}
-			case:
-				w.dst^ = nil
-			}
-		}
-	}
-	return root_out
+	return out
 }
 
 @(private)
@@ -384,7 +224,7 @@ static_site_of :: #force_inline proc "contextless" (site: []tape.Step) -> ([]tap
 }
 
 @(private)
-fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, at: int, use: rules.Node_Index, name: string, edge: rules.Rules, site: []tape.Step, bare := false, step := false) {
+fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, at: int, use: rules.Node_Index, name: string, site: []tape.Step, bare := false, step := false) {
 	saved_scope := b.scope
 	clear(&b.resolve_words)
 	_ = resolve_end(b, d, arena, use, &b.resolve_words)
@@ -416,7 +256,6 @@ fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocato
 		at = i32(at),
 		use = use,
 		name = cloned_name,
-		edge = edge,
 		steps = steps,
 		scope = saved_scope,
 		nest = i32(b.nest),
@@ -455,7 +294,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		return
 	}
 	b.nest += 1
-	at, use, name, edge, bare := int(x.at), x.use, x.name, x.edge, x.bare
+	at, use, name, bare := int(x.at), x.use, x.name, x.bare
 	node := resolve_end(b, d, arena, use)
 
 	f := Record{word = NO_KEY, meta = u32(at), kind = .Checked}
@@ -469,16 +308,16 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		f.word, f.head, f.tail = k.word, k.head, k.tail
 	}
 
-	if node != rules.NONE && !bare && holds(b, d, node, edge) {
+	if node != rules.NONE && !bare && holds(b, d, node) {
 		hk := block_key(nil, i32(node), b.scope)
 		v_rec: i32
-		if cached, ok := b.held[hk]; edge == {} && ok {
+		if cached, ok := b.held[hk]; ok {
 			u.applies, v_rec, u.factor, u.arr_factor = cached.applies, cached.verdict_rec, cached.factor, cached.arr_factor
 		} else {
-			u.applies, v_rec = checked_applies(b, d, arena, node, edge)
-			u.factor = factor_of(b, d, arena, node, edge)
-			u.arr_factor = array_factor_of(b, d, arena, node, edge)
-			if edge == {} && b.err.kind == .None {
+			u.applies, v_rec = checked_applies(b, d, arena, node)
+			u.factor = factor_of(b, d, arena, node)
+			u.arr_factor = array_factor_of(b, d, arena, node)
+			if b.err.kind == .None {
 				put_checked(b, &b.held, hk, Held_Compiled{u.applies, v_rec, u.factor, u.arr_factor})
 			}
 		}
@@ -493,7 +332,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		}
 	} else if node != rules.NONE {
 		n := &d.nodes[node]
-		f.rule_set = node_leaf(b, d, node, edge, arena, strip = true)
+		f.rule_set = node_leaf(b, d, node, arena, strip = true)
 		if f.rule_set > 0 {
 			l := &b.leaves[f.rule_set - 1]
 			if l.min_members > 0 || l.max_members < max(u64) {
@@ -525,8 +364,8 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 				f.flags += {.Has_Additional}
 			}
 			saved_kscope := b.scope
-			if keys := resolve_end(b, d, arena, o.keys); keys != rules.NONE && !holds(b, d, keys, {}) {
-				u.keys = node_leaf(b, d, keys, {}, arena)
+			if keys := resolve_end(b, d, arena, o.keys); keys != rules.NONE && !holds(b, d, keys) {
+				u.keys = node_leaf(b, d, keys, arena)
 				if u.keys > 0 {
 					f.flags += {.Has_Keys}
 					if ks, has_ks := b.keys_sites[node]; has_ks { u.keys_site = ks }
@@ -593,11 +432,11 @@ dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object
 checked_members :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, at: i32, o: rules.Object, other: []tape.Step) {
 	for x, i in o.members {
 		if x.only_required {
-			fill_checked(b, d, arena, int(at) + i, o.additional, x.name, {}, other)
+			fill_checked(b, d, arena, int(at) + i, o.additional, x.name, other)
 			continue
 		}
 		site := [2]tape.Step{tape.Name("properties"), tape.Name(x.name)}
-		fill_checked(b, d, arena, int(at) + i, x.node, x.name, x.rules, site[:])
+		fill_checked(b, d, arena, int(at) + i, x.node, x.name, site[:])
 	}
 }
 
@@ -674,38 +513,24 @@ Node_Leaf :: struct {
 	strip: bool,
 }
 
+// The leaf of `node`, without the `enum` and `const` an arm judges when `strip` and the node has them. A
+// leaf depends on the node and the strip alone, so each is built once.
 @(private)
-Edge_Leaf :: struct {
-	using at: Node_Leaf,
-	edge:     rules.Rules,
-}
-
-// The leaf of `node` under `edge`, without the `enum` and `const` an arm judges when `strip` and the node has them. A
-// leaf depends on the node, the edge and the strip alone, so each is built once.
-@(private)
-node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, edge: rules.Rules, arena: runtime.Allocator, strip := false) -> i32 {
+node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, arena: runtime.Allocator, strip := false) -> i32 {
 	n := &d.nodes[node]
 	at := Node_Leaf{node, strip && arm_operands(n)}
-	if edge == {} {
-		if leaf, seen := b.node_leaves[at]; seen { return leaf }
-	} else if leaf, seen := b.edge_leaves[{at, edge}]; seen {
-		return leaf
-	}
+	if leaf, seen := b.node_leaves[at]; seen { return leaf }
 	judged := n^
 	if at.strip { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-	leaf := checked_leaf(b, &judged, edge, arena)
+	leaf := checked_leaf(b, &judged, arena)
 	if b.err.kind != .None { return 0 }
-	if edge == {} {
-		put_checked(b, &b.node_leaves, at, leaf)
-	} else {
-		put_checked(b, &b.edge_leaves, Edge_Leaf{at, edge}, leaf)
-	}
+	put_checked(b, &b.node_leaves, at, leaf)
 	return leaf
 }
 
 @(private)
-checked_leaf :: proc(b: ^Builder, n: ^rules.Node, edge: rules.Rules, arena: runtime.Allocator) -> i32 {
-	l, refused, oom := rules.leaf_of(n, edge, arena, &b.programs, b.tables, automaton = false)
+checked_leaf :: proc(b: ^Builder, n: ^rules.Node, arena: runtime.Allocator) -> i32 {
+	l, refused, oom := rules.leaf_of(n, allocator = arena, programs = &b.programs, scratch = b.tables, automaton = false)
 	if refused != "" || oom != nil {
 		refuse_plan(b, .No_Memory if oom != nil else .Unsupported, refused)
 		return 0
@@ -766,9 +591,9 @@ checked_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocat
 	never(b, int(at) + len(prefix) + 1)
 	for x, i in prefix {
 		steps := [2]tape.Step{tape.Name(word), tape.Index(i)}
-		fill_checked(b, d, arena, int(at) + i, x, "", {}, steps[:], step = true)
+		fill_checked(b, d, arena, int(at) + i, x, "", steps[:], step = true)
 	}
-	fill_checked(b, d, arena, int(at) + len(prefix), rest, "", {}, site)
+	fill_checked(b, d, arena, int(at) + len(prefix), rest, "", site)
 	return at + 1
 }
 

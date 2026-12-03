@@ -59,6 +59,8 @@ Token :: struct {
 
 Node :: Token
 
+#assert(size_of(Token) == 16)
+
 // Packs the upper 64-bit word (`n`, `.String`, `.Key`, `spelling = 0`) of an unescaped key token.
 key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return n | u64(Kind.String) << 32 | u64(Role.Key) << 40
@@ -118,7 +120,13 @@ Child_Count :: struct {
 	count: u32,
 }
 
-// Shared text spelling flags in bits 0..10 (identical across all formats); bits 11..15 are format-defined.
+// Hard bit-budget rule for `Token.spelling` (16 bits on every scalar node in `Document.nodes`):
+// - Only hot-path decode, bounds, or iteration flags belong in `Token.spelling`.
+// - Transient walk-time hints (such as `.Credits` escape-length credits) live on the hook, never in `Token.spelling`.
+// - Rare semantic metadata belongs in `Document.facts` or `Doc_Ext`, not in scalar spelling bits.
+// - Bits 0..4 (`SPELLING_SHARED = 0x001F`) are shared across all formats.
+// - Bits 5..10 (6 bits) are free reserve, unreserved across formats.
+// - Bits 11..15 are format-defined (`SPELLING_TEXT_KEY` = bit 11, `TEXT_STYLE` = bits 11..13, binary headers, etc.).
 SPELLING_DECODE :: u16(1)
 SPELLING_QUOTED :: u16(2)
 // Combined with `SPELLING_DECODE` on synthetic positional keys: `n == 0` and `lo` is the 1-based column/index
@@ -131,13 +139,8 @@ SPELLING_PLACED :: u16(8)
 SPELLING_LAX :: u16(4)
 // Set on quoted strings known to be pure unescaped ASCII (< 0x80). Advisory: its absence does not prove non-ASCII.
 SPELLING_ASCII :: u16(16)
-// Escape-length credit: decoded byte length equals `n - credit`. Emitted only for hooks with `.Credits` and stripped
-// before storing in a `Document`. Numbers reuse these bits for digit counts and kind, so callers check `kind` first.
-SPELLING_CREDIT_EXACT :: u16(1 << 5)
-SPELLING_SHARED :: u16(0x07FF) // bits 0..10 reserved across formats; bits 11..15 are format-defined
-@(private = "file")
-SPELLING_CREDIT :: u16(0x1F << 6) // 5-bit escape credit (up to 31 saved bytes)
-#assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII | SPELLING_CREDIT_EXACT | SPELLING_CREDIT) == SPELLING_SHARED)
+SPELLING_SHARED :: u16(0x001F) // bits 0..4 reserved across formats; bits 5..10 free reserve; bits 11..15 format-defined
+#assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII) == SPELLING_SHARED)
 
 // Synthetic member key for character data between child elements in markup formats (`#` cannot start a markup name).
 TEXT_KEY :: "#text"
@@ -157,21 +160,6 @@ is_text_key :: #force_inline proc "contextless" (t: Token) -> bool {
 // Numbers reuse bit 0 for `NUMBER_KIND`, so number values read as raw bytes while number keys always go through the format.
 text_decodes :: #force_inline proc "contextless" (t: Token) -> bool {
 	return t.spelling & SPELLING_DECODE != 0 if t.kind != .Number else t.role == .Key
-}
-
-// Encodes an escape-length credit into text spelling bits (0 when `credit == 0`; `SPELLING_DECODE` alone if > 31).
-credit_spelling :: #force_inline proc "contextless" (credit: u32) -> u16 {
-	return 0 if credit == 0 else SPELLING_DECODE if credit > u32(SPELLING_CREDIT >> 6) else SPELLING_DECODE | SPELLING_CREDIT_EXACT | u16(credit << 6)
-}
-
-// Clears escape-credit bits from a text spelling before storing a token in a `Document`.
-without_credit :: #force_inline proc "contextless" (spelling: u16) -> u16 {
-	return spelling &~ (SPELLING_CREDIT_EXACT | SPELLING_CREDIT) if spelling & SPELLING_CREDIT_EXACT != 0 else spelling
-}
-
-// Extracts the escape-length credit from a text spelling. Callers must check `SPELLING_CREDIT_EXACT` first.
-spelling_credit :: #force_inline proc "contextless" (spelling: u16) -> u32 {
-	return u32((spelling & SPELLING_CREDIT) >> 6)
 }
 
 // Grammar relaxations a read may allow, each with one deterministic meaning across formats.

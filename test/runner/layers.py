@@ -7,7 +7,14 @@ from .graph import IMPORT_RE, iter_root_odin_files, stripped_text
 from .targets import REPO_ROOT
 
 LAYERS = ["lib/base", "lib/core", "lib/ops", "lib/schema", "lib/query"]
+CODECS = frozenset({"lib/codec/binary", "lib/codec/markup"})
 FORMATS = frozenset({"cbor", "dsv", "html", "json", "msgpack", "toml", "xml", "yaml"})
+FORMAT_CODECS = {
+    "cbor": "lib/codec/binary",
+    "msgpack": "lib/codec/binary",
+    "xml": "lib/codec/markup",
+    "html": "lib/codec/markup",
+}
 QUERY_FRONTENDS = {"jq", "jsonpath"}
 RENDER = "render"
 RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
@@ -25,6 +32,8 @@ CLI_ALLOWED_LIB = {
     "lib/schema/model",
 }
 HOST = "host"
+STDLIB_CLEAN_TOP = frozenset({"stury", "render", "jq", "jsonpath", "engine", "capi"})
+TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
 
 
@@ -44,6 +53,16 @@ def is_format(rel: str) -> bool:
     return rel in FORMATS
 
 
+def is_codec(rel: str) -> bool:
+    return rel in CODECS
+
+
+def _bans_os_and_temp(src: str) -> bool:
+    if _is_test(src) or src == "test" or src.startswith("test/"):
+        return False
+    return src.startswith("lib/") or is_format(src) or src in STDLIB_CLEAN_TOP
+
+
 def _allowed(src: str, dst: str) -> bool:
     # Keep `test/util` strictly zero-dep on library packages so Layer 0 tests stay tiny and fast.
     if src == "test/util" or src.startswith("test/util/"):
@@ -56,8 +75,16 @@ def _allowed(src: str, dst: str) -> bool:
     if s < len(LAYERS):
         if s == 0:
             return d == 0
+        # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook` and `docbuf` may add `tape`.
+        if src == "lib/core/tape":
+            return d == 0
+        if src in ("lib/core/hook", "lib/core/docbuf"):
+            return d == 0 or dst == "lib/core/tape"
         # `lib/ops/*` packages are independent consumers of core; never depend on sibling ops.
         return d < s or (d == s and LAYERS[s] != "lib/ops")
+    if is_codec(src):
+        # Codec-family libraries sit above `lib/ops/*` and below formats (and below `lib/query`), never sibling codecs.
+        return d < len(LAYERS) - 1
     if src in QUERY_FRONTENDS:
         return d < len(LAYERS)
     if src == RENDER:
@@ -68,8 +95,10 @@ def _allowed(src: str, dst: str) -> bool:
         return d < len(LAYERS) or dst in TOP_EDGES["engine"] or is_format(dst)
     if src in TOP_EDGES:
         return d < len(LAYERS) or dst in TOP_EDGES[src]
-    if is_format(src) or src == HOST:
-        # Formats and host may only import layers below `lib/query`.
+    if is_format(src):
+        # Formats may only import layers below `lib/query`, plus their own codec-family package (if any).
+        return d < len(LAYERS) - 1 or dst == FORMAT_CODECS.get(src)
+    if src == HOST:
         return d < len(LAYERS) - 1
     return False
 
@@ -81,9 +110,12 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
         rel_file = path.relative_to(root).as_posix()
         src = path.parent.relative_to(root).as_posix()
         stripped = stripped_text(path)
+        check_stdlib = _bans_os_and_temp(src)
         for m in IMPORT_RE.finditer(stripped):
             target = m.group(1)
             if target.startswith(("core:", "base:", "vendor:")):
+                if check_stdlib and (target == "core:os" or target.startswith("core:os/")):
+                    bad.append(f"{rel_file}: {src} may not import {target}")
                 continue
             if not target.startswith("stury:"):
                 bad.append(f"{rel_file}: {target} resolves outside the stury collection")
@@ -91,6 +123,8 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
             dst = target[len("stury:"):]
             if not _allowed(src, dst):
                 bad.append(f"{rel_file}: {src} may not import {dst}")
+        if check_stdlib and TEMP_ALLOC_RE.search(stripped):
+            bad.append(f"{rel_file}: {src} may not use context.temp_allocator")
     return bad
 
 

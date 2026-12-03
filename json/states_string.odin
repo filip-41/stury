@@ -201,11 +201,8 @@ st_key_string_escaped :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d
 do_key_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
 	hs := hook.Regs{s0, s1, s2}
 	q, at, credit, ok := key_escaped_head(w.resume, end)
-	spelling := tape.SPELLING_DECODE
 	if !ok {
 		q, ok = string_escaped(T, at, end, '"')
-	} else {
-		spelling = tape.credit_spelling(credit) if .Credits in C else tape.SPELLING_DECODE
 	}
 	if !ok {
 		return #must_tail st_key_string_long(p, end, d, ind, w, hs.a, hs.b, hs.c, m, on, T)
@@ -213,7 +210,16 @@ do_key_string_escaped :: #force_inline proc "preserve/none" (p, end: [^]u8, d: u
 	if too_wide(p, q) {
 		return fault(w, hs, p, .Too_Wide)
 	}
-	a := emit_string(w, on, &hs, .Key, p, q, spelling)
+	when .Credits in C {
+		#assert(PROBE_MAX <= int(max(u8)))
+		w.hooks.credit = u8(credit)
+	} else {
+		_ = credit
+	}
+	a := emit_string(w, on, &hs, .Key, p, q, tape.SPELLING_DECODE)
+	when .Credits in C {
+		w.hooks.credit = 0
+	}
 	if a == .Stop {
 		return stopped(w, hs, q)
 	}

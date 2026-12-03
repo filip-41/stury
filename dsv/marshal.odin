@@ -188,7 +188,7 @@ flat_col_kind :: proc "contextless" (ti: ^runtime.Type_Info) -> (kind: Col_Kind,
 	base := runtime.type_info_base(ti)
 	#partial switch v in base.variant {
 	case ^runtime.Type_Info_String:
-		if v.is_cstring || base.size != size_of(string) {
+		if !typed.is_utf8_string(v) || base.size != size_of(string) {
 			return {}, 0, false
 		}
 		return .String, 0, true
@@ -198,7 +198,7 @@ flat_col_kind :: proc "contextless" (ti: ^runtime.Type_Info) -> (kind: Col_Kind,
 		}
 		return .Bool, 8, true
 	case ^runtime.Type_Info_Integer:
-		if v.endianness != .Platform {
+		if !typed.is_platform_int(v) {
 			return {}, 0, false
 		}
 		if v.signed {
@@ -217,7 +217,7 @@ flat_col_kind :: proc "contextless" (ti: ^runtime.Type_Info) -> (kind: Col_Kind,
 			}
 		}
 	case ^runtime.Type_Info_Float:
-		if v.endianness != .Platform {
+		if !typed.is_platform_float(v) {
 			return {}, 0, false
 		}
 		switch base.size {
@@ -274,7 +274,7 @@ build_flat_spec :: proc(T: typeid, value: rawptr, plan: ^Plan, opts: Write_Optio
 	width := 0
 	scalar_slop := 0
 	for i in 0 ..< int(st.field_count) {
-		if st.usings[i] {
+		if typed.struct_field_is_using(st, i) {
 			return false, nil
 		}
 		tag := st.tags[i]

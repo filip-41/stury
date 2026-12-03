@@ -10,6 +10,7 @@ import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 @(private, cold)
@@ -169,7 +170,7 @@ stream_map_finish_entry :: #force_no_inline proc "contextless" (h: ^Stream_Loade
 			mem.zero(f.val_buf, max(vtn.size, 1)); h.wrote_alloc = true; return s, .Next
 		}
 	}
-	if _, merr := runtime.__dynamic_map_set_without_hash(rm, m_info.map_info, f.data, f.val_buf); merr != nil {
+	if _, merr := typed.raw_map_set(rm, m_info.map_info, f.data, f.val_buf); merr != nil {
 		free_value(f.data, ktn.ti, h.allocator); free_value(f.val_buf, vtn.ti, h.allocator); h.oom = true; return s, .Stop
 	}
 	mem.zero(f.data, max(ktn.size, 1)); mem.zero(f.val_buf, max(vtn.size, 1)); h.wrote_alloc = true; return s, .Next
@@ -538,7 +539,7 @@ stream_indirect :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 	case .Null:  sk = .Null
 	case .True:  sk = .True
 	case .False: sk = .False
-	case .String: dok: bool; text, owned, dok = stream_decode_token_text(h, t, buf[:]); if !dok { return s, .Stop }; sk = .String
+	case .String: dok: bool; text, owned, dok = stream_decode_token_text(h, t, buf[:]); if !dok { return s, .Stop }; sk = .String; env.opt_sec = (t.spelling & tape.TEXT_STYLE) == tape.STYLE_DATED
 	case .Number: nok, nf: bool; text, owned, nok, nf = stream_number_text(h, t, buf[:64]); if h.oom { return s, .Stop }; sk = .Non_Finite if nf else (.Number if nok else .Wrong)
 	}
 	defer if owned { delete(text, h.scratch) }

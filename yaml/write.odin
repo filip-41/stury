@@ -52,12 +52,7 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 Member :: struct { key, value: tape.Node_Index, name: string }
 
 @(private)
-Properties :: struct {
-	tag, anchor, alias: string,
-	spelled:            bool,
-	epoch_ts:           [32]u8,
-	epoch_ts_len:       u8,
-}
+Properties :: struct { tag, anchor, alias: string, spelled: bool, epoch_ts_len: u8 }
 
 @(private)
 Context :: enum u8 { Root, Key, Dash }
@@ -101,6 +96,7 @@ Layout :: struct {
 	opens:     [^]Put_Open,
 	open_n:    int,
 	open_held: int,
+	epoch_ts:  [32]u8,
 }
 
 @(private)
@@ -298,7 +294,7 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 				if l.w.nodes[node].kind == .Number {
 					if nv, nok := tape.node_number(doc, node); nok {
 						if sec, nsec, eok := epoch_to_timestamp(nv); eok {
-							if n, fok2 := spell.put_rfc3339_utc_sec(pr.epoch_ts[:], sec, nsec); fok2 {
+							if n, fok2 := spell.put_rfc3339_utc_sec(l.epoch_ts[:], sec, nsec); fok2 {
 								pr.tag, pr.spelled, pr.epoch_ts_len = "!!timestamp", true, u8(n)
 								continue
 							}
@@ -618,7 +614,7 @@ put_node_start :: proc(l: ^Layout, node: tape.Node_Index, ctx: Context, ind: int
 	put_props(l, &space, pr) or_return
 	if space { write.put_byte(l.out, ' ') }
 	if pr.epoch_ts_len > 0 {
-		put_str(l.out, string(pr.epoch_ts[:pr.epoch_ts_len]))
+		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else if put_leaf(l, node, k, false, false, ind, pr.tag != "") or_return {
 		return true
 	}
@@ -772,7 +768,7 @@ put_flow_start :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 	k := l.w.nodes[node].kind
 	if k == .Object || k == .Array { return put_flow_open(l, node, false) }
 	if pr.epoch_ts_len > 0 {
-		put_str(l.out, string(pr.epoch_ts[:pr.epoch_ts_len]))
+		put_str(l.out, string(l.epoch_ts[:pr.epoch_ts_len]))
 	} else {
 		put_leaf(l, node, k, true, false, 0, pr.tag != "") or_return
 	}

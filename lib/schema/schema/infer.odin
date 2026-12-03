@@ -387,6 +387,10 @@ infer_leaf :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, v: rules.V
 			p.max_chars = max(p.max_chars, chars)
 			if owned { delete(s, inf.allocator) }
 		}
+	case .Bytes:
+		p.kinds += {.String}
+		p.strings += 1
+		p.bytes = true
 	}
 }
 

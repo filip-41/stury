@@ -9,6 +9,7 @@ import "core:mem"
 import "core:reflect"
 import "core:time"
 import "stury:lib/base/kernel"
+import "stury:lib/ops/typed"
 
 @(private)
 Make_Default :: proc(dest, data: rawptr, allocator: runtime.Allocator) -> runtime.Allocator_Error
@@ -122,8 +123,8 @@ store_number :: proc(slot: rawptr, to: ^runtime.Type_Info, from: any) -> bool {
 	}
 	if !valid { return false }
 	#partial switch t in runtime.type_info_base(to).variant {
-	case ^runtime.Type_Info_Integer: return t.endianness == .Platform && store_integer(slot, to.size, t.signed, n, x, is_int)
-	case ^runtime.Type_Info_Float:   return t.endianness == .Platform && store_float(slot, to.size, n, x, is_int)
+	case ^runtime.Type_Info_Integer: return typed.is_platform_int(t) && store_integer(slot, to.size, t.signed, n, x, is_int)
+	case ^runtime.Type_Info_Float:   return typed.is_platform_float(t) && store_float(slot, to.size, n, x, is_int)
 	}
 	return false
 }
@@ -168,7 +169,7 @@ type_name_short :: proc(ti: ^runtime.Type_Info) -> string {
 		names := [4]string{"i8", "i16", "i32", "i64"} if v.signed else [4]string{"u8", "u16", "u32", "u64"}
 		if idx < 4 { return names[idx] }
 	case ^runtime.Type_Info_Float:   return "f32" if ti.size == 4 else "f64"
-	case ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Array: return "array"
+	case ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Array, ^runtime.Type_Info_Enumerated_Array: return "array"
 	case ^runtime.Type_Info_Map, ^runtime.Type_Info_Struct: return "object"
 	}
 	return "value"

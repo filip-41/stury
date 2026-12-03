@@ -131,7 +131,7 @@ decode_time :: proc(s: string, optional_seconds := false) -> (t: time.Time, kind
 	nsec, spelled, in_range := spell.date_time_nsec(s, optional_seconds)
 	if !spelled { return {}, .Bad_Format }
 	if !in_range { return {}, .No_Match }
-	return time.Time{_nsec = nsec}, .None
+	return typed.make_time_from_nsec(nsec), .None
 }
 
 @(private)
@@ -141,17 +141,17 @@ decode_epoch_time :: proc "contextless" (n: spell.Number) -> (t: time.Time, kind
 		if n.kind == .Uint && n.bits > u64(max(i64)) { return {}, .No_Match }
 		nsec, past := intrinsics.overflow_mul(i64(n.bits), 1_000_000_000)
 		if past { return {}, .No_Match }
-		return time.Time{_nsec = nsec}, .None
+		return typed.make_time_from_nsec(nsec), .None
 	case .Float:
 		nsec := transmute(f64)n.bits * 1e9
-		if abs(nsec) < f64(max(i64)) { return time.Time{_nsec = i64(nsec)}, .None }
+		if abs(nsec) < f64(max(i64)) { return typed.make_time_from_nsec(i64(nsec)), .None }
 	}
 	return {}, .No_Match
 }
 
 @(private)
 format_rfc3339_utc :: proc(t: time.Time, buf: ^[40]u8) -> (s: string, ok: bool) {
-	n, fok := spell.put_rfc3339_utc(buf[:], t._nsec)
+	n, fok := spell.put_rfc3339_utc(buf[:], typed.time_nsec(t))
 	if !fok { return "", false }
 	return string(buf[:n]), true
 }

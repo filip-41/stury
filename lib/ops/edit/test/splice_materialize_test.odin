@@ -2,11 +2,11 @@ package edit_test
 
 import "base:runtime"
 import "core:fmt"
-import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import mt "stury:test/mock_tape"
 import "stury:test/util"
 
 @(test)
@@ -893,41 +893,6 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 		ex, is_ex := e_lim.(tape.Exceeded)
 		testing.expect(t, is_ex && ex.kind == .Nodes)
 	}
-
-	// 3. Bounded 16 KiB caller arena succeeds on single-scalar `commit_markup` and `commit_binary`.
-	{
-		backing: [16 * 1024]u8
-		ba: mem.Arena
-
-		xdoc, xerr := mm_build(transmute([]u8)string(`<r><a>1</a></r>`), false, alloc)
-		testing.expect(t, xerr == nil)
-		defer tape.destroy_document(&xdoc)
-		xov: edit.Overlay
-		testing.expect(t, edit.init(&xov, &xdoc, alloc) == nil)
-		defer edit.destroy(&xov)
-		_, _ = edit.set_path(&xov, {tape.Name("r"), tape.Name("a")}, edit.val_raw("2"))
-		mem.arena_init(&ba, backing[:])
-		xspec := mm_spec(false)
-		xres, xcerr := edit.commit_markup(&xov, &xspec, {}, mem.arena_allocator(&ba))
-		testing.expect(t, xcerr == nil && string(xres.bytes) == `<r><a>2</a></r>`)
-
-		bsrc := make([dynamic]u8, 0, 32, alloc)
-		defer delete(bsrc)
-		append(&bsrc, MB_MAP, 1)
-		_ = mb_put_str(&bsrc, "a")
-		_ = mb_put_i64(&bsrc, 1)
-		bdoc, berr := mb_build(bsrc[:], alloc)
-		testing.expect(t, berr == nil)
-		defer tape.destroy_document(&bdoc)
-		bov: edit.Overlay
-		testing.expect(t, edit.init(&bov, &bdoc, alloc) == nil)
-		defer edit.destroy(&bov)
-		_, _ = edit.set_path(&bov, {tape.Name("a")}, edit.val_int(2))
-		mem.arena_init(&ba, backing[:])
-		bspec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
-		bres, bcerr := edit.commit_binary(&bov, &bspec, {}, mem.arena_allocator(&ba))
-		testing.expect(t, bcerr == nil && len(bres.bytes) == len(bsrc))
-	}
 }
 
 // Splices given in any order apply as they do sorted, ties at one `lo` (an insertion before a replacement, a move block
@@ -984,7 +949,7 @@ splice_order_does_not_change_the_result :: proc(t: ^testing.T) {
 @(private = "file")
 fold_attr_name_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, ext: ^tape.Format_Ext) -> (string, bool) {
 	if tok.spelling & tape.SPELLING_DECODE == 0 {
-		return mm_decode(src, tok, buf, ext)
+		return mt.decode_markup(src, tok, buf, ext)
 	}
 	n := int(tok.n)
 	if len(buf) < n {
@@ -1002,15 +967,21 @@ fold_attr_name_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u
 materialize_decodes_name_decodes_attribute :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
-	fold_fmt := MOCK_HTML_FMT
+	fold_fmt := MOCK_JSON_FMT
+	fold_fmt.facts += {.Attribute}
 	fold_fmt.decode = fold_attr_name_decode
+	fold_fmt.room = mt.room_markup
 
-	doc, derr := mm_build(transmute([]u8)string(`<div ID="main">hi</div>`), true, alloc)
-	testing.expect_value(t, derr, nil)
-	defer tape.destroy_document(&doc)
-	doc.format = &fold_fmt
-	testing.expect(t, len(doc.facts) == 1 && doc.facts[0].kind == .Attribute)
-	doc.facts[0].marks = {.Name_Decodes}
+	src := transmute([]u8)string(`<div ID="main">hi</div>`)
+	nodes := [3]tape.Node{
+		{lo = 0, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 1, n = 3, kind = .String, role = .Key},
+		{lo = 15, n = 2, kind = .String, role = .Value},
+	}
+	facts := [1]tape.Fact{
+		{lo = 5, n = 9, node = 2, kind = .Attribute, spelling = 2, marks = {.Name_Decodes}},
+	}
+	doc := tape.Document{src = src, nodes = nodes[:], facts = facts[:], format = &fold_fmt, present = {.Attribute}, root_close = u64(len(src))}
 
 	ov: edit.Overlay
 	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)

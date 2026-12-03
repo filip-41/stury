@@ -1,5 +1,5 @@
 // Odin code generation: frame-machine type, struct, array, union, distinct, and enum emission.
-package model
+package gen
 
 import "base:runtime"
 import "core:slice"
@@ -51,13 +51,17 @@ step_node :: proc(s: ^Source, fi: int) {
 		frame_refused(s, keyword)
 		return
 	}
+	if n.array >= 0 && .Array in n.kinds && len(s.d.arrays[n.array].keys) > 0 {
+		frame_refused(s, "primaryKey" if s.d.arrays[n.array].keys[0].primary else "uniqueKeys")
+		return
+	}
 	if odin_judged(s, &n) {
 		s.frames[fi] = Odin_Frame{kind = .Judged, i = f.i, hint = f.hint, held = f.held}
 		return
 	}
 	kinds := widened(n.kinds)
 	one, count := rules.Kind.Null, 0
-	for k in kinds_apart(kinds) { one, count = k, count + 1 }
+	for k in kinds_apart(s, kinds) { one, count = k, count + 1 }
 	switch {
 	case n.has_enum || n.const_of != nil:
 		s.res = enum_spelled(s, f.i, f.hint)
@@ -69,7 +73,7 @@ step_node :: proc(s: ^Source, fi: int) {
 		pop(&s.frames)
 	case count == 0:
 		frame_refused(s, "false")
-	case kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0:
+	case (kinds >= rules.EVERY_JSON_KIND && (!s.has_bytes || kinds == rules.EVERY_KIND)) && n.rules == {} && n.array < 0 && n.object < 0:
 		s.imports += {.Rules}
 		s.res = {type = "rules.Value", decl = -1}
 		pop(&s.frames)
@@ -108,7 +112,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 			o = s.d.objects[n.object]
 			kinds, plain := kinds_only(s, o.additional)
 			pattern_extra = len(o.patterns) == 1 && o.keys == rules.NONE && o.additional != rules.NONE && plain && kinds == {}
-			pattern_other = len(o.patterns) > 0 && o.additional != rules.NONE && (!plain || kinds != rules.EVERY_KIND) && !pattern_extra
+			pattern_other = len(o.patterns) > 0 && o.additional != rules.NONE && (!plain || (kinds != rules.EVERY_KIND && (s.has_bytes || kinds != rules.EVERY_JSON_KIND))) && !pattern_extra
 			x := o
 			x.keys, x.patterns, x.dependents = rules.NONE, nil, nil
 			if pattern_extra {
@@ -187,7 +191,7 @@ step_kind :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	n := &s.d.nodes[f.i]
 	r := rules_on(n.rules, f.one)
-	part := part_of(s, f.i, nil if card(kinds_apart(n.kinds)) == 1 else f.one)
+	part := part_of(s, f.i, nil if card(kinds_apart(s, n.kinds)) == 1 else f.one)
 	if f.one == .Array || f.one == .Object {
 		f.stage = 1
 		fk: Odin_Frame_Kind = .Array if f.one == .Array else .Object
@@ -201,6 +205,7 @@ step_kind :: proc(s: ^Source, fi: int) {
 	case .Bool:    out.type = "bool"
 	case .Integer: out.type, out.rules = integer_spelled(s, out.rules)
 	case .Number:  out.type = "f64" if f64_holds(out.rules) else NUMBER_TEXT
+	case .Bytes:   out.type = "[]u8"
 	case .String:
 		format := rules.format_of(out.rules.format)
 		out.type = "string"
@@ -314,7 +319,7 @@ step_object :: proc(s: ^Source, fi: int) {
 		o := s.d.objects[n.object] if n.object >= 0 else rules.Object{additional = rules.NONE, keys = rules.NONE}
 		other, forbids := o.additional, false
 		if kinds, plain := kinds_only(s, other); plain {
-			other = rules.NONE if kinds == rules.EVERY_KIND else other
+			other = rules.NONE if (kinds == rules.EVERY_KIND || (!s.has_bytes && kinds == rules.EVERY_JSON_KIND)) else other
 			forbids = kinds == {}
 		}
 		if len(o.members) == 0 && !forbids {
@@ -352,10 +357,6 @@ step_object :: proc(s: ^Source, fi: int) {
 		m := f.o.members[f.idx]
 		node := f.other if m.only_required else m.node
 		value := s.res
-		tmp := rules.Node{rules = value.rules}
-		clash := ""
-		value.rules, clash = rules.merged(&tmp, m.rules)
-		if clash != "" { odin_refuse(s, clash) }
 		if at := settled(s, odin_target(s, node)); at != rules.NONE {
 			value.rules.read_only ||= s.d.nodes[at].rules.read_only
 			value.rules.write_only ||= s.d.nodes[at].rules.write_only
@@ -434,7 +435,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 		arms := make([dynamic]Odin_Arm, s.a)
 		null := .Null in n.kinds && len(n.any_of) == 0 && len(n.one_of) == 0
 		if len(n.any_of) == 0 && len(n.one_of) == 0 {
-			for k in kinds_apart(n.kinds) {
+			for k in kinds_apart(s, n.kinds) {
 				append(&arms, Odin_Arm{f.i, k, widened({k})})
 			}
 		}
@@ -450,7 +451,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 			plain := arm.rules == {} && arm.array < 0 && arm.object < 0 && !arm.has_enum && arm.const_of == nil && len(arm.any_of) == 0 && len(arm.one_of) == 0
 			null_twice ||= len(n.one_of) > 0 && null && .Null in arm.kinds
 			switch {
-			case arm.kinds == rules.EVERY_KIND && plain && len(n.one_of) <= 1:
+			case (arm.kinds == rules.EVERY_KIND || (!s.has_bytes && arm.kinds == rules.EVERY_JSON_KIND)) && plain && len(n.one_of) <= 1:
 				s.imports += {.Rules}
 				s.res = {type = "rules.Value", decl = -1}
 				pop(&s.frames)
@@ -499,7 +500,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 	if kind, one := a.kind.?; one {
 		s.decls[f.k].arms[kind] = value
 	} else if a.kinds <= {.String, .Bool, .Integer, .Number} {
-		for sk in kinds_apart(a.kinds) {
+		for sk in kinds_apart(s, a.kinds) {
 			if sk not_in s.decls[f.k].arms { s.decls[f.k].arms[sk] = value }
 		}
 	}
@@ -627,6 +628,8 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 				listed_numbers[x] = {}
 				append(&o.numbers, x)
 			}
+		case .Bytes:
+			if .Bytes in kinds { o.kinds += {.Bytes}; o.unspelled += {.Bytes} }
 		case .Array:
 			if .Array in kinds { o.kinds += {.Array}; o.unspelled += {.Array} }
 		case .Object:

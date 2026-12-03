@@ -1,4 +1,4 @@
-// `compare` over descriptions whose members carry rules of their own, as a model describes its tagged fields.
+// `compare` over descriptions where object member rules live on dedicated child nodes (or `allOf` wrappers).
 package schema_test
 
 import "core:testing"
@@ -6,28 +6,36 @@ import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:test/util"
 
-// An object with one member `a` whose node takes `kinds`, `node_rules` on the node and `member_rules` on the member.
+// An object with one member `a` whose node takes `kinds` and `node_rules`, optionally layered with `extra_rules` via `allOf`.
 @(private = "file")
-member_description :: proc(kinds: rules.Kinds, node_rules, member_rules: rules.Rules) -> rules.Description {
+member_description :: proc(kinds: rules.Kinds, node_rules: rules.Rules, extra_rules: Maybe(rules.Rules) = nil) -> rules.Description {
 	d: rules.Description
 	d.allocator = context.allocator
 	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	append(&d.nodes, rules.Node{kinds = kinds, array = -1, object = -1, rules = node_rules})
+	if er, has := extra_rules.?; has {
+		all_of := make([]rules.Node_Index, 2)
+		all_of[0], all_of[1] = 2, 3
+		append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, all_of = all_of})
+		append(&d.nodes, rules.Node{kinds = kinds, array = -1, object = -1, rules = node_rules})
+		append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, rules = er})
+	} else {
+		append(&d.nodes, rules.Node{kinds = kinds, array = -1, object = -1, rules = node_rules})
+	}
 	members := make([]rules.Member, 1)
-	members[0] = {name = "a", node = 1, rules = member_rules}
+	members[0] = {name = "a", node = 1}
 	append(&d.objects, rules.Object{members = members, additional = rules.NONE, keys = rules.NONE})
 	return d
 }
 
 @(test)
-compare_folds_member_rules_into_their_nodes :: proc(t: ^testing.T) {
+compare_proves_layered_member_node_rules_equivalent :: proc(t: ^testing.T) {
 	util.deadline(t)
-	on_member := member_description({.Integer}, {}, {minimum = "0"})
-	defer rules.description_destroy(&on_member)
-	on_node := member_description({.Integer}, {minimum = "0"}, {})
-	defer rules.description_destroy(&on_node)
+	layered := member_description({.Integer}, {}, rules.Rules{minimum = "0"})
+	defer rules.description_destroy(&layered)
+	direct := member_description({.Integer}, {minimum = "0"})
+	defer rules.description_destroy(&direct)
 
-	cmp, err := schema.compare(&on_member, &on_node)
+	cmp, err := schema.compare(&layered, &direct)
 	defer schema.comparison_destroy(&cmp)
 	testing.expect_value(t, err, nil)
 	testing.expectf(t, cmp.old_in_new.verdict == .Yes, "old in new: %v %q", cmp.old_in_new.verdict, cmp.old_in_new.reason)
@@ -35,16 +43,15 @@ compare_folds_member_rules_into_their_nodes :: proc(t: ^testing.T) {
 }
 
 @(test)
-compare_names_a_member_whose_rules_clash_with_its_node :: proc(t: ^testing.T) {
+compare_rejects_narrowed_member_patterns :: proc(t: ^testing.T) {
 	util.deadline(t)
-	plain := member_description({.String}, {}, {})
+	plain := member_description({.String}, {})
 	defer rules.description_destroy(&plain)
-	clashing := member_description({.String}, {pattern = "^a"}, {pattern = "^b"})
+	clashing := member_description({.String}, {pattern = "^a"}, rules.Rules{pattern = "^b"})
 	defer rules.description_destroy(&clashing)
 
 	cmp, err := schema.compare(&plain, &clashing)
 	defer schema.comparison_destroy(&cmp)
 	testing.expect_value(t, err, nil)
-	testing.expectf(t, cmp.old_in_new.verdict != .Yes, "the clashing member's rules were dropped")
-	if cmp.old_in_new.verdict == .Unknown { testing.expect_value(t, cmp.old_in_new.reason, "a") }
+	testing.expectf(t, cmp.old_in_new.verdict != .Yes, "the layered member's patterns were dropped")
 }

@@ -31,8 +31,7 @@ Sample_Sink :: #type proc(doc: ^tape.Document, user: rawptr)
 
 @(private = "file")
 Part :: struct {
-	node:  rules.Node_Index,
-	extra: ^rules.Rules,
+	node: rules.Node_Index,
 }
 
 @(private = "file")
@@ -194,16 +193,17 @@ through_node :: proc(s: ^Path_Search, node: rules.Node_Index, depth: int, steps:
 eval_sample :: proc(g: ^Gen, plan: ^check.Plan, v: rules.Value, single_fail: bool) -> bool {
 	if g.eval != nil { mem.dynamic_arena_reset(g.eval) }
 	a := g.eval_a if g.eval != nil else g.backing
-	ok: bool
-	g.doc, ok = value_to_tape(v, &g.tokens, a)
-	if !ok { return false }
 	sink: check.Sink
 	if single_fail { check.sink_init(&sink, a) }
 	defer if single_fail { check.sink_destroy(&sink) }
-	res := check.check_document(&g.doc, plan, {}, &sink if single_fail else nil, a)
+	res := check.check_value(v, plan, {}, &sink if single_fail else nil, a)
 	valid := res.valid
 	check.result_destroy(&res)
-	return (!valid && len(sink.entries) == 1) if single_fail else valid
+	passed := (!valid && len(sink.entries) == 1) if single_fail else valid
+	if !passed { return false }
+	ok: bool
+	g.doc, ok = value_to_tape(v, &g.tokens, a)
+	return ok
 }
 
 @(private = "file")
@@ -230,61 +230,37 @@ spend :: proc(g: ^Gen, n: int) -> bool { g.room -= n; return g.room >= 0 }
 takes :: proc "contextless" (k: rules.Kinds, of: rules.Kind) -> bool { return of in k || (of == .Integer && .Number in k) }
 
 @(private = "file")
-Flatten_Seen :: struct {
-	inline_buf: [16]rules.Node_Index,
-	inline_n:   int,
-	overflow:   map[rules.Node_Index]struct{},
-}
+FLATTEN_DEDUP_FROM :: 32
 
 @(private = "file")
-flatten_seen_add :: proc(seen: ^Flatten_Seen, node: rules.Node_Index, a: runtime.Allocator) -> bool {
-	if seen.overflow.allocator.procedure == nil {
-		for x in seen.inline_buf[:seen.inline_n] {
-			if x == node { return false }
-		}
-		if seen.inline_n < len(seen.inline_buf) {
-			seen.inline_buf[seen.inline_n] = node
-			seen.inline_n += 1
-			return true
-		}
-		seen.overflow = make(map[rules.Node_Index]struct{}, 32, a)
-		for x in seen.inline_buf { seen.overflow[x] = {} }
-	}
-	if node in seen.overflow { return false }
-	seen.overflow[node] = {}
-	return true
-}
-
-@(private = "file")
-flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^Flatten_Seen, start: rules.Node_Index) -> bool {
-	if start == rules.NONE { return true }
-	stack := make([dynamic]rules.Node_Index, 0, 16, g.scratch)
-	children := make([dynamic]rules.Node_Index, 0, 8, g.scratch)
-	append(&stack, start)
-	for len(stack) > 0 {
-		cur := pop(&stack)
-		if cur == rules.NONE || !flatten_seen_add(seen, cur, g.scratch) { continue }
-		append(out, Part{node = cur})
-		n := &g.d.nodes[cur]
-		clear(&children)
-		if r, ok := n.ref.?; ok { append(&children, r) }
-		if r, ok := n.dynamic_ref.?; ok { append(&children, r) }
-		for a in n.all_of { append(&children, a) }
-		for arms in ([2][]rules.Node_Index{n.any_of, n.one_of}) {
-			if len(arms) > 0 { append(&children, arms[below(g, len(arms))]) }
-		}
-		if test, ok := n.cond.test.?; ok {
-			then, has_then := n.cond.then.?
-			other, has_other := n.cond.other.?
-			if below(g, 2) == 0 {
-				append(&children, test)
-				if has_then { append(&children, then) }
-			} else if has_other {
-				append(&children, other)
+flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^map[rules.Node_Index]struct{}, node: rules.Node_Index, hops: int) -> bool {
+	if node == rules.NONE { return true }
+	if len(out^) >= FLATTEN_DEDUP_FROM {
+		if seen.allocator.procedure == nil {
+			seen^ = make(map[rules.Node_Index]struct{}, 64, g.scratch)
+			for prev in out^ {
+				if prev.node != rules.NONE { seen^[prev.node] = {} }
 			}
 		}
-		for i := len(children) - 1; i >= 0; i -= 1 {
-			append(&stack, children[i])
+		if node in seen^ { return true }
+		seen^[node] = {}
+	}
+	if hops > 128 { return false }
+	append(out, Part{node = node})
+	n := &g.d.nodes[node]
+	if r, ok := n.ref.?; ok && !flatten_parts(g, out, seen, r, hops + 1) { return false }
+	if r, ok := n.dynamic_ref.?; ok && !flatten_parts(g, out, seen, r, hops + 1) { return false }
+	for a in n.all_of { if !flatten_parts(g, out, seen, a, hops + 1) { return false } }
+	for arms in ([2][]rules.Node_Index{n.any_of, n.one_of}) {
+		if len(arms) > 0 && !flatten_parts(g, out, seen, arms[below(g, len(arms))], hops + 1) { return false }
+	}
+	if test, ok := n.cond.test.?; ok {
+		then, has_then := n.cond.then.?
+		other, has_other := n.cond.other.?
+		if below(g, 2) == 0 {
+			if !flatten_parts(g, out, seen, test, hops + 1) || (has_then && !flatten_parts(g, out, seen, then, hops + 1)) { return false }
+		} else if has_other && !flatten_parts(g, out, seen, other, hops + 1) {
+			return false
 		}
 	}
 	return true
@@ -297,10 +273,9 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 	}
 	if depth < -6 || !spend(g, 1) { return }
 	all := make([dynamic]Part, g.scratch)
-	seen: Flatten_Seen
+	seen: map[rules.Node_Index]struct{}
 	for p in given {
-		if p.extra != nil { append(&all, Part{node = rules.NONE, extra = p.extra}) }
-		if !flatten_parts(g, &all, &seen, p.node) { return }
+		if !flatten_parts(g, &all, &seen, p.node, 0) { return }
 	}
 	for p in all {
 		if p.node == rules.NONE { continue }
@@ -314,7 +289,7 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 	candidates: [rules.Kind]bool
 	count := 0
 	for k in rules.Kind {
-		candidates[k] = depth > 0 || (k != .Array && k != .Object)
+		candidates[k] = k != .Bytes && (depth > 0 || (k != .Array && k != .Object))
 		for p in all { candidates[k] &&= p.node == rules.NONE || takes(g.d.nodes[p.node].kinds, k) }
 		count += int(candidates[k])
 	}
@@ -329,13 +304,13 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 	list := make([dynamic]^rules.Rules, g.scratch)
 	for &p in all {
 		if p.node != rules.NONE { append(&list, &g.d.nodes[p.node].rules) }
-		if p.extra != nil { append(&list, p.extra) }
 	}
 	switch kind {
 	case .Null:            return rules.Null{}, true
 	case .Bool:            return below(g, 2) == 0, true
 	case .Integer, .Number: return draw_number(g, list[:], kind == .Integer)
 	case .String:          return draw_string(g, list[:])
+	case .Bytes:           return rules.Bytes(nil), false
 	case .Array:           return draw_array(g, list[:], all[:], depth)
 	case .Object:          return draw_object(g, all[:], list[:], depth)
 	}
@@ -640,7 +615,7 @@ add_block_members :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, b: ^rules.Objec
 		e := obj_entry(g, entries, m.name)
 		if e == nil { return }
 		e.required ||= m.required
-		if !m.only_required { append(&e.parts, Part{node = m.node, extra = &m.rules}) }
+		if !m.only_required { append(&e.parts, Part{node = m.node}) }
 	}
 }
 
@@ -667,8 +642,8 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 				if dn, has_dn := dep.node.?; has_dn && !seen_deps[dn] {
 					seen_deps[dn] = true
 					dep_parts := make([dynamic]Part, g.scratch)
-					dep_seen: Flatten_Seen
-					if flatten_parts(g, &dep_parts, &dep_seen, dn) {
+					dep_seen: map[rules.Node_Index]struct{}
+					if flatten_parts(g, &dep_parts, &dep_seen, dn, 0) {
 						for dp in dep_parts {
 							if dp.node == rules.NONE { continue }
 							if !takes(g.d.nodes[dp.node].kinds, .Object) { g.culprit = dp.node; return }
@@ -774,7 +749,8 @@ draw_key_text :: proc(g: ^Gen, blocks: []^rules.Object, i: int) -> string {
 
 @(private = "file")
 break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
-	v := clone_val(root, g.scratch)
+	v, cerr := rules.clone_value(root, g.scratch, g.scratch, copy_strings = false)
+	if cerr != nil { return false }
 	at := &v
 	for {
 		#partial switch &x in at^ {
@@ -822,24 +798,6 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 		at^ = old
 	}
 	return false
-}
-
-@(private = "file")
-clone_val :: proc(v: rules.Value, allocator: runtime.Allocator, depth := 0) -> rules.Value {
-	if depth > 64 { return v }
-	#partial switch x in v {
-	case []rules.Value:
-		cp, err := make([]rules.Value, len(x), allocator)
-		if err != nil { return v }
-		for e, i in x { cp[i] = clone_val(e, allocator, depth + 1) }
-		return cp
-	case []rules.Member_Value:
-		cp, err := make([]rules.Member_Value, len(x), allocator)
-		if err != nil { return v }
-		for m, i in x { cp[i] = {key = m.key, value = clone_val(m.value, allocator, depth + 1)} }
-		return cp
-	}
-	return v
 }
 
 @(private = "file")

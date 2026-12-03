@@ -196,7 +196,7 @@ dump_mode :: #force_no_inline proc(
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fy, err_out,
-		SLOP, false, SPLIT_FAST, false,
+		SLOP, .None, SPLIT_FAST, false,
 		fast_buf_state, fast_sync_cursor, grow, fast_has_err,
 		ops_write.fast_put_null, ops_write.fast_put_bool, ops_write.fast_put_i64, ops_write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, dump_put_raw_number,
 		put_string_inline, put_string_sync,

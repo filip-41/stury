@@ -2,11 +2,8 @@ package typed
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
-
-#assert(size_of(time.Time) == size_of(i64) && offset_of(time.Time, _nsec) == 0)
 
 // Format-agnostic direct marshaler specialized at compile time on format emitter callbacks.
 // Keeps `Plan`, `Record`, and `Meta` private to `package typed` while allowing formats (JSON, CBOR, etc.)
@@ -631,7 +628,7 @@ marshal_direct :: proc(
 				}
 			case .Map:
 				raw := (^runtime.Raw_Map)(va)^
-				mlen := runtime.map_len(raw)
+				mlen := raw_map_len(raw)
 				if mlen == 0 {
 					p, _ = open_container(p, true, 0, true)
 				} else {
@@ -677,7 +674,7 @@ marshal_direct :: proc(
 						}
 						init_aux: u32
 						p, init_aux = open_container(p, true, u64(mlen), false)
-						cur = Direct_Frame{r = vf, at = va, left = runtime.map_cap(raw), step = 0, aux = init_aux, mode = .Map}
+						cur = Direct_Frame{r = vf, at = va, left = raw_map_cap(raw), step = 0, aux = init_aux, mode = .Map}
 					}
 				}
 			case .Bit_Set:
@@ -838,13 +835,13 @@ direct_put_flat_string_map :: #force_no_inline proc(
 		return buf, p, limit, true, false
 	}
 
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
+	ks, vs, hs, _, _ := raw_map_kvh_data(raw, info)
 	keys_arr, vals_i64, vals_str := ([^]string)(ks), ([^]i64)(vs), ([^]string)(vs)
 	buf, p, limit := buf0, p0, limit0
 	aux: u32
 	when SORTED {
 		inline_items: [64]Direct_Str_Sort_Item = ---
-		items, heap_items, cerr := direct_collect_sorted_str_slots(LEN_FIRST, inline_items[:], keys_arr, hs, mlen, runtime.map_cap(raw), allocator)
+		items, heap_items, cerr := direct_collect_sorted_str_slots(LEN_FIRST, inline_items[:], keys_arr, hs, mlen, raw_map_cap(raw), allocator)
 		if cerr != nil {
 			return buf, p, limit, true, cerr
 		}
@@ -866,8 +863,8 @@ direct_put_flat_string_map :: #force_no_inline proc(
 	} else {
 		_ = allocator
 		p, aux = open_container(p, true, u64(mlen), false)
-		for i in 0 ..< runtime.map_cap(raw) {
-			if !runtime.map_hash_is_valid(hs[i]) {
+		for i in 0 ..< raw_map_cap(raw) {
+			if !raw_map_hash_valid(hs[i]) {
 				continue
 			}
 			ok, stop: bool
@@ -898,9 +895,9 @@ direct_step_map :: #force_no_inline proc(
 	m := &plan.meta[rec.meta]
 	info := m.map_info
 	raw := (^runtime.Raw_Map)(at)^
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
+	ks, vs, hs, _, _ := raw_map_kvh_data(raw, info)
 	i := step
-	for i < left && !runtime.map_hash_is_valid(hs[i]) {
+	for i < left && !raw_map_hash_valid(hs[i]) {
 		i += 1
 	}
 	if i >= left {
@@ -908,7 +905,7 @@ direct_step_map :: #force_no_inline proc(
 		return step, aux, buf, p, limit, nil, 0, .Closed
 	}
 	step = i + 1
-	key := runtime.map_cell_index_dynamic(ks, info.ks, uintptr(i))
+	key := raw_map_cell_index(ks, info.ks, uintptr(i))
 	if uintptr(p) > uintptr(limit) {
 		buf, p, limit = grow(w, buf, p, slop, slop)
 	}
@@ -923,7 +920,7 @@ direct_step_map :: #force_no_inline proc(
 		return step, aux, buf, p, limit, nil, 0, .Refused
 	}
 	p = put_key_after(p)
-	return step, aux, buf, p, limit, element_of(rec), runtime.map_cell_index_dynamic(vs, info.vs, uintptr(i)), .Value
+	return step, aux, buf, p, limit, element_of(rec), raw_map_cell_index(vs, info.vs, uintptr(i)), .Value
 }
 
 // Emits all remaining set bits of a `.Bit_Set` frame in one tight loop, then closes the sequence.
@@ -1063,7 +1060,7 @@ direct_put_rare_scalar :: #force_no_inline proc(
 		return nbuf, np, nlimit, .None if ok else .No_Spelling, nil
 	case .Time:
 		when RAW_TIME {
-			np, pok := put_rare(p, {.Time, u64((^time.Time)(va)^._nsec), ""})
+			np, pok := put_rare(p, {.Time, u64(time_nsec_ptr(va)), ""})
 			if !pok {
 				return buf, np, limit, .No_Spelling, nil
 			}

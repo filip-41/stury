@@ -534,6 +534,7 @@ resolve_struct_field_path :: proc(ti: ^runtime.Type_Info, pointer, tag_key: stri
 			case ^runtime.Type_Info_Slice:                        cur_ti = v.elem
 			case ^runtime.Type_Info_Dynamic_Array:                cur_ti = v.elem
 			case ^runtime.Type_Info_Array:                        cur_ti = v.elem
+			case ^runtime.Type_Info_Enumerated_Array:             if !v.is_sparse { cur_ti = v.elem } else { return nil, "", false }
 			case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array: cur_ti = v.elem
 			case ^runtime.Type_Info_Map:                          cur_ti = v.value
 			case: return nil, "", false

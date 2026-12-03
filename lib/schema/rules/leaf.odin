@@ -137,15 +137,20 @@ kind_mask :: proc "contextless" (k: Value_Kind) -> Kinds {
 	case .True, .False: return {.Bool}
 	case .Number:       return {.Integer, .Number}
 	case .String:       return {.String}
+	case .Bytes:        return {.Bytes}
 	}
 	return {}
 }
 
 // `err` is set when an allocation failed, `refused` names the keyword the leaf cannot judge.
 @(require_results)
-leaf_of :: proc(n: ^Node, edge: Rules, allocator := context.allocator, programs: ^Programs = nil, scratch := context.allocator, automaton := true) -> (l: Leaf, refused: string, err: runtime.Allocator_Error) {
-	r, clash := merged(n, edge)
-	if clash != "" { return {}, clash, nil }
+leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, programs: ^Programs = nil, scratch := context.allocator, automaton := true) -> (l: Leaf, refused: string, err: runtime.Allocator_Error) {
+	r := n.rules
+	if edge != {} {
+		clash: string
+		r, clash = merged(n, edge)
+		if clash != "" { return {}, clash, nil }
+	}
 	l, refused, err = kept_leaf(r, n.kinds, allocator, programs, scratch, automaton)
 	l.integer_spelled = n.integer_spelled
 	l.has_enum, l.constant = n.const_of != nil || n.has_enum, n.const_of != nil
@@ -295,6 +300,14 @@ judge_string :: proc(l: ^Leaf, text: string, scratch: ^regex.Scratch, steps: u64
 	return
 }
 
+@(require_results)
+judge_bytes :: proc "contextless" (l: ^Leaf, data: []u8) -> (fails: Failures) {
+	n := u64(len(data))
+	if n < l.min_length { fails += {.Too_Short} }
+	if n > l.max_length { fails += {.Too_Long} }
+	return
+}
+
 // The failures of `l` for a container of kind `want`, before its members are counted. A leaf's `enum` holds only
 // scalars, so no container is a member.
 @(require_results)
@@ -315,7 +328,7 @@ judge_count ::#force_inline proc "contextless" (n, low, high: u64) -> (fails: Fa
 @(private = "file", rodata)
 KIND_NAMES := [Kind]string {
 	.Null = "null", .Bool = "boolean", .Integer = "integer", .Number = "number",
-	.String = "string", .Array = "array", .Object = "object",
+	.String = "string", .Bytes = "bytes", .Array = "array", .Object = "object",
 }
 
 @(require_results)
@@ -337,8 +350,8 @@ operand_text :: proc(l: ^Leaf, kind: Error_Kind, members: bool, allocator: runti
 			strings.write_string(&b, KIND_NAMES[kd])
 			k += 1
 		}
-	case .Too_Short: bound(&b, true, l.min_length, "character")
-	case .Too_Long:  bound(&b, false, l.max_length, "character")
+	case .Too_Short: bound(&b, true, l.min_length, "byte" if l.kinds - {.Null} == {.Bytes} else "character")
+	case .Too_Long:  bound(&b, false, l.max_length, "byte" if l.kinds - {.Null} == {.Bytes} else "character")
 	case .Too_Few:   bound(&b, true, l.min_members if members else l.min_items, "member" if members else "element")
 	case .Too_Many:  bound(&b, false, l.max_members if members else l.max_items, "member" if members else "element")
 	case .Below_Minimum, .Above_Maximum:
@@ -406,13 +419,17 @@ bound_order :: #force_inline proc "contextless" (b: ^Bound, small: i64, is_small
 }
 
 // Canonical enum key wire format (sorted by `key_order`: length-first, then lexicographic):
-// `'s' + text` (string), `'n' / "n-" + <digits> + 'e' + <point>` (number), `"t"` / `"f"` (bool), `"z"` (null).
+// `'s' + text` (string), `'b' + bytes` (bytes), `'n' / "n-" + <digits> + 'e' + <point>` (number), `"t"` / `"f"` (bool), `"z"` (null).
 // External factor dispatch inspects `k[0]` directly.
 @(private = "file", require_results)
 enum_key :: proc(b: ^strings.Builder, kind: tape.Kind, text: string) -> bool {
 	#partial switch kind {
 	case .String:
 		strings.write_byte(b, 's')
+		strings.write_string(b, text)
+		return len(b.buf) == 1 + len(text)
+	case .Bytes:
+		strings.write_byte(b, 'b')
 		strings.write_string(b, text)
 		return len(b.buf) == 1 + len(text)
 	case .Number:
@@ -442,7 +459,8 @@ enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := cont
 	case .True:   return slice.binary_search_by(keys, "t", key_order)
 	case .False:  return slice.binary_search_by(keys, "f", key_order)
 	case .Null:   return slice.binary_search_by(keys, "z", key_order)
-	case .String: return enum_find_string(keys, text)
+	case .String: return enum_find_prefixed(keys, 's', text)
+	case .Bytes:  return enum_find_prefixed(keys, 'b', text)
 	case .Number:
 		buf: [96]u8 = ---
 		b, heap := strings.builder_from_bytes(buf[:]), false
@@ -459,7 +477,7 @@ enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := cont
 }
 
 @(private = "file", require_results)
-enum_find_string :: proc "contextless" (keys: []string, text: string) -> (int, bool) {
+enum_find_prefixed :: proc "contextless" (keys: []string, $TAG: u8, text: string) -> (int, bool) {
 	want_len := 1 + len(text)
 	lo, hi := 0, len(keys)
 	for lo < hi {
@@ -468,8 +486,8 @@ enum_find_string :: proc "contextless" (keys: []string, text: string) -> (int, b
 		ord: int
 		if len(k) != want_len {
 			ord = -1 if len(k) < want_len else 1
-		} else if k[0] != 's' {
-			ord = -1 if k[0] < 's' else 1
+		} else if k[0] != TAG {
+			ord = -1 if k[0] < TAG else 1
 		} else {
 			ord = strings.compare(k[1:], text)
 		}
@@ -498,6 +516,10 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 	status := Read_Status.Ok
 	#partial switch k {
 	case .String: text, held, status = string_text_ex(v, buf[:], scratch)
+	case .Bytes:
+		raw: []u8
+		raw, held, status = bytes_ex(v, buf[:], scratch)
+		text = string(raw)
 	case .Number:
 		number: Number_Status
 		text, owned, number = number_text_ex(v, buf[:], scratch)
@@ -510,7 +532,7 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 	if status != .Ok { return "", status }
 	need := 1
 	#partial switch k {
-	case .String: need = 1 + len(text)
+	case .String, .Bytes: need = 1 + len(text)
 	case .Number:
 		d := decimal_of(text)
 		need = 4 + len(d.head) + len(d.tail) + (len(d.wide) + 2 if d.wide != "" else 41)

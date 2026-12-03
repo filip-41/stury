@@ -193,7 +193,6 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		leaves = non_zero_make([dynamic]rules.Leaf, 0, min(64, 16 + hint / 16), allocator),
 		leaf_index = make(map[string]i32, 16 + hint / 4, tables),
 		node_leaves = make(map[Node_Leaf]i32, max(32, hint / 2), tables),
-		edge_leaves = make(map[Edge_Leaf]i32, 16, tables),
 		leaf_key = make([dynamic]u8, tables),
 		slots = make([dynamic]u32, allocator),
 		arena = arena,
@@ -237,12 +236,11 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		work := conjoin_description(&b, d, arena, tables, allocator)
 		if b.err.kind == .None {
 			p.nothing = checked_block(&b, &work, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
-			fill_checked(&b, &work, arena, 0, work.root, "", {}, nil)
+			fill_checked(&b, &work, arena, 0, work.root, "", nil)
 			fill_pending(&b, &work, arena)
 		}
-		delete(work.nodes)
-		delete(work.arrays)
-		delete(work.objects)
+		work.anchors, work.roots, work.bases, work.names = {}, {}, {}, nil
+		rules.description_destroy_shallow(&work)
 	}
 	factor_lists_destroy(&b.factor_lists)
 	mem.dynamic_arena_destroy(&member_arena)
@@ -303,7 +301,6 @@ Fill :: struct {
 	at:    i32,
 	use:   rules.Node_Index,
 	name:  string,
-	edge:  rules.Rules,
 	steps: []tape.Step,
 	scope: i32,
 	nest:  i32,
@@ -338,8 +335,7 @@ Builder :: struct {
 	leaves:       [dynamic]rules.Leaf,
 	leaf_index:   map[string]i32, // a leaf's `leaf_bytes` to its index in `leaves`, so equal leaves are kept once
 	leaf_key:     [dynamic]u8,
-	node_leaves:  map[Node_Leaf]i32, // the leaf a node judges with no edge, 0 for a trivial one
-	edge_leaves:  map[Edge_Leaf]i32, // the leaf a node judges under a non-empty edge
+	node_leaves:  map[Node_Leaf]i32, // the leaf a node judges, 0 for a trivial one
 	slots:        [dynamic]u32,
 	blocks:       map[Block_Key]i32,
 	arm_cache:    map[Arm_Key]i32,

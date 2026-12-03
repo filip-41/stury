@@ -523,7 +523,7 @@ dump_counted :: proc(m: ^model.Model($T), v: ^T, opts := model.Dump_Opts{}, allo
 	err_slot: model.Error
 	ok := model.dump_direct_raw(
 		model.model_view(m), rawptr(v), opts, nil, allocator, &w, &err_slot,
-		COUNT_MOCK_SLOP, false, true, true,
+		COUNT_MOCK_SLOP, .None, true, true,
 		cm_buf_state, cm_sync, cm_grow, cm_has_err,
 		cm_put_null, cm_put_bool, cm_put_i64, cm_put_u64, cm_put_f64, cm_put_f32, cm_put_raw_number,
 		cm_put_str_inline, cm_put_str_sync,

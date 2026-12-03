@@ -240,21 +240,21 @@ is_direct_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
 	base := runtime.type_info_base(ti)
 	#partial switch v in base.variant {
 	case ^runtime.Type_Info_Integer:
-		if v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big) {
+		if typed.is_platform_int(v) {
 			return base.size == 1 || base.size == 2 || base.size == 4 || base.size == 8
 		}
 	case ^runtime.Type_Info_Float:
-		if v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big) {
+		if typed.is_platform_float(v) {
 			return base.size == 4 || base.size == 8
 		}
 	case ^runtime.Type_Info_Boolean:
 		return true
 	case ^runtime.Type_Info_String:
-		return !v.is_cstring && v.encoding == .UTF_8
+		return typed.is_utf8_string(v)
 	case ^runtime.Type_Info_Enum:
 		eb := runtime.type_info_base(v.base)
 		if ei, ok := eb.variant.(^runtime.Type_Info_Integer); ok {
-			if ei.endianness == .Platform || ei.endianness == (.Little if ODIN_ENDIAN == .Little else .Big) {
+			if typed.is_platform_int(ei) {
 				return eb.size == 1 || eb.size == 2 || eb.size == 4 || eb.size == 8
 			}
 		}
@@ -269,7 +269,7 @@ as_direct_struct :: proc "contextless" (ti: ^runtime.Type_Info) -> (^runtime.Typ
 		return nil, false
 	}
 	base := runtime.type_info_base(ti)
-	if v, ok := base.variant.(^runtime.Type_Info_Struct); ok && v.soa_kind == .None && .raw_union not_in v.flags {
+	if v, ok := base.variant.(^runtime.Type_Info_Struct); ok && typed.is_plain_struct(v) {
 		return v, true
 	}
 	return nil, false
@@ -396,7 +396,7 @@ check_direct_struct :: proc(ti: ^runtime.Type_Info, val_ptr: rawptr, in_aot: boo
 	has_section := false
 	has_omit := false
 	for i in 0 ..< int(st.field_count) {
-		if st.usings[i] {
+		if typed.struct_field_is_using(st, i) {
 			return false
 		}
 		if st.names[i] == "_" {

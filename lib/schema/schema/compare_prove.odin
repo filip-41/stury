@@ -9,7 +9,6 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
 @(private) MAX_BRANCHES :: 32 // the disjunctive branches of one conjunction
@@ -25,6 +24,7 @@ Prover :: struct {
 	from, to:      ^Side,
 	steps:         int,
 	exhausted:     bool,
+	has_bytes:     bool,
 	why:           string,
 	running:       map[string]int,
 	patterns:      rules.Programs,
@@ -45,12 +45,27 @@ Focus :: struct {
 	taken: Maybe(rules.Value),
 }
 
+@(private = "file")
+desc_uses_bytes :: proc "contextless" (d: ^rules.Description) -> bool {
+	for &n in d.nodes {
+		if .Bytes in n.kinds && n.kinds != rules.EVERY_KIND { return true }
+		if n.has_enum {
+			for v in n.enum_of {
+				if rules.value_kind(v) == .Bytes { return true }
+			}
+		}
+		if c, has := n.const_of.?; has && rules.value_kind(c) == .Bytes { return true }
+	}
+	return false
+}
+
 @(private)
 prover_of :: proc(from, to: ^Side, scratch, backing: runtime.Allocator) -> Prover {
 	rs, rerr := regex.scratch_make(backing)
 	return {
 		from          = from,
 		to            = to,
+		has_bytes     = desc_uses_bytes(from.d) || desc_uses_bytes(to.d),
 		running       = make(map[string]int, 32, scratch),
 		patterns      = make(rules.Programs, 8, scratch),
 		re_scratch    = rs,
@@ -189,8 +204,9 @@ exotic :: proc "contextless" (n: ^rules.Node) -> bool {
 branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]rules.Node_Index, depth: int) -> bool {
 	an := nodes_of(p.from.d, ab[:], p.scratch)
 	bn := nodes_of(p.to.d, bb[:], p.scratch)
-	ka := rules.kinds_of(p.from.d, ab[:])
-	kb := rules.kinds_of(p.to.d, bb[:])
+	mask := rules.EVERY_KIND if p.has_bytes else rules.EVERY_JSON_KIND
+	ka := rules.kinds_of(p.from.d, ab[:]) & mask
+	kb := rules.kinds_of(p.to.d, bb[:]) & mask
 	if ka == {} { // a branch whose types contradict takes nothing
 		return true
 	}
@@ -368,19 +384,12 @@ finite_included :: proc(p: ^Prover, ab, a, b: []rules.Node_Index, ka: rules.Kind
 	held := true
 	for v in values {
 		mem.dynamic_arena_reset(&eval_arena)
-		tt: write.Token_Tape
-		doc, tok := value_to_tape(v, &tt, eval_alloc)
-		if !tok {
-			held = false
-			break
-		}
-		taken, known := accepts_doc(p.from, a, &doc, eval_alloc)
+		taken, known := accepts_value(p.from, a, v, eval_alloc)
 		held = known
 		if held && taken {
-			fits, decided := accepts_doc(p.to, b, &doc, eval_alloc)
+			fits, decided := accepts_value(p.to, b, v, eval_alloc)
 			held &&= fits && decided
 			if !fits && decided {
-				write.token_tape_drop(&tt)
 				prover_refuse(p, "enum")
 				if n := len(p.foci); n > 0 && slice.equal(p.foci[n - 1].a, a) && slice.equal(p.foci[n - 1].b, b) {
 					p.foci[n - 1].taken = v
@@ -388,7 +397,6 @@ finite_included :: proc(p: ^Prover, ab, a, b: []rules.Node_Index, ka: rules.Kind
 				return false
 			}
 		}
-		write.token_tape_drop(&tt)
 		if !held {
 			break
 		}
@@ -509,6 +517,19 @@ array_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^ru
 		if !included_at(p, tape.Index(i), hnodes[:], nodes_or_none(target, p.scratch), depth) {
 			return false
 		}
+	}
+	for wk in want.keys {
+		covered := false
+		for blk in blocks {
+			for hk in blk.keys {
+				if slice.equal(hk.members, wk.members) {
+					covered = true
+					break
+				}
+			}
+			if covered { break }
+		}
+		if !covered { return prover_refuse(p, "uniqueKeys") }
 	}
 	need, wanted := want.contains.?
 	needed := want.min_contains.? or_else 1
@@ -652,7 +673,6 @@ members_included :: proc(p: ^Prover, blocks: []^rules.Object, want: ^rules.Objec
 			append(&order, m.name)
 		}
 		if m.required && !required_in(blocks, names, m.name) { return prover_refuse(p, "required") }
-		if m.rules != {} && !member_rules_kept(blocks, names, m) { return prover_refuse(p, m.name) }
 	}
 	wanted := names_of_blocks({want}, p.scratch)
 	for name in order {
@@ -749,17 +769,6 @@ name_matches :: proc(p: ^Prover, expression, name: string) -> (bool, bool) {
 }
 
 @(private = "file")
-member_rules_kept :: proc(blocks: []^rules.Object, names: []Member_Names, want: rules.Member) -> bool {
-	if len(names) < len(blocks) { return false }
-	for blk, j in blocks {
-		for k := first_named(&names[j], want.name); k >= 0; k = next_named(&names[j], k) {
-			if blk.members[k].rules == want.rules { return true }
-		}
-	}
-	return false
-}
-
-@(private = "file")
 dependent_kept :: proc(p: ^Prover, blocks: []^rules.Object, want: rules.Dependent, depth: int) -> bool {
 	for blk in blocks {
 		for have in blk.dependents {
@@ -833,7 +842,7 @@ queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]ru
 		first_match, match_count := -1, 0
 		for k := first_named(&names, m.name); k >= 0; k = next_named(&names, k) {
 			n := y.members[k]
-			if n.rules == m.rules && n.required == m.required && n.only_required == m.only_required {
+			if n.required == m.required && n.only_required == m.only_required {
 				if first_match < 0 { first_match = k }
 				match_count += 1
 			}
@@ -900,6 +909,10 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 			if x.array != y.array { return false }
 		} else {
 			ax, ay := &p.from.d.arrays[x.array], &p.to.d.arrays[y.array]
+			if len(ax.keys) != len(ay.keys) { return false }
+			for kx, ki in ax.keys {
+				if kx.primary != ay.keys[ki].primary || !slice.equal(kx.members, ay.keys[ki].members) { return false }
+			}
 			if !queue_slice(work, ax.prefix, ay.prefix) || !queue_pair(work, ax.items, ay.items) ||
 				ax.min_contains != ay.min_contains || ax.max_contains != ay.max_contains ||
 				(ax.contains != nil && ax.evaluates_contains != ay.evaluates_contains) || !queue_maybe(work, ax.contains, ay.contains) {

@@ -2,6 +2,7 @@ package cbor
 
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -36,7 +37,7 @@ commit :: proc(
 		verbatim_ok = same_family && (resolved == .Cbor || ov.base.format == as(resolved)),
 		allocator   = allocator,
 	}
-	flags: edit.Binary_Flags
+	flags: binary.Compose_Flags
 	if same_family {
 		flags += {.Same_Family}
 	}
@@ -49,7 +50,7 @@ commit :: proc(
 	if resolved == .Length_First {
 		flags += {.Length_First}
 	}
-	bspec := edit.Binary_Spec{
+	bspec := binary.Compose_Spec{
 		target         = as(resolved),
 		flags          = flags,
 		head_len       = cbor_head_len,
@@ -64,7 +65,7 @@ commit :: proc(
 		validate       = cbor_edit_validate,
 		data           = &ctx,
 	}
-	return edit.commit_binary(ov, &bspec, opts, allocator)
+	return binary.commit(ov, &bspec, opts, allocator)
 }
 
 commit_document :: proc(
@@ -213,7 +214,7 @@ cbor_emit_base_tags :: proc(doc: ^tape.Document, base_node: tape.Node_Index, str
 		return nil
 	}
 	if read_as_cbor(doc) && !strict && .Held not_in doc.flags {
-		tlo, ilo, _ := edit.binary_item_span(doc, base_node)
+		tlo, ilo, _ := binary.item_span(doc, base_node)
 		if tlo < ilo {
 			append(out, ..doc.src[tlo:ilo]) or_return
 		}
@@ -322,13 +323,13 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 				}
 			}
 			if cc.verbatim_ok && .Held not_in doc.flags {
-				tlo, _, ihi := edit.binary_item_span(doc, ref_bn)
+				tlo, _, ihi := binary.item_span(doc, ref_bn)
 				append(out, ..doc.src[tlo:ihi]) or_return
 				return nil
 			}
 			return write_base_subtree(doc, cc.spec, ref_bn, dropped, cc.allocator, out)
 		}
-		tlo, ilo, ihi := edit.binary_item_span(doc, ref_bn)
+		tlo, ilo, ihi := binary.item_span(doc, ref_bn)
 		cbor_emit_tags(data, doc, n, ref_bn, tlo, ilo, dropped, out) or_return
 		if cc.verbatim_ok && .Held not_in doc.flags {
 			append(out, ..doc.src[ilo:ihi]) or_return
@@ -342,7 +343,7 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 	tag_base := base_node if base_node != tape.NO_NODE else n.base
 	tlo, ilo: u64 = tape.NO_BYTE, tape.NO_BYTE
 	if tag_base != tape.NO_NODE {
-		tlo, ilo, _ = edit.binary_item_span(doc, tag_base)
+		tlo, ilo, _ = binary.item_span(doc, tag_base)
 	}
 	cbor_emit_tags(data, doc, n, tag_base, tlo, ilo, dropped, out) or_return
 

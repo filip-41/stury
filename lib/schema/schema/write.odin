@@ -101,7 +101,7 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 
 	if d.nodes[d.root].kinds == {} {
 		tw_bool(&w.tw, false)
-	} else if sw_enter_node(&w, d.root, nil, true) {
+	} else if sw_enter_node(&w, d.root, true) {
 		sw_run(&w)
 	}
 	if w.oom || w.refused != "" || w.tw.err != nil {
@@ -217,7 +217,7 @@ sw_step_list :: proc(w: ^Schema_Writer, f: ^Node_Frame, key: string, list: []rul
 		for int(f.idx) < len(list) && !w.oom && w.tw.err == nil {
 			child := list[f.idx]
 			f.idx += 1
-			if sw_enter_schema(w, child, nil) { return true }
+			if sw_enter_schema(w, child) { return true }
 		}
 		if w.oom || w.tw.err != nil { return false }
 		tw_close(&w.tw)
@@ -244,7 +244,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				for int(f.idx) < len(n.all_of) && !w.oom && w.tw.err == nil {
 					child := n.all_of[f.idx]
 					f.idx += 1
-					if sw_enter_schema(w, child, nil) { continue outer }
+					if sw_enter_schema(w, child) { continue outer }
 				}
 				if w.oom || w.tw.err != nil { break outer }
 				if f.format_pat != "" {
@@ -261,7 +261,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 						tw_open_object(&w.tw); sw_key(w, "not")
 						tw_open_object(&w.tw); sw_key(w, "contains")
 						f.stage = .After_Wrap_Contains
-						_ = sw_enter_schema(w, c, nil)
+						_ = sw_enter_schema(w, c)
 						continue outer
 					}
 				}
@@ -293,7 +293,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				f.idx += 1
 				if id, ok := singles[k].?; ok {
 					sw_key(w, SINGLE_KEYS[k])
-					if sw_enter_schema(w, id, nil) { continue outer }
+					if sw_enter_schema(w, id) { continue outer }
 				}
 			}
 			f.idx = 0
@@ -308,7 +308,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				f.idx = 1
 				if a.items != rules.NONE {
 					sw_key(w, "items")
-					if sw_enter_schema(w, a.items, nil) { continue outer }
+					if sw_enter_schema(w, a.items) { continue outer }
 				}
 			}
 			if !w.oom && w.tw.err == nil && f.idx == 1 {
@@ -317,7 +317,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 					f.stage = .After_Contains
 					f.idx = 0
 					sw_key(w, "contains")
-					_ = sw_enter_schema(w, c, nil)
+					_ = sw_enter_schema(w, c)
 					continue outer
 				}
 			}
@@ -343,7 +343,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 					f.container_open = true
 				}
 				sw_key_raw(w, "properties", m.name)
-				if sw_enter_schema(w, m.node, &m.rules) { continue outer }
+				if sw_enter_schema(w, m.node) { continue outer }
 			}
 			if w.oom || w.tw.err != nil { break outer }
 			if f.container_open { tw_close(&w.tw); f.container_open = false }
@@ -364,7 +364,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				p := o.patterns[f.idx]
 				f.idx += 1
 				sw_key_raw(w, "patternProperties", p.expression)
-				if sw_enter_schema(w, p.node, nil) { continue outer }
+				if sw_enter_schema(w, p.node) { continue outer }
 			}
 			if w.oom || w.tw.err != nil { break outer }
 			tw_close(&w.tw)
@@ -378,14 +378,14 @@ sw_run :: proc(w: ^Schema_Writer) {
 				f.idx = 1
 				if o.additional != rules.NONE {
 					sw_key(w, "additionalProperties")
-					if sw_enter_schema(w, o.additional, nil) { continue outer }
+					if sw_enter_schema(w, o.additional) { continue outer }
 				}
 			}
 			if !w.oom && w.tw.err == nil && f.idx == 1 {
 				f.idx = 2
 				if o.keys != rules.NONE {
 					sw_key(w, "propertyNames")
-					if sw_enter_schema(w, o.keys, nil) { continue outer }
+					if sw_enter_schema(w, o.keys) { continue outer }
 				}
 			}
 			if w.oom || w.tw.err != nil { break outer }
@@ -411,7 +411,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				if !ok { continue }
 				if !f.container_open { sw_key(w, "dependentSchemas"); tw_open_object(&w.tw); f.container_open = true }
 				sw_key_raw(w, "dependentSchemas", x.name)
-				if sw_enter_schema(w, node, nil) { continue outer }
+				if sw_enter_schema(w, node) { continue outer }
 			}
 			if w.oom || w.tw.err != nil { break outer }
 			if f.container_open { tw_close(&w.tw); f.container_open = false }
@@ -425,7 +425,7 @@ sw_run :: proc(w: ^Schema_Writer) {
 				if at == f.node || at == w.d.root || home_of(w, at) != f.node { continue }
 				if !f.container_open { sw_key(w, "$defs"); tw_open_object(&w.tw); f.container_open = true }
 				sw_key_raw(w, "$defs", sw_ref_text(w, at)[len(DEFS):])
-				if sw_enter_node(w, at, nil, false) { continue outer }
+				if sw_enter_node(w, at, false) { continue outer }
 			}
 			if w.oom || w.tw.err != nil { break outer }
 			if f.container_open { tw_close(&w.tw); f.container_open = false }
@@ -517,7 +517,6 @@ count_uses :: proc(w: ^Schema_Writer, start: rules.Node_Index, start_by_ref: boo
 		if n.object >= 0 {
 			o := w.d.objects[n.object]
 			for m in o.members {
-				if !w.asserts && m.rules.assert_format && rules.format_of(m.rules.format) != .None { w.asserts = true }
 				count_push(w, &stack_ptr, &stack_len, &stack_cap, m.node, false)
 			}
 			for p in o.patterns { count_push(w, &stack_ptr, &stack_len, &stack_cap, p.node, false) }
@@ -623,45 +622,24 @@ home_of :: proc "contextless" (w: ^Schema_Writer, j: rules.Node_Index) -> rules.
 }
 
 @(private = "file")
-sw_enter_schema :: proc(w: ^Schema_Writer, i: rules.Node_Index, extra: ^rules.Rules) -> bool {
+sw_enter_schema :: proc(w: ^Schema_Writer, i: rules.Node_Index) -> bool {
 	if w.d.nodes[i].kinds == {} { tw_bool(&w.tw, false); return false }
-	if w.uses[i] != 2 { return sw_enter_node(w, i, extra, false) }
+	if w.uses[i] != 2 { return sw_enter_node(w, i, false) }
 	tw_open_object(&w.tw)
 	sw_put_ref(w, "$ref", i)
-	if extra != nil && extra^ != {} {
-		if pat := sw_put_rules(w, extra^); pat != "" {
-			sw_key(w, "allOf")
-			tw_open_array(&w.tw)
-			tw_open_object(&w.tw)
-			sw_put(w, "pattern", pat)
-			tw_close(&w.tw)
-			tw_close(&w.tw)
-		}
-	}
 	tw_close(&w.tw)
 	return false
 }
 
 @(private = "file")
-sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, extra: ^rules.Rules, is_root: bool) -> bool {
+sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, is_root: bool) -> bool {
 	n := &w.d.nodes[i]
 	if n.kinds == {} { tw_bool(&w.tw, false); return false }
 	tw_open_object(&w.tw)
 	if is_root {
 		sw_put(w, "$schema", DIALECT_URI if w.asserts else "https://json-schema.org/draft/2020-12/schema")
 	}
-	rl: rules.Rules
-	if is_root {
-		rl = n.rules
-	} else if (extra == nil || extra^ == {}) && n.rules == {} {
-		rl = {}
-	} else {
-		edge := extra^ if extra != nil else {}
-		clash: string
-		rl, clash = rules.merged(n, edge)
-		if clash == "" && n.rules.assert_format && edge.assert_format && n.rules.format != edge.format { clash = "format" }
-		if clash != "" { sw_refuse(w, clash) }
-	}
+	rl := n.rules
 	if w.anchored {
 		if n.resource == i {
 			id_buf: [48]u8 = ---
@@ -677,11 +655,12 @@ sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, extra: ^rules.Rule
 			}
 		}
 	}
-	if n.kinds != rules.EVERY_KIND {
+	write_kinds := (n.kinds - {.Bytes}) + ({.String} if .Bytes in n.kinds else {})
+	if n.kinds != rules.EVERY_KIND && write_kinds != rules.EVERY_JSON_KIND {
 		sw_key(w, "type")
-		many := card(n.kinds) > 1
+		many := card(write_kinds) > 1
 		if many { tw_open_array(&w.tw) }
-		for t in TYPE_KINDS { if t.kinds <= n.kinds { tw_string(&w.tw, t.name) } }
+		for t in TYPE_KINDS { if t.kinds <= write_kinds { tw_string(&w.tw, t.name) } }
 		if many { tw_close(&w.tw) }
 	}
 	if n.title != "" { sw_put(w, "title", n.title) }

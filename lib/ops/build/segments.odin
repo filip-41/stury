@@ -2,7 +2,7 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -229,7 +229,7 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 		return {}, false, nil
 	}
 	if len(counts) > 0 {
-		slice.sort_by(counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+		docbuf.sort_counts(counts[:])
 		shrink(&counts)
 		doc.counts = counts[:]
 	} else {
@@ -250,7 +250,7 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 		for s in segs {
 			doc.present += s.present
 		}
-		builder_sort_facts(doc.facts)
+		docbuf.sort_facts(doc.facts)
 	}
 	joined = true
 	return
@@ -294,5 +294,5 @@ segment_facts :: proc(c: ^Segment_Facts, k: int) {
 			present += {f.kind}
 		}
 	}
-	s.present = present + builder_place_comments(c.doc, facts, len(c.doc.nodes))
+	s.present = present + docbuf.place_comments(c.doc.nodes, facts, len(c.doc.nodes))
 }

@@ -4,12 +4,40 @@ import "base:runtime"
 import "core:slice"
 import "stury:lib/core/tape"
 
-Kind :: enum u8 { Null, Bool, Integer, Number, String, Array, Object }
+Kind :: enum u8 { Null, Bool, Integer, Number, String, Bytes, Array, Object }
 Kinds :: bit_set[Kind; u8]
-EVERY_KIND :: Kinds{.Null, .Bool, .Integer, .Number, .String, .Array, .Object}
+EVERY_JSON_KIND :: Kinds{.Null, .Bool, .Integer, .Number, .String, .Array, .Object}
+EVERY_KIND :: Kinds{.Null, .Bool, .Integer, .Number, .String, .Bytes, .Array, .Object}
 Node_Index :: distinct i32
 NONE :: Node_Index(-1)
 Markup_Node :: enum u8 { Any, Attribute, Element, Text }
+
+Scalar_Kind :: enum u8 {
+	None,
+	Int8,
+	Int16,
+	Int32,
+	Int64,
+	UInt8,
+	UInt16,
+	UInt32,
+	UInt64,
+	F16,
+	F32,
+	F64,
+	Decimal,
+	Date,
+	Time,
+	Timestamp,
+}
+
+// Compact optional physical/logical scalar type metadata preserved alongside validation rules.
+Scalar_Type :: struct {
+	kind:      Scalar_Kind,
+	with_tz:   bool,
+	precision: u8,
+	scale:     u8,
+}
 
 Rules :: struct {
 	minimum, maximum:                     string,
@@ -43,6 +71,7 @@ Node :: struct {
 	integer_spelled:        bool,
 	has_enum:               bool,
 	deprecated:             bool,
+	scalar:                 Scalar_Type,
 }
 
 // Tracks how `$ref` / `$dynamicRef` / `$recursiveRef` were spelled on a node.
@@ -65,8 +94,15 @@ dynamic_keyword :: proc "contextless" (n: ^Node) -> string {
 
 Conditional :: struct { test, then, other: Maybe(Node_Index) }
 
+// Primary or unique column-tuple key constraint on an array of objects.
+Key_Constraint :: struct {
+	members: []string,
+	primary: bool,
+}
+
 Array :: struct {
 	prefix:             []Node_Index,
+	keys:               []Key_Constraint,
 	min_contains:       Maybe(u64),
 	max_contains:       Maybe(u64),
 	contains:           Maybe(Node_Index),
@@ -88,66 +124,104 @@ Pattern :: struct { expression: string, node: Node_Index }
 Dependent :: struct { name: string, required: []string, node: Maybe(Node_Index) }
 Base :: struct { steps: []tape.Step, uri: string, owner: string, target: []tape.Step }
 Anchor :: struct { name: string, resource, node: Node_Index }
+Named_Root :: struct { name: string, node: Node_Index }
+
+Json_Schema_Ext :: struct {
+	schema_uri: string,
+}
+
+Sql_Table_Ext :: struct {
+	schema_name: string,
+	table_name:  string,
+}
+
+// Optional typed dialect extension attached to a `Description`.
+Dialect_Ext :: union {
+	Json_Schema_Ext,
+	Sql_Table_Ext,
+}
 
 Member :: struct {
 	name:                    string,
-	rules:                   Rules,
 	node:                    Node_Index,
 	required, only_required: bool,
 }
 
 when size_of(int) == 8 {
+	#assert(size_of(Scalar_Type) == 4)
 	#assert(size_of(Rules) == 160)
 	#assert(size_of(Node) == 456)
-	#assert(size_of(Array) == 64)
-	#assert(size_of(Member) == 184)
+	#assert(size_of(Array) == 80)
+	#assert(size_of(Member) == 24)
 }
 
-// Compiled schema IR. Owned strings live in `texts` and child slices are allocated with `allocator`.
-// `description_destroy` frees top-level slices and `texts` but does not recursively free nested
-// `[]Value`/`[]Member_Value` inside `enum_of`, `const_of`, `default_of`, or `examples` (callers
-// store borrowed `Node_Ref`/scalars or back them with an arena).
+// Compiled schema IR. Owned strings live in `texts`, deep-cloned owned `Value` trees live in `owned_values`,
+// and child slices are allocated with `allocator`.
 Description :: struct {
-	nodes:     [dynamic]Node,
-	arrays:    [dynamic]Array,
-	objects:   [dynamic]Object,
-	texts:     [dynamic]string,
-	anchors:   [dynamic]Anchor,
-	names:     map[Node_Index]string,
-	root:      Node_Index,
-	uri:       string,
-	bases:     [dynamic]Base,
-	allocator: runtime.Allocator,
+	nodes:        [dynamic]Node,
+	arrays:       [dynamic]Array,
+	objects:      [dynamic]Object,
+	texts:        [dynamic]string,
+	anchors:      [dynamic]Anchor,
+	names:        map[Node_Index]string,
+	roots:        [dynamic]Named_Root,
+	root:         Node_Index,
+	uri:          string,
+	bases:        [dynamic]Base,
+	ext:          Dialect_Ext,
+	owned_values: [dynamic]Value,
+	allocator:    runtime.Allocator,
+}
+
+// Looks up a named root / component by name.
+@(require_results)
+find_root :: proc "contextless" (d: ^Description, name: string) -> (Node_Index, bool) {
+	if d == nil { return NONE, false }
+	for r in d.roots {
+		if r.name == name { return r.node, true }
+	}
+	return NONE, false
 }
 
 description_destroy :: proc(d: ^Description) {
 	if d == nil { return }
 	a := d.allocator
-	for n in d.nodes {
-		delete(n.any_of, a)
-		delete(n.enum_of, a)
-		delete(n.examples, a)
-		delete(n.all_of, a)
-		delete(n.one_of, a)
+	for &n in d.nodes {
+		if raw_data(n.any_of) != nil { delete(n.any_of, a) }
+		if raw_data(n.enum_of) != nil { delete(n.enum_of, a) }
+		if raw_data(n.examples) != nil { delete(n.examples, a) }
+		if raw_data(n.all_of) != nil { delete(n.all_of, a) }
+		if raw_data(n.one_of) != nil { delete(n.one_of, a) }
 	}
-	for arr in d.arrays { delete(arr.prefix, a) }
-	for o in d.objects {
-		delete(o.members, a)
-		delete(o.patterns, a)
-		for x in o.dependents { delete(x.required, a) }
-		delete(o.dependents, a)
+	for &arr in d.arrays {
+		if raw_data(arr.prefix) != nil { delete(arr.prefix, a) }
+		if raw_data(arr.keys) != nil {
+			for k in arr.keys { if raw_data(k.members) != nil { delete(k.members, a) } }
+			delete(arr.keys, a)
+		}
 	}
-	for t in d.texts { delete(t, a) }
+	for &o in d.objects {
+		if raw_data(o.members) != nil { delete(o.members, a) }
+		if raw_data(o.patterns) != nil { delete(o.patterns, a) }
+		if raw_data(o.dependents) != nil {
+			for x in o.dependents { if raw_data(x.required) != nil { delete(x.required, a) } }
+			delete(o.dependents, a)
+		}
+	}
+	for t in d.texts { if raw_data(t) != nil { delete(t, a) } }
 	for x in d.bases {
-		delete(x.steps, a)
-		delete(x.target, a)
+		if raw_data(x.steps) != nil { delete(x.steps, a) }
+		if raw_data(x.target) != nil { delete(x.target, a) }
 	}
-	delete(d.bases)
-	delete(d.nodes)
-	delete(d.arrays)
-	delete(d.objects)
-	delete(d.texts)
-	delete(d.anchors)
+	for &v in d.owned_values { value_destroy(&v, a) }
+	if cap(d.owned_values) > 0 { delete(d.owned_values) }
+	if cap(d.bases) > 0 { delete(d.bases) }
+	if cap(d.roots) > 0 { delete(d.roots) }
+	if cap(d.nodes) > 0 { delete(d.nodes) }
+	if cap(d.arrays) > 0 { delete(d.arrays) }
+	if cap(d.objects) > 0 { delete(d.objects) }
+	if cap(d.texts) > 0 { delete(d.texts) }
+	if cap(d.anchors) > 0 { delete(d.anchors) }
 	delete(d.names)
 	d^ = {}
 }

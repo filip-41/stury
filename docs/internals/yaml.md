@@ -27,7 +27,7 @@ allocation.
 - **`format.odin` & `resolve.odin`:** Scalar text styles pack directly into `tape.TEXT_STYLE` (`bits 11..13`) via
   `tape.text_style_bits` (`.Plain`, `.Single`, `.Double`, `.Literal`, `.Folded`). Explicit block scalar indentation
   (`1..127`; `0` = auto-detected) packs into `BLOCK_INDENT_MASK` (`bits 6..10` + `14..15`), staying clear of
-  `tape.SPELLING_CREDIT_EXACT` (bit 5) and `tape.TEXT_STYLE`. `Number_Spelling` aligns `Hex` (`2 == tape.NUMBER_HEX`),
+  `tape.SPELLING_SHARED` (bits `0..4`) and `tape.TEXT_STYLE`. `Number_Spelling` aligns `Hex` (`2 == tape.NUMBER_HEX`),
   `Octal` (`3 == tape.NUMBER_OCTAL`), skips `4` (`tape.NUMBER_BINARY`), keeps unquoted forms below `tape.NUMBER_TEXT`
   (`8`), and places quoted/block tagged numbers at `8..15` (`& tape.NUMBER_TEXT != 0`) so `tape.style` reads their text
   style directly. `CAPS` advertises `.Json_Numbers` for `Number_Spelling.Plain` (`0`). Built and scanned documents set

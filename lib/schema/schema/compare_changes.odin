@@ -92,7 +92,6 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			if m.required != n.required {
 				emit(&w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
 			}
-			rules_changed(&w, m.rules, n.rules)
 			pop(&w.path)
 			append(&w.ops, Walk_Op{kind = .Pop_Step, step = tape.Name(m.name)})
 			append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
@@ -242,13 +241,15 @@ kinds_text :: proc(k: rules.Kinds, scratch: runtime.Allocator) -> string {
 	for t in TYPE_KINDS {
 		if t.kinds <= k { append(&names, t.name) }
 	}
+	if .Bytes in k { append(&names, "bytes") }
 	return strings.join(names[:], "|", scratch)
 }
 
 @(private = "file")
 kinds_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
-	ka := a.kinds + ({.Integer} if .Number in a.kinds else {})
-	kb := b.kinds + ({.Integer} if .Number in b.kinds else {})
+	mask := rules.EVERY_KIND if w.forward.has_bytes else rules.EVERY_JSON_KIND
+	ka := (a.kinds + ({.Integer} if .Number in a.kinds else {})) & mask
+	kb := (b.kinds + ({.Integer} if .Number in b.kinds else {})) & mask
 	if ka == kb && a.integer_spelled == b.integer_spelled {
 		return
 	}
@@ -258,7 +259,7 @@ kinds_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 	} else if kb < ka || (ka == kb && b.integer_spelled && !a.integer_spelled) {
 		effect = .Narrows
 	}
-	emit(w, "type", kinds_text(a.kinds, w.scratch), kinds_text(b.kinds, w.scratch), effect)
+	emit(w, "type", kinds_text(a.kinds & mask, w.scratch), kinds_text(b.kinds & mask, w.scratch), effect)
 }
 
 @(private = "file")
@@ -448,6 +449,23 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 	}
 	count_changed(w, "minContains", a.min_contains.? or_else 1, b.min_contains.? or_else 1)
 	limit_changed(w, "maxContains", a.max_contains, b.max_contains)
+	if len(a.keys) + len(b.keys) > 0 {
+		same_keys := len(a.keys) == len(b.keys)
+		if same_keys {
+			for ka, i in a.keys {
+				if ka.primary != b.keys[i].primary || !slice.equal(ka.members, b.keys[i].members) {
+					same_keys = false
+					break
+				}
+			}
+		}
+		if !same_keys {
+			ba, bb: [24]u8 = ---, ---
+			effect := Effect.Unknown
+			if len(a.keys) == 0 { effect = .Narrows } else if len(b.keys) == 0 { effect = .Widens }
+			emit_numbers(w, "uniqueKeys", strconv.write_int(ba[:], i64(len(a.keys)), 10), strconv.write_int(bb[:], i64(len(b.keys)), 10), effect)
+		}
+	}
 }
 
 @(private = "file")

@@ -38,7 +38,10 @@ Capability :: enum u8 {
 	Keeps, // may return `.Keep` and `.Keep_Stubs`, delegating inner tokens via `Protocol`'s `Keeps`
 	Number_Blocks, // accepts batched numeric arrays from walks that parse numbers in bulk
 	Walk, // re-enters the walk during callbacks via its `walk: rawptr` field
-	Credits, // inspects escape credits on keys scanned in full
+	// Inspects transient escape-length credits on escaped keys via `credit: u8`. When a walk scans an escaped key
+	// whose decoded byte length is `t.n - u32(credit)` (and `credit > 0`), it sets `h.credit` immediately before
+	// delivering the key token and clears `h.credit = 0` immediately after; `0` means no exact credit is known.
+	Credits,
 	// Skips object keys consistently by column position across rows of an array (e.g., CSV/TSV), allowing a
 	// positional walk to drop skipped columns without emitting key tokens once learned from the first row. The walk
 	// adds skipped cell counts to `dropped: u64` before `.End`, learns columns only while `alike: bool` is true, and
@@ -211,6 +214,7 @@ check :: #force_inline proc "contextless" ($H: typeid) {
 	#assert(.Keeps not_in C || .Skips in C, "a hook with `.Keeps` has `.Skips`, as the walk reads its keeps where it reads its skips")
 	#assert(.Number_Blocks not_in C || .Skips not_in C, "a hook with `.Number_Blocks` answers only `Next` and `Stop`, so it has no `.Skips`")
 	#assert(.Walk not_in C || intrinsics.type_has_field(H, "walk"), "a hook with `.Walk` has a field `walk: rawptr`")
+	#assert(.Credits not_in C || intrinsics.type_has_field(H, "credit"), "a hook with `.Credits` has a field `credit: u8`")
 	#assert(.Unkeyed not_in C || .Rooms in C, "a hook with `.Unkeyed` has `.Rooms`, whose room it stores the other tokens in")
 	#assert(.Columns not_in C || .Skips in C, "a hook with `.Columns` has `.Skips`, as it passes members by `Skip`")
 	#assert(.Cell_Values not_in C || .Columns in C, "a hook with `.Cell_Values` has `.Columns`, whose replays it takes")
@@ -224,6 +228,9 @@ check :: #force_inline proc "contextless" ($H: typeid) {
 	}
 	when .Walk in C {
 		#assert(intrinsics.type_field_type(H, "walk") == rawptr, "a hook's `walk` field is a `rawptr`")
+	}
+	when .Credits in C {
+		#assert(intrinsics.type_field_type(H, "credit") == u8, "a hook's `credit` field is a `u8`")
 	}
 	when .Keeps in C {
 		check(intrinsics.type_polymorphic_record_parameter_value(K, 0))

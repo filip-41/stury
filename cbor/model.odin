@@ -171,7 +171,7 @@ dump_mode :: #force_no_inline proc(
 
 	return model.dump_direct_raw(
 		mv, v, opts, sink, allocator, fc, err_out,
-		CBOR_SLOP, true, true, NEEDS_COUNT,
+		CBOR_SLOP, .Wire, true, NEEDS_COUNT,
 		cbor_buf_state, cbor_sync_cursor, cbor_grow, cbor_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		cbor_put_text_inline, cbor_put_string_sync,
@@ -207,17 +207,16 @@ dump_noop_sep :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^
 	return buf, p, limit, false
 }
 
-// Emits a pre-validated struct field key from `plan.quoted_keys` (`'"' + name + '"' + ':'`, padded by 16 trailing bytes).
+// Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).
 @(private = "file")
 dump_put_fast_key :: #force_inline proc(fc: ^Fast_Cbor, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 	_, _, _ = fc, aux, depth
-	n := size - 3
-	if intrinsics.expect(n < 24, true) {
-		p[0] = 0x60 | u8(n)
-		return buf, p[1 + typed.put_fast_bytes(p[1:], src[1:], n):], limit
+	if intrinsics.expect(size < 24, true) {
+		p[0] = 0x60 | u8(size)
+		return buf, p[1 + typed.put_fast_bytes(p[1:], src, size):], limit
 	}
-	p[0], p[1] = 0x78, u8(n)
-	return buf, p[2 + typed.put_fast_bytes(p[2:], src[1:], n):], limit
+	p[0], p[1] = 0x78, u8(size)
+	return buf, p[2 + typed.put_fast_bytes(p[2:], src, size):], limit
 }
 
 @(private = "file")

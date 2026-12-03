@@ -1,10 +1,11 @@
 package html
 
 import "base:runtime"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 
-// Typed HTML5 unmarshaling (`unmarshal` / `unmarshal_fragment`) backed by `typed.unmarshal_doc`.
+// Typed HTML5 unmarshaling (`unmarshal` / `unmarshal_fragment`) backed by `markup.unmarshal_doc`.
 
 Unmarshal_Options :: typed.Unmarshal_Options
 Raw :: typed.Raw
@@ -39,6 +40,6 @@ html_build_doc :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator
 unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, fopts: Fragment_Options, read: Unmarshal_Options, opts: Options, caller: runtime.Allocator) -> tape.Error {
 	if spec > max(Spec) { return tape.Bad_Option{"spec"} }
 	bc := Html_Build_Ctx{spec = spec, fopts = fopts}
-	cfg := typed.Doc_Unmarshal_Config{tag = TAG, rules = &RULES, table_key = table_key_text}
-	return typed.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, html_build_doc, &bc, caller)
+	cfg := markup.Unmarshal_Config{tag = TAG, rules = &RULES, table_key = table_key_text}
+	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, html_build_doc, &bc, caller)
 }

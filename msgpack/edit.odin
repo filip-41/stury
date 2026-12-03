@@ -4,11 +4,12 @@ import "base:runtime"
 import "core:strconv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
 
-// Byte-preserving MessagePack overlay editing over `edit.commit_binary` (`edit_init`, `edit_destroy`, `commit`,
+// Byte-preserving MessagePack overlay editing over `binary.commit` (`edit_init`, `edit_destroy`, `commit`,
 // `commit_document`, `walk_fragment`), supporting `.Tag` overrides (`-128..127` / `"datetime"`), `.Bytes`, `.Raw`,
 // `.Base_Ref`, structural deltas, reorder validation, cross-spec `.Compact` upgrades, and incremental splicing.
 
@@ -39,14 +40,14 @@ commit :: proc(
 		verbatim_ok = same_family && .Held not_in ov.base.flags && (resolved != .Compact || ov.base.format == as(.Compact)),
 		allocator   = allocator,
 	}
-	bflags := edit.Binary_Flags{.No_Prefix_Tags}
+	bflags := binary.Compose_Flags{.No_Prefix_Tags}
 	if same_family {
 		bflags += {.Same_Family}
 	}
 	if resolved == .Compact {
 		bflags += {.Strict}
 	}
-	bspec := edit.Binary_Spec {
+	bspec := binary.Compose_Spec {
 		target       = as(resolved),
 		flags        = bflags,
 		head_len     = msgpack_head_len,
@@ -58,7 +59,7 @@ commit :: proc(
 		validate     = edit_validate_cb,
 		data         = &ctx,
 	}
-	return edit.commit_binary(ov, &bspec, opts, allocator)
+	return binary.commit(ov, &bspec, opts, allocator)
 }
 
 commit_document :: proc(
@@ -202,7 +203,7 @@ msgpack_spell_value :: proc(
 	doc := ov.base
 	if h == edit.NO_HANDLE {
 		if cc.verbatim_ok {
-			tlo, _, ihi := edit.binary_item_span(doc, base_node)
+			tlo, _, ihi := binary.item_span(doc, base_node)
 			append(dst, ..doc.src[tlo:ihi]) or_return
 			return nil
 		}
@@ -214,7 +215,7 @@ msgpack_spell_value :: proc(
 	}
 	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
 		if cc.verbatim_ok {
-			tlo, _, ihi := edit.binary_item_span(doc, n.base)
+			tlo, _, ihi := binary.item_span(doc, n.base)
 			append(dst, ..doc.src[tlo:ihi]) or_return
 			return nil
 		}
@@ -225,7 +226,7 @@ msgpack_spell_value :: proc(
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
 			if cc.verbatim_ok && n.base != tape.NO_NODE {
-				tlo, _, ihi := edit.binary_item_span(doc, n.base)
+				tlo, _, ihi := binary.item_span(doc, n.base)
 				append(dst, ..doc.src[tlo:ihi]) or_return
 				return nil
 			}
@@ -244,7 +245,7 @@ msgpack_spell_value :: proc(
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
 			if cc.verbatim_ok {
-				rlo, _, rhi := edit.binary_item_span(doc, n.val.base_ref)
+				rlo, _, rhi := binary.item_span(doc, n.val.base_ref)
 				append(dst, ..doc.src[rlo:rhi]) or_return
 				return nil
 			}

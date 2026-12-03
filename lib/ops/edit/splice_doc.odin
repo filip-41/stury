@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // `walk_fragment` incremental tape splice (`splice_document`).
@@ -111,8 +112,8 @@ shift_fragment_tape :: proc(
 
 	return Fragment_Tape{
 		nodes      = out_nodes,
-		facts      = take_slice(&out_facts),
-		counts     = take_slice(&out_counts),
+		facts      = docbuf.take_slice(&out_facts),
+		counts     = docbuf.take_slice(&out_counts),
 		present    = present,
 		root_close = (d.root_close - strip_bytes + base_lo) if d.root_close >= strip_bytes else base_lo,
 		allocator  = allocator,
@@ -618,7 +619,7 @@ assemble_spliced_facts :: proc(
 		running_node_delta += m.node_delta
 	}
 	copy_facts_before(old_facts, &fi, tape.NO_NODE, metas, running_node_delta, &buf, &present) or_return
-	return take_slice(&buf), present, facts_spliced, nil
+	return docbuf.take_slice(&buf), present, facts_spliced, nil
 }
 
 @(private = "file")
@@ -669,7 +670,7 @@ assemble_spliced_counts :: proc(
 		running_node_delta += m.node_delta
 	}
 	copy_counts_before(old_counts, &ci, tape.NO_NODE, running_node_delta, &buf) or_return
-	return take_slice(&buf), nil
+	return docbuf.take_slice(&buf), nil
 }
 
 @(private = "file")

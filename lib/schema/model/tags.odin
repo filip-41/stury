@@ -115,8 +115,9 @@ subject_of :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (s: Subject) {
 	if str, is_str := runtime.type_info_base(ti).variant.(^runtime.Type_Info_String); is_str && str.is_cstring { s.nilable = true }
 	base := held_base(ti)
 	#partial switch v in runtime.type_info_base(base).variant {
-	case ^runtime.Type_Info_Array:   s.length = u64(v.count)
-	case ^runtime.Type_Info_Integer: if base.size <= 8 { s.limits = LIMITS[intrinsics.count_trailing_zeros(base.size) + (0 if v.signed else 4)] }
+	case ^runtime.Type_Info_Array:            s.length = u64(v.count)
+	case ^runtime.Type_Info_Enumerated_Array: if !v.is_sparse { s.length = u64(v.count) }
+	case ^runtime.Type_Info_Integer:          if base.size <= 8 { s.limits = LIMITS[intrinsics.count_trailing_zeros(base.size) + (0 if v.signed else 4)] }
 	}
 	return
 }

@@ -231,11 +231,14 @@ start :: proc(m: ^Matcher, from: tape.Node_Index) -> (base: i32) {
 // Adds the path to frame `f`'s element, from the element at frame `base`, to `found`.
 @(private = "file")
 record :: proc(m: ^Matcher, found: ^Found, f, base: i32) {
-	lo := len(found.steps)
-	for g := f; g != base; g = m.frames[g].parent {
-		if !take_step(m) {
+	if f != base {
+		base_depth := -1 if base < 0 else int(m.frames[base].depth)
+		if steps_needed := u64(int(m.frames[f].depth) - base_depth); !take_steps(m, steps_needed) {
 			return
 		}
+	}
+	lo := len(found.steps)
+	for g := f; g != base; g = m.frames[g].parent {
 		idx := group_index(m, g)
 		if m.err != nil {
 			return
@@ -408,14 +411,6 @@ same_type :: proc(m: ^Matcher, a, b: tape.Node_Index) -> bool #no_bounds_check {
 	return names_equal(m.opts.fold, sa, sb)
 }
 
-// Whether key `k` names an element, not a run of text.
-// Invariant: `k < len(doc.nodes)`.
-@(private = "file")
-is_element :: #force_inline proc "contextless" (doc: ^tape.Document, k: tape.Node_Index) -> bool #no_bounds_check {
-	t := doc.nodes[k]
-	return t.role == .Key && !tape.is_text_key(t)
-}
-
 // The members of the whole, non-tabular `.Object` container at `at`, as written.
 // Invariant: `at < len(doc.nodes)` and `doc.nodes[at].kind == .Object`.
 @(private = "file")
@@ -430,6 +425,12 @@ children_from :: #force_inline proc "contextless" (doc: ^tape.Document, parent, 
 	return {next = tape.node_after(doc, after_value), end = parent + tape.Node_Index(doc.nodes[parent].n)}
 }
 
+@(private = "file", cold)
+next_after_container_key :: #force_no_inline proc "contextless" (doc: ^tape.Document, key, end: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
+	val := key + tape.Node_Index(doc.nodes[key].n)
+	return tape.node_after(doc, val) if val < end else end
+}
+
 // The next element of `r`, its parent, prev, index and depth unset.
 // Invariant: `r.next <= r.end <= len(doc.nodes)` and each member in `[r.next, r.end)` is a key followed by its value.
 @(private = "file")
@@ -437,12 +438,14 @@ next_element :: #force_inline proc "contextless" (doc: ^tape.Document, r: ^Child
 	for r.next + 1 < r.end {
 		key := r.next
 		kn := doc.nodes[key]
-		value := key + (tape.Node_Index(kn.n) if kn.kind > .Plain else 1)
-		if value >= r.end {
-			break
+		if intrinsics.expect(kn.kind > .Plain, false) {
+			r.next = next_after_container_key(doc, key, r.end)
+			continue
 		}
+		ok := kn.role == .Key && !tape.is_text_key(kn)
+		value := key + 1
 		r.next = tape.node_after(doc, value)
-		if kn.kind <= .Plain && is_element(doc, key) {
+		if ok {
 			return {key = key, value = value}, true
 		}
 	}
@@ -470,6 +473,34 @@ take_step :: #force_inline proc "contextless" (m: ^Matcher) -> bool {
 		return step_refill(m)
 	}
 	m.steps_rem -= 1
+	return true
+}
+
+@(private = "file")
+take_steps :: #force_inline proc "contextless" (m: ^Matcher, n: u64) -> bool {
+	if intrinsics.expect(m.steps_rem >= n, true) {
+		m.steps_rem -= n
+		return true
+	}
+	return step_refill_n(m, n)
+}
+
+@(private = "file", cold)
+step_refill_n :: #force_no_inline proc "contextless" (m: ^Matcher, n: u64) -> bool {
+	if m.opts.cancel != nil && intrinsics.atomic_load_explicit(m.opts.cancel, .Relaxed) != 0 {
+		m.err = tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
+		return false
+	}
+	need := n - m.steps_rem
+	if m.steps_left < need {
+		m.steps_rem, m.steps_left = 0, 0
+		m.err = tape.Exceeded{at = tape.NO_BYTE, kind = .Steps}
+		return false
+	}
+	m.steps_left -= need
+	chunk := min(m.steps_left, u64(1024)) if m.opts.cancel != nil else m.steps_left
+	m.steps_left -= chunk
+	m.steps_rem = chunk
 	return true
 }
 
@@ -522,7 +553,7 @@ walk_next :: proc(m: ^Matcher, base: int) -> (frame: i32, ok: bool) {
 match_list :: proc(m: ^Matcher, list: Run, f: i32, anchor: i32) -> bool {
 	for c in m.sel.complexes[list.lo:][:list.n] {
 		if match_at(m, c, int(c.compounds.n) - 1, f, anchor) {
-			return m.err == nil
+			return true
 		}
 		if m.err != nil {
 			return false
@@ -553,7 +584,7 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 		}
 		compound := m.sel.compounds[int(c.compounds.lo) + j]
 		for &t in m.sel.tests[compound.tests.lo:][:compound.tests.n] {
-			if !test(m, &t, f) || m.err != nil {
+			if !test(m, &t, f) {
 				return false
 			}
 		}

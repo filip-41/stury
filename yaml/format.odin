@@ -83,7 +83,7 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 STYLE_FLOW :: u16(1 << 13)
 
 // Explicit block-scalar indentation bits packed into bits `6..10` + `14..15` (`1..127`; `0` = auto-detected), clear
-// of `tape.SPELLING_CREDIT_EXACT` (bit 5), `tape.TEXT_STYLE` (bits `11..13`), and `tape.NUMBER_KIND` (bits `0..3`).
+// of `tape.SPELLING_SHARED` (bits `0..4`), `tape.TEXT_STYLE` (bits `11..13`), and `tape.NUMBER_KIND` (bits `0..3`).
 @(private)
 BLOCK_INDENT_MASK :: u16((0x1F << 6) | (0x3 << 14))
 
@@ -118,7 +118,7 @@ Number_Spelling :: enum u16 {
 #assert(u16(Number_Spelling.Forced_Float) & tape.NUMBER_TEXT == 0)
 #assert(u16(Number_Spelling.Quoted_Decimal) & tape.NUMBER_TEXT != 0)
 #assert(u16(max(Number_Spelling)) <= tape.NUMBER_KIND)
-#assert(BLOCK_INDENT_MASK & (tape.TEXT_STYLE | tape.NUMBER_KIND | tape.SPELLING_CREDIT_EXACT) == 0)
+#assert(BLOCK_INDENT_MASK & (tape.SPELLING_SHARED | tape.TEXT_STYLE | tape.NUMBER_KIND) == 0)
 
 @(private)
 text_style_of :: #force_inline proc "contextless" (spelling: u16) -> tape.Style {

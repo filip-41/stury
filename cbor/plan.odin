@@ -1,5 +1,6 @@
 package cbor
 
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -12,10 +13,10 @@ SEAM_LEVELS :: WALK_LEVELS - 1
 VAL_LEVELS :: 128
 
 @(private)
-Part_Plan :: build.Binary_Plan
+Part_Plan :: binary.Plan
 
 @(private)
-Pass_End :: build.Binary_Pass_End
+Pass_End :: binary.Pass_End
 
 @(private)
 Pass :: struct($S: Spec, $RELATIVE: bool, $VALIDATE: bool = false) {
@@ -97,18 +98,18 @@ pass_run :: proc(
 		} else {
 			scratch_part: build.Part
 			part = &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
-			cut := build.binary_seam_cut(plan, n)
+			cut := binary.seam_cut(plan, n)
 		}
 	}
 	for i < stop {
 		when !VALIDATE && !RELATIVE {
 			if i >= cut && d > 0 && top & FLAG_TAG == 0 && top & (FLAG_OBJECT | 1) != FLAG_OBJECT | 1 && src[i] != 0xff {
 				part.to = int(i)
-				if !build.binary_plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, FLAG_TAG) {
+				if !binary.plan_seam(plan, i, top, c, stack[:d], FLAG_OBJECT, FLAG_TAG) {
 					return .Failed
 				}
 				part = &plan.parts[len(plan.parts) - 1]
-				cut = build.binary_seam_cut(plan, n)
+				cut = binary.seam_cut(plan, n)
 			}
 		}
 		when S >= .Deterministic {
@@ -333,7 +334,7 @@ plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
 	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
 	breaks := sm.breaks[0]
 	for k in 0 ..= breaks {
-		got := build.binary_pass_complete(st, sm.runs[k] if k < breaks else INDEF_COUNT - (virtual & COUNT_MASK), COUNT_MASK, FLAG_TAG)
+		got := binary.pass_complete(st, sm.runs[k] if k < breaks else INDEF_COUNT - (virtual & COUNT_MASK), COUNT_MASK, FLAG_TAG)
 		if got.closed {
 			return true
 		}
@@ -342,7 +343,7 @@ plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
 				return true
 			}
 			st.top = st.top & ~COUNT_MASK | 1
-			if build.binary_pass_complete(st, 1, COUNT_MASK, FLAG_TAG).closed {
+			if binary.pass_complete(st, 1, COUNT_MASK, FLAG_TAG).closed {
 				return true
 			}
 		} else {
@@ -373,5 +374,5 @@ plan_parts :: proc(src: []u8, $S: Spec, want: int, plan: ^Part_Plan, runner: ^ta
 	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End { return pass_run(src, S, false, false, st, stop, plan) }
 	is_container :: proc "contextless" (b: u8) -> bool { return b >> 5 | 1 == 5 }
 	carry :: proc(st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool { return plan_carry(S, st, sm) }
-	return build.binary_plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container, start_rel, start_abs, run_rel, run_abs, carry)
+	return binary.plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container, start_rel, start_abs, run_rel, run_abs, carry)
 }

@@ -18,13 +18,14 @@ schema :: proc(m: ^Model($T), direction: Direction, allocator := context.allocat
 describe :: proc(plan: ^Type_Plan, direction: Direction, allocator: runtime.Allocator, judging: ^Applied = nil) -> (d: rules.Description, err: Error) {
 	if plan == nil || plan.root < 0 || int(plan.root) >= len(plan.nodes) { return d, Model_Error{kind = .Bad_Option, want = {text = "plan"}} }
 	init_desc(&d, allocator) or_return
-	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator, DESCRIBE_BLOCK); defer mem.dynamic_arena_destroy(&scratch_arena)
-	scratch := mem.dynamic_arena_allocator(&scratch_arena)
-	r := Reading{
-		plan = plan, d = &d, nodes = make(map[Desc_Use]rules.Node_Index, 32, scratch), shapes = make(map[i32]i32, 32, scratch),
-		direction = direction, judging = judging, allocator = allocator, scratch = scratch,
+	if rerr := reserve(&d.nodes, len(plan.nodes) + len(plan.rule_sets)); rerr != nil {
+		rules.description_destroy(&d)
+		return {}, rerr
 	}
-	d.root = desc_node_of(&r, plan.root, true, false, {})
+	r: Reading
+	reading_init(&r, plan, &d, direction, judging, allocator)
+	defer if r.scratch_owned { mem.dynamic_arena_destroy(&r.scratch_arena) }
+	d.root = desc_node_of(&r, plan.root, -1, false, {})
 	if r.failed {
 		rules.description_destroy(&d)
 		if r.refusal.kind != .None { return {}, r.refusal }
@@ -37,12 +38,58 @@ describe :: proc(plan: ^Type_Plan, direction: Direction, allocator: runtime.Allo
 @(private)
 DESCRIBE_BLOCK :: 4 << 10
 
+@(private = "file")
+Ruled_Cache :: struct { at: i32, idx: rules.Node_Index }
+
 @(private)
-Reading :: struct { plan: ^Type_Plan, d: ^rules.Description, nodes: map[Desc_Use]rules.Node_Index, shapes: map[i32]i32, failed: bool, refusal: Model_Error, direction: Direction, judging: ^Applied, allocator, scratch: runtime.Allocator }
+Reading :: struct {
+	plan:          ^Type_Plan,
+	d:             ^rules.Description,
+	plain_nodes:   [32]rules.Node_Index,
+	ruled_cache:   [32]Ruled_Cache,
+	struct_shapes: [16]i32,
+	node_shapes:   [32]i32,
+	nodes:         map[Desc_Use]rules.Node_Index,
+	shapes:        map[i32]i32,
+	scratch_arena: mem.Dynamic_Arena,
+	scratch_owned: bool,
+	failed:        bool,
+	refusal:       Model_Error,
+	direction:     Direction,
+	judging:       ^Applied,
+	allocator:     runtime.Allocator,
+	scratch:       runtime.Allocator,
+}
+
 @(private)
-Desc_Use :: struct { node: i32, nullable, not_null: bool, rule_idx: i32 }
+reading_init :: proc(r: ^Reading, plan: ^Type_Plan, d: ^rules.Description, direction: Direction, judging: ^Applied, allocator: runtime.Allocator, scratch: runtime.Allocator = {}) {
+	r.plan, r.d, r.direction, r.judging, r.allocator, r.scratch = plan, d, direction, judging, allocator, scratch
+	for i in 0 ..< min(len(plan.nodes), len(r.plain_nodes)) { r.plain_nodes[i] = rules.NONE }
+	for i in 0 ..< min(len(plan.rule_sets), len(r.ruled_cache)) { r.ruled_cache[i].idx = rules.NONE }
+	for i in 0 ..< min(len(plan.structs), len(r.struct_shapes)) { r.struct_shapes[i] = -1 }
+	for i in 0 ..< min(len(plan.nodes), len(r.node_shapes)) { r.node_shapes[i] = -1 }
+}
+
+@(private = "file")
+reading_scratch :: proc(r: ^Reading) -> runtime.Allocator {
+	if r.scratch.procedure == nil {
+		mem.dynamic_arena_init(&r.scratch_arena, r.allocator, r.allocator, DESCRIBE_BLOCK)
+		r.scratch = mem.dynamic_arena_allocator(&r.scratch_arena)
+		r.scratch_owned = true
+	}
+	return r.scratch
+}
+@(private)
+Desc_Use :: struct { node: i32, rule_idx: i32, flags: u8 }
 @(private)
 Arm_Tag :: struct { member, name: string }
+
+@(private, rodata)
+INT_SCALARS := [8]rules.Scalar_Kind{.Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64}
+@(private, rodata)
+INT_MIN_VAL := [8]i64{-128, -32768, -2147483648, -9223372036854775808, 0, 0, 0, 0}
+@(private, rodata)
+INT_MAX_VAL := [8]i64{127, 32767, 2147483647, 9223372036854775807, 255, 65535, 4294967295, 9223372036854775807}
 
 @(private, rodata)
 LIMITS := [8][2]string{
@@ -53,6 +100,65 @@ LIMITS := [8][2]string{
 F32_PAST :: "340282356779733661637539395458142568448"
 @(private)
 F64_PAST :: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792"
+
+@(private = "file")
+float_strictly_inside :: proc "contextless" (text: string, f32_kind: bool) -> bool {
+	if len(text) == 0 { return false }
+	s := text[1:] if text[0] == '-' || text[0] == '+' else text
+	int_digits := 0
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c == 'e' || c == 'E' { return false }
+		if c == '.' { break }
+		if c < '0' || c > '9' { return false }
+		int_digits += 1
+	}
+	return int_digits <= (35 if f32_kind else 300)
+}
+
+@(private = "file")
+apply_desc_rules :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, ridx: i32) {
+	edge := r.plan.rule_sets[ridx - 1]
+	if n.rules == {} {
+		n.rules = edge
+		return
+	}
+	#partial switch tn.kind {
+	case .I8 ..= .U64:
+		slot := int(tn.kind) - int(Type_Kind.I8)
+		leaf := &r.plan.leaves[ridx - 1]
+		ok_min := edge.minimum == "" || (leaf.minimum.set && leaf.minimum.whole)
+		ok_max := edge.maximum == "" || (leaf.maximum.set && leaf.maximum.whole)
+		if ok_min && ok_max {
+			out := edge
+			if edge.minimum == "" || leaf.minimum.int < INT_MIN_VAL[slot] {
+				out.minimum, out.exclusive_minimum = n.rules.minimum, false
+			}
+			if edge.maximum == "" || (slot < 7 && leaf.maximum.int > INT_MAX_VAL[slot]) {
+				out.maximum, out.exclusive_maximum = n.rules.maximum, false
+			}
+			n.rules = out
+			return
+		}
+	case .F32, .F64:
+		is_f32 := tn.kind == .F32
+		ok_min := edge.minimum == "" || float_strictly_inside(edge.minimum, is_f32)
+		ok_max := edge.maximum == "" || float_strictly_inside(edge.maximum, is_f32)
+		if ok_min && ok_max {
+			out := edge
+			if edge.minimum == "" {
+				out.minimum, out.exclusive_minimum = n.rules.minimum, true
+			}
+			if edge.maximum == "" {
+				out.maximum, out.exclusive_maximum = n.rules.maximum, true
+			}
+			n.rules = out
+			return
+		}
+	}
+	merged, refused := rules.merged(n, edge)
+	if refused != "" { r.failed, r.refusal = true, Model_Error{kind = .Bad_Tag, want = {tn.type, refused}} } else { n.rules = merged }
+}
 
 @(private)
 unwrap_node :: proc(plan: ^Type_Plan, idx: i32, not_null: bool) -> (target: i32, nullable: bool) {
@@ -66,15 +172,61 @@ unwrap_node :: proc(plan: ^Type_Plan, idx: i32, not_null: bool) -> (target: i32,
 }
 
 @(private)
-desc_node_of :: proc(r: ^Reading, idx: i32, ruled, arm: bool, tag: Arm_Tag, not_null := false) -> rules.Node_Index {
+desc_node_of :: proc(r: ^Reading, idx: i32, rule_idx: i32, arm: bool, tag: Arm_Tag, not_null := false, read_only := false, write_only := false) -> rules.Node_Index {
 	at, nullable := unwrap_node(r.plan, idx, not_null); nullable &&= !arm
-	tn := &r.plan.nodes[at]; takes_null := nullable || (tn.kind == .Union && !tn.no_nil); ridx := tn.rule_idx if ruled else 0
-	use := Desc_Use{at, takes_null, not_null, ridx}
-	if found, ok := r.nodes[use]; ok && tag.member == "" { return found }
+	tn := &r.plan.nodes[at]; takes_null := nullable || (tn.kind == .Union && !tn.no_nil)
+	ridx := tn.rule_idx if rule_idx < 0 else rule_idx
+	uflags := u8(takes_null) | (u8(not_null) << 1) | (u8(read_only) << 2) | (u8(write_only) << 3)
+	use := Desc_Use{at, ridx, uflags}
+	if tag.member == "" {
+		if uflags == 0 {
+			if ridx == 0 && int(at) < len(r.plain_nodes) {
+				if idx_hit := r.plain_nodes[at]; idx_hit != rules.NONE { return idx_hit }
+			} else if ridx > 0 && int(ridx) <= len(r.ruled_cache) {
+				e := r.ruled_cache[ridx - 1]
+				if e.idx != rules.NONE && e.at == at { return e.idx }
+			}
+		}
+		if len(r.nodes) > 0 {
+			if found, ok := r.nodes[use]; ok { return found }
+		}
+	}
 
-	index := desc_add(r, &r.d.nodes, rules.Node{array = -1, object = -1})
-	if tag.member == "" { if _, ferr := map_insert(&r.nodes, use, index); ferr != nil { r.failed = true } }
+	index := desc_add_node(r)
 	if r.failed { return 0 }
+	if tag.member == "" {
+		stored := false
+		if uflags == 0 {
+			if ridx == 0 && int(at) < len(r.plain_nodes) {
+				r.plain_nodes[at] = index
+				stored = true
+			} else if ridx > 0 && int(ridx) <= len(r.ruled_cache) && r.ruled_cache[ridx - 1].idx == rules.NONE {
+				r.ruled_cache[ridx - 1] = {at, index}
+				stored = true
+			}
+		}
+		if !stored {
+			if r.nodes.allocator.procedure == nil {
+				sc := reading_scratch(r)
+				nm, nerr := make(map[Desc_Use]rules.Node_Index, 16, sc)
+				if nerr != nil { r.failed = true; return 0 }
+				r.nodes = nm
+			}
+			if _, ferr := map_insert(&r.nodes, use, index); ferr != nil { r.failed = true; return 0 }
+		}
+	}
+
+	// Fast in-place path for non-recursive scalar leaves (avoids 456-byte stack zero/copy).
+	is_simple_leaf := r.judging == nil && tn.kind != .Slice && tn.kind != .Dynamic && tn.kind != .Array && tn.kind != .Fixed_List && tn.kind != .Bit_Set && tn.kind != .Map && tn.kind != .Struct && tn.kind != .Union && tn.kind != .Custom && tn.kind != .Bytes
+	if is_simple_leaf {
+		n := &r.d.nodes[index]
+		fill_desc_leaf(r, n, tn, not_null)
+		if nullable { n.kinds += {.Null} }
+		if ridx > 0 { apply_desc_rules(r, n, tn, ridx) }
+		n.rules.read_only ||= read_only
+		n.rules.write_only ||= write_only
+		return index
+	}
 
 	n := rules.Node{array = -1, object = -1}
 	#partial switch tn.kind {
@@ -87,27 +239,26 @@ desc_node_of :: proc(r: ^Reading, idx: i32, ruled, arm: bool, tag: Arm_Tag, not_
 		n.kinds = rules.EVERY_KIND; u := &r.plan.unions[tn.union_idx]; arms := desc_arms_of(r, u, takes_null)
 		if len(arms) == 1 { n.ref = arms[0]; delete(arms, r.allocator) } else if u.mode == .One_Match || one_match(r.judging, tn.type) { n.one_of = arms } else { n.any_of = arms }
 	case .Custom:
-		cidx := desc_node_of(r, tn.child, true, false, {})
+		cidx := desc_node_of(r, tn.child, -1, false, {})
 		if !r.failed {
 			n = r.d.nodes[cidx]
 			for s in ([?]^[]rules.Node_Index{&n.any_of, &n.all_of, &n.one_of}) { if len(s^) > 0 { s^ = clone_slice(s^, r.allocator, &r.failed) } }
 			for s in ([?]^[]rules.Value{&n.enum_of, &n.examples}) { if len(s^) > 0 { s^ = clone_slice(s^, r.allocator, &r.failed) } }
 		}
-	case: n = desc_leaf(r, tn, not_null)
+	case: fill_desc_leaf(r, &n, tn, not_null)
 	}
-	// A byte list is read and written as base64 text. Its pattern sits apart so a tag's own pattern does not clash.
+	// A byte list is read and written as base64 text or native binary bytes. Its pattern sits apart so a tag's own pattern does not clash.
 	if tn.kind == .Bytes {
 		text := desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, rules = {pattern = BASE64_PATTERN}, array = -1, object = -1})
 		n.all_of = clone_slice([]rules.Node_Index{text}, r.allocator, &r.failed)
 	}
 
 	if nullable { n.kinds += {.Null} }
-	if ridx > 0 {
-		merged, refused := rules.merged(&n, r.plan.rule_sets[ridx - 1])
-		if refused != "" { r.failed, r.refusal = true, Model_Error{kind = .Bad_Tag, want = {tn.type, refused}} } else { n.rules = merged }
-	}
+	if ridx > 0 { apply_desc_rules(r, &n, tn, ridx) }
+	n.rules.read_only ||= read_only
+	n.rules.write_only ||= write_only
 	if r.judging != nil {
-		fragments, ferr := fragments_of(r.judging, r.d, tn.type); r.failed ||= ferr != nil
+		fragments, ferr := fragments_of(r.judging, r.d, tn.type, own = true, scratch = reading_scratch(r)); r.failed ||= ferr != nil
 		if len(fragments) > 0 {
 			if len(n.all_of) > 0 {
 				combined, cerr := make([]rules.Node_Index, len(n.all_of) + len(fragments), r.allocator)
@@ -123,24 +274,33 @@ desc_node_of :: proc(r: ^Reading, idx: i32, ruled, arm: bool, tag: Arm_Tag, not_
 }
 
 @(private)
-desc_leaf :: proc(r: ^Reading, tn: ^Type_Node, not_null: bool) -> (n: rules.Node) {
-	n.array, n.object = -1, -1
+fill_desc_leaf :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, not_null: bool) {
 	#partial switch tn.kind {
 	case .String, .Email, .Uuid:                n.kinds = {.String}
-	case .Time:                                 n.kinds = {.String, .Number} // a number is seconds since the Unix epoch
+	case .Time:                                 n.kinds, n.scalar = {.String, .Number}, {kind = .Timestamp, with_tz = true} // a number is seconds since the Unix epoch
 	case .Cstring:                              n.kinds = {.String} if not_null else {.String, .Null}
 	case .Bool, .Bool_Wide:                     n.kinds = {.Bool}
-	case .I8 ..= .U64:                          lim := LIMITS[int(tn.kind) - int(Type_Kind.I8)]; n.kinds, n.rules.minimum, n.rules.maximum = {.Integer}, lim[0], lim[1]
-	case .F32:         n.kinds, n.rules = {.Number}, {minimum = "-" + F32_PAST, maximum = F32_PAST, exclusive_minimum = true, exclusive_maximum = true}
-	case .F64:         n.kinds, n.rules = {.Number}, {minimum = "-" + F64_PAST, maximum = F64_PAST, exclusive_minimum = true, exclusive_maximum = true}
+	case .I8 ..= .U64:
+		slot := int(tn.kind) - int(Type_Kind.I8)
+		lim := LIMITS[slot]
+		n.kinds, n.rules.minimum, n.rules.maximum, n.scalar = {.Integer}, lim[0], lim[1], {kind = INT_SCALARS[slot]}
+	case .F32:         n.kinds, n.rules, n.scalar = {.Number}, {minimum = "-" + F32_PAST, maximum = F32_PAST, exclusive_minimum = true, exclusive_maximum = true}, {kind = .F32}
+	case .F64:         n.kinds, n.rules, n.scalar = {.Number}, {minimum = "-" + F64_PAST, maximum = F64_PAST, exclusive_minimum = true, exclusive_maximum = true}, {kind = .F64}
 	case .Number_Text: n.kinds = {.Number} if not_null else {.Number, .Null}
-	case .Bytes, .Base64: n.kinds, n.content_encoding = {.String}, "base64"
+	case .Bytes:       n.kinds, n.content_encoding = {.Bytes, .String}, "base64"
+	case .Base64:      n.kinds, n.content_encoding = {.String}, "base64"
 	case .Hex:         n.kinds, n.content_encoding = {.String}, "base16"
-	case .Decimal:     n.kinds = {.Number, .String}
+	case .Decimal:     n.kinds, n.scalar = {.Number, .String}, {kind = .Decimal}
 	case .Enum:
 		if ei := &r.plan.enums[tn.enum_idx]; len(ei.values) == 0 { n.kinds = {} } else { n.kinds, n.enum_of, n.has_enum = {.String} if ei.by_name else {.Integer}, desc_enum_operands(r, ei), true }
 	case: n.kinds = rules.EVERY_KIND
 	}
+}
+
+@(private)
+desc_leaf :: proc(r: ^Reading, tn: ^Type_Node, not_null: bool) -> (n: rules.Node) {
+	n.array, n.object = -1, -1
+	fill_desc_leaf(r, &n, tn, not_null)
 	return
 }
 
@@ -154,7 +314,7 @@ desc_array_of :: proc(r: ^Reading, idx: i32) -> i32 {
 			if ei := &r.plan.enums[tn.enum_idx]; len(ei.values) > 0 { elem.kinds, elem.enum_of, elem.has_enum = {.String} if ei.by_name else {.Integer}, desc_enum_operands(r, ei), true }
 		} else { elem.kinds, elem.rules.minimum, elem.rules.maximum = {.Integer}, desc_decimal(r, tn.bit_lower), desc_decimal(r, tn.bit_lower + i64(tn.count) - 1) }
 		items = desc_add(r, &r.d.nodes, elem)
-	} else { items = desc_node_of(r, tn.child, true, false, {}) }
+	} else { items = desc_node_of(r, tn.child, -1, false, {}) }
 	if !r.failed { r.d.arrays[at].items = items }
 	return at
 }
@@ -162,7 +322,7 @@ desc_array_of :: proc(r: ^Reading, idx: i32) -> i32 {
 @(private)
 desc_map_of :: proc(r: ^Reading, idx: i32) -> i32 {
 	at, fresh := desc_shape(r, idx, &r.d.objects, rules.Object{additional = rules.NONE, keys = rules.NONE}); if !fresh { return at }
-	tn := &r.plan.nodes[idx]; additional := desc_node_of(r, tn.child, true, false, {}); keys := rules.NONE
+	tn := &r.plan.nodes[idx]; additional := desc_node_of(r, tn.child, -1, false, {}); keys := rules.NONE
 	if ktn := &r.plan.nodes[tn.key_node]; ktn.kind != .String && ktn.kind != .Cstring { keys = desc_add(r, &r.d.nodes, desc_key_node(r, ktn)) }
 	if !r.failed { r.d.objects[at].additional, r.d.objects[at].keys = additional, keys }
 	return at
@@ -186,18 +346,20 @@ desc_struct_of :: proc(r: ^Reading, sidx: i32, tag: Arm_Tag) -> i32 {
 		x := rules.Member{name = f.name}
 		if .Read_Only in f.flags && r.direction == .Load {
 			x.node = desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1})
-			if si.forbid_extra { x.node = desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, not = x.node, array = -1, object = -1}) }
+			if si.forbid_extra {
+				x.node = desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, rules = {read_only = true}, not = x.node, array = -1, object = -1})
+			} else if !r.failed {
+				r.d.nodes[x.node].rules.read_only = true
+			}
 		} else {
-			x.node = desc_node_of(r, f.node, false, false, {}, .Not_Null in f.flags)
-			if f.rule_idx > 0 { x.rules = r.plan.rule_sets[f.rule_idx - 1] }
+			x.node = desc_node_of(r, f.node, f.rule_idx, false, {}, .Not_Null in f.flags, .Read_Only in f.flags, .Write_Only in f.flags)
 			x.required = .Required in f.flags
 		}
-		x.rules.read_only, x.rules.write_only = .Read_Only in f.flags, .Write_Only in f.flags
 		if r.direction == .Dump { x.required = f.flags & {.Omit_Empty, .Omit_Unset} == {} }
 		if _, aerr := append(&members, x); aerr != nil { r.failed = true }
 	}
 	r.d.objects[at].members = members[:]
-	if si.capture_idx >= 0 { r.d.objects[at].additional = desc_node_of(r, r.plan.nodes[si.capture_node].child, true, false, {}) } else if si.forbid_extra && r.direction == .Load { r.d.objects[at].additional = desc_add(r, &r.d.nodes, rules.Node{array = -1, object = -1}) }
+	if si.capture_idx >= 0 { r.d.objects[at].additional = desc_node_of(r, r.plan.nodes[si.capture_node].child, -1, false, {}) } else if si.forbid_extra && r.direction == .Load { r.d.objects[at].additional = desc_add(r, &r.d.nodes, rules.Node{array = -1, object = -1}) }
 	return at
 }
 
@@ -205,15 +367,38 @@ desc_struct_of :: proc(r: ^Reading, sidx: i32, tag: Arm_Tag) -> i32 {
 desc_arms_of :: proc(r: ^Reading, u: ^Union_Info, takes_null: bool) -> []rules.Node_Index {
 	arms, aerr := make([]rules.Node_Index, len(u.arms) + (1 if takes_null else 0), r.allocator)
 	if aerr != nil { r.failed = true; return nil }
-	for arm, k in u.arms { arms[k] = desc_node_of(r, arm.node, true, true, {u.tag_key, arm.name} if u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != "" else {}) }
+	for arm, k in u.arms { arms[k] = desc_node_of(r, arm.node, -1, true, {u.tag_key, arm.name} if u.mode == .Tag && u.tag_key != "" && arm.is_struct && arm.name != "" else {}) }
 	if takes_null && !r.failed { arms[len(u.arms)] = desc_add(r, &r.d.nodes, rules.Node{kinds = {.Null}, array = -1, object = -1}) }
 	return arms
 }
 
 @(private)
 desc_shape :: proc(r: ^Reading, key: i32, list: ^[dynamic]$T, empty: T) -> (at: i32, fresh: bool) {
-	if found, ok := r.shapes[key]; ok { return found, false }
-	at = i32(desc_add(r, list, empty)); if _, ferr := map_insert(&r.shapes, key, at); ferr != nil { r.failed = true }
+	if key <= -1000 {
+		if sidx := -1000 - key; sidx >= 0 && int(sidx) < len(r.struct_shapes) {
+			if found := r.struct_shapes[sidx]; found >= 0 { return found, false }
+			at = i32(desc_add(r, list, empty))
+			if !r.failed { r.struct_shapes[sidx] = at }
+			return at, !r.failed
+		}
+	} else if key >= 0 && int(key) < len(r.node_shapes) {
+		if found := r.node_shapes[key]; found >= 0 { return found, false }
+		at = i32(desc_add(r, list, empty))
+		if !r.failed { r.node_shapes[key] = at }
+		return at, !r.failed
+	}
+	if len(r.shapes) > 0 {
+		if found, ok := r.shapes[key]; ok { return found, false }
+	}
+	at = i32(desc_add(r, list, empty))
+	if r.failed { return at, false }
+	if r.shapes.allocator.procedure == nil {
+		sc := reading_scratch(r)
+		sm, serr := make(map[i32]i32, 16, sc)
+		if serr != nil { r.failed = true; return at, false }
+		r.shapes = sm
+	}
+	if _, ferr := map_insert(&r.shapes, key, at); ferr != nil { r.failed = true }
 	return at, !r.failed
 }
 @(private)
@@ -231,6 +416,14 @@ desc_keep :: proc(r: ^Reading, s: string) -> string {
 	return text
 }
 @(private)
+desc_add_node :: proc(r: ^Reading) -> rules.Node_Index {
+	n := len(r.d.nodes)
+	if resize(&r.d.nodes, n + 1) != nil { r.failed = true; return 0 }
+	r.d.nodes[n].array = -1
+	r.d.nodes[n].object = -1
+	return rules.Node_Index(n)
+}
+@(private)
 desc_add :: proc(r: ^Reading, list: ^[dynamic]$T, x: T) -> rules.Node_Index {
 	if _, err := append(list, x); err != nil { r.failed = true; return 0 }
 	return rules.Node_Index(len(list) - 1)
@@ -243,7 +436,7 @@ clone_slice :: proc(xs: []$T, a: runtime.Allocator, failed: ^bool) -> []T {
 @(private)
 desc_key_node :: proc(r: ^Reading, ktn: ^Type_Node) -> (n: rules.Node) {
 	n = desc_leaf(r, ktn, false); if n.kinds != {.Integer} { return }
-	b, berr := strings.builder_make(0, 64, r.scratch); if berr != nil { r.failed = true; return }
+	b, berr := strings.builder_make(0, 64, reading_scratch(r)); if berr != nil { r.failed = true; return }
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "^(?:")
 	if n.has_enum {

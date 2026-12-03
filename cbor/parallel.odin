@@ -2,6 +2,7 @@ package cbor
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -25,7 +26,7 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 	fallback_fn :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> tape.Error {
 		return validate_as(src, S, false, opts, caller)
 	}
-	return build.binary_validate_parallel(src, opts, &RULES, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
+	return binary.validate_parallel(src, opts, &RULES, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
 }
 
 @(private = "file")
@@ -315,7 +316,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 		if opts.budget.steps != 0 { return build_as(src, S, true, opts, caller) }
 		return build_as(src, S, false, opts, caller)
 	}
-	return build.binary_build_parallel(src, &FORMATS[S], &RULES, opts, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
+	return binary.build_parallel(src, &FORMATS[S], &RULES, opts, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
 }
 
 @(private)
@@ -364,7 +365,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		return pass_run(src, S, false, false, st, stop, plan)
 	}
 	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part
-	n_parts, last_top, dok := build.binary_depth1_parts(src, want, opts, scratch, head_len, parts[:], Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, plan_fn, run_abs)
+	n_parts, last_top, dok := binary.depth1_parts(src, want, opts, scratch, head_len, parts[:], Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, plan_fn, run_abs)
 	if !dok {
 		return false
 	}
@@ -394,7 +395,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		end := k == d.n_parts - 1
 		top := d.last_top if end else indefinite_frame(0)
 		r := run(&w, u64(p.from), 1, top, regs, on)
-		err, astray := build.binary_typed_part_verdict(r, u64(len(d.src)), p.to, end, hk.sp, &RULES, u8(Detail.Trailing))
+		err, astray := binary.typed_part_verdict(r, u64(len(d.src)), p.to, end, hk.sp, &RULES, u8(Detail.Trailing))
 		return {err = err, astray = astray}
 	}
 	td := Typed_Data{src = src, opts = opts, n_parts = n_parts, last_top = last_top}

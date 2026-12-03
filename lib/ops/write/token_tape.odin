@@ -3,9 +3,9 @@ package write
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:slice"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -140,26 +140,12 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 	return nil
 }
 
-// Doubles `buf` to hold `extra` more elements; the hot append path stays inline and calls this only when full.
-@(private = "file", cold, require_results)
-grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allocator_Error {
-	return reserve(buf, max(len(buf) + extra, 2 * cap(buf), 64))
-}
-
 @(private = "file", require_results)
 token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: string, spelling: u16, counts_child: bool) -> Error {
 	if kind == .Close {
 		closed := t.open[t.open_depth - 1]
-		count := closed.children
-		if count >= u32(tape.MAX_CHILDREN) {
-			if _, err := append(&t.counts, tape.Child_Count{node = closed.at, count = count}); err != nil {
-				return err
-			}
-		}
+		docbuf.close_container(t.nodes[:], &t.counts, closed.at, closed.children) or_return
 		t.open_depth -= 1
-		node := &t.nodes[closed.at]
-		node.n = u32(len(t.nodes)) - u32(closed.at)
-		node.spelling = u16(min(count, u32(tape.MAX_CHILDREN)))
 		return nil
 	}
 	when size_of(int) > size_of(u32) {
@@ -180,14 +166,14 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 		}
 		node.n = u32(len(text))
 		if cap(t.texts) - texts_len < len(text) {
-			grow_for(&t.texts, len(text)) or_return
+			docbuf.grow_for(&t.texts, len(text)) or_return
 		}
 		intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
 		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
 	}
 	nodes_len := len(t.nodes)
 	if nodes_len == cap(t.nodes) {
-		if err := grow_for(&t.nodes, 1); err != nil {
+		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
 			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
 			return err
 		}
@@ -255,16 +241,9 @@ TOKEN_FORMAT := tape.Format {
 	facts     = tape.COMMENTS + {.Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute},
 	caps      = {.Json_Numbers},
 	dups      = .Last,
-	number    = proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-		n, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-		return n
-	},
-	same_text = proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-		return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-	},
-	key_hash  = proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-		return tape.text_hash(src[t.lo:][:t.n])
-	},
+	number    = docbuf.strict_number,
+	same_text = docbuf.plain_same_text,
+	key_hash  = docbuf.plain_key_hash,
 }
 
 // Borrows a `tape.Document` over `t`'s buffered tokens (valid until `token_tape_drop`; caller does not destroy it).
@@ -272,29 +251,19 @@ TOKEN_FORMAT := tape.Format {
 token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.Allocator_Error) {
 	if t.seq.framed {
 		count := t.open[0].children
-		t.nodes[0].n = u32(len(t.nodes))
-		t.nodes[0].spelling = u16(min(count, u32(tape.MAX_CHILDREN)))
-		if count >= u32(tape.MAX_CHILDREN) {
-			if len(t.counts) > 0 && t.counts[0].node == 0 {
-				t.counts[0].count = count
-			} else if _, err = append(&t.counts, tape.Child_Count{node = 0, count = count}); err != nil {
-				return {}, err
-			}
+		if count >= u32(tape.MAX_CHILDREN) && len(t.counts) > 0 && t.counts[0].node == 0 {
+			t.nodes[0].n = u32(len(t.nodes))
+			t.nodes[0].spelling = tape.MAX_CHILDREN
+			t.counts[0].count = count
+		} else {
+			docbuf.close_container(t.nodes[:], &t.counts, 0, count) or_return
 		}
 	}
-	if len(t.counts) > 1 {
-		slice.sort_by(t.counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
-	}
+	docbuf.sort_counts(t.counts[:])
 	// A fact given after the last token describes no node.
-	for len(t.facts) > 0 && int(t.facts[len(t.facts) - 1].node) >= len(t.nodes) {
-		pop(&t.facts)
-		t.present = {}
-		for f in t.facts {
-			t.present += {f.kind}
-		}
-	}
+	docbuf.trim_trailing_facts(&t.facts, &t.present, len(t.nodes))
 	if .Tag_Number in t.present {
-		token_tape_wide_tags(t) or_return
+		docbuf.resolve_wide_tags(t.texts[:], &TOKEN_FORMAT, t.facts[:], &t.ext, t.seq.allocator) or_return
 	}
 	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = &TOKEN_FORMAT, ext = t.ext, allocator = t.nodes.allocator}, nil
 }
@@ -308,28 +277,6 @@ token_tape_release :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime.
 	t.nodes, t.texts, t.counts, t.facts, t.ext = nil, nil, nil, nil, nil
 	token_tape_drop(t)
 	return doc, nil
-}
-
-// Gives each `.Wide` tag number of `t` the index in `t.ext.tag_numbers` of its number, read from its digits.
-@(private = "file", cold)
-token_tape_wide_tags :: proc(t: ^Token_Tape) -> runtime.Allocator_Error {
-	numbers: [dynamic]spell.Number
-	numbers.allocator = t.seq.allocator
-	defer delete(numbers)
-	for &f in t.facts {
-		if f.kind == .Tag_Number && .Wide in f.marks {
-			f.value_at = u32(len(numbers))
-			num, _ := spell.number_strict(t.texts[:], f.lo, f.lo + u64(f.n))
-			append(&numbers, num) or_return
-		}
-	}
-	if len(numbers) == 0 {
-		return nil
-	}
-	ext := tape.ext_make({tag_numbers = numbers[:]}, t.seq.allocator) or_return
-	free(t.ext, t.seq.allocator)
-	t.ext = ext
-	return nil
 }
 
 // Self-referential (`tokens` points into itself), so must not be copied after `tape_writer_start`.

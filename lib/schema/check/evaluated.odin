@@ -109,14 +109,14 @@ local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.N
 	}
 	if n.array >= 0 {
 		a := &d.arrays[n.array]
-		if a.contains != nil { return false, false }
+		if a.contains != nil || len(a.keys) > 0 { return false, false }
 		if a.items != rules.NONE || len(a.prefix) > 0 { has_children = true }
 	}
 	if n.object >= 0 {
 		o := &d.objects[n.object]
 		if o.additional != rules.NONE || o.keys != rules.NONE { has_children = true }
 		for m in o.members {
-			if m.required || m.rules != {} { return false, false }
+			if m.required { return false, false }
 			if m.node != rules.NONE { has_children = true }
 		}
 		for p in o.patterns {

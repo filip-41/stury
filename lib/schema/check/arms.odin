@@ -25,6 +25,7 @@ Apply_Kind :: enum u8 {
 	Names,
 	Contains,
 	Unique,
+	Keys,
 	Const,
 	Enum,
 	Unevaluated_Properties,
@@ -60,7 +61,10 @@ Apply :: struct {
 	dependents:    []Apply_Dependent,
 	min_contains:  u64,
 	max_contains:  u64,
-	operands:      []rules.Value,
+	extra:         struct #raw_union {
+		operands: []rules.Value,
+		keys:     []rules.Key_Constraint,
+	},
 	evals:         ^Static_Eval,
 }
 
@@ -79,25 +83,25 @@ arm_operands :: proc "contextless" (n: ^rules.Node) -> bool {
 
 // Follows the `propertyNames` chain as a loop. A chain that comes round to a schema already seen holds nothing.
 @(private)
-holds :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, edge: rules.Rules) -> bool {
+holds :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index) -> bool {
 	saved_scope := b.scope
 	defer b.scope = saved_scope
 	walk: Walk_Cycle
-	cur, held_edge := node, edge
+	cur := node
 	for cur != rules.NONE {
 		if repeats(&walk, u64(u32(cur)) | (u64(b.scope) << 32)) { return false }
 		n := &d.nodes[cur]
-		if len(n.all_of) > 0 || len(n.any_of) > 0 || len(n.one_of) > 0 || n.not != nil || (n.cond.test != nil && (n.cond.then != nil || n.cond.other != nil)) || n.ref != nil || n.dynamic_ref != nil || n.unevaluated_items != nil || n.unevaluated_properties != nil || n.rules.unique || held_edge.unique || arm_operands(n) {
+		if len(n.all_of) > 0 || len(n.any_of) > 0 || len(n.one_of) > 0 || n.not != nil || (n.cond.test != nil && (n.cond.then != nil || n.cond.other != nil)) || n.ref != nil || n.dynamic_ref != nil || n.unevaluated_items != nil || n.unevaluated_properties != nil || n.rules.unique || arm_operands(n) {
 			return true
 		}
-		if n.array >= 0 && d.arrays[n.array].contains != nil { return true }
+		if n.array >= 0 && (d.arrays[n.array].contains != nil || len(d.arrays[n.array].keys) > 0) { return true }
 		if n.object < 0 { return false }
 		o := &d.objects[n.object]
 		if len(o.patterns) > 0 && n.object not_in b.inline { return true }
 		for dep in o.dependents {
 			if dep.node != nil { return true }
 		}
-		cur, held_edge = resolve_end(b, d, b.arena, o.keys), {}
+		cur = resolve_end(b, d, b.arena, o.keys)
 	}
 	return false
 }
@@ -117,22 +121,20 @@ site_hash :: proc "contextless" (site: []tape.Step) -> u64 {
 
 // Allocates (or reuses via `b.arm_cache` for cyclic `$ref`s) a standalone `Checked` record for an arm's subschema.
 @(private)
-arm_record :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, site: []tape.Step, edge: rules.Rules = {}, bare := false) -> i32 {
+arm_record :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, site: []tape.Step, bare := false) -> i32 {
 	cache_key := Arm_Key{node = node, scope = b.scope, bare = bare, site_tag = site_hash(site)}
-	if edge == {} {
-		if existing, ok := b.arm_cache[cache_key]; ok { return existing }
-	}
+	if existing, ok := b.arm_cache[cache_key]; ok { return existing }
 	at, _ := block_of(b, 2, {})
 	if at < 0 { return 0 }
-	if edge == {} && !put_checked(b, &b.arm_cache, cache_key, at) { return 0 }
+	if !put_checked(b, &b.arm_cache, cache_key, at) { return 0 }
 	never(b, int(at) + 1)
-	fill_checked(b, d, arena, int(at), node, "", edge, site, bare = bare)
+	fill_checked(b, d, arena, int(at), node, "", site, bare = bare)
 	return at
 }
 
 // Compiles `Use.applies` (full errors mode) and optional conjoined `verdict_rec` (`-1` for none) for held node `node`.
 @(private)
-checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, edge: rules.Rules) -> (applies: []Apply, verdict_rec: i32) {
+checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index) -> (applies: []Apply, verdict_rec: i32) {
 	push_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, list: ^[dynamic]Apply, target: rules.Node_Index, kw: string) {
 		site := [1]tape.Step{tape.Name(kw)}
 		saved := b.scope
@@ -159,8 +161,8 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	n := &d.nodes[node]
 	list := make([dynamic]Apply, b.tables)
 
-	if has_own_keywords(b, d, n, edge) {
-		push_checked(b, &list, Apply{kind = .Own, record = arm_record(b, d, arena, node, nil, edge, bare = true)})
+	if has_own_keywords(b, d, n) {
+		push_checked(b, &list, Apply{kind = .Own, record = arm_record(b, d, arena, node, nil, bare = true)})
 	}
 	if r, has := n.ref.?; has { push_ref(b, d, arena, &list, r, rules.ref_keyword(n)) }
 	if dr, has := n.dynamic_ref.?; has {
@@ -224,7 +226,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		saved_ks := b.scope
 		keys := resolve_end(b, d, arena, o.keys)
 		b.scope = saved_ks
-		if keys != rules.NONE && holds(b, d, keys, {}) {
+		if keys != rules.NONE && holds(b, d, keys) {
 			site := [1]tape.Step{tape.Name("propertyNames")}
 			push_checked(b, &list, Apply{kind = .Names, keyword = "propertyNames", record = arm_record(b, d, arena, o.keys, site[:])})
 		}
@@ -241,8 +243,30 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				max_contains = a.max_contains.? or_else max(u64),
 			})
 		}
+		if len(a.keys) > 0 {
+			ckeys, kerr := make([]rules.Key_Constraint, len(a.keys), arena)
+			if kerr != nil {
+				refuse_plan(b, .No_Memory)
+				return nil, -1
+			}
+			for kc, ki in a.keys {
+				ckeys[ki].primary = kc.primary
+				if len(kc.members) > 0 {
+					ms, merr := make([]string, len(kc.members), arena)
+					if merr != nil {
+						refuse_plan(b, .No_Memory)
+						return nil, -1
+					}
+					for mn, mi in kc.members {
+						ms[mi] = clone_str(b, arena, mn)
+					}
+					ckeys[ki].members = ms
+				}
+			}
+			push_checked(b, &list, Apply{kind = .Keys, keyword = "uniqueKeys", extra = {keys = ckeys}})
+		}
 	}
-	if n.rules.unique || edge.unique {
+	if n.rules.unique {
 		push_checked(b, &list, Apply{kind = .Unique, keyword = "uniqueItems"})
 	}
 	if arm_operands(n) {
@@ -253,7 +277,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				return nil, -1
 			}
 			ops[0] = clone_value(b, c, arena, b.tables)
-			push_checked(b, &list, Apply{kind = .Const, keyword = "const", operands = ops})
+			push_checked(b, &list, Apply{kind = .Const, keyword = "const", extra = {operands = ops}})
 		}
 		if n.has_enum {
 			ops, err := make([]rules.Value, len(n.enum_of), arena)
@@ -264,7 +288,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			for v, i in n.enum_of {
 				ops[i] = clone_value(b, v, arena, b.tables)
 			}
-			push_checked(b, &list, Apply{kind = .Enum, keyword = "enum", operands = ops})
+			push_checked(b, &list, Apply{kind = .Enum, keyword = "enum", extra = {operands = ops}})
 		}
 	}
 	if up, has := n.unevaluated_properties.?; has {
@@ -276,19 +300,19 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 
 	applies = clone_slice(b, list[:], arena)
 	verdict_rec = -1
-	if conj := conjoin_verdict(b, d, arena, b.tables, node, edge); conj != rules.NONE {
+	if conj := conjoin_verdict(b, d, arena, b.tables, node); conj != rules.NONE {
 		verdict_rec = arm_record(b, d, arena, conj, nil)
 	}
 	return applies, verdict_rec
 }
 
 @(private = "file")
-has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node, edge: rules.Rules) -> bool {
+has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node) -> bool {
 	if n.kinds != rules.EVERY_KIND || n.integer_spelled || (!arm_operands(n) && (n.has_enum || n.const_of != nil)) {
 		return true
 	}
-	r, clash := rules.merged(n, edge)
-	if clash != "" || r.minimum != "" || r.maximum != "" || r.multiple_of != "" || r.pattern != "" || (r.assert_format && !r.format_foreign && rules.format_of(r.format) != .None) || (edge.assert_format && !edge.format_foreign && rules.format_of(edge.format) != .None) || r.min_length > 0 || r.max_length != nil || r.min_items > 0 || r.max_items != nil || r.min_members > 0 || r.max_members != nil {
+	r := n.rules
+	if r.minimum != "" || r.maximum != "" || r.multiple_of != "" || r.pattern != "" || (r.assert_format && !r.format_foreign && rules.format_of(r.format) != .None) || r.min_length > 0 || r.max_length != nil || r.min_items > 0 || r.max_items != nil || r.min_members > 0 || r.max_members != nil {
 		return true
 	}
 	if n.array >= 0 && (len(d.arrays[n.array].prefix) > 0 || d.arrays[n.array].items != rules.NONE) {
@@ -753,9 +777,11 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		return ok
 	case .Unique:
 		return true if k != .Array else check_unique_items(h, doc, node, owner, at)
+	case .Keys:
+		return true if k != .Array else check_key_constraints(h, doc, node, ap.extra.keys, owner, at, emit)
 	case .Const, .Enum:
 		val := rules.Value(rules.Node_Ref{doc = doc, node = node})
-		for op_v in ap.operands {
+		for op_v in ap.extra.operands {
 			if !charge_step_one(h) { return false }
 			eq, eerr := rules.value_equal(val, op_v, h.dups, h.scratch)
 			if eerr != nil {
@@ -885,6 +911,145 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, no
 		heads[hv] = n + 1
 	}
 	return true
+}
+
+@(private = "file", cold)
+check_key_constraints :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, keys: []rules.Key_Constraint, owner: ^Record, at: u64, emit: bool) -> bool #no_bounds_check {
+	r := tape.Reader{doc = doc}
+	cnt, _, lerr := tape.length(r, node, h.scratch)
+	if lerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	if cnt <= 1 || len(keys) == 0 { return true }
+
+	elems, eerr := make([]tape.Node_Index, cnt, h.scratch)
+	if eerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	defer delete(elems, h.scratch)
+	it, p, cerr := tape.children(r, node, h.scratch)
+	if cerr != nil {
+		h.fatal = .No_Memory
+		return false
+	}
+	n_elems := 0
+	if p == .Found {
+		for n_elems < cnt {
+			_, ch, cp := tape.next_child(r, &it)
+			if cp != .Found { break }
+			elems[n_elems] = ch
+			n_elems += 1
+		}
+	}
+	tape.destroy_children(&it)
+	if n_elems <= 1 { return true }
+
+	Entry :: struct {
+		row:  int,
+		prev: int,
+	}
+
+	all_ok := true
+	for kc in keys {
+		klen := len(kc.members)
+		if klen == 0 { continue }
+		row_vals, rverr := make([]tape.Node_Index, n_elems * klen, h.scratch)
+		if rverr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		entries, enerr := make([]Entry, n_elems, h.scratch)
+		if enerr != nil {
+			delete(row_vals, h.scratch)
+			h.fatal = .No_Memory
+			return false
+		}
+		heads, herr := make(map[u64]int, n_elems, h.scratch)
+		if herr != nil {
+			delete(row_vals, h.scratch)
+			delete(entries, h.scratch)
+			h.fatal = .No_Memory
+			return false
+		}
+		n_entries := 0
+		kc_dup := false
+
+		for row_idx in 0 ..< n_elems {
+			if h.fatal != .None { break }
+			if !charge_step_one(h) { break }
+			row_node := elems[row_idx]
+			if doc.nodes[row_node].kind != .Object { continue }
+
+			base := row_idx * klen
+			found_all := true
+			for mname, j in kc.members {
+				val_node, mp := tape.member(r, row_node, mname, h.dups)
+				if mp != .Found || doc.nodes[val_node].kind == .Null {
+					found_all = false
+					break
+				}
+				row_vals[base + j] = val_node
+			}
+			if !found_all { continue }
+
+			hv := u64(0x9E3779B97F4A7C15)
+			for j in 0 ..< klen {
+				v := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[base + j]})
+				vh, verr := rules.value_hash(v, h.dups, h.scratch)
+				if verr != nil {
+					h.fatal = .No_Memory
+					break
+				}
+				hv = (hv ~ vh) * 0xBF58476D1CE4E5B9
+				hv ~= hv >> 31
+			}
+			if h.fatal != .None { break }
+
+			head := heads[hv]
+			for cur := head; cur > 0; cur = entries[cur - 1].prev {
+				if !charge_step_one(h) { break }
+				prev_base := entries[cur - 1].row * klen
+				same := true
+				for j in 0 ..< klen {
+					va := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[base + j]})
+					vb := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[prev_base + j]})
+					eq, eq_err := rules.value_equal(va, vb, h.dups, h.scratch)
+					if eq_err != nil {
+						h.fatal = .No_Memory
+						same = false
+						break
+					}
+					if !eq {
+						same = false
+						break
+					}
+				}
+				if h.fatal != .None { break }
+				if same {
+					kc_dup = true
+					break
+				}
+			}
+			if h.fatal != .None { break }
+			if kc_dup {
+				kw := "primaryKey" if kc.primary else "uniqueKeys"
+				emit_or_first(h, .Not_Unique, at, kw, "", owner)
+				all_ok = false
+				break
+			}
+			entries[n_entries] = {row = row_idx, prev = head}
+			n_entries += 1
+			heads[hv] = n_entries
+		}
+
+		delete(row_vals, h.scratch)
+		delete(entries, h.scratch)
+		delete(heads)
+		if h.fatal != .None || (!all_ok && !emit) { return false }
+	}
+	return all_ok
 }
 
 @(private = "file")

@@ -629,10 +629,10 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 	buf: [256]u8 = ---
 	#partial switch tn.kind {
 	case .Bytes:
-		if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && int(ref.node) < len(ref.doc.nodes) && ref.doc.nodes[ref.node].kind == .Bytes {
-			s, owned, ok := rules.value_string(v, buf[:], l.scratch); defer if owned { delete(s, l.scratch) }
+		if vk == .Bytes {
+			raw, owned, ok := rules.value_bytes(v, buf[:], l.scratch); defer if owned { delete(raw, l.scratch) }
 			if !ok { l.oom = true; return }
-			if len(s) > 0 { cp, cerr := make([]u8, len(s), l.allocator); if cerr != nil { l.oom = true; return }; copy(cp, s); (^[]u8)(dest)^ = cp }
+			if len(raw) > 0 { cp, cerr := make([]u8, len(raw), l.allocator); if cerr != nil { l.oom = true; return }; copy(cp, raw); (^[]u8)(dest)^ = cp }
 			return
 		}
 	case .Time:
@@ -645,7 +645,7 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 			if sb <= eb && eb <= u64(len(ref.doc.src)) { raw_s, cerr := strings.clone(string(ref.doc.src[sb:eb]), l.allocator); if cerr != nil { l.oom = true; return }; (^typed.Raw)(dest)^ = typed.Raw(raw_s) }
 		}
 		return
-	case .Value: cv, cerr := clone_rules_value(v, l.allocator, l.scratch); if cerr != nil { l.oom = true; return }; (^rules.Value)(dest)^ = cv; return
+	case .Value: cv, cerr := rules.clone_value(v, l.allocator, l.scratch); if cerr != nil { l.oom = true; return }; (^rules.Value)(dest)^ = cv; return
 	}
 
 	sk, text, owned := Scalar_Kind.Wrong, "", false

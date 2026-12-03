@@ -122,7 +122,7 @@ Scanner :: struct {
 	scratch_used: bool, // any transient scan list or marks/made/done left `room`, freed in `scanner_free`
 	has_dead:     bool, // any answer in `answers` may have `dead == true`
 	unordered:    bool, // `answers` may not be in ascending `pos` order
-	_pad0:        u8,
+	credit:       u8, // transient escape-length credit set by a `.Credits` walk during escaped-key delivery (0 = none)
 	held:         [dynamic]tape.Held_Span,
 	bytes:        [dynamic]u8,
 	hold_from:    u64,
@@ -428,7 +428,7 @@ scan_reset_state :: #force_inline proc "contextless" (h: ^Scanner, src: []u8, de
 	}
 	h.key_text = src
 	h.scattered, h.has_key, h.scratch_used = false, false, false
-	h.has_dead, h.unordered = false, false
+	h.has_dead, h.unordered, h.credit = false, false, 0
 	h.walk, h.dropped = nil, 0
 	h.end_of, h.opens, h.pending, h.passed, h.wait_at = .None, 0, len(demand.paths), tape.NO_NODE, tape.NO_NODE
 	h.wait_from, h.hold_from, h.held_live, h.head = 0, 0, 0, {}

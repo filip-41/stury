@@ -782,10 +782,12 @@ ir_node :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> (n: rule
 		case 'i': n.kinds += {.Integer}
 		case 'f': n.kinds += {.Number}
 		case 's': n.kinds += {.String}
+		case 'y': n.kinds += {.Bytes}
 		case 'a': n.kinds += {.Array}
 		case 'o': n.kinds += {.Object}
 		}
 	}
+	if n.kinds == rules.EVERY_JSON_KIND { n.kinds = rules.EVERY_KIND }
 	n.rules = ir_rules(ir, at, d)
 	n.any_of = ir_ids(ir, at, "any_of", a)
 	n.all_of = ir_ids(ir, at, "all_of", a)
@@ -833,7 +835,6 @@ ir_object :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> (o: ru
 				node          = ir_index(ir, m, "node"),
 				required      = ir_flag(ir, m, "required"),
 				only_required = ir_flag(ir, m, "only_required"),
-				rules         = ir_rules(ir, m, d),
 			}
 		}
 	}

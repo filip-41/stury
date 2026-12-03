@@ -199,6 +199,11 @@ c_add_object :: proc(c: ^Compiler, o: rules.Object) -> i32 {
 @(private = "file")
 c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 	if c.oom || !c_push(c, &c.d.arrays, a) {
+		delete(a.prefix, c.allocator)
+		for k in a.keys {
+			delete(k.members, c.allocator)
+		}
+		delete(a.keys, c.allocator)
 		return -1
 	}
 	return i32(len(c.d.arrays) - 1)
@@ -247,7 +252,9 @@ compile_table_description :: proc(
 	d.objects.allocator = allocator
 	d.texts.allocator = allocator
 	d.anchors.allocator = allocator
+	d.roots.allocator = allocator
 	d.bases.allocator = allocator
+	d.owned_values.allocator = allocator
 
 	ok := false
 	members: []rules.Member
@@ -398,28 +405,73 @@ compile_table_description :: proc(
 		if _, merr := map_insert(&d.names, row_idx, row_node.title); merr != nil {
 			c.oom = true
 		}
+		d.ext = rules.Sql_Table_Ext{
+			schema_name = c_keep(&c, tbl.schema_name),
+			table_name  = row_node.title,
+		}
 	}
 	if c.oom {
 		return {}, oom_err(allocator)
 	}
 
 	if opts.as_array {
-		// Equal rows break a key only when every column of the key is given: NULLs are distinct in a key, and a filled
-		// column takes a fresh value.
-		has_unique := false
+		keys_dyn := make([dynamic]rules.Key_Constraint, scratch)
+		add_key :: proc(c: ^Compiler, out: ^[dynamic]rules.Key_Constraint, cols: []string, primary: bool) {
+			if c.oom || len(cols) == 0 { return }
+			if _, err := append(out, rules.Key_Constraint{members = cols, primary = primary}); err != nil {
+				delete(cols, c.allocator)
+				c.oom = true
+			}
+		}
 		for col, i in tbl.columns {
-			has_unique ||= (col.primary_key || col.unique) && members[i].required
+			if col.primary_key || col.unique {
+				cols, cerr := make([]string, 1, allocator)
+				if cerr != nil {
+					c.oom = true
+					break
+				}
+				cols[0] = members[i].name
+				add_key(&c, &keys_dyn, cols, col.primary_key)
+			}
 		}
 		for u in tbl.uniques {
-			given := true
+			if c.oom || len(u.columns) == 0 { continue }
+			all_valid := true
 			for name in u.columns {
-				ci := c_find_col(&c, name)
-				given &&= ci >= 0 && members[ci].required
+				if c_find_col(&c, name) < 0 {
+					all_valid = false
+					break
+				}
 			}
-			has_unique ||= given
+			if !all_valid { continue }
+			cols, cerr := make([]string, len(u.columns), allocator)
+			if cerr != nil {
+				c.oom = true
+				break
+			}
+			for name, k in u.columns {
+				cols[k] = members[c_find_col(&c, name)].name
+			}
+			add_key(&c, &keys_dyn, cols, u.primary)
 		}
-		arr_idx := c_add_array(&c, rules.Array{items = row_idx})
-		d.root = c_add_node(&c, rules.Node{kinds = {.Array}, array = arr_idx, object = -1, rules = {unique = has_unique}})
+		keys_slice: []rules.Key_Constraint
+		if !c.oom && len(keys_dyn) > 0 {
+			ks, kerr := slice.clone(keys_dyn[:], allocator)
+			if kerr != nil {
+				c.oom = true
+			} else {
+				keys_slice = ks
+			}
+		}
+		if c.oom {
+			for k in keys_dyn {
+				delete(k.members, allocator)
+			}
+			delete(keys_slice, allocator)
+			return {}, oom_err(allocator)
+		}
+		arr_idx := c_add_array(&c, rules.Array{items = row_idx, keys = keys_slice})
+		d.root = c_add_node(&c, rules.Node{kinds = {.Array}, array = arr_idx, object = -1})
 		if c.oom {
 			return {}, oom_err(allocator)
 		}
@@ -597,18 +649,18 @@ LOCAL_TIMESTAMP :: `^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([Tt ]([01
 LOCAL_TIME :: `^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
 
 @(private = "file")
-Int_Bounds :: struct { smin, smax, umax: string }
+Int_Bounds :: struct { smin, smax, umax: string, skind, ukind: rules.Scalar_Kind }
 
 @(private = "file", rodata)
 INT_BOUNDS := #partial [Sql_Type_Kind]Int_Bounds {
-	.TinyInt     = {"-128", "127", "255"},
-	.SmallInt    = {"-32768", "32767", "65535"},
-	.SmallSerial = {"-32768", "32767", "65535"},
-	.MediumInt   = {"-8388608", "8388607", "16777215"},
-	.Int         = {"-2147483648", "2147483647", "4294967295"},
-	.Serial      = {"-2147483648", "2147483647", "4294967295"},
-	.BigInt      = {"-9223372036854775808", "9223372036854775807", "18446744073709551615"},
-	.BigSerial   = {"-9223372036854775808", "9223372036854775807", "18446744073709551615"},
+	.TinyInt     = {"-128", "127", "255", .Int8, .UInt8},
+	.SmallInt    = {"-32768", "32767", "65535", .Int16, .UInt16},
+	.SmallSerial = {"-32768", "32767", "65535", .Int16, .UInt16},
+	.MediumInt   = {"-8388608", "8388607", "16777215", .Int32, .UInt32},
+	.Int         = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
+	.Serial      = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
+	.BigInt      = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
+	.BigSerial   = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
 }
 
 @(private = "file")
@@ -621,8 +673,10 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 		b := INT_BOUNDS[t.kind]
 		n.rules.minimum = "0" if t.unsigned else b.smin
 		n.rules.maximum = b.umax if t.unsigned else b.smax
+		n.scalar = {kind = b.ukind if t.unsigned else b.skind}
 	case .Float, .Double:
 		n.kinds = {.Number}
+		n.scalar = {kind = .F32 if t.kind == .Float else .F64}
 		if t.unsigned {
 			n.rules.minimum = "0"
 		}
@@ -640,14 +694,18 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 		n.rules.assert_format = c.assert_format
 		#partial switch t.kind {
 		case .Uuid: n.rules.format = "uuid"
-		case .Date: n.rules.format = "date"
+		case .Date:
+			n.rules.format = "date"
+			n.scalar = {kind = .Date}
 		case .Time:
+			n.scalar = {kind = .Time, with_tz = t.zoned}
 			if t.zoned {
 				n.rules.format = "time"
 			} else if c.assert_format {
 				n.rules.pattern = LOCAL_TIME
 			}
 		case .Timestamp:
+			n.scalar = {kind = .Timestamp, with_tz = t.zoned}
 			if t.zoned {
 				n.rules.format = "date-time"
 			} else if c.assert_format {
@@ -655,7 +713,8 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 			}
 		}
 	case .Bytes:
-		n.kinds = {.String}
+		n.kinds = {.Bytes, .String}
+		n.content_encoding = "base64"
 	case .Enum:
 		n.kinds = {.String}
 		build_string_enum(c, t.enum_values, not_null, &n)
@@ -679,6 +738,11 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 @(private = "file")
 build_numeric_type :: proc(c: ^Compiler, t: Sql_Type, n: ^rules.Node) {
 	n.kinds = {.Number}
+	n.scalar = {
+		kind      = .Decimal,
+		precision = u8(t.len) if (t.has_len && t.len <= 255) else 0,
+		scale     = u8(t.scale) if (t.has_scale && t.scale <= 255) else 0,
+	}
 	if t.unsigned {
 		n.rules.minimum = "0"
 	}

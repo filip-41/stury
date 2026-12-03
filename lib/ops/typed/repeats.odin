@@ -89,16 +89,16 @@ hold_map :: proc "contextless" (h: ^Reader, at: uintptr, info: ^runtime.Map_Info
 	entries: runtime.Raw_Map
 	if raw.len > 0 {
 		err: runtime.Allocator_Error
-		entries, err = runtime.map_alloc_dynamic(info, runtime.map_log2_cap(raw), h.scratch)
+		entries, err = raw_map_alloc(info, raw_map_log2_cap(raw), h.scratch)
 		if err != nil {
 			return false
 		}
-		runtime.map_rehash_dynamic(raw, &entries, info)
+		raw_map_rehash(raw, &entries, info)
 		entries.len = raw.len
 	}
 	if _, err := append(&h.held, Held{at = at, entries = entries, info = info}); err != nil {
-		if runtime.map_data(entries) != 0 {
-			_ = runtime.map_free_dynamic(entries, info)
+		if raw_map_data(entries) != 0 {
+			_ = raw_map_free(entries, info)
 		}
 		return false
 	}
@@ -111,8 +111,8 @@ held_free :: proc "contextless" (h: ^Reader) {
 	for b in h.held {
 		if b.info == nil {
 			runtime.mem_free_with_size(raw_data(b.bytes), len(b.bytes), h.scratch)
-		} else if runtime.map_data(b.entries) != 0 {
-			_ = runtime.map_free_dynamic(b.entries, b.info)
+		} else if raw_map_data(b.entries) != 0 {
+			_ = raw_map_free(b.entries, b.info)
 		}
 	}
 	delete(h.held)
@@ -127,15 +127,15 @@ held_map_reset :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at: uintptr
 	raw := (^runtime.Raw_Map)(at)
 	value := element_of(rec)
 	frees := .Frees in h.plan.meta[value.meta].flags
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw^, info)
-	seed := runtime.map_seed(entries^)
+	ks, vs, hs, _, _ := raw_map_kvh_data(raw^, info)
+	seed := raw_map_seed(entries^)
 	first_err: runtime.Allocator_Error
-	for i in 0 ..< uintptr(runtime.map_cap(raw^)) {
-		if !runtime.map_hash_is_valid(hs[i]) {
+	for i in 0 ..< uintptr(raw_map_cap(raw^)) {
+		if !raw_map_hash_valid(hs[i]) {
 			continue
 		}
-		k, v := runtime.map_cell_index_dynamic(ks, info.ks, i), runtime.map_cell_index_dynamic(vs, info.vs, i)
-		if was := runtime.__dynamic_map_get(entries, info, info.key_hasher(rawptr(k), seed), rawptr(k)); was != nil {
+		k, v := raw_map_cell_index(ks, info.ks, i), raw_map_cell_index(vs, info.vs, i)
+		if was := raw_map_get_hashed(entries, info, info.key_hasher(rawptr(k), seed), rawptr(k)); was != nil {
 			if frees {
 				if rerr := release_into(h, st, value, v, uintptr(was)); rerr != nil && first_err == nil {
 					first_err = rerr
@@ -146,7 +146,7 @@ held_map_reset :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at: uintptr
 		}
 		// Erase before releasing so an OOM mid-release never leaves freed pointers live in `raw`.
 		// `map_erase_dynamic` only updates `hs[i]` and `raw.len`; `k` and `v` stay valid in place.
-		_, _, erased := runtime.map_erase_dynamic(raw, info, k)
+		_, _, erased := raw_map_erase(raw, info, k)
 		if erased && m.key_kind == .String {
 			release_text(h, k)
 		}
@@ -230,7 +230,7 @@ release_into :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at, was: uint
 		case .Cells:
 			raw := (^runtime.Raw_Map)(r.at)^
 			raw.allocator = h.allocator
-			_ = runtime.map_free_dynamic(raw, h.plan.meta[r.rec.meta].map_info)
+			_ = raw_map_free(raw, h.plan.meta[r.rec.meta].map_info)
 		case .Back:
 			intrinsics.mem_copy_non_overlapping(rawptr(r.at), rawptr(r.was), r.size)
 		case .Value:
@@ -281,7 +281,7 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 		}
 	case .Map:
 		raw := (^runtime.Raw_Map)(at)^
-		if runtime.map_data(raw) == 0 {
+		if raw_map_data(raw) == 0 {
 			return nil
 		}
 		if b := held_of(h, at, true); b != nil {
@@ -293,24 +293,24 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 			}
 			return err
 		}
-		if was != 0 && runtime.map_data((^runtime.Raw_Map)(was)^) == runtime.map_data(raw) {
+		if was != 0 && raw_map_data((^runtime.Raw_Map)(was)^) == raw_map_data(raw) {
 			return nil
 		}
 		release_push(st, Release{rec = rec, at = at, step = .Cells}, h.scratch) or_return
 		value := element_of(rec)
-		ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, m.map_info)
+		ks, vs, hs, _, _ := raw_map_kvh_data(raw, m.map_info)
 		// Push child `.Value` steps before freeing string keys so an OOM mid-push never leaves freed keys in the map.
 		if .Frees in h.plan.meta[value.meta].flags {
-			for i in 0 ..< uintptr(runtime.map_cap(raw)) {
-				if runtime.map_hash_is_valid(hs[i]) {
-					release_push(st, Release{rec = value, at = runtime.map_cell_index_dynamic(vs, m.map_info.vs, i)}, h.scratch) or_return
+			for i in 0 ..< uintptr(raw_map_cap(raw)) {
+				if raw_map_hash_valid(hs[i]) {
+					release_push(st, Release{rec = value, at = raw_map_cell_index(vs, m.map_info.vs, i)}, h.scratch) or_return
 				}
 			}
 		}
 		if m.key_kind == .String {
-			for i in 0 ..< uintptr(runtime.map_cap(raw)) {
-				if runtime.map_hash_is_valid(hs[i]) {
-					release_text(h, runtime.map_cell_index_dynamic(ks, m.map_info.ks, i))
+			for i in 0 ..< uintptr(raw_map_cap(raw)) {
+				if raw_map_hash_valid(hs[i]) {
+					release_text(h, raw_map_cell_index(ks, m.map_info.ks, i))
 				}
 			}
 		}

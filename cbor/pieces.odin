@@ -2,15 +2,15 @@ package cbor
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Streaming piece-by-piece CBOR walks across arbitrarily cut input windows.
 
 @(private)
 Piece :: struct {
-	using base: build.Binary_Piece,
+	using base: binary.Piece,
 	chunks:     struct {
 		at, read: u64,
 		lax:      bool,
@@ -40,13 +40,13 @@ short_fault :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), f: 
 
 @(private, cold)
 count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, hl, arg, pair: u64) -> hook.Walk_Result {
-	piece: ^build.Binary_Piece
+	piece: ^binary.Piece
 	when .Windows in C {
 		if w.piece[0] != nil {
 			piece = &w.piece[0].base
 		}
 	}
-	return build.binary_count_short(piece, w.whole, i, hl, arg, pair, u8(Detail.Count_Too_Large))
+	return binary.count_short(piece, w.whole, i, hl, arg, pair, u8(Detail.Count_Too_Large))
 }
 
 @(private)
@@ -71,7 +71,7 @@ date_short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), q: u
 @(private, cold)
 piece_cut :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), i, d, top: u64, passing: bool) -> hook.Walk_Result {
 	when .Windows in C {
-		return build.binary_piece_cut(&w.piece[0].base, w.stack, i, d, top, passing)
+		return binary.piece_cut(&w.piece[0].base, w.stack, i, d, top, passing)
 	}
 	return hook.walk_result(i, hook.WALK_MORE)
 }
@@ -96,7 +96,7 @@ piece_nest :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), r
 		if nest != .Rest {
 			s.indefinite = nest != .Pass && w.src[start] & 31 == 31
 		}
-		return build.binary_piece_nest(&s.base, w.stack, r, nest, start, d, top)
+		return binary.piece_nest(&s.base, w.stack, r, nest, start, d, top)
 	}
 	return r
 }
@@ -121,7 +121,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	keep_fn :: proc "contextless" (s: ^Piece, to: u64) -> u64 {
 		return piece_keep(s, S, to)
 	}
-	return build.binary_piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), Piece, walk_fn, keep_fn)
+	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), Piece, walk_fn, keep_fn)
 }
 
 @(private)
@@ -132,7 +132,7 @@ piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, re
 	w: Walk(S, H, true, C | WINDOWS)
 	walk_init(&w, src, h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), WALK_LEVELS, opts)
 	w.allocator, w.ctx, w.steps, w.piece = allocator, ctx, {s.steps}, {s}
-	inner, ok := build.binary_piece_load_frames(&w, &s.base)
+	inner, ok := binary.piece_load_frames(&w, &s.base)
 	if !ok {
 		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
 	}

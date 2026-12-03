@@ -55,7 +55,7 @@ Finder :: struct {
 	ringing:     bool,
 	replaying:   bool, // inside a `rewalk`, where the arrays met follow the path through every element
 	refused:     bool, // a walk read again could not grow its stack or ring, so the walk stopped with no answer
-	_pad0:       u8,
+	credit:      u8, // transient escape-length credit set by a `.Credits` walk during escaped-key delivery (0 = none)
 	block:       []u8, // what `levels` and `opens` are allocated in when the room has no space for them
 	ring_block:  []u8, // what `answers` is allocated in once the rings outgrow the room, which holds them with no gap
 	allocator:   runtime.Allocator,
@@ -165,7 +165,7 @@ finder_start :: proc(f: ^Finder, src: []u8, format: ^tape.Format, steps: []tape.
 	f.src, f.key_text, f.steps, f.format, f.respell, f.rewalk, f.answer, f.allocator = src, src, steps, format, respell, rewalk, FIND_NONE, allocator
 	f.bounds, f.rewalks, f.ctx = format.bounds, rewalks, context
 	f.dups = tape.read_dups(format, dups)
-	f.stop, f.want = read.stop_early, true
+	f.stop, f.want, f.credit = read.stop_early, true, 0
 	return nil
 }
 
@@ -229,7 +229,7 @@ finder_reset :: proc(f: ^Finder, room: ^Find_Room) {
 	}
 	f.answer, f.want, f.keyed = FIND_NONE, true, false
 	f.entered, f.replacers, f.ring_top = 0, 0, 0
-	f.pending, f.ringing, f.skip_end, f.replay, f.replaying, f.settled, f.refused = false, false, false, false, false, false, false
+	f.pending, f.ringing, f.skip_end, f.replay, f.replaying, f.settled, f.refused, f.credit = false, false, false, false, false, false, false, 0
 	f.keys, f.named, f.quiet, f.count_at = false, false, false, nil
 }
 
@@ -295,10 +295,10 @@ finder_hook_as :: #force_inline proc "contextless" (h: ^Finder, s: hook.Regs, t:
 						return s, .Next
 					}
 				}
-			} else if t.spelling & tape.SPELLING_CREDIT_EXACT != 0 {
+			} else if h.credit != 0 {
 				// An escaped key's source span is longer than its text. One subtract turns it into the decoded
 				// length, and unescaped prefix/tail bytes rule out mismatches before decoding.
-				if int(t.n) - int(tape.spelling_credit(t.spelling)) != len(h.key) {
+				if int(t.n) - int(h.credit) != len(h.key) {
 					return s, .Next
 				}
 				if n := int(t.n); n > 0 && len(h.key) > 0 && finder_escaped_mismatch(raw_data(h.key_text)[t.lo:][:n], h.key) {

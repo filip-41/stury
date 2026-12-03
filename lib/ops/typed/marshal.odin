@@ -129,7 +129,7 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			if werr = token(w, .Object, ""); werr != nil {
 				return
 			}
-			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, runtime.map_cap((^runtime.Raw_Map)(at)^), .Map}, allocator, &err) {
+			if !push_frame(&frames, &sp, &cap_frames, Write_Frame{rec, at, 0, raw_map_cap((^runtime.Raw_Map)(at)^), .Map}, allocator, &err) {
 				return
 			}
 		case rec.kind == .Bit_Set:
@@ -188,18 +188,18 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 				if f.i < f.n {
 					info := plan.meta[f.rec.meta].map_info
 					raw := (^runtime.Raw_Map)(f.data)^
-					ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
+					ks, vs, hs, _, _ := raw_map_kvh_data(raw, info)
 					for f.i < f.n {
 						i := f.i
 						f.i += 1
-						if !runtime.map_hash_is_valid(hs[i]) {
+						if !raw_map_hash_valid(hs[i]) {
 							continue
 						}
-						key := runtime.map_cell_index_dynamic(ks, info.ks, uintptr(i))
+						key := raw_map_cell_index(ks, info.ks, uintptr(i))
 						if werr = token(w, .Key, key_text(plan, f.rec, key, &buf)); werr != nil {
 							return
 						}
-						rec, at = element_of(f.rec), runtime.map_cell_index_dynamic(vs, info.vs, uintptr(i))
+						rec, at = element_of(f.rec), raw_map_cell_index(vs, info.vs, uintptr(i))
 						break next
 					}
 				}
@@ -341,7 +341,7 @@ is_empty :: proc "contextless" (plan: ^Plan, rec: ^Record, at: uintptr) -> bool 
 				return false
 			}
 		case .Map:
-			if runtime.map_len((^runtime.Raw_Map)(cur_at)^) != 0 {
+			if raw_map_len((^runtime.Raw_Map)(cur_at)^) != 0 {
 				return false
 			}
 		case .Maybe, .Ptr, .Union:
@@ -556,7 +556,7 @@ scalar_of :: proc "contextless" (plan: ^Plan, rec: ^Record, at: uintptr, buf: ^[
 // Formats the `time.Time` at `at` as UTC RFC 3339 into `buf`. Invariant: `SCALAR_ROOM == 64 >= 30`.
 @(private, require_results)
 format_time_utc :: proc "contextless" (at: uintptr, buf: ^[SCALAR_ROOM]u8) -> (string, bool) #no_bounds_check {
-	n, ok := spell.put_rfc3339_utc(buf[:], (^time.Time)(at)^._nsec)
+	n, ok := spell.put_rfc3339_utc(buf[:], time_nsec((^time.Time)(at)^))
 	return string(buf[:n]), ok
 }
 

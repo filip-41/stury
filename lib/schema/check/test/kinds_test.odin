@@ -8,13 +8,14 @@ import "stury:lib/schema/rules"
 import "stury:test/util"
 import "stury:test/mock"
 
-// A byte string holds the JSON Schema type `string`, so it fails every other type.
+// A byte string judges natively as `Kind.Bytes` (byte-length rules, distinct from UTF-8 `Kind.String`).
 @(test)
-test_bytes_judge_as_string :: proc(t: ^testing.T) {
+test_bytes_judge_as_bytes :: proc(t: ^testing.T) {
 	util.deadline(t)
-	src := transmute([]u8)string("dead")
+	// Include invalid UTF-8 bytes to verify byte length (not rune count) is measured.
+	src := [4]u8{0xFF, 0xFE, 0x00, 0x80}
 	nodes := [1]tape.Node{{lo = 0, n = 4, kind = .Bytes, role = .Value}}
-	doc := tape.Document{src = src, nodes = nodes[:], format = &mock.BINARY_FMT}
+	doc := tape.Document{src = src[:], nodes = nodes[:], format = &mock.BINARY_FMT}
 	cases := [?]struct {
 		kinds: rules.Kinds,
 		r:     rules.Rules,
@@ -23,9 +24,15 @@ test_bytes_judge_as_string :: proc(t: ^testing.T) {
 		{{.Integer}, {}, false},
 		{{.Null}, {}, false},
 		{{.Bool}, {}, false},
-		{{.String}, {}, true},
-		{{.String}, {max_length = u64(3)}, false},
-		{{.String, .Integer}, {}, true},
+		{{.String}, {}, false},
+		{rules.EVERY_JSON_KIND, {}, false},
+		{rules.EVERY_KIND, {}, true},
+		{{.Bytes}, {}, true},
+		{{.Bytes}, {min_length = 4, max_length = u64(4)}, true},
+		{{.Bytes}, {max_length = u64(3)}, false},
+		{{.Bytes}, {min_length = 5}, false},
+		{{.Bytes, .String}, {}, true},
+		{{.Bytes, .Integer}, {}, true},
 	}
 	for c in cases {
 		b := mock.db_init()
@@ -34,7 +41,10 @@ test_bytes_judge_as_string :: proc(t: ^testing.T) {
 		defer check.plan_destroy(&plan)
 		r := check.check_document(&doc, &plan)
 		defer check.result_destroy(&r)
-		testing.expectf(t, r.valid == c.valid, "bytes against %v %v: valid=%v, want %v", c.kinds, c.r.max_length, r.valid, c.valid)
+		testing.expectf(t, r.valid == c.valid, "doc bytes against %v %v: valid=%v, want %v", c.kinds, c.r.max_length, r.valid, c.valid)
+		rv := check.check_value(rules.Bytes(src[:]), &plan)
+		defer check.result_destroy(&rv)
+		testing.expectf(t, rv.valid == c.valid, "value bytes against %v %v: valid=%v, want %v", c.kinds, c.r.max_length, rv.valid, c.valid)
 	}
 }
 
@@ -111,5 +121,155 @@ test_type_and_enum_fail_together :: proc(t: ^testing.T) {
 					"case %d, %s, arm_errors=%v: %d entries, %d type, %d enum", i, input, arm_errors, len(s.entries), type_n, enum_n)
 			}
 		}
+	}
+}
+
+// Primary and composite unique `Key_Constraint`s on `rules.Array` enforce key-tuple uniqueness across streaming,
+// `check_document`, and `check_value`, while keeping SQL NULL/missing distinctness.
+@(test)
+test_array_key_constraints :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	id_n := mock.db_node(&b, mock.make_node({.Integer}))
+	org_n := mock.db_node(&b, mock.make_node({.Integer, .Null}))
+	email_n := mock.db_node(&b, mock.make_node({.String, .Null}))
+	name_n := mock.db_node(&b, mock.make_node({.String}))
+	row_obj := mock.db_object(&b, {
+		members = {
+			{name = "id", node = id_n},
+			{name = "org", node = org_n},
+			{name = "email", node = email_n},
+			{name = "name", node = name_n},
+		},
+		additional = rules.NONE,
+		keys       = rules.NONE,
+	})
+	row_n := mock.db_node(&b, row_obj)
+
+	pk_cols := make([]string, 1)
+	pk_cols[0] = "id"
+	uk_cols := make([]string, 2)
+	uk_cols[0], uk_cols[1] = "org", "email"
+	arr_keys := make([]rules.Key_Constraint, 2)
+	arr_keys[0] = {members = pk_cols, primary = true}
+	arr_keys[1] = {members = uk_cols, primary = false}
+	arr := mock.make_node({.Array})
+	arr.array = mock.db_arr(&b, rules.Array{items = row_n, keys = arr_keys})
+	b.d.root = mock.db_node(&b, arr)
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	cases := [?]struct {
+		text:  string,
+		valid: bool,
+		kw:    string,
+	}{
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":2,"org":10,"email":"b@x","name":"Bob"}]`, true, ""},
+		// Duplicate PK with distinct non-key columns MUST fail with primaryKey.
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":1,"org":20,"email":"b@x","name":"Bob"}]`, false, "primaryKey"},
+		// Composite UNIQUE duplicate with distinct PK and non-key columns MUST fail with uniqueKeys.
+		{`[{"id":1,"org":10,"email":"a@x","name":"Ada"},{"id":2,"org":10,"email":"a@x","name":"Bob"}]`, false, "uniqueKeys"},
+		// SQL NULL distinctness: NULL in either composite key column does not collide.
+		{`[{"id":1,"org":10,"email":null,"name":"Ada"},{"id":2,"org":10,"email":null,"name":"Bob"}]`, true, ""},
+		// Omitted key columns do not collide.
+		{`[{"name":"Ada"},{"name":"Bob"}]`, true, ""},
+	}
+	for c in cases {
+		rs := mock.check_text(c.text, &plan)
+		testing.expectf(t, rs.valid == c.valid, "stream %s: valid=%v want %v", c.text, rs.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rs.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rs.err.keyword, c.kw)
+		}
+		check.result_destroy(&rs)
+
+		doc, derr := mock.build_text(c.text)
+		testing.expect_value(t, derr, tape.Error{})
+		rd := check.check_document(&doc, &plan)
+		testing.expectf(t, rd.valid == c.valid, "doc %s: valid=%v want %v", c.text, rd.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rd.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rd.err.keyword, c.kw)
+		}
+		check.result_destroy(&rd)
+
+		// Programmatic value parity via cloned value from doc (no Node_Ref!).
+		val, verr := rules.clone_value(rules.Node_Ref{doc = &doc, node = tape.ROOT})
+		testing.expect_value(t, verr, nil)
+		rv := check.check_value(val, &plan)
+		testing.expectf(t, rv.valid == c.valid, "value %s: valid=%v want %v", c.text, rv.valid, c.valid)
+		if !c.valid {
+			testing.expect_value(t, rv.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, rv.err.keyword, c.kw)
+		}
+		check.result_destroy(&rv)
+		rules.value_destroy(&val)
+		tape.destroy(&doc)
+	}
+}
+
+// Direct `check.check_value` matches `check_document` across combinators, `unevaluatedProperties`, `contains`,
+// `patternProperties`, `dependentRequired`, `const`/`enum`, and `Sink` error collection without `Token_Tape`.
+@(test)
+test_check_value_parity :: proc(t: ^testing.T) {
+	util.deadline(t)
+	IR :: `{"root":0,"uri":"",
+"nodes":[
+  {"k":"o","all_of":[1],"unevaluated_properties":5,"resource":0},
+  {"k":"o","object":0,"resource":0},
+  {"k":"i","minimum":"1","resource":0},
+  {"k":"a","array":0,"unique":true,"resource":0},
+  {"k":"s","min_length":2,"resource":0},
+  {"k":"","resource":0}
+],
+"arrays":[{"items":4,"contains":4,"min_contains":1}],
+"objects":[{"additional":-1,"keys":-1,"members":[{"name":"id","node":2,"required":true},{"name":"tags","node":3}]}],
+"anchors":[],"names":[],"bases":[]}`
+	plan := mock.ir_compile(t, IR)
+	defer check.plan_destroy(&plan)
+
+	inputs := [?]struct {
+		text:  string,
+		valid: bool,
+	}{
+		{`{"id": 1, "tags": ["ab", "cd"]}`, true},
+		{`{"id": 0, "tags": ["ab"]}`, false},
+		{`{"id": 1, "tags": ["ab", "ab"]}`, false},
+		{`{"id": 1, "tags": []}`, false},
+		{`{"id": 1, "extra": 99}`, false},
+		{`{"tags": ["ab"]}`, false},
+	}
+	for inp in inputs {
+		doc, derr := mock.build_text(inp.text)
+		testing.expect_value(t, derr, tape.Error{})
+		val, verr := rules.clone_value(rules.Node_Ref{doc = &doc, node = tape.ROOT})
+		testing.expect_value(t, verr, nil)
+
+		sd, sv: check.Sink
+		check.sink_init(&sd)
+		check.sink_init(&sv)
+		rd := check.check_document(&doc, &plan, {}, &sd)
+		rv := check.check_value(val, &plan, {}, &sv)
+		testing.expectf(t, rd.valid == inp.valid && rv.valid == inp.valid, "%s: doc=%v val=%v want=%v", inp.text, rd.valid, rv.valid, inp.valid)
+		testing.expectf(t, len(sd.entries) == len(sv.entries), "%s: doc entries=%d val entries=%d", inp.text, len(sd.entries), len(sv.entries))
+		for i in 0 ..< min(len(sd.entries), len(sv.entries)) {
+			testing.expectf(
+				t,
+				sd.entries[i].kind == sv.entries[i].kind && sd.entries[i].keyword == sv.entries[i].keyword &&
+					sd.entries[i].keyword_location == sv.entries[i].keyword_location && sd.entries[i].instance_location == sv.entries[i].instance_location,
+				"%s entry %d: doc=%v val=%v",
+				inp.text,
+				i,
+				sd.entries[i],
+				sv.entries[i],
+			)
+		}
+		check.result_destroy(&rd)
+		check.result_destroy(&rv)
+		check.sink_destroy(&sd)
+		check.sink_destroy(&sv)
+		rules.value_destroy(&val)
+		tape.destroy(&doc)
 	}
 }

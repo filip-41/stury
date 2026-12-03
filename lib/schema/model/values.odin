@@ -14,6 +14,7 @@ import "base:runtime"
 import "core:mem"
 import "core:reflect"
 import "core:strings"
+import "stury:lib/ops/typed"
 
 @(private)
 Values_Op :: enum u8 { Copy, Equal, Free, Rebind }
@@ -75,10 +76,10 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 		f := cs_pop(&st)
 		switch f.kind {
 		case .Free_Block: if f.a != nil { runtime.mem_free(f.a, f.alloc) }; continue
-		case .Free_Map:   _ = runtime.map_free_dynamic((^runtime.Raw_Map)(f.a)^, f.ti.variant.(^runtime.Type_Info_Map).map_info); continue
+		case .Free_Map:   _ = typed.raw_map_free((^runtime.Raw_Map)(f.a)^, f.ti.variant.(^runtime.Type_Info_Map).map_info); continue
 		case .Map_Insert:
 			v := f.ti.variant.(^runtime.Type_Info_Map)
-			_, failed := runtime.__dynamic_map_set_without_hash((^runtime.Raw_Map)(f.a), v.map_info, f.b, rawptr(f.extra))
+			_, failed := typed.raw_map_set((^runtime.Raw_Map)(f.a), v.map_info, f.b, rawptr(f.extra))
 			if failed != nil { free_value(f.b, v.key, f.alloc); free_value(rawptr(f.extra), v.value, f.alloc) }
 			runtime.mem_free(f.b, scr); runtime.mem_free(rawptr(f.extra), scr)
 			if failed != nil { return false, .Out_Of_Memory }
@@ -181,6 +182,11 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 		case ^runtime.Type_Info_Array:
 			if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
 			continue
+		case ^runtime.Type_Info_Enumerated_Array:
+			if !v.is_sparse {
+				if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
+				continue
+			}
 		case ^runtime.Type_Info_Struct:
 			// A raw union is plain bytes: leave the switch for the bitwise path below.
 			if .raw_union in v.flags { break }
@@ -239,8 +245,9 @@ plain :: proc(ti: ^runtime.Type_Info, comparing: bool) -> bool {
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_String, ^runtime.Type_Info_Slice, ^runtime.Type_Info_Dynamic_Array, ^runtime.Type_Info_Pointer, ^runtime.Type_Info_Union, ^runtime.Type_Info_Map, ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
 		return false
-	case ^runtime.Type_Info_Float: return !comparing
-	case ^runtime.Type_Info_Array:  return plain(v.elem, comparing)
+	case ^runtime.Type_Info_Float:            return !comparing
+	case ^runtime.Type_Info_Array:            return plain(v.elem, comparing)
+	case ^runtime.Type_Info_Enumerated_Array: return plain(v.elem, comparing)
 	case ^runtime.Type_Info_Struct:
 		if .raw_union in v.flags { return true }
 		if comparing { return false }
@@ -301,7 +308,7 @@ map_step :: proc(st: ^Frame_Stack, op: Values_Op, f: Frame) -> (same: bool, err:
 
 @(private)
 map_entry :: proc(m: ^runtime.Raw_Map, v: runtime.Type_Info_Map, key: rawptr) -> rawptr {
-	return runtime.__dynamic_map_get(m, v.map_info, v.map_info.key_hasher(key, runtime.map_seed(m^)), key) if m.len > 0 else nil
+	return typed.raw_map_get(m, v.map_info, key)
 }
 @(private)
 copy_value :: proc(dst, src: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator, scratch := context.allocator) -> runtime.Allocator_Error { _, err := values(.Copy, dst, src, ti, a, scratch); return err }

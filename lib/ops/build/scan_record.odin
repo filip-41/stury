@@ -63,7 +63,6 @@ scan_record_grows :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.R
 scan_record_token :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	if t.role == .Key {
 		h.key = t
-		h.key.spelling = tape.without_credit(h.key.spelling)
 		h.has_key = true
 		return s, .Next
 	}

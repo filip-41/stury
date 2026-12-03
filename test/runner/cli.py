@@ -290,7 +290,7 @@ def _check_jobs(
         if p.startswith("lib/base/"):
             for tgt in FREESTANDING_TARGETS:
                 add_check(p, tgt)
-        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/")) or p in QUERY_FRONTENDS:
+        elif p.startswith(("lib/core/", "lib/ops/", "lib/schema/", "lib/codec/")) or p in QUERY_FRONTENDS:
             # Format packages use `#must_tail` (needing `-target-features:tail-call`, which `odin check` does not
             # accept) and are built and executed on wasm32 via `test/probes/wasm_*`.
             add_check(p, "freestanding_wasm32")

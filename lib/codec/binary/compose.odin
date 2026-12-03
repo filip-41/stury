@@ -1,9 +1,11 @@
-package edit
+package binary
 
 import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 
 // Binary-family composer (CBOR, MessagePack, and compatible binary wire formats).
 //
@@ -12,7 +14,7 @@ import "stury:lib/core/tape"
 // `.Sorted_Maps` is set, validates reorder permutations, handles `.Base_Ref` containers, and uses an
 // explicit heap stack (zero native recursion).
 
-Binary_Flag :: enum u8 {
+Compose_Flag :: enum u8 {
 	Same_Family,      // `ov.base.format` belongs to the target binary format family
 	Strict,           // shortest heads, definite containers
 	Sorted_Maps,      // sort modified maps by encoded key
@@ -21,38 +23,38 @@ Binary_Flag :: enum u8 {
 	Spell_Containers, // replaced `.Array`/`.Object` delegate to `spell_value`
 }
 
-Binary_Flags :: bit_set[Binary_Flag; u8]
+Compose_Flags :: bit_set[Compose_Flag; u8]
 
-Binary_Spec :: struct {
+Compose_Spec :: struct {
 	target:         ^tape.Format,
-	flags:          Binary_Flags,
+	flags:          Compose_Flags,
 	// Optional: returns original container head byte length at `src[at]` for head-shrink detection.
 	// When nil, `head_changed` is conservatively treated as true.
 	head_len:       proc "contextless" (src: []u8, at: u64) -> u64,
 	// Optional: reports whether the container at `src[at]` uses indefinite-length framing (nil if unsupported).
 	is_indefinite:  proc "contextless" (src: []u8, at: u64) -> bool,
 	// Optional: writes an indefinite-length container open marker (required when `is_indefinite != nil`).
-	put_indefinite: proc(data: rawptr, is_obj: bool, out: ^[dynamic]u8) -> Error,
+	put_indefinite: proc(data: rawptr, is_obj: bool, out: ^[dynamic]u8) -> edit.Error,
 	// Optional: writes an indefinite-length container close/break marker (required when `is_indefinite != nil`).
-	put_break:      proc(data: rawptr, out: ^[dynamic]u8) -> Error,
+	put_break:      proc(data: rawptr, out: ^[dynamic]u8) -> edit.Error,
 	// Encodes a definite container head `(is_obj, count)` into `out`.
-	put_head:       proc(data: rawptr, is_obj: bool, count: u64, out: ^[dynamic]u8) -> Error,
+	put_head:       proc(data: rawptr, is_obj: bool, count: u64, out: ^[dynamic]u8) -> edit.Error,
 	// Encodes a UTF-8 map key string into `out`.
-	put_key:        proc(data: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> Error,
+	put_key:        proc(data: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error,
 	// Optional: encodes an untouched non-verbatim base map key (preserving non-string keys).
-	put_base_key:   proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> Error,
+	put_base_key:   proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
 	// Optional: validates and emits tags on a node, recording any dropped non-tag facts.
-	emit_tags:      proc(data: rawptr, doc: ^tape.Document, n: ^Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, dropped: ^tape.Facts, out: ^[dynamic]u8) -> Error,
-	// Encodes an `Edit_Node` `h` (or untouched `base_node` when `h == NO_HANDLE`) into `out`.
-	spell_value:    proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> Error,
+	emit_tags:      proc(data: rawptr, doc: ^tape.Document, n: ^edit.Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
+	// Encodes an `edit.Edit_Node` `h` (or untouched `base_node` when `h == edit.NO_HANDLE`) into `out`.
+	spell_value:    proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
 	// Validates final binary output.
 	validate:       proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
 	data:           rawptr,
 }
 
 @(require_results)
-binary_item_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (tags_lo, item_lo, item_hi: u64) {
-	item_lo, item_hi, _ = node_byte_span(doc, at)
+item_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (tags_lo, item_lo, item_hi: u64) {
+	item_lo, item_hi, _ = edit.node_byte_span(doc, at)
 	tags_lo = item_lo
 	for f in tape.facts_of(doc, at) {
 		if f.kind == .Tag_Number && f.lo < tags_lo {
@@ -63,23 +65,23 @@ binary_item_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index
 }
 
 @(require_results)
-commit_binary :: proc(
-	ov: ^Overlay,
-	spec: ^Binary_Spec,
-	opts := Options{},
+commit :: proc(
+	ov: ^edit.Overlay,
+	spec: ^Compose_Spec,
+	opts := edit.Options{},
 	allocator := context.allocator,
 ) -> (
-	res: Commit_Result,
-	err: Error,
+	res: edit.Commit_Result,
+	err: edit.Error,
 ) {
 	if spec == nil {
-		return {}, refuse(.Bad_Handle, "commit_binary requires a spec")
+		return {}, edit.refuse(.Bad_Handle, "binary.commit requires a spec")
 	}
 	// Cross-spec upgrade to a strict spec, cross-family edit, or `.Held` streaming doc cannot verbatim-copy base bytes.
 	target_fmt := opts.target if opts.target != nil else spec.target
 	can_src := ov != nil && ov.base != nil && .Same_Family in spec.flags && .Held not_in ov.base.flags
 	same_format := can_src && (target_fmt == ov.base.format || .Strict not_in spec.flags)
-	fast, target, fast_res, gerr := commit_guard(ov, spec.target, opts, same_format, spec.validate, spec.data, allocator)
+	fast, target, fast_res, gerr := edit.commit_guard(ov, spec.target, opts, same_format, spec.validate, spec.data, allocator)
 	if gerr != nil {
 		return {}, gerr
 	}
@@ -89,7 +91,7 @@ commit_binary :: proc(
 
 	doc := ov.base
 	can_read_src := .Same_Family in spec.flags && .Held not_in doc.flags
-	cx := Binary_Cx{
+	cx := Compose_Cx{
 		ov           = ov,
 		doc          = doc,
 		src          = doc.src,
@@ -102,52 +104,52 @@ commit_binary :: proc(
 	// Fast leaf-only splice path: replacing scalar leaves inside compatible containers never changes item counts
 	// or map key order (when unsorted), so we splice only the edited leaf spans without walking untouched items.
 	if !ov.has_structural && cx.verbatim_ok && .Sorted_Maps not_in spec.flags && spec.head_len != nil {
-		used, saw_raw, leaf_res, lerr := try_leaf_splice_binary(&cx, allocator)
+		used, saw_raw, leaf_res, lerr := try_leaf_splice(&cx, allocator)
 		if lerr != nil {
 			return {}, lerr
 		}
 		if used {
 			if spec.validate != nil && (saw_raw || opts.budget != {}) {
 				if verr := spec.validate(spec.data, leaf_res.bytes, allocator); verr != nil {
-					destroy_commit_result(&leaf_res)
-					return {}, convert_tape_error(verr)
+					edit.destroy_commit_result(&leaf_res)
+					return {}, edit.convert_tape_error(verr)
 				}
 			}
 			return leaf_res, nil
 		}
 	}
 	if ov.unlinked_parents {
-		ensure_linked(ov) or_return
+		edit.ensure_linked(ov) or_return
 	}
 
 	out := make([dynamic]u8, 0, len(doc.src), allocator) or_return
 	defer delete(out)
-	recs := make([dynamic]Splice_Record, 0, 8, allocator) or_return
+	recs := make([dynamic]edit.Splice_Record, 0, 8, allocator) or_return
 	defer delete(recs)
 
-	emit_binary_iterative(&cx, &out, &recs) or_return
+	emit_iterative(&cx, &out, &recs) or_return
 
 	need_validate := !cx.verbatim_ok || cx.saw_raw || cx.may_add_dups || cx.may_add_depth || opts.budget != {}
 	if spec.validate != nil && need_validate {
 		if verr := spec.validate(spec.data, out[:], allocator); verr != nil {
-			return {}, convert_tape_error(verr)
+			return {}, edit.convert_tape_error(verr)
 		}
 	}
-	return Commit_Result{
-		bytes     = take_slice(&out),
+	return edit.Commit_Result{
+		bytes     = docbuf.take_slice(&out),
 		dropped   = cx.dropped,
-		splices   = take_slice(&recs),
+		splices   = docbuf.take_slice(&recs),
 		allocator = allocator,
 	}, nil
 }
 
 @(private = "file")
-Binary_Cx :: struct {
-	ov:            ^Overlay,
+Compose_Cx :: struct {
+	ov:            ^edit.Overlay,
 	doc:           ^tape.Document,
 	src:           []u8,
-	spec:          ^Binary_Spec,
-	opts:          Options,
+	spec:          ^Compose_Spec,
+	opts:          edit.Options,
 	can_read_src:  bool,
 	verbatim_ok:   bool,
 	saw_raw:       bool,
@@ -165,9 +167,9 @@ Leaf_Span :: struct {
 }
 
 // Fast leaf-only splice path: collects replaced scalar leaves, verifies non-strict ancestor heads will not shrink,
-// spells only the edited leaves, and applies them in one pass via `apply_splices`.
+// spells only the edited leaves, and applies them in one pass via `edit.apply_splices`.
 @(private = "file", require_results)
-try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> (used, saw_raw: bool, res: Commit_Result, err: Error) {
+try_leaf_splice :: proc(cx: ^Compose_Cx, allocator: runtime.Allocator) -> (used, saw_raw: bool, res: edit.Commit_Result, err: edit.Error) {
 	ov, doc, spec := cx.ov, cx.doc, cx.spec
 	strict := .Strict in spec.flags
 	if !strict && ov.unlinked_parents {
@@ -185,7 +187,7 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 
 	dropped: tape.Facts
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
+	for n in edit.dynamic_iter_next(&it) {
 		if !n.has_edits {
 			continue
 		}
@@ -201,7 +203,7 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 				return false, false, {}, nil
 			}
 			if !strict {
-				_, base_item_lo, _ := binary_item_span(doc, n.base)
+				_, base_item_lo, _ := item_span(doc, n.base)
 				was_indef := spec.is_indefinite != nil && spec.is_indefinite(cx.src, base_item_lo)
 				if was_indef {
 					if spec.put_indefinite == nil {
@@ -234,7 +236,7 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 		if n.val.kind == .Raw {
 			saw_raw = true
 		}
-		tags_lo, _, item_hi := binary_item_span(doc, n.base)
+		tags_lo, _, item_hi := item_span(doc, n.base)
 		rep_lo := len(rep_buf)
 		spec.spell_value(spec.data, ov, n.handle, tape.NO_NODE, &dropped, &rep_buf) or_return
 		rep_hi := len(rep_buf)
@@ -247,20 +249,20 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 		}) or_return
 	}
 
-	inline_splices: [32]Splice = ---
-	heap_splices: []Splice
+	inline_splices: [32]edit.Splice = ---
+	heap_splices: []edit.Splice
 	defer if heap_splices != nil {
 		delete(heap_splices, allocator)
 	}
-	splices: []Splice
+	splices: []edit.Splice
 	if len(spans) <= len(inline_splices) {
 		splices = inline_splices[:len(spans)]
 	} else {
-		heap_splices = alloc_exact_uninit(Splice, len(spans), allocator) or_return
+		heap_splices = edit.alloc_exact_uninit(edit.Splice, len(spans), allocator) or_return
 		splices = heap_splices
 	}
 	for sp, i in spans {
-		splices[i] = Splice{
+		splices[i] = edit.Splice{
 			lo        = sp.tags_lo,
 			hi        = sp.item_hi,
 			text      = rep_buf[sp.rep_lo:sp.rep_hi],
@@ -270,11 +272,11 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 		}
 	}
 
-	out_bytes, recs, rew := apply_splices(cx.src, splices, allocator) or_return
+	out_bytes, recs, rew := edit.apply_splices(cx.src, splices, allocator) or_return
 	if rew != nil {
 		delete(rew, allocator)
 	}
-	return true, saw_raw, Commit_Result{
+	return true, saw_raw, edit.Commit_Result{
 		bytes     = out_bytes,
 		dropped   = dropped,
 		splices   = recs,
@@ -282,7 +284,7 @@ try_leaf_splice_binary :: proc(cx: ^Binary_Cx, allocator: runtime.Allocator) -> 
 	}, nil
 }
 
-// Slice bounds into `Binary_Frame.sort_buf`: `buf[lo:mid]` is the encoded key, `buf[lo:hi]` is key + value.
+// Slice bounds into `Compose_Frame.sort_buf`: `buf[lo:mid]` is the encoded key, `buf[lo:hi]` is key + value.
 @(private = "file")
 Sorted_Pair :: struct {
 	lo, mid, hi: int,
@@ -308,11 +310,11 @@ Frame_Flag :: enum u8 {
 Frame_Flags :: bit_set[Frame_Flag; u8]
 
 @(private = "file")
-Binary_Frame :: struct {
-	rep_members:     []Object_Entry,
-	rep_elems:       []Handle,
-	eff_members:     []Effective_Member,
-	eff_elems:       []Effective_Element,
+Compose_Frame :: struct {
+	rep_members:     []edit.Object_Entry,
+	rep_elems:       []edit.Handle,
+	eff_members:     []edit.Effective_Member,
+	eff_elems:       []edit.Effective_Element,
 	owned_keys:      []string,
 	sort_buf:        [dynamic]u8,
 	sort_entries:    [dynamic]Sorted_Pair,
@@ -326,7 +328,7 @@ Binary_Frame :: struct {
 }
 
 @(private = "file")
-frame_len :: #force_inline proc "contextless" (fr: ^Binary_Frame) -> int {
+frame_len :: #force_inline proc "contextless" (fr: ^Compose_Frame) -> int {
 	switch fr.source {
 	case .Rep_Obj: return len(fr.rep_members)
 	case .Rep_Arr: return len(fr.rep_elems)
@@ -337,10 +339,10 @@ frame_len :: #force_inline proc "contextless" (fr: ^Binary_Frame) -> int {
 }
 
 @(private = "file")
-destroy_binary_frame :: proc(fr: ^Binary_Frame, allocator: runtime.Allocator) {
+destroy_compose_frame :: proc(fr: ^Compose_Frame, allocator: runtime.Allocator) {
 	switch fr.source {
 	case .Eff_Obj:
-		destroy_effective_members(fr.eff_members, fr.owned_keys, allocator)
+		edit.destroy_effective_members(fr.eff_members, fr.owned_keys, allocator)
 	case .Eff_Arr:
 		delete(fr.eff_elems, allocator)
 	case .Rep_Obj, .Rep_Arr:
@@ -350,7 +352,7 @@ destroy_binary_frame :: proc(fr: ^Binary_Frame, allocator: runtime.Allocator) {
 }
 
 @(private = "file")
-emit_binary_tags :: proc(cx: ^Binary_Cx, n: ^Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, out: ^[dynamic]u8) -> Error {
+emit_tags :: proc(cx: ^Compose_Cx, n: ^edit.Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, out: ^[dynamic]u8) -> edit.Error {
 	if cx.spec.emit_tags != nil {
 		return cx.spec.emit_tags(cx.spec.data, cx.doc, n, base_c, tags_lo, item_lo, &cx.dropped, out)
 	}
@@ -363,7 +365,7 @@ emit_binary_tags :: proc(cx: ^Binary_Cx, n: ^Edit_Node, base_c: tape.Node_Index,
 }
 
 @(private = "file")
-validate_binary_order :: proc(cx: ^Binary_Cx, d: ^Container_Delta, base_c: tape.Node_Index, bnode: tape.Node, is_obj: bool) -> Error {
+validate_container_order :: proc(cx: ^Compose_Cx, d: ^edit.Container_Delta, base_c: tape.Node_Index, bnode: tape.Node, is_obj: bool) -> edit.Error {
 	bc := max(0, tape.child_count(cx.doc, base_c, bnode))
 	deleted_flags := make([]bool, bc, cx.allocator) or_return
 	defer delete(deleted_flags, cx.allocator)
@@ -379,11 +381,11 @@ validate_binary_order :: proc(cx: ^Binary_Cx, d: ^Container_Delta, base_c: tape.
 			if np != .Found || bi >= bc {
 				break
 			}
-			tk: Tmp_Text
+			tk: edit.Tmp_Text
 			if kn != tape.NO_NODE {
-				tk = decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
+				tk = edit.decode_node_text_tmp(cx.doc, kn, cx.allocator) or_return
 			} else if c.keys_n != 0 {
-				tk = decode_token_text_tmp(cx.doc, tape.cell_key(tape.Reader{doc = cx.doc}, c), cx.allocator) or_return
+				tk = edit.decode_token_text_tmp(cx.doc, tape.cell_key(tape.Reader{doc = cx.doc}, c), cx.allocator) or_return
 			}
 			for dk in d.deleted_keys {
 				if dk == tk.text {
@@ -391,25 +393,25 @@ validate_binary_order :: proc(cx: ^Binary_Cx, d: ^Container_Delta, base_c: tape.
 					break
 				}
 			}
-			free_tmp_text(tk, cx.allocator)
+			edit.free_tmp_text(tk, cx.allocator)
 			bi += 1
 		}
-		return validate_order(d.order[:], deleted_flags[:bi], len(d.inserted_members), cx.allocator)
+		return edit.validate_order(d.order[:], deleted_flags[:bi], len(d.inserted_members), cx.allocator)
 	}
 	for di in d.deleted_indices {
 		if u64(di) < u64(bc) {
 			deleted_flags[di] = true
 		}
 	}
-	return validate_order(d.order[:], deleted_flags, len(d.inserted_elems), cx.allocator)
+	return edit.validate_order(d.order[:], deleted_flags, len(d.inserted_elems), cx.allocator)
 }
 
 @(private = "file")
-push_binary_frame :: proc(
-	cx: ^Binary_Cx,
-	stack: ^[dynamic]Binary_Frame,
+push_compose_frame :: proc(
+	cx: ^Compose_Cx,
+	stack: ^[dynamic]Compose_Frame,
 	sort_frame: ^int,
-	fr: Binary_Frame,
+	fr: Compose_Frame,
 	count: int,
 ) -> runtime.Allocator_Error {
 	f := fr
@@ -426,7 +428,7 @@ push_binary_frame :: proc(
 		f.sort_entries = sent
 	}
 	f.prev_sort_frame = sort_frame^
-	// Note: appending to `stack` may reallocate it, invalidating any existing `^Binary_Frame` pointers;
+	// Note: appending to `stack` may reallocate it, invalidating any existing `^Compose_Frame` pointers;
 	// callers must return to the main loop to re-fetch the active frame and buffer.
 	if _, perr := append(stack, f); perr != nil {
 		delete(f.sort_buf)
@@ -440,32 +442,32 @@ push_binary_frame :: proc(
 }
 
 @(private = "file")
-emit_binary_node :: proc(
-	cx: ^Binary_Cx,
+emit_node :: proc(
+	cx: ^Compose_Cx,
 	dst: ^[dynamic]u8,
 	in_sorted: bool,
-	recs: ^[dynamic]Splice_Record,
-	stack: ^[dynamic]Binary_Frame,
+	recs: ^[dynamic]edit.Splice_Record,
+	stack: ^[dynamic]Compose_Frame,
 	sort_frame: ^int,
-	h: Handle,
+	h: edit.Handle,
 	base_node: tape.Node_Index,
-) -> Error {
+) -> edit.Error {
 	// Untouched base subtree -> verbatim byte copy ONLY when target format is compatible and source is contiguous.
-	if h == NO_HANDLE {
+	if h == edit.NO_HANDLE {
 		if cx.verbatim_ok {
-			tags_lo, _, item_hi := binary_item_span(cx.doc, base_node)
+			tags_lo, _, item_hi := item_span(cx.doc, base_node)
 			append(dst, ..cx.src[tags_lo:item_hi]) or_return
 			return nil
 		}
-		return cx.spec.spell_value(cx.spec.data, cx.ov, NO_HANDLE, base_node, &cx.dropped, dst)
+		return cx.spec.spell_value(cx.spec.data, cx.ov, edit.NO_HANDLE, base_node, &cx.dropped, dst)
 	}
-	n, ok := get_node(cx.ov, h)
+	n, ok := edit.get_node(cx.ov, h)
 	if !ok {
-		return refuse(.Bad_Handle, "invalid overlay handle")
+		return edit.refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
 		if cx.verbatim_ok {
-			tags_lo, _, item_hi := binary_item_span(cx.doc, n.base)
+			tags_lo, _, item_hi := item_span(cx.doc, n.base)
 			append(dst, ..cx.src[tags_lo:item_hi]) or_return
 			return nil
 		}
@@ -474,7 +476,7 @@ emit_binary_node :: proc(
 
 	rec_tags_lo, rec_item_lo, rec_item_hi: u64 = tape.NO_BYTE, tape.NO_BYTE, tape.NO_BYTE
 	if n.base != tape.NO_NODE {
-		rec_tags_lo, rec_item_lo, rec_item_hi = binary_item_span(cx.doc, n.base)
+		rec_tags_lo, rec_item_lo, rec_item_hi = item_span(cx.doc, n.base)
 	}
 	dst_start := u64(len(dst))
 
@@ -489,46 +491,46 @@ emit_binary_node :: proc(
 			}
 		}
 		if .Spell_Containers not_in cx.spec.flags && (n.val.kind == .Array || n.val.kind == .Object) {
-			emit_binary_tags(cx, n, tape.NO_NODE, rec_tags_lo, rec_item_lo, dst) or_return
+			emit_tags(cx, n, tape.NO_NODE, rec_tags_lo, rec_item_lo, dst) or_return
 			is_obj := n.val.kind == .Object
 			count := len(n.members) if is_obj else len(n.elems)
 			cx.spec.put_head(cx.spec.data, is_obj, u64(count), dst) or_return
-			fr := Binary_Frame{
+			fr := Compose_Frame{
 				rep_members = n.members[:] if is_obj else nil,
 				rep_elems   = n.elems[:] if !is_obj else nil,
 				base_c      = tape.NO_NODE,
 				source      = .Rep_Obj if is_obj else .Rep_Arr,
 				flags       = {.Is_Obj} if is_obj else {},
 			}
-			push_binary_frame(cx, stack, sort_frame, fr, count) or_return
-			record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
+			push_compose_frame(cx, stack, sort_frame, fr, count) or_return
+			record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
 			return nil
 		}
 		cx.spec.spell_value(cx.spec.data, cx.ov, h, tape.NO_NODE, &cx.dropped, dst) or_return
-		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
+		record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
 		return nil
 	}
 
 	// Base node in `.Ancestor` or `.Container_Delta` (including `.Base_Ref` containers with structural edits):
-	base_c := node_base_container(n)
+	base_c := edit.node_base_container(n)
 	if base_c == tape.NO_NODE {
-		return refuse(.Bad_Handle, "missing base container for overlay edit")
+		return edit.refuse(.Bad_Handle, "missing base container for overlay edit")
 	}
-	base_tags_lo, base_item_lo, base_item_hi := binary_item_span(cx.doc, base_c)
+	base_tags_lo, base_item_lo, base_item_hi := item_span(cx.doc, base_c)
 	bnode := cx.doc.nodes[base_c]
 	if bnode.kind < .Array {
 		if !cx.verbatim_ok || .No_Prefix_Tags in cx.spec.flags {
 			cx.spec.spell_value(cx.spec.data, cx.ov, h, base_c, &cx.dropped, dst) or_return
 		} else {
-			emit_binary_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
+			emit_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
 			append(dst, ..cx.src[base_item_lo:base_item_hi]) or_return
 		}
-		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
+		record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
 		return nil
 	}
 
 	// Base container with structural, tag, or descendant edits:
-	emit_binary_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
+	emit_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
 	is_obj := bnode.kind == .Object
 	was_indef := cx.can_read_src && cx.spec.is_indefinite != nil && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE && cx.spec.is_indefinite(cx.src, base_item_lo)
 	use_indef := was_indef && .Strict not_in cx.spec.flags && cx.spec.put_indefinite != nil
@@ -544,25 +546,25 @@ emit_binary_node :: proc(
 			cx.may_add_depth = true
 		}
 		if len(d.order) > 0 {
-			validate_binary_order(cx, d, base_c, bnode, is_obj) or_return
+			validate_container_order(cx, d, base_c, bnode, is_obj) or_return
 		}
 	}
 
-	fr := Binary_Frame{
+	fr := Compose_Frame{
 		base_c = base_c,
 		source = .Eff_Obj if is_obj else .Eff_Arr,
 		flags  = ({.Is_Obj} if is_obj else {}) + ({.Indefinite} if use_indef else {}),
 	}
 	ok_push := false
 	defer if !ok_push {
-		destroy_binary_frame(&fr, cx.allocator)
+		destroy_compose_frame(&fr, cx.allocator)
 	}
 	count := 0
 	if is_obj {
-		fr.eff_members, fr.owned_keys = effective_members(cx.ov, h, cx.allocator) or_return
+		fr.eff_members, fr.owned_keys = edit.effective_members(cx.ov, h, cx.allocator) or_return
 		count = len(fr.eff_members)
 	} else {
-		fr.eff_elems = effective_elements(cx.ov, h, cx.allocator) or_return
+		fr.eff_elems = edit.effective_elements(cx.ov, h, cx.allocator) or_return
 		count = len(fr.eff_elems)
 	}
 
@@ -580,22 +582,22 @@ emit_binary_node :: proc(
 	sorting := is_obj && .Sorted_Maps in cx.spec.flags && count > 1
 	// Any structural edit, tag edit on container, sorting, head size change, or cross-spec upgrade forces `full_rewalk`.
 	if n.state == .Container_Delta || n.base_ref != tape.NO_NODE || sorting || len(n.facts) > 0 || head_changed || !cx.verbatim_ok {
-		record_binary_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
+		record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
 	}
 
-	push_binary_frame(cx, stack, sort_frame, fr, count) or_return
+	push_compose_frame(cx, stack, sort_frame, fr, count) or_return
 	ok_push = true
 	return nil
 }
 
 @(private = "file")
-record_binary_splice :: proc(
-	recs: ^[dynamic]Splice_Record, base: tape.Node_Index, in_sorted: bool,
+record_splice :: proc(
+	recs: ^[dynamic]edit.Splice_Record, base: tape.Node_Index, in_sorted: bool,
 	src_lo, src_hi, dst_lo: u64, dst: ^[dynamic]u8, full_rewalk: bool,
 ) -> runtime.Allocator_Error {
 	if base == tape.NO_NODE || in_sorted { return nil }
 	// When `full_rewalk`, `dst_hi = dst_lo` is a placeholder; `splice_document` rebuilds the document.
-	_, err := append(recs, Splice_Record{
+	_, err := append(recs, edit.Splice_Record{
 		src_lo = src_lo, src_hi = src_hi, dst_lo = dst_lo,
 		dst_hi = dst_lo if full_rewalk else u64(len(dst)),
 		base_node = base, full_rewalk = full_rewalk, subtree_only = !full_rewalk,
@@ -606,17 +608,17 @@ record_binary_splice :: proc(
 // Iterative binary serializer over `cx.ov`: copies untouched compatible subtrees verbatim and delegates
 // edited/upgraded subtrees to `cx.spec` callbacks without native recursion.
 @(private = "file")
-emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic]Splice_Record) -> Error {
-	stack := make([dynamic]Binary_Frame, 0, 32, cx.allocator) or_return
+emit_iterative :: proc(cx: ^Compose_Cx, out: ^[dynamic]u8, recs: ^[dynamic]edit.Splice_Record) -> edit.Error {
+	stack := make([dynamic]Compose_Frame, 0, 32, cx.allocator) or_return
 	defer {
 		for &fr in stack {
-			destroy_binary_frame(&fr, cx.allocator)
+			destroy_compose_frame(&fr, cx.allocator)
 		}
 		delete(stack)
 	}
 
 	sort_frame := -1
-	emit_binary_node(cx, out, false, recs, &stack, &sort_frame, cx.ov.root, tape.ROOT) or_return
+	emit_node(cx, out, false, recs, &stack, &sort_frame, cx.ov.root, tape.ROOT) or_return
 
 	for len(stack) > 0 {
 		fr := &stack[len(stack) - 1]
@@ -640,7 +642,7 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			if .Indefinite in fr.flags && cx.spec.put_break != nil {
 				cx.spec.put_break(cx.spec.data, parent_buf) or_return
 			}
-			destroy_binary_frame(fr, cx.allocator)
+			destroy_compose_frame(fr, cx.allocator)
 			pop(&stack)
 			sort_frame = prev_sf
 			continue
@@ -652,7 +654,7 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			fr.cur_lo = len(fr.sort_buf)
 		}
 
-		child_h := NO_HANDLE
+		child_h := edit.NO_HANDLE
 		child_base := tape.NO_NODE
 		switch fr.source {
 		case .Rep_Obj:
@@ -667,7 +669,7 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			if use_key_str {
 				cx.spec.put_key(cx.spec.data, m.key, m.base_key, target_buf) or_return
 			} else if cx.verbatim_ok {
-				ktlo, _, khi := binary_item_span(cx.doc, m.base_key)
+				ktlo, _, khi := item_span(cx.doc, m.base_key)
 				append(target_buf, ..cx.src[ktlo:khi]) or_return
 			} else {
 				cx.spec.put_base_key(cx.spec.data, cx.doc, m.base_key, &cx.dropped, target_buf) or_return
@@ -675,14 +677,14 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			child_h, child_base = m.handle, m.base_val
 		case .Eff_Arr:
 			e := fr.eff_elems[item_idx]
-			if cx.verbatim_ok && !in_sorted && e.handle == NO_HANDLE {
-				run_lo, _, run_hi := binary_item_span(cx.doc, e.base)
+			if cx.verbatim_ok && !in_sorted && e.handle == edit.NO_HANDLE {
+				run_lo, _, run_hi := item_span(cx.doc, e.base)
 				for fr.idx < len(fr.eff_elems) {
 					ne := fr.eff_elems[fr.idx]
-					if ne.handle != NO_HANDLE {
+					if ne.handle != edit.NO_HANDLE {
 						break
 					}
-					nlo, _, nhi := binary_item_span(cx.doc, ne.base)
+					nlo, _, nhi := item_span(cx.doc, ne.base)
 					if nlo != run_hi {
 						break
 					}
@@ -699,7 +701,7 @@ emit_binary_iterative :: proc(cx: ^Binary_Cx, out: ^[dynamic]u8, recs: ^[dynamic
 			fr.cur_mid = len(fr.sort_buf)
 			fr.flags += {.In_Val}
 		}
-		emit_binary_node(cx, target_buf, in_sorted, recs, &stack, &sort_frame, child_h, child_base) or_return
+		emit_node(cx, target_buf, in_sorted, recs, &stack, &sort_frame, child_h, child_base) or_return
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
@@ -151,7 +152,7 @@ dump_count_struct_fields :: #force_no_inline proc(
 		cnt += u64(len(si.dump_fields) - 1)
 	}
 	if si.capture_idx >= 0 {
-		cnt += u64(runtime.map_len((^runtime.Raw_Map)(at + si.capture_offset)^))
+		cnt += u64(typed.raw_map_len((^runtime.Raw_Map)(at + si.capture_offset)^))
 	}
 	return cnt
 }

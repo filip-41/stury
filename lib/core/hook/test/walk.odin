@@ -283,3 +283,18 @@ piece_path_reuse_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
 	testing.expect_value(t, p.open[2], tape.Step(tape.Name("beta")))
 }
+
+@(private = "file")
+Credits_Hook :: struct {
+	credit:   u8,
+	protocol: hook.Protocol({.Credits}, hook.Unused, hook.Unused, hook.Unused),
+}
+
+// `hook.check` validates the `.Credits` protocol capability and its `credit: u8` field.
+@(test)
+credits_protocol_check :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	hook.check(Credits_Hook)
+	h: Credits_Hook
+	testing.expect_value(t, h.credit, u8(0))
+}

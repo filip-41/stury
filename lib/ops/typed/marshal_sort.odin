@@ -310,7 +310,7 @@ direct_collect_sorted_str_slots :: #force_inline proc(
 	}
 	count := 0
 	for slot in 0 ..< mcap {
-		if !runtime.map_hash_is_valid(hs[slot]) {
+		if !raw_map_hash_valid(hs[slot]) {
 			continue
 		}
 		items[count] = {word = direct_key_word(LEN_FIRST, keys_arr[slot]), slot = u64(slot)}
@@ -475,18 +475,18 @@ direct_open_sorted_map :: #force_no_inline proc(
 		if !kok {
 			return false
 		}
-		dst[idx] = {key = key, val = runtime.map_cell_index_dynamic(vs, vs_cell, uintptr(slot))}
+		dst[idx] = {key = key, val = raw_map_cell_index(vs, vs_cell, uintptr(slot))}
 		return true
 	}
 
 	mm := &plan.meta[vf.meta]
 	info := mm.map_info
-	ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(raw, info)
+	ks, vs, hs, _, _ := raw_map_kvh_data(raw, info)
 	val_rec := element_of(vf)
-	mlen := runtime.map_len(raw)
+	mlen := raw_map_len(raw)
 	old_len := len(sorted_entries^)
 	need := old_len + mlen
-	mcap := runtime.map_cap(raw)
+	mcap := raw_map_cap(raw)
 	if need > cap(sorted_entries^) && allocator.procedure == nil {
 		return {}, .None, .Out_Of_Memory
 	}
@@ -524,10 +524,10 @@ direct_open_sorted_map :: #force_no_inline proc(
 	is_str := mm.key_kind == .String
 	keys_arr := ([^]string)(ks)
 	for slot in 0 ..< mcap {
-		if !runtime.map_hash_is_valid(hs[slot]) {
+		if !raw_map_hash_valid(hs[slot]) {
 			continue
 		}
-		dk := Direct_Key{.Text, keys_arr[slot], 0} if is_str else decode_map_key(plan, mm, runtime.map_cell_index_dynamic(ks, info.ks, uintptr(slot)))
+		dk := Direct_Key{.Text, keys_arr[slot], 0} if is_str else decode_map_key(plan, mm, raw_map_cell_index(ks, info.ks, uintptr(slot)))
 		if !store_entry(dst, count, dk, vs, info.vs, slot) {
 			non_zero_resize(sorted_entries, old_len)
 			return {}, .No_Spelling, nil

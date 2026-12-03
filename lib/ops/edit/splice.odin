@@ -3,6 +3,7 @@ package edit
 import "base:runtime"
 import "core:slice"
 import "stury:lib/base/kernel"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Byte-level splice engine and shared format-agnostic composer primitives.
@@ -436,7 +437,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 		f.in_move, f.moves, f.inner, f.m_idx, f.parent_rec_idx, f.parent_rew_idx = true, s.moves, inner, 0, rec_idx, rew_idx
 	}
 
-	return take_slice(&buf), take_slice(&recs), take_slice(&rew), nil
+	return docbuf.take_slice(&buf), docbuf.take_slice(&recs), docbuf.take_slice(&rew), nil
 }
 
 // Common line/whitespace/text utilities shared across composers.
@@ -666,7 +667,6 @@ push_move_nl_indent :: proc(moves: ^[dynamic]Move, eol, indent: string, comma: b
 	return nil
 }
 
-@(private)
 @(require_results)
 alloc_exact_uninit :: proc($T: typeid, count: int, allocator: runtime.Allocator) -> (out: []T, err: runtime.Allocator_Error) {
 	if count <= 0 {
@@ -690,21 +690,6 @@ alloc_exact_slice :: proc(items: []$T, allocator: runtime.Allocator) -> (out: []
 	out = alloc_exact_uninit(T, len(items), allocator) or_return
 	copy(out, items)
 	return out, nil
-}
-
-// Transfers ownership of `arr`'s backing buffer as a slice, or frees and returns `nil` when empty.
-// Always resets `arr^ = {}` so callers' deferred `delete(arr)` becomes a no-op.
-@(private)
-@(require_results)
-take_slice :: proc(arr: ^[dynamic]$T) -> []T {
-	if len(arr^) == 0 {
-		delete(arr^)
-		arr^ = {}
-		return nil
-	}
-	out := arr[:]
-	arr^ = {}
-	return out
 }
 
 @(require_results)

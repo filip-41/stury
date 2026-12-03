@@ -5,10 +5,11 @@ import "core:container/handle_map"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
-// Byte-preserving HTML5 editing over `edit.Overlay` and `edit.commit_markup`.
+// Byte-preserving HTML5 editing over `edit.Overlay` and `markup.commit`.
 
 Overlay :: edit.Overlay
 Handle :: edit.Handle
@@ -51,7 +52,7 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 		}
 	}
 
-	mspec := edit.Markup_Spec {
+	mspec := markup.Compose_Spec {
 		target         = as(resolved),
 		self_closing   = false,
 		case_fold      = true,
@@ -69,7 +70,7 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 	defer destroy_read_ons(&read_ons, ov.allocator)
 
 	if len(read_ons) == 0 {
-		res = edit.commit_markup(ov, &mspec, eff_opts, allocator) or_return
+		res = markup.commit(ov, &mspec, eff_opts, allocator) or_return
 		if rerr := reread_verify(ov, resolved, eb.opts, res.bytes, allocator, false); rerr != nil {
 			edit.destroy_commit_result(&res)
 			return {}, rerr
@@ -79,7 +80,7 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 
 	for keep in ([?]bool{true, false}) {
 		if keep && !apply_keep_trim(read_ons[:]) { continue }
-		res, err = edit.commit_markup(ov, &mspec, eff_opts, allocator)
+		res, err = markup.commit(ov, &mspec, eff_opts, allocator)
 		if keep { restore_keep_trim(read_ons[:]) }
 		if err != nil { return {}, err }
 		if !keep {
@@ -486,7 +487,7 @@ scalar_edit_val_str :: proc(v: ^Edit_Value, buf: []u8) -> string {
 }
 
 @(private = "file")
-leaf_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: edit.Markup_Element) {
+leaf_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (e: markup.Element) {
 	src := doc.src
 	k, n := doc.nodes[v - 1], doc.nodes[v]
 	if k.n == 0 {
@@ -510,7 +511,7 @@ leaf_element_of :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) 
 }
 
 @(private)
-html_element_of :: proc "contextless" (doc: ^tape.Document, v_in: tape.Node_Index) -> (e: edit.Markup_Element) {
+html_element_of :: proc "contextless" (doc: ^tape.Document, v_in: tape.Node_Index) -> (e: markup.Element) {
 	src, v := doc.src, v_in
 	if v == tape.ROOT {
 		if doc.format == as(.Fragment) { e.close, e.hi = u64(len(src)), u64(len(src)); return }

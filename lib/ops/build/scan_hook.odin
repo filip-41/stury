@@ -90,7 +90,6 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 			}
 		} else if .All_One in f.flags {
 			h.key = t
-			h.key.spelling = tape.without_credit(h.key.spelling)
 			h.has_key = true
 			h.picks.data[0] = f.u.obj.all_to
 			h.picks.len = 1
@@ -158,7 +157,6 @@ scan_key_hit :: #force_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, t
 	if u32(h.marks[e] >> 32) != f.gen {
 		f.unmet -= 1
 		h.key = t
-		h.key.spelling = tape.without_credit(h.key.spelling)
 		h.has_key = true
 		h.marks[e] = u64(f.gen) << 32 | u64(h.answers.len)
 		h.picks.data[0] = to
@@ -174,7 +172,6 @@ scan_key_dup :: #force_no_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame
 	scan_name_meets(h, f, e, to, false, tail_pop)
 	if h.picks.len != 0 {
 		h.key = t
-		h.key.spelling = tape.without_credit(h.key.spelling)
 		h.has_key = true
 	}
 }
@@ -194,7 +191,6 @@ scan_key_slow :: #force_no_inline proc "contextless" (h: ^Scanner, t: tape.Token
 	}
 	if h.picks.len != 0 || .Passes not_in f.flags {
 		h.key = t
-		h.key.spelling = tape.without_credit(h.key.spelling)
 		h.has_key = true
 	}
 }
@@ -248,15 +244,15 @@ scan_index_takes :: #force_inline proc "contextless" (f: ^Scan_Frame) -> bool {
 }
 
 // Whether no `Name` of the object `f` can match key `t`, because none has its length, its first byte or its last. A key
-// that needs decoding is judged by its decoded length when its spelling holds an exact credit, otherwise never.
+// that needs decoding is judged by its decoded length when the walk sets `h.credit`, otherwise never.
 // `#no_bounds_check` invariant: `.Object in f.flags` and `t.lo + u64(t.n) <= u64(len(h.key_text))` when undecoded.
 @(private = "file", require_results)
 scan_key_unmatched :: #force_inline proc "contextless" (h: ^Scanner, f: ^Scan_Frame, t: tape.Token) -> bool #no_bounds_check {
 	if tape.text_decodes(t) {
-		if t.kind == .Number || t.spelling & tape.SPELLING_CREDIT_EXACT == 0 {
+		if t.kind == .Number || h.credit == 0 {
 			return false
 		}
-		d := u64(t.n) - u64(tape.spelling_credit(t.spelling))
+		d := u64(t.n) - u64(h.credit)
 		return f.u.obj.lengths & (1 << (d & 63)) == 0
 	}
 	return f.u.obj.lengths & (1 << (t.n & 63)) == 0 || t.n > 0 && (f.u.obj.heads & (1 << (h.key_text[t.lo] & 63)) == 0 || f.u.obj.tails & (1 << (h.key_text[t.lo + u64(t.n) - 1] & 63)) == 0)

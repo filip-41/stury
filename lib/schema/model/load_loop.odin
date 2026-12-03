@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -170,7 +171,7 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 
 			field_secret, field_val := .Secret in fld.flags, e.val
 			if .Has_Before in fld.flags {
-				mat, merr := clone_rules_value(e.val, l.scratch, l.scratch)
+				mat, merr := rules.clone_value(e.val, l.scratch, l.scratch)
 				if merr != nil { l.oom = true; pop(&l.steps); return }
 				report_reset(&l.rep); field_val = fld.before(mat, &l.rep)
 				if l.rep.failed || l.rep.oom { l.fail_count += 1; _ = emit_report(&l.rep, l.steps[:], entry_at(e), nil, l.sink, &l.first, &l.oom, l.allocator, l.scratch, l.silent, field_secret || l.secret_depth > 0); pop(&l.steps); continue }
@@ -222,8 +223,8 @@ decode_loop :: proc(l: ^Loader, root_idx: i32, root_val: rules.Value, root_dest,
 			if .Cap in f.flags {
 				k_owned, kerr := strings.clone(l.entries[f.idx].key, l.allocator)
 				if kerr != nil { free_value(f.val_buf, val_ti, l.allocator); l.oom = true; return }
-				if _, merr := runtime.__dynamic_map_set_without_hash(rm, m_info, &k_owned, f.val_buf); merr != nil { delete(k_owned, l.allocator); free_value(f.val_buf, val_ti, l.allocator); l.oom = true; return }
-			} else if _, merr := runtime.__dynamic_map_set_without_hash(rm, m_info, f.key_buf, f.val_buf); merr != nil {
+				if _, merr := typed.raw_map_set(rm, m_info, &k_owned, f.val_buf); merr != nil { delete(k_owned, l.allocator); free_value(f.val_buf, val_ti, l.allocator); l.oom = true; return }
+			} else if _, merr := typed.raw_map_set(rm, m_info, f.key_buf, f.val_buf); merr != nil {
 				free_value(f.key_buf, key_ti, l.allocator); free_value(f.val_buf, val_ti, l.allocator); l.oom = true; return
 			}
 		case .Node:
@@ -498,7 +499,8 @@ arm_matches_kind :: proc(plan: ^Type_Plan, node_idx: i32, vk: rules.Value_Kind) 
 		case .Bool, .Bool_Wide:                                 return vk == .True || vk == .False
 		case .I8 ..= .F64, .Number_Text:                        return vk == .Number
 		case .Decimal, .Time:                                   return vk == .Number || vk == .String
-		case .String, .Cstring, .Bytes, .Email, .Uuid, .Base64, .Hex: return vk == .String
+		case .Bytes:                                            return vk == .String || vk == .Bytes
+		case .String, .Cstring, .Email, .Uuid, .Base64, .Hex:   return vk == .String
 		case .Enum:                                             return vk == .String if plan.enums[tn.enum_idx].by_name else vk == .Number
 		case .Raw, .Value:                                      return true
 		}

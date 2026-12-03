@@ -9,15 +9,16 @@ import "stury:lib/core/tape"
 
 Null :: struct {}
 Number_Text :: struct { text: string }
+Bytes :: distinct []u8
 Node_Ref :: struct { doc: ^tape.Document, node: tape.Node_Index }
 Member_Value :: struct { key: string, value: Value }
 
 // Schema value spanning programmatic Odin values and borrowed tape `Node_Ref`s.
 // `value_equal` and `value_hash` implement mathematical decimal equality across `i64`/`u64`/`f64`/`Number_Text`/`Node_Ref`
-// (`-0.0 == 0`, `NaN != NaN`, `+Inf == +Inf`), unordered object equality, `.Group` virtual arrays, and JSON-Schema
-// 7-type `.Bytes` collapse into `.String`.
-Value :: union { Null, bool, i64, u64, f64, Number_Text, string, []Value, []Member_Value, Node_Ref }
-Value_Kind :: enum u8 { Null, False, True, Number, String, Array, Object }
+// (`-0.0 == 0`, `NaN != NaN`, `+Inf == +Inf`), unordered object equality, `.Group` virtual arrays, and first-class
+// binary `.Bytes` distinct from UTF-8 `.String`.
+Value :: union { Null, bool, i64, u64, f64, Number_Text, string, Bytes, []Value, []Member_Value, Node_Ref }
+Value_Kind :: enum u8 { Null, False, True, Number, String, Bytes, Array, Object }
 
 @(require_results)
 value_kind :: proc "contextless" (v: Value) -> Value_Kind {
@@ -26,18 +27,20 @@ value_kind :: proc "contextless" (v: Value) -> Value_Kind {
 	case bool:                       return .True if x else .False
 	case i64, u64, f64, Number_Text: return .Number
 	case string:                     return .String
+	case Bytes:                      return .Bytes
 	case []Value:                    return .Array
 	case []Member_Value:             return .Object
 	case Node_Ref:
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return .Null }
 		#partial switch x.doc.nodes[x.node].kind {
-		case .Null:                   return .Null
-		case .False:                  return .False
-		case .True:                   return .True
-		case .Number:                 return .Number
-		case .String, .Plain, .Bytes: return .String
-		case .Array:                  return .Array
-		case .Object:                 return .Object
+		case .Null:            return .Null
+		case .False:           return .False
+		case .True:            return .True
+		case .Number:          return .Number
+		case .String, .Plain:  return .String
+		case .Bytes:           return .Bytes
+		case .Array:           return .Array
+		case .Object:          return .Object
 		}
 	}
 	return .Null
@@ -46,7 +49,7 @@ value_kind :: proc "contextless" (v: Value) -> Value_Kind {
 @(private = "file", rodata)
 VALUE_TO_TAPE_KIND := [Value_Kind]tape.Kind {
 	.Null = .Null, .False = .False, .True = .True, .Number = .Number,
-	.String = .String, .Array = .Array, .Object = .Object,
+	.String = .String, .Bytes = .Bytes, .Array = .Array, .Object = .Object,
 }
 
 @(private, require_results)
@@ -66,7 +69,7 @@ Read_Status :: enum u8 { Ok, Undecodable, Out_Of_Memory }
 @(private)
 Number_Status :: enum u8 { Ok, Not_Number, Out_Of_Memory }
 
-@(private = "file")
+@(private)
 Non_Finite :: enum u8 { None, Pos_Inf, Neg_Inf, Nan }
 
 // Returns the string text of `v`. `buf` is caller scratch; when `owned == true` the caller must `delete(s, allocator)`,
@@ -78,10 +81,28 @@ value_string :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (s:
 	case Node_Ref:
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return "", false, false }
 		t := x.doc.nodes[x.node]
-		if t.kind != .String && t.kind != .Plain && t.kind != .Bytes { return "", false, false }
+		if t.kind != .String && t.kind != .Plain { return "", false, false }
 		return node_text_alloc(x.doc, t, buf, allocator)
 	}
 	return "", false, false
+}
+
+// Returns the raw bytes of `v`. `buf` is caller scratch; when `owned == true` the caller must `delete(b, allocator)`,
+// and when `owned == false` `b` may borrow `doc.src`, `v`, or `buf`.
+@(require_results)
+value_bytes :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (b: []u8, owned, ok: bool) {
+	#partial switch x in v {
+	case Bytes: return ([]u8)(x), false, true
+	case Node_Ref:
+		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, false, false }
+		t := x.doc.nodes[x.node]
+		if t.kind != .Bytes { return nil, false, false }
+		t.role = .Value
+		s, own, dec_ok := node_text_alloc(x.doc, t, buf, allocator)
+		if !dec_ok { return nil, false, false }
+		return transmute([]u8)s, own, true
+	}
+	return nil, false, false
 }
 
 @(private, require_results)
@@ -91,10 +112,26 @@ string_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 	case Node_Ref:
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return "", nil, .Undecodable }
 		t := x.doc.nodes[x.node]
-		if t.kind != .String && t.kind != .Plain && t.kind != .Bytes { return "", nil, .Undecodable }
+		if t.kind != .String && t.kind != .Plain { return "", nil, .Undecodable }
 		return read_token_text(x.doc, t, buf, allocator)
 	}
 	return "", nil, .Undecodable
+}
+
+@(private, require_results)
+bytes_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (b: []u8, owned: []u8, status: Read_Status) {
+	#partial switch x in v {
+	case Bytes: return ([]u8)(x), nil, .Ok
+	case Node_Ref:
+		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, nil, .Undecodable }
+		t := x.doc.nodes[x.node]
+		if t.kind != .Bytes { return nil, nil, .Undecodable }
+		t.role = .Value
+		s, own, st := read_token_text(x.doc, t, buf, allocator)
+		if st != .Ok { return nil, nil, st }
+		return transmute([]u8)s, own, .Ok
+	}
+	return nil, nil, .Undecodable
 }
 
 @(private = "file", require_results)
@@ -241,7 +278,7 @@ classify_nonfinite :: proc "contextless" (f: f64) -> Non_Finite {
 	return .None
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 number_special :: proc(v: Value) -> (nonfinite: Non_Finite, raw_bytes: []u8) {
 	#partial switch x in v {
 	case f64: return classify_nonfinite(x), nil
@@ -299,6 +336,12 @@ node_text_alloc_slow :: #force_no_inline proc(doc: ^tape.Document, t: tape.Token
 
 @(private = "file")
 HASH_SEED :: u64(0x9E3779B97F4A7C15)
+@(private = "file")
+HASH_TAG_ARRAY :: u64(5)
+@(private = "file")
+HASH_TAG_OBJECT :: u64(6)
+@(private = "file")
+HASH_TAG_BYTES :: u64(7)
 
 @(private = "file", require_results)
 hash_mix :: #force_inline proc "contextless" (h, x: u64) -> u64 {
@@ -405,7 +448,7 @@ hash_decimal_wide :: #force_no_inline proc "contextless" (h: u64, d: Decimal) ->
 	return hash_mix(eh, u64(total))
 }
 
-@(private = "file")
+@(private)
 Flat_Member :: struct {
 	key:       string,
 	owned_buf: []u8,
@@ -413,7 +456,7 @@ Flat_Member :: struct {
 	group:     [dynamic]Value,
 }
 
-@(private = "file")
+@(private)
 free_members :: proc(list: []Flat_Member, scratch: runtime.Allocator) {
 	for &m in list {
 		if m.owned_buf != nil { delete(m.owned_buf, scratch) }
@@ -454,7 +497,7 @@ insert_member :: proc(out: ^[dynamic]Flat_Member, seen: ^map[string]int, key: st
 	return true
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 collect_object :: proc(v: Value, dups: tape.Duplicates, scratch: runtime.Allocator) -> ([]Flat_Member, bool) {
 	policy := tape.Duplicates.Last if dups == .Default || dups == .Refuse || dups == .All else dups
 	out := make([dynamic]Flat_Member, scratch)
@@ -521,7 +564,7 @@ collect_object :: proc(v: Value, dups: tape.Duplicates, scratch: runtime.Allocat
 	return out[:], true
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 collect_array :: proc(v: Value, scratch: runtime.Allocator) -> (elems: []Value, owned: bool, ok: bool) {
 	#partial switch x in v {
 	case []Value: return x, false, true
@@ -565,6 +608,12 @@ hash_scalar :: proc(v: Value, k: Value_Kind, buf: []u8, scratch: runtime.Allocat
 		res := hash_bytes(hash_mix(HASH_SEED, u64(Value_Kind.String)), transmute([]u8)text)
 		if owned_buf != nil { delete(owned_buf, scratch) }
 		return res, nil
+	case .Bytes:
+		data, owned_buf, st := bytes_ex(v, buf, scratch)
+		if st != .Ok { return 0, .Out_Of_Memory }
+		res := hash_bytes(hash_mix(HASH_SEED, HASH_TAG_BYTES), data)
+		if owned_buf != nil { delete(owned_buf, scratch) }
+		return res, nil
 	}
 	return 0, nil
 }
@@ -602,6 +651,15 @@ equal_scalar :: proc(a, b: Value, k: Value_Kind, buf_a, buf_b: []u8, scratch: ru
 		if sta != .Ok { return false, .Out_Of_Memory }
 		sb, ob, stb := string_text_ex(b, buf_b, scratch)
 		eq := stb == .Ok && sa == sb
+		if oa != nil { delete(oa, scratch) }
+		if ob != nil { delete(ob, scratch) }
+		if stb != .Ok { return false, .Out_Of_Memory }
+		return eq, nil
+	case .Bytes:
+		ba, oa, sta := bytes_ex(a, buf_a, scratch)
+		if sta != .Ok { return false, .Out_Of_Memory }
+		bb, ob, stb := bytes_ex(b, buf_b, scratch)
+		eq := stb == .Ok && slice.equal(ba, bb)
 		if oa != nil { delete(oa, scratch) }
 		if ob != nil { delete(ob, scratch) }
 		if stb != .Ok { return false, .Out_Of_Memory }
@@ -658,7 +716,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 			pop(&stack)
 			k := value_kind(cur)
 			switch k {
-			case .Null, .False, .True, .Number, .String:
+			case .Null, .False, .True, .Number, .String, .Bytes:
 				h, herr := hash_scalar(cur, k, buf[:], scratch)
 				if herr != nil { return 0, herr }
 				result, has_result = h, true
@@ -669,7 +727,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 					kind  = .Array,
 					owned = owned,
 					u     = {elems = elems},
-					acc   = hash_mix(HASH_SEED, u64(Value_Kind.Array) | (u64(len(elems)) << 8)),
+					acc   = hash_mix(HASH_SEED, HASH_TAG_ARRAY | (u64(len(elems)) << 8)),
 				}); aerr != nil {
 					if owned { delete(elems, scratch) }
 					return 0, .Out_Of_Memory
@@ -681,7 +739,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				if _, aerr := append(&stack, Frame{
 					kind = .Object,
 					u    = {members = members},
-					acc  = hash_mix(HASH_SEED, u64(Value_Kind.Object) | (u64(len(members)) << 8)),
+					acc  = hash_mix(HASH_SEED, HASH_TAG_OBJECT | (u64(len(members)) << 8)),
 				}); aerr != nil {
 					free_members(members, scratch)
 					return 0, .Out_Of_Memory
@@ -757,7 +815,7 @@ value_equal :: proc(a, b: Value, dups := tape.Duplicates.Default, scratch := con
 		ka, kb := value_kind(p.a), value_kind(p.b)
 		if ka != kb { return false, nil }
 		switch ka {
-		case .Null, .False, .True, .Number, .String:
+		case .Null, .False, .True, .Number, .String, .Bytes:
 			eq, eerr := equal_scalar(p.a, p.b, ka, buf_a[:], buf_b[:], scratch)
 			if eerr != nil { return false, eerr }
 			if !eq { return false, nil }

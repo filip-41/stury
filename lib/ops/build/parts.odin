@@ -1,6 +1,7 @@
 package build
 
 import "base:runtime"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -230,7 +231,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			doc.flags += {.Tolerated}
 		}
 	}
-	if .Tag_Number in doc.present && builder_wide_tags(&doc) != nil {
+	if .Tag_Number in doc.present && docbuf.resolve_doc_wide_tags(&doc) != nil {
 		tape.destroy(&doc)
 		return {}, nil, false
 	}

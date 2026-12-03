@@ -8,7 +8,7 @@ from unittest import mock
 
 from runner import cli
 from runner.graph import RepoPackages
-from runner.layers import check_layers, is_format
+from runner.layers import check_layers, is_codec, is_format
 from runner.targets import FREESTANDING_TARGETS
 
 
@@ -24,9 +24,90 @@ class LayersTest(unittest.TestCase):
         for non_fmt in (
             "render", "unknown", "host", "testkit", "test/util", "test/mock", "json/test",
             "cli", "capi", "engine", "stury", "jq", "jsonpath",
-            "lib/base/kernel", "lib/core/tape", "lib/ops/build", "lib/schema/model", "lib/query",
+            "lib/base/kernel", "lib/core/tape", "lib/core/docbuf", "lib/ops/build",
+            "lib/schema/model", "lib/query", "lib/codec/binary", "lib/codec/markup",
         ):
             self.assertFalse(is_format(non_fmt), non_fmt)
+        self.assertTrue(is_codec("lib/codec/binary"))
+        self.assertTrue(is_codec("lib/codec/markup"))
+        self.assertFalse(is_codec("lib/codec/unknown"))
+        self.assertFalse(is_codec("cbor"))
+
+    def test_docbuf_and_codec_layer_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Allowed: docbuf -> base/tape; ops -> docbuf; codecs -> base/core/ops/schema; family formats -> own codec.
+            self._write(root, "lib/core/docbuf/ok.odin", 'package docbuf\nimport "stury:lib/base/spell"\nimport "stury:lib/core/tape"\n')
+            self._write(root, "lib/ops/write/ok.odin", 'package write\nimport "stury:lib/core/docbuf"\n')
+            self._write(root, "lib/codec/binary/ok.odin", 'package binary\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/build"\nimport "stury:lib/ops/edit"\nimport "stury:lib/schema/rules"\n')
+            self._write(root, "lib/codec/markup/ok.odin", 'package markup\nimport "stury:lib/core/tape"\nimport "stury:lib/ops/edit"\nimport "stury:lib/ops/typed"\n')
+            self._write(root, "cbor/ok.odin", 'package cbor\nimport "stury:lib/codec/binary"\n')
+            self._write(root, "msgpack/ok.odin", 'package msgpack\nimport "stury:lib/codec/binary"\n')
+            self._write(root, "xml/ok.odin", 'package xml\nimport "stury:lib/codec/markup"\n')
+            self._write(root, "html/ok.odin", 'package html\nimport "stury:lib/codec/markup"\n')
+
+            # Disallowed edges across docbuf, codecs, and cross-family/non-family formats.
+            self._write(root, "lib/core/docbuf/bad_hook.odin", 'package docbuf\nimport "stury:lib/core/hook"\n')
+            self._write(root, "lib/core/tape/bad_docbuf.odin", 'package tape\nimport "stury:lib/core/docbuf"\n')
+            self._write(root, "lib/core/hook/bad_docbuf.odin", 'package hook\nimport "stury:lib/core/docbuf"\n')
+            self._write(root, "lib/ops/build/bad_codec.odin", 'package build\nimport "stury:lib/codec/binary"\n')
+            self._write(root, "lib/codec/binary/bad_sib.odin", 'package binary\nimport "stury:lib/codec/markup"\n')
+            self._write(root, "lib/codec/binary/bad_query.odin", 'package binary\nimport "stury:lib/query"\n')
+            self._write(root, "lib/codec/markup/bad_fmt.odin", 'package markup\nimport "stury:xml"\n')
+            self._write(root, "json/bad_codec.odin", 'package json\nimport "stury:lib/codec/binary"\n')
+            self._write(root, "xml/bad_codec.odin", 'package xml\nimport "stury:lib/codec/binary"\n')
+            self._write(root, "cbor/bad_codec.odin", 'package cbor\nimport "stury:lib/codec/markup"\n')
+            self._write(root, "engine/bad_codec.odin", 'package engine\nimport "stury:lib/codec/markup"\n')
+
+            errs = check_layers(root)
+            self.assertEqual(len(errs), 11, errs)
+            for want in (
+                "lib/core/docbuf/bad_hook.odin: lib/core/docbuf may not import lib/core/hook",
+                "lib/core/tape/bad_docbuf.odin: lib/core/tape may not import lib/core/docbuf",
+                "lib/core/hook/bad_docbuf.odin: lib/core/hook may not import lib/core/docbuf",
+                "lib/ops/build/bad_codec.odin: lib/ops/build may not import lib/codec/binary",
+                "lib/codec/binary/bad_sib.odin: lib/codec/binary may not import lib/codec/markup",
+                "lib/codec/binary/bad_query.odin: lib/codec/binary may not import lib/query",
+                "lib/codec/markup/bad_fmt.odin: lib/codec/markup may not import xml",
+                "json/bad_codec.odin: json may not import lib/codec/binary",
+                "xml/bad_codec.odin: xml may not import lib/codec/binary",
+                "cbor/bad_codec.odin: cbor may not import lib/codec/markup",
+                "engine/bad_codec.odin: engine may not import lib/codec/markup",
+            ):
+                self.assertTrue(any(want in e for e in errs), f"missing {want!r} in {errs}")
+
+    def test_os_and_temp_allocator_bans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Allowed: cli, host, tests, and comments mentioning them.
+            self._write(root, "cli/ok.odin", 'package cli\nimport "core:os"\nf :: proc() { _ = context.temp_allocator }\n')
+            self._write(root, "host/ok.odin", 'package host\nimport "core:os"\n')
+            self._write(root, "json/test/ok.odin", 'package json_tests\nimport "core:os"\nf :: proc() { _ = context.temp_allocator }\n')
+            self._write(root, "lib/ops/write/comment_ok.odin", 'package write\n// zero core:os and zero context.temp_allocator\n')
+
+            # Disallowed in library, codec, format, and facade packages.
+            self._write(root, "lib/core/docbuf/bad_os.odin", 'package docbuf\nimport "core:os"\n')
+            self._write(root, "lib/codec/binary/bad_os2.odin", 'package binary\nimport "core:os/os2"\n')
+            self._write(root, "xml/bad_temp.odin", 'package xml\nf :: proc() { _ = context.temp_allocator }\n')
+            self._write(root, "engine/bad_os.odin", 'package engine\nimport "core:os"\n')
+            self._write(root, "capi/bad_temp.odin", 'package capi\nf :: proc() { _ = context.temp_allocator }\n')
+            self._write(root, "stury/bad_temp.odin", 'package stury\nf :: proc() { _ = context.temp_allocator }\n')
+            self._write(root, "render/bad_os.odin", 'package render\nimport "core:os"\n')
+            self._write(root, "jq/bad_temp.odin", 'package jq\nf :: proc() { _ = context.temp_allocator }\n')
+
+            errs = check_layers(root)
+            self.assertEqual(len(errs), 8, errs)
+            for want in (
+                "lib/core/docbuf/bad_os.odin: lib/core/docbuf may not import core:os",
+                "lib/codec/binary/bad_os2.odin: lib/codec/binary may not import core:os/os2",
+                "xml/bad_temp.odin: xml may not use context.temp_allocator",
+                "engine/bad_os.odin: engine may not import core:os",
+                "capi/bad_temp.odin: capi may not use context.temp_allocator",
+                "stury/bad_temp.odin: stury may not use context.temp_allocator",
+                "render/bad_os.odin: render may not import core:os",
+                "jq/bad_temp.odin: jq may not use context.temp_allocator",
+            ):
+                self.assertTrue(any(want in e for e in errs), f"missing {want!r} in {errs}")
 
     def test_render_and_facade_layer_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,9 +162,12 @@ class LayersTest(unittest.TestCase):
         lib = (
             "lib/base/kernel",
             "lib/core/tape",
+            "lib/core/docbuf",
             "lib/ops/build",
             "lib/schema/model",
             "lib/query",
+            "lib/codec/binary",
+            "lib/codec/markup",
             "json",
             "render",
             "jq",
@@ -102,7 +186,7 @@ class LayersTest(unittest.TestCase):
 
         for tgt in FREESTANDING_TARGETS:
             self.assertIn(f"check:lib/base/kernel({tgt})", names)
-        for pkg in ("lib/core/tape", "lib/ops/build", "lib/schema/model", "jq", "jsonpath"):
+        for pkg in ("lib/core/tape", "lib/core/docbuf", "lib/ops/build", "lib/schema/model", "lib/codec/binary", "lib/codec/markup", "jq", "jsonpath"):
             self.assertIn(f"check:{pkg}(freestanding_wasm32)", names)
         for pkg in ("json", "render", "host", "testkit", "test/util", "test/mock", "engine", "stury", "capi", "cli", "lib/query"):
             self.assertNotIn(f"check:{pkg}(freestanding_wasm32)", names)

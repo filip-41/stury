@@ -12,28 +12,17 @@ Conjoined :: struct {
 	refused: bool,             // the closure holds a conjunct that cannot be conjoined, so every closure holding it fails too
 }
 
-// Room left for the nodes, arrays and objects a compile appends, so the first append does not copy the whole table.
-@(private = "file")
-clone_with_room :: proc(src: []$T, allocator: runtime.Allocator) -> (out: [dynamic]T, err: runtime.Allocator_Error) {
-	out = make([dynamic]T, 0, len(src) + min(len(src) / 4, len(src) / 8 + 32), allocator) or_return
-	append(&out, ..src) or_return
-	return
-}
-
-// Copies the node, array and object tables of `src` into `tables`, which the conjunction and the settling of
+// Copies the node, array and object tables of `src` into `vec_alloc`, which the conjunction and the settling of
 // `unevaluated*` append to and rewrite in place, and shares everything they only read. Settles statically-known
 // `unevaluatedProperties`/`unevaluatedItems`, compiles inline single patterns, and returns the working
 // `rules.Description`.
 @(private)
 conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables, vec_alloc: runtime.Allocator) -> (d: rules.Description) {
-	d = {allocator = vec_alloc, root = src.root, uri = src.uri, anchors = src.anchors, bases = src.bases}
-	e1, e2, e3: runtime.Allocator_Error
-	d.nodes, e1 = clone_with_room(src.nodes[:], vec_alloc)
-	d.arrays, e2 = clone_with_room(src.arrays[:], vec_alloc)
-	d.objects, e3 = clone_with_room(src.objects[:], vec_alloc)
-	if e1 != nil || e2 != nil || e3 != nil {
+	cerr: runtime.Allocator_Error
+	d, cerr = rules.clone_description_shallow(src, vec_alloc, copy_meta = false, headroom = true)
+	if cerr != nil {
 		refuse_plan(b, .No_Memory)
-		return
+		return {}
 	}
 	order := reached_first(b, &d, tables)
 	settled, serr := make([]bool, len(d.nodes), tables)
@@ -80,8 +69,7 @@ inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 
 // Attempts to conjoin a plain `allOf` + `$ref` node into a single combined `rules.Node_Index` for verdict-only mode.
 @(private)
-conjoin_verdict :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.Allocator, node: rules.Node_Index, edge: rules.Rules) -> rules.Node_Index {
-	if edge != {} { return rules.NONE }
+conjoin_verdict :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.Allocator, node: rules.Node_Index) -> rules.Node_Index {
 	if cached, seen := b.conjoined[block_key(nil, i32(node), b.scope)]; seen { return cached.node }
 	// The `allOf` conjuncts are conjoined first, deepest first, so each node's closure walk stops at
 	// conjuncts already conjoined and a chain of `allOf` costs one step per level.
@@ -230,7 +218,7 @@ conjunct_conjoinable :: proc "contextless" (d: ^rules.Description, n: ^rules.Nod
 			if dep.node != nil { return false }
 		}
 	}
-	return n.array < 0 || d.arrays[n.array].contains == nil
+	return n.array < 0 || (d.arrays[n.array].contains == nil && len(d.arrays[n.array].keys) == 0)
 }
 
 @(private = "file")
@@ -255,12 +243,11 @@ conjoin_objects :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Allo
 				existing.required ||= m.required
 				if m.only_required { continue }
 				if existing.only_required {
-					existing.node, existing.rules, existing.only_required = m.node, m.rules, false
+					existing.node, existing.only_required = m.node, false
 				} else {
 					pair, pok := conjoin_pair(b, d, tables, existing.node, m.node)
-					r, clash := rules.merged(&rules.Node{rules = existing.rules}, m.rules)
-					if !pok || clash != "" { return -1, false }
-					existing.node, existing.rules = pair, r
+					if !pok { return -1, false }
+					existing.node = pair
 				}
 			} else {
 				if !put_checked(b, &by_name, m.name, len(members)) || !push_checked(b, &members, m) { return -1, false }

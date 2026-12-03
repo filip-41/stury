@@ -66,6 +66,13 @@ Dump_Scratch :: struct {
 	vals_ready: bool,
 }
 
+// Fast-key strategy for `dump_direct_raw`.
+Fast_Key_Mode :: enum u8 {
+	None,    // Always emit struct member names via `put_member_key`.
+	Wire,    // Copy clean raw ASCII wire names from `plan.wire_keys` via `put_fast_key` (CBOR, MessagePack).
+	Encoded, // Lazily build a format-specific pre-encoded slab via `key_encode` into `plan.encoded_keys` (JSON).
+}
+
 // Format-agnostic direct model dumper. Walks `v` described by `mv` and emits wire bytes via compile-time
 // `$` emitter callbacks matching `typed.marshal_direct`'s buffer contract. Returns `true` on success;
 // on failure writes the error to `err_out^` and returns `false` (avoiding 88-byte `Error` copies on the hot path).
@@ -80,7 +87,7 @@ dump_direct_raw :: #force_inline proc(
 	w: ^$W,
 	err_out: ^Error,
 	$SLOP: int,
-	$USE_PREENCODED_KEYS: bool,
+	$KEY_MODE: Fast_Key_Mode,
 	$SPLIT_FAST: bool,
 	$NEEDS_COUNT: bool,
 	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
@@ -101,7 +108,10 @@ dump_direct_raw :: #force_inline proc(
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_member_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool),
+	key_encode: Key_Encoder = nil,
 ) -> bool {
+	USE_PREENCODED_KEYS :: KEY_MODE != .None
+	USE_ENCODED_SLAB :: KEY_MODE == .Encoded
 	plan := mv.plan
 	if intrinsics.expect(plan == nil || v == nil || len(plan.nodes) == 0, false) {
 		err_out^ = Model_Error{kind = .Bad_Option, want = {text = "value"}}
@@ -113,14 +123,36 @@ dump_direct_raw :: #force_inline proc(
 			return false
 		}
 	}
+	keys_ptr: [^]u8
+	when USE_ENCODED_SLAB {
+		keys_ptr = intrinsics.atomic_load_explicit(&plan.encoded_keys_ptr, .Acquire)
+		if intrinsics.expect(keys_ptr == nil, false) {
+			keys_ptr = build_encoded_keys(plan, key_encode)
+			if keys_ptr == nil {
+				return dump_direct_loop_features(
+					plan, v, opts, sink, allocator, w, err_out, nil,
+					SLOP, false, false, NEEDS_COUNT,
+					buf_state, sync_cursor, grow, has_err,
+					put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
+					put_string_inline, put_string_sync,
+					open_container, close_container, put_sep, put_fast_key, put_member_key,
+				)
+			}
+		}
+	} else when USE_PREENCODED_KEYS {
+		_ = key_encode
+		keys_ptr = raw_data(plan.wire_keys)
+	} else {
+		_ = key_encode
+	}
 	when SPLIT_FAST {
 		need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
 		need_secret := opts.redact && plan.has_secrets
 		need_paths := len(opts.redact_paths) > 0
 		if !need_omit && !need_secret && !need_paths && !plan.has_capture {
 			return dump_direct_loop(
-				plan, v, opts, sink, allocator, w, err_out,
-				SLOP, USE_PREENCODED_KEYS, false, NEEDS_COUNT,
+				plan, v, opts, sink, allocator, w, err_out, keys_ptr,
+				SLOP, USE_PREENCODED_KEYS, USE_ENCODED_SLAB, false, NEEDS_COUNT,
 				buf_state, sync_cursor, grow, has_err,
 				put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
 				put_string_inline, put_string_sync,
@@ -129,8 +161,8 @@ dump_direct_raw :: #force_inline proc(
 		}
 	}
 	return dump_direct_loop_features(
-		plan, v, opts, sink, allocator, w, err_out,
-		SLOP, USE_PREENCODED_KEYS, NEEDS_COUNT,
+		plan, v, opts, sink, allocator, w, err_out, keys_ptr,
+		SLOP, USE_PREENCODED_KEYS, USE_ENCODED_SLAB, NEEDS_COUNT,
 		buf_state, sync_cursor, grow, has_err,
 		put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
 		put_string_inline, put_string_sync,
@@ -147,8 +179,10 @@ dump_direct_loop_features :: #force_no_inline proc(
 	allocator: runtime.Allocator,
 	w: ^$W,
 	err_out: ^Error,
+	keys_ptr: [^]u8,
 	$SLOP: int,
 	$USE_PREENCODED_KEYS: bool,
+	$USE_ENCODED_SLAB: bool,
 	$NEEDS_COUNT: bool,
 	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
 	$sync_cursor: proc "contextless" (w: ^W, buf, p: [^]u8),
@@ -170,8 +204,8 @@ dump_direct_loop_features :: #force_no_inline proc(
 	$put_member_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool),
 ) -> bool {
 	return dump_direct_loop(
-		plan, v, opts, sink, allocator, w, err_out,
-		SLOP, USE_PREENCODED_KEYS, true, NEEDS_COUNT,
+		plan, v, opts, sink, allocator, w, err_out, keys_ptr,
+		SLOP, USE_PREENCODED_KEYS, USE_ENCODED_SLAB, true, NEEDS_COUNT,
 		buf_state, sync_cursor, grow, has_err,
 		put_null, put_bool, put_i64, put_u64, put_f64, put_f32, put_raw_number,
 		put_string_inline, put_string_sync,
@@ -190,8 +224,10 @@ dump_direct_loop :: #force_inline proc(
 	allocator: runtime.Allocator,
 	w: ^$W,
 	err_out: ^Error,
+	keys_ptr: [^]u8,
 	$SLOP: int,
 	$USE_PREENCODED_KEYS: bool,
+	$USE_ENCODED_SLAB: bool,
 	$HAS_FEATURES: bool,
 	$NEEDS_COUNT: bool,
 	$buf_state: proc "contextless" (w: ^W, slop: int) -> (buf, p, limit: [^]u8),
@@ -264,7 +300,9 @@ dump_direct_loop :: #force_inline proc(
 	}
 
 	when USE_PREENCODED_KEYS {
-		keys := raw_data(plan.quoted_keys)
+		keys := keys_ptr
+	} else {
+		_ = keys_ptr
 	}
 	exclude_opt := false
 	when HAS_FEATURES {
@@ -300,7 +338,7 @@ dump_direct_loop :: #force_inline proc(
 			sync_cursor(w, buf, p)
 			return true
 		}
-		p, cur = dump_struct_frame(si, uintptr(v), p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, open_container)
+		p, cur = dump_struct_frame(si, uintptr(v), p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 	} else {
 		cur = Dump_Frame{
 			at        = uintptr(v),
@@ -419,7 +457,7 @@ dump_direct_loop :: #force_inline proc(
 								init_aux: u32
 								p, init_aux = open_container(p, true, false, cnt)
 								cur.at = next_at
-								cur.df = raw_data(cur.si.dump_fields)
+								cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
 								cur.aux = init_aux
 								continue next
 							}
@@ -430,7 +468,7 @@ dump_direct_loop :: #force_inline proc(
 							init_aux: u32
 							p, init_aux = open_container(p, true, false, 0)
 							cur.at = up.at
-							cur.df = raw_data(cur.si.dump_fields)
+							cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
 							cur.aux = init_aux
 							up.at += uintptr(up.stride)
 							continue next
@@ -582,7 +620,7 @@ dump_direct_loop :: #force_inline proc(
 			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 				return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory)
 			}
-			p, cur = dump_struct_frame(si, va, p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, open_container)
+			p, cur = dump_struct_frame(si, va, p, 0, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 			continue next
 		}
 
@@ -623,7 +661,7 @@ dump_direct_loop :: #force_inline proc(
 			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 				return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory, scr, int(pending_rels))
 			}
-			p, cur = dump_struct_frame(si, va, p, pending_rels, cnt, exclude_opt, opts.redact, HAS_FEATURES, open_container)
+			p, cur = dump_struct_frame(si, va, p, pending_rels, cnt, exclude_opt, opts.redact, HAS_FEATURES, USE_ENCODED_SLAB, open_container)
 			if pending_tag != nil {
 				if buf, p, limit, stop = grow_or_err(w, buf, p, limit); stop {
 					return true
@@ -744,6 +782,7 @@ dump_struct_frame :: #force_inline proc "contextless" (
 	si: ^Struct_Info, at: uintptr, p: [^]u8, rel_count: u8, count: u64,
 	exclude_opt, redact: bool,
 	$HAS_FEATURES: bool,
+	$USE_ENCODED_SLAB: bool,
 	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32),
 ) -> ([^]u8, Dump_Frame) #no_bounds_check {
 	np, init_aux := open_container(p, true, false, count)
@@ -762,7 +801,7 @@ dump_struct_frame :: #force_inline proc "contextless" (
 	return np, Dump_Frame{
 		at        = at,
 		si        = si,
-		df        = raw_data(si.dump_fields),
+		df        = raw_data(si.encoded_fields) when USE_ENCODED_SLAB else raw_data(si.dump_fields),
 		aux       = init_aux,
 		mode      = .Struct,
 		flags     = sflags,

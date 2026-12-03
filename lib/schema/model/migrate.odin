@@ -174,9 +174,7 @@ register_version_schema :: proc(p: ^Migration_Plan, version: int, desc: ^rules.D
 	if p == nil || desc == nil || len(desc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
 	if find_version_schema(p, version) != nil { return Model_Error{kind = .Bad_Option, want = {text = "version already registered"}} }
 	arena := plan_arena(p)
-	copy_d: rules.Description
-	init_desc(&copy_d, arena) or_return
-	copy_d.root = graft(&copy_d, desc, true) or_return
+	copy_d := rules.clone_description(desc, arena, p.allocator) or_return
 	cp, cerr := check.compile(&copy_d, p.allocator)
 	if cerr.kind != .None { return Model_Error{kind = map_rules_kind(cerr.kind), want = {text = cerr.keyword}} }
 	if _, err := append(&p.schemas, Version_Schema{version, copy_d, cp}); err != nil { check.plan_destroy(&cp); return err }

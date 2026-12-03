@@ -2,9 +2,8 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -288,7 +287,7 @@ builder_reserve_counts :: proc(b: ^Builder, room: int) -> runtime.Allocator_Erro
 // Allocates (`old == nil`) or resizes (`old != nil`) an uninitialized buffer of `elem_size`-byte entries from
 // `old_len` to `want`, backing off on `.Out_Of_Memory` (first to `mid` when `mid > need && want > mid`, then halving)
 // down to `need`.
-@(private, cold)
+@(cold)
 alloc_backoff :: proc(old: rawptr, old_len, want, need, elem_size, align: int, allocator: runtime.Allocator, mid := 0) -> (raw: []u8, got: int, err: runtime.Allocator_Error) {
 	want := want
 	for {
@@ -315,7 +314,7 @@ budget_grow_cap :: proc "contextless" (budget: ^hook.Memory_Budget, want, need, 
 }
 
 // Allocates a slice of `n` elements (zeroed by default), rejecting nil-allocator, short-block, and overflow results.
-@(private, require_results)
+@(require_results)
 try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> (out: []T, err: runtime.Allocator_Error) {
 	if n == 0 {
 		return nil, nil
@@ -333,21 +332,20 @@ try_make :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true)
 }
 
 // Appends `elem` to `arr`, returning `.Out_Of_Memory` when a nil/failing allocator leaves `arr` unchanged.
-@(private, require_results)
+@(require_results)
 try_append :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Error {
 	n, err := append(arr, elem)
 	return err if err != nil else (.Out_Of_Memory if n == 0 else nil)
 }
 
 // Reserves capacity `need` on `arr` (non-zeroed by default), returning `.Out_Of_Memory` when capacity stays short.
-@(private, require_results)
+@(require_results)
 try_reserve :: #force_inline proc(arr: ^[dynamic]$T, need: int, zero := false) -> runtime.Allocator_Error {
 	err := reserve(arr, need) if zero else non_zero_reserve(arr, need)
 	return err if err != nil else (.Out_Of_Memory if cap(arr) < need else nil)
 }
 
 // Fans `count` indexed iterations of typed `task` over `runner`, passing `job` without per-site rawptr wrappers.
-@(private)
 fan_job :: #force_inline proc(runner: ^tape.Runner, count: int, job: ^$J, $task: proc(j: ^J, k: int)) {
 	run :: proc(arg: rawptr, k: int) {
 		task((^J)(arg), k)
@@ -782,92 +780,6 @@ builder_grow_facts :: proc "contextless" (h: ^Builder) -> bool {
 	return true
 }
 
-// Gives each `.Tag_Number` fact of `doc` marked `.Wide` the index in `Doc_Ext.tag_numbers` of its number, read from its
-// head by the format the walk read in. The facts are in their final order.
-@(private, cold)
-builder_wide_tags :: proc(doc: ^tape.Document) -> runtime.Allocator_Error {
-	wide := 0
-	for f in doc.facts {
-		wide += int(f.kind == .Tag_Number && .Wide in f.marks)
-	}
-	if wide == 0 {
-		return nil
-	}
-	numbers := try_make(spell.Number, wide, doc.allocator, zero = false) or_return
-	defer delete(numbers, doc.allocator)
-	k := 0
-	for &f in doc.facts {
-		if f.kind != .Tag_Number || .Wide not_in f.marks {
-			continue
-		}
-		// A head the source no longer holds reads as no number.
-		f.value_at = max(u32)
-		if f.lo + u64(f.n) <= u64(len(doc.src)) {
-			numbers[k] = doc.format.number(doc.src, {lo = f.lo, n = f.n, kind = .Number, role = .Tag_Number})
-			f.value_at = u32(k)
-			k += 1
-		}
-	}
-	from := doc.ext^ if doc.ext != nil else {}
-	from.tag_numbers = numbers[:k]
-	ext := tape.ext_make(from, doc.allocator) or_return
-	free(doc.ext, doc.allocator)
-	doc.ext = ext
-	return nil
-}
-
-// Gives each comment, instruction or document type that waits for the value it marks that value's node: the node after
-// it, or for one before a key, the key's value. One no node follows, past a stop, is the root's, and a comment or an
-// instruction is its foot. Then sorts the facts by node.
-@(private, cold)
-builder_place_facts :: proc(doc: ^tape.Document, count: int) {
-	doc.present += builder_place_comments(doc, doc.facts, count)
-	builder_sort_facts(doc.facts)
-}
-
-// `builder_place_facts` for the comments among `facts`, which may be part of `doc`'s facts. Returns the fact kinds the
-// comments end as.
-//
-// `#no_bounds_check` invariant: caller guarantees `0 <= count <= len(doc.nodes)`, so `uint(f.node) < uint(count)`
-// dominates `doc.nodes[f.node]` on both 64-bit and 32-bit targets.
-@(private)
-builder_place_comments :: proc "contextless" (doc: ^tape.Document, facts: []tape.Fact, count: int) -> (present: tape.Facts) #no_bounds_check {
-	for &f in facts {
-		if f.kind != .Comment && f.kind != .Instruction && f.kind != .Doctype {
-			continue
-		}
-		if uint(f.node) < uint(count) && doc.nodes[f.node].role == .Key {
-			// A key may be a container, whose subtree comes before its value.
-			key := doc.nodes[f.node]
-			f.node += 1 if key.kind <= .Plain else tape.Node_Index(key.n)
-		}
-		if uint(f.node) >= uint(count) {
-			f.node = tape.ROOT
-			#partial switch f.kind {
-			case .Comment:
-				f.kind = .Comment_Foot
-			case .Instruction:
-				f.kind = .Instruction_Foot
-			}
-			present += {f.kind}
-		} else if f.kind == .Comment {
-			present += {.Comment}
-		}
-	}
-	return
-}
-
-// Sorts `facts` by node, only when one is out of order. Facts arrive mostly in node order.
-@(private)
-builder_sort_facts :: proc(facts: []tape.Fact) {
-	for i in 1 ..< len(facts) {
-		if facts[i].node < facts[i - 1].node {
-			slice.stable_sort_by(facts, proc(a, b: tape.Fact) -> bool { return a.node < b.node })
-			break
-		}
-	}
-}
-
 // Grows the open stack to `want` frames, for a walk about to nest past it. When the first growth moves the stack out
 // of the caller's frame into the same non-freeing unbudgeted allocator as the node room, the room grows first (as `s`
 // and `at` give, which a walk with no room passes nil for) so the stack does not block in-place room growth.
@@ -935,7 +847,7 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 	if intrinsics.expect(len(h.doc.facts) > 0, false) {
 		// A comment past the root value's last node is the root's foot.
 		root_end := int(min(u64(tape.node_after(&h.doc, tape.ROOT)), u64(count))) if count > 0 else 0
-		builder_place_facts(&h.doc, root_end)
+		docbuf.place_facts(&h.doc, root_end)
 	}
 	// A lent room is the caller's, kept whole. Trim nodes before copying borrowed counts so a tight budget reclaims
 	// excess node room first.
@@ -961,7 +873,7 @@ builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Err
 		}
 	}
 	if intrinsics.expect(.Tag_Number in h.doc.present, false) {
-		if werr := builder_wide_tags(&h.doc); werr != nil {
+		if werr := docbuf.resolve_doc_wide_tags(&h.doc); werr != nil {
 			return {}, builder_end_fail(h, werr)
 		}
 	}
@@ -1071,7 +983,7 @@ builder_end_fail :: #force_no_inline proc(h: ^Builder, e: tape.Error) -> tape.Er
 @(private = "file", cold)
 builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Child_Count, rerr: runtime.Allocator_Error) {
 	// Counts are in closing order, an inner container before the one holding it, so they need sorting by node.
-	slice.sort_by(h.counts[:], proc(a, b: tape.Child_Count) -> bool { return a.node < b.node })
+	docbuf.sort_counts(h.counts[:])
 	if .Counts_Borrowed in h.flags || !hook.same_backing(h.budget, h.counts.allocator, h.doc.allocator) {
 		n := len(h.counts)
 		tmp: [64]tape.Child_Count = ---
