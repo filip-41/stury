@@ -1,0 +1,3 @@
+https://github.com/json-schema-org/JSON-Schema-Test-Suite
+245a45abc90190c0bff04d97e6d2b541b4bb9f12
+tests/draft2020-12, draft2019-09, draft7, draft6 and draft4, and remotes/ (excluding draft3) are vendored. draft3, v1, latest, and output-tests are left out.

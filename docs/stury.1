@@ -416,12 +416,14 @@ change on stderr, and exit 1 if any would change.
 .TP
 .B \-\-reflow\fR, \fB\-\-diff
 In \fBedit\fR: \fB\-\-reflow\fR permits container reformatting on layout
-conflicts; \fB\-\-diff\fR previews structural changes without writing the
-edited document.
+conflicts and unshares YAML anchors/aliases so only the edited path
+changes while other aliases keep the original value; \fB\-\-diff\fR
+previews structural and fact changes without writing the edited document.
 .TP
 \fB\-\-patch\fR, \fB\-\-set\fR, \fB\-\-position\fR, \fB\-\-key\fR \fI[path=]member\fR, \fB\-\-facts\fR, \fB\-\-json\fR, \fB\-\-shape\fR, \fB\-\-compat\fR \fImode\fR
-Options for \fBdiff\fR (\fB\-\-facts\fR also reports dropped facts in
-\fBfmt\fR).
+Options for \fBdiff\fR (XML and HTML attributes are compared by default
+and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
+anchors, and also reports dropped facts in \fBfmt\fR).
 .TP
 \fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem\fR
 JSON Schema and SQL DDL validation, comparison, and reporting options.
@@ -542,8 +544,9 @@ surrogates, invalid UTF\-8, and \fBNaN\fR in \fBfromjson\fR).
 Use \fB\-\-from jsonc\fR or \fB\-\-from json5\fR for relaxed JSON.
 .IP \(bu 2
 Integers are exact past 2^53 while non\-integer decimals are IEEE 754
-doubles (no decNumber; \fBhave_decnum\fR is \fBfalse\fR), and \fB\-0.0\fR
-renders as \fB0\fR.
+doubles (no decNumber; \fBhave_decnum\fR is \fBfalse\fR); computed
+\fB\-0.0\fR renders as \fB\-0\fR (input \fB\-0.0\fR keeps its verbatim
+spelling).
 .IP \(bu 2
 Binary strings from CBOR, MessagePack, and YAML \fB!!binary\fR have native
 \fBtype == "bytes"\fR and serialize to JSON as base64.

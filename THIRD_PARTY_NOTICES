@@ -172,6 +172,12 @@ JSON Schema meta-schemas — https://json-schema.org/
     lib/schema/schema/meta/ holds the JSON Schema 2020-12, 2019-09, draft-07, draft-06 and draft-04 meta-schemas and
     vocabulary meta-schemas, copied from jsonschema-specifications 2025.9.1. Its UPSTREAM file ships in that directory.
 
+JSON-Schema-Test-Suite — https://github.com/json-schema-org/JSON-Schema-Test-Suite
+
+    lib/schema/schema/test/conformance/JSON-Schema-Test-Suite (the official JSON Schema conformance test suite for
+    drafts 4, 6, 7, 2019-09 and 2020-12, and remotes, MIT license). Its LICENSE and UPSTREAM files ship in that
+    directory.
+
 yaml-test-suite — https://github.com/yaml/yaml-test-suite
 
     yaml/test/suite (the data-2022-01-17 release: each case's text, its event listing and, where it has one, its JSON

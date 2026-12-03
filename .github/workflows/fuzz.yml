@@ -1,0 +1,42 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "Fuzzing duration in seconds per target"
+        default: "60"
+      targets:
+        description: "Comma-separated targets (parse,edit,query_schema)"
+        default: "parse,edit,query_schema"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  libfuzzer:
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - name: Run libFuzzer + ASan targets
+        run: |
+          python3 tools/run_fuzz.py \
+            --targets "${{ inputs.targets || 'parse,edit,query_schema' }}" \
+            --seconds "${{ inputs.seconds_per_target || '60' }}" \
+            --artifacts-dir build/fuzz/artifacts
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crashes
+          if-no-files-found: ignore
+          path: build/fuzz/artifacts/

@@ -280,6 +280,53 @@ emit_halt_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, osink: ^Out
 	return code
 }
 
+@(private = "file")
+emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.Value) -> engine.Exec_Error {
+	if !w.pipe_tab_headed && len(w.pipe_tab_header) == 0 && query.type_of(row) == .Object {
+		c, cs := query.cursor_open(&w.h, row)
+		if cs != .Ok {
+			drop_tab_writer(w, w.alloc)
+			return .Tainted if w.h.tainted else .Write_Error
+		}
+		defer query.cursor_close(&c)
+		if w.pipe_tab_header.allocator.procedure == nil { w.pipe_tab_header.allocator = w.alloc }
+		for {
+			ck, cv, more, ns := query.cursor_next(&w.h, &c)
+			if ns != .Ok {
+				drop_tab_writer(w, w.alloc)
+				return .Tainted if w.h.tainted else .Write_Error
+			}
+			if !more { break }
+			append(&w.pipe_tab_header, strings.clone(query.text_of(ck), w.alloc))
+			query.release(&w.h, ck)
+			query.release(&w.h, cv)
+		}
+		if sh.o.sort_keys && len(w.pipe_tab_header) > 1 {
+			slice.sort(w.pipe_tab_header[:])
+		}
+	}
+	if ok, werr := write_table_row(&w.h, row, w.tw, &w.render_scratch); !ok {
+		drop_tab_writer(w, w.alloc)
+		if w.h.tainted { return .Tainted }
+		err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
+		if ioe, is_io := err.(io.Error); is_io {
+			sh.osink.failed, sh.osink.io_err = true, ioe
+			return .Stopped
+		}
+		w.err_msg = write_error_string(err, w.alloc)
+		return .Write_Error
+	}
+	if w.tw_stage != nil && len(w.tw_stage^) > 0 {
+		if !out_stream_bytes(sh.osink, w.tw_stage[:]) {
+			drop_tab_writer(w, w.alloc)
+			return .Stopped
+		}
+		clear(w.tw_stage)
+	}
+	w.pipe_tab_dirty = true
+	return .None
+}
+
 // Unified value emitter shared by both jq and JSONPath evaluation callbacks.
 @(private = "file")
 emit_rendered_value :: proc(
@@ -304,41 +351,40 @@ emit_rendered_value :: proc(
 				return .Write_Error
 			}
 		}
-		if !w.pipe_tab_headed && len(w.pipe_tab_header) == 0 && query.type_of(v) == .Object {
-			if c, cs := query.cursor_open(&w.h, v); cs == .Ok {
-				if w.pipe_tab_header.allocator.procedure == nil { w.pipe_tab_header.allocator = w.alloc }
-				for {
-					ck, cv, more, ns := query.cursor_next(&w.h, &c)
-					if ns != .Ok || !more { break }
-					append(&w.pipe_tab_header, strings.clone(query.text_of(ck), w.alloc))
-					query.release(&w.h, ck)
-					query.release(&w.h, cv)
-				}
-				query.cursor_close(&c)
-				if sh.o.sort_keys && len(w.pipe_tab_header) > 1 {
-					slice.sort(w.pipe_tab_header[:])
-				}
-			}
-		}
-		if ok, werr := write_table_row(&w.h, v, w.tw, &w.render_scratch); !ok {
-			drop_tab_writer(w, w.alloc)
-			err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
-			if ioe, is_io := err.(io.Error); is_io {
-				sh.osink.failed, sh.osink.io_err = true, ioe
-				return .Stopped
-			}
-			w.err_msg = write_error_string(err, w.alloc)
-			return .Write_Error
-		}
-		if w.tw_stage != nil && len(w.tw_stage^) > 0 {
-			if !out_stream_bytes(sh.osink, w.tw_stage[:]) {
+		// Match `stury fmt --to csv|tsv|plain` and `--to table|markdown`: unwrap arrays of
+		// row objects/arrays, and skip empty `[]` tables cleanly across multi-value streams.
+		if query.type_of(v) == .Array {
+			first, es := query.element(&w.h, v, 0)
+			if es != .Ok {
 				drop_tab_writer(w, w.alloc)
-				return .Stopped
+				return .Tainted if w.h.tainted else .Write_Error
 			}
-			clear(w.tw_stage)
+			ft := query.type_of(first)
+			query.release(&w.h, first)
+			if ft == .Absent { return .None }
+			if ft == .Object || ft == .Array {
+				c, cs := query.cursor_open(&w.h, v)
+				if cs != .Ok {
+					drop_tab_writer(w, w.alloc)
+					return .Tainted if w.h.tainted else .Write_Error
+				}
+				defer query.cursor_close(&c)
+				for {
+					ek, elem, more, ens := query.cursor_next(&w.h, &c)
+					if ens != .Ok {
+						drop_tab_writer(w, w.alloc)
+						return .Tainted if w.h.tainted else .Write_Error
+					}
+					if !more { break }
+					query.release(&w.h, ek)
+					eerr := emit_tabular_row(w, sh, elem)
+					query.release(&w.h, elem)
+					if eerr != .None { return eerr }
+				}
+				return .None
+			}
 		}
-		w.pipe_tab_dirty = true
-		return .None
+		return emit_tabular_row(w, sh, v)
 	}
 	if allow_tabular && cfg.to_render != .None {
 		if w.rtw == nil {

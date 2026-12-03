@@ -45,6 +45,7 @@ Options :: struct {
 	max_depth:   int,    // max nesting depth; <= 0 defaults to `tape.DEFAULT_DEPTH`
 	arrays:      Arrays,
 	facts:       bool,   // compare the comments, tags, anchors and attributes either document holds
+	attributes:  bool,   // compare markup attributes even when `facts` is false
 }
 
 when size_of(int) == 8 {
@@ -252,6 +253,8 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 	}
 	if d.opts.facts {
 		d.active_facts = init_facts(a, b)
+	} else if d.opts.attributes {
+		d.active_facts = {.Attribute} & (a.present | b.present)
 	}
 	if a == b {
 		d.indexes[0] = {allocator = d.scratch}

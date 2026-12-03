@@ -66,9 +66,9 @@ ported.test:1891	better	@csv and @tsv errors use the format's own name and say a
 ported.test:1915	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
 ported.test:1927	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
 ported.test:1967	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
-ported.test:2112	bug	The regex retry limit is reached at other points than Oniguruma's.
-ported.test:2128	bug	The regex retry limit is reached at other points than Oniguruma's.
-ported.test:2408	bug	Unicode properties of newer code points differ from the Oniguruma version jq ships.
+ported.test:2112	better	The regex engine runs in bounded time on (a|b)(a|aa)+c, where jq hits Oniguruma's backtracking retry limit.
+ported.test:2128	better	The regex engine runs in bounded time on (a|aa)*\R, where jq hits Oniguruma's backtracking retry limit.
+ported.test:2408	better	Character properties use Unicode 17.0 (U+0C5C, U+0295, case-folding U+A7D2/U+A7D3), where jq 1.8.2 uses an older Oniguruma table.
 ported.test:2557	platform	gamma is lgamma on glibc and tgamma on macOS libc: jq follows the platform.
 ported.test:2563	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
 ported.test:2567	better	gmtime of a year past 2^31 gives the year, where jq wraps it through a 32-bit tm_year.

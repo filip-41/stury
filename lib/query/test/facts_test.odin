@@ -243,14 +243,17 @@ a_tag_number_past_every_number_is_refused :: proc(t: ^testing.T) {
 	query.clear_error(h)
 }
 
-// The least of three runs, in the thread's retired instructions where the machine counts them, else in nanoseconds,
-// of reading fact `kind` of each of `count` repeated elements.
 @(private = "file")
-best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> (best: u64) {
-	x: Test_Heap
-	heap_start(&x)
-	defer heap_done(t, &x)
-	h := &x.h
+Name_Read_Bench :: struct {
+	x:        Test_Heap,
+	v, r, a:  query.Value,
+	elements: []query.Value,
+}
+
+@(private = "file")
+name_read_bench_init :: proc(t: ^testing.T, b: ^Name_Read_Bench, count: int) {
+	heap_start(&b.x)
+	h := &b.x.h
 	sb := strings.builder_make()
 	defer strings.builder_destroy(&sb)
 	strings.write_string(&sb, `{"r": {"a": [`)
@@ -259,48 +262,66 @@ best_name_read_cost :: proc(t: ^testing.T, count: int, kind: tape.Fact_Kind) -> 
 		strings.write_string(&sb, `{"b": "x"}`)
 	}
 	strings.write_string(&sb, "]}}")
-	v := read_text(t, h, strings.to_string(sb), &MOCK_MARKUP)
-	defer query.release(h, v)
-	r := member_of(h, v, "r")
-	defer query.release(h, r)
-	a := member_of(h, r, "a")
-	defer query.release(h, a)
-	elements := make([]query.Value, count)
-	defer delete(elements)
+	b.v = read_text(t, h, strings.to_string(sb), &MOCK_MARKUP)
+	b.r = member_of(h, b.v, "r")
+	b.a = member_of(h, b.r, "a")
+	b.elements = make([]query.Value, count)
 	for i in 0 ..< count {
-		elements[i], _ = query.element(h, a, i)
+		b.elements[i], _ = query.element(h, b.a, i)
 	}
-	defer for e in elements { query.release(h, e) }
+}
 
-	best = max(u64)
-	_, counted := util.thread_instructions()
-	_, has_cpu := util.thread_cpu_ns()
-	runs := 3 if counted else 5
-	for _ in 0 ..< runs {
-		start, _ := util.thread_instructions()
-		cpu_start, _ := util.thread_cpu_ns()
-		tick := time.tick_now()
-		for e in elements {
+@(private = "file")
+name_read_bench_destroy :: proc(t: ^testing.T, b: ^Name_Read_Bench) {
+	h := &b.x.h
+	for e in b.elements { query.release(h, e) }
+	delete(b.elements)
+	query.release(h, b.a)
+	query.release(h, b.r)
+	query.release(h, b.v)
+	heap_done(t, &b.x)
+}
+
+@(private = "file")
+measure_name_read_pass :: proc(t: ^testing.T, b: ^Name_Read_Bench, kind: tape.Fact_Kind, reps: int, counted, has_cpu: bool) -> u64 {
+	h := &b.x.h
+	start, _ := util.thread_instructions()
+	cpu_start, _ := util.thread_cpu_ns()
+	tick := time.tick_now()
+	for _ in 0 ..< reps {
+		for e in b.elements {
 			name, s := query.fact_read(h, e, kind)
 			testing.expect_value(t, s, query.Status.Ok)
 			query.release(h, name)
 		}
-		end, _ := util.thread_instructions()
-		cpu_end, _ := util.thread_cpu_ns()
-		best = min(best, end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick))))
 	}
-	return best
+	end, _ := util.thread_instructions()
+	cpu_end, _ := util.thread_cpu_ns()
+	return end - start if counted else (cpu_end - cpu_start if has_cpu else u64(time.tick_since(tick)))
 }
 
 @(test)
 element_names_of_a_repeated_name_grow_linearly :: proc(t: ^testing.T) {
 	util.deadline(t)
 	_, counted := util.thread_instructions()
+	_, has_cpu := util.thread_cpu_ns()
 	limit := u64(8 if counted else 12)
+	runs := 3 if counted else 7
+	reps := 1 if counted else 8
+	small_bench, large_bench: Name_Read_Bench
+	name_read_bench_init(t, &small_bench, 2_000)
+	defer name_read_bench_destroy(t, &small_bench)
+	name_read_bench_init(t, &large_bench, 8_000)
+	defer name_read_bench_destroy(t, &large_bench)
 	// Four times the elements: about 4x when each read is O(1), about 16x when it walks back over the elements before.
+	// Interleave small and large passes so VM frequency shifts or host contention do not skew one size alone.
 	for kind in ([?]tape.Fact_Kind{.Name, .Namespace}) {
-		small := best_name_read_cost(t, 2_000, kind)
-		large := best_name_read_cost(t, 8_000, kind)
+		small := max(u64)
+		large := max(u64)
+		for _ in 0 ..< runs {
+			small = min(small, measure_name_read_pass(t, &small_bench, kind, reps, counted, has_cpu))
+			large = min(large, measure_name_read_pass(t, &large_bench, kind, reps, counted, has_cpu))
+		}
 		testing.expectf(t, large < small * limit, "%v: 4x elements cost %d against %d", kind, large, small)
 	}
 }

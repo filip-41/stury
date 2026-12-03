@@ -518,3 +518,68 @@ schema_ref_symlink_escape_and_non_json_refs :: proc(t: ^testing.T) {
 		testing.expect_value(t, rj_inf.stdout, "1.7976931348623157e+308\n")
 	}
 }
+
+@(test)
+csv_array_output_html_attr_diff_and_yaml_reflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Query `--to csv` accepts arrays of row objects/arrays, empty tables, and multi-output streams.
+	{
+		rows := `[{"a":1,"b":"x"},{"a":2,"b":"y"}]`
+		rfmt := invoke_str({"fmt", "--from", "json", "--to", "csv"}, rows); defer run_out_destroy(&rfmt)
+		rq := invoke_str({"--from", "json", "--to", "csv", "."}, rows); defer run_out_destroy(&rq)
+		testing.expect_value(t, rfmt.code, 0)
+		testing.expect_value(t, rq.code, 0)
+		testing.expect_value(t, rq.stdout, rfmt.stdout)
+
+		raa := invoke_str({"--from", "json", "--to", "csv", "."}, `[[1,2],[3,4]]`); defer run_out_destroy(&raa)
+		testing.expect_value(t, raa.code, 0)
+		testing.expect_value(t, raa.stdout, "1,2\n3,4\n")
+
+		rempty := invoke_str({"--from", "json", "--to", "csv", "."}, `[]`); defer run_out_destroy(&rempty)
+		testing.expect_value(t, rempty.code, 0)
+		testing.expect_value(t, rempty.stdout, "")
+
+		rmulti := invoke_str({"-n", "--to", "csv", `[{"a":1}], []`}, ""); defer run_out_destroy(&rmulti)
+		testing.expect_value(t, rmulti.code, 0)
+		testing.expect_value(t, rmulti.stdout, "a\n1\n")
+
+		rsingle := invoke_str({"--from", "json", "--to", "csv", "."}, `[1,"hi"]`); defer run_out_destroy(&rsingle)
+		testing.expect_value(t, rsingle.code, 0)
+		testing.expect_value(t, rsingle.stdout, "1,hi\n")
+	}
+
+	// 2. HTML attribute-only edits (including multiline values) show up in `edit --diff` and default `diff`.
+	{
+		h1 := write_tmp_file(t, dir, "a.html", transmute([]u8)string(`<a class="ad" href="/x" title="a&#10;b">buy</a>`)); defer delete(h1)
+		h2 := write_tmp_file(t, dir, "b.html", transmute([]u8)string(`<a class="ad" href="/sale" title="a&#10;c">buy</a>`)); defer delete(h2)
+		h3 := write_tmp_file(t, dir, "c.html", transmute([]u8)string(`<a class="ad" href="/x" title="a&#10;">buy</a>`)); defer delete(h3)
+		h4 := write_tmp_file(t, dir, "d.html", transmute([]u8)string(`<a class="ad" href="/x" title="a">buy</a>`)); defer delete(h4)
+
+		red := invoke({"edit", "--diff", `(css("a.ad") | .&href) = "/sale"`, h1}); defer run_out_destroy(&red)
+		testing.expectf(t, red.code == 0, "edit --diff html: code=%d stderr=%q", red.code, red.stderr)
+		testing.expectf(t, strings.contains(red.stdout, `.&href: "/x" -> "/sale"`), "expected .&href diff, got: %q", red.stdout)
+		testing.expectf(t, !strings.contains(red.stdout, `class`), "unchanged attr should not appear: %q", red.stdout)
+
+		rd := invoke({"diff", h1, h2}); defer run_out_destroy(&rd)
+		testing.expectf(t, rd.code == 1, "diff html attr-only: code=%d stdout=%q stderr=%q", rd.code, rd.stdout, rd.stderr)
+		testing.expectf(t, strings.contains(rd.stdout, `.&href: "/x" -> "/sale"`), "expected .&href diff, got: %q", rd.stdout)
+		testing.expectf(t, strings.contains(rd.stdout, `.&title: "a\nb" -> "a\nc"`), "expected multiline .&title diff, got: %q", rd.stdout)
+
+		rd_nl := invoke({"diff", h3, h4}); defer run_out_destroy(&rd_nl)
+		testing.expect_value(t, rd_nl.code, 1)
+		testing.expectf(t, strings.contains(rd_nl.stdout, `.&title: "a\n" -> "a"`), "expected trailing-newline .&title diff, got: %q", rd_nl.stdout)
+
+		rdj := invoke({"diff", "--json", h1, h2}); defer run_out_destroy(&rdj)
+		testing.expect_value(t, rdj.code, 1)
+		testing.expect(t, strings.contains(rdj.stdout, `"fact":"attribute"`), rdj.stdout)
+	}
+
+	// 3. YAML anchor/alias refusal explains `--reflow` unsharing semantics.
+	{
+		ry := invoke_str({"edit", "--from", "yaml", ".base.x = 9"}, "base: &b\n  x: 1\ncopy: *b\n"); defer run_out_destroy(&ry)
+		testing.expect_value(t, ry.code, 5)
+		testing.expectf(t, strings.contains(ry.stderr, "--reflow") && strings.contains(ry.stderr, "unshare"), "expected reflow unshare hint: %q", ry.stderr)
+	}
+}

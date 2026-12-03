@@ -97,8 +97,8 @@ diff_facts :: proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 			new_joined := strings.join(new_texts, "\n", d.allocator) or_return
 			emit(d, {
 				op        = .Fact,
-				old_node  = tape.NO_NODE,
-				new_node  = tape.NO_NODE,
+				old_node  = a,
+				new_node  = b,
 				old_text  = old_joined,
 				new_text  = new_joined,
 				fact_kind = kind,

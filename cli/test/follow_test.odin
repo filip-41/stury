@@ -11,7 +11,7 @@ import "core:time"
 import "stury:cli"
 import "stury:testkit"
 
-// Serializes live `--follow` tests that share the process-wide stop flag / OS signal handlers.
+// Serializes `--follow` tests that share the process-wide stop flag / OS signal handlers.
 @(private = "file")
 follow_test_lock: sync.Mutex
 
@@ -211,6 +211,9 @@ run_follow_live :: proc(
 @(test)
 follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	sync.mutex_guard(&follow_test_lock)
+	cli.follow_reset_stop()
+	defer cli.follow_reset_stop()
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	jpath := write_tmp_file(t, dir, "a.ndjson", transmute([]u8)string("{\"a\":1}\n")); defer delete(jpath)
@@ -319,7 +322,9 @@ follow_ndjson_partial_bad_quarantine_and_truncation :: proc(t: ^testing.T) {
 	testing.expectf(t, qerr == nil, "read quarantine failed: %v", qerr)
 	defer delete(qbytes)
 	qtext := string(qbytes)
-	testing.expect(t, strings.contains(qtext, expected_loc[:len(expected_loc) - 1]), qtext)
+	expected_qloc, qalloc := strings.replace_all(expected_loc[:len(expected_loc) - 1], `\`, `\\`)
+	defer if qalloc { delete(expected_qloc) }
+	testing.expect(t, strings.contains(qtext, expected_qloc), qtext)
 	testing.expect(t, strings.contains(qtext, "{bad}"), qtext)
 }
 

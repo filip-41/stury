@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -190,7 +191,14 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if !build_b { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&db) }
 
-	dopts := engine.Diff_Options{arrays = o.diff_arrays, keys = o.diff_keys[:], facts = o.diff_facts, max_depth = int(o.budget.depth)}
+	markup_attrs := ea.family == .Html || ea.family == .Xml || eb.family == .Html || eb.family == .Xml
+	dopts := engine.Diff_Options{
+		arrays     = o.diff_arrays,
+		keys       = o.diff_keys[:],
+		facts      = o.diff_facts,
+		attributes = markup_attrs && !o.diff_patch && !o.diff_merge_patch,
+		max_depth  = int(o.budget.depth),
+	}
 	if o.diff_patch {
 		patch, perr := engine.diff_to_patch(&da.doc, &db.doc, dopts, alloc)
 		if perr != nil { return EXIT_RUNTIME }
@@ -299,10 +307,93 @@ node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: str
 	return "null", false
 }
 
+@(private = "file", rodata)
+FACT_JSON_NAMES := #partial [tape.Fact_Kind]string{
+	.Comment        = "comment",
+	.Comment_Inline = "comment_inline",
+	.Comment_Foot   = "comment_foot",
+	.Tag            = "tag",
+	.Tag_Number     = "tag_number",
+	.Anchor         = "anchor",
+	.Attribute      = "attribute",
+}
+
+@(private = "file", rodata)
+FACT_STEP_NAMES := #partial [tape.Fact_Kind]string{
+	.Comment        = "@comment",
+	.Comment_Inline = "@comment_inline",
+	.Comment_Foot   = "@comment_foot",
+	.Tag            = "@tag",
+	.Tag_Number     = "@tag",
+	.Anchor         = "@anchor",
+}
+
+@(private = "file")
+Attr_KV :: struct {
+	k, v: string,
+}
+
+@(private = "file")
+free_attr_kvs :: proc(attrs: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
+	for kv in attrs^ {
+		delete(kv.k, alloc)
+		delete(kv.v, alloc)
+	}
+	clear(attrs)
+}
+
+@(private = "file")
+collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
+	free_attr_kvs(out, alloc)
+	if doc == nil || node == tape.NO_NODE || len(doc.facts) == 0 { return }
+	for f in tape.facts_of(doc, node) {
+		if f.kind != .Attribute { continue }
+		kt, vt := tape.attribute(doc, f)
+		kbuf := make([]u8, max(tape.text_room(doc, kt), 1), alloc)
+		vbuf := make([]u8, max(tape.text_room(doc, vt), 1), alloc)
+		ks, okk := tape.node_text(doc, kt, kbuf)
+		vs, okv := tape.node_text(doc, vt, vbuf)
+		if okk && okv {
+			append(out, Attr_KV{k = strings.clone(ks, alloc), v = strings.clone(vs, alloc)})
+		}
+		delete(kbuf, alloc)
+		delete(vbuf, alloc)
+	}
+	slice.sort_by(out[:], proc(a, b: Attr_KV) -> bool {
+		return a.k < b.k if a.k != b.k else a.v < b.v
+	})
+}
+
+@(private = "file")
+write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, name, old_v, new_v: string, has_old, has_new: bool) {
+	strings.write_string(sb, "~ " if (has_old && has_new) else "- " if has_old else "+ ")
+	write_steps(sb, steps, false)
+	if len(steps) > 0 { strings.write_byte(sb, '.') }
+	strings.write_string(sb, prefix)
+	strings.write_string(sb, name)
+	strings.write_string(sb, ": ")
+	if has_old {
+		write_json_escaped_string(sb, old_v)
+		if has_new {
+			strings.write_string(sb, " -> ")
+			write_json_escaped_string(sb, new_v)
+		}
+	} else {
+		write_json_escaped_string(sb, new_v)
+	}
+	strings.write_byte(sb, '\n')
+}
+
 @(private)
 print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator) -> bool {
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
+	old_attrs, new_attrs: [dynamic]Attr_KV
+	old_attrs.allocator, new_attrs.allocator = alloc, alloc
+	defer {
+		free_attr_kvs(&old_attrs, alloc); delete(old_attrs)
+		free_attr_kvs(&new_attrs, alloc); delete(new_attrs)
+	}
 	if file != "" && len(changes) > 0 && !as_json {
 		fmt.sbprintf(&sb, "--- %s\n", file)
 		if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
@@ -323,33 +414,69 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, c.path, true)
 			fmt.sbprintf(&sb, ",\"op\":\"%s\"", DIFF_OP_NAMES[c.op])
+			if c.op == .Fact {
+				jname := FACT_JSON_NAMES[c.fact_kind]
+				fmt.sbprintf(&sb, ",\"fact\":\"%s\"", jname if jname != "" else "fact")
+			}
 			if c.op != .Added {
 				strings.write_string(&sb, `,"old":`)
-				if c.op == .Fact {
-					write_json_escaped_string(&sb, ot)
-				} else {
-					strings.write_string(&sb, ot if ot != "" else "null")
-				}
+				if c.op == .Fact { write_json_escaped_string(&sb, ot) } else { strings.write_string(&sb, ot if ot != "" else "null") }
 			}
 			if c.op != .Removed {
 				strings.write_string(&sb, `,"new":`)
-				if c.op == .Fact {
-					write_json_escaped_string(&sb, nt)
-				} else {
-					strings.write_string(&sb, nt if nt != "" else "null")
-				}
+				if c.op == .Fact { write_json_escaped_string(&sb, nt) } else { strings.write_string(&sb, nt if nt != "" else "null") }
 			}
 			strings.write_string(&sb, "}\n")
+		} else if c.op == .Fact && c.fact_kind == .Attribute {
+			collect_node_attrs(doc_a, c.old_node, &old_attrs, alloc)
+			collect_node_attrs(doc_b, c.new_node, &new_attrs, alloc)
+			ia, ib := 0, 0
+			for ia < len(old_attrs) || ib < len(new_attrs) {
+				if ia < len(old_attrs) && ib < len(new_attrs) && old_attrs[ia].k == new_attrs[ib].k {
+					key := old_attrs[ia].k
+					end_a, end_b := ia + 1, ib + 1
+					for end_a < len(old_attrs) && old_attrs[end_a].k == key { end_a += 1 }
+					for end_b < len(new_attrs) && new_attrs[end_b].k == key { end_b += 1 }
+					if end_a - ia == 1 && end_b - ib == 1 {
+						if old_attrs[ia].v != new_attrs[ib].v {
+							write_fact_diff_line(&sb, c.path, "&", key, old_attrs[ia].v, new_attrs[ib].v, true, true)
+						}
+					} else {
+						pa, pb := ia, ib
+						for pa < end_a || pb < end_b {
+							if pa < end_a && pb < end_b && old_attrs[pa].v == new_attrs[pb].v {
+								pa += 1; pb += 1
+							} else if pb >= end_b || (pa < end_a && old_attrs[pa].v < new_attrs[pb].v) {
+								write_fact_diff_line(&sb, c.path, "&", key, old_attrs[pa].v, "", true, false)
+								pa += 1
+							} else {
+								write_fact_diff_line(&sb, c.path, "&", key, "", new_attrs[pb].v, false, true)
+								pb += 1
+							}
+						}
+					}
+					ia, ib = end_a, end_b
+				} else if ib >= len(new_attrs) || (ia < len(old_attrs) && old_attrs[ia].k < new_attrs[ib].k) {
+					write_fact_diff_line(&sb, c.path, "&", old_attrs[ia].k, old_attrs[ia].v, "", true, false)
+					ia += 1
+				} else {
+					write_fact_diff_line(&sb, c.path, "&", new_attrs[ib].k, "", new_attrs[ib].v, false, true)
+					ib += 1
+				}
+			}
+		} else if c.op == .Fact {
+			step := FACT_STEP_NAMES[c.fact_kind]
+			write_fact_diff_line(&sb, c.path, "", step if step != "" else "@fact", ot, nt, ot != "", nt != "" || ot == "")
 		} else {
 			fmt.sbprintf(&sb, "%c ", '+' if c.op == .Added else '-' if c.op == .Removed else '~')
 			write_steps(&sb, c.path, false)
-			switch c.op {
-			case .Added:          fmt.sbprintf(&sb, ": %s\n", nt)
-			case .Removed:        fmt.sbprintf(&sb, ": %s\n", ot)
-			case .Changed, .Fact: fmt.sbprintf(&sb, ": %s -> %s\n", ot, nt)
+			#partial switch c.op {
+			case .Added:   fmt.sbprintf(&sb, ": %s\n", nt)
+			case .Removed: fmt.sbprintf(&sb, ": %s\n", ot)
+			case .Changed: fmt.sbprintf(&sb, ": %s -> %s\n", ot, nt)
 			}
 		}
-		if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
+		if strings.builder_len(sb) > 0 && !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
 	}
 	return true
 }

@@ -11,6 +11,7 @@ bench/
 ├── pyproject.toml   # uv project manifest (`stury-bench` entry point)
 ├── uv.lock          # pinned Python lockfile
 ├── harness/         # Odin timing, control-loop, parity, and hardware-counter harness
+├── peer/            # Cross-tool CLI parity and benchmark suite (`run.py`, `cases.toml`)
 ├── probes/          # 29 committed Odin A/B probes
 └── runner/          # `stury-bench ab` and `stury-bench check` Python runner
 ```
@@ -126,27 +127,23 @@ make bench-ab PROBE=<name>
 
 ## Cross-Tool Comparisons
 
-The cross-tool CLI and library comparison tables in [docs/benchmarks.md](../docs/benchmarks.md) were produced by
-external peer-driver scripts that are **not yet committed to this repository**. Right now, `bench/` ships only the
-deterministic Odin A/B harness (`stury-bench ab` and `stury-bench check`) and its 29 probes.
-
-To run your own comparisons against external tools or checkouts today:
-
-- **External binary against a stury probe:** pass `--a 'cmd:...'` (or another checkout path) to `stury-bench ab`:
-
-  ```sh
-  uv run --frozen --project bench stury-bench ab json --a 'cmd:./other_bench --json' --b worktree
-  ```
-
-- **CLI comparisons with `hyperfine`:** build `build/stury` with `make build-cli` and compare directly against peer
-  CLIs. Note that `stury` enables automatic thread scaling on large parallelizable inputs (`>= 4 MiB`, or `>= 128 KiB`
-  for `check` NDJSON); pass `--threads 1` when you want a strictly single-threaded CLI comparison against single-threaded
-  peers:
+- **CLI peers (`bench/peer/`):** builds local synthetic fixtures (or uses `--mode full --fixtures bench/fixtures` for
+  the 62+2 `cases.toml` suite), checks output parity against `stury`, and times both auto-threaded and `--threads 1`
+  runs against every installed peer (`jq`, `jaq`, `gojq`, `yq` v4, `dasel` v3, `qsv`, `mlr`, `xmllint`, `htmlq`,
+  `xmlstarlet`, `pup`). Uses `hyperfine` when installed, falling back to Python timing (`--timer python`).
 
   ```sh
   make build-cli
-  hyperfine --warmup 2 --min-runs 5 -N \
-    './build/stury --threads 1 -r .id logs.ndjson' \
-    './build/stury -r .id logs.ndjson' \
-    'jq -r .id logs.ndjson'
+  make bench-peer                                                              # synthetic suite -> build/bench-peer/{results.json,report.md}
+  python3 bench/peer/run.py --verify-only                                      # parity check only
+  python3 bench/peer/run.py --suite jq,csv --size-scale 0.25 --json out.json   # filtered subset
+  python3 bench/peer/run.py --mode full --fixtures bench/fixtures              # full 62+2 corpus
+  ```
+
+  `.github/workflows/bench-peer.yml` runs the same suite on Linux x86-64 (`ubuntu-24.04`) and ARM64
+  (`ubuntu-24.04-arm`).
+- **External library binary against a stury probe:** pass `--a 'cmd:...'` to `stury-bench ab`:
+
+  ```sh
+  uv run --frozen --project bench stury-bench ab json --a 'cmd:./other_bench --json' --b worktree
   ```

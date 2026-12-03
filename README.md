@@ -134,20 +134,21 @@ stury --plan-file query.plan 'select(.status >= 500) | .id' logs.ndjson
 
 ## Performance
 
-Built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines — with `1.5 ms` `--version` startup on macOS (`hyperfine --warmup 2`, warm cache).
+Built to touch only the bytes a query needs — single-pass SIMD scans, lazy string decoding, byte-preserving edits, and multi-core pipelines — with `1.4 ms` `--version` startup on macOS (`hyperfine --warmup 2`, warm cache).
 
-Measured on an Apple M5 Max (18 cores, `arm64` NEON, strict validation, 0 parity diffs across all tools; CLI rows show explicit `1T` / `6T` / `18T` wall times via `--threads`, while library rows are `1T` unless marked `6T`):
+Measured on an Apple M5 Max (18 cores, `arm64` NEON, Odin `dev-2026-12:709b1cf` / LLVM 22 `-o:speed`, strict validation, 0 parity diffs across all tools; CLI rows show explicit `1T` / `6T` / `18T` wall times via `--threads`, while library rows are `1T` unless marked `6T`):
 
 | Task | `stury` (`1T` / `6T` / `18T`) | Against peers (`1T` unless noted) |
 | --- | --- | --- |
-| Query 32 MiB NDJSON logs (CLI) | **31.2 / 9.4 / 7.5 ms** | `jaq` `227 ms` (`7.3×` 1T · `24×` 6T · `30×` 18T) · `jq` `245 ms` (`7.9×` / `26×` / `33×`) |
-| Validate 32 MiB NDJSON (CLI) | **10.6 / 4.2 / 4.2 ms** | `jaq` `127 ms` (`12×` 1T · `30×` 6T/18T) · `jq` `229 ms` (`22×` 1T · `54×` 6T/18T) |
-| Filter 16 MiB CSV table (CLI) | **22.7 / 7.7 / 6.7 ms** (row) · **65.6 / 15.1 / 11.2 ms** (proj.) | `qsv` `35.3 ms` (default) · `mlr` `176 ms` (`1T`) |
-| CSV to JSON 16 MiB (CLI, `--infer` typed) | **34.0 / 10.7 / 8.7 ms** (`26.3 / 9.5 / 8.5 ms` untyped) | `mlr` `283 ms` (`1T`, typed: `8.3×` 1T · `26×` 6T · `33×` 18T) |
-| Query YAML / TOML / XML / HTML (CLI, `1T`) | **5.3–40.7 ms** (`1T`) | `dasel` (`7.7–19×`), `xmllint` (`4.8×`), `htmlq` (`3.2×`) |
-| Parse JSON to a DOM (library, `arm64` NEON, `1T` / `6T`) | **1.4–25 GB/s** (`1T`) · **13.9 GB/s** (`6T` `logs`) | `2.2–2.4×` vs `simdjson` (NEON), `yyjson`, `sonic-rs` (`1T`, 11 shapes, lazy strings) |
-| Validate JSON Schema (library, `1T`) | **up to 3.2 GB/s** (`1T`) | `2.7×` faster than `Blaze` · `3.6×` faster than `jsonschema-rs` (18/18 schemas) |
-| Lossless config / HTML edit (library, `1T`) | **13–35 GB/s** (`1T`) | `41×` faster than `toml_edit` · `47×` faster than `lol_html` |
+| Query 32 MiB NDJSON logs (CLI) | **31.1 / 9.8 / 7.6 ms** | `jaq` `232 ms` (`7.5×` 1T · `24×` 6T · `31×` 18T) · `jq` `253 ms` (`8.1×` / `26×` / `33×`) |
+| Validate 32 MiB NDJSON (CLI) | **10.5 / 4.5 / 4.0 ms** | `jaq` `131 ms` (`12×` 1T · `29×` 6T · `32×` 18T) · `jq` `237 ms` (`23×` / `53×` / `59×`) |
+| Selective JSON query / partial DOM (CLI, `1T`) | **4.8 ms** (8 MiB wide) · **9.3 ms** (16 MiB nested) | `jaq` `43.7 / 97.2 ms` (`9.1–10×` 1T) · `gojq` `87.6 / 140 ms` (`15–18×`) · `jq` `96.8 / 180 ms` (`19–20×`) |
+| Filter 16 MiB CSV table (CLI) | **8.8 / 4.3 / 3.9 ms** (row) · **32.7 / 32.5 / 32.5 ms** (proj.) | `qsv` `34.9 ms` (default) · `mlr` `174 ms` (`1T`) · `jq` `225 ms` (`1T`) |
+| CSV to JSON 16 MiB (CLI, `--infer` typed) | **20.6 / 7.6 / 5.3 ms** (`14.8 / 6.3 / 5.0 ms` untyped) | `mlr` `261 ms` (`1T`, typed: `13×` 1T · `34×` 6T · `49×` 18T) |
+| Query YAML / TOML / XML / HTML (CLI, `1T`) | **4.6–44.8 ms** (`1T`) | `dasel` (`9.1–19×`), `xmllint` (`4.6×`), `htmlq` (`3.3×`) |
+| Parse JSON to a DOM (library, `arm64` NEON, `1T` / `6T`) | **1.6–27.6 GB/s** (`1T`) · **14.5 GB/s** (`6T` `logs`) | `2.1–2.3×` vs `simdjson` (NEON), `yyjson`, `sonic-rs` (`1T`, 11 shapes, lazy strings) |
+| Validate JSON Schema (library, `1T`) | **up to 3.3 GB/s** (`1T`) | `2.7×` faster than `Blaze` · `3.6×` faster than `jsonschema-rs` (18/18 schemas) |
+| Lossless config / HTML edit (library, `1T`) | **13–36 GB/s** (`1T`) | `43×` faster than `toml_edit` · `52×` faster than `lol_html` |
 
 > [!NOTE]
 > By default, the CLI auto-scales threads on eligible multi-record inputs (`clamp(MiB + 3, 2, effective_cores)` up to 24 MiB and all effective cores above 24 MiB, respecting Linux cgroup v2/v1 CPU quotas; pass `--threads 1` for single-threaded runs). Single-document YAML, TOML, XML, and HTML queries run `1T`. Platform & methodology caveats: the JSON DOM ratio above is on Apple Silicon (`arm64` NEON) with lazy string decoding — on x86-64, stury dispatches specialized 256-bit AVX2 walk kernels and does not yet ship an AVX-512 (`zmm`) tier, so `simdjson`'s AVX-512 kernel leads on AVX-512 CPUs. stury also isn't fastest on every workload: `html5ever` and `lexbor` serialize HTML faster, and non-validating `pugixml` builds some XML trees faster. Full results, methodology, and trade-offs are in [docs/benchmarks.md](docs/benchmarks.md).
@@ -242,9 +243,11 @@ int main(void) {
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs by task and by format |
 | [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI, arena lifetime, and Python `ctypes` |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full benchmark figures, methodology, peer versions, and trade-offs |
+| [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (drafts 4–2020-12) |
 | [docs/internals/README.md](docs/internals/README.md) | Tape architecture, SIMD kernels, writers, overlays, query VM, and schema engine |
 | [docs/releasing.md](docs/releasing.md) | Release process, packaging, and binary distribution |
-| [bench/README.md](bench/README.md) | Deterministic A/B benchmark harness (`stury-bench`) and 29 committed probes |
+| [bench/README.md](bench/README.md) | Deterministic A/B harness (`stury-bench`), 29 probes, and `bench/peer/` cross-tool suite |
+| [fuzz/README.md](fuzz/README.md) | libFuzzer / AFL\+\+ parser, editor, query, and schema fuzzing harnesses |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ---

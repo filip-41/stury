@@ -1302,7 +1302,7 @@ edit_one_file :: proc(
 		db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc)
 		defer if ok_db { diff_doc_destroy(&db) }
 		if ok_da && ok_db {
-			if dr, derr := engine.diff_documents(&da.doc, &db.doc, {max_depth = int(o.budget.depth)}, alloc); derr == nil {
+			if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 				defer engine.destroy_diff_result(&dr)
 				if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
 					return EXIT_USAGE, false, false, true
@@ -1603,7 +1603,7 @@ run_edit_patch :: proc(
 			db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, read_opts_of(o, out_sp, runner), stderr_w, alloc)
 			defer if ok_db { diff_doc_destroy(&db) }
 			if ok_da && ok_db {
-				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {max_depth = int(o.budget.depth)}, alloc); derr == nil {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 					defer engine.destroy_diff_result(&dr)
 					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
 						return report_stdout_error(stderr_w, osink.io_err)
@@ -1703,6 +1703,7 @@ edit_error_text :: proc(err: engine.Edit_Error, alloc: runtime.Allocator) -> str
 	switch e in err {
 	case engine.Edit_Refusal:
 		if e.group == .Layout_Conflict { return fmt.aprintf("%s (re-run with --reflow)", e.detail, allocator = alloc) }
+		if e.group == .Alias_Unshare { return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc) }
 		return strings.clone(e.detail if e.detail != "" else "edit refused", alloc)
 	case tape.Fault, tape.Exceeded, tape.Bad_Option:
 		return strings.clone("invalid edit target or syntax", alloc)

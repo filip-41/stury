@@ -1,0 +1,6 @@
+base: &b
+  x: 1
+copy: *b
+items:
+  - a
+  - !!str 42

@@ -22,10 +22,7 @@ ATEXT := [256]bool {
 mailbox_valid :: proc(s: string, idn: bool) -> bool {
 	// RFC 5321 §4.5.3.1.3: max forward-path is 256 octets including `<` and `>`, so max mailbox is 254.
 	if len(s) == 0 || len(s) > 254 { return false }
-	if idn {
-		if !utf8.valid_string(s) { return false }
-		for r in s { if r >= 0x80 && r <= 0x9F { return false } }
-	}
+	if idn && !utf8.valid_string(s) { return false }
 	local_end := 0
 	if s[0] == '"' {
 		i := 1

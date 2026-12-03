@@ -1,0 +1,51 @@
+name: bench-peer
+
+on:
+  workflow_dispatch:
+    inputs:
+      size-scale:
+        description: "Synthetic fixture size multiplier (1.0 = full synthetic, 0.25 = fast)"
+        default: "0.5"
+      suites:
+        description: "Optional comma-separated suite filter (empty = all)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  linux-peer-bench:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+      - name: Install peer tools and hyperfine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq miller libxml2-utils hyperfine
+      - name: Build optimized stury CLI
+        run: make build-cli
+      - name: Run peer benchmark suite
+        run: |
+          args=(--mode synthetic --size-scale "${{ inputs.size-scale }}" --json "build/bench-peer/${{ matrix.name }}.json" --report "build/bench-peer/${{ matrix.name }}.md")
+          if [ -n "${{ inputs.suites }}" ]; then
+            args+=(--suite "${{ inputs.suites }}")
+          fi
+          python3 bench/peer/run.py "${args[@]}"
+          cat "build/bench-peer/${{ matrix.name }}.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-peer-${{ matrix.name }}
+          path: |
+            build/bench-peer/${{ matrix.name }}.json
+            build/bench-peer/${{ matrix.name }}.md

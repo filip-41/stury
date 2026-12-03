@@ -278,8 +278,8 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 - Untouched bytes, comments, key/number spellings, and indentation are preserved; identity `.` is byte-for-byte identical.
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
 - Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
-- `--reflow` allows reformatting a container when an edit conflicts with the original layout (without `--reflow`, layout conflicts are refused with a hint to pass `--reflow`).
-- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
+- `--reflow` permits container reformatting on layout conflicts and unsharing YAML anchors, aliases, or `<<` merge keys (refused without `--reflow`); only the edited path changes while other aliases keep their original value.
+- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural and fact changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
 - `--to` cannot be combined with `edit` (each file is written in its own format).
 
 ### `diff`
@@ -290,7 +290,7 @@ Four modes:
    - `--patch` emits an RFC 6902 JSON Patch array (`add`, `remove`, `replace`).
    - `--set` compares arrays as unordered sets; `--position` compares strictly by index (mutually exclusive; default is sequence LCS).
    - `--key [PATH=]MEMBER` (repeatable) matches array elements by object member `MEMBER` (optionally scoped to `PATH`, e.g. `--key .users=id`). Exits `2` if a `--key` rule matches no array element.
-   - `--facts` includes metadata fact differences (such as comments, tags, or attributes).
+   - `--facts` includes all metadata fact differences (such as comments, tags, anchors, and attributes). XML and HTML attributes are compared by default even without `--facts` and render as `.&attr` paths.
 2. **Shape diff** (`stury diff --shape OLD NEW`): infers schemas for both inputs and compares their structure.
 3. **Schema compatibility diff** (`stury diff --schema OLD NEW` or `--old-schema OLD --new-schema NEW`): reports keyword changes and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails.
    - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
@@ -335,7 +335,7 @@ Four modes:
 `stury` tracks jq 1.8.2 closely (see `jq/divergences.tsv` for the per-test catalog). The intentional differences are:
 
 - **Strict RFC 8259 JSON**: `stury` rejects what jq repairs or extends — leading zeros (`01`), lone UTF-16 surrogate escapes (`\uD800`), `NaN` literals in `fromjson`, and invalid UTF-8. Use `--from jsonc` or `--from json5` when reading relaxed JSON.
-- **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`), and `-0.0` renders as `0`.
+- **Exact integers and IEEE 754 doubles (no decNumber)**: Integers are exact (preserving digits past 2^53 in arithmetic, including `+ 0`), whereas non-integer decimals are IEEE 754 `f64` doubles. Decimals outside the `f64` range become infinities rather than arbitrary-precision decimals (`have_decnum` is `false`). Computed negative zero (`-0.0`) preserves its sign as `-0` (input `-0.0` keeps its verbatim spelling, while integer `0 * -1` evaluates to `0`).
 - **Native `bytes` type**: Binary byte strings from CBOR, MessagePack, and YAML `!!binary` have `type == "bytes"`, `length` equal to byte count, native lexicographic ordering distinct from strings, and serialize to JSON as RFC 4648 base64.
 - **Format-aware paths and facts**: `{"fact": "..."}` path steps address node facts rather than failing as "cannot index with object", and `builtins` includes stury's extensions above.
 - **Evaluator refinements**: `limit(n; expr)` and `skip(n; expr)` check that `n` is numeric eagerly (before consuming from `expr`), and update operators whose right-hand side destructures with `?//` evaluate cleanly instead of failing with a path error.
@@ -347,6 +347,7 @@ Four modes:
 
 - [Library guide](guide.md) — using stury from Odin
 - [C API](capi.md) — embedding `libstury` from C, C\+\+, and Python
+- [JSON Schema conformance](schema-conformance.md) — JSON-Schema-Test-Suite pass matrix (drafts 4–2020-12)
 - [Benchmarks](benchmarks.md) — performance measurements
 - [CLI internals](internals/cli.md) — internal architecture of the `cli` package
 - Man page: `man ./docs/stury.1`

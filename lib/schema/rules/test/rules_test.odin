@@ -1228,9 +1228,11 @@ formats_all_19_and_name_edges :: proc(t: ^testing.T) {
 	testing.expect(t, !rules.format_valid(.Email, "üser@bücher.example"))
 	testing.expect(t, rules.format_valid(.Idn_Email, "üser@bücher.example"))
 	testing.expect(t, rules.format_valid(.Idn_Email, `"üser name"@bücher.example`))
-	// RFC 6531 §3.3: backslash escapes in quoted local-part are strictly ASCII 0x20..=0x7E
+	// RFC 6531 §3.3: backslash escapes in quoted local-part are strictly ASCII 0x20..=0x7E;
+	// C1 controls are admitted in UTF8-non-ascii local parts (RFC 3629 §4) and rejected in IDN domains.
 	testing.expect(t, !rules.format_valid(.Idn_Email, `"a\é"@example.com`))
-	testing.expect(t, !rules.format_valid(.Idn_Email, "bad\u0085user@example.com"))
+	testing.expect(t, rules.format_valid(.Idn_Email, "\u0085@example.com"))
+	testing.expect(t, !rules.format_valid(.Idn_Email, "user@bad\u0085.example"))
 	bad_utf8 := [?]u8{'a', 0xff, '@', 'b', '.', 'c'}
 	testing.expect(t, !rules.format_valid(.Idn_Email, string(bad_utf8[:])))
 
