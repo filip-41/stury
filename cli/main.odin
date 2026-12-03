@@ -112,7 +112,7 @@ run_with_options :: proc(
 		_ = write_help(stderr_w, .Run, true)
 		return EXIT_USAGE
 	}
-	if opts.command == .Check && len(opts.files) == 0 && stdin_is_tty && stdout_is_tty {
+	if opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" && stdin_is_tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Check, false)
 		return EXIT_USAGE
 	}
@@ -135,11 +135,29 @@ run_with_options :: proc(
 	}
 
 	fast_exit := rctx_fast_exit(rctx)
+	wr: Walk_Result
+	defer if !fast_exit { walk_result_destroy(&wr) }
+	eff := opts^
+	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
+		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
+			return EXIT_USAGE
+		}
+		eff.files = wr.files
+		eff.walked = wr.walked
+		eff.walked_dir = wr.walked_dir
+		eff.unlisted = &wr.unlisted
+		if ferr := validate_resolved_input_families(&eff); ferr != "" {
+			fmt.wprintf(stderr_w, "stury: %s\n", ferr)
+			delete(ferr, alloc)
+			return EXIT_USAGE
+		}
+	}
+
 	pool: host.Pool
 	pool_ready := false
-	if opts.command != .Run {
-		if use_pool, size_hint := should_init_verb_pool(opts, alloc); use_pool {
-			pool_ready = host.pool_init(&pool, auto_pool_workers(opts.threads, size_hint)) == nil
+	if eff.command != .Run {
+		if use_pool, size_hint := should_init_verb_pool(&eff, alloc); use_pool {
+			pool_ready = host.pool_init(&pool, auto_pool_workers(eff.threads, size_hint)) == nil
 		}
 	}
 	defer if pool_ready && !fast_exit {
@@ -147,19 +165,23 @@ run_with_options :: proc(
 	}
 	runner := &pool.runner if pool_ready else nil
 
-	switch opts.command {
+	switch eff.command {
 	case .Check:
-		return run_check(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		return run_check(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Fmt:
-		return run_fmt(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		return run_fmt(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Edit:
-		return run_edit(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		return run_edit(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
-		return run_diff(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		return run_diff(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Schema:
-		return run_schema(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		return run_schema(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Run:
-		return run_query(opts, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		code := run_query(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
+		if eff.walked_dir && !eff.each && !eff.jsonpath && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
+			fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
+		}
+		return code
 	}
 	return EXIT_USAGE
 }
@@ -232,7 +254,7 @@ run_process :: proc() -> int {
 		return EXIT_USAGE
 	}
 	check_closed := !(opts.show_help || (opts.command == .Check && opts.report == .Lines) || opts.in_place || opts.check) && !opts.show_build_config
-	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && ((opts.command == .Run && opts.filter == nil && !opts.from_file) || (opts.command == .Check && len(opts.files) == 0))
+	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && ((opts.command == .Run && opts.filter == nil && !opts.from_file) || (opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == ""))
 	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
 	stdin_tty := os.is_tty(os.stdin) if (need_stdin_tty && stdout_tty) else false

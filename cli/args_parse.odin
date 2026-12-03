@@ -44,8 +44,9 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--alias-limit", "--threads",
 	     "--from", "--in", "--to", "--out", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
+	     "-g", "--glob", "--files-from",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--package", "--redact",
-	     "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
+	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -78,7 +79,7 @@ detect_subcommand :: proc(args: []string) -> (Command, int) {
 		if is_option(a) {
 			if a[1] != '-' {
 				for k := 1; k < len(a); k += 1 {
-					if a[k] == 'L' {
+					if a[k] == 'L' || a[k] == 'g' {
 						if k + 1 == len(a) { i += 1 }
 						break
 					}
@@ -114,6 +115,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		to_framing    = .Single,
 		to_name       = "json",
 		files         = make([dynamic]string, allocator),
+		globs         = make([dynamic]Glob, allocator),
 		vars          = make([dynamic]Var_Spec, allocator),
 		with_sources  = make([dynamic]With_Spec, allocator),
 		positional    = make([dynamic]Pos_Spec, allocator),
@@ -219,8 +221,14 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "check":               o.check = true
 	case "reflow":              o.reflow = true
 	case "diff":                o.diff_preview = true
+	case "follow":              o.follow = true
 	case "each":                o.each = true
 	case "no-filename":         o.no_filename = true
+	case "no-ignore":           o.no_ignore = true
+	case "glob":                append(&o.globs, glob_of(val))
+	case "files-from":
+		if val == "" { return strings.clone("--files-from takes a file path", a) }
+		o.files_from = val
 	case "skip-bad":            o.skip_bad = true
 	case "quarantine":          o.quarantine, o.skip_bad = val, true
 	case "library-path":        append(&o.lib_dirs, val)
@@ -237,6 +245,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "grow-header":         o.grow_header = true
 	case "schema":              o.schema_file, o.schema_flag_set = val, true
 	case "schema-ref":          o.schema_ref, o.schema_flag_set = val, true
+	case "filter":              o.check_filter = val
 	case "format-assert":       o.format_assert = true
 	case "package":             o.schema_package, o.schema_package_set = val, true
 	case "ranges":              o.ranges = true
@@ -501,6 +510,17 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 			}
 			idx^ += 1
 			append(&o.lib_dirs, args[idx^])
+			return ""
+		case 'g':
+			if k + 1 < len(a) {
+				append(&o.globs, glob_of(a[k + 1:]))
+				return ""
+			}
+			if idx^ + 1 >= len(args) {
+				return strings.clone("-g takes a glob pattern", o.allocator)
+			}
+			idx^ += 1
+			append(&o.globs, glob_of(args[idx^]))
 			return ""
 		case:
 			return fmt.aprintf("Unknown option -%c", a[k], allocator = o.allocator)

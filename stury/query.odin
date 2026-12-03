@@ -8,6 +8,8 @@ import "stury:jq"
 import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:lib/schema/rules"
+import schema_pkg "stury:lib/schema/schema"
 
 // Query frontend convenience wrappers (`jq` and RFC 9535 `jsonpath`) and native multi-source joins routed through `stury:engine`.
 
@@ -595,4 +597,69 @@ jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := contex
 		strings.write_string(&b, e.msg)
 	}
 	return strings.to_string(b)
+}
+
+// Static filter-against-schema checking (jq and RFC 9535 JSONPath over JSON Schema and SQL DDL).
+Filter_Lang :: engine.Filter_Lang
+Filter_Check_Options :: engine.Filter_Check_Options
+Filter_Error_Kind :: engine.Filter_Error_Kind
+Filter_Error :: engine.Filter_Error
+Filter_Check_Result :: engine.Filter_Check_Result
+
+check_filter_paths :: engine.check_filter_paths
+check_filter_error_message :: engine.check_filter_error_message
+filter_check_result_destroy :: engine.filter_check_result_destroy
+
+// Statically checks compiled jq program `prog` against compiled schema `compiled` (or `rules.Description`).
+@(require_results)
+check_jq_filter :: proc(
+	prog: ^Jq_Program,
+	compiled: ^schema_pkg.Compiled,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil || prog.prog == nil || compiled == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	paths := jq.static_paths(prog.prog, allocator) or_return
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = .Jq
+	return engine.check_filter_paths(paths, compiled.description, o, allocator)
+}
+
+// Statically checks compiled JSONPath program `prog` against compiled schema `compiled`.
+@(require_results)
+check_jsonpath_filter :: proc(
+	prog: ^Jsonpath_Program,
+	compiled: ^schema_pkg.Compiled,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil || compiled == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	paths := jsonpath.static_paths(prog, allocator) or_return
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = .Jsonpath
+	return engine.check_filter_paths(paths, compiled.description, o, allocator)
+}
+
+// Statically checks compiled jq program `prog` against a raw `rules.Description`.
+@(require_results)
+check_jq_filter_description :: proc(
+	prog: ^Jq_Program,
+	desc: ^rules.Description,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil || prog.prog == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	paths := jq.static_paths(prog.prog, allocator) or_return
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = .Jq
+	return engine.check_filter_paths(paths, desc, o, allocator)
 }

@@ -585,9 +585,23 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		inf := schema.Inferred{ranges = o.ranges}
 		defer if !fast_exit { schema.inferred_destroy(&inf) }
 		fb := [1]string{"-"}
-		for p in (o.files[:] if len(o.files) > 0 else fb[:]) {
-			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc); code != EXIT_OK { return code }
+		paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+		has_open_err, has_fault := false, false
+		for p in paths {
+			if walk_report_unlisted(o, p, stderr_w) {
+				has_open_err = true
+				continue
+			}
+			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc); code != EXIT_OK {
+				if code == EXIT_USAGE {
+					has_open_err = true
+				} else {
+					has_fault = true
+				}
+			}
 		}
+		if has_open_err { return EXIT_USAGE }
+		if has_fault { return EXIT_RUNTIME }
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_schema_description(&desc) }

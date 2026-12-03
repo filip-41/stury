@@ -123,3 +123,50 @@ format_os_error :: proc(err: os.Error) -> string {
 	}
 	return os.error_string(err)
 }
+
+@(private)
+walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dynamic]Walk_Dir_Entry, err: os.Error) {
+	cpath, cerr := strings.clone_to_cstring(path, alloc)
+	if cerr != nil {
+		return nil, cerr
+	}
+	defer delete(cpath, alloc)
+	dir := posix.opendir(cpath)
+	if dir == nil {
+		return nil, os.Platform_Error(i32(posix.errno()))
+	}
+	defer posix.closedir(dir)
+	entries = make([dynamic]Walk_Dir_Entry, alloc)
+	for {
+		posix.set_errno(.NONE)
+		e := posix.readdir(dir)
+		if e == nil {
+			if errno := posix.errno(); errno != .NONE {
+				for item in entries { delete(item.name, alloc) }
+				delete(entries)
+				return nil, os.Platform_Error(i32(errno))
+			}
+			return entries, nil
+		}
+		name := string(cstring(raw_data(e.d_name[:])))
+		if name == "." || name == ".." {
+			continue
+		}
+		kind := Walk_Entry_Kind.Other
+		#partial switch e.d_type {
+		case .REG:     kind = .File
+		case .DIR:     kind = .Dir
+		case .UNKNOWN: kind = .Unknown
+		}
+		if kind == .Other {
+			continue
+		}
+		cloned, aerr := strings.clone(name, alloc)
+		if aerr != nil {
+			for item in entries { delete(item.name, alloc) }
+			delete(entries)
+			return nil, aerr
+		}
+		append(&entries, Walk_Dir_Entry{name = cloned, kind = kind})
+	}
+}

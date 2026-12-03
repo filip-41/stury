@@ -3,6 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:os"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
@@ -75,8 +76,12 @@ Options :: struct {
 	check:             bool,
 	reflow:            bool,
 	diff_preview:      bool,
+	follow:            bool,
 	each:              bool,
 	no_filename:       bool,
+	no_ignore:         bool,
+	walked:            bool,
+	walked_dir:        bool,
 	has_from:          bool,
 	has_to:            bool,
 	skip_bad:          bool,
@@ -141,7 +146,11 @@ Options :: struct {
 	diff_keys_raw:     [dynamic]string,
 	diff_keys:         [dynamic]engine.Diff_Key_Rule,
 	filter:            Maybe(string),
+	check_filter:      Maybe(string),
 	files:             [dynamic]string,
+	files_from:        string,
+	globs:             [dynamic]Glob,
+	unlisted:          ^map[string]os.Error,
 	vars:              [dynamic]Var_Spec,
 	with_sources:      [dynamic]With_Spec,
 	positional:        [dynamic]Pos_Spec,
@@ -160,6 +169,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.diff_keys_raw)
 	delete(o.redact_paths)
 	delete(o.files)
+	delete(o.globs)
 	delete(o.vars)
 	delete(o.with_sources)
 	delete(o.positional)
@@ -242,14 +252,61 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 		}
 		return ""
 	}
+	if !o.walked {
+		if o.files_from != "" {
+			return ""
+		}
+		for p in o.files {
+			if p != "-" && os.is_dir(p) {
+				return ""
+			}
+		}
+	}
 	if len(o.files) == 0 {
+		if o.walked {
+			return ""
+		}
 		return fmt.aprintf("%s applies to %s input; pass --from %s for stdin", flag, label, from_hint, allocator = a)
 	}
+	first_bad_path := ""
+	first_bad_name := ""
 	for p in o.files {
-		sp, _ := detect_file_spec(o, p)
-		if fe, ok := engine.entry_of_spec(sp); ok && fe.family != fam {
-			return fmt.aprintf("%s applies to %s input, not %s (%s)", flag, label, p, fe.name, allocator = a)
+		if walk_is_unlisted(o, p) {
+			continue
 		}
+		sp, _ := detect_file_spec(o, p)
+		if fe, ok := engine.entry_of_spec(sp); ok {
+			if fe.family == fam {
+				return ""
+			}
+			if first_bad_path == "" {
+				first_bad_path, first_bad_name = p, fe.name
+			}
+		}
+	}
+	if first_bad_path != "" {
+		return fmt.aprintf("%s applies to %s input, not %s (%s)", flag, label, first_bad_path, first_bad_name, allocator = a)
+	}
+	return ""
+}
+
+@(private)
+validate_resolved_input_families :: proc(o: ^Options) -> string {
+	if !o.walked {
+		return ""
+	}
+	if o.xml_arrays_set {
+		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
+	}
+	to_is_yaml := false
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
+	}
+	if o.yaml_schema_set && !to_is_yaml {
+		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+	}
+	if o.merge_keys || o.alias_limit_set {
+		if e := validate_input_family(o, "--merge-keys" if o.merge_keys else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
 	return ""
 }
@@ -258,11 +315,28 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 validate_options :: proc(o: ^Options) -> string {
 	a := o.allocator
 	cmd, sv := o.command, o.schema_verb
+	if o.follow {
+		if fe := validate_follow_options(o); fe != "" { return fe }
+		o.skip_bad = true
+		o.unbuffered = true
+	}
 	is_sample := cmd == .Schema && sv == .Sample
 	is_diff := cmd == .Diff || (cmd == .Schema && sv == .Diff)
+	is_check := cmd == .Check || (cmd == .Schema && sv == .Check)
+	has_cf := o.check_filter != nil
 	Rule :: struct { bad: bool, msg: string }
 	rules := [?]Rule{
-		{o.jsonpath && cmd != .Run, "--jsonpath can only be used with query execution"},
+		{has_cf && !is_check, "--filter only applies to check"},
+		{has_cf && o.schema_file == "", "check --filter requires --schema <file>"},
+		{has_cf && len(o.files) > 0, "check --filter checks a filter against a schema and takes no input files"},
+		{has_cf && o.quarantine != "", "--quarantine cannot be combined with check --filter"},
+		{has_cf && o.skip_bad, "--skip-bad cannot be combined with check --filter"},
+		{has_cf && len(o.redact_paths) > 0, "--redact cannot be combined with check --filter"},
+		{has_cf && len(o.globs) > 0, "--glob cannot be combined with check --filter"},
+		{has_cf && o.files_from != "", "--files-from cannot be combined with check --filter"},
+		{has_cf && o.no_ignore, "--no-ignore cannot be combined with check --filter"},
+		{has_cf && o.report == .Basic, "--report basic does not apply to check --filter; use lines or problem"},
+		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && (o.stream || o.stream_errors), "--with cannot be combined with --stream"},
@@ -296,11 +370,15 @@ validate_options :: proc(o: ^Options) -> string {
 		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
 		{o.schema_package_set && !(cmd == .Schema && sv == .Odin), "--package only applies to schema odin"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
-		{o.in_place && len(o.files) == 0, "--in-place requires at least one file"},
+		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
+		{len(o.globs) > 0 && !can_walk_command(cmd, sv), "--glob only applies to filter runs, check, fmt, edit, and schema infer"},
+		{o.no_ignore && !can_walk_command(cmd, sv), "--no-ignore only applies to filter runs, check, fmt, edit, and schema infer"},
+		{o.files_from != "" && !can_walk_command(cmd, sv), "--files-from only applies to filter runs, check, fmt, edit, and schema infer"},
 	}
 	for r in rules2 { if r.bad { return strings.clone(r.msg, a) } }
 	for p in o.files {
 		if o.in_place && p == "-" { return strings.clone("--in-place cannot rewrite stdin (-)", a) }
+		if o.files_from == "-" && p == "-" { return strings.clone("--files-from - reads the list of files from standard input, which then holds no input", a) }
 	}
 	has_edit_patch := o.patch_file != "" || o.merge_patch_file != ""
 	if cmd == .Edit && !has_edit_patch && o.filter == nil && !o.from_file { return strings.clone("edit needs a filter", a) }
@@ -416,7 +494,8 @@ HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML a
         stury check|fmt|edit|diff|schema [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
-         --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --each --no-filename
+         --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --follow --each --no-filename
+         -g/--glob pat --files-from f --no-ignore
          --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
@@ -429,7 +508,10 @@ Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/nul
 
 @(private = "file")
 HELP_CHECK :: `Usage: stury check [options] [file...]
-Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
+       stury check --filter <expr> [--jsonpath] --schema <file> [options]
+Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
+         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
+         --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
@@ -441,7 +523,8 @@ Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/nul
 
 @(private = "file")
 HELP_FMT :: `Usage: stury fmt [options] [file...]
-Options: --from/--in fmt --to/--out fmt --seq --xml-arrays auto|always|schema --unread-entities
+Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-ignore
+         --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
@@ -455,6 +538,7 @@ Options: --from/--in fmt --to/--out fmt --seq --xml-arrays auto|always|schema --
 HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
 Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -f -L dir
+         -g/--glob pat --files-from f --no-ignore
          --arg k v --argjson k v --rawfile k f --slurpfile k f
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
@@ -486,6 +570,7 @@ Use stury schema <subcommand> --help for subcommand options.
 @(private = "file")
 HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
 Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
+         -g/--glob pat --files-from f --no-ignore
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
@@ -508,7 +593,10 @@ Options: --package name --from/--in fmt
 
 @(private = "file")
 HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
-Options: --from/--in fmt --seq --xml-arrays auto|always|schema --unread-entities
+       stury schema check --filter <expr> [--jsonpath] --schema <file> [options]
+Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
+         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
+         --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert

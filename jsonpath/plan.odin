@@ -63,6 +63,157 @@ build_plan :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	return nil
 }
 
+// Extracts deduplicated static root-access paths from `prog` for `check --filter`, without collapsing
+// on whole-document cost rules or subsumption (so `$[*]`, `$[?@.typo == 1]`, and wide projections are preserved).
+// Caller frees the returned slice with `query.destroy_demand_paths(paths, allocator)`.
+@(require_results)
+static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+	if prog == nil || len(prog.root.segments) == 0 {
+		return nil, nil
+	}
+	scratch_arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch_arena, allocator, allocator, block_size = 4096, out_band_size = 1024)
+	defer mem.dynamic_arena_destroy(&scratch_arena)
+	scratch := mem.dynamic_arena_allocator(&scratch_arena)
+
+	c := Demand_Collector {
+		scratch   = scratch,
+		paths     = make([dynamic]query.Demand_Path, 0, 16, scratch) or_return,
+		seg_work  = make([dynamic]Seg_Work, 0, 16, scratch) or_return,
+		expr_work = make([dynamic]Expr_Work, 0, 16, scratch) or_return,
+	}
+	push_seg_work(&c, {segs = prog.root.segments, end_grain = .Whole})
+	for c.err == nil && (len(c.seg_work) > 0 || len(c.expr_work) > 0) {
+		if len(c.seg_work) > 0 {
+			process_static_seg(&c, pop(&c.seg_work))
+		} else {
+			process_expr_work(&c, pop(&c.expr_work))
+		}
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	if len(c.paths) == 0 {
+		return nil, nil
+	}
+	// Deduplicate exact step sequences without subsumption so filter-body paths like `[All{}, Name("typo")]` survive.
+	kept := make([dynamic]query.Demand_Path, 0, len(c.paths), scratch) or_return
+	for p in c.paths {
+		if len(p.steps) == 0 {
+			continue
+		}
+		dup := false
+		for k in kept {
+			if tape.steps_equal(k.steps, p.steps) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			append(&kept, p) or_return
+		}
+	}
+	if len(kept) == 0 {
+		return nil, nil
+	}
+	out := make([]query.Demand_Path, len(kept), allocator) or_return
+	for p, i in kept {
+		cloned, cerr := slice.clone(p.steps, allocator)
+		if cerr != nil {
+			for j in 0 ..< i {
+				delete(out[j].steps, allocator)
+			}
+			delete(out, allocator)
+			return nil, cerr
+		}
+		out[i] = {steps = cloned, grain = p.grain}
+	}
+	return out, nil
+}
+
+@(private = "file")
+emit_static_path :: proc(c: ^Demand_Collector, steps: []tape.Step) {
+	if c.err != nil || len(steps) == 0 || len(c.paths) >= MAX_PLAN_RAW_PATHS {
+		return
+	}
+	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole}); err != nil {
+		c.err = err
+	}
+}
+
+@(private = "file")
+process_static_seg :: proc(c: ^Demand_Collector, w: Seg_Work) {
+	if w.seg_idx >= len(w.segs) {
+		if !w.root_only {
+			emit_static_path(c, w.prefix)
+		}
+		return
+	}
+	seg := w.segs[w.seg_idx]
+	if seg.kind == .Descendant {
+		if !w.root_only {
+			emit_static_path(c, w.prefix)
+		}
+		for s in w.segs[w.seg_idx:] {
+			for sel in s.selectors {
+				if sel.kind == .Filter && sel.filter != nil {
+					push_expr_work(c, {expr = sel.filter, need_grain = .Exists, root_only = true})
+				}
+			}
+		}
+		return
+	}
+	for sel in seg.selectors {
+		if c.err != nil {
+			return
+		}
+		if sel.kind == .Slice && sel.has_step && sel.step == 0 {
+			if !w.root_only {
+				emit_static_path(c, w.prefix)
+			}
+			continue
+		}
+		if w.root_only {
+			if sel.kind == .Filter && sel.filter != nil {
+				push_expr_work(c, {expr = sel.filter, need_grain = .Exists, root_only = true})
+			}
+			push_seg_work(c, {segs = w.segs, seg_idx = w.seg_idx + 1, root_only = true})
+			continue
+		}
+		step: tape.Step = tape.All{}
+		switch sel.kind {
+		case .Name:
+			step = tape.Name(sel.name)
+		case .Index:
+			if fits_i32(sel.index) {
+				step = tape.Index(int(sel.index))
+			} else if sel.index < 0 {
+				step = tape.Index(-1)
+			} else {
+				step = tape.Index(int(max(i32)))
+			}
+		case .Wildcard, .Filter:
+			step = tape.All{}
+		case .Slice:
+			lo := i32(sel.start) if (sel.has_start && fits_i32(sel.start)) else i32(0)
+			hi := Maybe(i32)(i32(sel.end)) if (sel.has_end && fits_i32(sel.end)) else nil
+			step = tape.Slice{lo = lo, hi = hi}
+		}
+		if len(w.prefix) + 1 > MAX_PLAN_DEPTH {
+			emit_static_path(c, w.prefix)
+			continue
+		}
+		next_p, ok := append_step(c, w.prefix, step)
+		if !ok {
+			return
+		}
+		if sel.kind == .Filter && sel.filter != nil {
+			push_expr_work(c, {expr = sel.filter, at_prefix = next_p, need_grain = .Exists})
+		}
+		push_seg_work(c, {segs = w.segs, seg_idx = w.seg_idx + 1, prefix = next_p, end_grain = w.end_grain})
+	}
+}
+
 // Collects `query.Source_Demand` for optional `@`-relative `pred` combined with `segs`.
 @(private = "file")
 collect_demand :: proc(pred: ^Expr, segs: []Segment, end_grain: tape.Grain, scratch, out_alloc: runtime.Allocator) -> (res: query.Source_Demand, err: runtime.Allocator_Error) {

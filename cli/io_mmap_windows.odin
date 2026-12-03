@@ -3,6 +3,7 @@ package cli
 
 import "base:runtime"
 import "core:os"
+import "core:strings"
 import "core:sys/windows"
 
 @(private)
@@ -54,4 +55,32 @@ format_os_error :: proc(err: os.Error) -> string {
 		}
 	}
 	return os.error_string(err)
+}
+
+@(private)
+walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dynamic]Walk_Dir_Entry, err: os.Error) {
+	infos, rerr := os.read_all_directory_by_path(path, alloc)
+	if rerr != nil {
+		return nil, rerr
+	}
+	defer os.file_info_slice_delete(infos, alloc)
+	entries = make([dynamic]Walk_Dir_Entry, 0, len(infos), alloc)
+	for fi in infos {
+		kind := Walk_Entry_Kind.Other
+		#partial switch fi.type {
+		case .Regular:   kind = .File
+		case .Directory: kind = .Dir
+		}
+		if kind == .Other {
+			continue
+		}
+		cloned, aerr := strings.clone(fi.name, alloc)
+		if aerr != nil {
+			for item in entries { delete(item.name, alloc) }
+			delete(entries)
+			return nil, aerr
+		}
+		append(&entries, Walk_Dir_Entry{name = cloned, kind = kind})
+	}
+	return entries, nil
 }

@@ -246,7 +246,9 @@ fmt_one_file :: proc(
 	docs_written: ^int,
 	alloc: runtime.Allocator,
 	skip_release := false,
+	changed: ^bool = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
+	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
@@ -336,7 +338,7 @@ fmt_one_file :: proc(
 				return fcode, false, fcode == EXIT_USAGE
 			}
 			defer delete(wtxt, alloc)
-			ccode := commit_file_output(o, p, disp, src, wtxt, "is not formatted", osink, stderr_w, alloc)
+			ccode := commit_file_output(o, p, disp, src, wtxt, "is not formatted", osink, stderr_w, alloc, changed)
 			return ccode, false, ccode == EXIT_USAGE && osink.failed
 		}
 
@@ -402,7 +404,7 @@ fmt_one_file :: proc(
 		}
 		if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 		if stream_direct { return EXIT_OK, false, false }
-		ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), "is not formatted", osink, stderr_w, alloc)
+		ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), "is not formatted", osink, stderr_w, alloc, changed)
 		return ccode, false, ccode == EXIT_USAGE && osink.failed
 	}
 
@@ -439,7 +441,7 @@ fmt_one_file :: proc(
 	if o.diff_facts && dropped != {} { write_dropped_facts_note(stderr_w, disp, dropped) }
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), "is not formatted", osink, stderr_w, alloc)
+	ccode := commit_file_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), "is not formatted", osink, stderr_w, alloc, changed)
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
 
@@ -473,13 +475,15 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	}
 	defer if to_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 	fb := [1]string{"-"}
-	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	has_open_err, worst := false, EXIT_OK
-	docs_written := 0
+	docs_written, changed_count := 0, 0
 
 	for p, pidx in paths {
-		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1)
+		file_changed := false
+		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed)
 		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
+		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
 		worst = max(worst, code)
 		if to_one_doc && code != EXIT_OK { break }
@@ -493,6 +497,9 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		}
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
+	}
 	return EXIT_USAGE if has_open_err else worst
 }
 
@@ -1114,7 +1121,9 @@ edit_one_file :: proc(
 	any_out, last_falsy: ^bool,
 	alloc: runtime.Allocator,
 	skip_release := false,
+	changed: ^bool = nil,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
+	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
@@ -1301,7 +1310,7 @@ edit_one_file :: proc(
 			}
 		}
 	}
-	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc)
+	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed)
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 
@@ -1426,7 +1435,7 @@ run_edit_patch :: proc(
 	patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
 	is_merge := o.merge_patch_file != ""
 	fb := [1]string{"-"}
-	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	if patch_path == "-" {
 		for p in paths {
 			if p == "-" {
@@ -1453,11 +1462,16 @@ run_edit_patch :: proc(
 
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
+	changed_count := 0
 	multi_files := len(paths) > 1
 	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
 
 	for p, pidx in paths {
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
 		e, _ := engine.entry_of_spec(sp)
@@ -1598,7 +1612,9 @@ run_edit_patch :: proc(
 			}
 		}
 
-		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc)
+		file_changed := false
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed)
+		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err)
 		}
@@ -1606,6 +1622,9 @@ run_edit_patch :: proc(
 	}
 
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
+	}
 	if has_open_err { return EXIT_USAGE }
 	if worst == EXIT_OK && o.exit_status {
 		if !any_out { return EXIT_NO_OUTPUT }
@@ -1653,18 +1672,24 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	defer if !fast_exit { free_query_worker(worker) }
 
 	fb := [1]string{"-"}
-	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
+	changed_count := 0
 
 	for p, pidx in paths {
-		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1)
+		file_changed := false
+		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
+		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
 		worst = max(worst, code)
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
+	}
 	if has_open_err { return EXIT_USAGE }
 	if worst == EXIT_OK && o.exit_status {
 		if !any_out { return EXIT_NO_OUTPUT }

@@ -133,6 +133,7 @@ destroy :: proc {
 	destroy_diff_patch,
 	destroy_commit_result,
 	destroy_check_result,
+	filter_check_result_destroy,
 	destroy_plan_pin,
 	edit_destroy,
 	schema_destroy,

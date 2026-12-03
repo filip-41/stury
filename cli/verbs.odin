@@ -814,10 +814,11 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 }
 
 @(private)
-commit_file_output :: proc(o: ^Options, path, display: string, orig, data: []u8, check_msg: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+commit_file_output :: proc(o: ^Options, path, display: string, orig, data: []u8, check_msg: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, changed: ^bool = nil) -> int {
 	switch {
 	case o.check:
 		if !bytes.equal(data, orig) {
+			if changed != nil { changed^ = true }
 			fmt.wprintf(stderr_w, "stury: %s %s\n", display, check_msg)
 			return EXIT_FALSY
 		}
@@ -827,6 +828,7 @@ commit_file_output :: proc(o: ^Options, path, display: string, orig, data: []u8,
 				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
 				return EXIT_USAGE
 			}
+			if changed != nil { changed^ = true }
 		}
 	case !o.diff_preview:
 		if !out_stream_bytes(osink, data) { return EXIT_USAGE }

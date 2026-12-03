@@ -397,11 +397,11 @@ run_query :: proc(
 	defer if !fast_exit { plan_pin_destroy(&pin) }
 
 	qw: Quarantine_Writer
-	if !o.jsonpath && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) { return EXIT_USAGE }
+	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc) { return EXIT_USAGE }
 	defer quarantine_close(&qw, stderr_w)
 
 	fb := [1]string{"-"}
-	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
 	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
@@ -411,6 +411,10 @@ run_query :: proc(
 	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = &osink}
 
+	if o.follow {
+		return run_follow_query(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, stderr_w, alloc)
+	}
+
 	if !o.jsonpath {
 		if o.each {
 			code := run_jq_each_files(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc)
@@ -418,8 +422,8 @@ run_query :: proc(
 			return EXIT_USAGE if qw.write_failed else code
 		}
 		if o.null_input {
-			has_in_files := len(o.files) > 0 || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
-			hpaths := paths if (has_in_files && len(o.files) > 0) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
+			has_in_files := len(o.files) > 0 || o.walked || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
+			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
 			ee, ncode, oerr, pfail := run_null_input(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, hpaths, stdin_override, runner, stderr_w, alloc)
 			if pfail { return ncode }
 			flush_null := (ee == .None || (ee == .Halted && worker.halt_code == 0)) && !oerr
@@ -457,6 +461,10 @@ run_query :: proc(
 	seen_non_empty_json := false
 	bad_ctx: Quarantine_Bad_Ctx
 	for p, fidx in paths {
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
 		fe, _ := engine.entry_of_spec(sp)

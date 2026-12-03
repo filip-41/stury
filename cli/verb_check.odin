@@ -244,6 +244,7 @@ check_one_file :: proc(
 	single_file := false,
 	skip_release := false,
 ) -> (code: int, open_err: bool) {
+	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
 	v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = e.binary)
@@ -252,7 +253,7 @@ check_one_file :: proc(
 	src := v.data
 
 	disp := "<stdin>" if p == "-" else p
-	include_file := !single_file || (o.each && !o.no_filename)
+	include_file := !single_file || o.walked || (o.each && !o.no_filename)
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && !e.tabular && e.id == .Json && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && !o.unbuffered && !qw.active && !o.skip_bad {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
@@ -338,9 +339,12 @@ check_one_file :: proc(
 }
 
 run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
+	if o.check_filter != nil {
+		return run_check_filter(o, stdout_w, stderr_w, alloc, rctx)
+	}
 	fast_exit := rctx_fast_exit(rctx)
 	fb := [1]string{"-"}
-	paths := o.files[:] if len(o.files) > 0 else fb[:]
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	if o.quarantine != "" && o.schema_file != "" {
 		for p in paths {
 			sp, _ := detect_file_spec(o, p)

@@ -269,14 +269,18 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 	}
 }
 
+destroy_demand_paths :: proc(paths: []Demand_Path, allocator: runtime.Allocator) {
+	for p in paths {
+		delete(p.steps, allocator)
+	}
+	delete(paths, allocator)
+}
+
 destroy_source_demand :: proc(s: ^Source_Demand) {
 	if s.demand.nodes != nil {
 		tape.destroy_demand(&s.demand)
 	}
-	for p in s.paths {
-		delete(p.steps, s.allocator)
-	}
-	delete(s.paths, s.allocator)
+	destroy_demand_paths(s.paths, s.allocator)
 	s^ = {}
 }
 

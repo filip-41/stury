@@ -16,7 +16,8 @@ The examples assume `stury` is on `PATH`. Otherwise build `build/stury` with `ma
 stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unbuffered] [-b]
       [-n] [-R] [-s] [-e] [-f FILE] [-L DIR] [--seq] [--stream|--stream-errors]
       [--jsonpath|--path] [--from FORMAT] [--to FORMAT] [--dups POLICY] [--where]
-      [--with NAME=[FORMAT:]PATH]... [--each] [--no-filename]
+      [--with NAME=[FORMAT:]PATH]... [--follow] [--each] [--no-filename]
+      [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
       [--skip-bad] [--quarantine FILE] [--explain] [--plan-out FILE] [--plan-file FILE]
       [--threads N] [--max-depth N] [--max-memory N] [--max-steps N] [--max-nodes N]
       [FORMAT OPTIONS] [--arg NAME VALUE] [--argjson NAME JSON] [--rawfile NAME FILE]
@@ -25,14 +26,20 @@ stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unb
 stury check [--from FORMAT|--seq] [--xml-arrays auto|always|schema] [--dups POLICY]
             [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
              [--max-errors N] [--report lines|basic|problem] [--redact /PTR]...]
+            [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
             [--skip-bad] [--quarantine FILE] [--threads N] [BUDGET OPTIONS] [FILE...]
+stury check --filter EXPR [--jsonpath] --schema FILE [-f] [-n] [-s] [-R] [-L DIR]
+            [--from FORMAT] [--no-header] [--infer] [--schema-ref DIR] [--schema-draft D]
+            [--format-assert] [--max-errors N] [--report lines|problem]
 
 stury fmt [--from FORMAT] [--to FORMAT] [--xml-arrays auto|always|schema] [--dups POLICY]
           [--schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] [--max-errors N]]
-          [-i|--in-place|--check] [-c|--indent N|--tab] [-S] [-a] [--facts] [--threads N] [FILE...]
+          [-i|--in-place|--check] [-c|--indent N|--tab] [-S] [-a] [--facts]
+          [-g|--glob GLOB]... [--files-from FILE] [--no-ignore] [--threads N] [FILE...]
 
 stury edit [--from FORMAT|--seq|-R] [-s] [--reflow] [-i|--in-place|--check|--diff]
            [-c|--indent N|--tab] [-S] [-a] [-e] [-f FILE] [-L DIR] [--arg...]
+           [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
            [--threads N] [BUDGET OPTIONS] FILTER [FILE...]
 
 stury diff [--from FORMAT] [--patch] [--set|--position] [--key [PATH=]MEMBER]...
@@ -45,7 +52,9 @@ stury diff --old-schema FILE --new-schema FILE [--compat backward|forward|full]
 stury diff --old-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert] DATA
 stury diff DATA --new-schema FILE [--schema-ref DIR] [--schema-draft D] [--format-assert]
 
-stury schema infer [--from FORMAT] [--to FORMAT] [--infer] [--ranges] [--threads N] [LAYOUT] [FILE...]
+stury schema infer [--from FORMAT] [--to FORMAT] [--infer] [--ranges]
+                   [-g|--glob GLOB]... [--files-from FILE] [--no-ignore]
+                   [--threads N] [LAYOUT] [FILE...]
 stury schema sample [--from FORMAT] [--to FORMAT] [--count N] [--seed N] [--invalid] [--comments]
                     [--format-assert] [--schema-ref DIR] [--schema-draft D] [LAYOUT] SCHEMA
 stury schema odin|gen [--from FORMAT] [--package NAME] [--format-assert]
@@ -190,8 +199,12 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 | `--jsonpath`, `--path` | Evaluate an RFC 9535 JSONPath query instead of a jq filter (default query `$`). Supports `length`, `count`, `match`, `search`, `value`, I-Regexp patterns, and normalized paths under `--where`. Cannot combine with `--with`. |
 | `--with NAME=[FORMAT:]PATH` | Load an auxiliary data file into jq variable `$NAME` and bring the relational join library into scope ([Multi-source joins](#multi-source-joins)). Repeatable for multiple sources. |
 | `--where` | Prefix each output value with its source provenance (`file:line:col: ` for text formats, `file:byte N: ` for binary formats; under `--jsonpath`, also includes the RFC 9535 normalized path `$[...]`). |
-| `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). |
+| `--follow` | Live-tail a single growing record-framed file (`ndjson`, `json`, `--seq`, `csv`, `tsv`, `plain`, `-R`, `yaml`, `cbor`, `msgpack`), holding incomplete trailing records until completed, handling truncation and log rotation, and flushing output before waiting. Implies `--unbuffered` and `--skip-bad`. |
+| `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). With `-e`, exits non-zero if any file fails. |
 | `--no-filename` | Suppress the `FILE:` prefix of `--each` (required when combining `--each` with binary `--to`). |
+| `-g GLOB`, `--glob GLOB` | Repeatable gitignore-syntax glob filter when walking directories (`*`, `?`, `[...]`, `**`, leading `!` to exclude, trailing `/` for directories only, leading/internal `/` anchored to the walk root). Positive globs override extension filtering; excluding globs skip matching files or whole directories. |
+| `--files-from FILE` | Read input paths (newline- or NUL-separated; empty lines skipped) from `FILE`, or `-` for standard input, appended after positional `FILE` arguments. |
+| `--no-ignore` | Do not honour `.gitignore`, `.git/info/exclude`, or global git excludes when walking directories inside a git work tree. |
 | `--explain` | Print the resolved format, framing, demand analysis, chosen execution route, active optimization hint, and routing reasons to stderr, then run normally. |
 | `--plan-out FILE` | Write the chosen execution plan pin (`route`, `framing`, `parallel`, `hint`, `demand_kind`, `format`) as compact JSON to `FILE` (atomically, or `/dev/stdout` / `/dev/stderr`). |
 | `--plan-file FILE` | Verify that the chosen execution plan matches the JSON pin in `FILE`; on mismatch, print the diff to stderr and exit `1` without running. |
@@ -243,6 +256,7 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
     - `basic`: strict JSON Schema 2020-12 Basic output JSON (`{"valid":...,"errors":[...]}`) on stdout (one JSON line per document/record). Omits `"file"` on single-file or stdin input; includes `"file"` when checking multiple files or under `--each`.
     - `problem`: RFC 9457 Problem Details JSON (`type`, `title`, `status: 422`, `detail`, `instance` when filename is known, `file`, `errors[]`) on stdout, respecting `--redact /PTR`.
   - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema itself fails to load or compile.
+- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema or SQL DDL schema without reading any input files, reporting invalid property/index accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain`, `--no-header`, `--infer`, `--max-errors`, and `--report lines|problem`).
 
 ### `fmt`
 
@@ -251,8 +265,8 @@ Reformats each input in canonical layout or transcodes to `--to FORMAT`.
 - Without `--to`, writes back in each input's own format.
 - TOML table keys are not indented by default; pass `--indent N` or `--tab` to indent keys under `[table]` headers.
 - YAML output preserves original plain keys during `fmt` and surgical `edit`, and quotes YAML 1.1 ambiguous words (such as `'y'`, `'yes'`, `'on'`) on synthesized or full-reflowed nodes for YAML 1.1 reader safety.
-- `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format).
-- `--check` writes nothing to stdout, reports each file that would change on stderr, and exits `1` if any file is not formatted.
+- `-i` / `--in-place` rewrites each regular file atomically via a temporary file and rename (refuses symlinks, special files, stdin `-`, or a `--to` format differing from the file's format). When multiple files are processed, prints `stury: N of M files changed` to stderr.
+- `--check` writes nothing to stdout, reports each file that would change on stderr (plus `stury: N of M files would change` for multiple files), and exits `1` if any file is not formatted.
 - `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.
 - `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON).
 - Single-document target formats (`toml`, `xml`, `html`) refuse multiple documents on stdout (use `--in-place` to format multiple files independently).
@@ -265,7 +279,7 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 - Single-document formats require the filter to emit exactly 1 output (exit `5` otherwise).
 - Record-framed formats (NDJSON, `--seq`, CSV/TSV, `-R` raw lines, multi-doc YAML, CBOR/MessagePack streams) edit record by record: `empty` drops a record, multiple outputs insert records, and `-s` runs the filter once on the array of all records (requiring an array output).
 - `--reflow` allows reformatting a container when an edit conflicts with the original layout (without `--reflow`, layout conflicts are refused with a hint to pass `--reflow`).
-- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural changes without modifying files.
+- `-i` / `--in-place` rewrites regular files atomically; `--check` exits `1` if any file would change; `--diff` previews structural changes without modifying files. Both `--in-place` and `--check` print a `stury: N of M files ...` summary to stderr when processing multiple files.
 - `--to` cannot be combined with `edit` (each file is written in its own format).
 
 ### `diff`

@@ -159,7 +159,7 @@ open_json_streamer :: proc(js: ^Json_Streamer, o: ^Options, p, disp: string, fr:
 	return true, false
 }
 
-@(private = "file")
+@(private)
 make_sanitized_text_val :: proc(h: ^query.Heap, raw: []u8, alloc: runtime.Allocator) -> (query.Value, query.Status) {
 	safe_s, safe_own := sanitize_utf8_text(raw, alloc)
 	v, st := query.text_value(h, safe_s)
@@ -167,7 +167,7 @@ make_sanitized_text_val :: proc(h: ^query.Heap, raw: []u8, alloc: runtime.Alloca
 	return v, st
 }
 
-@(private = "file")
+@(private)
 adjust_dsv_hdr_err :: proc "contextless" (err: tape.Error, hdr_len: u64) -> (adj: tape.Error, in_row: bool) {
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
 		if f.at < hdr_len { return err, false }
@@ -182,7 +182,7 @@ adjust_dsv_hdr_err :: proc "contextless" (err: tape.Error, hdr_len: u64) -> (adj
 	return err, true
 }
 
-@(private = "file")
+@(private)
 take_first_row :: proc(h: ^query.Heap, arr: query.Value) -> (elem: query.Value, ok: bool) {
 	defer query.release(h, arr)
 	c, cs := query.cursor_open(h, arr)
@@ -203,6 +203,10 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 	for hc.file_idx < len(hc.paths) {
 		p := hc.paths[hc.file_idx]
 		hc.file_idx += 1
+		if walk_report_unlisted(hc.o, p, hc.stderr_w) {
+			hc.has_open_err = true
+			continue
+		}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(hc.o, p)
 		e, _ := engine.entry_of_spec(sp)
@@ -304,6 +308,10 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			sb := strings.builder_make(hc.alloc)
 			defer strings.builder_destroy(&sb)
 			for p in hc.paths {
+				if walk_report_unlisted(hc.o, p, hc.stderr_w) {
+					hc.has_open_err = true
+					continue
+				}
 				disp := "<stdin>" if p == "-" else p
 				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory)
 				if !rok {
@@ -1059,7 +1067,7 @@ run_jq_each_files :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
-	show_labels := !o.no_filename && len(paths) > 1
+	show_labels := !o.no_filename && (len(paths) > 1 || o.walked)
 	has_open_err, worst := false, EXIT_OK
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 
@@ -1076,8 +1084,11 @@ run_jq_each_files :: proc(
 		sync.mutex_lock(&sh.merge_lock)
 		if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
 		if sh.merge.halt_msg != "" { delete(sh.merge.halt_msg, sh.locked_alloc) }
+		for d in sh.merge.deferred_errs { delete(d.msg, sh.locked_alloc) }
+		delete(sh.merge.deferred_errs)
 		sh.merge = {}
 		sync.mutex_unlock(&sh.merge_lock)
+		worker.has_ok_rec = false
 
 		fcode := EXIT_OK
 		file_open_err := false
@@ -1109,6 +1120,11 @@ run_jq_each_files :: proc(
 			}
 			if fcode == EXIT_USAGE { has_open_err = true }
 		} else {
+			if walk_report_unlisted(o, p, stderr_w) {
+				has_open_err = true
+				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+				continue
+			}
 			disp := "<stdin>" if p == "-" else p
 			sp, fr := detect_file_spec(o, p)
 			fe, _ := engine.entry_of_spec(sp)
@@ -1309,6 +1325,10 @@ run_jq_special :: proc(
 			last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 			last_nl := i64(0)
 			for p in paths {
+				if walk_report_unlisted(o, p, stderr_w) {
+					has_open_err = true
+					continue
+				}
 				v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory)
 				if !rok {
 					if v.data_err { return EXIT_RUNTIME }
@@ -1400,6 +1420,10 @@ run_jq_special :: proc(
 	}
 
 	for p in paths {
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
 		e, _ := engine.entry_of_spec(sp)

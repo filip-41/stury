@@ -561,6 +561,7 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if !o.in_place { return true }
 	for p in o.files {
+		if walk_is_unlisted(o, p) { continue }
 		info, lerr := os.lstat(p, alloc)
 		if lerr != nil {
 			fmt.wprintf(stderr_w, "stury: error: Could not stat %s: %s\n", p, os.error_string(lerr))
