@@ -18,7 +18,7 @@ import "stury:testkit"
 // the message of a program that does not compile, `i` an input this reader refuses, `h` a halt, `l` the bytes the run
 // did not give back. Without the variable it runs nothing.
 
-ORACLE_STEPS :: 5_000_000
+ORACLE_STEPS :: 20_000_000 // above Oniguruma's 10M retry cap so catchable retry-limit cases do not trip the harness budget first
 ORACLE_MEMORY :: 3 << 30 // a case that wants more ends with an out of memory error
 
 @(test)
