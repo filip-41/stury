@@ -17,20 +17,21 @@ DIS_RELOC = re.compile(r"^\s+[0-9a-f]+:\s+(R_X86_64_\S+)\s+(.+)$")
 ADDEND = re.compile(r"([+-])0x([0-9a-f]+)$")
 
 TIER_ROOTS = (
-    re.compile(r"kernel::scan_v3:"),
+    re.compile(r"kernel::(?:\[[^\]]+\]::)?scan_v3:"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::lookup_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::set_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::index_bytes_v3"),
     re.compile(r"kernel::\[tier_amd64\.odin\]::clmul_prefix_xor"),
-    re.compile(r"dsv::(pass_default|pass_with|read_chunk|line_end)_v3:"),
+    re.compile(r"dsv::(?:\[[^\]]+\]::)?(pass_default|pass_with|read_chunk|line_end)_v3:"),
     re.compile(r"json::(?:\[[^\]]+\]::)?\w+_v3(?::|$)"),
-    re.compile(r"xml::span_v3:"),
+    re.compile(r"xml::(?:\[[^\]]+\]::)?span_v3:"),
     re.compile(r"html::(?:\[[^\]]+\]::)?stop_at_v3(?::|$)"),
-    re.compile(r"yaml::(classify_block|breaks_and_colons)_v3:"),
+    re.compile(r"yaml::(?:\[[^\]]+\]::)?(classify_block|breaks_and_colons)_v3:"),
     re.compile(r"engine::(?:\[[^\]]+\]::)?(spine_quote_run|spine_scan_commas|spine_jsonc_scan|spine_jsonc_commas|dsv_scan_csv_seam)_v3(?::|$)"),
     # Odin stdlib `core:hash` CPUID-gated PCLMUL/AVX2 CRC-32 kernels (pulled in via `lib/query/digest.odin`).
     re.compile(r"hash::\[crc32_amd64\.odin\]::crc32_(?:hw_(?:128|256)|fold_128|reduce_128)"),
 )
+FILE_SCOPE = re.compile(r"::\[[^\]]+\]::")
 BEYOND_V2 = re.compile(
     r"v\w+|(andn|bextr|blsi|blsmsk|blsr|bzhi|lzcnt|movbe|mulx|pdep|pext|rorx|sarx|shlx|shrx)[wlq]?|pclmul\w*"
 )
@@ -253,18 +254,21 @@ def analyze(
         where = defined_in.get(n, label)
         errors.append(f"{where}: {_fmt_node(n)} holds {', '.join(sorted(beyond[n]))}")
 
+    def _matches(pat: str, sym: str) -> bool:
+        return pat in sym or pat in FILE_SCOPE.sub("::", sym)
+
     reaching = {n for n in roots if any(r in beyond for r in _reach(n, callees, tier))}
     if inlined:
-        skipped = {n for n in roots if any(pat in n[1] for pat in skips)}
+        skipped = {n for n in roots if any(_matches(pat, n[1]) for pat in skips)}
         for pat in skips:
-            if not any(pat in n[1] for n in roots):
+            if not any(_matches(pat, n[1]) for n in roots):
                 errors.append(f"{label}: --inlined-skip {pat!r} matched no tier root")
         for n in sorted(roots - reaching - skipped):
             where = defined_in.get(n, label)
             errors.append(f"{where}: tier procedure {_fmt_node(n)} reaches no instruction past x86-64-v2")
     elif not reaching:
         errors.append(f"{label}: no tier procedure reaches an instruction past x86-64-v2")
-    if not any(required in n[1] for n in roots):
+    if not any(_matches(required, n[1]) for n in roots):
         errors.append(f"{label}: no {required} procedure in the disassembly")
     return (1 if errors else 0), errors
 

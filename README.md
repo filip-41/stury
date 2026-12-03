@@ -29,7 +29,7 @@ Archives (`darwin`/`linux` `amd64`/`arm64`, `windows-amd64`) are on [GitHub Rele
 <summary><b>Build from source, Odin library, or C ABI</b></summary>
 
 #### From source
-Requires [Odin](https://odin-lang.org/docs/install/) built with LLVM 22 at the pinned commit `31ce7c0a5` (`31ce7c0a5e2ca6662405bbdabdfff2251afeda98`, matching `.github/actions/setup-odin/action.yml`; newer Odin `master` commits removed `Type_Info_Struct.usings` and added `Lzip`):
+Requires [Odin](https://odin-lang.org/docs/install/) `dev-2026-12` built with LLVM 22 (matching `.github/actions/setup-odin/action.yml`):
 
 ```sh
 make build-cli                      # writes build/stury (-o:speed)

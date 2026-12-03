@@ -74,7 +74,7 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 	defer virtual.arena_destroy(&arena_no_scratch)
 	doc_plain, err_plain := toml.build(src, opts = {scratch = virtual.arena_allocator(&arena_no_scratch)}, allocator = virtual.arena_allocator(&arena_no_scratch))
 	expect_nil(t, err_plain)
-	peak_plain := arena_no_scratch.total_used
+	peak_plain := virtual.arena_total_used(&arena_no_scratch)
 
 	arena_with_scratch: virtual.Arena
 	testing.expect_value(t, virtual.arena_init_growing(&arena_with_scratch), nil)
@@ -86,7 +86,7 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 
 	doc_scratch, err_scratch := toml.build(src, opts = {scratch = scratch_alloc}, allocator = virtual.arena_allocator(&arena_with_scratch))
 	expect_nil(t, err_scratch)
-	peak_scratch := arena_with_scratch.total_used
+	peak_scratch := virtual.arena_total_used(&arena_with_scratch)
 	testing.expect_value(t, len(doc_scratch.nodes), len(doc_plain.nodes))
 	testing.expectf(t, peak_scratch * 2 < peak_plain, "expected arena peak with scratch (%d) < half of plain (%d)", peak_scratch, peak_plain)
 	testing.expect(t, scratch_track.peak_memory_allocated > 0)
@@ -112,7 +112,8 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 		expect_nil(t, toml.unmarshal(src, &out_sc, read = {borrow_strings = borrow}, opts = {scratch = mem.tracking_allocator(&st)}, allocator = virtual.arena_allocator(&a_sc)))
 		testing.expect_value(t, len(out_sc.rows), len(out_plain.rows))
 		testing.expect_value(t, out_sc.rows[399].value, i64(399 * 17))
-		testing.expectf(t, a_sc.total_used < a_plain.total_used, "typed borrow=%v: scratch arena %d should be < plain %d", borrow, a_sc.total_used, a_plain.total_used)
+		sc_used, plain_used := virtual.arena_total_used(&a_sc), virtual.arena_total_used(&a_plain)
+		testing.expectf(t, sc_used < plain_used, "typed borrow=%v: scratch arena %d should be < plain %d", borrow, sc_used, plain_used)
 		testing.expect(t, st.peak_memory_allocated > 0)
 		testing.expect_value(t, len(st.allocation_map), 0)
 		testing.expect_value(t, len(st.bad_free_array), 0)

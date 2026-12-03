@@ -120,10 +120,6 @@ records_scan_fast :: #force_no_inline proc(
 
 	// For flat-name demand, match each root `Name` edge against header keys once per batch and sort matched columns
 	// into document order. Any duplicate matched header key falls back to `build.records_scan` for exact dup semantics.
-	Col_Edge :: struct {
-		col:  int,
-		edge: int,
-	}
 	kept_buf: [FAST_STACK_COLS]Col_Edge = ---
 	edge_slot: [FAST_STACK_COLS]int = ---
 	kept_n := 0
@@ -233,6 +229,33 @@ records_scan_fast :: #force_no_inline proc(
 		}
 	}
 
+	return records_scan_fast_loop(r, out[:limit], docs[:limit], cells, kept_buf[:kept_n], whole, shared_partial, block, owner, S)
+}
+
+@(private = "file")
+Col_Edge :: struct {
+	col:  int,
+	edge: int,
+}
+
+// Hot batch loop kept out of `records_scan_fast` so cold setup doesn't spill loop state on the stack.
+@(private = "file")
+records_scan_fast_loop :: #force_no_inline proc(
+	r: ^Records,
+	out: []tape.Record,
+	docs: []tape.Document,
+	cells: []Cell,
+	kept: []Col_Edge,
+	whole: bool,
+	shared_partial: ^tape.Partial,
+	block: runtime.Allocator,
+	owner: runtime.Allocator,
+	$S: Spec,
+) -> (n: int, fallback: bool) #no_bounds_check {
+	limit := len(out)
+	width := r.width
+	held := r.held
+	kept_n := len(kept)
 	n_kept := width if whole else kept_n
 	n_nodes := 1 + 2 * n_kept
 	root_spelling := u16(width) if n_kept == width else (tape.CONTAINER_PARTIAL | u16(width))
@@ -278,7 +301,7 @@ records_scan_fast :: #force_no_inline proc(
 			}
 		} else {
 			for j in 0 ..< kept_n {
-				col := kept_buf[j].col
+				col := kept[j].col
 				nodes[1 + 2 * j] = held[col]
 				nodes[2 + 2 * j] = cell_node(S, base, cells[col], infer)
 			}

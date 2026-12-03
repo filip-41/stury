@@ -28,6 +28,7 @@ Compression_Kind :: enum u8 {
 	Lz4,
 	Brotli,
 	Lzma,
+	Lzip,
 }
 
 @(private = "file")
@@ -40,7 +41,7 @@ Comp_Suffix :: struct {
 COMP_SUFFIXES := [?]Comp_Suffix {
 	{"gz", .Gzip}, {"gzip", .Gzip}, {"zst", .Zstd}, {"zstd", .Zstd},
 	{"zlib", .Zlib}, {"bz2", .Bzip2}, {"xz", .Xz}, {"lz4", .Lz4},
-	{"br", .Brotli}, {"lzma", .Lzma},
+	{"br", .Brotli}, {"lzma", .Lzma}, {"lz", .Lzip},
 }
 
 // Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing.
@@ -55,6 +56,7 @@ detect_compression :: proc "contextless" (data: []u8) -> Compression_Kind {
 	case .LZ4_Frame:  return .Lz4
 	case .XZ:         return .Xz
 	case .LZMA_Alone: return .Lzma
+	case .Lzip:       return .Lzip
 	case .Unknown:
 	}
 	return .None

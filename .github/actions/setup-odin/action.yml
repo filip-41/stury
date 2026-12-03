@@ -1,8 +1,9 @@
 name: Set up Odin
-description: Odin at a pinned commit, built against a pinned LLVM (Windows links the LLVM Odin bundles)
+description: Odin at a pinned release, built against a pinned LLVM on Linux/macOS (Windows downloads the release archive)
 inputs:
-  commit:
-    default: 31ce7c0a5e2ca6662405bbdabdfff2251afeda98
+  version:
+    description: Odin release tag
+    default: dev-2026-12
   llvm:
     default: "22"
   need-llvm-tools:
@@ -14,7 +15,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Odin cache key
+    - name: Odin source and cache key
       id: source
       shell: bash
       run: |
@@ -25,13 +26,23 @@ runs:
           Windows-X64) os=windows-amd64 ;;
           *) echo "no Odin build for ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
         esac
+        # The commit each release tag names, and the SHA-256 of its Windows asset from the release's published
+        # digests. Linux and macOS build from source against the pinned LLVM, since official release tarballs ship
+        # an older LLVM; Windows bundles LLVM 22 in its release archive.
+        case "${{ inputs.version }}" in
+          dev-2026-12) commit=709b1cf510c95f4890976aae2f57e06e2efde230 windows=d2eb99e47200927217e45a7be8de807178bf635111ff43041795290fa2ddaea8 ;;
+          *) echo "no pinned commit for ${{ inputs.version }}: add it to .github/actions/setup-odin/action.yml"; exit 1 ;;
+        esac
         # The OS release is in the key: an Odin built on a newer Ubuntu needs a newer glibc than an older one has.
         case "${{ runner.os }}" in
           Linux) release=$(. /etc/os-release && echo "$ID$VERSION_ID") ;;
           macOS) release=macos$(sw_vers -productVersion | cut -d. -f1) ;;
           *) release=any ;;
         esac
-        echo "key=odin-$os-$release-${{ inputs.commit }}-llvm${{ inputs.llvm }}-slim" >> "$GITHUB_OUTPUT"
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+        echo "windows_sha256=$windows" >> "$GITHUB_OUTPUT"
+        echo "asset=odin-$os-${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+        echo "key=odin-$os-$release-${{ inputs.version }}-llvm${{ inputs.llvm }}-slim" >> "$GITHUB_OUTPUT"
 
     # Restore and save are separate so a fresh build is saved even when a later step of the job fails. A cache saved on
     # the default branch is readable by every pull request; one saved by a pull request only by that one.
@@ -85,21 +96,33 @@ runs:
         echo "$(brew --prefix "llvm@${{ inputs.llvm }}")/bin" >> "$GITHUB_PATH"
 
     - name: Build Odin
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: runner.os != 'Windows' && steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         git init -q ~/odin
         cd ~/odin
-        git fetch -q --depth 1 https://github.com/odin-lang/Odin.git "${{ inputs.commit }}"
+        git fetch -q --depth 1 https://github.com/odin-lang/Odin.git "${{ steps.source.outputs.commit }}"
         git checkout -q FETCH_HEAD
         case "${{ runner.os }}" in
           macOS) LLVM_CONFIG="$(brew --prefix "llvm@${{ inputs.llvm }}")/bin/llvm-config" ./build_odin.sh release ;;
           Linux) LLVM_CONFIG="/usr/lib/llvm-${{ inputs.llvm }}/bin/llvm-config" ./build_odin.sh release ;;
-          # build.bat finds MSVC through vswhere and links bin/llvm/windows.
-          Windows) cmd //c "build.bat release" ;;
         esac
         # Strip git history, compiler C++ sources, and build intermediates before caching ~/odin.
         rm -rf .git src tests examples proposals *.o *.obj *.pdb
+
+    - name: Download Odin (Windows)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ~/odin
+        archive="$RUNNER_TEMP/odin.zip"
+        curl -fsSL -o "$archive" \
+          "https://github.com/odin-lang/Odin/releases/download/${{ inputs.version }}/${{ steps.source.outputs.asset }}.zip"
+        got=$(openssl dgst -sha256 "$archive" | awk '{ print $NF }')
+        [ "$got" = "${{ steps.source.outputs.windows_sha256 }}" ] ||
+          { echo "sha256 of ${{ steps.source.outputs.asset }} is $got, expected ${{ steps.source.outputs.windows_sha256 }}"; exit 1; }
+        unzip -q "$archive" -d ~/odin
+        find ~/odin -maxdepth 2 -type d -name examples -exec rm -rf {} +
 
     - name: Save Odin cache
       if: steps.cache.outputs.cache-hit != 'true'

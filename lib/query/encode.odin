@@ -18,6 +18,15 @@ Base :: enum u8 {
 @(require_results)
 encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, status: Status) {
 	data := transmute([]u8)s
+	if base == .Base64 && pad {
+		n, ok := spell.base64_room(len(data))
+		if !ok {
+			return NULL, fail_memory(h)
+		}
+		v, bytes := make_text(h, n) or_return
+		_ = spell.base64_encode(bytes[:n], data)
+		return v, .Ok
+	}
 	options64 := base64.Encode_Options{} if pad else {.No_Padding}
 	options32 := base32.Encode_Options{} if pad else {.No_Padding}
 	n := base32.encoded_len(data, options32) if base == .Base32 else base64.encoded_len(data, options64)

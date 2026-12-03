@@ -167,10 +167,8 @@ collect_merge_info :: proc(cx: ^Cx) -> Edit_Error {
 	return nil
 }
 
-@(private)
-build_geometry :: proc(cx: ^Cx) -> Edit_Error {
-	doc, nodes := cx.doc, cx.doc.nodes
-	n := len(nodes)
+@(private = "file")
+build_geometry_alloc :: #force_no_inline proc(cx: ^Cx, n: int) -> Edit_Error {
 	cx.parent = make([]u32, n, cx.a) or_return
 	cx.last = make([]u32, n, cx.a) or_return
 	cx.lo = make([]u64, n, cx.a) or_return
@@ -181,6 +179,14 @@ build_geometry :: proc(cx: ^Cx) -> Edit_Error {
 	cx.merge_of = make([]i32, n, cx.a) or_return
 	slice.fill(cx.anchor_of, NIL)
 	slice.fill(cx.merge_of, i32(-1))
+	return nil
+}
+
+@(private)
+build_geometry :: proc(cx: ^Cx) -> Edit_Error {
+	doc, nodes := cx.doc, cx.doc.nodes
+	n := len(nodes)
+	build_geometry_alloc(cx, n) or_return
 
 	has_merges := len(cx.merge_maps) > 0
 	merge_by_lo: map[u64]i32

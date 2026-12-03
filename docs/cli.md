@@ -119,7 +119,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 
 #### Supported formats
 
-Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.zlib` for path matching — `.gz` gzip inputs are transparently decompressed, while other compression formats are rejected). Unknown extensions and stdin default to `json`.
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.lz`, `.zlib` for path matching — `.gz` gzip inputs are transparently decompressed, while other compression formats are rejected). Unknown extensions and stdin default to `json`.
 
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |

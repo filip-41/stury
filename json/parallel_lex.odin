@@ -168,9 +168,9 @@ lex_fast_brackets :: #force_inline proc "contextless" (f: ^Lex_Fast, opens, clos
 lex_fill_opens :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
 	when ODIN_ARCH == .amd64 {
 		when T == .V3 {
-			lex_fill_opens_v3(src, from, to, in_carry, odd, p)
+			lex_fill_opens_v3(src, from, to, in_carry, odd, p, .V3)
 		} else {
-			lex_fill_opens_v2(src, from, to, in_carry, odd, p)
+			lex_fill_opens_v2(src, from, to, in_carry, odd, p, .V2)
 		}
 	} else {
 		lex_fill_opens_base(src, from, to, in_carry, odd, p)
@@ -179,12 +179,12 @@ lex_fill_opens :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, 
 
 when ODIN_ARCH == .amd64 {
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V2])
-	lex_fill_opens_v2 :: #force_no_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
-		lex_fill_opens_impl(.V2, src, from, to, in_carry, odd, p)
+	lex_fill_opens_v2 :: #force_no_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile, $T: kernel.Tier) {
+		lex_fill_opens_impl(T, src, from, to, in_carry, odd, p)
 	}
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
-	lex_fill_opens_v3 :: #force_no_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
-		lex_fill_opens_impl(.V3, src, from, to, in_carry, odd, p)
+	lex_fill_opens_v3 :: #force_no_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile, $T: kernel.Tier) {
+		lex_fill_opens_impl(T, src, from, to, in_carry, odd, p)
 	}
 } else {
 	@(private = "file", enable_target_feature = STATE_FEATURES)
@@ -226,10 +226,10 @@ lex_fill_opens_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: [
 lex_fill_opens_run :: #force_inline proc "contextless" (src: []u8, from, to: int, in_carry, odd: u64, p: ^Lex_Profile) {
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
-			lex_fill_opens_v3(src, from, to, in_carry, odd, p)
+			lex_fill_opens_v3(src, from, to, in_carry, odd, p, .V3)
 			return
 		}
-		lex_fill_opens_v2(src, from, to, in_carry, odd, p)
+		lex_fill_opens_v2(src, from, to, in_carry, odd, p, .V2)
 	} else {
 		lex_fill_opens_base(src, from, to, in_carry, odd, p)
 	}

@@ -106,14 +106,14 @@ endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION="\"$(STURY_VERSION)\"" -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 	@strip -x build/stury
 endif
 
 build-cli-minimal:
 	@mkdir -p build
-	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION="\"$(STURY_VERSION)\"" -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build cli -collection:stury=. -out:build/stury-minimal -o:minimal $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
 
 test-capi:
 	@python3 tools/test_capi.py

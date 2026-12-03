@@ -53,7 +53,7 @@ def _build_side(args: argparse.Namespace, odin: str, side: Side, index: int, tar
 
 
 def _run_one(
-    args: argparse.Namespace, odin: str, probe_name: str, target: str, specs: list[str], out_dir: Path,
+    args: argparse.Namespace, odin_a: str, odin_b: str, probe_name: str, target: str, specs: list[str], out_dir: Path,
 ) -> RunResult:
     probe_path, is_file = resolve_probe(probe_name)
     probe_slug = probe_path.stem if is_file else probe_path.name
@@ -81,9 +81,11 @@ def _run_one(
         run.notes.append("another program is a side: ratios only, no verdicts")
     if not ranged and len(sides) == 2 and sides[0].probe_digest != sides[1].probe_digest and not run.peer:
         run.notes.append(f"probe sources differ: A builds {sides[0].probe_path}, B builds {sides[1].probe_path}")
+    if odin_a != odin_b and not run.peer:
+        run.notes.append(f"compilers differ: A uses `{odin_a}`, B uses `{odin_b}`")
 
     # A range, and the probes --affected picks, skip a side that compiles the same inputs as the one before it.
-    if ranged or args.affected:
+    if (ranged or args.affected) and odin_a == odin_b:
         kept = [sides[0]]
         for s in sides[1:]:
             if same_inputs(kept[-1], s):
@@ -95,7 +97,10 @@ def _run_one(
         run.notes.append("not run: no side changes what the probe imports")
         return run
 
-    builds = pool_map(lambda iv: _build_side(args, odin, iv[1], iv[0], target, out_dir), list(enumerate(sides)))
+    builds = pool_map(
+        lambda iv: _build_side(args, odin_a if iv[0] == 0 else odin_b, iv[1], iv[0], target, out_dir),
+        list(enumerate(sides)),
+    )
 
     if ranged or args.affected:
         prints = pool_map(lambda b: code_fingerprint(b.binary, probe_pkg=probe_pkg) if b.tree else None, builds)
@@ -179,7 +184,10 @@ def run_ab(args: argparse.Namespace) -> int:
         if val < 1:
             raise SystemExit(f"{flag} must be >= 1 (got {val})")
 
-    odin = find_odin(args.odin)
+    if args.range and (args.odin_a or args.odin_b):
+        raise SystemExit("--odin-a/--odin-b cannot be combined with --range")
+    odin_a = find_odin(args.odin_a or args.odin)
+    odin_b = find_odin(args.odin_b or args.odin)
     for line in prepare_worktree():
         print(f"setup: {line}", file=sys.stderr)
     probes = _probe_names(args)
@@ -198,7 +206,7 @@ def run_ab(args: argparse.Namespace) -> int:
     for probe in probes:
         for target in targets:
             run_dir = out_root if single else out_root / f"{probe}-{target}"
-            run = _run_one(args, odin, probe, target, specs, run_dir)
+            run = _run_one(args, odin_a, odin_b, probe, target, specs, run_dir)
             text = write_run(run)
             if single or not run.overall:
                 print(text)
@@ -262,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="`current` (default: the checkout's probe for every side), `each` (each side's own), "
                            "or `a=PATH,b=PATH`")
     p_ab.add_argument("--odin", help="Path to odin compiler (default: $ODIN or odin on PATH)")
+    p_ab.add_argument("--odin-a", help="Override odin compiler for side A (default: --odin)")
+    p_ab.add_argument("--odin-b", help="Override odin compiler for side B (default: --odin)")
     p_ab.add_argument("--rounds", type=int, default=7, help="Interleaved wall rounds (default: 7)")
     p_ab.add_argument("--min-ms", type=int, default=40, help="Target milliseconds per calibrated case (default: 40)")
     p_ab.add_argument("--only", help="Case names, comma-separated, each exact or a glob (`build_dups_*`)")

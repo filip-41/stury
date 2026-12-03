@@ -1,5 +1,5 @@
 // Single Odin compiler/runtime-ABI adapter for `lib/ops/typed`, `lib/schema/model`, and format marshalers.
-// Centralizes `Type_Info_Struct.usings`, string/int/float RTTI predicates, `time.Time._nsec`, and
+// Centralizes `Type_Info_Struct.field_flags`, string/int/float RTTI predicates, `time.Time._nsec`, and
 // `runtime.__dynamic_map_*` / `Raw_Map` primitives so future Odin toolchain upgrades only touch this file.
 package typed
 
@@ -10,7 +10,7 @@ import "core:time"
 
 // Returns whether field `i` of struct `st` is marked `using`.
 struct_field_is_using :: #force_inline proc "contextless" (st: ^runtime.Type_Info_Struct, i: int) -> bool {
-	return st.usings[i]
+	return .Using in st.field_flags[i]
 }
 
 // Whether `v` is a plain non-SOA, non-raw_union struct.

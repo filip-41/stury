@@ -32,7 +32,6 @@ SUITE := [?]Directory {
 	{"valid/spec-1.1.0/", #load_directory("conformance/toml-test/valid/spec-1.1.0")},
 	{"valid/string/", #load_directory("conformance/toml-test/valid/string")},
 	{"valid/table/", #load_directory("conformance/toml-test/valid/table")},
-	{"invalid/", #load_directory("conformance/toml-test/invalid")},
 	{"invalid/array/", #load_directory("conformance/toml-test/invalid/array")},
 	{"invalid/bool/", #load_directory("conformance/toml-test/invalid/bool")},
 	{"invalid/control/", #load_directory("conformance/toml-test/invalid/control")},

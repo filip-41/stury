@@ -32,19 +32,13 @@ reference_answers :: proc(doc: ^tape.Document, steps: []tape.Step, dups: tape.Du
 	reference_from(doc, tape.ROOT, steps, 0, alls_end, dups, false, out)
 	if deep {
 		// Answers by place in the document, the misses past a container's nodes, once each.
-		place :: proc(doc: ^tape.Document, a: Ref_Answer) -> u64 {
-			if a.outcome != .Missing || doc.nodes[a.node].kind <= .Plain {
-				return 2 * u64(a.node)
-			}
-			return 2 * u64(a.node + tape.Node_Index(doc.nodes[a.node].n)) - 1
-		}
 		got := out[from:]
 		saved_user := context.user_ptr
 		context.user_ptr = doc
 		defer context.user_ptr = saved_user
 		slice.stable_sort_by(got, proc(a, b: Ref_Answer) -> bool {
 			doc := (^tape.Document)(context.user_ptr)
-			return place(doc, a) < place(doc, b)
+			return ref_answer_place(doc, a) < ref_answer_place(doc, b)
 		})
 		n := 0
 		for a in got {
@@ -55,6 +49,14 @@ reference_answers :: proc(doc: ^tape.Document, steps: []tape.Step, dups: tape.Du
 		}
 		resize(out, from + n)
 	}
+}
+
+@(private = "file")
+ref_answer_place :: proc(doc: ^tape.Document, a: Ref_Answer) -> u64 {
+	if a.outcome != .Missing || doc.nodes[a.node].kind <= .Plain {
+		return 2 * u64(a.node)
+	}
+	return 2 * u64(a.node + tape.Node_Index(doc.nodes[a.node].n)) - 1
 }
 
 @(private = "file")

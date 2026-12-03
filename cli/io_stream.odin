@@ -646,6 +646,7 @@ compression_label :: proc "contextless" (k: engine.Compression_Kind) -> string {
 	case .Lz4:    return "lz4"
 	case .Brotli: return "brotli"
 	case .Lzma:   return "lzma"
+	case .Lzip:   return "lzip"
 	}
 	return "unknown"
 }

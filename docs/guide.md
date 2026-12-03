@@ -11,7 +11,7 @@ git clone https://github.com/filip-41/stury vendor/stury
 odin build . -collection:stury=vendor/stury -o:speed
 ```
 
-- **Toolchain:** Odin `master` (LLVM 22).
+- **Toolchain:** Odin `dev-2026-12` (LLVM 22).
 - **Targets:** 64-bit little-endian (`amd64` and `arm64` on macOS, Linux, and Windows) plus freestanding `wasm32` (with `+tail-call`). On `amd64`, AVX2 (+ BMI/PCLMULQDQ) kernels are selected at runtime over an x86-64-v2 floor.
 
 You can import either:

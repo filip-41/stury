@@ -188,6 +188,10 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 	testing.expect_value(t, s6, "archive.toml")
 	testing.expect_value(t, c6, engine.Compression_Kind.Lzma)
 
+	s7, c7 := engine.strip_compression_suffix("archive.yaml.lz")
+	testing.expect_value(t, s7, "archive.yaml")
+	testing.expect_value(t, c7, engine.Compression_Kind.Lzip)
+
 	// Magic-byte compression detection via `core:compress.which` + RFC 8878 Zstd.
 	Comp_Case :: struct {
 		name: string,
@@ -203,6 +207,7 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 	xz_hdr   := []u8{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00}
 	lz4_hdr  := []u8{0x04, 0x22, 0x4d, 0x18, 0x64, 0x40}
 	lzma_hdr := []u8{0x5d, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	lzip_hdr := []u8{'L', 'Z', 'I', 'P', 0x01, 0x0c}
 	bad_zlib := []u8{0x78, 0x00, 0x00, 0x00}
 	bad_bz2  := []u8{'B', 'Z', 'h', '0', 0x00}
 	bad_gzip := []u8{0x1f, 0x8b, 0x09}
@@ -216,6 +221,7 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 		{"xz", xz_hdr, .Xz},
 		{"lz4", lz4_hdr, .Lz4},
 		{"lzma", lzma_hdr, .Lzma},
+		{"lzip", lzip_hdr, .Lzip},
 		{"empty", nil, .None},
 		{"one byte", []u8{0x1f}, .None},
 		{"json text", transmute([]u8)string(`{"a":1}`), .None},

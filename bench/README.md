@@ -59,7 +59,7 @@ Useful `stury-bench ab` flags:
 | `--a REV` / `--b REV` | `HEAD` / `worktree` | Baseline and candidate: git rev, `worktree`, directory path, or `cmd:PROG ARGS` |
 | `--range BASE..HEAD` | — | Measure every distinct commit in a range and attribute moved cases |
 | `--probe-src MODE` | `current` | Probe source per side: `current` (checkout's probe), `each` (each side's own), or `a=PATH,b=PATH` |
-| `--odin PATH` | `$ODIN` or `odin` | Path to the Odin compiler binary |
+| `--odin PATH` | `$ODIN` or `odin` | Path to the Odin compiler binary (`--odin-a` / `--odin-b` override per side) |
 | `--only GLOB[,GLOB]` | all cases | Filter probe cases by exact name or glob |
 | `--rounds N` | `7` | Number of interleaved wall rounds |
 | `--min-ms N` | `40` | Calibration target milliseconds per case |
