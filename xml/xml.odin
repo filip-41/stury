@@ -185,7 +185,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	xo, _ := opts.format.(tape.Xml_Options)
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build_finish, reserve = xo.arrays == .Auto)
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = xo.arrays == .Auto)
 }
 
 // The `finish` of a build: the repeated names as `opts.dups` says, then the elements that declare a namespace.

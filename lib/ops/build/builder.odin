@@ -14,11 +14,12 @@ Builder_Flag :: enum u8 {
 	Keep_Facts,      // a scan keeps the facts of the nodes it keeps, which its inner hooks store
 	Counts_Borrowed, // `counts` uses a caller-provided stack buffer, which `builder_end` does not free
 	Mapped,          // `doc.nodes` is backed by an OS virtual reservation (`tape.nodes_reserve`), committed in place
+	May_Map,         // caller allowed OS virtual reservation (`reserve == true`, no budget); may upgrade on grow past 32 MiB
 }
 
-// Minimum node bound (`most`) at which OS virtual reservation activates on the default allocator (1 MiB of nodes).
+// Minimum node bound (`most`) at which OS virtual reservation activates on the default allocator (256 MiB of nodes).
 @(private)
-OS_RESERVE_MIN_NODES :: 65_536
+OS_RESERVE_MIN_NODES :: 16 << 20
 
 @(private)
 Builder_Flags :: bit_set[Builder_Flag; u8]
@@ -194,7 +195,7 @@ builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 	most_cap := clamp(most, 0, MAX_NODES)
 	b.doc = {src = src, format = format, allocator = b.doc.allocator}
 	b.stack, b.end, b.closed, b.err = frames, 0, tape.NO_NODE, nil
-	b.flags = {.Borrowed} | ({.Lent} if len(lent) > 0 else {})
+	b.flags = {.Borrowed} | ({.Lent} if len(lent) > 0 else {}) | ({.May_Map} if reserve && budget == nil else {})
 	b.facts, b.most, b.full, b.stubs, b.unstored, b.budget = nil, u32(most_cap), 0, 0, 0, budget
 	b.reserved_bytes, b.committed_bytes = 0, 0
 	b.counts = {}
@@ -673,19 +674,46 @@ builder_resize_nodes :: proc(h: ^Builder, s: hook.Regs, want, double: int, fatal
 		}
 		h.doc.nodes = full_buf[:want]
 	} else {
-		old := u64(uintptr(raw_data(h.doc.nodes)))
-		need := have + 1 if fatal else want
-		raw, got, err := alloc_backoff(raw_data(h.doc.nodes), have, want, need, size_of(tape.Node), align_of(tape.Node), h.doc.allocator, double)
-		if err != nil {
-			if fatal {
-				h.err = err
+		upgraded := false
+		when ODIN_OS == .Linux && size_of(uintptr) >= 8 && !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+			LINUX_HEAP_MAX_NODES :: LINUX_HEAP_TRIM_MAX_BYTES / size_of(tape.Node)
+			if want > LINUX_HEAP_MAX_NODES && .May_Map in h.flags && .Lent not_in h.flags && h.budget == nil && hook.is_thread_safe_heap(h.doc.allocator) {
+				if buf, res, rok := tape.nodes_reserve(int(h.most)); rok {
+					comm := 0
+					if tape.nodes_commit(buf, &comm, want) {
+						old := u64(uintptr(raw_data(h.doc.nodes)))
+						written := int((s.a - old) / size_of(tape.Node))
+						if written > 0 {
+							copy(buf[:written], h.doc.nodes[:written])
+						}
+						_ = runtime.mem_free_with_size(raw_data(h.doc.nodes), have * size_of(tape.Node), h.doc.allocator)
+						h.doc.nodes = buf[:want]
+						h.reserved_bytes = res
+						h.committed_bytes = comm
+						h.flags += {.Mapped}
+						s.a = u64(uintptr(raw_data(buf))) + u64(written * size_of(tape.Node))
+						upgraded = true
+					} else {
+						_ = tape.nodes_trim_tail(buf, 0, res, comm)
+					}
+				}
 			}
-			return s, false
 		}
-		want = got
-		base := u64(uintptr(raw_data(raw)))
-		h.doc.nodes = ([^]tape.Node)(raw_data(raw))[:want]
-		s.a = base + (s.a - old)
+		if !upgraded {
+			old := u64(uintptr(raw_data(h.doc.nodes)))
+			need := have + 1 if fatal else want
+			raw, got, err := alloc_backoff(raw_data(h.doc.nodes), have, want, need, size_of(tape.Node), align_of(tape.Node), h.doc.allocator, double)
+			if err != nil {
+				if fatal {
+					h.err = err
+				}
+				return s, false
+			}
+			want = got
+			base := u64(uintptr(raw_data(raw)))
+			h.doc.nodes = ([^]tape.Node)(raw_data(raw))[:want]
+			s.a = base + (s.a - old)
+		}
 	}
 	if cerr := builder_reserve_counts(h, want); cerr != nil {
 		h.err = cerr
@@ -1026,7 +1054,7 @@ builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Chil
 @(private = "file")
 builder_trim :: #force_inline proc(h: ^Builder, room: []$T, count: int) -> []T {
 	unused := len(room) - count
-	keeps_pages := HEAP_KEEPS_PAGES && h.doc.allocator.procedure == runtime.default_allocator_proc
+	keeps_pages := (HEAP_KEEPS_PAGES || (ODIN_OS == .Linux && len(room) * size_of(T) <= LINUX_HEAP_TRIM_MAX_BYTES)) && h.doc.allocator.procedure == runtime.default_allocator_proc
 	if intrinsics.expect(h.budget != nil && unused > 0 || !keeps_pages && unused > count && unused * size_of(T) > ROOM_SLACK, false) {
 		return trim_resize(room, count, h.doc.allocator)
 	}
@@ -1044,6 +1072,12 @@ trim_resize :: #force_no_inline proc(room: []$T, count: int, allocator: runtime.
 // The unused bytes up to which a document keeps its room whole rather than move its nodes to an exact block.
 @(private = "file")
 ROOM_SLACK :: 1024
+
+// Maximum room size (bytes) kept whole on Linux's default allocator (`DEFAULT_MMAP_THRESHOLD_MAX` in glibc is 32 MiB):
+// shrinking an `mmap`-served block via `mremap` prevents glibc from raising its dynamic `M_MMAP_THRESHOLD`, whereas
+// blocks above 32 MiB can never stay in the `brk` heap and genuinely return pages to the OS when trimmed.
+@(private = "file")
+LINUX_HEAP_TRIM_MAX_BYTES :: 32 << 20
 
 // Whether the default heap keeps a freed or shrunk large block's pages resident and gives the block to the next
 // allocation of its size, as macOS's does.
