@@ -1,5 +1,6 @@
 package html
 
+import "base:runtime"
 import "stury:lib/core/tape"
 
 // Internal tokenizer, tree, and decoder access for HTML5 conformance suites
@@ -8,6 +9,7 @@ import "stury:lib/core/tape"
 @(private)
 INTERNALS :: #config(STURY_HTML_INTERNALS, false)
 
+_ :: runtime
 _ :: tape
 
 when ODIN_TEST || INTERNALS {
@@ -116,5 +118,19 @@ when ODIN_TEST || INTERNALS {
 
 	internal_decoded :: proc(t: ^Html_Tree, s: Span) -> string {
 		return decoded(t, s, 0)
+	}
+
+	// Whole-tree reference build (`build_tree` + `stream_emit_eof`) for bit-for-bit streaming parity and peak-memory tests.
+	internal_build_doc_whole :: proc(
+		src: []u8,
+		spec := Spec.Html,
+		fopts := Fragment_Options{},
+		opts := Options{},
+		allocator := context.allocator,
+	) -> (
+		tape.Document,
+		tape.Error,
+	) {
+		return build_doc_with(src, spec, opts, fopts, allocator, true)
 	}
 }

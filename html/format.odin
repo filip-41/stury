@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "stury:lib/base/spell"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Format services for HTML5: token spelling bit layout, decoded text/key readers, and typed `Html_Ext` state.
@@ -75,10 +76,13 @@ attach_ext :: proc(doc: ^tape.Document, he: tape.Html_Ext, allocator: runtime.Al
 }
 
 @(private)
+html_end_less :: proc(a, b: tape.Html_End) -> bool { return a.node < b.node }
+
+@(private)
 seal_state :: proc(doc: ^tape.Document, k: ^Kept, allocator: runtime.Allocator) -> bool {
 	if k.oom { return false }
 	if len(k.ends) == 0 && len(k.texts) == 0 && !k.infer { return true }
-	slice.sort_by(k.ends[:], proc(a, b: tape.Html_End) -> bool { return a.node < b.node })
+	slice.sort_by(k.ends[:], html_end_less)
 	slice.sort_by(k.texts[:], proc(a, b: tape.Html_Text) -> bool { return a.lo < b.lo })
 	n := 0
 	for e, i in k.texts {
@@ -367,53 +371,19 @@ fragment_text_ext :: proc(src: []u8, allocator: runtime.Allocator) -> (^tape.Doc
 
 @(private, cold)
 build_text_ext :: proc(src: []u8, spec: Tree_Spec, allocator: runtime.Allocator) -> (^tape.Doc_Ext, bool) {
-	t, err := build_tree(src, spec, {}, {}, 0, allocator)
-	if err != nil { return nil, false }
-	defer tree_destroy(&t)
 	k: Kept
 	k.texts.allocator, k.pieces.allocator = allocator, allocator
 	defer { delete(k.texts); delete(k.pieces) }
-	for cur := DOCUMENT; cur != 0; {
-		if first := tree_node(&t, cur).first; first != 0 {
-			collect_run(&t, first, &k)
-			cur = first
-			continue
-		}
-		for cur != 0 {
-			if nxt := tree_node(&t, cur).next; nxt != 0 {
-				if tree_node(&t, cur).kind == .Element { collect_run(&t, nxt, &k) }
-				cur = nxt
-				break
-			}
-			cur = tree_node(&t, cur).parent
-		}
-	}
+	th: hook.No_Hooks
+	regs: hook.Regs
+	res, terr := stream_tree_walk(src, spec, {}, {}, 0, &th, &regs, 0, &k, nil, false, false, hook.no_hook, allocator)
+	if terr != nil { return nil, false }
+	_, werr, _ := hook.walk_error(res, &RULES)
+	if werr != nil || k.oom { return nil, false }
 	if len(k.texts) == 0 { return nil, true }
 	doc := tape.Document{allocator = allocator}
 	if !seal_state(&doc, &k, allocator) { return nil, false }
 	return doc.ext, true
-}
-
-@(private, cold)
-collect_run :: proc(t: ^Html_Tree, from: u32, k: ^Kept) {
-	run := make([dynamic]tape.Html_Span, 0, 4, t.ctx.allocator)
-	defer delete(run)
-	lo := u64(0)
-	for node := from; node != 0 && tree_node(t, node).kind != .Element; node = tree_node(t, node).next {
-		tn := tree_node(t, node)
-		if tn.kind != .Text { continue }
-		for p := tn.a;; p = t.pieces[p].next {
-			s := t.pieces[p].span
-			lo = s.lo if len(run) == 0 else min(lo, s.lo)
-			if _, aerr := append(&run, to_html_span(s)); aerr != nil { k.oom = true; return }
-			if p == tn.b { break }
-		}
-	}
-	if len(run) > 1 {
-		_, e1 := append(&k.texts, tape.Html_Text{lo = lo, first = u32(len(k.pieces)), count = u32(len(run))})
-		_, e2 := append(&k.pieces, ..run[:])
-		if e1 != nil || e2 != nil { k.oom = true }
-	}
 }
 
 @(private)

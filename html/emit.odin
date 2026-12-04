@@ -5,9 +5,8 @@ import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
-// Emits an `Html_Tree` into any hook (`Builder`, `Finder`, `Scanner`, `Checker`, etc.) in document preorder,
-// keeping zero native recursion and respecting every hook capability (`.Rooms`, `.Levels`, `.Skips`, `.Keeps`,
-// `.Unspelled`, `Budget.steps`, cooperative stop/cancel).
+// Token-level HTML5 emission primitives shared by streaming and EOF tree emission:
+// `Emitter`, single/multi-piece text emission, key/attribute/namespace token encoding, and whitespace/comment helpers.
 
 #assert(int(Namespace.Html) == int(tape.Known_Namespace.Html))
 #assert(int(Namespace.Svg) == int(tape.Known_Namespace.Svg))
@@ -41,6 +40,7 @@ Emitter :: struct($H: typeid, $LAX: bool) {
 	infer:       bool,
 }
 
+// Emits an already-constructed `Html_Tree` into `h` via the unified EOF emitter path (`pieces.odin` and reference tests).
 @(private)
 emit_tree_walk :: proc(
 	t: ^Html_Tree,
@@ -53,229 +53,7 @@ emit_tree_walk :: proc(
 	$LAX: bool,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> u64 {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	infer := false
-	if xo, is_xml := opts.format.(tape.Xml_Options); is_xml {
-		infer = xo.infer
-	}
-	e := Emitter(H, LAX) {
-		t          = t,
-		h          = h,
-		regs       = regs^,
-		spec       = tree_spec,
-		keep_state = keep_state,
-		steps      = steps,
-		infer      = infer,
-	}
-	e.run.allocator = t.ctx.allocator
-	defer delete(e.run)
-	when .Levels in C {
-		e.held_levels = hook.levels_held(h)
-	}
-	when .Rooms in C {
-		e.rooms = hook.rooms_end(h)
-	}
-	defer regs^ = e.regs
-
-	emit_tree(&e, on)
-
-	if e.wide {
-		return u64(hook.walk_result(e.fault_at, u8(tape.Fault_Kind.Too_Wide)))
-	}
-	if e.no_memory {
-		return u64(hook.walk_result(e.hi, hook.WALK_NO_MEMORY))
-	}
-	if e.stopped {
-		return u64(hook.steps_result(hook.walk_result(e.hi, hook.WALK_STOPPED), e.steps))
-	}
-	return u64(hook.walk_result(u64(len(t.src)), 0))
-}
-
-@(private)
-emit_tree :: proc(
-	e: ^Emitter($H, $LAX),
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) {
-	t := e.t
-	top := DOCUMENT
-	if e.spec == .Fragment {
-		top = tree_node(t, DOCUMENT).first
-	}
-	parent := top
-	child := tree_node(t, top).first
-	prev, opening := false, true
-	for !e.stopped {
-		when !LAX {
-			if e.mute == max(u64) {
-				flush_kept_open(e)
-				return
-			}
-		}
-		next, shut := emit_content(e, on, parent, child, prev, opening, top)
-		if e.stopped {
-			return
-		}
-		if next == 0 {
-			if !shut {
-				lo := u64(len(t.src)) if parent == top else tree_node(t, parent).end
-				tag := CONTAINER_ROOT if parent == top else u64(parent)
-				_ = emit_close(e, on, tag, lo)
-				if e.stopped {
-					return
-				}
-				if e.keep_state != nil && parent != top {
-					if ko := &e.keep_state.open; len(ko) > 0 && ko[len(ko) - 1].tag == tag {
-						entry := pop(ko)
-						if _, err := append(&e.keep_state.ends, tape.Html_End{node = entry.node, end = lo}); err != nil {
-							e.keep_state.oom = true
-							e.no_memory = true
-							e.stopped = true
-							return
-						}
-					}
-				}
-			}
-			if parent == top {
-				return
-			}
-			child, parent = tree_node(t, parent).next, tree_node(t, parent).parent
-			prev, opening = true, false
-			continue
-		}
-		if !emit_element(e, on, next, parent == top, tree_node(t, parent).ns) {
-			child, prev, opening = tree_node(t, next).next, true, false
-			continue
-		}
-		parent, child = next, tree_node(t, next).first
-		prev, opening = false, true
-	}
-}
-
-@(private)
-emit_content :: proc(
-	e: ^Emitter($H, $LAX),
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	parent, from: u32,
-	prev, opening: bool,
-	top: u32,
-) -> (next: u32, shut: bool) {
-	t := e.t
-	if e.mute != 0 {
-		count_skipped_children(e, from)
-		return 0, false
-	}
-	end := from
-	last_text := u32(0)
-	for end != 0 && tree_node(t, end).kind != .Element {
-		if tree_node(t, end).kind == .Text && has_char(t, end) {
-			last_text = end
-		}
-		end = tree_node(t, end).next
-	}
-	if opening && parent != top && end != 0 {
-		if !give_open(e, on, parent, end, top) {
-			return 0, true
-		}
-		if e.mute != 0 {
-			when !LAX {
-				if e.mute == max(u64) {
-					flush_kept_open(e)
-					return 0, true
-				}
-			}
-			count_skipped_children(e, end)
-			return 0, false
-		}
-	}
-	lead := head_end(e, from, end) if opening && parent == top else max(u32)
-	seen := last_text == 0
-	text_seen := false
-	next_line := !prev
-	for k := from; k != end; k = tree_node(t, k).next {
-		if k == lead {
-			if !give_open(e, on, parent, end, top) {
-				return 0, true
-			}
-			if e.mute != 0 {
-				when !LAX {
-					if e.mute == max(u64) {
-						flush_kept_open(e)
-						return 0, true
-					}
-				}
-				count_skipped_children(e, end)
-				return 0, false
-			}
-		}
-		n := tree_node(t, k)
-		switch n.kind {
-		case .Text:
-			if k == last_text {
-				seen = true
-				text_seen = true
-			} else if !text_seen && last_text != 0 && has_char(t, k) {
-				text_seen = true
-			}
-		case .Comment:
-			foot := end == 0 && seen && !opening
-			role := tape.Role.Comment_Foot if foot else .Comment
-			if prev && !text_seen {
-				if !next_line && newline_before(t.src, n.lo) {
-					next_line = true
-				}
-				if !next_line {
-					role = .Comment_Inline
-				}
-			}
-			n_hi := node_hi(n)
-			nm := node_name(n)
-			if give_fact(e, on, .Plain, role, n.lo, n_hi - n.lo, markers(n.lo, n_hi, nm.lo, nm.lo + u64(nm.n))) == .Stop {
-				return 0, true
-			}
-			if has_newline(t.src[n.lo:n_hi]) {
-				next_line = true
-			}
-		case .Instruction:
-			foot := end == 0 && seen && !opening
-			role := tape.Role.Instruction_Foot if foot else .Instruction
-			data := t.pieces[n.a].span
-			n_hi := node_hi(n)
-			nm := node_name(n)
-			body_end := data.lo + u64(data.n) if data.n > 0 else nm.lo + u64(nm.n)
-			if give_fact(e, on, .Plain, role, n.lo, n_hi - n.lo, markers(n.lo, n_hi, nm.lo, body_end)) == .Stop {
-				return 0, true
-			}
-		case .Doctype:
-			if give_fact(e, on, .Plain, .Doctype, n.lo, node_hi(n) - n.lo) == .Stop {
-				return 0, true
-			}
-		case .Document, .Element:
-		}
-	}
-	if lead == end {
-		if !give_open(e, on, parent, end, top) {
-			return 0, true
-		}
-		if e.mute != 0 {
-			when !LAX {
-				if e.mute == max(u64) {
-					flush_kept_open(e)
-					return 0, true
-				}
-			}
-			count_skipped_children(e, end)
-			return 0, false
-		}
-	}
-	if last_text != 0 {
-		if give(e, on, .String, .Key, tree_node(t, last_text).lo, 0, tape.SPELLING_DECODE | tape.SPELLING_TEXT_KEY) == .Stop {
-			return 0, true
-		}
-		if !text_value(e, on, from, end, 0, tree_node(t, parent).end if parent != top else max(u64)) {
-			return 0, true
-		}
-	}
-	return end, false
+	return u64(stream_emit_eof(t, tree_spec, opts, h, regs, steps, keep_state, LAX, on))
 }
 
 @(private)
@@ -325,114 +103,6 @@ give_open :: #force_inline proc(
 		}
 	}
 	return true
-}
-
-@(private)
-emit_element :: proc(
-	e: ^Emitter($H, $LAX),
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	n: u32,
-	at_root: bool,
-	parent_ns: Namespace,
-) -> bool {
-	t := e.t
-	node := tree_node(t, n)
-	key := key_of(t, node)
-	key_action := give(e, on, key.kind, key.role, key.lo, u64(key.n), key.spelling)
-	if e.stopped {
-		return false
-	}
-	_ = key_action
-	has_xmlns := false
-	for a in t.attrs[node.a:][:node.b] {
-		if !has_xmlns && a.name.n == 5 && string(t.src[a.name.lo:][:5]) == "xmlns" {
-			has_xmlns = true
-		}
-		tok, ok := attribute_token_of(t.src, node.ns, a)
-		if !ok {
-			e.fault_at = a.name.lo
-			e.wide = true
-			e.stopped = true
-			return false
-		}
-		if give_fact(e, on, tok.kind, tok.role, tok.lo, u64(tok.n), tok.spelling) == .Stop {
-			return false
-		}
-	}
-	if at_root || node.ns != parent_ns || has_xmlns || name_has_colon(t, node) {
-		if give_fact(e, on, .Plain, .Namespace, node.lo, 0, u16(node.ns)) == .Stop {
-			return false
-		}
-	}
-	if .Has_Elem in node.flags {
-		// If `skip_value` skipped this `.Object` at its key, either count its steps (when `LAX`) and jump over its
-		// subtree without emitting its tokens or closing `.End`, or traverse when `mute == 0`.
-		if e.skip_value || e.mute != 0 {
-			when LAX {
-				if e.skip_value {
-					e.skip_value = false
-					count_skipped_objects(e, n)
-					return false
-				}
-			}
-			if e.skip_value {
-				e.skip_value = false
-				return false
-			}
-		}
-		return true
-	}
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	if node.first == 0 {
-		when .Skips in C {
-			if e.skip_value {
-				e.skip_value = false
-				return false
-			}
-		}
-		empty_at := node.lo if .Implied in node.flags else node_hi(node)
-		_ = give(e, on, .Null, .Value, empty_at, 0, 0)
-		return false
-	}
-	first := tree_node(t, node.first)
-	if first.kind == .Text && first.next == 0 && first.a == first.b {
-		when .Skips in C {
-			if e.skip_value {
-				e.skip_value = false
-				return false
-			}
-		}
-		_ = emit_single_text(e, on, first)
-		return false
-	}
-	for c := node.first; c != 0; c = tree_node(t, c).next {
-		child := tree_node(t, c)
-		#partial switch child.kind {
-		case .Comment:
-			c_hi := node_hi(child)
-			cn := node_name(child)
-			if give_fact(e, on, .Plain, .Comment_Foot, child.lo, c_hi - child.lo, markers(child.lo, c_hi, cn.lo, cn.lo + u64(cn.n))) == .Stop {
-				return false
-			}
-		case .Instruction:
-			data := t.pieces[child.a].span
-			c_hi := node_hi(child)
-			cn := node_name(child)
-			body_end := data.lo + u64(data.n) if data.n > 0 else cn.lo + u64(cn.n)
-			if give_fact(e, on, .Plain, .Instruction_Foot, child.lo, c_hi - child.lo, markers(child.lo, c_hi, cn.lo, body_end)) == .Stop {
-				return false
-			}
-		}
-	}
-	when .Skips in C {
-		if e.skip_value {
-			e.skip_value = false
-			return false
-		}
-	}
-	empty_at := node.lo if .Implied in node.flags else node_hi(node)
-	_ = text_value(e, on, node.first, 0, empty_at, node.end)
-	return false
 }
 
 @(private, cold)
@@ -674,10 +344,21 @@ has_char :: proc(t: ^Html_Tree, n: u32) -> bool {
 	node := tree_node(t, n)
 	for p := node.a;; p = t.pieces[p].next {
 		s := t.pieces[p].span
-		text := t.src[s.lo:s.lo + u64(s.n)] if s.flags & DECODED == {} else transmute([]u8)decoded(t, s, 0)
-		for c in text {
-			if !is_space(c) {
-				return true
+		if s.flags & DECODED == {} {
+			for c in t.src[s.lo:s.lo + u64(s.n)] {
+				if !is_space(c) {
+					return true
+				}
+			}
+		} else {
+			text := decoded(t, s, 0)
+			if t.oom {
+				return false
+			}
+			for c in transmute([]u8)text {
+				if !is_space(c) {
+					return true
+				}
 			}
 		}
 		if p == node.b {

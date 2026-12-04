@@ -12,6 +12,7 @@ Records :: struct {
 	using records:   tape.Records,
 	spec:            Spec,
 	held:            tape.Document,
+	scan_late:       ^Late_Attrs,
 	has_held:        bool,
 	member_key:      tape.Node_Index,
 	member_end:      tape.Node_Index,
@@ -93,6 +94,19 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 
 @(private)
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+	late: Late_Attrs
+	late_local: hook.Memory_Budget
+	want_late := r.framing == .Concatenated && demand != nil && demand.facts
+	if want_late {
+		late_attrs_init(&late, hook.scratch(r.opts, caller, &late_local))
+		r.scan_late = &late
+	}
+	defer {
+		r.scan_late = nil
+		if want_late {
+			late_attrs_destroy(&late)
+		}
+	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return html_record_frame(container_of(r, Records, "records"), S, a) }
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, _: bool, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> ops_build.Record_Walk {
 		h.scattered = r.opts.pieces != nil
@@ -100,6 +114,24 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 		return html_record_walk(container_of(r, Records, "records"), lo, cut, S, LAX, h, regs, a, ctx, ops_build.scanner_key_skip_hook)
 	}
 	n := ops_build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
+	if want_late {
+		if late_local.refused {
+			if n > 0 && out[0].err != nil {
+				out[0].err = hook.memory_budget_error(&late_local, out[0].err)
+			}
+			if r.err != nil {
+				r.err = hook.memory_budget_error(&late_local, r.err)
+			}
+		} else if n > 0 && out[0].err == nil && late_attrs_has(&late) {
+			if lerr := finish_scan_doc(&docs[0], r.opts, nil, &late, &late_local); lerr != nil {
+				out[0].err = lerr
+				docs[0] = {}
+				if r.err == nil {
+					r.err = lerr
+				}
+			}
+		}
+	}
 	if r.framing == .Members && r.has_held && r.held.ext != nil {
 		for k in 0 ..< n {
 			v_idx := find_member_val(r, out[k])
@@ -199,7 +231,7 @@ html_record_walk :: proc(
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> ops_build.Record_Walk {
 	if r.framing == .Concatenated {
-		res, tolerated := walk_tree_res(r.src, .Fragment if S == .Fragment else .Document, r.opts, {}, lo, LAX, h, regs, allocator, ctx, on, nil)
+		res, tolerated := walk_tree_res(r.src, .Fragment if S == .Fragment else .Document, r.opts, {}, lo, LAX, h, regs, allocator, ctx, on, nil, r.scan_late)
 		r.pos = u64(len(r.src))
 		return {res = res, hi = r.pos, tolerated = tolerated, ok = true}
 	}
