@@ -799,3 +799,70 @@ builder_dups_saturated_object_with_container_keys :: proc(t: ^testing.T) {
 	want_children := n_unique + 2
 	testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), want_children)
 }
+
+// `builder_checkpoint` / `builder_splice_prefix` / `builder_splice_commit` / `builder_nth_object_lo`
+// rotate a late prefix ahead of a speculative body while preserving node order, facts, inline-comment targets,
+// and `h.closed`.
+@(test)
+builder_splice_primitives_rotate_nodes_and_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("prevbodyprefc1c2")
+	b: build.Builder
+	frames: [16]u64
+	build.builder_start(&b, src, &MOCK_FMT, 32, 64, frames[:], context.allocator)
+	regs := build.builder_regs(&b)
+	emit :: proc(b: ^build.Builder, regs: ^hook.Regs, tok: tape.Token) {
+		act: hook.Action
+		regs^, act = build.builder_hook_facts(b, regs^, tok)
+		assert(act == .Next)
+	}
+
+	// Open root object and emit a preceding member `"prev": 1`.
+	emit(&b, &regs, {lo = 0, kind = .Object, role = .Value})
+	emit(&b, &regs, {lo = 0, n = 4, kind = .String, role = .Key})
+	emit(&b, &regs, {lo = 0, n = 4, kind = .Plain, role = .Value})
+
+	// Checkpoint before speculative body `"body": {"inner": null}`.
+	cp := build.builder_checkpoint(&b, regs)
+	emit(&b, &regs, {lo = 4, n = 4, kind = .String, role = .Key})
+	emit(&b, &regs, {lo = 4, n = 4, kind = .Object, role = .Value})
+	emit(&b, &regs, {lo = 5, n = 3, kind = .String, role = .Key})
+	emit(&b, &regs, {lo = 5, n = 3, kind = .Object, role = .Value})
+	emit(&b, &regs, {lo = 8, kind = .End, role = .Value})
+	emit(&b, &regs, {lo = 8, kind = .End, role = .Value})
+
+	// `builder_nth_object_lo` locates both speculative `.Object` nodes by 1-based rank.
+	lo1, ok1 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 1)
+	lo2, ok2 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 2)
+	_, ok3 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 3)
+	testing.expect(t, ok1 && lo1 == 4 && ok2 && lo2 == 5 && !ok3)
+
+	// Begin prefix splice: inline comment attaches to `"prev"`'s value (`cp.inline_node`), followed by `"pref": null`
+	// and a leading comment that attaches to `"body"`.
+	mid := build.builder_splice_prefix(&b, regs, cp)
+	emit(&b, &regs, {lo = 12, n = 2, kind = .Plain, role = .Comment_Inline})
+	emit(&b, &regs, {lo = 8, n = 4, kind = .String, role = .Key})
+	emit(&b, &regs, {lo = 8, n = 4, kind = .Null, role = .Value})
+	emit(&b, &regs, {lo = 14, n = 2, kind = .Plain, role = .Comment})
+
+	shift := build.builder_splice_commit(&b, regs, cp, mid)
+	testing.expect_value(t, shift.lo, cp.node)
+	testing.expect_value(t, shift.mid, mid.node)
+	testing.expect_value(t, shift.prefix_len, tape.Node_Index(2))
+	testing.expect_value(t, shift.body_len, tape.Node_Index(4))
+
+	// Close root object and verify final document order and facts.
+	emit(&b, &regs, {lo = u64(len(src)), kind = .End, role = .Value})
+	doc, err := build.builder_end(&b, regs, u64(len(src)), nil)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy(&doc)
+
+	// Order in root must be: "prev" (1..2), "pref" (3..4), "body" (5..8).
+	testing.expect_value(t, len(doc.nodes), 9)
+	testing.expect_value(t, string(doc.src[doc.nodes[1].lo:][:doc.nodes[1].n]), "prev")
+	testing.expect_value(t, string(doc.src[doc.nodes[3].lo:][:doc.nodes[3].n]), "pref")
+	testing.expect_value(t, string(doc.src[doc.nodes[5].lo:][:doc.nodes[5].n]), "body")
+	testing.expect_value(t, len(doc.facts), 2)
+	testing.expect(t, doc.facts[0].kind == .Comment_Inline && doc.facts[0].node == 2)
+	testing.expect(t, doc.facts[1].kind == .Comment && doc.facts[1].node == 6)
+}
