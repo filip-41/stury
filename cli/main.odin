@@ -56,30 +56,44 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 {
+	if opts.threads == 1 || opts.check_filter != nil {
 		return false, 0
 	}
-	if opts.threads > 1 || len(opts.files) > 1 {
+	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
+		return false, 0
+	}
+	if opts.threads > 1 {
 		return true, 0
 	}
-	if len(opts.files) == 1 && opts.files[0] != "-" {
-		fi, err := os.stat(opts.files[0], alloc)
+	is_check := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
+	max_sz := i64(0)
+	limit := min(len(opts.files), 64)
+	for p in opts.files[:limit] {
+		if p == "-" || walk_is_unlisted(opts, p) {
+			continue
+		}
+		fi, err := os.stat(p, alloc)
 		if err != nil {
-			return false, 0
+			continue
 		}
 		sz := fi.size
 		is_reg := fi.type == .Regular
 		os.file_info_delete(fi, alloc)
-		if !is_reg { return false, 0 }
-		if opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check) {
-			_, fr := detect_file_spec(opts, opts.files[0])
+		if !is_reg {
+			continue
+		}
+		thresh := i64(4 << 20)
+		if is_check {
+			_, fr := detect_file_spec(opts, p)
 			if fr == .Lines || fr == .Seq {
-				return sz >= 128 << 10, sz
+				thresh = 128 << 10
 			}
 		}
-		return sz >= 4 << 20, sz
+		if sz >= thresh && sz > max_sz {
+			max_sz = sz
+		}
 	}
-	return false, 0
+	return max_sz > 0, max_sz
 }
 
 @(private = "file")

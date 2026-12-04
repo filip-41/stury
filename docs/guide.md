@@ -99,6 +99,7 @@ main :: proc() {
 | `stury:lib/core/tape` | Concrete `Document`, `Node`, `Fact`, `Reader`, `Step`, `Demand`, `Records`, `Options`, `Error` |
 | `stury:lib/schema/schema` | JSON Schema (Drafts 4–2020-12): compile, infer, sample, compare, Basic reports |
 | `stury:lib/schema/ddl` | SQL `CREATE TABLE` DDL compiler producing compiled schema plans (`stury.schema_compile_ddl`) |
+| `stury:lib/schema/xsd` | W3C XML Schema 1.0/1.1 (XSD) and DTD compiler producing compiled schema plans (`stury.schema_compile_xsd`, `stury.schema_compile_dtd`) |
 | `stury:lib/schema/model` | Typed Odin models: validation rules, defaults, carriers, load/dump, redaction, RFC 9457 problems, Odin codegen |
 | `stury:lib/ops/{edit,diff,write,typed,css}` | Low-level overlay editing, structural diff/RFC 6902 patch, streaming token writers, typed read plans, CSS selectors |
 
@@ -362,9 +363,9 @@ For zero-serialization `query.Value` evaluation, custom variables/hooks, cancell
 
 ## Schemas and models
 
-### JSON Schema and SQL DDL (`stury:lib/schema/schema` & `stury:stury`)
+### JSON Schema, SQL DDL, and XML XSD / DTD (`stury:lib/schema/schema`, `ddl`, `xsd` & `stury:stury`)
 
-Compile a JSON Schema (Drafts 4, 6, 7, 2019-09, 2020-12) or SQL DDL once and validate any format in streaming mode (zero DOM allocation) or against a built `Document`:
+Compile a JSON Schema (Drafts 4, 6, 7, 2019-09, 2020-12), SQL DDL, W3C XSD 1.0/1.1, or XML DTD once and validate any format in streaming mode (zero DOM allocation) or against a built `Document`:
 
 ```odin
 import "stury:cbor"
@@ -389,7 +390,7 @@ r3 := stury.check_schema(cbor_bytes, cbor.Spec.Cbor, sc)
 defer stury.destroy_check_result(&r3)
 ```
 
-For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
+For SQL DDL schemas, use `stury.schema_compile_ddl(ddl_bytes)`. For W3C XSD 1.0/1.1 and DTD schemas (including XML documents with internal `<!DOCTYPE [...]>` subsets), use `stury.schema_compile_xsd(xsd_bytes_or_doc)` and `stury.schema_compile_dtd(dtd_bytes)` (with optional `stury.Xsd_Meta` / `stury.Xml_Schema_Meta`); streaming `stury.check_schema(xml_bytes, xml.Spec.Xml, sc)` validates XML attributes, XSD scalar types, repeated elements, and prefixed `targetNamespace` elements directly with zero extra flags (and accepts optional `xml_opts = {infer = true}`). For schema inference (`schema.Inferred`, `schema.infer_document`, `schema.inferred`, `schema.write_schema`), sample generation (`schema.sample_each`), schema comparison (`schema.compare`), and Basic output reports (`schema.write_basic_report`), import `stury:lib/schema/schema` directly.
 
 ### Typed models (`stury:lib/schema/model`)
 

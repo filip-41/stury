@@ -585,57 +585,6 @@ tree_detach_window :: proc(t: ^Html_Tree) {
 }
 
 @(private)
-check_tree_steps :: proc "contextless" (t: ^Html_Tree, spec: Tree_Spec, steps_in: u64) -> (u64, bool) {
-	steps := steps_in
-	top := DOCUMENT
-	if spec == .Fragment {
-		top = tree_node(t, DOCUMENT).first
-	}
-	first_elem := tree_node(t, top).first
-	for first_elem != 0 && tree_node(t, first_elem).kind != .Element {
-		first_elem = tree_node(t, first_elem).next
-	}
-	root_lo := tree_node(t, first_elem).lo if first_elem != 0 && spec == .Document else 0
-	steps -= 1
-	if steps == 0 {
-		return root_lo, true
-	}
-	cur := first_elem
-	for cur != 0 {
-		cn := tree_node(t, cur)
-		if .Has_Elem in cn.flags {
-			c := cn.first
-			for c != 0 && tree_node(t, c).kind != .Element {
-				c = tree_node(t, c).next
-			}
-			if c != 0 {
-				steps -= 1
-				if steps == 0 {
-					return cn.lo, true
-				}
-				cur = c
-				continue
-			}
-		}
-		for {
-			nxt := tree_node(t, cur).next
-			for nxt != 0 && tree_node(t, nxt).kind != .Element {
-				nxt = tree_node(t, nxt).next
-			}
-			if nxt != 0 {
-				cur = nxt
-				break
-			}
-			cur = tree_node(t, cur).parent
-			if cur == top || cur == 0 {
-				return 0, false
-			}
-		}
-	}
-	return 0, false
-}
-
-@(private)
 misplaced :: #force_inline proc(t: ^Html_Tree, d: Detail) {
 	parse_error(t, d, t.at)
 }

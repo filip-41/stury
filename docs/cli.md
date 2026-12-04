@@ -188,7 +188,7 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 | `--yaml-schema MODE` | YAML input or output (`--to yaml`) | YAML 1.2 schema dialect: `core` (default), `json`, or `failsafe`. Valid whenever input or output is YAML. |
 | `--merge-keys` | YAML input | Enable `<<` YAML merge keys (upgrades `yaml` to `yaml:merge`). |
 | `--alias-limit N` | YAML input | Cap total expanded bytes from YAML aliases (positive integer; default `max(8 MiB, 100 * input_bytes)`). |
-| `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema FILE` to wrap elements declared as arrays even when only one appears). |
+| `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`, and single-file `diff --old-schema`/`--new-schema`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema`/`--old-schema`/`--new-schema FILE` to wrap elements declared as arrays even when only one appears). |
 | `--expansion-limit N` | XML input | Cap total expanded bytes from internal-subset DTD entities (default `max(8 MiB, 100 * input_bytes)`). |
 | `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
 
@@ -246,7 +246,8 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 - An empty or whitespace-only JSON input fails with `No JSON text` (exit `5`), except under `--seq` where zero records pass.
 - NDJSON, `--seq`, multi-document YAML, CBOR, and MessagePack streams are checked record by record. Large NDJSON files parallelize automatically across `--threads`.
 - CSV, TSV, and Plain DSV tables are validated as a whole document (an array of row objects, or an array of row arrays under `--no-header`). Pass `--infer` when validating against schemas with numeric or boolean cell types.
-- With `--schema FILE`, checks each input against a JSON Schema (Drafts 4, 6, 7, 2019-09, and 2020-12) or SQL DDL file (`.sql` / `.ddl`). Schema files themselves may be written in JSON, YAML, TOML, or SQL DDL.
+- With `--schema FILE`, checks each input against a JSON Schema (Drafts 4, 6, 7, 2019-09, and 2020-12), SQL DDL (`.sql` / `.ddl`), W3C XML Schema 1.0/1.1 (`.xsd`, or `.xml`/stdin with `<xs:schema>`), or XML DTD (`.dtd`, or `.xml`/stdin with an internal `<!DOCTYPE ... [...]>` subset). Schema files themselves may be written in JSON, YAML, TOML, SQL DDL, XSD, or DTD.
+  - XML inputs validated against XSD/DTD work with zero extra flags (`stury check --schema order.xsd order.xml`): XML attributes (`xs:attribute`, `xs:attributeGroup`, `xs:anyAttribute`, DTD `<!ATTLIST>`) are validated natively on elements, schema-guided scalar checking parses XSD integers/decimals/booleans (including `+5`, `1`, `0`) while keeping `xs:string` elements like `<zip>12345</zip>` as strings, single and repeated child elements both validate, and prefixed namespace elements (`<ns:order xmlns:ns="...">`) match `targetNamespace`. Deliberate scope limits: `xs:sequence` child order is not enforced on object members, and external `xs:include`/`xs:import`/`xs:redefine` or external DTD URI fetches are refused.
   - `--schema-ref DIR` confines `$ref` file resolution to `DIR` (default: schema file's directory). Remote HTTP/HTTPS refs are not fetched.
   - `--schema-draft 4|6|7|2019-09|2020-12` sets the draft when `$schema` is omitted (default `2020-12`).
   - `--format-assert` enforces `format` annotations as assertions.
@@ -256,7 +257,7 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
     - `basic`: strict JSON Schema 2020-12 Basic output JSON (`{"valid":...,"errors":[...]}`) on stdout (one JSON line per document/record). Omits `"file"` on single-file or stdin input; includes `"file"` when checking multiple files or under `--each`.
     - `problem`: RFC 9457 Problem Details JSON (`type`, `title`, `status: 422`, `detail`, `instance` when filename is known, `file`, `errors[]`) on stdout, respecting `--redact /PTR`.
   - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema itself fails to load or compile.
-- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema or SQL DDL schema without reading any input files, reporting invalid property/index accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain`, `--no-header`, `--infer`, `--max-errors`, and `--report lines|problem`).
+- With `--filter EXPR --schema FILE` (or `--jsonpath --filter EXPR --schema FILE`), statically checks a jq filter or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, and `--report lines|problem`).
 
 ### `fmt`
 
@@ -292,7 +293,7 @@ Four modes:
    - `--key [PATH=]MEMBER` (repeatable) matches array elements by object member `MEMBER` (optionally scoped to `PATH`, e.g. `--key .users=id`). Exits `2` if a `--key` rule matches no array element.
    - `--facts` includes all metadata fact differences (such as comments, tags, anchors, and attributes). XML and HTML attributes are compared by default even without `--facts` and render as `.&attr` paths.
 2. **Shape diff** (`stury diff --shape OLD NEW`): infers schemas for both inputs and compares their structure.
-3. **Schema compatibility diff** (`stury diff --schema OLD NEW` or `--old-schema OLD --new-schema NEW`): reports keyword changes and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails.
+3. **Schema compatibility diff** (`stury diff --schema OLD NEW` or `--old-schema OLD --new-schema NEW`): compares JSON Schema, SQL DDL, XSD, or DTD schemas (including XML attribute constraints), reports keyword changes, and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails.
    - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
 4. **Schema drift against data** (`stury diff --old-schema SCHEMA DATA` or `stury diff DATA --new-schema SCHEMA`): validates `DATA` against `SCHEMA` and reports properties present in `DATA` that are not described by `SCHEMA`.
 

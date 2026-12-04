@@ -197,4 +197,36 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 		r_missing_sch := invoke({"check", "--filter", ".a", "--schema", missing_sch}); defer run_out_destroy(&r_missing_sch)
 		testing.expect_value(t, r_missing_sch.code, 2)
 	}
+	// Static jq idioms (`del`, nested/compound updates, `arrays`, `if type == ...`) must not false-positive.
+	for ok_f in ([]string{
+		`del(.deprecated)`,
+		`.meta.version = "1"`,
+		`.extra //= "default"`,
+		`.count += 1`,
+		`.new |= 42`,
+		`def first_or_self: (arrays | .[0]) // .; first_or_self`,
+		`if type == "array" then .[0] else . end`,
+	}) {
+		r := invoke({"check", "--filter", ok_f, "--schema", json_sch}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "filter %q failed unexpectedly: %s", ok_f, r.stderr)
+	}
+	// `schema check --xml-arrays` is accepted (matches `HELP_SCHEMA_CHECK`), while DSV-only input flags
+	// are rejected when `--from` is explicitly a non-tabular format.
+	{
+		xml_f := write_tmp_file(t, dir, "doc.xml", transmute([]u8)string("<root><item>a</item></root>")); defer delete(xml_f)
+		r_xml := invoke({"schema", "check", "--xml-arrays", "auto", xml_f}); defer run_out_destroy(&r_xml)
+		testing.expect_value(t, r_xml.code, 0)
+
+		for bad_dsv in ([][]string{
+			{"--from", "xml", "--no-header", "."},
+			{"--from", "json", "--delimiter", ";", "."},
+			{"--from", "yaml", "--ragged", "."},
+			{"--from", "toml", "--lazy-quotes", "."},
+			{"--from", "json", "--comment", "#", "."},
+		}) {
+			r := invoke_str(bad_dsv, "{}"); defer run_out_destroy(&r)
+			testing.expectf(t, r.code == 2, "args=%v: expected exit 2, got %d (stderr=%q)", bad_dsv, r.code, r.stderr)
+			testing.expectf(t, strings.contains(r.stderr, "CSV/TSV/DSV"), "args=%v: stderr=%q", bad_dsv, r.stderr)
+		}
+	}
 }

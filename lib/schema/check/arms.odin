@@ -327,6 +327,7 @@ has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node) -> 
 			if len(dep.required) > 0 { return true }
 		}
 	}
+	if n.attributes > 0 { return true }
 	return false
 }
 
@@ -446,9 +447,16 @@ capture_start :: proc(h: ^Checker, owner: ^Record, at: u64, saved_b: u64, for_fa
 		h.fatal = .No_Memory
 		return false
 	}
+	if h.xml_active { cap_slot.builder.flags += {.Keep_Facts} }
 	cap_slot.regs = build.builder_regs(&cap_slot.builder)
 	h.capture_depth += 1
 	h.direct = false
+	if h.xml_active && h.xml_state != nil && len(h.xml_state.pending_attrs) > 0 {
+		for at_tok in h.xml_state.pending_attrs {
+			if _, ok := capture_feed(h, at_tok); !ok { return false }
+		}
+		clear(&h.xml_state.pending_attrs)
+	}
 	return true
 }
 
@@ -488,7 +496,7 @@ capture_feed :: proc(h: ^Checker, t: tape.Token) -> (done: bool, ok: bool) {
 capture_abort :: proc(h: ^Checker) {
 	if h.capture_depth <= 0 { return }
 	h.capture_depth -= 1
-	h.direct = h.capture_depth == 0 && h.budget.nodes == 0
+	h.direct = h.capture_depth == 0 && h.budget.nodes == 0 && !h.xml_active
 	c := h.pool.captures[h.capture_depth]
 	doc, _ := build.builder_end(&c.builder, c.regs, 0, nil)
 	tape.destroy(&doc)
@@ -572,7 +580,8 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 @(private)
 capture_finish :: proc(h: ^Checker) -> bool {
 	h.capture_depth -= 1
-	h.direct = h.capture_depth == 0 && h.budget.nodes == 0
+	h.direct = h.capture_depth == 0 && h.budget.nodes == 0 && !h.xml_active
+	defer if h.xml_active { xml_pop_ns(h) }
 	c := h.pool.captures[h.capture_depth]
 	doc, berr := build.builder_end(&c.builder, c.regs, 0, nil)
 	saved_ext := doc.ext

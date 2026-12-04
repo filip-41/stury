@@ -7,14 +7,16 @@ import "stury:lib/ops/build"
 
 // Incremental streaming reads for HTML5 texts arriving in windows (`Options.pieces != nil`).
 // Incoming windows feed chunks incrementally into the HTML5 tokenizer and tree builder at safe UTF-8,
-// entity, and markup boundaries. `validate` detaches open-stack metadata and advances `p.keep` past
-// consumed raw bytes so raw window retention stays bounded while preserving exact HTML5 parity.
+// entity, and markup boundaries. `validate` reclaims finalized subtrees via `Validate_State`, detaches
+// open-stack metadata, and advances `p.keep` past consumed raw bytes so both raw window retention and
+// tree memory stay O(depth) while preserving exact HTML5 parity.
 
 @(private)
 Piece :: struct {
 	using state:     hook.Piece_State,
 	tree:            Html_Tree,
 	stream:          Stream_Pause,
+	val:             Validate_State,
 	tree_spec:       Tree_Spec,
 	error_mode:      Error_Mode,
 	tree_open:       bool,
@@ -28,6 +30,7 @@ Piece :: struct {
 @(private)
 piece_free :: proc(p: ^tape.Pieces) {
 	s := (^Piece)(p.state)
+	validate_state_destroy(&s.val)
 	if s.tree_open {
 		tree_destroy(&s.tree)
 		s.tree_open = false
@@ -42,6 +45,7 @@ piece_budget_err :: #force_inline proc "contextless" (s: ^Piece, err: tape.Error
 
 @(private = "file")
 piece_fail :: proc(p: ^tape.Pieces, s: ^Piece, err: tape.Error) -> (bool, tape.Error) {
+	validate_state_destroy(&s.val)
 	if s.tree_open {
 		tree_destroy(&s.tree)
 		s.tree_open = false
@@ -84,7 +88,7 @@ piece_feed_tree :: proc(
 				return piece_fail(p, s, tape.Fault{at = enc_at, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Encoding)})
 			}
 		}
-		start, ierr := tree_init(&s.tree, text, tree_spec, opts, fopts, error_mode, lists)
+		start, ierr := tree_init(&s.tree, text, tree_spec, opts, fopts, error_mode, lists, streaming = release_src)
 		if ierr != nil {
 			return piece_fail(p, s, ierr)
 		}
@@ -92,6 +96,12 @@ piece_feed_tree :: proc(
 		s.tree_spec = tree_spec
 		s.error_mode = error_mode
 		s.release_src = release_src
+		if release_src {
+			validate_state_init(&s.val, &s.tree, tree_spec, opts, true, nil, nil, lists)
+			if s.tree.oom {
+				return piece_fail(p, s, runtime.Allocator_Error.Out_Of_Memory)
+			}
+		}
 		if tree_spec == .Document {
 			s.tree.encoding = enc if found else .Utf_8
 			s.tree.tentative = !found
@@ -141,6 +151,9 @@ piece_feed_tree :: proc(
 	if s.tree.oom {
 		return piece_fail(p, s, runtime.Allocator_Error.Out_Of_Memory)
 	}
+	if s.val.steps_exceeded {
+		return piece_fail(p, s, tape.Exceeded{at = s.val.steps_at, kind = .Steps})
+	}
 	if tok_err != nil {
 		return piece_fail(p, s, tok_err)
 	}
@@ -187,6 +200,15 @@ piece_feed_tree :: proc(
 	if ferr != nil {
 		return piece_fail(p, s, ferr)
 	}
+	if s.release_src {
+		validate_state_finish(&s.val)
+		if s.tree.oom {
+			return piece_fail(p, s, runtime.Allocator_Error.Out_Of_Memory)
+		}
+		if s.val.steps_exceeded {
+			return piece_fail(p, s, tape.Exceeded{at = s.val.steps_at, kind = .Steps})
+		}
+	}
 	s.tree_done = true
 	p.more, p.open = false, nil
 	return true, nil
@@ -231,14 +253,10 @@ validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Opti
 	if ferr != nil { return ferr }
 	if !ready { return nil }
 	defer {
+		validate_state_destroy(&s.val)
 		if s.tree_open {
 			tree_destroy(&s.tree)
 			s.tree_open = false
-		}
-	}
-	if opts.budget.steps != 0 {
-		if at, exceeded := check_tree_steps(&s.tree, tree_spec, tape.read_steps(opts)); exceeded {
-			return tape.Exceeded{at = at, kind = .Steps}
 		}
 	}
 	return parse_error_fault(s.tree.errors[0]) if len(s.tree.errors) > 0 else nil

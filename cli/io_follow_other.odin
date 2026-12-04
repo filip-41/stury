@@ -50,3 +50,8 @@ follow_path_identity :: proc(_: string, _: runtime.Allocator) -> Follow_File_Id 
 follow_is_eintr :: proc(_: os.Error) -> bool {
 	return false
 }
+
+@(private)
+follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
+	return false
+}

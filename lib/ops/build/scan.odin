@@ -180,6 +180,11 @@ scanner_builder :: #force_inline proc "contextless" (h: rawptr) -> rawptr {
 	return &(^Scanner)(h).b
 }
 
+// The index of the node `s` writes next into `h`'s builder.
+scanner_cursor :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs) -> tape.Node_Index {
+	return builder_cursor(&h.b, s)
+}
+
 @(private = "file")
 builder_keep_whole :: #force_inline proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	return builder_hook_kept((^Builder)(h), s, t)

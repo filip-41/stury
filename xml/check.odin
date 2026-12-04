@@ -10,22 +10,25 @@ import schema_check "stury:lib/schema/check"
 // directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
 // Loads lazy DTD entity definitions via `FORMATS[.Xml].text_ext` when needed.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xml, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xml, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
 	switch spec {
 	case .Xml:
+		if xml_opts.arrays != .Auto {
+			return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
+		}
 		lax := opts.budget.steps != 0
 		if opts.dups == .Refuse {
-			return check_as(src, plan, .Xml, true, true, opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, true, opts, sink, allocator)
+			return check_as(src, plan, .Xml, true, true, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, true, opts, xml_opts, sink, allocator)
 		}
-		return check_as(src, plan, .Xml, true, false, opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, false, opts, sink, allocator)
+		return check_as(src, plan, .Xml, true, false, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, false, opts, xml_opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }
 
 @(private)
-check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX, $REFUSE: bool, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX, $REFUSE: bool, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = xml_opts}
 	when REFUSE {
 		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Refusing_Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 			return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.refusing_hook)

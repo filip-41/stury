@@ -655,4 +655,58 @@ when ODIN_OS != .Windows {
 		testing.expect_value(t, out, "1\n2\n3\n4\n")
 		testing.expect(t, strings.contains(err, "file replaced\n"), err)
 	}
+
+	@(test)
+	follow_closed_anonymous_pipe_stops_at_eof :: proc(t: ^testing.T) {
+		testkit.deadline(t)
+		sync.mutex_guard(&follow_test_lock)
+		cli.follow_reset_stop()
+		defer cli.follow_reset_stop()
+
+		r, w, perr := os.pipe()
+		testing.expectf(t, perr == nil, "os.pipe failed: %v", perr)
+		if perr != nil { return }
+		defer os.close(r)
+
+		payload := "{\"a\":1}\n{\"a\":2}"
+		_, werr := os.write_string(w, payload)
+		testing.expectf(t, werr == nil, "pipe write failed: %v", werr)
+		os.close(w)
+
+		fd_path := fmt.aprintf("/dev/fd/%d", int(os.fd(r)))
+		defer delete(fd_path)
+
+		// Must read both records and stop cleanly at EOF without waiting for `follow_request_stop()`.
+		res := invoke({"--follow", "-c", "--from", "ndjson", ".a", fd_path})
+		defer run_out_destroy(&res)
+		testing.expect_value(t, res.code, 0)
+		testing.expect_value(t, res.stdout, "1\n2\n")
+		testing.expect_value(t, res.stderr, "")
+	}
+}
+
+@(test)
+follow_max_memory_enforced_on_unterminated_line :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	big := make([]u8, 16384)
+	defer delete(big)
+	for i in 0 ..< len(big) { big[i] = 'x' }
+
+	// 1. NDJSON `--follow --max-memory` refuses an unterminated line exceeding the budget (exit 5).
+	jpath := write_tmp_file(t, dir, "huge.ndjson", big)
+	defer delete(jpath)
+	jcode, jout, jerr := run_follow_live(t, {"--follow", "-c", "--from", "ndjson", "--max-memory", "4096", ".", jpath}, jpath, proc(_: ^Follow_Driver_Ctx) {})
+	defer { delete(jout); delete(jerr) }
+	testing.expect_value(t, jcode, 5)
+	testing.expect(t, strings.contains(jerr, "memory limit"), jerr)
+
+	// 2. Raw-input `--follow -R --max-memory` enforces the same budget on an unterminated line (exit 5).
+	rpath := write_tmp_file(t, dir, "huge.txt", big)
+	defer delete(rpath)
+	rcode, rout, rerr := run_follow_live(t, {"--follow", "-R", "--max-memory", "4096", ".", rpath}, rpath, proc(_: ^Follow_Driver_Ctx) {})
+	defer { delete(rout); delete(rerr) }
+	testing.expect_value(t, rcode, 5)
+	testing.expect(t, strings.contains(rerr, "memory limit"), rerr)
 }

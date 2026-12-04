@@ -155,7 +155,7 @@ struct_block :: proc(b: ^Builder, key: Block_Key, m: ^Meta, members: []rules.Mem
 
 @(private)
 dynamic_ref_only :: proc "contextless" (n: ^rules.Node) -> bool {
-	return n.dynamic_ref != nil && n.ref == nil && n.kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0 && !n.has_enum && n.const_of == nil && len(n.any_of) == 0 && len(n.all_of) == 0 && len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil
+	return n.dynamic_ref != nil && n.ref == nil && n.kinds == rules.EVERY_KIND && n.rules == {} && n.array < 0 && n.object < 0 && n.attributes == 0 && !n.has_enum && n.const_of == nil && len(n.any_of) == 0 && len(n.all_of) == 0 && len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil
 }
 
 // Brent's cycle detection over a walk whose next state follows from the current one: `repeats` is true once a state
@@ -381,11 +381,51 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 				f.flags += {.Inside}
 			}
 		}
+		if ao, has_attrs := rules.node_attributes(n); has_attrs {
+			if ablk := compile_attr_block(b, d, arena, ao); ablk > 0 {
+				_ = put_checked(b, &b.attr_blocks, i32(at), ablk)
+			}
+		}
 	}
 
 	if m.block < 0 { m.block = b.p.nothing }
 	if u.items == 0 { u.items = b.p.nothing }
 	b.records[at], b.meta[at], b.uses[at] = f, m, u
+}
+
+@(private = "file")
+Attr_Block_Tag :: struct {}
+
+@(private)
+compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, ao: i32) -> i32 {
+	key := block_key(typeid_of(Attr_Block_Tag), ao, b.scope)
+	if existing, ok := b.blocks[key]; ok { return existing }
+	at, _ := block_of(b, 2, {})
+	if at < 0 { return 0 }
+	if !put_checked(b, &b.blocks, key, at + 1) { return 0 }
+	never(b, int(at) + 1)
+	o := d.objects[ao]
+	f := Record{word = NO_KEY, meta = u32(at), kind = .Checked}
+	m := Meta{block = -1}
+	u := Use{}
+	obj_key := block_key(typeid_of(rules.Object), ao, b.scope)
+	if !known_struct(b, obj_key, &m) && struct_block(b, obj_key, &m, o.members) >= 0 {
+		for x, i in o.members {
+			site := [2]tape.Step{tape.Name("attributes"), tape.Name(x.name)}
+			fill_checked(b, d, arena, int(m.block) + i, x.node, x.name, site[:])
+		}
+	}
+	if m.required_end > 0 { f.flags += {.Required} }
+	if o.additional != rules.NONE {
+		u.additional = checked_block(b, d, arena, block_key(typeid_of(Maybe(rules.Object)), ao, b.scope), nil, o.additional, ADDITIONAL[:])
+		add_end := resolve_end_ro(b, d, arena, o.additional)
+		u.add_false = add_end != rules.NONE && d.nodes[add_end].kinds == {}
+		f.flags += {.Has_Additional}
+	}
+	if m.block < 0 { m.block = b.p.nothing }
+	u.items = b.p.nothing
+	b.records[at], b.meta[at], b.uses[at] = f, m, u
+	return at + 1
 }
 
 @(private)

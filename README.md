@@ -8,7 +8,7 @@
 | --- | --- |
 | **Formats** | JSON, JSONC, JSON5, NDJSON, JSON-seq, CSV, TSV, TOML 1.0/1.1, YAML 1.2, XML 1.0, HTML5, CBOR, MessagePack · `--to table` / `markdown` |
 | **Query & edit** | jq 1.8.2 + RFC 9535 `--jsonpath`, CSS selectors, `--with` joins, `--where`, lossless byte-preserving `stury edit`, cross-format facts |
-| **Schema & diff** | JSON Schema Drafts 4–2020-12 (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
+| **Schema & diff** | JSON Schema Drafts 4–2020-12, SQL DDL, and XML XSD 1.0/1.1 & DTD (`check`, `infer`, `sample`, `gen`, compatibility `diff` with counterexamples) · structural & RFC 6902 `--patch` diff |
 | **Embed** | Odin packages (`stury:stury` or per-format), zero-global-state C99/C11/C\+\+11 ABI (`libstury`), freestanding `wasm32` (SIMD128) |
 
 ---
@@ -43,7 +43,7 @@ git clone https://github.com/filip-41/stury vendor/stury
 odin build . -collection:stury=vendor/stury -o:speed
 ```
 
-Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:jq`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, and `stury:lib/schema/ddl`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
+Import `stury:stury` for dynamic dispatch across all formats, or individual packages for dead-stripping: `stury:json`, `stury:dsv`, `stury:toml`, `stury:yaml`, `stury:xml`, `stury:html`, `stury:cbor`, `stury:msgpack`, `stury:jq`, `stury:jsonpath`, `stury:lib/schema/model`, `stury:lib/schema/schema`, `stury:lib/schema/ddl`, and `stury:lib/schema/xsd`. Core and format packages also target freestanding `wasm32` (`make test-wasm`).
 
 #### C ABI (`libstury`)
 `capi/stury.h` exposes a C99/C11/C\+\+11 ABI with caller-owned arenas and zero global mutable state, usable from C, C\+\+, and Python `ctypes`. Run `make test-capi` to build and verify; see [docs/capi.md](docs/capi.md).
@@ -103,6 +103,7 @@ stury edit --diff '.replicas = 5' deploy.yaml
 
 ```sh
 stury check --schema user.schema.json users.ndjson
+stury check --schema order.xsd order.xml
 stury schema sample --count 2 --seed 1 user.schema.json
 stury schema diff --compat backward v1.schema.json v2.schema.json
 stury diff old.json new.json

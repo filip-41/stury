@@ -27,13 +27,15 @@ Static_Collector :: struct {
 	active_fns: [dynamic]^Func,
 	call_depth: int,
 	visits:     int,
+	truncated:  bool,
 	err:        runtime.Allocator_Error,
 }
 
 // Extracts deduplicated unguarded static root-access paths from `prog`, owned by `allocator`.
 // Caller frees the returned slice with `query.destroy_demand_paths(paths, allocator)`.
 @(require_results)
-static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+static_paths :: proc(prog: ^Program, allocator := context.allocator, truncated: ^bool = nil) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+	if truncated != nil { truncated^ = false }
 	if prog == nil || prog.body == nil { return nil, nil }
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator)
@@ -47,6 +49,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 	}
 	_ = walk_node(&c, prog.body, {known = true}, nil)
 	if c.err != nil { return nil, c.err }
+	if truncated != nil { truncated^ = c.truncated }
 	if len(c.paths) == 0 { return nil, nil }
 
 	out := make([]query.Demand_Path, len(c.paths), allocator) or_return
@@ -57,23 +60,25 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 			delete(out, allocator)
 			return nil, cerr
 		}
-		out[i] = {steps = cloned, grain = p.grain}
+		out[i] = {steps = cloned, grain = p.grain, attr = p.attr}
 	}
 	return out, nil
 }
 
 @(private = "file")
-record_path :: proc(c: ^Static_Collector, steps: []tape.Step) {
-	if c.err != nil || len(steps) == 0 || len(c.paths) >= MAX_STATIC_PATHS { return }
+record_path :: proc(c: ^Static_Collector, steps: []tape.Step, attr := "") {
+	if c.err != nil || (len(steps) == 0 && len(attr) == 0) { return }
 	for p in c.paths {
-		if tape.steps_equal(p.steps, steps) { return }
+		if p.attr == attr && tape.steps_equal(p.steps, steps) { return }
 	}
-	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole}); err != nil { c.err = err }
+	if len(c.paths) >= MAX_STATIC_PATHS { c.truncated = true; return }
+	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole, attr = attr}); err != nil { c.err = err }
 }
 
 @(private = "file")
 extend_state :: proc(c: ^Static_Collector, base: Path_State, step: tape.Step) -> Path_State {
-	if !base.known || c.err != nil || len(base.steps) >= MAX_STATIC_DEPTH { return {} }
+	if !base.known || c.err != nil { return {} }
+	if len(base.steps) >= MAX_STATIC_DEPTH { c.truncated = true; return {} }
 	next, err := make([]tape.Step, len(base.steps) + 1, c.scratch)
 	if err != nil { c.err = err; return {} }
 	copy(next, base.steps)
@@ -93,13 +98,28 @@ frame_up :: #force_inline proc "contextless" (env: ^Static_Frame, hops: u32) -> 
 }
 
 @(private = "file")
+literal_int :: proc(n: ^Node) -> (i64, bool) {
+	if n == nil { return 0, false }
+	if n.kind == .Literal {
+		return query.as_i64(n.value)
+	}
+	if n.kind == .Neg && n.a != nil && n.a.kind == .Literal {
+		if v, ok := query.as_i64(n.a.value); ok && v > min(i64) {
+			return -v, true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
 walk_all :: proc(c: ^Static_Collector, nodes: []^Node, cur: Path_State, env: ^Static_Frame) {
 	for arg in nodes { _ = walk_node(c, arg, cur, env) }
 }
 
 @(private = "file")
 walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_Frame) -> Path_State {
-	if n == nil || c.err != nil || c.visits >= MAX_STATIC_VISITS || c.call_depth > MAX_CALL_DEPTH { return {} }
+	if n == nil || c.err != nil { return {} }
+	if c.visits >= MAX_STATIC_VISITS || c.call_depth > MAX_CALL_DEPTH { c.truncated = true; return {} }
 	c.visits += 1
 	c.call_depth += 1
 	defer c.call_depth -= 1
@@ -122,19 +142,33 @@ walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		base := walk_node(c, n.a, cur, env)
 		b := n.b
 		if b == nil { return {} }
+		if idx, ok := literal_int(b); ok {
+			if .Opt in n.flags { return {} }
+			if idx >= -(1 << 30) && idx <= (1 << 30) { return extend_state(c, base, tape.Index(int(idx))) }
+			return {}
+		}
 		if b.kind != .Literal { _ = walk_node(c, b, cur, env); return {} }
 		if .Opt in n.flags { return {} }
-		if _, _, is_fact := query.fact_step_literal(b.value); is_fact || query.is_unknown_fact_step_literal(b.value) { return {} }
+		if _, is_attr, is_fact := query.fact_step_literal(b.value); is_fact {
+			if is_attr && base.known {
+				if aname, aok := query.fact_step_attr_literal(b.value); aok {
+					record_path(c, base.steps, aname)
+				}
+			}
+			return {}
+		}
+		if query.is_unknown_fact_step_literal(b.value) { return {} }
 		if b.value.kind == .String { return extend_state(c, base, tape.Name(query.text_of(b.value))) }
-		if idx, ok := query.as_i64(b.value); ok && idx >= -(1 << 30) && idx <= (1 << 30) { return extend_state(c, base, tape.Index(int(idx))) }
 		return {}
 	case .Slice:
 		base := walk_node(c, n.a, cur, env)
 		_ = walk_node(c, n.b, cur, env)
 		_ = walk_node(c, n.c, cur, env)
 		if .Opt in n.flags { return {} }
-		lo := i32(n.b.value.i) if (n.b != nil && n.b.kind == .Literal && n.b.value.kind == .Int && n.b.value.i >= -(1 << 30) && n.b.value.i <= (1 << 30)) else i32(0)
-		hi := Maybe(i32)(i32(n.c.value.i)) if (n.c != nil && n.c.kind == .Literal && n.c.value.kind == .Int && n.c.value.i >= -(1 << 30) && n.c.value.i <= (1 << 30)) else nil
+		lo_v, has_lo := literal_int(n.b)
+		hi_v, has_hi := literal_int(n.c)
+		lo := i32(lo_v) if (has_lo && lo_v >= -(1 << 30) && lo_v <= (1 << 30)) else i32(0)
+		hi := Maybe(i32)(i32(hi_v)) if (has_hi && hi_v >= -(1 << 30) && hi_v <= (1 << 30)) else nil
 		_ = extend_state(c, base, tape.Slice{lo = lo, hi = hi})
 		return {}
 	case .Iterate:
@@ -160,8 +194,9 @@ walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		return {}
 	case .If:
 		_ = walk_node(c, n.a, cur, env)
-		_ = walk_node(c, n.b, cur, env)
-		_ = walk_node(c, n.c, cur, env)
+		branch_cur := Path_State{} if is_type_guard(n.a) else cur
+		_ = walk_node(c, n.b, branch_cur, env)
+		_ = walk_node(c, n.c, branch_cur, env)
 		return {}
 	case .Try:
 		// Guarded expression: skip `n.a`; catch handler receives error string, not input document.
@@ -190,19 +225,12 @@ walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		frame := Static_Frame{parent = env}
 		return walk_node(c, n.a, cur, &frame)
 	case .Update:
-		if n.op == .Assign {
-			// Assigning a new leaf object key (e.g. `.total = .price * .qty`) is valid on a closed input schema;
-			// still check the container prefix of `n.a` and all reads in `n.b`.
-			if n.a != nil && (n.a.kind == .Field || (n.a.kind == .Index && n.a.b != nil && n.a.b.kind == .Literal && n.a.b.value.kind == .String)) {
-				_ = walk_node(c, n.a.a, cur, env)
-			} else {
-				_ = walk_node(c, n.a, cur, env)
-			}
-			_ = walk_node(c, n.b, cur, env)
-			return {}
-		}
-		lhs := walk_node(c, n.a, cur, env)
-		_ = walk_node(c, n.b, lhs if n.op == .Modify else cur, env)
+		// Auto-vivifying assignments (`.meta.version = "1"`) and compound/alt/modify updates
+		// (`.extra //= "default"`, `.count += 1`, `.new |= 42`) are valid on closed object schemas:
+		// walk dynamic index/predicate subexpressions on the LHS without requiring target keys to exist,
+		// and check RHS value expressions against `cur` (or unknown state for `|=`).
+		walk_path_expr(c, n.a, cur, env)
+		_ = walk_node(c, n.b, {} if n.op == .Modify else cur, env)
 		return {}
 	case .Call:
 		return walk_call(c, n, cur, env)
@@ -261,9 +289,16 @@ walk_call :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 	if n.builtin == nil { return {} }
 	switch n.builtin.op {
 	case .Select:
-		if len(n.args) > 0 { _ = walk_node(c, n.args[0], cur, env) }
+		if len(n.args) > 0 {
+			_ = walk_node(c, n.args[0], cur, env)
+			if is_type_guard(n.args[0]) { return {} }
+		}
 		return cur
-	case .Kind_Filter, .Debug, .Stderr:
+	case .Kind_Filter:
+		// Narrowing to a specific runtime type (`arrays`, `objects`, `strings`, ...) may reject the schema's
+		// type at runtime (emitting empty); drop the static root path so downstream steps don't false-positive.
+		return {}
+	case .Debug, .Stderr:
 		return cur
 	case .First, .Last:
 		return walk_node(c, n.args[0], cur, env) if len(n.args) > 0 else {}
@@ -285,11 +320,102 @@ walk_call :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		return {}
 	case .Empty, .Halt, .Input, .Inputs:
 		return {}
-	case .Path, .Isempty, .Range, .Error, .Halt_Error, .Css, .None:
+	case .Path:
+		walk_all(c, n.args, cur, env)
+		return {}
+	case .Isempty, .Range, .Error, .Halt_Error, .Css, .None:
+		if n.builtin.op == .None && n.builtin.name == "delpaths" {
+			// `del(f)` inlines to `delpaths([path(f)])`: deleting an absent key from a closed object is a valid no-op.
+			if len(n.args) == 1 && n.args[0] != nil && n.args[0].kind == .Array && n.args[0].a != nil &&
+				n.args[0].a.kind == .Call && n.args[0].a.builtin != nil && n.args[0].a.builtin.op == .Path {
+				for pa in n.args[0].a.args { walk_path_expr(c, pa, cur, env) }
+				return {}
+			}
+			walk_all(c, n.args, cur, env)
+			return {}
+		}
 		walk_all(c, n.args, cur, env)
 		return {}
 	}
 	return {}
+}
+
+// Walks a path target expression (LHS of an update or argument of `del`) without recording static field/index
+// targets as required reads, while still checking dynamic index expressions and `select(...)` predicates.
+@(private = "file")
+walk_path_expr :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_Frame) {
+	if n == nil || c.err != nil { return }
+	if c.visits >= MAX_STATIC_VISITS || c.call_depth > MAX_CALL_DEPTH { c.truncated = true; return }
+	c.visits += 1
+	c.call_depth += 1
+	defer c.call_depth -= 1
+
+	#partial switch n.kind {
+	case .Field, .Iterate:
+		walk_path_expr(c, n.a, cur, env)
+	case .Index:
+		walk_path_expr(c, n.a, cur, env)
+		if n.b != nil && n.b.kind != .Literal { _ = walk_node(c, n.b, cur, env) }
+	case .Slice:
+		walk_path_expr(c, n.a, cur, env)
+		_ = walk_node(c, n.b, cur, env)
+		_ = walk_node(c, n.c, cur, env)
+	case .Comma:
+		walk_path_expr(c, n.a, cur, env)
+		walk_path_expr(c, n.b, cur, env)
+	case .Pipe:
+		walk_path_expr(c, n.a, cur, env)
+		walk_path_expr(c, n.b, {}, env)
+	case .If:
+		_ = walk_node(c, n.a, cur, env)
+		branch_cur := Path_State{} if is_type_guard(n.a) else cur
+		walk_path_expr(c, n.b, branch_cur, env)
+		walk_path_expr(c, n.c, branch_cur, env)
+	case .Try:
+		walk_path_expr(c, n.b, {}, env)
+	case .Call:
+		if n.builtin != nil && n.builtin.op == .Select && len(n.args) > 0 {
+			_ = walk_node(c, n.args[0], cur, env)
+		}
+	}
+}
+
+@(private = "file")
+is_type_call :: proc "contextless" (n: ^Node) -> bool {
+	if n == nil { return false }
+	if n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.name == "type" && len(n.args) == 0 {
+		return true
+	}
+	if n.kind == .Pipe {
+		return is_type_call(n.b)
+	}
+	return false
+}
+
+// Reports whether a condition narrows the value's runtime type or checks key presence (`type == "..."`,
+// `has("k")`, `arrays`, etc.), so guarded branches don't emit false-positive errors against another type.
+@(private = "file")
+is_type_guard :: proc "contextless" (n: ^Node, depth := 0) -> bool {
+	if n == nil || depth > 8 { return false }
+	#partial switch n.kind {
+	case .Binary:
+		if n.op == .Eq || n.op == .Ne {
+			return is_type_call(n.a) || is_type_call(n.b)
+		}
+	case .And, .Or:
+		return is_type_guard(n.a, depth + 1) || is_type_guard(n.b, depth + 1)
+	case .Pipe:
+		if is_type_call(n.a) { return true }
+		if n.b != nil && n.b.kind == .Call && n.b.builtin != nil && n.b.builtin.name == "not" {
+			return is_type_guard(n.a, depth + 1)
+		}
+		return is_type_guard(n.b, depth + 1)
+	case .Call:
+		if n.builtin != nil {
+			if n.builtin.op == .Kind_Filter || n.builtin.name == "has" { return true }
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -314,9 +440,7 @@ walk_prelude_call :: proc(c: ^Static_Collector, fn: ^Func, args: []^Node, cur: P
 		if len(args) == 0 { return extend_state(c, cur, tape.Index(-1)) }
 	case "nth":
 		if len(args) == 1 {
-			if args[0].kind == .Literal {
-				if idx, ok := query.as_i64(args[0].value); ok && idx >= -(1 << 30) && idx <= (1 << 30) { return extend_state(c, cur, tape.Index(int(idx))) }
-			}
+			if idx, ok := literal_int(args[0]); ok && idx >= -(1 << 30) && idx <= (1 << 30) { return extend_state(c, cur, tape.Index(int(idx))) }
 			_ = walk_node(c, args[0], cur, env)
 		} else if len(args) == 2 {
 			_ = walk_node(c, args[0], cur, env)
@@ -327,8 +451,8 @@ walk_prelude_call :: proc(c: ^Static_Collector, fn: ^Func, args: []^Node, cur: P
 		if len(args) == 1 { _ = walk_node(c, args[0], cur, env) }
 		return cur
 	case "finites", "normals":
-		return cur
-	case "recurse", "walk", "with_entries", "from_entries", "to_entries", "paths",
+		return {}
+	case "del", "recurse", "walk", "with_entries", "from_entries", "to_entries", "paths",
 	     "tostream", "fromstream", "combinations", "transpose", "until", "while", "repeat":
 		return {}
 	}

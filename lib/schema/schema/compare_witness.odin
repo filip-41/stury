@@ -10,6 +10,7 @@ import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
+import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 @(private = "file") MAX_CANDIDATES :: 12    // the values of one node kept to build containers from
@@ -91,6 +92,109 @@ refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocat
 		}
 	}
 	return nil, false, s.budget <= 0 || s.cut
+}
+
+// Refutes XML attribute inclusion failures recorded in `attr_foci` by confirming that the `from` element is reachable
+// in a valid `from` document and finding a witness attribute object accepted by `from` attributes and refused by `to`.
+@(private)
+refute_attrs :: proc(from, to: ^Side, attr_foci: []Attr_Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found: bool) {
+	s := Search {
+		from    = from,
+		to      = to,
+		budget  = MAX_BUILT,
+		scratch = scratch,
+		backing = backing,
+		hints   = {
+			numbers = make([dynamic]f64, scratch),
+			counts  = make([dynamic]int, scratch),
+			names   = make([dynamic]string, scratch),
+			strings = make([dynamic]string, scratch),
+		},
+	}
+	mem.dynamic_arena_init(&s.eval, backing, backing)
+	defer mem.dynamic_arena_destroy(&s.eval)
+	s.eval_a = mem.dynamic_arena_allocator(&s.eval)
+
+	append(&s.hints.numbers, 0, 1, -1, 0.5, 1.5, 2, 1e9)
+	append(&s.hints.counts, 0, 1, 2)
+	append(&s.hints.strings, "", "a", "ab")
+	for d in ([2]^rules.Description{from.d, to.d}) {
+		gather(&s.hints, d, scratch, backing)
+	}
+	trim_hints(&s.hints)
+	judge_of(from, from.d.root)
+	whole := candidates(&s, {from.d.root}, 0)
+
+	for af in attr_foci {
+		// Verify `from` is genuinely satisfiable at `af.path` before claiming `.No`.
+		base_outer: rules.Value
+		reachable := false
+		if len(af.path) == 0 {
+			for v in whole {
+				mem.dynamic_arena_reset(&s.eval)
+				if ok, known := accepts_value(from, {from.d.root}, v, s.eval_a); ok && known {
+					base_outer, reachable = v, true
+					break
+				}
+			}
+		} else {
+			inner_cands := candidates(&s, af.from_nodes, min(len(af.path), MAX_WITNESS_DEPTH))
+			outer_loop: for i in -1 ..< min(len(whole), MAX_OUTER) {
+				outer: rules.Value = whole[i] if i >= 0 else rules.Null{}
+				for iv in inner_cands {
+					cand := placed(outer, af.path, iv, scratch)
+					mem.dynamic_arena_reset(&s.eval)
+					if ok, known := accepts_value(from, {from.d.root}, cand, s.eval_a); ok && known {
+						base_outer, reachable = cand, true
+						break outer_loop
+					}
+				}
+			}
+		}
+		if !reachable { continue }
+
+		fa_d, ferr := rules.clone_description_shallow(from.d, scratch, copy_meta = false)
+		if ferr != nil { continue }
+		ta_d, terr := rules.clone_description_shallow(to.d, scratch, copy_meta = false)
+		if terr != nil { continue }
+
+		if len(af.from_attrs) == 0 {
+			fa_d.root = rules.Node_Index(len(fa_d.nodes))
+			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1})
+		} else if len(af.from_attrs) == 1 {
+			fa_d.root = rules.Node_Index(len(fa_d.nodes))
+			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = af.from_attrs[0]})
+		} else {
+			ids, ierr := make([]rules.Node_Index, len(af.from_attrs), scratch)
+			if ierr != nil { continue }
+			for ao, k in af.from_attrs {
+				ids[k] = rules.Node_Index(len(fa_d.nodes))
+				append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ao})
+			}
+			fa_d.root = rules.Node_Index(len(fa_d.nodes))
+			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1, all_of = ids})
+		}
+		ta_d.root = rules.Node_Index(len(ta_d.nodes))
+		append(&ta_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = af.to_attr})
+
+		fa_side := Side{d = &fa_d, allocator = backing}
+		ta_side := Side{d = &ta_d, allocator = backing}
+		fa_side.judges = make(map[rules.Node_Index]^check.Plan, 4, backing)
+		ta_side.judges = make(map[rules.Node_Index]^check.Plan, 4, backing)
+		aw, afound, _ := refute(&fa_side, &ta_side, nil, scratch, backing)
+		side_destroy(&fa_side)
+		side_destroy(&ta_side)
+		if !afound { continue }
+
+		attr_wrap, werr := make([]rules.Member_Value, 1, scratch)
+		if werr != nil { continue }
+		attr_wrap[0] = {key = "@attributes", value = aw}
+		w := placed(base_outer, af.path, attr_wrap, scratch)
+		if witness_spellable(&s, w) {
+			return w, true
+		}
+	}
+	return nil, false
 }
 
 @(private = "file")

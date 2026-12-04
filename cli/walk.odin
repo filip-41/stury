@@ -17,6 +17,7 @@ import "core:strings"
 import "stury:engine"
 
 DEFAULT_IGNORE_CASE :: ODIN_OS == .Darwin || ODIN_OS == .Windows
+MAX_WALK_DEPTH :: 256
 
 Walk_Entry_Kind :: enum u8 {
 	Unknown,
@@ -70,6 +71,8 @@ Walker :: struct {
 	has_from:     bool,
 	from_spec:    engine.Spec,
 	from_framing: engine.Framing,
+	seq:          bool,
+	in_place:     bool,
 	use_ignore:   bool,
 	ignore_case:  bool,
 	in_work_tree: bool,
@@ -364,7 +367,7 @@ resolve_input_files :: proc(
 		}
 	}
 
-	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc)
+	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place)
 	if has_list {
 		wr.walked = true
 	}
@@ -382,6 +385,8 @@ walk_paths :: proc(
 	from_framing: engine.Framing,
 	use_ignore: bool,
 	alloc: runtime.Allocator,
+	seq := false,
+	in_place := false,
 ) -> (wr: Walk_Result) {
 	wr = {
 		files    = make([dynamic]string, 0, len(named), alloc),
@@ -394,6 +399,8 @@ walk_paths :: proc(
 		has_from     = has_from,
 		from_spec    = from_spec,
 		from_framing = from_framing,
+		seq          = seq,
+		in_place     = in_place,
 		use_ignore   = use_ignore,
 		ignore_case  = DEFAULT_IGNORE_CASE,
 		ignores      = make([dynamic]Ignore_Rule, alloc),
@@ -422,7 +429,7 @@ walk_paths :: proc(
 			}
 			skipped := open_work_tree(&w, path) if w.use_ignore else false
 			if !skipped {
-				walk_dir(&w, path, "")
+				walk_dir(&w, path, "", 0)
 			}
 			pop_ignores(&w, 0, 0)
 			if w.above != "" {
@@ -472,7 +479,28 @@ pop_ignores :: proc(w: ^Walker, rules_mark, files_mark: int) {
 }
 
 @(private = "file")
-walk_dir :: proc(w: ^Walker, dir, rel: string) {
+path_join_sep :: proc(dir: string) -> string {
+	if len(dir) > 0 && os.is_path_separator(dir[len(dir) - 1]) {
+		return ""
+	}
+	when ODIN_OS == .Windows {
+		has_fwd, has_back := false, false
+		for b in transmute([]u8)dir {
+			if b == '/' { has_fwd = true } else if b == '\\' { has_back = true }
+		}
+		if has_fwd && !has_back {
+			return "/"
+		}
+		return "\\"
+	}
+	return "/"
+}
+
+@(private = "file")
+walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
+	if depth > MAX_WALK_DEPTH {
+		return
+	}
 	entries, err := walk_list_dir(dir, w.alloc)
 	if err != nil {
 		kept := strings.clone(dir, w.alloc)
@@ -489,7 +517,7 @@ walk_dir :: proc(w: ^Walker, dir, rel: string) {
 		delete(entries)
 	}
 
-	sep := "" if (len(dir) > 0 && os.is_path_separator(dir[len(dir) - 1])) else "/"
+	sep := path_join_sep(dir)
 
 	// Resolve DT_UNKNOWN entries via lstat (no symlink following) before sorting so directory
 	// entries always sort with their trailing `/` byte.
@@ -555,8 +583,11 @@ walk_dir :: proc(w: ^Walker, dir, rel: string) {
 			if last_negated(w.globs, sub, true, DEFAULT_IGNORE_CASE) {
 				continue
 			}
+			if depth >= MAX_WALK_DEPTH {
+				continue
+			}
 			child_dir := strings.concatenate({dir, sep, e.name}, w.alloc)
-			walk_dir(w, child_dir, sub)
+			walk_dir(w, child_dir, sub, depth + 1)
 			delete(child_dir, w.alloc)
 		} else {
 			if w.in_work_tree {
@@ -610,17 +641,32 @@ walk_before :: proc(a, b: Walk_Dir_Entry) -> bool {
 }
 
 @(private = "file")
+glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bool {
+	for i := 0; i < len(rel); i += 1 {
+		if rel[i] == '/' && glob_matches(g, rel[:i], true, ignore_case) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
 walk_reads :: proc(w: ^Walker, rel, name: string) -> bool {
+	dir_matched := false
 	#reverse for g in w.globs {
 		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
 			return !g.negated
 		}
+		if g.dir_only && !g.negated && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE) {
+			dir_matched = true
+			break
+		}
 	}
-	if w.includes {
+	if w.includes && !dir_matched {
 		return false
 	}
 	_, comp := engine.strip_compression_suffix(name)
-	if comp != .None && comp != .Gzip {
+	if comp != .None && (w.in_place || comp != .Gzip) {
 		return false
 	}
 	sp, fr, ok := detect_path_format(name)
@@ -628,13 +674,17 @@ walk_reads :: proc(w: ^Walker, rel, name: string) -> bool {
 		return false
 	}
 	if !w.has_from {
+		if w.seq {
+			fe, fok := engine.entry_of_spec(sp)
+			return fok && fe.id == .Json && (fr == .Single || fr == .Seq)
+		}
 		return true
 	}
-	return walk_matches_from(sp, fr, w.from_spec, w.from_framing)
+	return walk_matches_from(sp, fr, w.from_spec, w.from_framing, w.seq)
 }
 
 @(private = "file")
-walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp: engine.Spec, want_fr: engine.Framing) -> bool {
+walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp: engine.Spec, want_fr: engine.Framing, seq := false) -> bool {
 	fe, fok := engine.entry_of_spec(file_sp)
 	we, wok := engine.entry_of_spec(want_sp)
 	if !fok || !wok {
@@ -644,7 +694,16 @@ walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp
 		return false
 	}
 	if fe.family == .Json {
-		return fe.id == we.id && file_fr == want_fr
+		if fe.id == we.id && file_fr == want_fr {
+			return true
+		}
+		if (we.id == .Jsonc || we.id == .Json5) && fe.id == .Json && file_fr == .Single {
+			return true
+		}
+		if seq && we.id == .Json && want_fr == .Single && fe.id == .Json && file_fr == .Seq {
+			return true
+		}
+		return false
 	}
 	if fe.family == .Dsv {
 		return fe.id == we.id
@@ -694,7 +753,7 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	top := trimmed
 	found := false
 	for {
-		sep := "" if (len(top) > 0 && os.is_path_separator(top[len(top) - 1])) else "/"
+		sep := path_join_sep(top)
 		cand := strings.concatenate({top, sep, ".git"}, w.alloc)
 		exists := os.exists(cand)
 		delete(cand, w.alloc)
@@ -720,7 +779,7 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	w.above = above_s
 	w.in_work_tree = true
 
-	top_sep := "" if (len(top) > 0 && os.is_path_separator(top[len(top) - 1])) else "/"
+	top_sep := path_join_sep(top)
 	git_path := strings.concatenate({top, top_sep, ".git"}, w.alloc)
 	git_dir := git_path
 	// A linked work tree or submodule stores a `.git` file pointing at its git directory.

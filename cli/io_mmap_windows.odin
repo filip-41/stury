@@ -57,30 +57,112 @@ format_os_error :: proc(err: os.Error) -> string {
 	return os.error_string(err)
 }
 
+@(private = "file")
+win_find_pattern :: proc(path: string, alloc: runtime.Allocator) -> (pat: string, err: runtime.Allocator_Error) {
+	// `FindFirstFileW` fails past MAX_PATH (260 UTF-16 units) unless prefixed with `\\?\` and `\` separators.
+	base := path
+	owned_abs := false
+	is_ext := strings.has_prefix(path, `\\?\`)
+	is_drive := len(path) >= 3 && path[1] == ':' && os.is_path_separator(path[2])
+	is_unc := !is_ext && strings.has_prefix(path, `\\`)
+	if len(path) >= 200 && !is_ext && !is_drive && !is_unc {
+		if abs, aerr := os.get_absolute_path(path, alloc); aerr == nil && len(abs) > 0 {
+			base = abs
+			owned_abs = true
+			is_ext = strings.has_prefix(base, `\\?\`)
+			is_drive = len(base) >= 3 && base[1] == ':' && os.is_path_separator(base[2])
+			is_unc = !is_ext && strings.has_prefix(base, `\\`)
+		}
+	}
+	defer if owned_abs { delete(base, alloc) }
+
+	needs_prefix := len(base) >= 200 && !is_ext && (is_drive || is_unc)
+	sb: strings.Builder
+	strings.builder_init_len_cap(&sb, 0, len(base) + 12, alloc) or_return
+	defer if err != nil { strings.builder_destroy(&sb) }
+	if needs_prefix {
+		if is_unc {
+			strings.write_string(&sb, `\\?\UNC\`)
+			base = base[2:]
+		} else {
+			strings.write_string(&sb, `\\?\`)
+		}
+	}
+	prev_sep := false
+	for i in 0 ..< len(base) {
+		b := base[i]
+		if needs_prefix && b == '/' {
+			b = '\\'
+		}
+		if needs_prefix && b == '\\' {
+			if prev_sep { continue }
+			prev_sep = true
+		} else {
+			prev_sep = false
+		}
+		strings.write_byte(&sb, b)
+	}
+	if len(base) == 0 || !os.is_path_separator(base[len(base) - 1]) {
+		strings.write_byte(&sb, '\\')
+	}
+	strings.write_byte(&sb, '*')
+	return strings.to_string(sb), nil
+}
+
 @(private)
 walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dynamic]Walk_Dir_Entry, err: os.Error) {
-	infos, rerr := os.read_all_directory_by_path(path, alloc)
-	if rerr != nil {
-		return nil, rerr
+	pat, perr := win_find_pattern(path, alloc)
+	if perr != nil {
+		return nil, perr
 	}
-	defer os.file_info_slice_delete(infos, alloc)
-	entries = make([dynamic]Walk_Dir_Entry, 0, len(infos), alloc)
-	for fi in infos {
-		kind := Walk_Entry_Kind.Other
-		#partial switch fi.type {
-		case .Regular:   kind = .File
-		case .Directory: kind = .Dir
+	defer delete(pat, alloc)
+	wbuf := windows.utf8_to_utf16_alloc(pat, alloc)
+	if len(wbuf) == 0 {
+		return nil, os.General_Error.Invalid_Path
+	}
+	defer delete(wbuf, alloc)
+
+	data: windows.WIN32_FIND_DATAW
+	h := windows.FindFirstFileW(windows.wstring(raw_data(wbuf)), &data)
+	if h == windows.INVALID_HANDLE_VALUE {
+		werr := windows.GetLastError()
+		if werr == windows.ERROR_FILE_NOT_FOUND || werr == windows.ERROR_NO_MORE_FILES {
+			return make([dynamic]Walk_Dir_Entry, alloc), nil
 		}
-		if kind == .Other {
-			continue
+		return nil, os.Platform_Error(i32(werr))
+	}
+	defer windows.FindClose(h)
+
+	entries = make([dynamic]Walk_Dir_Entry, alloc)
+	for {
+		nlen := 0
+		for nlen < len(data.cFileName) && data.cFileName[nlen] != 0 {
+			nlen += 1
 		}
-		cloned, aerr := strings.clone(fi.name, alloc)
-		if aerr != nil {
-			for item in entries { delete(item.name, alloc) }
-			delete(entries)
-			return nil, aerr
+		is_dot := (nlen == 1 && data.cFileName[0] == '.') || (nlen == 2 && data.cFileName[0] == '.' && data.cFileName[1] == '.')
+		if !is_dot {
+			attrs := data.dwFileAttributes
+			// Skip all reparse points (symlinks, NTFS junctions, mount points) to avoid directory cycles.
+			if attrs & (windows.FILE_ATTRIBUTE_REPARSE_POINT | windows.FILE_ATTRIBUTE_DEVICE) == 0 {
+				kind := Walk_Entry_Kind.Dir if (attrs & windows.FILE_ATTRIBUTE_DIRECTORY != 0) else Walk_Entry_Kind.File
+				name, uerr := windows.utf16_to_utf8_alloc(data.cFileName[:nlen], alloc)
+				if uerr != nil {
+					for item in entries { delete(item.name, alloc) }
+					delete(entries)
+					return nil, uerr
+				}
+				append(&entries, Walk_Dir_Entry{name = name, kind = kind})
+			}
 		}
-		append(&entries, Walk_Dir_Entry{name = cloned, kind = kind})
+		if !windows.FindNextFileW(h, &data) {
+			werr := windows.GetLastError()
+			if werr != windows.ERROR_NO_MORE_FILES {
+				for item in entries { delete(item.name, alloc) }
+				delete(entries)
+				return nil, os.Platform_Error(i32(werr))
+			}
+			break
+		}
 	}
 	return entries, nil
 }

@@ -178,7 +178,7 @@ check_filter_paths :: proc(
 			fc.truncated = true
 			break
 		}
-		check_one_path(&fc, root_state, p.steps)
+		check_one_path(&fc, root_state, p.steps, p.attr)
 		if fc.err != nil { return {}, fc.err }
 	}
 
@@ -233,7 +233,7 @@ build_root_state :: proc(fc: ^Filter_Checker) -> State {
 }
 
 @(private = "file")
-check_one_path :: proc(fc: ^Filter_Checker, root: State, steps: []tape.Step) {
+check_one_path :: proc(fc: ^Filter_Checker, root: State, steps: []tape.Step, attr := "") {
 	st := root
 	for step, i in steps {
 		if st.kind == .Any || fc.err != nil { return }
@@ -251,6 +251,50 @@ check_one_path :: proc(fc: ^Filter_Checker, root: State, steps: []tape.Step) {
 		if !ok { return }
 		st = next
 	}
+	if len(attr) > 0 && st.kind == .Branches && fc.err == nil {
+		check_attr_step(fc, st, attr, steps)
+	}
+}
+
+// Validates a static XML attribute access (`.&attr`) against `rules.Node.attributes` across all reachable branches.
+// Sound-first: rejects only when every reachable branch constrains attributes and forbids `attr`.
+@(private = "file")
+check_attr_step :: proc(fc: ^Filter_Checker, st: State, attr: string, prefix: []tape.Step) {
+	if attr == "xmlns" || strings.has_prefix(attr, "xmlns:") || strings.has_prefix(attr, "xsi:") { return }
+	d := fc.desc
+	cands := make([dynamic]string, fc.scratch)
+	for br in st.branches {
+		branch_allows := true
+		for id in br {
+			n := &d.nodes[id]
+			ao, has_a := rules.node_attributes(n)
+			if !has_a { continue }
+			o := &d.objects[ao]
+			matched := false
+			for m in o.members {
+				if m.only_required { continue }
+				if m.name == attr {
+					matched = true
+					if m.node != rules.NONE && is_false_node(d, m.node) {
+						branch_allows = false
+					}
+					break
+				}
+				if m.name != "" && (m.node == rules.NONE || !is_false_node(d, m.node)) && !slice.contains(cands[:], m.name) {
+					append(&cands, m.name)
+				}
+			}
+			if !matched && o.additional != rules.NONE && is_false_node(d, o.additional) {
+				branch_allows = false
+			}
+			if !branch_allows { break }
+		}
+		if branch_allows { return }
+	}
+	at_step := strings.concatenate({"@", attr}, fc.scratch)
+	sugg := best_did_you_mean(attr, cands[:])
+	at_sugg := strings.concatenate({"@", sugg}, fc.scratch) if sugg != "" else ""
+	emit_unknown_member(fc, prefix, at_step, at_sugg)
 }
 
 // Expands `ids`, keeps satisfiable branches, and appends into `out` up to `fc.max_branches`.
@@ -436,17 +480,35 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 		has_array = true
 
 		if idx < 0 {
+			neg_mag := u64(0) - u64(i64(idx))
 			oob, oob_len := false, -1
+			has_items := false
 			for id in br {
 				n := &d.nodes[id]
-				if mi, has_mi := n.rules.max_items.?; has_mi && u64(-idx) > mi {
+				if mi, has_mi := n.rules.max_items.?; has_mi && neg_mag > mi {
 					oob = true
 					oob_len = int(mi) if (oob_len < 0 || int(mi) < oob_len) else oob_len
 				}
 				if n.array >= 0 {
 					arr := &d.arrays[n.array]
-					if len(arr.prefix) == 0 && arr.items != rules.NONE && is_false_node(d, arr.items) {
-						oob, oob_len = true, 0
+					if arr.items != rules.NONE {
+						has_items = true
+						if is_false_node(d, arr.items) && neg_mag > u64(len(arr.prefix)) {
+							oob = true
+							plen := len(arr.prefix)
+							oob_len = plen if (oob_len < 0 || plen < oob_len) else oob_len
+						}
+					}
+				}
+			}
+			if !has_items {
+				for id in br {
+					if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE && is_false_node(d, ui) {
+						plen := max_prefix_len_in_branch(d, br)
+						if neg_mag > u64(plen) {
+							oob = true
+							oob_len = plen if (oob_len < 0 || plen < oob_len) else oob_len
+						}
 					}
 				}
 			}

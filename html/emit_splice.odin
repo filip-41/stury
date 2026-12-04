@@ -1,7 +1,6 @@
 package html
 
 import "base:runtime"
-import "core:slice"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
@@ -22,12 +21,9 @@ Find_Hook :: ops_build.Finder
 
 @(private)
 Foster_Hold :: struct {
-	fact_at:     int,
-	counts_at:   int,
+	cp:          ops_build.Builder_Checkpoint,
+	steps_at:    u64,
 	ends_at:     int,
-	at:          tape.Node_Index,
-	last_closed: tape.Node_Index,
-	prev_val:    tape.Node_Index,
 	table_node:  u32,
 	parent_node: u32,
 	prev:        bool,
@@ -70,14 +66,9 @@ late_attrs_has :: #force_inline proc "contextless" (l: ^Late_Attrs) -> bool {
 }
 
 @(private)
-stream_builder_cursor :: #force_inline proc "contextless" (h: ^ops_build.Builder, s: hook.Regs) -> tape.Node_Index {
-	return tape.Node_Index((uintptr(s.a) - uintptr(raw_data(h.doc.nodes))) / size_of(tape.Node))
-}
-
-@(private)
 stream_open_cursor :: #force_inline proc "contextless" (h: ^$H, s: hook.Regs) -> tape.Node_Index {
 	when H == ops_build.Scanner {
-		return stream_builder_cursor(&h.b, s)
+		return ops_build.scanner_cursor(h, s)
 	} else {
 		return 0
 	}
@@ -86,10 +77,10 @@ stream_open_cursor :: #force_inline proc "contextless" (h: ^$H, s: hook.Regs) ->
 @(private)
 stream_open_val :: #force_inline proc "contextless" (h: ^$H, s: hook.Regs, prev_c: u64, prev_cursor: tape.Node_Index) -> tape.Node_Index {
 	if s.c > prev_c {
-		return tape.Node_Index(s.b >> 32)
+		return ops_build.builder_open_node(s)
 	}
 	when H == ops_build.Scanner {
-		cur := stream_builder_cursor(&h.b, s)
+		cur := ops_build.scanner_cursor(h, s)
 		if cur > prev_cursor {
 			return cur - 1
 		}
@@ -255,7 +246,7 @@ splice_late_facts :: proc(doc: ^tape.Document, l: ^Late_Attrs, allocator: runtim
 
 @(private)
 foster_hold_begin :: proc(
-	d: ^Stream_Driver(ops_build.Builder, false),
+	d: ^Stream_Driver(ops_build.Builder, $LAX),
 	$on: proc "contextless" (h: ^ops_build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	f: ^Stream_Frame,
 	tbl: u32,
@@ -271,18 +262,10 @@ foster_hold_begin :: proc(
 		}
 		f.opening = false
 	}
-	at := stream_builder_cursor(h, e.regs)
-	prev_val := at - 1 if at > 0 else tape.ROOT
-	if h.closed != tape.NO_NODE && h.closed + tape.Node_Index(h.doc.nodes[h.closed].n) == at {
-		prev_val = h.closed
-	}
 	d.hold = Foster_Hold {
-		fact_at     = len(h.doc.facts),
-		counts_at   = len(h.counts),
+		cp          = ops_build.builder_checkpoint(h, e.regs),
+		steps_at    = e.steps,
 		ends_at     = len(e.keep_state.ends) if e.keep_state != nil else 0,
-		at          = at,
-		last_closed = h.closed,
-		prev_val    = prev_val,
 		table_node  = tbl,
 		parent_node = parent,
 		prev        = f.prev,
@@ -301,17 +284,17 @@ foster_hold_begin :: proc(
 }
 
 @(private = "file")
-shift_node_idx :: #force_inline proc "contextless" (idx: ^tape.Node_Index, lo, mid, hi, run_len, table_len: tape.Node_Index) {
-	if idx^ >= lo && idx^ < mid {
-		idx^ += run_len
-	} else if idx^ >= mid && idx^ < hi {
-		idx^ -= table_len
+shift_node_idx :: #force_inline proc "contextless" (idx: ^tape.Node_Index, shift: ops_build.Builder_Shift) {
+	if idx^ >= shift.lo && idx^ < shift.mid {
+		idx^ += shift.prefix_len
+	} else if idx^ >= shift.mid && idx^ < shift.hi {
+		idx^ -= shift.body_len
 	}
 }
 
 @(private)
 foster_splice :: proc(
-	d: ^Stream_Driver(ops_build.Builder, false),
+	d: ^Stream_Driver(ops_build.Builder, $LAX),
 	$on: proc "contextless" (h: ^ops_build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 	hold: Foster_Hold,
 ) {
@@ -326,9 +309,11 @@ foster_splice :: proc(
 		return
 	}
 
-	nodes_from := stream_builder_cursor(h, e.regs)
-	facts_from := len(h.doc.facts)
-	h.closed = hold.last_closed
+	mid := ops_build.builder_splice_prefix(h, e.regs, hold.cp)
+	when LAX {
+		table_steps := hold.steps_at - e.steps
+		e.steps = hold.steps_at
+	}
 
 	stop_depth := d.sf.frame_len
 	pf := &d.sf.frames[stop_depth - 1]
@@ -370,51 +355,66 @@ foster_splice :: proc(
 	parent_node.first = tbl
 	tree_node(t, tbl).prev = 0
 
-	nodes_to := stream_builder_cursor(h, e.regs)
-	facts_to := len(h.doc.facts)
-	run_len := nodes_to - nodes_from
-	table_len := nodes_from - hold.at
+	when LAX {
+		if e.steps <= table_steps {
+			if at, ok := ops_build.builder_nth_object_lo(h, hold.cp.node, mid.node, e.steps); ok {
+				e.hi = at
+				e.steps = 0
+				e.stopped = true
+				return
+			}
+		}
+		e.steps -= table_steps
+	}
 
-	new_tbl_val := hold.at + run_len + 1
-	if run_len == 0 && facts_to == facts_from {
-		h.closed = new_tbl_val if (new_tbl_val < nodes_to && h.doc.nodes[new_tbl_val].kind == .Object) else tape.NO_NODE
+	shift := ops_build.builder_splice_commit(h, e.regs, hold.cp, mid)
+	if shift.prefix_len > 0 && e.keep_state != nil {
+		for &en in e.keep_state.ends[hold.ends_at:] {
+			shift_node_idx(&en.node, shift)
+		}
+	}
+}
+
+// Captures a speculative step-budget hit inside an open `<table>` so tokenization can finish the
+// table (reclaiming closed rows) and resolve the exact pre-order step offset against fostered siblings.
+@(private, cold)
+foster_capture_exceeded :: #force_no_inline proc "contextless" (d: ^Stream_Driver(ops_build.Builder, true)) {
+	d.hold_exceeded = true
+	d.hold_exceeded_at = d.e.hi
+	d.hold_nodes_from = ops_build.builder_cursor(d.e.h, d.e.regs)
+	d.e.stopped = false
+}
+
+// Resolves a captured step-budget hit once the held `<table>` closes (or at EOF), accounting for
+// any fostered `.Has_Elem` siblings inserted ahead of `<table>`.
+@(private, cold)
+foster_resolve_exceeded :: #force_no_inline proc "contextless" (d: ^Stream_Driver(ops_build.Builder, true)) {
+	t := d.t
+	e := &d.e
+	hold := d.hold
+	d.has_hold = false
+	d.hold_exceeded = false
+	parent_node := tree_node(t, hold.parent_node)
+	tbl := hold.table_node
+	e.steps = 0
+	e.stopped = true
+	if parent_node.first == tbl {
+		e.hi = d.hold_exceeded_at
 		return
 	}
-
-	if run_len > 0 {
-		slice.rotate_left(h.doc.nodes[hold.at:nodes_to], int(table_len))
+	at, hit, f_steps := count_steps_range(t, parent_node.first, tbl, hold.steps_at)
+	if hit {
+		e.hi = at
+		return
 	}
-
-	if facts_to > hold.fact_at {
-		for &f in h.doc.facts[hold.fact_at:facts_from] {
-			if f.node >= hold.at && f.node < nodes_from {
-				f.node += run_len
-			}
-		}
-		for &f in h.doc.facts[facts_from:facts_to] {
-			if f.kind == .Comment_Inline && f.node < nodes_from {
-				f.node = hold.prev_val
-			} else if f.node == nodes_to {
-				f.node = hold.at + run_len
-			} else if f.node >= nodes_from && f.node < nodes_to {
-				f.node -= table_len
-			}
-		}
-		if facts_to > facts_from && facts_from > hold.fact_at {
-			slice.rotate_left(h.doc.facts[hold.fact_at:facts_to], facts_from - hold.fact_at)
-		}
+	if f_steps == 0 {
+		e.hi = d.hold_exceeded_at
+		return
 	}
-
-	if run_len > 0 {
-		for &c in h.counts[hold.counts_at:] {
-			shift_node_idx(&c.node, hold.at, nodes_from, nodes_to, run_len, table_len)
-		}
-		if e.keep_state != nil {
-			for &en in e.keep_state.ends[hold.ends_at:] {
-				shift_node_idx(&en.node, hold.at, nodes_from, nodes_to, run_len, table_len)
-			}
-		}
+	rem := hold.steps_at - f_steps
+	if obj_lo, ok := ops_build.builder_nth_object_lo(e.h, hold.cp.node, d.hold_nodes_from, rem); ok {
+		e.hi = obj_lo
+	} else {
+		e.hi = d.hold_exceeded_at
 	}
-
-	h.closed = new_tbl_val if (new_tbl_val < nodes_to && h.doc.nodes[new_tbl_val].kind == .Object) else tape.NO_NODE
 }

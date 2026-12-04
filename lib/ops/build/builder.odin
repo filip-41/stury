@@ -17,9 +17,11 @@ Builder_Flag :: enum u8 {
 	May_Map,         // caller allowed OS virtual reservation (`reserve == true`, no budget); may upgrade on grow past 32 MiB
 }
 
-// Minimum node bound (`most`) at which OS virtual reservation activates on the default allocator (256 MiB of nodes).
+// Minimum node bound (`most`) at which OS virtual reservation activates upfront on the default heap: 256 MiB on
+// Darwin (libmalloc caches demand-paged blocks up to 256 MiB) and Linux (heap rooms upgrade to OS reservation on
+// grow past `LINUX_HEAP_TRIM_MAX_BYTES`), and 1 MiB (65,536 nodes) on Windows and BSDs.
 @(private)
-OS_RESERVE_MIN_NODES :: 16 << 20
+OS_RESERVE_MIN_NODES :: 16 << 20 when (ODIN_OS == .Darwin || ODIN_OS == .Linux) else 65_536
 
 @(private)
 Builder_Flags :: bit_set[Builder_Flag; u8]
@@ -132,9 +134,13 @@ builder_rooms_grow :: #force_inline proc "contextless" (h: rawptr, s: ^hook.Regs
 }
 
 // The index of the node `s` writes next.
-@(private)
 builder_cursor :: #force_inline proc "contextless" (b: ^Builder, s: hook.Regs) -> tape.Node_Index {
 	return builder_cursor_addr(b, s.a)
+}
+
+// The node index of the innermost currently open container held in hook register `s`.
+builder_open_node :: #force_inline proc "contextless" (s: hook.Regs) -> tape.Node_Index {
+	return tape.Node_Index(s.b >> 32)
 }
 
 // The index of the node at write pointer `a`.
@@ -724,6 +730,21 @@ builder_resize_nodes :: proc(h: ^Builder, s: hook.Regs, want, double: int, fatal
 	return s, true
 }
 
+// Node index an inline comment at write cursor `a` attaches to: the container closed last when no node was
+// stored after its subtree, else `a - 1` (or `ROOT` at cursor 0).
+// `#no_bounds_check` invariant: `h.closed` is `NO_NODE` or a valid node index in `h.doc.nodes` (including a
+// segment's scratch `before` node).
+@(private)
+builder_inline_target :: #force_inline proc "contextless" (h: ^Builder, a: tape.Node_Index) -> tape.Node_Index #no_bounds_check {
+	// `h.closed + Node_Index(nodes[h.closed].n)` intentionally uses wrapping `u32` arithmetic: `segment_start`
+	// stores `room[before].n = u32(first) - u32(before)` so `before + n == first` modulo 2^32.
+	node := a - 1 if a > 0 else tape.ROOT
+	if h.closed != tape.NO_NODE && h.closed + tape.Node_Index(h.doc.nodes[h.closed].n) == a {
+		node = h.closed
+	}
+	return node
+}
+
 // Stores fact token `t` as a fact of the node it describes. A comment, an instruction or a document type before a value
 // is placed on the node it marks when `builder_end` runs `builder_place_facts`, a tag, an attribute or a namespace is
 // the next node's, and a directive the root's. An attribute's marks are its token's. A tag number is read from its head
@@ -745,13 +766,7 @@ builder_fact :: #force_no_inline proc "contextless" (h: ^Builder, a_addr, b: u64
 	case .Directive:
 		node = tape.ROOT
 	case .Comment_Inline:
-		// The container closed last is the last value completed when no node was stored after its subtree.
-		// `h.closed + Node_Index(nodes[h.closed].n)` intentionally uses wrapping `u32` arithmetic: `segment_start`
-		// stores `room[before].n = u32(first) - u32(before)` so `before + n == first` modulo 2^32.
-		node = a - 1 if a > 0 else tape.ROOT
-		if h.closed != tape.NO_NODE && h.closed + tape.Node_Index(h.doc.nodes[h.closed].n) == a {
-			node = h.closed
-		}
+		node = builder_inline_target(h, a)
 	case .Comment_Foot, .Instruction_Foot:
 		node = tape.Node_Index(b >> 32)
 		// A key before the cursor with no value stored is a member of the innermost open container, when this walk
@@ -1054,9 +1069,14 @@ builder_finish_counts :: #force_no_inline proc(h: ^Builder) -> (res: []tape.Chil
 @(private = "file")
 builder_trim :: #force_inline proc(h: ^Builder, room: []$T, count: int) -> []T {
 	unused := len(room) - count
-	keeps_pages := (HEAP_KEEPS_PAGES || (ODIN_OS == .Linux && len(room) * size_of(T) <= LINUX_HEAP_TRIM_MAX_BYTES)) && h.doc.allocator.procedure == runtime.default_allocator_proc
-	if intrinsics.expect(h.budget != nil && unused > 0 || !keeps_pages && unused > count && unused * size_of(T) > ROOM_SLACK, false) {
+	if intrinsics.expect(h.budget != nil && unused > 0, false) {
 		return trim_resize(room, count, h.doc.allocator)
+	}
+	if intrinsics.expect(unused > count && unused * size_of(T) > ROOM_SLACK, false) {
+		keeps_pages := (HEAP_KEEPS_PAGES || (ODIN_OS == .Linux && len(room) * size_of(T) <= LINUX_HEAP_TRIM_MAX_BYTES)) && hook.is_thread_safe_heap(h.doc.allocator)
+		if !keeps_pages {
+			return trim_resize(room, count, h.doc.allocator)
+		}
 	}
 	return room[:count]
 }

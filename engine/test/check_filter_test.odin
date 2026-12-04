@@ -5,6 +5,7 @@ import "core:testing"
 import "stury:engine"
 import "stury:jq"
 import "stury:jsonpath"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
@@ -243,9 +244,9 @@ check_filter_patterns_arrays_tuples_and_slicing :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.errors[0].suggestion, "id")
 	}
 
-	// Closed tuple prefixItems bounds & element typing.
+	// Closed tuple prefixItems bounds & element typing (positive and negative indices).
 	{
-		r := check_jq_against_desc(t, `.pair[0], .pair[1], .pair[-1]`, sc.description)
+		r := check_jq_against_desc(t, `.pair[0], .pair[1], .pair[-1], .pair[-2]`, sc.description)
 		defer engine.filter_check_result_destroy(&r)
 		testing.expect(t, r.valid, "in-bounds tuple indices should pass")
 	}
@@ -255,6 +256,33 @@ check_filter_patterns_arrays_tuples_and_slicing :: proc(t: ^testing.T) {
 		testing.expect(t, !r.valid, "out-of-bounds tuple index should fail")
 		testing.expect_value(t, r.errors[0].kind, engine.Filter_Error_Kind.Index_Out_Of_Bounds)
 		testing.expect_value(t, r.errors[0].index, 2)
+		testing.expect_value(t, r.errors[0].tuple_len, 2)
+	}
+	{
+		r := check_jq_against_desc(t, `.pair[-3]`, sc.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expect(t, !r.valid, "out-of-bounds negative tuple index should fail")
+		testing.expect_value(t, r.errors[0].kind, engine.Filter_Error_Kind.Index_Out_Of_Bounds)
+		testing.expect_value(t, r.errors[0].index, -3)
+		testing.expect_value(t, r.errors[0].tuple_len, 2)
+	}
+	{
+		r := check_jp_against_desc(t, `$.pair[-3]`, sc.description)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expect(t, !r.valid, "jsonpath out-of-bounds negative tuple index should fail")
+		testing.expect_value(t, r.errors[0].kind, engine.Filter_Error_Kind.Index_Out_Of_Bounds)
+		testing.expect_value(t, r.errors[0].index, -3)
+		testing.expect_value(t, r.errors[0].tuple_len, 2)
+	}
+	{
+		// Extreme negative index (`min(i32)`) must not overflow magnitude computation on 32-bit targets.
+		steps := [2]tape.Step{tape.Name("pair"), tape.Index(int(min(i32)))}
+		paths := [1]query.Demand_Path{{steps = steps[:], grain = .Whole}}
+		r, cerr := engine.check_filter_paths(paths[:], sc.description, {lang = .Jq})
+		testing.expect_value(t, cerr, nil)
+		defer engine.filter_check_result_destroy(&r)
+		testing.expect(t, !r.valid, "min(i32) negative tuple index should fail without overflow")
+		testing.expect_value(t, r.errors[0].kind, engine.Filter_Error_Kind.Index_Out_Of_Bounds)
 		testing.expect_value(t, r.errors[0].tuple_len, 2)
 	}
 	{
@@ -446,15 +474,20 @@ check_filter_jq_and_jsonpath_constructs_and_guards :: proc(t: ^testing.T) {
 		`.items | map(.prcie)`,
 		`.items | sort_by(.prcie)`,
 		`.items[] | select(.prcie > 10) | .qty`,
-		`.usre.total = 1`,
 		`.total = .usre`,
+		`.extra //= .usre`,
+		`.count += .usre`,
+		`.a[.usre] = 1`,
+		`del(.user[.usre])`,
+		`.user as $u | .x |= $u.nmae`,
+		`if .user then .user.nmae else .user.name end`,
 	}) {
 		r := check_jq_against_desc(t, bad_q, sc.description)
 		defer engine.filter_check_result_destroy(&r)
 		testing.expectf(t, !r.valid, "expected jq filter %q to fail", bad_q)
 	}
 
-	// Guarded/optional accesses and constructed outputs must never false-positive.
+	// Guarded/optional accesses, del, auto-vivifying/compound updates, Kind_Filter, type guards, and constructed outputs must never false-positive.
 	for ok_q in ([]string{
 		`.maybe_missing?`,
 		`try .usre`,
@@ -463,8 +496,19 @@ check_filter_jq_and_jsonpath_constructs_and_guards :: proc(t: ^testing.T) {
 		`has("maybe_missing")`,
 		`{foo: 1} | .foo`,
 		`[1, 2] | .[0]`,
+		`del(.deprecated)`,
+		`del(.user.deprecated)`,
 		`.total = .user.score + 1`,
+		`.meta.version = "1"`,
+		`.extra //= "default"`,
+		`.count += 1`,
+		`.new |= 42`,
 		`.items[] | .total = .price * .qty`,
+		`def first_or_self: (arrays | .[0]) // .; first_or_self`,
+		`if type == "array" then .[0] else . end`,
+		`if type == "object" then .user.name else .[0] end`,
+		`select(type == "array") | .[0]`,
+		`if has("extra") then .extra else "none" end`,
 		`to_entries | from_entries`,
 		`with_entries(.key)`,
 		`walk(if type == "object" then . else . end)`,
@@ -634,4 +678,26 @@ check_filter_stury_facade :: proc(t: ^testing.T) {
 	testing.expect_value(t, e2, nil)
 	defer stury.destroy(&r2)
 	testing.expect(t, !r2.valid && len(r2.errors) == 1 && r2.errors[0].suggestion == "name", "stury.check_jsonpath_filter catches typo")
+
+	r3, e3 := stury.check_jq_filter_description(jqp, sc.description)
+	testing.expect_value(t, e3, nil)
+	defer stury.destroy(&r3)
+	testing.expect(t, !r3.valid && len(r3.errors) == 1 && r3.errors[0].suggestion == "name", "stury.check_jq_filter_description catches typo")
+
+	r4, e4 := stury.check_jsonpath_filter_description(jpp, sc.description)
+	testing.expect_value(t, e4, nil)
+	defer stury.destroy(&r4)
+	testing.expect(t, !r4.valid && len(r4.errors) == 1 && r4.errors[0].suggestion == "name", "stury.check_jsonpath_filter_description catches typo")
+
+	// Path depth truncation propagates `truncated = true` cleanly without false positives.
+	open_sc, oserr := stury.schema_compile(transmute([]u8)string(`{"type": "object"}`))
+	testing.expect_value(t, oserr.kind, schema.Error_Kind.None)
+	defer stury.destroy(open_sc)
+	deep_jq, djq_errs := stury.jq_compile(`.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a`)
+	testing.expect_value(t, len(djq_errs), 0)
+	defer stury.destroy(deep_jq)
+	r5, e5 := stury.check_jq_filter(deep_jq, open_sc)
+	testing.expect_value(t, e5, nil)
+	defer stury.destroy(&r5)
+	testing.expect(t, r5.valid && r5.truncated, "exceeding static depth cap sets truncated without false positive")
 }

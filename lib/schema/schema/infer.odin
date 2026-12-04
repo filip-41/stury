@@ -136,16 +136,7 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Description, runtime.Allocator_Error) {
 	if inf != nil && inf.refused { return {}, .Invalid_Argument }
 	if inf != nil && inf.failed { return {}, .Out_Of_Memory }
-	d := rules.Description {
-		nodes     = make([dynamic]rules.Node, allocator),
-		arrays    = make([dynamic]rules.Array, allocator),
-		objects   = make([dynamic]rules.Object, allocator),
-		texts     = make([dynamic]string, allocator),
-		anchors   = make([dynamic]rules.Anchor, allocator),
-		names     = make(map[rules.Node_Index]string, allocator),
-		bases     = make([dynamic]rules.Base, allocator),
-		allocator = allocator,
-	}
+	d := rules.description_init(allocator)
 	ok := false
 	defer if !ok { rules.description_destroy(&d) }
 

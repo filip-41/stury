@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private = "file")
-Walk_Op_Kind :: enum u8 { Visit, Push_Step, Pop_Step, Unvisit, Object_Shared, Object_Removed, Object_Added, Object_Tail }
+Walk_Op_Kind :: enum u8 { Visit, Push_Step, Pop_Step, Unvisit, Object_Shared, Object_Removed, Object_Added, Object_Tail, Attr_Shared, Attr_Removed, Attr_Added }
 
 // A `Push_Step` or `Pop_Step` with no `step` enters or leaves an arm, which names itself in `via`.
 @(private = "file")
@@ -139,9 +139,51 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 					emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), eff)
 				}
 			}
+		case .Attr_Shared, .Attr_Removed, .Attr_Added:
+			walk_attr_op(&w, op)
 		}
 	}
 	return w.out[:], w.truncated || w.forward.exhausted || w.backward.exhausted
+}
+
+@(private = "file", cold)
+walk_attr_op :: #force_no_inline proc(w: ^Walk, op: Walk_Op) {
+	#partial switch op.kind {
+	case .Attr_Shared:
+		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+		m, n := a.members[op.idx], b.members[op.other]
+		aname := strings.concatenate({"@", m.name}, w.scratch)
+		append(&w.path, tape.Name(aname))
+		if m.required != n.required {
+			emit(w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
+		}
+		pop(&w.path)
+		append(&w.ops, Walk_Op{kind = .Pop_Step, step = tape.Name(aname)})
+		append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
+		append(&w.ops, Walk_Op{kind = .Push_Step, step = tape.Name(aname)})
+	case .Attr_Removed:
+		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+		m := a.members[op.idx]
+		aname := strings.concatenate({"@", m.name}, w.scratch)
+		append(&w.path, tape.Name(aname))
+		if !m.only_required {
+			effect := relation(w, nodes_or_none(m.node, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
+			emit(w, "attributes", "defined", "", effect)
+		}
+		if m.required { emit(w, "required", "required", "", .Widens) }
+		pop(&w.path)
+	case .Attr_Added:
+		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+		n := b.members[op.idx]
+		aname := strings.concatenate({"@", n.name}, w.scratch)
+		append(&w.path, tape.Name(aname))
+		if !n.only_required {
+			effect := relation(w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
+			emit(w, "attributes", "", "defined", effect)
+		}
+		if n.required { emit(w, "required", "", "required", .Narrows) }
+		pop(&w.path)
+	}
 }
 
 @(private = "file")
@@ -232,6 +274,7 @@ visit_nodes :: proc(w: ^Walk, x, y: rules.Node_Index) {
 	}
 	array_changed(w, a.array, b.array)
 	object_changed(w, a.object, b.object)
+	if (a.attributes | b.attributes) != 0 { attrs_changed(w, a.attributes, b.attributes) }
 	slice.reverse(w.ops[mark:])
 }
 
@@ -489,4 +532,28 @@ object_changed :: proc(w: ^Walk, x, y: i32) {
 	}
 	queue_step(w, tape.All{}, a.additional, b.additional, "additionalProperties")
 	append(&w.ops, Walk_Op{kind = .Object_Tail, x = rules.Node_Index(x), y = rules.Node_Index(y)})
+}
+
+@(private = "file", cold)
+attrs_changed :: #force_no_inline proc(w: ^Walk, x_ref, y_ref: i32) {
+	if x_ref <= 0 && y_ref <= 0 { return }
+	x := x_ref - 1 if x_ref > 0 else i32(-1)
+	y := y_ref - 1 if y_ref > 0 else i32(-1)
+	a := &w.old.d.objects[x] if x >= 0 else &EMPTY_OBJECT
+	b := &w.new.d.objects[y] if y >= 0 else &EMPTY_OBJECT
+	in_a := member_names(a.members, w.scratch)
+	in_b := member_names(b.members, w.scratch)
+	for m, mi in a.members {
+		if k := first_named(&in_b, m.name); k >= 0 {
+			append(&w.ops, Walk_Op{kind = .Attr_Shared, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi), other = i32(k)})
+		} else {
+			append(&w.ops, Walk_Op{kind = .Attr_Removed, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi)})
+		}
+	}
+	for n, ni in b.members {
+		if first_named(&in_a, n.name) < 0 {
+			append(&w.ops, Walk_Op{kind = .Attr_Added, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(ni)})
+		}
+	}
+	queue_step(w, tape.All{}, a.additional, b.additional, "additionalAttributes")
 }

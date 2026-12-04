@@ -1016,6 +1016,288 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			check_stream_parity(t, fmt.tprintf("fostered_comments_table/b=%d", opts.budget.memory), fc_src, .Html, {}, opts)
 		}
 	}
+
+	@(test)
+	stream_steps_budget_bounds_peak_memory_and_matches_whole_tree :: proc(t: ^testing.T) {
+		testkit.deadline(t)
+		defer free_all(context.temp_allocator)
+
+		// Build large (~350 KiB) feed and single-giant-table documents.
+		feed_b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Feed</title></head><body><main>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Summary %d.</p></article>`, i, i, i, i)
+		}
+		strings.write_string(&feed_b, `</main></body></html>`)
+		feed_src := transmute([]u8)strings.to_string(feed_b)
+
+		tbl_b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>Table</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>reg</td><td>200</td><td>1.5</td></tr>`, i, i)
+		}
+		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
+		tbl_src := transmute([]u8)strings.to_string(tbl_b)
+
+		measure_peak :: proc(t: ^testing.T, label: string, fn: proc(a: runtime.Allocator)) -> i64 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			fn(mem.tracking_allocator(&track))
+			testing.expectf(t, track.current_memory_allocated == 0, "%s: leaked %d bytes", label, track.current_memory_allocated)
+			testing.expectf(t, len(track.bad_free_array) == 0, "%s: %d bad frees", label, len(track.bad_free_array))
+			return track.peak_memory_allocated
+		}
+
+		Step_Arg :: struct {
+			src:   []u8,
+			steps: u64,
+			err:   tape.Error,
+		}
+
+		// 1. `html.validate` with generous `budget.steps` stays O(depth) (< 64 KiB peak heap) on feed & table.
+		arg := Step_Arg{src = feed_src, steps = 1_000_000}
+		context.user_ptr = &arg
+		peak_val_feed_ok := measure_peak(t, "validate_steps_ok_feed", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			p.err = html.validate(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
+		})
+		testing.expect_value(t, arg.err, nil)
+		testing.expectf(t, peak_val_feed_ok < 64 * 1024, "validate(feed, steps=1M) peak=%d, expected < 64 KiB", peak_val_feed_ok)
+
+		arg = Step_Arg{src = tbl_src, steps = 1_000_000}
+		peak_val_tbl_ok := measure_peak(t, "validate_steps_ok_table", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			p.err = html.validate(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
+		})
+		testing.expect_value(t, arg.err, nil)
+		testing.expectf(t, peak_val_tbl_ok < 64 * 1024, "validate(table, steps=1M) peak=%d, expected < 64 KiB", peak_val_tbl_ok)
+
+		// 2. `html.validate` with tight `budget.steps` refuses cleanly with `.Steps` (exact `at` parity) in < 64 KiB.
+		for pair in ([2]struct { name: string, src: []u8 }{{"feed", feed_src}, {"table", tbl_src}}) {
+			wdoc, werr := html.internal_build_doc_whole(pair.src, .Html, {}, {budget = {steps = 50}}, context.allocator)
+			if werr == nil {
+				html.destroy(&wdoc)
+			}
+			wex, wis_ex := werr.(tape.Exceeded)
+			testing.expectf(t, wis_ex && wex.kind == .Steps, "%s: whole expected Exceeded{{.Steps}}, got %v", pair.name, werr)
+
+			arg = Step_Arg{src = pair.src, steps = 50}
+			peak_val_tight := measure_peak(t, fmt.tprintf("validate_steps_tight_%s", pair.name), proc(a: runtime.Allocator) {
+				p := (^Step_Arg)(context.user_ptr)
+				p.err = html.validate(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
+			})
+			testing.expect_value(t, arg.err, werr)
+			testing.expectf(t, peak_val_tight < 64 * 1024, "validate(%s, steps=50) peak=%d, expected < 64 KiB", pair.name, peak_val_tight)
+		}
+
+		// 3. `html.build` with generous `budget.steps` keeps `foster_splice` active (drastically lower peak RAM than whole-tree).
+		arg = Step_Arg{src = tbl_src, steps = 1_000_000}
+		peak_build_stream := measure_peak(t, "build_steps_ok_table", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			doc, err := html.build(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
+			p.err = err
+			if err == nil {
+				html.destroy(&doc)
+			}
+		})
+		testing.expect_value(t, arg.err, nil)
+		peak_build_whole := measure_peak(t, "build_whole_steps_ok_table", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			doc, err := html.internal_build_doc_whole(p.src, .Html, {}, {budget = {steps = p.steps}, scratch = a}, a)
+			p.err = err
+			if err == nil {
+				html.destroy(&doc)
+			}
+		})
+		testing.expect_value(t, arg.err, nil)
+		testing.expectf(t, peak_build_stream * 100 < peak_build_whole * 65, "table build(steps=1M) peak: stream=%d whole=%d (expected >35%% drop)", peak_build_stream, peak_build_whole)
+
+		// 4. `html.build` with tight `budget.steps` on giant table refuses cleanly with `.Steps` in bounded RAM
+		//    (reclaiming closed rows while waiting for `</table>` — only `Builder`'s initial node room + O(depth) tree).
+		arg = Step_Arg{src = tbl_src, steps = 50}
+		peak_build_tight := measure_peak(t, "build_steps_tight_table", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			doc, err := html.build(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
+			p.err = err
+			if err == nil {
+				html.destroy(&doc)
+			}
+		})
+		stream_tight_err := arg.err
+		peak_build_whole_tight := measure_peak(t, "build_whole_steps_tight_table", proc(a: runtime.Allocator) {
+			p := (^Step_Arg)(context.user_ptr)
+			doc, err := html.internal_build_doc_whole(p.src, .Html, {}, {budget = {steps = p.steps}, scratch = a}, a)
+			p.err = err
+			if err == nil {
+				html.destroy(&doc)
+			}
+		})
+		testing.expect_value(t, stream_tight_err, arg.err)
+		testing.expectf(t, peak_build_tight * 100 < peak_build_whole_tight * 50, "build(table, steps=50) peak: stream=%d whole=%d (expected >50%% drop)", peak_build_tight, peak_build_whole_tight)
+
+		// 5. Exact step-budget parity on fostered tables (hitting before, inside fostered elements, early rows,
+		//    row 80 past inline hold buffer, and passing), plus frameset/adoption/select/parse-error precedence.
+		foster_rows := strings.repeat(`<tr class="r"><td>a</td><td>b</td></tr>`, 120, context.temp_allocator)
+		foster_tbl := transmute([]u8)fmt.tprintf(
+			`<!DOCTYPE html><body><table>%s<div><section><p>foster1</p></section></div><p>leaf-foster</p><tr><td>tail</td></tr></table></body>`,
+			foster_rows,
+		)
+		for lim in ([?]u64{1, 2, 3, 4, 5, 6, 7, 10, 50, 80, 120, 125, 130, 500}) {
+			for mem_lim in ([?]u64{0, 8 << 20}) {
+				opts := html.Options{budget = {steps = lim, memory = mem_lim}}
+				check_stream_parity(t, fmt.tprintf("foster_steps/%d/m=%d", lim, mem_lim), foster_tbl, .Html, {}, opts)
+				wdoc, werr := html.internal_build_doc_whole(foster_tbl, .Html, {}, opts, context.allocator)
+				if werr == nil {
+					html.destroy(&wdoc)
+				}
+				verr := html.validate(foster_tbl, .Html, opts, context.allocator)
+				if werr != nil {
+					testing.expectf(t, verr == werr, "validate foster_steps/%d/m=%d: got=%v want=%v", lim, mem_lim, verr, werr)
+				} else {
+					// `foster_tbl` has foster-parented elements (HTML5 parse error) when step budget passes.
+					_, is_fault := verr.(tape.Fault)
+					testing.expectf(t, is_fault, "validate foster_steps/%d/m=%d: expected parse fault when steps pass, got=%v", lim, mem_lim, verr)
+				}
+			}
+		}
+
+		// Fostered leaf-only (0 fostered `.Has_Elem`s) + tight step budget inside table.
+		foster_leaf := transmute([]u8)fmt.tprintf(
+			`<!DOCTYPE html><body><table>%s<p>leaf-only</p><tr><td>z</td></tr></table></body>`,
+			foster_rows,
+		)
+		for lim in ([?]u64{3, 4, 5, 80, 200}) {
+			opts := html.Options{budget = {steps = lim}}
+			check_stream_parity(t, fmt.tprintf("foster_leaf_steps/%d", lim), foster_leaf, .Html, {}, opts)
+			wdoc, werr := html.internal_build_doc_whole(foster_leaf, .Html, {}, opts, context.allocator)
+			if werr == nil {
+				html.destroy(&wdoc)
+			}
+			verr := html.validate(foster_leaf, .Html, opts, context.allocator)
+			if werr != nil {
+				testing.expect_value(t, verr, werr)
+			}
+		}
+
+		// `frameset_ok` unlinking `body`, adoption agency, and `<select>` with step budgets.
+		tricky_steps := [?]string {
+			fmt.tprintf(`<!DOCTYPE html><html><head><title>fs</title></head><body>%s<frameset cols="50%%,50%%"><frame src="a"><frame src="b"></frameset></html>`, strings.repeat(`<div></div>`, 110, context.temp_allocator)),
+			fmt.tprintf(`<!DOCTYPE html><body>%s<b><p>x</b>y</p>%s</body>`, strings.repeat(`<p>a</p>`, 110, context.temp_allocator), strings.repeat(`<p>b</p>`, 110, context.temp_allocator)),
+			fmt.tprintf(`<!DOCTYPE html><body><select>%s<option selected><b>x</b></option><button><selectedcontent></selectedcontent></button></select></body>`, strings.repeat(`<option>o</option>`, 110, context.temp_allocator)),
+		}
+		for s, idx in tricky_steps {
+			src := transmute([]u8)s
+			for lim in ([?]u64{1, 2, 3, 4, 5, 6, 10, 500}) {
+				opts := html.Options{budget = {steps = lim}}
+				check_stream_parity(t, fmt.tprintf("tricky_steps/%d/s=%d", idx, lim), src, .Html, {}, opts)
+				wdoc, werr := html.internal_build_doc_whole(src, .Html, {}, opts, context.allocator)
+				if werr == nil {
+					html.destroy(&wdoc)
+				}
+				verr := html.validate(src, .Html, opts, context.allocator)
+				if werr != nil {
+					testing.expectf(t, verr == werr, "validate tricky_steps/%d/s=%d: got=%v want=%v", idx, lim, verr, werr)
+				}
+			}
+		}
+	}
+
+	@(test)
+	stream_validate_pieces_bounds_peak_memory_and_matches_whole_text :: proc(t: ^testing.T) {
+		testkit.deadline(t)
+		defer free_all(context.temp_allocator)
+
+		feed_b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Pieces</title></head><body><main>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Body %d &amp; café.</p></article>`, i, i, i, i)
+		}
+		strings.write_string(&feed_b, `</main></body></html>`)
+		feed_src := transmute([]u8)strings.to_string(feed_b)
+
+		tbl_b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>PiecesTbl</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>200</td><td>ok</td></tr>`, i, i)
+		}
+		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
+		tbl_src := transmute([]u8)strings.to_string(tbl_b)
+
+		run_pieces_validate :: proc(src: []u8, chunk_size: int, opts: html.Options, alloc: runtime.Allocator) -> (err: tape.Error, max_retained: u64) {
+			p: tape.Pieces
+			p.allocator = alloc
+			defer tape.destroy(&p)
+			o := opts
+			o.pieces = &p
+			to := u64(0)
+			for {
+				next_to := min(to + u64(chunk_size), u64(len(src)))
+				p.from = p.keep
+				p.last = next_to == u64(len(src))
+				win := make([]u8, int(next_to - p.from), alloc)
+				copy(win, src[p.from:next_to])
+				err = html.validate(win, .Html, o, alloc)
+				delete(win, alloc)
+				to = next_to
+				if err != nil || !p.more {
+					break
+				}
+				if retained := to - p.keep; retained > max_retained {
+					max_retained = retained
+				}
+			}
+			return
+		}
+
+		// 1. Peak heap (including sliding window + Piece + Html_Tree + Validate_State) stays O(depth) (< 64 KiB)
+		//    across both feed and 2,000-row table, with `steps = 0`, `steps = 1_000_000`, and `steps = 50`.
+		Case :: struct {
+			name:  string,
+			src:   []u8,
+			steps: u64,
+		}
+		cases := [?]Case {
+			{"feed/no_steps", feed_src, 0},
+			{"feed/steps_1M", feed_src, 1_000_000},
+			{"feed/steps_50", feed_src, 50},
+			{"table/no_steps", tbl_src, 0},
+			{"table/steps_1M", tbl_src, 1_000_000},
+			{"table/steps_50", tbl_src, 50},
+		}
+		for c in cases {
+			opts := html.Options{budget = {steps = c.steps}}
+			want := html.validate(c.src, .Html, opts, context.allocator)
+
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			ta := mem.tracking_allocator(&track)
+			got, max_ret := run_pieces_validate(c.src, 1024, opts, ta)
+			peak := track.peak_memory_allocated
+			leaked := track.current_memory_allocated
+			bad_frees := len(track.bad_free_array)
+			mem.tracking_allocator_destroy(&track)
+
+			testing.expectf(t, got == want, "pieces validate %s: got=%v want=%v", c.name, got, want)
+			testing.expectf(t, max_ret < 4096, "pieces validate %s: max_retained=%d, expected < 4096", c.name, max_ret)
+			testing.expectf(t, peak < 64 * 1024, "pieces validate %s: peak=%d bytes, expected < 64 KiB", c.name, peak)
+			testing.expectf(t, leaked == 0, "pieces validate %s: leaked %d bytes", c.name, leaked)
+			testing.expectf(t, bad_frees == 0, "pieces validate %s: %d bad frees", c.name, bad_frees)
+		}
+
+		// 2. Fostered table parity in `validate` with `opts.pieces` (exercising `hold_spill` past entry 64).
+		foster_rows := strings.repeat(`<tr class="r"><td>a</td><td>b</td></tr>`, 120, context.temp_allocator)
+		foster_tbl := transmute([]u8)fmt.tprintf(
+			`<!DOCTYPE html><body><table>%s<div><section><p>foster</p></section></div><tr><td>z</td></tr></table></body>`,
+			foster_rows,
+		)
+		for lim in ([?]u64{0, 1, 4, 5, 6, 80, 125, 500}) {
+			opts := html.Options{budget = {steps = lim}}
+			want := html.validate(foster_tbl, .Html, opts, context.allocator)
+			got, _ := run_pieces_validate(foster_tbl, 512, opts, context.allocator)
+			testing.expectf(t, got == want, "pieces validate foster/steps=%d: got=%v want=%v", lim, got, want)
+		}
+	}
 } else {
 	_ :: runtime
 	_ :: fmt

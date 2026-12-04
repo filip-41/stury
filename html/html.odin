@@ -14,8 +14,8 @@ READ_STACK :: 48 * 1024
 validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
 	switch spec {
-	case .Html:     return validate_pieces(src, .Html, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Html, tape.read_lax(opts), opts, {}, allocator)
-	case .Fragment: return validate_pieces(src, .Fragment, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Fragment, tape.read_lax(opts), opts, {}, allocator)
+	case .Html:     return validate_pieces(src, .Html, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Html, opts, {}, allocator)
+	case .Fragment: return validate_pieces(src, .Fragment, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, {}, allocator)
 	}
 	return tape.Bad_Option{"spec"}
 }
@@ -23,7 +23,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, 
 @(require_results)
 validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
-	return validate_pieces(src, .Fragment, opts, fopts, allocator) if opts.pieces != nil else validate_as(src, .Fragment, tape.read_lax(opts), opts, fopts, allocator)
+	return validate_pieces(src, .Fragment, opts, fopts, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, fopts, allocator)
 }
 
 @(require_results)
@@ -125,7 +125,7 @@ parse_error_fault :: proc "contextless" (first: Parse_Error) -> tape.Fault {
 }
 
 @(private)
-validate_as :: proc(src: []u8, $S: Spec, lax: bool, opts: Options, fopts: Fragment_Options, allocator: runtime.Allocator) -> tape.Error {
+validate_as :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options, allocator: runtime.Allocator) -> tape.Error {
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return e }
 	if !tape.validate_dups(&FORMATS[S], opts) { return tape.Bad_Option{"dups"} }
 	m: hook.Read_Budget
@@ -133,18 +133,9 @@ validate_as :: proc(src: []u8, $S: Spec, lax: bool, opts: Options, fopts: Fragme
 	scratch_local: hook.Memory_Budget
 	tree_alloc := hook.scratch(opts, a, &scratch_local)
 	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
-	if !lax {
-		first_err, has_err, terr := validate_tree_stream(src, tree_spec, opts, fopts, tree_alloc)
-		if terr != nil { return hook.memory_budget_error(&m.main, hook.memory_budget_error(&scratch_local, terr)) }
-		return parse_error_fault(first_err) if has_err else nil
-	}
-	t, terr := build_tree(src, tree_spec, opts, fopts, 0, tree_alloc, .First)
+	first_err, has_err, terr := validate_tree_stream(src, tree_spec, opts, fopts, tree_alloc)
 	if terr != nil { return hook.memory_budget_error(&m.main, hook.memory_budget_error(&scratch_local, terr)) }
-	defer tree_destroy(&t)
-	if at, exceeded := check_tree_steps(&t, tree_spec, tape.read_steps(opts)); exceeded {
-		return tape.Exceeded{at = at, kind = .Steps}
-	}
-	return parse_error_fault(t.errors[0]) if len(t.errors) > 0 else nil
+	return parse_error_fault(first_err) if has_err else nil
 }
 
 @(private)
@@ -235,7 +226,7 @@ build_doc_with :: proc(src: []u8, spec: Spec, opts: Options, fopts: Fragment_Opt
 		root_close, werr, _ := hook.walk_error(r, &RULES)
 		return root_close, hook.memory_budget_error(&bctx.scratch_local, hook.memory_budget_error(&tree_local, werr)), false
 	}
-	return build.read_build(src, &FORMATS[spec], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = false)
+	return build.read_build(src, &FORMATS[spec], &RULES, opts, caller, node_bound, walk, build_finish, bytes_per_node = 10, reserve = true)
 }
 
 @(private)

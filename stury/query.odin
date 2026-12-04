@@ -621,11 +621,16 @@ check_jq_filter :: proc(
 	if prog == nil || prog.prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	paths := jq.static_paths(prog.prog, allocator) or_return
+	trunc := false
+	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
 	defer query.destroy_demand_paths(paths, allocator)
 	o := opts
 	o.lang = .Jq
-	return engine.check_filter_paths(paths, compiled.description, o, allocator)
+	res, err = engine.check_filter_paths(paths, compiled.description, o, allocator)
+	if err == nil && trunc {
+		res.truncated = true
+	}
+	return res, err
 }
 
 // Statically checks compiled JSONPath program `prog` against compiled schema `compiled`.
@@ -639,11 +644,16 @@ check_jsonpath_filter :: proc(
 	if prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	paths := jsonpath.static_paths(prog, allocator) or_return
+	trunc := false
+	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
 	defer query.destroy_demand_paths(paths, allocator)
 	o := opts
 	o.lang = .Jsonpath
-	return engine.check_filter_paths(paths, compiled.description, o, allocator)
+	res, err = engine.check_filter_paths(paths, compiled.description, o, allocator)
+	if err == nil && trunc {
+		res.truncated = true
+	}
+	return res, err
 }
 
 // Statically checks compiled jq program `prog` against a raw `rules.Description`.
@@ -657,9 +667,37 @@ check_jq_filter_description :: proc(
 	if prog == nil || prog.prog == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	paths := jq.static_paths(prog.prog, allocator) or_return
+	trunc := false
+	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
 	defer query.destroy_demand_paths(paths, allocator)
 	o := opts
 	o.lang = .Jq
-	return engine.check_filter_paths(paths, desc, o, allocator)
+	res, err = engine.check_filter_paths(paths, desc, o, allocator)
+	if err == nil && trunc {
+		res.truncated = true
+	}
+	return res, err
+}
+
+// Statically checks compiled JSONPath program `prog` against a raw `rules.Description`.
+@(require_results)
+check_jsonpath_filter_description :: proc(
+	prog: ^Jsonpath_Program,
+	desc: ^rules.Description,
+	opts := Filter_Check_Options{},
+	allocator := context.allocator,
+) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
+	if prog == nil {
+		return {valid = true, allocator = allocator}, nil
+	}
+	trunc := false
+	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
+	defer query.destroy_demand_paths(paths, allocator)
+	o := opts
+	o.lang = .Jsonpath
+	res, err = engine.check_filter_paths(paths, desc, o, allocator)
+	if err == nil && trunc {
+		res.truncated = true
+	}
+	return res, err
 }
