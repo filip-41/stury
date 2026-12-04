@@ -118,8 +118,11 @@ copy_tree :: proc(t: ^Html_Tree, n, parent: u32) {
 	for len(stack) > 0 && !t.oom {
 		item := pop(&stack)
 		c := tree_node(t, item.src)^
+		if c.kind == .Element && c.b > 0 {
+			t.attrs_floor = max(t.attrs_floor, c.a + c.b)
+		}
 		c.parent, c.first, c.last, c.prev, c.next = 0, 0, 0, 0, 0
-		c.flags = c.flags - {.Open, .Moved, .Has_Elem} + {.Cloned}
+		c.flags = c.flags - {.Open, .Moved, .Has_Elem, .In_Active} + {.Cloned}
 		if c.kind == .Text {
 			first := add_piece(t, t.pieces[c.a].span)
 			if t.oom {

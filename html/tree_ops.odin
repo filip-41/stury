@@ -1,5 +1,8 @@
 package html
 
+import "base:intrinsics"
+import "base:runtime"
+
 // HTML5 tree-construction stack operations, scope checks, element/text insertion, and adoption agency.
 
 @(private)
@@ -13,8 +16,15 @@ current_node :: #force_inline proc(t: ^Html_Tree) -> ^Tree_Node {
 }
 
 @(private)
-stack_track_push :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32) {
-	node := tree_node(t, n)
+clear_frameset_ok :: #force_inline proc "contextless" (t: ^Html_Tree) {
+	if t.frameset_ok {
+		t.frameset_ok = false
+		t.close_gen += 1
+	}
+}
+
+@(private)
+stack_track_push_node :: #force_inline proc "contextless" (t: ^Html_Tree, node: ^Tree_Node) {
 	if node.ns == .Html {
 		t.tag_counts[node.tag] += 1
 		t.open_tags += {node.tag}
@@ -22,8 +32,7 @@ stack_track_push :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32) {
 }
 
 @(private)
-stack_track_pop :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32) {
-	node := tree_node(t, n)
+stack_track_pop_node :: #force_inline proc "contextless" (t: ^Html_Tree, node: ^Tree_Node) {
 	if node.ns == .Html {
 		c := t.tag_counts[node.tag]
 		if c <= 1 {
@@ -45,8 +54,9 @@ push :: proc(t: ^Html_Tree, n: u32) -> bool {
 		t.oom = true
 		return false
 	}
-	stack_track_push(t, n)
-	tree_node(t, n).flags += {.Open}
+	node := tree_node(t, n)
+	stack_track_push_node(t, node)
+	node.flags += {.Open}
 	taken(t)
 	return true
 }
@@ -61,27 +71,37 @@ taken :: #force_inline proc "contextless" (t: ^Html_Tree) {
 @(private)
 pop_current :: #force_inline proc(t: ^Html_Tree) {
 	n := pop(&t.stack)
-	unstacked(t, n)
-	if tree_node(t, n).tag == .Option && t.selected {
+	node := unstacked(t, n)
+	if len(t.stack) > 0 {
+		t.reclaim_from = min(t.reclaim_from, len(t.stack) - 1)
+	}
+	if node.tag == .Option && t.selected {
 		show_selected_option(t, n)
 	}
 }
 
 @(private)
-unstacked :: #force_inline proc(t: ^Html_Tree, n: u32) {
-	stack_track_pop(t, n)
-	taken(t)
+unstacked :: #force_inline proc(t: ^Html_Tree, n: u32) -> ^Tree_Node {
 	node := tree_node(t, n)
+	stack_track_pop_node(t, node)
+	taken(t)
 	node.flags -= {.Open}
 	if node.ns != .Html {
 		t.foreign_open -= 1
 	}
-	ended(t, n)
+	// A closed fostered element (or its descendants) sits outside the emitter's current open frontier;
+	// protect its attribute slices until EOF so dead-attribute compaction cannot truncate them.
+	if intrinsics.expect(.Moved in node.flags, false) {
+		t.attrs_floor = max(t.attrs_floor, u32(len(t.attrs)))
+		t.reclaim_from = 0
+	}
+	ended_node(t, node)
+	t.close_gen += 1
+	return node
 }
 
 @(private)
-ended :: proc "contextless" (t: ^Html_Tree, n: u32) {
-	node := tree_node(t, n)
+ended_node :: proc "contextless" (t: ^Html_Tree, node: ^Tree_Node) {
 	end := t.at
 	if tok := t.tok; tok != nil && tok.kind == .End_Tag && node.tag == t.tag && (node.tag != .Other || names_equal_tree(t, node_name(node), tok.name)) {
 		end = tok.hi
@@ -106,9 +126,15 @@ pop_to :: proc(t: ^Html_Tree, depth: int) {
 @(private)
 pop_until :: proc(t: ^Html_Tree, tags: Tags) {
 	for len(t.stack) > 0 {
-		n := current_node(t)
-		pop_current(t)
-		if n.tag in tags && n.ns == .Html {
+		n := pop(&t.stack)
+		node := unstacked(t, n)
+		if len(t.stack) > 0 {
+			t.reclaim_from = min(t.reclaim_from, len(t.stack) - 1)
+		}
+		if node.tag == .Option && t.selected {
+			show_selected_option(t, n)
+		}
+		if node.tag in tags && node.ns == .Html {
 			return
 		}
 	}
@@ -119,7 +145,8 @@ remove_from_stack :: proc(t: ^Html_Tree, n: u32) {
 	#reverse for m, i in t.stack {
 		if m == n {
 			ordered_remove(&t.stack, i)
-			unstacked(t, n)
+			_ = unstacked(t, n)
+			t.reclaim_from = min(t.reclaim_from, max(i - 1, 0))
 			return
 		}
 	}
@@ -271,7 +298,11 @@ insert_node :: proc(t: ^Html_Tree, n: u32) -> bool {
 	parent, before, fostered := place(t)
 	link(t, parent, n, before)
 	if fostered {
-		tree_node(t, n).flags += {.Moved}
+		nn := tree_node(t, n)
+		nn.flags += {.Moved}
+		if nn.b > 0 {
+			t.attrs_floor = max(t.attrs_floor, nn.a + nn.b)
+		}
 	}
 	return push(t, n)
 }
@@ -300,13 +331,14 @@ insert_text :: proc(t: ^Html_Tree, s: Span) {
 		return
 	}
 	parent, before, fostered := place(t)
-	if tree_node(t, parent).kind == .Document {
+	pn := tree_node(t, parent)
+	if pn.kind == .Document {
 		return
 	}
 	if t.tail == 0 || space_prefix(t, s) < s.n {
 		t.taken_to = max(t.taken_to, s.lo + u64(s.n))
 	}
-	prev := tree_node(t, before).prev if before != 0 else tree_node(t, parent).last
+	prev := tree_node(t, before).prev if before != 0 else pn.last
 	if prev != 0 && tree_node(t, prev).kind == .Text {
 		extend_text(t, prev, s)
 		return
@@ -318,13 +350,31 @@ insert_text :: proc(t: ^Html_Tree, s: Span) {
 	}
 }
 
-@(private)
-add_piece :: proc(t: ^Html_Tree, s: Span) -> u32 {
+@(private, cold)
+add_piece_grow :: #force_no_inline proc(t: ^Html_Tree, s: Span) -> u32 {
 	if _, err := append(&t.pieces, Text_Piece{span = s}); err != nil {
 		t.oom = true
 		return 0
 	}
 	return u32(len(t.pieces) - 1)
+}
+
+// `#no_bounds_check` invariant: `t.free_piece` holds valid indices in `1..<len(t.pieces)`,
+// and the fast append path checks `n < cap(t.pieces)` before writing `t.pieces[n]`.
+@(private)
+add_piece :: #force_inline proc(t: ^Html_Tree, s: Span) -> u32 #no_bounds_check {
+	if p := t.free_piece; p != 0 {
+		t.free_piece = t.pieces[p].next
+		t.pieces[p] = Text_Piece{span = s}
+		return p
+	}
+	n := len(t.pieces)
+	if intrinsics.expect(n < cap(t.pieces), true) {
+		(^runtime.Raw_Dynamic_Array)(&t.pieces).len = n + 1
+		t.pieces[n] = Text_Piece{span = s}
+		return u32(n)
+	}
+	return add_piece_grow(t, s)
 }
 
 @(private)
@@ -395,6 +445,8 @@ merge_attrs :: proc(t: ^Html_Tree, n: u32, tok: ^Html_Token) {
 			return
 		}
 		tree_node(t, n).b += 1
+		t.merged_attrs = true
+		t.close_gen += 1
 		taken(t)
 	}
 }
@@ -465,27 +517,49 @@ same_attrs :: proc(t: ^Html_Tree, x, y: ^Tree_Node) -> bool {
 }
 
 @(private)
+active_remove :: #force_inline proc(t: ^Html_Tree, i: int) {
+	if e := t.active[i]; e != 0 {
+		tree_node(t, e).flags -= {.In_Active}
+	}
+	ordered_remove(&t.active, i)
+}
+
+@(private)
+active_replace :: #force_inline proc(t: ^Html_Tree, i: int, c: u32) {
+	if e := t.active[i]; e != 0 {
+		tree_node(t, e).flags -= {.In_Active}
+	}
+	t.active[i] = c
+	if c != 0 {
+		tree_node(t, c).flags += {.In_Active}
+	}
+}
+
+@(private)
 push_active :: proc(t: ^Html_Tree, n: u32) {
 	if n == 0 || t.oom || t.too_deep {
 		return
 	}
 	same, earliest := 0, -1
+	y := tree_node(t, n)
 	#reverse for e, i in t.active {
 		if e == 0 {
 			break
 		}
-		x, y := tree_node(t, e), tree_node(t, n)
+		x := tree_node(t, e)
 		if x.tag == y.tag && x.ns == y.ns && (x.tag != .Other || names_equal_tree(t, node_name(x), node_name(y))) && same_attrs(t, x, y) {
 			same += 1
 			earliest = i
 		}
 	}
 	if same >= 3 {
-		ordered_remove(&t.active, earliest)
+		active_remove(t, earliest)
 	}
 	if _, err := append(&t.active, n); err != nil {
 		t.oom = true
+		return
 	}
+	y.flags += {.In_Active}
 }
 
 @(private)
@@ -498,9 +572,11 @@ push_marker :: proc(t: ^Html_Tree) {
 @(private)
 clear_to_marker :: proc(t: ^Html_Tree) {
 	for len(t.active) > 0 {
-		if pop(&t.active) == 0 {
+		e := pop(&t.active)
+		if e == 0 {
 			return
 		}
+		tree_node(t, e).flags -= {.In_Active}
 	}
 }
 
@@ -551,14 +627,14 @@ reconstruct :: proc(t: ^Html_Tree) {
 		if c == 0 || !insert_node(t, c) {
 			break
 		}
-		t.active[i] = c
+		active_replace(t, i, c)
 	}
 	t.taken_to = taken_to
 }
 
 @(private)
 adoption_agency :: proc(t: ^Html_Tree, tag: Tag) -> (other: bool) {
-	if n := current_node(t); is_html(n, tag) && active_index(t, current(t)) < 0 {
+	if n := current_node(t); is_html(n, tag) && .In_Active not_in n.flags {
 		pop_current(t)
 		return false
 	}
@@ -571,7 +647,7 @@ adoption_agency :: proc(t: ^Html_Tree, tag: Tag) -> (other: bool) {
 		si := stack_index(t, formatting)
 		if si < 0 {
 			misplaced(t, .Misnested_Tag)
-			ordered_remove(&t.active, fi)
+			active_remove(t, fi)
 			return false
 		}
 		if !node_in_scope(t, formatting) {
@@ -590,7 +666,7 @@ adoption_agency :: proc(t: ^Html_Tree, tag: Tag) -> (other: bool) {
 		}
 		if furthest == 0 {
 			pop_to(t, si)
-			ordered_remove(&t.active, fi)
+			active_remove(t, fi)
 			return false
 		}
 		common := t.stack[si - 1]
@@ -605,25 +681,28 @@ adoption_agency :: proc(t: ^Html_Tree, tag: Tag) -> (other: bool) {
 			}
 			ai := active_index(t, node)
 			if inner > 3 && ai >= 0 {
-				ordered_remove(&t.active, ai)
+				active_remove(t, ai)
 				ai = -1
 			}
 			if ai < 0 {
 				ordered_remove(&t.stack, ni)
-				unstacked(t, node)
+				_ = unstacked(t, node)
 				continue
 			}
 			c := clone_node(t, node)
 			if t.oom {
 				return false
 			}
-			tree_node(t, node).flags -= {.Open}
-			ended(t, node)
-			tree_node(t, c).flags += {.Open}
-			t.active[ai] = c
-			stack_track_pop(t, node)
+			old_n := tree_node(t, node)
+			old_n.flags -= {.Open}
+			ended_node(t, old_n)
+			t.close_gen += 1
+			new_n := tree_node(t, c)
+			new_n.flags += {.Open}
+			active_replace(t, ai, c)
+			stack_track_pop_node(t, old_n)
 			t.stack[ni] = c
-			stack_track_push(t, c)
+			stack_track_push_node(t, new_n)
 			if bookmark == 0 {
 				bookmark = c
 			}
@@ -632,32 +711,37 @@ adoption_agency :: proc(t: ^Html_Tree, tag: Tag) -> (other: bool) {
 			tree_node(t, last).flags += {.Moved}
 			last = c
 		}
-		parent, before, _ := place(t, common)
+		parent, before, fostered := place(t, common)
 		unlink(t, last)
 		if !is_inclusive_ancestor(t, last, parent) {
 			link(t, parent, last, before)
 			tree_node(t, last).flags += {.Moved}
+			if fostered {
+				t.attrs_floor = max(t.attrs_floor, u32(len(t.attrs)))
+			}
 		}
 		fresh := clone_node(t, formatting)
 		if t.oom {
 			return false
 		}
 		if bookmark == 0 {
-			t.active[active_index(t, formatting)] = fresh
+			active_replace(t, active_index(t, formatting), fresh)
 		} else {
 			if _, err := inject_at(&t.active, active_index(t, bookmark) + 1, fresh); err != nil {
 				t.oom = true
 				return false
 			}
-			ordered_remove(&t.active, active_index(t, formatting))
+			tree_node(t, fresh).flags += {.In_Active}
+			active_remove(t, active_index(t, formatting))
 		}
 		remove_from_stack(t, formatting)
 		if _, err := inject_at(&t.stack, stack_index(t, furthest) + 1, fresh); err != nil {
 			t.oom = true
 			return false
 		}
-		stack_track_push(t, fresh)
-		tree_node(t, fresh).flags += {.Open}
+		fresh_n := tree_node(t, fresh)
+		stack_track_push_node(t, fresh_n)
+		fresh_n.flags += {.Open}
 		for child := tree_node(t, furthest).first; child != 0; child = tree_node(t, furthest).first {
 			unlink(t, child)
 			link(t, fresh, child, 0)

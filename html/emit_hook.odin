@@ -24,17 +24,6 @@ flush_kept_open :: proc(e: ^Emitter($H, $LAX)) {
 	}
 }
 
-@(private)
-count_skipped_children :: proc(e: ^Emitter($H, $LAX), from: u32) {
-	when LAX {
-		for c := from; c != 0 && !e.stopped; c = tree_node(e.t, c).next {
-			if tree_node(e.t, c).kind == .Element {
-				count_skipped_objects(e, c)
-			}
-		}
-	}
-}
-
 // Counts skipped nested `.Object` containers under element `n` (inclusive) against `e.steps` when `$LAX`.
 @(private, cold)
 count_skipped_objects :: proc(e: ^Emitter($H, $LAX), root: u32) {
@@ -340,6 +329,14 @@ emit_close :: proc(
 			}
 			act: hook.Action
 			e.regs, act = on(e.h, e.regs, tape.Token{lo = lo, kind = .End, role = .Value})
+			if act == .Stop {
+				e.stopped = true
+				e.hi = lo
+			} else if act == .Rest {
+				when .Skips in C {
+					e.mute = max(u64)
+				}
+			}
 			return act
 		}
 	}

@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 import "stury:testkit"
 
 when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
-	@(private = "file")
+	@(private = "package")
 	TREE_CASES := #load_directory("conformance/wpt/tree-construction")
 
 	@(private = "file")
@@ -31,7 +31,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 	@(private = "file")
 	SCRIPTED :: "the tree the case lists is the one its script leaves, and the parser runs no script"
 
-	@(private = "file")
+	@(private = "package")
 	Tree_Case :: struct {
 		number:                           int,
 		data, document, fragment_context: string,
@@ -58,7 +58,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		clear(lines)
 	}
 
-	@(private = "file")
+	@(private = "package")
 	tree_cases :: proc(text: string) -> []Tree_Case {
 		cases: [dynamic]Tree_Case
 		section := ""
@@ -175,7 +175,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		return false
 	}
 
-	@(private = "file")
+	@(private = "package")
 	context_fopts :: proc(tc: Tree_Case, scripting: bool) -> html.Fragment_Options {
 		fopts := html.Fragment_Options{scripting = scripting, context_name = tc.fragment_context}
 		if ns, space, name := strings.partition(tc.fragment_context, " "); space != "" {
