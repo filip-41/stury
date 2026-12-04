@@ -60,17 +60,63 @@ follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
 	return false, false
 }
 
-@(private)
-follow_fd_identity :: proc(_: ^os.File) -> Follow_File_Id {
-	return {}
+@(private = "file")
+follow_handle_identity :: proc(h: windows.HANDLE) -> Follow_File_Id {
+	if h == nil || h == windows.INVALID_HANDLE_VALUE {
+		return {}
+	}
+	info: windows.BY_HANDLE_FILE_INFORMATION
+	if !windows.GetFileInformationByHandle(h, &info) {
+		return {}
+	}
+	return {
+		dev   = u64(info.dwVolumeSerialNumber),
+		ino   = (u64(info.nFileIndexHigh) << 32) | u64(info.nFileIndexLow),
+		valid = true,
+	}
 }
 
 @(private)
-follow_path_identity :: proc(_: string, _: runtime.Allocator) -> Follow_File_Id {
-	return {}
+follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
+	if f == nil {
+		return {}
+	}
+	return follow_handle_identity(windows.HANDLE(os.fd(f)))
+}
+
+@(private)
+follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
+	if path == "" {
+		return {}
+	}
+	wbuf := windows.utf8_to_utf16_alloc(path, alloc)
+	if len(wbuf) == 0 {
+		return {}
+	}
+	defer delete(wbuf, alloc)
+	share := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	h := windows.CreateFileW(
+		windows.wstring(raw_data(wbuf)),
+		windows.FILE_READ_ATTRIBUTES,
+		share,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		nil,
+	)
+	if h == windows.INVALID_HANDLE_VALUE {
+		return {}
+	}
+	defer windows.CloseHandle(h)
+	return follow_handle_identity(h)
 }
 
 @(private)
 follow_is_eintr :: proc(_: os.Error) -> bool {
+	return false
+}
+
+@(private)
+follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
 	return false
 }

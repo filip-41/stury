@@ -27,7 +27,11 @@ CSV/TSV, CBOR, and MessagePack
 .IR policy ]
 [\-\-where] [\-\-with
 .IR name=[format:]path ]
-[\-\-each] [\-\-no\-filename] [\-\-skip\-bad] [\-\-quarantine
+[\-\-follow] [\-\-each] [\-\-no\-filename] [\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore] [\-\-skip\-bad] [\-\-quarantine
 .IR file ]
 [\-\-explain] [\-\-plan\-out
 .IR file ]
@@ -55,11 +59,33 @@ CSV/TSV, CBOR, and MessagePack
 .IR n ]
 [\-\-report lines|basic|problem] [\-\-redact
 .IR /ptr ]]
+[\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore]
 [\-\-skip\-bad] [\-\-quarantine
 .IR file ]
 [\-\-threads
 .IR n ]
 [\fIfile\fR...]
+.br
+.B stury check
+\-\-filter
+.I expr
+[\-\-jsonpath] \-\-schema
+.I file
+[\-f] [\-n] [\-s] [\-R] [\-L
+.IR dir ]
+[\-\-from
+.IR format ]
+[\-\-no\-header] [\-\-infer] [\-\-schema\-ref
+.IR dir ]
+[\-\-schema\-draft
+.IR d ]
+[\-\-format\-assert] [\-\-max\-errors
+.IR n ]
+[\-\-report lines|problem]
 .br
 .B stury fmt
 [\-\-from
@@ -72,7 +98,11 @@ CSV/TSV, CBOR, and MessagePack
 .IR file ]
 [\-i|\-\-in\-place|\-\-check] [\-c|\-\-indent
 .IR n |\-\-tab]
-[\-S] [\-a] [\-\-facts] [\-\-threads
+[\-S] [\-a] [\-\-facts] [\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore] [\-\-threads
 .IR n ]
 [\fIfile\fR...]
 .br
@@ -86,7 +116,11 @@ CSV/TSV, CBOR, and MessagePack
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-threads
+[\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore] [\-\-threads
 .IR n ]
 .I filter
 [\fIfile\fR...]
@@ -149,7 +183,11 @@ CSV/TSV, CBOR, and MessagePack
 .IR format ]
 [\-\-to
 .IR format ]
-[\-\-infer] [\-\-ranges] [\-\-threads
+[\-\-infer] [\-\-ranges] [\-g|\-\-glob
+.IR pat ]...
+[\-\-files\-from
+.IR file ]
+[\-\-no\-ignore] [\-\-threads
 .IR n ]
 [\-c|\-\-indent
 .IR n |\-\-tab]
@@ -232,9 +270,15 @@ single and repeated child elements, and prefixed \fBtargetNamespace\fR
 elements directly without extra flags (child order in \fBxs:sequence\fR is
 not enforced, and external \fBxs:include\fR/\fBxs:import\fR or DTD URI
 fetches are refused).
-With \fB\-\-filter\fR \fIexpr\fR \fB\-\-schema\fR \fIfile\fR, statically
-checks jq or JSONPath paths (including XML \fB.&attr\fR attribute steps)
-against the schema without reading input files.
+With \fB\-\-filter\fR \fIexpr\fR \fB\-\-schema\fR \fIfile\fR (or
+\fB\-\-jsonpath\fR), statically checks a jq filter (including XML
+\fB.&attr\fR attribute steps) or RFC 9535 JSONPath query against the
+schema without reading input files, reporting invalid member, attribute,
+or index accesses with \fBdid you mean\fR suggestions (exits 0 if valid,
+1 on filter errors, 2 on usage/schema error, 3 on filter syntax error;
+supports \fB\-f\fR, \fB\-n\fR, \fB\-s\fR, \fB\-R\fR, \fB\-\-from\fR,
+\fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-max\-errors\fR, and
+\fB\-\-report lines|problem\fR).
 Syntax errors exit 5; valid syntax failing the schema exits 1; schema
 load/compile errors exit 2.
 .TP
@@ -356,6 +400,14 @@ Prefix each output value with its source provenance (\fIfile:line:col: \fR
 for text formats, \fIfile:byte N: \fR for binary formats, plus the
 normalized path under \fB\-\-jsonpath\fR).
 .TP
+.B \-\-follow
+Live\-tail a single growing record\-framed file (\fBndjson\fR, \fBjson\fR,
+\fB\-\-seq\fR, \fBcsv\fR, \fBtsv\fR, \fBplain\fR, \fB\-R\fR, \fByaml\fR,
+\fBcbor\fR, \fBmsgpack\fR), holding incomplete trailing records until
+completed, handling truncation and log rotation, and flushing output
+before waiting.
+Implies \fB\-\-unbuffered\fR and \fB\-\-skip\-bad\fR.
+.TP
 .B \-\-each
 Run the query independently on each file and prefix each output line with
 \fIfile:\fR.
@@ -363,6 +415,28 @@ Run the query independently on each file and prefix each output line with
 .B \-\-no\-filename
 Omit the \fIfile:\fR prefix of \fB\-\-each\fR (required with binary
 \fB\-\-to\fR).
+.TP
+.BI "\-g " glob ", \-\-glob " glob
+Repeatable gitignore\-syntax glob filter when walking directories
+(\fB*\fR, \fB?\fR, \fB[...]\fR, \fB**\fR, leading \fB!\fR to exclude,
+trailing \fB/\fR for directories only, leading/internal \fB/\fR anchored
+to the walk root).
+Positive file globs override extension filtering; excluding globs skip
+matching files or whole directories.
+.TP
+.BI \-\-files\-from " file"
+Read input paths (newline\- or NUL\-separated; empty lines skipped) from
+\fIfile\fR, or \fB\-\fR for standard input, appended after positional
+\fIfile\fR arguments.
+.TP
+.B \-\-no\-ignore
+Do not honour \fI.gitignore\fR, \fI.git/info/exclude\fR, or global git
+excludes when walking directories inside a git work tree.
+.TP
+.BI \-\-filter " expr"
+In \fBcheck\fR (and \fBschema check\fR) with \fB\-\-schema\fR, statically
+check a jq filter (or RFC 9535 JSONPath with \fB\-\-jsonpath\fR) against
+the schema without reading input files.
 .TP
 .B \-\-explain
 Print resolved format, framing, demand analysis, execution route, active

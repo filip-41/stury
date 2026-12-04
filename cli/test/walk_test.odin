@@ -747,3 +747,99 @@ walk_each_exit_status_hint_and_parallel :: proc(t: ^testing.T) {
 	testing.expect_value(t, filepath.base(wr.files[0]), "01.json")
 	testing.expect_value(t, filepath.base(wr.files[3]), "04.json")
 }
+
+@(test)
+walk_seq_in_place_gz_jsonc_dir_glob_and_depth_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `--seq dir/` filters to JSON/JSON-seq files (does not parse `.yaml`/`.toml`/`.csv` as JSON-seq).
+	sdir := make_tmp_dir(t); defer drop_tmp_dir(sdir)
+	walk_put_file(t, sdir, "a.jsonseq", "\x1e{\"v\":1}\n\x1e{\"v\":2}\n")
+	walk_put_file(t, sdir, "b.json", "\x1e{\"v\":3}\n")
+	walk_put_file(t, sdir, "skip.yaml", "v: 4\n")
+	walk_put_file(t, sdir, "skip.toml", "v = 5\n")
+	walk_put_file(t, sdir, "skip.csv", "v\n6\n")
+	{
+		r := invoke({"--seq", "-c", ".v", sdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+		testing.expect_value(t, r.stdout, "\x1e1\n\x1e2\n\x1e3\n")
+	}
+
+	// 2. `fmt -i dir/` and `edit -i dir/` skip `.gz` files by default (while explicit `-g '*.gz'` still selects them).
+	gdir := make_tmp_dir(t); defer drop_tmp_dir(gdir)
+	walk_put_file(t, gdir, "a.json", `{"a":1}`)
+	walk_put_file(t, gdir, "archive.json.gz", "not-even-valid-gzip")
+	{
+		r := invoke({"fmt", "-i", gdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got := walk_read_file(t, gdir, "a.json"); defer delete(got)
+		testing.expect_value(t, got, "{\n  \"a\": 1\n}\n")
+	}
+	{
+		r := invoke({"edit", "-i", ".a = 2", gdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got := walk_read_file(t, gdir, "a.json"); defer delete(got)
+		testing.expect(t, strings.contains(got, `"a": 2`), got)
+	}
+	{
+		r := invoke({"fmt", "-i", "-g", "*.gz", gdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+	}
+
+	// 3. `--from jsonc dir/` and `--from json5 dir/` include `.json` files (e.g. `tsconfig.json`).
+	jcdir := make_tmp_dir(t); defer drop_tmp_dir(jcdir)
+	walk_put_file(t, jcdir, "tsconfig.json", "{\n  // comment\n  \"v\": 1,\n}\n")
+	walk_put_file(t, jcdir, "extra.jsonc", "{ /* c */ \"v\": 2 }\n")
+	walk_put_file(t, jcdir, "five.json5", "{ v: 3, }\n")
+	walk_put_file(t, jcdir, "other.yaml", "v: 9\n")
+	{
+		r := invoke({"--from", "jsonc", "-c", ".v", jcdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "2\n1\n")
+	}
+	{
+		r := invoke({"--from", "json5", "-c", ".v", jcdir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "3\n1\n")
+	}
+
+	// 4. Positive directory-only glob `-g 'configs/'` matches files inside `configs/` (respecting exclusions & anchoring).
+	ddir := make_tmp_dir(t); defer drop_tmp_dir(ddir)
+	walk_put_file(t, ddir, "root.json", `{"k":"root"}`)
+	walk_put_file(t, ddir, "configs/a.json", `{"k":"cfg_a"}`)
+	walk_put_file(t, ddir, "configs/sub/b.yaml", "k: cfg_b\n")
+	walk_put_file(t, ddir, "configs/README.txt", "ignore me")
+	walk_put_file(t, ddir, "nested/configs/c.json", `{"k":"nested_c"}`)
+	{
+		r := invoke({"-r", "-g", "configs/", ".k", ddir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "cfg_a\ncfg_b\nnested_c\n")
+	}
+	{
+		r := invoke({"-r", "-g", "/configs/", ".k", ddir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "cfg_a\ncfg_b\n")
+	}
+	{
+		r := invoke({"-r", "-g", "configs/", "-g", "!*.yaml", ".k", ddir}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "cfg_a\nnested_c\n")
+	}
+
+	// 5. Recursion depth cap (`MAX_WALK_DEPTH`) stops cleanly without overflowing stack.
+	deep := make_tmp_dir(t); defer drop_tmp_dir(deep)
+	walk_put_file(t, deep, "d/top.json", `{"k":"top"}`)
+	sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+	for i in 0 ..< cli.MAX_WALK_DEPTH + 4 {
+		if i > 0 { strings.write_byte(&sb, '/') }
+		strings.write_byte(&sb, 'd')
+	}
+	strings.write_string(&sb, "/too_deep.json")
+	walk_put_file(t, deep, strings.to_string(sb), `{"k":"deep"}`)
+	{
+		r := invoke({"-r", ".k", deep}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "top\n")
+	}
+}

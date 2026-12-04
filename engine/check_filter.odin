@@ -480,17 +480,35 @@ step_index :: proc(fc: ^Filter_Checker, st: State, idx: int, prefix: []tape.Step
 		has_array = true
 
 		if idx < 0 {
+			neg_mag := u64(0) - u64(i64(idx))
 			oob, oob_len := false, -1
+			has_items := false
 			for id in br {
 				n := &d.nodes[id]
-				if mi, has_mi := n.rules.max_items.?; has_mi && u64(-idx) > mi {
+				if mi, has_mi := n.rules.max_items.?; has_mi && neg_mag > mi {
 					oob = true
 					oob_len = int(mi) if (oob_len < 0 || int(mi) < oob_len) else oob_len
 				}
 				if n.array >= 0 {
 					arr := &d.arrays[n.array]
-					if len(arr.prefix) == 0 && arr.items != rules.NONE && is_false_node(d, arr.items) {
-						oob, oob_len = true, 0
+					if arr.items != rules.NONE {
+						has_items = true
+						if is_false_node(d, arr.items) && neg_mag > u64(len(arr.prefix)) {
+							oob = true
+							plen := len(arr.prefix)
+							oob_len = plen if (oob_len < 0 || plen < oob_len) else oob_len
+						}
+					}
+				}
+			}
+			if !has_items {
+				for id in br {
+					if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE && is_false_node(d, ui) {
+						plen := max_prefix_len_in_branch(d, br)
+						if neg_mag > u64(plen) {
+							oob = true
+							oob_len = plen if (oob_len < 0 || plen < oob_len) else oob_len
+						}
 					}
 				}
 			}

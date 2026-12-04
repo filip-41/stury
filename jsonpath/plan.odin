@@ -39,6 +39,7 @@ Demand_Collector :: struct {
 	paths:        [dynamic]query.Demand_Path,
 	whole:        bool,
 	whole_reason: query.Whole_Reason,
+	truncated:    bool,
 	err:          runtime.Allocator_Error,
 	seg_work:     [dynamic]Seg_Work,
 	expr_work:    [dynamic]Expr_Work,
@@ -67,7 +68,10 @@ build_plan :: proc(prog: ^Program) -> runtime.Allocator_Error {
 // on whole-document cost rules or subsumption (so `$[*]`, `$[?@.typo == 1]`, and wide projections are preserved).
 // Caller frees the returned slice with `query.destroy_demand_paths(paths, allocator)`.
 @(require_results)
-static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+static_paths :: proc(prog: ^Program, allocator := context.allocator, truncated: ^bool = nil) -> (paths: []query.Demand_Path, err: runtime.Allocator_Error) {
+	if truncated != nil {
+		truncated^ = false
+	}
 	if prog == nil || len(prog.root.segments) == 0 {
 		return nil, nil
 	}
@@ -92,6 +96,9 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 	}
 	if c.err != nil {
 		return nil, c.err
+	}
+	if truncated != nil {
+		truncated^ = c.truncated
 	}
 	if len(c.paths) == 0 {
 		return nil, nil
@@ -133,7 +140,11 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 
 @(private = "file")
 emit_static_path :: proc(c: ^Demand_Collector, steps: []tape.Step) {
-	if c.err != nil || len(steps) == 0 || len(c.paths) >= MAX_PLAN_RAW_PATHS {
+	if c.err != nil || len(steps) == 0 {
+		return
+	}
+	if len(c.paths) >= MAX_PLAN_RAW_PATHS {
+		c.truncated = true
 		return
 	}
 	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole}); err != nil {
@@ -200,6 +211,7 @@ process_static_seg :: proc(c: ^Demand_Collector, w: Seg_Work) {
 			step = tape.Slice{lo = lo, hi = hi}
 		}
 		if len(w.prefix) + 1 > MAX_PLAN_DEPTH {
+			c.truncated = true
 			emit_static_path(c, w.prefix)
 			continue
 		}

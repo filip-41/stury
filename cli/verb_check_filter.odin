@@ -99,6 +99,7 @@ run_check_filter :: proc(
 
 	paths: []query.Demand_Path
 	perr: runtime.Allocator_Error
+	paths_truncated: bool
 	if o.jsonpath {
 		jp_raw, jp_owned := ft, false
 		jp_src, jp_disp := ft, "<jsonpath>"
@@ -124,7 +125,7 @@ run_check_filter :: proc(
 		}
 		defer if !fast_exit { jsonpath.destroy_program(jp_prog) }
 
-		paths, perr = jsonpath.static_paths(jp_prog, alloc)
+		paths, perr = jsonpath.static_paths(jp_prog, alloc, &paths_truncated)
 		if perr != nil {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
@@ -138,7 +139,7 @@ run_check_filter :: proc(
 		}
 		defer if !fast_exit { jq.destroy_program(jq_prog) }
 
-		paths, perr = jq.static_paths(jq_prog, alloc)
+		paths, perr = jq.static_paths(jq_prog, alloc, &paths_truncated)
 		if perr != nil {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
@@ -147,7 +148,7 @@ run_check_filter :: proc(
 	defer if !fast_exit { query.destroy_demand_paths(paths, alloc) }
 
 	fe, has_fe := engine.entry_of_spec(o.from_spec)
-	cells := (o.has_from && has_fe && fe.tabular) || o.dsv_in_set || (o.infer && !o.has_from)
+	cells := (o.has_from && has_fe && fe.tabular) || (!o.has_from && o.dsv_in_set)
 	fopts := engine.Filter_Check_Options {
 		lang       = .Jsonpath if o.jsonpath else .Jq,
 		null_input = o.null_input,
@@ -166,6 +167,9 @@ run_check_filter :: proc(
 		return EXIT_RUNTIME
 	}
 	defer if !fast_exit { engine.filter_check_result_destroy(&res) }
+	if paths_truncated {
+		res.truncated = true
+	}
 
 	if res.valid {
 		return EXIT_OK
@@ -191,7 +195,7 @@ run_check_filter :: proc(
 		fmt.wprintf(stderr_w, "stury: filter error: %s\n", msg)
 		delete(msg, alloc)
 	}
-	if res.truncated && o.max_errors > 0 {
+	if res.truncated && o.max_errors > 0 && len(res.errors) >= o.max_errors {
 		fmt.wprintf(stderr_w, "stury: more filter errors past --max-errors %d\n", o.max_errors)
 	}
 	return EXIT_FALSY

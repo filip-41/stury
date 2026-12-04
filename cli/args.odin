@@ -393,6 +393,16 @@ validate_options :: proc(o: ^Options) -> string {
 			return fmt.aprintf("--seq applies to JSON text sequences, not --from %s", fe.name, allocator = a)
 		}
 	}
+	if o.dsv_in_set && o.has_from {
+		if fe, ok := engine.entry_of_spec(o.from_spec); ok && !fe.tabular {
+			flag := "--no-header" if o.dsv_in.no_header else
+				"--delimiter" if o.dsv_in.delimiter != 0 else
+				"--comment" if o.dsv_in.comment != 0 else
+				"--ragged" if .Ragged in o.dsv_tolerate else
+				"--lazy-quotes"
+			return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", flag, fe.name, allocator = a)
+		}
+	}
 	if o.xml_arrays_set {
 		has_one_diff_schema := (o.old_schema != "") != (o.new_schema != "")
 		diff_single_schema := is_diff && o.xml_arrays == .Schema && has_one_diff_schema && len(o.files) == 1

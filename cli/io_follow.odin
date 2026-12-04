@@ -51,6 +51,7 @@ Follow_Fill_Status :: enum u8 {
 	Rotated,
 	Stopped,
 	Io_Error,
+	Out_Of_Memory,
 }
 
 @(private = "file")
@@ -61,13 +62,15 @@ Follow_Pos :: struct {
 
 @(private = "file")
 Follow_Source :: struct {
-	path:        string,
-	file:        ^os.File,
-	is_regular:  bool,
-	file_offset: i64,
-	id:          Follow_File_Id,
-	err:         os.Error,
-	alloc:       runtime.Allocator,
+	path:          string,
+	file:          ^os.File,
+	is_regular:    bool,
+	is_named_fifo: bool,
+	file_offset:   i64,
+	max_chunk:     int,
+	id:            Follow_File_Id,
+	err:           os.Error,
+	alloc:         runtime.Allocator,
 }
 
 @(private = "file")
@@ -211,7 +214,8 @@ follow_source_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.All
 		is_reg = fi.type == .Regular
 	}
 	id := follow_fd_identity(f) if is_reg else {}
-	return {path = path, file = f, is_regular = is_reg, id = id, alloc = alloc}, false, true
+	is_fifo := !is_reg && follow_is_named_fifo(path, f)
+	return {path = path, file = f, is_regular = is_reg, is_named_fifo = is_fifo, id = id, alloc = alloc}, false, true
 }
 
 @(private = "file")
@@ -243,26 +247,28 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 
 @(private = "file")
 follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
-	n, err := os.read(fs.file, chunk)
-	if n > 0 {
-		fs.file_offset += i64(n)
-		if _, aerr := append(buf, ..chunk[:n]); aerr != nil {
-			fs.err = aerr
-			return false, false, .Io_Error
+	for {
+		n, err := os.read(fs.file, chunk)
+		if n > 0 {
+			fs.file_offset += i64(n)
+			if _, aerr := append(buf, ..chunk[:n]); aerr != nil {
+				fs.err = aerr
+				return false, false, .Out_Of_Memory
+			}
+			return true, false, .Got_Bytes
 		}
-		return true, false, .Got_Bytes
+		if err == nil || err == io.Error.EOF || err == os.General_Error.Broken_Pipe {
+			return false, true, .Got_Bytes
+		}
+		if follow_is_stopped() {
+			return false, false, .Stopped
+		}
+		if follow_is_eintr(err) {
+			continue
+		}
+		fs.err = err
+		return false, false, .Io_Error
 	}
-	if err == nil || err == io.Error.EOF || err == os.General_Error.Broken_Pipe {
-		return false, true, .Got_Bytes
-	}
-	if follow_is_stopped() {
-		return false, false, .Stopped
-	}
-	if follow_is_eintr(err) {
-		return false, true, .Got_Bytes
-	}
-	fs.err = err
-	return false, false, .Io_Error
 }
 
 @(private = "file")
@@ -275,8 +281,9 @@ follow_source_fill :: proc(
 	alloc: runtime.Allocator,
 ) -> (Follow_Fill_Status, int) {
 	chunk: [65536]u8 = ---
+	read_buf := chunk[:fs.max_chunk] if (fs.max_chunk > 0 && fs.max_chunk < len(chunk)) else chunk[:]
 	if fs.is_regular {
-		got, eof, st := follow_try_read_chunk(fs, buf, chunk[:])
+		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
 		if got { return .Got_Bytes, EXIT_OK }
 		if !eof { return st, EXIT_OK }
 
@@ -299,7 +306,7 @@ follow_source_fill :: proc(
 				cur_id := follow_path_identity(fs.path, alloc)
 				if cur_id.valid && (cur_id.dev != fs.id.dev || cur_id.ino != fs.id.ino) {
 					// Drain any final bytes written to the old inode before switching.
-					dgot, deof, dst := follow_try_read_chunk(fs, buf, chunk[:])
+					dgot, deof, dst := follow_try_read_chunk(fs, buf, read_buf)
 					if dgot { return .Got_Bytes, EXIT_OK }
 					if !deof { return dst, EXIT_OK }
 					if nf, nerr := open_input_path(fs.path, alloc); nerr == nil {
@@ -313,6 +320,7 @@ follow_source_fill :: proc(
 							os.close(fs.file)
 							fs.file = nf
 							fs.is_regular = nreg
+							fs.is_named_fifo = !nreg && follow_is_named_fifo(fs.path, nf)
 							fs.file_offset = 0
 							fs.id = follow_fd_identity(nf) if nreg else {}
 							if stderr_w.procedure != nil {
@@ -328,7 +336,7 @@ follow_source_fill :: proc(
 			if follow_is_stopped() {
 				return .Stopped, EXIT_OK
 			}
-			got, eof, st = follow_try_read_chunk(fs, buf, chunk[:])
+			got, eof, st = follow_try_read_chunk(fs, buf, read_buf)
 			if got { return .Got_Bytes, EXIT_OK }
 			if !eof { return st, EXIT_OK }
 		}
@@ -357,10 +365,14 @@ follow_source_fill :: proc(
 				continue
 			}
 		}
-		got, eof, st := follow_try_read_chunk(fs, buf, chunk[:])
+		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
 		if got { return .Got_Bytes, EXIT_OK }
 		if !eof { return st, EXIT_OK }
-		// Writer closed pipe/FIFO: flush and poll-sleep to avoid busy spin until stopped or reopened.
+		// Non-FIFO stream (anonymous pipe, socket) reached permanent EOF: stop cleanly instead of spinning.
+		if !fs.is_named_fifo {
+			return .Stopped, EXIT_OK
+		}
+		// Writer closed named FIFO: flush and poll-sleep to avoid busy spin until stopped or reopened.
 		if fcode := follow_flush_outputs(worker, osink, stderr_w, alloc); fcode != EXIT_OK {
 			return .Stopped, fcode
 		}
@@ -440,10 +452,11 @@ run_follow_raw :: proc(
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return pcode }
 	}
-	buf, berr := make([dynamic]u8, 0, 65536, alloc)
+	buf_alloc := sh.budget_alloc if o.budget.memory > 0 else alloc
+	init_cap := 0 if o.budget.memory > 0 else 65536
+	buf, berr := make([dynamic]u8, 0, init_cap, buf_alloc)
 	if berr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME
+		return handle_shared_result(o, sh, {err = .No_Memory}, fs.path, nil, engine.spec_of_id(.Json), stderr_w, alloc)
 	}
 	defer delete(buf)
 
@@ -501,6 +514,9 @@ run_follow_raw :: proc(
 				}
 			}
 			return finalize_shared_status(o, sh, osink, stderr_w)
+		case .Out_Of_Memory:
+			_ = out_stream_flush(osink)
+			return handle_shared_result(o, sh, {err = .No_Memory}, disp, buf[:], engine.spec_of_id(.Json), stderr_w, alloc)
 		case .Io_Error:
 			_ = out_stream_flush(osink)
 			if stderr_w.procedure != nil {
@@ -603,6 +619,9 @@ run_follow_query :: proc(
 		return EXIT_OK if open_stopped else EXIT_USAGE
 	}
 	defer follow_source_close(&fs)
+	if o.budget.memory > 0 {
+		fs.max_chunk = int(clamp(o.budget.memory / 4, 256, 65536))
+	}
 
 	worker.has_pipe_line = true
 	defer worker.has_pipe_line = false
@@ -658,18 +677,19 @@ run_follow_query :: proc(
 	}
 	defer if dem_ready { tape.destroy_demand(&dem) }
 
-	buf, berr := make([dynamic]u8, 0, 65536, alloc)
+	buf_alloc := sh.budget_alloc if o.budget.memory > 0 else alloc
+	init_cap := 0 if o.budget.memory > 0 else 65536
+	buf, berr := make([dynamic]u8, 0, init_cap, buf_alloc)
 	if berr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME
+		return handle_shared_result(o, sh, {err = .No_Memory}, path, nil, sp, stderr_w, alloc)
 	}
 	defer delete(buf)
 
 	dsv_hdr: [dynamic]u8
-	dsv_hdr.allocator = alloc
+	dsv_hdr.allocator = buf_alloc
 	defer delete(dsv_hdr)
 	dsv_comb: [dynamic]u8
-	dsv_comb.allocator = alloc
+	dsv_comb.allocator = buf_alloc
 	defer delete(dsv_comb)
 
 	pieces := tape.Pieces{allocator = alloc}
@@ -726,7 +746,11 @@ run_follow_query :: proc(
 			r.skip_bad = true
 			recs = r
 			if need_rebuild && fe.tabular && len(dsv_hdr) == 0 && !o.dsv_in.no_header && recs.at != .Start && recs.pos <= u64(len(buf)) {
-				append(&dsv_hdr, ..buf[:recs.pos])
+				if _, aerr := append(&dsv_hdr, ..buf[:recs.pos]); aerr != nil {
+					_ = out_stream_flush(osink)
+					code = handle_shared_result(o, sh, {err = .No_Memory}, path, buf[:], sp, stderr_w, alloc)
+					break main_loop
+				}
 			}
 		}
 
@@ -739,10 +763,16 @@ run_follow_query :: proc(
 					n = tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, alloc)
 				}
 				if need_rebuild && fe.tabular && len(dsv_hdr) == 0 && !o.dsv_in.no_header && win_from == 0 {
+					aerr: runtime.Allocator_Error
 					if n > 0 && out_recs[0].lo <= u64(len(buf)) {
-						append(&dsv_hdr, ..buf[:out_recs[0].lo])
+						_, aerr = append(&dsv_hdr, ..buf[:out_recs[0].lo])
 					} else if recs.at != .Start && recs.pos <= u64(len(buf)) {
-						append(&dsv_hdr, ..buf[:recs.pos])
+						_, aerr = append(&dsv_hdr, ..buf[:recs.pos])
+					}
+					if aerr != nil {
+						_ = out_stream_flush(osink)
+						code = handle_shared_result(o, sh, {err = .No_Memory}, path, buf[:], sp, stderr_w, alloc)
+						break main_loop
 					}
 				}
 				if n == 0 {
@@ -764,8 +794,13 @@ run_follow_query :: proc(
 					if need_rebuild {
 						if fe.tabular {
 							clear(&dsv_comb)
-							append(&dsv_comb, ..dsv_hdr[:])
-							append(&dsv_comb, ..raw)
+							_, aerr1 := append(&dsv_comb, ..dsv_hdr[:])
+							_, aerr2 := append(&dsv_comb, ..raw)
+							if aerr1 != nil || aerr2 != nil {
+								_ = out_stream_flush(osink)
+								code = handle_shared_result(o, sh, {err = .No_Memory}, path, buf[:], sp, stderr_w, alloc)
+								break main_loop
+							}
 							doc, dberr := engine.build(dsv_comb[:], sp, ro, alloc)
 							if dberr != nil {
 								bad_cnt += 1
@@ -920,6 +955,10 @@ run_follow_query :: proc(
 			} else {
 				break main_loop
 			}
+		case .Out_Of_Memory:
+			_ = out_stream_flush(osink)
+			code = handle_shared_result(o, sh, {err = .No_Memory}, path, buf[:], sp, stderr_w, alloc)
+			break main_loop
 		case .Io_Error:
 			_ = out_stream_flush(osink)
 			if stderr_w.procedure != nil {

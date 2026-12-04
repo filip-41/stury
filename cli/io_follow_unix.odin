@@ -108,3 +108,18 @@ follow_is_eintr :: proc(err: os.Error) -> bool {
 	}
 	return false
 }
+
+@(private)
+follow_is_named_fifo :: proc(path: string, f: ^os.File) -> bool {
+	if f == nil || path == "/dev/stdin" || strings.has_prefix(path, "/dev/fd/") {
+		return false
+	}
+	if strings.has_prefix(path, "/proc/") && strings.contains(path, "/fd/") {
+		return false
+	}
+	st: posix.stat_t
+	if posix.fstat(posix.FD(os.fd(f)), &st) != .OK {
+		return false
+	}
+	return posix.S_ISFIFO(st.st_mode) && st.st_nlink > 0
+}
