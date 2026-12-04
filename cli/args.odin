@@ -394,10 +394,12 @@ validate_options :: proc(o: ^Options) -> string {
 		}
 	}
 	if o.xml_arrays_set {
-		if cmd == .Diff || cmd == .Edit || cmd == .Schema {
+		has_one_diff_schema := (o.old_schema != "") != (o.new_schema != "")
+		diff_single_schema := is_diff && o.xml_arrays == .Schema && has_one_diff_schema && len(o.files) == 1
+		if (cmd == .Diff && !diff_single_schema) || cmd == .Edit || (cmd == .Schema && sv != .Check && !diff_single_schema) {
 			return strings.clone("--xml-arrays cannot be used with diff, edit, or schema", a)
 		}
-		if o.xml_arrays == .Schema && o.schema_file == "" {
+		if o.xml_arrays == .Schema && o.schema_file == "" && !diff_single_schema {
 			return strings.clone("--xml-arrays=schema requires --schema <file>", a)
 		}
 		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
@@ -503,7 +505,8 @@ Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --ind
          --schema file --explain --plan-out f --plan-file f --where --threads N
          --dups policy --skip-bad --quarantine f --max-depth N --max-memory N
          --max-steps N --max-nodes N --expansion-limit N --build-configuration -V -h --
-Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -518,7 +521,8 @@ Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson 
          --max-errors N --report lines|basic|problem --redact /ptr
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -551,9 +555,10 @@ HELP_DIFF :: `Usage: stury diff [options] <old> <new>
        stury diff --schema [--compat backward|forward|full] <old> <new> | --old-schema f --new-schema f
 Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
          --schema --old-schema f --new-schema f --compat backward|forward|full
-         --schema-ref dir --schema-draft d --format-assert
+         --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
          --from/--in fmt --seq --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
 
 @(private = "file")
@@ -574,7 +579,8 @@ Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
          --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -603,7 +609,8 @@ Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson 
          --max-errors N --report lines|basic|problem --redact /ptr
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
-Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
+Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+      CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
 `
 
 @(private = "file")
@@ -613,4 +620,5 @@ Options: --compat backward|forward|full --json --shape --ranges --schema
          --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
          --from/--in fmt --yaml-schema core|json|failsafe --merge-keys --alias-limit N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
+Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd).
 `

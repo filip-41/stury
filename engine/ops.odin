@@ -308,11 +308,11 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 }
 
 @(require_results)
-check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}) -> schema_check.Result {
+check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
 	switch s in spec {
 	case json.Spec:    return json.check(src, plan, s, opts, sink, allocator)
 	case toml.Spec:    return toml.check(src, plan, s, opts, sink, allocator)
-	case xml.Spec:     return xml.check(src, plan, s, opts, sink, allocator)
+	case xml.Spec:     return xml.check(src, plan, s, opts, sink, allocator, xml_opts)
 	case dsv.Spec:     return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
 	case cbor.Spec:    return cbor.check(src, plan, s, opts, sink, allocator)
 	case yaml.Spec:    return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)

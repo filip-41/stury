@@ -223,8 +223,18 @@ success.
 An empty or whitespace\-only JSON input exits 5 (\fBNo JSON text\fR),
 except under \-\-seq where zero records pass.
 With \fB\-\-schema\fR \fIfile\fR, checks each input against a JSON Schema
-(Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML) or
-SQL DDL (\fB.sql\fR/\fB.ddl\fR).
+(Drafts 4, 6, 7, 2019\-09, 2020\-12, authored in JSON, YAML, or TOML),
+SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 (\fB.xsd\fR or
+\fB.xml\fR/stdin with \fB<xs:schema>\fR), or XML DTD (\fB.dtd\fR or
+\fB.xml\fR/stdin with an internal \fB<!DOCTYPE [...]>\fR subset).
+XML validation against XSD/DTD enforces XML attributes, XSD scalar types,
+single and repeated child elements, and prefixed \fBtargetNamespace\fR
+elements directly without extra flags (child order in \fBxs:sequence\fR is
+not enforced, and external \fBxs:include\fR/\fBxs:import\fR or DTD URI
+fetches are refused).
+With \fB\-\-filter\fR \fIexpr\fR \fB\-\-schema\fR \fIfile\fR, statically
+checks jq or JSONPath paths (including XML \fB.&attr\fR attribute steps)
+against the schema without reading input files.
 Syntax errors exit 5; valid syntax failing the schema exits 1; schema
 load/compile errors exit 2.
 .TP
@@ -426,7 +436,8 @@ and render as \fB.&attr\fR; \fB\-\-facts\fR adds comments, tags, and
 anchors, and also reports dropped facts in \fBfmt\fR).
 .TP
 \fB\-\-schema\fR \fIfile\fR, \fB\-\-old\-schema\fR \fIfile\fR, \fB\-\-new\-schema\fR \fIfile\fR, \fB\-\-schema\-ref\fR \fIdir\fR, \fB\-\-schema\-draft\fR \fId\fR, \fB\-\-format\-assert\fR, \fB\-\-max\-errors\fR \fIn\fR, \fB\-\-report\fR \fIlines|basic|problem\fR
-JSON Schema and SQL DDL validation, comparison, and reporting options.
+JSON Schema, SQL DDL, XML Schema (XSD), and DTD validation, comparison,
+and reporting options.
 .TP
 \fB\-\-ranges\fR, \fB\-\-count\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR, \fB\-\-invalid\fR, \fB\-\-comments\fR, \fB\-\-package\fR \fIname\fR
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),

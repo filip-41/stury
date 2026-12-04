@@ -12,9 +12,10 @@ import schema_check "stury:lib/schema/check"
 import ddl_pkg "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
+import xsd_pkg "stury:lib/schema/xsd"
 
 // Universal facade over all registered formats, backed by `stury:engine`, `stury:lib/core/tape`,
-// `stury:lib/ops/{write,edit,diff,css,typed}`, `stury:lib/schema/{check,ddl,schema}`, `stury:jq`, and `stury:jsonpath`.
+// `stury:lib/ops/{write,edit,diff,css,typed}`, `stury:lib/schema/{check,ddl,schema,xsd}`, `stury:jq`, and `stury:jsonpath`.
 //
 // Design invariants:
 // - One concrete, non-generic `Document` across every format (JSON, TOML, XML, DSV, CBOR, YAML, HTML, MessagePack).
@@ -79,11 +80,12 @@ check_schema_compiled :: proc(
 	allocator := context.allocator,
 	dsv_opts := tape.Dsv_Options{},
 	yaml_opts := tape.Yaml_Options{},
+	xml_opts := tape.Xml_Options{},
 ) -> schema_check.Result {
 	if compiled == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
 	}
-	return engine.check_schema(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts)
+	return engine.check_schema(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts)
 }
 
 @(private = "file", require_results)
@@ -140,6 +142,8 @@ destroy :: proc {
 	schema_error_destroy,
 	table_meta_destroy,
 	ddl_error_destroy,
+	xsd_meta_destroy,
+	xsd_error_destroy,
 	jq_destroy,
 	jq_run_result_destroy,
 	jsonpath_destroy,
@@ -157,6 +161,10 @@ destroy_diff :: ops_diff.destroy_result
 Table_Meta :: ddl_pkg.Table_Meta
 table_meta_destroy :: ddl_pkg.table_meta_destroy
 ddl_error_destroy :: ddl_pkg.error_destroy
+Xsd_Meta :: xsd_pkg.Schema_Meta
+Xml_Schema_Meta :: Xsd_Meta
+xsd_meta_destroy :: xsd_pkg.schema_meta_destroy
+xsd_error_destroy :: xsd_pkg.error_destroy
 
 // Compiles JSON Schema text, read as JSON unless `opts.reader` names another format.
 schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, schema_pkg.Error) {
@@ -165,6 +173,30 @@ schema_compile :: proc(src: []u8, opts := schema_pkg.Options{}, allocator := con
 		o.reader = engine.schema_reader(.Json)
 	}
 	return schema_pkg.compile_text(src, o, allocator)
+}
+
+// Allocates a heap `rules.Description` from `desc` (taking ownership on both success and failure)
+// and compiles it into a `schema.Compiled` plan.
+@(private = "file")
+compile_desc_to_compiled :: proc(desc: rules.Description, allocator: runtime.Allocator, budget := tape.Budget{}) -> (c: ^schema_pkg.Compiled, no_mem: bool, ok: bool) {
+	d, aerr := new(rules.Description, allocator)
+	if aerr != nil {
+		tmp := desc
+		rules.description_destroy(&tmp)
+		return nil, true, false
+	}
+	d^ = desc
+	cerr: schema_pkg.Error
+	c, cerr = schema_pkg.compile_description(d, {budget = budget}, allocator)
+	if cerr.kind != .None {
+		nm := cerr.kind == .No_Memory
+		schema_pkg.error_destroy(&cerr)
+		rules.description_destroy(d)
+		free(d, allocator)
+		return nil, nm, false
+	}
+	c.owns_description = true
+	return c, false, true
 }
 
 @(private = "file")
@@ -177,26 +209,13 @@ schema_compile_ddl_inner :: proc(
 	^schema_pkg.Compiled,
 	ddl_pkg.Error,
 ) {
-	d, err := new(rules.Description, allocator)
-	if err != nil {
-		return nil, {kind = .No_Memory}
+	d, derr := ddl_pkg.compile_description(src, opts, allocator, meta)
+	if derr.kind != .None { return nil, derr }
+	c, nm, ok := compile_desc_to_compiled(d, allocator)
+	if !ok {
+		if meta != nil { ddl_pkg.table_meta_destroy(meta) }
+		return nil, {kind = .No_Memory if nm else .Bad_Check}
 	}
-	derr: ddl_pkg.Error
-	if d^, derr = ddl_pkg.compile_description(src, opts, allocator, meta); derr.kind != .None {
-		free(d, allocator)
-		return nil, derr
-	}
-	c, cerr := schema_pkg.compile_description(d, {}, allocator)
-	if cerr.kind != .None {
-		schema_pkg.error_destroy(&cerr)
-		rules.description_destroy(d)
-		free(d, allocator)
-		if meta != nil {
-			ddl_pkg.table_meta_destroy(meta)
-		}
-		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check}
-	}
-	c.owns_description = true
 	return c, {}
 }
 
@@ -216,6 +235,82 @@ schema_compile_ddl_with_meta :: proc(
 ) {
 	compiled, err = schema_compile_ddl_inner(src, opts, allocator, &meta)
 	return compiled, meta, err
+}
+
+// Compiles a pre-built XML `Document` containing an XSD 1.0/1.1 `<xs:schema>` into a reusable `schema.Compiled` plan.
+@(private = "file", require_results)
+schema_compile_xsd_document :: proc(
+	doc: ^Document,
+	opts := xsd_pkg.Compile_Options{},
+	allocator := context.allocator,
+	meta: ^Xsd_Meta = nil,
+) -> (
+	^schema_pkg.Compiled,
+	xsd_pkg.Error,
+) {
+	d, xerr := xsd_pkg.compile_xsd(doc, opts, allocator, meta)
+	if xerr.kind != .None { return nil, xerr }
+	c, nm, ok := compile_desc_to_compiled(d, allocator, opts.budget)
+	if !ok {
+		if meta != nil { xsd_pkg.schema_meta_destroy(meta) }
+		return nil, {kind = .No_Memory if nm else .Bad_Check, message = "failed to compile checking plan"}
+	}
+	return c, {}
+}
+
+// Compiles XSD 1.0/1.1 XML bytes into a reusable `schema.Compiled` plan.
+@(private = "file", require_results)
+schema_compile_xsd_bytes :: proc(
+	src: []u8,
+	opts := xsd_pkg.Compile_Options{},
+	allocator := context.allocator,
+	meta: ^Xsd_Meta = nil,
+) -> (
+	^schema_pkg.Compiled,
+	xsd_pkg.Error,
+) {
+	doc, berr := engine.build(src, engine.spec_of_id(.Xml), {budget = opts.budget, dups = .Group}, allocator)
+	if berr != nil {
+		#partial switch e in berr {
+		case runtime.Allocator_Error:
+			return nil, {kind = .No_Memory, message = "out of memory"}
+		case tape.Exceeded:
+			return nil, {kind = .Budget_Exceeded, message = "XSD XML parse budget exceeded", offset = e.at if e.at != tape.NO_BYTE else 0}
+		case tape.Fault:
+			off := e.at if e.at != tape.NO_BYTE else 0
+			pl := tape.offset_place(src, nil, min(off, u64(len(src))))
+			return nil, {kind = .Syntax, offset = off, line = u32(pl.line), col = u32(pl.col), message = "malformed XSD XML document"}
+		}
+		return nil, {kind = .Syntax, message = "malformed XSD XML document"}
+	}
+	defer tape.destroy_document(&doc)
+	return schema_compile_xsd_document(&doc, opts, allocator, meta)
+}
+
+schema_compile_xsd :: proc {
+	schema_compile_xsd_bytes,
+	schema_compile_xsd_document,
+}
+
+// Compiles DTD bytes (external `.dtd` or internal `<!DOCTYPE ... [...]>` subset) into a reusable `schema.Compiled` plan.
+@(require_results)
+schema_compile_dtd :: proc(
+	src: []u8,
+	opts := xsd_pkg.Compile_Options{},
+	allocator := context.allocator,
+	meta: ^Xsd_Meta = nil,
+) -> (
+	^schema_pkg.Compiled,
+	xsd_pkg.Error,
+) {
+	d, xerr := xsd_pkg.compile_dtd(src, opts, allocator, meta)
+	if xerr.kind != .None { return nil, xerr }
+	c, nm, ok := compile_desc_to_compiled(d, allocator, opts.budget)
+	if !ok {
+		if meta != nil { xsd_pkg.schema_meta_destroy(meta) }
+		return nil, {kind = .No_Memory if nm else .Bad_Check, message = "failed to compile checking plan"}
+	}
+	return c, {}
 }
 schema_destroy :: schema_pkg.destroy
 schema_error_destroy :: schema_pkg.error_destroy

@@ -147,7 +147,7 @@ run_check_filter :: proc(
 	defer if !fast_exit { query.destroy_demand_paths(paths, alloc) }
 
 	fe, has_fe := engine.entry_of_spec(o.from_spec)
-	cells := (o.has_from && has_fe && fe.tabular) || o.dsv_in_set || o.infer
+	cells := (o.has_from && has_fe && fe.tabular) || o.dsv_in_set || (o.infer && !o.has_from)
 	fopts := engine.Filter_Check_Options {
 		lang       = .Jsonpath if o.jsonpath else .Jq,
 		null_input = o.null_input,

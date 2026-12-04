@@ -156,6 +156,19 @@ fact_step_literal :: proc "contextless" (key: Value) -> (kind: tape.Fact_Kind, i
 	return
 }
 
+// Read-only attribute name extractor for a compile-time literal `.Attribute` fact step `{"fact":"attribute","name":"..."}`.
+fact_step_attr_literal :: proc "contextless" (key: Value) -> (name: string, ok: bool) {
+	if key.kind != .Object { return "", false }
+	ob := (^Object_Block)(key.p)
+	if int(ob.len) != 2 { return "", false }
+	entries := object_entries(ob)
+	fi := find_key(ob, "fact")
+	if fi < 0 || entries[fi].value.kind != .String || text_of(entries[fi].value) != "attribute" { return "", false }
+	ni := find_key(ob, "name")
+	if ni < 0 || entries[ni].value.kind != .String { return "", false }
+	return text_of(entries[ni].value), true
+}
+
 // Read-only `unknown_fact_step` for compile-time literal `.Object` values without touching a `Heap`.
 is_unknown_fact_step_literal :: proc "contextless" (key: Value) -> bool {
 	_, _, _, unknown := classify_literal_fact(key)

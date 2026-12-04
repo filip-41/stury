@@ -45,7 +45,7 @@ Format-neutral algorithms operating strictly over `tape.Document` and `hook` wal
 - **[Query Values (`query.md`)](query.md)** — `lib/query`: 16-byte ref-counted `Value`s on a budgeted `Heap`, zero-copy document views, facts, overlays, paths, patches, joins, time, math, and digests.
 - **[jq Language Engine (`jq.md`)](jq.md)** — `jq`: LALR frontend, module/prelude compiler, explicit-stack continuation VM, `.Native` fast paths, joins, and static backward demand/hint planning.
 - **[JSONPath (`jsonpath.md`)](jsonpath.md)** — `jsonpath`: RFC 9535 parser, type checker, static demand/hint planner (`omit_absent` projections), direct fast paths, and explicit-stack VM.
-- **[Schema Internals (`schema.md`)](schema.md)** — `lib/schema/rules` (IR, `Value`, arbitrary-precision `Decimal`, `Leaf`, 19 string formats/IDNA/URIs), `lib/schema/check` (streaming factored validation), `lib/schema/ddl` (SQL `CREATE TABLE`), `lib/schema/schema` (Drafts 4–2020-12, inference, sampling, inclusion comparison), and `lib/schema/model` (Odin struct schemas, streaming load, direct dump, migrations, codegen).
+- **[Schema Internals (`schema.md`)](schema.md)** — `lib/schema/rules` (IR, `Value`, arbitrary-precision `Decimal`, `Leaf`, 19 string formats/IDNA/URIs), `lib/schema/check` (streaming factored validation + XML attributes/scalars/namespaces), `lib/schema/ddl` (SQL `CREATE TABLE`), `lib/schema/xsd` (W3C XSD 1.0/1.1 & DTD), `lib/schema/schema` (Drafts 4–2020-12, inference, sampling, inclusion comparison), and `lib/schema/model` (Odin struct schemas, streaming load, direct dump, migrations, codegen).
 
 ## Formats
 

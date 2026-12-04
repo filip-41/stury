@@ -13,6 +13,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
+import "stury:lib/schema/xsd"
 
 // ---- `--quarantine` JSONL Writer ----
 
@@ -669,13 +670,126 @@ schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocato
 	return nil, false, false
 }
 
+// Sniffs XML/stdin schema bytes to distinguish W3C XSD (`<*:schema ... http://www.w3.org/2001/XMLSchema ...>`),
+// an XML document with an internal DTD subset (`<!DOCTYPE ... [...]>`), or standalone DTD declarations
+// (`<!ELEMENT` / `<!ATTLIST` / `<!ENTITY` / `<!NOTATION`).
+@(private = "file")
+sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
+	s := string(data)
+	i := 0
+	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+		i = 3
+	}
+	skip_ws :: #force_inline proc "contextless" (s: string, p: int) -> int {
+		j := p
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+			j += 1
+		}
+		return j
+	}
+	for {
+		i = skip_ws(s, i)
+		if i >= len(s) || s[i] != '<' {
+			return false, false
+		}
+		if strings.has_prefix(s[i:], "<?") {
+			end := strings.index(s[i + 2:], "?>")
+			if end < 0 { return false, false }
+			i += 2 + end + 2
+			continue
+		}
+		if strings.has_prefix(s[i:], "<!--") {
+			end := strings.index(s[i + 4:], "-->")
+			if end < 0 { return false, false }
+			i += 4 + end + 3
+			continue
+		}
+		if strings.has_prefix(s[i:], "<!DOCTYPE") && (i + 9 < len(s)) &&
+		   (s[i + 9] == ' ' || s[i + 9] == '\t' || s[i + 9] == '\r' || s[i + 9] == '\n') {
+			j := i + 9
+			quote := byte(0)
+			for j < len(s) {
+				c := s[j]
+				if quote != 0 {
+					if c == quote { quote = 0 }
+				} else if c == '"' || c == '\'' {
+					quote = c
+				} else if c == '[' {
+					return false, true
+				} else if c == '>' {
+					i = j + 1
+					break
+				}
+				j += 1
+			}
+			if j >= len(s) { return false, false }
+			continue
+		}
+		if strings.has_prefix(s[i:], "<!ELEMENT") || strings.has_prefix(s[i:], "<!ATTLIST") ||
+		   strings.has_prefix(s[i:], "<!ENTITY") || strings.has_prefix(s[i:], "<!NOTATION") {
+			return false, true
+		}
+		// Start tag: check `<schema` or `<prefix:schema` with the XSD namespace URI in the opening tag.
+		name_start := i + 1
+		name_end := name_start
+		for name_end < len(s) {
+			c := s[name_end]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/' {
+				break
+			}
+			name_end += 1
+		}
+		tag := s[name_start:name_end]
+		if colon := strings.last_index_byte(tag, ':'); colon >= 0 {
+			tag = tag[colon + 1:]
+		}
+		if tag != "schema" {
+			return false, false
+		}
+		j := name_end
+		quote := byte(0)
+		for j < len(s) {
+			c := s[j]
+			if quote != 0 {
+				if c == quote { quote = 0 }
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			j += 1
+		}
+		open_tag := s[name_end:min(j, len(s))]
+		if strings.contains(open_tag, "http://www.w3.org/2001/XMLSchema") {
+			return true, false
+		}
+		return false, false
+	}
+}
+
 @(private)
-compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (^schema.Compiled, Ref_Ctx, bool) {
+compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
 	}
-	data, rok := read_path_or_stdin(path, false, stderr_w, alloc)
+	data: []u8
+	rok: bool
+	if path == "-" {
+		if ov, has_ov := stdin_override.?; has_ov {
+			cp, aerr := make([]u8, len(ov), alloc)
+			if aerr != nil {
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return nil, {}, false
+			}
+			copy(cp, ov)
+			data, rok = cp, true
+		} else {
+			data, rok = read_path_or_stdin(path, true, stderr_w, alloc)
+		}
+	} else {
+		data, rok = read_path_or_stdin(path, false, stderr_w, alloc)
+	}
 	if !rok { return nil, {}, false }
 	given := false // the schema document took `data`, whose bytes its values view
 	defer if !given { delete(data, alloc) }
@@ -723,16 +837,55 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		budget        = o.budget,
 	}
 	ext := filepath.ext(path)
-	if strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl") {
-		d, derr := ddl.compile_description(data, {}, alloc)
-		if derr.kind != .None {
-			if derr.line > 0 {
-				fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", path, derr.message)
+	is_ddl := strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl")
+	is_xsd := strings.equal_fold(ext, ".xsd")
+	is_dtd := strings.equal_fold(ext, ".dtd")
+	if !is_ddl && !is_xsd && !is_dtd && (strings.equal_fold(ext, ".xml") || ext == "" || path == "-") {
+		is_xsd, is_dtd = sniff_xml_schema_kind(data)
+	}
+	if is_ddl || is_xsd || is_dtd {
+		d: engine.Schema_Description
+		if is_ddl {
+			derr: ddl.Error
+			d, derr = ddl.compile_description(data, {}, alloc)
+			if derr.kind != .None {
+				if derr.line > 0 {
+					fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)
+				} else {
+					fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", path, derr.message)
+				}
+				ddl.error_destroy(&derr)
+				return nil, {}, false
 			}
-			ddl.error_destroy(&derr)
-			return nil, {}, false
+		} else {
+			xerr: xsd.Error
+			if is_xsd {
+				xml_sp := engine.spec_of_id(.Xml)
+				xdoc, berr := engine.build(data, xml_sp, {budget = o.budget, dups = .Group}, alloc)
+				if berr != nil {
+					_ = print_tape_error(stderr_w, path, berr, data, xml_sp)
+					return nil, {}, false
+				}
+				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc)
+				tape.destroy_document(&xdoc)
+			} else {
+				d, xerr = xsd.compile_dtd(data, {budget = o.budget}, alloc)
+			}
+			if xerr.kind != .None {
+				if xerr.line > 0 {
+					if xerr.name != "" {
+						fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s (%s)\n", path, xerr.line, xerr.col, xerr.message, xerr.name)
+					} else {
+						fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, xerr.line, xerr.col, xerr.message)
+					}
+				} else if xerr.name != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema %s: %s (%s)\n", path, xerr.message, xerr.name)
+				} else {
+					fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", path, xerr.message)
+				}
+				xsd.error_destroy(&xerr)
+				return nil, {}, false
+			}
 		}
 		desc, aerr := new(engine.Schema_Description, alloc)
 		if aerr != nil || desc == nil {

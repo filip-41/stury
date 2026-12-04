@@ -38,7 +38,8 @@ Whole_Reason :: enum u8 {
 Demand_Path :: struct {
 	steps: []tape.Step,
 	grain: tape.Grain,
-	limit: int, // 0 for all answers
+	limit: int,    // 0 for all answers
+	attr:  string, // optional XML attribute name accessed on the reached value (e.g. `.&id` for static filter checking)
 }
 
 // What a program reads of one input source.

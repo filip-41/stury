@@ -100,8 +100,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	two_named := o.old_schema != "" && o.new_schema != ""
 	schema_two := (o.schema_file != "" || o.schema_flag_set) && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
-		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc)
-		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc)
+		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override)
+		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override)
 		defer if !fast_exit { schema.destroy(sa) }
 		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
@@ -111,7 +111,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	if (o.schema_file != "" || o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
 		sp_file := o.schema_file if o.schema_file != "" else o.old_schema if o.old_schema != "" else o.new_schema
-		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc)
+		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
 		sp, _ := detect_file_spec(o, o.files[0])
@@ -125,7 +125,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
 			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 		}
-		seen, scode := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc)
+		seen, scode := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)
@@ -631,10 +631,10 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 // ---- `stury schema` ----
 
 @(private = "file")
-infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator) -> (engine.Schema_Description, int) {
+infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> (engine.Schema_Description, int) {
 	inf := schema.Inferred{ranges = o.ranges}
 	defer schema.inferred_destroy(&inf)
-	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc); code != EXIT_OK {
+	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc); code != EXIT_OK {
 		return {}, code
 	}
 	out, ierr := schema.inferred(&inf, alloc)
@@ -642,7 +642,7 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil) -> int {
 	display := "<stdin>" if path == "-" else path
 	sp, fr := detect_file_spec(o, path)
 	ro := read_opts_of(o, sp, runner)
@@ -669,6 +669,12 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
 	defer tape.destroy_document(&doc)
+	if ok_e && se.family == .Xml && o.xml_arrays == .Schema && xml_desc != nil {
+		if nerr := engine.apply_xml_arrays(&doc, .Schema, xml_desc, alloc); nerr != nil {
+			_ = print_tape_error(stderr_w, display, nerr, src, sp)
+			return EXIT_RUNTIME
+		}
+	}
 	return EXIT_OK if schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 }
 
@@ -750,7 +756,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
-		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc)
+		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override)
 		if !ok { return EXIT_USAGE }
 		defer if !fast_exit { schema.destroy(sc) }
 

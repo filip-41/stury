@@ -357,7 +357,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	sc: ^schema.Compiled
 	if o.schema_file != "" {
 		ok: bool
-		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc)
+		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc, stdin_override)
 		if !ok { return EXIT_USAGE }
 	}
 	defer if !fast_exit { schema.destroy(sc) }
@@ -438,7 +438,8 @@ check_bytes_schema :: proc(
 	} else {
 		dopts := o.dsv_in if (e.family == .Dsv && (o.dsv_in_set || o.infer)) else {}
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (e.family == .Yaml && o.yaml_schema_set) else {}
-		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, budget = o.budget}, &sink, alloc, dopts, yopts)
+		xopts := tape.Xml_Options{infer = o.infer} if (e.family == .Xml && o.infer) else {}
+		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, budget = o.budget}, &sink, alloc, dopts, yopts, xopts)
 	}
 	defer engine.check_result_destroy(&res)
 

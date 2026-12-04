@@ -57,18 +57,18 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator) -> (paths: 
 			delete(out, allocator)
 			return nil, cerr
 		}
-		out[i] = {steps = cloned, grain = p.grain}
+		out[i] = {steps = cloned, grain = p.grain, attr = p.attr}
 	}
 	return out, nil
 }
 
 @(private = "file")
-record_path :: proc(c: ^Static_Collector, steps: []tape.Step) {
-	if c.err != nil || len(steps) == 0 || len(c.paths) >= MAX_STATIC_PATHS { return }
+record_path :: proc(c: ^Static_Collector, steps: []tape.Step, attr := "") {
+	if c.err != nil || (len(steps) == 0 && len(attr) == 0) || len(c.paths) >= MAX_STATIC_PATHS { return }
 	for p in c.paths {
-		if tape.steps_equal(p.steps, steps) { return }
+		if p.attr == attr && tape.steps_equal(p.steps, steps) { return }
 	}
-	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole}); err != nil { c.err = err }
+	if _, err := append(&c.paths, query.Demand_Path{steps = steps, grain = .Whole, attr = attr}); err != nil { c.err = err }
 }
 
 @(private = "file")
@@ -124,7 +124,15 @@ walk_node :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: ^Static_
 		if b == nil { return {} }
 		if b.kind != .Literal { _ = walk_node(c, b, cur, env); return {} }
 		if .Opt in n.flags { return {} }
-		if _, _, is_fact := query.fact_step_literal(b.value); is_fact || query.is_unknown_fact_step_literal(b.value) { return {} }
+		if _, is_attr, is_fact := query.fact_step_literal(b.value); is_fact {
+			if is_attr && base.known {
+				if aname, aok := query.fact_step_attr_literal(b.value); aok {
+					record_path(c, base.steps, aname)
+				}
+			}
+			return {}
+		}
+		if query.is_unknown_fact_step_literal(b.value) { return {} }
 		if b.value.kind == .String { return extend_state(c, base, tape.Name(query.text_of(b.value))) }
 		if idx, ok := query.as_i64(b.value); ok && idx >= -(1 << 30) && idx <= (1 << 30) { return extend_state(c, base, tape.Index(int(idx))) }
 		return {}

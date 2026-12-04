@@ -1,12 +1,13 @@
 # Schema Internals (`lib/schema/*`)
 
-The schema stack is split into five format-neutral packages layered over `lib/schema/rules`:
+The schema stack is split into six format-neutral packages layered over `lib/schema/rules`:
 
-1. **`lib/schema/rules`**: compiled schema IR (`Description`), format-neutral `Value` hashing/equality, arbitrary-precision `Decimal`, compiled `Leaf` rules, and all 19 JSON Schema string format/IDNA/URI validators.
-2. **`lib/schema/check`**: compiles `Description` into an immutable thread-shareable `Plan` and validates streams or documents in one pass.
+1. **`lib/schema/rules`**: compiled schema IR (`Description`, including optional `Node.attributes` and `Xml_Schema_Ext`), format-neutral `Value` hashing/equality, arbitrary-precision `Decimal`, compiled `Leaf` rules, and all 19 JSON Schema string format/IDNA/URI validators.
+2. **`lib/schema/check`**: compiles `Description` into an immutable thread-shareable `Plan` and validates streams or documents in one pass (including XML attributes, schema-guided XML scalars, and prefixed `targetNamespace` matching when active, at zero cost on JSON plans).
 3. **`lib/schema/ddl`**: parses SQL `CREATE TABLE` dumps (PostgreSQL, MySQL, SQLite) into `rules.Description` + `Table_Meta`.
-4. **`lib/schema/schema`**: reads JSON Schema Drafts 4/6/7/2019-09/2020-12 from any `tape.Document`, writes Draft 2020-12, generates reports/samples, infers schemas, and compares descriptions for inclusion.
-5. **`lib/schema/model`**: compiles Odin types + struct tags + `Registry` into plans that load (document or stream), validate, dump (direct or document), patch, migrate, describe, and generate Odin source.
+4. **`lib/schema/xsd`**: compiles W3C XML Schema 1.0/1.1 (`.xsd` `tape.Document`) and XML DTD (`.dtd` or internal `<!DOCTYPE [...]>` subset) into `rules.Description` + `Schema_Meta`, with zero format imports and freestanding `wasm32` support.
+5. **`lib/schema/schema`**: reads JSON Schema Drafts 4/6/7/2019-09/2020-12 from any `tape.Document`, writes Draft 2020-12, generates reports/samples, infers schemas, and compares descriptions (including XML attributes) for inclusion.
+6. **`lib/schema/model`**: compiles Odin types + struct tags + `Registry` into plans that load (document or stream), validate, dump (direct or document), patch, migrate, describe, and generate Odin source.
 
 **Shared boundaries:** Zero format imports (format semantics arrive via `tape.Format` and walks), zero global mutable state (tables reside in `@(rodata)`), explicit caller allocators, and iterative explicit-stack traversals throughout.
 
@@ -21,7 +22,7 @@ The schema stack is split into five format-neutral packages layered over `lib/sc
 | Struct | Size (64-bit) | Contents |
 |---|---|---|
 | `Rules` | 160 B | Numeric bounds/`multipleOf`, `pattern`/`format`, length/item/member limits, read/write/format flags, `Markup_Node` |
-| `Node` | 456 B | `Rules`, `anyOf`/`allOf`/`oneOf`, `enum`/`examples`/`const`/`default`, `cond`, refs, `array`/`object` indices, `kinds`, `Ref_Spellings` |
+| `Node` | 464 B | `Rules`, `anyOf`/`allOf`/`oneOf`, `enum`/`examples`/`const`/`default`, `cond`, refs, `array`/`object`/`attributes` indices, `kinds`, `Ref_Spellings` |
 | `Array` | 64 B | `prefix`, `minContains`/`maxContains`, `contains`, `items`, `tuple`, `evaluates_contains` |
 | `Member` | 184 B | `name`, `Rules`, `node`, `required`, `only_required` |
 
