@@ -168,6 +168,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 	}
 	obj_parts := make([dynamic]i32, tables)
 	arr_parts := make([dynamic]i32, tables)
+	attr_parts := make([dynamic]i32, tables)
 	for pid in parts {
 		pn := &d.nodes[pid]
 		merged.integer_spelled ||= pn.integer_spelled
@@ -180,6 +181,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		}
 		if pn.object >= 0 && !push_checked(b, &obj_parts, pn.object) { return rules.NONE }
 		if pn.array >= 0 && !push_checked(b, &arr_parts, pn.array) { return rules.NONE }
+		if ao, has_a := rules.node_attributes(pn); has_a && !push_checked(b, &attr_parts, ao) { return rules.NONE }
 	}
 	if len(obj_parts) > 0 {
 		obj_idx, ok := conjoin_objects(b, d, tables, obj_parts[:])
@@ -190,6 +192,11 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		arr_idx, ok := conjoin_arrays(b, d, tables, arr_parts[:])
 		if !ok { return refuse_conjoin(b, ck) }
 		merged.array = arr_idx
+	}
+	if len(attr_parts) > 0 {
+		attr_idx, ok := conjoin_objects(b, d, tables, attr_parts[:])
+		if !ok { return refuse_conjoin(b, ck) }
+		merged.attributes = attr_idx + 1
 	}
 	new_idx := rules.Node_Index(len(d.nodes))
 	if !push_checked(b, &d.nodes, merged) || !put_checked(b, &b.conjoined, ck, Conjoined{node = new_idx}) { return rules.NONE }
@@ -213,6 +220,13 @@ conjunct_conjoinable :: proc "contextless" (d: ^rules.Description, n: ^rules.Nod
 	if !conjoinable_node(n) { return false }
 	if n.object >= 0 {
 		o := &d.objects[n.object]
+		if len(o.patterns) > 0 { return false }
+		for dep in o.dependents {
+			if dep.node != nil { return false }
+		}
+	}
+	if ao, has_a := rules.node_attributes(n); has_a {
+		o := &d.objects[ao]
 		if len(o.patterns) > 0 { return false }
 		for dep in o.dependents {
 			if dep.node != nil { return false }

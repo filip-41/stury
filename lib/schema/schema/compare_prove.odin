@@ -33,6 +33,7 @@ Prover :: struct {
 	path:          [dynamic]tape.Step,
 	frames:        [dynamic][2][]rules.Node_Index,
 	foci:          [dynamic]Focus,
+	attr_foci:     [dynamic]Attr_Focus,
 	scratch:       runtime.Allocator,
 	backing:       runtime.Allocator,
 }
@@ -43,6 +44,15 @@ Focus :: struct {
 	path:  []tape.Step,
 	a, b:  []rules.Node_Index,
 	taken: Maybe(rules.Value),
+}
+
+// Recorded when `attrs_included` fails on `rules.Node.attributes`, so `refute_attrs` can prove breaking XML attribute changes.
+@(private)
+Attr_Focus :: struct {
+	path:       []tape.Step,
+	from_nodes: []rules.Node_Index,
+	from_attrs: []i32,
+	to_attr:    i32,
 }
 
 @(private = "file")
@@ -73,6 +83,7 @@ prover_of :: proc(from, to: ^Side, scratch, backing: runtime.Allocator) -> Prove
 		path          = make([dynamic]tape.Step, scratch),
 		frames        = make([dynamic][2][]rules.Node_Index, scratch),
 		foci          = make([dynamic]Focus, scratch),
+		attr_foci     = make([dynamic]Attr_Focus, scratch),
 		scratch       = scratch,
 		backing       = backing,
 	}
@@ -213,7 +224,11 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 	for list in ([2][]^rules.Node{an, bn}) {
 		for n in list {
 			if n.has_enum || n.const_of != nil {
-				return finite_included(p, ab[:], a, b, ka)
+				if !finite_included(p, ab[:], a, b, ka) { return false }
+				for bn_i in bn {
+					if bn_i.attributes > 0 { return attrs_included(p, ab[:], an, bn, depth) }
+				}
+				return true
 			}
 		}
 	}
@@ -239,7 +254,7 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 			return false
 		}
 	}
-	return facets_included(p, an, bn, ka, depth)
+	return facets_included(p, ab[:], an, bn, ka, depth)
 }
 
 @(private = "file")
@@ -430,7 +445,46 @@ at_most :: proc "contextless" (have, want: Maybe(u64)) -> bool {
 }
 
 @(private = "file")
-facets_included :: proc(p: ^Prover, an, bn: []^rules.Node, ka: rules.Kinds, depth: int) -> bool {
+attr_blocks :: proc(d: ^rules.Description, nodes: []^rules.Node, scratch: runtime.Allocator) -> ([dynamic]^rules.Object, [dynamic]i32) {
+	blocks := make([dynamic]^rules.Object, scratch)
+	ids := make([dynamic]i32, scratch)
+	for n in nodes {
+		if ao, has := rules.node_attributes(n); has {
+			append(&blocks, &d.objects[ao])
+			append(&ids, ao)
+		}
+	}
+	return blocks, ids
+}
+
+@(private = "file", cold)
+attrs_included :: #force_no_inline proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, depth: int) -> bool {
+	has_any := false
+	for b in bn {
+		if b.attributes > 0 { has_any = true; break }
+	}
+	if !has_any { return true }
+	ablocks, aids := attr_blocks(p.from.d, an, p.scratch)
+	for b in bn {
+		bo, has_b := rules.node_attributes(b)
+		if !has_b { continue }
+		if !members_included(p, ablocks[:], &p.to.d.objects[bo], depth) {
+			if len(p.attr_foci) < MAX_FOCI {
+				append(&p.attr_foci, Attr_Focus{
+					path       = slice.clone(p.path[:], p.scratch),
+					from_nodes = slice.clone(ab, p.scratch),
+					from_attrs = slice.clone(aids[:], p.scratch),
+					to_attr    = bo,
+				})
+			}
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, ka: rules.Kinds, depth: int) -> bool {
 	have: rules.Rules
 	for a in an {
 		edge := a.rules
@@ -441,7 +495,9 @@ facets_included :: proc(p: ^Prover, an, bn: []^rules.Node, ka: rules.Kinds, dept
 			return prover_refuse(p, refused)
 		}
 	}
+	need_attrs := false
 	for b in bn {
+		if b.attributes > 0 { need_attrs = true }
 		r := &b.rules
 		if ka & {.Integer, .Number} != {} {
 			if b.integer_spelled && .Integer in ka && !some_node(an, b, proc(a, _: ^rules.Node) -> bool { return a.integer_spelled }) {
@@ -479,6 +535,7 @@ facets_included :: proc(p: ^Prover, an, bn: []^rules.Node, ka: rules.Kinds, dept
 		if .Array in ka && !array_included(p, an, &have, b, depth) { return false }
 		if .Object in ka && !object_included(p, an, &have, b, depth) { return false }
 	}
+	if need_attrs { return attrs_included(p, ab, an, bn, depth) }
 	return true
 }
 
@@ -923,6 +980,13 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 			if x.object != y.object { return false }
 		} else if !queue_same_object(p, &p.from.d.objects[x.object], &p.to.d.objects[y.object], work) {
 			return false
+		}
+		if (x.attributes | y.attributes) != 0 {
+			if x.attributes <= 0 || y.attributes <= 0 {
+				if x.attributes != y.attributes { return false }
+			} else if !queue_same_object(p, &p.from.d.objects[x.attributes - 1], &p.to.d.objects[y.attributes - 1], work) {
+				return false
+			}
 		}
 	}
 	return true

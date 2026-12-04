@@ -29,6 +29,7 @@ CLI_ALLOWED_LIB = {
     "lib/query",
     "lib/schema/schema",
     "lib/schema/ddl",
+    "lib/schema/xsd",
     "lib/schema/model",
 }
 HOST = "host"

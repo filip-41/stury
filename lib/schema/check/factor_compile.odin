@@ -41,7 +41,7 @@ new_factor_build :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allo
 	clear(&fb.presence)
 	clear(&fb.contains)
 	reset_member_lists(b)
-	fb.b, fb.d, fb.arena, fb.tables, fb.spine_unique, fb.ok = b, d, arena, b.tables, false, true
+	fb.b, fb.d, fb.arena, fb.tables, fb.root_attrs, fb.spine_unique, fb.ok = b, d, arena, b.tables, 0, false, true
 	return fb
 }
 
@@ -201,6 +201,10 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	}
 	if has_spine {
 		f.spine_leaf = spine_count_leaf(b, arena, r_outer, false)
+	}
+	if fb.root_attrs > 0 {
+		f.attrs = compile_attr_block(b, d, arena, fb.root_attrs - 1)
+		if b.err.kind != .None { return nil }
 	}
 
 	req_masks, req_err := make([]u64, len(names), b.tables)
@@ -372,6 +376,13 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 	n := &d.nodes[end_node]
 	want_kind := rules.Kind.Array if is_array else rules.Kind.Object
 	if want_kind not_in n.kinds { return add_fail_part(fb, end_node, site) }
+	if n.attributes > 0 {
+		if is_array || depth > 0 || (fb.root_attrs != 0 && fb.root_attrs != n.attributes) {
+			fb.ok = false
+			return -1
+		}
+		fb.root_attrs = n.attributes
+	}
 	when is_array {
 		if n.array >= 0 && len(d.arrays[n.array].keys) > 0 {
 			fb.ok = false
@@ -945,7 +956,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 			b.scope = saved_sc
 			continue
 		}
-		is_plain_leaf := !holds(b, d, end_node) && cn.object < 0 && cn.array < 0
+		is_plain_leaf := !holds(b, d, end_node) && cn.object < 0 && cn.array < 0 && cn.attributes == 0
 		if is_plain_leaf {
 			leaf_id := node_leaf(b, d, end_node, arena)
 			b.scope = saved_sc
@@ -1104,7 +1115,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 is_keys_only_node :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, end_node: rules.Node_Index) -> bool {
 	if holds(b, d, end_node) { return false }
 	n := &d.nodes[end_node]
-	if n.kinds != rules.EVERY_KIND || n.rules != {} || n.has_enum || n.const_of != nil || n.array >= 0 || n.object < 0 {
+	if n.kinds != rules.EVERY_KIND || n.rules != {} || n.has_enum || n.const_of != nil || n.array >= 0 || n.object < 0 || n.attributes > 0 {
 		return false
 	}
 	o := &d.objects[n.object]

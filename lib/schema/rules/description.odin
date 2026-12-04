@@ -52,6 +52,7 @@ Rules :: struct {
 }
 
 // `array` and `object` are raw indices into `Description.arrays` / `Description.objects`; `-1` means absent.
+// `attributes` is a 1-based index (`1 + obj_idx`) into `Description.objects`; `0` means absent (zero-init safe).
 Node :: struct {
 	rules:                  Rules,
 	any_of, all_of, one_of: []Node_Index,
@@ -65,6 +66,7 @@ Node :: struct {
 	unevaluated_items:      Maybe(Node_Index),
 	unevaluated_properties: Maybe(Node_Index),
 	array, object:          i32,
+	attributes:             i32,
 	resource:               Node_Index,
 	kinds:                  Kinds,
 	spelled:                Ref_Spellings,
@@ -72,6 +74,13 @@ Node :: struct {
 	has_enum:               bool,
 	deprecated:             bool,
 	scalar:                 Scalar_Type,
+}
+
+// Returns the raw index into `Description.objects` for `n`'s XML attribute object block, if present.
+@(require_results)
+node_attributes :: #force_inline proc "contextless" (n: ^Node) -> (i32, bool) {
+	if n == nil || n.attributes <= 0 { return -1, false }
+	return n.attributes - 1, true
 }
 
 // Tracks how `$ref` / `$dynamicRef` / `$recursiveRef` were spelled on a node.
@@ -135,10 +144,15 @@ Sql_Table_Ext :: struct {
 	table_name:  string,
 }
 
+Xml_Schema_Ext :: struct {
+	target_namespace: string,
+}
+
 // Optional typed dialect extension attached to a `Description`.
 Dialect_Ext :: union {
 	Json_Schema_Ext,
 	Sql_Table_Ext,
+	Xml_Schema_Ext,
 }
 
 Member :: struct {
@@ -150,7 +164,7 @@ Member :: struct {
 when size_of(int) == 8 {
 	#assert(size_of(Scalar_Type) == 4)
 	#assert(size_of(Rules) == 160)
-	#assert(size_of(Node) == 456)
+	#assert(size_of(Node) == 464)
 	#assert(size_of(Array) == 80)
 	#assert(size_of(Member) == 24)
 }
@@ -183,15 +197,43 @@ find_root :: proc "contextless" (d: ^Description, name: string) -> (Node_Index, 
 	return NONE, false
 }
 
+// Rebinds every container allocator in `d` to `allocator`.
+description_set_allocator :: proc(d: ^Description, allocator: runtime.Allocator) {
+	d.nodes.allocator = allocator
+	d.arrays.allocator = allocator
+	d.objects.allocator = allocator
+	d.texts.allocator = allocator
+	d.anchors.allocator = allocator
+	d.names.allocator = allocator
+	d.roots.allocator = allocator
+	d.bases.allocator = allocator
+	d.owned_values.allocator = allocator
+	d.allocator = allocator
+}
+
+// Initializes an empty `Description` bound to `allocator` with `root = NONE`.
+@(require_results)
+description_init :: proc(allocator := context.allocator) -> (d: Description) {
+	d.root = NONE
+	description_set_allocator(&d, allocator)
+	return d
+}
+
+// Frees owned slice fields on `n` using `allocator` and resets them to `nil`.
+node_destroy_slices :: proc(n: ^Node, allocator: runtime.Allocator) {
+	if raw_data(n.any_of) != nil { delete(n.any_of, allocator) }
+	if raw_data(n.enum_of) != nil { delete(n.enum_of, allocator) }
+	if raw_data(n.examples) != nil { delete(n.examples, allocator) }
+	if raw_data(n.all_of) != nil { delete(n.all_of, allocator) }
+	if raw_data(n.one_of) != nil { delete(n.one_of, allocator) }
+	n.any_of, n.enum_of, n.examples, n.all_of, n.one_of = nil, nil, nil, nil, nil
+}
+
 description_destroy :: proc(d: ^Description) {
 	if d == nil { return }
 	a := d.allocator
 	for &n in d.nodes {
-		if raw_data(n.any_of) != nil { delete(n.any_of, a) }
-		if raw_data(n.enum_of) != nil { delete(n.enum_of, a) }
-		if raw_data(n.examples) != nil { delete(n.examples, a) }
-		if raw_data(n.all_of) != nil { delete(n.all_of, a) }
-		if raw_data(n.one_of) != nil { delete(n.one_of, a) }
+		node_destroy_slices(&n, a)
 	}
 	for &arr in d.arrays {
 		if raw_data(arr.prefix) != nil { delete(arr.prefix, a) }
@@ -233,6 +275,7 @@ ref_only :: proc "contextless" (n: ^Node) -> bool {
 		n.rules == {} &&
 		n.array < 0 &&
 		n.object < 0 &&
+		n.attributes == 0 &&
 		!n.has_enum &&
 		n.const_of == nil &&
 		len(n.any_of) == 0 &&
@@ -251,7 +294,9 @@ ref_end :: proc "contextless" (d: ^Description, node: Node_Index) -> (Node_Index
 	hops := 0
 	for ; node >= 0 && int(node) < len(d.nodes) && ref_only(&d.nodes[node]); hops += 1 {
 		if hops == len(d.nodes) { return NONE, 0 }
-		node = d.nodes[node].ref.?
+		r, ok := d.nodes[node].ref.?
+		if !ok { break }
+		node = r
 	}
 	return node, hops
 }
@@ -280,6 +325,17 @@ node_children :: proc(d: ^Description, n: ^Node, out: ^[dynamic]Node_Index, in_p
 		}
 	}
 	if in_place { return nil }
+	if ao, has_attrs := node_attributes(n); has_attrs {
+		o := &d.objects[ao]
+		for x in o.members {
+			if x.node != NONE { append(out, x.node) or_return }
+		}
+		for x in o.patterns {
+			if x.node != NONE { append(out, x.node) or_return }
+		}
+		if o.additional != NONE { append(out, o.additional) or_return }
+		if o.keys != NONE { append(out, o.keys) or_return }
+	}
 	for x in ([?]Maybe(Node_Index){n.unevaluated_items, n.unevaluated_properties}) {
 		if r, has := x.?; has && r != NONE { append(out, r) or_return }
 	}

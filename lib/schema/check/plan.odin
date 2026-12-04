@@ -42,6 +42,7 @@ Record_Fast_Flag :: enum u8 {
 	Trivial_Object, // object can `.Skip` immediately
 	Trivial_Array,  // array can `.Skip` immediately
 	Has_Deps,       // object has `dependentRequired`
+	Has_Attrs,      // element validates XML `.Attribute` facts via `Plan.attr_blocks`
 }
 
 @(private)
@@ -99,6 +100,7 @@ Use :: struct {
 	arr_factor:  ^Factor,
 	member:      ^Factor_Member,
 }
+#assert(size_of(rawptr) != 8 || size_of(Use) == 128)
 
 @(private)
 factor_for_token :: #force_inline proc "contextless" (u: ^Use, k: tape.Kind) -> ^Factor {
@@ -124,6 +126,9 @@ Plan :: struct {
 	slots:       []u32,
 	root:        ^Record, // `&records[1]`: `root[-1]` is the root record, `root[0]` is `.End{NO_KEY}`
 	nothing:     i32,     // `b` offset (1 past record) of the trivial accept-everything record
+	target_ns:   string,  // XML Schema `targetNamespace` (empty for JSON Schema / DDL / no-namespace XSD)
+	attr_blocks: []i32,   // per-record `1 + rec_idx` of compiled XML attribute object block (`nil` when plan has no attrs)
+	has_attrs:   bool,    // true when any record in this plan carries compiled XML `attributes`
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator:   runtime.Allocator,
@@ -155,6 +160,7 @@ plan_destroy :: proc(p: ^Plan) {
 		delete(p.uses, p.allocator)
 		delete(p.leaves, p.allocator)
 		delete(p.slots, p.allocator)
+		delete(p.attr_blocks, p.allocator)
 	}
 	if p.arena_ready { mem.dynamic_arena_destroy(&p.arena) }
 	p^ = {}
@@ -220,6 +226,7 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		resolve_words = make([dynamic]string, tables),
 		nothing_stack = make([dynamic]Nothing_Frame, tables),
 		eval_queue = make([dynamic]Eval_Work, tables),
+		attr_blocks = make(map[i32]i32, 0, tables),
 	}
 
 	member_arena: mem.Dynamic_Arena
@@ -235,6 +242,9 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		never(&b, 1)
 		work := conjoin_description(&b, d, arena, tables, allocator)
 		if b.err.kind == .None {
+			if xext, is_xml_ext := d.ext.(rules.Xml_Schema_Ext); is_xml_ext && len(xext.target_namespace) > 0 {
+				p.target_ns = clone_str(&b, arena, xext.target_namespace)
+			}
 			p.nothing = checked_block(&b, &work, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
 			fill_checked(&b, &work, arena, 0, work.root, "", nil)
 			fill_pending(&b, &work, arena)
@@ -364,6 +374,7 @@ Builder :: struct {
 	resolve_words: [dynamic]string,
 	nothing_stack: [dynamic]Nothing_Frame,
 	eval_queue:    [dynamic]Eval_Work,
+	attr_blocks:   map[i32]i32, // record index -> 1 + attribute object block record index (empty on JSON/DDL)
 	nest:          int,
 	merged:       int, // members held by the objects `conjoin_objects` made
 	err:          Compile_Error,
@@ -421,6 +432,18 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			}
 		}
 	}
+	if len(b.attr_blocks) > 0 {
+		ab, aerr := make([]i32, len(b.records), p.allocator)
+		if aerr != nil {
+			refuse_plan(b, .No_Memory)
+			return
+		}
+		for rec_idx, blk in b.attr_blocks {
+			ab[rec_idx] = blk
+		}
+		p.attr_blocks = ab
+		p.has_attrs = true
+	}
 	// Release all compile-only tables before shrinking plan slices and allocating `solo`, keeping peak memory low.
 	mem.dynamic_arena_destroy(tables_arena)
 	tables_alive^ = false
@@ -472,6 +495,11 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			}
 			if .Inside not_in r.flags && .Pure_Array in ff {
 				ff += {.Trivial_Array}
+			}
+			if len(p.attr_blocks) > 0 && p.attr_blocks[i] > 0 {
+				ff += {.Has_Attrs}
+			} else if u.factor != nil && u.factor.attrs > 0 {
+				p.has_attrs = true
 			}
 			r.fast_flags = ff
 		}

@@ -213,6 +213,7 @@ Factor :: struct {
 	all_parts:     u64,
 	eval_all:      u64,
 	no_emit_mask:  u64,
+	attrs:         i32, // 1 + record index of compiled XML attribute object block, 0 for none
 	arr:           ^Factor_Array,
 }
 
@@ -268,6 +269,7 @@ Factor_Build :: struct {
 	closings:     [dynamic]Factor_Closing,
 	presence:     [dynamic]Presence_Build,
 	contains:     [dynamic]Contains_Build,
+	root_attrs:   i32,
 	spine_unique: bool,
 	ok:           bool,
 }
@@ -697,6 +699,16 @@ factored_is_seen :: #force_inline proc "contextless" (fo: ^Factored_Open, idx: i
 
 @(private)
 factored_key :: proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bool, at: u64) -> (skip: bool, doomed: bool) #no_bounds_check {
+	return factored_key_impl(false, h, fo, key, key_owned, at)
+}
+
+@(private, cold)
+factored_key_xml :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bool, at: u64) -> (skip: bool, doomed: bool) #no_bounds_check {
+	return factored_key_impl(true, h, fo, key, key_owned, at)
+}
+
+@(private = "file")
+factored_key_impl :: #force_inline proc($XML: bool, h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bool, at: u64) -> (skip: bool, doomed: bool) #no_bounds_check {
 	if !charge_step_one(h) { return false, true }
 	f := fo.factor
 	failed_before := fo.failed
@@ -704,6 +716,18 @@ factored_key :: proc(h: ^Checker, fo: ^Factored_Open, key: string, key_owned: bo
 
 	m := &h.plan.meta[f.block + f.members]
 	idx := member_find(h.plan, m, key)
+	when XML {
+		if idx < 0 {
+			if colon := strings.index_byte(key, ':'); colon > 0 {
+				if lidx := member_find(h.plan, m, key[colon + 1:]); lidx >= 0 {
+					idx = lidx
+					if !xml_note_key_ns(h, key, key_owned, colon, at, fo.owner) { return false, true }
+				}
+			}
+		} else if len(h.plan.target_ns) > 0 {
+			if !xml_note_key_ns(h, key, key_owned, -1, at, fo.owner) { return false, true }
+		}
+	}
 	fm: ^Factor_Member
 	if idx >= 0 {
 		if factored_mark_seen(fo, idx) && (h.dups == .First || h.dups == .Last || (h.dups == .Group && !h.in_doc_group)) {
@@ -1003,7 +1027,14 @@ probe_record_first :: #force_inline proc "contextless" (h: ^Checker, fo: ^Factor
 scalar_passes_record_emit :: proc(h: ^Checker, rec_idx: i32, t: tape.Token, owner: ^Record) -> bool {
 	r := &h.plan.records[rec_idx]
 	if .Held in r.flags { return eval_held_scalar(h, r, t) }
-	return true if r.rule_set == 0 else judge_scalar_token(h, &h.plan.leaves[r.rule_set - 1], t, r)
+	if .Has_Attrs not_in r.fast_flags || !h.xml_active {
+		return true if r.rule_set == 0 else judge_scalar_token(h, &h.plan.leaves[r.rule_set - 1], t, r)
+	}
+	ok := scalar_passes_record_emit_attrs(h, r, t)
+	if h.fatal != .None { return false }
+	if !ok && h.sink == nil { return false }
+	if r.rule_set > 0 && !judge_scalar_token(h, &h.plan.leaves[r.rule_set - 1], t, r) { ok = false }
+	return ok
 }
 
 @(private = "file")

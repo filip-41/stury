@@ -338,6 +338,7 @@ ensure_desc_allocators :: proc(d: ^Description) {
 	if d.objects.allocator.procedure == nil { d.objects.allocator = a }
 	if d.texts.allocator.procedure == nil { d.texts.allocator = a }
 	if d.anchors.allocator.procedure == nil { d.anchors.allocator = a }
+	if d.names.allocator.procedure == nil { d.names.allocator = a }
 	if d.roots.allocator.procedure == nil { d.roots.allocator = a }
 	if d.bases.allocator.procedure == nil { d.bases.allocator = a }
 	if d.owned_values.allocator.procedure == nil { d.owned_values.allocator = a }
@@ -424,6 +425,7 @@ graft :: proc(into, from: ^Description, own := true, scratch := context.allocato
 		x.enum_of, x.examples = nil, nil
 		x.array = n.array + ab if n.array >= 0 else -1
 		x.object = n.object + ob if n.object >= 0 else -1
+		x.attributes = n.attributes + ob if n.attributes > 0 else 0
 		x.not = mat(n.not, nb)
 		x.ref = mat(n.ref, nb)
 		x.dynamic_ref = mat(n.dynamic_ref, nb)
@@ -631,6 +633,10 @@ graft :: proc(into, from: ^Description, own := true, scratch := context.allocato
 			into.ext = Sql_Table_Ext{
 				schema_name = keep_text(into, e.schema_name, own) or_return,
 				table_name  = keep_text(into, e.table_name, own) or_return,
+			}
+		case Xml_Schema_Ext:
+			into.ext = Xml_Schema_Ext{
+				target_namespace = keep_text(into, e.target_namespace, own) or_return,
 			}
 		}
 	}

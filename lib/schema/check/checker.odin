@@ -51,6 +51,8 @@ Frame_Flag :: enum u8 {
 	Count_Keys,
 	Saved_Failed,
 	Wide,
+	Xml_Check,
+	Has_Xml_Ns,
 }
 
 @(private)
@@ -60,9 +62,9 @@ Frame_Flags :: bit_set[Frame_Flag;u16]
 
 // Frames the close and key fast paths leave to the cold paths. `Wide` is set with `seen_wide`.
 @(private)
-CLOSE_COLD :: Frame_Flags{.Is_Factored, .Is_Group_Array, .Is_Choice, .Key_Owned, .Has_Tracker, .Wide}
+CLOSE_COLD :: Frame_Flags{.Is_Factored, .Is_Group_Array, .Is_Choice, .Key_Owned, .Has_Tracker, .Wide, .Xml_Check, .Has_Xml_Ns}
 @(private)
-KEY_COLD :: Frame_Flags{.Is_Factored, .Is_Group_Array, .Key_Owned}
+KEY_COLD :: Frame_Flags{.Is_Factored, .Is_Group_Array, .Key_Owned, .Xml_Check}
 
 @(private)
 flag_if :: #force_inline proc "contextless" (cond: bool, flag: Frame_Flag) -> Frame_Flags {
@@ -139,6 +141,11 @@ Checker :: struct {
 	subwalk_fn:        proc(src: []u8, opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 	ctx:               ^runtime.Context,
 	verdicts:          ^Verdict_Memo,
+	xml_state:         ^Xml_State,
+	is_xml:            bool,
+	has_attr_facts:    bool,
+	xml_active:        bool,
+	_xml_pad:          [5]u8, // explicit padding: Odin zeroes `h: Checker = ---` via `bzero` if implicit padding exists!
 	arr_uniq_slots:    [64]u8,
 	arr_uniq_spells:   [32]u16,
 	arr_uniq_strs:     [32]string,
@@ -171,9 +178,12 @@ DEAD_RECORD := Record{word = NO_KEY, kind = .End}
 @(private)
 checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format: ^tape.Format, opts: Options, sink: ^Sink, expected: ^hook.Expected_Memo, allocator, scratch: runtime.Allocator, mem_budget: ^hook.Memory_Budget, ctx: ^runtime.Context) -> hook.Regs {
 	h.expected, h.plan, h.src, h.format = expected, plan, src, format
-	h.xml_ext, h.xml_ext_owned = nil, false
+	h.xml_ext, h.xml_ext_owned, h.xml_state = nil, false, nil
 	h.is_binary = format != nil && .Binary in format.caps
-	h.direct = opts.budget.nodes == 0
+	h.is_xml = format != nil && format.id == tape.FORMAT_ID_XML
+	h.has_attr_facts = format != nil && .Attribute in format.facts
+	h.xml_active = h.has_attr_facts && (plan.has_attrs || (h.is_xml && len(plan.target_ns) > 0))
+	h.direct = opts.budget.nodes == 0 && !h.xml_active
 	h.sink, h.sink_from = sink, len(sink.entries) if sink != nil else 0
 	h.allocator, h.scratch, h.mem_budget, h.budget = allocator, scratch, mem_budget, opts.budget
 	h.steps_used, h.nodes_seen = 0, 0
@@ -195,7 +205,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 
 @(private)
 checker_cleanup :: #force_inline proc(h: ^Checker) {
-	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !h.arr_uniq_in_use && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil {
+	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !h.arr_uniq_in_use && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil {
 		return
 	}
 	checker_cleanup_slow(h)
@@ -216,6 +226,7 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 	for h.capture_depth > 0 {
 		capture_abort(h)
 	}
+	if h.xml_state != nil { xml_state_destroy(h) }
 	for h.nf > 0 {
 		h.nf -= 1
 		factored_cleanup(h, factored_at(h, h.nf))
@@ -435,6 +446,11 @@ judge_scalar_token :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token, owner: ^R
 	fails := eval_scalar_leaf(h, l, t)
 	if h.fatal != .None { return false }
 	if fails == {} { return true }
+	if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
+		fails = eval_xml_scalar_leaf(h, l, t, fails)
+		if h.fatal != .None { return false }
+		if fails == {} { return true }
+	}
 	emit_leaf_failures(h, l, fails, t.lo, owner, false, alt_site)
 	return false
 }
@@ -442,7 +458,12 @@ judge_scalar_token :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token, owner: ^R
 @(private)
 scalar_passes_leaf :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token) -> bool {
 	fails := eval_scalar_leaf(h, l, t)
-	return h.fatal == .None && fails == {}
+	if fails == {} { return h.fatal == .None }
+	if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
+		fails = eval_xml_scalar_leaf(h, l, t, fails)
+		return h.fatal == .None && fails == {}
+	}
+	return false
 }
 
 @(private)
@@ -474,6 +495,9 @@ scalar_passes_record :: proc(h: ^Checker, rec_idx: i32, t: tape.Token) -> bool {
 		ok := eval_held_scalar(h, r, t)
 		h.quiet = saved_q
 		return ok
+	}
+	if .Has_Attrs in r.fast_flags && h.xml_active {
+		if !scalar_passes_record_attrs(h, r, t) { return false }
 	}
 	return true if r.rule_set == 0 else scalar_passes_leaf(h, &h.plan.leaves[r.rule_set - 1], t)
 }
@@ -685,6 +709,7 @@ emit_leaf_failures :: proc(h: ^Checker, l: ^rules.Leaf, fails: rules.Failures, a
 
 @(private)
 eval_held_scalar :: proc(h: ^Checker, owner: ^Record, t: tape.Token) -> bool {
+	if h.xml_active { return eval_held_scalar_xml(h, owner, t) }
 	nodes := [1]tape.Node{tape.Node(t)}
 	doc := tape.Document{src = h.src, nodes = nodes[:], format = h.format, ext = h.xml_ext}
 	return eval_held_node(h, &doc, 0, owner, t.lo)

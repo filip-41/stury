@@ -100,7 +100,7 @@ Nothing_Frame :: struct {
 @(private = "file")
 local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.Node_Index) -> (ok: bool, has_children: bool) {
 	n := &d.nodes[node]
-	if n.kinds != rules.EVERY_KIND || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 {
+	if n.kinds != rules.EVERY_KIND || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
 		return false, false
 	}
 	r := n.rules

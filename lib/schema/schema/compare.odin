@@ -115,8 +115,8 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 	return
 }
 
-@(private = "file")
-side_destroy ::proc(s: ^Side) {
+@(private)
+side_destroy :: proc(s: ^Side) {
 	for _, j in s.judges {
 		if j != nil {
 			check.plan_destroy(j)
@@ -138,6 +138,9 @@ inclusion :: proc(from, to: ^Side, out_alloc: runtime.Allocator, work: ^mem.Dyna
 		return {verdict = .Yes}, nil
 	}
 	witness, found, searched_out := refute(from, to, p.foci[:], scratch, backing)
+	if !found && len(p.attr_foci) > 0 {
+		witness, found = refute_attrs(from, to, p.attr_foci[:], scratch, backing)
+	}
 	if !found {
 		return {verdict = .Unknown, reason = p.why if p.why != "" else ("search" if searched_out else "")}, nil
 	}
