@@ -309,18 +309,25 @@ finish :: proc(data: rawptr) {
 			}
 		}
 	}
-	waited := time.tick_now()
-	for spins := 0; sync.atomic_load(&pool.pending) > 0; spins += 1 {
-		if spins < FINISH_SPINS {
-			intrinsics.cpu_relax()
-		} else {
-			thread.yield()
+	now: time.Tick
+	wait: time.Duration
+	if sync.atomic_load(&pool.pending) > 0 {
+		waited := time.tick_now()
+		for spins := 0; sync.atomic_load(&pool.pending) > 0; spins += 1 {
+			if spins < FINISH_SPINS {
+				intrinsics.cpu_relax()
+			} else {
+				thread.yield()
+			}
 		}
+		now = time.tick_now()
+		wait = time.tick_diff(waited, now)
+	} else {
+		now = time.tick_now()
 	}
-	now := time.tick_now()
 	compact_live_helpers(pool)
 	if pool.current != nil && !pool.spawning {
-		adapt_width(pool, time.tick_diff(pool.began, now), time.tick_diff(waited, now))
+		adapt_width(pool, time.tick_diff(pool.began, now), wait)
 	}
 	pool.spawning = false
 	pool.ended = now
