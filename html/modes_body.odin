@@ -28,7 +28,7 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	case .Body:
 		misplaced(t, .Unexpected_Start_Tag)
 		if len(t.stack) > 1 && is_html(tree_node(t, t.stack[1]), .Body) && !has_template(t) {
-			t.frameset_ok = false
+			clear_frameset_ok(t)
 			merge_attrs(t, t.stack[1], tok)
 		}
 	case .Frameset:
@@ -43,7 +43,7 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		if .Heading in classes(current_node(t)) { misplaced(t, .Unexpected_Start_Tag); pop_current(t) }
 		insert_for(t, tok)
 	case .Pre, .Listing:
-		close_open_p(t); insert_for(t, tok); t.skip_lf, t.frameset_ok = true, false
+		close_open_p(t); insert_for(t, tok); t.skip_lf = true; clear_frameset_ok(t)
 	case .Form:
 		template := in_template_contents(t)
 		if t.form != 0 && !template { misplaced(t, .Unexpected_Start_Tag); return false }
@@ -51,7 +51,7 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		form := insert_for(t, tok)
 		if !template { t.form = form }
 	case .Li, .Dd, .Dt:
-		t.frameset_ok = false
+		clear_frameset_ok(t)
 		close_list_item(t, {.Li} if t.tag == .Li else {.Dd, .Dt})
 		close_open_p(t)
 		insert_for(t, tok)
@@ -59,13 +59,13 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		close_open_p(t); insert_for(t, tok); t.action = .Plaintext
 	case .Button:
 		if in_scope(t, {.Button}) { misplaced(t, .Unexpected_Start_Tag); close_implied(t); pop_until(t, {.Button}) }
-		reconstruct(t); insert_for(t, tok); t.frameset_ok = false
+		reconstruct(t); insert_for(t, tok); clear_frameset_ok(t)
 	case .A:
 		if i := active_after_marker(t, .A); i >= 0 {
 			misplaced(t, .Misnested_Tag)
 			a := t.active[i]
 			if adoption_agency(t, .A) { any_other_end_tag(t, tok) }
-			if j := active_index(t, a); j >= 0 { ordered_remove(&t.active, j) }
+			if j := active_index(t, a); j >= 0 { active_remove(t, j) }
 			if .Open in tree_node(t, a).flags { remove_from_stack(t, a) }
 		}
 		reconstruct(t); push_active(t, insert_for(t, tok))
@@ -81,21 +81,21 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		push_active(t, insert_for(t, tok))
 	case .Applet, .Marquee, .Object:
 		reconstruct(t)
-		if _, ok := insert_for(t, tok); ok { push_marker(t); t.frameset_ok = false }
+		if _, ok := insert_for(t, tok); ok { push_marker(t); clear_frameset_ok(t) }
 	case .Table:
 		if t.quirks != .Quirks { close_open_p(t) }
-		if _, ok := insert_for(t, tok); ok { t.frameset_ok, t.mode = false, .In_Table }
+		if _, ok := insert_for(t, tok); ok { clear_frameset_ok(t); t.mode = .In_Table }
 	case .Image:
 		misplaced(t, .Unexpected_Start_Tag); t.tag = .Img; return body_start_tag(t, tok)
 	case .Area, .Br, .Embed, .Img, .Keygen, .Wbr:
 		reconstruct(t)
-		if insert_void(t, tok) { t.frameset_ok = false }
+		if insert_void(t, tok) { clear_frameset_ok(t) }
 	case .Input:
 		if in_select_context(t) { misplaced(t, .Unexpected_Start_Tag); return false }
 		if in_scope(t, {.Select}) { misplaced(t, .Unexpected_Start_Tag); pop_until(t, {.Select}) }
 		reconstruct(t)
 		if !insert_void(t, tok) { return false }
-		if found, hidden := attr_value_is(t, tok.attrs, "type", "hidden"); !found || !hidden { t.frameset_ok = false }
+		if found, hidden := attr_value_is(t, tok.attrs, "type", "hidden"); !found || !hidden { clear_frameset_ok(t) }
 	case .Param, .Source, .Track:
 		insert_void(t, tok)
 	case .Hr:
@@ -104,15 +104,16 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 			close_implied(t)
 			if in_scope(t, {.Option, .Optgroup}) { misplaced(t, .Unexpected_Start_Tag) }
 		}
-		if insert_void(t, tok) { t.frameset_ok = false }
+		if insert_void(t, tok) { clear_frameset_ok(t) }
 	case .Textarea:
 		if _, ok := insert_for(t, tok); ok {
-			t.skip_lf, t.action, t.original, t.frameset_ok, t.mode = true, .Rcdata, t.mode, false, .Text
+			t.skip_lf, t.action, t.original, t.mode = true, .Rcdata, t.mode, .Text
+			clear_frameset_ok(t)
 		}
 	case .Xmp:
-		close_open_p(t); reconstruct(t); t.frameset_ok = false; text_element(t, tok, .Rawtext)
+		close_open_p(t); reconstruct(t); clear_frameset_ok(t); text_element(t, tok, .Rawtext)
 	case .Iframe:
-		t.frameset_ok = false; text_element(t, tok, .Rawtext)
+		clear_frameset_ok(t); text_element(t, tok, .Rawtext)
 	case .Noembed:
 		text_element(t, tok, .Rawtext)
 	case .Noscript:
@@ -122,7 +123,7 @@ body_start_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	case .Select:
 		if in_select_context(t) { misplaced(t, .Unexpected_Start_Tag); return false }
 		if in_scope(t, {.Select}) { misplaced(t, .Unexpected_Start_Tag); pop_until(t, {.Select}); return false }
-		reconstruct(t); insert_for(t, tok); t.frameset_ok = false
+		reconstruct(t); insert_for(t, tok); clear_frameset_ok(t)
 	case .Option, .Optgroup:
 		if in_scope(t, {.Select}) {
 			if t.tag == .Option {
@@ -202,7 +203,7 @@ body_end_tag :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 	case .Br:
 		misplaced(t, .Unexpected_End_Tag)
 		reconstruct(t)
-		if _, ok := insert_implied(t, .Br); ok { pop_current(t); t.frameset_ok = false }
+		if _, ok := insert_implied(t, .Br); ok { pop_current(t); clear_frameset_ok(t) }
 	case .Template: return in_head(t, tok)
 	case:           any_other_end_tag(t, tok)
 	}

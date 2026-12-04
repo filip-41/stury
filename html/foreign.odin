@@ -171,7 +171,7 @@ foreign_rules :: proc(t: ^Html_Tree, tok: ^Html_Token) -> (again: bool) {
 		}
 		insert_text(t, s)
 		if t.frameset_ok && has_text(t, s) {
-			t.frameset_ok = false
+			clear_frameset_ok(t)
 		}
 	case .Comment, .Instruction:
 		insert_misc(t, tok)

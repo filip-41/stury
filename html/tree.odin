@@ -59,10 +59,11 @@ Node_Flag :: enum u8 {
 	Text_Integration,
 	Annotation,
 	Has_Elem,
+	In_Active,
 }
 
 @(private)
-Node_Flags :: bit_set[Node_Flag; u8]
+Node_Flags :: bit_set[Node_Flag; u16]
 
 @(private)
 Tree_Node :: struct {
@@ -72,14 +73,14 @@ Tree_Node :: struct {
 	name_n:                          u32,
 	parent, first, last, prev, next: u32,
 	a, b:                            u32,
+	flags:                           Node_Flags,
 	kind:                            Node_Kind,
 	ns:                              Namespace,
 	tag:                             Tag,
-	flags:                           Node_Flags,
 	name_mode:                       Mode,
 	name_flags:                      Span_Flags,
 }
-#assert(size_of(Tree_Node) <= 64)
+#assert(size_of(Tree_Node) == 64)
 
 @(private)
 node_hi :: #force_inline proc "contextless" (n: ^Tree_Node) -> u64 {
@@ -224,6 +225,8 @@ Html_Tree :: struct {
 	oom:             bool,
 	too_deep:        bool,
 	too_many:        bool,
+	head_done:       bool,
+	merged_attrs:    bool,
 	max_depth:       int,
 	max_nodes:       u32,
 	elem_count:      u32,
@@ -236,6 +239,16 @@ Html_Tree :: struct {
 	tok:             ^Html_Token,
 	errors:          [dynamic]Parse_Error,
 	ctx:             runtime.Context,
+	free_node:       u32, // recycled chunk-0 slots (`< 1 << CHUNK_SHIFT`)
+	free_node_hi:    u32, // recycled chunk >= 1 slots (`>= 1 << CHUNK_SHIFT`)
+	free_piece:      u32,
+	close_gen:       u32,
+	flush_at:        u32,
+	attrs_floor:     u32,
+	attrs_trunc_at:  u32,
+	reclaim_from:    int,
+	flush_ctx:       rawptr,
+	flush_cb:        proc "contextless" (ctx: rawptr) -> bool,
 }
 
 @(private)
@@ -280,6 +293,8 @@ tree_init :: proc(
 	fopts: Fragment_Options,
 	error_mode: Error_Mode,
 	allocator: runtime.Allocator,
+	streaming := false,
+	stop_early := false,
 ) -> (
 	start: Content,
 	err: tape.Error,
@@ -293,9 +308,25 @@ tree_init :: proc(
 	t.max_nodes = opts.budget.nodes
 	t.scripting = fopts.scripting
 	t.frameset_ok = true
-	estimate := min(len(src) / 32 + 16, 4096)
-	t.pieces = make([dynamic]Text_Piece, 0, estimate / 2, allocator)
-	t.attrs = make([dynamic]Attribute, 0, estimate / 2, allocator)
+	t.flush_at = max(u32)
+	t.attrs_trunc_at = 64
+	t.reclaim_from = max(int)
+	pieces_cap, attrs_cap: int
+	if streaming {
+		if opts.budget.memory != 0 {
+			pieces_cap, attrs_cap = 32, 32
+		} else if stop_early {
+			pieces_cap, attrs_cap = 64, 64
+		} else {
+			cap_n := clamp(len(src) / 128, 128, 512)
+			pieces_cap, attrs_cap = min(cap_n, 256), cap_n
+		}
+	} else {
+		estimate := min(len(src) / 32 + 16, 4096)
+		pieces_cap, attrs_cap = estimate / 2, estimate / 2
+	}
+	t.pieces = make([dynamic]Text_Piece, 0, pieces_cap, allocator)
+	t.attrs = make([dynamic]Attribute, 0, attrs_cap, allocator)
 	t.stack = make([dynamic]u32, 0, 64, allocator)
 	t.active.allocator = allocator
 	t.templates.allocator = allocator
@@ -303,7 +334,7 @@ tree_init :: proc(
 	t.scratch.allocator = allocator
 	t.errors.allocator = allocator
 	t.owned.allocator = allocator
-	if t.pieces == nil || t.attrs == nil || t.stack == nil {
+	if t.pieces == nil || t.attrs == nil || t.stack == nil || !alloc_node_chunk(t, 0) {
 		tree_destroy(t)
 		return .Data, runtime.Allocator_Error.Out_Of_Memory
 	}
@@ -350,6 +381,37 @@ tree_finish :: proc(t: ^Html_Tree, end_at: u64, tok_err: tape.Error) -> tape.Err
 }
 
 @(private)
+tree_start_sniff :: proc(
+	t: ^Html_Tree,
+	src: []u8,
+	tree_spec: Tree_Spec,
+	opts: tape.Options,
+	fopts: Fragment_Options,
+	lo: u64,
+	error_mode: Error_Mode,
+	allocator: runtime.Allocator,
+	streaming := false,
+	stop_early := false,
+) -> (
+	from: u64,
+	start: Content,
+	err: tape.Error,
+) {
+	from = min(lo, u64(len(src)))
+	enc := Encoding.Utf_8
+	tentative := false
+	if tree_spec == .Document && lo == 0 {
+		found: bool
+		from, enc, found = sniff(src) or_return
+		tentative = !found
+	}
+	t.encoding = enc
+	t.tentative = tentative
+	start, err = tree_init(t, src, tree_spec, opts, fopts, error_mode, allocator, streaming = streaming, stop_early = stop_early)
+	return
+}
+
+@(private)
 build_tree :: proc(
 	src: []u8,
 	tree_spec: Tree_Spec,
@@ -362,13 +424,7 @@ build_tree :: proc(
 	t: Html_Tree,
 	err: tape.Error,
 ) {
-	from := min(lo, u64(len(src)))
-	if tree_spec == .Document && lo == 0 {
-		found: bool
-		from, t.encoding, found = sniff(src) or_return
-		t.tentative = !found
-	}
-	start := tree_init(&t, src, tree_spec, opts, fopts, error_mode, allocator) or_return
+	from, start := tree_start_sniff(&t, src, tree_spec, opts, fopts, lo, error_mode, allocator) or_return
 	_, tok_err, _ := tokenize(src, &t, on_token, start, from = from, in_foreign = t.in_foreign, allocator = allocator, ctx = &t.ctx)
 	err = tree_finish(&t, u64(len(src)), tok_err)
 	if err != nil {
@@ -587,55 +643,104 @@ misplaced :: #force_inline proc(t: ^Html_Tree, d: Detail) {
 @(private)
 Node_Chunks :: [32 - CHUNK_SHIFT][^]Tree_Node
 
+// Chunk 0 holds 256 nodes (16 KiB, L1-resident) so streaming frontiers stay in chunk 0 without `clz` lookups.
 @(private)
-CHUNK_SHIFT :: 6
+CHUNK_SHIFT :: 8
 
 @(private)
 chunk_size :: #force_inline proc "contextless" (k: int) -> int {
 	return 1 << uint(CHUNK_SHIFT + k)
 }
 
+// `#no_bounds_check` invariant: `n` is a valid node index returned by `new_node` (`0 <= n < t.count`),
+// so chunk `k` is allocated (`t.nodes[k] != nil`) and `m - (1 << CHUNK_SHIFT << k) < chunk_size(k)`.
 @(private)
 tree_node :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32) -> ^Tree_Node #no_bounds_check {
+	if intrinsics.expect(n < (1 << CHUNK_SHIFT), true) {
+		return &t.nodes[0][n]
+	}
 	m := u64(n) + (1 << CHUNK_SHIFT)
 	k := 63 - intrinsics.count_leading_zeros(m) - CHUNK_SHIFT
 	return &t.nodes[k][m - (1 << CHUNK_SHIFT << k)]
 }
 
+@(private, cold)
+alloc_node_chunk :: #force_no_inline proc(t: ^Html_Tree, k: int) -> bool {
+	if k >= len(t.nodes) {
+		t.oom = true
+		return false
+	}
+	chunk, err := runtime.mem_alloc_non_zeroed(chunk_size(k) * size_of(Tree_Node), align_of(Tree_Node), t.ctx.allocator)
+	if err != nil {
+		t.oom = true
+		return false
+	}
+	t.nodes[k] = ([^]Tree_Node)(raw_data(chunk))
+	return true
+}
+
+// `#no_bounds_check` invariant: called from `new_node` when `t.free_node == 0 && t.count >= (1 << CHUNK_SHIFT)`.
+// `t.free_node_hi` only holds valid recycled slots `>= (1 << CHUNK_SHIFT)`; chunk `k` is bounds-checked and allocated before indexing.
+@(private, cold)
+new_node_slow :: #force_no_inline proc(t: ^Html_Tree, n: Tree_Node) -> u32 #no_bounds_check {
+	if i := t.free_node_hi; i != 0 {
+		m := u64(i) + (1 << CHUNK_SHIFT)
+		k := 63 - intrinsics.count_leading_zeros(m) - CHUNK_SHIFT
+		slot := &t.nodes[k][m - (1 << CHUNK_SHIFT << k)]
+		t.free_node_hi = slot.next
+		slot^ = n
+		return i
+	}
+	i := t.count
+	m := u64(i) + (1 << CHUNK_SHIFT)
+	k := int(63 - intrinsics.count_leading_zeros(m) - CHUNK_SHIFT)
+	if intrinsics.expect(k >= len(t.nodes), false) {
+		t.oom = true
+		return 0
+	}
+	chunk := t.nodes[k]
+	if intrinsics.expect(chunk == nil, false) {
+		if !alloc_node_chunk(t, k) {
+			return 0
+		}
+		chunk = t.nodes[k]
+	}
+	t.count = i + 1
+	chunk[m - (1 << CHUNK_SHIFT << uint(k))] = n
+	return i
+}
+
+// `#no_bounds_check` invariant: `tree_init` pre-allocates `t.nodes[0]` of `1 << CHUNK_SHIFT` slots,
+// and `t.free_node` only holds recycled chunk-0 indices (`1 <= i < 1 << CHUNK_SHIFT`).
 @(private)
-new_node :: proc(t: ^Html_Tree, n: Tree_Node) -> u32 {
-	if t.oom || t.too_many {
+new_node :: proc(t: ^Html_Tree, n: Tree_Node) -> u32 #no_bounds_check {
+	if intrinsics.expect(t.oom || t.too_many, false) {
 		return 0
 	}
 	if n.kind == .Element {
 		// Every emitted element produces 2 tape nodes (key + value); allow 3 setup/unlinked elements
 		// (fragment context, implied html, and at most one body replaced by frameset) so exact node
 		// budgets never false-positive while quadratic active-formatting clones abort immediately.
-		if t.max_nodes != 0 && u64(t.elem_count) >= u64(t.max_nodes) / 2 + 3 {
+		if intrinsics.expect(t.max_nodes != 0 && u64(t.elem_count) >= u64(t.max_nodes) / 2 + 3, false) {
 			t.too_many = true
 			t.oom = true
 			return 0
 		}
 		t.elem_count += 1
 	}
+	if i := t.free_node; i != 0 {
+		slot := &t.nodes[0][i]
+		t.free_node = slot.next
+		slot^ = n
+		return i
+	}
 	i := t.count
-	m := u64(i) + (1 << CHUNK_SHIFT)
-	k := int(63 - intrinsics.count_leading_zeros(m) - CHUNK_SHIFT)
-	if k >= len(t.nodes) {
-		t.oom = true
-		return 0
+	if intrinsics.expect(i < (1 << CHUNK_SHIFT), true) {
+		t.count = i + 1
+		t.nodes[0][i] = n
+		return i
 	}
-	if t.nodes[k] == nil {
-		chunk, err := runtime.mem_alloc_non_zeroed(chunk_size(k) * size_of(Tree_Node), align_of(Tree_Node), t.ctx.allocator)
-		if err != nil {
-			t.oom = true
-			return 0
-		}
-		t.nodes[k] = ([^]Tree_Node)(raw_data(chunk))
-	}
-	t.count += 1
-	tree_node(t, i)^ = n
-	return i
+	return new_node_slow(t, n)
 }
 
 @(private)
@@ -643,12 +748,15 @@ element_for :: proc(t: ^Html_Tree, tok: ^Html_Token, tag: Tag, ns := Namespace.H
 	if t.oom || t.too_many {
 		return 0
 	}
-	a := len(t.attrs)
-	if _, err := append(&t.attrs, ..tok.attrs); err != nil {
-		t.oom = true
-		return 0
+	a := u32(0)
+	if len(tok.attrs) > 0 {
+		a = u32(len(t.attrs))
+		if _, err := append(&t.attrs, ..tok.attrs); err != nil {
+			t.oom = true
+			return 0
+		}
 	}
-	return new_node(t, make_node(.Element, tok.lo, tok.hi, tok.name, ns = ns, tag = tag, a = u32(a), b = u32(len(tok.attrs))))
+	return new_node(t, make_node(.Element, tok.lo, tok.hi, tok.name, ns = ns, tag = tag, a = a, b = u32(len(tok.attrs))))
 }
 
 @(private)
@@ -662,30 +770,36 @@ clone_node :: proc(t: ^Html_Tree, n: u32) -> u32 {
 		return 0
 	}
 	c := tree_node(t, n)^
+	if c.b > 0 {
+		t.attrs_floor = max(t.attrs_floor, c.a + c.b)
+	}
 	c.parent, c.first, c.last, c.prev, c.next = 0, 0, 0, 0, 0
-	c.flags = c.flags - {.Open, .Moved, .Has_Elem} + {.Cloned}
+	c.flags = c.flags - {.Open, .Moved, .Has_Elem, .In_Active} + {.Cloned}
 	return new_node(t, c)
 }
 
 @(private)
 link :: proc(t: ^Html_Tree, parent, n, before: u32) {
-	if tree_node(t, n).kind == .Element {
+	nn := tree_node(t, n)
+	pn := tree_node(t, parent)
+	if nn.kind == .Element {
 		taken(t)
-		tree_node(t, parent).flags += {.Has_Elem}
+		pn.flags += {.Has_Elem}
 	}
-	tree_node(t, n).parent = parent
-	tree_node(t, n).next = before
-	prev := tree_node(t, before).prev if before != 0 else tree_node(t, parent).last
-	tree_node(t, n).prev = prev
+	nn.parent = parent
+	nn.next = before
+	bn := tree_node(t, before) if before != 0 else nil
+	prev := bn.prev if bn != nil else pn.last
+	nn.prev = prev
 	if prev != 0 {
 		tree_node(t, prev).next = n
 	} else {
-		tree_node(t, parent).first = n
+		pn.first = n
 	}
-	if before != 0 {
-		tree_node(t, before).prev = n
+	if bn != nil {
+		bn.prev = n
 	} else {
-		tree_node(t, parent).last = n
+		pn.last = n
 	}
 }
 
@@ -696,30 +810,30 @@ unlink :: proc(t: ^Html_Tree, n: u32) {
 	if parent == 0 {
 		return
 	}
+	pn := tree_node(t, parent)
 	is_elem := node.kind == .Element
 	prev, next := node.prev, node.next
 	if prev != 0 {
 		tree_node(t, prev).next = next
 	} else {
-		tree_node(t, parent).first = next
+		pn.first = next
 	}
 	if next != 0 {
 		tree_node(t, next).prev = prev
 	} else {
-		tree_node(t, parent).last = prev
+		pn.last = prev
 	}
 	node.parent, node.prev, node.next = 0, 0, 0
 	if is_elem {
-		p := tree_node(t, parent)
 		has_elem := false
-		for c := p.first; c != 0; c = tree_node(t, c).next {
+		for c := pn.first; c != 0; c = tree_node(t, c).next {
 			if tree_node(t, c).kind == .Element {
 				has_elem = true
 				break
 			}
 		}
 		if !has_elem {
-			p.flags -= {.Has_Elem}
+			pn.flags -= {.Has_Elem}
 		}
 	}
 }

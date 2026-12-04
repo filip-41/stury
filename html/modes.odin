@@ -41,10 +41,20 @@ on_token :: proc "contextless" (t: ^Html_Tree, tok: ^Html_Token) -> Token_Action
 		parse_error(t, .Non_Void_Html_Element_Start_Tag_With_Trailing_Solidus, tok.hi)
 	}
 	if t.oom || t.too_deep || t.misread { return .Stop }
-	if t.foreign_open == 0 && !t.in_foreign { return t.action }
-	if outside := in_foreign_content(t); outside != t.in_foreign {
-		t.in_foreign = outside
-		if t.action == .Next { t.action = .Foreign if outside else .Html }
+	if t.foreign_open != 0 || t.in_foreign {
+		if outside := in_foreign_content(t); outside != t.in_foreign {
+			t.in_foreign = outside
+			if t.action == .Next { t.action = .Foreign if outside else .Html }
+		}
+	}
+	if intrinsics.expect(t.close_gen >= t.flush_at, false) { return run_flush(t) }
+	return t.action
+}
+
+@(private, cold)
+run_flush :: #force_no_inline proc "contextless" (t: ^Html_Tree) -> Token_Action {
+	if t.flush_cb(t.flush_ctx) {
+		return .Stop
 	}
 	return t.action
 }
@@ -222,7 +232,7 @@ body_text :: proc(t: ^Html_Tree, s: Span) {
 	if only_nul(t, s) { return }
 	reconstruct(t)
 	insert_text(t, s)
-	if t.frameset_ok && has_text(t, s) { t.frameset_ok = false }
+	if t.frameset_ok && has_text(t, s) { clear_frameset_ok(t) }
 }
 
 @(private)
@@ -381,7 +391,8 @@ in_head :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		case .Template:
 			if _, ok := insert_for(t, tok); !ok { return false }
 			push_marker(t)
-			t.frameset_ok, t.mode = false, .In_Template
+			clear_frameset_ok(t)
+			t.mode = .In_Template
 			if _, err := append(&t.templates, Insertion_Mode.In_Template); err != nil { t.oom = true }
 			return false
 		case .Head: misplaced(t, .Unexpected_Start_Tag); return false
@@ -440,10 +451,10 @@ after_head :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		#partial switch t.tag {
 		case .Html: return in_body(t, tok)
 		case .Body:
-			if _, ok := insert_for(t, tok); ok { t.frameset_ok, t.mode = false, .In_Body }
+			if _, ok := insert_for(t, tok); ok { t.frameset_ok, t.mode, t.head_done = false, .In_Body, true; t.close_gen += 1; t.reclaim_from = 0 }
 			return false
 		case .Frameset:
-			if _, ok := insert_for(t, tok); ok { t.mode = .In_Frameset }
+			if _, ok := insert_for(t, tok); ok { t.mode, t.head_done = .In_Frameset, true; t.close_gen += 1; t.reclaim_from = 0 }
 			return false
 		case .Base, .Basefont, .Bgsound, .Link, .Meta, .Noframes, .Script, .Style, .Template, .Title:
 			misplaced(t, .Unexpected_Start_Tag)
@@ -456,7 +467,8 @@ after_head :: proc(t: ^Html_Tree, tok: ^Html_Token) -> bool {
 		if t.tag not_in (Tags{.Body, .Html, .Br}) { misplaced(t, .Unexpected_End_Tag); return false }
 	}
 	if _, ok := insert_implied(t, .Body); !ok { return false }
-	t.frameset_ok, t.mode = true, .In_Body
+	t.frameset_ok, t.mode, t.head_done = true, .In_Body, true
+	t.close_gen += 1
 	return true
 }
 
