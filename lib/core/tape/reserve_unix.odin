@@ -15,6 +15,20 @@ import "core:sys/posix"
 @(private = "file")
 LINUX_MAP_NORESERVE :: c.int(0x4000)
 
+// Linux `MADV_HUGEPAGE` advice (`14`), matching `core:sys/linux.MAdvice.HUGEPAGE` on amd64, arm64, riscv64.
+@(private = "file")
+LINUX_MADV_HUGEPAGE :: c.int(14)
+
+when ODIN_OS == .Linux {
+	foreign import libc "system:c"
+
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(link_name = "madvise")
+		linux_madvise :: proc(addr: rawptr, length: c.size_t, advice: c.int) -> c.int ---
+	}
+}
+
 @(private = "file")
 cached_page_size: int
 
@@ -48,6 +62,9 @@ nodes_reserve :: proc "contextless" (max_nodes: int) -> (buf: []Node, reserved_b
 		addr := posix.mmap(nil, c.size_t(bytes), {.READ, .WRITE}, flags)
 		if addr == nil || addr == posix.MAP_FAILED {
 			return nil, 0, false
+		}
+		when ODIN_OS == .Linux {
+			_ = linux_madvise(addr, c.size_t(bytes), LINUX_MADV_HUGEPAGE)
 		}
 		return ([^]Node)(addr)[:max_nodes], bytes, true
 	}
