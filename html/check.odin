@@ -8,6 +8,8 @@ import schema_check "stury:lib/schema/check"
 
 // Validates `src`, an HTML5 text of `spec`, against compiled schema `plan` by streaming tokens
 // directly into `schema_check.Checker` with zero intermediate `tape.Document` allocation.
+// As with `walk`, late attributes merged onto an already-open `<html>`/`<body>` by a second tag
+// are not retroactively spliced into earlier streamed tokens.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)

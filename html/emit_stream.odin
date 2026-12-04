@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 // open `<select>`, `<head>` after-head reopening, and open `<table>` foster parenting), reclaiming
 // finalized tree nodes, text pieces, and attribute slices as it goes.
 
-@(private = "file")
+@(private)
 STREAM_FRAMES_INLINE :: 64
 
 @(private)
@@ -32,16 +32,19 @@ Stream_Frames :: struct {
 
 @(private)
 Stream_Driver :: struct($H: typeid, $LAX: bool) {
-	t:            ^Html_Tree,
-	e:            Emitter(H, LAX),
-	sf:           Stream_Frames,
-	hold:         Foster_Hold,
-	late:         ^Late_Attrs,
-	top:          u32,
-	flush_stride: u32,
-	blocked_on:   u32,
-	has_hold:     bool,
-	blocked:      bool,
+	t:                ^Html_Tree,
+	e:                Emitter(H, LAX),
+	sf:               Stream_Frames,
+	hold:             Foster_Hold,
+	late:             ^Late_Attrs,
+	hold_exceeded_at: u64,
+	top:              u32,
+	flush_stride:     u32,
+	blocked_on:       u32,
+	hold_nodes_from:  tape.Node_Index,
+	has_hold:         bool,
+	hold_exceeded:    bool,
+	blocked:          bool,
 }
 
 @(private)
@@ -213,7 +216,19 @@ stream_tree_walk :: #force_no_inline proc(
 		if ferr := tree_finish(&tree, u64(len(src)), tok_err); ferr != nil {
 			return 0, ferr
 		}
-		stream_flush(&d, on, true)
+		when H == Build_Hook && LAX {
+			if intrinsics.expect(d.hold_exceeded, false) {
+				foster_resolve_exceeded(&d)
+			} else {
+				stream_flush(&d, on, true)
+				if intrinsics.expect(d.has_hold && d.e.stopped && d.e.steps == 0 && !d.e.no_memory && !d.e.wide, false) {
+					foster_capture_exceeded(&d)
+					foster_resolve_exceeded(&d)
+				}
+			}
+		} else {
+			stream_flush(&d, on, true)
+		}
 	}
 	return stream_driver_result(&d), nil
 }
@@ -223,13 +238,24 @@ stream_checkpoint :: #force_no_inline proc "contextless" (
 	d: ^Stream_Driver($H, $LAX),
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> bool {
-	CAN_SPLICE :: H == Build_Hook && !LAX
+	CAN_SPLICE :: H == Build_Hook
 	t := d.t
 	if d.flush_stride == STREAM_BATCH_DEFAULT && t.at + 256 >= u64(len(t.src)) {
 		t.flush_at = max(u32)
 		return false
 	}
 	t.flush_at = t.close_gen + d.flush_stride
+	when H == Build_Hook && LAX {
+		if intrinsics.expect(d.hold_exceeded, false) {
+			tbl_node := tree_node(t, d.hold.table_node)
+			if .Open in tbl_node.flags {
+				reclaim_open_table_subtree(t, d.hold.table_node)
+				return false
+			}
+			foster_resolve_exceeded(d)
+			return true
+		}
+	}
 	if d.blocked_on != 0 && !(t.merged_attrs && d.late != nil) {
 		bn := tree_node(t, d.blocked_on)
 		blocked, _ := elem_barrier_state(t, d.blocked_on, bn, CAN_SPLICE && !d.has_hold, d.e.mute != 0, false)
@@ -240,10 +266,22 @@ stream_checkpoint :: #force_no_inline proc "contextless" (
 	}
 	context = t.ctx
 	stream_flush(d, on, false)
+	when H == Build_Hook && LAX {
+		if intrinsics.expect(d.has_hold && d.e.stopped && d.e.steps == 0 && !d.e.no_memory && !d.e.wide, false) {
+			foster_capture_exceeded(d)
+			tbl_node := tree_node(t, d.hold.table_node)
+			if .Open not_in tbl_node.flags {
+				foster_resolve_exceeded(d)
+				return true
+			}
+			reclaim_open_table_subtree(t, d.hold.table_node)
+			return false
+		}
+	}
 	return d.e.stopped
 }
 
-@(private = "file")
+@(private)
 still_open :: #force_inline proc "contextless" (t: ^Html_Tree, n, top: u32, node: ^Tree_Node) -> bool {
 	if n == top || .Open in node.flags {
 		return true
@@ -253,7 +291,7 @@ still_open :: #force_inline proc "contextless" (t: ^Html_Tree, n, top: u32, node
 
 // Non-generic WHATWG finality barrier check for element `n`.
 // Shared by `stream_flush` and `stream_checkpoint` so barrier rules live in one place.
-@(private = "file")
+@(private)
 elem_barrier_state :: #force_no_inline proc "contextless" (
 	t: ^Html_Tree,
 	n: u32,
@@ -293,7 +331,7 @@ elem_barrier_state :: #force_no_inline proc "contextless" (
 }
 
 // Fast inline wrapper: closed non-`<head>` elements (the common case in a batch) return immediately.
-@(private = "file")
+@(private)
 elem_barrier :: #force_inline proc "contextless" (
 	t: ^Html_Tree,
 	n: u32,
@@ -317,7 +355,7 @@ stream_flush :: proc(
 	stop_depth := 0,
 ) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	CAN_SPLICE :: H == Build_Hook && !LAX
+	CAN_SPLICE :: H == Build_Hook
 	t := d.t
 	e := &d.e
 	when !EOF {
@@ -572,7 +610,7 @@ stream_close_frame :: #force_inline proc(
 	parent_node: ^Tree_Node,
 	$EOF: bool,
 ) -> bool {
-	CAN_SPLICE :: H == Build_Hook && !LAX
+	CAN_SPLICE :: H == Build_Hook
 	t := d.t
 	e := &d.e
 	parent := f.parent

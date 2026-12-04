@@ -38,14 +38,26 @@ imports only layers below `lib/query`, keeps no global or thread state, builds f
   rodata tables (`TAG_SLOTS`, `FOREIGN_SLOTS`).
 - **`option_select.odin`:** Handles `<option>` / `<selectedcontent>` subtree cloning using an explicit heap stack.
 
-## Document Model, Emitter & Format Services (`emit.odin`, `emit_hook.odin`, `format.odin`, `html.odin`, `specs.odin`, `pieces.odin`, `records.odin`)
+## Streaming Emitter, Reclamation & Format Services (`emit_stream.odin`, `emit_splice.odin`, `tree_reclaim.odin`, `emit_hook.odin`, `format.odin`, `html.odin`, `specs.odin`, `pieces.odin`, `records.odin`)
 
-- **`emit.odin` & `emit_hook.odin`:** Walks the built `Html_Tree` iteratively into any `hook` consumer (`Builder`,
-  `Finder`, `Scanner`, `Checker`, etc.) while honoring `.Rooms`, `.Levels`, `.Skips`, `.Keeps`, `.Unspelled`, and
-  step budgets. Elements with `.Has_Elem` emit `.Object`; leaf elements emit `.Null` when empty or `.Plain` (or
-  inferred `.True`/`.False`/`.Number` under `Xml_Options{infer = true}`), taking a direct single-piece path
-  (`emit_single_text`) when a leaf holds one contiguous text span. Adjacent text nodes between elements merge under a
-  synthetic `#text` key (`tape.SPELLING_TEXT_KEY`), recording multi-piece spans in `tape.Html_Ext`.
+- **`emit_stream.odin` & `emit_hook.odin`:** Unified streaming and EOF emitter (`Stream_Driver`, `stream_tree_walk`,
+  `stream_emit_eof`) that streams finalized subtrees directly into any `hook` consumer (`Builder`, `Finder`, `Scanner`,
+  `Checker`, `No_Hooks`, or user `walk` hook) as soon as elements clear WHATWG finality barriers (open elements,
+  `frameset_ok`, active formatting elements, open `<select>`, `<head>` reopening, and open `<table>` foster parenting)
+  while honoring `.Rooms`, `.Levels`, `.Skips`, `.Keeps`, `.Unspelled`, `stop_early`, and step budgets. Elements with
+  `.Has_Elem` emit `.Object`; leaf elements emit `.Null` when empty or `.Plain` (or inferred `.True`/`.False`/`.Number`
+  under `Xml_Options{infer = true}`), taking a direct single-piece path (`emit_single_text`) when a leaf holds one
+  contiguous text span. Adjacent text nodes between elements merge under a synthetic `#text` key
+  (`tape.SPELLING_TEXT_KEY`), recording multi-piece spans in `tape.Html_Ext`. Shared token-level emission helpers
+  (`Emitter`, `text_value`, `key_of`, `attribute_token_of`) live alongside `emit_hook.odin`.
+- **`emit_splice.odin`:** Isolates all `lib/ops/build` coupling for streaming emission: outermost open-table
+  foster-parenting splice (`Foster_Hold`, `foster_hold_begin`, `foster_splice`, backed by `ops_build` checkpoint and
+  tail-rotate primitives, including exact step-budget resolution when `budget.steps != 0`) and late merged
+  `<html>`/`<body>` attribute tracking (`Late_Attrs`, `splice_late_facts`).
+- **`tree_reclaim.odin`:** Streaming frontier reclamation (`reclaim_slot`, `reclaim_single_text`, `reclaim_children`,
+  `stream_release_attrs`), dead-attribute compaction (`tree_truncate_attrs`), and O(depth) streaming validation
+  (`Validate_State`, `validate_tree_stream`) enforcing both parse errors and `budget.steps` across whole-text and
+  incremental piece reads.
 - **Attributes & Sparse Namespaces:** Attributes emit via `tape.attribute_token`, carrying `.Decodes`, `.Name_Decodes`,
   and foreign case-adjustment bits in `tape.FACT_MARKS_FORMAT` (read back uniformly by `tape.attribute`). `.Namespace`
   facts (`tape.Known_Namespace`) are emitted sparsely: only at root elements, namespace transitions (HTML/SVG/MathML),
@@ -55,11 +67,12 @@ imports only layers below `lib/query`, keeps no global or thread state, builds f
   `close_end`, `html_text_ext`) and `tape.Html_Ext` sealing via `tape.ext_make`. Non-key `.String` tokens (attribute
   values from `tape.attribute`) decode with `Mode.Value`; `.Key` tokens fold ASCII uppercase, resolve foreign/implied
   names, and replace NUL or ill-formed UTF-8 with U+FFFD.
-- **`pieces.odin` & `records.odin`:** `pieces.odin` feeds incremental windows into `tokenize_chunk` and releases
-  consumed raw bytes during streaming `validate`. `records.odin` implements `.Concatenated` and `.Members` record
-  streams, replaying held document members with full fact marks preserved.
+- **`pieces.odin` & `records.odin`:** `pieces.odin` feeds incremental windows into `tokenize_chunk`, wiring
+  `validate_pieces` to `Validate_State` so both consumed raw bytes and finalized tree nodes/attributes stay O(depth)
+  across windows. `records.odin` implements `.Concatenated` and `.Members` record streams, replaying held document
+  members with full fact marks preserved.
 
-## CSS, Writing, Typed I/O, Schema Check & Byte-Preserving Edits (`css.odin`, `write.odin`, `token_writer.odin`, `marshal.odin`, `unmarshal.odin`, `unmarshal_scalar.odin`, `check.odin`, `edit.odin`, `edit_verify.odin`)
+## CSS, Writing, Typed I/O, Schema Check & Byte-Preserving Edits (`css.odin`, `write.odin`, `token_writer.odin`, `marshal.odin`, `unmarshal.odin`, `check.odin`, `edit.odin`, `edit_verify.odin`)
 
 - **`css.odin`:** Wraps `lib/ops/css` with `{fold = true}` for ASCII case-insensitive HTML element and attribute
   matching.
@@ -67,24 +80,26 @@ imports only layers below `lib/query`, keeps no global or thread state, builds f
   open-tag frame names (`Write_Frame.name_buf`) and direct `tape.node_after` read-back tree comparison
   (`same_tree_iter`) so output is guaranteed to parse back identically. `HELD_HTML` retains comments, doctypes,
   attributes, namespaces, and processing instructions.
-- **`unmarshal.odin`, `unmarshal_scalar.odin`, `check.odin`:** Iterative zero-recursion unmarshaler backed by cached
-  per-struct field plans (`Struct_Plan`, open-addressed hash table past 8 fields, bitmask `,required` checks, shared
-  flat `group_pool` using exponential `reserve_grow` sizing and LIFO truncation/reclaim on frame exit and rollback so
-  large tables stay linear in memory, and direct scalar/slice filling) supporting structs (mapping attributes, child
-  elements, and `#text`), slices, dynamic/fixed arrays, maps, pointers, unions, `typed.Raw`, and `time.Time` (RFC 3339
-  strings and Unix epoch numbers). `check.odin` streams directly into `schema_check.Checker`.
+- **`unmarshal.odin`, `check.odin`:** Iterative zero-recursion unmarshaler backed by cached per-struct field plans
+  (`Struct_Plan`, open-addressed hash table past 8 fields, bitmask `,required` checks, shared flat `group_pool` using
+  exponential `reserve_grow` sizing and LIFO truncation/reclaim on frame exit and rollback so large tables stay linear
+  in memory, and direct scalar/slice filling) supporting structs (mapping attributes, child elements, and `#text`),
+  slices, dynamic/fixed arrays, maps, pointers, unions, `typed.Raw`, and `time.Time` (RFC 3339 strings and Unix epoch
+  numbers). `check.odin` streams directly into `schema_check.Checker`.
 - **`edit.odin` & `edit_verify.odin`:** Byte-preserving edits via `edit.commit_markup` and `edit.splice_document`,
   handling implied/constructed-node refusals, read-on text trimming/cuts, and iterative reread verification.
 
 ## Key Files and Testing
 
-- **Public entry & metadata:** `api.odin`, `html.odin`, `specs.odin`, `format.odin`, `faults.odin`, `internal.odin`.
+- **Public entry & metadata:** `api.odin`, `html.odin`, `specs.odin`, `format.odin`, `model.odin`, `faults.odin`,
+  `internal.odin`.
 - **Tokenizer & sniffing:** `input.odin`, `encodings.odin`, `tokenize.odin`, `tokenize_ops.odin`, `tier_amd64.odin`,
   `tier_other.odin`, `states.odin`, `states_markup.odin`, `refs.odin`.
-- **Tree construction & emitter:** `tree.odin`, `tree_ops.odin`, `modes.odin`, `modes_body.odin`, `foreign.odin`,
-  `tags.odin`, `option_select.odin`, `emit.odin`, `emit_hook.odin`, `pieces.odin`, `records.odin`.
+- **Tree construction, streaming emitter & reclamation:** `tree.odin`, `tree_ops.odin`, `tree_reclaim.odin`,
+  `modes.odin`, `modes_body.odin`, `foreign.odin`, `tags.odin`, `option_select.odin`, `emit_stream.odin`,
+  `emit_splice.odin`, `emit_hook.odin`, `pieces.odin`, `records.odin`.
 - **CSS, write, typed, check, edit:** `css.odin`, `write.odin`, `token_writer.odin`, `marshal.odin`, `unmarshal.odin`,
-  `unmarshal_scalar.odin`, `check.odin`, `edit.odin`, `edit_verify.odin`.
+  `check.odin`, `edit.odin`, `edit_verify.odin`.
 - **Tests & probes:** `html/test/` (full html5lib & WPT tokenizer/tree-construction/encoding conformance suites in
   `html/test/conformance/`, document/walk/laws/pieces/records/css/check/write/marshal/edit tests),
   `html/test/deep/` (100,000-level 1 MiB stack tests), `test/probes/wasm_html/` (freestanding Wasm32 runtime probe),
