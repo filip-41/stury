@@ -323,16 +323,14 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 			}
 		}
 
-		if !replaced_val {
-			if !has_style_override && extra_style == .None {
-				if st := tape.style(base, bn); st != .None {
-					docbuf.append_style(&cx.buf, out_node, st) or_return
-				}
+		if !has_style_override && extra_style == .None && (.Styles in base.flags || .Style in base.present) {
+			if st := tape.style(base, bn); st != .None && (!replaced_val || (has_n && style_compatible(st, n.val, base.nodes[bn].kind))) {
+				docbuf.append_style(&cx.buf, out_node, st) or_return
 			}
-			if !emitted_tag && !has_tag_override && !(is_root_val && .Skip_Root_Tags in opts.flags) {
-				if date := tape.date_kind(base, bn); date != .None {
-					docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
-				}
+		}
+		if !replaced_val && !emitted_tag && !has_tag_override && !(is_root_val && .Skip_Root_Tags in opts.flags) {
+			if date := tape.date_kind(base, bn); date != .None {
+				docbuf.append_fact(&cx.buf, out_node, .Tag, transmute([]u8)tape.DATE_NAMES[date]) or_return
 			}
 		}
 	}

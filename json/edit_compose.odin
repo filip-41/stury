@@ -330,16 +330,6 @@ push_edited_base_children :: proc(cx: ^Json_Compose_Cx, parent_h: Handle, base_c
 	return nil
 }
 
-@(private)
-style_override_of :: proc "contextless" (n: ^edit.Edit_Node) -> tape.Style {
-	for f in n.facts {
-		if f.kind == .Style && !f.deleted && f.style != .None {
-			return f.style
-		}
-	}
-	return .None
-}
-
 @(private = "file")
 emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	if n.base == tape.NO_NODE {
@@ -377,7 +367,19 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 			cx.eol = eol
 		}
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style_override_of(n)) or_return
+		style, explicit_style := edit.explicit_style(n)
+		if !explicit_style && cx.spec == .Json5 && lo < u64(len(cx.src)) {
+			base_st := tape.Style.None
+			if cx.src[lo] == '\'' {
+				base_st = .Single
+			} else if lo + 1 < u64(len(cx.src)) && cx.src[lo] == '0' && (cx.src[lo + 1] == 'x' || cx.src[lo + 1] == 'X') {
+				base_st = .Hex
+			}
+			if edit.style_compatible(base_st, n.val, cx.doc.nodes[n.base].kind) {
+				style = base_st
+			}
+		}
+		json_spell_value(cx.spec, cx.ov, h, &buf, edit.line_indent(cx.src, lo) if use_indent else "", edit.default_indent_unit(cx.opts) if use_indent else "", eol, style) or_return
 		text = buf[:]
 	}
 	// Drop any pre-emitted comment-strip splices strictly inside the replaced span while preserving

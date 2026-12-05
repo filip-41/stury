@@ -11,14 +11,6 @@ import ops_write "stury:lib/ops/write"
 // YAML edit value validation, overlay scalar spelling, zero-allocation scalar classification, and key formatting.
 
 @(private)
-extract_style_override :: proc "contextless" (n: ^edit.Edit_Node) -> tape.Style {
-	for fo in n.facts {
-		if fo.kind == .Style && !fo.deleted && fo.style != .None { return fo.style }
-	}
-	return .None
-}
-
-@(private)
 validate_raw_value :: proc(raw: []u8, spec: Spec, yaml_opts: tape.Yaml_Options, a: runtime.Allocator) -> Edit_Error {
 	if len(raw) == 0 || kernel.is_ws(raw[0]) || raw[0] == '#' || raw[0] == '%' || holds_marker(raw) {
 		return edit.refuse(.Unspellable_Value, "invalid raw YAML value")
@@ -145,6 +137,11 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 		step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
 		if b := spell_styled_scalar(n.val.text, style, step_ind, cx.a) or_return; b != nil {
 			append(out, ..b) or_return
+			return nil
+		}
+	}
+	if prefix, _, rok := yaml_radix_spec(cx.yaml_opts.dialect, style); rok && (skip_root_tags || len(n.facts) <= 1) {
+		if wrote := edit.append_radix_int(out, n.val, style, prefix if style == .Octal else "0o") or_return; wrote {
 			return nil
 		}
 	}
@@ -445,12 +442,18 @@ set_key :: proc(cx: ^Cx, k: u32, name: string) -> Edit_Error {
 }
 
 @(private)
-spelled_as_before :: proc(cx: ^Cx, v: u32, s: string, t: []u8) -> []u8 {
-	nd := cx.doc.nodes[v]
-	style := text_style_of(nd.spelling)
-	if nd.kind != .String || len(t) == 0 || t[0] == '"' { return t }
-	if style == .Folded { return folded_as_before(cx, s, t) }
-	if style != .Single && style != .Double { return t }
+spelled_as_before :: proc(cx: ^Cx, v: u32, s: string, t: []u8, style: tape.Style) -> []u8 {
+	if cx.doc.nodes[v].kind != .String || len(t) == 0 || style == .None { return t }
+	if (style == .Literal || style == .Folded) && .Flow not_in cx.flags[v] {
+		if style == .Folded && t[0] == '|' { return folded_as_before(cx, s, t) }
+		if style == .Literal && t[0] == '|' { return t }
+		step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
+		if b, err := spell_styled_scalar(s, style, step_ind, cx.a); err == nil && b != nil {
+			return trim_break(b)
+		}
+		return t
+	}
+	if t[0] == '"' || (style != .Single && style != .Double) { return t }
 	quote: u8 = '\'' if style == .Single else '"'
 	spelled, ok := spell_scalar_bytes(s, Place{flow = .Flow in cx.flags[v], keeps = style}, cx.a)
 	return spelled if ok && len(spelled) > 0 && spelled[0] == quote else t

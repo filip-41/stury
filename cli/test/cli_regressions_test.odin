@@ -327,3 +327,139 @@ regression_jq_parity_errors_inputs_flags_and_format_details :: proc(t: ^testing.
 	testing.expect_value(t, rshad.code, 0)
 	testing.expect_value(t, rshad.stdout, "{\"name\":\"apple\",\"unit price\":\"1.5\"}\n{\"name\":\"steak\",\"unit price\":\"25.0\"}\n{\"name\":\"bread\",\"unit price\":\"4.0\"}\n")
 }
+
+@(test)
+cli_update_preserves_spelling_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t)
+	defer {
+		os.remove_all(dir)
+		delete(dir)
+	}
+
+	// 1. YAML: `edit` and query `--to yaml` both keep quote, block-scalar, radix, and flow styles; `.@style` reflects inheritance.
+	yfile := write_tmp_file(t, dir, "styles.yaml", transmute([]u8)string(
+		"sq: 'hello'\n" +
+		"dq: \"world\"\n" +
+		"lit: |-\n  one\n  two\n" +
+		"lit1: |-\n  solo\n" +
+		"fld1: >-\n  fold\n" +
+		"hex: 0x10\n" +
+		"oct: 0o10\n" +
+		"arr: [1, 2]\n",
+	))
+	defer delete(yfile)
+
+	yexpr := `.sq |= . + "!" | .dq |= . + "!" | .lit |= . + "!" | .lit1 |= . + "!" | .fld1 |= . + "!" | .hex |= . + 1 | .oct |= . + 1 | .arr[0] |= . + 1`
+	ywant :=
+		"sq: 'hello!'\n" +
+		"dq: \"world!\"\n" +
+		"lit: |-\n  one\n  two!\n" +
+		"lit1: |-\n  solo!\n" +
+		"fld1: >-\n  fold!\n" +
+		"hex: 0x11\n" +
+		"oct: 0o11\n" +
+		"arr: [2, 2]\n"
+
+	ry_edit := invoke({"edit", yexpr, yfile})
+	defer run_out_destroy(&ry_edit)
+	testing.expect_value(t, ry_edit.code, 0)
+	testing.expect_value(t, ry_edit.stdout, ywant)
+
+	ry_query := invoke({"--to", "yaml", yexpr, yfile})
+	defer run_out_destroy(&ry_query)
+	testing.expect_value(t, ry_query.code, 0)
+	testing.expect_value(t, ry_query.stdout, ywant)
+
+	// `.@style` on an updated value reads the inherited style; `.@style = null` clears it in both `edit` and `--to yaml`.
+	ry_st := invoke({"-c", `(.sq |= . + "!") | [.sq.@style, .hex.@style]`, yfile})
+	defer run_out_destroy(&ry_st)
+	testing.expect_value(t, ry_st.code, 0)
+	testing.expect_value(t, ry_st.stdout, "[\"single\",\"hex\"]\n")
+
+	ry_clr_edit := invoke({"edit", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
+	defer run_out_destroy(&ry_clr_edit)
+	testing.expect_value(t, ry_clr_edit.code, 0)
+	testing.expect(t, strings.contains(ry_clr_edit.stdout, "sq: hello!\n"), ry_clr_edit.stdout)
+	testing.expect(t, strings.contains(ry_clr_edit.stdout, "hex: 17\n"), ry_clr_edit.stdout)
+
+	ry_clr_q := invoke({"--to", "yaml", `.sq |= . + "!" | .sq.@style = null | .hex |= . + 1 | .hex.@style = null`, yfile})
+	defer run_out_destroy(&ry_clr_q)
+	testing.expect_value(t, ry_clr_q.code, 0)
+	testing.expect(t, strings.contains(ry_clr_q.stdout, "sq: hello!\n"), ry_clr_q.stdout)
+	testing.expect(t, strings.contains(ry_clr_q.stdout, "hex: 17\n"), ry_clr_q.stdout)
+
+	// Incompatible updates fall back cleanly without errors.
+	ry_fb_edit := invoke({"edit", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
+	defer run_out_destroy(&ry_fb_edit)
+	testing.expect_value(t, ry_fb_edit.code, 0)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "sq: 42\n"), ry_fb_edit.stdout)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "hex: -5\n"), ry_fb_edit.stdout)
+	testing.expect(t, strings.contains(ry_fb_edit.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_edit.stdout)
+
+	ry_fb_q := invoke({"--to", "yaml", `.sq |= 42 | .hex |= -5 | .lit1 |= "a\u0001b"`, yfile})
+	defer run_out_destroy(&ry_fb_q)
+	testing.expect_value(t, ry_fb_q.code, 0)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "sq: 42\n"), ry_fb_q.stdout)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "hex: -5\n"), ry_fb_q.stdout)
+	testing.expect(t, strings.contains(ry_fb_q.stdout, "lit1: \"a\\x01b\"\n"), ry_fb_q.stdout)
+
+	// 2. TOML: `edit` and query `--to toml` both keep literal, multiline, and hex/octal/binary styles.
+	tfile := write_tmp_file(t, dir, "styles.toml", transmute([]u8)string(
+		"lit = 'hello'\n" +
+		"mlit = '''\nline1\n'''\n" +
+		"mbas = \"\"\"\nalpha\n\"\"\"\n" +
+		"hex = 0xff\n" +
+		"oct = 0o77\n" +
+		"bin = 0b101\n",
+	))
+	defer delete(tfile)
+
+	texpr := `.lit |= . + "!" | .mlit |= . + "line2" | .mbas |= . + "beta" | .hex |= . + 1 | .oct |= . + 1 | .bin |= . + 1`
+	twant :=
+		"lit = 'hello!'\n" +
+		"mlit = '''\nline1\nline2'''\n" +
+		"mbas = \"\"\"\nalpha\nbeta\"\"\"\n" +
+		"hex = 0x100\n" +
+		"oct = 0o100\n" +
+		"bin = 0b110\n"
+
+	rt_edit := invoke({"edit", texpr, tfile})
+	defer run_out_destroy(&rt_edit)
+	testing.expect_value(t, rt_edit.code, 0)
+	testing.expect_value(t, rt_edit.stdout, twant)
+
+	rt_query := invoke({"--to", "toml", texpr, tfile})
+	defer run_out_destroy(&rt_query)
+	testing.expect_value(t, rt_query.code, 0)
+	testing.expect_value(t, rt_query.stdout, twant)
+
+	// TOML incompatible fallbacks (`'` in literal string, negative int on hex).
+	rt_fb := invoke({"edit", `.lit |= "it's" | .hex |= -5`, tfile})
+	defer run_out_destroy(&rt_fb)
+	testing.expect_value(t, rt_fb.code, 0)
+	testing.expect(t, strings.contains(rt_fb.stdout, "lit = \"it's\"\n"), rt_fb.stdout)
+	testing.expect(t, strings.contains(rt_fb.stdout, "hex = -5\n"), rt_fb.stdout)
+
+	// 3. JSON5: `edit` keeps single quotes and hex ints (including hex + inline comment override).
+	j5file := write_tmp_file(t, dir, "styles.json5", transmute([]u8)string("{a: 'hello', h: 0x10}\n"))
+	defer delete(j5file)
+
+	rj5 := invoke({"edit", `.a |= . + "!" | .h |= . + 1`, j5file})
+	defer run_out_destroy(&rj5)
+	testing.expect_value(t, rj5.code, 0)
+	testing.expect_value(t, rj5.stdout, "{a: 'hello!', h: 0x11}\n")
+
+	j5ml := write_tmp_file(t, dir, "styles_ml.json5", transmute([]u8)string("{\n  h: 0x10\n}\n"))
+	defer delete(j5ml)
+	rj5c := invoke({"edit", `.h |= . + 1 | .h.@comment_inline = "note"`, j5ml})
+	defer run_out_destroy(&rj5c)
+	testing.expect_value(t, rj5c.code, 0)
+	testing.expect_value(t, rj5c.stdout, "{\n  h: 0x11 // note\n}\n")
+
+	// 4. Whole `.Flow` YAML array replacement keeps flow style in `--to yaml`.
+	ry_flow := invoke({"--to", "yaml", `.arr = [3, 4]`, yfile})
+	defer run_out_destroy(&ry_flow)
+	testing.expect_value(t, ry_flow.code, 0)
+	testing.expect(t, strings.contains(ry_flow.stdout, "arr: [3, 4]\n"), ry_flow.stdout)
+}

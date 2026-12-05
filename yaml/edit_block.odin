@@ -415,7 +415,8 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 	}
 
 	if need_expand {
-		keep_flow := (.Bracket in cx.flags[c]) && extract_style_override(n) != .Block
+		st, _ := edit.explicit_style(n)
+		keep_flow := (.Bracket in cx.flags[c]) && st != .Block
 		return emit_yaml_reflow(cx, h, c, keep_flow)
 	}
 
@@ -446,7 +447,8 @@ apply_merge_mapping :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, stac
 						validate_raw_value(vt, cx.spec, cx.yaml_opts, cx.a) or_return
 					} else {
 						buf := make([dynamic]u8, 0, 64, cx.a) or_return
-						spell_overlay_value(cx, ch, cn, extract_style_override(cn), &buf) or_return
+						cn_st, _ := edit.explicit_style(cn)
+						spell_overlay_value(cx, ch, cn, cn_st, &buf) or_return
 						vt = buf[:]
 					}
 					append(&overrides, Override{k_name, vt}) or_return
@@ -534,7 +536,8 @@ spell_inserted_value :: proc(cx: ^Cx, ins_h: Handle) -> (out: []u8, err: Edit_Er
 		return raw, nil
 	}
 	b := make([dynamic]u8, 0, 64, cx.a) or_return
-	spell_overlay_value(cx, ins_h, cn, extract_style_override(cn), &b) or_return
+	cn_st, _ := edit.explicit_style(cn)
+	spell_overlay_value(cx, ins_h, cn, cn_st, &b) or_return
 	return b[:], nil
 }
 

@@ -189,9 +189,12 @@ toml_spell_value :: proc(
 		}
 	}
 
-	// Direct scalar fast path for replaced scalars with no style override (avoids `materialize_subtree` + `toml.write`).
-	if style == .None && n != nil && n.state == .Replaced {
-		nbuf: [64]u8 = ---
+	// Effective style: explicit override if set, else compatible base style inherited on replacement.
+	eff_style := style if style != .None else edit.inherited_style(ov, n)
+
+	// Direct scalar fast path for replaced scalars (avoids `materialize_subtree` + `toml.write`), preserving style.
+	if n != nil && n.state == .Replaced {
+		nbuf: [72]u8 = ---
 		#partial switch n.val.kind {
 		case .True:
 			append(out, "true") or_return
@@ -200,12 +203,18 @@ toml_spell_value :: proc(
 			append(out, "false") or_return
 			return nil
 		case .Int:
+			if wrote := edit.append_radix_int(out, n.val, eff_style) or_return; wrote {
+				return nil
+			}
 			ln := spell.put_i64(&nbuf[0], n.val.i)
 			append(out, ..nbuf[:ln]) or_return
 			return nil
 		case .Uint:
 			if n.val.u > u64(max(i64)) {
 				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)", ref_base)
+			}
+			if wrote := edit.append_radix_int(out, n.val, eff_style) or_return; wrote {
+				return nil
 			}
 			ln := spell.put_u64(&nbuf[0], n.val.u)
 			append(out, ..nbuf[:ln]) or_return
@@ -227,6 +236,9 @@ toml_spell_value :: proc(
 			if _, ok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !ok {
 				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
 			}
+			if wrote := spell_toml_styled_string(out, n.val.text, eff_style, true) or_return; wrote {
+				return nil
+			}
 			spell_basic_out(nil, out, n.val.text, false, false, false) or_return
 			return nil
 		}
@@ -239,23 +251,7 @@ toml_spell_value :: proc(
 		if !utf8.valid_string(txt) {
 			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
 		}
-		#partial switch style {
-		case .Single:
-			if is_literal(txt, false) {
-				append(out, '\'') or_return
-				append(out, txt) or_return
-				append(out, '\'') or_return
-				return nil
-			}
-		case .Multiline_Single:
-			if is_literal(txt, true) && (len(txt) == 0 || txt[len(txt) - 1] != '\'') {
-				append(out, "'''\n") or_return
-				append(out, txt) or_return
-				append(out, "'''") or_return
-				return nil
-			}
-		case .Multiline_Double:
-			spell_basic_out(nil, out, txt, true, false, false) or_return
+		if wrote := spell_toml_styled_string(out, txt, style, false) or_return; wrote {
 			return nil
 		}
 	}
@@ -291,4 +287,35 @@ toml_spell_value :: proc(
 	}
 	append(out, ..val_bytes) or_return
 	return nil
+}
+
+@(private = "file", require_results)
+spell_toml_styled_string :: proc(out: ^[dynamic]u8, txt: string, style: tape.Style, allow_yaml_block: bool) -> (wrote: bool, err: runtime.Allocator_Error) {
+	#partial switch style {
+	case .Single:
+		if is_literal(txt, false) {
+			append(out, '\'') or_return
+			append(out, txt) or_return
+			append(out, '\'') or_return
+			return true, nil
+		}
+	case .Multiline_Single, .Literal, .Folded:
+		if style != .Multiline_Single && !allow_yaml_block {
+			return false, nil
+		}
+		if is_literal(txt, true) && (len(txt) == 0 || txt[len(txt) - 1] != '\'') {
+			append(out, "'''\n") or_return
+			append(out, txt) or_return
+			append(out, "'''") or_return
+			return true, nil
+		}
+		if allow_yaml_block {
+			spell_basic_out(nil, out, txt, true, false, false) or_return
+			return true, nil
+		}
+	case .Multiline_Double:
+		spell_basic_out(nil, out, txt, true, false, false) or_return
+		return true, nil
+	}
+	return false, nil
 }

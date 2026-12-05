@@ -1012,3 +1012,102 @@ toml_edit_regressions_sibling_append_order_and_dotted_table_delete :: proc(t: ^t
 		testing.expect_value(t, string(res.bytes), "[sec]\nother = 2\n[sec.sub]\n")
 	}
 }
+
+@(test)
+toml_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Literal, multiline literal, multiline basic, hex, octal, and binary preserve spelling style on replace.
+	{
+		src := transmute([]u8)string(
+			"lit = 'hello'\n" +
+			"mlit = '''\nline1\n'''\n" +
+			"mbas = \"\"\"\nalpha\n\"\"\"\n" +
+			"hex = 0xff\n" +
+			"oct = 0o77\n" +
+			"bin = 0b101\n",
+		)
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("lit")}, edit.val_string("hello!"))
+		_, _ = edit.set_path(&ov, {tape.Name("mlit")}, edit.val_string("line1\nline2"))
+		_, _ = edit.set_path(&ov, {tape.Name("mbas")}, edit.val_string("alpha\nbeta"))
+		_, _ = edit.set_path(&ov, {tape.Name("hex")}, edit.val_int(256))
+		_, _ = edit.set_path(&ov, {tape.Name("oct")}, edit.val_int(64))
+		_, _ = edit.set_path(&ov, {tape.Name("bin")}, edit.val_int(6))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "toml style update failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		want :=
+			"lit = 'hello!'\n" +
+			"mlit = '''\nline1\nline2'''\n" +
+			"mbas = \"\"\"\nalpha\nbeta\"\"\"\n" +
+			"hex = 0x100\n" +
+			"oct = 0o100\n" +
+			"bin = 0b110\n"
+		testing.expect_value(t, string(res.bytes), want)
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "toml style output invalid:\n%s", string(res.bytes))
+		tape.destroy_document(&chk)
+	}
+
+	// 2. Unrepresentable values and type changes fall back cleanly to default TOML spelling.
+	{
+		src := transmute([]u8)string("lit = 'ok'\nmlit = '''\nok\n'''\nhex = 0x10\noct = 0o10\nbin = 0b10\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("lit")}, edit.val_string("it's\nnew"))
+		_, _ = edit.set_path(&ov, {tape.Name("mlit")}, edit.val_string("has ''' triple"))
+		_, _ = edit.set_path(&ov, {tape.Name("hex")}, edit.val_int(-5))
+		_, _ = edit.set_path(&ov, {tape.Name("oct")}, edit.val_float(1.5))
+		_, _ = edit.set_path(&ov, {tape.Name("bin")}, edit.val_string("text"))
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "toml style fallback failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expectf(t, strings.contains(got, "lit = \"it's\\nnew\"\n"), "lit fallback: %q", got)
+		testing.expectf(t, strings.contains(got, "mlit = \"\"\"\nhas ''' triple\"\"\"\n"), "mlit fallback: %q", got)
+		testing.expectf(t, strings.contains(got, "hex = -5\n"), "hex fallback: %q", got)
+		testing.expectf(t, strings.contains(got, "oct = 1.5\n"), "oct fallback: %q", got)
+		testing.expectf(t, strings.contains(got, "bin = \"text\"\n"), "bin fallback: %q", got)
+
+		chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+		testing.expectf(t, berr == nil, "toml fallback output invalid:\n%s", got)
+		tape.destroy_document(&chk)
+	}
+
+	// 3. Explicit `.Style` deletion suppresses style inheritance.
+	{
+		src := transmute([]u8)string("lit = 'hello'\nhex = 0x10\n")
+		doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: toml.Overlay
+		testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+		defer toml.edit_destroy(&ov)
+		hl, _ := edit.set_path(&ov, {tape.Name("lit")}, edit.val_string("hello!"))
+		testing.expect_value(t, edit.del_fact(&ov, hl, .Style), nil)
+		hh, _ := edit.set_path(&ov, {tape.Name("hex")}, edit.val_int(17))
+		testing.expect_value(t, edit.del_fact(&ov, hh, .Style), nil)
+
+		res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+		testing.expectf(t, cerr == nil, "toml style clear failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "lit = \"hello!\"\nhex = 17\n")
+	}
+}

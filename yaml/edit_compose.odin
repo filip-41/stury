@@ -153,11 +153,12 @@ apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
 @(private)
 apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	v := u32(n.base)
-	style := extract_style_override(n)
+	style, explicit_style := edit.explicit_style(n)
 	for fo in n.facts {
 		if fo.kind == .Alias && !fo.deleted && len(fo.values) > 0 { return apply_facts(cx, v, n, h) }
 	}
 
+	inh := edit.inherited_style(cx.ov, n) if !explicit_style else .None
 	raw_text: []u8
 	is_raw := n.val.kind == .Raw
 	if is_raw {
@@ -165,7 +166,8 @@ apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 		validate_raw_value(raw_text, cx.spec, cx.yaml_opts, cx.a) or_return
 	} else {
 		buf := make([dynamic]u8, 0, 64, cx.a) or_return
-		spell_overlay_value(cx, h, n, style, &buf, skip_root_tags = true) or_return
+		eff_style := style if explicit_style else (inh if (inh == .Hex || inh == .Octal) else .None)
+		spell_overlay_value(cx, h, n, eff_style, &buf, skip_root_tags = true) or_return
 		raw_text = buf[:]
 	}
 
@@ -178,8 +180,8 @@ apply_replace :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	mark_dead_subtree(cx, v)
 
 	t := trim_break(raw_text)
-	if !is_raw && n.val.kind == .String && style == .None && n.base != tape.NO_NODE {
-		t = spelled_as_before(cx, v, n.val.text, t)
+	if !is_raw && n.val.kind == .String && !explicit_style && n.base != tape.NO_NODE {
+		t = spelled_as_before(cx, v, n.val.text, t, inh)
 	}
 	sh := shape_text(cx, t)
 	can_sub := v != u32(tape.ROOT) &&
