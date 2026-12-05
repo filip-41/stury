@@ -460,14 +460,16 @@ run_query :: proc(
 		if o.jsonpath { jsonpath.destroy_program(jp_prog) } else if o.sql { sql.destroy_program(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
 	}
 
-	xml_sc: ^schema.Compiled
+	xml_sc_cache: Schema_Cache
+	schema_cache_init(&xml_sc_cache, alloc)
+	defer if !fast_exit { schema_cache_destroy(&xml_sc_cache) }
+	base_xml_sc: ^schema.Compiled
 	if o.xml_arrays == .Schema && o.schema_file != "" {
 		sc_ok: bool
-		xml_sc, _, sc_ok = compile_schema_file(o, o.schema_file, stderr_w, alloc)
+		base_xml_sc, sc_ok = schema_cache_get(&xml_sc_cache, o, o.schema_file, stderr_w, stdin_override)
 		if !sc_ok { return EXIT_USAGE }
-		sh.xml_schema_desc = xml_sc.description
+		sh.xml_schema_desc = base_xml_sc.description
 	}
-	defer if !fast_exit { schema.destroy(xml_sc) }
 
 	if !o.jsonpath && (len(o.with_sources) > 0 || plan_has_uri_aux(plan_ptr) || (o.sql && plan_has_uri_aux(&sql_prog.doc_plan))) {
 		aux_plan := &sql_prog.doc_plan if (o.sql && plan_has_uri_aux(&sql_prog.doc_plan)) else plan_ptr
@@ -505,6 +507,10 @@ run_query :: proc(
 	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
 	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = &osink}
+
+	if o.explain && o.config_affected && o.project_config != nil && o.project_config.loaded {
+		explain_print_config_header(stderr_w, o.project_config)
+	}
 
 	if o.follow {
 		return run_follow_query(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, stderr_w, alloc)
@@ -549,6 +555,7 @@ run_query :: proc(
 		return finalize_shared_status(o, sh, &osink, stderr_w)
 	}
 
+	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	if !o.jsonpath && !o.sql {
 		if o.each {
 			code := run_jq_each_files(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc)
@@ -584,10 +591,12 @@ run_query :: proc(
 		}
 
 		// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
-		if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
-			return pcode
+		if !has_cfg_rules {
+			if pcode, handled := try_run_files_parallel(o, &cfg, plan_ptr, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+				return pcode
+			}
 		}
-	} else if o.sql && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
+	} else if o.sql && !has_cfg_rules && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
 		_, base_fr := detect_file_spec(o, paths[0])
 		is_rec := base_fr == .Lines || base_fr == .Seq || base_fr == .Elements || base_fr == .Members
 		same_framing := true
@@ -618,14 +627,33 @@ run_query :: proc(
 			has_open_err = true
 			continue
 		}
+		fp: File_Policy
+		file_o := o^
+		if has_cfg_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(o, p)
+		sp, fr := detect_file_spec(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = fe.binary)
+		sh.xml_schema_desc = nil
+		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
+			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {
+				sh.xml_schema_desc = base_xml_sc.description
+			} else if fe.family == .Xml {
+				fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+				if !fsc_ok {
+					return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE, false)
+				}
+				sh.xml_schema_desc = fsc.description
+			}
+		}
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = fe.binary)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
-				if o.jsonpath || !o.skip_bad {
+				if file_o.jsonpath || !file_o.skip_bad {
 					return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else EXIT_RUNTIME, false)
 				}
 			} else {
@@ -644,25 +672,25 @@ run_query :: proc(
 			seen_non_empty_json = true
 		}
 		size_hint := i64(len(b)) if len(paths) == 1 else i64(0)
-		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
+		cur_runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, &file_o, size_hint) if (runner == nil && parallel_allowed && len(b) >= parallel_min_bytes) else runner
 		skip_release := fast_exit && fidx == len(paths) - 1
 
-		res, pin_code := exec_query_on_bytes(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)
+		res, pin_code := exec_query_on_bytes(&file_o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc)
 		flush_deferred_errs(sh, &osink, stderr_w)
 		if pin_code != EXIT_OK {
 			if !skip_release { input_view_release(&v) }
 			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else pin_code, false)
 		}
-		if res.bad_records > 0 && o.skip_bad { total_bad += res.bad_records }
+		if res.bad_records > 0 && file_o.skip_bad { total_bad += res.bad_records }
 		if res.err != .None && res.err != .Stopped {
 			_ = out_stream_flush(&osink)
-			fcode := handle_shared_result(o, sh, res, disp, b, sp, stderr_w, alloc)
+			fcode := handle_shared_result(&file_o, sh, res, disp, b, sp, stderr_w, alloc)
 			if !skip_release { input_view_release(&v) }
 			if res.err == .Halted {
 				return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, fcode == EXIT_OK && !has_open_err)
 			}
 			has_exec_err = true
-			if o.jsonpath || !o.skip_bad {
+			if file_o.jsonpath || !file_o.skip_bad {
 				return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE if has_open_err else fcode, false)
 			}
 		} else if !skip_release {
@@ -685,16 +713,16 @@ run_query :: proc(
 	}
 
 	had_bad := total_bad > 0
-	if had_bad && o.skip_bad && stderr_w.procedure != nil {
+	if had_bad && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
 	}
-	flush_end := !has_open_err && !has_exec_err && !(had_bad && o.skip_bad) && !qw.write_failed
+	flush_end := !has_open_err && !has_exec_err && !had_bad && !qw.write_failed
 	if tcode := finish_query_writers(worker, &osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 		if osink.failed || !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
 		return tcode
 	}
 	if !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
 	if qw.write_failed || has_open_err { return EXIT_USAGE }
-	if has_exec_err || (had_bad && o.skip_bad) { return EXIT_RUNTIME }
+	if has_exec_err || had_bad { return EXIT_RUNTIME }
 	return finalize_shared_status(o, sh, &osink, stderr_w)
 }

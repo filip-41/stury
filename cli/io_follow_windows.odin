@@ -120,3 +120,19 @@ follow_is_eintr :: proc(_: os.Error) -> bool {
 follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
 	return false
 }
+
+@(private)
+stdin_is_null_device :: proc(f: ^os.File) -> bool {
+	if f == nil {
+		return false
+	}
+	h := windows.HANDLE(os.fd(f))
+	if h == nil || h == windows.INVALID_HANDLE_VALUE {
+		return false
+	}
+	if windows.GetFileType(h) != windows.FILE_TYPE_CHAR {
+		return false
+	}
+	mode: windows.DWORD
+	return !windows.GetConsoleMode(h, &mode)
+}

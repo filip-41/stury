@@ -55,3 +55,8 @@ follow_is_eintr :: proc(_: os.Error) -> bool {
 follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
 	return false
 }
+
+@(private)
+stdin_is_null_device :: proc(_: ^os.File) -> bool {
+	return false
+}

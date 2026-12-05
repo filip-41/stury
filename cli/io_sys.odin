@@ -276,7 +276,7 @@ promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.S
 }
 
 // Resolves input `(spec, framing)` without sniffing invalid JSON as CSV/JSON5.
-detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Framing) {
+detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) -> (engine.Spec, engine.Framing) {
 	sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
 	if o.has_from {
 		sp = o.from_spec
@@ -284,6 +284,11 @@ detect_file_spec :: proc(o: ^Options, path: string) -> (engine.Spec, engine.Fram
 	} else if o.seq {
 		fr = .Seq
 	} else if path != "-" && path != "" {
+		if o.project_config != nil && o.project_config.loaded {
+			if rsp, rfr, rok := config_rule_format_for_path(o.project_config, path, alloc); rok {
+				return promote_yaml_spec(o, rsp), rfr
+			}
+		}
 		if dsp, ffr, ok := detect_path_format(path); ok {
 			sp, fr = dsp, ffr
 		}

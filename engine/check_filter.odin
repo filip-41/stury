@@ -799,6 +799,11 @@ best_did_you_mean :: proc "contextless" (key: string, candidates: []string) -> s
 	return best
 }
 
+// Returns the closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
+did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string {
+	return best_did_you_mean(key, candidates)
+}
+
 // ---- Formatting & Deduplicated Error Emission ----
 
 @(private = "file")
