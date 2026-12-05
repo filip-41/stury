@@ -42,10 +42,10 @@ Walk :: struct {
 @(private = "file")
 MAX_WALK :: 20_000
 
-@(private = "file")
+@(private = "file", rodata)
 EMPTY_OBJECT := rules.Object{additional = rules.NONE, keys = rules.NONE}
 
-@(private = "file")
+@(private = "file", rodata)
 EMPTY_ARRAY := rules.Array{items = rules.NONE}
 
 @(private = "file")
