@@ -114,10 +114,11 @@ Embed_Run_Request :: struct {
 	max_outputs:     u64,         // 0 = unbounded; 1 for first/EXISTS; 2 for SQL strict scalar
 	steps_remaining: ^u64,        // nil = unlimited; updated in place on return
 	cancel:          ^u32,
-	embed_depth:     u8,
-	max_embed_depth: u8,
-	keep_origins:    bool,
-	host:            ^Embed_Host, // optional host hooks (now, random, parse_json, debug, stderr)
+	embed_depth:          u8,
+	max_embed_depth:      u8,
+	keep_origins:         bool,
+	allow_partial_output: bool,        // caller enforces `!value_has_partial` on its own final outputs
+	host:                 ^Embed_Host, // optional host hooks (now, random, parse_json, debug, stderr)
 	err_msg:         ^string,     // optional static/heap-owned error detail on `.Failed`
 	err_msg_owned:   ^bool,       // optional flag indicating whether `err_msg^` must be freed via `heap_allocator(h)`
 }

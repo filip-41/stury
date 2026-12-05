@@ -274,11 +274,23 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 		}
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.is_jp {
-			if sh.merge.err_msg != "" { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: jsonpath runtime error (%s)\n", file) }
+			if sh.merge.err_msg != "" {
+				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg)
+			} else if res.err == .Tainted {
+				fmt.wprintf(stderr_w, "stury: error (%s): partial scan did not load a required field\n", file)
+			} else {
+				fmt.wprintf(stderr_w, "stury: jsonpath runtime error (%s)\n", file)
+			}
 		} else if sh.is_sql {
-			if sh.merge.err_msg != "" { fmt.wprintf(stderr_w, "stury: sql error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: sql runtime error (%s)\n", file) }
+			if sh.merge.err_msg != "" {
+				fmt.wprintf(stderr_w, "stury: sql error (%s): %s\n", file, sh.merge.err_msg)
+			} else if res.err == .Tainted {
+				fmt.wprintf(stderr_w, "stury: sql error (%s): partial scan did not load a required field\n", file)
+			} else {
+				fmt.wprintf(stderr_w, "stury: sql runtime error (%s)\n", file)
+			}
 		} else {
-			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else "execution failed"
+			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else ("partial scan did not load a required field" if res.err == .Tainted else "execution failed")
 			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", file, msg)
 		}
 		return EXIT_RUNTIME

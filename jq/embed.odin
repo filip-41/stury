@@ -426,10 +426,11 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 		steps_remaining = &steps_rem if has_steps else nil,
 		cancel          = m.cancel,
 		max_outputs     = max_out,
-		embed_depth     = m.embed_depth + 1,
-		max_embed_depth = max_d,
-		keep_origins    = m.keep_origins,
-		err_msg         = &err_msg,
+		embed_depth          = m.embed_depth + 1,
+		max_embed_depth      = max_d,
+		keep_origins         = m.keep_origins,
+		allow_partial_output = m.allow_partial_output,
+		err_msg              = &err_msg,
 		err_msg_owned   = &err_msg_owned,
 	}
 
@@ -1046,6 +1047,7 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		embed_depth     = req.embed_depth,
 		max_embed_depth = req.max_embed_depth,
 	})
+	run.m.allow_partial_output = req.allow_partial_output
 	defer {
 		if req.steps_remaining != nil {
 			rem := u64(0)

@@ -45,9 +45,10 @@ Machine :: struct {
 	regexes:      query.Regex_Cache, // the patterns this run compiled
 	css:          Selector_Cache, // the CSS selectors this run compiled
 	origin:       query.Value, // retained nearest document-origin value along active pipes (`track_origin` only)
-	track_origin:    bool, // enabled only when the program calls `where` or `Hooks.place != nil`
-	keep_origins:    bool, // preserve document-origin provenance on scalars (overlay edits)
-	count_mode:      bool, // when true, counts top-level outputs without retaining or materializing them
+	track_origin:         bool, // enabled only when the program calls `where` or `Hooks.place != nil`
+	keep_origins:         bool, // preserve document-origin provenance on scalars (overlay edits)
+	allow_partial_output: bool, // allow emitting partial containers when an outer engine owns final taint checks
+	count_mode:           bool, // when true, counts top-level outputs without retaining or materializing them
 	embed_depth:     u8,
 	max_embed_depth: u8,
 	out_count:       u64,
@@ -184,7 +185,7 @@ drive :: proc(m: ^Machine, root: ^Node, input: query.Value, env: ^Env) -> Signal
 					r.sig, r.mode = .Go, .Ret
 					continue
 				}
-				if query.value_has_partial(r.v) {
+				if query.value_has_partial(r.v) && !m.allow_partial_output {
 					m.h.tainted = true
 					taint_abort(m, &r)
 					continue

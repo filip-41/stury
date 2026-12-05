@@ -13,7 +13,7 @@ stream_emit_item :: #force_inline proc(m: ^Machine, r: ^Regs, y: query.Value) ->
 			m.out_count += 1
 			return .Go, false
 		}
-		if query.value_has_partial(y) {
+		if query.value_has_partial(y) && !m.allow_partial_output {
 			m.h.tainted = true
 			query.release(m.h, y)
 			return .Taint, true

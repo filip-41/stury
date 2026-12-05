@@ -538,3 +538,49 @@ cli_sql_embeds_parallel_and_check_filter :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_ln.stdout, "{\"id\":10}\n{\"id\":20}\n")
 	}
 }
+
+@(test)
+cli_sql_join_embedded_jq_partial :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	users := write_tmp_file(t, dir, "users.json", transmute([]u8)string(
+		`[{"id":1,"name":"Alice","extra":"unused"},{"id":2,"name":"Bob","extra":"unused"}]`,
+	)); defer delete(users)
+
+	events := write_tmp_file(t, dir, "events.json", transmute([]u8)string(
+		`{"meta":"ignored","orders":[{"uid":1,"total":120,"note":"first"},{"uid":2,"total":80,"note":"second"},{"uid":1,"total":200,"note":"third"}]}`,
+	)); defer delete(events)
+
+	u_sql, u_alloc := strings.replace_all(users, "'", "''"); defer if u_alloc { delete(u_sql) }
+	e_sql, e_alloc := strings.replace_all(events, "'", "''"); defer if e_alloc { delete(e_sql) }
+
+	// README JOIN ~jq('.orders[]', 'events.json') query with partial-demand pruning on both aux files.
+	{
+		q := strings.concatenate({
+			`SELECT u.name, o.total FROM '`, u_sql, `' AS u JOIN ~jq('.orders[]', '`, e_sql, `') AS o ON u.id = o.uid ORDER BY o.total`,
+		})
+		defer delete(q)
+		re := invoke({"-c", "--explain", "--sql", q})
+		defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+		testing.expect(t, strings.contains(re.stderr, "partial"), re.stderr)
+
+		r := invoke({"-c", "--sql", q})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"name\":\"Bob\",\"total\":80}\n{\"name\":\"Alice\",\"total\":120}\n{\"name\":\"Alice\",\"total\":200}\n")
+	}
+
+	// Fused streaming loop inside embedded ~jq (`.orders[] | select(...)`) on partial aux document.
+	{
+		q := strings.concatenate({
+			`SELECT u.name, o.total FROM '`, u_sql, `' AS u JOIN ~jq('.orders[] | select(.total > 100)', '`, e_sql, `') AS o ON u.id = o.uid ORDER BY o.total`,
+		})
+		defer delete(q)
+		r := invoke({"-c", "--sql", q})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"name\":\"Alice\",\"total\":120}\n{\"name\":\"Alice\",\"total\":200}\n")
+	}
+}
