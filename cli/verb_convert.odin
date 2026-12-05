@@ -275,7 +275,7 @@ fmt_one_file :: proc(
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -502,7 +502,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
-		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Toml || te.family == .Xml || te.family == .Html) {
+		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Toml || te.family == .Xml || te.family == .Html || te.family == .Arrow || te.family == .Parquet) {
 			to_one_doc = true
 		}
 	}
@@ -1246,7 +1246,7 @@ edit_one_file :: proc(
 	disp := "<stdin>" if p == "-" else p
 	sp, fr := detect_file_spec(o, p)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -1581,7 +1581,7 @@ run_edit_patch :: proc(
 	patch_sp := engine.spec_of_id(.Json)
 	if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
 	pe, _ := engine.entry_of_spec(patch_sp)
-	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = pe.binary)
+	pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(pe))
 	if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&pv) }
 
@@ -1621,7 +1621,7 @@ run_edit_patch :: proc(
 		ro := read_opts_of(o, sp, runner)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
-		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = e.binary)
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {
 			if v.data_err {
 				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }

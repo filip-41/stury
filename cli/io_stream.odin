@@ -8,6 +8,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "stury:engine"
+import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
 MMAP_MIN_BYTES :: 16 * 1024
@@ -687,6 +688,64 @@ decompress_gzip_slice :: proc(src: []u8, disp: string, max_memory: u64, stderr_w
 	return buf[:], true
 }
 
+@(private = "file")
+decompress_zstd_dyn :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
+	buf = make([dynamic]u8, alloc)
+	zopts := zstd.Options{
+		max_output_size = max_memory,
+		max_window_size = zstd.DEFAULT_MAX_WINDOW_SIZE,
+	}
+	zerr := zstd.decompress_into(&buf, src, zopts, alloc)
+	if zerr != .None {
+		delete(buf)
+		if stderr_w.procedure != nil {
+			if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
+				fmt.wprintf(stderr_w, "stury: error: %s: compressed input exceeds memory limit\n", disp)
+			} else if zerr == .Out_Of_Memory {
+				fmt.wprintf(stderr_w, "stury: error: %s: out of memory decompressing zstd input\n", disp)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: %s: invalid zstd input (%v)\n", disp, zerr)
+			}
+		}
+		return nil, false
+	}
+	return buf, true
+}
+
+@(private = "file")
+decompress_zstd_slice :: proc(src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
+	buf, dok := decompress_zstd_dyn(src, disp, max_memory, stderr_w, alloc)
+	if !dok {
+		return nil, false
+	}
+	shrink(&buf)
+	return buf[:], true
+}
+
+@(private = "file")
+decompress_input_dyn :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (buf: [dynamic]u8, ok: bool) {
+	if comp == .Zstd {
+		return decompress_zstd_dyn(src, disp, max_memory, stderr_w, alloc)
+	}
+	return decompress_gzip_dyn(src, disp, max_memory, stderr_w, alloc)
+}
+
+@(private = "file")
+decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: string, max_memory: u64, stderr_w: io.Writer, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
+	if comp == .Zstd {
+		return decompress_zstd_slice(src, disp, max_memory, stderr_w, alloc)
+	}
+	return decompress_gzip_slice(src, disp, max_memory, stderr_w, alloc)
+}
+
+// Binary formats whose valid payloads can start with gzip (`1F 8B`) or zstd (`28 B5 2F FD`) bytes
+// (CBOR / MessagePack) skip magic-byte decompression unless the filename carries a compression suffix.
+// Arrow IPC and Parquet headers (`PAR1`, `ARROW1`, IPC continuation/length) never collide with those magics.
+@(private)
+entry_skips_magic_decomp :: #force_inline proc(e: engine.Format_Entry) -> bool {
+	return e.binary && e.family != .Arrow && e.family != .Parquet
+}
+
 @(private)
 byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_memory: u64, stderr_w: io.Writer, is_binary := false, path := "") -> (ok: bool, comp_err: bool) {
 	_, path_comp := engine.strip_compression_suffix(path)
@@ -705,7 +764,7 @@ byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_mem
 	if comp == .None {
 		return true, false
 	}
-	if comp != .Gzip {
+	if comp != .Gzip && comp != .Zstd {
 		if stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
 		}
@@ -726,7 +785,7 @@ byte_stream_decompress_if_needed :: proc(bs: ^Byte_Stream, disp: string, max_mem
 		return false, false
 	}
 	raw := byte_stream_unread(bs)
-	decomp_buf, dok := decompress_gzip_dyn(raw, disp, max_memory, stderr_w, bs.alloc)
+	decomp_buf, dok := decompress_input_dyn(comp, raw, disp, max_memory, stderr_w, bs.alloc)
 	if !dok {
 		return false, true
 	}
@@ -768,7 +827,7 @@ read_input_view :: proc(
 			return true
 		}
 		disp := "<stdin>" if path == "-" else path
-		if comp != .Gzip {
+		if comp != .Gzip && comp != .Zstd {
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: error: %s: compressed input not supported (%s)\n", disp, compression_label(comp))
 			}
@@ -776,13 +835,13 @@ read_input_view :: proc(
 			v.data_err = true
 			return false
 		}
-		decomp, dok := decompress_gzip_slice(v.data, disp, max_memory, stderr_w, alloc)
+		decomp, dok := decompress_input_slice(comp, v.data, disp, max_memory, stderr_w, alloc)
 		input_view_release(v)
 		if !dok {
 			v.data_err = true
 			return false
 		}
-		v^ = {data = decomp, backing = .Heap, compressed = .Gzip, alloc = alloc}
+		v^ = {data = decomp, backing = .Heap, compressed = comp, alloc = alloc}
 		return true
 	}
 

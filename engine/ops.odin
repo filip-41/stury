@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:container/handle_map"
 import "core:io"
+import "stury:arrow"
 import "stury:cbor"
 import "stury:dsv"
 import "stury:html"
@@ -17,6 +18,7 @@ import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/schema"
 import "stury:msgpack"
+import "stury:parquet"
 import "stury:render"
 import "stury:toml"
 import "stury:xml"
@@ -190,6 +192,8 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 	case yaml.Spec:    return yaml.write(doc, target, opts, allocator)
 	case html.Spec:    return html.write(doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write(doc, target, opts, allocator)
+	case arrow.Spec:   return arrow.write(doc, target, opts, {}, allocator)
+	case parquet.Spec: return parquet.write(doc, target, opts, {}, allocator)
 	case nil:
 	}
 	return nil, {}, tape.Bad_Option{"to"}
@@ -206,6 +210,8 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case yaml.Spec:    return yaml.write_to(sink, doc, target, opts, allocator)
 	case html.Spec:    return html.write_to(sink, doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write_to(sink, doc, target, opts, allocator)
+	case arrow.Spec:   return arrow.write_to(sink, doc, target, opts, {}, allocator)
+	case parquet.Spec: return parquet.write_to(sink, doc, target, opts, {}, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"to"}
@@ -230,6 +236,8 @@ unmarshal :: proc(
 	case html.Spec:
 		return html.unmarshal_fragment(src, target, {}, read, opts, allocator) if s == .Fragment else html.unmarshal(src, target, s, read, opts, allocator)
 	case msgpack.Spec: return msgpack.unmarshal(src, target, s, read, opts, allocator)
+	case arrow.Spec:   return arrow.unmarshal(src, target, s, read, opts, allocator)
+	case parquet.Spec: return parquet.unmarshal(src, target, s, read, opts, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"spec"}
@@ -255,6 +263,8 @@ marshal :: proc(
 	case yaml.Spec:    return yaml.marshal(value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal(value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal(value, s, opts, plan, allocator)
+	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator)
+	case parquet.Spec: return parquet.marshal(value, s, opts, {}, plan, allocator)
 	case nil:
 	}
 	return nil, tape.Bad_Option{"to"}
@@ -278,6 +288,8 @@ marshal_to :: proc(
 	case yaml.Spec:    return yaml.marshal_to(sink, value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal_to(sink, value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal_to(sink, value, s, opts, plan, allocator)
+	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator)
+	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, {}, plan, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"to"}
@@ -319,6 +331,8 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case html.Spec:
 		return html.check_fragment(src, plan, {}, opts, sink, allocator) if s == .Fragment else html.check(src, plan, s, opts, sink, allocator)
 	case msgpack.Spec: return msgpack.check(src, plan, s, opts, sink, allocator)
+	case arrow.Spec:   return arrow.check(src, plan, s, opts, sink, allocator)
+	case parquet.Spec: return parquet.check(src, plan, s, opts, sink, allocator)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -389,6 +403,8 @@ same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
 	case cbor.Spec:    _, ok := target.(cbor.Spec); return ok
 	case yaml.Spec:    _, ok := target.(yaml.Spec); return ok
 	case msgpack.Spec: _, ok := target.(msgpack.Spec); return ok
+	case arrow.Spec:   _, ok := target.(arrow.Spec); return ok
+	case parquet.Spec: _, ok := target.(parquet.Spec); return ok
 	case dsv.Spec:
 		t, ok := target.(dsv.Spec)
 		return ok && b == t
@@ -422,6 +438,8 @@ commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Opt
 	case yaml.Spec:    return yaml.commit(ov, s, eff_opts, allocator, yaml_opts)
 	case html.Spec:    return html.commit(ov, s, eff_opts, allocator)
 	case msgpack.Spec: return msgpack.commit(ov, s, eff_opts, allocator)
+	case arrow.Spec:   return arrow.commit(ov, s, eff_opts, allocator)
+	case parquet.Spec: return parquet.commit(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, tape.Bad_Option{"target"}
@@ -438,6 +456,8 @@ commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts:
 	case yaml.Spec:    return yaml.commit_document(ov, s, eff_opts, allocator, yaml_opts)
 	case html.Spec:    return html.commit_document(ov, s, eff_opts, allocator)
 	case msgpack.Spec: return msgpack.commit_document(ov, s, eff_opts, allocator)
+	case arrow.Spec:   return arrow.commit_document(ov, s, eff_opts, allocator)
+	case parquet.Spec: return parquet.commit_document(ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}

@@ -129,7 +129,7 @@ walk_recursive_and_byte_order :: proc(t: ^testing.T) {
 	walk_put_file(t, dir, "é.json", `{"k":"utf8"}`)
 	// Unsupported extensions & unsupported compression suffixes are skipped.
 	walk_put_file(t, dir, "readme.txt", "not json")
-	walk_put_file(t, dir, "archive.json.zst", "not read")
+	walk_put_file(t, dir, "archive.json.xz", "not read")
 
 	{
 		r := invoke({"-r", ".k", dir}); defer run_out_destroy(&r)

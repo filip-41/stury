@@ -117,7 +117,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		if !ok { return EXIT_USAGE }
 		sp, _ := detect_file_spec(o, o.files[0])
 		e_f, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = e_f.binary)
+		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e_f))
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
@@ -177,10 +177,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	sp_b, fr_b := detect_file_spec(o, o.files[1])
 	ea, _ := engine.entry_of_spec(sp_a)
 	eb, _ := engine.entry_of_spec(sp_b)
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = ea.binary)
+	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(ea))
 	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = eb.binary)
+	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(eb))
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
@@ -667,7 +667,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	sp, fr := detect_file_spec(o, path)
 	ro := read_opts_of(o, sp, runner)
 	se, ok_e := engine.entry_of_spec(sp)
-	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = se.binary)
+	v, rok := read_input_view(path, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(se))
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 	defer input_view_release(&v)
 	src := v.data

@@ -317,7 +317,7 @@ run_query :: proc(
 		to_render    = o.to_render,
 		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && !(to_e.id == .Json && o.to_framing == .Single),
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
-		one_doc      = o.has_to && to_ok && (to_e.family == .Toml || to_e.family == .Xml || to_e.family == .Html),
+		one_doc      = o.has_to && to_ok && (to_e.family == .Toml || to_e.family == .Xml || to_e.family == .Html || to_e.family == .Arrow || to_e.family == .Parquet),
 		grow_header  = o.grow_header,
 		write_opts   = make_write_opts(o, o.to_spec, o.indent),
 		dsv_out      = o.dsv_out,
@@ -621,7 +621,7 @@ run_query :: proc(
 		disp := "<stdin>" if p == "-" else p
 		sp, fr := detect_file_spec(o, p)
 		fe, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = fe.binary)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
