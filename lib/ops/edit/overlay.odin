@@ -459,7 +459,7 @@ ensure_root :: proc(ov: ^Overlay) -> (res: Handle, err: Error) {
 	return h, nil
 }
 
-@(private = "file")
+// Lazily populates `ov.parents`, mapping each base tape node index to its enclosing container (or `tape.NO_NODE`).
 ensure_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
 	if ov.parents != nil {
 		return nil

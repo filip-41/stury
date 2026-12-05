@@ -7,6 +7,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -185,16 +186,6 @@ Compare_Facts :: enum u8 {
 	All_Facts,
 }
 
-@(private = "file")
-facts_lower_bound :: proc "contextless" (facts: []tape.Fact, at: tape.Node_Index) -> int #no_bounds_check {
-	lo, hi := 0, len(facts)
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if facts[mid].node < at { lo = mid + 1 } else { hi = mid }
-	}
-	return lo
-}
-
 @(private)
 same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y: ^tape.Document, b: tape.Node_Index, count: tape.Node_Index, attrs_only: bool) -> bool #no_bounds_check {
 	if attrs_only && .Attribute not_in x.present && .Attribute not_in y.present { return true }
@@ -203,8 +194,8 @@ same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y
 	fa_has := len(fa) > 0 && fa[0].node < end_a && fa[len(fa) - 1].node >= a
 	fb_has := len(fb) > 0 && fb[0].node < end_b && fb[len(fb) - 1].node >= b
 	if !fa_has && !fb_has { return true }
-	i := facts_lower_bound(fa, a) if fa_has else len(fa)
-	j := facts_lower_bound(fb, b) if fb_has else len(fb)
+	i := docbuf.facts_from(fa, a) if fa_has else len(fa)
+	j := docbuf.facts_from(fb, b) if fb_has else len(fb)
 	for {
 		if attrs_only {
 			for i < len(fa) && fa[i].node < end_a && fa[i].kind != .Attribute { i += 1 }
@@ -628,7 +619,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		level := parent.level + 1
 		if name_raw == TEXT_KEY {
 			if step.kind == .Open { fail_node(w, step.node); return }
-			text, tok := scalar_text(w, step.node, &buf)
+			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }
 			when FACTS { for f in step.facts { w.dropped += {f.kind} } }
 			if parent.ending == .Text && is_last { text = apply_end_text(s, text) }
@@ -715,7 +706,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 
 		if w.nodes[step.node].kind != .Null {
 			if void { fail_node(w, step.node); return }
-			text, tok := scalar_text(w, step.node, &buf)
+			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }
 			if parent.ending == .Chain && is_last && name == "body" { text = apply_end_text(s, text) }
 			if keeps_space_name(name) && strings.has_prefix(text, "\n") { ops_write.put_byte(out, '\n') }
@@ -752,17 +743,6 @@ put_attributes :: proc(s: ^Writing, facts: []tape.Fact, is_foreign: bool) -> boo
 		ops_write.put_byte(out, '"')
 	}
 	return true
-}
-
-@(private)
-scalar_text :: #force_inline proc(w: ^ops_write.Tree, at: tape.Node_Index, buf: ^[ops_write.NUMBER_ROOM]u8) -> (string, bool) {
-	#partial switch w.nodes[at].kind {
-	case .True:           return "true", true
-	case .False:          return "false", true
-	case .Number:         return ops_write.number_text(w, at, buf)
-	case .String, .Plain: return ops_write.text_of(w, at)
-	}
-	return "", false
 }
 
 @(private)

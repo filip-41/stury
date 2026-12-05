@@ -332,6 +332,44 @@ KIND_NAMES := [Kind]string {
 	.String = "string", .Bytes = "bytes", .Array = "array", .Object = "object",
 }
 
+// Formats the expected operand for a leaf failure, writing integer bounds directly into `buf` without allocating
+// when `buf` has enough room (>= 64 bytes). Sets `owned = true` when the result was allocated in `allocator`.
+@(require_results)
+operand_text_buf :: proc(l: ^Leaf, kind: Error_Kind, members: bool, buf: []u8, allocator: runtime.Allocator) -> (text: string, owned: bool) {
+	put_bound :: proc "contextless" (dst: []u8, pfx: string, v: u64, noun: string, signed: bool) -> (string, bool) {
+		if len(dst) < len(pfx) + 21 + len(noun) + 1 { return "", false }
+		pos := copy(dst, pfx)
+		pos += spell.put_i64(raw_data(dst[pos:]), i64(v)) if signed else spell.put_u64(raw_data(dst[pos:]), v)
+		if len(noun) > 0 {
+			pos += copy(dst[pos:], noun)
+			if v != 1 { dst[pos] = 's'; pos += 1 }
+		}
+		return string(dst[:pos]), true
+	}
+	#partial switch kind {
+	case .Too_Short:
+		if s, ok := put_bound(buf, "at least ", l.min_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
+	case .Too_Long:
+		if s, ok := put_bound(buf, "at most ", l.max_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
+	case .Too_Few:
+		if s, ok := put_bound(buf, "at least ", l.min_members if members else l.min_items, " member" if members else " element", false); ok { return s, false }
+	case .Too_Many:
+		if s, ok := put_bound(buf, "at most ", l.max_members if members else l.max_items, " member" if members else " element", false); ok { return s, false }
+	case .Below_Minimum, .Above_Maximum:
+		low := kind == .Below_Minimum
+		x := l.minimum if low else l.maximum
+		if x.whole {
+			pfx := ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most ")
+			if s, ok := put_bound(buf, pfx, u64(x.int), "", true); ok { return s, false }
+		}
+	case .Wrong_Kind:
+	case:
+		return "", false
+	}
+	s := operand_text(l, kind, members, allocator)
+	return s, len(s) > 0
+}
+
 @(require_results)
 operand_text :: proc(l: ^Leaf, kind: Error_Kind, members: bool, allocator: runtime.Allocator) -> string {
 	b := strings.builder_make(allocator)

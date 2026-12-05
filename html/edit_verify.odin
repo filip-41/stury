@@ -80,25 +80,6 @@ Verify_Item :: struct {
 	arr_elems:   []Handle,
 }
 
-@(private)
-ensure_html_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
-	if ov.parents != nil { return nil }
-	p := make([]tape.Node_Index, len(ov.base.nodes), ov.allocator) or_return
-	defer if err != nil { delete(p, ov.allocator) }
-	slice.fill(p, tape.NO_NODE)
-	Frame :: struct { node, end: tape.Node_Index }
-	st := make([dynamic]Frame, 0, 32, ov.allocator) or_return
-	defer delete(st)
-	for t, i in ov.base.nodes {
-		idx := tape.Node_Index(i)
-		for len(st) > 0 && idx >= st[len(st) - 1].end { _ = pop(&st) }
-		if len(st) > 0 { p[i] = st[len(st) - 1].node }
-		if t.kind >= .Array && t.n > 1 { append(&st, Frame{idx, idx + tape.Node_Index(t.n)}) or_return }
-	}
-	ov.parents = p
-	return nil
-}
-
 @(private = "file")
 Verify_Work_Kind :: enum u8 {
 	Pair,

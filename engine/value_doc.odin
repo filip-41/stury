@@ -3,7 +3,6 @@ package engine
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
-import "core:encoding/base64"
 import "core:math"
 import "core:slice"
 import "core:unicode/utf8"
@@ -299,7 +298,10 @@ value_to_document :: proc(
 				}
 				append(&nodes, tape.Node{kind = .Bytes, role = .Value, lo = lo, n = u32(len(raw))}) or_return
 			} else {
-				enc_len := base64.encoded_len(raw, base64.Encode_Options{})
+				enc_len, rok := spell.base64_room(len(raw))
+				if !rok {
+					return {}, runtime.Allocator_Error.Out_Of_Memory
+				}
 				when size_of(int) > size_of(u32) {
 					if enc_len > int(max(u32)) {
 						return {}, runtime.Allocator_Error.Out_Of_Memory
@@ -309,9 +311,7 @@ value_to_document :: proc(
 				if enc_len > 0 {
 					old_len := len(src)
 					resize(&src, old_len + enc_len) or_return
-					if _, berr := base64.encode_into_buf(src[old_len : old_len + enc_len], raw, options = base64.Encode_Options{}); berr != nil {
-						return {}, ops_write.Refused{node = tape.Node_Index(len(nodes)), why = .No_Spelling}
-					}
+					_ = spell.base64_encode(src[old_len : old_len + enc_len], raw)
 				}
 				append(&nodes, tape.Node{kind = .String, role = .Value, lo = lo, n = u32(enc_len)}) or_return
 			}

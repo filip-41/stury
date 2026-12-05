@@ -316,10 +316,7 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, h: Handle, bn, out_node: tape.Node_Index, ex
 				append(&cx.facts, tape.Fact{node = out_node, lo = u64(len(cx.src)), kind = .Namespace, spelling = bf.spelling}) or_return
 				cx.present += {.Namespace}
 			} else if bf.kind in tape.COMMENTS && allow_comment(bf.kind, opts.flags, is_root_val) || bf.kind in MAT_TEXT_FACTS && !(replaced_val && bf.kind in tape.Facts{.Anchor, .Alias}) {
-				raw := tape.span_bytes(base, bf.lo, bf.n)
-				lead := min(int(tape.fact_lead(bf.spelling)), len(raw))
-				tail := min(int(tape.fact_tail(bf.spelling)), len(raw) - lead)
-				docbuf.append_fact(&cx.buf, out_node, bf.kind, raw[lead : len(raw) - tail]) or_return
+				docbuf.append_fact(&cx.buf, out_node, bf.kind, tape.fact_body(base, bf)) or_return
 			}
 		}
 

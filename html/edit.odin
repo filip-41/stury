@@ -647,7 +647,7 @@ collect_read_ons :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> (out: [d
 		skip := (el.end_tag && ename != "body") || el.empty || is_void || el.close >= u64(len(doc.src))
 		if ename_owned { delete(ename, allocator) }
 		if skip { continue }
-		if err := ensure_html_parents(ov); err != nil { destroy_read_ons(&out, allocator); return {}, err }
+		if err := edit.ensure_parents(ov); err != nil { destroy_read_ons(&out, allocator); return {}, err }
 		tail, terr := text_past(doc, ov.parents, n.base, el.close, allocator)
 		if terr != nil { destroy_read_ons(&out, allocator); return {}, terr }
 		if len(tail) == 0 { delete(tail); continue }

@@ -266,7 +266,7 @@ append_json_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 	buf_byte(dst, '"') or_return
 	run := 0
 	for c, i in b {
-		if c >= 0x20 && c != '"' && c != '\\' {
+		if c >= 0x20 && c != '"' && c != '\\' && c != 0x7f {
 			continue
 		}
 		if i > run {

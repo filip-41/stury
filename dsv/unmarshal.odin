@@ -83,7 +83,7 @@ list_rows :: proc(T: typeid) -> bool {
 // Shared `Cells_Reader` hook so serial and parallel typed unmarshal share one set of pass instances.
 @(private)
 cells_reader_hook :: #force_inline proc "contextless" (h: ^typed.Cells_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	return typed.cells_hook(h, s, t, number_value)
+	return typed.cells_hook(h, s, t, tape.number_strict)
 }
 
 @(private)

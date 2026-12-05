@@ -10,13 +10,6 @@ import "stury:lib/core/tape"
 // as one UTF-8 character or, under `SPELLING_LAX`, U+FFFD for each maximal subpart of an ill-formed sequence, and a key
 // of a column past the header as its 1-based position.
 
-// The value of the number cell `t` of `src`, which the walk read as an RFC 8259 number.
-@(private)
-number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	return num
-}
-
 // The quote bytes around cell `t`: 1 on each side of a quoted CSV cell, 0 around any other.
 @(private)
 quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {

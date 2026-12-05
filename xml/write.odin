@@ -1026,28 +1026,11 @@ put_text_escaped :: #force_no_inline proc(s: ^Writing, at: tape.Node_Index, asci
 		write.put(out, transmute([]u8)encoded)
 		return true
 	}
-	text, ok := scalar_text(w, at, &buf)
+	text, ok := write.scalar_text(w, at, &buf)
 	if !ok {
 		return false
 	}
 	return put_xml_escaped(out, text, false, 0, ascii)
-}
-
-// The text of the scalar at `at` as the walk reads it, in `buf` or the walk's scratch. False for a scalar that is not
-// written as text of its own, and with `w.err` set when memory is refused.
-@(private)
-scalar_text :: #force_inline proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER_ROOM]u8) -> (s: string, ok: bool) {
-	#partial switch w.nodes[at].kind {
-	case .True:
-		return "true", true
-	case .False:
-		return "false", true
-	case .Number:
-		return write.number_text(w, at, buf)
-	case .String, .Plain:
-		return write.text_of(w, at)
-	}
-	return "", false
 }
 
 // Whether node `at` is an XML text node whose source bytes already passed XML validation with no decoding needed, so
@@ -1063,7 +1046,7 @@ is_raw_xml_text :: #force_inline proc "contextless" (s: ^Writing, node: tape.Nod
 @(private)
 put_leaf :: #force_inline proc(s: ^Writing, name: string, at: tape.Node_Index) -> bool #no_bounds_check {
 	buf: [write.NUMBER_ROOM]u8 = ---
-	text, ok := scalar_text(s.w, at, &buf)
+	text, ok := write.scalar_text(s.w, at, &buf)
 	n := len(name)
 	total := 2 * n + len(text) + 5
 	raw := is_raw_xml_text(s, s.w.nodes[at])
@@ -1104,7 +1087,7 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 		write.put(out, transmute([]u8)encoded)
 		return true
 	}
-	text, ok := scalar_text(w, at, &buf)
+	text, ok := write.scalar_text(w, at, &buf)
 	if !ok {
 		return false
 	}

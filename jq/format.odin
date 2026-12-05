@@ -4,53 +4,16 @@ import "base:runtime"
 import "core:math"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // jq's `@name` formats and the texts of values.
 
-@(private = "file", rodata)
-DIGIT_PAIRS := "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
-
-@(private = "file")
-dec_len_u64 :: #force_inline proc "contextless" (v: u64) -> int {
-	n, x := 1, v
-	for {
-		if x < 10 { return n }
-		if x < 100 { return n + 1 }
-		if x < 1000 { return n + 2 }
-		if x < 10000 { return n + 3 }
-		x /= 10000
-		n += 4
-	}
-}
-
 @(private = "file")
 int_to_text :: proc(h: ^query.Heap, x: i64) -> (query.Value, query.Status) #no_bounds_check {
-	neg := x < 0
-	mag := u64(0) - u64(x) if neg else u64(x)
-	total := dec_len_u64(mag) + int(neg)
-	v, p, s := query.make_text(h, total)
-	if s != .Ok {
-		return query.NULL, s
-	}
-	if neg {
-		p[0] = '-'
-	}
-	at := total
-	for mag >= 100 {
-		q := mag / 100
-		r := (mag - q * 100) * 2
-		mag = q
-		at -= 2
-		p[at], p[at + 1] = DIGIT_PAIRS[r], DIGIT_PAIRS[r + 1]
-	}
-	if mag >= 10 {
-		r := mag * 2
-		p[at - 2], p[at - 1] = DIGIT_PAIRS[r], DIGIT_PAIRS[r + 1]
-	} else {
-		p[at - 1] = u8('0' + mag)
-	}
-	return v, .Ok
+	buf: [24]u8 = ---
+	n := spell.put_i64(&buf[0], x)
+	return query.text_value(h, string(buf[:n]))
 }
 
 // `v` as JSON text, as jq's `tojson` writes it.
@@ -165,16 +128,6 @@ cannot_decode :: proc(m: ^Machine, t: query.Value, why: string) -> query.Status 
 	return raise_owned_text(m, string(out[:]))
 }
 
-@(private = "file")
-hex_nibble :: #force_inline proc "contextless" (c: u8) -> (u8, bool) {
-	switch c {
-	case '0' ..= '9': return c - '0', true
-	case 'a' ..= 'f': return c - 'a' + 10, true
-	case 'A' ..= 'F': return c - 'A' + 10, true
-	}
-	return 0, false
-}
-
 // Percent-decodes `s` and rejects invalid UTF-8 byte sequences, matching jq 1.8.2's `@urid`.
 @(private = "file")
 decode_uri_utf8 :: proc(h: ^query.Heap, s: string) -> (res: query.Value, ok: bool, status: query.Status) {
@@ -190,9 +143,9 @@ decode_uri_utf8 :: proc(h: ^query.Heap, s: string) -> (res: query.Value, ok: boo
 			if i + 2 >= len(raw) {
 				return query.NULL, false, .Ok
 			}
-			hi, hok := hex_nibble(raw[i + 1])
-			lo, lok := hex_nibble(raw[i + 2])
-			if !hok || !lok {
+			hi := spell.HEX_NIBBLE[raw[i + 1]]
+			lo := spell.HEX_NIBBLE[raw[i + 2]]
+			if (hi | lo) & 0xF0 != 0 {
 				return query.NULL, false, .Ok
 			}
 			b = (hi << 4) | lo

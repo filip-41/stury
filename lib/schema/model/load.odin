@@ -165,30 +165,13 @@ emit_leaf_fails :: proc(leaf: ^rules.Leaf, fails: bit_set[rules.Error_Kind; u64]
 	}
 	op_buf: [64]u8 = ---
 	for fk in fails {
-		op, op_heap := "", false
-		#partial switch fk {
-		case .Too_Short: op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_length), " character", true)
-		case .Too_Long:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_length), " character", true)
-		case .Too_Few:   op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_members if members else leaf.min_items), " member" if members else " element", true)
-		case .Too_Many:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_members if members else leaf.max_items), " member" if members else " element", true)
-		case .Below_Minimum, .Above_Maximum:
-			low := fk == .Below_Minimum; x := leaf.minimum if low else leaf.maximum
-			if x.whole { op = fmt_bound(op_buf[:], ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most "), x.int, "", false) } else { op = rules.operand_text(leaf, fk, members, scratch); op_heap = true }
-		case .Wrong_Kind: op = rules.operand_text(leaf, fk, members, scratch); op_heap = true
-		}
+		op, owned := "", false
+		if !silent { op, owned = rules.operand_text_buf(leaf, fk, members, op_buf[:], scratch) }
 		ok := record_failure(sink, first, oom, allocator, map_rules_kind(fk), at, steps, op, {}, silent, secret)
-		if op_heap && len(op) > 0 { delete(op, scratch) }
+		if owned { delete(op, scratch) }
 		if !ok { return false }
 	}
 	return false
-}
-
-@(private)
-fmt_bound :: proc "contextless" (buf: []u8, pfx: string, v: i64, noun: string, unsigned: bool) -> string #no_bounds_check {
-	pos := len(pfx); copy(buf, pfx)
-	pos += spell.put_u64(raw_data(buf[pos:]), u64(v)) if unsigned else spell.put_i64(raw_data(buf[pos:]), v)
-	if len(noun) > 0 { copy(buf[pos:], noun); pos += len(noun); if v != 1 { buf[pos] = 's'; pos += 1 } }
-	return string(buf[:pos])
 }
 
 @(private)

@@ -363,14 +363,11 @@ comments :: proc(doc: ^Document, allocator := context.allocator) -> (out: []Comm
 		if f.kind != .Comment && f.kind != .Comment_Inline && f.kind != .Comment_Foot {
 			continue
 		}
-		raw := tape.span_bytes(doc, f.lo, f.n)
-		lead := min(int(tape.fact_lead(f.spelling)), len(raw))
-		tail := min(int(tape.fact_tail(f.spelling)), len(raw) - lead)
-		body := string(raw[lead : len(raw) - tail])
-		if lead > 0 && len(body) > 0 && body[0] == ' ' {
+		body := string(tape.fact_body(doc, f))
+		if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
 			body = body[1:]
 		}
-		if tail > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
+		if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
 			body = body[:len(body) - 1]
 		}
 		out[i] = {node = f.node, kind = f.kind, text = body}

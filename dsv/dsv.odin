@@ -27,9 +27,9 @@ CAPS :: tape.Caps{.Rewalk, .Names_Ahead, .Json_Numbers}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
-	.Csv   = {name = "csv", id = FIRST_ID + tape.Format_Id(Spec.Csv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_csv, number = number_value, same_text = same_csv, key_hash = hash_csv, room = decode_room, close_end = close_csv},
-	.Tsv   = {name = "tsv", id = FIRST_ID + tape.Format_Id(Spec.Tsv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_tsv, number = number_value, same_text = same_tsv, key_hash = hash_tsv, room = decode_room, close_end = close_tsv},
-	.Plain = {name = "plain", id = FIRST_ID + tape.Format_Id(Spec.Plain), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_plain, number = number_value, same_text = same_plain, key_hash = hash_plain, room = decode_room, close_end = close_plain},
+	.Csv   = {name = "csv", id = FIRST_ID + tape.Format_Id(Spec.Csv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_csv, number = tape.number_strict, same_text = same_csv, key_hash = hash_csv, room = decode_room, close_end = close_csv},
+	.Tsv   = {name = "tsv", id = FIRST_ID + tape.Format_Id(Spec.Tsv), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_tsv, number = tape.number_strict, same_text = same_tsv, key_hash = hash_tsv, room = decode_room, close_end = close_tsv},
+	.Plain = {name = "plain", id = FIRST_ID + tape.Format_Id(Spec.Plain), facts = FACTS, caps = CAPS, options = .Dsv, dups = .Last, bounds = quotes, decode = decode_plain, number = tape.number_strict, same_text = same_plain, key_hash = hash_plain, room = decode_room, close_end = close_plain},
 }
 
 // A comment line is a fact of the record after it, or of the root as its foot when it follows the last record.

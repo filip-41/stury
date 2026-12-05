@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 // them. An element's prefix may be declared by an attribute that follows the name, so a tag is judged at its end.
 
 @(private)
-XML_URI :: "http://www.w3.org/XML/1998/namespace"
+XML_URI :: tape.XML_NAMESPACE
 @(private)
 XMLNS_URI :: "http://www.w3.org/2000/xmlns/"
 

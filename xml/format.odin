@@ -1,7 +1,6 @@
 package xml
 
 import "base:runtime"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -33,12 +32,6 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 @(private)
 bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 	return 0, 0
-}
-
-@(private)
-number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	return num
 }
 
 // The decode of text `t` of `src` into `buf`: `#text` for a text member's key, an attribute's value as an attribute

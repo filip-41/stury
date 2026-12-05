@@ -340,6 +340,13 @@ node_number :: proc {
 	node_number_in,
 }
 
+// Format `number` callback for formats whose number tokens follow RFC 8259 decimal grammar.
+@(require_results)
+number_strict :: proc "contextless" (src: []u8, t: Node) -> spell.Number {
+	num, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+	return num
+}
+
 // The bytes of a buffer that always hold the text `node_text` gives for scalar token `t` of `src`, a text of format
 // `f`, 0 for a scalar that reads as its bytes in the text.
 @(private = "file", require_results)
@@ -396,6 +403,15 @@ fact_number :: proc "contextless" (doc: ^Document, fact: Fact) -> (spell.Number,
 	}
 	v := i64(i32(fact.value_at)) if .Negative in fact.marks else i64(fact.value_at)
 	return {bits = u64(v), kind = .Int}, true
+}
+
+// Body bytes of fact `f` between its opening and closing delimiters (`fact_lead`/`fact_tail`).
+@(require_results)
+fact_body :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> []u8 #no_bounds_check {
+	raw := span_bytes(doc, f.lo, f.n)
+	lead := min(int(fact_lead(f.spelling)), len(raw))
+	tail := min(int(fact_tail(f.spelling)), len(raw) - lead)
+	return raw[lead : len(raw) - tail]
 }
 
 // The bytes of scalar token `t` as written in `src`, and whether they hold an escape, so that its text is a decode of
