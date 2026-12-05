@@ -1862,6 +1862,574 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+append_f64le :: proc(buf: ^[dynamic]u8, v: f64) {
+	b: [8]u8
+	intrinsics.unaligned_store((^u64le)(&b[0]), u64le(transmute(u64)v))
+	append(buf, ..b[:])
+}
+
+@(private = "file")
+encode_dbp_i32 :: proc(vals: []i32, alloc := context.allocator) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	tw_uvarint(&out, 128) // block_size
+	tw_uvarint(&out, 4)   // miniblocks_per_block (32 vals/mb)
+	tw_uvarint(&out, u64(len(vals)))
+	if len(vals) == 0 {
+		tw_zz64(&out, 0)
+		return out[:]
+	}
+	tw_zz64(&out, i64(vals[0]))
+	idx := 1
+	for idx < len(vals) {
+		end := min(idx + 128, len(vals))
+		cnt := end - idx
+		deltas: [128]i32
+		min_d := max(i32)
+		for k in 0 ..< cnt {
+			d := i32(u32(vals[idx + k]) - u32(vals[idx + k - 1]))
+			deltas[k] = d
+			if d < min_d { min_d = d }
+		}
+		tw_zz64(&out, i64(min_d))
+		bws: [4]u8
+		for m in 0 ..< 4 {
+			mlo := m * 32
+			if mlo >= cnt {
+				bws[m] = 0
+				continue
+			}
+			mhi := min(mlo + 32, cnt)
+			mx := u32(0)
+			for k in mlo ..< mhi {
+				adj := u32(deltas[k]) - u32(min_d)
+				if adj > mx { mx = adj }
+			}
+			bws[m] = u8(32 - intrinsics.count_leading_zeros(mx)) if mx != 0 else 0
+		}
+		append(&out, ..bws[:])
+		for m in 0 ..< 4 {
+			mlo := m * 32
+			if mlo >= cnt {
+				break
+			}
+			bw := uint(bws[m])
+			if bw == 0 { continue }
+			bit_buf := u64(0)
+			bits_in := uint(0)
+			for j in 0 ..< 32 {
+				adj := u32(deltas[mlo + j]) - u32(min_d) if mlo + j < cnt else u32(0)
+				bit_buf |= u64(adj) << bits_in
+				bits_in += bw
+				for bits_in >= 8 {
+					append(&out, u8(bit_buf & 0xFF))
+					bit_buf >>= 8
+					bits_in -= 8
+				}
+			}
+			if bits_in > 0 {
+				append(&out, u8(bit_buf & 0xFF))
+			}
+		}
+		idx = end
+	}
+	return out[:]
+}
+
+@(private = "file")
+encode_delta_byte_array_raw :: proc(prefix_lens, suffix_lens: []i32, suffixes: []u8, alloc := context.allocator) -> []u8 {
+	p := encode_dbp_i32(prefix_lens, alloc)
+	defer delete(p, alloc)
+	s := encode_dbp_i32(suffix_lens, alloc)
+	defer delete(s, alloc)
+	out := make([dynamic]u8, 0, len(p) + len(s) + len(suffixes), alloc)
+	append(&out, ..p)
+	append(&out, ..s)
+	append(&out, ..suffixes)
+	return out[:]
+}
+
+@(private = "file")
+encode_delta_byte_array :: proc(vals: [][]u8, alloc := context.allocator) -> []u8 {
+	plens := make([]i32, len(vals), alloc)
+	defer delete(plens, alloc)
+	slens := make([]i32, len(vals), alloc)
+	defer delete(slens, alloc)
+	sbytes := make([dynamic]u8, alloc)
+	defer delete(sbytes)
+	prev: []u8
+	for v, i in vals {
+		k := 0
+		lim := min(len(prev), len(v))
+		for k < lim && prev[k] == v[k] {
+			k += 1
+		}
+		plens[i] = i32(k)
+		slens[i] = i32(len(v) - k)
+		if len(v) > k {
+			append(&sbytes, ..v[k:])
+		}
+		prev = v
+	}
+	return encode_delta_byte_array_raw(plens, slens, sbytes[:], alloc)
+}
+
+@(private = "file")
+encode_byte_stream_split :: proc(plain: []u8, count, width: int, alloc := context.allocator) -> []u8 {
+	out := make([]u8, count * width, alloc)
+	for b in 0 ..< width {
+		for i in 0 ..< count {
+			out[b * count + i] = plain[i * width + b]
+		}
+	}
+	return out
+}
+
+@(test)
+parquet_delta_byte_array_v1_v2_flba_and_corrupt :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Round-trip across DataPage V1 & V2: empty strings, shared prefixes, full resets, UTF-8, nulls,
+	//    multiple pages in one column chunk, and FIXED_LEN_BYTE_ARRAY (raw + UUID).
+	schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 4, has_children = true},
+		{name = "s_v1", has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .Utf8, logical = {kind = .String}},
+		{name = "s_v2", has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .Utf8, logical = {kind = .String}},
+		{name = "flba", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 4, repetition = .Required, converted = .None},
+		{name = "uid",  has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 16, repetition = .Optional, converted = .None, logical = {kind = .Uuid}},
+	}
+
+	// 7 rows across 2 pages for s_v1 (page 0: 4 rows, page 1: 3 rows -> verifies prev resets per page!).
+	// Rows:
+	//   0: s_v1="",              s_v2="apple",       flba="abcd", uid=0123...0001
+	//   1: s_v1="apple",         s_v2="application", flba="abce", uid=0123...0002
+	//   2: s_v1="application",   s_v2=null,          flba="abxy", uid=null
+	//   3: s_v1=null,            s_v2="apply",       flba="zzzz", uid=0123...00ff
+	//   4: s_v1="český",         s_v2="",            flba="zz00", uid=ffffffff...0000
+	//   5: s_v1="český 🚀",      s_v2="český 🚀",    flba="zz01", uid=ffffffff...0001
+	//   6: s_v1="zebra",         s_v2="česko",       flba="0000", uid=null
+
+	// Column 0 (`s_v1`): two DataPage V1 pages.
+	s1_p0_vals := encode_delta_byte_array({
+		transmute([]u8)string(""),
+		transmute([]u8)string("apple"),
+		transmute([]u8)string("application"),
+	})
+	defer delete(s1_p0_vals)
+	s1_p0_def := make_rle_u32({1, 1, 1, 0}, 1); defer delete(s1_p0_def)
+	s1_p0_pay: [dynamic]u8; defer delete(s1_p0_pay)
+	append_u32le(&s1_p0_pay, u32(len(s1_p0_def))); append(&s1_p0_pay, ..s1_p0_def)
+	append(&s1_p0_pay, ..s1_p0_vals)
+	s1_page0 := make_page_v1(s1_p0_pay[:], .Zstd, 4, .Delta_Byte_Array); defer delete(s1_page0)
+
+	s1_p1_vals := encode_delta_byte_array({
+		transmute([]u8)string("český"),
+		transmute([]u8)string("český 🚀"),
+		transmute([]u8)string("zebra"),
+	})
+	defer delete(s1_p1_vals)
+	s1_p1_def := make_rle_u32({1, 1, 1}, 1); defer delete(s1_p1_def)
+	s1_p1_pay: [dynamic]u8; defer delete(s1_p1_pay)
+	append_u32le(&s1_p1_pay, u32(len(s1_p1_def))); append(&s1_p1_pay, ..s1_p1_def)
+	append(&s1_p1_pay, ..s1_p1_vals)
+	s1_page1 := make_page_v1(s1_p1_pay[:], .Zstd, 3, .Delta_Byte_Array); defer delete(s1_page1)
+
+	s1_pages: [dynamic]u8; defer delete(s1_pages)
+	append(&s1_pages, ..s1_page0)
+	append(&s1_pages, ..s1_page1)
+
+	// Column 1 (`s_v2`): DataPage V2 compressed with Snappy.
+	s2_def := make_rle_u32({1, 1, 0, 1, 1, 1, 1}, 1); defer delete(s2_def)
+	s2_vals := encode_delta_byte_array({
+		transmute([]u8)string("apple"),
+		transmute([]u8)string("application"),
+		transmute([]u8)string("apply"),
+		transmute([]u8)string(""),
+		transmute([]u8)string("český 🚀"),
+		transmute([]u8)string("česko"),
+	})
+	defer delete(s2_vals)
+	s2_page := make_page_v2(nil, s2_def, s2_vals, .Snappy, 7, 1, 7, .Delta_Byte_Array, true)
+	defer delete(s2_page)
+
+	// Column 2 (`flba`): DataPage V2 uncompressed FLBA(4).
+	flba_vals := encode_delta_byte_array({
+		transmute([]u8)string("abcd"),
+		transmute([]u8)string("abce"),
+		transmute([]u8)string("abxy"),
+		transmute([]u8)string("zzzz"),
+		transmute([]u8)string("zz00"),
+		transmute([]u8)string("zz01"),
+		transmute([]u8)string("0000"),
+	})
+	defer delete(flba_vals)
+	flba_page := make_page_v2(nil, nil, flba_vals, .Uncompressed, 7, 0, 7, .Delta_Byte_Array, false)
+	defer delete(flba_page)
+
+	// Column 3 (`uid`): DataPage V1 FLBA(16) with logical UUID + nulls.
+	u0 := [16]u8{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x00, 0x01}
+	u1 := [16]u8{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x00, 0x02}
+	u3 := [16]u8{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x00, 0xff}
+	u4 := [16]u8{0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	u5 := [16]u8{0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}
+	uid_vals := encode_delta_byte_array({u0[:], u1[:], u3[:], u4[:], u5[:]})
+	defer delete(uid_vals)
+	uid_def := make_rle_u32({1, 1, 0, 1, 1, 1, 0}, 1); defer delete(uid_def)
+	uid_pay: [dynamic]u8; defer delete(uid_pay)
+	append_u32le(&uid_pay, u32(len(uid_def))); append(&uid_pay, ..uid_def)
+	append(&uid_pay, ..uid_vals)
+	uid_page := make_page_v1(uid_pay[:], .Uncompressed, 7, .Delta_Byte_Array); defer delete(uid_page)
+
+	pq := assemble_parquet_file(schema, 7, {
+		{elem = schema[1], path = {"s_v1"}, codec = .Zstd, num_values = 7, pages = s1_pages[:]},
+		{elem = schema[2], path = {"s_v2"}, codec = .Snappy, num_values = 7, pages = s2_page},
+		{elem = schema[3], path = {"flba"}, codec = .Uncompressed, num_values = 7, pages = flba_page},
+		{elem = schema[4], path = {"uid"},  codec = .Uncompressed, num_values = 7, pages = uid_page},
+	})
+	defer delete(pq)
+
+	testing.expect_value(t, parquet.validate(pq), nil)
+	doc, berr := parquet.build(pq)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+
+	r := tape.Reader{doc = &doc}
+	want_s1 := [7]string{"", "apple", "application", "", "český", "český 🚀", "zebra"}
+	want_s1_null := [7]bool{false, false, false, true, false, false, false}
+	want_s2 := [7]string{"apple", "application", "", "apply", "", "český 🚀", "česko"}
+	want_s2_null := [7]bool{false, false, true, false, false, false, false}
+	want_flba := [7]string{"abcd", "abce", "abxy", "zzzz", "zz00", "zz01", "0000"}
+	want_uid := [7]string{
+		"01234567-89ab-cdef-fedc-ba9876540001",
+		"01234567-89ab-cdef-fedc-ba9876540002",
+		"",
+		"01234567-89ab-cdef-fedc-ba98765400ff",
+		"ffffffff-0000-0000-0000-000000000000",
+		"ffffffff-0000-0000-0000-000000000001",
+		"",
+	}
+	want_uid_null := [7]bool{false, false, true, false, false, false, true}
+
+	for row_i in 0 ..< 7 {
+		rn, rp := tape.element(r, tape.ROOT, row_i)
+		testing.expect_value(t, rp, tape.Presence.Found)
+
+		n1, _ := tape.member(r, rn, "s_v1")
+		if want_s1_null[row_i] {
+			testing.expect_value(t, doc.nodes[n1].kind, tape.Kind.Null)
+		} else {
+			t1, ok1 := tape.node_text(&doc, n1, nil)
+			testing.expect(t, ok1 && t1 == want_s1[row_i])
+		}
+
+		n2, _ := tape.member(r, rn, "s_v2")
+		if want_s2_null[row_i] {
+			testing.expect_value(t, doc.nodes[n2].kind, tape.Kind.Null)
+		} else {
+			t2, ok2 := tape.node_text(&doc, n2, nil)
+			testing.expect(t, ok2 && t2 == want_s2[row_i])
+		}
+
+		nf, _ := tape.member(r, rn, "flba")
+		testing.expect_value(t, doc.nodes[nf].kind, tape.Kind.Bytes)
+		tf, okf := tape.node_text(&doc, nf, nil)
+		testing.expect(t, okf && tf == want_flba[row_i])
+
+		nu, _ := tape.member(r, rn, "uid")
+		if want_uid_null[row_i] {
+			testing.expect_value(t, doc.nodes[nu].kind, tape.Kind.Null)
+		} else {
+			tu, oku := tape.node_text(&doc, nu, nil)
+			testing.expect(t, oku && tu == want_uid[row_i])
+		}
+	}
+
+	// 2. Corruption & validation guards for DELTA_BYTE_ARRAY.
+	s_only := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "s", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .Utf8, logical = {kind = .String}},
+	}
+	check_bad_dba :: proc(t: ^testing.T, schema: []parquet.Schema_Element, raw_vals: []u8, nvals: i32, want_code: string) {
+		pg := make_page_v1(raw_vals, .Uncompressed, nvals, .Delta_Byte_Array)
+		defer delete(pg)
+		pq := assemble_parquet_file(schema, i64(nvals), {
+			{elem = schema[1], path = {schema[1].name}, codec = .Uncompressed, num_values = i64(nvals), pages = pg},
+		})
+		defer delete(pq)
+		verr := parquet.validate(pq)
+		f, is_f := verr.(tape.Fault)
+		got_code := f.rules.details[f.detail].code if (is_f && f.rules != nil && int(f.detail) < len(f.rules.details)) else ""
+		testing.expectf(t, is_f && got_code == want_code, "expected fault %q, got %v (%q)", want_code, verr, got_code)
+		_, berr := parquet.build(pq)
+		bf, is_bf := berr.(tape.Fault)
+		bgot_code := bf.rules.details[bf.detail].code if (is_bf && bf.rules != nil && int(bf.detail) < len(bf.rules.details)) else ""
+		testing.expectf(t, is_bf && bgot_code == want_code, "expected build fault %q, got %v (%q)", want_code, berr, bgot_code)
+	}
+
+	// 2a. First value has prefix_len > 0 (must be 0).
+	bad_first := encode_delta_byte_array_raw({1}, {2}, transmute([]u8)string("hi"))
+	defer delete(bad_first)
+	check_bad_dba(t, s_only, bad_first, 1, "bad_data")
+
+	// 2b. Second value has prefix_len > len(prev).
+	bad_plen := encode_delta_byte_array_raw({0, 5}, {3, 1}, transmute([]u8)string("abcx"))
+	defer delete(bad_plen)
+	check_bad_dba(t, s_only, bad_plen, 2, "bad_data")
+
+	// 2c. Negative prefix_len.
+	bad_neg_p := encode_delta_byte_array_raw({0, -1}, {3, 1}, transmute([]u8)string("abcx"))
+	defer delete(bad_neg_p)
+	check_bad_dba(t, s_only, bad_neg_p, 2, "bad_data")
+
+	// 2d. Negative suffix_len.
+	bad_neg_s := encode_delta_byte_array_raw({0}, {-2}, nil)
+	defer delete(bad_neg_s)
+	check_bad_dba(t, s_only, bad_neg_s, 1, "bad_data")
+
+	// 2e. Truncated suffix bytes.
+	bad_trunc := encode_delta_byte_array_raw({0, 2}, {3, 10}, transmute([]u8)string("abcxy"))
+	defer delete(bad_trunc)
+	check_bad_dba(t, s_only, bad_trunc, 2, "bad_data")
+
+	// 2f. FLBA where prefix_len + suffix_len != type_length.
+	flba_only := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "f", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 4, repetition = .Required, converted = .None},
+	}
+	bad_flba_len := encode_delta_byte_array_raw({0, 2}, {4, 3}, transmute([]u8)string("abcdxyz"))
+	defer delete(bad_flba_len)
+	check_bad_dba(t, flba_only, bad_flba_len, 2, "bad_data")
+
+	// 2g. Unsupported physical type (INT32 with DELTA_BYTE_ARRAY, including all-null page).
+	i32_only := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+		{name = "n", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
+	}
+	ok_dba := encode_delta_byte_array({transmute([]u8)string("abcd")})
+	defer delete(ok_dba)
+	check_bad_dba(t, i32_only, ok_dba, 1, "unsupported_encoding")
+
+	{
+		i32_opt := []parquet.Schema_Element{
+			{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+			{name = "n", has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None},
+		}
+		all_null_def := make_rle_u32({0, 0}, 1); defer delete(all_null_def)
+		an_pay: [dynamic]u8; defer delete(an_pay)
+		append_u32le(&an_pay, u32(len(all_null_def))); append(&an_pay, ..all_null_def)
+		check_bad_dba(t, i32_opt, an_pay[:], 2, "unsupported_encoding")
+	}
+
+	// 2h. Tight budget.memory enforcement on prefix-amplified DELTA_BYTE_ARRAY.
+	amp_plens := make([]i32, 32); defer delete(amp_plens)
+	amp_slens := make([]i32, 32); defer delete(amp_slens)
+	amp_sbytes := make([dynamic]u8); defer delete(amp_sbytes)
+	amp_plens[0] = 0
+	amp_slens[0] = 256
+	for _ in 0 ..< 256 { append(&amp_sbytes, 'A') }
+	for k in 1 ..< 32 {
+		amp_plens[k] = 256
+		amp_slens[k] = 0
+	}
+	amp_raw := encode_delta_byte_array_raw(amp_plens, amp_slens, amp_sbytes[:])
+	defer delete(amp_raw)
+	amp_pg := make_page_v1(amp_raw, .Uncompressed, 32, .Delta_Byte_Array)
+	defer delete(amp_pg)
+	amp_pq := assemble_parquet_file(s_only, 32, {
+		{elem = s_only[1], path = {"s"}, codec = .Uncompressed, num_values = 32, pages = amp_pg},
+	})
+	defer delete(amp_pq)
+	// Amplifies 256 bytes into 32 * 256 = 8192 bytes; budget.memory = 2048 must return Exceeded(.Memory).
+	amp_err := parquet.validate(amp_pq, .Parquet, {budget = {memory = 2048}})
+	ex, is_ex := amp_err.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Memory, "expected Exceeded(.Memory), got %v", amp_err)
+}
+
+@(test)
+parquet_byte_stream_split_v1_v2_and_corrupt :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Round-trip FLOAT, DOUBLE, INT32 (with Date), INT64 (with nulls), FIXED_LEN_BYTE_ARRAY (raw + UUID)
+	//    across DataPage V1 and DataPage V2.
+	schema := []parquet.Schema_Element{
+		{name = "schema", repetition = .None, converted = .None, num_children = 6, has_children = true},
+		{name = "f32",  has_type = true, phys_type = .Float, repetition = .Required, converted = .None},
+		{name = "f64",  has_type = true, phys_type = .Double, repetition = .Optional, converted = .None},
+		{name = "i32",  has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
+		{name = "i64",  has_type = true, phys_type = .Int64, repetition = .Optional, converted = .None},
+		{name = "flba", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 5, repetition = .Required, converted = .None},
+		{name = "dt",   has_type = true, phys_type = .Int32, repetition = .Optional, converted = .Date, logical = {kind = .Date}},
+	}
+
+	// 4 rows:
+	// f32: [1.5, -2.25, 0.0, 42.125] (DataPage V1)
+	f32_plain: [dynamic]u8; defer delete(f32_plain)
+	append_f32le(&f32_plain, 1.5)
+	append_f32le(&f32_plain, -2.25)
+	append_f32le(&f32_plain, 0.0)
+	append_f32le(&f32_plain, 42.125)
+	f32_bss := encode_byte_stream_split(f32_plain[:], 4, 4); defer delete(f32_bss)
+	f32_page := make_page_v1(f32_bss, .Uncompressed, 4, .Byte_Stream_Split); defer delete(f32_page)
+
+	// f64: [3.25, null, -100.5, 0.125] (DataPage V2, Zstd)
+	f64_plain: [dynamic]u8; defer delete(f64_plain)
+	append_f64le(&f64_plain, 3.25)
+	append_f64le(&f64_plain, -100.5)
+	append_f64le(&f64_plain, 0.125)
+	f64_bss := encode_byte_stream_split(f64_plain[:], 3, 8); defer delete(f64_bss)
+	f64_def := make_rle_u32({1, 0, 1, 1}, 1); defer delete(f64_def)
+	f64_page := make_page_v2(nil, f64_def, f64_bss, .Zstd, 4, 1, 4, .Byte_Stream_Split, true); defer delete(f64_page)
+
+	// i32: [-100000, 0, 42, 2147483647] (DataPage V2, Snappy)
+	i32_plain: [dynamic]u8; defer delete(i32_plain)
+	append_i32le(&i32_plain, -100000)
+	append_i32le(&i32_plain, 0)
+	append_i32le(&i32_plain, 42)
+	append_i32le(&i32_plain, 2147483647)
+	i32_bss := encode_byte_stream_split(i32_plain[:], 4, 4); defer delete(i32_bss)
+	i32_page := make_page_v2(nil, nil, i32_bss, .Snappy, 4, 0, 4, .Byte_Stream_Split, true); defer delete(i32_page)
+
+	// i64: [null, -9000000000000, 1234567890123, null] (DataPage V1, Gzip)
+	i64_plain: [dynamic]u8; defer delete(i64_plain)
+	append_i64le(&i64_plain, -9000000000000)
+	append_i64le(&i64_plain, 1234567890123)
+	i64_bss := encode_byte_stream_split(i64_plain[:], 2, 8); defer delete(i64_bss)
+	i64_def := make_rle_u32({0, 1, 1, 0}, 1); defer delete(i64_def)
+	i64_pay: [dynamic]u8; defer delete(i64_pay)
+	append_u32le(&i64_pay, u32(len(i64_def))); append(&i64_pay, ..i64_def)
+	append(&i64_pay, ..i64_bss)
+	i64_page := make_page_v1(i64_pay[:], .Gzip, 4, .Byte_Stream_Split); defer delete(i64_page)
+
+	// flba(5): ["hello", "world", "12345", "\x00\x01\x02\x03\xff"] (DataPage V1)
+	flba_plain: [dynamic]u8; defer delete(flba_plain)
+	append(&flba_plain, ..transmute([]u8)string("hello"))
+	append(&flba_plain, ..transmute([]u8)string("world"))
+	append(&flba_plain, ..transmute([]u8)string("12345"))
+	append(&flba_plain, 0x00, 0x01, 0x02, 0x03, 0xff)
+	flba_bss := encode_byte_stream_split(flba_plain[:], 4, 5); defer delete(flba_bss)
+	flba_page := make_page_v1(flba_bss, .Uncompressed, 4, .Byte_Stream_Split); defer delete(flba_page)
+
+	// dt (DATE INT32): [0, null, 19723, 1] (DataPage V2, Uncompressed)
+	dt_plain: [dynamic]u8; defer delete(dt_plain)
+	append_i32le(&dt_plain, 0)
+	append_i32le(&dt_plain, 19723)
+	append_i32le(&dt_plain, 1)
+	dt_bss := encode_byte_stream_split(dt_plain[:], 3, 4); defer delete(dt_bss)
+	dt_def := make_rle_u32({1, 0, 1, 1}, 1); defer delete(dt_def)
+	dt_page := make_page_v2(nil, dt_def, dt_bss, .Uncompressed, 4, 1, 4, .Byte_Stream_Split, false); defer delete(dt_page)
+
+	pq := assemble_parquet_file(schema, 4, {
+		{elem = schema[1], path = {"f32"},  codec = .Uncompressed, num_values = 4, pages = f32_page},
+		{elem = schema[2], path = {"f64"},  codec = .Zstd,         num_values = 4, pages = f64_page},
+		{elem = schema[3], path = {"i32"},  codec = .Snappy,       num_values = 4, pages = i32_page},
+		{elem = schema[4], path = {"i64"},  codec = .Gzip,         num_values = 4, pages = i64_page},
+		{elem = schema[5], path = {"flba"}, codec = .Uncompressed, num_values = 4, pages = flba_page},
+		{elem = schema[6], path = {"dt"},   codec = .Uncompressed, num_values = 4, pages = dt_page},
+	})
+	defer delete(pq)
+
+	testing.expect_value(t, parquet.validate(pq), nil)
+	doc, berr := parquet.build(pq)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+
+	r := tape.Reader{doc = &doc}
+	want_f32 := [4]f64{1.5, -2.25, 0.0, 42.125}
+	want_f64 := [4]f64{3.25, 0.0, -100.5, 0.125}
+	want_f64_null := [4]bool{false, true, false, false}
+	want_i32 := [4]i64{-100000, 0, 42, 2147483647}
+	want_i64 := [4]i64{0, -9000000000000, 1234567890123, 0}
+	want_i64_null := [4]bool{true, false, false, true}
+	want_dt := [4]string{"1970-01-01", "", "2024-01-01", "1970-01-02"}
+	want_dt_null := [4]bool{false, true, false, false}
+
+	for row_i in 0 ..< 4 {
+		rn, rp := tape.element(r, tape.ROOT, row_i)
+		testing.expect_value(t, rp, tape.Presence.Found)
+
+		nf32, _ := tape.member(r, rn, "f32")
+		v32, ok32 := tape.node_number(&doc, nf32)
+		testing.expect(t, ok32 && v32.kind == .Float && transmute(f64)v32.bits == want_f32[row_i])
+
+		nf64, _ := tape.member(r, rn, "f64")
+		if want_f64_null[row_i] {
+			testing.expect_value(t, doc.nodes[nf64].kind, tape.Kind.Null)
+		} else {
+			v64, ok64 := tape.node_number(&doc, nf64)
+			testing.expect(t, ok64 && v64.kind == .Float && transmute(f64)v64.bits == want_f64[row_i])
+		}
+
+		ni32, _ := tape.member(r, rn, "i32")
+		vi32, oki32 := tape.node_number(&doc, ni32)
+		testing.expect(t, oki32 && vi32.kind == .Int && i64(vi32.bits) == want_i32[row_i])
+
+		ni64, _ := tape.member(r, rn, "i64")
+		if want_i64_null[row_i] {
+			testing.expect_value(t, doc.nodes[ni64].kind, tape.Kind.Null)
+		} else {
+			vi64, oki64 := tape.node_number(&doc, ni64)
+			testing.expect(t, oki64 && vi64.kind == .Int && i64(vi64.bits) == want_i64[row_i])
+		}
+
+		nfl, _ := tape.member(r, rn, "flba")
+		testing.expect_value(t, doc.nodes[nfl].kind, tape.Kind.Bytes)
+		tfl, okfl := tape.node_text(&doc, nfl, nil)
+		testing.expect(t, okfl && len(tfl) == 5 && tfl == string(flba_plain[row_i * 5:][:5]))
+
+		ndt, _ := tape.member(r, rn, "dt")
+		if want_dt_null[row_i] {
+			testing.expect_value(t, doc.nodes[ndt].kind, tape.Kind.Null)
+		} else {
+			tdt, okdt := tape.node_text(&doc, ndt, nil)
+			testing.expect(t, okdt && tdt == want_dt[row_i])
+		}
+	}
+
+	// 2. Corruption & invalid physical type guards for BYTE_STREAM_SPLIT.
+	check_bad_bss :: proc(t: ^testing.T, se: parquet.Schema_Element, raw_vals: []u8, nvals: i32, want_code: string) {
+		sch := []parquet.Schema_Element{
+			{name = "schema", repetition = .None, converted = .None, num_children = 1, has_children = true},
+			se,
+		}
+		pg := make_page_v1(raw_vals, .Uncompressed, nvals, .Byte_Stream_Split)
+		defer delete(pg)
+		pq := assemble_parquet_file(sch, i64(nvals), {
+			{elem = se, path = {se.name}, codec = .Uncompressed, num_values = i64(nvals), pages = pg},
+		})
+		defer delete(pq)
+		verr := parquet.validate(pq)
+		f, is_f := verr.(tape.Fault)
+		got_code := f.rules.details[f.detail].code if (is_f && f.rules != nil && int(f.detail) < len(f.rules.details)) else ""
+		testing.expectf(t, is_f && got_code == want_code, "expected fault %q, got %v (%q)", want_code, verr, got_code)
+		_, berr := parquet.build(pq)
+		bf, is_bf := berr.(tape.Fault)
+		bgot_code := bf.rules.details[bf.detail].code if (is_bf && bf.rules != nil && int(bf.detail) < len(bf.rules.details)) else ""
+		testing.expectf(t, is_bf && bgot_code == want_code, "expected build fault %q, got %v (%q)", want_code, berr, bgot_code)
+	}
+
+	// 2a. Truncated FLOAT stream (4 values need 16 bytes, only 15 provided).
+	check_bad_bss(t, {name = "f", has_type = true, phys_type = .Float, repetition = .Required, converted = .None}, f32_bss[:15], 4, "bad_data")
+	// 2b. Truncated DOUBLE stream (2 values need 16 bytes, only 12 provided).
+	check_bad_bss(t, {name = "d", has_type = true, phys_type = .Double, repetition = .Required, converted = .None}, f32_bss[:12], 2, "bad_data")
+	// 2c. Unsupported physical types: BOOLEAN, BYTE_ARRAY, INT96.
+	check_bad_bss(t, {name = "b", has_type = true, phys_type = .Boolean, repetition = .Required, converted = .None}, f32_bss[:4], 2, "unsupported_encoding")
+	check_bad_bss(t, {name = "s", has_type = true, phys_type = .Byte_Array, repetition = .Required, converted = .None}, f32_bss[:8], 2, "unsupported_encoding")
+	check_bad_bss(t, {name = "i96", has_type = true, phys_type = .Int96, repetition = .Required, converted = .None}, f32_bss[:12], 1, "unsupported_encoding")
+	// 2d. FLBA with invalid type_length == 0.
+	check_bad_bss(t, {name = "z", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 0, repetition = .Required, converted = .None}, f32_bss[:4], 1, "bad_data")
+	// 2e. Trailing/mismatched bytes on FLOAT stream (4 values need 16 bytes, 17 provided).
+	f32_extra := make([]u8, len(f32_bss) + 1); defer delete(f32_extra)
+	copy(f32_extra, f32_bss)
+	check_bad_bss(t, {name = "f", has_type = true, phys_type = .Float, repetition = .Required, converted = .None}, f32_extra, 4, "bad_data")
+	// 2f. All-null page with unsupported physical type (BOOLEAN).
+	{
+		all_null_def := make_rle_u32({0, 0}, 1); defer delete(all_null_def)
+		an_pay: [dynamic]u8; defer delete(an_pay)
+		append_u32le(&an_pay, u32(len(all_null_def))); append(&an_pay, ..all_null_def)
+		check_bad_bss(t, {name = "b", has_type = true, phys_type = .Boolean, repetition = .Optional, converted = .None}, an_pay[:], 2, "unsupported_encoding")
+	}
+}
+
+@(private = "file")
 append_int_p :: proc(buf: ^[dynamic]u8, v: int) {
 	digits: [20]u8
 	k := len(digits)

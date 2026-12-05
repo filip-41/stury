@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 
 // Pure-Odin Parquet page decompression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD),
 // compression (UNCOMPRESSED, GZIP, LZ4_RAW), RLE/Bit-Packed hybrid, deprecated BIT_PACKED,
-// and DELTA_BINARY_PACKED / DELTA_LENGTH_BYTE_ARRAY decoders.
+// DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, and BYTE_STREAM_SPLIT decoders.
 // Zero `core:os`, zero `context.temp_allocator`, freestanding WASM-clean.
 
 // Default per-page decompressed cap when `Budget.memory == 0` (256 MiB against malformed length bombs).
@@ -638,4 +638,69 @@ delta_binary_packed_decode :: proc "contextless" (
 		}
 	}
 	return pos, true
+}
+
+// ============================================================================
+// Parquet BYTE_STREAM_SPLIT Decoder (FLOAT / DOUBLE / INT32 / INT64 / FLBA)
+// ============================================================================
+
+// Untangles `width` contiguous byte streams of length `count` from `src` into `count`
+// contiguous `width`-byte little-endian values in `dst`.
+@(private, require_results)
+byte_stream_split_decode :: proc "contextless" (dst: []u8, src: []u8, count, width: int) -> bool #no_bounds_check {
+	if count < 0 || width <= 0 {
+		return false
+	}
+	if count == 0 {
+		return true
+	}
+	if u64(count) > u64(len(src)) / u64(width) || u64(count) > u64(len(dst)) / u64(width) {
+		return false
+	}
+	switch width {
+	case 4:
+		s0 := raw_data(src)
+		s1 := s0[count:]
+		s2 := s1[count:]
+		s3 := s2[count:]
+		d := raw_data(dst)
+		for i in 0 ..< count {
+			j := i * 4
+			d[j + 0] = s0[i]
+			d[j + 1] = s1[i]
+			d[j + 2] = s2[i]
+			d[j + 3] = s3[i]
+		}
+	case 8:
+		s0 := raw_data(src)
+		s1 := s0[count:]
+		s2 := s1[count:]
+		s3 := s2[count:]
+		s4 := s3[count:]
+		s5 := s4[count:]
+		s6 := s5[count:]
+		s7 := s6[count:]
+		d := raw_data(dst)
+		for i in 0 ..< count {
+			j := i * 8
+			d[j + 0] = s0[i]
+			d[j + 1] = s1[i]
+			d[j + 2] = s2[i]
+			d[j + 3] = s3[i]
+			d[j + 4] = s4[i]
+			d[j + 5] = s5[i]
+			d[j + 6] = s6[i]
+			d[j + 7] = s7[i]
+		}
+	case:
+		d := raw_data(dst)
+		s := raw_data(src)
+		for b in 0 ..< width {
+			sb := s[b * count:]
+			for i in 0 ..< count {
+				d[i * width + b] = sb[i]
+			}
+		}
+	}
+	return true
 }
