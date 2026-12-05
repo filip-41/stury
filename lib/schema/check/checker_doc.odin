@@ -49,7 +49,7 @@ sub_checker_end :: proc(h, sub: ^Checker, copy_first: bool, propagate_reread: bo
 @(private)
 subcheck_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool) -> bool #no_bounds_check {
 	tok := doc.nodes[node]
-	if tok.kind <= .Plain && h.budget.nodes == 0 {
+	if tok.kind <= .Plain && h.budget.nodes == 0 && doc.format == h.format {
 		rec := &h.plan.records[rec_idx]
 		if .Held in rec.flags && (quiet || h.quiet || h.sink == nil) {
 			rec, _ = redirect_held(h.plan, rec, tok.kind, false)
@@ -76,7 +76,11 @@ subcheck_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, r
 			}
 		}
 	}
+	return subcheck_node_slow(h, doc, node, rec_idx, extra_path, owner, quiet)
+}
 
+@(private = "file")
+subcheck_node_slow :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool) -> bool #no_bounds_check {
 	if depth_exceeded(h, h.sub_level >= MAX_SUB_LEVEL) { return false }
 
 	sub_quiet := quiet || h.quiet

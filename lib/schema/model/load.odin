@@ -167,8 +167,8 @@ emit_leaf_fails :: proc(leaf: ^rules.Leaf, fails: bit_set[rules.Error_Kind; u64]
 	for fk in fails {
 		op, op_heap := "", false
 		#partial switch fk {
-		case .Too_Short: op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_length), " character", true)
-		case .Too_Long:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_length), " character", true)
+		case .Too_Short: op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_length), " byte" if leaf.kinds - {.Null} == {.Bytes} else " character", true)
+		case .Too_Long:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_length), " byte" if leaf.kinds - {.Null} == {.Bytes} else " character", true)
 		case .Too_Few:   op = fmt_bound(op_buf[:], "at least ", i64(leaf.min_members if members else leaf.min_items), " member" if members else " element", true)
 		case .Too_Many:  op = fmt_bound(op_buf[:], "at most ", i64(leaf.max_members if members else leaf.max_items), " member" if members else " element", true)
 		case .Below_Minimum, .Above_Maximum:
@@ -632,6 +632,13 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 		if vk == .Bytes {
 			raw, owned, ok := rules.value_bytes(v, buf[:], l.scratch); defer if owned { delete(raw, l.scratch) }
 			if !ok { l.oom = true; return }
+			if rule_idx > 0 {
+				leaf := &l.plan.leaves[rule_idx - 1]
+				fails: bit_set[rules.Error_Kind; u64]
+				if u64(len(raw)) < leaf.min_length { fails += {.Too_Short} }
+				if u64(len(raw)) > leaf.max_length { fails += {.Too_Long} }
+				if fails != {} { _ = scalar_emit_fails(&env, leaf, fails, at); return }
+			}
 			if len(raw) > 0 { cp, cerr := make([]u8, len(raw), l.allocator); if cerr != nil { l.oom = true; return }; copy(cp, raw); (^[]u8)(dest)^ = cp }
 			return
 		}

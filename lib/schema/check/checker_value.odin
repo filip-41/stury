@@ -42,7 +42,14 @@ check_value :: proc(
 	h: Checker = ---
 	memo: hook.Expected_Memo = ---
 	ctx := context
-	_ = checker_start(&h, plan, nil, nil, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+	root_src: []u8
+	root_fmt: ^tape.Format
+	root_ext: ^tape.Doc_Ext
+	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil {
+		root_src, root_fmt, root_ext = ref.doc.src, ref.doc.format, ref.doc.ext
+	}
+	_ = checker_start(&h, plan, root_src, root_fmt, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+	h.xml_ext = root_ext
 	from := len(sink.entries) if sink != nil else 0
 	defer checker_cleanup(&h)
 
@@ -110,8 +117,7 @@ eval_value_record :: proc(h: ^Checker, start_rec: i32, v: rules.Value, depth: in
 	// Delegate borrowed tape `Node_Ref`s directly to the document checker (zero copying).
 	if ref, is_ref := v.(rules.Node_Ref); is_ref {
 		if ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) {
-			owner := &h.plan.records[start_rec]
-			return subcheck_node(h, ref.doc, ref.node, start_rec, nil, owner, quiet = h.quiet)
+			return subcheck_node(h, ref.doc, ref.node, start_rec, nil, &h.plan.records[start_rec], quiet = h.quiet)
 		}
 		return eval_value_record(h, start_rec, rules.Null{}, depth)
 	}
@@ -344,7 +350,7 @@ free_val_members :: proc(list: []Val_Member, scratch: runtime.Allocator) {
 }
 
 @(private = "file")
-resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Record, emit: bool) -> (list: []Val_Member, use_raw: bool, dup_failed: bool, ok: bool) {
+resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Record, emit: bool, report_dups := true) -> (list: []Val_Member, use_raw: bool, dup_failed: bool, ok: bool) {
 	if len(raw) <= 1 { return nil, true, false, true }
 
 	// Fast check for duplicate keys: length-guarded linear scan for small objects, map for larger objects.
@@ -381,6 +387,7 @@ resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Reco
 
 	policy := h.dups
 	if policy == .Refuse {
+		if !report_dups { return nil, true, true, true }
 		seen_r, merr := make(map[string]struct{}, len(raw), h.scratch)
 		if merr != nil {
 			h.fatal = .No_Memory
@@ -611,9 +618,10 @@ eval_value_held :: proc(h: ^Checker, owner: ^Record, v: rules.Value, depth: int)
 	u := &h.plan.uses[owner.meta]
 	all_ok := true
 	emit := h.sink != nil && !h.quiet
+	dups_reported := false
 	for &ap in u.applies {
 		if h.fatal != .None { return false }
-		if !eval_value_apply(h, v, owner, &ap, emit, depth) {
+		if !eval_value_apply(h, v, owner, &ap, emit, depth, &dups_reported) {
 			all_ok = false
 			if !emit { return false }
 		}
@@ -630,10 +638,18 @@ val_object_has_key :: proc "contextless" (members: []rules.Member_Value, want: s
 }
 
 @(private = "file")
-eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply, emit: bool, depth: int) -> bool {
+eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply, emit: bool, depth: int, dups_reported: ^bool) -> bool {
 	vk := rules.value_kind(v)
 	switch ap.kind {
-	case .Own, .Ref:
+	case .Own:
+		if vk == .Object {
+			own_rec := &h.plan.records[ap.record]
+			if own_rec.rule_set == 0 || .Object in h.plan.leaves[own_rec.rule_set - 1].kinds {
+				dups_reported^ = true
+			}
+		}
+		return subcheck_value(h, v, ap.record, nil, owner, quiet = h.quiet, depth = depth + 1)
+	case .Ref:
 		return subcheck_value(h, v, ap.record, nil, owner, quiet = h.quiet, depth = depth + 1)
 	case .All:
 		ok := true
@@ -700,11 +716,13 @@ eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply
 	case .Patterns:
 		if vk != .Object { return true }
 		raw := v.([]rules.Member_Value)
-		resolved, use_raw, _, rok := resolve_val_members(h, raw, owner, false)
+		resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw, owner, emit, report_dups = !dups_reported^)
+		dups_reported^ = true
 		if !rok { return false }
 		defer if !use_raw { free_val_members(resolved, h.scratch) }
+		if dup_failed && !emit { return false }
 		count := len(raw) if use_raw else len(resolved)
-		ok := true
+		ok := !dup_failed
 		for i in 0 ..< count {
 			if !charge_step_one(h) { return false }
 			key_str := raw[i].key if use_raw else resolved[i].key
@@ -733,10 +751,17 @@ eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply
 	case .Names:
 		if vk != .Object { return true }
 		raw := v.([]rules.Member_Value)
-		ok := true
-		for m in raw {
+		resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw, owner, emit, report_dups = !dups_reported^)
+		dups_reported^ = true
+		if !rok { return false }
+		defer if !use_raw { free_val_members(resolved, h.scratch) }
+		if dup_failed && !emit { return false }
+		count := len(raw) if use_raw else len(resolved)
+		ok := !dup_failed
+		for i in 0 ..< count {
 			if !charge_step_one(h) { return false }
-			if !subcheck_value(h, rules.Value(m.key), ap.record, nil, owner, quiet = h.quiet, depth = depth + 1) {
+			key_str := raw[i].key if use_raw else resolved[i].key
+			if !subcheck_value(h, rules.Value(key_str), ap.record, nil, owner, quiet = h.quiet, depth = depth + 1) {
 				ok = false
 				if !emit || h.fatal != .None { return false }
 			}
@@ -783,7 +808,7 @@ eval_value_apply :: proc(h: ^Checker, v: rules.Value, owner: ^Record, ap: ^Apply
 		return false
 	case .Unevaluated_Properties:
 		if vk != .Object { return true }
-		return eval_value_unevaluated_properties(h, v, v.([]rules.Member_Value), owner, ap, emit, depth)
+		return eval_value_unevaluated_properties(h, v, v.([]rules.Member_Value), owner, ap, emit, depth, dups_reported)
 	case .Unevaluated_Items:
 		if vk != .Array { return true }
 		return eval_value_unevaluated_items(h, v, v.([]rules.Value), owner, ap, emit, depth)
@@ -1072,7 +1097,7 @@ gather_value_inner_parts :: proc(h: ^Checker, v: rules.Value, root_inner: []Inne
 }
 
 @(private = "file")
-eval_value_unevaluated_properties :: proc(h: ^Checker, v: rules.Value, raw: []rules.Member_Value, owner: ^Record, ap: ^Apply, emit: bool, depth: int) -> bool {
+eval_value_unevaluated_properties :: proc(h: ^Checker, v: rules.Value, raw: []rules.Member_Value, owner: ^Record, ap: ^Apply, emit: bool, depth: int, dups_reported: ^bool) -> bool {
 	s := ap.evals
 	if s.all_members { return true }
 	c := Val_Eval_Collector{statics = make([dynamic]^Static_Eval, h.scratch)}
@@ -1082,11 +1107,13 @@ eval_value_unevaluated_properties :: proc(h: ^Checker, v: rules.Value, raw: []ru
 		if h.fatal != .None { return false }
 		if c.all_eval { return true }
 	}
-	resolved, use_raw, _, rok := resolve_val_members(h, raw, owner, false)
+	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw, owner, emit, report_dups = !dups_reported^)
+	dups_reported^ = true
 	if !rok { return false }
 	defer if !use_raw { free_val_members(resolved, h.scratch) }
+	if dup_failed && !emit { return false }
 	count := len(raw) if use_raw else len(resolved)
-	ok := true
+	ok := !dup_failed
 	for i in 0 ..< count {
 		if !charge_step_one(h) { return false }
 		key_str := raw[i].key if use_raw else resolved[i].key

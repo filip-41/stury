@@ -100,6 +100,12 @@ strip_compression_suffix :: proc "contextless" (path: string) -> (stripped: stri
 format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, framing: Framing, ok: bool) {
 	clean, _ := strip_compression_suffix(path)
 	base_start, dot := path_ext_bounds(clean)
+	base := clean[base_start:]
+	if ascii_eq_fold(base, "uv.lock") || ascii_eq_fold(base, "Cargo.lock") {
+		if e, found := entry_of_id(.Toml_1_1); found {
+			return e, e.default_framing, true
+		}
+	}
 	if dot <= base_start || dot + 1 >= len(clean) {
 		return {}, .Single, false
 	}

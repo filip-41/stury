@@ -827,17 +827,15 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr, out: ^[dynamic]Member) {
 	for i in 0 ..< int(v.field_count) {
 		name, tag, type, offset := v.names[i], v.tags[i], v.types[i], base + v.offsets[i]
-		if struct_field_is_using(v, i) {
-			if inner, ok := runtime.type_info_base(type).variant.(^runtime.Type_Info_Struct); ok && is_plain_struct(inner) && type.id != time.Time {
-				if is_skip_tag(b.tag, tag) {
-					continue
-				}
-				gather_members(b, inner, offset, out)
-				if b.err != nil {
-					return
-				}
+		if inner, ok := using_embedded_struct(v, i); ok {
+			if is_skip_tag(b.tag, tag) {
 				continue
 			}
+			gather_members(b, inner, offset, out)
+			if b.err != nil {
+				return
+			}
+			continue
 		}
 		if name == "_" {
 			continue
@@ -909,7 +907,14 @@ tag_parse :: proc "contextless" (tag, tag_key: string) -> (info: Tag_Info, ok: b
 		for k < len(flags) && flags[k] != ',' {
 			k += 1
 		}
-		switch flags[:k] {
+		lo, hi := 0, k
+		for lo < hi && (flags[lo] == ' ' || flags[lo] == '\t' || flags[lo] == '\r' || flags[lo] == '\n') {
+			lo += 1
+		}
+		for hi > lo && (flags[hi - 1] == ' ' || flags[hi - 1] == '\t' || flags[hi - 1] == '\r' || flags[hi - 1] == '\n') {
+			hi -= 1
+		}
+		switch flags[lo:hi] {
 		case "":
 		case "omitempty":
 			info.omit_empty = true

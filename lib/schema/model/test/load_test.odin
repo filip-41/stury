@@ -1609,3 +1609,58 @@ enumerated_array_and_endian_floats_parity :: proc(t: ^testing.T) {
 		testing.expectf(t, is_mfme && mfme.kind == .Unsupported, "foreign endian float: %v", mferr)
 	}
 }
+
+@(test)
+bytes_length_error_uses_byte_noun :: proc(t: ^testing.T) {
+	util.deadline(t)
+	// End-to-end: `[]u8` length failures emit `"byte"`/`"bytes"`, while `string` emits `"character"`/`"characters"`.
+	Both :: struct {
+		raw:  []u8   `model:"len>=4,len<=6,optional"`,
+		name: string `model:"len>=4,len<=6,optional"`,
+	}
+	m, cerr := model.compile(nil, Both)
+	defer model.destroy(&m)
+	testing.expect_value(t, cerr, nil)
+
+	out: Both
+	defer model.free_value(&out, type_info_of(Both), context.allocator)
+
+	// 1. `string` via `model.load` / `model.load_document` -> `"characters"`.
+	err_str_short := both_load(t, &m, `{"name":"ab"}`, &out)
+	defer model.error_destroy(err_str_short)
+	me_ss, ok_ss := err_str_short.(model.Model_Error)
+	testing.expectf(t, ok_ss && me_ss.kind == .Too_Short && me_ss.operand == "at least 4 characters", "str short: %v", err_str_short)
+
+	err_str_long := both_load(t, &m, `{"name":"abcdefgh"}`, &out)
+	defer model.error_destroy(err_str_long)
+	me_sl, ok_sl := err_str_long.(model.Model_Error)
+	testing.expectf(t, ok_sl && me_sl.kind == .Too_Long && me_sl.operand == "at most 6 characters", "str long: %v", err_str_long)
+
+	// 2. `[]u8` via JSON base64 (`both_load`) -> `"bytes"`.
+	err_b64_short := both_load(t, &m, `{"raw":"AQ"}`, &out)
+	defer model.error_destroy(err_b64_short)
+	me_bs, ok_bs := err_b64_short.(model.Model_Error)
+	testing.expectf(t, ok_bs && me_bs.kind == .Too_Short && me_bs.operand == "at least 4 bytes", "b64 short: %v", err_b64_short)
+
+	err_b64_long := both_load(t, &m, `{"raw":"AQIDBAUG"}`, &out)
+	defer model.error_destroy(err_b64_long)
+	me_bl, ok_bl := err_b64_long.(model.Model_Error)
+	testing.expectf(t, ok_bl && me_bl.kind == .Too_Long && me_bl.operand == "at most 6 bytes", "b64 long: %v", err_b64_long)
+
+	// 3. `[]u8` via native `.Bytes` document node (`model.load_document`) -> `"bytes"`.
+	doc_short := built(t, `{"raw":"ab"}`)
+	defer tape.destroy(&doc_short)
+	mock.mark_bytes(&doc_short, 2)
+	err_bin_short := model.load_document(&m, &doc_short, &out)
+	defer model.error_destroy(err_bin_short)
+	me_bins, ok_bins := err_bin_short.(model.Model_Error)
+	testing.expectf(t, ok_bins && me_bins.kind == .Too_Short && me_bins.operand == "at least 4 bytes", "bin short: %v", err_bin_short)
+
+	doc_long := built(t, `{"raw":"abcdefg"}`)
+	defer tape.destroy(&doc_long)
+	mock.mark_bytes(&doc_long, 2)
+	err_bin_long := model.load_document(&m, &doc_long, &out)
+	defer model.error_destroy(err_bin_long)
+	me_binl, ok_binl := err_bin_long.(model.Model_Error)
+	testing.expectf(t, ok_binl && me_binl.kind == .Too_Long && me_binl.operand == "at most 6 bytes", "bin long: %v", err_bin_long)
+}
