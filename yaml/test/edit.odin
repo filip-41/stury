@@ -751,3 +751,122 @@ yaml_edit_regressions_splice_order_multiline_comment_flow_null_tags_aliases :: p
 		testing.expect_value(t, string(res.bytes), "{a: !!str EDITED}\n")
 	}
 }
+
+@(test)
+yaml_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. Quotes, multiline and single-line block scalars, and hex/octal integers keep spelling style on replace.
+	{
+		src := transmute([]u8)string(
+			"sq: 'hello'\n" +
+			"dq: \"world\"\n" +
+			"lit: |-\n  one\n  two\n" +
+			"lit1: |-\n  solo\n" +
+			"fld1: >-\n  fold\n" +
+			"hex: 0x10\n" +
+			"oct: 0o10\n",
+		)
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("sq")}, edit.val_string("hello!"))
+		_, _ = edit.set_path(&ov, {tape.Name("dq")}, edit.val_string("world!"))
+		_, _ = edit.set_path(&ov, {tape.Name("lit")}, edit.val_string("one\ntwo!"))
+		_, _ = edit.set_path(&ov, {tape.Name("lit1")}, edit.val_string("solo!"))
+		_, _ = edit.set_path(&ov, {tape.Name("fld1")}, edit.val_string("fold!"))
+		_, _ = edit.set_path(&ov, {tape.Name("hex")}, edit.val_int(17))
+		_, _ = edit.set_path(&ov, {tape.Name("oct")}, edit.val_int(9))
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "yaml style update failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		want :=
+			"sq: 'hello!'\n" +
+			"dq: \"world!\"\n" +
+			"lit: |-\n  one\n  two!\n" +
+			"lit1: |-\n  solo!\n" +
+			"fld1: >-\n  fold!\n" +
+			"hex: 0x11\n" +
+			"oct: 0o11\n"
+		testing.expect_value(t, string(res.bytes), want)
+	}
+
+	// 2. Incompatible replacements fall back cleanly (control chars, negative/float on radix, type change).
+	{
+		src := transmute([]u8)string("sq: 'hi'\nlit: |-\n  line\nhex: 0x10\noct: 0o10\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("sq")}, edit.val_int(42))
+		_, _ = edit.set_path(&ov, {tape.Name("lit")}, edit.val_string("bad\x01ctrl"))
+		_, _ = edit.set_path(&ov, {tape.Name("hex")}, edit.val_int(-5))
+		_, _ = edit.set_path(&ov, {tape.Name("oct")}, edit.val_float(1.5))
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "yaml style fallback failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "sq: 42\nlit: \"bad\\x01ctrl\"\nhex: -5\noct: 1.5\n")
+	}
+
+	// 3. Explicit `.Style` deletion (`del_fact`) clears inherited style; explicit override wins.
+	{
+		src := transmute([]u8)string("a: 'hello'\nb: 'world'\nh: 0x10\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		ha, _ := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("hello!"))
+		testing.expect_value(t, edit.del_fact(&ov, ha, .Style), nil)
+		hb, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_string("world!"))
+		testing.expect_value(t, edit.set_style(&ov, hb, .Double), nil)
+		hh, _ := edit.set_path(&ov, {tape.Name("h")}, edit.val_int(17))
+		testing.expect_value(t, edit.del_fact(&ov, hh, .Style), nil)
+
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, alloc)
+		testing.expectf(t, cerr == nil, "yaml explicit style clear/override failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a: hello!\nb: \"world!\"\nh: 17\n")
+	}
+
+	// 4. Whole-array replacement on a `.Flow` YAML array preserves `.Flow` through `materialize_subtree` and `yaml.write`.
+	{
+		src := transmute([]u8)string("arr: [1, 2]\n")
+		doc, berr := yaml.build(src, .Yaml_1_2, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc, alloc), nil)
+		defer yaml.edit_destroy(&ov)
+		e0, _ := edit.new_node(&ov, edit.val_int(3))
+		e1, _ := edit.new_node(&ov, edit.val_int(4))
+		elems := [2]edit.Handle{e0, e1}
+		_, serr := edit.set_path(&ov, {tape.Name("arr")}, edit.val_array(elems[:]))
+		testing.expect_value(t, serr, nil)
+
+		mat, merr := edit.materialize_subtree(&ov, ov.root, tape.ROOT, {flags = {.Dedup_Keys}}, alloc)
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy_document(&mat)
+		an, ap := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "arr")
+		testing.expect_value(t, ap, tape.Presence.Found)
+		testing.expect_value(t, tape.style(&mat, an), tape.Style.Flow)
+
+		out, _, werr := yaml.write(&mat, .Yaml_1_2, {indent = 2}, alloc)
+		testing.expect_value(t, werr, nil)
+		defer delete(out, alloc)
+		testing.expect_value(t, string(out), "arr: [3, 4]\n")
+	}
+}

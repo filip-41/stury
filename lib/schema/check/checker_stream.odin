@@ -115,7 +115,7 @@ check_stream :: proc(
 			if chk.dups != .First && build_last != nil {
 				sink_restore(sink, from)
 				b_opts := t_opts
-				b_opts.dups = opts.dups if opts.dups != .Default else (format.dups if format != nil else .Last)
+				b_opts.dups = chk.dups
 				rem_opts := opts
 				if t_opts.budget.steps > 0 {
 					if chk.steps_used >= t_opts.budget.steps {

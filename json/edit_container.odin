@@ -129,7 +129,7 @@ spell_json_insert :: proc(cx: ^Json_Compose_Cx, key: string, val_h: Handle, is_o
 	ins_n, has_n := edit.get_node(cx.ov, val_h)
 	style := tape.Style.None
 	if has_n {
-		style = style_override_of(ins_n)
+		style, _ = edit.explicit_style(ins_n)
 		for f in ins_n.facts {
 			if f.deleted {
 				continue

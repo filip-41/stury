@@ -982,3 +982,92 @@ value_to_document_preserves_non_finite_dates_and_facts :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(xs, `hello`), "xml text lost: %q", xs)
 	}
 }
+
+@(test)
+ops_jq_update_preserves_spelling_style_on_document_value :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	run_doc_jq :: proc(t: ^testing.T, h: ^query.Heap, doc: tape.Document, expr: string, out_spec: engine.Spec, wopts := write.Options{}, loc := #caller_location) -> string {
+		prog, perrs := jq.compile(expr)
+		testing.expect_value(t, len(perrs), 0, loc = loc)
+		defer jq.destroy_program(prog)
+
+		inp, ist := query.document_value(h, doc, owned = false)
+		testing.expect_value(t, ist, query.Status.Ok, loc = loc)
+
+		cap_out: Cap_Out
+		run: jq.Run
+		jq.run_init(&run, prog, h, nil)
+		defer jq.run_destroy(&run)
+		end := jq.run_value(&run, inp, cap_first_out, &cap_out)
+		testing.expect_value(t, end, jq.Run_End.Stopped, loc = loc)
+		testing.expect(t, cap_out.has, loc = loc)
+		defer query.release(h, cap_out.val)
+
+		vdoc, vderr := engine.value_to_document(h, cap_out.val, preserve_bytes = false, double_fmt = jq.jq_double)
+		testing.expect_value(t, vderr, write.Error(nil), loc = loc)
+		defer tape.destroy(&vdoc)
+		out, _, werr := engine.write(&vdoc, out_spec, wopts)
+		testing.expect_value(t, werr, write.Error(nil), loc = loc)
+		return string(out)
+	}
+
+	// YAML `.Node` updated via jq preserves single/double/block/hex/octal/flow styles.
+	{
+		ydoc, yerr := engine.build(transmute([]u8)string("sq: 'hello'\ndq: \"world\"\nlit: |-\n  solo\nh: 0x10\narr: [1, 2]\n"), yaml.Spec.Yaml_1_2)
+		testing.expect_value(t, yerr, tape.Error(nil))
+		defer tape.destroy(&ydoc)
+
+		got := run_doc_jq(t, &h, ydoc, `.sq |= . + "!" | .dq |= . + "!" | .lit |= . + "!" | .h |= . + 1 | .arr[0] |= . + 1`, yaml.Spec.Yaml_1_2, {indent = 2})
+		defer delete(got)
+		testing.expect_value(t, got, "sq: 'hello!'\ndq: \"world!\"\nlit: |-\n  solo!\nh: 0x11\narr: [2, 2]\n")
+	}
+
+	// TOML `.Node` updated via jq preserves literal/multiline/radix styles.
+	{
+		tdoc, terr := engine.build(transmute([]u8)string("lit = 'hello'\nh = 0x10\no = 0o10\nb = 0b10\n"), toml.Spec.Toml_1_0)
+		testing.expect_value(t, terr, tape.Error(nil))
+		defer tape.destroy(&tdoc)
+
+		got := run_doc_jq(t, &h, tdoc, `.lit |= . + "!" | .h |= . + 1 | .o |= . + 1 | .b |= . + 1`, toml.Spec.Toml_1_0)
+		defer delete(got)
+		testing.expect_value(t, got, "lit = 'hello!'\nh = 0x11\no = 0o11\nb = 0b11\n")
+	}
+
+	// Nested styled `.Node` (`{sub: .} | .sub.a.sq |= . + "!"`), `del(.drop) | .sq |= . + "!"`, `del(.arr[0])`,
+	// whole `.Flow` array replacement (`.arr = [3, 4]`), and materialized document (`.Style in doc.present`, no `.Styles` flag).
+	{
+		ydoc, yerr := engine.build(transmute([]u8)string("drop: 1\nsq: 'hello'\na:\n  sq: 'nested'\narr: [1, 2]\n"), yaml.Spec.Yaml_1_2)
+		testing.expect_value(t, yerr, tape.Error(nil))
+		defer tape.destroy(&ydoc)
+
+		got_nest := run_doc_jq(t, &h, ydoc, `{sub: .} | .sub.a.sq |= . + "!"`, yaml.Spec.Yaml_1_2, {indent = 2})
+		defer delete(got_nest)
+		testing.expect(t, strings.contains(got_nest, "sq: 'nested!'\n"), got_nest)
+
+		got_del := run_doc_jq(t, &h, ydoc, `del(.drop) | .sq |= . + "!" | del(.arr[0])`, yaml.Spec.Yaml_1_2, {indent = 2})
+		defer delete(got_del)
+		testing.expect_value(t, got_del, "sq: 'hello!'\na:\n  sq: 'nested'\narr: [2]\n")
+
+		got_flow := run_doc_jq(t, &h, ydoc, `.arr = [3, 4]`, yaml.Spec.Yaml_1_2, {indent = 2})
+		defer delete(got_flow)
+		testing.expect(t, strings.contains(got_flow, "arr: [3, 4]\n"), got_flow)
+
+		// Materialized document has `.Style in doc.present` without `.Styles in doc.flags`.
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &ydoc), nil)
+		defer edit.destroy(&ov)
+		mat, merr := edit.materialize_subtree(&ov, ov.root, tape.ROOT, {flags = {.Dedup_Keys}})
+		testing.expect_value(t, merr, nil)
+		defer tape.destroy(&mat)
+		testing.expect(t, .Styles not_in mat.flags && .Style in mat.present)
+
+		got_mat := run_doc_jq(t, &h, mat, `.sq |= . + "!"`, yaml.Spec.Yaml_1_2, {indent = 2})
+		defer delete(got_mat)
+		testing.expect(t, strings.contains(got_mat, "sq: 'hello!'\n"), got_mat)
+	}
+}

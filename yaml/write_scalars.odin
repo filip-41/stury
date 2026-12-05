@@ -226,7 +226,7 @@ shape_of :: proc "contextless" (s: string, place: Place) -> (shape: Shape, valid
 	case .Double:
 		return .Double, true
 	case .Literal:
-		if f.line_ends && block_fits(s, f, place) { return .Literal, true }
+		if block_fits(s, f, place) { return .Literal, true }
 	case .Folded:
 		if block_fits(s, f, place) { return .Folded, true }
 	}
@@ -509,6 +509,16 @@ put_leaf :: proc(l: ^Layout, node: tape.Node_Index, k: tape.Kind, flow, key: boo
 }
 
 @(private)
+yaml_radix_spec :: proc "contextless" (dialect: tape.Yaml_Dialect, st: tape.Style) -> (prefix: string, base: int, ok: bool) {
+	if dialect != .Core { return "", 0, false }
+	#partial switch st {
+	case .Hex:   return "0x", 16, true
+	case .Octal: return "0o", 8, true
+	}
+	return "", 0, false
+}
+
+@(private)
 put_number :: proc(l: ^Layout, at: tape.Node_Index, flow: bool, ind: int, tagged: bool) -> bool {
 	doc := l.w.doc
 	n := l.w.nodes[at]
@@ -536,10 +546,9 @@ put_number :: proc(l: ^Layout, at: tape.Node_Index, flow: bool, ind: int, tagged
 			return true
 		}
 	}
-	st := tape.style(doc, at) if l.styled else .None
-	if l.dialect == .Core && (st == .Hex || st == .Octal) && (nv.kind == .Uint || nv.kind == .Int && i64(nv.bits) >= 0) {
-		put_str(l.out, "0x" if st == .Hex else "0o")
-		put_str(l.out, strconv.write_bits(buf[:], nv.bits, 16 if st == .Hex else 8, false, 64, "0123456789abcdef", {}))
+	if prefix, base, rok := yaml_radix_spec(l.dialect, tape.style(doc, at) if l.styled else .None); rok && (nv.kind == .Uint || nv.kind == .Int && i64(nv.bits) >= 0) {
+		put_str(l.out, prefix)
+		put_str(l.out, strconv.write_bits(buf[:], nv.bits, base, false, 64, "0123456789abcdef", {}))
 		return true
 	}
 	s, ok := write.number_text(&l.w, at, &buf)

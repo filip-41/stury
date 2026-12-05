@@ -1,6 +1,8 @@
 package query
 
+import "base:intrinsics"
 import "core:math"
+import "stury:lib/core/tape"
 
 // Reads and changes at paths: steps are member keys, array indexes, or slices `{"start", "end"}`.
 
@@ -275,6 +277,13 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 			release(h, x)
 			return NULL, cs
 		}
+	} else if intrinsics.expect(cur_root.kind == .Node && doc_has_styles((^Doc_Block)(cur_root.p)), false) {
+		cs: Status
+		cur_root, cs = promote_styled_node(h, cur_root)
+		if cs != .Ok {
+			release(h, x)
+			return NULL, cs
+		}
 	}
 	if len(keys) == 1 {
 		return set(h, cur_root, keys[0], x)
@@ -294,6 +303,11 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 		if cur.kind == .Overlay {
 			chain_so_far := chain_dyn[:] if len(chain_dyn) > 0 else chain_buf[:chain_n]
 			cur, s = ensure_unique_overlay(h, cur, overlay_chain_refs(chain_so_far, cur.p))
+			if s != .Ok {
+				break
+			}
+		} else if intrinsics.expect(cur.kind == .Node && doc_has_styles((^Doc_Block)(cur.p)), false) {
+			cur, s = promote_styled_node(h, cur)
 			if s != .Ok {
 				break
 			}
@@ -376,9 +390,39 @@ set_one_key_owned :: proc(h: ^Heap, t, key, x: Value) -> (res: Value, status: St
 }
 
 @(require_results)
-del_one :: proc(h: ^Heap, t, key: Value) -> (Value, Status) {
+del_one :: proc(h: ^Heap, t, key: Value) -> (res: Value, status: Status) {
+	cur := t
+	if intrinsics.expect(cur.kind == .Node && doc_has_styles((^Doc_Block)(cur.p)), false) {
+		cur = promote_styled_node(h, cur) or_return
+	}
 	ks := [1]Value{key}
-	return del_keys(h, t, ks[:], 0)
+	return del_keys(h, cur, ks[:], 0)
+}
+
+@(private = "file")
+doc_has_styles :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
+	return d != nil && (.Styles in d.doc.flags || .Style in d.doc.present)
+}
+
+@(private = "file", cold, require_results)
+promote_styled_node :: #force_no_inline proc(h: ^Heap, v: Value) -> (Value, Status) {
+	if d := (^Doc_Block)(v.p); doc_has_styles(d) && d.doc.partial == nil && uint(v.n) < uint(len(d.doc.nodes)) && d.doc.nodes[v.n].kind >= .Array {
+		return overlay_from_doc_origin(h, d, tape.Node_Index(v.n), v)
+	}
+	return v, .Ok
+}
+
+@(private = "file", cold, require_results)
+set_styled_node :: #force_no_inline proc(h: ^Heap, t: Value, key: string, idx: int, is_member: bool, x: Value, overlay_depth: int) -> (Value, Status) {
+	ov, cs := promote_styled_node(h, t)
+	if cs != .Ok {
+		release(h, x)
+		return NULL, cs
+	}
+	if ov.kind != .Overlay {
+		return ov, .Ok
+	}
+	return set_overlay_unique(h, ov, key, idx, is_member, x, overlay_depth)
 }
 
 @(private = "file", require_results)
@@ -397,14 +441,19 @@ set :: proc(h: ^Heap, t, key, x: Value, overlay_depth := 0) -> (res: Value, stat
 	out, s := t, Status.Ok
 	switch {
 	case (tt == .Object || tt == .Null || tt == .Absent) && kt == .String:
-		if t.kind == .Overlay && tt == .Object {
-			return set_overlay_unique(h, t, text_of(key), 0, true, x, overlay_depth)
-		}
 		if tt != .Object {
 			release(h, t)
 			out, s = make_object(h, 1)
-		} else {
-			out, s = ensure_built(h, t)
+		} else if t.kind == .Overlay {
+			return set_overlay_unique(h, t, text_of(key), 0, true, x, overlay_depth)
+		} else if t.kind == .Node {
+			if intrinsics.expect(doc_has_styles((^Doc_Block)(t.p)), false) {
+				if out, s = set_styled_node(h, t, text_of(key), 0, true, x, overlay_depth); s != .Ok || out.kind == .Overlay {
+					return out, s
+				}
+			}
+			out, s = built(h, out)
+			release(h, t)
 		}
 		if s == .Ok {
 			if ps := object_put(h, &out, retain(key), x); ps != .Ok {
@@ -426,15 +475,20 @@ set :: proc(h: ^Heap, t, key, x: Value, overlay_depth := 0) -> (res: Value, stat
 		if s == .Ok && index_past_limit(key) {
 			s = fail(h, .Range, .Set_Path, out, key, "Array index too large")
 		}
-		if s == .Ok && t.kind == .Overlay && tt == .Array {
-			return set_overlay_unique(h, t, "", i, false, x, overlay_depth)
-		}
 		if s == .Ok {
 			if tt != .Array {
 				release(h, t)
 				out, s = make_array(h, 1)
-			} else {
-				out, s = ensure_built(h, t)
+			} else if t.kind == .Overlay {
+				return set_overlay_unique(h, t, "", i, false, x, overlay_depth)
+			} else if t.kind == .Node {
+				if intrinsics.expect(doc_has_styles((^Doc_Block)(t.p)), false) {
+					if out, s = set_styled_node(h, t, "", i, false, x, overlay_depth); s != .Ok || out.kind == .Overlay {
+						return out, s
+					}
+				}
+				out, s = built(h, out)
+				release(h, t)
 			}
 		}
 		if s == .Ok {
@@ -583,6 +637,8 @@ del_sorted :: proc(h: ^Heap, v: Value, paths: []Value) -> (res: Value, status: S
 	root_v := v
 	if root_v.kind == .Overlay {
 		root_v = ensure_unique_overlay(h, root_v) or_return
+	} else if intrinsics.expect(root_v.kind == .Node && doc_has_styles((^Doc_Block)(root_v.p)), false) {
+		root_v = promote_styled_node(h, root_v) or_return
 	}
 	if _, err := append(&stack, Del_Frame{out = root_v, paths = paths, keys = make([dynamic]Value, alloc)}); err != nil {
 		release(h, root_v)
@@ -640,6 +696,8 @@ del_sorted :: proc(h: ^Heap, v: Value, paths: []Value) -> (res: Value, status: S
 			}
 		} else if sub.kind == .Overlay {
 			sub = ensure_unique_overlay(h, sub, del_stack_ov_refs(stack[:], sub.p)) or_return
+		} else if intrinsics.expect(sub.kind == .Node && doc_has_styles((^Doc_Block)(sub.p)), false) {
+			sub = promote_styled_node(h, sub) or_return
 		}
 		f.key, f.j = key, j
 		if _, err := append(&stack, Del_Frame{out = sub, paths = f.paths[f.i:j], depth = f.depth + 1, keys = make([dynamic]Value, alloc)}); err != nil {

@@ -821,6 +821,89 @@ set_style :: proc(ov: ^Overlay, target: Handle, style: tape.Style) -> Error {
 	return put_fact_override(ov, target, {kind = .Style, style = style})
 }
 
+// Whether spelling style `st` is compatible with replaced value `val` and base node kind `base_kind`.
+@(require_results)
+style_compatible :: proc "contextless" (st: tape.Style, val: Edit_Value, base_kind: tape.Kind) -> bool {
+	#partial switch st {
+	case .Plain, .Single, .Double, .Literal, .Folded, .Multiline_Double, .Multiline_Single:
+		return val.kind == .String
+	case .Hex, .Octal, .Binary:
+		return (val.kind == .Int && val.i >= 0) || val.kind == .Uint
+	case .Flow, .Block:
+		return (val.kind == .Array && base_kind == .Array) || (val.kind == .Object && base_kind == .Object)
+	case .Dotted:
+		return val.kind == .Object && base_kind == .Object
+	}
+	return false
+}
+
+// Returns any explicit `.Style` override on `n` (`explicit = true`, with `style = .None` when deleted).
+@(require_results)
+explicit_style :: proc "contextless" (n: ^Edit_Node) -> (style: tape.Style, explicit: bool) {
+	if n == nil {
+		return .None, false
+	}
+	for f in n.facts {
+		if f.kind == .Style {
+			explicit = true
+			style = .None if f.deleted else f.style
+		}
+	}
+	return
+}
+
+// Base spelling style inherited by replaced overlay node `n` when no explicit `.Style` override or deletion exists
+// and `n.val` is compatible with the base node's style.
+@(require_results)
+inherited_style :: #force_no_inline proc "contextless" (ov: ^Overlay, n: ^Edit_Node) -> tape.Style {
+	if ov == nil || ov.base == nil || n == nil || n.state != .Replaced || n.val.kind == .Base_Ref || n.base == tape.NO_NODE {
+		return .None
+	}
+	if uint(n.base) >= uint(len(ov.base.nodes)) {
+		return .None
+	}
+	if _, explicit := explicit_style(n); explicit {
+		return .None
+	}
+	st := tape.style(ov.base, n.base)
+	return st if style_compatible(st, n.val, ov.base.nodes[n.base].kind) else .None
+}
+
+// Appends non-negative integer `val` in radix `style` (`.Hex`, `.Octal`, `.Binary`) into `out`.
+@(require_results)
+append_radix_int :: proc(out: ^[dynamic]u8, val: Edit_Value, style: tape.Style, octal_prefix := "0o") -> (wrote: bool, err: runtime.Allocator_Error) {
+	u: u64
+	if val.kind == .Int && val.i >= 0 {
+		u = u64(val.i)
+	} else if val.kind == .Uint {
+		u = val.u
+	} else {
+		return false, nil
+	}
+	shift, mask: uint
+	prefix: string
+	#partial switch style {
+	case .Hex:    shift, mask, prefix = 4, 15, "0x"
+	case .Octal:  shift, mask, prefix = 3, 7, octal_prefix
+	case .Binary: shift, mask, prefix = 1, 1, "0b"
+	case:         return false, nil
+	}
+	digits := "0123456789abcdef"
+	buf: [66]u8 = ---
+	i := len(buf)
+	for {
+		i -= 1
+		buf[i] = digits[uint(u) & mask]
+		u >>= shift
+		if u == 0 {
+			break
+		}
+	}
+	append(out, prefix) or_return
+	append(out, ..buf[i:]) or_return
+	return true, nil
+}
+
 del_fact :: proc(ov: ^Overlay, target: Handle, kind: tape.Fact_Kind, attr := "") -> Error {
 	return put_fact_override(ov, target, {kind = kind, attr = attr, deleted = true})
 }

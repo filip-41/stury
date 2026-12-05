@@ -1258,3 +1258,89 @@ json_edit_regressions_compact_container_empty_indent_and_jsonc_comments :: proc(
 		testing.expect_value(t, string(res.bytes), "{\n  \"list\": [\n    \"b\", // second\n    \"c\"  // third\n  ]\n}\n")
 	}
 }
+
+@(test)
+json5_edit_update_preserves_spelling_style :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// 1. JSON5 single-quoted string and hex integer preserve spelling style on replace.
+	{
+		src := transmute([]u8)string(`{a: 'hello', h: 0x10, d: "double"}`)
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_string("hello!"))
+		_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(17))
+		_, _ = edit.set_path(&ov, {tape.Name("d")}, edit.val_string("double!"))
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 style update failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{a: 'hello!', h: 0x11, d: "double!"}`)
+	}
+	{
+		// Same update committed as strict JSON spells standard double quotes & decimal.
+		src := transmute([]u8)string(`{"a": 'hello', "h": 0x10}`)
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_string("hello!"))
+		_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(17))
+
+		res_j, cerr_j := json.commit(&ov, .Json, {}, alloc)
+		testing.expectf(t, cerr_j == nil, "strict json commit failed: %v", cerr_j)
+		defer edit.destroy_commit_result(&res_j)
+		testing.expect_value(t, string(res_j.bytes), `{"a": "hello!", "h": 17}`)
+	}
+
+	// 2. Fallbacks (negative/float/type-change) and explicit `.Style` deletion.
+	{
+		src := transmute([]u8)string(`{a: 'hello', h: 0x10, b: 'clear', c: 0x20}`)
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_int(42))
+		_, _ = edit.set_path(&ov, {tape.Name("h")}, edit.val_int(-5))
+		hb, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_string("plain"))
+		testing.expect_value(t, edit.del_fact(&ov, hb, .Style), nil)
+		hc, _ := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(33))
+		testing.expect_value(t, edit.del_fact(&ov, hc, .Style), nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 fallback/clear failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `{a: 42, h: -5, b: "plain", c: 33}`)
+	}
+
+	// 3. JSON5 hex integer replaced alongside a comment override keeps `0x...`.
+	{
+		src := transmute([]u8)string("{\n  h: 0x10\n}\n")
+		doc, err := json.build(src, .Json5, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		hh, _ := edit.set_path(&ov, {tape.Name("h")}, edit.val_int(17))
+		testing.expect_value(t, edit.set_fact(&ov, hh, .Comment_Inline, {"note"}), nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expectf(t, cerr == nil, "json5 hex+comment failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "{\n  h: 0x11 // note\n}\n")
+	}
+}

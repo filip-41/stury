@@ -133,11 +133,21 @@ json_spell_value :: proc(
 				append(out, "true") or_return
 				return nil
 			case .Int:
+				if spec == .Json5 && style == .Hex {
+					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
+						return nil
+					}
+				}
 				buf: [24]u8 = ---
 				nn := spell.put_i64(&buf[0], n.val.i)
 				append(out, ..buf[:nn]) or_return
 				return nil
 			case .Uint:
+				if spec == .Json5 && style == .Hex {
+					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
+						return nil
+					}
+				}
 				buf: [24]u8 = ---
 				nn := spell.put_u64(&buf[0], n.val.u)
 				append(out, ..buf[:nn]) or_return
@@ -153,17 +163,32 @@ json_spell_value :: proc(
 				return nil
 			}
 		}
-		// JSON5 single-quoted string override on a replaced (with non-style facts) or base string scalar.
-		if spec == .Json5 && style == .Single {
-			if n.state == .Replaced && n.val.kind == .String {
-				edit.append_quoted_escaped(out, n.val.text, '\'') or_return
-				return nil
-			}
-			if n.base != tape.NO_NODE && (ov.base.nodes[n.base].kind == .String || ov.base.nodes[n.base].kind == .Plain) {
-				tk := edit.decode_node_text_tmp(ov.base, n.base, ov.allocator) or_return
-				defer edit.free_tmp_text(tk, ov.allocator)
-				edit.append_quoted_escaped(out, tk.text, '\'') or_return
-				return nil
+		// JSON5 single-quoted string or hex integer override on a replaced (with non-style facts) or base scalar.
+		if spec == .Json5 {
+			if style == .Single {
+				if n.state == .Replaced && n.val.kind == .String {
+					edit.append_quoted_escaped(out, n.val.text, '\'') or_return
+					return nil
+				}
+				if n.base != tape.NO_NODE && (ov.base.nodes[n.base].kind == .String || ov.base.nodes[n.base].kind == .Plain) {
+					tk := edit.decode_node_text_tmp(ov.base, n.base, ov.allocator) or_return
+					defer edit.free_tmp_text(tk, ov.allocator)
+					edit.append_quoted_escaped(out, tk.text, '\'') or_return
+					return nil
+				}
+			} else if style == .Hex {
+				if n.state == .Replaced {
+					if wrote := edit.append_radix_int(out, n.val, .Hex) or_return; wrote {
+						return nil
+					}
+				} else if n.base != tape.NO_NODE && ov.base.nodes[n.base].kind == .Number {
+					if num, nok := tape.node_number(ov.base, n.base); nok {
+						ev := edit.val_int(i64(num.bits)) if num.kind == .Int else edit.Edit_Value{kind = .Uint, u = num.bits} if num.kind == .Uint else edit.Edit_Value{}
+						if wrote := edit.append_radix_int(out, ev, .Hex) or_return; wrote {
+							return nil
+						}
+					}
+				}
 			}
 		}
 	}

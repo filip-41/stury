@@ -73,6 +73,11 @@ overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_K
 		}
 	}
 	if bn != tape.NO_NODE { return read_base_node_fact(h, ob.doc_block, bn, kind, attr, is_attr) }
+	if kind == .Style {
+		if st := edit.inherited_style(ob.ov, n); st != .None {
+			return text_value(h, tape.STYLE_NAMES[st])
+		}
+	}
 	return NULL, .Ok
 }
 
