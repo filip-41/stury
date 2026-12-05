@@ -366,6 +366,7 @@ put_single_quoted_fast :: #force_inline proc(out: ^write.Out, body: string) #no_
 
 @(private)
 put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: bool) {
+	if intrinsics.expect(key == tape.NO_NODE, false) { return put_cell_key(l, flow) }
 	n := l.w.nodes[key]
 	if n.kind > .Plain || (l.dialect == .Failsafe && n.kind != .String && n.kind != .Plain) {
 		return false, refuse(l, key, .No_Spelling)
@@ -426,6 +427,25 @@ put_key :: proc(l: ^Layout, key: tape.Node_Index, flow: bool) -> (explicit, ok: 
 	}
 	shape, valid := shape_of(text, Place{flow = flow, key = true, ascii = l.opts.ascii, keeps = keeps})
 	if !valid { return false, refuse(l, key, .No_Spelling) }
+	if shape == .Plain && explicit { shape = .Single }
+	put_scalar(l.out, text, shape, l.opts.ascii)
+	return explicit, true
+}
+
+@(private, cold)
+put_cell_key :: #force_no_inline proc(l: ^Layout, flow: bool) -> (explicit, ok: bool) {
+	text: string
+	if l.cell_named {
+		text = l.cell_name
+	} else {
+		tok: bool
+		text, tok = write.text_of_token(&l.w, l.cell_key)
+		if !tok { return false, false }
+	}
+	explicit = len(text) > KEY_MAX
+	if explicit { put_str(l.out, "? ") }
+	shape, valid := shape_of(text, Place{flow = flow, key = true, ascii = l.opts.ascii})
+	if !valid { return false, refuse(l, l.cell_at, .No_Spelling) }
 	if shape == .Plain && explicit { shape = .Single }
 	put_scalar(l.out, text, shape, l.opts.ascii)
 	return explicit, true
