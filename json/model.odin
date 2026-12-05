@@ -246,7 +246,7 @@ dump_mode :: #force_no_inline proc(
 		fast_buf_state, fast_sync_cursor, fast_grow, fast_has_err,
 		write.fast_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_u64, model.dump_put_f64, model.dump_put_f32, dump_put_raw_number,
 		fast_put_string_inline, put_string_sync,
-		dump_open_container, close_container, put_sep, put_fast_key, put_member_key,
+		json_open_container, close_container, put_sep, put_fast_key, put_member_key,
 		json_encode_fast_key,
 	)
 }
@@ -279,11 +279,4 @@ dump_put_raw_number :: #force_no_inline proc(fj: ^Fast_Json, buf, p, limit: [^]u
 	}
 	write.put(&fj.out, transmute([]u8)text)
 	return write.fast_resync_room(&fj.fast, slop)
-}
-
-// Invariant: caller guarantees >= 2 writable bytes at `p`.
-@(private = "file")
-dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
-	_ = count
-	return json_open_container(p, is_obj, 0, empty)
 }

@@ -304,7 +304,7 @@ member_omitted :: #force_inline proc "contextless" (plan: ^Plan, rec: ^Record, a
 
 // Counts non-omitted members of a struct block starting at `first`. Invariant: struct blocks terminate with `.End`.
 @(private, require_results)
-count_struct_members :: proc "contextless" (plan: ^Plan, first: ^Record, at: uintptr) -> u64 #no_bounds_check {
+count_struct_members :: #force_no_inline proc "contextless" (plan: ^Plan, first: ^Record, at: uintptr) -> u64 #no_bounds_check {
 	n := u64(0)
 	for r := first; r.kind != .End; r = intrinsics.ptr_offset(r, 1) {
 		if !member_omitted(plan, r, at + uintptr(r.offset)) {

@@ -68,25 +68,6 @@ cbor_key :: proc "contextless" (name: string, dst: []u8) -> int {
 	return hl + len(name)
 }
 
-@(private = "file")
-CBOR_V :: #simd[16]u8
-@(private = "file")
-CBOR_INLINE_META :: 128
-
-// Precomputed per-struct sorted member indices for `.Written` and `.Length_First` canonical CBOR key order.
-// Populated only when `plan` has structs; inline backing arrays live as `= ---` locals in `cbor_marshal_mode`.
-@(private = "file")
-Cbor_Prep :: struct {
-	inline_base: []u32,
-	inline_sidx: []u32,
-	order_base:  []u32,
-	sidx_slice:  []u32,
-	sidx_len:    int,
-	sidx_dyn:    [dynamic]u32,
-	allocator:   runtime.Allocator,
-	base_heap:   bool,
-}
-
 // Sorted map key for `.Written` (RFC 8949) and `.Length_First` (RFC 7049): carries encoded head + text payload only.
 @(private = "file")
 Cbor_Sort_Key :: struct {
@@ -109,7 +90,6 @@ Cbor_Text_Sort_Key :: struct {
 @(private)
 Fast_Cbor :: struct {
 	using fast: write.Fast_Out,
-	prep:       ^Cbor_Prep,
 }
 
 @(private)
@@ -141,19 +121,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 	$KEY_ORDER: typed.Key_Order,
 	allocator: runtime.Allocator,
 ) -> (typed.Marshal_Refusal, tape.Error) {
-	HAS_PREP :: KEY_ORDER == .Written || KEY_ORDER == .Length_First
 	NEEDS_COUNT :: !INDEFINITE
-
-	when HAS_PREP {
-		inline_base: [CBOR_INLINE_META]u32 = ---
-		inline_sidx: [CBOR_INLINE_META]u32 = ---
-		prep := Cbor_Prep{
-			inline_base = inline_base[:],
-			inline_sidx = inline_sidx[:],
-		}
-		fc.prep = &prep
-		defer fc.prep = nil
-	}
 
 	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 		major := u8(5) if is_obj else u8(4)
@@ -187,7 +155,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 		_, _, _ = fc, aux, depth
 		return buf, p[typed.put_fast_bytes(p, src, size):], limit
 	}
-	put_member_key :: #force_inline proc(fc: ^Fast_Cbor, pv: [^]u32, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	put_member_key :: #force_inline proc(fc: ^Fast_Cbor, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		_, _, _, _ = pv, aux, depth, member_id
 		if wrote := cbor_put_text_inline(p, name); wrote > 0 {
 			return buf, p[wrote:], limit, true
@@ -201,14 +169,12 @@ cbor_marshal_mode :: #force_no_inline proc(
 		}
 		return nbuf, np, nlimit, true
 	}
-	prep_plan :: #force_inline proc(fc: ^Fast_Cbor, plan: ^Plan, alloc: runtime.Allocator) -> ([^]u32, [^]u32, runtime.Allocator_Error) {
-		return cbor_prep_init(fc.prep, plan, alloc)
+	noop_prep :: #force_inline proc(_: ^Fast_Cbor, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) {
+		return {}, nil, nil
 	}
-	unprep_plan :: #force_inline proc(fc: ^Fast_Cbor) {
-		cbor_prep_destroy(fc.prep)
-	}
-	struct_order_base :: #force_inline proc "contextless" (pv: [^]u32, struct_id: u32) -> u32 #no_bounds_check {
-		return pv[struct_id]
+	noop_unprep :: #force_inline proc(_: ^Fast_Cbor) {}
+	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
+		return 0
 	}
 
 	Sort_Key :: Cbor_Text_Sort_Key when KEY_ORDER == .Text else Cbor_Sort_Key
@@ -236,13 +202,13 @@ cbor_marshal_mode :: #force_no_inline proc(
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fc,
-		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, HAS_PREP, false,
+		CBOR_SLOP, KEY_ORDER, NEEDS_COUNT, true, false, false,
 		cbor_buf_state, cbor_sync_cursor, cbor_grow, cbor_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, cbor_put_f64_ptr, cbor_put_rare,
 		cbor_put_text_inline, cbor_put_string_sync,
 		open_container, close_container, noop_sep, noop_sep, noop_after,
 		put_fast_key, put_member_key,
-		prep_plan, unprep_plan, struct_order_base,
+		noop_prep, noop_unprep, noop_order,
 		make_sort_key, sort_key_less, put_sort_key,
 		allocator,
 		keys = cbor_key,
@@ -528,81 +494,6 @@ cbor_put_head_and_text :: #force_inline proc(fc: ^Fast_Cbor, buf0, p0, limit0: [
 		}
 	}
 	return buf, p, limit, true
-}
-
-// Precomputes length-first sorted member indices for every struct in `plan` (used by `.Written` and `.Length_First`).
-// For CBOR text keys (major type 3), both RFC 8949 (`.Written`) and RFC 7049 (`.Length_First`) order identically by
-// byte length first, then lexicographically. Skips all work when `plan` has no structs.
-@(private = "file", require_results)
-cbor_prep_init :: proc(prep: ^Cbor_Prep, plan: ^Plan, allocator: runtime.Allocator) -> ([^]u32, [^]u32, runtime.Allocator_Error) #no_bounds_check {
-	if !typed.plan_has_structs(plan) {
-		return nil, nil, nil
-	}
-	prep.allocator = allocator
-	prep.sidx_dyn.allocator = allocator
-	n_meta := typed.plan_meta_count(plan)
-	if n_meta > len(prep.inline_base) {
-		if allocator.procedure == nil {
-			return nil, nil, .Out_Of_Memory
-		}
-		mem, err := make([]u32, n_meta, allocator)
-		if err != nil || len(mem) < n_meta || raw_data(mem) == nil {
-			return nil, nil, err if err != nil else .Out_Of_Memory
-		}
-		prep.order_base, prep.base_heap = mem, true
-	} else {
-		prep.order_base = prep.inline_base[:n_meta]
-	}
-	for i in 0 ..< n_meta {
-		prep.order_base[i] = max(u32)
-	}
-	prep.sidx_slice = prep.inline_sidx
-	if err := typed.plan_for_each_struct(plan, prep, cbor_prep_struct); err != nil {
-		return nil, nil, err
-	}
-	return raw_data(prep.order_base), raw_data(prep.sidx_slice), nil
-}
-
-@(private = "file", require_results)
-cbor_prep_struct :: proc(prep: ^Cbor_Prep, plan: ^Plan, st: typed.Plan_Struct, struct_id: u32, scount: int, ti: ^runtime.Type_Info) -> runtime.Allocator_Error #no_bounds_check {
-	_ = ti
-	if prep.order_base[struct_id] != max(u32) {
-		return nil
-	}
-	lo := prep.sidx_len
-	err: runtime.Allocator_Error
-	if prep.sidx_slice, err = write.inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
-		return err
-	}
-	sub := prep.sidx_slice[lo:lo + scount]
-	for fi in 0 ..< scount {
-		sub[fi] = u32(fi)
-	}
-	prep.sidx_len += scount
-	for a in 1 ..< scount {
-		cur_idx := sub[a]
-		_, na := typed.struct_member_info(plan, st, int(cur_idx))
-		j := a - 1
-		for j >= 0 {
-			_, nb := typed.struct_member_info(plan, st, int(sub[j]))
-			if !(len(na) < len(nb) || (len(na) == len(nb) && na < nb)) {
-				break
-			}
-			sub[j + 1] = sub[j]
-			j -= 1
-		}
-		sub[j + 1] = cur_idx
-	}
-	prep.order_base[struct_id] = u32(lo)
-	return nil
-}
-
-@(private = "file")
-cbor_prep_destroy :: proc(prep: ^Cbor_Prep) {
-	if prep.base_heap {
-		delete(prep.order_base, prep.allocator)
-	}
-	delete(prep.sidx_dyn)
 }
 
 @(private)

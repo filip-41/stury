@@ -1,3 +1,5 @@
+// `typed` is referenced only inside polymorphic `dump_direct_*` procs.
+#+vet !unused-imports
 // Format-agnostic direct model dumper specialized at compile time on format emitter callbacks.
 // Walks a compiled `Type_Plan` with register-cached `(buf, p, limit)`, zero-allocation fast entry
 // when omit/redact/capture/check are inactive, inline frame stack, and lazy scratch allocation.
@@ -8,6 +10,7 @@ import "base:runtime"
 import "core:mem"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 
 @(private = "file")
 DUMP_INLINE_FRAMES :: 32
@@ -103,7 +106,7 @@ dump_direct_raw :: #force_inline proc(
 	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> (np: [^]u8, init_aux: u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
@@ -197,7 +200,7 @@ dump_direct_loop_features :: #force_no_inline proc(
 	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> (np: [^]u8, init_aux: u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
@@ -243,7 +246,7 @@ dump_direct_loop :: #force_inline proc(
 	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> (new_buf, new_p, new_limit: [^]u8, ok: bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> (np: [^]u8, init_aux: u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> (np: [^]u8, init_aux: u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_fast_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8),
@@ -276,7 +279,7 @@ dump_direct_loop :: #force_inline proc(
 		return nb, np, nl, true
 	}
 	emit_str :: #force_inline proc(w: ^W, buf, p, limit: [^]u8, s: string, err_out: ^Error) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		nb, np, nl, ok := dump_put_str(w, buf, p, limit, s, SLOP, put_string_inline, put_string_sync)
+		nb, np, nl, ok := typed.direct_put_str(w, buf, p, limit, s, SLOP, false, put_string_inline, put_string_sync, grow)
 		if !ok {
 			return nb, np, nl, fail(w, nb, np, err_out, dump_no_spelling())
 		}
@@ -334,7 +337,7 @@ dump_direct_loop :: #force_inline proc(
 		si := &structs[root_tn.struct_idx]
 		cnt, empty := struct_open_count(plan, si, uintptr(v), opts, exclude_opt, false, &scr, allocator)
 		if empty {
-			p, _ = open_container(p, true, true, 0)
+			p, _ = open_container(p, true, 0, true)
 			sync_cursor(w, buf, p)
 			return true
 		}
@@ -447,7 +450,7 @@ dump_direct_loop :: #force_inline proc(
 								up.at += uintptr(up.stride)
 								cnt, empty := struct_open_count(plan, cur.si, next_at, opts, exclude_opt, false, &scr, allocator)
 								if empty {
-									p, _ = open_container(p, true, true, 0)
+									p, _ = open_container(p, true, 0, true)
 									if has_err(w) {
 										sync_cursor(w, buf, p)
 										return true
@@ -455,7 +458,7 @@ dump_direct_loop :: #force_inline proc(
 									continue
 								}
 								init_aux: u32
-								p, init_aux = open_container(p, true, false, cnt)
+								p, init_aux = open_container(p, true, cnt, false)
 								cur.at = next_at
 								cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
 								cur.aux = init_aux
@@ -466,7 +469,7 @@ dump_direct_loop :: #force_inline proc(
 							aux_one := u32(1)
 							buf, p, limit, _ = put_sep(w, buf, p, limit, &aux_one, top)
 							init_aux: u32
-							p, init_aux = open_container(p, true, false, 0)
+							p, init_aux = open_container(p, true, 0, false)
 							cur.at = up.at
 							cur.df = raw_data(cur.si.encoded_fields) when USE_ENCODED_SLAB else raw_data(cur.si.dump_fields)
 							cur.aux = init_aux
@@ -614,7 +617,7 @@ dump_direct_loop :: #force_inline proc(
 			si := &structs[nodes[vf_node].struct_idx]
 			cnt, empty := struct_open_count(plan, si, va, opts, exclude_opt, false, &scr, allocator)
 			if empty {
-				p, _ = open_container(p, true, true, 0)
+				p, _ = open_container(p, true, 0, true)
 				continue next
 			}
 			if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
@@ -654,7 +657,7 @@ dump_direct_loop :: #force_inline proc(
 			si := &structs[nodes[vf_node].struct_idx]
 			cnt, empty := struct_open_count(plan, si, va, opts, exclude_opt, pending_tag != nil, &scr, allocator)
 			if empty {
-				p, _ = open_container(p, true, true, 0)
+				p, _ = open_container(p, true, 0, true)
 				release(scr, pending_rels)
 				continue next
 			}
@@ -680,7 +683,7 @@ dump_direct_loop :: #force_inline proc(
 			tn := &nodes[vf_node]
 			base, n := list_span(tn, rawptr(va))
 			if n == 0 {
-				p, _ = open_container(p, false, true, 0)
+				p, _ = open_container(p, false, 0, true)
 				release(scr, pending_rels)
 			} else {
 				child := tn.child
@@ -689,12 +692,12 @@ dump_direct_loop :: #force_inline proc(
 				if prim_fast {
 					bad_idx: int
 					if ctn.kind == .F64 {
-						buf, p, limit, bad_idx = dump_put_prim_list(
+						buf, p, limit, bad_idx = typed.direct_put_prim_list(
 							f64, base, n, uintptr(ctn.size), cur_depth, w, buf, p, limit, SLOP,
 							grow, has_err, open_container, close_container, put_sep, put_i64, put_f64,
 						)
 					} else {
-						buf, p, limit, bad_idx = dump_put_prim_list(
+						buf, p, limit, bad_idx = typed.direct_put_prim_list(
 							i64, base, n, uintptr(ctn.size), cur_depth, w, buf, p, limit, SLOP,
 							grow, has_err, open_container, close_container, put_sep, put_i64, put_f64,
 						)
@@ -711,7 +714,7 @@ dump_direct_loop :: #force_inline proc(
 					if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 						return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory, scr, int(pending_rels))
 					}
-					p, _ = open_container(p, false, false, u64(n))
+					p, _ = open_container(p, false, u64(n), false)
 					cur = Dump_Frame{
 						at        = base,
 						idx       = 0,
@@ -732,7 +735,7 @@ dump_direct_loop :: #force_inline proc(
 			tn := &nodes[vf_node]
 			rm := (^runtime.Raw_Map)(va)
 			if rm.len == 0 {
-				p, _ = open_container(p, true, true, 0)
+				p, _ = open_container(p, true, 0, true)
 				release(scr, pending_rels)
 			} else {
 				entries, merr := dump_open_map_entries(&scr, plan, tn, rawptr(va), opts, allocator)
@@ -740,14 +743,14 @@ dump_direct_loop :: #force_inline proc(
 					return fail(w, buf, p, err_out, merr, scr, int(pending_rels))
 				}
 				if len(entries) == 0 {
-					p, _ = open_container(p, true, true, 0)
+					p, _ = open_container(p, true, 0, true)
 					release(scr, pending_rels)
 				} else {
 					if cur.mode != .Root && !dump_push_frame(&frames, &top, &cap_frames, cur, allocator) {
 						return fail(w, buf, p, err_out, runtime.Allocator_Error.Out_Of_Memory, scr, int(pending_rels) + 1)
 					}
 					init_aux: u32
-					p, init_aux = open_container(p, true, false, u64(len(entries)))
+					p, init_aux = open_container(p, true, u64(len(entries)), false)
 					child := tn.child
 					cur = Dump_Frame{
 						at        = uintptr(raw_data(entries)),
@@ -783,9 +786,9 @@ dump_struct_frame :: #force_inline proc "contextless" (
 	exclude_opt, redact: bool,
 	$HAS_FEATURES: bool,
 	$USE_ENCODED_SLAB: bool,
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
 ) -> ([^]u8, Dump_Frame) #no_bounds_check {
-	np, init_aux := open_container(p, true, false, count)
+	np, init_aux := open_container(p, true, count, false)
 	sflags: Dump_Frame_Flags
 	when HAS_FEATURES {
 		if si.has_dump_omit || (si.has_optional && exclude_opt) {
@@ -809,18 +812,6 @@ dump_struct_frame :: #force_inline proc "contextless" (
 	}
 }
 
-@(private, require_results)
-dump_put_str :: #force_inline proc(
-	w: ^$W, buf, p, limit: [^]u8, s: string, slop: int,
-	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
-	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
-) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-	if wrote := put_string_inline(p, s); wrote > 0 {
-		return buf, p[wrote:], limit, true
-	}
-	return put_string_sync(w, buf, p, limit, s, slop)
-}
-
 @(private = "file", require_results)
 dump_push_frame :: #force_inline proc(frames: ^[^]Dump_Frame, top, cap_frames: ^int, f: Dump_Frame, allocator: runtime.Allocator) -> bool #no_bounds_check {
 	if top^ == cap_frames^ {
@@ -831,47 +822,4 @@ dump_push_frame :: #force_inline proc(frames: ^[^]Dump_Frame, top, cap_frames: ^
 	frames^[top^] = f
 	top^ += 1
 	return true
-}
-
-@(private = "file", require_results)
-dump_put_prim_list :: #force_no_inline proc(
-	$T: typeid, data: uintptr, n: int, stride: uintptr, depth: int,
-	w: ^$W, buf0, p0, limit0: [^]u8, slop: int,
-	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
-	$has_err: proc "contextless" (w: ^W) -> bool,
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32),
-	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
-	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$put_i64: proc "contextless" (p: [^]u8, val: i64) -> [^]u8,
-	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
-) -> ([^]u8, [^]u8, [^]u8, int) #no_bounds_check {
-	buf, p, limit := buf0, p0, limit0
-	p, _ = open_container(p, false, false, u64(n))
-	aux := u32(0)
-	ea := data
-	for i in 0 ..< n {
-		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = grow(w, buf, p, slop, slop)
-			if has_err(w) {
-				return buf, p, limit, -1
-			}
-		}
-		grew: bool
-		buf, p, limit, grew = put_sep(w, buf, p, limit, &aux, depth + 1)
-		if grew && has_err(w) {
-			return buf, p, limit, -1
-		}
-		when T == f64 {
-			ok: bool
-			if p, ok = put_f64(p, (^f64)(ea)^); !ok {
-				return buf, p, limit, i
-			}
-		} else {
-			_ = i
-			p = put_i64(p, (^i64)(ea)^)
-		}
-		ea += stride
-	}
-	buf, p, limit = close_container(w, buf, p, limit, false, 1, depth)
-	return buf, p, limit, -1
 }

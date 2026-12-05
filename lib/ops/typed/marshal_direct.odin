@@ -294,7 +294,6 @@ marshal_direct :: proc(
 	keys: Key_Encoder = nil,
 ) -> (refusal: Marshal_Refusal, err: tape.Error) #no_bounds_check {
 	SORT_KEYS :: KEY_ORDER != .None
-	#assert(!SORT_KEYS || HAS_STRUCT_PREP || KEY_ORDER == .Text, "non-.Text key ordering requires HAS_STRUCT_PREP")
 	made: Plan
 	plan := plan
 	if plan, err = resolve_marshal_plan(value, T, tag_key, plan, &made, allocator, keys); err != nil {
@@ -323,7 +322,7 @@ marshal_direct :: proc(
 		}
 		sorted_first: [^]^Record
 		serr: runtime.Allocator_Error
-		sorted_first, serr = direct_build_sorted_structs(HAS_STRUCT_PREP, &sstructs, plan, prep_view, struct_sidx, struct_order_base, allocator)
+		sorted_first, serr = direct_build_sorted_structs(HAS_STRUCT_PREP, KEY_ORDER, &sstructs, plan, prep_view, struct_sidx, struct_order_base, allocator)
 		if serr != nil {
 			direct_sorted_structs_destroy(&sstructs)
 			return .None, serr
@@ -607,15 +606,15 @@ marshal_direct :: proc(
 				} else {
 					elem := element_of(vf)
 					if elem.kind == .F64 || elem.kind == .I64 {
-						lref: Marshal_Refusal
+						bad_idx: int
 						if elem.kind == .F64 {
-							buf, p, limit, lref = direct_put_prim_list(f64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
+							buf, p, limit, bad_idx = direct_put_prim_list(f64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
 						} else {
-							buf, p, limit, lref = direct_put_prim_list(i64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
+							buf, p, limit, bad_idx = direct_put_prim_list(i64, data, n, uintptr(elem.stride), top, w, buf, p, limit, SLOP, grow, has_err, open_container, close_container, put_sep, put_i64, put_f64)
 						}
-						if lref != .None || has_err(w) {
+						if bad_idx >= 0 || has_err(w) {
 							sync_cursor(w, buf, p)
-							return lref, nil
+							return .No_Spelling if bad_idx >= 0 else .None, nil
 						}
 					} else {
 						if !push_frame(&frames, &top, &cap_frames, cur, allocator, &err) {
@@ -721,7 +720,7 @@ direct_unwrap_wrapper :: #force_no_inline proc "contextless" (plan: ^Plan, rec: 
 
 // Writes `s` inline or via `put_string_sync`; when `ENSURE_ROOM` is true, guarantees `uintptr(p) <= uintptr(limit)`
 // even when `put_string_sync` encountered a sticky error so subsequent writes (colon/value) stay inside scratch.
-@(private, require_results)
+@(require_results)
 direct_put_str :: #force_inline proc(
 	w: ^$W, buf, p, limit: [^]u8, s: string, slop: int, $ENSURE_ROOM: bool,
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
@@ -744,8 +743,9 @@ direct_put_str :: #force_inline proc(
 }
 
 // Tight loop for `[]i64`, `[]f64`, `[N]i64`, `[N]f64` (keeps `buf, p, limit` in registers with no per-element frame dispatch).
+// Returns `bad_idx = -1` on success (or sticky writer error), or the failing element index `>= 0` when `put_f64` refuses.
 // Invariant: `uintptr(p) <= uintptr(limit)` reserves `>= slop` bytes for open/sep/element/close.
-@(private = "file", require_results)
+@(require_results)
 direct_put_prim_list :: #force_no_inline proc(
 	$T: typeid, data: uintptr, n: int, stride: uintptr, depth: int, w: ^$W, buf0, p0, limit0: [^]u8, slop: int,
 	$grow: proc(w: ^W, buf, p: [^]u8, need, slop: int) -> ([^]u8, [^]u8, [^]u8),
@@ -755,35 +755,36 @@ direct_put_prim_list :: #force_no_inline proc(
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_i64: proc "contextless" (p: [^]u8, v: i64) -> [^]u8,
 	$put_f64: proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool),
-) -> ([^]u8, [^]u8, [^]u8, Marshal_Refusal) #no_bounds_check {
+) -> ([^]u8, [^]u8, [^]u8, int) #no_bounds_check {
 	buf, p, limit := buf0, p0, limit0
 	p, _ = open_container(p, false, u64(n), false)
 	aux := u32(0)
 	ea := data
-	for _ in 0 ..< n {
+	for i in 0 ..< n {
 		if uintptr(p) > uintptr(limit) {
 			buf, p, limit = grow(w, buf, p, slop, slop)
 			if has_err(w) {
-				return buf, p, limit, .None
+				return buf, p, limit, -1
 			}
 		}
 		grew: bool
 		buf, p, limit, grew = put_sep(w, buf, p, limit, &aux, depth + 1)
 		if grew && has_err(w) {
-			return buf, p, limit, .None
+			return buf, p, limit, -1
 		}
 		when T == f64 {
 			fok: bool
 			if p, fok = put_f64(p, (^f64)(ea)^); !fok {
-				return buf, p, limit, .No_Spelling
+				return buf, p, limit, i
 			}
 		} else {
+			_ = i
 			p = put_i64(p, (^i64)(ea)^)
 		}
 		ea += stride
 	}
 	buf, p, limit = close_container(w, buf, p, limit, false, 1, depth)
-	return buf, p, limit, .None
+	return buf, p, limit, -1
 }
 
 // Tight loop for `map[string]i64` and `map[string]string` (unsorted, lexicographic when `SORTED && !LEN_FIRST`,

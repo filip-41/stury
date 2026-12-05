@@ -866,11 +866,16 @@ is_skip_tag :: proc "contextless" (tag_key, tag: string) -> bool {
 // Parsed struct-member tag metadata without allocation (escaped names keep raw `head` with `escaped = true`).
 Tag_Info :: struct {
 	head:       string,
+	refused:    string,
+	found:      bool,
 	skip:       bool,
 	escaped:    bool,
 	required:   bool,
 	omit_empty: bool,
 	omit_unset: bool,
+	unknown:    bool,
+	secret:     bool,
+	from_stury: bool,
 }
 
 // Looks up `tag_key` in struct tag `tag`, falling back to `"stury"` when `tag_key` is absent.
@@ -883,16 +888,25 @@ tag_value :: proc "contextless" (tag, tag_key: string) -> (value: string, found:
 }
 
 // Parses a member tag under `tag_key` (falling back to `"stury"`): `"-"` sets `skip`, otherwise splits
-// `head,flag,...` (honoring `\` escapes in `head`). Returns `ok = false` on any unrecognized flag.
+// `head,flag,...` (honoring `\` escapes in `head`) and trims ASCII whitespace around flags.
+// When `allow_model_flags` is true, also recognizes `"unknown"` and `"secret"`.
+// Records the first unrecognized flag in `info.refused` and returns `ok = info.refused == ""`.
 @(require_results)
-tag_parse :: proc "contextless" (tag, tag_key: string) -> (info: Tag_Info, ok: bool) {
-	value, found := tag_value(tag, tag_key)
+tag_parse :: proc "contextless" (tag, tag_key: string, allow_model_flags := false) -> (info: Tag_Info, ok: bool) {
+	value, found := tag_lookup(tag, tag_key)
+	from_stury := tag_key == SHARED_TAG
+	if !found && !from_stury {
+		value, found = tag_lookup(tag, SHARED_TAG)
+		from_stury = found
+	}
 	if !found {
 		return {}, true
 	}
 	if value == "-" {
-		return {skip = true}, true
+		return {found = true, skip = true, from_stury = from_stury}, true
 	}
+	info.found = true
+	info.from_stury = from_stury
 	i := 0
 	for ; i < len(value) && value[i] != ','; i += 1 {
 		if value[i] == '\\' && i + 1 < len(value) {
@@ -914,7 +928,8 @@ tag_parse :: proc "contextless" (tag, tag_key: string) -> (info: Tag_Info, ok: b
 		for hi > lo && (flags[hi - 1] == ' ' || flags[hi - 1] == '\t' || flags[hi - 1] == '\r' || flags[hi - 1] == '\n') {
 			hi -= 1
 		}
-		switch flags[lo:hi] {
+		flag := flags[lo:hi]
+		switch flag {
 		case "":
 		case "omitempty":
 			info.omit_empty = true
@@ -922,12 +937,26 @@ tag_parse :: proc "contextless" (tag, tag_key: string) -> (info: Tag_Info, ok: b
 			info.omit_unset = true
 		case "required":
 			info.required = true
+		case "unknown":
+			if allow_model_flags {
+				info.unknown = true
+			} else if info.refused == "" {
+				info.refused = flag
+			}
+		case "secret":
+			if allow_model_flags {
+				info.secret = true
+			} else if info.refused == "" {
+				info.refused = flag
+			}
 		case:
-			return {}, false
+			if info.refused == "" {
+				info.refused = flag
+			}
 		}
 		flags = flags[min(k + 1, len(flags)):]
 	}
-	return info, true
+	return info, info.refused == ""
 }
 
 @(private = "file")

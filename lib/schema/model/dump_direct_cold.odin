@@ -426,7 +426,7 @@ dump_put_cold_scalar :: #force_no_inline proc(
 	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_member_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool),
@@ -438,7 +438,7 @@ dump_put_cold_scalar :: #force_no_inline proc(
 	emit_str :: #force_inline proc(
 		w: ^W, buf, p, limit: [^]u8, s: string, slop: int,
 	) -> ([^]u8, [^]u8, [^]u8, Error) #no_bounds_check {
-		nb, np, nl, ok := dump_put_str(w, buf, p, limit, s, slop, put_string_inline, put_string_sync)
+		nb, np, nl, ok := typed.direct_put_str(w, buf, p, limit, s, slop, false, put_string_inline, put_string_sync, grow)
 		return nb, np, nl, nil if ok else dump_no_spelling()
 	}
 
@@ -541,11 +541,11 @@ dump_put_cold_scalar :: #force_no_inline proc(
 		}
 		when NEEDS_COUNT {
 			if n == 0 {
-				p, _ = open_container(p, false, true, 0)
+				p, _ = open_container(p, false, 0, true)
 				return buf, p, limit, nil
 			}
 		}
-		p, _ = open_container(p, false, false, u64(n))
+		p, _ = open_container(p, false, u64(n), false)
 		aux := u32(0)
 		for it in items[:n] {
 			if uintptr(p) > uintptr(limit) {
@@ -603,7 +603,7 @@ dump_rules_value :: #force_no_inline proc(
 	$put_raw_number: proc(w: ^W, buf, p, limit: [^]u8, text: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_string_inline: proc "contextless" (p: [^]u8, s: string) -> int,
 	$put_string_sync: proc(w: ^W, buf, p, limit: [^]u8, s: string, slop: int) -> ([^]u8, [^]u8, [^]u8, bool),
-	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32),
+	$open_container: proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32),
 	$close_container: proc(w: ^W, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8),
 	$put_sep: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool),
 	$put_member_key: proc(w: ^W, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string) -> ([^]u8, [^]u8, [^]u8, bool),
@@ -666,13 +666,13 @@ dump_rules_value :: #force_no_inline proc(
 				is_obj := kind == .Object
 				empty := count == 0 when NEEDS_COUNT else false
 				init_aux: u32
-				ad.p, init_aux = open_container(ad.p, is_obj, empty, count when NEEDS_COUNT else 0)
+				ad.p, init_aux = open_container(ad.p, is_obj, count when NEEDS_COUNT else 0, empty)
 				if _, aerr := append(&ad.levels, Val_Level{is_obj = is_obj, empty = empty, aux = init_aux}); aerr != nil {
 					return aerr
 				}
 			case .String:
 				ok: bool
-				ad.buf, ad.p, ad.lim, ok = dump_put_str(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop, put_string_inline, put_string_sync)
+				ad.buf, ad.p, ad.lim, ok = typed.direct_put_str(ad.w, ad.buf, ad.p, ad.lim, text, ad.slop, false, put_string_inline, put_string_sync, grow)
 				return nil if ok else write.Refused{0, .No_Spelling}
 			case .Number:
 				ok: bool

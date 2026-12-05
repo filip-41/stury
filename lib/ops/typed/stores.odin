@@ -311,7 +311,7 @@ store_integer :: proc "contextless" (n: spell.Number, ok: bool, text: string, si
 		}
 		return .Below_Minimum if minus else .Above_Maximum
 	}
-	write_int(dest, n.bits, kind)
+	write_size(dest, n.bits, size)
 	return .None
 }
 
@@ -409,13 +409,23 @@ store_float :: proc "contextless" (n: spell.Number, text: string, narrow, is_bin
 }
 
 @(require_results)
-enum_lookup_by_name :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: string) -> (u64, bool) {
-	for name, i in info.names {
+enum_lookup_by_name_info :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: string) -> (u64, bool) {
+	return enum_lookup_by_name_slices(info.names, info.values, text)
+}
+
+@(require_results)
+enum_lookup_by_name_slices :: proc "contextless" (names: []string, values: []$V, text: string) -> (u64, bool) {
+	for name, i in names {
 		if name == text {
-			return u64(info.values[i]), true
+			return u64(values[i]), true
 		}
 	}
 	return 0, false
+}
+
+enum_lookup_by_name :: proc {
+	enum_lookup_by_name_info,
+	enum_lookup_by_name_slices,
 }
 
 @(require_results)

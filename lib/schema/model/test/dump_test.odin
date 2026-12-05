@@ -450,7 +450,7 @@ cm_put_str_sync :: proc(w: ^Count_Mock_Out, buf, p, limit: [^]u8, s: string, slo
 
 // Writes `O<count>{` / `A<count>[` (or `O0{}` / `A0[]` when `empty == true`).
 @(private = "file")
-cm_open :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
+cm_open :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	p[0] = 'O' if is_obj else 'A'
 	n := 1 + spell.put_u64(p[1:], count)
 	if empty {

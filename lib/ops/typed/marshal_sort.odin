@@ -31,12 +31,23 @@ Direct_Sorted_Structs :: struct {
 	allocator:    runtime.Allocator,
 }
 
+@(private = "file", require_results)
+direct_struct_key_less :: #force_inline proc "contextless" ($ORDER: Key_Order, a, b: string) -> bool {
+	// Native `.Written` (when `!HAS_STRUCT_PREP`) assumes length-first order matches wire-byte order (CBOR text strings).
+	when ORDER == .Length_First || ORDER == .Written {
+		return len(a) < len(b) || (len(a) == len(b) && a < b)
+	} else {
+		return a < b
+	}
+}
+
 // Builds per-struct sorted record blocks indexed by `struct_id`.
 // When `HAS_STRUCT_PREP` is true, reorders by `struct_sidx[struct_order_base(prep_view, struct_id)..]`;
-// otherwise insertion-sorts natively by `plan.meta[rec.meta].name` (`.Text` order).
+// otherwise insertion-sorts natively by `plan.meta[rec.meta].name` under `KEY_ORDER` (`.Text`, `.Length_First`, or `.Written`).
 @(private, require_results)
 direct_build_sorted_structs :: #force_no_inline proc(
 	$HAS_STRUCT_PREP: bool,
+	$KEY_ORDER: Key_Order,
 	ss: ^Direct_Sorted_Structs,
 	plan: ^Plan,
 	prep_view: $PV,
@@ -90,7 +101,7 @@ direct_build_sorted_structs :: #force_no_inline proc(
 		} else {
 			block := ([^]Record)(rec.first)
 			for i := 1; i < scount; i += 1 {
-				if plan.meta[block[i].meta].name < plan.meta[block[i - 1].meta].name {
+				if direct_struct_key_less(KEY_ORDER, plan.meta[block[i].meta].name, plan.meta[block[i - 1].meta].name) {
 					in_order = false
 					break
 				}
@@ -143,7 +154,7 @@ direct_build_sorted_structs :: #force_no_inline proc(
 				cur_rec := block[i]
 				cur_name := plan.meta[cur_rec.meta].name
 				j := i - 1
-				for j >= 0 && cur_name < plan.meta[sub[j].meta].name {
+				for j >= 0 && direct_struct_key_less(KEY_ORDER, cur_name, plan.meta[sub[j].meta].name) {
 					sub[j + 1] = sub[j]
 					j -= 1
 				}

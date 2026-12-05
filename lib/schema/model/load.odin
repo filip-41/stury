@@ -540,13 +540,7 @@ decode_scalar_common :: proc(e: ^Scalar_Env, tn: ^Type_Node, dest: rawptr, rule_
 
 	#partial switch tn.kind {
 	case .Bool, .Bool_Wide:
-		bv := vk == .True
-		switch tn.size {
-		case 1: (^bool)(dest)^ = bv
-		case 2: (^b16)(dest)^ = b16(bv)
-		case 4: (^b32)(dest)^ = b32(bv)
-		case 8: (^b64)(dest)^ = b64(bv)
-		}
+		typed.write_size(uintptr(dest), u64(vk == .True), tn.size)
 		return true
 	case .String, .Email, .Cstring, .Bytes, .Uuid, .Base64, .Hex:
 		if !scalar_check_string(e, rule_idx, text, at) { return false }
@@ -668,10 +662,10 @@ parse_int_decimal :: proc(tn: ^Type_Node, text: string, dest: rawptr) -> (small:
 	lim := LIMITS[int(tn.kind) - int(Type_Kind.I8)]
 	if rules.decimal_compare(d, rules.decimal_of(lim[0])) < 0 { return nil, .Below_Minimum }
 	if rules.decimal_compare(d, rules.decimal_of(lim[1])) > 0 { return nil, .Above_Maximum }
-	if tn.kind <= .I64 { iv, _ := rules.decimal_i64(d); small = iv; stream_store_int(uintptr(dest), u64(iv), tn.kind) } else {
+	if tn.kind <= .I64 { iv, _ := rules.decimal_i64(d); small = iv; typed.write_size(uintptr(dest), u64(iv), tn.size) } else {
 		uv, _ := rules.decimal_u64(d)
 		if uv <= u64(max(i64)) { small = i64(uv) }
-		stream_store_int(uintptr(dest), uv, tn.kind)
+		typed.write_size(uintptr(dest), uv, tn.size)
 	}
 	return small, .None
 }
@@ -679,26 +673,26 @@ parse_int_decimal :: proc(tn: ^Type_Node, text: string, dest: rawptr) -> (small:
 @(private)
 parse_enum_text :: proc(ei: ^Enum_Info, size: int, text: string, dest: rawptr, allow_decimal: bool) -> Error_Kind {
 	if ei.by_name {
-		for name, i in ei.names { if name == text { store_enum_value(dest, size, ei.values[i]); return .None } }
+		if v, ok := typed.enum_lookup_by_name(ei.names, ei.values, text); ok { typed.write_size(uintptr(dest), v, size); return .None }
 		return .Not_A_Member
 	}
 	if allow_decimal {
 		d := rules.decimal_of(text); if !rules.integral(d) { return .Wrong_Kind }
 		if ei.is_unsigned {
 			if uv, fits := rules.decimal_u64(d); fits {
-				for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
+				for ev in ei.values { if u64(ev) == uv { typed.write_size(uintptr(dest), uv, size); return .None } }
 			}
 		} else if iv, fits := rules.decimal_i64(d); fits {
-			for ev in ei.values { if ev == iv { store_enum_value(dest, size, iv); return .None } }
+			for ev in ei.values { if ev == iv { typed.write_size(uintptr(dest), u64(iv), size); return .None } }
 		}
 		return .Not_A_Member
 	}
 	if ei.is_unsigned {
 		uv, ok := strconv.parse_u64_of_base(text, 10); if !ok { return .Wrong_Kind }
-		for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
+		for ev in ei.values { if u64(ev) == uv { typed.write_size(uintptr(dest), uv, size); return .None } }
 	} else {
 		iv, ok := strconv.parse_i64_of_base(text, 10); if !ok { return .Wrong_Kind }
-		for ev in ei.values { if ev == iv { store_enum_value(dest, size, iv); return .None } }
+		for ev in ei.values { if ev == iv { typed.write_size(uintptr(dest), u64(iv), size); return .None } }
 	}
 	return .Not_A_Member
 }
@@ -727,9 +721,6 @@ decode_map_key :: proc(l: ^Loader, key_tn: ^Type_Node, text: string, dest: rawpt
 }
 
 @(private)
-store_enum_value :: proc(dest: rawptr, size: int, val: i64) { v := val; mem.copy(dest, &v, min(size, size_of(i64))) }
-
-@(private)
 decode_bit_set :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, rule_idx: i32, at: u64) {
 	if rules.value_kind(v) != .Array { _ = loader_fail(l, .Wrong_Kind, at, "", {type = tn.type, text = "array"}); return }
 	elems, ok := extract_array(v, l.scratch); if !ok { l.oom = true; return }
@@ -742,10 +733,10 @@ decode_bit_set :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr,
 		bit_val: i64; fail_kind := Error_Kind.None
 		if tn.enum_idx >= 0 && l.plan.enums[tn.enum_idx].by_name {
 			s, owned, sok := extract_string(l, elem, buf[:], false)
-			if !sok { fail_kind = .Wrong_Kind } else {
-				ei, found := &l.plan.enums[tn.enum_idx], false
-				for name, k in ei.names { if name == s { bit_val, found = ei.values[k], true; break } }
-				if !found { fail_kind = .Not_A_Member }
+			if !sok { fail_kind = .Wrong_Kind } else if ev, found := typed.enum_lookup_by_name(l.plan.enums[tn.enum_idx].names, l.plan.enums[tn.enum_idx].values, s); found {
+				bit_val = i64(ev)
+			} else {
+				fail_kind = .Not_A_Member
 			}
 			if owned { delete(s, l.scratch) }
 		} else {

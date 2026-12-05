@@ -871,22 +871,22 @@ store_number :: #force_inline proc "contextless" (kind: Read_Kind, n: spell.Numb
 	case .I8 ..= .I32, .U8 ..= .U64:
 		v := i64(n.bits)
 		if n.kind == .Int && v >= INT_LO[kind] && v <= INT_HI[kind] {
-			write_int(dest, n.bits, kind)
+			write_int(dest, n.bits, (u8(kind) - u8(Read_Kind.I8)) & 3)
 			return true
 		}
 	}
 	return false
 }
 
-// Writes the low bytes of `v` that an integer of `kind` holds at `dest`.
+// Writes the low `1 << log2_size` bytes (`log2_size` in `0..=3` for 1, 2, 4, 8 bytes) of `v` at `dest`.
 @(private)
-write_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, kind: Read_Kind) {
-	#partial switch kind {
-	case .I8, .U8:
+write_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, log2_size: u8) {
+	switch log2_size {
+	case 0:
 		(^u8)(dest)^ = u8(v)
-	case .I16, .U16:
+	case 1:
 		(^u16)(dest)^ = u16(v)
-	case .I32, .U32:
+	case 2:
 		(^u32)(dest)^ = u32(v)
 	case:
 		(^u64)(dest)^ = v

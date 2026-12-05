@@ -148,7 +148,7 @@ dump_mode :: #force_no_inline proc(
 ) -> bool {
 	NEEDS_COUNT :: !INDEFINITE
 
-	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, empty: bool, count: u64) -> ([^]u8, u32) #no_bounds_check {
+	open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 		major := u8(5) if is_obj else u8(4)
 		if empty {
 			return cbor_put_empty(p, major, INDEFINITE), 0

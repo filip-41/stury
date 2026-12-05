@@ -501,7 +501,7 @@ stream_loader_hook :: #force_inline proc "contextless" (
 		} else if sf.kind >= .I8 && sf.kind <= .U64 {
 			n := number(h.base[:h.src_len], t); v := i64(n.bits)
 			if n.kind != .Int || v < INT_MIN_TABLE[sf.kind] || v > INT_MAX_TABLE[sf.kind] { return stream_number_cold(h, s, t, sf, dest) }
-			stream_store_int(dest, n.bits, sf.kind)
+			stream_store_int(dest, n.bits, (u8(sf.kind) - u8(Type_Kind.I8)) & 3)
 			if sf.rule_idx > 0 {
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
 				if !leaf.fast { return stream_number_leaf_cold(h, s, t, sf, v) }
@@ -527,6 +527,16 @@ stream_loader_hook :: #force_inline proc "contextless" (
 	return s, .Next
 }
 
+@(private = "file")
+stream_store_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, log2_size: u8) {
+	switch log2_size {
+	case 0: (^u8)(dest)^ = u8(v)
+	case 1: (^u16)(dest)^ = u16(v)
+	case 2: (^u32)(dest)^ = u32(v)
+	case:   (^u64)(dest)^ = v
+	}
+}
+
 @(private, cold)
 stream_key_rest :: #force_no_inline proc "contextless" (h: ^Stream_Loader, k: ^Stream_Field, p: [^]u8, n: u64) -> bool #no_bounds_check {
 	return string(p[8:n - 8]) == h.frames[h.sp - 1].si.fields[k.field_idx].name[8:n - 8]
@@ -536,16 +546,6 @@ stream_key_rest :: #force_no_inline proc "contextless" (h: ^Stream_Loader, k: ^S
 // and send the load to the built document.
 @(private)
 stream_stopped :: #force_inline proc "contextless" (h: ^Stream_Loader) -> bool { return h.oom || h.budget.exceeded.kind != .None || (h.sink == nil && h.first.kind != .None && h.policy != .Last) }
-
-@(private)
-stream_store_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, kind: Type_Kind) {
-	#partial switch kind {
-	case .I8, .U8:   (^u8)(dest)^ = u8(v)
-	case .I16, .U16: (^u16)(dest)^ = u16(v)
-	case .I32, .U32: (^u32)(dest)^ = u32(v)
-	case:            (^u64)(dest)^ = v
-	}
-}
 
 @(private)
 stream_alloc_str :: #force_inline proc "contextless" (h: ^Stream_Loader, dest: uintptr, src: [^]u8, n: int) -> bool #no_bounds_check {

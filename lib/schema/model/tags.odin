@@ -33,44 +33,31 @@ SHARED_TAG :: "stury"
 // scanned for a `secret` flag, since a member is secret for every format.
 @(private)
 parse_format_tag :: proc(raw_tag, tag_key: string, scratch: runtime.Allocator) -> (ft: Format_Tag, err: runtime.Allocator_Error) {
-	val, found := typed.tag_lookup(raw_tag, tag_key)
-	from_stury := tag_key == SHARED_TAG
-	if !found && !from_stury { val, found = typed.tag_lookup(raw_tag, SHARED_TAG); from_stury = found }
-	if found && val == "-" { ft.skip = true; return }
-	i, escaped := 0, false
-	for ; i < len(val) && val[i] != ','; i += 1 { if val[i] == '\\' && i + 1 < len(val) { escaped = true; i += 1 } }
-	if from_stury && val[:i] == "secret" { ft.secret = true } else if escaped {
-		b := strings.builder_make(0, i, scratch) or_return
-		for k := 0; k < i; k += 1 { if val[k] == '\\' && k + 1 < i { k += 1 }; strings.write_byte(&b, val[k]) or_return }
-		ft.name, ft.has_name = strings.to_string(b), true
-	} else if i > 0 { ft.name, ft.has_name = val[:i], true }
-	for rest := val[min(i + 1, len(val)):]; len(rest) > 0; {
-		part := next_flag(&rest)
-		switch part {
-		case "":
-		case "omitempty": ft.omit_empty = true
-		case "omitunset": ft.omit_unset = true
-		case "required":  ft.required = true
-		case "unknown":   ft.unknown = true
-		case "secret":    ft.secret = true
-		case:             if ft.refused == "" { ft.refused = part }
+	if len(raw_tag) == 0 { return }
+	info, _ := typed.tag_parse(raw_tag, tag_key, allow_model_flags = true)
+	if !info.found { return }
+	if info.skip { ft.skip = true; return }
+	ft.refused, ft.omit_empty, ft.omit_unset, ft.required, ft.unknown, ft.secret = info.refused, info.omit_empty, info.omit_unset, info.required, info.unknown, info.secret
+	if info.from_stury && info.head == "secret" {
+		ft.secret = true
+	} else if info.escaped {
+		b := strings.builder_make(0, len(info.head), scratch) or_return
+		for k := 0; k < len(info.head); k += 1 {
+			if info.head[k] == '\\' && k + 1 < len(info.head) { k += 1 }
+			strings.write_byte(&b, info.head[k]) or_return
 		}
+		ft.name, ft.has_name = strings.to_string(b), true
+	} else if len(info.head) > 0 {
+		ft.name, ft.has_name = info.head, true
 	}
-	if !from_stury && !ft.secret {
-		if sval, sfound := typed.tag_lookup(raw_tag, SHARED_TAG); sfound {
-			for rest := sval; len(rest) > 0; { if next_flag(&rest) == "secret" { ft.secret = true; break } }
+	if !info.from_stury && !ft.secret {
+		if _, has_shared := typed.tag_lookup(raw_tag, SHARED_TAG); has_shared {
+			if sinfo, _ := typed.tag_parse(raw_tag, SHARED_TAG, allow_model_flags = true); sinfo.secret || sinfo.head == "secret" {
+				ft.secret = true
+			}
 		}
 	}
 	return
-}
-
-// The next comma-separated flag of `rest`, trimmed, which `rest` no longer holds.
-@(private)
-next_flag :: proc(rest: ^string) -> string {
-	comma := strings.index_byte(rest^, ',')
-	part := strings.trim_space(rest[:comma] if comma >= 0 else rest^)
-	rest^ = rest[comma + 1:] if comma >= 0 else ""
-	return part
 }
 
 // The types `kinds_along` is inside of, so a type that holds itself through pointers and unions ends the walk.
