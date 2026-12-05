@@ -1,6 +1,6 @@
 # stury command line
 
-`stury` runs jq 1.8.2 filters, stateless `--sql` queries, and RFC 9535 `--jsonpath` queries (with unified `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, and MessagePack. Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
+`stury` runs jq 1.8.2 filters, stateless `--sql` queries, and RFC 9535 `--jsonpath` queries (with unified `~<lang>(...)` cross-language embedding) over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences, CSV, TSV, plain DSV, TOML, YAML, XML, HTML, CBOR, MessagePack, Apache Arrow IPC, and Apache Parquet (with transparent `.gz` and `.zst` decompression). Messages start with `stury:` (filter errors use `jq:` where matching jq), and exit codes match jq ([Errors and exit codes](#errors-and-exit-codes)).
 
 On top of filter execution, `stury` provides six subcommands:
 
@@ -143,7 +143,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 
 #### Supported formats
 
-Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.lz`, `.zlib` for path matching — `.gz` gzip inputs are transparently decompressed, while other compression formats are rejected). Unknown extensions and stdin default to `json`.
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format (after stripping an optional compression suffix such as `.gz`, `.zst`, `.bz2`, `.xz`, `.lz4`, `.br`, `.lzma`, `.lz`, `.zlib` for path matching — `.gz` gzip and `.zst` Zstandard inputs are transparently decompressed with `--max-memory` enforcement, while other compression formats are rejected). Unknown extensions and stdin default to `json`.
 
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |
@@ -166,10 +166,13 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | CBOR strict specs | `cbor:preferred`, `cbor:deterministic`, `cbor:length_first` (also `-`/`_`) | — | Enforce preferred, RFC 8949 deterministic, or length-first canonical encoding. |
 | MessagePack | `msgpack`, `mpk`, `msgpk` | `.msgpack`, `.mpk` | MessagePack binary sequence (concatenated items). |
 | MessagePack compact | `msgpack:compact`, `msgpack-compact`, `msgpack_compact`, `mpk:compact` | — | Shortest-encoding MessagePack spec. |
+| Apache Arrow IPC | `arrow`, `feather`, `ipc`, `arrow:file` | `.arrow`, `.feather`, `.ipc` | Columnar Arrow IPC file (random-access, LZ4/Zstd body compression, rewrite-only). |
+| Apache Arrow IPC Stream | `arrow:stream`, `arrows` | `.arrows` | Streaming Arrow IPC encapsulated RecordBatches (rewrite-only). |
+| Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel, rewrite-only). |
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
 | Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
 
-Binary output (`--to cbor*`, `--to msgpack*`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets, and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
+Binary output (`--to cbor*`, `--to msgpack*`, `--to arrow*`, `--to parquet`) is refused with exit `2` when stdout is a terminal; redirect or pipe stdout instead. Text formatting flags (`-r`, `-j`, `--raw-output0`, `-a`, `-C`, `-c`, `--indent`, `--tab`, `--seq`) cannot be combined with binary or tabular `--to` targets, and `--to ndjson` refuses `--tab` or `--indent` values greater than `0`.
 
 #### Table and Markdown output (`--to table`, `--to markdown`)
 

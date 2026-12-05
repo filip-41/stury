@@ -263,7 +263,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
-		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, is_binary = e.binary)
+		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !ok {
 			if v.data_err {
 				hc.has_data_err = true
@@ -1128,7 +1128,7 @@ run_jq_each_files :: proc(
 			disp := "<stdin>" if p == "-" else p
 			sp, fr := detect_file_spec(o, p)
 			fe, _ := engine.entry_of_spec(sp)
-			v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = fe.binary)
+			v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe))
 			if !rok {
 				if v.data_err {
 					worst = max(worst, EXIT_RUNTIME)
@@ -1456,7 +1456,7 @@ run_jq_special :: proc(
 		}
 
 		single_doc_mode := e.tabular || (fr == .Single && e.id != .Json && e.family != .Yaml && e.family != .Cbor)
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = e.binary)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
 			has_open_err = true

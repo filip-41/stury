@@ -41,6 +41,8 @@ FORMAT_ID_XML     :: Format_Id(13) // 13: Xml
 FORMAT_ID_YAML    :: Format_Id(14) // 14..15: Yaml_1_2, Yaml_Merge
 FORMAT_ID_HTML    :: Format_Id(16) // 16..17: Html, Fragment
 FORMAT_ID_MSGPACK :: Format_Id(18) // 18..19: Msgpack, Compact
+FORMAT_ID_ARROW   :: Format_Id(20) // 20..21: File, Stream
+FORMAT_ID_PARQUET :: Format_Id(22) // 22: Parquet
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {

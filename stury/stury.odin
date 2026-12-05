@@ -18,7 +18,7 @@ import xsd_pkg "stury:lib/schema/xsd"
 // `stury:lib/ops/{write,edit,diff,css,typed}`, `stury:lib/schema/{check,ddl,schema,xsd}`, `stury:jq`, and `stury:jsonpath`.
 //
 // Design invariants:
-// - One concrete, non-generic `Document` across every format (JSON, TOML, XML, DSV, CBOR, YAML, HTML, MessagePack).
+// - One concrete, non-generic `Document` across every format (JSON, TOML, XML, DSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet).
 // - Facts belong to the document, not its format: `doc_facts`, `comments`, `attributes`, and `namespace` inspect any document.
 // - Per-spec dead-stripping works via direct format packages (e.g. `json.build`, `cbor.unmarshal`), whereas `stury.*`
 //   routes dynamically through the `engine` registry across all registered formats.

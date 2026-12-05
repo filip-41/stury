@@ -926,3 +926,82 @@ match_bool_word :: #force_inline proc "contextless" (base: [^]u8, lo, hi_len: u6
 	}
 	return false, false
 }
+
+// Replays a built `tape.Document` subtree into `text_hook` for formats (such as columnar formats) whose `unmarshal`
+// walks a materialized `tape.Document` (including `Tabular_Ext` virtual keys).
+emit_doc_subtree :: proc(
+	doc: ^tape.Document,
+	at: tape.Node_Index,
+	h: ^Text_Reader,
+	regs: ^hook.Regs,
+	act: ^hook.Action,
+	$num_fn: proc "contextless" ([]u8, tape.Node) -> spell.Number,
+	a: runtime.Allocator,
+	err_out: ^tape.Error,
+) {
+	n := doc.nodes[at]
+	if n.kind == .Array {
+		regs^, act^ = text_hook(h, regs^, {lo = n.lo, n = n.n, kind = .Array, role = .Value}, num_fn)
+		if act^ == .Stop { return }
+		if act^ == .Skip || act^ == .Rest {
+			regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+			return
+		}
+		r := tape.Reader{doc = doc}
+		it, p, cerr := tape.children(r, at, a)
+		if cerr != nil {
+			err_out^ = cerr
+			act^ = .Stop
+			return
+		}
+		if p != .Found {
+			regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+			return
+		}
+		defer tape.destroy_children(&it)
+		for {
+			_, child, cp := tape.next_child(r, &it)
+			if cp != .Found { break }
+			emit_doc_subtree(doc, child, h, regs, act, num_fn, a, err_out)
+			if act^ == .Stop { return }
+			if act^ == .Rest { break }
+		}
+		regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+		return
+	}
+	if n.kind == .Object {
+		regs^, act^ = text_hook(h, regs^, {lo = n.lo, n = n.n, kind = .Object, role = .Value}, num_fn)
+		if act^ == .Stop { return }
+		if act^ == .Skip || act^ == .Rest {
+			regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+			return
+		}
+		r := tape.Reader{doc = doc}
+		it, p, cerr := tape.children(r, at, a)
+		if cerr != nil {
+			err_out^ = cerr
+			act^ = .Stop
+			return
+		}
+		if p != .Found {
+			regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+			return
+		}
+		defer tape.destroy_children(&it)
+		for {
+			key, child, cp := tape.next_child(r, &it)
+			if cp != .Found { break }
+			key_tok := tape.cell_key(r, it) if key == tape.NO_NODE else doc.nodes[key]
+			regs^, act^ = text_hook(h, regs^, {lo = key_tok.lo, n = key_tok.n, kind = .String, role = .Key, spelling = key_tok.spelling}, num_fn)
+			if act^ == .Stop { return }
+			if act^ == .Skip { continue }
+			if act^ == .Rest { break }
+			emit_doc_subtree(doc, child, h, regs, act, num_fn, a, err_out)
+			if act^ == .Stop { return }
+			if act^ == .Rest { break }
+		}
+		regs^, act^ = text_hook(h, regs^, {kind = .End, role = .Value}, num_fn)
+		return
+	}
+	regs^, act^ = text_hook(h, regs^, n, num_fn)
+}

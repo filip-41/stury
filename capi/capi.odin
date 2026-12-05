@@ -37,6 +37,9 @@ STURY_FORMAT_HTML               :: u32(15)
 STURY_FORMAT_HTML_FRAGMENT      :: u32(16)
 STURY_FORMAT_MSGPACK            :: u32(17)
 STURY_FORMAT_MSGPACK_COMPACT    :: u32(18)
+STURY_FORMAT_ARROW              :: u32(19)
+STURY_FORMAT_ARROW_STREAM       :: u32(20)
+STURY_FORMAT_PARQUET            :: u32(21)
 FORMAT_UNKNOWN :: u32(255)
 
 STURY_CAP_REWALK       :: u32(1) << 0
@@ -101,7 +104,7 @@ Arena :: struct {
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
-#assert(len(engine.Format_Id) == 19)
+#assert(len(engine.Format_Id) == 22)
 #assert(len(tape.Cap) == 5)
 #assert(len(tape.Fact_Kind) == 17)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
@@ -166,6 +169,9 @@ format_id_from_c :: proc "contextless" (v: u32) -> (id: engine.Format_Id, ok: bo
 	case STURY_FORMAT_HTML_FRAGMENT:      return .Html_Fragment, true
 	case STURY_FORMAT_MSGPACK:            return .Msgpack, true
 	case STURY_FORMAT_MSGPACK_COMPACT:    return .Msgpack_Compact, true
+	case STURY_FORMAT_ARROW:              return .Arrow, true
+	case STURY_FORMAT_ARROW_STREAM:       return .Arrow_Stream, true
+	case STURY_FORMAT_PARQUET:            return .Parquet, true
 	}
 	return {}, false
 }
@@ -192,6 +198,9 @@ format_id_to_c :: proc "contextless" (id: engine.Format_Id) -> u32 {
 	case .Html_Fragment:      return STURY_FORMAT_HTML_FRAGMENT
 	case .Msgpack:            return STURY_FORMAT_MSGPACK
 	case .Msgpack_Compact:    return STURY_FORMAT_MSGPACK_COMPACT
+	case .Arrow:              return STURY_FORMAT_ARROW
+	case .Arrow_Stream:       return STURY_FORMAT_ARROW_STREAM
+	case .Parquet:            return STURY_FORMAT_PARQUET
 	}
 	return FORMAT_UNKNOWN
 }

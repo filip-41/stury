@@ -96,8 +96,12 @@ Layout :: struct {
 	defined:   map[string]struct{},
 	opens:     [^]Put_Open,
 	open_n:    int,
-	open_held: int,
-	epoch_ts:  [32]u8,
+	open_held:  int,
+	epoch_ts:   [32]u8,
+	cell_key:   tape.Token,
+	cell_name:  string,
+	cell_at:    tape.Node_Index,
+	cell_named: bool,
 }
 
 @(private)
@@ -649,6 +653,7 @@ put_block_open :: proc(l: ^Layout, node: tape.Node_Index, pr: Properties, ctx: C
 
 @(private = "file", cold)
 skip_foreign_key_facts :: #force_no_inline proc(l: ^Layout, key: tape.Node_Index) {
+	if key == tape.NO_NODE { return }
 	for f in tape.facts_of(l.w.doc, key) {
 		if f.kind != .Style { l.skipped += {f.kind} }
 	}
@@ -794,15 +799,47 @@ members_of :: proc(l: ^Layout, node: tape.Node_Index) -> (m: Members, ok: bool) 
 	}
 	c := yaml_children(l, node) or_return
 	defer tape.destroy_children(&c)
+	if intrinsics.expect(c.keys_n != 0, false) {
+		return members_of_tabular(l, node, &c)
+	}
 	lo := len(l.members)
 	for {
 		key, val, p := tape.next_child(l.w.reader, &c, .Group)
 		if p != .Found { break }
-		if (key == tape.NO_NODE && c.keys_n != 0) || l.w.nodes[key].kind > .Plain {
+		if key == tape.NO_NODE || l.w.nodes[key].kind > .Plain {
 			release_members(l, lo)
 			return {}, refuse(l, node if key == tape.NO_NODE else key, .No_Spelling)
 		}
 		raw_name, tok := write.text_of(&l.w, key)
+		if !tok { release_members(l, lo); return {}, false }
+		name, err := strings.clone(raw_name, l.members.allocator)
+		if err != nil { l.w.err = err; release_members(l, lo); return {}, false }
+		if _, aerr := append(&l.members, Member{key, val, name}); aerr != nil {
+			delete(name, l.members.allocator); l.w.err = aerr; release_members(l, lo); return {}, false
+		}
+	}
+	hi := len(l.members)
+	slice.stable_sort_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
+	return Members{direct = false, Sorted = {lo = lo, hi = hi, at = lo}}, true
+}
+
+@(private, cold)
+members_of_tabular :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, c: ^tape.Children) -> (m: Members, ok: bool) {
+	lo := len(l.members)
+	for {
+		key, val, p := tape.next_child(l.w.reader, c, .Group)
+		if p != .Found { break }
+		raw_name: string
+		tok: bool
+		if key == tape.NO_NODE {
+			raw_name, tok = write.text_of_token(&l.w, tape.cell_key(l.w.reader, c^))
+		} else {
+			if l.w.nodes[key].kind > .Plain {
+				release_members(l, lo)
+				return {}, refuse(l, key, .No_Spelling)
+			}
+			raw_name, tok = write.text_of(&l.w, key)
+		}
 		if !tok { release_members(l, lo); return {}, false }
 		name, err := strings.clone(raw_name, l.members.allocator)
 		if err != nil { l.w.err = err; release_members(l, lo); return {}, false }
@@ -828,12 +865,23 @@ members_next :: proc(l: ^Layout, o: ^Put_Open) -> (Member, bool) {
 		}
 		key, val, p := tape.next_child(l.w.reader, &mem.Direct.c, .Group)
 		if p != .Found { return {}, false }
-		if key == tape.NO_NODE { _ = refuse(l, val, .No_Spelling); return {}, false }
+		if key == tape.NO_NODE {
+			if mem.Direct.c.keys_n == 0 { _ = refuse(l, val, .No_Spelling); return {}, false }
+			l.cell_key = tape.cell_key(l.w.reader, mem.Direct.c)
+			l.cell_at = val
+			l.cell_named = false
+			return {key = tape.NO_NODE, value = val}, true
+		}
 		return {key = key, value = val}, true
 	}
 	if mem.Sorted.at >= mem.Sorted.hi { release_members(l, mem.Sorted.lo); return {}, false }
 	item := l.members[mem.Sorted.at]
 	mem.Sorted.at += 1
+	if intrinsics.expect(item.key == tape.NO_NODE, false) {
+		l.cell_name = item.name
+		l.cell_at = item.value
+		l.cell_named = true
+	}
 	return item, true
 }
 

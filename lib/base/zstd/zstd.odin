@@ -1,0 +1,413 @@
+package zstd
+
+import "base:intrinsics"
+import "base:runtime"
+
+// Pure-Odin, freestanding, allocation-bounded RFC 8878 Zstandard decoder.
+// Zero `core:os`, zero `context.temp_allocator`, zero global mutable state, zero RTTI.
+// Supports concatenated multi-frame streams, skippable frames, Raw/RLE/Compressed blocks,
+// 1-stream & 4-stream Huffman literals, Treeless Huffman reuse, Predefined/RLE/FSE/Repeat sequence tables,
+// Content_Checksum (XXH64 low 32 bits), and strict decompression-bomb bounds.
+
+MAGIC :: u32(0xFD2FB528)
+@(private)
+SKIPPABLE_MAGIC_LO :: u32(0x184D2A50)
+@(private)
+SKIPPABLE_MAGIC_HI :: u32(0x184D2A5F)
+
+DEFAULT_MAX_WINDOW_SIZE :: u64(128 * 1024 * 1024) // 128 MiB RFC 8878 recommended decoder cap
+
+Error :: enum u8 {
+	None,
+	Truncated_Input,
+	Bad_Magic,
+	Malformed_Header,
+	Malformed_Block,
+	Malformed_Literals,
+	Malformed_Huffman,
+	Malformed_Fse,
+	Malformed_Sequences,
+	Checksum_Mismatch,
+	Content_Size_Mismatch,
+	Unsupported_Dictionary,
+	Window_Too_Large,
+	Output_Limit_Exceeded,
+	Out_Of_Memory,
+}
+
+Options :: struct {
+	// Maximum total decompressed bytes across all frames (0 = unlimited unless `enforce_output_limit` is true).
+	max_output_size:      u64,
+	// When true, enforces `max_output_size` even when it is 0 (rejecting any non-empty decompressed output).
+	enforce_output_limit: bool,
+	// Maximum permitted window size per frame (0 = `DEFAULT_MAX_WINDOW_SIZE`, 128 MiB).
+	max_window_size:      u64,
+	// Optional maximum expansion ratio `output / input` above a 64 KiB floor (0 = disabled).
+	max_ratio:            u64,
+}
+
+// Reusable Zstandard decoder holding scratch tables and a lazily grown literal buffer across frames/pages.
+Decoder :: struct {
+	st:        ^Frame_State,
+	allocator: runtime.Allocator,
+}
+
+@(require_results)
+decoder_init :: proc(allocator := context.allocator) -> (d: Decoder, err: Error) {
+	st, serr := new(Frame_State, allocator)
+	if serr != nil {
+		return {}, .Out_Of_Memory
+	}
+	frame_state_init(st, allocator)
+	return Decoder{st = st, allocator = allocator}, .None
+}
+
+decoder_destroy :: proc(d: ^Decoder) {
+	if d.st != nil {
+		frame_state_destroy(d.st)
+		free(d.st, d.allocator)
+		d.st = nil
+	}
+}
+
+// Reports whether `src` begins with the RFC 8878 Zstandard frame magic (`28 B5 2F FD`).
+@(require_results)
+is_zstd_magic :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
+	return len(src) >= 4 && src[0] == 0x28 && src[1] == 0xB5 && src[2] == 0x2F && src[3] == 0xFD
+}
+
+// Reports whether `src` begins with a Zstandard frame magic or a skippable frame magic.
+@(require_results)
+is_frame_magic :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
+	if len(src) < 4 {
+		return false
+	}
+	m := u32(intrinsics.unaligned_load((^u32le)(raw_data(src))))
+	return m == MAGIC || (m >= SKIPPABLE_MAGIC_LO && m <= SKIPPABLE_MAGIC_HI)
+}
+
+// Decompresses one or more concatenated Zstandard frames from `src` into a newly allocated slice.
+@(require_results)
+decompress :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> (out: []u8, err: Error) {
+	buf := make([dynamic]u8, allocator)
+	err = decompress_into(&buf, src, opts, allocator)
+	if err != .None {
+		delete(buf)
+		return nil, err
+	}
+	shrink(&buf)
+	return buf[:], .None
+}
+
+// Decompresses one or more concatenated Zstandard frames from `src`, appending into `out`.
+// On error, `out` is truncated back to its initial length and all scratch memory is freed.
+@(require_results)
+decompress_into :: proc(out: ^[dynamic]u8, src: []u8, opts := Options{}, scratch_allocator := context.allocator) -> (err: Error) {
+	d, derr := decoder_init(scratch_allocator)
+	if derr != .None {
+		return derr
+	}
+	defer decoder_destroy(&d)
+	return decoder_decompress_into(&d, out, src, opts)
+}
+
+// Decompresses one or more concatenated Zstandard frames using a reusable `Decoder`.
+@(require_results)
+decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts := Options{}) -> (err: Error) {
+	if d == nil || d.st == nil {
+		return .Out_Of_Memory
+	}
+	if len(src) == 0 {
+		return .Truncated_Input
+	}
+	init_len := len(out^)
+	defer if err != .None {
+		resize(out, init_len)
+	}
+
+	has_limit := opts.enforce_output_limit || opts.max_output_size > 0
+	eff_limit := opts.max_output_size
+	if opts.max_ratio > 0 {
+		RATIO_FLOOR :: u64(64 * 1024)
+		ratio_cap: u64
+		if u64(len(src)) > max(u64) / opts.max_ratio {
+			ratio_cap = max(u64)
+		} else {
+			ratio_cap = max(u64(len(src)) * opts.max_ratio, RATIO_FLOOR)
+		}
+		if !has_limit || ratio_cap < eff_limit {
+			eff_limit = ratio_cap
+			has_limit = true
+		}
+	}
+	max_win := opts.max_window_size if opts.max_window_size > 0 else DEFAULT_MAX_WINDOW_SIZE
+	st := d.st
+
+	max_total: u64
+	if has_limit {
+		if eff_limit > max(u64) - u64(init_len) {
+			max_total = max(u64)
+		} else {
+			max_total = u64(init_len) + eff_limit
+		}
+	}
+
+	pos := 0
+	frames := 0
+	for pos < len(src) {
+		if pos + 4 > len(src) {
+			return .Truncated_Input
+		}
+		magic := u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:])))
+		pos += 4
+
+		// Skippable frame (RFC 8878 §3.1.2).
+		if magic >= SKIPPABLE_MAGIC_LO && magic <= SKIPPABLE_MAGIC_HI {
+			if pos + 4 > len(src) {
+				return .Truncated_Input
+			}
+			skip_len := u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:]))))
+			pos += 4
+			if skip_len > u64(len(src) - pos) {
+				return .Truncated_Input
+			}
+			pos += int(skip_len)
+			frames += 1
+			continue
+		}
+
+		if magic != MAGIC {
+			return .Bad_Magic
+		}
+		frames += 1
+
+		// Parse Frame_Header (RFC 8878 §3.1.1.1).
+		if pos >= len(src) {
+			return .Truncated_Input
+		}
+		fhd := src[pos]
+		pos += 1
+		if (fhd & 0x08) != 0 {
+			// Bit 3 (Reserved_Bit) MUST be 0 per RFC 8878 §3.1.1.1.1; Bit 4 (Unused_Bit) is ignored by decoders.
+			return .Malformed_Header
+		}
+		fcs_flag := (fhd >> 6) & 3
+		single_segment := (fhd & 0x20) != 0
+		has_checksum := (fhd & 0x04) != 0
+		dict_flag := fhd & 0x03
+
+		window_size: u64
+		if !single_segment {
+			if pos >= len(src) {
+				return .Truncated_Input
+			}
+			wd := src[pos]
+			pos += 1
+			exp := uint(wd >> 3)
+			mant := u64(wd & 7)
+			if exp + 10 >= 63 {
+				return .Window_Too_Large
+			}
+			base := u64(1) << (10 + exp)
+			window_size = base + (base >> 3) * mant
+			if window_size > max_win {
+				return .Window_Too_Large
+			}
+		}
+
+		dict_bytes := 0
+		switch dict_flag {
+		case 0: dict_bytes = 0
+		case 1: dict_bytes = 1
+		case 2: dict_bytes = 2
+		case 3: dict_bytes = 4
+		}
+		if dict_bytes > 0 {
+			if pos + dict_bytes > len(src) {
+				return .Truncated_Input
+			}
+			dict_id: u32
+			switch dict_bytes {
+			case 1: dict_id = u32(src[pos])
+			case 2: dict_id = u32(u16(intrinsics.unaligned_load((^u16le)(raw_data(src)[pos:]))))
+			case 4: dict_id = u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:])))
+			}
+			pos += dict_bytes
+			if dict_id != 0 {
+				return .Unsupported_Dictionary
+			}
+		}
+
+		has_fcs := false
+		fcs := u64(0)
+		switch fcs_flag {
+		case 0:
+			if single_segment {
+				if pos >= len(src) { return .Truncated_Input }
+				fcs = u64(src[pos])
+				pos += 1
+				has_fcs = true
+			}
+		case 1:
+			if pos + 2 > len(src) { return .Truncated_Input }
+			fcs = u64(u16(intrinsics.unaligned_load((^u16le)(raw_data(src)[pos:])))) + 256
+			pos += 2
+			has_fcs = true
+		case 2:
+			if pos + 4 > len(src) { return .Truncated_Input }
+			fcs = u64(u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:]))))
+			pos += 4
+			has_fcs = true
+		case 3:
+			if pos + 8 > len(src) { return .Truncated_Input }
+			fcs = u64(intrinsics.unaligned_load((^u64le)(raw_data(src)[pos:])))
+			pos += 8
+			has_fcs = true
+		}
+
+		if single_segment {
+			window_size = fcs
+			if window_size > max_win {
+				return .Window_Too_Large
+			}
+		}
+
+		frame_start := len(out^)
+		if has_fcs {
+			if has_limit && (u64(frame_start - init_len) > eff_limit || fcs > eff_limit - u64(frame_start - init_len)) {
+				return .Output_Limit_Exceeded
+			}
+			// Pre-reserve safely (capped at 16 MiB per single hint so a corrupt header with large fcs cannot OOM upfront).
+			hint := min(fcs, u64(16 * 1024 * 1024))
+			if hint > 0 && u64(frame_start) <= u64(max(int)) - hint && u64(cap(out^)) < u64(frame_start) + hint {
+				if rerr := reserve(out, frame_start + int(hint)); rerr != nil {
+					return .Out_Of_Memory
+				}
+			}
+		}
+
+		max_block_out := int(min(window_size, u64(MAX_BLOCK_SIZE)))
+		frame_state_reset(st)
+
+		// Decode blocks until `Last_Block == 1`.
+		for {
+			if pos + 3 > len(src) {
+				return .Truncated_Input
+			}
+			bh := u32(src[pos]) | (u32(src[pos + 1]) << 8) | (u32(src[pos + 2]) << 16)
+			pos += 3
+
+			last_block := (bh & 1) != 0
+			block_type := (bh >> 1) & 3
+			block_size := int(bh >> 3)
+
+			switch block_type {
+			case 0: // Raw_Block
+				if block_size > max_block_out {
+					return .Malformed_Block
+				}
+				if pos + block_size > len(src) {
+					return .Truncated_Input
+				}
+				if has_limit && (u64(block_size) > max_total || u64(len(out^)) > max_total - u64(block_size)) {
+					return .Output_Limit_Exceeded
+				}
+				if block_size > 0 {
+					if _, aerr := append(out, ..src[pos:][:block_size]); aerr != nil {
+						return .Out_Of_Memory
+					}
+					pos += block_size
+				}
+			case 1: // RLE_Block
+				if block_size > max_block_out {
+					return .Malformed_Block
+				}
+				if pos + 1 > len(src) {
+					return .Truncated_Input
+				}
+				b := src[pos]
+				pos += 1
+				if has_limit && (u64(block_size) > max_total || u64(len(out^)) > max_total - u64(block_size)) {
+					return .Output_Limit_Exceeded
+				}
+				if block_size > 0 {
+					old_len := len(out^)
+					if rerr := resize(out, old_len + block_size); rerr != nil {
+						return .Out_Of_Memory
+					}
+					for k in old_len ..< old_len + block_size {
+						out[k] = b
+					}
+				}
+			case 2: // Compressed_Block
+				if block_size > max_block_out || block_size == 0 {
+					return .Malformed_Block
+				}
+				if pos + block_size > len(src) {
+					return .Truncated_Input
+				}
+				if berr := decode_compressed_block(st, src[pos:][:block_size], out, frame_start, window_size, max_block_out, has_limit, max_total); berr != .None {
+					return berr
+				}
+				pos += block_size
+			case 3: // Reserved
+				return .Malformed_Block
+			}
+
+			if has_fcs && u64(len(out^) - frame_start) > fcs {
+				return .Content_Size_Mismatch
+			}
+			if last_block {
+				break
+			}
+		}
+
+		frame_decoded := out^[frame_start:]
+		if has_fcs && u64(len(frame_decoded)) != fcs {
+			return .Content_Size_Mismatch
+		}
+		if has_checksum {
+			if pos + 4 > len(src) {
+				return .Truncated_Input
+			}
+			want := u32(intrinsics.unaligned_load((^u32le)(raw_data(src)[pos:])))
+			pos += 4
+			if xxh64_checksum32(frame_decoded) != want {
+				return .Checksum_Mismatch
+			}
+		}
+	}
+
+	return .None if frames > 0 else .Truncated_Input
+}
+
+// Convenience helper for Parquet/Arrow pages where the exact uncompressed size is known from page metadata.
+@(require_results)
+decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scratch_allocator := context.allocator, opts := Options{}) -> Error {
+	d, derr := decoder_init(scratch_allocator)
+	if derr != .None {
+		return derr
+	}
+	defer decoder_destroy(&d)
+	return decoder_decompress_exact(&d, src, expected_size, dst, opts)
+}
+
+// Reuses `d` across pages when the exact uncompressed size is known from page metadata.
+@(require_results)
+decoder_decompress_exact :: proc(d: ^Decoder, src: []u8, expected_size: int, dst: ^[dynamic]u8, opts := Options{}) -> Error {
+	if expected_size < 0 {
+		return .Output_Limit_Exceeded
+	}
+	clear(dst)
+	eff := opts
+	eff.max_output_size = u64(expected_size)
+	eff.enforce_output_limit = true
+	if err := decoder_decompress_into(d, dst, src, eff); err != .None {
+		return err
+	}
+	if len(dst^) != expected_size {
+		clear(dst)
+		return .Content_Size_Mismatch
+	}
+	return .None
+}

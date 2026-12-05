@@ -702,7 +702,7 @@ load_shared_aux :: proc(
 		}
 		sp = promote_yaml_spec(o, sp)
 		w_entry, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = w_entry.binary)
+		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(w_entry))
 		if !rok {
 			for k in 0 ..< i { input_view_release(&views[k]) }
 			delete(views, alloc)

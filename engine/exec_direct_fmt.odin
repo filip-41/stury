@@ -278,7 +278,17 @@ append_node_dedup_json :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Do
 			} else {
 				kn := doc.nodes[key]
 				if kn.kind == .String || kn.kind == .Plain {
-					append_node_compact_json(buf, doc, key, scratch, alloc, dups) or_return
+					if doc.format != nil && .Binary in doc.format.caps {
+						ok, derr := append_node_json_decoded(buf, doc, key, scratch)
+						if derr != nil {
+							return derr
+						}
+						if !ok {
+							return write.Refused{node = key, why = .No_Spelling}
+						}
+					} else {
+						append_node_compact_json(buf, doc, key, scratch, alloc, dups) or_return
+					}
 				} else {
 					return write.Refused{node = key, why = .No_Spelling}
 				}

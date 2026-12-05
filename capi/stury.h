@@ -80,6 +80,9 @@ enum {
     STURY_FORMAT_HTML_FRAGMENT      = 16,
     STURY_FORMAT_MSGPACK            = 17,
     STURY_FORMAT_MSGPACK_COMPACT    = 18,
+    STURY_FORMAT_ARROW              = 19,
+    STURY_FORMAT_ARROW_STREAM       = 20,
+    STURY_FORMAT_PARQUET            = 21,
     STURY_FORMAT_UNKNOWN            = 255
 };
 

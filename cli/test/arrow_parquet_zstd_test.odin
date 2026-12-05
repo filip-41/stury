@@ -1,0 +1,314 @@
+package cli_tests
+
+import "base:intrinsics"
+import "core:strings"
+import "core:testing"
+import "stury:testkit"
+
+// Encodes `raw` as a valid single-frame RFC 8878 Zstandard stream (Raw_Block or RLE_Block).
+@(private = "file")
+make_zstd_bytes :: proc(raw: []u8, use_rle := false, alloc := context.allocator) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	append(&out, 0x28, 0xB5, 0x2F, 0xFD) // RFC 8878 Magic
+	append(&out, 0xA0)                   // Single_Segment=1, FCS=4B u32le
+	fcs: [4]u8
+	intrinsics.unaligned_store((^u32le)(&fcs[0]), u32le(u32(len(raw))))
+	append(&out, ..fcs[:])
+
+	if len(raw) == 0 {
+		append(&out, 0x01, 0x00, 0x00)
+		return out[:]
+	}
+	if use_rle {
+		b0 := raw[0]
+		uniform := true
+		for b in raw[1:] {
+			if b != b0 { uniform = false; break }
+		}
+		if uniform {
+			pos := 0
+			for pos < len(raw) {
+				chunk := min(len(raw) - pos, 128 * 1024)
+				last := u32(1) if pos + chunk >= len(raw) else u32(0)
+				bh := last | (u32(1) << 1) | (u32(chunk) << 3)
+				append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF), b0)
+				pos += chunk
+			}
+			return out[:]
+		}
+	}
+	pos := 0
+	for pos < len(raw) {
+		chunk := min(len(raw) - pos, 128 * 1024)
+		last := u32(1) if pos + chunk >= len(raw) else u32(0)
+		bh := last | (u32(chunk) << 3)
+		append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
+		append(&out, ..raw[pos:][:chunk])
+		pos += chunk
+	}
+	return out[:]
+}
+
+@(test)
+cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src := `[{"id":1,"city":"Prague","temp":18.5},{"id":2,"city":"Oslo","temp":7.0},{"id":3,"city":"Rome","temp":24.25}]`
+	json_f := write_tmp_file(t, dir, "cities.json", transmute([]u8)src); defer delete(json_f)
+
+	// 1. `fmt --to parquet` and `fmt --to arrow` and `fmt --to arrow:stream`.
+	rpq := invoke({"fmt", "--to", "parquet", json_f}); defer run_out_destroy(&rpq)
+	testing.expect_value(t, rpq.code, 0)
+	testing.expect(t, len(rpq.stdout) >= 12 && rpq.stdout[:4] == "PAR1" && rpq.stdout[len(rpq.stdout) - 4:] == "PAR1")
+	pq_f := write_tmp_file(t, dir, "cities.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+	raf := invoke({"fmt", "--to", "arrow", pq_f}); defer run_out_destroy(&raf)
+	testing.expect_value(t, raf.code, 0)
+	testing.expect(t, len(raf.stdout) >= 16 && raf.stdout[:6] == "ARROW1" && raf.stdout[len(raf.stdout) - 6:] == "ARROW1")
+	af_f := write_tmp_file(t, dir, "cities.arrow", transmute([]u8)raf.stdout); defer delete(af_f)
+
+	ras := invoke({"fmt", "--to", "arrow:stream", af_f}); defer run_out_destroy(&ras)
+	testing.expect_value(t, ras.code, 0)
+	as_f := write_tmp_file(t, dir, "cities.arrows", transmute([]u8)ras.stdout); defer delete(as_f)
+
+	// 2. `check` on Parquet, Arrow File, Arrow Stream.
+	for path in ([3]string{pq_f, af_f, as_f}) {
+		rc := invoke({"check", path}); defer run_out_destroy(&rc)
+		testing.expectf(t, rc.code == 0, "check %s failed: %s", path, rc.stderr)
+	}
+
+	// 3. jq & JSONPath queries over Parquet and Arrow (auto-detected by extension and by magic on stdin!).
+	rq1 := invoke({"-c", "[.[] | select(.temp > 15) | .city]", pq_f}); defer run_out_destroy(&rq1)
+	testing.expect_value(t, rq1.code, 0)
+	testing.expect_value(t, rq1.stdout, `["Prague","Rome"]` + "\n")
+
+	rq2 := invoke({"-c", "--jsonpath", "$[?@.temp > 20].city", af_f}); defer run_out_destroy(&rq2)
+	testing.expect_value(t, rq2.code, 0)
+	testing.expect_value(t, rq2.stdout, `"Rome"` + "\n")
+
+	// Read Parquet from stdin with `--from parquet`!
+	rq_stdin := invoke({"-c", "--from", "parquet", ".[0].city"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&rq_stdin)
+	testing.expect_value(t, rq_stdin.code, 0)
+	testing.expect_value(t, rq_stdin.stdout, `"Prague"` + "\n")
+
+	// 4. `diff` across Parquet and Arrow reports identical content (exit 0).
+	rdiff := invoke({"diff", pq_f, af_f}); defer run_out_destroy(&rdiff)
+	testing.expect_value(t, rdiff.code, 0)
+
+	// 5. `schema infer` on Parquet -> `schema check` on Arrow!
+	rinf := invoke({"schema", "infer", pq_f}); defer run_out_destroy(&rinf)
+	testing.expect_value(t, rinf.code, 0)
+	sc_f := write_tmp_file(t, dir, "cities.schema.json", transmute([]u8)rinf.stdout); defer delete(sc_f)
+
+	rschk := invoke({"schema", "check", "--schema", sc_f, af_f}); defer run_out_destroy(&rschk)
+	testing.expect_value(t, rschk.code, 0)
+
+	// 6. `--explain` shows `Apache Parquet` / `Apache Arrow IPC` and `scan` route for column-pruned query on stderr!
+	rexp := invoke({"--explain", ".[] | .city", pq_f}); defer run_out_destroy(&rexp)
+	testing.expect_value(t, rexp.code, 0)
+	testing.expect(t, strings.contains(rexp.stderr, "Apache Parquet"), rexp.stderr)
+	testing.expect(t, strings.contains(rexp.stderr, "route: scan"), rexp.stderr)
+
+	// 7. Binary TTY guard refuses raw Parquet/Arrow output to terminal.
+	rtty := invoke({"--to", "parquet", ".", json_f}, stdout_tty = true); defer run_out_destroy(&rtty)
+	testing.expect_value(t, rtty.code, 2)
+	testing.expect(t, strings.contains(rtty.stderr, "Parquet"), rtty.stderr)
+
+	// 8. `edit` refuses lossless edit on rewrite-only Parquet cleanly.
+	redit := invoke({"edit", ".[0].id = 99", pq_f}); defer run_out_destroy(&redit)
+	testing.expect(t, redit.code != 0)
+	testing.expect(t, len(redit.stderr) > 0)
+
+	// 9. `fmt --to yaml` works directly from Parquet, Arrow File, and Arrow Stream (tabular extension).
+	for path in ([3]string{pq_f, af_f, as_f}) {
+		ry := invoke({"fmt", "--to", "yaml", "--sort-keys", path}); defer run_out_destroy(&ry)
+		testing.expectf(t, ry.code == 0, "fmt --to yaml %s failed: %s", path, ry.stderr)
+		testing.expect(t, strings.contains(ry.stdout, "city: Prague"), ry.stdout)
+		testing.expect(t, strings.contains(ry.stdout, "temp: 18.5"), ry.stdout)
+	}
+
+	// 10. Empty object key `[{"": 1}]` roundtrips through Arrow and Parquet cleanly.
+	for fmt_name in ([2]string{"arrow", "parquet"}) {
+		rempty := invoke({"fmt", "--from", "json", "--to", fmt_name}, transmute([]u8)string(`[{"":1}]`))
+		defer run_out_destroy(&rempty)
+		testing.expectf(t, rempty.code == 0, "empty key to %s failed: %s", fmt_name, rempty.stderr)
+		rback := invoke({"-c", "--from", fmt_name, ".[0][\"\"]"}, transmute([]u8)rempty.stdout)
+		defer run_out_destroy(&rback)
+		testing.expect_value(t, rback.code, 0)
+		testing.expect_value(t, rback.stdout, "1\n")
+	}
+
+	// 11. Stdin `.zst` transparently decompresses even with explicit `--from parquet` or `--from arrow`.
+	z_pq_stdin := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_stdin)
+	rpq_zst_in := invoke({"-c", "--from", "parquet", ".[1].city"}, z_pq_stdin); defer run_out_destroy(&rpq_zst_in)
+	testing.expectf(t, rpq_zst_in.code == 0, "stdin zst --from parquet failed: %s", rpq_zst_in.stderr)
+	testing.expect_value(t, rpq_zst_in.stdout, `"Oslo"` + "\n")
+
+	z_af_stdin := make_zstd_bytes(transmute([]u8)raf.stdout); defer delete(z_af_stdin)
+	raf_zst_in := invoke({"-c", "--from", "arrow", ".[2].city"}, z_af_stdin); defer run_out_destroy(&raf_zst_in)
+	testing.expectf(t, raf_zst_in.code == 0, "stdin zst --from arrow failed: %s", raf_zst_in.stderr)
+	testing.expect_value(t, raf_zst_in.stdout, `"Rome"` + "\n")
+
+	// 12. Standard non-single-segment zstd frame with large window descriptor (1 MiB) + small payload succeeds under `--max-memory 32768`.
+	win_zst: [dynamic]u8; defer delete(win_zst)
+	append(&win_zst, 0x28, 0xB5, 0x2F, 0xFD) // Magic
+	append(&win_zst, 0x00)                   // Single_Segment=0, FCS=0
+	append(&win_zst, 0x50)                   // Window_Descriptor: exponent=10 (1 << 20 = 1 MiB)
+	payload := `{"ok":true}` + "\n"
+	bh := u32(1) | (u32(len(payload)) << 3)
+	append(&win_zst, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
+	append(&win_zst, ..transmute([]u8)payload)
+	rwin := invoke({"--max-memory", "32768", "-c", ".ok"}, win_zst[:]); defer run_out_destroy(&rwin)
+	testing.expectf(t, rwin.code == 0, "small payload with 1MiB zstd window failed: %s", rwin.stderr)
+	testing.expect_value(t, rwin.stdout, "true\n")
+}
+
+@(test)
+cli_transparent_zstd_all_formats_and_bomb_refusal :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `.json.zst` file + stdin zstd auto-detection.
+	z_json_bytes := make_zstd_bytes(transmute([]u8)string(`{"hello":"zstd","n":42}` + "\n"))
+	defer delete(z_json_bytes)
+	z_json := write_tmp_file(t, dir, "data.json.zst", z_json_bytes); defer delete(z_json)
+
+	rf := invoke({"-c", ".hello", z_json}); defer run_out_destroy(&rf)
+	testing.expect_value(t, rf.code, 0)
+	testing.expect_value(t, rf.stdout, `"zstd"` + "\n")
+
+	rs := invoke({"-c", ".n"}, z_json_bytes); defer run_out_destroy(&rs)
+	testing.expect_value(t, rs.code, 0)
+	testing.expect_value(t, rs.stdout, "42\n")
+
+	// 2. Concatenated multi-frame `.ndjson.zst` + `check`.
+	f1 := make_zstd_bytes(transmute([]u8)string("{\"a\":1}\n")); defer delete(f1)
+	f2 := make_zstd_bytes(transmute([]u8)string("{\"a\":2}\n")); defer delete(f2)
+	mm := make([dynamic]u8, 0, len(f1) + len(f2)); defer delete(mm)
+	append(&mm, ..f1); append(&mm, ..f2)
+	z_nd := write_tmp_file(t, dir, "events.ndjson.zst", mm[:]); defer delete(z_nd)
+
+	rmm := invoke({"-c", ".a", z_nd}); defer run_out_destroy(&rmm)
+	testing.expect_value(t, rmm.code, 0)
+	testing.expect_value(t, rmm.stdout, "1\n2\n")
+
+	rchk := invoke({"check", z_nd}); defer run_out_destroy(&rchk)
+	testing.expect_value(t, rchk.code, 0)
+
+	// 3. `.csv.zst` and `.yaml.zst`.
+	z_csv_bytes := make_zstd_bytes(transmute([]u8)string("a,b\n10,20\n")); defer delete(z_csv_bytes)
+	z_csv := write_tmp_file(t, dir, "table.csv.zst", z_csv_bytes); defer delete(z_csv)
+	rcsv := invoke({"-c", ".b", z_csv}); defer run_out_destroy(&rcsv)
+	testing.expect_value(t, rcsv.code, 0)
+	testing.expect_value(t, rcsv.stdout, `"20"` + "\n")
+
+	z_yml_bytes := make_zstd_bytes(transmute([]u8)string("env: prod\nport: 8080\n")); defer delete(z_yml_bytes)
+	z_yml := write_tmp_file(t, dir, "cfg.yaml.zst", z_yml_bytes); defer delete(z_yml)
+	ryml := invoke({"-c", ".port", z_yml}); defer run_out_destroy(&ryml)
+	testing.expect_value(t, ryml.code, 0)
+	testing.expect_value(t, ryml.stdout, "8080\n")
+
+	// 4. `.parquet.zst`: outer zstd container transparently unwrapped before Parquet decode!
+	rpq := invoke({"fmt", "--from", "json", "--to", "parquet"}, transmute([]u8)string(`[{"x":7},{"x":9}]`))
+	defer run_out_destroy(&rpq)
+	testing.expect_value(t, rpq.code, 0)
+	z_pq_bytes := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_bytes)
+	z_pq := write_tmp_file(t, dir, "data.parquet.zst", z_pq_bytes); defer delete(z_pq)
+	rpqz := invoke({"-c", "[.[].x]", z_pq}); defer run_out_destroy(&rpqz)
+	testing.expect_value(t, rpqz.code, 0)
+	testing.expect_value(t, rpqz.stdout, "[7,9]\n")
+
+	// 5. Directory walk transparently reads `.json.zst` (and skips it under `-i`).
+	wdir := make_tmp_dir(t); defer drop_tmp_dir(wdir)
+	wfile := write_tmp_file(t, wdir, "one.json.zst", z_json_bytes); defer delete(wfile)
+	rwalk := invoke({"-r", ".hello", wdir}); defer run_out_destroy(&rwalk)
+	testing.expect_value(t, rwalk.code, 0)
+	testing.expect_value(t, rwalk.stdout, "zstd\n")
+
+	// 6. `--in-place` refused on `.zst` files.
+	rip := invoke({"edit", "-i", ".n = 1", z_json}); defer run_out_destroy(&rip)
+	testing.expect_value(t, rip.code, 2)
+	testing.expect(t, strings.contains(rip.stderr, "compressed"), rip.stderr)
+
+	// 7. Zstd bomb (`256 KiB` RLE-compressed to ~20 bytes) refused under `--max-memory 32768`.
+	bomb_raw := make([]u8, 256 * 1024); defer delete(bomb_raw)
+	for i in 0 ..< len(bomb_raw) { bomb_raw[i] = ' ' }
+	bomb_zst := make_zstd_bytes(bomb_raw, use_rle = true); defer delete(bomb_zst)
+	testing.expect(t, len(bomb_zst) < 64)
+	bomb_f := write_tmp_file(t, dir, "bomb.json.zst", bomb_zst); defer delete(bomb_f)
+	rbomb := invoke({"--max-memory", "32768", ".", bomb_f}); defer run_out_destroy(&rbomb)
+	testing.expect_value(t, rbomb.code, 5)
+	testing.expect(t, strings.contains(rbomb.stderr, "memory"), rbomb.stderr)
+
+	// 8. Corrupt zstd exits 5 with clean error.
+	bad_zst := write_tmp_file(t, dir, "bad.json.zst", []u8{0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0xFF}); defer delete(bad_zst)
+	rbad := invoke({".", bad_zst}); defer run_out_destroy(&rbad)
+	testing.expect_value(t, rbad.code, 5)
+	testing.expect(t, strings.contains(rbad.stderr, "zstd"), rbad.stderr)
+}
+
+@(test)
+cli_binary_container_projections_and_stubs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Flat 10-row Arrow and Parquet container projections (`[0]`, `[5]`, `length`, `[5] | keys`).
+	flat_json := `[{"a":0,"b":7},{"a":10,"b":107},{"a":20,"b":207},{"a":30,"b":307},{"a":40,"b":407},{"a":50,"b":507},{"a":60,"b":607},{"a":70,"b":707},{"a":80,"b":807},{"a":90,"b":907}]`
+	for fmt_name in ([4]string{"arrow", "parquet", "cbor", "msgpack"}) {
+		enc := invoke({"fmt", "--from", "json", "--to", fmt_name}, transmute([]u8)flat_json)
+		defer run_out_destroy(&enc)
+		testing.expectf(t, enc.code == 0, "encode %s failed: %s", fmt_name, enc.stderr)
+		raw := transmute([]u8)enc.stdout
+
+		r0 := invoke({"-c", "--from", fmt_name, ".[0]"}, raw); defer run_out_destroy(&r0)
+		testing.expectf(t, r0.code == 0, "%s .[0] failed: %s", fmt_name, r0.stderr)
+		testing.expect_value(t, r0.stdout, `{"a":0,"b":7}` + "\n")
+
+		r5 := invoke({"-c", "--from", fmt_name, ".[5]"}, raw); defer run_out_destroy(&r5)
+		testing.expectf(t, r5.code == 0, "%s .[5] failed: %s", fmt_name, r5.stderr)
+		testing.expect_value(t, r5.stdout, `{"a":50,"b":507}` + "\n")
+
+		rlen := invoke({"-c", "--from", fmt_name, "length"}, raw); defer run_out_destroy(&rlen)
+		testing.expectf(t, rlen.code == 0, "%s length failed: %s", fmt_name, rlen.stderr)
+		testing.expect_value(t, rlen.stdout, "10\n")
+
+		rkeys := invoke({"-c", "--from", fmt_name, ".[5] | keys"}, raw); defer run_out_destroy(&rkeys)
+		testing.expectf(t, rkeys.code == 0, "%s .[5] | keys failed: %s", fmt_name, rkeys.stderr)
+		testing.expect_value(t, rkeys.stdout, `["a","b"]` + "\n")
+	}
+
+	// 2. Nested Arrow container projections (`[1]`, `[].arr`, `[1].s`, `[1].arr`, `keys`, `length`, `[1] | keys`).
+	nested_json := `[{"id":0,"s":{"x":10,"y":20},"arr":[1,2,3]},{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}]`
+	nenc := invoke({"fmt", "--from", "json", "--to", "arrow"}, transmute([]u8)nested_json)
+	defer run_out_destroy(&nenc)
+	testing.expectf(t, nenc.code == 0, "encode nested arrow failed: %s", nenc.stderr)
+	nraw := transmute([]u8)nenc.stdout
+
+	n1 := invoke({"-c", "--from", "arrow", ".[1]"}, nraw); defer run_out_destroy(&n1)
+	testing.expectf(t, n1.code == 0, "nested arrow .[1] failed: %s", n1.stderr)
+	testing.expect_value(t, n1.stdout, `{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}` + "\n")
+
+	narrs := invoke({"-c", "--from", "arrow", ".[].arr"}, nraw); defer run_out_destroy(&narrs)
+	testing.expectf(t, narrs.code == 0, "nested arrow .[].arr failed: %s", narrs.stderr)
+	testing.expect_value(t, narrs.stdout, "[1,2,3]\n[4,5]\n")
+
+	n1s := invoke({"-c", "--from", "arrow", ".[1].s"}, nraw); defer run_out_destroy(&n1s)
+	testing.expectf(t, n1s.code == 0, "nested arrow .[1].s failed: %s", n1s.stderr)
+	testing.expect_value(t, n1s.stdout, `{"x":30,"y":40}` + "\n")
+
+	n1a := invoke({"-c", "--from", "arrow", ".[1].arr"}, nraw); defer run_out_destroy(&n1a)
+	testing.expectf(t, n1a.code == 0, "nested arrow .[1].arr failed: %s", n1a.stderr)
+	testing.expect_value(t, n1a.stdout, "[4,5]\n")
+
+	nkeys := invoke({"-c", "--from", "arrow", "keys"}, nraw); defer run_out_destroy(&nkeys)
+	testing.expectf(t, nkeys.code == 0, "nested arrow keys failed: %s", nkeys.stderr)
+	testing.expect_value(t, nkeys.stdout, "[0,1]\n")
+
+	nlen := invoke({"-c", "--from", "arrow", "length"}, nraw); defer run_out_destroy(&nlen)
+	testing.expectf(t, nlen.code == 0, "nested arrow length failed: %s", nlen.stderr)
+	testing.expect_value(t, nlen.stdout, "2\n")
+
+	n1k := invoke({"-c", "--from", "arrow", ".[1] | keys"}, nraw); defer run_out_destroy(&n1k)
+	testing.expectf(t, n1k.code == 0, "nested arrow .[1] | keys failed: %s", n1k.stderr)
+	testing.expect_value(t, n1k.stdout, `["arr","id","s"]` + "\n")
+}

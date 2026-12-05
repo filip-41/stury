@@ -39,6 +39,7 @@ Refusal_Kind :: enum u8 {
 	Fact_No_Place,
 	Unspellable_Value,
 	Invalid_Result,
+	Unsupported,
 	// Group 2: Layout_Conflict (accepted under `Options.reflow = true`).
 	Layout_Reflow_Needed,
 	// Group 3: Alias_Unshare (accepted under `Options.reflow = true`).
@@ -70,7 +71,7 @@ refusal_group :: proc "contextless" (kind: Refusal_Kind) -> Refusal_Group {
 	case .None, .No_Document, .Partial_Document, .Bad_Handle, .Bad_Path, .Wrong_Container,
 	     .Bad_Position, .Bad_Order, .Bad_Xml_Comment, .Bad_Name, .Void_Content, .Root_Shape,
 	     .Empty_Markup_Array, .Nested_Markup_Array, .Text_Markup, .Fact_No_Place,
-	     .Unspellable_Value, .Invalid_Result:
+	     .Unspellable_Value, .Invalid_Result, .Unsupported:
 		return .Format_Impossible
 	case .Layout_Reflow_Needed:
 		return .Layout_Conflict

@@ -80,7 +80,7 @@ follow_format_supported :: proc "contextless" (fe: engine.Format_Entry) -> bool 
 		return fe.id == .Json
 	case .Dsv, .Cbor, .Msgpack, .Yaml:
 		return true
-	case .Toml, .Xml, .Html:
+	case .Toml, .Xml, .Html, .Arrow, .Parquet:
 		return false
 	}
 	return false

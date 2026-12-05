@@ -326,7 +326,7 @@ check_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	disp := "<stdin>" if p == "-" else p
 	read_suppressed := false
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = e.binary, bl_filter = bl_filter, suppressed = &read_suppressed)
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), bl_filter = bl_filter, suppressed = &read_suppressed)
 	if !rok {
 		if read_suppressed { return EXIT_OK, false }
 		return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err

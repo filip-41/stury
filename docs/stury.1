@@ -1,7 +1,7 @@
 .TH STURY 1 "2026-12-02" "stury 0.3.0" "General Commands Manual"
 .SH NAME
 stury \- multi\-format data processor for JSON, YAML, TOML, XML, HTML,
-CSV/TSV, CBOR, and MessagePack
+CSV/TSV, CBOR, MessagePack, Arrow IPC, and Parquet
 .SH SYNOPSIS
 .B stury
 [\-bcCMnRrsSaej] [\-\-raw\-output0] [\-\-tab|\-\-indent
@@ -386,14 +386,19 @@ Supported values: \fBjson\fR (default), \fBjsonc\fR, \fBjson5\fR,
 \fByaml:merge\fR, \fBxml\fR (\fBxml1.0\fR), \fBhtml\fR (\fBhtm\fR,
 \fBhtml5\fR), \fBhtml:fragment\fR, \fBcbor\fR, \fBcbor:preferred\fR,
 \fBcbor:deterministic\fR, \fBcbor:length_first\fR, \fBmsgpack\fR
-(\fBmpk\fR, \fBmsgpk\fR), and \fBmsgpack:compact\fR (\fBmpk:compact\fR).
+(\fBmpk\fR, \fBmsgpk\fR), \fBmsgpack:compact\fR (\fBmpk:compact\fR),
+\fBarrow\fR (\fBfeather\fR, \fBipc\fR, \fBarrow:file\fR),
+\fBarrow:stream\fR (\fBarrows\fR), and \fBparquet\fR (\fBpq\fR, \fBparq\fR).
 Without \fB\-\-from\fR, each named file's extension picks the format
 (\fB.json\fR, \fB.jsonc\fR, \fB.json5\fR,
 \fB.ndjson\fR/\fB.jsonl\fR/\fB.ldjson\fR/\fB.jsonlines\fR,
 \fB.jsonseq\fR, \fB.csv\fR, \fB.tsv\fR/\fB.tab\fR, \fB.dsv\fR,
 \fB.toml\fR, \fB.yaml\fR/\fB.yml\fR,
 \fB.xml\fR/\fB.xhtml\fR/\fB.svg\fR/\fB.rss\fR/\fB.atom\fR/\fB.plist\fR,
-\fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR); stdin and
+\fB.html\fR/\fB.htm\fR, \fB.cbor\fR, \fB.msgpack\fR/\fB.mpk\fR,
+\fB.arrow\fR/\fB.feather\fR/\fB.ipc\fR, \fB.arrows\fR,
+\fB.parquet\fR/\fB.pq\fR/\fB.parq\fR, after stripping optional
+\fB.gz\fR or \fB.zst\fR suffixes for transparent decompression); stdin and
 unrecognized extensions default to \fBjson\fR.
 .TP
 .BI "\-\-to " format ", \-\-out " format
@@ -402,7 +407,7 @@ Accepts all \fB\-\-from\fR formats plus two output\-only renderers:
 \fBtable\fR (aligned plain\-text columns with automatic right\-alignment
 for numeric columns) and \fBmarkdown\fR (alias \fBmd\fR,
 GitHub\-Flavored Markdown pipe tables).
-Binary output (\fBcbor*\fR, \fBmsgpack*\fR) is refused with exit 2 when
+Binary output (\fBcbor*\fR, \fBmsgpack*\fR, \fBarrow*\fR, \fBparquet\fR) is refused with exit 2 when
 stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
 \fB\-\-indent\fR values greater than 0.
 .TP

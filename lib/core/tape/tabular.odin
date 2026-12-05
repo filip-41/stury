@@ -1,6 +1,7 @@
 package tape
 
 import "base:intrinsics"
+import "base:runtime"
 
 // Readers for `Tabular_Ext` (CSV/TSV) tables and their header-named rows.
 
@@ -345,4 +346,124 @@ next_cell_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Child
 @(require_results)
 cell_key :: proc "contextless" (r: Reader, c: Children) -> Token #no_bounds_check {
 	return table_keys_at(r.doc, c.keys_lo, c.keys_n)[c.next - c.container - 2]
+}
+
+@(private = "file")
+Tabular_Text_Run :: struct {
+	src:     []u8,
+	pos:     u64,
+	end:     u64,
+	lax:     bool,
+	scratch: [4]u8,
+}
+
+@(private = "file")
+tabular_text_run :: proc "contextless" (src: []u8, t: Token) -> Tabular_Text_Run {
+	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
+		return {}
+	}
+	return Tabular_Text_Run{
+		src = src,
+		pos = t.lo,
+		end = t.lo + u64(t.n),
+		lax = t.spelling & SPELLING_LAX != 0,
+	}
+}
+
+@(private = "file")
+tabular_text_next :: proc "contextless" (r: ^Tabular_Text_Run) -> ([]u8, bool) #no_bounds_check {
+	if r.pos >= r.end {
+		return nil, false
+	}
+	if r.lax {
+		return lax_utf8_piece(r.src, &r.pos, r.end, r.scratch[:]), true
+	}
+	piece := r.src[r.pos:r.end]
+	r.pos = r.end
+	return piece, true
+}
+
+@(private = "file")
+tabular_key_hash :: proc "contextless" (backing: []u8, k: Node) -> u32 {
+	if k.spelling & SPELLING_LAX == 0 {
+		return text_hash(backing[k.lo:][:k.n])
+	}
+	return stream_key_hash(backing, k, tabular_text_run, tabular_text_next)
+}
+
+@(private = "file")
+tabular_key_same :: proc "contextless" (backing: []u8, a, b: Node) -> bool {
+	if (a.spelling | b.spelling) & SPELLING_LAX == 0 {
+		return string(backing[a.lo:][:a.n]) == string(backing[b.lo:][:b.n])
+	}
+	return stream_same_text(backing, a, backing, b, tabular_text_run, tabular_text_next)
+}
+
+// Builds a single-table `Tabular_Ext` (with an optional linear-probing hash table for >= 8 columns)
+// from pre-built header `keys` whose byte spans lie in `backing`.
+@(require_results)
+make_tabular_ext :: proc(
+	backing: []u8,
+	keys: []Node,
+	dups: Duplicates,
+	nrows: int,
+	allocator: runtime.Allocator,
+) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
+	ncols := len(keys)
+	slots_len := 0
+	if ncols >= 8 {
+		slots_len = 2
+		for slots_len < 2 * ncols {
+			slots_len *= 2
+		}
+	}
+	slots: []u32
+	if slots_len > 0 {
+		slots = make([]u32, slots_len, allocator) or_return
+	}
+	defer delete(slots, allocator)
+
+	unique := true
+	if slots_len > 0 {
+		mask := u32(slots_len - 1)
+		next_k: for k, ci in keys {
+			h := tabular_key_hash(backing, k) & mask
+			for ; slots[h] != 0; h = (h + 1) & mask {
+				other := keys[slots[h] - 1]
+				if tabular_key_same(backing, k, other) {
+					unique = false
+					continue next_k
+				}
+			}
+			slots[h] = u32(ci + 1)
+		}
+	} else {
+		outer: for i in 0 ..< ncols {
+			for j in 0 ..< i {
+				if tabular_key_same(backing, keys[i], keys[j]) {
+					unique = false
+					break outer
+				}
+			}
+		}
+	}
+
+	tbl := [1]Table{{
+		node        = ROOT,
+		keys_lo     = 0,
+		keys_n      = u32(ncols),
+		first_row   = 1,
+		width       = u32(ncols) if nrows > 0 else 0,
+		slots_lo    = 0,
+		slots_len   = u32(slots_len),
+		unique_keys = b32(ncols > 0 && unique),
+	}}
+	return ext_make({
+		format = Tabular_Ext{
+			tables = tbl[:],
+			keys   = keys,
+			slots  = slots,
+			dups   = dups,
+		},
+	}, allocator)
 }

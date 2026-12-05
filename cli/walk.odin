@@ -666,7 +666,7 @@ walk_reads :: proc(w: ^Walker, rel, name: string) -> bool {
 		return false
 	}
 	_, comp := engine.strip_compression_suffix(name)
-	if comp != .None && (w.in_place || comp != .Gzip) {
+	if comp != .None && (w.in_place || (comp != .Gzip && comp != .Zstd)) {
 		return false
 	}
 	sp, fr, ok := detect_path_format(name)
