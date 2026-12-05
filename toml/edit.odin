@@ -1,7 +1,6 @@
 package toml
 
 import "base:runtime"
-import "core:math"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -66,7 +65,7 @@ toml_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
 		append(out, key) or_return
 		return nil
 	}
-	edit.append_quoted_escaped(out, key, '"') or_return
+	spell_basic_out(nil, out, key, false, false, false) or_return
 	return nil
 }
 
@@ -224,13 +223,7 @@ toml_spell_value :: proc(
 				append(out, ..nbuf[:fn]) or_return
 				return nil
 			}
-			if math.is_nan(n.val.f) {
-				append(out, "nan") or_return
-			} else if n.val.f > 0 {
-				append(out, "inf") or_return
-			} else {
-				append(out, "-inf") or_return
-			}
+			append(out, "nan" if n.val.f != n.val.f else ("inf" if n.val.f > 0 else "-inf")) or_return
 			return nil
 		case .String:
 			if _, ok := kernel.utf8_valid_fast(transmute([]u8)n.val.text); !ok {

@@ -160,14 +160,7 @@ push_slice :: #force_inline proc(t: ^Writing, dst: ^[dynamic]$T, b: []T) -> bool
 // Refuses a `spec` TOML does not have and the options TOML writes no text under.
 @(private)
 write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	if spec > u8(max(Spec)) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.format != nil || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
-		return tape.Bad_Option{opt}
-	}
-	return nil
+	return write.check_options(spec, u8(max(Spec)), opts, {.Indent, .Sort_Keys, .Ascii, .Node})
 }
 
 @(private)

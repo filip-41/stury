@@ -62,9 +62,7 @@ chunk_records_prepare :: #force_inline proc "contextless" (lr: ^Records, ctx: Ch
 
 @(private)
 can_parallel_records :: #force_inline proc "contextless" (r: ^Records, cap, min_cap: int, check_steps := false) -> bool {
-	return r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil &&
-		(!check_steps || r.opts.budget.steps == 0) && !r.open && r.at != .Done &&
-		cap >= min_cap && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+	return (!check_steps || r.opts.budget.steps == 0) && !r.open && build.can_parallel_records(r, cap, min_cap)
 }
 
 @(private)
@@ -347,11 +345,9 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 				}
 			}
 			sd := Scan_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out, read = read, caller = caller}, demand = demand, docs = docs, saved_width = saved_width}
-			saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 			if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker); done {
 				return n
 			}
-			r.pos, r.index, r.at = saved_pos, saved_index, saved_at
 		}
 		r.width = saved_width
 	}

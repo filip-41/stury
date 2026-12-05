@@ -14,6 +14,14 @@ import "stury:lib/core/tape"
 // Minimum records and output slots required to engage parallel find/scan fanout.
 PARALLEL_MIN_RECORDS :: 64
 
+// Reports whether `r` meets the common preconditions for parallel record execution over `cap` output slots.
+@(require_results)
+can_parallel_records :: #force_inline proc "contextless" (r: ^tape.Records, cap: int, min_cap := PARALLEL_MIN_RECORDS, allow_quarantine := false) -> bool {
+	return r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil &&
+		(allow_quarantine || r.quarantine == nil) && r.at != .Done &&
+		cap >= min_cap && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+}
+
 @(private = "file")
 CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
 
@@ -386,11 +394,17 @@ records_find_chunks :: proc(r: ^tape.Records, format: ^tape.Format, path: []tape
 		fn:   proc(data: rawptr, w: ^Find_Worker),
 	}
 	rj := Job{data = data, fw = &fw, fn = run_worker}
+	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	workers := min(r.opts.runner.threads, active - 1) + 1
 	fan_workers(r.opts.runner, workers, &rj, proc(j: ^Job, _: int) {
 		j.fn(j.data, j.fw)
 	})
-	return settle_chunk_slots(r, chunks[:active], active == nc && chunks[nc - 1].hi >= u64(len(r.src)))
+	n, done = settle_chunk_slots(r, chunks[:active], active == nc && chunks[nc - 1].hi >= u64(len(r.src)))
+	if !done {
+		r.pos, r.index, r.at = saved_pos, saved_index, saved_at
+		return 0, false
+	}
+	return n, true
 }
 
 @(private = "file")
@@ -464,9 +478,8 @@ carve_scan_slab :: proc "contextless" (slab: []u8, blocks: []tape.Record_Block) 
 
 // Runs `records_scan` across a bounded window of `r.src[r.pos:]` in parallel, carving `r.block.chunk` across workers
 // on the calling thread and adopting any overflow chunks into `r.block.outgrown` before returning.
-// When `done == false` (`astray`), callers MUST restore `r.pos`/`r.index`/`r.at` and rerun the entire batch serially
-// from slot 0—never keep `docs[:n]` across a serial `records_scan` call, because serial `records_scan` calls
-// `tape.record_block_batch` which frees the adopted chunks `docs[:n]` point into.
+// When `done == false` (`astray`), worker overflow chunks are freed, `docs` slots are zeroed, and `r.pos`/`r.index`/`r.at`
+// are restored so the caller can rerun the entire batch serially from slot 0.
 @(require_results)
 records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tape.Demand, docs: []tape.Document, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Scan_Worker, wid: int), plan_window: Plan_Window = nil, whole_fast := false) -> (n: int, done: bool) {
 	if scan_refused(format, r.opts, demand) != nil {
@@ -477,6 +490,7 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 	if !ok {
 		return 0, false
 	}
+	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	batch_alloc := tape.record_block_batch(&r.block, caller)
 	block_backing := r.block.backing
 	locked: hook.Locked_Allocator
@@ -506,6 +520,26 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 	fan_workers(r.opts.runner, workers, &rj, proc(j: ^Job, wid: int) {
 		j.fn(j.data, j.sw, wid)
 	})
+	discard_workers :: proc(blocks: []tape.Record_Block, docs: []tape.Document, count: int, backing: runtime.Allocator) {
+		for &b in blocks {
+			if b.chunk != nil && !b.borrowed {
+				runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), backing)
+			}
+			for c in b.outgrown {
+				runtime.mem_free_with_size(raw_data(c), len(c), backing)
+			}
+			delete(b.outgrown)
+		}
+		for i in 0 ..< min(count, len(docs)) {
+			docs[i] = {}
+		}
+	}
+	n, done = settle_chunk_slots(r, chunks[:active], active == nc && chunks[nc - 1].hi >= u64(len(r.src)))
+	if !done {
+		discard_workers(blocks[:workers], docs, total, block_backing)
+		r.pos, r.index, r.at = saved_pos, saved_index, saved_at
+		return 0, false
+	}
 	// Pre-reserve `r.block.outgrown` for any overflow chunks outside `slab` so an OOM never frees live Document memory.
 	need_chunks := 0
 	for &b in blocks[:workers] {
@@ -514,18 +548,8 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 	want_chunks := len(r.block.outgrown) + need_chunks
 	if need_chunks > 0 {
 		if err := try_reserve(&r.block.outgrown, want_chunks, zero = true); err != nil {
-			for &b in blocks[:workers] {
-				if b.chunk != nil && !b.borrowed {
-					runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), block_backing)
-				}
-				for c in b.outgrown {
-					runtime.mem_free_with_size(raw_data(c), len(c), block_backing)
-				}
-				delete(b.outgrown)
-			}
-			for i in 0 ..< min(total, len(docs)) {
-				docs[i] = {}
-			}
+			discard_workers(blocks[:workers], docs, total, block_backing)
+			r.pos, r.index = saved_pos, saved_index
 			records_stop(r, err)
 			return 0, true
 		}
@@ -545,7 +569,7 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 			r.block.spent = len(slab)
 		}
 	}
-	return settle_chunk_slots(r, chunks[:active], active == nc && chunks[nc - 1].hi >= u64(len(r.src)))
+	return n, true
 }
 
 // Assigns `offset` and `limit` per chunk from `count`, stopping once `limit` slots are filled.

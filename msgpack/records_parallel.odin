@@ -29,13 +29,14 @@ is_arr_lead :: #force_inline proc "contextless" (b: u8) -> bool {
 
 @(private)
 Concat_Chunk_Context :: struct {
-	src:  []u8,
-	opts: Options,
+	src:       []u8,
+	opts:      Options,
+	max_bytes: u64,
 }
 
 @(private)
 can_parallel_concat :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return r.framing == .Concatenated && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil && !r.skip_bad && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.at != .Done && cap >= 64 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+	return r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, cap)
 }
 
 // Verifies `SYNC_PROBE_ITEMS` consecutive valid MessagePack items starting at `p` (matching `want_map`/`want_arr`).
@@ -196,6 +197,12 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 					chunk.astray = true
 					break
 				}
+				if intrinsics.expect(ctx.max_bytes != 0 && end - pos > ctx.max_bytes, false) {
+					chunk.count = count
+					chunk.end_pos = pos
+					chunk.fatal = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
+					break
+				}
 				pos = end
 				count += 1
 			}
@@ -205,7 +212,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 			}
 		}
 	}
-	cctx := Concat_Chunk_Context{src = r.src, opts = r.opts}
+	cctx := Concat_Chunk_Context{src = r.src, opts = r.opts, max_bytes = r.max_bytes}
 	return build.records_validate_chunks(r, out, chunks[:nc], caller, &cctx, run_worker)
 }
 
@@ -265,20 +272,15 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 				continue
 			}
 			lr: Records
-			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open}
+			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open, max_bytes = d.ctx.max_bytes}
 			lr.opts.runner, lr.opts.scratch = nil, fw.scratch
 			lr.spec, lr.steps = S, tape.read_steps(lr.opts)
 			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, fw.alloc)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 		}
 	}
-	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
-	fd := Find_Data{head = {{r.src, r.opts}, r.pos, out, read}, path = path, answers = answers}
-	if n, done := build.records_find_chunks(r, &FORMATS[S], path, 0, cap, caller, &fd, concat_cut_window, concat_count_chunk, run_worker); done {
-		return n, true
-	}
-	r.pos, r.index, r.at = saved_pos, saved_index, saved_at
-	return 0, false
+	fd := Find_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, path = path, answers = answers}
+	return build.records_find_chunks(r, &FORMATS[S], path, 0, cap, caller, &fd, concat_cut_window, concat_count_chunk, run_worker)
 }
 
 @(private)
@@ -303,7 +305,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 				continue
 			}
 			lr: Records
-			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open, block = block^}
+			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open, max_bytes = d.ctx.max_bytes, block = block^}
 			lr.opts.runner, lr.opts.scratch = nil, sw.scratch
 			lr.spec, lr.steps = S, tape.read_steps(lr.opts)
 			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, sw.batch_alloc, true, &lent)
@@ -311,14 +313,6 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 			block^ = lr.block
 		}
 	}
-	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
-	sd := Scan_Data{head = {{r.src, r.opts}, r.pos, out, read}, demand = demand, docs = docs}
-	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, 0, cap, caller, &sd, concat_cut_window, concat_count_chunk, run_worker); done {
-		return n, true
-	}
-	for i in 0 ..< cap {
-		docs[i] = {}
-	}
-	r.pos, r.index, r.at = saved_pos, saved_index, saved_at
-	return 0, false
+	sd := Scan_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, demand = demand, docs = docs}
+	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, 0, cap, caller, &sd, concat_cut_window, concat_count_chunk, run_worker)
 }

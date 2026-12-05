@@ -203,3 +203,25 @@ members_budget_memory_lives_across_batches :: proc(t: ^testing.T) {
 	te, is_ex := tight.err.(tape.Exceeded)
 	testing.expect(t, is_ex && te.kind == .Memory)
 }
+
+@(test)
+members_path_duplicate_policies :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	dup_src := "<div><a>1</a></div><div><b>2</b></div>"
+	path := []tape.Step{tape.Name("div")}
+	// Default `.Group` yields members of every matching element in document order.
+	testing.expect_value(t, member_lines(dup_src, .Fragment, {}, path), "8-9 a 1\n27-28 b 2\nend ")
+	// `.First` yields only the first matching element's members.
+	testing.expect_value(t, member_lines(dup_src, .Fragment, {dups = .First}, path), "8-9 a 1\nend ")
+	// `.Last` yields the first matching element's members and ends with `.Duplicate_Key` at the repeat.
+	r := html.records_open(transmute([]u8)dup_src, .Members, .Fragment, {dups = .Last}, path)
+	defer tape.destroy_records(&r)
+	out: [4]tape.Record
+	answers: [4]tape.Span_Answer
+	n := html.records_find(&r, {}, out[:], answers[:])
+	testing.expect_value(t, n, 1)
+	testing.expect_value(t, out[0].err, nil)
+	f, is_fault := r.err.(tape.Fault)
+	testing.expectf(t, is_fault && f.kind == .Duplicate_Key, "expected Duplicate_Key under .Last, got %v", r.err)
+}

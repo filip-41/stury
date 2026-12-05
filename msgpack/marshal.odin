@@ -73,28 +73,13 @@ msgpack_key :: proc "contextless" (name: string, dst: []u8) -> int #no_bounds_ch
 
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (item: []u8, err: Write_Error) {
-	if err = check_write_opts(u8(spec), opts); err != nil {
+	if err = write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys}); err != nil {
 		return nil, err
-	}
-	if opts.node != tape.ROOT {
-		return nil, tape.Bad_Option{"node"}
 	}
 	fm: write.Fast_Out
 	oom_buf: [MP_SLOP]u8 = ---
-	fm.oom_scratch = &oom_buf[0]
-	defer fm.oom_scratch = nil
-	if e := write.out_start(&fm.out, allocator, sink, 0); e != nil {
-		return nil, e
-	}
-	scratch := context.allocator
-	if scratch.procedure == nil {
-		scratch = allocator
-	}
-	if err = marshal_out(&fm, value, T, opts, plan, scratch); err != nil {
-		write.out_drop(&fm.out)
-		return nil, err
-	}
-	return write.out_finish(&fm.out)
+	scratch := write.fast_start(&fm, &oom_buf[0], allocator, sink) or_return
+	return write.fast_end(&fm, marshal_out(&fm, value, T, opts, plan, scratch))
 }
 
 @(private = "file")
@@ -106,17 +91,7 @@ marshal_out :: proc(fm: ^write.Fast_Out, value: rawptr, T: typeid, opts: Write_O
 	} else {
 		refusal, err = marshal_mode(fm, value, T, plan, false, allocator)
 	}
-	if fm.out.err != nil {
-		return fm.out.err
-	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if refusal != .None {
-		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
-		return write.Refused{0, why}
-	}
-	return fm.out.err
+	return write.fast_marshal_err(fm, err, refusal, typed.Marshal_Refusal.No_Spelling)
 }
 
 @(private = "file")

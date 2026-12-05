@@ -747,16 +747,18 @@ comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool)
 
 // Callbacks and configuration for `run_text_commit`.
 Text_Composer :: struct {
-	target:        ^tape.Format,
-	extra_clean:   bool,
-	req_root:      tape.Kind, // `.End` to accept any root kind
-	root_msg:      string,
-	validate:      proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
-	validate_data: rawptr,
-	fast_emit:     proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: ^[dynamic]Splice, scratch: runtime.Allocator) -> (ok: bool, err: Error),
-	struct_emit:   proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Error,
-	frag_check:    proc(user: rawptr, out: []u8, recs: []Splice_Record, scratch: runtime.Allocator) -> (need_full: bool, err: Error),
-	user:          rawptr,
+	target:             ^tape.Format,
+	extra_clean:        bool,
+	req_root:           tape.Kind, // `.End` to accept any root kind
+	root_msg:           string,
+	scratch_block_size: uint, // defaults to 4096 when 0
+	validate:           proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
+	validate_data:      rawptr,
+	fast_emit:          proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: ^[dynamic]Splice, scratch: runtime.Allocator) -> (ok: bool, err: Error),
+	struct_emit:        proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Error,
+	on_splice_error:    proc(user: rawptr, serr: Error, allocator: runtime.Allocator) -> (Commit_Result, Error),
+	frag_check:         proc(user: rawptr, out: []u8, recs: []Splice_Record, scratch: runtime.Allocator) -> (need_full: bool, err: Error),
+	user:               rawptr,
 }
 
 // Shared text-composer commit runner: guards clean overlays, runs fast/structural emitters on a
@@ -775,7 +777,8 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 		return {}, refuse(.Root_Shape, tc.root_msg, tape.ROOT)
 	}
 
-	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = 4096}
+	block_size := tc.scratch_block_size if tc.scratch_block_size > 0 else 4096
+	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = block_size}
 	defer runtime.arena_destroy(&arena)
 	scratch := runtime.arena_allocator(&arena)
 
@@ -794,7 +797,16 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 		}
 	}
 
-	out, recs, rew := apply_splices(doc.src, splices[:], allocator) or_return
+	out, recs, rew, serr := apply_splices(doc.src, splices[:], allocator)
+	if serr != nil {
+		delete(out, allocator)
+		delete(recs, allocator)
+		delete(rew, allocator)
+		if tc.on_splice_error != nil {
+			return tc.on_splice_error(tc.user, serr, allocator)
+		}
+		return {}, serr
+	}
 	defer if err != nil {
 		delete(out, allocator)
 		delete(recs, allocator)
@@ -802,6 +814,14 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 	}
 	if tc.validate != nil {
 		need_full := target != doc.format || len(recs) == 0 || tc.frag_check == nil
+		if !need_full {
+			for rec in recs {
+				if !rec.subtree_only || rec.full_rewalk {
+					need_full = true
+					break
+				}
+			}
+		}
 		if !need_full {
 			need_full = tc.frag_check(tc.user, out, recs, scratch) or_return
 		}

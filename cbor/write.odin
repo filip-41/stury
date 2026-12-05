@@ -40,14 +40,7 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Cbor, opts :
 
 @(private)
 check_cbor_write_opts :: #force_inline proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	if spec > u8(max(Spec)) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.format != nil || opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "indent"
-		return tape.Bad_Option{opt}
-	}
-	return nil
+	return write.check_options(spec, u8(max(Spec)), opts, {.Sort_Keys, .Node})
 }
 
 @(private)

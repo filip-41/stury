@@ -122,30 +122,14 @@ records_init :: proc(
 	frame: ^build.Frame($L),
 	src: []u8,
 	framing: tape.Framing,
+	spec, max_spec: u8,
 	f: ^tape.Format,
 	opts: tape.Options,
 	path: []tape.Step,
 	release: proc(r: ^tape.Records),
 ) {
-	r.src, r.framing, r.opts, r.path, r.release = src, framing, opts, path, release
-	if err := tape.options_refused(f, opts); err != nil {
-		r.err, r.at = err, .Done
+	if !build.records_init_common(r, src, framing, spec, max_spec, f, opts, path, {.Concatenated, .Elements, .Members}, build.ALL_FRAMINGS, release, check_window = true) {
 		return
-	}
-	if err := tape.records_path_refused(f, framing, path, opts); err != nil {
-		r.err, r.at = err, .Done
-		return
-	}
-	if framing != .Concatenated && framing != .Elements && framing != .Members {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-		return
-	}
-	if opts.pieces != nil {
-		if _, werr := tape.piece_window(opts.pieces, src); werr != nil {
-			r.err, r.at = werr, .Done
-			return
-		}
-		r.src = tape.piece_src(src, opts.pieces.from)
 	}
 	if e := build.frame_init(frame, path); e != nil {
 		r.err, r.at = e, .Done

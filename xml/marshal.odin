@@ -107,48 +107,19 @@ Fast_Xml :: struct {
 
 @(private)
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	if err = write_check(u8(spec), opts); err != nil {
+	if err = write.check_options(u8(spec), u8(max(Spec)), opts, {.Indent, .Ascii}); err != nil {
 		return nil, err
-	}
-	if opts.node != 0 {
-		return nil, tape.Bad_Option{"node"}
 	}
 	if xml_can_direct(T, opts, plan) {
 		fx: Fast_Xml
 		oom_buf: [XML_SLOP]u8 = ---
-		fx.oom_scratch = &oom_buf[0]
-		defer fx.oom_scratch = nil
-		if e := write.out_start(&fx.out, allocator, sink, 0); e != nil {
-			return nil, e
-		}
-		scratch := context.allocator
-		if scratch.procedure == nil {
-			scratch = allocator
-		}
-		if err = marshal_direct_out(&fx, value, T, plan, scratch); err != nil {
-			write.out_drop(&fx.out)
-			return nil, err
-		}
-		return write.out_finish(&fx.out)
+		scratch := write.fast_start(&fx.fast, &oom_buf[0], allocator, sink) or_return
+		return write.fast_end(&fx.fast, marshal_direct_out(&fx, value, T, plan, scratch))
 	}
-	w: Writer
-	if err = writer_start(&w, spec, opts, sink, allocator); err != nil {
-		return nil, err
+	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, T, TAG, plan, w, token, a)
 	}
-	if err = marshal_into(&w, value, T, plan, allocator); err != nil {
-		writer_drop(&w)
-		return nil, err
-	}
-	return writer_end(&w)
-}
-
-@(private)
-marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
-	werr, err := typed.marshal(value, T, TAG, plan, w, token, allocator)
-	if werr != nil {
-		return werr
-	}
-	return write.typed_error(err)
+	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
 }
 
 // Checks whether `T` under `opts` can stream directly through `typed.marshal_direct` without buffering a tape:
@@ -268,17 +239,10 @@ xml_type_direct_ok :: proc(ti: ^runtime.Type_Info, in_list: bool, depth: int) ->
 @(private = "file")
 marshal_direct_out :: proc(fx: ^Fast_Xml, value: rawptr, T: typeid, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
 	refusal, err := marshal_direct_mode(fx, value, T, plan, allocator)
-	if fx.out.err != nil {
-		return write.fast_err(&fx.fast)
+	if fx.refused {
+		refusal = .No_Spelling
 	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if fx.refused || refusal != .None {
-		why := write.Refusal.No_Spelling if (fx.refused || refusal == .No_Spelling) else write.Refusal.Malformed
-		return write.Refused{0, why}
-	}
-	return nil
+	return write.fast_marshal_err(&fx.fast, err, refusal, typed.Marshal_Refusal.No_Spelling)
 }
 
 @(private = "file")

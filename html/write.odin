@@ -96,11 +96,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 
 @(private)
 write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	if spec > u8(max(Spec)) { return tape.Bad_Option{"spec"} }
-	if opts.format != nil || opts.sort_keys || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		return tape.Bad_Option{"format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"}
-	}
-	return nil
+	return ops_write.check_options(spec, u8(max(Spec)), opts, {.Indent, .Ascii, .Node})
 }
 
 @(private)

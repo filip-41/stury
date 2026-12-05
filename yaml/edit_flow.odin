@@ -215,7 +215,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		}
 		span_hi := item_hi[num_base - 1]
 		if tc := scan_flow_comma(src, span_hi, inner_hi); tc >= 0 { span_hi = u64(tc) + 1 }
-		append(&cx.splices, edit.Splice{lo = item_lo[0], hi = span_hi, moves = moves[:], seq = len(cx.splices), base_node = tape.Node_Index(c)}) or_return
+		append(cx.splices, edit.Splice{lo = item_lo[0], hi = span_hi, moves = moves[:], seq = len(cx.splices), base_node = tape.Node_Index(c)}) or_return
 		return nil
 	}
 
@@ -349,7 +349,7 @@ emit_yaml_reflow :: proc(cx: ^Cx, h: Handle, c: u32, keep_flow := false) -> Edit
 	cx.dropped += dropped
 
 	if c == u32(tape.ROOT) && cx.parent[c] == NIL {
-		edit.push_splice(&cx.splices, 0, u64(len(cx.src)), encoded, tape.ROOT, full_rewalk = true, rewritten = true) or_return
+		edit.push_splice(cx.splices, 0, u64(len(cx.src)), encoded, tape.ROOT, full_rewalk = true, rewritten = true) or_return
 		return nil
 	}
 	t := trim_break(encoded)

@@ -743,7 +743,7 @@ concat_plan_window_for :: #force_inline proc "contextless" ($S: Spec) -> build.P
 
 @(private)
 can_parallel_concat :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return r.framing == .Concatenated && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil && r.at != .Done && cap >= build.PARALLEL_MIN_RECORDS && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+	return r.framing == .Concatenated && build.can_parallel_records(r, cap)
 }
 
 @(private = "file")

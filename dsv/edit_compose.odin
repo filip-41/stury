@@ -63,7 +63,7 @@ commit_dsv :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runt
 		validate      = dsv_compose_validate,
 		validate_data = &cx,
 		fast_emit     = dsv_fast_emit,
-		struct_emit   = dsv_struct_emit,
+		struct_emit   = edit.make_struct_emit(Dsv_Compose_Cx, compose_tabular_root),
 		frag_check    = dsv_frag_check,
 		user          = &cx,
 	}
@@ -89,18 +89,6 @@ dsv_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: 
 	return true, nil
 }
 
-@(private = "file")
-dsv_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Edit_Error {
-	_ = doc
-	cx := (^Dsv_Compose_Cx)(user)
-	cx.allocator, cx.splices, cx.eol = scratch, splices, eol
-	if ov.root != edit.NO_HANDLE {
-		compose_tabular_root(cx, ov.root) or_return
-	}
-	dropped^ = cx.dropped
-	return nil
-}
-
 // ASCII cells free of delimiter, quote, escape, line break, or leading comment byte splice in place without full rewalk.
 @(private = "file", require_results)
 is_simple_dsv_cell :: proc "contextless" (frag: []u8, delim, comment: u8) -> bool {
@@ -116,11 +104,10 @@ is_simple_dsv_cell :: proc "contextless" (frag: []u8, delim, comment: u8) -> boo
 }
 
 @(private = "file")
-dsv_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
-	_ = scratch
+dsv_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, _: runtime.Allocator) -> (bool, Edit_Error) {
 	cx := (^Dsv_Compose_Cx)(user)
 	for rec in recs {
-		if !rec.subtree_only || rec.full_rewalk || !is_simple_dsv_cell(out[rec.dst_lo:rec.dst_hi], cx.dopts.delimiter, cx.dopts.comment) {
+		if !is_simple_dsv_cell(out[rec.dst_lo:rec.dst_hi], cx.dopts.delimiter, cx.dopts.comment) {
 			return true, nil
 		}
 	}

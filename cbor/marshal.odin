@@ -30,40 +30,13 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Cbor, opts := Write
 
 @(private)
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (item: []u8, err: Write_Error) {
-	if err = check_marshal_opts(spec, opts); err != nil {
+	if err = write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys}); err != nil {
 		return nil, err
 	}
 	fc: Fast_Cbor
 	oom_buf: [CBOR_SLOP]u8 = ---
-	fc.oom_scratch = &oom_buf[0]
-	defer fc.oom_scratch = nil
-	if e := write.out_start(&fc.out, allocator, sink, 0); e != nil {
-		return nil, e
-	}
-	scratch := context.allocator
-	if scratch.procedure == nil {
-		scratch = allocator
-	}
-	if err = marshal_out(&fc, value, T, spec, opts, plan, scratch); err != nil {
-		write.out_drop(&fc.out)
-		return nil, err
-	}
-	return write.out_finish(&fc.out)
-}
-
-@(private)
-check_marshal_opts :: #force_inline proc "contextless" (spec: Spec, opts: Write_Options) -> Write_Error {
-	if u8(spec) > u8(max(Spec)) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.node != 0 {
-		return tape.Bad_Option{"node"}
-	}
-	if opts.format != nil || opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
-		return tape.Bad_Option{opt}
-	}
-	return nil
+	scratch := write.fast_start(&fc.fast, &oom_buf[0], allocator, sink) or_return
+	return write.fast_end(&fc.fast, marshal_out(&fc, value, T, spec, opts, plan, scratch))
 }
 
 // Guaranteed free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).
@@ -152,17 +125,7 @@ marshal_out :: proc(fc: ^Fast_Cbor, value: rawptr, T: typeid, spec: Spec, opts: 
 	case:
 		refusal, err = cbor_marshal_mode(fc, value, T, plan, false, .Text, allocator)
 	}
-	if fc.out.err != nil {
-		return write.fast_err(&fc.fast)
-	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if refusal != .None {
-		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
-		return write.Refused{0, why}
-	}
-	return nil
+	return write.fast_marshal_err(&fc.fast, err, refusal, typed.Marshal_Refusal.No_Spelling)
 }
 
 @(private)

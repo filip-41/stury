@@ -45,24 +45,19 @@ Records :: struct {
 // before any is read. A text in pieces opens with its first window, as `tape.Records` says,
 // and its header is read once a window holds its line: at open, as for a whole text, when the first window does.
 records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		panic("dsv: spec out of range")
+	r.spec = spec
+	eff_opts := opts
+	if eff_opts.dups == .Refuse {
+		r.refuse, eff_opts.dups = true, .Default
 	}
-	r.src, r.framing, r.spec, r.opts = src, framing, spec, opts
-	if r.opts.dups == .Refuse {
-		r.refuse, r.opts.dups = true, .Default
+	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), eff_opts, path, {.Lines}) {
+		return
 	}
 	err: tape.Error
 	switch spec {
 	case .Csv:   err = records_start(&r, .Csv)
 	case .Tsv:   err = records_start(&r, .Tsv)
 	case .Plain: err = records_start(&r, .Plain)
-	}
-	if err == nil && framing != .Lines {
-		err = tape.Bad_Option{"framing"}
-	}
-	if err == nil {
-		err = tape.records_path_refused(&FORMATS[spec], framing, path, opts)
 	}
 	if err != nil {
 		r.err, r.at = err, .Done
@@ -75,7 +70,6 @@ records_open :: proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Csv,
 records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	r.p = pass_options(S, r.opts) or_return
 	if r.opts.pieces != nil {
-		r.src = tape.piece_src(r.src, r.opts.pieces.from)
 		return records_header_window(r, S)
 	}
 	r.head = r.src

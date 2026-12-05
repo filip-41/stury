@@ -142,3 +142,20 @@ splice_commit :: proc(
 	}
 	return d, nil
 }
+
+// Generic `Text_Composer.struct_emit` callback for composer contexts with `allocator`, `splices`, `eol`, and `dropped` fields.
+make_struct_emit :: #force_inline proc "contextless" (
+	$Cx: typeid,
+	$walk: proc(cx: ^Cx, root: Handle) -> Error,
+) -> proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Error {
+	return proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Error {
+		_ = doc
+		cx := (^Cx)(user)
+		cx.allocator, cx.splices, cx.eol = scratch, splices, eol
+		if ov.root != NO_HANDLE {
+			walk(cx, ov.root) or_return
+		}
+		dropped^ = cx.dropped
+		return nil
+	}
+}

@@ -47,6 +47,7 @@ STURY_CAP_NAMES_AHEAD  :: u32(1) << 1
 STURY_CAP_BINARY       :: u32(1) << 2
 STURY_CAP_JSON_NUMBERS :: u32(1) << 3
 STURY_CAP_WALKS_ALONE  :: u32(1) << 4
+STURY_CAP_FOLD_CSS     :: u32(1) << 5
 
 STURY_FACT_COMMENT          :: u32(1) << 0
 STURY_FACT_COMMENT_INLINE   :: u32(1) << 1
@@ -105,7 +106,7 @@ Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
 Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
 #assert(len(engine.Format_Id) == 22)
-#assert(len(tape.Cap) == 5)
+#assert(len(tape.Cap) == 6)
 #assert(len(tape.Fact_Kind) == 17)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
@@ -234,6 +235,7 @@ caps_to_u32 :: proc "contextless" (c_val: tape.Caps) -> (mask: u32) {
 	if .Binary       in c_val { mask |= STURY_CAP_BINARY }
 	if .Json_Numbers in c_val { mask |= STURY_CAP_JSON_NUMBERS }
 	if .Walks_Alone  in c_val { mask |= STURY_CAP_WALKS_ALONE }
+	if .Fold_Css     in c_val { mask |= STURY_CAP_FOLD_CSS }
 	return mask
 }
 

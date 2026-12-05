@@ -86,31 +86,9 @@ records_release :: proc(base: ^tape.Records) {
 // Opens a streaming row reader over an Arrow IPC File or Stream.
 // Accepts `.Elements`, `.Lines`, or `.Concatenated` framing (with empty `path`).
 records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.File, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		r = {records = {src = src, framing = framing, opts = opts, path = path, at = .Done, err = tape.Bad_Option{"spec"}}, spec = spec, loaded_batch = -1}
-		return r
-	}
-	r = {
-		records      = {src = src, framing = framing, opts = opts, path = path, at = .Start, release = records_release},
-		spec         = spec,
-		loaded_batch = -1,
-	}
-	f := &FORMATS[spec]
-	if e := tape.options_refused(f, opts); e != nil {
-		r.err, r.at = e, .Done
-		return r
-	}
-	if opts.pieces != nil {
-		r.err, r.at = tape.Bad_Option{"pieces"}, .Done
-		return r
-	}
-	if framing != .Elements && framing != .Lines && framing != .Concatenated {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-		return r
-	}
-	if len(path) > 0 {
+	r.spec, r.loaded_batch = spec, -1
+	if build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Elements, .Lines, .Concatenated}, {}, records_release) && len(path) > 0 {
 		r.err, r.at = tape.Bad_Option{"path"}, .Done
-		return r
 	}
 	return r
 }

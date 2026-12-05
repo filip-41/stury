@@ -68,22 +68,12 @@ Member :: enum u8 {
 // window, as `tape.Records` says. The budget's limits hold for
 // each record, but `Budget.steps` under `.Members`, which counts the containers of the whole text.
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Xml, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		panic("xml: spec out of range")
+	r.spec, r.allocator, r.tags.allocator, r.inner = spec, context.allocator, context.allocator, max(u64)
+	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Concatenated, .Members}, build.ALL_FRAMINGS, records_close) {
+		return
 	}
-	r.src, r.framing, r.spec, r.opts, r.allocator, r.release, r.path = src, framing, spec, opts, context.allocator, records_close, path
-	r.tags.allocator, r.inner = context.allocator, max(u64)
-	if opts.pieces != nil {
-		r.src = tape.piece_src(src, opts.pieces.from)
-	}
-	if err := tape.options_refused(&FORMATS[spec], opts); err != nil {
-		r.err, r.at = err, .Done
-	} else if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays != .Auto {
+	if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays != .Auto {
 		r.err, r.at = tape.Bad_Option{"format"}, .Done
-	} else if framing == .Lines || framing == .Seq || framing == .Elements {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if refused := tape.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
-		r.err, r.at = refused, .Done
 	} else if len(path) > 0 {
 		if !members_path_named(path) {
 			r.err, r.at = tape.Bad_Option{"path"}, .Done

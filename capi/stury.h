@@ -93,7 +93,8 @@ enum {
     STURY_CAP_NAMES_AHEAD  = 1u << 1,
     STURY_CAP_BINARY       = 1u << 2,
     STURY_CAP_JSON_NUMBERS = 1u << 3,
-    STURY_CAP_WALKS_ALONE  = 1u << 4
+    STURY_CAP_WALKS_ALONE  = 1u << 4,
+    STURY_CAP_FOLD_CSS     = 1u << 5
 };
 
 /* Document/format fact bitmask (stable ABI bits mapped explicitly from tape.Facts). */

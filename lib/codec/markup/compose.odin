@@ -118,7 +118,7 @@ commit :: proc(ov: ^edit.Overlay, spec: ^Compose_Spec, opts := edit.Options{}, a
 		validate      = spec.validate,
 		validate_data = spec.data,
 		fast_emit     = markup_fast_emit,
-		struct_emit   = markup_struct_emit,
+		struct_emit   = edit.make_struct_emit(Markup_Cx, compose_markup_walk),
 		frag_check    = markup_frag_check,
 		user          = &cx,
 	}
@@ -144,18 +144,6 @@ markup_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, s
 }
 
 @(private = "file")
-markup_struct_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> edit.Error {
-	_ = doc
-	cx := (^Markup_Cx)(user)
-	cx.allocator, cx.splices, cx.eol = scratch, splices, eol
-	if ov.root != edit.NO_HANDLE {
-		compose_markup_walk(cx, ov.root) or_return
-	}
-	dropped^ = cx.dropped
-	return nil
-}
-
-@(private = "file")
 @(require_results)
 is_simple_markup_text :: proc "contextless" (frag: []u8) -> bool {
 	for b in frag {
@@ -167,34 +155,13 @@ is_simple_markup_text :: proc "contextless" (frag: []u8) -> bool {
 }
 
 @(private = "file")
-markup_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, edit.Error) {
-	_ = user
-	_ = scratch
+markup_frag_check :: proc(_: rawptr, out: []u8, recs: []edit.Splice_Record, _: runtime.Allocator) -> (bool, edit.Error) {
 	for rec in recs {
-		if !rec.subtree_only || rec.full_rewalk || !is_simple_markup_text(out[rec.dst_lo:rec.dst_hi]) {
+		if !is_simple_markup_text(out[rec.dst_lo:rec.dst_hi]) {
 			return true, nil
 		}
 	}
 	return false, nil
-}
-
-@(private = "file")
-@(require_results)
-default_markup_comment_valid :: proc "contextless" (body: string) -> bool {
-	if len(body) > 0 && body[len(body) - 1] == '-' {
-		return false
-	}
-	b := transmute([]u8)body
-	for i := 0; i < len(b); i += 1 {
-		c := b[i]
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-			return false
-		}
-		if c == '-' && i + 1 < len(b) && b[i + 1] == '-' {
-			return false
-		}
-	}
-	return true
 }
 
 @(private = "file")
@@ -664,8 +631,7 @@ emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Elem
 @(private = "file")
 spell_markup_comment_runs :: proc(cx: ^Markup_Cx, f: edit.Fact_Override, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> edit.Error {
 	for body, i in f.values {
-		valid := cx.spec.comment_valid(body, f.padded) if cx.spec.comment_valid != nil else default_markup_comment_valid(body)
-		if !valid {
+		if cx.spec.comment_valid != nil && !cx.spec.comment_valid(body, f.padded) {
 			return edit.refuse(.Bad_Xml_Comment, "invalid markup comment body", v, at)
 		}
 		if i > 0 {

@@ -78,24 +78,18 @@ RECORD_AHEAD :: 256
 // with `tape.Bad_Option` before any is read, as `tape.records_path_refused` says. A text in pieces opens with its
 // first window, as `tape.Records` says.
 records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spec := Spec.Json, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		panic("json: spec out of range")
+	r.spec = spec
+	if !build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, build.ALL_FRAMINGS, build.ALL_FRAMINGS, records_release) {
+		return
 	}
-	r.src, r.framing, r.spec, r.opts, r.pos, r.path = src, framing, spec, opts, u64(spell.bom_length(src)), path
-	if opts.pieces != nil {
-		// The byte order mark is judged once the first record is framed, when the window may hold it.
-		r.src, r.pos = tape.piece_src(src, opts.pieces.from), 0
+	if opts.pieces == nil {
+		r.pos = u64(spell.bom_length(src))
 	}
-	if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
-		r.err, r.at = e, .Done
-	} else if e = tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
-		r.err, r.at = e, .Done
-	} else if framing == .Elements || framing == .Members {
+	if framing == .Elements || framing == .Members {
 		if fe := build.frame_init(&r.frame, path); fe != nil {
 			r.err, r.at = fe, .Done
 		}
 	}
-	r.release = records_release
 	if framing == .Concatenated {
 		r.skip = records_skip_proc
 	}
@@ -132,6 +126,9 @@ records_reads_of :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> R
 // of stack and faults on a thread with less.
 @(require_results)
 records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
+	if r.validate_as == nil {
+		return 0
+	}
 	hook.probe_stack(READ_STACK)
 	return r.validate_as(r, out, allocator)
 }
@@ -143,6 +140,9 @@ records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocato
 // Needs `READ_STACK` bytes of stack and faults on a thread with less.
 @(require_results)
 records_find :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
+	if r.find_as == nil {
+		return 0
+	}
 	hook.probe_stack(READ_STACK)
 	return r.find_as(r, path, out, answers, read, allocator)
 }
@@ -156,6 +156,9 @@ records_find :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.R
 // thread with less.
 @(require_results)
 records_scan :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
+	if r.scan_as == nil {
+		return 0
+	}
 	hook.probe_stack(READ_STACK)
 	return r.scan_as(r, demand, out, docs, read, allocator)
 }

@@ -38,34 +38,13 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 	}
 	fj: Fast_Json
 	oom_buf: [JSON_PRETTY_SLOP]u8 = ---
-	fj.oom_scratch = &oom_buf[0]
-	defer fj.oom_scratch = nil
-	if e := write.out_start(&fj.out, allocator, sink, 0); e != nil {
-		return nil, e
-	}
-	scratch := context.allocator
-	if scratch.procedure == nil {
-		scratch = allocator
-	}
-	if err = marshal_out(&fj, value, T, opts, plan, scratch); err != nil {
-		write.out_drop(&fj.out)
-		return nil, err
-	}
-	return write.out_finish(&fj.out)
+	scratch := write.fast_start(&fj.fast, &oom_buf[0], allocator, sink) or_return
+	return write.fast_end(&fj.fast, marshal_out(&fj, value, T, opts, plan, scratch))
 }
 
 @(private)
 check_write_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
-	if opts.format != nil {
-		return tape.Bad_Option{"format"}
-	}
-	if opts.grow_header || len(opts.header) > 0 {
-		return tape.Bad_Option{"header" if len(opts.header) > 0 else "options"}
-	}
-	if opts.framing == .Lines && !write.compact(opts) {
-		return tape.Bad_Option{"framing"}
-	}
-	return nil
+	return write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing, .Node})
 }
 
 // Bytes reserved ahead of the cursor for inline leaf values (numbers, short strings, booleans, null, RFC 3339).
@@ -119,15 +98,8 @@ marshal_out :: proc(fj: ^Fast_Json, value: rawptr, T: typeid, opts: Write_Option
 	} else {
 		refusal, err = marshal_sort(fj, value, T, plan, pretty, opts.ascii, false, allocator)
 	}
-	if fj.out.err != nil {
-		return fj.out.err
-	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if refusal != .None {
-		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
-		return write.Refused{0, why}
+	if merr := write.fast_marshal_err(&fj.fast, err, refusal, typed.Marshal_Refusal.No_Spelling); merr != nil {
+		return merr
 	}
 	if opts.framing != .None {
 		write.put_byte(&fj.out, '\n')

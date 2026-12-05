@@ -627,7 +627,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 			append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
 		}
 	}
-	append(&cx.splices, edit.Splice{lo = lo[0], hi = end, moves = moves[:], seq = len(cx.splices), base_node = tape.Node_Index(c)}) or_return
+	append(cx.splices, edit.Splice{lo = lo[0], hi = end, moves = moves[:], seq = len(cx.splices), base_node = tape.Node_Index(c)}) or_return
 	return nil
 }
 

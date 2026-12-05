@@ -95,7 +95,7 @@ commit_section :: proc(ov: ^edit.Overlay, spec: Spec, opts := edit.Options{}, al
 		validate      = toml_edit_validate,
 		validate_data = &cx,
 		fast_emit     = section_fast_emit,
-		struct_emit   = section_struct_emit,
+		struct_emit   = edit.make_struct_emit(Section_Cx, compose_section_walk),
 		frag_check    = section_frag_check,
 		user          = &cx,
 	}
@@ -146,18 +146,6 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 }
 
 @(private = "file")
-section_struct_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> edit.Error {
-	_ = doc
-	cx := (^Section_Cx)(user)
-	cx.allocator, cx.splices, cx.eol = scratch, splices, eol
-	if ov.root != edit.NO_HANDLE {
-		compose_section_walk(cx, ov.root) or_return
-	}
-	dropped^ = cx.dropped
-	return nil
-}
-
-@(private = "file")
 is_simple_toml_scalar :: proc "contextless" (frag: []u8) -> bool {
 	if len(frag) == 0 {
 		return false
@@ -201,9 +189,6 @@ section_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, 
 	chk: [256]u8
 	chk[0], chk[1], chk[2], chk[3] = 'v', ' ', '=', ' '
 	for rec in recs {
-		if !rec.subtree_only || rec.full_rewalk {
-			return true, nil
-		}
 		frag := out[rec.dst_lo:rec.dst_hi]
 		if is_simple_toml_scalar(frag) {
 			continue

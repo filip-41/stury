@@ -9,39 +9,25 @@ import ops_build "stury:lib/ops/build"
 // The records of an HTML5 text (`.Concatenated` and `.Members`; `.Lines`/`.Seq`/`.Elements` refused).
 
 Records :: struct {
-	using records:   tape.Records,
-	spec:            Spec,
-	held:            tape.Document,
-	scan_late:       ^Late_Attrs,
-	has_held:        bool,
-	member_key:      tape.Node_Index,
-	member_end:      tape.Node_Index,
-	member_cur:      tape.Node_Index,
-	member_scan:     tape.Node_Index,
-	member_solo:     tape.Node_Index,
-	member_solo_val: tape.Node_Index,
+	using records: tape.Records,
+	spec:          Spec,
+	held:          tape.Document,
+	scan_late:     ^Late_Attrs,
+	has_held:      bool,
+	held_path:     ops_build.Held_Path,
 }
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Html, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) { panic("html: spec out of range") }
-	r.src, r.framing, r.spec, r.opts, r.release, r.allocator, r.path = src, framing, spec, opts, records_close, context.allocator, path
-	r.member_cur, r.member_solo, r.member_solo_val = tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
-	if opts.pieces != nil { r.src = tape.piece_src(src, opts.pieces.from) }
-	if err := tape.options_refused(&FORMATS[spec], opts); err != nil {
-		r.err, r.at = err, .Done
-	} else if framing == .Lines || framing == .Seq || framing == .Elements {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if refused := tape.records_path_refused(&FORMATS[spec], framing, path, opts); refused != nil {
-		r.err, r.at = refused, .Done
-	} else if opts.pieces != nil && framing != .Concatenated {
-		r.err, r.at = tape.Bad_Option{"pieces"}, .Done
-	}
+	r.spec, r.allocator = spec, context.allocator
+	_ = ops_build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Concatenated, .Members}, {.Concatenated}, records_close)
 	return
 }
 
 @(private)
 records_close :: proc(records: ^tape.Records) {
-	if r := (^Records)(records); r.has_held { tape.destroy(&r.held); r.has_held = false }
+	r := (^Records)(records)
+	if r.has_held { tape.destroy(&r.held); r.has_held = false }
+	ops_build.held_path_destroy(&r.held_path)
 }
 
 @(require_results)
@@ -145,18 +131,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 
 @(private)
 find_member_val :: proc "contextless" (r: ^Records, rec: tape.Record) -> tape.Node_Index {
-	if r.member_solo_val != tape.NO_NODE {
-		vn := r.member_solo_val
-		if r.held.nodes[vn].lo == rec.lo { r.member_solo_val = tape.NO_NODE; return vn }
-		return tape.NO_NODE
-	}
-	for kn := r.member_scan; kn < r.member_end; {
-		vn := tape.node_after(&r.held, kn)
-		after := tape.node_after(&r.held, vn)
-		if r.held.nodes[kn] == rec.key && r.held.nodes[vn].lo == rec.lo { r.member_scan = after; return vn }
-		kn = after
-	}
-	return tape.NO_NODE
+	return ops_build.held_path_find(&r.held_path, &r.held, rec.key, rec.lo)
 }
 
 @(private)
@@ -169,59 +144,27 @@ html_record_frame :: proc(r: ^Records, $S: Spec, _: runtime.Allocator) -> (lo, c
 		return r.pos, u64(len(r.src)), true
 	}
 	if r.at == .Start && !open_members(r, S) { return }
-	if r.member_solo != tape.NO_NODE {
-		vn := r.member_solo
-		r.member_solo, r.member_cur = tape.NO_NODE, vn
-		val := r.held.nodes[vn]
-		r.key = {lo = val.lo, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_TEXT_KEY}
-		return val.lo, val.lo + u64(val.n), true
-	}
-	if r.member_key < r.member_end {
-		kn := r.member_key
-		vn := tape.node_after(&r.held, kn)
-		r.member_key, r.member_cur, r.key = tape.node_after(&r.held, vn), vn, r.held.nodes[kn]
-		val := r.held.nodes[vn]
-		hi, has := close_end(&r.held, vn)
-		if !has || val.kind <= .Plain { hi = val.lo + u64(val.n) }
-		return val.lo, max(val.lo, hi), true
-	}
-	r.member_cur, r.at = tape.NO_NODE, .Done
-	return
+	item, has := ops_build.held_path_next(&r.held_path, &r.held)
+	if !has { r.err, r.at = r.held_path.end_err, .Done; return }
+	r.key = item.key
+	val := r.held.nodes[item.value]
+	hi, has_end := close_end(&r.held, item.value)
+	if !has_end || val.kind <= .Plain { hi = val.lo + u64(val.n) }
+	return val.lo, max(val.lo, hi), true
 }
 
 @(private)
 open_members :: proc(r: ^Records, $S: Spec) -> bool {
-	doc, err := build_as_inner(r.src, S, r.opts, {}, r.allocator)
+	build_opts := r.opts
+	build_opts.dups = .Refuse if r.opts.dups == .Refuse else .All
+	doc, err := build_as_inner(r.src, S, build_opts, {}, r.allocator)
 	if err != nil { r.err, r.at = err, .Done; return false }
 	r.held, r.has_held = doc, true
-	if len(doc.nodes) == 0 { r.at = .Done; return false }
-	cur, dups, rd := tape.ROOT, tape.read_dups(&FORMATS[S], r.opts.dups), tape.Reader{doc = &r.held}
-	for step in r.path {
-		if doc.nodes[cur].kind == .Null { r.at = .Done; return false }
-		next: tape.Node_Index
-		p: tape.Presence
-		switch s in step {
-		case tape.Name:  next, p = tape.member(rd, cur, string(s), dups)
-		case tape.Index: next, p = tape.element(rd, cur, int(s))
-		case tape.All, tape.Slice, tape.Descend: r.err, r.at = tape.Bad_Option{"path"}, .Done; return false
-		}
-		if p != .Found {
-			if p == .Wrong_Kind { r.err = tape.Bad_Option{"framing"} }
-			r.at = .Done
-			return false
-		}
-		cur = next
-	}
-	if doc.nodes[cur].kind != .Object {
-		if len(r.path) > 0 && doc.nodes[cur].kind <= .Plain && doc.nodes[cur].kind != .Null {
-			r.at, r.member_solo, r.member_solo_val = .Open, cur, cur
-			return true
-		}
-		if doc.nodes[cur].kind != .Null { r.err = tape.Bad_Option{"framing"} }
-		r.at = .Done
+	if !ops_build.held_path_open(&r.held_path, &r.held, &FORMATS[S], &RULES, .Members, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.allocator, solo_text = true) {
+		r.err, r.at = r.held_path.end_err, .Done
 		return false
 	}
-	r.at, r.member_key, r.member_scan, r.member_end = .Open, cur + 1, cur + 1, tape.node_after(&r.held, cur)
+	r.at = .Open
 	return true
 }
 
@@ -235,7 +178,7 @@ html_record_walk :: proc(
 		r.pos = u64(len(r.src))
 		return {res = res, hi = r.pos, tolerated = tolerated, ok = true}
 	}
-	v := r.member_cur
+	v := r.held_path.cur_val
 	if v == tape.NO_NODE || int(v) >= len(r.held.nodes) { return {res = hook.walk_result(lo, 0), hi = cut, ok = true} }
 	return {res = emit_held_member(&r.held, v, h, regs, allocator, on), hi = cut, ok = true}
 }

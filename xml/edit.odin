@@ -30,7 +30,7 @@ commit :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	mspec := markup.Compose_Spec {
 		target         = as(resolved),
 		self_closing   = true,
@@ -56,27 +56,10 @@ commit_document :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	resolved := resolve_edit_spec(spec, opts) or_return
-	r := commit(ov, resolved, opts, allocator) or_return
-	eff_opts := opts
-	eff_opts.target = as(resolved)
-	d, serr := edit.splice_document(ov.base, &r, eff_opts, xml_walk_fragment_cb, nil, xml_full_build_cb, nil, allocator)
-	if serr != nil {
-		edit.destroy_commit_result(&r)
-		return {}, {}, serr
-	}
-	return d, r, nil
-}
-
-@(private = "file", require_results)
-resolve_edit_spec :: proc "contextless" (spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Xml, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil && opts.target != as(.Xml) {
-		return .Xml, tape.Bad_Option{"target"}
-	}
-	return .Xml, nil
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
+	res = commit(ov, resolved, opts, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, custom_walker = xml_walk_fragment_cb) or_return
+	return doc, res, nil
 }
 
 // Walks ONLY `src[range.lo:range.hi]` (element content) inside a minimal `<_>...</_>` wrapper, rebases
@@ -92,10 +75,7 @@ walk_fragment :: proc(
 	ft: edit.Fragment_Tape,
 	err: tape.Error,
 ) {
-	eff_depth := ctx.budget.depth if ctx.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	if ctx.base_depth > eff_depth {
-		return {}, tape.Exceeded{kind = .Depth, at = range.lo}
-	}
+	b := edit.fragment_budget(ctx, range.lo, 2) or_return
 	// If the edited bytes themselves declare a namespace (`xmlns`), fall back so `Markup_Ext.scopes` updates cleanly.
 	sub := src[range.lo:range.hi]
 	if len(sub) >= 5 {
@@ -116,8 +96,7 @@ walk_fragment :: proc(
 	copy(buf[3 : 3 + len(sub)], sub)
 	copy(buf[3 + len(sub):], "</_>")
 
-	avail := max(u32(1), eff_depth - ctx.base_depth)
-	d := build(buf, .Xml, {budget = {depth = avail + 2}}, allocator) or_return
+	d := build(buf, .Xml, {budget = b}, allocator) or_return
 	// `d.nodes`: `[0]=doc Object, [1]=Key("_"), [2..]=value of <_>`.
 	ft, aerr = edit.shift_fragment_tape(&d, range.lo, 2, 3, allocator)
 	if aerr != nil {
@@ -135,11 +114,6 @@ walk_fragment :: proc(
 @(private = "file")
 xml_walk_fragment_cb :: proc(_: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
 	return walk_fragment(src, range, ctx, allocator)
-}
-
-@(private = "file")
-xml_full_build_cb :: proc(_: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	return build(src, .Xml, {}, allocator)
 }
 
 @(private = "file")

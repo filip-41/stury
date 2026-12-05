@@ -161,14 +161,7 @@ push_open :: #force_inline proc(s: ^Writing, frame: Open_Frame) -> bool #no_boun
 // Refuses a `spec` XML does not have and the options XML writes no text under.
 @(private)
 write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	if spec > u8(max(Spec)) {
-		return tape.Bad_Option{"spec"}
-	}
-	if opts.format != nil || opts.sort_keys || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
-		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
-		return tape.Bad_Option{opt}
-	}
-	return nil
+	return write.check_options(spec, u8(max(Spec)), opts, {.Indent, .Ascii, .Node})
 }
 
 @(private)

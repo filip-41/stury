@@ -49,42 +49,15 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		return nil, err
 	}
 	if opts.node != tape.ROOT || write_dialect(opts) == .Failsafe {
-		return marshal_via_writer(sink, value, T, spec, opts, plan, allocator)
+		emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+			return typed.marshal(v, T, TAG, plan, w, token, a)
+		}
+		return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
 	}
 	fy: Fast_Yaml
 	oom_buf: [YAML_BLOCK_SLOP]u8 = ---
-	fy.oom_scratch = &oom_buf[0]
-	defer fy.oom_scratch = nil
-	if e := write.out_start(&fy.out, allocator, sink, 0); e != nil {
-		return nil, e
-	}
-	scratch := context.allocator
-	if scratch.procedure == nil {
-		scratch = allocator
-	}
-	if err = marshal_out(&fy, value, T, opts, plan, scratch); err != nil {
-		write.out_drop(&fy.out)
-		return nil, err
-	}
-	return write.out_finish(&fy.out)
-}
-
-@(private = "file")
-marshal_via_writer :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	w: Writer
-	if err = writer_start(&w, spec, opts, sink, allocator); err != nil {
-		return nil, err
-	}
-	werr, terr := typed.marshal(value, T, TAG, plan, &w, token, allocator)
-	if werr != nil {
-		writer_drop(&w)
-		return nil, werr
-	}
-	if terr != nil {
-		writer_drop(&w)
-		return nil, write.typed_error(terr)
-	}
-	return writer_end(&w)
+	scratch := write.fast_start(&fy.fast, &oom_buf[0], allocator, sink) or_return
+	return write.fast_end(&fy.fast, marshal_out(&fy, value, T, opts, plan, scratch))
 }
 
 @(private = "file")
@@ -98,15 +71,8 @@ marshal_out :: proc(fy: ^Fast_Yaml, value: rawptr, T: typeid, opts: Write_Option
 	} else {
 		refusal, err = marshal_sort(fy, value, T, plan, pretty, opts.ascii, false, allocator)
 	}
-	if fy.out.err != nil {
-		return fy.out.err
-	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if refusal != .None {
-		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
-		return write.Refused{0, why}
+	if merr := write.fast_marshal_err(&fy.fast, err, refusal, typed.Marshal_Refusal.No_Spelling); merr != nil {
+		return merr
 	}
 	if pretty && !fy.ended_nl {
 		write.put_byte(&fy.out, '\n')

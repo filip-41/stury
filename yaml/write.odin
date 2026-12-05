@@ -40,13 +40,7 @@ write_dialect :: #force_inline proc "contextless" (opts: Write_Options) -> tape.
 
 @(private)
 write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error {
-	if spec > u8(max(Spec)) { return tape.Bad_Option{"spec"} }
-	if opts.format != nil {
-		if y, ok := opts.format.(tape.Yaml_Options); !ok || y.dialect > max(tape.Yaml_Dialect) { return tape.Bad_Option{"format"} }
-	}
-	if opts.grow_header || len(opts.header) > 0 { return tape.Bad_Option{"header" if len(opts.header) > 0 else "options"} }
-	if opts.framing != .None { return tape.Bad_Option{"framing"} }
-	return nil
+	return write.check_options(spec, u8(max(Spec)), opts, {.Indent, .Sort_Keys, .Ascii, .Yaml_Format, .Node})
 }
 
 @(private)

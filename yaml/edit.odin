@@ -28,39 +28,47 @@ commit :: proc(
 	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return {}, tape.Bad_Option{"format"} }
 	resolved := effective_spec_dialect(edit.resolve_spec(ov, spec, opts, ID) or_return, yaml_opts.dialect)
 	ctx := Yaml_Edit_Ctx{spec = resolved, budget = edit_budget(ov, opts.budget), yaml_opts = yaml_opts}
-	fast, target, fast_res, gerr := edit.commit_guard(ov, as(resolved), opts, true, yaml_edit_validate, &ctx, allocator)
-	if gerr != nil { return {}, gerr }
-	if fast { return fast_res, nil }
-
-	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = 64 * 1024}
-	defer runtime.arena_destroy(&arena)
-	scratch := runtime.arena_allocator(&arena)
-
-	if ov.unlinked_parents { edit.ensure_linked(ov) or_return }
-
-	cx := Cx {
+	cx := Cx{
 		ov        = ov,
-		doc       = ov.base,
-		src       = ov.base.src,
-		a         = scratch,
+		doc       = ov.base if ov != nil else nil,
+		src       = ov.base.src if ov != nil && ov.base != nil else nil,
 		spec      = resolved,
 		opts      = opts,
 		yaml_opts = yaml_opts,
-		eol       = edit.detect_eol(ov.base.src),
+		val_ctx   = &ctx,
 		step      = -1,
 		seq_off   = -1,
 	}
-	cx.splices = make([dynamic]edit.Splice, 0, max(8, edit.overlay_node_count(ov)), scratch) or_return
+	tc := edit.Text_Composer{
+		target             = as(resolved),
+		extra_clean        = true,
+		req_root           = .End,
+		scratch_block_size = 64 * 1024,
+		validate           = yaml_edit_validate,
+		validate_data      = &ctx,
+		struct_emit        = yaml_struct_emit,
+		on_splice_error    = yaml_on_splice_error,
+		frag_check         = yaml_frag_check,
+		user               = &cx,
+	}
+	return edit.run_text_commit(ov, &tc, opts, allocator)
+}
+
+@(private = "file")
+yaml_struct_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> Edit_Error {
+	_ = doc
+	cx := (^Cx)(user)
+	cx.a, cx.splices, cx.eol = scratch, splices, eol
 	cx.seen = make(map[u64]struct{}, 16, scratch) or_return
 	cx.items = make(map[u32][]Item, 8, scratch) or_return
 	cx.reflowed = make(map[u32]struct{}, 4, scratch) or_return
 	cx.unshared = make(map[u32]struct{}, 4, scratch) or_return
 
-	collect_merge_info(&cx) or_return
-	build_geometry(&cx) or_return
-	mark_frozen(&cx) or_return
+	collect_merge_info(cx) or_return
+	build_geometry(cx) or_return
+	mark_frozen(cx) or_return
 
-	if ov.root != edit.NO_HANDLE { compose_walk(&cx, ov.root) or_return }
+	if ov.root != edit.NO_HANDLE { compose_walk(cx, ov.root) or_return }
 	for bn, h in ov.by_base {
 		if int(bn) >= len(cx.doc.nodes) || cx.doc.nodes[bn].role != .Key || cx.dead[bn] { continue }
 		skip := false
@@ -69,45 +77,39 @@ commit :: proc(
 		}
 		if !skip {
 			if n, ok := edit.get_node(ov, h); ok && n.has_edits && n.state == .Replaced {
-				apply_key_replace(&cx, u32(bn), n) or_return
+				apply_key_replace(cx, u32(bn), n) or_return
 			}
 		}
 	}
+	dropped^ = cx.dropped
+	return nil
+}
 
-	out, recs, rew, serr := edit.apply_splices(cx.doc.src, cx.splices[:], allocator)
-	if serr != nil {
-		delete(recs, allocator); delete(rew, allocator); delete(out, allocator)
-		if !opts.reflow { return {}, serr }
-		return reflow_fallback(&cx, allocator)
-	}
+@(private = "file")
+yaml_on_splice_error :: proc(user: rawptr, serr: Edit_Error, allocator: runtime.Allocator) -> (Commit_Result, Edit_Error) {
+	cx := (^Cx)(user)
+	if !cx.opts.reflow { return {}, serr }
+	return reflow_fallback(cx, allocator)
+}
 
-	val_opts := Options{budget = ctx.budget, format = yaml_opts}
-	need_full := target != cx.doc.format || len(recs) == 0
+@(private = "file")
+yaml_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
+	cx := (^Cx)(user)
+	val_opts := Options{budget = cx.val_ctx.budget, format = cx.yaml_opts}
 	for rec in recs {
-		if need_full { break }
-		if !rec.subtree_only || rec.full_rewalk { need_full = true }
-	}
-	verr: tape.Error
-	if !need_full {
-		for rec in recs {
-			frag := out[rec.dst_lo:rec.dst_hi]
-			if bytes.index_any(frag, transmute([]u8)string("\n\r#*&!%")) >= 0 ||
-				(len(frag) >= 3 && (string(frag[:3]) == "---" || string(frag[:3]) == "...")) {
-				need_full = true
-				break
-			}
-			if yaml_opts.dialect == .Core && val_opts.budget.steps == 0 && is_valid_simple_core_scalar(frag) {
-				continue
-			}
-			if verr = validate(frag, resolved, val_opts, scratch); verr != nil { break }
+		frag := out[rec.dst_lo:rec.dst_hi]
+		if bytes.index_any(frag, transmute([]u8)string("\n\r#*&!%")) >= 0 ||
+			(len(frag) >= 3 && (string(frag[:3]) == "---" || string(frag[:3]) == "...")) {
+			return true, nil
+		}
+		if cx.yaml_opts.dialect == .Core && val_opts.budget.steps == 0 && is_valid_simple_core_scalar(frag) {
+			continue
+		}
+		if verr := validate(frag, cx.spec, val_opts, scratch); verr != nil {
+			return false, edit.convert_tape_error(verr)
 		}
 	}
-	if verr == nil && need_full { verr = validate(out, resolved, val_opts, allocator) }
-	if verr != nil {
-		delete(out, allocator); delete(recs, allocator); delete(rew, allocator)
-		return {}, edit.convert_tape_error(verr)
-	}
-	return Commit_Result{bytes = out, dropped = cx.dropped, rewritten = rew, splices = recs, allocator = allocator}, nil
+	return false, nil
 }
 
 commit_document :: proc(
@@ -202,6 +204,7 @@ Cx :: struct {
 	spec:         Spec,
 	opts:         Edit_Options,
 	yaml_opts:    tape.Yaml_Options,
+	val_ctx:      ^Yaml_Edit_Ctx,
 	eol:          string,
 	parent:       []u32,
 	last:         []u32,
@@ -218,7 +221,7 @@ Cx :: struct {
 	step:         int,
 	seq_off:      int,
 	learnt:       bool,
-	splices:      [dynamic]edit.Splice,
+	splices:      ^[dynamic]edit.Splice,
 	seen:         map[u64]struct{},
 	items:        map[u32][]Item,
 	reflowed:     map[u32]struct{},
@@ -279,7 +282,7 @@ reflow_fallback :: proc(cx: ^Cx, allocator: runtime.Allocator) -> (res: Commit_R
 
 @(private)
 add_splice :: proc(cx: ^Cx, lo, hi: u64, text: []u8, base_node: tape.Node_Index, subtree_only: bool, end_insert := false) -> Edit_Error {
-	edit.push_splice(&cx.splices, lo, hi, text, base_node, subtree_only = subtree_only, end_insert = end_insert) or_return
+	edit.push_splice(cx.splices, lo, hi, text, base_node, subtree_only = subtree_only, end_insert = end_insert) or_return
 	return nil
 }
 
@@ -333,8 +336,7 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 		return edit.refuse(.Layout_Reflow_Needed, "flow collection comment requires container reflow", tape.Node_Index(v), cx.lo[v])
 	}
 
-	existing := make([dynamic]tape.Fact, 0, 2, cx.a) or_return
-	for f in tape.facts_of(cx.doc, tape.Node_Index(v)) { if f.kind == fo.kind { append(&existing, f) or_return } }
+	existing := edit.collect_base_facts(cx.doc, tape.Node_Index(v), fo.kind, cx.a) or_return
 	lines: []string = nil if fo.deleted else fo.values
 	for l in lines {
 		for c in transmute([]u8)l {

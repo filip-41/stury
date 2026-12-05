@@ -149,14 +149,10 @@ marshal_run :: proc(value: rawptr, T: typeid, spec: Spec, opts: Write_Options, p
 
 @(private = "file", cold)
 marshal_fallback :: proc(value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, sink: io.Writer, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	w: Writer
-	writer_start(&w, spec, opts, sink, allocator) or_return
-	werr, perr := typed.marshal(value, T, TAG, plan, &w, token, allocator)
-	if werr != nil || perr != nil {
-		writer_drop(&w)
-		return nil, werr if werr != nil else write.typed_error(perr)
+	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, T, TAG, plan, w, token, a)
 	}
-	return writer_end(&w)
+	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
 }
 
 @(private = "file")

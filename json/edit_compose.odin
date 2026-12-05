@@ -132,9 +132,6 @@ is_simple_json_scalar :: proc "contextless" (frag: []u8) -> bool {
 json_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
 	cx := (^Json_Compose_Cx)(user)
 	for rec in recs {
-		if !rec.subtree_only || rec.full_rewalk {
-			return true, nil
-		}
 		frag := out[rec.dst_lo:rec.dst_hi]
 		if is_simple_json_scalar(frag) {
 			continue

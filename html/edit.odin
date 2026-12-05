@@ -40,7 +40,7 @@ edit_build_opts :: proc "contextless" (base: ^tape.Document, ov: ^Overlay = nil,
 }
 
 commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	if ov == nil || ov.base == nil { return {}, edit.refuse(.No_Document, "commit requires an initialized overlay") }
 	eff_opts := opts
 	eff_opts.target = as(resolved)
@@ -102,13 +102,10 @@ commit :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, al
 }
 
 commit_document :: proc(ov: ^Overlay, spec: Maybe(Spec) = nil, opts := Edit_Options{}, allocator := context.allocator) -> (doc: tape.Document, res: Commit_Result, err: Edit_Error) {
-	resolved := resolve_edit_spec(ov, spec, opts) or_return
+	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	res = commit(ov, resolved, opts, allocator) or_return
-	defer if err != nil { edit.destroy_commit_result(&res) }
-	eff_opts := opts
-	eff_opts.target = as(resolved)
 	eb := Edit_Build_Ctx{spec = resolved, opts = edit_build_opts(ov.base, ov, len(res.bytes))}
-	doc = edit.splice_document(ov.base, &res, eff_opts, html_walk_fragment_cb, &eb, html_full_build_cb, &eb, allocator) or_return
+	doc = edit.splice_commit(ov.base, &res, as(resolved), opts, resolved, build, allocator, full_opts = eb.opts, custom_walker = html_walk_fragment_cb, custom_walker_data = &eb) or_return
 	return doc, res, nil
 }
 
@@ -132,45 +129,9 @@ walk_fragment_with_opts :: proc(src: []u8, range: edit.Byte_Range, ctx: edit.Fra
 }
 
 @(private = "file")
-html_spec_of :: #force_inline proc "contextless" (f: ^tape.Format) -> (Spec, bool) {
-	if f == as(.Html) { return .Html, true }
-	if f == as(.Fragment) { return .Fragment, true }
-	return .Html, false
-}
-
-@(private = "file", require_results)
-resolve_edit_spec :: proc "contextless" (ov: ^Overlay, spec: Maybe(Spec), opts: Edit_Options) -> (Spec, Edit_Error) {
-	if s, ok := spec.?; ok && s > max(Spec) {
-		return .Html, tape.Bad_Option{"spec"}
-	}
-	if opts.target != nil {
-		s, ok := html_spec_of(opts.target)
-		if !ok {
-			return .Html, tape.Bad_Option{"target"}
-		}
-		return s, nil
-	}
-	if s, ok := spec.?; ok {
-		return s, nil
-	}
-	if ov != nil && ov.base != nil {
-		if s, ok := html_spec_of(ov.base.format); ok {
-			return s, nil
-		}
-	}
-	return .Html, nil
-}
-
-@(private = "file")
 html_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ctx: edit.Fragment_Context, allocator: runtime.Allocator) -> (edit.Fragment_Tape, tape.Error) {
 	eb := (^Edit_Build_Ctx)(data)
 	return walk_fragment_with_opts(src, range, ctx, eb.spec, eb.opts, allocator)
-}
-
-@(private = "file")
-html_full_build_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
-	eb := (^Edit_Build_Ctx)(data)
-	return build(src, eb.spec, eb.opts, allocator)
 }
 
 @(private = "file")

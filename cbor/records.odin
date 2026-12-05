@@ -29,11 +29,8 @@ Path_Level :: struct {
 }
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Cbor, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		panic("cbor: spec out of range")
-	}
 	r.spec, r.steps = spec, tape.read_steps(opts)
-	binary.records_init(&r.records, &r.frame, src, framing, &FORMATS[spec], opts, path, records_release)
+	binary.records_init(&r.records, &r.frame, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, records_release)
 	return
 }
 
@@ -56,7 +53,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	case .Length_First:
 		return records_validate_as(r, out, .Length_First, true, allocator) if lax else records_validate_as(r, out, .Length_First, false, allocator)
 	}
-	panic("cbor: spec out of range")
+	return 0
 }
 
 @(require_results)
@@ -73,7 +70,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	case .Length_First:
 		return records_find_as(r, path, out, answers, .Length_First, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Length_First, false, read, allocator)
 	}
-	panic("cbor: spec out of range")
+	return 0
 }
 
 @(require_results)
@@ -90,7 +87,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	case .Length_First:
 		return records_scan_as(r, demand, out, docs, .Length_First, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Length_First, false, read, allocator)
 	}
-	panic("cbor: spec out of range")
+	return 0
 }
 
 @(private)

@@ -188,44 +188,13 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 		ft: Fast_Toml
 		ft.ascii = opts.ascii
 		oom_buf: [TOML_SLOP]u8 = ---
-		ft.oom_scratch = &oom_buf[0]
-		defer ft.oom_scratch = nil
-		if e := write.out_start(&ft.out, allocator, sink, 0); e != nil {
-			return nil, e
-		}
-		scratch := context.allocator
-		if scratch.procedure == nil {
-			scratch = allocator
-		}
-		if err = marshal_out(&ft, value, T, opts, plan, needs_reorder, scratch); err != nil {
-			write.out_drop(&ft.out)
-			return nil, err
-		}
-		return write.out_finish(&ft.out)
+		scratch := write.fast_start(&ft.fast, &oom_buf[0], allocator, sink) or_return
+		return write.fast_end(&ft.fast, marshal_out(&ft, value, T, opts, plan, needs_reorder, scratch))
 	}
-	return marshal_via_writer(sink, value, T, spec, opts, plan, allocator)
-}
-
-@(private = "file")
-marshal_via_writer :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	w: Writer
-	if err = writer_start(&w, spec, opts, sink, allocator); err != nil {
-		return nil, err
+	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, T, TAG, plan, w, token, a)
 	}
-	if err = marshal_into(&w, value, T, plan, allocator); err != nil {
-		writer_drop(&w)
-		return nil, err
-	}
-	return writer_end(&w)
-}
-
-@(private)
-marshal_into :: proc(w: ^Writer, value: rawptr, T: typeid, plan: ^Plan, allocator: runtime.Allocator) -> Write_Error {
-	werr, err := typed.marshal(value, T, TAG, plan, w, token, allocator)
-	if werr != nil {
-		return werr
-	}
-	return write.typed_error(err)
+	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
 }
 
 // Whether `ti` is a scalar type supported directly by `marshal_direct` in TOML.
@@ -452,15 +421,8 @@ marshal_out :: proc(ft: ^Fast_Toml, value: rawptr, T: typeid, opts: Write_Option
 	} else {
 		refusal, err = toml_marshal_mode(ft, value, T, plan, false, false, allocator)
 	}
-	if ft.out.err != nil {
-		return ft.out.err
-	}
-	if err != nil {
-		return write.typed_error(err)
-	}
-	if refusal != .None {
-		why := write.Refusal.No_Spelling if refusal == .No_Spelling else write.Refusal.Malformed
-		return write.Refused{0, why}
+	if merr := write.fast_marshal_err(&ft.fast, err, refusal, typed.Marshal_Refusal.No_Spelling); merr != nil {
+		return merr
 	}
 	if ft.wrote {
 		write.put_byte(&ft.out, '\n')
@@ -774,29 +736,6 @@ toml_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 	return p, false
 }
 
-when !kernel.NO_SIMD {
-	@(private = "file")
-	TOML_V :: #simd[16]u8
-	@(private = "file")
-	TOML_PAD :: TOML_V(' ')
-
-	@(private = "file")
-	toml_dirty16 :: #force_inline proc "contextless" (v: TOML_V) -> TOML_V {
-		return kernel.control_or_high16(v, true) | simd.lanes_eq(v, TOML_V('"')) | simd.lanes_eq(v, TOML_V('\\'))
-	}
-}
-
-@(private = "file")
-toml_swar_dirty :: #force_inline proc "contextless" (x: u64) -> bool {
-	ONES :: u64(0x0101_0101_0101_0101)
-	HIGH :: u64(0x8080_8080_8080_8080)
-	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
-		return (x - ONES) & ~x & HIGH
-	}
-	small := (x - 0x20 * ONES) & ~x & HIGH
-	return small | has_zero(x ~ '"' * ONES) | has_zero(x ~ '\\' * ONES) | has_zero(x ~ 0x7F * ONES) | (x & HIGH) != 0
-}
-
 // Writes a clean printable-ASCII TOML basic string (`<= TOML_INLINE_STR_MAX` B) directly into `p` in one pass
 // (caller guarantees `>= 2 + TOML_INLINE_STR_MAX + 16` writable bytes). Returns bytes written (`n + 2`) or `0` to delegate.
 @(private = "file", require_results)
@@ -815,7 +754,7 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
 			if ok {
-				v = simd.select(simd.lanes_ne(live, TOML_V(0)), v, TOML_PAD)
+				v = simd.select(simd.lanes_ne(live, Toml_Lanes16(0)), v, Toml_Lanes16(' '))
 				if !kernel.any_lane16(toml_dirty16(v)) {
 					p[0] = '"'
 					kernel.store16(dst, v)
@@ -828,7 +767,7 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			if n >= 8 {
 				a := intrinsics.unaligned_load((^u64)(src))
 				b := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-				if !toml_swar_dirty(a) && !toml_swar_dirty(b) {
+				if !toml_word_hits(a) && !toml_word_hits(b) {
 					p[0] = '"'
 					intrinsics.unaligned_store((^u64)(dst), a)
 					intrinsics.unaligned_store((^u64)(dst[n - 8:]), b)
@@ -860,7 +799,7 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			}
 			return 0
 		}
-		dirty := TOML_V(0)
+		dirty := Toml_Lanes16(0)
 		i := 0
 		for ; i + 16 < n; i += 16 {
 			v := kernel.load16(src[i:])
@@ -881,13 +820,13 @@ toml_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 			i := 0
 			for ; i + 8 < n; i += 8 {
 				w := intrinsics.unaligned_load((^u64)(src[i:]))
-				if toml_swar_dirty(w) {
+				if toml_word_hits(w) {
 					return 0
 				}
 				intrinsics.unaligned_store((^u64)(dst[i:]), w)
 			}
 			tail := intrinsics.unaligned_load((^u64)(src[n - 8:]))
-			if toml_swar_dirty(tail) {
+			if toml_word_hits(tail) {
 				return 0
 			}
 			intrinsics.unaligned_store((^u64)(dst[n - 8:]), tail)

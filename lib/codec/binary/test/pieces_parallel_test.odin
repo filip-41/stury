@@ -776,7 +776,7 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 	for framing in ([3]tape.Framing{.Concatenated, .Elements, .Members}) {
 		r: tape.Records
 		f: build.Frame(Bin_Level)
-		binary.records_init(&r, &f, src, framing, &TLV_FMT, {}, nil, nil)
+		binary.records_init(&r, &f, src, framing, 0, 0, &TLV_FMT, {}, nil, nil)
 		defer build.frame_free(&f)
 		testing.expect_value(t, r.err, nil)
 		testing.expect(t, r.at != .Done)
@@ -786,7 +786,7 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 	for bad_framing in ([2]tape.Framing{.Lines, .Seq}) {
 		r: tape.Records
 		f: build.Frame(Bin_Level)
-		binary.records_init(&r, &f, src, bad_framing, &TLV_FMT, {}, nil, nil)
+		binary.records_init(&r, &f, src, bad_framing, 0, 0, &TLV_FMT, {}, nil, nil)
 		defer build.frame_free(&f)
 		testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"framing"}))
 		testing.expect_value(t, r.at, tape.Records_At.Done)
@@ -797,7 +797,7 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 		r: tape.Records
 		f: build.Frame(Bin_Level)
 		p := []tape.Step{tape.Name("a")}
-		binary.records_init(&r, &f, src, .Concatenated, &TLV_FMT, {}, p, nil)
+		binary.records_init(&r, &f, src, .Concatenated, 0, 0, &TLV_FMT, {}, p, nil)
 		defer build.frame_free(&f)
 		testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"path"}))
 		testing.expect_value(t, r.at, tape.Records_At.Done)
@@ -808,7 +808,7 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 		r: tape.Records
 		f: build.Frame(Bin_Level)
 		pieces := tape.Pieces{from = 10, keep = 4, at = 8}
-		binary.records_init(&r, &f, src, .Concatenated, &TLV_FMT, {pieces = &pieces}, nil, nil)
+		binary.records_init(&r, &f, src, .Concatenated, 0, 0, &TLV_FMT, {pieces = &pieces}, nil, nil)
 		defer build.frame_free(&f)
 		_, is_gap := r.err.(tape.Piece_Gap)
 		testing.expect(t, is_gap && r.at == .Done)
@@ -822,7 +822,7 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 		}
 		r: tape.Records
 		f: build.Frame(Bin_Level)
-		binary.records_init(&r, &f, src, .Elements, &TLV_FMT, {}, deep[:], nil)
+		binary.records_init(&r, &f, src, .Elements, 0, 0, &TLV_FMT, {}, deep[:], nil)
 		defer build.frame_free(&f)
 		testing.expect_value(t, r.err, nil)
 		testing.expect(t, f.more != nil)

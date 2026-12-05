@@ -10,40 +10,21 @@ import "stury:lib/ops/build"
 
 // YAML 1.2 records reader (`.Concatenated`, `.Elements`, `.Members`; `.Lines`/`.Seq` refused).
 
-@(private)
-Item_Record :: struct {
-	lo, hi: u64,
-	key:    tape.Token,
-	value:  tape.Node_Index,
-}
-
 Records :: struct {
 	using records:  tape.Records,
 	spec:           Spec,
 	held:           tape.Document,
-	items:          [dynamic]Item_Record,
-	cursor:         int,
+	held_path:      build.Held_Path,
 	steps:          u64,
 	tree_allocator: runtime.Allocator,
 	tree_budget:    hook.Memory_Budget,
-	end_err:        tape.Error,
 	skip_line:      bool,
 }
 
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Yaml_1_2, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.src, r.framing, r.spec, r.opts, r.path = src, framing, spec, opts, path
-	r.release = yaml_records_release
+	r.spec = spec
 	if framing == .Concatenated { r.skip = yaml_records_skip }
-	if opts.pieces != nil { r.src = tape.piece_src(src, opts.pieces.from) }
-	if spec > max(Spec) {
-		r.err, r.at = tape.Bad_Option{"spec"}, .Done
-	} else if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
-		r.err, r.at = e, .Done
-	} else if framing == .Lines || framing == .Seq {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if e = tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
-		r.err, r.at = e, .Done
-	} else {
+	if build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, {.Concatenated, .Elements, .Members}, build.ALL_FRAMINGS, yaml_records_release) {
 		r.spec = effective_spec(spec, opts)
 	}
 	return
@@ -53,7 +34,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 yaml_records_release :: proc(base_r: ^tape.Records) {
 	r := container_of(base_r, Records, "records")
 	tape.destroy_document(&r.held)
-	delete(r.items)
+	build.held_path_destroy(&r.held_path)
 }
 
 @(require_results)
@@ -162,10 +143,11 @@ yaml_record_frame :: proc(r: ^Records, $S: Spec, allocator: runtime.Allocator) -
 		return r.pos, n, true
 	}
 	if r.at == .Start && !members_open(r, S) { return }
-	if r.cursor >= len(r.items) { r.err, r.at = r.end_err, .Done; return }
-	item := r.items[r.cursor]
+	item, has := build.held_path_next(&r.held_path, &r.held)
+	if !has { r.err, r.at = r.held_path.end_err, .Done; return }
 	r.key = item.key
-	return item.lo, n, true
+	lo, _ = record_bounds(&r.held, item.value)
+	return lo, n, true
 }
 
 @(private)
@@ -242,7 +224,6 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 	doc, err := build_as(r.src, S, false, build_opts, r.tree_allocator)
 	if err != nil { r.err, r.at = hook.memory_budget_error(&r.tree_budget, err), .Done; return false }
 	r.held = doc
-	r.items.allocator = r.tree_allocator
 	if r.opts.budget.steps != 0 {
 		left := r.steps
 		for n in r.held.nodes {
@@ -252,95 +233,12 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 			}
 		}
 	}
-	collect_records(r, S)
-	if len(r.items) == 0 {
-		r.err = r.end_err
+	if !build.held_path_open(&r.held_path, &r.held, &FORMATS[S], &RULES, r.framing, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.tree_allocator) {
+		r.err = r.held_path.end_err
 		r.at = .Done
 		return false
 	}
 	return true
-}
-
-@(private)
-collect_records :: proc(r: ^Records, $S: Spec) #no_bounds_check {
-	doc := &r.held
-	nodes := doc.nodes
-	dups := FORMATS[S].dups if r.opts.dups == .Default else r.opts.dups
-	want_kind: tape.Kind = .Array if r.framing == .Elements else .Object
-
-	Visit_Frame :: struct { node, end, child: tape.Node_Index, step_idx: int, matched_one: bool }
-	stack, serr := make([dynamic]Visit_Frame, 0, max(16, len(r.path) + 1), r.tree_allocator)
-	if serr != nil { r.end_err = serr; return }
-	defer delete(stack)
-
-	root_end := tape.Node_Index(nodes[tape.ROOT].n) if nodes[tape.ROOT].kind >= .Array else 1
-	if _, err := append(&stack, Visit_Frame{tape.ROOT, root_end, 1, 0, false}); err != nil { r.end_err = err; return }
-
-	given, pending := false, false
-	for len(stack) > 0 && r.end_err == nil {
-		f := &stack[len(stack) - 1]
-		if f.step_idx == len(r.path) {
-			if nodes[f.node].kind != want_kind {
-				if dups == .Last { pending = true; pop(&stack); continue }
-				r.end_err = tape.Bad_Option{"framing"}
-				break
-			}
-			pending = false
-			for cur := f.node + 1; cur < f.end; {
-				k_tok: tape.Token
-				v := cur
-				if want_kind == .Object { k_tok = nodes[cur]; v = tape.node_after(doc, cur) }
-				lo, hi := record_bounds(doc, v)
-				if _, err := append(&r.items, Item_Record{lo = lo, hi = hi, key = k_tok, value = v}); err != nil { r.end_err = err; break }
-				given = true
-				cur = tape.node_after(doc, v)
-			}
-			pop(&stack)
-			continue
-		}
-		node := f.node
-		#partial switch s in r.path[f.step_idx] {
-		case tape.Index:
-			if nodes[node].kind != .Array { pop(&stack); continue }
-			target, place, matched := int(s), 0, tape.NO_NODE
-			for v := f.node + 1; v < f.end; v = tape.node_after(doc, v) {
-				if place == target { matched = v; break }
-				place += 1
-			}
-			next_step := f.step_idx + 1
-			pop(&stack)
-			if matched != tape.NO_NODE {
-				pending = false
-				mn := nodes[matched]
-				mend := matched + (tape.Node_Index(mn.n) if mn.kind >= .Array else 1)
-				if _, err := append(&stack, Visit_Frame{matched, mend, matched + 1, next_step, false}); err != nil { r.end_err = err; break }
-			}
-		case tape.Name:
-			if nodes[node].kind != .Object || (dups == .First && f.matched_one) { pop(&stack); continue }
-			descended := false
-			for f.child < f.end {
-				k := f.child
-				v := tape.node_after(doc, k)
-				f.child = tape.node_after(doc, v)
-				kn := nodes[k]
-				if tape.key_names(&FORMATS[S], doc.src, kn, string(s)) {
-					if dups == .Last && given {
-						head, _ := bounds(doc.src, kn)
-						r.end_err = tape.Fault{at = kn.lo - u64(head), rules = &RULES, kind = .Duplicate_Key}
-						break
-					}
-					pending, f.matched_one = false, true
-					vn := nodes[v]
-					vend := v + (tape.Node_Index(vn.n) if vn.kind >= .Array else 1)
-					if _, err := append(&stack, Visit_Frame{v, vend, v + 1, f.step_idx + 1, false}); err != nil { r.end_err = err }
-					descended = true
-					break
-				}
-			}
-			if !descended && r.end_err == nil { pop(&stack) }
-		}
-	}
-	if r.end_err == nil && pending { r.end_err = tape.Bad_Option{"framing"} }
 }
 
 @(private)
@@ -367,12 +265,12 @@ member_walk :: proc(
 ) -> (walked: build.Record_Walk) #no_bounds_check {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	doc := &r.held
-	item := r.items[r.cursor]
-	root_v := item.value
+	root_v := r.held_path.cur_val
+	item_lo, item_hi := record_bounds(doc, root_v)
 	end := tape.node_after(doc, root_v)
 
 	wh: Walk_Hook(H, LAX, C)
-	walk_hook_init(&wh, h, regs, r.steps, item.lo)
+	walk_hook_init(&wh, h, regs, r.steps, item_lo)
 
 	Open_C :: struct { node, end: tape.Node_Index }
 	stack, merr := make([dynamic]Open_C, 0, 16, allocator)
@@ -404,7 +302,7 @@ member_walk :: proc(
 		if len(stack) > 0 && idx >= stack[len(stack) - 1].end {
 			closed := pop(&stack)
 			cn := doc.nodes[closed.node]
-			end_tok := tape.Token{lo = item.hi, kind = .End, role = .Value, spelling = cn.spelling & tape.CONTAINER_STYLE}
+			end_tok := tape.Token{lo = item_hi, kind = .End, role = .Value, spelling = cn.spelling & tape.CONTAINER_STYLE}
 			if !emit_facts(&wh, doc, closed.node, {.Comment_Foot}) || !walk_hook_deliver(&wh, end_tok, on) || !emit_facts(&wh, doc, closed.node, {.Comment_Inline}) {
 				ok = false; break
 			}
@@ -433,15 +331,14 @@ member_walk :: proc(
 		when LAX { if wh.steps[0] == 0 { res = hook.walk_result(wh.last_at, hook.WALK_STEPS) } }
 		if u8(res) == 0 {
 			if wh.bad_hook { r.err, r.at = tape.Bad_Option{"action"}, .Done; return }
-			res = hook.walk_result(item.hi, 0) if wh.stopped else hook.walk_result(wh.last_at, hook.WALK_NO_MEMORY)
+			res = hook.walk_result(item_hi, 0) if wh.stopped else hook.walk_result(wh.last_at, hook.WALK_NO_MEMORY)
 		}
 	} else {
-		res = hook.walk_result(item.hi, 0)
+		res = hook.walk_result(item_hi, 0)
 	}
 	when LAX { r.steps = wh.steps[0] }
-	walked = {res = res, hi = item.hi, ok = true}
-	r.cursor += 1
-	r.at = .After if r.cursor < len(r.items) else .Done
+	walked = {res = res, hi = item_hi, ok = true}
+	r.at = .After if build.held_path_has_more(&r.held_path) || r.held_path.end_err != nil else .Done
 	return
 }
 

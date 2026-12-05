@@ -29,11 +29,8 @@ Path_Level :: struct {
 
 // Opens a record stream over `src` framed as `.Concatenated`, `.Elements`, or `.Members`.
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Msgpack, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	if spec > max(Spec) {
-		panic("msgpack: spec out of range")
-	}
 	r.spec, r.steps = spec, tape.read_steps(opts)
-	binary.records_init(&r.records, &r.frame, src, framing, &FORMATS[spec], opts, path, records_release)
+	binary.records_init(&r.records, &r.frame, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, records_release)
 	return
 }
 
@@ -52,7 +49,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	case .Compact:
 		return records_validate_as(r, out, .Compact, true, allocator) if lax else records_validate_as(r, out, .Compact, false, allocator)
 	}
-	panic("msgpack: spec out of range")
+	return 0
 }
 
 @(require_results)
@@ -65,7 +62,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	case .Compact:
 		return records_find_as(r, path, out, answers, .Compact, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Compact, false, read, allocator)
 	}
-	panic("msgpack: spec out of range")
+	return 0
 }
 
 @(require_results)
@@ -78,13 +75,13 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	case .Compact:
 		return records_scan_as(r, demand, out, docs, .Compact, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Compact, false, read, allocator)
 	}
-	panic("msgpack: spec out of range")
+	return 0
 }
 
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
-	if r.framing == .Concatenated && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil && !r.skip_bad && r.at != .Done && len(out) > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM && tape.validate_dups(&FORMATS[S], r.opts) {
+	if r.framing == .Concatenated && !r.skip_bad && r.opts.budget.memory == 0 && build.can_parallel_records(r, len(out), 1) && tape.validate_dups(&FORMATS[S], r.opts) {
 		done: bool
 		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
 			return n

@@ -189,18 +189,10 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 				return nil
 			}
 			if shape == .Single {
-				append(out, '\'') or_return
-				run := 0
-				for i in 0 ..< len(s) {
-					if s[i] == '\'' {
-						append(out, s[run:i + 1]) or_return
-						append(out, '\'') or_return
-						run = i + 1
-					}
+				if spelled, ok := spell_scalar_bytes(s, Place{block = true}, cx.a); ok {
+					append(out, ..spelled) or_return
+					return nil
 				}
-				append(out, s[run:]) or_return
-				append(out, '\'') or_return
-				return nil
 			}
 		}
 	}
@@ -243,12 +235,7 @@ spell_styled_scalar :: proc(s: string, style: tape.Style, ind: int, a: runtime.A
 
 @(private)
 convert_write_error :: proc "contextless" (werr: Write_Error) -> Edit_Error {
-	#partial switch e in werr {
-	case runtime.Allocator_Error: return e
-	case ops_write.Refused:       return edit.refuse(.Unspellable_Value, "value cannot be spelled in YAML", e.node)
-	case tape.Bad_Option:         return e
-	}
-	return edit.refuse(.Unspellable_Value, "YAML write failed")
+	return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in YAML", "YAML write failed")
 }
 
 @(private)

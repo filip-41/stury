@@ -21,8 +21,9 @@ ID :: tape.FORMAT_ID_HTML
 @(private)
 FACTS :: tape.COMMENTS + {.Doctype, .Attribute, .Namespace, .Instruction, .Instruction_Foot}
 
-// Format capabilities: HTML elements depend on tree-construction context, keys group by name, and inputs are UTF-8 text.
-CAPS :: tape.Caps{}
+// Format capabilities: HTML elements depend on tree-construction context, keys group by name, inputs are UTF-8 text,
+// and CSS selector matching folds ASCII case.
+CAPS :: tape.Caps{.Fold_Css}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {

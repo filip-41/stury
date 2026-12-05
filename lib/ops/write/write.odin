@@ -72,6 +72,85 @@ compact :: #force_inline proc "contextless" (opts: Options) -> bool {
 	return opts.indent == 0 && !opts.tab
 }
 
+// Option capabilities accepted by a format writer/marshaler in `check_options`.
+Option_Flag :: enum u8 {
+	Indent,      // `indent` / `tab`
+	Sort_Keys,   // `sort_keys`
+	Ascii,       // `ascii`
+	Framing,     // `framing` (`.Lines` requires compact output)
+	Yaml_Format, // `tape.Yaml_Options` in `opts.format`
+	Node,        // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
+}
+
+Option_Flags :: bit_set[Option_Flag; u8]
+
+// Validates `spec <= max_spec` and checks `opts` against `allowed`, returning `tape.Bad_Option` on refusal.
+@(require_results)
+check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Options, allowed: Option_Flags) -> Error {
+	if spec > max_spec {
+		return tape.Bad_Option{"spec"}
+	}
+	if .Node not_in allowed && opts.node != tape.ROOT {
+		return tape.Bad_Option{"node"}
+	}
+	if opts.format != nil {
+		if .Yaml_Format in allowed {
+			if y, ok := opts.format.(tape.Yaml_Options); !ok || y.dialect > max(tape.Yaml_Dialect) {
+				return tape.Bad_Option{"format"}
+			}
+		} else {
+			return tape.Bad_Option{"format"}
+		}
+	}
+	if len(opts.header) > 0 || opts.grow_header {
+		return tape.Bad_Option{"header"}
+	}
+	if .Indent not_in allowed && (opts.indent != 0 || opts.tab) {
+		return tape.Bad_Option{"indent"}
+	}
+	if .Ascii not_in allowed && opts.ascii {
+		return tape.Bad_Option{"options"}
+	}
+	if .Sort_Keys not_in allowed && opts.sort_keys {
+		return tape.Bad_Option{"options"}
+	}
+	if opts.framing != .None {
+		if .Framing not_in allowed {
+			return tape.Bad_Option{"options"}
+		}
+		if opts.framing == .Lines && !compact(opts) {
+			return tape.Bad_Option{"framing"}
+		}
+	}
+	return nil
+}
+
+// Shared fallback marshal shell over a format's streaming `Writer`.
+@(require_results)
+marshal_via_writer :: proc(
+	$W: typeid,
+	spec: $S,
+	opts: Options,
+	sink: io.Writer,
+	allocator: runtime.Allocator,
+	$start: proc(w: ^W, spec: S, opts: Options, sink: io.Writer, allocator: runtime.Allocator) -> Error,
+	$drop: proc(w: ^W),
+	$end: proc(w: ^W) -> ([]u8, Error),
+	$emit: proc(w: ^W, value: rawptr, T: typeid, plan: ^$P, allocator: runtime.Allocator) -> (Error, tape.Error),
+	value: rawptr,
+	T: typeid,
+	plan: ^P,
+) -> (text: []u8, err: Error) {
+	w: W
+	start(&w, spec, opts, sink, allocator) or_return
+	werr, terr := emit(&w, value, T, plan, allocator)
+	if werr != nil || terr != nil {
+		drop(&w)
+		return nil, werr if werr != nil else typed_error(terr)
+	}
+	return end(&w)
+}
+
 // Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
 @(private, require_results)
 size_hint :: proc "contextless" (doc: ^tape.Document, opts: Options) -> int {

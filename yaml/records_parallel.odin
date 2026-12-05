@@ -252,17 +252,13 @@ yaml_count_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, _: int) {
 
 @(private = "file")
 can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return r.framing == .Concatenated && !r.skip_line && r.opts.runner != nil && r.opts.runner.threads > 0 &&
-		r.opts.pieces == nil && r.quarantine == nil && r.at != .Done && cap >= 64 &&
-		len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+	return r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, cap)
 }
 
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
-	if r.framing == .Concatenated && !r.skip_line && r.opts.runner != nil && r.opts.runner.threads > 0 &&
-	   r.opts.pieces == nil && r.at != .Done && len(out) > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM &&
-	   tape.validate_dups(&FORMATS[S], r.opts) {
+	if r.framing == .Concatenated && !r.skip_line && build.can_parallel_records(r, len(out), 1, allow_quarantine = true) && tape.validate_dups(&FORMATS[S], r.opts) {
 		done: bool
 		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
 			return n
@@ -349,13 +345,8 @@ records_find_parallel :: #force_no_inline proc(
 			chunk.end_pos = chunk.hi if chunk.limit == int(chunk.count) else lr.pos
 		}
 	}
-	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	fd := Find_Data{head = {chunk_context_of(r), r.pos, r.index, out, read}, path = path, answers = answers}
-	if n, done := build.records_find_chunks(r, &FORMATS[S], path, '\n', cap, caller, &fd, yaml_cut_window, yaml_count_chunk, run_worker); done {
-		return n, true
-	}
-	r.pos, r.index, r.at = saved_pos, saved_index, saved_at
-	return 0, false
+	return build.records_find_chunks(r, &FORMATS[S], path, '\n', cap, caller, &fd, yaml_cut_window, yaml_count_chunk, run_worker)
 }
 
 @(private)
@@ -410,11 +401,6 @@ records_scan_parallel :: #force_no_inline proc(
 			chunk.end_pos = chunk.hi if chunk.limit == int(chunk.count) else lr.pos
 		}
 	}
-	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	sd := Scan_Data{head = {chunk_context_of(r), r.pos, r.index, out, read}, demand = demand, docs = docs}
-	if n, done := build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, yaml_cut_window, yaml_count_chunk, run_worker); done {
-		return n, true
-	}
-	r.pos, r.index, r.at = saved_pos, saved_index, saved_at
-	return 0, false
+	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, '\n', cap, caller, &sd, yaml_cut_window, yaml_count_chunk, run_worker)
 }

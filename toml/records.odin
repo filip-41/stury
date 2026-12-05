@@ -35,23 +35,9 @@ Records :: struct {
 // read. Under `.Concatenated` a text in pieces holds one record, the whole text, so no batch gives it before the last
 // window, which must hold the text from its first byte.
 records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Spec.Toml_1_1, opts := Options{}, path: []tape.Step = nil) -> (r: Records) {
-	r.src, r.framing, r.spec, r.opts, r.member, r.release, r.allocator, r.path = src, framing, spec, opts, NIL, records_close, context.allocator, path
-	if spec > max(Spec) {
-		r.err, r.at = tape.Bad_Option{"spec"}, .Done
-		return
-	}
-	if opts.pieces != nil {
-		r.src = tape.piece_src(src, opts.pieces.from)
-	}
-	if err := tape.options_refused(&FORMATS[spec], opts); err != nil {
-		r.err, r.at = err, .Done
-	} else if framing == .Lines || framing == .Seq || framing == .Elements && len(path) == 0 {
-		r.err, r.at = tape.Bad_Option{"framing"}, .Done
-	} else if err = tape.records_path_refused(&FORMATS[spec], framing, path, opts); err != nil {
-		r.err, r.at = err, .Done
-	} else if opts.pieces != nil && framing != .Concatenated {
-		r.err, r.at = tape.Bad_Option{"pieces"}, .Done
-	}
+	r.spec, r.member, r.allocator = spec, NIL, context.allocator
+	allowed := build.Framings{.Concatenated, .Members} if len(path) == 0 else build.Framings{.Concatenated, .Members, .Elements}
+	_ = build.records_init_common(&r.records, src, framing, u8(spec), u8(max(Spec)), as(spec), opts, path, allowed, {.Concatenated}, records_close)
 	return
 }
 

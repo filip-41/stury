@@ -64,6 +64,20 @@ mm_is_void_html :: proc "contextless" (name: string) -> bool {
 	return false
 }
 
+mm_xml_comment_valid :: proc(body: string, _: bool) -> bool {
+	if len(body) > 0 && body[len(body) - 1] == '-' {
+		return false
+	}
+	b := transmute([]u8)body
+	for i := 0; i < len(b); i += 1 {
+		c := b[i]
+		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || (c == '-' && i + 1 < len(b) && b[i + 1] == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 mm_html_comment_valid :: proc(body: string, _: bool) -> bool {
 	for b in transmute([]u8)body {
 		if b == 0 {
@@ -639,7 +653,7 @@ mm_spec :: proc(is_html: bool) -> markup.Compose_Spec {
 		element        = mm_element_xml,
 		is_name        = mm_is_name,
 		is_void        = nil,
-		comment_valid  = nil,
+		comment_valid  = mm_xml_comment_valid,
 		spell_content  = mm_spell_content,
 		spell_attr_val = mm_spell_attr_val,
 		validate       = mm_validate_xml,

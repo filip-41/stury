@@ -24,6 +24,8 @@ Cap :: enum u8 {
 	// A value's bytes, cut out of the input, walk alone as a whole input with the same tokens, so a reader may re-walk
 	// a held value from its slice. Formats whose values lean on context outside their own bytes omit this.
 	Walks_Alone,
+	// ASCII element and attribute names fold case in CSS selector matching (HTML5).
+	Fold_Css,
 }
 
 Caps :: bit_set[Cap; u32]

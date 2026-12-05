@@ -19,6 +19,42 @@ Fast_Out :: struct {
 	on_stack:    bool,
 }
 
+// Starts `f` for direct marshaling with `oom_scratch` and returns the scratch allocator (`context.allocator` or `allocator`).
+@(require_results)
+fast_start :: #force_inline proc(f: ^Fast_Out, oom_scratch: [^]u8, allocator: runtime.Allocator, sink: io.Writer, hint := 0) -> (scratch: runtime.Allocator, err: runtime.Allocator_Error) {
+	f.oom_scratch = oom_scratch
+	out_start(&f.out, allocator, sink, hint) or_return
+	scratch = context.allocator if context.allocator.procedure != nil else allocator
+	return scratch, nil
+}
+
+// Finalizes a direct marshal pass on `f`: drops `f.out` and returns `err` on failure, else calls `out_finish`.
+@(require_results)
+fast_end :: #force_inline proc(f: ^Fast_Out, err: Error) -> ([]u8, Error) {
+	f.oom_scratch = nil
+	if err != nil {
+		out_drop(&f.out)
+		return nil, err
+	}
+	return out_finish(&f.out)
+}
+
+// Maps direct-marshal outputs (`f.out.err`, `err`, `refusal`) into a single `Error`.
+// Polymorphic over `$R` (`typed.Marshal_Refusal`) so `lib/ops/write` stays independent of `lib/ops/typed`.
+@(require_results)
+fast_marshal_err :: #force_inline proc "contextless" (f: ^Fast_Out, err: tape.Error, refusal, no_spelling: $R) -> Error {
+	if f.out.err != nil {
+		return f.out.err
+	}
+	if err != nil {
+		return typed_error(err)
+	}
+	if refusal != {} {
+		return Refused{0, .No_Spelling if refusal == no_spelling else .Malformed}
+	}
+	return nil
+}
+
 // Initializes `f` in stack-first buffer mode when `dst` is nil, or in streaming sink mode via `out_start`.
 @(require_results)
 fast_start_stack :: #force_inline proc(f: ^Fast_Out, stack_buf: [^]u8, stack_size: int, dst: io.Writer, allocator: runtime.Allocator) -> runtime.Allocator_Error {

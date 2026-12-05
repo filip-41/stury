@@ -67,7 +67,7 @@ cut_json_chunks :: proc "contextless" (r: ^Records, chunks: []tape.Record_Chunk)
 @(private)
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	n := 0
-	if (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.at != .Done && len(out) > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM && tape.validate_dups(&FORMATS[S], r.opts) {
+	if (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, len(out), 1, allow_quarantine = true) && tape.validate_dups(&FORMATS[S], r.opts) {
 		done: bool
 		if n, done = records_validate_parallel(r, out, S, LAX, caller); done {
 			return n
@@ -142,7 +142,7 @@ delim_count_chunk_for :: #force_inline proc "contextless" ($S: Spec) -> proc(raw
 
 @(private)
 can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -> bool {
-	return (r.framing == .Lines || r.framing == .Seq) && r.opts.runner != nil && r.opts.runner.threads > 0 && r.opts.pieces == nil && r.quarantine == nil && r.at != .Done && cap >= 64 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM
+	return (r.framing == .Lines || r.framing == .Seq) && build.can_parallel_records(r, cap)
 }
 
 @(private)

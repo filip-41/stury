@@ -567,7 +567,7 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 @(private = "file", rodata)
 TOML_ESCAPED := [256]bool{0 ..< 32 = true, '"' = true, '\\' = true, 0x7F ..= 0xFF = true}
 
-@(private = "file")
+@(private)
 toml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
 	ONES :: u64(0x0101010101010101)
 	HIGH :: u64(0x8080808080808080)
@@ -579,12 +579,17 @@ toml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
 }
 
 when !kernel.NO_SIMD {
-	@(private = "file")
+	@(private)
 	Toml_Lanes16 :: #simd[16]u8
+
+	@(private)
+	toml_dirty16 :: #force_inline proc "contextless" (v: Toml_Lanes16) -> Toml_Lanes16 {
+		return kernel.control_or_high16(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\'))
+	}
 
 	@(private = "file")
 	toml_hits :: #force_inline proc "contextless" (v: Toml_Lanes16) -> bool {
-		return kernel.any_lane16(kernel.control_or_high16(v, true) | simd.lanes_eq(v, Toml_Lanes16('"')) | simd.lanes_eq(v, Toml_Lanes16('\\')))
+		return kernel.any_lane16(toml_dirty16(v))
 	}
 }
 
