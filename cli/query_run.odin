@@ -646,6 +646,10 @@ run_query :: proc(
 				return pcode
 			}
 		}
+	} else if o.sql && o.slurp {
+		code := run_jq_special(o, &cfg, &sql_prog.doc_plan, sh, worker, &osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc)
+		code = flush_and_teardown(worker, &osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+		return EXIT_USAGE if qw.write_failed else code
 	} else if o.sql && !has_cfg_rules && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
 		_, base_fr := detect_file_spec(o, paths[0])
 		is_rec := base_fr == .Lines || base_fr == .Seq || base_fr == .Elements || base_fr == .Members

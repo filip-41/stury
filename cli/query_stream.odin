@@ -1550,9 +1550,22 @@ run_jq_special :: proc(
 		run_arr := arr
 		arr = query.ABSENT
 		w.file_name, w.hook_ctx.file_path, w.hook_ctx.line_number = last_disp, last_disp, last_nl
-		ee := run_prog_on_value(w, &w.run, run_arr, {file_path = last_disp}, emit, cfg, true)
-		merge_worker_outcome(sh, w, {}, ee, true)
-		halted = ee == .Halted
+		if sh.is_sql {
+			defer query.release(&w.h, run_arr)
+			ee := eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)
+			if ee == .None && sh.sql_prog.exec_mode == .Pipeline {
+				ee = finish_sql_pipeline(w, emit)
+			}
+			if ee != .None && ee != .Stopped {
+				_ = out_stream_flush(osink)
+				fcode := handle_shared_result(o, sh, {err = ee}, last_disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+				return EXIT_USAGE if has_open_err else fcode
+			}
+		} else {
+			ee := run_prog_on_value(w, &w.run, run_arr, {file_path = last_disp}, emit, cfg, true)
+			merge_worker_outcome(sh, w, {}, ee, true)
+			halted = ee == .Halted
+		}
 	}
 	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted)
 }

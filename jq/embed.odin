@@ -1107,19 +1107,16 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 			return .Exceeded
 		}
 		if req.err_msg != nil && req.err_msg_owned != nil {
-			if h.err.a.kind != .Absent && query.is_text(h.err.a) {
-				if cl, cerr := strings.clone(query.text_of(h.err.a), alloc); cerr == nil {
-					req.err_msg^ = cl
-					req.err_msg_owned^ = true
-				}
-			} else if len(h.err.detail) > 0 {
-				if cl, cerr := strings.clone(h.err.detail, alloc); cerr == nil {
-					req.err_msg^ = cl
-					req.err_msg_owned^ = true
-				}
+			e := query.take_error(h)
+			msg := error_message(h, &e, alloc)
+			query.destroy_error(h, &e)
+			if len(msg) > 0 {
+				req.err_msg^ = msg
+				req.err_msg_owned^ = true
 			}
+		} else {
+			query.clear_error(h)
 		}
-		query.clear_error(h)
 		return .Failed
 	}
 	return .Done

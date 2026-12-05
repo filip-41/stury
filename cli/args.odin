@@ -456,7 +456,6 @@ validate_options :: proc(o: ^Options) -> string {
 		{o.sql && cmd != .Run && !(is_check && has_cf), "--sql can only be used with query execution or check --filter"},
 		{o.sql && o.jsonpath, "--sql and --jsonpath are mutually exclusive"},
 		{o.sql && (o.stream || o.stream_errors), "--sql cannot be combined with --stream"},
-		{o.sql && o.slurp, "--sql cannot be combined with --slurp"},
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && o.each, "--sql cannot be combined with --each"},
 		{len(o.with_sources) > 0 && cmd != .Run, "--with can only be used with query execution"},

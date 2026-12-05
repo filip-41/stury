@@ -129,7 +129,6 @@ cli_sql_queries_formats_and_routes :: proc(t: ^testing.T) {
 			{"fmt", "--sql", orders},
 			{"diff", "--sql", orders, users},
 			{"schema", "infer", "--sql", orders},
-			{"--sql", "--slurp", `SELECT * FROM _`, orders},
 			{"--sql", "--raw-input", `SELECT * FROM _`, orders},
 			{"--sql", "--stream", `SELECT * FROM _`, orders},
 			{"--sql", "--each", `SELECT * FROM _`, orders},
@@ -582,5 +581,41 @@ cli_sql_join_embedded_jq_partial :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"name\":\"Alice\",\"total\":120}\n{\"name\":\"Alice\",\"total\":200}\n")
+	}
+}
+
+@(test)
+cli_sql_embed_jq_error_and_slurp_csv :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	cities := write_tmp_file(t, dir, "cities.csv", transmute([]u8)string(
+		"city,pop\nOslo,700\nBergen,290\nTrondheim,210\n",
+	)); defer delete(cities)
+
+	// Non-slurped framed CSV passes each row object to `~jq('.[] | .city')`, so `.[]` yields string values.
+	// The embedded jq error must format the real jq error message rather than the operand string `"Oslo"`.
+	{
+		r := invoke({"-c", "--sql", `SELECT * FROM ~jq('.[] | .city')`, cities})
+		defer run_out_destroy(&r)
+		testing.expect(t, r.code != 0)
+		testing.expect(t, strings.contains(r.stderr, `Cannot index string with string ("city")`), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, ": Oslo"), r.stderr)
+	}
+
+	// With `-s`/`--slurp`, CSV rows are collected into one array before feeding `--sql`.
+	{
+		r := invoke({"-c", "-s", "--infer", "--sql", `SELECT city, pop FROM ~jq('.[] | select(.pop > 250)') ORDER BY pop DESC`, cities})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"city\":\"Oslo\",\"pop\":700}\n{\"city\":\"Bergen\",\"pop\":290}\n")
+	}
+
+	// Streaming (non-pipeline) `--sql -s` with `FROM ~jq('.[] | ...')` over CSV.
+	{
+		r := invoke({"-c", "-s", "--sql", `SELECT city FROM ~jq('.[] | {city: .city}')`, cities})
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"city\":\"Oslo\"}\n{\"city\":\"Bergen\"}\n{\"city\":\"Trondheim\"}\n")
 	}
 }
