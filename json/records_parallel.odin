@@ -327,7 +327,6 @@ count_lines_records_loop :: #force_inline proc "contextless" (src: []u8, lo, hi:
 }
 
 // Counts non-empty records in `src[lo:hi]` under `.Lines` or `.Seq`, matching `record_frame` exactly.
-@(private)
 count_delim_records :: proc "contextless" (src: []u8, lo, hi: u64, framing: tape.Framing, $S: Spec) -> (count: u64) #no_bounds_check {
 	if framing == .Lines {
 		return count_lines_records(src, lo, hi)

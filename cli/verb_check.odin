@@ -39,19 +39,6 @@ check_slot_reset :: proc(s: ^Check_Chunk_Slot, ci: ^CI_Report) {
 }
 
 @(private = "file")
-next_line_wave :: proc "contextless" (src: []u8, lo: u64, wave_bytes: u64) -> u64 {
-	n := u64(len(src))
-	if lo >= n || n - lo <= wave_bytes {
-		return n
-	}
-	target := lo + wave_bytes
-	if i := bytes.index_byte(src[target:], '\n'); i >= 0 {
-		return target + u64(i) + 1
-	}
-	return n
-}
-
-@(private = "file")
 check_lines_parallel :: proc(
 	o: ^Options,
 	sc: ^schema.Compiled,
@@ -67,18 +54,11 @@ check_lines_parallel :: proc(
 	skip_release := false,
 	ci_rep: ^CI_Report = nil,
 ) -> (code: int, handled: bool) {
-	if runner == nil || runner.threads <= 0 || len(src) < CHECK_PARALLEL_MIN_BYTES {
+	if len(src) < CHECK_PARALLEL_MIN_BYTES {
 		return EXIT_OK, false
 	}
-	bom_len := u64(3) if (len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF) else u64(0)
-	if bom_len >= u64(len(src)) {
-		return EXIT_OK, false
-	}
-
-	chunks: [CHECK_MAX_CHUNKS]tape.Record_Chunk
-	first_hi := next_line_wave(src, bom_len, CHECK_WAVE_BYTES)
-	nc := tape.cut_delim_chunks(src[:first_hi], bom_len, '\n', runner, chunks[:])
-	if nc < 2 {
+	wave, pok := engine.delim_wave_open(src, '\n', CHECK_WAVE_BYTES, runner, CHECK_MAX_CHUNKS)
+	if !pok {
 		return EXIT_OK, false
 	}
 
@@ -92,7 +72,8 @@ check_lines_parallel :: proc(
 	balloc := ci_rep.alloc if (ci_rep != nil && o.budget.memory > 0) else (locked_allocator_of(&bguard, alloc, o.budget.memory) if own_bguard else lalloc)
 	defer if own_bguard && !skip_release { locked_allocator_destroy(&bguard) }
 
-	max_slots := min(CHECK_MAX_CHUNKS, max(nc, (runner.threads + 1) * 4))
+	max_slots := min(CHECK_MAX_CHUNKS, max(wave.first_nc, (runner.threads + 1) * 4))
+	wave.max_chunks = max_slots
 	slots, serr := make([]Check_Chunk_Slot, max_slots, lalloc)
 	if serr != nil {
 		return EXIT_OK, false
@@ -217,22 +198,14 @@ check_lines_parallel :: proc(
 	}
 
 	worst := EXIT_OK
-	win_lo, win_hi := bom_len, first_hi
-	wave_idx := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
+	for wave_chunks, wave_idx, _ in engine.delim_wave_next(&wave) {
+		wave_n := len(wave_chunks)
 		if wave_idx > 0 {
-			win_hi = next_line_wave(src, win_lo, CHECK_WAVE_BYTES)
-			wave_n = tape.cut_delim_chunks(src[:win_hi], win_lo, '\n', runner, chunks[:max_slots])
-			if wave_n < 2 {
-				chunks[0] = {lo = win_lo, hi = win_hi, end_pos = win_hi}
-				wave_n = 1
-			}
 			for k in 0 ..< wave_n {
 				check_slot_reset(&slots[k], &ci_slots[k] if ci_rep != nil else nil)
 			}
 		}
-		job.chunks = chunks[:wave_n]
+		job.chunks = wave_chunks
 		tape.fan_each(runner, wave_n, run_chunk, &job)
 
 		for k in 0 ..< wave_n {
@@ -263,8 +236,6 @@ check_lines_parallel :: proc(
 				return worst, true
 			}
 		}
-		win_lo = win_hi
-		wave_idx += 1
 	}
 	return worst, true
 }

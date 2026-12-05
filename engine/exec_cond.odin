@@ -180,6 +180,43 @@ eval_predicate_doc :: proc(
 	return eval_simple_compare(pred_heap, doc, cw.cmp)
 }
 
+@(private)
+compare_ord_op :: #force_inline proc "contextless" (a, b: $T, op: query.Compare_Op) -> bool {
+	#partial switch op {
+	case .Eq: return a == b
+	case .Ne: return a != b
+	case .Lt: return a < b
+	case .Le: return a <= b
+	case .Gt: return a > b
+	case .Ge: return a >= b
+	}
+	return false
+}
+
+// Evaluates null-operand comparison rules for jq and SQL 3-valued null semantics.
+// When `handled` is true and `fallthrough_slow` is true, jq non-Eq/Ne null ordering falls back to `query.compare`.
+@(private)
+compare_null_prologue :: #force_inline proc "contextless" (
+	lhs_is_null: bool,
+	lit_type: query.Type,
+	cmp: query.Simple_Compare,
+) -> (matched, fallthrough_slow, handled: bool) {
+	if lhs_is_null {
+		if intrinsics.expect(cmp.sql_nulls, false) {
+			return false, false, true
+		}
+		if cmp.op == .Eq || cmp.op == .Ne {
+			eq := lit_type == .Null
+			return eq if cmp.op == .Eq else !eq, false, true
+		}
+		return false, true, true
+	}
+	if intrinsics.expect(cmp.sql_nulls, false) && lit_type == .Null {
+		return false, false, true
+	}
+	return false, false, false
+}
+
 // Allocation-free fast path for `Simple_Compare` over non-binary scalar nodes on `tape.Document`.
 @(private = "file")
 eval_simple_compare_fast :: proc(
@@ -231,18 +268,8 @@ eval_simple_compare_fast :: proc(
 	}
 
 	lit_type := query.type_of(cmp.literal)
-	if is_null || doc.nodes[cur].kind == .Null {
-		if intrinsics.expect(cmp.sql_nulls, false) {
-			return false, false, .None, true
-		}
-		if cmp.op == .Eq || cmp.op == .Ne {
-			eq := lit_type == .Null
-			return eq if cmp.op == .Eq else !eq, false, .None, true
-		}
-		return false, false, .None, false
-	}
-	if intrinsics.expect(cmp.sql_nulls, false) && lit_type == .Null {
-		return false, false, .None, true
+	if nm, slow, nh := compare_null_prologue(is_null || doc.nodes[cur].kind == .Null, lit_type, cmp); nh {
+		return nm, false, .None, !slow
 	}
 
 	t := doc.nodes[cur]
@@ -287,22 +314,10 @@ eval_simple_compare_fast :: proc(
 		if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
 			if num, ok_num := tape.node_number(doc, cur); ok_num {
 				if num.kind == .Int {
-					v := i64(num.bits)
-					#partial switch cmp.op {
-					case .Lt: return v < lit_i, false, .None, true
-					case .Le: return v <= lit_i, false, .None, true
-					case .Gt: return v > lit_i, false, .None, true
-					case .Ge: return v >= lit_i, false, .None, true
-					}
+					return compare_ord_op(i64(num.bits), lit_i, cmp.op), false, .None, true
 				}
 				if num.kind == .Uint && lit_i >= 0 {
-					v, lv := num.bits, u64(lit_i)
-					#partial switch cmp.op {
-					case .Lt: return v < lv, false, .None, true
-					case .Le: return v <= lv, false, .None, true
-					case .Gt: return v > lv, false, .None, true
-					case .Ge: return v >= lv, false, .None, true
-					}
+					return compare_ord_op(num.bits, u64(lit_i), cmp.op), false, .None, true
 				}
 			}
 		}
@@ -405,12 +420,7 @@ eval_simple_compare :: proc(
 			query.clear_error(h)
 			return false, false, .Failed
 		}
-		#partial switch cmp.op {
-		case .Lt: return c < 0, false, .None
-		case .Le: return c <= 0, false, .None
-		case .Gt: return c > 0, false, .None
-		case .Ge: return c >= 0, false, .None
-		}
+		return compare_ord_op(c, 0, cmp.op), false, .None
 	case .None:
 	}
 	return false, false, .Unsupported

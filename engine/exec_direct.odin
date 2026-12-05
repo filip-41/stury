@@ -311,14 +311,11 @@ exec_direct_coarse_parallel :: proc(
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
-	bom_len := u64(spell.bom_length(src))
-	first_hi := next_delim_wave(src, bom_len, delim, COARSE_WAVE_BYTES)
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := tape.cut_delim_chunks(src[:first_hi], bom_len, delim, ro.runner, chunks[:])
-	if nc < 2 {
+	wave, pok := delim_wave_open(src, delim, COARSE_WAVE_BYTES, ro.runner)
+	if !pok {
 		return {}, false
 	}
-	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
+	max_slots := wave.first_nc if wave.win_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
 	slots, serr := make([]Direct_Chunk_Slot, max_slots, opts.allocator)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
@@ -364,8 +361,7 @@ exec_direct_coarse_parallel :: proc(
 		dups         = dups,
 		obj_prefixes = obj_prefixes,
 		opts         = opts,
-		chunks      = chunks[:nc],
-		slots       = slots,
+		slots        = slots,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
@@ -514,20 +510,14 @@ exec_direct_coarse_parallel :: proc(
 	defer delete(hdr_buf)
 	header_emitted := false
 
-	win_lo := bom_len
-	win_hi := first_hi
-	wave_idx := 0
-	wave_chunk_base := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
+	for wave_chunks, wave_idx, wave_chunk_base in delim_wave_next(&wave) {
+		wave_n := len(wave_chunks)
 		if wave_idx > 0 {
-			win_hi, wave_n = next_delim_wave_chunks(src, win_lo, delim, ro.runner, chunks[:])
 			for k in 0 ..< wave_n {
 				reset_direct_slot(&slots[k])
 			}
 		}
-		job.chunks = chunks[:wave_n]
-		job.wave_base = wave_chunk_base
+		job.chunks, job.wave_base = wave_chunks, wave_chunk_base
 		tape.fan_each(ro.runner, wave_n, run_chunk, &job)
 
 		for k in 0 ..< wave_n {
@@ -605,9 +595,6 @@ exec_direct_coarse_parallel :: proc(
 				return res, true
 			}
 		}
-		win_lo = win_hi
-		wave_chunk_base += wave_n
-		wave_idx += 1
 	}
 	return res, true
 }

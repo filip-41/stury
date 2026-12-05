@@ -1499,19 +1499,6 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 }
 
 @(private = "file")
-compare_ord_op :: #force_inline proc "contextless" (a, b: $T, op: query.Compare_Op) -> bool {
-	#partial switch op {
-	case .Eq: return a == b
-	case .Ne: return a != b
-	case .Lt: return a < b
-	case .Le: return a <= b
-	case .Gt: return a > b
-	case .Ge: return a >= b
-	}
-	return false
-}
-
-@(private = "file")
 eval_dsv_cmp_cell :: proc(
 	src: []u8,
 	dspec: dsv.Spec,
@@ -1522,19 +1509,8 @@ eval_dsv_cmp_cell :: proc(
 	scratch: ^[dynamic]u8,
 ) -> (matched, astray: bool, aerr: runtime.Allocator_Error) {
 	lit_type := query.type_of(cmp.literal)
-	is_null := !has_col || (c.lo == c.hi && !c.quoted)
-	if is_null {
-		if intrinsics.expect(cmp.sql_nulls, false) {
-			return false, false, nil
-		}
-		if cmp.op == .Eq || cmp.op == .Ne {
-			eq := lit_type == .Null
-			return eq if cmp.op == .Eq else !eq, false, nil
-		}
-		return false, true, nil
-	}
-	if intrinsics.expect(cmp.sql_nulls, false) && lit_type == .Null {
-		return false, false, nil
+	if nm, slow, nh := compare_null_prologue(!has_col || (c.lo == c.hi && !c.quoted), lit_type, cmp); nh {
+		return nm, slow, nil
 	}
 	if cmp.op == .Eq || cmp.op == .Ne {
 		if lit_type != .String {

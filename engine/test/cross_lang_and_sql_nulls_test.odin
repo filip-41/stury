@@ -1,6 +1,7 @@
 package engine_tests
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:dsv"
@@ -447,29 +448,33 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+Emit_Buf :: struct {
+	lines: [dynamic]string,
+	alloc: runtime.Allocator,
+}
+
+@(private = "file")
+eval_whole_json :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, _: engine.Emitter) -> engine.Exec_Error {
+	eb := (^Emit_Buf)(ctx)
+	h: query.Heap
+	query.heap_init(&h, eb.alloc)
+	defer query.heap_destroy(&h)
+	v, st := query.document_value(&h, doc^, false)
+	if st != .Ok { return .Failed }
+	defer query.release(&h, v)
+	buf := make([dynamic]u8, 0, 32, eb.alloc)
+	_ = query.write_json(&h, &buf, v, {})
+	append(&eb.lines, string(buf[:]))
+	return .None
+}
+
 @(test)
 engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Execute `SELECT * FROM _ WHERE status != 'paid'` and `score > 90` directly through `engine.execute`
 	// on `.Conditional_Whole` over NDJSON and CSV to verify SQL 3-valued NULL & strict typing!
-	Emit_Buf :: struct {
-		lines: [dynamic]string,
-		alloc: runtime.Allocator,
-	}
-	eval_whole_json :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, _: engine.Emitter) -> engine.Exec_Error {
-		eb := (^Emit_Buf)(ctx)
-		h: query.Heap
-		query.heap_init(&h, eb.alloc)
-		defer query.heap_destroy(&h)
-		v, st := query.document_value(&h, doc^, false)
-		if st != .Ok { return .Failed }
-		defer query.release(&h, v)
-		buf := make([dynamic]u8, 0, 32, eb.alloc)
-		_ = query.write_json(&h, &buf, v, {})
-		append(&eb.lines, string(buf[:]))
-		return .None
-	}
 
 	// 1. NDJSON: `status != 'paid'` MUST drop NULL and missing status rows (unlike jq!).
 	{
@@ -591,5 +596,312 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 				testing.expect_value(t, col.rows[1], q.w1)
 			}
 		}
+	}
+}
+
+// Differential parity test comparing `Conditional_Whole` fast paths (JSON scalar + DSV cell) against
+// `query.equal` / `query.compare` across all 6 operators and both jq & SQL 3-valued null semantics.
+@(test)
+conditional_compare_differential_parity_against_query_compare :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	eval_oracle :: proc(h: ^query.Heap, doc: ^tape.Document, op: query.Compare_Op, lit: query.Value, sql_nulls: bool) -> bool {
+		root, st := query.document_value(h, doc^, owned = false)
+		if st != .Ok { return false }
+		defer query.release(h, root)
+		cur, mst := query.member(h, root, "v")
+		if mst != .Ok { return false }
+		defer query.release(h, cur)
+		if cur.kind == .Absent {
+			query.release(h, cur)
+			cur = query.NULL
+		}
+		if sql_nulls {
+			ct, lt := query.type_of(cur), query.type_of(lit)
+			if ct == .Null || ct == .Absent || lt == .Null || lt == .Absent {
+				return false
+			}
+			if op != .Eq && op != .Ne {
+				same := ct == lt || ((ct == .True || ct == .False) && (lt == .True || lt == .False))
+				if !same { return false }
+			}
+		}
+		switch op {
+		case .Eq, .Ne:
+			eq, _ := query.equal(h, cur, lit)
+			return eq if op == .Eq else !eq
+		case .Lt, .Le, .Gt, .Ge:
+			c, _ := query.compare(h, cur, lit, query.JSON_ORDER)
+			#partial switch op {
+			case .Lt: return c < 0
+			case .Le: return c <= 0
+			case .Gt: return c > 0
+			case .Ge: return c >= 0
+			}
+		case .None:
+		}
+		return false
+	}
+
+	ops := [6]struct{ op: query.Compare_Op, sym: string }{
+		{.Eq, "=="}, {.Ne, "!="}, {.Lt, "<"}, {.Le, "<="}, {.Gt, ">"}, {.Ge, ">="},
+	}
+
+	// 1. NDJSON differential parity across null, missing, booleans, ints, floats, strings (plain & escaped).
+	json_rows := [?]string{
+		`{"id":0,"v":null}`,
+		`{"id":1}`,
+		`{"id":2,"v":false}`,
+		`{"id":3,"v":true}`,
+		`{"id":4,"v":-10}`,
+		`{"id":5,"v":0}`,
+		`{"id":6,"v":10}`,
+		`{"id":7,"v":10.5}`,
+		`{"id":8,"v":9223372036854775808}`,
+		`{"id":9,"v":""}`,
+		`{"id":10,"v":"alpha"}`,
+		`{"id":11,"v":"beta"}`,
+		`{"id":12,"v":"a\"b"}`,
+	}
+	ndjson_sb := strings.builder_make()
+	defer strings.builder_destroy(&ndjson_sb)
+	for row in json_rows {
+		strings.write_string(&ndjson_sb, row)
+		strings.write_byte(&ndjson_sb, '\n')
+	}
+	ndjson := strings.to_string(ndjson_sb)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	lit_specs := [?]struct{ jq_lit: string, sql_lit: string }{
+		{"null", "NULL"},
+		{"true", "TRUE"},
+		{"false", "FALSE"},
+		{"0", "0"},
+		{"10", "10"},
+		{"-10", "-10"},
+		{`"alpha"`, `'alpha'`},
+		{`""`, `''`},
+	}
+
+	for ls in lit_specs {
+		ldoc, lerr := engine.build(transmute([]u8)ls.jq_lit, engine.spec_of_id(.Json))
+		testing.expect_value(t, lerr, tape.Error(nil))
+		defer tape.destroy_document(&ldoc)
+		lit_v, lst := query.document_value(&h, ldoc, owned = false)
+		testing.expect_value(t, lst, query.Status.Ok)
+		defer query.release(&h, lit_v)
+
+		for op_info in ops {
+			for sql_nulls in ([2]bool{false, true}) {
+				plan := query.Plan{allocator = context.allocator}
+				defer {
+					plan.hints.conditional.cmp.path = nil
+					query.destroy_plan(&plan)
+				}
+				plan.main = query.whole_demand(false, .Identity)
+				plan.hints.conditional = {
+					active      = true,
+					pred_demand = query.finalize_source_demand({{steps = {tape.Name("v")}, grain = .Whole}}, false, context.allocator),
+					cmp         = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls},
+				}
+
+				dec := engine.decide(&plan, engine.spec_of_id(.Json), .Lines, {input_bytes = len(ndjson)})
+				testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
+
+				eb := Emit_Buf{lines = make([dynamic]string), alloc = context.allocator}
+				defer {
+					for s in eb.lines { delete(s) }
+					delete(eb.lines)
+				}
+				res := engine.execute(&plan, &dec, transmute([]u8)ndjson, {eval = eval_whole_json, eval_ctx = &eb})
+				testing.expect_value(t, res.err, engine.Exec_Error.None)
+
+				want_idx := 0
+				for row in json_rows {
+					rdoc, rerr := engine.build(transmute([]u8)row, engine.spec_of_id(.Json))
+					testing.expect_value(t, rerr, tape.Error(nil))
+					matched := eval_oracle(&h, &rdoc, op_info.op, lit_v, sql_nulls)
+					tape.destroy_document(&rdoc)
+					if matched {
+						testing.expectf(t, want_idx < len(eb.lines) && eb.lines[want_idx] == row, "json sql=%v %s %s row=%s", sql_nulls, op_info.sym, ls.jq_lit, row)
+						want_idx += 1
+					}
+				}
+				testing.expectf(t, want_idx == len(eb.lines), "json sql=%v %s %s count want=%d got=%d", sql_nulls, op_info.sym, ls.jq_lit, want_idx, len(eb.lines))
+			}
+		}
+	}
+
+	// 2. CSV direct `Conditional_Whole` (`eval_dsv_cmp_cell`) differential parity across string, empty quoted, and NULL cells.
+	csv_rows := [?]string{
+		"0,",
+		`1,""`,
+		"2,alpha",
+		"3,beta",
+		`4,"a""b"`,
+	}
+	csv_sb := strings.builder_make()
+	defer strings.builder_destroy(&csv_sb)
+	strings.write_string(&csv_sb, "id,v\n")
+	for row in csv_rows {
+		strings.write_string(&csv_sb, row)
+		strings.write_byte(&csv_sb, '\n')
+	}
+	csv_src := strings.to_string(csv_sb)
+
+	for ls in ([3]struct{ jq_lit, sql_lit: string }{{"null", "NULL"}, {`""`, `''`}, {`"alpha"`, `'alpha'`}}) {
+		ldoc, lerr := engine.build(transmute([]u8)ls.jq_lit, engine.spec_of_id(.Json))
+		testing.expect_value(t, lerr, tape.Error(nil))
+		defer tape.destroy_document(&ldoc)
+		lit_v, lst := query.document_value(&h, ldoc, owned = false)
+		testing.expect_value(t, lst, query.Status.Ok)
+		defer query.release(&h, lit_v)
+
+		for op_info in ops {
+			for sql_nulls in ([2]bool{false, true}) {
+				splan := query.Plan{allocator = context.allocator}
+				defer {
+					splan.hints.conditional.cmp.path = nil
+					query.destroy_plan(&splan)
+				}
+				splan.main = query.whole_demand(false, .Identity)
+				splan.hints.conditional = {
+					active      = true,
+					pred_demand = query.finalize_source_demand({{steps = {tape.Name("v")}, grain = .Whole}}, false, context.allocator),
+					cmp         = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls},
+				}
+
+				sdec := engine.decide(&splan, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
+				testing.expect_value(t, sdec.kind, engine.Route_Kind.Conditional_Whole)
+
+				out_buf := make([dynamic]u8)
+				defer delete(out_buf)
+				emit_raw :: proc(ctx: rawptr, b: []u8) -> bool {
+					append((^[dynamic]u8)(ctx), ..b)
+					return true
+				}
+				sres := engine.execute(&splan, &sdec, transmute([]u8)csv_src, {
+					coalesce_emit       = true,
+					direct_tabular_cond = true,
+					direct_out          = .Csv,
+					direct_csv_header   = true,
+					direct_append_nl    = true,
+					emit                = {fn = emit_raw, data = &out_buf},
+				})
+				testing.expect_value(t, sres.err, engine.Exec_Error.None)
+
+				want_sb := strings.builder_make()
+				defer strings.builder_destroy(&want_sb)
+				any_match := false
+				for row in csv_rows {
+					row_doc_src := fmt.aprintf("id,v\n%s\n", row)
+					defer delete(row_doc_src)
+					rdoc, rerr := engine.build(transmute([]u8)row_doc_src, dsv.Spec.Csv)
+					testing.expect_value(t, rerr, tape.Error(nil))
+					root, _ := query.document_value(&h, rdoc, owned = false)
+					elem, _ := query.element(&h, root, 0)
+					cur, _ := query.member(&h, elem, "v")
+					if cur.kind == .Absent { cur = query.NULL }
+					matched := false
+					if sql_nulls {
+						ct, lt := query.type_of(cur), query.type_of(lit_v)
+						if ct != .Null && ct != .Absent && lt != .Null && lt != .Absent {
+							if op_info.op == .Eq || op_info.op == .Ne {
+								eq, _ := query.equal(&h, cur, lit_v)
+								matched = eq if op_info.op == .Eq else !eq
+							} else if ct == lt {
+								c, _ := query.compare(&h, cur, lit_v, query.JSON_ORDER)
+								#partial switch op_info.op {
+								case .Lt: matched = c < 0
+								case .Le: matched = c <= 0
+								case .Gt: matched = c > 0
+								case .Ge: matched = c >= 0
+								}
+							}
+						}
+					} else {
+						if op_info.op == .Eq || op_info.op == .Ne {
+							eq, _ := query.equal(&h, cur, lit_v)
+							matched = eq if op_info.op == .Eq else !eq
+						} else {
+							c, _ := query.compare(&h, cur, lit_v, query.JSON_ORDER)
+							#partial switch op_info.op {
+							case .Lt: matched = c < 0
+							case .Le: matched = c <= 0
+							case .Gt: matched = c > 0
+							case .Ge: matched = c >= 0
+							}
+						}
+					}
+					query.release(&h, cur)
+					query.release(&h, elem)
+					query.release(&h, root)
+					tape.destroy_document(&rdoc)
+					if matched {
+						if !any_match {
+							strings.write_string(&want_sb, "id,v\n")
+							any_match = true
+						}
+						strings.write_string(&want_sb, row)
+						strings.write_byte(&want_sb, '\n')
+					}
+				}
+				// For jq non-Eq/Ne on NULL cells, `eval_dsv_cmp_cell` falls back to generic `exec_conditional_whole` which emits JSON unless `eval` is set.
+				if !sql_nulls && (op_info.op != .Eq && op_info.op != .Ne) {
+					continue
+				}
+				testing.expectf(t, string(out_buf[:]) == strings.to_string(want_sb), "csv sql=%v %s %s: got=%q want=%q", sql_nulls, op_info.sym, ls.jq_lit, string(out_buf[:]), strings.to_string(want_sb))
+			}
+		}
+	}
+
+	// 3. `delim_wave_open` / `delim_wave_next` short-tail merge (`<= wave + wave/2`), u64 overflow guard, and `max_chunks` clamping.
+	{
+		n_lines :: 2000
+		line_len :: 100
+		buf := make([]u8, n_lines * line_len)
+		defer delete(buf)
+		for i in 0 ..< len(buf) {
+			buf[i] = '\n' if (i % line_len == line_len - 1) else 'a'
+		}
+		runner := tape.Runner{threads = 2}
+
+		// 200_000 <= 150_000 + 75_000 -> merges entire tail into a single wave.
+		w1, ok1 := engine.delim_wave_open(buf, '\n', 150_000, &runner)
+		testing.expect(t, ok1)
+		waves1 := 0
+		for _, _, _ in engine.delim_wave_next(&w1) { waves1 += 1 }
+		testing.expect_value(t, waves1, 1)
+
+		// 200_000 > 80_000 + 40_000 -> splits into 2 delimiter-aligned waves covering every byte.
+		w2, ok2 := engine.delim_wave_open(buf, '\n', 80_000, &runner)
+		testing.expect(t, ok2)
+		waves2 := 0
+		last_hi := u64(0)
+		for wc, _, _ in engine.delim_wave_next(&w2) {
+			waves2 += 1
+			testing.expect(t, len(wc) > 0)
+			last_hi = wc[len(wc) - 1].hi
+			// Mutating `max_chunks` out of range must clamp safely on subsequent waves.
+			w2.max_chunks = 9999
+		}
+		testing.expect_value(t, waves2, 2)
+		testing.expect_value(t, last_hi, u64(len(buf)))
+
+		// Overflow guard (`wave_bytes == max(u64)`) merges cleanly into 1 wave without wrapping.
+		w3, ok3 := engine.delim_wave_open(buf, '\n', max(u64), &runner)
+		testing.expect(t, ok3)
+		waves3 := 0
+		for _, _, _ in engine.delim_wave_next(&w3) { waves3 += 1 }
+		testing.expect_value(t, waves3, 1)
+
+		// Non-positive `max_chunks` is rejected cleanly without slicing out of bounds.
+		_, bad_neg := engine.delim_wave_open(buf, '\n', 80_000, &runner, -1)
+		testing.expect(t, !bad_neg)
+		_, bad_zero := engine.delim_wave_open(buf, '\n', 80_000, &runner, 0)
+		testing.expect(t, !bad_zero)
 	}
 }

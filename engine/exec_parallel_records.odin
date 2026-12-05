@@ -1,6 +1,5 @@
 package engine
 
-import "base:intrinsics"
 import "base:runtime"
 import "stury:json"
 import "stury:lib/base/kernel"
@@ -116,41 +115,6 @@ stack_or_heap_slice :: #force_inline proc(stack: []$T, n: int, alloc: runtime.Al
 	return heap, heap, err
 }
 
-@(private)
-next_delim_wave_chunks :: proc(src: []u8, win_lo: u64, delim: u8, runner: ^tape.Runner, chunks: []tape.Record_Chunk) -> (win_hi: u64, wave_n: int) {
-	win_hi = next_delim_wave(src, win_lo, delim, COARSE_WAVE_BYTES)
-	wave_n = tape.cut_delim_chunks(src[:win_hi], win_lo, delim, runner, chunks)
-	if wave_n < 2 {
-		chunks[0] = {lo = win_lo, hi = win_hi, end_pos = win_hi}
-		wave_n = 1
-	}
-	return
-}
-
-@(private = "file")
-count_json_records_chunk :: proc "contextless" (src: []u8, lo, hi: u64, tf: tape.Framing) -> (count: u64) #no_bounds_check {
-	base := raw_data(src)
-	end := base[hi:]
-	delim := u8('\n') if tf == .Lines else 0x1e
-	for pos := lo; pos < hi; {
-		p := u64(intrinsics.ptr_sub(kernel.skip_ws(base[pos:], end), base))
-		if p >= hi {
-			break
-		}
-		if tf == .Seq && src[p] == 0x1e {
-			pos = p + 1
-			continue
-		}
-		count += 1
-		if i := kernel.index_byte(src[p:hi], delim); i >= 0 {
-			pos = p + u64(i) + 1
-		} else {
-			break
-		}
-	}
-	return
-}
-
 // Target byte budget per parallel streaming wave. Each wave cuts full per-thread chunk parallelism
 // and flushes ordered results to the sink before the next wave begins, keeping peak memory bounded.
 @(private)
@@ -161,7 +125,7 @@ COARSE_WAVE_BYTES :: 4 << 20
 @(private)
 next_delim_wave :: proc "contextless" (src: []u8, pos: u64, delim: u8, wave_bytes: u64) -> u64 {
 	n := u64(len(src))
-	if wave_bytes == 0 || n <= pos || n - pos <= wave_bytes + wave_bytes / 2 {
+	if wave_bytes == 0 || n <= pos || wave_bytes >= n - pos || n - pos - wave_bytes <= wave_bytes / 2 {
 		return n
 	}
 	target := pos + wave_bytes
@@ -169,6 +133,65 @@ next_delim_wave :: proc "contextless" (src: []u8, pos: u64, delim: u8, wave_byte
 		return target + u64(i) + 1
 	}
 	return n
+}
+
+Delim_Wave :: struct {
+	chunks:     [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk,
+	src:        []u8,
+	runner:     ^tape.Runner,
+	wave_bytes: u64,
+	win_lo:     u64,
+	win_hi:     u64,
+	first_nc:   int,
+	wave_idx:   int,
+	chunk_base: int,
+	max_chunks: int,
+	delim:      u8,
+}
+
+// Plans the first delimiter-aligned parallel wave over `src` (past any leading UTF-8 BOM).
+// Returns `ok = false` when fewer than 2 parallel chunks exist.
+delim_wave_open :: proc(src: []u8, delim: u8, wave_bytes: u64, runner: ^tape.Runner, max_chunks := tape.MAX_RECORD_CHUNKS) -> (w: Delim_Wave, ok: bool) {
+	if runner == nil || runner.threads <= 0 {
+		return {}, false
+	}
+	bom := u64(spell.bom_length(src))
+	if bom >= u64(len(src)) {
+		return {}, false
+	}
+	cap_n := clamp(max_chunks, 0, tape.MAX_RECORD_CHUNKS)
+	if cap_n < 2 {
+		return {}, false
+	}
+	first_hi := next_delim_wave(src, bom, delim, wave_bytes)
+	nc := tape.cut_delim_chunks(src[:first_hi], bom, delim, runner, w.chunks[:cap_n])
+	if nc < 2 {
+		return {}, false
+	}
+	w.src, w.runner, w.wave_bytes, w.win_lo, w.win_hi, w.first_nc, w.max_chunks, w.delim = src, runner, wave_bytes, bom, first_hi, nc, cap_n, delim
+	return w, true
+}
+
+// Advances `w` to the next delimiter-aligned wave of chunks (`ok = false` when `w.src` is exhausted).
+delim_wave_next :: proc(w: ^Delim_Wave) -> (wave_chunks: []tape.Record_Chunk, wave_idx, chunk_base: int, ok: bool) {
+	if w.win_lo >= u64(len(w.src)) {
+		return nil, 0, 0, false
+	}
+	wave_idx, chunk_base = w.wave_idx, w.chunk_base
+	wave_n := w.first_nc
+	if wave_idx > 0 {
+		cap_n := clamp(w.max_chunks, 0, tape.MAX_RECORD_CHUNKS)
+		w.win_hi = next_delim_wave(w.src, w.win_lo, w.delim, w.wave_bytes)
+		wave_n = tape.cut_delim_chunks(w.src[:w.win_hi], w.win_lo, w.delim, w.runner, w.chunks[:cap_n]) if cap_n >= 2 else 0
+		if wave_n < 2 {
+			w.chunks[0] = {lo = w.win_lo, hi = w.win_hi, end_pos = w.win_hi}
+			wave_n = 1
+		}
+	}
+	w.win_lo = w.win_hi
+	w.chunk_base += wave_n
+	w.wave_idx += 1
+	return w.chunks[:wave_n], wave_idx, chunk_base, true
 }
 
 // Coarse chunk-level `.Records_Parallel` execution for strict JSON `.Lines` / `.Seq`.
@@ -187,15 +210,12 @@ exec_records_coarse_parallel :: proc(
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
-	bom_len := u64(spell.bom_length(src))
-	first_hi := next_delim_wave(src, bom_len, delim, COARSE_WAVE_BYTES)
-	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := tape.cut_delim_chunks(src[:first_hi], bom_len, delim, ro.runner, chunks[:])
-	if nc < 2 {
+	wave, pok := delim_wave_open(src, delim, COARSE_WAVE_BYTES, ro.runner)
+	if !pok {
 		return {}, false
 	}
 
-	max_slots := nc if first_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
+	max_slots := wave.first_nc if wave.win_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
 	slots, serr := make([]Coarse_Chunk_Slot, max_slots, opts.allocator)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
@@ -465,20 +485,13 @@ exec_records_coarse_parallel :: proc(
 	}
 
 	base_indices: [tape.MAX_RECORD_CHUNKS]u64
-	win_lo := bom_len
-	win_hi := first_hi
-	wave_idx := 0
-	wave_chunk_base := 0
-	for win_lo < u64(len(src)) {
-		wave_n := nc
-		if wave_idx > 0 {
-			win_hi, wave_n = next_delim_wave_chunks(src, win_lo, delim, ro.runner, chunks[:])
-		}
+	for wave_chunks, _, wave_chunk_base in delim_wave_next(&wave) {
+		wave_n := len(wave_chunks)
 		if opts.need_record_index {
-			cjob := Count_Rec_Job{src = src, tf = tf, chunks = chunks[:wave_n], counts = base_indices[:wave_n]}
+			cjob := Count_Rec_Job{src = src, tf = tf, chunks = wave_chunks, counts = base_indices[:wave_n]}
 			tape.fan_each(ro.runner, wave_n, proc(arg: rawptr, k: int) {
-				j := (^Count_Rec_Job)(arg)
-				j.counts[k] = count_json_records_chunk(j.src, j.chunks[k].lo, j.chunks[k].hi, j.tf)
+				cj := (^Count_Rec_Job)(arg)
+				cj.counts[k] = json.count_delim_records(cj.src, cj.chunks[k].lo, cj.chunks[k].hi, cj.tf, .Json)
 			}, &cjob)
 			running_idx := res.records
 			for k in 0 ..< wave_n {
@@ -490,8 +503,7 @@ exec_records_coarse_parallel :: proc(
 		for k in 0 ..< wave_n {
 			coarse_chunk_slot_reset(&slots[k], base_indices[k] if opts.need_record_index else 0)
 		}
-		job.chunks = chunks[:wave_n]
-		job.wave_base = wave_chunk_base
+		job.chunks, job.wave_base = wave_chunks, wave_chunk_base
 		tape.fan_each(ro.runner, wave_n, run_chunk, &job)
 
 		for k in 0 ..< wave_n {
@@ -553,7 +565,7 @@ exec_records_coarse_parallel :: proc(
 				}
 			}
 			if tainted_reran {
-				if tainted_rec.hi < chunks[k].hi && !finish_serial_tail(dec, src, chunks[k], tainted_rec.hi, tf, ro, dem, clear_partial, opts, &res) {
+				if tainted_rec.hi < wave_chunks[k].hi && !finish_serial_tail(dec, src, wave_chunks[k], tainted_rec.hi, tf, ro, dem, clear_partial, opts, &res) {
 					return res, true
 				}
 				continue
@@ -563,9 +575,6 @@ exec_records_coarse_parallel :: proc(
 				return res, true
 			}
 		}
-		win_lo = win_hi
-		wave_chunk_base += wave_n
-		wave_idx += 1
 	}
 	return res, true
 }
