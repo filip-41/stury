@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
-import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
@@ -59,7 +58,6 @@ Filter_Check_Result :: struct {
 @(private = "file") DEFAULT_FILTER_CHECK_STEPS :: 16384
 @(private = "file") DEFAULT_FILTER_CHECK_BRANCHES :: 128
 @(private = "file") DEFAULT_FILTER_CHECK_MAX_ERRORS :: 256
-@(private = "file") REGEX_STEP_LIMIT :: 10_000
 @(private = "file") EDIT_DIST_MAX_LEN :: 64
 
 filter_check_result_destroy :: proc(res: ^Filter_Check_Result) {
@@ -101,7 +99,6 @@ check_filter_error_message :: proc(e: Filter_Error, allocator := context.allocat
 
 @(private = "file") State_Kind :: enum u8 { Any, Kinds, Array_Of_Kinds, Branches }
 @(private = "file") Branch :: []rules.Node_Index
-@(private = "file") Regex_Entry :: struct { valid: bool, re: regex.Regex }
 
 @(private = "file")
 State :: struct {
@@ -123,9 +120,7 @@ Filter_Checker :: struct {
 	truncated:    bool,
 	out_alloc:    runtime.Allocator,
 	scratch:      runtime.Allocator,
-	regex_cache:  map[string]Regex_Entry,
-	re_scratch:   regex.Scratch,
-	has_re_sc:    bool,
+	regex_cache:  Regex_Cache,
 	errors:       [dynamic]Filter_Error,
 	err:          runtime.Allocator_Error,
 }
@@ -158,12 +153,12 @@ check_filter_paths :: proc(
 		max_errors   = opts.max_errors if opts.max_errors > 0 else DEFAULT_FILTER_CHECK_MAX_ERRORS,
 		out_alloc    = allocator,
 		scratch      = scratch,
-		regex_cache  = make(map[string]Regex_Entry, 8, scratch) or_return,
 		errors       = make([dynamic]Filter_Error, 0, 4, allocator) or_return,
 	}
+	regex_cache_init(&fc.regex_cache, scratch)
 	ok := false
 	defer {
-		if fc.has_re_sc { regex.scratch_destroy(&fc.re_scratch) }
+		regex_cache_destroy(&fc.regex_cache)
 		if !ok {
 			tmp := Filter_Check_Result{errors = fc.errors[:], allocator = allocator}
 			filter_check_result_destroy(&tmp)
@@ -319,49 +314,6 @@ expand_into :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index, out: ^[dynamic
 	return added_any, false
 }
 
-// Resolves object member `key` across conjunction `br`, appending constraining child nodes to `child_ids`.
-@(private = "file")
-resolve_branch_member :: proc(fc: ^Filter_Checker, br: Branch, key: string, child_ids: ^[dynamic]rules.Node_Index) -> (rejected: bool) {
-	d := fc.desc
-	evaluated, has_dep_schema := false, false
-	for id in br {
-		n := &d.nodes[id]
-		if n.object < 0 { continue }
-		o := &d.objects[n.object]
-		for dep in o.dependents {
-			if dep.node != nil { has_dep_schema = true; break }
-		}
-		if o.keys != rules.NONE && is_false_node(d, o.keys) { return true }
-		matched := false
-		for m in o.members {
-			if !m.only_required && m.name == key {
-				matched, evaluated = true, true
-				append_unique_node(child_ids, m.node)
-			}
-		}
-		for pat in o.patterns {
-			if pattern_matches(fc, pat.expression, key) {
-				matched, evaluated = true, true
-				append_unique_node(child_ids, pat.node)
-			}
-		}
-		if !matched && o.additional != rules.NONE {
-			evaluated = true
-			if is_false_node(d, o.additional) { return true }
-			append_unique_node(child_ids, o.additional)
-		}
-	}
-	if !evaluated && !has_dep_schema {
-		for id in br {
-			if u, has_u := d.nodes[id].unevaluated_properties.?; has_u && u != rules.NONE {
-				if is_false_node(d, u) { return true }
-				append_unique_node(child_ids, u)
-			}
-		}
-	}
-	return false
-}
-
 // Resolves non-negative array index `idx` across conjunction `br`, appending child nodes to `child_ids`.
 @(private = "file")
 resolve_branch_index :: proc(d: ^rules.Description, br: Branch, idx: int, child_ids: ^[dynamic]rules.Node_Index) -> (oob: bool, oob_len: int) {
@@ -427,7 +379,7 @@ step_name :: proc(fc: ^Filter_Checker, st: State, key: string, prefix: []tape.St
 		has_object = true
 
 		clear(&child_ids)
-		if resolve_branch_member(fc, br, key, &child_ids) {
+		if resolve_branch_member(d, br, key, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) {
 			collect_branch_member_candidates(d, br, key, &candidates)
 			continue
 		}
@@ -693,7 +645,7 @@ collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Branch, out: ^[dyn
 	child_ids := make([dynamic]rules.Node_Index, 0, 4, fc.scratch)
 	for name in member_names {
 		clear(&child_ids)
-		if resolve_branch_member(fc, br, name, &child_ids) { continue }
+		if resolve_branch_member(d, br, name, &fc.regex_cache, &child_ids, fail_open = true, strict_dependents = true) { continue }
 		if _, opened := expand_into(fc, child_ids[:], out); opened { return true }
 	}
 	if !any_closed {
@@ -713,13 +665,6 @@ expand_nodes :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index) -> (out: []Br
 	if err != nil { fc.err = err; return nil, false }
 	for b, i in raw { res[i] = b[:] }
 	return res, true
-}
-
-@(private = "file")
-is_false_node :: proc "contextless" (d: ^rules.Description, id: rules.Node_Index) -> bool {
-	if id == rules.NONE || int(id) >= len(d.nodes) { return false }
-	end, _ := rules.ref_end(d, id)
-	return end != rules.NONE && int(end) < len(d.nodes) && d.nodes[end].kinds == {}
 }
 
 @(private = "file")
@@ -782,24 +727,6 @@ max_prefix_len_in_branch :: proc "contextless" (d: ^rules.Description, br: Branc
 @(private = "file")
 append_unique_node :: proc(dst: ^[dynamic]rules.Node_Index, id: rules.Node_Index) {
 	if id != rules.NONE && !slice.contains(dst[:], id) { append(dst, id) }
-}
-
-@(private = "file")
-pattern_matches :: proc(fc: ^Filter_Checker, expr, key: string) -> bool {
-	entry, found := &fc.regex_cache[expr]
-	if !found {
-		re, rerr := regex.compile(expr, .Ecma, {}, fc.scratch, fc.scratch, automaton = false)
-		fc.regex_cache[expr] = {valid = rerr.kind == .None, re = re}
-		entry = &fc.regex_cache[expr]
-	}
-	if !entry.valid { return true } // fail open on uncompilable regex (zero false positives)
-	if !fc.has_re_sc {
-		sc, serr := regex.scratch_make(fc.scratch)
-		if serr.kind != .None { return true }
-		fc.re_scratch, fc.has_re_sc = sc, true
-	}
-	matched, serr := regex.search(&entry.re, key, 0, nil, &fc.re_scratch, REGEX_STEP_LIMIT)
-	return true if serr.kind != .None else matched
 }
 
 @(private = "file")
