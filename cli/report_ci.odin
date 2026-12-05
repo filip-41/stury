@@ -57,8 +57,10 @@ CI_Finding :: struct {
 	file:          string, // normalized forward-slash path ("" for stdin / inline filter)
 	line:          int,    // 1-based; 0 when unknown
 	col:           int,    // 1-based; 0 when unknown
-	pointer:       string, // RFC 6901 JSON Pointer (or filter path)
-	schema_path:   string, // schema keyword location (e.g. "/properties/id/minimum")
+	pointer:             string, // RFC 6901 JSON Pointer (or filter path)
+	problem_pointer:     string, // RFC 9457 Problem Details pointer (e.g. synthesized missing member `/name`)
+	has_problem_pointer: bool,   // when true, `emit_problem_object` emits `problem_pointer` instead of `pointer`
+	schema_path:         string, // schema keyword location (e.g. "/properties/id/minimum")
 	detail_key:    string, // line- and redact-independent discriminator for fingerprinting
 	message:       string, // full display message (may include " at <pointer>")
 	raw_message:   string, // raw message without " at <pointer>" (for RFC 9457 Problem Details)
@@ -449,25 +451,28 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 		file, e3 = ci_normalize_path(f.file, aa, r.base_dir, r.alloc)
 	}
 	pointer, e4 := ci_clone_opt(f.pointer, aa)
+	pptr, e4b := ci_clone_opt(f.problem_pointer, aa)
 	schema_path, e5 := ci_clone_opt(f.schema_path, aa)
 	detail_key, e6 := ci_clone_opt(f.detail_key, aa)
 	message, e7 := ci_clone_opt(f.message, aa)
 	raw_msg, e7b := ci_clone_opt(f.raw_message, aa)
 	suggestion, e8 := ci_clone_opt(f.suggestion, aa)
-	if e1 != nil || e1b != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil || e7 != nil || e7b != nil || e8 != nil {
+	if e1 != nil || e1b != nil || e2 != nil || e3 != nil || e4 != nil || e4b != nil || e5 != nil || e6 != nil || e7 != nil || e7b != nil || e8 != nil {
 		r.oom = true
 		return false
 	}
 	stored := CI_Finding{
-		code          = code,
-		problem_code  = pcode if pcode != "" else code,
-		rule_name     = rule_name,
-		level         = f.level,
-		file          = file,
-		line          = f.line if f.line > 0 else 0,
-		col           = f.col if (f.line > 0 && f.col > 0) else 0,
-		pointer       = pointer,
-		schema_path   = schema_path,
+		code                = code,
+		problem_code        = pcode if pcode != "" else code,
+		rule_name           = rule_name,
+		level               = f.level,
+		file                = file,
+		line                = f.line if f.line > 0 else 0,
+		col                 = f.col if (f.line > 0 && f.col > 0) else 0,
+		pointer             = pointer,
+		problem_pointer     = pptr,
+		has_problem_pointer = f.has_problem_pointer,
+		schema_path         = schema_path,
 		detail_key    = detail_key,
 		message       = message,
 		raw_message   = raw_msg if raw_msg != "" else message,
@@ -788,11 +793,13 @@ ci_record_schema_errors :: proc(
 	for e, idx in me {
 		line, col := 0, 0
 		keyword, schema_path, expected := "", "", ""
+		inst_loc := e.pointer
 		if idx < len(entries) {
 			ce := entries[idx]
 			keyword = ce.keyword
 			schema_path = ce.keyword_location
 			expected = ce.expected
+			inst_loc = ce.instance_location if ce.instance_location != "" else "/"
 			if !is_binary && len(psrc) > 0 {
 				off := min(place_off + ce.at, u64(len(psrc)))
 				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
@@ -802,8 +809,8 @@ ci_record_schema_errors :: proc(
 		base_msg := resolve_schema_error_msg(e, entries, idx, redact_paths, alloc)
 		full_msg := base_msg
 		full_owned := false
-		if e.pointer != "" {
-			full_msg = fmt.aprintf("%s at %s", base_msg, e.pointer, allocator = alloc)
+		if inst_loc != "" {
+			full_msg = fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
 			full_owned = true
 		}
 		detail_key, dk_err := ci_schema_detail_key(e.kind, keyword, expected, alloc)
@@ -815,20 +822,22 @@ ci_record_schema_errors :: proc(
 		}
 		code, rule_name := ci_schema_rule(e.kind, keyword)
 		ok := ci_report_push(r, {
-			code         = code,
-			problem_code = model.error_code(e.kind),
-			rule_name    = rule_name,
-			level        = .Error,
-			file         = file,
-			line         = line,
-			col          = col,
-			pointer      = e.pointer,
-			schema_path  = schema_path,
-			detail_key   = detail_key,
-			message      = full_msg,
-			raw_message  = base_msg,
-			record_id    = record_id,
-			exit_code    = EXIT_FALSY,
+			code                = code,
+			problem_code        = model.error_code(e.kind),
+			rule_name           = rule_name,
+			level               = .Error,
+			file                = file,
+			line                = line,
+			col                 = col,
+			pointer             = inst_loc,
+			problem_pointer     = e.pointer,
+			has_problem_pointer = true,
+			schema_path         = schema_path,
+			detail_key          = detail_key,
+			message             = full_msg,
+			raw_message         = base_msg,
+			record_id           = record_id,
+			exit_code           = EXIT_FALSY,
 		})
 		delete(detail_key, alloc)
 		if full_owned { delete(full_msg, alloc) }
@@ -1570,8 +1579,9 @@ emit_problem_object :: proc(
 		if !ok { break }
 		pcode := f.problem_code if f.problem_code != "" else f.code
 		rmsg := f.raw_message if f.raw_message != "" else f.message
+		pptr := f.pointer if is_filter else (f.problem_pointer if f.has_problem_pointer else f.pointer)
 		ok = tt_open(&tt, .Object) &&
-			tt_kv_safe(&tt, "path" if is_filter else "pointer", f.pointer, alloc) &&
+			tt_kv_safe(&tt, "path" if is_filter else "pointer", pptr, alloc) &&
 			tt_kv_safe(&tt, "code", pcode, alloc) &&
 			tt_kv_safe(&tt, "message", rmsg, alloc)
 		if ok && is_filter && f.suggestion != "" {

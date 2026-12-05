@@ -740,10 +740,11 @@ check_bytes_schema :: proc(
 				return EXIT_RUNTIME
 			}
 			fp_buf: [64]u8
+			inst_loc := ce.instance_location if ce.instance_location != "" else "/"
 			fp := ci_compute_fingerprint({
 				code        = code,
 				file        = norm_file,
-				pointer     = me_item.pointer,
+				pointer     = inst_loc,
 				schema_path = ce.keyword_location,
 				detail_key  = dk,
 			}, &fp_buf)

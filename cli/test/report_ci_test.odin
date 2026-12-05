@@ -1080,3 +1080,78 @@ ci_report_review_regressions_uri_junit_edit_and_caps :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.count(r.stderr, "out of memory"), 1)
 	}
 }
+
+@(test)
+ci_report_missing_required_pointer_matches_lines :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	sch := write_tmp_file(t, dir, "req.schema.json", transmute([]u8)string(`{
+		"type": "object",
+		"required": ["name", "email"],
+		"properties": {
+			"name": {"type": "string"},
+			"email": {"type": "string"},
+			"child": {
+				"type": "object",
+				"required": ["code"],
+				"properties": {"code": {"type": "string"}}
+			}
+		}
+	}`)); defer delete(sch)
+
+	root_bad := write_tmp_file(t, dir, "root_bad.json", transmute([]u8)string(`{"child":{}}`)); defer delete(root_bad)
+
+	// Default lines report uses `/` for root missing required and `/child` for nested missing required.
+	rlines := invoke({"check", "--schema", sch, root_bad}); defer run_out_destroy(&rlines)
+	testing.expect_value(t, rlines.code, 1)
+	testing.expect(t, strings.contains(rlines.stderr, `missing required property "name" at /`), rlines.stderr)
+	testing.expect(t, strings.contains(rlines.stderr, `missing required property "code" at /child`), rlines.stderr)
+
+	// GitHub report matches `/` and `/child` (not `/name` or `/child/code`).
+	rgh := invoke({"check", "--schema", sch, "--report", "github", root_bad}); defer run_out_destroy(&rgh)
+	testing.expect_value(t, rgh.code, 1)
+	testing.expect(t, strings.contains(rgh.stdout, `at /`) && !strings.contains(rgh.stdout, `at /name`), rgh.stdout)
+	testing.expect(t, strings.contains(rgh.stdout, `at /child`) && !strings.contains(rgh.stdout, `at /child/code`), rgh.stdout)
+
+	// JSON report has pointer `/` for root missing required properties with distinct fingerprints per property,
+	// and `/child` for the nested missing property.
+	rj := invoke({"check", "--schema", sch, "--report", "json", root_bad}); defer run_out_destroy(&rj)
+	testing.expect_value(t, rj.code, 1)
+	jdoc := parse_json_doc(t, rj.stdout); defer tape.destroy_document(&jdoc)
+	testing.expect_value(t, json_len_at(t, &jdoc, {tape.Name("diagnostics")}), 3)
+	root_fps := make([dynamic]string); defer { for s in root_fps { delete(s) }; delete(root_fps) }
+	saw_child := false
+	for i in 0 ..< 3 {
+		ptr := json_str_at(t, &jdoc, {tape.Name("diagnostics"), tape.Index(i), tape.Name("pointer")}); defer delete(ptr)
+		fp := json_str_at(t, &jdoc, {tape.Name("diagnostics"), tape.Index(i), tape.Name("fingerprint")})
+		if ptr == "/" {
+			append(&root_fps, fp)
+		} else {
+			delete(fp)
+			testing.expect_value(t, ptr, "/child")
+			saw_child = true
+		}
+	}
+	testing.expect_value(t, len(root_fps), 2)
+	testing.expect(t, root_fps[0] != root_fps[1], "distinct fingerprints for missing /name vs /email")
+	testing.expect(t, saw_child)
+
+	// SARIF, GitLab, and JUnit also use `/` and `/child`.
+	for rep in ([3]string{"sarif", "gitlab", "junit"}) {
+		rc := invoke({"check", "--schema", sch, "--report", rep, root_bad}); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 1)
+		testing.expect(t, !strings.contains(rc.stdout, `at /name`), rc.stdout)
+		testing.expect(t, !strings.contains(rc.stdout, `at /child/code`), rc.stdout)
+	}
+
+	// `--redact /name` still matches missing required property `name`, while `--report problem` keeps `/name`.
+	rred := invoke({"check", "--schema", sch, "--report", "github", "--redact", "/name", root_bad}); defer run_out_destroy(&rred)
+	testing.expect_value(t, rred.code, 1)
+	testing.expect(t, strings.contains(rred.stdout, "Required field is missing ([REDACTED]) at /"), rred.stdout)
+
+	rprob := invoke({"check", "--schema", sch, "--report", "problem", root_bad}); defer run_out_destroy(&rprob)
+	testing.expect_value(t, rprob.code, 1)
+	testing.expect(t, strings.contains(rprob.stdout, `"pointer":"/name"`), rprob.stdout)
+	testing.expect(t, strings.contains(rprob.stdout, `"pointer":"/child/code"`), rprob.stdout)
+}
