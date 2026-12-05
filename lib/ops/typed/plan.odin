@@ -1249,7 +1249,6 @@ read_size :: #force_inline proc "contextless" (at: uintptr, size: int) -> u64 {
 }
 
 // Writes the low `size` bytes of `v` at `at`.
-@(private)
 write_size :: #force_inline proc "contextless" (at: uintptr, v: u64, size: int) {
 	switch size {
 	case 1: (^u8)(at)^ = u8(v)

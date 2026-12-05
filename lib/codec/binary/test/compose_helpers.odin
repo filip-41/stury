@@ -497,7 +497,7 @@ mb_emit_tags :: proc(_: rawptr, doc: ^tape.Document, n: ^edit.Edit_Node, base_c:
 	return nil
 }
 
-mb_spell_value :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+mb_spell_value :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
 	if h != edit.NO_HANDLE {
 		n, ok := edit.get_node(ov, h)
 		if !ok {
@@ -524,16 +524,16 @@ mb_spell_value :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: 
 			case .Array:
 				append(out, MB_ARR, u8(len(n.elems))) or_return
 				for eh in n.elems {
-					mb_spell_value(nil, ov, eh, tape.NO_NODE, dropped, out) or_return
+					mb_spell_value(nil, ov, eh, tape.NO_NODE, verbatim_ok, dropped, out) or_return
 				}
 			case .Object:
 				append(out, MB_MAP, u8(len(n.members))) or_return
 				for m in n.members {
 					mb_put_str(out, m.key) or_return
-					mb_spell_value(nil, ov, m.value, tape.NO_NODE, dropped, out) or_return
+					mb_spell_value(nil, ov, m.value, tape.NO_NODE, verbatim_ok, dropped, out) or_return
 				}
 			case .Base_Ref:
-				return mb_spell_value(nil, ov, edit.NO_HANDLE, n.val.base_ref, dropped, out)
+				return mb_spell_value(nil, ov, edit.NO_HANDLE, n.val.base_ref, verbatim_ok, dropped, out)
 			}
 			return nil
 		}

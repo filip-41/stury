@@ -263,9 +263,9 @@ number_cold :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t:
 		detail = .Below_Minimum if unspellable_minus(h, t, n) else .Above_Maximum
 	} else {
 		if rec.kind <= .U64 {
-			detail = store_integer(n, true, text, rec.kind, dest)
+			detail = store_integer(n, true, text, rec.kind <= .I64, 1 << uint(u8(rec.kind - .I8) & 3), dest)
 		} else {
-			detail = store_float(h, n, text, rec.kind == .F32, dest)
+			detail = store_float(n, text, rec.kind == .F32, .Binary in h.format.caps, dest, h.ctx)
 		}
 		free_block(h, held, h.scratch)
 	}
@@ -276,12 +276,19 @@ number_cold :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t:
 	return s, .Next
 }
 
-// Stores number `n`, spelled `text`, as an integer of `kind` at `dest`. A text that spells a fraction or an exponent is
-// no integer, and one past what the type holds is refused on the side of its sign.
-@(private, require_results)
-store_integer :: proc "contextless" (n: spell.Number, ok: bool, text: string, kind: Read_Kind, dest: uintptr) -> Typed_Refusal {
+// Stores number `n`, spelled `text`, as a native integer of `(signed, size)` bytes at `dest`. A text that spells a
+// fraction or an exponent is no integer, and one past what the type holds is refused on the side of its sign.
+@(require_results)
+store_integer :: proc "contextless" (n: spell.Number, ok: bool, text: string, signed: bool, size: int, dest: uintptr) -> Typed_Refusal {
 	if !ok || !integer_text(text) {
 		return .Expected_Integer
+	}
+	kind: Read_Kind
+	switch size {
+	case 1: kind = .I8 if signed else .U8
+	case 2: kind = .I16 if signed else .U16
+	case 4: kind = .I32 if signed else .U32
+	case:   kind = .I64 if signed else .U64
 	}
 	minus := len(text) > 0 && text[0] == '-'
 	switch n.kind {
@@ -354,9 +361,9 @@ f32_double_rounds :: #force_inline proc "contextless" (v: f64) -> bool {
 
 // Stores number `n`, spelled `text`, as an `f32` when `narrow`, else an `f64`, at `dest`. A value past binary64, or past
 // `f32` for one, is refused, and a format's own infinity and NaN are taken.
-@(private = "file", require_results)
-store_float :: proc "contextless" (h: ^Reader, n: spell.Number, text: string, narrow: bool, dest: uintptr) -> Typed_Refusal {
-	context = h.ctx
+@(require_results)
+store_float :: proc "contextless" (n: spell.Number, text: string, narrow, is_binary: bool, dest: uintptr, ctx := runtime.Context{}) -> Typed_Refusal {
+	context = ctx
 	minus := len(text) > 0 && text[0] == '-'
 	x: f64
 	switch n.kind {
@@ -372,7 +379,7 @@ store_float :: proc "contextless" (h: ^Reader, n: spell.Number, text: string, na
 		x = transmute(f64)n.bits
 	case .Wide:
 		parsed, ok := strconv.parse_f64(text)
-		if !ok || abs(parsed) > max(f64) {
+		if !ok || !(abs(parsed) <= max(f64)) {
 			return .Below_Minimum if minus else .Above_Maximum
 		}
 		x = parsed
@@ -388,7 +395,7 @@ store_float :: proc "contextless" (h: ^Reader, n: spell.Number, text: string, na
 	} else if n.kind == .Uint {
 		v = f32(n.bits)
 	}
-	if (n.kind == .Float || n.kind == .Wide) && .Binary not_in h.format.caps && f32_double_rounds(x) {
+	if (n.kind == .Float || n.kind == .Wide) && !is_binary && f32_double_rounds(x) {
 		// Rounds the decimal once; guard `ok || abs(parsed) > max(f32)` so non-decimal text keeps `f32(x)` while overflow still refuses.
 		if parsed, ok := strconv.parse_f32(text); ok || abs(parsed) > max(f32) {
 			v = parsed
@@ -401,7 +408,7 @@ store_float :: proc "contextless" (h: ^Reader, n: spell.Number, text: string, na
 	return .None
 }
 
-@(private = "file", require_results)
+@(require_results)
 enum_lookup_by_name :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: string) -> (u64, bool) {
 	for name, i in info.names {
 		if name == text {
@@ -570,7 +577,7 @@ store_bit :: proc "contextless" (h: ^Reader, t: tape.Token, m: ^Meta, dest: uint
 			if status == .Unspellable {
 				return .Below_Minimum if unspellable_minus(h, t, n) else .Above_Maximum, false
 			}
-			detail := store_integer(n, true, text, .I64, uintptr(&v))
+			detail := store_integer(n, true, text, true, 8, uintptr(&v))
 			free_block(h, held, h.scratch)
 			if detail != .None {
 				return detail, false

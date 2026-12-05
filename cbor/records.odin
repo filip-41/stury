@@ -435,7 +435,8 @@ record_frame :: #force_inline proc(r: ^Records, $S: Spec, allocator: runtime.All
 		if lax { return walk_item(src, lo, S, true, opts, limit, steps, h, regs, a, ctx, hook.no_hook) }
 		return walk_item(src, lo, S, false, opts, limit, steps, h, regs, a, ctx, hook.no_hook)
 	}
-	return binary.record_frame(r, &FORMATS[S], allocator, get_rules, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), open, child, walk_fn)
+	get_codes :: proc "contextless" () -> binary.Detail_Codes { return DETAILS }
+	return binary.record_frame(r, &FORMATS[S], allocator, get_rules, get_codes, open, child, walk_fn)
 }
 
 @(private)
@@ -530,7 +531,7 @@ level_take :: #force_inline proc(r: ^Records, lv: ^Path_Level, next: ^Path_Level
 
 @(private, cold)
 item_refused :: proc "contextless" (r: ^Records, res: hook.Walk_Result) -> build.Frame_Step {
-	return binary.item_refused(&r.records, &r.frame, res, &RULES, u8(Detail.Count_Too_Large))
+	return binary.item_refused(&r.records, &r.frame, res, &RULES, DETAILS)
 }
 
 @(private)
@@ -626,7 +627,7 @@ record_walk :: #force_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo: u64, h:
 				walked.tolerated ||= took2
 			}
 			if intrinsics.expect(u8(end) != 0, false) {
-				_ = binary.item_refused(&r.records, &r.frame, end, &RULES, u8(Detail.Count_Too_Large))
+				_ = binary.item_refused(&r.records, &r.frame, end, &RULES, DETAILS)
 				return walked
 			}
 			walked.hi, walked.ok = u64(end) >> 16, true
@@ -649,5 +650,5 @@ record_walk_slow :: #force_no_inline proc(r: ^Records, $S: Spec, $LAX: bool, lo:
 	take :: proc(r: ^Records) {
 		level_take(r, build.frame_level(&r.frame, len(r.path)), &r.next, S)
 	}
-	return binary.record_walk(r, lo, tagged, h, regs, allocator, ctx, &RULES, u8(Detail.Count_Too_Large), walk_h, walk_none, take)
+	return binary.record_walk(r, lo, tagged, h, regs, allocator, ctx, &RULES, DETAILS, walk_h, walk_none, take)
 }

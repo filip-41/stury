@@ -2,9 +2,16 @@ package cbor
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/kernel"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+
+@(private)
+DETAILS :: binary.Detail_Codes{
+	no_item         = u8(Detail.No_Item),
+	count_too_large = u8(Detail.Count_Too_Large),
+	trailing        = u8(Detail.Trailing),
+}
 
 // The walk of a CBOR data item (RFC 8949). One loop reads the item and every item inside it, judges each byte it reads
 // and gives tokens to the hook. A tag is a fact before its content, and tags 2 to 5 are folded into the one number they
@@ -338,7 +345,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				if key_due && ai <= 16 {
 					arg := u64(ai)
 					q := i + 1
-					if arg <= n - q && expected_text(hs.b, src, q, arg) {
+					if arg <= n - q && binary.expected_text(hs.b, src, q, arg) {
 						hs.b += hook.EXPECTED_STRIDE
 						i = q + arg
 						break
@@ -663,15 +670,11 @@ node_bound :: #force_inline proc "contextless" (src: []u8, depth: u64) -> u64 {
 // the one item may be in the text, and an empty text holds none.
 @(private)
 walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	if len(src) == 0 {
-		return 0, tape.Fault{rules = &RULES, kind = .Truncated, detail = u8(Detail.No_Item)}, false
-	}
-	r, took, _ := walk_item(src, 0, S, LAX, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, on)
-	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
-		r = fault(u64(r) >> 16, .Bad_Char, .Trailing)
-	}
-	at, e, _ := hook.walk_error(r, &RULES)
-	return at, e, took
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	W :: Walk(S, H, LAX, C)
+	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
+	return binary.walk_text(W, Level(S), WALK_LEVELS, MAX_LEVELS, LAX, src, opts, &RULES, DETAILS, h, regs, allocator, ctx, walk_init, run_fn)
 }
 
 // The result of walking the item at `lo` of `src` within `limit` levels and, with `LAX`, the count `steps` of
@@ -682,46 +685,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 walk_item :: #force_inline proc "contextless" (src: []u8, lo: u64, $S: Spec, $LAX: bool, opts: Options, limit, steps: u64, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (r: hook.Walk_Result, tolerated: bool, left: u64) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	stack: [WALK_LEVELS]Level(S) = ---
-	w: Walk(S, H, LAX, C)
-	walk_init(&w, src, h, raw_data(stack[:]), min(limit, MAX_LEVELS), WALK_LEVELS, opts)
-	w.allocator, w.ctx = allocator, ctx
-	when LAX {
-		w.steps[0] = steps
-	}
-	w.depth = hook.held_depth(h, regs, min(w.limit, WALK_LEVELS))
-	when .Rooms in C {
-		w.rooms = hook.rooms_end(h)
-	}
-	when .Walk in C {
-		h.walk = &w
-	}
-	r = run(&w, lo, 0, 0, regs, on)
-	when .Walk in C {
-		h.walk = nil
-	}
-	when LAX {
-		r = hook.steps_result(r, w.steps[0])
-		left = w.steps[0]
-	} else {
-		left = steps
-	}
-	if w.owned {
-		hook.levels_free(&w)
-	}
-	return r, w.tolerated, left
-}
-
-// Whether the text string key of `n` bytes at `q` of `src` is the one a hook with `.Expects` expects at `b`.
-@(private)
-expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
-	e := (^hook.Expected_Key)(uintptr(b))
-	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
-		return false
-	}
-	p := raw_data(src)[q:]
-	if n <= 8 {
-		return (kernel.load8(p) ~ e.head) & e.tail == 0
-	}
-	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail
+	W :: Walk(S, H, LAX, C)
+	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
+	return binary.walk_item(W, Level(S), WALK_LEVELS, MAX_LEVELS, LAX, src, lo, opts, limit, steps, h, regs, allocator, ctx, walk_init, run_fn)
 }

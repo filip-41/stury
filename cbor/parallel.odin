@@ -26,35 +26,32 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 	fallback_fn :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> tape.Error {
 		return validate_as(src, S, false, opts, caller)
 	}
-	return binary.validate_parallel(src, opts, &RULES, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
+	return binary.validate_parallel(src, opts, &RULES, caller, plan_fn, walk_fn, fallback_fn, DETAILS)
 }
 
 @(private = "file")
 val_guess_start :: proc(src: []u8, sm: ^Pass($S, true, true), cut, stop: u64, lax_utf8: bool) -> u64 #no_bounds_check {
-	WARM_BYTES :: 256
-	WARM_TRIES :: 8
-	GUESS_BYTES :: 4096
-	end := min(cut + GUESS_BYTES, stop)
+	end := min(cut + binary.GUESS_BYTES, stop)
 	tries := 0
 	for at in cut ..< end {
 		if src[at] >> 5 | 1 == 5 {
 			pass_start(sm, at)
-			if pass_run(src, S, true, true, sm, min(at + WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
+			if pass_run(src, S, true, true, sm, min(at + binary.WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
 				if sm.d > 0 {
-					_ = pass_run(src, S, true, true, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8 = lax_utf8, stop_below_d = 1)
+					_ = pass_run(src, S, true, true, sm, min(sm.i + binary.GUESS_BYTES, stop), lax_utf8 = lax_utf8, stop_below_d = 1)
 				}
 				return sm.i
 			}
 			tries += 1
-			if tries == WARM_TRIES {
+			if tries == binary.WARM_TRIES {
 				break
 			}
 		}
 	}
-	tries_left := min(u64(WARM_TRIES), stop - cut) if stop > cut else u64(0)
+	tries_left := min(u64(binary.WARM_TRIES), stop - cut) if stop > cut else u64(0)
 	for t in 0 ..< tries_left {
 		pass_start(sm, cut + t)
-		if pass_run(src, S, true, true, sm, min(cut + t + WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
+		if pass_run(src, S, true, true, sm, min(cut + t + binary.WARM_BYTES, stop), lax_utf8 = lax_utf8) == .Stopped {
 			return sm.i
 		}
 	}
@@ -316,25 +313,15 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 		if opts.budget.steps != 0 { return build_as(src, S, true, opts, caller) }
 		return build_as(src, S, false, opts, caller)
 	}
-	return binary.build_parallel(src, &FORMATS[S], &RULES, opts, caller, plan_fn, walk_fn, fallback_fn, u8(Detail.Trailing))
+	return binary.build_parallel(src, &FORMATS[S], &RULES, opts, caller, plan_fn, walk_fn, fallback_fn, DETAILS)
 }
 
 @(private)
 walk_part :: proc "contextless" (src: []u8, from, to: int, $S: Spec, opts: Options, plan: ^Part_Plan, k: int, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	stack: [WALK_LEVELS]Level(S) = ---
-	w: Walk(S, H, false, C)
-	walk_init(&w, src[:to], h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), WALK_LEVELS, opts)
-	w.whole = u64(len(src))
-	when .Rooms in C {
-		w.rooms = hook.rooms_end(h)
-	}
-	w.depth = min(w.limit, WALK_LEVELS)
-	s := plan.seams[k]
-	held := ([^]Level(S))(raw_data(plan.levels[s.at:]))
-	intrinsics.mem_copy_non_overlapping(w.stack, held, int(s.d) * size_of(Level(S)))
-	r := run(&w, u64(from), s.d, s.top, regs, on)
-	return r, w.tolerated
+	W :: Walk(S, H, false, C)
+	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
+	return binary.walk_part(W, Level(S), WALK_LEVELS, MAX_LEVELS, src, from, to, opts, plan, k, h, regs, walk_init, run_fn)
 }
 
 // Parallel typed unmarshal for root CBOR arrays using `plan_parts` seams aligned to depth 1.
@@ -386,16 +373,9 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 				return typed.text_hook(h, s, t, number_in_place)
 			}
 		}
-		stack: [WALK_LEVELS]Level(S) = ---
-		stack[0] = {}
-		w: Walk(S, H, false, C)
-		walk_init(&w, d.src[:p.to], hk, raw_data(stack[:]), min(tape.read_depth(d.opts), MAX_LEVELS), WALK_LEVELS, d.opts)
-		w.whole = u64(len(d.src))
-		w.depth = min(w.limit, WALK_LEVELS)
-		end := k == d.n_parts - 1
-		top := d.last_top if end else indefinite_frame(0)
-		r := run(&w, u64(p.from), 1, top, regs, on)
-		err, astray := binary.typed_part_verdict(r, u64(len(d.src)), p.to, end, hk.sp, &RULES, u8(Detail.Trailing))
+		W :: Walk(S, H, false, C)
+		run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
+		err, astray := binary.walk_part_typed(W, Level(S), WALK_LEVELS, MAX_LEVELS, d.src, p.from, p.to, k == d.n_parts - 1, d.last_top, indefinite_frame(0), d.opts, hk, regs, &hk.sp, &RULES, DETAILS, walk_init, run_fn)
 		return {err = err, astray = astray}
 	}
 	td := Typed_Data{src = src, opts = opts, n_parts = n_parts, last_top = last_top}

@@ -33,10 +33,9 @@ commit :: proc(
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	same_family := ov != nil && ov.base != nil && ov.base.format != nil && read_as_cbor(ov.base)
 	ctx := Cbor_Edit_Ctx{
-		spec        = resolved,
-		budget      = opts.budget,
-		verbatim_ok = same_family && (resolved == .Cbor || ov.base.format == as(resolved)),
-		allocator   = allocator,
+		spec      = resolved,
+		budget    = opts.budget,
+		allocator = allocator,
 	}
 	flags: binary.Compose_Flags
 	if same_family {
@@ -87,10 +86,9 @@ commit_document :: proc(
 
 @(private = "file")
 Cbor_Edit_Ctx :: struct {
-	spec:        Spec,
-	budget:      tape.Budget,
-	verbatim_ok: bool,
-	allocator:   runtime.Allocator,
+	spec:      Spec,
+	budget:    tape.Budget,
+	allocator: runtime.Allocator,
 }
 
 @(private = "file")
@@ -293,7 +291,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 // Reuses `cbor.write` directly for untouched base subtrees (preserving descendant tags, non-string keys,
 // and folded bignums) and via `edit.materialize_subtree` for edited scalar leaves.
 @(private = "file")
-cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
+cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error {
 	cc := (^Cbor_Edit_Ctx)(data)
 	doc := ov.base
 	if h == edit.NO_HANDLE {
@@ -324,7 +322,7 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 					dropped^ += {f.kind}
 				}
 			}
-			if cc.verbatim_ok && .Held not_in doc.flags {
+			if verbatim_ok {
 				tlo, _, ihi := binary.item_span(doc, ref_bn)
 				append(out, ..doc.src[tlo:ihi]) or_return
 				return nil
@@ -333,7 +331,7 @@ cbor_spell_value :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tape.
 		}
 		tlo, ilo, ihi := binary.item_span(doc, ref_bn)
 		cbor_emit_tags(data, doc, n, ref_bn, tlo, ilo, dropped, out) or_return
-		if cc.verbatim_ok && .Held not_in doc.flags {
+		if verbatim_ok {
 			append(out, ..doc.src[ilo:ihi]) or_return
 			return nil
 		}

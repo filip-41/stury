@@ -1,3 +1,5 @@
+// `binary` is unused when `kernel.NO_SIMD` is true, where `cbor_put_text_inline` skips SIMD short loads.
+#+vet !unused-imports
 package cbor
 
 import "base:intrinsics"
@@ -5,6 +7,7 @@ import "base:runtime"
 import "core:io"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
@@ -377,28 +380,6 @@ cbor_put_rare :: #force_inline proc "contextless" (p: [^]u8, s: typed.Direct_Sca
 	return p, false
 }
 
-// Loads `n` (`0 < n < 16`) bytes strictly within `src[:n]` and zero-pads remaining lanes. Little-endian only.
-@(private = "file", require_results)
-cbor_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> CBOR_V #no_bounds_check {
-	when ODIN_ENDIAN != .Little {
-		#panic("cbor_short_block requires little-endian")
-	}
-	low, high := u64(0), u64(0)
-	switch {
-	case n > 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-		high = u64(intrinsics.unaligned_load((^u64le)(src[n - 8:]))) >> (8 * u64(16 - n))
-	case n == 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-	case n >= 4:
-		low = u64(intrinsics.unaligned_load((^u32le)(src))) | u64(intrinsics.unaligned_load((^u32le)(src[n - 4:]))) << (8 * u64(n - 4))
-	case n > 0:
-		mid := n / 2
-		low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1))
-	}
-	return transmute(CBOR_V)[2]u64{low, high}
-}
-
 // Writes `s` directly at `p` when clean ASCII <= 32 B; returns bytes written (> 0) or 0 to delegate.
 // Invariant: caller guarantees >= 48 writable bytes at `p`.
 @(private, require_results)
@@ -418,7 +399,7 @@ cbor_put_text_inline :: #force_inline proc "contextless" (p: [^]u8, s: string) -
 		src := raw_data(s)
 		if n < 16 {
 			v, live, ok := kernel.head16(src, n)
-			v = (v & live) if ok else cbor_short_block(src, n)
+			v = (v & live) if ok else binary.short_block(src, n)
 			if kernel.is_ascii16(v) {
 				p[0] = 0x60 | u8(n)
 				kernel.store16(p[1:], v)

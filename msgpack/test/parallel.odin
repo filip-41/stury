@@ -2,6 +2,7 @@ package msgpack_tests
 
 import "core:math/rand"
 import "core:mem"
+import "core:mem/virtual"
 import "core:testing"
 import "stury:host"
 import "stury:msgpack"
@@ -122,6 +123,30 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	for i in 0 ..< len(serial_out) {
 		testing.expect(t, par_out[i].id == serial_out[i].id && par_out[i].name == serial_out[i].name)
 	}
+
+	// Large array above parallel threshold: parallel typed unmarshal on an arena must complete without falling back to serial.
+	big_rows := make([]Row, 30_000, context.temp_allocator)
+	for &row, i in big_rows {
+		row = {i64(i), "row-item"}
+	}
+	big_encoded, bmerr := msgpack.marshal(&big_rows, .Compact, allocator = context.temp_allocator)
+	testing.expect_value(t, bmerr, nil)
+	testing.expect(t, len(big_encoded) >= 1 << 19)
+
+	va_one, va_par: virtual.Arena
+	_ = virtual.arena_init_growing(&va_one)
+	_ = virtual.arena_init_growing(&va_par)
+	defer virtual.arena_destroy(&va_one)
+	defer virtual.arena_destroy(&va_par)
+	u_serial, u_par: []Row
+	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_serial, .Compact, {borrow_strings = false}, {}, virtual.arena_allocator(&va_one)), nil)
+	u_calls := 0
+	u_runner := testkit.counting_runner(4, &u_calls)
+	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_par, .Compact, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)), nil)
+	testing.expect_value(t, len(u_par), len(big_rows))
+	testing.expectf(t, u_calls >= 2 && va_par.total_used > 0 && va_par.total_used * 10 < va_one.total_used * 18,
+		"msgpack parallel typed fell back to serial: calls=%d par_used=%d one_used=%d",
+		u_calls, va_par.total_used, va_one.total_used)
 
 	// Verify pool parallel build agrees on multi-megabyte array.
 	big := make([dynamic]u8)

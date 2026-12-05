@@ -2,11 +2,122 @@ package binary
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Shared hook-protocol wrappers, count-short deferral, and record framing/walking helpers for binary formats (CBOR and MessagePack).
+// Shared hook-protocol wrappers, count-short deferral, SIMD leaf helpers, and record framing/walking helpers for binary formats (CBOR and MessagePack).
+
+// Format-specific fault detail codes shared across streaming pieces, records, and parallel binary walks.
+Detail_Codes :: struct {
+	no_item:         u8,
+	count_too_large: u8,
+	trailing:        u8,
+}
+
+// Whether the text string key of `n` bytes at `q` of `src` matches the expected key at `b` for a `.Expects` hook.
+expected_text :: #force_inline proc "contextless" (b: u64, src: []u8, q, n: u64) -> bool #no_bounds_check {
+	e := (^hook.Expected_Key)(uintptr(b))
+	if e.word != tape.key_word(n) || q + 8 > u64(len(src)) {
+		return false
+	}
+	p := raw_data(src)[q:]
+	if n <= 8 {
+		return (kernel.load8(p) ~ e.head) & e.tail == 0
+	}
+	return n <= 16 && kernel.load8(p) == e.head && kernel.load8(p[n - 8:]) == e.tail
+}
+
+// Loads `n` (`0 < n < 16`) bytes strictly within `src[:n]` and zero-pads remaining lanes. Little-endian only.
+@(require_results)
+short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> #simd[16]u8 #no_bounds_check {
+	when ODIN_ENDIAN != .Little {
+		#panic("binary.short_block requires little-endian")
+	}
+	low, high := u64(0), u64(0)
+	switch {
+	case n > 8:
+		low = u64(intrinsics.unaligned_load((^u64le)(src)))
+		high = u64(intrinsics.unaligned_load((^u64le)(src[n - 8:]))) >> (8 * u64(16 - n))
+	case n == 8:
+		low = u64(intrinsics.unaligned_load((^u64le)(src)))
+	case n >= 4:
+		low = u64(intrinsics.unaligned_load((^u32le)(src))) | u64(intrinsics.unaligned_load((^u32le)(src[n - 4:]))) << (8 * u64(n - 4))
+	case n > 0:
+		mid := n / 2
+		low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1))
+	}
+	return transmute(#simd[16]u8)[2]u64{low, high}
+}
+
+// Walks `src` as a single binary item, refusing empty input and trailing bytes with `codes`.
+walk_text :: #force_inline proc "contextless" (
+	$W, $L: typeid, $WALK_LEVELS: int, $MAX_LEVELS: u64, $LAX: bool,
+	src: []u8, opts: tape.Options, rules: ^tape.Rules, codes: Detail_Codes,
+	h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context,
+	$init_fn: proc "contextless" (w: ^W, src: []u8, h: ^H, stack: [^]L, limit, room: u64, opts: tape.Options),
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
+) -> (root_close: u64, err: tape.Error, tolerated: bool) {
+	if len(src) == 0 {
+		return 0, tape.Fault{rules = rules, kind = .Truncated, detail = codes.no_item}, false
+	}
+	r, took, _ := walk_item(W, L, WALK_LEVELS, MAX_LEVELS, LAX, src, 0, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, init_fn, run_fn)
+	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
+		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
+	}
+	at, e, _ := hook.walk_error(r, rules)
+	return at, e, took
+}
+
+// Shared `walk_item` shell for binary formats: sets up stack levels, step budget, rooms/walk hooks, runs one item, and tears down.
+walk_item :: #force_inline proc "contextless" (
+	$W, $L: typeid,
+	$WALK_LEVELS: int,
+	$MAX_LEVELS: u64,
+	$LAX: bool,
+	src: []u8,
+	lo: u64,
+	opts: tape.Options,
+	limit, steps: u64,
+	h: ^$H,
+	regs: ^hook.Regs,
+	allocator: runtime.Allocator,
+	ctx: ^runtime.Context,
+	$init_fn: proc "contextless" (w: ^W, src: []u8, h: ^H, stack: [^]L, limit, room: u64, opts: tape.Options),
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
+) -> (r: hook.Walk_Result, tolerated: bool, left: u64) {
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	stack: [WALK_LEVELS]L = ---
+	w: W
+	init_fn(&w, src, h, raw_data(stack[:]), min(limit, MAX_LEVELS), u64(WALK_LEVELS), opts)
+	w.allocator, w.ctx = allocator, ctx
+	when LAX {
+		w.steps[0] = steps
+	}
+	w.depth = hook.held_depth(h, regs, min(w.limit, u64(WALK_LEVELS)))
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	when .Walk in C {
+		h.walk = &w
+	}
+	r = run_fn(&w, lo, 0, 0, regs)
+	when .Walk in C {
+		h.walk = nil
+	}
+	when LAX {
+		r = hook.steps_result(r, w.steps[0])
+		left = w.steps[0]
+	} else {
+		left = steps
+	}
+	if w.owned {
+		hook.levels_free(&w)
+	}
+	return r, w.tolerated, left
+}
 
 // Hook used by binary record framing to capture a single map member key token and stop immediately.
 Member_Key :: struct {
@@ -20,7 +131,7 @@ member_key_hook :: #force_inline proc "contextless" (h: ^Member_Key, s: hook.Reg
 }
 
 // Handles an oversized container count in a window (deferring to `s.claims` for whole-text parity) or parallel part (`whole`).
-count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, count_too_large_detail: u8) -> hook.Walk_Result {
+count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, codes: Detail_Codes) -> hook.Walk_Result {
 	if s != nil && s.more {
 		need := max(u64) if arg > (max(u64) - i - hl) >> pair else i + hl + (arg << pair)
 		context = runtime.Context{allocator = s.claims.allocator}
@@ -32,7 +143,7 @@ count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, coun
 	if whole > i + hl && arg <= (whole - i - hl) >> pair {
 		return 0
 	}
-	return hook.walk_result(i, u8(tape.Fault_Kind.Truncated), count_too_large_detail)
+	return hook.walk_result(i, u8(tape.Fault_Kind.Truncated), codes.count_too_large)
 }
 
 // Shared `judge_item` body for binary hook protocols: scopes `w`'s levels at `d` and runs a hookless walk.
@@ -143,7 +254,7 @@ item_refused :: proc "contextless" (
 	frame: ^build.Frame($L),
 	res: hook.Walk_Result,
 	rules: ^tape.Rules,
-	count_too_large_detail: u8,
+	codes: Detail_Codes,
 ) -> build.Frame_Step {
 	more := window_more(r)
 	if more && u8(res) == u8(tape.Fault_Kind.Truncated) {
@@ -155,7 +266,7 @@ item_refused :: proc "contextless" (
 			if more {
 				return .Wait
 			}
-			res = hook.walk_result(lv.head, u8(tape.Fault_Kind.Truncated), count_too_large_detail)
+			res = hook.walk_result(lv.head, u8(tape.Fault_Kind.Truncated), codes.count_too_large)
 			break
 		}
 	}
@@ -170,7 +281,7 @@ record_frame :: #force_inline proc(
 	format: ^tape.Format,
 	allocator: runtime.Allocator,
 	$get_rules: proc "contextless" () -> ^tape.Rules,
-	$NO_ITEM, $COUNT_TOO_LARGE, $TRAILING: u8,
+	$get_codes: proc "contextless" () -> Detail_Codes,
 	$open: proc(r: ^R, outer, lv: ^$L, object: bool, depth: u64) -> build.Frame_Step,
 	$child: proc(r: ^R, lv: ^L, object: bool) -> (u64, build.Frame_Step),
 	$walk_item_fn: proc(src: []u8, lo: u64, lax: bool, opts: tape.Options, limit, steps: u64, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool, u64),
@@ -186,8 +297,9 @@ record_frame :: #force_inline proc(
 		return r.pos, n, true
 	}
 	pass :: proc(r: ^R, outer: ^L, depth: u64, allocator: runtime.Allocator) -> build.Frame_Step {
+		codes := get_codes()
 		if depth == 0 && len(r.src) == 0 {
-			return item_refused(&r.records, &r.frame, hook.walk_result(0, u8(tape.Fault_Kind.Truncated), NO_ITEM), get_rules(), COUNT_TOO_LARGE)
+			return item_refused(&r.records, &r.frame, hook.walk_result(0, u8(tape.Fault_Kind.Truncated), codes.no_item), get_rules(), codes)
 		}
 		tagged: u64
 		when intrinsics.type_has_field(L, "tagged") {
@@ -199,14 +311,15 @@ record_frame :: #force_inline proc(
 		limit := tape.read_depth(r.opts) - depth - tagged
 		res, _, left := walk_item_fn(r.src, r.pos, tape.read_lax(r.opts), r.opts, limit, r.steps, &none, &regs, allocator, &ctx)
 		if u8(res) != 0 {
-			return item_refused(&r.records, &r.frame, res, get_rules(), COUNT_TOO_LARGE)
+			return item_refused(&r.records, &r.frame, res, get_rules(), codes)
 		}
 		r.steps, r.pos = left, u64(res) >> 16
 		return .Done
 	}
 	tail :: proc(r: ^R) -> build.Frame_Step {
 		if r.pos < u64(len(r.src)) {
-			return item_refused(&r.records, &r.frame, hook.walk_result(r.pos, u8(tape.Fault_Kind.Bad_Char), TRAILING), get_rules(), COUNT_TOO_LARGE)
+			codes := get_codes()
+			return item_refused(&r.records, &r.frame, hook.walk_result(r.pos, u8(tape.Fault_Kind.Bad_Char), codes.trailing), get_rules(), codes)
 		}
 		return .Wait if window_more(&r.records) else .Done
 	}
@@ -225,7 +338,7 @@ record_walk :: proc(
 	allocator: runtime.Allocator,
 	ctx: ^runtime.Context,
 	rules: ^tape.Rules,
-	count_too_large_detail: u8,
+	codes: Detail_Codes,
 	$walk_h: proc "contextless" (src: []u8, lo: u64, opts: tape.Options, limit, steps: u64, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool, u64),
 	$walk_none: proc "contextless" (src: []u8, lo: u64, opts: tape.Options, limit, steps: u64, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (hook.Walk_Result, bool, u64),
 	$take_fn: proc(r: ^R),
@@ -247,7 +360,7 @@ record_walk :: proc(
 		walked.tolerated ||= took2
 	}
 	if u8(end) != 0 {
-		_ = item_refused(&r.records, &r.frame, end, rules, count_too_large_detail)
+		_ = item_refused(&r.records, &r.frame, end, rules, codes)
 		return
 	}
 	if !concatenated {

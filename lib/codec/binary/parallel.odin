@@ -8,11 +8,8 @@ import "stury:lib/ops/build"
 
 // Shared parallel planning and multi-threaded validate/build/unmarshal-seam helpers for binary formats (CBOR and MessagePack).
 
-@(private = "file")
 WARM_BYTES  :: 256
-@(private = "file")
 WARM_TRIES  :: 8
-@(private = "file")
 GUESS_BYTES :: 4096
 
 // Where a binary parallel part starts: `d` walk levels stored as 64-bit words at `Plan.levels[at:]` and innermost frame `top`.
@@ -365,6 +362,64 @@ depth1_parts :: proc(
 	return n_parts + 1, last_top, true
 }
 
+// Walks one planned parallel binary part from `from` to `to`, seeding its level stack from `plan.seams[k]`.
+walk_part :: #force_inline proc "contextless" (
+	$W, $L: typeid,
+	$WALK_LEVELS: int,
+	$MAX_LEVELS: u64,
+	src: []u8,
+	from, to: int,
+	opts: tape.Options,
+	plan: ^Plan,
+	k: int,
+	h: ^$H,
+	regs: ^hook.Regs,
+	$init_fn: proc "contextless" (w: ^W, src: []u8, h: ^H, stack: [^]L, limit, room: u64, opts: tape.Options),
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
+) -> (hook.Walk_Result, bool) {
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	stack: [WALK_LEVELS]L = ---
+	w: W
+	init_fn(&w, src[:to], h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), u64(WALK_LEVELS), opts)
+	w.whole = u64(len(src))
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	w.depth = min(w.limit, u64(WALK_LEVELS))
+	s := plan.seams[k]
+	held := ([^]L)(raw_data(plan.levels[s.at:]))
+	intrinsics.mem_copy_non_overlapping(w.stack, held, int(s.d) * size_of(L))
+	return run_fn(&w, u64(from), s.d, s.top, regs), w.tolerated
+}
+
+// Walks one depth-1 part of a root binary array for parallel typed unmarshal and settles its `(err, astray)` verdict.
+walk_part_typed :: #force_inline proc "contextless" (
+	$W, $L: typeid,
+	$WALK_LEVELS: int,
+	$MAX_LEVELS: u64,
+	src: []u8,
+	from, to: int,
+	end: bool,
+	last_top, open_top: u64,
+	opts: tape.Options,
+	hk: ^$H,
+	regs: ^hook.Regs,
+	sp: ^int,
+	rules: ^tape.Rules,
+	codes: Detail_Codes,
+	$init_fn: proc "contextless" (w: ^W, src: []u8, h: ^H, stack: [^]L, limit, room: u64, opts: tape.Options),
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
+) -> (err: tape.Error, astray: bool) {
+	stack: [WALK_LEVELS]L = ---
+	stack[0] = {}
+	w: W
+	init_fn(&w, src[:to], hk, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), u64(WALK_LEVELS), opts)
+	w.whole = u64(len(src))
+	w.depth = min(w.limit, u64(WALK_LEVELS))
+	r := run_fn(&w, u64(from), 1, last_top if end else open_top, regs)
+	return typed_part_verdict(r, u64(len(src)), to, end, sp^, rules, codes)
+}
+
 // Converts a parallel typed-part walk result into `(err, astray)` for root-array parallel unmarshal.
 typed_part_verdict :: proc "contextless" (
 	r: hook.Walk_Result,
@@ -373,11 +428,11 @@ typed_part_verdict :: proc "contextless" (
 	end: bool,
 	sp: int,
 	rules: ^tape.Rules,
-	trailing_detail: u8,
+	codes: Detail_Codes,
 ) -> (err: tape.Error, astray: bool) {
 	r := r
 	if end && u8(r) == 0 && u64(r) >> 16 < src_len {
-		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), trailing_detail)
+		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
 	}
 	_, err, _ = hook.walk_error(r, rules)
 	if !end {
@@ -397,13 +452,14 @@ typed_part_verdict :: proc "contextless" (
 Part_Ctx :: struct {
 	plan:  ^Plan,
 	rules: ^tape.Rules,
+	codes: Detail_Codes,
 }
 
 @(private = "file")
-part_settle :: #force_inline proc "contextless" (p: ^build.Part, k, total_parts, src_len: int, r: hook.Walk_Result, tolerated: bool, rules: ^tape.Rules, $trailing_detail: u8) {
+part_settle :: #force_inline proc "contextless" (p: ^build.Part, k, total_parts, src_len: int, r: hook.Walk_Result, tolerated: bool, rules: ^tape.Rules, codes: Detail_Codes) {
 	res := r
 	if k == total_parts - 1 && u8(res) == 0 && u64(res) >> 16 < u64(src_len) {
-		res = hook.walk_result(u64(res) >> 16, u8(tape.Fault_Kind.Bad_Char), trailing_detail)
+		res = hook.walk_result(u64(res) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
 	}
 	p.close, p.err, _ = hook.walk_error(res, rules)
 	p.tolerated = tolerated
@@ -421,7 +477,7 @@ validate_parallel :: proc(
 	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Plan, runner: ^tape.Runner) -> bool,
 	$walk_fn: proc "contextless" (src: []u8, from, to: int, opts: tape.Options, plan: ^Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool),
 	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> tape.Error,
-	$trailing_detail: u8,
+	codes: Detail_Codes,
 ) -> tape.Error {
 	m: hook.Read_Budget
 	plan: Plan
@@ -433,9 +489,9 @@ validate_parallel :: proc(
 			h: hook.No_Hooks
 			regs: hook.Regs
 			r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
-			part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, trailing_detail)
+			part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
 		}
-		ctx := Part_Ctx{plan = &plan, rules = rules}
+		ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
 		if err, done := build.parts_validate(src, plan.parts[:], opts, &ctx, part_walk); done {
 			return err
 		}
@@ -455,7 +511,7 @@ build_parallel :: proc(
 	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Plan, runner: ^tape.Runner) -> bool,
 	$walk_fn: proc "contextless" (src: []u8, from, to: int, opts: tape.Options, plan: ^Plan, k: int, h: ^build.Builder, regs: ^hook.Regs) -> (hook.Walk_Result, bool),
 	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> (tape.Document, tape.Error),
-	$trailing_detail: u8,
+	codes: Detail_Codes,
 ) -> (tape.Document, tape.Error) {
 	if opts.budget.steps == 0 {
 		m: hook.Read_Budget
@@ -466,9 +522,9 @@ build_parallel :: proc(
 				c := (^Part_Ctx)(data)
 				p := &parts[k]
 				r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &s.b, &s.regs)
-				part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, trailing_detail)
+				part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
 			}
-			ctx := Part_Ctx{plan = &plan, rules = rules}
+			ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
 			if doc, err, built := build.parts_build(src, f, rules, plan.parts[:], opts, 0, allocator, caller, part_walk, nil, &ctx); built {
 				return doc, err
 			}

@@ -35,10 +35,9 @@ commit :: proc(
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	same_family := ov != nil && ov.base != nil && read_as_msgpack(ov.base)
 	ctx := Edit_Ctx {
-		spec        = resolved,
-		budget      = opts.budget,
-		verbatim_ok = same_family && .Held not_in ov.base.flags && (resolved != .Compact || ov.base.format == as(.Compact)),
-		allocator   = allocator,
+		spec      = resolved,
+		budget    = opts.budget,
+		allocator = allocator,
 	}
 	bflags := binary.Compose_Flags{.No_Prefix_Tags}
 	if same_family {
@@ -80,10 +79,9 @@ commit_document :: proc(
 
 @(private = "file")
 Edit_Ctx :: struct {
-	spec:        Spec,
-	budget:      tape.Budget,
-	verbatim_ok: bool,
-	allocator:   runtime.Allocator,
+	spec:      Spec,
+	budget:    tape.Budget,
+	allocator: runtime.Allocator,
 }
 
 @(private = "file")
@@ -199,13 +197,14 @@ msgpack_spell_value :: proc(
 	ov: ^Overlay,
 	h: Handle,
 	base_node: tape.Node_Index,
+	verbatim_ok: bool,
 	dropped: ^tape.Facts,
 	dst: ^[dynamic]u8,
 ) -> Edit_Error {
 	cc := (^Edit_Ctx)(data)
 	doc := ov.base
 	if h == edit.NO_HANDLE {
-		if cc.verbatim_ok {
+		if verbatim_ok {
 			tlo, _, ihi := binary.item_span(doc, base_node)
 			append(dst, ..doc.src[tlo:ihi]) or_return
 			return nil
@@ -217,7 +216,7 @@ msgpack_spell_value :: proc(
 		return edit.refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	if !n.has_edits && n.base != tape.NO_NODE && n.base_ref == tape.NO_NODE {
-		if cc.verbatim_ok {
+		if verbatim_ok {
 			tlo, _, ihi := binary.item_span(doc, n.base)
 			append(dst, ..doc.src[tlo:ihi]) or_return
 			return nil
@@ -228,7 +227,7 @@ msgpack_spell_value :: proc(
 		// Fact-only edit on a base leaf.
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
-			if cc.verbatim_ok && n.base != tape.NO_NODE {
+			if verbatim_ok && n.base != tape.NO_NODE {
 				tlo, _, ihi := binary.item_span(doc, n.base)
 				append(dst, ..doc.src[tlo:ihi]) or_return
 				return nil
@@ -247,7 +246,7 @@ msgpack_spell_value :: proc(
 	if n.val.kind == .Base_Ref {
 		tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 		if tag_mode == .Keep {
-			if cc.verbatim_ok {
+			if verbatim_ok {
 				rlo, _, rhi := binary.item_span(doc, n.val.base_ref)
 				append(dst, ..doc.src[rlo:rhi]) or_return
 				return nil

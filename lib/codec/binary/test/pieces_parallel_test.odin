@@ -123,6 +123,12 @@ TLV_DETAIL_NO_ITEM         :: u8(1)
 TLV_DETAIL_COUNT_TOO_LARGE :: u8(2)
 @(private = "file")
 TLV_DETAIL_TRAILING        :: u8(3)
+@(private = "file")
+TLV_DETAILS :: binary.Detail_Codes{
+	no_item         = TLV_DETAIL_NO_ITEM,
+	count_too_large = TLV_DETAIL_COUNT_TOO_LARGE,
+	trailing        = TLV_DETAIL_TRAILING,
+}
 
 @(private = "file")
 TLV_RULES := tape.Rules{
@@ -358,7 +364,7 @@ tlv_walk_run :: proc "contextless" (
 			// Enforce count claim: each item needs >= 1 byte (`pair = 0` -> `arg << 0`).
 			if arg > whole - (i + hl) {
 				if more {
-					if r := binary.count_short(&piece.base, whole, i, hl, arg, 0, TLV_DETAIL_COUNT_TOO_LARGE); r != 0 {
+					if r := binary.count_short(&piece.base, whole, i, hl, arg, 0, TLV_DETAILS); r != 0 {
 						return r
 					}
 				} else {
@@ -398,7 +404,7 @@ tlv_walk_run :: proc "contextless" (
 			}
 			if arg * 2 > whole - (i + hl) {
 				if more {
-					if r := binary.count_short(&piece.base, whole, i, hl, arg, 1, TLV_DETAIL_COUNT_TOO_LARGE); r != 0 {
+					if r := binary.count_short(&piece.base, whole, i, hl, arg, 1, TLV_DETAILS); r != 0 {
 						return r
 					}
 				} else {
@@ -522,7 +528,7 @@ binary_piece_read_streaming_and_framing :: proc(t: ^testing.T) {
 
 	// 1. Validate 1 byte at a time via `read_validate_pieces` -> `binary.piece_read`, with empty windows inserted.
 	val_wrapper :: proc(src: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, tlv_piece_walk_val, tlv_piece_keep)
+		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, tlv_piece_walk_val, tlv_piece_keep)
 	}
 	p: tape.Pieces
 	defer tape.destroy(&p)
@@ -545,7 +551,7 @@ binary_piece_read_streaming_and_framing :: proc(t: ^testing.T) {
 
 	// 2. Build across 3-byte chunks via `read_build_pieces` -> `binary.piece_read`.
 	build_wrapper :: proc(src: []u8, opts: tape.Options, h: ^build.Builder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, tlv_piece_walk_build, tlv_piece_keep)
+		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, tlv_piece_walk_build, tlv_piece_keep)
 	}
 	pb: tape.Pieces
 	defer tape.destroy(&pb)
@@ -697,7 +703,7 @@ binary_piece_cut_nest_load_and_oom :: proc(t: ^testing.T) {
 	defer tape.destroy(&p_ref)
 	h_no: hook.No_Hooks
 	regs_no: hook.Regs
-	_, err_ref, _ := binary.piece_read([]u8{TLV_OP_NUM, 1}, {pieces = &p_ref}, &h_no, &regs_no, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, refuse_walk, tlv_piece_keep)
+	_, err_ref, _ := binary.piece_read([]u8{TLV_OP_NUM, 1}, {pieces = &p_ref}, &h_no, &regs_no, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, refuse_walk, tlv_piece_keep)
 	testing.expect_value(t, err_ref, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 }
 
@@ -713,7 +719,7 @@ binary_piece_claims_holding_and_truncation :: proc(t: ^testing.T) {
 		_, _, _, _, _ = opts, h, regs, a, ctx
 		// Add a claim requiring total offset 6 (`0 + 2 + (4 << 0)`), while returning clean end at offset 2.
 		if len(s.claims) == 0 && len(text) < 6 {
-			_ = binary.count_short(&s.base, u64(len(text)), 0, 2, 4, 0, TLV_DETAIL_COUNT_TOO_LARGE)
+			_ = binary.count_short(&s.base, u64(len(text)), 0, 2, 4, 0, TLV_DETAILS)
 		}
 		return hook.walk_result(u64(len(text)), 0)
 	}
@@ -722,11 +728,11 @@ binary_piece_claims_holding_and_truncation :: proc(t: ^testing.T) {
 	h: hook.No_Hooks
 	regs: hook.Regs
 	data := [6]u8{TLV_OP_NUM, 1, 0, 0, 0, 0}
-	_, e1, _ := binary.piece_read(data[:2], {pieces = &p}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, hold_walk, tlv_piece_keep)
+	_, e1, _ := binary.piece_read(data[:2], {pieces = &p}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, hold_walk, tlv_piece_keep)
 	testing.expect_value(t, e1, nil)
 	testing.expect(t, p.more)
 	// Second window reaches 4 bytes (< 6): stays holding!
-	_, e2, _ := binary.piece_read(data[:4], {pieces = &p}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, hold_walk, tlv_piece_keep)
+	_, e2, _ := binary.piece_read(data[:4], {pieces = &p}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, hold_walk, tlv_piece_keep)
 	testing.expect_value(t, e2, nil)
 	testing.expect(t, p.more)
 
@@ -735,19 +741,19 @@ binary_piece_claims_holding_and_truncation :: proc(t: ^testing.T) {
 	defer tape.destroy(&p2)
 	hold_exact_walk :: proc "contextless" (text: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Tlv_Piece) -> hook.Walk_Result {
 		_, _, _, _, _ = opts, h, regs, a, ctx
-		_ = binary.count_short(&s.base, u64(len(text)), 0, 2, 4, 0, TLV_DETAIL_COUNT_TOO_LARGE)
+		_ = binary.count_short(&s.base, u64(len(text)), 0, 2, 4, 0, TLV_DETAILS)
 		return hook.walk_result(6, 0)
 	}
-	_, eh1, _ := binary.piece_read(data[:2], {pieces = &p2}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, hold_exact_walk, tlv_piece_keep)
+	_, eh1, _ := binary.piece_read(data[:2], {pieces = &p2}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, hold_exact_walk, tlv_piece_keep)
 	testing.expect_value(t, eh1, nil)
 	testing.expect(t, p2.more)
 	p2.last = true
-	rc, eh2, _ := binary.piece_read(data[:6], {pieces = &p2}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, hold_exact_walk, tlv_piece_keep)
+	rc, eh2, _ := binary.piece_read(data[:6], {pieces = &p2}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, hold_exact_walk, tlv_piece_keep)
 	testing.expect(t, eh2 == nil && !p2.more && rc == 6)
 
 	// 2. Unsatisfied claim at `!s.more` fails with `Truncated` and `TLV_DETAIL_COUNT_TOO_LARGE` at `claims[0][0]`.
 	val_wrapper :: proc(src: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAIL_NO_ITEM, TLV_DETAIL_COUNT_TOO_LARGE, TLV_DETAIL_TRAILING, Tlv_Piece, tlv_piece_walk_val, tlv_piece_keep)
+		return binary.piece_read(src, opts, h, regs, allocator, ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, tlv_piece_walk_val, tlv_piece_keep)
 	}
 	too_big := []u8{TLV_OP_ARR16, 0x01, 0x00, TLV_OP_NUM, 1} // claims 256 items with only 1 item present
 	p_big: tape.Pieces
@@ -830,25 +836,26 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 
 	// `count_short`: streaming mode (`s.more = true`) clamps overflowing `i + hl + (arg << pair)` to `max(u64)`.
 	DETAIL :: u8(7)
+	DETAIL_CODES :: binary.Detail_Codes{count_too_large = DETAIL}
 	bp := binary.Piece{more = true}
 	bp.claims.allocator = context.allocator
 	defer delete(bp.claims)
 
 	// Overflow case 1: `arg = max(u64)`, `pair = 0`.
-	res_ov1 := binary.count_short(&bp, 0, 10, 9, max(u64), 0, DETAIL)
+	res_ov1 := binary.count_short(&bp, 0, 10, 9, max(u64), 0, DETAIL_CODES)
 	testing.expect_value(t, res_ov1, hook.Walk_Result(0))
 	testing.expect_value(t, len(bp.claims), 1)
 	testing.expect_value(t, bp.claims[0], [2]u64{10, max(u64)})
 
 	// Overflow case 2: `arg = (max(u64) - 10 - 9) >> 1 + 1`, `pair = 1` (map pairs: `arg << 1` would wrap!).
 	huge_pairs := ((max(u64) - 19) >> 1) + 1
-	res_ov2 := binary.count_short(&bp, 0, 10, 9, huge_pairs, 1, DETAIL)
+	res_ov2 := binary.count_short(&bp, 0, 10, 9, huge_pairs, 1, DETAIL_CODES)
 	testing.expect_value(t, res_ov2, hook.Walk_Result(0))
 	testing.expect_value(t, len(bp.claims), 2)
 	testing.expect_value(t, bp.claims[1], [2]u64{10, max(u64)})
 
 	// Non-overflowing claim records exact `i + hl + (arg << pair)`.
-	res_ok := binary.count_short(&bp, 0, 10, 2, 5, 1, DETAIL)
+	res_ok := binary.count_short(&bp, 0, 10, 2, 5, 1, DETAIL_CODES)
 	testing.expect_value(t, res_ok, hook.Walk_Result(0))
 	testing.expect_value(t, len(bp.claims), 3)
 	testing.expect_value(t, bp.claims[2], [2]u64{10, 22})
@@ -856,18 +863,18 @@ binary_records_init_and_count_short :: proc(t: ^testing.T) {
 	// OOM on `s.claims` returns `WALK_NO_MEMORY`.
 	bp_oom := binary.Piece{more = true}
 	bp_oom.claims.allocator = mem.nil_allocator()
-	res_oom := binary.count_short(&bp_oom, 0, 4, 1, 10, 0, DETAIL)
+	res_oom := binary.count_short(&bp_oom, 0, 4, 1, 10, 0, DETAIL_CODES)
 	testing.expect_value(t, u8(res_oom), hook.WALK_NO_MEMORY)
 
 	// Non-streaming (`s == nil` or `!s.more`): fits within `whole` -> 0; exceeds `whole` -> `.Truncated` with detail.
-	testing.expect_value(t, binary.count_short(nil, 100, 10, 2, 44, 1, DETAIL), hook.Walk_Result(0))
-	res_short := binary.count_short(nil, 100, 10, 2, 45, 1, DETAIL)
+	testing.expect_value(t, binary.count_short(nil, 100, 10, 2, 44, 1, DETAIL_CODES), hook.Walk_Result(0))
+	res_short := binary.count_short(nil, 100, 10, 2, 45, 1, DETAIL_CODES)
 	testing.expect_value(t, u8(res_short), u8(tape.Fault_Kind.Truncated))
 	testing.expect_value(t, u8(u64(res_short) >> 8), DETAIL)
 	testing.expect_value(t, u64(res_short) >> 16, u64(10))
 
 	// Non-streaming with `arg = max(u64)` does not overflow and reports `.Truncated`.
-	res_huge := binary.count_short(nil, 100, 10, 2, max(u64), 1, DETAIL)
+	res_huge := binary.count_short(nil, 100, 10, 2, max(u64), 1, DETAIL_CODES)
 	testing.expect_value(t, u8(res_huge), u8(tape.Fault_Kind.Truncated))
 	testing.expect_value(t, u8(u64(res_huge) >> 8), DETAIL)
 }
@@ -1162,24 +1169,24 @@ binary_parallel_seam_cut_complete_and_verdict :: proc(t: ^testing.T) {
 
 	// 3. `typed_part_verdict`: non-final vs final outcomes.
 	// Non-final `.Truncated` at `to` -> `(nil, false)`.
-	e_nf1, a_nf1 := binary.typed_part_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 100, 50, false, 1, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_nf1, a_nf1 := binary.typed_part_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
 	testing.expect(t, e_nf1 == nil && !a_nf1)
 	// Non-final clean finish (`err == nil`) -> astray!
-	e_nf2, a_nf2 := binary.typed_part_verdict(hook.walk_result(50, 0), 100, 50, false, 1, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_nf2, a_nf2 := binary.typed_part_verdict(hook.walk_result(50, 0), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
 	testing.expect(t, e_nf2 == nil && a_nf2)
 	// Non-final syntax fault -> propagated fault, not astray.
-	e_nf3, a_nf3 := binary.typed_part_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 100, 50, false, 1, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_nf3, a_nf3 := binary.typed_part_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 100, 50, false, 1, &TLV_RULES, TLV_DETAILS)
 	f_nf3, is_nf3 := e_nf3.(tape.Fault)
 	testing.expect(t, is_nf3 && f_nf3.at == 20 && !a_nf3)
 	// Final valid (`pos == to == src_len` and `sp == 1`) -> `(nil, false)`.
-	e_f1, a_f1 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_f1, a_f1 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAILS)
 	testing.expect(t, e_f1 == nil && !a_f1)
 	// Final trailing bytes (`pos < src_len`) -> `Bad_Char` with `TLV_DETAIL_TRAILING`.
-	e_f2, a_f2 := binary.typed_part_verdict(hook.walk_result(80, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_f2, a_f2 := binary.typed_part_verdict(hook.walk_result(80, 0), 100, 100, true, 1, &TLV_RULES, TLV_DETAILS)
 	f_f2, is_f2 := e_f2.(tape.Fault)
 	testing.expect(t, is_f2 && f_f2.kind == .Bad_Char && f_f2.detail == TLV_DETAIL_TRAILING && !a_f2)
 	// Final wrong `sp` (`sp != 1`) -> astray!
-	e_f3, a_f3 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 2, &TLV_RULES, TLV_DETAIL_TRAILING)
+	e_f3, a_f3 := binary.typed_part_verdict(hook.walk_result(100, 0), 100, 100, true, 2, &TLV_RULES, TLV_DETAILS)
 	testing.expect(t, e_f3 == nil && a_f3)
 }
 
@@ -1362,10 +1369,10 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	testing.expect(t, tape.chunk_count(&runner, len(src)) >= 2)
 
 	// 1. 1-thread (`runner == nil`) falls back to `fallback_fn`.
-	testing.expect_value(t, binary.validate_parallel(src, {}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAIL_TRAILING), nil)
+	testing.expect_value(t, binary.validate_parallel(src, {}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS), nil)
 	testing.expect_value(t, val_fallback_calls, 1)
 
-	ref_doc, ref_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	ref_doc, ref_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	testing.expect_value(t, ref_err, nil)
 	defer tape.destroy(&ref_doc)
 	testing.expect_value(t, build_fallback_calls, 1)
@@ -1373,11 +1380,11 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	// 2. Multi-thread `validate_parallel` & `build_parallel` succeed WITHOUT calling fallback!
 	val_fallback_calls = 0
 	build_fallback_calls = 0
-	testing.expect_value(t, binary.validate_parallel(src, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAIL_TRAILING), nil)
+	testing.expect_value(t, binary.validate_parallel(src, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS), nil)
 	testing.expect_value(t, val_fallback_calls, 0)
 	testing.expect(t, mr.starts >= 1 && mr.finishes == mr.starts)
 
-	par_doc, par_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	par_doc, par_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	testing.expect_value(t, par_err, nil)
 	defer tape.destroy(&par_doc)
 	testing.expect_value(t, build_fallback_calls, 0)
@@ -1390,7 +1397,7 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	ref_refuse_doc, ref_refuse_err := tlv_build_one(src, {dups = .Refuse}, context.allocator)
 	tape.destroy(&ref_refuse_doc)
 	build_fallback_calls = 0
-	par_refuse_doc, par_refuse_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Refuse}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	par_refuse_doc, par_refuse_err := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Refuse}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	tape.destroy(&par_refuse_doc)
 	testing.expect_value(t, build_fallback_calls, 0)
 	rf, rf_ok := ref_refuse_err.(tape.Fault)
@@ -1404,11 +1411,11 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	corrupt_at := 3 + 7000 * 6 + 4 // opcode byte of value in pair 7000 (TLV_OP_NUM -> invalid 0xEE)
 	bad_buf[corrupt_at] = 0xEE
 	val_fallback_calls = 0
-	e_mid := binary.validate_parallel(bad_buf, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAIL_TRAILING)
+	e_mid := binary.validate_parallel(bad_buf, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS)
 	f_mid, is_mid := e_mid.(tape.Fault)
 	testing.expect(t, is_mid && f_mid.kind == .Bad_Char && f_mid.at == u64(corrupt_at))
 
-	d_mid, eb_mid := binary.build_parallel(bad_buf, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	d_mid, eb_mid := binary.build_parallel(bad_buf, &TLV_FMT, &TLV_RULES, {runner = &runner, dups = .Last}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	tape.destroy(&d_mid)
 	fb_mid, is_bmid := eb_mid.(tape.Fault)
 	testing.expect(t, is_bmid && fb_mid.kind == .Bad_Char && fb_mid.at == u64(corrupt_at))
@@ -1418,19 +1425,57 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	defer delete(tr_buf)
 	copy(tr_buf, src)
 	tr_buf[len(src)] = 0xFF
-	e_tr := binary.validate_parallel(tr_buf, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAIL_TRAILING)
+	e_tr := binary.validate_parallel(tr_buf, {runner = &runner}, &TLV_RULES, context.allocator, tlv_plan_parts, tlv_part_val, tlv_validate_one, TLV_DETAILS)
 	f_tr, is_tr := e_tr.(tape.Fault)
 	testing.expect(t, is_tr && f_tr.kind == .Bad_Char && f_tr.detail == TLV_DETAIL_TRAILING && f_tr.at == u64(len(src)))
 
 	// 5. `Budget.steps != 0` falls back cleanly to 1-thread `fallback_fn`.
 	build_fallback_calls = 0
-	d_steps, e_steps := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, budget = {steps = 100}}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	d_steps, e_steps := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, budget = {steps = 100}}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	defer tape.destroy(&d_steps)
 	testing.expect(t, e_steps == nil && build_fallback_calls == 1)
 
 	// 6. Tight `Budget.memory` OOM in `build_parallel` falls back cleanly and reports `Exceeded{.Memory}` with 0 leaks.
-	d_oom, e_oom := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, budget = {memory = 512}}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAIL_TRAILING)
+	d_oom, e_oom := binary.build_parallel(src, &TLV_FMT, &TLV_RULES, {runner = &runner, budget = {memory = 512}}, context.allocator, tlv_plan_parts, tlv_part_build, tlv_build_one, TLV_DETAILS)
 	tape.destroy(&d_oom)
 	exc_oom, is_exc := e_oom.(tape.Exceeded)
 	testing.expect(t, is_exc && exc_oom.kind == .Memory)
+}
+
+@(test)
+walk_part_typed_reads_post_walk_stack_depth :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Dummy_Hook :: struct {
+		sp: int,
+	}
+	Dummy_Walk :: struct {
+		h:     ^Dummy_Hook,
+		limit: u64,
+		depth: u64,
+		whole: u64,
+	}
+	init_fn :: proc "contextless" (w: ^Dummy_Walk, _: []u8, h: ^Dummy_Hook, _: [^]Tlv_Level, limit, _: u64, _: tape.Options) {
+		w.h = h
+		w.limit = limit
+	}
+	run_end_ok :: proc "contextless" (w: ^Dummy_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
+		// Simulates popping the root array frame during the final part walk (2 -> 1).
+		w.h.sp -= 1
+		return hook.walk_result(w.whole, 0)
+	}
+	run_mid_ok :: proc "contextless" (w: ^Dummy_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
+		// Non-final part ends at `to` with `.Truncated` while still inside the root array (`sp == 2`).
+		return hook.walk_result(4, u8(tape.Fault_Kind.Truncated))
+	}
+
+	src := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	regs: hook.Regs
+
+	hk_end := Dummy_Hook{sp = 2}
+	err_end, astray_end := binary.walk_part_typed(Dummy_Walk, Tlv_Level, 8, 64, src[:], 4, 8, true, 0, 0, {}, &hk_end, &regs, &hk_end.sp, &TLV_RULES, TLV_DETAILS, init_fn, run_end_ok)
+	testing.expectf(t, err_end == nil && !astray_end && hk_end.sp == 1, "end part: err=%v astray=%v sp=%d", err_end, astray_end, hk_end.sp)
+
+	hk_mid := Dummy_Hook{sp = 2}
+	err_mid, astray_mid := binary.walk_part_typed(Dummy_Walk, Tlv_Level, 8, 64, src[:], 0, 4, false, 0, 0, {}, &hk_mid, &regs, &hk_mid.sp, &TLV_RULES, TLV_DETAILS, init_fn, run_mid_ok)
+	testing.expectf(t, err_mid == nil && !astray_mid && hk_mid.sp == 2, "mid part: err=%v astray=%v sp=%d", err_mid, astray_mid, hk_mid.sp)
 }

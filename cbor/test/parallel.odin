@@ -324,6 +324,21 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	delete(tgot, ta)
 	testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "cbor tracking leaks=%d", len(track.allocation_map))
 
+	// Parallel typed unmarshal on an arena must complete on the runner without aborting and falling back to serial.
+	va_one, va_par: virtual.Arena
+	_ = virtual.arena_init_growing(&va_one)
+	_ = virtual.arena_init_growing(&va_par)
+	defer virtual.arena_destroy(&va_one)
+	defer virtual.arena_destroy(&va_par)
+	sgot, pgot: []Cbor_Item
+	testing.expect(t, cbor.unmarshal(src, &sgot, .Cbor, {borrow_strings = false}, {}, virtual.arena_allocator(&va_one)) == nil)
+	u_calls := 0
+	u_runner := testkit.counting_runner(4, &u_calls)
+	testing.expect(t, cbor.unmarshal(src, &pgot, .Cbor, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)) == nil)
+	testing.expect_value(t, len(pgot), len(sgot))
+	testing.expectf(t, u_calls >= 2 && va_par.total_used > 0 && va_par.total_used * 10 < va_one.total_used * 18,
+		"cbor parallel typed fell back to serial: calls=%d par_used=%d one_used=%d", u_calls, va_par.total_used, va_one.total_used)
+
 	// M7: Budget.memory respected by `cbor.unmarshal` parallel plan_parts and matches serial behavior.
 	for lim in ([]u64{1024, 64 << 10, 64 << 20}) {
 		va_s, va_p: virtual.Arena

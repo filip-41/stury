@@ -3,7 +3,6 @@ package markup
 import "base:intrinsics"
 import "base:runtime"
 import "core:math"
-import "core:strconv"
 import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
@@ -1070,16 +1069,6 @@ plan_find_field :: #force_inline proc "contextless" (sp: ^Struct_Plan, name: str
 // ---------------------------------------------------------------------------
 
 @(private = "file")
-write_size :: #force_inline proc "contextless" (at: uintptr, v: u64, size: int) {
-	switch size {
-	case 1: (^u8)(at)^ = u8(v)
-	case 2: (^u16)(at)^ = u16(v)
-	case 4: (^u32)(at)^ = u32(v)
-	case 8: (^u64)(at)^ = v
-	}
-}
-
-@(private = "file")
 parse_i64_fast :: #force_inline proc "contextless" (s: []u8) -> (i64, bool) #no_bounds_check {
 	n := len(s)
 	if n == 0 { return 0, false }
@@ -1216,9 +1205,9 @@ fill_doc_bit_set :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_B
 		if is_enum && !enum_int {
 			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Name, step) }
 			s := read_token_tmp(cx, tok) or_return
-			found := false
-			for ename, ei in einfo.names { if ename == s { val, found = i64(einfo.values[ei]), true; break } }
+			ev, found := typed.enum_lookup_by_name(einfo, s)
 			if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+			val = i64(ev)
 		} else if is_enum {
 			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
 			s := read_token_tmp(cx, tok) or_return
@@ -1319,46 +1308,26 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		val := tok.kind == .True || s == "true"
 		if !val && tok.kind != .False && s != "false" { return doc_refuse(cx, fr, tok.lo, .Expected_Bool) }
 		if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
-		write_size(uintptr(dst), 1 if val else 0, base.size)
+		typed.write_size(uintptr(dst), 1 if val else 0, base.size)
 		return nil
 	case ^runtime.Type_Info_Integer:
-		return fill_integer_token(cx, fr, tok, dst, info, base.size)
+		if info.endianness != .Platform && info.endianness != (.Little if ODIN_ENDIAN == .Little else .Big) { return tape.Bad_Option{"type"} }
+		if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
+		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
+		s := read_token_tmp(cx, tok) or_return
+		n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
+		if detail := typed.store_integer(n, ok, s, info.signed, base.size, uintptr(dst)); detail != .None {
+			return doc_refuse(cx, fr, tok.lo, detail)
+		}
+		return nil
 	case ^runtime.Type_Info_Float:
-		if info.endianness != .Platform { return tape.Bad_Option{"type"} }
+		if info.endianness != .Platform || (base.size != 4 && base.size != 8) { return tape.Bad_Option{"type"} }
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Number) }
 		s := read_token_tmp(cx, tok) or_return
 		n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
 		if !ok { return doc_refuse(cx, fr, tok.lo, .Expected_Number) }
-		minus := len(s) > 0 && s[0] == '-'
-		fv: f64
-		switch n.kind {
-		case .Int:   fv = f64(i64(n.bits)); if n.bits == 0 && minus { fv = -fv }
-		case .Uint:  fv = f64(n.bits)
-		case .Float: fv = transmute(f64)n.bits
-		case .Wide:
-			parsed, pok := strconv.parse_f64(s)
-			if !pok || math.is_nan(parsed) || math.is_inf(parsed) { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if minus else .Above_Maximum) }
-			fv = parsed
-		}
-		if math.is_nan(fv) { return doc_refuse(cx, fr, tok.lo, .Expected_Number) }
-		if math.is_inf(fv) { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if fv < 0 else .Above_Maximum) }
-		switch base.size {
-		case 4:
-			v32 := f32(fv)
-			if n.kind == .Int && n.bits != 0 {
-				v32 = f32(i64(n.bits))
-			} else if n.kind == .Uint {
-				v32 = f32(n.bits)
-			}
-			if (n.kind == .Float || n.kind == .Wide) && typed.f32_double_rounds(fv) {
-				if parsed, pok := strconv.parse_f32(s); pok || abs(parsed) > max(f32) {
-					v32 = parsed
-				}
-			}
-			if math.is_inf(f64(v32)) { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if v32 < 0 else .Above_Maximum) }
-			(^f32)(dst)^ = v32
-		case 8: (^f64)(dst)^ = fv
-		case:   return tape.Bad_Option{"type"}
+		if detail := typed.store_float(n, s, base.size == 4, false, uintptr(dst), context); detail != .None {
+			return doc_refuse(cx, fr, tok.lo, detail)
 		}
 		return nil
 	case ^runtime.Type_Info_Enum:
@@ -1372,61 +1341,19 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 				ev, found := typed.enum_lookup_by_number(info, bi.signed, n)
 				if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member) }
 				if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
-				write_size(uintptr(dst), ev, base.size)
+				typed.write_size(uintptr(dst), ev, base.size)
 				return nil
 			}
 		}
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Name) }
 		s := read_token_tmp(cx, tok) or_return
-		for name, i in info.names {
-			if name == s {
-				if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
-				write_size(uintptr(dst), u64(info.values[i]), base.size)
-				return nil
-			}
-		}
-		return doc_refuse(cx, fr, tok.lo, .Not_A_Member)
+		ev, found := typed.enum_lookup_by_name(info, s)
+		if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member) }
+		if base.size != 1 && base.size != 2 && base.size != 4 && base.size != 8 { return tape.Bad_Option{"type"} }
+		typed.write_size(uintptr(dst), ev, base.size)
+		return nil
 	}
 	return tape.Bad_Option{"type"}
-}
-
-@(private = "file")
-fill_integer_token :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawptr, info: ^runtime.Type_Info_Integer, size: int) -> tape.Error {
-	if info.endianness != .Platform && info.endianness != (.Little if ODIN_ENDIAN == .Little else .Big) { return tape.Bad_Option{"type"} }
-	if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
-	s := read_token_tmp(cx, tok) or_return
-	n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
-	if !ok || n.kind == .Float { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
-	if n.kind == .Wide {
-		if !is_int_digits(s) { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
-		return doc_refuse(cx, fr, tok.lo, .Below_Minimum if len(s) > 0 && s[0] == '-' else .Above_Maximum)
-	}
-	if n.kind == .Uint {
-		if !info.signed && size == 8 { (^u64)(dst)^ = n.bits; return nil }
-		return doc_refuse(cx, fr, tok.lo, .Above_Maximum)
-	}
-	if size != 1 && size != 2 && size != 4 && size != 8 { return tape.Bad_Option{"type"} }
-	iv := i64(n.bits)
-	if info.signed {
-		lo_lim := i64(min(i8)) if size == 1 else i64(min(i16)) if size == 2 else i64(min(i32)) if size == 4 else min(i64)
-		hi_lim := i64(max(i8)) if size == 1 else i64(max(i16)) if size == 2 else i64(max(i32)) if size == 4 else max(i64)
-		if iv < lo_lim { return doc_refuse(cx, fr, tok.lo, .Below_Minimum) }
-		if iv > hi_lim { return doc_refuse(cx, fr, tok.lo, .Above_Maximum) }
-	} else {
-		if iv < 0 { return doc_refuse(cx, fr, tok.lo, .Below_Minimum) }
-		hi_lim := u64(max(u8)) if size == 1 else u64(max(u16)) if size == 2 else u64(max(u32)) if size == 4 else max(u64)
-		if u64(iv) > hi_lim { return doc_refuse(cx, fr, tok.lo, .Above_Maximum) }
-	}
-	write_size(uintptr(dst), n.bits, size)
-	return nil
-}
-
-@(private = "file")
-is_int_digits :: proc "contextless" (s: string) -> bool {
-	t := s[1:] if len(s) > 0 && s[0] == '-' else s
-	if len(t) == 0 { return false }
-	for c in transmute([]u8)t { if c < '0' || c > '9' { return false } }
-	return true
 }
 
 @(private = "file")
@@ -1643,7 +1570,7 @@ free_trial :: proc(cx: ^Doc_Cx, tr: ^Union_Trial) {
 @(private = "file")
 set_union_tag :: #force_inline proc "contextless" (dst: rawptr, info: ^runtime.Type_Info_Union, ti_size: int, tag_val: u64) {
 	if info.tag_type != nil && info.tag_offset < uintptr(ti_size) {
-		write_size(uintptr(dst) + info.tag_offset, tag_val, info.tag_type.size)
+		typed.write_size(uintptr(dst) + info.tag_offset, tag_val, info.tag_type.size)
 	}
 }
 

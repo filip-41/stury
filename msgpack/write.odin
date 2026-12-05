@@ -1,3 +1,5 @@
+// `binary` is unused when `kernel.NO_SIMD` is true, where `preorder_copy_short` falls back to scalar copy.
+#+vet !unused-imports
 package msgpack
 
 import "base:intrinsics"
@@ -6,6 +8,7 @@ import "core:encoding/endian"
 import "core:io"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -99,31 +102,6 @@ PREORDER_SLOP :: 512
 
 #assert(PREORDER_SLOP <= write.ROOM_MAX)
 
-@(private)
-MP_V :: #simd[16]u8
-
-// Loads `n` (`0 < n < 16`) bytes strictly within `src[:n]` and zero-pads remaining lanes. Little-endian only.
-@(private, require_results)
-mp_short_block :: #force_inline proc "contextless" (src: [^]u8, n: int) -> MP_V #no_bounds_check {
-	when ODIN_ENDIAN != .Little {
-		#panic("mp_short_block requires little-endian")
-	}
-	low, high := u64(0), u64(0)
-	switch {
-	case n > 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-		high = u64(intrinsics.unaligned_load((^u64le)(src[n - 8:]))) >> (8 * u64(16 - n))
-	case n == 8:
-		low = u64(intrinsics.unaligned_load((^u64le)(src)))
-	case n >= 4:
-		low = u64(intrinsics.unaligned_load((^u32le)(src))) | u64(intrinsics.unaligned_load((^u32le)(src[n - 4:]))) << (8 * u64(n - 4))
-	case n > 0:
-		mid := n / 2
-		low = u64(src[0]) | u64(src[mid]) << (8 * u64(mid)) | u64(src[n - 1]) << (8 * u64(n - 1))
-	}
-	return transmute(MP_V)[2]u64{low, high}
-}
-
 // Copies `n` (`0 < n <= 64`) bytes from `src` to `dst` inline. Caller guarantees `>= max(n, 16)` writable bytes at `dst`.
 @(private = "file")
 preorder_copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
@@ -133,7 +111,7 @@ preorder_copy_short :: #force_inline proc "contextless" (dst, src: [^]u8, n: int
 				kernel.store16(dst, v)
 				return
 			}
-			kernel.store16(dst, mp_short_block(src, n))
+			kernel.store16(dst, binary.short_block(src, n))
 			return
 		}
 		if n <= 32 {

@@ -1,3 +1,5 @@
+// `build` is referenced only inside polymorphic `*_pieces` procs.
+#+vet !unused-imports
 package msgpack
 
 import "base:intrinsics"
@@ -5,6 +7,7 @@ import "base:runtime"
 import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Streaming piece-by-piece MessagePack walks across arbitrarily cut input windows.
 
@@ -36,7 +39,7 @@ count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), 
 			piece = &s.base
 		}
 	}
-	return binary.count_short(piece, w.whole, i, hl, arg, pair, u8(Detail.Count_Too_Large))
+	return binary.count_short(piece, w.whole, i, hl, arg, pair, DETAILS)
 }
 
 @(private, cold)
@@ -97,73 +100,51 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	keep_fn :: proc "contextless" (s: ^Piece, to: u64) -> u64 {
 		return to if s.holding || s.ended else s.cut.i
 	}
-	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, u8(Detail.No_Item), u8(Detail.Count_Too_Large), u8(Detail.Trailing), Piece, walk_fn, keep_fn)
+	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, DETAILS, Piece, walk_fn, keep_fn)
 }
 
 @(private)
 piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), s: ^Piece) -> (r: hook.Walk_Result) {
 	hook.check(H)
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	stack: [WALK_LEVELS]Level = ---
-	w: Walk(S, H, true, C | WINDOWS)
-	walk_init(&w, src, h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), WALK_LEVELS, opts)
-	w.allocator, w.ctx, w.steps, w.piece = allocator, ctx, {s.steps}, {s}
-	inner, ok := binary.piece_load_frames(&w, &s.base)
-	if !ok {
-		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
-	}
-	when .Rooms in C {
-		w.rooms = hook.rooms_end(h)
-	}
-	when .Walk in C {
-		h.walk = &w
-	}
-	cut, outer := s.cut, s.outer
-	switch s.nest {
-	case .None:
-		r = run(&w, cut.i, cut.d, cut.top, regs, on, cut.passing)
-	case .Rest:
+	W :: Walk(S, H, true, C | WINDOWS)
+	run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs, passing: bool) -> hook.Walk_Result { return run(w, i, d, top, hs, on, passing) }
+	rest_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64) -> hook.Walk_Result {
 		none: hook.Regs
-		r = run((^Walk(S, hook.No_Hooks, true, hook.NO_HOOKS_CAPS | WINDOWS))(&w), cut.i, cut.d, cut.top, &none, hook.no_hook)
-	case .Skip, .Pass:
-		r = judge_item(&w, cut.i, outer.d, cut.d, cut.top)
-	case .Keep, .Keep_Stubs:
+		return run((^Walk(S, hook.No_Hooks, true, hook.NO_HOOKS_CAPS | WINDOWS))(w), i, d, top, &none, hook.no_hook)
+	}
+	judge_fn :: #force_inline proc "contextless" (w: ^W, i, outer_d, d, top: u64) -> hook.Walk_Result { return judge_item(w, i, outer_d, d, top) }
+	keep_fn :: #force_inline proc "contextless" (w: ^W, i, outer_d: u64, hs: ^hook.Regs, stubs: bool, d, top: u64) -> hook.Walk_Result {
 		when .Keeps in C {
-			if s.nest == .Keep {
-				r = keep_over(&w, cut.i, outer.d, regs, false, cut.d, cut.top, false)
-			} else {
-				r = keep_over(&w, cut.i, outer.d, regs, true, cut.d, cut.top, false)
-			}
+			return keep_over(w, i, outer_d, hs, true, d, top, false) if stubs else keep_over(w, i, outer_d, hs, false, d, top, false)
 		}
+		return 0
 	}
-	if inner && u8(r) == 0 {
-		r = piece_past(&w, regs, u64(r) >> 16, on)
-	}
-	when .Walk in C {
-		h.walk = nil
-	}
-	r = hook.steps_result(r, w.steps[0])
-	s.steps = w.steps[0]
-	s.tolerated ||= w.tolerated
-	if w.owned {
-		hook.levels_free(&w)
-	}
-	return
+	give_end :: #force_inline proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64) -> hook.Action { return give(w, hs, end_token(end), on) }
+	cd_fn :: #force_inline proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64, d, top: ^u64) -> hook.Walk_Result { return count_down(w, hs, end, d, top, on) }
+	return binary.piece_walk(W, Level, WALK_LEVELS, MAX_LEVELS, src, opts, h, regs, allocator, ctx, s, walk_init, run_fn, rest_fn, judge_fn, keep_fn, give_end, cd_fn)
 }
 
 @(private)
-piece_past :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), regs: ^hook.Regs, end: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	s := w.piece[0]
-	nest := s.nest
-	s.nest = .None
-	d, top := s.outer.d, s.outer.top
-	if nest != .Pass {
-		if give(w, regs, end_token(end), on) == .Stop {
-			return hook.walk_result(end, hook.WALK_STOPPED)
-		}
-	}
-	if r := count_down(w, regs, end, &d, &top, on); r != 0 {
-		return r
-	}
-	return run(w, end, d, top, regs, on)
+validate_pieces :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
+	walk_fn :: proc(src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) { return piece_read(src, S, opts, h, regs, a, ctx, hook.no_hook) }
+	return build.read_validate_pieces(src, &FORMATS[S], opts, allocator, Piece, walk_fn)
+}
+
+@(private)
+build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	walk_fn :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) { return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts) }
+	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk_fn, build.builder_finish_dups)
+}
+
+@(private)
+find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
+	walk_fn :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) { return piece_read(src, S, opts, h, regs, a, ctx, build.finder_hook) }
+	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk_fn)
+}
+
+@(private)
+scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+	walk_fn :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) { return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_hook) }
+	return build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk_fn)
 }

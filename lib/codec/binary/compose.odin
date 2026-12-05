@@ -46,7 +46,7 @@ Compose_Spec :: struct {
 	// Optional: validates and emits tags on a node, recording any dropped non-tag facts.
 	emit_tags:      proc(data: rawptr, doc: ^tape.Document, n: ^edit.Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
 	// Encodes an `edit.Edit_Node` `h` (or untouched `base_node` when `h == edit.NO_HANDLE`) into `out`.
-	spell_value:    proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
+	spell_value:    proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
 	// Validates final binary output.
 	validate:       proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
 	data:           rawptr,
@@ -238,7 +238,7 @@ try_leaf_splice :: proc(cx: ^Compose_Cx, allocator: runtime.Allocator) -> (used,
 		}
 		tags_lo, _, item_hi := item_span(doc, n.base)
 		rep_lo := len(rep_buf)
-		spec.spell_value(spec.data, ov, n.handle, tape.NO_NODE, &dropped, &rep_buf) or_return
+		spec.spell_value(spec.data, ov, n.handle, tape.NO_NODE, cx.verbatim_ok, &dropped, &rep_buf) or_return
 		rep_hi := len(rep_buf)
 		append(&spans, Leaf_Span{
 			tags_lo   = tags_lo,
@@ -459,7 +459,7 @@ emit_node :: proc(
 			append(dst, ..cx.src[tags_lo:item_hi]) or_return
 			return nil
 		}
-		return cx.spec.spell_value(cx.spec.data, cx.ov, edit.NO_HANDLE, base_node, &cx.dropped, dst)
+		return cx.spec.spell_value(cx.spec.data, cx.ov, edit.NO_HANDLE, base_node, cx.verbatim_ok, &cx.dropped, dst)
 	}
 	n, ok := edit.get_node(cx.ov, h)
 	if !ok {
@@ -471,7 +471,7 @@ emit_node :: proc(
 			append(dst, ..cx.src[tags_lo:item_hi]) or_return
 			return nil
 		}
-		return cx.spec.spell_value(cx.spec.data, cx.ov, h, n.base, &cx.dropped, dst)
+		return cx.spec.spell_value(cx.spec.data, cx.ov, h, n.base, cx.verbatim_ok, &cx.dropped, dst)
 	}
 
 	rec_tags_lo, rec_item_lo, rec_item_hi: u64 = tape.NO_BYTE, tape.NO_BYTE, tape.NO_BYTE
@@ -506,7 +506,7 @@ emit_node :: proc(
 			record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, true) or_return
 			return nil
 		}
-		cx.spec.spell_value(cx.spec.data, cx.ov, h, tape.NO_NODE, &cx.dropped, dst) or_return
+		cx.spec.spell_value(cx.spec.data, cx.ov, h, tape.NO_NODE, cx.verbatim_ok, &cx.dropped, dst) or_return
 		record_splice(recs, n.base, in_sorted, rec_tags_lo, rec_item_hi, dst_start, dst, false) or_return
 		return nil
 	}
@@ -520,7 +520,7 @@ emit_node :: proc(
 	bnode := cx.doc.nodes[base_c]
 	if bnode.kind < .Array {
 		if !cx.verbatim_ok || .No_Prefix_Tags in cx.spec.flags {
-			cx.spec.spell_value(cx.spec.data, cx.ov, h, base_c, &cx.dropped, dst) or_return
+			cx.spec.spell_value(cx.spec.data, cx.ov, h, base_c, cx.verbatim_ok, &cx.dropped, dst) or_return
 		} else {
 			emit_tags(cx, n, base_c, base_tags_lo, base_item_lo, dst) or_return
 			append(dst, ..cx.src[base_item_lo:base_item_hi]) or_return

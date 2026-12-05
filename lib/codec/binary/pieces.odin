@@ -154,7 +154,7 @@ piece_read :: proc(
 	ctx: ^runtime.Context,
 	f: ^tape.Format,
 	rules: ^tape.Rules,
-	no_item_detail, count_too_large_detail, trailing_detail: u8,
+	codes: Detail_Codes,
 	$P: typeid,
 	$walk_fn: proc "contextless" (text: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^P) -> hook.Walk_Result,
 	$keep_fn: proc "contextless" (s: ^P, to: u64) -> u64,
@@ -180,7 +180,7 @@ piece_read :: proc(
 		r = hook.walk_result(s.cut.i, 0)
 	case to == 0 && !s.more:
 		p.more, p.open = false, nil
-		return 0, tape.Fault{rules = rules, kind = .Truncated, detail = no_item_detail}, false
+		return 0, tape.Fault{rules = rules, kind = .Truncated, detail = codes.no_item}, false
 	case:
 		r = walk_fn(text, opts, h, regs, allocator, ctx, s)
 	}
@@ -190,7 +190,7 @@ piece_read :: proc(
 	piece_claims_prune(&s.claims, to)
 	if len(s.claims) > 0 {
 		if !s.more {
-			r = hook.walk_result(s.claims[0][0], u8(tape.Fault_Kind.Truncated), count_too_large_detail)
+			r = hook.walk_result(s.claims[0][0], u8(tape.Fault_Kind.Truncated), codes.count_too_large)
 		} else if u8(r) != hook.WALK_MORE {
 			s.holding, s.held, r = true, u64(r), hook.walk_result(to, hook.WALK_MORE)
 		}
@@ -199,7 +199,7 @@ piece_read :: proc(
 	}
 	if u8(r) == 0 && !s.holding {
 		if end := u64(r) >> 16; end < to {
-			r = hook.walk_result(end, u8(tape.Fault_Kind.Bad_Char), trailing_detail)
+			r = hook.walk_result(end, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
 		} else if s.more {
 			s.ended, s.cut.i, r = true, end, hook.walk_result(to, hook.WALK_MORE)
 		}
@@ -217,4 +217,92 @@ piece_read :: proc(
 	p.more, p.open = false, nil
 	root_close, err, _ = hook.walk_error(r, rules)
 	return root_close, err, took
+}
+
+// Resumes a binary piece-window walk across `.None`/`.Rest`/`.Skip`/`.Pass`/`.Keep`/`.Keep_Stubs` states and finishes
+// any completed nested subtree via `piece_past`.
+piece_walk :: #force_inline proc "contextless" (
+	$W, $L: typeid,
+	$WALK_LEVELS: int,
+	$MAX_LEVELS: u64,
+	src: []u8,
+	opts: tape.Options,
+	h: ^$H,
+	regs: ^hook.Regs,
+	allocator: runtime.Allocator,
+	ctx: ^runtime.Context,
+	s: ^$P,
+	$init_fn: proc "contextless" (w: ^W, src: []u8, h: ^H, stack: [^]L, limit, room: u64, opts: tape.Options),
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs, passing: bool) -> hook.Walk_Result,
+	$rest_fn: proc "contextless" (w: ^W, i, d, top: u64) -> hook.Walk_Result,
+	$judge_fn: proc "contextless" (w: ^W, i, outer_d, d, top: u64) -> hook.Walk_Result,
+	$keep_fn: proc "contextless" (w: ^W, i, outer_d: u64, hs: ^hook.Regs, stubs: bool, d, top: u64) -> hook.Walk_Result,
+	$give_end: proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64) -> hook.Action,
+	$count_down_fn: proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64, d, top: ^u64) -> hook.Walk_Result,
+) -> (r: hook.Walk_Result) {
+	hook.check(H)
+	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
+	stack: [WALK_LEVELS]L = ---
+	w: W
+	init_fn(&w, src, h, raw_data(stack[:]), min(tape.read_depth(opts), MAX_LEVELS), u64(WALK_LEVELS), opts)
+	w.allocator, w.ctx, w.steps, w.piece = allocator, ctx, {s.steps}, {s}
+	inner, ok := piece_load_frames(&w, &s.base)
+	if !ok {
+		return hook.walk_result(s.cut.i, hook.WALK_NO_MEMORY)
+	}
+	when .Rooms in C {
+		w.rooms = hook.rooms_end(h)
+	}
+	when .Walk in C {
+		h.walk = &w
+	}
+	cut, outer := s.cut, s.outer
+	switch s.nest {
+	case .None:
+		r = run_fn(&w, cut.i, cut.d, cut.top, regs, cut.passing)
+	case .Rest:
+		r = rest_fn(&w, cut.i, cut.d, cut.top)
+	case .Skip, .Pass:
+		r = judge_fn(&w, cut.i, outer.d, cut.d, cut.top)
+	case .Keep, .Keep_Stubs:
+		when .Keeps in C {
+			r = keep_fn(&w, cut.i, outer.d, regs, s.nest == .Keep_Stubs, cut.d, cut.top)
+		}
+	}
+	if inner && u8(r) == 0 {
+		r = piece_past(&w, regs, u64(r) >> 16, give_end, count_down_fn, run_fn)
+	}
+	when .Walk in C {
+		h.walk = nil
+	}
+	r = hook.steps_result(r, w.steps[0])
+	s.steps = w.steps[0]
+	s.tolerated ||= w.tolerated
+	if w.owned {
+		hook.levels_free(&w)
+	}
+	return
+}
+
+// Finishes a nested `.Skip`/`.Pass`/`.Keep` subtree after it completes in a piece window and resumes the outer walk.
+@(private = "file")
+piece_past :: #force_inline proc "contextless" (
+	w: ^$W,
+	regs: ^hook.Regs,
+	end: u64,
+	$give_end: proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64) -> hook.Action,
+	$count_down_fn: proc "contextless" (w: ^W, hs: ^hook.Regs, end: u64, d, top: ^u64) -> hook.Walk_Result,
+	$run_fn: proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs, passing: bool) -> hook.Walk_Result,
+) -> hook.Walk_Result {
+	s := w.piece[0]
+	nest := s.nest
+	s.nest = .None
+	d, top := s.outer.d, s.outer.top
+	if nest != .Pass && give_end(w, regs, end) == .Stop {
+		return hook.walk_result(end, hook.WALK_STOPPED)
+	}
+	if r := count_down_fn(w, regs, end, &d, &top); r != 0 {
+		return r
+	}
+	return run_fn(w, end, d, top, regs, false)
 }

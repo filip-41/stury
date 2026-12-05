@@ -58,7 +58,7 @@ map_key :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: tap
 				detail = store_enum_name(h, m, text, uintptr(&k), int(m.map_info.ks.size_of_type))
 			} else {
 				n, number_ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-				detail = store_integer(n, number_ok, text, m.key_kind, uintptr(&k))
+				detail = store_integer(n, number_ok, text, m.key_kind <= .I64, 1 << uint(u8(m.key_kind - .I8) & 3), uintptr(&k))
 			}
 			free_block(h, held, h.scratch)
 		}
