@@ -82,10 +82,8 @@ timestamp_text :: proc "contextless" (payload: []u8, buf: []u8) -> (string, bool
 	if !ok {
 		return "", false
 	}
-	// Euclidean floor division by 86400 in 128-bit arithmetic so extreme `i64` timestamps never overflow.
-	s128 := i128(sec)
-	days := s128 / 86400
-	rem := s128 % 86400
+	days := sec / 86400
+	rem := sec % 86400
 	if rem < 0 {
 		days -= 1
 		rem += 86400
@@ -94,20 +92,8 @@ timestamp_text :: proc "contextless" (payload: []u8, buf: []u8) -> (string, bool
 	hour := sod / 3600
 	minute := (sod % 3600) / 60
 	second := sod % 60
-
-	// Howard Hinnant's civil_from_days in `i128`.
-	z := days + 719468
-	era := (z if z >= 0 else z - 146096) / 146097
-	doe := z - era * 146097
-	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-	year := yoe + era * 400
-	doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-	mp := (5 * doy + 2) / 153
-	day := int(doy - (153 * mp + 2) / 5 + 1)
-	month := int(mp + (3 if mp < 10 else -9))
-	if month <= 2 {
-		year += 1
-	}
+	year, m64, d64 := spell.civil_from_days_i64(days)
+	month, day := int(m64), int(d64)
 
 	w := 0
 	put2 :: #force_inline proc "contextless" (buf: []u8, w: ^int, v: int) #no_bounds_check {

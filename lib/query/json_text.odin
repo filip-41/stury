@@ -606,76 +606,15 @@ write_number :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value, double: proc(buf: []
 	if x.kind != .Double {
 		return write_integer(h, out, x)
 	}
-	buf: [32]u8
+	buf: [40]u8
 	if double != nil {
 		return put_bytes(h, out, double(buf[:], x.f))
 	}
 	if math.is_nan(x.f) || math.is_inf(x.f) {
 		return put_bytes(h, out, "null")
 	}
-	return put_bytes(h, out, shortest_double(buf[:], x.f))
-}
-
-@(private)
-shortest_double :: proc(buf: []u8, f: f64) -> string {
-	n := 0
-	if math.sign_bit(f) && f != 0 {
-		buf[0] = '-'
-		n = 1
-	}
-	if f == 0 {
-		buf[n] = '0'
-		return string(buf[:n + 1])
-	}
-	digits: [17]u8
-	count, point := spell.shortest_digits(f, &digits)
-	if point > -5 && point <= 17 {
-		if point <= 0 {
-			buf[n], buf[n + 1] = '0', '.'
-			n += 2
-			for _ in 0 ..< -point {
-				buf[n] = '0'
-				n += 1
-			}
-			copy(buf[n:], digits[:count])
-			return string(buf[:n + count])
-		}
-		for i in 0 ..< max(count, point) {
-			if i == point {
-				buf[n] = '.'
-				n += 1
-			}
-			buf[n] = digits[i] if i < count else '0'
-			n += 1
-		}
-		return string(buf[:n])
-	}
-	buf[n] = digits[0]
-	n += 1
-	if count > 1 {
-		buf[n] = '.'
-		n += 1
-		copy(buf[n:], digits[1:count])
-		n += count - 1
-	}
-	e := point - 1
-	buf[n], buf[n + 1] = 'e', '-' if e < 0 else '+'
-	n += 2
-	e = abs(e)
-	tmp: [4]u8
-	k := 0
-	for {
-		tmp[k], k, e = u8('0' + e % 10), k + 1, e / 10
-		if e == 0 {
-			break
-		}
-	}
-	for k > 0 {
-		k -= 1
-		buf[n] = tmp[k]
-		n += 1
-	}
-	return string(buf[:n])
+	s, _ := spell.format_f64_layout(x.f, buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
+	return put_bytes(h, out, s)
 }
 
 // Writes raw bytes `data` as a quoted RFC 4648 standard base64 JSON string directly into `out`.

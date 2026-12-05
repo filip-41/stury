@@ -611,20 +611,8 @@ store_time :: proc "contextless" (h: ^Reader, t: tape.Token, dest: uintptr, $num
 
 @(private = "file", require_results)
 epoch_time :: proc "contextless" (n: spell.Number) -> (time.Time, Typed_Refusal) {
-	#partial switch n.kind {
-	case .Int:
-		nsec, past := intrinsics.overflow_mul(i64(n.bits), 1_000_000_000)
-		if past {
-			return {}, .Out_Of_Range
-		}
+	if nsec, ok := spell.epoch_to_nsec(n); ok {
 		return make_time_from_nsec(nsec), .None
-	case .Float:
-		// Written so NaN fails it, and judged on the product, which may round up to 2^63, the float of `max(i64)`.
-		nsec := transmute(f64)n.bits * 1e9
-		if !(abs(nsec) < f64(max(i64))) {
-			return {}, .Out_Of_Range
-		}
-		return make_time_from_nsec(i64(nsec)), .None
 	}
 	return {}, .Out_Of_Range
 }

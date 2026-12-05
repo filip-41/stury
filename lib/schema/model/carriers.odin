@@ -2,7 +2,6 @@
 // apart from them, and user-defined `Custom(T, C)` carriers.
 package model
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/base64"
 import "core:encoding/hex"
@@ -136,15 +135,8 @@ decode_time :: proc(s: string, optional_seconds := false) -> (t: time.Time, kind
 
 @(private)
 decode_epoch_time :: proc "contextless" (n: spell.Number) -> (t: time.Time, kind: Error_Kind) {
-	#partial switch n.kind {
-	case .Int, .Uint:
-		if n.kind == .Uint && n.bits > u64(max(i64)) { return {}, .No_Match }
-		nsec, past := intrinsics.overflow_mul(i64(n.bits), 1_000_000_000)
-		if past { return {}, .No_Match }
+	if nsec, ok := spell.epoch_to_nsec(n); ok {
 		return typed.make_time_from_nsec(nsec), .None
-	case .Float:
-		nsec := transmute(f64)n.bits * 1e9
-		if abs(nsec) < f64(max(i64)) { return typed.make_time_from_nsec(i64(nsec)), .None }
 	}
 	return {}, .No_Match
 }

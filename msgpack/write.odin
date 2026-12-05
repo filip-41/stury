@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/endian"
 import "core:io"
-import "core:math"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -665,7 +664,7 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 	}
 	if epoch_num && t.kind == .Number {
 		if n, nok := tape.node_number(doc, s.node); nok {
-			if sec, nsec, eok := epoch_to_timestamp(n); eok {
+			if sec, nsec, eok := spell.epoch_to_sec_nsec(n, f64(min(i64)), f64(max(i64))); eok {
 				if is_dt_tag {
 					unknown += {.Tag}
 				}
@@ -1059,35 +1058,4 @@ put_timestamp :: #force_inline proc(out: ^write.Out, sec: i64, nsec: u32) {
 		total, _ := encode_timestamp(p, sec, nsec)
 		out.cursor += total
 	}
-}
-
-@(private)
-epoch_to_timestamp :: proc "contextless" (n: spell.Number) -> (sec: i64, nsec: u32, ok: bool) {
-	#partial switch n.kind {
-	case .Int:
-		return i64(n.bits), 0, true
-	case .Uint:
-		if n.bits <= u64(max(i64)) {
-			return i64(n.bits), 0, true
-		}
-		return 0, 0, false
-	case .Float:
-		f := transmute(f64)n.bits
-		if math.is_nan(f) || math.is_inf(f) || f < f64(min(i64)) || f >= f64(max(i64)) {
-			return 0, 0, false
-		}
-		whole := math.floor(f)
-		frac := f - whole
-		ns := i64(math.round(frac * 1e9))
-		s := i64(whole)
-		if ns >= 1_000_000_000 {
-			s += 1
-			ns -= 1_000_000_000
-		} else if ns < 0 {
-			s -= 1
-			ns += 1_000_000_000
-		}
-		return s, u32(ns), true
-	}
-	return 0, 0, false
 }

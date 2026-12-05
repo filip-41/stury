@@ -485,70 +485,115 @@ wide_double :: #force_no_inline proc "contextless" (text: []u8) -> f64 {
 	return transmute(f64)(F64_INF_BITS | sign) if big_order else transmute(f64)sign
 }
 
+// Formatting parameters for cold decimal layouts of finite `f64` values.
+Float_Layout :: struct {
+	min_plain_point:    int,  // smallest decimal point rendered plain (e.g. -3 for jq, -4 for JSON shortest)
+	max_plain_point:    int,  // fixed upper bound on plain decimal point; 0 uses `digits + max_plain_trailing`
+	max_plain_trailing: int,  // max trailing zeros past digits when `max_plain_point == 0`
+	min_exp_digits:     u8,   // minimum exponent digits (1 or 2)
+	trailing_dot_zero:  bool, // append `.0` to plain whole numbers (including 0)
+	keep_neg_zero:      bool, // preserve `-` on `-0.0`
+}
+
+// Formats finite `f` according to `opts` into `buf`. Non-finite values return `("", true)`.
+// Returns `("", false)` when the formatted text does not fit `buf` or exceeds the internal 40-byte stack buffer.
+@(cold, require_results)
+format_f64_layout :: proc "contextless" (f: f64, buf: []u8, opts: Float_Layout) -> (string, bool) {
+	if f - f != 0 {
+		return "", true
+	}
+	bits := transmute(u64)f
+	tmp: [24]u8 = ---
+	k, n := f64_digits(&tmp[0], bits)
+	digits := tmp[1:1 + k]
+	out: [40]u8 = ---
+	w := 0
+	over := false
+	put :: #force_inline proc "contextless" (dst: []u8, w: ^int, over: ^bool, c: u8) {
+		if w^ < len(dst) {
+			dst[w^] = c
+			w^ += 1
+		} else {
+			over^ = true
+		}
+	}
+	if bits >> 63 != 0 && (k != 0 || opts.keep_neg_zero) {
+		put(out[:], &w, &over, '-')
+	}
+	max_plain := opts.max_plain_point if opts.max_plain_point > 0 else k + opts.max_plain_trailing
+	switch {
+	case k == 0:
+		put(out[:], &w, &over, '0')
+		if opts.trailing_dot_zero {
+			put(out[:], &w, &over, '.')
+			put(out[:], &w, &over, '0')
+		}
+	case n >= opts.min_plain_point && n <= max_plain:
+		if -n > len(out) || n > len(out) {
+			return "", false
+		}
+		if n <= 0 {
+			put(out[:], &w, &over, '0')
+			put(out[:], &w, &over, '.')
+			for _ in 0 ..< -n {
+				put(out[:], &w, &over, '0')
+			}
+		}
+		for c, j in digits {
+			if j == n && n > 0 {
+				put(out[:], &w, &over, '.')
+			}
+			put(out[:], &w, &over, c)
+		}
+		for _ in k ..< n {
+			put(out[:], &w, &over, '0')
+		}
+		if opts.trailing_dot_zero && k <= n {
+			put(out[:], &w, &over, '.')
+			put(out[:], &w, &over, '0')
+		}
+	case:
+		put(out[:], &w, &over, digits[0])
+		if k > 1 {
+			put(out[:], &w, &over, '.')
+			for c in digits[1:] {
+				put(out[:], &w, &over, c)
+			}
+		}
+		put(out[:], &w, &over, 'e')
+		put(out[:], &w, &over, '+' if n - 1 >= 0 else '-')
+		x := abs(n - 1)
+		if x >= 100 {
+			put(out[:], &w, &over, u8('0' + x / 100))
+		}
+		if x >= 10 || opts.min_exp_digits >= 2 {
+			put(out[:], &w, &over, u8('0' + x / 10 % 10))
+		}
+		put(out[:], &w, &over, u8('0' + x % 10))
+	}
+	if over || w > len(buf) {
+		return "", false
+	}
+	copy(buf, out[:w])
+	return string(buf[:w]), true
+}
+
 // The shortest decimal text of finite `f` that reads back as `f` as binary64, in jq's layout: plain for a decimal
 // point of 0.0001 to 10^15 past the digits and an exponent of at least two digits otherwise, with `.0` on whole
 // numbers. NaN and infinities have empty text. Returns `("", false)` when `len(buf) < 35`.
 @(cold, require_results)
-float64_text :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) #no_bounds_check {
+float64_text :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) {
 	if f - f != 0 {
 		return "", true
 	}
 	if len(buf) < 35 {
 		return "", false
 	}
-	bits := transmute(u64)f
-	tmp: [24]u8 = ---
-	k, n := f64_digits(&tmp[0], bits)
-	digits := tmp[1:1 + k]
-	w := 0
-	put :: #force_inline proc "contextless" (buf: []u8, w: ^int, c: u8) #no_bounds_check {
-		buf[w^] = c
-		w^ += 1
-	}
-	if bits >> 63 != 0 {
-		put(buf, &w, '-')
-	}
-	switch {
-	case k == 0:
-		put(buf, &w, '0')
-	case n + 3 >= 0 && n <= k + 15:
-		if n <= 0 {
-			put(buf, &w, '0')
-			put(buf, &w, '.')
-			for _ in 0 ..< -n {
-				put(buf, &w, '0')
-			}
-		}
-		for c, j in digits {
-			if j == n && n > 0 {
-				put(buf, &w, '.')
-			}
-			put(buf, &w, c)
-		}
-		for _ in k ..< n {
-			put(buf, &w, '0')
-		}
-	case:
-		put(buf, &w, digits[0])
-		if k > 1 {
-			put(buf, &w, '.')
-			for c in digits[1:] {
-				put(buf, &w, c)
-			}
-		}
-		put(buf, &w, 'e')
-		put(buf, &w, '+' if n - 1 >= 0 else '-')
-		x := abs(n - 1)
-		if x >= 100 {
-			put(buf, &w, u8('0' + x / 100))
-		}
-		put(buf, &w, u8('0' + x / 10 % 10))
-		put(buf, &w, u8('0' + x % 10))
-		return string(buf[:w]), true
-	}
-	if k <= n || k == 0 {
-		put(buf, &w, '.')
-		put(buf, &w, '0')
-	}
-	return string(buf[:w]), true
+	return format_f64_layout(f, buf, {
+		min_plain_point    = -3,
+		max_plain_trailing = 15,
+		min_exp_digits     = 2,
+		trailing_dot_zero  = true,
+		keep_neg_zero      = true,
+	})
 }

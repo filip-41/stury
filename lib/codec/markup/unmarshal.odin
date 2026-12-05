@@ -1256,17 +1256,8 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		#partial switch tok.kind {
 		case .Number:
 			if cx.doc.format != nil && cx.doc.format.number != nil {
-				n := cx.doc.format.number(cx.doc.src, tok)
-				#partial switch n.kind {
-				case .Int:
-					nsec, past := intrinsics.overflow_mul(i64(n.bits), 1_000_000_000)
-					if past { return doc_refuse(cx, fr, tok.lo, .Out_Of_Range) }
+				if nsec, ok := spell.epoch_to_nsec(cx.doc.format.number(cx.doc.src, tok)); ok {
 					(^time.Time)(dst)^ = {_nsec = nsec}
-					return nil
-				case .Float:
-					nsec := transmute(f64)n.bits * 1e9
-					if !(abs(nsec) < f64(max(i64))) { return doc_refuse(cx, fr, tok.lo, .Out_Of_Range) }
-					(^time.Time)(dst)^ = {_nsec = i64(nsec)}
 					return nil
 				}
 				return doc_refuse(cx, fr, tok.lo, .Out_Of_Range)

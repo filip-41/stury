@@ -5,6 +5,7 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 Error_Kind :: enum u8 {
@@ -239,7 +240,7 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 	if r.multiple_of != "" {
 		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf", nil }
 		check_d := decimal_of(r.multiple_of)
-		if check_d.head == "" || check_d.neg || !divisor_judged(check_d) { return l, "multipleOf", nil }
+		if check_d.head == "" || check_d.neg || !spell.decimal_divisor_judged(check_d) { return l, "multipleOf", nil }
 		cloned := strings.clone(r.multiple_of, allocator) or_return
 		l.multiple_of = {exact = decimal_of(cloned), set = true}
 		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }

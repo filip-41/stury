@@ -679,7 +679,8 @@ parse_int_decimal :: proc(tn: ^Type_Node, text: string, dest: rawptr) -> (small:
 	if rules.decimal_compare(d, rules.decimal_of(lim[0])) < 0 { return nil, .Below_Minimum }
 	if rules.decimal_compare(d, rules.decimal_of(lim[1])) > 0 { return nil, .Above_Maximum }
 	if tn.kind <= .I64 { iv, _ := rules.decimal_i64(d); small = iv; stream_store_int(uintptr(dest), u64(iv), tn.kind) } else {
-		uv := u64(0); if iv, fits := rules.decimal_i64(d); fits && iv >= 0 { uv, small = u64(iv), iv } else { uv = decimal_u64(d) }
+		uv, _ := rules.decimal_u64(d)
+		if uv <= u64(max(i64)) { small = i64(uv) }
 		stream_store_int(uintptr(dest), uv, tn.kind)
 	}
 	return small, .None
@@ -694,8 +695,8 @@ parse_enum_text :: proc(ei: ^Enum_Info, size: int, text: string, dest: rawptr, a
 	if allow_decimal {
 		d := rules.decimal_of(text); if !rules.integral(d) { return .Wrong_Kind }
 		if ei.is_unsigned {
-			if !d.neg && rules.decimal_compare(d, rules.decimal_of("18446744073709551615")) <= 0 {
-				uv := decimal_u64(d); for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
+			if uv, fits := rules.decimal_u64(d); fits {
+				for ev in ei.values { if u64(ev) == uv { store_enum_value(dest, size, i64(uv)); return .None } }
 			}
 		} else if iv, fits := rules.decimal_i64(d); fits {
 			for ev in ei.values { if ev == iv { store_enum_value(dest, size, iv); return .None } }
@@ -733,14 +734,6 @@ decode_map_key :: proc(l: ^Loader, key_tn: ^Type_Node, text: string, dest: rawpt
 	if k == .None { return true }
 	if k == .No_Memory { l.oom = true; return false }
 	return loader_fail(l, k, at, "", {key_tn.type, type_name_short(key_tn.ti)} if (k == .Wrong_Kind && key_tn.kind >= .I8 && key_tn.kind <= .U64) else {})
-}
-
-@(private)
-decimal_u64 :: proc "contextless" (d: rules.Decimal) -> u64 {
-	if d.head == "" || d.neg { return 0 }
-	n := u64(0)
-	for i in 0 ..< int(d.point) { ch := d.head[i] if i < len(d.head) else (d.tail[i - len(d.head)] if i - len(d.head) < len(d.tail) else u8('0')); n = n * 10 + u64(ch - '0') }
-	return n
 }
 
 @(private)

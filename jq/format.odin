@@ -72,7 +72,7 @@ to_json :: proc(h: ^query.Heap, v: query.Value) -> (query.Value, query.Status) {
 @(private = "file")
 to_json_slow :: #force_no_inline proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
 	if v.kind == .Double {
-		buf: [32]u8
+		buf: [40]u8
 		return query.text_value(h, jq_double(buf[:], v.f))
 	}
 	out := make([dynamic]u8, query.heap_allocator(h))

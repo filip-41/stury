@@ -5,6 +5,7 @@ import "core:math"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 Null :: struct {}
@@ -201,7 +202,7 @@ decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, alloc
 		return out, own, .Ok
 	}
 	// Pass `nil` if `raw_s` aliases `buf` so `normalize_decimal_text_ex` never overwrites its own input.
-	ns, nown, nstat := normalize_decimal_text_ex(raw_s, nil if aliases_buf(raw_s, buf) else buf, allocator)
+	ns, nown, nstat := spell.normalize_decimal_text_ex(raw_s, nil if aliases_buf(raw_s, buf) else buf, allocator)
 	if raw_buf != nil { delete(raw_buf, allocator) }
 	switch nstat {
 	case .Ok:            return ns, nown, .Ok
@@ -219,7 +220,7 @@ number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 	case f64: return format_f64_num(x, buf, allocator)
 	case Number_Text:
 		if valid_decimal_text(x.text) { return x.text, false, .Ok }
-		ns, nown, nstat := normalize_decimal_text_ex(x.text, buf, allocator)
+		ns, nown, nstat := spell.normalize_decimal_text_ex(x.text, buf, allocator)
 		switch nstat {
 		case .Ok:            return ns, nown, .Ok
 		case .Out_Of_Memory: return "", false, .Out_Of_Memory
@@ -233,7 +234,7 @@ number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 		if (t.spelling & tape.NUMBER_KIND) == 0 {
 			raw := string(tape.span_bytes(x.doc, t.lo, t.n))
 			if valid_decimal_text(raw) { return raw, false, .Ok }
-			ns, nown, nstat := normalize_decimal_text_ex(raw, buf, allocator)
+			ns, nown, nstat := spell.normalize_decimal_text_ex(raw, buf, allocator)
 			if nstat != .Invalid { return ns, nown, .Ok if nstat == .Ok else .Out_Of_Memory }
 		} else if x.doc.format != nil && x.doc.format.number != nil {
 			if num, nok := tape.node_number(x.doc, x.node); nok {
@@ -246,7 +247,7 @@ number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s:
 					if .Binary not_in x.doc.format.caps {
 						raw := string(tape.span_bytes(x.doc, t.lo, t.n))
 						if valid_decimal_text(raw) { return raw, false, .Ok }
-						ns, nown, nstat := normalize_decimal_text_ex(raw, buf, allocator)
+						ns, nown, nstat := spell.normalize_decimal_text_ex(raw, buf, allocator)
 						if nstat != .Invalid { return ns, nown, .Ok if nstat == .Ok else .Out_Of_Memory }
 					}
 					ds, down, dstat := decode_decimal_node(x.doc, t, buf, allocator)
@@ -359,93 +360,6 @@ hash_bytes :: proc "contextless" (seed: u64, b: []u8) -> u64 {
 	h := seed
 	for c in b { h = hash_byte(h, c) }
 	return hash_mix(h, u64(len(b)))
-}
-
-// Canonical hash matching `decimal_compare`: hashes effective exponent `(±d.wide) + d.point` on the `i128` path
-// whenever `|E| < LOW_SCALE` (`10^36`) and as canonical `(neg, base-10 digits)` otherwise.
-@(private = "file", require_results)
-hash_decimal :: proc "contextless" (d: Decimal) -> u64 {
-	if d.head == "" { return hash_mix(HASH_SEED, u64(Value_Kind.Number)) }
-	h := hash_mix(HASH_SEED, u64(Value_Kind.Number) | (u64(d.neg) << 8))
-	for s in ([2]string{d.head, d.tail}) {
-		for c in transmute([]u8)s { h = hash_byte(h, c) }
-	}
-	h = hash_mix(h, u64(len(d.head) + len(d.tail)))
-	if d.wide == "" {
-		return hash_mix(hash_mix(h, u64(d.point)), u64(d.point >> 64))
-	}
-	if len(d.wide) <= 37 {
-		e := digits_value(d.wide)
-		eff := d.point - e if d.wide_neg else d.point + e
-		if -LOW_SCALE < eff && eff < LOW_SCALE {
-			return hash_mix(hash_mix(h, u64(eff)), u64(eff >> 64))
-		}
-		buf: [40]u8 = ---
-		rem := u128(abs(eff))
-		at := len(buf)
-		for rem > 0 {
-			at -= 1
-			buf[at] = u8('0' + rem % 10)
-			rem /= 10
-		}
-		return hash_bytes(hash_mix(h, u64(eff < 0) | 2), buf[at:])
-	}
-	return hash_decimal_wide(h, d)
-}
-
-@(private = "file", cold, require_results)
-hash_decimal_wide :: #force_no_inline proc "contextless" (h: u64, d: Decimal) -> u64 {
-	high, low := split_low(d.wide)
-	delta := -d.point if d.wide_neg else d.point
-	sum_low := low + delta
-	carry := 0
-	if sum_low >= LOW_SCALE {
-		sum_low -= LOW_SCALE
-		carry = 1
-	} else if sum_low < 0 {
-		sum_low += LOW_SCALE
-		carry = -1
-	}
-	low_buf: [LOW_DIGITS]u8 = ---
-	rem := u128(sum_low)
-	for i := LOW_DIGITS - 1; i >= 0; i -= 1 {
-		low_buf[i] = u8('0' + rem % 10)
-		rem /= 10
-	}
-	eh := hash_mix(h, u64(d.wide_neg) | 2)
-	total := LOW_DIGITS
-	switch carry {
-	case 0:
-		for c in transmute([]u8)high { eh = hash_byte(eh, c) }
-		total += len(high)
-	case 1:
-		r := len(high) - 1
-		for r >= 0 && high[r] == '9' { r -= 1 }
-		if r < 0 {
-			eh = hash_byte(eh, '1')
-			for _ in 0 ..< len(high) { eh = hash_byte(eh, '0') }
-			total += len(high) + 1
-		} else {
-			for c in transmute([]u8)high[:r] { eh = hash_byte(eh, c) }
-			eh = hash_byte(eh, high[r] + 1)
-			for _ in r + 1 ..< len(high) { eh = hash_byte(eh, '0') }
-			total += len(high)
-		}
-	case -1:
-		r := len(high) - 1
-		for r >= 0 && high[r] == '0' { r -= 1 }
-		if r == 0 && high[0] == '1' {
-			for _ in 1 ..< len(high) { eh = hash_byte(eh, '9') }
-			total += len(high) - 1
-		} else {
-			for c in transmute([]u8)high[:r] { eh = hash_byte(eh, c) }
-			eh = hash_byte(eh, high[r] - 1)
-			for _ in r + 1 ..< len(high) { eh = hash_byte(eh, '9') }
-			total += len(high)
-		}
-	}
-	for c in low_buf { eh = hash_byte(eh, c) }
-	return hash_mix(eh, u64(total))
 }
 
 @(private)
@@ -595,7 +509,7 @@ hash_scalar :: proc(v: Value, k: Value_Kind, buf: []u8, scratch: runtime.Allocat
 		text, owned, st := number_text_ex(v, buf, scratch)
 		if st == .Out_Of_Memory { return 0, .Out_Of_Memory }
 		if st == .Ok {
-			res := hash_decimal(decimal_of(text))
+			res := spell.hash_decimal(decimal_of(text))
 			if owned { delete(text, scratch) }
 			return res, nil
 		}

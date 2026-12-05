@@ -3,7 +3,6 @@ package yaml
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:math"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
@@ -295,7 +294,7 @@ props_read :: proc(l: ^Layout, node: tape.Node_Index) -> (pr: Properties, ok: bo
 			case 1:
 				if l.w.nodes[node].kind == .Number {
 					if nv, nok := tape.node_number(doc, node); nok {
-						if sec, nsec, eok := epoch_to_timestamp(nv); eok {
+						if sec, nsec, eok := spell.epoch_to_sec_nsec(nv); eok {
 							if n, fok2 := spell.put_rfc3339_utc_sec(l.epoch_ts[:], sec, nsec); fok2 {
 								pr.tag, pr.spelled, pr.epoch_ts_len = "!!timestamp", true, u8(n)
 								continue
@@ -420,33 +419,6 @@ anchor_name_valid :: proc "contextless" (s: string) -> bool #no_bounds_check {
 		}
 	}
 	return true
-}
-
-@(private = "file")
-epoch_to_timestamp :: proc "contextless" (n: spell.Number) -> (sec: i64, nsec: u32, ok: bool) {
-	#partial switch n.kind {
-	case .Int:
-		return i64(n.bits), 0, true
-	case .Uint:
-		if n.bits <= u64(max(i64)) { return i64(n.bits), 0, true }
-		return 0, 0, false
-	case .Float:
-		f := transmute(f64)n.bits
-		if math.is_nan(f) || math.is_inf(f) || f < -62_167_219_201.0 || f > 253_402_300_800.0 { return 0, 0, false }
-		whole := math.floor(f)
-		frac := f - whole
-		ns := i64(math.round(frac * 1e9))
-		s := i64(whole)
-		if ns >= 1_000_000_000 {
-			s += 1
-			ns -= 1_000_000_000
-		} else if ns < 0 {
-			s -= 1
-			ns += 1_000_000_000
-		}
-		return s, u32(ns), true
-	}
-	return 0, 0, false
 }
 
 @(private)
