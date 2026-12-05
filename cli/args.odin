@@ -21,7 +21,7 @@ BUILD_CONFIG_LINE :: BUILD_CONFIG + "\n"
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Completions, Config }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
 Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit }
@@ -62,6 +62,51 @@ With_Spec :: struct {
 	has_fmt: bool,
 	spec:    engine.Spec,
 	framing: engine.Framing,
+}
+
+@(private)
+Cli_Flag :: enum u8 {
+	Dups,
+	Indent,
+	Tab,
+	Compact,
+	Sort_Keys,
+	Ascii,
+	Color,
+	From,
+	To,
+	Report,
+	Baseline,
+	Baseline_Root,
+	Max_Errors,
+	Schema,
+	Schema_Ref,
+	Schema_Draft,
+	Format_Assert,
+	Skip_Bad,
+	No_Ignore,
+	Threads,
+	Max_Depth,
+	Max_Memory,
+	Max_Steps,
+	Max_Nodes,
+	Expansion_Limit,
+	Alias_Limit,
+	Yaml_Schema,
+	Merge_Keys,
+	Xml_Arrays,
+	Unread_Entities,
+	Infer,
+	Delimiter,
+	Comment,
+	No_Header,
+	Ragged,
+	Lazy_Quotes,
+	Out_Delimiter,
+	Out_Comment,
+	Out_No_Header,
+	Crlf,
+	Grow_Header,
 }
 
 Options :: struct {
@@ -117,9 +162,17 @@ Options :: struct {
 	diff_shape:        bool,
 	show_help:         bool,
 	show_version:      bool,
-	show_build_config: bool,
-	any_flag_seen:     bool,
-	indent:            i8,
+	show_build_config:    bool,
+	any_flag_seen:        bool,
+	non_config_flag_seen: bool,
+	no_config:            bool,
+	no_baseline:          bool,
+	config_affected:      bool,
+	cli_set:              bit_set[Cli_Flag; u64],
+	config_file:          string,
+	baseline_root:        string,
+	project_config:       ^Project_Config,
+	indent:               i8,
 	color_mode:        Color_Mode,
 	from_spec:         engine.Spec,
 	to_spec:           engine.Spec,
@@ -168,6 +221,7 @@ Options :: struct {
 	filter:            Maybe(string),
 	check_filter:      Maybe(string),
 	files:             [dynamic]string,
+	filter_files:      []Walk_Filter_Hit,
 	files_from:        string,
 	globs:             [dynamic]Glob,
 	unlisted:          ^map[string]os.Error,
@@ -315,18 +369,18 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if !o.walked {
 		return ""
 	}
-	if o.xml_arrays_set {
+	if .Xml_Arrays in o.cli_set {
 		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
 	}
 	to_is_yaml := false
 	if o.has_to && o.to_render == .None {
 		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
 	}
-	if o.yaml_schema_set && !to_is_yaml {
+	if .Yaml_Schema in o.cli_set && !to_is_yaml {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
-	if o.merge_keys || o.alias_limit_set {
-		if e := validate_input_family(o, "--merge-keys" if o.merge_keys else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+	if .Merge_Keys in o.cli_set || .Alias_Limit in o.cli_set {
+		if e := validate_input_family(o, "--merge-keys" if (.Merge_Keys in o.cli_set) else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
 	return ""
 }
@@ -354,9 +408,25 @@ validate_options :: proc(o: ^Options) -> string {
 			return fmt.aprintf("unknown shell %q (expected bash, zsh, or fish)", o.files[0], allocator = a)
 		}
 	}
+	if cmd == .Config {
+		if o.non_config_flag_seen {
+			return strings.clone("config only accepts --check, --json, --config, --no-config, and --help", a)
+		}
+		if o.check && o.diff_json {
+			return strings.clone("--check and --json are mutually exclusive for config", a)
+		}
+		if len(o.files) > 0 || o.filter != nil {
+			return strings.clone("config takes no positional arguments", a)
+		}
+	}
 	has_cf := o.check_filter != nil
 	Rule :: struct { bad: bool, msg: string }
 	rules := [?]Rule{
+		{o.config_file != "" && o.no_config, "--config and --no-config are mutually exclusive"},
+		{o.no_baseline && !is_check, "--no-baseline only applies to check"},
+		{o.no_baseline && o.baseline_file != "", "--baseline and --no-baseline are mutually exclusive"},
+		{o.no_baseline && o.update_baseline_file != "", "--update-baseline and --no-baseline are mutually exclusive"},
+		{o.baseline_root != "" && !(is_check || ((cmd == .Fmt || cmd == .Edit) && o.check)), "--baseline-root only applies to check, fmt --check, and edit --check"},
 		{has_cf && !is_check, "--filter only applies to check"},
 		{has_cf && o.schema_file == "", "check --filter requires --schema <file>"},
 		{has_cf && len(o.files) > 0, "check --filter checks a filter against a schema and takes no input files"},
@@ -403,7 +473,7 @@ validate_options :: proc(o: ^Options) -> string {
 		{(o.plan_out != "" || o.plan_file != "") && cmd != .Run, "--plan-out/--plan-file can only be used with query execution"},
 		{len(o.redact_paths) > 0 && !(cmd == .Check || (cmd == .Schema && sv == .Check)), "--redact only applies to check (--report problem|json|sarif|github|gitlab|junit or --quarantine)"},
 		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
-		{o.check && cmd != .Fmt && cmd != .Edit, "--check only applies to fmt and edit"},
+		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
 		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
 		{o.diff_preview && cmd != .Edit && cmd != .Fmt, "--diff only applies to fmt and edit"},
 		{o.diff_patch && cmd != .Diff, "--patch only applies to diff"},
@@ -539,6 +609,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Edit:   _, err = io.write_string(w, HELP_EDIT)
 	case .Diff:        _, err = io.write_string(w, HELP_DIFF)
 	case .Completions: _, err = io.write_string(w, HELP_COMPLETIONS)
+	case .Config:      _, err = io.write_string(w, HELP_CONFIG)
 	case .Schema:
 		switch schema_verb {
 		case .None:   _, err = io.write_string(w, HELP_SCHEMA)
@@ -557,11 +628,11 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 @(private)
 HELP_MAIN :: "stury - JSON, JSONC, JSON5, TOML, XML, CSV/TSV, CBOR, YAML, HTML and MessagePack processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...] | stury --sql [options] <sql> [file...] | stury --jsonpath [options] <jsonpath> [file...]
-        stury check|fmt|edit|diff|schema|completions [options] ...
+        stury check|fmt|edit|diff|schema|config|completions [options] ...
 Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --indent N -e -f -L dir
          --arg k v --argjson k v --rawfile k f --slurpfile k f --with k=[fmt:]f
          --args --jsonargs --jsonpath/--path --sql --seq --stream --stream-errors --follow --each --no-filename
-         -g/--glob pat --files-from f --no-ignore
+         -g/--glob pat --files-from f --no-ignore --config file --no-config
          --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
@@ -577,13 +648,13 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 HELP_CHECK :: `Usage: stury check [options] [file...]
        stury check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
 Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
-         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
+         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
-         --baseline file --update-baseline file
+         --baseline file --update-baseline file --no-baseline --baseline-root dir --explain
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -592,13 +663,13 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 
 @(private = "file")
 HELP_FMT :: `Usage: stury fmt [options] [file...]
-Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-ignore
+Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
          --indent N|--tab|-c|-S|-a|-C|-M --facts -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
-         --schema file --schema-ref dir --schema-draft d --format-assert --max-errors N
+         --baseline-root dir --explain --schema file --schema-ref dir --schema-draft d --format-assert --max-errors N
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 `
@@ -607,12 +678,12 @@ Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-
 HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
 Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -e -f -L dir
-         -g/--glob pat --files-from f --no-ignore
+         -g/--glob pat --files-from f --no-ignore --config file --no-config
          --arg k v --argjson k v --rawfile k f --slurpfile k f
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|-d|--diff [--report lines|json|sarif|github|gitlab|junit]
-         --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
+         --baseline-root dir --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
 `
 
 @(private = "file")
@@ -621,7 +692,7 @@ HELP_DIFF :: `Usage: stury diff [options] <old> <new>
 Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
          --schema --old-schema f --new-schema f --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit
          --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
-         --from/--in fmt --seq --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --from/--in fmt --seq --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
@@ -640,7 +711,7 @@ Use stury schema <subcommand> --help for subcommand options.
 @(private = "file")
 HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
 Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
-         -g/--glob pat --files-from f --no-ignore
+         -g/--glob pat --files-from f --no-ignore --config file --no-config
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
@@ -649,7 +720,7 @@ Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/nul
 
 @(private = "file")
 HELP_SCHEMA_SAMPLE :: `Usage: stury schema sample [options] <schema>
-Options: --seed N --count N --invalid --comments
+Options: --seed N --count N --invalid --comments --config file --no-config
          --from/--in fmt --to/--out fmt --indent N|--tab|-c|-S|-a
          --yaml-schema core|json|failsafe|1.1 --out-delimiter c --out-comment c --out-no-header --crlf
          --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
@@ -657,7 +728,7 @@ Options: --seed N --count N --invalid --comments
 
 @(private = "file")
 HELP_SCHEMA_ODIN :: `Usage: stury schema odin|gen [options] <schema>
-Options: --package name --from/--in fmt
+Options: --package name --from/--in fmt --config file --no-config
          --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
 `
 
@@ -665,13 +736,13 @@ Options: --package name --from/--in fmt
 HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
        stury schema check --filter <expr> [--jsonpath|--sql] --schema <file> [options]
 Options: --filter expr --jsonpath/--path --sql -f -n -s -R -L dir --arg k v --argjson k v
-         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
+         --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore --config file --no-config
          --xml-arrays auto|always|schema --unread-entities
          --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem|json|sarif|github|gitlab|junit --redact /ptr
-         --baseline file --update-baseline file
+         --baseline file --update-baseline file --no-baseline --baseline-root dir --explain
          --dups policy --skip-bad --quarantine file --threads N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -683,7 +754,7 @@ HELP_SCHEMA_DIFF :: `Usage: stury schema diff [options] <old> <new>
        stury schema diff [options] --old-schema f --new-schema f
 Options: --compat backward|forward|full --report lines|json|sarif|github|gitlab|junit --json --shape --ranges --schema
          --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
-         --from/--in fmt --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
+         --from/--in fmt --config file --no-config --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd).
 `
@@ -695,4 +766,10 @@ Examples:
   stury completions bash > ~/.local/share/bash-completion/completions/stury
   stury completions zsh  > "${fpath[1]}/_stury"
   stury completions fish > ~/.config/fish/completions/stury.fish
+`
+
+@(private = "file")
+HELP_CONFIG :: `Usage: stury config [--check|--json] [options]
+Print or validate the active project configuration (stury.toml / .stury.toml).
+Options: --check --json --config file --no-config -h/--help
 `

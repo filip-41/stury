@@ -8,6 +8,13 @@ import "stury:engine"
 import "stury:host"
 
 @(private)
+Stdin_Kind :: enum u8 {
+	Stream,
+	Tty,
+	Null,
+}
+
+@(private)
 Run_Ctx :: struct {
 	fast_exit:    bool,
 	stdout_wrote: bool,
@@ -56,7 +63,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions {
+	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions || opts.command == .Config {
 		return false, 0
 	}
 	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
@@ -101,9 +108,13 @@ run_with_options :: proc(
 	opts: ^Options,
 	stdin_override: Maybe([]u8),
 	stdout_w, stderr_w: io.Writer,
-	stdout_is_tty, stdin_is_tty: bool,
+	stdout_is_tty: bool,
+	stdin_kind: Stdin_Kind,
+	discover_config: bool,
 	alloc: runtime.Allocator,
 	rctx: ^Run_Ctx = nil,
+	config_cwd := "",
+	env_config: Maybe(string) = nil,
 ) -> int {
 	wrote_ptr := rctx_wrote_ptr(rctx)
 	if opts.show_help {
@@ -122,13 +133,46 @@ run_with_options :: proc(
 		_, werr := io.write_string(stdout_w, BUILD_CONFIG_LINE)
 		return check_stdout_write(werr == .None, stdout_w, stderr_w, wrote_ptr)
 	}
-	if opts.command == .Run && opts.filter == nil && !opts.from_file && stdin_is_tty && stdout_is_tty {
+	if opts.command == .Completions {
+		return run_completions(opts, stdout_w, stderr_w, alloc, rctx)
+	}
+
+	fast_exit := rctx_fast_exit(rctx)
+	cfg: Project_Config
+	defer if !fast_exit { project_config_destroy(&cfg) }
+	if !project_config_load(&cfg, opts, discover_config, stderr_w, alloc, config_cwd, env_config) {
+		return EXIT_USAGE
+	}
+	if cfg.loaded {
+		apply_config_to_options(opts, &cfg)
+	}
+	if opts.command == .Config {
+		cfg_eff := opts^
+		cfg_eff.project_config = &cfg if cfg.loaded else nil
+		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx)
+	}
+
+	if opts.command == .Run && opts.filter == nil && !opts.from_file && stdin_kind == .Tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Run, true)
 		return EXIT_USAGE
 	}
-	if opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" && stdin_is_tty && stdout_is_tty {
-		_ = write_help(stderr_w, .Check, false)
-		return EXIT_USAGE
+	auto_walk_dir := config_cwd if config_cwd != "" else "."
+	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
+	if is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" {
+		if cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
+			append(&opts.files, auto_walk_dir)
+		} else if !cfg.loaded && stdin_kind == .Tty && stdout_is_tty {
+			_ = write_help(stderr_w, opts.command, false, opts.schema_verb)
+			return EXIT_USAGE
+		}
+	}
+	if opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == "" {
+		if cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
+			append(&opts.files, auto_walk_dir)
+		} else if !cfg.loaded && stdin_kind == .Tty && stdout_is_tty {
+			_ = write_help(stderr_w, .Fmt, false)
+			return EXIT_USAGE
+		}
 	}
 	if opts.has_to {
 		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
@@ -148,15 +192,16 @@ run_with_options :: proc(
 		}
 	}
 
-	fast_exit := rctx_fast_exit(rctx)
 	wr: Walk_Result
 	defer if !fast_exit { walk_result_destroy(&wr) }
 	eff := opts^
+	eff.project_config = &cfg if cfg.loaded else nil
 	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
 		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
 			return EXIT_USAGE
 		}
 		eff.files = wr.files
+		eff.filter_files = wr.filter_files[:]
 		eff.walked = wr.walked
 		eff.walked_dir = wr.walked_dir
 		eff.unlisted = &wr.unlisted
@@ -192,6 +237,8 @@ run_with_options :: proc(
 		return run_schema(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Completions:
 		return run_completions(&eff, stdout_w, stderr_w, alloc, rctx)
+	case .Config:
+		return run_config(&eff, stdout_w, stderr_w, alloc, rctx)
 	case .Run:
 		code := run_query(&eff, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 		if eff.walked_dir && !eff.each && !eff.jsonpath && !eff.sql && (code == EXIT_RUNTIME || code == EXIT_USAGE) && stderr_w.procedure != nil {
@@ -209,6 +256,10 @@ run_cli :: proc(
 	stdout_is_tty := false,
 	stdin_is_tty := false,
 	alloc := context.allocator,
+	discover_config := false,
+	stdin_is_null := false,
+	config_cwd := "",
+	env_config: Maybe(string) = nil,
 ) -> int {
 	opts, perr := parse_args(args, alloc)
 	defer options_destroy(&opts)
@@ -217,7 +268,8 @@ run_cli :: proc(
 		delete(perr, alloc)
 		return EXIT_USAGE
 	}
-	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_is_tty, alloc)
+	stdin_kind := Stdin_Kind.Tty if stdin_is_tty else (Stdin_Kind.Null if stdin_is_null else Stdin_Kind.Stream)
+	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, nil, config_cwd, env_config)
 }
 
 // Write-only `io.Writer` over an `*os.File` that does not advertise `.Flush`,
@@ -270,13 +322,24 @@ run_process :: proc() -> int {
 		return EXIT_USAGE
 	}
 	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
-	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place) && !opts.show_build_config
-	need_stdin_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && ((opts.command == .Run && opts.filter == nil && !opts.from_file) || (opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == ""))
-	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && (need_stdin_tty || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
+	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config &&
+		((opts.command == .Run && opts.filter == nil && !opts.from_file) ||
+		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.command == .Fmt && (opts.check || opts.diff_preview) && len(opts.files) == 0 && opts.files_from == ""))
+	need_stdout_tty := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config &&
+		(need_stdin_kind || opts.has_to || (opts.color_mode == .Auto && !opts.raw))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false
-	stdin_tty := os.is_tty(os.stdin) if (need_stdin_tty && stdout_tty) else false
+	stdin_kind := Stdin_Kind.Stream
+	if need_stdin_kind {
+		if os.is_tty(os.stdin) {
+			stdin_kind = .Tty
+		} else if stdin_is_null_device(os.stdin) {
+			stdin_kind = .Null
+		}
+	}
 	rctx := Run_Ctx{fast_exit = true}
-	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_tty, alloc, &rctx)
+	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_kind, true, alloc, &rctx)
+	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || opts.command == .Config && opts.check) && !opts.show_build_config
 	if check_closed && !rctx.stdout_wrote && code != EXIT_USAGE {
 		if _, serr := os.fstat(os.stdout, alloc); serr != nil {
 			code = report_stdout_os_error(stderr_w, serr)

@@ -362,7 +362,11 @@ check_one_file :: proc(
 			if baseline_filter_take(bl_filter, fp) { return EXIT_OK, false }
 			fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text\n", disp)
 		} else {
-			fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text\n", disp)
+			if disp == "<stdin>" && o.project_config != nil && o.project_config.loaded {
+				fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text (hint: pass '.' to check project files when stdin is not a terminal)\n", disp)
+			} else {
+				fmt.wprintf(stderr_w, "stury: parse error (%s): No JSON text\n", disp)
+			}
 		}
 		return EXIT_RUNTIME, false
 	}
@@ -499,35 +503,39 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	}
 	fast_exit := rctx_fast_exit(rctx)
 	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
-	if o.quarantine != "" && o.schema_file != "" {
-		for p in paths {
-			sp, _ := detect_file_spec(o, p)
-			if e, ok := engine.entry_of_spec(sp); ok && e.tabular {
-				fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
-				return EXIT_USAGE
-			}
+	paths := o.files[:] if (len(o.files) > 0 || o.walked || len(o.filter_files) > 0) else fb[:]
+
+	sc_cache: Schema_Cache
+	schema_cache_init(&sc_cache, alloc)
+	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
+	if o.schema_file != "" {
+		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
+			return EXIT_USAGE
 		}
 	}
-	sc: ^schema.Compiled
-	if o.schema_file != "" {
-		ok: bool
-		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc, stdin_override)
-		if !ok { return EXIT_USAGE }
-	}
-	defer if !fast_exit { schema.destroy(sc) }
 
 	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
 	if !bl_ok { return EXIT_USAGE }
 	defer if bl_mode && !fast_exit { baseline_destroy(&bl) }
 	defer if bl_base_dir != "" && !fast_exit { delete(bl_base_dir, alloc) }
+
+	report_base_dir := bl_base_dir
+	report_base_owned := false
+	if !bl_mode {
+		rbd, rbd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+		if !rbd_ok { return EXIT_USAGE }
+		report_base_dir = rbd
+		report_base_owned = rbd != ""
+	}
+	defer if report_base_owned && !fast_exit { delete(report_base_dir, alloc) }
+
 	use_baseline := o.baseline_file != ""
 	update_baseline := o.update_baseline_file != ""
 	basic_bl := use_baseline && o.report == .Basic
 
 	bf: Baseline_Filter
 	if basic_bl {
-		if !baseline_filter_init(&bf, &bl, bl_base_dir, alloc) {
+		if !baseline_filter_init(&bf, &bl, report_base_dir, alloc) {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
@@ -552,18 +560,59 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	use_ci := is_ci_report(o.report)
 	collect_ci := use_ci || (use_baseline && !basic_bl) || update_baseline
 	ci_rep: CI_Report
-	if collect_ci { ci_report_init(&ci_rep, balloc, "stury check", bl_base_dir) }
+	if collect_ci { ci_report_init(&ci_rep, balloc, "stury check", report_base_dir) }
 	defer if collect_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if collect_ci else nil
+
+	if o.explain {
+		explain_print_config_header(stderr_w, o.project_config)
+	}
 
 	osink: Out_Stream
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
 	has_open_err, worst, unrecorded_worst := false, EXIT_OK, EXIT_OK
 	total_bad := i64(0)
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
-		code, oerr := check_one_file(o, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, &total_bad, alloc, len(paths) == 1, fast_exit && pidx == len(paths) - 1, ci_ptr, bf_ptr, &unrecorded_worst)
+		fp: File_Policy
+		file_o := o^
+		sc: ^schema.Compiled
+		if has_rules || o.explain {
+			fp = resolve_file_policy(o, p, alloc, track_rules = o.explain)
+			if o.explain {
+				explain_print_file_policy(stderr_w, p, &fp, for_fmt = false)
+			}
+			file_o = options_with_policy(o, &fp)
+			if e, eok := engine.entry_of_spec(fp.spec); eok {
+				if e.family == .Xml && file_o.xml_arrays == .Schema && file_o.schema_file == "" {
+					file_policy_destroy(&fp)
+					fmt.wprintf(stderr_w, "stury: %s: xml_arrays=schema requires a schema binding\n", p)
+					return EXIT_USAGE
+				}
+				if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular {
+					file_policy_destroy(&fp)
+					fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+					return EXIT_USAGE
+				}
+			}
+		} else if o.quarantine != "" && o.schema_file != "" {
+			sp, _ := detect_file_spec(o, p, alloc)
+			if e, ok := engine.entry_of_spec(sp); ok && e.tabular {
+				fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+				return EXIT_USAGE
+			}
+		}
+		defer file_policy_destroy(&fp)
+		if file_o.schema_file != "" {
+			sc_ok: bool
+			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+			if !sc_ok { return EXIT_USAGE }
+		}
+
+		is_last := fast_exit && pidx == len(paths) - 1 && len(o.filter_files) == 0
+		code, oerr := check_one_file(&file_o, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, &total_bad, alloc, len(paths) == 1 && len(o.filter_files) == 0, is_last, ci_ptr, bf_ptr, &unrecorded_worst)
 		if oerr { has_open_err = true; continue }
 		if ci_ptr != nil {
 			_ = ci_report_add_target(ci_ptr, p, "<stdin>")
@@ -572,6 +621,21 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		worst = max(worst, code)
 		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
 	}
+
+	if o.project_config != nil && o.project_config.loaded && len(o.filter_files) > 0 {
+		for hit in o.filter_files {
+			if ci_ptr != nil && ci_ptr.oom { break }
+			fcode, foerr := check_config_filter_file(o, o.project_config, hit, &sc_cache, &osink, stderr_w, alloc, ci_ptr, bf_ptr)
+			if foerr { has_open_err = true; continue }
+			if ci_ptr != nil {
+				_ = ci_report_add_target(ci_ptr, hit.path, "<filter>")
+				if ci_ptr.oom { break }
+			}
+			worst = max(worst, fcode)
+			if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+		}
+	}
+
 	if qw.write_failed || has_open_err { return EXIT_USAGE }
 	if basic_bl {
 		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
@@ -584,7 +648,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if !use_ci && o.skip_bad && total_bad > 0 && stderr_w.procedure != nil {
+	if !use_ci && total_bad > 0 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
 	}
 	return worst

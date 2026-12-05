@@ -17,14 +17,14 @@ choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
 	return -1, false
 }
 
-@(private = "file")
+@(private)
 parse_char_arg :: proc(s: string) -> (u8, bool) {
 	switch s {
 	case `\t`: return '\t', true
 	case `\r`: return '\r', true
 	case `\n`: return '\n', true
 	}
-	if len(s) == 1 && s[0] < 0x80 { return s[0], true }
+	if len(s) == 1 && s[0] < 0x80 && s[0] != 0 { return s[0], true }
 	return 0, false
 }
 
@@ -44,7 +44,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--alias-limit", "--threads",
 	     "--from", "--in", "--to", "--out", "--dups", "--quarantine", "--plan-out", "--plan-file", "-L", "--library-path",
-	     "-g", "--glob", "--files-from",
+	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema":
@@ -101,6 +101,7 @@ detect_subcommand :: proc(args: []string) -> (Command, int) {
 		case "schema":            return .Schema, i
 		case "diff":              return .Diff, i
 		case "completions":       return .Completions, i
+		case "config":            return .Config, i
 		}
 		return .Run, -1
 	}
@@ -197,20 +198,33 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		return ""
 	}
 	o.any_flag_seen = true
-	switch flag[2:] {
+	name := flag[2:]
+	if name != "check" && name != "json" && name != "config" && name != "no-config" {
+		o.non_config_flag_seen = true
+	}
+	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
+	case "config":
+		if val == "" { return strings.clone("--config takes a file path", a) }
+		o.config_file = val
+	case "no-config":           o.no_config = true
+	case "no-baseline":         o.no_baseline = true
+	case "baseline-root":
+		if val == "" { return strings.clone("--baseline-root takes a directory path", a) }
+		o.baseline_root = val
+		o.cli_set += {.Baseline_Root}
 	case "jsonpath", "path":    o.jsonpath = true
 	case "sql":                 o.sql = true
-	case "compact-output":      o.compact = true
-	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true
+	case "compact-output":      o.compact = true; o.cli_set += {.Compact}
+	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
 	case "raw-output":          o.raw = true
 	case "join-output":         o.raw, o.join = true, true
 	case "raw-output0":         o.raw, o.join, o.raw0 = true, true, true
-	case "ascii-output":        o.ascii = true
-	case "sort-keys":           o.sort_keys = true
-	case "color-output":        if o.color_mode != .Never { o.color_mode = .Always }
-	case "monochrome-output":   o.color_mode = .Never
+	case "ascii-output":        o.ascii = true; o.cli_set += {.Ascii}
+	case "sort-keys":           o.sort_keys = true; o.cli_set += {.Sort_Keys}
+	case "color-output":        if o.color_mode != .Never { o.color_mode = .Always }; o.cli_set += {.Color}
+	case "monochrome-output":   o.color_mode = .Never; o.cli_set += {.Color}
 	case "unbuffered":          o.unbuffered = true
 	case "binary":
 	case "null-input":          o.null_input = true
@@ -230,29 +244,29 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "follow":              o.follow = true
 	case "each":                o.each = true
 	case "no-filename":         o.no_filename = true
-	case "no-ignore":           o.no_ignore = true
+	case "no-ignore":           o.no_ignore = true; o.cli_set += {.No_Ignore}
 	case "glob":                append(&o.globs, glob_of(val))
 	case "files-from":
 		if val == "" { return strings.clone("--files-from takes a file path", a) }
 		o.files_from = val
-	case "skip-bad":            o.skip_bad = true
-	case "quarantine":          o.quarantine, o.skip_bad = val, true
+	case "skip-bad":            o.skip_bad = true; o.cli_set += {.Skip_Bad}
+	case "quarantine":          o.quarantine, o.skip_bad = val, true; o.cli_set += {.Skip_Bad}
 	case "library-path":        append(&o.lib_dirs, val)
 	case "args":                rest_mode^ = .Args
 	case "jsonargs":            rest_mode^ = .Json_Args
-	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true
-	case "infer":               o.infer, o.dsv_in.infer = true, true
-	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true
-	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true
-	case "unread-entities":     o.xml_tolerate += {.Unread_Entity}
-	case "merge-keys":          o.merge_keys = true
-	case "out-no-header":       o.dsv_out.no_header, o.dsv_out_set = true, true
-	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true
-	case "grow-header":         o.grow_header = true
-	case "schema":              o.schema_file, o.schema_flag_set = val, true
-	case "schema-ref":          o.schema_ref, o.schema_flag_set = val, true
+	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
+	case "infer":               o.infer, o.dsv_in.infer = true, true; o.cli_set += {.Infer}
+	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true; o.cli_set += {.Ragged}
+	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}
+	case "unread-entities":     o.xml_tolerate += {.Unread_Entity}; o.cli_set += {.Unread_Entities}
+	case "merge-keys":          o.merge_keys = true; o.cli_set += {.Merge_Keys}
+	case "out-no-header":       o.dsv_out.no_header, o.dsv_out_set = true, true; o.cli_set += {.Out_No_Header}
+	case "crlf":                o.dsv_out.crlf, o.dsv_out_set = true, true; o.cli_set += {.Crlf}
+	case "grow-header":         o.grow_header = true; o.cli_set += {.Grow_Header}
+	case "schema":              o.schema_file, o.schema_flag_set = val, true; o.cli_set += {.Schema}
+	case "schema-ref":          o.schema_ref, o.schema_flag_set = val, true; o.cli_set += {.Schema_Ref}
 	case "filter":              o.check_filter = val
-	case "format-assert":       o.format_assert = true
+	case "format-assert":       o.format_assert = true; o.cli_set += {.Format_Assert}
 	case "package":             o.schema_package, o.schema_package_set = val, true
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true
@@ -294,6 +308,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		idx, ok := choice_idx(val, XML_ARRAYS_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --xml-arrays %s (expected auto, always, or schema)", val, allocator = a) }
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
+		o.cli_set += {.Xml_Arrays}
 	case "yaml-schema":
 		if val == "yaml1.1" {
 			o.yaml_schema, o.yaml_schema_set = .Yaml_1_1, true
@@ -302,6 +317,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			if !ok { return fmt.aprintf("invalid --yaml-schema %s (expected core, json, failsafe, or 1.1)", val, allocator = a) }
 			o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		}
+		o.cli_set += {.Yaml_Schema}
 	case "redact":
 		if val == "" || val[0] != '/' {
 			return strings.clone("--redact takes an RFC 6901 JSON Pointer starting with /", a)
@@ -331,31 +347,36 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		n, ok := strconv.parse_int(val, 10)
 		if !ok || n < -1 || n > 7 { return strings.clone("--indent takes -1..7", a) }
 		o.compact, o.indent, o.indent_set, o.tab = false, i8(n), true, n < 0
+		o.cli_set += {.Indent}
 	case "from", "in", "to", "out":
 		is_to := flag == "--to" || flag == "--out"
 		if r, is_r := parse_output_render(val); is_r {
 			if !is_to { return fmt.aprintf("--from %s is not supported (%s is output-only)", val, val, allocator = a) }
 			o.has_to, o.to_spec, o.to_framing, o.to_render = true, nil, .Single, r
 			o.to_name = "table" if r == .Table else "markdown"
+			o.cli_set += {.To}
 			return ""
 		}
 		sp, fr, ok := parse_format(val)
 		if !ok { return fmt.aprintf("unknown format %q", val, allocator = a) }
 		if is_to {
 			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render = true, sp, fr, val, .None
+			o.cli_set += {.To}
 		} else {
 			o.has_from, o.from_spec, o.from_framing = true, sp, fr
+			o.cli_set += {.From}
 		}
 	case "dups":
 		idx, ok := choice_idx(val, DUPS_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --dups %s", val, allocator = a) }
 		o.dups = tape.Duplicates(idx)
+		o.cli_set += {.Dups}
 	case "threads", "max-errors", "count":
 		n, ok := strconv.parse_int(val, 10)
 		if !ok || n < 1 { return fmt.aprintf("%s takes a positive integer", flag, allocator = a) }
 		switch flag {
-		case "--threads":    o.threads = n
-		case "--max-errors": o.max_errors = n
+		case "--threads":    o.threads = n; o.cli_set += {.Threads}
+		case "--max-errors": o.max_errors = n; o.cli_set += {.Max_Errors}
 		case "--count":      o.count = n
 		}
 	case "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit", "alias-limit":
@@ -364,26 +385,27 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return fmt.aprintf("%s takes a positive integer", flag, allocator = a)
 		}
 		switch flag {
-		case "--max-depth":       o.budget.depth = u32(n)
-		case "--max-memory":      o.budget.memory = n
-		case "--max-steps":       o.budget.steps = n
-		case "--max-nodes":       o.budget.nodes = u32(n)
-		case "--expansion-limit": o.budget.expansion = n
-		case "--alias-limit":     o.budget.expansion, o.alias_limit_set = n, true
+		case "--max-depth":       o.budget.depth = u32(n); o.cli_set += {.Max_Depth}
+		case "--max-memory":      o.budget.memory = n; o.cli_set += {.Max_Memory}
+		case "--max-steps":       o.budget.steps = n; o.cli_set += {.Max_Steps}
+		case "--max-nodes":       o.budget.nodes = u32(n); o.cli_set += {.Max_Nodes}
+		case "--expansion-limit": o.budget.expansion = n; o.cli_set += {.Expansion_Limit}
+		case "--alias-limit":     o.budget.expansion, o.alias_limit_set = n, true; o.cli_set += {.Alias_Limit}
 		}
 	case "delimiter", "comment", "out-delimiter", "out-comment":
 		b, ok := parse_char_arg(val)
 		if !ok { return fmt.aprintf("%s takes a single ASCII byte", flag, allocator = a) }
 		switch flag {
-		case "--delimiter":     o.dsv_in.delimiter, o.dsv_in_set = b, true
-		case "--comment":       o.dsv_in.comment, o.dsv_in_set = b, true
-		case "--out-delimiter": o.dsv_out.delimiter, o.dsv_out_set = b, true
-		case "--out-comment":   o.dsv_out.comment, o.dsv_out_set = b, true
+		case "--delimiter":     o.dsv_in.delimiter, o.dsv_in_set = b, true; o.cli_set += {.Delimiter}
+		case "--comment":       o.dsv_in.comment, o.dsv_in_set = b, true; o.cli_set += {.Comment}
+		case "--out-delimiter": o.dsv_out.delimiter, o.dsv_out_set = b, true; o.cli_set += {.Out_Delimiter}
+		case "--out-comment":   o.dsv_out.comment, o.dsv_out_set = b, true; o.cli_set += {.Out_Comment}
 		}
 	case "schema-draft":
 		idx, ok := choice_idx(val, SCHEMA_DRAFT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --schema-draft %s", val, allocator = a) }
 		o.schema_draft, o.schema_flag_set = schema.Draft(idx), true
+		o.cli_set += {.Schema_Draft}
 	case "seed":
 		n, ok := strconv.parse_u64_of_base(val, 10)
 		if !ok { return strings.clone("--seed takes a non-negative integer", a) }
@@ -392,9 +414,11 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		idx, ok := choice_idx(val, REPORT_CHOICES[:])
 		if !ok { return fmt.aprintf("invalid --report %s", val, allocator = a) }
 		o.report, o.report_set = Report_Kind(idx), true
+		o.cli_set += {.Report}
 	case "baseline":
 		if val == "" { return strings.clone("--baseline takes a file path", a) }
 		o.baseline_file = val
+		o.cli_set += {.Baseline}
 	case "update-baseline":
 		if val == "" { return strings.clone("--update-baseline takes a file path", a) }
 		o.update_baseline_file = val
@@ -499,22 +523,22 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 	a := args[idx^]
 	for k := 1; k < len(a); k += 1 {
-		if a[k] != 'h' { o.any_flag_seen = true }
+		if a[k] != 'h' { o.any_flag_seen = true; o.non_config_flag_seen = true }
 		switch a[k] {
 		case 'h': o.show_help = true
 		case 'V': o.show_version = true
 		case 'r': o.raw = true
 		case 'j': o.raw, o.join = true, true
-		case 'c': o.compact = true
-		case 'S': o.sort_keys = true
-		case 'a': o.ascii = true
+		case 'c': o.compact = true; o.cli_set += {.Compact}
+		case 'S': o.sort_keys = true; o.cli_set += {.Sort_Keys}
+		case 'a': o.ascii = true; o.cli_set += {.Ascii}
 		case 'n': o.null_input = true
 		case 's': o.slurp = true
 		case 'R': o.raw_input = true
 		case 'e': o.exit_status = true
 		case 'f': o.from_file = true
-		case 'C': if o.color_mode != .Never { o.color_mode = .Always }
-		case 'M': o.color_mode = .Never
+		case 'C': if o.color_mode != .Never { o.color_mode = .Always }; o.cli_set += {.Color}
+		case 'M': o.color_mode = .Never; o.cli_set += {.Color}
 		case 'b':
 		case 'i': o.in_place = true
 		case 'd': o.diff_preview = true

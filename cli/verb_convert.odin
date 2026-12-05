@@ -270,6 +270,7 @@ fmt_one_file :: proc(
 	changed: ^bool = nil,
 	ci_rep: ^CI_Report = nil,
 	diff_alloc: runtime.Allocator = {},
+	validate_schema := true,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
@@ -299,7 +300,7 @@ fmt_one_file :: proc(
 
 	if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
-		if sc != nil {
+		if sc != nil && validate_schema {
 			vit, vok := rec_loop_open(src, sp, eff_fr, ro, false, disp, rec_err_w, alloc)
 			if !vok {
 				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp) }
@@ -453,7 +454,7 @@ fmt_one_file :: proc(
 		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep)
 	}
 
-	if sc != nil {
+	if sc != nil && validate_schema {
 		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep); chk != EXIT_OK {
 			return chk, false, false
 		}
@@ -492,13 +493,14 @@ fmt_one_file :: proc(
 run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if !preflight_in_place(o, true, stderr_w, alloc) { return EXIT_USAGE }
 	fast_exit := rctx_fast_exit(rctx)
-	sc: ^schema.Compiled
+	sc_cache: Schema_Cache
+	schema_cache_init(&sc_cache, alloc)
+	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
 	if o.schema_file != "" {
-		ok: bool
-		sc, _, ok = compile_schema_file(o, o.schema_file, stderr_w, alloc)
-		if !ok { return EXIT_USAGE }
+		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
+			return EXIT_USAGE
+		}
 	}
-	defer if !fast_exit { schema.destroy(sc) }
 
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
@@ -511,11 +513,19 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
 	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
 
+	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+	if !bd_ok { return EXIT_USAGE }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
+
 	use_ci := o.check && is_ci_report(o.report)
 	ci_rep: CI_Report
-	if use_ci { ci_report_init(&ci_rep, balloc, "stury fmt --check") }
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury fmt --check", report_base_dir) }
 	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if use_ci else nil
+
+	if o.explain {
+		explain_print_config_header(stderr_w, o.project_config)
+	}
 
 	osink: Out_Stream
 	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
@@ -532,11 +542,36 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	has_open_err, worst := false, EXIT_OK
 	docs_written, changed_count := 0, 0
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
+		fp: File_Policy
+		file_o := o^
+		if has_rules || o.explain {
+			fp = resolve_file_policy(o, p, alloc, track_rules = o.explain)
+			if o.explain {
+				explain_print_file_policy(stderr_w, p, &fp, for_fmt = true)
+			}
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
+		sc: ^schema.Compiled
+		cli_schema := .Schema in o.cli_set
+		need_xml_schema := false
+		if !cli_schema && file_o.schema_file != "" && file_o.xml_arrays == .Schema {
+			fsp, _ := detect_file_spec(&file_o, p, alloc)
+			if fe, fok := engine.entry_of_spec(fsp); fok && fe.family == .Xml {
+				need_xml_schema = true
+			}
+		}
+		if file_o.schema_file != "" && (cli_schema || need_xml_schema) {
+			sc_ok: bool
+			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
+			if !sc_ok { return EXIT_USAGE }
+		}
 		file_changed := false
-		code, oerr, io_fatal := fmt_one_file(o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, balloc)
+		code, oerr, io_fatal := fmt_one_file(&file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, balloc, validate_schema = cli_schema)
 		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
@@ -1597,17 +1632,20 @@ run_edit_patch :: proc(
 	worst := EXIT_OK
 	changed_count := 0
 	multi_files := len(paths) > 1
-	eopts := engine.Edit_Options{reflow = o.reflow, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
 	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
 
-	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+	if !bd_ok { return EXIT_USAGE }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
+
 	use_ci := o.check && is_ci_report(o.report)
 	ci_rep: CI_Report
-	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check") }
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check", report_base_dir) }
 	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if use_ci else nil
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
@@ -1615,10 +1653,19 @@ run_edit_patch :: proc(
 			has_open_err = true
 			continue
 		}
+		fp: File_Policy
+		file_o := o^
+		if has_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
+		file_eopts := engine.Edit_Options{reflow = file_o.reflow, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
-		sp, fr := detect_file_spec(o, p)
+		sp, fr := detect_file_spec(&file_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
-		ro := read_opts_of(o, sp, runner)
+		ro := read_opts_of(&file_o, sp, runner)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
 		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
@@ -1688,7 +1735,7 @@ run_edit_patch :: proc(
 			pt := query.type_of(patched)
 			any_out, last_falsy = true, (pt == .Null || pt == .False)
 
-			cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, eopts, alloc, yopts)
+			cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, file_eopts, alloc, file_yopts)
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
 				msg := edit_error_text(cerr, alloc)
@@ -1732,7 +1779,7 @@ run_edit_patch :: proc(
 			pt := query.type_of(patched)
 			any_out, last_falsy = true, (pt == .Null || pt == .False)
 
-			ser, sok := serialize_patched_value(o, &h, patched, o.to_spec, disp, stderr_w, alloc, ci_ptr)
+			ser, sok := serialize_patched_value(&file_o, &h, patched, file_o.to_spec, disp, stderr_w, alloc, ci_ptr)
 			if !sok {
 				worst = max(worst, EXIT_RUNTIME)
 				continue
@@ -1740,12 +1787,12 @@ run_edit_patch :: proc(
 			edited = ser
 		}
 
-		if o.diff_preview && o.to_render == .None {
-			out_sp := sp if same_fmt else o.to_spec
-			out_fr := fr if same_fmt else o.to_framing
-			da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc)
+		if file_o.diff_preview && file_o.to_render == .None {
+			out_sp := sp if same_fmt else file_o.to_spec
+			out_fr := fr if same_fmt else file_o.to_framing
+			da, ok_da := build_diff_document(&file_o, src, disp, sp, fr, ro, stderr_w, alloc)
 			defer if ok_da { diff_doc_destroy(&da) }
-			db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, read_opts_of(o, out_sp, runner), stderr_w, alloc)
+			db, ok_db := build_diff_document(&file_o, edited, disp, out_sp, out_fr, read_opts_of(&file_o, out_sp, runner), stderr_w, alloc)
 			defer if ok_db { diff_doc_destroy(&db) }
 			if ok_da && ok_db {
 				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
@@ -1823,9 +1870,13 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
 	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
 
+	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+	if !bd_ok { return EXIT_USAGE }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
+
 	use_ci := o.check && is_ci_report(o.report)
 	ci_rep: CI_Report
-	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check") }
+	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check", report_base_dir) }
 	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
 	ci_ptr := &ci_rep if use_ci else nil
 
@@ -1834,11 +1885,19 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
 	changed_count := 0
+	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	for p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
+		fp: File_Policy
+		file_o := o^
+		if has_rules {
+			fp = resolve_file_policy(o, p, alloc)
+			file_o = options_with_policy(o, &fp)
+		}
+		defer file_policy_destroy(&fp)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr)
+		code, oerr, hlt, io_fatal := edit_one_file(&file_o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }
