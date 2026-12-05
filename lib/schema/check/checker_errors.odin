@@ -182,7 +182,7 @@ emit_check_error_steps :: proc(
 		}
 		if cfo_h != nil && int(cfo_h.choice_sink_fo) < cfo_h.nf {
 			cfo := factored_at(cfo_h, int(cfo_h.choice_sink_fo))
-			no_mem := replace_top && ((cfo_h == h && h.sp == cfo.parent_sp + 2) || (cfo_h != h && h.parent == cfo_h && h.sp == 1 && h.parent_owner != nil))
+			no_mem := replace_top && ((cfo_h == h && h.sp == int(cfo.parent_sp) + 2) || (cfo_h != h && h.parent == cfo_h && h.sp == 1 && h.parent_owner != nil))
 			pad := len(cfo.choice_sink.entries) - 1
 			if pad > len(cfo.choice_no_member) && resize(&cfo.choice_no_member, pad) != nil {
 				h.fatal = .No_Memory

@@ -185,15 +185,16 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		vals: []tape.Node_Index,
 	}
 	Doc_Frame :: struct {
-		doc:           ^tape.Document,
-		owns_doc:      bool,
-		node:          tape.Node_Index,
-		is_object:     bool,
-		iter:          tape.Children,
-		open_factored: bool,
-		factored_rec:  ^Record,
-		grouped:       []Group_Bucket,
-		grouped_pos:   int,
+		doc:                ^tape.Document,
+		owns_doc:           bool,
+		node:               tape.Node_Index,
+		is_object:          bool,
+		iter:               tape.Children,
+		open_factored:      bool,
+		factored_is_choice: bool,
+		factored_rec:       ^Record,
+		grouped:            []Group_Bucket,
+		grouped_pos:        int,
 	}
 
 	free_grouped :: proc(h: ^Checker, buckets: []Group_Bucket) {
@@ -394,8 +395,11 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 			return true, false
 		}
 		opened_fac := h.nf > pre_nf && h.sp > pre_sp && .Is_Factored in h.frames[h.sp - 1].flags
-		fac_rec := h.frames[h.sp - 1].owner if opened_fac else nil
+		fac_rec: ^Record
+		fac_is_choice := false
 		if opened_fac {
+			opened_fr := &h.frames[h.sp - 1]
+			fac_rec, fac_is_choice = opened_fr.owner, .Is_Choice in opened_fr.flags
 			opened_fo := factored_at(h, h.nf - 1)
 			opened_fo.doc, opened_fo.doc_node = cur_doc, node
 		}
@@ -420,7 +424,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 			if is_heap^ { delete(sl^, h.scratch) }
 			sl^, is_heap^ = grown, true
 		}
-		sl^[sn^] = {doc = cur_doc, owns_doc = owns_doc, node = node, is_object = is_object, iter = it, open_factored = opened_fac, factored_rec = fac_rec, grouped = grouped}
+		sl^[sn^] = {doc = cur_doc, owns_doc = owns_doc, node = node, is_object = is_object, iter = it, open_factored = opened_fac, factored_is_choice = fac_is_choice, factored_rec = fac_rec, grouped = grouped}
 		sn^ += 1
 		return false, owns_doc
 	}
@@ -498,7 +502,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					if .Held in cr.flags && !(factor_for_token(&h.plan.uses[cr.meta], n.kind) != nil && !h.no_factor && !h.judge_dups) {
 						when XML { xml_clear_pending_attrs(h) }
 						guard := Choice_Sink_Guard{h.sink, h.quiet, h.buffering_choice, h.choice_sink_fo}
-						if fo.collect_errors {
+						if fo.collect_errors || need_closing_choice_sink(h, fo) {
 							choice_sink_enter_open(h, fo, fo_idx)
 						} else {
 							h.quiet = true
@@ -520,7 +524,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						return settle_choice(h, fo, !passed), false
 					}
 					count_keys := fm_has_count_leaves(h.plan, fo.active_member, n.kind == .Object)
-					if fo.collect_errors { choice_sink_enter_open(h, fo, fo_idx) }
+					if fo.collect_errors || need_closing_choice_sink(h, fo) { choice_sink_enter_open(h, fo, fo_idx) }
 					pre_nf, pre_sp := h.nf, h.sp
 					act: hook.Action
 					when XML {
@@ -699,7 +703,8 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 			h.reread_runs, h.need_reread = false, false
 			saved_nf := h.no_factor
 			h.no_factor = true
-			ok := eval_held_node(h, closed.doc, closed.node, closed.factored_rec, closed.doc.nodes[closed.node].lo)
+			err_rec, _ := resolve_err_owner(h, closed.factored_rec, saved_parent_b, closed.factored_is_choice)
+			ok := eval_held_node(h, closed.doc, closed.node, err_rec, closed.doc.nodes[closed.node].lo)
 			h.no_factor = saved_nf
 			if closed.owns_doc { free_synthetic_doc(h, closed.doc) }
 			if h.fatal != .None { return false }

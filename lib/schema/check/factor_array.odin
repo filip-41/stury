@@ -74,18 +74,18 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	n := &d.nodes[node]
 	if .Array not_in n.kinds { return nil }
 	if n.array >= 0 && len(d.arrays[n.array].keys) > 0 { return nil }
-	uneval_false := false
-	if ui, has := n.unevaluated_items.?; has {
-		ui_end := resolve_end_ro(b, d, arena, ui)
-		if ui_end == rules.NONE || d.nodes[ui_end].kinds != {} { return nil }
-		uneval_false = true
-	}
-
 	fb := new_factor_build(b, d, arena)
 	defer b.factor_lists = fb
 
 	root_op := gather_container(&fb, node, 0, nil, true)
 	if !fb.ok || root_op < 0 || len(fb.parts) == 0 { return nil }
+
+	uneval_false := false
+	if ui, has := n.unevaluated_items.?; has {
+		ok_u: bool
+		root_op, uneval_false, ok_u = compile_uneval_closing(&fb, ui, root_op, nil, true, true)
+		if !ok_u { return nil }
+	}
 
 	r_outer := d.nodes[node].rules
 	has_spine := r_outer.min_items > 0 || r_outer.max_items != nil
@@ -128,7 +128,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		if pt.min_members > 0 || pt.max_members < max(u64) {
 			merge_factor_count(b, &counts_list, pt.min_members, pt.max_members, bit)
 		}
-		if pt.arr >= 0 && !pt.no_eval && d.arrays[pt.arr].items != rules.NONE { fa.eval_all_items |= bit }
+		if !pt.no_eval && (pt.eval_all || (pt.arr >= 0 && d.arrays[pt.arr].items != rules.NONE)) { fa.eval_all_items |= bit }
 	}
 	fa.counts = clone_slice(b, counts_list[:], arena)
 
@@ -184,6 +184,7 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 			}
 			continue
 		}
+		if pt.eval_all && !pt.no_eval { fm.evals |= bit }
 		if pt.arr < 0 { continue }
 		a := &d.arrays[pt.arr]
 		if elem_idx >= 0 && elem_idx < len(a.prefix) {
@@ -410,7 +411,7 @@ set_u64_slot :: proc(h: ^Checker, arr: ^[dynamic]u64, idx: u64, val: u64) -> boo
 @(private = "file")
 record_arr_elem_pos_and_refuse :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member, elem_idx: u64, val_at: u64) {
 	f := fo.factor
-	if (f.uneval_false || len(f.closings) > 0) && !set_u64_slot(h, &fo.arr_state.elem_at, elem_idx, val_at) { return }
+	if (f.uneval_false || f.has_false_closings) && !set_u64_slot(h, &fo.arr_state.elem_at, elem_idx, val_at) { return }
 	if fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 {
 		factored_buf_err(h, fo, Factored_Err{
 			kind = .Direct,
@@ -529,7 +530,7 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 	if !fo.collect_errors && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && factored_can_record_first(h, fo) {
 		record_first_factored_err(h, fo, .Not_Allowed, cur_doc.nodes[node].lo, "false", "", "", elem_idx, true, fm.refuse_sites)
 	}
-	if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm) || h.fatal != .None { return false, false }
+	if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm, check_container_leaves = true) || h.fatal != .None { return false, false }
 	fo = factored_at(h, fo_idx)
 
 	if len(fa.contains) > 0 {
@@ -563,7 +564,7 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_State, count: u64, active: u64) -> bool #no_bounds_check {
 	if count == 0 { return true }
 	eval_all := (active & fa.eval_all_items) != 0
-	if eval_all && len(fa.prefix) == 0 { return true }
+	if eval_all { return true }
 	active_contains := u64(0)
 	for c, ci in fa.contains {
 		if c.evals && ((u64(1) << c.part) & active) != 0 { active_contains |= u64(1) << uint(ci) }

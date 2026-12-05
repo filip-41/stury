@@ -440,7 +440,7 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	}
 	if .Is_Factored in f.flags {
 		fo := factored_at(h, h.nf - 1)
-		save_key := fo.collect_errors || (!h.first_recorded && h.sink == nil && !fo.saved_quiet && fo.factor.direct_errors)
+		save_key := fo.collect_errors || (!h.first_recorded && h.sink == nil && !fo.saved_quiet && fo.factor.need_key_name)
 		f.flags -= {.Has_Key}
 		if save_key {
 			f.key_name = key_str
@@ -751,7 +751,7 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 		return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
 	}
 	count_keys := fm_has_count_leaves(h.plan, fo.active_member, t.kind == .Object)
-	if fo.collect_errors { choice_sink_enter_open(h, fo, h.nf - 1) }
+	if fo.collect_errors || need_closing_choice_sink(h, fo) { choice_sink_enter_open(h, fo, h.nf - 1) }
 	return open_container_impl(XML, h, s, t, choice_rec, is_choice = true, count_keys = count_keys)
 }
 
@@ -888,7 +888,7 @@ open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker
 	if (want not_in r.leaf_kinds || .Pure_Scalar not_in r.fast_flags) && r.rule_set > 0 {
 		l := &h.plan.leaves[r.rule_set - 1]
 		if want not_in l.kinds || l.has_enum {
-			if out, act, handled := open_container_type_err(h, s, t, r, l, is_obj, is_choice); handled {
+			if out, act, handled := open_container_type_err(h, s, t, r, l, is_obj, is_choice, count_keys); handled {
 				when XML {
 					if act == .Skip || act == .Stop { xml_pop_ns_ctx(h) }
 				}
@@ -962,14 +962,17 @@ open_choice_held_cold_impl :: #force_inline proc "contextless" ($XML: bool, h: ^
 	context = h.ctx^
 	if out, act, opened := try_open_factored(XML, h, s, t, r, true); opened { return out, act }
 	outer_fo := factored_at(h, h.nf - 1)
-	if outer_fo.collect_errors { choice_sink_restore_fo(h, outer_fo) }
+	if outer_fo.collect_errors || outer_fo.choice_sink_entered {
+		choice_sink_restore_fo(h, outer_fo)
+		outer_fo.choice_sink_entered = false
+	}
 	if !capture_start(h, r, t.lo, s.b, for_factor = true, fm = outer_fo.active_member) { return s, .Stop }
 	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
 	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
 }
 
 @(private = "file", cold)
-open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, l: ^rules.Leaf, is_obj, is_choice: bool) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
+open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, l: ^rules.Leaf, is_obj, is_choice, count_keys: bool) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
 	context = h.ctx^
 	if !is_choice || (h.sink != nil && !h.quiet) {
 		err_owner, alt_site := resolve_err_owner(h, r, s.b, is_choice)
@@ -977,7 +980,21 @@ open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: 
 		if !is_choice { h.failed = true }
 	}
 	if is_choice {
-		if settle_choice(h, factored_at(h, h.nf - 1), true) { return s, .Stop, true }
+		fo := factored_at(h, h.nf - 1)
+		saved_fm := fo.active_member if count_keys else nil
+		if settle_choice(h, fo, true) { return s, .Stop, true }
+		if saved_fm != nil {
+			fo = factored_at(h, h.nf - 1)
+			fo.active_member, fo.active_choice, fo.active_closing = saved_fm, -1, -1
+			out: hook.Regs
+			act: hook.Action
+			if h.xml_active {
+				out, act = open_container_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
+			} else {
+				out, act = open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
+			}
+			return out, act, true
+		}
 		if h.dups != .Refuse {
 			h.skip_end = true
 			return s, .Skip, true
@@ -1068,11 +1085,15 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	if .Is_Factored in f.flags {
 		if .Is_Choice in f.flags { h.choice_depth -= 1 }
 		closing_fo := factored_at(h, h.nf - 1)
-		closing_factor, closing_failed, inner_cnt := closing_fo.factor, closing_fo.failed, closing_fo.seen_count
+		closing_factor, inner_cnt := closing_fo.factor, closing_fo.seen_count
 		fo_doc, fo_doc_node := closing_fo.doc, closing_fo.doc_node
-		passed, owner, open_at, arr_uniq_fail, emitted := factored_close(h)
+		owner, open_at, closing_failed, cflags := factored_close(h)
 		if h.fatal != .None { return s, .Stop }
-		if !passed && !emitted && !h.quiet && (h.sink != nil || (!h.first_recorded && closing_factor.direct_errors)) {
+		passed := .Passed in cflags
+		emitted := .Emitted in cflags
+		arr_uniq_fail := .Arr_Unique_Failed in cflags
+		uneval_only_fail := .Uneval_Only_Fail in cflags
+		if !passed && !emitted && !h.quiet && (h.sink != nil || (!h.first_recorded && (closing_factor.direct_errors || uneval_only_fail || (closing_factor.has_replay_op && circuit_fail_needs_replay(closing_factor, closing_failed))))) {
 			inst_owner, _ := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
 			orig_owner := inst_owner if inst_owner != owner else nil
 			if fo_doc != nil {
@@ -1081,7 +1102,14 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 				emitted = replay_factored(h, owner, inst_owner, orig_owner, nil, 0, open_at, t.lo + 1)
 			}
 			if h.fatal != .None { return s, .Stop }
-			if !emitted && h.sink != nil {
+			if h.need_reread {
+				if .Is_Choice in f.flags && h.nf > 0 {
+					outer_fo := factored_at(h, h.nf - 1)
+					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
+				}
+				return s, .Stop
+			}
+			if !emitted && (h.sink != nil || h.parent == nil) {
 				if .Is_Choice in f.flags && h.nf > 0 {
 					outer_fo := factored_at(h, h.nf - 1)
 					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
@@ -1193,10 +1221,10 @@ on_end_settle_cold :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Fram
 @(private)
 record_choice_span :: proc(h: ^Checker, outer_fo: ^Factored_Open) {
 	if !outer_fo.collect_errors || outer_fo.active_member == nil || outer_fo.active_choice < 0 { return }
-	if end := len(outer_fo.choice_sink.entries); end > outer_fo.choice_mark {
+	if end := len(outer_fo.choice_sink.entries); end > int(outer_fo.choice_mark) {
 		factored_buf_err(h, outer_fo, Factored_Err{
 			kind = .Choice_Span, no_emit_mask = outer_fo.factor.no_emit_mask,
-			choice_from = outer_fo.choice_mark, choice_to = end, base_kw_len = outer_fo.choice_base_kw,
+			choice_from = int(outer_fo.choice_mark), choice_to = end, base_kw_len = int(outer_fo.choice_base_kw),
 			sites = outer_fo.active_member.choices[outer_fo.active_choice].sites,
 		})
 	}
@@ -1214,14 +1242,33 @@ finish_choice_close :: proc(h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed:
 	h.failed = .Saved_Failed in f.flags
 	outer_fo := factored_at(h, h.nf - 1)
 	finish_choice_leaf_counts(h, outer_fo, .Is_Object in f.flags, f.count, f.open_at)
+	if h.fatal != .None { return s, .Stop }
 	if settle_choice(h, outer_fo, failed_here) { return s, .Stop }
 	return {s.a, f.parent_b, s.c}, .Next
 }
 
 // Ends the choice `fo` has open: marks its parts failed when `failed`, records its error span, and reports whether the
 // factored circuit is now doomed.
+@(private = "file", cold)
+settle_closing_choice :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> bool {
+	ci := int(fo.active_closing)
+	if failed {
+		fm_evals := fo.active_member.evals if fo.active_member != nil else u64(0)
+		cur_key, cur_owned, elem_idx := value_place(h, fo)
+		end := len(fo.choice_sink.entries) if fo.choice_sink.arena_ready else 0
+		record_uneval_choice_fail(h, fo, ci, fm_evals, elem_idx, cur_key, cur_owned, int(fo.choice_mark), end, int(fo.choice_base_kw))
+	}
+	if fo.collect_errors || fo.choice_sink_entered {
+		choice_sink_restore_fo(h, fo)
+		fo.choice_sink_entered = false
+	}
+	fo.active_member, fo.active_choice, fo.active_closing = nil, -1, -1
+	return h.fatal != .None
+}
+
 @(private)
 settle_choice :: proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> (doomed: bool) {
+	if fo.active_closing >= 0 { return settle_closing_choice(h, fo, failed) }
 	if failed && fo.active_member != nil && fo.active_choice >= 0 {
 		fo.failed |= fo.active_member.choices[fo.active_choice].parts
 	}
@@ -1230,6 +1277,7 @@ settle_choice :: proc(h: ^Checker, fo: ^Factored_Open, failed: bool) -> (doomed:
 		choice_sink_restore_fo(h, fo)
 	}
 	fo.active_member, fo.active_choice = nil, -1
+	if h.fatal != .None { return true }
 	if can_doom_factored(h, fo.factor, fo.failed) {
 		fail_doomed_factored(h, fo)
 		return true

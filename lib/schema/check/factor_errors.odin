@@ -10,11 +10,11 @@ import "stury:lib/schema/rules"
 @(private = "file")
 factored_outer_paths :: proc(h: ^Checker, fo: ^Factored_Open, outer_inst, outer_kw: ^[dynamic]tape.Step) {
 	saved_sp := h.sp
-	h.sp = fo.parent_sp
+	h.sp = int(fo.parent_sp)
 	defer h.sp = saved_sp
 	inst_owner := fo.owner
 	alt_site: []tape.Step
-	if fo.parent_sp >= 0 && fo.parent_sp < len(h.frames) {
+	if fo.parent_sp >= 0 && int(fo.parent_sp) < len(h.frames) {
 		fr := &h.frames[fo.parent_sp]
 		inst_owner, alt_site = resolve_err_owner(h, fo.owner, fr.parent_b, .Is_Choice in fr.flags)
 	}
@@ -156,6 +156,15 @@ emit_factored_errors :: proc(h: ^Checker, fo: ^Factored_Open, failed: u64, first
 		_, active := eval_parts(f, failed, 0, true)
 		u_kw := "unevaluatedProperties" if is_obj else "unevaluatedItems"
 		emit_uneval_errors(h, fo, target, active, failed, outer_inst[:], outer_kw[:], {tape.Name(u_kw)})
+		if stop_emit(h, first_only) { return }
+	}
+	if f.has_schema_closings {
+		_, active := eval_parts(f, failed, 0, true)
+		for cl, ci in f.closings {
+			if cl.part != CLOSING_ROOT { continue }
+			emit_closing_schema_errors(h, fo, target, ci, cl, active, failed, outer_inst[:], outer_kw[:], first_only)
+			if stop_emit(h, first_only) { return }
+		}
 	}
 }
 
@@ -235,13 +244,17 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 		return
 	}
 	if pm.uneval_kw != "" {
-		if !first_only {
-			for cl in f.closings {
-				if cl.part == b {
-					_, active_cl := eval_parts(f, failed, cl.root_op, true)
-					emit_uneval_errors(h, fo, target, active_cl, failed, outer_inst, outer_kw, pm.site)
-					break
+		for cl, ci in f.closings {
+			if cl.part == b {
+				_, active_cl := eval_parts(f, failed, cl.root_op, true)
+				if cl.is_false {
+					if !first_only {
+						emit_uneval_errors(h, fo, target, active_cl, failed, outer_inst, outer_kw, pm.site)
+					}
+				} else {
+					emit_closing_schema_errors(h, fo, target, ci, cl, active_cl, failed, outer_inst, outer_kw, first_only)
 				}
+				break
 			}
 		}
 		return
@@ -343,7 +356,7 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 	if f.arr == nil {
 		if (active & f.eval_all) != 0 { return }
 		for &sp in fo.seen_pos {
-			fm := h.plan.uses[int(f.block) + int(sp.member_idx)].member if sp.member_idx >= 0 else f.classes[sp.cls]
+			fm := h.plan.uses[int(f.block) + int(sp.member_idx)].member if sp.member_idx >= 0 else factor_class(f, sp.cls)
 			if (fm.evals & active) != 0 { continue }
 			clear(&inst_buf)
 			append_steps(h, &inst_buf, ..outer_inst)
@@ -356,7 +369,7 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 
 	fa := f.arr
 	eval_all := (active & fa.eval_all_items) != 0
-	if fo.seen_count == 0 || (eval_all && len(fa.prefix) == 0) { return }
+	if fo.seen_count == 0 || eval_all { return }
 	active_contains := u64(0)
 	for c, ci in fa.contains {
 		c_bit := u64(1) << c.part
@@ -381,6 +394,72 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 		vat := st.elem_at[i] if (st != nil && i < len(st.elem_at)) else fo.open_at
 		emit_built_factored_err(h, fo, target, .Not_Allowed, vat, "false", "", inst_buf[:], kw_buf[:])
 		if h.fatal != .None { return }
+	}
+}
+
+@(private = "file")
+emit_closing_schema_errors :: proc(
+	h: ^Checker,
+	fo: ^Factored_Open,
+	target: ^Sink,
+	ci: int,
+	cl: Factor_Closing,
+	active, failed: u64,
+	outer_inst, outer_kw: []tape.Step,
+	first_only: bool,
+) #no_bounds_check {
+	if fo.extra == nil || len(fo.extra.uneval_fails) == 0 { return }
+	f := fo.factor
+	is_obj := f.arr == nil
+	if is_obj {
+		if (active & f.eval_all) != 0 { return }
+	} else {
+		fa := f.arr
+		if (active & fa.eval_all_items) != 0 { return }
+	}
+	active_contains := u64(0)
+	if !is_obj {
+		for c, c_i in f.arr.contains {
+			c_bit := u64(1) << c.part
+			if c.evals && ((c_bit & active) != 0) && ((c_bit & failed) == 0) {
+				active_contains |= u64(1) << uint(c_i)
+			}
+		}
+	}
+	inst_buf := make([dynamic]tape.Step, h.scratch)
+	kw_buf := make([dynamic]tape.Step, h.scratch)
+	defer {
+		delete(inst_buf)
+		delete(kw_buf)
+	}
+	for &u in fo.extra.uneval_fails {
+		if int(u.closing_idx) != ci { continue }
+		if (u.evals & active) != 0 { continue }
+		if !is_obj {
+			fa, st := f.arr, fo.arr_state
+			if u.elem_idx >= u64(len(fa.prefix)) && (active & fa.eval_all_items) != 0 { continue }
+			if st != nil && int(u.elem_idx) < len(st.contains_evals) && (st.contains_evals[u.elem_idx] & active_contains) != 0 { continue }
+		}
+		if u.is_choice {
+			for ei in u.choice_from ..< u.choice_to {
+				no_ms := ei < len(fo.choice_no_member) && fo.choice_no_member[ei]
+				emit_choice_span_entry(h, fo, target, &fo.choice_sink.entries[ei], no_ms, u.base_kw_len, cl.site, nil, &kw_buf, target == nil)
+				if stop_emit(h, first_only) { return }
+			}
+		} else if u.leaf > 0 {
+			l := &h.plan.leaves[u.leaf - 1]
+			clear(&inst_buf)
+			append_steps(h, &inst_buf, ..outer_inst)
+			append_steps(h, &inst_buf, tape.Step(tape.Name(u.member_name)) if is_obj else tape.Step(tape.Index(int(u.elem_idx))))
+			for k in u.fails {
+				kw := keyword_of_kind(k, l, false)
+				exp := rules.operand_text(l, k, false, h.scratch)
+				append_kw_tail(h, &kw_buf, outer_kw, cl.site, nil, "", kw)
+				emit_built_factored_err(h, fo, target, k, u.at, kw, exp, inst_buf[:], kw_buf[:])
+				if len(exp) > 0 { delete(exp, h.scratch) }
+				if stop_emit(h, first_only) { return }
+			}
+		}
 	}
 }
 

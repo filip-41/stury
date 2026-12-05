@@ -505,15 +505,15 @@ capture_abort :: proc(h: ^Checker) {
 
 // Evaluates a multi-choice factored container member (`fm.leaves` + `fm.choices`) on `doc` at `node`.
 @(private)
-eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member) -> (doomed: bool) {
+eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member, check_container_leaves := false) -> (doomed: bool) {
 	fo := factored_at(h, fo_idx)
-	fo.active_member, fo.active_choice = nil, -1
+	fo.active_member, fo.active_choice, fo.active_closing = nil, -1, -1
+	root_k := doc.nodes[node].kind
+	collect := fo.collect_errors
+	at := doc.nodes[node].lo
+	cur_key, cur_owned, elem_idx := value_place(h, fo)
 	if fm != nil {
-		root_k := doc.nodes[node].kind
 		cnt, counted := u64(0), false
-		collect := fo.collect_errors
-		at := doc.nodes[node].lo
-		cur_key, cur_owned, elem_idx := value_place(h, fo)
 		rec_first := !collect && factored_can_record_first(h, fo)
 
 		for fl in fm.leaves {
@@ -521,7 +521,9 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 			l := &h.plan.leaves[fl.leaf - 1]
 			fails: rules.Failures
 			if root_k == .Object || root_k == .Array {
-				fails += rules.judge_container(l, .Object if root_k == .Object else .Array)
+				if check_container_leaves {
+					fails += rules.judge_container(l, .Object if root_k == .Object else .Array)
+				}
 				lo, hi := l.min_items, l.max_items
 				if root_k == .Object { lo, hi = l.min_members, l.max_members }
 				if !counted && (lo > 0 || hi < max(u64)) {
@@ -574,7 +576,64 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 		}
 	}
 	fo = factored_at(h, fo_idx)
+	if fo.factor.has_schema_closings {
+		if !eval_fork_closings(h, doc, node, fo_idx, fm, check_container_leaves, root_k, collect, at, cur_key, cur_owned, elem_idx) { return true }
+		fo = factored_at(h, fo_idx)
+	}
 	return can_doom_factored(h, fo.factor, fo.failed)
+}
+
+@(private = "file", cold)
+eval_fork_closings :: #force_no_inline proc(
+	h: ^Checker,
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	fo_idx: int,
+	fm: ^Factor_Member,
+	check_closing_leaves: bool,
+	root_k: tape.Kind,
+	collect: bool,
+	at: u64,
+	cur_key: string,
+	cur_owned: bool,
+	elem_idx: u64,
+) -> bool {
+	fo := factored_at(h, fo_idx)
+	f := fo.factor
+	fm_evals := fm.evals if fm != nil else u64(0)
+	want_rec_err := collect || (h.sink == nil && !fo.saved_quiet && !h.first_recorded && h.choice_depth == 0 && h.subwalk_fn == nil && fo.doc == nil)
+	for cl, ci in f.closings {
+		if cl.is_false || (fm_evals & cl.always_eval) != 0 { continue }
+		if !charge_step_one(h) { return false }
+		fo = factored_at(h, fo_idx)
+		if cl.leaf > 0 {
+			if !check_closing_leaves { continue }
+			l := &h.plan.leaves[cl.leaf - 1]
+			if root_k == .Object || root_k == .Array {
+				if fails := rules.judge_container(l, .Object if root_k == .Object else .Array); fails != {} {
+					append_uneval_fail(h, fo, Uneval_Fail{
+						closing_idx = u16(ci), evals = fm_evals, elem_idx = elem_idx, at = at,
+						member_name = cur_key, leaf = cl.leaf, fails = fails,
+					}, cur_owned)
+					if h.fatal != .None { return false }
+				}
+			}
+		} else if cl.record >= 0 {
+			loud := cl.can_emit && want_rec_err
+			guard: Choice_Sink_Guard
+			mark, outer_kw_len: int
+			if loud { guard, mark, outer_kw_len = choice_sink_enter(h, fo, fo_idx) }
+			passed := subcheck_node(h, doc, node, cl.record, nil, fo.owner if loud else nil, quiet = !loud)
+			if loud { choice_sink_leave(h, guard) }
+			fo = factored_at(h, fo_idx)
+			if !passed {
+				end := len(fo.choice_sink.entries) if loud else 0
+				record_uneval_choice_fail(h, fo, ci, fm_evals, elem_idx, cur_key, cur_owned, mark, end, outer_kw_len)
+			}
+			if h.fatal != .None { return false }
+		}
+	}
+	return true
 }
 
 @(private)
