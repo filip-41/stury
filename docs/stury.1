@@ -477,10 +477,13 @@ unescaped scalar text in XML and HTML).
 Output options for CSV, TSV, and plain DSV (\fB\-\-out\-no\-header\fR also
 suppresses the header row of \fB\-\-to table\fR).
 .TP
-\fB\-\-yaml\-schema\fR \fIcore|json|failsafe\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
-YAML 1.2 schema dialect for YAML input or output (\fB\-\-to yaml\fR,
-default \fBcore\fR), \fB<<\fR merge key expansion, and alias
-byte\-expansion cap (default max(8 MiB, 100 * input_bytes)).
+\fB\-\-yaml\-schema\fR \fIcore|json|failsafe|1.1\fR, \fB\-\-merge\-keys\fR, \fB\-\-alias\-limit\fR \fIn\fR
+YAML schema dialect for YAML input or output (\fB\-\-to yaml\fR,
+default \fBcore\fR; \fB1.1\fR/\fByaml1.1\fR enables YAML 1.1 booleans,
+legacy octal, \fB0b\fR binary, numeric underscores, timestamps, and automatic \fB<<\fR
+merge keys, skipping sexagesimal), explicit \fB<<\fR merge key
+expansion, and alias byte\-expansion cap (default max(8 MiB, 100 *
+input_bytes)).
 .TP
 \fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-expansion\-limit\fR \fIn\fR, \fB\-\-unread\-entities\fR
 XML repeated\-element array normalization (\fBschema\fR requires

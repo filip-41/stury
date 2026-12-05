@@ -185,7 +185,7 @@ Passing `--xml-arrays`, `--yaml-schema`, `--merge-keys`, `--alias-limit`, or `--
 | `--out-no-header` | CSV / TSV / Plain / `table` output | Omit the header row. |
 | `--crlf` | CSV / TSV / Plain output | Write `\r\n` line endings. |
 | `--grow-header` | CSV / TSV / Plain output | Buffer rows and write a header containing the union of all keys seen (sorted under `-S`). |
-| `--yaml-schema MODE` | YAML input or output (`--to yaml`) | YAML 1.2 schema dialect: `core` (default), `json`, or `failsafe`. Valid whenever input or output is YAML. |
+| `--yaml-schema MODE` | YAML input or output (`--to yaml`) | YAML schema dialect: `core` (default, YAML 1.2 Core), `json` (YAML 1.2 JSON), `failsafe` (YAML 1.2 Failsafe), or `1.1` (alias `yaml1.1`: YAML 1.1 booleans `yes`/`no`/`on`/`off`/`y`/`n`, legacy `0755` octal, `0b` binary, numeric `_` underscores, calendar/ISO timestamps, and automatic `<<` merge keys; skips sexagesimal). Valid whenever input or output is YAML. |
 | `--merge-keys` | YAML input | Enable `<<` YAML merge keys (upgrades `yaml` to `yaml:merge`). |
 | `--alias-limit N` | YAML input | Cap total expanded bytes from YAML aliases (positive integer; default `max(8 MiB, 100 * input_bytes)`). |
 | `--xml-arrays MODE` | XML input (`run`, `check`, `fmt`, and single-file `diff --old-schema`/`--new-schema`) | Repeated child element handling: `auto` (default, scalar for single / array for repeated), `always` (every child element becomes an array), or `schema` (use `--schema`/`--old-schema`/`--new-schema FILE` to wrap elements declared as arrays even when only one appears). |

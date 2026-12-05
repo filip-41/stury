@@ -158,43 +158,45 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 		core_kind:    yaml.Kind,
 		json_ok:      bool,
 		json_kind:    yaml.Kind,
+		v11_ok:       bool,
+		v11_kind:     yaml.Kind,
 		failsafe_ok:  bool,
 		failsafe_txt: string,
 	}
 	cases := [?]Tag_Case {
-		{"v: !!str 123\n", true, .String, true, .String, true, "123"},
-		{"v: !!str null\n", true, .String, true, .String, true, "null"},
-		{"v: !!null null\n", true, .Null, true, .Null, true, "null"},
-		{"v: !!null ~\n", true, .Null, false, .Null, true, "~"},
-		{"v: !!null Null\n", true, .Null, false, .Null, true, "Null"},
-		{"v: !!null \"\"\n", true, .Null, false, .Null, true, ""},
-		{"v: !!bool true\n", true, .True, true, .True, true, "true"},
-		{"v: !!bool false\n", true, .False, true, .False, true, "false"},
-		{"v: !!bool True\n", true, .True, false, .True, true, "True"},
-		{"v: !!bool FALSE\n", true, .False, false, .False, true, "FALSE"},
-		{"v: !!int 42\n", true, .Number, true, .Number, true, "42"},
-		{"v: !!int -42\n", true, .Number, true, .Number, true, "-42"},
-		{"v: !!int \"42\"\n", true, .Number, true, .Number, true, "42"},
-		{"v: !!int +1\n", true, .Number, false, .Number, true, "+1"},
-		{"v: !!int 01\n", true, .Number, false, .Number, true, "01"},
-		{"v: !!int 0x10\n", true, .Number, false, .Number, true, "0x10"},
-		{"v: !!int 0o10\n", true, .Number, false, .Number, true, "0o10"},
-		{"v: !!int 1.0\n", false, .Number, false, .Number, true, "1.0"},
-		{"v: !!int abc\n", false, .Number, false, .Number, true, "abc"},
-		{"v: !!float 42\n", true, .Number, true, .Number, true, "42"},
-		{"v: !!float 1.5\n", true, .Number, true, .Number, true, "1.5"},
-		{"v: !!float \"1e5\"\n", true, .Number, true, .Number, true, "1e5"},
-		{"v: !!float .inf\n", true, .Number, false, .Number, true, ".inf"},
-		{"v: !!float -.inf\n", true, .Number, false, .Number, true, "-.inf"},
-		{"v: !!float .nan\n", true, .Number, false, .Number, true, ".nan"},
-		{"v: !!float .5\n", true, .Number, false, .Number, true, ".5"},
-		{"v: !!float 5.\n", true, .Number, false, .Number, true, "5."},
-		{"v: !!float +1\n", true, .Number, false, .Number, true, "+1"},
-		{"v: !!float 01\n", true, .Number, false, .Number, true, "01"},
-		{"v: !!binary YWJj\n", true, .Bytes, true, .Bytes, true, "YWJj"},
-		{"v: !!binary not*base64!\n", false, .Bytes, false, .Bytes, true, "not*base64!"},
-		{"v: !custom 123\n", true, .String, true, .String, true, "123"},
-		{"%TAG !e! tag:example.com,2000:\n---\nv: !e!x true\n", true, .String, true, .String, true, "true"},
+		{"v: !!str 123\n", true, .String, true, .String, true, .String, true, "123"},
+		{"v: !!str null\n", true, .String, true, .String, true, .String, true, "null"},
+		{"v: !!null null\n", true, .Null, true, .Null, true, .Null, true, "null"},
+		{"v: !!null ~\n", true, .Null, false, .Null, true, .Null, true, "~"},
+		{"v: !!null Null\n", true, .Null, false, .Null, true, .Null, true, "Null"},
+		{"v: !!null \"\"\n", true, .Null, false, .Null, true, .Null, true, ""},
+		{"v: !!bool true\n", true, .True, true, .True, true, .True, true, "true"},
+		{"v: !!bool false\n", true, .False, true, .False, true, .False, true, "false"},
+		{"v: !!bool True\n", true, .True, false, .True, true, .True, true, "True"},
+		{"v: !!bool FALSE\n", true, .False, false, .False, true, .False, true, "FALSE"},
+		{"v: !!int 42\n", true, .Number, true, .Number, true, .Number, true, "42"},
+		{"v: !!int -42\n", true, .Number, true, .Number, true, .Number, true, "-42"},
+		{"v: !!int \"42\"\n", true, .Number, true, .Number, true, .Number, true, "42"},
+		{"v: !!int +1\n", true, .Number, false, .Number, true, .Number, true, "+1"},
+		{"v: !!int 01\n", true, .Number, false, .Number, true, .Number, true, "01"},
+		{"v: !!int 0x10\n", true, .Number, false, .Number, true, .Number, true, "0x10"},
+		{"v: !!int 0o10\n", true, .Number, false, .Number, false, .Number, true, "0o10"},
+		{"v: !!int 1.0\n", false, .Number, false, .Number, false, .Number, true, "1.0"},
+		{"v: !!int abc\n", false, .Number, false, .Number, false, .Number, true, "abc"},
+		{"v: !!float 42\n", true, .Number, true, .Number, true, .Number, true, "42"},
+		{"v: !!float 1.5\n", true, .Number, true, .Number, true, .Number, true, "1.5"},
+		{"v: !!float \"1e5\"\n", true, .Number, true, .Number, true, .Number, true, "1e5"},
+		{"v: !!float .inf\n", true, .Number, false, .Number, true, .Number, true, ".inf"},
+		{"v: !!float -.inf\n", true, .Number, false, .Number, true, .Number, true, "-.inf"},
+		{"v: !!float .nan\n", true, .Number, false, .Number, true, .Number, true, ".nan"},
+		{"v: !!float .5\n", true, .Number, false, .Number, true, .Number, true, ".5"},
+		{"v: !!float 5.\n", true, .Number, false, .Number, true, .Number, true, "5."},
+		{"v: !!float +1\n", true, .Number, false, .Number, true, .Number, true, "+1"},
+		{"v: !!float 01\n", true, .Number, false, .Number, false, .Number, true, "01"},
+		{"v: !!binary YWJj\n", true, .Bytes, true, .Bytes, true, .Bytes, true, "YWJj"},
+		{"v: !!binary not*base64!\n", false, .Bytes, false, .Bytes, false, .Bytes, true, "not*base64!"},
+		{"v: !custom 123\n", true, .String, true, .String, true, .String, true, "123"},
+		{"%TAG !e! tag:example.com,2000:\n---\nv: !e!x true\n", true, .String, true, .String, true, .String, true, "true"},
 	}
 
 	for c in cases {
@@ -207,6 +209,8 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 				want_ok, want_kind = c.core_ok, c.core_kind
 			case .Json:
 				want_ok, want_kind = c.json_ok, c.json_kind
+			case .Yaml_1_1:
+				want_ok, want_kind = c.v11_ok, c.v11_kind
 			case .Failsafe:
 				want_ok, want_kind = c.failsafe_ok, .String
 			}
@@ -286,7 +290,7 @@ dialect_key_equality_duplicates_and_merge :: proc(t: ^testing.T) {
 	for c in cases {
 		src := transmute([]u8)c.src
 		for d in yaml.Yaml_Dialect {
-			want_dup := c.core if d == .Core else (c.json if d == .Json else c.failsafe)
+			want_dup := c.core if (d == .Core || d == .Yaml_1_1) else (c.json if d == .Json else c.failsafe)
 			opts := yaml.Options{dups = .Refuse, format = yaml.Yaml_Options{dialect = d}}
 			doc, err := yaml.build(src, .Yaml_1_2, opts)
 			defer yaml.destroy(&doc)
@@ -320,7 +324,7 @@ dialect_key_equality_duplicates_and_merge :: proc(t: ^testing.T) {
 		host, pres := yaml.member({&doc, nil}, yaml.ROOT, "host")
 		testing.expect(t, pres == .Found)
 		cnt, _, _ := yaml.length({&doc, nil}, host, context.allocator)
-		want_cnt := 4 if d == .Core else (3 if d == .Json else 2)
+		want_cnt := 4 if (d == .Core || d == .Yaml_1_1) else (3 if d == .Json else 2)
 		// Core: `1` (num), `~` (null), `"1"` (str), `"~"` (str) => 4
 		// Json: `1` (num), `"1"` (str), `"~"` (shadows `~` since both str) => 3
 		// Failsafe: `"1"` (shadows `1`), `"~"` (shadows `~`) => 2
@@ -375,8 +379,8 @@ dialect_laws_pieces_and_records :: proc(t: ^testing.T) {
 		ans: [4]yaml.Span_Answer
 		n := yaml.records_find(&rc, {yaml.Name("v")}, recs[:], ans[:])
 		testing.expect_value(t, n, 3)
-		want_k0 := yaml.Kind.Null if d == .Core else .String
-		want_k1 := yaml.Kind.Number if d == .Core else .String
+		want_k0 := yaml.Kind.Null if (d == .Core || d == .Yaml_1_1) else .String
+		want_k1 := yaml.Kind.Number if (d == .Core || d == .Yaml_1_1) else .String
 		want_k2 := yaml.Kind.String if d == .Failsafe else .Number
 		testing.expectf(t, ans[0].kind == want_k0 && ans[1].kind == want_k1 && ans[2].kind == want_k2, "%v concat kinds: %v %v %v", d, ans[0].kind, ans[1].kind, ans[2].kind)
 

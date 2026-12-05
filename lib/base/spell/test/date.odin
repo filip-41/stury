@@ -442,3 +442,55 @@ put_rfc3339_utc_sec_full_year_range_and_bounds :: proc(t: ^testing.T) {
 	n, ok := spell.put_rfc3339_utc_sec(buf[:29], 0, 0)
 	testing.expectf(t, !ok && n == 0, "short buf: got (%d, %v)", n, ok)
 }
+
+// `normalize_yaml_timestamp` validates YAML 1.1 timestamps (strict dates, relaxed single-digit month/day/hour,
+// whitespace separators, short offsets) and normalizes them into canonical RFC 3339.
+@(test)
+normalize_yaml_timestamp_formats_relaxed_forms :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		src:        string,
+		want:       string,
+		has_time:   bool,
+		has_offset: bool,
+	}
+	cases := []Case{
+		{"2024-01-15", "2024-01-15", false, false},
+		{"2024-02-29", "2024-02-29", false, false},
+		{"2001-12-15 2:59:43.10 -5", "2001-12-15T02:59:43.10-05:00", true, true},
+		{"2001-12-15T2:59:43.1Z", "2001-12-15T02:59:43.1Z", true, true},
+		{"2024-01-15 10:20:30Z", "2024-01-15T10:20:30Z", true, true},
+		{"2024-01-15\t10:20:30\t+5:30", "2024-01-15T10:20:30+05:30", true, true},
+		{"2024-1-5 2:03:04", "2024-01-05T02:03:04", true, false},
+		{"2024-1-5t2:03:04z", "2024-01-05T02:03:04Z", true, true},
+		{"1990-12-31 23:59:60Z", "1990-12-31T23:59:60Z", true, true},
+	}
+	buf: [64]u8
+	for c in cases {
+		// Validate-only (`dst == nil`)
+		vn, vht, vho, vok := spell.normalize_yaml_timestamp(nil, c.src)
+		testing.expectf(t, vok && vn == 0 && vht == c.has_time && vho == c.has_offset, "nil %q: (%d,%v,%v,%v)", c.src, vn, vht, vho, vok)
+		// Normalize into buffer
+		n, ht, ho, ok := spell.normalize_yaml_timestamp(buf[:], c.src)
+		got := string(buf[:n])
+		testing.expectf(t, ok && got == c.want && ht == c.has_time && ho == c.has_offset, "%q: got (%q,%v,%v,%v) want %q", c.src, got, ht, ho, ok, c.want)
+	}
+	for bad in ([]string{
+		"",
+		"2024-1-5",                  // date-only requires 2-digit month & day
+		"2024-02-30",                // invalid calendar day
+		"2023-02-29",                // non-leap year
+		"2024-01-15 24:00:00Z",      // bad hour
+		"2024-01-15 10:20:60",       // leap second without offset
+		"2024-01-15 10:20:60Z",      // leap second not at UTC 23:59
+		"2024-01-15 10:20:30 ",      // trailing whitespace
+		"2024-01-15 10:20:30+24:00", // bad offset hour
+		"2024-01-15 10:20:30.",      // empty fraction
+	}) {
+		n, _, _, ok := spell.normalize_yaml_timestamp(buf[:], bad)
+		testing.expectf(t, !ok && n == 0, "bad %q: got (%d, %v)", bad, n, ok)
+	}
+	// Too-short output buffer fails cleanly.
+	n2, _, _, ok2 := spell.normalize_yaml_timestamp(buf[:10], "2001-12-15 2:59:43.10 -5")
+	testing.expectf(t, !ok2 && n2 == 0, "short dst: (%d, %v)", n2, ok2)
+}

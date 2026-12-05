@@ -1071,3 +1071,179 @@ ops_jq_update_preserves_spelling_style_on_document_value :: proc(t: ^testing.T) 
 		testing.expect(t, strings.contains(got_mat, "sq: 'hello!'\n"), got_mat)
 	}
 }
+
+@(test)
+ops_yaml11_cross_format_and_edit_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	opts11 := tape.Options{format = tape.Yaml_Options{.Yaml_1_1}}
+
+	// Bug #1 (TOML): >308-digit YAML 1.1 integers must refuse in TOML (never corrupt to `inf`/`-inf`),
+	// while genuine `.inf`/`-.inf` still write `inf`/`-inf`.
+	{
+		big_src := strings.concatenate({"x: 0x1", strings.repeat("0", 300, context.temp_allocator), "\n"}, context.temp_allocator)
+		bdoc, berr := engine.build(transmute([]u8)big_src, yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&bdoc)
+		tout, _, twerr := engine.write(&bdoc, toml.Spec.Toml_1_1)
+		if tout != nil { delete(tout) }
+		_, is_ref := twerr.(write.Refused)
+		testing.expectf(t, is_ref, "expected Refused for >308-digit hex -> TOML, got err=%v out=%q", twerr, string(tout))
+
+		inf_doc, ierr := engine.build(transmute([]u8)string("a: .inf\nb: -.inf\n"), yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, ierr, tape.Error(nil))
+		defer tape.destroy(&inf_doc)
+		iout, idrop, iwerr := engine.write(&inf_doc, toml.Spec.Toml_1_1)
+		testing.expectf(t, iwerr == nil && idrop == {}, "inf->toml: err=%v drop=%v", iwerr, idrop)
+		defer delete(iout)
+		testing.expect(t, strings.contains(string(iout), "a = inf\n") && strings.contains(string(iout), "b = -inf\n"), string(iout))
+	}
+
+	// Bug #3 & #5: Relaxed YAML 1.1 timestamps (implicit and explicit `!!timestamp` / `!<tag:yaml.org,2002:timestamp>`)
+	// convert cleanly to TOML, CBOR, and MsgPack with zero dropped facts.
+	{
+		ts_src := transmute([]u8)string(
+			"relaxed: 2001-12-15 2:59:43.10 -5\n" +
+			"short_z: 2001-12-15T2:59:43.1Z\n" +
+			"space_z: 2024-01-15 10:20:30Z\n" +
+			"local_dt: 2024-1-5 2:03:04\n" +
+			"date_only: 2024-01-15\n" +
+			"exp_date: !!timestamp 2024-01-15\n" +
+			"exp_dt: !!timestamp 2001-12-15 2:59:43.10 -5\n" +
+			"verb_dt: !<tag:yaml.org,2002:timestamp> 2001-12-15 2:59:43.10 -5\n",
+		)
+		ydoc, yerr := engine.build(ts_src, yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, yerr, tape.Error(nil))
+		defer tape.destroy(&ydoc)
+
+		// -> TOML: all 8 normalize to canonical RFC 3339 bare datetimes with 0 dropped facts!
+		toml_bytes, toml_drop, toml_err := engine.write(&ydoc, toml.Spec.Toml_1_1)
+		testing.expectf(t, toml_err == nil && toml_drop == {}, "yaml11->toml: err=%v drop=%v out=%q", toml_err, toml_drop, string(toml_bytes))
+		defer delete(toml_bytes)
+		ts_toml := string(toml_bytes)
+		testing.expect(t, strings.contains(ts_toml, "relaxed = 2001-12-15T02:59:43.10-05:00\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "short_z = 2001-12-15T02:59:43.1Z\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "space_z = 2024-01-15 10:20:30Z\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "local_dt = 2024-01-05T02:03:04\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "date_only = 2024-01-15\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "exp_date = 2024-01-15\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "exp_dt = 2001-12-15T02:59:43.10-05:00\n"), ts_toml)
+		testing.expect(t, strings.contains(ts_toml, "verb_dt = 2001-12-15T02:59:43.10-05:00\n"), ts_toml)
+
+		// -> CBOR (offset datetimes + full dates -> Tag 0 / Tag 1004, 0 dropped facts).
+		cbor_src := transmute([]u8)string(
+			"relaxed: 2001-12-15 2:59:43.10 -5\n" +
+			"short_z: 2001-12-15T2:59:43.1Z\n" +
+			"space_z: 2024-01-15 10:20:30Z\n" +
+			"date_only: 2024-01-15\n" +
+			"exp_date: !!timestamp 2024-01-15\n" +
+			"exp_dt: !!timestamp 2001-12-15 2:59:43.10 -5\n",
+		)
+		cdoc_in, cierr := engine.build(cbor_src, yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, cierr, tape.Error(nil))
+		defer tape.destroy(&cdoc_in)
+		cbor_bytes, cbor_drop, cbor_err := engine.write(&cdoc_in, cbor.Spec.Cbor)
+		testing.expectf(t, cbor_err == nil && (cbor_drop - {.Style}) == {}, "yaml11->cbor: err=%v drop=%v", cbor_err, cbor_drop)
+		defer delete(cbor_bytes)
+		cbor_doc, cberr := engine.build(cbor_bytes, cbor.Spec.Cbor)
+		testing.expect_value(t, cberr, tape.Error(nil))
+		defer tape.destroy(&cbor_doc)
+		c_rel, _ := tape.member({&cbor_doc, nil}, tape.ROOT, "relaxed")
+		cbuf: [64]u8
+		c_rel_txt, _ := tape.node_text(&cbor_doc, c_rel, cbuf[:])
+		testing.expect_value(t, c_rel_txt, "2001-12-15T02:59:43.10-05:00")
+
+		// Bug #4: Foreign CBOR (Tag 0, Tag 1004) & TOML dates -> YAML 1.1 write bare without `!!timestamp`.
+		c2y, c2y_drop, c2y_err := engine.write(&cbor_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{.Yaml_1_1}})
+		testing.expectf(t, c2y_err == nil && c2y_drop == {}, "cbor->yaml11: err=%v drop=%v out=%q", c2y_err, c2y_drop, string(c2y))
+		defer delete(c2y)
+		testing.expectf(t, !strings.contains(string(c2y), "!!timestamp"), "cbor->yaml11 emitted redundant tag: %q", string(c2y))
+		c2y_doc, c2y_berr := engine.build(c2y, yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, c2y_berr, tape.Error(nil))
+		defer tape.destroy(&c2y_doc)
+		c2y_rel, _ := tape.member({&c2y_doc, nil}, tape.ROOT, "relaxed")
+		c2y_date, _ := tape.member({&c2y_doc, nil}, tape.ROOT, "date_only")
+		testing.expect_value(t, tape.date_kind(&c2y_doc, c2y_rel), tape.Date_Kind.Datetime)
+		testing.expect_value(t, tape.date_kind(&c2y_doc, c2y_date), tape.Date_Kind.Local_Date)
+
+		// -> MsgPack (offset datetimes including relaxed and verbatim `!<tag:yaml.org,2002:timestamp>` -> ext -1, 0 dropped).
+		mp_in_src := transmute([]u8)string(
+			"relaxed: 2001-12-15 2:59:43.10 -5\n" +
+			"space_z: 2024-01-15 10:20:30Z\n" +
+			"verb: !<tag:yaml.org,2002:timestamp> 2001-12-15 2:59:43.10 -5\n",
+		)
+		mp_in_doc, mierr := engine.build(mp_in_src, yaml.Spec.Yaml_1_2, opts11)
+		testing.expect_value(t, mierr, tape.Error(nil))
+		defer tape.destroy(&mp_in_doc)
+		mp_bytes, mp_drop, mp_err := engine.write(&mp_in_doc, msgpack.Spec.Msgpack)
+		testing.expectf(t, mp_err == nil && (mp_drop - {.Style}) == {}, "yaml11->msgpack: err=%v drop=%v", mp_err, mp_drop)
+		defer delete(mp_bytes)
+		mp_doc, mberr := engine.build(mp_bytes, msgpack.Spec.Msgpack)
+		testing.expect_value(t, mberr, tape.Error(nil))
+		defer tape.destroy(&mp_doc)
+		for k in ([]string{"relaxed", "space_z", "verb"}) {
+			idx, p := tape.member({&mp_doc, nil}, tape.ROOT, k)
+			testing.expectf(t, p == .Found && tape.date_kind(&mp_doc, idx) == .Datetime, "msgpack.%s not datetime", k)
+		}
+
+		// MsgPack -> YAML 1.1 writes bare timestamp without `!!timestamp`, 0 dropped facts.
+		m2y, m2y_drop, m2y_err := engine.write(&mp_doc, yaml.Spec.Yaml_1_2, {indent = 2, format = tape.Yaml_Options{.Yaml_1_1}})
+		testing.expectf(t, m2y_err == nil && m2y_drop == {}, "msgpack->yaml11: err=%v drop=%v out=%q", m2y_err, m2y_drop, string(m2y))
+		defer delete(m2y)
+		testing.expectf(t, !strings.contains(string(m2y), "!!timestamp"), "msgpack->yaml11 emitted redundant tag: %q", string(m2y))
+
+		// MsgPack edit accepts `!<tag:yaml.org,2002:timestamp>` tag override.
+		mp_base_doc, mpb_err := engine.build(transmute([]u8)string(`{"ts":"2024-01-15T10:20:30Z"}`), json.Spec.Json)
+		testing.expect_value(t, mpb_err, tape.Error(nil))
+		defer tape.destroy(&mp_base_doc)
+		mp_b, _, _ := engine.write(&mp_base_doc, msgpack.Spec.Msgpack)
+		defer delete(mp_b)
+		mp_ed_doc, _ := engine.build(mp_b, msgpack.Spec.Msgpack)
+		defer tape.destroy(&mp_ed_doc)
+		mp_ov: edit.Overlay
+		testing.expect_value(t, edit.init(&mp_ov, &mp_ed_doc), nil)
+		defer edit.destroy(&mp_ov)
+		root_h, _ := edit.ensure_root(&mp_ov)
+		_, ts_base, ts_ok := edit.lookup_member(&mp_ov, root_h, "ts")
+		testing.expect(t, ts_ok)
+		ts_h, _ := edit.handle_for_base(&mp_ov, ts_base)
+		testing.expect_value(t, edit.set_fact(&mp_ov, ts_h, .Tag, {"!<tag:yaml.org,2002:timestamp>"}), nil)
+		ts2_h, ts2_err := edit.insert_member(&mp_ov, root_h, 1, "ts2", edit.val_string("2024-01-15T10:20:30Z"))
+		testing.expect_value(t, ts2_err, nil)
+		testing.expect_value(t, edit.set_fact(&mp_ov, ts2_h, .Tag, {"tag:yaml.org,2002:timestamp"}), nil)
+		mp_new_doc, mp_cres, mp_cerr := engine.edit_commit_document(&mp_ov, msgpack.Spec.Msgpack)
+		testing.expect_value(t, mp_cerr, nil)
+		defer tape.destroy(&mp_new_doc)
+		defer edit.destroy_commit_result(&mp_cres)
+		mp_ts, _ := tape.member({&mp_new_doc, nil}, tape.ROOT, "ts")
+		mp_ts2, _ := tape.member({&mp_new_doc, nil}, tape.ROOT, "ts2")
+		testing.expect_value(t, tape.date_kind(&mp_new_doc, mp_ts), tape.Date_Kind.Datetime)
+		testing.expect_value(t, tape.date_kind(&mp_new_doc, mp_ts2), tape.Date_Kind.Datetime)
+	}
+
+	// Bug #8: `engine.edit_commit` & `engine.edit_commit_document` cross-format forward `yaml_opts` to YAML writer & builder.
+	{
+		jdoc, jerr := engine.build(transmute([]u8)string(`{"flag":"yes","mode":"0755","ok":true}`), json.Spec.Json)
+		testing.expect_value(t, jerr, tape.Error(nil))
+		defer tape.destroy(&jdoc)
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &jdoc), nil)
+		defer edit.destroy(&ov)
+		_, serr := edit.set_path(&ov, {tape.Name("extra")}, edit.val_string("on"))
+		testing.expect_value(t, serr, nil)
+
+		ydoc, cres, cerr := engine.edit_commit_document(&ov, yaml.Spec.Yaml_1_2, {indent = 2}, context.allocator, {.Yaml_1_1})
+		testing.expect_value(t, cerr, nil)
+		defer tape.destroy(&ydoc)
+		defer edit.destroy_commit_result(&cres)
+
+		for k in ([]string{"flag", "mode", "extra"}) {
+			idx, p := tape.member({&ydoc, nil}, tape.ROOT, k)
+			testing.expectf(t, p == .Found && ydoc.nodes[idx].kind == .String, "cross-commit YAML 1.1 %s: kind=%v bytes=%q", k, ydoc.nodes[idx].kind, string(cres.bytes))
+		}
+		ok_n, _ := tape.member({&ydoc, nil}, tape.ROOT, "ok")
+		testing.expect_value(t, ydoc.nodes[ok_n].kind, tape.Kind.True)
+	}
+}

@@ -423,9 +423,9 @@ validate_options :: proc(o: ^Options) -> string {
 	}
 	if o.merge_keys || o.alias_limit_set {
 		if e := validate_input_family(o, "--merge-keys" if o.merge_keys else "--alias-limit", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
-		if o.has_from && o.merge_keys && o.from_spec == engine.spec_of_id(.Yaml) {
-			o.from_spec = engine.spec_of_id(.Yaml_Merge)
-		}
+	}
+	if o.has_from {
+		o.from_spec = promote_yaml_spec(o, o.from_spec)
 	}
 	if o.comments {
 		if !is_sample { return strings.clone("--comments only applies to schema sample", a) }
@@ -509,7 +509,7 @@ Options: -n -R -s -c -r -j --raw-output0 -a -S -C -M -b --unbuffered --tab --ind
          --args --jsonargs --jsonpath/--path --seq --stream --stream-errors --follow --each --no-filename
          -g/--glob pat --files-from f --no-ignore
          --from/--in fmt --to/--out fmt --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
          --schema file --explain --plan-out f --plan-file f --where --threads N
@@ -525,7 +525,7 @@ HELP_CHECK :: `Usage: stury check [options] [file...]
 Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
          --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
          --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem --redact /ptr
@@ -539,7 +539,7 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 HELP_FMT :: `Usage: stury fmt [options] [file...]
 Options: --from/--in fmt --to/--out fmt --seq -g/--glob pat --files-from f --no-ignore
          --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --out-delimiter c --out-comment c --out-no-header --crlf --grow-header
          --indent N|--tab|-c|-S|-a|-C|-M -i|--in-place|--check
@@ -554,7 +554,7 @@ HELP_EDIT :: `Usage: stury edit [options] <jq filter> [file...]
 Options: --from/--in fmt --to/--out fmt --patch f --merge-patch f --seq -R -s -f -L dir
          -g/--glob pat --files-from f --no-ignore
          --arg k v --argjson k v --rawfile k f --slurpfile k f
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N --unread-entities
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N --unread-entities
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --indent N|--tab|-c|-S|-a --reflow -i|--in-place|--check|--diff
          --dups policy --max-depth N --max-memory N --max-steps N --max-nodes N --expansion-limit N
@@ -566,7 +566,7 @@ HELP_DIFF :: `Usage: stury diff [options] <old> <new>
 Options: --patch --merge-patch --json --facts --set|--position --key [path=]member --shape --ranges
          --schema --old-schema f --new-schema f --compat backward|forward|full
          --schema-ref dir --schema-draft d --format-assert --xml-arrays schema
-         --from/--in fmt --seq --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --from/--in fmt --seq --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema/--old-schema/--new-schema accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).
 `
@@ -586,7 +586,7 @@ Use stury schema <subcommand> --help for subcommand options.
 HELP_SCHEMA_INFER :: `Usage: stury schema infer [options] [file...]
 Options: --from/--in fmt --to/--out fmt --ranges --indent N|--tab|-c
          -g/--glob pat --files-from f --no-ignore
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --dups policy --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
@@ -597,7 +597,7 @@ Note: --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and 
 HELP_SCHEMA_SAMPLE :: `Usage: stury schema sample [options] <schema>
 Options: --seed N --count N --invalid --comments
          --from/--in fmt --to/--out fmt --indent N|--tab|-c|-S|-a
-         --yaml-schema core|json|failsafe --out-delimiter c --out-comment c --out-no-header --crlf
+         --yaml-schema core|json|failsafe|1.1 --out-delimiter c --out-comment c --out-no-header --crlf
          --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
 `
 
@@ -613,7 +613,7 @@ HELP_SCHEMA_CHECK :: `Usage: stury schema check [options] [file...]
 Options: --filter expr --jsonpath/--path -f -n -s -R -L dir --arg k v --argjson k v
          --from/--in fmt --seq -g/--glob pat --files-from f --no-ignore
          --xml-arrays auto|always|schema --unread-entities
-         --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --delimiter c --comment c --no-header --infer --ragged --lazy-quotes
          --schema file --schema-ref dir --schema-draft 4|6|7|2019-09|2020-12 --format-assert
          --max-errors N --report lines|basic|problem --redact /ptr
@@ -628,7 +628,7 @@ HELP_SCHEMA_DIFF :: `Usage: stury schema diff [options] <old> <new>
        stury schema diff [options] --old-schema f --new-schema f
 Options: --compat backward|forward|full --json --shape --ranges --schema
          --old-schema f --new-schema f --schema-ref dir --schema-draft d --format-assert
-         --from/--in fmt --yaml-schema core|json|failsafe --merge-keys --alias-limit N
+         --from/--in fmt --yaml-schema core|json|failsafe|1.1 --merge-keys --alias-limit N
          --max-depth N --max-memory N --max-nodes N --expansion-limit N
 Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd).
 `

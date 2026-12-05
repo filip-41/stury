@@ -583,7 +583,7 @@ load_shared_aux :: proc(sh: ^Shared_Query_State, o: ^Options, plan: ^query.Plan,
 		} else if dsp, ffr, ok := detect_path_format(ws.path); ok {
 			sp, fr = dsp, ffr
 		}
-		if o.merge_keys && sp == engine.spec_of_id(.Yaml) { sp = engine.spec_of_id(.Yaml_Merge) }
+		sp = promote_yaml_spec(o, sp)
 		w_entry, _ := engine.entry_of_spec(sp)
 		v, rok := read_input_view(ws.path, nil, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = w_entry.binary)
 		if !rok {

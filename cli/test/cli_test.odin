@@ -1922,3 +1922,89 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+cli_yaml_1_1_mode :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. `--yaml-schema 1.1` & `yaml1.1` alias: Ansible / Docker Compose / CloudFormation conversion to JSON.
+	ansible := "defaults: &d\n  become: yes\n  gather_facts: no\nplay:\n  <<: *d\n  mode: 0644\n  mode_str: \"0644\"\n  bad_oct: 08\n  big: 1_000_000\n  port: 80:80\n  day: 2024-01-15\n  qday: '2024-01-15'\n  invalid_day: 2024-02-30\n  leap: 2024-02-29\n"
+	{
+		r := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, ansible); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "stderr=%q", r.stderr)
+		testing.expect(t, strings.contains(r.stdout, `"become":true`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"gather_facts":false`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"mode":420`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"mode_str":"0644"`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"bad_oct":"08"`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"big":1000000`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"port":"80:80"`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"day":"2024-01-15"`), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, `"invalid_day":"2024-02-30"`), r.stdout)
+
+		// Alias `yaml1.1` produces identical result in query mode.
+		rq := invoke_str({"--from", "yaml", "--yaml-schema=yaml1.1", "-c", ".play | {become, mode, port}"}, ansible); defer run_out_destroy(&rq)
+		testing.expectf(t, rq.code == 0, "stderr=%q", rq.stderr)
+		testing.expect_value(t, rq.stdout, "{\"become\":true,\"mode\":420,\"port\":\"80:80\"}\n")
+	}
+
+	// 2. YAML 1.1 -> TOML preserves timestamps as native TOML dates/datetimes (while quoted dates stay strings),
+	// octal `0644` as `0o644`, booleans as `true`/`false`, and expands `<<` automatically.
+	{
+		ts_yaml := "base: &b\n  enabled: on\n<<: *b\nday: 2024-01-15\nwhen: 2024-02-29T10:20:30Z\nqday: '2024-01-15'\nmode: 0644\n"
+		rt := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "toml"}, ts_yaml); defer run_out_destroy(&rt)
+		testing.expectf(t, rt.code == 0, "stderr=%q", rt.stderr)
+		testing.expect(t, strings.contains(rt.stdout, "day = 2024-01-15\n"), rt.stdout)
+		testing.expect(t, strings.contains(rt.stdout, "when = 2024-02-29T10:20:30Z\n"), rt.stdout)
+		testing.expect(t, strings.contains(rt.stdout, "qday = '2024-01-15'\n") || strings.contains(rt.stdout, "qday = \"2024-01-15\"\n"), rt.stdout)
+		testing.expect(t, strings.contains(rt.stdout, "mode = 0o644\n"), rt.stdout)
+		testing.expect(t, strings.contains(rt.stdout, "enabled = true\n"), rt.stdout)
+	}
+
+	// 3. JSON -> YAML with `--yaml-schema 1.1` quotes strings `"yes"`, `"no"`, `"on"`, `"off"`, `"0755"`, `"2024-01-15"`
+	// so re-reading under `--yaml-schema 1.1` preserves every string.
+	{
+		j :: `{"a":"yes","b":"no","c":"on","d":"off","e":"0755","f":"2024-01-15"}`
+		ry := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "1.1"}, j); defer run_out_destroy(&ry)
+		testing.expectf(t, ry.code == 0, "stderr=%q", ry.stderr)
+		rback := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, ry.stdout); defer run_out_destroy(&rback)
+		testing.expectf(t, rback.code == 0, "stderr=%q out=%q", rback.stderr, ry.stdout)
+		testing.expect_value(t, rback.stdout, j + "\n")
+	}
+
+	// 4. `stury check --schema` under `--yaml-schema 1.1` validates Ansible/Docker Compose booleans, octals, and merged keys.
+	{
+		sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(
+			`{"type":"object","required":["tty","stdin_open","mode"],"properties":{"tty":{"type":"boolean"},"stdin_open":{"type":"boolean"},"mode":{"type":"integer","minimum":420,"maximum":420}}}`,
+		))
+		defer delete(sch)
+		y_in := "x: &x\n  tty: yes\n  stdin_open: no\n<<: *x\nmode: 0644\n"
+		rc11 := invoke_str({"check", "--from", "yaml", "--yaml-schema", "1.1", "--schema", sch}, y_in); defer run_out_destroy(&rc11)
+		testing.expectf(t, rc11.code == 0, "check 1.1 stderr=%q", rc11.stderr)
+		rc12 := invoke_str({"check", "--from", "yaml", "--schema", sch}, y_in); defer run_out_destroy(&rc12)
+		testing.expect_value(t, rc12.code, 1)
+	}
+
+	// 5. `stury edit --from yaml --yaml-schema 1.1` preserves 1.1 semantics and handles `--reflow` on merged mappings.
+	{
+		re := invoke_str({"edit", "--from", "yaml", "--yaml-schema", "1.1", "--reflow", `.host.tag = "on"`}, "base: &b\n  ok: yes\nhost:\n  <<: *b\n  tag: v1\n"); defer run_out_destroy(&re)
+		testing.expectf(t, re.code == 0, "edit stderr=%q", re.stderr)
+		rchk := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, re.stdout); defer run_out_destroy(&rchk)
+		testing.expectf(t, rchk.code == 0, "recheck stderr=%q", rchk.stderr)
+		testing.expect(t, strings.contains(rchk.stdout, `"ok":true`) && strings.contains(rchk.stdout, `"tag":"on"`), rchk.stdout)
+	}
+
+	// 6. `--yaml-schema 1.1` key resolution (`on: push` vs `"on": push`), `--alias-limit`, and usage error on non-YAML input.
+	{
+		rk := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, "on: push\n\"on\": literal\n"); defer run_out_destroy(&rk)
+		testing.expectf(t, rk.code == 0, "stderr=%q", rk.stderr)
+		testing.expect_value(t, rk.stdout, "{\"true\":\"push\",\"on\":\"literal\"}\n")
+
+		rl := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--alias-limit", "32", "--to", "json"}, "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n"); defer run_out_destroy(&rl)
+		testing.expect_value(t, rl.code, 5)
+
+		rbad := invoke_str({"fmt", "--from", "json", "--yaml-schema", "1.1"}, `{"a":1}`); defer run_out_destroy(&rbad)
+		testing.expect_value(t, rbad.code, 2)
+	}
+}

@@ -86,7 +86,7 @@ main :: proc() {
 | `stury:json` | JSON (RFC 8259), JSONC, and JSON5 |
 | `stury:dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:toml` | TOML 1.0 and TOML 1.1 |
-| `stury:yaml` | YAML 1.2 (`core`, `json`, `failsafe` dialects; optional `<<` merge keys; multi-document streams) |
+| `stury:yaml` | YAML 1.2 and YAML 1.1 (`core`, `json`, `failsafe`, `1.1` dialects; `<<` merge keys; multi-document streams) |
 | `stury:xml` | XML 1.0 5th Ed. with namespaces, internal DTD subsets, and CSS selectors |
 | `stury:html` | WHATWG HTML5 document and fragment parser/serializer with CSS selectors |
 | `stury:cbor` | CBOR (RFC 8949) with preferred, deterministic, and length-first specs |
@@ -118,7 +118,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:cbor` | `.Cbor`, `.Preferred`, `.Deterministic`, `.Length_First` |
 | `stury:msgpack` | `.Msgpack`, `.Compact` |
 
-Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options`). Passing options belonging to another format family returns `tape.Bad_Option`.
+Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1`). Passing options belonging to another format family returns `tape.Bad_Option`.
 
 `stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:toml` package default, `stury:engine`, and the CLI).
 
