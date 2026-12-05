@@ -2076,3 +2076,26 @@ cli_where_markup_attributes_and_jq_where :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+cli_each_parallel_deferred_errors_reused_cleanly :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// Build two >256 KiB NDJSON files that each trigger parallel worker deferred jq errors.
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 4500 {
+		if i == 2500 {
+			strings.write_string(&sb, "{\"v\":1,\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n")
+		} else {
+			fmt.sbprintf(&sb, "{{\"v\":{{\"x\":%d}},\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n", i)
+		}
+	}
+	payload := transmute([]u8)strings.to_string(sb)
+	f1 := write_tmp_file(t, dir, "a.ndjson", payload); defer delete(f1)
+	f2 := write_tmp_file(t, dir, "b.ndjson", payload); defer delete(f2)
+
+	r := invoke({"--each", "--threads", "2", "-c", ".v.x", f1, f2}); defer run_out_destroy(&r)
+	testing.expect(t, strings.contains(r.stderr, "a.ndjson:2501"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "b.ndjson:2501"), r.stderr)
+}

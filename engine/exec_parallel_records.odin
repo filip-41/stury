@@ -509,6 +509,7 @@ exec_records_coarse_parallel :: proc(
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
 			if slot.err == .No_Memory {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 				res.err, res.read_err = .No_Memory, slot.read_err
 				return res, true
 			}
@@ -516,12 +517,14 @@ exec_records_coarse_parallel :: proc(
 				res.records += slot.records
 				if len(slot.out_buf) > 0 {
 					if !emit_bytes(opts.emit, slot.out_buf[:]) {
+						if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 						res.err = .Stopped
 						return res, true
 					}
 					res.emitted += slot.emitted_items
 				}
 				if slot.err != .None {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 					res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 					return res, true
 				}
@@ -535,6 +538,7 @@ exec_records_coarse_parallel :: proc(
 					res.records += ev.recs
 					if ev.sz > 0 {
 						if !emit_bytes(opts.emit, slot.out_buf[ev.off:][:ev.sz]) {
+							if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 							res.err = .Stopped
 							return res, true
 						}
@@ -544,6 +548,7 @@ exec_records_coarse_parallel :: proc(
 					res.records += ev.recs
 				case .Bad_Record:
 					if !handle_bad_record(opts, src, ev.rec, &res) {
+						notify_worker_fallback(opts, opts.file_index, ev.rec.lo)
 						return res, true
 					}
 				case .Tainted_Rec:
@@ -555,10 +560,12 @@ exec_records_coarse_parallel :: proc(
 						merge_result(&res, sub)
 						res.reran_whole = true
 						if sub.err != .None {
+							if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 							return res, true
 						}
 						tainted_reran, tainted_rec = true, ev.rec
 					} else {
+						if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 						res.err, res.tainted = .Tainted, true
 						return res, true
 					}
@@ -566,11 +573,13 @@ exec_records_coarse_parallel :: proc(
 			}
 			if tainted_reran {
 				if tainted_rec.hi < wave_chunks[k].hi && !finish_serial_tail(dec, src, wave_chunks[k], tainted_rec.hi, tf, ro, dem, clear_partial, opts, &res) {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 					return res, true
 				}
 				continue
 			}
 			if slot.err != .None {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, wave_chunks[k + 1].lo) }
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 				return res, true
 			}

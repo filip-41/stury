@@ -2,6 +2,7 @@ package stury_tests
 
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "stury:dsv"
 import "stury:engine"
@@ -372,5 +373,38 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 		testing.expect_value(t, rs_read.err, stury.Query_Error.Read_Error)
 		testing.expect_value(t, rs_read.message, "")
 		testing.expect_value(t, rs_read.message_owned, false)
+
+		// 6d: `stury.sql_eval` `.Pipeline` early-stop in emit callback returns `.Stopped` (never `.None`).
+		pipe_prog, perr := stury.sql_compile(`SELECT id FROM input ORDER BY id`)
+		defer stury.sql_destroy_compile_error(&perr)
+		testing.expect(t, pipe_prog != nil)
+		defer stury.sql_destroy(pipe_prog)
+
+		sa_pipe := Stop_After{limit = 1}
+		rs_pipe := stury.sql_eval(pipe_prog, transmute([]u8)string("{\"id\":3}\n{\"id\":1}\n{\"id\":2}\n"), json.Spec.Json, stop_emit, &sa_pipe, {framing = .Lines})
+		defer stury.sql_eval_result_destroy(&rs_pipe)
+		testing.expect_value(t, rs_pipe.err, stury.Query_Error.Stopped)
+
+		// 6e: `stury.jq_run` `.Conditional_Whole` predicate honors external `cancel`.
+		cond_prog, cerrs := stury.jq_compile(`select((.id | tostring | length) > 0)`)
+		testing.expect_value(t, len(cerrs), 0)
+		defer stury.destroy(cond_prog)
+		cancel_flag: u32 = 0
+		Cancel_Ctx :: struct {
+			flag: ^u32,
+			seen: int,
+		}
+		cctx := Cancel_Ctx{flag = &cancel_flag}
+		rc := stury.jq_run(cond_prog, big_ndjson, json.Spec.Json, proc(ctx: rawptr, _: []u8) -> bool {
+			cc := (^Cancel_Ctx)(ctx)
+			cc.seen += 1
+			if cc.seen >= 1 {
+				sync.atomic_store(cc.flag, 1)
+			}
+			return true
+		}, &cctx, {framing = .Lines, cancel = &cancel_flag})
+		defer stury.destroy(&rc)
+		testing.expect_value(t, rc.err, stury.Query_Error.Stopped)
+		testing.expect(t, rc.cancelled)
 	}
 }

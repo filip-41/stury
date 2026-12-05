@@ -61,8 +61,9 @@ Fast_Json_Mode :: enum u8 {
 }
 
 Worker_Hooks :: struct {
-	init: proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.Allocator) -> rawptr,
-	fini: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr),
+	init:        proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.Allocator) -> rawptr,
+	fini:        proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr),
+	on_fallback: proc(parent_ctx: rawptr, discard_file_idx: int, discard_from_lo: u64),
 }
 
 Direct_Output :: enum u8 {
@@ -209,6 +210,13 @@ execute_files :: proc(
 		}
 	}
 	return total
+}
+
+@(private)
+notify_worker_fallback :: #force_inline proc(opts: ^Exec_Options, discard_file_idx: int, discard_from_lo: u64) {
+	if opts != nil && opts.workers.on_fallback != nil {
+		opts.workers.on_fallback(opts.eval_ctx, discard_file_idx, discard_from_lo)
+	}
 }
 
 @(private)

@@ -11,7 +11,7 @@ import "stury:engine"
 import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:sql"
+import "stury:stury"
 
 // ---- Routing, Direct Projection, Writer Lifecycle & Parallel File Dispatch ----
 
@@ -141,10 +141,11 @@ direct_tab_nl_emit :: proc(d: rawptr, b: []u8) -> bool {
 
 @(private)
 ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator, force_no_header := false) -> bool {
-	if !cfg.to_tabular || w.tw != nil { return true }
+	ex := cw_extra(w)
+	if !cfg.to_tabular || ex.tw != nil { return true }
 	dopts := o.dsv_out
-	if force_no_header || w.pipe_tab_headed { dopts.no_header = true }
-	hdr: []string = w.pipe_tab_header[:] if (w.pipe_tab_headed && len(w.pipe_tab_header) > 0) else nil
+	if force_no_header || ex.pipe_tab_headed { dopts.no_header = true }
+	hdr: []string = ex.pipe_tab_header[:] if (ex.pipe_tab_headed && len(ex.pipe_tab_header) > 0) else nil
 	stage, serr := new([dynamic]u8, alloc)
 	if serr != nil || stage == nil { return false }
 	stage.allocator = alloc
@@ -159,48 +160,52 @@ ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, os
 		free(stage, alloc)
 		return false
 	}
-	w.tw, w.tw_alloc, w.tw_stage = tw, alloc, stage
+	ex.tw, ex.tw_alloc, ex.tw_stage = tw, alloc, stage
 	return true
 }
 
 @(private)
 drop_tab_writer :: proc(w: ^Query_Worker, fallback_alloc: runtime.Allocator) {
 	if w == nil { return }
-	ta := w.tw_alloc if w.tw_alloc.procedure != nil else fallback_alloc
-	if w.tw != nil {
-		engine.dsv_writer_drop(w.tw)
-		free(w.tw, ta)
-		w.tw = nil
+	ex := cw_extra(w)
+	if ex == nil { return }
+	ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else fallback_alloc
+	if ex.tw != nil {
+		engine.dsv_writer_drop(ex.tw)
+		free(ex.tw, ta)
+		ex.tw = nil
 	}
-	if w.tw_stage != nil {
-		delete(w.tw_stage^)
-		free(w.tw_stage, ta)
-		w.tw_stage = nil
+	if ex.tw_stage != nil {
+		delete(ex.tw_stage^)
+		free(ex.tw_stage, ta)
+		ex.tw_stage = nil
 	}
-	w.tw_alloc = {}
+	ex.tw_alloc = {}
 }
 
 @(private)
 ensure_render_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
-	if cfg.to_render == .None || w.rtw != nil { return true }
+	ex := cw_extra(w)
+	if cfg.to_render == .None || ex.rtw != nil { return true }
 	rtw := new(Render_Table_Writer, alloc)
 	if !render_table_writer_start(rtw, cfg.to_render, o, out_stream_writer(osink), alloc) {
 		free(rtw, alloc)
 		return false
 	}
-	w.rtw = rtw
+	ex.rtw = rtw
 	return true
 }
 
 @(private)
 ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
-	if !cfg.to_columnar || w.cw != nil { return true }
+	ex := cw_extra(w)
+	if !cfg.to_columnar || ex.cw != nil { return true }
 	cw := new(Columnar_Writer, alloc)
 	if !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(o.budget.depth), out_stream_writer(osink), alloc) {
 		free(cw, alloc)
 		return false
 	}
-	w.cw = cw
+	ex.cw = cw
 	return true
 }
 
@@ -219,11 +224,13 @@ report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stder
 
 @(private)
 finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	if w == nil || w.tw == nil { return EXIT_OK }
-	ta := w.tw_alloc if w.tw_alloc.procedure != nil else alloc
-	tw := w.tw
-	stage := w.tw_stage
-	w.tw, w.tw_alloc, w.tw_stage = nil, {}, nil
+	if w == nil { return EXIT_OK }
+	ex := cw_extra(w)
+	if ex == nil || ex.tw == nil { return EXIT_OK }
+	ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else alloc
+	tw := ex.tw
+	stage := ex.tw_stage
+	ex.tw, ex.tw_alloc, ex.tw_stage = nil, {}, nil
 	_, err := engine.dsv_writer_end(tw)
 	free(tw, ta)
 	defer if stage != nil {
@@ -243,37 +250,39 @@ finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wri
 
 @(private)
 finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, flush_render := true) -> int {
+	ex := cw_extra(w)
+	sh := sh_of(w)
 	code := EXIT_OK
-	if w.tw != nil {
+	if ex.tw != nil {
 		code = finish_tab_writer(w, osink, stderr_w, alloc)
 	}
-	if w.rtw != nil {
-		ra := w.rtw.allocator if w.rtw.allocator.procedure != nil else alloc
+	if ex.rtw != nil {
+		ra := ex.rtw.allocator if ex.rtw.allocator.procedure != nil else alloc
 		if flush_render {
-			rcode := report_writer_end_err(render_table_writer_end(w.rtw), osink, stderr_w, alloc)
+			rcode := report_writer_end_err(render_table_writer_end(ex.rtw), osink, stderr_w, alloc)
 			if rcode != EXIT_OK && code == EXIT_OK { code = rcode }
 		} else {
-			render_table_writer_drop(w.rtw)
+			render_table_writer_drop(ex.rtw)
 		}
-		free(w.rtw, ra)
-		w.rtw = nil
+		free(ex.rtw, ra)
+		ex.rtw = nil
 	}
-	flush_col := flush_render && (w.shared == nil || sync.atomic_load(&w.shared.had_any_err) == 0)
-	if w.cw == nil && flush_col && w.shared != nil && w.shared.cfg != nil && w.shared.cfg.to_columnar {
-		if !ensure_columnar_writer(w.shared.o, w.shared.cfg, w, osink, alloc) {
+	flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)
+	if ex.cw == nil && flush_col && sh != nil && sh.cfg != nil && sh.cfg.to_columnar {
+		if !ensure_columnar_writer(sh.o, sh.cfg, w, osink, alloc) {
 			if code == EXIT_OK { code = EXIT_RUNTIME }
 		}
 	}
-	if w.cw != nil {
-		ca := w.cw.allocator if w.cw.allocator.procedure != nil else alloc
+	if ex.cw != nil {
+		ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
 		if flush_col {
-			ccode := report_writer_end_err(columnar_writer_end(w.cw), osink, stderr_w, alloc)
+			ccode := report_writer_end_err(columnar_writer_end(ex.cw), osink, stderr_w, alloc)
 			if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
 		} else {
-			columnar_writer_drop(w.cw)
+			columnar_writer_drop(ex.cw)
 		}
-		free(w.cw, ca)
-		w.cw = nil
+		free(ex.cw, ca)
+		ex.cw = nil
 	}
 	return code
 }
@@ -290,15 +299,14 @@ flush_and_teardown :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wr
 	return code
 }
 
-// ---- Unified Engine Execution Helper (JQ & JSONPath) ----
+// ---- Unified Engine Execution Helper (JQ, JSONPath & SQL via `stury.Query_Session`) ----
 
 @(private = "file")
-make_exec_opts :: proc(
+make_session_exec_opts :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
 	plan: ^query.Plan,
 	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
 	emit: engine.Emitter,
 	ro: tape.Options,
 	runner: ^tape.Runner,
@@ -308,101 +316,27 @@ make_exec_opts :: proc(
 	fidx: int,
 	disp: string,
 	allow_direct_tab := true,
-) -> engine.Exec_Options {
-	if sh.is_jp {
-		return {
-			eval                 = eval_jp_doc,
-			eval_ctx             = worker,
-			workers              = {init = worker_hook_init, fini = worker_hook_fini},
-			emit                 = emit,
-			read                 = ro,
-			runner               = runner,
-			direct_out           = direct_out_of(o, o.to_spec),
-			direct_csv_header    = !o.dsv_out.no_header,
-			direct_append_nl     = !cfg.to_tabular,
-			eval_ctx_thread_safe = true,
-			rerun_whole_on_taint = true,
-			need_record_index    = false,
-			file_index           = fidx,
-			file_path            = disp,
-			allocator            = sh.budget_alloc,
-		}
-	}
-	if sh.is_sql {
-		direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
-		direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
-		coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
-		has_each := sh.sql_prog.doc_plan.hints.split.kind == .Stream
-		has_pred := plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op == .None
-		fast_main := sh.fast_json if (sh.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && plan.hints.conditional.cmp.op != .None) else .None
-		return {
-			eval                 = eval_sql_doc,
-			eval_ctx             = worker,
-			eval_each            = eval_sql_each if has_each else nil,
-			eval_each_ctx        = worker if has_each else nil,
-			pred_eval            = eval_sql_pred if has_pred else nil,
-			pred_ctx             = sh if has_pred else nil,
-			direct_tabular_cond  = direct_tab_cond,
-			on_bad_record        = bad_cb if skip_active else nil,
-			bad_ctx              = bad_ctx,
-			workers              = {init = worker_hook_init, fini = worker_hook_fini},
-			emit                 = emit,
-			read                 = ro,
-			runner               = runner,
-			direct_out           = direct_out_of(o, o.to_spec),
-			direct_csv_header    = !o.dsv_out.no_header,
-			skip_bad             = skip_active,
-			fast_json            = fast_main,
-			coalesce_emit        = coalesce,
-			direct_append_nl     = true,
-			eval_ctx_thread_safe = true,
-			rerun_whole_on_taint = true,
-			need_record_index    = false,
-			file_index           = fidx,
-			file_path            = disp,
-			allocator            = sh.budget_alloc,
-		}
-	}
+) -> stury.Session_Exec_Options {
 	direct_tab_ok := allow_direct_tab && cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) && !o.exit_status && !o.where_mode
 	direct_tab_cond := direct_tab_ok && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0
 	coalesce := (!cfg.to_tabular || direct_tab_ok) && !cfg.to_non_json && cfg.to_render == .None && !o.unbuffered && !o.each
 	sp_hint := &plan.hints.split if plan != nil else nil
-	has_count := sh.each_prog != nil && sp_hint != nil && sp_hint.kind == .Length && sp_hint.has_each
-	fast_each := sh.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
-	collect_compact := sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && o.compact && is_plain_json_output(o, cfg)
-	need_idx := sh.need_record_index
-	fast_main := sh.fast_json if (sh.ident_main || (plan != nil && plan.hints.conditional.active && (plan.hints.conditional.cmp.op != .None || plan.hints.conditional.num_pred.active))) else .None
+	collect_compact := sh.lang == .Jq && sp_hint != nil && sp_hint.kind == .Collect && !sp_hint.has_tail && sh.collect_each && !o.raw && o.compact && is_plain_json_output(o, cfg)
 	return {
-		eval                  = eval_jq_doc,
-		eval_ctx              = worker,
-		eval_each             = eval_jq_each if sh.each_prog != nil else nil,
-		eval_each_ctx         = worker if sh.each_prog != nil else nil,
-		eval_each_count       = eval_jq_each_count if has_count else nil,
-		emit_spine_length     = emit_jq_spine_length if has_count else nil,
-		pred_eval             = eval_jq_pred if sh.pred_prog != nil else nil,
-		pred_ctx              = sh if sh.pred_prog != nil else nil,
-		direct_tabular_cond   = direct_tab_cond,
-		spine_collect         = eval_spine_collect if sh.tail_prog != nil else nil,
-		on_bad_record         = bad_cb if skip_active else nil,
-		bad_ctx               = bad_ctx,
-		workers               = {init = worker_hook_init, fini = worker_hook_fini},
-		emit                  = emit,
 		read                  = ro,
 		runner                = runner,
+		emit                  = emit,
 		direct_out            = direct_out_of(o, o.to_spec),
 		direct_csv_header     = !o.dsv_out.no_header,
-		skip_bad              = skip_active,
-		fast_json             = fast_main,
-		fast_json_each        = fast_each,
+		direct_append_nl      = !cfg.to_tabular if sh.lang == .Jsonpath else true,
+		direct_tabular_cond   = direct_tab_cond,
 		coalesce_emit         = coalesce,
-		direct_append_nl      = true,
 		spine_collect_compact = collect_compact,
-		eval_ctx_thread_safe  = true,
-		rerun_whole_on_taint  = true,
-		need_record_index     = need_idx,
+		skip_bad              = skip_active,
+		on_bad_record         = bad_cb if skip_active else nil,
+		bad_ctx               = bad_ctx,
 		file_index            = fidx,
 		file_path             = disp,
-		allocator             = sh.budget_alloc,
 	}
 }
 
@@ -440,11 +374,9 @@ exec_query_dups_first :: proc(
 		return {err = .Write_Error}
 	}
 	e, _ := engine.entry_of_spec(sp)
-	skip_active := !sh.is_jp && (o.skip_bad || eff_fr == .Seq)
-	eval_one_doc :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-		if sh.is_jp { return eval_jp_doc(worker, doc, meta, emit) }
-		if sh.is_sql { return eval_sql_doc(worker, doc, meta, emit) }
-		return eval_jq_doc(worker, doc, meta, emit)
+	skip_active := sh.lang != .Jsonpath && (o.skip_bad || eff_fr == .Seq)
+	eval_one_doc :: proc(worker: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		return stury.session_eval_doc(worker, doc, meta, emit)
 	}
 
 	if e.tabular || .Columnar_Buffered_Write in e.caps {
@@ -466,26 +398,27 @@ exec_query_dups_first :: proc(
 		if cs != .Ok { return {err = .Failed} }
 		defer query.cursor_close(&c)
 		rec_idx := u64(0)
+		ex := cw_extra(worker)
 		for {
 			ck, row_v, more, ns := query.cursor_next(&worker.h, &c)
 			if ns != .Ok || !more { break }
 			query.release(&worker.h, ck)
 			meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = rec_idx}
-			worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = disp, disp, i64(rec_idx) + 2
+			ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, i64(rec_idx) + 2
 			ee: engine.Exec_Error
-			if sh.is_jp {
-				ee = eval_jp_value(worker, row_v, meta, emit)
+			if sh.lang == .Jsonpath {
+				ee = stury.session_eval_jp_value(worker, row_v, meta, emit)
 				query.release(&worker.h, row_v)
-			} else if sh.is_sql {
-				ee = eval_sql_value(worker, row_v, true, meta, emit)
+			} else if sh.lang == .Sql {
+				ee = stury.session_eval_sql_value(worker, row_v, true, meta, emit)
 				query.release(&worker.h, row_v)
 			} else {
-				ee = run_prog_on_value(worker, &worker.run, row_v, meta, emit, cfg, true)
+				ee = stury.session_run_jq_value(worker, &worker.run, row_v, meta, emit, true)
 				if ee == .Failed {
 					report_jq_record_error(sh, worker, meta, true)
 					ee = .None
 				} else {
-					merge_worker_outcome(sh, worker, order_key_of(meta), ee, true, rec_failed = false)
+					stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
 				}
 			}
 			res.records += 1
@@ -534,7 +467,7 @@ exec_query_dups_first :: proc(
 				return {err = .Read_Error, read_err = berr, bad_records = res.bad_records}
 			}
 			meta := engine.Record_Meta{file_index = fidx, file_path = disp, lo = rinfo.lo, hi = rinfo.hi, record_index = res.records, raw_bytes = rec}
-			ee := eval_one_doc(sh, worker, &doc, meta, emit)
+			ee := eval_one_doc(worker, &doc, meta, emit)
 			tape.destroy_document(&doc)
 			res.records += 1
 			if ee != .None {
@@ -554,7 +487,7 @@ exec_query_dups_first :: proc(
 	}
 	defer tape.destroy_document(&doc)
 	meta := engine.Record_Meta{file_index = fidx, file_path = disp, lo = 0, hi = u64(len(b)), record_index = 0, raw_bytes = b}
-	ee := eval_one_doc(sh, worker, &doc, meta, emit)
+	ee := eval_one_doc(worker, &doc, meta, emit)
 	return {err = ee, records = 1}
 }
 
@@ -582,26 +515,27 @@ exec_query_on_bytes :: proc(
 ) -> (res: engine.Exec_Result, pin_code: int) {
 	ro := read_opts_of(o, sp, runner)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
-	worker.file_name = disp
-	worker.cur_src = b
-	worker.cur_src_last_nl = bytes.last_index_byte(b, '\n') if sh.need_record_index else -1
-	worker.line_scan_pos = 0
-	worker.line_scan_nl = 0
-	if !sh.is_jp && !sh.is_sql {
-		worker.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
+	ex := cw_extra(worker)
+	ex.file_name = disp
+	ex.cur_src = b
+	ex.cur_src_last_nl = bytes.last_index_byte(b, '\n') if sh.need_record_index else -1
+	ex.line_scan_pos = 0
+	ex.line_scan_nl = 0
+	if sh.lang == .Jq {
+		ex.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc}
 	}
 	eff_plan := plan
 	has_each_cb := sh.each_prog != nil
 	has_pred_cb := sh.pred_prog != nil
-	if sh.is_sql {
+	if sh.lang == .Sql {
 		is_rec_fr := fr == .Lines || fr == .Seq || fr == .Elements || fr == .Members
-		eff_plan = sql.plan_for_framing(sh.sql_prog, is_rec_fr)
+		eff_plan = stury.sql_plan_for_framing(sh.sql_prog, is_rec_fr)
 		has_each_cb = sh.sql_prog.doc_plan.hints.split.kind == .Stream
 		has_pred_cb = eff_plan.hints.conditional.active && eff_plan.hints.conditional.cmp.op == .None
 	}
-	tab_headed := cfg.to_tabular && worker.tw != nil && engine.dsv_writer_headed(worker.tw)
+	tab_headed := cfg.to_tabular && ex.tw != nil && engine.dsv_writer_headed(ex.tw)
 	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed)
-	if sh.is_sql {
+	if sh.lang == .Sql {
 		worker.sql_framed = eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Elements || eff_fr == .Members
 		worker.sql_reset_on_taint = eff_fr == .Single && fidx == 0
 		// Avoid partial-scan taint on 2nd+ single-doc files in a multi-file SQL pipeline (never wipe file 0 rows!).
@@ -638,16 +572,16 @@ exec_query_on_bytes :: proc(
 		return exec_query_dups_first(o, cfg, sh, worker, osink, emit, qw, b, disp, sp, eff_fr, ro, fidx, stderr_w, alloc), EXIT_OK
 	}
 
-	direct_tab_ok := can_direct_tabular_route(o, cfg, eff_plan, sp, total_files) && (worker.tw == nil || !engine.dsv_writer_headed(worker.tw))
+	direct_tab_ok := can_direct_tabular_route(o, cfg, eff_plan, sp, total_files) && (ex.tw == nil || !engine.dsv_writer_headed(ex.tw))
 	use_direct := dec.kind == .Projection_Direct || (dec.kind == .Conditional_Whole && direct_tab_ok)
-	if use_direct && cfg.to_tabular && worker.tw != nil && total_files == 1 && !engine.dsv_writer_headed(worker.tw) {
+	if use_direct && cfg.to_tabular && ex.tw != nil && total_files == 1 && !engine.dsv_writer_headed(ex.tw) {
 		_ = finish_tab_writer(worker, osink, stderr_w, alloc)
 	}
 	if !use_direct && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return {err = .Write_Error}, EXIT_OK
 	}
 
-	skip_active := !sh.is_jp && (o.skip_bad || eff_fr == .Seq)
+	skip_active := sh.lang != .Jsonpath && (o.skip_bad || eff_fr == .Seq)
 	bad_cb :: proc(ctx: rawptr, bad: tape.Bad_Record) -> bool {
 		qc := (^Quarantine_Bad_Ctx)(ctx)
 		qc.bad_cnt += 1
@@ -658,7 +592,6 @@ exec_query_on_bytes :: proc(
 			if lo < qc.scan_off {
 				qc.scan_off, qc.rec_seen = 0, 0
 			}
-			// Count non-blank lines in qc.src[qc.scan_off:lo].
 			p := qc.scan_off
 			for p < lo {
 				nl := bytes.index_byte(qc.src[p:lo], '\n')
@@ -679,14 +612,13 @@ exec_query_on_bytes :: proc(
 		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stderr_w = stderr_w, alloc = alloc}
 	}
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
-	eopts := make_exec_opts(o, cfg, eff_plan, sh, worker, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok)
-	res = engine.execute(eff_plan, &dec, b, eopts)
+	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok)
+	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
 	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
-	final_direct := dec.kind == .Projection_Direct
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
 		if f, is_f := res.read_err.(tape.Fault); is_f && f.kind == .Bad_Char {
-			if sh.is_sql {
+			if sh.lang == .Sql {
 				worker.sql_reset_on_taint = false
 			}
 			dec2 := decide_concat_fallback(o, cfg, eff_plan, sp, runner, len(b), total_files, has_each_cb, has_pred_cb, tab_headed)
@@ -698,30 +630,11 @@ exec_query_on_bytes :: proc(
 			if !use_direct2 && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 				return {err = .Write_Error}, EXIT_OK
 			}
-			eopts2 := eopts
-			eopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
-			res = engine.execute(eff_plan, &dec2, b, eopts2)
+			sopts2 := sopts
+			sopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
+			res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec2, b, sopts2)
 			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
-			final_direct = use_direct2
 		}
-	}
-	// If `Projection_Direct` emitted later record(s) without calling `eval_jq_doc`, update exit status and clear stale `last_was_err`.
-	if (res.err == .None || res.err == .Stopped) && final_direct {
-		sync.mutex_lock(&sh.merge_lock)
-		m := &sh.merge
-		if res.emitted > 0 {
-			m.total_emitted += res.emitted
-		}
-		if res.has_last {
-			m.has_last = true
-			m.last_falsy = res.last_falsy
-		}
-		if res.emitted > 0 && m.has_last_rec && m.last_was_err {
-			if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && (m.last_rec_key.rec_idx + 1 < res.records || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(b)) && len(bytes.trim_space(b[m.last_rec_hi:])) > 0))) {
-				m.last_was_err = false
-			}
-		}
-		sync.mutex_unlock(&sh.merge_lock)
 	}
 	if pin_active && !pin_applied {
 		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc); pcode != EXIT_OK { return {}, pcode }
@@ -860,15 +773,15 @@ try_run_files_parallel :: proc(
 	}
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		has_each_cb := sh.sql_prog.doc_plan.hints.split.kind == .Stream if sh.is_sql else (sh.each_prog != nil)
-		has_pred_cb := (plan_ptr.hints.conditional.active && plan_ptr.hints.conditional.cmp.op == .None) if sh.is_sql else (sh.pred_prog != nil)
+		has_each_cb := sh.sql_prog.doc_plan.hints.split.kind == .Stream if sh.lang == .Sql else (sh.each_prog != nil)
+		has_pred_cb := (plan_ptr.hints.conditional.active && plan_ptr.hints.conditional.cmp.op == .None) if sh.lang == .Sql else (sh.pred_prog != nil)
 		fdec, _ := decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
 		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc); pcode != EXIT_OK { return pcode, true }
 	}
 	ro := read_opts_of(o, finputs[0].spec, runner)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
-	f_eopts := make_exec_opts(o, cfg, plan_ptr, sh, worker, emit, ro, runner, nil, nil, false, 0, "")
-	res := engine.execute_files(plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc}, f_eopts)
+	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "")
+	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, where_mode = o.where_mode, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = cfg.one_doc}, f_sopts)
 	if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w), true }
 	flush_deferred_errs(sh, osink, stderr_w)
 	err_fi := finputs[0]

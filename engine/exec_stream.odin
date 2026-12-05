@@ -331,6 +331,7 @@ exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Opti
 
 	if r.err == .Tainted {
 		if r.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+			notify_worker_fallback(opts, opts.file_index, 0)
 			wres := exec_whole(dec, src, opts)
 			wres.reran_whole = true
 			return wres

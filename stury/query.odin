@@ -3,7 +3,6 @@ package stury
 import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
-import "core:sync"
 import "stury:engine"
 import "stury:jq"
 import "stury:jsonpath"
@@ -38,7 +37,7 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	w.prog = inner
 	w.allocator = allocator
 	if len(errors) == 0 {
-		w.plan = jq.analyze(inner, {}, allocator)
+		w.plan = jq.analyze(inner, {materialize_each = true}, allocator)
 		w.has_plan = true
 	}
 	return w, errors
@@ -263,11 +262,6 @@ clamp_depth :: #force_inline proc "contextless" (d: u32) -> int {
 }
 
 @(private = "file")
-memory_err_kind :: #force_inline proc "contextless" (budget: tape.Budget) -> Query_Error {
-	return .Exceeded if budget.memory > 0 else .No_Memory
-}
-
-@(private = "file")
 query_route :: proc(
 	plan: ^query.Plan,
 	spec: Spec,
@@ -296,193 +290,7 @@ query_route :: proc(
 	return
 }
 
-@(private = "file")
-classify_write_fail :: proc(h: ^query.Heap, budget: tape.Budget) -> (Query_Error, engine.Exec_Error) {
-	e := query.take_error(h)
-	defer query.destroy_error(h, &e)
-	if e.kind == .Memory {
-		k := memory_err_kind(budget)
-		return k, .Failed if k == .Exceeded else .No_Memory
-	}
-	if e.kind == .Depth || e.kind == .Budget {
-		return .Exceeded, .Failed
-	}
-	return .Write_Error, .Write_Error
-}
-
-@(private = "file")
-Query_Eval_Base :: struct {
-	budget:     tape.Budget,
-	alloc:      runtime.Allocator,
-	emit:       engine.Emitter,
-	buf:        [dynamic]u8,
-	err_kind:   Query_Error,
-	write_fail: bool,
-}
-
-@(private = "file")
-emit_query_value :: proc(base: ^Query_Eval_Base, h: ^query.Heap, v: query.Value) -> bool {
-	defer query.release(h, v)
-	clear(&base.buf)
-	if query.write_json(h, &base.buf, v) != .Ok {
-		base.write_fail = true
-		return false
-	}
-	return engine.emit_bytes(base.emit, base.buf[:])
-}
-
-@(private = "file")
-open_eval_doc :: proc(base: ^Query_Eval_Base, h: ^query.Heap, doc: ^tape.Document, emit: engine.Emitter) -> (val: query.Value, err: engine.Exec_Error) {
-	base.emit, base.write_fail, base.err_kind = emit, false, .None
-	h.tainted = false
-	query.clear_error(h)
-	v, status := query.document_value(h, doc^, owned = false)
-	if status != .Ok {
-		base.err_kind = memory_err_kind(base.budget)
-		return {}, .Failed if base.err_kind == .Exceeded else .No_Memory
-	}
-	return v, .None
-}
-
-@(private = "file")
-finish_stopped :: proc(base: ^Query_Eval_Base, h: ^query.Heap) -> engine.Exec_Error {
-	if !base.write_fail {
-		return .Stopped
-	}
-	k, ee := classify_write_fail(h, base.budget)
-	base.err_kind = k
-	return ee
-}
-
-@(private = "file")
-Jq_Eval_State :: struct {
-	base:           Query_Eval_Base,
-	prog:           ^jq.Program,
-	hooks:          jq.Hooks,
-	h:              query.Heap,
-	run:            jq.Run,
-	ready:          bool,
-	cancel:         ^u32,
-	cancelled:      bool,
-	err_msg:        string,
-	err_owned:      bool,
-	err_lock:       sync.Mutex,
-	err_worker_idx: int,
-}
-
-@(private = "file")
-jq_worker_init :: proc(parent_ctx: rawptr, _: int, alloc: runtime.Allocator) -> rawptr {
-	parent := (^Jq_Eval_State)(parent_ctx)
-	w, aerr := new(Jq_Eval_State, alloc)
-	if aerr != nil {
-		return nil
-	}
-	w.base = {budget = parent.base.budget, alloc = alloc}
-	w.base.buf.allocator = alloc
-	w.prog = parent.prog
-	w.cancel = parent.cancel
-	return rawptr(w)
-}
-
-@(private = "file")
-jq_worker_fini :: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr) {
-	if worker_ctx == nil {
-		return
-	}
-	parent := (^Jq_Eval_State)(parent_ctx)
-	w := (^Jq_Eval_State)(worker_ctx)
-	if w.base.err_kind != .None || w.cancelled || len(w.err_msg) > 0 {
-		sync.mutex_guard(&parent.err_lock)
-		if worker_idx < parent.err_worker_idx {
-			parent.err_worker_idx = worker_idx
-			parent.base.err_kind = w.base.err_kind
-			parent.base.write_fail = w.base.write_fail
-			parent.cancelled = w.cancelled
-			if parent.err_owned && len(parent.err_msg) > 0 {
-				delete(parent.err_msg, w.base.alloc)
-			}
-			parent.err_msg, parent.err_owned = w.err_msg, w.err_owned
-			w.err_msg, w.err_owned = "", false
-		}
-	}
-	if w.err_owned && len(w.err_msg) > 0 {
-		delete(w.err_msg, w.base.alloc)
-	}
-	if w.ready {
-		jq.run_destroy(&w.run)
-		query.heap_destroy(&w.h)
-	}
-	delete(w.base.buf)
-	free(w, w.base.alloc)
-}
-
-@(private = "file")
-jq_value_sink :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
-	return emit_query_value(&((^Jq_Eval_State)(data)).base, h, v)
-}
-
-@(private = "file")
-jq_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	if ctx == nil {
-		return .No_Memory
-	}
-	st := (^Jq_Eval_State)(ctx)
-	if !st.ready {
-		query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
-		st.hooks = jq.Hooks{markup = engine.markup_hook, parse_json = engine.parse_json_hook}
-		steps := int(min(st.base.budget.steps, u64(max(int))))
-		if st.cancel != nil {
-			jq.run_init(&st.run, st.prog, &st.h, nil, &st.hooks, jq.Run_Options{steps = steps, cancel = st.cancel})
-		} else {
-			jq.run_init(&st.run, st.prog, &st.h, nil, &st.hooks, steps)
-		}
-		st.ready = true
-	}
-	input, open_err := open_eval_doc(&st.base, &st.h, doc, emit)
-	if open_err != .None {
-		return open_err
-	}
-
-	end := jq.run_value(&st.run, input, jq_value_sink, st)
-	if jq.run_cancelled(&st.run) {
-		st.cancelled = true
-		st.base.err_kind = .Stopped
-		return .Stopped
-	}
-	switch end {
-	case .Done:
-		return .None
-	case .Stopped:
-		return finish_stopped(&st.base, &st.h)
-	case .Halted:
-		st.base.err_kind = .Halted
-		return .Halted
-	case .Tainted:
-		return .Tainted
-	case .Failed:
-		e := query.take_error(&st.h)
-		defer query.destroy_error(&st.h, &e)
-		switch e.kind {
-		case .Memory:
-			st.base.err_kind = memory_err_kind(st.base.budget)
-		case .Budget, .Depth:
-			st.base.err_kind = .Exceeded
-		case .None, .Raised, .Zero_Divisor, .Types, .Range, .Parse, .Pattern:
-			st.base.err_kind = .Failed
-		}
-		if st.err_owned && len(st.err_msg) > 0 {
-			delete(st.err_msg, st.base.alloc)
-			st.err_msg, st.err_owned = "", false
-		}
-		if msg := jq.error_message(&st.h, &e, st.base.alloc); len(msg) > 0 {
-			st.err_msg, st.err_owned = msg, true
-		}
-		return .No_Memory if st.base.err_kind == .No_Memory else .Failed
-	}
-	return .None
-}
-
-// Runs compiled jq program `prog` against `src` in `spec` using `engine` routing and emits compact JSON outputs to `emit`.
+// Runs compiled jq program `prog` against `src` in `spec` using `Query_Session` routing and emits compact JSON outputs to `emit`.
 // Caller frees any owned error message with `jq_run_result_destroy(&res)`.
 @(require_results)
 jq_run :: proc(
@@ -515,151 +323,79 @@ jq_run :: proc(
 		return res
 	}
 	defer if owned_src { delete(eff_src, allocator) }
+
 	serial_eval := merged_budget.memory > 0 || merged_budget.steps > 0
-	eff_read, dec := query_route(&prog.plan.contract, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
+	s: Query_Session
+	session_init_jq(&s, prog.prog, &prog.plan, {
+		budget = merged_budget,
+		cancel = opts.cancel,
+	}, allocator)
+	defer session_destroy(&s)
 
-	st := Jq_Eval_State {
-		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
-		prog           = prog.prog,
-		cancel         = opts.cancel,
-		err_worker_idx = max(int),
-	}
-	defer {
-		if st.ready {
-			jq.run_destroy(&st.run)
-			query.heap_destroy(&st.h)
-		}
-		delete(st.base.buf)
-	}
+	eff_read, dec := query_route(
+		&prog.plan.contract,
+		spec,
+		opts.framing,
+		opts.read,
+		opts.budget,
+		len(eff_src),
+		disable_direct_extra = opts.cancel != nil,
+		has_pred_cb = s.pred_prog != nil,
+		serial_eval_ctx = serial_eval,
+		disable_spine_parallel = s.each_prog == nil,
+	)
 
-	wh := engine.Worker_Hooks{init = jq_worker_init, fini = jq_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(&prog.plan.contract, &dec, eff_src, {
-		eval                 = jq_eval_doc_cb,
-		eval_ctx             = rawptr(&st),
-		workers              = wh,
-		emit                 = {fn = emit, data = emit_ctx},
-		read                 = eff_read,
-		runner               = eff_read.runner,
-		rerun_whole_on_taint = true,
-		allocator            = allocator,
+	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	if !wok {
+		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
+		return res
+	}
+	defer session_free_worker(w)
+
+	eres := session_execute_bytes(&s, w, &prog.plan.contract, &dec, eff_src, {
+		read            = eff_read,
+		runner          = eff_read.runner,
+		emit            = {fn = emit, data = emit_ctx},
+		disable_workers = serial_eval,
 	})
 	res.emitted, res.read_err = eres.emitted, eres.read_err
-	res.err = map_exec_error(eres, st.base.err_kind)
+	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
+	res.err = map_exec_error(eres, inner_kind, merged_budget)
 	if eres.err == .Failed || eres.err == .Write_Error {
-		res.message, res.message_owned = st.err_msg, st.err_owned
-	} else if st.err_owned && len(st.err_msg) > 0 {
-		delete(st.err_msg, allocator)
+		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
+		if len(err_msg) > 0 {
+			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil {
+				res.message, res.message_owned = cl, true
+			}
+		}
 	}
 	if eres.err == .Stopped {
-		res.cancelled = st.cancelled && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
+		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
 	}
 	return res
 }
 
 @(private = "file")
-Jsonpath_Eval_State :: struct {
-	base:           Query_Eval_Base,
-	prog:           ^jsonpath.Program,
-	h:              query.Heap,
-	ready:          bool,
-	want_paths:     bool,
-	user_emit:      Jsonpath_Emit_Proc,
-	user_ctx:       rawptr,
-	cur_norm_path:  string,
-	err_lock:       sync.Mutex,
-	err_worker_idx: int,
+Jp_Api_Emit_Ctx :: struct {
+	fn:        Jsonpath_Emit_Proc,
+	data:      rawptr,
+	norm_path: string,
 }
 
 @(private = "file")
-jsonpath_worker_init :: proc(parent_ctx: rawptr, _: int, alloc: runtime.Allocator) -> rawptr {
-	parent := (^Jsonpath_Eval_State)(parent_ctx)
-	w, aerr := new(Jsonpath_Eval_State, alloc)
-	if aerr != nil {
-		return nil
-	}
-	w.base = {budget = parent.base.budget, alloc = alloc}
-	w.base.buf.allocator = alloc
-	w.prog = parent.prog
-	w.want_paths = parent.want_paths
-	return rawptr(w)
+jp_api_bridge_emit :: proc(data: rawptr, bytes: []u8) -> bool {
+	c := (^Jp_Api_Emit_Ctx)(data)
+	return c.fn == nil || c.fn(c.data, bytes, c.norm_path)
 }
 
 @(private = "file")
-jsonpath_worker_fini :: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr) {
-	if worker_ctx == nil {
-		return
-	}
-	parent := (^Jsonpath_Eval_State)(parent_ctx)
-	w := (^Jsonpath_Eval_State)(worker_ctx)
-	if w.base.err_kind != .None {
-		sync.mutex_guard(&parent.err_lock)
-		if worker_idx < parent.err_worker_idx {
-			parent.err_worker_idx = worker_idx
-			parent.base.err_kind = w.base.err_kind
-			parent.base.write_fail = w.base.write_fail
-		}
-	}
-	if w.ready {
-		query.heap_destroy(&w.h)
-	}
-	delete(w.base.buf)
-	free(w, w.base.alloc)
+jp_api_value_emit :: proc(ctx: rawptr, w: ^Query_Worker, v: query.Value, _: engine.Record_Meta, emit: engine.Emitter, norm_path: string, _: bool, _: bool) -> engine.Exec_Error {
+	c := (^Jp_Api_Emit_Ctx)(ctx)
+	c.norm_path = norm_path
+	return emit_compact_json_value(w, v, emit)
 }
 
-@(private = "file")
-jsonpath_bridge_emit :: proc(data: rawptr, bytes: []u8) -> bool {
-	st := (^Jsonpath_Eval_State)(data)
-	return st.user_emit == nil || st.user_emit(st.user_ctx, bytes, st.cur_norm_path)
-}
-
-@(private = "file")
-jsonpath_value_sink :: proc(data: rawptr, v: query.Value, norm_path: string) -> bool {
-	st := (^Jsonpath_Eval_State)(data)
-	st.cur_norm_path = norm_path
-	return emit_query_value(&st.base, &st.h, v)
-}
-
-@(private = "file")
-jsonpath_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	if ctx == nil {
-		return .No_Memory
-	}
-	st := (^Jsonpath_Eval_State)(ctx)
-	st.cur_norm_path = ""
-	if !st.ready {
-		query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
-		st.ready = true
-	}
-	root, open_err := open_eval_doc(&st.base, &st.h, doc, emit)
-	if open_err != .None {
-		return open_err
-	}
-	defer query.release(&st.h, root)
-
-	switch jsonpath.eval(st.prog, &st.h, root, jsonpath_value_sink, st, {want_paths = st.want_paths, budget = st.base.budget}) {
-	case .Done:
-		return .None
-	case .Stopped:
-		return finish_stopped(&st.base, &st.h)
-	case .Tainted:
-		return .Tainted
-	case .Exceeded:
-		st.base.err_kind = .Exceeded
-		return .Failed
-	case .Failed:
-		e := query.take_error(&st.h)
-		defer query.destroy_error(&st.h, &e)
-		if e.kind == .Memory {
-			st.base.err_kind = memory_err_kind(st.base.budget)
-			return .Failed if st.base.err_kind == .Exceeded else .No_Memory
-		}
-		st.base.err_kind = .Failed
-		return .Failed
-	}
-	return .None
-}
-
-// Evaluates compiled RFC 9535 JSONPath `prog` against `src` in `spec` using `engine` routing,
+// Evaluates compiled RFC 9535 JSONPath `prog` against `src` in `spec` using `Query_Session` routing,
 // emitting compact JSON values and optional normalized paths through `engine`'s guarded emitter to `emit`.
 @(require_results)
 jsonpath_eval :: proc(
@@ -676,7 +412,6 @@ jsonpath_eval :: proc(
 		return res
 	}
 
-	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
 	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
 	if derr != .None {
@@ -684,292 +419,39 @@ jsonpath_eval :: proc(
 		return res
 	}
 	defer if owned_src { delete(eff_src, allocator) }
+
+	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
 	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0
 	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths, serial_eval_ctx = serial_eval, disable_spine_parallel = true)
 
-	st := Jsonpath_Eval_State {
-		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
-		prog           = prog,
-		want_paths     = opts.want_paths,
-		user_emit      = emit,
-		user_ctx       = emit_ctx,
-		err_worker_idx = max(int),
-	}
-	defer {
-		if st.ready {
-			query.heap_destroy(&st.h)
-		}
-		delete(st.base.buf)
-	}
+	jctx := Jp_Api_Emit_Ctx{fn = emit, data = emit_ctx}
+	s: Query_Session
+	hooks := Session_Hooks{ctx = &jctx, value_emit = jp_api_value_emit} if opts.want_paths else Session_Hooks{}
+	session_init_jsonpath(&s, prog, {
+		budget     = merged_budget,
+		want_paths = opts.want_paths,
+		hooks      = hooks,
+	}, allocator)
+	defer session_destroy(&s)
 
-	wh := engine.Worker_Hooks{init = jsonpath_worker_init, fini = jsonpath_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(&prog.plan, &dec, eff_src, {
-		eval                 = jsonpath_eval_doc_cb,
-		eval_ctx             = rawptr(&st),
-		workers              = wh,
-		emit                 = {fn = jsonpath_bridge_emit, data = rawptr(&st)},
-		read                 = eff_read,
-		runner               = eff_read.runner,
-		rerun_whole_on_taint = true,
-		allocator            = allocator,
+	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	if !wok {
+		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
+		return res
+	}
+	defer session_free_worker(w)
+
+	eres := session_execute_bytes(&s, w, &prog.plan, &dec, eff_src, {
+		read            = eff_read,
+		runner          = eff_read.runner,
+		emit            = {fn = jp_api_bridge_emit, data = &jctx},
+		disable_workers = serial_eval,
 	})
-	return {err = map_exec_error(eres, st.base.err_kind), emitted = eres.emitted, read_err = eres.read_err}
+	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
+	return {err = map_exec_error(eres, inner_kind, merged_budget), emitted = eres.emitted, read_err = eres.read_err}
 }
 
-@(private = "file")
-Sql_Eval_State :: struct {
-	base:           Query_Eval_Base,
-	prog:           ^sql.Program,
-	h:              query.Heap,
-	run:            sql.Run,
-	aux_set:        ^engine.Aux_Set,
-	aux_tables:     []sql.Aux_Table,
-	ready:          bool,
-	framed:         bool,
-	reset_on_taint: bool,
-	cancel:         ^u32,
-	embed_host:     query.Embed_Host,
-	has_host:       bool,
-	err_msg:        string,
-	err_owned:      bool,
-	err_lock:       sync.Mutex,
-	err_worker_idx: int,
-}
-
-@(private = "file")
-sql_worker_init :: proc(parent_ctx: rawptr, _: int, alloc: runtime.Allocator) -> rawptr {
-	parent := (^Sql_Eval_State)(parent_ctx)
-	w, aerr := new(Sql_Eval_State, alloc)
-	if aerr != nil {
-		return nil
-	}
-	w.base = {budget = parent.base.budget, alloc = alloc}
-	w.base.buf.allocator = alloc
-	w.prog = parent.prog
-	w.framed = parent.framed
-	w.reset_on_taint = parent.reset_on_taint
-	w.cancel = parent.cancel
-	w.embed_host = parent.embed_host
-	w.has_host = parent.has_host
-	return rawptr(w)
-}
-
-@(private = "file")
-sql_worker_fini :: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr) {
-	if worker_ctx == nil {
-		return
-	}
-	parent := (^Sql_Eval_State)(parent_ctx)
-	w := (^Sql_Eval_State)(worker_ctx)
-	if w.base.err_kind != .None || len(w.err_msg) > 0 {
-		sync.mutex_guard(&parent.err_lock)
-		if worker_idx < parent.err_worker_idx {
-			parent.err_worker_idx = worker_idx
-			parent.base.err_kind = w.base.err_kind
-			parent.base.write_fail = w.base.write_fail
-			if parent.err_owned && len(parent.err_msg) > 0 {
-				delete(parent.err_msg, w.base.alloc)
-			}
-			parent.err_msg, parent.err_owned = w.err_msg, w.err_owned
-			w.err_msg, w.err_owned = "", false
-		}
-	}
-	if w.err_owned && len(w.err_msg) > 0 {
-		delete(w.err_msg, w.base.alloc)
-	}
-	if w.ready {
-		sql.run_destroy(&w.run)
-		for a in w.aux_tables { query.release(&w.h, a.value) }
-		delete(w.aux_tables, w.base.alloc)
-		query.heap_destroy(&w.h)
-	}
-	delete(w.base.buf)
-	free(w, w.base.alloc)
-}
-
-@(private = "file")
-sql_value_sink :: proc(data: rawptr, v: query.Value) -> bool {
-	st := (^Sql_Eval_State)(data)
-	return emit_query_value(&st.base, &st.h, v)
-}
-
-@(private = "file")
-sql_state_ensure_ready :: proc(st: ^Sql_Eval_State) -> engine.Exec_Error {
-	if st.ready {
-		return .None
-	}
-	query.heap_init(&st.h, st.base.alloc, st.base.budget.memory, clamp_depth(st.base.budget.depth))
-	if st.aux_set != nil && len(st.aux_set.bindings) > 0 {
-		tbls, terr := make([]sql.Aux_Table, len(st.aux_set.bindings), st.base.alloc)
-		if terr != nil {
-			query.heap_destroy(&st.h)
-			st.base.err_kind = memory_err_kind(st.base.budget)
-			return .Failed if st.base.err_kind == .Exceeded else .No_Memory
-		}
-		for &b, i in st.aux_set.bindings {
-			v, vs := engine.aux_binding_to_value(&b, &st.h)
-			if vs != .Ok {
-				for j in 0 ..< i { query.release(&st.h, tbls[j].value) }
-				delete(tbls, st.base.alloc)
-				query.heap_destroy(&st.h)
-				st.base.err_kind = memory_err_kind(st.base.budget)
-				return .Failed if st.base.err_kind == .Exceeded else .No_Memory
-			}
-			tbls[i] = {name = b.name, value = v}
-		}
-		st.aux_tables = tbls
-	}
-	host_ptr := &st.embed_host if st.has_host else nil
-	if end := sql.run_init(&st.run, st.prog, &st.h, st.aux_tables, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr}); end != .Done {
-		sql_set_err_msg(st, sql.run_error_message(&st.run))
-		sql.run_destroy(&st.run)
-		for a in st.aux_tables { query.release(&st.h, a.value) }
-		delete(st.aux_tables, st.base.alloc)
-		st.aux_tables = nil
-		query.heap_destroy(&st.h)
-		st.base.err_kind = .Exceeded if end == .Exceeded else .Failed
-		return .Failed
-	}
-	st.ready = true
-	return .None
-}
-
-@(private = "file")
-sql_set_err_msg :: proc(st: ^Sql_Eval_State, msg: string) {
-	if msg == "" {
-		return
-	}
-	if st.err_owned && len(st.err_msg) > 0 {
-		delete(st.err_msg, st.base.alloc)
-	}
-	st.err_msg = ""
-	st.err_owned = false
-	if cl, cerr := strings.clone(msg, st.base.alloc); cerr == nil {
-		st.err_msg = cl
-		st.err_owned = true
-	}
-}
-
-@(private = "file")
-sql_finish_end :: proc(st: ^Sql_Eval_State, end: sql.Run_End) -> engine.Exec_Error {
-	switch end {
-	case .Done:
-		return .None
-	case .Stopped:
-		return finish_stopped(&st.base, &st.h)
-	case .Tainted:
-		// Only reset pipeline state on single-document whole-file reruns (`reset_on_taint`);
-		// framed record reruns retry just the single tainted record without wiping earlier rows.
-		if st.reset_on_taint && st.prog.exec_mode == .Pipeline {
-			sql.run_destroy(&st.run)
-			host_ptr := &st.embed_host if st.has_host else nil
-			if iend := sql.run_init(&st.run, st.prog, &st.h, st.aux_tables, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr}); iend != .Done {
-				sql_set_err_msg(st, sql.run_error_message(&st.run))
-				sql.run_destroy(&st.run)
-				st.base.err_kind = .Exceeded if iend == .Exceeded else .Failed
-				return .No_Memory if iend == .Exceeded else .Failed
-			}
-		}
-		return .Tainted
-	case .Exceeded:
-		st.base.err_kind = .Exceeded
-		sql_set_err_msg(st, sql.run_error_message(&st.run))
-		return .Failed
-	case .Failed:
-		st.base.err_kind = .Failed
-		sql_set_err_msg(st, sql.run_error_message(&st.run))
-		return .Failed
-	}
-	return .None
-}
-
-@(private = "file")
-sql_open_eval_doc :: proc(st: ^Sql_Eval_State, doc: ^tape.Document, emit: engine.Emitter) -> (val: query.Value, err: engine.Exec_Error) {
-	if st.prog != nil && st.prog.exec_mode == .Pipeline && (st.prog.uses_facts || st.prog.plan.main.facts || st.prog.doc_plan.main.facts) {
-		st.base.emit, st.base.write_fail, st.base.err_kind = emit, false, .None
-		st.h.tainted = false
-		query.clear_error(&st.h)
-		tmp := doc^
-		tmp.flags -= {.Borrowed}
-		tmp.flags += {.Owns_Src}
-		cloned, cerr := tape.clone_document(&tmp, query.heap_allocator(&st.h))
-		if cerr != nil {
-			st.base.err_kind = memory_err_kind(st.base.budget)
-			return {}, .Failed if st.base.err_kind == .Exceeded else .No_Memory
-		}
-		v, status := query.document_value(&st.h, cloned, owned = true)
-		if status != .Ok {
-			tape.destroy_document(&cloned)
-			st.base.err_kind = memory_err_kind(st.base.budget)
-			return {}, .Failed if st.base.err_kind == .Exceeded else .No_Memory
-		}
-		return v, .None
-	}
-	return open_eval_doc(&st.base, &st.h, doc, emit)
-}
-
-@(private = "file")
-sql_eval_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	if ctx == nil {
-		return .No_Memory
-	}
-	st := (^Sql_Eval_State)(ctx)
-	if rerr := sql_state_ensure_ready(st); rerr != .None {
-		return rerr
-	}
-	root, open_err := sql_open_eval_doc(st, doc, emit)
-	if open_err != .None {
-		return open_err
-	}
-	defer query.release(&st.h, root)
-	end := sql.run_doc(&st.run, root, st.framed, sql_value_sink, st)
-	return sql_finish_end(st, end)
-}
-
-@(private = "file")
-sql_eval_each_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	if ctx == nil {
-		return .No_Memory
-	}
-	st := (^Sql_Eval_State)(ctx)
-	if rerr := sql_state_ensure_ready(st); rerr != .None {
-		return rerr
-	}
-	row, open_err := sql_open_eval_doc(st, doc, emit)
-	if open_err != .None {
-		return open_err
-	}
-	defer query.release(&st.h, row)
-	end := sql.run_row(&st.run, row, sql_value_sink, st)
-	return sql_finish_end(st, end)
-}
-
-@(private = "file")
-sql_pred_doc_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta) -> (matched: bool, err: engine.Exec_Error) {
-	if ctx == nil {
-		return false, .No_Memory
-	}
-	st := (^Sql_Eval_State)(ctx)
-	if rerr := sql_state_ensure_ready(st); rerr != .None {
-		return false, rerr
-	}
-	st.h.tainted = false
-	query.clear_error(&st.h)
-	row, status := query.document_value(&st.h, doc^, owned = false)
-	if status != .Ok {
-		st.base.err_kind = memory_err_kind(st.base.budget)
-		return false, .Failed if st.base.err_kind == .Exceeded else .No_Memory
-	}
-	defer query.release(&st.h, row)
-	host_ptr := &st.embed_host if st.has_host else nil
-	m, end := sql.eval_where(st.prog, &st.h, row, {budget = st.base.budget, cancel = st.cancel, embed_host = host_ptr})
-	if end != .Done {
-		return false, sql_finish_end(st, end)
-	}
-	return m, .None
-}
-
-// Evaluates compiled stateless SQL `prog` against `src` in `spec` using `engine` routing,
+// Evaluates compiled stateless SQL `prog` against `src` in `spec` using `Query_Session` routing,
 // emitting compact JSON row objects to `emit`. Caller frees owned error text with `sql_eval_result_destroy(&res)`.
 @(require_results)
 sql_eval :: proc(
@@ -994,22 +476,6 @@ sql_eval :: proc(
 	is_framed := opts.framing == .Lines || opts.framing == .Seq || opts.framing == .Elements || opts.framing == .Members
 	plan := sql.plan_for_framing(prog, is_framed)
 
-	aux_set: engine.Aux_Set
-	has_aux := false
-	if len(opts.aux) > 0 {
-		lres: engine.Aux_Load_Result
-		aux_set, lres = engine.load_aux_sources(plan, opts.aux, allocator)
-		if lres.err != .None {
-			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None)
-			res.read_err = lres.read_err
-			return res
-		}
-		has_aux = true
-	}
-	defer if has_aux {
-		engine.destroy_aux_set(&aux_set)
-	}
-
 	merged_budget := merge_budget(opts.read.budget, opts.budget)
 	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = merged_budget.memory}, allocator)
 	if derr != .None {
@@ -1017,90 +483,78 @@ sql_eval :: proc(
 		return res
 	}
 	defer if owned_src { delete(eff_src, allocator) }
-	serial_eval := prog.exec_mode == .Pipeline || has_aux || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
+
+	s: Query_Session
+	session_init_sql(&s, prog, {
+		budget     = merged_budget,
+		cancel     = opts.cancel,
+		embed_host = opts.embed_host,
+	}, allocator)
+	defer session_destroy(&s)
+
+	if len(opts.aux) > 0 {
+		aux_set, lres := engine.load_aux_sources(plan, opts.aux, allocator)
+		if lres.err != .None {
+			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None, merged_budget)
+			res.read_err = lres.read_err
+			return res
+		}
+		s.aux_set, s.has_aux = aux_set, true
+		if prog.exec_mode == .Row_Stream_With_Aux {
+			session_build_sql_join_cache(&s, allocator)
+		}
+	}
+
+	serial_eval := prog.exec_mode == .Pipeline || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
 	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.cancel != nil, has_pred_cb = true, serial_eval_ctx = serial_eval)
 
-	st := Sql_Eval_State{
-		base           = {budget = eff_read.budget, alloc = allocator, buf = make([dynamic]u8, 0, 256, allocator)},
-		prog           = prog,
-		aux_set        = &aux_set if has_aux else nil,
-		framed         = is_framed,
-		reset_on_taint = dec.framing == .Single,
-		cancel         = opts.cancel,
-		embed_host     = opts.embed_host^ if opts.embed_host != nil else {parse_json = engine.parse_json_hook},
-		has_host       = true,
-		err_worker_idx = max(int),
-	}
-	defer {
-		if st.ready {
-			sql.run_destroy(&st.run)
-			for a in st.aux_tables { query.release(&st.h, a.value) }
-			delete(st.aux_tables, allocator)
-			query.heap_destroy(&st.h)
+	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	if !wok {
+		res.err = s.merge.err_query_kind if (s.merge.has_err && s.merge.err_query_kind != .None) else (.Exceeded if merged_budget.memory > 0 else .No_Memory)
+		if s.merge.err_msg != "" {
+			if cl, cerr := strings.clone(s.merge.err_msg, allocator); cerr == nil {
+				res.message, res.message_owned = cl, true
+			}
 		}
-		delete(st.base.buf)
+		return res
 	}
+	defer session_free_worker(w)
+	w.sql_framed = is_framed
+	w.sql_reset_on_taint = dec.framing == .Single
 
-	wh := engine.Worker_Hooks{init = sql_worker_init, fini = sql_worker_fini} if !serial_eval else engine.Worker_Hooks{}
-	eres := engine.execute(plan, &dec, eff_src, {
-		eval                 = sql_eval_doc_cb,
-		eval_ctx             = rawptr(&st),
-		eval_each            = sql_eval_each_cb,
-		eval_each_ctx        = rawptr(&st),
-		pred_eval            = sql_pred_doc_cb,
-		pred_ctx             = rawptr(&st),
-		workers              = wh,
-		emit                 = {fn = emit, data = emit_ctx},
-		read                 = eff_read,
-		runner               = eff_read.runner,
-		rerun_whole_on_taint = true,
-		allocator            = allocator,
+	eres := session_execute_bytes(&s, w, plan, &dec, eff_src, {
+		read            = eff_read,
+		runner          = eff_read.runner,
+		emit            = {fn = emit, data = emit_ctx},
+		disable_workers = serial_eval,
 	})
 	emitted := eres.emitted
 	// Internal SQL LIMIT stops engine scanning early without representing a caller-initiated stop.
-	if eres.err == .Stopped && st.ready && st.run.limit_reached && !st.base.write_fail {
+	if eres.err == .Stopped && w.sql_run.limit_reached && s.merge.err_query_kind != .Write_Error && w.err_query_kind != .Write_Error {
 		eres.err = .None
 	}
-	if (eres.err == .None || eres.err == .Stopped) && prog.exec_mode == .Pipeline {
-		if !st.ready {
-			if rerr := sql_state_ensure_ready(&st); rerr != .None {
-				eres.err = rerr
-			}
-		}
-		if st.ready && !st.run.finished && (eres.err == .None || eres.err == .Stopped) {
-			st.base.emit = {fn = emit, data = emit_ctx}
-			st.base.write_fail = false
-			Count_Ctx :: struct {
-				st:    ^Sql_Eval_State,
-				count: u64,
-			}
-			cctx := Count_Ctx{st = &st}
-			fend := sql.run_finish(&st.run, proc(d: rawptr, v: query.Value) -> bool {
-				c := (^Count_Ctx)(d)
-				ok := emit_query_value(&c.st.base, &c.st.h, v)
-				if ok { c.count += 1 }
-				return ok
-			}, &cctx)
-			emitted += cctx.count
-			if fend == .Stopped && st.run.limit_reached && !st.base.write_fail {
-				fend = .Done
-			}
-			if fee := sql_finish_end(&st, fend); fee != .None && fee != .Stopped {
-				eres.err = fee
-			}
+	if eres.err == .None && prog.exec_mode == .Pipeline {
+		extra, fee := session_finish_sql_pipeline(w, {fn = emit, data = emit_ctx})
+		emitted += extra
+		if fee != .None {
+			eres.err = fee
 		}
 	}
 	res.emitted, res.read_err = emitted, eres.read_err
-	res.err = map_exec_error(eres, st.base.err_kind)
+	inner_kind := (s.merge.err_query_kind if s.merge.has_err else w.err_query_kind) if (eres.err == .Failed || eres.err == .Write_Error) else Query_Error.None
+	res.err = map_exec_error(eres, inner_kind, merged_budget)
 	if eres.err == .Failed || eres.err == .Write_Error {
-		res.message, res.message_owned = st.err_msg, st.err_owned
-	} else if st.err_owned && len(st.err_msg) > 0 {
-		delete(st.err_msg, allocator)
+		err_msg := s.merge.err_msg if s.merge.err_msg != "" else w.err_msg
+		if len(err_msg) > 0 {
+			if cl, cerr := strings.clone(err_msg, allocator); cerr == nil {
+				res.message, res.message_owned = cl, true
+			}
+		}
 	}
 	return res
 }
 
-@(private = "file")
+@(private)
 decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qerr: Query_Error, rerr: tape.Error) {
 	switch err {
 	case .None:           return .None, nil
@@ -1113,13 +567,13 @@ decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qe
 }
 
 @(private = "file")
-map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Error) -> Query_Error {
+map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Error, budget: tape.Budget) -> Query_Error {
 	switch eres.err {
 	case .None:        return .None
 	case .Stopped:     return .Stopped
 	case .Halted:      return .Halted
 	case .Tainted:     return .Tainted
-	case .No_Memory:   return .No_Memory
+	case .No_Memory:   return .Exceeded if budget.memory > 0 else .No_Memory
 	case .Unsupported: return .Bad_Option
 	case .Read_Error:
 		_, is_exc := eres.read_err.(tape.Exceeded)

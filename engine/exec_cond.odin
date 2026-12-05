@@ -46,6 +46,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if opts.eval == nil {
 				return {err = .Failed}
 			}
+			notify_worker_fallback(opts, opts.file_index, 0)
 			fb := opts^
 			fb.fast_json = .None
 			wres := exec_whole(dec, src, &fb)

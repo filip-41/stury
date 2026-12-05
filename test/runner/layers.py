@@ -21,7 +21,7 @@ RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
     "stury": {"engine", "jq", "jsonpath", "sql"},
     "engine": {RENDER},
-    "cli": {"engine", "host", "jq", "jsonpath", "sql"},
+    "cli": {"stury", "engine", "host", "jq"},
     "capi": {"stury", "engine"},
 }
 CLI_ALLOWED_LIB = {

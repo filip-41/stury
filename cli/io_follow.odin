@@ -10,6 +10,7 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:stury"
 
 // Live-tailing (`--follow`) implementation: option validation, cross-platform stop signal state,
 // polling/truncation/rotation file source, and incremental record streaming across supported formats.
@@ -230,13 +231,14 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 	if osink.failed {
 		return report_out_stream_error(osink, stderr_w)
 	}
-	if worker.tw != nil && worker.pipe_tab_dirty {
+	ex := cw_extra(worker)
+	if ex.tw != nil && ex.pipe_tab_dirty {
 		code := finish_tab_writer(worker, osink, stderr_w, alloc)
-		worker.pipe_tab_dirty = false
+		ex.pipe_tab_dirty = false
 		if code != EXIT_OK {
 			return code
 		}
-		worker.pipe_tab_headed = true
+		ex.pipe_tab_headed = true
 	}
 	if osink.cursor > 0 && !out_stream_flush(osink) {
 		return report_out_stream_error(osink, stderr_w)
@@ -403,21 +405,22 @@ follow_eval_raw_line :: proc(
 	rec_i := total_rec_idx^
 	total_rec_idx^ += 1
 	meta := engine.Record_Meta{file_index = gen_idx, file_path = disp, record_index = rec_i, raw_bytes = line_bytes}
-	worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = disp, disp, line_no
+	ex := cw_extra(worker)
+	ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, line_no
 	ee: engine.Exec_Error
-	if sh.is_jp {
-		ee = eval_jp_value(worker, sv, meta, emit)
+	if sh.lang == .Jsonpath {
+		ee = stury.session_eval_jp_value(worker, sv, meta, emit)
 		query.release(&worker.h, sv)
-	} else if sh.is_sql {
-		ee = eval_sql_value(worker, sv, true, meta, emit)
+	} else if sh.lang == .Sql {
+		ee = stury.session_eval_sql_value(worker, sv, true, meta, emit)
 		query.release(&worker.h, sv)
 	} else {
-		ee = run_prog_on_value(worker, &worker.run, sv, meta, emit, cfg, true)
+		ee = stury.session_run_jq_value(worker, &worker.run, sv, meta, emit, true)
 		if ee == .Failed {
 			report_jq_record_error(sh, worker, meta, true)
 			return false, EXIT_OK
 		}
-		merge_worker_outcome(sh, worker, order_key_of(meta), ee, true, rec_failed = false)
+		stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
 	}
 	if ee == .Halted {
 		return true, emit_halt_outcome(sh, worker, osink, stderr_w)
@@ -550,8 +553,9 @@ follow_eval_record_doc :: proc(
 	rec_i := total_rec_idx^
 	total_rec_idx^ += 1
 	meta := engine.Record_Meta{file_index = gen_idx, file_path = disp, lo = rinfo.lo, hi = rinfo.hi, record_index = rec_i, raw_bytes = raw}
-	worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = disp, disp, line_no
-	ee := eval_jp_doc(worker, doc, meta, emit) if sh.is_jp else (eval_sql_doc(worker, doc, meta, emit) if sh.is_sql else eval_jq_doc(worker, doc, meta, emit))
+	ex := cw_extra(worker)
+	ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, line_no
+	ee := stury.session_eval_doc(worker, doc, meta, emit)
 	if ee == .Halted {
 		return true, emit_halt_outcome(sh, worker, osink, stderr_w)
 	}
@@ -606,7 +610,7 @@ run_follow_query :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
-	if sh.is_sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
+	if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
 		if stderr_w.procedure != nil {
 			fmt.wprintln(stderr_w, "stury: error: --follow cannot be combined with blocking SQL clauses (GROUP BY, ORDER BY, DISTINCT, LIMIT, OFFSET, CTE, or RIGHT/FULL JOIN)")
 		}
@@ -615,11 +619,11 @@ run_follow_query :: proc(
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) {
 		return EXIT_RUNTIME
 	}
-	if sh.is_sql {
+	if sh.lang == .Sql {
 		worker.sql_framed = true
 		worker.sql_reset_on_taint = false
 	}
-	defer if sh.is_sql {
+	defer if sh.lang == .Sql {
 		worker.sql_framed = false
 	}
 	sig_state := follow_install_stop_signals()
@@ -638,8 +642,9 @@ run_follow_query :: proc(
 		fs.max_chunk = int(clamp(o.budget.memory / 4, 256, 65536))
 	}
 
-	worker.has_pipe_line = true
-	defer worker.has_pipe_line = false
+	wex := cw_extra(worker)
+	wex.has_pipe_line = true
+	defer wex.has_pipe_line = false
 
 	if o.raw_input {
 		code := run_follow_raw(o, cfg, plan, sh, worker, osink, emit, pin, &fs, stderr_w, alloc)
@@ -838,21 +843,21 @@ run_follow_query :: proc(
 							rec_i := total_rec_idx
 							total_rec_idx += 1
 							meta := engine.Record_Meta{file_index = gen_idx, file_path = path, lo = rinfo.lo, hi = rinfo.hi, record_index = rec_i, raw_bytes = raw}
-							worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = path, path, rec_line
+							wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = path, path, rec_line
 							ee: engine.Exec_Error
-							if sh.is_jp {
-								ee = eval_jp_value(worker, row_val, meta, emit)
+							if sh.lang == .Jsonpath {
+								ee = stury.session_eval_jp_value(worker, row_val, meta, emit)
 								query.release(&worker.h, row_val)
-							} else if sh.is_sql {
-								ee = eval_sql_value(worker, row_val, true, meta, emit)
+							} else if sh.lang == .Sql {
+								ee = stury.session_eval_sql_value(worker, row_val, true, meta, emit)
 								query.release(&worker.h, row_val)
 							} else {
-								ee = run_prog_on_value(worker, &worker.run, row_val, meta, emit, cfg, true)
+								ee = stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
 								if ee == .Failed {
 									report_jq_record_error(sh, worker, meta, true)
 									ee = .None
 								} else {
-									merge_worker_outcome(sh, worker, order_key_of(meta), ee, true, rec_failed = false)
+									stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
 								}
 							}
 							if ee == .Halted {

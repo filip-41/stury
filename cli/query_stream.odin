@@ -13,6 +13,7 @@ import "stury:host"
 import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:stury"
 
 // ---- `input` / `inputs` Hook Cursor ----
 
@@ -803,16 +804,18 @@ stream_stdin_dsv :: proc(
 		row_val, has_row := take_first_row(&worker.h, dv)
 		if !has_row { continue }
 
+		sh := sh_of(worker)
+		wex := cw_extra(worker)
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = row_buf[:]}
-		worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
-		ee := run_prog_on_value(worker, &worker.run, row_val, meta, emit, cfg, true)
-		merge_worker_outcome(worker.shared, worker, order_key_of(meta), ee, true)
-		if ee == .Halted { return true, false, emit_halt_outcome(worker.shared, worker, osink, stderr_w) }
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
+		ee := stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
+		stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true)
+		if ee == .Halted { return true, false, emit_halt_outcome(sh, worker, osink, stderr_w) }
 		if osink.failed { return true, false, report_out_stream_error(osink, stderr_w) }
 		if ee == .Stopped { return true, false, EXIT_OK }
 		if ee != .None {
 			_ = out_stream_flush(osink)
-			_ = handle_shared_result(o, worker.shared, {err = ee}, "<stdin>", row_buf[:], sp, stderr_w, alloc)
+			_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", row_buf[:], sp, stderr_w, alloc)
 			if ee == .Write_Error || ee == .No_Memory {
 				return true, false, EXIT_RUNTIME
 			}
@@ -836,7 +839,9 @@ stream_stdin_delim :: proc(
 	alloc: runtime.Allocator,
 ) -> (handled, had_bad: bool, exit_code: int) {
 	if o.each || o.null_input || o.raw_input || o.slurp || o.stream { return false, false, EXIT_OK }
-	if plan != nil && .Inputs in worker.shared.serial_flags { return false, false, EXIT_OK }
+	sh := sh_of(worker)
+	wex := cw_extra(worker)
+	if plan != nil && .Inputs in sh.serial_flags { return false, false, EXIT_OK }
 	sp, fr := detect_file_spec(o, "-")
 	e, _ := engine.entry_of_spec(sp)
 	is_pipe := !stdin_is_regular(alloc)
@@ -854,13 +859,14 @@ stream_stdin_delim :: proc(
 	tab_flush_ctx := Tab_Flush_Ctx{w = worker, osink = osink, stderr_w = stderr_w, alloc = alloc}
 	tab_flush_fn :: proc(d: rawptr) {
 		tc := (^Tab_Flush_Ctx)(d)
-		if tc.w.tw != nil && tc.w.pipe_tab_dirty {
+		tex := cw_extra(tc.w)
+		if tex.tw != nil && tex.pipe_tab_dirty {
 			code := finish_tab_writer(tc.w, tc.osink, tc.stderr_w, tc.alloc)
-			tc.w.pipe_tab_dirty = false
+			tex.pipe_tab_dirty = false
 			if code != EXIT_OK {
 				if tc.err_code == EXIT_OK { tc.err_code = code }
 			} else {
-				tc.w.pipe_tab_headed = true
+				tex.pipe_tab_headed = true
 			}
 		}
 	}
@@ -873,7 +879,7 @@ stream_stdin_delim :: proc(
 	}
 
 	use_partial := (fr == .Lines || is_json_pipe) && plan != nil && plan.main.mode == .Partial && len(plan.main.demand.nodes) > 0 &&
-		!o.where_mode && o.dups != .All && o.dups != .Refuse && o.dups != .First && !worker.shared.needs_overlay &&
+		!o.where_mode && o.dups != .All && o.dups != .Refuse && o.dups != .First && !sh.needs_overlay &&
 		len(plan.serial_why) == 0 && !cfg.to_tabular && cfg.to_render == .None
 
 	eff_fr := engine.Framing.Concatenated if is_json_pipe else fr
@@ -904,8 +910,8 @@ stream_stdin_delim :: proc(
 	col_before := i64(0)
 	nl_inc := i64(1 if fr == .Lines else 0)
 	last_had_err := false
-	worker.has_pipe_line = true
-	defer worker.has_pipe_line = false
+	wex.has_pipe_line = true
+	defer wex.has_pipe_line = false
 
 	for {
 		span: []u8
@@ -965,7 +971,7 @@ stream_stdin_delim :: proc(
 			cur_line = line_base if had_delim else (line_base - 1)
 		}
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = span}
-		worker.file_name, worker.hook_ctx.file_path, worker.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
 
 		if fr == .Seq && len(span) > 0 {
 			last_b := span[len(span) - 1]
@@ -985,7 +991,10 @@ stream_stdin_delim :: proc(
 		}
 
 		dem_ptr := &plan.main.demand if use_partial else nil
-		ee, read_err := exec_record_staged(span, sp, dem_ptr, {budget = o.budget, dups = o.dups}, meta, eval_jq_doc, worker, emit, &stage_buf, alloc)
+		eval_cb :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			return stury.session_eval_doc((^Query_Worker)(ctx), doc, meta, emit)
+		}
+		ee, read_err := exec_record_staged(span, sp, dem_ptr, {budget = o.budget, dups = o.dups}, meta, eval_cb, worker, emit, &stage_buf, alloc)
 		if read_err != nil {
 			_ = out_stream_flush(osink)
 			if ee == .No_Memory {
@@ -998,21 +1007,21 @@ stream_stdin_delim :: proc(
 			if fr == .Seq { line_base += count_newlines(span); continue }
 			return true, bad_cnt > 0, EXIT_RUNTIME
 		}
-		if ee == .Halted { return true, bad_cnt > 0, emit_halt_outcome(worker.shared, worker, osink, stderr_w) }
+		if ee == .Halted { return true, bad_cnt > 0, emit_halt_outcome(sh, worker, osink, stderr_w) }
 		if osink.failed { return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w) }
 		if ee == .Stopped { return true, bad_cnt > 0, EXIT_OK }
 		if ee != .None {
 			_ = out_stream_flush(osink)
-			_ = handle_shared_result(o, worker.shared, {err = ee}, "<stdin>", span, sp, stderr_w, alloc)
+			_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", span, sp, stderr_w, alloc)
 			if ee == .Write_Error || ee == .No_Memory {
 				return true, bad_cnt > 0, EXIT_RUNTIME
 			}
 			// On runtime error on record N, print error, clear merge error, continue to record N+1.
 			last_had_err = true
-			sync.mutex_lock(&worker.shared.merge_lock)
-			worker.shared.merge.has_err = false
-			if worker.shared.merge.err_msg != "" { delete(worker.shared.merge.err_msg, worker.shared.locked_alloc); worker.shared.merge.err_msg = "" }
-			sync.mutex_unlock(&worker.shared.merge_lock)
+			sync.mutex_lock(&sh.merge_lock)
+			sh.merge.has_err = false
+			if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc); sh.merge.err_msg = "" }
+			sync.mutex_unlock(&sh.merge_lock)
 		} else {
 			last_had_err = false
 		}
@@ -1043,14 +1052,15 @@ run_null_input :: proc(
 	alloc: runtime.Allocator,
 ) -> (ee: engine.Exec_Error, code: int, open_err: bool, pin_failed: bool) {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return .Write_Error, EXIT_RUNTIME, false, false }
-	worker.hook_ctx = {
+	wex := cw_extra(worker)
+	wex.hook_ctx = {
 		o = o, paths = hook_paths, stdin_override = stdin_override, raw_lines = o.raw_input,
 		slurp_inputs = o.slurp, quiet_parse_err = true,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink,
 		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
-	defer { hook_ctx_close(&worker.hook_ctx); worker.hook_ctx.paths = nil }
+	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		dec := engine.decide(plan, o.from_spec, .Single, {null_input = true, runner = runner, dups = o.dups, where_mode = o.where_mode})
 		if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
@@ -1058,10 +1068,10 @@ run_null_input :: proc(
 			return .None, pcode, false, true
 		}
 	}
-	worker.file_name = "<null>"
-	ee = run_prog_on_value(worker, &worker.run, query.NULL, {file_path = "<null>"}, emit, cfg, true)
-	merge_worker_outcome(sh, worker, {}, ee, true)
-	return ee, finalize_shared_status(o, sh, osink, stderr_w), worker.hook_ctx.has_open_err, false
+	wex.file_name = "<null>"
+	ee = stury.session_run_jq_value(worker, &worker.run, query.NULL, {file_path = "<null>"}, emit, true)
+	stury.session_merge_outcome(&sh.session, worker, {}, ee, true)
+	return ee, finalize_shared_status(o, sh, osink, stderr_w), wex.hook_ctx.has_open_err, false
 }
 
 @(private)
@@ -1102,9 +1112,10 @@ run_jq_each_files :: proc(
 		sync.mutex_lock(&sh.merge_lock)
 		if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
 		if sh.merge.halt_msg != "" { delete(sh.merge.halt_msg, sh.locked_alloc) }
-		for d in sh.merge.deferred_errs { delete(d.msg, sh.locked_alloc) }
-		delete(sh.merge.deferred_errs)
+		for d in sh.deferred_errs { delete(d.msg, sh.locked_alloc) }
+		clear(&sh.deferred_errs)
 		sh.merge = {}
+		sync.atomic_store(&sh.had_any_err, 0)
 		sync.mutex_unlock(&sh.merge_lock)
 		worker.has_ok_rec = false
 
@@ -1198,7 +1209,7 @@ emit_stream_err :: proc(w: ^Query_Worker, err: tape.Error, disp: string, src: []
 		if slurp_arr != nil && slurp_arr.kind != .Absent {
 			_ = query.append_owned(&w.h, slurp_arr, arr)
 		} else {
-			_ = run_prog_on_value(w, &w.run, arr, {file_path = disp}, emit, cfg, true)
+			_ = stury.session_run_jq_value(w, &w.run, arr, {file_path = disp}, emit, true)
 		}
 	}
 }
@@ -1216,23 +1227,24 @@ dispatch_stream_value :: proc(
 	disp: string,
 	rec_idx: ^u64,
 ) -> (stop: bool, code: int) {
-	ee := run_prog_on_value(w, &w.run, v, {file_path = disp, record_index = rec_idx^}, emit, cfg, true)
+	ee := stury.session_run_jq_value(w, &w.run, v, {file_path = disp, record_index = rec_idx^}, emit, true)
 	if ee == .Failed {
 		if osink != nil { _ = out_stream_flush(osink) }
 		if stderr_w.procedure != nil {
 			msg := w.err_msg if w.err_msg != "" else "execution failed"
-			loc := w.hook_ctx.line_number if w.hook_ctx.line_number > 0 else i64(rec_idx^) + 1
+			wex := cw_extra(w)
+			loc := wex.hook_ctx.line_number if wex.hook_ctx.line_number > 0 else i64(rec_idx^) + 1
 			if disp != "<null>" && loc > 0 {
 				fmt.wprintf(stderr_w, "jq: error (at %s:%d): %s\n", disp, loc, msg)
 			} else {
 				fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", disp, msg)
 			}
 		}
-		merge_worker_outcome(sh, w, {rec_idx = rec_idx^}, .None, true, rec_failed = true)
+		stury.session_merge_outcome(&sh.session, w, {rec_idx = rec_idx^}, .None, true, rec_failed = true)
 		rec_idx^ += 1
 		return false, EXIT_OK
 	}
-	merge_worker_outcome(sh, w, {rec_idx = rec_idx^}, ee, true, rec_failed = false)
+	stury.session_merge_outcome(&sh.session, w, {rec_idx = rec_idx^}, ee, true, rec_failed = false)
 	rec_idx^ += 1
 	if ee == .Halted { return true, emit_halt_outcome(sh, w, osink, stderr_w) }
 	if osink.failed { return true, report_out_stream_error(osink, stderr_w) }
@@ -1278,13 +1290,14 @@ run_jq_inputs_loop :: proc(
 	alloc: runtime.Allocator,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return EXIT_RUNTIME }
-	worker.hook_ctx = {
+	wex := cw_extra(worker)
+	wex.hook_ctx = {
 		o = o, paths = paths, stdin_override = stdin_override, raw_lines = o.raw_input,
 		stream_prog = sh.stream_prog, stream_heap = &worker.h, runner = runner,
 		osink = osink,
 		xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc,
 	}
-	defer { hook_ctx_close(&worker.hook_ctx); worker.hook_ctx.paths = nil }
+	defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
 		sp, fr := detect_file_spec(o, paths[0] if len(paths) > 0 else "-")
 		dec := engine.decide(plan, sp, fr, {runner = runner, raw_input = o.raw_input, dups = o.dups, where_mode = o.where_mode})
@@ -1293,22 +1306,22 @@ run_jq_inputs_loop :: proc(
 	}
 	rec_idx := u64(0)
 	for {
-		worker.hook_ctx.quiet_parse_err = false
-		inp, more, st := hook_next_input(&worker.hook_ctx, &worker.h)
+		wex.hook_ctx.quiet_parse_err = false
+		inp, more, st := hook_next_input(&wex.hook_ctx, &worker.h)
 		if st != .Ok {
 			query.clear_error(&worker.h)
 			return EXIT_RUNTIME
 		}
 		if !more { break }
-		disp := worker.hook_ctx.file_path if worker.hook_ctx.file_path != "" else "<stdin>"
-		worker.file_name = disp
-		worker.hook_ctx.quiet_parse_err = true
+		disp := wex.hook_ctx.file_path if wex.hook_ctx.file_path != "" else "<stdin>"
+		wex.file_name = disp
+		wex.hook_ctx.quiet_parse_err = true
 		if stop, scode := dispatch_stream_value(o, cfg, sh, worker, osink, emit, stderr_w, inp, disp, &rec_idx); stop {
 			return scode
 		}
 	}
-	bad_cnt := worker.hook_ctx.bad_cnt
-	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, bad_cnt > 0, worker.hook_ctx.has_open_err, false)
+	bad_cnt := wex.hook_ctx.bad_cnt
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, bad_cnt > 0, wex.hook_ctx.has_open_err, false)
 }
 
 @(private)
@@ -1360,26 +1373,28 @@ run_jq_special :: proc(
 			}
 			sv, st := make_sanitized_text_val(&w.h, transmute([]u8)strings.to_string(sb), alloc)
 			if st != .Ok { return EXIT_RUNTIME }
-			w.file_name, w.hook_ctx.file_path, w.hook_ctx.line_number = last_disp, last_disp, last_nl
-			ee := run_prog_on_value(w, &w.run, sv, {file_path = last_disp}, emit, cfg, true)
-			merge_worker_outcome(sh, w, {}, ee, true)
+			wex := cw_extra(w)
+			wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+			ee := stury.session_run_jq_value(w, &w.run, sv, {file_path = last_disp}, emit, true)
+			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
 			if has_open_err && ee != .Halted { return EXIT_USAGE }
 			return finalize_shared_status(o, sh, osink, stderr_w)
 		}
-		w.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
-		defer { hook_ctx_close(&w.hook_ctx); w.hook_ctx.paths = nil }
+		wex := cw_extra(w)
+		wex.hook_ctx = {o = o, paths = paths, stdin_override = stdin_override, raw_lines = true, osink = osink, stderr_w = stderr_w, alloc = sh.locked_alloc}
+		defer { hook_ctx_close(&wex.hook_ctx); wex.hook_ctx.paths = nil }
 		idx := u64(0)
 		for {
-			sv, more, st := hook_next_input(&w.hook_ctx, &w.h)
-			if st != .Ok { return EXIT_USAGE if w.hook_ctx.has_open_err else EXIT_RUNTIME }
+			sv, more, st := hook_next_input(&wex.hook_ctx, &w.h)
+			if st != .Ok { return EXIT_USAGE if wex.hook_ctx.has_open_err else EXIT_RUNTIME }
 			if !more { break }
-			disp := w.hook_ctx.file_path if w.hook_ctx.file_path != "" else "<stdin>"
-			w.file_name = disp
+			disp := wex.hook_ctx.file_path if wex.hook_ctx.file_path != "" else "<stdin>"
+			wex.file_name = disp
 			if stop, scode := dispatch_stream_value(o, cfg, sh, w, osink, emit, stderr_w, sv, disp, &idx); stop {
 				return scode
 			}
 		}
-		return EXIT_USAGE if w.hook_ctx.has_open_err else finalize_shared_status(o, sh, osink, stderr_w)
+		return EXIT_USAGE if wex.hook_ctx.has_open_err else finalize_shared_status(o, sh, osink, stderr_w)
 	}
 
 	srun: jq.Run
@@ -1412,7 +1427,8 @@ run_jq_special :: proc(
 			if query.append_owned(&w.h, arr, ev) != .Ok { return true, EXIT_RUNTIME }
 			return false, EXIT_OK
 		}
-		w.file_name, w.hook_ctx.file_path, w.hook_ctx.line_number = disp, disp, line_no
+		wex := cw_extra(w)
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = disp, disp, line_no
 		return dispatch_stream_value(o, cfg, sh, w, osink, emit, stderr_w, ev, disp, ev_idx)
 	}
 
@@ -1599,12 +1615,14 @@ run_jq_special :: proc(
 	if collect_slurp {
 		run_arr := arr
 		arr = query.ABSENT
-		w.file_name, w.hook_ctx.file_path, w.hook_ctx.line_number = last_disp, last_disp, last_nl
-		if sh.is_sql {
+		wex := cw_extra(w)
+		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
+		if sh.lang == .Sql {
 			defer query.release(&w.h, run_arr)
-			ee := eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)
+			ee := stury.session_eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)
 			if ee == .None && sh.sql_prog.exec_mode == .Pipeline {
-				ee = finish_sql_pipeline(w, emit)
+				ex := cw_extra(w)
+				_, ee = stury.session_finish_sql_pipeline(w, emit, ex.file_name if ex != nil else "")
 			}
 			if ee != .None && ee != .Stopped {
 				_ = out_stream_flush(osink)
@@ -1612,8 +1630,8 @@ run_jq_special :: proc(
 				return EXIT_USAGE if has_open_err else fcode
 			}
 		} else {
-			ee := run_prog_on_value(w, &w.run, run_arr, {file_path = last_disp}, emit, cfg, true)
-			merge_worker_outcome(sh, w, {}, ee, true)
+			ee := stury.session_run_jq_value(w, &w.run, run_arr, {file_path = last_disp}, emit, true)
+			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
 			halted = ee == .Halted
 		}
 	}

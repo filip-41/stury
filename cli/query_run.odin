@@ -12,11 +12,10 @@ import "core:sync"
 import "stury:engine"
 import "stury:host"
 import "stury:jq"
-import "stury:jsonpath"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
-import "stury:sql"
+import "stury:stury"
 
 @(private = "file")
 mod_read_hook :: proc(_: rawptr, path: string, alloc: runtime.Allocator) -> (string, bool) {
@@ -33,16 +32,6 @@ filter_needs_module_dirs :: proc(o: ^Options, filter_text: string) -> bool {
 		strings.contains(filter_text, "get_prog_origin") ||
 		strings.contains(filter_text, "get_jq_origin") ||
 		strings.contains(filter_text, "get_search_list")
-}
-
-@(private)
-cli_embed_registry :: proc "contextless" () -> query.Embed_Registry {
-	reg: query.Embed_Registry
-	reg.providers[.Jq] = jq.embed_provider()
-	reg.providers[.Sql] = sql.embed_provider()
-	reg.providers[.Jsonpath] = jsonpath.embed_provider()
-	reg.providers[.Css] = engine.css_embed_provider()
-	return reg
 }
 
 @(private = "file")
@@ -128,7 +117,7 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 
 	search_list := o.lib_dirs[:] if len(o.lib_dirs) > 0 else DEFAULT_MOD_SEARCH[:]
 	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = engine.parse_json_hook}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
-	embed_reg := cli_embed_registry()
+	embed_reg := stury.embed_registry()
 	with_joins := len(o.with_sources) > 0
 	p: ^jq.Program; errs: []jq.Compile_Error
 	if with_joins { p, errs = jq.compile_with_joins(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) } else { p, errs = jq.compile(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc) }
@@ -186,7 +175,7 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 	sync.mutex_guard(&sh.merge_lock)
 	m := &sh.merge
 	if sh.serial_worker != nil && sh.serial_worker.has_ok_rec {
-		if !m.has_last_rec || !key_lt(sh.serial_worker.max_ok_key, m.last_rec_key) {
+		if !m.has_last_rec || !stury.order_key_lt(sh.serial_worker.max_ok_key, m.last_rec_key) {
 			m.has_last_rec, m.last_rec_key, m.last_was_err = true, sh.serial_worker.max_ok_key, false
 		}
 		sh.serial_worker.has_ok_rec = false
@@ -212,7 +201,7 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			return EXIT_RUNTIME
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
 			if m.err_msg != "" && stderr_w.procedure != nil {
-				prefix := "stury" if (sh.is_jp || sh.is_sql || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
+				prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
 				fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
 			}
 			return EXIT_RUNTIME
@@ -251,7 +240,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 	case .Write_Error:
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.merge.err_msg != "" {
-			if sh.is_jp || sh.is_sql { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: error: %s\n", sh.merge.err_msg) }
+			if sh.lang != .Jq { fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg) } else { fmt.wprintf(stderr_w, "stury: error: %s\n", sh.merge.err_msg) }
 			return EXIT_RUNTIME
 		}
 		msg := write_error_string(res.write_err, alloc)
@@ -273,7 +262,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			return print_tape_error(stderr_w, file, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, src, sp)
 		}
 		sync.mutex_guard(&sh.merge_lock)
-		if sh.is_jp {
+		if sh.lang == .Jsonpath {
 			if sh.merge.err_msg != "" {
 				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", file, sh.merge.err_msg)
 			} else if res.err == .Tainted {
@@ -281,7 +270,7 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			} else {
 				fmt.wprintf(stderr_w, "stury: jsonpath runtime error (%s)\n", file)
 			}
-		} else if sh.is_sql {
+		} else if sh.lang == .Sql {
 			if sh.merge.err_msg != "" {
 				fmt.wprintf(stderr_w, "stury: sql error (%s): %s\n", file, sh.merge.err_msg)
 			} else if res.err == .Tainted {
@@ -334,13 +323,13 @@ compile_jsonpath_cmd :: proc(
 	alloc: runtime.Allocator,
 	default_src := "$",
 	ci_rep: ^CI_Report = nil,
-) -> (prog: ^jsonpath.Program, ok: bool, code: int) {
+) -> (prog: ^stury.Jsonpath_Program, ok: bool, code: int) {
 	jp_src, jp_raw, jp_disp, jp_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<jsonpath>", stderr_w, alloc)
 	if !lok { return nil, false, EXIT_USAGE }
 	defer if jp_owned { delete(jp_raw, alloc) }
 
-	cerr: jsonpath.Compile_Error
-	prog, cerr = jsonpath.compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
+	p, cerr := stury.jsonpath_compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
+	prog = p
 	if cerr.kind != .None {
 		if ci_rep != nil {
 			_ = ci_report_push(ci_rep, {
@@ -355,7 +344,7 @@ compile_jsonpath_cmd :: proc(
 		} else {
 			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
 		}
-		jsonpath.destroy_program(prog)
+		stury.jsonpath_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}
 	return prog, true, EXIT_OK
@@ -368,7 +357,7 @@ compile_sql_cmd :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	default_src := "SELECT * FROM _",
-) -> (prog: ^sql.Program, ok: bool, code: int) {
+) -> (prog: ^stury.Sql_Program, ok: bool, code: int) {
 	sql_src, sql_raw, sql_disp, sql_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sql>", stderr_w, alloc)
 	if !lok { return nil, false, EXIT_USAGE }
 	defer if sql_owned { delete(sql_raw, alloc) }
@@ -386,13 +375,12 @@ compile_sql_cmd :: proc(
 	}
 	defer delete(vis_vars, alloc)
 
-	embed_reg := cli_embed_registry()
-	cerr: sql.Compile_Error
-	prog, cerr = sql.compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars, embed = &embed_reg}, alloc)
-	defer sql.destroy_compile_error(&cerr)
+	cerr: stury.Sql_Compile_Error
+	prog, cerr = stury.sql_compile(sql_src, {max_depth = int(o.budget.depth), aux_names = aux_names, visible_vars = vis_vars}, alloc)
+	defer stury.sql_destroy_compile_error(&cerr)
 	if cerr.kind != .None {
 		print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
-		sql.destroy_program(prog)
+		stury.sql_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}
 	return prog, true, EXIT_OK
@@ -448,8 +436,8 @@ run_query :: proc(
 
 	jq_prog: ^jq.Program
 	jq_plan: jq.Plan
-	jp_prog: ^jsonpath.Program
-	sql_prog: ^sql.Program
+	jp_prog: ^stury.Jsonpath_Program
+	sql_prog: ^stury.Sql_Program
 	plan_ptr: ^query.Plan
 	sh: ^Shared_Query_State
 
@@ -459,27 +447,20 @@ run_query :: proc(
 		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, o.filter, stderr_w, alloc)
 		if !jp_ok { return jp_code }
 		plan_ptr = &jp_prog.plan
-		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
-		sh.is_jp, sh.jp_prog = true, jp_prog
+		sh = shared_query_init_jsonpath(o, &cfg, jp_prog, &osink, stderr_w, alloc)
 	} else if o.sql {
 		sql_ok: bool
 		sql_code: int
 		sql_prog, sql_ok, sql_code = compile_sql_cmd(o, o.filter, stderr_w, alloc)
 		if !sql_ok { return sql_code }
 		plan_ptr = &sql_prog.plan
-		sh = shared_query_init_base(o, &cfg, &osink, stderr_w, alloc)
-		sh.is_sql, sh.sql_prog = true, sql_prog
-		if len(o.vars) > 0 {
-			if verr := preload_shared_vars(sh, o, alloc); verr != "" {
-				shared_query_destroy(sh)
-				sql.destroy_program(sql_prog)
-				fmt.wprintf(stderr_w, "stury: error: %s\n", verr)
-				delete(verr, alloc)
-				return EXIT_USAGE
-			}
-		}
-		if sql_prog.is_select_star && !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, &cfg) {
-			sh.fast_json = .Compact if o.compact else (.Pretty2 if (!o.tab && o.indent == 2) else .None)
+		serr: string
+		sh, serr = shared_query_init_sql(o, &cfg, sql_prog, &osink, stderr_w, alloc)
+		if serr != "" {
+			stury.sql_destroy(sql_prog)
+			fmt.wprintf(stderr_w, "stury: error: %s\n", serr)
+			delete(serr, alloc)
+			return EXIT_USAGE
 		}
 	} else {
 		cok: bool
@@ -508,7 +489,7 @@ run_query :: proc(
 	}
 	defer if !fast_exit {
 		shared_query_destroy(sh)
-		if o.jsonpath { jsonpath.destroy_program(jp_prog) } else if o.sql { sql.destroy_program(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
+		if o.jsonpath { stury.jsonpath_destroy(jp_prog) } else if o.sql { stury.sql_destroy(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
 	}
 
 	xml_sc_cache: Schema_Cache
@@ -528,10 +509,10 @@ run_query :: proc(
 		for f in o.files {
 			if f == "-" { has_dash_file = true; break }
 		}
-		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || sql.uses_main_input(sql_prog)))
+		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || stury.sql_uses_main_input(sql_prog)))
 		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin); acode != EXIT_OK { return acode }
 		if o.sql && sh.has_aux && sql_prog.exec_mode == .Row_Stream_With_Aux {
-			build_shared_sql_join_cache(sh, alloc)
+			stury.session_build_sql_join_cache(&sh.session, alloc)
 		}
 	}
 
@@ -567,7 +548,7 @@ run_query :: proc(
 		return run_follow_query(o, &cfg, plan_ptr, sh, worker, &osink, emit, &qw, &pin, stderr_w, alloc)
 	}
 
-	if o.sql && (o.null_input || (len(o.files) == 0 && !o.walked && !sql.uses_main_input(sql_prog))) {
+	if o.sql && (o.null_input || (len(o.files) == 0 && !o.walked && !stury.sql_uses_main_input(sql_prog))) {
 		if o.explain || o.plan_out != "" || o.plan_file != "" {
 			dec := engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {})
 			if o.explain {
@@ -584,14 +565,15 @@ run_query :: proc(
 				return EXIT_OK
 			}
 		}
-		worker.file_name = "<null>"
+		cw_extra(worker).file_name = "<null>"
 		meta := engine.Record_Meta{file_path = "<null>"}
 		if cfg.to_tabular && !ensure_tab_writer(o, &cfg, worker, &osink, alloc) {
 			return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_RUNTIME, false)
 		}
-		ee := eval_sql_value(worker, query.NULL, false, meta, emit)
+		ee := stury.session_eval_sql_value(worker, query.NULL, false, meta, emit)
 		if ee == .None && sql_prog.exec_mode == .Pipeline {
-			ee = finish_sql_pipeline(worker, emit)
+			ex := cw_extra(worker)
+			_, ee = stury.session_finish_sql_pipeline(worker, emit, ex.file_name if ex != nil else "")
 		}
 		if ee != .None && ee != .Stopped {
 			_ = out_stream_flush(&osink)
@@ -665,7 +647,7 @@ run_query :: proc(
 		}
 		if same_framing {
 			worker.sql_framed = is_rec
-			fplan := sql.plan_for_framing(sql_prog, is_rec)
+			fplan := stury.sql_plan_for_framing(sql_prog, is_rec)
 			if pcode, handled := try_run_files_parallel(o, &cfg, fplan, sh, worker, &osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
 				return pcode
 			}
@@ -760,10 +742,14 @@ run_query :: proc(
 	if o.sql && sql_prog.exec_mode == .Pipeline && !has_open_err && !has_exec_err && !osink.failed {
 		if cfg.to_tabular && !ensure_tab_writer(o, &cfg, worker, &osink, alloc) {
 			has_exec_err = true
-		} else if fee := finish_sql_pipeline(worker, emit); fee != .None && fee != .Stopped {
-			_ = out_stream_flush(&osink)
-			fcode := handle_shared_result(o, sh, {err = fee}, worker.file_name if worker.file_name != "" else "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
-			return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, false)
+		} else {
+			ex := cw_extra(worker)
+			wfn := ex.file_name if ex != nil else ""
+			if _, fee := stury.session_finish_sql_pipeline(worker, emit, wfn); fee != .None && fee != .Stopped {
+				_ = out_stream_flush(&osink)
+				fcode := handle_shared_result(o, sh, {err = fee}, wfn if wfn != "" else "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+				return flush_and_teardown(worker, &osink, stderr_w, alloc, fcode, false)
+			}
 		}
 	}
 

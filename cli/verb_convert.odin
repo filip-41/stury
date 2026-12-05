@@ -11,6 +11,7 @@ import "stury:jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 // ---- `stury fmt` ----
 
@@ -643,13 +644,13 @@ Edit_Eval_Ctx :: struct {
 @(private = "file")
 edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker, disp: string, alloc: runtime.Allocator) -> bool {
 	query.heap_init(&ev.h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-	globs, gok := build_globals_from_shared(&ev.h, sh.main_prog, sh, alloc)
+	globs, gok := stury.session_build_globals(&ev.h, sh.main_prog, &sh.session, alloc)
 	if !gok {
 		query.heap_destroy(&ev.h)
 		return false
 	}
 	ev.globs, ev.alloc = globs, alloc
-	worker.hook_ctx.file_path = disp
+	cw_extra(worker).hook_ctx.file_path = disp
 	return true
 }
 
@@ -873,7 +874,7 @@ edit_run_jq_on_value :: proc(
 	}
 	if end == .Halted {
 		hs := jq.run_halt(&jrun)
-		if msg := format_halt_text(h, hs, alloc); msg != "" {
+		if msg := stury.session_format_halt_text(h, hs, alloc, TOO_DEEP_TEXT); msg != "" {
 			_, _ = io.write_string(stderr_w, msg)
 			delete(msg, alloc)
 		}

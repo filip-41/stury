@@ -922,9 +922,11 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
 			if slot.err == .No_Memory {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
 				return {err = .No_Memory, read_err = slot.read_err}, true
 			}
 			if slot.read_err_fallback && res.emitted == 0 {
+				notify_worker_fallback(opts, opts.file_index, 0)
 				return {}, false
 			}
 		}
@@ -934,9 +936,11 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			res.records += slot.records
 			if !is_length && !is_gather {
 				if !emit_coarse_slot_buf(slot, opts.coalesce_emit, opts.emit, &res) {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
 					return res, true
 				}
 				if slot.read_err_fallback {
+					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
 					res.records += 1
 					res.bad_records += 1
 					res.err = .No_Memory if is_alloc_err(slot.read_err) else .Read_Error
@@ -948,6 +952,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 				if slot.err == .Tainted && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
 					return spine_fallback_whole(dec, src, opts, reran = true), true
 				}
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 				res.tainted ||= slot.tainted
 				return res, true

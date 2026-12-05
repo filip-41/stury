@@ -12,6 +12,7 @@ import "stury:lib/query"
 
 @(private)
 spine_fallback_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options, reran := false) -> Exec_Result {
+	notify_worker_fallback(opts, opts.file_index, 0)
 	if opts.eval == nil {
 		return {err = .Failed}
 	}

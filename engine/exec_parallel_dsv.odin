@@ -1283,6 +1283,7 @@ exec_dsv_records_coarse_parallel :: proc(
 		if res.emitted == 0 {
 			for k in 0 ..< wave_n {
 				if slots[k].read_err_fallback {
+					notify_worker_fallback(opts, opts.file_index, 0)
 					return {}, 0, false
 				}
 			}
@@ -1290,17 +1291,21 @@ exec_dsv_records_coarse_parallel :: proc(
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
 			if slot.read_err_fallback {
+				notify_worker_fallback(opts, opts.file_index, chunks[k].lo)
 				return res, chunks[k].lo, true
 			}
 			if slot.err == .No_Memory {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, chunks[k + 1].lo) }
 				res.err, res.read_err = .No_Memory, slot.read_err
 				return res, 0, true
 			}
 			if !emit_coarse_slot_buf(slot, opts.coalesce_emit, opts.emit, &res) {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, chunks[k + 1].lo) }
 				return res, 0, true
 			}
 			res.records += slot.records
 			if slot.err != .None {
+				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, chunks[k + 1].lo) }
 				res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 				return res, 0, true
 			}

@@ -151,13 +151,15 @@ execute_files_parallel :: proc(
 	tape.fan_each(runner, len(files), run_file, &job)
 
 	total: Exec_Result
-	for &sb in slots {
+	for &sb, k in slots {
 		if sb.err == .No_Memory || sb.res.err == .No_Memory {
+			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err = .No_Memory
 			total.read_err = sb.read_err if sb.read_err != nil else sb.res.read_err
 			return total
 		}
 		if !drain_slot_chunks(&sb, opts.emit, &total) {
+			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			return total
 		}
 		total.records += sb.res.records
@@ -169,6 +171,7 @@ execute_files_parallel :: proc(
 			total.last_falsy = sb.res.last_falsy
 		}
 		if sb.res.err != .None {
+			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err, total.read_err, total.write_err = sb.res.err, sb.res.read_err, sb.res.write_err
 			return total
 		}
