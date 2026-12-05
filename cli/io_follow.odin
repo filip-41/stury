@@ -118,6 +118,11 @@ validate_follow_options :: proc(o: ^Options) -> string {
 	if o.to_render != .None {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
 	}
+	if o.has_to {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+			return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
+		}
+	}
 	switch {
 	case len(o.files) == 0:
 		return strings.clone("--follow follows one named file, and none was given", a)

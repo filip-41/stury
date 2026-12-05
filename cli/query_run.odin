@@ -427,9 +427,10 @@ run_query :: proc(
 		to_framing   = o.to_framing,
 		to_name      = o.to_name,
 		to_render    = o.to_render,
-		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && !(to_e.id == .Json && o.to_framing == .Single),
+		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && to_e.family != .Arrow && to_e.family != .Parquet && !(to_e.id == .Json && o.to_framing == .Single),
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
-		one_doc      = o.has_to && to_ok && (to_e.family == .Toml || to_e.family == .Xml || to_e.family == .Html || to_e.family == .Arrow || to_e.family == .Parquet),
+		to_columnar  = o.has_to && to_ok && (to_e.family == .Arrow || to_e.family == .Parquet),
+		one_doc      = o.has_to && to_ok && (to_e.family == .Toml || to_e.family == .Xml || to_e.family == .Html),
 		grow_header  = o.grow_header,
 		write_opts   = make_write_opts(o, o.to_spec, o.indent),
 		dsv_out      = o.dsv_out,
@@ -550,7 +551,7 @@ run_query :: proc(
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
-	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
+	parallel_allowed := o.threads != 1 && (!cfg.to_tabular || can_direct_tabular(o, &cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
 	lazy_pool: host.Pool
 	has_lazy_pool := false

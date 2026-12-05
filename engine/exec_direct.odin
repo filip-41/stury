@@ -160,7 +160,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
 				if wrong {
-					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, res.records - 1, opts); fb_ok {
+					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, &docs[i], res.records - 1, opts); fb_ok {
 						merge_result(&res, sub)
 						if sub.err != .None {
 							return res
@@ -188,6 +188,7 @@ exec_direct_wrong_kind :: proc(
 	dsv_reb: ^Dsv_Row_Rebuilder,
 	r_info: tape.Record,
 	raw: []u8,
+	doc: ^tape.Document,
 	rec_idx: u64,
 	opts: ^Exec_Options,
 ) -> (sub: Exec_Result, handled: bool) {
@@ -200,6 +201,9 @@ exec_direct_wrong_kind :: proc(
 	}
 	if dec.entry.family == .Dsv && len(raw) > 0 && dsv_reb != nil {
 		return exec_single_dsv_row_reused(dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
+	}
+	if (dec.entry.family == .Parquet || dec.entry.family == .Arrow) && doc != nil {
+		return eval_or_emit_doc(doc, meta, opts), true
 	}
 	return {}, false
 }

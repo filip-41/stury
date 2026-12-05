@@ -131,8 +131,11 @@ hook_enqueue_stream_doc :: proc(hc: ^Hook_Ctx, h: ^query.Heap, dv: query.Value) 
 	srun: jq.Run
 	jq.run_init(&srun, hc.stream_prog, h, nil)
 	defer jq.run_destroy(&srun)
-	return jq.run_value(&srun, dv, proc(d: rawptr, v: query.Value, _: ^query.Heap) -> bool {
-		append(&(^Hook_Ctx)(d).stream_events, v)
+	return jq.run_value(&srun, dv, proc(d: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+		if _, aerr := append(&(^Hook_Ctx)(d).stream_events, v); aerr != nil {
+			query.release(hh, v)
+			return false
+		}
 		return true
 	}, hc) == .Done
 }
@@ -278,7 +281,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		hc.file_last_nl = bytes.last_index_byte(buf, '\n')
 		hc.file_scan_pos, hc.file_scan_nl = 0, 0
 		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
-		if _, framed := engine.to_tape_framing(fr); framed {
+		if _, framed := engine.to_tape_framing(fr); framed && e.family != .Parquet && e.family != .Arrow {
 			serr_mode := hc.o.stream && hc.o.stream_errors
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
 			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(hc.o, sp, hc.runner), hc.o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
@@ -556,7 +559,14 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			}
 			hc.line_number = compute_input_line_number(hc.file_buf, rinfo.hi, hc.file_last_nl, &hc.file_scan_pos, &hc.file_scan_nl)
 		} else {
-			src_copy := slice.clone(hc.file_buf, hc.alloc)
+			ce, cok := engine.entry_of_spec(hc.cur_spec)
+			is_col := cok && (ce.family == .Parquet || ce.family == .Arrow)
+			src_copy, cerr := slice.clone(hc.file_buf, hc.alloc)
+			if cerr != nil {
+				_ = query.fail(h, .Memory, .None)
+				hook_ctx_close_file(hc)
+				return query.NULL, true, .Error
+			}
 			v, berr, mem_ok := build_doc_val(h, src_copy, hc.cur_spec, read_opts_of(hc.o, hc.cur_spec, hc.runner), hc.alloc, owns_src = true, xml_arrays = hc.o.xml_arrays, xml_desc = hc.xml_schema_desc)
 			hc.single_done = true
 			if berr != nil || !mem_ok {
@@ -580,6 +590,44 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			}
 			dv = v
 			hc.line_number = compute_input_line_number(hc.file_buf, u64(len(hc.file_buf)), hc.file_last_nl, &hc.file_scan_pos, &hc.file_scan_nl)
+			if is_col && query.type_of(dv) == .Array {
+				if hc.stream_events.allocator.procedure == nil { hc.stream_events.allocator = hc.alloc }
+				c, cs := query.cursor_open(h, dv)
+				if cs != .Ok {
+					query.release(h, dv)
+					hook_ctx_close_file(hc)
+					return query.NULL, true, cs
+				}
+				enqueue_ok := true
+				for {
+					ck, item, more, ns := query.cursor_next(h, &c)
+					if ns != .Ok {
+						enqueue_ok = false
+						break
+					}
+					if !more { break }
+					query.release(h, ck)
+					if hc.o.stream && hc.stream_prog != nil {
+						if !hook_enqueue_stream_doc(hc, h, item) {
+							hook_raise_msg(h, "stream conversion failed")
+							enqueue_ok = false
+							break
+						}
+					} else if _, aerr := append(&hc.stream_events, item); aerr != nil {
+						query.release(h, item)
+						_ = query.fail(h, .Memory, .None)
+						enqueue_ok = false
+						break
+					}
+				}
+				query.cursor_close(&c)
+				query.release(h, dv)
+				if !enqueue_ok {
+					hook_ctx_close_file(hc)
+					return query.NULL, true, .Error
+				}
+				continue
+			}
 		}
 		if hc.o.stream && hc.stream_prog != nil {
 			if !hook_enqueue_stream_doc(hc, h, dv) {
@@ -1425,7 +1473,8 @@ run_jq_special :: proc(
 			continue
 		}
 
-		single_doc_mode := e.tabular || promote_single_framing(e, fr) == .Single
+		is_rec_table := e.tabular || e.family == .Parquet || e.family == .Arrow
+		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {
 			if v.data_err { return EXIT_RUNTIME }
@@ -1448,8 +1497,9 @@ run_jq_special :: proc(
 
 		if single_doc_mode {
 			owned := v.backing == .Heap
+			src_taken := false
 			if o.stream && ro.dups == .Default { ro.dups = .All }
-			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc)
+			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = o.xml_arrays, xml_desc = sh.xml_schema_desc, src_taken = &src_taken)
 			if berr != nil || !dok {
 				if serr_mode && berr != nil {
 					emit_stream_err(w, berr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
@@ -1460,8 +1510,8 @@ run_jq_special :: proc(
 				input_view_release(&v)
 				return code
 			}
-			if !owned { input_view_release(&v) }
-			if e.tabular && query.type_of(dv) == .Array {
+			if !src_taken { input_view_release(&v) }
+			if is_rec_table && query.type_of(dv) == .Array {
 				if c, cs := query.cursor_open(&w.h, dv); cs == .Ok {
 					row_i := i64(1)
 					for {

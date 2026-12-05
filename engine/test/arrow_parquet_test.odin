@@ -29,7 +29,7 @@ arrow_parquet_registry_path_and_magic_detection :: proc(t: ^testing.T) {
 		{"parq",         .Parquet},
 	}) {
 		e, fr, ok := engine.format_and_framing_by_name(c.name)
-		testing.expectf(t, ok && e.id == c.id && fr == .Single, "name=%s got ok=%v id=%v fr=%v", c.name, ok, e.id, fr)
+		testing.expectf(t, ok && e.id == c.id && fr == .Elements, "name=%s got ok=%v id=%v fr=%v", c.name, ok, e.id, fr)
 		testing.expect(t, e.binary && e.supports_scan && !e.tabular)
 	}
 
@@ -45,7 +45,7 @@ arrow_parquet_registry_path_and_magic_detection :: proc(t: ^testing.T) {
 		{"stream.arrows.zst",   .Arrow_Stream},
 	}) {
 		e, fr, ok := engine.format_of_path(c.path)
-		testing.expectf(t, ok && e.id == c.id && fr == .Single, "path=%s got ok=%v id=%v", c.path, ok, e.id)
+		testing.expectf(t, ok && e.id == c.id && fr == .Elements, "path=%s got ok=%v id=%v fr=%v", c.path, ok, e.id, fr)
 	}
 
 	// Content magic detection (`PAR1`, `ARROW1`, and Arrow IPC stream continuation `FF FF FF FF`).
@@ -55,19 +55,19 @@ arrow_parquet_registry_path_and_magic_detection :: proc(t: ^testing.T) {
 	testing.expect_value(t, pq_err, nil)
 	defer delete(pq_bytes)
 	epq, fpq, ok_pq := engine.detect_format(pq_bytes)
-	testing.expect(t, ok_pq && epq.id == .Parquet && fpq == .Single)
+	testing.expect(t, ok_pq && epq.id == .Parquet && fpq == .Elements)
 
 	af_bytes, _, af_err := engine.format(src_json, json.Spec.Json, arrow.Spec.File)
 	testing.expect_value(t, af_err, nil)
 	defer delete(af_bytes)
 	eaf, faf, ok_af := engine.detect_format(af_bytes)
-	testing.expect(t, ok_af && eaf.id == .Arrow && faf == .Single)
+	testing.expect(t, ok_af && eaf.id == .Arrow && faf == .Elements)
 
 	as_bytes, _, as_err := engine.format(src_json, json.Spec.Json, arrow.Spec.Stream)
 	testing.expect_value(t, as_err, nil)
 	defer delete(as_bytes)
 	eas, fas, ok_as := engine.detect_format(as_bytes)
-	testing.expect(t, ok_as && eas.id == .Arrow_Stream && fas == .Single)
+	testing.expect(t, ok_as && eas.id == .Arrow_Stream && fas == .Elements)
 }
 
 @(test)
@@ -163,4 +163,69 @@ arrow_parquet_universal_ops_roundtrip_diff_check_and_edit_refusal :: proc(t: ^te
 	_, ec_af := engine.edit_commit(&ov2, arrow.Spec.File)
 	ref_af, is_ref_af := ec_af.(engine.Edit_Refusal)
 	testing.expect(t, is_ref_af && ref_af.kind == .Unsupported)
+
+	// Column-pruned `records_scan` on both Parquet and Arrow marks pruned rows `CONTAINER_PARTIAL`
+	// while keeping demanded columns exact and reporting missing demanded columns cleanly.
+	wide_json := transmute([]u8)string(
+		`[{"c0":1,"c1":"a","c2":"Prague","c3":10,"c4":"drop1"},{"c0":2,"c1":"b","c2":"Oslo","c3":20,"c4":"drop2"}]`,
+	)
+	wpq, _, we1 := engine.format(wide_json, json.Spec.Json, parquet.Spec.Parquet)
+	testing.expect_value(t, we1, nil); defer delete(wpq)
+	waf, _, we2 := engine.format(wide_json, json.Spec.Json, arrow.Spec.File)
+	testing.expect_value(t, we2, nil); defer delete(waf)
+
+	row_dem, rderr := tape.demand_of({{tape.Name("c2")}, {tape.Name("nonexistent")}})
+	testing.expect_value(t, rderr, nil); defer tape.destroy(&row_dem)
+
+	for pair in ([2]struct{data: []u8, spec: engine.Spec}{{wpq, parquet.Spec.Parquet}, {waf, arrow.Spec.File}}) {
+		recs, oerr := engine.records_open(pair.data, pair.spec, .Elements)
+		testing.expect_value(t, oerr, nil)
+		defer tape.destroy_records(recs)
+		out_r: [4]tape.Record
+		out_d: [4]tape.Document
+		n := tape.records_scan(recs, &row_dem, out_r[:], out_d[:])
+		testing.expect_value(t, n, 2)
+		for i in 0 ..< n {
+			testing.expect(t, out_d[i].nodes[0].spelling & tape.CONTAINER_PARTIAL != 0)
+			v, p, ok := tape.answer({doc = &out_d[i]}, 0, 0)
+			testing.expect(t, ok && p == .Found)
+			txt, _ := tape.node_text(&out_d[i], v, nil)
+			testing.expect_value(t, txt, "Prague" if i == 0 else "Oslo")
+			_, mp, mok := tape.answer({doc = &out_d[i]}, 1, 0)
+			testing.expect(t, mok && mp == .Missing)
+			// Demanded absent column resolves as `.Missing` via `tape.member`, not `.Not_Loaded`.
+			_, mpres := tape.member({doc = &out_d[i]}, tape.ROOT, "nonexistent")
+			testing.expect_value(t, mpres, tape.Presence.Missing)
+			// Unloaded column resolves as `.Not_Loaded`.
+			_, up := tape.member({doc = &out_d[i]}, tape.ROOT, "c4")
+			testing.expect_value(t, up, tape.Presence.Not_Loaded)
+			// `tape.length` on pruned 1-kept-col row returns `.Not_Loaded`, never `1`.
+			_, lp, lerr := tape.length({doc = &out_d[i]}, tape.ROOT, context.allocator)
+			testing.expect_value(t, lerr, nil)
+			testing.expect_value(t, lp, tape.Presence.Not_Loaded)
+		}
+	}
+
+	// Pruned 0-kept-col demand (only an absent column): `tape.member` -> `.Missing`, `tape.length` -> `.Not_Loaded`.
+	miss_dem, mderr := tape.demand_of({{tape.Name("nonexistent")}})
+	testing.expect_value(t, mderr, nil); defer tape.destroy(&miss_dem)
+	for pair in ([2]struct{data: []u8, spec: engine.Spec}{{wpq, parquet.Spec.Parquet}, {waf, arrow.Spec.File}}) {
+		recs, oerr := engine.records_open(pair.data, pair.spec, .Elements)
+		testing.expect_value(t, oerr, nil)
+		defer tape.destroy_records(recs)
+		out_r: [4]tape.Record
+		out_d: [4]tape.Document
+		n := tape.records_scan(recs, &miss_dem, out_r[:], out_d[:])
+		testing.expect_value(t, n, 2)
+		for i in 0 ..< n {
+			testing.expect(t, out_d[i].nodes[0].spelling & tape.CONTAINER_PARTIAL != 0)
+			_, mp := tape.member({doc = &out_d[i]}, tape.ROOT, "nonexistent")
+			testing.expect_value(t, mp, tape.Presence.Missing)
+			_, up := tape.member({doc = &out_d[i]}, tape.ROOT, "c2")
+			testing.expect_value(t, up, tape.Presence.Not_Loaded)
+			_, lp, lerr := tape.length({doc = &out_d[i]}, tape.ROOT, context.allocator)
+			testing.expect_value(t, lerr, nil)
+			testing.expect_value(t, lp, tape.Presence.Not_Loaded)
+		}
+	}
 }

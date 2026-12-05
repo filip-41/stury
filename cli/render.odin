@@ -34,6 +34,7 @@ Render_Config :: struct {
 	no_fast_json: bool,
 	to_non_json:  bool,
 	to_tabular:   bool,
+	to_columnar:  bool,
 	to_render:    Output_Render,
 	one_doc:      bool,
 	grow_header:  bool,

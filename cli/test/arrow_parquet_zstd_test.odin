@@ -78,19 +78,28 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 		testing.expectf(t, rc.code == 0, "check %s failed: %s", path, rc.stderr)
 	}
 
-	// 3. jq & JSONPath queries over Parquet and Arrow (auto-detected by extension and by magic on stdin!).
-	rq1 := invoke({"-c", "[.[] | select(.temp > 15) | .city]", pq_f}); defer run_out_destroy(&rq1)
+	// 3. jq & JSONPath queries over Parquet and Arrow default to record-per-row framing (matching CSV/NDJSON),
+	//    while `-s`/`--slurp` collects all rows into one array.
+	rq1 := invoke({"-c", "select(.temp > 15) | .city", pq_f}); defer run_out_destroy(&rq1)
 	testing.expect_value(t, rq1.code, 0)
-	testing.expect_value(t, rq1.stdout, `["Prague","Rome"]` + "\n")
+	testing.expect_value(t, rq1.stdout, "\"Prague\"\n\"Rome\"\n")
 
-	rq2 := invoke({"-c", "--jsonpath", "$[?@.temp > 20].city", af_f}); defer run_out_destroy(&rq2)
+	rq1s := invoke({"-c", "-s", "[.[] | select(.temp > 15) | .city]", pq_f}); defer run_out_destroy(&rq1s)
+	testing.expect_value(t, rq1s.code, 0)
+	testing.expect_value(t, rq1s.stdout, `["Prague","Rome"]` + "\n")
+
+	rq2 := invoke({"-c", "--jsonpath", "$.city", af_f}); defer run_out_destroy(&rq2)
 	testing.expect_value(t, rq2.code, 0)
-	testing.expect_value(t, rq2.stdout, `"Rome"` + "\n")
+	testing.expect_value(t, rq2.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
 
-	// Read Parquet from stdin with `--from parquet`!
-	rq_stdin := invoke({"-c", "--from", "parquet", ".[0].city"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&rq_stdin)
+	// Read Parquet from stdin with `--from parquet` (record-per-row and `-s` slurp)!
+	rq_stdin := invoke({"-c", "--from", "parquet", ".city"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&rq_stdin)
 	testing.expect_value(t, rq_stdin.code, 0)
-	testing.expect_value(t, rq_stdin.stdout, `"Prague"` + "\n")
+	testing.expect_value(t, rq_stdin.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
+
+	rq_stdin_s := invoke({"-c", "-s", "--from", "parquet", ".[0].city"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&rq_stdin_s)
+	testing.expect_value(t, rq_stdin_s.code, 0)
+	testing.expect_value(t, rq_stdin_s.stdout, `"Prague"` + "\n")
 
 	// 4. `diff` across Parquet and Arrow reports identical content (exit 0).
 	rdiff := invoke({"diff", pq_f, af_f}); defer run_out_destroy(&rdiff)
@@ -104,11 +113,13 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 	rschk := invoke({"schema", "check", "--schema", sc_f, af_f}); defer run_out_destroy(&rschk)
 	testing.expect_value(t, rschk.code, 0)
 
-	// 6. `--explain` shows `Apache Parquet` / `Apache Arrow IPC` and `scan` route for column-pruned query on stderr!
-	rexp := invoke({"--explain", ".[] | .city", pq_f}); defer run_out_destroy(&rexp)
+	// 6. `--explain` shows `Apache Parquet`, `framing: elements`, and column-pruned direct/record route on stderr!
+	rexp := invoke({"--explain", "-c", ".city", pq_f}); defer run_out_destroy(&rexp)
 	testing.expect_value(t, rexp.code, 0)
 	testing.expect(t, strings.contains(rexp.stderr, "Apache Parquet"), rexp.stderr)
-	testing.expect(t, strings.contains(rexp.stderr, "route: scan"), rexp.stderr)
+	testing.expect(t, strings.contains(rexp.stderr, "framing: elements"), rexp.stderr)
+	testing.expect(t, strings.contains(rexp.stderr, "route: projection_direct"), rexp.stderr)
+	testing.expect_value(t, rexp.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
 
 	// 7. Binary TTY guard refuses raw Parquet/Arrow output to terminal.
 	rtty := invoke({"--to", "parquet", ".", json_f}, stdout_tty = true); defer run_out_destroy(&rtty)
@@ -133,7 +144,7 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 		rempty := invoke({"fmt", "--from", "json", "--to", fmt_name}, transmute([]u8)string(`[{"":1}]`))
 		defer run_out_destroy(&rempty)
 		testing.expectf(t, rempty.code == 0, "empty key to %s failed: %s", fmt_name, rempty.stderr)
-		rback := invoke({"-c", "--from", fmt_name, ".[0][\"\"]"}, transmute([]u8)rempty.stdout)
+		rback := invoke({"-c", "--from", fmt_name, `.[""]`}, transmute([]u8)rempty.stdout)
 		defer run_out_destroy(&rback)
 		testing.expect_value(t, rback.code, 0)
 		testing.expect_value(t, rback.stdout, "1\n")
@@ -141,12 +152,12 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 
 	// 11. Stdin `.zst` transparently decompresses even with explicit `--from parquet` or `--from arrow`.
 	z_pq_stdin := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_stdin)
-	rpq_zst_in := invoke({"-c", "--from", "parquet", ".[1].city"}, z_pq_stdin); defer run_out_destroy(&rpq_zst_in)
+	rpq_zst_in := invoke({"-c", "-s", "--from", "parquet", ".[1].city"}, z_pq_stdin); defer run_out_destroy(&rpq_zst_in)
 	testing.expectf(t, rpq_zst_in.code == 0, "stdin zst --from parquet failed: %s", rpq_zst_in.stderr)
 	testing.expect_value(t, rpq_zst_in.stdout, `"Oslo"` + "\n")
 
 	z_af_stdin := make_zstd_bytes(transmute([]u8)raf.stdout); defer delete(z_af_stdin)
-	raf_zst_in := invoke({"-c", "--from", "arrow", ".[2].city"}, z_af_stdin); defer run_out_destroy(&raf_zst_in)
+	raf_zst_in := invoke({"-c", "-s", "--from", "arrow", ".[2].city"}, z_af_stdin); defer run_out_destroy(&raf_zst_in)
 	testing.expectf(t, raf_zst_in.code == 0, "stdin zst --from arrow failed: %s", raf_zst_in.stderr)
 	testing.expect_value(t, raf_zst_in.stdout, `"Rome"` + "\n")
 
@@ -215,7 +226,7 @@ cli_transparent_zstd_all_formats_and_bomb_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, rpq.code, 0)
 	z_pq_bytes := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_bytes)
 	z_pq := write_tmp_file(t, dir, "data.parquet.zst", z_pq_bytes); defer delete(z_pq)
-	rpqz := invoke({"-c", "[.[].x]", z_pq}); defer run_out_destroy(&rpqz)
+	rpqz := invoke({"-c", "-s", "[.[].x]", z_pq}); defer run_out_destroy(&rpqz)
 	testing.expect_value(t, rpqz.code, 0)
 	testing.expect_value(t, rpqz.stdout, "[7,9]\n")
 
@@ -252,63 +263,218 @@ cli_transparent_zstd_all_formats_and_bomb_refusal :: proc(t: ^testing.T) {
 cli_binary_container_projections_and_stubs :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Flat 10-row Arrow and Parquet container projections (`[0]`, `[5]`, `length`, `[5] | keys`).
+	// 1. Flat 10-row Arrow and Parquet container projections (record-per-row and `-s` slurp) plus CBOR/Msgpack.
 	flat_json := `[{"a":0,"b":7},{"a":10,"b":107},{"a":20,"b":207},{"a":30,"b":307},{"a":40,"b":407},{"a":50,"b":507},{"a":60,"b":607},{"a":70,"b":707},{"a":80,"b":807},{"a":90,"b":907}]`
 	for fmt_name in ([4]string{"arrow", "parquet", "cbor", "msgpack"}) {
 		enc := invoke({"fmt", "--from", "json", "--to", fmt_name}, transmute([]u8)flat_json)
 		defer run_out_destroy(&enc)
 		testing.expectf(t, enc.code == 0, "encode %s failed: %s", fmt_name, enc.stderr)
 		raw := transmute([]u8)enc.stdout
+		is_rec := fmt_name == "arrow" || fmt_name == "parquet"
 
-		r0 := invoke({"-c", "--from", fmt_name, ".[0]"}, raw); defer run_out_destroy(&r0)
+		r0 := invoke({"-c", "-s", "--from", fmt_name, ".[0]"} if is_rec else {"-c", "--from", fmt_name, ".[0]"}, raw); defer run_out_destroy(&r0)
 		testing.expectf(t, r0.code == 0, "%s .[0] failed: %s", fmt_name, r0.stderr)
 		testing.expect_value(t, r0.stdout, `{"a":0,"b":7}` + "\n")
 
-		r5 := invoke({"-c", "--from", fmt_name, ".[5]"}, raw); defer run_out_destroy(&r5)
+		r5 := invoke({"-c", "-s", "--from", fmt_name, ".[5]"} if is_rec else {"-c", "--from", fmt_name, ".[5]"}, raw); defer run_out_destroy(&r5)
 		testing.expectf(t, r5.code == 0, "%s .[5] failed: %s", fmt_name, r5.stderr)
 		testing.expect_value(t, r5.stdout, `{"a":50,"b":507}` + "\n")
 
-		rlen := invoke({"-c", "--from", fmt_name, "length"}, raw); defer run_out_destroy(&rlen)
+		rlen := invoke({"-c", "-s", "--from", fmt_name, "length"} if is_rec else {"-c", "--from", fmt_name, "length"}, raw); defer run_out_destroy(&rlen)
 		testing.expectf(t, rlen.code == 0, "%s length failed: %s", fmt_name, rlen.stderr)
 		testing.expect_value(t, rlen.stdout, "10\n")
 
-		rkeys := invoke({"-c", "--from", fmt_name, ".[5] | keys"}, raw); defer run_out_destroy(&rkeys)
+		rkeys := invoke({"-c", "-s", "--from", fmt_name, ".[5] | keys"} if is_rec else {"-c", "--from", fmt_name, ".[5] | keys"}, raw); defer run_out_destroy(&rkeys)
 		testing.expectf(t, rkeys.code == 0, "%s .[5] | keys failed: %s", fmt_name, rkeys.stderr)
 		testing.expect_value(t, rkeys.stdout, `["a","b"]` + "\n")
 	}
 
-	// 2. Nested Arrow container projections (`[1]`, `[].arr`, `[1].s`, `[1].arr`, `keys`, `length`, `[1] | keys`).
+	// 2. Nested Arrow record projections (`.arr`, `.s`, `keys`, `length`, plus `-s` whole-array indexing).
 	nested_json := `[{"id":0,"s":{"x":10,"y":20},"arr":[1,2,3]},{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}]`
 	nenc := invoke({"fmt", "--from", "json", "--to", "arrow"}, transmute([]u8)nested_json)
 	defer run_out_destroy(&nenc)
 	testing.expectf(t, nenc.code == 0, "encode nested arrow failed: %s", nenc.stderr)
 	nraw := transmute([]u8)nenc.stdout
 
-	n1 := invoke({"-c", "--from", "arrow", ".[1]"}, nraw); defer run_out_destroy(&n1)
-	testing.expectf(t, n1.code == 0, "nested arrow .[1] failed: %s", n1.stderr)
+	n1 := invoke({"-c", "-s", "--from", "arrow", ".[1]"}, nraw); defer run_out_destroy(&n1)
+	testing.expectf(t, n1.code == 0, "nested arrow -s .[1] failed: %s", n1.stderr)
 	testing.expect_value(t, n1.stdout, `{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}` + "\n")
 
-	narrs := invoke({"-c", "--from", "arrow", ".[].arr"}, nraw); defer run_out_destroy(&narrs)
-	testing.expectf(t, narrs.code == 0, "nested arrow .[].arr failed: %s", narrs.stderr)
+	narrs := invoke({"-c", "--from", "arrow", ".arr"}, nraw); defer run_out_destroy(&narrs)
+	testing.expectf(t, narrs.code == 0, "nested arrow .arr failed: %s", narrs.stderr)
 	testing.expect_value(t, narrs.stdout, "[1,2,3]\n[4,5]\n")
 
-	n1s := invoke({"-c", "--from", "arrow", ".[1].s"}, nraw); defer run_out_destroy(&n1s)
-	testing.expectf(t, n1s.code == 0, "nested arrow .[1].s failed: %s", n1s.stderr)
+	n1s := invoke({"-c", "-s", "--from", "arrow", ".[1].s"}, nraw); defer run_out_destroy(&n1s)
+	testing.expectf(t, n1s.code == 0, "nested arrow -s .[1].s failed: %s", n1s.stderr)
 	testing.expect_value(t, n1s.stdout, `{"x":30,"y":40}` + "\n")
 
-	n1a := invoke({"-c", "--from", "arrow", ".[1].arr"}, nraw); defer run_out_destroy(&n1a)
-	testing.expectf(t, n1a.code == 0, "nested arrow .[1].arr failed: %s", n1a.stderr)
+	n1a := invoke({"-c", "-s", "--from", "arrow", ".[1].arr"}, nraw); defer run_out_destroy(&n1a)
+	testing.expectf(t, n1a.code == 0, "nested arrow -s .[1].arr failed: %s", n1a.stderr)
 	testing.expect_value(t, n1a.stdout, "[4,5]\n")
 
-	nkeys := invoke({"-c", "--from", "arrow", "keys"}, nraw); defer run_out_destroy(&nkeys)
-	testing.expectf(t, nkeys.code == 0, "nested arrow keys failed: %s", nkeys.stderr)
+	nkeys := invoke({"-c", "-s", "--from", "arrow", "keys"}, nraw); defer run_out_destroy(&nkeys)
+	testing.expectf(t, nkeys.code == 0, "nested arrow -s keys failed: %s", nkeys.stderr)
 	testing.expect_value(t, nkeys.stdout, "[0,1]\n")
 
-	nlen := invoke({"-c", "--from", "arrow", "length"}, nraw); defer run_out_destroy(&nlen)
-	testing.expectf(t, nlen.code == 0, "nested arrow length failed: %s", nlen.stderr)
+	nlen := invoke({"-c", "-s", "--from", "arrow", "length"}, nraw); defer run_out_destroy(&nlen)
+	testing.expectf(t, nlen.code == 0, "nested arrow -s length failed: %s", nlen.stderr)
 	testing.expect_value(t, nlen.stdout, "2\n")
 
-	n1k := invoke({"-c", "--from", "arrow", ".[1] | keys"}, nraw); defer run_out_destroy(&n1k)
-	testing.expectf(t, n1k.code == 0, "nested arrow .[1] | keys failed: %s", n1k.stderr)
-	testing.expect_value(t, n1k.stdout, `["arr","id","s"]` + "\n")
+	n1k := invoke({"-c", "--from", "arrow", "keys"}, nraw); defer run_out_destroy(&n1k)
+	testing.expectf(t, n1k.code == 0, "nested arrow keys failed: %s", n1k.stderr)
+	testing.expect_value(t, n1k.stdout, "[\"arr\",\"id\",\"s\"]\n[\"arr\",\"id\",\"s\"]\n")
+}
+
+@(test)
+cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	csv_f := write_tmp_file(t, dir, "cities.csv", transmute([]u8)string(
+		"city,pop,temp\nPrague,1300,18.5\nOslo,700,7.0\nRome,2800,24.25\n",
+	)); defer delete(csv_f)
+
+	nd_f := write_tmp_file(t, dir, "cities.ndjson", transmute([]u8)string(
+		"{\"city\":\"Prague\",\"pop\":1300}\n{\"city\":\"Oslo\",\"pop\":700}\n",
+	)); defer delete(nd_f)
+
+	// 1. `stury --to parquet . cities.csv` buffers streamed CSV rows into one valid Parquet file,
+	//    and reading it back yields records (`.city`) while `-s '.'` yields the whole array!
+	{
+		rpq := invoke({"--infer", "--to", "parquet", ".", csv_f}); defer run_out_destroy(&rpq)
+		testing.expectf(t, rpq.code == 0, "query --to parquet csv failed: %s", rpq.stderr)
+		testing.expect(t, len(rpq.stdout) >= 12 && rpq.stdout[:4] == "PAR1" && rpq.stdout[len(rpq.stdout) - 4:] == "PAR1")
+		pq_f := write_tmp_file(t, dir, "from_csv.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+		r_rec := invoke({"-c", ".city", pq_f}); defer run_out_destroy(&r_rec)
+		testing.expect_value(t, r_rec.code, 0)
+		testing.expect_value(t, r_rec.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
+
+		r_slurp := invoke({"-c", "-s", ".", pq_f}); defer run_out_destroy(&r_slurp)
+		testing.expect_value(t, r_slurp.code, 0)
+		testing.expect_value(t, r_slurp.stdout, `[{"city":"Prague","pop":1300,"temp":18.5},{"city":"Oslo","pop":700,"temp":7},{"city":"Rome","pop":2800,"temp":24.25}]` + "\n")
+
+		// SQL queries directly over record-framed Parquet AND with `-s` slurp.
+		r_sql := invoke({"-c", "--sql", "SELECT city, pop FROM _ WHERE pop > 1000 ORDER BY pop", pq_f}); defer run_out_destroy(&r_sql)
+		testing.expect_value(t, r_sql.code, 0)
+		testing.expect_value(t, r_sql.stdout, "{\"city\":\"Prague\",\"pop\":1300}\n{\"city\":\"Rome\",\"pop\":2800}\n")
+
+		r_sqls := invoke({"-c", "-s", "--sql", "SELECT city FROM ~jq('.[] | select(.pop < 1000)')", pq_f}); defer run_out_destroy(&r_sqls)
+		testing.expect_value(t, r_sqls.code, 0)
+		testing.expect_value(t, r_sqls.stdout, "{\"city\":\"Oslo\"}\n")
+
+		// Absent columns on column-pruned Parquet rows evaluate to `null` (never `.Tainted`).
+		r_miss := invoke({"-c", ".missing", pq_f}); defer run_out_destroy(&r_miss)
+		testing.expectf(t, r_miss.code == 0, "parquet .missing failed: %s", r_miss.stderr)
+		testing.expect_value(t, r_miss.stdout, "null\nnull\nnull\n")
+
+		r_mix := invoke({"-c", "{a: .city, b: .missing}", pq_f}); defer run_out_destroy(&r_mix)
+		testing.expectf(t, r_mix.code == 0, "parquet {a: .city, b: .missing} failed: %s", r_mix.stderr)
+		testing.expect_value(t, r_mix.stdout, "{\"a\":\"Prague\",\"b\":null}\n{\"a\":\"Oslo\",\"b\":null}\n{\"a\":\"Rome\",\"b\":null}\n")
+
+		r_alt := invoke({"-c", ".missing // .city", pq_f}); defer run_out_destroy(&r_alt)
+		testing.expectf(t, r_alt.code == 0, "parquet .missing // .city failed: %s", r_alt.stderr)
+		testing.expect_value(t, r_alt.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
+
+		r_sqlm := invoke({"-c", "--sql", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm)
+		testing.expectf(t, r_sqlm.code == 0, "parquet sql absent col failed: %s", r_sqlm.stderr)
+		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
+	}
+
+	// 2. `stury --to arrow . cities.csv` and `stury --to arrow:stream . cities.csv` roundtrip cleanly,
+	//    including `-s`, `--stream`, `-n '[inputs]'` (zero-copy buffer ownership), and absent columns!
+	for target in ([2]struct{fmt_name, ext: string}{{"arrow", "from_csv.arrow"}, {"arrow:stream", "from_csv.arrows"}}) {
+		ra := invoke({"--infer", "--to", target.fmt_name, ".", csv_f}); defer run_out_destroy(&ra)
+		testing.expectf(t, ra.code == 0, "query --to %s csv failed: %s", target.fmt_name, ra.stderr)
+		af := write_tmp_file(t, dir, target.ext, transmute([]u8)ra.stdout); defer delete(af)
+
+		r_rec := invoke({"-c", ".city", af}); defer run_out_destroy(&r_rec)
+		testing.expect_value(t, r_rec.code, 0)
+		testing.expect_value(t, r_rec.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
+
+		r_sel := invoke({"-c", "select(.pop > 1000)", af}); defer run_out_destroy(&r_sel)
+		testing.expect_value(t, r_sel.code, 0)
+		testing.expect_value(t, r_sel.stdout, "{\"city\":\"Prague\",\"pop\":1300,\"temp\":18.5}\n{\"city\":\"Rome\",\"pop\":2800,\"temp\":24.25}\n")
+
+		r_slurp := invoke({"-c", "-s", ".", af}); defer run_out_destroy(&r_slurp)
+		testing.expectf(t, r_slurp.code == 0, "%s -s . failed: %s", target.fmt_name, r_slurp.stderr)
+		testing.expect_value(t, r_slurp.stdout, `[{"city":"Prague","pop":1300,"temp":18.5},{"city":"Oslo","pop":700,"temp":7},{"city":"Rome","pop":2800,"temp":24.25}]` + "\n")
+
+		r_inputs := invoke({"-c", "-n", "[inputs | .city]", af}); defer run_out_destroy(&r_inputs)
+		testing.expectf(t, r_inputs.code == 0, "%s -n [inputs] failed: %s", target.fmt_name, r_inputs.stderr)
+		testing.expect_value(t, r_inputs.stdout, "[\"Prague\",\"Oslo\",\"Rome\"]\n")
+
+		r_stream := invoke({"-c", "--stream", "select(length == 2 and .[0][-1] == \"city\") | .[1]", af}); defer run_out_destroy(&r_stream)
+		testing.expectf(t, r_stream.code == 0, "%s --stream failed: %s", target.fmt_name, r_stream.stderr)
+		testing.expect_value(t, r_stream.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
+
+		r_miss := invoke({"-c", ".missing", af}); defer run_out_destroy(&r_miss)
+		testing.expectf(t, r_miss.code == 0, "%s .missing failed: %s", target.fmt_name, r_miss.stderr)
+		testing.expect_value(t, r_miss.stdout, "null\nnull\nnull\n")
+
+		r_mix := invoke({"-c", "{a: .city, b: .missing}", af}); defer run_out_destroy(&r_mix)
+		testing.expectf(t, r_mix.code == 0, "%s {a: .city, b: .missing} failed: %s", target.fmt_name, r_mix.stderr)
+		testing.expect_value(t, r_mix.stdout, "{\"a\":\"Prague\",\"b\":null}\n{\"a\":\"Oslo\",\"b\":null}\n{\"a\":\"Rome\",\"b\":null}\n")
+
+		r_sqlm := invoke({"-c", "--sql", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm)
+		testing.expectf(t, r_sqlm.code == 0, "%s sql absent col failed: %s", target.fmt_name, r_sqlm.stderr)
+		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
+	}
+
+	// 2b. `--follow` rejects whole-dataset columnar outputs (`--to parquet|arrow|arrow:stream`).
+	for fmt_name in ([3]string{"parquet", "arrow", "arrow:stream"}) {
+		rfol := invoke({"--follow", "--to", fmt_name, ".", nd_f}); defer run_out_destroy(&rfol)
+		testing.expectf(t, rfol.code == 2, "--follow --to %s: code=%d stderr=%s", fmt_name, rfol.code, rfol.stderr)
+		testing.expect(t, strings.contains(rfol.stderr, "--follow"), rfol.stderr)
+	}
+
+	// 3. `fmt --to parquet cities.csv`, `fmt --to parquet cities.ndjson`,
+	//    `fmt --to json cities.parquet`, and `fmt --to ndjson cities.parquet`.
+	{
+		rc1 := invoke({"fmt", "--infer", "--to", "parquet", csv_f}); defer run_out_destroy(&rc1)
+		testing.expectf(t, rc1.code == 0, "fmt csv->parquet failed: %s", rc1.stderr)
+		pq1 := write_tmp_file(t, dir, "conv1.parquet", transmute([]u8)rc1.stdout); defer delete(pq1)
+
+		rcj := invoke({"fmt", "--to", "json", "-c", pq1}); defer run_out_destroy(&rcj)
+		testing.expect_value(t, rcj.code, 0)
+		testing.expect_value(t, rcj.stdout, `[{"city":"Prague","pop":1300,"temp":18.5},{"city":"Oslo","pop":700,"temp":7.0},{"city":"Rome","pop":2800,"temp":24.25}]` + "\n")
+
+		rcnd := invoke({"fmt", "--to", "ndjson", pq1}); defer run_out_destroy(&rcnd)
+		testing.expect_value(t, rcnd.code, 0)
+		testing.expect_value(t, rcnd.stdout, "{\"city\":\"Prague\",\"pop\":1300,\"temp\":18.5}\n{\"city\":\"Oslo\",\"pop\":700,\"temp\":7.0}\n{\"city\":\"Rome\",\"pop\":2800,\"temp\":24.25}\n")
+
+		rc2 := invoke({"fmt", "--to", "parquet", nd_f}); defer run_out_destroy(&rc2)
+		testing.expectf(t, rc2.code == 0, "fmt ndjson->parquet failed: %s", rc2.stderr)
+		pq2 := write_tmp_file(t, dir, "conv2.parquet", transmute([]u8)rc2.stdout); defer delete(pq2)
+		r2 := invoke({"-c", ".city", pq2}); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 0)
+		testing.expect_value(t, r2.stdout, "\"Prague\"\n\"Oslo\"\n")
+	}
+
+	// 4. Empty stream (`select(false)`) emits a valid 0-row Parquet/Arrow file,
+	//    and a runtime error emits ZERO bytes to stdout.
+	{
+		rempty := invoke({"--to", "parquet", "select(false)", csv_f}); defer run_out_destroy(&rempty)
+		testing.expectf(t, rempty.code == 0, "empty --to parquet failed: %s", rempty.stderr)
+		testing.expect(t, len(rempty.stdout) >= 12 && rempty.stdout[:4] == "PAR1")
+		epq := write_tmp_file(t, dir, "empty.parquet", transmute([]u8)rempty.stdout); defer delete(epq)
+		re_back := invoke({"-c", "-s", ".", epq}); defer run_out_destroy(&re_back)
+		testing.expect_value(t, re_back.code, 0)
+		testing.expect_value(t, re_back.stdout, "[]\n")
+
+		rerr := invoke({"--to", "parquet", `if .city == "Rome" then error("boom") else . end`, csv_f}); defer run_out_destroy(&rerr)
+		testing.expect(t, rerr.code != 0)
+		testing.expect_value(t, len(rerr.stdout), 0)
+	}
+
+	// 5. Single top-level JSON array (`stury --to parquet . array.json`) writes without double-wrapping.
+	{
+		arr_f := write_tmp_file(t, dir, "arr.json", transmute([]u8)string(`[{"k":"a","n":1},{"k":"b","n":2}]`)); defer delete(arr_f)
+		rarr := invoke({"--to", "parquet", ".", arr_f}); defer run_out_destroy(&rarr)
+		testing.expectf(t, rarr.code == 0, "single array --to parquet failed: %s", rarr.stderr)
+		apq := write_tmp_file(t, dir, "arr.parquet", transmute([]u8)rarr.stdout); defer delete(apq)
+		rback := invoke({"-c", ".k", apq}); defer run_out_destroy(&rback)
+		testing.expect_value(t, rback.code, 0)
+		testing.expect_value(t, rback.stdout, "\"a\"\n\"b\"\n")
+	}
 }

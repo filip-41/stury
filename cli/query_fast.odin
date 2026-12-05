@@ -87,7 +87,7 @@ route_opts_for :: proc "contextless" (
 		file_count                = file_count,
 		input_bytes               = input_bytes,
 		allow_rerun_whole         = true,
-		serial_eval_ctx           = cfg.one_doc || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
+		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !can_direct_tabular_route(o, cfg, plan, sp, total_files)),
 		disable_projection_direct = disable_direct_extra || projection_direct_blocked(o, cfg, plan, total_files),
 		disable_spine_parallel    = !has_each_cb,
 		disable_conditional_whole = plan != nil && plan.hints.conditional.cmp.op == .None && !has_pred_cb,
@@ -192,6 +192,18 @@ ensure_render_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker,
 	return true
 }
 
+@(private)
+ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
+	if !cfg.to_columnar || w.cw != nil { return true }
+	cw := new(Columnar_Writer, alloc)
+	if !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(o.budget.depth), out_stream_writer(osink), alloc) {
+		free(cw, alloc)
+		return false
+	}
+	w.cw = cw
+	return true
+}
+
 @(private = "file")
 report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	if err == nil { return EXIT_OK }
@@ -245,6 +257,23 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		}
 		free(w.rtw, ra)
 		w.rtw = nil
+	}
+	flush_col := flush_render && (w.shared == nil || sync.atomic_load(&w.shared.had_any_err) == 0)
+	if w.cw == nil && flush_col && w.shared != nil && w.shared.cfg != nil && w.shared.cfg.to_columnar {
+		if !ensure_columnar_writer(w.shared.o, w.shared.cfg, w, osink, alloc) {
+			if code == EXIT_OK { code = EXIT_RUNTIME }
+		}
+	}
+	if w.cw != nil {
+		ca := w.cw.allocator if w.cw.allocator.procedure != nil else alloc
+		if flush_col {
+			ccode := report_writer_end_err(columnar_writer_end(w.cw), osink, stderr_w, alloc)
+			if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
+		} else {
+			columnar_writer_drop(w.cw)
+		}
+		free(w.cw, ca)
+		w.cw = nil
 	}
 	return code
 }
@@ -418,7 +447,7 @@ exec_query_dups_first :: proc(
 		return eval_jq_doc(worker, doc, meta, emit)
 	}
 
-	if e.tabular {
+	if e.tabular || e.family == .Parquet || e.family == .Arrow {
 		doc, berr := engine.build(b, sp, ro, alloc)
 		if berr != nil {
 			return {err = .Read_Error, read_err = berr}
@@ -793,7 +822,7 @@ try_run_files_parallel :: proc(
 		}
 	}
 	direct_guard := plan_ptr.hints.projection.shape != .None && projection_direct_blocked(o, cfg, plan_ptr, 1)
-	if !(same_spec && parallel_allowed && o.dups != .First && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc)) {
+	if !(same_spec && parallel_allowed && o.dups != .First && len(plan_ptr.serial_why) == 0 && !cfg.to_tabular && !cfg.to_columnar && !cfg.one_doc && cfg.to_render == .None && !direct_guard && !o.skip_bad && !o.seq && !o.where_mode && o.xml_arrays == .Auto && total_regular_bytes_small(paths, alloc)) {
 		return EXIT_OK, false
 	}
 	finputs := make([]engine.File_Input, len(paths), alloc)

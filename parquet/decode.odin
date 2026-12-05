@@ -1165,6 +1165,7 @@ repeated_group_continues :: proc "contextless" (streams: []Leaf_Stream, leaf_lo,
 }
 
 // Emits a single top-level row object from `streams` into `nodes` / `counts`, advancing leaf cursors by one row.
+// When `pruned` is true, only the top-level columns listed in `kept_indices` are emitted.
 @(private, require_results)
 emit_nested_row :: proc(
 	tree: ^Schema_Tree,
@@ -1176,6 +1177,8 @@ emit_nested_row :: proc(
 	max_depth: u64,
 	steps: ^u64,
 	max_steps: u64,
+	kept_indices: []int = nil,
+	pruned := false,
 ) -> tape.Error {
 	// Every decoded repeated leaf MUST begin a top-level record with repetition level 0.
 	for &ls in streams {
@@ -1190,21 +1193,33 @@ emit_nested_row :: proc(
 	}
 	root := &tree.nodes[tree.root]
 	ncols := len(root.children)
+	kept := len(kept_indices) if pruned else ncols
 	row_idx := len(nodes^)
 	if u64(row_idx) >= max_nodes {
 		return tape.Exceeded{at = 0, kind = .Nodes}
 	}
-	row_sp := u16(min(ncols, int(tape.MAX_CHILDREN)))
+	row_sp := u16(min(kept, int(tape.MAX_CHILDREN)))
 	if _, aerr := append(nodes, tape.Node{kind = .Object, role = .Value, spelling = row_sp}); aerr != nil { return aerr }
-	if ncols >= int(tape.MAX_CHILDREN) {
-		if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(row_idx), count = u32(ncols)}); aerr != nil { return aerr }
+	if kept >= int(tape.MAX_CHILDREN) {
+		if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(row_idx), count = u32(kept)}); aerr != nil { return aerr }
 	}
-	for cidx in root.children {
-		ns := name_spans[cidx]
-		ksp := schema_node_key_spelling(&tree.nodes[cidx])
-		if u64(len(nodes^)) >= max_nodes { return tape.Exceeded{at = 0, kind = .Nodes} }
-		if _, aerr := append(nodes, tape.Node{lo = ns.lo, n = ns.n, kind = .String, role = .Key, spelling = ksp}); aerr != nil { return aerr }
-		emit_schema_node(tree, name_spans, cidx, streams, nodes, counts, max_nodes, 2, max_depth, steps, max_steps) or_return
+	if pruned {
+		for ci in kept_indices {
+			cidx := root.children[ci]
+			ns := name_spans[cidx]
+			ksp := schema_node_key_spelling(&tree.nodes[cidx])
+			if u64(len(nodes^)) >= max_nodes { return tape.Exceeded{at = 0, kind = .Nodes} }
+			if _, aerr := append(nodes, tape.Node{lo = ns.lo, n = ns.n, kind = .String, role = .Key, spelling = ksp}); aerr != nil { return aerr }
+			emit_schema_node(tree, name_spans, cidx, streams, nodes, counts, max_nodes, 2, max_depth, steps, max_steps) or_return
+		}
+	} else {
+		for cidx in root.children {
+			ns := name_spans[cidx]
+			ksp := schema_node_key_spelling(&tree.nodes[cidx])
+			if u64(len(nodes^)) >= max_nodes { return tape.Exceeded{at = 0, kind = .Nodes} }
+			if _, aerr := append(nodes, tape.Node{lo = ns.lo, n = ns.n, kind = .String, role = .Key, spelling = ksp}); aerr != nil { return aerr }
+			emit_schema_node(tree, name_spans, cidx, streams, nodes, counts, max_nodes, 2, max_depth, steps, max_steps) or_return
+		}
 	}
 	nodes[row_idx].n = u32(len(nodes^) - row_idx)
 	return nil

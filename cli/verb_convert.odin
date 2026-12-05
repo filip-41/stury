@@ -77,7 +77,7 @@ format_single_doc_to :: proc(
 		eff_wopts.indent = 1
 	}
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
-	need_tabular_records := o.to_render == .None && e.tabular && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	need_tabular_records := o.to_render == .None && (e.tabular || e.family == .Parquet || e.family == .Arrow) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
@@ -332,7 +332,7 @@ fmt_one_file :: proc(
 		}
 		defer rec_loop_close(&it)
 
-		if o.to_render != .None || to_e.tabular {
+		if o.to_render != .None || to_e.tabular || to_e.family == .Parquet || to_e.family == .Arrow {
 			docs, derr := make([dynamic]tape.Document, alloc)
 			if derr != nil {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -366,6 +366,36 @@ fmt_one_file :: proc(
 			werr: engine.Write_Error
 			if to_e.tabular {
 				wtxt, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
+			} else if to_e.family == .Parquet || to_e.family == .Arrow {
+				if to_one_doc && docs_written^ >= 1 {
+					_ = out_stream_flush(osink)
+					fmt.wprintf(stderr_w, "stury: error: --to %s writes one document: the input gave a second text; --in-place writes each file as its own\n", o.to_name)
+					return EXIT_RUNTIME, false, false
+				}
+				tt: engine.Write_Token_Tape
+				if terr := engine.token_tape_start(&tt, true, int(o.budget.depth), alloc); terr != nil {
+					werr = engine.Write_Error(terr)
+				} else {
+					defer engine.token_tape_drop(&tt)
+					for &d in docs {
+						if terr := engine.tokens_of(&d, tape.ROOT, &tt, engine.token_tape_take, alloc); terr != nil {
+							werr = terr
+							break
+						}
+					}
+					if werr == nil {
+						if !engine.token_tape_done(&tt) {
+							werr = engine.Write_Refused{tape.Node_Index(tt.seq.taken), .Malformed}
+						} else if tdoc, tderr := engine.token_tape_document(&tt); tderr != nil {
+							werr = engine.Write_Error(tderr)
+						} else {
+							cwopts := wopts
+							cwopts.node = tape.Node_Index(1) if len(docs) == 1 else tape.ROOT
+							wtxt, _, werr = engine.write(&tdoc, to_sp, cwopts, alloc)
+						}
+					}
+				}
+				if werr == nil { docs_written^ += 1 }
 			} else if len(docs) == 1 {
 				wtxt, werr = write_doc_render(&docs[0], o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
 			} else {
@@ -474,7 +504,7 @@ fmt_one_file :: proc(
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
 	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] if bytes.buffer_length(&buf) > 0 else 0)
-	is_tabular_records := o.to_render == .None && e.tabular && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	is_tabular_records := o.to_render == .None && (e.tabular || e.family == .Parquet || e.family == .Arrow) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	if !to_e.binary && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
 		if !write_all_to(dst_w, nl[:]) && stream_direct { return EXIT_USAGE, false, true }

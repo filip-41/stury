@@ -134,17 +134,17 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 	}
 	if len(src) >= 12 && string(src[:4]) == "PAR1" && string(src[len(src) - 4:]) == "PAR1" {
 		if parquet.validate(src, .Parquet, {}, allocator) == nil {
-			return entry_of_detect(.Parquet, .Single)
+			return entry_of_detect(.Parquet, .Elements)
 		}
 	}
 	if len(src) >= 16 && string(src[:6]) == "ARROW1" && string(src[len(src) - 6:]) == "ARROW1" {
 		if arrow.validate(src, .File, {}, allocator) == nil {
-			return entry_of_detect(.Arrow, .Single)
+			return entry_of_detect(.Arrow, .Elements)
 		}
 	}
 	if len(src) >= 12 && src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF {
 		if arrow.validate(src, .Stream, {}, allocator) == nil {
-			return entry_of_detect(.Arrow_Stream, .Single)
+			return entry_of_detect(.Arrow_Stream, .Elements)
 		}
 	}
 	bom := spell.bom_length(src)

@@ -255,6 +255,7 @@ Query_Worker :: struct {
 	pipe_tab_headed: bool,
 	pipe_tab_dirty:  bool,
 	rtw:             ^Render_Table_Writer,
+	cw:              ^Columnar_Writer,
 	file_name:      string,
 	cur_src:        []u8,
 	cur_src_last_nl: int,
@@ -374,7 +375,7 @@ locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memo
 @(private)
 is_plain_json_output :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> bool {
 	return !o.join && !o.raw0 && !o.sort_keys && !o.ascii && !cfg.color && !o.seq &&
-		!cfg.to_tabular && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
+		!cfg.to_tabular && !cfg.to_columnar && !cfg.to_non_json && cfg.to_render == .None && !o.where_mode && !o.exit_status
 }
 
 @(private = "file")
@@ -691,8 +692,8 @@ load_shared_aux :: proc(
 			sp, fr = dsp, ffr
 		} else if it.path == "-" && o.has_from {
 			sp = o.from_spec
-			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && fe_in.tabular {
-				fr = .Lines
+			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || fe_in.family == .Parquet || fe_in.family == .Arrow) {
+				fr = fe_in.default_framing
 			}
 		}
 		sp = promote_yaml_spec(o, sp)
@@ -1115,6 +1116,11 @@ free_query_worker :: proc(w: ^Query_Worker) {
 		ra := w.rtw.allocator if w.rtw.allocator.procedure != nil else a
 		render_table_writer_drop(w.rtw)
 		free(w.rtw, ra)
+	}
+	if w.cw != nil {
+		ca := w.cw.allocator if w.cw.allocator.procedure != nil else a
+		columnar_writer_drop(w.cw)
+		free(w.cw, ca)
 	}
 	query.heap_destroy(&w.h)
 	free(w, a)

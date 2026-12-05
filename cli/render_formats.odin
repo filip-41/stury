@@ -183,6 +183,65 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> engine.Write_Error
 	return write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = tape.Node_Index(1) if rtw.count == 1 else tape.ROOT, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header}, rtw.allocator)
 }
 
+// Unified streaming collector for `--to parquet`, `--to arrow`, and `--to arrow:stream`.
+// Buffers emitted values into a single array tape (unwrapping a single top-level array without double-wrapping)
+// and emits the columnar file once on finish so errors never leak partial binary bytes to stdout.
+Columnar_Writer :: struct {
+	to_spec:    engine.Spec,
+	write_opts: engine.Write_Options,
+	tokens:     engine.Write_Token_Tape,
+	count:      u64,
+	failed:     bool,
+	err:        engine.Write_Error,
+	sink:       io.Writer,
+	allocator:  runtime.Allocator,
+}
+
+columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts: engine.Write_Options, max_depth: int, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	cw^ = {to_spec = to_spec, write_opts = wopts, sink = sink_w, allocator = alloc}
+	if err := engine.token_tape_start(&cw.tokens, true, max_depth, alloc); err != nil {
+		cw.err = err
+		return false
+	}
+	return true
+}
+
+columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
+	if cw.failed { return false }
+	sink :: proc(s: rawptr, kind: engine.Write_Token_Kind, text: string) -> engine.Write_Error {
+		c := (^Columnar_Writer)(s)
+		err := engine.token_tape_take(&c.tokens, kind, text)
+		if err != nil { c.err = err }
+		return err
+	}
+	if !value_emit_tokens(h, v, cw, sink, rs) {
+		cw.failed = true
+		return false
+	}
+	cw.count += 1
+	return true
+}
+
+columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
+	if cw == nil { return }
+	engine.token_tape_drop(&cw.tokens)
+	cw^ = {}
+}
+
+columnar_writer_end :: proc(cw: ^Columnar_Writer) -> engine.Write_Error {
+	if cw == nil { return nil }
+	defer columnar_writer_drop(cw)
+	if cw.failed { return nil }
+	if !engine.token_tape_done(&cw.tokens) {
+		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}
+	}
+	doc := engine.token_tape_document(&cw.tokens) or_return
+	wopts := cw.write_opts
+	wopts.node = tape.Node_Index(1) if cw.count == 1 else tape.ROOT
+	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator)
+	return werr
+}
+
 @(private = "file")
 emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Write_Options, out: ^[dynamic]u8, sink_w: io.Writer, alloc: runtime.Allocator) -> (ok, refused: bool, msg: string) {
 	saved := len(out) if sink_w.procedure == nil else 0

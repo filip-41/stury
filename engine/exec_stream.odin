@@ -425,15 +425,22 @@ exec_records :: proc(
 		return exec_scan(plan, dec, src, opts) if dec.demand_mode == .Partial else exec_whole(dec, src, opts)
 	}
 	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
+	is_columnar := dec.entry.family == .Parquet || dec.entry.family == .Arrow
+	force_whole_recs := false
 	if dups_needs_build(dec.entry, ro.dups) {
 		if dec.entry.family == .Dsv {
 			return exec_whole(dec, src, opts)
 		}
-		return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
+		if is_columnar {
+			// Columnar rows cannot be sliced into standalone buffers; stream whole rows via `records_scan(..., nil)`.
+			force_whole_recs = true
+		} else {
+			return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
+		}
 	}
 
 	main := &plan.main if plan != nil else nil
-	use_partial := dec.demand_mode != .Whole && dec.entry.supports_scan && main != nil && (main.mode == .Partial || main.mode == .None)
+	use_partial := !force_whole_recs && dec.demand_mode != .Whole && dec.entry.supports_scan && main != nil && (main.mode == .Partial || main.mode == .None)
 	dem, dem_owned, derr := prepare_demand(main if use_partial else nil, dec.keep_facts || !use_partial, opts.allocator)
 	if derr != nil {
 		return {err = .No_Memory, read_err = derr}
@@ -441,6 +448,7 @@ exec_records :: proc(
 	defer if dem_owned {
 		tape.destroy_demand(&dem)
 	}
+	scan_dem := &dem if (!is_columnar || use_partial) else nil
 
 	can_eval_par := parallel &&
 		ro.runner != nil &&
@@ -506,7 +514,7 @@ exec_records :: proc(
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
 	for {
-		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
+		n := tape.records_scan(recs, scan_dem, out_recs[:], docs[:], {}, opts.allocator)
 		if n == 0 {
 			break
 		}
@@ -610,7 +618,7 @@ exec_records_find_whole :: proc(
 
 @(private)
 can_build_single_record :: proc "contextless" (dec: ^Decision, raw: []u8) -> bool {
-	return len(raw) > 0 && dec.entry.family != .Dsv && dec.framing != .Members
+	return len(raw) > 0 && dec.entry.family != .Dsv && dec.entry.family != .Parquet && dec.entry.family != .Arrow && dec.framing != .Members
 }
 
 @(private)

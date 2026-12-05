@@ -166,9 +166,9 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | CBOR strict specs | `cbor:preferred`, `cbor:deterministic`, `cbor:length_first` (also `-`/`_`) | — | Enforce preferred, RFC 8949 deterministic, or length-first canonical encoding. |
 | MessagePack | `msgpack`, `mpk`, `msgpk` | `.msgpack`, `.mpk` | MessagePack binary sequence (concatenated items). |
 | MessagePack compact | `msgpack:compact`, `msgpack-compact`, `msgpack_compact`, `mpk:compact` | — | Shortest-encoding MessagePack spec. |
-| Apache Arrow IPC | `arrow`, `feather`, `ipc`, `arrow:file` | `.arrow`, `.feather`, `.ipc` | Columnar Arrow IPC file (random-access, LZ4/Zstd body compression, rewrite-only). |
-| Apache Arrow IPC Stream | `arrow:stream`, `arrows` | `.arrows` | Streaming Arrow IPC encapsulated RecordBatches (rewrite-only). |
-| Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel, rewrite-only). |
+| Apache Arrow IPC | `arrow`, `feather`, `ipc`, `arrow:file` | `.arrow`, `.feather`, `.ipc` | Columnar Arrow IPC file (random-access, LZ4/Zstd body compression, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow` buffers streamed outputs into a single table. |
+| Apache Arrow IPC Stream | `arrow:stream`, `arrows` | `.arrows` | Streaming Arrow IPC encapsulated RecordBatches (rewrite-only). Streams row objects by default (use `-s` for the full array); `--to arrow:stream` buffers streamed outputs into a single stream. |
+| Apache Parquet | `parquet`, `pq`, `parq` | `.parquet`, `.pq`, `.parq` | Columnar Parquet file (Uncompressed/Snappy/Gzip/LZ4_RAW/Zstd, dictionary/delta/nested Dremel, rewrite-only). Streams row objects by default (use `-s` for the full array); `--to parquet` buffers streamed outputs into a single file. |
 | Aligned table | `table` (`--to` only) | — | Plain-text aligned columns with automatic right-alignment of numeric columns. |
 | Markdown table | `markdown`, `md` (`--to` only) | — | GitHub-Flavored Markdown pipe table. |
 

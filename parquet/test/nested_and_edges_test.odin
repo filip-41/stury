@@ -772,6 +772,45 @@ parquet_nested_struct_list_map_and_nulls :: proc(t: ^testing.T) {
 	r2_json, _, _ := json.write(&docs[0]); defer delete(r2_json)
 	testing.expect_value(t, string(r2_json), `{"user":{"id":2,"name":null},"tags":null,"attrs":null}`)
 
+	// Verify mid-RowGroup demand widening on nested Parquet advances reloaded leaf stream cursors
+	// past already-emitted rows without repeating row 0 or failing `verify_streams_consumed`.
+	{
+		narrow_dem, nderr := tape.demand_of({{tape.Name("user"), tape.Name("name")}})
+		testing.expect_value(t, nderr, nil); defer tape.destroy(&narrow_dem)
+		wide_dem, wderr := tape.demand_of({{tape.Name("user")}, {tape.Name("tags")}, {tape.Name("attrs")}})
+		testing.expect_value(t, wderr, nil); defer tape.destroy(&wide_dem)
+
+		rec_w := parquet.records_open(pq, .Elements)
+		defer tape.destroy_records(&rec_w)
+
+		r1: [1]tape.Record
+		d1: [1]tape.Document
+		got1 := parquet.records_scan(&rec_w, &narrow_dem, r1[:], d1[:])
+		testing.expect_value(t, got1, 1)
+		a0, p0, ok0 := tape.answer({doc = &d1[0]}, 0, 0)
+		testing.expect(t, ok0 && p0 == .Found)
+		t0, _ := tape.node_text(&d1[0], a0, nil)
+		testing.expect_value(t, t0, "ada")
+		testing.expect(t, d1[0].nodes[0].spelling & tape.CONTAINER_PARTIAL != 0)
+		_, lp0, lerr0 := tape.length({doc = &d1[0]}, tape.ROOT, context.allocator)
+		testing.expect(t, lerr0 == nil && lp0 == .Not_Loaded)
+
+		// Widen demand at `row_in_rg == 1`: must emit rows 1 and 2 cleanly and pass `verify_streams_consumed`.
+		r2: [4]tape.Record
+		d2: [4]tape.Document
+		got2 := parquet.records_scan(&rec_w, &wide_dem, r2[:], d2[:])
+		testing.expect_value(t, got2, 2)
+		testing.expect_value(t, rec_w.err, nil)
+
+		w1_json, _, w1err := json.write(&d2[0]); defer delete(w1_json)
+		testing.expect_value(t, w1err, nil)
+		testing.expect_value(t, string(w1_json), `{"user":null,"tags":[],"attrs":{}}`)
+
+		w2_json, _, w2err := json.write(&d2[1]); defer delete(w2_json)
+		testing.expect_value(t, w2err, nil)
+		testing.expect_value(t, string(w2_json), `{"user":{"id":2,"name":null},"tags":null,"attrs":null}`)
+	}
+
 	// Verify nested `to_rules_description` -> `from_rules_description` -> `check`!
 	desc, derr := parquet.to_rules_description(schema)
 	testing.expect_value(t, derr, nil)

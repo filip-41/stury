@@ -235,7 +235,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		}
 
 		// Hint 3: Conditional whole — scan predicate demand first, build whole only on match.
-		if can_use_conditional_whole(plan, entry, opts, serial_blocked) {
+		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked) {
 			d.kind = .Conditional_Whole
 			d.active_hint = .Conditional_Whole
 			d.parallel = framing == .Lines &&
@@ -373,8 +373,11 @@ xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 }
 
 @(private = "file")
-can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, opts: Route_Options, serial_blocked: bool) -> bool {
+can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, framing: Framing, opts: Route_Options, serial_blocked: bool) -> bool {
 	if opts.disable_conditional_whole {
+		return false
+	}
+	if framing != .Single && (entry.family == .Parquet || entry.family == .Arrow) {
 		return false
 	}
 	cw := &plan.hints.conditional

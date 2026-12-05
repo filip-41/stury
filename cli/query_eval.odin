@@ -91,7 +91,9 @@ build_doc_val :: proc(
 	owns_src := false,
 	xml_arrays := tape.Xml_Arrays.Auto,
 	xml_desc: ^engine.Schema_Description = nil,
+	src_taken: ^bool = nil,
 ) -> (val: query.Value, berr: tape.Error, mem_ok: bool) {
+	if src_taken != nil { src_taken^ = false }
 	doc, err := engine.build(bytes, sp, ro, alloc)
 	if err != nil { return query.NULL, err, true }
 	if xml_arrays == .Schema && xml_desc != nil {
@@ -102,12 +104,23 @@ build_doc_val :: proc(
 			}
 		}
 	}
-	if owns_src { doc.flags += {.Owns_Src} }
+	// Only transfer `bytes` ownership into `doc` when `doc` actually borrows `bytes`
+	// (formats like Parquet or compressed Arrow allocate their own `.Owns_Src` slab instead).
+	transferred := false
+	if owns_src && .Owns_Src not_in doc.flags && raw_data(doc.src) == raw_data(bytes) && len(bytes) > 0 {
+		doc.flags += {.Owns_Src}
+		transferred = true
+	}
 	dv, ds := query.document_value(h, doc, owned = true)
 	if ds != .Ok {
-		if owns_src { doc.flags -= {.Owns_Src} }
+		if transferred { doc.flags -= {.Owns_Src} }
 		tape.destroy_document(&doc)
 		return query.NULL, nil, false
+	}
+	if src_taken != nil {
+		src_taken^ = transferred
+	} else if owns_src && !transferred {
+		delete(bytes, alloc)
 	}
 	return dv, nil, true
 }
@@ -144,7 +157,7 @@ release_worker :: proc(sh: ^Shared_Query_State, w: ^Query_Worker) {
 		w.has_ok_rec = false
 	}
 	reset_worker_errs(w)
-	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.tw_stage, w.rtw = "", "", nil, {}, nil, nil
+	w.file_name, w.hook_ctx.file_path, w.tw, w.tw_alloc, w.tw_stage, w.rtw, w.cw = "", "", nil, {}, nil, nil, nil
 	sync.mutex_guard(&sh.pool_lock)
 	append(&sh.free_workers, w)
 }
@@ -402,6 +415,29 @@ emit_rendered_value :: proc(
 		if !render_table_writer_value(w.rtw, &w.h, v, &w.render_scratch) {
 			if w.h.tainted { return .Tainted }
 			err := w.rtw.err if w.rtw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
+			if ioe, is_io := err.(io.Error); is_io {
+				sh.osink.failed, sh.osink.io_err = true, ioe
+				return .Stopped
+			}
+			w.err_msg = write_error_string(err, w.alloc)
+			return .Write_Error
+		}
+		return .None
+	}
+	if allow_tabular && cfg.to_columnar {
+		if w.cw == nil {
+			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
+				w.err_msg = strings.clone("columnar output requires serial execution", w.alloc)
+				return .Write_Error
+			}
+			if !ensure_columnar_writer(sh.o, cfg, w, sh.osink, w.alloc) {
+				w.err_msg = strings.clone("cannot start columnar writer", w.alloc)
+				return .Write_Error
+			}
+		}
+		if !columnar_writer_value(w.cw, &w.h, v, &w.render_scratch) {
+			if w.h.tainted { return .Tainted }
+			err := w.cw.err if w.cw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
 			if ioe, is_io := err.(io.Error); is_io {
 				sh.osink.failed, sh.osink.io_err = true, ioe
 				return .Stopped
@@ -1045,11 +1081,11 @@ eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs: [][]u8,
 
 	w, ok := acquire_worker(sh)
 	if !ok { return .No_Memory }
-	defer { w.tw, w.tw_alloc, w.tw_stage, w.rtw = nil, {}, nil, nil; release_worker(sh, w) }
+	defer { w.tw, w.tw_alloc, w.tw_stage, w.rtw, w.cw = nil, {}, nil, nil, nil; release_worker(sh, w) }
 	w.file_name, w.hook_ctx.file_path = pw.file_name, pw.file_name
 	w.h.tainted = false
 	query.clear_error(&w.h)
-	w.tw, w.tw_alloc, w.tw_stage, w.rtw = pw.tw, pw.tw_alloc, pw.tw_stage, pw.rtw
+	w.tw, w.tw_alloc, w.tw_stage, w.rtw, w.cw = pw.tw, pw.tw_alloc, pw.tw_stage, pw.rtw, pw.cw
 
 	tail_run: jq.Run
 	jq.run_init(&tail_run, sh.tail_prog, &w.h, w.globals, &w.hooks, jq.Run_Options{

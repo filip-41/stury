@@ -101,7 +101,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 		return b, {}
 	}
 
-	lres := load_aux_single_doc(&b, entry, s, aux_dem if has_dem else nil, alloc) if (s.framing == .Single || entry.family == .Dsv) else load_aux_framed(&b, entry, s, aux_dem if has_dem else nil, alloc)
+	lres := load_aux_single_doc(&b, entry, s, aux_dem if has_dem else nil, alloc) if (s.framing == .Single || entry.family == .Dsv || entry.family == .Parquet || entry.family == .Arrow) else load_aux_framed(&b, entry, s, aux_dem if has_dem else nil, alloc)
 	if lres.err != .None {
 		return {}, lres
 	}
