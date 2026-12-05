@@ -289,8 +289,9 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
     - `junit`: one unified **JUnit XML** document (`<testsuites><testsuite><testcase>...</testcase></testsuite></testsuites>`) on stdout with 1 `<testcase>` per checked file (or `<filter>` / `<schema>`), passing `<testcase/>` on clean files and strictly 1 `<failure type="code" message="...">` per failing `<testcase>` (combining multiple findings for a file into the failure body), with strict XML 1.0 escaping.
   - Stable diagnostic codes: `parse.*` (`parse.empty_input`, `parse.duplicate_key`, `parse.budget_exceeded`, `parse.<fault>`), `io.read_error` (decompression or input read errors), `schema.*` (`schema.type`, `schema.required`, `schema.additional_properties`, `schema.enum`, `schema.minimum`, `schema.maximum`, `schema.multiple_of`, `schema.min_length`, `schema.max_length`, `schema.pattern`, `schema.pattern_limit`, `schema.format`, `schema.min_items`, `schema.max_items`, `schema.unique_items`, `schema.any_of`, `schema.one_of`, `schema.one_of_many`, `schema.union`, `schema.number`, `schema.check_failed`), `filter.*` (`filter.unknown_property`, `filter.wrong_type`, `filter.index_out_of_bounds`), `compat.*` (`compat.breaking`, `compat.forward_breaking`, `compat.breaking_change`, `compat.forward_change`, `compat.unproven`, `compat.forward_unproven`, `compat.unproven_change`), `fmt.unformatted`, `fmt.error`, `edit.changed`, and `edit.error`.
   - Fingerprints are deterministic 64-character lowercase SHA-256 hex digests over `(code, normalized_file, pointer, schema_path, detail)` — explicitly excluding `line`, `column`, binary byte offsets, and redacted instance values so inserting/removing blank lines or comments, shifting binary offsets, or toggling `--redact` never breaks baseline suppression or SARIF/GitLab tracking.
-  - `--baseline FILE` and `--update-baseline FILE` allow gradual schema adoption: paths are normalized relative to the baseline file's directory so running from a subdirectory produces identical fingerprints, and duplicate identical fingerprints are collapsed with `"count": N` (`N > 1`). Commit the generated baseline file, pass `--baseline` in CI across any `--report` format (`lines`, `basic`, `problem`, `json`, `sarif`, `github`, `gitlab`, `junit`) to fail only on new findings (`--max-errors` applies after baseline suppression so baselined findings never mask new errors), and re-run `--update-baseline` to prune fixed issues (`--update-baseline` cannot be combined with `--report`).
-  - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema or baseline fails to load or compile.
+  - `--baseline FILE`, `--update-baseline FILE`, `--no-baseline`, and `--baseline-root DIR` allow gradual schema adoption: paths are normalized relative to `--baseline-root` when passed, otherwise the active `stury.toml` directory, otherwise the baseline file's directory so running from a subdirectory produces identical fingerprints, and duplicate identical fingerprints are collapsed with `"count": N` (`N > 1`). Commit the generated baseline file, pass `--baseline` (or configure `[check].baseline` in `stury.toml`) in CI across any `--report` format (`lines`, `basic`, `problem`, `json`, `sarif`, `github`, `gitlab`, `junit`) to fail only on new findings (`--max-errors` applies after baseline suppression so baselined findings never mask new errors), pass `--no-baseline` to inspect all findings including baselined ones for one run, and re-run `--update-baseline` to prune fixed issues (`--update-baseline` cannot be combined with `--report`).
+  - `--explain` prints the active config path/root and per-file matched rules (`[[rules]]` and `[[filters]]`) to stderr before validating.
+  - Exits `1` when input parses cleanly but fails the schema, `5` on syntax error, `2` if the schema, config, or baseline fails to load or compile.
 - With `--filter EXPR --schema FILE` (or `--jsonpath` / `--sql` with `--filter EXPR --schema FILE`), statically checks a jq filter, stateless SQL query, or RFC 9535 JSONPath query against a JSON Schema, SQL DDL, XSD, or DTD schema without reading any input files, reporting invalid property/index/attribute (`.&attr`) accesses with `"did you mean ...?"` suggestions (exits `0` if valid, `1` on filter errors, `2` on usage/schema/baseline error, `3` on filter syntax error; supports `-f`, `-s`, `-R`, `-n`, `--from csv|tsv|plain|xml`, `--no-header`, `--infer`, `--max-errors`, `--baseline`, `--update-baseline`, and `--report lines|problem|json|sarif|github|gitlab|junit`).
 
 ### CI reporting, GitHub Action, and pre-commit hooks
@@ -304,6 +305,7 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
   with:
     command: check                 # omit to only install stury on PATH
     args: --schema schemas/config.json config/
+    config: stury.toml             # optional: explicit project config path (--config)
     report: github
     baseline: .stury-baseline.json # optional: suppress baselined findings
     sarif-file: stury.sarif        # optional: also write SARIF v2.1.0 for codeql-action/upload-sarif
@@ -334,6 +336,7 @@ Reformats each input in canonical layout or transcodes to `--to FORMAT`.
 - `-d` / `--diff` emits a standard POSIX unified diff (`--- <file>`, `+++ <file>`, `@@ ... @@` hunks with 3 lines of context) to stdout for every file that would change, without modifying any files (exits `0` alone, or `1` when combined with `--check`). Mutually exclusive with `--in-place` and structured CI `--report` formats.
 - `--schema FILE` validates every input (and every record in framed streams) before writing any output, leaving `--in-place` targets untouched on failure.
 - `--facts` prints a note on stderr if the target format had to drop source facts (for example, comments when converting JSONC to JSON).
+- `--explain` prints the active config path/root and per-file formatting policy/matched rules to stderr before formatting.
 - Single-document target formats (`toml`, `xml`, `html`) refuse multiple documents on stdout (use `--in-place` to format multiple files independently).
 
 ### `edit`
@@ -368,6 +371,58 @@ Four modes:
 - `stury schema odin SCHEMA` (alias `stury schema gen SCHEMA`): generates Odin struct definitions and a `stury:lib/schema/model` registration procedure. `--package NAME` sets the package name (default: snake_case stem of the schema filename). Exits `1` if the schema uses a keyword that cannot be represented in Odin types.
 - `stury schema check ...`: alias for `stury check`.
 - `stury schema diff ...`: alias for `stury diff --schema` (implies `--schema`, so `stury schema diff [--compat ...] OLD NEW` compares two schemas directly).
+
+### `config`
+
+Inspects or validates the active project configuration (`stury.toml` or `.stury.toml`):
+
+- `stury config`: prints the resolved config path, project root, effective section settings, and rule/filter counts (or `config: none`). Pass `--json` for structured JSON output.
+- `stury config --check`: strictly validates the active config file, verifies all referenced schemas compile and any configured baseline exists, and exits `0` or `2`.
+
+### Project configuration (`stury.toml` / `.stury.toml`)
+
+Place a strict TOML 1.1 `stury.toml` (or `.stury.toml`) at your project root so `stury check`, `stury fmt --check`, `stury fmt --diff`, `stury edit`, and queries pick up per-glob schemas, formats, dialects, ignores, redaction, and baselines automatically. Editor autocomplete is available via the generated JSON Schema at [docs/schemas/stury.schema.json](schemas/stury.schema.json):
+
+```toml
+#:schema https://raw.githubusercontent.com/filip-41/stury/main/docs/schemas/stury.schema.json
+version = 1
+
+[defaults]
+dups = "refuse"
+max_memory = 268435456
+
+[files]
+exclude = ["vendor/**", "**/testdata/**"]
+respect_gitignore = true
+
+[check]
+report = "lines"
+baseline = ".ci/stury-baseline.json"
+redact = ["/credentials/*"]
+
+[fmt]
+indent = 2
+sort_keys = true
+
+[[rules]]
+files = ["k8s/**/*.yaml"]
+schema = "schemas/k8s.json"
+
+[[rules]]
+files = [".eslintrc", "tsconfig*.json"]
+format = "jsonc"
+sort_keys = false
+
+[[filters]]
+files = ["queries/*.jq"]
+schema = "schemas/event.json"
+lang = "jq"
+```
+
+- **Discovery & precedence:** `--no-config` > `--config PATH` > `STURY_CONFIG` env var > upward walk from `cwd` stopping at `.git` or filesystem root (nearest config wins; having both `stury.toml` and `.stury.toml` in the same directory exits `2`). Option precedence is CLI flags > ordered matching `[[rules]]` (last matching rule wins per field; `schema = ""` clears an earlier rule's schema; `redact` unions; `[[filters]]` also uses last-match-wins) > `[defaults]`/`[files]`/`[check]`/`[fmt]` > built-in defaults.
+- **Root anchoring:** All relative paths and globs inside `stury.toml` anchor to the config file's directory (`config_dir`), which also anchors baseline fingerprints and CI report paths (`sarif`, `json`, `github`, `gitlab`, `junit`). Pass `--baseline-root DIR` to override the report/baseline root explicitly.
+- **No-arg project walk:** When a config is loaded and stdin is a terminal or `/dev/null` (CI runners), `stury check`, `stury fmt --check`, and `stury fmt --diff` walk `.` automatically; piped stdin (`echo '{}' | stury check`) continues validating stdin, and `stury fmt -i` still requires an explicit path.
+- **Strict validation:** Unknown keys are refused with `"did you mean"` suggestions and `file:line:col` snippets; remote schema URIs (`http://`, `https://`, `schemastore:`) are refused in favor of local paths.
 
 ### `completions`
 

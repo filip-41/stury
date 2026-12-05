@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "dups": {
+          "$ref": "#/$defs/n3"
+        },
+        "yaml_schema": {
+          "$ref": "#/$defs/n4"
+        },
+        "merge_keys": {
+          "$ref": "#/$defs/n5"
+        },
+        "xml_arrays": {
+          "$ref": "#/$defs/n6"
+        },
+        "unread_entities": {
+          "$ref": "#/$defs/n5"
+        },
+        "infer": {
+          "$ref": "#/$defs/n5"
+        },
+        "delimiter": {
+          "$ref": "#/$defs/n7"
+        },
+        "comment": {
+          "$ref": "#/$defs/n7"
+        },
+        "no_header": {
+          "$ref": "#/$defs/n5"
+        },
+        "ragged": {
+          "$ref": "#/$defs/n5"
+        },
+        "lazy_quotes": {
+          "$ref": "#/$defs/n5"
+        },
+        "color": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "always",
+            "never"
+          ]
+        },
+        "lib_dirs": {
+          "$ref": "#/$defs/n9"
+        },
+        "threads": {
+          "$ref": "#/$defs/n11"
+        },
+        "max_depth": {
+          "$ref": "#/$defs/n11"
+        },
+        "max_memory": {
+          "$ref": "#/$defs/n12"
+        },
+        "max_steps": {
+          "$ref": "#/$defs/n12"
+        },
+        "max_nodes": {
+          "$ref": "#/$defs/n11"
+        },
+        "expansion_limit": {
+          "$ref": "#/$defs/n12"
+        },
+        "alias_limit": {
+          "$ref": "#/$defs/n12"
+        }
+      },
+      "additionalProperties": false
+    },
+    "files": {
+      "type": "object",
+      "properties": {
+        "include": {
+          "$ref": "#/$defs/n9"
+        },
+        "exclude": {
+          "$ref": "#/$defs/n9"
+        },
+        "respect_gitignore": {
+          "$ref": "#/$defs/n5"
+        }
+      },
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "properties": {
+        "report": {
+          "type": "string",
+          "enum": [
+            "lines",
+            "basic",
+            "problem",
+            "json",
+            "sarif",
+            "github",
+            "gitlab",
+            "junit"
+          ]
+        },
+        "baseline": {
+          "$ref": "#/$defs/n10"
+        },
+        "max_errors": {
+          "$ref": "#/$defs/n11"
+        },
+        "schema_ref": {
+          "$ref": "#/$defs/n10"
+        },
+        "schema_draft": {
+          "$ref": "#/$defs/n18"
+        },
+        "format_assert": {
+          "$ref": "#/$defs/n5"
+        },
+        "redact": {
+          "$ref": "#/$defs/n9"
+        },
+        "skip_bad": {
+          "$ref": "#/$defs/n5"
+        }
+      },
+      "additionalProperties": false
+    },
+    "fmt": {
+      "type": "object",
+      "properties": {
+        "indent": {
+          "$ref": "#/$defs/n21"
+        },
+        "tab": {
+          "$ref": "#/$defs/n5"
+        },
+        "compact": {
+          "$ref": "#/$defs/n5"
+        },
+        "sort_keys": {
+          "$ref": "#/$defs/n5"
+        },
+        "ascii": {
+          "$ref": "#/$defs/n5"
+        },
+        "out_delimiter": {
+          "$ref": "#/$defs/n7"
+        },
+        "out_comment": {
+          "$ref": "#/$defs/n7"
+        },
+        "out_no_header": {
+          "$ref": "#/$defs/n5"
+        },
+        "crlf": {
+          "$ref": "#/$defs/n5"
+        },
+        "grow_header": {
+          "$ref": "#/$defs/n5"
+        },
+        "report": {
+          "type": "string",
+          "enum": [
+            "lines",
+            "json",
+            "sarif",
+            "github",
+            "gitlab",
+            "junit"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "$ref": "#/$defs/n26"
+          },
+          "exclude": {
+            "$ref": "#/$defs/n9"
+          },
+          "format": {
+            "$ref": "#/$defs/n10"
+          },
+          "schema": {
+            "$ref": "#/$defs/n10"
+          },
+          "schema_ref": {
+            "$ref": "#/$defs/n10"
+          },
+          "schema_draft": {
+            "$ref": "#/$defs/n18"
+          },
+          "format_assert": {
+            "$ref": "#/$defs/n5"
+          },
+          "dups": {
+            "$ref": "#/$defs/n3"
+          },
+          "yaml_schema": {
+            "$ref": "#/$defs/n4"
+          },
+          "merge_keys": {
+            "$ref": "#/$defs/n5"
+          },
+          "xml_arrays": {
+            "$ref": "#/$defs/n6"
+          },
+          "unread_entities": {
+            "$ref": "#/$defs/n5"
+          },
+          "infer": {
+            "$ref": "#/$defs/n5"
+          },
+          "delimiter": {
+            "$ref": "#/$defs/n7"
+          },
+          "comment": {
+            "$ref": "#/$defs/n7"
+          },
+          "no_header": {
+            "$ref": "#/$defs/n5"
+          },
+          "ragged": {
+            "$ref": "#/$defs/n5"
+          },
+          "lazy_quotes": {
+            "$ref": "#/$defs/n5"
+          },
+          "redact": {
+            "$ref": "#/$defs/n9"
+          },
+          "skip_bad": {
+            "$ref": "#/$defs/n5"
+          },
+          "indent": {
+            "$ref": "#/$defs/n21"
+          },
+          "tab": {
+            "$ref": "#/$defs/n5"
+          },
+          "compact": {
+            "$ref": "#/$defs/n5"
+          },
+          "sort_keys": {
+            "$ref": "#/$defs/n5"
+          },
+          "ascii": {
+            "$ref": "#/$defs/n5"
+          },
+          "out_delimiter": {
+            "$ref": "#/$defs/n7"
+          },
+          "out_comment": {
+            "$ref": "#/$defs/n7"
+          },
+          "out_no_header": {
+            "$ref": "#/$defs/n5"
+          },
+          "crlf": {
+            "$ref": "#/$defs/n5"
+          },
+          "grow_header": {
+            "$ref": "#/$defs/n5"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "filters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "$ref": "#/$defs/n26"
+          },
+          "exclude": {
+            "$ref": "#/$defs/n9"
+          },
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "schema_ref": {
+            "$ref": "#/$defs/n10"
+          },
+          "schema_draft": {
+            "$ref": "#/$defs/n18"
+          },
+          "format_assert": {
+            "$ref": "#/$defs/n5"
+          },
+          "lang": {
+            "type": "string",
+            "enum": [
+              "jq",
+              "jsonpath"
+            ]
+          },
+          "from": {
+            "$ref": "#/$defs/n10"
+          },
+          "infer": {
+            "$ref": "#/$defs/n5"
+          },
+          "no_header": {
+            "$ref": "#/$defs/n5"
+          },
+          "slurp": {
+            "$ref": "#/$defs/n5"
+          },
+          "raw_input": {
+            "$ref": "#/$defs/n5"
+          },
+          "null_input": {
+            "$ref": "#/$defs/n5"
+          }
+        },
+        "required": [
+          "files",
+          "schema"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "n3": {
+      "type": "string",
+      "enum": [
+        "default",
+        "last",
+        "first",
+        "all",
+        "refuse"
+      ]
+    },
+    "n4": {
+      "type": "string",
+      "enum": [
+        "core",
+        "json",
+        "failsafe",
+        "1.1"
+      ]
+    },
+    "n5": {
+      "type": "boolean"
+    },
+    "n6": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "always",
+        "schema"
+      ]
+    },
+    "n7": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2
+    },
+    "n9": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/n10"
+      }
+    },
+    "n10": {
+      "type": "string"
+    },
+    "n11": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "n12": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "n18": {
+      "type": "string",
+      "enum": [
+        "4",
+        "6",
+        "7",
+        "2019-09",
+        "2020-12"
+      ]
+    },
+    "n21": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 7
+    },
+    "n26": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/n10"
+      }
+    }
+  }
+}
