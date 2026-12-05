@@ -101,9 +101,10 @@ Compare_Op :: enum u8 {
 }
 
 Simple_Compare :: struct {
-	path:    []tape.Step,
-	op:      Compare_Op,
-	literal: Value, // borrowed constant from the program
+	path:      []tape.Step,
+	op:        Compare_Op,
+	sql_nulls: bool, // SQL 3-valued NULL semantics (NULL/missing/type-mismatch => false, never JSON_ORDER)
+	literal:   Value, // borrowed constant from the program
 }
 
 // Direct numeric comparison predicate over tabular text cells (`select(.col | tonumber <op> <num>)`).
@@ -114,6 +115,7 @@ Numeric_Pred :: struct {
 	rhs_i64:    i64,
 	rhs_f64:    f64,
 	rhs_is_int: bool,
+	sql_nulls:  bool, // SQL 3-valued NULL semantics
 }
 
 Conditional_Whole :: struct {
@@ -133,13 +135,15 @@ Hints :: struct {
 Named_Demand :: struct {
 	name:   string,
 	demand: Source_Demand,
+	is_uri: bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`)
 }
 
 Plan :: struct {
 	main:       Source_Demand,
-	extra:      []Named_Demand, // other sources the plan listing names, borrowed: the frontend owns their demands and names
-	aux:        []Named_Demand, // external named sources; nil for single-source queries
-	serial_why: []string,       // names of the reasons the program must run on one thread with inputs in order; empty if none
+	extra:      []Named_Demand,       // other sources the plan listing names, borrowed: the frontend owns their demands and names
+	aux:        []Named_Demand,       // external named sources; nil for single-source queries
+	embeds:     []Embed_Plan_Summary, // embedded `~<lang>(...)` summaries for `--explain`; nil when unused
+	serial_why: []string,             // names of the reasons the program must run on one thread with inputs in order; empty if none
 	hints:      Hints,
 	allocator:  runtime.Allocator,
 }
@@ -303,6 +307,10 @@ destroy_plan :: proc(p: ^Plan) {
 	delete(p.extra, p.allocator)
 	delete(p.serial_why, p.allocator)
 	destroy_aux(p, p.allocator)
+	for &e in p.embeds {
+		destroy_embed_plan_summary(&e, p.allocator)
+	}
+	delete(p.embeds, p.allocator)
 	delete(p.hints.split.prefix, p.allocator)
 	destroy_source_demand(&p.hints.split.each_demand)
 	for f in p.hints.projection.fields {
@@ -349,7 +357,7 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 			delete(out, alloc)
 			return nerr
 		}
-		out[i] = {name = name_copy, demand = e.demand}
+		out[i] = {name = name_copy, demand = e.demand, is_uri = e.is_uri}
 	}
 	p.aux = out
 	return nil

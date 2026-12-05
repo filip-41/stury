@@ -743,3 +743,147 @@ destroy_error :: proc(h: ^Heap, e: ^Error) {
 	release(h, e.b)
 	e^ = {}
 }
+
+// Returns an owned `Value` detached from any unowned (`owned == false`) `Doc_Block` so it can safely
+// outlive a caller's temporary `tape.Document` (e.g., across streaming pipeline batches).
+// When `v` holds no unowned document references, returns `retain(v)` with zero allocations.
+@(require_results)
+detach_borrowed :: proc(h: ^Heap, v: Value) -> (out: Value, status: Status) {
+	if h == nil {
+		return ABSENT, .Error
+	}
+	limit := depth_limit(h)
+	if !value_has_borrowed_doc(v, 0, limit) {
+		return retain(v), .Ok
+	}
+	return detach_borrowed_rec(h, v, 0, limit)
+}
+
+@(private = "file")
+value_has_borrowed_doc :: proc "contextless" (v: Value, depth, limit: int) -> bool {
+	if depth > limit {
+		return true
+	}
+	#partial switch v.kind {
+	case .Node:
+		return !(^Doc_Block)(v.p).owned
+	case .Overlay:
+		return true
+	case .String, .Bytes:
+		if !v.held {
+			return false
+		}
+		sb := (^Str_Block)(block_of(v))
+		if sb.flags & BLOCK_HAS_DOC == 0 {
+			return false
+		}
+		return !str_doc_slot(sb)^.owned
+	case .Array:
+		a := (^Array_Block)(v.p)
+		if a.flags & BLOCK_HAS_HELD == 0 {
+			return false
+		}
+		for x in array_items(a) {
+			if value_has_borrowed_doc(x, depth + 1, limit) {
+				return true
+			}
+		}
+		return false
+	case .Object:
+		o := (^Object_Block)(v.p)
+		if o.flags & BLOCK_HAS_HELD == 0 {
+			return false
+		}
+		for e in object_entries(o) {
+			if value_has_borrowed_doc(e.key, depth + 1, limit) || value_has_borrowed_doc(e.value, depth + 1, limit) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file")
+detach_borrowed_rec :: proc(h: ^Heap, v: Value, depth, limit: int) -> (out: Value, status: Status) {
+	if depth > limit {
+		return ABSENT, fail(h, .Depth, .None)
+	}
+	if !value_has_borrowed_doc(v, depth, limit) {
+		return retain(v), .Ok
+	}
+	switch type_of(v) {
+	case .Absent:
+		return ABSENT, .Ok
+	case .Null:
+		return NULL, .Ok
+	case .False:
+		return FALSE, .Ok
+	case .True:
+		return TRUE, .Ok
+	case .Number:
+		return number_of(h, v)
+	case .String:
+		return text_value(h, text_of(v))
+	case .Bytes:
+		return bytes_value(h, bytes_of(v))
+	case .Array:
+		n := length_of(h, v)
+		if h.tainted {
+			return ABSENT, .Error
+		}
+		arr := make_array(h, n) or_return
+		defer if status != .Ok {
+			release(h, arr)
+		}
+		cur := cursor_open(h, v) or_return
+		defer cursor_close(&cur)
+		for {
+			k, elem, more := cursor_next(h, &cur) or_return
+			release(h, k)
+			if !more {
+				break
+			}
+			de, dst := detach_borrowed_rec(h, elem, depth + 1, limit)
+			release(h, elem)
+			if dst != .Ok {
+				return ABSENT, dst
+			}
+			append_owned(h, &arr, de) or_return
+		}
+		return arr, .Ok
+	case .Object:
+		n := length_of(h, v)
+		if h.tainted {
+			return ABSENT, .Error
+		}
+		obj := make_object(h, n) or_return
+		defer if status != .Ok {
+			release(h, obj)
+		}
+		cur := cursor_open(h, v) or_return
+		defer cursor_close(&cur)
+		for {
+			k, val, more := cursor_next(h, &cur) or_return
+			if !more {
+				release(h, k)
+				break
+			}
+			dk, kst := detach_borrowed_rec(h, k, depth + 1, limit)
+			release(h, k)
+			if kst != .Ok {
+				release(h, val)
+				return ABSENT, kst
+			}
+			dv, vst := detach_borrowed_rec(h, val, depth + 1, limit)
+			release(h, val)
+			if vst != .Ok {
+				release(h, dk)
+				return ABSENT, vst
+			}
+			object_put(h, &obj, dk, dv) or_return
+		}
+		return obj, .Ok
+	}
+	return NULL, .Ok
+}

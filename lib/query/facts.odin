@@ -1,6 +1,6 @@
 package query
 
-import "core:fmt"
+import "core:strings"
 import "stury:lib/core/tape"
 
 // Fact reading and path-step helpers: `.@comment`, `.@tag`, `.@anchor`, `.@alias`, `.@style`,
@@ -234,7 +234,10 @@ unknown_fact_step :: proc(h: ^Heap, key: Value) -> (name: Value, unknown: bool) 
 
 // Raises `unknown fact .@<name>, the facts are ...` on `h`.
 fail_unknown_fact :: proc(h: ^Heap, name: string) -> Status {
-	msg := fmt.aprintf("unknown fact .@%s, the facts are %s", name, FACT_LIST, allocator = h.allocator)
+	msg, err := strings.concatenate({"unknown fact .@", name, ", the facts are ", FACT_LIST}, h.allocator)
+	if err != nil {
+		return fail_memory(h)
+	}
 	defer delete(msg, h.allocator)
 	return fail_fact_msg(h, msg)
 }
