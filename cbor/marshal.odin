@@ -56,7 +56,10 @@ check_marshal_opts :: #force_inline proc "contextless" (spec: Spec, opts: Write_
 	if u8(spec) > u8(max(Spec)) {
 		return tape.Bad_Option{"spec"}
 	}
-	if opts.format != nil || opts.indent != 0 || opts.tab || opts.ascii || opts.node != 0 || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
+	if opts.node != 0 {
+		return tape.Bad_Option{"node"}
+	}
+	if opts.format != nil || opts.indent != 0 || opts.tab || opts.ascii || opts.framing != .None || opts.grow_header || len(opts.header) > 0 {
 		opt := "format" if opts.format != nil else "header" if len(opts.header) > 0 || opts.grow_header else "options"
 		return tape.Bad_Option{opt}
 	}

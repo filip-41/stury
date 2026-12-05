@@ -66,7 +66,7 @@ toml_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
 		append(out, key) or_return
 		return nil
 	}
-	edit.append_quoted_escaped(out, key, '"', escape_del = true) or_return
+	edit.append_quoted_escaped(out, key, '"') or_return
 	return nil
 }
 

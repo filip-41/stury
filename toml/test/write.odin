@@ -7,6 +7,7 @@ import "core:testing"
 import "stury:cbor"
 import "stury:json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:msgpack"
 import "stury:testkit"
 import "stury:toml"
@@ -656,4 +657,70 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(out), "ts = 2023-11-14T22:13:20Z"))
 		testing.expect_value(t, toml.validate(out), nil)
 	}
+}
+
+@(test)
+toml_leap_second_rfc3339_and_binary_conversion :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Non-23:59 UTC offset leap seconds are rejected per RFC 3339 §5.7 so CBOR/MsgPack conversion never loses datetime tags.
+	for bad in ([?]string{"t = 1990-01-01T00:00:60Z\n", "t = 2016-12-31T12:00:60Z\n", "t = 2024-01-01T23:59:60+00:01\n"}) {
+		testing.expectf(t, toml.validate(transmute([]u8)bad) != nil, "expected bad leap second rejected: %q", bad)
+	}
+	// Local times/datetimes without an offset keep `:60` (since local 00:00:60 may be UTC 23:59:60).
+	for local_ok in ([?]string{"t = 00:00:60\n", "t = 1990-01-01T00:00:60\n"}) {
+		testing.expectf(t, toml.validate(transmute([]u8)local_ok) == nil, "expected local leap second accepted: %q", local_ok)
+	}
+	// Valid UTC 23:59 leap seconds parse in TOML and convert cleanly to CBOR Tag 0 and MessagePack `ext -1`.
+	for good in ([?]string{"t = 1990-12-31T23:59:60Z\n", "t = 1991-01-01T00:00:60+00:01\n"}) {
+		doc, berr := toml.build(transmute([]u8)good)
+		defer toml.destroy(&doc)
+		testing.expectf(t, berr == nil, "build %q: %v", good, berr)
+
+		cbytes, cdrop, cwerr := cbor.write(&doc, .Preferred)
+		defer delete(cbytes)
+		testing.expectf(t, cwerr == nil && .Tag not_in cdrop && .Tag_Number not_in cdrop, "cbor.write %q: err=%v drop=%v", good, cwerr, cdrop)
+		testing.expect_value(t, cbor.validate(cbytes, .Preferred), nil)
+		// Verify CBOR tag 0 (`0xc0`) was emitted for the datetime value.
+		testing.expectf(t, len(cbytes) > 4 && cbytes[3] == 0xC0, "expected CBOR tag 0 for %q, got % x", good, cbytes)
+
+		mbytes, mdrop, mwerr := msgpack.write(&doc, .Compact)
+		defer delete(mbytes)
+		testing.expectf(t, mwerr == nil && .Tag not_in mdrop && .Tag_Number not_in mdrop, "msgpack.write %q: err=%v drop=%v", good, mwerr, mdrop)
+		testing.expect_value(t, msgpack.validate(mbytes, .Compact), nil)
+		// Verify MessagePack timestamp `ext -1` (`0xd6 0xff` fixext 4) was emitted for the datetime value.
+		testing.expectf(t, len(mbytes) > 5 && mbytes[3] == 0xD6 && mbytes[4] == 0xFF, "expected MsgPack ext -1 for %q, got % x", good, mbytes)
+	}
+}
+
+@(test)
+token_tape_extended_nonfinite_refused_by_json_accepted_by_toml :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	tt: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&tt)
+	tt.allow_nonfinite = true
+
+	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "a"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Number, "NaN"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "b"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Number, "Inf"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Key, "c"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Number, "-Infinity"), nil)
+	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
+
+	doc, derr := write.token_tape_document(&tt)
+	testing.expect_value(t, derr, nil)
+
+	// Strict JSON MUST refuse non-finite numbers from `TOKEN_FORMAT_EXTENDED` (never emit raw `NaN`).
+	jout, _, jerr := json.write(&doc, .Json)
+	defer delete(jout)
+	jref, is_jref := jerr.(json.Refused)
+	testing.expectf(t, is_jref && jref.why == .No_Spelling, "expected JSON refusal for Token_Tape NaN, got err=%v out=%q", jerr, jout)
+
+	// TOML succeeds and emits native `nan`, `inf`, `-inf`.
+	tout, _, terr := toml.write(&doc)
+	defer delete(tout)
+	testing.expectf(t, terr == nil && string(tout) == "a = nan\nb = inf\nc = -inf\n", "toml.write: err=%v out=%q", terr, tout)
+	testing.expect_value(t, toml.validate(tout), nil)
 }

@@ -1258,3 +1258,52 @@ json_edit_regressions_compact_container_empty_indent_and_jsonc_comments :: proc(
 		testing.expect_value(t, string(res.bytes), "{\n  \"list\": [\n    \"b\", // second\n    \"c\"  // third\n  ]\n}\n")
 	}
 }
+
+@(test)
+json_edit_escapes_del_byte_in_keys_and_values :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`{"a":"x","b":"keep\u007f"}`)
+	doc, berr := json.build(src, .Json, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&doc)
+
+	// 1. Standard JSON: DEL (`0x7f`) in both edited key and edited value escapes to `\u007f` matching `json.write`.
+	{
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("v\x7fw"))
+		testing.expect_value(t, e1, nil)
+		_, e2 := edit.set_path(&ov, {tape.Name("k\x7f")}, edit.val_string("ok"))
+		testing.expect_value(t, e2, nil)
+
+		res, cerr := json.commit(&ov, .Json, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, !strings.contains_any(string(res.bytes), "\x7f"))
+		testing.expect(t, strings.contains(string(res.bytes), `"v\u007fw"`))
+		testing.expect(t, strings.contains(string(res.bytes), `"k\u007f"`))
+	}
+
+	// 2. JSON5 single-quoted value edit + base-string `.Single` style override also escape `0x7f` to `\u007f`.
+	{
+		ov: json.Overlay
+		testing.expect_value(t, json.edit_init(&ov, &doc, alloc), nil)
+		defer json.edit_destroy(&ov)
+		ha, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("p\x7fq"))
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, edit.set_style(&ov, ha, .Single), nil)
+		bn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "b")
+		hb, e2 := edit.handle_for_base(&ov, bn)
+		testing.expect_value(t, e2, nil)
+		testing.expect_value(t, edit.set_style(&ov, hb, .Single), nil)
+
+		res, cerr := json.commit(&ov, .Json5, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect(t, !strings.contains_any(string(res.bytes), "\x7f"))
+		testing.expect(t, strings.contains(string(res.bytes), `'p\u007fq'`))
+		testing.expect(t, strings.contains(string(res.bytes), `'keep\u007f'`))
+	}
+}

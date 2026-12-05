@@ -102,6 +102,9 @@ edit_validate_cb :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) 
 
 @(private = "file")
 msgpack_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
+	if at >= u64(len(src)) {
+		return 0
+	}
 	return u64(container_head_len(src[at]))
 }
 

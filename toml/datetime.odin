@@ -49,64 +49,70 @@ datetime_starts :: #force_inline proc "contextless" (src: []u8, i: int) -> bool 
 	return i + 2 < len(src) && src[i + 2] == ':' && src[i + 1] >= '0' && src[i + 1] <= '9'
 }
 
-// Judges `hh:mm` at `i`. Returns `i + 5` or the fault.
+// Judges `hh:mm` at `i`. Returns `i + 5`, `hour*60 + minute`, or the fault.
 @(private)
-scan_hhmm :: proc "contextless" (src: []u8, i: int) -> (end: int, v: Verdict) #no_bounds_check {
+scan_hhmm :: proc "contextless" (src: []u8, i: int) -> (end: int, mins: int, v: Verdict) #no_bounds_check {
 	hour, ok := digits(src, i, 2)
 	if !ok || hour > 23 {
-		return i, bad(i, .Bad_Char, .Bad_Datetime)
+		return i, 0, bad(i, .Bad_Char, .Bad_Datetime)
 	}
 	if i + 2 >= len(src) || src[i + 2] != ':' {
-		return i + 2, bad(i + 2, .Bad_Char, .Bad_Datetime)
+		return i + 2, 0, bad(i + 2, .Bad_Char, .Bad_Datetime)
 	}
 	minute: int
 	if minute, ok = digits(src, i + 3, 2); !ok || minute > 59 {
-		return i + 3, bad(i + 3, .Bad_Char, .Bad_Datetime)
+		return i + 3, 0, bad(i + 3, .Bad_Char, .Bad_Datetime)
 	}
-	return i + 5, 0
+	return i + 5, hour * 60 + minute, 0
 }
 
-// Judges the time at `i`. Seconds are optional from TOML 1.1 on. Returns the byte past it.
+// Judges the time at `i`. Seconds are optional from TOML 1.1 on. Returns the byte past it, `hour*60 + minute`, and whether `second == 60`.
 @(private)
-scan_time :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, v: Verdict) #no_bounds_check {
+scan_time :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, mins: int, leap: bool, v: Verdict) #no_bounds_check {
 	k: int
-	if k, v = scan_hhmm(src, i); v != 0 {
-		return k, v
+	if k, mins, v = scan_hhmm(src, i); v != 0 {
+		return k, 0, false, v
 	}
 	if k < len(src) && src[k] == ':' {
-		if second, ok := digits(src, k + 1, 2); !ok || second > 60 {
-			return k + 1, bad(k + 1, .Bad_Char, .Bad_Datetime)
+		second, ok := digits(src, k + 1, 2)
+		if !ok || second > 60 {
+			return k + 1, 0, false, bad(k + 1, .Bad_Char, .Bad_Datetime)
 		}
+		leap = second == 60
 		k += 3
 		if k < len(src) && src[k] == '.' {
 			k += 1
 			if _, has := digit(src, k); !has {
-				return k, bad(k, .Bad_Char, .Bad_Datetime)
+				return k, 0, false, bad(k, .Bad_Char, .Bad_Datetime)
 			}
 			for _, has := digit(src, k); has; _, has = digit(src, k) {
 				k += 1
 			}
 		}
 	} else if !v11 {
-		return k, bad(k, .Bad_Char, .Bad_Datetime)
+		return k, 0, false, bad(k, .Bad_Char, .Bad_Datetime)
 	}
-	return k, 0
+	return k, mins, leap, 0
 }
 
-// Judges the offset at `i`, `Z` or a sign and `hh:mm`. Returns the byte past it.
+// Judges the offset at `i`, `Z` or a sign and `hh:mm`. Returns the byte past it and the signed offset in minutes.
 @(private)
-scan_offset :: proc "contextless" (src: []u8, i: int) -> (end: int, v: Verdict) #no_bounds_check {
+scan_offset :: proc "contextless" (src: []u8, i: int) -> (end: int, offset: int, v: Verdict) #no_bounds_check {
 	if src[i] == 'Z' || src[i] == 'z' {
-		return i + 1, 0
+		return i + 1, 0, 0
 	}
-	return scan_hhmm(src, i + 1)
+	end, offset, v = scan_hhmm(src, i + 1)
+	if src[i] == '-' {
+		offset = -offset
+	}
+	return end, offset, v
 }
 
 // Judges the date-time at `i`, where `datetime_starts` holds. Returns the byte past it and its type.
 @(private)
 scan_datetime :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int, kind: tape.Date_Kind, v: Verdict) #no_bounds_check {
 	if src[i + 2] == ':' {
-		end, v = scan_time(src, i, v11)
+		end, _, _, v = scan_time(src, i, v11)
 		return end, .Local_Time, v
 	}
 	year, _ := digits(src, i, 4)
@@ -131,12 +137,22 @@ scan_datetime :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int,
 	if !(sep == 'T' || sep == 't' || sep == ' ' && time_follows) {
 		return k, .Local_Date, 0
 	}
-	end, v = scan_time(src, k + 1, v11)
+	mins: int
+	leap: bool
+	end, mins, leap, v = scan_time(src, k + 1, v11)
 	if v != 0 {
 		return end, .None, v
 	}
 	if end < len(src) && (src[end] == 'Z' || src[end] == 'z' || src[end] == '+' || src[end] == '-') {
-		end, v = scan_offset(src, end)
+		offset: int
+		end, offset, v = scan_offset(src, end)
+		if v == 0 && leap {
+			// RFC 3339 §5.7: a leap second (`:60`) is only valid at 23:59 UTC.
+			utc := mins - offset
+			if utc != 1439 && utc != -1 {
+				return k + 7, .None, bad(k + 7, .Bad_Char, .Bad_Datetime)
+			}
+		}
 		return end, .Datetime, v
 	}
 	return end, .Local_Datetime, 0

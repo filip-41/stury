@@ -382,4 +382,9 @@ cbor_marshal_wave2b_regressions :: proc(t: ^testing.T) {
 	fserr := cbor.marshal_to(fail_sink, &lem, .Preferred)
 	io_err, is_io := fserr.(io.Error)
 	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", fserr)
+
+	// 6. Non-zero `opts.node` reports `Bad_Option{"node"}` matching `msgpack.marshal`.
+	nval := i64(1)
+	_, nerr := cbor.marshal(&nval, .Preferred, {node = 1})
+	testing.expect_value(t, nerr, cbor.Write_Error(tape.Bad_Option{"node"}))
 }

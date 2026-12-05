@@ -5,9 +5,11 @@ import "core:container/handle_map"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/kernel"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import ops_write "stury:lib/ops/write"
 
 // Byte-preserving HTML5 editing over `edit.Overlay` and `markup.commit`.
 
@@ -354,6 +356,9 @@ html_attr_name_ok :: proc(doc: ^tape.Document, v: tape.Node_Index, attr: string)
 
 @(private = "file")
 spell_html_escaped :: proc(s: string, quote: u8, out: ^[dynamic]u8) -> edit.Error {
+	if _, ok := kernel.utf8_valid_fast(transmute([]u8)s); !ok {
+		return edit.refuse(.Unspellable_Value, "HTML text must be valid UTF-8")
+	}
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		switch {
@@ -376,8 +381,14 @@ html_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8
 
 @(private = "file")
 spell_scalar_text_into :: proc(txt, ename: string, enclosing_raw, enclosing_keeps: bool, out: ^[dynamic]u8) -> edit.Error {
+	if !enclosing_raw || ename == "title" || ename == "textarea" {
+		if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
+		return spell_html_escaped(txt, 0, out)
+	}
+	if _, ok := kernel.utf8_valid_fast(transmute([]u8)txt); !ok {
+		return edit.refuse(.Unspellable_Value, "HTML text must be valid UTF-8")
+	}
 	if enclosing_keeps && strings.has_prefix(txt, "\n") { append(out, '\n') or_return }
-	if !enclosing_raw || ename == "title" || ename == "textarea" { return spell_html_escaped(txt, 0, out) }
 	append(out, txt) or_return
 	return nil
 }
@@ -450,11 +461,7 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 
 	encoded, werr := write_unverified(&tmp_doc, {}, ov.allocator)
 	if werr != nil {
-		#partial switch e in werr {
-		case runtime.Allocator_Error: return e
-		case tape.Bad_Option:        return e
-		}
-		return edit.refuse(.Unspellable_Value, "value cannot be serialized as HTML")
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be serialized as HTML")
 	}
 	defer delete(encoded, ov.allocator)
 

@@ -86,7 +86,9 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 		// The byte order mark is judged once the first record is framed, when the window may hold it.
 		r.src, r.pos = tape.piece_src(src, opts.pieces.from), 0
 	}
-	if e := tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
+	if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
+		r.err, r.at = e, .Done
+	} else if e = tape.records_path_refused(&FORMATS[spec], framing, path, opts); e != nil {
 		r.err, r.at = e, .Done
 	} else if framing == .Elements || framing == .Members {
 		if fe := build.frame_init(&r.frame, path); fe != nil {
@@ -96,9 +98,6 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 	r.release = records_release
 	if framing == .Concatenated {
 		r.skip = records_skip_proc
-	}
-	if e := tape.options_refused(&FORMATS[spec], opts); e != nil {
-		r.err, r.at = e, .Done
 	}
 	walk_init(&r.walk, src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(opts), opts.tolerate, opts.budget.steps)
 	lax := tape.read_lax(opts)

@@ -622,3 +622,29 @@ msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
 		testing.expect_value(t, cbor.validate(cbytes, .Preferred), nil)
 	}
 }
+
+@(test)
+cbor_write_nil_format_and_token_nonfinite_floats :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. `cbor.write` must not nil-deref when `doc.format == nil`.
+	nodes := [1]tape.Node{{kind = .True, role = .Value}}
+	nil_fmt_doc := tape.Document{nodes = nodes[:]}
+	out, _, werr := cbor.write(&nil_fmt_doc, .Preferred)
+	defer delete(out)
+	testing.expectf(t, werr == nil && len(out) == 1 && out[0] == 0xF5, "nil format doc: %v % x", werr, out)
+
+	// 2. `cbor.token` accepts `"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"` matching `msgpack.token` and `cbor.write`.
+	w: cbor.Writer
+	testing.expect_value(t, cbor.writer_start(&w), nil)
+	testing.expect_value(t, cbor.token(&w, .Array), nil)
+	testing.expect_value(t, cbor.token(&w, .Number, "NaN"), nil)
+	testing.expect_value(t, cbor.token(&w, .Number, "Inf"), nil)
+	testing.expect_value(t, cbor.token(&w, .Number, "+Inf"), nil)
+	testing.expect_value(t, cbor.token(&w, .Number, "-Inf"), nil)
+	testing.expect_value(t, cbor.token(&w, .Close), nil)
+	item, eerr := cbor.writer_end(&w)
+	defer delete(item)
+	want := []u8{0x9F, 0xF9, 0x7E, 0x00, 0xF9, 0x7C, 0x00, 0xF9, 0x7C, 0x00, 0xF9, 0xFC, 0x00, 0xFF}
+	testing.expectf(t, eerr == nil && string(item) == string(want), "cbor nonfinite tokens: err=%v got=% x", eerr, item)
+	testing.expect_value(t, cbor.validate(item, .Cbor), nil)
+}

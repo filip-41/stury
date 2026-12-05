@@ -359,13 +359,7 @@ emit_tabular_root_replace :: proc(cx: ^Dsv_Compose_Cx, root_h: Handle, bom: u64)
 	wopts.crlf = (cx.eol == "\r\n")
 	text, dropped, werr := write(&tmp_doc, cx.spec, {format = wopts}, cx.allocator)
 	if werr != nil {
-		#partial switch e in werr {
-		case runtime.Allocator_Error:
-			return e
-		case ops_write.Refused:
-			return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV document", e.node)
-		}
-		return edit.refuse(.Unspellable_Value, "value cannot be spelled as a DSV document", tape.ROOT)
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled as a DSV document")
 	}
 	cx.dropped += dropped
 	edit.push_splice(cx.splices, bom, u64(len(cx.src)), text, tape.ROOT, full_rewalk = true, rewritten = true) or_return

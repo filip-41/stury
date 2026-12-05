@@ -536,3 +536,25 @@ xml_edit_repeated_object_attrs_and_cdata_preservation :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(res2.bytes), `<a>9</a><b><![CDATA[raw <tag>]]></b><c>3</c>`))
 	}
 }
+
+@(test)
+xml_edit_refuses_invalid_utf8_and_nonchars_in_attrs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string(`<r a="ok">v</r>`)
+	doc, berr := xml.build(src, .Xml, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&doc)
+
+	rn, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "r")
+	for bad in ([?]string{"bad\xff", "overlong\xc0\xaf", "surrogate\xed\xa0\x80", "nonchar\xef\xbf\xbe", "ctl\x01"}) {
+		ov: xml.Overlay
+		testing.expect_value(t, xml.edit_init(&ov, &doc, alloc), nil)
+		defer xml.edit_destroy(&ov)
+		hr, _ := edit.handle_for_base(&ov, rn)
+		testing.expect_value(t, edit.set_fact(&ov, hr, .Attribute, {bad}, "a"), nil)
+		_, cerr := xml.commit(&ov, .Xml, {}, alloc)
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "xml attr %x: %v", transmute([]u8)bad, cerr)
+	}
+}
