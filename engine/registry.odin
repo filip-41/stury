@@ -75,6 +75,26 @@ Framing :: enum u8 {
 	Concatenated,
 }
 
+Format_Cap :: enum u8 {
+	Parallel_Lines,          // supports parallel `.Lines` record splitting (JSON family, DSV)
+	Parallel_Seq,            // supports parallel `.Seq` record splitting (JSON family)
+	Parallel_Check_Lines,    // supports parallel `.Lines` validation in `check` (strict JSON)
+	Spine_Parallel,          // supports `.Spine_Parallel` array element splitting (JSON family, CBOR)
+	Coarse_Spine_Json,       // supports 3-wave coarse JSON/JSONC spine splitting (JSON, JSONC)
+	Fast_Json_Emit,          // supports zero-alloc canonical JSON byte pass-through (strict JSON)
+	Tabular_Header,          // tabular header line precedes rows and is prepended when rebuilding a row (DSV)
+	Clark_Namespaces,        // Clark notation `{uri}local` requires a built document for namespace resolution (XML)
+	Concat_Promote,          // single-doc framing promotes to `.Concatenated` for multi-item streams (JSON, YAML, CBOR, MessagePack)
+	Single_Doc_Write,        // writer accepts only a single top-level document per output stream (TOML, XML, HTML)
+	Columnar_Buffered_Write, // columnar format whose streaming output buffers rows into one file (Arrow, Parquet)
+	Magic_Decomp_Collide,    // binary payloads can collide with gzip/zstd magic bytes without a filename suffix (CBOR, MessagePack)
+	Json_Tag_Framing,        // format name/extension aliases select JSON `.Lines` / `.Seq` framing (strict JSON)
+	Xml_Arrays,              // supports XML array normalization (`--xml-arrays`) and XML tolerances (XML only, not HTML)
+	Multi_Doc_Edit,          // supports multi-document `edit` over `.Concatenated` spans (YAML, CBOR, MessagePack)
+}
+
+Format_Caps :: bit_set[Format_Cap; u32]
+
 Format_Entry :: struct {
 	id:              Format_Id,
 	family:          Family,
@@ -89,6 +109,7 @@ Format_Entry :: struct {
 	binary:          bool,
 	tabular:         bool,
 	groups_dups:     bool,
+	caps:            Format_Caps,
 	format:          ^tape.Format,
 	reads:           ^tape.Reads,
 }
@@ -108,32 +129,33 @@ Format_Meta :: struct {
 	binary:          bool,
 	tabular:         bool,
 	groups_dups:     bool,
+	caps:            Format_Caps,
 }
 
 @(private, rodata)
 FORMAT_META := [Format_Id]Format_Meta {
-	.Json               = {.Json, .Json, json.Spec.Json, tape.FORMAT_ID_JSON + 0, "json", "JSON", {"ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq", "json-seq", "rfc7464"}, {"json", "ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq"}, .Single, true, false, false, false},
-	.Jsonc              = {.Jsonc, .Json, json.Spec.Jsonc, tape.FORMAT_ID_JSON + 1, "jsonc", "JSON with comments", {"json-c", "json_c", "json+comments"}, {"jsonc"}, .Single, true, false, false, false},
-	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", {"json-5", "json_5"}, {"json5"}, .Single, true, false, false, false},
-	.Toml_1_0           = {.Toml_1_0, .Toml, toml.Spec.Toml_1_0, tape.FORMAT_ID_TOML + 0, "toml1.0", "TOML 1.0", {"toml1.0", "toml-1.0", "toml1_0", "toml:1.0", "toml_1_0"}, nil, .Single, false, false, false, false},
-	.Toml_1_1           = {.Toml_1_1, .Toml, toml.Spec.Toml_1_1, tape.FORMAT_ID_TOML + 1, "toml", "TOML 1.1", {"toml1.1", "toml-1.1", "toml1_1", "toml:1.1", "toml_1_1"}, {"toml"}, .Single, false, false, false, false},
-	.Xml                = {.Xml, .Xml, xml.Spec.Xml, tape.FORMAT_ID_XML, "xml", "XML", {"xml1.0", "xml-1.0"}, {"xml", "xhtml", "svg", "rss", "atom", "plist"}, .Single, true, false, false, true},
-	.Csv                = {.Csv, .Dsv, dsv.Spec.Csv, tape.FORMAT_ID_DSV + 0, "csv", "CSV", nil, {"csv"}, .Lines, true, false, true, false},
-	.Tsv                = {.Tsv, .Dsv, dsv.Spec.Tsv, tape.FORMAT_ID_DSV + 1, "tsv", "TSV", nil, {"tsv", "tab"}, .Lines, true, false, true, false},
-	.Plain              = {.Plain, .Dsv, dsv.Spec.Plain, tape.FORMAT_ID_DSV + 2, "plain", "DSV (plain)", {"dsv", "dsv:plain", "dsv_plain"}, {"dsv"}, .Lines, true, false, true, false},
-	.Cbor               = {.Cbor, .Cbor, cbor.Spec.Cbor, tape.FORMAT_ID_CBOR + 0, "cbor", "CBOR", nil, {"cbor"}, .Concatenated, true, true, false, false},
-	.Cbor_Preferred     = {.Cbor_Preferred, .Cbor, cbor.Spec.Preferred, tape.FORMAT_ID_CBOR + 1, "cbor:preferred", "CBOR (preferred)", {"cbor:preferred", "cbor-preferred", "cbor_preferred"}, nil, .Concatenated, true, true, false, false},
-	.Cbor_Deterministic = {.Cbor_Deterministic, .Cbor, cbor.Spec.Deterministic, tape.FORMAT_ID_CBOR + 2, "cbor:deterministic", "CBOR (deterministic)", {"cbor:deterministic", "cbor-deterministic", "cbor_deterministic"}, nil, .Concatenated, true, true, false, false},
-	.Cbor_Length_First  = {.Cbor_Length_First, .Cbor, cbor.Spec.Length_First, tape.FORMAT_ID_CBOR + 3, "cbor:length_first", "CBOR (length-first)", {"cbor:length_first", "cbor:length-first", "cbor-length-first", "cbor_length_first"}, nil, .Concatenated, true, true, false, false},
-	.Yaml               = {.Yaml, .Yaml, yaml.Spec.Yaml_1_2, tape.FORMAT_ID_YAML + 0, "yaml", "YAML 1.2", {"yml", "yaml:1.2", "yaml1.2", "yaml-1.2", "yaml_1_2"}, {"yaml", "yml"}, .Single, true, false, false, false},
-	.Yaml_Merge         = {.Yaml_Merge, .Yaml, yaml.Spec.Yaml_Merge, tape.FORMAT_ID_YAML + 1, "yaml:merge", "YAML 1.2 (merge)", {"yaml-merge", "yaml_merge"}, nil, .Single, true, false, false, false},
-	.Html               = {.Html, .Html, html.Spec.Html, tape.FORMAT_ID_HTML + 0, "html", "HTML5", {"htm", "html5"}, {"html", "htm"}, .Single, false, false, false, true},
-	.Html_Fragment      = {.Html_Fragment, .Html, html.Spec.Fragment, tape.FORMAT_ID_HTML + 1, "html:fragment", "HTML5 (fragment)", {"html-fragment", "html_fragment"}, nil, .Single, false, false, false, true},
-	.Msgpack            = {.Msgpack, .Msgpack, msgpack.Spec.Msgpack, tape.FORMAT_ID_MSGPACK + 0, "msgpack", "MessagePack", {"mpk", "msgpk"}, {"msgpack", "mpk"}, .Concatenated, true, true, false, false},
-	.Msgpack_Compact    = {.Msgpack_Compact, .Msgpack, msgpack.Spec.Compact, tape.FORMAT_ID_MSGPACK + 1, "msgpack:compact", "MessagePack (compact)", {"msgpack-compact", "msgpack_compact", "mpk:compact"}, nil, .Concatenated, true, true, false, false},
-	.Arrow              = {.Arrow, .Arrow, arrow.Spec.File, tape.FORMAT_ID_ARROW + 0, "arrow", "Apache Arrow IPC", {"feather", "ipc", "arrow:file", "arrow-file", "arrow_file"}, {"arrow", "feather", "ipc"}, .Elements, true, true, false, false},
-	.Arrow_Stream       = {.Arrow_Stream, .Arrow, arrow.Spec.Stream, tape.FORMAT_ID_ARROW + 1, "arrow:stream", "Apache Arrow IPC Stream", {"arrow-stream", "arrow_stream", "arrows"}, {"arrows"}, .Elements, true, true, false, false},
-	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false},
+	.Json               = {.Json, .Json, json.Spec.Json, tape.FORMAT_ID_JSON + 0, "json", "JSON", {"ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq", "json-seq", "rfc7464"}, {"json", "ndjson", "jsonl", "ldjson", "jsonlines", "jsonseq"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Parallel_Check_Lines, .Spine_Parallel, .Coarse_Spine_Json, .Fast_Json_Emit, .Concat_Promote, .Json_Tag_Framing}},
+	.Jsonc              = {.Jsonc, .Json, json.Spec.Jsonc, tape.FORMAT_ID_JSON + 1, "jsonc", "JSON with comments", {"json-c", "json_c", "json+comments"}, {"jsonc"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Spine_Parallel, .Coarse_Spine_Json}},
+	.Json5              = {.Json5, .Json, json.Spec.Json5, tape.FORMAT_ID_JSON + 2, "json5", "JSON5", {"json-5", "json_5"}, {"json5"}, .Single, true, false, false, false, {.Parallel_Lines, .Parallel_Seq, .Spine_Parallel}},
+	.Toml_1_0           = {.Toml_1_0, .Toml, toml.Spec.Toml_1_0, tape.FORMAT_ID_TOML + 0, "toml1.0", "TOML 1.0", {"toml1.0", "toml-1.0", "toml1_0", "toml:1.0", "toml_1_0"}, nil, .Single, false, false, false, false, {.Single_Doc_Write}},
+	.Toml_1_1           = {.Toml_1_1, .Toml, toml.Spec.Toml_1_1, tape.FORMAT_ID_TOML + 1, "toml", "TOML 1.1", {"toml1.1", "toml-1.1", "toml1_1", "toml:1.1", "toml_1_1"}, {"toml"}, .Single, false, false, false, false, {.Single_Doc_Write}},
+	.Xml                = {.Xml, .Xml, xml.Spec.Xml, tape.FORMAT_ID_XML, "xml", "XML", {"xml1.0", "xml-1.0"}, {"xml", "xhtml", "svg", "rss", "atom", "plist"}, .Single, true, false, false, true, {.Clark_Namespaces, .Single_Doc_Write, .Xml_Arrays}},
+	.Csv                = {.Csv, .Dsv, dsv.Spec.Csv, tape.FORMAT_ID_DSV + 0, "csv", "CSV", nil, {"csv"}, .Lines, true, false, true, false, {.Parallel_Lines, .Tabular_Header}},
+	.Tsv                = {.Tsv, .Dsv, dsv.Spec.Tsv, tape.FORMAT_ID_DSV + 1, "tsv", "TSV", nil, {"tsv", "tab"}, .Lines, true, false, true, false, {.Parallel_Lines, .Tabular_Header}},
+	.Plain              = {.Plain, .Dsv, dsv.Spec.Plain, tape.FORMAT_ID_DSV + 2, "plain", "DSV (plain)", {"dsv", "dsv:plain", "dsv_plain"}, {"dsv"}, .Lines, true, false, true, false, {.Parallel_Lines, .Tabular_Header}},
+	.Cbor               = {.Cbor, .Cbor, cbor.Spec.Cbor, tape.FORMAT_ID_CBOR + 0, "cbor", "CBOR", nil, {"cbor"}, .Concatenated, true, true, false, false, {.Spine_Parallel, .Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Cbor_Preferred     = {.Cbor_Preferred, .Cbor, cbor.Spec.Preferred, tape.FORMAT_ID_CBOR + 1, "cbor:preferred", "CBOR (preferred)", {"cbor:preferred", "cbor-preferred", "cbor_preferred"}, nil, .Concatenated, true, true, false, false, {.Spine_Parallel, .Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Cbor_Deterministic = {.Cbor_Deterministic, .Cbor, cbor.Spec.Deterministic, tape.FORMAT_ID_CBOR + 2, "cbor:deterministic", "CBOR (deterministic)", {"cbor:deterministic", "cbor-deterministic", "cbor_deterministic"}, nil, .Concatenated, true, true, false, false, {.Spine_Parallel, .Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Cbor_Length_First  = {.Cbor_Length_First, .Cbor, cbor.Spec.Length_First, tape.FORMAT_ID_CBOR + 3, "cbor:length_first", "CBOR (length-first)", {"cbor:length_first", "cbor:length-first", "cbor-length-first", "cbor_length_first"}, nil, .Concatenated, true, true, false, false, {.Spine_Parallel, .Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Yaml               = {.Yaml, .Yaml, yaml.Spec.Yaml_1_2, tape.FORMAT_ID_YAML + 0, "yaml", "YAML 1.2", {"yml", "yaml:1.2", "yaml1.2", "yaml-1.2", "yaml_1_2"}, {"yaml", "yml"}, .Single, true, false, false, false, {.Concat_Promote, .Multi_Doc_Edit}},
+	.Yaml_Merge         = {.Yaml_Merge, .Yaml, yaml.Spec.Yaml_Merge, tape.FORMAT_ID_YAML + 1, "yaml:merge", "YAML 1.2 (merge)", {"yaml-merge", "yaml_merge"}, nil, .Single, true, false, false, false, {.Concat_Promote, .Multi_Doc_Edit}},
+	.Html               = {.Html, .Html, html.Spec.Html, tape.FORMAT_ID_HTML + 0, "html", "HTML5", {"htm", "html5"}, {"html", "htm"}, .Single, false, false, false, true, {.Single_Doc_Write}},
+	.Html_Fragment      = {.Html_Fragment, .Html, html.Spec.Fragment, tape.FORMAT_ID_HTML + 1, "html:fragment", "HTML5 (fragment)", {"html-fragment", "html_fragment"}, nil, .Single, false, false, false, true, {.Single_Doc_Write}},
+	.Msgpack            = {.Msgpack, .Msgpack, msgpack.Spec.Msgpack, tape.FORMAT_ID_MSGPACK + 0, "msgpack", "MessagePack", {"mpk", "msgpk"}, {"msgpack", "mpk"}, .Concatenated, true, true, false, false, {.Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Msgpack_Compact    = {.Msgpack_Compact, .Msgpack, msgpack.Spec.Compact, tape.FORMAT_ID_MSGPACK + 1, "msgpack:compact", "MessagePack (compact)", {"msgpack-compact", "msgpack_compact", "mpk:compact"}, nil, .Concatenated, true, true, false, false, {.Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}},
+	.Arrow              = {.Arrow, .Arrow, arrow.Spec.File, tape.FORMAT_ID_ARROW + 0, "arrow", "Apache Arrow IPC", {"feather", "ipc", "arrow:file", "arrow-file", "arrow_file"}, {"arrow", "feather", "ipc"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
+	.Arrow_Stream       = {.Arrow_Stream, .Arrow, arrow.Spec.Stream, tape.FORMAT_ID_ARROW + 1, "arrow:stream", "Apache Arrow IPC Stream", {"arrow-stream", "arrow_stream", "arrows"}, {"arrows"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
+	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -249,6 +271,7 @@ entry_of_id :: proc "contextless" (id: Format_Id) -> (entry: Format_Entry, ok: b
 		binary          = m.binary,
 		tabular         = m.tabular,
 		groups_dups     = m.groups_dups,
+		caps            = m.caps,
 		format          = format_handle_of_id(id),
 		reads           = reads_of_id(id),
 	}, true
@@ -344,6 +367,6 @@ format_and_framing_by_name :: proc "contextless" (name: string) -> (entry: Forma
 	if !ok {
 		return {}, .Single, false
 	}
-	framing = json_framing_for_tag(name, entry.default_framing) if entry.id == .Json else entry.default_framing
+	framing = json_framing_for_tag(name, entry.default_framing) if .Json_Tag_Framing in entry.caps else entry.default_framing
 	return entry, framing, true
 }

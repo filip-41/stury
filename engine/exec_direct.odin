@@ -108,11 +108,11 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	ro := build_tape_opts(opts, allow_parallel = dec.parallel && opts.runner != nil && opts.runner.threads > 0)
 	cur_start := start_pos
 	if cur_start == 0 && ro.pieces == nil {
-		if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) && dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+		if dec.parallel && ro.runner != nil && ro.runner.threads > 0 && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) && ((tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps)) {
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dsv_infer, dups, obj_prefixes, opts); handled {
 				return cres
 			}
-		} else if dec.entry.family == .Dsv && tf == .Lines && !pr.omit_absent {
+		} else if .Tabular_Header in dec.entry.caps && tf == .Lines && !pr.omit_absent {
 			if cres, tail_pos, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, opts); handled {
 				if tail_pos == 0 {
 					return cres
@@ -199,10 +199,10 @@ exec_direct_wrong_kind :: proc(
 	if can_build_single_record(dec, raw) {
 		return exec_single_record_whole(dec, raw, meta, opts), true
 	}
-	if dec.entry.family == .Dsv && len(raw) > 0 && dsv_reb != nil {
+	if .Tabular_Header in dec.entry.caps && len(raw) > 0 && dsv_reb != nil {
 		return exec_single_dsv_row_reused(dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
 	}
-	if (dec.entry.family == .Parquet || dec.entry.family == .Arrow) && doc != nil {
+	if .Columnar_Buffered_Write in dec.entry.caps && doc != nil {
 		return eval_or_emit_doc(doc, meta, opts), true
 	}
 	return {}, false

@@ -98,7 +98,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	}
 
 	can_par_each := can_parallel_eval(opts.workers.init != nil, opts.eval_each_ctx, true, opts.eval_ctx_thread_safe)
-	if (dec.entry.id == .Json || dec.entry.id == .Jsonc) && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
+	if .Coarse_Spine_Json in dec.entry.caps && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
 	   opts.max_bytes == 0 && len(src) >= max(SPINE_PARALLEL_FROM, 4096) && can_par_each {
 		if cres, handled := exec_spine_coarse_parallel(plan, dec, src, opts); handled {
 			return cres

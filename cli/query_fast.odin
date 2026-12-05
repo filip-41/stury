@@ -57,7 +57,7 @@ can_direct_tabular_route :: proc "contextless" (o: ^Options, cfg: ^Render_Config
 	if plan.hints.projection.shape != .None && !projection_direct_blocked(o, cfg, plan, total_files) {
 		return true
 	}
-	if e, ok := engine.entry_of_spec(sp); ok && e.family == .Dsv && plan.hints.conditional.active && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0 && !o.exit_status && !o.where_mode {
+	if e, ok := engine.entry_of_spec(sp); ok && .Tabular_Header in e.caps && plan.hints.conditional.active && !o.dsv_in.no_header && !o.dsv_in.infer && o.dsv_in.comment == 0 && !o.exit_status && !o.where_mode {
 		return true
 	}
 	return false
@@ -82,7 +82,7 @@ route_opts_for :: proc "contextless" (
 	return {
 		runner                    = runner,
 		where_mode                = o.where_mode,
-		force_whole               = o.xml_arrays != .Auto && ok && fe.family == .Xml,
+		force_whole               = o.xml_arrays != .Auto && ok && .Xml_Arrays in fe.caps,
 		dups                      = o.dups,
 		file_count                = file_count,
 		input_bytes               = input_bytes,
@@ -447,7 +447,7 @@ exec_query_dups_first :: proc(
 		return eval_jq_doc(worker, doc, meta, emit)
 	}
 
-	if e.tabular || e.family == .Parquet || e.family == .Arrow {
+	if e.tabular || .Columnar_Buffered_Write in e.caps {
 		doc, berr := engine.build(b, sp, ro, alloc)
 		if berr != nil {
 			return {err = .Read_Error, read_err = berr}

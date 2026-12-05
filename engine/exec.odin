@@ -446,7 +446,7 @@ make_record_meta :: proc "contextless" (opts: ^Exec_Options, idx: u64, r_info: t
 
 @(private)
 dsv_header_end_of :: proc "contextless" (dec: ^Decision, ro: tape.Options, recs: ^tape.Records) -> u64 {
-	if dec.entry.family != .Dsv {
+	if .Tabular_Header not_in dec.entry.caps {
 		return 0
 	}
 	if dopts, has_dsv := ro.format.(tape.Dsv_Options); has_dsv && dopts.no_header {

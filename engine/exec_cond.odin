@@ -10,7 +10,7 @@ import "stury:lib/query"
 exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
 	cw := &plan.hints.conditional
 	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
-	can_dsv_num := num_pred.active && dec.entry.family == .Dsv && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
+	can_dsv_num := num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
 	if !cw.active || (cw.cmp.op == .None && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
 		fb := opts^
 		fb.fast_json = .None
@@ -61,7 +61,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
 	res: Exec_Result
 	cur_start := start_pos
-	if cur_start == 0 && dec.entry.family == .Dsv && tf == .Lines && ro.pieces == nil {
+	if cur_start == 0 && .Tabular_Header in dec.entry.caps && tf == .Lines && ro.pieces == nil {
 		if cres, tail_pos, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, opts); handled {
 			if tail_pos == 0 {
 				return cres
@@ -126,7 +126,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 			sub: Exec_Result
 			ok: bool
-			if dec.entry.family == .Dsv && len(raw) > 0 {
+			if .Tabular_Header in dec.entry.caps && len(raw) > 0 {
 				sub, ok = exec_single_dsv_row_reused(&dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
 			} else {
 				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, opts)

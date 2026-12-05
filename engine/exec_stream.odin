@@ -46,7 +46,7 @@ has_noncanonical_json_bytes :: proc "contextless" (b: []u8) -> bool {
 
 @(private)
 can_fast_json_doc :: proc "contextless" (dec: ^Decision, doc: ^tape.Document, mode: Fast_Json_Mode, opts: ^Exec_Options) -> bool {
-	if mode == .None || dec.entry.id != .Json || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || opts.read.dups == .All {
+	if mode == .None || .Fast_Json_Emit not_in dec.entry.caps || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || opts.read.dups == .All {
 		return false
 	}
 	if dec.keep_facts || dec.keep_origins || doc.format == nil || doc.flags & {.Tolerated, .Held, .Stopped, .Cut} != {} || len(doc.nodes) == 0 {
@@ -425,10 +425,10 @@ exec_records :: proc(
 		return exec_scan(plan, dec, src, opts) if dec.demand_mode == .Partial else exec_whole(dec, src, opts)
 	}
 	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
-	is_columnar := dec.entry.family == .Parquet || dec.entry.family == .Arrow
+	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
 	force_whole_recs := false
 	if dups_needs_build(dec.entry, ro.dups) {
-		if dec.entry.family == .Dsv {
+		if .Tabular_Header in dec.entry.caps {
 			return exec_whole(dec, src, opts)
 		}
 		if is_columnar {
@@ -461,11 +461,11 @@ exec_records :: proc(
 	cur_start := start_pos
 	if cur_start == 0 && ro.pieces == nil {
 		if can_eval_par && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
-			if dec.entry.family == .Json && (tf == .Lines || tf == .Seq) {
+			if (tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps) {
 				if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
 					return cres
 				}
-			} else if dec.entry.family == .Dsv && tf == .Lines {
+			} else if .Tabular_Header in dec.entry.caps && tf == .Lines {
 				if cres, tail_pos, handled := exec_dsv_records_coarse_parallel(dec, src, ro, &dem, !use_partial, opts); handled {
 					if tail_pos == 0 {
 						return cres
@@ -474,7 +474,7 @@ exec_records :: proc(
 					cur_start = tail_pos
 				}
 			}
-		} else if dec.entry.family == .Dsv && tf == .Lines && !use_partial && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && !opts.need_record_index && (plan == nil || len(plan.serial_why) == 0) {
+		} else if .Tabular_Header in dec.entry.caps && tf == .Lines && !use_partial && opts.fast_json != .None && !dec.keep_facts && !dec.keep_origins && opts.coalesce_emit && !opts.need_record_index && (plan == nil || len(plan.serial_why) == 0) {
 			if dspec, is_dsv := dec.spec.(dsv.Spec); is_dsv {
 				sro := ro
 				sro.runner = nil
@@ -618,7 +618,7 @@ exec_records_find_whole :: proc(
 
 @(private)
 can_build_single_record :: proc "contextless" (dec: ^Decision, raw: []u8) -> bool {
-	return len(raw) > 0 && dec.entry.family != .Dsv && dec.entry.family != .Parquet && dec.entry.family != .Arrow && dec.framing != .Members
+	return len(raw) > 0 && .Tabular_Header not_in dec.entry.caps && .Columnar_Buffered_Write not_in dec.entry.caps && dec.framing != .Members
 }
 
 @(private)
@@ -774,7 +774,7 @@ rerun_record_whole :: proc(
 	if can_build_single_record(dec, raw) {
 		return exec_single_record_whole(dec, raw, meta, opts), true
 	}
-	if dec.entry.family == .Dsv && len(raw) > 0 && dsv_row_buf != nil {
+	if .Tabular_Header in dec.entry.caps && len(raw) > 0 && dsv_row_buf != nil {
 		return exec_single_dsv_row_from_raw(dec, src, dsv_header_end, raw, dsv_row_buf, meta, opts, cached_dem), true
 	}
 	return {}, false

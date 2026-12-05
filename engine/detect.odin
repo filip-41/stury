@@ -119,7 +119,7 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 				if !found {
 					return {}, .Single, false
 				}
-				f := json_framing_for_tag(ext, e.default_framing) if m.id == .Json else e.default_framing
+				f := json_framing_for_tag(ext, e.default_framing) if .Json_Tag_Framing in e.caps else e.default_framing
 				return e, f, true
 			}
 		}

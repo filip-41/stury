@@ -75,15 +75,7 @@ Follow_Source :: struct {
 
 @(private = "file")
 follow_format_supported :: proc "contextless" (fe: engine.Format_Entry) -> bool {
-	switch fe.family {
-	case .Json:
-		return fe.id == .Json
-	case .Dsv, .Cbor, .Msgpack, .Yaml:
-		return true
-	case .Toml, .Xml, .Html, .Arrow, .Parquet:
-		return false
-	}
-	return false
+	return .Concat_Promote in fe.caps || .Tabular_Header in fe.caps
 }
 
 // Validates `--follow` flag combinations, file count, compression, and input format.
@@ -119,7 +111,7 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
 	}
 	if o.has_to {
-		if te, tok := engine.entry_of_spec(o.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && .Columnar_Buffered_Write in te.caps {
 			return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
 		}
 	}

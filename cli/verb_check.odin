@@ -308,7 +308,7 @@ check_one_file :: proc(
 	include_file := !single_file || o.walked || (o.each && !o.no_filename)
 	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
 	cap_ci_errs := o.max_errors if (ci_rep != nil && !unbounded_ci) else 0
-	can_parallel := bl_filter == nil && !e.tabular && e.id == .Json && !o.unbuffered && !qw.active && !o.skip_bad && cap_ci_errs == 0
+	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_ci_errs == 0
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
@@ -555,7 +555,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 			}
 			file_o = options_with_policy(o, &fp)
 			if e, eok := engine.entry_of_spec(fp.spec); eok {
-				if e.family == .Xml && file_o.xml_arrays == .Schema && file_o.schema_file == "" {
+				if .Xml_Arrays in e.caps && file_o.xml_arrays == .Schema && file_o.schema_file == "" {
 					file_policy_destroy(&fp)
 					fmt.wprintf(stderr_w, "stury: %s: xml_arrays=schema requires a schema binding\n", p)
 					return EXIT_USAGE
@@ -661,23 +661,25 @@ check_bytes_schema :: proc(
 
 	psrc := place_src if len(place_src) > 0 else src
 	e, _ := engine.entry_of_spec(sp)
-	use_doc := (e.family == .Dsv && o.dsv_tolerate != {}) || (e.family == .Xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto))
+	opt_fam := e.format.options if e.format != nil else .None
+	is_xml := .Xml_Arrays in e.caps
+	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto))
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil), alloc)
 		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown) }
 		defer tape.destroy_document(&doc)
-		if e.family == .Xml && o.xml_arrays == .Schema {
+		if is_xml && o.xml_arrays == .Schema {
 			if nerr := engine.apply_xml_arrays(&doc, .Schema, sc.description, alloc); nerr != nil {
 				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown)
 			}
 		}
-		check_dups := tape.Duplicates.All if (e.family == .Xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
+		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
 		res = engine.check_document(&doc, &sc.plan, {dups = check_dups, budget = o.budget}, &sink, alloc)
 	} else {
-		dopts := o.dsv_in if (e.family == .Dsv && (o.dsv_in_set || o.infer)) else {}
-		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (e.family == .Yaml && o.yaml_schema_set) else {}
-		xopts := tape.Xml_Options{infer = o.infer} if (e.family == .Xml && o.infer) else {}
+		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
+		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
+		xopts := tape.Xml_Options{infer = o.infer} if (opt_fam == .Xml && o.infer) else {}
 		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, budget = o.budget}, &sink, alloc, dopts, yopts, xopts)
 	}
 	defer engine.check_result_destroy(&res)

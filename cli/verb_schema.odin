@@ -671,7 +671,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp); return EXIT_RUNTIME }
 	defer tape.destroy_document(&doc)
-	if ok_e && se.family == .Xml && o.xml_arrays == .Schema && xml_desc != nil {
+	if ok_e && .Xml_Arrays in se.caps && o.xml_arrays == .Schema && xml_desc != nil {
 		if nerr := engine.apply_xml_arrays(&doc, .Schema, xml_desc, alloc); nerr != nil {
 			_ = print_tape_error(stderr_w, display, nerr, src, sp)
 			return EXIT_RUNTIME

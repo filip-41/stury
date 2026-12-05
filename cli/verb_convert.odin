@@ -69,7 +69,7 @@ format_single_doc_to :: proc(
 ) -> (dropped: tape.Facts, err: engine.Format_Error) {
 	e, _ := engine.entry_of_spec(sp)
 	to_e, _ := engine.entry_of_spec(to_sp)
-	need_xml_schema := e.family == .Xml && o.xml_arrays == .Schema && sc != nil
+	need_xml_schema := .Xml_Arrays in e.caps && o.xml_arrays == .Schema && sc != nil
 	zw := Zero_Indent_Writer{dst = dst_w}
 	eff_w, eff_wopts := dst_w, wopts
 	if o.to_render == .None && !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json {
@@ -77,7 +77,7 @@ format_single_doc_to :: proc(
 		eff_wopts.indent = 1
 	}
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
-	need_tabular_records := o.to_render == .None && (e.tabular || e.family == .Parquet || e.family == .Arrow) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	if o.to_render != .None || need_xml_schema || need_yaml_materialize || need_tabular_records {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, berr }
@@ -332,7 +332,7 @@ fmt_one_file :: proc(
 		}
 		defer rec_loop_close(&it)
 
-		if o.to_render != .None || to_e.tabular || to_e.family == .Parquet || to_e.family == .Arrow {
+		if o.to_render != .None || to_e.tabular || .Columnar_Buffered_Write in to_e.caps {
 			docs, derr := make([dynamic]tape.Document, alloc)
 			if derr != nil {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -366,7 +366,7 @@ fmt_one_file :: proc(
 			werr: engine.Write_Error
 			if to_e.tabular {
 				wtxt, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, alloc)
-			} else if to_e.family == .Parquet || to_e.family == .Arrow {
+			} else if .Columnar_Buffered_Write in to_e.caps {
 				if to_one_doc && docs_written^ >= 1 {
 					_ = out_stream_flush(osink)
 					fmt.wprintf(stderr_w, "stury: error: --to %s writes one document: the input gave a second text; --in-place writes each file as its own\n", o.to_name)
@@ -504,7 +504,7 @@ fmt_one_file :: proc(
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
 	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] if bytes.buffer_length(&buf) > 0 else 0)
-	is_tabular_records := o.to_render == .None && (e.tabular || e.family == .Parquet || e.family == .Arrow) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
+	is_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	if !to_e.binary && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
 		if !write_all_to(dst_w, nl[:]) && stream_direct { return EXIT_USAGE, false, true }
@@ -530,7 +530,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
-		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Toml || te.family == .Xml || te.family == .Html || te.family == .Arrow || te.family == .Parquet) {
+		if te, ok := engine.entry_of_spec(o.to_spec); ok && (.Single_Doc_Write in te.caps || .Columnar_Buffered_Write in te.caps) {
 			to_one_doc = true
 		}
 	}
@@ -587,7 +587,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		need_xml_schema := false
 		if !cli_schema && file_o.schema_file != "" && file_o.xml_arrays == .Schema {
 			fsp, _ := detect_file_spec(&file_o, p, alloc)
-			if fe, fok := engine.entry_of_spec(fsp); fok && fe.family == .Xml {
+			if fe, fok := engine.entry_of_spec(fsp); fok && .Xml_Arrays in fe.caps {
 				need_xml_schema = true
 			}
 		}
@@ -1420,7 +1420,7 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		edited = joined
-	} else if !e.tabular && fr == .Single && (e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack) {
+	} else if !e.tabular && fr == .Single && .Multi_Doc_Edit in e.caps {
 		// Support multi-doc YAML (`---`) and multi-item CBOR/Msgpack in `edit`.
 		recs := make([dynamic]Edit_Span, alloc)
 		defer delete(recs)

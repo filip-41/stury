@@ -427,10 +427,10 @@ run_query :: proc(
 		to_framing   = o.to_framing,
 		to_name      = o.to_name,
 		to_render    = o.to_render,
-		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && to_e.family != .Arrow && to_e.family != .Parquet && !(to_e.id == .Json && o.to_framing == .Single),
+		to_non_json  = o.has_to && o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !(to_e.id == .Json && o.to_framing == .Single),
 		to_tabular   = o.has_to && to_ok && to_e.tabular,
-		to_columnar  = o.has_to && to_ok && (to_e.family == .Arrow || to_e.family == .Parquet),
-		one_doc      = o.has_to && to_ok && (to_e.family == .Toml || to_e.family == .Xml || to_e.family == .Html),
+		to_columnar  = o.has_to && to_ok && .Columnar_Buffered_Write in to_e.caps,
+		one_doc      = o.has_to && to_ok && .Single_Doc_Write in to_e.caps,
 		grow_header  = o.grow_header,
 		write_opts   = make_write_opts(o, o.to_spec, o.indent),
 		dsv_out      = o.dsv_out,
@@ -696,7 +696,7 @@ run_query :: proc(
 		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
 			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {
 				sh.xml_schema_desc = base_xml_sc.description
-			} else if fe.family == .Xml {
+			} else if .Xml_Arrays in fe.caps {
 				fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
 				if !fsc_ok {
 					return flush_and_teardown(worker, &osink, stderr_w, alloc, EXIT_USAGE, false)

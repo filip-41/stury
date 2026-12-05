@@ -281,7 +281,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		hc.file_last_nl = bytes.last_index_byte(buf, '\n')
 		hc.file_scan_pos, hc.file_scan_nl = 0, 0
 		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
-		if _, framed := engine.to_tape_framing(fr); framed && e.family != .Parquet && e.family != .Arrow {
+		if _, framed := engine.to_tape_framing(fr); framed && .Columnar_Buffered_Write not_in e.caps {
 			serr_mode := hc.o.stream && hc.o.stream_errors
 			rec_err_w := io.Writer{} if (serr_mode || hc.quiet_parse_err) else hc.stderr_w
 			it, iok := rec_loop_open(buf, sp, fr, read_opts_of(hc.o, sp, hc.runner), hc.o.skip_bad || (fr == .Seq && !serr_mode), disp, rec_err_w, hc.alloc)
@@ -560,7 +560,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			hc.line_number = compute_input_line_number(hc.file_buf, rinfo.hi, hc.file_last_nl, &hc.file_scan_pos, &hc.file_scan_nl)
 		} else {
 			ce, cok := engine.entry_of_spec(hc.cur_spec)
-			is_col := cok && (ce.family == .Parquet || ce.family == .Arrow)
+			is_col := cok && .Columnar_Buffered_Write in ce.caps
 			src_copy, cerr := slice.clone(hc.file_buf, hc.alloc)
 			if cerr != nil {
 				_ = query.fail(h, .Memory, .None)
@@ -1473,7 +1473,7 @@ run_jq_special :: proc(
 			continue
 		}
 
-		is_rec_table := e.tabular || e.family == .Parquet || e.family == .Arrow
+		is_rec_table := e.tabular || .Columnar_Buffered_Write in e.caps
 		single_doc_mode := is_rec_table || promote_single_framing(e, fr) == .Single
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, allow_mmap = !single_doc_mode, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e))
 		if !rok {

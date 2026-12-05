@@ -97,7 +97,7 @@ build_doc_val :: proc(
 	doc, err := engine.build(bytes, sp, ro, alloc)
 	if err != nil { return query.NULL, err, true }
 	if xml_arrays == .Schema && xml_desc != nil {
-		if e, ok := engine.entry_of_spec(sp); ok && e.family == .Xml {
+		if e, ok := engine.entry_of_spec(sp); ok && .Xml_Arrays in e.caps {
 			if nerr := engine.apply_xml_arrays(&doc, .Schema, xml_desc, alloc); nerr != nil {
 				tape.destroy_document(&doc)
 				return query.NULL, nerr, true

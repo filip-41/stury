@@ -218,11 +218,10 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	// 5. Evaluate hints from `query.Plan` when available and whole builds are not forced.
 	if plan != nil && !opts.force_whole && !dups_build {
 	// Hint 2: Direct leaf/column projection with zero evaluator overhead.
-	if can_use_projection_direct(plan, entry, opts) && !(entry.family == .Xml && xml_demand_has_clark(main)) {
+	if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
 			d.active_hint = .Projection_Direct
-			d.parallel = (framing == .Lines || framing == .Seq) &&
-				(entry.family == .Json || (entry.family == .Dsv && framing == .Lines)) &&
+			d.parallel = ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
 				has_runner &&
 				!opts.serial_eval_ctx &&
 				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
@@ -239,7 +238,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			d.kind = .Conditional_Whole
 			d.active_hint = .Conditional_Whole
 			d.parallel = framing == .Lines &&
-				entry.family == .Dsv &&
+				.Tabular_Header in entry.caps &&
 				has_runner &&
 				!opts.serial_eval_ctx &&
 				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
@@ -255,15 +254,14 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	// 6. Framed record streams (Lines / Seq / Elements / Members / Concatenated).
 	// Note: DSV `records_scan` refuses `dups == .All`, so DSV + `.All` builds the whole table via `.Whole`.
 	if framing != .Single {
-		if entry.family == .Dsv && opts.dups == .All {
+		if .Tabular_Header in entry.caps && opts.dups == .All {
 			d.kind = .Whole
 			d.demand_mode = .Whole
 			d.primary_why = .Force_Whole if opts.force_whole else .Dups_Need_Build
 			return d
 		}
 		d.whys += {.Records_Framing}
-		records_eligible := (framing == .Lines || framing == .Seq) &&
-			(entry.family == .Json || entry.family == .Dsv) &&
+		records_eligible := ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
 			has_runner &&
 			!serial_blocked &&
 			(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
@@ -307,7 +305,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 
 	// 8. Single-document Scan vs Whole.
-	if !entry.supports_scan || (entry.family == .Xml && xml_demand_has_clark(main)) {
+	if !entry.supports_scan || (.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 		d.kind = .Whole
 		d.demand_mode = .Whole
 		d.primary_why = .Format_No_Scan
@@ -377,7 +375,7 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	if opts.disable_conditional_whole {
 		return false
 	}
-	if framing != .Single && (entry.family == .Parquet || entry.family == .Arrow) {
+	if framing != .Single && .Columnar_Buffered_Write in entry.caps {
 		return false
 	}
 	cw := &plan.hints.conditional
@@ -402,7 +400,7 @@ can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_E
 	if opts.input_bytes > 0 && opts.input_bytes < SPINE_PARALLEL_FROM {
 		return false
 	}
-	if entry.family != .Json && entry.family != .Cbor {
+	if .Spine_Parallel not_in entry.caps {
 		return false
 	}
 	for s in sp.prefix {

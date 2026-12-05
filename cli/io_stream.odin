@@ -743,7 +743,7 @@ decompress_input_slice :: proc(comp: engine.Compression_Kind, src: []u8, disp: s
 // Arrow IPC and Parquet headers (`PAR1`, `ARROW1`, IPC continuation/length) never collide with those magics.
 @(private)
 entry_skips_magic_decomp :: #force_inline proc(e: engine.Format_Entry) -> bool {
-	return e.binary && e.family != .Arrow && e.family != .Parquet
+	return .Magic_Decomp_Collide in e.caps
 }
 
 @(private)

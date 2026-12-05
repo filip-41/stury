@@ -464,11 +464,14 @@ find_spine_close_jsonc :: proc "contextless" (sub: []u8, start_depth: int, start
 // Coarse 3-wave Hint 1 execution for strict JSON and JSONC arrays.
 @(private)
 exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> (res: Exec_Result, handled: bool) {
-	is_jsonc := dec.entry.id == .Jsonc
-	if (dec.entry.id != .Json && !is_jsonc) || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
+	if .Coarse_Spine_Json not_in dec.entry.caps || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
 		return {}, false
 	}
-	jspec := json.Spec.Jsonc if is_jsonc else json.Spec.Json
+	jspec, is_json := dec.spec.(json.Spec)
+	if !is_json {
+		return {}, false
+	}
+	is_jsonc := jspec == .Jsonc
 	sp := &plan.hints.split
 	at, _, sok := json.spine(src, jspec, {dups = opts.read.dups, budget = opts.read.budget})
 	if !sok || int(at) + 1 >= len(src) {

@@ -263,7 +263,7 @@ promote_single_framing :: proc "contextless" (e: engine.Format_Entry, fr: engine
 	if fr != .Single || e.tabular {
 		return fr
 	}
-	if e.id == .Json || e.family == .Yaml || e.family == .Cbor || e.family == .Msgpack {
+	if .Concat_Promote in e.caps {
 		return .Concatenated
 	}
 	return fr

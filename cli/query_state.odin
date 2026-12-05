@@ -692,7 +692,7 @@ load_shared_aux :: proc(
 			sp, fr = dsp, ffr
 		} else if it.path == "-" && o.has_from {
 			sp = o.from_spec
-			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || fe_in.family == .Parquet || fe_in.family == .Arrow) {
+			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
 				fr = fe_in.default_framing
 			}
 		}
